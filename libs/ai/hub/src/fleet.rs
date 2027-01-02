@@ -233,8 +233,14 @@ pub fn role_names(base_url: &str) -> bool {
     fleet_roles().names(base_url)
 }
 
+/// A domain that stays on this machine is served by this machine's hub alone, whatever the roles.
 pub fn role_allows(base_url: &str, domain: &str) -> bool {
-    fleet_roles().allows(base_url, domain)
+    !leaves_this_machine(base_url, domain) && fleet_roles().allows(base_url, domain)
+}
+
+fn leaves_this_machine(base_url: &str, domain: &str) -> bool {
+    crate::registry::Domain::parse(domain).is_some_and(|domain| domain.stays_on_this_machine())
+        && !crate::hub_order::is_loopback(base_url)
 }
 
 #[cfg(test)]
@@ -1654,6 +1660,10 @@ pub fn unroutable_request_error(
                 reasons.push(format!("{node}: yielding to local use ({reason}); waiting for idle"));
                 continue;
             }
+            if leaves_this_machine(&snapshot.base_url, &model.domain) {
+                reasons.push(format!("{node}: {} requests stay on this machine; run this machine's hub with it", model.domain));
+                continue;
+            }
             if !role_allows(&snapshot.base_url, &model.domain) {
                 reasons.push(format!(
                     "{node}: its role excludes {}; choose a permitted node or update fleet roles",
@@ -2472,6 +2482,30 @@ mod tests {
         assert_eq!(host_of("https://Box-A:8123/models"), "box-a");
         assert_eq!(host_of("192.0.2.89"), "192.0.2.89");
         assert_eq!(host_of("http://[::1]:8123"), "::1");
+    }
+
+    #[test]
+    fn a_face_request_is_routed_to_this_machine_or_nowhere() {
+        let node = |url: &str, state: &str| {
+            let mut node = snap(url, 32 * 1024, 32 * 1024);
+            node.models = vec![m("faces", "face", state, 0.0)];
+            node
+        };
+        let lan = node("http://192.0.2.9:8123", MODEL_STATE_LOADED);
+        let pinned = GenerateRequestJson { model: "faces".into(), input_b64: Some("cGljdHVyZQ==".into()), ..Default::default() };
+        let unnamed = GenerateRequestJson { model: String::new(), ..pinned.clone() };
+        for request in [&pinned, &unnamed] {
+            for elsewhere in ["http://192.0.2.9:8123", "http://127.0.0.1.evil.test:8123", "http://localhost.evil.test:8123"] {
+                let refused = crate::job::route_generation(vec![node(elsewhere, MODEL_STATE_LOADED)], "face", request).err().unwrap();
+                assert!(refused.contains("stay on this machine"), "{elsewhere}: {refused}");
+            }
+            let nodes = vec![lan.clone(), node("http://127.0.0.1:8123", MODEL_STATE_READY)];
+            assert_eq!(crate::job::route_generation(nodes, "face", request).unwrap().0.base_url, "http://127.0.0.1:8123");
+        }
+        // The model's own domain counts, whatever domain the caller names.
+        assert!(crate::job::route_generation(vec![lan.clone()], "image", &pinned).is_err());
+        assert_eq!(pick_box(&[lan.clone()], "faces"), None);
+        assert_eq!(pick_for_domain(&[lan], "face"), None);
     }
 
     fn m(id: &str, domain: &str, state: &str, vram_gb: f64) -> ModelInfoJson {

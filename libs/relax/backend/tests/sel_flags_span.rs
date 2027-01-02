@@ -35,7 +35,7 @@ fn code(f: &Func) -> Vec<u8> {
 fn build() -> Func {
     let mut f = Func::new("bbox_dist".into(), 0);
     let ps: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
-    f.params = ps.clone();
+    f.set_params(ps.clone());
     let (a, b, p, out) = (ps[0], ps[1], ps[2], ps[3]);
     f.block();
     let [c, m, t, x, u, c2, w, c3, z, r] = [(); 10].map(|_| f.vreg(Cls::I));
@@ -54,9 +54,8 @@ fn build() -> Func {
         Inst::Store(Mem::Int(8, false), out, 8, m),
         Inst::Store(Mem::Int(8, false), out, 16, x),
     ];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f
 }
 

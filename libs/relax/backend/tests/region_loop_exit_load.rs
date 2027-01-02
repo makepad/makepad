@@ -45,8 +45,7 @@ const T: usize = 40;
 const M: i64 = 3;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// m(n, seed): acc = seed; o = seed * 5; `outer` enclosing loops of one trip each around the
@@ -58,8 +57,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(outer: usize) -> (Func, Vec<f32>) {
     let mut f = Func::new("region_loop_exit_load".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let b0 = f.block();
     let hs: Vec<u32> = (0..outer).map(|_| f.block()).collect();
     let ls: Vec<u32> = (0..outer).map(|_| f.block()).collect();
@@ -101,7 +100,7 @@ fn build(outer: usize) -> (Func, Vec<f32>) {
     push(&mut f, mx, Inst::IBin(IOp::Add, W, acc, acc, o));
     push(&mut f, mx, Inst::IBinI(IOp::Add, W, j, j, 1));
     f.blocks[mx as usize].term = Term::Jump(mh);
-    f.blocks[fin as usize].term = Term::Ret(vec![acc]);
+    f.blocks[fin as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     let mut freq = vec![0.0f32; f.blocks.len()];
     for b in [mh, mb, ib, mx] {

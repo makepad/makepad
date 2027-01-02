@@ -60,8 +60,12 @@ impl Transport for HttpTransport {
             let bytes = response.read_body_to_vec(super::MAX_JSON_BODY)?;
             return classify(status, &bytes, framed && length == Some(bytes.len()));
         }
-        let addr = (parsed.host.as_str(), parsed.port).to_socket_addrs()?
-            .next().ok_or_else(|| failure("no address for submission endpoint"))?;
+        let addr = if let Some(addr) = parsed.numeric_addr() {
+            addr
+        } else {
+            (parsed.host.as_str(), parsed.port).to_socket_addrs()?
+                .next().ok_or_else(|| failure("no address for submission endpoint"))?
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return Err(failure("submission deadline elapsed resolving endpoint")); }
         let stream = makepad_network::lan::hub_connect_timeout("ai-hub submission", &addr, remaining.min(Duration::from_secs(3)))?;

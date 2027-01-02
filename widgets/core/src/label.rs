@@ -594,11 +594,11 @@ impl Widget for Label {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(text) {
+        if method == id!(text) {
             let str_val = vm.new_string(self.text.as_ref());
             return ScriptAsyncResult::Return(str_val.into());
         }
-        if method == live_id!(set_text) {
+        if method == id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -615,6 +615,7 @@ impl Widget for Label {
         ScriptAsyncResult::MethodNotFound
     }
 
+    #[cfg_attr(relax, relax(hot))]
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let now = self.anonymous_pair();
         if now != self.last_anonymous_pair() {
@@ -776,6 +777,7 @@ impl Label {
         self.link_ids.iter().position(|&id| keyed_part_key(id) == key)
     }
 
+    #[cfg_attr(relax, relax(hot))]
     fn anonymous_pair(&self) -> Option<(&[(usize, usize)], u64)> {
         (self.link_ids.is_empty() && !self.links.is_empty())
             .then(|| (self.links.as_slice(), LiveId::from_str(self.text.as_ref()).0))

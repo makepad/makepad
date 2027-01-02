@@ -67,8 +67,7 @@ impl std::io::Write for Link {
 
 /// A hub on this machine's loopback surface: plain http to a loopback address.
 fn on_loopback(url: &crate::http_client::ParsedUrl) -> bool {
-    let host = url.host.trim_start_matches('[').trim_end_matches(']');
-    !url.https && host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+    !url.https && url.is_loopback()
 }
 
 /// The machine token header for a hub on this machine's loopback surface, which takes this

@@ -19,6 +19,7 @@ use crate::rir::Cond;
 
 /// rsp's encoding number
 pub const RSP: usize = 4;
+pub const RBP: usize = 5;
 
 /// The state on entry: fresh registers and flags, rsp 8 bytes below the top of the stack region,
 /// where the return address is
@@ -826,11 +827,15 @@ impl X<'_, '_> {
                 if r as usize == RSP {
                     return self.err("pop rsp");
                 }
-                let sp = self.sp()?;
-                let v = self.st.load(self.dag, sp, 8, 1, self.d.at)?;
-                self.set_sp(sp, 8);
-                self.st.gpr[r as usize] = Val::Bits(v);
-                Ok(None)
+                self.pop(r as usize)
+            }
+            // leave: mov rsp, rbp; pop rbp
+            0xC9 => {
+                if self.osz {
+                    return self.err("a 16-bit leave");
+                }
+                self.st.gpr[RSP] = self.st.gpr[RBP];
+                self.pop(RBP)
             }
             0x63 => {
                 if !self.rex_w() {
@@ -1036,6 +1041,14 @@ impl X<'_, '_> {
             }
             _ => self.err(format!("opcode {:02x}", op)),
         }
+    }
+
+    fn pop(&mut self, r: usize) -> Result<Flow, LiftErr> {
+        let sp = self.sp()?;
+        let v = self.st.load(self.dag, sp, 8, 1, self.d.at)?;
+        self.set_sp(sp, 8);
+        self.st.gpr[r] = Val::Bits(v);
+        Ok(None)
     }
 
     /// `xor r, r` / `sub r, r`: zero whatever the register held
@@ -2266,5 +2279,24 @@ mod tests {
         st.gpr[7] = SymState::region_ptr(&mut d, buf);
         let leaves = lift(&mut d, st, &[0x66, 0x0F, 0x6F, 0x47, 0x08, 0xC3], &LiftLimits::default()).unwrap();
         assert!(leaves[0].state.mem_safety.iter().any(|&s| d.as_const(s) == Some(0)));
+    }
+
+    /// `leave` restores what `lea rsp, [rbp]; pop rbp` does, and pops through the same checks.
+    #[test]
+    fn leave_is_the_long_epilogue() {
+        // push rbp; mov rbp, rsp; sub rsp, 32; mov [rbp - 8], rdi; mov rax, [rbp - 8]
+        let body = [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x7D, 0xF8, 0x48, 0x8B, 0x45, 0xF8];
+        let mut d = Dag::new();
+        let entry = entry_state(&mut d);
+        let ends = [&[0xC9, 0xC3][..], &[0x48, 0x8D, 0x65, 0x00, 0x5D, 0xC3]].map(|tail| {
+            let leaves = lift(&mut d, entry.clone(), &[&body[..], tail].concat(), &LiftLimits::default()).unwrap();
+            assert_eq!(leaves.len(), 1);
+            leaves[0].state.gpr.clone()
+        });
+        assert_eq!(ends[0], ends[1]);
+        assert_eq!((ends[0][RBP], ends[0][0]), (entry.gpr[RBP], entry.gpr[7]));
+        // rbp still the caller's plain integer: no stack to go back to; a 16-bit leave
+        refused_at(&[0xC9, 0xC3], 0);
+        refused_at(&[0x66, 0xC9, 0xC3], 0);
     }
 }

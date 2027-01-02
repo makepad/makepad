@@ -218,8 +218,8 @@ impl Cx {
             }
         }
         self.draw_shaders.os_shaders.clear();
-        for shader in &mut self.draw_shaders.shaders {
-            shader.pipeline_id = None;
+        for (index, shader) in self.draw_shaders.shaders.iter_mut().enumerate() {
+            if shader.pipeline_id.take().is_some() { self.draw_shaders.compile_set.insert(index); }
         }
         self.os.webgl_shaders_pending = 0;
         self.os.webgl_shaders_waiting = 0;
@@ -475,24 +475,22 @@ impl Cx {
                 }
 
                 if geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.os.vb_id.is_none() {
-                    if geometry.os.vb_id.is_none() {
-                        geometry.os.vb_id = Some(self.os.vertex_buffers);
+                    let whole = geometry.dirty_vertices || geometry.os.vb_id.is_none();
+                    let buffer_id = *geometry.os.vb_id.get_or_insert_with(|| {
                         self.os.vertex_buffers += 1;
-                    }
-                    match &geometry.vertices {
-                        crate::geometry::VertexData::F32(v) => {
-                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
-                                buffer_id: geometry.os.vb_id.unwrap(),
-                                data: WasmPtrF32::new(v),
-                                byte_data: WasmPtrU8::new(&[]),
-                            });
-                        }
-                        crate::geometry::VertexData::Bytes(v) => {
-                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
-                                buffer_id: geometry.os.vb_id.unwrap(),
-                                data: WasmPtrF32::new(&[]),
-                                byte_data: WasmPtrU8::new(v),
-                            });
+                        self.os.vertex_buffers - 1
+                    });
+                    let slices = || match &geometry.vertices {
+                        crate::geometry::VertexData::F32(v) => (WasmPtrF32::new(v), WasmPtrU8::new(&[])),
+                        crate::geometry::VertexData::Bytes(v) => (WasmPtrF32::new(&[]), WasmPtrU8::new(v)),
+                    };
+                    if whole {
+                        let (data, byte_data) = slices();
+                        self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer { buffer_id, data, byte_data });
+                    } else {
+                        for range in &geometry.dirty_vertex_ranges {
+                            let (data, byte_data) = slices();
+                            self.os.pre_pass_uploads.from_wasm(FromWasmUpdateArrayBuffer { buffer_id, start: range.start, end: range.end, data, byte_data });
                         }
                     }
                     geometry.dirty_vertices = false;
@@ -541,6 +539,16 @@ impl Cx {
                         }
                     }
                     geometry.dirty_indices = false;
+                    geometry.dirty_index_ranges.clear();
+                } else if let Some(v) = geometry.indices.as_u32() {
+                    for range in geometry.dirty_index_ranges.drain(..) {
+                        self.os.pre_pass_uploads.from_wasm(FromWasmUpdateIndexBuffer {
+                            buffer_id: geometry.os.ib_id.unwrap(),
+                            start: range.start,
+                            end: range.end,
+                            data: WasmPtrU32::new(v),
+                        });
+                    }
                 }
                 geometry.dirty = geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.dirty_indices;
 
@@ -737,6 +745,10 @@ impl Cx {
                 // An empty update mustn't use up a size change,
                 // or the rect below would miss the texture.
                 let is_new_allocation = cxtexture.alloc_vec();
+                let changed = match updated {
+                    TextureUpdated::Partial(rect) if !is_new_allocation => Some(rect),
+                    _ => None,
+                };
                 match &cxtexture.format {
                     TextureFormat::VecBGRAu8_32 {
                         width,
@@ -744,7 +756,7 @@ impl Cx {
                         data: Some(data),
                         ..
                     } => {
-                        if let (TextureUpdated::Partial(rect), false) = (updated, is_new_allocation) {
+                        if let Some(rect) = changed {
                             os.pre_pass_uploads.from_wasm(FromWasmUpdateTextureRect_BGRAu8_32 {
                                 texture_id: texture_id.0,
                                 image_width: *width,
@@ -840,6 +852,21 @@ impl Cx {
                                 Some(data) => data,
                                 None => return,
                             }),
+                        });
+                    }
+                    format @ (TextureFormat::VecRf32 { width, height, data: Some(data), .. }
+                    | TextureFormat::VecRGBAf32 { width, height, data: Some(data), .. }) if changed.is_some() => {
+                        let rect = changed.unwrap();
+                        os.pre_pass_uploads.from_wasm(FromWasmUpdateTextureRect_f32 {
+                            texture_id: texture_id.0,
+                            image_width: *width,
+                            image_height: *height,
+                            channels: if matches!(format, TextureFormat::VecRf32 { .. }) { 1 } else { 4 },
+                            x: rect.origin.x,
+                            y: rect.origin.y,
+                            width: rect.size.width,
+                            height: rect.size.height,
+                            data: WasmPtrF32::new(data),
                         });
                     }
                     TextureFormat::VecRf32 {
@@ -1066,6 +1093,7 @@ impl Cx {
         let serial = self.textures.1.serials.submit();
         self.finish_pass_paint(draw_pass_id, outcome, serial);
         self.readback_pass_submitted(draw_pass_id, serial);
+        crate::frame_trace::note_presented();
     }
 
     pub fn draw_pass_to_texture(&mut self, draw_pass_id: DrawPassId) {
@@ -1109,6 +1137,7 @@ impl Cx {
                 TextureFormat::RenderRGBAf16 { .. } => 3,
                 TextureFormat::RenderRf16 { .. } => 4,
                 TextureFormat::RenderRu8 { .. } => 5,
+                TextureFormat::RenderRGf16 { .. } => 6,
                 _ => 0,
             };
             match color_texture.clear_color {
@@ -1224,6 +1253,7 @@ impl Cx {
                 .pipeline_id
                 .is_some()
             {
+                self.webgpu_use_draw_shader(draw_shader_id);
                 self.draw_shaders.compile_set.remove(&draw_shader_id);
                 continue;
             }
@@ -1245,7 +1275,8 @@ impl Cx {
                     }
                     CxDrawShaderCode::Combined { code } => {
                         let wgsl = code.clone();
-                        self.webgpu_compile_draw_shader(draw_shader_id, wgsl);
+                        self.webgpu_compile_draw_shader(draw_shader_id, wgsl, false);
+                        self.webgpu_use_draw_shader(draw_shader_id);
                         self.draw_shaders.compile_set.remove(&draw_shader_id);
                         continue;
                     }
@@ -1326,6 +1357,7 @@ impl Cx {
                     color_format,
                     blend_op,
                     source: WebShaderSource::Glsl { in_vertex: vertex, in_pixel: pixel, textures },
+                    prewarmed: false,
                 });
                 self.os.webgl_shaders_pending += 1;
                 pipeline_id = Some(shader_id);
@@ -1336,9 +1368,34 @@ impl Cx {
         }
     }
 
+    /// Sends the shaders no pass has drawn yet (hidden pages, other modes) for the WebGPU page
+    /// to build in the background, once nothing that is drawn waits for a compile. WebGL2 links
+    /// a program at its first draw, on the page's own thread: there they stay queued.
+    pub(crate) fn webgpu_prewarm_shaders(&mut self) {
+        if self.os.gpu_backend != WebGpuBackend::WebGpu || self.os.webgl_shaders_pending > 0 { return; }
+        for draw_shader_id in std::mem::take(&mut self.draw_shaders.compile_set) {
+            let shader = &self.draw_shaders.shaders[draw_shader_id];
+            if shader.pipeline_id.is_some() { continue; }
+            if let CxDrawShaderCode::Combined { code } = &shader.mapping.code {
+                let wgsl = code.clone();
+                self.webgpu_compile_draw_shader(draw_shader_id, wgsl, true);
+            }
+        }
+    }
+
+    /// A pass draws this shader: one the page builds in the background is waited for from now on.
+    fn webgpu_use_draw_shader(&mut self, draw_shader_id: usize) {
+        let Some(shader_id) = self.draw_shaders.shaders[draw_shader_id].pipeline_id else { return };
+        let Some(shader) = self.draw_shaders.os_shaders.get_mut(shader_id) else { return };
+        if std::mem::take(&mut shader.prewarmed) {
+            self.os.from_wasm(FromWasmUseWebGpuShader { shader_id });
+            self.os.webgl_shaders_pending += 1;
+        }
+    }
+
     /// A WGSL draw shader's pipeline for the page's WebGPU driver (`FromWasmCompileWebGpuShader`),
     /// shared with an earlier draw shader of the same module, target and sampler state.
-    fn webgpu_compile_draw_shader(&mut self, draw_shader_id: usize, wgsl: String) {
+    fn webgpu_compile_draw_shader(&mut self, draw_shader_id: usize, wgsl: String, prewarm: bool) {
         let shader = &self.draw_shaders.shaders[draw_shader_id];
         let layout = match self.os.wgsl_layouts.get(draw_shader_id).and_then(Option::as_ref) {
             Some(layout) if self.os.gpu_backend == WebGpuBackend::WebGpu => layout,
@@ -1389,14 +1446,16 @@ impl Cx {
                 DrawShaderBlendOp::Add => 2,
             },
             outputs: mapping.fragment_outputs as u32,
+            draw_state: web_draw_state_bits(&shader.options, color_format, blend_op),
+            prewarm,
             geometry_slots: layout.geometry_slots,
             instance_slots: layout.instance_slots,
             geom_attribs: wgsl_geometry_attribs(layout.geometry_slots, stride),
             bindings,
         };
         self.os.from_wasm(msg);
-        self.draw_shaders.os_shaders.push(CxOsDrawShader { color_format, blend_op, source });
-        self.os.webgl_shaders_pending += 1;
+        self.draw_shaders.os_shaders.push(CxOsDrawShader { color_format, blend_op, source, prewarmed: prewarm });
+        self.os.webgl_shaders_pending += usize::from(!prewarm);
         self.draw_shaders.shaders[draw_shader_id].pipeline_id = Some(shader_id);
     }
 
@@ -1776,6 +1835,8 @@ pub struct CxOsDrawShader {
     pub color_format: DrawShaderColorFormat,
     pub blend_op: DrawShaderBlendOp,
     pub source: WebShaderSource,
+    /// The page builds it in the background and no pass has drawn it.
+    pub prewarmed: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1942,7 +2003,7 @@ fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
     mapping.textures.push(DrawShaderTextureInput { id: LiveId(1), tex_type: TextureType::Texture2d });
     mapping.textures.push(DrawShaderTextureInput { id: LiveId(2), tex_type: TextureType::Texture2d });
     let index = cx.draw_shaders.shaders.len();
-    cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: Some(0), mapping });
+    cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: Some(0), mapping, options: Default::default() });
     let geometry = Geometry::new(&mut cx);
     geometry.update(&mut cx, vec![0, 1, 2], vec![0.0, 1.0, 2.0]);
     let texture = Texture::new_with_format(&mut cx, TextureFormat::VecRGBAf32 {
@@ -1986,4 +2047,43 @@ fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
     let flush = position(FromWasmFlushInstanceUploads::live_id());
     assert!(position(FromWasmWriteInstanceRegion::live_id()) < flush && flush < begin);
     assert!(begin < position(FromWasmDrawCall::live_id()));
+}
+
+#[test]
+fn shaders_no_pass_draws_go_to_the_webgpu_page_ahead_of_their_first_draw() {
+    use crate::{draw_shader::CxDrawShader, makepad_live_id::LiveId};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.os.from_wasm = Some(FromWasmMsg::new());
+    cx.draw_shaders.compile_set.clear();
+    let ids = [0, 1].map(|n| {
+        let mapping = cx.with_vm(|vm| {
+            let object = vm.new_object();
+            CxDrawShaderMapping::from_desc(vm.new_object_ref(object),
+                CxDrawShaderCode::Combined { code: format!("// {n}") }, vm, &Default::default())
+        });
+        let index = cx.draw_shaders.shaders.len();
+        cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(n), pipeline_id: None, mapping, options: Default::default() });
+        cx.os.set_wgsl_layout(index, WgslShaderLayout { uses_f16: false, texture_binding_base: 0, geometry_slots: 0, instance_slots: 0, bindings: Default::default() });
+        cx.draw_shaders.compile_set.insert(index);
+        index
+    });
+    // WebGL2 links at the first draw, on the page's own thread.
+    cx.os.gpu_backend = WebGpuBackend::WebGl2;
+    cx.webgpu_prewarm_shaders();
+    assert_eq!(cx.draw_shaders.compile_set.len(), 2);
+    // What is drawn goes first.
+    cx.os.gpu_backend = WebGpuBackend::WebGpu;
+    cx.os.webgl_shaders_pending = 1;
+    cx.webgpu_prewarm_shaders();
+    assert_eq!(cx.draw_shaders.compile_set.len(), 2);
+    cx.os.webgl_shaders_pending = 0;
+    cx.webgpu_prewarm_shaders();
+    assert!(cx.draw_shaders.compile_set.is_empty() && ids.iter().all(|&id| cx.draw_shaders.shaders[id].pipeline_id.is_some()));
+    assert_eq!(cx.os.webgl_shaders_pending, 0, "no draw waits for them");
+    // The first draw waits for its own shader, once.
+    for _ in 0..2 { cx.webgpu_use_draw_shader(ids[1]); }
+    assert_eq!(cx.os.webgl_shaders_pending, 1);
+    // A new device gets them all again.
+    cx.webgl_forget_gpu_resources();
+    assert!(ids.iter().all(|id| cx.draw_shaders.compile_set.contains(id)));
 }

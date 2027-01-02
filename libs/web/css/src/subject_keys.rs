@@ -1,24 +1,25 @@
 #![forbid(unsafe_code)]
 //! The static subject keys a rule set buckets each selector under.
 
-use crate::selector::{PseudoClass, SimpleSelector};
+use crate::{selector::{PseudoClass, SimpleSelector}, values::lowercase};
+use makepad_compact_str::CompactStr;
 
 /// A static subject key extracted from a compound selector for bucketed lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubjectKey {
-    Id(String),
-    Class(String),
+    Id(CompactStr),
+    Class(CompactStr),
     /// `(lowercase_attr_name, optional_lowercase_tag)`
-    Attr(String, Option<String>),
-    Tag(String),
+    Attr(CompactStr, Option<CompactStr>),
+    Tag(CompactStr),
     Root,
 }
 
 fn plain_subject_key(simples: &[SimpleSelector]) -> Option<SubjectKey> {
-    let mut id: Option<&String> = None;
-    let mut class: Option<&String> = None;
-    let mut attr: Option<&String> = None;
-    let mut tag: Option<&String> = None;
+    let mut id: Option<&CompactStr> = None;
+    let mut class: Option<&CompactStr> = None;
+    let mut attr: Option<&CompactStr> = None;
+    let mut tag: Option<&CompactStr> = None;
     let mut is_root = false;
     for s in simples {
         match s {
@@ -35,9 +36,9 @@ fn plain_subject_key(simples: &[SimpleSelector]) -> Option<SubjectKey> {
     } else if let Some(class) = class {
         Some(SubjectKey::Class(class.clone()))
     } else if let Some(attr) = attr {
-        Some(SubjectKey::Attr(attr.to_ascii_lowercase(), tag.map(|t| t.to_ascii_lowercase())))
+        Some(SubjectKey::Attr(lowercase(attr).into(), tag.map(|t| lowercase(t).into())))
     } else if let Some(tag) = tag {
-        Some(SubjectKey::Tag(tag.to_ascii_lowercase()))
+        Some(SubjectKey::Tag(lowercase(tag).into()))
     } else if is_root {
         Some(SubjectKey::Root)
     } else {

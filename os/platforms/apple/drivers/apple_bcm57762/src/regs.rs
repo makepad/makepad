@@ -10,6 +10,11 @@ pub const MISC_HOST_CTRL: u32 = 0x68;
 pub const MEM_WIN_BASE_ADDR: u32 = 0x7c;
 pub const MASK_PCI_INT: u32 = 1 << 1;
 pub const HOST_CTRL: u32 = (1 << 9) | (1 << 7) | (1 << 5) | (1 << 4) | (1 << 3); // tagged status, indirect, clock, PCI state, word swap
+/// `MISC_HOST_CTRL` with the chip's interrupt let through or masked. The register is also at the
+/// same offset of the function's PCI configuration space.
+pub const fn host_ctrl(interrupts: bool) -> u32 {
+    if interrupts { HOST_CTRL } else { HOST_CTRL | MASK_PCI_INT }
+}
 pub const MAILBOX_INTERRUPT_0: u32 = 0x204;
 pub const MAILBOX_RCV_STD_PROD_IDX: u32 = 0x26c;
 pub const MAILBOX_RCVRET_CON_IDX_0: u32 = 0x284;

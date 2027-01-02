@@ -2,6 +2,7 @@
 //! Grid layout. Explicit templates are expanded before placement, then columns
 //! are sized from intrinsic widths and rows from heights at the final widths.
 
+use makepad_compact_str::CompactStr;
 use crate::bfc::{
     box_edges, clamp, content_size, height_sensitive, min_max,
     ratio_box, ratio_w, Constraint, Ctx, Inner, WidthMode, EPS,
@@ -41,9 +42,9 @@ pub(crate) struct Grid<'a> {
     pub(crate) items: Vec<Item<'a>>,
     pub(crate) tracks: [Vec<Track>; 2],
     pub(crate) explicit: [Range<usize>; 2],
-    pub(crate) names: [Vec<(String, usize)>; 2],
+    pub(crate) names: [Vec<(CompactStr, usize)>; 2],
     pub(crate) explicit_names: [usize; 2],
-    pub(crate) areas: [Vec<(String, Range<usize>)>; 2],
+    pub(crate) areas: [Vec<(CompactStr, Range<usize>)>; 2],
     pub(crate) gaps: [f32; 2],
     pub(crate) lane_axis: Option<usize>,
     /// Columns run along y: `grid_wm` lays this grid out (subgrids project
@@ -108,7 +109,7 @@ impl<'a> Grid<'a> {
                 let have = tracks[i].len();
                 let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_LINE as usize });
                 if start < target {
-                    areas[i].push((a.name.clone(), start..target));
+                    areas[i].push((a.name.as_str().into(), start..target));
                 }
                 if target > have {
                     tracks[i].extend((have..target).map(|k| implicit(auto[i], (k - template_len[i]) as isize, available[i])));
@@ -126,7 +127,7 @@ impl<'a> Grid<'a> {
         }
         for (axis, names) in [&mut col_names, &mut row_names].into_iter().enumerate() {
             for (name, span) in &areas[axis] {
-                names.extend([(format!("{name}-start"), span.start), (format!("{name}-end"), span.end)]);
+                names.extend([(format_args!("{name}-start").into(), span.start), (format_args!("{name}-end").into(), span.end)]);
             }
         }
         let mut items: Vec<_> = b

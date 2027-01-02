@@ -3,7 +3,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 log=$(mktemp -d "${TMPDIR:-/tmp}/jit_suites.XXXXXX") || exit 2
 trap 'rm -rf -- "${log:?}"' EXIT
-. <(sed -n '/^TP=/p; /^proven()/p; /^unit_line()/p; /^step_fail()/p; /^gate_mark()/,/^}/p; /^watch_hung()/,/^}/p; /^test_failures()/,/^}/p; /^step_jit_suites()/,/^}/p' "$here/land_gate.sh")
+. <(sed -n '/^TP=/p; /^proven()/p; /^unit_line()/p; /^step_fail()/,/^}/p; /^known_red()/p; /^gate_mark()/,/^}/p; /^watch_hung()/,/^}/p; /^test_failures()/,/^}/p; /^step_jit_suites()/,/^}/p' "$here/land_gate.sh")
 JIT_SUITES=fixture-suite
 GATE_PROVEN=
 B=runner

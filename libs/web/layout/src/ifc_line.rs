@@ -5,7 +5,7 @@
 
 use crate::bfc::{Ctx, EPS};
 use crate::box_tree::InlineItem;
-use crate::ifc::{Align, Edge, InlineBox, LineEnd, Lines, PieceKind};
+use crate::ifc::{Align, Edge, InlineBox, LineEnd, Lines, Piece, PieceKind};
 use crate::ifc_wrap::{boundary_ls_adjustments, trailing_ls_of};
 use crate::inline_segs::SPLIT_TAB;
 use crate::line_ellipsis::apply_line_ellipsis;
@@ -352,6 +352,24 @@ impl<'a, 's> Lines<'a, 's> {
                 }
             }
             let mut run: Option<(usize, FragText)> = None;
+            let stretch_of = |idx: usize| extra * justifiable.get(idx).copied().unwrap_or(0) as f32;
+            // Pieces that paint or a second alignment must place on their own end the run.
+            let ends_run = |idx: usize, p: &Piece, space: bool| p.trimmed || stretch_of(idx) > 0.0
+                || ls_adj.get(idx).is_some_and(|&s| s != 0.0) || (space && (p.split == SPLIT_TAB || clamp_justify));
+            // The bytes of the run of text the piece at `first` starts.
+            let run_len = |first: usize| {
+                let mut len = 0;
+                let mut run = None;
+                for (idx, p) in pieces.iter().enumerate().skip(first).filter(|(_, p)| !p.dropped) {
+                    let PieceKind::Text { item, start, end, font, space, .. } = p.kind else { break };
+                    if start == end { continue }
+                    let of = (item, fonts[font].font_id);
+                    if *run.get_or_insert(of) != of || idx > first && (p.trimmed || p.autospace_before != 0.0) { break }
+                    len += end - start;
+                    if ends_run(idx, p, space) { break }
+                }
+                len
+            };
             let mut line_soft_hyphens: Vec<(usize, usize, char)> = Vec::new();
             let (mut seen_inline, mut seen_content) = (!self.open.is_empty(), false);
             for (idx, p) in pieces.iter().copied().enumerate() {
@@ -372,7 +390,7 @@ impl<'a, 's> Lines<'a, 's> {
                         }
                         seen_inline = true;
                         seen_content = true;
-                        let stretch = extra * justifiable.get(idx).copied().unwrap_or(0) as f32;
+                        let stretch = stretch_of(idx);
                         let spacing = ls_adj.get(idx).copied().unwrap_or(0.0);
                         let w = p.width + stretch + spacing;
                         if !self.ltr && p.hung {
@@ -401,6 +419,8 @@ impl<'a, 's> Lines<'a, 's> {
                                     let f = &fonts[font];
                                     let owner = &self.boxes[p.owner];
                                     let eff = box_shift(&self.boxes, p.owner);
+                                    let mut run_text = String::with_capacity(run_len(idx));
+                                    run_text.push_str(text);
                                     *other = Some((
                                         item,
                                         FragText {
@@ -412,7 +432,7 @@ impl<'a, 's> Lines<'a, 's> {
                                                 w,
                                                 f.ascent + f.descent,
                                             ),
-                                            text: text.to_string(),
+                                            text: run_text,
                                             font_id: f.font_id,
                                             color,
                                             decoration,
@@ -436,7 +456,7 @@ impl<'a, 's> Lines<'a, 's> {
                         if !p.hung {
                             non_hung_pen = pen;
                         }
-                        if p.trimmed || stretch > 0.0 || spacing != 0.0 || (space && (p.split == SPLIT_TAB || clamp_justify)) {
+                        if ends_run(idx, &p, space) {
                             if let Some((_, t)) = run.take() {
                                 items.push(FragItem::Text(t));
                             }

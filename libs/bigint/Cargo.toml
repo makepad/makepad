@@ -1,0 +1,12 @@
+[package]
+name = "makepad-bigint"
+version = "0.1.0"
+edition = "2021"
+description = "Arbitrary-precision signed integers: exact arithmetic, number theory, radix text, nearest doubles"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "makepad_bigint"
+path = "src/lib.rs"
+
+[dependencies]

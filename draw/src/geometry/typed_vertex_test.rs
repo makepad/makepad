@@ -122,8 +122,8 @@ fn f32_quad_and_typed_quad_geometries_stage() {
 #[test]
 fn attribute_packing_f32_stride_equals_slots_times_four() {
     let mut inputs = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    inputs.push(live_id!(pos), 2, DrawShaderAttrFormat::F32x2);
-    inputs.push(live_id!(uv), 2, DrawShaderAttrFormat::F32x2);
+    inputs.push(id!(pos), 2, DrawShaderAttrFormat::F32x2);
+    inputs.push(id!(uv), 2, DrawShaderAttrFormat::F32x2);
     inputs.finalize();
     assert_eq!(inputs.total_slots, 4);
     assert_eq!(inputs.stride_bytes, 16);
@@ -134,8 +134,8 @@ fn attribute_packing_f32_stride_equals_slots_times_four() {
 #[test]
 fn attribute_packing_compact_unorm_quad() {
     let mut inputs = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    inputs.push(live_id!(pos), 2, DrawShaderAttrFormat::U16x2Norm);
-    inputs.push(live_id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
+    inputs.push(id!(pos), 2, DrawShaderAttrFormat::U16x2Norm);
+    inputs.push(id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
     inputs.finalize();
     assert_eq!(inputs.inputs[0].byte_offset, 0);
     assert_eq!(inputs.inputs[0].byte_size, 4);
@@ -149,13 +149,13 @@ fn attribute_packing_compact_unorm_quad() {
 fn typed_map_vertex_layouts_match_repr_c_records() {
     let mut inputs = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
     for (id, format) in [
-        (live_id!(pos), DrawShaderAttrFormat::I16x2),
-        (live_id!(off), DrawShaderAttrFormat::F16x2),
-        (live_id!(color), DrawShaderAttrFormat::U8x4Norm),
-        (live_id!(params), DrawShaderAttrFormat::F16x2),
-        (live_id!(deck), DrawShaderAttrFormat::F32x1),
-        (live_id!(depth), DrawShaderAttrFormat::F16x2),
-        (live_id!(uv), DrawShaderAttrFormat::F16x2),
+        (id!(pos), DrawShaderAttrFormat::I16x2),
+        (id!(off), DrawShaderAttrFormat::F16x2),
+        (id!(color), DrawShaderAttrFormat::U8x4Norm),
+        (id!(params), DrawShaderAttrFormat::F16x2),
+        (id!(deck), DrawShaderAttrFormat::F32x1),
+        (id!(depth), DrawShaderAttrFormat::F16x2),
+        (id!(uv), DrawShaderAttrFormat::F16x2),
     ] {
         inputs.push(id, format.logical_slots(), format);
     }
@@ -191,8 +191,8 @@ fn typed_map_vertex_layouts_match_repr_c_records() {
 #[test]
 fn compact_then_f32_does_not_use_logical_slot_stride() {
     let mut inputs = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    inputs.push(live_id!(packed), 2, DrawShaderAttrFormat::U16x2Norm);
-    inputs.push(live_id!(value), 1, DrawShaderAttrFormat::F32x1);
+    inputs.push(id!(packed), 2, DrawShaderAttrFormat::U16x2Norm);
+    inputs.push(id!(value), 1, DrawShaderAttrFormat::F32x1);
     inputs.finalize();
     assert_eq!(inputs.inputs[0].byte_offset, 0);
     assert_eq!(inputs.inputs[1].byte_offset, 4);
@@ -203,18 +203,18 @@ fn compact_then_f32_does_not_use_logical_slot_stride() {
 fn legacy_vector_vertex_packed_layout_stays_twelve_f32_lanes() {
     let mut inputs = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
     for id in [
-        live_id!(x),
-        live_id!(y),
-        live_id!(uv),
-        live_id!(color),
-        live_id!(stroke_mult),
-        live_id!(stroke_dist),
-        live_id!(p0s),
-        live_id!(p12),
-        live_id!(p3c),
-        live_id!(param4),
-        live_id!(param5),
-        live_id!(zbias),
+        id!(x),
+        id!(y),
+        id!(uv),
+        id!(color),
+        id!(stroke_mult),
+        id!(stroke_dist),
+        id!(p0s),
+        id!(p12),
+        id!(p3c),
+        id!(param4),
+        id!(param5),
+        id!(zbias),
     ] {
         inputs.push(id, 1, DrawShaderAttrFormat::F32x1);
     }

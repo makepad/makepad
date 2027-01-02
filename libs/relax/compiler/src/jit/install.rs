@@ -216,15 +216,39 @@ impl Unit {
             // SAFETY: fresh entry code, named by no word yet.
             unsafe { os::mem::try_sync_icache_all(&spans, cancel) }.map_err(|e| e.to_string())?;
         }
-        for (i, id) in (first..first + n as u32).enumerate() {
-            let (table, entry) = (self.slots.table(id), entries.get(i).copied().unwrap_or(self.slots.thunk(id)));
-            let slot = SlotWord::of(&self.slots, id);
-            // SAFETY: the slot's stub, thunk and entry are synced and stay for the unit's life; the
-            // table word is this fresh slot's own.
-            unsafe { slot.commit_install(slot.version(), self.slots.stub(id), &[], cancel, || (table as *mut u64).write(entry)) }
-                .map_err(|e| format!("pool entry: {e:?}"))?;
-        }
-        Ok(())
+        let publish = |ids: std::ops::Range<usize>, cancel: &dyn relax_pool_wire::Cancel| -> Result<(), String> {
+            for i in ids {
+                let id = first + i as u32;
+                let (table, entry) = (self.slots.table(id), entries.get(i).copied().unwrap_or(self.slots.thunk(id)));
+                let slot = SlotWord::of(&self.slots, id);
+                if !slot.initialized() {
+                    if cancel.cancelled() { return Err(os::mem::CodeMemError::Cancelled.to_string()); }
+                    // SAFETY: the slot's stub, thunk and entry are synced and stay for the unit's life.
+                    // Nothing names the slot yet, and no two ranges share one.
+                    unsafe { slot.init_private_slot(entry); }
+                    continue;
+                }
+                // SAFETY: the slot's stub, thunk and entry are synced and stay for the unit's life; the
+                // table word is this fresh slot's own, and no two ranges share a slot.
+                unsafe { slot.commit_install(slot.version(), self.slots.stub(id), &[], cancel, || (table as *mut u64).write(entry)) }
+                    .map_err(|e| format!("pool entry: {e:?}"))?;
+            }
+            Ok(())
+        };
+        let workers = if n >= 4096 { crate::cache::image_workers() } else { 1 };
+        if workers <= 1 { return publish(0..n, cancel); }
+        // Each worker touches the fresh pages of its own range first. This thread hears `cancel`
+        // for all of them.
+        let per = n.div_ceil(workers);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        crate::pool::scope(|scope| {
+            let (publish, stop) = (&publish, &stop);
+            let jobs: Vec<_> = (per..n).step_by(per).map(|lo| scope.spawn(move || publish(lo..n.min(lo + per), stop))).collect();
+            let mut result = publish(0..per, cancel);
+            if result.is_err() { stop.store(true, Ordering::Release); }
+            for job in jobs { result = result.and(job.join().map_err(|_| "pool slot worker panicked")?); }
+            result
+        })
     }
 }
 
@@ -243,8 +267,8 @@ pub(super) fn compile_for_slots(options: &crate::options::Options, func: &relax_
     let dispatch = x64::Dispatch::Immutable;
     let mut c = x64::compile_dispatch(options, func, env, freq, dispatch)?;
     use relax_backend::rir::{Reloc, RelocAt, RelocKind};
-    c.relocs.extend(func.notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
-    if !func.inl.is_empty() && !c.pc_map.is_empty() {
+    c.relocs.extend(func.aux().notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
+    if !func.aux().inl.is_empty() && !c.pc_map.is_empty() {
         c.pc_map.extend(relax_backend::rir::inline_pc_entries(func));
     }
     Ok(c)
@@ -252,6 +276,23 @@ pub(super) fn compile_for_slots(options: &crate::options::Options, func: &relax_
 
 impl Default for CodeRefs {
     fn default() -> Self { Self { ids: Box::default(), ends: [0; 4] } }
+}
+
+impl CodeRefs {
+    /// [`CodeRefs::new`] of a list its owner fills again for the next body.
+    pub(super) fn collect(l: &mut RefList) -> Self {
+        let parts = [&mut l.slots, &mut l.taken, &mut l.data, &mut l.statics, &mut l.notes];
+        let mut ids = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+        let mut ends = [0; 5];
+        for (end, part) in ends.iter_mut().zip(parts) {
+            part.sort_unstable();
+            part.dedup();
+            ids.extend_from_slice(part);
+            *end = ids.len() as u32;
+        }
+        let [slots, taken, data, statics, _] = ends;
+        Self { ids: ids.into_boxed_slice(), ends: [slots, taken, data, statics] }
+    }
 }
 
 /// Taken with the actual tier inputs. A dispatch can change and return to the
@@ -303,11 +344,11 @@ impl TierTake {
 
 enum Publish<'l, 'a> {
     Body(Option<&'l mut CacheTier<'a>>),
+    /// A live edit's direct build: what it copied and was built from.
+    Patch { inlined: &'l [u32], digest: &'l std::sync::Arc<crate::gate::CodeDigest> },
     /// A staged build whose cache record was made with its original RIR.
     Spec { baseline: bool, inputs: &'l SpecInputs, digest: Option<&'l std::sync::Arc<crate::gate::CodeDigest>> },
-    Counted(TierTake),
-    Rearm,
-    Pool { take: TierTake, inlined: &'l [u32], digest: &'l std::sync::Arc<crate::gate::CodeDigest>, verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &'l dyn relax_pool_wire::Cancel },
+    Pool { take: TierTake, inlined: &'l [u32], digest: &'l std::sync::Arc<crate::gate::CodeDigest>, verdict: relax_pool_wire::TierVerdict, cancel: &'l dyn relax_pool_wire::Cancel },
 }
 
 /// What a batch of image installs reports, read once for the batch (publish_prelinked_at_fast).
@@ -326,21 +367,22 @@ impl PublishFlags {
 }
 
 impl Unit {
-    /// `pc_to_src` of a pc in slot `id`'s code.
-    pub(super) fn src_at(&self, id: u32, pc: u64) -> (u32, String) {
+    /// `pc_to_src` of a pc in slot `id`'s code. `pooled`: whether a pooled body's line table may be
+    /// read, which can wait for a lock.
+    pub(super) fn src_at(&self, id: u32, pc: u64, pooled: bool) -> (u32, String) {
         let f = &self.fns[id as usize];
-        let (base, map) = if pc >= f.code && pc < f.code + f.code_len as u64 {
-            (f.code, &f.meta().pc_map)
+        let (base, len, map) = if pc >= f.code && pc < f.code + f.code_len as u64 {
+            (f.code, f.code_len, &f.meta().pc_map)
         } else {
-            let mut found = (f.code, &f.meta().pc_map);
+            let mut found = (f.code, f.code_len, &f.meta().pc_map);
             for (c, l, m, _) in &f.history().prev {
                 if pc >= *c && pc < *c + *l as u64 {
-                    found = (*c, m);
+                    found = (*c, *l, m);
                 }
             }
             for (c, l, m, _) in &f.history().retired {
                 if pc >= *c && pc < *c + *l as u64 {
-                    found = (*c, m);
+                    found = (*c, *l, m);
                 }
             }
             found
@@ -348,6 +390,8 @@ impl Unit {
         let off = (pc - base) as u32;
         // no pc-map entry: the fn's file without a line (byte 0 would claim line 1:1)
         let Some(pos) = map.lookup(off) else {
+            let lines = if pooled { crate::jit::pool_demand::source_lines(self, id, base, len) } else { None };
+            if let Some(at) = lines.as_ref().and_then(|l| l.resolve(off).next()) { return (id, crate::jit::pool_demand::line_str(&at)); }
             return (id, self.prog.file_paths.get(f.file as usize).cloned().unwrap_or_else(|| "source position unknown".to_string()));
         };
         (id, self.pos_str(relax_backend::rir::pos_file(pos), pos as u32))
@@ -411,7 +455,7 @@ impl Unit {
             }
             let src = match (&nowait, &code_g) {
                 (None, _) => self.pc_to_src(*f),
-                (Some(_), Some(t)) => t.slot_at(*f).map(|id| self.src_at(id, *f)),
+                (Some(_), Some(t)) => t.slot_at(*f).map(|id| self.src_at(id, *f, false)),
                 (Some(_), None) => None,
             };
             match src {
@@ -428,14 +472,19 @@ impl Unit {
                     };
                     // the code version the pc is in (tier, origin, start; its number among the
                     // slot's bodies and when it went in): which optimised code ran
-                    let entry = |t: &CodeTables| t.entry_at(*f).map(|e| (e.0, t.kind_of(e.0), t.version_of(e.0)));
+                    let entry = |t: &CodeTables| t.entry_at(*f).map(|e| (e.0, e.1, t.kind_of(e.0), t.version_of(e.0)));
                     let at = match &code_g {
                         Some(t) => entry(&**t),
                         None => self.code.try_read().ok().and_then(|t| entry(&*t)),
                     };
-                    let (start, kind, version) = at.unwrap_or((fe.code, CodeKind::default(), None));
+                    let (start, len, kind, version) = at.unwrap_or((fe.code, fe.code_len, CodeKind::default(), None));
+                    // the inlined calls the pc is in, as `inspect` lists them
+                    let lines = if nowait.is_none() { crate::jit::pool_demand::source_lines(self, id, start, len) } else { None };
+                    let chain: Vec<String> = lines.iter().flat_map(|l| l.resolve((*f - start) as u32)).map(|l|
+                        format!("{{\"fn\":{:?},\"at\":{:?}}}", l.function.map_or_else(|| fe.name(), Into::into), crate::jit::pool_demand::line_str(&l))).collect();
+                    let chain = if chain.len() > 1 { format!(",\"inline_stack\":[{}]", chain.join(",")) } else { String::new() };
                     let version = version.map_or(String::new(), |(v, of, ms)| format!(",\"v\":{},\"of\":{},\"tiered_ms\":{}", v, of, ms));
-                    s.push_str(&format!("{{\"fn\":{:?},\"at\":{:?},\"off\":{},\"patch_gen\":{},\"tier\":{},\"code\":\"{} {} {:#x}\"{},\"frame\":{}}}", fe.name, loc, f.wrapping_sub(start), fe.patch_gen(), t1 as u8, kind.tier_name(), kind.origin_name(), start, version, fr))
+                    s.push_str(&format!("{{\"fn\":{:?},\"at\":{:?},\"off\":{},\"patch_gen\":{},\"tier\":{},\"code\":\"{} {} {:#x}\"{},\"frame\":{}{}}}", fe.name, loc, f.wrapping_sub(start), fe.patch_gen(), t1 as u8, kind.tier_name(), kind.origin_name(), start, version, fr, chain))
                 }
                 None => s.push_str(&format!("{{\"pc\":\"{:#x}\"}}", f)),
             }
@@ -532,19 +581,15 @@ impl Unit {
                 self.ip_summaries.invalidate(id);
                 if !self.aux {
                     unsafe { (*tier_rec(&self.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed) };
-                    tier_push(id, Q_RETIER, 0);
+                    tier_push(id, Q_RETIER);
                 }
             }
         }
         let before = self.fns[id as usize].code;
         let at = self.install_unchecked(id, Cow::Borrowed(code), relocs, &pc_map, gen)?;
         if gen == 0 && at != before && self.immutable_dispatch() {
-            // the pool's record of an O2 build, or of a verified rebuild (an O3 one: promote_pool_o3)
-            let kind = match code_as_now().map(|k| k.tier) {
-                Some(tier::O2) => Some(crate::cache::RecKind::O2),
-                Some(tier::O1 | tier::BASELINE) => Some(crate::cache::RecKind::O1Up),
-                _ => None,
-            };
+            // the pool's record of a verified rebuild (an O3 one: promote_pool_o3)
+            let kind = matches!(code_as_now().map(|k| k.tier), Some(tier::O1 | tier::BASELINE)).then_some(crate::cache::RecKind::O1Up);
             let record = kind.and_then(|kind| self.cache.as_ref()?.defer_record_as(self, id, code, relocs, pc_map, 0, kind, None));
             if let Some(record) = record { self.defer_cache_record(record); }
         }
@@ -576,6 +621,34 @@ impl Unit {
         };
         crate::borrowck::body::CheckedBody::item(&self.prog, d)?;
         Some((id, d))
+    }
+
+    /// Slot `id`'s owner checked now, unless this collection has its verdict: a precompile lowers a
+    /// body once, for good, so its verdict comes first. Only the shared part of the unit is read.
+    pub(super) fn certify_owner(&self, id: u32) -> Vec<crate::borrowck::event::GandalfEvent> {
+        let Some((_, d)) = self.borrowck_owner_slot(id).and_then(|owner| self.check_first_item(owner)) else { return Vec::new() };
+        let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
+        let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
+        crate::borrowck::lazy::check_before_run(&self.prog, &self.tcx, &src, d, epoch, None, None)
+    }
+
+    /// Whether slot `id`'s body passed the borrow checker, which checks it now if it has not yet: a
+    /// live edit builds a body once, so its verdict comes first. A body that failed still goes in with
+    /// its patch, which reports it (`commit_patch`) and is taken back when it settles.
+    pub(crate) fn certify(&self, id: u32) -> bool {
+        match self.verdict_state(id) {
+            Verdict::Clean => true,
+            Verdict::Pending if !specv_held() => {
+                self.certify_owner(id);
+                self.verdict_clean(id)
+            }
+            _ => false,
+        }
+    }
+
+    /// `certify`, and the slot's flag follows.
+    pub(super) fn certified(&self, id: u32) -> bool {
+        self.certify(id) && self.refresh_verified(id)
     }
 
     /// `--check-first`: slot `id`'s owner checked now (or its verdict from this run / the disk cache); the
@@ -616,36 +689,26 @@ impl Unit {
         self.install_candidate(id, code, relocs, pc_map, gen, Publish::Body(None))
     }
 
-    /// The sampling window is temporary but must own the same slot publication
-    /// as its snapshot. A refused install must not start a profile.
-    pub(super) fn install_counted(&mut self, id: u32, take: TierTake, c: &x64::Compiled) -> Result<u64, String> {
-        note_progress(PROGRESS_JIT);
-        let _kind = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
-        let at = self.install_candidate(id, Cow::Borrowed(&c.code), &c.relocs, &c.pc_map, 0, Publish::Counted(take))?;
-        if self.fns[id as usize].version == take.version { return Err("counted build refused".into()); }
-        Ok(at)
-    }
-
     #[cfg(test)]
     pub(super) fn install_pool_o3(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
-        map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64,
-        rearm: bool) -> Result<u64, String> {
+        map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64) -> Result<u64, String> {
         let take = TierTake::capture(self, id).ok_or("pool source changed")?;
-        self.promote_pool_o3(id, take, code, relocs, map, 0, inlined, &[], digest, profile_gen, rearm)
+        self.promote_pool_o3(id, take, aot_class::is_full(self, id), code, relocs, map, 0, inlined, &[], digest, profile_gen)
     }
 
-    pub(super) fn promote_pool_o3(&mut self, id: u32, take: TierTake, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
+    /// `full`: a build in full, by the function's mark or this run's samples.
+    pub(super) fn promote_pool_o3(&mut self, id: u32, take: TierTake, full: bool, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
         map: &[(u32, u64)], used_features: u64, inlined: &[u32], nounwind: &[(u32, bool)],
-        digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64, rearm: bool) -> Result<u64, String> {
+        digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64) -> Result<u64, String> {
         let gate = self.hydrate.clone();
         let _source = take.pin(self, id, &gate)?;
         let origin = if profile_gen == 0 { origin::O3_BASELINE } else { origin::FRESH };
-        let verdict = self.pool_candidate(id, CodeKind::new(tier::O3, origin), false, false, profile_gen)
+        let verdict = self.pool_candidate(id, CodeKind::new(tier::O3, origin), full, false, false, profile_gen)
             .ok_or("unsupported pool O3")?;
         let f = &self.fns[id as usize];
         let first = !self.aux && !f.is_compiled() && f.patch_gen() == 0 && !matches!(f.key(), FnKey::Ctfe(_));
         let at = self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict,
-            rearm, &relax_pool_wire::NeverCancel)?;
+            &relax_pool_wire::NeverCancel)?;
         // An O3 first build skips install_compiled_inner. The startup recorder
         // uses first installs to distinguish startup calls from shutdown work.
         if first { order_install(self, id); }
@@ -654,7 +717,7 @@ impl Unit {
         if self.fns[id as usize].patch_gen() != 0 || self.fns[id as usize].version != take.version + 1
             || self.fns[id as usize].code != at || PATCH_EPOCH.load(Ordering::SeqCst) != take.epoch { return Ok(at); }
         let record = self.cache.as_ref().and_then(|c| {
-            if profile_gen == 0 { c.defer_record_o3_baseline(self, id, code, relocs, map, used_features, inlined, nounwind, digest.clone()) }
+            if profile_gen == 0 { c.defer_record_o3_baseline(self, id, full, code, relocs, map, used_features, inlined, nounwind, digest.clone()) }
             else { c.defer_record_o3(self, id, code, relocs, map, used_features, inlined, nounwind, digest.clone()) }
         });
         if let Some(record) = record {
@@ -668,47 +731,33 @@ impl Unit {
     #[cfg(test)]
     pub(crate) fn install_pool_body(&mut self, id: u32, version: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
         map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>,
-        verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
+        verdict: relax_pool_wire::TierVerdict, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
         let take = TierTake::capture(self, id).ok_or("pool source changed")?;
         if take.version != version { return Err("stale pool version".into()); }
-        self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict, rearm, cancel)
+        self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict, cancel)
     }
 
     /// Owner-side install of a verified immutable build. The caller has
     /// validated the family, dependencies and profile lineage for this version.
-    /// A counter replacement requires the owner's T_REARMING claim.
     fn install_pool_take(&mut self, id: u32, take: TierTake, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
         map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>,
-        verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
+        verdict: relax_pool_wire::TierVerdict, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
         if !self.immutable_dispatch() || id as usize >= self.fns.len() || self.fns[id as usize].version != take.version
             || cancel.cancelled() || inlined.iter().any(|&i| i as usize >= self.fns.len())
         {
             return Err("stale or cancelled pool build".into());
         }
-        let origin = if verdict.rank == relax_pool_wire::TierRank::O3Baseline { origin::O3_BASELINE } else { origin::FRESH };
+        let origin = if verdict.rank.is_baseline_o3() { origin::O3_BASELINE } else { origin::FRESH };
         let kind = CodeKind::from_pool_tier(verdict, origin).ok_or("invalid pool verdict")?;
-        if self.pool_candidate(id, kind, false, verdict.capped, verdict.profile_gen) != Some(verdict)
-            || rearm && (!self.pool_counts(verdict) || unsafe { (*tier_rec(&self.slots, id).add(3)).load(Ordering::Acquire) } != T_REARMING)
-        {
+        let full = verdict.rank == relax_pool_wire::TierRank::O3Full;
+        if self.pool_candidate(id, kind, full, false, verdict.capped, verdict.profile_gen) != Some(verdict) {
             return Err("ineligible or superseded pool build".into());
         }
         let _kind = code_as(kind);
         let at = self.install_candidate(id, Cow::Borrowed(code), relocs, map, 0,
-            Publish::Pool { take, inlined, digest, verdict, rearm, cancel })?;
+            Publish::Pool { take, inlined, digest, verdict, cancel })?;
         if self.fns[id as usize].version == take.version { return Err("pool build refused".into()); }
-        if !rearm && verdict.rank == relax_pool_wire::TierRank::O3Baseline && self.pool_counts(verdict) {
-            self.arm_after_patch(id, at);
-        }
         Ok(at)
-    }
-
-    /// Replace a compiled body under the owner's T_REARMING claim. Only the new
-    /// counter goes into the live slot, never the bare body between two stubs.
-    #[track_caller]
-    pub(super) fn install_with_rearm(&mut self, id: u32, c: &x64::Compiled) -> Result<u64, String> {
-        note_progress(PROGRESS_JIT);
-        debug_assert!(self.fns[id as usize].is_compiled());
-        self.install_candidate(id, Cow::Borrowed(&c.code), &c.relocs, &c.pc_map, 0, Publish::Rearm)
     }
 
     #[track_caller]
@@ -745,20 +794,19 @@ impl Unit {
     #[track_caller]
     fn install_code_refs(&mut self, id: u32, mut bytes: Cow<'_, [u8]>, relocs: &[relax_backend::rir::RelocAt], refs: CodeRefs, pc_map: &[(u32, u64)], gen: u32, publish: Publish<'_, '_>) -> Result<u64, String> {
         let _cost_install = relax_codegen::fncost::phase(6);
-        let take = match &publish { Publish::Pool { take, .. } | Publish::Counted(take) => Some(*take), _ => None };
+        let take = match &publish { Publish::Pool { take, .. } => Some(*take), _ => None };
+        let patched = match &publish { Publish::Patch { inlined, digest } => Some((*inlined, *digest)), _ => None };
         let staged = match &publish { Publish::Spec { inputs, digest, .. } => Some((*inputs, *digest)), _ => None };
-        let (mut link, rearm, optimized, cancel) = match publish {
-            Publish::Body(link) => (link, false, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
-            Publish::Counted(_) | Publish::Spec { .. } => (None, false, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
-            Publish::Rearm => (None, true, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
-            Publish::Pool { inlined, digest, verdict, rearm, cancel, .. } => (None, rearm, Some((inlined, digest, verdict)), cancel),
+        let (mut link, optimized, cancel) = match publish {
+            Publish::Body(link) => (link, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
+            Publish::Spec { .. } | Publish::Patch { .. } => (None, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
+            Publish::Pool { inlined, digest, verdict, cancel, .. } => (None, Some((inlined, digest, verdict)), cancel),
         };
         let pool = self.immutable_dispatch();
         if pool { self.name_pool_slots([id])?; }
         let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
         let mut verdict = None;
         let mut promotion = false;
-        let mut retire_counted = false;
         let expected = if pool {
             if gen != 0 { crate::invalid::check_terminal(self)?; }
             let f = &self.fns[id as usize];
@@ -780,23 +828,17 @@ impl Unit {
                 return Err(format!("pool body refers to slot {c}, which has no dispatch entry"));
             }
             let current = if gen == 0 { self.pool_incumbent(id) } else { None };
-            if matches!(kind.tier, tier::COUNTED | tier::O3) && take.is_none() && self.hydrate.pool_bridge().is_some() {
+            if kind.tier == tier::O3 && take.is_none() && patched.is_none() && self.hydrate.pool_bridge().is_some() {
                 return Err("missing pool tier snapshot".into());
             }
-            if kind.tier == tier::COUNTED {
-                if !self.pool_verdict(id).is_some_and(|v| self.pool_counts(v)) || !self.o3_allowed(id) {
-                    return Err("pool slot cannot enter counting".into());
-                }
-            } else {
-                // (probes make the body this process's alone, whatever its tier)
-                let v = if f.is_instrumented(Ordering::Acquire) { None }
-                    else if let Some((inputs, _)) = staged {
-                        self.pool_candidate_with_unverified(id, kind, inputs.unverified, inputs.provisional, false, 0)
-                    } else { optimized.map(|o| o.2).or_else(|| self.pool_candidate(id, kind, false, false, 0)) };
-                if !pool_installs(v, current, kind) { return Err("ineligible or superseded pool tier".into()); }
-                promotion = current.zip(v).is_some_and(|(old, new)| old.rank < new.rank);
-                verdict = v;
-            }
+            // (probes make the body this process's alone, whatever its tier)
+            let v = if f.is_instrumented(Ordering::Acquire) { None }
+                else if let Some((inputs, _)) = staged {
+                    self.pool_candidate_with_unverified(id, kind, aot_class::is_full(self, id), inputs.unverified, inputs.provisional, false, 0)
+                } else { optimized.map(|o| o.2).or_else(|| self.pool_candidate(id, kind, aot_class::is_full(self, id), false, false, 0)) };
+            if !pool_installs(v, current, kind) { return Err("ineligible or superseded pool tier".into()); }
+            promotion = current.zip(v).is_some_and(|(old, new)| old.rank < new.rank);
+            verdict = v;
             let slot = SlotWord::of(&self.slots, id);
             if !slot.initialized() { return Err("unlinked pool slot".into()); }
             let dispatch = slot.version();
@@ -821,16 +863,7 @@ impl Unit {
         } else if link.as_ref().is_some_and(|l| l.turn.is_none()) {
             self.fold_linked_copies();
         }
-        let turn = link.as_mut().and_then(|l| l.turn.as_deref_mut());
-        let timestamp = turn.as_ref().map(|t| t.timestamp);
-        if let Some(turn) = turn {
-            if self.prog.session.options.live {
-                let _slots = crate::zone_alloc::slots();
-                turn.copies.guard_reads(self, guard_symbols(relocs));
-            }
-        } else {
-            note_code_guard_reads(self, relocs);
-        }
+        let timestamp = link.as_ref().and_then(|l| l.turn.as_deref()).map(|t| t.timestamp);
         // the slots its hot sites call through their body words, past their entry marks, are
         // reached with it (noted before it can run; the O3 install and the links note their own)
         if !self.aux && relocs.iter().any(|r| matches!(r.target, relax_backend::rir::Reloc::Body(_))) {
@@ -859,14 +892,14 @@ impl Unit {
         let redirect = if interp || self.prog.session.options.no_codegen { Some(self.no_codegen_target(code, relocs, &self.fns[id as usize].name())?) } else { None };
         // (code is append-only: a replaced version stays mapped, twins' too; code that may be
         // invalidated -- a patch generation's, a module's -- has pages of its own: invalid.rs)
-        let group = if redirect.is_none() { crate::invalid::group_of(self, id, gen, optimized.map_or(&[][..], |o| o.0)) } else { None };
+        let group = if redirect.is_none() { crate::invalid::group_of(self, id, gen, optimized.map(|o| o.0).or(patched.map(|p| p.0)).unwrap_or_default()) } else { None };
         let turn = link.as_ref().and_then(|l| l.turn.as_deref());
         // Only a checked worker hit in the warm walk can lend its text.
-        // Counters, provisional tiers, aliases, twins, live edits and
+        // Aliases, twins, live edits and
         // coverage may all replace a target before a turn finishes.
         let f = &self.fns[id as usize];
         let defer = turn.is_some() && self.defer_link_edges && matches!(bytes, Cow::Borrowed(_))
-            && link.as_ref().is_some_and(|l| l.tier1.is_some() && !l.provisional && !l.seeding)
+            && link.as_ref().is_some_and(|l| l.tier1.is_some())
             && redirect.is_none() && group.is_none() && gen == 0 && !code.is_empty()
             && !f.is_compiled() && !f.is_borrowed() && !self.aliased_by.contains_key(&id)
             && !matches!(*f.key(), FnKey::Plain(_) | FnKey::Ctfe(_) | FnKey::Sandbox(_))
@@ -899,25 +932,16 @@ impl Unit {
             (None, None, None, Cow::Owned(buf)) => self.emit_linked_mut(&mut buf[..unwind.code_len], relocs)?,
             (None, group, _, buf) => self.emit_grouped(group, &buf[..unwind.code_len], relocs)?,
         };
-        let stub = if rearm {
-            let rec = tier_rec(&self.slots, id);
-            // SAFETY: the owner holds the tier claim and the freshly placed body is resident.
-            unsafe {
-                debug_assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_REARMING);
-                Some(self.emit_single_count_stub(id, rec, at, unwind.code_len as u64).ok_or("cannot rearm counter")?)
-            }
-        } else { None };
         // All fallible placement is done. Register inlined copies and verdict
         // dependencies before publishing the entry to running threads.
         let linked_pc = if let Some(link) = link.as_mut() {
             if let Some(inl) = &link.tier1 {
                 // SAFETY: this is the owner, before the slot's first publication.
                 unsafe {
-                    cached_tier1_inner(self, id, inl, &link.kept, link.seeding, link.turn.as_deref_mut(), note_inlined_copy);
+                    cached_tier1_inner(self, id, inl, &link.kept, false, link.turn.as_deref_mut(), note_inlined_copy);
                     twin_stored(self, id, true);
                 }
             }
-            if link.o2 { unsafe { o2_cached(self, id) }; }
             link.installed = true;
             Some(std::mem::take(&mut link.pc_map))
         } else { None };
@@ -935,10 +959,12 @@ impl Unit {
             // Only a direct build can borrow the slot's current lowering.
             let (slots, digest) = if let Some((inputs, digest)) = staged {
                 (&*inputs.inlined, Some(digest.cloned()))
+            } else if let Some((inlined, digest)) = patched {
+                (inlined, Some(Some(digest.clone())))
             } else {
                 let rir = self.fns[id as usize].meta().rir.as_ref().filter(|_| code_as_now().is_none_or(|k|
                     !matches!(k.origin, origin::CACHE | origin::IMAGE) && !matches!(k.tier, tier::O3 | tier::STUB)));
-                (rir.map_or(&[][..], |r| r.inl_slots.as_slice()), rir.map(|r| crate::gate::keeping().then(|| crate::gate::of_func(r))))
+                (rir.map_or(&[][..], |r| r.aux().inl_slots.as_slice()), rir.map(|r| crate::gate::keeping().then(|| crate::gate::of_func(r))))
             };
             let mut inlined: Vec<_> = slots.iter().copied().map(Callee::from_slot).collect();
             if let Some((ids, _, _)) = optimized { inlined.extend(ids.iter().copied().map(Callee::from_slot)); }
@@ -948,14 +974,6 @@ impl Unit {
             let digest = digest.map(|d| (d, crate::gate::DigestOrigin::Built));
             {
                 let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
-                let f = &self.fns[id as usize];
-                if pool && gen > 0 {
-                    // A patch ends the sampling window. Keep its PCs for live frames,
-                    // but rollback must resume the durable body and its certificate.
-                    retire_counted = f.is_compiled() && tables.kind_of(f.code).tier == tier::COUNTED;
-                } else if !pool && gen == 0 && kind.tier == tier::O2 && kind.origin == origin::FRESH {
-                    promotion = f.is_compiled() && matches!(tables.kind_of(f.code).tier, tier::BASELINE | tier::O1);
-                }
                 tables.install_body(at, code.len() as u32, id, unwind.host, unwind.part, kind, twin,
                     linked_inlined.or_else(|| (!inlined.is_empty()).then_some(inlined.as_slice())),
                     optimized.map(|o| (Some(o.1.clone()), if kind.tier == tier::O3 { crate::gate::DigestOrigin::O3 } else { crate::gate::DigestOrigin::Built })).or(linked_digest).or(digest), Some(refs), link.as_ref().and_then(|l| l.turn.as_ref())
@@ -973,7 +991,6 @@ impl Unit {
             if let Some((digest, origin)) = linked_digest { tables.note_digest(at, digest, origin); }
         }
         if let Some(expected) = expected {
-            if let Some(stub) = stub { spans.push((stub, x64::COUNT_STUB_SIZE)); }
             if let Some(v) = verdict {
                 let mut groups = self.code_groups.lock().unwrap_or_else(|e| e.into_inner());
                 crate::zone_alloc::kept_with(|| groups.pool_tiers.insert(at, v));
@@ -984,25 +1001,20 @@ impl Unit {
             let idle = verdict.is_some_and(|v| self.pool_loop_idle(v));
             let slot = SlotWord::of(&self.slots, id);
             // SAFETY: placed spans and all code tables are resident. The owner
-            // holds the semantic version, and T_REARMING for a stub replacement.
+            // holds the semantic version.
             unsafe {
-                slot.commit_install(expected, stub.unwrap_or(at), &spans, cancel, || {
+                slot.commit_install(expected, at, &spans, cancel, || {
                     if let Some(v) = verdict {
                         self.set_pool_rank(id, Some(v.rank));
                         self.reset_pool_loop(id, idle);
                     }
-                    if let Some(stub) = stub {
-                        self.record_rearm_bytes(id, at, stub, code.len() as u64);
-                    } else if let Some(v) = verdict.filter(|v| v.profile_present || v.capped
-                        || v.rank == relax_pool_wire::TierRank::O3Baseline && !self.pool_counts(*v))
+                    if let Some(v) = verdict.filter(|v| v.profile_present || v.capped
+                        || v.rank.is_baseline_o3() && !self.pool_counts(*v))
                     {
-                        // Retire the lower tier's stub. A baseline with no PGO
-                        // has neither a queued pick nor a counter to resume.
+                        // It has no other tier to go to: no queued pick to resume.
                         let rec = tier_rec(&self.slots, id);
                         let next = if v.profile_present || v.capped { T_QUEUED } else { 0 };
-                        let state = (*rec.add(3)).swap(next, Ordering::SeqCst);
-                        if state == T_FINAL || is_unfinal_tok(state) { FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed); }
-                        (*rec.add(2)).store(0, Ordering::Release);
+                        (*rec.add(3)).store(next, Ordering::SeqCst);
                         (*rec.add(1)).store(at, Ordering::Release);
                     }
                 })
@@ -1020,8 +1032,7 @@ impl Unit {
             let row = (f.code, f.code_len, old_map, f.patch_gen());
             crate::zone_alloc::slots_with(|| {
                 let history = f.meta_mut().history.get_or_insert_with(Default::default);
-                let versions = if retire_counted { &mut history.retired } else { &mut history.prev };
-                versions.push(row);
+                history.prev.push(row);
             });
         } else if gen > 0 {
             // a patch group's first code for a slot: rolling it back restores the lazy stub
@@ -1070,20 +1081,16 @@ impl Unit {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
         if !defer || !queue_link_word(self, id, at) {
-            let entry = stub.unwrap_or(at);
-            if !pool {
-                if let Some(stub) = stub { self.record_rearm(id, at, stub); }
-                SlotWord::of(&self.slots, id).store(entry, Ordering::SeqCst);
-            }
+            if !pool { SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst); }
             // SPCS: the exemplar's aliases follow its new code. A live edit
             // has detached aliases before installing their own code.
-            self.propagate_aliases(id, entry);
+            self.propagate_aliases(id, at);
             // SPEC-V: a base borrowing this twin follows it.
             if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
                 self.follow_twin(id);
             }
         }
-        if TWINS_RAN.load(Ordering::Relaxed) > 0 && !INSTALLING_MANIFEST.with(|f| f.get())
+        if TWINS_RAN.load(Ordering::Relaxed) > 0
             && code_as_now().is_none_or(|k| k.tier != tier::STUB && k.origin != origin::CACHE) {
             self.borrow_callees(relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) => Some(c), _ => None }));
         }
@@ -1115,7 +1122,7 @@ impl Unit {
         let src: std::sync::Arc<dyn lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
         if borrowck_discovery() { lazy::note_program(options, &src, epoch); }
         // A live patch's check is wanted until its group is settled.
-        if note.rank == Some(lazy::RANK_EDIT) && group > 0 {
+        if note.rank == Some(lazy::RANK_EDIT) && group > 0 && !self.verdict_clean(owner) {
             lazy::want(&src, note.def, note.args.clone(), group);
         }
         lazy::note_compiled(options, &src, note);
@@ -1483,12 +1490,11 @@ impl Unit {
     #[cfg(test)]
     pub(super) fn publish_prelinked_at(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64) {
         let flags = PublishFlags::of(self);
-        self.publish_prelinked_at_fast(id, at, len, pc_map, now_unix_ns, true, flags);
+        self.publish_prelinked_at_fast(id, at, len, pc_map, now_unix_ns, flags);
     }
 
-    /// `publish_prelinked_at` for the startup image's batch: `write_word` false leaves the
-    /// slot word to arm_prelinked (its count stub); `flags` are read once for the batch.
-    pub(super) fn publish_prelinked_at_fast(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64, write_word: bool, flags: PublishFlags) {
+    /// `publish_prelinked_at` for the startup image's batch: `flags` are read once for it.
+    pub(super) fn publish_prelinked_at_fast(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64, flags: PublishFlags) {
         assert!(!self.immutable_dispatch(), "legacy prelink cannot publish a pool body");
         let f = &mut self.fns[id as usize];
         f.code = at;
@@ -1501,9 +1507,7 @@ impl Unit {
         if self.fns[id as usize].take_borrowed() {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
-        if write_word {
-            SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
-        }
+        SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
         if !self.aliased_by.is_empty() { self.propagate_aliases(id, at); }
         if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
             self.follow_twin(id);
@@ -1517,13 +1521,11 @@ impl Unit {
         use relax_pool_wire::TierRank;
         let f = &self.fns[id as usize];
         f.set_base_code(rank == Some(TierRank::InternalBase), Ordering::Relaxed);
-        f.set_cached_o2(rank == Some(TierRank::O2), Ordering::Relaxed);
         f.set_o3(rank == Some(TierRank::O3Pgo), Ordering::Release);
-        f.set_o3_baseline(rank == Some(TierRank::O3Baseline), Ordering::Release);
+        f.set_o3_baseline(rank.is_some_and(TierRank::is_baseline_o3), Ordering::Release);
     }
 
-    /// A retired counter names the replaced generation's address. Recover the
-    /// restored body's tier and counting decision from its own certificate.
+    /// The restored body's tier, from its own certificate.
     fn restore_pool_tier(&mut self, id: u32) {
         let verdict = self.pool_verdict(id);
         self.set_pool_rank(id, verdict.map(|v| v.rank));
@@ -1531,8 +1533,7 @@ impl Unit {
             self.reset_pool_loop(id, self.pool_loop_idle(v));
             self.fns[id as usize].set_unverified(!v.verified, Ordering::Release);
             if v.profile_present || v.capped {
-                // SAFETY: reset_retired_counter has revoked the old token and
-                // installed the restored address in this owner's tier record.
+                // SAFETY: reset_retired_counter has installed the restored address in this owner's tier record.
                 unsafe { (*tier_rec(&self.slots, id).add(3)).store(T_QUEUED, Ordering::Release); }
             } else if self.pool_counts(v) {
                 self.arm_pool_counters([(id, self.fns[id as usize].code)]);
@@ -1593,27 +1594,27 @@ impl Unit {
         }
     }
 
-    /// Revoke the old counter token before exposing a new body to rt_hot.
-    /// A late recount cannot then pair the new body with a retired stub.
+    /// Slot `id`'s tier record goes back to idle for its code as it is now.
     pub(crate) fn reset_retired_counter(&mut self, id: u32) {
         if self.tier1.is_some() {
             let rec = tier_rec(&self.slots, id);
-            let prev_st = unsafe {
-                // SAFETY: the owner holds the slot and its resident tier record.
-                let prev_st = (*rec.add(3)).swap(0, Ordering::SeqCst);
-                if prev_st == T_FINAL || is_unfinal_tok(prev_st) {
-                    FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
-                }
-                (*rec.add(2)).store(0, Ordering::SeqCst);
+            // SAFETY: the owner holds the slot and its resident tier record.
+            let was = unsafe {
+                let was = (*rec.add(3)).swap(0, Ordering::SeqCst);
                 (*rec.add(1)).store(self.fns[id as usize].code, Ordering::SeqCst);
-                prev_st
+                was
             };
-            if prev_st != 0 {
-                COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
-                bail_done(self as *mut Unit, id);
-            }
+            if was != 0 { bail_done(self as *mut Unit, id); }
         }
-        self.frequency_profiles.remove(&id);
+    }
+
+    /// Slot `id` runs O3 code: its calls are not counted.
+    fn retire_counter(&mut self, id: u32) {
+        self.reset_retired_counter(id);
+        if self.tier1.is_some() {
+            // SAFETY: the owner holds the slot and its resident tier record.
+            unsafe { (*tier_rec(&self.slots, id).add(3)).store(T_QUEUED, Ordering::SeqCst); }
+        }
     }
 
     /// Rolls back every slot installed by patch group `gen`. Their cached RIR is dropped,
@@ -1644,14 +1645,17 @@ impl Unit {
             f.meta_mut().patch_gen = prev.3;
             f.meta_mut().rir = None;
             f.set_o3_baseline(false, Ordering::Relaxed);
+            // (a version a layout patch invalidated never runs again: built anew)
+            let live = crate::stale::lookup(prev.0).is_none();
+            let o3 = !pool && live && prev.1 > 0 && self.code.read().unwrap_or_else(|e| e.into_inner()).kind_of(prev.0).tier == tier::O3;
+            f.set_o3(o3, Ordering::Relaxed);
             // SPEC-V: the previous code is what ran before the group (its own status is rebuilt with it)
             f.set_unverified(false, Ordering::Relaxed);
             f.version += 1;
             if prev.1 == 0 {
                 f.set_compiled(false);
             }
-            // (a version a layout patch invalidated never runs again: built anew)
-            if crate::stale::lookup(prev.0).is_none() {
+            if live {
                 SlotWord::of(&self.slots, id as u32).store(prev.0, Ordering::SeqCst);
                 if f.is_compiled() {
                     realtime_seen(id as u32, true);
@@ -1662,7 +1666,7 @@ impl Unit {
             } else {
                 self.stub_if_invalidated(id as u32);
             }
-            self.reset_retired_counter(id as u32);
+            if o3 { self.retire_counter(id as u32) } else { self.reset_retired_counter(id as u32) }
             if matches!(*self.fns[id].key(), FnKey::Plain(_)) {
                 self.follow_twin(id as u32);
             }
@@ -1675,43 +1679,6 @@ impl Unit {
             crate::invalid::invalidate(self, |g| g.gen() == gen, gen, "invalidated code", None, "patch rolled back");
         }
         out
-    }
-
-    /// Tier 4 (superopt): verified superoptimised machine code for slot `id`, installed as O3
-    /// code linked from a cache (no RIR, no pc map, no unwind trailer: leaf code). The code it
-    /// replaces stays the slot's previous version (`superopt_rollback`). Err: the install was
-    /// refused (a forwarder, a lean code window) or failed.
-    pub(crate) fn install_superopt(&mut self, id: u32, code: &[u8]) -> Result<u64, String> {
-        let before = self.fns[id as usize].code;
-        let at = {
-            let _as = code_as(CodeKind::new(tier::O3, origin::CACHE));
-            self.install_unchecked(id, Cow::Borrowed(code), &[], &[], 0)?
-        };
-        if at == before {
-            return Err("the slot kept its code (a forwarder or a lean code window)".to_string());
-        }
-        self.fns[id as usize].set_o3(true, Ordering::Relaxed);
-        Ok(at)
-    }
-
-    /// Gives slot `id` back the code its last install replaced (superopt's rollback: the O3 code
-    /// a Tier-4 body replaced). False: no previous version.
-    pub(crate) fn superopt_rollback(&mut self, id: u32) -> bool {
-        if self.immutable_dispatch() { return false; }
-        let f = &mut self.fns[id as usize];
-        let Some(prev) = f.meta_mut().history.as_mut().and_then(|h| h.prev.pop()) else { return false };
-        if prev.1 == 0 {
-            f.meta_mut().history.as_mut().unwrap().prev.push(prev);
-            return false;
-        }
-        f.code = prev.0;
-        f.code_len = prev.1;
-        f.meta_mut().pc_map = prev.2;
-        f.meta_mut().patch_gen = prev.3;
-        f.version += 1;
-        SlotWord::of(&self.slots, id).store(prev.0, Ordering::SeqCst);
-        self.propagate_aliases(id, prev.0);
-        true
     }
 }
 
@@ -1882,31 +1849,6 @@ unsafe fn cached_tier1_inner<T: Copy + Into<Callee>>(
     u.stats.tier1_cached += 1;
 }
 
-/// The code run-ahead O3 linked for slot `id`, handed on as a lookup's: the cache says of it
-/// what it said at the link (LinkedAhead). None: there is none (or a verifying run, which looks up
-/// again).
-pub(super) fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<crate::cache::LinkedRow<'static>> {
-    if !u.fns[id as usize].meta().spec.as_ref().is_some_and(|s| s.deferred.is_some()) || !u.cache.as_ref().is_some_and(|c| !matches!(c.mode, crate::cache::Mode::Verify)) {
-        return None;
-    }
-    let SpecCode { code, map: SpecMap::Linked(map), relocs, digest, deferred, .. } = *u.fns[id as usize].meta_mut().spec.take()? else {
-        unreachable!("only a cache link defers its tier metadata")
-    };
-    let (c, d) = (u.cache.as_mut()?, deferred?);
-    let LinkedAhead { callees, tier1, o2, provisional } = *d;
-    let (tier1, kept) = match tier1 {
-        Some((inlined, kept)) => (Some(inlined), kept),
-        None => (None, Vec::new()),
-    };
-    c.last_callees = callees;
-    c.last_tier1 = tier1;
-    c.last_kept = kept;
-    c.last_digest = digest;
-    c.last_o2 = o2;
-    c.last_provisional = provisional;
-    Some((crate::cache::LinkedText { bytes: code.into(), refs: None, unwind: None }, map, relocs))
-}
-
 /// The callable body of an installed slot. A damaged alias must re-enter the build
 /// path: handing its own lazy stub back to that stub would loop forever.
 fn installed_target(u: &mut Unit, id: u32) -> Option<u64> {
@@ -2003,7 +1945,7 @@ pub(crate) struct LinkTurn {
     pub(super) far: FarBranches,
     timestamp: u64,
     installed_ms: u32,
-    copies: PrelinkCopyBatch<'static>,
+    copies: PrelinkCopyBatch,
     kept: Vec<u32>,
     census: Option<LinkCensus>,
     borrowck: Option<Vec<u32>>,
@@ -2016,7 +1958,7 @@ impl LinkTurn {
     pub(crate) unsafe fn new(up: *mut Unit) -> Self {
         let u = &*up;
         Self { up, timestamp: Unit::first_code_timestamp(), installed_ms: crate::clock::ms_since_start() as u32,
-            copies: PrelinkCopyBatch::for_turn(u),
+            copies: PrelinkCopyBatch::for_turn(),
             far: FarBranches::default(), kept: Vec::new(), indexed: Vec::new(), census: relax_codegen::exec_census::active().then(LinkCensus::default),
             borrowck: crate::borrowck::lazy::gandalf_enabled(&u.prog.session.options).then(Vec::new) }
     }
@@ -2089,7 +2031,6 @@ impl Drop for LinkTurn {
 #[derive(Default)]
 struct CacheTier<'a> {
     turn: Option<&'a mut LinkTurn>,
-    provisional: bool,
     refs: Option<CodeRefs>,
     unwind: Option<SplitUnwindInfo>,
     pc_map: PcMap,
@@ -2097,7 +2038,6 @@ struct CacheTier<'a> {
     digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
     kept: Vec<u32>,
     o2: bool,
-    seeding: bool,
     installed: bool,
 }
 
@@ -2133,7 +2073,7 @@ unsafe fn ready_slot(up: *mut Unit, id: u32, checked: Option<crate::cache::Check
     }
     SPEC_UNIT.store(up, Ordering::Release);
     // linked from the disk cache ahead by a speculative worker: install it as it is
-    if u.fns[id as usize].meta().spec.as_ref().is_some_and(|s| !s.record && s.deferred.is_none()) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
+    if u.fns[id as usize].meta().spec.as_ref().is_some_and(|s| !s.record) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
         if let Some(spec) = u.fns[id as usize].meta_mut().spec.take() {
             let SpecCode { code, map, relocs, digest, .. } = *spec;
             u.reload_specs.remove(&id);
@@ -2146,17 +2086,12 @@ unsafe fn ready_slot(up: *mut Unit, id: u32, checked: Option<crate::cache::Check
     // start's cache opened with no code store: the lookup could only miss, and it computes the
     // slot's cache key on the main thread's path; the key is made when the entry is recorded
     // (the program's store: a macro world's unit has its own)
-    let walking = checked.is_some();
-    let cached = match take_linked_ahead(u, id) {
-        hit @ Some(_) => hit,
-        None if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() && !u.aux => None,
-        None => {
-            let checked = checked.map(|row| match turn.as_deref_mut() {
-                Some(t) => row.with_turn(t),
-                None => row,
-            });
-            cache_lookup_checked(up, id, checked)
-        }
+    let cached = if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() && !u.aux { None } else {
+        let checked = checked.map(|row| match turn.as_deref_mut() {
+            Some(t) => row.with_turn(t),
+            None => row,
+        });
+        cache_lookup_checked(up, id, checked)
     };
     // SPCS: the lookup found the alias an earlier run's instance made (KIND_ALIAS), not code
     let alias = if cached.is_none() { (&mut *up).cache.as_mut().and_then(|c| c.last_alias.take()) } else { None };
@@ -2189,40 +2124,16 @@ unsafe fn ready_slot(up: *mut Unit, id: u32, checked: Option<crate::cache::Check
                 return Ready::Code(install_compiled(up, id, &fresh, fmap, &relocs, Some(used_features), None));
             }
         }
-        // linked from the cache: nothing to record; its cached callees get linked ahead
-        let callees = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_callees)).unwrap_or_default();
-        let seeding = INSTALLING_MANIFEST.with(|f| f.get());
-        let provisional = (&mut *up).cache.as_mut().and_then(|c| c.last_provisional.take());
+        // linked from the cache: nothing to record
         let mut link = CacheTier {
-            turn, pc_map: map, refs: code.refs, unwind: code.unwind, provisional: provisional.is_some(),
+            turn, pc_map: map, refs: code.refs, unwind: code.unwind,
             digest: Some(((&mut *up).cache.as_mut().and_then(|c| c.last_digest.take()), crate::gate::DigestOrigin::CacheLink)),
             tier1: (&mut *up).cache.as_mut().and_then(|c| c.last_tier1.take()),
             kept: (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default(),
             o2: (&mut *up).cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)),
-            seeding, installed: false,
+            installed: false,
         };
         let a = install_compiled_inner(up, id, code.bytes, Vec::new(), crelocs.into(), None, None, Publish::Body(Some(&mut link)));
-        if !link.installed { return Ready::Code(a); }
-        let t1 = link.tier1;
-        // Tier 4: verified superoptimised code replaces O3 code linked from the disk cache too
-        if t1.is_some() {
-            crate::superopt::jit_link::on_o3_installed(up, id);
-        }
-        // an entry an earlier run made from an unverified lowering (it calls SPEC-V twins): its
-        // verified O1 rebuild becomes the entry (o1v_begin checks the verdict)
-        if !seeding {
-            let u = &*up;
-            if t1.is_none() && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(*u.fns[c as usize].key(), FnKey::Plain(_))) {
-                o1v_enqueue(up, id, false);
-            }
-        }
-        // provisional code (an earlier session's build that left slots out) starts nothing: the
-        // entry is valid code for its recorded inputs, upgraded when the slot is built again
-        if let Some(level) = provisional { note_linked_provisional(up, id, level); }
-        // The exhaustive walk schedules these callees itself.
-        if !seeding && !walking {
-            spec_enqueue_cached(up, &callees, 0);
-        }
         return Ready::Code(a);
     }
     // built ahead by a speculative worker: the first call installs it
@@ -2231,10 +2142,9 @@ unsafe fn ready_slot(up: *mut Unit, id: u32, checked: Option<crate::cache::Check
         u.reload_specs.remove(&id);
         u.fns[id as usize].meta_mut().spec_state = 2;
         main_how(2);
-        let relowered = ahead_o3_found_work() && record && baseline && !u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline);
         // split_finish captured the pool build with the RIR that produced its inline map.
         // On first use the sweep may have dropped that RIR or a tier-up replaced it.
-        let recorded = (record && (u.immutable_dispatch() || relowered || held.is_some())).then_some(baseline);
+        let recorded = (record && (u.immutable_dispatch() || held.is_some())).then_some(baseline);
         if let Some(p) = held.and_then(std::sync::Arc::into_inner) {
             u.defer_cache_record(p);
         }
@@ -2303,24 +2213,12 @@ fn finish_cached_alias(u: &mut Unit, id: u32, p: u32, deps: Box<[u32]>, ready: b
     None
 }
 
-/// A module load's twin `id` (reload.rs compile_reachable_in, owner thread): installs the code
+/// A module load's slot `id` (reload.rs compile_reachable_in, owner thread): installs the code
 /// its first call would find ready (ready_code_locked: the disk cache's), returning the slots
 /// that code calls or names for the load to follow. None: the load compiles it.
-/// Its calls count again unless an earlier run parked it: a cache link applies the stored
-/// verdict (stored_tier_verdict), and an entry without one is final there as code that counted
-/// and never turned hot. A load reaches every twin, run or not, and the run that stored it may
-/// never have called it; left final, a module's twins stayed at O1 in every later run.
-pub(crate) unsafe fn ready_twin(up: *mut Unit, id: u32) -> Option<Vec<u32>> {
+pub(crate) unsafe fn ready_first(up: *mut Unit, id: u32) -> Option<Vec<u32>> {
     let at = ready_code_locked(up, id)?;
     let u = &mut *up;
-    if let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) {
-        let rec = tier_rec(&u.slots, id);
-        if (*rec.add(3)).load(Ordering::Acquire) == T_FINAL
-            && (*rec.add(5)).load(Ordering::Relaxed) & STORED_PARKED == 0
-            && u.ensure_count_stub_for_final(id, false) {
-            settle_unfinal(u, id, threshold);
-        }
-    }
     Some(u.code.read().unwrap_or_else(|e| e.into_inner()).refs_at(at).map_or_else(Vec::new, |r| r.slots().to_vec()))
 }
 
@@ -2850,18 +2748,12 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
     if fresh && TAINTED.with(|t| t.get()) { crate::cache::trace_lookup(&*up, id, "norecord:tainted"); }
     let ctfe = matches!(*(&*up).fns[id as usize].key(), FnKey::Ctfe(_));
     let record = fresh && !TAINTED.with(|t| t.get());
-    // a slot marked O2 (`#[relax(O2)]`, a closure of a hinted fn, a slot found hot) gets its O2
-    // build from the O2 worker, whose code replaces its entry (record_o2). Its O1 code is still
-    // recorded: that worker runs at the lowest priority and a run can end before it gets there,
-    // and a slot with no entry was built again by every warm launch (a layouter closure missed
-    // in each warm run, 11-14)
-    let marked = marked_hot(&*up, id);
     // baseline code (built this run, or a TIER_BASE entry linked from the cache): it may keep
-    // running (note_base)
+    // running
     let base = if let Some(base) = recorded {
         base
     } else if record || ctfe && fresh {
-        (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline)
+        (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline())
     } else {
         (&mut *up).cache.as_mut().is_some_and(|c| c.take_linked_base(id))
     };
@@ -2886,13 +2778,11 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
             let f = &u.fns[id as usize];
             let cached_o3 = link.as_ref().is_some_and(|l| l.tier1.is_some());
             let linked_from_cache = !record && !ctfe && !f.is_compiled() && !cached_o3 && !f.is_o3(Ordering::Relaxed) && !o3_first();
-            let baseline = linked_from_cache && !fresh && o3_baseline::enabled() && f.patch_gen() == 0
+            let baseline = linked_from_cache && !fresh && upgrades_enabled() && f.patch_gen() == 0
                 && u.cache.as_ref().is_some_and(|c| c.is_standin_o3(id));
-            // fresh code of a marked slot gets its O2 build, and so does O1 code linked for one (an
-            // earlier run ended before that build); linked baseline code gets it by running
-            // (base_running), and an O2 entry's slot is queued already (o2_cached)
-            let o2 = queue::takes_jobs() && marked && (record || linked_from_cache && !base && !baseline);
-            if o2 && record { crate::cache::trace_lookup(u, id, "o2-marked"); }
+            // `#[relax(O3)]`: its O3 build is queued with its first code, built here or linked (an
+            // earlier run ended before that build)
+            let marked = queue::takes_jobs() && (record || linked_from_cache && !base && !baseline) && relax_level(u, id) >= 3;
             // makepad inspect: what this code is (O3-always's first code says so itself)
             let kind = if fresh {
                 CodeKind::new(if base { tier::BASELINE } else { tier::O1 }, origin::FRESH)
@@ -2901,7 +2791,7 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
                     tier::O3
                 } else if base {
                     tier::BASELINE
-                } else if link.as_ref().is_some_and(|l| l.o2) || installed_o2(u, id) {
+                } else if link.as_ref().is_some_and(|l| l.o2) {
                     tier::O2
                 } else {
                     tier::O1
@@ -2954,7 +2844,7 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
                     " [O3]"
                 } else if base {
                     " [B]"
-                } else if installed_o2(u, id) {
+                } else if kind.tier == tier::O2 {
                     " [O2]"
                 } else {
                     " [O1]"
@@ -2964,41 +2854,21 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
             if linked_from_cache {
                 if baseline {
                     let f = &u.fns[id as usize];
-                    if u.aux { f.set_o3_baseline(true, Ordering::Release); } else { o3_baseline::note_linked(f); }
-                }
-                u.arm_counter_linked(id, a);
-                if let Some(v) = u.cache.as_ref().and_then(|c| c.tier_verdict(id)) {
-                    stored_tier_verdict(u, id, v, base);
-                }
-            } else {
-                u.arm_counter(id, a);
-            }
-            if base {
-                note_base(up, id);
-            }
-            if o2 {
-                o2_enqueue(up, id);
-                // #[relax(O3)]: its O3 build queued now, at the lowest priority (no samples, no
-                // call rate); the O3 threads start after the first present
-                if relax_level(u, id) >= 3 && u.tier1.is_some() {
-                    queue_now(u, id, Q_MARKED, 0);
+                    if u.aux { f.set_o3_baseline(true, Ordering::Release); } else { note_linked(f); }
                 }
             }
+            u.arm_counter(id, a);
+            if base { u.fns[id as usize].set_base_code(true, Ordering::Relaxed); }
+            if marked && u.tier1.is_some() { queue_now(u, id, Q_MARKED); }
             note_entered(&*up, id);
-            let ts = if ti != 0 { wall_ns() } else { 0 };
-            if !INSTALLING_MANIFEST.with(|f| f.get()) {
-                let _ph = rt_ph(6);
-                spec_enqueue(up, id, 0);
-            }
             let td = if ti != 0 { wall_ns() } else { 0 };
             drop_completed_body(&mut *up, id);
             if ti != 0 {
                 let e = wall_ns();
                 main_rec(|r| {
                     r.inst[7] += e - ti;
-                    r.aft[0] += ts - ti;
-                    r.aft[1] += td - ts;
-                    r.aft[2] += e - td;
+                    r.aft[0] += td - ti;
+                    r.aft[1] += e - td;
                 });
             }
             a
@@ -3051,12 +2921,295 @@ pub(super) fn note_fact_reads(u: &mut Unit, id: u32, reads: Vec<u32>) {
 }
 
 pub(super) fn note_const_reader(u: &Unit, d: DefId, slot: u32) {
-    let mut g = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
-    let _k = crate::zone_alloc::kept();
-    let v = g.entry(d).or_default();
-    if v.last() != Some(&slot) && !v.contains(&slot) {
-        v.push(slot);
+    u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).note(d, slot);
+}
+
+/// `slot` read the value of const `d`, so also of each const that value was computed from.
+pub(crate) fn note_const_value(u: &Unit, d: DefId, args: &[TyId], slot: u32) {
+    u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).note_value(d, args, slot);
+}
+
+/// `slot` names static `d`: its code can hold what the initial value was computed from.
+pub(super) fn note_static_value(u: &Unit, d: DefId, slot: u32) {
+    warm_inputs(u, d, &[]);
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    if static_open(u, d) { readers.wait_for(d, slot); }
+    readers.note_inputs(d, &[], slot);
+}
+
+/// Static `d` has its storage and not yet its value: it is being evaluated below on this stack, or
+/// waits for the post-boot loader.
+fn static_open(u: &Unit, d: DefId) -> bool {
+    u.prog.def(d).kind == DefKind::Static && u.statics.get(&d).is_some_and(|&a| a != 0) && !u.const_certs.contains_key(&(d, Vec::new()))
+}
+
+/// The lowering on this thread used a value computed from `reads` (BodyValue::reads).
+pub(super) fn note_body_value(u: &Unit, reads: Option<&[DefId]>) {
+    let Some(reads) = reads else { return };
+    if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
+        LOWER_AHEAD_IDS.with(|x| x.borrow_mut().reads.extend_from_slice(reads));
+    } else if let Some(slot) = building_slot(u) {
+        note_const_reads(u, reads, slot);
     }
+}
+
+pub(super) fn note_const_reads(u: &Unit, reads: &[DefId], slot: u32) {
+    if reads.is_empty() { return; }
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    for &d in reads { readers.note(d, slot); }
+}
+
+/// `slot` takes a lowering made for slot `from`: it reads what that one read.
+pub(super) fn note_slot_reads(u: &Unit, from: u32, slot: u32) {
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    for d in readers.of_slot(from).to_vec() { readers.note(d, slot); }
+}
+
+/// What a const's value was computed from, kept with the value an edit replaces (const_origin).
+pub(crate) struct ConstOrigin {
+    cert: Option<ConstCert>,
+    from: Option<Vec<DefId>>,
+    unknown: bool,
+}
+
+pub(crate) fn const_origin(u: &Unit, key: &(DefId, Vec<TyId>)) -> ConstOrigin {
+    let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    ConstOrigin { cert: u.const_certs.get(key).cloned(), from: readers.inputs.get(key).cloned(), unknown: readers.unknown.contains(key) }
+}
+
+/// A refused or rolled-back edit gives the value of `key` back: it is again what `origin` says, for
+/// the slots that read it meanwhile too.
+pub(crate) fn restore_const_origin(u: &mut Unit, key: &(DefId, Vec<TyId>), origin: ConstOrigin) {
+    let _k = crate::zone_alloc::kept();
+    match origin.cert {
+        Some(cert) => { u.const_certs.insert(key.clone(), cert); }
+        None => { u.const_certs.remove(key); }
+    }
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    let ConstReaders { slots, consts, inputs, open, warm, unknown } = &mut *readers;
+    open.retain(|o| o.value != *key);
+    warm.remove(key);
+    if origin.unknown { unknown.insert(key.clone()); } else { unknown.remove(key); }
+    let Some(from) = origin.from else {
+        inputs.remove(key);
+        return;
+    };
+    for slot in slots.get(&key.0).cloned().unwrap_or_default() {
+        for &x in &from { ConstReaders::note_in(slots, consts, x, slot); }
+    }
+    inputs.insert(key.clone(), from);
+}
+
+/// The owner evaluated const or static `d` (its certificate is in `const_certs`): the consts the value was
+/// computed from, for the slots that read it. Before the value is published to other threads.
+pub(crate) fn note_const_inputs(u: &Unit, d: DefId, args: &[TyId]) {
+    let key = (d, args.to_vec());
+    let Some(cert) = u.const_certs.get(&key) else { return };
+    let open = cert_open_inputs(u, cert);
+    let mut slots: Vec<u32> = Vec::new();
+    if !cert.complete {
+        // Its initializer ran as code: what that code read, and what it calls.
+        let mut todo: Vec<u32> = u.fn_map.get(&FnKey::Inst(d, key.1.clone())).into_iter().collect();
+        let mut seen: crate::fxhash::HashSet<u32> = todo.iter().copied().collect();
+        while let Some(s) = todo.pop() {
+            slots.push(s);
+            todo.extend(u.body_deps.get(&s).into_iter().flatten().copied().filter(|&s| seen.insert(s)));
+            if let Some(refs) = u.code.read().unwrap_or_else(|e| e.into_inner()).refs_at(u.fns[s as usize].code) {
+                todo.extend(refs.slots().iter().copied().filter(|&s| seen.insert(s)));
+            }
+        }
+    }
+    let _k = crate::zone_alloc::kept();
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    let mut from: Vec<DefId> = slots.iter().flat_map(|&s| readers.of_slot(s)).copied().collect();
+    readers.of_cert(u, cert, &mut from);
+    from.retain(|&x| x != d);
+    readers.set_inputs(d, args, from, open);
+}
+
+/// Before `ConstReaders::of_cert`: the warm values `cert` names have their inputs. The statics it
+/// names that have no value yet.
+fn cert_open_inputs(u: &Unit, cert: &ConstCert) -> Vec<DefId> {
+    let mut open = Vec::new();
+    for k in &cert.keys {
+        let FnKey::Inst(x, args) = k else { continue };
+        warm_inputs(u, *x, args);
+        if static_open(u, *x) && !open.contains(x) { open.push(*x); }
+    }
+    open
+}
+
+/// The value of `d` came from the disk cache. What it was computed from is read from its
+/// certificate when a slot or another value reads it (warm_inputs), not while the app starts.
+pub(crate) fn note_warm_value(u: &Unit, d: DefId, args: &[TyId]) {
+    let _k = crate::zone_alloc::kept();
+    u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).warm.insert((d, args.to_vec()));
+}
+
+/// The owner, before a reader of `d` is noted: the consts its warm value was computed from.
+pub(crate) fn warm_inputs(u: &Unit, d: DefId, args: &[TyId]) {
+    let key = {
+        let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+        if readers.warm.is_empty() { return; }
+        let Some(key) = readers.warm.take(&(d, args.to_vec())) else { return };
+        key
+    };
+    let decoded;
+    let cert = match u.const_certs.get(&key) {
+        Some(c) => Some(c),
+        None => {
+            decoded = u.const_cert_keys.get(&key).copied()
+                .and_then(|ck| crate::cache::decode_const_cert(u, key.0, &key.1, ck));
+            decoded.as_ref()
+        }
+    };
+    // SAFETY: the owner, between the cache's own calls.
+    let from = cert.filter(|c| c.complete).and_then(|c| unsafe { crate::cache::cert_consts(u, c) });
+    let _k = crate::zone_alloc::kept();
+    let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+    match from {
+        Some(mut from) => {
+            from.retain(|&x| x != d);
+            readers.set_inputs(d, args, from, Vec::new());
+        }
+        None => { readers.unknown.insert(key); }
+    }
+}
+
+/// `warm_inputs` of every value no slot has read yet, for an edit.
+pub(crate) fn settle_warm_values(u: &Unit) {
+    let warm: Vec<_> = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).warm.iter().cloned().collect();
+    for (d, args) in warm { warm_inputs(u, d, &args); }
+}
+
+/// The consts the evaluation of `cert` read, for the slots that use its value (BodyValue::reads).
+pub(super) fn cert_const_reads(u: &Unit, cert: &ConstCert) -> Option<std::sync::Arc<[DefId]>> {
+    cert_open_inputs(u, cert);
+    let _k = crate::zone_alloc::kept();
+    let mut from = Vec::new();
+    u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).of_cert(u, cert, &mut from);
+    (!from.is_empty()).then(|| from.into())
+}
+
+/// The slot this thread builds now, when it is one of `u`'s and reads what is evaluated (Unread).
+pub(crate) fn building_slot(u: &Unit) -> Option<u32> {
+    let unit = u as *const Unit as usize;
+    let unread = UNREAD.try_with(|n| n.get()).unwrap_or(0);
+    BUILD_STACK.try_with(|s| { let s = s.borrow(); s.last().copied().filter(|_| s.len() > unread) }).ok().flatten().filter(|b| b.0 == unit).map(|b| b.1)
+}
+
+/// Which slots' code holds which consts' values. Grows over rebuilds, never shrinks.
+#[derive(Clone, Default)]
+pub struct ConstReaders {
+    slots: crate::fxhash::HashMap<DefId, Vec<u32>>,
+    consts: crate::fxhash::HashMap<u32, Vec<DefId>>,
+    /// what each evaluated const's or static's value was computed from (none: no entry)
+    inputs: crate::fxhash::HashMap<(DefId, Vec<TyId>), Vec<DefId>>,
+    /// values computed while a static they name had no value yet
+    open: Vec<OpenInputs>,
+    /// values from the disk cache no reader has asked the inputs of (warm_inputs)
+    warm: crate::fxhash::HashSet<(DefId, Vec<TyId>)>,
+    /// values from the disk cache whose certificate does not say what they were computed from
+    unknown: crate::fxhash::HashSet<(DefId, Vec<TyId>)>,
+}
+
+/// Statics can name each other in a cycle: whichever is evaluated first, each value's inputs are
+/// all of the cycle's once its last static has its value.
+#[derive(Clone)]
+struct OpenInputs {
+    value: (DefId, Vec<TyId>),
+    on: Vec<DefId>,
+    /// the slots that read the value meanwhile
+    slots: Vec<u32>,
+}
+
+impl ConstReaders {
+    pub(crate) fn note(&mut self, d: DefId, slot: u32) {
+        Self::note_in(&mut self.slots, &mut self.consts, d, slot);
+    }
+
+    fn note_in(slots: &mut crate::fxhash::HashMap<DefId, Vec<u32>>, consts: &mut crate::fxhash::HashMap<u32, Vec<DefId>>, d: DefId, slot: u32) {
+        let _k = crate::zone_alloc::kept();
+        let read = consts.entry(slot).or_default();
+        if read.contains(&d) { return; }
+        read.push(d);
+        slots.entry(d).or_default().push(slot);
+    }
+
+    fn note_value(&mut self, d: DefId, args: &[TyId], slot: u32) {
+        self.note(d, slot);
+        self.note_inputs(d, args, slot);
+    }
+
+    fn note_inputs(&mut self, d: DefId, args: &[TyId], slot: u32) {
+        let ConstReaders { slots, consts, inputs, open, .. } = self;
+        if inputs.is_empty() && open.is_empty() { return; }
+        let key = (d, args.to_vec());
+        for o in open.iter_mut().filter(|o| o.value == key && !o.slots.contains(&slot)) {
+            let _k = crate::zone_alloc::kept();
+            o.slots.push(slot);
+        }
+        for &x in inputs.get(&key).into_iter().flatten() { Self::note_in(slots, consts, x, slot); }
+    }
+
+    /// `slot` names static `d`, which has no value yet.
+    fn wait_for(&mut self, d: DefId, slot: u32) {
+        let _k = crate::zone_alloc::kept();
+        match self.open.iter_mut().find(|o| o.value.0 == d) {
+            Some(o) => if !o.slots.contains(&slot) { o.slots.push(slot); },
+            None => self.open.push(OpenInputs { value: (d, Vec::new()), on: vec![d], slots: vec![slot] }),
+        }
+    }
+
+    /// The value of `d` was computed from the consts `from` (sorted), and from the statics `on`,
+    /// which have no value yet.
+    fn set_inputs(&mut self, d: DefId, args: &[TyId], from: Vec<DefId>, on: Vec<DefId>) {
+        let _k = crate::zone_alloc::kept();
+        let value = (d, args.to_vec());
+        let ConstReaders { slots, consts, inputs, open, unknown, .. } = self;
+        unknown.remove(&value);
+        for o in open.iter_mut().filter(|o| o.on.contains(&value.0)) {
+            o.on.retain(|x| *x != value.0);
+            for &x in &on { if x != o.value.0 && !o.on.contains(&x) { o.on.push(x); } }
+            for &x in from.iter().filter(|x| **x != o.value.0) {
+                let had = inputs.entry(o.value.clone()).or_default();
+                if let Err(at) = had.binary_search(&x) { had.insert(at, x); }
+                for &s in &o.slots { Self::note_in(slots, consts, x, s); }
+            }
+        }
+        let waiting = open.iter().position(|o| o.value == value).map(|i| open.swap_remove(i).slots).unwrap_or_default();
+        open.retain(|o| !o.on.is_empty());
+        if !on.is_empty() { open.push(OpenInputs { value: value.clone(), on: on.to_vec(), slots: waiting }); }
+        if from.is_empty() { inputs.remove(&value); } else { inputs.insert(value, from); }
+    }
+
+    /// The consts and statics with a value computed from one of `hit`.
+    pub(crate) fn values_from(&self, hit: &[DefId]) -> Vec<DefId> {
+        self.inputs.iter().filter(|(_, from)| from.iter().any(|x| hit.contains(x))).map(|((d, _), _)| *d).collect()
+    }
+
+    pub(crate) fn unknown_values(&self) -> Vec<DefId> { self.unknown.iter().map(|(d, _)| *d).collect() }
+
+    /// Adds to `out` the consts that the evaluation of `cert` read, each once, in order.
+    fn of_cert(&self, u: &Unit, cert: &ConstCert, out: &mut Vec<DefId>) {
+        for k in &cert.keys {
+            let FnKey::Inst(x, args) = k else { continue };
+            match u.prog.def(*x).kind {
+                DefKind::Const | DefKind::AssocConst => out.push(*x),
+                DefKind::Static => {}
+                _ => continue,
+            }
+            out.extend(self.inputs.get(&(*x, args.clone())).into_iter().flatten());
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    pub(crate) fn of_const(&self, d: DefId) -> &[u32] { self.slots.get(&d).map_or(&[], |v| v) }
+
+    pub(crate) fn of_slot(&self, slot: u32) -> &[DefId] { self.consts.get(&slot).map_or(&[], |v| v) }
+
+    pub(crate) fn consts(&self) -> impl Iterator<Item = DefId> + '_ { self.slots.keys().copied() }
 }
 
 /// Hot reload (reload.rs): installs the first code of a slot as a lazy compile would (cache
@@ -3070,8 +3223,6 @@ pub(crate) unsafe fn install_failed(up: *mut Unit, id: u32, e: &str) -> u64 {
     install_error(up, id, e)
 }
 
-/// Hot reload: installs a patched slot's code as part of patch group `gen` (kept for rollback),
-/// with a fresh O3 counter.
 /// Linked code's digests (its cache entry's: gate.rs), noted with the code slot `id` now runs.
 /// None leaves the digest and origin the install noted; code no path noted is marked linked.
 pub(super) unsafe fn note_linked_digest(up: *mut Unit, id: u32, d: Option<std::sync::Arc<crate::gate::CodeDigest>>) {
@@ -3089,79 +3240,103 @@ pub(super) unsafe fn note_linked_digest(up: *mut Unit, id: u32, d: Option<std::s
     code.note_digest(at, d, crate::gate::DigestOrigin::Linked);
 }
 
-/// A patch's code for slot `id`, installed at `at`: the digest of the RIR it was built from
-/// (Unit::built_digests), in place of what the install read from the slot.
-pub(super) fn note_built_digest(u: &mut Unit, id: u32, at: u64) {
-    let Some(d) = crate::zone_alloc::kept_with(|| u.built_digests.remove(&id)) else { return };
-    u.code.write().unwrap_or_else(|e| e.into_inner()).note_digest(at, Some(d), crate::gate::DigestOrigin::PatchBuild);
-}
-
 /// A patch built slot `id`'s code from the RIR it holds now (compile_fn under the lock): that RIR's
 /// digest goes with the code to its install (Unit::built_digests).
 pub(crate) unsafe fn keep_built_digest(up: *mut Unit, id: u32) {
-    if !crate::gate::keeping() {
-        return;
-    }
     let u = &mut *up;
-    if let Some(r) = &u.fns[id as usize].meta().rir {
-        let d = crate::gate::of_func(r);
-        crate::zone_alloc::kept_with(|| u.built_digests.insert(id, d));
-    }
+    let digest = u.fns[id as usize].meta().rir.as_ref().filter(|_| crate::gate::keeping()).map(|r| crate::gate::of_func(r));
+    crate::zone_alloc::kept_with(|| match digest {
+        Some(digest) => { u.built_digests.insert(id, PatchBuild { digest, direct: None }); }
+        None => { u.built_digests.remove(&id); }
+    });
 }
 
-pub(crate) unsafe fn install_patched(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
+/// What a patch's build leaves for its install (Unit::built_digests).
+pub(crate) struct PatchBuild {
+    /// of the RIR it was built from (gate.rs): the slot may hold none by then, or another build's
+    pub(super) digest: std::sync::Arc<crate::gate::CodeDigest>,
+    /// a direct build's tier, the slots it copied and the nounwind answers it read (compile_batch_direct_o3)
+    pub(super) direct: Option<(u8, Box<[u32]>, Box<[(u32, bool)]>)>,
+}
+
+/// A module load's first code of slot `id`, of one direct build: it installs as a patch's does, and
+/// goes on record for the next run.
+pub(crate) unsafe fn install_direct(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], features: Option<u64>) -> u64 {
     let u = &mut *up;
-    let t = if u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
-    let _as = code_as(CodeKind::new(t, origin::PATCH));
+    let (version, first, full) = (u.fns[id as usize].version, !u.fns[id as usize].is_compiled(), aot_class::is_full(u, id));
+    let recorded = match (features, u.built_digests.get(&id)) {
+        (Some(features), Some(PatchBuild { digest, direct: Some((tier::O3, inlined, nounwind)) }))
+            if features & relax_backend::rir::IrFeature::ContractBounds.bit() == 0 => Some((features, digest.clone(), inlined.clone(), nounwind.clone(), map.clone())),
+        _ => None,
+    };
+    let at = match install_patched(up, id, code, map, relocs, 0) {
+        Ok(at) => at,
+        Err(e) => return install_error(up, id, &e),
+    };
+    let u = &mut *up;
+    let f = &u.fns[id as usize];
+    // (a forwarder dropped this build)
+    if f.version == version || f.code != at { return at; }
+    if first { order_install(u, id); }
+    if let Some((features, digest, inlined, nounwind, map)) = recorded {
+        let record = u.cache.as_ref().and_then(|c| c.defer_record_o3_baseline(u, id, full, code, relocs, &map, features, &inlined, &nounwind, digest));
+        if let Some(record) = record { u.defer_cache_record(record); }
+    }
+    at
+}
+
+/// Hot reload: installs a patched slot's code as part of patch group `gen` (kept for rollback). O3
+/// code is final; code below it counts its calls from nothing.
+pub(crate) unsafe fn install_patched(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
+    note_progress(PROGRESS_JIT);
+    // (a forwarder runs its lineage's newest code: this build of its own body is dropped)
+    if (&*up).forward_of(id).is_some() { return Ok((&*up).fns[id as usize].code); }
+    install_unforwarded(up, id, code, map, relocs, gen)
+}
+
+/// `install_patched` for a slot an earlier patch made a forwarder too (install_forward): it gets
+/// code of its own again, as its instance is its own again (the override that took its place went).
+/// A rollback brings the forwarder back.
+pub(crate) unsafe fn install_unforwarded(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
+    let u = &mut *up;
+    let build = crate::zone_alloc::kept_with(|| u.built_digests.remove(&id));
+    let direct = build.as_ref().and_then(|b| b.direct.as_ref().map(|(tier, inlined, _)| (*tier, &**inlined, &b.digest)));
+    let t = match direct {
+        Some((tier, ..)) => tier,
+        None if u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline()) => tier::BASELINE,
+        None => tier::O1,
+    };
+    // (a module's first code is an ordinary O3 build, which a later run links)
+    let baseline = gen == 0 && t == tier::O3;
+    let _as = code_as(CodeKind::new(t, if baseline { origin::O3_BASELINE } else { origin::PATCH }));
     let old = crate::gate::before_install(u, id);
-    let a = u.install(id, code, relocs, map, gen)?;
-    note_built_digest(u, id, a);
+    let publish = direct.map_or(Publish::Body(None), |(_, inlined, digest)| Publish::Patch { inlined, digest });
+    let a = u.install_code(id, Cow::Borrowed(code), relocs, &map, gen, publish)?;
+    if let Some(b) = build {
+        u.code.write().unwrap_or_else(|e| e.into_inner()).note_digest(a, Some(b.digest), crate::gate::DigestOrigin::PatchBuild);
+    }
     crate::gate::installed(u, id, old, a);
     if matches!(*u.fns[id as usize].key(), FnKey::Sandbox(_)) {
         u.rearm_sandbox_counter(id, a);
+    } else if t == tier::O3 && !u.immutable_dispatch() {
+        u.retire_counter(id);
+        let f = &u.fns[id as usize];
+        f.set_base_code(false, Ordering::Relaxed);
+        f.set_o3_baseline(baseline, Ordering::Release);
+        f.set_o3(!baseline, Ordering::Release);
     } else {
         u.arm_after_patch(id, a);
     }
-    Ok(a)
-}
-
-/// O3-only (`o3_always`): the slots patch group `gen` installed get their O3 builds now, before
-/// the edit is reported applied. The transaction installs its staged first-tier code as one group
-/// (all of it or none, with its rollback); each O3 build then replaces one slot's code in place, as
-/// a tier-up does. A slot whose O3 build is refused (no clean verdict for its new text yet) or
-/// fails keeps the patch's code and tiers as usual; each is said. Off the owner, after the
-/// transaction closed its patch.
-pub(crate) unsafe fn o3_after_patch(up: *mut Unit, gen: u32) {
-    let ids: Vec<u32> = owner::call(owner::Class::Program, || {
-        let u = &*up;
-        if u.tier1.is_none() { return Vec::new(); }
-        let mut ids: Vec<u32> = u.patch_log.iter().filter(|&&(id, g)| g == gen && o3_always(u, id)).map(|&(id, _)| id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    });
-    for id in ids {
-        let compiled = owner::publish(|| { let u = &*up; u.fns[id as usize].is_compiled() && u.forward_of(id).is_none() });
-        if compiled && !compile_tier1(up, id) {
-            let name = owner::publish(|| (&*up).fns[id as usize].name().to_string());
-            eprintln!("relax o3-only: `{name}` runs the edit's first-tier code until its O3 build is allowed (patch gen {gen})");
-        }
+    if t == tier::O3 {
+        u.stats.tier1_installed += 1;
+        u.stats.tier1_code_bytes += code.len() as u64;
     }
+    Ok(a)
 }
 
-/// Hot reload: slot `id`, which an earlier patch made a forwarder (install_forward), gets code of
-/// its own again in patch group `gen`: its instance is its own again (the override that took its
-/// place went). A rollback brings the forwarder back.
-pub(crate) unsafe fn install_unforwarded(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
-    let u = &mut *up;
-    let t = if u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
-    let _as = code_as(CodeKind::new(t, origin::PATCH));
-    let old = crate::gate::before_install(u, id);
-    let a = u.install_code(id, Cow::Borrowed(code), relocs, &map, gen, Publish::Body(None))?;
-    note_built_digest(u, id, a);
-    crate::gate::installed(u, id, old, a);
-    u.arm_after_patch(id, a);
-    Ok(a)
+/// Whether a patch built slot `id`'s code in one direct build, still to install.
+pub(crate) fn built_direct(u: &Unit, id: u32) -> bool {
+    u.built_digests.get(&id).is_some_and(|b| b.direct.is_some())
 }
 
 /// Hot reload (reload.rs: closures and suspended bodies stored by a running version): slot `id`,
@@ -3257,16 +3432,13 @@ pub(super) fn error_stub(u: &mut Unit, msg: &str) -> (Vec<u8>, Vec<relax_backend
     let l = f.vreg(relax_backend::rir::Cls::I);
     let z = f.vreg(relax_backend::rir::Cls::I);
     let s = f.vreg(relax_backend::rir::Cls::I);
-    let blk = &mut f.blocks[b as usize];
-    blk.insts.push(relax_backend::rir::Inst::Addr(p, addr));
-    blk.insts.push(relax_backend::rir::Inst::Iconst(l, msg.len() as i64));
-    blk.insts.push(relax_backend::rir::Inst::Iconst(z, 0));
-    blk.insts.push(relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Host(u.rs.fmt_str), vec![p, l, z], Vec::new()));
-    blk.insts.push(relax_backend::rir::Inst::Iconst(s, u64::MAX as i64));
-    blk.insts.push(relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Host(u.rs.panic_site), vec![s], Vec::new()));
-    for _ in 0..blk.insts.len() {
-        blk.pos.push(0);
-    }
+    let mut blk = f.blocks.at_mut(b as usize);
+    blk.push(relax_backend::rir::Inst::Addr(p, addr), 0);
+    blk.push(relax_backend::rir::Inst::Iconst(l, msg.len() as i64), 0);
+    blk.push(relax_backend::rir::Inst::Iconst(z, 0), 0);
+    blk.push(f.ops.call(relax_backend::rir::Callee::Host(u.rs.fmt_str), [p, l, z], []), 0);
+    blk.push(relax_backend::rir::Inst::Iconst(s, u64::MAX as i64), 0);
+    blk.push(f.ops.call(relax_backend::rir::Callee::Host(u.rs.panic_site), [s], []), 0);
     blk.term = relax_backend::rir::Term::Unreachable;
     relax_codegen::native::compile(options, &f, &u.env).map(|c| (c.code, c.relocs)).unwrap_or_default()
 }
@@ -3293,20 +3465,15 @@ mod tests {
         crate::borrowck::lazy::disable_gandalf();
         let run = |defer| {
             let (mut u, ids) = crate::jit::tests::unit_of_opt("fold_edges", "#![no_std]
-                fn leaf() {} fn flag() {} fn cold() {} fn a() {} fn b() {} fn later() {}",
-                &["leaf", "flag", "cold", "a", "b", "later"], true, &["+guard"]);
-            let [leaf, flag, cold, a, b, later] = ids[..] else { unreachable!() };
+                fn leaf() {} fn cold() {} fn a() {} fn b() {} fn later() {}",
+                &["leaf", "cold", "a", "b", "later"], true, &[]);
+            let [leaf, cold, a, b, later] = ids[..] else { unreachable!() };
             // SAFETY: this test is the only owner and finishes each turn before dropping the unit.
             owner::call(owner::Class::Program, || unsafe {
                 let up = &mut *u as *mut Unit;
                 u.defer_link_edges = defer;
                 for host in [b, a, later] {
                     let mut turn = LinkTurn::new(up);
-                    let mut patch = loop_counter_sym(&u, flag);
-                    let mut version = loop_counter_sym(&u, host);
-                    patch.off += PATCH_FLAG_OFF;
-                    version.off += COPY_VER_OFF;
-                    turn.copies.note_guard_reads(&mut u, &[patch, version, patch]);
                     let kept = if host == later { &[][..] } else { &[later, cold, cold][..] };
                     cached_tier1_inner(up, host, &[leaf, host, leaf], kept, false, Some(&mut turn), note_inlined_copy);
                     drop(turn);
@@ -3317,29 +3484,26 @@ mod tests {
                 assert!(u.has_copies(cold));
                 if defer { assert!(u.fns[cold as usize].meta().history.is_none()); }
                 let bits = (0..u.fns.len() as u32).map(|id| u.has_copies(id)).collect::<Vec<_>>();
-                assert!(bits[leaf as usize] && !bits[flag as usize]);
+                assert!(bits[leaf as usize]);
                 if defer {
                     assert_eq!(u.copies_of(leaf).as_ref(), [a, b, later]);
-                    assert_eq!(u.copy_hosts_of(flag).as_ref(), [a, b, later]);
                     assert!(!u.linked_copies.is_empty());
                 }
                 u.fold_linked_copies();
-                if defer { assert!(u.fns[leaf as usize].meta().history.is_none() && u.fns[flag as usize].meta().history.is_none()); }
+                if defer { assert!(u.fns[leaf as usize].meta().history.is_none()); }
                 assert_eq!(u.kept_users[&cold], [a, b]);
                 assert!(!u.kept_users.contains_key(&later));
                 let rows = (0..u.fns.len() as u32).map(|id| {
                     let copies = u.copies_of(id);
                     assert_eq!(bits[id as usize], !copies.is_empty());
                     assert_eq!(bits[id as usize], u.has_copies(id));
-                    (copies.into_owned(), u.copy_hosts_of(id).into_owned(), u.kept_users.get(&id).cloned())
+                    (copies.into_owned(), u.kept_users.get(&id).cloned())
                 }).collect::<Vec<_>>();
                 u.retain_copies(leaf, |_| false);
                 assert!(!u.has_copies(leaf) && u.copies_of(leaf).is_empty());
-                set_patched(&mut u, leaf);
-                let before = copy_ver(&u, cold).unwrap().1;
+                mark_patched(&mut u, leaf);
                 let mut turn = LinkTurn::new(up);
                 LinkTurn::note_inlined(Some(&mut turn), &mut u, cold, &[leaf]);
-                assert_eq!(copy_ver(&u, cold).unwrap().1, before + 1);
                 drop(turn);
                 assert!(u.has_copies(leaf) && u.linked_copies.is_empty());
                 assert_eq!(u.take_copies(leaf), [cold]);
@@ -3433,9 +3597,9 @@ mod tests {
         let (mut u, ids) = crate::jit::tests::unit_of("turn_emit", "#![no_std]
             pub fn first(out: &mut u32) { *out = 42; }
             pub fn second() {} pub fn body() {} pub fn alias() {}
-            pub fn last() {} pub fn bad() {} pub fn provisional() {}",
-            &["first", "second", "body", "alias", "last", "bad", "provisional"], false);
-        let [first, second, body, alias, last, bad, provisional] = ids[..] else { unreachable!() };
+            pub fn last() {} pub fn bad() {}",
+            &["first", "second", "body", "alias", "last", "bad"], false);
+        let [first, second, body, alias, last, bad] = ids[..] else { unreachable!() };
         queue::stop_workers(std::time::Duration::from_secs(1));
         // SAFETY: the isolated owner keeps the unit and native code alive
         // through all turns and calls the first slot with its declared ABI.
@@ -3446,7 +3610,7 @@ mod tests {
             let word = |u: &Unit, id| SlotWord::of(&u.slots, id).load(Ordering::Acquire);
             let install = |u: &mut Unit, turn: &mut LinkTurn, id, bytes: &[u8], fields: &[RelocAt]| {
                 let mut link = CacheTier {
-                    turn: Some(turn), tier1: Some(Vec::new()), provisional: id == provisional, ..Default::default()
+                    turn: Some(turn), tier1: Some(Vec::new()), ..Default::default()
                 };
                 u.install_candidate(id, Cow::Borrowed(bytes), fields, &[], 0, Publish::Body(Some(&mut link)))
             };
@@ -3469,9 +3633,6 @@ mod tests {
             u.attach_alias(alias, body);
             assert!(link_code_flushed());
             assert_eq!(word(&u, alias), phys);
-            let eager = install(&mut u, &mut turn, provisional, &empty, &fixups).unwrap();
-            assert!(link_code_flushed());
-            assert_eq!(word(&u, provisional), eager);
             let previous = word(&u, bad);
             let at = install(&mut u, &mut turn, last, &empty, &fixups).unwrap();
             let invalid = RelocAt { at: empty.len() as u32, kind: RelocKind::Pool64, target: Reloc::Slot(first) };
@@ -3605,12 +3766,12 @@ mod tests {
             assert_eq!(u.pending_cache_records.len(), 1);
             let meta = u.fns[id as usize].meta();
             assert!(meta.rir.is_some() && meta.spec.as_ref().is_some_and(|s| s.record && s.baseline));
-            assert_eq!(meta.rir.as_ref().unwrap().inl_slots, [leaf]);
+            assert_eq!(meta.rir.as_ref().unwrap().aux().inl_slots, [leaf]);
             settle_drop(up).release();
             assert!(u.fns[id as usize].meta().rir.is_none());
             // A new lowering for a caller can have different pending inputs.
             let mut other = relax_backend::rir::Func::new("body".into(), 0);
-            other.pending.push(leaf);
+            other.aux_mut().pending.push(leaf);
             u.fns[id as usize].meta_mut().rir = Some(std::sync::Arc::new(other));
             assert_eq!(pool_call_count(up), 0);
             let at = rt_compile_in(up as usize, u64::from(id));
@@ -3688,9 +3849,9 @@ mod tests {
         use crate::cache::{tests::open_test_cache, CacheCell};
         let _whole = crate::store::tests::whole_file_commits();
         let (mut u, ids) = crate::jit::tests::unit_of("spec_maps", "#![no_std]
-            pub fn alias() {} pub fn body() {} pub fn ahead() {} pub fn seed() {}",
-            &["alias", "body", "ahead", "seed"], false);
-        let [alias, body, ahead, seed] = ids[..] else { unreachable!() };
+            pub fn alias() {} pub fn body() {} pub fn seed() {}",
+            &["alias", "body", "seed"], false);
+        let [alias, body, seed] = ids[..] else { unreachable!() };
         let up: *mut Unit = &mut *u;
         queue::stop_workers(std::time::Duration::from_secs(1));
         let root = std::env::temp_dir().join(format!("relax-spec-maps-{}", std::process::id()));
@@ -3699,26 +3860,23 @@ mod tests {
             let mut c = open_test_cache(&u, &root);
             c.record_alias(&u, alias, body, &[]);
             let file = (u.fns[body as usize].file as u64) << 32;
-            for id in [body, ahead, seed] {
+            for id in [body, seed] {
                 let (code, _, relocs, used_features) = compile_fn_with_features(up, id).unwrap();
                 c.record(&u, id, &code, &relocs, &[(0, file | id as u64)], used_features);
             }
             c.flush().unwrap();
             u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
             assert!(matches!(split_begin(up, body, true), Begin::Done(Split::Spec)));
-            assert_eq!(link_cached_ahead_on_owner(up, ahead), LinkCached::Linked);
-            let [ordinary, deferred] = [body, ahead].map(|id| {
-                let spec = u.fns[id as usize].meta().spec.as_ref().unwrap();
-                assert_eq!(spec.deferred.is_some(), id == ahead);
+            let staged = {
+                let spec = u.fns[body as usize].meta().spec.as_ref().unwrap();
                 let SpecMap::Linked(pc) = &spec.map else { panic!("expanded a cache hit") };
                 pc.keep().unwrap()
-            });
+            };
             assert!(matches!(split_begin(up, alias, true), Begin::Done(Split::Spec)));
             assert_eq!(u.fns[alias as usize].alias_of(), Some(body));
-            assert!(ready_code_locked(up, ahead).is_some());
             u.fns[seed as usize].set_baseline_hint(true, Ordering::Relaxed);
             assert!(matches!(split_begin(up, seed, true), Begin::Done(Split::Spec)));
-            for (id, pin) in [(body, Some(ordinary)), (ahead, Some(deferred)), (seed, None)] {
+            for (id, pin) in [(body, Some(staged)), (seed, None)] {
                 let f = &u.fns[id as usize];
                 assert!(f.is_compiled() && f.meta().spec.is_none());
                 let installed = f.meta().pc_map.keep().unwrap();
@@ -3730,10 +3888,58 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A base that runs its twin's code has no first call left to install a staged build at: its own
+    /// build, made now or linked from the cache, is installed when it is ready.
     #[test]
-    fn installing_manifest_skips_borrow_callees_and_o1v_enqueue() {
-        isolated_test!(installing_manifest_skips_borrow_callees_and_o1v_enqueue);
-        use crate::cache::{tests::open_test_cache, warm_count as wc, CacheCell};
+    fn a_borrowing_base_gets_its_own_code() {
+        isolated_test!(a_borrowing_base_gets_its_own_code);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of_opt("borrow_own", "#![no_std]
+            pub fn built() -> u64 { 7 } pub fn stored() -> u64 { 8 }",
+            &["built", "stored"], false, &["-twinlink"]);
+        let [built, stored] = ids[..] else { unreachable!() };
+        let up: *mut Unit = &mut *u;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-borrow-own-{}", std::process::id()));
+        let own = || SPECV_BORROWS_OWN.load(Ordering::Relaxed);
+        owner::call(owner::Class::Program, || unsafe {
+            let mut c = open_test_cache(&u, &root);
+            c.record(&u, stored, &[0; 16], &[], &[], 1);
+            c.flush().unwrap();
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+            for id in [built, stored] {
+                let twin = u.plain_twin(id);
+                let (code, pc, relocs) = compile_fn(up, twin).unwrap();
+                u.install(twin, &code, &relocs, pc, 0).unwrap();
+            }
+            SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+            for id in [built, stored] {
+                assert!(u.borrow_twin(id).is_some() && u.fns[id as usize].is_borrowed());
+            }
+            assert_eq!(SPEC_UNIT.load(Ordering::Acquire), up, "the queued builds have their unit");
+            assert!(matches!(split_begin(up, stored, true), Begin::Done(Split::Spec)));
+        });
+        assert_eq!(own(), 1, "the cached build is installed");
+        SPEC_STOP.store(false, Ordering::SeqCst);
+        run_spec(up as usize, built);
+        assert_eq!(own(), 2, "the fresh build is installed");
+        owner::call(owner::Class::Program, || for id in [built, stored] {
+            let f = &u.fns[id as usize];
+            let twin = u.plain_twin_of(id).unwrap();
+            assert!(f.is_compiled() && !f.is_borrowed() && f.meta().spec.is_none());
+            assert_ne!(f.code, u.fns[twin as usize].code);
+            assert_eq!(SlotWord::of(&u.slots, id).load(Ordering::Acquire), f.code);
+        });
+        // (the isolated process owns the runtime globals)
+        std::mem::forget(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cache_link_skips_borrow_callees() {
+        isolated_test!(a_cache_link_skips_borrow_callees);
+        use crate::cache::{tests::open_test_cache, CacheCell};
         use relax_backend::rir::{Reloc, RelocAt, RelocKind};
         crate::borrowck::lazy::disable_gandalf();
         let (mut u, ids) = crate::jit::tests::unit_of_opt("manifest_borrow", "#![no_std]
@@ -3756,11 +3962,8 @@ mod tests {
             for id in [seeded, demanded] { c.record(&u, id, &[0; 16], &edges, &[], 1); }
             c.flush().unwrap();
             u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
-            let _manifest = InstallingManifest::enter();
             assert!(ready_code_locked(up, seeded).is_some());
             assert_eq!(SPECV_BORROWS.load(Ordering::Relaxed), 0);
-            assert_eq!(queue::o2_non_verified_pending(), 0);
-            assert_eq!(wc::get(wc::O1V_LATE), 0);
         });
         let before = LAZY_FRONTS.load(Ordering::Relaxed);
         let at = unsafe { compile_slot(up, base) };
@@ -3769,7 +3972,6 @@ mod tests {
             assert_eq!(at, SlotWord::of(&u.slots, base).load(Ordering::Acquire));
             assert_eq!(LAZY_FRONTS.load(Ordering::Relaxed), before);
             assert!(ready_code_locked(up, demanded).is_some());
-            assert_eq!(wc::get(wc::O1V_LATE), 1, "the same twin edge on a demand link requests verification");
         });
         drop(u);
         std::fs::remove_dir_all(root).unwrap();
@@ -3778,20 +3980,14 @@ mod tests {
     #[test]
     fn failed_cache_link_does_not_publish_o3_metadata() {
         isolated_test!(failed_cache_link_does_not_publish_o3_metadata);
-        use crate::cache::{tests::open_test_cache, CacheCell};
         use relax_backend::rir::{unwind_info_words, Reloc, RelocAt, RelocKind};
         crate::borrowck::lazy::disable_gandalf();
         let (mut u, ids) = crate::jit::tests::unit_of("failed_o3_link", "#![no_std]
             pub fn bad() {} pub fn parked() {} pub fn good() {} pub fn callee() {}",
             &["bad", "parked", "good", "callee"], false);
         let [bad, parked, good, callee] = ids[..] else { unreachable!() };
-        let root = std::env::temp_dir().join(format!("relax-failed-o3-link-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
         queue::stop_workers(std::time::Duration::from_secs(1));
         PARK_COMPILE_ERRORS.store(true, Ordering::Relaxed);
-        owner::call(owner::Class::Program, || {
-            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
-        });
         let mut code = vec![0; 16];
         code.extend(unwind_info_words(&[3], &[], &[], 32).into_iter().flat_map(u32::to_le_bytes));
         for id in [bad, parked, good] {
@@ -3799,14 +3995,15 @@ mod tests {
                 // The bad field starts in the unwind trailer, past the native text.
                 let at = if id == good { 8 } else { 16 };
                 let field = RelocAt { at, kind: RelocKind::Pool64, target: Reloc::Slot(callee) };
-                let mut spec = SpecCode::linked(&code, PcMap::default(), &[field]);
-                spec.deferred = Some(Box::new(LinkedAhead {
-                    tier1: Some((vec![callee.into()], vec![])), callees: vec![], o2: false, provisional: None,
-                }));
-                u.fns[id as usize].meta_mut().spec = Some(spec);
-                // SAFETY: this isolated owner installs the record without executing it.
-                unsafe { park_slot(parked, || ready_code_locked(&mut *u, id)) }
-            }).unwrap_or_else(|| panic!("missing deferred code for slot {id}"));
+                let mut link = CacheTier { tier1: Some(vec![callee.into()]), digest: Some((None, crate::gate::DigestOrigin::CacheLink)), ..Default::default() };
+                let up = &mut *u as *mut Unit;
+                // SAFETY: this isolated owner installs the entry without executing it.
+                let at = unsafe {
+                    park_slot(parked, || install_compiled_inner(up, id, (&code[..]).into(), Vec::new(), vec![field].into(), None, None, Publish::Body(Some(&mut link))))
+                };
+                assert_eq!(link.installed, id == good);
+                at
+            });
             // The owner suppresses panic reports, so assert on the requesting thread.
             let f = &u.fns[id as usize];
             let success = id == good;
@@ -3828,8 +4025,6 @@ mod tests {
                 }
             }
         }
-        drop(u);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

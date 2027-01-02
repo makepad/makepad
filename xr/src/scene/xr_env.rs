@@ -843,7 +843,7 @@ impl XrEnv {
     }
 
     fn passthrough_video_id() -> LiveId {
-        live_id!(xr_passthrough_camera)
+        id!(xr_passthrough_camera)
     }
 
     fn draw_pose_box(
@@ -1458,30 +1458,30 @@ impl DrawDepthMeshBasic {
             None => (0.0, vec3f(0.0, 0.0, 0.0)),
         };
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_focus_fade_enabled), &[enabled]);
+            .set_uniform(cx.cx, id!(u_focus_fade_enabled), &[enabled]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_focus_fade_world),
+            id!(u_focus_fade_world),
             &[focus_point.x, focus_point.y, focus_point.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_focus_fade_near_m),
+            id!(u_focus_fade_near_m),
             &[XR_DEPTH_MESH_FOCUS_FADE_NEAR_METERS],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_focus_fade_far_m),
+            id!(u_focus_fade_far_m),
             &[XR_DEPTH_MESH_FOCUS_FADE_FAR_METERS],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_focus_fade_far_alpha),
+            id!(u_focus_fade_far_alpha),
             &[XR_DEPTH_MESH_FOCUS_FADE_FAR_ALPHA],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_focus_fade_far_color_scale),
+            id!(u_focus_fade_far_color_scale),
             &[XR_DEPTH_MESH_FOCUS_FADE_FAR_COLOR_SCALE],
         );
     }

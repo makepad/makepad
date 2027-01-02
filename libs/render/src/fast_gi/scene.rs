@@ -46,7 +46,7 @@ impl MeshImage {
 }
 
 /// The cached GI copy of a render geometry (+ its albedo texture).
-fn gi_mesh(cache:&mut crate::fast_gi::MeshCache,cx:&mut Cx,geometry:&Geometry,stride:usize,color_lane:i32,texture:Option<&Texture>)->Option<Arc<Mesh>>{
+pub(super) fn gi_mesh(cache:&mut crate::fast_gi::MeshCache,cx:&mut Cx,geometry:&Geometry,stride:usize,color_lane:i32,texture:Option<&Texture>)->Option<Arc<Mesh>>{
     let generation=cache.generation;
     let geometry_id = geometry.geometry_id();
     let key = (geometry_id, cx.geometries[geometry_id].data_generation);

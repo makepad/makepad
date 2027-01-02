@@ -835,7 +835,7 @@ mod tests {
         }
         std::fs::write(work.join("native-kept"), "keptlane\n").unwrap();
         assert_eq!(tree_runs(&work, &checkout, false), vec![ci.clone(), deploy.clone(), lane.clone()], "a lane's native target runs the box's JIT too; a kept lane's tree is left whole");
-        assert_eq!(tree_runs(&work, &checkout, true), vec![ci.clone(), lane.clone()], "a person's own checkout keeps its JIT's stores");
+        assert_eq!(tree_runs(&work, &checkout, true), vec![ci.clone(), lane.clone()], "a person's own checkout keeps its Relax stores");
         assert_eq!(tree_runs(&d.join("none"), &d.join("none"), false), Vec::<PathBuf>::new());
         let now = crate::proto::wall_ms() / 1000;
         let store = |dir: &Path, name: &str, build: u64, ago: u64| {

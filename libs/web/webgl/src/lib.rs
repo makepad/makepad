@@ -50,7 +50,7 @@ use makepad_js::{
     Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, NativeCallback,
     ObjId, PropFlags, RealmId,
 };
-use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, GpuLoadOp, ReadbackTarget, Web3dApi};
+use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, GpuLoadOp, HandleSlab, ReadbackTarget, Web3dApi};
 
 use crate::state::WebGlContext;
 pub use image_source::{DecodedImage, ExternalPixels, HostSurfaceImage, ImageBitmapProvider};
@@ -532,30 +532,27 @@ impl WebGlHostState {
                 tracer.mark_obj(ext);
             }
             // Bindings retain the JavaScript wrapper so queries return the same object.
-            let mut mark_buffer = |id: Option<u64>| {
-                if let Some(obj) = id.and_then(|id| ctx.buffers.get(&id)).and_then(|b| b.js_obj) {
-                    tracer.mark_obj(obj);
-                }
-            };
+            let buffer_obj = |id: Option<u64>| ctx.buffers.get(&id?)?.js_obj;
+            let mut mark = |obj: Option<ObjId>| if let Some(obj) = obj { tracer.mark_obj(obj); };
             for id in [ctx.array_buffer, ctx.uniform_buffer, ctx.copy_read_buffer, ctx.copy_write_buffer,
-                ctx.pixel_pack_buffer, ctx.pixel_unpack_buffer, ctx.transform_feedback_buffer] { mark_buffer(id); }
-            for b in &ctx.indexed_uniform_buffers { mark_buffer(b.buffer); }
-            for vao in ctx.vaos.values() {
-                mark_buffer(vao.element_array_buffer);
-                for a in &vao.attribs { mark_buffer(a.buffer); }
+                ctx.pixel_pack_buffer, ctx.pixel_unpack_buffer, ctx.transform_feedback_buffer] { mark(buffer_obj(id)); }
+            for b in &ctx.indexed_uniform_buffers { mark(buffer_obj(b.buffer)); }
+            for vao in std::iter::once(&ctx.default_vao).chain(ctx.vaos.values()) {
+                mark(buffer_obj(vao.element_array_buffer));
+                for a in &vao.attribs { mark(buffer_obj(a.buffer)); }
+                mark(vao.js_obj);
             }
             for tf in std::iter::once(&ctx.default_tf).chain(ctx.transform_feedbacks.values()) {
-                for b in &tf.bindings { mark_buffer(b.buffer); }
+                for b in &tf.bindings { mark(buffer_obj(b.buffer)); }
+                mark(tf.js_obj);
             }
-            for v in ctx.vaos.values() { if let Some(o) = v.js_obj { tracer.mark_obj(o); } }
+            for q in ctx.queries.values() { mark(q.js_obj); }
             for t in ctx.textures.values() { tracer.mark_obj(t.js_obj); }
             for sampler in ctx.samplers.values() { tracer.mark_obj(sampler.js_obj); }
             for r in ctx.renderbuffers.values() { tracer.mark_obj(r.js_obj); }
             for f in ctx.framebuffers.values() { tracer.mark_obj(f.js_obj); }
             for s in ctx.shaders.values() { tracer.mark_obj(s.js_obj); }
             for pr in ctx.programs.values() { tracer.mark_obj(pr.js_obj); }
-            for q in ctx.queries.values() { if let Some(o) = q.js_obj { tracer.mark_obj(o); } }
-            for tf in ctx.transform_feedbacks.values() { if let Some(o) = tf.js_obj { tracer.mark_obj(o); } }
         }
         for ev in &self.pending_events {
             match ev {
@@ -571,8 +568,14 @@ impl WebGlHostState {
     pub fn trace_object(&mut self, _class_id: HostClassId, _data_id: u64, _tracer: &mut GcTracer<'_>) {}
 
     pub fn finalize_object(&mut self, class_id: HostClassId, data_id: u64) {
-        if class_id != self.bindings.classes.resources[ResKind::Buffer as usize] { return; }
+        let resources = &self.bindings.classes.resources;
         let (context, resource) = unpack_handle(data_id);
+        // Only the object names a location, and pages may ask for one every frame.
+        if class_id == resources[ResKind::UniformLocation as usize] {
+            if let Some(ctx) = self.contexts.get_mut(&context) { ctx.uniform_locations.remove(&resource); }
+            return;
+        }
+        if class_id != resources[ResKind::Buffer as usize] { return; }
         let Some(ctx) = self.contexts.get_mut(&context) else { return };
         if let Some(buffer) = ctx.buffers.remove(&resource) {
             if let Some(id) = buffer.gpu_id {
@@ -693,6 +696,7 @@ pub fn create_webgl_context(
     if !state.installed {
         install_webgl_in_vm(vm, state)?;
     }
+    if state.next_ctx_id >= MAX_CONTEXT_ID { return Err(vm.type_error("Too many WebGL contexts")); }
     let api = if is_webgl2 { Web3dApi::WebGl2 } else { Web3dApi::WebGl1 };
     let device = state
         .backend
@@ -780,18 +784,22 @@ pub(crate) fn define_const(vm: &mut Vm, obj: ObjId, name: &str, val: u32) {
     vm.define_value(obj, key, JsValue::number(val as f64), PropFlags(PropFlags::ENUMERABLE));
 }
 
+/// A resource object's data: its handle below, its context's id above.
+const HANDLE_BITS: u32 = HandleSlab::<()>::HANDLE_BITS;
+/// Contexts get ids below this, so an id always fits above a handle.
+const MAX_CONTEXT_ID: u64 = 1 << (u64::BITS - HANDLE_BITS);
+
 fn pack_handle(ctx_id: WebGlContextId, res_id: u64) -> u64 {
-    ((ctx_id.0 & 0xFFFF_FFFF) << 32) | (res_id & 0xFFFF_FFFF)
+    ctx_id.0 << HANDLE_BITS | res_id
 }
 
 fn unpack_handle(data_id: u64) -> (WebGlContextId, u64) {
-    (WebGlContextId(data_id >> 32), data_id & 0xFFFF_FFFF)
+    (WebGlContextId(data_id >> HANDLE_BITS), data_id & ((1 << HANDLE_BITS) - 1))
 }
 
 /// WebGL constructors still return typed, inert handles during context loss.
-pub(crate) fn lost_resource(vm: &mut Vm, bindings: &WebGlBindings, kind: ResKind, ctx: &mut WebGlContext) -> JsValue {
-    let id = ctx.alloc_res_id();
-    JsValue::from_obj(make_res_obj(vm, bindings, kind, ctx.id, id))
+pub(crate) fn lost_resource(vm: &mut Vm, bindings: &WebGlBindings, kind: ResKind, ctx: &WebGlContext) -> JsValue {
+    JsValue::from_obj(make_res_obj(vm, bindings, kind, ctx.id, state::INERT_HANDLE))
 }
 
 pub(crate) fn make_res_obj(
@@ -864,7 +872,7 @@ pub(crate) fn create_resource(
 ) -> JsResult<JsValue> {
     with_bindings(cx, this, |vm, bindings, ctx| {
         let lost = ctx.is_lost();
-        let id = ctx.alloc_res_id();
+        let id = ctx.reserve(kind);
         let obj = make_res_obj(vm, bindings, kind, ctx.id, id);
         if !lost {
             insert(ctx, id, obj);

@@ -418,10 +418,11 @@ fn rtp_capabilities_are_what_media_capabilities_support() {
         Promise.all([
             ...[...types, 'video/VP8', 'video/VP9; profile-level="0"', 'video/webm; codecs="vp9"'].map(contentType => caps.decodingInfo({ type: 'webrtc', video: { contentType, ...size } })),
             caps.encodingInfo({ type: 'webrtc', audio: { contentType: 'audio/opus' } }),
+            ...['2', '6', '4294967295.1'].map(channels => caps.decodingInfo({ type: 'webrtc', audio: { contentType: 'audio/opus', channels } })),
         ]).then(all => seen = all.map(r => r.supported));
     "#);
     pg.until("seen.length > 0");
-    assert_eq!(pg.eval("seen.join()"), format!("true,true,true,true,{vp8},false,false,true"));
+    assert_eq!(pg.eval("seen.join()"), format!("true,true,true,true,{vp8},false,false,true,true,false,false"));
 }
 
 #[test]

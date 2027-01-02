@@ -1,9 +1,9 @@
 //! rustc_mir_build/src/thir/cx/expr.rs: expressions, with their adjustments made explicit.
 use super::{Cx, ExprKind};
-use crate::ast::{self, ExprKind as A, OptExprId};
+use crate::ast::{self, ExprKind as A, List, OptExprId};
 use crate::consts::ScalarInt;
 use crate::lang_items::LangItem;
-use crate::mir::build::thir::{AdtExpr, AdtExprBase, AssignOp, ClosureExpr, Expr, ExprId, FieldExpr, FruInfo, LocalVarId, LogicalOp, MatchSource, Arm, ArmId};
+use crate::mir::build::thir::{AdtExpr, AdtExprBase, AssignOp, ClosureExpr, Expr, ExprId, FakeRead, FieldExpr, FruInfo, LocalVarId, LogicalOp, MatchSource, OptScope, OptUserTy, Arm, ArmId, TypeAscription};
 use crate::mir::build::{BuildResult, UnsupportedReason};
 use crate::mir::{BinOp as MBinOp, BorrowKind, FakeReadCause, FieldIdx, MutBorrowKind, Mutability, PointerCoercion, Span, UnOp as MUnOp, VariantIdx};
 use crate::program::{DefId, DefKind};
@@ -11,10 +11,8 @@ use crate::region_scope::{Node, ScopeData};
 use crate::typeck::adjustments::{Adjust, Adjustment};
 use crate::typeck::user_types::UserTypeKey;
 use crate::typeck::{Coerce, Res};
-use crate::types::user_type::{CanonicalUserType, UserTypeKind};
+use crate::types::user_type::UserTypeKind;
 use crate::types::{Safety, TyId, TyKind};
-
-type UserTy = Option<Box<CanonicalUserType>>;
 
 fn bin_op(op: ast::BinOp) -> Option<MBinOp> {
     use ast::BinOp::*;
@@ -76,8 +74,13 @@ impl Cx<'_> {
         Ok(self.push(Expr { temp_scope, bid, ty, span, kind: ExprKind::Scope { region_scope: expr_scope, node: inner.0, value } }))
     }
 
-    pub(super) fn mirror_exprs(&mut self, list: &[ast::ExprId]) -> BuildResult<Box<[ExprId]>> {
-        list.iter().map(|&x| self.mirror_expr(x)).collect::<BuildResult<Vec<_>>>().map(Vec::into_boxed_slice)
+    pub(super) fn mirror_exprs(&mut self, list: &[ast::ExprId]) -> BuildResult<List<ExprId>> {
+        let out = self.thir.open_list();
+        for &x in list {
+            let x = self.mirror_expr(x)?;
+            self.thir.push_elem(&out, x);
+        }
+        Ok(self.thir.close_list(out))
     }
 
     /// A call argument: coercion reborrows of it are two-phase.
@@ -86,8 +89,8 @@ impl Cx<'_> {
         self.mirror_expr(e)
     }
 
-    fn user_ty_of(&self, key: UserTypeKey) -> UserTy {
-        self.tb().user_provided_types.get(&key).map(|u| Box::new((**u).clone()))
+    fn user_ty_of(&mut self, key: UserTypeKey) -> OptUserTy {
+        self.tb().user_provided_types.get(&key).map(|u| self.thir.alloc_user_ty(u.clone())).into()
     }
 
     // ---------------------------------------------------------------- adjustments
@@ -162,7 +165,7 @@ impl Cx<'_> {
                 let borrow_kind = if mutable { mut_borrow(false) } else { BorrowKind::Shared };
                 let borrow = Expr { kind: ExprKind::Borrow { borrow_kind, arg: self.push(expr) }, ty: ref_ty, temp_scope, bid, span };
                 let arg = self.push(borrow);
-                return Ok(self.overloaded_place(e, (temp_scope, bid), target, callee_ty, Box::new([arg]), span)?);
+                return Ok(self.overloaded_place(e, (temp_scope, bid), target, callee_ty, &[arg], span)?);
             }
             Adjust::Borrow(mutable) => {
                 let borrow_kind = if mutable { mut_borrow(two_phase) } else { BorrowKind::Shared };
@@ -183,23 +186,25 @@ impl Cx<'_> {
 
     /// For an overloaded `*x` or `x[y]` of type T the method call returns an `&T` and we add the deref
     /// so that the types line up (the operators denote places): `*foo()`.
-    fn overloaded_place(&mut self, e: ast::ExprId, (temp_scope, bid): (Option<crate::region_scope::ScopeId>, Option<crate::region_scope::ScopeId>), place_ty: TyId, callee_ty: TyId, args: Box<[ExprId]>, span: Span) -> BuildResult<Expr> {
+    fn overloaded_place(&mut self, e: ast::ExprId, (temp_scope, bid): (OptScope, OptScope), place_ty: TyId, callee_ty: TyId, args: &[ExprId], span: Span) -> BuildResult<Expr> {
         let tcx = self.tcx();
         let receiver_ty = self.thir.exprs[args[0].0 as usize].ty;
         let TyKind::Ref(mutable, _, region) = *tcx.tys.kind(receiver_ty) else { return self.unresolved(span, "overloaded place receiver is not a reference") };
         let ref_ty = tcx.tys.intern(TyKind::Ref(mutable, place_ty, region));
-        let fun = self.push(Expr { kind: ExprKind::ZstLiteral { user_ty: None }, ty: callee_ty, temp_scope, bid, span });
-        let call = self.push(Expr { kind: ExprKind::Call { ty: callee_ty, fun, args, from_hir_call: false, fn_span: span }, ty: ref_ty, temp_scope, bid, span });
+        let fun = self.push(Expr { kind: ExprKind::ZstLiteral { user_ty: OptUserTy::NONE }, ty: callee_ty, temp_scope, bid, span });
+        let kind = self.call_kind(callee_ty, fun, args, false, span);
+        let call = self.push(Expr { kind, ty: ref_ty, temp_scope, bid, span });
         let _ = e;
         Ok(Expr { kind: ExprKind::Deref { arg: call }, ty: place_ty, temp_scope, bid, span })
     }
 
     /// A call of an overloaded operator: the trait method applied to the operands.
-    fn overloaded_operator(&mut self, e: ast::ExprId, m: crate::typeck::MethodRes, args: Box<[ExprId]>, ty: TyId) -> BuildResult<Expr> {
+    fn overloaded_operator(&mut self, e: ast::ExprId, m: crate::typeck::MethodRes, args: &[ExprId], ty: TyId) -> BuildResult<Expr> {
         let span = self.espan(e);
         let callee_ty = self.fn_def_ty(m.def, self.tcx().tys.list(m.args));
-        let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: None }, callee_ty));
-        Ok(self.mk_at(e, span, ExprKind::Call { ty: callee_ty, fun, args, from_hir_call: false, fn_span: span }, ty))
+        let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: OptUserTy::NONE }, callee_ty));
+        let kind = self.call_kind(callee_ty, fun, args, false, span);
+        Ok(self.mk_at(e, span, kind, ty))
     }
 
     /// A binary operator on primitives where an operand is a reference (`1 << i` with `i: &usize`,
@@ -244,15 +249,16 @@ impl Cx<'_> {
         };
         let Some(def) = self.trait_method(item, name) else { return self.unresolved(span, "operator trait method") };
         let callee_ty = self.fn_def_ty(def, &[lt, rt]);
-        let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: None }, callee_ty));
-        let args: Box<[ExprId]> = if compare {
-            Box::new([self.autoref(e, l, false), self.autoref(e, r, false)])
+        let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: OptUserTy::NONE }, callee_ty));
+        let args = if compare {
+            [self.autoref(e, l, false), self.autoref(e, r, false)]
         } else if assign {
-            Box::new([self.autoref_two_phase(e, l), r])
+            [self.autoref_two_phase(e, l), r]
         } else {
-            Box::new([l, r])
+            [l, r]
         };
-        Ok(Some(self.mk_at(e, span, ExprKind::Call { ty: callee_ty, fun, args, from_hir_call: false, fn_span: span }, ty)))
+        let kind = self.call_kind(callee_ty, fun, &args, false, span);
+        Ok(Some(self.mk_at(e, span, kind, ty)))
     }
 
     /// `&expr` / `&mut expr` of an already built operand (an autoref).
@@ -309,7 +315,7 @@ impl Cx<'_> {
                     let lhs = self.mirror_expr(lhs)?;
                     let lhs = self.autoref_two_phase(e, lhs);
                     let rhs = self.mirror_arg(rhs)?;
-                    return self.overloaded_operator(e, m, Box::new([lhs, rhs]), expr_ty);
+                    return self.overloaded_operator(e, m, &[lhs, rhs], expr_ty);
                 }
                 let Some(mop) = bin_op(op) else { return self.unresolved(span, "assignment operator") };
                 let (l, r) = (self.mirror_expr(lhs)?, self.mirror_expr(rhs)?);
@@ -328,7 +334,7 @@ impl Cx<'_> {
                         l = self.autoref(e, l, false);
                         r = self.autoref(e, r, false);
                     }
-                    return self.overloaded_operator(e, m, Box::new([l, r]), expr_ty);
+                    return self.overloaded_operator(e, m, &[l, r], expr_ty);
                 }
                 match op {
                     ast::BinOp::And => ExprKind::LogicalOp { op: LogicalOp::And, lhs: self.mirror_expr(lhs)?, rhs: self.mirror_expr(rhs)? },
@@ -366,7 +372,7 @@ impl Cx<'_> {
                     };
                     let index = self.mirror_expr(index)?;
                     let callee_ty = self.fn_def_ty(def, tcx.tys.list(args));
-                    return self.overloaded_place(e, (self.temp_scope(e), self.bid_scope(e)), expr_ty, callee_ty, Box::new([base, index]), span);
+                    return self.overloaded_place(e, (self.temp_scope(e), self.bid_scope(e)), expr_ty, callee_ty, &[base, index], span);
                 }
                 let base = self.mirror_expr(lhs)?;
                 let base = self.apply_operand_adjustments_id(e, base)?;
@@ -389,7 +395,7 @@ impl Cx<'_> {
                     Some((def, args)) => {
                         let arg = self.autoref(e, arg, self.is_mut_method(def));
                         let callee_ty = self.fn_def_ty(def, tcx.tys.list(args));
-                        return self.overloaded_place(e, (self.temp_scope(e), self.bid_scope(e)), expr_ty, callee_ty, Box::new([arg]), span);
+                        return self.overloaded_place(e, (self.temp_scope(e), self.bid_scope(e)), expr_ty, callee_ty, &[arg], span);
                     }
                     None => ExprKind::Deref { arg },
                 }
@@ -397,7 +403,7 @@ impl Cx<'_> {
             A::Unary(op @ (ast::UnOp::Not | ast::UnOp::Neg), x) => {
                 if let Some(m) = tb.binops.get(&e.0).copied() {
                     let arg = self.mirror_expr(x)?;
-                    return self.overloaded_operator(e, m, Box::new([arg]), expr_ty);
+                    return self.overloaded_operator(e, m, &[arg], expr_ty);
                 }
                 let xe = super::strip_paren(ast, x);
                 match (op, ast.expr(xe).kind()) {
@@ -433,7 +439,7 @@ impl Cx<'_> {
             A::Let(pat, init) => {
                 let expr = self.mirror_expr(init)?;
                 self.pat_hint = span.lo;
-                ExprKind::Let { expr, pat: Box::new(self.lower_pattern(pat)?) }
+                ExprKind::Let { expr, pat: self.lower_pattern(pat)? }
             }
             A::If(cond, then, else_opt) => {
                 let if_then_scope = match self.scope_of(Node::Block(then.0), ScopeData::IfThenRescope).or_else(|| self.scope_of(Node::Block(then.0), ScopeData::IfThen)) {
@@ -443,15 +449,16 @@ impl Cx<'_> {
                 let cond = self.mirror_expr(cond)?;
                 let then = self.block_expr(e, then, expr_ty)?;
                 let else_opt = self.opt_expr(else_opt)?;
-                ExprKind::If { if_then_scope, cond, then, else_opt }
+                self.if_kind(if_then_scope, cond, then, else_opt)
             }
             A::Match(scrutinee, arms) => {
                 let scrutinee = self.mirror_expr(scrutinee)?;
-                let mut out = Vec::new();
+                let out = self.thir.open_list();
                 for (i, arm) in ast.list(arms).iter().enumerate() {
-                    out.push(self.convert_arm(arms.lo + i as u32, arm)?);
+                    let arm = self.convert_arm(arms.lo + i as u32, arm)?;
+                    self.thir.push_elem(&out, arm);
                 }
-                ExprKind::Match { scrutinee, arms: out.into_boxed_slice(), match_source: MatchSource::Normal }
+                ExprKind::Match { scrutinee, arms: self.thir.close_list(out), match_source: MatchSource::Normal }
             }
             A::Loop(body, label) => {
                 let scope = self.node_scope(Node::Expr(e.0), span)?;
@@ -503,7 +510,7 @@ impl Cx<'_> {
         if self.tb().adjustments(node.0).map_or(true, |a| a.operand.is_empty()) {
             return Ok(id);
         }
-        let expr = self.thir.exprs[id.0 as usize].clone();
+        let expr = self.thir[id];
         let adjusted = self.apply_operand_adjustments(node, expr)?;
         Ok(self.push(adjusted))
     }
@@ -543,7 +550,7 @@ impl Cx<'_> {
         let span = self.span(pat_span.lo, body_hi.max(pat_span.hi));
         let scope = self.node_scope(Node::Arm(node), span)?;
         self.pat_hint = pat_span.lo;
-        let pattern = Box::new(self.lower_pattern(arm.pat)?);
+        let pattern = self.lower_pattern(arm.pat)?;
         let guard = match arm.guard.get() {
             Some(g) => Some(self.mirror_expr(g)?),
             None => None,
@@ -555,18 +562,21 @@ impl Cx<'_> {
     // ---------------------------------------------------------------- paths
 
     /// The user-written type of a path to a function, constructor or constant.
-    fn path_user_ty(&self, e: ast::ExprId) -> UserTy {
+    fn path_user_ty(&mut self, e: ast::ExprId) -> OptUserTy {
         self.user_ty_of(UserTypeKey::of_node(e.0))
     }
 
     /// thir/util.rs:`user_args_applied_to_ty_of_hir_id` for an expression: the annotation of a unit
     /// struct / variant names the ADT itself.
-    fn adt_user_ty(&self, e: ast::ExprId, adt: DefId) -> UserTy {
-        let mut user_ty = self.user_ty_of(UserTypeKey::of_node(e.0))?;
-        if let UserTypeKind::TypeOf(did, _) = &mut user_ty.value.kind {
-            *did = adt;
+    fn adt_user_ty(&mut self, e: ast::ExprId, adt: DefId) -> OptUserTy {
+        let Some(user_ty) = self.tb().user_provided_types.get(&UserTypeKey::of_node(e.0)) else { return OptUserTy::NONE };
+        let mut user_ty = user_ty.clone();
+        if matches!(user_ty.value.kind, UserTypeKind::TypeOf(did, _) if did != adt) {
+            if let UserTypeKind::TypeOf(did, _) = &mut std::sync::Arc::make_mut(&mut user_ty).value.kind {
+                *did = adt;
+            }
         }
-        Some(user_ty)
+        OptUserTy::some(self.thir.alloc_user_ty(user_ty))
     }
 
     fn convert_path_expr(&mut self, e: ast::ExprId, expr_ty: TyId) -> BuildResult<Expr> {
@@ -598,7 +608,8 @@ impl Cx<'_> {
                     // A unit struct/variant which is used as a value.
                     let (adt, args) = self.adt_args(expr_ty, span)?;
                     let variant_index = if prog.def(def).kind == DefKind::Variant { VariantIdx(prog.def(def).sub) } else { VariantIdx(0) };
-                    ExprKind::Adt(Box::new(AdtExpr { adt_def: adt, variant_index, args, user_ty: self.adt_user_ty(e, adt), fields: Box::new([]), base: AdtExprBase::None }))
+                    let user_ty = self.adt_user_ty(e, adt);
+                    ExprKind::Adt(self.thir.alloc_adt(AdtExpr { adt_def: adt, variant_index, args, user_ty, fields: List::EMPTY, base: AdtExprBase::None }))
                 }
             }
             DefKind::Const | DefKind::AssocConst => {
@@ -633,21 +644,25 @@ impl Cx<'_> {
     // ---------------------------------------------------------------- calls
 
     fn method_call(&mut self, e: ast::ExprId, recv: ast::ExprId, row: ast::MethodCallRow, expr_ty: TyId) -> BuildResult<Expr> {
-        let (tb, tcx, prog) = (self.tb(), self.tcx(), self.prog());
+        let (tb, tcx) = (self.tb(), self.tcx());
         let span = self.espan(e);
         let Some(m) = tb.methods.get(&e.0).copied() else { return self.unresolved(span, "method resolution") };
         let args_list = tcx.tys.list(m.args);
         let callee_ty = self.fn_def_ty(m.def, args_list);
         let fn_span = self.span(self.ast().seg_name(row.seg).lo, span.hi);
         // Rewrite `a.b(c)` into UFCS form like `Trait::b(a, c)`.
-        let fun = self.push(self.mk_at(e, fn_span, ExprKind::ZstLiteral { user_ty: self.user_ty_of(UserTypeKey::Expr(e.0)) }, callee_ty));
+        let user_ty = self.user_ty_of(UserTypeKey::Expr(e.0));
+        let fun = self.push(self.mk_at(e, fn_span, ExprKind::ZstLiteral { user_ty }, callee_ty));
+        let args = self.thir.open_list();
         let receiver = self.method_receiver(e, recv, &m)?;
-        let mut args = vec![receiver];
+        self.thir.push_elem(&args, receiver);
         for &a in ast::Ast::list(self.ast(), row.args) {
-            args.push(self.mirror_arg(a)?);
+            let arg = self.mirror_arg(a)?;
+            self.thir.push_elem(&args, arg);
         }
-        let _ = prog;
-        Ok(self.mk(e, ExprKind::Call { ty: callee_ty, fun, args: args.into_boxed_slice(), from_hir_call: true, fn_span }, expr_ty))
+        let args = self.thir.close_list(args);
+        let kind = self.call_kind_with(callee_ty, fun, args, true, fn_span);
+        Ok(self.mk(e, kind, expr_ty))
     }
 
     /// The receiver with its autoderef, autoref (two-phase when mutable) and unsizing made explicit.
@@ -655,7 +670,7 @@ impl Cx<'_> {
         let (tcx, prog) = (self.tcx(), self.prog());
         let r = self.mirror_expr(recv)?;
         let r = self.apply_operand_adjustments_id(e, r)?;
-        let cur = self.thir.exprs[r.0 as usize].clone();
+        let cur = self.thir[r];
         let span = cur.span;
         if m.autoref != 0 {
             let mutable = m.autoref == 2;
@@ -704,26 +719,32 @@ impl Cx<'_> {
             if matches!(prog.def(d).kind, DefKind::Variant | DefKind::Struct) && matches!(tcx.tys.kind(expr_ty), TyKind::Adt(..)) {
                 let (adt, adt_args) = self.adt_args(expr_ty, span)?;
                 let variant_index = if prog.def(d).kind == DefKind::Variant { VariantIdx(prog.def(d).sub) } else { VariantIdx(0) };
-                let mut fields = Vec::new();
+                let fields = self.thir.open_list();
                 for (i, &a) in args.iter().enumerate() {
-                    fields.push(FieldExpr { name: FieldIdx(i as u32), expr: self.mirror_arg(a)? });
+                    let expr = self.mirror_arg(a)?;
+                    self.thir.push_elem(&fields, FieldExpr { name: FieldIdx(i as u32), expr });
                 }
+                let fields = self.thir.close_list(fields);
                 let user_ty = self.adt_user_ty(callee_expr, adt);
-                return Ok(self.mk(e, ExprKind::Adt(Box::new(AdtExpr { adt_def: adt, variant_index, args: adt_args, user_ty, fields: fields.into_boxed_slice(), base: AdtExprBase::None })), expr_ty));
+                let adt = self.thir.alloc_adt(AdtExpr { adt_def: adt, variant_index, args: adt_args, user_ty, fields, base: AdtExprBase::None });
+                return Ok(self.mk(e, ExprKind::Adt(adt), expr_ty));
             }
         }
         // The callee with its autoderef.
         let f = self.mirror_expr(fun)?;
         let f = self.apply_operand_adjustments_id(e, f)?;
-        let callee = self.thir.exprs[f.0 as usize].clone();
+        let callee = self.thir[f];
         let selection = tb.call_traits.get(&e.0).copied();
         let builtin = matches!(tcx.tys.kind(callee.ty), TyKind::FnDef(..) | TyKind::FnPtr(..));
         if builtin && selection.is_none() {
-            let mut mirrored = Vec::new();
+            let mirrored = self.thir.open_list();
             for &a in args {
-                mirrored.push(self.mirror_arg(a)?);
+                let arg = self.mirror_arg(a)?;
+                self.thir.push_elem(&mirrored, arg);
             }
-            return Ok(self.mk(e, ExprKind::Call { ty: callee.ty, fun: f, args: mirrored.into_boxed_slice(), from_hir_call: true, fn_span: span }, expr_ty));
+            let mirrored = self.thir.close_list(mirrored);
+            let kind = self.call_kind_with(callee.ty, f, mirrored, true, span);
+            return Ok(self.mk(e, kind, expr_ty));
         }
         // The callee is something implementing `Fn`, `FnMut` or `FnOnce`: rewrite `f(u, v)` into
         // `FnOnce::call_once(f, (u, v))` (or the `call` / `call_mut` of the selected trait).
@@ -754,21 +775,24 @@ impl Cx<'_> {
             crate::upvar::ClosureKind::FnMut => self.autoref(e, f, true),
             crate::upvar::ClosureKind::FnOnce => f,
         };
-        let mut mirrored = Vec::new();
+        let mirrored = self.thir.open_list();
         let mut arg_tys = Vec::new();
         for &a in args {
             arg_tys.push(self.ety_adjusted(a)?);
-            mirrored.push(self.mirror_arg(a)?);
+            let arg = self.mirror_arg(a)?;
+            self.thir.push_elem(&mirrored, arg);
         }
+        let fields = self.thir.close_list(mirrored);
         let tupled = match selection {
             Some(s) => s.tupled_args,
             None => tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&arg_tys))),
         };
         let self_ty = selection.map_or(callee.ty, |s| s.self_ty);
         let method_ty = self.fn_def_ty(method, &[self_ty, tupled]);
-        let fun_id = self.push(self.mk_at(e, callee.span, ExprKind::ZstLiteral { user_ty: None }, method_ty));
-        let tuple = self.push(self.mk(e, ExprKind::Tuple { fields: mirrored.into_boxed_slice() }, tupled));
-        Ok(self.mk(e, ExprKind::Call { ty: method_ty, fun: fun_id, args: Box::new([callee_id, tuple]), from_hir_call: true, fn_span: span }, expr_ty))
+        let fun_id = self.push(self.mk_at(e, callee.span, ExprKind::ZstLiteral { user_ty: OptUserTy::NONE }, method_ty));
+        let tuple = self.push(self.mk(e, ExprKind::Tuple { fields }, tupled));
+        let kind = self.call_kind(method_ty, fun_id, &[callee_id, tuple], true, span);
+        Ok(self.mk(e, kind, expr_ty))
     }
 
     // ---------------------------------------------------------------- aggregates
@@ -782,10 +806,11 @@ impl Cx<'_> {
             Some(Res::Def(d)) if prog.def(d).kind == DefKind::Variant => VariantIdx(prog.def(d).sub),
             _ => VariantIdx(0),
         };
-        let mut fields = Vec::new();
+        let fields = self.thir.open_list::<FieldExpr>();
         for f in ast.list(row.fields()) {
             let Some(idx) = self.field_index(adt_def, variant_index.0, f.name) else { return self.unresolved(span, "unknown field") };
-            fields.push(FieldExpr { name: FieldIdx(idx), expr: self.mirror_expr(f.expr)? });
+            let expr = self.mirror_expr(f.expr)?;
+            self.thir.push_elem(&fields, FieldExpr { name: FieldIdx(idx), expr });
         }
         // `S { a, .. }`: each omitted field takes the const holding its declared default
         // (rustc builds `AdtExprBase::DefaultFields`, whose operands are exactly these consts)
@@ -795,35 +820,35 @@ impl Cx<'_> {
                 _ => unreachable!(),
             });
             for &(index, def) in tb.struct_defaults.get(&e.0).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if fields.iter().any(|f: &FieldExpr| f.name.0 == index) {
+                if self.thir.open_elems(&fields).iter().any(|f| f.name.0 == index) {
                     continue;
                 }
                 let ty = tcx.field_ty(prog, self.root.cx.env, adt_def, variant_index.0, index, field_args);
                 let args = self.full_args(def, &[], span)?;
-                let expr = self.push(self.mk(e, ExprKind::NamedConst { def, args, user_ty: None }, ty));
-                fields.push(FieldExpr { name: FieldIdx(index), expr });
+                let expr = self.push(self.mk(e, ExprKind::NamedConst { def, args, user_ty: OptUserTy::NONE }, ty));
+                self.thir.push_elem(&fields, FieldExpr { name: FieldIdx(index), expr });
             }
         }
+        let fields = self.thir.close_list(fields);
         let base = match row.base.get() {
             Some(base) => {
                 let n = tcx.adts.get(&adt_def).and_then(|a| a.variants.get(variant_index.0 as usize)).map_or(0, |v| v.fields.len());
-                let (_, gargs) = (adt, &args);
-                let _ = gargs;
                 let tys = tcx.tys.list(match *tcx.tys.kind(expr_ty) {
                     TyKind::Adt(_, a, _) => a,
                     _ => unreachable!(),
                 });
                 let field_types: Vec<TyId> = (0..n).map(|i| tcx.field_ty(prog, self.root.cx.env, adt_def, variant_index.0, i as u32, tys)).collect();
-                AdtExprBase::Base(FruInfo { base: self.mirror_expr(base)?, field_types: field_types.into_boxed_slice() })
+                AdtExprBase::Base(FruInfo { base: self.mirror_expr(base)?, field_types: tcx.tys.mk_list(&field_types) })
             }
             None => AdtExprBase::None,
         };
         let user_ty = self.user_ty_of(UserTypeKey::Expr(e.0));
-        Ok(self.mk(e, ExprKind::Adt(Box::new(AdtExpr { adt_def: adt, variant_index, args, user_ty, fields: fields.into_boxed_slice(), base })), expr_ty))
+        let adt = self.thir.alloc_adt(AdtExpr { adt_def: adt, variant_index, args, user_ty, fields, base });
+        Ok(self.mk(e, ExprKind::Adt(adt), expr_ty))
     }
 
     fn range_expr(&mut self, e: ast::ExprId, a: OptExprId, b: OptExprId, inclusive: bool, expr_ty: TyId) -> BuildResult<Expr> {
-        let (tcx, prog) = (self.tcx(), self.prog());
+        let tcx = self.tcx();
         let span = self.espan(e);
         let (start, end) = (self.opt_expr(a)?, self.opt_expr(b)?);
         if inclusive {
@@ -832,28 +857,28 @@ impl Cx<'_> {
                 let Some(new) = tcx.lang_items.get(LangItem::RangeInclusiveNew) else { return self.unresolved(span, "RangeInclusive::new") };
                 let TyKind::Adt(_, adt_args, _) = *tcx.tys.kind(expr_ty) else { return self.unresolved(span, "range type") };
                 let callee_ty = self.fn_def_ty(new, tcx.tys.list(adt_args));
-                let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: None }, callee_ty));
-                return Ok(self.mk(e, ExprKind::Call { ty: callee_ty, fun, args: Box::new([start, end]), from_hir_call: false, fn_span: span }, expr_ty));
+                let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: OptUserTy::NONE }, callee_ty));
+                let kind = self.call_kind(callee_ty, fun, &[start, end], false, span);
+                return Ok(self.mk(e, kind, expr_ty));
             }
         }
         let (adt, args) = self.adt_args(expr_ty, span)?;
-        let mut fields = Vec::new();
-        let mut idx = 0u32;
-        for x in [start, end].into_iter().flatten() {
-            fields.push(FieldExpr { name: FieldIdx(idx), expr: x });
-            idx += 1;
+        let fields = self.thir.open_list();
+        for (idx, expr) in [start, end].into_iter().flatten().enumerate() {
+            self.thir.push_elem(&fields, FieldExpr { name: FieldIdx(idx as u32), expr });
         }
-        let _ = prog;
-        Ok(self.mk(e, ExprKind::Adt(Box::new(AdtExpr { adt_def: adt, variant_index: VariantIdx(0), args, user_ty: None, fields: fields.into_boxed_slice(), base: AdtExprBase::None })), expr_ty))
+        let fields = self.thir.close_list(fields);
+        let adt = self.thir.alloc_adt(AdtExpr { adt_def: adt, variant_index: VariantIdx(0), args, user_ty: OptUserTy::NONE, fields, base: AdtExprBase::None });
+        Ok(self.mk(e, ExprKind::Adt(adt), expr_ty))
     }
 
     /// thir/cx/expr.rs `Closure`: the captured places as expressions in the creating body.
     fn closure_expr(&mut self, e: ast::ExprId, row: ast::ClosureRow, expr_ty: TyId) -> BuildResult<Expr> {
-        let mut aggregate = self.closure_aggregate(e, expr_ty, None)?;
+        let aggregate = self.closure_aggregate(e, expr_ty, None)?;
         if row.is_async {
             // `async |..| ..`: a coroutine closure whose body creates the coroutine
-            if let ExprKind::Closure(c) = &mut aggregate.kind {
-                c.kind = super::ClosureExprKind::CoroutineClosure;
+            if let ExprKind::Closure(c) = aggregate.kind {
+                self.thir.closure_mut(c).kind = super::ClosureExprKind::CoroutineClosure;
             }
         }
         Ok(aggregate)
@@ -867,7 +892,7 @@ impl Cx<'_> {
 
     /// The aggregate of the closure / coroutine `ce` created at a site with temporary scope `temp`
     /// (an async fn creates its body coroutine at no expression).
-    pub(super) fn closure_aggregate_at(&mut self, ce: u32, temp: Option<crate::region_scope::ScopeId>, span: Span, expr_ty: TyId, movability: Option<crate::mir::Movability>) -> BuildResult<Expr> {
+    pub(super) fn closure_aggregate_at(&mut self, ce: u32, temp: OptScope, span: Span, expr_ty: TyId, movability: Option<crate::mir::Movability>) -> BuildResult<Expr> {
         let (tb, tcx) = (self.tb(), self.tcx());
         let (closure, args, kind, tupled) = self.closure_parts(expr_ty, span)?;
         let Some(caps) = tb.min_captures.get(&ce) else { return self.unresolved(span, "closure captures") };
@@ -878,12 +903,13 @@ impl Cx<'_> {
         if upvar_tys.len() != caps.captures.len() {
             return self.unresolved(span, "closure upvar count");
         }
-        let mut upvars = Vec::new();
+        let upvars = self.thir.open_list();
         for (capture, &ty) in caps.captures.iter().zip(&upvar_tys) {
             let place = self.captured_place_expr(temp, span, &capture.place);
             let kind = match capture.info.kind {
                 crate::upvar::CaptureKind::ByValue => {
-                    upvars.push(self.push(place));
+                    let upvar = self.push(place);
+                    self.thir.push_elem(&upvars, upvar);
                     continue;
                 }
                 crate::upvar::CaptureKind::ByRef(crate::expr_use::BorrowKind::Imm) => BorrowKind::Shared,
@@ -891,27 +917,32 @@ impl Cx<'_> {
                 crate::upvar::CaptureKind::ByRef(crate::expr_use::BorrowKind::Mut) => BorrowKind::Mut { kind: MutBorrowKind::Default },
             };
             let arg = self.push(place);
-            upvars.push(self.push(Expr { kind: ExprKind::Borrow { borrow_kind: kind, arg }, ty, temp_scope: temp, bid: None, span }));
+            let upvar = self.push(Expr { kind: ExprKind::Borrow { borrow_kind: kind, arg }, ty, temp_scope: temp, bid: OptScope::NONE, span });
+            self.thir.push_elem(&upvars, upvar);
         }
-        let mut fake_reads = Vec::new();
+        let upvars = self.thir.close_list(upvars);
+        let fake_reads = self.thir.open_list();
         for (place, cause, node) in &caps.fake_reads {
             let expr = self.captured_place_expr(temp, span, place);
             let cause = match cause {
                 crate::expr_use::FakeReadCause::Let => FakeReadCause::ForLet(None),
                 crate::expr_use::FakeReadCause::Matched => FakeReadCause::ForMatchedPlace(None),
             };
-            fake_reads.push((self.push(expr), cause, *node));
+            let place = self.push(expr);
+            self.thir.push_elem(&fake_reads, FakeRead { place, cause, node: *node });
         }
-        Ok(Expr { kind: ExprKind::Closure(Box::new(ClosureExpr { closure, args, upvars: upvars.into_boxed_slice(), movability, fake_reads, kind })), ty: expr_ty, temp_scope: temp, bid: None, span })
+        let fake_reads = self.thir.close_list(fake_reads);
+        let closure = self.thir.alloc_closure(ClosureExpr { closure, args, upvars, movability, fake_reads, kind });
+        Ok(Expr { kind: ExprKind::Closure(closure), ty: expr_ty, temp_scope: temp, bid: OptScope::NONE, span })
     }
 
     /// The place a closure captures, as an expression of the creating body (starting from the
     /// variable, which may itself be an upvar of this body).
-    fn captured_place_expr(&mut self, temp: Option<crate::region_scope::ScopeId>, span: Span, place: &crate::expr_use::Place) -> Expr {
+    fn captured_place_expr(&mut self, temp: OptScope, span: Span, place: &crate::expr_use::Place) -> Expr {
         use crate::expr_use::Projection;
         let var = LocalVarId(place.root);
         let kind = if self.is_upvar(place.root) { ExprKind::UpvarRef { var } } else { ExprKind::VarRef { id: var } };
-        let mut expr = Expr { kind, ty: place.root_ty, temp_scope: temp, bid: None, span };
+        let mut expr = Expr { kind, ty: place.root_ty, temp_scope: temp, bid: OptScope::NONE, span };
         for (proj, ty) in &place.projections {
             let kind = match *proj {
                 Projection::Deref => ExprKind::Deref { arg: self.push(expr) },
@@ -919,7 +950,7 @@ impl Cx<'_> {
                 // we don't capture these projections, so we can ignore them here
                 Projection::Index | Projection::Subslice => continue,
             };
-            expr = Expr { kind, ty: *ty, temp_scope: temp, bid: None, span };
+            expr = Expr { kind, ty: *ty, temp_scope: temp, bid: OptScope::NONE, span };
         }
         expr
     }
@@ -987,7 +1018,8 @@ impl Cx<'_> {
                     let (bytes, _) = tcx.tys.int_info(discr.ty);
                     let (lit, _) = ScalarInt::truncate_from_uint(discr.val, bytes as u8);
                     let discr_ty = tcx.tys.prim(discr.ty);
-                    let literal = self.push(self.mk(e, ExprKind::NonHirLiteral { lit, user_ty: None }, discr_ty));
+                    let lit = self.thir.alloc_scalar(lit);
+                    let literal = self.push(self.mk(e, ExprKind::NonHirLiteral { lit, user_ty: OptUserTy::NONE }, discr_ty));
                     ExprKind::Cast { source: literal }
                 }
                 None => ExprKind::Cast { source: mirrored },
@@ -995,12 +1027,12 @@ impl Cx<'_> {
         };
         let cast = self.mk(e, kind, expr_ty);
         // Check for a user-given type annotation on this `cast`.
-        match self.user_ty_of(UserTypeKey::Type(cast_ty.0)) {
-            Some(user_ty) => {
-                let source = self.push(cast);
-                Ok(self.mk_at(e, span, ExprKind::ValueTypeAscription { source, user_ty: Some(user_ty), user_ty_span: span }, expr_ty))
-            }
-            None => Ok(cast),
+        let user_ty = self.user_ty_of(UserTypeKey::Type(cast_ty.0));
+        if !user_ty.is_some() {
+            return Ok(cast);
         }
+        let source = self.push(cast);
+        let ascription = self.thir.alloc_type_ascription(TypeAscription { user_ty, span });
+        Ok(self.mk_at(e, span, ExprKind::ValueTypeAscription { source, ascription }, expr_ty))
     }
 }

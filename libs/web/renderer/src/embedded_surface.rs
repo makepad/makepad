@@ -2,7 +2,7 @@
 //! Its target survives parent redraws. Only a new child revision, resource change, or
 //! child scroll repaints it.
 use crate::{wt, CompositorFrame, CompositorState, DisplayListPainter, FrameInstallAction, WebResourceStore};
-use crate::image_store::WebTexture;
+use crate::{draw_web_box::premultiplied, image_store::WebTexture, painter::Affine};
 use makepad_widgets::{makepad_draw::render_target::{RenderTarget, RenderTargetFormat}, *};
 use std::sync::Arc;
 
@@ -70,6 +70,13 @@ impl EmbeddedSurface {
         target.list.begin_always(cx);
         cx.begin_root_turtle(size, Layout::flow_overlay());
         painter.paint(cx, dvec2(0., 0.), list, &mut self.resources);
+        let mut bars = Vec::new();
+        list.scrollbars.paint(wt::Rect::new(0., 0., list.viewport.width, list.viewport.height), list.content_size, list.root_scroll(), &mut bars);
+        if !bars.is_empty() { painter.draw_box.new_draw_call(cx); }
+        for bar in &bars {
+            let wt::DisplayItem::FillRect { rect, color, radii } = *bar else { continue };
+            painter.draw_box.draw_fill(cx, Affine::IDENTITY, rect, radii, premultiplied(color, 1.), None);
+        }
         cx.end_pass_sized_turtle();
         target.list.end(cx);
         cx.end_pass(&target.pass);

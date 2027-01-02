@@ -22,8 +22,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(p, n) over u64 words: i = 1; while i < n { t = i; i += 1; check t - back < n (else return
@@ -31,8 +30,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(back: i64) -> Func {
     let mut f = Func::new("offset_ranges".into(), 0);
     let (p, n0) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, n0];
-    f.rets = vec![Cls::I];
+    f.set_params([p, n0]);
+    f.set_rets([Cls::I]);
     let v: Vec<VReg> = (0..16).map(|_| f.vreg(Cls::I)).collect();
     let (n, i, t, c, j, c2) = (v[0], v[1], v[2], v[3], v[4], v[5]);
     let b: Vec<u32> = (0..6).map(|_| f.block()).collect();
@@ -57,9 +56,9 @@ fn build(back: i64) -> Func {
     f.blocks[b[3] as usize].term = Term::Jump(b[1]);
     // b4: the failed check
     push(&mut f, b[4], Inst::IBinI(IOp::Add, U64, v[10], t, 1000));
-    f.blocks[b[4] as usize].term = Term::Ret(vec![v[10]]);
+    f.blocks[b[4] as usize].term = Term::Ret1(v[10]);
     push(&mut f, b[5], Inst::Iconst(v[11], 0));
-    f.blocks[b[5] as usize].term = Term::Ret(vec![v[11]]);
+    f.blocks[b[5] as usize].term = Term::Ret1(v[11]);
     f.verify().unwrap();
     f
 }
@@ -116,8 +115,8 @@ fn loop_test_decides_the_previous_index() {
 fn build_rotated(n: i64) -> Func {
     let mut f = Func::new("rotated_copy".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
-    f.rets = vec![Cls::I];
+    f.set_params([p]);
+    f.set_rets([Cls::I]);
     let v: Vec<VReg> = (0..10).map(|_| f.vreg(Cls::I)).collect();
     let (t, j) = (v[0], v[1]);
     let b: Vec<u32> = (0..5).map(|_| f.block()).collect();
@@ -133,9 +132,9 @@ fn build_rotated(n: i64) -> Func {
     push(&mut f, b[2], Inst::ICmpI(Cond::Lt, false, v[4], j, n));
     f.blocks[b[2] as usize].term = Term::Branch(v[4], b[1], b[3]);
     push(&mut f, b[3], Inst::Iconst(v[5], 0));
-    f.blocks[b[3] as usize].term = Term::Ret(vec![v[5]]);
+    f.blocks[b[3] as usize].term = Term::Ret1(v[5]);
     push(&mut f, b[4], Inst::Iconst(v[6], 999));
-    f.blocks[b[4] as usize].term = Term::Ret(vec![v[6]]);
+    f.blocks[b[4] as usize].term = Term::Ret1(v[6]);
     f.verify().unwrap();
     f
 }
@@ -166,8 +165,8 @@ fn ranges_cancels_add_sub_and_checked_add_bounds() {
     // guards should survive on a path through these copy bounds.
     let mut f = Func::new("copy_bounds".into(), 0);
     let [start, len, limit, sum, copied, room, check, result] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params.extend([start, len, limit]);
-    f.rets.push(Cls::I);
+    f.set_params([start, len, limit]);
+    f.push_ret(Cls::I);
     for _ in 0..11 { f.block(); }
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, sum, start, len));
     push(&mut f, 0, Inst::ICmp(Cond::Lt, false, check, sum, start));
@@ -182,10 +181,10 @@ fn ranges_cancels_add_sub_and_checked_add_bounds() {
     push(&mut f, 4, Inst::IBin(IOp::Sub, U64, room, limit, copied));
     push(&mut f, 4, Inst::ICmp(Cond::Gt, false, check, start, room));
     f.blocks[4].term = Term::Branch(check, 10, 5);
-    f.blocks[5].term = Term::Ret(vec![sum]);
+    f.blocks[5].term = Term::Ret1(sum);
     for b in 6..=10 {
         push(&mut f, b, Inst::Iconst(result, -(b as i64)));
-        f.blocks[b as usize].term = Term::Ret(vec![result]);
+        f.blocks[b as usize].term = Term::Ret1(result);
     }
     f.verify().unwrap();
     let o = relax_session::Options::default();

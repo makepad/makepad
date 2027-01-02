@@ -127,7 +127,8 @@ pub(super) fn root_positions(pf: &crate::parser::ParsedFile) -> Vec<(usize, usiz
 /// it; the edit takes the restart whole instead ([`NOT_HELD`]: the error, at the running text's
 /// line). None: a line names no item of the edit's text (its reason is the whole program's), or
 /// the rounds ran out: the edit restarts whole.
-pub(super) unsafe fn hold_back(up: *mut Unit, edits: &[Edit], lines: &[String], t0: Instant, retries: usize, base: &IncludeBase) -> Result<Outcome, Option<String>> {
+pub(super) unsafe fn hold_back(up: *mut Unit, edits: &[Edit], lines: &[String], t0: Instant, retries: usize, base: &IncludeBase,
+    mut missing: Option<&mut Vec<u32>>) -> Result<Outcome, Option<String>> {
     let mut srcs: Vec<Edit> = edits.iter().map(|e| Edit { file: e.file, path: e.path.clone(), src: e.src.clone() }).collect();
     // the held items' running texts go past each file's own end
     let ends: Vec<usize> = srcs.iter().map(|e| e.src.len()).collect();
@@ -163,7 +164,9 @@ pub(super) unsafe fn hold_back(up: *mut Unit, edits: &[Edit], lines: &[String], 
             let running = &(&(*up).prog).files[e.file as usize];
             (e.file, crate::parser::LineOrigins(w.iter().map(|&(to, from)| { let (l, c) = running.location(from as u32); (to as u32, l as u32, c as u32) }).collect()))
         }).collect();
-        let mut r = apply_locked(up, again, Vec::new(), t0, HOLD_ROUND, retries - 1 - round, false, base);
+        let mut r = apply_candidate(up, &again, Vec::new(), t0, HOLD_ROUND, retries - 1 - round, false, base, missing.as_deref_mut());
+        // (the caller binds these slots, then applies the whole edit again)
+        if missing.as_ref().is_some_and(|m| !m.is_empty()) { return Ok(r); }
         match r.rung {
             Rung::Patch => {
                 r.kept += held;

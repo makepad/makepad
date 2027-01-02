@@ -24,11 +24,13 @@ use crate::perf_observer_js::{self, NavDocMeta, ResourceNetSample};
 use crate::scripts::ReadyState;
 use crate::{PageStats, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_js::JsRuntime;
+use makepad_web_css::StyleEngine;
 use makepad_web_dom::{Dom, Namespace, NodeId, PseudoState};
 use makepad_web_layout::PaintableTree;
 use makepad_web_net::{NetLimits, NetTransport, ReferrerPolicy, Url};
 use makepad_web_types::{DisplayList, PageCommand, PageEvent, Point, Size, TextMeasurer};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
@@ -46,6 +48,64 @@ pub(crate) struct StreamingDocument {
 pub(crate) enum Markup<'a> {
     Complete(&'a str),
     FirstChunk(&'a [u8]),
+}
+
+/// Looks for markup that can run script, in a document's bytes as they come. It errs towards
+/// finding some: a document it passes over has no script element, no event handler attribute, and
+/// no frame, plug-in or media element, whose own machinery is script's.
+#[derive(Default)]
+struct ScriptScan {
+    /// The letters since a `<`.
+    tag: Option<([u8; 8], usize)>,
+    word: ScanWord,
+}
+
+/// Where the scan is in a word that may be an event handler's name.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ScanWord { #[default] Between, O, On, Handler, HandlerSpace, Other }
+
+impl ScriptScan {
+    const TAGS: [&'static [u8]; 8] = [b"script", b"iframe", b"frame", b"object", b"embed", b"video", b"audio", b"template"];
+
+    fn finds_script(&mut self, bytes: &[u8]) -> bool {
+        use ScanWord::*;
+        for &b in bytes {
+            // UTF-16 text and ISO-2022-JP escapes put bytes between a word's letters.
+            if matches!(b, 0 | 0x1b) { return true; }
+            let c = b.to_ascii_lowercase();
+            let letter = c.is_ascii_lowercase();
+            if b == b'<' {
+                self.tag = Some(([0; 8], 0));
+            } else if let Some((name, len)) = self.tag.as_mut().filter(|(name, len)| letter && *len < name.len()) {
+                name[*len] = c;
+                *len += 1;
+                if Self::TAGS.contains(&&name[..*len]) { return true; }
+            } else {
+                self.tag = None;
+            }
+            self.word = match (self.word, letter) {
+                (Handler | HandlerSpace, false) if b == b'=' => return true,
+                (Handler | HandlerSpace, false) if b.is_ascii_whitespace() => HandlerSpace,
+                (Between | HandlerSpace, true) => if c == b'o' { O } else { Other },
+                (O, true) => if c == b'n' { On } else { Other },
+                (On | Handler, true) => Handler,
+                (Other, true) => Other,
+                (_, false) => Between,
+            };
+        }
+        false
+    }
+}
+
+/// Whether `cmd` may run script, or reach a default action that needs the document's realm.
+fn command_needs_realm(cmd: &PageCommand) -> bool {
+    use makepad_web_types::WebInputEvent as Input;
+    match cmd {
+        PageCommand::EvalJs { .. } => true,
+        PageCommand::Input(input) => !matches!(input,
+            Input::MouseMove { .. } | Input::MouseLeave | Input::Wheel { .. } | Input::Resize { .. }),
+        _ => false,
+    }
 }
 
 /// The longest a document's first frame waits for its style sheets. Only the time between turns
@@ -67,6 +127,15 @@ impl PaintWait {
     }
     /// A turn ends with the frame held: the wait runs until the next one.
     fn run(&mut self) { self.since.get_or_insert_with(Instant::now); }
+}
+
+/// Where the time of the navigation that began at `load_started` goes, beside its realm's
+/// (`RealmPhases`), up to its first frame.
+#[derive(Default)]
+struct NavPhases {
+    load_started: Option<Instant>, parse_js: Duration, layout_paint: Duration, reported: bool,
+    /// What text of the documents before had waited for fallback fonts.
+    font_wait_before: Duration,
 }
 
 /// How long one page turn completes fetch answers before it lets input and the frame run.
@@ -232,7 +301,12 @@ pub struct PageSession {
     pub(crate) config: RuntimeConfig,
     pub(crate) worker: Rc<FetchWorkerHandle>,
     pub(crate) host: WebHost,
+    /// The document's realm. `None` with scripts disabled, and in a session made with
+    /// [`PageSession::with_realm_on_demand`] until something can run script: see [`PageSession::ensure_realm`].
     pub(crate) js: Option<JsRuntime>,
+    realm_on_demand: bool,
+    /// What has come of a document without a realm: markup still to come may ask for one.
+    script_scan: ScriptScan,
     pub(crate) isolated: Option<Box<crate::browser_host::IsolatedRealms>>,
     stress_gc: bool,
     local_storage: Arc<crate::OriginStorage>,
@@ -252,6 +326,7 @@ pub struct PageSession {
     pub(crate) popstate_after_load: bool,
     pub(crate) loading: bool,
     pub(crate) load_started: Instant,
+    phases: NavPhases,
     /// The other origins the shown document's first load took critical resources and pictures
     /// from, so far: what the network predictor learns as it ends.
     pub(crate) learned: Vec<(makepad_web_net::Origin, makepad_web_net::predictor::SubresourceWeight)>,
@@ -308,6 +383,15 @@ impl PageSession {
         Self::with_worker(viewport, config, worker)
     }
 
+    /// As [`PageSession::new`], but documents get their script realm when they first need one:
+    /// a page without script never makes a JavaScript VM.
+    pub fn with_realm_on_demand(viewport: Size, config: RuntimeConfig) -> Self {
+        let config = crate::ServiceWorkerRegistry::for_pool(config);
+        let worker = FetchWorkerHandle::spawn_socket(&config, NetLimits::default());
+        let on_demand = config.worker_scope.is_none() && !config.embedded_document;
+        Self::build(viewport, config, worker, on_demand)
+    }
+
     pub fn with_transport<T: NetTransport + 'static>(
         viewport: Size,
         config: RuntimeConfig,
@@ -321,6 +405,10 @@ impl PageSession {
     /// The Web API bindings share a realm host. Worker realms start directly
     /// at their script URL, without a navigation, parser or first paint.
     pub(crate) fn with_worker(viewport: Size, config: RuntimeConfig, worker: FetchWorkerHandle) -> Self {
+        Self::build(viewport, config, worker, false)
+    }
+
+    fn build(viewport: Size, config: RuntimeConfig, worker: FetchWorkerHandle, realm_on_demand: bool) -> Self {
         let worker = Rc::new(worker);
         let local_storage = config.shared_storage.clone().unwrap_or_default();
         let session_storage = Arc::default();
@@ -334,14 +422,18 @@ impl PageSession {
                 Page::new(dom, doc, scope.script_url.clone())
             }
         };
-        let mut host = WebHost::new(page, viewport, config.clone(), worker.clone(), local_storage.clone(), Arc::clone(&session_storage));
+        // The first navigation replaces a blank page, mostly before anything styles it. If something
+        // does, the first style update builds the engine with the user-agent sheet.
+        let engine = if realm_on_demand { StyleEngine::without_ua() } else { StyleEngine::new() };
+        let mut host = WebHost::with_engine(page, viewport, config.clone(), worker.clone(), local_storage.clone(), Arc::clone(&session_storage), engine);
+        host.dirty.engine = realm_on_demand;
         if let Some(scope) = &config.worker_scope {
             // Both the JS safepoints and Wasm atomic waits retain this flag.
             host.js_abort = scope.link.terminate.clone();
         } else {
             host.fonts = crate::fonts_js::DocumentFonts::for_document(&config);
         }
-        let js = host.install_realm(false);
+        let js = if realm_on_demand { None } else { host.install_realm(false) };
         if config.worker_scope.is_some() {
             host.ready_state = ReadyState::Complete;
             host.adopt(None);
@@ -349,7 +441,7 @@ impl PageSession {
             worker.set_keep_network_previews(false);
         }
         PageSession {
-            host, js, isolated: None, local_storage, session_storage, stress_gc: false, in_after_turn: false,
+            host, js, realm_on_demand, script_scan: ScriptScan::default(), isolated: None, local_storage, session_storage, stress_gc: false, in_after_turn: false,
             config,
             worker,
             history: History::default(), bfcache: Default::default(),
@@ -358,6 +450,7 @@ impl PageSession {
             pending: None, streaming_document: None, install_depth: 0, popstate_after_load: false, hosted_popups: false, opener: None, next_doc: None, next_nav_meta: None, refresh_hops: 0,
             loading: false,
             load_started: Instant::now(),
+            phases: NavPhases::default(),
             learned: Vec::new(),
             outstanding: 0,
             requested: 0, frame_requested: 0,
@@ -374,6 +467,72 @@ impl PageSession {
         }
     }
 
+    /// The phases of the navigation under way.
+    fn nav_phases(&mut self) -> &mut NavPhases {
+        let load_started = Some(self.load_started);
+        if self.phases.load_started != load_started {
+            self.phases = NavPhases { load_started, font_wait_before: self.font_wait(), ..NavPhases::default() };
+        }
+        &mut self.phases
+    }
+
+    /// Adds the time `run` takes to a phase of the navigation, less what it adds to the others.
+    fn timed<R>(&mut self, phase: fn(&mut NavPhases) -> &mut Duration, run: impl FnOnce(&mut Self) -> R) -> R {
+        let counted = |page: &mut Self| {
+            let nav = page.nav_phases();
+            nav.parse_js + nav.layout_paint + page.host.realm_phases.total()
+        };
+        let (started, before) = (Instant::now(), counted(self));
+        let out = run(self);
+        let nested = counted(self).saturating_sub(before);
+        *phase(self.nav_phases()) += started.elapsed().saturating_sub(nested);
+        out
+    }
+
+    fn font_wait(&self) -> Duration {
+        self.host.font_catalog.as_ref().map_or(Duration::ZERO, |fonts| fonts.fallback_wait())
+    }
+
+    /// Where the time to the document's first frame went, once for each navigation. `net` is the
+    /// document's own request, over all its redirects; `held` the wait for style sheets and the
+    /// body's first bytes; what follows in parentheses is part of what precedes it.
+    pub(crate) fn first_frame_report(&mut self) -> Option<String> {
+        if self.config.embedded_document || std::mem::replace(&mut self.nav_phases().reported, true) { return None; }
+        let font = self.font_wait();
+        let work = self.host.sub.devtools.first_frame.take().unwrap_or_default();
+        let (realm, nav, timing) = (&self.host.realm_phases, &self.phases, &self.host.page.timing);
+        let mut report = format!("web-nav: first frame total={}ms (vm={} webidl={} snap={} parse_js={} layout_paint={})",
+            self.load_started.elapsed().as_millis(), realm.vm.as_millis(), realm.webidl.as_millis(), realm.snapshot.as_millis(),
+            nav.parse_js.as_millis(), nav.layout_paint.as_millis());
+        let ms = |us: u32| us / 1000;
+        if let Some(net) = &timing.net_timing {
+            let _ = write!(report, " net={} (dns={} tcp={} tls={} ttfb={} redirects={}{})", ms(net.total_us), ms(net.dns_us),
+                ms(net.tcp_us), ms(net.tls_us), ms(net.ttfb_us), timing.redirect_count, if net.connection_reused { " reused" } else { "" });
+        }
+        let _ = write!(report, " held={} style={} layout={} (font={}) paint={}", (FIRST_PAINT_WAIT - self.first_paint_wait.left()).as_millis(),
+            ms(work.dom_reconcile_us + work.style_engine_us + work.style_recalc_us), ms(work.layout_total_us),
+            font.saturating_sub(nav.font_wait_before).as_millis(), ms(work.paint_build_us));
+        Some(report)
+    }
+
+    /// Makes the document's realm if it has none yet. Everything that can run script in the page
+    /// comes through here first: markup with script in it, the answers script waits for, input
+    /// (default actions such as opening a window are script's machinery), the console
+    /// and messages. Without one, the document is one no script has observed,
+    /// so a realm made now sees what one made with the document would. With scripts disabled
+    /// there never is one.
+    pub(crate) fn ensure_realm(&mut self) {
+        if self.js.is_none() { self.js = self.host.install_realm(self.stress_gc); }
+    }
+
+    /// Whether to make the script engine now: a web page is on its way and none of it came yet, so
+    /// the thread has nothing else to do, and most pages want one with their first bytes.
+    fn prepares_realm(&self) -> bool {
+        self.realm_on_demand && self.config.enable_js && self.js.is_none() && !self.worker.has_pending_answers()
+            && self.pending.as_ref().is_some_and(|nav| matches!(nav.url.scheme(), "http" | "https"))
+            && JsRuntime::next_is_unprepared()
+    }
+
     /// Dispatch a `PageCommand` (`Navigate`, `LoadHtml`, `Reload`, `Back`, `Forward`,
     /// `Stop`, `Input`, `SetDarkMode`). Page script can request synchronous XHR.
     pub fn handle_command(
@@ -381,8 +540,10 @@ impl PageSession {
         cmd: PageCommand,
         measurer: &mut dyn TextMeasurer,
     ) -> Vec<RuntimeEvent> {
+        self.begin_task_slice();
         self.host.clock.refresh_anim();
         self.first_paint_wait.stop();
+        if command_needs_realm(&cmd) { self.ensure_realm(); }
         let mut events = Vec::new();
         match cmd {
             PageCommand::Navigate { url } => match Url::parse(&url) {
@@ -435,7 +596,7 @@ impl PageSession {
     fn frame_demand(&self) -> FrameDemand {
         if self.pending.is_some() { return FrameDemand::Idle; }
         let now = self.host.clock.now();
-        let held = self.host.sub.view_transitions.holds_frames();
+        let held = self.host.sub.view_transitions.holds_frames() || self.render_blocked();
         if !self.host.pending_reads.is_empty() || self.host.intersection_pending || self.host.resize_pending
             || self.host.xhrs.wakeup(now).is_some_and(|d| d.is_zero())
             || self.host.abort_timeouts.iter().any(|t| crate::fetch_js::abort_due(t.due_ms, now))
@@ -476,14 +637,20 @@ impl PageSession {
 
     fn wakeup_for(&self, demand: FrameDemand) -> Option<Duration> {
         if self.resume_fetches || self.worker.has_pending_answers() { return Some(Duration::ZERO); }
-        if self.pending.is_some() { return None; }
-        if self.has_pending_rejections() || !self.host.page.pending_script_errors.is_empty() || self.host.media.has_pending() { return Some(Duration::ZERO); }
-        if !self.host.pending_reads.is_empty() || self.host.intersection_pending { return Some(Duration::ZERO); }
+        if self.pending.is_some() { return self.prepares_realm().then_some(Duration::ZERO); }
+        if self.has_pending_rejections() || !self.host.page.dom_tasks.is_empty() || self.host.media.has_pending() { return Some(Duration::ZERO); }
+        // Intersections are observed with the frame, which a hold or resize observers waiting for
+        // the next rAF keep back.
+        if !self.host.pending_reads.is_empty() || self.host.intersection_pending && !self.holding { return Some(Duration::ZERO); }
         let now=self.host.clock.now();
+        let intersections = self.host.intersection_due.filter(|_| !self.holding)
+            .map(|due| Duration::from_nanos(((due - now).max(0.) * 1e6).ceil() as u64));
         let abort=self.host.abort_timeouts.iter().map(|t|t.due_ms).min_by(f64::total_cmp)
             .map(|due| if crate::fetch_js::abort_due(due, now) { Duration::ZERO }
                 else { Duration::from_secs_f64((due-now)/1000.) });
-        let paint = (self.holding && !self.host.resize_pending).then(|| self.first_paint_wait.left());
+        // After the ordinary paint deadline, resize observers wait for rAF
+        // and explicit blockers wait for their own completion or removal.
+        let paint = self.holding.then(|| self.first_paint_wait.left()).filter(|left| !left.is_zero() || !self.host.resize_pending && !self.render_blocked());
         let media = self.host.media_playback.next_wakeup(crate::html_media::media_clock_ns(now));
         // A requested display turn will sample the timeline itself. Only a
         // site sleeping between compositor samples needs a boundary timer.
@@ -491,7 +658,7 @@ impl PageSession {
             FrameDemand::Boundary(at) => Some(Duration::from_nanos(((at - now).max(0.) * 1e6).ceil() as u64)),
             _ => None,
         };
-        self.host.timers.next_wakeup(now).into_iter().chain(abort).chain(self.host.xhrs.wakeup(now)).chain(media).chain(boundary)
+        self.host.timers.next_wakeup(now).into_iter().chain(abort).chain(self.host.xhrs.wakeup(now)).chain(media).chain(boundary).chain(intersections)
             .filter(|delay| self.host.clock.schedules(*delay))
             .chain(paint).chain(self.subsystems_next_wakeup()).min()
     }
@@ -540,6 +707,7 @@ impl PageSession {
         let mut host = WebHost::new(page, self.host.viewport, self.config.clone(), self.worker.clone(), self.local_storage.clone(), self.session_storage.clone());
         host.fonts = crate::fonts_js::DocumentFonts::for_document(&self.config);
         host.site_measurer = self.host.site_measurer.clone();
+        host.font_catalog = self.host.font_catalog.clone();
         host.xhrs.navigation = Some(self.nav_id);
         (host.dpi, host.media_playback.tab_muted) = (self.host.dpi, self.host.media_playback.tab_muted);
         host.set_user_dark(self.host.color_preference.user_dark);
@@ -556,7 +724,7 @@ impl PageSession {
         self.turn(None, run_raf, measurer)
     }
 
-    fn resource_net_sample<'a>(&self, done: &'a FetchCompleted) -> Option<ResourceNetSample<'a>> {
+    pub(crate) fn resource_net_sample<'a>(host: &WebHost, done: &'a FetchCompleted) -> Option<ResourceNetSample<'a>> {
         let t = done.telemetry.as_ref()?;
         if !matches!(done.requested_url.scheme(), "http" | "https") || (done.result.is_err() && t.status.is_none()) {
             return None;
@@ -574,34 +742,43 @@ impl PageSession {
         };
         let (final_url, same_origin_chain) = match &done.result {
             Ok(crate::fetch_worker::DecodedPayload::Bytes { final_url, same_origin_chain, .. }) => (final_url, *same_origin_chain),
-            _ => (&done.requested_url, t.redirect_count == 0 && done.requested_url.origin() == self.host.page.origin),
+            _ => (&done.requested_url, t.redirect_count == 0 && done.requested_url.origin() == host.page.origin),
         };
         Some(ResourceNetSample { initiator_type, requested_url: &done.requested_url, final_url, same_origin_chain, telemetry: t })
     }
 
     /// The realm's answers and timeouts: every fetch answer that came.
     pub(crate) fn service_realm(&mut self, first: Option<FetchCompleted>) -> Events {
-        self.service_realm_within(first, None)
+        self.service_realm_within(first, None, false)
     }
 
     /// [`Self::service_realm`], completing bulk subresource heads only until `budget` has passed
     /// (at least one): the rest stay in `worker.pending_heads` for the next turn, while arrived
     /// `Xhr`/`JsFetch`/`Media` heads and `Answer::Body` transfers are always delivered before
     /// timeouts run so streaming playback and API deadlines never stall behind image/SVG bursts.
-    fn service_realm_within(&mut self, first: Option<FetchCompleted>, budget: Option<Duration>) -> Events {
+    fn service_realm_within(&mut self, first: Option<FetchCompleted>, budget: Option<Duration>, frame_due: bool) -> Events {
         let started = Instant::now();
         self.host.clock.refresh_anim();
         let mut events = Vec::new();
         self.step_xhr_requests(&mut events);
-        self.resume_fetches = false;
+        // A continually rescheduled animation must not starve the parser.
+        let resume = std::mem::take(&mut self.resume_fetches);
         let mut first = first;
-        let mut urgent_only = false;
+        // A display tick can arrive with the very response the parser is
+        // waiting for. Give a pending rendering opportunity its turn first.
+        let mut urgent_only = frame_due && !resume && self.parser_frame_pending();
+        self.resume_fetches = urgent_only;
         loop {
             let done = first.take().or_else(|| {
                 if urgent_only { self.worker.try_recv_urgent() } else { self.worker.try_recv() }
             });
             for hint in self.worker.take_early_hints() { self.early_hints_arrived(hint); }
-            for progress in self.worker.take_html() { self.html_arrived(progress, &mut events); }
+            for progress in self.worker.take_html() {
+                // The first chunk is looked at as its document is installed.
+                if self.js.is_none() && progress.head.is_none() && progress.nav_id == self.nav_id
+                    && self.script_scan.finds_script(&progress.bytes) { self.ensure_realm(); }
+                self.html_arrived(progress, &mut events);
+            }
             let Some(mut done) = done else { break };
             let mut document_net = None;
             let mut resource = None;
@@ -617,14 +794,16 @@ impl PageSession {
                     if !self.csp_allows_redirects(&done) {
                         done.result = Err("refused by Content-Security-Policy".into());
                     }
-                    resource = self.resource_net_sample(&done);
+                    resource = Self::resource_net_sample(&self.host, &done);
                 }
             }
             self.expire_overrun_xhr(&done, &mut events);
             if let Some(sample) = resource { perf_observer_js::record_resource_from_net(&mut self.host, sample); }
             self.devtools_net_answered(&mut done);
-            // What was posted before a frame's next document came finds the one it came from.
-            if done.nav_id == self.nav_id && matches!(done.kind, ResourceKind::FrameDoc { .. }) { self.run_timers(&mut events); }
+            if done.nav_id == self.nav_id && matches!(done.kind, ResourceKind::FrameDoc { .. }) { self.run_tasks_before_frame_document(&mut events); }
+            if done.nav_id == self.nav_id && matches!(done.kind, ResourceKind::Script { .. } | ResourceKind::Module { .. }
+                | ResourceKind::JsFetch { .. } | ResourceKind::Xhr { .. } | ResourceKind::FrameDoc { .. }
+                | ResourceKind::FrameScript { .. } | ResourceKind::Media { .. }) { self.ensure_realm(); }
             self.complete(done, document_net, &mut events);
             // Once the parsed document has its style sheets, let its first
             // frame out before another fetch can start a large script. Its
@@ -636,7 +815,7 @@ impl PageSession {
                 self.resume_fetches = true;
                 break;
             }
-            if !urgent_only && budget.is_some_and(|b| started.elapsed() >= b) {
+            if !urgent_only && budget.is_some_and(|b| started.elapsed() >= b || self.parser_frame_pending()) {
                 urgent_only = true;
             }
         }
@@ -652,13 +831,17 @@ impl PageSession {
 
     /// One turn: the answers that came, `first` ahead of them, then what is due and the frame.
     pub(crate) fn turn(&mut self, first: Option<FetchCompleted>, run_raf: bool, measurer: &mut dyn TextMeasurer) -> Events {
+        self.begin_task_slice();
         self.first_paint_wait.stop();
-        let mut events = self.service_realm_within(first, Some(SERVICE_REALM_BUDGET));
+        // A service worker's notes to the page are taken in by its realm.
+        if self.js.is_none() && self.host.sub.sw_cache.has_pending_work() { self.ensure_realm(); }
+        let mut events = self.timed(|p| &mut p.parse_js, |page| page.service_realm_within(first, Some(SERVICE_REALM_BUDGET), run_raf));
         // After leave(), the outgoing realm can still be restored by Stop
         // or a download. Keep its tasks queued without running them ahead
         // of a replacement document's first bytes.
         if self.pending.is_some() {
             if self.holding { self.first_paint_wait.run(); }
+            if self.prepares_realm() { crate::site_host::off_the_turn_clock(JsRuntime::prepare_next); }
             self.devtools_end_turn();
             return events;
         }
@@ -669,7 +852,13 @@ impl PageSession {
         self.run_timers(&mut events);
         self.host.sub.devtools.end_js(timed, |p| &mut p.js_timers_us);
         // A view transition that holds the frame on screen holds the animations with it.
-        let held = self.host.sub.view_transitions.holds_frames();
+        if self.host.page.parser.is_some() { self.host.update_render_expectations(); }
+        let held = self.host.sub.view_transitions.holds_frames() || self.render_blocked();
+        // Releasing the first visible frame is itself a rendering
+        // opportunity. A resource wake can release it between display
+        // ticks while the parser is waiting on the next blocking script.
+        let run_raf = run_raf || self.awaiting_first_paint && !self.hibernated
+            && self.host.media_playback.yt.page_visible && self.parser_frame_pending();
         if !held { self.step_animations(&mut events); }
         if run_raf && !held {
             self.finish_view_transitions(&mut events);
@@ -682,15 +871,15 @@ impl PageSession {
         let timed = self.host.sub.devtools.start_js();
         self.microtasks(&mut events);
         self.host.sub.devtools.end_js(timed, |p| &mut p.js_microtasks_us);
-        self.settle_with_raf(measurer, &mut events, run_raf);
-        if self.pending.is_none() && self.run_idle_callback(&mut events) { self.settle_with_raf(measurer, &mut events, run_raf); }
+        self.settle_with_raf(measurer, &mut events, run_raf && !held);
+        if self.pending.is_none() && self.run_idle_callback(&mut events) { self.settle_with_raf(measurer, &mut events, run_raf && !held); }
         self.present_pending_video(&mut events);
         self.devtools_end_turn();
         events
     }
 
-    /// Test helper: pumps background fetches until `is_loading() == false` or
-    /// `timeout` expires, returning all accumulated events in order.
+    /// Test helper: pumps background fetches until the page has loaded and has no
+    /// subresource on its way, or `timeout` expires, returning all accumulated events in order.
     pub fn poll_until_idle(
         &mut self,
         measurer: &mut dyn TextMeasurer,
@@ -699,14 +888,17 @@ impl PageSession {
         let deadline = Instant::now() + timeout;
         const MAX_VIRTUAL_FRAMES: usize = 120;
         let mut virtual_frames = 0;
-        let mut events = self.poll(measurer);
-        while self.loading {
+        // A parser waiting on a fetch can already be ready to render. Give
+        // the display turn a chance before consuming the unblocking response.
+        let mut events = self.tick(self.parser_frame_pending(), measurer);
+        while self.loading || self.outstanding > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
             let wake = self.has_pending_raf() || self.next_wakeup().is_some();
-            if self.outstanding == 0 && self.pending.is_none() && virtual_frames < MAX_VIRTUAL_FRAMES && wake {
+            let frame = !self.resume_fetches && self.parser_frame_pending();
+            if (self.outstanding == 0 || frame) && self.pending.is_none() && virtual_frames < MAX_VIRTUAL_FRAMES && wake {
                 events.extend(self.advance_time(Duration::from_millis(16), true, measurer));
                 virtual_frames += 1;
                 continue;
@@ -906,13 +1098,23 @@ impl PageSession {
         self.a11y.on_document_installed();
         self.host.input.reset(events);
         events.append(&mut self.host.events_out);
-        let scan = meta.is_some() && matches!(url.scheme(), "http" | "https");
+        let navigated = meta.is_some();
+        let scan = navigated && matches!(url.scheme(), "http" | "https");
         self.reset_realm(Page::new(dom, doc, url), frozen);
         self.host.adopt(meta);
+        self.host.page.parser_yields = navigated;
+        self.host.sub.devtools.first_frame = (!self.config.embedded_document).then(Default::default);
         // Start network discovery as soon as the response policy is installed.
         // JS setup can overlap the first wave, before any script is executed.
+        self.script_scan = ScriptScan::default();
+        let scripted = !self.realm_on_demand || self.opener.is_some() || self.hosted_popups
+            || self.host.documents.xml.contains(&doc)
+            || self.script_scan.finds_script(match markup {
+                Markup::Complete(html) => html.as_bytes(),
+                Markup::FirstChunk(bytes) => bytes,
+            });
         self.start_parser(markup, scan);
-        self.js = self.host.install_realm(self.stress_gc);
+        if scripted { self.ensure_realm(); }
         self.bfcache.prune(&self.history);
         self.reset_favicon(events);
         self.host.page.raw_document_html = raw;
@@ -931,8 +1133,9 @@ impl PageSession {
         self.history_changed(events);
         let doc = self.document;
         self.popstate_after_load = matches!(intent, Intent::Traverse(_));
-        self.resume_parser(events);
-        if self.document == doc { self.mark_visited(); }
+        self.timed(|p| &mut p.parse_js, |page| page.resume_parser(events));
+        // The end of the markup marks the links that come later.
+        if self.document == doc && self.host.page.parser.is_some() { self.mark_visited(); }
         self.install_depth -= 1;
     }
 
@@ -970,6 +1173,7 @@ impl PageSession {
             console(events, format!("subresources are off, left out: {url}"));
             return false;
         }
+        if matches!(kind, ResourceKind::Script { .. } | ResourceKind::Module { .. }) { self.ensure_realm(); }
         self.requested += 1;
         if let ResourceKind::Image { key, .. } = kind {
             let idx = key as usize;
@@ -1000,6 +1204,7 @@ impl PageSession {
         let meta = makepad_web_net::FetchMetadata {
             destination: crate::fetch_worker::destination(kind), referrer,
             referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
+            top_level: self.host.fetch_top_level(doc),
             embedder_policy: self.host.document_coep(doc),
             ..Default::default()
         };
@@ -1020,13 +1225,14 @@ impl PageSession {
                 false
             }
         };
-        self.outstanding += usize::from(sent);
+        // A prefetch is for a later page: nothing of this one waits for it.
+        self.outstanding += usize::from(sent && !matches!(kind, ResourceKind::Xhr { .. }));
         self.pending_stylesheets += usize::from(sent && matches!(kind, ResourceKind::Stylesheet { .. }));
         sent
     }
 
     /// Sets `:visited` on the links to pages this session has shown.
-    fn mark_visited(&mut self) {
+    pub(crate) fn mark_visited(&mut self) {
         let page = &self.host.page;
         let visited: Vec<NodeId> = page
             .dom
@@ -1075,15 +1281,17 @@ impl PageSession {
     }
 
     fn settle_with_raf(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events, ran_raf: bool) {
-        for _ in 0..8 {
-            let doc = self.document;
-            self.after_turn(events);
-            if self.document == doc { self.finish_parsing_events(events); }
-            if self.document == doc { break; }
-        }
+        self.timed(|p| &mut p.parse_js, |page| for _ in 0..8 {
+            let doc = page.document;
+            page.after_turn(events);
+            if page.document == doc { page.finish_parsing_events(events); }
+            if page.document == doc { break; }
+        });
         self.step_media(events, false);
         self.run_page_requests(events);
-        if ran_raf { self.flush_with_raf(measurer, events, true); } else { self.flush(measurer, events); }
+        self.timed(|p| &mut p.layout_paint, |page| {
+            if ran_raf { page.flush_with_raf(measurer, events, true); } else { page.flush(measurer, events); }
+        });
         self.deliver_font_updates(events);
         self.drain_media_events(events);
         if self.pending.is_some() {
@@ -1096,7 +1304,9 @@ impl PageSession {
             self.after_turn(events);
         }
         self.maybe_fetch_favicon(events);
-        if self.loading && self.pending.is_none() && self.host.ready_state == ReadyState::Complete && self.outstanding == 0 {
+        // The `load` event ends the load. What its handlers and later script ask for is the page's
+        // own work, however long it goes on.
+        if self.loading && self.pending.is_none() && self.host.ready_state == ReadyState::Complete {
             self.loading = false;
             if !self.holding { self.restore = None; }
             let learned = std::mem::take(&mut self.learned);
@@ -1127,18 +1337,41 @@ impl PageSession {
         self.holding || self.hibernated || self.host.sub.view_transitions.holds_frames()
     }
 
+    fn parser_frame_pending(&self) -> bool {
+        self.host.page.parser_blocked_on.is_some() && !self.host.raf_queue.is_empty()
+            && !self.host.sub.view_transitions.holds_frames() && !self.render_blocked()
+    }
+
+    /// Honor explicit render blockers until fulfilled or removed. The ordinary
+    /// first-paint wait still bounds how long a stalled sheet can hide the page.
+    fn render_blocked(&self) -> bool {
+        if !self.awaiting_first_paint { return false; }
+        let page = &self.host.page;
+        // A synchronous script in the head is implicitly blocking, even
+        // when an observer adds a body while that script is being fetched.
+        if page.parser_sheet_script.is_some() && page.blocking_script.and_then(|n| page.dom.parent(n))
+            .is_some_and(|p| page.dom.is_element(p, makepad_web_dom::Namespace::Html, "head")) { return true; }
+        if page.parser.is_some() && (page.expected_elements.as_ref().is_some_and(|links| !links.is_empty())
+            || !crate::frames::body_exists(&page.dom, page.doc)
+                && (page.parser_blocked_on.is_some() || !self.first_paint_wait.left().is_zero())) { return true; }
+        page.render_scripts.iter().any(|&n| self.host.requests_render_block(n) && page.dom.is_connected(page.doc, n))
+            || self.pending_stylesheets > 0 && self.explicitly_blocking_sheet_pending()
+            || !self.first_paint_wait.left().is_zero() && (self.pending_stylesheets > 0 || self.pending.is_some())
+    }
+
     fn flush_with_raf(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events, ran_raf: bool) {
         if self.document == 0 {
             return;
         }
-        // No frame of a new document before its style sheets are in, while the parser is still
-        // blocked in `<head>` before `<body>` exists, nor while it is being left for another one:
-        // an unstyled or blank page would flash. The wait keeps a slow server from holding the tab.
-        let waiting_for_body = self.host.page.parser.is_some()
-            && !crate::frames::body_exists(&self.host.page.dom, self.host.page.doc);
-        self.holding = self.awaiting_first_paint
-            && (self.pending_stylesheets > 0 || self.pending.is_some() || waiting_for_body)
-            && !self.first_paint_wait.left().is_zero();
+        self.holding = self.render_blocked();
+        // What styles, layout and paint would make now is stale with the next sheet or bytes, so
+        // they run once, when the hold ends. Script that measures brings its own.
+        if self.holding {
+            self.frame_held = true;
+            self.flush_web_3d(events);
+            events.append(&mut self.host.events_out);
+            return;
+        }
         // A hidden tab receives no animation ticks to release a held frame.
         let wait_for_raf = !ran_raf && !self.host.raf_queue.is_empty() && self.host.media_playback.yt.page_visible && !self.hibernated;
         let mut laid_out = self.resize_observer_layout(measurer, events, wait_for_raf);
@@ -1152,13 +1385,17 @@ impl PageSession {
         self.apply_restore();
         let pending = std::mem::take(&mut self.host.intersection_pending);
         let geometry_before = geometry_stamp(&self.host);
-        if !self.host.intersection_observers.is_empty() && (pending || geometry_before != self.host.intersection_geometry) {
+        let visibility = self.host.intersection_observers.values().any(|o| o.track_visibility && !o.targets.is_empty());
+        let changed = pending || geometry_before != self.host.intersection_geometry || visibility && self.host.dirty.paint;
+        if self.host.intersection_observers.is_empty() {
+            self.host.intersection_due = None;
+        } else if changed || self.host.intersection_due.is_some_and(|due| self.host.clock.now() >= due) {
             let paint_before_callbacks = std::mem::take(&mut self.host.dirty.paint);
             let previous = std::mem::replace(&mut self.host.intersection_geometry, geometry_before);
-            self.deliver_intersections(events, previous.0 == geometry_before.0 && previous.1 == geometry_before.1);
+            self.deliver_intersections(measurer, events, previous.0 == geometry_before.0 && previous.1 == geometry_before.1, changed);
             laid_out |= self.host.flush_layout(measurer);
-            // Only callbacks that moved a box or a scroll can change what the observers see.
-            self.host.intersection_pending |= geometry_stamp(&self.host) != geometry_before;
+            // A callback changing only paint can still affect occlusion.
+            self.host.intersection_pending |= geometry_stamp(&self.host) != geometry_before || visibility && self.host.dirty.paint;
             self.host.dirty.paint |= paint_before_callbacks;
         }
         // Boxes that moved since may show or skip their contents in the next update.
@@ -1176,6 +1413,9 @@ impl PageSession {
         // Hibernated, the page keeps running and its paint waits for the tab to be shown.
         if self.hibernated || self.host.sub.view_transitions.holds_frames() { self.host.dirty.paint |= dirty; return; }
         if !dirty && (self.holding || !self.frame_held) { return; }
+        if !self.holding && (laid_out || self.frame_held) {
+            perf_observer_js::record_text_paint(&mut self.host);
+        }
         if self.prepare_site_scene(self.holding, laid_out && !self.loading) {
             (self.frame_held, self.awaiting_first_paint) = (self.holding, self.holding);
             return;
@@ -1254,14 +1494,16 @@ impl PageSession {
 impl WebHost {
     /// The element `#fragment` names in `doc`: as written, else its percent-decoded form
     /// (bytes that are not UTF-8 read as U+FFFD).
-    fn fragment_target(&self, doc: NodeId, fragment: &str) -> Option<NodeId> {
-        let name = String::from_utf8_lossy(&percent_bytes(fragment)).into_owned();
+    pub(crate) fn fragment_target(&self, doc: NodeId, fragment: &str) -> Option<NodeId> {
         let dom = &self.page.dom;
         let find = |name: &str| dom.get_element_by_id(doc, name).or_else(|| {
             dom.descendants(doc)
                 .find(|&n| dom.is_element(n, Namespace::Html, "a") && !name.is_empty() && dom.get_attr(n, "name") == Some(name))
         });
-        find(fragment).or_else(|| find(&name))
+        find(fragment).or_else(|| {
+            if !fragment.contains('%') { return None; }
+            find(&String::from_utf8_lossy(&percent_bytes(fragment)))
+        })
     }
 
     /// Makes `target` the element `:target` matches in `doc`; `false` when it already was.
@@ -1330,4 +1572,181 @@ fn percent_bytes(text: &str) -> Vec<u8> {
 /// Text made safe to put in markup, in content and in quoted attributes.
 pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod realm_on_demand_tests {
+    use super::*;
+    use makepad_web_types::{FixedTextMeasurer, WebInputEvent};
+
+    fn command(page: &mut PageSession, cmd: PageCommand) -> Events {
+        let mut events = page.handle_command(cmd, &mut FixedTextMeasurer);
+        events.extend(page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(5)));
+        events
+    }
+
+    fn load(page: &mut PageSession, html: &str) {
+        command(page, PageCommand::LoadHtml { base_url: "https://a.test/".into(), html: html.into() });
+    }
+
+    fn session(html: &str) -> PageSession {
+        let mut page = PageSession::with_realm_on_demand(Size::new(400., 300.), RuntimeConfig::default());
+        load(&mut page, html);
+        page
+    }
+
+    fn eval(page: &mut PageSession, source: &str) -> String {
+        command(page, PageCommand::EvalJs { id: 1, source: source.into() }).into_iter().find_map(|event| match event {
+            RuntimeEvent::Page(PageEvent::EvalResult { ok, value, .. }) => Some(format!("{ok} {value}")),
+            _ => None,
+        }).expect("an answer")
+    }
+
+    #[test]
+    fn a_page_without_script_has_no_realm_until_one_is_asked_for() {
+        let mut page = PageSession::with_realm_on_demand(Size::new(400., 300.), RuntimeConfig::default());
+        assert!(page.js.is_none(), "a new session");
+        command(&mut page, PageCommand::Navigate { url: "about:blank".into() });
+        assert!(page.js.is_none(), "about:blank");
+        load(&mut page, "<!doctype html><title>One</title><style>p:hover { color: red }</style>\
+            <p id=para class='a onclick b'>off = on</p><a href=#para>link</a><form><input name=q></form>");
+        for input in [WebInputEvent::MouseMove { x: 10., y: 10. }, WebInputEvent::Wheel { x: 10., y: 10., dx: 0., dy: 20. },
+            WebInputEvent::Resize { width: 500., height: 300., dpi: 1. }, WebInputEvent::MouseLeave] {
+            command(&mut page, PageCommand::Input(input));
+        }
+        page.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+        assert!(page.js.is_none(), "a static page, looked at and scrolled");
+        assert_eq!((page.title(), page.next_wakeup()), ("One", None));
+        assert_eq!(eval(&mut page, "para.textContent.length + document.title"), "true 8One");
+        assert!(page.js.is_some());
+        load(&mut page, "<p>static again</p>");
+        assert!(page.js.is_none(), "the next document starts without one");
+    }
+
+    #[test]
+    fn a_threads_next_script_engine_is_made_while_a_page_is_waited_for() {
+        // A thread of its own has made none yet.
+        std::thread::spawn(|| {
+            let mut page = PageSession::with_realm_on_demand(Size::new(400., 300.), RuntimeConfig::default());
+            command(&mut page, PageCommand::Navigate { url: "about:blank".into() });
+            assert!(JsRuntime::next_is_unprepared() && !page.prepares_realm(), "a built-in page asks for none");
+            page.pending = Some(Pending { url: Url::parse("https://a.test/").unwrap(), intent: Intent::Push, restore: None,
+                referrer: None, referrer_policy: Default::default() });
+            assert_eq!(page.next_wakeup(), Some(Duration::ZERO), "at once, with the request on its way");
+            page.poll(&mut FixedTextMeasurer);
+            assert!(page.js.is_none() && !JsRuntime::next_is_unprepared());
+            assert_eq!(page.next_wakeup(), None, "once");
+            page.pending = None;
+            load(&mut page, "<script>document.title = [1, 2].map(n => n * 2)</script>");
+            assert_eq!(page.title(), "2,4");
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn a_blank_page_that_is_styled_has_the_user_agent_sheet() {
+        let blank = || PageSession::with_realm_on_demand(Size::new(400., 300.), RuntimeConfig::default());
+        assert!(blank().host.engine.rule_set().is_empty(), "a page about to be replaced needs none");
+        let probe = "document.appendChild(document.createElement('div')); getComputedStyle(document.documentElement).display";
+        assert_eq!(eval(&mut blank(), probe), "true block");
+    }
+
+    #[test]
+    fn markup_that_can_run_script_has_its_realm_from_the_start() {
+        for html in ["<script>document.title = 'ran'</script>", "<SCRIPT>document.title = 'ran'</SCRIPT>",
+            "<body onload=\"document.title = 'ran'\">", "<body\nONLOAD \n = \"document.title = 'ran'\">",
+            "<img src='data:,' onerror=\"document.title = 'ran'\">", "<p title='>'/onclick=1 id=a><svg><script>document.title = 'ran'</script></svg>",
+            "<iframe srcdoc=\"<script>parent.document.title = 'ran'</script>\"></iframe>"] {
+            assert_eq!(session(html).title(), "ran", "{html}");
+        }
+        let off = RuntimeConfig { enable_js: false, ..RuntimeConfig::default() };
+        let mut page = PageSession::with_realm_on_demand(Size::new(400., 300.), off);
+        load(&mut page, "<title>quiet</title><script>document.title = 'ran'</script>");
+        assert_eq!((page.js.is_none(), page.title()), (true, "quiet"));
+        assert_eq!(eval(&mut page, "1"), "false JavaScript disabled");
+    }
+
+    #[test]
+    fn each_navigation_reports_its_first_frame_once_and_counts_no_time_twice() {
+        let mut page = session("<script>for (let i = 0; i < 1e4; i++) document.title = i</script><p>a");
+        assert!(!page.host.realm_phases.webidl.is_zero());
+        assert!(!page.phases.parse_js.is_zero() && !page.phases.layout_paint.is_zero());
+        assert!(page.host.realm_phases.total() + page.phases.parse_js + page.phases.layout_paint <= page.load_started.elapsed());
+        let work = page.host.sub.devtools.first_frame.unwrap();
+        assert!(work.style_engine_us + work.style_recalc_us > 0 && work.layout_total_us > 0);
+        let report = page.first_frame_report().unwrap();
+        assert!(report.starts_with("web-nav: first frame total=") && report.contains(" held=0 style="), "{report}");
+        assert!(page.host.sub.devtools.start().is_none(), "nothing is timed once the frame is out");
+        assert_eq!(page.first_frame_report(), None);
+        load(&mut page, "<p>static");
+        assert!(page.host.realm_phases.total().is_zero());
+        assert!(page.first_frame_report().is_some());
+    }
+
+    #[test]
+    fn a_held_first_frame_costs_no_style_layout_or_wakeups_until_it_is_shown() {
+        let mut page = session("<p>before");
+        page.leave(&mut Vec::new());
+        page.pending = None;
+        let html = "<body><p id=a>a</p><script>for (const Observer of [ResizeObserver, IntersectionObserver]) new Observer(() => {}).observe(a)</script>";
+        page.install(Markup::Complete(html), Url::parse("https://a.test/").unwrap(), Intent::Push, None, None, &mut Vec::new());
+        page.pending_stylesheets += 1;
+        let work = |page: &PageSession| (page.host.page.full_restyles, page.host.page.full_layouts);
+        let before = work(&page);
+        for _ in 0..3 {
+            let events = page.poll(&mut FixedTextMeasurer);
+            assert!(page.holding && !events.iter().any(|event| matches!(event, RuntimeEvent::Page(PageEvent::Frame(_)))));
+            assert!(page.next_wakeup().is_some_and(|wake| !wake.is_zero()), "it sleeps until the sheet or the deadline");
+        }
+        assert_eq!(work(&page), before, "a frame no one sees");
+        page.pending_stylesheets -= 1;
+        assert!(page.poll(&mut FixedTextMeasurer).iter().any(|event| matches!(event, RuntimeEvent::Page(PageEvent::Frame(_)))));
+        assert_eq!(work(&page).1, before.1 + 1, "one layout for the frame shown");
+    }
+
+    #[test]
+    fn script_markup_is_found_wherever_the_chunks_are_cut() {
+        let found = |text: &[u8], cut: usize| {
+            let mut scan = ScriptScan::default();
+            let (a, b) = text.split_at(cut);
+            scan.finds_script(a) || scan.finds_script(b)
+        };
+        for text in ["<p>a</p><ScRiPt src=a>", "<div class=\"a\"onClick\n=\"f()\">", "<x/onfocus=f()>", "<frameset>", "<template shadowrootmode=open>",
+            "<\0s\0c\0r\0i\0p\0t\0>\0", "<scr\x1b(Bipt>"] {
+            for cut in 0..=text.len() { assert!(found(text.as_bytes(), cut), "{text:?} cut at {cut}"); }
+        }
+        for text in ["<p class=on id=one>on = off</p>", "< script", "</script>", "<descript>", "a description = b", "<select><option value=on>"] {
+            for cut in 0..=text.len() { assert!(!found(text.as_bytes(), cut), "{text:?} cut at {cut}"); }
+        }
+    }
+
+    #[test]
+    fn a_realm_made_late_sees_what_one_made_with_the_document_would() {
+        let html = "<!doctype html><title>Same</title><style>#a { width: 40px; animation: x 9s } @keyframes x { to { opacity: 0 } }</style>\
+            <div id=a class='one two'>text<b>bold</b></div><form name=f><input name=q value=v><select><option>1<option selected>2</select></form>\
+            <details open><summary>s</summary>d</details><img name=pic alt=x><!--c--><svg viewBox='0 0 1 1'><path d='M0 0'/></svg>";
+        let probe = "JSON.stringify([Object.getOwnPropertyNames(window).sort(), document.readyState, document.title, a.className, a.offsetWidth,\
+            getComputedStyle(a).display, f.q.value, f.elements[1].selectedIndex, document.documentElement.outerHTML, document.styleSheets[0].cssRules.length,\
+            a.getAnimations().length, document.images.pic === window.pic, history.length, location.href, document.forms.length, document.compatMode,\
+            document.activeElement.tagName, performance.getEntriesByType('navigation').length, window.event === undefined, document.currentScript,\
+            performance.timing.loadEventEnd > 0, performance.timing.domContentLoadedEventEnd > 0, innerWidth, document.characterSet])";
+        let mut late = session("");
+        load(&mut late, html);
+        assert!(late.js.is_none());
+        let mut early = session("");
+        early.realm_on_demand = false;
+        load(&mut early, html);
+        assert!(early.js.is_some());
+        let early = eval(&mut early, probe);
+        assert!(early.starts_with("true"), "{early}");
+        assert_eq!(eval(&mut late, probe), early);
+    }
+
+    #[test]
+    fn a_clicked_javascript_link_runs_in_a_page_that_had_no_realm() {
+        let mut page = session("<title>before</title><a href=\"javascript:void (document.title = 'link')\">a long enough link</a>");
+        assert!(page.js.is_none());
+        command(&mut page, PageCommand::Input(WebInputEvent::MouseDown { x: 20., y: 12., button: 0, clicks: 1 }));
+        command(&mut page, PageCommand::Input(WebInputEvent::MouseUp { x: 20., y: 12., button: 0 }));
+        assert_eq!(page.title(), "link");
+    }
 }

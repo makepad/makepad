@@ -3,7 +3,7 @@ use super::{ArtifactData, CancelToken, ContentBackend, GenerateParams, ProgressS
 use super::MAX_LORAS;
 use crate::download::Downloader;
 use crate::error::AssetAiError;
-use crate::protocol::RealtimeRequestJson;
+use crate::protocol::{ChatFormat, RealtimeRequestJson};
 use crate::registry::ModelSpec;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1245,7 +1245,7 @@ pub fn backend_compiled(name: &str) -> bool {
         "ocr" => cfg!(feature = "llm"),
         "notes" => cfg!(feature = "notes-native"),
         "kokoro" => cfg!(feature = "tts"),
-        "whisper" => cfg!(feature = "stt"),
+        "whisper" | "moonshine" => cfg!(feature = "stt"),
         "indextts" => cfg!(feature = "indextts"),
         // The `fast` (FastH3) lane rides the H3 pipeline: same feature.
         "h3" | "fast" => cfg!(feature = "video"),
@@ -1253,6 +1253,7 @@ pub fn backend_compiled(name: &str) -> bool {
         "moss" => cfg!(feature = "audio"),
         "woosh" => cfg!(feature = "audio"),
         "ace" => cfg!(feature = "audio"),
+        "ace-flash" => crate::ace_flash_backend::compiled(),
         "yue2" => cfg!(feature = "audio"),
         // MRT3 live accompaniment; "mrt3-test" is its crate-internal
         // synthetic tier (tests only, never in the registry).
@@ -1266,6 +1267,7 @@ pub fn backend_compiled(name: &str) -> bool {
         "multiview-native" => cfg!(feature = "multiview-native"),
         "segment-native" => cfg!(feature = "segment-native"),
         "body-native" => cfg!(feature = "body-native"),
+        "face-native" => cfg!(feature = "face-native"),
         "upscale-native" => cfg!(feature = "upscale-native"),
         "video-enhance" => {
             cfg!(feature = "upscale-native")
@@ -1285,6 +1287,27 @@ pub fn backend_compiled(name: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// A device the tensor models run on: Metal on macOS, CUDA on Linux and Windows.
+pub(crate) fn graph_device_available() -> bool {
+    #[cfg(feature = "ai-common")]
+    { makepad_ai_common::backend::gpu_device_available() }
+    #[cfg(not(feature = "ai-common"))]
+    { false }
+}
+
+/// Whether a vision model whose every tensor lives on the device, with no CPU path, can run
+/// here: a box without a device must neither advertise nor prefetch it.
+fn device_model_provisioned(name: &str, device: bool) -> bool {
+    device && backend_compiled(name)
+}
+
+/// A CUDA device. The Mac answers no: `gpu_device_available` reports the Metal tensor shim
+/// there, which lacks ops the CUDA-only audio models need.
+#[cfg(feature = "audio")]
+pub(crate) fn cuda_device_available() -> bool {
+    !cfg!(target_os = "macos") && makepad_ai_common::backend::gpu_device_available()
 }
 
 /// True when this MACHINE can actually serve the backend. Compiled-in is not
@@ -1318,13 +1341,17 @@ pub fn backend_provisioned(name: &str) -> bool {
         #[cfg(feature = "python-backends")]
         "flashworld" => crate::world_backend::flashworld_provisioned(),
         "music3" => crate::music3_backend::music3_provisioned(),
-        // YuE2 runs on the CUDA store only (no CPU/Metal path): a hub built
-        // without the CUDA kernels, or on a box without a device, must not
-        // advertise it, so the fleet router never sends it a song.
+        // Both run on the CPU; sa3 also on the Metal shim.
+        "sa3" | "woosh" => cfg!(feature = "audio"),
+        // CUDA or CPU. Its Metal path is unverified, and on a Mac it would take it.
+        "moss" => cfg!(feature = "audio") && !cfg!(target_os = "macos"),
+        // CUDA only, no CPU or Metal path: a box without a device must not advertise them, or
+        // the fleet router sends it a song.
         #[cfg(feature = "audio")]
-        "yue2" => makepad_ai_common::backend::gpu_device_available(),
+        "ace" | "yue2" => cuda_device_available(),
         #[cfg(not(feature = "audio"))]
-        "yue2" => false,
+        "ace" | "yue2" => false,
+        "ace-flash" => crate::ace_flash_backend::provisioned(),
         // MRT3 runs on the CPU when no GPU kernel takes a matmul, so any box
         // with the `audio` feature can serve it.
         "mrt3" | "mrt3-test" => cfg!(feature = "audio"),
@@ -1337,11 +1364,12 @@ pub fn backend_provisioned(name: &str) -> bool {
         // on macOS, CUDA on Windows/Linux, probed once and memoised.
         "vision" => crate::vision_backend::vision_provisioned(),
         "ocr" => crate::vision_backend::vision_provisioned(),
-        "depth-native" => cfg!(feature = "depth-native"),
-        "multiview-native" => cfg!(feature = "multiview-native"),
-        "segment-native" => cfg!(feature = "segment-native"),
-        "body-native" => cfg!(feature = "body-native"),
+        "depth-native" | "multiview-native" | "segment-native" | "body-native" => {
+            device_model_provisioned(name, graph_device_available())
+        }
         "upscale-native" => cfg!(feature = "upscale-native"),
+        // Runs on the CPU.
+        "face-native" => cfg!(feature = "face-native"),
         "video-enhance" => {
             cfg!(feature = "upscale-native")
                 && cfg!(feature = "interpolate")
@@ -1416,6 +1444,21 @@ pub fn check_gpu_requirements(
     Ok(())
 }
 
+/// Whether language sessions run on Metal here.
+fn llm_runs_on_metal() -> bool {
+    #[cfg(feature = "llm")]
+    { crate::vision_backend::llm_device() == Some(makepad_ai_llm::ExecBackendKind::Metal) }
+    #[cfg(not(feature = "llm"))]
+    { false }
+}
+
+/// Why a chat model cannot run on this machine, whatever its size. `metal` is
+/// asked only for a model that needs it.
+fn platform_refusal(model_id: &str, metal: impl Fn() -> bool) -> Option<&'static str> {
+    (ChatFormat::for_model(model_id) == ChatFormat::Gemma4 && !metal())
+        .then_some("Gemma 4 currently requires Metal (CUDA/Vulkan RoPE factors not implemented yet)")
+}
+
 /// One authoritative answer to whether this service can execute `spec` on
 /// this machine. Declared hard GPU requirements are fail-closed. In their
 /// absence, a missing total-VRAM reading does not invent a limit (preserving
@@ -1431,6 +1474,9 @@ pub fn model_availability(
             Some(note) => format!("disabled in registry: {note}"),
             None => "disabled in registry".to_string(),
         });
+    }
+    if let Some(reason) = platform_refusal(&spec.id, llm_runs_on_metal) {
+        return Err(reason.to_string());
     }
     if !backend_compiled(&spec.backend) {
         return Err(format!(
@@ -1547,8 +1593,10 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         "whisper" => Ok(Box::new(crate::whisper_backend::WhisperBackend::new_whisper(
             &spec.id,
         ))),
+        #[cfg(feature = "stt")]
+        "moonshine" => Ok(Box::new(crate::whisper_backend::WhisperBackend::new_moonshine(&spec.id))),
         #[cfg(not(feature = "stt"))]
-        "whisper" => Err(AssetAiError::Unavailable(format!(
+        "whisper" | "moonshine" => Err(AssetAiError::Unavailable(format!(
             "model {} needs a build with the 'stt' cargo feature",
             spec.id
         ))),
@@ -1594,6 +1642,7 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         ))),
         #[cfg(feature = "audio")]
         "ace" => Ok(Box::new(crate::ace_backend::AceBackend::new_ace(&spec.id))),
+        "ace-flash" => crate::ace_flash_backend::create_backend(&spec.id),
         #[cfg(feature = "audio")]
         "yue2" => Ok(Box::new(crate::yue2_backend::Yue2Backend::new_native(&spec.id))),
         #[cfg(feature = "audio")]
@@ -1686,6 +1735,13 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         #[cfg(not(feature = "depth-native"))]
         "depth-native" => Err(AssetAiError::Unavailable(format!(
             "model {} needs a build with the 'depth-native' cargo feature",
+            spec.id
+        ))),
+        #[cfg(feature = "face-native")]
+        "face-native" => Ok(Box::new(crate::face_backend::FaceBackend::new_native(&spec.id))),
+        #[cfg(not(feature = "face-native"))]
+        "face-native" => Err(AssetAiError::Unavailable(format!(
+            "model {} needs a build with the 'face-native' cargo feature",
             spec.id
         ))),
         #[cfg(feature = "multiview-native")]
@@ -1820,6 +1876,110 @@ mod tests {
             let error = model_availability(h3, &GpuInfo::default(), 2048).unwrap_err();
             assert!(error.contains("not compiled") || error.contains("not provisioned"), "{error}");
         }
+    }
+
+    #[test]
+    fn cuda_only_audio_is_never_offered_without_a_cuda_device() {
+        #[cfg(feature = "audio")]
+        let cuda = !cfg!(target_os = "macos") && makepad_ai_common::backend::gpu_device_available();
+        #[cfg(not(feature = "audio"))]
+        let cuda = false;
+        for backend in ["music3", "yue2", "ace"] {
+            assert_eq!(backend_provisioned(backend), cuda, "{backend}");
+        }
+    }
+
+    #[test]
+    fn vision_models_are_offered_exactly_where_a_graph_device_runs_them() {
+        #[cfg(feature = "ai-common")]
+        let device = makepad_ai_common::backend::gpu_device_available();
+        #[cfg(not(feature = "ai-common"))]
+        let device = false;
+        for backend in ["depth-native", "multiview-native", "segment-native", "body-native"] {
+            assert_eq!(backend_provisioned(backend), backend_compiled(backend) && device, "{backend}");
+            assert_eq!(super::device_model_provisioned(backend, true), backend_compiled(backend), "{backend} with a device");
+            assert!(!super::device_model_provisioned(backend, false), "{backend} without a device");
+        }
+    }
+
+    /// `ace-flash` brings its own engine and none of the other audio models; `audio` brings all.
+    #[test]
+    fn ace_flash_is_built_without_the_other_audio_models() {
+        assert_eq!(backend_compiled("ace-flash"), cfg!(feature = "ace-flash"));
+        for backend in ["mrt3", "yue2", "ace", "sa3", "moss", "woosh"] {
+            assert_eq!(backend_compiled(backend), cfg!(feature = "audio"), "{backend}");
+        }
+        assert_eq!(backend_compiled("music3"), cfg!(any(feature = "audio", feature = "python-backends")));
+        #[cfg(feature = "ace-flash")]
+        let gpu = makepad_ai_common::backend::DeviceRuntime::new().is_ok();
+        #[cfg(not(feature = "ace-flash"))]
+        let gpu = false;
+        assert_eq!(backend_provisioned("ace-flash"), gpu);
+    }
+
+    #[test]
+    fn sound_effect_backends_with_a_cpu_path_need_no_cuda_device() {
+        let audio = cfg!(feature = "audio");
+        for (backend, offered) in [("sa3", audio), ("woosh", audio), ("moss", audio && !cfg!(target_os = "macos"))] {
+            assert_eq!(backend_provisioned(backend), offered, "{backend}");
+        }
+    }
+
+    /// Unified memory waives the VRAM checks, so on a Mac only the CUDA gate refuses these.
+    #[test]
+    fn cuda_only_music_models_are_unavailable_on_a_mac() {
+        let mut mac = gpu(Some(128 * 1024), None);
+        mac.unified = true;
+        #[cfg(feature = "audio")]
+        let cuda = super::cuda_device_available();
+        #[cfg(not(feature = "audio"))]
+        let cuda = false;
+        assert!(!(cuda && cfg!(target_os = "macos")), "the Metal shim is no CUDA device");
+        for id in ["minimax-music3", "minimax-music3-q4"] {
+            let model = crate::registry::embedded_registry().find(id).unwrap();
+            assert_eq!(model_availability(model, &mac, 2048).is_ok(), cuda, "{id}");
+        }
+        let yue2 = crate::registry::embedded_registry().find("yue2-3b").unwrap();
+        assert!(model_availability(yue2, &mac, 2048).is_err());
+    }
+
+    /// A hub offers (and prefetches) ACE Music V1 Flash only when its engine is in the build.
+    #[test]
+    fn ace_flash_is_offered_only_with_its_engine() {
+        let flash = crate::registry::embedded_registry().find("ace-music-v1-flash").unwrap();
+        let mut mac = gpu(Some(1), None);
+        mac.unified = true;
+        assert_eq!(create_backend(flash).is_ok(), backend_compiled("ace-flash"));
+        assert_eq!(
+            model_availability(flash, &mac, 2048).is_ok(),
+            backend_compiled("ace-flash") && backend_provisioned("ace-flash"),
+        );
+    }
+
+    /// The registry offers the rows everywhere; only a session's device refuses them.
+    #[test]
+    fn gemma4_is_refused_without_metal() {
+        #[cfg(feature = "llm")]
+        {
+            // What a session would really get, not what the system usually has.
+            let device = makepad_ai_llm::ExecRuntime::new().ok().map(|device| device.backend_kind());
+            assert_eq!(super::llm_runs_on_metal(), device == Some(makepad_ai_llm::ExecBackendKind::Metal));
+        }
+        let mut gpu = gpu(Some(96 * 1024), Some(12.0));
+        gpu.unified = true;
+        for id in ["gemma-4-e4b", "gemma-4-26b-a4b", "gemma-4-e4b-vision", "gemma-4-26b-a4b-vision"] {
+            let model = crate::registry::embedded_registry().find(id).unwrap();
+            assert!(super::platform_refusal(id, || false).unwrap().contains("requires Metal"));
+            assert_eq!(super::platform_refusal(id, || true), None);
+            let refused = model_availability(model, &gpu, 2048).err();
+            if super::llm_runs_on_metal() {
+                let runs = backend_compiled(&model.backend) && backend_provisioned(&model.backend);
+                assert_eq!(refused.is_none(), runs, "{refused:?}");
+            } else {
+                assert_eq!(refused.as_deref(), super::platform_refusal(id, || false));
+            }
+        }
+        assert_eq!(super::platform_refusal("qwen3.8-27b", || panic!("no other model asks for the device")), None);
     }
 
     #[test]

@@ -27,7 +27,6 @@ use crate::{
     animator::Animate, makepad_derive_widget::*, makepad_draw::*,
     radio_button::RadioButtonWidgetRefExt, widget::*, widget_tree::CxWidgetExt,
 };
-use std::collections::HashMap;
 
 /// One place the list can send you.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +136,7 @@ pub struct NavList {
 
     /// The row template, collected from the instance by name.
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
     rows: Vec<(LiveId, WidgetRef)>,
     #[rust]
@@ -249,7 +248,7 @@ impl NavList {
         if let Some((_, widget)) = self.rows.get(index) {
             return Some(widget.clone());
         }
-        let template = self.templates.get(&live_id!(destination))?;
+        let template = self.templates.get(&id!(destination))?;
         let value: ScriptValue = template.as_object().into();
         let widget = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         // A tree node under the list, so the design overlay can pick a row
@@ -294,7 +293,7 @@ impl Widget for NavList {
         for (index, entry) in entries.iter().enumerate() {
             if let Some(widget) = self.row(cx.cx.cx, index, entry.id) {
                 let radio = widget.as_radio_button();
-                radio.set_text(&entry.label);
+                radio.set_text(cx.cx.cx, &entry.label);
                 // Exactly one is lit. Said here, once, rather than in each
                 // of the six places that used to say it differently.
                 // set_active, NOT select: `select` raises Clicked whenever

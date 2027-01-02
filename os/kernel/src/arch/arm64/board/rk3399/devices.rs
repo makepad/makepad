@@ -6,6 +6,7 @@ pub use makepad_os_rk3399_soc as soc;
 pub use rk3399_display as display;
 pub use rk3399_net_usb as network;
 pub use rk3399_pcie_xdma as pcie;
+pub use rk3399_vepu as vepu;
 
 use makepad_os_core::dtb::{DtbNode, DtbView};
 use network::dwc3_xhci::{USB3_HOST_BASE, USB3_OTG_BASE};

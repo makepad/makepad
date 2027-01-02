@@ -9,16 +9,93 @@
 //! remembering each released slot. A slot whose generation would wrap is retired for good,
 //! and a page holding one is never released.
 //!
-//! Cost: allocating and freeing are O(log pages) for the open-page set; lookups are O(1).
+//! Cost: lookups and freeing are O(1); allocating skips one word per 64 full pages below the
+//! lowest open one.
 
 use makepad_web_types::LayoutBoxId;
-use std::collections::BTreeSet;
 
 /// Slots per page.
 pub(crate) const PAGE_SLOTS: u32 = 256;
 /// Slots stay below this so a slot index never collides with an engine id's generated range.
 pub(crate) const MAX_SLOTS: u32 = 1 << 31;
 const NO_FREE: u32 = u32::MAX;
+
+/// A set of page indices, one bit each.
+#[derive(Default)]
+struct PageSet {
+    words: Vec<u64>,
+    /// No word below this one has a bit set.
+    first: usize,
+}
+
+impl PageSet {
+    fn first(&mut self) -> Option<u32> {
+        while let Some(&word) = self.words.get(self.first) {
+            if word != 0 { return Some(self.first as u32 * 64 + word.trailing_zeros()) }
+            self.first += 1;
+        }
+        None
+    }
+
+    fn insert(&mut self, page: u32) {
+        let word = page as usize / 64;
+        if word >= self.words.len() { self.words.resize(word + 1, 0); }
+        self.words[word] |= 1 << (page % 64);
+        self.first = self.first.min(word);
+    }
+
+    fn remove(&mut self, page: u32) {
+        if let Some(word) = self.words.get_mut(page as usize / 64) { *word &= !(1 << (page % 64)); }
+    }
+
+    /// Drops the storage of pages from `pages` on, none of which is in the set.
+    fn truncate(&mut self, pages: usize) {
+        self.words.truncate(pages.div_ceil(64));
+        self.first = self.first.min(self.words.len());
+    }
+}
+
+#[test]
+fn a_page_set_finds_its_lowest_page_across_words() {
+    let mut set = PageSet::default();
+    assert_eq!(set.first(), None);
+    for page in [200, 64, 63, 5] { set.insert(page); }
+    set.remove(1000);
+    for page in [5, 63, 64] {
+        assert_eq!(set.first(), Some(page));
+        set.remove(page);
+    }
+    assert_eq!(set.first(), Some(200));
+    set.insert(7);
+    assert_eq!(set.first(), Some(7), "a lower page comes first again");
+    for page in [7, 200] { set.remove(page); }
+    assert_eq!(set.first(), None);
+    set.truncate(65);
+    assert_eq!(set.words.len(), 2);
+    set.insert(64);
+    assert_eq!(set.first(), Some(64));
+}
+
+#[test]
+fn boxes_fill_the_lowest_open_page_and_released_pages_come_back_lowest_first() {
+    struct Gen(u32);
+    impl Occupant for Gen {
+        fn gen(&self) -> u32 { self.0 }
+    }
+    let pages = 70;
+    let mut arena = Arena::new(0);
+    let ids: Vec<LayoutBoxId> = (0..pages * PAGE_SLOTS).map(|_| arena.alloc(Gen).unwrap()).collect();
+    let page = |n: u32| &ids[(n * PAGE_SLOTS) as usize..((n + 1) * PAGE_SLOTS) as usize];
+    for n in [66, 3] { arena.free(page(n)[9]); }
+    assert_eq!(arena.alloc(Gen).unwrap().slot, 3 * PAGE_SLOTS + 9);
+    assert_eq!(arena.alloc(Gen).unwrap().slot, 66 * PAGE_SLOTS + 9);
+    for n in [65, 2] { for &id in page(n) { arena.free(id); } }
+    assert_eq!(arena.pages_held() as u32, pages - 2);
+    for n in [2, 65, pages] {
+        for i in 0..PAGE_SLOTS { assert_eq!(arena.alloc(Gen).unwrap().slot, n * PAGE_SLOTS + i); }
+    }
+    assert!(ids[(2 * PAGE_SLOTS) as usize..][..256].iter().all(|&id| arena.get(id).is_none()));
+}
 
 /// What a live slot holds: it keeps its own generation.
 pub(crate) trait Occupant {
@@ -43,9 +120,9 @@ struct Page<T> {
 pub(crate) struct Arena<T> {
     pages: Vec<Option<Page<T>>>,
     /// Live pages with a vacant slot.
-    open: BTreeSet<u32>,
+    open: PageSet,
     /// Page indices below `pages.len()` whose storage was given back.
-    released: BTreeSet<u32>,
+    released: PageSet,
     /// The generation every slot of a re-created page starts at.
     floor: u32,
     live: usize,
@@ -56,7 +133,7 @@ impl<T: Occupant> Arena<T> {
     /// An arena whose first `reserved` slots are never handed out.
     pub fn new(reserved: u32) -> Self {
         assert!(reserved < PAGE_SLOTS);
-        Self { pages: Vec::new(), open: BTreeSet::new(), released: BTreeSet::new(), floor: 0, live: 0, reserved }
+        Self { pages: Vec::new(), open: PageSet::default(), released: PageSet::default(), floor: 0, live: 0, reserved }
     }
 
     pub fn live(&self) -> usize {
@@ -81,22 +158,20 @@ impl<T: Occupant> Arena<T> {
 
     /// Stores the value `make` builds from its generation. `None` when every slot is in use.
     pub fn alloc(&mut self, make: impl FnOnce(u32) -> T) -> Option<LayoutBoxId> {
-        let page = match (self.open.first(), self.released.first()) {
-            (Some(&p), _) => p,
-            (None, Some(&p)) => {
-                self.released.remove(&p);
-                self.pages[p as usize] = Some(self.fresh_page(p));
-                self.open.insert(p);
-                p
-            }
-            (None, None) => {
-                let p = self.pages.len() as u32;
-                if (p + 1).checked_mul(PAGE_SLOTS).is_none_or(|end| end > MAX_SLOTS) { return None }
-                let page = self.fresh_page(p);
-                self.pages.push(Some(page));
-                self.open.insert(p);
-                p
-            }
+        let page = if let Some(p) = self.open.first() {
+            p
+        } else if let Some(p) = self.released.first() {
+            self.released.remove(p);
+            self.pages[p as usize] = Some(self.fresh_page(p));
+            self.open.insert(p);
+            p
+        } else {
+            let p = self.pages.len() as u32;
+            if (p + 1).checked_mul(PAGE_SLOTS).is_none_or(|end| end > MAX_SLOTS) { return None }
+            let page = self.fresh_page(p);
+            self.pages.push(Some(page));
+            self.open.insert(p);
+            p
         };
         let held = self.pages[page as usize].as_mut().expect("open page holds storage");
         let index = held.free;
@@ -107,7 +182,7 @@ impl<T: Occupant> Arena<T> {
         debug_assert_eq!(value.gen(), gen);
         held.slots[index as usize] = Slot::Live(value);
         if held.free == NO_FREE {
-            self.open.remove(&page);
+            self.open.remove(page);
         }
         self.live += 1;
         Some(LayoutBoxId { slot: page * PAGE_SLOTS + index, gen })
@@ -158,12 +233,14 @@ impl<T: Occupant> Arena<T> {
                 self.floor = self.floor.max(*gen);
             }
         }
-        self.open.remove(&page);
+        self.open.remove(page);
         self.released.insert(page);
         while matches!(self.pages.last(), Some(None)) {
             self.pages.pop();
-            self.released.remove(&(self.pages.len() as u32));
+            self.released.remove(self.pages.len() as u32);
         }
+        self.open.truncate(self.pages.len());
+        self.released.truncate(self.pages.len());
         if self.pages.capacity() > 2 * self.pages.len() + 8 {
             self.pages.shrink_to_fit();
         }

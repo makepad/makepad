@@ -11,8 +11,7 @@ const CONDS: [Cond; 6] = [Cond::Lt, Cond::Le, Cond::Gt, Cond::Ge, Cond::Eq, Cond
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 /// f(a, b) = (narrow(a < b ? -1 : (a == b) ^ 1)) cc k; narrow 0 none, 1 `& 255`, 2 i8 conversion,
@@ -20,8 +19,8 @@ fn push(f: &mut Func, i: Inst) {
 fn build(cc: Cond, signed: bool, k: i64, narrow: u8) -> Func {
     let mut f = Func::new("ord_fold".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     f.block();
     let [lt, eq, ne, m1, ord, x, d, x8] = [(); 8].map(|_| f.vreg(Cls::I));
     push(&mut f, Inst::ICmp(Cond::Lt, false, lt, a, b));
@@ -46,7 +45,7 @@ fn build(cc: Cond, signed: bool, k: i64, narrow: u8) -> Func {
         _ => ord,
     };
     push(&mut f, Inst::ICmpI(cc, signed, d, x, k));
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     f
 }
@@ -84,7 +83,7 @@ fn want(cc: Cond, signed: bool, k: i64, narrow: u8, a: u64, b: u64) -> u64 {
 }
 
 fn sels_left(f: &Func) -> usize {
-    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Sel(..))).count()
+    f.blocks.iter().flat_map(|b| b.insts).filter(|i| matches!(i, Inst::Sel(..))).count()
 }
 
 #[test]
@@ -95,11 +94,11 @@ fn ordering_niche_test_is_a_constant() {
         let mut f = build(Cond::Ne, false, if narrow == 2 { -2 } else { 254 }, narrow);
         passes::simplify(&options, &mut f, None, true, true);
         let ret = match &f.blocks[0].term {
-            Term::Ret(v) => v[0],
+            _ if let Some(v) = f.ops.as_ret(&f.blocks[0].term) => v[0],
             _ => unreachable!(),
         };
-        let konst = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Iconst(d, 1) if *d == ret));
-        assert!(konst, "narrow {}: {:?}", narrow, f.blocks[0].insts);
+        let konst = f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::Iconst(d, 1) if *d == ret));
+        assert!(konst, "narrow {}: {:?}", narrow, f.blocks.insts(0));
     }
 }
 
@@ -113,8 +112,8 @@ fn ordering_compares_fold_into_outcomes() {
                 let mut f = build(cc, false, k, narrow);
                 passes::simplify(&options, &mut f, None, true, true);
                 // the Ordering's select is gone: at most the outcome select on `a < b`
-                assert!(sels_left(&f) <= 1, "narrow {} {:?} {}: {:?}", narrow, cc, k, f.blocks[0].insts);
-                assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Iconst(_, -1))), "narrow {} {:?} {}: {:?}", narrow, cc, k, f.blocks[0].insts);
+                assert!(sels_left(&f) <= 1, "narrow {} {:?} {}: {:?}", narrow, cc, k, f.blocks.insts(0));
+                assert!(!f.blocks.insts(0).iter().any(|i| matches!(i, Inst::Iconst(_, -1))), "narrow {} {:?} {}: {:?}", narrow, cc, k, f.blocks.insts(0));
             }
         }
     }

@@ -1,3 +1,4 @@
+use super::label::LabelPath;
 use super::style::StrokePassStyle;
 use crate::makepad_draw::vector::{
     append_expanded_stroke_geometry, compute_clip_radii, tessellate_path_fill,
@@ -523,12 +524,12 @@ pub fn polyline_length_f32(points: &[(f32, f32)]) -> f32 {
     length
 }
 
-pub fn simplify_label_path(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+pub fn simplify_label_path(points: &[(f32, f32)]) -> LabelPath {
     if points.len() <= 256 {
-        return points.to_vec();
+        return SmallVec::from_slice(points);
     }
     let step = (points.len() / 256).max(1);
-    let mut out = Vec::with_capacity(258);
+    let mut out = SmallVec::with_capacity(258);
     for (index, point) in points.iter().enumerate() {
         if index == 0 || index + 1 == points.len() || index % step == 0 {
             out.push(*point);
@@ -1739,19 +1740,19 @@ pub fn is_road_polygon_layer(layer: &str) -> bool {
     matches!(layer, "street_polygons" | "streets_polygons_labels")
 }
 
-pub fn select_label_text(tags: &impl TagLookup) -> Option<String> {
+pub fn select_label_text(tags: &impl TagLookup) -> Option<CompactStr> {
     for key in ["name", "name:latin", "name:en", "name_int"] {
         if let Some(value) = tags.get(key) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(trimmed.into());
             }
         }
     }
     if let Some(reference) = tags.get("ref") {
         let trimmed = reference.trim();
         if !trimmed.is_empty() && trimmed.len() <= 12 {
-            return Some(trimmed.to_string());
+            return Some(trimmed.into());
         }
     }
     None

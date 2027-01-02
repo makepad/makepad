@@ -88,7 +88,7 @@ fn custom_entry(id: u64) -> Option<Arc<CustomStyle>> {
 pub(crate) fn parse_style_type(c: &[Token], arena: &MarkerArena) -> Option<(ListStyleType, String)> {
     let c = crate::shorthand::trim(c);
     if let [Token::String(text)] = c {
-        return Some((arena.intern(CustomStyle::Text(text.clone())), serialize(c)));
+        return Some((arena.intern(CustomStyle::Text(text.to_string())), serialize(c)));
     }
     if let Some((name, args)) = comp_function(c) {
         return name.eq_ignore_ascii_case("symbols").then(|| parse_symbols(args, arena))?;
@@ -119,7 +119,7 @@ fn parse_symbols(args: &[Token], arena: &MarkerArena) -> Option<(ListStyleType, 
         let [Token::String(s)] = part else { return None };
         if !symbols.is_empty() || kind != "symbolic" { css.push(' '); }
         push_string(&mut css, s);
-        symbols.push(s.clone());
+        symbols.push(s.to_string());
     }
     css.push(')');
     let rule = crate::counter_style::anonymous(kind, symbols)?;
@@ -341,12 +341,12 @@ pub(crate) fn parse_quotes(v: &[Token]) -> Option<Quotes> {
     if ident_in(v, &["none"]) {
         return Some(Quotes::None);
     }
-    let marks: Option<Vec<&String>> = components(v).map(|c| match c {
-        [Token::String(s)] => Some(s),
+    let marks: Option<Vec<&str>> = components(v).map(|c| match c {
+        [Token::String(s)] => Some(s.as_str()),
         _ => None,
     }).collect();
     let marks = marks.filter(|m| !m.is_empty() && m.len() % 2 == 0)?;
-    Some(Quotes::Pairs(marks.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect()))
+    Some(Quotes::Pairs(marks.chunks(2).map(|p| (p[0].to_owned(), p[1].to_owned())).collect()))
 }
 
 /// Gives the `attr()` and quote items of a computed `content` what they read from the
@@ -402,7 +402,7 @@ fn counter_fn(c: &[Token], arena: &MarkerArena) -> Option<ContentItem> {
     };
     let name = counter.to_owned();
     Some(match separator {
-        Some(sep) => ContentItem::Counters { name, sep: sep.clone(), style },
+        Some(sep) => ContentItem::Counters { name, sep: sep.to_string(), style },
         None => ContentItem::Counter { name, style },
     })
 }
@@ -445,7 +445,7 @@ pub(crate) fn parse_content(v: &[Token], arena: &MarkerArena, compute: Option<(&
             continue;
         }
         let item = match c {
-            [Token::String(s)] => ContentItem::Text(s.clone()),
+            [Token::String(s)] => ContentItem::Text(s.to_string()),
             [Token::Ident(word)] if !alt => {
                 let quote = [("open-quote", true, true), ("close-quote", false, true), ("no-open-quote", true, false), ("no-close-quote", false, false)];
                 let &(_, open, visible) = quote.iter().find(|(name, ..)| word.eq_ignore_ascii_case(name))?;

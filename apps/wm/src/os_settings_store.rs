@@ -82,6 +82,10 @@ impl OsSettingsStore {
         if migrating && startup_dark {
             settings.appearance.theme_mode = ThemeMode::Dark;
         }
+        // The dock hides itself until its state file records a choice (every choice writes it).
+        if !wm_dir.join("current-dock-autohide").exists() {
+            settings.desktop_dock.dock_auto_hide = true;
+        }
         // the text of a state file that says something the settings file may not
         let newer = |name: &str| {
             let path = wm_dir.join(name);
@@ -147,7 +151,7 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
 
 /// Writes beside `path` and renames over it: a reader sees the old file or
 /// the new one, never part of either.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -217,6 +221,28 @@ mod tests {
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
         assert!(!OsSettingsStore::load(Some(file.clone()), &wm, false).settings.desktop_dock.dock_auto_hide);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_dock_hides_itself_until_the_person_says_otherwise() {
+        let dir = std::env::temp_dir().join(format!("makepad-wm-dock-default-{}", std::process::id()));
+        let file = dir.join("os_settings.json");
+        let load = || OsSettingsStore::load(Some(file.clone()), &dir, false);
+        let hides = || load().settings.desktop_dock.dock_auto_hide;
+        assert!(hides(), "a fresh desktop");
+        // settings written for another reason hold the old default, which nobody chose
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old = OsSettings::default();
+        old.desktop_dock.dock_auto_hide = false;
+        std::fs::write(&file, old.to_json()).unwrap();
+        assert!(hides());
+        for on in [false, true] {
+            // what `App::set_dock_autohide` does
+            std::fs::write(dir.join("current-dock-autohide"), if on { "on" } else { "off" }).unwrap();
+            load().apply(OsSettingsCommand::SetDockAutoHide(on));
+            assert_eq!(hides(), on);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

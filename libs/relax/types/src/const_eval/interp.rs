@@ -1,10 +1,11 @@
 // ported from N:rustc_const_eval/src/interpret/{memory.rs,step.rs,operator.rs,cast.rs,discriminant.rs,intern.rs,validity.rs}
 // ported from N:rustc_middle/src/mir/interpret/allocation.rs (+ provenance_map.rs, init_mask.rs) @8d1a764
-//! The check-mode const-eval interpreter.
+//! The const-eval interpreter over MIR.
 //!
-//! `makepad check` only, diagnostics only: a constant's value still comes from ctfe.rs / the JIT. The
-//! interpreter runs the constant's MIR with rustc's CTFE memory model -- allocations with an init mask,
-//! pointer provenance (pointer-sized entries plus per-byte fragments), liveness, bounds, alignment and
+//! `makepad check` takes its diagnostics from it (check_item), and the compiler the value of an
+//! initializer that needs memory ctfe.rs does not model (export_item). The interpreter runs the
+//! constant's MIR with rustc's CTFE memory model -- allocations with an init mask, pointer
+//! provenance (pointer-sized entries plus per-byte fragments), liveness, bounds, alignment and
 //! the shared-reference bit of a pointer's provenance -- and reports the undefined behaviour rustc's
 //! CompileTimeMachine reports (E0080), then interns and validates the final value. An operation not
 //! ported yet ends the run as `Unsupported`, which reports nothing.
@@ -17,7 +18,7 @@
 //! Locals live in allocations of their own (rustc keeps scalar locals as immediates; the verdicts and
 //! the root-frame span are the same).
 
-use crate::mir::{self, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind};
+use crate::mir::{self, BasicBlock, Body, Const, ConstValue, Local, MirArena, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind};
 use crate::program::{DefId, DefKind, Prim, Program};
 use crate::tcx::Tcx;
 use crate::types::{TyId, TyKind};
@@ -102,7 +103,7 @@ struct Prov { alloc: u32, shared: bool }
 struct Ptr { prov: Option<Prov>, off: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Stack, Global, Function(DefId), /** the lazy allocation of a static (GlobalAlloc::Static) */ Static(DefId) }
+enum Kind { Stack, Global, /** the item's FnDef type: which function, at which arguments */ Function(TyId), /** the lazy allocation of a static (GlobalAlloc::Static) */ Static(DefId) }
 
 /// allocation.rs Allocation (also the buffer of an operand's value: `Val`).
 #[derive(Clone, Debug)]
@@ -217,6 +218,29 @@ struct Frame {
     root: bool,
 }
 
+/// The constants of an instantiated body that still name its parameters: a const parameter used as a
+/// value, and an inline const, whose arguments are the parameters of the item it is in.
+struct ConstArgs<'a> { prog: &'a Program, tcx: &'a Tcx, args: &'a [TyId] }
+impl mir::visit::MutVisitor for ConstArgs<'_> {
+    fn visit_const(&mut self, c: &mut Const, _: mir::Location) {
+        let (def, args) = match c {
+            Const::Ty(_, ct) => {
+                let crate::consts::ConstKind::Param(p) = self.tcx.tys.const_kind(*ct) else { return };
+                if let Some(TyKind::Const(value)) = self.args.get(p.index as usize).map(|&t| self.tcx.tys.kind(t)) { *ct = *value; }
+                return;
+            }
+            Const::Unevaluated { def, args, promoted: None, .. } => (def, args),
+            _ => return,
+        };
+        if !matches!(self.prog.def_node(*def), Some((_, relax_front::def_collector::NodeId::InlineConst(_)))) { return; }
+        let own: Vec<_> = self.args.iter().map(|&t| match *self.tcx.tys.kind(t) {
+            TyKind::Const(c) => crate::consts::GenericArg::Const(c),
+            _ => crate::consts::GenericArg::Type(t),
+        }).collect();
+        *args = self.tcx.tys.mk_list(&own);
+    }
+}
+
 /// Where `f` is: the span of the statement it is at, or its block's terminator.
 fn frame_span(f: &Frame) -> Option<mir::Span> {
     let bb = &f.body.basic_blocks[f.block.0 as usize];
@@ -226,7 +250,7 @@ fn frame_span(f: &Frame) -> Option<mir::Span> {
 struct Interp<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
-    lay: crate::layout::Layouts,
+    lay: &'a crate::layout::Layouts,
     allocs: Vec<Alloc>,
     frames: Vec<Frame>,
     /// the `ConstEvalCounter`s this evaluation ran (a nested constant's or promoted's evaluation
@@ -257,34 +281,79 @@ struct Interp<'a> {
     bodies: HashMap<(DefId, Vec<TyId>), Rc<Body>>,
     /// ended local allocations no pointer reached, for the next locals (Interp::stack_alloc)
     free: Vec<u32>,
+    /// the run makes a value (export_item): a validity check the interpreter does not have yet is
+    /// a missing diagnostic, not a missing value
+    exporting: bool,
 }
 
-fn item_interpreter<'a>(prog: &'a Program, tcx: &'a Tcx, static_root: Option<DefId>) -> Interp<'a> {
-    Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
-        statics: HashMap::new(), static_root, mut_global_ok: static_root.is_some(), in_progress: static_root.into_iter().collect(), validating: false, bodies: HashMap::new(), free: Vec::new() }
+fn item_interpreter<'a>(prog: &'a Program, tcx: &'a Tcx, lay: &'a crate::layout::Layouts, static_root: Option<DefId>) -> Interp<'a> {
+    Interp { prog, tcx, lay, allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
+        statics: HashMap::new(), static_root, mut_global_ok: static_root.is_some(), in_progress: static_root.into_iter().collect(), validating: false, bodies: HashMap::new(), free: Vec::new(), exporting: false }
 }
 
-/// Read a validated integer initializer without transferring any interpreter
-/// pointers or partially initialized storage to a target layout.
-pub fn integer_bytes(prog: &Program, tcx: &Tcx, def: DefId) -> Option<Vec<u8>> {
-    if !matches!(prog.def(def).kind, DefKind::Const | DefKind::AnonConst)
-        || !matches!(tcx.tys.kind(tcx.const_ty(prog, def)?), TyKind::Int(_)) { return None; }
-    let mut it = item_interpreter(prog, tcx, None);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, false)));
-    let id = match result {
-        Ok(Ok(id)) => id,
-        Ok(Err(_)) => return None,
-        Err(p) => { if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); } return None; }
-    };
-    let a = it.allocs.get(id as usize)?;
-    if !a.live || !a.ptrs.is_empty() || !a.frags.is_empty() || !a.init.iter().all(|&b| b) { return None; }
-    Some(a.bytes.clone())
+/// What a pointer in an exported value points into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExportTarget {
+    /// memory of the value's own: an index into `ExportedValue::allocs`
+    Alloc(u32),
+    Static(DefId),
+    /// a function, by its FnDef type (as named: a trait's method is not resolved to an impl's)
+    Function(TyId),
+}
+
+/// A pointer-sized word of an exported allocation: `target`'s address plus `addend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportedReloc { pub offset: u64, pub addend: u64, pub target: ExportTarget }
+
+/// Interned memory: its bytes (0 where uninitialized and at a relocation) and, by offset, its
+/// pointers with provenance. A pointer without provenance is its address in the bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedAlloc { pub bytes: Vec<u8>, pub align: u64, pub mutable: bool, pub relocs: Vec<ExportedReloc> }
+
+/// The final value of a constant or static.
+#[derive(Clone, Debug)]
+pub struct ExportedValue {
+    /// the value itself, then the memory it reaches, each allocation once (cycles included)
+    pub allocs: Vec<ExportedAlloc>,
+    /// the bodies the value was computed from, with their arguments: the initializer's, those of
+    /// the functions it called and of the constants and statics it read
+    pub bodies: Vec<(DefId, Vec<TyId>)>,
+}
+
+/// Evaluates const/static `def` at `args` to its value, laid out by `lay` (the compiler's: it
+/// knows the types another compiler laid out). Err: why there is none -- an error of the
+/// program's, or something the interpreter does not have.
+pub fn export_item(prog: &Program, tcx: &Tcx, lay: &crate::layout::Layouts, def: DefId, args: &[TyId]) -> Result<ExportedValue, String> {
+    let is_static = prog.def(def).kind == DefKind::Static;
+    let mut it = item_interpreter(prog, tcx, lay, is_static.then_some(def));
+    it.exporting = true;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let root = it.eval_const(def, args, true, is_static)?;
+        it.export(root, is_static && it.static_mutability(def).0)
+    }));
+    match r {
+        Ok(Ok(allocs)) => {
+            let mut bodies: Vec<_> = it.bodies.keys().map(|(d, args)| (crate::type_queries::typeck_root_def_id(prog, *d), args.clone())).collect();
+            bodies.sort_unstable();
+            bodies.dedup();
+            Ok(ExportedValue { allocs, bodies })
+        }
+        Ok(Err(Stop::Ub(m) | Stop::Item(m))) => Err(m),
+        Ok(Err(Stop::Unsupported(what))) => Err(format!("not interpreted: {what}")),
+        Ok(Err(Stop::Referenced)) => Err("a constant it reads has no value".into()),
+        Ok(Err(Stop::LongRunning)) => Err(LONG_RUNNING_MESSAGE.into()),
+        Err(p) => {
+            if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); }
+            Err("interpreter panic".into())
+        }
+    }
 }
 
 /// Checks the initializer of const/static `def` (non-generic) of a validated crate.
 pub fn check_item(prog: &Program, tcx: &Tcx, def: DefId) -> Checked {
     let is_static = prog.def(def).kind == DefKind::Static;
-    let mut it = item_interpreter(prog, tcx, is_static.then_some(def));
+    let lay = crate::layout::Layouts::new();
+    let mut it = item_interpreter(prog, tcx, &lay, is_static.then_some(def));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, is_static)));
     let _ = &r;
     let span_of_item = || { let d = prog.def(def); let lo = prog.files[d.file as usize].ast.item(d.item).lo; mir::Span { file: d.file, lo, hi: lo } };
@@ -318,7 +387,8 @@ pub enum ValtreeWalk {
     Unknown,
 }
 pub fn valtree_of_const(prog: &Program, tcx: &Tcx, def: DefId) -> ValtreeWalk {
-    let mut it = item_interpreter(prog, tcx, None);
+    let lay = crate::layout::Layouts::new();
+    let mut it = item_interpreter(prog, tcx, &lay, None);
     let Some(ty) = tcx.const_ty(prog, def) else { return ValtreeWalk::Unknown };
     let mut adts = Vec::new();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Option<TyId>> {
@@ -411,7 +481,7 @@ impl<'a> Interp<'a> {
         let body = if args.is_empty() { (*tcx.typeck(prog, typeck_root)).clone() } else {
             match crate::typeck::try_instantiate_body(&cx, prog, tcx, typeck_root, args) { Ok(b) => b, Err(_) => return unsupported("instantiate") }
         };
-        if !body.errors.is_empty() { return unsupported(format!("no typed body for {}", prog.def_path(def))); }
+        if let Some(e) = body.errors.first() { return unsupported(format!("no typed body for {}: {e}", prog.def_path(def))); }
         let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::borrowck(tcx, prog, body.def) };
         let eval = crate::tcx::EvalCx::new(prog, tcx, env, &state);
         let root = match BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, &body) { Ok(r) => r, Err(e) => return unsupported(format!("build root: {e}")) };
@@ -421,6 +491,8 @@ impl<'a> Interp<'a> {
             _ => match crate::borrowck::body::CheckedBody::item(prog, def) { Some(o) => o, None => return unsupported("not a body owner") },
         };
         let mut mir = match build_mir(&root, owner) { Ok(m) => m, Err(e) => return unsupported(format!("build: {:?}", e.reason)) };
+        // (the body's own arguments are normalized: `f::<{ 1 + 2 }>` is there as 3)
+        if !body.args.is_empty() { mir::visit::MutVisitor::visit_body(&mut ConstArgs { prog, tcx, args: &body.args }, &mut mir); }
         let provider = crate::mir::build::driver::BuildProvider { prog, tcx, memo: Default::default() };
         if let Err(e) = crate::mir::transform::mir_promoted(prog, tcx, env, &provider, &mut mir) { return unsupported(format!("promote: {}", e.0)); }
         // rustc's mir_for_ctfe: the analysis-to-runtime passes that shape the CFG, then CtfeLimit's
@@ -545,6 +617,7 @@ impl<'a> Interp<'a> {
         if self.prog.def(def).kind != DefKind::Static { return unsupported("extern static"); }
         if crate::mir::transform::promote_consts::is_thread_local_static(self.prog, def) { return unsupported("thread-local static"); }
         let Some(ty) = self.tcx.const_ty(self.prog, def) else { return unsupported("static type") };
+        let ty = self.normal(ty)?;
         let (size, align) = self.size_align(ty)?;
         let (m, freeze) = self.static_mutability(def);
         let mut a = Alloc::new(size, align, Kind::Static(def));
@@ -620,11 +693,23 @@ impl<'a> Interp<'a> {
 
     // ---- layouts
 
+    /// rustc_ty_utils/src/layout.rs layout_of asks for the normalized type. A declared type still
+    /// holds its aliases, an array's length among them (`[T; NAMES.len()]`), and the layout of an
+    /// array of unknown length is that of an empty one.
+    fn normal(&self, ty: TyId) -> R<TyId> {
+        if !self.tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) { return Ok(ty); }
+        self.tcx.try_normalize_erasing_regions(self.prog, crate::tcx::TypingEnv::fully_monomorphized(self.prog), ty).or_else(|_| unsupported("type normalization"))
+    }
+
     fn layout(&self, ty: TyId) -> R<&'static crate::layout::Layout> {
+        let ty = self.normal(ty)?;
         let tys = &self.tcx.tys;
         if tys.flags(ty).intersects(crate::types::TypeFlags::HAS_TY_PARAM) || tys.has_infer(ty) || tys.has_error(ty) { return unsupported(format!("generic layout of {} in {}", crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), self.frames.last().map_or(String::new(), |f| self.prog.def_path(f.body.source.owner)))); }
         if matches!(tys.kind(ty), TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..)) { return unsupported("unsized layout"); }
-        Ok(self.lay.of(&crate::layout::LayoutCx::new(self.prog), self.tcx, ty))
+        let cx = crate::layout::LayoutCx::new(self.prog);
+        let l = self.lay.of(&cx, self.tcx, ty);
+        if !cx.missing.borrow().is_empty() { return unsupported("coroutine layout"); }
+        Ok(l)
     }
     fn size_align(&self, ty: TyId) -> R<(u64, u64)> {
         let l = self.layout(ty)?;
@@ -816,12 +901,10 @@ impl<'a> Interp<'a> {
         Ok(MPlace { ptr: Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, meta: None, ty: f.body.local_decls.ty(l), variant: None, packed: None })
     }
 
-    fn eval_place(&mut self, place: &Place) -> R<MPlace> {
+    /// `arena`, here and below, is the current frame's body's.
+    fn eval_place(&mut self, arena: &MirArena, place: &Place) -> R<MPlace> {
         let mut p = self.local_place(place.local)?;
-        if place.proj.is_empty() { return Ok(p); }
-        // The place is the current frame's; its projection lives in that body's table.
-        let body = Rc::clone(&self.frames.last().unwrap().body);
-        for elem in body.projs.elems(place.proj) {
+        for elem in arena.projs.elems(place.proj) {
             p = match elem {
                 PlaceElem::Deref => {
                     let pointee = match self.tcx.tys.kind(p.ty) {
@@ -848,9 +931,10 @@ impl<'a> Interp<'a> {
                     let i = self.int_of(&iv)? as u64;
                     self.index(p, i)?
                 }
-                PlaceElem::ConstantIndex { offset, min_length: _, from_end } => {
+                PlaceElem::ConstantIndex { offset, min_length, from_end } => {
                     let len = self.len_of(p)?;
-                    let i = if *from_end { len - offset } else { *offset };
+                    let offset = offset.get(*min_length);
+                    let i = if *from_end { len - offset } else { offset };
                     self.index(p, i)?
                 }
                 PlaceElem::OpaqueCast(t) | PlaceElem::Subtype(t) => MPlace { ty: *t, ..p },
@@ -861,7 +945,7 @@ impl<'a> Interp<'a> {
     }
 
     fn len_of(&self, p: MPlace) -> R<u64> {
-        match self.tcx.tys.kind(p.ty) {
+        match self.tcx.tys.kind(self.normal(p.ty)?) {
             TyKind::Array(_, n) => n.try_to_target_usize(&self.tcx.tys).map_or_else(|| unsupported("array length"), Ok),
             TyKind::Slice(_) | TyKind::Str => p.meta.map_or_else(|| unsupported("slice length"), Ok),
             _ => unsupported("length of a non-array"),
@@ -880,10 +964,10 @@ impl<'a> Interp<'a> {
 
     // ---- operands and constants
 
-    fn eval_operand(&mut self, op: &Operand) -> R<(Val, TyId)> {
+    fn eval_operand(&mut self, arena: &MirArena, op: &Operand) -> R<(Val, TyId)> {
         match op {
             Operand::Copy(pl) | Operand::Move(pl) => {
-                let p = self.eval_place(pl)?;
+                let p = self.eval_place(arena, pl)?;
                 let v = self.read_place(p)?;
                 // a typed copy of a scalar (rustc read_immediate of BackendRepr::Scalar/ScalarPair) must be
                 // initialised; aggregates are copied as memory
@@ -897,7 +981,7 @@ impl<'a> Interp<'a> {
                 self.check_int_read(&v, p.ty, false)?;
                 Ok((v, p.ty))
             }
-            Operand::Constant(c) => { let t = c.const_.ty(&self.tcx.tys); Ok((self.eval_const_operand(&c.const_)?, t)) }
+            Operand::Constant(c) => { let c = &arena[*c]; let t = c.const_.ty(&self.tcx.tys); Ok((self.eval_const_operand(&c.const_)?, t)) }
             Operand::RuntimeChecks(_) => Ok((val_bytes(0, 1), self.tcx.tys.bool_)),
         }
     }
@@ -923,7 +1007,7 @@ impl<'a> Interp<'a> {
                 if !m.provenance_fragments.is_empty() { return unsupported("imported pointer fragments"); }
                 ai
             }
-            Some(mir::GlobalAlloc::Function { def, .. }) => { let mut a = Alloc::new(0, 1, Kind::Function(*def)); a.mutable = false; self.alloc(a) }
+            Some(mir::GlobalAlloc::Function { def, args }) => { let mut a = Alloc::new(0, 1, Kind::Function(self.tcx.tys.intern(TyKind::FnDef(*def, self.tcx.tys.mk_list(args), crate::types::RegionArgsId::EMPTY)))); a.mutable = false; self.alloc(a) }
             Some(mir::GlobalAlloc::Static(d)) => self.static_alloc(*d)?,
             None => return unsupported("unknown allocation"),
         };
@@ -933,7 +1017,7 @@ impl<'a> Interp<'a> {
 
     fn scalar_val(&mut self, s: &mir::Scalar, ty: TyId) -> R<Val> {
         match *s {
-            mir::Scalar::Int { bits, size } => Ok(val_bytes(bits, size as u64)),
+            mir::Scalar::Int(int) => Ok(val_bytes(int.bits(), int.size as u64)),
             mir::Scalar::Ptr { provenance, offset } => {
                 let a = self.import(provenance.alloc)?;
                 let _ = ty;
@@ -956,11 +1040,15 @@ impl<'a> Interp<'a> {
             },
             Const::Ty(ty, ct) => {
                 let (size, _) = self.size_align(*ty)?;
-                let Some(leaf) = ct.try_to_value(&self.tcx.tys).and_then(|v| v.valtree.try_to_leaf()) else { return unsupported("type-level constant") };
+                let Some(leaf) = ct.try_to_value(&self.tcx.tys).and_then(|v| v.valtree.try_to_leaf(&self.tcx.tys)) else { return unsupported("type-level constant") };
                 Ok(val_bytes(leaf.to_bits(size as u8), size))
             }
             Const::Unevaluated { def, args, promoted, ty } => {
-                let targs: Vec<TyId> = args.iter().filter_map(|a| match a { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect();
+                let targs: Vec<TyId> = self.tcx.tys.list(*args).iter().filter_map(|a| match *a {
+                    crate::consts::GenericArg::Type(t) => Some(t),
+                    crate::consts::GenericArg::Const(c) => Some(self.tcx.tys.intern(TyKind::Const(c))),
+                    crate::consts::GenericArg::Lifetime(_) => None,
+                }).collect();
                 let a = match promoted {
                     Some(pi) => {
                         let body = self.frames.last().unwrap().body.clone();

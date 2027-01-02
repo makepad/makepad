@@ -150,30 +150,30 @@ pub(super) fn write_light_block(
     split: usize,
 ) {
     let pos_ids = [
-        live_id!(dl_pos0),
-        live_id!(dl_pos1),
-        live_id!(dl_pos2),
-        live_id!(dl_pos3),
-        live_id!(dl_pos4),
-        live_id!(dl_pos5),
-        live_id!(dl_pos6),
-        live_id!(dl_pos7),
+        id!(dl_pos0),
+        id!(dl_pos1),
+        id!(dl_pos2),
+        id!(dl_pos3),
+        id!(dl_pos4),
+        id!(dl_pos5),
+        id!(dl_pos6),
+        id!(dl_pos7),
     ];
     let col_ids = [
-        live_id!(dl_col0),
-        live_id!(dl_col1),
-        live_id!(dl_col2),
-        live_id!(dl_col3),
-        live_id!(dl_col4),
-        live_id!(dl_col5),
-        live_id!(dl_col6),
-        live_id!(dl_col7),
+        id!(dl_col0),
+        id!(dl_col1),
+        id!(dl_col2),
+        id!(dl_col3),
+        id!(dl_col4),
+        id!(dl_col5),
+        id!(dl_col6),
+        id!(dl_col7),
     ];
     for slot in 0..MAX_DYNAMIC_LIGHTS {
         dv.set_uniform(cx, pos_ids[slot], &packed[slot * 8..slot * 8 + 4]);
         dv.set_uniform(cx, col_ids[slot], &packed[slot * 8 + 4..slot * 8 + 8]);
     }
-    dv.set_uniform(cx, live_id!(dl_split), &[split as f32]);
+    dv.set_uniform(cx, id!(dl_split), &[split as f32]);
 }
 
 pub(super) fn write_light_uniforms(
@@ -184,24 +184,24 @@ pub(super) fn write_light_uniforms(
     split: usize,
 ) {
     let pos_ids = [
-        live_id!(dl_pos0),
-        live_id!(dl_pos1),
-        live_id!(dl_pos2),
-        live_id!(dl_pos3),
-        live_id!(dl_pos4),
-        live_id!(dl_pos5),
-        live_id!(dl_pos6),
-        live_id!(dl_pos7),
+        id!(dl_pos0),
+        id!(dl_pos1),
+        id!(dl_pos2),
+        id!(dl_pos3),
+        id!(dl_pos4),
+        id!(dl_pos5),
+        id!(dl_pos6),
+        id!(dl_pos7),
     ];
     let col_ids = [
-        live_id!(dl_col0),
-        live_id!(dl_col1),
-        live_id!(dl_col2),
-        live_id!(dl_col3),
-        live_id!(dl_col4),
-        live_id!(dl_col5),
-        live_id!(dl_col6),
-        live_id!(dl_col7),
+        id!(dl_col0),
+        id!(dl_col1),
+        id!(dl_col2),
+        id!(dl_col3),
+        id!(dl_col4),
+        id!(dl_col5),
+        id!(dl_col6),
+        id!(dl_col7),
     ];
     for slot in 0..MAX_DYNAMIC_LIGHTS {
         let (p, c) = match sel.get(slot).map(|i| &lights[*i]) {
@@ -214,7 +214,7 @@ pub(super) fn write_light_uniforms(
         dv.set_uniform(cx, pos_ids[slot], &p);
         dv.set_uniform(cx, col_ids[slot], &c);
     }
-    dv.set_uniform(cx, live_id!(dl_split), &[split as f32]);
+    dv.set_uniform(cx, id!(dl_split), &[split as f32]);
 }
 
 /// World-unit slack on every cull test. The bounds themselves are measured
@@ -516,7 +516,7 @@ impl ResidentRows {
         }
         // Immediate draws may never append to an immutable slot.
         let group = vars.append_group_id;
-        vars.append_group_id = live_id!(retained_scene_rows).0;
+        vars.append_group_id = id!(retained_scene_rows).0;
         let area = cx.add_retained_instances(vars, &self.rows);
         vars.append_group_id = group;
         if let Area::Instance(ia) = area {
@@ -760,12 +760,12 @@ pub(crate) fn apply_sun(cx: &Cx, draws: &mut SceneDraws, sun: &SunLight, fog_col
     if let Some(draw) = draws.cube.as_deref_mut() {
         draw.cube.light_dir = sun.dir;
         sun.write_uniforms(cx, &mut draw.cube.draw_vars);
-        draw.cube.draw_vars.set_uniform(cx, live_id!(fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
+        draw.cube.draw_vars.set_uniform(cx, id!(fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
     }
     if let Some(draw) = draws.alpha.as_deref_mut() {
         draw.cube.cube.light_dir = sun.dir;
         sun.write_uniforms(cx, &mut draw.cube.cube.draw_vars);
-        draw.cube.cube.draw_vars.set_uniform(cx, live_id!(fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
+        draw.cube.cube.draw_vars.set_uniform(cx, id!(fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
     }
     // Terrain and skinned draw one instance each, so there is nothing to
     // save by moving their sun off the instance stream.

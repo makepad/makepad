@@ -9,9 +9,11 @@
 //! Cost: one pass over the block's tokens per nesting level; a nested
 //! selector is copied once with the parent's prelude spliced in.
 
+use std::borrow::Cow;
+
 use crate::mixin::{Context, Frame};
 use crate::parser::{
-    definition_rule, group_rule, items, layer_statement, parse_declaration, parse_scope_prelude,
+    declaration_bound, definition_rule, group_rule, items, layer_statement, parse_declaration, parse_scope_prelude,
     scope_bounds, scope_prelude_in, trim_ws, CssRule, Declaration, List, Source, StyleRule,
 };
 use crate::selector::{parse_selector_list, SelectorList};
@@ -64,7 +66,7 @@ pub(crate) fn parse_scoped_block<'a>(block: &'a [Token], depth: usize, out: &mut
     src: Option<Source>, frame: &mut Frame<'a>) {
     let root = desugar_scope_selector(&[Token::Delim('&')], false);
     if let Ok(scope) = parse_selector_list(&root) {
-        contents(None, &scope, block, depth, out, src, frame);
+        contents(None, Cow::Owned(scope), block, depth, out, src, frame);
     }
 }
 
@@ -73,7 +75,7 @@ pub(crate) fn parse_scoped_block<'a>(block: &'a [Token], depth: usize, out: &mut
 pub(crate) fn parse_style_rule(prelude: &[Token], block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>, mixins: Context) -> bool {
     let Ok(selectors) = parse_selector_list(prelude) else { return false };
     if !looks_like_custom_property(prelude) {
-        style_block(trim_ws(prelude), &selectors, block, 0, out, src, &mut Frame::new(mixins));
+        style_block(trim_ws(prelude), Cow::Owned(selectors), block, 0, out, src, &mut Frame::new(mixins));
     }
     true
 }
@@ -194,7 +196,7 @@ fn flush(selectors: &SelectorList, decls: &mut Vec<Declaration>, out: &mut Vec<C
 
 /// Parses the contents of a style block whose selector is `parent` (as
 /// tokens) / `selectors` (parsed), pushing the rules it yields in order.
-fn style_block<'a>(parent: &[Token], selectors: &SelectorList, block: &'a [Token], depth: usize,
+fn style_block<'a>(parent: &[Token], selectors: Cow<'_, SelectorList>, block: &'a [Token], depth: usize,
     out: &mut Vec<CssRule>, src: Option<Source>, frame: &mut Frame<'a>) {
     let saved = frame.private(block);
     contents(Some(parent), selectors, block, depth, out, src, frame);
@@ -203,7 +205,7 @@ fn style_block<'a>(parent: &[Token], selectors: &SelectorList, block: &'a [Token
 
 /// A style rule has parent selector tokens. A scope body has no parent and can
 /// contain global definitions. Groups inherit this context until a new scope.
-fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [Token], depth: usize,
+fn contents<'a>(parent: Option<&[Token]>, selectors: Cow<'_, SelectorList>, block: &'a [Token], depth: usize,
     out: &mut Vec<CssRule>, src: Option<Source>, frame: &mut Frame<'a>) {
     let mut decls = if parent.is_some() {
         out.extend(frame.parameter_types.drain(..).map(CssRule::Property));
@@ -211,24 +213,25 @@ fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [
     } else {
         Vec::new()
     };
+    decls.reserve_exact(declaration_bound(block));
     for item in items(block, List::Nested) {
         match item.head {
             [Token::AtKeyword(name), prelude @ ..] => {
-                let name = name.to_ascii_lowercase();
+                let name = crate::values::lowercase(name);
                 let body = item.body;
-                if let Some(parent) = parent.filter(|_| matches!(name.as_str(), "apply" | "contents")) {
+                if let Some(parent) = parent.filter(|_| matches!(&*name, "apply" | "contents")) {
                     if depth + 1 >= MAX_NEST_DEPTH { continue }
-                    flush(selectors, &mut decls, out);
+                    flush(&selectors, &mut decls, out);
                     if name == "apply" {
                         if let Some((inner, mut call)) = frame.enter(prelude, body) {
-                            style_block(parent, selectors, inner, depth + 1, out, src, &mut call);
+                            style_block(parent, Cow::Borrowed(&selectors), inner, depth + 1, out, src, &mut call);
                             frame.leave(&call);
                         } else if frame.unresolved(prelude) {
                             out.push(frame.defer(parent, item.full));
                         }
                     } else if trim_ws(prelude).is_empty() {
                         frame.contents(body, |inner, caller| {
-                            style_block(parent, selectors, inner, depth + 1, out, src, caller);
+                            style_block(parent, Cow::Borrowed(&selectors), inner, depth + 1, out, src, caller);
                         });
                     }
                     continue;
@@ -236,7 +239,7 @@ fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [
                 let Some(inner) = body else {
                     if parent.is_none() && name == "layer" {
                         if let Some(rule) = layer_statement(prelude) {
-                            flush(selectors, &mut decls, out);
+                            flush(&selectors, &mut decls, out);
                             out.push(rule);
                         }
                     }
@@ -249,7 +252,7 @@ fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [
                     }
                     if depth + 1 >= MAX_NEST_DEPTH { continue; }
                 } else if let Some(rule) = definition_rule(&name, prelude, inner, src) {
-                    flush(selectors, &mut decls, out);
+                    flush(&selectors, &mut decls, out);
                     out.push(rule);
                     continue;
                 }
@@ -258,19 +261,19 @@ fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [
                     None => parse_scope_prelude(prelude),
                 };
                 let Some(mut rule) = group_rule(&name, prelude, src, scope) else { continue };
-                flush(selectors, &mut decls, out);
+                flush(&selectors, &mut decls, out);
                 let Some(rules) = rule.children_mut() else { continue };
                 if parent.is_none() {
                     // Scoped groups don't expand selectors but create recursive
                     // parser, cascade and drop frames. Count those separately.
                     if frame.scope_groups >= 128 { continue; }
                     frame.scope_groups += 1;
-                    contents(None, selectors, inner, depth, rules, src, frame);
+                    contents(None, Cow::Borrowed(&selectors), inner, depth, rules, src, frame);
                     frame.scope_groups -= 1;
                 } else if name == "scope" {
                     parse_scoped_block(inner, depth + 1, rules, src, frame);
                 } else {
-                    contents(parent, selectors, inner, depth + 1, rules, src, frame);
+                    contents(parent, Cow::Borrowed(&selectors), inner, depth + 1, rules, src, frame);
                 }
                 out.push(rule);
             }
@@ -299,13 +302,16 @@ fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [
                     (desugar_scope_selector(prelude, false), depth)
                 };
                 if let Ok(nested) = parse_selector_list(&tokens) {
-                    flush(selectors, &mut decls, out);
-                    style_block(trim_ws(&tokens), &nested, inner, child_depth, out, src, frame);
+                    flush(&selectors, &mut decls, out);
+                    style_block(trim_ws(&tokens), Cow::Owned(nested), inner, child_depth, out, src, frame);
                 }
             }
         }
     }
-    flush(selectors, &mut decls, out);
+    // The last rule takes the selectors that the rules before it copied.
+    if !decls.is_empty() {
+        out.push(CssRule::Style(StyleRule { selectors: selectors.into_owned(), declarations: decls, custom_urls: None }));
+    }
 }
 
 #[cfg(test)]

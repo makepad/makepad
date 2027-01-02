@@ -10,17 +10,12 @@ use std::collections::BTreeSet;
 // (Fx: the maps are looked up under the queue's lock at every pick and push; their keys are serials and slots)
 use crate::fxhash::HashMap;
 
-pub(super) type TierEntry = (u32, u8, u64, u64);
-/// `Base`: a baseline slot's O2 build (it ran baseline code, or the startup sampled it); `TwinBase`:
-/// the base of a twin, asked for by the twin's install or its callers' relowering (nothing calls
-/// the base until its build links).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum O2Kind { Normal, Base, TwinBase, Borrow, Verified }
-
+/// (slot, why: Q_*, queued at wall_ns)
+pub(super) type TierEntry = (u32, u8, u64);
 pub(super) enum Job {
-    Ahead(Arc<FrontShared>, AheadWork),
-    O2(usize, u32, O2Kind),
     O3(TierEntry),
+    /// a function this run's samples found hot, built in full (hot_promote.rs). O3's tier.
+    Promote(Arc<super::hot_promote::Ask>),
     Spec(usize, u32),
     /// the real-time reach's build of a slot it reached (jit.rs reach_build): installed at once,
     /// its references walked at the install. Spec's tier. True: a ticket waits for the reach (a
@@ -35,24 +30,24 @@ pub(super) enum Job {
 impl Job {
     fn slot(&self) -> Option<(usize, u32)> {
         match self {
-            Self::Ahead(f, AheadWork::Slot(id) | AheadWork::Leaf(id) | AheadWork::StartupSpec(id)) => Some((f.unit.load(Ordering::Acquire) as usize, *id)),
-            Self::Ahead(_, AheadWork::Body(..) | AheadWork::Look(..)) | Self::Tick | Self::Check(..) => None,
-            Self::O2(u, id, _) | Self::Spec(u, id) | Self::Reach(u, id, _) => Some((*u, *id)),
+            Self::Tick | Self::Check(..) => None,
+            Self::Spec(u, id) | Self::Reach(u, id, _) => Some((*u, *id)),
             Self::O3(e) => Some((TIER_UNIT.load(Ordering::Acquire) as usize, e.0)),
+            Self::Promote(ask) => Some((ask.unit, ask.id)),
         }
     }
     fn label(&self) -> &'static str {
-        match self { Self::Ahead(..) => "JIT ahead", Self::O2(..) => "JIT O2", Self::O3(..) => "JIT O3", Self::Spec(..) => "JIT spec", Self::Reach(..) => "JIT reach", Self::Tick => "JIT tick", Self::Check(..) => "JIT check" }
+        match self { Self::O3(..) => "JIT O3", Self::Promote(..) => "JIT hot O3", Self::Spec(..) => "JIT spec", Self::Reach(..) => "JIT reach", Self::Tick => "JIT tick", Self::Check(..) => "JIT check" }
     }
     fn tier(&self) -> usize {
-        match self { Self::Ahead(..) => 0, Self::O2(..) => 1, Self::O3(..) => 2, Self::Spec(..) | Self::Reach(..) => 3, Self::Tick => 4, Self::Check(..) => 5 }
+        match self { Self::O3(..) | Self::Promote(..) => O3, Self::Spec(..) | Self::Reach(..) => SPEC, Self::Tick => TICK, Self::Check(..) => CHECK }
     }
 }
 /// `slot`: the job's slot when it was queued (a wait for that slot promotes it). `since` (wall ns):
-/// when it took its class, its queue time or its latest raise (`since_of`): its wait is reported at
+/// when it took its class, its queue time or its latest raise: its wait is reported at
 /// its class from then, so a build that sat in the background and was then waited for reports the
 /// waiter's wait, not its whole queue time, at the waiter's class.
-struct Entry { serial: u64, job: Job, at: u64, since: u64, urgent: bool, class: u8, promoted: bool, key: i64, slot: Option<(usize, u32)>,
+struct Entry { serial: u64, job: Job, at: u64, since: u64, class: u8, promoted: bool, key: i64, slot: Option<(usize, u32)>,
     /// a retier waiting for the asks that follow it (`merge_retier`): not started before this
     /// (wall ns; 0: not held)
     hold: u64 }
@@ -74,9 +69,6 @@ fn retier_holds_with(first_present: bool, ui_episode: bool) -> (u64, u64) {
 fn retier_holds() -> (u64, u64) {
     retier_holds_with(super::FIRST_PRESENT.load(Ordering::Acquire), crate::postframe::ui_in_episode())
 }
-/// One heat doubling in the queue's keys (`epoch_key`): what a callee-first O3 entry ranks up
-/// (CALLEE_LEAF).
-const LEAF_KEY: i64 = 1024;
 /// A slot's queued entries (their serials): one almost always, held without an allocation.
 #[derive(Default)]
 struct Serials { first: Option<u64>, more: Vec<u64> }
@@ -144,16 +136,12 @@ struct Policy {
     /// running builds below Interactive (the burst gate's count: a check beside the program is none)
     builds: usize,
     noninteractive: usize,
-    /// all running Background jobs, including ahead work and the tick
+    /// all running Background jobs, including the tick
     background: usize,
-    /// running Background O2, speculative, reach and check jobs
+    /// running Background speculative, reach and check jobs
     breadth: usize,
     /// the running jobs per tier (the startup's tier widths)
     tiers: [usize; TIERS],
-    /// through the startup the checks ahead of the main thread run on a few workers, as many as its
-    /// helper threads were (STARTUP_AHEAD), and all of them do: a slot the main thread waits for is
-    /// admitted beyond
-    ahead_full: bool,
     limit: usize,
     background_limit: usize,
     /// the granted cores left for the JIT's jobs after outside work (usize::MAX: not a granted run)
@@ -172,7 +160,7 @@ struct Policy {
     /// O3 builds for 9.5 CPU-s before its first frame where the O3 workers ran 1.2, and drew 2 s later)
     demand: bool,
 }
-struct Running { serial: u64, promoted: bool, slot: Option<(usize, u32)>, tier: usize, base_class: u8, class: Arc<JobClass> }
+struct Running { serial: u64, slot: Option<(usize, u32)>, tier: usize, base_class: u8, class: Arc<JobClass> }
 pub(super) struct Queue {
     entries: Vec<Entry>,
     running: Vec<Running>,
@@ -189,17 +177,10 @@ pub(super) struct Queue {
     /// the queue (the main thread's waits hold the queue lock for those)
     by_slot: HashMap<(usize, u32), Serials>,
     refresh_cursor: usize,
-    ahead_class: u8,
-    /// when `ahead_class` last rose (wall ns): the unpromoted checks ahead took it then
-    ahead_since: u64,
-    ahead_len: usize,
     tick_at: Instant,
     tick_queued: bool,
     timer: Option<std::thread::ThreadId>,
-    /// AHEAD_INBOX's other buffer (its entries move in without a new allocation per move)
-    inbox: Vec<(Arc<FrontShared>, AheadWork, u64)>,
-    /// the run quits (`quit`): no check or lowering ahead, O2 or speculative build nobody waits for
-    /// is queued
+    /// the run quits (`quit`): no speculative build nobody waits for is queued
     quitting: bool,
     /// the open interval of the hold ledger (`note_hold`)
     hold: Option<Hold>,
@@ -215,46 +196,25 @@ impl Queue {
         // (made once, by `queue()`: the run's grant is its environment's)
         let granted = std::env::var_os("MAKEPAD_CPU_GRANT").is_some_and(|v| v == "1");
         let grant = granted.then(|| Grant::new(wall_ns(), crate::first_frame::process_cpu_ns()));
-        Self { entries: Vec::new(), running: Vec::new(), serial: 0, waiters: HashMap::default(), plan: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())), indices: HashMap::default(), by_slot: HashMap::default(), refresh_cursor: 0, ahead_class: budget::BACKGROUND, ahead_since: 0, ahead_len: 0,
-            tick_at: Instant::now(), tick_queued: false, timer: None, inbox: Vec::new(), quitting: false, hold: None, held: Vec::new(), grant }
+        Self { entries: Vec::new(), running: Vec::new(), serial: 0, waiters: HashMap::default(), plan: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())), indices: HashMap::default(), by_slot: HashMap::default(), refresh_cursor: 0,
+            tick_at: Instant::now(), tick_queued: false, timer: None, quitting: false, hold: None, held: Vec::new(), grant }
     }
     /// Queues `job` and identifies a drain for it if it can start now.
     pub(super) fn push(&mut self, job: Job, at: u64) -> Option<Kind> {
-        self.sync_ahead();
         let i = self.enqueue(job, at, &HeatNow::take())?;
         let entry = &self.entries[i];
         let policy = self.policy();
-        self.blocked(entry, &policy).is_none().then(|| DrainsNow::get().for_job(entry.job.tier(), self.class_of(entry)))
+        self.blocked(entry, &policy).is_none().then(|| DrainsNow::get().for_job(entry.job.tier(), entry.class))
     }
-    /// Insert or merge work. Inbox batches share a heat sample and make a
-    /// single admission decision when the drain selects its next job.
+    /// Insert or merge work.
     fn enqueue(&mut self, job: Job, at: u64, now: &HeatNow) -> Option<usize> {
-        // A producer can finish discovering work after the settle rebuild retired its front.
-        if matches!(&job, Job::Ahead(front, _) if !front.alive.load(Ordering::Acquire)) { return None; }
         if !matches!(job, Job::Tick) && W0_IDLING.load(Ordering::Relaxed) { self.tick_at = Instant::now(); }
         let slot = job.slot();
         let wanted = slot.and_then(|slot| self.wanted(slot));
         // the run quits: a compile nobody waits for is speculative (`quit`)
         if wanted.is_none() && self.quitting && quit_drops(&job) { return None; }
-        // A startup backend already checks and lowers its slot. Upgrade the
-        // queued front in place, keeping a waiter's promotion and its serial.
-        if let (Job::Ahead(front, AheadWork::StartupSpec(_)), Some(slot)) = (&job, slot) {
-            let queued = self.by_slot.get(&slot).and_then(|serials| serials.iter()
-                .map(|s| self.indices[&s]).find(|&i| matches!(&self.entries[i].job,
-                    Job::Ahead(f, AheadWork::Slot(_) | AheadWork::Leaf(_)) if Arc::ptr_eq(front, f))));
-            if let Some(i) = queued {
-                let e = &mut self.entries[i];
-                let bucket = &mut self.plan[0][e.class as usize];
-                bucket.remove(&order(e.key, e.serial));
-                e.job = job;
-                e.at = at;
-                e.key = key(e, now);
-                bucket.insert(order(e.key, e.serial));
-                return None;
-            }
-        }
         let mut hold = 0;
-        if let Job::O3((_, super::Q_RETIER, _, _)) = &job {
+        if let Job::O3((_, super::Q_RETIER, _)) = &job {
             let Job::O3(t) = &job else { unreachable!() };
             let waits = !super::retier_for_correctness(t.0);
             if let Some(slot) = slot {
@@ -266,20 +226,16 @@ impl Queue {
             if waits { hold = at.saturating_add(retier_holds().0); }
         }
         let promoted = wanted.is_some();
-        let class = if job.tier() == 0 { budget::BACKGROUND } else { job_class(&job, now) };
-        let class = wanted.map_or(class, |w| w.min(self.bucket_class(job.tier(), class)));
+        let class = job_class(&job, now);
+        let class = wanted.map_or(class, |w| w.min(class));
         self.serial += 1;
-        let urgent = at == O2_FRONT_AT && matches!(job, Job::O2(..));
-        let at = if urgent { wall_ns() } else { at };
-        let mut entry = Entry { serial: self.serial, job, at, since: at, urgent, class, promoted, key: 0, slot, hold };
+        let mut entry = Entry { serial: self.serial, job, at, since: at, class, promoted, key: 0, slot, hold };
         if hold != 0 { self.held.push(self.serial); }
         entry.key = key(&entry, now);
         self.plan[entry.job.tier()][class as usize].insert(order(entry.key, entry.serial));
         self.indices.insert(entry.serial, self.entries.len());
         if let Some(slot) = slot { self.by_slot.entry(slot).or_default().push(entry.serial); }
-        if entry.job.tier() == 0 && !entry.promoted { self.ahead_len += 1; }
         COUNTS[entry.job.tier()].fetch_add(1, Ordering::Relaxed);
-        if o2_non_verified(&entry.job) { O2_NON_VERIFIED.fetch_add(1, Ordering::SeqCst); }
         if matches!(entry.job, Job::Reach(..)) { REACH_QUEUED.fetch_add(1, Ordering::SeqCst); }
         self.entries.push(entry);
         Some(self.entries.len() - 1)
@@ -301,46 +257,21 @@ impl Queue {
         }
         true
     }
+    fn queues_o3(&self, slot: (usize, u32)) -> bool {
+        self.by_slot.get(&slot).is_some_and(|ss| ss.iter().any(|s| matches!(self.entries[self.indices[&s]].job, Job::O3(_))))
+    }
     /// The held entries not due yet at `now`, and the wait until the first of them is.
     fn waiting_holds(&self, now: u64) -> (usize, Option<u64>) {
         let due = self.held.iter().map(|s| self.entries[self.indices[s]].hold).filter(|&h| h > now);
         due.fold((0, None), |(n, first), h| (n + 1, Some(first.map_or(h - now, |f: u64| f.min(h - now)))))
     }
-    /// Takes out `slot`'s queued O2 builds of running code that nobody waits for. True: one went.
-    fn cancel_o2(&mut self, slot: (usize, u32)) -> bool {
-        let Some(serials) = self.by_slot.get(&slot) else { return false };
-        let gone: Vec<u64> = serials.iter().filter(|s| { let e = &self.entries[self.indices[s]]; !e.promoted && matches!(e.job, Job::O2(_, _, O2Kind::Normal | O2Kind::Base)) }).collect();
-        for serial in &gone {
-            self.remove(self.indices[serial]);
-        }
-        !gone.is_empty()
-    }
     /// The class the waiters of `slot` ask for.
     fn wanted(&self, slot: (usize, u32)) -> Option<u8> {
         self.waiters.get(&slot)?.iter().position(|&n| n != 0).map(|class| class as u8)
     }
-    fn sync_ahead(&mut self) {
-        self.set_ahead_class(if startup_phase() || ui_burst() { budget::INTERACTIVE } else { budget::BACKGROUND });
-    }
-    fn set_ahead_class(&mut self, class: u8) {
-        if class != self.ahead_class {
-            if class < self.ahead_class { self.ahead_since = wall_ns(); }
-            self.ahead_class = class;
-        }
-    }
-    fn bucket_class(&self, tier: usize, stored: u8) -> u8 {
-        if tier == 0 && stored == budget::BACKGROUND { self.ahead_class } else { stored }
-    }
-    fn class_of(&self, e: &Entry) -> u8 { self.bucket_class(e.job.tier(), e.class) }
-    /// When `e` took the class it is reported at (`class_of`): an unpromoted check ahead took the
-    /// ahead class with the others, at its raise.
-    fn since_of(&self, e: &Entry) -> u64 {
-        if e.job.tier() == 0 && !e.promoted && self.ahead_class != budget::BACKGROUND { e.since.max(self.ahead_since) } else { e.since }
-    }
-    // One heat sample per selection, O(log n). Age is a common epoch offset: it never
-    // requires touching existing entries. New hotter work still gets sampled as we rotate.
+    // One entry's class and key sampled again per selection, O(log n). Age is a common epoch
+    // offset: it never requires touching existing entries.
     fn refresh(&mut self, now: &HeatNow) {
-        self.sync_ahead();
         if self.entries.is_empty() { return; }
         self.refresh_cursor %= self.entries.len();
         let i = self.refresh_cursor;
@@ -350,7 +281,6 @@ impl Queue {
     /// Entry `i`'s class and key sampled again, its place in the plan with them. True: either moved.
     fn rekey(&mut self, i: usize, now: &HeatNow) -> bool {
         let entry = &mut self.entries[i];
-        if entry.job.tier() == 0 { return false; }
         let class = if entry.promoted { entry.class } else { job_class(&entry.job, now) };
         let key = key(entry, now);
         if class == entry.class && key == entry.key { return false; }
@@ -363,23 +293,12 @@ impl Queue {
         self.plan[entry.job.tier()][entry.class as usize].insert(order(entry.key, entry.serial));
         true
     }
-    /// The entry to start now. An O3 entry's heat is live (its slot's record is charged until the
-    /// build), so the one chosen has its key read again: moved since its last sample (code that
-    /// stopped running, or got hotter), it goes to its place and the pick runs again. Each entry
-    /// moves at most once per pick (its key is then current).
+    /// The entry to start now, after one queued entry's class and key are sampled again.
     fn head(&mut self, now: &HeatNow, takes: Takes) -> Option<usize> {
         self.refresh(now);
-        // (a key read twice at one `now` is the same unless the program charged the record in
-        // between: the walk ends after one pass over the entries whatever happens)
-        for _ in 0..self.entries.len() {
-            let i = self.first_for(takes)?;
-            if !matches!(self.entries[i].job, Job::O3(_)) || !self.rekey(i, now) {
-                return Some(i);
-            }
-        }
         self.first_for(takes)
     }
-    /// The entry to start now, in rank order (head without its heat sample): the first class whose
+    /// The entry to start now, in rank order (head without its sample): the first class whose
     /// buckets hold one that can start, the best of their fronts.
     fn first(&self) -> Option<usize> {
         self.first_for(Takes::ALL)
@@ -388,12 +307,9 @@ impl Queue {
     fn first_for(&self, takes: Takes) -> Option<usize> {
         let policy = self.policy();
         (0..3u8).find_map(|class| {
-            self.plan.iter().enumerate().flat_map(|(tier, plan)| plan.iter().enumerate().map(move |(stored, bucket)| (tier, stored as u8, bucket)))
-                .filter(|&(tier, stored, bucket)| !bucket.is_empty() && takes.takes(tier, class) && self.bucket_class(tier, stored) == class
-                    // (an unpromoted check ahead is stored Background: the promoted ones are Interactive)
-                    && !(tier == 0 && stored != budget::INTERACTIVE && policy.ahead_full)
-                    && self.class_blocked(class, tier, &policy).is_none())
-                .filter_map(|(_, _, bucket)| bucket.iter().find_map(|&(key, serial)| {
+            self.plan.iter().enumerate().map(|(tier, plan)| (tier, &plan[class as usize]))
+                .filter(|&(tier, bucket)| !bucket.is_empty() && takes.takes(tier, class) && self.class_blocked(class, tier, &policy).is_none())
+                .filter_map(|(_, bucket)| bucket.iter().find_map(|&(key, serial)| {
                     let i = self.indices[&serial];
                     self.entry_blocked(&self.entries[i]).is_none().then_some(((key, serial), i))
                 }))
@@ -403,15 +319,13 @@ impl Queue {
     /// A worker to wake for the first runnable entry.
     fn runnable(&self) -> Option<Kind> {
         let e = &self.entries[self.first()?];
-        Some(DrainsNow::get().for_job(e.job.tier(), self.class_of(e)))
+        Some(DrainsNow::get().for_job(e.job.tier(), e.class))
     }
     /// What the admission checks read of the running jobs and the phase, once per decision. The
     /// burst gate holds one build at a time below Interactive while the startup runs or the UI thread
     /// is in a JIT block episode: its hold ends with the episode (a frame, or no wait for
     /// EPISODE_GAP_NS), not after a span of quiet. The tick is housekeeping beside the builds, not
-    /// one of them: it neither counts nor waits (the O2 worker and the first O3 worker's polls ran
-    /// side by side; a tick that waited for the owner held the one slot the startup's O2 builds had,
-    /// and half as many ran).
+    /// one of them: it neither counts nor waits.
     fn policy(&self) -> Policy {
         let mut policy = Policy {
             burst: !past_startup() || crate::postframe::ui_in_episode(),
@@ -420,52 +334,47 @@ impl Queue {
             background: 0,
             breadth: 0,
             tiers: [0; TIERS],
-            ahead_full: false,
             limit: budget::limit() as usize,
             background_limit: budget::background_limit() as usize,
             grant_width: self.grant.as_ref().map_or(usize::MAX, |g| (budget::cores() as usize).saturating_sub(g.outside)),
             awake: 0,
             // (a retier held for the asks that follow it is no O3 work yet)
-            o3_pending: (COUNTS[2].load(Ordering::Relaxed) + RUNNING[2].load(Ordering::Relaxed)).saturating_sub(if self.held.is_empty() { 0 } else { self.waiting_holds(wall_ns()).0 }) > 0,
+            o3_pending: (COUNTS[O3].load(Ordering::Relaxed) + RUNNING[O3].load(Ordering::Relaxed)).saturating_sub(if self.held.is_empty() { 0 } else { self.waiting_holds(wall_ns()).0 }) > 0,
             widths: !FIRST_PRESENT.load(Ordering::Acquire) && !HEADLESS.load(Ordering::Acquire),
             o3_stopped: TIER_STOP.load(Ordering::Acquire),
             o3_startup: startup_holds_tier1(),
             demand: !tier1_workers_ready(),
         };
-        let mut ahead = 0;
         for r in &self.running {
             let class = r.class.class();
-            if r.tier != 4 && class != budget::INTERACTIVE { policy.noninteractive += 1; }
-            if r.tier < 4 && class != budget::INTERACTIVE { policy.builds += 1; }
-            if r.tier != 4 && !r.class.asleep() { policy.awake += 1; }
+            if r.tier != TICK && class != budget::INTERACTIVE { policy.noninteractive += 1; }
+            if r.tier < TICK && class != budget::INTERACTIVE { policy.builds += 1; }
+            if r.tier != TICK && !r.class.asleep() { policy.awake += 1; }
             if class == budget::BACKGROUND {
                 policy.background += 1;
                 if is_breadth(r.tier) { policy.breadth += 1; }
             }
             policy.tiers[r.tier] += 1;
-            if r.tier == 0 && !r.promoted { ahead += 1; }
         }
-        policy.ahead_full = startup_phase() && ahead >= startup_ahead();
         policy
     }
     fn class_blocked(&self, class: u8, tier: usize, policy: &Policy) -> Option<&'static str> {
-        if tier < 4 && !eligible(class, policy.burst, policy.builds) { return Some("UI burst"); }
-        if tier != 4 && policy.awake >= policy.grant_width.max(1) { return Some("grant"); }
+        if tier < TICK && !eligible(class, policy.burst, policy.builds) { return Some("UI burst"); }
+        if tier != TICK && policy.awake >= policy.grant_width.max(1) { return Some("grant"); }
         if class != budget::INTERACTIVE {
             if let Some(why) = drain_blocked(class, tier, policy) { return Some(why); }
             if policy.widths {
-                let width = match tier { 1 => 1, 2 | 3 => 2, _ => usize::MAX };
+                let width = match tier { O3 | SPEC => 2, _ => usize::MAX };
                 if policy.tiers[tier] >= width { return Some("startup tier width"); }
             }
-            if tier == 2 && policy.demand && policy.tiers[2] != 0 { return Some("demand compiles"); }
+            if tier == O3 && policy.demand && policy.tiers[O3] != 0 { return Some("demand compiles"); }
         }
-        if tier == 2 && policy.o3_stopped { return Some("O3 stopped"); }
-        if tier == 2 && policy.o3_startup { return Some("startup"); }
+        if tier == O3 && policy.o3_stopped { return Some("O3 stopped"); }
+        if tier == O3 && policy.o3_startup { return Some("startup"); }
         None
     }
     fn blocked(&self, e: &Entry, policy: &Policy) -> Option<&'static str> {
-        if let Some(why) = self.class_blocked(self.class_of(e), e.job.tier(), policy) { return Some(why); }
-        if e.job.tier() == 0 && !e.promoted && policy.ahead_full { return Some("startup ahead width"); }
+        if let Some(why) = self.class_blocked(e.class, e.job.tier(), policy) { return Some(why); }
         self.entry_blocked(e)
     }
     /// What holds `e` back beside its bucket's class and width.
@@ -474,24 +383,17 @@ impl Queue {
         if let Some(slot) = e.slot {
             if self.running.iter().any(|r| r.tier == e.job.tier() && r.slot == Some(slot)) { return Some("same slot running"); }
         }
-        match &e.job {
-            Job::Ahead(f, _) if !f.alive.load(Ordering::Acquire) => Some("front retired"),
-            Job::O2(_, _, O2Kind::Verified) if !past_startup() => Some("startup"),
-            _ => None,
-        }
+        None
     }
-    /// Why the best queued tier-up (O2, O3) does not start at this pick: its gate (`class_blocked`,
+    /// Why the best queued tier-up does not start at this pick: its gate (`class_blocked`,
     /// `entry_blocked`), else "idle lane" when only the other kind of worker may start it
     /// (`takes`). None when no tier-up is queued or nothing holds it.
     fn tier_up_hold(&self, takes: Takes) -> Option<usize> {
-        if (COUNTS[1].load(Ordering::Relaxed) + COUNTS[2].load(Ordering::Relaxed)) == 0 { return None; }
+        if COUNTS[O3].load(Ordering::Relaxed) == 0 { return None; }
         let policy = self.policy();
-        let (_, tier, class, serial) = [1usize, 2].into_iter()
-            .flat_map(|tier| self.plan[tier].iter().enumerate().filter_map(move |(stored, bucket)| bucket.iter().next().map(|&(key, serial)| (tier, stored as u8, key, serial))))
-            .map(|(tier, stored, key, serial)| {
-                let class = self.bucket_class(tier, stored);
-                (rank(class, key.0, serial), tier, class, serial)
-            })
+        let tier = O3;
+        let (_, class, serial) = self.plan[tier].iter().enumerate()
+            .filter_map(|(stored, bucket)| bucket.iter().next().map(|&(key, serial)| (rank(stored as u8, key.0, serial), stored as u8, serial)))
             .min_by_key(|r| r.0)?;
         let why = self.class_blocked(class, tier, &policy).or_else(|| self.entry_blocked(&self.entries[self.indices[&serial]]));
         let reason = match why {
@@ -507,7 +409,7 @@ impl Queue {
     /// `HELD_QUEUED_NS`. Under the queue lock: a clock read and two atomics per interval.
     fn note_hold(&mut self, reason: Option<usize>, now: u64) {
         let after = past_startup();
-        let queued = (COUNTS[1].load(Ordering::Relaxed) + COUNTS[2].load(Ordering::Relaxed)) as u64;
+        let queued = COUNTS[O3].load(Ordering::Relaxed) as u64;
         if matches!(&self.hold, Some(h) if Some(h.reason) == reason && h.after == after && h.queued == queued) { return; }
         if let Some(h) = self.hold.take() { h.close(now); }
         self.hold = reason.map(|reason| Hold { reason, after, since: now, queued });
@@ -515,12 +417,11 @@ impl Queue {
     fn ordered(&self, limit: usize) -> Vec<(usize, Option<&'static str>)> {
         let policy = self.policy();
         let mut rows = Vec::new();
-        // Merge existing class buckets. Ahead's ordinary bucket changes class in O(1),
-        // so a UI burst never waits for per-entry refresh to promote its frontier.
+        // Merge existing class buckets.
         for blocked_pass in [false, true] {
             let mut cursors: Vec<_> = self.plan.iter().flat_map(|p| p.iter().map(|bucket| bucket.iter().peekable())).collect();
             loop {
-                let next = cursors.iter_mut().enumerate().filter_map(|(i, c)| c.peek().map(|&&(key, serial)| (i, rank(self.bucket_class(i / 3, (i % 3) as u8), key.0, serial))))
+                let next = cursors.iter_mut().enumerate().filter_map(|(i, c)| c.peek().map(|&&(key, serial)| (i, rank((i % 3) as u8, key.0, serial))))
                     .min_by_key(|&(_, r)| r);
                 let Some((lane, (_, _, serial))) = next else { break };
                 cursors[lane].next();
@@ -533,15 +434,11 @@ impl Queue {
         rows
     }
     fn remove(&mut self, i: usize) -> Entry {
-        let mut e = self.entries.swap_remove(i);
+        let e = self.entries.swap_remove(i);
         COUNTS[e.job.tier()].fetch_sub(1, Ordering::Relaxed);
-        if o2_non_verified(&e.job) { O2_NON_VERIFIED.fetch_sub(1, Ordering::SeqCst); }
         if matches!(e.job, Job::Reach(..)) { REACH_QUEUED.fetch_sub(1, Ordering::SeqCst); }
         if e.hold != 0 { self.held.retain(|&s| s != e.serial); }
         self.plan[e.job.tier()][e.class as usize].remove(&order(e.key, e.serial));
-        if e.job.tier() == 0 && !e.promoted { self.ahead_len -= 1; }
-        e.since = self.since_of(&e);
-        e.class = self.class_of(&e);
         self.indices.remove(&e.serial);
         if let Some(moved) = self.entries.get(i) { self.indices.insert(moved.serial, i); }
         if let Some(slot) = e.slot {
@@ -551,10 +448,6 @@ impl Queue {
         }
         e
     }
-}
-/// Reserve a core each for main and the owner, then use half the remainder for ahead work.
-fn startup_ahead() -> usize {
-    ((budget::cores() as usize).saturating_sub(2) / 2).max(1)
 }
 fn rank(class: u8, key: i64, serial: u64) -> (u8, std::cmp::Reverse<i64>, u64) {
     (class, std::cmp::Reverse(key), serial)
@@ -571,7 +464,7 @@ fn drain_blocked(class: u8, tier: usize, policy: &Policy) -> Option<&'static str
     }
     None
 }
-fn is_breadth(tier: usize) -> bool { matches!(tier, 1 | 3 | 5) }
+fn is_breadth(tier: usize) -> bool { matches!(tier, SPEC | CHECK) }
 fn background_drains(tier: usize, breadth: usize, background: usize, background_limit: usize, o3_pending: bool) -> Option<&'static str> {
     if background >= background_limit { return Some("visible reserve"); }
     if o3_pending && is_breadth(tier) && breadth >= background_limit.div_ceil(2) { return Some("O3 first"); }
@@ -580,63 +473,38 @@ fn background_drains(tier: usize, breadth: usize, background: usize, background_
 fn eligible(class: u8, burst: bool, noninteractive: usize) -> bool {
     !(burst && class != budget::INTERACTIVE && noninteractive != 0)
 }
-/// Background O2 builds can drain on idle performance cores once competing work is quiet.
-/// The CPU budget limits tier-up work to `fast_room()` and adjusts placement at checkpoints.
-fn o2_idle_pcore(policy: &Policy) -> bool {
-    past_startup()
-        && !policy.o3_pending
-        && !policy.demand
-        && !super::rt_live()
-        && !crate::postframe::ui_in_episode()
-        && !crate::check::check_early()
-        && !crate::check::check_waited()
-}
-
 /// What a job's build is to the program while it runs (`budget::set_thread_work`, which places it
 /// on the cores: on Apple silicon a tier-up takes a performance core the person's work leaves,
 /// work behind runs on the efficiency cores while the person's work runs).
-/// When the queue can drain O2 on idle performance cores, every O2 kind takes Tier-up. Otherwise:
-/// - Tier-up: the program runs slower code until it lands. An O3 build queued by its calls, its
-///   loops or its counted window, an O2 build of a slot with heat, a reach build (code the program
+/// - Tier-up: the program runs slower code until it lands: a reach build (code the program
 ///   reached runs baseline or not at all).
-/// - Behind: it replaces code with code of the same tier and body, or nothing calls it yet. A
-///   retier (O3 rebuilt for a verdict that came), a verified O1 rebuild, a borrow build, a twin's
-///   base. (The callees an O3 install builds ahead of it: `prebuild_callees`, inside the O3 job.)
-/// - Plain: nobody's measured demand. Speculation, look-ahead, checks, a marked slot's build
-///   (`#[relax(O3)]`), a baseline O2 build of a slot without heat, the housekeeping tick.
-fn work_kind_for(job: &Job, now: &HeatNow, o2_pcore: bool) -> u8 {
+/// - Behind: it replaces code with code of the same tier and body: a retier (O3 rebuilt for a
+///   verdict that came), or O3 code with a fuller build of it (a promotion).
+/// - Plain: nobody's measured demand. Speculation, checks, a marked slot's build
+///   (`#[relax(O3)]`), the housekeeping tick.
+fn work_kind_for(job: &Job) -> u8 {
     match job {
         Job::O3(e) if e.1 == super::Q_RETIER => budget::WORK_BEHIND,
-        Job::O3(e) if e.1 == super::Q_MARKED => budget::WORK_PLAIN,
-        Job::O3(_) => budget::WORK_TIER_UP,
-        Job::O2(..) if o2_pcore => budget::WORK_TIER_UP,
-        Job::O2(_, _, O2Kind::Verified | O2Kind::Borrow | O2Kind::TwinBase) => budget::WORK_BEHIND,
-        Job::O2(u, id, O2Kind::Normal | O2Kind::Base) if now.heat(*u, *id).0 > 0 => budget::WORK_TIER_UP,
+        Job::Promote(..) => budget::WORK_BEHIND,
         Job::Reach(..) => budget::WORK_TIER_UP,
         _ => budget::WORK_PLAIN,
     }
 }
 
-/// A job's class while nobody waits on it (a waited-for job is promoted: Interactive). The checks
-/// ahead of the main thread's lazy compiles serve the startup and the UI's bursts; a tier-up (O2,
-/// O3) or a speculative build only speeds code up, so it runs in the background class, below the
-/// app's visible work, however hot its slot (its heat orders it among the background builds).
+/// A job's class while nobody waits on it (a waited-for job is promoted: Interactive). A tier-up
+/// or a speculative build only speeds code up, so it runs in the background class, below the
+/// app's visible work.
 /// A check is Visible during a UI app's boot check, Background otherwise, and Interactive once waited for.
 fn job_class(job: &Job, _now: &HeatNow) -> u8 {
     match job {
-        Job::Ahead(..) if startup_phase() || ui_burst() => budget::INTERACTIVE,
         Job::Check(..) if crate::check::check_waited() => budget::INTERACTIVE,
         Job::Check(..) if crate::check::check_early() => budget::VISIBLE,
         Job::Reach(_, _, true) => budget::INTERACTIVE,
         _ => budget::BACKGROUND,
     }
 }
-pub(super) fn heat_key(heat: u64, ui: bool, waited_ns: u64, insts: u64) -> u64 {
-    let lg = if heat == 0 { 0 } else { ((heat as f64).log2() * 1024.0) as u64 };
-    lg.saturating_add(waited_ns.saturating_mul(1024) / 4_000_000_000).saturating_add(if ui { 1024 } else { 0 }).saturating_sub(size_cost(insts))
-}
-/// What a build's size takes off its key: a quarter of a heat doubling for each doubling of its
-/// instructions past 32. Among equally hot slots the small ones are built first (a worker busy
+/// What a build's size takes off its key: 256 for each doubling of its
+/// instructions past 32. Among entries of one age the small ones are built first (a worker busy
 /// with a large body holds back many small ones); a large one is a few seconds of age behind at
 /// most, and age lifts it past any newcomer.
 fn size_cost(insts: u64) -> u64 {
@@ -650,8 +518,7 @@ const CHECK_WAITED_KEY: i64 = i64::MAX - 1;
 /// they install, which bounds how many are queued. Behind a waited check.
 const REACH_KEY: i64 = i64::MAX - 2;
 /// One a ticket waits for (Interactive) goes behind everything there a program thread waits for
-/// or will (a slot made, a body's inline candidates: their age and heat keep them far above it) and before
-/// the startup's look-ahead (-LOOK_BEHIND). Through the startup's UI burst a background build ran
+/// (their age keeps them far above it). Through the startup's UI burst a background build ran
 /// one at a time: a cold launch's mark took 590-700 ms on workers against 280 ms on the owner.
 const REACH_WAITED_KEY: i64 = -(1 << 39);
 fn key(e: &Entry, now: &HeatNow) -> i64 {
@@ -659,56 +526,25 @@ fn key(e: &Entry, now: &HeatNow) -> i64 {
     // (a check beside the program goes behind every build of its class, until it is waited for)
     if matches!(e.job, Job::Check(..)) { return if crate::check::check_waited() { CHECK_WAITED_KEY } else { i64::MIN }; }
     if let Job::Reach(_, _, waited) = e.job { return if waited { REACH_WAITED_KEY } else { REACH_KEY }; }
-    let ((heat, ui), insts) = match &e.job {
-        Job::O2(u, id, _) => (now.heat(*u, *id), now.insts(*u, *id)),
-        Job::O3(t) => (now.tier_heat(t), now.insts(0, t.0)),
-        _ => ((0, false), 0),
-    };
-    // log2 heat buckets, with one doubling per four seconds of age. Adding the
-    // current epoch to every key would leave their order unchanged. The startup's look-ahead
-    // goes behind every slot made (seconds of age are a few thousand); a checked body's inline
-    // candidates go before every slot, the newest first (the lowering of the body they came from
-    // takes them next).
-    let ahead = match e.job {
-        Job::Ahead(_, AheadWork::Look(..)) => -LOOK_BEHIND,
-        Job::Ahead(_, AheadWork::StartupSpec(..)) => {
-            BODY_FIRST / 2 + (e.at / 1000).min((BODY_FIRST / 4) as u64) as i64
-        }
-        Job::Ahead(_, AheadWork::Body(..) | AheadWork::Leaf(_)) => BODY_FIRST + 2 * age_key(e.at),
-        _ => 0,
-    };
-    // callee-first: an O3 entry whose slot waits on no callee's O3 build ranks a heat doubling up
-    let leaf = match &e.job {
-        Job::O3(t) if now.leaf(t.0) => LEAF_KEY,
-        _ => 0,
-    };
-    epoch_key(heat, ui, e.at, insts) + if e.urgent { 64 * 1024 } else { 0 } + ahead + leaf
+    let insts = if let Job::O3(t) = &e.job { now.insts(t.0) } else { 0 };
+    // Age orders the entries (adding the current epoch to every key would leave their order
+    // unchanged), less a build's size.
+    epoch_key(e.at, insts)
 }
-const LOOK_BEHIND: i64 = 1 << 40;
-const BODY_FIRST: i64 = 1 << 40;
 fn age_key(at: u64) -> i64 { (at / 3_906_250).min(i64::MAX as u64) as i64 }
-fn epoch_key(heat: u64, ui: bool, at: u64, insts: u64) -> i64 {
-    let bucket = if heat == 0 { 0 } else { heat.ilog2() as i64 * 1024 };
-    bucket + if ui { 1024 } else { 0 } - size_cost(insts) as i64 - age_key(at)
-}
+fn epoch_key(at: u64, insts: u64) -> i64 { -(size_cost(insts) as i64) - age_key(at) }
 static QUEUE: OnceLock<relax_session::sync::Mutex<Queue>> = OnceLock::new();
-/// The queue's tiers: ahead, O2, O3, spec, tick, check beside the program.
-const TIERS: usize = 6;
+/// The queue's tiers.
+pub(super) const O3: usize = 0;
+/// speculative and real-time reach builds
+pub(super) const SPEC: usize = 1;
+pub(super) const TICK: usize = 2;
+/// checks beside the program
+pub(super) const CHECK: usize = 3;
+const TIERS: usize = 4;
 static COUNTS: [AtomicUsize; TIERS] = [const { AtomicUsize::new(0) }; TIERS];
 static RUNNING: [AtomicUsize; TIERS] = [const { AtomicUsize::new(0) }; TIERS];
-/// O2 jobs other than verified O1 rebuilds (`O2Kind::Verified`), queued or running: what the
-/// settle waits for (o2.rs settle_tier_tick). A verified rebuild's background trickle never
-/// holds the settle back. A picked job is counted running before it leaves the queue's count,
-/// so a reader never sees a picked job in neither.
-static O2_NON_VERIFIED: AtomicUsize = AtomicUsize::new(0);
-fn o2_non_verified(job: &Job) -> bool {
-    matches!(job, Job::O2(_, _, k) if *k != O2Kind::Verified)
-}
-/// O2 builds other than verified O1 rebuilds queued or running (`O2_NON_VERIFIED`).
-pub(super) fn o2_non_verified_pending() -> usize {
-    O2_NON_VERIFIED.load(Ordering::SeqCst)
-}
-const TIER_NAMES: [&str; TIERS] = ["ahead", "O2", "O3", "spec", "tick", "check"];
+const TIER_NAMES: [&str; TIERS] = ["O3", "spec", "tick", "check"];
 /// What the jobs of each tier took so far, the CPU of the threads running them (makepad inspect `jit spent`).
 static JOB_CPU: [AtomicU64; TIERS] = [const { AtomicU64::new(0) }; TIERS];
 static JOB_RUNS: [AtomicU64; TIERS] = [const { AtomicU64::new(0) }; TIERS];
@@ -742,19 +578,8 @@ pub(super) fn held_line() -> String {
     };
     format!("tier-ups held while a worker was free: before the first present {}; after {}", phase(false), phase(true))
 }
-/// The same per slot for its O2 and O3 jobs: O2 ns, O2 jobs, O3 ns, O3 jobs, then its O3 jobs that
-/// made a counted build (PGO) instead: ns, jobs.
-static SLOT_CPU: relax_session::sync::Mutex<Option<HashMap<u32, [u64; 6]>>> = relax_session::sync::Mutex::new(None);
-/// The O3 jobs that made a counted build instead (PGO's counted code, counted_build): ns, jobs.
-static COUNTED_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-thread_local! {
-    /// The job this thread runs made a counted build (`job_counted`).
-    static JOB_COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-/// The running job made a counted build: `jit spent` keeps its CPU apart from the O3 builds'.
-pub(super) fn job_counted() {
-    let _ = JOB_COUNTED.try_with(|c| c.set(true));
-}
+/// The same per slot for its O3 jobs: ns, jobs.
+static SLOT_CPU: relax_session::sync::Mutex<Option<HashMap<u32, [u64; 2]>>> = relax_session::sync::Mutex::new(None);
 /// A worker's park state, on its own cache line (each worker writes its flag at every job).
 #[cfg_attr(target_arch = "aarch64", repr(align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
@@ -810,9 +635,8 @@ impl super::Stats {
 /// policy) the tier-ups run on workers at the idle policy, below every other thread of the machine:
 /// a real-time thread sharing a core with one gets it back at once (6 copies of the rt_lock case on
 /// a 16-thread box: its longest call 17 ms at the Background class, 4 ms with these). Nothing waits
-/// for a tier-up (an O2 build marks no slot in flight: a program thread needing the slot builds it
-/// itself; O3 replaces code that runs), so no thread that matters waits behind one; the builds a
-/// lazy compile may wait for -- speculative and checked-ahead ones, checks -- stay at their class.
+/// for a tier-up (O3 replaces code that runs), so no thread that matters waits behind one; the builds a
+/// lazy compile may wait for -- speculative ones, checks -- stay at their class.
 /// A worker at the idle policy takes tier-ups only, at most `background_limit` workers go there,
 /// and none comes back (a thread without CAP_SYS_NICE cannot leave the idle policy; the pool ends
 /// such a thread rather than reuse it).
@@ -820,7 +644,7 @@ fn idle_tiers() -> bool {
     cfg!(any(target_os = "linux", target_os = "android")) && super::rt_live()
 }
 fn is_tier_up(tier: usize) -> bool {
-    tier == 1 || tier == 2
+    tier == O3
 }
 /// The calling thread may wait for a helper's check or lowering of a body it needs: not while
 /// tier-ups run at the idle policy (idle_tiers), whose prefronts check and lower bodies too, unless
@@ -933,7 +757,7 @@ pub(super) fn queue() -> &'static relax_session::sync::Mutex<Queue> {
 /// it waits under.
 fn granted_job_sleeps() {
     if COUNTS.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
-        wake_kind(DrainsNow::get().for_job(0, budget::INTERACTIVE));
+        wake_kind(DrainsNow::get().for_job(SPEC, budget::INTERACTIVE));
     }
 }
 static LOCK_MAX_NS: AtomicU64 = AtomicU64::new(0);
@@ -954,13 +778,11 @@ impl Drop for QueueGuard {
     }
 }
 fn lock() -> QueueGuard {
-    let mut guard = queue().lock().unwrap_or_else(|e| e.into_inner());
-    let acquired = Instant::now();
-    crate::zone_alloc::kept_with(|| drain_ahead_inbox(&mut guard));
-    QueueGuard { guard, acquired }
+    let guard = queue().lock().unwrap_or_else(|e| e.into_inner());
+    QueueGuard { guard, acquired: Instant::now() }
 }
-pub(super) fn start() {
-    if FORKED.load(Ordering::Relaxed) || DRAINS.started.load(Ordering::Acquire) { return; }
+pub(crate) fn start() {
+    if FORKED.load(Ordering::Relaxed) || WORKERS_STOP.load(Ordering::Relaxed) || DRAINS.started.load(Ordering::Acquire) { return; }
     let _kept = crate::zone_alloc::kept();
     let cores = budget::cores() as usize;
     let want = if cfg!(any(target_os = "linux", target_os = "android")) { 2 * cores } else { cores };
@@ -1012,10 +834,9 @@ pub(super) fn stop_workers(report: std::time::Duration) {
     }
 }
 /// The jobs of each tier (`Job::tier`), as `Job::label` names them.
-const TIER_LABELS: [&str; TIERS] = ["JIT ahead", "JIT O2", "JIT O3", "JIT spec", "JIT tick", "JIT check"];
-/// Callable from a hot stub: no queue lock, allocation or compiler work. Wakes the first parked
-/// worker: the work stays on the few workers it needs (a startup's checks ahead on as many as its
-/// width), each on its core with its caches warm, not spread over every worker in turn.
+const TIER_LABELS: [&str; TIERS] = ["JIT O3", "JIT spec", "JIT tick", "JIT check"];
+/// No queue lock, allocation or compiler work. Wakes the first parked
+/// worker: the work stays on the few workers it needs, each on its core with its caches warm, not spread over every worker in turn.
 pub(super) fn wake() {
     if FORKED.load(Ordering::Relaxed) { return; }
     if let Some(threads) = THREADS.get() {
@@ -1048,29 +869,23 @@ pub(super) fn wake_all() {
     }
 }
 /// This process is a plain fork's child (jit::fork_child): it has no workers, and a parent's worker
-/// may have held the queue's lock or inbox at the fork, held for good there: nothing is queued.
+/// may have held the queue's lock at the fork, held for good there: nothing is queued.
 /// Nothing is woken either: a worker parked at the fork left its handle and its waiting flag, and
-/// no thread is behind them. The child's first tier-up (rt_hot, queue_counting, tier_wake)
+/// no thread is behind them. The child's first tier-up (tier_wake)
 /// unparked one, and on macOS, where std parks on a dispatch semaphore, libdispatch ends a forked
 /// child that uses one by SIGTRAP (sync's held_mutex_sites on a Mac, 11-30).
 static FORKED: AtomicBool = AtomicBool::new(false);
-/// The run quits (`quit`): ahead work found from now on is not queued (Queue::quitting decides,
-/// under the lock; this spares the inbox and the workers' wake).
-static QUITTING: AtomicBool = AtomicBool::new(false);
-/// A queued job the quit drops: checks and lowering ahead, O2 and speculative builds (not the
-/// real-time reach's: the reach waits for each).
+/// A queued job the quit drops: a speculative build (not the real-time reach's: the reach waits
+/// for each).
 fn quit_drops(job: &Job) -> bool {
-    matches!(job.tier(), 0 | 1 | 3) && !matches!(job, Job::Reach(..))
+    matches!(job, Job::Spec(..))
 }
-/// The run quits (run.rs quit_mark): the compiles queued and not started -- checks and lowering
-/// ahead, O2 and speculative builds -- are dropped, unless a thread waits for one: they are
-/// speculative, and the next launch asks again. None is queued from now on. The O3 tier-ups were
-/// stopped (TIER_STOP) and stay queued, for the exit to record their verdicts
-/// (record_queued_at_exit); the checks beside the program and the tick go on. In batches, the
+/// The run quits (run.rs quit_mark): the speculative builds queued and not started are dropped,
+/// unless a thread waits for one: the next launch asks again. None is queued from now on. The O3 tier-ups were
+/// stopped (TIER_STOP) and stay queued; the checks beside the program and the tick go on. In batches, the
 /// queue's lock held for one at a time (a lazy compile of the app's shutdown may queue behind
 /// it). Returns how many were dropped.
 pub(super) fn quit() -> usize {
-    QUITTING.store(true, Ordering::SeqCst);
     if FORKED.load(Ordering::Relaxed) { return 0; }
     let _kept = crate::zone_alloc::kept();
     let serials = lock().quit();
@@ -1096,9 +911,6 @@ pub(super) fn push(job: Job, at: u64) {
     start();
     if let Some(kind) = runnable { wake_kind(kind); }
 }
-pub(super) fn o2(unit: usize, id: u32, kind: O2Kind, at: u64) {
-    push(Job::O2(unit, id, kind), at);
-}
 /// Speculative compile of unit `unit`'s slot `id` (a slot id means something only in its own unit).
 pub(super) fn spec(unit: usize, id: u32) { push(Job::Spec(unit, id), wall_ns()); }
 /// The real-time reach's build of unit `unit`'s slot `id` (jit.rs reach_build).
@@ -1115,59 +927,10 @@ pub(super) fn takes_jobs() -> bool { !FORKED.load(Ordering::Relaxed) }
 pub(super) fn take_reach() -> Option<(usize, u32)> {
     if FORKED.load(Ordering::Relaxed) || !reach_queued() { return None; }
     let mut q = lock();
-    let serial = q.plan[3].iter().find_map(|bucket| [REACH_KEY, REACH_WAITED_KEY].into_iter().find_map(|key| bucket.range(order(key, 0)..=order(key, u64::MAX))
+    let serial = q.plan[SPEC].iter().find_map(|bucket| [REACH_KEY, REACH_WAITED_KEY].into_iter().find_map(|key| bucket.range(order(key, 0)..=order(key, u64::MAX))
         .map(|&(_, serial)| serial).find(|serial| matches!(q.entries[q.indices[serial]].job, Job::Reach(..)))))?;
     let i = q.indices[&serial];
     match q.remove(i).job { Job::Reach(unit, id, _) => Some((unit, id)), _ => None }
-}
-/// Slot `id` to check and lower ahead. Every slot made goes: one whose body a check ahead already
-/// checked (an inline candidate, the look-ahead) is still lowered here, off the owner.
-pub(super) fn ahead(front: Arc<FrontShared>, id: u32) { push_ahead(&front, std::iter::once(AheadWork::Slot(id))); }
-/// Ahead work a check found (a checked body's inline candidates, the startup's look-ahead below
-/// it), queued at once.
-pub(super) fn ahead_found(front: &Arc<FrontShared>, work: Vec<AheadWork>) {
-    if !work.is_empty() { push_ahead(front, work.into_iter()); }
-}
-/// Ahead work made since the queue's lock was last taken: whoever takes it next moves it in
-/// (`lock`). The owner makes a slot for each callee of a lazy compile, and the checks ahead find
-/// work in every body: each queued under the queue's lock, which a worker holds for every pick,
-/// met it on one push in seven (15k sleeps of the owner through a large app's cold start, the thread the
-/// UI waits behind; 130k of the workers').
-pub(super) static AHEAD_INBOX: relax_session::sync::Mutex<Vec<(Arc<FrontShared>, AheadWork, u64)>> = relax_session::sync::Mutex::new(Vec::new());
-static AHEAD_PENDING: AtomicBool = AtomicBool::new(false);
-/// A parked worker is woken while a check ahead can start: through the startup, below their
-/// width (STARTUP_AHEAD; a running check takes the next itself when it ends). Ahead work blocked
-/// otherwise starts when the startup's phases change (they wake the workers).
-fn push_ahead(front: &Arc<FrontShared>, work: impl Iterator<Item = AheadWork>) {
-    // (the run quits: nothing is checked or lowered ahead any more, `quit`)
-    if FORKED.load(Ordering::Relaxed) || QUITTING.load(Ordering::Relaxed) { return; }
-    // A producer can finish discovering work after the settle rebuild retired its front.
-    if !front.alive.load(Ordering::Acquire) { return; }
-    let at = wall_ns();
-    crate::zone_alloc::kept_with(|| {
-        let mut inbox = AHEAD_INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        inbox.extend(work.map(|w| (front.clone(), w, at)));
-        AHEAD_PENDING.store(true, Ordering::Release);
-    });
-    start();
-    let startup = startup_phase();
-    if !startup || RUNNING[0].load(Ordering::Relaxed) < startup_ahead() {
-        wake_kind(DrainsNow::get().for_job(0, if startup || ui_burst() { budget::INTERACTIVE } else { budget::BACKGROUND }));
-    }
-}
-/// AHEAD_INBOX into the queue (its lock held).
-fn drain_ahead_inbox(q: &mut Queue) {
-    if !AHEAD_PENDING.load(Ordering::Acquire) { return; }
-    {
-        let mut inbox = AHEAD_INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        AHEAD_PENDING.store(false, Ordering::Relaxed);
-        std::mem::swap(&mut *inbox, &mut q.inbox);
-    }
-    let mut items = std::mem::take(&mut q.inbox);
-    q.sync_ahead();
-    let now = HeatNow::take();
-    for (front, work, at) in items.drain(..) { q.enqueue(Job::Ahead(front, work), at, &now); }
-    q.inbox = items;
 }
 pub(super) fn counts() -> [usize; TIERS] {
     std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed))
@@ -1180,69 +943,49 @@ pub(super) fn retier_merge(id: u32) -> bool {
     if FORKED.load(Ordering::Relaxed) { return false; }
     lock().merge_retier((TIER_UNIT.load(Ordering::Acquire) as usize, id), true, wall_ns())
 }
-/// `Queue::cancel_o2`.
-pub(super) fn cancel_o2(unit: usize, id: u32) -> bool {
-    if FORKED.load(Ordering::Relaxed) { return false; }
-    let _kept = crate::zone_alloc::kept();
-    lock().cancel_o2((unit, id))
-}
-/// The queued O3 entry `keep` takes that `score` ranks highest (both run under the queue's lock).
-pub(super) fn tier_best<K: Ord>(mut keep: impl FnMut(&TierEntry) -> bool, mut score: impl FnMut(&TierEntry) -> K) -> Option<TierEntry> {
-    if FORKED.load(Ordering::Relaxed) { return None; }
-    drain_tier_inbox();
-    lock().entries.iter().filter_map(|e| if let Job::O3(t) = e.job { keep(&t).then_some(t) } else { None }).max_by_key(|t| score(t))
-}
 pub(super) fn tiers() -> Vec<TierEntry> {
     tiers_where(|_| true)
 }
 /// The queued O3 entries `keep` takes (it runs under the queue's lock).
 pub(super) fn tiers_where(keep: impl Fn(&TierEntry) -> bool) -> Vec<TierEntry> {
     if FORKED.load(Ordering::Relaxed) { return Vec::new(); }
-    drain_tier_inbox();
     lock().entries.iter().filter_map(|e| if let Job::O3(t) = e.job { keep(&t).then_some(t) } else { None }).collect()
 }
-/// `counted`: an O3 job that made a counted build instead (job_counted).
-fn note_job(tier: usize, slot: Option<u32>, ns: u64, counted: bool) {
-    let counted = counted && tier == 2;
-    if counted {
-        COUNTED_CPU[0].fetch_add(ns, Ordering::Relaxed);
-        COUNTED_CPU[1].fetch_add(1, Ordering::Relaxed);
-    } else {
-        JOB_CPU[tier].fetch_add(ns, Ordering::Relaxed);
-        JOB_RUNS[tier].fetch_add(1, Ordering::Relaxed);
-    }
+fn note_job(tier: usize, slot: Option<u32>, ns: u64) {
+    JOB_CPU[tier].fetch_add(ns, Ordering::Relaxed);
+    JOB_RUNS[tier].fetch_add(1, Ordering::Relaxed);
     if let (true, Some(slot)) = (is_tier_up(tier), slot) {
-        let at = if counted { 4 } else { (tier - 1) * 2 };
         crate::zone_alloc::kept_with(|| {
             let mut g = SLOT_CPU.lock().unwrap_or_else(|e| e.into_inner());
             let row = g.get_or_insert_with(Default::default).entry(slot).or_default();
-            row[at] += ns;
-            row[at + 1] += 1;
+            row[0] += ns;
+            row[1] += 1;
         });
     }
 }
-/// What the jobs took by tier (the counted builds apart from the O3 builds), then the `n` slots
-/// whose O2, O3 and counted jobs took the most.
+/// What the jobs took by tier, then the `n` slots whose O3 jobs took the most.
 pub(super) fn spent(n: usize) -> Vec<String> {
-    let mut tiers: Vec<String> = TIER_NAMES.iter().enumerate()
+    let tiers: Vec<String> = TIER_NAMES.iter().enumerate()
         .map(|(i, name)| format!("{name} {:.1} s x{}", JOB_CPU[i].load(Ordering::Relaxed) as f64 / 1e9, JOB_RUNS[i].load(Ordering::Relaxed)))
         .collect();
-    tiers.insert(3, format!("counted {:.1} s x{}", COUNTED_CPU[0].load(Ordering::Relaxed) as f64 / 1e9, COUNTED_CPU[1].load(Ordering::Relaxed)));
     let mut rows = vec![tiers.join(", ")];
     let g = SLOT_CPU.lock().unwrap_or_else(|e| e.into_inner());
-    let mut slots: Vec<(&u32, &[u64; 6])> = g.iter().flatten().collect();
-    slots.sort_by_key(|(id, r)| (std::cmp::Reverse(r[0] + r[2] + r[4]), **id));
-    rows.push(format!("{} slots had an O2, O3 or counted job", slots.len()));
+    let mut slots: Vec<(&u32, &[u64; 2])> = g.iter().flatten().collect();
+    slots.sort_by_key(|(id, r)| (std::cmp::Reverse(r[0]), **id));
+    rows.push(format!("{} slots had an O3 job", slots.len()));
     rows.extend(slots.into_iter().take(n).map(|(id, r)| {
         let name = slot_name(*id).unwrap_or_default();
-        format!("S{id} O2 {:.1} ms x{} O3 {:.1} ms x{} counted {:.1} ms x{} {name}", r[0] as f64 / 1e6, r[1], r[2] as f64 / 1e6, r[3], r[4] as f64 / 1e6, r[5])
+        format!("S{id} O3 {:.1} ms x{} {name}", r[0] as f64 / 1e6, r[1])
     }));
     rows
 }
 pub(super) fn retire_front(front: &Arc<FrontShared>) {
     front.alive.store(false, Ordering::SeqCst);
-    retain(|job| !matches!(job, Job::Ahead(f, _) if Arc::ptr_eq(f, front)));
     wake_all();
+}
+/// Whether a queued job is one that `which` takes.
+pub(super) fn any(mut which: impl FnMut(&Job) -> bool) -> bool {
+    lock().entries.iter().any(|e| which(&e.job))
 }
 pub(super) fn retain(mut keep: impl FnMut(&Job) -> bool) {
     let mut q = lock();
@@ -1268,19 +1011,17 @@ impl Queue {
     }
     /// Promotes the slot's jobs and identifies a drain that can start one now.
     fn promote(&mut self, unit: usize, id: u32) -> Option<Kind> {
-        self.sync_ahead();
         let wanted = self.wanted((unit, id))?;
         let serials = self.by_slot.remove(&(unit, id)).unwrap_or_default();
         let now = wall_ns();
         for serial in serials.iter() {
             let i = self.indices[&serial];
-            let old_since = self.since_of(&self.entries[i]);
             let e = &mut self.entries[i];
             self.plan[e.job.tier()][e.class as usize].remove(&order(e.key, e.serial));
-            let old = if e.job.tier() == 0 && !e.promoted { self.ahead_len -= 1; self.ahead_class } else { e.class };
+            let old = e.class;
             e.promoted = true;
             e.class = wanted.min(old);
-            e.since = if e.class < old { now } else { old_since };
+            if e.class < old { e.since = now; }
             self.plan[e.job.tier()][e.class as usize].insert(order(e.key, e.serial));
         }
         for r in &self.running {
@@ -1289,7 +1030,7 @@ impl Queue {
         let policy = self.policy();
         let runnable = serials.iter().find_map(|serial| {
             let e = &self.entries[self.indices[&serial]];
-            self.blocked(e, &policy).is_none().then(|| DrainsNow::get().for_job(e.job.tier(), self.class_of(e)))
+            self.blocked(e, &policy).is_none().then(|| DrainsNow::get().for_job(e.job.tier(), e.class))
         });
         if !serials.is_empty() { self.by_slot.insert((unit, id), serials); }
         runnable
@@ -1307,7 +1048,6 @@ impl Drop for WaitPriority {
 }
 impl Queue {
     fn end_wait(&mut self, unit: usize, id: u32, class: u8) {
-        self.sync_ahead();
         let key = (unit, id);
         let counts = self.waiters.get_mut(&key).unwrap();
         counts[class as usize] -= 1;
@@ -1321,9 +1061,8 @@ impl Queue {
             self.plan[tier][e.class as usize].remove(&order(e.key, e.serial));
             e.promoted = false;
             let old = e.class;
-            e.class = if tier == 0 { self.ahead_len += 1; budget::BACKGROUND } else { job_class(&e.job, &now) };
-            // (back in the background it has waited there since it was queued; a check ahead
-            // takes the ahead class's raise again: since_of)
+            e.class = job_class(&e.job, &now);
+            // (back in the background it has waited there since it was queued)
             e.since = if e.class < old { now.wall } else if e.class == budget::BACKGROUND { e.at } else { e.since };
             self.plan[tier][e.class as usize].insert(order(e.key, e.serial));
         }
@@ -1363,12 +1102,12 @@ pub(super) fn promote_checks() {
     for serial in checks {
         let i = q.indices[&serial];
         let (key, class) = (q.entries[i].key, q.entries[i].class);
-        q.plan[5][class as usize].remove(&order(key, serial));
+        q.plan[CHECK][class as usize].remove(&order(key, serial));
         q.entries[i].class = budget::INTERACTIVE;
         q.entries[i].key = CHECK_WAITED_KEY;
-        q.plan[5][budget::INTERACTIVE as usize].insert(order(CHECK_WAITED_KEY, serial));
+        q.plan[CHECK][budget::INTERACTIVE as usize].insert(order(CHECK_WAITED_KEY, serial));
     }
-    for r in q.running.iter().filter(|r| r.tier == 5) { r.class.reclass(budget::INTERACTIVE); }
+    for r in q.running.iter().filter(|r| r.tier == CHECK) { r.class.reclass(budget::INTERACTIVE); }
     drop(q);
     wake_all();
 }
@@ -1413,9 +1152,6 @@ fn worker_loop(index: usize) {
                 return;
             }
             worker.waiting.store(true, Ordering::SeqCst);
-            // Atomics-only producers publish to the existing tier-record inbox.
-            drain_tier_inbox();
-            prioritize_hot_verdicts();
             // one queue lock per pick, idle or not: the tick's timer is taken and given back
             // under it too
             let next = {
@@ -1432,7 +1168,7 @@ fn worker_loop(index: usize) {
                 if let Some((serial, tier)) = finished.take() {
                     q.running.retain(|r| r.serial != serial);
                     RUNNING[tier].fetch_sub(1, Ordering::Relaxed);
-                    if tier == 4 { q.tick_queued = false; q.tick_at = instant + tick_delay(); }
+                    if tier == TICK { q.tick_queued = false; q.tick_at = instant + tick_delay(); }
                 }
                 if !q.tick_queued && instant >= q.tick_at {
                     q.tick_queued = true;
@@ -1447,9 +1183,6 @@ fn worker_loop(index: usize) {
                 // (never this worker's own kind: one of those would find what it found)
                 let other = if head.is_none() && takes != Takes::ALL { q.runnable().filter(|&k| k != kind) } else { None };
                 let picked = head.map(|i| {
-                    // (counted running before it leaves the queue's count: O2_NON_VERIFIED)
-                    let non_verified = o2_non_verified(&q.entries[i].job);
-                    if non_verified { O2_NON_VERIFIED.fetch_add(1, Ordering::SeqCst); }
                     // one entry per pick: the next free worker takes the next one (a batch held
                     // the frontier the main thread reached next behind the rest of its batch)
                     let e = q.remove(i);
@@ -1459,14 +1192,12 @@ fn worker_loop(index: usize) {
                     // policy for good (its place in the count reserved under the lock)
                     let go_idle = drains.go_idle(kind, e.job.tier());
                     if go_idle { IDLE_WORKERS.fetch_add(1, Ordering::Relaxed); }
-                    q.running.push(Running { serial: e.serial, promoted: e.promoted, slot: e.slot, tier: e.job.tier(), base_class: job_class(&e.job, &now), class: job.control() });
-                    let o2_pcore = matches!(e.job, Job::O2(..)) && o2_idle_pcore(&q.policy());
-                    let work = work_kind_for(&e.job, &now, o2_pcore);
+                    q.running.push(Running { serial: e.serial, slot: e.slot, tier: e.job.tier(), base_class: job_class(&e.job, &now), class: job.control() });
+                    let work = work_kind_for(&e.job);
                     // another parked worker only for work this one leaves runnable: a wake per job
-                    // that finds the rest blocked (the startup's ahead width) costs the owner its
-                    // queue lock and the cores their caches
+                    // that finds the rest blocked costs the owner its queue lock and the cores their caches
                     let more = q.runnable();
-                    (e, job, more, go_idle, work, non_verified)
+                    (e, job, more, go_idle, work)
                 });
                 // the hold ledger: a tier-up that starts ends the open interval; a worker that parks
                 // finds why the best queued one does not start (other work started leaves it open)
@@ -1490,7 +1221,7 @@ fn worker_loop(index: usize) {
                 }), other))
             };
             match next {
-                Ok((entry, job, more, go_idle, work, non_verified)) => {
+                Ok((entry, job, more, go_idle, work)) => {
                     worker.jobs[entry.class as usize].fetch_add(1, Ordering::Relaxed);
                     worker.waiting.store(false, Ordering::SeqCst);
                     crate::lifeline::beat();
@@ -1504,18 +1235,16 @@ fn worker_loop(index: usize) {
                     if matches!(entry.job, Job::Check(..)) && crate::check::check_waited() {
                         crate::check::slice_queued(entry.since);
                     }
-                    let active = if let Job::O3(tier) = &entry.job {
-                        TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(tier.0);
-                        Some(TierActive(tier.0))
-                    } else { None };
+                    let active = match &entry.job {
+                        Job::O3(tier) => Some(TierActive::enter(tier.0)),
+                        Job::Promote(ask) => Some(TierActive::enter(ask.id)),
+                        _ => None,
+                    };
                     let (slot, cpu) = (entry.slot.map(|s| s.1), cpu_ns());
                     budget::set_thread_work(work);
-                    let _ = JOB_COUNTED.try_with(|c| c.set(false));
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(entry.job)));
                     budget::set_thread_work(budget::WORK_PLAIN);
-                    let counted = JOB_COUNTED.try_with(|c| c.replace(false)).unwrap_or(false);
-                    note_job(tier, slot, cpu_ns().saturating_sub(cpu), counted);
-                    if non_verified { O2_NON_VERIFIED.fetch_sub(1, Ordering::SeqCst); }
+                    note_job(tier, slot, cpu_ns().saturating_sub(cpu));
                     drop(active);
                     if let Err(payload) = result {
                         let (message, bail) = panic_payload(&*payload);
@@ -1560,10 +1289,8 @@ pub(super) fn pool_line() -> String {
             running[r.class.class() as usize] += 1;
             tier_ups += usize::from(is_tier_up(r.tier));
         }
-        for (tier, plan) in q.plan.iter().enumerate() {
-            for (stored, bucket) in plan.iter().enumerate() {
-                queued[q.bucket_class(tier, stored as u8) as usize] += bucket.len();
-            }
+        for plan in &q.plan {
+            for (class, bucket) in plan.iter().enumerate() { queued[class] += bucket.len(); }
         }
         (running, tier_ups, queued, q.grant.as_ref().map(|g| g.outside))
     };
@@ -1586,7 +1313,6 @@ fn slot_label(slot: Option<(usize, u32)>) -> String {
 }
 pub(super) fn tier_position(id: u32) -> Option<(TierEntry, usize, usize)> {
     let _kept = crate::zone_alloc::kept();
-    drain_tier_inbox();
     let mut q = lock();
     q.refresh(&HeatNow::take());
     let order = q.ordered(usize::MAX);
@@ -1595,38 +1321,25 @@ pub(super) fn tier_position(id: u32) -> Option<(TierEntry, usize, usize)> {
         _ => None,
     })
 }
-/// Is this slot already queued or running at profiled O3?
+/// Is an O3 build of this slot queued, a promotion aside? (One that runs keeps every other of its
+/// slot in the queue: `entry_blocked`.)
+pub(super) fn queues_o3(unit: usize, id: u32) -> bool {
+    !FORKED.load(Ordering::Relaxed) && COUNTS[O3].load(Ordering::Relaxed) != 0 && lock().queues_o3((unit, id))
+}
+/// Is this slot already queued or running at O3?
 pub(super) fn has_o3(unit: usize, id: u32) -> bool {
-    if FORKED.load(Ordering::Relaxed) || (COUNTS[2].load(Ordering::Relaxed) == 0 && RUNNING[2].load(Ordering::Relaxed) == 0) {
+    if FORKED.load(Ordering::Relaxed) || (COUNTS[O3].load(Ordering::Relaxed) == 0 && RUNNING[O3].load(Ordering::Relaxed) == 0) {
         return false;
     }
     let q = lock();
     let slot = (unit, id);
-    q.by_slot.get(&slot).is_some_and(|ss| ss.iter().any(|s| matches!(q.entries[q.indices[&s]].job, Job::O3(_))))
-        || q.running.iter().any(|r| r.tier == 2 && r.slot == Some(slot))
+    q.queues_o3(slot)
+        || q.running.iter().any(|r| r.tier == O3 && r.slot == Some(slot))
 }
 
-/// Slot `id` of unit `unit` has an O3 job queued that will be taken soon: queued from its counted
-/// window (Q_PROFILED), or less than `max_wait_ns` ago (a starved one past it gets its O2 build
-/// meanwhile: o2_offer_hottest). Its O2 build would be dropped or replaced (o2_superseded). No
-/// lock taken when no O3 job is queued; the inbox is not drained.
-pub(super) fn has_fresh_o3(unit: usize, id: u32, max_wait_ns: u64) -> bool {
-    if FORKED.load(Ordering::Relaxed) || COUNTS[2].load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    let now = wall_ns();
-    let q = lock();
-    let Some(serials) = q.by_slot.get(&(unit, id)) else { return false };
-    let fresh = serials.iter().any(|s| match q.entries[q.indices[&s]].job {
-        Job::O3(t) => t.1 == super::Q_PROFILED || now.saturating_sub(t.2) < max_wait_ns,
-        _ => false,
-    });
-    fresh
-}
 /// The slots with an O3 job in the queue: one walk of it, where `tier_position` walks all of it per slot.
 pub(super) fn tier_queued() -> std::collections::HashSet<u32> {
     let _kept = crate::zone_alloc::kept();
-    drain_tier_inbox();
     lock().entries.iter().filter_map(|e| match e.job {
         Job::O3(t) => Some(t.0),
         _ => None,
@@ -1634,30 +1347,23 @@ pub(super) fn tier_queued() -> std::collections::HashSet<u32> {
 }
 pub(super) fn view(n: usize) -> Vec<String> {
     let _kept = crate::zone_alloc::kept();
-    drain_tier_inbox();
     let now = HeatNow::take();
     let mut q = lock();
     q.refresh(&now);
     let mut rows = vec![format!("building: {} jobs; queued: {}; queue lock max: {:.3} ms", q.running.len(), q.entries.len(), LOCK_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6)];
     for r in &q.running {
-        rows.push(format!("running {} class={} {}", ["ahead", "O2", "O3", "spec", "tick", "check"][r.tier], class_name(r.class.class()), slot_label(r.slot)));
+        rows.push(format!("running {} class={} {}", TIER_NAMES[r.tier], class_name(r.class.class()), slot_label(r.slot)));
     }
     for (i, blocked) in q.ordered(n).into_iter() {
         let e = &q.entries[i];
-        let (heat, ui) = match &e.job {
-            Job::O2(unit, id, _) => now.heat(*unit, *id),
-            Job::O3(t) => now.tier_heat(t),
-            _ => (0, false),
-        };
         let why = match &e.job {
             Job::O3(t) => Q_WHY[t.1 as usize],
-            Job::O2(_, _, kind) => match kind { O2Kind::Normal => "optimize", O2Kind::Base => "baseline", O2Kind::TwinBase => "twin's base", O2Kind::Borrow => "borrow", O2Kind::Verified => "verified O1" },
-            Job::Ahead(_, AheadWork::Slot(_) | AheadWork::Leaf(_)) => "prepare", Job::Ahead(_, AheadWork::Body(..)) => "inline candidate", Job::Ahead(_, AheadWork::Look(..)) => "look ahead", Job::Ahead(_, AheadWork::StartupSpec(_)) | Job::Spec(..) => "speculate", Job::Reach(..) => "real-time reach", Job::Tick => "housekeeping", Job::Check(..) => "dependency check",
+            Job::Promote(..) => "hot",
+            Job::Spec(..) => "speculate", Job::Reach(..) => "real-time reach", Job::Tick => "housekeeping", Job::Check(..) => "dependency check",
         };
         let name = slot_label(e.slot);
-        rows.push(format!("queued {} class={} heat={}{} why={} waited={:.3}s {}{}", e.job.label(), class_name(q.class_of(e)), heat,
-            if ui { " ui" } else { "" }, why, now.wall.saturating_sub(e.at) as f64 / 1e9, name,
-            blocked.map_or_else(String::new, |why| format!(" [blocked: {why}]"))));
+        rows.push(format!("queued {} class={} why={} waited={:.3}s {}{}", e.job.label(), class_name(e.class), why,
+            now.wall.saturating_sub(e.at) as f64 / 1e9, name, blocked.map_or_else(String::new, |why| format!(" [blocked: {why}]"))));
     }
     rows
 }
@@ -1665,51 +1371,6 @@ pub(super) fn view(n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn o2_work_kind_uses_tier_up_only_when_idle_pcore_allowed() {
-        let cold = HeatNow { hu: None, wall: 0, tier: 0 };
-        for (kind, busy_work) in [
-            (O2Kind::Verified, budget::WORK_BEHIND),
-            (O2Kind::Borrow, budget::WORK_BEHIND),
-            (O2Kind::TwinBase, budget::WORK_BEHIND),
-            (O2Kind::Normal, budget::WORK_PLAIN),
-            (O2Kind::Base, budget::WORK_PLAIN),
-        ] {
-            let job = Job::O2(0, 0, kind);
-            assert_eq!(work_kind_for(&job, &cold, true), budget::WORK_TIER_UP, "idle {kind:?}");
-            assert_eq!(work_kind_for(&job, &cold, false), busy_work, "busy {kind:?}");
-        }
-    }
-
-    #[test]
-    fn o2_idle_pcore_false_when_o3_or_demand_or_startup_active() {
-        isolated_test!(o2_idle_pcore_false_when_o3_or_demand_or_startup_active);
-        let quiet = Policy { o3_pending: false, demand: false, ..Queue::new().policy() };
-        assert!(!o2_idle_pcore(&quiet), "startup reserves the performance cores");
-        FIRST_PRESENT.store(true, Ordering::Release);
-        assert!(o2_idle_pcore(&quiet), "quiet after the first present");
-        assert!(!o2_idle_pcore(&Policy { o3_pending: true, ..quiet }), "O3 has work");
-        assert!(!o2_idle_pcore(&Policy { demand: true, ..quiet }), "foreground compile demand");
-
-        RT_LIVE.store(true, Ordering::Relaxed);
-        assert!(!o2_idle_pcore(&quiet), "a realtime thread is live");
-        RT_LIVE.store(false, Ordering::Relaxed);
-
-        let front = Arc::new(FrontShared::new(&Arc::new(crate::Session::default())));
-        crate::check::with_early_batch_for_test(front, |_, wait| {
-            assert!(!o2_idle_pcore(&quiet), "the early UI check is active");
-            HEADLESS.store(true, Ordering::Release);
-            assert!(o2_idle_pcore(&quiet), "a headless check can run in the background");
-            wait();
-            assert!(!o2_idle_pcore(&quiet), "a thread waits for the check");
-            HEADLESS.store(false, Ordering::Release);
-        });
-
-        crate::postframe::ui_wait_begin();
-        assert!(!o2_idle_pcore(&quiet), "the UI is in a JIT episode");
-        crate::postframe::ui_wait_end();
-    }
 
     #[test]
     fn a_granted_run_caps_its_awake_jobs_and_finishes_past_its_width() {
@@ -1743,14 +1404,14 @@ mod tests {
         q.push(Job::Spec(1, 41), 2);
         q.waiters.insert((1, 41), [1, 0]);
         q.promote(1, 41);
-        let now = HeatNow { hu: None, wall: 100, tier: 0 };
+        let now = HeatNow { hu: None, wall: 100 };
         let start = |q: &mut Queue, i: usize, label: &'static str| {
             let e = q.remove(i);
             // (made on a thread of its own, which CurrentJob gives the job's OS class; the guard
             // goes at once, the job's control lives on in its running row)
             let job_class_now = e.class;
             let class = std::thread::scope(|s| s.spawn(|| crate::pool::CurrentJob::new(job_class_now, label).control()).join().unwrap());
-            q.running.push(Running { serial: e.serial, promoted: e.promoted, slot: e.slot, tier: e.job.tier(), base_class: job_class(&e.job, &now), class });
+            q.running.push(Running { serial: e.serial, slot: e.slot, tier: e.job.tier(), base_class: job_class(&e.job, &now), class });
             e.job.slot()
         };
         let first = q.head(&now, Takes::ALL).expect("one job runs with no spare cores");
@@ -1758,8 +1419,8 @@ mod tests {
         assert!(q.head(&now, Takes::ALL).is_none(), "a second job waits while one runs awake at the grant's floor");
         let policy = q.policy();
         assert_eq!(q.blocked(&q.entries[0], &policy), Some("grant"), "the grant accounts for the hold");
-        assert_eq!(q.class_blocked(budget::VISIBLE, 3, &policy), Some("grant"), "waited work counts against the grant too");
-        assert_eq!(q.class_blocked(budget::BACKGROUND, 4, &policy), None, "the tick runs with no spare cores");
+        assert_eq!(q.class_blocked(budget::VISIBLE, SPEC, &policy), Some("grant"), "waited work counts against the grant too");
+        assert_eq!(q.class_blocked(budget::BACKGROUND, TICK, &policy), None, "the tick runs with no spare cores");
         // the running job falls asleep on other JIT work (pool::suspend, on its thread): its place
         // is free, so what it waits for starts, and when it wakes it runs on
         let sleeper = q.running[0].class.clone();
@@ -1795,29 +1456,41 @@ mod tests {
         assert!(q.entries.is_empty(), "nothing is left queued");
     }
 
+    /// A thread whose wait is the reach's finds the reach builds in the tier they are queued in,
+    /// the one a ticket waits for first.
+    #[test]
+    fn a_waiting_thread_takes_the_queued_reach_builds() {
+        isolated_test!(a_waiting_thread_takes_the_queued_reach_builds);
+        stop_workers(std::time::Duration::from_secs(1));
+        assert_eq!(take_reach(), None);
+        {
+            let mut q = lock();
+            q.push(Job::Spec(1, 6), 1);
+            q.push(Job::Reach(1, 7, false), 2);
+            q.push(Job::Reach(1, 8, true), 3);
+        }
+        assert_eq!([take_reach(), take_reach(), take_reach()], [Some((1, 8)), Some((1, 7)), None]);
+        assert!(!reach_queued());
+        assert!(matches!(lock().entries[..], [Entry { job: Job::Spec(1, 6), .. }]), "the other work stays queued");
+    }
+
     #[test]
     fn a_jobs_cpu_goes_to_its_tier_and_slot() {
         // (the counts are process-wide and other tests add to theirs: it checks what its own jobs
         // added, so it holds beside them and when a warm test process runs it again)
         let slot = u32::MAX - 11;
         let of_slot = || SLOT_CPU.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&slot).copied()).unwrap_or_default();
-        let tiers = || [1, 2].map(|t| (JOB_CPU[t].load(Ordering::Relaxed), JOB_RUNS[t].load(Ordering::Relaxed)));
-        let counted = || (COUNTED_CPU[0].load(Ordering::Relaxed), COUNTED_CPU[1].load(Ordering::Relaxed));
-        let (slot0, tiers0, counted0) = (of_slot(), tiers(), counted());
-        note_job(2, Some(slot), 5_000_000, false);
-        note_job(2, Some(slot), 5_000_000, false);
-        note_job(1, Some(slot), 1_000_000, false);
-        // an O3 job that made a counted build instead: counted, not O3
-        note_job(2, Some(slot), 3_000_000, true);
-        let (slot1, tiers1, counted1) = (of_slot(), tiers(), counted());
-        assert_eq!([0, 1, 2, 3, 4, 5].map(|i| slot1[i] - slot0[i]), [1_000_000, 1, 10_000_000, 2, 3_000_000, 1], "the slot's O2, O3 and counted time and runs");
-        for (t, (ns, runs)) in [(0, (1_000_000, 1)), (1, (10_000_000, 2))] {
-            assert!(tiers1[t].0 - tiers0[t].0 >= ns && tiers1[t].1 - tiers0[t].1 >= runs, "tier {} totals hold the jobs", t + 1);
-        }
-        assert!(counted1.0 - counted0.0 >= 3_000_000 && counted1.1 - counted0.1 >= 1, "the counted total holds the counted job");
+        let tier = || (JOB_CPU[O3].load(Ordering::Relaxed), JOB_RUNS[O3].load(Ordering::Relaxed));
+        let (slot0, tier0) = (of_slot(), tier());
+        note_job(O3, Some(slot), 5_000_000);
+        note_job(O3, Some(slot), 5_000_000);
+        note_job(SPEC, Some(slot), 1_000_000);
+        let (slot1, tier1) = (of_slot(), tier());
+        assert_eq!([0, 1].map(|i| slot1[i] - slot0[i]), [10_000_000, 2], "the slot's O3 time and runs, no speculation");
+        assert!(tier1.0 - tier0.0 >= 10_000_000 && tier1.1 - tier0.1 >= 2, "the O3 totals hold the jobs");
         let rows = spent(usize::MAX);
-        assert!(rows[0].contains("O3 ") && rows[0].contains("counted "), "by tier first, counted builds apart: {}", rows[0]);
-        let row = format!("S{slot} O2 {:.1} ms x{} O3 {:.1} ms x{} counted {:.1} ms x{}", slot1[0] as f64 / 1e6, slot1[1], slot1[2] as f64 / 1e6, slot1[3], slot1[4] as f64 / 1e6, slot1[5]);
+        assert!(rows[0].contains("O3 "), "by tier first: {}", rows[0]);
+        let row = format!("S{slot} O3 {:.1} ms x{}", slot1[0] as f64 / 1e6, slot1[1]);
         assert!(rows.iter().any(|r| r.starts_with(&row)), "{row} in {rows:?}");
     }
 
@@ -1825,36 +1498,32 @@ mod tests {
     fn admission_order_and_waiter_promotion() {
         isolated_test!(admission_order_and_waiter_promotion);
         let mut order = [
-            (budget::BACKGROUND, heat_key(1024, false, 0, 0), 0),
-            (budget::VISIBLE, heat_key(2, false, 0, 0), 1),
-            (budget::INTERACTIVE, heat_key(0, false, 0, 0), 2),
-            (budget::VISIBLE, heat_key(64, false, 0, 0), 3),
+            (budget::BACKGROUND, 10, 0),
+            (budget::VISIBLE, 1, 1),
+            (budget::INTERACTIVE, 0, 2),
+            (budget::VISIBLE, 6, 3),
         ];
-        order.sort_by_key(|&(class, key, serial)| rank(class, key as i64, serial));
-        assert_eq!(order.map(|e| e.2), [2, 3, 1, 0], "class before heat; hot first within class");
-        assert_eq!(heat_key(16, true, 0, 0), heat_key(32, false, 0, 0), "UI boost doubles heat");
-        assert_eq!(heat_key(16, false, 4_000_000_000, 0), heat_key(32, false, 0, 0), "age prevents cold work starving");
+        order.sort_by_key(|&(class, key, serial)| rank(class, key, serial));
+        assert_eq!(order.map(|e| e.2), [2, 3, 1, 0], "class before key; the highest key first within a class");
         assert!(!eligible(budget::VISIBLE, true, 1), "burst admits only one noninteractive job");
         assert!(eligible(budget::INTERACTIVE, true, 1), "UI waiter passes the burst gate");
         assert!(eligible(budget::BACKGROUND, true, 0), "burst permits one background job");
-        assert_eq!(epoch_key(16, false, 0, 0), epoch_key(32, false, 4_000_000_000, 0), "aging is the enqueue epoch, without a refresh");
+        assert!(epoch_key(0, 0) > epoch_key(4_000_000_000, 0), "aging is the enqueue epoch, without a refresh");
         let mut q = Queue::new();
         let mut policy = Policy { noninteractive: 1, background: 1, breadth: 1, limit: 2, background_limit: 1, ..q.policy() };
-        assert_eq!(drain_blocked(budget::BACKGROUND, 1, &policy), Some("visible reserve"), "parked Background builds cannot fill the Visible drain");
-        assert_eq!(drain_blocked(budget::VISIBLE, 1, &policy), None, "Visible work passes a parked Background build");
+        assert_eq!(drain_blocked(budget::BACKGROUND, SPEC, &policy), Some("visible reserve"), "parked Background builds cannot fill the Visible drain");
+        assert_eq!(drain_blocked(budget::VISIBLE, SPEC, &policy), None, "Visible work passes a parked Background build");
         policy.noninteractive = 2;
-        assert_eq!(drain_blocked(budget::INTERACTIVE, 1, &policy), None, "first compiles retain their drain above both lower classes");
-        assert_eq!(background_drains(2, 2, 2, 3, true), None, "O3 can take the last drain beside running breadth");
-        assert_eq!(background_drains(2, 2, 3, 3, true), Some("visible reserve"), "O3 and breadth share the Background ceiling");
-        for tier in [1, 3, 5] {
+        assert_eq!(drain_blocked(budget::INTERACTIVE, SPEC, &policy), None, "first compiles retain their drain above both lower classes");
+        assert_eq!(background_drains(O3, 2, 2, 3, true), None, "O3 can take the last drain beside running breadth");
+        assert_eq!(background_drains(O3, 2, 3, 3, true), Some("visible reserve"), "O3 and breadth share the Background ceiling");
+        for tier in [SPEC, CHECK] {
             assert_eq!(background_drains(tier, 1, 2, 3, true), None, "tier {tier} can take the rounded-up half beside O3");
             assert_eq!(background_drains(tier, 2, 2, 3, true), Some("O3 first"), "tier {tier} leaves the last drain for O3");
             assert_eq!(background_drains(tier, 2, 2, 3, false), None, "tier {tier} can fill the Background width once O3 finishes");
             assert_eq!(background_drains(tier, 3, 3, 3, false), Some("visible reserve"), "tier {tier} stops at the Background ceiling");
         }
-        for tier in [0, 4] {
-            assert_eq!(background_drains(tier, 2, 2, 3, true), None, "O3 first leaves ahead work and the tick eligible");
-        }
+        assert_eq!(background_drains(TICK, 2, 2, 3, true), None, "O3 first leaves the tick eligible");
         q.push(Job::Spec(1, 10), 1);
         q.push(Job::Spec(1, 11), 2);
         q.waiters.insert((1, 11), [0, 2]);
@@ -1874,28 +1543,16 @@ mod tests {
         assert_eq!(q.entries[1].since, 2, "back in the background a job has waited since it was queued");
         q.waiters.insert((1, 11), [1, 0]);
         q.promote(1, 11);
-        let now = HeatNow { hu: None, wall: 100, tier: 0 };
-        assert_eq!(job_class(&Job::O2(1, 7, O2Kind::Normal), &now), budget::BACKGROUND, "a tier-up runs below the app's visible work");
-        assert_eq!(job_class(&Job::O3((7, 0, 0, 0)), &now), budget::BACKGROUND, "an O3 build runs below the app's visible work");
+        let now = HeatNow { hu: None, wall: 100 };
+        assert_eq!(job_class(&Job::O3((7, 0, 0)), &now), budget::BACKGROUND, "an O3 build runs below the app's visible work");
         let first = q.head(&now, Takes::ALL).expect("queued waiter can run");
-        assert_eq!(q.entries[first].class, budget::INTERACTIVE, "heat refresh preserves waiter promotion");
+        assert_eq!(q.entries[first].class, budget::INTERACTIVE, "a refresh preserves waiter promotion");
         assert_eq!(q.remove(first).job.slot(), Some((1, 11)), "queued waiter moves to the front");
         let next = q.head(&now, Takes::ALL).expect("cold work can run after the waiter");
         assert_eq!(q.remove(next).job.slot(), Some((1, 10)), "cold work remains queued after promotion");
         assert!(q.head(&now, Takes::ALL).is_none(), "both jobs were removed exactly once");
         let front = Arc::new(FrontShared::new(&Arc::new(crate::Session::default())));
         front.alive.store(true, Ordering::Release);
-        q.push(Job::Spec(1, 12), 1);
-        q.push(Job::Ahead(front.clone(), AheadWork::Slot(13)), 100);
-        q.set_ahead_class(budget::BACKGROUND);
-        assert_eq!(q.entries[q.ordered(1)[0].0].job.tier(), 3, "older cold work leads outside a UI burst");
-        q.set_ahead_class(budget::INTERACTIVE);
-        let first = q.ordered(1)[0].0;
-        assert_eq!(q.entries[first].job.tier(), 0, "a UI burst promotes the whole ahead bucket immediately");
-        assert_eq!(q.remove(first).class, budget::INTERACTIVE, "admission uses the bucket's current class");
-        q.remove(0);
-        assert_eq!(q.ahead_len, 0, "removals balance bucket accounting");
-
         crate::check::with_early_batch_for_test(front, |batch, wait| {
             let check = Job::Check(batch.clone());
             let old_headless = HEADLESS.swap(true, Ordering::Relaxed);
@@ -1921,7 +1578,7 @@ mod tests {
     #[test]
     fn retier_asks_coalesce_into_one_build() {
         isolated_test!(retier_asks_coalesce_into_one_build);
-        let ask = |q: &mut Queue, id: u32, at: u64| { q.push(Job::O3((id, super::super::Q_RETIER, at, 0)), at); };
+        let ask = |q: &mut Queue, id: u32, at: u64| { q.push(Job::O3((id, super::super::Q_RETIER, at)), at); };
         let mut q = Queue::new();
         // (the holds of now: before the first present, or after it outside a UI episode)
         let (quiet, max) = retier_holds();
@@ -1957,32 +1614,13 @@ mod tests {
         assert!(q.held.is_empty(), "removals balance the held list");
     }
 
-    /// A slot that goes on to its counted or O3 build loses its queued O2 build of running code,
-    /// not the builds that do something else; among equally hot builds the small ones go first, and
-    /// age still lifts a large one past newcomers.
+    /// Among entries of one age the small builds go first, and age still lifts a large one past
+    /// newcomers.
     #[test]
-    fn superseded_o2_builds_leave_and_size_orders_equal_heat() {
-        isolated_test!(superseded_o2_builds_leave_and_size_orders_equal_heat);
-        let mut q = Queue::new();
-        q.push(Job::O2(1, 7, O2Kind::Normal), 1);
-        q.push(Job::O2(1, 7, O2Kind::Verified), 2);
-        q.push(Job::O2(1, 8, O2Kind::Normal), 3);
-        q.push(Job::O2(1, 9, O2Kind::Base), 4);
-        q.waiters.insert((1, 9), [1, 0]);
-        q.promote(1, 9);
-        assert!(q.cancel_o2((1, 7)), "the slot's O2 build goes");
-        assert!(!q.cancel_o2((1, 7)), "once");
-        assert!(!q.cancel_o2((1, 9)), "a build a thread waits for stays");
-        let mut left: Vec<(u32, bool)> = q.entries.iter().map(|e| (e.slot.unwrap().1, matches!(e.job, Job::O2(_, _, O2Kind::Verified)))).collect();
-        left.sort_unstable();
-        assert_eq!(left, [(7, true), (8, false), (9, false)]);
-        while !q.entries.is_empty() { q.remove(0); }
-
-        assert!(epoch_key(1024, false, 0, 40) > epoch_key(1024, false, 0, 4000), "equal heat: the small build first");
-        assert!(heat_key(1024, false, 0, 40) > heat_key(1024, false, 0, 4000));
-        assert_eq!(epoch_key(1024, false, 0, 0), epoch_key(1024, false, 0, 32), "no size below 32 instructions");
-        assert!(epoch_key(2048, false, 0, 100) < epoch_key(1 << 20, false, 0, 4000), "heat still counts for more than size");
-        assert!(epoch_key(1024, false, 0, 4000) > epoch_key(1024, false, 8_000_000_000, 40), "a large build 8 s older goes first: it never starves");
+    fn size_orders_equal_ages() {
+        assert!(epoch_key(0, 40) > epoch_key(0, 4000), "equal age: the small build first");
+        assert_eq!(epoch_key(0, 0), epoch_key(0, 32), "no size below 32 instructions");
+        assert!(epoch_key(0, 4000) > epoch_key(8_000_000_000, 40), "a large build 8 s older goes first: it never starves");
     }
 
     /// A drain the OS refuses a thread (a memory limit on the process: a tests/ui check under the
@@ -2034,14 +1672,14 @@ mod tests {
     #[test]
     fn idle_workers_start_tier_ups_only() {
         let mut q = Queue::new();
-        let now = HeatNow { hu: None, wall: 100, tier: 0 };
+        let now = HeatNow { hu: None, wall: 100 };
         q.push(Job::Spec(1, 20), 1);
-        q.push(Job::O2(1, 21, O2Kind::Normal), 2);
+        q.push(Job::O3((21, 0, 2)), 2);
         let drains = DrainsNow { cores: 2, started: 2, idle: 1, idle_limit: 1 };
         let tier_up = q.head(&now, drains.takes(Kind::Idle)).expect("an idle worker has a tier-up to start");
-        assert_eq!(q.entries[tier_up].job.tier(), 1, "an idle worker starts the O2 build");
+        assert_eq!(q.entries[tier_up].job.tier(), O3, "an idle worker starts the O3 build");
         let other = q.head(&now, drains.takes(Kind::Back)).expect("a worker kept out of the idle policy has work");
-        assert_eq!(q.entries[other].job.tier(), 3, "it starts the speculative build, not the tier-up");
+        assert_eq!(q.entries[other].job.tier(), SPEC, "it starts the speculative build, not the tier-up");
         q.remove(other);
         assert!(q.head(&now, drains.takes(Kind::Back)).is_none(), "the tier-up waits for an idle worker");
         assert!(q.first().is_some(), "which some worker may start: one of the other kind is woken");
@@ -2081,11 +1719,11 @@ mod tests {
         for started in [1, 2, 3, 4] {
             for idle_limit in [0, 1, 2] {
                 let mut d = DrainsNow { cores: 2, started, idle: 0, idle_limit };
-                assert!(!d.go_idle(Kind::Fore, 1) && !d.go_idle(Kind::Back, 0));
+                assert!(!d.go_idle(Kind::Fore, O3) && !d.go_idle(Kind::Back, SPEC));
                 loop {
                     assert!(d.idle < started.min(d.cores), "one Back drain stays out of idle");
                     for class in [budget::INTERACTIVE, budget::VISIBLE, budget::BACKGROUND] {
-                        for tier in [0, 1] {
+                        for tier in [SPEC, O3] {
                             let takes = |kind| d.takes(kind).takes(tier, class);
                             assert_eq!(takes(Kind::Fore), class != budget::BACKGROUND);
                             assert_eq!(takes(Kind::Idle), is_tier_up(tier));
@@ -2094,37 +1732,11 @@ mod tests {
                             assert!(takes(Kind::Back) || (started > 2 && takes(Kind::Fore)) || (d.idle > 0 && takes(Kind::Idle)));
                         }
                     }
-                    if !d.go_idle(Kind::Back, 1) { break; }
+                    if !d.go_idle(Kind::Back, O3) { break; }
                     d.idle += 1;
                 }
             }
         }
-    }
-
-    #[test]
-    fn startup_spec_reuses_a_promoted_slot_in_the_same_front() {
-        let mut q = Queue::new();
-        let session = Arc::new(crate::Session::default());
-        let front = Arc::new(FrontShared::new(&session));
-        let other = Arc::new(FrontShared::new(&session));
-        for f in [&front, &other] { f.alive.store(true, Ordering::Release); }
-        q.push(Job::Ahead(front.clone(), AheadWork::Slot(7)), 1);
-        q.push(Job::Ahead(other.clone(), AheadWork::Slot(7)), 2);
-        let slot = q.entries[0].slot.unwrap();
-        q.waiters.insert(slot, [1, 0]);
-        q.promote(slot.0, slot.1);
-        let serial = q.entries[0].serial;
-        q.push(Job::Ahead(front.clone(), AheadWork::StartupSpec(7)), 3);
-        assert_eq!(q.entries.len(), 2);
-        let entry = &q.entries[q.indices[&serial]];
-        assert!(entry.promoted);
-        assert!(matches!(&entry.job, Job::Ahead(f, AheadWork::StartupSpec(7)) if Arc::ptr_eq(f, &front)));
-        assert!(q.entries.iter().any(|e| matches!(&e.job, Job::Ahead(f, AheadWork::Slot(7)) if Arc::ptr_eq(f, &other))));
-        assert_eq!(q.plan[0].iter().map(BTreeSet::len).sum::<usize>(), 2);
-        q.end_wait(slot.0, slot.1, 0);
-        while !q.entries.is_empty() { q.remove(0); }
-        assert_eq!(q.ahead_len, 0);
-        assert!(q.plan[0].iter().all(BTreeSet::is_empty));
     }
 
     /// At the quit the compiles queued and not started go, but one a thread waits for; the O3
@@ -2133,13 +1745,11 @@ mod tests {
     #[test]
     fn a_quit_drops_the_queued_compiles_nobody_waits_for() {
         let mut q = Queue::new();
-        let front = Arc::new(FrontShared::new(&Arc::new(crate::Session::default())));
-        front.alive.store(true, Ordering::Release);
-        q.push(Job::Ahead(front.clone(), AheadWork::Slot(30)), 1);
-        q.push(Job::O2(1, 31, O2Kind::Normal), 2);
+        q.push(Job::Spec(1, 30), 1);
+        q.push(Job::Spec(1, 31), 2);
         q.push(Job::Spec(1, 32), 3);
-        q.push(Job::O2(1, 33, O2Kind::Normal), 4);
-        q.push(Job::O3((34, 0, 0, 0)), 5);
+        q.push(Job::Spec(1, 33), 4);
+        q.push(Job::O3((34, 0, 0)), 5);
         q.push(Job::Tick, 6);
         q.waiters.insert((1, 33), [1, 0]);
         q.promote(1, 33);
@@ -2148,37 +1758,27 @@ mod tests {
         let taken = q.indices[&serials[0]];
         q.remove(taken);
         let gone = q.quit_drop(&serials);
-        assert_eq!(gone.len(), 2, "the queued checks ahead, O2 and speculative builds nobody waits for are dropped, once");
+        assert_eq!(gone.len(), 2, "the queued speculative builds nobody waits for are dropped, once");
         let left: Vec<usize> = q.entries.iter().map(|e| e.job.tier()).collect();
-        assert_eq!(left.len(), 3, "the waited-for O2 build, the O3 tier-up and the tick stay: {left:?}");
+        assert_eq!(left.len(), 3, "the waited-for build, the O3 tier-up and the tick stay: {left:?}");
         assert!(q.entries.iter().any(|e| e.job.slot() == Some((1, 33))), "a compile a thread waits for stays queued");
         assert!(q.entries.iter().any(|e| matches!(e.job, Job::O3(..))), "a queued O3 tier-up stays for the exit's verdicts");
-        assert_eq!(q.ahead_len, 0, "the dropped check ahead leaves the bucket accounting balanced");
-        q.push(Job::O2(1, 35, O2Kind::Normal), 7);
+        q.push(Job::Spec(1, 35), 7);
         q.push(Job::Spec(1, 36), 8);
-        q.push(Job::Ahead(front, AheadWork::Slot(37)), 9);
         assert_eq!(q.entries.len(), 3, "after the quit nothing nobody waits for is queued");
         q.waiters.insert((1, 38), [1, 0]);
-        q.push(Job::O2(1, 38, O2Kind::Normal), 10);
+        q.push(Job::Spec(1, 38), 10);
         assert_eq!(q.entries.len(), 4, "a compile a thread waits for is still queued");
     }
 }
 
-static LOOKS_GONE: AtomicBool = AtomicBool::new(false);
-
-/// Release unused burst results once no ahead job can still publish into them. The startup's
-/// look-ahead still queued goes when the startup ends.
+/// Release unused burst results once no build holding its fronts can still publish into them.
 pub(super) fn cleanup_ahead() {
     if startup_phase() { return; }
-    if !LOOKS_GONE.swap(true, Ordering::Relaxed) {
-        retain(|job| !matches!(job, Job::Ahead(_, AheadWork::Look(..) | AheadWork::Leaf(_) | AheadWork::StartupSpec(_))));
-    }
     // (between the UI's bursts, or past the startup of a program that never presents)
     if ahead_phase() && ahead_burst() { return; }
     let front = LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
     let Some(front) = front else { return };
-    let q = lock();
-    if q.entries.iter().any(|e| e.job.tier() == 0) || q.running.iter().any(|r| r.tier == 0) { return; }
     // (not what a background build checked and lowered for its own take: its bodies are published
     // under the claim lock, its lowerings under the map's)
     let (keys, unused) = {
@@ -2192,7 +1792,6 @@ pub(super) fn cleanup_ahead() {
         let mut lowered = front.lowered.lock().unwrap_or_else(|e| e.into_inner());
         if fronts_held() { Default::default() } else { std::mem::take(&mut *lowered) }
     };
-    drop(q);
     lowered_end();
     if !keys.is_empty() {
         AHEAD_DROPPED.fetch_add(unused.len() as u64, Ordering::Relaxed);
@@ -2208,10 +1807,8 @@ pub(crate) unsafe fn reset_statics() {
     reset(&COUNTS, [const { AtomicUsize::new(0) }; TIERS]);
     reset(&REACH_QUEUED, AtomicUsize::new(0));
     reset(&RUNNING, [const { AtomicUsize::new(0) }; TIERS]);
-    reset(&O2_NON_VERIFIED, AtomicUsize::new(0));
     reset(&JOB_CPU, [const { AtomicU64::new(0) }; TIERS]);
     reset(&JOB_RUNS, [const { AtomicU64::new(0) }; TIERS]);
-    reset(&COUNTED_CPU, [const { AtomicU64::new(0) }; 2]);
     reset(&HELD_NS, [const { [const { AtomicU64::new(0) }; HOLD_REASONS.len()] }; 2]);
     reset(&HELD_QUEUED_NS, [const { [const { AtomicU64::new(0) }; HOLD_REASONS.len()] }; 2]);
     reset(&SLOT_CPU, relax_session::sync::Mutex::new(None));
@@ -2224,8 +1821,4 @@ pub(crate) unsafe fn reset_statics() {
     reset(&DRAINS, Drains::new());
     reset(&DRAINS_BACK, AtomicUsize::new(0));
     reset(&LOCK_MAX_NS, AtomicU64::new(0));
-    reset(&AHEAD_INBOX, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&AHEAD_PENDING, AtomicBool::new(false));
-    reset(&LOOKS_GONE, AtomicBool::new(false));
-    reset(&QUITTING, AtomicBool::new(false));
 }

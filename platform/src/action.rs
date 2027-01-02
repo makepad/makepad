@@ -139,12 +139,15 @@ impl<T: ActionTrait + ActionDefaultRef> ActionCastRef<T>
 }
 
 impl Cx {
-    pub fn handle_action_receiver(&mut self) {
-        // what other threads posted waits for `Event::Startup` (which a background launch holds
-        // back); its delivery signals the actions then
-        if !self.started {
-            return;
+    /// Event-loop pump: actions posted from other threads wait for `Event::Startup` (which a
+    /// background launch holds back); its delivery signals the actions then.
+    pub(crate) fn pump_action_receiver_if_started(&mut self) {
+        if self.started {
+            self.handle_action_receiver();
         }
+    }
+
+    pub fn handle_action_receiver(&mut self) {
         let mut app_opens = Vec::new();
         while let Ok(action) = self.action_receiver.try_recv() {
             if let Some(open) = (&*action as &dyn ActionTrait).downcast_ref::<AppOpenPosted>() {
@@ -287,15 +290,26 @@ impl Cx {
     /// If you *do* want some or all of the returned `actions` to be delivered
     /// to other widgets in the UI tree, you can call `extend_actions()` to enqueue them
     /// back into the set of existing actions.
+    ///
+    /// If `f` panics, the actions queued before the call are kept, ahead of those it emitted.
     pub fn capture_actions<F>(&mut self, f: F) -> ActionsBuf
     where
         F: FnOnce(&mut Cx),
     {
-        let mut actions = Vec::new();
-        std::mem::swap(&mut self.new_actions, &mut actions);
-        f(self);
-        std::mem::swap(&mut self.new_actions, &mut actions);
-        actions
+        struct Restore<'a> {
+            cx: &'a mut Cx,
+            before: ActionsBuf,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.before.append(&mut self.cx.new_actions);
+                std::mem::swap(&mut self.cx.new_actions, &mut self.before);
+            }
+        }
+        let before = std::mem::take(&mut self.new_actions);
+        let restore = Restore { cx: self, before };
+        f(&mut *restore.cx);
+        std::mem::take(&mut restore.cx.new_actions)
     }
 }
 
@@ -321,5 +335,37 @@ mod tests {
         assert_eq!(received, [0, 1, 2, 3]);
         drop(receiver);
         assert!(!sink.post(Box::new(4u32)), "the Cx is gone");
+    }
+
+    /// Direct `handle_action_receiver` drains posted actions even on a bare `Cx` that never ran
+    /// `Event::Startup`, while the event-loop pump holds them until `Event::Startup`.
+    #[test]
+    fn direct_handle_action_receiver_delivers_without_startup_while_event_loop_pump_waits() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen_cb = seen.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    if let Some(&n) = action.downcast_ref::<u32>() {
+                        seen_cb.lock().unwrap().push(n);
+                    }
+                }
+            }
+        }));
+        let (sender, receiver) = channel::<ActionSend>();
+        cx.action_receiver = receiver;
+
+        sender.send(Box::new(1u32)).unwrap();
+        cx.pump_action_receiver_if_started();
+        assert!(seen.lock().unwrap().is_empty(), "event-loop pump waits for Startup");
+
+        cx.handle_action_receiver();
+        assert_eq!(*seen.lock().unwrap(), [1], "direct call delivers without Startup");
+
+        sender.send(Box::new(2u32)).unwrap();
+        cx.call_event_handler(&Event::Startup);
+        cx.pump_action_receiver_if_started();
+        assert_eq!(*seen.lock().unwrap(), [1, 2], "event-loop pump delivers once started");
     }
 }

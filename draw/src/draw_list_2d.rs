@@ -1,3 +1,4 @@
+#![cfg_attr(relax, relax(hot))]
 #![allow(clippy::result_unit_err)]
 
 use crate::makepad_platform::recording_buffer::RecordingBuffer;

@@ -43,8 +43,8 @@ const COPIES: [(i64, i64, u32); 14] = [(1, 3, 1), (7, 9, 3), (13, 17, 7), (24, 4
 fn build() -> Func {
     let mut f = Func::new("slot_address".into(), 0);
     let (input, output) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![input, output];
-    f.rets = vec![Cls::I];
+    f.set_params([input, output]);
+    f.set_rets([Cls::I]);
     let (sa, sb) = (f.slot(N as u32, 16), f.slot(N as u32, 16));
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
     let mut insts = vec![Inst::SlotAddr(a, sa), Inst::SlotAddr(b, sb)];
@@ -59,7 +59,8 @@ fn build() -> Func {
         insts.push(Inst::Copy(from, src, n));
         insts.push(Inst::Copy(mid, to, n));
         // black_box: a call to the allocator with a `nop`
-        insts.push(Inst::Call(Callee::Asm(Box::new(nop())), vec![input], Vec::new()));
+        let asm = f.ops.new_asm(nop());
+        insts.push(f.ops.call(Callee::Asm(asm), [input], []));
         insts.push(Inst::IBinI(IOp::Add, U, dst, output, at));
         insts.push(Inst::Copy(dst, mid, n));
         kept.push(mid);
@@ -83,9 +84,8 @@ fn build() -> Func {
     let out = f.vreg(Cls::I);
     insts.push(Inst::IBin(IOp::Add, U, out, r, dist));
     let b0 = f.block() as usize;
-    f.blocks[b0].pos = vec![0; insts.len()];
-    f.blocks[b0].insts = insts;
-    f.blocks[b0].term = Term::Ret(vec![out]);
+    f.blocks.at_mut(b0).set_insts(insts, 0);
+    f.blocks[b0].term = Term::Ret1(out);
     f.verify().unwrap();
     f
 }
@@ -145,9 +145,9 @@ fn slot_addresses_copy_the_same_bytes_without_registers() {
     let f = regalloc::own_slot_bases(&o, &build()).expect("sums of a slot's address");
     f.verify().unwrap();
     let al = regalloc::allocate(&o, &f, &cfg);
-    let slots: Vec<VReg> = f.blocks[0].insts.iter().filter_map(|i| match i { Inst::SlotAddr(d, _) => Some(*d), _ => None }).collect();
+    let slots: Vec<VReg> = f.blocks.insts(0).iter().filter_map(|i| match i { Inst::SlotAddr(d, _) => Some(*d), _ => None }).collect();
     let mut sums = 0;
-    for i in &f.blocks[0].insts {
+    for i in f.blocks.insts(0) {
         if let Inst::IBinI(IOp::Add, _, d, base, k) = i {
             if slots.contains(base) && *k != 72 {
                 sums += 1;

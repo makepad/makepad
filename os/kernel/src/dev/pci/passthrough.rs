@@ -7,11 +7,11 @@
 
 use super::*;
 use crate::arch::x86_64::{self, iommu, KLock};
-use crate::sched::{self, futex::futex_wait};
+use crate::sched::futex::futex_wait;
 use core::sync::atomic::AtomicU64;
 use makepad_os_core::{
     abi::PhysMemKind, hal::PhysAddr, hv::{HvPciInfo, NestedRange, HV_MAX_VMS, HV_PCI_IRQ_BITS},
-    pci::{assignment, reset::{self, Reset}}, safe_hw::poll_bounded,
+    pci::{assignment, reset::{self, Reset}},
 };
 
 /// An epoch transition and the first software reservation exclude each other.
@@ -70,7 +70,7 @@ struct Signal {
     seq: AtomicU32,
 }
 
-const _: () = assert!(idt::MSIX_VECTORS == HV_PCI_IRQ_BITS);
+const _: () = assert!(idt::MSIX_VECTORS >= HV_PCI_IRQ_BITS);
 static SIGNALS: [Signal; HV_MAX_VMS] = [const { Signal {
     token: KLock::new(0), pending: AtomicU32::new(0), seq: AtomicU32::new(0),
 } }; HV_MAX_VMS];
@@ -113,25 +113,10 @@ pub(crate) fn wait(vm_id: u32, token: u64) -> Result<u32, HalError> {
     }
 }
 
-// Request only after source masking, remapping invalidations and write
-// drainage. The boot APIC dispatches this below every MSI-X priority class.
-static DRAIN: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn on_drain() {
-    let _ = DRAIN.compare_exchange(1, 2, Ordering::Release, Ordering::Relaxed);
-}
-
+/// Request only after source masking, remapping invalidations and write drainage. Assigned
+/// vectors always target the boot core. A failed drain prevents their reuse.
 fn drain_handlers() -> Result<(), HalError> {
-    // At most one outstanding fence. An earlier IPI cannot acknowledge a
-    // later barrier. A failed drain prevents reuse of the affected vectors.
-    let mut sent = false;
-    poll_bounded(time::monotonic_ns, 2_000_000_000, 10_000_000, || {
-        if !sent && DRAIN.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            sent = true;
-            apic::send_ipi(0, idt::VEC_PCI_DRAIN);
-        }
-        Ok((sent && DRAIN.compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()).then_some(()))
-    }, sched::yield_now).map_err(|_| HalError::Io)
+    if idt::drain_core(0) { Ok(()) } else { Err(HalError::Io) }
 }
 
 struct Group {
@@ -373,10 +358,11 @@ impl Device {
 /// Bound the self-test before it enters the PAL's blocking wait.
 #[cfg(feature = "selftest")]
 pub(crate) fn await_test_irq(vm_id: u32) -> Result<(), HalError> {
+    use makepad_os_core::safe_hw::poll_bounded;
     let signal = SIGNALS.get(vm_id.wrapping_sub(1) as usize).ok_or(HalError::NotFound)?;
     poll_bounded(time::monotonic_ns, 2_000_000_000, 10_000_000, || {
         Ok((signal.pending.load(Ordering::Acquire) != 0).then_some(()))
-    }, sched::yield_now).map_err(|_| HalError::Io)
+    }, crate::sched::yield_now).map_err(|_| HalError::Io)
 }
 
 /// Exercise the physical vector path with a boot-CPU IPI only. No PCI

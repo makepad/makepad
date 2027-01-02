@@ -195,7 +195,7 @@ pub fn checkout_at_or_above(start: &Path) -> Option<PathBuf> {
 }
 
 /// The manifest that holds `app`'s package, relative to the checkout root.
-fn package_manifest(app: &AppTarget) -> String {
+pub fn package_manifest(app: &AppTarget) -> String {
     app.manifest.map(str::to_string).unwrap_or_else(|| format!("{}/Cargo.toml", app.dir))
 }
 

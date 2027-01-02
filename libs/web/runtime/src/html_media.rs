@@ -19,6 +19,7 @@ use crate::scripts::ReadyState;
 use crate::session::{Events, PageSession};
 use crate::tree_build::Videos;
 use crate::{ResourceOp, RuntimeConfig, RuntimeEvent};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, JsContext, JsException, JsValue, ObjId, PropFlags};
@@ -78,6 +79,7 @@ pub(crate) struct SourceBufferRecord {
     pub obj: ObjId,
     /// Last snapshot returned by `SourceBuffer.buffered`.
     pub buffered: Option<ObjId>,
+    pub append_promise: Option<Capability>,
 }
 
 /// Sorted, disjoint playback intervals. The active interval is normally
@@ -366,7 +368,7 @@ struct MediaRangeLoad {
 }
 
 impl MediaRangeLoad {
-    fn validate(&mut self, url: &Url, headers: &[(String, String)], length: usize) -> Option<(u64, u64)> {
+    fn validate(&mut self, url: &Url, headers: &[(CompactStr, CompactStr)], length: usize) -> Option<(u64, u64)> {
         let request = self.requested.take()?;
         let header = |key: &str| {
             let mut values = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
@@ -502,16 +504,20 @@ impl MediaPlayerState {
         if self.playback_rate > 0.0 { self.playback_rate.clamp(0.0625, 16.0) } else { 0.0 }
     }
 
-    fn install_session(&mut self, session: Option<Box<dyn MediaDecoderSession>>) {
+    fn open_session(&mut self, config: &RuntimeConfig) {
+        let Some(backend) = &config.media_backend else { return };
+        let wake: Arc<dyn Fn() + Send + Sync> = config.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
+        let Ok(mut session) = backend.create_session(self.video_handle, wake) else { return };
+        if self.audio_tap.is_some() { session.set_audio_tap(self.audio_tap.clone()); }
         // A reused mixer voice carries its own generation. Seek and playback
         // must agree with the decoder even on the first frame of a new source.
-        if let Some(clock) = session.as_ref().and_then(|s| s.audio_clock()) {
+        if let Some(clock) = session.audio_clock() {
             self.seek_generation = clock.generation;
         }
         self.video_suspended = false;
         self.surface = None;
         self.surface_requested = false;
-        self.session = session;
+        self.session = Some(session);
     }
 
     fn close_session(&mut self) {
@@ -530,12 +536,7 @@ pub(crate) struct MediaPlaybackHost {
     pub removed_source_buffers: HashSet<u64>,
     /// `(node, source, load generation)` waiting to open on the next turn.
     pub pending_attach: Vec<(NodeId, u64, u64)>,
-    /// `(node, load generation, source)` whose resource selection waits for a stable state.
-    /// The source is what the `src` object URL named when the load began: revoking the URL
-    /// afterwards does not take it back.
-    pending_select: Vec<(NodeId, u64, Option<u64>)>,
-    /// A microtask that runs `pending_select` is queued.
-    select_queued: bool,
+    pending_select: Vec<PendingSelect>,
     pub sb_lists: HashMap<u64, (u64, bool)>, pub media_source_urls: HashMap<String, u64>,
     pub time_ranges: HashMap<u64, Vec<(f64, f64)>>, pub media_errors: HashMap<u64, (u16, String)>,
     pub playback_qualities: HashMap<u64, (f64, u32, u32, u32)>, pub players: HashMap<NodeId, MediaPlayerState>,
@@ -545,7 +546,7 @@ pub(crate) struct MediaPlaybackHost {
     pub pending_host_events: VecDeque<(ObjId, &'static str)>, pub pending_node_events: VecDeque<(NodeId, &'static str)>,
     pub pending_track_ops: VecDeque<TrackOp>,
     pub pending_sb_ops: VecDeque<(u64, u64)>, pub pending_fetches: HashMap<u64, (NodeId, u64, Option<bool>)>,
-    pub pending_play_settles: Vec<(Capability, Option<(&'static str, &'static str)>)>,
+    pub pending_media_settles: Vec<(Capability, Option<(&'static str, &'static str)>)>,
     /// Frame callbacks that are due, with the timing of the frame each reports.
     pub pending_vfcs: Vec<DueVideoFrameCallback>,
     /// The display beat, for the time a frame handed over now is expected on screen.
@@ -563,12 +564,12 @@ impl MediaPlaybackHost {
     pub fn new(config: &RuntimeConfig) -> Self {
         let codec_support = config.media_backend.as_ref().map_or_else(MediaCodecSupport::default, |b| b.capabilities());
         Self {
-            codec_support, media_sources: HashMap::new(), source_buffers: HashMap::new(), removed_source_buffers: HashSet::new(), pending_attach: Vec::new(), pending_select: Vec::new(), select_queued: false, sb_lists: HashMap::new(),
+            codec_support, media_sources: HashMap::new(), source_buffers: HashMap::new(), removed_source_buffers: HashSet::new(), pending_attach: Vec::new(), pending_select: Vec::new(), sb_lists: HashMap::new(),
             media_source_urls: HashMap::new(), time_ranges: HashMap::new(), media_errors: HashMap::new(),
             playback_qualities: HashMap::new(), players: HashMap::new(), position_task: 0, idl_handlers: HashMap::new(),
             pending_host_events: VecDeque::new(), pending_node_events: VecDeque::new(), pending_track_ops: VecDeque::new(), text_track_api: None,
             pending_sb_ops: VecDeque::new(), pending_fetches: HashMap::new(),
-            pending_play_settles: Vec::new(), pending_vfcs: Vec::new(), display: DisplayBeats::default(), sblist_handler: None,
+            pending_media_settles: Vec::new(), pending_vfcs: Vec::new(), display: DisplayBeats::default(), sblist_handler: None,
             pending_video: Vec::new(),
             scanned_initial_media: false, yt: Default::default(), tab_muted: false, stream_players: Default::default(), handles: Vec::new(),
         }
@@ -583,7 +584,7 @@ impl MediaPlaybackHost {
 
     pub fn has_pending_work(&self) -> bool {
         !self.pending_host_events.is_empty() || !self.pending_node_events.is_empty() || !self.pending_track_ops.is_empty()
-            || !self.pending_sb_ops.is_empty() || !self.pending_play_settles.is_empty() || !self.pending_vfcs.is_empty()
+            || !self.pending_sb_ops.is_empty() || !self.pending_media_settles.is_empty() || !self.pending_vfcs.is_empty()
             || !self.pending_attach.is_empty() || !self.pending_select.is_empty()
             || mse_worker::has_pending_work(self)
             || self.players.iter().any(|(&node, p)| {
@@ -669,6 +670,7 @@ impl MediaPlaybackHost {
         for sb in self.source_buffers.values() {
             if self.media_sources.contains_key(&sb.ms_id) { tr.mark_obj(sb.obj); }
             if let Some(obj) = sb.buffered { tr.mark_obj(obj); }
+            if let Some(cap) = sb.append_promise { cap.trace(tr); }
         }
         for &o in self.idl_handlers.values() { tr.mark_obj(o); }
         for r in &self.handles { tr.mark_obj(r.obj); }
@@ -688,7 +690,7 @@ impl MediaPlaybackHost {
             for cap in &p.play_promises { cap.trace(tr); }
             for &(_, (_, cb)) in &p.vfc_callbacks.0 { tr.mark_obj(cb); }
         }
-        for (cap, _) in &self.pending_play_settles { cap.trace(tr); }
+        for (cap, _) in &self.pending_media_settles { cap.trace(tr); }
         for due in &self.pending_vfcs { tr.mark_obj(due.callback.1); }
         self.yt.trace(tr); self.stream_players.trace(tr);
     }
@@ -704,7 +706,7 @@ impl MediaPlaybackHost {
         self.pending_node_events.retain(|(n, _)| !freed.contains(n));
         self.pending_vfcs.retain(|due| !freed.contains(&due.node));
         self.pending_fetches.retain(|_, (n, ..)| !freed.contains(n));
-        self.pending_select.retain(|(n, ..)| !freed.contains(n));
+        self.pending_select.retain(|s| !freed.contains(&s.node));
         for node in freed {
             let key_hi = u64::from(node.0.get()) | (1u64 << 63);
             self.idl_handlers.retain(|&(k, _), _| k != key_hi);
@@ -718,6 +720,22 @@ impl MediaPlaybackHost {
             }
         }
     }
+    /// Chunk appends report completion by promise. The byte stream methods and
+    /// range removal report the same outcome through update events.
+    pub(crate) fn finish_sb_update(&mut self, sb: u64, event: &'static str) {
+        let Some(record) = self.source_buffers.get_mut(&sb) else { return };
+        if let Some(cap) = record.append_promise.take() {
+            let error = match event {
+                "update" => None,
+                "abort" => Some(("AbortError", "The append was aborted")),
+                _ => Some(("EncodingError", "Cannot append encoded chunks")),
+            };
+            self.pending_media_settles.push((cap, error));
+        } else {
+            self.pending_host_events.extend([(record.obj, event), (record.obj, "updateend")]);
+        }
+    }
+
     /// MSE detach: the source closes and loses its duration and buffers.
     pub fn detach_media_source(&mut self, ms_id: u64) {
         let Some(ms) = self.media_sources.get_mut(&ms_id) else { return };
@@ -730,8 +748,8 @@ impl MediaPlaybackHost {
         let removed = std::mem::take(&mut ms.state.source_buffers);
         self.pending_sb_ops.retain(|&(source, _)| source != ms_id);
         for sb in &removed {
+            if sb.updating { self.finish_sb_update(sb.id, "abort"); }
             let Some(record) = self.source_buffers.remove(&sb.id) else { continue };
-            if sb.updating { self.pending_host_events.extend([(record.obj, "abort"), (record.obj, "updateend")]); }
             self.removed_source_buffers.insert(sb.id);
             self.pending_track_ops.push_back(TrackOp::Remove(record.obj));
         }
@@ -755,11 +773,11 @@ impl MediaPlaybackHost {
             videos.remove(&node);
             events_out.push(RuntimeEvent::Resource(ResourceOp::RemoveVideo { handle: p.video_handle }));
         }
-        self.pending_attach.clear(); self.pending_select.clear(); self.select_queued = false; self.text_track_api = None;
+        self.pending_attach.clear(); self.pending_select.clear(); self.text_track_api = None;
         self.handles.clear();
         self.media_sources.clear(); self.source_buffers.clear(); self.removed_source_buffers.clear(); self.sb_lists.clear(); self.media_source_urls.clear();
         self.pending_host_events.clear(); self.pending_node_events.clear(); self.pending_track_ops.clear(); self.pending_sb_ops.clear();
-        self.pending_fetches.clear(); self.pending_play_settles.clear(); self.pending_vfcs.clear();
+        self.pending_fetches.clear(); self.pending_media_settles.clear(); self.pending_vfcs.clear();
         self.pending_video.clear();
     }
 }
@@ -884,17 +902,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             Ok(vm.new_string(state.unwrap_or(if raw.is_empty() { "auto" } else { "metadata" })))
         })),
         Some(|cx, t, a| { let s = cx.to_string(arg(a, 0))?.to_string(); with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; ce_attr(h, n, "preload", Some(&s)); Ok(JsValue::UNDEFINED) }) }));
-    accessor(vm, media, "crossOrigin",
-        Some(|cx, t, _| with_host(cx, |vm, h| {
-            let n = media_node(vm, h, t)?;
-            let state = h.page.dom.get_attr(n, "crossorigin")
-                .map(|s| if s.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" });
-            Ok(state.map_or(JsValue::NULL, |s| vm.new_string(s)))
-        })),
-        Some(|cx, t, a| {
-            let s = if arg(a, 0).is_null() { None } else { Some(cx.to_string(arg(a, 0))?.to_string()) };
-            with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; ce_attr(h, n, "crossorigin", s.as_deref()); Ok(JsValue::UNDEFINED) })
-        }));
     install_text_tracks(vm, h);
 
     let video = h.proto(vm, "HTMLVideoElement");
@@ -903,8 +910,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         let s = cx.to_string(arg(a, 0))?.to_string();
         with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; ce_attr(h, n, "poster", Some(&s)); attr_changed(h, n, "poster"); Ok(JsValue::UNDEFINED) })
     }));
-    accessor(vm, video, "width", Some(|cx, t, _| uint_attr_get(cx, t, "width")), Some(|cx, t, a| uint_attr_set(cx, t, "width", arg(a, 0))));
-    accessor(vm, video, "height", Some(|cx, t, _| uint_attr_get(cx, t, "height")), Some(|cx, t, a| uint_attr_set(cx, t, "height", arg(a, 0))));
     method(vm, video, "getVideoPlaybackQuality", 0, |cx, t, _| with_host(cx, |vm, h| {
         let (n, now) = (video_node(vm, h, t)?, h.clock.coarsened_now());
         let (tot, drop, corr) = h.media_playback.players.get(&n).map_or((0, 0, 0), |p| {
@@ -986,9 +991,7 @@ fn media_ro(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
 fn url_attr_get(cx: &mut JsContext, t: JsValue, attr: &str) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let n = media_node(vm, h, t)?;
-        let raw = h.page.dom.get_attr(n, attr).unwrap_or("");
-        if raw.is_empty() { return Ok(vm.new_string("")); }
-        Ok(vm.new_string(&Url::parse_with_base(raw, &media_base(h, n)).map_or_else(|_| raw.to_string(), |u| u.to_string())))
+        Ok(vm.new_string(&crate::elem_bindings::reflected_url(h, n, attr)))
     })
 }
 
@@ -1024,8 +1027,6 @@ pub(crate) fn media_node(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<NodeI
 
 fn bool_attr_get(cx: &mut JsContext, t: JsValue, attr: &str) -> JsResult<JsValue> { with_host(cx, |vm, h| Ok(JsValue::from_bool(h.page.dom.has_attr(media_node(vm, h, t)?, attr)))) }
 fn bool_attr_set(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue) -> JsResult<JsValue> { let on = cx.vm.truthy(v); with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; ce_attr(h, n, attr, on.then_some("")); attr_changed(h, n, attr); Ok(JsValue::UNDEFINED) }) }
-fn uint_attr_get(cx: &mut JsContext, t: JsValue, attr: &str) -> JsResult<JsValue> { with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; Ok(JsValue::number(f64::from(h.page.dom.get_attr(n, attr).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)))) }) }
-fn uint_attr_set(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue) -> JsResult<JsValue> { let nv = cx.to_uint32(v)?; with_host(cx, |vm, h| { let n = media_node(vm, h, t)?; ce_attr(h, n, attr, Some(&nv.to_string())); Ok(JsValue::UNDEFINED) }) }
 
 /// Round the page clock back to nanoseconds so adjacent played ranges meet.
 pub(crate) fn media_clock_ns(ms: f64) -> u64 { (ms * 1_000_000.0).round() as u64 }
@@ -1051,9 +1052,14 @@ pub(crate) fn update_video_picture(h: &mut WebHost, node: NodeId, frame: Option<
 }
 
 fn media_metadata(h: &mut WebHost, node: NodeId, dims: Option<(u32, u32)>) {
-    let p = ensure_player(h, node);
+    let Some(p) = h.media_playback.players.get_mut(&node) else { return };
     let first = p.ready_state < HAVE_METADATA;
-    if first { p.ready_state = HAVE_METADATA; }
+    if first {
+        // A source can be open indefinitely without a track. Reserve a worker
+        // and mixer voice only once its metadata is known, before any seek.
+        p.open_session(&h.config);
+        p.ready_state = HAVE_METADATA;
+    }
     // Once a size is known, a new one takes effect with the first picture that has
     // it, not when its initialization segment arrives.
     if let Some(size) = dims.filter(|_| first || p.video_width == 0) {
@@ -1096,7 +1102,7 @@ pub(crate) fn set_media_error(h: &mut WebHost, node: NodeId, code: u16, msg: &st
     // A failed resource cannot deliver the seek preview or run another decoder step.
     (p.seeking, p.pending_seek_flush, p.needs_seek_preroll) = (false, false, false);
     let pending: Vec<_> = p.play_promises.drain(..).collect();
-    for cap in pending { h.media_playback.pending_play_settles.push((cap, Some(("NotSupportedError", "Media playback failed")))); }
+    for cap in pending { h.media_playback.pending_media_settles.push((cap, Some(("NotSupportedError", "Media playback failed")))); }
     h.media_playback.pending_node_events.push_back((node, "error"));
 }
 
@@ -1154,7 +1160,7 @@ pub(crate) fn load_media(h: &mut WebHost, node: NodeId) {
         (p.tab_muted, p.taint_flag, p.audio_tap) = keep; // a tapped element stays tapped; its taint is set below
         // `currentSrc` keeps naming the last resource until another is chosen.
         p.current_src = current_src;
-        for cap in aborted { h.media_playback.pending_play_settles.push((cap, Some(("AbortError", "play() interrupted by load()")))); }
+        for cap in aborted { h.media_playback.pending_media_settles.push((cap, Some(("AbortError", "play() interrupted by load()")))); }
         let events = [(moved, "timeupdate"), (had_duration, "durationchange"), (rate_changed, "ratechange")];
         h.media_playback.pending_node_events.extend(events.iter().filter(|e| e.0).map(|e| (node, e.1)));
         (handle, lg)
@@ -1167,7 +1173,25 @@ pub(crate) fn load_media(h: &mut WebHost, node: NodeId) {
     ensure_player(h, node).network_state = NETWORK_NO_SOURCE;
     let named = h.page.dom.get_attr(node, "src")
         .and_then(|src| h.media_playback.media_source_urls.get(src.split('#').next().unwrap_or(src)).copied());
-    h.media_playback.pending_select.push((node, load_gen, named));
+    h.media_playback.pending_select.push(PendingSelect { node, load_gen, named, queued: false });
+}
+
+/// A load whose resource selection waits for a stable state.
+struct PendingSelect {
+    node: NodeId,
+    load_gen: u64,
+    /// The source that the `src` object URL named when the load began: revoking the URL
+    /// afterwards does not take it back.
+    named: Option<u64>,
+    /// A microtask that runs it is queued.
+    queued: bool,
+}
+
+impl PendingSelect {
+    /// A later load of the element takes the place of this one.
+    fn run(self, h: &mut WebHost) {
+        if h.media_playback.players.get(&self.node).is_some_and(|p| p.load_gen == self.load_gen) { select_resource(h, self.node, self.named); }
+    }
 }
 
 /// The resource selection algorithm's synchronous section: the `src` attribute (or
@@ -1206,10 +1230,7 @@ fn fetch_resource(h: &mut WebHost, node: NodeId, src: &str, src_obj_ms: Option<u
     let ms_id = src_obj_ms.or_else(|| h.media_playback.media_source_urls.get(src.split('#').next().unwrap_or(src)).copied());
     if let Some(ms_id) = ms_id {
         let p = ensure_player(h, node);
-        let (handle, tap, load_gen) = (p.video_handle, p.audio_tap.clone(), p.load_gen);
-        let session = create_decoder_session(h, handle, tap);
-        let p = ensure_player(h, node);
-        p.install_session(session);
+        let load_gen = p.load_gen;
         p.current_src = src.to_string(); p.taint_flag.store(false, Ordering::Release);
         h.media_playback.pending_attach.push((node, ms_id, load_gen));
         return true;
@@ -1282,20 +1303,32 @@ fn resource_failed(h: &mut WebHost, node: NodeId, msg: &str) {
     }
 }
 
-/// Queues the synchronous section of a pending resource selection as a microtask, so it runs
-/// once the running script is done. A `<source>` insertion has no script context to queue
-/// from, so the next media call or state read does it.
-fn await_stable_state(cx: &mut JsContext) -> JsResult<()> {
-    let queue = with_host(cx, |vm, h| {
-        let due = !h.media_playback.pending_select.is_empty() && !std::mem::replace(&mut h.media_playback.select_queued, true);
-        Ok(due.then(|| h.realm_intrinsics(vm).queue_microtask))
-    })?;
-    let Some(queue) = queue else { return Ok(()) };
-    let task = cx.vm.new_native_fn("selectMediaResource", 0, |cx, _, _| with_host(cx, |_, h| {
-        run_resource_selection(h);
-        Ok(JsValue::UNDEFINED)
-    }), false);
-    cx.call(JsValue::from_obj(queue), JsValue::UNDEFINED, &[JsValue::from_obj(task)]).map(|_| ())
+/// Queues the synchronous section of each pending resource selection as a microtask of its own,
+/// so it takes its turn among those the running script queues. A `<source>` insertion has no
+/// script context to queue from, so the next media call or state read does it.
+pub(crate) fn await_stable_state(cx: &mut JsContext) -> JsResult<()> {
+    loop {
+        let next = with_host(cx, |vm, h| {
+            let Some(s) = h.media_playback.pending_select.iter_mut().find(|s| !s.queued) else { return Ok(None) };
+            s.queued = true;
+            let load = vec![JsValue::from_f64(f64::from(s.node.0.get())), JsValue::from_f64(s.load_gen as f64)];
+            Ok(Some((load, h.realm_intrinsics(vm).queue_microtask)))
+        })?;
+        let Some((load, queue)) = next else { return Ok(()) };
+        let select = cx.vm.new_native_fn("selectMediaResource", 2, |cx, _, a| {
+            let (node, load_gen) = (arg(a, 0).as_number(), arg(a, 1).as_number());
+            with_host(cx, |_, h| {
+                let is_this = |s: &PendingSelect| Some(f64::from(s.node.0.get())) == node && Some(s.load_gen as f64) == load_gen;
+                if let Some(at) = h.media_playback.pending_select.iter().position(is_this) {
+                    let selection = h.media_playback.pending_select.remove(at);
+                    selection.run(h);
+                }
+                Ok(JsValue::UNDEFINED)
+            })
+        }, false);
+        let task = cx.vm.alloc_bound_fn(Some(cx.vm.realm.function_proto), select, JsValue::UNDEFINED, load);
+        cx.call(JsValue::from_obj(queue), JsValue::UNDEFINED, &[JsValue::from_obj(task)])?;
+    }
 }
 
 /// A `<source>` was inserted into, or removed from, its parent. An insertion starts the
@@ -1310,7 +1343,7 @@ pub(crate) fn source_mutated(h: &mut WebHost, source: NodeId) {
         p.load_gen += 1;
         p.network_state = NETWORK_NO_SOURCE;
         let load_gen = p.load_gen;
-        h.media_playback.pending_select.push((node, load_gen, None));
+        h.media_playback.pending_select.push(PendingSelect { node, load_gen, named: None, queued: false });
     } else if p.awaiting_source {
         let after = p.previous_source;
         // With none considered yet, or the last one gone, any child is new.
@@ -1338,10 +1371,7 @@ fn load_parsed(cx: &mut JsContext, t: JsValue) -> JsResult<()> {
 }
 
 fn run_resource_selection(h: &mut WebHost) {
-    h.media_playback.select_queued = false;
-    for (node, load_gen, named) in std::mem::take(&mut h.media_playback.pending_select) {
-        if h.media_playback.players.get(&node).is_some_and(|p| p.load_gen == load_gen) { select_resource(h, node, named); }
-    }
+    for selection in std::mem::take(&mut h.media_playback.pending_select) { selection.run(h); }
 }
 
 /// Opens the sources that `load_media` chose. A source serves one element.
@@ -1374,12 +1404,6 @@ pub(crate) fn media_source_failed(h: &mut WebHost, node: NodeId, code: u16, msg:
     if let Some(ms_id) = h.media_playback.players.get_mut(&node).and_then(|p| p.attached_ms.take()) {
         h.media_playback.detach_media_source(ms_id);
     }
-}
-
-fn create_decoder_session(h: &WebHost, handle: VideoHandle, tap: Option<Arc<dyn MediaAudioTap>>) -> Option<Box<dyn MediaDecoderSession>> {
-    let backend = h.config.media_backend.as_ref()?;
-    let wake: Arc<dyn Fn() + Send + Sync> = h.config.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
-    backend.create_session(handle, wake).ok().map(|mut s| { if tap.is_some() { s.set_audio_tap(tap); } s })
 }
 
 fn media_play(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -1427,7 +1451,7 @@ fn media_pause(h: &mut WebHost, node: NodeId) {
         (p.paused, p.fired_playing) = (true, false);
         sync_session_playback_state(p);
         let aborted: Vec<_> = p.play_promises.drain(..).collect();
-        for cap in aborted { h.media_playback.pending_play_settles.push((cap, Some(("AbortError", "play() interrupted by pause()")))); }
+        for cap in aborted { h.media_playback.pending_media_settles.push((cap, Some(("AbortError", "play() interrupted by pause()")))); }
         h.media_playback.pending_node_events.extend([(node, "timeupdate"), (node, "pause")]);
     }
 }
@@ -1487,7 +1511,7 @@ impl PageSession {
         if !self.config.loads_subresources() { return Err("subresources are off".into()); }
         if let Some((_, size, _)) = load.representation { range.end = range.end.min(size); }
         if range.is_empty() { return Err("invalid media range".into()); }
-        let headers = vec![("Range".to_string(), format!("bytes={}-{}", range.start, range.end - 1))];
+        let headers = vec![("Range".into(), format_args!("bytes={}-{}", range.start, range.end - 1).into())];
         load.requested = Some(range);
         p.network_state = NETWORK_LOADING;
         let (mut url, cors, load_gen) = (load.url.clone(), load.cors, p.load_gen);
@@ -1564,9 +1588,6 @@ impl PageSession {
             let audio = ms.source_buffers.iter().find(|sb| sb.audio_track.is_some()).map(|sb| sb.audio_language.clone());
             let video = ms.source_buffers.iter().find(|sb| sb.video_track.is_some()).map(|sb| sb.video_language.clone());
             self.host.media_playback.pending_track_ops.push_back(TrackOp::Resource { node, tracks: Some((audio, video)) });
-            let (handle, tap) = (p.video_handle, p.audio_tap.clone());
-            let session = create_decoder_session(&self.host, handle, tap);
-            self.host.media_playback.players.get_mut(&node).unwrap().install_session(session);
             media_metadata(&mut self.host, node, dims);
         }
         if complete { self.host.media_playback.pending_node_events.push_back((node, "suspend")); }
@@ -1618,7 +1639,7 @@ impl PageSession {
         // Tracks a handler of those removed are gone before the element's own events.
         self.apply_queued_tracks(events);
         self.drain_media_node_events(events, self.host.media_playback.pending_node_events.len());
-        self.drain_play_promises(events);
+        self.drain_media_promises(events);
         self.drain_vfc_callbacks(events);
     }
 
@@ -1708,7 +1729,10 @@ impl PageSession {
                         p.network_state = NETWORK_IDLE;
                     }
                 }
-                self.fire(Some(node), kind, "Event", kind == "fullscreenchange", false, Default::default(), events);
+                let fullscreen = matches!(kind, "fullscreenchange" | "fullscreenerror");
+                let target = if fullscreen && !self.host.is_in_active_doc(node) { self.host.owner_document(node) } else { node };
+                let init = crate::events_extra::EventInit { composed: fullscreen, ..Default::default() };
+                self.fire(Some(target), kind, "Event", fullscreen, false, init, events);
             }
         }
     }
@@ -1728,9 +1752,9 @@ impl PageSession {
         self.microtasks(events); self.after_turn(events);
     }
 
-    fn drain_play_promises(&mut self, events: &mut Events) {
-        if self.host.media_playback.pending_play_settles.is_empty() { return; }
-        let items = std::mem::take(&mut self.host.media_playback.pending_play_settles);
+    fn drain_media_promises(&mut self, events: &mut Events) {
+        if self.host.media_playback.pending_media_settles.is_empty() { return; }
+        let items = std::mem::take(&mut self.host.media_playback.pending_media_settles);
         self.set_fuel(self.config.turn_ops_budget);
         let Some(js) = self.js.as_mut() else { return };
         let res = js.with_context(Some(&mut self.host), |cx| {

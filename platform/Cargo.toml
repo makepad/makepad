@@ -62,6 +62,8 @@ makepad-alloc-epoch = { path = "../libs/alloc_epoch", version = "1.0.0" }
 makepad-alloc-guard = { path = "../libs/alloc_guard", version = "1.0.0" }
 makepad-studio-protocol = { path = "./studio", version = "0.1.0" }
 makepad-futures = { path = "../libs/futures", version = "1.0.0" }
+# short text inline, long text shared (`CompactStr`, under `ArcStringMut`)
+makepad-compact-str = { path = "../libs/micro_serde/compact_str", version = "1.0.0" }
 makepad-shared-bytes = { path = "../libs/shared_bytes", version = "1.0.0" }
 makepad-script-std = { path = "./script/std", version = "1.0.0" }
 # Collect runs: which script modules and definitions the app used.

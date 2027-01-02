@@ -6,17 +6,18 @@ use crate::mir::*;
 pub fn cleanup_post_borrowck(body: &mut Body) {
     for block in &mut body.basic_blocks {
         for statement in &mut block.statements {
-            match &mut statement.kind {
+            match statement.kind {
                 StatementKind::AscribeUserType(..)
-                | StatementKind::Assign(_, Rvalue::Ref(_, BorrowKind::Fake(_), _))
                 | StatementKind::FakeRead(..)
                 | StatementKind::BackwardIncompatibleDropHint { .. } => {
                     statement.kind = StatementKind::Nop;
                 }
-                StatementKind::Assign(_, Rvalue::Cast(kind @ CastKind::PointerCoercion(
-                    PointerCoercion::ArrayToPointer | PointerCoercion::MutToConstPointer, _), ..)) => {
-                    *kind = CastKind::PtrToPtr;
-                }
+                StatementKind::Assign(_, rvalue) => match &mut body.arena[rvalue] {
+                    Rvalue::Ref(_, BorrowKind::Fake(_), _) => statement.kind = StatementKind::Nop,
+                    Rvalue::Cast(kind @ CastKind::PointerCoercion(
+                        PointerCoercion::ArrayToPointer | PointerCoercion::MutToConstPointer, _), ..) => *kind = CastKind::PtrToPtr,
+                    _ => {}
+                },
                 _ => {}
             }
         }

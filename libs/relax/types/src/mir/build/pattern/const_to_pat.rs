@@ -5,10 +5,10 @@
 //! the match checker (`pattern_analysis`, D8); a constant that cannot be turned into a pattern here
 //! makes the body "unchecked" (`BuildError`), never an error.
 use super::range::{leaf_bits, scalar_size};
-use crate::ast::{ExprId, ExprKind, LitKind, UnOp};
+use crate::ast::{ExprId, ExprKind, List, LitKind, UnOp};
 use crate::const_eval::{ErrorHandled, ValTreeCreationError};
 use crate::consts::{self, GenericArg, ScalarInt, ValTree, Value};
-use crate::mir::build::thir::{Cx, ErrorGuaranteed, FieldPat, Pat, PatKind, Pinnedness};
+use crate::mir::build::thir::{Cx, ErrorGuaranteed, FieldPat, OptPatId, Pat, PatId, PatKind, Pinnedness};
 use crate::mir::build::BuildResult;
 use crate::mir::{FieldIdx, Span, VariantIdx};
 use crate::program::{DefId, Prim};
@@ -63,90 +63,94 @@ impl Cx<'_> {
         }
     }
 
+    /// The fields of a constant aggregate as patterns.
+    fn const_fields(&mut self, branches: &[consts::Const], span: Span) -> BuildResult<List<FieldPat>> {
+        let tys = &self.root.cx.tcx.tys;
+        let out = self.thir.open_list();
+        for (index, c) in branches.iter().enumerate() {
+            let Some(v) = c.try_to_value(tys) else { return self.unresolved(span, "constant field is not a value") };
+            let pattern = self.valtree_to_pat(&v, span)?;
+            self.thir.push_elem(&out, FieldPat { field: FieldIdx(index as u32), pattern });
+        }
+        Ok(self.thir.close_list(out))
+    }
+
+    /// The elements of a constant slice or array as patterns.
+    fn const_elems(&mut self, branches: &[consts::Const], span: Span) -> BuildResult<List<PatId>> {
+        let tys = &self.root.cx.tcx.tys;
+        let out = self.thir.open_list();
+        for c in branches {
+            let Some(v) = c.try_to_value(tys) else { return self.unresolved(span, "constant element is not a value") };
+            let pat = self.valtree_to_pat(&v, span)?;
+            self.thir.push_elem(&out, pat);
+        }
+        Ok(self.thir.close_list(out))
+    }
+
     /// const_to_pat.rs:`valtree_to_pat`: a constant's value as a pattern.
-    pub(crate) fn valtree_to_pat(&self, value: &Value, span: Span) -> BuildResult<Pat> {
+    pub(crate) fn valtree_to_pat(&mut self, value: &Value, span: Span) -> BuildResult<PatId> {
         let tcx = self.root.cx.tcx;
         let tys = &tcx.tys;
         let ty = value.ty;
-        let fields = |branches: &[consts::Const]| -> BuildResult<Vec<FieldPat>> {
-            branches
-                .iter()
-                .enumerate()
-                .map(|(index, c)| {
-                    let Some(v) = c.try_to_value(tys) else { return self.unresolved(span, "constant field is not a value") };
-                    Ok(FieldPat { field: FieldIdx(index as u32), pattern: self.valtree_to_pat(&v, span)? })
-                })
-                .collect()
-        };
-        let elems = |branches: &[consts::Const]| -> BuildResult<Box<[Pat]>> {
-            branches
-                .iter()
-                .map(|c| {
-                    let Some(v) = c.try_to_value(tys) else { return self.unresolved(span, "constant element is not a value") };
-                    self.valtree_to_pat(&v, span)
-                })
-                .collect::<BuildResult<Vec<_>>>()
-                .map(Vec::into_boxed_slice)
-        };
         let kind = match *tys.kind(ty) {
             TyKind::Adt(adt, args, _) => {
                 let Some(a) = tcx.adts.get(&adt) else { return self.unresolved(span, "constant of an unknown ADT") };
                 if a.is_union() || a.is_unsafe_cell() || a.is_unsafe_pinned() || a.is_box() {
                     return self.unresolved(span, "constant of a type without a value tree in a pattern");
                 }
-                let Some(branches) = value.valtree.try_to_branch() else { return self.unresolved(span, "constant ADT is not a branch") };
+                let Some(branches) = value.valtree.try_to_branch(tys) else { return self.unresolved(span, "constant ADT is not a branch") };
                 if a.is_enum() {
                     let Some((first, rest)) = branches.split_first() else { return self.unresolved(span, "constant enum without a variant") };
-                    let Some(index) = first.try_to_value(tys).and_then(|v| leaf_bits(&v.valtree)) else {
+                    let Some(index) = first.try_to_value(tys).and_then(|v| leaf_bits(v.valtree, tys)) else {
                         return self.unresolved(span, "constant enum variant is not a leaf");
                     };
-                    PatKind::Variant { adt_def: adt, args: self.generic_args_of(args), variant_index: VariantIdx(index as u32), subpatterns: fields(rest)? }
+                    PatKind::Variant { adt_def: adt, args, variant_index: VariantIdx(index as u32), subpatterns: self.const_fields(rest, span)? }
                 } else {
-                    PatKind::Leaf { subpatterns: fields(branches)? }
+                    PatKind::Leaf { subpatterns: self.const_fields(branches, span)? }
                 }
             }
             TyKind::Tuple(_) => {
-                let Some(branches) = value.valtree.try_to_branch() else { return self.unresolved(span, "constant tuple is not a branch") };
-                PatKind::Leaf { subpatterns: fields(branches)? }
+                let Some(branches) = value.valtree.try_to_branch(tys) else { return self.unresolved(span, "constant tuple is not a branch") };
+                PatKind::Leaf { subpatterns: self.const_fields(branches, span)? }
             }
             TyKind::Slice(_) => {
-                let Some(branches) = value.valtree.try_to_branch() else { return self.unresolved(span, "constant slice is not a branch") };
-                PatKind::Slice { prefix: elems(branches)?, slice: None, suffix: Box::new([]) }
+                let Some(branches) = value.valtree.try_to_branch(tys) else { return self.unresolved(span, "constant slice is not a branch") };
+                PatKind::Slice { prefix: self.const_elems(branches, span)?, slice: OptPatId::NONE, suffix: List::EMPTY }
             }
             TyKind::Array(..) => {
-                let Some(branches) = value.valtree.try_to_branch() else { return self.unresolved(span, "constant array is not a branch") };
-                PatKind::Array { prefix: elems(branches)?, slice: None, suffix: Box::new([]) }
+                let Some(branches) = value.valtree.try_to_branch(tys) else { return self.unresolved(span, "constant array is not a branch") };
+                PatKind::Array { prefix: self.const_elems(branches, span)?, slice: OptPatId::NONE, suffix: List::EMPTY }
             }
             // `str` constants are the leaves of `&str` patterns (a `Deref` around the constant).
-            TyKind::Str => PatKind::Constant { value: value.clone() },
+            TyKind::Str => PatKind::Constant { value: self.thir.alloc_pat_value(*value) },
             TyKind::Ref(_, pointee, _) => {
                 if matches!(tys.kind(pointee), TyKind::Dyn(..) | TyKind::Foreign(_)) {
                     return self.unresolved(span, "unsized constant pattern");
                 }
                 // references have the same valtree representation as their pointee
-                let inner = self.valtree_to_pat(&Value { ty: pointee, valtree: value.valtree.clone() }, span)?;
-                PatKind::Deref { pin: Pinnedness::Not, subpattern: Box::new(inner) }
+                let inner = self.valtree_to_pat(&Value { ty: pointee, valtree: value.valtree }, span)?;
+                PatKind::Deref { pin: Pinnedness::Not, subpattern: inner }
             }
             TyKind::Float(p) => {
-                let Some(bits) = leaf_bits(&value.valtree) else { return self.unresolved(span, "float constant is not a leaf") };
+                let Some(bits) = leaf_bits(value.valtree, tys) else { return self.unresolved(span, "float constant is not a leaf") };
                 let nan = if p == Prim::F32 { f32::from_bits(bits as u32).is_nan() } else { f64::from_bits(bits as u64).is_nan() };
                 if nan {
                     PatKind::Error(ErrorGuaranteed)
                 } else {
-                    PatKind::Constant { value: value.clone() }
+                    PatKind::Constant { value: self.thir.alloc_pat_value(*value) }
                 }
             }
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Ptr(..) => PatKind::Constant { value: value.clone() },
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Ptr(..) => PatKind::Constant { value: self.thir.alloc_pat_value(*value) },
             _ => return self.unresolved(span, "constant pattern of an unsupported type"),
         };
-        Ok(Pat { ty, span, extra: None, kind })
+        Ok(self.thir.alloc_pat(Pat { ty, span, kind }))
     }
 
     /// pattern/mod.rs:`lower_pat_expr` for a path: a named constant as a pattern.
-    pub(crate) fn const_path_to_pat(&self, d: DefId, key: u32, ty: TyId, span: Span) -> BuildResult<Pat> {
+    pub(crate) fn const_path_to_pat(&mut self, d: DefId, key: u32, ty: TyId, span: Span) -> BuildResult<PatId> {
         let valtree = self.const_valtree(d, key, ty, span)?;
-        let mut pat = self.valtree_to_pat(&Value { ty, valtree }, span)?;
-        pat.extra.get_or_insert_default().expanded_const = Some(d);
+        let pat = self.valtree_to_pat(&Value { ty, valtree }, span)?;
+        self.thir.last_pat_extra_mut(pat).expanded_const = Some(d);
         Ok(pat)
     }
 

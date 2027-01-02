@@ -1,4 +1,5 @@
 // Hand-reduced MIR semantics from rust-tests-src/tests/ui/nll/polonius.
+use crate::mir::transform::fixtures::{assign_kind, drop_to, konst, switch_to};
 use super::*;
 use crate::borrowck::check::{check_polonius, check_with_scopes};
 use crate::borrowck::polonius::{ConstraintDirection as D, record_live_region_variance};
@@ -9,7 +10,7 @@ fn rty(tcx: &Tcx, r: u32) -> TyId {
 }
 fn deref(i: u32) -> Place { crate::mir::place_table::fixture::place(Local(i), &[PlaceElem::Deref]) }
 fn branch(tcx: &Tcx, yes: u32, no: u32) -> TerminatorKind {
-    TerminatorKind::SwitchInt { discr: val(tcx.tys.bool_), targets: SwitchTargets { values: vec![1], targets: vec![BasicBlock(yes)], otherwise: BasicBlock(no) } }
+    switch_to(val(tcx.tys.bool_), vec![1], vec![BasicBlock(yes)], BasicBlock(no))
 }
 fn typed_input(b: &Body, n: usize) -> RegionInput {
     let mut i = input(b, &vec![vec![]; n - 1]);
@@ -61,7 +62,7 @@ fn conditional_return(tcx: &Tcx, filtering: bool) -> (Body, RegionInput) {
         block(vec![borrow(2, deref(1), 2, mutable())], branch(tcx, 1, 2)),
         block(vec![assign(0, Operand::Move(p(2)))], TerminatorKind::Return),
         if filtering { block(vec![], goto(0)) } else { block(vec![
-            StatementKind::Assign(deref(1), Rvalue::Use(val(tcx.tys.i32_))),
+            assign_kind(deref(1), Rvalue::Use(val(tcx.tys.i32_))),
             borrow(3, deref(1), 4, mutable()), assign(0, Operand::Move(p(3)))], TerminatorKind::Return) },
     ]);
     let mut i = typed_input(&b, 7);
@@ -135,7 +136,7 @@ fn lending_items_still_reject_overlapping_use_and_drop_liveness() {
         let tcx = Tcx::new();
         let mut b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5), tcx.tys.i32_], vec![
             block(vec![borrow(2, deref(1), 2, mutable()), borrow(3, deref(1), 4, mutable())],
-                if drop_live { TerminatorKind::Drop { place: p(2), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false } }
+                if drop_live { drop_to(p(2), BasicBlock(1), UnwindAction::Continue, false) }
                 else { goto(1) }),
             block(if drop_live { vec![] } else { vec![assign(4, Operand::Copy(deref(2)))] }, TerminatorKind::Return),
         ]);
@@ -191,6 +192,7 @@ fn a_borrow_used_on_the_other_branch_still_conflicts() {
     let tcx = Tcx::new(); let (mut b, mut i) = conditional_return(&tcx, false);
     // Keep the first result alive on None as well, after the mutation.
     b.basic_blocks[2].statements[2].kind = assign(0, Operand::Move(p(2)));
+    b.arena = crate::mir::place_table::fixture::arena();
     edge(&mut i, &b, 3, 1, Some(at(2, 2)));
     let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &vec![vec![]; b.local_decls.len()]);
@@ -283,8 +285,7 @@ fn deferred_drop_liveness_is_computed_and_uninitialized_drops_are_skipped() {
     for initialized in [false, true] {
         let mut b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5)], vec![
             block(if initialized { vec![borrow(2, deref(1), 2, mutable())] } else { vec![] }, goto(1)),
-            block(vec![borrow(3, deref(1), 4, mutable())], TerminatorKind::Drop {
-                place: p(2), target: BasicBlock(2), unwind: UnwindAction::Continue, replace: false }),
+            block(vec![borrow(3, deref(1), 4, mutable())], drop_to(p(2), BasicBlock(2), UnwindAction::Continue, false)),
             block(vec![], TerminatorKind::Return),
         ]);
         let mut i = typed_input(&b, 6);
@@ -308,8 +309,7 @@ fn deferred_drop_liveness_is_computed_and_uninitialized_drops_are_skipped() {
 fn regular_generic_args_are_invariant_and_drop_variance_uses_the_whole_type() {
     let tcx = Tcx::new();
     let mut b = body(&[tcx.tys.unit, tcx.tys.i32_, rty(&tcx, 1)], vec![block(vec![assign(2,
-        Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
-            const_: Const::Unevaluated { def: DefId(100), args: vec![crate::consts::GenericArg::Type(rty(&tcx, 1))], promoted: None, ty: tcx.tys.i32_ } })))], TerminatorKind::Return)]);
+        konst(Const::Unevaluated { def: DefId(100), args: tcx.tys.mk_list(&[crate::consts::GenericArg::Type(rty(&tcx, 1))]), promoted: None, ty: tcx.tys.i32_ }))], TerminatorKind::Return)]);
     let mut i = input(&b, &[vec![]]); let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &[vec![], vec![], vec![]]);
     assert_eq!(i.polonius.live_region_variances[1], Some(D::Bidirectional));
@@ -317,8 +317,7 @@ fn regular_generic_args_are_invariant_and_drop_variance_uses_the_whole_type() {
     // #160670: the outer mutable reference makes its inner region invariant,
     // even though dropck's sole live component is just that inner region.
     let nested = tcx.tys.intern(TyKind::Ref(true, rty(&tcx, 2), tcx.tys.intern_region(RegionKind::ReVar(1))));
-    let mut b = body(&[tcx.tys.unit, nested], vec![block(vec![], TerminatorKind::Drop {
-        place: p(1), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false }), block(vec![], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, nested], vec![block(vec![], drop_to(p(1), BasicBlock(1), UnwindAction::Continue, false)), block(vec![], TerminatorKind::Return)]);
     let mut i = input(&b, &[vec![], vec![]]); let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &[vec![], vec![2]]);
     assert_eq!(i.polonius.live_region_variances[2], Some(D::Bidirectional));

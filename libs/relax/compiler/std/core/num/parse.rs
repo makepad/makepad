@@ -4,19 +4,19 @@
 
 use super::{IntErrorKind, ParseIntError};
 
-fn err(kind: IntErrorKind) -> ParseIntError {
+const fn err(kind: IntErrorKind) -> ParseIntError {
     ParseIntError { kind }
 }
 
 #[track_caller]
-fn check_radix(radix: u32) {
+const fn check_radix(radix: u32) {
     if radix < 2 || radix > 36 {
         crate::panicking::panic_fmt(format_args!("from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found {}", radix));
     }
 }
 
 #[inline]
-fn digit(c: u8, radix: u32) -> Option<u32> {
+const fn digit(c: u8, radix: u32) -> Option<u32> {
     if radix <= 10 {
         // real core's to_digit fast path: one subtract and one compare
         let d = (c as u32).wrapping_sub(b'0' as u32);
@@ -37,14 +37,12 @@ fn digit(c: u8, radix: u32) -> Option<u32> {
 
 /// Splits the sign: (is_positive, digits). A lone sign is an invalid digit; '-' is a sign only
 /// for signed types.
-fn split_sign(src: &[u8], signed: bool) -> Result<(bool, &[u8]), ParseIntError> {
-    if src.is_empty() {
-        return Err(err(IntErrorKind::Empty));
-    }
-    match src[0] {
-        b'+' | b'-' if src.len() == 1 => Err(err(IntErrorKind::InvalidDigit)),
-        b'+' => Ok((true, &src[1..])),
-        b'-' if signed => Ok((false, &src[1..])),
+const fn split_sign(src: &[u8], signed: bool) -> Result<(bool, &[u8]), ParseIntError> {
+    match src {
+        [] => Err(err(IntErrorKind::Empty)),
+        [b'+' | b'-'] => Err(err(IntErrorKind::InvalidDigit)),
+        [b'+', digits @ ..] => Ok((true, digits)),
+        [b'-', digits @ ..] if signed => Ok((false, digits)),
         _ => Ok((true, src)),
     }
 }
@@ -53,7 +51,7 @@ fn split_sign(src: &[u8], signed: bool) -> Result<(bool, &[u8]), ParseIntError> 
 /// this length the checked multiply/add are skipped (real core's can_not_overflow fast path);
 /// the per-digit `> max` check stays, so the error that wins is unchanged.
 #[inline]
-fn safe_len(radix: u32) -> usize {
+const fn safe_len(radix: u32) -> usize {
     if radix <= 10 {
         19
     } else if radix <= 16 {
@@ -65,9 +63,13 @@ fn safe_len(radix: u32) -> usize {
 
 /// Parses an unsigned value `<= max`.
 #[track_caller]
-pub fn parse_unsigned(src: &[u8], radix: u32, max: u64) -> Result<u64, ParseIntError> {
+#[relax(hot)]
+pub const fn parse_unsigned(src: &[u8], radix: u32, max: u64) -> Result<u64, ParseIntError> {
     check_radix(radix);
-    let (_, digits) = split_sign(src, false)?;
+    let (_, digits) = match split_sign(src, false) {
+        Ok(split) => split,
+        Err(e) => return Err(e),
+    };
     let mut v: u64 = 0;
     let mut i = 0;
     if digits.len() <= safe_len(radix) {
@@ -107,9 +109,13 @@ pub fn parse_unsigned(src: &[u8], radix: u32, max: u64) -> Result<u64, ParseIntE
 
 /// Parses a signed value in [min, max].
 #[track_caller]
-pub fn parse_signed(src: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, ParseIntError> {
+#[relax(hot)]
+pub const fn parse_signed(src: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, ParseIntError> {
     check_radix(radix);
-    let (positive, digits) = split_sign(src, true)?;
+    let (positive, digits) = match split_sign(src, true) {
+        Ok(split) => split,
+        Err(e) => return Err(e),
+    };
     let limit: u64 = if positive { max as u64 } else { (min as u64).wrapping_neg() };
     let mut v: u64 = 0;
     let mut i = 0;
@@ -150,9 +156,13 @@ pub fn parse_signed(src: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, P
 }
 
 #[track_caller]
-pub fn parse_u128(src: &[u8], radix: u32) -> Result<u128, ParseIntError> {
+#[relax(hot)]
+pub const fn parse_u128(src: &[u8], radix: u32) -> Result<u128, ParseIntError> {
     check_radix(radix);
-    let (_, digits) = split_sign(src, false)?;
+    let (_, digits) = match split_sign(src, false) {
+        Ok(split) => split,
+        Err(e) => return Err(e),
+    };
     let mut v: u128 = 0;
     let mut i = 0;
     while i < digits.len() {
@@ -174,9 +184,13 @@ pub fn parse_u128(src: &[u8], radix: u32) -> Result<u128, ParseIntError> {
 }
 
 #[track_caller]
-pub fn parse_i128(src: &[u8], radix: u32) -> Result<i128, ParseIntError> {
+#[relax(hot)]
+pub const fn parse_i128(src: &[u8], radix: u32) -> Result<i128, ParseIntError> {
     check_radix(radix);
-    let (positive, digits) = split_sign(src, true)?;
+    let (positive, digits) = match split_sign(src, true) {
+        Ok(split) => split,
+        Err(e) => return Err(e),
+    };
     let limit: u128 = if positive { i128::MAX as u128 } else { (i128::MAX as u128) + 1 };
     let over = if positive { IntErrorKind::PosOverflow } else { IntErrorKind::NegOverflow };
     let mut v: u128 = 0;

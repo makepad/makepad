@@ -88,10 +88,10 @@ pub fn fold_param_env(tcx: &crate::tcx::Tcx, env: ParamEnvId, f: &mut dyn TypeFo
     tcx.intern_param_env(ParamEnv { clauses: clauses.into() })
 }
 
-pub fn fold_response(tcx: &crate::tcx::Tcx, response: &Response, f: &mut dyn TypeFolder) -> Response {
+pub fn fold_response(tcx: &crate::tcx::Tcx, response: ResponseRef<'_>, f: &mut dyn TypeFolder) -> ResponseData {
     let tys = &tcx.tys;
     let mut var_values = Vec::with_capacity(response.var_values.len());
-    for &arg in &response.var_values { var_values.push(fold_arg(tys, arg, f, 0)); }
+    for &arg in response.var_values { var_values.push(fold_arg(tys, arg, f, 0)); }
     let mut external_constraints = ExternalConstraintsData::default();
     for &(constraint, visible) in &response.external_constraints.region_constraints {
         let constraint = match constraint {
@@ -108,7 +108,7 @@ pub fn fold_response(tcx: &crate::tcx::Tcx, response: &Response, f: &mut dyn Typ
     for (source, goal) in &response.external_constraints.normalization_nested_goals {
         external_constraints.normalization_nested_goals.push((*source, fold_goal(tcx, goal, f)));
     }
-    Response { certainty: response.certainty, var_values, external_constraints }
+    ResponseData { certainty: response.certainty, var_values, external_constraints }
 }
 
 pub fn fold_goal(tcx: &crate::tcx::Tcx, goal: &Goal, f: &mut dyn TypeFolder) -> Goal {

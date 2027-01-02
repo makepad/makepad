@@ -48,10 +48,16 @@ ci.step("switch to the macOS style", fn(){
     // still tweening: settle before looking.
     ci.sleep(2.5)
     let mac = wm.grab("macos")
-    ci.accept(mac, FRAME + "The application is a desktop window manager that can imitate several desktop styles; this is its macOS style. 1. Is there a thin menu bar across the very top of the picture, light or dark, with small text or a small mark at its left end and small status icons such as wifi, sound and battery at its right end, and maybe a clock in the middle or at the right? expected YES 2. Is there a dock along the bottom edge: a single row of many colourful square app icons with rounded corners, sitting on a translucent rounded shelf that is wider than it is tall? expected YES 3. Is there a Windows-style taskbar with a Start button at the bottom-left? expected NO")
-    ci.accept(mac, FRAME + "Look only at the top edge of this macOS-style desktop. 1. Does a thin bar run across the full top edge? expected YES 2. Is there something at its left end, such as a small mark or text? expected YES 3. Is there something at its right end, such as status icons or a clock? expected YES")
-    ci.accept(mac, FRAME + "Look only at the bottom quarter of this macOS-style desktop. The row of icons may be short and centred or long and nearly as wide as the picture; both are fine. 1. Is there a single row of at least four app icons? expected YES 2. Does that row sit on a rounded shelf or panel near the bottom edge? expected YES")
-
+    ci.accept(mac, FRAME + "The application is a desktop window manager that can imitate several desktop styles; this is its macOS style. 1. Does a bar run across the full width of the top edge? expected NO 2. Is there a small panel in the top right corner alone, with a few small status icons such as wifi or a screen and a clock at its right end? expected YES 3. Is there a Windows-style taskbar with a Start button at the bottom-left? expected NO")
+    // the dock hides itself: the pointer at the bottom edge calls it
+    wm.cmd("resize w=1200 h=800")
+    ci.sleep(1.0)
+    wm.cmd("move x=600 y=740")
+    wm.cmd("move x=600 y=799")
+    ci.sleep(1.5)
+    let dock = wm.grab("macos-dock")
+    ci.accept(dock, FRAME + "Look only at the bottom quarter of this macOS-style desktop. The row of icons may be short and centred or long and nearly as wide as the picture; both are fine. 1. Is there a single row of at least four app icons? expected YES 2. Does that row sit on a rounded shelf or panel near the bottom edge? expected YES")
+    wm.cmd("move x=600 y=320")
 })
 
 ci.step("launch the terminal", fn(){

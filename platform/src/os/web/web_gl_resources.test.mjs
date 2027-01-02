@@ -118,6 +118,35 @@ function freeResourceSet(harness, id) {
   });
 }
 
+test("changed vertices go up alone while the buffer holds the rest", () => {
+  const s = makeHarness();
+  const uploads = [];
+  s.gl.bufferSubData = (_target, offset, data) => uploads.push([offset, [...new Uint8Array(data.buffer, data.byteOffset, data.byteLength)]]);
+  const bytes = new Uint8Array(s.memory.buffer).map((_, i) => i);
+  new Uint8Array(s.memory.buffer).set(bytes);
+  const changed = (len, start, end) => ({ buffer_id: 0, start, end, data: { ptr: 4, len }, byte_data: { ptr: 0, len: 0 } });
+  const all = (len) => [0, [...bytes.slice(4, 4 + len * 4)]];
+  // Nothing on the GPU yet, then a part, another size, and a part outside the vertices.
+  for (const args of [changed(4, 4, 8), changed(4, 4, 8), changed(3, 4, 8), changed(3, 8, 16)]) s.FromWasmUpdateArrayBuffer(args);
+  assert.deepEqual(uploads, [all(4), [4, [8, 9, 10, 11]], all(3), all(3)]);
+});
+
+test("changed indices go up alone while none reaches past the checked ones", () => {
+  const s = makeHarness();
+  const uploads = [];
+  s.gl.bufferSubData = (_target, offset, data) => uploads.push([offset, [...new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4)]]);
+  const indices = new Uint32Array(s.memory.buffer, 4, 6);
+  const change = (values, start, end) => {
+    indices.set(values);
+    s.FromWasmUpdateIndexBuffer({ buffer_id: 0, start, end, data: { ptr: 4, len: values.length } });
+  };
+  change([0, 1, 2, 2, 1, 3], 0, 12);
+  change([0, 1, 2, 3, 0, 1], 12, 24);
+  change([0, 1, 4, 3, 0, 1], 8, 12);
+  change([0, 1, 2], 0, 4);
+  assert.deepEqual(uploads, [[0, [0, 1, 2, 2, 1, 3]], [12, [3, 0, 1]], [0, [0, 1, 4, 3, 0, 1]], [0, [0, 1, 2]]]);
+});
+
 test("uniform_stream_reuses_capacity_via_bufferSubData_without_getParameter", () => {
   const web_source = read_text(new URL("./web.js", import.meta.url))
     .replace(/^import .*\n/gm, "").replace(/^export /gm, "");
@@ -361,6 +390,58 @@ test("web_gl_video_bytes_blob_lifecycle_test", () => {
       harness.dispose_video_player(harness.video_players[key]);
     }
   }
+});
+
+// What the browser does to a player on its own reaches the app; what the app asked for does not
+// come back to it.
+test("web_gl_video_browser_stops_and_errors_reach_the_app", async () => {
+  const harness = makeHarness();
+  harness.video_players = {};
+  const heard = [];
+  harness.to_wasm = Object.fromEntries(["ToWasmVideoPlaybackPaused", "ToWasmVideoDecodingError", "ToWasmVideoPlaybackCompleted"]
+    .map(name => [name, args => heard.push([name.slice(6), args])]));
+  harness.do_wasm_pump = () => {};
+  harness.ensure_video_animation_frame = () => {};
+  const id = { video_id_lo: 9, video_id_hi: 0 };
+  let answer = Promise.resolve();
+  const on = {};
+  const video = { paused: true, ended: false, error: null, addEventListener(name, handler) { on[name] = handler; }, removeEventListener() {},
+    play() { this.paused = false; return answer; }, pause() { this.paused = true; }, removeAttribute() {}, load() {} };
+  const createElement = document.createElement;
+  document.createElement = () => video;
+  try { harness.prepare_video_player({ ...id, texture_id: 1, autoplay: false, should_loop: false }, "blob:x", null); }
+  finally { document.createElement = createElement; }
+  const player = harness.video_players["9_0"];
+
+  harness.FromWasmBeginVideoPlayback(id);
+  on.play();
+  assert.equal(player.playing, true);
+  harness.FromWasmPauseVideoPlayback(id);
+  assert.equal(player.playing, false, "no position follows the app's own pause");
+  on.pause();
+  assert.deepEqual(heard, [], "the app's own pause is not reported back");
+
+  harness.FromWasmResumeVideoPlayback(id);
+  on.play();
+  video.paused = true;
+  on.pause();
+  assert.deepEqual(heard.splice(0), [["VideoPlaybackPaused", id]], "a media key's pause is");
+
+  answer = Promise.reject(Object.assign(new Error("gesture"), { name: "NotAllowedError" }));
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    harness.FromWasmResumeVideoPlayback(id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(heard.splice(0), [["VideoPlaybackPaused", id]], "and so is a refused start");
+    answer = Promise.reject(Object.assign(new Error("paused"), { name: "AbortError" }));
+    harness.FromWasmResumeVideoPlayback(id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(heard, [], "an interrupted start is no refusal");
+  } finally { console.warn = warn; }
+
+  on.error();
+  assert.deepEqual(heard.splice(0).map(([name, args]) => [name, args.video_id_lo, /^media error /.test(args.error)]), [["VideoDecodingError", 9, true]]);
 });
 
 // Pictures the hosting page decoded (VideoFrame, ImageBitmap) go into a texture without passing

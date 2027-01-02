@@ -11,11 +11,11 @@ fn new_cx() -> Cx {
 }
 
 const IDS: [LiveId; 5] = [
-    live_id!(slider),
-    live_id!(text_input),
-    live_id!(drop_down),
-    live_id!(value_input),
-    live_id!(drop_slider),
+    id!(slider),
+    id!(text_input),
+    id!(drop_down),
+    id!(value_input),
+    id!(drop_slider),
 ];
 
 fn children(w: &WidgetRef) -> Vec<(LiveId, WidgetRef)> {

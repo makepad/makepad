@@ -481,7 +481,7 @@ pub struct NvmeConfig {
 
 pub struct NvmeController {
     config: NvmeConfig,
-    pci: PciFunction<VECTORS>,
+    pub(crate) pci: PciFunction<VECTORS>,
     mem: GuestMemory,
     dma: Arc<Mutex<Dma>>,
     worker: Worker,
@@ -1243,10 +1243,10 @@ impl SaveState for NvmeController {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::cow_block::{CowDisk, RamDelta, BLOCK_4K};
+    use crate::boot_uefi::partition_disk;
+    use crate::cow_block::RamDelta;
     use crate::test_bus::{self, shared_disk, GuestBus, SharedDisk, Window};
     use crate::vgpt::tests::{check_table, host_disk, windows};
-    use crate::vgpt::VirtualGpt;
     use crate::virtio_blk::VecBlockBackend;
     use crate::vsock_bridge::Notify;
     use std::sync::Mutex;
@@ -1262,8 +1262,7 @@ pub(crate) mod tests {
 
     /// The Windows partitions of a shared host disk under a copy-on-write overlay.
     pub fn overlay(host: &SharedDisk, delta: impl BlockBackend + 'static) -> Box<dyn BlockBackend> {
-        let view = VirtualGpt::new(host.clone(), 512, &windows()).unwrap();
-        Box::new(CowDisk::new(view, delta, BLOCK_4K).unwrap())
+        partition_disk(host.clone(), delta, 512, &windows()).unwrap()
     }
 
     fn attach(bus: &GuestBus, notify: &Arc<Notify>, disk: Box<dyn BlockBackend>) {

@@ -2,6 +2,8 @@
 //! Original rust-memchr implementation copyright 2015 Andrew Gallant, bluss,
 //! and Nicolas Koch. Scan aligned pairs of words, then resolve hits bytewise.
 
+#![relax(hot)]
+
 use crate::option::Option::{self, None, Some};
 
 #[inline]

@@ -3,14 +3,23 @@
 use super::idna::{is_forbidden_domain_char, is_forbidden_host_char, to_ascii};
 use super::parser::{encode, Encode};
 use super::{percent_decode_bytes, UrlError};
+use makepad_compact_str::CompactStr;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Host {
-    Domain(String),
+    Domain(CompactStr),
     Ipv4(Ipv4Addr),
     Ipv6(Ipv6Addr),
+}
+impl Host {
+    pub fn to_compact(&self) -> CompactStr {
+        match self {
+            Self::Domain(name) => name.clone(),
+            addr => format_args!("{addr}").into(),
+        }
+    }
 }
 impl fmt::Display for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,10 +142,13 @@ pub(super) fn parse_host(input: &str, is_special: bool) -> Result<Host, UrlError
         if input.chars().any(is_forbidden_host_char) {
             return Err(UrlError("invalid opaque host"));
         }
-        return Ok(Host::Domain(encode(input, Encode::C0Control)));
+        return Ok(Host::Domain(encode(input, Encode::C0Control).into()));
     }
-    let bytes = percent_decode_bytes(input);
-    let ascii = domain_to_ascii(&String::from_utf8_lossy(&bytes))?;
+    let ascii: CompactStr = if input.is_ascii() && !input.contains('%') {
+        crate::http::lowercase(input)
+    } else {
+        domain_to_ascii(&String::from_utf8_lossy(&percent_decode_bytes(input)))?.into()
+    };
     if ascii.is_empty() {
         return Err(UrlError("empty domain"));
     }

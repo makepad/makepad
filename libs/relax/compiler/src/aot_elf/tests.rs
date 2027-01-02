@@ -7,7 +7,7 @@ const LIB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../loader_switch/src/
 const SWITCH: &str = "makepad_loader_switch";
 
 /// The programs the Mach-O linker also runs, the smallest one and floating-point code.
-const PROGRAMS: [&str; 10] = ["empty", "float", "hello", "identity", "aligned", "count", "loader", "probe", "process", "launcher"];
+const PROGRAMS: [&str; 11] = ["empty", "float", "hello", "identity", "folded", "aligned", "count", "loader", "probe", "process", "launcher"];
 
 fn program(arch: ElfArch, name: &str) -> Vec<u8> {
     let root = env!("CARGO_MANIFEST_DIR");
@@ -69,6 +69,23 @@ fn reproducible_launcher() {
     let (a, b) = (Fixture::directory("source"), Fixture::directory("source"));
     for arch in [ElfArch::X86_64, ElfArch::Aarch64] {
         assert!(build(&a.0, arch) == build(&b.0, arch), "{arch:?}");
+    }
+}
+
+/// A second instance of each generic function, for another type of the same layout, adds nothing.
+#[test]
+fn equal_instances_are_placed_once() {
+    isolated_test!(equal_instances_are_placed_once);
+    let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/aot_macho/cases/folded.rs")).unwrap();
+    let dir = Fixture::directory("folded");
+    for arch in [ElfArch::X86_64, ElfArch::Aarch64] {
+        let build = |second: &str| {
+            let path = dir.0.join("main.rs");
+            fs::write(&path, source.replace("type Second = i32;", &format!("type Second = {second};"))).unwrap();
+            let image = compile(arch, path.to_str().unwrap(), &[]).unwrap();
+            (image.functions, image.code_bytes)
+        };
+        assert_eq!(build("i32"), build("u32"), "{arch:?}");
     }
 }
 
@@ -160,6 +177,12 @@ mod native {
     fn address_identity() {
         isolated_test!(address_identity);
         Fixture::new("identity").check(&[], "");
+    }
+
+    #[test]
+    fn folded_functions_run() {
+        isolated_test!(folded_functions_run);
+        Fixture::new("folded").check(&[], "");
     }
 
     #[test]

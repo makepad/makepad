@@ -63,13 +63,16 @@ script_mod! {
         msdf_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         msdf_plate_cells: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         msdf_ink_alpha: uniform(1.0)
+        // y = one pixel of the view's output in scene pixels (clustered.rs).
+        lod_ctl: uniform(vec2(0.0, 1.0))
         msdf_texel: fn(uv: vec2, ink_color: vec3, number: float, plate: float) -> vec4 {
             var top_uv = uv
             if plate > 0.5 { top_uv = vec2(uv.x, uv.y * 0.5) }
             // Derivatives before digit remapping: adjacent digits must
-            // not select a coarse mip at the atlas discontinuity.
-            let dx = dFdx(top_uv)
-            let dy = dFdy(top_uv)
+            // not select a coarse mip at the atlas discontinuity. Per output
+            // pixel, so edges stay one wide where the resolve upscales.
+            let dx = dFdx(top_uv) * self.lod_ctl.y
+            let dy = dFdy(top_uv) * self.lod_ctl.y
             var ink_uv = top_uv
             var ink_dx = dx
             var ink_dy = dy
@@ -101,10 +104,10 @@ script_mod! {
             let footprint = max(abs(ink_dx) + abs(ink_dy), vec2(0.000001, 0.000001))
             let screen_range = max(0.5 * dot(vec2(range, range) / tsz, vec2(1.0, 1.0) / footprint), 1.0)
             let sd = (d - 0.5) * range
-            let w = max(abs(dFdx(sd)) + abs(dFdy(sd)), range / screen_range)
+            let w = max((abs(dFdx(sd)) + abs(dFdy(sd))) * self.lod_ctl.y, range / screen_range)
             let ink = clamp(sd / max(w, 0.00001) + 0.5, 0.0, 1.0) * self.msdf_ink_alpha
             let shape_sd = (badge - 0.5) * range
-            let shape_w = max(abs(dFdx(shape_sd)) + abs(dFdy(shape_sd)), range / screen_range)
+            let shape_w = max((abs(dFdx(shape_sd)) + abs(dFdy(shape_sd))) * self.lod_ctl.y, range / screen_range)
             let shape = clamp(shape_sd / max(shape_w, 0.00001) + 0.5, 0.0, 1.0)
             let inner = clamp((shape_sd - self.msdf_ctl.x) / max(shape_w, 0.00001) + 0.5, 0.0, 1.0)
             let ring = max(shape - inner, 0.0)
@@ -124,6 +127,7 @@ script_mod! {
         ..mod.draw.SceneColorAdjust,
         ..mod.draw.SceneWind,
         ..mod.draw.SceneWeathering,
+        placement: fn() -> vec4 { return vec4(self.v_fur_normal.x, self.v_fur_normal.y, self.v_fur_normal.z, self.v_ao_uv.x) }
         alpha_blend: false
         // Imported model layers may be deliberate sheets (roof soffits,
         // glazing, CAD faces). The shadow depth path is already two-sided;
@@ -290,7 +294,7 @@ script_mod! {
         //       and to the normal; texel 2 `a` over 0.5: casts no shadow
         // `elem_ctl` = (map width, map height, texels per element, enable).
         // The host writes both with `DrawVars::set_texture(6, ..)` /
-        // `set_uniform(live_id!(elem_ctl), ..)` on its own draw struct.
+        // `set_uniform(id!(elem_ctl), ..)` on its own draw struct.
         elem_map: texture_2d(float)
         elem_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // ---- host clip plane (CAD hosts) — OFF by default ----
@@ -408,7 +412,7 @@ script_mod! {
         paint_mix: fn(albedo: vec3) -> vec4 {
             let dx = dFdx(self.v_paint.xyz)
             let dy = dFdy(self.v_paint.xyz)
-            let dw = length(dx) + length(dy)
+            let dw = (length(dx) + length(dy)) * self.lod_ctl.y
             let hdr = self.paint_header()
             if hdr < 0.0 { return vec4(albedo, 0.0) }
             let h = self.paint_number(hdr)
@@ -749,6 +753,12 @@ script_mod! {
             normal_in = self.v_csm_n
             self.v_fur_root = vec3(self.geom.px, self.geom.py, self.geom.pz)
             self.v_fur_normal = self.oct_decode(unpack2f16(self.geom.nrm))
+            // An aged part grows no fur and has no chart: its lane is its
+            // placement (shaders/weathering.rs), and takes their varyings.
+            if self.ageing.x + self.ageing.y + self.ageing.z > 0.0 && self.ssao_ctl.x >= 0.0 {
+                self.v_fur_normal = ao_uv_b.xyz
+                self.v_ao_uv = vec2(ao_uv_b.w, 0.0)
+            }
             pos = pos + normal_in * (self.fur.x * self.fur_layer.x)
             let model_view = self.draw_list.view_transform * self.transform
             let raw_world_normal = normalize((model_view * vec4(normal_in.x, normal_in.y, normal_in.z, 0.0)).xyz)
@@ -853,7 +863,7 @@ script_mod! {
                     suv = (floor(tuv) + vec2(0.5, 0.5)) / tsz
                 }
             }
-            return self.tex.sample_repeat(suv)
+            return self.tex.sample_bias_repeat(suv, self.lod_ctl.x)
         }
 
         host_cut_at: fn(wp: vec3, element: float) {
@@ -942,7 +952,7 @@ script_mod! {
             // Detail: blendFunc GL_DST_COLOR GL_SRC_COLOR = 2 * dest * src.
             // Mean-127 overlay is identity; far mips go gray and drop out.
             if self.detail_st.x > 0.001 {
-                let det = self.detail_map.sample_repeat(self.v_uv * self.detail_st)
+                let det = self.detail_map.sample_bias_repeat(self.v_uv * self.detail_st, self.lod_ctl.x)
                 albedo = vec3(albedo.x * det.x * 2.0, albedo.y * det.y * 2.0, albedo.z * det.z * 2.0)
             }
             // The weather's share of the albedo (shaders/weathering.rs).

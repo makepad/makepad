@@ -23,7 +23,7 @@ pub struct CpuMatrixCaps {
 /// features are cached. SVL belongs to the calling thread.
 pub fn detect() -> CpuMatrixCaps {
     let caps = features();
-    #[cfg(all(feature = "std", not(makepad_os), target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos"))]
     if caps.sme && caps.sme2 && caps.sme_f32f32 {
         return CpuMatrixCaps { svl_bytes: crate::sme2::svl_bytes(), ..caps };
     }
@@ -65,7 +65,7 @@ fn probe() -> CpuMatrixCaps {
         fp16: cfg!(target_feature = "fp16"),
         ..caps
     };
-    #[cfg(all(feature = "std", not(makepad_os), target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos"))]
     let caps = crate::sme2::probe(caps);
     caps
 }

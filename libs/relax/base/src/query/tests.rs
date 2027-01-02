@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Barrier};
 use std::thread;
@@ -596,6 +597,12 @@ impl RecursiveCx {
     }
 }
 
+fn assert_no_jobs(engine: &QueryEngine) {
+    let mut lines = Vec::new();
+    engine.jobs.mem_lines(&mut lines);
+    assert_eq!(lines[0].0, "query jobs (0 active)");
+}
+
 fn assert_cycle(result: Result<u64, QueryError>, length: usize) {
     match result {
         Err(QueryError::Cycle(cycle)) => {
@@ -621,7 +628,7 @@ fn offline_jobs_keep_cycles_and_retry_after_unwind_without_fingerprints() {
     assert!(cancel.is_err());
     assert_eq!(cx.table.get(&cx.engine, 2, &mut |_| Ok(7), &no_force), Ok(7));
     assert_eq!(cx.engine.dep_node(cx.table.query_id(&2).unwrap()), None);
-    assert!(cx.engine.state.lock().unwrap().jobs.is_empty());
+    assert_no_jobs(&cx.engine);
 }
 
 #[test]
@@ -692,12 +699,7 @@ fn a_panic_wakes_blocked_waiters_one_runs_the_query_and_the_task_stack_is_restor
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let id = table.query_id(&0).unwrap();
-        let state = engine.state.lock().unwrap();
-        let waiting = match &state.jobs[&id].latch {
-            Some(latch) => Arc::strong_count(latch) == 8,
-            None => false,
-        };
-        drop(state);
+        let waiting = engine.jobs.shard(id).jobs[&id].latch.as_ref().is_some_and(|l| Arc::strong_count(l) == 8);
         if waiting {
             break;
         }
@@ -956,12 +958,13 @@ fn round42_nested_cancellation_discards_reads_and_retries_after_edit() {
     for query in [parent.query_id(&0).unwrap(), child.query_id(&0).unwrap()] {
         assert_eq!(engine.color(query), DepNodeColor::Unknown);
         assert!(engine.dependencies(query).is_empty());
-        let state = engine.state.lock().unwrap();
-        let index = state.graph.find(query).unwrap().0 as usize;
-        assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
-        assert!(!state.graph.errors.contains_key(&query));
-        assert!(!state.jobs.contains_key(&query));
-        assert!(state.jobs.get(&query).and_then(|job| job.waiting_on).is_none());
+        {
+            let state = engine.state.lock().unwrap();
+            let index = state.graph.find(query).unwrap().0 as usize;
+            assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
+        }
+        let shard = engine.jobs.shard(query);
+        assert!(!shard.errors.contains_key(&query) && !shard.jobs.contains_key(&query));
     }
     let mut published = 0;
     parent.for_each(&mut |_, _, _| published += 1);
@@ -997,11 +1000,13 @@ fn a_panic_records_nothing_and_the_next_caller_runs_the_query() {
     };
     assert_eq!(panics_with("the check's panic"), "the check's panic");
     for query in [parent.query_id(&0).unwrap(), child.query_id(&0).unwrap()] {
-        let state = engine.state.lock().unwrap();
-        let index = state.graph.find(query).unwrap();
-        assert!(state.graph.fingerprint(index).is_none());
-        assert!(!state.graph.errors.contains_key(&query));
-        assert!(!state.jobs.contains_key(&query));
+        {
+            let state = engine.state.lock().unwrap();
+            let index = state.graph.find(query).unwrap();
+            assert!(state.graph.fingerprint(index).is_none());
+        }
+        let shard = engine.jobs.shard(query);
+        assert!(!shard.errors.contains_key(&query) && !shard.jobs.contains_key(&query));
     }
     assert_eq!(panics_with("the compile's own panic"), "the compile's own panic");
     assert_eq!(parent.get(&engine, 0, &mut |_| child.get(&engine, 0, &mut |_| Ok(7), &no_force), &no_force), Ok(7));
@@ -1027,11 +1032,13 @@ fn needs_load_cancels_nested_queries_without_caching() {
     }));
     assert!(cancelled.is_err_and(|p| p.is::<crate::preempt::NeedsLoad>()));
     for query in [parent.query_id(&0).unwrap(), child.query_id(&0).unwrap()] {
-        let state = engine.state.lock().unwrap();
-        let index = state.graph.find(query).unwrap().0 as usize;
-        assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
-        assert!(!state.graph.errors.contains_key(&query));
-        assert!(!state.jobs.contains_key(&query));
+        {
+            let state = engine.state.lock().unwrap();
+            let index = state.graph.find(query).unwrap().0 as usize;
+            assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
+        }
+        let shard = engine.jobs.shard(query);
+        assert!(!shard.errors.contains_key(&query) && !shard.jobs.contains_key(&query));
     }
     let mut published = 0;
     parent.for_each(&mut |_, _, _| published += 1);
@@ -1079,9 +1086,7 @@ fn round42_cancelled_owner_wakes_foreground_and_preempts_background_waiters() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let id = table.query_id(&0).unwrap();
-        let state = engine.state.lock().unwrap();
-        let waiting = state.jobs[&id].latch.as_ref().is_some_and(|l| Arc::strong_count(l) == 5);
-        drop(state);
+        let waiting = engine.jobs.shard(id).jobs[&id].latch.as_ref().is_some_and(|l| Arc::strong_count(l) == 5);
         if waiting { break; }
         assert!(Instant::now() < deadline);
         thread::yield_now();
@@ -1138,4 +1143,122 @@ fn revisions_past_the_inline_encoding_keep_red_green_answers() {
     let runs = cx.count(2, 0);
     assert_eq!(cx.sum(0), changed);
     assert_eq!(cx.count(2, 0), runs);
+}
+
+/// 16 threads ask for the same queries in different orders, each query reading others: every one
+/// runs once, whoever waits for it gets its value, and no job or wait is left.
+#[test]
+fn sixteen_threads_compute_shared_queries_once() {
+    const KEYS: u32 = 600;
+    struct Shared {
+        engine: QueryEngine,
+        table: QueryTable<u32, u64>,
+        runs: Vec<AtomicUsize>,
+    }
+    impl Shared {
+        fn get(&self, key: u32) -> Result<u64, QueryError> {
+            self.table.get(&self.engine, key, &mut |key| {
+                self.runs[key as usize].fetch_add(1, Ordering::Relaxed);
+                if key % 64 == 0 { thread::yield_now(); }
+                if key < 2 { return Ok(1); }
+                Ok(self.get(key / 2)?.wrapping_mul(3) ^ self.get(key / 3)? ^ key as u64)
+            }, &no_force)
+        }
+    }
+    let mut answers = Vec::new();
+    for incremental in [false, true] {
+        let mut engine = QueryEngine::new();
+        if !incremental { engine.disable_incremental(); }
+        let cx = Shared { engine, table: QueryTable::new(1, fp, value_fp), runs: (0..KEYS).map(|_| AtomicUsize::new(0)).collect() };
+        let start = Barrier::new(16);
+        thread::scope(|s| {
+            for t in 0..16 {
+                let (cx, start) = (&cx, &start);
+                s.spawn(move || {
+                    start.wait();
+                    // 7 is coprime to KEYS, so each thread visits every key
+                    for i in 0..KEYS { cx.get((i * 7 + t * 37) % KEYS).unwrap(); }
+                });
+            }
+        });
+        assert!(cx.runs.iter().all(|runs| runs.load(Ordering::Relaxed) == 1));
+        assert_no_jobs(&cx.engine);
+        answers.push((0..KEYS).map(|key| cx.get(key).unwrap()).collect::<Vec<_>>());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+/// 16 threads enter a ring of queries at different places, some through an acyclic query first: a
+/// cycle over any number of threads is found, never waited out, and names real edges only.
+#[test]
+fn sixteen_threads_find_every_cycle() {
+    struct Ring {
+        engine: QueryEngine,
+        table: QueryTable<u32, u64>,
+        size: u32,
+    }
+    impl Ring {
+        // 0..size: the ring; 100 + k leads into it at k; 200 + k reads nothing of it
+        fn next(&self, key: u32) -> Option<u32> {
+            match key {
+                200.. => None,
+                100.. => Some(key - 100),
+                _ => Some((key + 1) % self.size),
+            }
+        }
+        fn get(&self, key: u32) -> Result<u64, QueryError> {
+            self.table.get(&self.engine, key, &mut |key| {
+                if key < 100 { self.get(200 + key % 4)?; thread::yield_now(); }
+                self.next(key).map_or(Ok(7), |next| self.get(next))
+            }, &no_force)
+        }
+    }
+    for round in 0..60 {
+        let mut engine = QueryEngine::new();
+        if round % 2 == 0 { engine.disable_incremental(); }
+        let ring = Arc::new(Ring { engine, table: QueryTable::new(1, fp, value_fp), size: 1 + round % 16 });
+        let start = Arc::new(Barrier::new(16));
+        let (send, recv) = mpsc::channel();
+        for t in 0..16 {
+            let (ring, start, send) = (ring.clone(), start.clone(), send.clone());
+            thread::spawn(move || {
+                start.wait();
+                let key = if t % 4 == 3 { 100 } else { 0 } + t % ring.size;
+                let result = ring.get(key);
+                drop(ring);
+                send.send(result).unwrap();
+            });
+        }
+        let key_of = |query: QueryId| ring.table.key(query.key).unwrap();
+        for _ in 0..16 {
+            let result = recv.recv_timeout(Duration::from_secs(20)).expect("a cycle was waited out");
+            let Err(QueryError::Cycle(cycle)) = result else { panic!("expected a cycle, got {result:?}") };
+            assert_eq!(cycle.stack.len() as u32, ring.size + 1);
+            assert_eq!(cycle.stack.first(), cycle.stack.last());
+            for edge in cycle.stack.windows(2) { assert_eq!(ring.next(key_of(edge[0])), Some(key_of(edge[1]))); }
+        }
+        assert_eq!(ring.get(200), Ok(7));
+        assert_no_jobs(&ring.engine);
+        assert_eq!(ring.engine.jobs.waiting(), 0);
+    }
+}
+
+/// A thread that has not yet woken from a wait for an earlier run of a query does not wait for the
+/// run after it.
+#[test]
+fn a_wait_for_a_finished_run_closes_no_cycle() {
+    let engine = QueryEngine::new();
+    let [first, second] = [0, 1].map(|key| QueryId { kind: 1, key });
+    let latch = |query| match engine.jobs.shard(query).wait(query) {
+        Some(Claim::Wait { latch, .. }) => latch,
+        _ => panic!("no job"),
+    };
+    engine.jobs.shard(first).start(first, None);
+    engine.jobs.shard(second).start(second, None);
+    let _asleep = engine.jobs.block(first, second, &latch(second)).unwrap();
+    assert!(engine.jobs.block(second, first, &latch(first)).is_err());
+    engine.jobs.shard(second).jobs.remove(&second);
+    engine.jobs.shard(second).start(second, None);
+    latch(second);
+    drop(engine.jobs.block(second, first, &latch(first)).unwrap());
 }

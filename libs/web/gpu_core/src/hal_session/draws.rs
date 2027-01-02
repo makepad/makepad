@@ -186,6 +186,8 @@ impl HalSession {
                     if *offset > e.size {
                         return Err(GpuError::Validation("index buffer offset exceeds size".into()));
                     }
+                    // AGX fetches indices from the memory of index buffers only.
+                    if self.is_agx() && e.usage.contains(GpuBufferUsage::STORAGE) { return Err(crate::agx::no_copies()); }
                     let bound_size = size.unwrap_or(e.size - *offset);
                     if offset.checked_add(bound_size).is_none_or(|end| end > e.size) {
                         return Err(GpuError::Validation("index buffer range exceeds size".into()));

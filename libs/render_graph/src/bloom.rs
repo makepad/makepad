@@ -22,11 +22,23 @@
 //!   and clamps the result to a band around the host's metered exposure, so
 //!   a dark interior opens up and a bright one closes down, but night stays
 //!   night.
+//! * **Local tone base** ([`BloomPass::local_tone`]) — how bright the
+//!   surroundings of each pixel are, in log2 luminance, for the composite to
+//!   lift shaded places and hold bright ones by. Two small passes over a bloom
+//!   level fit the luminance of each neighbourhood to itself (a guided filter:
+//!   `base = a * L + b`), so the composite recovers a base that keeps the
+//!   picture's own edges at full resolution and no halo grows along them.
 //!
 //! Cost: at 1440p the chain is ~11 small full-screen draws, the first at
 //! half resolution; each later one a quarter of the pixels of the one before.
 
 use makepad_draw::*;
+
+/// The local variance of log2 luminance, in stops squared, at which half of it
+/// counts as an edge of the tone base.
+const TONE_EDGE_STOPS2: f64 = 1.5;
+/// The tone base is fitted over the first level no taller than this.
+const TONE_LEVEL_PX: f64 = 96.0;
 
 script_mod! {
     use mod.pod.*
@@ -114,6 +126,45 @@ script_mod! {
             let sum = self.same.sample(uv) + self.bloom_tent(uv, self.u_small.xy) * self.u_small.z
             if self.u_small.w > 0.0 { return sum }
             return vec4(sum.xyz, 1.0)
+        }
+    }
+
+    // The local tone base's coefficients (a, b) over a small level, then their
+    // blur: base = a * log2(luminance) + b.
+    mod.draw.DrawToneBase = mod.std.set_type_default() do #(DrawToneBase::script_shader(vm)){
+        ..mod.draw.DrawQuad,
+        color_format: @Rgba16F
+        src: texture_2d(float)
+        // xy = the tap spacing in uv, z = 1 fits the coefficients, 0 blurs them.
+        u_tone: uniform(vec4(0.01, 0.01, 1.0, 0.0))
+        depth_clip: 0.0
+
+        vertex: fn() {
+            self.pos = self.geom.pos
+            self.world = vec4(self.geom.pos.x, self.geom.pos.y, 0.0, 1.0)
+            self.vertex_pos = vec4(self.geom.pos.x * 2.0 - 1.0, 1.0 - self.geom.pos.y * 2.0, 0.0, 1.0)
+        }
+
+        pixel: fn() -> vec4f {
+            var m1 = vec2(0.0, 0.0)
+            for i in 0..25 {
+                let k = float(i)
+                let row = floor((k + 0.5) / 5.0)
+                let c = self.src.sample(self.pos + vec2(k - row * 5.0 - 2.0, row - 2.0) * self.u_tone.xy)
+                if self.u_tone.z > 0.5 {
+                    let l = log2(clamp(dot(c.xyz, vec3(0.2126, 0.7152, 0.0722)), 0.00001, 60000.0))
+                    m1 = m1 + vec2(l, l * l)
+                } else {
+                    m1 = m1 + c.xy
+                }
+            }
+            m1 = m1 / 25.0
+            if self.u_tone.z < 0.5 { return vec4(m1.x, m1.y, 0.0, 1.0) }
+            // Spreads well under this many stops squared are texture and
+            // smooth into the base; past it they are an edge and stay in it.
+            let spread = max(m1.y - m1.x * m1.x, 0.0)
+            let a = spread / (spread + #(TONE_EDGE_STOPS2))
+            return vec4(a, m1.x * (1.0 - a), 0.0, 1.0)
         }
     }
 
@@ -205,6 +256,13 @@ pub struct DrawBloomUp {
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
+pub struct DrawToneBase {
+    #[deref]
+    pub draw_super: DrawQuad,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
 pub struct DrawExposureAdapt {
     #[deref]
     pub draw_super: DrawQuad,
@@ -229,6 +287,13 @@ fn level_count(short_px: f64, cap: usize) -> usize {
     }
     levels
 }
+
+/// The bloom level (of `levels`) the local tone base is fitted over, for a
+/// picture whose shorter side is `short_px` pixels.
+fn tone_level(short_px: f64, levels: usize) -> usize {
+    (0..levels).find(|i| short_px / (1u32 << (i + 1)) as f64 <= TONE_LEVEL_PX).unwrap_or(levels.saturating_sub(1))
+}
+
 /// How fast the eye adapts without [`BloomPass::adapt_rates`]: e-folding
 /// rate per second, both ways.
 const ADAPT_RATE: f32 = 0.8;
@@ -252,6 +317,10 @@ pub struct BloomPass {
     down: Vec<Stage>,
     up: Vec<Stage>,
     adapt: Option<Stage>,
+    /// The local tone base: fitted, then blurred.
+    tone: Vec<Stage>,
+    tone_tex: Vec<Texture>,
+    tone_valid: bool,
     down_tex: Vec<Texture>,
     up_tex: Vec<Texture>,
     exposure_tex: [Option<Texture>; 2],
@@ -262,6 +331,7 @@ pub struct BloomPass {
     draw_down: Option<Box<DrawBloomDown>>,
     draw_up: Option<Box<DrawBloomUp>>,
     draw_adapt: Option<Box<DrawExposureAdapt>>,
+    draw_tone: Option<Box<DrawToneBase>>,
     last_time: Option<f64>,
     scene_time: Option<f32>,
     levels: usize,
@@ -286,6 +356,8 @@ pub struct BloomPass {
     /// How far the frame's brightest parts pull the exposure meter, 0..1
     /// (0, the default, meters the geometric mean alone).
     pub highlight_protection: f32,
+    /// Fit the local tone base ([`BloomPass::tone`]) this run. Default: false.
+    pub local_tone: bool,
     /// The most levels the pyramid takes (`None`: [`MAX_BLOOM_LEVELS`]); each level is a down
     /// and an up pass, so a host short of fill rate trades the widest glow for them.
     pub max_levels: Option<usize>,
@@ -297,7 +369,7 @@ impl BloomPass {
     /// A retained level can repaint without being recorded again.
     pub fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
         self.scene_time = time;
-        for stage in self.down.iter().chain(&self.up).chain(&self.adapt) {
+        for stage in self.down.iter().chain(&self.up).chain(&self.tone).chain(&self.adapt) {
             stage.pass.set_own_time(cx, time);
         }
     }
@@ -324,6 +396,10 @@ impl BloomPass {
             self.up.push(Self::stage(cx, "bloom up", self.scene_time));
             self.up_tex.push(Self::rgba16f(cx));
         }
+        while self.local_tone && self.tone.len() < 2 {
+            self.tone.push(Self::stage(cx, "tone base", self.scene_time));
+            self.tone_tex.push(Self::rgba16f(cx));
+        }
         if self.adapt.is_none() {
             self.adapt = Some(Self::stage(cx, "exposure adapt", self.scene_time));
         }
@@ -348,11 +424,14 @@ impl BloomPass {
         if self.draw_adapt.is_none() {
             self.draw_adapt = cx.try_with_vm(|vm| Box::new(DrawExposureAdapt::script_new_with_default(vm)));
         }
+        if self.local_tone && self.draw_tone.is_none() {
+            self.draw_tone = cx.try_with_vm(|vm| Box::new(DrawToneBase::script_new_with_default(vm)));
+        }
         self.draws_ready()
     }
 
     pub fn draws_ready(&self) -> bool {
-        self.draw_down.is_some() && self.draw_up.is_some() && self.draw_adapt.is_some()
+        self.draw_down.is_some() && self.draw_up.is_some() && self.draw_adapt.is_some() && (!self.local_tone || self.draw_tone.is_some())
     }
 
     /// The deepest pass of the chain: the host parents its scene pass under
@@ -375,6 +454,12 @@ impl BloomPass {
     /// The bloom texture (half resolution) the composite adds.
     pub fn bloom(&self) -> Option<&Texture> {
         if self.levels < 2 { self.down_tex.first() } else { self.up_tex.first() }
+    }
+
+    /// The local tone base of the latest run ([`BloomPass::local_tone`]): the
+    /// log2 luminance `L` of a pixel has the base `r * L + g`.
+    pub fn tone(&self) -> Option<&Texture> {
+        self.tone_tex.get(1).filter(|_| self.tone_valid)
     }
 
     /// The adapted-luminance texture (1x1, r = adapted mean luminance, g =
@@ -408,6 +493,9 @@ impl BloomPass {
         }
         for s in self.up.iter().take(levels - 1).rev() {
             order.push(s.pass.draw_pass_id());
+        }
+        if self.local_tone {
+            order.extend(self.tone.iter().map(|s| s.pass.draw_pass_id()));
         }
         order.push(self.adapt.as_ref().unwrap().pass.draw_pass_id());
         for w in order.windows(2) {
@@ -450,8 +538,8 @@ impl BloomPass {
             dv.options.alpha_blend = false;
             // A negative threshold propagates alpha from a preceding level.
             let select = if i > 0 && threshold > 0.0 { -1.0 } else { threshold };
-            dv.set_uniform(cx.cx, live_id!(u_selection), &[select, knee]);
-            dv.set_uniform(cx.cx, live_id!(u_src), &[1.0 / src_px.x as f32, 1.0 / src_px.y as f32, if i == 0 && !self.flat_weights { 1.0 } else { 0.0 }, if i == 0 { self.threshold.max(0.0) } else { 0.0 }]);
+            dv.set_uniform(cx.cx, id!(u_selection), &[select, knee]);
+            dv.set_uniform(cx.cx, id!(u_src), &[1.0 / src_px.x as f32, 1.0 / src_px.y as f32, if i == 0 && !self.flat_weights { 1.0 } else { 0.0 }, if i == 0 { self.threshold.max(0.0) } else { 0.0 }]);
             record(cx, &mut self.down[i], level_size(i), &dst, &mut |cx, r| draw.draw_abs(cx, r));
         }
         // ---- up --------------------------------------------------------------
@@ -465,9 +553,28 @@ impl BloomPass {
             dv.set_texture(0, &small);
             dv.options.alpha_blend = false;
             dv.set_texture(1, &same);
-            dv.set_uniform(cx.cx, live_id!(u_small), &[1.0 / small_px.x as f32, 1.0 / small_px.y as f32, self.radius.unwrap_or(1.0), threshold]);
+            dv.set_uniform(cx.cx, id!(u_small), &[1.0 / small_px.x as f32, 1.0 / small_px.y as f32, self.radius.unwrap_or(1.0), threshold]);
             record(cx, &mut self.up[i], level_size(i), &dst, &mut |cx, r| draw.draw_abs(cx, r));
         }
+        // ---- local tone base ---------------------------------------------------
+        if self.local_tone {
+            let level = tone_level(px.x.min(px.y), levels);
+            let size = level_size(level);
+            for i in 0..2 {
+                let src = if i == 0 { &self.down_tex[level] } else { &self.tone_tex[0] };
+                let draw = self.draw_tone.as_mut().unwrap();
+                let dv = &mut draw.draw_super.draw_vars;
+                dv.set_texture(0, src);
+                dv.options.alpha_blend = false;
+                // Between texels: each tap averages four.
+                let step = 1.5;
+                dv.set_uniform(cx.cx, id!(u_tone), &[step / size.x as f32, step / size.y as f32, 1.0 - i as f32, 0.0]);
+                record(cx, &mut self.tone[i], size, &self.tone_tex[i], &mut |cx, r| draw.draw_abs(cx, r));
+            }
+        } else if self.tone_valid {
+            for stage in &self.tone { stage.pass.withdraw(cx.cx); }
+        }
+        self.tone_valid = self.local_tone;
         // ---- adapt -------------------------------------------------------------
         {
             let read = self.flip;
@@ -481,14 +588,14 @@ impl BloomPass {
             dv.set_texture(1, &previous);
             let (darken, brighten) = adapt_blends(dt, self.adapt_rates.unwrap_or((ADAPT_RATE, ADAPT_RATE)));
             let protection = if self.highlight_protection.is_finite() { self.highlight_protection.clamp(0.0, 1.0) } else { 0.0 };
-            dv.set_uniform(cx.cx, live_id!(u_adapt), &[brighten, if self.valid_frames > 0 { 1.0 } else { 0.0 }, darken, protection]);
+            dv.set_uniform(cx.cx, id!(u_adapt), &[brighten, if self.valid_frames > 0 { 1.0 } else { 0.0 }, darken, protection]);
             record(cx, self.adapt.as_mut().unwrap(), dvec2(1.0, 1.0), &target, &mut |cx, r| draw.draw_abs(cx, r));
             self.valid_frames = self.valid_frames.saturating_add(1);
         }
         // ---- timing ------------------------------------------------------------
         let mut total = 0.0;
         let mut any = false;
-        for s in self.down.iter().chain(self.up.iter()).chain(self.adapt.iter()) {
+        for s in self.down.iter().chain(self.up.iter()).chain(self.tone.iter()).chain(self.adapt.iter()) {
             if let Some(ms) = s.pass.gpu_times_ms(cx.cx).last() {
                 total += ms;
                 any = true;
@@ -535,6 +642,14 @@ mod tests {
         let closed = up.log2() / 2.0;
         let opened = (4.0f32.log2() - down.log2()) / 2.0;
         assert!(closed > 0.6 && opened < 0.4 && closed > opened * 1.8, "closed {closed}, opened {opened}");
+    }
+
+    #[test]
+    fn the_tone_base_is_fitted_over_a_small_level() {
+        assert_eq!(tone_level(1080.0, 6), 3, "1080 / 16 is 67 px");
+        assert_eq!(tone_level(1440.0, 6), 3, "1440 / 16 is 90 px");
+        assert_eq!(tone_level(2160.0, 2), 1, "the smallest level of a capped pyramid");
+        assert_eq!(tone_level(64.0, 1), 0);
     }
 
     #[test]

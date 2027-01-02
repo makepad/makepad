@@ -1,5 +1,5 @@
 //! The authenticated TCP OTA wire between `apple-img net` and a running MakepadOS image's OTA
-//! service (`os/jit_host/src/ota_net.rs` includes this file). The kernel's UDP rescue
+//! service (`os/relax_host/src/ota_net.rs` includes this file). The kernel's UDP rescue
 //! responder on port 9000 is a separate protocol and stays as it is.
 //!
 //! The device opens every session with a [`Hello`]: a fresh 32-byte nonce, and whether it holds

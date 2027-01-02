@@ -16,7 +16,7 @@ fn type_word(ty: &ShaderType, b: &ScriptPodBuiltins) -> String {
 }
 
 /// Whether a shader type holds integers (the kind a float never mixes with).
-fn is_int_kind(ty: &ShaderType, b: &ScriptPodBuiltins) -> bool {
+pub(crate) fn is_int_kind(ty: &ShaderType, b: &ScriptPodBuiltins) -> bool {
     match ty {
         ShaderType::Pod(x) => [b.pod_i8, b.pod_u8, b.pod_i16, b.pod_u16, b.pod_i64, b.pod_u64, b.pod_i32, b.pod_u32, b.pod_vec2i, b.pod_vec3i, b.pod_vec4i, b.pod_vec2u, b.pod_vec3u, b.pod_vec4u].contains(x),
         _ => false,

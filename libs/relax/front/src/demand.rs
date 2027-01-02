@@ -38,8 +38,18 @@ fn is_word(src: &[u8], token: &Tok, expected: &str) -> bool {
 /// inline modules. Use the same evaluator and cfg_attr expansion as the parser.
 pub fn active_tokens(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> Vec<Tok> {
     let _profile = crate::load_profile::span(cfg.session.runtime.profile, "rust-demand-cfg", "tokens");
+    configure(src, toks, cfg, Groups(crate::rs_outline::matching(toks, false)))
+}
+
+/// Outlines validate even disabled syntax. Use those pairs for the cfg walk too.
+pub(crate) fn outline_tokens(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> Option<Vec<Tok>> {
+    let _profile = crate::load_profile::span(cfg.session.runtime.profile, "rust-demand-cfg", "tokens");
+    let pairs = crate::rs_outline::matching(toks, true)?;
+    Some(configure(src, toks, cfg, Groups(Some(pairs))))
+}
+
+fn configure(src: &[u8], toks: &[Tok], cfg: &CfgSet, groups: Groups) -> Vec<Tok> {
     let mut out = Vec::with_capacity(toks.len());
-    let groups = Groups::of(toks);
     active_tokens_inner(src, toks, 0, toks.len(), cfg, &groups, &mut out);
     // a file with disabled items keeps the slack of the unfiltered length for as long as the scan lives
     if out.capacity() - out.len() > out.len() / 32 { out.shrink_to_fit(); }
@@ -52,21 +62,6 @@ pub fn active_tokens(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> Vec<Tok> {
 /// slice whose brackets balance the answers agree; any other slice keeps asking `close`.
 struct Groups(Option<Vec<u32>>);
 impl Groups {
-    fn of(toks: &[Tok]) -> Self {
-        let mut matching = vec![0u32; toks.len()];
-        let mut open = Vec::<u32>::new();
-        for (i, t) in toks.iter().enumerate() {
-            match t.kind {
-                T::OpenBrace | T::OpenBracket | T::OpenParen => open.push(i as u32),
-                T::CloseBrace | T::CloseBracket | T::CloseParen => match open.pop() {
-                    Some(o) => matching[o as usize] = i as u32,
-                    None => return Self(None),
-                },
-                _ => {}
-            }
-        }
-        Self(open.is_empty().then_some(matching))
-    }
     /// `close(&toks[..hi], start)`.
     fn close(&self, toks: &[Tok], hi: usize, start: usize) -> usize {
         match &self.0 {
@@ -140,9 +135,13 @@ fn active_tokens_inner(src: &[u8], toks: &[Tok], lo: usize, hi: usize, cfg: &Cfg
         }
         if matches!(toks[i].kind, T::OpenBrace | T::OpenParen | T::OpenBracket) {
             let end = groups.close(toks, hi, i);
-            out.push(toks[i]);
-            active_tokens_inner(src, toks, i + 1, end, cfg, groups, out);
-            out.push(toks[end]);
+            if groups.0.as_ref().is_some_and(|pairs| pairs[end] == 0) {
+                out.extend_from_slice(&toks[i..=end]);
+            } else {
+                out.push(toks[i]);
+                active_tokens_inner(src, toks, i + 1, end, cfg, groups, out);
+                out.push(toks[end]);
+            }
             i = end + 1;
         } else {
             out.push(toks[i]);
@@ -647,15 +646,8 @@ impl Names {
         let mtoks = crate::macros::definition_tokens(definition, |lo, hi| &src[lo as usize..hi as usize]);
         let c = &self.crates[ci];
         let Ok(def) = crate::macros::parse_def(&name, &c.name, c.edition, &mtoks) else { return None; };
-        fn names_only(nodes: &[crate::macros::MNode]) -> bool {
-            use crate::macros::{Frag, MNode};
-            nodes.iter().all(|n| match n {
-                MNode::Var(_, frag) => matches!(frag, Frag::Ident | Frag::Ty | Frag::Path),
-                MNode::Rep(nodes, _, _) | MNode::Group(_, _, nodes) => names_only(nodes),
-                MNode::Tok(_) => true,
-            })
-        }
-        if !def.arms.iter().all(|(matcher, _)| names_only(matcher)) { return None; }
+        use crate::macros::Frag;
+        if !def.rules.all_frags(|f| matches!(f, Frag::Ident | Frag::Ty | Frag::Path)) { return None; }
         let mut parser = crate::parser::Parser::new(&c.cfg.session, src, toks, c.edition);
         parser.krate = c.name.clone();
         let Ok((expanded, mut tokens, ..)) = parser.expand_rules(&def, open + 1, end) else { return None; };
@@ -1348,7 +1340,6 @@ impl Pack for BindingImage {
         }
         Some(Self { strings, sets, entries })
     }
-    fn plain_size(&self) -> usize { self.strings.plain_size() + self.sets.plain_size() + self.entries.plain_size() }
 }
 fn zigzag(value: i64) -> u64 { ((value << 1) ^ (value >> 63)) as u64 }
 fn unzigzag(value: u64) -> i64 { (value >> 1) as i64 ^ -((value & 1) as i64) }
@@ -1388,17 +1379,6 @@ impl BindingImage {
         self.sets.iter().all(|set| set.iter().all(|&id| id < self.strings.len()) && set.windows(2).all(|w| w[0] < w[1]))
             && self.entries.iter().all(|&(name, _, targets, via)| self.strings.get(name).is_some_and(|s| s.contains("::"))
                 && targets < self.sets.len() && via < self.sets.len())
-    }
-    fn legacy_size(&self, delta: bool) -> usize {
-        if delta {
-            4 + self.entries.iter().map(|&(name, _, targets, via)| {
-                self.strings[name].plain_size() + 1 + [targets, via].into_iter().map(|id|
-                    4 + self.sets[id].iter().map(|&id| self.strings[id].plain_size()).sum::<usize>()).sum::<usize>()
-            }).sum::<usize>()
-        } else {
-            self.strings.plain_size() + 4 + self.entries.iter().map(|&(_, _, targets, via)|
-                5 + self.sets[targets].plain_size() + self.sets[via].plain_size()).sum::<usize>()
-        }
     }
 }
 impl Names {
@@ -1650,9 +1630,6 @@ pub(crate) struct NamespaceDelta {
 strings::fields!(NamespaceDelta, symbols, types, traits, values, public, modules, module_macros,
     macros, uses, macro_uses, externs, empty_rules, bindings);
 impl NamespaceDelta {
-    pub(super) fn legacy_size(&self, delta: bool) -> usize {
-        self.plain_size() - self.bindings.plain_size() + self.bindings.legacy_size(delta)
-    }
     /// The record check's report: each nonempty table's length, or "empty".
     pub(super) fn summary(&self) -> String {
         let lengths = [("symbols", self.symbols.len()), ("types", self.types.len()), ("traits", self.traits.len()),
@@ -1666,9 +1643,8 @@ impl NamespaceDelta {
 }
 /// A part's closure delta, always as the bytes it is stored as: the recorder encodes it once, a
 /// stored part reads those bytes without decoding them (a decoded delta is one owned spelling per
-/// name, 0.4 GB on a large app's cold start), and only a load that applies the delta decodes it. The legacy
-/// size is RELAX_PROFILE's report, taken from the delta at the record (0 unprofiled or read).
-pub(crate) struct ClosureDelta { image: Vec<u8>, legacy: usize }
+/// name, 0.4 GB on a large app's cold start), and only a load that applies the delta decodes it.
+pub(crate) struct ClosureDelta { image: Vec<u8> }
 impl Codec for ClosureDelta {
     fn put(&self, w: &mut Vec<u8>) {
         self.image.len().put(w);
@@ -1676,15 +1652,15 @@ impl Codec for ClosureDelta {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         let n = usize::get(r)?;
-        Some(Self { image: r.take(n)?.to_vec(), legacy: 0 })
+        Some(Self { image: r.take(n)?.to_vec() })
     }
 }
 impl ClosureDelta {
-    pub(super) fn new(value: &NamespaceDelta, legacy: usize) -> Self {
+    pub(super) fn new(value: &NamespaceDelta) -> Self {
         let _mem = crate::memstat::tag(crate::memstat::Tag::FrontRecord);
         let mut image = strings::encode(value);
         image.shrink_to_fit();
-        Self { image, legacy }
+        Self { image }
     }
     pub(super) fn same_image(&self, other: &Self) -> bool { self.image == other.image }
     /// The delta, decoded (None when the stored bytes are not a valid delta).
@@ -1692,7 +1668,6 @@ impl ClosureDelta {
         let value: NamespaceDelta = strings::decode(&self.image)?;
         value.bindings.valid().then_some(value)
     }
-    pub(super) fn legacy_size(&self) -> usize { self.legacy }
 }
 /// The record check's report on two namespace images that differ: each table that differs, as
 /// its lengths and, for the name lists, one name only `a` has and one only `b` has.
@@ -1713,10 +1688,6 @@ pub(super) fn namespace_differences(a: &[u8], b: &[u8]) -> String {
         out.push(format!("bindings {}/{} sets {}/{}", a.bindings.entries.len(), b.bindings.entries.len(), a.bindings.sets.len(), b.bindings.sets.len()));
     }
     if out.is_empty() { "same tables, other bytes".into() } else { out.join(", ") }
-}
-pub(super) fn namespace_legacy_size(bytes: &[u8]) -> Option<usize> {
-    let image: NamespaceDelta = strings::decode(bytes)?;
-    image.bindings.valid().then(|| image.legacy_size(false))
 }
 impl Names {
     pub fn closure_delta(&self, before: &Self) -> NamespaceDelta {

@@ -9,7 +9,8 @@
 //! Raspberry Pi 5 firmware) into a `ThermalGovernor` on every telemetry sample
 //! ([`feed_package_temperature`]). The feed never blocks: a sample that finds the governor busy
 //! is skipped and the next one counts. An absent or stale sensor never reads as 0 °C: it holds
-//! the band at `Throttle`. Each band change writes a flight record and a console line.
+//! the band at `Throttle`. Each band change writes a flight record and a console line. On Apple
+//! Silicon every feed publishes the band's cap to the CPU cluster governor (`apple_cpu_dvfs`).
 
 #[cfg(target_arch = "aarch64")]
 pub use thermal::feed_package_temperature;
@@ -139,6 +140,9 @@ mod thermal {
         let reading = ThermalReading { millicelsius, valid, source: SensorSource::Die, sampled_at_ns };
         let before = governed.governor.band();
         let decision = governed.governor.update(reading, now_ns);
+        // Published under the lock, so two feeds cannot leave the older cap behind.
+        #[cfg(feature = "board-apple")]
+        crate::arch::arm64::apple_cpu_dvfs::set_thermal_cap(decision.cap.map(|c| c.0));
         if decision.band == before && governed.reported {
             return;
         }

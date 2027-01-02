@@ -38,13 +38,12 @@ pub(super) struct LocalWriter {
 
 impl LocalWriter {
     fn valid(&self, b: &Builder<'_>) -> bool {
-        let local = &b.f.blocks[self.block].insts[self.offset..];
-        let rest = b.f.blocks[self.new_blocks..].iter().flat_map(|bb| &bb.insts);
+        let local = &b.f.blocks.insts(self.block)[self.offset..];
+        let rest = b.f.blocks.iter().skip(self.new_blocks).flat_map(|bb| bb.insts);
         // Cold snapshots box numbers and restore the caller's frames.
         // Neither kind of side exit can resume in the current block.
-        let boxing = Callee::Host(FastHost::BoxNumber.sym());
-        let push = Callee::Host(FastHost::DeoptPushFrame.sym());
-        !local.iter().chain(rest).any(|i| matches!(i, Inst::Call(c, ..) if c != &boxing && c != &push))
+        let cold = [FastHost::BoxNumber.sym(), FastHost::DeoptPushFrame.sym()];
+        !local.iter().chain(rest).any(|i| matches!(b.f.ops.as_call(i), Some(CallRef { callee, .. }) if !matches!(callee, Callee::Host(s) if cold.contains(&s))))
     }
 }
 
@@ -171,7 +170,7 @@ pub(super) fn lower(ir: &Tier2Ir, code: &FunctionBytecode, layout: &Layout, flow
             b.returned.insert(site.next, Returned { register, value: b.f.vreg(Cls::I), ready: b.f.block() });
         }
     }
-    b.f.blocks[b.exit as usize].count = 0.0001;
+    b.f.blocks.set_count(b.exit as usize, 0.0001);
     let mut exits = Vec::with_capacity(ir.blocks.len());
     for (i, block) in ir.blocks.iter().enumerate() {
         e.indices.clear();
@@ -242,20 +241,20 @@ pub(super) fn lower(ir: &Tier2Ir, code: &FunctionBytecode, layout: &Layout, flow
             // A cold exit may box doubles after publishing the balance.
             // Any other call could observe uncommitted fuel or reborrow
             // the page underlying a loop-carried write view.
-            let blocks = std::iter::once(&b.f.blocks[e.body[i] as usize]).chain(&b.f.blocks[first..]);
-            let box_number = Callee::Host(FastHost::BoxNumber.sym());
-            if blocks.flat_map(|bb| &bb.insts).any(|i| matches!(i, Inst::Call(c, ..) if c != &box_number)) {
+            let blocks = std::iter::once(b.f.blocks.at(e.body[i] as usize)).chain(b.f.blocks.iter().skip(first));
+            let box_number = FastHost::BoxNumber.sym();
+            if blocks.flat_map(|bb| bb.insts).any(|i| matches!(b.f.ops.as_call(i), Some(CallRef { callee, .. }) if !matches!(callee, Callee::Host(s) if s == box_number))) {
                 return None;
             }
         }
         exits.push(available);
     }
     b.bb = resume.block;
-    b.f.blocks[b.bb as usize].count = 0.0001;
+    b.f.blocks.set_count(b.bb as usize, 0.0001);
     let frame = b.field(offset_of!(Ctx, frame), 8);
     b.store(frame, offset_of!(CallFrame, pc), 4, resume.pc);
     let none = b.int(0);
-    b.term(Term::Ret(vec![none, resume.status]));
+    b.term(Term::Ret2([none, resume.status]));
     Some(b.f)
 }
 
@@ -286,7 +285,7 @@ impl Lower<'_> {
         b.bb = fail;
         let none = b.int(0);
         b.leave(none, runtime::DEOPT);
-        b.f.blocks[fail as usize].count = 0.0001;
+        b.f.blocks.set_count(fail as usize, 0.0001);
         b.bb = save;
         for block in &self.ir.blocks {
             for phi in &block.phis {
@@ -456,7 +455,7 @@ impl Lower<'_> {
                 b.boxed(v)
             } else if cold && self.ir.types[id] == Ty::Double {
                 let bits = b.f.vreg(Cls::I);
-                b.emit(Inst::Call(Callee::Host(FastHost::BoxNumber.sym()), vec![b.ctx, self.values[id]], vec![bits]));
+                b.emit_call(Callee::Host(FastHost::BoxNumber.sym()), [b.ctx, self.values[id]], [bits]);
                 b.check_panic();
                 bits
             } else { self.boxed(b, id) };
@@ -495,7 +494,7 @@ impl Lower<'_> {
         if let Some(code) = status { b.emit(Inst::Iconst(self.resume.status, code.into())); }
         b.emit(Inst::Iconst(self.resume.pc, pc as i64));
         b.jump(self.resume.block);
-        for block in &mut b.f.blocks[cold as usize..] { block.count = 0.0001; }
+        for block in cold as usize..b.f.blocks.len() { b.f.blocks.set_count(block, 0.0001); }
         b.bb = save;
         exits
     }
@@ -577,7 +576,7 @@ impl Lower<'_> {
             if write || prior.is_some() {
                 let block = b.bb as usize;
                 av.local_writer = Some(LocalWriter {
-                    id, view, block, offset: b.f.blocks[block].insts.len(), new_blocks: b.f.blocks.len(),
+                    id, view, block, offset: b.f.blocks[block].n_insts(), new_blocks: b.f.blocks.len(),
                 });
             }
             view
@@ -870,7 +869,7 @@ impl Lower<'_> {
                             let pair = b.int(u64::from(ic) | u64::from(read) << 16);
                             let (callee, field) = (b.f.vreg(Cls::I), b.f.vreg(Cls::I));
                             let args = vec![b.ctx, receiver, func, child, pair];
-                            b.emit(Inst::Call(Callee::Host(FastHost::LiveMethod.sym()), args, vec![callee, field]));
+                            b.emit_call(Callee::Host(FastHost::LiveMethod.sym()), args, [callee, field]);
                             b.check_panic();
                             av.named.insert((id, name), field);
                             callee
@@ -1007,7 +1006,7 @@ impl Lower<'_> {
                         } else {
                             (kind, vec![b.ctx, receiver, expected, field, key, operand], None)
                         };
-                        b.emit(Inst::Call(Callee::Host(host.sym()), args, vec![child, data]));
+                        b.emit_call(Callee::Host(host.sym()), args, [child, data]);
                         b.check_panic();
                         if matches!(kind, FastHost::InheritedChain) {
                             av.plain_probe = Some((n.result, data));
@@ -1121,7 +1120,7 @@ impl Lower<'_> {
         } else {
             let kind = b.int(kind.into());
             let (ptr, len) = (b.f.vreg(Cls::I), b.f.vreg(Cls::I));
-            b.emit(Inst::Call(Callee::Host(FastHost::TypedView.sym()), vec![b.ctx, bits, kind], vec![ptr, len]));
+            b.emit_call(Callee::Host(FastHost::TypedView.sym()), [b.ctx, bits, kind], [ptr, len]);
             b.check_panic();
             b.guard_cmpi(Cond::Ne, len, 0, fail);
             (ptr, len)
@@ -1721,7 +1720,7 @@ impl Lower<'_> {
             Sin | Cos => {
                 let op = if f == Sin { FastHost::Sin } else { FastHost::Cos };
                 let result = b.f.vreg(Cls::F64);
-                b.emit(Inst::Call(Callee::Host(op.sym()), vec![b.ctx, x], vec![result]));
+                b.emit_call(Callee::Host(op.sym()), [b.ctx, x], [result]);
                 b.check_panic();
                 result
             }
@@ -2645,8 +2644,7 @@ impl Lower<'_> {
                         let shape = b.load(self.data, shape * 8, 8);
                         let slots = b.int(u64::from(slot) | u64::from(other) << 16);
                         let (field, data) = (b.f.vreg(Cls::I), b.f.vreg(Cls::I));
-                        b.emit(Inst::Call(Callee::Host(FastHost::InstanceField.sym()),
-                            vec![b.ctx, value, target, shape, slots], vec![field, data]));
+                        b.emit_call(Callee::Host(FastHost::InstanceField.sym()), [b.ctx, value, target, shape, slots], [field, data]);
                         b.check_panic();
                         av.preloaded.insert(id, (field, Some((other, data))));
                         let hit = b.cmpi(Cond::Ne, field, JsValue::HOLE.bits());

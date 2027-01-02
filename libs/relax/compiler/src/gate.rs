@@ -63,12 +63,11 @@ impl DigestOrigin {
 }
 
 /// What a code version was built from: its own lowering's digest and, per inline context, the
-/// context's callee (NO_SLOT: unknown), the digest of the body it took in, and whether a frame can
-/// wait inside that copy (it holds a call or a cycle).
+/// context's callee (NO_SLOT: unknown) and the digest of the body it took in.
 #[derive(Debug)]
 pub(crate) struct CodeDigest {
     pub(crate) own: Dg,
-    pub(crate) ctx: Box<[(Callee, Dg, bool)]>,
+    pub(crate) ctx: Box<[(Callee, Dg)]>,
 }
 
 impl CodeDigest {
@@ -83,7 +82,7 @@ impl CodeDigest {
             Dg::Taken(b) if Arc::strong_count(b) == 1 => std::mem::size_of::<BodyDigest>() + 16 + (b.slots.capacity() + b.syms.capacity()) * 4,
             _ => 0,
         };
-        self.ctx.len() * std::mem::size_of::<(Callee, Dg, bool)>() + taken(&self.own) + self.ctx.iter().map(|c| taken(&c.1)).sum::<usize>()
+        self.ctx.len() * std::mem::size_of::<(Callee, Dg)>() + taken(&self.own) + self.ctx.iter().map(|c| taken(&c.1)).sum::<usize>()
     }
 }
 
@@ -162,7 +161,7 @@ pub(crate) fn compact_taken_digests_at(u: &mut Unit, starts: &[u64]) -> usize {
             g => g.clone(),
         };
         olds.iter().map(|(at, d)| {
-            let (own, ctx): (Dg, Vec<(Callee, Dg, bool)>) = (fix(&d.own), d.ctx.iter().map(|(s, g, w)| (*s, fix(g), *w)).collect());
+            let (own, ctx): (Dg, Vec<(Callee, Dg)>) = (fix(&d.own), d.ctx.iter().map(|(s, g)| (*s, fix(g))).collect());
             (*at, crate::zone_alloc::kept_with(|| Arc::new(CodeDigest { own, ctx: ctx.into() })))
         }).collect()
     });
@@ -189,8 +188,8 @@ pub(crate) fn compact_taken_digests(u: &mut Unit, budget: usize) -> usize {
 /// The digests of code built from `f`.
 pub(crate) fn of_func(f: &Func) -> Arc<CodeDigest> {
     crate::zone_alloc::kept_with(|| {
-        let ctx = (0..f.inl_slots.len())
-            .map(|k| (Callee::from_slot(f.inl_slots[k]), f.inl_digest.get(k).cloned().flatten().map_or(Dg::Unknown, Dg::Taken), f.inl_waits.get(k).copied().unwrap_or(true)))
+        let ctx = (0..f.aux().inl_slots.len())
+            .map(|k| (Callee::from_slot(f.aux().inl_slots[k]), f.aux().inl_digest.get(k).cloned().flatten().map_or(Dg::Unknown, Dg::Taken)))
             .collect();
         Arc::new(CodeDigest { own: f.digest.clone().map_or(Dg::Unknown, Dg::Taken), ctx })
     })
@@ -209,8 +208,8 @@ pub(crate) fn running(u: &Unit, id: u32) -> Option<Arc<CodeDigest>> {
 }
 
 /// The reads code built from `d` stands on, into a pool certificate (cache/pool_cert.rs): its own
-/// lowering, and per inline context the body it copied, by the subject `name` gives its callee,
-/// with whether a frame can wait inside the copy. A copy of the code's own body is a self read. A
+/// lowering, and per inline context the body it copied, by the subject `name` gives its callee.
+/// A copy of the code's own body is a self read. A
 /// digest that does not resolve, or a callee that cannot be named (NO_SLOT, an unbound one), is an
 /// unknown read: such a certificate never certifies a hit.
 pub(crate) fn cert_reads(d: &CodeDigest, resolve: &mut dyn FnMut(&Dg) -> Option<u128>, name: &mut dyn FnMut(Callee) -> Option<crate::cache::pool_cert::Subject>,
@@ -227,9 +226,9 @@ pub(crate) fn cert_inputs<T>(d: &CodeDigest, mut resolve: impl FnMut(&Dg) -> Opt
     mut input: impl FnMut(crate::cache::pool_cert::ReadKind, Option<(crate::cache::pool_cert::Subject, relax_pool_wire::Digest32, T)>)) {
     use crate::cache::pool_cert::{inline_context, ReadKind, Subject};
     input(ReadKind::OwnLowering, resolve(&d.own).map(|x| (Subject::SelfRef, relax_pool_wire::Digest32::ZERO, x)));
-    for (callee, g, waits) in d.ctx.iter() {
+    for (callee, g) in d.ctx.iter() {
         let subject = if *callee == Callee::CTX_SELF { Some(Subject::SelfRef) } else if *callee == Callee::NO_SLOT { None } else { name(*callee) };
-        input(ReadKind::InlineCopy, subject.zip(resolve(g)).map(|(s, x)| (s, inline_context(*waits), x)));
+        input(ReadKind::InlineCopy, subject.zip(resolve(g)).map(|(s, x)| (s, inline_context(), x)));
     }
 }
 
@@ -309,15 +308,18 @@ impl<'a, I: Ids + ?Sized> Resolver<'a, I> {
         if i < b.slots.len() { self.slot(b.slots[i]) } else { self.sym(b.syms[i - b.slots.len()]) }
     }
 
-    /// A desktop front read pins slot identities and the symbol table.
-    /// Following data or nested symbols also needs the owner's storage.
+    /// A desktop front read pins slot identities, the symbol table and every
+    /// immutable object a lowered body names. Mutable storage stays with the owner.
     pub(crate) fn resolve_front(&mut self, d: &mut Dg) {
         let Dg::Taken(b) = d else { return };
         let key = body_hash(b.raw, b.slots.len(), b.syms.len(), |i| {
             if i < b.slots.len() { return self.ids.slot(self.u, b.slots[i]); }
             let id = b.syms[i - b.slots.len()];
-            if !front_symbol(self.u.syms.kind_ref(id)?) { return None; }
-            self.sym_uncached(id)
+            match self.u.syms.kind_ref(id)? {
+                SymKind::Data(_) | SymKind::Made(_) => self.sym(id),
+                kind if front_symbol(kind) => self.sym_uncached(id),
+                _ => None,
+            }
         });
         if let Some(key) = key { *d = Dg::Resolved(key); }
     }
@@ -546,18 +548,18 @@ const NO_SLOT: u32 = u32::MAX;
 
 /// Writes the digests `d` of code whose entry lists `inlined` (in the order written) to a record:
 /// a flag and its own digest; per context its slot (an index into `inlined`, CTX_SELF, or NO_SLOT),
-/// a flags byte (1 known, 2 can wait) and the digest. Unknown is written as unknown.
+/// a flags byte (1 known) and the digest. Unknown is written as unknown.
 pub(crate) fn encode(resolve: &mut dyn FnMut(&Dg) -> Option<u128>, id: u32, d: Option<&CodeDigest>, inlined: impl ExactSizeIterator<Item = Callee>, out: &mut Vec<u8>) {
-    fn put(out: &mut Vec<u8>, known: Option<u128>, waits: bool) {
-        out.push(known.is_some() as u8 | (waits as u8) << 1);
+    fn put(out: &mut Vec<u8>, known: Option<u128>) {
+        out.push(known.is_some() as u8);
         out.extend_from_slice(&known.unwrap_or(0).to_le_bytes());
     }
     let Some(d) = d else {
-        put(out, None, false);
+        put(out, None);
         out.extend_from_slice(&0u32.to_le_bytes());
         return;
     };
-    put(out, resolve(&d.own), false);
+    put(out, resolve(&d.own));
     out.extend_from_slice(&(d.ctx.len() as u32).to_le_bytes());
     // (each slot's first position: a large body has thousands of contexts and of inlined keys,
     // and a scan per context made this quadratic: 2-4 ms of a record)
@@ -565,10 +567,10 @@ pub(crate) fn encode(resolve: &mut dyn FnMut(&Dg) -> Option<u128>, id: u32, d: O
     for (i, x) in inlined.enumerate() {
         at.entry(x).or_insert(i as u32);
     }
-    for (s, g, waits) in d.ctx.iter() {
+    for (s, g) in d.ctx.iter() {
         let ix = if s.as_slot() == Some(id) { CTX_SELF } else { at.get(s).copied().unwrap_or(NO_SLOT) };
         out.extend_from_slice(&ix.to_le_bytes());
-        put(out, resolve(g), *waits);
+        put(out, resolve(g));
     }
 }
 
@@ -629,22 +631,21 @@ fn read_digest(b: &[u8], mut slot: impl FnMut(u32) -> Callee) -> Option<Arc<Code
         fn u32(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take::<4>()?))
         }
-        fn dg(&mut self) -> Option<(Dg, bool)> {
+        fn dg(&mut self) -> Option<Dg> {
             let [f] = self.take::<1>()?;
             let v = u128::from_le_bytes(self.take::<16>()?);
-            Some((if f & 1 != 0 { Dg::Resolved(v) } else { Dg::Unknown }, f & 2 != 0))
+            Some(if f & 1 != 0 { Dg::Resolved(v) } else { Dg::Unknown })
         }
     }
     let mut d = Rd { b, p: 0 };
-    let (own, _) = d.dg()?;
+    let own = d.dg()?;
     let n = d.u32()? as usize;
     if n > (b.len() - d.p) / 21 { return None; }
     let _kept = crate::zone_alloc::kept();
     let mut ctx = Vec::with_capacity(n);
     for _ in 0..n {
         let ix = d.u32()?;
-        let (g, waits) = d.dg()?;
-        ctx.push((slot(ix), g, waits));
+        ctx.push((slot(ix), d.dg()?));
     }
     Some(Arc::new(CodeDigest { own, ctx: ctx.into() }))
 }
@@ -1010,7 +1011,7 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
     for (id, _, (at, new)) in builds {
         if let Some(n) = new {
             put(Callee::from_slot(*id), &n.own, *at);
-            for (s, g, _) in n.ctx.iter() {
+            for (s, g) in n.ctx.iter() {
                 put(*s, g, *at);
             }
         }
@@ -1043,7 +1044,7 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
                 let mut changed = false;
                 let mut unknown = false;
                 let mut reason = None;
-                for (s, g, _) in o.ctx.iter() {
+                for (s, g) in o.ctx.iter() {
                     let s = canonical(*s);
                     match (r.resolve(g), new_of.get(&s)) {
                         _ if s == Callee::NO_SLOT => {
@@ -1124,20 +1125,19 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
 mod tests {
     use super::*;
 
-    fn flat(d: &CodeDigest) -> (Option<u128>, Vec<(Callee, Option<u128>, bool)>) {
+    fn flat(d: &CodeDigest) -> (Option<u128>, Vec<(Callee, Option<u128>)>) {
         let v = |g: &Dg| match g {
             Dg::Resolved(x) => Some(*x),
             _ => None,
         };
-        (v(&d.own), d.ctx.iter().map(|(s, g, w)| (*s, v(g), *w)).collect())
+        (v(&d.own), d.ctx.iter().map(|(s, g)| (*s, v(g))).collect())
     }
 
     /// A record's digest tail round-trips: its own digest; per context its slot (by the position
-    /// of its key in the entry's inlined list, its own code, or unknown), its digest and its wait
-    /// bit. A cut-off tail reads as unknown, and code without digests as unknown digests.
+    /// of its key in the entry's inlined list, its own code, or unknown) and its digest. A cut-off tail reads as unknown, and code without digests as unknown digests.
     #[test]
     fn a_records_digests_round_trip_and_a_cut_tail_is_unknown() {
-        let d = CodeDigest { own: Dg::Resolved(7), ctx: vec![(Callee::from_slot(40), Dg::Resolved(8), true), (Callee::from_slot(3), Dg::Unknown, false), (Callee::from_slot(99), Dg::Resolved(9), false), (Callee::NO_SLOT, Dg::Resolved(10), true)].into() };
+        let d = CodeDigest { own: Dg::Resolved(7), ctx: vec![(Callee::from_slot(40), Dg::Resolved(8)), (Callee::from_slot(3), Dg::Unknown), (Callee::from_slot(99), Dg::Resolved(9)), (Callee::NO_SLOT, Dg::Resolved(10))].into() };
         let mut out = Vec::new();
         let resolved = &mut |g: &Dg| match g {
             Dg::Resolved(x) => Some(*x),
@@ -1160,7 +1160,7 @@ mod tests {
             };
             assert_eq!(wire(&linked), wire(&serial));
         }
-        assert_eq!(flat(&back), (Some(7), vec![(Callee::from_slot(40), Some(8), true), (Callee::from_slot(3), None, false), (Callee::NO_SLOT, Some(9), false), (Callee::NO_SLOT, Some(10), true)]), "a context outside the entry's inlined keys has no slot");
+        assert_eq!(flat(&back), (Some(7), vec![(Callee::from_slot(40), Some(8)), (Callee::from_slot(3), None), (Callee::NO_SLOT, Some(9)), (Callee::NO_SLOT, Some(10))]), "a context outside the entry's inlined keys has no slot");
         let lazy = Callee::try_from_ident(126, (1 << 24) - 1).unwrap();
         let inlined = [Callee::from_slot(50), lazy];
         let linked = ParsedDigest::read(&out, &inlined).unwrap().resolve(3, &inlined);
@@ -1168,8 +1168,8 @@ mod tests {
         let patched = ParsedDigest::read(&out, &inlined).unwrap().resolve(3, &bound);
         assert_eq!(patched.ctx[0].0, bound[1]);
         assert_eq!(patched.ctx[1].0, Callee::from_slot(3));
-        assert_eq!(flat(&linked), (Some(7), vec![(lazy, Some(8), true), (Callee::from_slot(3), None, false),
-            (Callee::NO_SLOT, Some(9), false), (Callee::NO_SLOT, Some(10), true)]));
+        assert_eq!(flat(&linked), (Some(7), vec![(lazy, Some(8)), (Callee::from_slot(3), None),
+            (Callee::NO_SLOT, Some(9)), (Callee::NO_SLOT, Some(10))]));
         let mut wire = Vec::new();
         encode(resolved, 3, Some(&linked), inlined.into_iter(), &mut wire);
         assert_eq!(out, wire, "a lazy callee still writes the same local ordinal");
@@ -1186,7 +1186,7 @@ mod tests {
 
     /// Resolving a code body's digests ahead of a patch (the settle sweep) gives what the
     /// patch's own resolution would have, and lets go of the body digests they were taken as
-    /// (their slot and symbol lists). Contexts keep their slot and wait bit; a digest already
+    /// (their slot and symbol lists). Contexts keep their slot; a digest already
     /// resolved or unknown stays as it is; a second pass finds nothing.
     #[test]
     fn compact_taken_digests_matches_on_demand_resolution() {
@@ -1198,7 +1198,7 @@ mod tests {
         let (own_weak, copied_weak) = (Arc::downgrade(&own), Arc::downgrade(&copied));
         let digest = |own: &Arc<BodyDigest>, copied: &Arc<BodyDigest>| Arc::new(CodeDigest {
             own: Dg::Taken(own.clone()),
-            ctx: vec![(Callee::from_slot(b), Dg::Taken(copied.clone()), true), (Callee::NO_SLOT, Dg::Unknown, false), (Callee::from_slot(a), Dg::Resolved(5), false)].into(),
+            ctx: vec![(Callee::from_slot(b), Dg::Taken(copied.clone())), (Callee::NO_SLOT, Dg::Unknown), (Callee::from_slot(a), Dg::Resolved(5))].into(),
         });
         let first = digest(&own, &copied);
         let (want_own, want_copied) = with_resolver(&u, |r| (r.resolve(&first.own), r.resolve(&first.ctx[0].1)));
@@ -1222,10 +1222,36 @@ mod tests {
         for at in [0x1000, 0x2000] {
             let d = u.code.read().unwrap().digest_at(at).unwrap();
             assert!(!d.holds_taken());
-            assert_eq!(flat(&d), (want_own, vec![(Callee::from_slot(b), want_copied, true), (Callee::NO_SLOT, None, false), (Callee::from_slot(a), Some(5), false)]), "the body at {at:#x}");
+            assert_eq!(flat(&d), (want_own, vec![(Callee::from_slot(b), want_copied), (Callee::NO_SLOT, None), (Callee::from_slot(a), Some(5))]), "the body at {at:#x}");
         }
         assert_eq!(with_resolver(&u, |r| r.resolve(&u.code.read().unwrap().digest_at(0x1000).unwrap().own)), want_own, "a patch's comparison reads the same value");
         drop(u);
+    }
+
+    /// A front read names immutable objects as the owner does, pointer graphs included.
+    /// A digest that names writable storage or a cycle keeps its lists for the owner.
+    #[test]
+    fn a_front_read_resolves_immutable_data_and_leaves_the_rest_taken() {
+        isolated_test!(a_front_read_resolves_immutable_data_and_leaves_the_rest_taken);
+        use crate::syms::DataKind;
+        let (u, ids) = crate::jit::tests::unit_of("gate_front_data", "#![no_std]\npub fn a() {}\n", &["a"], false);
+        let leaf = u.lit_sym(b"leaf");
+        let table = |to: u64, target| u.data(&to.to_le_bytes(), 8, DataKind::Relocs(vec![(0, target)]));
+        let tree = u.data_sym(table(u.syms.addr(leaf), leaf));
+        let ring = table(0, leaf);
+        u.syms.set_data_kind(ring, DataKind::Relocs(vec![(0, u.data_sym(ring))]));
+        let writable = u.data_sym(u.rw_data_obj(8, 8, DataKind::Bytes));
+        let taken = |sym: u32| Dg::Taken(Arc::new(BodyDigest { raw: 7, slots: vec![ids[0]], syms: vec![leaf.id, sym] }));
+        for (sym, front) in [(tree.id, true), (u.data_sym(ring).id, false), (writable.id, false)] {
+            let mut d = taken(sym);
+            let owner = with_resolver(&u, |r| r.resolve(&d));
+            with_resolver(&u, |r| r.resolve_front(&mut d));
+            match d {
+                Dg::Resolved(x) => assert!(front && owner == Some(x)),
+                Dg::Taken(_) => assert!(!front && owner.is_none()),
+                Dg::Unknown => unreachable!(),
+            }
+        }
     }
 
     /// A symbol is named by what code reading it gets: a panic site by its message and location

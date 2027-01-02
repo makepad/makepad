@@ -291,27 +291,41 @@ impl<M: Mmio, A: DmaAlloc> HdaController<M, A> {
 
     #[cfg_attr(relax, makepad::no_alloc)]
     #[cfg_attr(relax, makepad::no_lock)]
+    #[cfg_attr(relax, makepad::allow_effect(indirect_open, reason = "render callback, Mmio and DmaMem are caller-supplied traits"))]
     pub fn pump_output(&mut self, tag: u8, render: impl FnMut(&mut [i16])) -> usize {
-        let Some(a) = self
-            .active
-            .iter_mut()
-            .find(|a| a.tag == tag && matches!(self.endpoints[a.endpoint].dir, EndpointDir::Output))
-        else {
-            return 0;
-        };
-        a.stream.as_mut().map_or(0, |s| s.pump_output(&self.mmio, Some(&self.dpl), render))
+        let active = self.active.as_mut_slice();
+        let endpoints = self.endpoints.as_slice();
+        let mut i = 0;
+        while i < active.len() {
+            let ep = active[i].endpoint;
+            if active[i].tag == tag && matches!(endpoints[ep].dir, EndpointDir::Output) {
+                return match active[i].stream.as_mut() {
+                    Some(s) => s.pump_output(&self.mmio, Some(&self.dpl), render),
+                    None => 0,
+                };
+            }
+            i += 1;
+        }
+        0
     }
     #[cfg_attr(relax, makepad::no_alloc)]
     #[cfg_attr(relax, makepad::no_lock)]
+    #[cfg_attr(relax, makepad::allow_effect(indirect_open, reason = "capture callback, Mmio and DmaMem are caller-supplied traits"))]
     pub fn pump_input(&mut self, tag: u8, capture: impl FnMut(&[i16])) -> usize {
-        let Some(a) = self
-            .active
-            .iter_mut()
-            .find(|a| a.tag == tag && matches!(self.endpoints[a.endpoint].dir, EndpointDir::Input))
-        else {
-            return 0;
-        };
-        a.stream.as_mut().map_or(0, |s| s.pump_input(&self.mmio, Some(&self.dpl), capture))
+        let active = self.active.as_mut_slice();
+        let endpoints = self.endpoints.as_slice();
+        let mut i = 0;
+        while i < active.len() {
+            let ep = active[i].endpoint;
+            if active[i].tag == tag && matches!(endpoints[ep].dir, EndpointDir::Input) {
+                return match active[i].stream.as_mut() {
+                    Some(s) => s.pump_input(&self.mmio, Some(&self.dpl), capture),
+                    None => 0,
+                };
+            }
+            i += 1;
+        }
+        0
     }
 
     pub fn close_stream(&mut self, tag: u8, dma: &mut A, clock: &impl Clock) -> Result<(), HdaError> {

@@ -483,7 +483,7 @@ fn remap(ctx: &Ctx, path: &str) -> Result<String, String> {
         if d.pushes != snapshot {
             return Err("push remap: push ledger changed concurrently; retry: nothing changed".into());
         }
-        d.pushes = candidate;
+        d.pushes = candidate.into();
         Ok(())
     })?;
     ctx.store.event("push", Sev::Info, format!("push remap: {changed} ledger names follow history rewrite ({} commits mapped); origin/work {}", map.len(), super::short(&origin)), None);

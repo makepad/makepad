@@ -373,7 +373,7 @@ pub(super) fn vis_widens(old: &crate::ast::Vis, new: &crate::ast::Vis) -> bool {
 }
 
 /// A fn item's body, as a byte range of its file (a lazily parsed one's too).
-pub(super) fn fn_body_span(pf: &crate::parser::ParsedFile, kind: &crate::ast::ItemKind) -> Option<(u32, u32)> {
+pub(crate) fn fn_body_span(pf: &crate::parser::ParsedFile, kind: &crate::ast::ItemKind) -> Option<(u32, u32)> {
     use crate::ast::ItemKind;
     match kind {
         ItemKind::Fn(_, body, _) if let Some(b) = &body.get() => { let b = pf.ast.block(*b); Some((b.lo, b.hi)) }

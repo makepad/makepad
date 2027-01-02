@@ -11,7 +11,7 @@ use crate::owner::{self, Class as Owner};
 use crate::program::{DefId, DefKind};
 use relax_backend::asm::dis::{self, Class, Insn};
 use relax_backend::asm::Arch;
-use relax_backend::rir::{self, Callee, Func, Inst, IrFeature, Reloc, RelocKind};
+use relax_backend::rir::{CallRef, self, Callee, Func, Inst, IrFeature, Reloc, RelocKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -96,7 +96,7 @@ fn wide_vector_mem(i: &Insn) -> bool {
 
 fn reachable_insts(f: &Func) -> impl Iterator<Item = &Inst> {
     let reach = relax_backend::regalloc::reachable(f);
-    f.blocks.iter().zip(reach).filter(|(_, live)| *live).flat_map(|(b, _)| &b.insts)
+    f.blocks.iter().zip(reach).filter(|(_, live)| *live).flat_map(|(b, _)| b.insts)
 }
 
 impl Built {
@@ -108,11 +108,10 @@ impl Built {
 
     fn metrics(&self, unit: &Unit) -> Metrics {
         let mut m = Metrics::default();
-        for inst in self.func.iter().flat_map(reachable_insts) {
-            let Inst::Call(callee, ..) = inst else { continue };
+        for CallRef { callee, .. } in self.func.iter().flat_map(|f| reachable_insts(f).filter_map(|i| f.ops.as_call(i))) {
             let kind = match callee {
-                Callee::Fn(c) | Callee::CFn(c, _) => self.slots.get(c).and_then(|n| panic_kind(n)),
-                Callee::Host(s) | Callee::CHost(s, _) => panic_kind(&sym_name(unit, *s)),
+                Callee::Fn(c) | Callee::CFn(c, _) => self.slots.get(&c).and_then(|n| panic_kind(n)),
+                Callee::Host(s) | Callee::CHost(s, _) => panic_kind(&sym_name(unit, s)),
                 _ => None,
             };
             if let Some(bounds) = kind {
@@ -144,7 +143,7 @@ impl Built {
     fn rir_lines(&self, unit: &Unit, func: &Func) -> Vec<String> {
         let mut lines: Vec<_> = self.slots.iter().map(|(id, name)| format!("; Fn({id}) = {name}")).collect();
         let hosts: BTreeSet<u32> = reachable_insts(func).filter_map(|i| match i {
-            Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) => Some(s.id),
+            _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = func.ops.as_call(i) => Some(s.id),
             _ => None,
         }).collect();
         lines.extend(hosts.into_iter().map(|id| format!("; Sym {id} = {}", sym_name(unit, rir::Sym::new(id)))));
@@ -252,7 +251,7 @@ fn build(unit: &mut Unit, def: DefId, symbol: String, requested: Option<Tier>, w
         } else {
             let f = func.as_ref().expect("a miss always lowers the body");
             let c = emit(unit, f, ir_tier)?;
-            (ir_tier.name(), c.used_features, (c.code, c.pc_map, c.relocs), f.inl_slots.clone(), Some((c.text_len, c.frame_size)))
+            (ir_tier.name(), c.used_features, (c.code, c.pc_map, c.relocs), f.aux().inl_slots.clone(), Some((c.text_len, c.frame_size)))
         };
         let split = rir::split_unwind_info(&code);
         code.truncate(split.code_len);
@@ -269,10 +268,7 @@ fn build(unit: &mut Unit, def: DefId, symbol: String, requested: Option<Tier>, w
             } else { h.sp_off });
             (code.len() - dropped as usize, frame, insns)
         };
-        let mut named: BTreeSet<u32> = func.iter().flat_map(reachable_insts).filter_map(|i| match i {
-            Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), ..) | Inst::FnAddr(_, c) => Some(*c),
-            _ => None,
-        }).collect();
+        let mut named: BTreeSet<u32> = func.iter().flat_map(|f| reachable_insts(f).filter_map(|i| f.ops.fn_slot(i))).collect();
         named.extend(relocs.iter().filter_map(|r| match r.target {
             Reloc::Call(s) | Reloc::Slot(s) | Reloc::Thunk(s) | Reloc::Body(s) => Some(s),
             _ => None,
@@ -319,8 +315,8 @@ fn code_view_reads_run_cache_after_trivia_edits() {
             if tier == Tier::O1 {
                 cache.record(&cold, id, &c.code, &c.relocs, &c.pc_map, c.used_features);
             } else {
-                let record = cache.defer_record_o3_baseline(&cold, id, &c.code, &c.relocs, &c.pc_map, c.used_features,
-                    &f.inl_slots, &[], crate::gate::of_func(&f)).unwrap();
+                let record = cache.defer_record_o3_baseline(&cold, id, false, &c.code, &c.relocs, &c.pc_map, c.used_features,
+                    &f.aux().inl_slots, &[], crate::gate::of_func(&f)).unwrap();
                 cache.record_pending(&cold, &record);
             }
             let FnKey::Inst(def, _) = cold.fns[id as usize].key() else { unreachable!() };

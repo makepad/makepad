@@ -47,7 +47,7 @@ fn warm_owed(runs: &[JitLegsRun], now: u64, warm_log: &dyn Fn(u64) -> String) ->
     if warm_ran(runs).is_some_and(|(at, _)| now < at + WARM_EVERY_MS) {
         return None;
     }
-    let legs = newest.legs.iter().map(|l| if l.name == WARM { Leg { name: l.name.clone(), state: "wait".into(), log: warm_log(now), ..Default::default() } } else { l.clone() }).collect();
+    let legs = newest.legs.iter().map(|l| if l.name == WARM { Leg { name: l.name.clone(), state: "wait".into(), log: warm_log(now).into(), ..Default::default() } } else { l.clone() }).collect();
     Some(JitLegsRun { pair: newest.pair.clone(), started_ms: now, ended_ms: 0, legs })
 }
 
@@ -87,7 +87,7 @@ pub fn start(ctx: Arc<Ctx>) {
             }
             let arm = super::arm::classify(&ctx.repo, last.as_ref(), &pair, asked);
             if !asked && !arm.required && last.as_ref().is_some_and(|p| Inputs::between(&ctx.repo, p, &pair).is_some_and(|i| !i.jit_changed)) {
-                ctx.store.event("jitlegs", Sev::Info, format!("jitlegs {}: {}; JIT inputs unchanged", pair.short(), arm.summary), None);
+                ctx.store.event("jitlegs", Sev::Info, format!("jitlegs {}: {}; Relax inputs unchanged", pair.short(), arm.summary), None);
                 unchanged = Some(pair);
                 continue;
             }
@@ -104,9 +104,9 @@ pub fn start(ctx: Arc<Ctx>) {
                 if let Some((at, ran)) = warm_recent.as_ref().filter(|_| !skipped && d.name == WARM) {
                     let summary = format!("{} it ran on {} {} min ago", warm_skipped_why(), ran.short(), started_ms.saturating_sub(*at) / 60_000);
                     let _ = std::fs::write(&log, format!("{summary}\n"));
-                    return Leg { log: log.to_string_lossy().into_owned(), name: d.name, state: NOT_RUN.into(), summary, ..Default::default() };
+                    return Leg { log: log.to_string_lossy().into_owned().into(), name: d.name.into(), state: NOT_RUN.into(), summary, ..Default::default() };
                 }
-                Leg { log: log.to_string_lossy().into_owned(), name: d.name, state: if skipped { "ok" } else { "wait" }.into(), summary: arm.summary.clone(), ..Default::default() }
+                Leg { log: log.to_string_lossy().into_owned().into(), name: d.name.into(), state: if skipped { "ok" } else { "wait" }.into(), summary: arm.summary.clone(), ..Default::default() }
             }).collect();
             let r = JitLegsRun { pair, started_ms, ended_ms: 0, legs };
             ctx.store.update(|d| {
@@ -119,6 +119,13 @@ pub fn start(ctx: Arc<Ctx>) {
             run(&ctx, r);
         }
     });
+}
+
+/// The legs run `r`, logged in `dir`, has a verdict of its own on, before a master restart or after:
+/// not one the arm64 classifier skipped, nor those a run owed its warm leg carries from the run
+/// before (their logs are that run's).
+fn judged(r: &JitLegsRun, dir: &Path) -> Vec<Leg> {
+    r.legs.iter().filter(|l| matches!(l.state.as_str(), "ok" | "fail") && !l.summary.starts_with("arm64: skipped (") && Path::new(l.log.as_str()).parent() == Some(dir)).cloned().collect()
 }
 
 fn run(ctx: &Ctx, r: JitLegsRun) {
@@ -156,7 +163,7 @@ fn run(ctx: &Ctx, r: JitLegsRun) {
         };
         let spec = Spec { since_ms: None, lane: format!("jitlegs-{}", def.name), agent: "devhub-jitlegs".into(), kind: def.kind, needs, prio: super::leg::BACKGROUND_PRIO, rev: r.pair.rev(), repo_dir: ctx.repo.to_string_lossy().into_owned(), node: def.node.clone() };
         let log = leg.log.clone();
-        let verdict = verify::run_leg(ctx, &spec, &r.pair, def, &env, Path::new(&log), Some(leg), then_timed);
+        let verdict = verify::run_leg(ctx, &spec, &r.pair, def, &env, Path::new(log.as_str()), Some(leg), then_timed);
         let summary = ctx.store.read(|d| d.jitlegs.runs.last().and_then(|r| r.legs.iter().find(|l| l.name == def.name)).map(|l| l.summary.clone()).unwrap_or_default());
         let name = &def.name;
         match verdict {
@@ -166,6 +173,10 @@ fn run(ctx: &Ctx, r: JitLegsRun) {
             Verdict::Ok => ctx.store.event("jitlegs", Sev::Info, format!("jitlegs {}: {name} ok: {summary}", r.pair.short()), None),
         }
     }
+    let judged: Vec<_> = ctx.store.read(|d| d.jitlegs.runs.last().map(|r| judged(r, &dir)).unwrap_or_default()).into_iter().map(|l| {
+        crate::bucket::JitLeg { failed: l.state == "fail", text: std::fs::read_to_string(l.log.as_str()).unwrap_or_default(), name: l.name.into(), summary: l.summary }
+    }).collect();
+    if let Err(e) = crate::bucket::jitlegs(&ctx.home, &ctx.repo, &ctx.store, r.started_ms, &r.pair, &judged) { eprintln!("devhub jitlegs: {e}"); }
     let ended_ms = wall_ms();
     ctx.store.update(|d| {
         if let Some(last) = d.jitlegs.runs.last_mut().filter(|last| last.pair == r.pair && last.started_ms == r.started_ms) {
@@ -319,6 +330,14 @@ mod tests {
         assert_eq!(waited(&runs, None, Some("full-a")), Ok((3, true, true)), "a leg's own verdict is its wait's");
         assert_eq!(warm_ran(&runs).map(|(at, _)| at), Some(WARM_EVERY_MS), "it ran with that run");
         assert!(warm_owed(&runs, 3 * WARM_EVERY_MS, &log).is_none(), "the newest run's warm leg ran: nothing owed");
+        // the ledger hears each verdict once: the run's own legs, by its log folder
+        let mut own = legs_run("e", 0, "fail", "NODEGATE-FAIL: relaunch");
+        own.legs[0].log = "logs/1/full-a.log".into();
+        own.legs[1].log = "logs/2/warm.log".into();
+        let names = |r: &JitLegsRun, dir: &str| judged(r, Path::new(dir)).into_iter().map(|l| l.name).collect::<Vec<_>>();
+        assert_eq!((names(&own, "logs/2"), names(&own, "logs/1")), (vec![WARM.into()], vec!["full-a".into()]), "a carried leg was its own run's");
+        own.legs[0].summary = "arm64: skipped (no arm64/macOS-relevant change: 23 files)".into();
+        assert!(names(&own, "logs/1").is_empty(), "a skipped leg said nothing");
         runs.push(legs_run("d", 3 * WARM_EVERY_MS, NOT_RUN, "arm64-style skip"));
         assert!(warm_owed(&runs, 4 * WARM_EVERY_MS, &log).is_none(), "a warm leg not run for another reason is not the window's");
     }

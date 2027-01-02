@@ -25,7 +25,7 @@ pub const MSG_KEY_SHIFT: u32 = 32;
 /// Reply: result bits 7:0 (0 = success), id 15:12, size 31:16, value 63:32 (reads of <= 4 bytes).
 pub const RESULT_SUCCESS: u8 = 0;
 pub const RESULT_KEY_NOT_FOUND: u8 = 0x84;
-/// Notification events (bits 63:32): event class in the high half, argument in the low byte.
+/// Notification events (bits 63:32): event class in the high half, argument in the low half.
 pub const EVENT_POWER_BUTTON: u16 = 0x7201;
 pub const EVENT_LID: u16 = 0x7203;
 
@@ -58,6 +58,8 @@ pub enum SmcError {
     KeyNotFound(SmcKey),
     /// Any other non-zero result code.
     Failed { key: SmcKey, result: u8 },
+    /// Fan control belongs to the SMC alone: this driver never writes a fan key.
+    FanControl(SmcKey),
     /// The value is larger than the shared buffer allows, or not the expected size.
     BadSize,
     /// The key's type is not the one the helper decodes.
@@ -69,17 +71,19 @@ pub enum SmcEvent {
     Overflow { lost: usize },
     PowerButton { pressed: bool },
     Lid { closed: bool },
-    /// Any other notification, raw event word.
-    Other(u32),
+    /// Any other notification: the whole 64-bit message as it arrived.
+    Other(u64),
 }
 
 impl SmcEvent {
-    pub const fn decode(event: u32) -> Self {
-        let arg = event & 0xff;
-        match (event >> 16) as u16 {
-            EVENT_POWER_BUTTON => SmcEvent::PowerButton { pressed: arg != 0 },
-            EVENT_LID => SmcEvent::Lid { closed: arg != 0 },
-            _ => SmcEvent::Other(event),
+    /// Decodes a notification message. A known class with an argument other than 0 or 1 is
+    /// kept as `Other`, so nothing the SMC says is reinterpreted or lost.
+    pub const fn decode(msg: u64) -> Self {
+        let event = (msg >> 32) as u32;
+        match ((event >> 16) as u16, event as u16) {
+            (EVENT_POWER_BUTTON, arg @ 0..=1) => SmcEvent::PowerButton { pressed: arg == 1 },
+            (EVENT_LID, arg @ 0..=1) => SmcEvent::Lid { closed: arg == 1 },
+            _ => SmcEvent::Other(msg),
         }
     }
 }
@@ -88,18 +92,26 @@ const fn request(cmd: u64, id: u8, size: u8, key_or_index: u32) -> u64 {
     cmd | (id as u64 & MSG_ID_MASK) << MSG_ID_SHIFT | (size as u64) << MSG_SIZE_SHIFT | (key_or_index as u64) << MSG_KEY_SHIFT
 }
 
+/// The `F` family: fan mode (`F0Md`), target (`F0Tg`), limits, and the global force and test
+/// switches. The SMC cools the machine by itself, and an override would outlive this kernel.
+const fn is_fan_key(key: SmcKey) -> bool {
+    key.bytes()[0] == b'F'
+}
+const _: () = assert!(is_fan_key(SmcKey::new(b"F0Md")) && is_fan_key(SmcKey::new(b"F0Tg")) && !is_fan_key(key::SYSTEM_EVENT));
+
 pub struct Smc<L: SmcLink, C: Clock> {
     link: L,
     clock: C,
     next_id: u8,
     shmem: Option<u64>,
+    sensor_info: Vec<(SmcKey, KeyInfo)>,
     events: VecDeque<SmcEvent>,
     lost_events: usize,
 }
 
 impl<L: SmcLink, C: Clock> Smc<L, C> {
     pub fn new(link: L, clock: C) -> Self {
-        Self { link, clock, next_id: 0, shmem: None, events: VecDeque::new(), lost_events: 0 }
+        Self { link, clock, next_id: 0, shmem: None, sensor_info: Vec::new(), events: VecDeque::new(), lost_events: 0 }
     }
 
     pub fn link(&self) -> &L {
@@ -114,6 +126,7 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
 
     /// Sends INITIALIZE; the reply is the shared buffer's address, which the link maps.
     pub fn init(&mut self) -> Result<u64, SmcError> {
+        self.sensor_info.clear();
         let addr = self.transact(SMC_INITIALIZE, 0, 0)?;
         if addr == 0 {
             return Err(SmcError::Link(HalError::InvalidArg));
@@ -142,7 +155,7 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
                             return Ok(None);
                         }
                     }
-                    self.events.push_back(SmcEvent::decode((msg >> 32) as u32));
+                    self.events.push_back(SmcEvent::decode(msg));
                     return Ok(None);
                 }
                 if cmd != SMC_INITIALIZE && ((msg >> MSG_ID_SHIFT) & MSG_ID_MASK) as u8 != id {
@@ -182,8 +195,12 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
         Ok(size)
     }
 
-    /// Writes `data` to `key` through the shared buffer.
+    /// Writes `data` to `key` through the shared buffer. The only sender of `SMC_WRITE_KEY`.
+    /// Refuses every fan key before anything reaches the SMC.
     pub fn write_key(&mut self, key: SmcKey, data: &[u8]) -> Result<(), SmcError> {
+        if is_fan_key(key) {
+            return Err(SmcError::FanControl(key));
+        }
         if data.is_empty() || data.len() > MAX_VALUE_LEN {
             return Err(SmcError::BadSize);
         }
@@ -231,18 +248,61 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
     /// Reads and decodes `key` by its own type.
     pub fn read_value(&mut self, key: SmcKey) -> Result<(SmcType, SmcValue), SmcError> {
         let info = self.key_info(key)?;
-        if info.size == 0 || usize::from(info.size) > MAX_VALUE_LEN {
-            return Err(SmcError::BadSize);
-        }
+        Ok((info.ty, self.read_typed(key, info)?))
+    }
+
+    fn read_typed(&mut self, key: SmcKey, info: KeyInfo) -> Result<SmcValue, SmcError> {
         let mut buf = [0u8; MAX_VALUE_LEN];
         let n = self.read_key(key, &mut buf[..usize::from(info.size)])?;
-        Ok((info.ty, SmcValue::decode(info.ty, &buf[..n])))
+        Ok(SmcValue::decode(info.ty, &buf[..n]))
+    }
+
+    /// A whole number, decoded by the type and width the SMC reports for `key` right now.
+    /// `None` when the key is absent, refused or holds no usable number; an error only when the
+    /// SMC itself does not answer.
+    pub fn read_quantity(&mut self, key: SmcKey) -> Result<Option<u64>, SmcError> {
+        self.read_described(key, KeyInfo::quantity)
+    }
+
+    /// A yes/no key of any width; `None` and errors as for [`Self::read_quantity`].
+    pub fn read_flag(&mut self, key: SmcKey) -> Result<Option<bool>, SmcError> {
+        self.read_described(key, KeyInfo::is_set)
+    }
+
+    fn read_described<T>(&mut self, key: SmcKey, decode: fn(&KeyInfo, &[u8]) -> Option<T>) -> Result<Option<T>, SmcError> {
+        let mut buf = [0u8; MAX_VALUE_LEN];
+        let read = self.key_info(key).and_then(|info| {
+            let n = self.read_key(key, &mut buf[..usize::from(info.size)])?;
+            Ok(decode(&info, &buf[..n]))
+        });
+        match read {
+            Err(e @ (SmcError::Link(_) | SmcError::Timeout | SmcError::NotInitialized)) => Err(e),
+            read => Ok(read.unwrap_or(None)),
+        }
     }
 
     /// A numeric key in thousandths of its unit.
     pub fn read_milli(&mut self, key: SmcKey) -> Result<i64, SmcError> {
-        let (ty, v) = self.read_value(key)?;
-        v.milli(ty).ok_or(SmcError::BadType(ty))
+        // Only reuse read-only temperature and tachometer descriptors from this
+        // initialized key table. Power and control keys always probe their width.
+        let slot = self.sensor_info.iter().position(|&(k, _)| k == key);
+        let info = match slot {
+            Some(i) => self.sensor_info[i].1,
+            None => self.key_info(key)?,
+        };
+        let result = self.read_typed(key, info)
+            .and_then(|v| v.milli(info.ty).ok_or(SmcError::BadType(info.ty)));
+        match (slot, result) {
+            (Some(i), Err(_)) => {
+                // Rediscover on the next sample. Never retry a timed-out request here.
+                self.sensor_info.swap_remove(i);
+            }
+            (None, Ok(_)) if matches!(key.bytes(), [b'T', b'p' | b'g', ..] | [b'F', b'0'..=b'9', b'A', b'c'])
+                && info.flags & (KeyInfo::FLAG_READABLE | KeyInfo::FLAG_WRITABLE) == KeyInfo::FLAG_READABLE
+                && self.sensor_info.try_reserve(1).is_ok() => self.sensor_info.push((key, info)),
+            _ => {}
+        }
+        result
     }
 
     /// All CPU (`Tp*`) or GPU (`Tg*`) temperatures in m°C.
@@ -273,25 +333,15 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
         Ok((self.read_milli(k)? / 1000) as u32)
     }
 
-    /// Battery voltage (`B0AV`) in mV.
-    pub fn battery_millivolts(&mut self) -> Result<u32, SmcError> {
-        let (ty, v) = self.read_value(key::BATTERY_VOLTAGE)?;
-        match v {
-            SmcValue::Unsigned(mv) => Ok(mv as u32),
-            SmcValue::Signed(mv) if mv >= 0 => Ok(mv as u32),
-            _ => Err(SmcError::BadType(ty)),
-        }
+    /// Battery voltage (`B0AV`) in mV; `None` when the SMC has no plausible reading.
+    pub fn battery_millivolts(&mut self) -> Result<Option<u32>, SmcError> {
+        // A battery that powers or accompanies a running machine is never at 0 mV.
+        Ok(self.read_quantity(key::BATTERY_VOLTAGE)?.and_then(|mv| u32::try_from(mv).ok()).filter(|&mv| mv != 0))
     }
 
-    /// Charging inhibited (`CH0C` non-zero).
-    pub fn charging_inhibited(&mut self) -> Result<bool, SmcError> {
-        let mut b = [0u8; 1];
-        self.read_key(key::CHARGE_CONTROL, &mut b)?;
-        Ok(b[0] != 0)
-    }
-
-    pub fn set_charging_inhibited(&mut self, inhibit: bool) -> Result<(), SmcError> {
-        self.write_key(key::CHARGE_CONTROL, &[u8::from(inhibit)])
+    /// Charging inhibited (`CH0C` non-zero, at whatever width this firmware gives it).
+    pub fn charging_inhibited(&mut self) -> Result<Option<bool>, SmcError> {
+        self.read_flag(key::CHARGE_CONTROL)
     }
 
     /// The SMC's record of the last shutdown's cause (`MSSD`), for the boot log.
@@ -323,7 +373,7 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
         drain_bounded(MSG_ID_MASK as usize + 1, || {
             let msg = self.link.recv()?;
             if msg & 0xff == SMC_NOTIFICATION {
-                event = Some(SmcEvent::decode((msg >> 32) as u32));
+                event = Some(SmcEvent::decode(msg));
                 return None;
             }
             Some(())
@@ -335,6 +385,7 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battery::{ChargeStatus, PowerReading, PowerSource};
     use alloc::collections::BTreeMap;
     use alloc::vec;
     use core::cell::Cell;
@@ -362,8 +413,11 @@ mod tests {
         shmem: Vec<u8>,
         mapped: Option<u64>,
         out: VecDeque<u64>,
+        commands: Vec<u64>,
         writes: Vec<(SmcKey, Vec<u8>)>,
         silent: bool,
+        /// Caps the size a read replies with.
+        short: Option<usize>,
         replay: Option<u64>,
     }
 
@@ -407,6 +461,7 @@ mod tests {
 
     impl SmcLink for MockSmc {
         fn send(&mut self, msg: u64) -> Result<(), HalError> {
+            self.commands.push(msg & 0xff);
             if self.silent {
                 return Ok(());
             }
@@ -415,7 +470,7 @@ mod tests {
                 SMC_INITIALIZE => self.out.push_back(SHMEM),
                 SMC_READ_KEY => match self.keys.get(&SmcKey(arg)).cloned() {
                     Some((_, v, _)) => {
-                        let n = v.len().min(usize::from(size));
+                        let n = v.len().min(usize::from(size)).min(self.short.unwrap_or(usize::MAX));
                         let mut small = [0u8; 4];
                         if n <= 4 {
                             small[..n].copy_from_slice(&v[..n]);
@@ -499,7 +554,7 @@ mod tests {
         smc.link.silent = false;
         assert_eq!(smc.key_count(), Ok(14), "an event overrun must not wedge telemetry");
         assert_eq!(smc.next_event(), Some(SmcEvent::Overflow { lost: EVENT_BUDGET }));
-        assert_eq!(smc.next_event(), Some(SmcEvent::Other(0)));
+        assert_eq!(smc.next_event(), Some(SmcEvent::Other(SMC_NOTIFICATION)));
     }
 
     #[test]
@@ -530,6 +585,20 @@ mod tests {
         assert_eq!(SmcValue::decode(SmcType::Flag, &[1]), SmcValue::Flag(true));
         assert!(matches!(SmcValue::decode(SmcType::Ui16, &[1, 2, 3, 4]), SmcValue::Raw(_, 4)), "a size that does not fit the type stays raw");
         assert_eq!(SmcValue::decode(SmcType::Ch8, b"offw"), SmcValue::Chars(u32::from_be_bytes(*b"offw")));
+        assert_eq!(SmcValue::Float(f32::NAN).milli(SmcType::Flt), None, "an all-ones float is no reading");
+        assert_eq!(SmcValue::Unsigned(u64::MAX).milli(SmcType::Ui64), None);
+
+        let info = |ty, size| KeyInfo { size, ty, flags: KeyInfo::FLAG_READABLE };
+        assert_eq!(info(SmcType::Ui8, 1).quantity(&[5]), info(SmcType::Ui32, 4).quantity(&[5, 0, 0, 0]));
+        assert_eq!(info(SmcType::Flt, 4).quantity(&46.9f32.to_le_bytes()), Some(46));
+        assert_eq!(info(SmcType::Sp78, 2).quantity(&0x2d80u16.to_le_bytes()), Some(45));
+        assert_eq!(info(SmcType::Si16, 2).quantity(&(-5i16).to_le_bytes()), None);
+        assert_eq!(info(SmcType::Ui32, 4).quantity(&[5]), None, "a short read");
+        assert_eq!(info(SmcType::Ui32, 4).is_set(&[0, 0, 0, 1]), Some(true), "either byte order");
+        assert_eq!(info(SmcType::Ch8, 1).is_set(&[0]), Some(false));
+        assert_eq!(info(SmcType::Ui8, 1).is_set(&[0xff]), None);
+        assert_eq!(info(SmcType::Ui8, 2).is_set(&[1, 0]), None, "a size that contradicts the type");
+        assert_eq!(info(SmcType::Other(0), 0).quantity(&[]), None);
     }
 
     #[test]
@@ -546,8 +615,8 @@ mod tests {
         assert_eq!(smc.read_key(SmcKey::new(b"Zzzz"), &mut b), Err(SmcError::KeyNotFound(SmcKey::new(b"Zzzz"))));
 
         assert_eq!(smc.key_info(SmcKey::new(b"B0AV")), Ok(KeyInfo { size: 2, ty: SmcType::Ui16, flags: KeyInfo::FLAG_READABLE }));
-        smc.write_key(SmcKey::new(b"F0Tg"), &2500.0f32.to_le_bytes()).unwrap();
-        assert_eq!(smc.fan_target_rpm(0), Ok(2500), "a write is read back");
+        smc.write_key(SmcKey::new(b"CH0C"), &[1]).unwrap();
+        assert_eq!(smc.charging_inhibited(), Ok(Some(true)), "a write is read back");
         assert_eq!(smc.write_key(SmcKey::new(b"B0AV"), &[0, 0]), Err(SmcError::Failed { key: SmcKey::new(b"B0AV"), result: 0x86 }), "a read-only key refuses writes");
 
         let n = smc.key_count().unwrap();
@@ -562,6 +631,22 @@ mod tests {
     }
 
     #[test]
+    fn fan_control_is_never_written() {
+        let mut smc = smc();
+        smc.link.commands.clear();
+        let shmem = smc.link.shmem.clone();
+        let fans = (0..=9u8).flat_map(|n| [b"F0Md", b"F0Tg", b"F0Mn", b"F0Mx"].map(|k| SmcKey::with_digit(k, 1, n).unwrap()));
+        for key in fans.chain([SmcKey::new(b"FS! "), SmcKey::new(b"Ftst"), key::FAN_COUNT]) {
+            assert_eq!(smc.write_key(key, &[1]), Err(SmcError::FanControl(key)));
+        }
+        assert!(smc.link.commands.is_empty() && smc.link.writes.is_empty(), "nothing was sent");
+        assert_eq!(smc.link.shmem, shmem, "nor staged");
+        assert_eq!(smc.fan_target_rpm(0), Ok(1800), "reading a fan key stays allowed");
+        smc.restart().unwrap();
+        assert_eq!(smc.link.writes.len(), 1);
+    }
+
+    #[test]
     fn thermal_fan_and_battery_helpers() {
         let mut smc = smc();
         assert_eq!(smc.temperatures(b"Tp"), Ok(vec![(SmcKey::new(b"Tp01"), 52_500), (SmcKey::new(b"Tp05"), 61_250)]), "CPU sensors in m°C");
@@ -570,11 +655,76 @@ mod tests {
         assert_eq!(smc.fan_rpm(0), Ok(1834));
         assert_eq!(smc.fan_rpm(1), Ok(2101));
         assert_eq!(smc.fan_rpm(2), Err(SmcError::KeyNotFound(SmcKey::new(b"F2Ac"))), "no third fan");
-        assert_eq!(smc.battery_millivolts(), Ok(12_612));
-        assert_eq!(smc.charging_inhibited(), Ok(false));
-        smc.set_charging_inhibited(true).unwrap();
-        assert_eq!(smc.charging_inhibited(), Ok(true));
+        assert_eq!(smc.battery_millivolts(), Ok(Some(12_612)));
+        assert_eq!(smc.charging_inhibited(), Ok(Some(false)));
+        smc.link.put(b"CH0C", SmcType::Ui32, &1u32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        assert_eq!(smc.charging_inhibited(), Ok(Some(true)), "a wider key decodes too");
         assert_eq!(smc.read_milli(SmcKey::new(b"RPlt")), Err(SmcError::BadType(SmcType::Raw8)), "a non-numeric key has no numeric value");
+    }
+
+    #[test]
+    fn telemetry_reuses_descriptors_and_reads_live_values() {
+        let mut smc = smc();
+        for key in [b"Tp02", b"Tp03", b"Tg01"] {
+            smc.link.put(key, SmcType::Flt, &40.0f32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        }
+        let sample = |s: &mut Smc<MockSmc, FakeClock>| {
+            let temps = [b"Tp01", b"Tp02", b"Tp03", b"Tp05", b"Tg01", b"Tg0f"]
+                .map(|k| s.read_milli(SmcKey::new(k)).unwrap());
+            (temps, s.fan_rpm(0).unwrap())
+        };
+        smc.link.commands.clear();
+        assert_eq!(sample(&mut smc), ([52_500, 40_000, 40_000, 61_250, 40_000, 45_500], 1834));
+        assert_eq!(smc.link.commands, [SMC_GET_KEY_INFO, SMC_READ_KEY].repeat(7));
+
+        smc.link.commands.clear();
+        smc.link.put(b"Tp01", SmcType::Flt, &55.25f32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        smc.link.put(b"F0Ac", SmcType::Flt, &1999.0f32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        smc.link.notify(u32::from(EVENT_LID) << 16 | 1);
+        assert_eq!(sample(&mut smc), ([55_250, 40_000, 40_000, 61_250, 40_000, 45_500], 1999));
+        assert_eq!(smc.link.commands, [SMC_READ_KEY; 7]);
+        assert_eq!(smc.next_event(), Some(SmcEvent::Lid { closed: true }));
+        assert!(smc.link.writes.is_empty());
+    }
+
+    #[test]
+    fn telemetry_rediscovers_after_error_and_reinitialization() {
+        let mut smc = smc();
+        let key = SmcKey::new(b"Tp01");
+        assert_eq!(smc.read_milli(key), Ok(52_500));
+        smc.link.commands.clear();
+        smc.link.put(b"Tp01", SmcType::Sp78, &0x2d80u16.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        assert_eq!(smc.read_milli(key), Err(SmcError::BadType(SmcType::Flt)));
+        assert_eq!(smc.read_milli(key), Ok(45_500));
+        assert_eq!(smc.link.commands, [SMC_READ_KEY, SMC_GET_KEY_INFO, SMC_READ_KEY]);
+
+        smc.link.commands.clear();
+        smc.link.silent = true;
+        assert_eq!(smc.read_milli(key), Err(SmcError::Timeout));
+        assert_eq!(smc.link.commands, [SMC_READ_KEY]);
+        smc.link.silent = false;
+        assert_eq!(smc.read_milli(key), Ok(45_500));
+        assert_eq!(smc.link.commands, [SMC_READ_KEY, SMC_GET_KEY_INFO, SMC_READ_KEY]);
+
+        smc.link.commands.clear();
+        smc.link.put(b"Tp01", SmcType::Flt, &37.0f32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        assert_eq!(smc.init(), Ok(SHMEM));
+        assert_eq!(smc.read_milli(key), Ok(37_000));
+        assert_eq!(smc.link.commands, [SMC_INITIALIZE, SMC_GET_KEY_INFO, SMC_READ_KEY]);
+    }
+
+    #[test]
+    fn controls_and_writable_sensors_always_probe() {
+        let mut smc = smc();
+        let rw = KeyInfo::FLAG_READABLE | KeyInfo::FLAG_WRITABLE;
+        smc.link.put(b"Tp01", SmcType::Flt, &52.5f32.to_le_bytes(), rw);
+        smc.link.commands.clear();
+        for _ in 0..2 {
+            assert_eq!(smc.read_milli(SmcKey::new(b"Tp01")), Ok(52_500));
+            assert_eq!(smc.fan_target_rpm(0), Ok(1800));
+            assert_eq!(smc.read_milli(key::BATTERY_VOLTAGE), Ok(12_612_000));
+        }
+        assert_eq!(smc.link.commands, [SMC_GET_KEY_INFO, SMC_READ_KEY].repeat(6));
     }
 
     #[test]
@@ -588,7 +738,7 @@ mod tests {
         smc.link.notify(0x1234_5678);
         assert_eq!(smc.next_event(), Some(SmcEvent::Lid { closed: true }));
         assert_eq!(smc.next_event(), Some(SmcEvent::PowerButton { pressed: false }));
-        assert_eq!(smc.next_event(), Some(SmcEvent::Other(0x1234_5678)));
+        assert_eq!(smc.next_event(), Some(SmcEvent::Other(0x1234_5678_0000_0018)));
         assert_eq!(smc.next_event(), None);
 
         smc.power_off().unwrap();
@@ -600,6 +750,104 @@ mod tests {
         let mut dead = Smc::new(MockSmc::with_keys(), FakeClock::default());
         dead.link.silent = true;
         assert_eq!(dead.init(), Err(SmcError::Timeout), "a silent SMC times out");
+    }
+
+    /// A laptop on battery with every documented power key at its documented width.
+    fn laptop() -> Smc<MockSmc, FakeClock> {
+        let mut smc = smc();
+        let ro = KeyInfo::FLAG_READABLE;
+        smc.link.put(b"BUIC", SmcType::Ui8, &[47], ro);
+        smc.link.put(b"BSFC", SmcType::Flag, &[0], ro);
+        smc.link.put(b"B0TE", SmcType::Ui16, &312u16.to_le_bytes(), ro);
+        smc.link.put(b"B0TF", SmcType::Ui16, &[0xff; 2], ro);
+        smc.link.put(b"CHIS", SmcType::Ui32, &[0; 4], ro);
+        smc.link.put(b"AC-n", SmcType::Ui16, &20_000u16.to_le_bytes(), ro);
+        smc.link.put(b"AC-i", SmcType::Ui16, &4_700u16.to_le_bytes(), ro);
+        smc.link.put(b"ACPW", SmcType::Ui32, &94_000u32.to_le_bytes(), ro);
+        smc.link.put(b"CHNC", SmcType::Ui64, &(1u64 << 7 | 1 << 40).to_le_bytes(), ro);
+        smc
+    }
+
+    #[test]
+    fn power_reading_decodes_by_key_info() {
+        let mut smc = laptop();
+        let mut expected = PowerReading {
+            source: Some(PowerSource::Battery),
+            adapter_mv: Some(20_000),
+            adapter_ma: Some(4_700),
+            adapter_mw: Some(94_000),
+            battery_mv: Some(12_612),
+            percent: Some(47),
+            full: Some(false),
+            minutes_to_empty: Some(312),
+            minutes_to_full: None,
+            charge_status: Some(ChargeStatus(1 << 7 | 1 << 40)),
+        };
+        assert_eq!(smc.read_power(), Ok(expected));
+        assert!(expected.charge_status.unwrap().charger_absent() && !expected.charge_status.unwrap().battery_full());
+
+        // The same fields after a firmware update changed their widths under the same names.
+        smc.link.put(b"BUIC", SmcType::Ui32, &47u32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        smc.link.put(b"B0TE", SmcType::Ui32, &312u32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        smc.link.put(b"CHIS", SmcType::Ui8, &[1], KeyInfo::FLAG_READABLE);
+        expected.source = Some(PowerSource::External);
+        assert_eq!(smc.read_power(), Ok(expected), "widths are probed on every read");
+        assert!(smc.link.writes.is_empty() && !smc.link.commands.contains(&SMC_WRITE_KEY), "observation never writes");
+    }
+
+    #[test]
+    fn unusable_power_values_are_unavailable() {
+        let names = [b"BUIC", b"BSFC", b"B0TE", b"B0TF", b"CHIS", b"AC-n", b"AC-i", b"ACPW", b"CHNC", b"B0AV"];
+        for (ty, len) in [(SmcType::Ui8, 1), (SmcType::Ui16, 2), (SmcType::Ui32, 4), (SmcType::Ui64, 8), (SmcType::Flt, 4), (SmcType::Flag, 1), (SmcType::Raw8, 4)] {
+            let mut smc = smc();
+            for name in names {
+                smc.link.put(name, ty, &[0xffu8; 8][..len], KeyInfo::FLAG_READABLE);
+            }
+            assert_eq!(smc.read_power(), Ok(PowerReading::default()), "all ones as {ty:?}");
+        }
+        let mut smc = laptop();
+        smc.link.put(b"B0TE", SmcType::Ui32, &0xffffu32.to_le_bytes(), KeyInfo::FLAG_READABLE);
+        smc.link.put(b"BUIC", SmcType::Ui8, &[101], KeyInfo::FLAG_READABLE);
+        smc.link.put(b"B0AV", SmcType::Ui16, &[0; 2], KeyInfo::FLAG_READABLE);
+        let r = smc.read_power().unwrap();
+        assert_eq!((r.minutes_to_empty, r.percent, r.battery_mv), (None, None, None), "0xffff in a wide key, 101 %, 0 mV");
+
+        let mut smc = laptop();
+        smc.link.short = Some(0);
+        assert_eq!(smc.read_power(), Ok(PowerReading::default()), "empty replies");
+        smc.link.short = Some(1);
+        let r = smc.read_power().unwrap();
+        assert_eq!((r.percent, r.minutes_to_empty, r.source, r.charge_status), (Some(47), None, None, None), "one byte of a wider key is no value");
+    }
+
+    #[test]
+    fn absent_keys_are_no_battery_and_a_dead_smc_is_an_error() {
+        let mut desktop = smc();
+        desktop.link.keys.remove(&key::BATTERY_VOLTAGE);
+        assert_eq!(desktop.read_power(), Ok(PowerReading::default()));
+
+        let mut smc = laptop();
+        smc.link.silent = true;
+        smc.link.commands.clear();
+        assert_eq!(smc.read_power(), Err(SmcError::Timeout));
+        assert_eq!(smc.link.commands.len(), 1, "stops at the first timeout");
+        let mut fresh = Smc::new(MockSmc::with_keys(), FakeClock::default());
+        assert_eq!(fresh.read_power(), Err(SmcError::NotInitialized));
+    }
+
+    #[test]
+    fn unknown_notifications_keep_every_bit() {
+        for msg in [0x7203_0002_0000_0018, 0x7201_0100_0000_0018, 0xffff_ffff_ffff_ff18, 0x7206_0001_00ab_cd18, 0x18] {
+            assert_eq!(SmcEvent::decode(msg), SmcEvent::Other(msg));
+        }
+        let mut smc = smc();
+        smc.link.out.push_back(0x7206_0001_00ab_cd18);
+        assert_eq!(smc.fan_count(), Ok(2), "a notification is not taken for the reply");
+        assert_eq!(smc.next_event(), Some(SmcEvent::Other(0x7206_0001_00ab_cd18)));
+        smc.link.notify(u32::from(EVENT_LID) << 16 | 1);
+        smc.link.notify(u32::from(EVENT_LID) << 16);
+        assert_eq!(smc.next_event(), Some(SmcEvent::Lid { closed: true }));
+        assert_eq!(smc.next_event(), Some(SmcEvent::Lid { closed: false }));
     }
 
     #[test]

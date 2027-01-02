@@ -5,6 +5,9 @@ edition = "2021"
 description = "Minimal pure-Rust SQLite reader and streaming writer for MBTiles files"
 license = "MIT OR Apache-2.0"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [dependencies]
 brotli = { path = "../brotli/brotli" }
 makepad-fast-inflate = { path = "../fast_inflate" }

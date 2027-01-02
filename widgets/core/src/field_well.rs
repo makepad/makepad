@@ -287,8 +287,8 @@ impl Widget for FieldWell {
         let trailing_walk = self.trailing.walk(cx.cx.cx);
         let deferred = cx.defer_walk_turtle(trailing_walk);
         for (name, slot) in [
-            (live_id!(leading), &mut self.leading),
-            (live_id!(input), &mut self.input),
+            (id!(leading), &mut self.leading),
+            (id!(input), &mut self.input),
         ] {
             // The slots are drawn here rather than by a container, so nothing
             // else puts them in the tree: without this a host could not reach
@@ -298,7 +298,7 @@ impl Widget for FieldWell {
             let slot_walk = slot.walk(cx.cx.cx);
             let _ = slot.draw_walk(cx, scope, slot_walk);
         }
-        cx.widget_tree_insert_child(self.uid, live_id!(trailing), self.trailing.clone());
+        cx.widget_tree_insert_child(self.uid, id!(trailing), self.trailing.clone());
         let trailing_walk = match deferred {
             Some(mut dw) => dw.resolve(cx),
             None => self.trailing.walk(cx.cx.cx),

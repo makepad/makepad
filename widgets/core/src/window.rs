@@ -15,7 +15,7 @@ use crate::{
     makepad_draw::shader::draw_sploded_hairline::DrawSplodedHairline,
     makepad_draw::*,
     makepad_platform::display_context::FoldHinge,
-    live_annotate::LiveAnnotate,
+    live_annotate::{unix_now_ms, AppStatusWatcher, LiveAnnotate, TaskSnapshot},
     virtual_keyboard::{InterceptResult, VirtualKeyboard},
     nav_control::NavControl,
     screen_cap::ScreenCap,
@@ -48,9 +48,48 @@ pub enum WindowChrome {
     None = 4,
 }
 
+/// Whether a window has the in-app developer tools (`dev_tools` on `Window`): the annotation
+/// overlay and AI status (Shift+F10, `live_annotate.rs`), the issue report (Alt+F10), the
+/// recording key (Ctrl+F10, `screen_cap.rs`) and the design tweaker's keys (F12). A window
+/// without them takes none of those keys, watches no files and builds no overlay.
+///
+/// `WindowRef::set_dev_tools_enabled` sets it at run time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Script, ScriptHook)]
+#[repr(u32)]
+pub enum WindowDevTools {
+    /// Only while the app is being developed: under `makepad run`, or started with
+    /// `--devtools`, `MAKEPAD_DEVTOOLS=1` or `--remote`. `MAKEPAD_DEVTOOLS=0` says it is not.
+    /// A shipped app has none.
+    #[pick]
+    #[default]
+    Auto = 0,
+    /// Always, in a shipped app too. The tweaker still asks for `--devtools`.
+    On = 1,
+    /// Never, during development either.
+    Off = 2,
+}
+
+impl WindowDevTools {
+    fn enabled(self, developing: bool) -> bool {
+        match self {
+            Self::Auto => developing,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+/// Whether this process is an app under development (`WindowDevTools::Auto`).
+fn developing() -> bool {
+    // A web app Relax compiled ahead of time is a shipped one.
+    let under_makepad_run = makepad_platform::engine_request::available() && !cfg!(target_arch = "wasm32");
+    // `devtools::enabled` reads the variable too, and an explicit "off" wins.
+    makepad_platform::devtools::enabled() || (under_makepad_run && std::env::var_os("MAKEPAD_DEVTOOLS").is_none())
+}
+
 /// Hosted by the window manager: launched or adopted by it, or on a HAL shell that is its client
 /// (`makepad run`), see `hosted_by_window_manager`.
-fn under_wm(cx: &Cx) -> bool {
+pub fn under_wm(cx: &Cx) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(hosted) = cx.hal_window_manager_client() {
         return hosted || makepad_platform::launched_by_window_manager();
@@ -140,6 +179,16 @@ pub fn resolve_chrome(declared: WindowChrome, has_drag_region: bool, host: Optio
 /// way out but keys (11-21).
 pub fn leaves_buttons_to_wm(chrome: ResolvedChrome, controls: bool) -> bool {
     !controls && chrome != ResolvedChrome::Custom
+}
+
+/// Whether a WM's window that wants a caption shows the stock one.
+fn shows_stock_caption(chrome: ResolvedChrome, fullscreen: bool, has_content: bool) -> bool {
+    (!fullscreen || has_content) && match chrome {
+        ResolvedChrome::Lights | ResolvedChrome::Buttons => true,
+        // A tiling host has no window controls: the caption is the app's toolbar.
+        ResolvedChrome::Bare => has_content,
+        ResolvedChrome::Custom | ResolvedChrome::None => false,
+    }
 }
 
 script_mod! {
@@ -297,6 +346,8 @@ script_mod! {
     mod.widgets.WindowChrome = WindowChrome
     let WindowDrag = set_type_default() do #(WindowDrag::script_api(vm))
     mod.widgets.WindowDrag = WindowDrag
+    let WindowDevTools = set_type_default() do #(WindowDevTools::script_api(vm))
+    mod.widgets.WindowDevTools = WindowDevTools
     let WindowDoubleClick = set_type_default() do #(WindowDoubleClick::script_api(vm))
     mod.widgets.WindowDoubleClick = WindowDoubleClick
     mod.widgets.ConfirmationSheet = #(ConfirmationSheet::register_widget(vm)){
@@ -325,6 +376,9 @@ script_mod! {
         chrome: WindowChrome.Follow
         // Where the window drags from (`WindowDrag`): its caption, or anywhere.
         drag: WindowDrag.Caption
+        // Whether the window has the in-app developer tools (`WindowDevTools`): while the app
+        // is being developed (Auto), always (On), or never (Off).
+        dev_tools: WindowDevTools.Auto
         // What a double click on the caption does (`WindowDoubleClick`): maximise, or fullscreen.
         double_click: WindowDoubleClick.Maximize
         pass +: { clear_color: theme.color_bg_app }
@@ -349,10 +403,11 @@ script_mod! {
         nav_control: NavControl {}
         // CTRL+F10 records this window to local/screencap/*.mp4, picture and
         // sound (widgets/core/src/screen_cap.rs). Hardcoded like the caption bar:
-        // inert and free until the key is pressed.
+        // inert and free until the key is pressed, which `dev_tools` allows.
         screen_cap: ScreenCap {}
         // SHIFT+F10 in-window annotation overlay & live progress pill
-        // (widgets/core/src/live_annotate.rs). Zero cost while closed.
+        // (widgets/core/src/live_annotate.rs). A template: built on first use,
+        // never without `dev_tools`.
         live_annotate: LiveAnnotate {}
         // The in-app soft keyboard of a touch browser (widgets/core/src/virtual_keyboard/):
         // drawn over everything in the window's overlay, zero cost while closed.
@@ -571,6 +626,10 @@ pub struct Window {
     demo: bool,
     #[live]
     show_caption_bar: bool,
+    /// The stock caption under a window manager although `show_caption_bar` is off: an app that
+    /// fills its own screen with its content is a window among others there, to move and close.
+    #[live]
+    caption_under_wm: bool,
     /// Whether the caption (with the app's controls in it) stays while the window is
     /// fullscreen. False: fullscreen is the content alone (a remote desktop's picture); the app
     /// keeps its keyboard shortcuts as the way around.
@@ -657,15 +716,29 @@ pub struct Window {
     //#[live] performance_view: PerformanceView,
     #[live]
     nav_control: NavControl,
+    /// Whether the window has the in-app developer tools (`WindowDevTools`).
+    #[live]
+    dev_tools: WindowDevTools,
+    /// `set_dev_tools_enabled`'s answer, which a re-apply of the template leaves alone.
+    #[rust]
+    dev_tools_set: Option<bool>,
+    #[rust(developing())]
+    developing: bool,
     /// Ctrl+F10 screen recorder. Hardcoded here so every app can record
     /// itself; Window owns it so the capture sink can be bound to THIS
     /// window rather than whichever one presents first.
     #[live]
     screen_cap: ScreenCap,
-    /// Shift+F10 in-window annotation overlay and live progress pill.
-    /// Zero draw/event overhead when closed.
+    /// The template of the Shift+F10 annotation overlay and live progress pill.
     #[live]
-    live_annotate: LiveAnnotate,
+    live_annotate: ScriptObjectRef,
+    /// The overlay, built on first use (`build_annotate`): more than half of a window's
+    /// construction time otherwise.
+    #[rust]
+    annotate: Option<Box<LiveAnnotate>>,
+    /// Watches the AI status files while the developer tools are on.
+    #[rust]
+    ai_status_watch: Option<AppStatusWatcher>,
     /// The in-app (renderstack) soft keyboard: up while a text field has the focus on a touch
     /// browser. Zero draw/event overhead while closed.
     #[live]
@@ -838,9 +911,12 @@ impl ScriptHook for Window {
         &mut self,
         vm: &mut ScriptVm,
         apply: &Apply,
-        _scope: &mut Scope,
+        scope: &mut Scope,
         value: ScriptValue,
     ) {
+        if let Some(annotate) = self.annotate.as_mut().filter(|_| apply.is_reload()) {
+            annotate.script_apply(vm, apply, scope, self.live_annotate.as_object().into());
+        }
         self.caption_has_content = None;
         self.caption_window_gap = None;
         self.caption_centering_inputs = None;
@@ -1220,7 +1296,7 @@ impl SplodedStack {
         let source_y_flip = 0.0;
         resolve
             .draw_vars
-            .set_uniform(cx, live_id!(source_y_flip), &[source_y_flip]);
+            .set_uniform(cx, id!(source_y_flip), &[source_y_flip]);
         resolve.draw_vars.set_texture(0, &self.scene_texture);
         resolve.draw_abs(
             cx,
@@ -1307,7 +1383,7 @@ impl SsaaStack {
         let source_y_flip = 0.0;
         resolve
             .draw_vars
-            .set_uniform(cx, live_id!(source_y_flip), &[source_y_flip]);
+            .set_uniform(cx, id!(source_y_flip), &[source_y_flip]);
         resolve.draw_vars.set_texture(0, &self.scene_texture);
         resolve.draw_abs(
             cx,
@@ -1360,6 +1436,57 @@ impl Window {
         }
     }
 
+    /// Whether this window has the in-app developer tools now.
+    pub fn dev_tools_enabled(&self) -> bool {
+        self.dev_tools_set.unwrap_or_else(|| self.dev_tools.enabled(self.developing))
+    }
+
+    /// Turn the in-app developer tools on or off, over the window's `dev_tools`.
+    pub fn set_dev_tools_enabled(&mut self, cx: &mut Cx, enabled: bool) {
+        self.dev_tools_set = Some(enabled);
+        self.sync_dev_tools(cx);
+    }
+
+    /// The keys, the status watcher and the overlay follow `dev_tools_enabled`.
+    fn sync_dev_tools(&mut self, cx: &mut Cx) {
+        let enabled = self.dev_tools_enabled();
+        self.screen_cap.set_shortcuts_enabled(cx, enabled);
+        if !enabled {
+            self.ai_status_watch = None;
+            if let Some(mut annotate) = self.annotate.take() {
+                annotate.close(cx);
+                self.view.redraw(cx);
+            }
+            return;
+        }
+        let title = if self.window.title.is_empty() { &cx.windows[self.window.handle.window_id()].create_title } else { &self.window.title };
+        self.ai_status_watch.get_or_insert_with(|| AppStatusWatcher::start(cx, title)).set_title(title);
+        if let Some(annotate) = &mut self.annotate {
+            annotate.set_window_title(title);
+        }
+    }
+
+    /// What the status watcher found: the first that has anything to show builds the overlay.
+    fn take_ai_status(&mut self, cx: &mut Cx, snapshot: TaskSnapshot) {
+        if self.annotate.is_some() || snapshot.is_active(unix_now_ms()) {
+            self.build_annotate(cx).apply_status(cx, snapshot);
+        }
+    }
+
+    /// The annotation overlay, built from its template the first time.
+    fn build_annotate(&mut self, cx: &mut Cx) -> &mut LiveAnnotate {
+        self.annotate.get_or_insert_with(|| {
+            let template = self.live_annotate.as_object().into();
+            let mut annotate = Box::new(cx.with_vm(|vm| LiveAnnotate::script_from_value(vm, template)));
+            let window = &cx.windows[self.window.handle.window_id()];
+            annotate.set_window_title(if self.window.title.is_empty() { &window.create_title } else { &self.window.title });
+            // The AI star takes clicks before the window draws again.
+            let (caption, buttons) = self.caption_reported.map(|(c, b, _)| (c, b)).unwrap_or_default();
+            annotate.set_caption_geometry(window.window_geom.inner_size, caption, buttons);
+            annotate
+        })
+    }
+
     /// A compositor can own the recording shortcut without forwarding it to
     /// embedded applications (which each have their own Window recorder).
     pub fn toggle_recording(&mut self, cx: &mut Cx) {
@@ -1393,13 +1520,18 @@ impl Window {
         if !self.fullscreen_caption
             && (self.window.handle.is_fullscreen(cx) || cx.hosted_fullscreen(self.window.window_id()))
         {
-            self.view(cx, ids!(caption_bar)).set_visible(cx, false);
+            self.view.child(id!(caption_bar)).set_visible(cx, false);
         }
     }
 
     fn sync_caption_bar_visibility(&mut self, cx: &mut Cx) {
         let has_content = self.caption_contains_app_content(cx);
         self.sync_jit_ring_gap(cx, has_content);
+        // Direct children: this runs on every event, and a tree walk could find an app's own
+        // widget of the same name.
+        let bar = self.view.child(id!(caption_bar));
+        let windows_buttons = bar.child(id!(windows_buttons));
+        let hosted_controls_gap = bar.child(id!(hosted_controls_gap));
         if cx.in_makepad_studio() || under_wm(cx) {
             // Under the WM a makepad app draws its own caption, as on macOS: the WM draws
             // no title bar for it (`HostedChrome`), the app's caption carries the window
@@ -1421,13 +1553,8 @@ impl Window {
             // Fullscreen, a title-only caption goes, but an app's controls stay as a content
             // toolbar without window controls (as macOS keeps them): they are its only way in.
             let fullscreen = cx.hosted_fullscreen(self.window.window_id());
-            let stock = wm && self.show_caption_bar && (!fullscreen || has_content)
-                && match chrome {
-                    ResolvedChrome::Lights | ResolvedChrome::Buttons => true,
-                    // A tiling host has no window controls: the caption is the app's toolbar.
-                    ResolvedChrome::Bare => has_content,
-                    ResolvedChrome::Custom | ResolvedChrome::None => false,
-                };
+            let wanted = self.show_caption_bar || self.caption_under_wm;
+            let stock = wm && wanted && shows_stock_caption(chrome, fullscreen, has_content);
             let controls = stock && !fullscreen;
             if wm {
                 let leaves = leaves_buttons_to_wm(chrome, controls);
@@ -1437,10 +1564,10 @@ impl Window {
                     cx.push_unique_platform_op(if leaves { CxOsOp::ShowWindowButtons(id) } else { CxOsOp::HideWindowButtons(id) });
                 }
             }
-            self.view(cx, ids!(caption_bar)).set_visible(cx, stock);
-            self.view(cx, ids!(windows_buttons)).set_visible(cx, controls && chrome == ResolvedChrome::Buttons);
+            bar.set_visible(cx, stock);
+            windows_buttons.set_visible(cx, controls && chrome == ResolvedChrome::Buttons);
             self.hosted_mac_controls = controls && chrome == ResolvedChrome::Lights;
-            self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
+            hosted_controls_gap.set_visible(cx, self.hosted_mac_controls);
             // An app's own macOS gap (by the name apps give it) is room for the traffic
             // lights macOS draws itself: under the WM the window's own gap (above) keeps the
             // lights' room, so it is never wanted here.
@@ -1453,23 +1580,21 @@ impl Window {
         self.hosted_mac_controls = false;
         // A chromeless window has no caption anywhere.
         if self.chrome == WindowChrome::None {
-            self.view(cx, ids!(caption_bar)).set_visible(cx, false);
-            self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, false);
+            bar.set_visible(cx, false);
+            hosted_controls_gap.set_visible(cx, false);
             return;
         }
         match cx.os_type() {
             OsType::Windows => {
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption());
-                self.view(cx, ids!(windows_buttons)).set_visible(cx, !lights);
+                bar.set_visible(cx, self.stock_caption());
+                windows_buttons.set_visible(cx, !lights);
                 self.hosted_mac_controls = lights && self.stock_caption();
             }
             OsType::Macos => {
                 // Fullscreen supplies native traffic lights. Keep app controls
                 // as content, but omit a redundant title-only caption.
                 let is_fullscreen = self.window.handle.is_fullscreen(cx);
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && (!is_fullscreen || has_content));
+                bar.set_visible(cx, self.stock_caption() && (!is_fullscreen || has_content));
             }
             OsType::LinuxWindow(params) => {
                 let custom_chrome = params.custom_window_chrome
@@ -1483,12 +1608,11 @@ impl Window {
                 // Our own chrome stays up in fullscreen too. The compositor draws none
                 // there, so dropping ours leaves no way back out -- the max button is the
                 // only path to RestoreWindow, and it lives in this bar.
-                self.view(cx, ids!(caption_bar)).set_visible(
+                bar.set_visible(
                     cx,
                     self.stock_caption() && (custom_chrome || has_content),
                 );
-                self.view(cx, ids!(windows_buttons))
-                    .set_visible(cx, custom_chrome && !lights);
+                windows_buttons.set_visible(cx, custom_chrome && !lights);
                 self.hosted_mac_controls = custom_chrome && lights && self.stock_caption();
             }
             // No window chrome of our own here (the screen, the phone, the
@@ -1497,11 +1621,10 @@ impl Window {
             // stay as a content toolbar without window buttons, unless the app
             // turns that toolbar off (`caption_toolbar_without_chrome`).
             _ => {
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && has_content && self.caption_toolbar_without_chrome);
+                bar.set_visible(cx, self.stock_caption() && has_content && self.caption_toolbar_without_chrome);
             }
         }
-        self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
+        hosted_controls_gap.set_visible(cx, self.hosted_mac_controls);
         // An app's own gap for the traffic lights macOS draws over the caption's left
         // (`caption_window_gap`, by the name apps give it): only there, and not while
         // fullscreen hides them. Where the window draws the lights (`hosted_controls_gap`)
@@ -1580,6 +1703,27 @@ impl Window {
         !self.view.show_bg && cx.passes[self.pass.handle.draw_pass_id()].clear_color.w < 1.0
     }
 
+    /// Redraws what shows whether the window has the focus: the caption, when its ground, its
+    /// title or its traffic lights have an unfocused look. The body never draws again for it.
+    fn redraw_focus(&self, cx: &mut Cx) {
+        let bar = self.view.child(id!(caption_bar));
+        if !bar.visible() {
+            return;
+        }
+        // Negative (the default) is no unfocused colour.
+        let has_unfocused = |cx: &mut Cx, vars: &DrawVars| {
+            let mut color = [-1.0; 4];
+            vars.get_uniform(cx, id!(color_unfocused), &mut color);
+            color[0] >= 0.0
+        };
+        let ground = bar.borrow::<View>().is_some_and(|bar| has_unfocused(cx, &bar.draw_bg.draw_vars));
+        let shows = self.hosted_mac_controls || ground || bar.child(id!(caption_label)).child(id!(label))
+            .borrow::<Label>().is_some_and(|label| has_unfocused(cx, &label.draw_text.draw_vars));
+        if shows {
+            bar.redraw(cx);
+        }
+    }
+
     /// Tells the platform the caption this window drew (the strip that drags it), the window
     /// buttons in it (its own, else the system's) and whether it is dark, when that changed:
     /// `makepad run` draws its JIT ring in the caption by it. Direct children only (no tree
@@ -1611,9 +1755,9 @@ impl Window {
         let mut ground = [0.0f32; 4];
         if self.drag_region.is_none() && bar.visible() {
             if let Some(view) = bar.borrow::<View>() {
-                view.draw_bg.draw_vars.get_instance(cx, live_id!(color), &mut ground);
+                view.draw_bg.draw_vars.get_instance(cx, id!(color), &mut ground);
                 if ground[3] < 0.5 && self.see_through(cx) {
-                    view.draw_bg.draw_vars.get_uniform(cx, live_id!(ground), &mut ground);
+                    view.draw_bg.draw_vars.get_uniform(cx, id!(ground), &mut ground);
                     ground[3] = 1.0;
                 }
             }
@@ -1653,13 +1797,29 @@ impl Window {
         self.hosted_controls_rect = Rect { pos: dvec2(bar.pos.x, bar.pos.y), size: dvec2(left * 2.0 + pitch * 3.0, bar.size.y) };
     }
 
+    /// What a group in an app's caption holds, and whether it clips it. `None` for a control,
+    /// which is one rect however it is built. A plain view is a group, and so is a widget that
+    /// says it takes no pointer input itself ([`Widget::is_interactive`]): an app's own caption
+    /// widget, or a `Tip` around a label. One with no children (a picture) is not.
+    fn caption_group(widget: &WidgetRef) -> Option<(Vec<WidgetRef>, bool)> {
+        if let Some(view) = widget.borrow::<View>() {
+            return Some((view.children.iter().map(|(_, c)| c.clone()).collect(), view.layout.clip_x || view.layout.clip_y));
+        }
+        if widget.is_interactive() {
+            return None;
+        }
+        let mut inner = Vec::new();
+        widget.children(&mut |_, child| inner.push(child));
+        (!inner.is_empty()).then(|| (inner, widget.clips_content()))
+    }
+
     /// The rects of what the app put in the caption bar: its children other
     /// than the stock title, voice wave and window buttons, and what the app
     /// put beside the title inside `caption_label`.
     /// The rectangles of the controls an app hangs in its caption bar: a
-    /// press there is a click, the rest of the bar drags the window. Plain
-    /// views (a toolbar group, a spacer that fills the bar) are looked into,
-    /// not counted whole, and text and icons are not controls: the gaps
+    /// press there is a click, the rest of the bar drags the window. Groups
+    /// (a toolbar, a spacer that fills the bar: `caption_group`) are looked
+    /// into, not counted whole, and text and icons are not controls: the gaps
     /// between buttons, the title, a logo and status text all drag like the
     /// empty bar. With `text`, text and icons count too: what the title must not be
     /// drawn over.
@@ -1677,10 +1837,7 @@ impl Window {
                 if !child.visible() {
                     continue;
                 }
-                let inner = child.borrow::<View>().map(|view| {
-                    (view.children.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), view.layout.clip_x || view.layout.clip_y)
-                });
-                if let Some((inner, clips)) = inner {
+                if let Some((inner, clips)) = Window::caption_group(&child) {
                     let mut clip = clip;
                     if clips {
                         let r = child.area().rect(cx);
@@ -1718,13 +1875,12 @@ impl Window {
         rects
     }
 
-    /// The areas of the plain views in an app's caption content (not their controls): a press
+    /// The areas of the groups in an app's caption content (not their controls): a press
     /// they hold is the bar's, not a control's.
     fn caption_view_areas(&self) -> Vec<Area> {
         fn collect(children: Vec<WidgetRef>, areas: &mut Vec<Area>) {
             for child in children {
-                let inner = child.borrow::<View>().map(|view| view.children.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>());
-                if let Some(inner) = inner {
+                if let Some((inner, _)) = Window::caption_group(&child) {
                     areas.push(child.area());
                     collect(inner, areas);
                 }
@@ -1743,18 +1899,16 @@ impl Window {
         areas
     }
 
-    fn sync_caption_bar_height(&mut self, cx: &mut Cx) {
+    fn sync_caption_bar_height(&mut self) {
         // Explicit DSL override takes priority, then system-calculated.
         let height = self
             .window
             .caption_bar_height_override
             .or(self.system_caption_bar_height);
         if let Some(h) = height {
-            let caption_bar = self.view(cx, ids!(caption_bar));
-            if let Some(mut bar) = caption_bar.borrow_mut() {
+            if let Some(mut bar) = self.view.child(id!(caption_bar)).borrow_mut::<View>() {
                 bar.walk.height = Size::Fixed(h);
             }
-            drop(caption_bar);
         }
     }
 
@@ -2034,7 +2188,7 @@ impl Window {
         }
 
         self.sync_caption_bar_state(cx);
-        self.sync_caption_bar_height(cx);
+        self.sync_caption_bar_height();
         self.sync_caption_title(cx);
         self.sync_restart_notice(cx);
         self.sync_system_bar_appearance(cx);
@@ -2091,14 +2245,15 @@ impl Window {
         let focus = if self.has_focus || !self.focus_known { 1.0 } else { 0.0 };
         let grounded = if self.see_through(cx) { 1.0 } else { 0.0 };
         let changed = self.caption_instances.replace([focus, grounded]) != Some([focus, grounded]);
-        if let Some(mut bar) = self.view(cx, ids!(caption_bar)).borrow_mut() {
+        let caption = self.view.child(id!(caption_bar));
+        if let Some(mut bar) = caption.borrow_mut::<View>() {
             bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
             bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(grounded), &[grounded]);
             if changed {
                 bar.redraw(cx);
             }
         }
-        if let Some(mut label) = self.widget(cx, ids!(caption_bar.caption_label)).child(id!(label)).as_label().borrow_mut() {
+        if let Some(mut label) = caption.child(id!(caption_label)).child(id!(label)).borrow_mut::<Label>() {
             label.draw_text.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
         }
 
@@ -2224,19 +2379,20 @@ impl Window {
 
         self.draw_drag_visual(cx);
         let overlay_size = cx.current_pass_size();
-        let (cap_rect, btn_rect) = self
-            .caption_reported
-            .map(|(c, b, _)| (c, b))
-            .unwrap_or_default();
-        self.live_annotate
-            .set_caption_geometry(overlay_size, cap_rect, btn_rect);
-        self.live_annotate.draw_overlay(
-            cx,
-            Rect {
-                pos: dvec2(0.0, 0.0),
-                size: overlay_size,
-            },
-        );
+        if let Some(annotate) = &mut self.annotate {
+            let (cap_rect, btn_rect) = self
+                .caption_reported
+                .map(|(c, b, _)| (c, b))
+                .unwrap_or_default();
+            annotate.set_caption_geometry(overlay_size, cap_rect, btn_rect);
+            annotate.draw_overlay(
+                cx,
+                Rect {
+                    pos: dvec2(0.0, 0.0),
+                    size: overlay_size,
+                },
+            );
+        }
         // The soft keyboard: over the body and every overlay, under the cursor and the REC dot.
         let (safe_area, hinge) = (self.safe_area(cx), self.fold_hinge(cx));
         self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_area, hinge);
@@ -2331,9 +2487,8 @@ impl Window {
         self.drag_query_cache = None;
         self.drag_query_layout_valid = true;
         self.report_caption(cx);
-        if let Some((cap_rect, btn_rect, _)) = self.caption_reported {
-            self.live_annotate
-                .set_caption_geometry(pass_size, cap_rect, btn_rect);
+        if let (Some(annotate), Some((cap_rect, btn_rect, _))) = (&mut self.annotate, self.caption_reported) {
+            annotate.set_caption_geometry(pass_size, cap_rect, btn_rect);
         }
         self.main_draw_list.end(cx);
         cx.end_pass(&self.pass.handle);
@@ -2566,7 +2721,7 @@ fn caption_press_is_clients(over_content: bool, mouse_held_outside: bool) -> boo
 /// Only a window whose template has the panel keeps anything back: an app
 /// with a window of its own making, without a `tweaker`, never sees a band.
 fn docked_body_reserve(view: &View, band: f64) -> Option<Inset> {
-    let has_panel = view.children.iter().any(|(id, _)| *id == live_id!(tweaker));
+    let has_panel = view.children.iter().any(|(id, _)| *id == id!(tweaker));
     (has_panel && band > 0.5).then(|| Inset {
         right: band,
         ..Default::default()
@@ -2577,7 +2732,7 @@ fn docked_body_reserve(view: &View, band: f64) -> Option<Inset> {
 /// `view`, before that view lays the body out.
 fn dock_body(view: &mut View, band: f64) {
     let reserve = docked_body_reserve(view, band);
-    view.set_child_reserve(live_id!(body), reserve);
+    view.set_child_reserve(id!(body), reserve);
 }
 
 #[cfg(test)]
@@ -2760,7 +2915,7 @@ mod dock_tests {
             })
         });
         let mut rig = rig(cx, source);
-        let title = child(&rig, live_id!(title));
+        let title = child(&rig, id!(title));
         // a patch of this file, which has a design
         let patch = |bodies: &[&str], changed: std::relax::Changed| std::relax::Patched {
             files: vec![file!().to_string()],
@@ -2796,15 +2951,15 @@ mod dock_tests {
     fn the_body_is_laid_out_beside_the_band() {
         let mut rig = window_view();
         frame(&mut rig, BAND);
-        let body = rect_of(&rig, live_id!(body));
+        let body = rect_of(&rig, id!(body));
         assert_eq!(body.pos.x, 0.0);
         assert_eq!(body.size.x, WINDOW.x - BAND, "the body is the window less the band");
         assert_eq!(body.size.y, WINDOW.y - 30.0, "and keeps its whole height");
-        assert_eq!(rect_of(&rig, live_id!(caption)).size.x, WINDOW.x);
+        assert_eq!(rect_of(&rig, id!(caption)).size.x, WINDOW.x);
 
         // The panel going away gives the whole width back on the next draw.
         frame(&mut rig, 0.0);
-        assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x);
+        assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x);
     }
 
     /// The panel hidden, floating, or not in the window at all: the body is
@@ -2817,14 +2972,14 @@ mod dock_tests {
         // window reads it.
         for band in [band_reserve(false, BAND), 0.0] {
             frame(&mut rig, band);
-            assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x);
+            assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x);
             assert!(rig.view.child_reserve().is_none(), "nothing kept back at {band}");
         }
         // Absent: a window without the panel keeps nothing back, whatever
         // the session says.
         let mut rig = window_view_without_panel();
         frame(&mut rig, BAND);
-        assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x);
+        assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x);
         assert!(rig.view.child_reserve().is_none());
     }
 
@@ -2835,9 +2990,9 @@ mod dock_tests {
     fn a_body_keeps_its_own_margin_beside_the_band() {
         let mut rig = window_view_with_body_margin();
         frame(&mut rig, BAND);
-        assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x - 12.0 - BAND);
+        assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x - 12.0 - BAND);
         frame(&mut rig, 0.0);
-        assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x - 12.0);
+        assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x - 12.0);
     }
 
     /// The bug itself. A reload re-applies the app's body from its own
@@ -2856,16 +3011,16 @@ mod dock_tests {
             // Then: the band written into the body as its margin.
             let mut rig = window_view();
             {
-                let body = child(&rig, live_id!(body));
+                let body = child(&rig, id!(body));
                 let mut body = body.borrow_mut::<crate::keyboard_view::KeyboardView>().unwrap();
                 body.walk.margin.right = BAND;
             }
             frame(&mut rig, 0.0);
-            assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x - BAND);
+            assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x - BAND);
             reload(&mut rig, apply.clone());
             frame(&mut rig, 0.0);
             assert_eq!(
-                rect_of(&rig, live_id!(body)).size.x,
+                rect_of(&rig, id!(body)).size.x,
                 WINDOW.x,
                 "{apply:?}: a margin written into the body should not have survived its reload"
             );
@@ -2873,11 +3028,11 @@ mod dock_tests {
             // Now: the band kept back by the window.
             let mut rig = window_view();
             frame(&mut rig, BAND);
-            assert_eq!(rect_of(&rig, live_id!(body)).size.x, WINDOW.x - BAND);
+            assert_eq!(rect_of(&rig, id!(body)).size.x, WINDOW.x - BAND);
             reload(&mut rig, apply.clone());
             frame(&mut rig, BAND);
             assert_eq!(
-                rect_of(&rig, live_id!(body)).size.x,
+                rect_of(&rig, id!(body)).size.x,
                 WINDOW.x - BAND,
                 "{apply:?}: the first draw after the reload laid the app out at full width"
             );
@@ -2896,7 +3051,7 @@ mod dock_tests {
     #[test]
     fn a_splitter_drag_is_a_relayout_and_nothing_more() {
         let mut rig = window_view();
-        let body = child(&rig, live_id!(body));
+        let body = child(&rig, id!(body));
         let set_probe = |body: &WidgetRef| {
             body.borrow_mut::<crate::keyboard_view::KeyboardView>().unwrap().cursor =
                 Some(MouseCursor::Hand);
@@ -2922,7 +3077,7 @@ mod dock_tests {
             }
             frame(&mut rig, band_reserve(true, width));
             assert_eq!(
-                rect_of(&rig, live_id!(body)).size.x,
+                rect_of(&rig, id!(body)).size.x,
                 WINDOW.x - width,
                 "the body did not follow the band at pointer {pointer_x}"
             );
@@ -3177,7 +3332,7 @@ impl Window {
         }
         self.crossfade_list.begin_always(cx);
         if let Some(alpha) = alpha {
-            self.draw_snapshot.draw_vars.set_uniform(cx, live_id!(snapshot_alpha), &[alpha]);
+            self.draw_snapshot.draw_vars.set_uniform(cx, id!(snapshot_alpha), &[alpha]);
             // Above the overlays' depth ladder (at most 64 + their content's
             // 20), under the near plane at 100.
             self.draw_snapshot.draw_depth = 40.0;
@@ -3238,6 +3393,18 @@ impl WindowRef {
                 inner.sync_caption_bar_state(cx);
                 inner.redraw(cx);
             }
+        }
+    }
+
+    /// Whether the window has the in-app developer tools now ([`WindowDevTools`]).
+    pub fn dev_tools_enabled(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.dev_tools_enabled())
+    }
+
+    /// Turn the window's in-app developer tools on or off, over its `dev_tools` ([`WindowDevTools`]).
+    pub fn set_dev_tools_enabled(&self, cx: &mut Cx, enabled: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_dev_tools_enabled(cx, enabled);
         }
     }
 
@@ -3431,7 +3598,8 @@ impl WindowRef {
     /// With `fullscreen`, creation sends the same fullscreen window state as
     /// [`fullscreen()`](Self::fullscreen), which every desktop backend handles (macOS
     /// native fullscreen, Win32 the whole monitor, X11 `_NET_WM_STATE_FULLSCREEN`,
-    /// Wayland `set_fullscreen`).
+    /// Wayland `set_fullscreen`). On Android, iOS and tvOS the main window fills the screen
+    /// anyway and this is ignored; call `fullscreen()` there to hide the system bars.
     ///
     /// `inner_size` and `position` still apply: the window is created there first, and
     /// that is the geometry it returns to on leaving fullscreen. Wayland ignores
@@ -3596,23 +3764,31 @@ impl Widget for Window {
                 _ => {}
             }
         }
+        self.sync_dev_tools(cx);
         self.screen_cap.handle_event(cx, event, scope);
-        let window_id = self.window.handle.window_id();
-        let win_title = if self.window.title.is_empty() { &cx.windows[window_id].create_title } else { &self.window.title };
-        self.live_annotate.ensure_app_watcher(cx, win_title);
+        if matches!(event, Event::Signal) {
+            if let Some(snapshot) = self.ai_status_watch.as_ref().and_then(AppStatusWatcher::take_snapshot) {
+                self.take_ai_status(cx, snapshot);
+            }
+        }
         let annotate_toggled = self.screen_cap.take_annotate_request();
         if annotate_toggled {
-            let win_title = if self.window.title.is_empty() { cx.windows[window_id].create_title.clone() } else { self.window.title.clone() };
-            let geom = cx.windows[window_id].window_geom.clone();
-            self.live_annotate.toggle(cx, &win_title, geom.dpi_factor, geom.inner_size);
+            let window = &cx.windows[self.window.handle.window_id()];
+            let win_title = if self.window.title.is_empty() { window.create_title.clone() } else { self.window.title.clone() };
+            let geom = window.window_geom.clone();
+            self.build_annotate(cx).toggle(cx, &win_title, geom.dpi_factor, geom.inner_size);
         }
-        if self.live_annotate.needs_background_events() || matches!(event, Event::Signal) {
-            self.live_annotate.handle_background_event(cx, event);
+        let mut annotate_redraw = false;
+        if let Some(annotate) = &mut self.annotate {
+            if annotate.needs_background_events() || matches!(event, Event::Signal) {
+                annotate.handle_background_event(cx, event);
+            }
+            if let Some((png, note)) = annotate.take_ready_issue() {
+                self.screen_cap.submit_annotated_issue(cx, png, note);
+            }
+            annotate_redraw = annotate.take_redraw_request();
         }
-        if let Some((png, note)) = self.live_annotate.take_ready_issue() {
-            self.screen_cap.submit_annotated_issue(cx, png, note);
-        }
-        if self.screen_cap.take_redraw_request() || self.live_annotate.take_redraw_request() {
+        if self.screen_cap.take_redraw_request() || annotate_redraw {
             // The REC dot or annotation overlay appearing/updating is a change
             // to the draw lists, so it needs a real redraw.
             self.view.redraw(cx);
@@ -3749,7 +3925,7 @@ impl Widget for Window {
                     // When the annotation overlay, open AI popover, or active top-right
                     // AI star hit target owns the pointer, answer Client immediately so
                     // clicks reach LiveAnnotate instead of initiating a window drag.
-                    if self.live_annotate.owns_pointer(dq.abs) {
+                    if self.annotate.as_ref().is_some_and(|annotate| annotate.owns_pointer(dq.abs)) {
                         dq.response.set(WindowDragQueryResponse::Client);
                         break 'dq;
                     }
@@ -3824,7 +4000,7 @@ impl Widget for Window {
                     // focused at all. The chrome buttons need no clause of their own: a point
                     // over them is already the client's by the classification below.
                     let over_content = content_toolbar
-                        || self.live_annotate.is_active()
+                        || self.annotate.as_ref().is_some_and(|annotate| annotate.is_active())
                         || WidgetHooks::tweaker(cx)
                             .is_some_and(|tweaker| (tweaker.panel_owns_pointer)(dq.abs));
                     // And a control that already holds the mouse keeps it: this query arrives
@@ -3849,8 +4025,8 @@ impl Widget for Window {
                     // of the same application still reads as held here. That one cannot be
                     // told apart from this side.
                     //
-                    // The plain views of an app's caption content are the bar too (a toolbar
-                    // group, a scrolled strip): a scrolling one takes the press to drag its
+                    // The groups of an app's caption content are the bar too (a toolbar, a
+                    // scrolled strip): a scrolling one takes the press to drag its
                     // content, and that must not make the empty bar under it the client's.
                     let mut mine = vec![self.view.area(), caption_area];
                     if visible {
@@ -3906,7 +4082,7 @@ impl Widget for Window {
                     self.has_focus = true;
                     self.focus_known = true;
                     cx.unpark_key_focus(*window_id);
-                    self.redraw(cx);
+                    self.redraw_focus(cx);
                 }
 
                 *window_id != self.window.window_id()
@@ -3916,7 +4092,7 @@ impl Widget for Window {
                     self.has_focus = false;
                     self.focus_known = true;
                     cx.park_key_focus(*window_id);
-                    self.redraw(cx);
+                    self.redraw_focus(cx);
                 }
 
                 *window_id != self.window.window_id()
@@ -3930,12 +4106,14 @@ impl Widget for Window {
         } else {
             // Tweak mode swallows pointer events over the body before
             // ordinary dispatch (picking must never fire a Button); all the
-            // logic lives in the tweaker family (tweaker.rs).
+            // logic lives in the tweaker family (tweaker.rs), which asks for
+            // the process's own opt-in; a window without developer tools by
+            // choice never offers it the event.
             // The AI overlay does the same for F10 and for the pointer over
             // its open pane (the ai family, ai_slot.rs). Each is a hook the
             // family installs; without it the event goes straight on.
             let window_id = self.window.window_id();
-            let annotated = annotate_toggled || self.live_annotate.intercept_event(cx, event, scope);
+            let annotated = annotate_toggled || self.annotate.as_mut().is_some_and(|annotate| annotate.intercept_event(cx, event, scope));
             // The soft keyboard sits over everything: its touches and clicks are its own, and a
             // touch update that also holds fingers elsewhere goes on without the keyboard's.
             let keyboard = if annotated {
@@ -3952,15 +4130,19 @@ impl Widget for Window {
             };
             let event = filtered.unwrap_or(event);
             if annotated {
-                if let Some((png, note)) = self.live_annotate.take_ready_issue() {
-                    self.screen_cap.submit_annotated_issue(cx, png, note);
-                }
-                if self.live_annotate.take_redraw_request() || self.screen_cap.take_redraw_request() {
-                    self.view.redraw(cx);
+                if let Some(annotate) = &mut self.annotate {
+                    if let Some((png, note)) = annotate.take_ready_issue() {
+                        self.screen_cap.submit_annotated_issue(cx, png, note);
+                    }
+                    if annotate.take_redraw_request() || self.screen_cap.take_redraw_request() {
+                        self.view.redraw(cx);
+                    }
                 }
             }
+            let dev_tools_off = !self.dev_tools_set.unwrap_or(self.dev_tools != WindowDevTools::Off);
             let tweaked = !annotated
                 && !keyboard_took
+                && !dev_tools_off
                 && WidgetHooks::tweaker(cx).is_some_and(|tweaker| {
                     (tweaker.window_intercept)(cx, event, &mut self.view, window_id)
                 });
@@ -4157,6 +4339,196 @@ mod chrome_tests {
         }
     }
 
+    /// Under a WM a stock caption is there to move and close the window; an app-drawn or absent
+    /// chrome has none, and a full screen or a tiling host keeps only an app's own controls.
+    /// Without a WM a window that asks for its caption only there has none.
+    #[test]
+    fn a_window_of_a_window_manager_shows_its_stock_caption() {
+        use ResolvedChrome::*;
+        for (chrome, windowed, content) in [(Lights, true, true), (Buttons, true, true), (Bare, false, true), (Custom, false, false), (None, false, false)] {
+            assert_eq!(shows_stock_caption(chrome, false, false), windowed, "{chrome:?}");
+            assert_eq!(shows_stock_caption(chrome, false, true), content, "{chrome:?} with controls");
+            assert!(!shows_stock_caption(chrome, true, false), "{chrome:?} in full screen");
+            assert_eq!(shows_stock_caption(chrome, true, true), content, "{chrome:?} in full screen with controls");
+        }
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                Root{main := Window{show_caption_bar: false caption_under_wm: true}}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.redraw_all();
+        let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+        root.handle_event(&mut cx, &draw, &mut Scope::empty());
+        assert!(!root.widget(&cx, ids!(main.caption_bar)).visible());
+    }
+
+    /// A window gaining or losing the focus draws again only for a caption with an unfocused
+    /// look (its ground's or its title's), and then without its body.
+    #[test]
+    fn a_focus_change_draws_only_a_caption_that_shows_it() {
+        for (ground, title) in [(false, false), (true, false), (false, true)] {
+            let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    Root{main := Window{
+                        caption_bar +: {
+                            draw_bg +: {color_unfocused: #(if ground { Vec4f::all(0.5) } else { Vec4f::all(-1.0) })}
+                            caption_label +: {
+                                label +: {draw_text +: {color_unfocused: #(if title { Vec4f::all(0.5) } else { Vec4f::all(-1.0) })}}
+                                action := Button{text: "Action"}
+                            }
+                        }
+                        body +: {side := View{new_batch: true width: 50 height: 50}}
+                    }}
+                });
+                let root = WidgetRef::script_from_value(vm, value);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{errors:?}");
+                root
+            });
+            for window in cx.windows.id_iter().collect::<Vec<_>>() {
+                let geom = &mut cx.windows[window].window_geom;
+                geom.inner_size = dvec2(400., 200.);
+                geom.dpi_factor = 1.;
+            }
+            for _ in 0..3 {
+                cx.redraw_all();
+                let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+                root.handle_event(&mut cx, &draw, &mut Scope::empty());
+            }
+            let main = root.widget(&cx, ids!(main));
+            assert!(main.child(id!(caption_bar)).visible());
+            let window = main.borrow::<Window>().unwrap().window.window_id();
+            let side = root.widget(&cx, ids!(main.body.side)).area().draw_list_id();
+            for event in [Event::WindowLostFocus(window), Event::WindowGotFocus(window)] {
+                cx.new_draw_event = DrawEvent::default();
+                root.handle_event(&mut cx, &event, &mut Scope::empty());
+                let asked = std::mem::take(&mut cx.new_draw_event);
+                assert_eq!(asked.will_redraw(), ground || title, "{event:?} ground {ground} title {title}");
+                assert!(!asked.redraw_all && asked.draw_lists.iter().all(|list| Some(*list) != side), "the body drew");
+            }
+        }
+    }
+
+    /// An app's own caption widget: transparent when it says so, else one control.
+    #[derive(Script, ScriptHook, Widget)]
+    struct CaptionProbe {
+        #[deref]
+        view: View,
+        #[live]
+        control: bool,
+    }
+
+    impl Widget for CaptionProbe {
+        fn is_interactive(&self) -> bool { self.control }
+
+        fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+            self.view.handle_event(cx, event, scope);
+        }
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            self.view.draw_walk(cx, scope, walk)
+        }
+    }
+
+    /// The empty space and the text of an app's own caption widget drag the window, its
+    /// buttons (in a tip, in a clipped strip) are clicks, and a composite control is a
+    /// click all over, its padding included.
+    #[test]
+    fn an_apps_caption_widget_drags_the_window_between_its_controls() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let base = CaptionProbe::register_widget(vm);
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                let Probe = #(base)
+                let Key = Button{text: "" width: 30 height: 20 margin: 0}
+                Root{main := Window{
+                    window.caption_bar_height_override: 40.0
+                    caption_bar +: {caption_label +: {
+                        flow: Right align: Align{x: 0.0 y: 0.5} spacing: 0 padding: 0
+                        label +: {visible: false}
+                        caption_icon +: {visible: false width: 0 height: 0 margin: 0}
+                        bar := Probe{width: Fill height: 36 flow: Right align: Align{y: 0.5} spacing: 20
+                            Tip{text: "One" one := Key{}}
+                            heading := View{width: 100 height: Fill align: Align{y: 0.5} title := Label{text: "Inbox"}}
+                            Tip{text: "State" state := Label{text: "Online"}}
+                            strip := ScrollXView{width: 80 height: Fill flow: Right align: Align{y: 0.5} spacing: 20
+                                Tip{text: "Two" two := Key{}}
+                                three := Key{width: 200}
+                            }
+                            after := View{width: 40 height: Fill}
+                            menu := Probe{control: true width: 90 height: 24 flow: Right padding: 6
+                                inner := Key{height: 10}
+                            }
+                        }
+                    }}
+                }}
+            });
+            let root = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            root
+        });
+        for window in cx.windows.id_iter().collect::<Vec<_>>() {
+            let geom = &mut cx.windows[window].window_geom;
+            geom.inner_size = dvec2(800., 200.);
+            geom.dpi_factor = 1.;
+        }
+        for _ in 0..3 {
+            cx.redraw_all();
+            let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+            root.handle_event(&mut cx, &draw, &mut Scope::empty());
+        }
+        let window_id = root.widget(&cx, ids!(main)).borrow::<Window>().unwrap().window.window_id();
+        let rect = |cx: &Cx, path: &[LiveId]| {
+            let rect = root.widget(cx, path).area().rect(cx);
+            assert!(rect.size.x > 0. && rect.size.y > 0., "{path:?} was not drawn");
+            rect
+        };
+        let (bar, one, title, state) = (rect(&cx, ids!(bar)), rect(&cx, ids!(one)), rect(&cx, ids!(title)), rect(&cx, ids!(state)));
+        let (strip, two, three) = (rect(&cx, ids!(strip)), rect(&cx, ids!(two)), rect(&cx, ids!(three)));
+        let (after, menu, inner) = (rect(&cx, ids!(after)), rect(&cx, ids!(menu)), rect(&cx, ids!(inner)));
+        let mid = bar.center().y;
+        let right = |r: Rect| r.pos.x + r.size.x;
+        assert!(right(three) > right(strip), "the strip does not cut its last button");
+        for (what, at, drags) in [
+            ("a button in a tip", one.center(), false),
+            ("over that button", dvec2(one.center().x, one.pos.y - 4.), true),
+            ("between two children", dvec2(right(one) + 10., mid), true),
+            ("a title", title.center(), true),
+            ("beside the title", dvec2(right(title) + 10., mid), true),
+            ("a label in a tip", state.center(), true),
+            ("a button in the strip", two.center(), false),
+            ("between the strip's buttons", dvec2(right(two) + 10., mid), true),
+            ("the visible part of a cut button", dvec2(right(strip) - 5., mid), false),
+            ("the cut part of it", after.center(), true),
+            ("a control's own button", inner.center(), false),
+            ("a control's padding", dvec2(right(menu) - 3., menu.pos.y + 3.), false),
+            ("past the last child", dvec2(right(bar) - 10., mid), true),
+        ] {
+            let response = std::rc::Rc::new(std::cell::Cell::new(WindowDragQueryResponse::NoAnswer));
+            let query = Event::WindowDragQuery(WindowDragQueryEvent { window_id, abs: at, response: response.clone() });
+            root.handle_event(&mut cx, &query, &mut Scope::empty());
+            let caption = matches!(response.get(), WindowDragQueryResponse::Caption);
+            let client = matches!(response.get(), WindowDragQueryResponse::Client);
+            assert!(if drags { caption } else { client }, "{what} at {at:?}: should drag: {drags}");
+        }
+        // A press the scrolling strip holds is still the bar's.
+        let areas = root.widget(&cx, ids!(main)).borrow::<Window>().unwrap().caption_view_areas();
+        for path in [ids!(bar), ids!(strip)] {
+            let area = root.widget(&cx, path).area();
+            assert!(areas.contains(&area), "{path:?} is not the caption's own");
+        }
+    }
+
     /// An ellipsized `Overlay` caption title shows `caption_title_min_letters` letters or
     /// none: zero shows whatever fits, and a minimum past what fits shows no title.
     #[test]
@@ -4195,5 +4567,138 @@ mod chrome_tests {
                 assert_eq!(shown, " ", "fewer letters than the minimum fit");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dev_tools_tests {
+    use super::*;
+    use crate::live_annotate::parse_status_json;
+
+    /// Counts the key presses that reach the app.
+    #[derive(Script, ScriptHook, Widget)]
+    struct KeyProbe {
+        #[deref]
+        view: View,
+        #[rust]
+        keys: usize,
+    }
+
+    impl Widget for KeyProbe {
+        fn handle_event(&mut self, _cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+            self.keys += matches!(event, Event::KeyDown(_)) as usize;
+        }
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            self.view.draw_walk(cx, scope, walk)
+        }
+    }
+
+    /// A window with `dev_tools: mode` in an app that is or is not `developing`, after an event.
+    fn window(cx: &mut Cx, mode: WindowDevTools, developing: bool) -> WidgetRef {
+        let root = cx.with_vm(|vm| {
+            let probe = KeyProbe::register_widget(vm);
+            let mode = match mode {
+                WindowDevTools::Auto => crate::script_eval!(vm, {mod.widgets.WindowDevTools.Auto}),
+                WindowDevTools::On => crate::script_eval!(vm, {mod.widgets.WindowDevTools.On}),
+                WindowDevTools::Off => crate::script_eval!(vm, {mod.widgets.WindowDevTools.Off}),
+            };
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                let Probe = #(probe)
+                Root{main := Window{dev_tools: #(mode) body +: {probe := Probe{}}}}
+            });
+            let root = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            root
+        });
+        let main = root.widget(cx, ids!(main));
+        let mut window = main.borrow_mut::<Window>().unwrap();
+        assert_eq!(window.dev_tools, mode);
+        assert!(window.ai_status_watch.is_none() && window.annotate.is_none(), "a new window has started or built something");
+        window.developing = developing;
+        drop(window);
+        root.handle_event(cx, &Event::Signal, &mut Scope::empty());
+        root
+    }
+
+    fn f10(shift: bool, control: bool, alt: bool) -> Event {
+        let modifiers = KeyModifiers { shift, control, alt, ..Default::default() };
+        Event::KeyDown(KeyEvent { key_code: KeyCode::F10, is_repeat: false, modifiers, time: 0.0 })
+    }
+
+    fn assert_inert(cx: &mut Cx, root: &WidgetRef) {
+        let probe = root.widget(cx, ids!(main.body.probe));
+        let before = probe.borrow::<KeyProbe>().unwrap().keys;
+        let keys = [f10(true, false, false), f10(false, false, true), f10(false, true, false), f10(true, true, false), f10(false, false, false)];
+        for key in &keys {
+            root.handle_event(cx, key, &mut Scope::empty());
+        }
+        assert_eq!(probe.borrow::<KeyProbe>().unwrap().keys, before + keys.len(), "every key reaches the app");
+        let main = root.widget(cx, ids!(main));
+        let window = main.borrow::<Window>().unwrap();
+        assert!(!window.dev_tools_enabled());
+        assert!(window.ai_status_watch.is_none(), "no status watcher");
+        assert!(window.annotate.is_none(), "no overlay");
+        assert!(!window.screen_cap.is_busy(), "no recording or report");
+    }
+
+    #[test]
+    fn a_shipped_apps_window_has_no_dev_tools() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let root = window(&mut cx, WindowDevTools::Auto, false);
+        assert_inert(&mut cx, &root);
+    }
+
+    #[test]
+    fn dev_tools_build_the_overlay_on_first_use_and_stop_when_turned_off() {
+        for (mode, developing) in [(WindowDevTools::Auto, true), (WindowDevTools::On, false)] {
+            let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+            let root = window(&mut cx, mode, developing);
+            let main = root.widget(&cx, ids!(main));
+            let stop = {
+                let window = main.borrow::<Window>().unwrap();
+                assert!(window.annotate.is_none(), "built before its first use");
+                window.ai_status_watch.as_ref().expect("the status watcher runs").stop.clone()
+            };
+
+            root.handle_event(&mut cx, &f10(true, false, false), &mut Scope::empty());
+            assert!(main.borrow::<Window>().unwrap().annotate.as_ref().is_some_and(|annotate| annotate.is_active()));
+            let probe = root.widget(&cx, ids!(main.body.probe));
+            assert_eq!(probe.borrow::<KeyProbe>().unwrap().keys, 0, "Shift+F10 is the overlay's");
+
+            main.as_window().set_dev_tools_enabled(&mut cx, false);
+            assert!(*stop.0.lock().unwrap(), "the watcher is told to stop");
+            assert_inert(&mut cx, &root);
+
+            main.as_window().set_dev_tools_enabled(&mut cx, true);
+            assert!(main.borrow::<Window>().unwrap().ai_status_watch.is_some(), "and back on");
+        }
+    }
+
+    #[test]
+    fn off_holds_while_the_app_is_developed() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let root = window(&mut cx, WindowDevTools::Off, true);
+        assert_inert(&mut cx, &root);
+    }
+
+    #[test]
+    fn the_first_ai_status_to_show_builds_the_overlay() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let root = window(&mut cx, WindowDevTools::On, false);
+        let main = root.widget(&cx, ids!(main));
+        let mut window = main.borrow_mut::<Window>().unwrap();
+        let status = |at_ms: u64| TaskSnapshot {
+            app: parse_status_json(&format!(r#"{{"state":"working","message":"coding","at_ms":{at_ms}}}"#)),
+            ..Default::default()
+        };
+        assert!(status(1).app.is_some());
+        window.take_ai_status(&mut cx, status(1));
+        assert!(window.annotate.is_none(), "a stale status shows nothing");
+        window.take_ai_status(&mut cx, status(unix_now_ms()));
+        assert!(window.annotate.as_ref().is_some_and(|annotate| annotate.has_active_ai()));
     }
 }

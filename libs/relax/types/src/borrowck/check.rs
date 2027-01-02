@@ -127,8 +127,8 @@ fn polonius_record(tcx: &Tcx, prog: &Program, body: &Body, feeds: &crate::fxhash
         if !borrow.assigned_place.proj.is_empty() { return None; }
         let Some(Feed::Call(bi, 0)) = feeds.get(&borrow.assigned_place.local).copied() else { return None };
         let term = body.basic_blocks[bi].terminator.as_ref()?;
-        let TerminatorKind::Call { func: Operand::Constant(c), args, .. } = &term.kind else { return None };
-        let Const::Val(_, fty) = &c.const_ else { return None };
+        let CallTerm { func: Operand::Constant(c), args, .. } = term.kind.as_call(&body.arena)? else { return None };
+        let Const::Val(_, fty) = &body.arena[*c].const_ else { return None };
         let TyKind::FnDef(d, _, _) = tcx.tys.kind(*fty) else { return None };
         let mutable = match prog.name(*d) { "get_mut" => true, "get" => false, _ => return None };
         // an inherent method of std's HashMap / BTreeMap (the map is what the loan borrows; Relax's
@@ -137,11 +137,11 @@ fn polonius_record(tcx: &Tcx, prog: &Program, body: &Body, feeds: &crate::fxhash
         let TyKind::Adt(map, ..) = tcx.tys.kind(map_ty) else { return None };
         // reached from a variable through built-in derefs only (no overloaded deref to run twice)
         if !matches!(body.local_decls.kind(borrow.borrowed_place.local), LocalKind::UserVar | LocalKind::Arg) { return None; }
-        for (i, elem) in body.projs.elems(borrow.borrowed_place.proj).iter().enumerate() {
+        for (i, elem) in body.arena.projs.elems(borrow.borrowed_place.proj).iter().enumerate() {
             match elem {
                 PlaceElem::Field(..) => {}
                 PlaceElem::Deref => {
-                    let base = borrow.borrowed_place.prefix(&body.projs, i);
+                    let base = borrow.borrowed_place.prefix(&body.arena.projs, i);
                     if !matches!(tcx.tys.kind(place_ty(tcx, body, &base)), TyKind::Ref(..)) { return None; }
                 }
                 _ => return None,
@@ -155,8 +155,8 @@ fn polonius_record(tcx: &Tcx, prog: &Program, body: &Body, feeds: &crate::fxhash
         let ast = &prog.files[imp.file as usize].ast;
         if ast.as_impl(&ast.item(imp.item).kind)?.trait_.is_some() { return None; }
         // the key `&Q`: Q's Hash / Eq / Ord must be std's own
-        let key = args.get(1)?;
-        let key_ty = match key { Operand::Copy(p) | Operand::Move(p) => place_ty(tcx, body, p), Operand::Constant(c) => match &c.const_ { Const::Val(_, t) => *t, _ => return None }, _ => return None };
+        let key = body.arena[*args].get(1)?;
+        let key_ty = match key { Operand::Copy(p) | Operand::Move(p) => place_ty(tcx, body, p), Operand::Constant(c) => match &body.arena[*c].const_ { Const::Val(_, t) => *t, _ => return None }, _ => return None };
         let TyKind::Ref(_, q, _) = tcx.tys.kind(key_ty) else { return None };
         if !std_compared(tcx, *q, 0) { return None; }
         Some(Lookup { mutable, call: term.source_info.span })
@@ -165,7 +165,7 @@ fn polonius_record(tcx: &Tcx, prog: &Program, body: &Body, feeds: &crate::fxhash
 }
 
 fn place_ty(tcx: &Tcx, body: &Body, place: &Place) -> crate::types::TyId {
-    body.projs.elems(place.proj).iter().fold(PlaceTy::from_ty(body.local_decls.ty(place.local)),
+    body.arena.projs.elems(place.proj).iter().fold(PlaceTy::from_ty(body.local_decls.ty(place.local)),
         |ty, elem| ty.projection_ty(tcx, elem).expect("invalid MIR place")).ty
 }
 
@@ -298,30 +298,30 @@ fn check_supported(tcx: &Tcx, body: &Body, nested: Option<&NestedUsedMut>, unsup
             }
             self.super_place(projs, place, context, at);
         }
-        fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
+        fn visit_rvalue(&mut self, arena: &MirArena, rv: &Rvalue, at: Location) {
             match rv {
-                Rvalue::Aggregate(kind, _) if matches!(&**kind, AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) if self.nested.is_some_and(|n| n.get(*id).is_none())) =>
+                Rvalue::Aggregate(kind, _) if matches!(&arena[*kind], AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) if self.nested.is_some_and(|n| n.get(*id).is_none())) =>
                     self.stop("closure aggregate without its nested body's used-mut upvars"),
                 Rvalue::CopyForDeref(_) => self.stop("runtime rvalue in borrowck MIR"),
                 _ => {}
             }
-            self.super_rvalue(projs, rv, at);
+            self.super_rvalue(arena, rv, at);
         }
-        fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
+        fn visit_statement(&mut self, arena: &MirArena, stmt: &Statement, at: Location) {
             if matches!(stmt.kind, StatementKind::Nop | StatementKind::SetDiscriminant { .. }
-                | StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping { .. })) {
+                | StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(_))) {
                 self.stop("statement is not allowed in nightly borrowck MIR phase");
             }
-            self.super_statement(projs, stmt, at);
+            self.super_statement(arena, stmt, at);
         }
-        fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
+        fn visit_terminator(&mut self, arena: &MirArena, term: &Terminator, at: Location) {
             if matches!(term.kind, TerminatorKind::InlineAsm(_)) { self.stop("MIR has no inline-asm operands"); }
-            if matches!(term.kind, TerminatorKind::Yield { .. }) && self.body.coroutine.is_none() { self.stop("Yield outside a coroutine body"); }
-            self.super_terminator(projs, term, at);
+            if matches!(term.kind, TerminatorKind::Yield(_)) && self.body.coroutine.is_none() { self.stop("Yield outside a coroutine body"); }
+            self.super_terminator(arena, term, at);
         }
     }
     let mut check = Check { tcx, body, nested, stops: unsupported };
-    for (b, block) in body.basic_blocks.iter().enumerate() { check.visit_basic_block_data(&body.projs, BasicBlock(b as u32), block); }
+    for (b, block) in body.basic_blocks.iter().enumerate() { check.visit_basic_block_data(&body.arena, BasicBlock(b as u32), block); }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,7 +380,7 @@ impl MirBorrowckCtxt<'_> {
         block.statements.get(at.statement_index).map_or_else(|| block.terminator.as_ref().unwrap().source_info.span, |s| s.source_info.span)
     }
     fn ty(&self, place: &Place) -> crate::types::TyId {
-        self.ty_slice(place.local, self.body.projs.elems(place.proj))
+        self.ty_slice(place.local, self.body.arena.projs.elems(place.proj))
     }
     fn ty_slice(&self, local: Local, projection: &[PlaceElem]) -> crate::types::TyId {
         projection.iter().fold(PlaceTy::from_ty(self.body.local_decls.ty(local)),
@@ -388,13 +388,14 @@ impl MirBorrowckCtxt<'_> {
     }
     fn visit_statement(&mut self, stmt: &Statement, at: Location, state: BorrowckDomain<'_>) {
         let span = stmt.source_info.span;
+        let arena = &self.body.arena;
         self.check_activations(at, span, state);
         match &stmt.kind {
             StatementKind::Assign(place, value) => {
-                self.consume_rvalue(value, at, span, state);
+                self.consume_rvalue(&arena[*value], at, span, state);
                 self.mutate_place(place, Shallow(None), at, span, state);
             }
-            StatementKind::FakeRead(_, place) => self.check_if_path_or_subpath_is_moved(place, InitAction::Use, at, span, state),
+            StatementKind::FakeRead(id) => self.check_if_path_or_subpath_is_moved(&arena[*id].place, InitAction::Use, at, span, state),
             StatementKind::StorageDead(local) => self.access_place(&Place::local(*local), Shallow(None),
                 Write(WriteKind::StorageDeadOrDrop), true, at, span, state),
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => self.consume_operand(op, at, span, state),
@@ -429,28 +430,33 @@ impl MirBorrowckCtxt<'_> {
     }
     fn visit_terminator(&mut self, term: &Terminator, at: Location, state: BorrowckDomain<'_>) {
         let span = term.source_info.span;
+        let arena = &self.body.arena;
         self.check_activations(at, span, state);
         match &term.kind {
             TerminatorKind::SwitchInt { discr, .. } => self.consume_operand(discr, at, span, state),
-            TerminatorKind::Drop { place, replace, .. } => self.access_place(place, AccessDepth::Drop,
-                Write(if *replace { WriteKind::Replace } else { WriteKind::StorageDeadOrDrop }), true, at, span, state),
-            TerminatorKind::Call { func, args, destination, arg_spans, .. } => {
+            TerminatorKind::Drop(id) => self.access_place(&arena[*id].place, AccessDepth::Drop,
+                Write(if arena[*id].replace { WriteKind::Replace } else { WriteKind::StorageDeadOrDrop }), true, at, span, state),
+            TerminatorKind::Call(id) => {
+                let CallTerm { func, args, destination, arg_spans, .. } = &arena[*id];
                 self.consume_operand(func, at, span, state);
-                for (i, arg) in args.iter().enumerate() { self.consume_operand(arg, at, arg_spans.get(i).copied().unwrap_or(span), state); }
+                for (i, arg) in arena[*args].iter().enumerate() { self.consume_operand(arg, at, arena[*arg_spans].get(i).copied().unwrap_or(span), state); }
                 self.mutate_place(destination, Deep, at, span, state);
             }
-            TerminatorKind::TailCall { func, args, arg_spans, .. } => {
+            TerminatorKind::TailCall(id) => {
+                let TailCallTerm { func, args, arg_spans, .. } = &arena[*id];
                 self.consume_operand(func, at, span, state);
-                for (i, arg) in args.iter().enumerate() { self.consume_operand(arg, at, arg_spans.get(i).copied().unwrap_or(span), state); }
+                for (i, arg) in arena[*args].iter().enumerate() { self.consume_operand(arg, at, arena[*arg_spans].get(i).copied().unwrap_or(span), state); }
             }
-            TerminatorKind::Assert { cond, msg, .. } => {
+            TerminatorKind::Assert(id) => {
+                let AssertTerm { cond, msg, .. } = &arena[*id];
                 self.consume_operand(cond, at, span, state);
                 if let AssertKind::BoundsCheck { len, index } = msg {
                     self.consume_operand(len, at, span, state);
                     self.consume_operand(index, at, span, state);
                 }
             }
-            TerminatorKind::Yield { value, resume_arg, .. } => {
+            TerminatorKind::Yield(id) => {
+                let YieldTerm { value, resume_arg, .. } = &arena[*id];
                 self.consume_operand(value, at, span, state);
                 self.mutate_place(resume_arg, Deep, at, span, state);
             }
@@ -460,13 +466,13 @@ impl MirBorrowckCtxt<'_> {
     }
     fn visit_after_primary_terminator_effect(&mut self, term: &Terminator, at: Location, state: BorrowckDomain<'_>) {
         if self.no_loans { return; }
-        if matches!(term.kind, TerminatorKind::Return | TerminatorKind::UnwindResume | TerminatorKind::TailCall { .. } | TerminatorKind::CoroutineDrop)
+        if matches!(term.kind, TerminatorKind::Return | TerminatorKind::UnwindResume | TerminatorKind::TailCall(_) | TerminatorKind::CoroutineDrop)
             && matches!(self.borrows.locals_state_at_exit(), LocalsStateAtExit::AllAreInvalidated) {
             for i in state.borrows.iter() { self.check_for_invalidation_at_exit(&self.borrows[i], at, term.source_info.span); }
         }
         // lib.rs visit_terminator_after_primary_effect: a movable coroutine may be moved at a yield,
         // so no borrow of its local data may be live across it.
-        if matches!(term.kind, TerminatorKind::Yield { .. }) && self.movable_coroutine() {
+        if matches!(term.kind, TerminatorKind::Yield(_)) && self.movable_coroutine() {
             for i in state.borrows.iter() { self.check_for_local_borrow(&self.borrows[i], at, term.source_info.span); }
         }
     }
@@ -503,8 +509,10 @@ impl MirBorrowckCtxt<'_> {
                 self.check_if_path_or_subpath_is_moved(place, InitAction::Use, at, span, state);
             }
             Rvalue::Aggregate(kind, ops) => {
+                let arena = &self.body.arena;
+                let ops = &arena[*ops];
                 // Report back which mutable upvars were moved into the closure and mutated by it.
-                if let AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) = &**kind {
+                if let AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) = &arena[*kind] {
                     for &field in self.nested.get(*id).unwrap_or(&[]) { self.propagate_closure_used_mut_upvar(&ops[field.0 as usize]); }
                 }
                 for op in ops { self.consume_operand(op, at, span, state); }
@@ -618,7 +626,7 @@ impl MirBorrowckCtxt<'_> {
     }
     fn immutable_section(&self, place: &Place) -> bool {
         let cause = self.body.basic_blocks.iter().flat_map(|b| &b.statements).filter_map(|s| match &s.kind {
-            StatementKind::FakeRead(cause, p) if p == place => Some(*cause), _ => None,
+            StatementKind::FakeRead(id) if self.body.arena[*id].place == *place => Some(self.body.arena[*id].cause), _ => None,
         }).last();
         matches!(cause, Some(FakeReadCause::ForMatchGuard | FakeReadCause::ForIndex))
     }
@@ -637,9 +645,9 @@ impl MirBorrowckCtxt<'_> {
         }
     }
     fn has_destructor_prefix(&self, place: &Place) -> bool {
-        for (i, elem) in self.body.projs.elems(place.proj).iter().enumerate() {
+        for (i, elem) in self.body.arena.projs.elems(place.proj).iter().enumerate() {
             if matches!(elem, PlaceElem::Field(..) | PlaceElem::OpaqueCast(_) | PlaceElem::Downcast(..)) {
-                let base = place.prefix(&self.body.projs, i);
+                let base = place.prefix(&self.body.arena.projs, i);
                 if matches!(self.tcx.tys.kind(self.ty(&base)), TyKind::Adt(def, ..) if self.tcx.adt_destructor(*def).is_some()) { return true; }
             }
         }
@@ -661,7 +669,7 @@ impl MirBorrowckCtxt<'_> {
         let local = borrow.borrowed_place.local;
         let decls = &self.body.local_decls;
         let kind = if decls.is_ref_to_thread_local(local) { ThreadLocalEscapes }
-            else if !self.body.projs.starts_with(dropped.proj, borrow.borrowed_place.proj) && self.has_destructor_prefix(&borrow.borrowed_place) { BorrowAcrossDestructor }
+            else if !self.body.arena.projs.starts_with(dropped.proj, borrow.borrowed_place.proj) && self.has_destructor_prefix(&borrow.borrowed_place) { BorrowAcrossDestructor }
             else if decls.kind(local) == LocalKind::Temp { TemporaryDropped } else { DoesNotLiveLongEnough };
         let span = if kind == TemporaryDropped { self.body.local_decls.source_info(local).span } else { self.span_at(borrow.reserve_location) };
         self.error_with(kind, span, Detail::Lifetime { borrow: BorrowInfo::from(borrow), dropped_place: dropped.clone(), location: at });
@@ -672,7 +680,7 @@ impl MirBorrowckCtxt<'_> {
     }
     /// lib.rs `check_for_local_borrow` (E0626): `borrow` of local data live at a yield.
     fn check_for_local_borrow(&mut self, borrow: &BorrowData, yield_location: Location, _yield_span: Span) {
-        if !super::path_utils::borrow_of_local_data(&self.body.projs, &borrow.borrowed_place) { return; }
+        if !super::path_utils::borrow_of_local_data(&self.body.arena.projs, &borrow.borrowed_place) { return; }
         let span = self.span_at(borrow.reserve_location);
         let key = (Place::local(borrow.borrowed_place.local), span);
         if self.access_errors.contains(&key) { return; }
@@ -685,7 +693,7 @@ impl MirBorrowckCtxt<'_> {
         // A thread-local is checked as `*root`, which the body need not have interned; its error
         // (E0712) names the local only.
         let (elems, depth): (&[PlaceElem], _) = if thread_local { (&[PlaceElem::Deref], Deep) } else { (&[], Shallow(None)) };
-        let borrowed = (borrow.borrowed_place.local, self.body.projs.elems(borrow.borrowed_place.proj));
+        let borrowed = (borrow.borrowed_place.local, self.body.arena.projs.elems(borrow.borrowed_place.proj));
         if borrow_conflicts_with_elems(self.tcx, self.body, borrowed, borrow.kind, (root.local, elems), depth, PlaceConflictBias::Overlap) { self.lifetime_error(borrow, &root, at, span); }
     }
     /// rustc lib.rs:2528: the first init of `local` (in gather order) that may have executed on some
@@ -723,8 +731,8 @@ impl MirBorrowckCtxt<'_> {
             let [init_index] = self.moves.init_path_map[path][..] else { panic!("temporary should be initialized exactly once") };
             let crate::mir::move_paths::InitLocation::Statement(loc) = self.moves.inits[init_index].location else { panic!("temporary initialized in arguments") };
             let stmt = &self.body.basic_blocks[loc.block.0 as usize].statements[loc.statement_index];
-            match &stmt.kind {
-                StatementKind::Assign(_, Rvalue::Ref(_, _, source) | Rvalue::Use(Operand::Copy(source) | Operand::Move(source))) => {
+            match stmt.kind.as_assign(&self.body.arena) {
+                Some((_, Rvalue::Ref(_, _, source) | Rvalue::Use(Operand::Copy(source) | Operand::Move(source)))) => {
                     let source = source.clone();
                     self.propagate_used_mut_place(&source);
                 }
@@ -739,7 +747,7 @@ impl MirBorrowckCtxt<'_> {
         // closure modifying a path starting from a place captured by its parent.
         if let Some(field) = self.upvar_field(place) { self.note_used_mut_upvar(field); return; }
         let mut base = *place;
-        while let Some((parent, elem)) = self.body.projs.split_last(base.proj) {
+        while let Some((parent, elem)) = self.body.arena.projs.split_last(base.proj) {
             base = Place { local: place.local, proj: parent };
             if elem == PlaceElem::Deref && matches!(self.tcx.tys.kind(self.ty(&base)), TyKind::Ref(true, ..)) { return; }
             if let Some(field) = self.upvar_field(&base) { self.note_used_mut_upvar(field); return; }
@@ -815,8 +823,8 @@ impl MirBorrowckCtxt<'_> {
     }
     /// lib.rs:2567: Ok(root place, its mutation mode) or Err(the place that is not mutable).
     fn is_mutable(&self, place: &Place, allow: bool) -> Result<(Place, bool), Place> {
-        let owned = |prefix: &[PlaceElem]| place.prefix(&self.body.projs, prefix.len());
-        self.is_mutable_slice(place.local, self.body.projs.elems(place.proj), allow)
+        let owned = |prefix: &[PlaceElem]| place.prefix(&self.body.arena.projs, prefix.len());
+        self.is_mutable_slice(place.local, self.body.arena.projs.elems(place.proj), allow)
             .map(|(prefix, mode)| (owned(prefix), mode)).map_err(owned)
     }
     fn is_mutable_slice<'p>(&self, local: Local, projection: &'p [PlaceElem], allow: bool)
@@ -853,10 +861,10 @@ impl MirBorrowckCtxt<'_> {
         if let Some(kind) = illegal_move(self.tcx, self.body, place) { self.move_errors.push(MoveError { place: place.clone(), location: at, kind }); }
     }
     fn exact_path(&self, place: &Place) -> Option<usize> {
-        match self.moves.rev_lookup.find(&self.body.projs, place) { LookupResult::Exact(i) => Some(i), LookupResult::Parent(_) => None }
+        match self.moves.rev_lookup.find(&self.body.arena.projs, place) { LookupResult::Exact(i) => Some(i), LookupResult::Parent(_) => None }
     }
     fn check_if_full_path_is_moved(&mut self, place: &Place, action: InitAction, at: Location, span: Span, state: BorrowckDomain<'_>) {
-        let path = match self.moves.rev_lookup.find(&self.body.projs, place) {
+        let path = match self.moves.rev_lookup.find(&self.body.arena.projs, place) {
             LookupResult::Exact(i) | LookupResult::Parent(Some(i)) => i,
             LookupResult::Parent(None) => panic!("missing move path for MIR local"),
         };
@@ -870,13 +878,14 @@ impl MirBorrowckCtxt<'_> {
     }
     fn check_if_path_or_subpath_is_moved(&mut self, place: &Place, action: InitAction, at: Location, span: Span, state: BorrowckDomain<'_>) {
         self.check_if_full_path_is_moved(place, action, at, span, state);
-        if let Some((PlaceElem::Subslice { from, to, from_end: false }, base)) = last_projection(&self.body.projs, place) {
+        if let Some((PlaceElem::Subslice { from, to, from_end: false }, base)) = last_projection(&self.body.arena.projs, place) {
+            let from = from.get(to);
             if matches!(self.tcx.tys.kind(self.ty(&base)), TyKind::Array(..)) {
                 if let Some(path) = self.exact_path(&base) {
                     let mut child = self.moves.move_paths[path].first_child();
                     while let Some(i) = child {
-                        if let Some(PlaceElem::ConstantIndex { offset, from_end: false, .. }) = self.body.projs.last(self.moves.move_paths[i].place.proj) {
-                            if (from..to).contains(&offset) {
+                        if let Some(PlaceElem::ConstantIndex { offset, min_length, from_end: false }) = self.body.arena.projs.last(self.moves.move_paths[i].place.proj) {
+                            if (from..to).contains(&offset.get(min_length)) {
                                 if let Some(i) = self.uninit_descendant(i, state) { self.report_use_of_moved_or_uninitialized(&base, &base, i, action, at, span); return; }
                             }
                         }
@@ -896,16 +905,16 @@ impl MirBorrowckCtxt<'_> {
     /// mention through an uninitialized reference compiles and dereferences whatever its bytes hold (rustc
     /// issue 164705). A mention without a `Deref` reads nothing and stays unchecked.
     fn check_place_mention(&mut self, place: &Place, at: Location, span: Span, state: BorrowckDomain<'_>) {
-        if let Some(i) = self.body.projs.elems(place.proj).iter().rposition(|e| matches!(e, PlaceElem::Deref)) {
-            let pointer = place.prefix(&self.body.projs, i);
+        if let Some(i) = self.body.arena.projs.elems(place.proj).iter().rposition(|e| matches!(e, PlaceElem::Deref)) {
+            let pointer = place.prefix(&self.body.arena.projs, i);
             self.check_if_full_path_is_moved(&pointer, InitAction::Use, at, span, state);
         }
     }
     fn check_if_assigned_path_is_moved(&mut self, place: &Place, at: Location, span: Span, state: BorrowckDomain<'_>) {
         let body = self.body;
-        let elems = body.projs.elems(place.proj);
+        let elems = body.arena.projs.elems(place.proj);
         for i in (0..elems.len()).rev() {
-            let base = place.prefix(&body.projs, i);
+            let base = place.prefix(&body.arena.projs, i);
             match elems[i] {
                 PlaceElem::Deref => { self.check_if_full_path_is_moved(&base, InitAction::Use, at, span, state); break; }
                 PlaceElem::Subslice { .. } => panic!("assignment to MIR subslice"),
@@ -916,7 +925,7 @@ impl MirBorrowckCtxt<'_> {
                     }
                     if matches!(ty, TyKind::Adt(..) | TyKind::Tuple(_)) {
                         let mut shortest = None;
-                        for prefix in prefixes(&body.projs, base, PrefixSet::Shallow) {
+                        for prefix in prefixes(&body.arena.projs, base, PrefixSet::Shallow) {
                             if let Some(path) = self.exact_path(&prefix) { if state.uninits.contains(path) { shortest = Some(path); } }
                         }
                         if let Some(path) = shortest {
@@ -949,7 +958,7 @@ impl MirBorrowckCtxt<'_> {
         }
         let error = BorrowckError::with(Moved, span, detail);
         if let Some(entry) = self.buffered_move_errors.iter_mut().find(|(key, ..)| *key == move_out_indices) {
-            if is_prefix_of(&self.body.projs, used_place, &entry.1) { return; }
+            if is_prefix_of(&self.body.arena.projs, used_place, &entry.1) { return; }
             entry.1 = used_place.clone();
             entry.2 = error;
             return;
@@ -1046,7 +1055,7 @@ fn report_move_errors(body: &Body, moves: Option<&MoveData>, errors: Vec<MoveErr
         let original = (original_path.clone(), location);
         let block = &body.basic_blocks[location.block.0 as usize];
         let stmt = block.statements.get(location.statement_index);
-        if let Some(Statement { kind: StatementKind::Assign(place, Rvalue::Use(Operand::Move(move_from))), source_info }) = stmt {
+        if let Some((source_info, (place, Rvalue::Use(Operand::Move(move_from))))) = stmt.and_then(|s| Some((s.source_info, s.kind.as_assign(&body.arena)?))) {
             if place.proj.is_empty() {
                 let match_place = match body.local_decls.local_info(place.local) {
                     LocalInfo::User(BindingForm::Var(var)) => var.opt_match_place.as_ref(),
@@ -1054,7 +1063,7 @@ fn report_move_errors(body: &Body, moves: Option<&MoveData>, errors: Vec<MoveErr
                 };
                 if let Some((opt_match_place, match_span)) = match_place {
                     let moves = moves.expect("promoted MIR has no user bindings");
-                    append_binding_error(&mut grouped, &body.projs, moves, kind, move_from, opt_match_place.as_ref(), *match_span, source_info.span, original);
+                    append_binding_error(&mut grouped, &body.arena.projs, moves, kind, move_from, opt_match_place.as_ref(), *match_span, source_info.span, original);
                     continue;
                 }
             }
@@ -1097,7 +1106,7 @@ fn append_binding_error(grouped: &mut Vec<GroupedMoveError>, projs: &ProjTable, 
 fn illegal_move(tcx: &Tcx, body: &Body, place: &Place) -> Option<ErrorKind> {
     if place.proj.is_empty() { return None; }
     let mut cur_ty = PlaceTy::from_ty(body.local_decls.ty(place.local));
-    for elem in body.projs.elems(place.proj) {
+    for elem in body.arena.projs.elems(place.proj) {
         let ty = tcx.tys.kind(cur_ty.ty);
         let kind = match (elem, ty) {
             (PlaceElem::Deref, TyKind::Ref(..) | TyKind::Ptr(..)) => Some(MoveBorrowedContent),
@@ -1157,7 +1166,7 @@ impl<'a> CheckCfg<'a> {
 fn check_promoted_moves(tcx: &Tcx, body: &Body, result: &mut MirBorrowckResult) {
     struct Moves<'a> { tcx: &'a Tcx, body: &'a Body, errors: Vec<MoveError> }
     impl Visitor for Moves<'_> {
-        fn visit_operand(&mut self, _projs: &ProjTable, op: &Operand, at: Location) {
+        fn visit_operand(&mut self, _arena: &MirArena, op: &Operand, at: Location) {
             if let Operand::Move(place) = op {
                 if let Some(kind) = illegal_move(self.tcx, self.body, place) {
                     self.errors.push(MoveError { place: place.clone(), location: at, kind });
@@ -1170,7 +1179,7 @@ fn check_promoted_moves(tcx: &Tcx, body: &Body, result: &mut MirBorrowckResult) 
         check_supported(tcx, promoted, None, &mut result.unsupported);
         if !result.unsupported.is_empty() { continue; }
         let mut visitor = Moves { tcx, body: promoted, errors: vec![] };
-        for (b, block) in promoted.basic_blocks.iter().enumerate() { visitor.visit_basic_block_data(&promoted.projs, BasicBlock(b as u32), block); }
+        for (b, block) in promoted.basic_blocks.iter().enumerate() { visitor.visit_basic_block_data(&promoted.arena, BasicBlock(b as u32), block); }
         let first = result.errors.len();
         report_move_errors(promoted, None, visitor.errors, &mut result.errors);
         // The places of these errors are in the promoted body's local numbering; the diagnostics of the
@@ -1421,14 +1430,14 @@ pub(crate) mod chk1_tests {
         let tcx = Tcx::new();
         let prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
         let (i32_, rty) = (tcx.tys.i32_, |r| tcx.tys.intern(TyKind::Ref(true, tcx.tys.i32_, tcx.tys.intern_region(RegionKind::ReVar(r)))));
-        let mut projs = ProjTable::new();
-        let deref_id = projs.intern_slice(&[PlaceElem::Deref]);
+        let mut arena = MirArena::default();
+        let deref_id = arena.projs.intern_slice(&[PlaceElem::Deref]);
         let deref = |l| Place { local: Local(l), proj: deref_id };
-        let zero = Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, i32_) }));
+        let zero = arena.constant(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, i32_) });
         let statements = [
-            StatementKind::Assign(Place::local(Local(2)), Rvalue::Ref(Region(2), BorrowKind::Mut { kind: MutBorrowKind::Default }, deref(1))),
-            StatementKind::Assign(deref(2), Rvalue::Use(zero)),
-            StatementKind::Assign(Place::local(Local(3)), Rvalue::Use(Operand::Copy(deref(1)))),
+            arena.assign(Place::local(Local(2)), Rvalue::Ref(Region(2), BorrowKind::Mut { kind: MutBorrowKind::Default }, deref(1))),
+            arena.assign(deref(2), Rvalue::Use(zero)),
+            arena.assign(Place::local(Local(3)), Rvalue::Use(Operand::Copy(deref(1)))),
         ];
         let mut body = Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: DefId(0), kind: BodyKind::Fn },
             basic_blocks: vec![BasicBlockData { statements: statements.into_iter().map(|kind| Statement { kind, source_info: SourceInfo::default() }).collect(),
@@ -1437,7 +1446,7 @@ pub(crate) mod chk1_tests {
                 source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring,
                 kind: match i { 0 => LocalKind::Return, 1 => LocalKind::Arg, _ => LocalKind::UserVar } }).collect(),
             source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(),
-            allocs: AllocMap::default(), var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, projs };
+            allocs: AllocMap::default(), var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, arena };
         let moves = MoveData::gather_moves(&mut body, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
         let universals = UniversalRegions::new(0, None, vec![(0, Class::Global), (1, Class::External)]);
         let locations = crate::borrowck::mir_nll::LocationMap::new(&body);

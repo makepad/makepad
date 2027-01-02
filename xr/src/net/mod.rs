@@ -1132,7 +1132,7 @@ mod tests {
         let _guard = NET_LOOPBACK_TEST_LOCK.lock().unwrap();
         let (mut left, right) = loopback_pair(301, 302);
 
-        let sent = left.send_activity(XrActivityId(live_id!(tree_scene)), 3.5);
+        let sent = left.send_activity(XrActivityId(id!(tree_scene)), 3.5);
 
         let event = wait_for_event(&right, |event| {
             matches!(event, XrNetIncoming::Activity { .. })
@@ -1151,14 +1151,14 @@ mod tests {
         let _guard = NET_LOOPBACK_TEST_LOCK.lock().unwrap();
         let (mut left, right) = loopback_pair(311, 312);
 
-        let _ = left.send_activity(XrActivityId(live_id!(ico_shoot_scene)), 4.0);
+        let _ = left.send_activity(XrActivityId(id!(ico_shoot_scene)), 4.0);
         let _ = wait_for_event(&right, |event| {
             matches!(event, XrNetIncoming::Activity { .. })
         })
         .expect("sync channel should deliver an activity before body spawns");
 
         let sent = XrNetBodySpawn {
-            activity_id: XrActivityId(live_id!(ico_shoot_scene)),
+            activity_id: XrActivityId(id!(ico_shoot_scene)),
             object_id: XrSpawnableObjectId(0xfeed_cafe_dead_beef),
             pose: Pose::new(Quat::default(), vec3f(0.2, 1.1, -0.7)),
             linvel: vec3f(1.0, 2.0, 3.0),
@@ -1200,7 +1200,7 @@ mod tests {
         let _guard = NET_LOOPBACK_TEST_LOCK.lock().unwrap();
         let (mut left, right) = loopback_pair(321, 322);
 
-        let _ = left.send_activity(XrActivityId(live_id!(ico_shoot_scene)), 5.0);
+        let _ = left.send_activity(XrActivityId(id!(ico_shoot_scene)), 5.0);
         let _ = wait_for_event(&right, |event| {
             matches!(event, XrNetIncoming::Activity { .. })
         })
@@ -1213,7 +1213,7 @@ mod tests {
             authority: XrNetPeerId(77),
             fidelity: XrSharedObjectFidelity::ImpactCritical,
             shape: XrSharedObjectShape::ActivitySpawnable {
-                activity_id: XrActivityId(live_id!(ico_shoot_scene)),
+                activity_id: XrActivityId(id!(ico_shoot_scene)),
                 spawnable_id: XrSpawnableObjectId(0x44),
             },
             pose: Pose::new(Quat::default(), vec3f(0.0, 1.2, -0.4)),
@@ -1350,7 +1350,7 @@ mod tests {
         let _guard = NET_LOOPBACK_TEST_LOCK.lock().unwrap();
         let mut left = XrNetNode::with_config(localhost_config(325)).expect("left test client should bind");
 
-        let _ = left.send_activity(XrActivityId(live_id!(ico_shoot_scene)), 8.0);
+        let _ = left.send_activity(XrActivityId(id!(ico_shoot_scene)), 8.0);
         let sent = XrNetSharedObjectControl::XrSpawnObject {
             object_id: xr_make_shared_object_id(XrNetPeerId(77), XrSharedObjectCounter(13))
                 .expect("counter should fit"),
@@ -1358,7 +1358,7 @@ mod tests {
             authority: XrNetPeerId(77),
             fidelity: XrSharedObjectFidelity::ImpactCritical,
             shape: XrSharedObjectShape::ActivitySpawnable {
-                activity_id: XrActivityId(live_id!(ico_shoot_scene)),
+                activity_id: XrActivityId(id!(ico_shoot_scene)),
                 spawnable_id: XrSpawnableObjectId(0x44),
             },
             pose: Pose::new(Quat::default(), vec3f(0.0, 1.2, -0.4)),
@@ -1397,7 +1397,7 @@ mod tests {
         assert_eq!(
             received_activity,
             Some(XrNetActivityState {
-                activity_id: XrActivityId(live_id!(ico_shoot_scene)),
+                activity_id: XrActivityId(id!(ico_shoot_scene)),
                 changed_at: 8.0,
                 changed_tick: 0,
                 changed_by: XrNetPeerId(325),
@@ -1414,7 +1414,7 @@ mod tests {
     #[test]
     fn activity_order_prefers_tick_then_time_then_peer() {
         let base = XrNetActivityState {
-            activity_id: XrActivityId(live_id!(ico_box_scene)),
+            activity_id: XrActivityId(id!(ico_box_scene)),
             changed_at: 10.0,
             changed_tick: 4,
             changed_by: XrNetPeerId(7),

@@ -1,7 +1,7 @@
 //! Correctness dependencies of one compiled body. Unlike the pass eligibility
 //! mask, these bits accumulate even when a rewrite removes the original op.
 
-use super::{Callee, Cls, Cmp, Conv, FOp, Inst, Mem, Term, VX};
+use super::{OpPool, Callee, Cls, Cmp, Conv, FOp, Inst, Mem, Term, VX};
 use relax_session::options::CpuFeatures;
 
 pub type IrFeatureMask = u64;
@@ -122,11 +122,11 @@ impl Cls {
 
 impl Inst {
     #[inline]
-    pub fn ir_features(&self) -> IrFeatureMask {
+    pub fn ir_features(&self, ops: &OpPool) -> IrFeatureMask {
         use IrFeature::*;
         match self {
             Self::IBin(op, _, ..) | Self::IBinI(op, _, ..) if op.crc32().is_some() => Crc32Clmul.bit(),
-            Self::SelCmp(_, Cmp::F(..), ..) => FloatScalar.bit(),
+            Self::SelCmp(_, c, ..) if matches!(ops.cmp(*c), Cmp::F(..)) => FloatScalar.bit(),
             Self::IBin(..) | Self::IBinI(..) | Self::INeg(..) | Self::INot(..)
             | Self::IBit(..) | Self::ICmp(..) | Self::ICmpI(..) | Self::SelCmp(..)
             | Self::Conv(Conv::IntToInt(_), ..) => IntArith.bit(),
@@ -143,8 +143,11 @@ impl Inst {
             Self::AtomicLoad(..) | Self::AtomicStore(..) | Self::AtomicRmw(..) | Self::AtomicCas(..)
             | Self::Fence(..) => Atomics.bit(),
             Self::TlsAddr(..) | Self::TlsStatic(..) => TlsAccess.bit(),
-            Self::Call(Callee::Asm(_), ..) => InlineAsm.bit(),
-            Self::Call(Callee::Part(_), ..) => ColdSplit.bit(),
+            Self::CallExt(id) => match ops.ext_call(*id).callee {
+                Callee::Asm(_) => InlineAsm.bit(),
+                Callee::Part(_) => ColdSplit.bit(),
+                _ => 0,
+            },
             // The register class supplies the width of vector instructions.
             _ => 0,
         }
@@ -153,11 +156,11 @@ impl Inst {
 
 impl Term {
     #[inline]
-    pub fn ir_features(&self) -> IrFeatureMask {
+    pub fn ir_features(&self, ops: &OpPool) -> IrFeatureMask {
         match self {
             Self::Invoke(..) | Self::Resume => IrFeature::UnwindEh.bit(),
             Self::Switch(..) => IrFeature::SwitchJumpTbl.bit(),
-            Self::BranchCmp(Cmp::F(..), ..) => IrFeature::FloatScalar.bit(),
+            Self::BranchCmp(c, ..) if matches!(ops.cmp(*c), Cmp::F(..)) => IrFeature::FloatScalar.bit(),
             Self::BranchCmp(..) => IrFeature::IntArith.bit(),
             _ => 0,
         }

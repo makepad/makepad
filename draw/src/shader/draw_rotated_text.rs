@@ -230,20 +230,20 @@ impl DrawRotatedText {
     /// given cos/sin and compress y by `tilt_ratio` — identity when the
     /// placement is fresh.
     pub fn set_camera_delta(&mut self, cx: &mut Cx, m: [f32; 4], pivot: Vec2f) {
-        self.draw_vars.set_uniform(cx, live_id!(cam_a), &[m[0]]);
-        self.draw_vars.set_uniform(cx, live_id!(cam_b), &[m[1]]);
-        self.draw_vars.set_uniform(cx, live_id!(cam_c), &[m[2]]);
-        self.draw_vars.set_uniform(cx, live_id!(cam_d), &[m[3]]);
+        self.draw_vars.set_uniform(cx, id!(cam_a), &[m[0]]);
+        self.draw_vars.set_uniform(cx, id!(cam_b), &[m[1]]);
+        self.draw_vars.set_uniform(cx, id!(cam_c), &[m[2]]);
+        self.draw_vars.set_uniform(cx, id!(cam_d), &[m[3]]);
         self.draw_vars
-            .set_uniform(cx, live_id!(cam_pivot), &[pivot.x, pivot.y]);
+            .set_uniform(cx, id!(cam_pivot), &[pivot.x, pivot.y]);
     }
 
     /// Pan/zoom delta uniforms applied before the camera matrix: cached
     /// glyphs render at `p * scale + shift` per frame, GPU-side.
     pub fn set_pan_delta(&mut self, cx: &mut Cx, scale: f32, shift: Vec2f) {
-        self.draw_vars.set_uniform(cx, live_id!(cam_scale), &[scale]);
+        self.draw_vars.set_uniform(cx, id!(cam_scale), &[scale]);
         self.draw_vars
-            .set_uniform(cx, live_id!(cam_shift), &[shift.x, shift.y]);
+            .set_uniform(cx, id!(cam_shift), &[shift.x, shift.y]);
     }
 
     /// The Inception-fold uniforms, stamped every frame with the SAME
@@ -252,10 +252,10 @@ impl DrawRotatedText {
     /// emitted unwarped and fold in the vertex shader, so they track the
     /// camera exactly like tiles instead of waiting for a CPU re-place.
     pub fn set_space_warp(&mut self, cx: &mut Cx, warp: [f32; 4], warp2: [f32; 3], cos_t: f32) {
-        self.draw_vars.set_uniform(cx, live_id!(space_warp), &warp);
+        self.draw_vars.set_uniform(cx, id!(space_warp), &warp);
         self.draw_vars.set_uniform(
             cx,
-            live_id!(space_warp2),
+            id!(space_warp2),
             &[warp2[0], warp2[1], warp2[2], cos_t],
         );
     }
@@ -263,8 +263,8 @@ impl DrawRotatedText {
     /// The cross-fade clock (app seconds, the same base the glyphs'
     /// `fade_at` was stamped on) and the fade length in seconds.
     pub fn set_fade_clock(&mut self, cx: &mut Cx, clock: f32, fade_secs: f32) {
-        self.draw_vars.set_uniform(cx, live_id!(label_clock), &[clock]);
-        self.draw_vars.set_uniform(cx, live_id!(label_fade), &[fade_secs]);
+        self.draw_vars.set_uniform(cx, id!(label_clock), &[clock]);
+        self.draw_vars.set_uniform(cx, id!(label_fade), &[fade_secs]);
     }
 }
 

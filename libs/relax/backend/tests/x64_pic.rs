@@ -17,8 +17,7 @@ const ACCESSOR: u32 = 5;
 
 fn block(f: &mut Func, insts: Vec<Inst>, term: Term) {
     let bi = f.block() as usize;
-    f.blocks[bi].pos = vec![0; insts.len()];
-    f.blocks[bi].insts = insts;
+    f.blocks.at_mut(bi).set_insts(insts, 0);
     f.blocks[bi].term = term;
 }
 
@@ -38,7 +37,7 @@ fn compile(f: &Func) -> PicObject {
                 assert_eq!(c.code[at - 2], op, "{r:?}");
                 assert_eq!(c.code[at - 1] & 0xc7, 5);
             }
-            _ => panic!("{} emitted {r:?}", f.name),
+            _ => panic!("{} emitted {r:?}", f.name()),
         }
         assert!(at + 4 <= c.text_len as usize);
         assert_eq!(&c.code[at..at + 4], &[0; 4]);
@@ -49,8 +48,8 @@ fn compile(f: &Func) -> PicObject {
 fn unary(name: &str) -> (Func, VReg) {
     let mut f = Func::new(name.into(), 0);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
+    f.params.push(x.into());
+    f.push_ret(Cls::I);
     (f, x)
 }
 
@@ -58,19 +57,23 @@ fn recursion() -> PicObject {
     let (mut f, n) = unary("sum");
     let (prev, r, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     block(&mut f, vec![], Term::Branch(n, 2, 1));
-    block(&mut f, vec![], Term::Ret(vec![n]));
+    block(&mut f, vec![], Term::Ret1(n));
+    let call = f.ops.call(Callee::Fn(0), [prev], [r]);
     block(&mut f, vec![
         Inst::IBinI(IOp::Sub, U64, prev, n, 1),
-        Inst::Call(Callee::Fn(0), vec![prev], vec![r]),
+        call,
         Inst::IBin(IOp::Add, U64, sum, n, r),
-    ], Term::Ret(vec![sum]));
+    ], Term::Ret1(sum));
     let obj = compile(&f);
     let c = &obj.body;
     assert_eq!(c.relocs.len(), 1);
     assert_eq!(c.relocs[0].target, Reloc::Call(0));
     assert_eq!(c.code[c.relocs[0].at as usize - 1], 0xe8);
-    assert_eq!(c.code[0], 0x55);
-    assert!(c.code[..c.text_len as usize].ends_with(&[0x5d, 0xc3]));
+    // the way out without a call has no frame; the one with the call makes and drops its own
+    let text = &c.code[..c.text_len as usize];
+    let count = |bytes: &[u8]| text.windows(bytes.len()).filter(|w| *w == bytes).count();
+    assert!(!text.starts_with(&[0x55]));
+    assert_eq!((count(&[0x55, 0x48, 0x89, 0xe5]), count(&[0x5d, 0xc3])), (1, 1));
     obj
 }
 
@@ -79,13 +82,15 @@ fn caller(indirect: bool) -> PicObject {
     let r = f.vreg(Cls::I);
     if indirect {
         let (p, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        let call1 = f.ops.call(Callee::Indirect(p), [x], [r]);
         block(&mut f, vec![
             Inst::FnAddr(p, 0),
-            Inst::Call(Callee::Indirect(p), vec![x], vec![r]),
+            call1,
             Inst::IBinI(IOp::Add, U64, y, r, 7),
-        ], Term::Ret(vec![y]));
+        ], Term::Ret1(y));
     } else {
-        block(&mut f, vec![Inst::Call(Callee::Fn(0), vec![x], vec![r])], Term::Ret(vec![r]));
+        let call2 = f.ops.call(Callee::Fn(0), [x], [r]);
+        block(&mut f, vec![call2], Term::Ret1(r));
     }
     let obj = compile(&f);
     let c = &obj.body;
@@ -102,7 +107,7 @@ fn caller(indirect: bool) -> PicObject {
 
 fn loads(tls: bool) -> Func {
     let mut f = Func::new("loads".into(), 0);
-    f.rets.push(Cls::I);
+    f.push_ret(Cls::I);
     let (a, b, x, y, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let (first, second) = if tls {
         (Inst::TlsAddr(a, Sym::new(TLS)), Inst::TlsStatic(b, Sym::new(TLS).plus(8)))
@@ -112,24 +117,24 @@ fn loads(tls: bool) -> Func {
     block(&mut f, vec![
         first, Inst::Load(WORD, x, a, 0), second, Inst::Load(WORD, y, b, 0),
         Inst::IBin(IOp::Add, U64, sum, x, y),
-    ], Term::Ret(vec![sum]));
+    ], Term::Ret1(sum));
     f
 }
 
 fn switch(min: i64, targets: &[u32], backwards: bool) -> PicObject {
     let (mut f, key) = unary("switch");
     let table = SwitchTable::new(min, targets.to_vec(), 5);
-    let term = Term::Switch(key, std::sync::Arc::new(table));
+    let term = Term::Switch(key, f.ops.new_switch(table));
     block(&mut f, vec![], if backwards { Term::Jump(6) } else { term.clone() });
     for k in 1..=5 {
         let v = f.vreg(Cls::I);
-        block(&mut f, vec![Inst::Iconst(v, 10 * k)], Term::Ret(vec![v]));
+        block(&mut f, vec![Inst::Iconst(v, 10 * k)], Term::Ret1(v));
     }
     if backwards { block(&mut f, vec![], term); }
     let obj = compile(&f);
     let c = &obj.body;
     assert!(c.relocs.is_empty());
-    let dispatch = [0x4f, 0x63, 0x14, 0x93, 0x4d, 0x01, 0xda, 0x41, 0xff, 0xe2];
+    let dispatch = [0x4d, 0x01, 0xda, 0x41, 0xff, 0xe2]; // add r10, r11; jmp r10
     let start = c.code.windows(dispatch.len()).position(|w| w == dispatch).unwrap() + dispatch.len();
     let mut offsets = BTreeMap::new();
     let table = &c.code[start..start + targets.len() * 4];
@@ -151,13 +156,14 @@ fn literal(class: Cls) -> PicObject {
         Cls::F64 => (vec![Inst::Fconst(v, (-7.5f64).to_bits(), true)], vec![v], (-7.5f64).to_le_bytes().to_vec()),
         Cls::V128 => {
             let ptr = f.vreg(Cls::I);
-            f.params.push(ptr);
+            f.params.push(ptr.into());
             (vec![Inst::VConst(v, 0x12345678), Inst::VStore(ptr, 0, v)], vec![], 0x12345678u32.to_le_bytes().repeat(4))
         }
         _ => unreachable!(),
     };
-    if !result.is_empty() { f.rets.push(class); }
-    block(&mut f, insts, Term::Ret(result));
+    if !result.is_empty() { f.push_ret(class); }
+    let ret = f.ops.ret(result);
+    block(&mut f, insts, ret);
     let obj = compile(&f);
     assert_eq!(obj.code_align, bytes.len());
     let pool = (obj.body.text_len as usize).next_multiple_of(obj.code_align);
@@ -170,10 +176,10 @@ fn literal(class: Cls) -> PicObject {
 fn foreign() -> PicObject {
     let mut f = Func::new("foreign".into(), 0);
     let out = f.vreg(Cls::I);
-    f.params.push(out);
+    f.params.push(out.into());
     let sig = CSig { conv: CConv::SysV64, args: vec![], n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false,
         ret: Some(CAgg { size: 24, align: 8, fields: vec![(0, WORD), (8, Mem::F64), (16, WORD)] }) };
-    f.cabi = Some(Box::new(sig.clone()));
+    f.aux_mut().cabi = Some(Box::new(sig.clone()));
     let mut callee = sig;
     let mut args = vec![out];
     let mut insts = vec![];
@@ -189,17 +195,17 @@ fn foreign() -> PicObject {
         args.push(x);
         callee.args.push(CArg::Scalar(Mem::F64));
     }
-    insts.push(Inst::Call(Callee::CHost(Sym::new(FOREIGN), Box::new(callee)), args, vec![]));
-    block(&mut f, insts, Term::Ret(vec![]));
+    let sig = f.ops.new_csig(callee);
+    insts.push(f.ops.call(Callee::CHost(Sym::new(FOREIGN), sig), args, []));
+    block(&mut f, insts, Term::Ret0);
     let obj = compile(&f);
     assert_eq!(obj.body.relocs.len(), 1);
     assert_eq!(obj.body.relocs[0].kind, RelocKind::X64Branch32);
     assert_eq!(obj.body.relocs[0].target, Reloc::Sym(Sym::new(FOREIGN)));
     let mut host = f.clone();
-    host.cabi.as_mut().unwrap().conv = CConv::Host;
-    if let Inst::Call(Callee::CHost(_, sig), ..) = host.blocks[0].insts.last_mut().unwrap() {
-        sig.conv = CConv::Host;
-    }
+    host.aux_mut().cabi.as_mut().unwrap().conv = CConv::Host;
+    let last = host.blocks.insts(0).len() - 1;
+    host.ops.edit_csig(&mut host.blocks.inst_mut(0, last), |sig| { sig.conv = CConv::Host; Ok::<_, ()>(()) }).unwrap();
     assert_eq!(compile(&host).body.code, obj.body.code);
     obj
 }
@@ -212,9 +218,9 @@ const HIGH: i64 = i64::MAX - 12;
 fn x64_pic_relative_objects() {
     let (mut accessor, desc) = unary("tls_accessor");
     let ptr = accessor.vreg(Cls::I);
-    block(&mut accessor, vec![Inst::IBinI(IOp::Add, U64, ptr, desc, 8)], Term::Ret(vec![ptr]));
+    block(&mut accessor, vec![Inst::IBinI(IOp::Add, U64, ptr, desc, 8)], Term::Ret1(ptr));
     let mut baseline = loads(false);
-    baseline.baseline = true;
+    baseline.set_baseline(true);
     let objects = [
         ("sum", recursion()), ("tail", caller(false)), ("callback", caller(true)),
         ("loads", compile(&baseline)), ("accessor", compile(&accessor)), ("tls", compile(&loads(true))),
@@ -269,8 +275,8 @@ fn x64_pic_relative_objects() {
 fn x64_pic_compact_leaf_and_profiled_loop() {
     let mut zero = Func::new("zero".into(), 0);
     let z = zero.vreg(Cls::I);
-    zero.rets.push(Cls::I);
-    block(&mut zero, vec![Inst::Iconst(z, 0)], Term::Ret(vec![z]));
+    zero.push_ret(Cls::I);
+    block(&mut zero, vec![Inst::Iconst(z, 0)], Term::Ret1(z));
     let leaf = compile(&zero);
     assert_eq!(leaf.code_align, 1);
     assert_eq!(&leaf.body.code[..leaf.code_len], &[0x31, 0xc0, 0xc3]);
@@ -278,7 +284,7 @@ fn x64_pic_compact_leaf_and_profiled_loop() {
     let (mut f, n) = unary("loop");
     block(&mut f, vec![], Term::Jump(1));
     block(&mut f, vec![Inst::IBinI(IOp::Sub, U64, n, n, 1)], Term::Branch(n, 1, 2));
-    block(&mut f, vec![], Term::Ret(vec![n]));
+    block(&mut f, vec![], Term::Ret1(n));
     let emit = |align_loops| x64::compile_hosted_pic(&Options::default(), &f,
         PicOptions { align_loops, ..Default::default() }, Some(&[0.01, 1., 0.01])).unwrap();
     let (small, aligned) = (emit(false), emit(true));
@@ -297,14 +303,14 @@ fn x64_pic_compact_leaf_and_profiled_loop() {
 fn x64_pic_packed_masks_and_scalar_pool() {
     let mut f = Func::new("sign".into(), 0);
     let (x, y, z) = (f.vreg(Cls::F32), f.vreg(Cls::F32), f.vreg(Cls::F32));
-    f.params.push(x);
-    f.rets.push(Cls::F32);
+    f.params.push(x.into());
+    f.push_ret(Cls::F32);
     let c = f.vreg(Cls::F32);
     block(&mut f, vec![
         Inst::FUnary(FUn::Neg, false, y, x),
         Inst::Fconst(c, 2.5f32.to_bits() as u64, false),
         Inst::FBin(FOp::Add, false, z, y, c),
-    ], Term::Ret(vec![z]));
+    ], Term::Ret1(z));
     for avx in [false, true] {
         let mut options = Options::default();
         options.cpu.avx = avx;
@@ -325,17 +331,19 @@ fn x64_pic_asm_and_unsupported_inputs() {
     let mut asm = AsmBlock::opaque(vec![]);
     asm.code = vec![0xe8, 0, 0, 0, 0, 0x48, 0x8d, 0x05, 0, 0, 0, 0];
     asm.fixups = vec![(1, FixKind::X64Branch32, Sym::new(FOREIGN)), (8, FixKind::X64Rel32 { tail: 0 }, Sym::new(LOCAL))];
-    block(&mut f, vec![Inst::Call(Callee::Asm(Box::new(asm)), vec![], vec![])], Term::Ret(vec![]));
+    let asm = f.ops.new_asm(asm);
+    let call = f.ops.call(Callee::Asm(asm), [], []);
+    block(&mut f, vec![call], Term::Ret0);
     let obj = compile(&f);
     assert_eq!(obj.body.relocs.iter().map(|r| r.kind).collect::<Vec<_>>(), [RelocKind::X64Branch32, RelocKind::X64Rel32]);
     let got = [Some(Sym::new(GOT))];
     assert!(x64::compile_hosted_pic(&Options::default(), &f, PicOptions { got: &got, ..Default::default() }, None).is_err());
     for kind in [FixKind::Abs32, FixKind::Abs64] {
-        let Inst::Call(Callee::Asm(asm), ..) = &mut f.blocks[0].insts[0] else { unreachable!() };
-        asm.fixups = vec![(0, kind, Sym::new(LOCAL))];
+        let asm = f.ops.new_asm(AsmBlock { fixups: vec![(0, kind, Sym::new(LOCAL))], ..f.ops.asm(asm).clone() });
+        f.ops.set_callee(&mut *f.blocks.inst_mut(0, 0), Callee::Asm(asm));
         assert!(emit(&f).is_err());
     }
-    f.blocks[0].insts[0] = Inst::Coverage { word: 0, mask: 1, disabled: Sym::new(TLS) };
+    f.blocks.at_mut(0).set(0, Inst::Coverage(f.ops.new_coverage(0, 1, Sym::new(TLS))));
     assert!(emit(&f).is_err());
 }
 

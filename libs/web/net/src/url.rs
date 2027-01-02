@@ -8,7 +8,8 @@ mod setters;
 use crate::origin::Origin;
 pub use host::Host;
 pub use parser::Encode as PercentEncodeSet;
-use parser::{encode, split_scheme, Encode};
+use parser::{split_scheme, Encode};
+use makepad_compact_str::CompactStr;
 use std::fmt;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,7 +74,7 @@ fn decoded_text(input: &[u8], form: bool) -> String {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UrlSearchParams(pub Vec<(String, String)>);
+pub struct UrlSearchParams(pub Vec<(CompactStr, CompactStr)>);
 impl UrlSearchParams {
     pub fn parse(query: &str) -> Self {
         Self::from_query(query.strip_prefix('?').unwrap_or(query))
@@ -82,14 +83,19 @@ impl UrlSearchParams {
     /// (preserves leading `?`, replaces `+` with space, percent-decodes raw bytes,
     /// and UTF-8 decodes with replacement).
     pub fn parse_urlencoded_bytes(input: &[u8]) -> Self {
-        let decode = |raw: &[u8]| decoded_text(raw, true);
+        let mut bytes = Vec::new();
+        let mut decode = |raw: &[u8]| {
+            bytes.clear();
+            bytes.extend(percent_bytes(raw, true));
+            CompactStr::from(String::from_utf8_lossy(&bytes))
+        };
         Self(
             input
                 .split(|&b| b == b'&')
                 .filter(|pair| !pair.is_empty())
                 .map(|pair| match pair.iter().position(|&b| b == b'=') {
                     Some(eq) => (decode(&pair[..eq]), decode(&pair[eq + 1..])),
-                    None => (decode(pair), String::new()),
+                    None => (decode(pair), CompactStr::new()),
                 })
                 .collect(),
         )
@@ -149,7 +155,9 @@ impl fmt::Display for UrlSearchParams {
             if i > 0 {
                 f.write_str("&")?;
             }
-            write!(f, "{}={}", encode(k, Encode::Form), encode(v, Encode::Form))?;
+            Encode::Form.write(f, k.as_bytes())?;
+            f.write_str("=")?;
+            Encode::Form.write(f, v.as_bytes())?;
         }
         Ok(())
     }
@@ -157,9 +165,9 @@ impl fmt::Display for UrlSearchParams {
 
 #[derive(Clone, Debug)]
 pub struct Url {
-    scheme: String,
-    username: String,
-    password: String,
+    scheme: CompactStr,
+    username: CompactStr,
+    password: CompactStr,
     host: Option<Host>,
     port: Option<u16>,
     path: String,
@@ -220,7 +228,7 @@ impl Url {
             self.fragment.clone_from(&other.fragment);
         }
     }
-    pub fn search_params(&self) -> Vec<(String, String)> {
+    pub fn search_params(&self) -> Vec<(CompactStr, CompactStr)> {
         UrlSearchParams::from_query(self.query().unwrap_or("")).0
     }
     pub fn origin(&self) -> Origin {
@@ -228,7 +236,7 @@ impl Url {
             if default_port(&self.scheme).is_some() {
                 return Origin::Tuple {
                     scheme: self.scheme.clone(),
-                    host: host.to_string(),
+                    host: host.to_compact(),
                     port,
                 };
             }
@@ -259,10 +267,14 @@ impl Url {
         self.opaque_origin = origin.clone();
     }
     pub(crate) fn target(&self) -> String {
-        match &self.query {
-            Some(q) => format!("{}?{q}", self.path),
-            None => self.path.clone(),
+        let query = self.query.as_deref();
+        let mut target = String::with_capacity(self.path.len() + query.map_or(0, |q| 1 + q.len()));
+        target.push_str(&self.path);
+        if let Some(query) = query {
+            target.push('?');
+            target.push_str(query);
         }
+        target
     }
     pub fn same_scheme_and_authority(&self, other: &Self) -> bool {
         self.scheme == other.scheme && self.host == other.host && self.port == other.port

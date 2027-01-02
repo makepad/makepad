@@ -1,6 +1,6 @@
 use super::{jni, surface::{AndroidEglSurfaces, AndroidSurfaces, Registry}};
-use crate::{backend::{exec::{self, Gpu, OsCmd}, gl::GlBackend, vulkan::Vulkan, Backend, Pixels, Shell}, buffers::{CmdView, EventQueue}, session::{World, HOST}, *};
-use std::{collections::HashSet, sync::{Arc, Mutex, MutexGuard, OnceLock}};
+use crate::{backend::{exec::{self, Gpu, OsCmd}, gl::GlBackend, vulkan::Vulkan, Backend, Shell, WindowRead}, buffers::{CmdView, EventQueue}, session::{World, HOST}, *};
+use std::{collections::HashSet, sync::{Mutex, MutexGuard, OnceLock}};
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -44,7 +44,7 @@ pub(super) struct State {
     /// The session that asked for fullscreen: the system bars stay hidden, also after a resume,
     /// until it restores its window or closes.
     pub fullscreen: Option<u32>,
-    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub wake: Option<crate::doorbell::Doorbell>,
     /// An immersive (OpenXR) build: the host window is the XR panel, this many pixels at this
     /// density, whatever the Activity's own surface is.
     pub xr: Option<([u32; 2], f32)>,
@@ -75,7 +75,7 @@ impl Shared {
             s.events.push((recipient.map(|(sid, _)| sid), q));
             s.wake.clone()
         };
-        if let Some(wake) = wake { wake(); }
+        if let Some(wake) = wake { wake.ring(); }
     }
     pub fn display(&self) {
         let size = lock(&self.registry).state.size;
@@ -97,7 +97,7 @@ impl Shared {
         q.set_time(time);
         f(&mut q, id);
         let wake = { let mut s = lock(&self.state); s.events.push((Some(sid), q)); s.wake.clone() };
-        if let Some(wake) = wake { wake(); }
+        if let Some(wake) = wake { wake.ring(); }
     }
     /// An intent asks the app to open `item`, a `drag_item` kind's path or URL.
     pub fn app_open(&self, kind: u32, item: String) {
@@ -131,7 +131,7 @@ impl Shared {
         }
         let any = !events.is_empty();
         lock(&self.state).events.extend(events);
-        if any { if let Some(wake) = wake { wake(); } }
+        if any { if let Some(wake) = wake { wake.ring(); } }
     }
 }
 
@@ -225,7 +225,7 @@ impl Shell for AndroidShell {
 
 /// Vulkan where the device has Vulkan 1.1 and its driver takes our pipelines, else GLES 3.
 /// `MAKEPAD_HAL_BACKEND` or `debug.makepad.hal_backend` (`gl`, `vulkan`) picks one for good.
-pub fn open(backend: u32, flags: u32, sessions: crate::backend::SessionNotify, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Box<dyn Backend>, String> {
+pub fn open(backend: u32, flags: u32, sessions: crate::doorbell::SessionBells, wake: crate::doorbell::Doorbell, notify: crate::doorbell::Doorbell) -> Result<Box<dyn Backend>, String> {
     let backend = match (backend, super::xr::system_property("debug.makepad.hal_backend").as_deref()) {
         (backend_id::AUTO, Some("gl")) => backend_id::GL,
         (backend_id::AUTO, Some("vulkan")) => backend_id::VULKAN,
@@ -253,13 +253,13 @@ pub fn open(backend: u32, flags: u32, sessions: crate::backend::SessionNotify, w
 }
 
 /// What makes the GLES core if the Vulkan driver refuses one of our pipelines.
-struct GlesFallback { flags: u32, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>, driver: [u32; 3] }
+struct GlesFallback { flags: u32, wake: crate::doorbell::Doorbell, notify: crate::doorbell::Doorbell, driver: [u32; 3] }
 
 pub struct AndroidBackend { core: Box<dyn Backend>, host: Option<Id>, offscreen: bool, gles_fallback: Option<GlesFallback> }
 impl AndroidBackend {
     /// `notify` makes every pump look (the Activity's events and frame callbacks); `sessions` the
     /// session a GPU result is for. With `wake`, a driver that refuses a pipeline gets GLES instead.
-    pub fn new(flags: u32, sessions: crate::backend::SessionNotify, notify: Arc<dyn Fn() + Send + Sync>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Self, String> {
+    pub fn new(flags: u32, sessions: crate::doorbell::SessionBells, notify: crate::doorbell::Doorbell, wake: Option<crate::doorbell::Doorbell>) -> Result<Self, String> {
         let offscreen = flags & open_flags::OFFSCREEN_WINDOWS != 0;
         // A Quest build carries the OpenXR loader: the host window is shown in an XR session.
         let (source, xr): (Box<dyn crate::backend::vulkan::VkSurfaceSource>, bool) = match (!offscreen).then(super::xr::XrSurfaces::try_new).flatten() {
@@ -275,7 +275,7 @@ impl AndroidBackend {
     }
 
     /// GLES 3 through EGL on the Activity's `ANativeWindow`, for devices without Vulkan 1.1.
-    pub fn with_gl(flags: u32, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+    pub fn with_gl(flags: u32, wake: crate::doorbell::Doorbell, notify: crate::doorbell::Doorbell) -> Result<Self, String> {
         let offscreen = flags & open_flags::OFFSCREEN_WINDOWS != 0;
         let shell: Option<Box<dyn Shell>> = if offscreen { None } else { Some(Box::new(AndroidShell)) };
         let core = GlBackend::with_source(wake, Box::new(AndroidEglSurfaces { offscreen }), shell)?;
@@ -349,8 +349,9 @@ impl Backend for AndroidBackend {
         self.drain(world);
     }
     fn step(&mut self, world: &mut World, sid: u32) { self.ensure_host(world); self.drain(world); self.core.step(world, sid); self.fall_back_if_refused(world); }
+    fn deliver(&mut self, world: &mut World) { self.core.deliver(world); }
     fn next_due(&self, world: &World, sid: u32) -> Option<u64> { self.core.next_due(world, sid) }
-    fn window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> { self.core.window_pixels(world, sid, window) }
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> { self.core.begin_window_read(world, sid, window) }
     fn host_gpu(&mut self) -> Option<&mut dyn Gpu> { self.core.host_gpu() }
     fn session_opened(&mut self, world: &mut World, sid: u32) { self.ensure_host(world); self.core.session_opened(world, sid); }
     fn session_closed(&mut self, world: &mut World, sid: u32) {

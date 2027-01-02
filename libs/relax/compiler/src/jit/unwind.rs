@@ -196,6 +196,48 @@ fn raw_inline_ids_use_only_the_frame_buffer() {
     assert!(line.n < line.buf.len() && line.buf[..line.n].ends_with(b" ..."));
 }
 
+/// A watchdog's interrupt in JIT code between a wait's enter and leave: back at the recovery point
+/// the thread has its chunks again (the monitor leaves them alone) and waits for nothing.
+#[test]
+fn a_hang_inside_an_announced_wait_ends_it() {
+    use crate::zone_alloc::domain::{densify_all, enter, symbol, DomainHeap};
+    isolated_test!(a_hang_inside_an_announced_wait_ends_it);
+    crate::borrowck::lazy::disable_gandalf();
+    let source = r#"#![no_std]
+        extern "C" { fn __relax_wait_enter(kind: u32, addr: usize, holder: usize); }
+        pub fn hang(entered: *mut usize) { unsafe { __relax_wait_enter(8, 0, 0); *entered = 1; } loop {} }
+    "#;
+    let (mut u, ids) = crate::jit::tests::unit_of("hang_in_wait", source, &["hang"], false);
+    let (up, entry) = (&mut *u as *mut Unit, u.entry(ids[0]));
+    let heap = unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
+    // SAFETY: the entries `symbol` names have these signatures; each block is freed once, with its layout
+    unsafe {
+        UNIT = up;
+        let alloc: extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(symbol(b"relax_alloc").unwrap());
+        let dealloc: extern "C" fn(*mut u8, usize, usize) = std::mem::transmute(symbol(b"relax_dealloc").unwrap());
+        enter(&*heap);
+        let mut blocks: Vec<usize> = (0..6000).map(|_| alloc(200, 8) as usize).collect();
+        let freed = blocks.split_off(3000);
+        let mut entered: usize = 0;
+        watchdog(50);
+        let hung = call_jit_nested(up, entry, &mut entered as *mut usize as u64);
+        watchdog_done();
+        assert_eq!(entered, 1, "the hang reached the announced wait before the watchdog fired");
+        assert_eq!(hung.err().map(|p| p.kind).as_deref(), Some("hang"));
+        std::thread::spawn(move || {
+            freed.into_iter().for_each(|p| dealloc(p as *mut u8, 200, 8));
+            densify_all(0);
+        })
+        .join()
+        .unwrap();
+        let pending = heap.states()[27];
+        assert!(pending >= 3000 * 200, "the monitor left the frees to the running owner: {pending}");
+        assert!(crate::waits::of(crate::waits::me()).is_none(), "the thread waits for nothing");
+        blocks.into_iter().for_each(|p| dealloc(p as *mut u8, 200, 8));
+        enter(std::ptr::null());
+    }
+}
+
 /// Names address `a` into `l` from a fault handler: JIT code (its fn, slot, the code version's
 /// tier, origin, number and install time, the offset; a slot's thunk / lazy stub), the unit's
 /// areas, the compiler or burst arena, the faulting thread's stack, else the host image and
@@ -233,6 +275,11 @@ pub(super) unsafe fn raw_name(l: &mut RawLine, a: u64, sp: u64) {
                 }
                 l.put(b", code ").hex(start).put(b"+").hex(len as u64).put(b")");
                 if let Some(inlined) = t.inlined_at(start) { l.inline_idents(inlined); }
+                return;
+            }
+            if let Some(id) = t.entry_pad_at(a).filter(|&id| (id as usize) < u.fns.len()) {
+                let name = u.fns[id as usize].name().as_bytes();
+                l.put(b"JIT entry pad of slot ").dec(id as u64).put(b" ").put(&name[..name.len().min(300)]);
                 return;
             }
             drop(t);
@@ -754,13 +801,15 @@ pub(super) fn note_abandoned_frames(app_call: bool) {
     if glue {
         n -= 1;
     }
-    while app_call && n > 0 && !crate::stale::in_ended_run(raw[n - 1]) {
+    // (code that the ended run shares with others is its own here)
+    let of_run = |ret: u64| crate::stale::in_ended_run(ret) || slab_load::in_resident_code(ret);
+    while app_call && n > 0 && !of_run(raw[n - 1]) {
         n -= 1;
     }
     // (the names outlive this thread's domain and its heap, also while they are made)
     let _k = crate::zone_alloc::kept();
     for (i, &ret) in raw[..n].iter().enumerate() {
-        if crate::stale::in_ended_run(ret) || (i == 0 && delivery_not_begun(ret)) {
+        if of_run(ret) || (i == 0 && delivery_not_begun(ret)) {
             continue;
         }
         let name = match os::proc::image_at_raw(ret) {
@@ -832,20 +881,22 @@ pub(super) fn app_caller() -> *const AppCaller {
     }).unwrap_or(std::ptr::null())
 }
 
-/// A run's end: kicks the threads in an `app_call`. Whether one of them is in a domain of `bases`.
-pub(crate) fn kick_app_callers(bases: &[u64]) -> bool {
+/// Whether a thread is in an `app_call` in the domain whose block is `base`.
+pub(crate) fn has_app_caller(base: u64) -> bool {
+    APP_CALLERS.iter().any(|c| c.in_call.load(Ordering::Acquire) == base + 1)
+}
+
+/// A run's end: kicks the threads in an `app_call`.
+pub(crate) fn kick_app_callers() {
     let me = os::thread::current();
     let _g = APP_CALLERS_KICK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut any = false;
     for c in APP_CALLERS.iter() {
         let at = c.in_call.load(Ordering::Acquire);
         let t = c.thread.load(Ordering::Acquire);
         if at != 0 && t != 0 && t != me {
             os::thread::end_kick(t, c.waiting.load(Ordering::Acquire));
-            any |= bases.contains(&(at - 1));
         }
     }
-    any
 }
 
 /// Native code calls JIT code through this, whatever thread it is on (`relax_api::app_call`).
@@ -900,9 +951,11 @@ pub(super) unsafe fn recovered_call(enter: u64, thunk: unsafe extern "C" fn(*mut
     // takes (end_on_fault: the run ending, a stale window) resumes here past any guard's drop,
     // and the native frames below go on (a leaked depth would contain their host faults)
     let safe_depth = FAULT_SAFE.try_with(|c| c.get()).unwrap_or(0);
+    let image = ImageState::here();
     let enter: rt_fn_ty!(fn(u64, u64, *mut u64) -> u64) = std::mem::transmute(enter as usize);
     let r = enter(app_call_body as *const () as usize as u64, &mut call as *mut _ as u64, e);
     let _ = FAULT_SAFE.try_with(|c| c.set(safe_depth));
+    if r != 0 { image.put_back(); }
     if !place.is_null() {
         (*place).in_call.store(was, Ordering::Release);
     }
@@ -954,10 +1007,11 @@ pub(crate) fn guarded<R, F: FnOnce() -> R>(f: F) -> Option<R> {
 }
 
 /// Runs a program thread's body `f(arg)`, Relax's ABI, under the thread's last recovery point. It
-/// comes back when the body returned or the run ended under the thread: its JIT frames are gone
-/// either way and it can leave through the native frames around it.
-pub(crate) fn run_thread_body(enter: u64, f: u64, arg: u64) {
+/// comes back when the body returned or the run ended under the thread (true): its JIT frames are
+/// gone either way and it can leave through the native frames around it.
+pub(crate) fn run_thread_body(enter: u64, f: u64, arg: u64) -> bool {
     let e = END_CTX.with(|c| c.get() as *mut u64);
+    let image = ImageState::here();
     let r = unsafe {
         let enter: rt_fn_ty!(fn(u64, u64, *mut u64) -> u64) = std::mem::transmute(enter as usize);
         let r = enter(f, arg, e);
@@ -968,9 +1022,12 @@ pub(crate) fn run_thread_body(enter: u64, f: u64, arg: u64) {
         let _ = FAULT_SAFE.try_with(|c| c.set(0));
         r
     };
-    if r == LEAVE_RUN_ENDED {
+    if r != 0 { image.put_back(); }
+    let ended = r == LEAVE_RUN_ENDED;
+    if ended {
         note_abandoned_frames(false);
     }
+    ended
 }
 
 pub(super) fn keep_leave(glue: &[u8], leave: usize) {
@@ -1006,7 +1063,7 @@ pub(super) unsafe fn end_on_fault(f: &os::fault::Fault) -> os::fault::Action {
         // (where it stopped, when that is native code: a fault in a native call)
         w.0[0] = f.pc;
         let (mut fp, mut n) = (f.fp, 1);
-        while n < w.0.len() && fp & 7 == 0 && fp >= f.sp && fp + 16 <= limit {
+        while n < w.0.len() && fp & 7 == 0 && fp >= f.sp && fp.checked_add(16).is_some_and(|e| e <= limit) {
             w.0[n] = *((fp + 8) as *const u64);
             n += 1;
             let next = *(fp as *const u64);
@@ -1022,12 +1079,130 @@ pub(super) unsafe fn end_on_fault(f: &os::fault::Fault) -> os::fault::Action {
     os::fault::Action::Resume { pc: ENDED_LEAVE.load(Ordering::Acquire), a0: target as u64, a1: LEAVE_RUN_ENDED }
 }
 
+/// A kick of a thread whose run ended (`Unit::end_code`) while other units still run the code it
+/// shares with them, which therefore goes on executing. Without this a wait there that goes on after
+/// EINTR keeps the thread for good. In that code it leaves as from a fault. A native call it is in
+/// finishes first, as ever: its way back there is turned into the ended code, and it leaves by that fault.
+/// Only a word that is such a way back is written: one of a whole walk from the frame that runs up to
+/// the entry, by the frame records, or where native code keeps none (x86_64) by its unwind tables. Any
+/// other word may be the callee's data, whatever its value. A stack that tells nothing now (a
+/// prologue, tables being written) is asked again by the next kick.
+/// Signal context: it reads and writes the thread's own stack alone, and waits for nothing.
+unsafe fn leave_shared_code(f: &os::fault::Fault) -> Option<os::fault::Action> {
+    let u = cur_unit();
+    if u.is_null() || !(*u).code_ended.load(Ordering::Acquire) || !crate::domain::current_is_ending() { return None; }
+    let ctx = ctx_ptr();
+    let target = if *ctx != 0 && *ctx != APP_CALL_OVER.with(|o| o.get()) { ctx } else { END_CTX.with(|c| c.get() as *mut u64) };
+    let limit = *target;
+    let (lo, hi) = STACK_BOUNDS.try_with(|c| c.get()).unwrap_or((0, 0));
+    if limit == 0 || limit > hi || f.sp < lo || f.sp > limit { return None; }
+    let shared = |ret: u64| slab_load::in_resident_code(ret.wrapping_sub(1));
+    // An arm64 system call stub has its way back in the link register alone, and holds nothing.
+    // (the instruction before is on the page that runs)
+    let stub = || cfg!(target_arch = "aarch64") && shared(f.lr) && f.pc & 3 == 0 && f.pc & 0xfff != 0
+        && *((f.pc - 4) as *const u32) & 0xffe0_001f == 0xd400_0001;
+    if slab_load::in_resident_code(f.pc) || stub() { return Some(end_on_fault(f)); }
+    // (an arm64 function keeps its caller's record wherever it likes in its own frame, and makes one)
+    if !NATIVE_TABLES {
+        turn_recorded_ways_back(f.sp, f.fp, limit, (*u).glue_end, shared);
+        return None;
+    }
+    let tables = match (*u).code.try_read() {
+        Ok(t) => t,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let distance = |ret| tables.slab_frame_distance(ret);
+    turn_walked_ways_back(Frame { pc: f.pc, sp: f.sp, fp: f.fp }, limit, (*u).glue_end, shared, |at, top| caller_frame(at, top, f.sp, limit, &distance));
+    None
+}
+
+/// Native code has unwind tables that a signal handler can step by, and keeps no frame records.
+const NATIVE_TABLES: bool = cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)));
+
+/// Makes the ways back into `shared` code that the stack [sp, limit) of a thread holds lead to `to`:
+/// in the frame records from `fp` on, if they go all the way up to the entry's.
+///
+/// # Safety
+/// The words are the calling thread's stack, or one that nothing else uses.
+unsafe fn turn_recorded_ways_back(sp: u64, fp: u64, limit: u64, to: u64, shared: impl Fn(u64) -> bool) {
+    // `enter` has its own record there, below which every frame of this entry is
+    let entry = limit + x64::ENTER_FRAME as u64;
+    let mut at = fp;
+    while at != entry {
+        if at & 7 != 0 || at < sp || at.checked_add(16).is_none_or(|e| e > limit) { return; }
+        let next = *(at as *const u64);
+        if next <= at { return; }
+        at = next;
+    }
+    let mut at = fp;
+    while at != entry {
+        let ret = (at + 8) as *mut u64;
+        if shared(*ret) { *ret = to; }
+        at = *(at as *const u64);
+    }
+}
+
+/// A frame of a walk: where it runs, or where its call comes back to, and its stack and frame
+/// pointers there.
+#[derive(Clone, Copy)]
+struct Frame { pc: u64, sp: u64, fp: u64 }
+
+/// As [`turn_recorded_ways_back`], from the frame `from` that runs, by `caller` (true: the frame it is
+/// given is that one): each way back is the word right below the stack pointer of the frame it
+/// leads to. Nothing is written unless every step up to the entry's own frame is there.
+///
+/// # Safety
+/// As there, and `caller` steps within that stack.
+unsafe fn turn_walked_ways_back(from: Frame, limit: u64, to: u64, shared: impl Fn(u64) -> bool, caller: impl Fn(Frame, bool) -> Option<Frame>) {
+    // where `enter` is at its call
+    let entry = (limit, limit + x64::ENTER_FRAME as u64);
+    let walk = |turn: bool| {
+        let (mut at, mut top) = (from, true);
+        while (at.sp, at.fp) != entry {
+            let Some(next) = caller(at, top).filter(|n| n.sp & 7 == 0 && n.sp > at.sp && n.sp <= limit) else { return false };
+            let way = (next.sp - 8) as *mut u64;
+            if next.sp - 8 < from.sp || *way != next.pc { return false; }
+            if turn && shared(next.pc) { *way = to; }
+            (at, top) = (next, false);
+        }
+        true
+    };
+    if walk(false) { walk(true); }
+}
+
+/// The frame that `at` returns to: of JIT code by its record, where `distance` (of a slab's frame, by
+/// its return address) agrees, of native code by its module's unwind tables. None: not proven. It
+/// reads the stack [lo, limit) alone, and allocates and locks nothing.
+///
+/// # Safety
+/// The span is the calling thread's stack.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+unsafe fn caller_frame(at: Frame, top: bool, lo: u64, limit: u64, distance: &dyn Fn(u64) -> Option<u64>) -> Option<Frame> {
+    use crate::inspect::{cfi, threads::host_jit_code};
+    let read = |p: u64| (p & 7 == 0 && p >= lo && p.checked_add(8).is_some_and(|e| e <= limit)).then(|| unsafe { *(p as *const u64) });
+    let look = if top { at.pc } else { at.pc.wrapping_sub(1) };
+    if in_jit_code(look) || host_jit_code(look) {
+        if !top && distance(at.pc).is_some_and(|d| at.sp.checked_add(d) != Some(at.fp)) { return None; }
+        return Some(Frame { pc: read(at.fp.checked_add(8)?)?, sp: at.fp.checked_add(16)?, fp: read(at.fp)? });
+    }
+    // (0 would be a frame pointer that is not known, which the step then looks for)
+    let mut r = cfi::Regs { rip: at.pc, rsp: at.sp, rbp: at.fp.max(1), ..Default::default() };
+    (cfi::step(&mut r, top, &read) == cfi::Step::Done).then_some(Frame { pc: r.rip, sp: r.rsp, fp: r.rbp })
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows))))]
+unsafe fn caller_frame(_at: Frame, _top: bool, _lo: u64, _limit: u64, _distance: &dyn Fn(u64) -> Option<u64>) -> Option<Frame> { None }
+
 /// The calling thread of a run that is ending, in a host call with nothing of the host's held: it
 /// leaves the run from here, as [`end_on_fault`] has a thread do that faulted.
 ///
 /// # Safety
 /// Every native frame of the thread above its way out is cut off.
 pub(crate) unsafe fn leave_ended_run() -> ! {
+    // (a panic that the thread was in ends with the run)
+    CLEANING.with(|c| c.set(0));
+    UNWINDING.with(|c| c.set(false));
     let ctx = ctx_ptr();
     let target = if *ctx != 0 && *ctx != APP_CALL_OVER.with(|o| o.get()) { ctx } else { END_CTX.with(|c| c.get() as *mut u64) };
     if *target == 0 {
@@ -1117,6 +1292,12 @@ pub(crate) fn reg_slot(r: u32) -> Option<usize> {
 /// A panic from JIT code (panic trampoline): the report as `raise` makes it, then the frames'
 /// cleanup pads run on the way to the recovery point.
 pub(super) fn raise_unwinding(kind: &str, message: String, site: u64, regs: *const u64) -> ! {
+    raise_unwinding_from(kind, message, site, regs, regs as u64 + BLOCK_CALLER_SP)
+}
+
+/// `raise_unwinding` for a register block that is not where its trampoline put it: `sp` is its
+/// frame's.
+fn raise_unwinding_from(kind: &str, message: String, site: u64, regs: *const u64, sp: u64) -> ! {
     let (rbp, ret) = unsafe { (*regs, *regs.add(1)) };
     let ctx = unsafe { *ctx_ptr() };
     if ctx != 0 && CLEANING.with(|c| c.get()) == ctx && CLEANING_TWIN.with(|c| c.get()) {
@@ -1128,7 +1309,7 @@ pub(super) fn raise_unwinding(kind: &str, message: String, site: u64, regs: *con
         CLEANING.with(|c| c.set(0));
         CUT.with(|c| c.set(true));
         UNWINDING.with(|c| c.set(true));
-        raise_with(kind, format!("{message} (in a sandboxed module's cleanup: its remaining cleanups were skipped)"), site, 0, rbp, ret, regs)
+        raise_with(kind, format!("{message} (in a sandboxed module's cleanup: its remaining cleanups were skipped)"), site, 0, rbp, ret, regs, sp)
     }
     if ctx != 0 && CLEANING.with(|c| c.get()) == ctx {
         let frames = collect_frames(rbp, ret, true);
@@ -1140,7 +1321,7 @@ pub(super) fn raise_unwinding(kind: &str, message: String, site: u64, regs: *con
         std::process::abort();
     }
     UNWINDING.with(|c| c.set(true));
-    raise_with(kind, message, site, 0, rbp, ret, regs)
+    raise_with(kind, message, site, 0, rbp, ret, regs, sp)
 }
 
 rt_fn! {
@@ -1149,7 +1330,7 @@ rt_fn! {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rt_resume_unwind(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, regs: *const u64, _a7: u64) {
     CLEANING.with(|c| c.set(0));
-    unsafe { unwind_walk(regs) }
+    unsafe { unwind_walk(regs, regs as u64 + BLOCK_CALLER_SP) }
 }
 }
 
@@ -1163,19 +1344,19 @@ pub(super) const BLOCK_CALLER_SP: u64 = 288;
 pub(super) const BLOCK_CALLER_SP: u64 = 13 * 8 + 8;
 
 /// Walks the JIT frames from the register block `regs` (copied: it lives in the trampoline's
-/// stack area, which a landing cuts away) to the first frame whose current call has a
-/// landing stub, and continues there. Past the last JIT frame: a frame of native code between
+/// stack area, which a landing cuts away) of the frame with `sp` at its call to the first frame
+/// whose current call has a landing stub, and continues there. Past the last JIT frame: a frame of native code between
 /// it and the recovery point (rustc's code that called a JIT callback, through a provided
 /// crate's op) unwinds as rustc's panics do, raised there (native_raise); else the walk leaves
 /// to the recovery point.
-pub(super) unsafe fn unwind_walk(regs: *const u64) -> ! {
+pub(super) unsafe fn unwind_walk(regs: *const u64, mut sp: u64) -> ! {
+    // (a lazy compile that failed inside a wait panics there: the pads below are program code)
+    crate::inspect::wait_abandoned();
     let mut r = [0u64; REG_WORDS];
     std::ptr::copy_nonoverlapping(regs, r.as_mut_ptr(), REG_WORDS);
     let u = &*cur_unit();
     let tables = u.code.read().unwrap_or_else(|e| e.into_inner());
     let mut target: Option<(u64, u64, u64)> = None;
-    // the sp of the frame (fp, ret) names, at its call
-    let mut sp = regs as u64 + BLOCK_CALLER_SP;
     let mut native = None;
     // a walk cut at a module's edge (raise_unwinding): twins' frames are walked past up to the
     // first frame of host code
@@ -1210,10 +1391,9 @@ pub(super) unsafe fn unwind_walk(regs: *const u64) -> ! {
         let image_info;
         let info = match tables.unwind_at(base) {
             Some(i) => i,
-            // Every pool body and split part owns its unwind. A missing
-            // entry must never send a pool panic through the v1 decoder.
-            None if u.immutable_dispatch() => break,
-            None => match tables.image_unwind_at(base) {
+            // Every pool body and split part owns its unwind, and a slab's body has a row in its
+            // slab. A missing entry must never send a pool panic through the v1 decoder.
+            None => match tables.slab_frame_at(pc).or_else(|| if u.immutable_dispatch() { None } else { tables.image_unwind_at(base) }) {
                 Some(i) => {
                     image_info = i;
                     &image_info
@@ -1285,7 +1465,8 @@ pub(super) unsafe fn unwind_walk(regs: *const u64) -> ! {
 // walk leaves to the recovery point past native frames). `land` enters the stub with sp at the
 // frame record [fp, return address] of the native frame the walk stopped at, and that frame's
 // callee-saved registers restored: by its unwind info the stub was called from there, so
-// rustc's unwinder goes on in that frame as if the JIT callee it called had panicked.
+// rustc's unwinder goes on in that frame as if the JIT callee it called had panicked. A Relax-built
+// resident's unwinder has no entry for the stub and asks image_boundary, which names that frame.
 #[cfg(all(unix, target_arch = "x86_64"))]
 std::arch::global_asm!(
     ".text",
@@ -1327,6 +1508,70 @@ std::arch::global_asm!(
 #[cfg(unix)]
 extern "C" {
     pub(super) fn relax_native_raise_stub();
+}
+
+/// What a Relax-built resident's unwinder does with a panic at a frame outside the image. Behind
+/// the native raise's stub it goes on in the image frame that called the JIT code. In JIT code, a
+/// panic of the image's own got past the entry that code called (each one catches, host_boundary
+/// and relax_api's shims): it goes on as a panic of the calling JIT code. Anywhere else it ends the
+/// process, without the owner thread, which can be waiting for this one.
+#[cfg(relax_unwind)]
+pub(super) unsafe extern "C-unwind" fn image_boundary(regs: *const super::image_unwind::Registers) -> ! {
+    // SAFETY: the unwinder's block outlives this copy.
+    let regs = unsafe { *regs };
+    // SAFETY: the unwinder gave these registers.
+    if let Some(caller) = unsafe { regs.past_raise_stub(native_raise_stub()) } {
+        // SAFETY: that frame is suspended in its call of the JIT code whose panic this is.
+        unsafe { super::image_unwind::__mkp_unwind_from(&caller) }
+    }
+    let jit_frame = |pc: u64| {
+        let unit = cur_unit();
+        if unit.is_null() { return false; }
+        // (the interpreter's call boundary is code of the image)
+        relax_codegen::interp::unwind_boundary(pc).is_some() || !in_loader_image(pc) && {
+            // SAFETY: a unit the thread runs code of stays.
+            let tables = unsafe { &(*unit).code }.read().unwrap_or_else(|e| e.into_inner());
+            tables.entry_at(pc.wrapping_sub(1)).is_some()
+        }
+    };
+    // SAFETY: it reads the calling thread's own word.
+    if !regs.in_jit_call(unsafe { *ctx_ptr() }, jit_frame) {
+        super::image_unwind::abort("panic reached a frame that cannot unwind");
+    }
+    let block: [u64; REG_WORDS] = regs.block();
+    let message = "a panic of the runtime reached the code that called it";
+    // (on MakepadOS std always asks the runtime: rt.rs watch_unwinds)
+    #[cfg(not(makepad_os))]
+    super::host_calls::note_unwind(message);
+    raise_unwinding_from("panic", message.to_string(), u64::MAX, block.as_ptr(), regs.sp)
+}
+
+/// What a recovery point puts back after `leave` cut the frames above it away: the state of a
+/// Relax-built resident's unwinder (nothing in a rustc-built process, whose unwinder keeps none),
+/// and the end of a program wait those frames were in. Every caller of `enter` does it first.
+#[derive(Clone, Copy)]
+pub(super) struct ImageState {
+    #[cfg(relax_unwind)]
+    state: super::image_unwind::UnwindState,
+}
+
+impl ImageState {
+    #[inline(always)]
+    pub(super) fn here() -> Self {
+        Self {
+            // SAFETY: it reads the calling thread's own state.
+            #[cfg(relax_unwind)]
+            state: unsafe { super::image_unwind::__mkp_unwind_state() },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn put_back(self) {
+        crate::inspect::wait_abandoned();
+        // SAFETY: the panics since `here` ended at this recovery point.
+        #[cfg(relax_unwind)]
+        unsafe { super::image_unwind::__mkp_set_unwind_state(self.state) }
+    }
 }
 
 /// Is `pc` code of this binary (rustc's: the runtime and the provided crates)? JIT code enters it
@@ -1574,7 +1819,7 @@ pub(crate) fn ice_at_call(message: &str) -> bool {
         return false;
     }
     // (a recovery this process asked for already: its restart is this call's end too)
-    let restarting = crate::reload::recover_compile_ice(message, on_main) || crate::reload::unit_suspect().is_some() && crate::hot_failure::recovering();
+    let restarting = crate::reload::recover_compile_ice(message, on_main) || crate::reload::unit_suspect(cur_unit()).is_some() && crate::hot_failure::recovering();
     if restarting {
         // the app's main thread cannot take the restart at its next event from inside this call:
         // the run restarts now, with the state the app last left, if any
@@ -1636,10 +1881,13 @@ pub(crate) fn rt_thread_run(entry: u64, arg: u64) -> u64 {
     }
     let _ended = Ended;
     let u = if AUX_UNITS_ANY.load(Ordering::Acquire) {
+        let domain = crate::domain::current();
+        // (before the list's lock: this takes the registry's)
+        let owner = crate::domain::unit_of(domain);
         let aux = AUX_UNITS.lock().unwrap_or_else(|e| e.into_inner());
         aux.iter()
             .copied()
-            .find(|&p| unsafe { (&*(p as *mut Unit)).owns_code(entry) })
+            .find(|&p| unsafe { (&*(p as *mut Unit)).runs_entry(entry, domain, owner) })
             .map_or_else(cur_unit, |p| p as *mut Unit)
     } else {
         cur_unit()
@@ -1649,8 +1897,13 @@ pub(crate) fn rt_thread_run(entry: u64, arg: u64) -> u64 {
         Ok(_) => 0,
         // `process::exit` on a thread of an app domain: it ended the domain (domain.rs), this thread ends quietly
         Err(p) if p.kind == crate::domain::EXIT_KIND => 0,
-        // the run ended: the code this returns to faults, on to the next recovery point
-        Err(p) if p.kind == RUN_ENDED_KIND => 0,
+        // The run ended: on to the next recovery point, out to the thread's start. (The code this
+        // would return to may be shared with other runs, and go on.)
+        Err(p) if p.kind == RUN_ENDED_KIND => {
+            drop((p, _ended));
+            // SAFETY: nothing of this frame is held, and JIT code of the ended run called it.
+            unsafe { leave_ended_run() }
+        }
         Err(p) => {
             let r = owner::call(owner::Class::Job, || unsafe { (&*u).report(&p) });
             fatal_compile_error(&p, &r);
@@ -1701,6 +1954,30 @@ pub(crate) fn panic_caught_here() -> bool {
     }).unwrap_or(false)
 }
 
+/// The panic whose cleanup calls catch_unwind: a panic caught there ends on its own, and this one
+/// goes on from the cleanup (its report, and thread::panicking(), which stays true meanwhile).
+struct OuterPanic {
+    info: Option<PanicInfo>,
+    cleaning: u64,
+    twin: bool,
+}
+
+impl OuterPanic {
+    fn take() -> Option<OuterPanic> {
+        unwinding().then(|| OuterPanic {
+            info: PANIC.with(|p| p.borrow_mut().take()),
+            cleaning: CLEANING.with(|c| c.get()),
+            twin: CLEANING_TWIN.with(|c| c.get()),
+        })
+    }
+    fn put_back(self) {
+        PANIC.with(|p| *p.borrow_mut() = self.info);
+        CLEANING.with(|c| c.set(self.cleaning));
+        CLEANING_TWIN.with(|c| c.set(self.twin));
+        UNWINDING.with(|c| c.set(true));
+    }
+}
+
 rt_fn! {
 /// core::intrinsics_rt::catch_panic: `f(data)` under a recovery point (std::panic::
 /// catch_unwind, std::thread's start routine). The panic message itself was printed by
@@ -1720,13 +1997,14 @@ pub(crate) fn rt_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
         (true, false) => Catch::Program,
         (true, true) => Catch::Retry,
     };
+    let outer = OuterPanic::take();
     let r = {
         let prev = RECOVERY.try_with(|head| head.get()).unwrap_or(std::ptr::null());
         let recovery = Recovery { prev, catch };
         let _ = RECOVERY.try_with(|head| head.set(&recovery));
         unsafe { call_jit_nested(u, f, data) }
     };
-    match r {
+    let caught = match r {
         Ok(_) => 0,
         // `process::exit` in an app domain (domain.rs exit_current) is no panic: catch_unwind
         // does not stop it, it leaves for the next recovery point out to the thread's start
@@ -1739,8 +2017,12 @@ pub(crate) fn rt_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
             PANIC.with(|slot| *slot.borrow_mut() = Some(p));
             leave_pending_panic()
         }
-        // the run ended: the code this returns to faults, on to the next recovery point
-        Err(p) if p.kind == RUN_ENDED_KIND => 1,
+        // the run ended: as in `rt_thread_run`
+        Err(p) if p.kind == RUN_ENDED_KIND => {
+            drop((p, outer));
+            // SAFETY: as there.
+            unsafe { leave_ended_run() }
+        }
         Err(p) => {
             // A panic of the program's that the program catches (catch_unwind, the harness of a
             // `#[should_panic]` test) is the program's to handle: std's hook printed its message, as
@@ -1774,7 +2056,11 @@ pub(crate) fn rt_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
             }
             1
         }
+    };
+    if let Some(outer) = outer {
+        outer.put_back();
     }
+    caught
 }
 }
 
@@ -1831,7 +2117,7 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
     // not the realtime program): its audio thread links on demand rather than failing.
     let u = unsafe { &*(up as *const Unit) };
     if u.hydrate.pool_bridge().is_some() && !u.aux && (pool_demand::armed_thread()
-        || RT_ARMED.load(Ordering::Acquire) != 0 && realtime_thread_entry()) {
+        || RT_PINNED.load(Ordering::Acquire) != 0 && realtime_thread_entry()) {
         RT_LAZY.fetch_add(1, Ordering::Relaxed);
         return u.hydrate_fail_stub;
     }
@@ -1901,6 +2187,11 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
         a
     };
     if in_thread_exit() && !owner::is_owner() {
+        // The owner compiles for this thread, and a clear of the cache needs the owner to end: the
+        // wait for one is here, before the request (as in `compile_slot_on_stack_inner`).
+        let Some(_cache) = crate::cache::clear_gate().work(|| u.pool_call_stopped()) else {
+            return u.failed_hydration_target();
+        };
         // A prepared image can serve destructors after an attach too.
         // Elect the flight on the caller, before entering the owner.
         if let Some(at) = unsafe { pool_demand::demand_post_attach(up as *mut Unit, slot as u32) } {
@@ -1947,8 +2238,7 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
                 return park_compile_error(up, slot as u32);
             }
             Ok(a) => {
-                let a = note_call(a);
-                return unsafe { ahead_o3_first_call(up as *mut Unit, slot as u32, a) };
+                return note_call(a);
             }
             Err(p) if crate::preempt::is_cancelled(&*p) && cancelled < COMPILE_CANCEL_RETRIES => cancelled += 1,
             Err(p) => return compile_failed_stub(up, slot as u32, &*p),
@@ -2006,10 +2296,11 @@ pub(crate) fn unit_areas() -> Option<[u64; 5]> {
     }
 }
 
-/// Is `pc` in the unit's code memory (functions, stubs, glue)? Lock-free: the bounds are fixed
-/// once the unit exists (os::fault's Windows handler asks before anything else).
+/// Is `pc` in the unit's code memory (functions, stubs, glue), or in the code that units share
+/// (slab_load.rs)? Lock-free: the bounds are fixed once the unit exists (os::fault's Windows
+/// handler asks before anything else).
 pub(crate) fn in_jit_code(pc: u64) -> bool {
-    unsafe { !cur_unit().is_null() && pc >= (*cur_unit()).exec_base && pc - (*cur_unit()).exec_base < (*cur_unit()).exec_size }
+    unsafe { !cur_unit().is_null() && (pc >= (*cur_unit()).exec_base && pc - (*cur_unit()).exec_base < (*cur_unit()).exec_size || slab_load::in_resident_code(pc)) }
 }
 
 /// The frame pointer of the JIT frame whose call returns to `ret`, from its stack pointer there
@@ -2116,6 +2407,7 @@ pub(super) unsafe fn on_fault_locked(f: &os::fault::Fault, hooks: &os::fault::Ho
     use os::fault::{Action, Kind};
     let (pc, fault) = (f.pc, f.addr);
     if f.kind == Kind::Watchdog {
+        if let Some(left) = leave_shared_code(f) { return left; }
         // hang watchdog: only act when JIT code is running and not inside the compiler
         if cur_unit().is_null() || *ctx_ptr() == 0 || !in_jit_code(pc) {
             return Action::Ignore;
@@ -2454,5 +2746,143 @@ impl Unit {
         let _k = crate::zone_alloc::kept();
         m.push((me, target, at));
         Some(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A way back is turned where a frame has it, and no other word that looks like one is written.
+    #[test]
+    fn only_the_ways_back_of_live_frames_are_turned() {
+        const SHARED: std::ops::Range<u64> = 0x1000..0x2000;
+        const OWN: u64 = 0x5000;
+        const NATIVE: u64 = 0x7000;
+        const TO: u64 = 0x9000;
+        const LIMIT: u64 = 48;
+        let shared = |ret| SHARED.contains(&ret);
+        let enter = x64::ENTER_FRAME as u64;
+        // Three frames up to the entry's. Their callees' records: [caller's fp, way back].
+        let run = |change: &dyn Fn(&mut [u64; 64], u64), turn: &dyn Fn(u64)| {
+            let mut words = [0u64; 64];
+            let base = words.as_ptr() as u64;
+            for (fp, next, ret) in [(46, base + 8 * LIMIT + enter, OWN), (36, base + 8 * 46, 0x1100), (26, base + 8 * 36, OWN)] {
+                (words[fp], words[fp + 1]) = (next, ret);
+            }
+            // a list of ways back, as a backtrace keeps, and a lone one in the native callee's frame
+            words[28..32].copy_from_slice(&[0x1100, 0x1200, OWN, 0x1100]);
+            words[10] = 0x1200;
+            change(&mut words, base);
+            let before = words;
+            turn(std::hint::black_box(&mut words).as_mut_ptr() as u64);
+            (0..64).filter(|&i| before[i] != words[i]).map(|i| (i, words[i])).collect::<Vec<_>>()
+        };
+        let none = |_: &mut [u64; 64], _| {};
+        // By the records: of the whole chain alone.
+        // SAFETY: the words are this test's, and the walk stays in them.
+        let records = |sp: u64, fp: u64| move |base: u64| unsafe { super::turn_recorded_ways_back(base + 8 * sp, base + 8 * fp, base + 8 * LIMIT, TO, shared) };
+        assert_eq!(run(&none, &records(4, 26)), [(37, TO)]);
+        assert_eq!(run(&|w, _| w[46] = 0, &records(4, 26)), vec![], "records that do not go up to the entry");
+        assert_eq!(run(&|w, b| w[20] = b + 8 * 28, &records(4, 20)), vec![], "a register that native code has for itself");
+        // SAFETY: as above. The frame pointer is no address of the stack.
+        assert_eq!(run(&none, &|base| unsafe { super::turn_recorded_ways_back(base, !7, base + 8 * LIMIT, TO, shared) }), vec![], "the last address");
+
+        // By steps: a native callee has no record. Its way back is in word 12, and it kept the frame
+        // pointer of its caller, whose call left the stack pointer at word 13.
+        // SAFETY: as above.
+        let steps = |native: Option<u64>| move |base: u64| unsafe {
+            let step = |at: Frame, top: bool| {
+                assert_eq!(top, at.pc == NATIVE);
+                if top { return native.map(|sp| Frame { pc: *((base + 8 * sp - 8) as *const u64), sp: base + 8 * sp, fp: at.fp }); }
+                let record = at.fp as *const u64;
+                (at.fp >= at.sp && at.fp + 16 <= base + 8 * LIMIT).then(|| Frame { pc: *record.add(1), sp: at.fp + 16, fp: *record })
+            };
+            super::turn_walked_ways_back(Frame { pc: NATIVE, sp: base + 8 * 4, fp: base + 8 * 26 }, base + 8 * LIMIT, TO, shared, step)
+        };
+        let called = |w: &mut [u64; 64], _: u64| w[12] = 0x1200;
+        assert_eq!(run(&called, &steps(Some(13))), [(12, TO), (37, TO)]);
+        assert_eq!(run(&called, &steps(None)), vec![], "a native frame that no table tells of");
+        assert_eq!(run(&|w, b| { called(w, b); w[36] = 0; }, &steps(Some(13))), vec![], "a frame that leads nowhere");
+        // A function pointer that a frame keeps, where a call from there would have its way back if its
+        // frame were the entry's: 0x1300 is in a function whose frame is that far above such a word.
+        let distance = |ret: u64| match ret { 0x1300 => 8 * (LIMIT - 41) + enter, _ => unreachable!() };
+        let decoy = |w: &mut [u64; 64], b: u64| {
+            called(w, b);
+            w[40] = 0x1300;
+            assert_eq!(b + 8 * 41 + distance(w[40]), b + 8 * LIMIT + enter);
+        };
+        assert_eq!(run(&decoy, &steps(Some(13))), [(12, TO), (37, TO)], "a saved function pointer");
+    }
+
+    /// Run with no harness: nothing but a lock sets std's hook.
+    const LOCKS: &str = r#"
+#![feature(panic_internals, core_intrinsics)]
+use core::panicking::UNWINDS;
+use std::sync::{atomic::Ordering, Mutex};
+static HELD: Mutex<u64> = Mutex::new(0);
+static IN_DROP: Mutex<u64> = Mutex::new(0);
+struct LocksInDrop;
+impl Drop for LocksInDrop { fn drop(&mut self) { *IN_DROP.lock().unwrap() += 1; } }
+pub fn state(io: &mut [u64; 4]) {
+    io[0] = UNWINDS.load(Ordering::Relaxed) as u64;
+    io[1] = HELD.is_poisoned() as u64;
+    io[2] = IN_DROP.is_poisoned() as u64;
+}
+pub fn lock(io: &mut [u64; 4]) { io[3] = *IN_DROP.lock().unwrap(); }
+pub fn divide_unlocked(io: &mut [u64; 4]) { let _d = LocksInDrop; io[3] = 1 / io[3]; }
+pub fn divide_held(io: &mut [u64; 4]) { let _g = HELD.lock().unwrap(); io[3] = 1 / io[3]; }
+pub fn abort_held(_io: &mut [u64; 4]) { let _g = HELD.lock().unwrap(); unsafe { core::intrinsics_rt::abort() } }
+"#;
+    const UNKNOWN: u64 = 0;
+    const NONE: u64 = 1;
+    const SEEN: u64 = 2;
+
+    fn locks() -> (Box<Unit>, u32) {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        crate::borrowck::lazy::disable_gandalf();
+        let path = std::env::temp_dir().join(format!("relax-unwind-locks-{}.rs", std::process::id()));
+        std::fs::write(&path, LOCKS).unwrap();
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "locks", false).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        (Unit::new(prog, tcx, core), krate)
+    }
+
+    /// Runs the program's fn `name`: its panic's message, or its `io`.
+    fn run(u: &mut Unit, krate: u32, name: &str) -> Result<[u64; 4], String> {
+        let def = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == name).unwrap();
+        let up = u as *mut Unit;
+        let entry = owner::call(owner::Class::Program, || unsafe { let id = (*up).fn_id(FnKey::Inst(def, vec![])); (*up).entry(id) });
+        let mut io = [0; 4];
+        // SAFETY: the live unit owns the entry, whose one argument is `io`.
+        unsafe { call_jit(up, entry, &mut io as *mut _ as u64) }.map_err(|p| p.message)?;
+        Ok(io)
+    }
+
+    #[test]
+    fn a_panic_before_the_first_lock_leaves_locks_asking() {
+        isolated_test!(a_panic_before_the_first_lock_leaves_locks_asking);
+        let (mut u, krate) = locks();
+        assert_eq!(run(&mut u, krate, "state").unwrap(), [UNKNOWN, 0, 0, 0]);
+        assert!(run(&mut u, krate, "divide_unlocked").unwrap_err().contains("divide by zero"));
+        assert_eq!(u.panic_hook.load(Ordering::SeqCst), 0, "the panic found no hook");
+        // the lock its drop took is not poisoned, and the next one hears of the panic
+        assert_eq!(run(&mut u, krate, "lock").unwrap()[3], 1);
+        assert_eq!(run(&mut u, krate, "state").unwrap(), [SEEN, 0, 0, 0]);
+        assert!(run(&mut u, krate, "divide_held").is_err());
+        assert_eq!(run(&mut u, krate, "state").unwrap(), [SEEN, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_first_abort_poisons_the_lock_held() {
+        isolated_test!(a_first_abort_poisons_the_lock_held);
+        let (mut u, krate) = locks();
+        run(&mut u, krate, "lock").unwrap();
+        assert_eq!(run(&mut u, krate, "state").unwrap(), [NONE, 0, 0, 0]);
+        assert_eq!(run(&mut u, krate, "abort_held").unwrap_err(), "abort");
+        assert_eq!(run(&mut u, krate, "state").unwrap(), [SEEN, 1, 0, 0]);
     }
 }

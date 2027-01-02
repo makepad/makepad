@@ -28,32 +28,33 @@ const W: IntTy = IntTy { bits: 64, signed: false };
 const T: usize = 40;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// m(n, seed): acc = seed; k = seed | 1; r = seed * 7; `outer` enclosing loops of one trip each,
-/// the innermost entering through a block that runs a burst too (acc ^= burst(acc): no register
+/// the innermost entering through a block that runs three bursts too (acc ^= burst(acc): no register
 /// there, the hot loop's entry load goes to the end of the entry block the loop split makes), around
-/// the hot loop `i = 0; while i < n { y = (acc ^ k) + i; i += 1; if i & 3 == 0 { acc =
+/// the hot loop `i = 0; while i < n { y = (acc ^ k) + i + 4 * g; i += 1; if i & 3 == 0 { acc =
 /// burst(y) } else { acc = y } }`; then r folded into acc six times. The burst's temporaries,
 /// each read three times, need every register and outweigh k (k spills); the hot path's latch is
-/// `acc = y` alone. Returns the function and its sampled block frequencies (the hot path 1, the
+/// `acc = y` alone. g = seed * 11 is read four times per iteration: it spills over the whole
+/// nest, and its piece of the hot loop goes before the burst's temporaries. Returns the function and its sampled block frequencies (the hot path 1, the
 /// burst 1/4, the rest never sampled).
 fn build(outer: usize) -> (Func, Vec<f32>) {
     let mut f = Func::new("region_hot_loop".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let b0 = f.block();
     let hs: Vec<u32> = (0..outer).map(|_| f.block()).collect();
     let ls: Vec<u32> = (0..outer).map(|_| f.block()).collect();
     let (b1, b2, b3, b4, fin, e) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let (acc, k, r, i) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    let (acc, k, r, i, g) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let js: Vec<VReg> = (0..outer).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, b0, Inst::Mov(acc, seed));
     push(&mut f, b0, Inst::IBinI(IOp::Or, W, k, seed, 1));
     push(&mut f, b0, Inst::IBinI(IOp::Mul, W, r, seed, 7));
+    push(&mut f, b0, Inst::IBinI(IOp::Mul, W, g, seed, 11));
     for &j in &js {
         push(&mut f, b0, Inst::Iconst(j, 0));
     }
@@ -77,8 +78,10 @@ fn build(outer: usize) -> (Func, Vec<f32>) {
         f.blocks[ls[d] as usize].term = Term::Jump(hs[d]);
     }
     if outer > 0 {
-        let q = burst(&mut f, e, acc, 5);
-        push(&mut f, e, Inst::IBin(IOp::Xor, W, acc, acc, q));
+        for base in [5, 6, 7] {
+            let q = burst(&mut f, e, acc, base);
+            push(&mut f, e, Inst::IBin(IOp::Xor, W, acc, acc, q));
+        }
         let c = f.vreg(Cls::I);
         push(&mut f, e, Inst::ICmp(Cond::Lt, false, c, i, n));
         f.blocks[e as usize].term = Term::Branch(c, b1, ls[outer - 1]);
@@ -91,6 +94,9 @@ fn build(outer: usize) -> (Func, Vec<f32>) {
     let (x, y, bits, z) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b2, Inst::IBin(IOp::Xor, W, x, acc, k));
     push(&mut f, b2, Inst::IBin(IOp::Add, W, y, x, i));
+    for _ in 0..4 {
+        push(&mut f, b2, Inst::IBin(IOp::Add, W, y, y, g));
+    }
     push(&mut f, b2, Inst::IBinI(IOp::Add, W, i, i, 1));
     push(&mut f, b2, Inst::IBinI(IOp::And, W, bits, i, 3));
     push(&mut f, b2, Inst::ICmpI(Cond::Eq, false, z, bits, 0));
@@ -105,7 +111,7 @@ fn build(outer: usize) -> (Func, Vec<f32>) {
         push(&mut f, fin, Inst::IBinI(IOp::Rotl, W, u, acc, 3));
         push(&mut f, fin, Inst::IBin(IOp::Xor, W, acc, u, r));
     }
-    f.blocks[fin as usize].term = Term::Ret(vec![acc]);
+    f.blocks[fin as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     let mut freq = vec![0.0f32; f.blocks.len()];
     for b in [b1, b2, b3] {
@@ -147,11 +153,13 @@ fn burst_ref(y: u64, base: u64) -> u64 {
 fn reference(n: u64, seed: u64, outer: usize) -> u64 {
     let (mut acc, k, r) = (seed, seed | 1, seed.wrapping_mul(7));
     if outer > 0 {
-        acc ^= burst_ref(acc, 5);
+        for base in [5, 6, 7] {
+            acc ^= burst_ref(acc, base);
+        }
     }
     let mut i = 0u64;
     while i < n {
-        let y = (acc ^ k).wrapping_add(i);
+        let y = (acc ^ k).wrapping_add(i).wrapping_add(seed.wrapping_mul(44));
         i += 1;
         if i & 3 == 0 {
             acc = burst_ref(y, 3);
@@ -191,9 +199,9 @@ fn hot_path_holds_the_spilled_value() {
         // the hot path in the allocated function (the loop split may add and reorder blocks): the
         // body (i & 3), its predecessor (the header) and its move-only successor (the latch)
         let body = h.blocks.iter().position(|b| b.insts.iter().any(|i| matches!(i, Inst::IBinI(IOp::And, _, _, _, 3)))).unwrap();
-        let head = (0..h.blocks.len()).find(|&b| h.blocks[b].term.succs().any(|s| s as usize == body)).unwrap();
-        let latch = h.blocks[body].term.succs().map(|s| s as usize).find(|&s| matches!(h.blocks[s].term, Term::Jump(t) if t as usize == head) && h.blocks[s].insts.iter().all(|i| matches!(i, Inst::Mov(..)))).unwrap();
-        let (xi, kk) = h.blocks[body].insts.iter().enumerate().find_map(|(ii, i)| if let Inst::IBin(IOp::Xor, _, _, _, b) = i { Some((ii, *b)) } else { None }).unwrap();
+        let head = (0..h.blocks.len()).find(|&b| h.blocks[b].term.succs(&h.ops).any(|s| s as usize == body)).unwrap();
+        let latch = h.blocks[body].term.succs(&h.ops).map(|s| s as usize).find(|&s| matches!(h.blocks[s].term, Term::Jump(t) if t as usize == head) && h.blocks.insts(s).iter().all(|i| matches!(i, Inst::Mov(..)))).unwrap();
+        let (xi, kk) = h.blocks.insts(body).iter().enumerate().find_map(|(ii, i)| if let Inst::IBin(IOp::Xor, _, _, _, b) = i { Some((ii, *b)) } else { None }).unwrap();
         assert!(matches!(al.loc[kk.0 as usize], Loc::Stack(_)), "outer {}: the fixture needs k spilled: {:?}", outer, al.loc[kk.0 as usize]);
         if outer > 0 {
             assert!(g.is_some(), "outer {}: the fixture needs the loop split's made blocks", outer);

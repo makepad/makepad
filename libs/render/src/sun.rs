@@ -343,9 +343,9 @@ impl SunLight {
     /// duplication (the cube family). Same values as [`Self::write_into`],
     /// different destination — so "one sun" still holds.
     pub fn write_uniforms(&self, cx: &Cx, vars: &mut DrawVars) {
-        vars.set_uniform(cx, live_id!(sun_color), &[self.color.x, self.color.y, self.color.z]);
-        vars.set_uniform(cx, live_id!(sun_sky), &[self.sky.x, self.sky.y, self.sky.z]);
-        vars.set_uniform(cx, live_id!(sun_ground), &[self.ground.x, self.ground.y, self.ground.z]);
+        vars.set_uniform(cx, id!(sun_color), &[self.color.x, self.color.y, self.color.z]);
+        vars.set_uniform(cx, id!(sun_sky), &[self.sky.x, self.sky.y, self.sky.z]);
+        vars.set_uniform(cx, id!(sun_ground), &[self.ground.x, self.ground.y, self.ground.z]);
     }
 
     /// Horizontal (ground-plane) part of the sun direction, unit length.

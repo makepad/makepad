@@ -286,6 +286,9 @@ impl Epoch {
         if !can_promote || tiers.heat.fetch_add(1, Ordering::Relaxed) < 31 { return Some(base); }
         let kernel = tiers.kernel.get_or_init(|| {
             let code = lower::compile(self, idx, false)?;
+            // Generated code calls through a slot without `sync_published`: only the thread that
+            // runs the module's one store promotes, and one that gets the store later comes in
+            // through `call_entry`.
             if let Some(ptr) = code.fast {
                 self.slots[idx].fast_ptr.store(ptr, Ordering::Relaxed);
                 self.slots[idx].frame_bytes.store(code.fast_frame_bytes, Ordering::Release);

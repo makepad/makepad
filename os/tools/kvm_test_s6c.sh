@@ -59,7 +59,7 @@ UNDEFINED="$SRC/undefined.txt"
 AVX="$SRC/avx.txt"
 mkdir "$EMIT"
 new_locks=()
-for crate in kernel jit_host platforms/x86_64/nv_sass platforms/x86_64/nv kvm_run; do
+for crate in kernel relax_host platforms/x86_64/nv_sass platforms/x86_64/nv kvm_run; do
   if [[ ! -e "$OS/$crate/Cargo.lock" ]]; then new_locks+=("$OS/$crate/Cargo.lock"); fi
 done
 finish() {
@@ -100,21 +100,21 @@ done
 (cd "$OS/kvm_run"  && RUSTFLAGS="-D warnings" cargo build --offline --release --target-dir "$VMM_TARGET")
 # This gate inspects the linked HAL symbols with nm. Keep them in the
 # selftest image only, leaving the shipping profile's strip policy intact.
-(cd "$OS/jit_host" && CARGO_PROFILE_RELEASE_STRIP=none cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$OS/relax_host" && CARGO_PROFILE_RELEASE_STRIP=none cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   VMM="$(find "$VMM_TARGET" -maxdepth 3 -type f -name makepad-kvm -path '*/release/*' | head -n 1)"
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$KERNEL" || { echo "ERROR: the kernel was not built under $PROD_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 # Checkpoint 1, and the static audits of the earlier gates. makepad-hal is in the image, and
 # nothing of a desktop came with it.
-(cd "$OS/jit_host" && cargo tree --target x86_64-unknown-linux-gnu --prefix none) | sed 's/ (.*//' | sort -u > "$TREE"
+(cd "$OS/relax_host" && cargo tree --target x86_64-unknown-linux-gnu --prefix none) | sed 's/ (.*//' | sort -u > "$TREE"
 grep -q '^makepad-hal ' "$TREE" || fail "makepad-hal is not in the image's dependency tree"
 # Cx uses the input and serialization types in makepad-studio-protocol. Its
 # dependencies still pass through the same desktop audit.
@@ -122,7 +122,7 @@ DESKTOP="$(grep -vE '^makepad-studio-protocol v[0-9]' "$TREE" | grep -iE 'waylan
 test -z "$DESKTOP" || fail "the image's dependency tree has desktop crates: $DESKTOP"
 test "$(nm "$JIT" | grep -c makepad_hal)" -gt 0 || fail "the image holds no makepad-hal symbol"
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
   /^ *[0-9a-f]+:/ {
@@ -135,7 +135,7 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     plain = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
     if (line ~ /[yz]mm[0-9]/ || (m ~ /^v/ && !plain)) print "AVX " fn " " line
   }' > "$AVX"
-test ! -s "$AVX" || fail "makepad-jit holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
+test ! -s "$AVX" || fail "makepad-relax holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
 test -z "$(grep -rnE '^[[:space:]]*#!\[feature\(' --include='*.rs' "$OS" || true)" || fail "nightly feature"
 bash "$TOOLS/check_no_simd.sh" "$KERNEL"
 HAL_LINKS="[PASS] s6c_hal_links_no_desktop_ok ($(wc -l < "$TREE" | tr -d ' ') crates in the image's tree with makepad-hal and no window system, Vulkan, D-Bus or accessibility bus; 0 undefined symbols, 0 AVX instructions)"

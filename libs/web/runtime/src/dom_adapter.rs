@@ -51,12 +51,11 @@ pub(crate) fn pragma_language(dom: &Dom, doc: NodeId) -> Option<String> {
     })
 }
 
-/// The element's own language attribute (HTML §3.2.6.2): `lang` in the XML namespace first
-/// (`xml:lang`, however script set it), then an `xml:lang` the parser kept unnamespaced, then `lang`.
-fn element_lang(data: &ElementData) -> Option<&str> {
+/// An XML namespace attribute wins. A literal `xml:lang` in HTML has no
+/// namespace and does not declare the element's language.
+pub(crate) fn element_lang(data: &ElementData, html: bool) -> Option<&str> {
     let xml = data.attrs.iter().find(|a| a.ns == AttrNamespace::Xml && (a.name == "lang" || a.name == "xml:lang"));
-    xml.or_else(|| data.attrs.iter().find(|a| a.name == "xml:lang"))
-        .or_else(|| data.attrs.iter().find(|a| a.ns == AttrNamespace::None && a.name == "lang"))
+    xml.or_else(|| data.attrs.iter().find(|a| html && a.ns == AttrNamespace::None && a.name == "lang"))
         .map(|a| a.value.as_str())
 }
 
@@ -69,7 +68,10 @@ pub(crate) fn directionality(dom: &Dom, el: NodeId) -> Direction {
             if dir.eq_ignore_ascii_case("ltr") { return Direction::Ltr; }
             if dir.eq_ignore_ascii_case("rtl") { return Direction::Rtl; }
             if dir.eq_ignore_ascii_case("auto") || data.tag == "bdi" {
-                return auto_direction(dom, cur, data).unwrap_or(Direction::Ltr);
+                match auto_direction(dom, cur, data) {
+                    AutoDirection::Resolved(dir) => return dir,
+                    AutoDirection::Host(host) => { cur = host; continue; }
+                }
             }
             // A telephone field without `dir` is left to right.
             if data.tag == "input" && input_type(data) == "tel" { return Direction::Ltr; }
@@ -79,33 +81,45 @@ pub(crate) fn directionality(dom: &Dom, el: NodeId) -> Direction {
     }
 }
 
+enum AutoDirection {
+    Resolved(Direction),
+    Host(NodeId),
+}
+
 /// The first strong character of a control's value, else of the text below `el`
 /// that has no direction of its own.
-fn auto_direction(dom: &Dom, el: NodeId, data: &ElementData) -> Option<Direction> {
+fn auto_direction(dom: &Dom, el: NodeId, data: &ElementData) -> AutoDirection {
     let textual = data.tag == "textarea" || data.tag == "input" && matches!(input_type(data).as_str(),
         "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "submit" | "reset" | "button");
     if textual {
-        return first_strong(&control_value(dom, el));
+        return AutoDirection::Resolved(first_strong(&control_value(dom, el)).unwrap_or(Direction::Ltr));
     }
-    let mut stack: Vec<NodeId> = dom.children(el).collect();
+    // A slot's own direction uses its assigned nodes, then fallback content
+    // only when none are assigned. Ancestors never inspect the flattened tree.
+    let mut stack = if data.tag == "slot" { dom.assigned_nodes(el, false) } else { Vec::new() };
+    if stack.is_empty() { stack.extend(dom.children(el)); }
     stack.reverse();
     while let Some(n) = stack.pop() {
         match dom.node(n).map(|n| &n.data) {
             Some(NodeData::Text(text)) => {
-                if let Some(dir) = first_strong(text) { return Some(dir); }
+                if let Some(dir) = first_strong(text) { return AutoDirection::Resolved(dir); }
             }
             Some(NodeData::Element(e)) => {
-                let own_dir = e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|v| d.eq_ignore_ascii_case(v)));
-                if !own_dir && !matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea") {
-                    let from = stack.len();
-                    stack.extend(dom.children(n));
-                    stack[from..].reverse();
+                if e.ns == Namespace::Html {
+                    let own_dir = e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|v| d.eq_ignore_ascii_case(v)));
+                    if own_dir || matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea") { continue; }
+                    if e.tag == "slot" {
+                        if let Some(host) = dom.shadow_host(dom.subtree_root(n)) { return AutoDirection::Host(host); }
+                    }
                 }
+                let from = stack.len();
+                stack.extend(dom.children(n));
+                stack[from..].reverse();
             }
             _ => {}
         }
     }
-    None
+    AutoDirection::Resolved(Direction::Ltr)
 }
 
 fn first_strong(text: &str) -> Option<Direction> {
@@ -404,7 +418,8 @@ impl SelectorElement for DomElement<'_> {
 
     #[inline]
     fn lang(&self) -> Option<&str> {
-        element_lang(self.data()?)
+        let data = self.data()?;
+        element_lang(data, data.ns == Namespace::Html)
     }
 
     #[inline]

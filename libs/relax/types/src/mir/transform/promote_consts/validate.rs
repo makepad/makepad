@@ -24,7 +24,8 @@ struct Validator<'a> {
 impl Validator<'_> {
     fn validate_candidate(&mut self, candidate: Candidate) -> Result<(), Unpromotable> {
         let StmtOrTerm::Stmt(statement) = stmt_at(self.ccx.body, candidate.location) else { unreachable!("candidate is not a statement") };
-        let StatementKind::Assign(_, Rvalue::Ref(_, kind, place)) = &statement.kind else { unreachable!("candidate is not a borrow") };
+        let StatementKind::Assign(_, rvalue) = statement.kind else { unreachable!("candidate is not a borrow") };
+        let Rvalue::Ref(_, kind, place) = &self.ccx.body.arena[rvalue] else { unreachable!("candidate is not a borrow") };
 
         // We can only promote interior borrows of promotable temps (non-temps don't get promoted
         // anyway).
@@ -36,7 +37,7 @@ impl Validator<'_> {
 
         // We do not check all the projections (they do not get promoted anyway), but we do stay away
         // from promoting anything involving a dereference.
-        if self.ccx.body.projs.is_indirect(place.proj) {
+        if self.ccx.body.arena.projs.is_indirect(place.proj) {
             return Err(Unpromotable);
         }
 
@@ -51,11 +52,11 @@ impl Validator<'_> {
         let ccx = self.ccx;
         match stmt_at(ccx.body, loc) {
             StmtOrTerm::Stmt(statement) => {
-                let StatementKind::Assign(_, rhs) = &statement.kind else { unreachable!("{statement:?} is not an assignment") };
-                in_rvalue::<Q, _>(ccx, &mut |l| self.qualif_local::<Q>(l), rhs)
+                let StatementKind::Assign(_, rhs) = statement.kind else { unreachable!("{statement:?} is not an assignment") };
+                in_rvalue::<Q, _>(ccx, &mut |l| self.qualif_local::<Q>(l), &ccx.body.arena[rhs])
             }
             StmtOrTerm::Term(terminator) => {
-                assert!(matches!(terminator.kind, TerminatorKind::Call { .. }));
+                assert!(matches!(terminator.kind, TerminatorKind::Call(_)));
                 let return_ty = ccx.body.local_decls.ty(local);
                 Q::in_any_value_of_ty(ccx, return_ty)
             }
@@ -79,12 +80,15 @@ impl Validator<'_> {
         let ccx = self.ccx;
         let ok = match stmt_at(ccx.body, loc) {
             StmtOrTerm::Stmt(statement) => {
-                let StatementKind::Assign(_, rhs) = &statement.kind else { unreachable!("{statement:?} is not an assignment") };
-                self.validate_rvalue(rhs)
+                let StatementKind::Assign(_, rhs) = statement.kind else { unreachable!("{statement:?} is not an assignment") };
+                self.validate_rvalue(&ccx.body.arena[rhs])
             }
             StmtOrTerm::Term(terminator) => match &terminator.kind {
-                TerminatorKind::Call { func, args, .. } => self.validate_call(func, args, loc.block),
-                TerminatorKind::Yield { .. } => Err(Unpromotable),
+                TerminatorKind::Call(call) => {
+                    let CallTerm { func, args, .. } = &ccx.body.arena[*call];
+                    self.validate_call(func, &ccx.body.arena[*args], loc.block)
+                },
+                TerminatorKind::Yield(_) => Err(Unpromotable),
                 kind => unreachable!("{kind:?} not promotable"),
             },
         };
@@ -99,7 +103,7 @@ impl Validator<'_> {
 
     fn validate_place(&mut self, place: &Place) -> Result<(), Unpromotable> {
         let ccx = self.ccx;
-        let Some((place_base, elem)) = last_projection(&ccx.body.projs, place) else {
+        let Some((place_base, elem)) = last_projection(&ccx.body.arena.projs, place) else {
             return self.validate_local(place.local);
         };
 
@@ -124,7 +128,9 @@ impl Validator<'_> {
                     }
                     let TempState::Defined { location, .. } = self.temps[place_base.local.0 as usize] else { return None };
                     let StmtOrTerm::Stmt(def_stmt) = stmt_at(ccx.body, location) else { return None };
-                    let StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) = &def_stmt.kind else { return None };
+                    let StatementKind::Assign(_, rvalue) = def_stmt.kind else { return None };
+                    let Rvalue::Use(Operand::Constant(c)) = ccx.body.arena[rvalue] else { return None };
+                    let c = &ccx.body.arena[c];
                     let did = c.const_.check_static_ptr(&ccx.body.allocs)?;
                     // Evaluating a promoted may not read statics except if it got promoted from a
                     // static (this is a CTFE check). So we can only promote static accesses inside
@@ -142,7 +148,9 @@ impl Validator<'_> {
                 let ok = (|| {
                     let TempState::Defined { location: loc, .. } = self.temps[local.0 as usize] else { return None };
                     let StmtOrTerm::Stmt(statement) = stmt_at(ccx.body, loc) else { return None };
-                    let StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) = &statement.kind else { return None };
+                    let StatementKind::Assign(_, rvalue) = statement.kind else { return None };
+                    let Rvalue::Use(Operand::Constant(c)) = ccx.body.arena[rvalue] else { return None };
+                    let c = &ccx.body.arena[c];
                     if !should_evaluate_for_promotion_checks(ccx, &c.const_) {
                         return None;
                     }
@@ -184,7 +192,7 @@ impl Validator<'_> {
             // The qualifs for a constant (e.g. `HasMutInterior`) are checked in `validate_rvalue` upon
             // access.
             Operand::Constant(c) => {
-                if let Some(def_id) = c.const_.check_static_ptr(&ccx.body.allocs) {
+                if let Some(def_id) = ccx.body.arena[*c].const_.check_static_ptr(&ccx.body.allocs) {
                     // Only allow statics (not consts) to refer to other statics.
                     let is_static = matches!(ccx.const_kind, Some(ConstContext::Static(_)));
                     if !is_static {
@@ -268,6 +276,7 @@ impl Validator<'_> {
             }
 
             Rvalue::BinaryOp(op, operands) => {
+                let arena = &ccx.body.arena;
                 let (lhs, rhs) = (&operands.0, &operands.1);
                 let lhs_ty = operand_ty(ccx, lhs);
 
@@ -285,7 +294,7 @@ impl Validator<'_> {
                             let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
                             // Integer division: the RHS must be a non-zero const.
                             let rhs_val = match rhs {
-                                Operand::Constant(rhs_c) if should_evaluate_for_promotion_checks(ccx, &rhs_c.const_) => match try_eval_scalar(ccx, &rhs_c.const_) {
+                                Operand::Constant(rhs_c) if should_evaluate_for_promotion_checks(ccx, &arena[*rhs_c].const_) => match try_eval_scalar(ccx, &arena[*rhs_c].const_) {
                                     // for the zero test, int vs uint does not matter
                                     Some((rhs_val, _)) if rhs_val & mask != 0 => rhs_val & mask,
                                     // value not known or 0 -- not okay
@@ -297,7 +306,7 @@ impl Validator<'_> {
                             if signed && rhs_val == mask {
                                 // The RHS is -1, so we have to be careful. But is the LHS int::MIN?
                                 let lhs_ok = match lhs {
-                                    Operand::Constant(lhs_c) if should_evaluate_for_promotion_checks(ccx, &lhs_c.const_) => match try_eval_scalar(ccx, &lhs_c.const_) {
+                                    Operand::Constant(lhs_c) if should_evaluate_for_promotion_checks(ccx, &arena[*lhs_c].const_) => match try_eval_scalar(ccx, &arena[*lhs_c].const_) {
                                         Some((lhs_val, _)) => lhs_val & mask != 1u128 << (bits - 1),
                                         None => false,
                                     },
@@ -344,7 +353,7 @@ impl Validator<'_> {
             Rvalue::RawPtr(_, place) => {
                 // We accept `&raw *`, i.e., raw reborrows -- creating a raw pointer is no problem,
                 // only using it is.
-                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.projs, place) {
+                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.arena.projs, place) {
                     let base_ty = place_ty(ccx, &place_base);
                     if let TyKind::Ref(..) = ccx.tcx.tys.kind(base_ty) {
                         return self.validate_place(&place_base);
@@ -356,7 +365,7 @@ impl Validator<'_> {
             Rvalue::Ref(_, kind, place) => {
                 // Special-case reborrows to be more like a copy of the reference.
                 let mut place_simplified = place.clone();
-                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.projs, &place_simplified) {
+                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.arena.projs, &place_simplified) {
                     let base_ty = place_ty(ccx, &place_base);
                     if let TyKind::Ref(..) = ccx.tcx.tys.kind(base_ty) {
                         place_simplified = place_base;
@@ -371,7 +380,7 @@ impl Validator<'_> {
             }
 
             Rvalue::Aggregate(_, operands) => {
-                for o in operands {
+                for o in &ccx.body.arena[*operands] {
                     self.validate_operand(o)?;
                 }
             }
@@ -392,17 +401,17 @@ impl Validator<'_> {
             safe_blocks[safe_block] = true;
             // Let's see if we can find another safe block.
             safe_block = match body.basic_blocks[safe_block].terminator.as_ref().map(|t| &t.kind) {
-                Some(TerminatorKind::Goto { target }) => target.0 as usize,
-                Some(TerminatorKind::Call { target: Some(target), .. }) | Some(TerminatorKind::Drop { target, .. }) => {
-                    // This calls a function or the destructor. `target` does not get executed if the
-                    // callee loops or panics. But in both cases the const already fails to evaluate,
-                    // so we are fine considering `target` a safe block for promotion.
-                    target.0 as usize
-                }
-                Some(TerminatorKind::Assert { target, .. }) => {
-                    // Similar to above, we only consider successful execution.
-                    target.0 as usize
-                }
+                Some(&TerminatorKind::Goto { target }) => target.0 as usize,
+                // This calls a function or the destructor. `target` does not get executed if the
+                // callee loops or panics. But in both cases the const already fails to evaluate,
+                // so we are fine considering `target` a safe block for promotion.
+                Some(&TerminatorKind::Call(call)) => match body.arena[call].target {
+                    Some(target) => target.0 as usize,
+                    None => break,
+                },
+                Some(&TerminatorKind::Drop(id)) => body.arena[id].target.0 as usize,
+                // Similar to above, we only consider successful execution.
+                Some(&TerminatorKind::Assert(id)) => body.arena[id].target.0 as usize,
                 _ => {
                     // No next safe block.
                     break;
@@ -489,10 +498,10 @@ fn should_evaluate_for_promotion_checks(ccx: &ConstCx<'_>, constant: &Const) -> 
 /// `try_eval_scalar_int`: the bits and byte size of a scalar constant.
 fn try_eval_scalar(ccx: &ConstCx<'_>, constant: &Const) -> Option<(u128, u8)> {
     match constant {
-        Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), _) => Some((*bits, *size)),
+        Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) => Some((int.bits(), int.size)),
         Const::Unevaluated { def, args, promoted: None, .. } => {
-            let tree = ccx.tcx.const_eval_resolve(ccx.prog, ccx.env, *def, args).ok()?;
-            let leaf = tree.try_to_leaf()?;
+            let tree = ccx.tcx.const_eval_resolve(ccx.prog, ccx.env, *def, ccx.tcx.tys.list(*args)).ok()?;
+            let leaf = tree.try_to_leaf(&ccx.tcx.tys)?;
             Some((leaf.to_bits(leaf.size()), leaf.size()))
         }
         _ => None,

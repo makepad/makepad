@@ -98,8 +98,8 @@ impl Tokenizer {
                 Some(c) if is_ws(c) => self.state = S::BeforeAttributeName,
                 Some('/') => self.state = S::SelfClosingStartTag,
                 Some('>') => self.emit_tag(),
-                Some('\0') => self.tag.name.push('\u{FFFD}'),
-                Some(c) => self.tag.name.push(c.to_ascii_lowercase()),
+                Some('\0') => self.tag_name.push('\u{FFFD}'),
+                Some(c) => self.tag_name.push(c.to_ascii_lowercase()),
                 None => self.emit_eof(),
             },
             S::RawLessThan(raw) => match (raw, c) {
@@ -138,13 +138,15 @@ impl Tokenizer {
                     Some('/') if appropriate => self.state = S::SelfClosingStartTag,
                     Some('>') if appropriate => self.emit_tag(),
                     Some(ch) if ch.is_ascii_alphabetic() => {
-                        self.tag.name.push(ch.to_ascii_lowercase());
+                        self.tag_name.push(ch.to_ascii_lowercase());
                         self.temp.push(ch);
                     }
                     _ => {
                         self.emit_str("</");
-                        let temp = std::mem::take(&mut self.temp);
+                        let mut temp = std::mem::take(&mut self.temp);
                         self.emit_str(&temp);
+                        temp.clear();
+                        self.temp = temp;
                         reconsume!(Self::raw_state(raw));
                     }
                 }
@@ -283,7 +285,14 @@ impl Tokenizer {
                 Some(_) => reconsume!(S::BeforeAttributeName),
             },
             S::BogusComment => match c {
-                Some('>') => self.close_comment(),
+                Some(ch @ ('"' | '\'')) if self.instruction_open && self.all_instructions => {
+                    if self.instruction_quote == Some(ch) { self.instruction_quote = None; }
+                    else if self.instruction_quote.is_none() && self.comment.trim_end_matches(is_ws).ends_with('=') {
+                        self.instruction_quote = Some(ch);
+                    }
+                    self.comment.push(ch);
+                }
+                Some('>') if self.instruction_quote.is_none() || self.comment.ends_with('?') => self.close_comment(),
                 None => self.comment_eof(),
                 Some('\0') => self.comment.push('\u{FFFD}'),
                 Some(c) => self.comment.push(c),

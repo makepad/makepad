@@ -72,7 +72,7 @@ fn one_item_opens_the_panel_and_a_successor_takes_both_over() {
         let alpha = "ff".repeat(16 * 16);
         let item = |id: LiveId, label: &str, enabled: bool| format!("{{\"id\":\"{}\",\"label\":\"{label}\",\"enabled\":{enabled},\"checked\":null}}", id.0);
         format!("{{\"w\":16,\"h\":16,\"alpha\":\"{alpha}\",\"tooltip\":\"\",\"dropdown\":true,\"menu\":[{},{{\"line\":true}},{},{}]}}\n",
-            item(live_id!(status), line, false), item(live_id!(open_panel), "Open in window", true), item(live_id!(pause_landing), "Pause landing", true))
+            item(id!(status), line, false), item(id!(open_panel), "Open in window", true), item(id!(pause_landing), "Pause landing", true))
     };
     let send = |h: &mut Helper, line: &str| h.to.as_mut().unwrap().write_all(state(line).as_bytes()).unwrap();
     let answer = |h: &mut Helper, what: &str, secs: u64| -> String {
@@ -82,7 +82,7 @@ fn one_item_opens_the_panel_and_a_successor_takes_both_over() {
             panic!("no answer to {what} ({e}):\n{}", std::fs::read_to_string(&h.log).unwrap_or_default())
         })
     };
-    let (panel, ready, opened) = (format!("{{\"item\":\"{}\"}}", live_id!(open_panel).0), "{\"ready\":true}", "{\"panel\":true}");
+    let (panel, ready, opened) = (format!("{{\"item\":\"{}\"}}", id!(open_panel).0), "{\"ready\":true}", "{\"panel\":true}");
 
     let mut old = start("old");
     // (its first answer waits for its build and start) nothing to show first: ready at once

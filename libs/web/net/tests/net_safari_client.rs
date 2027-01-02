@@ -13,7 +13,7 @@ fn url(s: &str) -> Url {
     Url::parse(s).unwrap()
 }
 fn headers(pairs: &[(&str, &str)]) -> Headers {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
 }
 fn header<'a>(req: &'a RawHttpRequest, k: &str) -> Option<&'a str> {
     req.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())

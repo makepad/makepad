@@ -72,35 +72,9 @@ pub(crate) struct AotSectionPlan {
     pub(crate) ctors: Vec<AotCtorEntry>,
     /// The `#[used]` statics, in a link section or not.
     pub(crate) used_roots: Vec<DefId>,
-    /// What each static of `sections` is there: a linker asks once per relocation.
-    places: BTreeMap<DefId, Place>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Place {
-    /// The section, and the member in it.
-    Member(usize, usize),
-    /// The section, and which end (`true`: the end).
-    Bound(usize, bool),
 }
 
 impl AotSectionPlan {
-    /// The section foreign static `d` bounds, and which end (`true`: the end). None: an import.
-    pub(crate) fn bound_target(&self, d: DefId) -> Option<(&AotOutputSection, bool)> {
-        match *self.places.get(&d)? {
-            Place::Bound(s, end) => Some((&self.sections[s], end)),
-            Place::Member(..) => None,
-        }
-    }
-
-    /// The section static `d` is placed in.
-    pub(crate) fn member_location(&self, d: DefId) -> Option<(&AotOutputSection, &AotSectionMember)> {
-        match *self.places.get(&d)? {
-            Place::Member(s, m) => Some((&self.sections[s], &self.sections[s].members[m])),
-            Place::Bound(..) => None,
-        }
-    }
-
     /// The statics an image keeps though no code names them, in definition order: the `#[used]`
     /// ones, the constructors, and every member of a section that has a `#[used]` member or a
     /// bound. A section outside these is still one block: code that names one of its members
@@ -266,23 +240,19 @@ pub(crate) fn plan_aot_sections(u: &Unit, root: u32, format: SectionFormat) -> R
     // both sorts are stable: definition order stands for the link order where names do not tell
     ctors.sort_by(|a, b| (a.rank, &a.key).cmp(&(b.rank, &b.key)));
     let mut sections: Vec<_> = sections.into_values().collect();
-    let mut places = BTreeMap::new();
-    for (i, s) in sections.iter_mut().enumerate() {
+    for s in &mut sections {
         if format == SectionFormat::Coff {
             s.members.sort_by(|a, b| a.raw_section.cmp(&b.raw_section));
         }
         // an empty table is read as an empty slice, whose start is aligned too
         s.align = if s.members.is_empty() { prog.ptr_bytes as u64 } else { 1 };
-        for (k, m) in s.members.iter_mut().enumerate() {
+        for m in &mut s.members {
             m.offset = s.size.next_multiple_of(m.align);
             s.size = m.offset + m.size;
             s.align = s.align.max(m.align);
-            places.insert(m.def, Place::Member(i, k));
         }
-        places.extend(s.start_bounds.iter().map(|&d| (d, Place::Bound(i, false))));
-        places.extend(s.end_bounds.iter().map(|&d| (d, Place::Bound(i, true))));
     }
-    Ok(AotSectionPlan { format, sections, ctors, used_roots, places })
+    Ok(AotSectionPlan { format, sections, ctors, used_roots })
 }
 
 /// Static `d`'s type and layout. None where `layout_of` answers with another size than the
@@ -315,6 +285,483 @@ fn section_of<'a>(sections: &'a mut BTreeMap<String, AotOutputSection>, format: 
         start_bounds: Vec::new(),
         end_bounds: Vec::new(),
     })
+}
+
+/// The layout and the ELF file of a hosted static image (`aot_resident`): segments by access,
+/// one output section per section name, the thread-local template, and the section headers tools
+/// and the kernel find the image's tables by.
+#[cfg(feature = "cross-backends")]
+pub(crate) mod image {
+    use crate::aot_kernel::linker::{family, is_zero};
+    use relax_backend::asm;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// The OS-specific `p_flags` bit of the segments the kernel loads before the entry runs. The
+    /// others are paged in on demand (os/core/src/lz4_boot.rs `PF_MAKEPAD_HOT`).
+    pub(crate) const PF_MAKEPAD_HOT: u32 = 0x0010_0000;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+    const PT_LOAD: u32 = 1;
+    const PT_TLS: u32 = 7;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Machine { X86_64, Aarch64 }
+
+    impl Machine {
+        fn elf(self) -> u16 {
+            match self { Self::X86_64 => 62, Self::Aarch64 => 183 }
+        }
+        /// Every segment's alignment: the largest page size the target's kernels map with.
+        pub(crate) fn segment_align(self) -> u64 {
+            match self { Self::X86_64 => 0x1000, Self::Aarch64 => 0x1_0000 }
+        }
+        /// The segments in address order. On ARM64 the hot ones lead the file, which the kernel
+        /// reads in order up to the last of them.
+        fn segments(self) -> &'static [(Part, u32)] {
+            const HOT: u32 = PF_MAKEPAD_HOT;
+            match self {
+                Self::X86_64 => &[(Part::Text, PF_R | PF_X), (Part::Rodata, PF_R), (Part::Data, PF_R | PF_W)],
+                Self::Aarch64 => &[
+                    (Part::Text, PF_R | PF_X | HOT), (Part::Rodata, PF_R | HOT), (Part::Data, PF_R | PF_W | HOT),
+                    (Part::ColdText, PF_R | PF_X), (Part::ColdRodata, PF_R),
+                ],
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Part { Text, Rodata, Data, ColdText, ColdRodata }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Segment {
+        pub(crate) flags: u32,
+        pub(crate) address: u64,
+        pub(crate) offset: u64,
+        pub(crate) filesz: u64,
+        pub(crate) memsz: u64,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct OutputSection {
+        pub(crate) name: String,
+        /// None: thread-locals that are all zero, in an image with nothing in that segment.
+        segment: Option<usize>,
+        pub(crate) address: u64,
+        pub(crate) size: u64,
+        pub(crate) align: u64,
+        kind: u32,
+        flags: u64,
+    }
+
+    /// The template of the image's thread-locals: `filesz` initialized bytes, then zeros.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Tls {
+        pub(crate) address: u64,
+        pub(crate) filesz: u64,
+        pub(crate) memsz: u64,
+        pub(crate) align: u64,
+    }
+
+    impl Tls {
+        /// The offset from the thread pointer of the thread-local at `address` of the template.
+        /// x86-64 (variant II): the block ends at the thread pointer, rounded up. ARM64 (variant
+        /// I): it starts past the two words the thread pointer names.
+        pub(crate) fn offset(&self, machine: Machine, address: u64) -> Result<i64, String> {
+            let end = self.address.checked_add(self.memsz).and_then(|e| e.checked_next_multiple_of(self.align)).ok_or("thread-locals overflow")?;
+            let offset = match machine {
+                Machine::X86_64 => address as i64 - end as i64,
+                Machine::Aarch64 => (16u64.next_multiple_of(self.align) + (address - self.address)) as i64,
+            };
+            // the code adds a signed 32-bit offset
+            i32::try_from(offset).map(i64::from).map_err(|_| "thread-locals exceed 2 GiB".into())
+        }
+    }
+
+    pub(crate) struct Layout {
+        /// Per object, of its sections.
+        pub(crate) addresses: Vec<Vec<u64>>,
+        pub(crate) segments: Vec<Segment>,
+        pub(crate) sections: Vec<OutputSection>,
+        pub(crate) tls: Option<Tls>,
+        /// The end of the last section, and of its page.
+        pub(crate) end: u64,
+        pub(crate) mapped_end: u64,
+    }
+
+    impl Layout {
+        pub(crate) fn section(&self, name: &str) -> Option<&OutputSection> {
+            self.sections.iter().find(|s| s.name == name)
+        }
+    }
+
+    /// What the caller knows of the objects' sections that they do not say.
+    pub(crate) struct Traits<'a> {
+        /// Objects used only by code that no boot runs.
+        pub(crate) cold: &'a BTreeSet<usize>,
+        /// Named sections with a mutable member.
+        pub(crate) writable: &'a BTreeSet<String>,
+        /// The section that describes the laid-out code. It comes after all of it, and its bytes
+        /// are made then.
+        pub(crate) table: &'a str,
+        /// Objects that go right behind another one's section of the same output section.
+        pub(crate) behind: &'a BTreeMap<usize, usize>,
+    }
+
+    const PROGBITS: u32 = 1;
+    const STRTAB: u32 = 3;
+    const NOBITS: u32 = 8;
+    const INIT_ARRAY: u32 = 14;
+    const FINI_ARRAY: u32 = 15;
+    const SHF_TLS: u64 = 0x400;
+
+    /// Where an input section goes: the segment, the output section's place in it and its name,
+    /// and the input's place in that.
+    type Place = (Part, u32, String, (u32, u32));
+
+    fn place(machine: Machine, section: &asm::Section, cold: bool, traits: &Traits<'_>) -> Result<Place, String> {
+        let name = section.name.as_str();
+        let family = |stem: &str| family(name, stem);
+        let split = cold && machine == Machine::Aarch64;
+        let zero = is_zero(section);
+        if zero && section.bytes.iter().any(|&b| b != 0) {
+            return Err(format!("initialized bytes in zero-fill section {name}"));
+        }
+        let at = |part, rank, out: &str| Ok((part, rank, out.to_owned(), (0, 0)));
+        if section.exec {
+            return match name {
+                ".text._start" => at(Part::Text, 0, ".text"),
+                _ if family(".text") && split => at(Part::ColdText, 0, ".text.cold"),
+                _ if family(".text") => Ok((Part::Text, 0, ".text".into(), (1, 0))),
+                _ => at(Part::Text, 1, name),
+            };
+        }
+        if family(".tbss") { return at(Part::Data, 1, ".tbss"); }
+        if zero { return at(Part::Data, 9, ".bss"); }
+        if family(".tdata") { return at(Part::Data, 0, ".tdata"); }
+        match super::startup_of(super::SectionFormat::Elf, name) {
+            // the start code runs one table, in ld's order: .preinit_array, priorities, the rest
+            Some(super::Startup::Run(rank, key)) => {
+                return Ok((Part::Data, 2, ".init_array".into(), (rank, key.parse().unwrap_or(0))));
+            }
+            Some(super::Startup::Refuse(why)) if !family(".fini_array") => return Err(format!("section {name}: {why}")),
+            _ => {}
+        }
+        if family(".fini_array") { return at(Part::Data, 3, ".fini_array"); }
+        if [".data", ".sdata", ".got"].iter().any(|s| family(s)) && !family(".data.rel.ro") { return at(Part::Data, 5, ".data"); }
+        if [".rodata", ".srodata", ".data.rel.ro"].iter().any(|s| family(s)) {
+            return if split { at(Part::ColdRodata, 0, ".rodata.cold") } else { at(Part::Rodata, 1, ".rodata") };
+        }
+        if name == traits.table {
+            return at(if machine == Machine::Aarch64 { Part::ColdRodata } else { Part::Rodata }, 9, name);
+        }
+        if name.is_empty() || name.contains('\0') { return Err("a section without a name".into()); }
+        if traits.writable.contains(name) { at(Part::Data, 4, name) } else { at(Part::Rodata, 2, name) }
+    }
+
+    fn align(address: u64, alignment: u64) -> Result<u64, String> {
+        if !alignment.is_power_of_two() { return Err(format!("invalid section alignment {alignment}")); }
+        address.checked_next_multiple_of(alignment).ok_or_else(|| "image address overflow".into())
+    }
+
+    /// Places every section of `objects` from `base` on. `table` makes the bytes of
+    /// `Traits::table`, whose section is there and empty, from the addresses of all code.
+    pub(crate) fn lay_out(
+        machine: Machine, base: u64, objects: &mut [asm::Output], traits: &Traits<'_>,
+        table: impl FnOnce(&[Vec<u64>]) -> Result<Vec<u8>, String>,
+    ) -> Result<Layout, String> {
+        let page = machine.segment_align();
+        if base == 0 || base % page != 0 { return Err(format!("image base {base:#x} is not {page:#x}-aligned")); }
+        let mut table = Some(table);
+        let mut outputs: BTreeMap<(Part, u32, String), Vec<((u32, u32), usize, usize)>> = BTreeMap::new();
+        for (oi, object) in objects.iter().enumerate() {
+            for (si, section) in object.sections.iter().enumerate() {
+                if section.bytes.is_empty() && object.defs.is_empty() && section.name != traits.table { continue; }
+                let (part, rank, name, key) = place(machine, section, traits.cold.contains(&oi), traits)
+                    .map_err(|e| format!("{e} ({})", object.defs.first().map_or("unnamed", |d| &d.name)))?;
+                outputs.entry((part, rank, name)).or_default().push((key, oi, si));
+            }
+        }
+        let mut layout = Layout {
+            addresses: objects.iter().map(|o| vec![base; o.sections.len()]).collect(),
+            segments: Vec::new(), sections: Vec::new(), tls: None, end: base, mapped_end: base,
+        };
+        // the ELF header has the file's first page to itself
+        let mut offset = page;
+        for &(part, flags) in machine.segments() {
+            let start = align(layout.end, page)?;
+            let (mut here, mut file_end) = (start, start);
+            for ((_, rank, name), members) in outputs.iter_mut().filter(|(k, _)| k.0 == part) {
+                members.sort_by_key(|&(key, oi, si)| {
+                    let behind = traits.behind.get(&oi);
+                    (key, behind.copied().unwrap_or(oi), behind.is_some(), oi, si)
+                });
+                if name == traits.table {
+                    let [(_, oi, si)] = members[..] else { return Err(format!("section {name} is the linker's")); };
+                    let make = table.take().ok_or("one table per image")?;
+                    objects[oi].sections[si].bytes = make(&layout.addresses)?;
+                }
+                let tls = part == Part::Data && *rank < 2;
+                let zero = part == Part::Data && matches!(rank, 1 | 9);
+                let mut alignment = members.iter().map(|&(_, oi, si)| u64::from(objects[oi].sections[si].align)).max().unwrap_or(1);
+                // the start code and the readers of a table load its words
+                if !tls && !zero && rank != &0 { alignment = alignment.max(8); }
+                if tls && layout.tls.is_none() {
+                    // both parts of the template keep their alignment in a thread's copy
+                    let all = objects.iter().flat_map(|o| &o.sections).filter(|s| family(&s.name, ".tdata") || family(&s.name, ".tbss"));
+                    alignment = all.map(|s| u64::from(s.align)).fold(alignment, u64::max);
+                }
+                let address = align(here, alignment)?;
+                let mut end = address;
+                for &(_, oi, si) in members.iter() {
+                    let s = &objects[oi].sections[si];
+                    end = align(end, s.align.into())?;
+                    layout.addresses[oi][si] = end;
+                    end = end.checked_add(s.bytes.len() as u64).ok_or("image address overflow")?;
+                }
+                let size = end - address;
+                if tls {
+                    let t = layout.tls.get_or_insert(Tls { address, filesz: 0, memsz: 0, align: alignment });
+                    t.memsz = end - t.address;
+                    if !zero { t.filesz = t.memsz; }
+                }
+                layout.sections.push(OutputSection {
+                    name: name.clone(), segment: Some(layout.segments.len()), address, size, align: alignment,
+                    kind: match (zero, name.as_str()) {
+                        (true, _) => NOBITS,
+                        (_, ".init_array") => INIT_ARRAY,
+                        (_, ".fini_array") => FINI_ARRAY,
+                        _ => PROGBITS,
+                    },
+                    flags: 2 | u64::from(flags & PF_W != 0) | (u64::from(flags & PF_X) << 2) | if tls { SHF_TLS } else { 0 },
+                });
+                // zero-filled thread-locals take no memory in the image itself
+                if tls && zero { continue; }
+                here = end;
+                if !zero { file_end = end; }
+            }
+            // nothing there but empty sections, and zero-filled thread-locals, which need no segment
+            if here == start {
+                let index = Some(layout.segments.len());
+                layout.sections.retain(|s| s.segment != index || s.kind == NOBITS && s.flags & SHF_TLS != 0);
+                for s in layout.sections.iter_mut().filter(|s| s.segment == index) { s.segment = None; }
+                continue;
+            }
+            layout.segments.push(Segment { flags, address: start, offset, filesz: file_end - start, memsz: here - start });
+            offset = align(offset + (file_end - start), page)?;
+            layout.end = here;
+        }
+        layout.mapped_end = align(layout.end, page)?;
+        Ok(layout)
+    }
+
+    fn put(out: &mut [u8], at: usize, bytes: &[u8]) { out[at..at + bytes.len()].copy_from_slice(bytes); }
+
+    /// The image's file. `objects` are relocated.
+    pub(crate) fn write(machine: Machine, layout: &Layout, objects: &[asm::Output], entry: u64) -> Result<Vec<u8>, String> {
+        let page = machine.segment_align();
+        let headers = layout.segments.len() + usize::from(layout.tls.is_some()) + 1;
+        if 64 + headers * 56 > page as usize { return Err("too many program headers".into()); }
+        let loaded = layout.segments.iter().map(|s| s.offset + s.filesz).max().ok_or("the image is empty")?;
+        let mut out = vec![0; usize::try_from(loaded).map_err(|_| "image file too large")?];
+        if machine == Machine::X86_64 {
+            // instruction decoders read the padding between functions
+            for s in layout.segments.iter().filter(|s| s.flags & PF_X != 0) {
+                out[s.offset as usize..(s.offset + s.filesz) as usize].fill(0x90);
+            }
+        }
+        for (object, addresses) in objects.iter().zip(&layout.addresses) {
+            for (section, &address) in object.sections.iter().zip(addresses) {
+                if is_zero(section) || section.bytes.is_empty() { continue; }
+                let s = layout.segments.iter().find(|s| address >= s.address && address - s.address < s.filesz)
+                    .ok_or_else(|| format!("section {} is in no segment", section.name))?;
+                put(&mut out, (s.offset + address - s.address) as usize, &section.bytes);
+            }
+        }
+        put(&mut out, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut out, 16, &2u16.to_le_bytes());
+        put(&mut out, 18, &machine.elf().to_le_bytes());
+        put(&mut out, 20, &1u32.to_le_bytes());
+        put(&mut out, 24, &entry.to_le_bytes());
+        put(&mut out, 32, &64u64.to_le_bytes());
+        for (at, v) in [(52, 64u16), (54, 56), (56, headers as u16), (58, 64)] { put(&mut out, at, &v.to_le_bytes()); }
+
+        let mut program = layout.segments.iter().map(|s| (PT_LOAD, s.flags, s.offset, s.address, s.filesz, s.memsz, page)).collect::<Vec<_>>();
+        if let Some(t) = layout.tls {
+            let offset = if t.filesz == 0 { 0 } else {
+                let s = layout.segments.iter().find(|s| t.address >= s.address && t.address + t.filesz <= s.address + s.filesz).ok_or("thread-locals in no segment")?;
+                s.offset + t.address - s.address
+            };
+            program.push((PT_TLS, PF_R, offset, t.address, t.filesz, t.memsz, t.align));
+        }
+        program.push((PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16));
+        for (i, (kind, flags, offset, address, filesz, memsz, align)) in program.into_iter().enumerate() {
+            let at = 64 + i * 56;
+            put(&mut out, at, &kind.to_le_bytes());
+            put(&mut out, at + 4, &flags.to_le_bytes());
+            for (k, v) in [offset, address, address, filesz, memsz, align].into_iter().enumerate() {
+                put(&mut out, at + 8 + k * 8, &v.to_le_bytes());
+            }
+        }
+
+        let mut names = vec![0u8];
+        let mut table = vec![0u8; 64];
+        let mut header = |name: &str, kind: u32, words: [u64; 4], align: u64| {
+            table.extend((names.len() as u32).to_le_bytes());
+            table.extend(kind.to_le_bytes());
+            for v in words { table.extend(v.to_le_bytes()); }
+            table.extend([0; 8]);
+            table.extend(align.to_le_bytes());
+            table.extend([0; 8]);
+            names.extend(name.as_bytes());
+            names.push(0);
+        };
+        for s in &layout.sections {
+            let offset = match s.segment {
+                None => 0,
+                Some(i) => {
+                    let segment = layout.segments.get(i).ok_or_else(|| format!("section {} is in no segment", s.name))?;
+                    let offset = segment.offset + s.address - segment.address;
+                    if s.kind == NOBITS { offset.min(segment.offset + segment.filesz) } else { offset }
+                }
+            };
+            header(&s.name, s.kind, [s.flags, s.address, offset, s.size], s.align);
+        }
+        let strings = layout.sections.iter().map(|s| s.name.len() + 1).sum::<usize>() + 1 + ".shstrtab".len() + 1;
+        header(".shstrtab", STRTAB, [0, 0, out.len() as u64, strings as u64], 1);
+        out.extend(names);
+        out.resize(out.len().next_multiple_of(8), 0);
+        let at = out.len() as u64;
+        put(&mut out, 40, &at.to_le_bytes());
+        // the null section, these, and the names, which come last
+        let count = u16::try_from(layout.sections.len() + 2).map_err(|_| "too many sections")?;
+        put(&mut out, 60, &count.to_le_bytes());
+        put(&mut out, 62, &(count - 1).to_le_bytes());
+        out.extend(table);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn object(name: &str, len: usize, align: u32, exec: bool, bss: bool) -> asm::Output {
+            asm::Output {
+                sections: vec![asm::Section { name: name.into(), bytes: vec![if bss { 0 } else { 0xcc }; len], align, exec, bss }],
+                defs: Vec::new(), fixups: Vec::new(), seh: Vec::new(),
+            }
+        }
+
+        const BASE: u64 = 0x4000_0000;
+        const TABLE: &str = "unwind_table";
+
+        fn lay(machine: Machine, objects: &mut [asm::Output], cold: &[usize], writable: &[&str]) -> Layout {
+            let traits = Traits { cold: &cold.iter().copied().collect(), writable: &writable.iter().map(|s| s.to_string()).collect(), table: TABLE, behind: &BTreeMap::new() };
+            lay_out(machine, BASE, objects, &traits, |_| Ok(vec![1; 24])).unwrap()
+        }
+
+        #[test]
+        fn thread_locals_are_at_each_architectures_offsets() {
+            let template = || [object(".tdata", 8, 8, false, false), object(".tbss.wide", 4, 64, false, true), object(".data", 8, 8, false, false)];
+            for (machine, offsets) in [(Machine::X86_64, [-128, -64]), (Machine::Aarch64, [64, 128])] {
+                let mut objects = template();
+                let layout = lay(machine, &mut objects, &[], &[]);
+                let tls = layout.tls.unwrap();
+                assert_eq!((tls.address % 64, tls.filesz, tls.memsz, tls.align), (0, 8, 68, 64));
+                assert_eq!([0, 1].map(|i| tls.offset(machine, layout.addresses[i][0]).unwrap()), offsets);
+                assert_eq!(layout.addresses[2][0], tls.address + 8, "zero-filled thread-locals take no memory");
+            }
+            // a template of zeros alone, in an image without data
+            let mut objects = [object(".tbss", 16, 16, false, true), object(".text", 4, 4, true, false)];
+            let layout = lay(Machine::Aarch64, &mut objects, &[], &[]);
+            assert_eq!(layout.tls.unwrap().offset(Machine::Aarch64, layout.addresses[0][0]), Ok(16));
+            write(Machine::Aarch64, &layout, &objects, BASE).unwrap();
+        }
+
+        /// Offset, address, file size, memory size and alignment of the file's headers of `kind`.
+        fn headers(file: &[u8], kind: u32) -> Vec<[u64; 5]> {
+            let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+            (0..usize::from(file[56])).map(|i| 64 + i * 56).filter(|&p| word(p) as u32 == kind)
+                .map(|p| [8, 16, 32, 40, 48].map(|at| word(p + at))).collect()
+        }
+
+        #[test]
+        fn zero_filled_thread_locals_need_no_segment() {
+            // ARM64: the cold code follows, at the address the data segment would have had
+            let mut objects = [object(".text", 8, 4, true, false), object(".tbss.x", 40, 16, false, true), object(".text.b", 8, 4, true, false)];
+            let layout = lay(Machine::Aarch64, &mut objects, &[2], &[]);
+            assert_eq!(layout.segments.len(), 2, "no empty segment");
+            assert!(layout.segments.iter().all(|s| s.memsz != 0));
+            let file = write(Machine::Aarch64, &layout, &objects, BASE).unwrap();
+            let [a, b] = headers(&file, PT_LOAD)[..] else { panic!("two loaded segments") };
+            assert!(a[0] + a[2] <= b[0] && a[1] + a[3] <= b[1], "{a:x?} {b:x?}");
+            assert_eq!(file[b[0] as usize..][..8], [0xcc; 8]);
+            assert_eq!(headers(&file, PT_TLS), [[0, layout.addresses[1][0], 0, 40, 16]]);
+            assert_eq!(layout.section(".tbss").unwrap().segment, None);
+
+            // x86-64: the template's alignment puts its address past the data
+            let mut objects = [object(".text", 8, 4, true, false), object(".tbss", 40, 8192, false, true), object(".data", 8, 8, false, false)];
+            let layout = lay(Machine::X86_64, &mut objects, &[], &[]);
+            let data = layout.segments[1];
+            assert_eq!((layout.addresses[2][0], layout.addresses[1][0] % 8192), (data.address, 0));
+            assert!(layout.addresses[1][0] >= data.address + data.filesz);
+            let file = write(Machine::X86_64, &layout, &objects, BASE).unwrap();
+            assert_eq!(headers(&file, PT_TLS), [[0, layout.addresses[1][0], 0, 40, 8192]]);
+            assert_eq!(file[data.offset as usize..][..8], [0xcc; 8]);
+        }
+
+        #[test]
+        fn a_section_is_zero_filled_by_its_name_too() {
+            let mut objects = [object(".data", 8, 8, false, false), object(".sbss", 8, 8, false, false), object(".tbss.x", 8, 8, false, false)];
+            for o in &mut objects[1..] { o.sections[0].bytes.fill(0); }
+            let layout = lay(Machine::X86_64, &mut objects, &[], &[]);
+            let file = write(Machine::X86_64, &layout, &objects, BASE).unwrap();
+            let data = layout.segments[0];
+            assert_eq!((data.filesz, data.memsz), (8, 16));
+            assert_eq!(file[data.offset as usize..][..8], [0xcc; 8], "zero-filled sections write nothing");
+            objects[1].sections[0].bytes[0] = 1;
+            let traits = Traits { cold: &BTreeSet::new(), writable: &BTreeSet::new(), table: TABLE, behind: &BTreeMap::new() };
+            assert!(lay_out(Machine::X86_64, BASE, &mut objects, &traits, |_| Ok(Vec::new())).err().unwrap().contains("zero-fill section .sbss"));
+        }
+
+        #[test]
+        fn the_hot_segments_lead_an_arm64_image() {
+            let make = || [
+                object(".text.a", 4, 4, true, false), object(".text._start", 4, 4, true, false), object(".text.b", 4, 4, true, false),
+                object(".rodata", 4, 4, false, false), object(".rodata.b", 4, 4, false, false), object("host_table", 4, 4, false, false),
+                object("cells", 4, 4, false, false), object(".bss", 32, 16, false, true), object(TABLE, 0, 8, false, false),
+            ];
+            let names = |l: &Layout| l.sections.iter().map(|s| (s.name.clone(), s.segment.unwrap())).collect::<Vec<_>>();
+            let of = |list: &[(&str, usize)]| list.iter().map(|&(n, s)| (n.to_string(), s)).collect::<Vec<_>>();
+            let mut objects = make();
+            let arm = lay(Machine::Aarch64, &mut objects, &[2, 4], &["cells"]);
+            assert_eq!(names(&arm), of(&[(".text", 0), (".rodata", 1), ("host_table", 1), ("cells", 2), (".bss", 2), (".text.cold", 3), (".rodata.cold", 4), (TABLE, 4)]));
+            assert_eq!(arm.segments.iter().map(|s| s.flags & PF_MAKEPAD_HOT != 0).collect::<Vec<_>>(), [true, true, true, false, false]);
+            assert_eq!(arm.addresses[1][0], BASE, "the entry leads");
+            assert!(arm.segments.iter().all(|s| s.address % 0x1_0000 == 0 && s.offset % 0x1_0000 == 0));
+            let file = write(Machine::Aarch64, &arm, &objects, BASE).unwrap();
+            let text = arm.section(".text.cold").unwrap();
+            assert_eq!(&file[arm.segments[3].offset as usize..][..text.size as usize], [0xcc; 4]);
+
+            let mut objects = make();
+            let x64 = lay(Machine::X86_64, &mut objects, &[2, 4], &["cells"]);
+            assert_eq!(names(&x64), of(&[(".text", 0), (".rodata", 1), ("host_table", 1), (TABLE, 1), ("cells", 2), (".bss", 2)]));
+            assert!(x64.segments.iter().all(|s| s.flags & PF_MAKEPAD_HOT == 0));
+            assert_eq!(objects[8].sections[0].bytes, [1; 24], "the table is made once the code has its place");
+        }
+
+        #[test]
+        fn a_layout_refuses_what_it_cannot_place() {
+            let refuse = |base, o: asm::Output| {
+                let traits = Traits { cold: &BTreeSet::new(), writable: &BTreeSet::new(), table: TABLE, behind: &BTreeMap::new() };
+                lay_out(Machine::X86_64, base, &mut [o], &traits, |_| Ok(Vec::new())).err().unwrap()
+            };
+            assert!(refuse(BASE + 8, object(".text", 4, 4, true, false)).contains("aligned"));
+            assert!(refuse(BASE, object("", 4, 4, false, false)).contains("without a name"));
+            assert!(refuse(BASE, object(".data", 4, 3, false, false)).contains("alignment 3"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +809,18 @@ mod tests {
         }
         out += &format!("ctors {}\n", names(u, plan.ctors.iter().map(|c| &c.def)));
         out + &format!("used {}\nkept {}", names(u, &plan.used_roots), names(u, &plan.retained_roots()))
+    }
+
+    impl AotSectionPlan {
+        /// The section foreign static `d` bounds, and which end (`true`: the end). None: an import.
+        fn bound_target(&self, d: DefId) -> Option<(&AotOutputSection, bool)> {
+            self.sections.iter().find_map(|s| [&s.start_bounds, &s.end_bounds].iter().position(|b| b.contains(&d)).map(|end| (s, end == 1)))
+        }
+
+        /// The section static `d` is placed in.
+        fn member_location(&self, d: DefId) -> Option<(&AotOutputSection, &AotSectionMember)> {
+            self.sections.iter().find_map(|s| s.members.iter().find(|m| m.def == d).map(|m| (s, m)))
+        }
     }
 
     fn find(u: &Unit, krate: u32, name: &str) -> DefId {

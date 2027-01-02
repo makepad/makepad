@@ -180,8 +180,9 @@ pub fn link_env(config: &PackConfig, dir: &Path, manifest: &Manifest, web_backen
 /// The registration strip: the linked wasm without the registration of
 /// every script module the collect run saw registered and not used (the
 /// web optimiser's `units::plan_modules`), and what only those reached.
+/// `keep_names` leaves the function names to a later pass that needs them.
 /// `None` when the run recorded no modules.
-pub fn strip_modules(wasm: &[u8], manifest: &Manifest, report: &mut PackReport) -> Result<Option<Vec<u8>>, String> {
+pub fn strip_modules(wasm: &[u8], manifest: &Manifest, keep_names: bool, report: &mut PackReport) -> Result<Option<Vec<u8>>, String> {
     if manifest.modules_registered.is_empty() {
         return Ok(None);
     }
@@ -194,7 +195,7 @@ pub fn strip_modules(wasm: &[u8], manifest: &Manifest, report: &mut PackReport) 
     // modules using the same keep rules as the standalone optimiser.
     let keep_units = manifest.features.iter().filter_map(|s| s.strip_prefix("script-module:"))
         .map(str::to_owned).collect();
-    let opts = makepad_wasm_strip::OptimizeOptions { modules: Some(modules), keep_units, ..Default::default() };
+    let opts = makepad_wasm_strip::OptimizeOptions { keep_names, modules: Some(modules), keep_units, ..Default::default() };
     let (out, opt) = makepad_wasm_strip::wasm_optimize_checked(wasm, &opts).map_err(|e| format!("module strip: {e}"))?;
     if let Some(units) = &opt.units {
         report.line(units.lines().next().unwrap_or("").to_string());
@@ -399,7 +400,7 @@ mod tests {
             ..Default::default()
         });
         let count = |scan: &Manifest| {
-            let bytes = strip_modules(&wasm, scan, &mut PackReport::default()).unwrap().unwrap();
+            let bytes = strip_modules(&wasm, scan, false, &mut PackReport::default()).unwrap().unwrap();
             decode(&bytes).unwrap().funcs.len()
         };
         let mut scan = Manifest::default();

@@ -446,7 +446,7 @@ pub(crate) fn lock_for_exit() -> i32 {
     status(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 #[test]
 fn vault_checks_boot_before_any_key_operation() {
     let _serial = test_env::TEST_SERIAL.lock().unwrap();
@@ -465,7 +465,7 @@ fn vault_checks_boot_before_any_key_operation() {
     assert_eq!(makepad_os_vault_status(), -EACCES);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 #[test]
 fn vault_fs_fail_closed_when_locked_and_wipe_on_lock() {
     let _serial = test_env::TEST_SERIAL.lock().unwrap();
@@ -517,11 +517,17 @@ fn vault_fs_fail_closed_when_locked_and_wipe_on_lock() {
         assert_eq!(core::ffi::CStr::from_ptr((*entry).name.as_ptr().cast()), c"test");
         assert!(readdir64(dir).is_null());
         rewinddir(dir);
+        let dir_fd = open(c"/secrets".as_ptr(), O_DIRECTORY, 0);
+        assert!(dir_fd >= 0);
+        assert_eq!(fsync(dir_fd), 0);
         // Keep the renamed descriptor open and dirty. Lock must flush its new path and wipe its bytes.
         assert_eq!(pwrite64(fd, secret.as_ptr().cast(), secret.len(), 0), secret.len() as isize);
         assert_eq!(makepad_os_vault_lock(), 0);
         assert_eq!(makepad_os_vault_status(), 1);
         denied(fsync(fd));
+        denied(fsync(dir_fd));
+        denied(fdatasync(dir_fd));
+        assert_eq!(close(dir_fd), 0);
         assert_eq!(lseek64(fd, 0, 2), -1);
         assert_eq!(test_env::last_errno(), EACCES);
         assert!(cached.bytes.lock().iter().all(|&b| b == 0));

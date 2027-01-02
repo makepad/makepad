@@ -5,7 +5,8 @@
 //! temperatures), fans (`FNum`, `F0Ac`, `F0Tg`), battery and charging (`B0AV`, `CH0C`), and
 //! system control (`MBSE`). [`Smc`] reads, writes, describes and enumerates keys, decodes their
 //! types, queues the SMC's notifications (power button, lid) and powers the machine off or
-//! restarts it.
+//! restarts it. [`battery`] reads the battery and the power source and advises on low charge.
+//! Charging policy stays with the firmware: this crate only observes it.
 //!
 //! The link to the coprocessor is the [`SmcLink`] seam: the kernel binds it to `apple_rtkit`'s
 //! endpoint 0x20 and the SMC's shared buffer; the host tests bind it to a mock SMC.
@@ -17,8 +18,10 @@
 
 extern crate alloc;
 
+pub mod battery;
 pub mod key;
 pub mod smc;
 
+pub use battery::{BatteryAdvisory, LowBatteryMonitor, LowBatteryPolicy, PowerReading, PowerSource, PowerSourceTracker};
 pub use key::{KeyInfo, SmcKey, SmcType, SmcValue};
 pub use smc::{Smc, SmcError, SmcEvent, SmcLink};

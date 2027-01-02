@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::cell::{Cell, RefCell};
 use std::ops::{Index, IndexMut, Range};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use relax_session::sync::Mutex;
+use relax_session::sync::{Mutex, MutexGuard};
 
 /// Stable encodings must use fixed widths, explicit endianness and length prefixes.
 /// rustc_middle/src/dep_graph/dep_node.rs:91 separates key and result fingerprints.
@@ -440,7 +440,6 @@ pub(super) struct DepGraph {
     fingerprints: Fingerprints,
     live_edges: usize,
     last_edges: Range<usize>,
-    pub errors: HashMap<QueryId, (u64, QueryError)>,
     wide_revisions: HashMap<DepNodeIndex, [u64; 2]>,
     wide_edges: HashMap<DepNodeIndex, Range<usize>>,
 }
@@ -636,7 +635,6 @@ impl DepGraph {
             (format!("query graph identities ({})", self.identities.len), self.identities.bytes() as u64),
             (format!("query graph fingerprints ({})", self.fingerprints.values.len()), (self.fingerprints.values.bytes() + self.fingerprints.index.bytes()) as u64),
         ];
-        lines.push((format!("query graph errors ({})", self.errors.len()), map_bytes(&self.errors)));
         lines.push((format!("query graph wide revisions ({})", self.wide_revisions.len()), map_bytes(&self.wide_revisions)));
         lines.push(("query graph wide edges".into(), map_bytes(&self.wide_edges)));
         lines
@@ -668,6 +666,24 @@ pub(super) struct TaskReads {
     read_set: HashSet<DepNodeIndex>,
 }
 
+const TASK_POOLS: usize = 64;
+
+/// Spare read buffers, by thread, so that a buffer stays with the core that filled it.
+pub(super) struct TaskPool(Box<[CachePadded<Mutex<Vec<TaskReads>>>]>);
+
+impl TaskPool {
+    pub fn new() -> Self {
+        Self((0..TASK_POOLS).map(|_| CachePadded::new(Mutex::new(Vec::new()))).collect())
+    }
+
+    fn spare(&self) -> MutexGuard<'_, Vec<TaskReads>> {
+        // a thread's context cell names the thread
+        let thread = CONTEXT.with(|c| c as *const Cell<*const ()> as u64);
+        let pool = (thread.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize % TASK_POOLS;
+        self.0[pool].lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl TaskDeps {
     pub fn new(engine: u64, job: Option<QueryId>, recording: bool) -> RefCell<Self> {
         RefCell::new(Self { engine, job, recording, ..Self::default() })
@@ -677,14 +693,14 @@ impl TaskDeps {
         if self.len <= self.inline.len() { &self.inline[..self.len] } else { &self.spill.reads }
     }
 
-    fn read(&mut self, index: u32, spare: &Mutex<Vec<TaskReads>>) {
+    fn read(&mut self, index: u32, pool: &TaskPool) {
         if !self.recording { return; }
         if self.len < self.inline.len() {
             if self.inline[..self.len].contains(&index) { return; }
             self.inline[self.len] = index;
         } else {
             if self.len == self.inline.len() && self.spill.read_set.is_empty() {
-                self.spill = spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+                self.spill = pool.spare().pop().unwrap_or_default();
                 self.spill.reads.extend_from_slice(&self.inline);
                 for &read in &self.inline { self.spill.read_set.insert(DepNodeIndex(read)); }
             }
@@ -735,12 +751,12 @@ pub(super) fn current_job(engine: u64) -> Option<QueryId> {
     })
 }
 
-pub(super) fn read_index(engine: u64, index: DepNodeIndex, spare: &Mutex<Vec<TaskReads>>) {
+pub(super) fn read_index(engine: u64, index: DepNodeIndex, pool: &TaskPool) {
     with_context(|frame| {
         if let Some(frame) = frame {
             let mut task = frame.borrow_mut();
             assert_eq!(task.engine, engine, "queries cannot read another engine");
-            task.read(index.0, spare);
+            task.read(index.0, pool);
         }
     });
 }
@@ -748,13 +764,13 @@ pub(super) fn read_index(engine: u64, index: DepNodeIndex, spare: &Mutex<Vec<Tas
 pub(super) struct TaskGuard<'a> {
     frame: &'a RefCell<TaskDeps>,
     previous: *const (),
-    spare: &'a Mutex<Vec<TaskReads>>,
+    pool: &'a TaskPool,
 }
 
 impl<'a> TaskGuard<'a> {
-    pub fn enter(frame: &'a RefCell<TaskDeps>, spare: &'a Mutex<Vec<TaskReads>>) -> Self {
+    pub fn enter(frame: &'a RefCell<TaskDeps>, pool: &'a TaskPool) -> Self {
         let previous = CONTEXT.replace((frame as *const RefCell<TaskDeps>).cast());
-        Self { frame, previous, spare }
+        Self { frame, previous, pool }
     }
 
     pub fn record(&self) {
@@ -774,7 +790,7 @@ impl Drop for TaskGuard<'_> {
             let mut spill = std::mem::take(&mut task.spill);
             spill.reads.clear();
             spill.read_set.clear();
-            self.spare.lock().unwrap_or_else(|e| e.into_inner()).push(spill);
+            self.pool.spare().push(spill);
         }
     }
 }

@@ -1,5 +1,5 @@
-//! Rockchip RK3x I2C master (polled), and the DHO900's power chips on it: the RK808 PMIC and
-//! the SYR827/SYR828 CPU-cluster buck regulators.
+//! Rockchip RK3x I2C master (polled) at any base and input clock, and the DHO900's power chips
+//! on it: the RK808 PMIC and the SYR827/SYR828 CPU-cluster buck regulators.
 //!
 //! A transfer runs in phases the controller reports in `IPD`: START, then up to 32 bytes
 //! moved per `MTXCNT`/`MRXCNT` write (MBTF/MBRF), then STOP. A NAK sets NAKRCV.
@@ -44,10 +44,16 @@ pub const IPD_NAKRCV: u32 = 1 << 6;
 pub const IPD_ALL: u32 = 0x7F;
 /// Address-valid bit of `MRXADDR` / `MRXRADDR` (low byte only).
 pub const ADDR_VALID_LOW: u32 = 1 << 24;
+/// The same for the second byte, which goes out after the low one.
+pub const ADDR_VALID_MID: u32 = 1 << 25;
+
+/// `CON[31:16]`: the controller version, 3 in the RK3568's manual.
+pub const CON_VERSION_SHIFT: u32 = 16;
 
 /// Bytes the data registers hold per phase.
 pub const FIFO_BYTES: usize = 32;
-const TIMEOUT_US: u64 = 20_000;
+/// How long one phase may take, a target that stretches the clock included.
+pub const TIMEOUT_US: u64 = 20_000;
 
 /// Register-level access to I2C targets, so chip helpers work over any bus (and a mock).
 pub trait I2cBus {
@@ -106,11 +112,21 @@ pub fn scl_rate(clk_hz: u64, divl: u16, divh: u16) -> u64 {
 pub struct I2c<M: MmioSpace> {
     mmio: M,
     base: u64,
+    timeout_us: u64,
 }
 
 impl<M: MmioSpace> I2c<M> {
     pub fn new(mmio: M, base: u64) -> Self {
-        Self { mmio, base }
+        Self { mmio, base, timeout_us: TIMEOUT_US }
+    }
+
+    /// Another bound for each phase, for a target that stretches the clock longer or less.
+    pub fn with_timeout_us(self, timeout_us: u64) -> Self {
+        Self { timeout_us, ..self }
+    }
+
+    pub fn version(&self) -> u32 {
+        self.r(CON) >> CON_VERSION_SHIFT
     }
 
     fn r(&self, off: u64) -> u32 {
@@ -126,17 +142,22 @@ impl<M: MmioSpace> I2c<M> {
     /// Programs the bus rate from the controller's input clock; returns the SCL rate reached.
     pub fn init(&mut self, clk_hz: u64, scl_hz: u64) -> SocResult<u64> {
         let (divl, divh) = clk_divisors(clk_hz, scl_hz)?;
+        Ok(self.init_divisors(clk_hz, divl, divh))
+    }
+
+    /// As `init`, with the `CLKDIV` fields a board chose for its bus.
+    pub fn init_divisors(&mut self, clk_hz: u64, divl: u16, divh: u16) -> u64 {
         let timing = self.con_timing();
         self.w(CON, timing);
         self.w(IEN, 0);
         self.w(IPD, IPD_ALL);
         self.w(CLKDIV, (u32::from(divh) << 16) | u32::from(divl));
-        Ok(scl_rate(clk_hz, divl, divh))
+        scl_rate(clk_hz, divl, divh)
     }
 
     fn wait(&self, bits: u32) -> SocResult<u32> {
         let mut seen = 0;
-        poll_until(&self.mmio, TIMEOUT_US, || {
+        poll_until(&self.mmio, self.timeout_us, || {
             seen = self.r(IPD);
             seen & (bits | IPD_NAKRCV) != 0
         })?;
@@ -154,15 +175,27 @@ impl<M: MmioSpace> I2c<M> {
         self.wait(IPD_START).map(|_| ())
     }
 
-    fn stop(&self) {
+    /// Ends the transfer whose bytes went as `sent` says. A STOP that never completes leaves the bus
+    /// in an unknown state, so it is reported before a NAK, which a caller may tolerate.
+    /// Returns the `IPD` that showed the STOP.
+    fn stop(&self, sent: SocResult<()>) -> SocResult<u32> {
         let timing = self.con_timing();
         self.w(CON, timing | CON_EN | CON_STOP);
-        let ok = self.wait(IPD_STOP).is_ok();
+        let mut seen = 0;
+        let stopped = poll_until(&self.mmio, self.timeout_us, || {
+            seen = self.r(IPD);
+            seen & IPD_STOP != 0
+        });
         self.w(CON, timing);
-        if !ok {
-            // Nothing more to do: the next start resets the state machine.
-            self.w(IPD, IPD_ALL);
-        }
+        // Also after a timeout: the next start resets the state machine.
+        self.w(IPD, IPD_ALL);
+        stopped.and(sent).map(|()| seen)
+    }
+
+    /// As `stop`, for a write: a NAK that shows only with the STOP still means a refused byte.
+    /// A read ends with a NAK of its own, so there it says nothing.
+    fn stop_write(&self, sent: SocResult<()>) -> SocResult<()> {
+        if self.stop(sent)? & IPD_NAKRCV != 0 { Err(SocError::Nak) } else { Ok(()) }
     }
 
     fn load_tx(&self, bytes: &[u8]) {
@@ -174,17 +207,17 @@ impl<M: MmioSpace> I2c<M> {
         self.w(MTXCNT, bytes.len() as u32);
     }
 
-    fn transmit(&self, addr: u8, reg: u8, data: &[u8]) -> SocResult<()> {
+    /// START, then `head` (the address byte and what follows it) and `data`.
+    fn transmit(&self, head: &[u8], data: &[u8]) -> SocResult<()> {
         self.start(CON_MOD_TX)?;
         let timing = self.con_timing();
-        // The first phase carries the address byte and the register.
         let mut first = [0u8; FIFO_BYTES];
-        first[0] = addr << 1;
-        first[1] = reg;
-        let n = data.len().min(FIFO_BYTES - 2);
-        first[2..2 + n].copy_from_slice(&data[..n]);
+        let h = head.len();
+        first[..h].copy_from_slice(head);
+        let n = data.len().min(FIFO_BYTES - h);
+        first[h..h + n].copy_from_slice(&data[..n]);
         self.w(CON, timing | CON_EN | CON_MOD_TX | CON_ACTACK);
-        self.load_tx(&first[..2 + n]);
+        self.load_tx(&first[..h + n]);
         self.wait(IPD_MBTF)?;
         for chunk in data[n..].chunks(FIFO_BYTES) {
             self.load_tx(chunk);
@@ -193,17 +226,24 @@ impl<M: MmioSpace> I2c<M> {
         Ok(())
     }
 
-    fn receive(&self, addr: u8, reg: u8, buf: &mut [u8]) -> SocResult<()> {
-        // RK3x CON_MOD_TRX writes slave address (bit 0 = 0, write phase) + register, then
-        // hardware issues repeated-START + read address automatically (Linux i2c-rk3x.c:1003).
+    /// `reg` is the register address as `MRXRADDR` takes it, with its valid flags.
+    fn receive(&self, addr: u8, reg: u32, buf: &mut [u8]) -> SocResult<()> {
+        // The mode writes the target address (bit 0 = 0) and the register, then issues the
+        // repeated START and the read address by itself (rk3566.rk3566-soc-io-map, I2C).
         self.w(MRXADDR, (u32::from(addr) << 1) | ADDR_VALID_LOW);
-        self.w(MRXRADDR, u32::from(reg) | ADDR_VALID_LOW);
+        self.w(MRXRADDR, reg);
         self.start(CON_MOD_TRX)?;
+        self.receive_blocks(CON_MOD_TRX, buf)
+    }
+
+    /// The bytes of a read, a block per `MRXCNT` write: the first in `first_mode`, any further
+    /// in the mode that only receives. Only the last byte of all is not acknowledged.
+    fn receive_blocks(&self, first_mode: u32, buf: &mut [u8]) -> SocResult<()> {
         let timing = self.con_timing();
         let total = buf.len();
         let mut done = 0;
         for chunk in buf.chunks_mut(FIFO_BYTES) {
-            let mode = if done == 0 { CON_MOD_TRX } else { CON_MOD_RX };
+            let mode = if done == 0 { first_mode } else { CON_MOD_RX };
             let last = if done + chunk.len() == total { CON_LASTACK } else { 0 };
             self.w(CON, timing | CON_EN | mode | last | CON_ACTACK);
             self.w(MRXCNT, chunk.len() as u32);
@@ -215,6 +255,39 @@ impl<M: MmioSpace> I2c<M> {
         }
         Ok(())
     }
+
+    fn read_at(&mut self, addr: u8, reg: u32, buf: &mut [u8]) -> SocResult<()> {
+        if addr > 0x7F || buf.is_empty() {
+            return Err(SocError::InvalidArg);
+        }
+        let r = self.receive(addr, reg, buf);
+        self.stop(r).map(|_| ())
+    }
+
+    /// As `read_reg`, for a target whose register addresses have 16 bits, high byte first. The
+    /// controller sends the lowest byte of `MRXRADDR` first.
+    pub fn read_reg16(&mut self, addr: u8, reg: u16, buf: &mut [u8]) -> SocResult<()> {
+        self.read_at(addr, u32::from(reg.swap_bytes()) | ADDR_VALID_LOW | ADDR_VALID_MID, buf)
+    }
+
+    /// Writes `data` as one plain transaction, for a target without registers.
+    pub fn write_plain(&mut self, addr: u8, data: &[u8]) -> SocResult<()> {
+        if addr > 0x7F {
+            return Err(SocError::InvalidArg);
+        }
+        let r = self.transmit(&[addr << 1], data);
+        self.stop_write(r)
+    }
+
+    /// Reads `buf.len()` bytes as one plain transaction: no register, no repeated START. The
+    /// receive mode sends nothing, so the address goes out first, in the transmit mode.
+    pub fn read_plain(&mut self, addr: u8, buf: &mut [u8]) -> SocResult<()> {
+        if addr > 0x7F || buf.is_empty() {
+            return Err(SocError::InvalidArg);
+        }
+        let r = self.transmit(&[(addr << 1) | 1], &[]).and_then(|()| self.receive_blocks(CON_MOD_RX, buf));
+        self.stop(r).map(|_| ())
+    }
 }
 
 impl<M: MmioSpace> I2cBus for I2c<M> {
@@ -222,18 +295,12 @@ impl<M: MmioSpace> I2cBus for I2c<M> {
         if addr > 0x7F {
             return Err(SocError::InvalidArg);
         }
-        let r = self.transmit(addr, reg, data);
-        self.stop();
-        r
+        let r = self.transmit(&[addr << 1, reg], data);
+        self.stop_write(r)
     }
 
     fn read_reg(&mut self, addr: u8, reg: u8, buf: &mut [u8]) -> SocResult<()> {
-        if addr > 0x7F || buf.is_empty() {
-            return Err(SocError::InvalidArg);
-        }
-        let r = self.receive(addr, reg, buf);
-        self.stop();
-        r
+        self.read_at(addr, u32::from(reg) | ADDR_VALID_LOW, buf)
     }
 }
 
@@ -276,7 +343,7 @@ pub mod rk808 {
     /// Verifies that a live RK808 PMIC is answering at `0x1B` before any regulator write.
     ///
     /// Checks all five invariants:
-    /// 1. `(id_msb << 8 | id_lsb) & 0xFFF0 == 0x0000` (exact Linux `RK808_ID`),
+    /// 1. `(id_msb << 8 | id_lsb) & 0xFFF0 == 0x0000` (RK808 chip ID; low nibble is silicon revision),
     /// 2. `dcdc_en & 0x0F == 0x0F && dcdc_en != 0xFF` (all 4 core bucks on, not floating high),
     /// 3. `ldo_en != 0x00` (not stuck low; `0xFF` is valid),
     /// 4. `buck1_uv` in `750_000..=1_350_000`,
@@ -468,6 +535,10 @@ mod tests {
         tx: Option<(u8, u8)>,
         rx_ptr: Option<(u8, u8)>,
         stops: u32,
+        /// A STOP is asked for but never completes.
+        stop_hangs: bool,
+        /// A NAK shows up only once the STOP is asked for.
+        late_nak: bool,
     }
 
     impl MockDevice for Bus {
@@ -485,7 +556,8 @@ mod tests {
                         self.rx_ptr = None;
                     }
                     if v & CON_STOP != 0 {
-                        regs.set(ipd, regs.get(ipd) | IPD_STOP);
+                        if !self.stop_hangs { regs.set(ipd, regs.get(ipd) | IPD_STOP); }
+                        if self.late_nak { regs.set(ipd, regs.get(ipd) | IPD_NAKRCV); }
                         self.stops += 1;
                     }
                 }
@@ -494,9 +566,15 @@ mod tests {
                     let bytes: Vec<u8> = (0..n).map(|i| (regs.get(I2C0_BASE + TXDATA0 + (i / 4) as u64 * 4) >> ((i % 4) * 8)) as u8).collect();
                     let mut it = bytes.into_iter();
                     if self.tx.is_none() {
-                        let target = it.next().unwrap() >> 1;
+                        let to = it.next().unwrap();
+                        let target = to >> 1;
                         if !self.targets.contains_key(&target) {
                             regs.set(ipd, regs.get(ipd) | IPD_NAKRCV);
+                            return false;
+                        }
+                        if to & 1 != 0 {
+                            self.rx_ptr = Some((target, 0));
+                            regs.set(ipd, regs.get(ipd) | IPD_MBTF);
                             return false;
                         }
                         let reg = it.next().unwrap();
@@ -599,6 +677,65 @@ mod tests {
         assert_eq!(i2c.read_reg(0x22, 0, &mut buf), Err(SocError::Nak));
         assert_eq!(m.dev.borrow().stops, stops_before + 2, "a NAK still ends with STOP");
         assert_eq!(i2c.read_reg(0x80, 0, &mut buf), Err(SocError::InvalidArg), "8-bit address refused");
+    }
+
+    #[test]
+    fn a_16_bit_register_address_goes_high_byte_first() {
+        let m = bus_with(&[0x37]);
+        let mut i2c = I2c::new(&m, I2C0_BASE);
+        let mut buf = [0];
+        assert_eq!(i2c.read_reg16(0x37, 0x03f0, &mut buf), Ok(()));
+        assert_eq!(m.writes_to(I2C0_BASE + MRXADDR), [0x0100_006e]);
+        assert_eq!(m.writes_to(I2C0_BASE + MRXRADDR), [0x0300_f003], "both bytes valid, 0x03 first");
+        assert_eq!((m.writes_to(I2C0_BASE + MTXCNT), m.writes_to(I2C0_BASE + MRXCNT)), (Vec::new(), [1].to_vec()), "nothing is written to the target");
+        assert_eq!(
+            m.writes_to(I2C0_BASE + CON),
+            [
+                CON_EN | CON_MOD_TRX | CON_START | CON_ACTACK,
+                CON_EN | CON_MOD_TRX | CON_LASTACK | CON_ACTACK,
+                CON_EN | CON_STOP,
+                0,
+            ],
+        );
+        assert_eq!(i2c.read_reg16(0x22, 0x03f0, &mut buf), Err(SocError::Nak));
+        assert_eq!(i2c.read_reg16(0x80, 0x03f0, &mut buf), Err(SocError::InvalidArg));
+        assert_eq!(i2c.read_reg16(0x37, 0x03f0, &mut []), Err(SocError::InvalidArg));
+    }
+
+    #[test]
+    fn a_stop_that_never_completes_fails_the_transfer() {
+        let m = bus_with(&[0x40]);
+        m.dev.borrow_mut().stop_hangs = true;
+        let mut i2c = I2c::new(&m, I2C0_BASE).with_timeout_us(500);
+        let mut buf = [0];
+        assert_eq!(i2c.write_reg(0x40, 0x10, &[1]), Err(SocError::Timeout));
+        assert_eq!(i2c.read_reg(0x40, 0x10, &mut buf), Err(SocError::Timeout));
+        assert_eq!(i2c.write_plain(0x40, &[0x10, 2]), Err(SocError::Timeout));
+        assert_eq!(i2c.read_plain(0x40, &mut buf), Err(SocError::Timeout));
+        assert_eq!(i2c.read_plain(0x22, &mut buf), Err(SocError::Timeout), "told before the NAK");
+        assert_eq!(i2c.read_reg(0x22, 0, &mut buf), Err(SocError::Timeout), "told before the NAK");
+        assert_eq!(m.get(I2C0_BASE + CON), 0, "controller off");
+        m.dev.borrow_mut().stop_hangs = false;
+        assert_eq!(i2c.write_reg(0x40, 0x10, &[3]), Ok(()), "the next transfer starts afresh");
+    }
+
+    #[test]
+    fn a_nak_seen_only_with_the_stop_fails_a_write_but_not_a_read() {
+        let m = bus_with(&[0x40]);
+        m.dev.borrow_mut().late_nak = true;
+        let mut i2c = I2c::new(&m, I2C0_BASE).with_timeout_us(500);
+        let mut buf = [0];
+        assert_eq!(i2c.write_reg(0x40, 0x10, &[1]), Err(SocError::Nak));
+        assert_eq!(i2c.write_plain(0x40, &[0x10, 2]), Err(SocError::Nak));
+        assert_eq!(i2c.read_reg(0x40, 0x10, &mut buf), Ok(()), "the NAK that ends a read");
+        assert_eq!(buf, [2]);
+        assert_eq!(i2c.read_plain(0x40, &mut buf), Ok(()));
+        assert_eq!(buf, [0x5A]);
+        m.dev.borrow_mut().stop_hangs = true;
+        assert_eq!(i2c.write_reg(0x40, 0x10, &[3]), Err(SocError::Timeout), "told before the NAK");
+        assert_eq!(i2c.write_plain(0x40, &[0x10, 3]), Err(SocError::Timeout));
+        *m.dev.borrow_mut() = Bus { targets: BTreeMap::from([(0x40, [0; 256])]), ..Bus::default() };
+        assert_eq!(i2c.write_reg(0x40, 0x10, &[4]), Ok(()), "no NAK is left over");
     }
 
     #[test]

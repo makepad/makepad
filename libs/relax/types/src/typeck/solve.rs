@@ -205,6 +205,25 @@ fn native_fcx_normalization_preserves_body_lifetime() {
 }
 
 #[test]
+fn native_fcx_failed_inferred_projection_preserves_error_taint() {
+    let (prog, tcx) = program("#![no_std] trait Tr { type Out; }");
+    let output = prog.defs.iter().position(|d| prog.syms.str(d.name) == "Out").unwrap();
+    let state = crate::tcx::EvalState::new();
+    let mut fcx = context(&prog, &tcx, &state);
+    let alias = tcx.alias_ty_with_args(AliasTyKind::Projection { def_id: DefId(output as u32) }, &[crate::consts::GenericArg::Type(tcx.tys.u32_)]);
+    let value = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tcx.tys.error, alias])));
+    let var = fcx.infcx.next_ty_var();
+    let TyKind::Infer(vid) = *tcx.tys.kind(var) else { unreachable!() };
+    fcx.infcx.inner.borrow_mut().type_variables().instantiate(vid, value);
+    assert!(!fcx.infcx.tainted_by_errors());
+    let result = fcx.norm(var);
+    assert!(fcx.infcx.tainted_by_errors());
+    let TyKind::Tuple(fields) = tcx.tys.kind(result) else { panic!() };
+    assert_eq!(tcx.tys.list(*fields)[0], tcx.tys.error);
+    assert!(matches!(tcx.tys.kind(tcx.tys.list(*fields)[1]), TyKind::Infer(_)));
+}
+
+#[test]
 fn round18_native_opaque_definition_and_rigid_use() {
     let (prog, tcx) = program("#![no_std]\ntrait Value { fn value(&self) -> u32; } impl Value for u32 { fn value(&self) -> u32 { *self } } fn produce() -> impl Value { 42u32 } fn use_it() -> u32 { produce().value() } fn generic<T: Value>(x: T) -> impl Value { x }");
     let state = crate::tcx::EvalState::new();
@@ -403,4 +422,46 @@ fn round32_failed_coercion_does_not_emit_or_taint() {
     assert!(fcx.b.errors.is_empty());
     assert!(fcx.try_coerce(tcx.tys.u8_, tcx.tys.u8_, None));
     assert!(!fcx.infcx.tainted_by_errors());
+}
+
+/// `type_name` of a fn item, each as rustc 1.100 prints it (compiler/tests/type_name_paths.rs asks
+/// rustc itself): a `#[relax_api]` op is found by it.
+#[test]
+fn fn_items_print_as_rustc_prints_them() {
+    let items = [
+        ("<u32 as Default>::default", "<u32 as core::default::Default>::default"),
+        ("<u32 as Gen<u16>>::m", "<u32 as k::Gen<u16>>::m"),
+        ("<u32 as Gen<u16, u16>>::m", "<u32 as k::Gen<u16, u16>>::m"),
+        ("<u32 as Gen<u16, u8, i8>>::m", "<u32 as k::Gen<u16, u8, i8>>::m"),
+        ("<u32 as Gen<u16>>::own::<G<u8>, 7>", "<u32 as k::Gen<u16>>::own<k::G<u8>, 7>"),
+        ("<u32 as Gen<u16, u16>>::own::<u8, 7>", "<u32 as k::Gen<u16, u16>>::own<u8, 7>"),
+        ("<u8 as PartialEq>::eq", "<u8 as core::cmp::PartialEq>::eq"),
+        ("G::<u16>::own::<i8, 2>", "k::G<u16>::own<i8, 2>"),
+        ("G::<u8>::far", "k::away::<impl k::G<u8>>::far"),
+        ("free::<u8, 3>", "k::free<u8, 3>"),
+        ("G::<u16>", "k::G<u16>::{{constructor}}"),
+        ("E::<u8>::V", "k::E<u8>::V::{{constructor}}"),
+        ("abs", "k::{{extern}}::abs"),
+    ];
+    let source = format!("#![no_std]
+        pub struct G<A>(A);
+        pub enum E<A> {{ V(A) }}
+        pub trait Gen<A, B = u8, C = Self> {{ fn m() {{}} fn own<V, const N: usize>() {{}} }}
+        impl Gen<u16> for u32 {{}}
+        impl Gen<u16, u16> for u32 {{}}
+        impl Gen<u16, u8, i8> for u32 {{}}
+        impl<A> G<A> {{ pub fn own<V, const N: usize>() {{}} }}
+        pub mod away {{ impl super::G<u8> {{ pub fn far() {{}} }} }}
+        pub fn free<V, const N: usize>() {{}}
+        unsafe extern \"C\" {{ fn abs(x: i32) -> i32; }}
+        pub fn items() {{ let _ = ({}); }}", items.map(|(item, _)| item).join(", "));
+    let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source(&source, 2021, "k");
+    let owner = (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.def(d).krate == user && prog.name(d) == "items").unwrap();
+    let body = tcx.typeck(&prog, owner);
+    assert!(body.errors.is_empty(), "{:?}", body.errors);
+    let names = body.expr_ty.iter().find_map(|&t| match tcx.tys.kind(t) {
+        TyKind::Tuple(v) if tcx.tys.list(*v).len() == items.len() => Some(tcx.tys.list(*v).iter().map(|&t| type_name(&prog, &tcx, t)).collect::<Vec<_>>()),
+        _ => None,
+    }).expect("the tuple of fn items");
+    assert_eq!(names, items.map(|(_, want)| want));
 }

@@ -13,13 +13,14 @@
 use alloc::{string::String, vec, vec::Vec};
 use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::crash_slot::{
     index_push, next_seq, pick_newest_unharvested, report_name, write_report, write_summary, CrashDetail, Harvested, Pick, RamFatal,
     SlotBuilder, SlotCopy, CRASH_SLOT_LEN,
 };
 use makepad_os_core::flight_format::{FatalRecord, FATAL_RECORD_LEN};
 use makepad_os_core::hal::HalError;
+use makepad_os_core::safe_hw::poll_bounded;
 use makepad_os_core::store::{BlockDevice, ExtentEntry, Store, STORE_BLOCK_SIZE};
 
 pub const CRASH_DIR: &str = "/var/crash/";
@@ -33,8 +34,13 @@ const MAX_PER_BOOT: usize = 3;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static BOOT_ID: AtomicU64 = AtomicU64::new(0);
 static EXEC_GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Taken by the first fatal path of the boot, never given back.
-static LEASE: AtomicBool = AtomicBool::new(false);
+/// The core of the boot's first fatal path, which holds the slot for good.
+static LEASE: AtomicU32 = AtomicU32::new(NO_CORE);
+const NO_CORE: u32 = u32::MAX;
+/// The holder of `LEASE` is done with the disk, whatever came of it.
+static CAPTURE_FINISHED: AtomicBool = AtomicBool::new(false);
+/// How long a later fatal path leaves the machine to the one that is writing.
+const HOLDER_WAIT_NS: u64 = 3_000_000_000;
 
 #[repr(C, align(4096))]
 struct ImageBuf(UnsafeCell<[u8; CRASH_SLOT_LEN]>);
@@ -92,16 +98,31 @@ pub enum Capture {
 /// there is one, else `detail`. `fill` adds rings and console text to the image;
 /// `write` puts `bytes` at `block_offset` blocks into the crash extent and flushes, returning
 /// whether the device took them. Lock-free and allocation-free; call it once the fatal path
-/// has stopped the other CPUs and masked interrupts.
+/// has stopped the other CPUs and masked interrupts. When another CPU's fatal path holds the
+/// slot this waits for it, a few seconds at most: the caller resets the machine next, and that
+/// would cut the image off half written.
 pub fn capture(detail: &CrashDetail, fatal: Option<&FatalRecord>, fill: impl FnOnce(&mut SlotBuilder<'_>),
     write: impl FnOnce(u64, &[u8]) -> bool) -> Capture {
     let seq = SEQ.load(Ordering::Acquire);
     if seq == 0 {
         return Capture::NotArmed;
     }
-    if LEASE.swap(true, Ordering::AcqRel) {
+    if let Err(holder) = LEASE.compare_exchange(NO_CORE, detail.core, Ordering::AcqRel, Ordering::Acquire) {
+        // A fatal inside the capture itself is what the holder would be waiting for.
+        if holder != detail.core {
+            let _ = poll_bounded(crate::drv::now_ns, HOLDER_WAIT_NS, u32::MAX,
+                || Ok(CAPTURE_FINISHED.load(Ordering::Acquire).then_some(())), core::hint::spin_loop);
+        }
         return Capture::Taken;
     }
+    let capture = capture_held(seq, detail, fatal, fill, write);
+    CAPTURE_FINISHED.store(true, Ordering::Release);
+    capture
+}
+
+/// `capture`, for the holder of `LEASE`.
+fn capture_held(seq: u64, detail: &CrashDetail, fatal: Option<&FatalRecord>, fill: impl FnOnce(&mut SlotBuilder<'_>),
+    write: impl FnOnce(u64, &[u8]) -> bool) -> Capture {
     let detail = staged_for(detail.core).unwrap_or(*detail);
     // SAFETY: the lease above is ours for the rest of the boot: nothing else reaches IMAGE.
     let buf = unsafe { &mut *IMAGE.0.get() };

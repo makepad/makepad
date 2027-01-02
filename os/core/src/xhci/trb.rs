@@ -187,9 +187,12 @@ impl Trb {
         (self.control >> 16 & 0x1F) as u8
     }
 
+    /// The control word comes first: its cycle bit says whether the rest is written yet.
     pub(crate) fn read(buf: &impl DmaMem, index: usize) -> Self {
         let at = index * TRB_BYTES;
-        Self { param: buf.r64(at), status: buf.r32(at + 8), control: buf.r32(at + 12) }
+        let control = buf.r32(at + 12);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        Self { param: buf.r64(at), status: buf.r32(at + 8), control }
     }
 
     /// The control word goes last: it carries the cycle bit that hands the entry over.
@@ -197,6 +200,7 @@ impl Trb {
         let at = index * TRB_BYTES;
         buf.w64(at, self.param);
         buf.w32(at + 8, self.status);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         buf.w32(at + 12, self.control);
     }
 }
@@ -217,6 +221,15 @@ impl<B: DmaMem> Ring<B> {
     pub fn new(buf: B) -> Self {
         Trb { param: buf.bus(), status: 0, control: LINK << 10 | TRB_TOGGLE }.write(&buf, RING_TRBS - 1);
         Self { buf, enqueue: 0, cycle: true }
+    }
+
+    /// Empty again, for a controller that was reset and holds no address of it.
+    pub(crate) fn rewind(&mut self) {
+        for at in (0..(RING_TRBS - 1) * TRB_BYTES).step_by(8) {
+            self.buf.w64(at, 0);
+        }
+        self.buf.w32((RING_TRBS - 1) * TRB_BYTES + 12, LINK << 10 | TRB_TOGGLE);
+        (self.enqueue, self.cycle) = (0, true);
     }
 
     /// Where the next entry goes, with the cycle bit it will carry: the value of the command
@@ -275,12 +288,23 @@ impl<B: DmaMem> EventRing<B> {
         Self { seg, erst, dequeue: 0, cycle: true }
     }
 
+    /// Empty again, for a controller that was reset and holds no address of it.
+    pub(crate) fn rewind(&mut self) {
+        for at in (0..RING_TRBS * TRB_BYTES).step_by(8) {
+            self.seg.w64(at, 0);
+        }
+        (self.dequeue, self.cycle) = (0, true);
+    }
+
     /// The next event, if the controller has written one.
     pub fn pop(&mut self) -> Option<Trb> {
-        let event = Trb::read(&self.seg, usize::from(self.dequeue));
-        if event.cycle() != self.cycle {
+        let at = usize::from(self.dequeue) * TRB_BYTES;
+        let control = self.seg.r32(at + 12);
+        if (control & TRB_CYCLE != 0) != self.cycle {
             return None;
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let event = Trb { param: self.seg.r64(at), status: self.seg.r32(at + 8), control };
         self.dequeue += 1;
         if usize::from(self.dequeue) == RING_TRBS {
             self.dequeue = 0;

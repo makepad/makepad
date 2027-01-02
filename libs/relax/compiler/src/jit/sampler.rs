@@ -9,8 +9,7 @@ use super::*;
 // (EINTR): on macOS by suspending the thread for a Mach thread_get_state, on Linux from a
 // perf_event task-clock sampling ring the kernel fills. pcs inside the JIT code region are
 // mapped to functions for the profile file (and RELAX_FIELD_PROF's field profile). It runs
-// only when a profile is asked for: tier-up counts calls (count stubs) and loop iterations (loop
-// counters, rt_loop_hot), and the counted tier measures the work.
+// only when a profile is asked for: no tier decision reads it.
 
 pub(crate) const SAMPLE_MS: u64 = 2;
 
@@ -99,14 +98,14 @@ pub(super) fn copied_out(c: x64::Compiled) -> x64::Compiled {
 }
 
 pub(super) fn dump_o1(func: &relax_backend::rir::Func, c: &x64::Compiled) {
-    if let Some(base) = dump_base(&func.name) {
+    if let Some(base) = dump_base(&func.name()) {
         let _ = std::fs::write(format!("{}.bin", base), &c.code[..c.text_len as usize]);
         let _ = std::fs::write(format!("{}.rir", base), func.dump());
         let _ = std::fs::write(format!("{}.emit.rir", base), &c.rir_emitted);
         let (at, end, _) = relax_backend::frame::slot_layout(func, 0, true, true);
         let mut m = format!("frame {} slot-area {} of {}\n", c.frame_size, end, slot_bytes(func));
         for (k, sl) in func.slots.iter().enumerate() {
-            m.push_str(&format!("slot {} {} {} at {}{}\n", k, sl.size, sl.align, at[k], if sl.arg { " arg" } else { "" }));
+            m.push_str(&format!("slot {} {} {} at {}{}\n", k, sl.size, sl.align(), at[k], if sl.arg() { " arg" } else { "" }));
         }
         let _ = std::fs::write(format!("{}.frame", base), m);
     }
@@ -119,100 +118,12 @@ pub(super) fn profile_started() -> bool {
     t0.elapsed().as_millis() as u64 >= *from
 }
 
-/// A slot's counted build (PGO, `counted_build`): the O3 input its counters count, one counter
-/// per block of it. The counted code stays the slot's code until O3 replaces it; the counts stay
-/// for every O3 build of the slot (retiers too) until a patch or a new first build drops them.
-pub(super) struct FrequencyProfile {
-    /// the counted RIR (its address and block count: the O3 snapshot takes the counts 1:1 when it
-    /// builds from the same RIR)
-    pub(super) rir: usize,
-    pub(super) blocks: usize,
-    /// (source position, block) of the counted RIR, sorted: a RIR stored since (an O2 build's)
-    /// takes the counts by position
-    pub(super) pos_blocks: Vec<(u64, u32)>,
-    /// the blocks that have a counter (profile::instrument leaves out moves-only tail blocks)
-    pub(super) counted: Vec<bool>,
-    /// kept-heap words the counted code increments (never freed: retired counted code may still
-    /// run on another thread)
-    pub(super) counters: &'static [AtomicU64],
-    /// the counted RIR's indirect calls and what each was seen to call (kept as the counters are)
-    pub(super) ic_keys: Vec<IcKey>,
-    pub(super) ics: &'static [IndirectSiteIc],
-}
-
-/// RELAX_OPT=-twinpgo: SPEC-V twins get no counted build, and their bases neither their
-/// counts nor their heat (counted_build, Unit::profile_of, take_twin_heat)
-pub(super) fn twin_pgo_off(options: &relax_session::Options) -> bool {
-    relax_backend::stats::opt_off(options, "-twinpgo")
-}
-
-impl Unit {
-    /// Slot `id`'s counted build's profile, or (a SPEC-V base that has none) its twin's: the same
-    /// body, which ran in the base's place while its verdict was out (counts_for maps it by
-    /// source position).
-    pub(super) fn profile_of(&self, id: u32) -> Option<&FrequencyProfile> {
-        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return None; }
-        self.frequency_profiles.get(&id).or_else(|| self.plain_twin_of(id).and_then(|t| self.frequency_profiles.get(&t)))
-    }
-
-    /// The PGO counts slot `id`'s O3 build puts on the blocks of `rir` (its O3 input or a
-    /// snapshot callee's): its profile's (`profile_of`), None when it has none or nothing ran.
-    pub(crate) fn pgo_counts_for(&self, id: u32, rir: &relax_backend::rir::Func) -> Option<Vec<f32>> {
-        self.profile_of(id).and_then(|p| p.counts_for(rir))
-    }
-
-    /// `pgo_counts_for` for a snapshot callee: the counts its window ended with (`settle_counts`)
-    /// where it has ended, so every build that takes the callee in meanwhile puts the same counts
-    /// on it; its live counts while it is still counting.
-    pub(crate) fn pgo_callee_counts(&self, id: u32, rir: &relax_backend::rir::Func) -> Option<Vec<f32>> {
-        let p = self.profile_of(id)?;
-        let settled = SETTLED_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(p.counters.as_ptr() as usize)).cloned();
-        match settled {
-            Some(v) => p.counts_from(rir, &|b| v[b]),
-            None => p.counts_for(rir),
-        }
-    }
-
-    /// Slot `id`'s PGO counts as (source position, executions of the counted block holding it),
-    /// for makepad inspect `asm` (None: the slot has no counted build). The positions are the
-    /// counted (pre-O3) RIR's: the fn's own code, not what O3 inlines into it later.
-    pub(crate) fn pgo_counts(&self, id: u32) -> Option<Vec<(u64, u64)>> {
-        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return None; }
-        let p = self.frequency_profiles.get(&id)?;
-        Some(p.pos_blocks.iter().filter(|(_, b)| p.counted.get(*b as usize).copied().unwrap_or(false)).map(|&(pos, b)| (pos, p.counters[b as usize].load(Ordering::Relaxed))).collect())
-    }
-}
-
-impl FrequencyProfile {
-    /// The counts for the blocks of `rir` (the O3 input), None when nothing ran.
-    pub(super) fn counts_for(&self, rir: &relax_backend::rir::Func) -> Option<Vec<f32>> {
-        self.counts_from(rir, &|b| self.counters[b].load(Ordering::Relaxed))
-    }
-
-    /// `counts_for` with the counter of block b read by `read`.
-    pub(super) fn counts_from(&self, rir: &relax_backend::rir::Func, read: &dyn Fn(usize) -> u64) -> Option<Vec<f32>> {
-        let c = |b: usize| if self.counted[b] { read(b) as f32 } else { -1.0 };
-        if (0..self.counters.len()).all(|b| read(b) == 0) {
-            return None;
-        }
-        if rir as *const _ as usize == self.rir && rir.blocks.len() == self.blocks {
-            return Some((0..self.blocks).map(c).collect());
-        }
-        Some(rir.blocks.iter().map(|b| {
-            let mut n = -1.0f32;
-            for p in b.pos.iter().chain(std::iter::once(&b.term_pos)) {
-                let k = self.pos_blocks.partition_point(|x| x.0 < *p);
-                for &(q, blk) in &self.pos_blocks[k..] {
-                    if q != *p { break; }
-                    n = n.max(c(blk as usize));
-                }
-            }
-            n
-        }).collect())
-    }
-}
-
 pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> {
+    inline_structural_freqs_with_analysis(f, &mut relax_backend::analysis::FuncAnalysis::new())
+}
+
+/// `inline_structural_freqs` over the analyses the caller holds of `f`.
+pub(super) fn inline_structural_freqs_with_analysis(f: &relax_backend::rir::Func, fa: &mut relax_backend::analysis::FuncAnalysis) -> Vec<f32> {
     let nb = f.blocks.len();
     if nb == 0 { return Vec::new(); }
     // Propagate path probability over the forward CFG. Reverse postorder
@@ -226,25 +137,24 @@ pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> 
         if seen[b] { continue; }
         seen[b] = true;
         stack.push((b, true));
-        for to in f.blocks[b].term.succs() {
+        for to in f.blocks[b].term.succs(&f.ops) {
             if !seen[to as usize] { stack.push((to as usize, false)); }
         }
     }
-    let reach = seen;
-    let depth = relax_backend::regalloc::loop_depths(f, &reach);
-    let cold = relax_backend::dom::cold_blocks(f, &reach);
     order.reverse();
     let mut rank = vec![usize::MAX; nb];
     for (i, &b) in order.iter().enumerate() { rank[b] = i; }
     let weights = relax_backend::switch::CaseWeights::new(f, order.iter().copied());
-    let exits = depth.iter().any(|&d| d != 0).then(|| LoopExits::new(f, &reach, &order, &rank, &cold, &weights));
+    let found = if fa.loop_depths(f).iter().any(|&d| d != 0) { fa.all_natural_loops(f) } else { Vec::new() };
+    let (reach, depth, cold) = fa.block_shape(f);
+    let exits = depth.iter().any(|&d| d != 0).then(|| LoopExits::new(f, found, &order, &rank, cold, &weights));
     let mut mass = vec![0.0f32; nb];
     mass[0] = 1.0;
     for &b in &order {
         let forward = |to: &u32| rank[*to as usize] > rank[b] && !cold[*to as usize];
-        let n = f.blocks[b].term.succs().filter(forward).count();
+        let n = f.blocks[b].term.succs(&f.ops).filter(forward).count();
         if n > 0 {
-            for to in f.blocks[b].term.succs().filter(forward) {
+            for to in f.blocks[b].term.succs(&f.ops).filter(forward) {
                 let share = mass[b] * weights.share(b, to, n) as f32;
                 mass[to as usize] += share * exits.as_ref().map_or(1.0, |e| e.scale(b, to as usize, None));
             }
@@ -285,12 +195,10 @@ struct LoopExits {
 }
 
 impl LoopExits {
-    fn new(f: &relax_backend::rir::Func, reach: &[bool], order: &[usize], rank: &[usize], cold: &[bool],
+    fn new(f: &relax_backend::rir::Func, found: Vec<(u32, Vec<bool>)>, order: &[usize], rank: &[usize], cold: &[bool],
            weights: &relax_backend::switch::CaseWeights) -> Self {
         let nb = f.blocks.len();
         let mut inner = vec![usize::MAX; nb];
-        let preds = relax_backend::regalloc::preds_of(f, reach);
-        let found = relax_backend::regalloc::natural_loops(f, reach, &preds, true);
         let headers: Vec<usize> = found.iter().map(|(h, _)| *h as usize).collect();
         let parents: Vec<usize> = (0..found.len()).map(|k| {
             found[k + 1..].iter().position(|(_, m)| m[headers[k]]).map_or(usize::MAX, |j| k + 1 + j)
@@ -308,9 +216,9 @@ impl LoopExits {
             let mut out = 0.0f32;
             for &b in order.iter().filter(|&&b| exits.loops[k].0[b]) {
                 let forward = |to: &u32| rank[*to as usize] > rank[b] && !cold[*to as usize];
-                let n = f.blocks[b].term.succs().filter(forward).count();
+                let n = f.blocks[b].term.succs(&f.ops).filter(forward).count();
                 if n == 0 { continue; }
-                for to in f.blocks[b].term.succs().filter(forward) {
+                for to in f.blocks[b].term.succs(&f.ops).filter(forward) {
                     let share = local[b] * weights.share(b, to, n) as f32;
                     let to = to as usize;
                     let s = share * exits.scale(b, to, Some(k));
@@ -344,21 +252,21 @@ fn structural_frequency_shares_mass_between_cases() {
     use relax_backend::rir::{Cls, Cond, Func, Inst, Term};
     let mut f = Func::new("cases".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
+    f.params.push(x.into());
     for _ in 0..7 { f.block(); }
     for i in 0..3 {
         let c = f.vreg(Cls::I);
         let (cond, t, e) = if i == 1 { (Cond::Ne, 2, 5) } else { (Cond::Eq, i + 4, i + 1) };
-        let b = &mut f.blocks[i as usize];
-        b.insts.push(Inst::ICmpI(cond, false, c, x, i as i64));
+        let mut b = f.blocks.at_mut(i as usize);
+        b.push(Inst::ICmpI(cond, false, c, x, i as i64), 0);
         b.term = Term::Branch(c, t, e);
     }
-    for b in &mut f.blocks[3..] { b.term = Term::Ret(vec![]); }
+    for b in 3..f.blocks.len() { f.blocks[b].term = Term::Ret0; }
     assert_eq!(&inline_structural_freqs(&f)[3..], &[0.03125; 4]);
     // Changing the last discriminant starts a new distribution.
     let y = f.vreg(Cls::I);
-    f.params.push(y);
-    if let Inst::ICmpI(_, _, _, v, _) = &mut f.blocks[2].insts[0] { *v = y; }
+    f.params.push(y.into());
+    if let Inst::ICmpI(_, _, _, v, _) = &mut *f.blocks.at_mut(2).inst_mut(0) { *v = y; }
     let freq = inline_structural_freqs(&f);
     assert_eq!(freq[4], freq[5]);
     assert_eq!(freq[4], 2.0 * freq[6]);
@@ -370,12 +278,12 @@ fn tier_up_structural_frequency_excludes_cold_and_unreachable_paths() {
     use relax_backend::rir::{Cls, Func, Term};
     let mut f = Func::new("paths".into(), 0);
     let cond = f.vreg(Cls::I);
-    f.params.push(cond);
+    f.params.push(cond.into());
     for _ in 0..5 { f.block(); }
     f.blocks[0].term = Term::Branch(cond, 1, 2);
-    f.blocks[1].term = Term::Ret(vec![]);
+    f.blocks[1].term = Term::Ret0;
     f.blocks[2].term = Term::Jump(3);
-    f.blocks[4].term = Term::Ret(vec![]);
+    f.blocks[4].term = Term::Ret0;
     assert_eq!(inline_structural_freqs(&f), [0.125, 0.125, 0.0, 0.0, 0.0]);
 }
 
@@ -386,22 +294,22 @@ fn tier_up_structural_frequency_keeps_mass_after_each_loop() {
     let shape = |terms: &[Term]| {
         let mut f = Func::new("loops".into(), 0);
         let cond = f.vreg(Cls::I);
-        f.params.push(cond);
+        f.params.push(cond.into());
         for t in terms {
-            f.block();
-            f.blocks.last_mut().unwrap().term = match t { Term::Branch(_, a, b) => Term::Branch(cond, *a, *b), t => t.clone() };
+            let b = f.block() as usize;
+            f.blocks[b].term = match t { Term::Branch(_, a, b) => Term::Branch(cond, *a, *b), t => t.clone() };
         }
         inline_structural_freqs(&f)
     };
     let c = relax_backend::rir::VReg(0);
     // Three loops in a row: each body as hot as the first, the tail as the entry.
     let seq = shape(&[Term::Jump(1), Term::Branch(c, 2, 3), Term::Jump(1), Term::Branch(c, 4, 5), Term::Jump(3),
-        Term::Branch(c, 6, 7), Term::Jump(5), Term::Ret(vec![])]);
+        Term::Branch(c, 6, 7), Term::Jump(5), Term::Ret0]);
     assert_eq!([seq[2], seq[4], seq[6]], [0.5; 3], "{seq:?}");
     assert_eq!(seq[7], seq[0]);
     // An inner loop leaves the rest of its outer body as hot as the part before it.
     let nest = shape(&[Term::Jump(1), Term::Branch(c, 2, 6), Term::Jump(3), Term::Branch(c, 4, 5), Term::Jump(3),
-        Term::Jump(1), Term::Ret(vec![])]);
+        Term::Jump(1), Term::Ret0]);
     assert_eq!(nest, [0.03125, 0.25, 0.125, 1.0, 0.5, 0.125, 0.03125]);
 }
 
@@ -565,12 +473,12 @@ pub(super) fn progress_start_once() {
 
 /// RELAX_O3_PROGRESS=<path>: the O3 state as one line `pending installs` rewritten every 100 ms,
 /// for a benchmark that times only once the optimised code has settled: `pending` = builds queued or
-/// running or counting (PGO), plus one while the startup phase holds the workers; `installs` = O3 installs so far.
+/// running, plus one while the startup phase holds the workers; `installs` = O3 installs so far.
 /// The file exists from the first write on; a program that never reads it pays nothing.
 /// O3 builds queued, and running now, with the slot of one running (postframe::activity: the
 /// run's JIT ring, makepad inspect `jit`).
 pub(crate) fn o3_counts() -> (u64, u64, Option<u32>) {
-    let queued = queue::counts()[2] as u64;
+    let queued = queue::counts()[queue::O3] as u64;
     let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     (queued, active.len() as u64, active.first().copied())
 }
@@ -601,6 +509,7 @@ pub(super) fn sampler_thread_body(started: &'static std::sync::OnceLock<std::tim
     const IDLE_WAKES: u32 = 50;
     const IDLE_MS: u64 = 20;
     let mut idle_wakes = 0u32;
+    let mut promoter = hot_promote::on().then(hot_promote::Promoter::new);
     // Settled: no lazy compile, no O3 queue push and no O3 install for SETTLED_AFTER. The
     // samples of a settled program find nothing to promote, yet at SAMPLE_MS they suspended
     // every JIT thread 500 times a second (an animating app: the sampler thread alone used
@@ -704,6 +613,8 @@ pub(super) fn sampler_thread_body(started: &'static std::sync::OnceLock<std::tim
                 }
             });
         }
+        // (a profiled run keeps the code the profile is of)
+        if let Some(p) = promoter.as_mut().filter(|_| !samples_wanted() && !TIER_STOP.load(Ordering::SeqCst)) { p.note(&selfs); }
         selfs.clear();
         pcs.clear();
     }
@@ -717,8 +628,11 @@ impl Unit {
     /// next instruction (`end_on_fault`, whichever native call it is in now returns first). Compiles
     /// in flight finish and their code is never reached. Its addresses are never reused. The flag
     /// goes up only once the code no longer executes: a lazy call that sees it jumps into that code
-    /// to fault there, and until the flip is done that address would run. One caller, once.
+    /// to fault there, and until the flip is done that address would run. Of several callers (an app's
+    /// end and its run's) one does it, and the others return when it is done.
     pub(crate) fn end_code(&self) {
+        static ENDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ENDS.lock().unwrap_or_else(|e| e.into_inner());
         if self.glue_end == 0 || self.code_ended.load(Ordering::Acquire) {
             return;
         }
@@ -738,6 +652,7 @@ impl Unit {
 impl Drop for Unit {
     fn drop(&mut self) {
         if self.staging { return; }
+        crate::reload::forget_suspect(self);
         // inspect's requests on this unit that wait for the owner find it gone, one being served
         // finishes first
         crate::inspect::patches::Instruments::get(self, None).end();
@@ -797,6 +712,8 @@ impl Drop for Unit {
         crate::coverage::forget(self);
         if !std::thread::panicking() { self.flush_query_errors(true); }
         if self.retired {
+            // Before its code goes: no commit looks for a pad there any more.
+            self.code.write().unwrap_or_else(|e| e.into_inner()).slab = None;
             let rest = UNIT_DATA_SIZE + UNIT_RW_SIZE + (crate::syms::SYM_CAP * 8) as u64;
             os::mem::release(self.exec_base, self.exec_size as usize, rest as usize);
             // Only what it used stays taken: the rest never was the address of anything, and each
@@ -805,6 +722,9 @@ impl Drop for Unit {
             #[cfg(unix)]
             {
                 let page = os::mem::page_size();
+                if self.code_ended.load(Ordering::Acquire) {
+                    crate::stale::trim_run_end(self.exec_base, (self.code_next.load(Ordering::Acquire) + page - 1) & !(page - 1));
+                }
                 for (next, end) in [(&self.code_next, self.exec_base + self.exec_size), (&self.data_next, self.data_end), (&self.rw_next, self.rw_end)] {
                     let from = (next.load(Ordering::Acquire) + page - 1) & !(page - 1);
                     if from < end {
@@ -851,7 +771,11 @@ pub unsafe fn retire_unit(up: *mut Unit) {
         }
         // its queued ids and its slots in the build state, also when speculation is on another
         // unit: a unit allocated at its address later must not take them
-        queue::retain(|job| !matches!(job, queue::Job::Spec(unit, _) | queue::Job::Reach(unit, _, _) | queue::Job::O2(unit, _, _) if *unit == up as usize));
+        queue::retain(|job| match job {
+            queue::Job::Spec(unit, _) | queue::Job::Reach(unit, _, _) => *unit != up as usize,
+            queue::Job::Promote(ask) => ask.unit != up as usize,
+            _ => true,
+        });
         forget_unit_slots(up as usize);
         if UNIT == up {
             UNIT = std::ptr::null_mut();
@@ -867,7 +791,7 @@ pub unsafe fn retire_unit(up: *mut Unit) {
 
 /// A retiring unit's slots in the process-wide build state, which is keyed by the unit's address:
 /// gone. A unit allocated at that address later (the program's, after a build script's or the
-/// proc-macro world's unit) read them as its own: `complete_provisional` and the O2 and O3 builds
+/// proc-macro world's unit) read them as its own: the O3 builds
 /// indexed its `fns` with the other unit's ids ("AppendVec index out of bounds"), and the twin,
 /// startup and aot queues would speculate on them. Returns how many entries went.
 pub(super) fn forget_unit_slots(unit: usize) -> usize {
@@ -880,32 +804,12 @@ pub(super) fn forget_unit_slots(unit: usize) -> usize {
         gone += usize::from(it);
         !it
     };
-    lock(&PROVISIONAL).retain(|e| mine(e.0));
-    lock(&O2_LATER).retain(|e| mine(e.0));
-    lock(&O1V_HELD).retain(|e| mine(e.0));
-    lock(&TWIN_O3_BASES).retain(|e| mine(e.0));
     lock(&TWIN_AWAIT).retain(|e| mine(e.0));
-    lock(&TWIN_PENDING).retain(|e| mine(e.0));
     lock(&UNVERIFIED_LEFT).retain(|e| mine(e.0));
     lock(&UNVERIFIED_IN).retain(|e| mine(e.0));
-    lock(&STARTUP_ROOTS).retain(|e| mine(e.0));
-    lock(&STARTUP_CACHED).retain(|e| mine(e.0));
-    lock(&AOT_DEFERRED).retain(|e| mine(e.0));
     {
         let mut b = lock(&BASE);
-        b.hit.retain(|e| mine(e.0));
         b.twins.retain(|e| mine(e.0));
-    }
-    for set in [&COMPLETING, &O2_SEEN, &O1V_SEEN, &O1V_STANDALONE] {
-        if let Some(s) = lock(set).as_mut() {
-            s.retain(|e| mine(e.0));
-        }
-    }
-    if let Some(m) = lock(&LINKED_PROVISIONAL).as_mut() {
-        m.retain(|k, _| mine(k.0));
-    }
-    if let Some(s) = OFFERED.get() {
-        lock(s).retain(|e| mine(e.0));
     }
     lock(&TWIN_USERS).retain(|k, _| mine(k.0));
     lock(&O3_BUILD_NOTES).retain(|k, _| mine(k.0));
@@ -945,38 +849,8 @@ pub(crate) fn sampler_period_floor() -> u64 {
     if SAMPLER_SETTLED.load(Ordering::Relaxed) { SETTLED_MS } else { SAMPLE_MS }
 }
 
-/// makepad inspect `why-tier uncounted`: the slots whose calls are not counted, so they never
-/// queue O3 -- still counting (T_COUNTING) with their count stub not their entry (other code was
-/// installed over it: false), or of a counted kind (counted_key) with code below O3 and never
-/// armed (no count stub, tier state 0: true).
-pub(crate) fn tier_uncounted(u: &Unit) -> Vec<(u32, bool)> {
-    if u.tier1.is_none() {
-        return Vec::new();
-    }
-    let mut v = Vec::new();
-    for id in 0..u.fns.len() as u32 {
-        let f = &u.fns[id as usize];
-        if !f.is_compiled() {
-            continue;
-        }
-        let (state, stub) = unsafe {
-            let rec = tier_rec(&u.slots, id);
-            ((*rec.add(3)).load(Ordering::Relaxed), (*rec.add(2)).load(Ordering::Relaxed))
-        };
-        if state == T_COUNTING && stub != 0 && slot_word(u, id) != stub {
-            v.push((id, false));
-        } else if state == 0 && stub == 0 && f.code_len > 0 && counted_key(u, f.key()) && u.forward_of(id).is_none()
-            && !matches!(crate::inspect::codever::kind_at(u, f.code).tier, tier::O3 | tier::INSTRUMENTED_O3)
-        {
-            v.push((id, true));
-        }
-    }
-    v
-}
-
-/// The slots stuck below O3 (tier_explain's STUCK verdicts): their calls turned hot and stopped
-/// being counted, their code is not O3, and nothing will build it: no queue, build, counted window
-/// or verdict is pending. With each its verdict. Unit read (owner job).
+/// The slots stuck below O3 (tier_explain's STUCK verdicts): their O3 build was asked for, their
+/// code is not O3, and nothing will build it: no queue, build or verdict is pending. With each its verdict. Unit read (owner job).
 pub(crate) fn tier_stuck(u: &Unit) -> Vec<(u32, String)> {
     if u.tier1.is_none() {
         return Vec::new();
@@ -1019,10 +893,9 @@ pub(crate) fn tier_stuck_reasons(stuck: &[(u32, String)]) -> Vec<(String, Vec<u3
 pub(super) const STUCK_VERDICT: &str = "STUCK below O3";
 
 /// makepad inspect `why-tier`: slot `id`'s tier-up state now, in one verdict (why it is or is not at
-/// O3, answer first) and the evidence rows `(what, state)`: the tier record (count stub armed,
-/// its call weight, the decayed cost against the threshold, the loop counter), the O3 queue, the
-/// counted (PGO) window, the verdict, retiers left, pins. The decision history is the tier log's
-/// (inspect/tierlog.rs). Unit read (owner job).
+/// O3, answer first) and the evidence rows `(what, state)`: the tier record, the O3 queue, the
+/// verdict, retiers left, pins. The decision history is the tier log's (inspect/tierlog.rs). Unit
+/// read (owner job).
 pub(crate) fn tier_explain(u: &Unit, id: u32) -> (String, Vec<(String, String)>) {
     tier_explain_at(u, id, queue::tier_position(id))
 }
@@ -1038,60 +911,20 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     let installed = if f.is_compiled() && f.code_len > 0 { Some(crate::inspect::codever::kind_at(u, f.code)) } else { None };
     let (hist, _, _) = tl::history(id);
     let n = |k: u8| hist.as_ref().map_or(0, |h| h.n[k as usize]);
-    let last_s = |k: u8| hist.as_ref().filter(|h| h.n[k as usize] > 0).map(|h| format!("{:.1} s", h.last_ms[k as usize] as f64 / 1e3));
     let retiers = u.retiers.get(&id).copied().unwrap_or(0);
     rows.push(("installed code".into(), installed.map_or("none (not compiled yet)".to_string(), |k| crate::inspect::codever::label(k))));
-    let Some(t1) = u.tier1.as_ref() else {
-        return ("O3 is off for this unit (no tier-up: no count stubs, no O3 queue)".into(), rows);
-    };
-    let threshold = t1.threshold;
-    let (state, code, stub, last_check, w5, loop_left, rate_q, (cost, spent)) = unsafe {
-        let rec = tier_rec(&u.slots, id);
-        let w = |i: usize| (*rec.add(i)).load(Ordering::Relaxed);
-        (w(3), w(1), w(2), w(4), w(5), w(8), w(7), tier_cost_now(rec, threshold, tier_clock()))
-    };
-    let word = slot_word(u, id);
-    let weight = call_weight(w5 & CODE_BYTES);
-    let stub_in = stub != 0 && word == stub;
-    let stub_state = if stub == 0 && state == T_FINAL {
-        "deferred (direct final: no count stub emitted until re-armed)".to_string()
-    } else if stub == 0 {
-        "never armed".to_string()
-    } else if state == T_QUEUED {
-        "out of the slot: queued or tiered up (calls not counted; a calls entry counts again at its O3 pick)".to_string()
-    } else if stub_in {
-        format!("armed (counting {})", kind(code))
-    } else {
-        "not in the slot (other code was installed over it)".to_string()
-    };
-    rows.push(("count stub".into(), format!("{}; weight {} per call ({} code bytes); re-arms {}{}", stub_state, weight, w5 & CODE_BYTES, n(tl::ev::ARM), last_s(tl::ev::ARM).map_or(String::new(), |t| format!(" (last {t})")))));
-    let st = match state { 0 => "not armed", T_COUNTING => "counting", T_QUEUED => "queued / tiered (calls not counted)", T_FINAL => "final (settled lukewarm code: count stub out, calls not counted)", _ => "?" };
-    let half_s = COST_HALF_LIFE_NS / 1e9;
-    rows.push(("tier record".into(), format!("{}; decayed cost {} of {} ({} spent since the last check {} ago in program time (wall less foreground compiles); half-life {:.1} s: O3 needs a steady ~{:.0} units/s = ~{:.0} calls/s at this weight); hot loop charged {}{}", st, cost, threshold, spent, ms(tier_clock().saturating_sub(last_check)), half_s, threshold as f64 * std::f64::consts::LN_2 / half_s, threshold as f64 * std::f64::consts::LN_2 / half_s / weight.max(1) as f64, w5 & LOOP_CHARGED != 0, if state == T_COUNTING && w5 & LOOP_HOT_AT != 0 { format!("; its own loop hot for {} with no call (queued from in there at {})", ms(tier_clock().saturating_sub(rate_q)), ms(IN_LOOP_NS)) } else { String::new() })));
-    if loop_left != 0 {
-        rows.push(("loop counter".into(), format!("{} back edges left of {} (each chunk's cost goes to the budget)", loop_left, (threshold / LOOP_CHUNK_DIV).max(1))));
+    if u.tier1.is_none() {
+        return ("O3 is off for this unit (no tier-up: no O3 queue)".into(), rows);
     }
-    if let Some(h) = &hist {
-        let w: Vec<String> = h.windows.iter().map(|(c, q, under)| format!("{}: {} queued, {} checks under the threshold", kind(*c), q, under)).collect();
-        if !w.is_empty() {
-            rows.push(("cost checks by code".into(), w.join("; ")));
-        }
-    }
+    let state = unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Relaxed) };
+    let st = match state { 0 => "idle", T_COUNTING => "runs, not queued", T_QUEUED => "queued / tiered", _ => "?" };
+    rows.push(("tier record".into(), st.into()));
     // the O3 queue and the build running now
     let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
-    let queued = {
-        let inbox = !TIER_INBOX.is_empty();
-        place.map(|((_, why, at, _), ahead, total)| {
-            format!("waiting ({}) for {}, {} of {} jobs go first", Q_WHY[why as usize], ms(now.saturating_sub(at)), ahead, total)
-        }).or_else(|| (inbox && state == T_QUEUED).then(|| "in rt_hot's inbox (moved into the queue by the next worker)".to_string()))
-    };
+    let queued = place.map(|((_, why, at), ahead, total)| {
+        format!("waiting ({}) for {}, {} of {} jobs go first", Q_WHY[why as usize], ms(now.saturating_sub(at)), ahead, total)
+    });
     rows.push(("O3 queue".into(), match (&queued, active) { (_, true) => "its O3 build runs now".into(), (Some(q), _) => q.clone(), (None, _) => "not in it".into() }));
-    let counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.id == id).map(|e| (now.saturating_sub(e.at), e.counters.first().map_or(0, |c| c.load(Ordering::Relaxed)), e.lukewarm, e.parked));
-    if let Some((age, entries, luke, parked)) = counting {
-        rows.push(("counted (PGO) window".into(), format!("open {}, {} entries{}{}", ms(age), entries, if luke { ", lukewarm (needs work)" } else { "" }, if parked { ", PARKED (too little work)" } else { "" })));
-    } else if u.frequency_profiles.contains_key(&id) {
-        rows.push(("counted (PGO) window".into(), "closed: counts recorded for its O3 build".into()));
-    }
     let allowed = u.o3_allowed(id);
     let awaiting = AWAIT_VERDICT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x.0 == id);
     if let Some(n) = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&(u as *const Unit as usize, id)) {
@@ -1139,9 +972,6 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     if let Some(p) = &pin {
         rows.push(("pinned".into(), p.clone()));
     }
-    if rate_q != 0 && state == T_QUEUED {
-        rows.push(("rate when queued".into(), format!("{}/s", rate_q)));
-    }
     // the verdict, most specific first
     let last_drop = hist.as_ref().and_then(|h| h.recent.iter().rev().find(|e| e.ev == tl::ev::O3_DROPPED || e.ev == tl::ev::O3_REFUSED).copied());
     let at_o3 = installed.is_some_and(|k| matches!(k.tier, tier::O3 | tier::INSTRUMENTED_O3));
@@ -1155,24 +985,18 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
         "its O3 build runs now".into()
     } else if let Some(q) = queued {
         format!("queued for O3: {}", q)
-    } else if let Some((age, _, luke, parked)) = counting {
-        if parked { format!("parked in its counted (PGO) build for {}: lukewarm code that showed under {} RIR insts/s of its own work", ms(age), PGO_MIN_WORK) } else { format!("in its counted (PGO) window for {}{}: O3 is queued when it closes", ms(age), if luke { " (lukewarm: closes once its counts show work)" } else { "" }) }
     } else if !allowed {
         "O3 not allowed: borrow-check verdict pending or a patch without a clean verdict".into()
     } else if state == 0 {
-        "never armed: no count stub was put in front of its code (a kind that is not counted -- glue, shim, foreign fn -- or code installed without one), so its calls cannot queue O3; only `tier <fn> o3` builds it".into()
-    } else if state == T_COUNTING && !stub_in {
-        "NOT COUNTED: its count stub is out of the slot (other code was installed over it) -- its calls are not counted, so it is never queued for O3".to_string()
-    } else if state == T_FINAL {
-        "final: settled lukewarm code (SETTLE-TIER) -- its count stub is out of the slot; it counts again when the program reaches new code, after the periodic re-arm, or when one of its loops turns hot".to_string()
+        "not queued: a kind that is not tiered up (glue, shim, foreign fn) or code installed below O3 for good; `tier <fn> o3` builds it".into()
     } else if state == T_COUNTING {
-        format!("counting: decayed cost {} of {} ({:.0}%; weight {} per call, half-life {:.1} s): O3 is queued at the first call that finds it over the threshold", cost, threshold, cost as f64 * 100.0 / threshold.max(1) as f64, weight, COST_HALF_LIFE_NS / 1e9)
+        "not queued: nothing asked for its O3 build (a patch, a verdict or a mark does); `tier <fn> o3` builds it".into()
     } else if state == T_QUEUED {
         match last_drop {
-            Some(e) if retiers >= 4 => format!("STUCK below O3: its last O3 build was {} and its 4 retiers are used up; marked queued, so its calls are not counted again", tl::describe(&e, &kind).trim_start_matches("O3 build ")),
-            Some(e) => format!("STUCK below O3: marked queued (calls not counted) but in no queue; its last O3 attempt: {}", tl::describe(&e, &kind)),
-            None if n(tl::ev::O3_INSTALLED) > 0 => "STUCK below O3: was at O3; its code now is not (a patch, pin or rebuild replaced it) and it is marked queued, so its calls are not counted".into(),
-            None => "STUCK below O3: marked queued (calls not counted) but in no queue, and no O3 attempt recorded".into(),
+            Some(e) if retiers >= 4 => format!("STUCK below O3: its last O3 build was {} and its 4 retiers are used up", tl::describe(&e, &kind).trim_start_matches("O3 build ")),
+            Some(e) => format!("STUCK below O3: marked queued but in no queue; its last O3 attempt: {}", tl::describe(&e, &kind)),
+            None if n(tl::ev::O3_INSTALLED) > 0 => "STUCK below O3: was at O3; its code now is not (a patch, pin or rebuild replaced it) and it is in no queue".into(),
+            None => "STUCK below O3: marked queued but in no queue, and no O3 attempt recorded".into(),
         }
     } else {
         format!("tier state {}", st)
@@ -1180,41 +1004,23 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     (verdict, rows)
 }
 
-pub(super) fn tier_push(id: u32, why: u8, rate: u64) {
-    crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::QUEUE, why, rate, 0);
-    tier_push_locked(id, why, rate, wall_ns());
+pub(super) fn tier_push(id: u32, why: u8) {
+    crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::QUEUE, why, 0, 0);
+    TIER_PUSHES.fetch_add(1, Ordering::Relaxed);
+    busy::note(busy::PUSH + (why as usize).min(Q_WHY.len() - 1));
+    let now = wall_ns();
+    queue::push(queue::Job::O3((id, why, now)), now);
+    if tier1_trace() {
+        // no unit lock here: the slot, not its name
+        eprintln!("O3q @{:.3} queued #{} ({}) q={}", wall_ns() as f64 / 1e9, id, Q_WHY[why as usize], queue::counts()[queue::O3]);
+    }
     // (the push woke a worker if the entry can start)
     TIER_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
-pub(super) fn tier_push_locked(id: u32, why: u8, rate: u64, now: u64) {
-    TIER_PUSHES.fetch_add(1, Ordering::Relaxed);
-    let units = rate_units(why, rate);
-    TIER_RATE_DECADES[units.checked_ilog10().map_or(0, |d| d as usize + 1)].fetch_add(1, Ordering::Relaxed);
-    if TIER_RATE_TOP.fetch_max(units, Ordering::Relaxed) < units {
-        TIER_RATE_TOP_ID.store(id, Ordering::Relaxed);
-    }
-    busy::note(busy::PUSH + (why as usize).min(Q_WHY.len() - 1));
-    queue::push(queue::Job::O3((id, why, now, rate)), now);
-    if tier1_trace() {
-        // no unit lock here (rt_hot): the slot, not its name
-        eprintln!("O3q @{:.3} queued #{} ({}) q={}", wall_ns() as f64 / 1e9, id, Q_WHY[why as usize], queue::counts()[2]);
-    }
-}
-
 /// Common queue admission order, including running jobs, class, heat, age and blocking reason.
 pub(crate) fn queue_view(n: usize) -> Vec<String> {
-    let mut rows = queue::view(n);
-    let decades: Vec<String> = TIER_RATE_DECADES.iter().enumerate().filter_map(|(d, c)| {
-        let c = c.load(Ordering::Relaxed);
-        (c > 0).then(|| if d == 0 { format!("0: {c}") } else { format!("1e{}: {c}", d - 1) })
-    }).collect();
-    let top = TIER_RATE_TOP_ID.load(Ordering::Relaxed);
-    let name = (top != u32::MAX).then(|| slot_name(top).unwrap_or_else(|| format!("slot={top}")));
-    rows.insert(rows.len().min(1), format!("O3 pushes by rate when queued (cost units/s, decades): {}; highest {:.2e}/s{}",
-        if decades.is_empty() { "none".to_string() } else { decades.join(", ") }, TIER_RATE_TOP.load(Ordering::Relaxed) as f64,
-        name.map_or_else(String::new, |n| format!(" ({n})"))));
-    rows
+    queue::view(n)
 }
 
 /// What the compile jobs took so far (makepad inspect `jit spent`).
@@ -1227,15 +1033,8 @@ pub(crate) fn queue_held_line() -> String { queue::held_line() }
 pub(crate) fn queue_pool_line() -> String { queue::pool_line() }
 
 /// Opt-in only: no extra clocks, pass timing, allocations or statistics locks when off.
-/// A live session's O3 builds outline their patched path into a private part only with
-/// RELAX_OPT=+outline, and -outline keeps the in-function form (the differential's oracle).
-pub(super) fn outline_requested(options: &relax_session::Options) -> bool {
-    live_inline_guards(options) && relax_backend::stats::opt_off(options, "+outline") && !relax_backend::stats::opt_off(options, "-outline")
-}
-
 #[derive(Default)]
 pub(super) struct Tier1Stats {
-    pub(super) outline: std::collections::BTreeMap<(&'static str, &'static str), (u64, u64)>,
     pub(super) builds: u64,
     pub(super) cpu: u64,
     pub(super) phases: [u64; 3], // snapshot (including RIR rebuild), backend, install
@@ -1244,17 +1043,6 @@ pub(super) struct Tier1Stats {
     pub(super) installs: Vec<u64>, // counts in 1 s buckets since process wall-clock origin
     pub(super) active: usize,
     pub(super) max_active: usize,
-}
-
-pub(super) fn outline_stat(event: &'static str, reason: &'static str, cpu: u64) {
-    if !tier1_stats_on() { return; }
-    let mut g = TIER1_STATS.lock().unwrap();
-    let s = g.get_or_insert_with(Tier1Stats::default);
-    crate::zone_alloc::kept_with(|| {
-        let count = s.outline.entry((event, reason)).or_default();
-        count.0 += 1;
-        count.1 += cpu;
-    });
 }
 
 pub(super) struct Tier1Active;
@@ -1333,23 +1121,13 @@ pub(crate) fn tier1_stats_report() {
     let s = g.as_ref().unwrap_or(&empty);
     let ms = |ns: u64| ns as f64 / 1e6;
     eprintln!("relax o3-stats: builds={} cpu_ms={:.3} max_threads={} in_flight={} (completed attempts; Windows CPU is cycle-estimated)", s.builds, ms(s.cpu), s.max_active, s.active);
-    for ((event, reason), (n, cpu)) in &s.outline {
-        eprintln!("relax o3-stats: outline {event} ({reason}) n={n} part_cpu_ms={:.3} mean_ms={:.3} total_gap_bytes={}", ms(*cpu), ms(*cpu) / *n as f64, relax_backend::passes::OUTLINE_GAP_BYTES.load(Ordering::Relaxed));
-    }
-    eprintln!("relax o3-stats: pgo counted_builds={} (o3_origin={}) parked={} counted_cpu_ms={:.3} counted_dropped={} not_counted_no_rir_off_owner={} final_loop_unfinals={}", PGO_STATS[0].load(Ordering::Relaxed), PGO_O3_COUNTED.load(Ordering::Relaxed), PGO_PARKED.load(Ordering::Relaxed), ms(PGO_STATS[1].load(Ordering::Relaxed)), PGO_STATS[2].load(Ordering::Relaxed), PGO_STATS[3].load(Ordering::Relaxed), PGO_LOOP_UNFINALS.load(Ordering::Relaxed));
-    let by = |k: usize| TIER_LEFT_BY[k].load(Ordering::Relaxed);
-    eprintln!("relax o3-stats: left at pick recount={} loop_cold={} profiled_cold={} retiers_merged={} o2_superseded={}", by(0), by(1), by(2), RETIERS_MERGED.load(Ordering::Relaxed), O2_SUPERSEDED.load(Ordering::Relaxed));
+    eprintln!("relax o3-stats: retiers_merged={}", RETIERS_MERGED.load(Ordering::Relaxed));
     let p = |k: usize| TIER1_PREP[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: preparations simplified={} reused={} missed={} first_difference body={} attrs={} presence={} preparation={} single={}", p(1), p(3), p(4), p(5), p(6), p(7), p(8), p(9));
-    if let Some(line) = ahead_o3_line() {
-        eprintln!("relax o3-stats: {line}");
-    }
     let d = |k: usize| DEVIRT_STATS[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: devirt sites_recorded={} rewritten={} arms={} targets_dropped={} megamorphic={}", d(0), d(1), d(2), d(3), d(4));
     let f = |k: usize| FLAT_STATS[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: flat nocapture asked={} answered={} reused={} cpu_ms={:.3}", f(0), f(1), f(2), f(3) as f64 / 1e6);
-    let (left, once, more) = profiled_left_counts();
-    eprintln!("relax o3-stats: pgo profiled_left={left} left_once={once} left_more={more}");
     eprintln!("relax o3-stats: phases_cpu_ms snapshot={:.3} backend={:.3} install={:.3}", ms(s.phases[0]), ms(s.phases[1]), ms(s.phases[2]));
     let passes: Vec<String> = relax_backend::stats::PASS_NAMES.iter().enumerate().map(|(i, n)| format!("{}={:.3}", n, ms(s.passes[i]))).collect();
     eprintln!("relax o3-stats: backend_pass_ms {} (pass slots can overlap; RELAX_PASS_TIMES=wall selects wall time)", passes.join(" "));
@@ -1359,22 +1137,6 @@ pub(crate) fn tier1_stats_report() {
     eprintln!("relax o3-stats: queue_wait_ms n={} p50={:.3} p90={:.3} p95={:.3} p99={:.3} max={:.3}", waits.len(), pct(50), pct(90), pct(95), pct(99), pct(100));
     let buckets: Vec<String> = s.installs.iter().enumerate().map(|(i, n)| format!("{}s:{}", i, n)).collect();
     eprintln!("relax o3-stats: installs_per_second {} (since process clock start; last bucket partial)", buckets.join(" "));
-}
-
-/// The clock tier-up costs decay by (tier record word 4): wall time less the time a foreground
-/// compile ran. A cold run waits seconds for its lazy compiles where a warm run of the same work
-/// does not; on wall time the same calls decayed further in cold, and cold and warm tiered the
-/// same code differently (PGO8: warm built O2 over baseline for core generics cold left baseline).
-/// On this clock both see the program's own time.
-pub(super) fn tier_clock() -> u64 {
-    tier_clocks().0
-}
-
-/// (tier_clock, wall_ns) from one clock read: a cost check records both (tier record words 4 and 12).
-pub(super) fn tier_clocks() -> (u64, u64) {
-    let now = wall_ns();
-    let open = if DEMAND_COMPILES.load(Ordering::Relaxed) > 0 { now.saturating_sub(DEMAND_SINCE.load(Ordering::Relaxed)) } else { 0 };
-    (now.saturating_sub(DEMAND_BUSY_NS.load(Ordering::Relaxed).saturating_add(open)), now)
 }
 
 /// The calls that waited for their code so far, and the wall ms in which at least one did.
@@ -1432,7 +1194,7 @@ pub(super) fn w0_wake() {
 }
 
 /// What the first O3 worker's polls serve: when none of it moves, they find nothing to do.
-pub(super) fn w0_activity() -> [u64; 8] {
+pub(super) fn w0_activity() -> [u64; 7] {
     [
         TIER_GEN.load(Ordering::Relaxed),
         TIER1_FINISHED.load(Ordering::Relaxed),
@@ -1441,7 +1203,6 @@ pub(super) fn w0_activity() -> [u64; 8] {
         crate::reload::UNVERIFIED_PATCHES.load(Ordering::Relaxed) as u64,
         SPECV_RELEASES.load(Ordering::Relaxed),
         PENDING_RECORDS.load(Ordering::Relaxed) as u64,
-        (SLOW_BASE.lock().unwrap_or_else(|e| e.into_inner()).len() + TWIN_PENDING.lock().unwrap_or_else(|e| e.into_inner()).len() + COUNTING.lock().unwrap_or_else(|e| e.into_inner()).len()) as u64,
     ]
 }
 

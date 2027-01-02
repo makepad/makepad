@@ -285,7 +285,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct E1000e {
     mac: [u8; 6],
-    pci: PciFunction<VECTORS>,
+    pub(crate) pci: PciFunction<VECTORS>,
     mem: GuestMemory,
     backend: Box<dyn NetBackend>,
     wake: Wake,

@@ -448,8 +448,8 @@ fn prepared_name(prepared: &Prepared) -> String {
     match prepared {
         Prepared::Longhand(id, _) | Prepared::Color(id, ..) | Prepared::CssWide(id, _) | Prepared::Fast(id, _) => id.name().into(),
         Prepared::Logical(logical, _) => logical.resolve(Default::default()).name().into(),
-        Prepared::Custom(custom) => custom.name.clone(),
-        Prepared::WithVar(var) => var.name.clone(),
+        Prepared::Custom(custom) => custom.name.to_string(),
+        Prepared::WithVar(var) => var.name.to_string(),
     }
 }
 
@@ -590,7 +590,7 @@ impl StyleEngine {
             let start = next[usize::from(d.important)];
             next[usize::from(d.important)] += count;
             let overridden = (start..start + count).all(|i| lost.contains(&(5, u32::MAX, d.important, i)));
-            MatchedDecl { name: d.name.clone(), value: serialize(trim(&d.value)), important: d.important, overridden }
+            MatchedDecl { name: d.name.to_string(), value: serialize(trim(&d.value)), important: d.important, overridden }
         }).collect();
         let rules = order.into_iter().filter_map(|(ctx, id)| {
             let (engine, set) = match ctx {

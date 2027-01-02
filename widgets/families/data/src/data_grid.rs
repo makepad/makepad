@@ -12,7 +12,6 @@ use {
         widget_async::CxSplashVmExt,
         widget_tree::CxWidgetExt,
     },
-    std::collections::HashMap,
 };
 
 script_mod! {
@@ -704,7 +703,7 @@ struct CellIter {
 #[derive(Script, WidgetRegister, WidgetRef, WidgetSet)]
 pub struct DataGrid {
     #[rust]
-    semantic_cells: std::collections::HashMap<(usize, usize), String>,
+    semantic_cells: FastHashMap<(usize, usize), String>,
     /// Retire the old row and cell IDs before the draw publishes the new dimensions.
     #[rust]
     parts_shrunk: bool,
@@ -929,11 +928,11 @@ pub struct DataGrid {
     sizes_initialized: bool,
 
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
     items: ComponentMap<u64, WidgetItem>,
     #[rust]
-    reusable_items: HashMap<LiveId, Vec<WidgetItem>>,
+    reusable_items: FastHashMap<LiveId, Vec<WidgetItem>>,
 
     #[rust]
     draw_state: DrawStateWrap<()>,
@@ -1796,7 +1795,6 @@ impl DataGrid {
     /// Get (or create/reuse) the widget item hosted in a cell. Configure it,
     /// then draw with [`Self::draw_item`].
     pub fn item(&mut self, cx: &mut Cx, row: usize, col: usize, template: LiveId) -> Option<WidgetRef> {
-        use std::collections::hash_map::Entry;
         let entry_id = cell_key(row, col);
         let Some(template_ref) = self.templates.get(&template) else {
             error!("DataGrid template not found: {template}");
@@ -1809,7 +1807,7 @@ impl DataGrid {
         let Some(vm_id) = cx.script_ref_vm_id(template_ref) else {
             return None;
         };
-        let make_or_reuse = |cx: &mut Cx, reusable: &mut HashMap<LiveId, Vec<WidgetItem>>| {
+        let make_or_reuse = |cx: &mut Cx, reusable: &mut FastHashMap<LiveId, Vec<WidgetItem>>| {
             if let Some(reused) = reusable.get_mut(&template).and_then(|pool| pool.pop()) {
                 let widget_ref = reused.widget;
                 cx.with_script_vm_id(vm_id, |vm| {
@@ -1822,7 +1820,7 @@ impl DataGrid {
             }
         };
         match self.items.entry(entry_id) {
-            Entry::Occupied(mut occ) => {
+            ComponentEntry::Occupied(mut occ) => {
                 if occ.get().template == template {
                     Some(occ.get().widget.clone())
                 } else {
@@ -1835,7 +1833,7 @@ impl DataGrid {
                     Some(widget_ref)
                 }
             }
-            Entry::Vacant(vac) => {
+            ComponentEntry::Vacant(vac) => {
                 let widget_ref = make_or_reuse(cx, &mut self.reusable_items);
                 vac.insert(WidgetItem {
                     template,
@@ -1889,7 +1887,7 @@ impl DataGrid {
     /// [`Self::edit_cell`], and never here: a draw that wrote the seed
     /// again would write over whatever has been typed since.
     fn draw_editor(&mut self, cx: &mut Cx2d, cell: &GridCell) {
-        let Some(item) = self.item(cx, cell.row, cell.col, live_id!(Editor)) else {
+        let Some(item) = self.item(cx, cell.row, cell.col, id!(Editor)) else {
             return;
         };
         self.editor_drawn = true;
@@ -2600,7 +2598,7 @@ impl DataGrid {
         if self.editing.is_some() {
             self.finish_edit(cx, None);
         }
-        let Some(item) = self.item(cx, row, col, live_id!(Editor)) else {
+        let Some(item) = self.item(cx, row, col, id!(Editor)) else {
             return;
         };
         item.set_text(cx, text);

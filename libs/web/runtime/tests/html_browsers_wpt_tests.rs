@@ -57,6 +57,24 @@ fn page_with(body: &str, routes: &[(&str, &str)]) -> PageSession {
 }
 
 #[test]
+fn navigation_from_element_load_yields_to_posted_messages() {
+    let mut page = page_with(r#"<body><script>
+        const sequence = [], child = document.createElement('iframe');
+        onmessage = e => sequence.push(e.data);
+        child.onload = () => {
+            sequence.push('load');
+            if (sequence.length === 1) {
+                postMessage('message', '*');
+                child.removeAttribute('srcdoc');
+            }
+        };
+        child.srcdoc = 'first';
+        document.body.append(child);
+    </script>"#, &[]);
+    wait_for(&mut page, "sequence.join(',')", "load,message,load");
+}
+
+#[test]
 fn origin_interface() {
     let mut page = page_with("<a id=a href='/x'>x</a><iframe id=f src='https://other.test/'></iframe>",
         &[("https://other.test/", "o")]);
@@ -140,6 +158,17 @@ fn location_ancestor_origins() {
     assert_eq!(eval(&mut page, "document.getElementById('h').contentWindow.location.ancestorOrigins[0]"), "null");
     assert_eq!(eval(&mut page, "var before=l.ancestorOrigins; f.remove(); \
         [l.ancestorOrigins.length, l.ancestorOrigins!==before].join()"), "0,true");
+}
+
+#[test]
+fn compiled_event_handler_uses_its_own_document_as_the_entry_base() {
+    let mut page = page_with("<iframe src='/dir/start'></iframe>", &[
+        ("https://home.test/dir/start", r#"<button onclick="window.open('next', 'child')">next</button>"#),
+        ("https://home.test/dir/next", "<title>relative</title>"),
+    ]);
+    page.set_hosted_popups(true);
+    eval(&mut page, "frames[0].document.querySelector('button').click()");
+    assert_eq!(eval(&mut page, "window.open('', 'child').document.title"), "relative");
 }
 
 #[test]
@@ -302,6 +331,43 @@ fn a_frame_navigating_itself_in_beforeunload_is_ignored() {
 }
 
 #[test]
+fn reading_an_indexed_window_does_not_consume_a_pending_blank_navigation() {
+    let mut page = page_with("<iframe id=f src='/outer'></iframe>", &[("https://home.test/outer", "outer")]);
+    wait_for(&mut page, "f.contentDocument.body.textContent", "outer");
+    let immediate = eval(&mut page, "var log=[], w=f.contentWindow, d=w.document; \
+        f.onload=()=>log.push('load'); w.onbeforeunload=()=>log.push('before'); \
+        w.onpagehide=()=>{d.open();log.push(d.body.textContent)}; \
+        d.addEventListener('visibilitychange',()=>log.push('hidden')); w.onunload=()=>log.push('unload'); \
+        f.src='about:blank'; [window[0]===w,log.length].join()");
+    assert_eq!(immediate, "true,0");
+    wait_for(&mut page, "log.join()", "before,outer,hidden,unload,load");
+}
+
+#[test]
+fn nested_windows_keep_their_own_origins_when_the_parent_navigates() {
+    let mut page = page_with("<iframe id=f src='/outer'></iframe>", &[
+        ("https://home.test/outer", "<iframe src='/inner'></iframe><iframe src='https://other.test/x'></iframe>"),
+        ("https://home.test/inner", "<body>same"), ("https://other.test/x", "<body>other"),
+        ("https://home.test/next", "<body>next")]);
+    wait_for(&mut page, "f.contentDocument.querySelectorAll('iframe').length", "2");
+    eval(&mut page, "var outer = f.contentDocument, before = '', [same,other] = Array.from(outer.querySelectorAll('iframe'), i => i.contentWindow); \
+        same.addEventListener('beforeunload', () => { outer.open(); before = !!outer.body }); f.src = '/next'");
+    wait_for(&mut page, "f.contentDocument.body.textContent", "next");
+    assert_eq!(eval(&mut page, "var denied; try { other.location.href } catch (e) { denied = e.name } \
+        [before,same.location.pathname,denied].join()"), "true,/inner,SecurityError");
+}
+
+#[test]
+fn opening_a_document_deactivates_handlers_without_removing_attributes() {
+    let mut page = page_with("<iframe id=f></iframe>", &[]);
+    eval(&mut page, "var d=f.contentDocument, div=d.body.appendChild(d.createElement('div')); \
+        div.setAttribute('onclick','return 1'); div.setAttribute('oninput','return 2')");
+    assert_eq!(eval(&mut page, "typeof div.onclick"), "function");
+    assert_eq!(eval(&mut page, "d.open(); [div.getAttribute('onclick'),div.onclick,div.oninput].join()"), "return 1,,");
+    assert_eq!(eval(&mut page, "div.setAttribute('onclick','return 3'); div.onclick()"), "3");
+}
+
+#[test]
 fn a_location_navigation_during_load_replaces_the_entry() {
     let mut page = page_with("<iframe id=f></iframe>", &[
         ("https://home.test/a", "<script>onload=()=>{ location.href='/b' }</script>"), ("https://home.test/b", "b")]);
@@ -317,6 +383,77 @@ fn window_open_self_during_load_pushes_an_entry() {
     eval(&mut page, "var n=history.length, f=document.getElementById('f'); f.src='/a'");
     wait_for(&mut page, "f.contentDocument.body.textContent", "b");
     assert_eq!(eval(&mut page, "history.length-n"), "1");
+}
+
+#[test]
+fn reopening_an_initial_blank_frame_in_load_runs_defer_without_a_second_load() {
+    let mut page = page_with("<body>", &[("https://home.test/new", "new")]);
+    eval(&mut page, r#"var loads = 0, ran = 0, f = document.createElement('iframe');
+        f.src = 'about:blank';
+        f.onload = () => {
+            if (++loads !== 1) return;
+            const d = f.contentDocument;
+            d.open();
+            d.write('<script defer src="data:text/javascript,parent.ran++"></script>');
+            d.close();
+        };
+        document.body.append(f)"#);
+    wait_for(&mut page, "[ran, f.contentDocument.readyState].join()", "1,complete");
+    assert_eq!(eval(&mut page, "loads"), "1");
+    eval(&mut page, "f.src = '/new'");
+    wait_for(&mut page, "[loads, f.contentDocument.body.textContent].join()", "2,new");
+}
+
+#[test]
+fn opening_a_frame_does_not_abort_its_new_blocking_script() {
+    let mut page = page_with(r#"<iframe id=f></iframe><script>
+        var log = ['start'];
+        const d = document.getElementById('f').contentDocument;
+        d.open();
+        d.write('<script src="/write.js"><\/script>');
+        d.close();
+        log.push('closed');
+        </script>"#, &[("https://home.test/write.js",
+            r#"document.write('<script>parent.log.push("nested")<\/script>'); parent.log.push("end")"#)]);
+    wait_for(&mut page, "log.join()", "start,closed,nested,end");
+}
+
+#[test]
+fn detached_frame_needs_an_explicit_open_to_replace_its_old_input() {
+    let mut page = page_with("<iframe id=f></iframe>", &[]);
+    eval(&mut page, "var d=f.contentDocument; d.body.textContent='old'; f.remove(); d.write('ignored')");
+    assert_eq!(eval(&mut page, "d.body.textContent"), "old");
+    eval(&mut page, "d.open(); d.write('first'); d.close()");
+    assert_eq!(eval(&mut page, "d.body.textContent"), "first");
+    eval(&mut page, "d.write('second'); d.close()");
+    assert_eq!(eval(&mut page, "d.body.textContent"), "second");
+}
+
+#[test]
+fn stopped_frame_parser_discards_later_input_and_ignores_new_writes() {
+    let mut page = page_with("<iframe id=f src='/child'></iframe>", &[
+        ("https://home.test/child", "<p>kept</p><script>window.stop();document.open();parent.stopped=1</script><div>later</div>")]);
+    wait_for(&mut page, "window.stopped", "1");
+    assert_eq!(eval(&mut page, "var d=document.getElementById('f').contentDocument; d.open(); d.write('new'); \
+        [d.querySelector('p')?.textContent,d.querySelector('div')].join()"), "kept,");
+}
+
+#[test]
+fn xhtml_frame_scripts_observe_only_the_input_parsed_so_far() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, HOME, "<script>var seen=[]</script><iframe src='/child'></iframe>");
+    let mut res = RawHttpResponse::new(200, br#"<html xmlns="http://www.w3.org/1999/xhtml">
+        <body><script>parent.seen.push(document.querySelector('p') === null)</script>
+        <script xmlns="urn:example" id="inert">parent.seen.push('unexpected')</script>
+        <p>after</p><script>
+          document.body.append(document.getElementById('inert'));
+          parent.seen.push(document.querySelector('p').textContent)
+        </script>
+        </body></html>"#.as_slice());
+    res.headers.push(("Content-Type".into(), "application/xhtml+xml".into()));
+    mock.insert("GET", &Url::parse("https://home.test/child").unwrap(), res);
+    let mut page = open(mock);
+    wait_for(&mut page, "seen.join()", "true,after");
 }
 
 #[test]
@@ -371,4 +508,33 @@ fn frame_proxy_keys_and_descriptors_follow_the_active_document() {
                     && Object.getOwnPropertyDescriptor(obj, k).configurable);
         })
     "#), "true");
+}
+
+#[test]
+fn timer_delays_convert_to_signed_long_before_clamping() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, HOME, "<!doctype html><body>");
+    let mut page = open(mock);
+    eval(&mut page, "var timers = []; setTimeout(() => timers.push('timeout'), 2**32); \
+        var id = setInterval(() => { clearInterval(id); timers.push('interval') }, 2**31);");
+    wait_for(&mut page, "timers.slice().sort().join()", "interval,timeout");
+}
+
+#[test]
+fn callback_exceptions_are_reported_on_the_callbacks_window() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, HOME, "<!doctype html><iframe></iframe><iframe></iframe>");
+    let mut page = open(mock);
+    eval(&mut page, r#"
+        const errors = [];
+        for (const [i, w] of [window, frames[0], frames[1]].entries()) {
+            w.onerror = (msg, url, line, col, err) => { errors.push(i + ':' + err.message); return true };
+        }
+        const fail = name => new frames[1].Function("throw new parent.Error('" + name + "')");
+        frames[0].queueMicrotask(fail('microtask'));
+        frames[0].setTimeout(fail('timer'), 0);
+        frames[0].requestAnimationFrame(fail('frame'));
+    "#);
+    page.advance_time(Duration::from_millis(17), true, &mut FixedTextMeasurer);
+    wait_for(&mut page, "errors.slice().sort().join()", "2:frame,2:microtask,2:timer");
 }

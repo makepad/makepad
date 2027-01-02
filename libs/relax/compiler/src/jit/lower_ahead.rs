@@ -196,7 +196,23 @@ pub fn front_read(site: &'static str) -> FrontRead {
 }
 
 impl FrontShared {
-    /// A build took instance `key`'s checked body (the helpers check and lower it no more).
+    /// The desktop owner, an instance and its closures can all supply the
+    /// same body. The first publication in a collection fixes its identity.
+    pub(super) fn share_parent(&self, id: u32, epoch: u64, body: std::sync::Arc<Body>) -> Option<std::sync::Arc<Body>> {
+        let parents = self.desktop_parents.get()?;
+        let matches = |b: &Body| b.file == body.file && b.def == body.def && *b.args == *body.args;
+        let (generation, shared) = parents.insert_first(id, (epoch, body.clone()));
+        if generation == epoch { return matches(&shared).then_some(shared); }
+        // A front read pins the current epoch. Serialize only replacement
+        // of a previous collection, rechecking after any racing publisher.
+        let _claim = self.inprog.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((e, current)) = parents.get(&id) {
+            if e == epoch { return matches(&current).then_some(current); }
+        }
+        parents.insert(id, (epoch, body.clone()));
+        Some(body)
+    }
+
     /// A settle rebuild retired this front state (the Unit has a new one): the bodies checked
     /// ahead and the lowerings it holds go by value, so a thread still holding the Arc (a queued
     /// borrow check) keeps only the shell.
@@ -207,12 +223,14 @@ impl FrontShared {
             self.leaf_lowering_bytes.store(0, Ordering::Relaxed);
         }
         self.ahead.clear();
+        if self.desktop_parents.get().is_some() { reset_statics(); }
         let lowered = std::mem::take(&mut *self.lowered.lock().unwrap_or_else(|e| e.into_inner()));
         lowered_end();
         let post = std::mem::take(&mut *self.ahead_post.lock().unwrap_or_else(|e| e.into_inner()));
         drop((lowered, post));
     }
 
+    /// A build took instance `key`'s checked body (the helpers check and lower it no more).
     pub(super) fn is_built(&self, key: &AheadKey) -> bool {
         self.built.get(key).unwrap_or(false)
     }
@@ -226,29 +244,23 @@ impl FrontShared {
         }
     }
 
-    /// Memory report for the shared slot index and pending ahead-work queue.
+    /// Memory report for the shared slot index and the consumed instances.
     pub fn mem_lines(&self) -> Vec<(String, u64)> {
         let (sn, sb) = self.slot_keys.mem_stats(|_, _| 0);
         let (built, bytes) = self.built.mem_stats(|(_, args), _| args.capacity() * std::mem::size_of::<TyId>());
-        let queued = queue::counts()[0];
         vec![(format!("front: slot keys ({})", sn), sb as u64),
-             (format!("front: consumed instances ({built})"), bytes as u64),
-             (format!("front: queued slots ({})", queued), (queued * std::mem::size_of::<u32>()) as u64)]
+             (format!("front: consumed instances ({built})"), bytes as u64)]
     }
 }
 
-pub(super) fn set_shared_front(u: &mut Unit, core_crate: u32) {
-    let options = &u.prog.session.clone().options;
+pub(super) fn set_shared_front(u: &mut Unit) {
     if !u.aux {
         *LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::downgrade(&u.front);
     }
-    let tier1 = u.tier1.is_some();
     let up = u as *mut Unit;
     let f = &u.front;
     f.unit.store(up, Ordering::SeqCst);
     f.ptrs.set(&u.prog, &u.tcx);
-    f.core_crate.store(core_crate, Ordering::SeqCst);
-    f.src_toks.store(inline_src_toks(options, tier1).max(inline_src_toks(options, !tier1)), Ordering::SeqCst);
     f.alive.store(true, Ordering::SeqCst);
     queue::wake();
 }
@@ -272,89 +284,6 @@ pub(super) fn ahead_burst() -> bool {
 /// After the first present, the UI thread is in a burst of JIT waits (ahead_burst).
 pub fn ui_burst() -> bool {
     FIRST_PRESENT.load(Ordering::Acquire) && ahead_burst()
-}
-
-/// On a cold start, follow the direct edges of demanded RIR. A speculative job
-/// never seeds another speculative generation.
-pub(super) fn run_ahead(f: std::sync::Arc<FrontShared>, work: AheadWork) {
-    // (past the startup of a program that never presents -- a test, a bench, a CLI tool -- what
-    // the startup queued is not checked: its threads' lazy compiles check their own bodies)
-    if !f.alive.load(Ordering::Acquire) || !ahead_phase() { return; }
-    // A patch seeds its own new callees. It does not turn every queued
-    // slot of a linked launch into a speculative source walk.
-    if f.linked_start.load(Ordering::Relaxed) { return; }
-    let cold = cold_start_front(&f);
-    let expand = cold && matches!(work, AheadWork::Slot(_));
-    if let AheadWork::Leaf(id) = work {
-        if !cold || demand_claimed(f.unit.load(Ordering::Acquire) as usize, id) { return; }
-    }
-    let direct_only = matches!(work, AheadWork::Look(..) | AheadWork::Body(_, false));
-    let (d, args, slot, normal, look) = match work {
-        AheadWork::StartupSpec(id) => {
-            let unit = f.unit.load(Ordering::Acquire) as usize;
-            if cold && !demand_claimed(unit, id) {
-                SPEC_OUTCOMES[0].fetch_add(1, Ordering::Relaxed);
-                with_startup_spec(unit, id, || run_spec(unit, id));
-            }
-            return;
-        }
-        AheadWork::Slot(id) | AheadWork::Leaf(id) => match f.slot_keys.get(&id) {
-            Some(FnKey::Inst(d, args)) => (d, args, Some(id), false, LOOK_LEVELS),
-            _ => return,
-        },
-        AheadWork::Body((d, args), normal) => (d, args, None, normal, 0),
-        // the startup is over, or a build or a check ahead took it meanwhile (its slot was made)
-        AheadWork::Look(key, _) if !startup_phase() || f.is_built(&key) || f.ahead.contains_key(&key) => return,
-        AheadWork::Look((d, args), levels) => (d, args, None, false, levels),
-    };
-    let _job = compile_job();
-    let _census_context = relax_codegen::exec_census::Context::new(f.census_id, false);
-    let _cost = slot.map(|id| relax_codegen::fncost::Record::new(id, 0, "ahead"));
-    let t0 = cpu_ns();
-    // The cold path gets the exact monomorphic inline candidates from lowering.
-    // Walking the syntax here repeats trait selection and can name unrelated slots.
-    let bodies = typeck_ahead(&f, d, args.clone(), u32::from(!cold && !direct_only), true, normal);
-    AHEAD_STATS[4].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
-    queue::ahead_found(&f, bodies);
-    if expand && cold_start_front(&f) { look_ahead(&f, d, &args, look); }
-    if let Some(id) = slot {
-        lower_ahead_for(&f, id, false, expand);
-    }
-    if !cold { look_ahead(&f, d, &args, look); }
-}
-
-/// Newly named static calls from an actual lowering, one hop only. Keep the
-/// numeric identities local to the RIR until take, even if a slot is made here.
-fn direct_fronts(l: &LoweredAhead) -> Vec<AheadKey> {
-    use relax_backend::rir::{Callee, Inst, Term};
-    let mut keys = Vec::new();
-    if l.callees.is_empty() { return keys; }
-    let mut seen = vec![false; l.callees.len()];
-    for b in &l.func.blocks {
-        if matches!(b.term, Term::Unreachable | Term::Resume) { continue; }
-        for i in &b.insts {
-            let Inst::Call(Callee::Fn(c), _, _) = i else { continue };
-            let k = (u32::MAX - *c) as usize;
-            if k >= seen.len() || std::mem::replace(&mut seen[k], true) { continue; }
-            if let FnKey::Inst(d, args) = &l.callees[k] { keys.push((*d, args.clone())); }
-        }
-    }
-    keys
-}
-
-fn schedule_direct(u: &Unit, keys: Vec<AheadKey>) {
-    let f = &u.front;
-    if keys.is_empty() || !u.cold_slot_front() || !f.alive.load(Ordering::Acquire) { return; }
-    let mut next = Vec::new();
-    for key in keys {
-        let d = key.0;
-        if f.is_built(&key) || base_inline_source(u, d, &f.session.options)
-            || is_cold_name(&u.prog.def_path(d)) || is_cold_def(&u.prog, &u.tcx, d) { continue; }
-        if !f.ahead.contains_key(&key) {
-            next.push(AheadWork::Look(key, 0));
-        }
-    }
-    queue::ahead_found(f, next);
 }
 
 pub(super) enum LoweredState {
@@ -413,8 +342,11 @@ pub(super) struct LoweredAhead {
     /// New callees in the order normal lowering would discover them. Helpers do not create
     /// their slots: doing that early changes check's traversal and inline preparation order.
     pub(super) callees: Vec<FnKey>,
-    /// the constants it read from FrontShared::consts, with their values (checked at the take)
-    pub(super) consts: Vec<(DefId, Vec<TyId>, u64)>,
+    /// the constants it read from FrontShared::consts, with their values (checked at the take);
+    /// false: a type's (const_eval_to_valtree), which the code does not hold
+    pub(super) consts: Vec<(DefId, Vec<TyId>, u64, bool)>,
+    /// what the body values it used were computed from (note_body_value)
+    pub(super) reads: Vec<DefId>,
     /// the thread-local places it read from FrontShared::tls (checked at the take)
     pub(super) tls: Vec<(DefId, TlsPlace)>,
 }
@@ -422,9 +354,11 @@ pub(super) struct LoweredAhead {
 #[derive(Default)]
 pub(super) struct AheadFnIds {
     pub(super) keys: Vec<FnKey>,
-    pub(super) ids: HashMap<FnKey, u32>,
+    pub(super) ids: crate::fxhash::HashMap<FnKey, u32>,
     /// constants read from FrontShared::consts (LoweredAhead::consts)
-    pub(super) consts: Vec<(DefId, Vec<TyId>, u64)>,
+    pub(super) consts: Vec<(DefId, Vec<TyId>, u64, bool)>,
+    /// (LoweredAhead::reads)
+    pub(super) reads: Vec<DefId>,
     /// thread-local places read from FrontShared::tls (LoweredAhead::tls)
     pub(super) tls: Vec<(DefId, TlsPlace)>,
     /// the checked body being lowered (want_body_const hands it to the owner)
@@ -433,12 +367,37 @@ pub(super) struct AheadFnIds {
     pub(super) wanted: bool,
 }
 
+impl AheadFnIds {
+    // Most bodies discover only a handful of unpublished callees. The
+    // discovery array is already their dense index. Hash just the overflow.
+    const LINEAR: usize = 6;
+
+    #[inline]
+    fn temporary(&self, key: &FnKey) -> Option<u32> {
+        if let Some(i) = self.keys.iter().take(Self::LINEAR).position(|k| k == key) {
+            return Some(u32::MAX - i as u32);
+        }
+        if self.keys.len() <= Self::LINEAR { None } else { self.ids.get(key).copied() }
+    }
+}
+
 pub(super) struct LowerAheadGuard;
 
 impl Drop for LowerAheadGuard {
     fn drop(&mut self) {
         LOWERING_AHEAD.with(|a| a.set(false));
-        LOWER_AHEAD_IDS.with(|a| *a.borrow_mut() = AheadFnIds::default());
+        LOWER_AHEAD_IDS.with(|a| {
+            let mut a = a.borrow_mut();
+            // Only the index belongs to the thread. The payloads move to
+            // LoweredAhead or must die with a cancelled lowering's phase.
+            a.keys = Vec::new();
+            a.ids.clear();
+            a.consts = Vec::new();
+            a.reads = Vec::new();
+            a.tls = Vec::new();
+            a.body = None;
+            a.wanted = false;
+        });
     }
 }
 
@@ -448,7 +407,7 @@ pub(super) fn lower_ahead_fn_id(u: &Unit, key: &FnKey) -> Option<u32> {
     if !LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) { return None; }
     // A real slot can be published during this lowering. Keep using its first temporary
     // identity so repeated calls and per-callee metadata stay identical to locked lowering.
-    if let Some(id) = LOWER_AHEAD_IDS.with(|a| a.borrow().ids.get(key).copied()) { return Some(id); }
+    if let Some(id) = LOWER_AHEAD_IDS.with(|a| a.borrow().temporary(key)) { return Some(id); }
     if let Some(id) = u.fn_map.get(key) { return Some(id); }
     // Constructor and coroutine-poll keys can become a different kind of slot in fn_id.
     // Leave those rewrites (and their track_caller identity) on the ordinary path.
@@ -464,10 +423,15 @@ pub(super) fn lower_ahead_fn_id(u: &Unit, key: &FnKey) -> Option<u32> {
     }
     Some(LOWER_AHEAD_IDS.with(|a| {
         let mut a = a.borrow_mut();
-        if let Some(&id) = a.ids.get(key) { return id; }
+        if let Some(id) = a.temporary(key) { return id; }
         let id = u32::MAX - a.keys.len() as u32;
+        if a.keys.len() >= AheadFnIds::LINEAR {
+            if a.ids.len() == a.ids.capacity() {
+                crate::zone_alloc::kept_with(|| a.ids.reserve(1));
+            }
+            a.ids.insert(key.clone(), id);
+        }
         a.keys.push(key.clone());
-        a.ids.insert(key.clone(), id);
         id
     }))
 }
@@ -482,6 +446,22 @@ pub(crate) fn lower_ahead_fn_key(id: u32) -> Option<FnKey> {
 #[inline]
 pub(crate) fn lowering_ahead_active() -> bool {
     LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false)
+}
+
+/// Whether off-owner lowering is actively queuing missing constants for the owner.
+#[inline]
+pub(crate) fn want_consts_active() -> bool {
+    lowering_ahead_active() && WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false)
+}
+
+/// Queue a missing promoted literal without touching the owner or recording
+/// body-value reads on cache hits during the pre-scan.
+pub(crate) fn want_promoted_literal(u: &Unit, body: &Body, e: crate::ast::ExprId, t: TyId, parent: u32) -> bool {
+    let what = BodyConst::Promoted(e, t);
+    if u.front.body_consts.get(&what.key(u, parent)).is_some() {
+        return false;
+    }
+    want_body_const(u, body, parent, what)
 }
 
 /// FRONT_RW readers must never acquire the unit lock: its owner may be waiting for their
@@ -511,42 +491,53 @@ pub(crate) fn lower_ahead_needs_unit_at(site: &'static std::panic::Location<'sta
 /// front then only takes the RIR, so lowering runs on the program's threads in parallel, not on
 /// the one owner thread every lazy compile queues for).
 pub(super) fn lower_ahead(f: &FrontShared, id: u32, own: bool) -> u8 {
-    lower_ahead_for(f, id, own, false)
+    lower_under_read(f, id, own, None)
 }
 
-fn lower_ahead_for(f: &FrontShared, id: u32, own: bool, expand: bool) -> u8 {
+pub(super) fn lower_under_read(f: &FrontShared, id: u32, own: bool, mut read: Option<FrontRead>) -> u8 {
     // not inside another lowering ahead (a compile its constant evaluation reached): this one's
     // guard would end the outer one's temporary callee identities under it
     if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(true) { return AF_NESTED; }
     loop {
-        let r = front_read("lower_ahead");
+        let r = read.take().unwrap_or_else(|| front_read("lower_ahead"));
         if !f.alive.load(Ordering::SeqCst) || !own && !ahead_phase() { return AF_OTHER; }
-        let Some(FnKey::Inst(d, args)) = f.slot_keys.get(&id) else { return AF_NOT_BODY; };
-        let key = (d, args);
-        if f.is_built(&key) { return AF_BUILT; }
-        let Some((epoch, body)) = f.ahead.get(&key) else { return AF_UNCHECKED; };
         let u = r.unit_of(f);
-        let fn_key = FnKey::Inst(d, key.1.clone());
+        let desktop = f.desktop_parents.get().is_some();
+        let owned;
+        let fn_key = if desktop {
+            if id as usize >= u.fns.len() { return AF_STALE; }
+            u.fns[id as usize].key()
+        } else {
+            let Some(k) = f.slot_keys.get(&id) else { return AF_NOT_BODY };
+            owned = k;
+            &owned
+        };
+        let FnKey::Inst(d, args) = fn_key else { return AF_NOT_BODY };
+        let d = *d;
+        let key = if desktop { check_key(d) } else { (d, args.clone()) };
+        let built = || !desktop && f.is_built(&key);
+        if built() { return AF_BUILT; }
+        let checked = check_key(d);
+        // Only deferred substitutions and CTFE handoffs are instance-specific.
+        let instance = if key.1.is_empty() { None } else { f.ahead.get(&key) };
+        let Some((epoch, body)) = instance.or_else(|| f.ahead.get(&checked)) else { return AF_UNCHECKED };
         // checked before the declarations were collected again (Tcx::collect_epoch: a crate a
         // cold demand load added, a module, an edit): no build takes that body (take_ahead checks
         // again), and the check ahead skips a key the map holds, so it leaves the map here and
         // the slot's next front checks it again (prefront_slot_once)
-        if epoch != u.tcx.collect_epoch.load(Ordering::SeqCst) {
-            let gone = {
-                let _claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
-                if f.ahead.get(&key).is_some_and(|(e, _)| e == epoch) { f.ahead.remove(&key) } else { None }
-            };
-            drop(gone);
+        let current = u.tcx.collect_epoch.load(Ordering::SeqCst);
+        if epoch != current {
+            discard_stale(f, &key, current);
             return AF_STALE;
         }
         // fn_map publishes after the slot's fields (including a decoded image identity).
-        // The ahead queue can contain the id before fn_id/name_slot finishes publishing it.
-        if u.fn_map.get(&fn_key) != Some(id) { return AF_STALE; }
+        // A thread can hold the id before fn_id/name_slot finishes publishing it.
+        if u.fn_map.get(fn_key) != Some(id) { return AF_STALE; }
         let prefetch = cold_start_front(f) && !u.aux && !u.staging && !u.interpreted_initializers_only();
         if !lowers_ahead(u, d, &body) { return AF_REFUSED; }
         let claim = {
             let mut pending = f.lowered.lock().unwrap_or_else(|e| e.into_inner());
-            if f.is_built(&key) { return AF_BUILT; }
+            if built() { return AF_BUILT; }
             match pending.get(&id) {
                 Some(LoweredState::Ready(_)) => return AF_OK,
                 // (not while helpers may run at the idle policy: the front lowers it)
@@ -573,34 +564,30 @@ fn lower_ahead_for(f: &FrontShared, id: u32, own: bool, expand: bool) -> u8 {
                 drop(pending);
                 if want_missing_body_consts(u, &body) { return AF_NEEDS_UNIT; }
                 pending = f.lowered.lock().unwrap_or_else(|e| e.into_inner());
-                if f.is_built(&key) { return AF_BUILT; }
+                if built() { return AF_BUILT; }
                 if pending.contains_key(&id) { continue; }
             }
             LowerClaim::start(f, id, &mut pending)
         };
-        let r = lower_ahead_as(u, id, id, d, &key.1, epoch, None, Some(body));
+        let r = lower_ahead_as(u, id, id, d, args, epoch, None, Some(body));
         let why = r.as_ref().err().copied().unwrap_or(AF_OK);
         // the callees a baseline build inlines (Relax core's tiniest bodies, base_inline_wanted): their
-        // slots are made now, so the helpers check and lower them ahead (slot_ahead) like any slot.
-        // Made later, by the take of this body's build, they were lowered on the owner inside that
-        // build's front (20k bodies, 1 s of a large app's owner fronts on a cold start before the present)
+        // slots are made now, off the owner, not by the take of this body's build
         // (makepad run's lazy compiles only: startup, and a program thread's own builds after it; not
         // a check's walk, whose order follows slot creation, nor a tier-up worker's speculative front)
         let small: Vec<FnKey> = match &r {
             Ok(l) if pipelined() && (startup_phase() || ahead_foreground()) && !baseline_skip_inline(&f.session.options) => l.callees.iter().filter(|k| matches!(k, FnKey::Inst(cd, _) if base_inline_source(u, *cd, &f.session.options) && u.fn_map.get(*k).is_none())).cloned().collect(),
             _ => Vec::new(),
         };
-        let direct = if expand { r.as_ref().ok().map_or_else(Vec::new, direct_fronts) } else { Vec::new() };
         let note = r.as_ref().ok().filter(|_| main_compile_log())
             .map(|l| relax_codegen::opt::inst_count(&l.func) as u32);
-        let why = if f.is_built(&key) { drop(claim); AF_BUILT } else { claim.finish(r.ok(), why) };
+        let why = if built() { drop(claim); AF_BUILT } else { claim.finish(r.ok(), why) };
         if let Some(n) = note {
             slot_note(&SLOT_LOWERED, id, |e| if e.0 == 0 { *e = (wall_ns(), if own { 2 } else { 1 }, n, e.3) });
         }
         for k in small {
             u.canonical_slot(k, SlotSource::Demand, &|_| None);
         }
-        schedule_direct(u, direct);
         return why;
     }
 }
@@ -863,15 +850,26 @@ pub(super) fn ahead_values_ready(u: &Unit, slot: u32, body: &std::sync::Arc<Body
     want_notes() == noted || defer()
 }
 
+/// Thread CPU time for the counters that only `--verbose` and RELAX_AHEAD_TRACE print, else 0:
+/// the clock is a system call, and a build would make several per function.
+pub(super) fn diag_cpu_ns() -> u64 {
+    if crate::run::VERBOSE.load(Ordering::Relaxed) || ahead_trace() { cpu_ns() } else { 0 }
+}
+
+/// The CPU time since `t0`, a `diag_cpu_ns` (0 when it was not taken).
+pub(super) fn diag_cpu_since(t0: u64) -> u64 {
+    if t0 == 0 { 0 } else { diag_cpu_ns().saturating_sub(t0) }
+}
+
 /// Lowers instance `d<args>`'s checked body off the unit (FRONT_RW read held) for slot `into`:
 /// the instance's own slot `base`, or its unverified-mode twin (`plain`: lowered as the owner
 /// lowers a twin, PLAIN_LOWER). None: it does not normalize, or the lowering needs the unit.
 pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[TyId], epoch: u64, plain: Option<u32>, checked: Option<std::sync::Arc<Body>>) -> Result<LoweredAhead, u8> {
-    let t0 = cpu_ns();
+    let t0 = diag_cpu_ns();
     let _cost_lower = relax_codegen::fncost::phase(3);
     let _mem = crate::memstat::tag(crate::memstat::Tag::Lower);
     let _ = crate::program::take_missing();
-    let fn_key = FnKey::Inst(d, args.to_vec());
+    let fn_key = u.fns[base as usize].key();
     let patch = patch_epoch();
     let desktop = u.cache_target_only && u.session.options.check_target == crate::options::CheckTarget::Host;
     let reuse = checked.is_some() && (desktop || cold_start_front(&u.front));
@@ -887,9 +885,11 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
         let _plain = PlainLower::enter(plain.map(|t| (base, t)));
         // an instance that does not normalize is the locked build's to report
         let save = reuse && checked.as_ref().is_some_and(|b| *b.args != *args);
-        let body = match checked {
+        let kept = u.front.desktop_parents.get().filter(|_| save).and_then(|p| p.get(&base))
+            .filter(|(e, b)| *e == epoch && b.def == d && *b.args == *args);
+        let body = match kept.map(|(_, b)| b).or(checked) {
             Some(b) if reuse && *b.args == *args => {
-                if !args.is_empty() { SPEC_OUTCOMES[20].fetch_add(1, Ordering::Relaxed); }
+                if !args.is_empty() { SPEC_OUTCOMES[8].fetch_add(1, Ordering::Relaxed); }
                 Some(b)
             }
             Some(b) if desktop && b.def == d => crate::typeck::try_codegen_from_checked(&u.prog, &u.tcx, d, b, args),
@@ -899,18 +899,23 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
         if !body.errors.is_empty() || !body.deferred_misses.is_empty() || !crate::program::missing_since(0).is_empty() {
             return Err("incomplete body for lowering".to_string());
         }
+        // Publish the normalized parent before its first possible deferral.
+        // A closure racing this lowering must agree on the very same Arc.
+        let body = if !body.closure_sigs.is_empty() && plain.is_none() && u.front.desktop_parents.get().is_some() {
+            u.front.share_parent(base, epoch, body).ok_or_else(|| "stale closure parent".to_string())?
+        } else { body };
         if plain.is_some() && !lowers_ahead(u, d, &body) { return Err("not lowered ahead".to_string()) }
         if !ahead_values_ready(u, base, &body) {
             if save && *body.args == *args { deferred = Some(body); }
             return Ok(None);
         }
         LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
-        let (mut func, closures, d3) = lower_checked_body(u, base, &fn_key, &body)?;
+        let (mut func, closures, d3) = lower_checked_body(u, base, fn_key, &body)?;
         if !crate::coverage::on() { func.digest = Some(crate::gate::take(&func)); }
         crate::lower::rt_check_notes(u, into, &func);
-        let (callees, consts, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.tls)) });
+        let (callees, consts, reads, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.reads), std::mem::take(&mut a.tls)) });
         // a twin's closures are its base's (their bodies come with the base's own lowering)
-        Ok::<_, String>(Some(LoweredAhead { patch, epoch, file: body.file, func, d3, body: (closures && plain.is_none()).then_some(body), callees, consts, tls }))
+        Ok::<_, String>(Some(LoweredAhead { patch, epoch, file: body.file, func, d3, body: (closures && plain.is_none()).then_some(body), callees, consts, reads, tls }))
     }));
     drop(scope);
     let missing = !crate::program::take_missing().is_empty();
@@ -918,11 +923,16 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
     // instance again. Replace only the matching outstanding check.
     if let Some(body) = deferred.filter(|_| !missing && epoch == u.tcx.collect_epoch.load(Ordering::SeqCst)) {
         let f = &u.front;
-        let key = (d, args.to_vec());
-        let _claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
-        if !f.is_built(&key) && f.ahead.get(&key).is_some_and(|(e, _)| e == epoch) {
-            SPEC_OUTCOMES[21].fetch_add(1, Ordering::Relaxed);
-            f.ahead.insert(key, (epoch, body));
+        if f.desktop_parents.get().is_some() {
+            if body.closure_sigs.is_empty() { let _ = f.share_parent(base, epoch, body); }
+            SPEC_OUTCOMES[9].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let key = (d, args.to_vec());
+            let _claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
+            if !f.is_built(&key) && f.ahead.get(&check_key(d)).is_some_and(|(e, _)| e == epoch) {
+                SPEC_OUTCOMES[9].fetch_add(1, Ordering::Relaxed);
+                insert_ahead(f, key, epoch, body);
+            }
         }
     }
     let ready = match r {
@@ -932,7 +942,7 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
             if p.is::<crate::preempt::NeedsUnit>() {
                 owner::pure_note(owner::PURE_AHEAD_BAIL);
                 Err(AF_NEEDS_UNIT)
-            } else if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) {
+            } else if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) || is_shape_verify_panic(&*p) {
                 std::panic::resume_unwind(p);
             } else {
                 if ahead_trace() {
@@ -952,9 +962,9 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
         }
     };
     if ahead_trace() {
-        eprintln!("ahead-lower {} {} us: {}", if ready.is_ok() { "ready" } else { "deferred" }, (cpu_ns() - t0) / 1000, u.prog.def_path(d));
+        eprintln!("ahead-lower {} {} us: {}", if ready.is_ok() { "ready" } else { "deferred" }, diag_cpu_since(t0) / 1000, u.prog.def_path(d));
     }
-    AHEAD_STATS[7].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
+    AHEAD_STATS[7].fetch_add(diag_cpu_since(t0), Ordering::Relaxed);
     if ready.is_ok() { AHEAD_STATS[5].fetch_add(1, Ordering::Relaxed); }
     ready
 }
@@ -989,7 +999,7 @@ pub(super) fn prefront_twin(front: &FrontShared, twin: u32, base: u32) -> bool {
     // check waits for the front writer to finish, and the writer waits for every read)
     {
         let _preemptible = crate::preempt::Preemptible::on();
-        typeck_ahead(front, d, args.clone(), 0, false, false);
+        check_definition(front, d);
     }
     let r = front_read("lower_ahead");
     if !front.alive.load(Ordering::SeqCst) {
@@ -1003,7 +1013,7 @@ pub(super) fn prefront_twin(front: &FrontShared, twin: u32, base: u32) -> bool {
         }
         LowerClaim::start(front, twin, &mut pending)
     };
-    let t0 = cpu_ns();
+    let t0 = diag_cpu_ns();
     let ready = {
         let _preemptible = crate::preempt::Preemptible::on();
         lower_ahead_as(u, twin, base, d, &args, u.tcx.collect_epoch.load(Ordering::SeqCst), Some(twin), None)
@@ -1027,15 +1037,18 @@ pub(super) fn give_back_lowered(u: &Unit, id: u32, func: relax_backend::rir::Fun
         _ => None,
     };
     let d3 = u.fns[id as usize].is_d3_lowered(Ordering::Relaxed);
-    let back = LoweredAhead { patch: patch_epoch(), epoch, file: u.key_file(key), func, body, d3, callees: Vec::new(), consts: Vec::new(), tls: Vec::new() };
+    let back = LoweredAhead { patch: patch_epoch(), epoch, file: u.key_file(key), func, body, d3, callees: Vec::new(), consts: Vec::new(), reads: Vec::new(), tls: Vec::new() };
     u.front.lowered.lock().unwrap_or_else(|e| e.into_inner()).insert(id, LoweredState::Ready(back));
     lowered_slot_end(id);
 }
 
-/// Portability of a TLS reference uses the owner's placement table.
+/// Portability of a TLS reference uses the owner's placement table. A front read pins the
+/// immutable objects a body names (gate::Resolver::resolve_front), and no body naming a mutable
+/// one is portable, whichever thread asks.
 pub(super) fn front_inline_symbols(u: &Unit, d: &relax_backend::rir::BodyDigest) -> bool {
+    use crate::syms::SymKind;
     d.syms.iter().all(|&s| u.syms.kind_ref(s)
-        .is_some_and(|k| crate::gate::front_symbol(k) && !matches!(k, crate::syms::SymKind::ThreadLocal(_))))
+        .is_some_and(|k| !matches!(k, SymKind::ThreadLocal(_) | SymKind::SbPlace(_) | SymKind::SbTls(_))))
 }
 
 /// The desktop walk has one immutable collection and never installs a
@@ -1049,17 +1062,18 @@ pub(super) fn take_desktop_lowered(u: &Unit, id: u32, inline: bool, gate: Option
     let parent = match *entry.key() {
         FnKey::Inst(d, _) if !matches!(u.prog.name(d), "__relax_opaque_hash_into" | "__relax_opaque_fmt_into") => None,
         FnKey::Closure(file, expr, parent) if gate?.fresh_closure(u, file, expr) => Some(parents?.get(&parent)?),
+        FnKey::Shim(_) | FnKey::Glue(..) => None,
         _ => return None,
     };
     let lowered = {
         let mut pending = u.front.lowered.lock().unwrap_or_else(|e| e.into_inner());
         let Some(LoweredState::Ready(l)) = pending.get(&id) else { return None };
-        if !l.tls.is_empty() || l.func.plain_calls { return None; }
+        if !l.tls.is_empty() || l.func.plain_calls() { return None; }
         if let Some((epoch, body)) = &parent {
             if *epoch != l.epoch || l.body.as_ref().is_none_or(|b| !std::sync::Arc::ptr_eq(b, body)) { return None; }
         } else if l.body.is_some() && parents.is_none() { return None; }
-        // Inline portability also inspects TLS placements and the objects
-        // behind data references. They require the owner even when ready.
+        // Inline portability also inspects TLS placements. They require
+        // the owner even when ready.
         if inline && l.func.digest.as_ref().is_none_or(|d| !front_inline_symbols(u, d)) { return None; }
         if l.consts.iter().any(|(d, ..)| matches!(u.prog.def(*d).kind, DefKind::Static | DefKind::ForeignStatic)) {
             return None;
@@ -1069,15 +1083,24 @@ pub(super) fn take_desktop_lowered(u: &Unit, id: u32, inline: bool, gate: Option
     };
     let caller = lowered.current_source(u, id).ok()?;
     // Only completed constant evaluations enter this collection's shared
-    // table. The offline walk has no live reader or initializer stack.
+    // table. The record of this body names them for a live edit.
     let mut lowered = lowered;
-    for (d, args, value) in lowered.consts.drain(..) {
-        if u.front.consts.get(&(d, args)) != Some(value) { return None; }
+    for (d, args, value, read) in lowered.consts.drain(..) {
+        let key = (d, args);
+        if u.front.consts.get(&key) != Some(value) { return None; }
+        if !read { continue; }
+        note_const_reader(u, d, id);
+        let (item, mut args) = u.const_item(d, key.1);
+        args.iter_mut().for_each(|t| *t = u.tcx.tys.erase_regions(*t));
+        note_const_value(u, item, &args, id);
     }
+    note_const_reads(u, &lowered.reads, id);
     // Keep this instance's normalized body for its closures. All such
     // readers are in this wave and must agree on the parent and epoch.
     if parent.is_none() {
-        if let Some(body) = lowered.body.take() { parents?.insert_first(id, (lowered.epoch, body)); }
+        if let Some(body) = lowered.body.take().filter(|b| b.closure_sigs.is_empty()) {
+            let _ = u.front.share_parent(id, lowered.epoch, body);
+        }
     }
     Some(finish_lowered(u, id, caller, lowered))
 }
@@ -1113,14 +1136,14 @@ pub(super) fn take_lowered_ahead_in(u: &mut Unit, id: u32) -> Option<relax_backe
     if !queue::takes_jobs() { return None; }
     // A verified body calls its actual slots. An explicit plain twin
     // remains unverified even when the checker is off.
-    let accepts = |f: &relax_backend::rir::Func| !f.plain_calls
+    let accepts = |f: &relax_backend::rir::Func| !f.plain_calls()
         || matches!(u.fns[id as usize].key(), FnKey::Plain(_)) || !u.verdict_clean(id);
     let pending = {
         let mut pending = u.front.lowered.lock().unwrap_or_else(|e| e.into_inner());
         // A speculative take cannot lower a missing candidate itself. Do not
         // cancel the helper whose result the demand front may need next.
         if owner::bailing() && matches!(pending.get(&id), Some(LoweredState::Running(_)))
-            && (cold_start_front(&u.front) || in_startup_spec(u)) {
+            && cold_start_front(&u.front) {
             return None;
         }
         pending.remove(&id)
@@ -1134,11 +1157,10 @@ pub(super) fn take_lowered_ahead_in(u: &mut Unit, id: u32) -> Option<relax_backe
     };
     if matches!(lowered, LoweredState::Running(_)) { lowered_slot_end(id); }
     let LoweredState::Ready(mut lowered) = lowered else { return None };
-    // (RELAX_O2_TRACE: why a take could not use a lowering made ahead for it)
-    let name = if o2_trace() && owner::bailing() || ahead_trace() && !FIRST_PRESENT.load(Ordering::Relaxed) { Some(u.fns[id as usize].name().to_string()) } else { None };
+    let name = if ahead_trace() && !FIRST_PRESENT.load(Ordering::Relaxed) { Some(u.fns[id as usize].name().to_string()) } else { None };
     let refuse = |why: &str| {
         if let Some(name) = &name {
-            eprintln!("relax O2: lowering ahead of #{} {} not taken: {}", id, name, why);
+            eprintln!("relax: lowering ahead of #{} {} not taken: {}", id, name, why);
         }
     };
     let caller = lowered.current_source(u, id).map_err(refuse).ok()?;
@@ -1148,12 +1170,22 @@ pub(super) fn take_lowered_ahead_in(u: &mut Unit, id: u32) -> Option<relax_backe
     // constant the unit lost meanwhile is evaluated again here, as the build would have. A static
     // read ahead (FrontShared::consts) is the same when it is still initialized there; an extern
     // one (a link section's bound, a symbol) is a static too: it has no initializer to evaluate.
-    for (d, args, a) in std::mem::take(&mut lowered.consts) {
-        let same = if matches!(u.prog.def(d).kind, DefKind::Static | DefKind::ForeignStatic) { u.static_ready(d, a) } else { u.const_addr(d, args) == Some(a) };
+    for (d, args, a, read) in std::mem::take(&mut lowered.consts) {
+        let same = if matches!(u.prog.def(d).kind, DefKind::Static | DefKind::ForeignStatic) {
+            if let Some(r) = building_slot(u) { note_static_value(u, d, r); }
+            u.static_ready(d, a)
+        } else {
+            let _unread = (!read).then(Unread::enter);
+            u.const_addr(d, args) == Some(a)
+        };
         if !same {
             refuse("constant changed");
             return None;
         }
+    }
+    if let Some(r) = building_slot(u) {
+        note_const_reads(u, &lowered.reads, r);
+        for (d, _) in &lowered.tls { note_static_value(u, *d, r); }
     }
     // the thread-local places it read, as the unit has them now (a reset since: the build lowers
     // its own)
@@ -1186,9 +1218,15 @@ pub(super) fn take_lowered_ahead_in(u: &mut Unit, id: u32) -> Option<relax_backe
 fn finish_lowered(u: &Unit, id: u32, caller: u32, mut lowered: LoweredAhead) -> relax_backend::rir::Func {
     AHEAD_STATS[6].fetch_add(1, Ordering::Relaxed);
     if let FnKey::Inst(d, args) = u.fns[id as usize].key() {
-        let key = (*d, args.clone());
-        mark_built(u, &key);
-        u.front.ahead.remove(&key);
+        if u.front.desktop_parents.get().is_none() {
+            let key = (*d, args.clone());
+            mark_built(u, &key);
+            u.front.ahead.remove(&key);
+        } else if args.is_empty() {
+            // A non-generic has no other substitutions. Its closure
+            // consumers already hold their own parent reference.
+            u.front.ahead.remove(&check_key(*d));
+        }
     }
     if !lowered.callees.is_empty() {
         let mut ids = Vec::with_capacity(lowered.callees.len());
@@ -1206,18 +1244,15 @@ fn finish_lowered(u: &Unit, id: u32, caller: u32, mut lowered: LoweredAhead) -> 
             }
             ids.push(c);
         }
-        for block in &mut lowered.func.blocks {
-            for inst in &mut block.insts {
-                use relax_backend::rir::{Inst, Callee};
-                if let Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), _, _) | Inst::FnAddr(_, c) = inst {
-                    *c = resolved(*c, &ids);
+        for blocki in 0..lowered.func.blocks.len() {
+            let mut block = lowered.func.blocks.at_mut(blocki);
+            for inst in &mut *block.insts_mut() {
+                if let Some(c) = lowered.func.ops.fn_slot(inst) {
+                    lowered.func.ops.set_fn_slot(inst, resolved(c, &ids));
                 }
             }
         }
-        for callee in &mut lowered.func.sret_callees {
-            *callee = resolved(*callee, &ids);
-        }
-        for (callee, _) in &mut lowered.func.nounwind_inputs {
+        for (callee, _) in lowered.func.aux_if().into_iter().flat_map(|a| &mut a.nounwind_inputs) {
             *callee = resolved(*callee, &ids);
         }
         if let Some(digest) = &mut lowered.func.digest {
@@ -1244,76 +1279,56 @@ fn finish_lowered(u: &Unit, id: u32, caller: u32, mut lowered: LoweredAhead) -> 
 
 pub(super) type AheadKey = (DefId, Vec<TyId>);
 
-/// What an ahead job (queue::Job::Ahead) checks.
-pub(super) enum AheadWork {
-    /// A slot's body, checked and lowered.
-    Slot(u32),
-    Leaf(u32),
-    /// One direct callee of an executing function, through baseline code generation.
-    StartupSpec(u32),
-    /// An inline candidate a checked body calls (normal O1: its own candidates by the normal
-    /// source-size rule), before lowering creates its slot: checked ahead of the queue's slots.
-    Body(AheadKey, bool),
-    /// A callee a checked body calls (look_ahead), before lowering creates its slot: checked,
-    /// then its own callees looked at `levels` more calls deep.
-    Look(AheadKey, u8),
+/// No substitutions belong to a definition's identity check. An empty
+/// argument list also names the only instance of a non-generic definition.
+#[inline]
+fn check_key(d: DefId) -> AheadKey { (d, Vec::new()) }
+
+// An old deferred instance must not mask a stale definition on the retry.
+// A concurrent publisher may already have replaced either one.
+fn discard_stale(f: &FrontShared, key: &AheadKey, current: u64) {
+    let claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
+    let remove = |k: &AheadKey| {
+        if f.ahead.get(k).is_some_and(|(e, _)| e != current) { f.ahead.remove(k) } else { None }
+    };
+    let checked = remove(&check_key(key.0));
+    let instance = if key.1.is_empty() { None } else { remove(key) };
+    drop(claim);
+    drop((checked, instance));
 }
 
-/// Cold startup speculation is bounded both per caller and across the whole run.
-pub(super) const LOOK_LEVELS: u8 = 1;
-pub(super) const LOOK_FANOUT: usize = 16;
-pub(super) const LOOK_BUDGET: u64 = 24_000;
-pub(super) const MAX_LOOK_QUEUE: usize = 256;
+/// Readiness is a hint only. Overlapping fronts and sparse body-local IDs
+/// may share a bit. The front's sharded table and collection epoch are
+/// authoritative, and a missing entry takes the ordinary check path.
+static AHEAD_READY: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 
-fn ahead_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("RELAX_AHEAD_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_LOOK_QUEUE))
+pub(super) fn reset_statics() {
+    for word in &AHEAD_READY { word.store(0, Ordering::Relaxed); }
 }
 
-/// A checked body's callees -- the slots its lowering will make -- go to the queue behind the
-/// slots already made (startup only, within LOOK_BUDGET): the main thread finds them checked when
-/// it gets there instead of waiting on a check in flight or checking them itself.
-pub(super) fn look_ahead(f: &std::sync::Arc<FrontShared>, d: DefId, args: &[TyId], levels: u8) {
-    if levels == 0 || !startup_phase() || f.linked_start.load(Ordering::Relaxed)
-        || LOOK_QUEUED.load(Ordering::Relaxed) >= LOOK_BUDGET || queue::counts()[0] >= ahead_cap()
-    {
-        return;
+#[inline]
+fn ready_bit(d: DefId) -> (&'static AtomicU64, u64) {
+    (&AHEAD_READY[d.0 as usize / 64 % AHEAD_READY.len()], 1 << (d.0 % 64))
+}
+
+#[inline]
+pub(super) fn ahead_ready(d: DefId) -> bool {
+    let (word, bit) = ready_bit(d);
+    word.load(Ordering::Acquire) & bit != 0
+}
+
+/// Under the claim lock. Exact substitutions are one-use handoffs. Only
+/// an identity check can make the other instances of a definition ready.
+fn insert_ahead(f: &FrontShared, key: AheadKey, epoch: u64, body: std::sync::Arc<Body>) {
+    if f.ahead_enabled && FIRST_PRESENT.load(Ordering::Acquire) {
+        crate::zone_alloc::kept_with(|| f.ahead_post.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone()));
     }
-    let fr = front_read("look_ahead");
-    if !f.alive.load(Ordering::SeqCst) {
-        return;
+    let identity = key.1.is_empty().then_some(key.0);
+    f.ahead.insert(key, (epoch, body));
+    if let Some(d) = identity {
+        let (word, bit) = ready_bit(d);
+        word.fetch_or(bit, Ordering::Release);
     }
-    let (prog, tcx) = fr.of(f);
-    // the body typeck_ahead checked a moment ago (a query hit): a writer preempting it, an error
-    // or a panic leave its callees to the slots lowering makes
-    let mut next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _p = crate::preempt::Preemptible::on();
-        let b = tcx.typeck(prog, d);
-        if !b.errors.is_empty() || !b.deferred_misses.is_empty() {
-            return Vec::new();
-        }
-        let mut next = Vec::new();
-        for (c, cargs) in body_callees(prog, tcx, &b, args, true, None) {
-            if next.len() == LOOK_FANOUT { break; }
-            if !matches!(prog.def(c).kind, DefKind::Fn | DefKind::AssocFn) || is_cold_def(prog, tcx, c) || is_cold_name(&prog.def_path(c)) {
-                continue;
-            }
-            let key = (c, cargs);
-            if f.is_built(&key) || f.ahead.contains_key(&key) { continue; }
-            next.push(AheadWork::Look(key, levels - 1));
-        }
-        next
-    })).unwrap_or_default();
-    drop(fr);
-    if next.is_empty() {
-        return;
-    }
-    let booked = LOOK_QUEUED.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < LOOK_BUDGET).then(|| (n + next.len() as u64).min(LOOK_BUDGET))
-    });
-    let Ok(previous) = booked else { return };
-    next.truncate((LOOK_BUDGET - previous) as usize);
-    queue::ahead_found(f, next);
 }
 
 pub(super) fn publish_ahead(f: &FrontShared, key: AheadKey, epoch: u64, body: std::sync::Arc<Body>) {
@@ -1321,10 +1336,7 @@ pub(super) fn publish_ahead(f: &FrontShared, key: AheadKey, epoch: u64, body: st
     let before = crate::memstat::live_total();
     let claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
     if !f.is_built(&key) {
-        if f.ahead_enabled && FIRST_PRESENT.load(Ordering::Acquire) {
-            crate::zone_alloc::kept_with(|| f.ahead_post.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone()));
-        }
-        f.ahead.insert(key, (epoch, body));
+        insert_ahead(f, key, epoch, body);
     } else {
         // The build took over. Drop outside the claim lock, including large bodies.
         drop(claim);
@@ -1355,11 +1367,15 @@ pub(super) fn take_ahead(u: &Unit, d: DefId, args: &[TyId]) -> Result<std::sync:
     let key = (d, args.to_vec());
     let claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
     mark_built(u, &key);
-    let result = f.ahead.remove(&key).ok_or_else(|| if claim.contains(&key) { "inprog" } else { "absent" });
+    let checked = check_key(d);
+    let result = f.ahead.remove(&key).or_else(|| if args.is_empty() { None } else { f.ahead.get(&checked) })
+        .ok_or_else(|| if claim.contains(&checked) { "inprog" } else { "absent" });
     drop(claim);
     let (epoch, b) = result?;
     // checked before signatures were re-collected: check again
-    if epoch != tcx.collect_epoch.load(Ordering::SeqCst) {
+    let current = tcx.collect_epoch.load(Ordering::SeqCst);
+    if epoch != current {
+        discard_stale(f, &key, current);
         return Err("epoch");
     }
     AHEAD_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -1399,7 +1415,6 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         return;
     }
     let f: std::sync::Arc<FrontShared> = (*std::ptr::addr_of!((*up).front)).clone();
-    let startup = startup_spec_job(up as usize, id);
     if cold_start_front(&f) && matches!(f.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&id), Some(LoweredState::Ready(_))) { return; }
     // an unverified-mode twin (SPEC-V) is built from its base slot's body: that body is checked
     let mut key = f.slot_keys.get(&id);
@@ -1413,12 +1428,12 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
     }
     if let Some(FnKey::Inst(d, args)) = key {
         let t0 = cpu_ns();
-        let key = (d, args.clone());
-        typeck_ahead(&f, d, args, 0, false, false);
+        let key = check_key(d);
+        typeck_ahead(&f, d, args);
         // a helper is checking this very body: wait for its result rather than check it again
         // under the unit lock (not while holding that lock: a constant evaluation's call). Not
         // while helpers may run at the idle policy (queue::waits_on_helpers): the front checks it
-        if !startup && !owner::is_owner() && queue::waits_on_helpers() && f.inprog.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        if !owner::is_owner() && queue::waits_on_helpers() && f.inprog.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
             let _priority = queue::promote(up as usize, id, owner::waiter_class());
             let _budget = crate::pool::suspend();
             // (a wait for another thread: not a running job meanwhile, job_sleep's reason)
@@ -1448,25 +1463,18 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         // the thread about to build the slot lowers it (off the owner: the owner's front then only
         // takes the RIR), also during the startup, when the helpers have not got to it yet
         if !owner::is_owner() && pipelined() {
-            if startup && !cold_start_front(&f) { return; }
             // (what it notes waits for the owner's drain between requests, which drains the
             // program unit's front: an auxiliary unit's builds note only in their own fronts'
             // rounds, prefront_slot)
             let aux = *std::ptr::addr_of!((*up).aux);
-            let _want = (!startup && !aux && (!cold_start_front(&f) || !w)).then(WantConsts::on);
+            let _want = (!aux && (!cold_start_front(&f) || !w)).then(WantConsts::on);
             let why = match f.slot_keys.get(&id) {
                 Some(FnKey::Closure(..) | FnKey::Plain(_)) => {
                     PREFRONT_WHY.with(|w| w.set(AF_OTHER));
                     if prefront_slot_once(&f, id) { AF_OK } else { PREFRONT_WHY.with(|w| w.get()) }
                 }
-                _ => lower_ahead(&f, id, !startup),
+                _ => lower_ahead(&f, id, true),
             };
-            if startup && why != AF_OK {
-                let i = match why {
-                    AF_BUILT => 28, AF_UNCHECKED => 29, AF_NEEDS_UNIT => 30, AF_REFUSED => 31, _ => 32,
-                };
-                SPEC_OUTCOMES[i].fetch_add(1, Ordering::Relaxed);
-            }
             if ahead_trace() && !FIRST_PRESENT.load(Ordering::Relaxed) {
                 let site = NEEDS_UNIT_AT.try_with(|a| a.get()).ok().flatten().map_or(String::new(), |l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()));
                 eprintln!("own-lower af{} #{} main={} at={} {}", why, id, MAIN_TID.load(Ordering::Relaxed) == me(), site, f.slot_keys.get(&id).map_or(0, |_| 1));
@@ -1535,49 +1543,51 @@ pub(super) fn lowered_end() {
     LOWER_AHEAD_DONE.1.notify_all();
 }
 
-struct CheckClaim<'a>(&'a FrontShared, &'a AheadKey);
+struct CheckClaim<'a>(&'a FrontShared, DefId);
 
 impl Drop for CheckClaim<'_> {
     fn drop(&mut self) {
-        let (f, key) = (self.0, self.1);
-        f.inprog.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-        if CHECK_WAITERS[key.0.0 as usize % CHECK_WAITERS.len()].load(Ordering::Relaxed) == 0 { return; }
+        let (f, d) = (self.0, self.1);
+        f.inprog.lock().unwrap_or_else(|e| e.into_inner()).remove(&check_key(d));
+        if CHECK_WAITERS[d.0 as usize % CHECK_WAITERS.len()].load(Ordering::Relaxed) == 0 { return; }
         let _g = AHEAD_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
         AHEAD_DONE.1.notify_all();
     }
 }
 
-/// Checks body `d` with `args` ahead (and, `depth` > 0, its inline candidates). `queued` (an ahead
-/// job): the candidates are not checked here but returned, for the queue (run_ahead).
-pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>, depth: u32, queued: bool, normal: bool) -> Vec<AheadWork> {
-    let mut next = Vec::new();
+/// A queued instance may already have been consumed by its build.
+pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>) {
+    if !args.is_empty() && f.is_built(&(d, args)) { return; }
+    if ahead_ready(d) && f.ahead.contains_key(&check_key(d)) { return; }
+    check_definition(f, d);
+}
+
+/// Substitutions belong to lowering. A check and its claim name just the definition.
+pub(super) fn check_definition(f: &FrontShared, d: DefId) {
+    let key = check_key(d);
     let _census_context = relax_codegen::exec_census::Context::new(f.census_id, false);
-    let core = f.core_crate.load(Ordering::Relaxed);
-    let src_toks = f.src_toks.load(Ordering::Relaxed);
-    let mut todo = vec![(d, args, depth, normal)];
-    while let Some((d, args, depth, normal)) = todo.pop() {
-        let key = (d, args);
+    loop {
         {
             let mut claim = f.inprog.lock().unwrap_or_else(|e| e.into_inner());
-            if f.is_built(&key) || f.ahead.contains_key(&key) || !claim.insert(key.clone()) {
-                continue;
+            if f.is_built(&key) || f.ahead.contains_key(&key) || !claim.insert(check_key(d)) {
+                return;
             }
         }
-        let claim = CheckClaim(f, &key);
+        let claim = CheckClaim(f, d);
         let tclaim = if main_compile_log() { wall_ns() } else { 0 };
         // the program and its types stay unchanged while the read guard is held
         let fr = front_read("typeck_ahead");
         let tread = if tclaim != 0 { wall_ns() } else { 0 };
         let tcpu = if tclaim != 0 { cpu_ns() } else { 0 };
         if !f.alive.load(Ordering::SeqCst) {
-            return next;
+            return;
         }
         if f.is_built(&key) {
-            continue;
+            return;
         }
         let (prog, tcx) = fr.of(f);
-        if !matches!(prog.def(key.0).kind, DefKind::Fn | DefKind::AssocFn) {
-            continue;
+        if !matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) {
+            return;
         }
         let epoch = tcx.collect_epoch.load(Ordering::SeqCst);
         let _o = crate::clock::origin("ahead");
@@ -1585,14 +1595,14 @@ pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>, depth: u3
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _p = crate::preempt::Preemptible::on();
             crate::preempt::point();
-            tcx.typeck(prog, key.0)
+            tcx.typeck(prog, d)
         }));
         if t_trace != 0 {
-            eprintln!("ahead-checked {} {}", cpu_ns() - t_trace, prog.def_path(key.0));
+            eprintln!("ahead-checked {} {}", cpu_ns() - t_trace, prog.def_path(d));
         }
         if r.as_ref().is_err_and(|p| crate::preempt::is_preempted(&**p)) {
             drop(claim);
-            if crate::preempt::is_stopped() { return next; }
+            if crate::preempt::is_stopped() { return; }
             drop(fr);
             // a writer waits: this check waits for it to finish and is done again -- unless this
             // thread holds another front read, which the writer waits for, or a pause of the
@@ -1601,16 +1611,15 @@ pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>, depth: u3
             // build checks the body itself), never waited for. (A test's fork waited for a job in
             // this retry, the job for a writer that never came, about 1 run in 8, 11-17.)
             if front_reads_held() > 0 || BG_PAUSE.load(Ordering::SeqCst) {
-                return next;
+                return;
             }
-            todo.push((key.0, key.1, depth, normal));
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
         }
         if ahead_trace() {
             match &r {
-                Err(p) => eprintln!("ahead-panic {} : {}", prog.def_path(key.0), p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default()),
-                Ok(b) if !b.errors.is_empty() => eprintln!("ahead-error {} {:?} : {}", prog.def_path(key.0), key.1, b.errors.join(" | ").chars().take(1500).collect::<String>()),
+                Err(p) => eprintln!("ahead-panic {} : {}", prog.def_path(d), p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default()),
+                Ok(b) if !b.errors.is_empty() => eprintln!("ahead-error {} : {}", prog.def_path(d), b.errors.join(" | ").chars().take(1500).collect::<String>()),
                 _ => {}
             }
         }
@@ -1618,141 +1627,17 @@ pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>, depth: u3
             Ok(b) if b.errors.is_empty() && b.deferred_misses.is_empty() => b,
             _ => {
                 AHEAD_STATS[2].fetch_add(1, Ordering::Relaxed);
-                continue;
+                return;
             }
         };
-        // Discover only direct inline candidates; publish before checking any of them.
-        let callees = if depth > 0 {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body_callees(prog, tcx, &b, &key.1, true, Some(core)))) {
-                Ok(c) => c,
-                Err(_) => Vec::new(),
-            }
-        } else { Vec::new() };
         AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
         if tclaim != 0 {
             let t = [tclaim, tread, cpu_ns() - tcpu, wall_ns()];
-            CHECK_TIMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.clone(), t);
+            CHECK_TIMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(check_key(d), t);
         }
-        publish_ahead(f, key.clone(), epoch, b);
-        drop(claim);
-        for (c, mut cargs) in callees {
-            let cd = prog.def(c);
-            if cd.krate != core || !matches!(cd.kind, DefKind::Fn | DefKind::AssocFn) {
-                continue;
-            }
-            // what prepare_rir_from does not take as an inline candidate is not checked ahead
-            if inline_never(prog, c) || is_cold_def(prog, tcx, c) || is_cold_name(&prog.def_path(c)) {
-                continue;
-            }
-            let attr = inline_attrs(prog, c);
-            let it = prog.files[cd.file as usize].ast.item(cd.item);
-            let toks = &prog.files[cd.file as usize].toks;
-            let src = (toks.partition_point(|t| t.lo < it.hi) - toks.partition_point(|t| t.lo < it.lo)) as u32;
-            let baseline = !normal && (startup_phase() || ahead_foreground()) && f.session.options.t0_baseline != crate::options::Tier0Baseline::Off;
-            let leaf_only = baseline && baseline_leaf_only(&f.session.options);
-            let want = if leaf_only { src <= BASE_LEAF_SRC_TOKS } else if baseline { src <= BASE_INLINE_SRC_TOKS && !baseline_skip_inline(&f.session.options) } else {
-                attr & relax_codegen::opt::ATTR_ALWAYS != 0 || src <= src_toks || (attr & relax_codegen::opt::ATTR_HINT != 0 && src <= INLINE_HINT_SRC_TOKS)
-            };
-            if want {
-                // fn_id keys codegen instances with erased regions too.
-                cargs.iter_mut().for_each(|t| *t = tcx.tys.erase_regions(*t));
-                if queued {
-                    next.push(AheadWork::Body((c, cargs), !leaf_only));
-                } else {
-                    todo.push((c, cargs, if leaf_only { 0 } else { depth - 1 }, !leaf_only));
-                }
-            }
-        }
+        publish_ahead(f, key, epoch, b);
+        return;
     }
-    next
-}
-
-/// The fn instances a checked body calls, as lowering will most likely key them (trait
-/// methods resolved to their impls); open or erroneous instances are left out. A guess: a
-/// miss only means the build checks that body itself. `inst`: the instance's own args (compact),
-/// substituted into the calls' (a generic body's callees are then that instance's); empty: none.
-/// `warm_only`: calls inside a diverging call's expression (`panic!(..)`'s formatting,
-/// `unwrap_failed(..)`) are left out, as prepare_rir_from leaves the callees of cold blocks out of
-/// its inline candidates.
-pub(crate) fn body_callees(prog: &Program, tcx: &Tcx, b: &Body, inst: &[TyId], warm_only: bool, only_krate: Option<u32>) -> Vec<(DefId, Vec<TyId>)> {
-    use crate::ast::ExprKind;
-    let ast = &prog.files[b.file as usize].ast;
-    let cold: Vec<(u32, u32)> = if warm_only {
-        (0..b.expr_ty.len())
-            .filter(|&i| b.expr_ty[i] == tcx.tys.never)
-            .filter_map(|i| {
-                let id = b.expr_at(i);
-                matches!(ast.expr(id).kind(), ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Mac(..)).then(|| ast.expr_span(id))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let in_cold = |k: u32| {
-        !cold.is_empty() && b.has_expr(crate::ast::ExprId(k)) && {
-            let (e_lo, e_hi) = ast.expr_span(crate::ast::ExprId(k));
-            cold.iter().any(|&(lo, hi)| lo <= e_lo && e_hi <= hi)
-        }
-    };
-    // the instance's full args (its lifetimes erased), when they are exactly its generics
-    let indices = tcx.generic_indices_of(prog, b.def);
-    let full = (!inst.is_empty() && inst.len() == indices.types_consts.len()).then(|| {
-        let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
-        tcx.complete_args(prog, b.def, inst, regions)
-    });
-    let mut out: Vec<(DefId, Vec<TyId>)> = Vec::new();
-    let mut add = |k: u32, d: DefId, args: &[TyId]| {
-        // `only_krate`: an instance in that crate is reached through a declaration in it (an impl
-        // of a trait sits in the trait's crate or the type's, never in a crate below both), so
-        // the other declarations are not resolved at all
-        if only_krate.is_some_and(|kr| prog.def(d).krate != kr) {
-            return;
-        }
-        // rustc_ty_utils/src/instance.rs:187-198 @8d1a764: instance
-        // discovery is a codegen boundary, including non-trait callees.
-        let mut erased = Vec::with_capacity(args.len());
-        for &ty in args {
-            let ty = match &full {
-                Some(full) if !tcx.tys.is_concrete(ty) => crate::types::fold::EarlyBinder::bind(&tcx.tys, ty).instantiate(&tcx.tys, indices, full),
-                _ => ty,
-            };
-            let Ok(ty) = tcx.try_normalize_after_erasing_regions(prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), ty) else { return };
-            erased.push(ty);
-        }
-        let args = erased.as_slice();
-        if !args.iter().all(|t| tcx.tys.is_concrete(*t)) || in_cold(k) {
-            return;
-        }
-        let Ok(instance) = tcx.resolve_instance_raw(prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), d, args) else { return };
-        // Ahead checking handles source bodies only; generated bodies are built at their slots.
-        let InstanceKind::Item(rd) = instance.def else { return };
-        if prog.def(rd).kind == DefKind::Closure { return; }
-        let ra = instance.compact_args(tcx);
-        if !out.iter().any(|x| x.0 == rd && x.1 == ra) {
-            out.push((rd, ra));
-        }
-    };
-    for (k, r) in &b.res {
-        if let Res::Def(d) = r {
-            if matches!(prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) {
-                let a = b.res_args.get(k).map_or(&[][..], |&v| tcx.tys.list(v));
-                add(*k, *d, a);
-            }
-        }
-    }
-    for (k, m) in b.methods.iter().chain(b.binops.iter()) {
-        add(*k, m.def, tcx.tys.list(m.args));
-    }
-    for (k, _, (d, a)) in b.overloaded_derefs() {
-        add(k, d, tcx.tys.list(a));
-    }
-    for (k, (d, a)) in b.ov_index.iter().chain(b.for_next.iter()) {
-        add(*k, *d, tcx.tys.list(*a));
-    }
-    for (k, (d, a, _)) in &b.for_into {
-        add(*k, *d, tcx.tys.list(*a));
-    }
-    out
 }
 
 // ---------------------------------------------------------------- borrowck lane: lazy hooks
@@ -1983,7 +1868,7 @@ mod tests {
             PREFRONT_WHY.with(|w| w.get()), NEEDS_UNIT_AT.with(|a| a.get()));
         let func = owner::call(owner::Class::Program, || take_lowered_ahead(&mut u, id)).unwrap();
         let mut thunks = Vec::new();
-        for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        for inst in func.blocks.iter().flat_map(|b| b.insts) {
             if let relax_backend::rir::Inst::Addr(_, sym) = inst {
                 if let Some(crate::syms::SymKind::Data(d)) = u.syms.kind(sym.id) {
                     crate::syms::obj_thunks_seen(&u, vec![d], &mut thunks, true, &mut Default::default());
@@ -2007,7 +1892,7 @@ mod tests {
         {
             let mut lowered = u.front.lowered.lock().unwrap();
             let Some(LoweredState::Ready(l)) = lowered.get_mut(&id) else { panic!("no lowering") };
-            l.func.plain_calls = true;
+            l.func.set_plain_calls(true);
         }
         owner::call(owner::Class::Program, || {
             assert!(u.verdict_clean(id));
@@ -2172,7 +2057,7 @@ mod tests {
             owner::call(owner::Class::Program, || const_drain());
             assert!(prefront_slot_once(&u.front, id));
             let func = owner::call(owner::Class::Program, || take_lowered_ahead(&mut u, id)).unwrap();
-            assert!(func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            assert!(func.blocks.iter().flat_map(|b| b.insts).any(|i| {
                 matches!(i, relax_backend::rir::Inst::Addr(_, s) if u.syms.addr(*s) != 0)
             }));
         }
@@ -2180,6 +2065,201 @@ mod tests {
         SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
         // SAFETY: all work belonging to this isolated unit has ended.
         unsafe { UNIT = std::ptr::null_mut(); }
+    }
+
+    #[test]
+    fn a_slot_reads_the_same_consts_whoever_evaluated_or_lowered_them_first() {
+        isolated_test!(a_slot_reads_the_same_consts_whoever_evaluated_or_lowered_them_first);
+        crate::borrowck::lazy::disable_gandalf();
+        // each kind: lowered on the owner before and after a lowering ahead of the same body
+        let source = ["own", "ahead", "late"].map(|by| format!(r#"
+            pub fn borrow_{by}() -> &'static ([u32; 1],) {{ &(MID,) }}
+            pub fn block_{by}() -> V {{ const {{ V([MID[0], MID[0], MID[0], MID[0]]) }} }}
+            pub fn held_{by}() -> &'static [u32; 1] {{ &HELD }}
+            pub fn dead_{by}() -> u32 {{ if false {{ let _never = &(MID,); }} OTHER }}
+            pub fn parent_{by}() {{ let _own = OTHER; let _f = || MID; }}
+        "#)).concat();
+        let source = format!("#![no_std]\n#![feature(repr_simd)]\n#[repr(simd)] pub struct V([u32; 4]);\nconst BASE: u32 = 5; const MID: [u32; 1] = [BASE]; const OTHER: u32 = 9; static HELD: [u32; 1] = MID;\n{source}");
+        let kinds = ["borrow", "block", "held", "dead", "parent"];
+        let names: Vec<String> = ["own", "ahead", "late"].iter().flat_map(|by| kinds.map(|k| format!("{k}_{by}"))).collect();
+        let (mut u, ids) = crate::jit::tests::unit_of_session("same_reads", &source, &names.iter().map(|n| n.as_str()).collect::<Vec<_>>(), crate::Session::default());
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let up = &mut *u as *mut Unit;
+        // SAFETY: this isolated test owns the only unit throughout.
+        unsafe { UNIT = up; }
+        PIPELINE.store(true, Ordering::Release);
+        CODE_CACHE_EMPTY.store(true, Ordering::Release);
+        STARTUP_PHASE.store(1, Ordering::Release);
+        SPEC_UNIT.store(up, Ordering::Release);
+        let _want = WantConsts::on();
+        let own = |id: u32| owner::call(owner::Class::Program, || unsafe {
+            let _reads = SourceReads::enter(up, id);
+            source_rir(up, id).unwrap();
+        });
+        let ahead = |id: u32| {
+            // SAFETY: the owner runs only while this thread waits for it.
+            let front = unsafe { &(*up).front };
+            let done = (0..8).any(|_| prefront_slot_once(front, id) || { owner::call(owner::Class::Program, const_drain); false });
+            assert!(done, "{:?}", PREFRONT_WHY.with(|w| w.get()));
+            owner::call(owner::Class::Program, || {
+                let _reads = SourceReads::enter(up, id);
+                assert!(take_lowered_ahead(unsafe { &mut *up }, id).is_some());
+            });
+        };
+        let reads = |id: u32| {
+            let u = unsafe { &*up };
+            let mut n: Vec<String> = u.const_readers.lock().unwrap().of_slot(id).iter().map(|&d| u.prog.name(d).to_string()).collect();
+            n.sort_unstable();
+            n
+        };
+        let n = kinds.len();
+        for (i, &id) in ids.iter().enumerate() {
+            let lower: &dyn Fn(u32) = if i / n == 1 { &ahead } else { &own };
+            lower(id);
+            let (def, file) = match u.fns[id as usize].key() { FnKey::Inst(d, _) => (*d, u.prog.def(*d).file), _ => unreachable!() };
+            if kinds[i % n] == "parent" {
+                assert_eq!(reads(id), ["OTHER"], "{}", names[i]);
+                let ce = crate::program::closure_exprs(&u.prog, def)[0];
+                let closure = owner::call(owner::Class::Program, || unsafe { (&mut *up).fn_id(FnKey::Closure(file, ce, id)) });
+                lower(closure);
+                assert_eq!(reads(closure), ["BASE", "MID"], "the closure of {}", names[i]);
+                continue;
+            }
+            let want: &[&str] = if kinds[i % n] == "dead" { &["OTHER"] } else { &["BASE", "MID"] };
+            assert_eq!(reads(id), want, "{}", names[i]);
+            // its unverified twin uses the values evaluated for the base slot
+            let twin = owner::call(owner::Class::Program, || unsafe { (&mut *up).fn_id(FnKey::Plain(id)) });
+            lower(twin);
+            assert_eq!(reads(twin), want, "the twin of {}", names[i]);
+        }
+        // (the promoted tuples and the inline const blocks were values, not code)
+        let u = unsafe { &*up };
+        let values = u.front.body_consts.snapshot();
+        for (i, &id) in ids.iter().enumerate().filter(|(i, _)| i % n < 2) {
+            assert!(values.iter().any(|(k, v)| k.1 == id && k.3 == (i % n == 1) && v.addr != 0), "{} has no evaluated value", names[i]);
+        }
+        queue::retain(|_| false);
+        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: all work belonging to this isolated unit has ended.
+        unsafe { UNIT = std::ptr::null_mut(); }
+    }
+
+    /// A slot's reads do not depend on what was evaluated before it was lowered: an array length,
+    /// a cycle of statics entered at either end, a static whose first evaluation was put off.
+    #[test]
+    fn const_reads_do_not_depend_on_the_order_of_evaluation() {
+        isolated_test!(const_reads_do_not_depend_on_the_order_of_evaluation);
+        crate::borrowck::lazy::disable_gandalf();
+        let source = ["a", "b"].map(|by| format!(r#"
+            const LEN_{by}: usize = 4; const X_{by}: u32 = 1; const Y_{by}: u32 = 2;
+            pub fn user_{by}() -> &'static [u8; LEN_{by}] {{ &[0; LEN_{by}] }}
+            pub fn other_{by}() -> [u8; LEN_{by}] {{ [0; LEN_{by}] }}
+            static ONE_{by}: Link = Link(&TWO_{by}, X_{by}); static TWO_{by}: Link = Link(&ONE_{by}, Y_{by});
+            pub fn one_{by}() -> &'static Link {{ &ONE_{by} }}
+            pub fn two_{by}() -> &'static Link {{ &TWO_{by} }}
+        "#)).concat();
+        let source = format!("#![no_std]\npub struct Link(&'static Link, u32);\nconst LATE: u32 = 3; static HELD: [u32; 1] = [LATE]; pub fn held() -> &'static [u32; 1] {{ &HELD }}\n{source}");
+        // the same fns in two orders
+        let order = ["user_a", "other_a", "one_a", "two_a", "other_b", "user_b", "two_b", "one_b", "held"];
+        let (mut u, ids) = crate::jit::tests::unit_of_session("order_reads", &source, &order, crate::Session::default());
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let up = &mut *u as *mut Unit;
+        let lower = |id: u32| owner::call(owner::Class::Program, || {
+            let _reads = SourceReads::enter(up, id);
+            // SAFETY: the owner of this isolated test's only unit.
+            unsafe { source_rir(up, id) }.unwrap();
+        });
+        let reads = |id: u32| {
+            // SAFETY: as above; the owner is idle.
+            let u = unsafe { &*up };
+            let mut n: Vec<String> = u.const_readers.lock().unwrap().of_slot(id).iter().map(|&d| u.prog.name(d).trim_end_matches("_a").trim_end_matches("_b").to_string()).collect();
+            n.sort_unstable();
+            n
+        };
+        for &id in &ids[..8] { lower(id); }
+        for (a, b) in [(0, 5), (1, 4), (2, 7), (3, 6)] { assert_eq!(reads(ids[a]), reads(ids[b]), "{} and {}", order[a], order[b]); }
+        for i in [2, 3, 6, 7] { assert_eq!(reads(ids[i]), ["X", "Y"], "{}: every const of the cycle", order[i]); }
+        // as a first evaluation leaves it when a module it needs is not loaded yet
+        owner::call(owner::Class::Program, || {
+            // SAFETY: as above.
+            let u = unsafe { &mut *up };
+            let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == "HELD").unwrap();
+            assert_ne!(u.static_addr(d), 0);
+            u.const_certs.remove(&(d, Vec::new()));
+            *u.const_readers.lock().unwrap() = Default::default();
+            DEFERRED_STATICS.lock().unwrap().insert((up as usize, d.0));
+        });
+        lower(ids[8]);
+        assert_eq!(reads(ids[8]), ["LATE"], "a static evaluated again");
+        // another request served inside an evaluation is none of its reads
+        let cert = CertGuard::reads();
+        let frame = frame_enter(std::ptr::null());
+        CertGuard::begin(FnKey::Plain(0)).finish();
+        cert_note_body(|| FnKey::Plain(1));
+        cert_note_code();
+        frame_leave(frame);
+        let cert = cert.finish();
+        assert!(cert.keys.is_empty() && cert.complete, "{cert:?}");
+    }
+
+    #[test]
+    fn desktop_instances_share_only_the_identity_check() {
+        isolated_test!(desktop_instances_share_only_the_identity_check);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, _) = unit_of("shared_check", r#"#![no_std]
+            pub fn generic<T>(x: T) -> T { let _ = || 7; x }
+        "#, &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        u.cache_target_only = true;
+        let f = &u.front;
+        let parents = f.desktop_parents.get_or_init(Default::default);
+        let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == "generic").unwrap();
+        let ce = crate::program::closure_exprs(&u.prog, d)[0];
+        let before = AHEAD_STATS[0].load(Ordering::Relaxed);
+        // Simulate a ready bit left by another front with the same DefId.
+        let (word, bit) = ready_bit(d);
+        word.fetch_or(bit, Ordering::Release);
+        let ids = [u.tcx.tys.u32_, u.tcx.tys.u64_].map(|ty| {
+            let id = u.fn_id(FnKey::Inst(d, vec![ty]));
+            assert!(prefront_slot_once(f, id));
+            let (_, body) = parents.get(&id).expect("the parent precedes its take");
+            assert_eq!(body.args.as_ref(), &[ty]);
+            let closure = u.fn_id(FnKey::Closure(body.file, ce, id));
+            assert!(prefront_slot_once(f, closure));
+            let lowered = f.lowered.lock().unwrap();
+            let Some(LoweredState::Ready(l)) = lowered.get(&closure) else { unreachable!() };
+            assert!(std::sync::Arc::ptr_eq(&body, l.body.as_ref().unwrap()));
+            id
+        });
+        assert_eq!(f.ahead.len(), 1);
+        assert_eq!(AHEAD_STATS[0].load(Ordering::Relaxed), before + 1);
+        {
+            // In this isolated process count only the calling thread. A
+            // repeat through the real front must borrow the argument list.
+            thread_local! { static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+            struct Tracking;
+            impl Drop for Tracking {
+                fn drop(&mut self) { crate::memstat::set_tracker(None); }
+            }
+            let _tracking = Tracking;
+            crate::memstat::set_tracker(Some((|_, _| _ = ALLOCS.try_with(|n| n.set(n.get() + 1)), |_| {})));
+            let start = ALLOCS.get();
+            drop(std::hint::black_box(vec![u.tcx.tys.u32_]));
+            assert_eq!(ALLOCS.get(), start + 1);
+            for id in ids { assert!(prefront_slot_once(f, id)); }
+            assert_eq!(ALLOCS.get(), start + 1);
+        }
+        f.lowered.lock().unwrap().clear();
+        let next = u.tcx.collect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        for id in ids {
+            assert!(prefront_slot_once(f, id));
+            assert_eq!(parents.get(&id).unwrap().0, next);
+        }
+        assert_eq!(AHEAD_STATS[0].load(Ordering::Relaxed), before + 2);
+        assert_eq!(f.ahead.get(&check_key(d)).unwrap().0, next);
+        f.retire_memos();
+        assert_eq!(f.ahead.len(), 0);
+        assert!(!ahead_ready(d));
     }
 
     #[test]
@@ -2197,14 +2277,11 @@ mod tests {
         SPEC_UNIT.store(&mut *u, Ordering::Release);
         let instances = [u.tcx.tys.u32_, u.tcx.tys.u64_].map(|ty| {
             let id = u.fn_id(FnKey::Inst(d, vec![ty]));
-            let _want = WantConsts::on();
-            with_startup_spec(&*u as *const Unit as usize, id, || {
-                let n = want_notes();
-                assert!(!prefront_slot_once(&u.front, id));
-                assert_eq!(PREFRONT_WHY.with(|w| w.get()), AF_NEEDS_UNIT);
-                assert_eq!(n, want_notes(), "speculation must not start an initializer");
-            });
-            assert!(WANT_CONSTS.with(|w| w.get()));
+            let _want = WantConsts(WANT_CONSTS.with(|w| w.replace(false)));
+            let n = want_notes();
+            assert!(!prefront_slot_once(&u.front, id));
+            assert_eq!(PREFRONT_WHY.with(|w| w.get()), AF_NEEDS_UNIT);
+            assert_eq!(n, want_notes(), "a front that wants no values must not start an initializer");
             (ty, id)
         });
         for (ty, _) in instances {
@@ -2268,59 +2345,6 @@ mod tests {
             unsafe { typeck_ahead_slot(&mut *u, id); }
             assert!(take_ahead(&u, def, &[]).is_ok(), "parent body missing for slot {id}");
         }
-    }
-
-    #[test]
-    fn look_ahead_respects_queue_cap_and_allows_slots() {
-        isolated_test!(look_ahead_respects_queue_cap_and_allows_slots);
-        crate::borrowck::lazy::disable_gandalf();
-        std::env::set_var("RELAX_AHEAD_CAP", "1");
-        let (u, ids) = unit_of("look_queue", "#![no_std] pub fn caller() { child() } pub fn child() {} pub fn other() {}", &["caller", "child", "other"], false);
-        let f = &u.front;
-        let key = |id| match f.slot_keys.get(&id).unwrap() {
-            FnKey::Inst(d, args) => (d, args),
-            _ => panic!("expected function instance"),
-        };
-        let (caller, args) = key(ids[0]);
-        // Keep the real queue stationary in this isolated process while we exercise its boundary.
-        queue::stop_workers(std::time::Duration::from_secs(1));
-        STARTUP_PHASE.store(1, Ordering::Release);
-        CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
-        LOOK_QUEUED.store(0, Ordering::Relaxed);
-        f.linked_start.store(true, Ordering::Relaxed);
-        look_ahead(f, caller, &args, LOOK_LEVELS);
-        assert_eq!(LOOK_QUEUED.load(Ordering::Relaxed), 0, "linked startup skips look-ahead");
-        f.linked_start.store(false, Ordering::Relaxed);
-        LOOK_QUEUED.store(LOOK_BUDGET, Ordering::Relaxed);
-        look_ahead(f, caller, &args, LOOK_LEVELS);
-        queue::retain(|_| true); // flush the ahead inbox into the queue
-        assert_eq!(queue::counts()[0], 0, "exhausted budget enqueued work");
-        LOOK_QUEUED.store(0, Ordering::Relaxed);
-        look_ahead(f, caller, &args, LOOK_LEVELS);
-        queue::retain(|_| true);
-        assert_eq!(queue::counts()[0], ahead_cap(), "cache-off startup enqueued the direct child");
-        look_ahead(f, caller, &args, LOOK_LEVELS);
-        assert_eq!(LOOK_QUEUED.load(Ordering::Relaxed), 1, "full queue admitted more look-ahead");
-
-        // A cold slot looks ahead even when its callee already has a permanent id.
-        queue::retain(|_| false);
-        LOOK_QUEUED.store(0, Ordering::Relaxed);
-        CODE_CACHE_EMPTY.store(true, Ordering::Release);
-        PIPELINE.store(true, Ordering::Release);
-        SPEC_UNIT.store(f.unit.load(Ordering::Acquire), Ordering::Release);
-        run_ahead(f.clone(), AheadWork::Slot(ids[0]));
-        assert_eq!(LOOK_QUEUED.load(Ordering::Relaxed), 1, "cold slot missed its direct child");
-        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
-        CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
-        queue::retain(|_| true);
-        assert_eq!(queue::counts()[0], ahead_cap());
-
-        for id in ids {
-            let (d, args) = key(id);
-            run_ahead(f.clone(), AheadWork::Slot(id));
-            assert!(f.ahead.contains_key(&(d, args)), "slot at capacity was starved");
-        }
-        assert!(f.ahead.len() > ahead_cap());
     }
 
     #[test]

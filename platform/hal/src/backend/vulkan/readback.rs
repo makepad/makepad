@@ -4,7 +4,7 @@
 use super::resources::{Buffer, Image};
 use super::submit::{Batch, Ticket};
 use super::Vulkan;
-use crate::backend::Pixels;
+use crate::backend::WindowRead;
 use crate::session::{Session, TextureObj, World};
 use crate::types::*;
 use makepad_vulkan::vk;
@@ -165,9 +165,8 @@ impl Vulkan {
         if let Err(e) = result { eprintln!("[hal-vulkan] window copy: {e}"); s.events.readback(req, readback::FAILED, [0; 4], None); }
     }
 
-    /// The Backend contract permits this synchronous host-only read. Gpu hooks always use
-    /// tickets and never wait for the GPU. The native shell must not call this on its UI thread.
-    pub(super) fn host_window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
+    /// A window's newest frame for the host, answered by the completion worker.
+    pub(super) fn begin_host_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
         let s = world.session_mut(sid)?;
         let id = window.or_else(|| s.windows.keys_of(sid).into_iter().next())?;
         let image = self.window_image(s, id)?;
@@ -177,6 +176,6 @@ impl Vulkan {
         let (staging, _) = Self::record_read(batch, image.clone(), rect).ok()?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         batch.tickets.push(Ticket::Host { reply, image, staging }); self.flush();
-        rx.recv().ok().flatten()
+        Some(WindowRead::Pending(rx))
     }
 }

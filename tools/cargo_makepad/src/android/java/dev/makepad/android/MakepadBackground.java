@@ -3,11 +3,14 @@ package dev.makepad.android;
 import android.app.job.JobParameters;
 import android.app.job.JobService;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -18,7 +21,8 @@ import java.util.HashMap;
  * ({@link MakepadReceiver}), intents that must start an activity ({@link MakepadIntentActivity})
  * and scheduled jobs ({@link MakepadJobService}). Each intent or job goes to the handler the app
  * registered with `makepad_android_state::register_intent_handler` or `register_job_handler`
- * (from `AppMain::init_process`).
+ * (from `AppMain::init_process`). {@link MakepadActivity} hands over the intents its own filters
+ * accept, which any app can send.
  *
  * A component Android starts before any Activity loads the app's library here, so a process that
  * only ever shows an Activity loads it as before. Everything here runs on the main thread; Rust's
@@ -28,18 +32,24 @@ import java.util.HashMap;
 final class MakepadBackground {
     static final int SOURCE_RECEIVER = 0;
     static final int SOURCE_ACTIVITY = 1;
+    static final int SOURCE_MAIN_ACTIVITY = 2;
 
     private static final String TAG = "Makepad";
-    /** The time Android gives a receiver to finish a broadcast it holds, counted from the
-     *  process start when the broadcast started the process. */
-    private static final long BROADCAST_LIMIT_MS = 10_000;
-    /** How long a broadcast is held while no keep-alive service covers its work. */
-    private static final long HOLD_LIMIT_MS = 8_000;
+    /** The time Android gives a receiver to finish a broadcast sent with
+     *  FLAG_RECEIVER_FOREGROUND, counted from the process start when the broadcast started
+     *  the process. */
+    private static final long FOREGROUND_BROADCAST_LIMIT_MS = 10_000;
+    /** The same for any other broadcast, which Android gives at least this long. */
+    private static final long BACKGROUND_BROADCAST_LIMIT_MS = 30_000;
+    /** How long a work whose broadcast ended waits for a keep-alive service Android agreed to start. */
+    private static final long SERVICE_START_LIMIT_MS = 10_000;
 
     /** A broadcast's work the app keeps the process alive for. */
     private static final class Work {
         final long id;
         BroadcastReceiver.PendingResult pending;
+        /** Android agreed to start the keep-alive service for it. */
+        boolean serviceRequested;
         MakepadKeepAliveService coveredBy;
         boolean expired;
 
@@ -108,12 +118,17 @@ final class MakepadBackground {
         }
         final Work work = new Work(id, pending);
         WORKS.put(id, work);
+        boolean foreground = (intent.getFlags() & Intent.FLAG_RECEIVER_FOREGROUND) != 0;
+        long limit = foreground ? FOREGROUND_BROADCAST_LIMIT_MS : BACKGROUND_BROADCAST_LIMIT_MS;
         long processStart = Process.getStartUptimeMillis();
-        long clockStart = receivedAt - processStart < BROADCAST_LIMIT_MS ? processStart : receivedAt;
-        MAIN.postAtTime(() -> holdEnded(work), work, clockStart + HOLD_LIMIT_MS);
+        long clockStart = receivedAt - processStart < limit ? processStart : receivedAt;
+        // held while no keep-alive service covers its work, for four fifths of the limit
+        MAIN.postAtTime(() -> holdEnded(work), work, clockStart + limit * 4 / 5);
         Context appContext = context.getApplicationContext();
         try {
-            if (appContext.startService(new Intent(appContext, MakepadKeepAliveService.class)) == null) {
+            work.serviceRequested =
+                appContext.startService(new Intent(appContext, MakepadKeepAliveService.class)) != null;
+            if (!work.serviceRequested) {
                 Log.w(TAG, "MakepadKeepAliveService is not in the manifest: the work has the broadcast's time only");
             }
         } catch (IllegalStateException | SecurityException e) {
@@ -127,11 +142,37 @@ final class MakepadBackground {
         if (intent != null) dispatchIntent(intent, SOURCE_ACTIVITY);
     }
 
-    /** The broadcast cannot be held longer: a work no service covers is told to wrap up. */
+    /** An intent the main activity got, for its action's handler if there is one. Another app can
+     *  start the exported activity by name with any action, past its filters: only what one of the
+     *  filters the app declared for that activity accepts goes on. */
+    @SuppressWarnings("deprecation")
+    static void onMainActivityIntent(Context context, Intent intent) {
+        String action = intent.getAction();
+        if (action == null || Intent.ACTION_MAIN.equals(action)) return;
+        // the action, data, type and categories alone, asked of this app's filters
+        Intent query = intent.cloneFilter().setComponent(null).setPackage(context.getPackageName());
+        for (ResolveInfo match : context.getPackageManager().queryIntentActivities(query, 0)) {
+            // the component the intent started: the activity, or an alias of it with filters of its own
+            if (new ComponentName(context, match.activityInfo.name).equals(intent.getComponent())) {
+                dispatchIntent(intent, SOURCE_MAIN_ACTIVITY);
+                return;
+            }
+        }
+    }
+
+    /** The broadcast cannot be held longer: a work no service covers is told to wrap up, at once or,
+     *  while the service is still starting, when it takes too long. */
     private static void holdEnded(Work work) {
         if (WORKS.get(work.id) != work) return;
         finishPending(work);
-        if (work.coveredBy == null) expire(work);
+        if (work.coveredBy != null) return;
+        if (work.serviceRequested) {
+            MAIN.postAtTime(() -> {
+                if (WORKS.get(work.id) == work && work.coveredBy == null) expire(work);
+            }, work, SystemClock.uptimeMillis() + SERVICE_START_LIMIT_MS);
+        } else {
+            expire(work);
+        }
     }
 
     static void onServiceStarted(MakepadKeepAliveService service, int startId) {

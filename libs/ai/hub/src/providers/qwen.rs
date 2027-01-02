@@ -37,9 +37,10 @@ use crate::chat_wire::{ChatMessage, ChatRole, ProviderAvailability, ProviderKind
 use crate::client::RequestPolicy;
 use crate::hub_chat::{no_machine_model, ChatReach};
 use crate::providers::fleet_http;
+use crate::protocol::ChatFormat;
 use crate::providers::provider::{ChatProvider, ProviderEvent, TurnInput};
 use makepad_strict_json::{self as json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -516,6 +517,8 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     claude_model: Option<String>,
     /// Models the election leaves out unless they are asked for by name.
     excluded_models: Vec<String>,
+    /// See [`Self::set_uncalled`].
+    uncalled: BTreeSet<usize>,
     /// Every logical turn gets a fresh sample; admission attempts reuse it.
     sample_seed: u64,
     active: Option<ActiveJob>,
@@ -608,6 +611,8 @@ fn pictures_note(pictures: &[RowPicture]) -> String {
 /// that went to the node.
 struct WireTurn {
     role: ChatRole,
+    /// The format the text was written in.
+    format: ChatFormat,
     wire_role: &'static str,
     text: String,
 }
@@ -626,6 +631,14 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         self.wire = mark.wire;
         self.row_images = mark.row_images;
         self.pending_images = mark.pending_images;
+    }
+
+    /// The last reply as the history has it, when that is not what the node wrote.
+    pub(crate) fn correct_reply(&mut self, reply: &str) {
+        if let Some(last) = self.wire.last_mut().filter(|turn| turn.role == ChatRole::Assistant) {
+            let (wire_role, text) = crate::local_llm::wire_turn(last.format, last.role, reply);
+            *last = Arc::new(WireTurn { role: last.role, format: last.format, wire_role, text });
+        }
     }
 
     pub fn new(transport: T, bases: Vec<String>) -> FleetQwenChatProvider<T> {
@@ -682,6 +695,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             reasoning_effort: None,
             claude_model: None,
             excluded_models: Vec::new(),
+            uncalled: BTreeSet::new(),
             sample_seed: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -826,6 +840,30 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
     pub(crate) fn with_cancel_signal(mut self, signal: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.cancel_signal = Some(signal);
         self
+    }
+
+    /// The rows of the next turns' messages that are outcomes of no call the
+    /// history has. A changed row needs [`ChatProvider::history_pruned`] too.
+    pub(crate) fn set_uncalled(&mut self, uncalled: &BTreeSet<usize>) {
+        self.uncalled.clone_from(uncalled);
+    }
+
+    /// Whether the reply to the turn just begun can hold reasoning.
+    pub(crate) fn may_think(&self) -> bool {
+        if self.active.as_ref().is_some_and(|active| active.open_think) {
+            return true;
+        }
+        match crate::protocol::effective_reasoning_effort(self.thinking, self.reasoning_effort) {
+            Some(effort) => effort.is_thinking_enabled(),
+            // Gemma 4 thinks only when asked.
+            None => !self.is_gemma4(),
+        }
+    }
+
+    /// Whether a Gemma 4 model answers the turn just begun.
+    pub(crate) fn is_gemma4(&self) -> bool {
+        let submission = self.active.as_ref().map(|active| &active.submission).or(self.pending.as_ref());
+        submission.is_some_and(|s| ChatFormat::for_model(&s.model) == ChatFormat::Gemma4)
     }
 
     pub(crate) fn waiting_for_machine(&self) -> bool {
@@ -1673,12 +1711,13 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         //   INSIDE the newest user turn, where it extends the prefix; baked
         //   into the system block it would invalidate the whole KV on every
         //   world edit.
+        let format = ChatFormat::for_model(&model);
         let mirrored = self.wire.len();
         let extends = input.messages.len() >= mirrored
             && input.messages[..mirrored]
                 .iter()
                 .zip(self.wire.iter())
-                .all(|(m, w)| m.role == w.role);
+                .all(|(m, w)| m.role == w.role && w.format == format);
         if !extends {
             self.wire.clear();
         }
@@ -1686,12 +1725,15 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         let last_index = input.messages.len().saturating_sub(1);
         for (index, m) in input.messages.iter().enumerate().skip(start) {
             let (wire_role, text) = match m.role {
+                ChatRole::Tool if format == ChatFormat::Gemma4 && self.uncalled.contains(&index) => {
+                    (crate::protocol::TOOL_NOTE, m.text.clone())
+                }
                 ChatRole::User if index == last_index && !input.dynamic_context.is_empty() => {
                     (m.role.slug(), format!("{}\n\n{}", input.dynamic_context, m.text))
                 }
-                role => crate::local_llm::wire_turn(role, &m.text),
+                role => crate::local_llm::wire_turn(format, role, &m.text),
             };
-            self.wire.push(Arc::new(WireTurn { role: m.role, wire_role, text }));
+            self.wire.push(Arc::new(WireTurn { role: m.role, format, wire_role, text }));
         }
         // Picture rows are ordered by transcript index. Walk them once
         // alongside the wire rows, including superseded references.
@@ -1976,10 +2018,12 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
                 // unclosed think (budget ran out mid-reasoning) is echoed
                 // as-is and simply re-prefills once.
                 let raw = partial.to_string();
+                let format = ChatFormat::for_model(&active.submission.model);
                 events.push(ProviderEvent::Done { text: full });
                 self.active = None;
                 self.wire.push(Arc::new(WireTurn {
                     role: ChatRole::Assistant,
+                    format,
                     wire_role: "assistant",
                     text: raw,
                 }));
@@ -2189,7 +2233,8 @@ fn flatten_text_prompt(system: &str, messages: &[ChatMessage]) -> String {
     for m in messages {
         out.push_str(m.role.slug());
         out.push_str(": ");
-        out.push_str(&m.text);
+        // A Gemma 4 reply's escapes are for its own node.
+        out.push_str(&crate::local_llm::unescape_reply(&m.text));
         out.push('\n');
     }
     // Trailing "assistant: " (space, no newline) matches how a completed

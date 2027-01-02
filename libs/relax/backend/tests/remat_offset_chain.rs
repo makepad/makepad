@@ -23,8 +23,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// loop accumulators (more than the registers: spilled references in the loop) and uses of `a`
@@ -39,8 +38,8 @@ fn build() -> Func {
     let u = IntTy { bits: 64, signed: false };
     let mut f = Func::new("remat_offset_chain".into(), 0);
     let (a, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, n];
-    f.rets = vec![Cls::I];
+    f.set_params([a, n]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let (w, v, i) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::IBinI(IOp::Add, u, w, a, 1000));
@@ -76,7 +75,7 @@ fn build() -> Func {
         push(&mut f, b3, Inst::IBin(IOp::Xor, u, t, r, *acc));
         r = t;
     }
-    f.blocks[b3 as usize].term = Term::Ret(vec![r]);
+    f.blocks[b3 as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }

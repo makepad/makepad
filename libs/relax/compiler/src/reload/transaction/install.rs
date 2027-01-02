@@ -6,7 +6,7 @@ use super::*;
 /// replaced, and leaves `out.undo` for a rollback.
 pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[DefId], consts_hit: Vec<DefId>, reached: &Reached, added_impls: &[DefId], field_counts: (usize, usize), kept: Option<usize>, rekeyed: bool, cache_ahead0: u64, transaction: u64, mut tables: Tables, fv_cx: Option<std::rc::Rc<crate::borrowck::field_views::SummaryCx>>, rebuild: &Rebuild, mut batch: Staged, pause: LayoutPause, t3: Instant, out: &mut Outcome) {
     let Rebuild { slots, fresh, flagged, inlining_callers, .. } = rebuild;
-    let Staged { staged, pre, pending_ahead, pre_n, copies_before, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = &mut batch;
+    let Staged { staged, pre, pre_n, copies_before, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = &mut batch;
     let LayoutPause { staged_keeps, breaking, pre_paused, .. } = &pause;
     let (field_named, field_deps) = field_counts;
     let u = &mut *up;
@@ -47,11 +47,11 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         match r {
             // These slots were lazy. A body lowered against this edit must
             // roll back with it. Unrelated failures can stay lazy.
-            Ok(c) if pool => {
+            Ok(c) if pool || jit::built_direct(&*up, id) => {
                 if let Err(e) = jit::install_patched(up, id, &c.0, c.1, &c.2, gen) {
                     out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name(), e));
-                    failed = true;
-                    break;
+                    failed = pool;
+                    if failed { break; }
                 }
             }
             Err(_) if pool => {}
@@ -162,7 +162,7 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         out.names.clear();
         return;
     }
-    let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, .. } = tables;
+    let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, coros0, .. } = tables;
     // Rebuilt hosts now call the forwarders. Only rollback can bring their old copies back.
     if !rebuilt_hosts.is_empty() {
         let u = &mut *up;
@@ -176,19 +176,8 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
             if !removed.is_empty() { copies_before.push((o, removed)); }
         }
     }
-    // Rebuilt hosts pick up the edit on reentry. Guarded copies in active frames can
-    // also switch to the new slot now that its body is installed.
-    for &id in flagged.iter() {
-        jit::set_patched(&mut *up, id);
-        // (which running code that reaches: the fns whose code was built with a copy of it)
-        let u = &*up;
-        let hosts = &u.copy_hosts_of(id);
-        if !hosts.is_empty() {
-            let mut names: Vec<&str> = hosts.iter().take(4).map(|&h| &u.fns[h as usize].name()[..]).collect();
-            if hosts.len() > 4 { names.push(".."); }
-            out.lines.push(format!("patched path: `{}` was inlined into {} fn(s): a frame in their code leaves for its patched path at its next exit (a guard), whose copies call it now: {}", u.fns[id as usize].name(), hosts.len(), names.join(", ")));
-        }
-    }
+    // Rebuilt hosts pick up the edit on reentry.
+    for &id in flagged.iter() { jit::mark_patched(&mut *up, id); }
     let u = &mut *up;
     // the patch event (flight recorder `reload.patch`; inspect `stale` names it)
     if !saved_adts.is_empty() {
@@ -207,7 +196,7 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         let why = format!("layout-changing patch gen {} (fields or variants of {}) replaced it: code built for the old layout never runs again", gen, breaking_names.join(", "));
         let started = std::time::Instant::now();
         crate::invalid::invalidate(u, |g| matches!(g, crate::invalid::Group::Patch { slot, gen: g0 } if g0 < gen && rebuilt.contains(&slot)), gen, "invalidated code", None, &why);
-        let first = crate::invalid::invalidate_first(u, gen, &why);
+        let first = crate::invalid::invalidate_first(u, gen, &why, detached_aliases.iter().map(|x| x.0));
         let us = started.elapsed().as_micros() as u64;
         crate::invalid::layout_fill_took(us);
         event.push_str(&format!("; first code: {} ranges, {} bytes; retired in {} us", first.bodies.len(), first.bytes, us));
@@ -244,8 +233,10 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     // (the slots the patch made that run another instance's code: its precompile's, built
     // from the new text, or an exemplar's that a rollback may replace)
     let attached_aliases: Vec<u32> = (rebuild.n0..u.fns.len()).filter(|&s| u.fns[s].alias_of().is_some()).map(|s| s as u32).collect();
-    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, copies_before: std::mem::take(copies_before), detached_aliases, attached_aliases });
+    let coros: Vec<u32> = u.tcx.coro_slot_ty.keys().into_iter().filter(|s| !coros0.slots.contains(s)).collect();
+    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, copies_before: std::mem::take(copies_before), detached_aliases, attached_aliases, coros });
     out.rung = Rung::Patch;
+    report_unsound(up, gen);
     if let Some(fv_cx) = fv_cx { fv_session_keep(transaction, fv_cx); }
     trace_count("inlining_callers", inlining_callers.len());
     if let Some(n) = kept {
@@ -253,9 +244,22 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     }
     out.work = [slots.len() + fresh.len(), *pre_n, (jit::CACHE_AHEAD.load(std::sync::atomic::Ordering::Relaxed) - cache_ahead0) as usize, field_named, field_deps];
     trace_stage("install");
-    trace_count("background_slots", pending_ahead.len());
-    if !pending_ahead.is_empty() {
-        jit::spec_seed(up, pending_ahead);
-    }
     out.ms[3] = t3.elapsed().as_secs_f64() * 1e3;
+}
+
+/// The borrow errors the build of patch group `gen` found: its code runs until they settle it
+/// (`settle_verdicts`). A refused edit's never get here.
+unsafe fn report_unsound(up: *mut Unit, gen: u32) {
+    let u = &*up;
+    if crate::run::QUIET.load(Ordering::Relaxed) { return; }
+    let mut said: Vec<String> = Vec::new();
+    for id in unverified_patch(up, gen) {
+        let jit::Verdict::Failed(events) = u.verdict_state(id) else { continue };
+        for ev in &events {
+            let error = ev.error.render();
+            if said.contains(&error) { continue; }
+            crate::gandalf_out::print_failed(ev);
+            said.push(error);
+        }
+    }
 }

@@ -81,6 +81,7 @@ pub const CR4_PGE: u64 = 1 << 7;
 pub const CR4_OSFXSR: u64 = 1 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
 pub const CR4_VMXE: u64 = 1 << 13;
+pub const CR4_OSXSAVE: u64 = 1 << 18;
 pub const RFLAGS_IF: u64 = 1 << 9;
 
 /// The kernel's interrupt-safe lock.
@@ -378,10 +379,15 @@ impl Arch for X64 {
 
 /// The control state every core must run with: write protection honoured in ring 0, no-execute
 /// enabled, the PAT the page-table encoder assumes, and the FPU and SSE switched on for the code
-/// the kernel hosts (the kernel itself stays integer-only; `switch_context` carries each
-/// thread's FPU/SSE state). Loaders set most of it too; setting it again is harmless, and an AP
-/// comes out of its trampoline without the PAT.
+/// the kernel hosts, with AVX where the CPU has it (the kernel itself stays integer-only;
+/// `switch_context` carries each thread's FPU state). Loaders set most of it too; setting it
+/// again is harmless, and an AP comes out of its trampoline without the PAT.
 pub fn init_cpu_state() {
+    init_core_state(true)
+}
+
+/// `init_cpu_state` for any core; the boot core goes first (`context::fpu_init`).
+fn init_core_state(boot_core: bool) {
     unsafe {
         let efer = rdmsr(MSR_EFER);
         if efer & EFER_NXE == 0 {
@@ -405,7 +411,7 @@ pub fn init_cpu_state() {
             write_cr4(want);
         }
     }
-    context::fpu_init();
+    context::fpu_init(boot_core);
 }
 
 /// Reads firmware tables only where the direct map covers the entire span.

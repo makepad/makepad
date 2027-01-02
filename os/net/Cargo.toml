@@ -14,5 +14,10 @@ path = "src/lib.rs"
 # where nothing but Relax's std is there. (No dev-dependencies either.)
 [dependencies]
 
+[features]
+# Without `std` only the modules a kernel can use are built: `crypto`, `dhcp` and the `wifi_*` ones.
+default = ["std"]
+std = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }

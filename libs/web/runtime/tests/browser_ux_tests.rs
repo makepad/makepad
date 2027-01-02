@@ -46,7 +46,7 @@ fn tab() -> Tab {
     let mut mock = MockTransport::default();
     for (path, mime, body) in [("new", "text/html", NEW), ("held.css", "text/css", "body{background:#000080}")] {
         let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
-        response.headers = [("content-type", mime)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = [("content-type", mime)].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         mock.insert("GET", &Url::parse(&format!("{BASE}{path}")).unwrap(), response);
     }
     let (open, gate) = mpsc::channel();
@@ -150,8 +150,8 @@ fn stylesheet_fetch_holds_first_paint_until_css_arrives() {
     assert!(frames(&waiting).is_empty(), "no unstyled frame while the style sheet is on its way");
     assert!(resources(&waiting).is_empty(), "the page before keeps its resources: {:?}", resources(&waiting));
     assert!(tab.page.is_loading(), "the load goes on");
-    // Layout and script go on as ever; only the frame's way out is held.
-    assert!(tab.page.display_list().is_some_and(|list| shows(list, "New")), "the new page is laid out");
+    // Nothing is drawn that no one would see. Script goes on as ever, and can measure the page.
+    assert!(tab.page.display_list().is_none_or(|list| !shows(list, "New")), "the new page waits to be drawn");
     assert_eq!(tab.eval(measure), "true", "script can measure it");
     let wake = tab.page.next_wakeup().expect("the host is woken when the wait is over");
     assert!(wake <= FIRST_PAINT_WAIT, "woken at the deadline, not after: {wake:?}");
@@ -279,11 +279,11 @@ fn blocking_head_script_before_stylesheet_keeps_first_paint_held_until_css_arriv
     let mut mock = MockTransport::default();
     for (path, mime, body) in [
         ("page", "text/html", HEAD_SCRIPT_PAGE),
-        ("head.js", "application/javascript", "window.__headRan = true;"),
+        ("head.js", "application/javascript", "document.title = 'HeadRan';"),
         ("held.css", "text/css", "body{background:#000080}"),
     ] {
         let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
-        response.headers = [("content-type", mime)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = [("content-type", mime)].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         mock.insert("GET", &Url::parse(&format!("{BASE}{path}")).unwrap(), response);
     }
     let (open_script, script_gate) = mpsc::channel();
@@ -316,9 +316,9 @@ fn blocking_head_script_before_stylesheet_keeps_first_paint_held_until_css_arriv
     // Release `/head.js`: parser now parses `<link rel=stylesheet href=/held.css>` and `<body>`.
     open_script.send(()).unwrap();
     let mut after_script = Vec::new();
-    while !page.display_list().is_some_and(|list| shows(list, "Styled")) {
+    while page.title() != "HeadRan" {
         after_script.extend(page.poll(&mut FixedTextMeasurer));
-        if page.display_list().is_some_and(|list| shows(list, "Styled")) { break; }
+        if page.title() == "HeadRan" { break; }
         wake.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("head.js finished");
     }
     assert!(frames(&after_script).is_empty(), "must stay held while <head> stylesheet is still pending");

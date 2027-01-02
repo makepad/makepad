@@ -1,7 +1,9 @@
+#![cfg_attr(relax, relax(hot))]
 mod error;
 pub mod context;
 pub mod core;
 pub mod graph;
+mod kv_rows;
 pub mod gpu_exec;
 pub mod host_bench;
 pub mod mmap;
@@ -10,10 +12,15 @@ pub mod metal_selector;
 pub mod op;
 pub mod tensor;
 pub mod turns;
+#[cfg(test)]
+#[path = "../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
 pub mod cuda_exec;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan_exec;
 pub mod exec;
+pub mod gemma4;
+pub mod gemma4_runtime;
 pub mod gguf;
 pub mod draft_vocab;
 pub mod deepseek_v41;
@@ -23,6 +30,7 @@ pub mod minimax_m3_runtime;
 pub mod model;
 pub mod nemochonk;
 pub mod nemochonk_runtime;
+pub mod omni_audio_embed;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metal_nemochonk;
 pub mod pipeline;
@@ -50,6 +58,12 @@ pub use cuda_exec::{
 pub use deepseek_v41::{DeepSeekV41Tensors, MiniDeepSeekV41};
 pub use deepseek_v41_runtime::DeepSeekV41Runtime;
 pub use model::{Csa2Mode, DeepSeekV41Config};
+pub use gemma4::{
+    Gemma4AudioProjector, Gemma4Chat, Gemma4Image, Gemma4Message, Gemma4Part, Gemma4Reply, Gemma4Span,
+    Gemma4Tensors, Gemma4Tokenizer, Gemma4Tool, Gemma4ToolCall, Gemma4Value,
+};
+pub use gemma4_runtime::Gemma4CpuReference;
+pub use model::Gemma4Config;
 pub use model::{NemoChonkBlockKind, NemoChonkConfig, RouterBiasSpace};
 pub use nemochonk_runtime::{NemoChonkBackendKind, NemoChonkRuntime, NemoChonkState};
 pub use nemochonk::{MiniNemoChonk, NemoChonkCpuOracle, NemoChonkTensors};
@@ -170,7 +184,7 @@ pub use runtime::{
     CompiledDeltaNetRecurrentDecodeMetal, CompiledHybridDecodeMetal, CompiledLogitsProbeMetal,
     CompiledMoeFfnMetal, DeltaNetRecurrentBlockSpec, DeltaNetRecurrentDecodeGraph,
     DeltaNetRecurrentDecodeSpec, DeltaNetRecurrentStateSpec, DenseGatedFfnSpec, DenseLayerFfnSpec,
-    ExpertGatingFunc, GraphBatch, HybridAttentionCacheIds, HybridAttentionCacheView,
+    DenseMoeFfnSpec, ExpertGatingFunc, GraphBatch, HybridAttentionCacheIds, HybridAttentionCacheView,
     HybridCacheLayout, HybridCacheShape, HybridCacheSpec, HybridCacheTemplate, HybridCacheTypes,
     HybridDecodeBatchLayout, HybridDecodeGraph, HybridDecodeOutputConfig, HybridDecodeRun,
     HybridDecodeSpec, HybridDensePerLayerInputSpec, HybridLayerFfnSpec, HybridLayerMhcSpec,
@@ -203,7 +217,8 @@ pub use session::{
 pub use vision::{
     calc_size_preserved_ratio, mrope_next_pos_3d, mrope_positions_3d, preprocess_rgb8,
     preprocess_video_rgb8, read_ppm, vision_rope_positions, vision_rope_positions_for_video,
-    PreparedImage, PreparedVideo, VisionConfig, VisionExecutionConfig, VisionTower,
+    Gemma4VisionConfig, Gemma4VisionTower, PreparedImage, PreparedVideo, VisionConfig, VisionExecutionConfig,
+    VisionTower,
 };
 pub use vocab::{LlamaTextDecoder, LlamaTokenizerKind, LlamaVocab};
 pub use weights::{

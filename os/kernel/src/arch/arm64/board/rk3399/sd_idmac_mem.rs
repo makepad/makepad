@@ -1,4 +1,4 @@
-//! One boot-lifetime SD read window. Only its descriptor page has a non-cacheable alias.
+//! One boot-lifetime SD transfer window. Only its descriptor page has a non-cacheable alias.
 //! The store lock serializes SD commands. The lease gives one host exclusive CPU access
 //! to the buffer and descriptors; retiring a lease reserves the frames for the rest of boot.
 
@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use makepad_os_rk3399_soc::dwmmc::{
     IdmacDesc, IdmacMemory, BMOD, BMOD_SWR, CTRL, CTRL_ALL_RESETS, CTRL_DMA_ENABLE,
-    CTRL_INT_ENABLE, CTRL_USE_IDMAC, DMA_MIN_BYTES, IDINTEN, IDSTS, IDSTS_CLEAR, RINTSTS,
+    CTRL_INT_ENABLE, CTRL_USE_IDMAC, DMA_MIN_BYTES, IDINTEN, IDSTS, IDSTS_CLEAR, INTMASK, RINTSTS,
     SDMMC_BASE,
 };
 use makepad_os_rk3399_soc::mmio::{poll_until, MmioSpace};
@@ -114,6 +114,15 @@ impl IdmacMemory for Lease {
     }
     fn begin_device_write(&mut self, len: usize) {
         mmu::dcache_clean_invalidate_range(self.buf_va, len.min(DMA_MIN_BYTES));
+        super::rk3399_sd::dma_begins();
+    }
+    fn begin_device_read(&mut self, data: &[u8]) {
+        assert!(data.len() <= DMA_MIN_BYTES);
+        // SAFETY: the engine is reset, and the private DMA allocation holds the data's length
+        // and cannot alias it.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.buf_va as *mut u8, data.len()); }
+        mmu::dcache_clean_invalidate_range(self.buf_va, data.len());
+        super::rk3399_sd::dma_begins();
     }
     fn finish_device_write(&mut self, out: &mut [u8]) {
         let n = out.len().min(DMA_MIN_BYTES);
@@ -133,6 +142,7 @@ impl IdmacMemory for Lease {
 pub(super) fn quiesce_for_handoff() -> bool {
     if STATE.load(Ordering::Acquire) == ABSENT { return true; }
     let io = soc_mmio();
+    io.write32(SDMMC_BASE + INTMASK, 0);
     io.write32(SDMMC_BASE + IDINTEN, 0);
     io.write32(SDMMC_BASE + BMOD, 0);
     io.write32(

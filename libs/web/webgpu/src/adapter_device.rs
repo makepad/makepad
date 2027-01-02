@@ -192,15 +192,15 @@ fn gpu_request_adapter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) 
     let limits = ResolvedLimits::from_gpu_limits(raw_limits);
 
     let adapter_val = with_state(cx, |vm, s| {
-        let lim_id = s.fresh_id();
+        let lim_id = s.limits_objects.reserve();
         s.limits_objects.insert(lim_id, limits);
         let limits_obj = s.alloc_host(vm, HostClass::GpuSupportedLimits, lim_id, Vec::new());
 
-        let info_id = s.fresh_id();
+        let info_id = s.adapter_infos.reserve();
         s.adapter_infos.insert(info_id, info);
         let info_obj = s.alloc_host(vm, HostClass::GpuAdapterInfo, info_id, Vec::new());
 
-        let adapter_id = s.fresh_id();
+        let adapter_id = s.adapters.reserve();
         let adapter_obj = s.alloc_host(
             vm,
             HostClass::GpuAdapter,
@@ -305,17 +305,17 @@ fn request_device(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> Js
     lost_cap.root(cx);
 
     let device_val = with_state(cx, |vm, s| {
-        let lim_id = s.fresh_id();
+        let lim_id = s.limits_objects.reserve();
         s.limits_objects.insert(lim_id, device_limits);
         let limits_obj = s.alloc_host(vm, HostClass::GpuSupportedLimits, lim_id, Vec::new());
         // `device.adapterInfo` is its own [SameObject] copy, distinct from `adapter.info`.
         let adapter_info_id = s.receiver_id(vm, JsValue::from_obj(adapter_info_obj), HostClass::GpuAdapterInfo)?;
         let info = s.adapter_infos.get(&adapter_info_id).copied().unwrap_or_default();
-        let info_id = s.fresh_id();
+        let info_id = s.adapter_infos.reserve();
         s.adapter_infos.insert(info_id, info);
         let adapter_info_obj = s.alloc_host(vm, HostClass::GpuAdapterInfo, info_id, Vec::new());
 
-        let dev_id = s.fresh_id();
+        let dev_id = s.devices.reserve();
         let queue_obj = s.alloc_host(vm, HostClass::GpuQueue, dev_id, Vec::new());
         let dev_obj = s.alloc_host(
             vm,
@@ -379,7 +379,7 @@ fn make_lost_info_obj(vm: &mut Vm, state: &WebGpuHostState, reason: &str, messag
 pub(crate) fn settle_device_lost(cx: &mut JsContext<'_>, dev_id: u64, reason: &str, message: &str) -> JsResult<()> {
     let (lost_cap, lost_info, pending_work, pending_maps) = with_state(cx, |vm, s| {
         let mut pending_maps = Vec::new();
-        for (&buf_id, buf) in &mut s.buffers {
+        for (buf_id, buf) in s.buffers.iter_mut() {
             if buf.device_id == dev_id {
                 for rec in buf.mapped_buffers.drain(..) {
                     vm.detach_array_buffer_with_key(rec.array_buffer, buf_id);
@@ -555,7 +555,7 @@ pub(crate) fn poll_single_device(cx: &mut JsContext<'_>, dev_id: u64) -> JsResul
 
 /// Polls every live WebGPU device in the realm (call from `PageSession::tick` / test harness).
 pub fn poll_devices(cx: &mut JsContext<'_>) -> Result<(), JsException> {
-    let ids: Vec<u64> = with_state(cx, |_, s| Ok(s.devices.keys().copied().collect()))?;
+    let ids: Vec<u64> = with_state(cx, |_, s| Ok(s.devices.keys().collect()))?;
     for id in ids { poll_single_device(cx, id)?; }
     crate::buffer::flush_pending_maps(cx, JsValue::UNDEFINED, &[])?;
     Ok(())
@@ -565,7 +565,7 @@ pub fn poll_devices(cx: &mut JsContext<'_>) -> Result<(), JsException> {
 pub fn destroy_origin_devices(cx: &mut JsContext<'_>, reason: &str) -> Result<(), JsException> {
     let ids: Vec<u64> = with_state(cx, |_, s| {
         for dev in s.devices.values_mut() { dev.backend.lose_context(reason); }
-        Ok(s.devices.keys().copied().collect())
+        Ok(s.devices.keys().collect())
     })?;
     for id in ids { settle_device_lost(cx, id, "unknown", reason)?; }
     Ok(())

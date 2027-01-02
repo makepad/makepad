@@ -18,7 +18,7 @@ fn func_of(op: VX, cls: Cls) -> Func {
     let mut f = Func::new(format!("{op:?}"), 0);
     let [a, b, d] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [x, y, z] = std::array::from_fn(|_| f.vreg(cls));
-    f.params = vec![a, b, d];
+    f.set_params([a, b, d]);
     f.block();
     let mut insts = if let VX::Splat(_) = op {
         let s = f.vreg(Cls::I);
@@ -27,9 +27,8 @@ fn func_of(op: VX, cls: Cls) -> Func {
         vec![Inst::VLoad(x, a, 0), Inst::VLoad(y, b, 0), Inst::VX(op, z, x, if op.arity() == 1 { x } else { y })]
     };
     insts.push(Inst::VStore(d, 0, z));
-    f.blocks[0].pos = vec![1; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -156,7 +155,7 @@ fn halves_verify() {
         assert!(relax_backend::pair256::op256(op) || relax_backend::pair256::op256_ints(op) || matches!(op, VX::Splat(_)), "{op:?}");
         let mut halves = func(op);
         assert!(relax_backend::legal::split_v256(&mut halves), "{op:?}");
-        assert!(!halves.vregs.contains(&Cls::V256), "{op:?}");
+        assert!(!halves.vregs.iter().any(|i| i.cls() == Cls::V256), "{op:?}");
         halves.verify().unwrap();
     }
 }
@@ -169,7 +168,7 @@ fn through_slots() -> (Func, u32, u32) {
     let [a, d, p, pt, k, q, z] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [x, y] = std::array::from_fn(|_| f.vreg(Cls::V256));
     let l = f.vreg(Cls::V128);
-    f.params = vec![a, d];
+    f.set_params([a, d]);
     let (s, t) = (f.slot(32, 16), f.slot(8, 8));
     f.block();
     let u64 = Mem::Int(8, false);
@@ -190,9 +189,8 @@ fn through_slots() -> (Func, u32, u32) {
         Inst::Load(u64, z, pt, 0),
         Inst::Store(u64, d, 56, z),
     ];
-    f.blocks[0].pos = vec![1; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     (f, s, t)
 }
@@ -245,8 +243,8 @@ mod x64 {
 
     /// x64 code for `f` with `o`: its bytes and its instructions.
     fn x64(o: &relax_session::Options, f: &Func) -> (Vec<u8>, Vec<Insn>) {
-        let c = relax_backend::x64::compile(o, f, &relax_backend::x64::Env::standalone(true)).unwrap_or_else(|e| panic!("{}: {e}", f.name));
-        assert!(c.relocs.is_empty(), "{}", f.name);
+        let c = relax_backend::x64::compile(o, f, &relax_backend::x64::Env::standalone(true)).unwrap_or_else(|e| panic!("{}: {e}", f.name()));
+        assert!(c.relocs.is_empty(), "{}", f.name());
         let insns = dis_x64::decode(&c.code[..c.text_len as usize], 0);
         (c.code, insns)
     }
@@ -372,19 +370,18 @@ mod x64 {
     fn f64_splat_into_v512_uses_vbroadcastsd_zmm_and_fills_all_eight_lanes() {
         let mut f = Func::new("splat_f64_v512".into(), 0);
         let [src, dst] = [f.vreg(Cls::I), f.vreg(Cls::I)];
-        f.params = vec![src, dst];
+        f.set_params([src, dst]);
         let x = f.vreg(Cls::F64);
         let bits = f.vreg(Cls::I);
         let v = f.vreg(Cls::V512);
         f.block();
-        f.blocks[0].insts = vec![
+        f.blocks.at_mut(0).set_insts(vec![
             Inst::Load(Mem::F64, x, src, 0),
             Inst::Conv(Conv::FToBits(true), bits, x),
             Inst::VX(VX::Splat(VW::D), v, bits, bits),
             Inst::VStore(dst, 0, v),
-        ];
-        f.blocks[0].pos = vec![1; f.blocks[0].insts.len()];
-        f.blocks[0].term = Term::Ret(Vec::new());
+        ], 1);
+        f.blocks[0].term = Term::Ret0;
         f.verify().unwrap();
         let (bytes, insns) = x64(&avx512(), &f);
         assert!(insns.iter().any(|i| i.mnem == "vbroadcastsd" && i.ops.starts_with("zmm")), "{}", text(&insns));
@@ -412,19 +409,18 @@ mod x64 {
         // must broadcast into all 4 f64 lanes via vbroadcastsd ymm, xmm (never 128-bit vmovddup).
         let mut f = Func::new("splat_f64_v256".into(), 0);
         let [src, dst] = [f.vreg(Cls::I), f.vreg(Cls::I)];
-        f.params = vec![src, dst];
+        f.set_params([src, dst]);
         let x = f.vreg(Cls::F64);
         let bits = f.vreg(Cls::I);
         let v = f.vreg(Cls::V256);
         f.block();
-        f.blocks[0].insts = vec![
+        f.blocks.at_mut(0).set_insts(vec![
             Inst::Load(Mem::F64, x, src, 0),
             Inst::Conv(Conv::FToBits(true), bits, x),
             Inst::VX(VX::Splat(VW::D), v, bits, bits),
             Inst::VStore(dst, 0, v),
-        ];
-        f.blocks[0].pos = vec![1; f.blocks[0].insts.len()];
-        f.blocks[0].term = Term::Ret(Vec::new());
+        ], 1);
+        f.blocks[0].term = Term::Ret0;
         f.verify().unwrap();
 
         for avx512 in [false, true] {
@@ -495,10 +491,10 @@ fn arm64_code_computes_what_the_halves_evaluate() {
 fn halves_evaluate(f: &Func, a: &[u8], b: &[u8]) -> Vec<u8> {
     use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
     let mut halves = f.clone();
-    assert!(relax_backend::legal::split_v512(&mut halves) && relax_backend::legal::split_v256(&mut halves), "{}", f.name);
+    assert!(relax_backend::legal::split_v512(&mut halves) && relax_backend::legal::split_v256(&mut halves), "{}", f.name());
     let args = (0..3).map(|buf| Arg::Buf { buf, off: 0 }).collect();
     let EvalOutcome::Return(_, mem) = eval(&halves, &EvalInput { args, bufs: vec![a.to_vec(), b.to_vec(), vec![0; a.len()]], ro: Vec::new() }) else {
-        panic!("{}: the evaluator did not return", f.name);
+        panic!("{}: the evaluator did not return", f.name());
     };
     mem.bufs[2].clone()
 }
@@ -510,10 +506,10 @@ fn v512_halves_verify() {
     for op in ops512() {
         let mut halves = func_of(op, Cls::V512);
         assert!(relax_backend::legal::split_v512(&mut halves), "{op:?}");
-        assert!(!halves.vregs.contains(&Cls::V512) && halves.vregs.contains(&Cls::V256), "{op:?}");
+        assert!(!halves.vregs.iter().any(|i| i.cls() == Cls::V512) && halves.vregs.iter().any(|i| i.cls() == Cls::V256), "{op:?}");
         halves.verify().unwrap();
         assert!(relax_backend::legal::split_v256(&mut halves), "{op:?}");
-        assert!(!halves.vregs.contains(&Cls::V256), "{op:?}");
+        assert!(!halves.vregs.iter().any(|i| i.cls() == Cls::V256), "{op:?}");
         halves.verify().unwrap();
     }
 }

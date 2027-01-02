@@ -741,6 +741,10 @@ pub struct ScriptEnv<'a> {
     pub env: &'a [(String, String)],
     pub target: &'a str,
     pub out_dir: &'a std::path::Path,
+    /// Checkouts mounted at one path share `out_dir`. An answer whose files follow from sources
+    /// writes them in this one instead, named by the hash it gives: the script's OUT_DIR from then
+    /// on (`out_dir` itself where no other checkout meets it).
+    pub source_out_dir: &'a dyn Fn(u64) -> std::path::PathBuf,
 }
 
 static SCRIPT_ANSWERS: Mutex<Vec<&'static ScriptAnswer>> = Mutex::new(Vec::new());
@@ -748,6 +752,7 @@ static SCRIPT_ANSWERS: Mutex<Vec<&'static ScriptAnswer>> = Mutex::new(Vec::new()
 /// A host's answer (Host.script_answers), registered before any graph is made; one per package.
 pub fn register_script_answer(a: &'static ScriptAnswer) {
     let mut v = SCRIPT_ANSWERS.lock().unwrap();
+    if v.iter().any(|x| std::ptr::eq(*x, a)) { return; }
     assert!(!v.iter().any(|x| x.package == a.package), "two answers to {}'s build script", a.package);
     v.push(a);
 }
@@ -1328,7 +1333,7 @@ pub(crate) fn runs_script(g: &Graph, bs: &BuildScript) -> bool {
 }
 
 /// A native build's script outputs into the graph (cfgs, link libraries, env, OUT_DIR): what
-/// cargo wrote for `--allow-c`, or what `cached_scripts` read back from its receipt.
+/// cargo wrote for `--allow-c`, or what `cached_outputs` read back from its receipt.
 fn apply_native_scripts(g: &mut Graph, scripts: Vec<crate::native::ScriptOut>) {
     for n in scripts {
         let also = g.build_scripts.iter().find(|b| b.krate == n.krate).map(|b| b.also.clone()).unwrap_or_default();
@@ -1407,8 +1412,15 @@ fn native_answer(sess: &Arc<crate::Session>, g: &Graph, root: &BuildRoot, bs: &B
     let (dir, pname, ver) = &g.pkg[bs.krate];
     let out_dir = format!("{}/out", root.take(&format!("{}-answered", script_name(g, bs))));
     let env = answer_env(sess, bs, dir, pname, ver, links);
+    let chosen = std::cell::RefCell::new(None);
+    let source_out_dir = |hash: u64| {
+        if !crate::vfs::in_folder(dir) { return std::path::PathBuf::from(&out_dir); }
+        let keyed = format!("{}/out", root.take(&format!("{}-answered-{hash:016x}", script_name(g, bs))));
+        *chosen.borrow_mut() = Some(keyed.clone());
+        keyed.into()
+    };
     let r = std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {}", out_dir, e))
-        .and_then(|_| (a.answer)(&ScriptEnv { env: &env, target: target_triple(sess), out_dir: std::path::Path::new(&out_dir) }));
+        .and_then(|_| (a.answer)(&ScriptEnv { env: &env, target: target_triple(sess), out_dir: std::path::Path::new(&out_dir), source_out_dir: &source_out_dir }));
     let result = r.map(|mut lines| {
         let folder = std::path::Path::new(&bs.src_path).parent().unwrap();
         for (path, _) in a.sources {
@@ -1416,7 +1428,7 @@ fn native_answer(sess: &Arc<crate::Session>, g: &Graph, root: &BuildRoot, bs: &B
         }
         lines.join("\n")
     });
-    (result, out_dir)
+    (result, chosen.into_inner().unwrap_or(out_dir))
 }
 
 fn prepare_scripts(sess: &Arc<crate::Session>, g: &Graph, root: &BuildRoot, native_krates: &[usize],
@@ -2012,10 +2024,10 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
             sources.push(path);
         }
     }
-    let record = match &folders {
-        Some((read, excluded)) => {
+    let record = |excluded: &dyn Fn(&[String]) -> Vec<String>| match &folders {
+        Some((read, out)) => {
             let list = |l: &[String]| l.iter().map(|p| q(p)).collect::<Vec<_>>().join(",");
-            format!(",\"relax_script\":{{\"read\":[{}],\"excluded\":[{}],\"cwd\":{}}}", list(read), list(excluded), q(&pkg_dir))
+            format!(",\"relax_script\":{{\"read\":[{}],\"excluded\":[{}],\"cwd\":{}}}", list(read), list(&excluded(out)), q(&pkg_dir))
         }
         None => String::new(),
     };
@@ -2024,14 +2036,21 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
     let under_root = !workspace_root.is_empty()
         && seen.iter().any(|&i| raw[i].path_source && std::path::Path::new(&raw[i].src_path).starts_with(workspace_root));
     let ws_record = if under_root { format!(",\"workspace_root\":{}", q(workspace_root)) } else { String::new() };
-    let encode = |units: &[String]| format!("{{\"version\":1,\"units\":[{}],\"roots\":[{}]{}{}}}", units.join(","), root, record, ws_record);
-    let mut json = encode(&units);
+    let encode = |units: &[String], record: &str| format!("{{\"version\":1,\"units\":[{}],\"roots\":[{}]{}{}}}", units.join(","), root, record, ws_record);
+    let raw_record = record(&<[String]>::to_vec);
+    let mut json = encode(&units, &raw_record);
+    // the run dir is the output's place, no input of it: the script's folders count by their anchors
+    let keyed_record = record(&|out| {
+        let mut out: Vec<String> = out.iter().map(|p| crate::dirs::anchored(p).into_owned()).collect();
+        out.sort_unstable();
+        out
+    });
     // Hash the logical graph and the source the child actually compiles before
     // substituting the hash-derived path. Edges/aliases affect the rerun key too.
-    h = fnv(json.as_bytes(), h);
+    h = fnv(encode(&units, &keyed_record).as_bytes(), h);
     if rewrite.is_some() {
         units[root] = script_unit(&format!("{}/build-scripts/{:016x}/build.rs", target_dir, h));
-        json = encode(&units);
+        json = encode(&units, &raw_record);
     }
     (json, h, ScriptFiles { folders, sources: sources.into() })
 }
@@ -2467,8 +2486,8 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 return Err("its kept output reaches past its folders".to_string());
             }
             let marked = |mark: &str| std::path::Path::new(&format!("{}/{}", build_dir, mark)).is_file();
-            let keyed = keyed_output(&old, marked(CHECKOUT_MARK), marked(PROGRAM_MARK));
-            let now = rerun_key(&keyed, dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default();
+            let keyed = keyed_output(&old, marked(CHECKOUT_MARK), marked(PROGRAM_MARK), marked(RUN_DIR_MARK));
+            let now = rerun_key(&keyed, dir, target_dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default();
             if now == key { Ok(old) } else { Err(rerun_reason(&key, &now, &std::fs::read_to_string(format!("{}/relax-rerun-env", build_dir)).unwrap_or_default(), &env_key)) }
         }
         _ => Err("no previous output".to_string()),
@@ -2478,7 +2497,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // whether one stands there
     let place = || {
         let (at, standing) = script_build_dir(&base_dir, &std::fs::read_to_string(&declared_path).unwrap_or_default(),
-            &|declared| rerun_key(declared, dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default(), &previous);
+            &|declared| rerun_key(declared, dir, target_dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default(), &previous);
         let at = root.take(script_dir_leaf(&at));
         // (a prune may have taken it before the root named it)
         let standing = standing.and_then(|old| if std::path::Path::new(&format!("{}/output", at)).is_file() { Ok(old) } else { Err("no previous output".to_string()) });
@@ -2576,10 +2595,12 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 return Some((Ok(stdout), out_dir, origin));
             }
             // an output that names its checkout stands for that checkout alone (`names_checkout`),
-            // one that names the program that ran it for that program alone (`names_program`)
+            // one that names the program that ran it for that program alone (`names_program`), one
+            // that names the run dir for that run dir alone (`names_run_dir`)
             let own = is_shared && names_checkout(&stdout, &out_dir);
             let program = names_program(&stdout, &out_dir, &exe);
-            for (named, mark, what) in [(own, CHECKOUT_MARK, crate::vfs::folder_disks().join("\n")), (program, PROGRAM_MARK, exe.to_string_lossy().into_owned())] {
+            let run_dir = names_run_dir(&stdout, &out_dir, target_dir);
+            for (named, mark, what) in [(own, CHECKOUT_MARK, crate::vfs::folder_disks().join("\n")), (program, PROGRAM_MARK, exe.to_string_lossy().into_owned()), (run_dir, RUN_DIR_MARK, target_dir.to_string())] {
                 let mark = format!("{}/{}", build_dir, mark);
                 if named {
                     let _ = std::fs::write(&mark, what);
@@ -2589,8 +2610,8 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
             // Refresh the content memo after execution in case the script wrote into a watched path.
             content_memo.borrow_mut().clear();
-            let keyed = keyed_output(&stdout, own, program);
-            if let Some(key) = rerun_key(&keyed, dir, &env_key, Some(&content_memo), given.as_deref()) {
+            let keyed = keyed_output(&stdout, own, program, run_dir);
+            if let Some(key) = rerun_key(&keyed, dir, target_dir, &env_key, Some(&content_memo), given.as_deref()) {
                 let _ = std::fs::write(&output_path, &stdout);
                 let _ = std::fs::write(&key_path, key);
                 let _ = std::fs::write(&env_path, &env_key);
@@ -2762,7 +2783,7 @@ fn keep_noted(path: &str, line: &str) {
 /// when it was not given.
 /// A confined script's walks follow no links (its paths lie inside its folders,
 /// `confined_output_refusals`; a link there could lead anywhere).
-fn rerun_key(output: &str, pkg_dir: &str, env_key: &str, shared: Option<&SharedContent>, given: Option<&[(String, String)]>) -> Option<String> {
+fn rerun_key(output: &str, pkg_dir: &str, target_dir: &str, env_key: &str, shared: Option<&SharedContent>, given: Option<&[(String, String)]>) -> Option<String> {
     let follow = given.is_none();
     let input = |path: &str, package: bool| {
         let identity = if package { crate::vfs::package_identity(path) } else { crate::vfs::identity(path) };
@@ -2782,6 +2803,11 @@ fn rerun_key(output: &str, pkg_dir: &str, env_key: &str, shared: Option<&SharedC
         if line == PROGRAM_LINE {
             // (an output kept per program: the path of the one that runs the script)
             key.push_str(&format!("x {}\n", self_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
+            continue;
+        }
+        if line == RUN_DIR_LINE {
+            // (an output kept per run dir: this run's)
+            key.push_str(&format!("d {target_dir}\n"));
             continue;
         }
         let Some(rule) = rerun_directive(line) else { continue };
@@ -2936,10 +2962,15 @@ const CHECKOUT_MARK: &str = "relax-checkout";
 const PROGRAM_LINE: &str = "relax:per-program";
 const PROGRAM_MARK: &str = "relax-program";
 
+/// The same for an output kept per run dir (`names_run_dir`): its key holds the run dir.
+/// `RUN_DIR_MARK`, beside such an output, says so.
+const RUN_DIR_LINE: &str = "relax:per-run-dir";
+const RUN_DIR_MARK: &str = "relax-run-dir";
+
 /// A script's output as its key reads it: the lines of the marks it carries first.
-fn keyed_output(output: &str, per_checkout: bool, per_program: bool) -> String {
+fn keyed_output(output: &str, per_checkout: bool, per_program: bool, per_run_dir: bool) -> String {
     let mut keyed = String::new();
-    for (on, line) in [(per_checkout, CHECKOUT_LINE), (per_program, PROGRAM_LINE)] {
+    for (on, line) in [(per_checkout, CHECKOUT_LINE), (per_program, PROGRAM_LINE), (per_run_dir, RUN_DIR_LINE)] {
         if on {
             keyed.push_str(line);
             keyed.push('\n');
@@ -2958,6 +2989,26 @@ fn names_program(stdout: &str, out_dir: &str, exe: &std::path::Path) -> bool {
     if let Ok(c) = std::fs::canonicalize(exe) {
         paths.push(c.to_string_lossy().into_owned());
     }
+    paths.dedup();
+    paths.iter().any(|p| stdout.contains(p.as_str())) || folder_mentions(std::path::Path::new(out_dir), &paths)
+}
+
+/// Whether a script's output names the run dir it was made in (`run_dir`, OUT_DIR's own among its
+/// paths), in any spelling: links resolved, `/` for `\`, or `\` escaped in a literal. Its stdout
+/// or a file in its OUT_DIR does. Its key anchors that folder (`script_units`),
+/// so such an output stands there alone, else a copy of the run dir took the first one's paths.
+fn names_run_dir(stdout: &str, out_dir: &str, run_dir: &str) -> bool {
+    let mut paths = vec![run_dir.to_string()];
+    if let Ok(c) = std::fs::canonicalize(run_dir) {
+        let c = c.to_string_lossy();
+        paths.extend([c.strip_prefix(r"\\?\").unwrap_or(&c).to_string(), c.to_string()]);
+    }
+    for p in paths.clone() {
+        paths.push(crate::vfs::normalize_path(&p));
+        if p.contains('\\') { paths.extend([p.replace('\\', "/"), p.replace('\\', "\\\\")]); }
+    }
+    paths.retain(|p| !p.is_empty());
+    paths.sort_unstable();
     paths.dedup();
     paths.iter().any(|p| stdout.contains(p.as_str())) || folder_mentions(std::path::Path::new(out_dir), &paths)
 }
@@ -3065,7 +3116,7 @@ fn shared_output(output: &str) -> String {
 /// The inputs a script's output declares (its `rerun-if` lines, sorted, once each).
 fn declared_inputs(output: &str) -> String {
     let mut lines: Vec<&str> = output.lines().filter(|l| {
-        if *l == CHECKOUT_LINE || *l == PROGRAM_LINE {
+        if *l == CHECKOUT_LINE || *l == PROGRAM_LINE || *l == RUN_DIR_LINE {
             return true;
         }
         let rest = l.strip_prefix("cargo::").or_else(|| l.strip_prefix("cargo:")).unwrap_or("");
@@ -3443,6 +3494,14 @@ fn write_atomic_text(path: impl AsRef<std::path::Path>, text: &str) -> std::io::
     }
 }
 
+/// Writes an answer's OUT_DIR file. One that already reads so keeps its stamp, which decides what
+/// is parsed again.
+pub fn write_answer_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()); }
+    path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| write_atomic_text(path, text))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// A lock per output path, held while that file is written.
 fn path_lock(path: &str) -> relax_session::sync::MutexGuard<'static, ()> {
     static LOCKS: Mutex<Vec<(String, &'static Mutex<()>)>> = Mutex::new(Vec::new());
@@ -3466,6 +3525,14 @@ fn path_lock(path: &str) -> relax_session::sync::MutexGuard<'static, ()> {
 /// crates from source only needs a stamp for its package, features and tool version. Keeping
 /// that value stable across body edits lets the JIT patch the running program.
 fn self_stamp_env(pkg: &str, features: &[String]) -> String {
+    let features = features.iter().map(|f| format!("CARGO_FEATURE_{}", f.to_uppercase().replace('-', "_"))).collect();
+    format!("cargo:rustc-env=RELAX_SRC_STAMP={:032x}", self_stamp(pkg, features, &[]))
+}
+
+/// The stamp a Relax crate compiled by Relax carries. `features`: the script's `CARGO_FEATURE_*`
+/// names; `extra`: the (label, bytes) of inputs outside the package that its users must tell apart
+/// (a native macro set's sources: its stamp is part of the codegen identity).
+pub fn self_stamp(pkg: &str, mut features: Vec<String>, extra: &[(String, Vec<u8>)]) -> u128 {
     let mut buf = Vec::new();
     let put = |b: &[u8], buf: &mut Vec<u8>| {
         buf.extend_from_slice(&(b.len() as u64).to_le_bytes());
@@ -3473,16 +3540,18 @@ fn self_stamp_env(pkg: &str, features: &[String]) -> String {
     };
     put(b"relax-src-stamp 2", &mut buf);
     put(pkg.as_bytes(), &mut buf);
-    let mut fs: Vec<String> = features.iter().map(|f| format!("CARGO_FEATURE_{}", f.to_uppercase().replace('-', "_"))).collect();
-    fs.sort_unstable();
-    for f in &fs {
+    features.sort_unstable();
+    for f in &features {
         put(f.as_bytes(), &mut buf);
     }
     put(b"makepad run", &mut buf);
     put(env!("CARGO_PKG_VERSION").as_bytes(), &mut buf);
+    for (label, bytes) in extra {
+        put(label.as_bytes(), &mut buf);
+        put(bytes, &mut buf);
+    }
     let d = relax_base::sha256::sha256(&buf);
-    let stamp = u128::from_le_bytes(d[..16].try_into().unwrap());
-    format!("cargo:rustc-env=RELAX_SRC_STAMP={stamp:032x}")
+    u128::from_le_bytes(d[..16].try_into().unwrap())
 }
 
 /// The shipped std's digest uses the same relative paths and bytes as the native build.
@@ -3579,12 +3648,10 @@ fn relax_compiler_answer(g: &Graph, bs: &BuildScript, root: &BuildRoot) -> Resul
         root.take(&format!("{name}-answered"))
     };
     let out_dir = format!("{build_dir}/out");
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
-    let path = format!("{out_dir}/codegen_parts.rs");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(parts.as_str()) {
-        write_atomic_text(&path, &parts).map_err(|e| format!("{path}: {e}"))?;
-    }
-    Ok((out_dir, vec![src_stamp, format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"), "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string()]))
+    write_answer_file(&std::path::Path::new(&out_dir).join("codegen_parts.rs"), &parts)?;
+    // (the version is of the compiler that lays the crate's types out, which is Relax)
+    Ok((out_dir, vec![src_stamp, format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"), "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string(),
+        "cargo:rustc-env=RELAX_RUSTC_VERSION=relax".to_string()]))
 }
 
 const SOLIDCORE_FIXES_BUILD_RS_SHA256: &str =
@@ -3712,10 +3779,7 @@ fn render_solidcore_fixes(manifest_dir: &std::path::Path) -> Result<(String, Vec
 }
 
 fn write_solidcore_fixes_file(out_dir: &std::path::Path, src: &str) -> Result<(), String> {
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let path = out_dir.join("upstream_fixes.rs");
-    if std::fs::read_to_string(&path).ok().as_deref() == Some(src) { return Ok(()); }
-    write_atomic_text(&path, src).map_err(|e| format!("{}: {e}", path.display()))
+    write_answer_file(&out_dir.join("upstream_fixes.rs"), src)
 }
 
 #[cfg(test)]
@@ -4133,7 +4197,9 @@ mod shared_script_tests {
         let (_, new_hash, files) = script();
         assert_ne!(hash, new_hash);
         let declared = "cargo:rerun-if-changed=data";
-        let key = |out| rerun_key(out, pkg.to_str().unwrap(), "env", None, None).unwrap();
+        let elsewhere = script_units(&g.build_scripts[0], &g.raw, None, "elsewhere", ws.to_str().unwrap());
+        assert_eq!(elsewhere.1, new_hash, "the run dir is no input of the script");
+        let key = |out| rerun_key(out, pkg.to_str().unwrap(), "/run", "env", None, None).unwrap();
         let before = (key(declared), key(""));
         let time = std::fs::metadata(&file).unwrap().modified().unwrap();
         std::fs::write(&file, "two").unwrap();
@@ -4271,7 +4337,7 @@ mod shared_script_tests {
         let (out, lines) = relax_compiler_answer(&g, bs, &root).unwrap();
         let digest = relax_base::std_digest::digest(vec![("table".into(), vec![0, 255]), ("core/lib.rs".into(), b"core".to_vec())]);
         assert_eq!(lines, [self_stamp_env("relax-compiler", &bs.features), format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"),
-            "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string()]);
+            "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string(), "cargo:rustc-env=RELAX_RUSTC_VERSION=relax".to_string()]);
         let helper = stable_pkg_stamp("helper", "1.0.0", vec![]);
         let support = stable_pkg_stamp("support", "1.0.0", vec![]);
         let batch = ScriptBatch::new(&g);
@@ -4401,7 +4467,7 @@ mod shared_script_tests {
 
         let key_in = |checkout: &Path| {
             crate::vfs::mount_folder(&root, checkout);
-            rerun_key(&output, &root, "env", Some(&SharedContent::default()), None).unwrap()
+            rerun_key(&output, &root, "/run", "env", Some(&SharedContent::default()), None).unwrap()
         };
         let ka = key_in(&a);
         assert!(!ka.contains(&disk_a) && ka.contains("f c") && ka.contains(&format!(" {root}/proto\n")), "a key names the mount, never a checkout: {ka}");
@@ -4409,7 +4475,7 @@ mod shared_script_tests {
         std::fs::write(b.join("proto/inner/m.proto"), "message B").unwrap();
         assert_ne!(ka, key_in(&b), "its own file differs");
         let shared = SharedContent::default();
-        let none = rerun_key("cargo:rustc-cfg=x\n", &root, "env", Some(&shared), None).unwrap();
+        let none = rerun_key("cargo:rustc-cfg=x\n", &root, "/run", "env", Some(&shared), None).unwrap();
         assert!(none.contains("p c") && none.contains(&format!(" {root}\n")), "a script that names nothing: its package's files: {none}");
 
         // the build dir of one content of the inputs, else any of this script's that stands
@@ -4466,16 +4532,16 @@ mod shared_script_tests {
         let start = |tool: u128, exe: &std::path::Path| {
             let key = env_key(tool, exe, exe);
             let stands = |at: &str| match (std::fs::read_to_string(format!("{at}/output")), std::fs::read_to_string(format!("{at}/relax-rerun"))) {
-                (Ok(old), Ok(k)) if rerun_key(&old, &pkg, &key, None, None).as_deref() == Some(k.as_str()) => Ok(old),
+                (Ok(old), Ok(k)) if rerun_key(&old, &pkg, "/run", &key, None, None).as_deref() == Some(k.as_str()) => Ok(old),
                 _ => Err("does not stand".to_string()),
             };
-            let key_of = |declared: &str| rerun_key(declared, &pkg, &key, None, None).unwrap();
+            let key_of = |declared: &str| rerun_key(declared, &pkg, "/run", &key, None, None).unwrap();
             let (at, standing) = script_build_dir(&base_dir, &declared_inputs(output), &key_of, &stands);
             if standing.is_err() {
                 runs.set(runs.get() + 1);
                 std::fs::create_dir_all(&at).unwrap();
                 std::fs::write(format!("{at}/output"), output).unwrap();
-                std::fs::write(format!("{at}/relax-rerun"), rerun_key(output, &pkg, &key, None, None).unwrap()).unwrap();
+                std::fs::write(format!("{at}/relax-rerun"), rerun_key(output, &pkg, "/run", &key, None, None).unwrap()).unwrap();
             }
             at
         };
@@ -4495,8 +4561,30 @@ mod shared_script_tests {
         assert!(names_program("cargo:rustc-env=TOOL=/opt/a/makepad\n", &out, &a), "stdout naming the program");
         std::fs::write(format!("{out}/built.rs"), "pub const RUSTC: &str = \"/opt/a/makepad\";").unwrap();
         assert!(names_program(output, &out, &a) && !names_program(output, &out, &b), "a file in OUT_DIR naming it");
-        let per_program = rerun_key(&keyed_output(output, false, true), &pkg, "env", None, None).unwrap();
-        assert!(per_program.contains("\nx ") && declared_inputs(&keyed_output(output, false, true)).contains(PROGRAM_LINE), "its key and name hold the path: {per_program}");
+        let per_program = rerun_key(&keyed_output(output, false, true, false), &pkg, "/run", "env", None, None).unwrap();
+        assert!(per_program.contains("\nx ") && declared_inputs(&keyed_output(output, false, true, false)).contains(PROGRAM_LINE), "its key and name hold the path: {per_program}");
+        let run = base.join("run").to_string_lossy().into_owned();
+        assert!(!names_run_dir(output, &out, &run) && names_run_dir(&format!("cargo:rustc-link-search={run}/build/x/out\n"), &out, &run));
+        std::fs::write(format!("{out}/built.rs"), format!("pub const DATA: &str = \"{run}/build/x/out/data\";")).unwrap();
+        assert!(names_run_dir(output, &out, &run), "a file in OUT_DIR naming the run dir");
+        assert!(!names_run_dir(output, &out, ""), "no run dir is named by nothing");
+        #[cfg(unix)]
+        {
+            let (real, link) = (base.join("real"), base.join("link"));
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let real = std::fs::canonicalize(&real).unwrap();
+            assert!(names_run_dir(&format!("cargo:rustc-env=D={}/build\n", real.display()), &out, link.to_str().unwrap()), "links resolved");
+        }
+        let windows = r"C:\ws\run";
+        for text in [r"C:\ws\run\build", "C:/ws/run/build", "c:/ws/run/build", r"C:\\ws\\run\\build"] {
+            std::fs::write(format!("{out}/built.rs"), format!("pub const DATA: &str = \"{text}\";")).unwrap();
+            assert!(names_run_dir(output, &out, windows), "a file naming it as {text}");
+            assert!(names_run_dir(&format!("cargo:rustc-env=D={text}\n"), &out, windows) && !names_run_dir(output, &out, r"C:\other"), "{text}");
+        }
+        let per_run_dir = keyed_output(output, false, false, true);
+        assert!(declared_inputs(&per_run_dir).contains(RUN_DIR_LINE));
+        assert!(rerun_key(&per_run_dir, &pkg, &run, "env", None, None).unwrap().contains(&format!("\nd {run}\n")));
         let launch = |path| {
             let wants_units = wants_units(&pkg);
             let mut cmd = std::process::Command::new(&a);
@@ -4649,14 +4737,14 @@ mod shared_script_tests {
         let memo = SharedContent::default();
         let out = "cargo:rerun-if-changed=crates\n";
         let base_str = base.to_string_lossy().into_owned();
-        let k1 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        let k1 = rerun_key(out, &base_str, "/run", "env", Some(&memo), None).unwrap();
         assert_eq!(memo.borrow().len(), 1, "on-disk rerun_key caches content in memo");
-        let k2 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        let k2 = rerun_key(out, &base_str, "/run", "env", Some(&memo), None).unwrap();
         assert_eq!(k1, k2);
         // Same-length byte edit must change the content hash once memo is cleared.
         std::fs::write(crates.join("c3/lib.rs"), "pub fn f3() -> u32 { 9 }\n").unwrap();
         memo.borrow_mut().clear();
-        let k3 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        let k3 = rerun_key(out, &base_str, "/run", "env", Some(&memo), None).unwrap();
         assert_ne!(k1, k3, "same-length edit inside parallelized folder must invalidate rerun_key");
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -4690,8 +4778,8 @@ mod overlay_rerun_tests {
             std::fs::write(p, text).unwrap();
         };
         let pkg = format!("{root}/pkg");
-        let unnamed = || rerun_key("cargo:rustc-cfg=x\n", &pkg, "env", None, None).unwrap();
-        let named = || rerun_key("cargo:rerun-if-changed=proto/a.proto\ncargo:rustc-cfg=x\n", &pkg, "env", None, None).unwrap();
+        let unnamed = || rerun_key("cargo:rustc-cfg=x\n", &pkg, "/run", "env", None, None).unwrap();
+        let named = || rerun_key("cargo:rerun-if-changed=proto/a.proto\ncargo:rustc-cfg=x\n", &pkg, "/run", "env", None, None).unwrap();
         let (unnamed0, named0) = (unnamed(), named());
         assert_eq!((unnamed(), named()), (unnamed0.clone(), named0.clone()), "the store's own files: one key");
         put("pkg/src/lib.rs", "pub fn f() -> u8 { 1 }");

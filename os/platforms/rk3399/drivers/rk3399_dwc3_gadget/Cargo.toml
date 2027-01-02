@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 makepad-os-apple-core = { path = "../../../apple/core" }
 makepad-os-core = { path = "../../../../core" }
+makepad-os-driver-usb-audio = { path = "../../../../drivers/usb/usb_audio" }
 
 [dev-dependencies]
 makepad-os-core = { path = "../../../../core", features = ["alloc"] }
+makepad-os-driver-dho900-fpga = { path = "../dho900_fpga" }

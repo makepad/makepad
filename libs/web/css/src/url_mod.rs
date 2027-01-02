@@ -5,7 +5,7 @@
 
 use crate::props_ext::{one_of, same, Comps, Val};
 use crate::shorthand::trim;
-use crate::tokenizer::{quoted_function, quoted_string, serialize, Token};
+use crate::tokenizer::{quoted_function, quoted_string, serialize, serialize_into, Token};
 use crate::values::{comp_function, comp_ident, components, split_components};
 
 /// The `cross-origin()` modifier: the request's credentials mode.
@@ -124,9 +124,11 @@ fn parameter(args: &[Token]) -> Option<String> {
         let inner = comp_function(ty).map_or(ty, |(_, t)| trim(t));
         head.push(' ');
         if matches!(syntax, crate::registered::Syntax::Typed(ref items) if items.len() == 1) {
-            head.push_str(&serialize(inner));
+            serialize_into(&mut head, inner);
         } else {
-            head.push_str(&format!("type({})", serialize(inner)));
+            head.push_str("type(");
+            serialize_into(&mut head, inner);
+            head.push(')');
         }
     }
     let value = trim(&rest[colon + 1..]);
@@ -168,7 +170,7 @@ pub fn parse_url_modifiers(tokens: &[Token]) -> Option<UrlRequestSpec> {
             }
             "integrity" if spec.integrity.is_none() => {
                 let [Token::String(hash)] = arg else { return None };
-                spec.integrity = Some(hash.clone());
+                spec.integrity = Some(hash.to_string());
             }
             "referrer-policy" if spec.referrer_policy.is_none() => {
                 let policy = comp_ident(arg)?.to_ascii_lowercase();

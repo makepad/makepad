@@ -1410,7 +1410,9 @@ pub(crate) mod pipe_role {
     pub(crate) fn wait() {
         if std::env::var_os(ROLE).is_none() { return; }
         let mut replies = io::stdout().lock();
-        replies.write_all(format!("role-pid {}\n", std::process::id()).as_bytes()).unwrap();
+        // on a line of its own: a harness with one test thread has written `test <name> ... ` and
+        // no newline, and the reader waited for good on a pid in the middle of that line (12-23)
+        replies.write_all(format!("\nrole-pid {}\n", std::process::id()).as_bytes()).unwrap();
         replies.flush().unwrap();
         for request in io::stdin().lock().lines() {
             assert_eq!(request.unwrap(), "ping");
@@ -1431,7 +1433,8 @@ pub(crate) mod pipe_role {
         /// An orphan inherits the launcher's pipes. Drain stdout while the launcher runs, then
         /// reap it before using the waiter's PID so reparenting is complete.
         pub(crate) fn spawn(mut cmd: Command, sandbox: &Path, orphan: bool) -> Self {
-            let mut child = cmd.env(ROLE, sandbox).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            // one test thread: the harness then writes the test's name ahead of its output ([`wait`])
+            let mut child = cmd.env(ROLE, sandbox).env("RUST_TEST_THREADS", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let input = child.stdin.take();
             let stdout = child.stdout.take().unwrap();
             let (tx, replies) = mpsc::channel();

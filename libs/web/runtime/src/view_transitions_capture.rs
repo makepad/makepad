@@ -160,7 +160,9 @@ pub(crate) fn capture(
         tree.nodes[holder].set_stacking_parent(Some(context));
         handed.push(holder);
     }
-    let list = makepad_web_paint::build_display_list(tree, viewport);
+    let mut list = makepad_web_paint::build_display_list(tree, viewport);
+    // The bars of a frame are ink of the page around it.
+    if framed { list.scrollbars.paint(Rect::new(0., 0., viewport.width, viewport.height), tree.content_size, tree.viewport_scroll, &mut list.items); }
     for at in handed { tree.nodes[at].set_stacking_parent(None); }
     for (at, style) in kept.into_iter().rev() { tree.nodes[at].style = style; }
     for (at, parent, _) in adopted { tree.nodes[at].set_stacking_parent(parent); }

@@ -244,11 +244,11 @@ impl Widget for LinkLabel {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(text) {
+        if method == id!(text) {
             let str_val = vm.new_string(self.button.text.as_ref());
             return ScriptAsyncResult::Return(str_val.into());
         }
-        if method == live_id!(set_text) {
+        if method == id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {

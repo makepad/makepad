@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
 use crate::{
-    event::game_input::{PressLatch, ForceTarget, GameInputConnectedEvent, GameInputForce, GameInputInfo, GameInputOutput, GameInputState, GamepadHapticCapabilities, GamepadHapticPulse, GamepadState, JoystickState, WheelState},
+    event::game_input::{PressLatch, ForceTarget, GameInputConnectedEvent, GameInputForce, GameInputInfo, GameInputOutput, GameInputState, GamepadHapticCapabilities, GamepadHapticPulse, GamepadState, JoystickExtras, JoystickState, WheelState},
     game_input::CxGameInputApi,
     makepad_math::Vec2,
 };
@@ -490,6 +490,8 @@ pub(crate) struct GameClient {
     /// The latest states the HAL reported.
     truth: Vec<GameInputState>,
     latches: Vec<PressLatch>,
+    /// Beside `states`, for the sticks among them.
+    extras: Vec<JoystickExtras>,
     devices: Vec<game::GameDevice>,
 }
 
@@ -523,8 +525,10 @@ impl GameClient {
                 vendor,
                 product,
                 GameInputForce::forwarding(std::sync::Arc::new(move |t: ForceTarget| {
+                    // The HAL takes no y force for a wheel, not even a negative zero.
+                    let y = t.constant_y + 0.0;
                     let mut w = makepad_hal::CmdWriter::new(session);
-                    w.game_out(id.0, makepad_hal::media::game_op::FORCE, t.constant.to_bits(), t.spring.to_bits(), t.damper.to_bits(), 0, &[]);
+                    w.game_out(id.0, makepad_hal::media::game_op::FORCE, t.constant.to_bits(), t.spring.to_bits(), t.damper.to_bits(), y.to_bits(), &[]);
                     submit(&w);
                 })),
             ),
@@ -539,6 +543,14 @@ impl GameClient {
             latch.frame_end(truth);
             *state = latch.view(truth);
         }
+    }
+}
+
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+fn joystick_extras(s: &game::GameState) -> JoystickExtras {
+    match s {
+        game::GameState::Joystick(j) => JoystickExtras { more_buttons: j.more_buttons, aux: j.aux, force_status: j.force_status },
+        _ => JoystickExtras::default(),
     }
 }
 
@@ -593,13 +605,18 @@ fn audio_entry_buffer() -> AudioBuffer {
     // Linux and Android transports split every negotiated period into this scratch quantum. Allocate
     // before registering the entry so resize in a realtime callback only changes the length.
     #[cfg(all(target_os = "linux", not(makepad_os)))]
-    { AudioBuffer::new_with_size(makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2) }
+    let (frames, channels) = (makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2);
     #[cfg(target_os = "android")]
-    { AudioBuffer::new_with_size(makepad_hal::android::AUDIO_BLOCK_FRAMES, 2) }
+    let (frames, channels) = (makepad_hal::android::AUDIO_BLOCK_FRAMES, 2);
     // Elsewhere the device picks the period: room for 8192 frames of 8 channels up front, so
     // the callback's resize only changes the length (a larger period grows it once).
     #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android")))]
-    { AudioBuffer::new_with_size(8192, 8) }
+    let (frames, channels) = (8192, 8);
+    let mut buffer = AudioBuffer::new_with_size(frames, channels);
+    // New zeroed memory has no pages until it is written: write it here, not in the first callback.
+    // `black_box` hides that the value is the zero already there, which keeps the write.
+    buffer.data.fill(std::hint::black_box(0.0));
+    buffer
 }
 
 /// When an audio entry's real-time code is compiled (Relax; nothing to wait for in a rustc build).
@@ -714,6 +731,38 @@ fn permission_screen_capture_wire_round_trip() {
 
 #[cfg(all(test, any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
 #[test]
+fn a_flight_stick_brings_its_extras_and_keeps_them_while_it_stays() {
+    use crate::event::game_input::force_status as status;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let device = |id| game::GameDevice {
+        id, name: "Stick".into(), announce: true, haptics: Default::default(),
+        vendor: 1, product: 2, output: game_output::FORCE,
+    };
+    let stick = game::JoystickState {
+        x: 0.5, buttons: 5, more_buttons: [1, 2, 1 << 31], aux: [0.1, -0.2, 0.3, -0.4, 1.0],
+        force_status: game::force_status::SAFETY_SWITCH | game::force_status::EFFECT_PLAYING, ..Default::default()
+    };
+    cx.hal_media_event(HalEvent::GameDevices { devices: &game::pack_devices(&[device(7)]) });
+    assert_eq!(cx.joystick_extras(0), JoystickExtras::default());
+    cx.hal_media_event(HalEvent::GameInput { device: 7, state: &game::pack_state(&game::GameState::Joystick(stick)) });
+    let extras = JoystickExtras { more_buttons: [1, 2, 1 << 31], aux: [0.1, -0.2, 0.3, -0.4, 1.0], force_status: status::SAFETY_SWITCH | status::EFFECT_PLAYING };
+    assert_eq!(cx.joystick_extras(0), extras);
+    assert_eq!(cx.game_input_state(0), Some(&GameInputState::Joystick(JoystickState { x: 0.5, buttons: 5, ..Default::default() })));
+    // Another device moves it to index 1.
+    cx.hal_media_event(HalEvent::GameDevices { devices: &game::pack_devices(&[device(8), device(7)]) });
+    assert_eq!([0, 1, 2].map(|i| cx.joystick_extras(i)), [JoystickExtras::default(), extras, JoystickExtras::default()]);
+    cx.hal_media_event(HalEvent::GameDevices { devices: &[] });
+    assert_eq!(cx.joystick_extras(1), JoystickExtras::default());
+    // One wire, two names for its bits.
+    use game::force_status as hal;
+    assert_eq!(
+        [status::ACTUATORS_ENABLED, status::SAFETY_SWITCH, status::ACTUATOR_POWER, status::OVERRIDE_SWITCH, status::PAUSED, status::EFFECT_PLAYING],
+        [hal::ACTUATORS_ENABLED, hal::SAFETY_SWITCH, hal::ACTUATOR_POWER, hal::OVERRIDE_SWITCH, hal::PAUSED, hal::EFFECT_PLAYING]
+    );
+}
+
+#[cfg(all(test, any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
+#[test]
 fn game_input_device_state_and_force_round_trip() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -741,13 +790,15 @@ fn game_input_device_state_and_force_round_trip() {
         let Some(makepad_hal::HalCmd::GameOut { id: dest, op, a, b, c, d, data }) = w.cmds()[0].decode(w.arena())
             else { panic!("expected GameOut") };
         assert_eq!((dest, op), (id.0, media::game_op::FORCE));
-        assert_eq!((a, b, c, d), ((-0.5f32).to_bits(), 1.0f32.to_bits(), 0, 0));
+        let y = if sent.fetch_add(1, Ordering::Relaxed) == 0 { 0 } else { 0.75f32.to_bits() };
+        assert_eq!((a, b, c, d), ((-0.5f32).to_bits(), 1.0f32.to_bits(), 0, y));
         assert!(data.is_empty());
-        sent.fetch_add(1, Ordering::Relaxed);
     }).unwrap();
     assert!(!output.send_report(0, &[]));
-    output.force().unwrap().set(ForceTarget { constant: -0.5, spring: 2.0, damper: f32::NAN });
-    assert_eq!(count.load(Ordering::Relaxed), 1);
+    let target = ForceTarget { constant: -0.5, constant_y: -0.0, spring: 2.0, damper: f32::NAN };
+    output.force().unwrap().set(target);
+    output.force().unwrap().set(ForceTarget { constant_y: 0.75, ..target });
+    assert_eq!(count.load(Ordering::Relaxed), 2);
 
     cx.in_makepad_studio = true;
     let remote = GameInputState::Gamepad(GamepadState::default());
@@ -1151,9 +1202,10 @@ impl Cx {
                 let old_states = std::mem::take(&mut self.hal.game.states);
                 let old_truth = std::mem::take(&mut self.hal.game.truth);
                 let old_latches = std::mem::take(&mut self.hal.game.latches);
+                let old_extras = std::mem::take(&mut self.hal.game.extras);
                 let mut infos = Vec::new();
                 let mut states = Vec::new();
-                let (mut truth, mut latches) = (Vec::new(), Vec::new());
+                let (mut truth, mut latches, mut extras) = (Vec::new(), Vec::new(), Vec::new());
                 for d in &list {
                     let info = GameInputInfo { id: LiveId(d.id), name: d.name.clone() };
                     // a device that stays keeps its state (and its latch) until the HAL reports a new one
@@ -1162,6 +1214,7 @@ impl Cx {
                             states.push(old_states[i].clone());
                             truth.push(old_truth[i].clone());
                             latches.push(old_latches[i].clone());
+                            extras.push(old_extras[i]);
                         }
                         None => {
                             let idle = GameInputState::Gamepad(GamepadState::default());
@@ -1169,6 +1222,7 @@ impl Cx {
                             truth.push(idle);
                             // its first report sets the latch's base: counts before it are no taps
                             latches.push(PressLatch::default());
+                            extras.push(JoystickExtras::default());
                         }
                     }
                     infos.push(info);
@@ -1181,6 +1235,7 @@ impl Cx {
                 self.hal.game.states = states;
                 self.hal.game.truth = truth;
                 self.hal.game.latches = latches;
+                self.hal.game.extras = extras;
                 self.hal.game.devices = list;
                 for info in gone {
                     self.call_event_handler(&Event::GameInputConnected(GameInputConnectedEvent::Disconnected(info)));
@@ -1192,6 +1247,7 @@ impl Cx {
             #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
             HalEvent::GameInput { device, state } => {
                 if let (Some(index), Some(state)) = (self.hal.game.infos.iter().position(|i| i.id.0 == device), game::read_state(state)) {
+                    self.hal.game.extras[index] = joystick_extras(&state);
                     let truth = cx_state(state);
                     self.hal.game.states[index] = self.hal.game.latches[index].view(&truth);
                     self.hal.game.truth[index] = truth;
@@ -1243,6 +1299,18 @@ impl crate::screen_capture::MappedCapture for makepad_hal::linux::capture_surfac
     fn bytes(&self) -> &[u8] { self.bytes() }
     fn stride(&self) -> usize { self.width() as usize * 4 }
     fn bgra(&self) -> bool { self.bgra() }
+}
+
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+impl Cx {
+    /// The buttons, axes and motor status of the stick at `index` of `game_input_states` that its
+    /// [`JoystickState`] has no room for. Zero for other devices and for states from Studio.
+    pub fn joystick_extras(&self, index: usize) -> JoystickExtras {
+        if self.hal.game.use_forwarded(self.in_makepad_studio) {
+            return JoystickExtras::default();
+        }
+        self.hal.game.extras.get(index).copied().unwrap_or_default()
+    }
 }
 
 #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]

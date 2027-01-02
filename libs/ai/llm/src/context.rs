@@ -224,6 +224,13 @@ impl Context {
         self.name_to_host_tensor.clear();
     }
 
+    /// Forget every tensor from id `len` on, such as a graph that was built
+    /// over the weights and is no longer used. Data placed for them stays.
+    pub(crate) fn truncate_tensors(&mut self, len: usize) {
+        self.tensors.truncate(len);
+        self.name_to_tensor.retain(|_, id| *id < len);
+    }
+
     /// Length of the device-visible read-only region space (0 for single-arena
     /// or host-mmap-only contexts). Logical offsets below this are weight bytes
     /// and must never be written.

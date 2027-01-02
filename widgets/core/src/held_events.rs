@@ -210,7 +210,7 @@ mod tests {
     fn probe_in(widget: &WidgetRef) -> Log {
         let log = Log::default();
         let probe = WidgetRef::new_with_inner(Box::new(Probe { uid: WidgetUid::new(), log: log.clone() }));
-        widget.borrow_mut::<View>().unwrap().children.push((live_id!(probe), probe));
+        widget.borrow_mut::<View>().unwrap().children.push((id!(probe), probe));
         log
     }
 
@@ -248,7 +248,7 @@ mod tests {
             }});
             PageFlip::script_from_value(vm, value)
         });
-        let [one, two, three] = [live_id!(one), live_id!(two), live_id!(three)].map(|id| pages.page(&mut cx, id).unwrap());
+        let [one, two, three] = [id!(one), id!(two), id!(three)].map(|id| pages.page(&mut cx, id).unwrap());
         let (one, two, three) = (probe_in(&one), probe_in(&two), probe_in(&three));
 
         background(&mut cx, &mut pages);
@@ -257,7 +257,7 @@ mod tests {
         two.borrow_mut().clear();
         assert_eq!(*three.borrow(), EVERYTHING, "a background_events page keeps getting them");
 
-        pages.set_active_page(&mut cx, live_id!(two)).unwrap();
+        pages.set_active_page(&mut cx, id!(two)).unwrap();
         one.borrow_mut().clear();
         three.borrow_mut().clear();
         pages.handle_event(&mut cx, &timer(11), &mut Scope::empty());

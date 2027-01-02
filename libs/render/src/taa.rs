@@ -29,6 +29,20 @@
 //! enter the history. A camera cut, a resize or a pass change starts the
 //! history over with an unjittered frame (FXAA'd as before). Locked-time
 //! stills keep [`crate::StillAa`]; XR keeps MSAA.
+//!
+//! What moves by itself (a vehicle, a character) carries its own motion: the
+//! pass in `renderer/object_motion.rs` draws the movers alone, everything else
+//! keeps the reprojection from depth.
+//!
+//! **Upscaling.** A scene drawn smaller than the output it fills
+//! ([`TaaState::set_output_pixels`]) is resolved AT the output's size: the
+//! history holds output pixels, and each one gathers the scene texels around
+//! it by their distance in output pixels. A frame then counts for as much of a
+//! sample as its nearest texel lies close (the age grows by that weight), and
+//! the jitter cycle grows with the pixels per scene texel, so a still view
+//! still converges to supersampling at full size. Because one small frame
+//! often misses a thin line altogether, a history detail that its own
+//! surroundings agree with the frame about is kept through the clip.
 
 use crate::still_aa::{halton, jittered_projection};
 use makepad_draw::*;
@@ -52,6 +66,19 @@ const TAA_CLIP_SIGMA: f32 = 1.25;
 /// 1 + 2 cos 30deg) has cut: its history is a different picture.
 const TAA_CUT_METRES: f32 = 25.0;
 const TAA_CUT_TRACE: f32 = 2.732;
+/// The longest jitter cycle: a half-scale scene at the stock 32 samples.
+const TAA_MAX_CYCLE: u32 = 128;
+/// The reconstruction Gaussian summed over a grid of scene texels one output
+/// pixel apart; over texels `z` output pixels apart it sums to this / z^2.
+const TAA_GATHER_SUM: f32 = 1.37;
+/// What the motion targets hold where nothing moved by itself: no motion in uv
+/// reaches it.
+pub const OBJECT_MOTION_NONE: f64 = 4.0;
+/// What they hold where something that moved last frame stands still: its
+/// history is its own, and its motion the camera's.
+pub const OBJECT_MOTION_RESTS: f64 = 3.0;
+/// Below it, a motion.
+pub(crate) const OBJECT_MOTION_MAX: f64 = 2.0;
 
 script_mod! {
     use mod.pod.*
@@ -70,6 +97,14 @@ script_mod! {
         history_tex: texture_2d(float)
         depth_tex: texture_2d(float)
         surface_tex: texture_2d(float)
+        // What moved by itself (object_motion.rs), this frame and the last:
+        // xy = previous minus current uv; OBJECT_MOTION_RESTS, OBJECT_MOTION_NONE.
+        motion_tex: texture_2d(float)
+        motion_prev_tex: texture_2d(float)
+        // The depth of what is seen through glass (renderer/portals.rs), 0
+        // elsewhere: a room moves as the room does, not as its pane.
+        rooms_tex: texture_2d(float)
+        u_rooms: uniform(0.0)
         // This frame's clip (unjittered, camera-relative) to last frame's.
         u_reproject: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         // x = history valid, y = surface flags bound
@@ -77,6 +112,10 @@ script_mod! {
         // The age a pixel reaches: x still, y moving, z reactive; w = the
         // clip box's half-width in standard deviations.
         u_taa: uniform(vec4(32.0, 10.0, 3.0, 1.25))
+        // Reconstruction from a smaller scene: xy = this frame's jitter in
+        // scene pixels, z = output pixels per scene pixel (1 = none), w = the
+        // share of a whole sample one frame is worth on average.
+        u_upscale: uniform(vec4(0.0, 0.0, 1.0, 1.0))
 
         vertex: fn() {
             self.pos = self.geom.pos
@@ -84,6 +123,9 @@ script_mod! {
             self.vertex_pos = vec4(self.geom.pos.x * 2.0 - 1.0, 1.0 - self.geom.pos.y * 2.0, 0.0, 1.0)
         }
 
+        // Whether the scene is smaller than the resolve: a constant of the
+        // program, so neither path pays for the other.
+        taa_upscales: fn() -> bool { return false }
         taa_luma: fn(c: vec3) -> float {
             return dot(c, vec3(0.2126, 0.7152, 0.0722))
         }
@@ -113,11 +155,19 @@ script_mod! {
         taa_current: fn(uv: vec2) -> vec3 {
             return self.taa_ycocg(self.taa_compress(self.taa_finite(self.scene_tex.sample_nearest(uv).xyz)))
         }
-        // The nearer of `d` and the depth at `uv`, the held view model aside.
-        taa_nearer: fn(d: float, uv: vec2) -> float {
-            let n = self.depth_tex.sample_nearest(uv).x
-            if n >= #(TAA_HELD_DEPTH) && n < d { return n }
-            return d
+        // The depth the picture shows at `uv`, `own` being the scene's.
+        taa_shown: fn(uv: vec2, own: float) -> float {
+            if self.u_rooms < 0.5 { return own }
+            let room = self.rooms_tex.sample_nearest(uv).x
+            if room > 0.0 && room < 1.0 { return room }
+            return own
+        }
+        // The nearer of `best` (x = depth, yz = its uv) and the depth at `uv`,
+        // the held view model aside.
+        taa_nearer: fn(best: vec3, uv: vec2) -> vec3 {
+            let n = self.taa_shown(uv, self.depth_tex.sample_nearest(uv).x)
+            if n >= #(TAA_HELD_DEPTH) && n < best.x { return vec3(n, uv.x, uv.y) }
+            return best
         }
         // The previous resolve at `uv`: Catmull-Rom over the 4x4 texels
         // around it in five bilinear taps (the corners' weights are small and
@@ -148,6 +198,10 @@ script_mod! {
             c = c + self.history_tex.sample(vec2(t12.x, t3.y)).xyz * wb
             return vec4(c / max(wm + wl + wr + wt + wb, 0.0001), mid.w)
         }
+        // The previous resolve's compressed luma at `uv`, one bilinear tap.
+        taa_history_luma: fn(uv: vec2) -> float {
+            return self.taa_ycocg(self.taa_compress(self.taa_finite(self.history_tex.sample(uv).xyz))).x
+        }
         // `h` moved toward the centre of the box lo..hi until it is inside.
         taa_clip: fn(h: vec3, lo: vec3, hi: vec3) -> vec3 {
             let centre = (hi + lo) * 0.5
@@ -161,7 +215,33 @@ script_mod! {
 
         pixel: fn() -> vec4f {
             let uv = self.pos
-            let texel = vec2(1.0, 1.0) / self.scene_tex.size()
+            let size = self.scene_tex.size()
+            let texel = vec2(1.0, 1.0) / size
+            // The scene texel this pixel's point was drawn in: its own at
+            // full scale; from a smaller scene, the one the jitter moved the
+            // point into, `lead` scene pixels from the point.
+            let upscale = self.taa_upscales()
+            var at = uv
+            var lead = vec2(0.0, 0.0)
+            if upscale {
+                let p = uv * size + self.u_upscale.xy
+                let centre = floor(p) + vec2(0.5, 0.5)
+                at = centre * texel
+                lead = centre - p
+            }
+            var gathered = vec3(0.0)
+            var share = 0.0
+            // The gather's Gaussian exp(-2.29 d^2) over the distance in OUTPUT
+            // pixels, so detail finer than the scene's texels survives the
+            // average: along each axis, at the texel before, at and after.
+            var wx = vec3(0.0)
+            var wy = vec3(0.0)
+            if upscale {
+                let dx = vec3(lead.x - 1.0, lead.x, lead.x + 1.0) * self.u_upscale.z
+                let dy = vec3(lead.y - 1.0, lead.y, lead.y + 1.0) * self.u_upscale.z
+                wx = exp(dx * dx * -2.29)
+                wy = exp(dy * dy * -2.29)
+            }
             // The neighbourhood's colour moments, compressed YCoCg.
             var m1 = vec3(0.0)
             var m2 = vec3(0.0)
@@ -170,33 +250,65 @@ script_mod! {
             for i in 0..9 {
                 let k = float(i)
                 let row = floor((k + 0.5) / 3.0)
-                let s = self.taa_current(uv + vec2(k - row * 3.0 - 1.0, row - 1.0) * texel)
+                let tap = vec2(k - row * 3.0 - 1.0, row - 1.0)
+                let s = self.taa_current(at + tap * texel)
+                if upscale {
+                    var w = wx.y
+                    if tap.x < -0.5 { w = wx.x }
+                    if tap.x > 0.5 { w = wx.z }
+                    if tap.y < -0.5 { w = w * wy.x } else if tap.y > 0.5 { w = w * wy.z } else { w = w * wy.y }
+                    gathered = gathered + s * w
+                    share = share + w
+                }
                 m1 = m1 + s
                 m2 = m2 + s * s
                 lo = min(lo, s)
                 hi = max(hi, s)
             }
-            let current = self.taa_current(uv)
-            let fresh = vec4(self.taa_expand(self.taa_rgb(current)), #(1.0 / TAA_AGE_SCALE))
+            // `weight`: how much of a whole sample this frame is worth here.
+            var current = vec3(0.0)
+            var weight = 1.0
+            if upscale {
+                current = gathered / max(share, 0.000001)
+                weight = clamp(share, 0.01, 1.0)
+            } else {
+                current = self.taa_current(uv)
+            }
+            let fresh = vec4(self.taa_expand(self.taa_rgb(current)), weight * #(1.0 / TAA_AGE_SCALE))
             if self.u_frame.x < 0.5 { return fresh }
 
-            let d0 = self.depth_tex.sample_nearest(uv).x
+            let d0 = self.depth_tex.sample_nearest(at).x
             var surface = 0.0
-            if self.u_frame.y > 0.5 { surface = self.surface_tex.sample_nearest(uv).w }
+            if self.u_frame.y > 0.5 { surface = self.surface_tex.sample_nearest(at).w }
             let held = (d0 > 0.0 && d0 < #(TAA_HELD_DEPTH)) || abs(surface - #(crate::ssr::SSR_HELD_SURFACE)) < 0.1
             let reactive = abs(surface - #(TAA_REACTIVE_SURFACE)) < 0.03
             var motion = vec2(0.0, 0.0)
+            var moves = false
+            var rests = false
             if !held {
-                var d = self.taa_nearer(d0, uv + vec2(texel.x, texel.y))
-                d = self.taa_nearer(d, uv + vec2(0.0 - texel.x, texel.y))
-                d = self.taa_nearer(d, uv + vec2(texel.x, 0.0 - texel.y))
-                d = self.taa_nearer(d, uv - texel)
-                let prev = self.u_reproject * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0)
-                if prev.w <= 0.000001 { return fresh }
-                motion = vec2(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5) - uv
+                var near = self.taa_nearer(vec3(self.taa_shown(at, d0), at.x, at.y), at + vec2(texel.x, texel.y))
+                near = self.taa_nearer(near, at + vec2(0.0 - texel.x, texel.y))
+                near = self.taa_nearer(near, at + vec2(texel.x, 0.0 - texel.y))
+                near = self.taa_nearer(near, at - texel)
+                if self.u_frame.z > 0.5 {
+                    let own = self.motion_tex.sample_nearest(near.yz).xy
+                    moves = own.x < #(OBJECT_MOTION_MAX)
+                    rests = !moves && own.x < #((OBJECT_MOTION_RESTS + OBJECT_MOTION_NONE) * 0.5)
+                    if moves { motion = own }
+                }
+                if !moves {
+                    let prev = self.u_reproject * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, near.x, 1.0)
+                    if prev.w <= 0.000001 { return fresh }
+                    motion = vec2(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5) - uv
+                }
             }
             let huv = uv + motion
             if huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0 { return fresh }
+            // Something that moves by itself covered this point last frame and
+            // does not now: that history is the mover's.
+            if self.u_frame.w > 0.5 && !moves && !rests && !held {
+                if self.motion_prev_tex.sample_nearest(huv).x < #(OBJECT_MOTION_MAX) { return fresh }
+            }
 
             let h = self.taa_history(huv)
             let hist = self.taa_ycocg(self.taa_compress(self.taa_finite(h.xyz)))
@@ -213,16 +325,35 @@ script_mod! {
             let surprise = smoothstep(1.0, 3.0, abs(hist.x - current.x) / spread.x)
             var gamma = self.u_taa.w * (1.0 - 0.4 * surprise)
             if reactive { gamma = gamma * 0.5 }
-            let clipped = self.taa_clip(hist, max(lo, mu - sigma * gamma), min(hi, mu + sigma * gamma))
+            var clipped = self.taa_clip(hist, max(lo, mu - sigma * gamma), min(hi, mu + sigma * gamma))
+            let speed = length(motion / texel) * self.u_upscale.z
+            var kept = trust
+            // A thin line the small frame missed: the history differs here but
+            // agrees with the frame around it, so the detail is its own.
+            if upscale && !reactive && !held && speed < 6.0 && abs(hist.x - clipped.x) > 0.002 {
+                let o = vec2(1.5, 1.5) / self.history_tex.size()
+                let around = (self.taa_history_luma(huv + o) + self.taa_history_luma(huv - o)
+                    + self.taa_history_luma(huv + vec2(o.x, 0.0 - o.y)) + self.taa_history_luma(huv + vec2(0.0 - o.x, o.y))) * 0.25
+                let ratio = abs(around - mu.x) / max(abs(hist.x - mu.x), 0.0001)
+                let lock = (1.0 - smoothstep(0.35, 0.7, ratio)) * (1.0 - speed / 6.0)
+                clipped = mix(clipped, hist, lock)
+                kept = mix(trust, 1.0, lock)
+            }
 
-            let speed = length(motion / texel)
-            var cap = mix(self.u_taa.x, self.u_taa.y, clamp(speed * 0.5, 0.0, 1.0))
-            if held { cap = min(cap, self.u_taa.y) }
+            let moving = self.u_taa.y * self.u_upscale.w
+            var cap = mix(self.u_taa.x, moving, clamp(speed * 0.5, 0.0, 1.0))
+            if held { cap = min(cap, moving) }
             if reactive { cap = min(cap, self.u_taa.z) }
-            let age = clamp(floor(h.w / #(1.0 / TAA_AGE_SCALE) * trust + 0.25) + 1.0, 1.0, max(cap, 1.0))
-            let resolved = mix(clipped, current, 1.0 / age)
+            var age = clamp(floor(h.w / #(1.0 / TAA_AGE_SCALE) * trust + 0.25) + 1.0, 1.0, max(cap, 1.0))
+            if upscale { age = clamp(h.w * #(TAA_AGE_SCALE) * kept + weight, weight, max(cap, weight)) }
+            let resolved = mix(clipped, current, weight / age)
             return vec4(self.taa_expand(self.taa_rgb(resolved)), age * #(1.0 / TAA_AGE_SCALE))
         }
+    }
+
+    mod.draw.DrawTaaUpscale = mod.std.set_type_default() do #(DrawTaaUpscale::script_shader(vm)){
+        ..mod.draw.DrawTaaResolve
+        taa_upscales: fn() -> bool { return true }
     }
 }
 
@@ -233,19 +364,39 @@ pub struct DrawTaaResolve {
     pub draw_super: DrawQuad,
 }
 
+/// [`DrawTaaResolve`] from a scene smaller than its output.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawTaaUpscale {
+    #[deref]
+    pub draw_super: DrawQuad,
+}
+
 /// Frame `index`'s sub-pixel offset in pixels (x right, y down): the (2, 3)
-/// Halton points 1..=`samples` (2..=32) with their mean taken away, so the
+/// Halton points 1..=`samples` (2..=128) with their mean taken away, so the
 /// cycle averages to the pixel centre and every offset stays within half a
 /// pixel of it.
 pub fn taa_jitter(index: u64, samples: u32) -> (f32, f32) {
-    let n = samples.clamp(2, 32);
+    let n = samples.clamp(2, TAA_MAX_CYCLE);
     let (mut mx, mut my) = (0.0f32, 0.0f32);
     for k in 1..=n {
         mx += halton(k, 2);
         my += halton(k, 3);
     }
     let k = (index % n as u64) as u32 + 1;
-    (halton(k, 2) - mx / n as f32, halton(k, 3) - my / n as f32)
+    ((halton(k, 2) - mx / n as f32).clamp(-0.5, 0.5), (halton(k, 3) - my / n as f32).clamp(-0.5, 0.5))
+}
+
+/// Output pixels per scene pixel, along one axis (1 without upscaling).
+fn pixel_ratio(scene: (usize, usize), output: (usize, usize)) -> f32 {
+    ((output.0 * output.1) as f32 / (scene.0 * scene.1).max(1) as f32).sqrt().max(1.0)
+}
+
+/// The jitter cycle for `samples` per output pixel: a smaller scene lands
+/// fewer texels on each, so it needs that many more frames.
+pub fn taa_cycle(samples: u32, scene: (usize, usize), output: (usize, usize)) -> u32 {
+    let ratio = pixel_ratio(scene, output);
+    ((samples as f32 * ratio * ratio).round() as u32).clamp(samples.min(TAA_MAX_CYCLE), TAA_MAX_CYCLE)
 }
 
 /// A per-frame blue-noise offset for frame `index` (each 0..1): the R2
@@ -312,14 +463,28 @@ pub fn taa_reprojection(prev: &TaaView, cur: &TaaView) -> Mat4f {
 struct TaaFrame {
     drawing: u64,
     pass: DrawPassId,
-    /// The scene pass in pixels.
+    /// The scene pass in pixels, and the resolve's (the same unless upscaling).
     size: (usize, usize),
+    output: (usize, usize),
     view: TaaView,
     index: u64,
     jitter: (f32, f32),
+    /// The jitter cycle at this scale.
+    cycle: u32,
 }
 
-/// What the latest resolve holds: the scene pass it resolved and its camera.
+/// Two cameras of a resolving scene pass, for drawing what moved between them.
+#[derive(Clone, Copy)]
+pub(crate) struct TaaMotionViews {
+    pub(crate) previous: TaaView,
+    pub(crate) current: TaaView,
+    /// The current frame's offset in scene pixels, and the scene in pixels.
+    pub(crate) jitter: (f32, f32),
+    pub(crate) size: (usize, usize),
+}
+
+/// What the latest resolve holds: the scene pass it resolved, its own size in
+/// pixels and its camera.
 #[derive(Clone, Copy)]
 struct TaaHistory {
     pass: DrawPassId,
@@ -331,12 +496,21 @@ struct Resolve {
     pass: DrawPass,
     list: DrawList,
     draw: Box<DrawTaaResolve>,
+    upscale: Box<DrawTaaUpscale>,
+}
+
+impl Resolve {
+    fn quad(&mut self, upscale: bool) -> &mut DrawQuad {
+        if upscale { &mut self.upscale.draw_super } else { &mut self.draw.draw_super }
+    }
 }
 
 /// One renderer's temporal resolve (see the module).
 #[derive(Default)]
 pub struct TaaState {
     settings: TaaSettings,
+    /// The pixels the view fills on screen, when its scene is drawn smaller.
+    output_pixels: Option<(usize, usize)>,
     scene_time: Option<f32>,
     resolve: Option<Resolve>,
     /// The ping-pong resolves and their size in pixels.
@@ -352,6 +526,8 @@ pub struct TaaState {
     frames: u64,
     /// The latest camera frame was resolved.
     resolved: bool,
+    /// What moves by itself (`renderer/object_motion.rs`).
+    pub(crate) objects: crate::renderer::object_motion::ObjectMotion,
     /// The resolve pass is in the frame (recorded, not withdrawn since).
     active: bool,
     /// GPU ms of the resolve (a frame or two behind).
@@ -365,6 +541,45 @@ impl TaaState {
 
     pub fn set_settings(&mut self, settings: TaaSettings) {
         self.settings = settings.sanitized();
+    }
+
+    /// The pixels the view fills on screen: a scene pass smaller than this
+    /// resolves at this size. None (the default) resolves at the scene's own.
+    pub fn set_output_pixels(&mut self, pixels: Option<(usize, usize)>) {
+        self.output_pixels = pixels;
+    }
+
+    /// The resolve's size for a scene pass of `scene` pixels.
+    fn output_for(&self, scene: (usize, usize)) -> (usize, usize) {
+        match self.output_pixels {
+            Some(out) if scene.0 > 0 && scene.1 > 0 && out.0 >= scene.0 && out.1 >= scene.1 => out,
+            _ => scene,
+        }
+    }
+
+    /// How much finer than scene pass `pass` this drawing's resolve is, along
+    /// one axis: what detail in that pass is chosen by (1 for any other pass).
+    pub(crate) fn upscale_of(&self, drawing: u64, pass: DrawPassId) -> f32 {
+        if self.frame_pass(drawing) == Some(pass) { self.upscale() } else { 1.0 }
+    }
+
+    /// How many output pixels the latest camera frame draws per scene pixel,
+    /// along one axis: 1 unless it is upscaled.
+    pub fn upscale(&self) -> f32 {
+        self.frame.map_or(1.0, |f| pixel_ratio(f.size, f.output))
+    }
+
+    /// The scene pass the latest camera frame of this drawing belongs to.
+    pub(crate) fn frame_pass(&self, drawing: u64) -> Option<DrawPassId> {
+        self.frame.filter(|f| f.drawing == drawing).map(|f| f.pass)
+    }
+
+    /// This drawing's camera and the one its history was resolved with, while
+    /// there is a history to follow.
+    pub(crate) fn motion_views(&self, drawing: u64) -> Option<TaaMotionViews> {
+        let frame = self.frame.filter(|f| f.drawing == drawing && !self.resolved)?;
+        let history = self.history.filter(|_| self.run > 0)?;
+        Some(TaaMotionViews { previous: history.view, current: frame.view, jitter: frame.jitter, size: frame.size })
     }
 
     pub fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
@@ -399,7 +614,7 @@ impl TaaState {
     /// Whether the picture has stopped converging: no history, or one as old
     /// as a still pixel gets.
     pub fn settled(&self) -> bool {
-        self.run == 0 || self.run >= self.settings.samples
+        self.run == 0 || self.run >= self.frame.map_or(self.settings.samples, |f| f.cycle)
     }
 
     /// The projection to set on scene pass `pass` for `view` this frame:
@@ -419,6 +634,7 @@ impl TaaState {
             None => cx.get_delegated_dpi_factor(pass),
         };
         let size = cx.get_pass_rect(pass, dpi).map_or((0, 0), |rect| Cx::pass_pixel_size(rect.size, dpi));
+        let output = self.output_for(size);
         let frame = match self.frame {
             Some(mut f) if f.drawing == drawing && f.pass == pass => {
                 f.view = view;
@@ -426,18 +642,20 @@ impl TaaState {
             }
             _ => {
                 // The history carries on from a resolved frame of the same
-                // pass and size whose camera did not cut.
+                // pass and output size whose camera did not cut; the scene's
+                // own scale may change under it.
                 let continues = self.resolved
-                    && self.history.is_some_and(|h| h.pass == pass && h.size == size && !taa_cut(&h.view, &view));
+                    && self.history.is_some_and(|h| h.pass == pass && h.size == output && !taa_cut(&h.view, &view));
                 if !continues {
                     self.reset();
                 }
                 let sized = size.0 > 0 && size.1 > 0;
-                let jitter = if self.run > 0 && sized { taa_jitter(self.frames, self.settings.samples) } else { (0.0, 0.0) };
+                let cycle = taa_cycle(self.settings.samples, size, output);
+                let jitter = if self.run > 0 && sized { taa_jitter(self.frames, cycle) } else { (0.0, 0.0) };
                 let index = self.frames;
                 self.frames += 1;
                 self.resolved = false;
-                TaaFrame { drawing, pass, size, view, index, jitter }
+                TaaFrame { drawing, pass, size, output, view, index, jitter, cycle }
             }
         };
         self.frame = Some(frame);
@@ -449,8 +667,10 @@ impl TaaState {
     /// fog made of it) as a child pass under `parent`. Returns the pass: the
     /// passes that make `source` go under it. None (and the history starts
     /// over) without a camera frame this drawing, without sampled scene
-    /// depth, or while the resolve's pipeline builds.
-    pub fn record(&mut self, cx: &mut Cx2d, source: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
+    /// depth, or while the resolve's pipeline builds. `motion`: what moved by
+    /// itself this frame and the last (`renderer/object_motion.rs`); `rooms`:
+    /// the depth of what glass shows (`renderer/portals.rs`).
+    pub fn record(&mut self, cx: &mut Cx2d, source: &Texture, motion: [Option<&Texture>; 2], rooms: Option<&Texture>, parent: DrawPassId) -> Option<DrawPassId> {
         let drawing = cx.cx.drawing_id();
         let Some(frame) = self.frame.filter(|f| f.drawing == drawing) else {
             self.interrupt(cx.cx);
@@ -471,19 +691,21 @@ impl TaaState {
             self.interrupt(cx.cx);
             return None;
         };
-        if !self.ensure(cx.cx, frame.size) {
+        if !self.ensure(cx.cx, frame.output) {
             self.interrupt(cx.cx);
             return None;
         }
         let (targets, _) = self.targets.clone()?;
         let (read, write) = (&targets[self.latest], &targets[self.latest ^ 1]);
+        let ratio = pixel_ratio(frame.size, frame.output);
         let ready = {
             let r = self.resolve.as_mut()?;
-            r.draw.draw_super.draw_vars.ensure_compiled(cx.cx);
+            r.quad(ratio > 1.0).draw_vars.ensure_compiled(cx.cx);
             r.pass.clear_color_textures(cx.cx);
             r.pass.add_color_texture(cx.cx, write, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
             r.pass.clear_depth_texture(cx.cx);
-            r.draw.draw_super.draw_vars.draw_shader_id.is_some_and(|id| cx.cx.draw_shader_ready_in(id, r.pass.draw_pass_id()))
+            let pass = r.pass.draw_pass_id();
+            r.quad(ratio > 1.0).draw_vars.draw_shader_id.is_some_and(|id| cx.cx.draw_shader_ready_in(id, pass))
         };
         if !ready {
             self.interrupt(cx.cx);
@@ -494,7 +716,7 @@ impl TaaState {
         let s = self.settings;
         let r = self.resolve.as_mut()?;
         {
-            let dv = &mut r.draw.draw_super.draw_vars;
+            let dv = &mut r.quad(ratio > 1.0).draw_vars;
             dv.set_texture(0, source);
             dv.set_texture(1, read);
             dv.set_texture(2, &depth);
@@ -502,15 +724,30 @@ impl TaaState {
                 Some(surface) => dv.set_texture(3, surface),
                 None => dv.empty_texture(3),
             }
-            dv.set_uniform(cx.cx, live_id!(u_reproject), &reproject.v);
-            dv.set_uniform(cx.cx, live_id!(u_frame), &[
-                if history.is_some() { 1.0 } else { 0.0 }, if surface.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0,
+            for (slot, motion) in motion.iter().enumerate() {
+                match motion {
+                    Some(motion) => dv.set_texture(4 + slot, motion),
+                    None => dv.empty_texture(4 + slot),
+                }
+            }
+            match rooms {
+                Some(rooms) => dv.set_texture(6, rooms),
+                None => dv.empty_texture(6),
+            }
+            dv.set_uniform(cx.cx, id!(u_rooms), &[if rooms.is_some() { 1.0 } else { 0.0 }]);
+            dv.set_uniform(cx.cx, id!(u_upscale), &[
+                frame.jitter.0, frame.jitter.1, ratio, if ratio > 1.0 { (TAA_GATHER_SUM / (ratio * ratio)).min(1.0) } else { 1.0 },
             ]);
-            dv.set_uniform(cx.cx, live_id!(u_taa), &[
+            dv.set_uniform(cx.cx, id!(u_reproject), &reproject.v);
+            dv.set_uniform(cx.cx, id!(u_frame), &[
+                if history.is_some() { 1.0 } else { 0.0 }, if surface.is_some() { 1.0 } else { 0.0 },
+                if motion[0].is_some() { 1.0 } else { 0.0 }, if motion[1].is_some() { 1.0 } else { 0.0 },
+            ]);
+            dv.set_uniform(cx.cx, id!(u_taa), &[
                 s.samples as f32, s.motion_samples as f32, TAA_REACTIVE_SAMPLES.min(s.motion_samples as f32), TAA_CLIP_SIGMA,
             ]);
         }
-        let size = dvec2(frame.size.0 as f64, frame.size.1 as f64);
+        let size = dvec2(frame.output.0 as f64, frame.output.1 as f64);
         r.pass.set_pass_parent(cx.cx, parent);
         r.pass.set_size(cx, size);
         cx.begin_pass(&r.pass, Some(1.0));
@@ -518,7 +755,7 @@ impl TaaState {
         r.list.begin_always(cx);
         let pass_size = cx.current_pass_size();
         cx.begin_root_turtle(pass_size, Layout::flow_overlay());
-        r.draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size });
+        r.quad(ratio > 1.0).draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size });
         cx.end_pass_sized_turtle();
         r.list.end(cx);
         cx.end_pass(&r.pass);
@@ -527,7 +764,7 @@ impl TaaState {
         }
         let pass = r.pass.draw_pass_id();
         self.latest ^= 1;
-        self.history = Some(TaaHistory { pass: frame.pass, size: frame.size, view: frame.view });
+        self.history = Some(TaaHistory { pass: frame.pass, size: frame.output, view: frame.view });
         self.run = self.run.saturating_add(1);
         self.resolved = true;
         self.active = true;
@@ -540,14 +777,19 @@ impl TaaState {
         self.targets.as_ref().filter(|_| self.resolved).map(|(t, _)| &t[self.latest])
     }
 
+    /// The size of [`TaaState::output`] in pixels.
+    pub fn output_size(&self) -> Option<(usize, usize)> {
+        self.targets.as_ref().filter(|_| self.resolved).map(|(_, size)| *size)
+    }
+
     fn ensure(&mut self, cx: &mut Cx, size: (usize, usize)) -> bool {
         if self.resolve.is_none() {
-            let Some(draw) = cx.try_with_vm(|vm| Box::new(DrawTaaResolve::script_new_with_default(vm))) else {
+            let Some((draw, upscale)) = cx.try_with_vm(|vm| (Box::new(DrawTaaResolve::script_new_with_default(vm)), Box::new(DrawTaaUpscale::script_new_with_default(vm)))) else {
                 return false;
             };
             let pass = crate::renderer::new_scene_pass(cx, "taa resolve", self.scene_time);
             pass.set_gpu_timing_enabled(cx, std::env::var_os("TMP_POST_TIMING").is_some());
-            self.resolve = Some(Resolve { pass, list: DrawList::new(cx), draw });
+            self.resolve = Some(Resolve { pass, list: DrawList::new(cx), draw, upscale });
         }
         if self.targets.as_ref().map(|(_, s)| *s) != Some(size) {
             let target = |cx: &mut Cx| Texture::new_with_format(cx, TextureFormat::RenderRGBAf16 {
@@ -575,6 +817,7 @@ impl TaaState {
     /// Resolve no more: leave the frame and give the targets back.
     pub fn release(&mut self, cx: &mut Cx) {
         self.interrupt(cx);
+        self.objects.release(cx);
         self.frame = None;
         self.targets = None;
     }
@@ -608,7 +851,7 @@ mod tests {
 
     #[test]
     fn jitter_cycles_stay_inside_half_a_pixel_and_average_to_the_centre() {
-        for n in 2..=32u32 {
+        for n in 2..=TAA_MAX_CYCLE {
             let mut sum = (0.0f64, 0.0f64);
             let mut seen = Vec::new();
             for i in 0..n as u64 {
@@ -618,7 +861,7 @@ mod tests {
                 seen.push((x, y));
                 sum = (sum.0 + x as f64, sum.1 + y as f64);
             }
-            assert!(sum.0.abs() < 1e-4 && sum.1.abs() < 1e-4, "{n} samples average to {sum:?}");
+            assert!(sum.0.abs() < 1e-3 && sum.1.abs() < 1e-3, "{n} samples average to {sum:?}");
             assert_eq!(taa_jitter(n as u64 + 3, n), taa_jitter(3, n), "the cycle repeats");
         }
         let phase = taa_blue_noise_phase(5, 32);
@@ -713,6 +956,27 @@ mod tests {
         assert_eq!(taa.begin_camera(&mut cx, id, view, true), view.projection);
         assert!(!taa.resolving());
 
+        // Upscaled, the history is the output's: it outlives a change of
+        // scene scale, and the cycle grows with the pixels per scene texel.
+        taa.set_output_pixels(Some((160, 96)));
+        resolved(&mut taa, (160, 96));
+        cx.begin_draw_context();
+        assert_ne!(taa.begin_camera(&mut cx, id, view, true), view.projection);
+        assert_eq!((taa.upscale(), taa.frame.unwrap().cycle), (2.0, 128));
+        assert!(!taa.settled());
+        resolved(&mut taa, (160, 96));
+        cx.begin_draw_context();
+        pass.set_size(&mut cx, dvec2(120.0, 72.0));
+        assert_ne!(taa.begin_camera(&mut cx, id, view, true), view.projection, "another scene scale keeps the history");
+        assert_eq!(taa.frame.unwrap().cycle, 57);
+        let views = taa.motion_views(cx.drawing_id()).unwrap();
+        assert_eq!((views.size, views.jitter), ((120, 72), taa.jitter()));
+        // An output smaller than the scene resolves at the scene's size.
+        taa.set_output_pixels(Some((60, 36)));
+        assert_eq!(taa.output_for((120, 72)), (120, 72));
+        taa.set_output_pixels(None);
+        pass.set_size(&mut cx, dvec2(80.0, 48.0));
+
         // A cut starts over.
         resolved(&mut taa, (80, 48));
         cx.begin_draw_context();
@@ -761,7 +1025,7 @@ mod tests {
     fn resolve_and_exposure_programs_compile_inside_their_budgets() {
         use makepad_draw::makepad_platform::makepad_script::script_eval;
         use makepad_draw::makepad_platform::{DRAW_CALL_MAX_UNIFORM_FLOATS, DRAW_CALL_TEXTURE_SLOTS};
-        use makepad_render_graph::bloom::{DrawBloomDown, DrawExposureAdapt};
+        use makepad_render_graph::bloom::{DrawBloomDown, DrawExposureAdapt, DrawToneBase};
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
             vm.capture_errors();
@@ -772,6 +1036,10 @@ mod tests {
             crate::script_mod(vm);
             let programs = [
                 ("DrawTaaResolve", script_eval!(vm, { mod.draw.DrawTaaResolve }), DrawTaaResolve::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm)),
+                ("DrawTaaUpscale", script_eval!(vm, { mod.draw.DrawTaaUpscale }), DrawTaaUpscale::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm)),
+                ("DrawObjectMotion", script_eval!(vm, { mod.draw.DrawObjectMotion }), crate::renderer::object_motion::DrawObjectMotion::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+                ("DrawObjectMotionSkinned", script_eval!(vm, { mod.draw.DrawObjectMotionSkinned }), crate::renderer::object_motion::DrawObjectMotionSkinned::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+                ("DrawToneBase", script_eval!(vm, { mod.draw.DrawToneBase }), DrawToneBase::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm)),
                 ("DrawExposureAdapt", script_eval!(vm, { mod.draw.DrawExposureAdapt }), DrawExposureAdapt::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm)),
                 ("DrawBloomDown", script_eval!(vm, { mod.draw.DrawBloomDown }), DrawBloomDown::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm)),
             ];

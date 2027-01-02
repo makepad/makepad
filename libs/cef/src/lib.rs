@@ -95,6 +95,32 @@ pub struct SinkTarget {
     pub height: usize,
 }
 
+/// What a page asks the network for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    /// The document of the browser itself.
+    MainFrame,
+    SubFrame,
+    Resource,
+}
+
+/// A [`RequestGuard`]'s answer.
+pub enum Admission {
+    Allow,
+    Refuse,
+    /// Only this tells, and it may take its time: [`RequestGuard::run`] gets it, and the request waits.
+    Ask(Box<dyn FnOnce() -> bool + Send>),
+}
+
+/// Says what a browser may load, for every request and every address it is redirected to, before
+/// anything is sent. CEF's own threads call it. Requests of service workers and WebSockets do not
+/// belong to a browser and do not come here.
+pub trait RequestGuard: Send + Sync {
+    fn admit(&self, url: &str, kind: RequestKind) -> Admission;
+    /// Runs `work` on a thread that may wait.
+    fn run(&self, work: Box<dyn FnOnce() + Send>);
+}
+
 /// Where a browser's accelerated frames go instead of its one target: a
 /// ring of shared textures (another process's, `makepad_app_host::
 /// frame_ring`). Called on the thread CEF paints on, inside its paint
@@ -317,6 +343,17 @@ impl Browser {
         Self::new(url, width, height, scale_factor)
     }
 
+    pub fn new_guarded(
+        url: &str,
+        width: usize,
+        height: usize,
+        scale_factor: f32,
+        _options: BrowserOptions,
+        _guard: Option<std::sync::Arc<dyn RequestGuard>>,
+    ) -> Result<Self> {
+        Self::new(url, width, height, scale_factor)
+    }
+
     pub fn resize(&mut self, _width: usize, _height: usize, _scale_factor: f32) -> Result<()> {
         Ok(())
     }
@@ -495,6 +532,10 @@ impl Browser {
     }
 
     pub fn take_popup_requests(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn take_refused_navigations(&mut self) -> Vec<String> {
         Vec::new()
     }
 

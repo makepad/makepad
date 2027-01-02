@@ -5,16 +5,20 @@
 //! straight into the bytes of its layout -- no lowering, optimisation or code generation of
 //! an initializer function that runs once. Lookup tables (unicode properties, OpenType
 //! language tags) are the common case. Anything outside this subset returns None and the
-//! initializer is compiled and run as before (jit.rs run_init), so the subset only decides
-//! speed, never semantics. Pointers in the result address the unit's stable data, static
-//! storage, or permanent function entries. A mutable argument can lend a local's
-//! bytes to a const fn without exposing a pointer to interpreter storage.
+//! initializer is compiled and run, or, for a target whose code cannot run here, interpreted with
+//! a model of memory (jit/link.rs run_init), so the subset only decides speed, never semantics.
+//! Pointers in the result address the unit's stable data, static storage, or permanent function entries.
+//! A mutable argument can lend a local's bytes to a const fn without exposing a pointer to
+//! interpreter storage.
+
+#![cfg_attr(any(relax, relax_unwind), relax(hot))]
 
 use crate::ast::{BinOp, ExprId, ExprKind, ItemKind, LitKind, Stmt, UnOp};
 use crate::jit::Unit;
-use crate::program::{DefKind, Prim};
+use crate::program::{DefId, DefKind, Prim};
 use crate::typeck::{Body, Coerce, Res};
 use crate::types::{TyId, TyKind};
+use relax_types::ast_visit::{walk_pat, Visitor};
 
 /// Steps (expressions evaluated) per initializer before giving up: tables are large but
 /// straight-line; a runaway (deep recursion through const fns) falls back to the JIT.
@@ -30,6 +34,25 @@ thread_local! {
 
 pub(crate) fn last_failure() -> Option<String> {
     LAST_REASON.with(|r| r.borrow().clone())
+}
+
+/// Why the interpreter had no value either, after this evaluator's own reason.
+pub(crate) fn add_failure(why: &str) {
+    LAST_REASON.with(|r| {
+        let mut r = r.borrow_mut();
+        *r = Some(match r.take() { Some(first) => format!("{first}; {why}"), None => why.to_string() });
+    });
+}
+
+/// The function a function item is reified to.
+enum Reified { /** a slot's entry */ Slot(u32), /** a C function, only its name known (ahead of time) */ Foreign(DefId) }
+
+/// The callable address and the symbol of the function of FnDef type `t`, as a reified function item has it.
+pub(crate) fn fn_address(u: &mut Unit, t: TyId) -> Option<(u64, relax_backend::rir::Sym)> {
+    Some(match Ctx::new(u, false).reify(t)? {
+        Reified::Slot(id) => { let at = u.entry(id); (at, u.syms.intern(crate::syms::SymKind::Thunk(id), at)) }
+        Reified::Foreign(d) => (u.aot_foreign_addr(d), u.aot_foreign_sym(d)),
+    })
 }
 
 /// A value's bytes. Up to 16 of them (unit, scalars, thin and wide pointers) are held inline:
@@ -141,6 +164,21 @@ impl Env {
     fn storage(&mut self, li: usize) -> Option<&mut Val> {
         if let Some((_, bytes)) = self.borrows.iter_mut().find(|(i, _)| *i == li) { return Some(bytes); }
         self.locals.get_mut(li)?.as_mut()
+    }
+}
+
+/// Takes the values out of the locals a pattern binds.
+struct Unset<'a> {
+    ast: &'a crate::ast::Ast,
+    b: &'a Body,
+    env: &'a mut Env,
+}
+
+impl<'a> Visitor<'a> for Unset<'a> {
+    fn ast(&self) -> &'a crate::ast::Ast { self.ast }
+    fn pat(&mut self, p: crate::ast::PatId) {
+        if let Some(local) = self.b.pat_local.get(&p.0).and_then(|&li| self.env.locals.get_mut(li as usize)) { *local = None; }
+        walk_pat(self, p);
     }
 }
 
@@ -814,6 +852,24 @@ mod tests {
                 total
             }
             pub const STEPS: u32 = steps(10);
+            const fn signed(text: &[u8]) -> i32 {
+                let mut sum = 0;
+                let mut i = 0;
+                while i < text.len() {
+                    let (digit, sign);
+                    if text[i] == b'-' {
+                        i += 1;
+                        sign = -1;
+                    } else {
+                        sign = 1;
+                    }
+                    digit = (text[i] - b'0') as i32;
+                    sum = sum * 10 + sign * digit;
+                    i += 1;
+                }
+                sum
+            }
+            pub const DEFERRED: i32 = signed(b"4-23");
             pub struct Clock { pub hz: u32, pub n: u8 }
             const CLOCKS: [Clock; 3] = [Clock { hz: 16_000, n: 39 }, Clock { hz: 22_050, n: 28 }, Clock { hz: 48_000, n: 13 }];
             pub const RATES: [u32; 3] = {
@@ -902,6 +958,7 @@ mod tests {
             assert_eq!(value("INDIRECT"), None);
             assert!(last_failure().unwrap().contains("a * b"));
             assert_eq!(value("STEPS"), Some((0..10u32).map(|i| match i % 4 { 0 => 3, r => r + 1 }).sum::<u32>() as u128), "{:?}", last_failure());
+            assert_eq!(value("DEFERRED"), Some(383), "{:?}", last_failure());
             assert_eq!(value("RATES"), Some(16_000 | 22_050 << 32 | 48_000 << 64), "{:?}", last_failure());
             assert_eq!(value("ENDS"), Some(u32::from_le_bytes([39, 28, 13, 3]) as u128), "{:?}", last_failure());
             let cleanup = value("CLEANUP").unwrap_or_else(|| panic!("{:?}", last_failure()));
@@ -2036,6 +2093,12 @@ impl<'a> Ctx<'a> {
                         return None;
                     }
                 }
+                // `let x;`: no value until its assignment, whatever an earlier turn of a loop left there
+                Stmt::Let(r) => {
+                    let ast = &self.u.prog.files[file].ast;
+                    let mut unset = Unset { ast, b, env };
+                    unset.pat(ast.row(r).pat);
+                }
                 Stmt::Expr(false, x) if k + 1 == n => return self.eval(b, env, x),
                 Stmt::Expr(_, x) => { self.eval(b, env, x)?; }
                 Stmt::Item(_) | Stmt::Empty => {}
@@ -2049,7 +2112,7 @@ impl<'a> Ctx<'a> {
     fn const_param_bytes(&mut self, b: &Body, i: u32) -> Option<Val> {
         let TyKind::Const(v) = b.args.get(i as usize).map(|a| self.kind(*a))? else { return None };
         let value = v.try_to_value(&self.u.tcx.tys)?;
-        let scalar = value.valtree.try_to_leaf()?;
+        let scalar = value.valtree.try_to_leaf(&self.u.tcx.tys)?;
         let n = self.size(value.ty) as usize;
         let bits = scalar.to_bits(scalar.size());
         Some(Val::of(bits.to_le_bytes().get(..n)?))
@@ -2701,26 +2764,29 @@ impl<'a> Ctx<'a> {
     }
 
     fn fn_pointer(&mut self, t: TyId) -> Option<Val> {
+        Some(Val::word(match self.reify(t)? {
+            Reified::Slot(id) => self.u.entry(id),
+            Reified::Foreign(d) => self.u.aot_foreign_addr(d),
+        }))
+    }
+
+    fn reify(&mut self, t: TyId) -> Option<Reified> {
         // rustc_const_eval/src/interpret/cast.rs: InterpCx::cast reifies FnDef constants.
         // Unit::entry is a permanent callable address, including before the body is compiled.
         let TyKind::FnDef(d, args, _) = self.kind(t) else { return None };
         let instance = self.u.tcx.resolve_instance_raw(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, self.u.tcx.tys.list(args)).ok()?;
         // Both trivial and nontrivial drop glue use the same entry as lowered calls.
         if let crate::instance::InstanceKind::Shim(crate::instance::ShimKind::DropGlue(..)) = instance.def {
-            return Some(Val::word(self.u.entry(self.u.instance_fn_id(instance))));
+            return Some(Reified::Slot(self.u.instance_fn_id(instance)));
         }
         let crate::instance::InstanceKind::Item(d) = instance.def else { return None; };
         let args = instance.compact_args(&self.u.tcx);
         // Foreign symbols and track_caller shims have different entry conventions.
         if self.u.prog.def(d).kind == DefKind::ForeignFn {
-            if self.u.aot_target {
-                return Some(Val::word(self.u.aot_foreign_addr(d)));
-            }
-            return None;
+            return self.u.aot_target.then_some(Reified::Foreign(d));
         }
         if self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.track_caller()) { return None; }
-        let id = self.u.fn_id(crate::jit::FnKey::Inst(d, args));
-        Some(Val::word(self.u.entry(id)))
+        Some(Reified::Slot(self.u.fn_id(crate::jit::FnKey::Inst(d, args))))
     }
 
     fn lit(&mut self, b: &Body, e: ExprId, k: LitKind, t: TyId) -> Option<Val> {
@@ -3112,6 +3178,9 @@ impl<'a> Ctx<'a> {
         } else {
             (d, args)
         };
+        // (the body around an inline const or a promoted value reads what they read)
+        let reader = crate::jit::building_slot(u);
+        if let Some(r) = reader { crate::jit::note_const_value(u, d, &args, r); }
         if let Some(&a) = u.consts.get(&(d, args.clone())) {
             crate::jit::cert_note_value(u, d, &args);
             return Some(a);
@@ -3123,6 +3192,8 @@ impl<'a> Ctx<'a> {
         // Nested CTFE used to bypass the persistent value cache even when the
         // outer initializer came from a warm program.
         if let Some(a) = unsafe { crate::cache::const_value(u as *mut Unit, d, &args) } {
+            crate::jit::warm_inputs(u, d, &args);
+            if let Some(r) = reader { crate::jit::note_const_value(u, d, &args, r); }
             u.put_const(d, args, a);
             return Some(a);
         }
@@ -3141,20 +3212,37 @@ impl<'a> Ctx<'a> {
         let _ = CONSTS_READING.try_with(|c| c.borrow_mut().push((d, args.clone())));
         self.depth += 1;
         let cert = crate::jit::CertGuard::begin(crate::jit::FnKey::Inst(d, args.clone()));
-        let bytes = { let _pop = Pop; eval_bytes(self.u, d, &args) };
+        let (buf, ok) = if self.u.interpreted_initializers_only() {
+            // (without code to fall back to, a constant that needs memory is interpreted on its own)
+            let l = self.u.layout_of(t);
+            let buf = self.u.data(&vec![0u8; l.size.max(1) as usize], l.align.max(8) as u64, crate::syms::DataKind::Typed(t));
+            let ok = {
+                let _pop = Pop;
+                self.u.ctfe_eval_into(d, &args, buf)
+            };
+            (buf, ok)
+        } else {
+            let bytes = { let _pop = Pop; eval_bytes(self.u, d, &args) };
+            // Allocate into the unit's data arena only once CTFE succeeds so fallbacks do not
+            // permanently consume bump-allocated data memory or register phantom symbols.
+            match bytes {
+                Some(bytes) => {
+                    let l = self.u.layout_of(t);
+                    let buf = if bytes.is_empty() {
+                        self.u.data(&[0u8], l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+                    } else {
+                        self.u.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+                    };
+                    (buf, true)
+                }
+                None => (0, false),
+            }
+        };
         self.depth -= 1;
-        let Some(bytes) = bytes else {
+        if !ok {
             if self.trace && self.reason.is_none() { self.reason = last_failure(); }
             return None;
-        };
-        // Allocate into the unit's data arena only once CTFE succeeds so fallbacks do not
-        // permanently consume bump-allocated data memory or register phantom symbols.
-        let l = self.u.layout_of(t);
-        let buf = if bytes.is_empty() {
-            self.u.data(&[0u8], l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
-        } else {
-            self.u.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
-        };
+        }
         self.u.syms.set_data_name(buf, crate::jit::const_name(self.u, d, &args));
         let cert = cert.finish();
         zero_undefined(self.u, t, buf);
@@ -3165,6 +3253,8 @@ impl<'a> Ctx<'a> {
         }
         let u = &mut *self.u;
         crate::zone_alloc::kept_with(|| u.const_certs.insert((d, args.clone()), cert));
+        crate::jit::note_const_inputs(u, d, &args);
+        if let Some(r) = reader { crate::jit::note_const_value(u, d, &args, r); }
         self.u.put_const(d, args, buf);
         Some(buf)
     }

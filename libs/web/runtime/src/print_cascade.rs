@@ -118,7 +118,7 @@ impl PageSelector {
         for token in tokens {
             let Token::Ident(word) = token else { continue };
             // A name comes first, before any colon.
-            if std::ptr::eq(token, &tokens[0]) { out.name = Some(word.clone()); continue; }
+            if std::ptr::eq(token, &tokens[0]) { out.name = Some(word.to_string()); continue; }
             match word.as_str() {
                 "first" => out.first = true,
                 "blank" => out.blank = true,
@@ -172,7 +172,7 @@ impl PageRules {
                 Source::Inline(css) => Some((&**css, &page.base, false)),
                 Source::Link(url) => {
                     let request = spec.origin.and_then(|n| page.dom.element_data(n)).and_then(crate::fetch_worker::ResourceFetchOverride::for_link);
-                    page.sheet_cache.get(&sheet_key(url, request.as_ref())).map(|s| (s.text.as_str(), &s.base, true))
+                    host.external_sheet(spec.origin, &sheet_key(url, request.as_ref())).map(|s| (s.text.as_str(), &s.base, true))
                 }
             }
         });
@@ -214,7 +214,7 @@ impl PageRules {
 }
 
 struct Walk<'a> {
-    cache: &'a HashMap<String, ExternalSheet>,
+    cache: &'a HashMap<String, std::sync::Arc<ExternalSheet>>,
     vp: &'a ViewportCtx,
     layers: HashMap<(Vec<u32>, String), u32>,
     anonymous: u32,
@@ -294,8 +294,8 @@ fn absolute_urls(value: &mut [Token], base: &Url) {
     let mut in_url = false;
     for token in value {
         match token {
-            Token::Url(raw) => if let Ok(url) = Url::parse_with_base(raw, base) { *raw = url.to_string(); },
-            Token::String(raw) if in_url => if let Ok(url) = Url::parse_with_base(raw, base) { *raw = url.to_string(); },
+            Token::Url(raw) => if let Ok(url) = Url::parse_with_base(raw, base) { *raw = url.to_string().into(); },
+            Token::String(raw) if in_url => if let Ok(url) = Url::parse_with_base(raw, base) { *raw = url.to_string().into(); },
             _ => {}
         }
         in_url = matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src"));

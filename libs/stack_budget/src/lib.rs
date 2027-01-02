@@ -1,14 +1,24 @@
 //! Stack bounds and descent budgets for downward-growing thread stacks.
 //! Pass the address of a live stack local as the marker.
 
-/// The current thread's OS-reported stack bounds as (low, exclusive high).
-/// Returns (0, 0) when the OS cannot supply a range.
+static HOST_STACK: std::sync::OnceLock<fn() -> Option<(usize, usize)>> = std::sync::OnceLock::new();
+
+/// Sets what a host that moves threads onto stacks of its own answers for the
+/// calling thread: the (low, exclusive high) of its stack, or None on the OS's.
+/// The first hook stays.
+pub fn set_host_stack(hook: fn() -> Option<(usize, usize)>) {
+    let _ = HOST_STACK.set(hook);
+}
+
+/// The current thread's stack bounds as (low, exclusive high): the host's
+/// stack ([`set_host_stack`]), else what the OS reports.
+/// Returns (0, 0) when neither can supply a range.
 pub fn thread_stack_range() -> (usize, usize) {
-    os_stack_range()
+    HOST_STACK.get().and_then(|hook| hook()).unwrap_or_else(os_stack_range)
 }
 
 /// Bytes below the marker on the current thread. If a manual stack or web
-/// worker has no matching OS descriptor, assume Makepad's smallest thread
+/// worker has no matching host or OS descriptor, assume Makepad's smallest thread
 /// stack (64 KiB, `MIN_THREAD_STACK_SIZE` in platform/src/thread.rs).
 pub fn remaining_stack_bytes(marker: usize) -> usize {
     thread_local! {

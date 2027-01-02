@@ -21,6 +21,7 @@ pub enum SearchStep {
 pub trait Searcher<'a> {
     fn haystack(&self) -> &'a str;
     fn next(&mut self) -> SearchStep;
+    #[relax(hot)]
     fn next_match(&mut self) -> Option<(usize, usize)> {
         loop {
             match self.next() {
@@ -30,6 +31,7 @@ pub trait Searcher<'a> {
             }
         }
     }
+    #[relax(hot)]
     fn next_reject(&mut self) -> Option<(usize, usize)> {
         loop {
             match self.next() {
@@ -43,6 +45,7 @@ pub trait Searcher<'a> {
 
 pub trait ReverseSearcher<'a>: Searcher<'a> {
     fn next_back(&mut self) -> SearchStep;
+    #[relax(hot)]
     fn next_match_back(&mut self) -> Option<(usize, usize)> {
         loop {
             match self.next_back() {
@@ -52,6 +55,7 @@ pub trait ReverseSearcher<'a>: Searcher<'a> {
             }
         }
     }
+    #[relax(hot)]
     fn next_reject_back(&mut self) -> Option<(usize, usize)> {
         loop {
             match self.next_back() {
@@ -132,6 +136,8 @@ impl<'a> Pattern<'a> for char {
 }
 
 impl<'a> CharSearcher<'a> {
+    #[inline]
+    #[relax(hot)]
     fn matches_at(&self, i: usize) -> bool {
         let b = self.haystack.as_bytes();
         let mut k = 0;
@@ -162,6 +168,7 @@ impl<'a> Searcher<'a> for CharSearcher<'a> {
             SearchStep::Reject(old, self.finger)
         }
     }
+    #[relax(hot)]
     fn next_match(&mut self) -> Option<(usize, usize)> {
         let n = self.utf8_size;
         let b = self.haystack.as_bytes();
@@ -195,6 +202,7 @@ impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
             SearchStep::Reject(self.finger_back, old)
         }
     }
+    #[relax(hot)]
     fn next_match_back(&mut self) -> Option<(usize, usize)> {
         let n = self.utf8_size;
         let b = self.haystack.as_bytes();
@@ -332,6 +340,7 @@ impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
     }
 
     #[inline]
+    #[relax(hot)]
     fn next_match(&mut self) -> Option<(usize, usize)> {
         match self.searcher {
             StrSearcherImpl::Empty(..) => loop {
@@ -411,6 +420,7 @@ impl<'a, 'b> ReverseSearcher<'a> for StrSearcher<'a, 'b> {
     }
 
     #[inline]
+    #[relax(hot)]
     fn next_match_back(&mut self) -> Option<(usize, usize)> {
         match self.searcher {
             StrSearcherImpl::Empty(..) => loop {
@@ -556,6 +566,7 @@ impl TwoWaySearcher {
     // How far we can jump when we encounter a mismatch is all based on the fact
     // that (u, v) is a critical factorization for the needle.
     #[inline]
+    #[relax(hot)]
     fn next<S>(&mut self, haystack: &[u8], needle: &[u8], long_period: bool) -> S::Output
     where
         S: TwoWayStrategy,
@@ -639,6 +650,7 @@ impl TwoWaySearcher {
     // To search in reverse through the haystack, we search forward through
     // a reversed haystack with a reversed needle, matching first u' and then v'.
     #[inline]
+    #[relax(hot)]
     fn next_back<S>(&mut self, haystack: &[u8], needle: &[u8], long_period: bool) -> S::Output
     where
         S: TwoWayStrategy,
@@ -725,6 +737,7 @@ impl TwoWaySearcher {
     //
     // For long period cases, the resulting period is not exact (it is too short).
     #[inline]
+    #[relax(hot)]
     fn maximal_suffix(arr: &[u8], order_greater: bool) -> (usize, usize) {
         let mut left = 0; // Corresponds to i in the paper
         let mut right = 1; // Corresponds to j in the paper
@@ -771,6 +784,7 @@ impl TwoWaySearcher {
     // a critical factorization.
     //
     // For long period cases, the resulting period is not exact (it is too short).
+    #[relax(hot)]
     fn reverse_maximal_suffix(arr: &[u8], known_period: usize, order_greater: bool) -> usize {
         let mut left = 0; // Corresponds to i in the paper
         let mut right = 1; // Corresponds to j in the paper

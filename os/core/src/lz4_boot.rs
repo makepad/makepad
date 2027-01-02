@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! `MKPLZ401`: LZ4-compressed boot image container decoder and verifier.
 //!
-//! Strictly `#![no_std]`, allocation-free, and `#![forbid(unsafe_code)]` so the exact same
+//! The reader is strictly `#![no_std]`, allocation-free, and `#![forbid(unsafe_code)]` so the exact same
 //! implementation runs in `BOOTX64.EFI`, the kernel, `makepad-kvm`, and host unit tests.
 //!
 //! Wire format (little-endian):
@@ -24,6 +24,8 @@
 //! - Block data immediately after the tables: concatenated stored block payloads.
 
 use crate::ota::Sha256;
+#[cfg(any(test, feature = "alloc"))]
+use alloc::vec::Vec;
 
 pub const MKPLZ4_MAGIC: [u8; 8] = *b"MKPLZ401";
 pub const MKPLZ4_VERSION: u32 = 1;
@@ -196,6 +198,7 @@ pub enum Lz4BootError {
     BlockSha256Mismatch { block: u32 },
     CorruptBlock { block: u32 },
     Sha256Mismatch,
+    OutOfMemory,
 }
 
 impl Lz4BootHeader {
@@ -762,6 +765,89 @@ pub fn decompress_image(
     decompress_image_with_options(src, dst, max_uncompressed, true)
 }
 
+/// Restore an image that may be packed, and release the packed copy. Bytes without the magic are
+/// a plain image. A container that fails any check is an error, never a plain image.
+#[cfg(any(test, feature = "alloc"))]
+pub fn unpack(image: Vec<u8>, max_uncompressed: u64) -> Result<Vec<u8>, Lz4BootError> {
+    if !is_mkplz4(&image) {
+        return Ok(image);
+    }
+    let hdr = parse_header(&image, max_uncompressed)?;
+    let mut raw = zeroed(hdr.uncompressed_len as usize)?;
+    decompress_image(&image, &mut raw, max_uncompressed)?;
+    Ok(raw)
+}
+
+#[cfg(any(test, feature = "alloc"))]
+fn zeroed(len: usize) -> Result<Vec<u8>, Lz4BootError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Lz4BootError::OutOfMemory)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+/// Write a container. `compress` gets each block, after any branch filter. A block it declines or
+/// does not shrink is stored raw. `extra_flags` adds to the required digests.
+#[cfg(any(test, feature = "alloc"))]
+pub fn encode_image(raw: &[u8], block_size: u32, extra_flags: u32, mut compress: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+    assert!(
+        block_size.is_power_of_two() && (MKPLZ4_MIN_BLOCK_SIZE..=MKPLZ4_MAX_BLOCK_SIZE).contains(&block_size),
+        "invalid MKPLZ401 block_size {block_size}"
+    );
+    const ALLOWED_EXTRA: u32 = MKPLZ4_FLAG_SHA256 | MKPLZ4_FLAG_BLOCK_CRC | MKPLZ4_FLAG_ARM64_BRANCHES | MKPLZ4_FLAG_BLOCK_SHA256;
+    assert!(extra_flags & !ALLOWED_EXTRA == 0, "unknown MKPLZ401 flags {extra_flags:#x}");
+    let bs = block_size as usize;
+    let hdr = Lz4BootHeader {
+        version: MKPLZ4_VERSION,
+        flags: REQUIRED_FLAGS | extra_flags,
+        uncompressed_len: raw.len() as u64,
+        block_size,
+        block_count: raw.len().div_ceil(bs) as u32,
+        payload_sha256: Sha256::digest(raw),
+    };
+    let mut head = [0; MKPLZ4_HEADER_LEN];
+    hdr.write_to(&mut head);
+    let mut out = head.to_vec();
+    let mut data = Vec::new();
+    let mut filtered = Vec::new();
+    for (index, chunk) in raw.chunks(bs).enumerate() {
+        let input = if extra_flags & MKPLZ4_FLAG_ARM64_BRANCHES != 0 {
+            filtered.clear();
+            filtered.extend_from_slice(chunk);
+            arm64_branches(&mut filtered, index * bs, true);
+            &filtered
+        } else {
+            chunk
+        };
+        let packed = compress(input).filter(|p| !p.is_empty() && p.len() < chunk.len());
+        let (stored, flag) = packed.as_deref().map_or((chunk, MKPLZ4_COMP_RAW_BIT), |p| (p, 0));
+        out.extend_from_slice(&encode_block_entry(stored.len() as u32 | flag, chunk.len() as u32, crc32_ieee(stored)));
+        data.extend_from_slice(stored);
+    }
+    if extra_flags & MKPLZ4_FLAG_BLOCK_SHA256 != 0 {
+        for chunk in raw.chunks(bs) {
+            out.extend_from_slice(&Sha256::digest(chunk));
+        }
+    }
+    out.extend_from_slice(&data);
+    out
+}
+
+/// Pack an image that is written once and booted many times: plain LZ4 without a filter, the
+/// smallest parse, checked by the boot reader before it is returned.
+#[cfg(any(test, feature = "alloc"))]
+pub fn pack(raw: &[u8]) -> Result<Vec<u8>, Lz4BootError> {
+    let mut packer = relax_pool_wire::frame::Lz4Optimal::default();
+    let image = encode_image(raw, MKPLZ4_DEFAULT_BLOCK_SIZE, 0, |block| {
+        let mut out = Vec::new();
+        packer.encode(block, &[], &mut out).ok().map(|_| out)
+    });
+    let mut check = zeroed(raw.len())?;
+    decompress_image(&image, &mut check, raw.len() as u64)?;
+    if check != raw { return Err(Lz4BootError::Sha256Mismatch); }
+    Ok(image)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -917,54 +1003,7 @@ pub(crate) mod tests {
     }
 
     fn test_encode_with_flags(raw: &[u8], block_size: u32, flags: u32) -> Vec<u8> {
-        let bs = block_size as usize;
-        let block_count = if raw.is_empty() { 0 } else { raw.len().div_ceil(bs) };
-        let hdr = Lz4BootHeader {
-            version: MKPLZ4_VERSION,
-            flags,
-            uncompressed_len: raw.len() as u64,
-            block_size,
-            block_count: block_count as u32,
-            payload_sha256: Sha256::digest(raw),
-        };
-        let mut hdr_bytes = [0u8; MKPLZ4_HEADER_LEN];
-        hdr.write_to(&mut hdr_bytes);
-
-        let mut table = Vec::with_capacity(block_count * MKPLZ4_BLOCK_ENTRY_LEN);
-        let mut data = Vec::new();
-        for (index, chunk) in raw.chunks(bs).enumerate() {
-            let comp = if flags & MKPLZ4_FLAG_ARM64_BRANCHES != 0 {
-                let mut filtered = chunk.to_vec();
-                arm64_branches(&mut filtered, index * bs, true);
-                test_compress_lz4_block(&filtered)
-            } else {
-                test_compress_lz4_block(chunk)
-            };
-            if comp.len() < chunk.len() {
-                let crc = crc32_ieee(&comp);
-                table.extend_from_slice(&encode_block_entry(comp.len() as u32, chunk.len() as u32, crc));
-                data.extend_from_slice(&comp);
-            } else {
-                let crc = crc32_ieee(chunk);
-                table.extend_from_slice(&encode_block_entry(
-                    (chunk.len() as u32) | MKPLZ4_COMP_RAW_BIT,
-                    chunk.len() as u32,
-                    crc,
-                ));
-                data.extend_from_slice(chunk);
-            }
-        }
-
-        if flags & MKPLZ4_FLAG_BLOCK_SHA256 != 0 {
-            for block in raw.chunks(bs) {
-                table.extend_from_slice(&Sha256::digest(block));
-            }
-        }
-        let mut out = Vec::with_capacity(MKPLZ4_HEADER_LEN + table.len() + data.len());
-        out.extend_from_slice(&hdr_bytes);
-        out.extend_from_slice(&table);
-        out.extend_from_slice(&data);
-        out
+        encode_image(raw, block_size, flags & !REQUIRED_FLAGS, |block| Some(test_compress_lz4_block(block)))
     }
 
     fn synthetic_elf(size: usize) -> Vec<u8> {
@@ -1019,6 +1058,65 @@ pub(crate) mod tests {
             assert_eq!(hdr.payload_sha256, Sha256::digest(&raw));
             assert_eq!(out, raw, "mismatch at payload size {sz}");
         }
+    }
+
+    /// Headers of the two guest kernels before a compressible body and an incompressible tail.
+    fn guest_kernels() -> [Vec<u8>; 2] {
+        let block = MKPLZ4_DEFAULT_BLOCK_SIZE as usize;
+        let mut elf = synthetic_elf(2 * block);
+        let mut x = 0x9E37_79B9u32;
+        for _ in 0..block + 77 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            elf.push(x as u8);
+        }
+        let mut arm = elf.clone();
+        let header = crate::arm64::ImageHeader { code0: 0, text_offset: 0, image_size: 1 << 20, flags: 0xa };
+        arm[..crate::arm64::IMAGE_HEADER_LEN].copy_from_slice(&header.encode());
+        [elf, arm]
+    }
+
+    #[test]
+    fn guest_kernels_pack_without_filters_and_keep_incompressible_blocks_raw() {
+        for raw in guest_kernels() {
+            let packed = pack(&raw).unwrap();
+            assert!(packed.len() < raw.len());
+            let hdr = parse_header(&packed, raw.len() as u64).unwrap();
+            assert_eq!((hdr.flags, hdr.block_size, hdr.block_count), (REQUIRED_FLAGS, MKPLZ4_DEFAULT_BLOCK_SIZE, 4));
+            assert_eq!(blocks(&packed, &hdr).map(|b| b.raw).collect::<Vec<_>>(), [false, false, true, true]);
+            assert_eq!(unpack(packed.clone(), raw.len() as u64).unwrap(), raw);
+            assert_eq!(unpack(packed, raw.len() as u64 - 1), Err(Lz4BootError::OutputTooLarge));
+            // A plain kernel passes through, whatever the limit for restored bytes.
+            assert_eq!(unpack(raw.clone(), 0).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn a_damaged_container_is_never_a_plain_image() {
+        let raw = &guest_kernels()[0];
+        let good = pack(raw).unwrap();
+        let limit = raw.len() as u64;
+        let bad = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut image = good.clone();
+            edit(&mut image);
+            unpack(image, limit).unwrap_err()
+        };
+        let reseal = |image: &mut Vec<u8>| {
+            let crc = crc32_ieee(&image[..64]);
+            image[64..68].copy_from_slice(&crc.to_le_bytes());
+        };
+        for len in [8, MKPLZ4_HEADER_LEN - 1, MKPLZ4_HEADER_LEN, MKPLZ4_HEADER_LEN + 47, good.len() - 1] {
+            assert_eq!(bad(&|i| i.truncate(len)), Lz4BootError::Truncated, "{len}");
+        }
+        assert_eq!(bad(&|i| i.push(0)), Lz4BootError::InvalidBlockTable);
+        assert_eq!(bad(&|i| i[20] ^= 1), Lz4BootError::HeaderCrcMismatch);
+        assert_eq!(bad(&|i| *i.last_mut().unwrap() ^= 1), Lz4BootError::BlockCrcMismatch { block: 3 });
+        for flags in [0, MKPLZ4_FLAG_SHA256, REQUIRED_FLAGS | 1 << 4] {
+            assert_eq!(bad(&|i| { i[12..16].copy_from_slice(&flags.to_le_bytes()); reseal(i); }), Lz4BootError::BadFlags);
+        }
+        assert_eq!(bad(&|i| { i[8] = 2; reseal(i); }), Lz4BootError::BadVersion);
+        assert_eq!(bad(&|i| { i[40] ^= 1; reseal(i); }), Lz4BootError::Sha256Mismatch);
     }
 
     #[test]

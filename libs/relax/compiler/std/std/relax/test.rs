@@ -4,9 +4,9 @@
 //! the command line after `--` is libtest's (filters, --exact, --skip, --ignored,
 //! --include-ignored, --test-threads, --list, --nocapture, -q, and `-Z unstable-options` with
 //! --report-time where libtest takes them: with RUSTC_BOOTSTRAP, as stable's libtest does).
-//! Relax's own `--precompile` builds
-//! the selected tests and all they reach before the first one starts, so no lazy compile runs
-//! inside a test's own deadlines.
+//! The selected tests and all they reach are built before the first one starts, so no lazy
+//! compile runs inside a test's own deadlines (Relax's own `--precompile` asked for that: it is
+//! accepted and changes nothing).
 //! Not here: output capture (every test prints as under --nocapture), benches, --format.
 
 use crate::string::String;
@@ -99,8 +99,6 @@ struct Opts {
     /// libtest OutputFormat::Terse (`-q` / `--format=terse`): one character per test
     quiet: bool,
     threads: usize,
-    /// `--precompile`: build every selected test's code graph before any test starts
-    precompile: bool,
     /// libtest `--report-time` (with `-Z unstable-options`): each test's time after its result
     report_time: bool,
 }
@@ -123,7 +121,7 @@ fn format_terse(v: &str) -> Result<bool, String> {
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { filters: Vec::new(), skip: Vec::new(), exact: false, ignored: false, include_ignored: false, list: false, quiet: false, threads: 0, precompile: false, report_time: false };
+    let mut o = Opts { filters: Vec::new(), skip: Vec::new(), exact: false, ignored: false, include_ignored: false, list: false, quiet: false, threads: 0, report_time: false };
     let mut format: Option<bool> = None;
     // libtest get_allow_unstable (`-Z <opt>`, its last one) and unstable_optflag (`--report-time`)
     let mut z: Option<String> = None;
@@ -131,7 +129,7 @@ fn parse_args() -> Result<Opts, String> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--exact" => o.exact = true,
-            "--precompile" => o.precompile = true,
+            "--precompile" => {}
             "--ignored" => o.ignored = true,
             "--include-ignored" => o.include_ignored = true,
             "--list" => o.list = true,
@@ -403,19 +401,20 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
     }
     // every test that will run, with its return value's adapter, in one walk before the first
     // starts: a build beside a running test would still spend that test's deadlines
-    if opts.precompile {
+    let mut roots = Vec::with_capacity(selected.len() * 2);
+    for &i in &selected {
+        let d = &descs[i];
+        if !d.ignore {
+            roots.push(d.run);
+            if d.start != 0 {
+                roots.push(d.start);
+            }
+        }
+    }
+    // (a web build has its code already, and no such hook)
+    if !cfg!(relax_web) && !roots.is_empty() {
         extern "C" {
             fn __relax_precompile(roots: *const usize, len: usize, exhaustive: bool) -> u64;
-        }
-        let mut roots = Vec::with_capacity(selected.len() * 2);
-        for &i in &selected {
-            let d = &descs[i];
-            if !d.ignore {
-                roots.push(d.run);
-                if d.start != 0 {
-                    roots.push(d.start);
-                }
-            }
         }
         let built = unsafe { __relax_precompile(roots.as_ptr(), roots.len(), true) };
         if t.verbose != 0 {

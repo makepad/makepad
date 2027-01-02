@@ -73,7 +73,7 @@ pub(super) fn install(vm: &mut Vm) {
 fn indirect_eval(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let value = arg(args, 0);
     let source = match cx.vm.compile_strings_hook {
-        Some(hook) => hook(cx, value, "eval", true)?,
+        Some(hook) => hook(cx, crate::vm::StringCompilation::Eval(value))?,
         None => value.as_str_id(),
     };
     let Some(s) = source else { return Ok(value) };
@@ -127,43 +127,7 @@ pub(super) fn parse_float(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValu
             return Ok(JsValue::from_f64(v));
         }
     }
-    // The longest prefix that is a decimal literal.
-    let b = s.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while *i < b.len() && b[*i].is_ascii_digit() {
-            *i += 1;
-        }
-        *i - start
-    };
-    let mut count = digits(&mut i);
-    if i < b.len() && b[i] == b'.' {
-        let save = i;
-        i += 1;
-        let frac = digits(&mut i);
-        if count + frac == 0 {
-            i = save;
-        }
-        count += frac;
-    }
-    if count == 0 {
-        return Ok(JsValue::NAN);
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let save = i;
-        i += 1;
-        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-            i += 1;
-        }
-        if digits(&mut i) == 0 {
-            i = save;
-        }
-    }
-    Ok(JsValue::number(s[..i].parse::<f64>().unwrap_or(f64::NAN)))
+    Ok(JsValue::number(crate::value::decimal_prefix(s).unwrap_or(f64::NAN)))
 }
 
 fn is_nan(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

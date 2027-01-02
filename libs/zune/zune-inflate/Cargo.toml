@@ -10,6 +10,9 @@ keywords = ["compression", "inflate", "deflate"]
 categories = ["compression"]
 license = "MIT OR Apache-2.0 OR Zlib"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [features]
 zlib = ["simd-adler32"]
 gzip = []

@@ -191,7 +191,7 @@ impl PageSession {
         AiGrantTarget {
             frame_id: t.frame_doc.0.get(), node: t.dom_node.0.get(),
             node_gen: dom.handle(t.dom_node).map_or(u32::MAX, |h| h.gen),
-            role: t.role, name: full_name(&self.host, t.dom_node, t.role, labels),
+            role: t.role, name: full_name(&self.host, t.dom_node, t.role, labels).into(),
             leads_to: self.leads_to(action, t),
             protected: data.is_some_and(|d| is_protected_field(d, t.role)),
         }

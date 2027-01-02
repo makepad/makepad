@@ -827,7 +827,7 @@ impl FlowEditor {
         if let Some(mut view) = target.borrow_mut() {
             if view.children.first().is_none_or(|(_, child)| child.widget_uid() != preview.widget_uid()) {
                 view.children.clear();
-                view.children.push((live_id!(probe), preview));
+                view.children.push((id!(probe), preview));
                 view.redraw(cx);
             }
         }

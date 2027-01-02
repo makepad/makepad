@@ -242,7 +242,7 @@ struct Moving {
 }
 
 /// The `internal_id` of a picture moved within the document.
-const PICTURE_MOVE: LiveId = live_id!(markdown_picture_move);
+const PICTURE_MOVE: LiveId = id!(markdown_picture_move);
 
 /// How far the pointer moves from a press on a picture before it drags it.
 const DRAG_START: f64 = 6.0;
@@ -1197,7 +1197,7 @@ impl MarkdownEditor {
                 open_math,
                 ..Default::default()
             };
-            md.draw_events(cx, walk, &cache.slice.text, cache.events.iter().cloned(), &mut host);
+            md.draw_events(cx, walk, &cache.slice.text, cache.events.iter().map(|(event, range)| (event, range.clone())), &mut host);
             cache.pieces = host.pieces;
             cache.anchor = host.anchors.first().and_then(|(at, rect)| rect.map(|rect| (*at, rect)));
             drop(md);

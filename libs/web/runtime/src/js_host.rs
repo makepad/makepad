@@ -27,6 +27,7 @@ use makepad_web_types::{DisplayItem, DisplayList, PageEvent, Size};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use crate::OriginStorage;
 use crate::fetch_js::{AbortState, PendingFetchJob, PendingJsFetch, ResponseData};
 use crate::fetch_worker::FetchId;
@@ -113,7 +114,7 @@ host_classes! {
     AbortController, AbortSignal, Storage, Location, History, TextEncoder, TextDecoder, MutationObserver,
     ComputedStyle => "ComputedCSSStyleDeclaration",
     CanvasContext2d => "CanvasRenderingContext2D", CanvasGradient, DomStringMap => "DOMStringMap",
-    MediaQueryList, ResizeObserver, WebSocket,
+    MediaQueryList, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, WebSocket,
     Blob, FormData, FileReader, Request, PairIterator, EventTargetObj => "EventTarget",
     IntersectionObserver, IntersectionObserverEntry, FontFace, FontFaceSet,
     ConstructedStyleSheet => "CSSStyleSheet", CustomElementRegistry, CssStyleSheet => "CSSStyleSheet",
@@ -181,11 +182,17 @@ const _: () = assert!(crate::collections_js::LiveCollectionKind::CACHE_SLOTS <= 
 
 pub(crate) enum HostAction {
     Resource(ResourceKind, Url), RunDynamicScript(crate::scripts::ScriptOptions), JsFetch(PendingFetchJob),
+    AbortFetches(Vec<FetchId>),
     ModuleFetch { url_id: u64, url: Url, credentials: makepad_web_net::CredentialsMode, blocks_load: bool, blob: Option<crate::blob_js::BlobData> },
     ModuleAdvance, ModuleDeferContinue,
     /// A frame document's module script settled or failed (the frame's document).
     ModuleFrameProgress(NodeId),
-    FrameNavigate(NodeId), FrameNavigateUrl(NodeId, Url), FrameReload(NodeId), FrameLoadRelease, WindowStop(Option<NodeId>),
+    FrameNavigate(NodeId),
+    /// The initiator belongs to this request, even if another arrives in the same turn.
+    FrameNavigateUrl { iframe: NodeId, source: NodeId, url: Url },
+    WrittenFrameScript { doc: NodeId, serial: u64, script: crate::scripts::ScriptOptions },
+    FrameDocumentClosed { doc: NodeId, serial: u64 },
+    FrameReload(NodeId), FrameLoadRelease, WindowStop(Option<NodeId>),
     PushState(Url, Option<String>), ReplaceState(Url, Option<String>),
     /// The history of the page, or of a `window.open` window.
     HistoryGo(Option<NodeId>, isize),
@@ -200,11 +207,12 @@ pub(crate) struct Intrinsics {
     pub map_set: ObjId, pub set_add: ObjId,
     pub promise_then: ObjId, pub promise_all: ObjId, pub char_code_at: ObjId,
     pub promise_with_resolvers: ObjId, pub json_parse: ObjId, pub json_stringify: ObjId,
-    pub queue_microtask: ObjId, pub deliver_mutations: ObjId, pub dataset_handler: ObjId, pub style_handler: ObjId,
+    pub queue_microtask: ObjId, pub run_microtask: ObjId, pub deliver_mutations: ObjId, pub dataset_handler: ObjId, pub style_handler: ObjId,
     pub computed_style_handler: ObjId, pub storage_handler: ObjId,
     pub tokenlist_handler: ObjId, pub namednodemap_handler: ObjId, pub collection_handler: ObjId,
     pub select_handler: ObjId,
     pub form_handler: ObjId,
+    pub document_handler: ObjId,
 }
 
 impl Intrinsics {
@@ -225,6 +233,10 @@ impl Intrinsics {
             json_parse: own(vm, json, "parse").as_obj().unwrap(),
             json_stringify: own(vm, json, "stringify").as_obj().unwrap(),
             queue_microtask: own(vm, global, "queueMicrotask").as_obj().unwrap(),
+            run_microtask: vm.new_native_fn("runMicrotask", 0, |cx, callback, _| {
+                crate::events_extra::call_and_report(cx, callback, JsValue::UNDEFINED, &[])?;
+                Ok(JsValue::UNDEFINED)
+            }, false),
             dataset_handler: crate::elem_bindings::build_dataset_handler(vm),
             style_handler: crate::dom_extra_js::build_style_handler(vm),
             computed_style_handler: crate::cssom_extra::build_computed_style_handler(vm),
@@ -234,6 +246,7 @@ impl Intrinsics {
             collection_handler: crate::collections_js::build_collection_handler(vm),
             select_handler: crate::html_interfaces::build_select_handler(vm),
             form_handler: crate::html_interfaces::build_form_handler(vm),
+            document_handler: crate::html_interfaces::build_document_handler(vm),
             deliver_mutations: vm.new_native_fn("deliverMutations", 0, crate::observers_js::deliver, false),
         }
     }
@@ -243,10 +256,10 @@ impl Intrinsics {
         tr.mark_atom(self.exception_message);
         for obj in [
             self.promise_all, self.promise_then, self.char_code_at, self.event_trusted,
-            self.promise_with_resolvers, self.json_parse, self.json_stringify, self.queue_microtask,
+            self.promise_with_resolvers, self.json_parse, self.json_stringify, self.queue_microtask, self.run_microtask,
             self.deliver_mutations, self.dataset_handler, self.style_handler, self.computed_style_handler,
             self.storage_handler, self.tokenlist_handler, self.namednodemap_handler, self.collection_handler,
-            self.select_handler, self.form_handler, self.map_set, self.set_add,
+            self.select_handler, self.form_handler, self.document_handler, self.map_set, self.set_add,
         ] {
             tr.mark_obj(obj);
         }
@@ -334,7 +347,16 @@ impl crate::PageSession {
     }
 }
 
+/// How long the parts of making the document's realm took.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RealmPhases { pub vm: Duration, pub webidl: Duration, pub snapshot: Duration }
+
+impl RealmPhases {
+    pub fn total(&self) -> Duration { self.vm + self.webidl + self.snapshot }
+}
+
 pub(crate) struct WebHost {
+    pub(crate) realm_phases: RealmPhases,
     pub(crate) webmcp: crate::webmcp_js::ModelContexts,
     pub js_abort: Arc<AtomicBool>,
     pub timezone: Option<String>,
@@ -370,6 +392,8 @@ pub(crate) struct WebHost {
     pub dirty: Dirty,
     pub text_cache: TextMeasureCache,
     pub site_measurer: Option<crate::site_host::SiteMeasurer>,
+    /// The faces `site_measurer` shapes with, which a turn that has it borrowed can still ask.
+    pub font_catalog: Option<Arc<makepad_web_paint::ShaperCatalog>>,
     pub input: InputState,
     pub(crate) stable_refs: std::cell::RefCell<crate::a11y::StableRefs>,
     /// Whether focus moved by script shows a ring (`:focus-visible`): the last focus or key
@@ -384,6 +408,7 @@ pub(crate) struct WebHost {
     pub intrinsics: Option<Intrinsics>,
     pub location: Option<ObjId>,
     /// Frame callbacks `(id, callback, the child frame whose Window asked for it)`.
+    pub raf_serial: u64,
     pub raf_queue: VecDeque<(u32,ObjId,Option<NodeId>)>, pub raf_running: VecDeque<(u32,ObjId,Option<NodeId>)>,
     pub observers: BTreeMap<ObserverId,Observer>, pub mutations_queued: bool,
     pub pending_fetches: HashMap<FetchId,PendingJsFetch>, pub host_aborts: HashMap<u64,AbortState>,
@@ -427,6 +452,8 @@ pub(crate) struct WebHost {
     pub(crate) preloads: crate::fetch_js::preload::Preloads,
     pub intersection_observers: BTreeMap<u64,crate::observers_js::IntersectionObserverState>,
     pub intersection_pending: bool,
+    /// Earliest deferred IntersectionObserver update, on the page clock.
+    pub(crate) intersection_due: Option<f64>,
     /// Geometry examined at the last observation step. Registration and
     /// deferred delivery set the pending flags independently of geometry.
     pub(crate) intersection_geometry: (u64, u64, makepad_web_types::Point),
@@ -583,13 +610,28 @@ impl Capability {
         })
     }
 
-    /// Settles the promise unless its frame's document is gone (its reactions would never run);
-    /// the next microtask checkpoint runs in the owner frame's realm.
+    /// Settles the promise while its document is active. The next microtask
+    /// checkpoint runs in the owner frame's realm.
     pub(crate) fn settle(self, cx: &mut JsContext, result: JsResult<JsValue>) -> JsResult<JsValue> {
+        self.settle_inner(cx, result, false)
+    }
+
+    /// Stream operations belong to the stream. A reader or writer retained
+    /// by another realm can still observe them after its iframe is detached.
+    pub(crate) fn settle_stream(self, cx: &mut JsContext, result: JsResult<JsValue>) -> JsResult<JsValue> {
+        self.settle_inner(cx, result, true)
+    }
+
+    pub(crate) fn from_stream_result(cx: &mut JsContext, result: JsResult<JsValue>) -> JsResult<JsValue> {
+        if let Ok(v) | Err(JsException::Thrown(v)) = &result { cx.root(*v); }
+        Self::new(cx)?.settle_stream(cx, result)
+    }
+
+    fn settle_inner(self, cx: &mut JsContext, result: JsResult<JsValue>, survives_detach: bool) -> JsResult<JsValue> {
         let live = with_host(cx, |_, h| {
             let live = h.frame_task_live(self.owner);
             if live && self.owner.frame.is_some() { h.frames.checkpoint_frame = self.owner.frame; }
-            Ok(live)
+            Ok(live || survives_detach && self.owner.same_dom(h))
         })?;
         if !live { return Ok(self.value()); }
         let (f, v) = match result {
@@ -769,7 +811,7 @@ fn install_interfaces(vm: &mut Vm, host: &mut WebHost, safari: bool) {
         ("Text", "CharacterData", 0, |cx, _, a| crate::dom_bindings::construct_node(cx, a, "Text")),
         ("Comment", "CharacterData", 0, |cx, _, a| crate::dom_bindings::construct_node(cx, a, "Comment")),
         ("DocumentFragment", "Node", 0, |cx, _, a| crate::dom_bindings::construct_node(cx, a, "DocumentFragment")),
-        ("ProcessingInstruction", "CharacterData", 0, illegal),
+        ("ProcessingInstruction", "CharacterData", 1, crate::documents::new_instruction),
         ("CDATASection", "Text", 0, illegal),
         ("DocumentType", "Node", 0, illegal),
         ("XMLDocument", "Document", 0, illegal),
@@ -812,7 +854,6 @@ fn install_interfaces(vm: &mut Vm, host: &mut WebHost, safari: bool) {
         ("HTMLIFrameElement", "HTMLElement", 0, illegal),
         ("CanvasRenderingContext2D", "", 0, illegal),
         ("CanvasGradient", "", 0, illegal),
-        ("ImageData", "", 0, illegal),
         ("TextMetrics", "", 0, illegal),
         ("TextCluster", "", 0, illegal),
         ("ShapedText", "", 0, illegal),
@@ -823,6 +864,8 @@ fn install_interfaces(vm: &mut Vm, host: &mut WebHost, safari: bool) {
         ("IdleDeadline", "", 0, illegal),
         ("MediaQueryList", "EventTarget", 0, illegal),
         ("ResizeObserver", "", 1, crate::observers_js::new_resize_observer),
+        ("ResizeObserverEntry", "", 0, illegal),
+        ("ResizeObserverSize", "", 0, illegal),
         event!("PointerEvent", "MouseEvent", 1),
         ("WebSocket", "EventTarget", 1, crate::ws_js::construct),
         event!("MessageEvent", "Event", 1),
@@ -840,7 +883,7 @@ fn install_interfaces(vm: &mut Vm, host: &mut WebHost, safari: bool) {
         ("Request", "", 1, crate::fetch_js::new_request),
         ("FileReader", "EventTarget", 0, crate::blob_js::construct_reader),
         ("IntersectionObserver", "", 1, crate::observers_js::new_intersection),
-        ("IntersectionObserverEntry", "", 0, illegal),
+        ("IntersectionObserverEntry", "", 1, crate::observers_js::new_intersection_entry),
         ("FontFace", "", 2, crate::fonts_js::construct),
         ("FontFaceSet", "EventTarget", 0, illegal),
         ("ShadowRoot", "DocumentFragment", 0, illegal),
@@ -956,7 +999,7 @@ impl WebHost {
         let vm = vm.into();
         let queue_bytes = queue(&self.raf_queue) + queue(&self.raf_running)
             + queue(&self.page.defer_queue) + queue(&self.page.ordered_scripts)
-            + queue(&self.page.written_scripts) + queue(&self.page.pending_script_errors)
+            + queue(&self.page.written_scripts) + queue(&self.page.dom_tasks)
             + queue(&self.media.pending_events)
             + self.actions.capacity() * std::mem::size_of::<HostAction>()
             + self.events_out.capacity() * std::mem::size_of::<RuntimeEvent>();
@@ -993,19 +1036,23 @@ impl WebHost {
     }
 
     pub fn new(page: Page, viewport: Size, config: RuntimeConfig, worker: Rc<FetchPool>, local_storage: Arc<OriginStorage>, session_storage: Arc<OriginStorage>) -> Self {
+        Self::with_engine(page, viewport, config, worker, local_storage, session_storage, StyleEngine::new())
+    }
+
+    pub(crate) fn with_engine(page: Page, viewport: Size, config: RuntimeConfig, worker: Rc<FetchPool>, local_storage: Arc<OriginStorage>, session_storage: Arc<OriginStorage>, engine: StyleEngine) -> Self {
         let media_playback = crate::html_media::MediaPlaybackHost::new(&config);
         let clock = PageClock::new(config.deterministic_clock && config.worker_scope.is_none());
-        Self { timezone: None, window_slots: Default::default(), navigator_obj: None, nav_slots: Vec::new(),
+        Self { realm_phases: RealmPhases::default(), timezone: None, window_slots: Default::default(), navigator_obj: None, nav_slots: Vec::new(),
             webmcp: Default::default(),
             js_abort: Arc::new(AtomicBool::new(false)),
-            page, config, worker, viewport, dpi: 1.0, dark_mode: false, color_preference: Default::default(), frame_view: None, spare_render: None, engine: StyleEngine::new(),
+            page, config, worker, viewport, dpi: 1.0, dark_mode: false, color_preference: Default::default(), frame_view: None, spare_render: None, engine,
             base_styles: Default::default(), has_rendered_once: false, animations: Default::default(), next_anim_engine_tag: 0,
             smooth_scrolls: Default::default(),
             styles: Styles::default(), owners: HashMap::new(), pseudo_boxes: HashMap::new(), paint_tree: PaintableTree::default(), paint_cache: Default::default(),
-            dirty: Dirty { hints: true, ..Default::default() }, text_cache: Default::default(), site_measurer: None, input: Default::default(), focus_ring: true,
+            dirty: Dirty { hints: true, ..Default::default() }, text_cache: Default::default(), site_measurer: None, font_catalog: None, input: Default::default(), focus_ring: true,
             stable_refs: Default::default(),
             title: String::new(), clock, first_class: None, sheet_to_obj: HashMap::new(), intrinsics: None, location: None,
-            raf_queue: Default::default(), raf_running: Default::default(), observers: Default::default(), mutations_queued: false,
+            raf_serial: 0, raf_queue: Default::default(), raf_running: Default::default(), observers: Default::default(), mutations_queued: false,
             pending_fetches: Default::default(), host_aborts: Default::default(), host_responses: Default::default(),
             transforms: Default::default(), host_streams: Default::default(), host_stream_readers: Default::default(), writable_streams: Default::default(),
             host_headers: Default::default(), host_urls: Default::default(), host_params: Default::default(), host_decoders: Default::default(),
@@ -1022,6 +1069,7 @@ impl WebHost {
             abort_timeouts: Default::default(),
             pending_reads: Default::default(),
             intersection_pending: false,
+            intersection_due: None,
             intersection_geometry: Default::default(), resize_geometry: Default::default(),
             node_wrappers: FastMap::default(), cached_collections: HashMap::new(), form_names: HashMap::new(), collections: HashMap::new(),
             canvases: Default::default(), canvas_bytes: 0, gradients: Default::default(), canvas_filters: Default::default(),
@@ -1037,6 +1085,11 @@ impl WebHost {
 
     pub fn install_realm(&mut self, stress: bool) -> Option<JsRuntime> {
         if !self.config.enable_js { return None; }
+        // The engine's own work: none of it counts as the page not answering.
+        crate::site_host::off_the_turn_clock(|| self.build_realm(stress))
+    }
+
+    fn build_realm(&mut self, stress: bool) -> Option<JsRuntime> {
         let cross_origin_isolated = self.config.worker_scope.as_ref()
             .map_or_else(|| self.page.cross_origin_isolated(), |s| s.cross_origin_isolated);
         let budget = JsBudget {
@@ -1048,10 +1101,13 @@ impl WebHost {
             enable_shared_array_buffer: cross_origin_isolated,
             ..Default::default()
         };
+        let started = Instant::now();
         // Setting the realm up runs scripts of the engine's own. The page's limits, and a request to
         // stop its script, apply from then on: a realm is whole whatever they are.
         let mut js = JsRuntime::with_budget(JsBudget { ops_remaining: 1 << 40, max_run_time: None,
             max_heap_bytes: budget.max_heap_bytes.max(JsBudget::default().max_heap_bytes), ..budget });
+        self.realm_phases.vm = started.elapsed();
+        let started = Instant::now();
         if let Some(cache) = &self.config.script_cache {
             js.set_code_cache(makepad_js::CodeCacheChoice::Custom(cache.code.clone()));
         }
@@ -1089,6 +1145,7 @@ impl WebHost {
             }
             host.window_slots = crate::window_attributes::Slots::new(vm);
             for key in ["window","self"] { field(vm, global, key, JsValue::from_obj(global)); }
+            host.intrinsics = Some(Intrinsics::capture(vm, global, None));
             let doc = host.wrap_node(vm, host.page.doc);
             field(vm, global, "document", doc);
             crate::dom_bindings::install(vm, host);
@@ -1102,7 +1159,6 @@ impl WebHost {
             crate::events_js::install(vm, host);
             crate::ws_js::install(vm, host);
             crate::timers::install(vm, host);
-            host.intrinsics = Some(Intrinsics::capture(vm, global, None));
             crate::html_interfaces::install(vm, host);
             crate::attributes::install_named_node_map(vm, host);
             crate::dom_exception::install(vm,host);
@@ -1137,11 +1193,11 @@ impl WebHost {
             Ok(())
         })).expect("install document realm");
         js.with_context(Some(self), crate::frames::install).expect("install frames");
-        js.with_context(Some(self), crate::gpu_bridge::install).expect("install 3D graphics");
-        js.with_context(Some(self), |cx| with_host(cx, |vm, h| { crate::platform_subsystems::PlatformSubsystems::install(vm, h); crate::layout_worklet::install(vm, h); Ok(()) }))
-            .expect("install platform subsystems");
-        js.with_context(Some(self), crate::webcodecs_js::install).expect("install WebCodecs");
+        js.with_context(Some(self), crate::platform_subsystems::PlatformSubsystems::install).expect("install platform subsystems");
+        self.realm_phases.webidl = started.elapsed();
+        let started = Instant::now();
         js.with_context(Some(self), crate::frames::snapshot_intrinsics).expect("snapshot frame intrinsics");
+        self.realm_phases.snapshot = started.elapsed();
         // Off (the default), no JIT backend is made for the document.
         if self.config.effective_jit_enabled() { self.sub.set_jit(true, &mut js); }
         js.set_budget(budget);
@@ -1334,11 +1390,17 @@ impl WebHost {
 
     fn alloc_wrapper(&mut self, vm: &mut Vm, n: NodeId, class: HostClass, kind: WrapperKind, proto: ObjId) -> JsValue {
         let mut obj = vm.alloc_host_object(Some(proto), self.class_id(class), u64::from(n.0.get()), vec![]);
-        // `<select>` and `<form>` have indexed (and `<form>` named) properties: their wrappers are exotic objects.
-        let exotic = self.page.dom.element_data(n).filter(|_| class == Node).and_then(|e| {
-            if e.is_html("select") { Some(self.realm_intrinsics(vm).select_handler) }
-            else { e.is_html("form").then(|| self.realm_intrinsics(vm).form_handler) }
-        });
+        let document = class == Node && self.page.dom.node(n).is_some_and(|node| node.is_document());
+        let exotic = if document {
+            let realm = self.doc_realm_id(n);
+            crate::frame_proxy::install_document_location(vm, self, obj, realm);
+            (!self.documents.xml.contains(&n)).then(|| self.realm_intrinsics(vm).document_handler)
+        } else {
+            self.page.dom.element_data(n).filter(|_| class == Node).and_then(|e| {
+                if e.is_html("select") { Some(self.realm_intrinsics(vm).select_handler) }
+                else { e.is_html("form").then(|| self.realm_intrinsics(vm).form_handler) }
+            })
+        };
         if let Some(handler) = exotic {
             vm.temp_roots.push(JsValue::from_obj(obj));
             let proxy = vm.alloc_platform_proxy(obj, handler);
@@ -1346,10 +1408,6 @@ impl WebHost {
             obj = proxy;
         }
         self.cache_wrapper(n, kind, obj);
-        if class == Node && self.page.dom.node(n).is_some_and(|node| node.is_document()) {
-            let realm = self.doc_realm_id(n);
-            crate::frame_proxy::install_document_location(vm, self, obj, realm);
-        }
         JsValue::from_obj(obj)
     }
 
@@ -1487,7 +1545,7 @@ impl WebHost {
                         || (class == NamedNodeMap && i.namednodemap_handler == h)
                         || (class == HtmlCollection && i.collection_handler == h)
                         || (class == HostClass::Storage && i.storage_handler == h)
-                        || (class == Node && (i.select_handler == h || i.form_handler == h))
+                        || (class == Node && (i.select_handler == h || i.form_handler == h || i.document_handler == h))
                 };
                 let matches = self.intrinsics.is_some_and(handler_matches)
                     || self.frames.isolated_realms.values().any(|ir| handler_matches(ir.intrinsics))
@@ -1605,6 +1663,9 @@ impl WebHost {
         nodes.visit(&self.documents.template_docs, |_, &doc| {
             if let Some(obj) = self.wrapper(doc, WrapperKind::Node) { tracer.mark_obj(obj); }
         });
+        nodes.visit(&self.documents.ready_promises, |_, row| {
+            for promise in row.iter().flatten() { promise.trace(tracer); }
+        });
         nodes.visit(&self.attrs.chosen_files, |_, chosen| chosen.trace(tracer));
         match nodes {
             TraceNodes::One(n) => self.events.trace_node(&self.page.dom, n, tracer),
@@ -1688,6 +1749,9 @@ impl HostTraceHook for WebHost {
         for reader in self.host_readers.values().filter(|r| r.keep_alive()) { tr.mark_obj(reader.obj); }
         self.xhrs.trace_active(tr);
         self.modules.trace(tr);
+        for (_, cap) in &self.documents.firing_content_loaded {
+            if let Some(cap) = cap { cap.trace(tr); }
+        }
         self.fonts.trace(tr);
         self.shadow.trace(tr);
         self.custom_elements.trace(tr);
@@ -1704,6 +1768,13 @@ impl HostTraceHook for WebHost {
         for check in self.cookie_watch.active_checks(self) { tr.mark_obj(check); }
         if let Some((_,obj)) = self.selected_range { tr.mark_obj(obj); }
         self.events.trace_window(tr);
+        for task in &self.page.dom_tasks {
+            if let crate::events_extra::DomTask::Rejection { promise, reason, .. } = task {
+                tr.mark_obj(*promise);
+                tr.mark_value(*reason);
+            }
+        }
+        for &node in &self.events.toggling { self.events.trace_node(&self.page.dom, node, tr); }
         let pins = self.pinned_roots();
         self.mark_dom_edges(tr, TraceNodes::Document(&self.page.dom, doc));
         for root in pins {
@@ -1736,7 +1807,7 @@ impl HostTraceHook for WebHost {
                 if let Some(list) = self.host_event_targets.get(&id) { for entry in list { tr.mark_obj(entry.callback); } }
             }
             Some(MediaQueryList) => if let Some(q) = self.media_queries.get(&id) { q.trace(tr); },
-            Some(ResizeObserver) => {},
+            Some(ResizeObserver | ResizeObserverEntry | ResizeObserverSize) => {},
             Some(WebSocket) => if let Some(s) = self.websockets.get(&id) { s.trace(tr); },
             Some(FileReader | EventTargetObj | Xhr) => {
                 if host_class == Some(Xhr) { self.xhrs.trace(id,tr); }
@@ -1792,6 +1863,7 @@ impl HostTraceHook for WebHost {
             Some(CanvasFilter) => { self.canvas_filters.remove(&id); }
             Some(MediaQueryList) => { self.media_queries.remove(&id); }
             Some(ResizeObserver) => { self.resize_observers.remove(&id); }
+            Some(ResizeObserverEntry | ResizeObserverSize) => {},
             Some(DomTokenList) => if id & UNCACHED_TOKEN_LIST == 0 { self.remove_wrapper(node(), WrapperKind::ClassList); },
             Some(NamedNodeMap) => self.remove_wrapper(node(), WrapperKind::Attributes),
             Some(HtmlCollection) => {

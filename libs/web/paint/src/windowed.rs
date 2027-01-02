@@ -168,7 +168,6 @@ pub struct WindowedDisplayList {
     pub sticky_transform_slots: Vec<StickyTransformSlot>,
     /// Each non-inline opacity scope, ordered by paint node for animation updates.
     opacity_slots: Vec<(usize, usize)>,
-    viewport_scrollbars: bool,
 }
 
 impl WindowedDisplayList {
@@ -182,7 +181,7 @@ impl WindowedDisplayList {
     /// True when scrolling to `new_scroll` stays inside the overscan window and requires
     /// neither a non-root sticky re-clamp nor fixed-background re-tiling.
     pub fn can_shift_scroll(&self, viewport: Size, new_scroll: Point) -> bool {
-        if self.viewport_scrollbars || self.has_nonroot_sticky_in_window || self.has_fixed_bg_in_window || self.has_clipped_fixed {
+        if self.has_nonroot_sticky_in_window || self.has_fixed_bg_in_window || self.has_clipped_fixed {
             return false;
         }
         if self.list.viewport != viewport {
@@ -215,7 +214,7 @@ impl WindowedDisplayList {
     /// `window_rect`: no non-root sticky box or fixed background needs the page, the list is
     /// no full-list fallback, and the list opens with the root `PushScroll` the patch moves.
     pub fn can_compositor_shift(&self) -> bool {
-        !self.viewport_scrollbars && !self.has_nonroot_sticky_in_window
+        !self.has_nonroot_sticky_in_window
             && !self.has_fixed_bg_in_window
             && !self.has_clipped_fixed
             && matches!(self.list.items.first(), Some(DisplayItem::PushScroll { id: ScrollId(0), .. }))
@@ -457,7 +456,7 @@ impl<'t> WindowPainter<'t> {
             let outset = (bs.paint.outline_offset + bs.paint.outline_width).max(0.0) + 1.0;
             if !Bounds::from_rect(rect).expand(outset).intersect(cull).is_empty() {
                 if node != 0 && bs.is_scroll_container() {
-                    crate::painter_box::scrollbars(self.tree, node, self.viewport, &mut self.items);
+                    crate::painter_box::scrollbars(self.tree, node, &mut self.items);
                 }
                 outline(&self.tree.nodes[node].style, rect, &mut self.items);
             }
@@ -889,7 +888,6 @@ pub fn build_display_list_windowed_with_scratch(
         list,
         window_rect,
         has_nonroot_sticky_in_window: all,
-        viewport_scrollbars: false,
         has_fixed_bg_in_window: all,
         has_clipped_fixed: all,
         fixed_transform_indices: Vec::new(),
@@ -904,6 +902,7 @@ pub fn build_display_list_windowed_with_scratch(
     }
     let root_wrapped = root_wraps_canvas(&tree.nodes[0]);
     let mut texts = DisplayList::new(viewport, tree.content_size, list_background(tree));
+    texts.scrollbars = crate::painter_box::root_scrollbars(tree, viewport);
     texts.fonts.reserve(scratch.fonts_hint);
     texts.text_arena.reserve(scratch.text_hint);
     let mut has_fixed_bg_in_window = false;
@@ -945,9 +944,6 @@ pub fn build_display_list_windowed_with_scratch(
     }
     wp.paint(0, true, &[], Bounds::from_rect(window_rect));
     wp.pop_states(1);
-    let end = wp.items.len();
-    crate::painter_box::scrollbars(tree, 0, viewport, &mut wp.items);
-    let viewport_scrollbars = wp.items.len() != end;
     if !wp.isolate.is_empty() {
         let old_len = wp.items.len();
         wp.items = crate::frame_isolation::isolate_cross_origin(wp.items, &wp.isolate);
@@ -976,7 +972,6 @@ pub fn build_display_list_windowed_with_scratch(
         list,
         window_rect,
         has_nonroot_sticky_in_window: wp.has_nonroot_sticky_in_window,
-        viewport_scrollbars,
         has_fixed_bg_in_window: has_fixed_bg_in_window || wp.has_fixed_bg_in_window,
         has_clipped_fixed: wp.has_clipped_fixed,
         fixed_transform_indices: wp.fixed_transform_indices,

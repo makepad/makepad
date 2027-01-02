@@ -913,16 +913,30 @@ impl<'a> SceneSpatial<'a> {
                 && unproject(&self.space(region.property.transform), point)
                     .is_some_and(|(p, _)| region.rect == UNBOUNDED_INK || region.rect.contains(p));
             if inside {
-                if region.handling != WheelHandling::Observed {
-                    handling = Some(WheelHandling::Cancelable);
-                    break;
+                match region.handling {
+                    WheelHandling::SiteScroll => {
+                        handling = Some(WheelHandling::SiteScroll);
+                        break;
+                    }
+                    WheelHandling::Cancelable => handling = Some(WheelHandling::Cancelable),
+                    WheelHandling::Observed => { handling.get_or_insert(WheelHandling::Observed); }
                 }
-                handling = Some(WheelHandling::Observed);
             }
         }
         let root = tree.scrolls.iter().position(|node| node.parent.is_none()).map(|at| at as u32);
+        let (scroll, settled) = self.scroller_at(point, delta, root);
+        WheelRoute { handling, steps: self.wheel_steps(scroll, point, delta), site_targets: !settled }
+    }
+
+    /// The steps of a wheel that `from` and the containers around it keep, whatever is at
+    /// `point` now.
+    pub fn wheel_steps_from(&self, from: ScrollKey, point: Point, delta: Point) -> Vec<WheelStep> {
+        self.wheel_steps(self.index.props.scroll(from).map(|at| at.0), point, delta)
+    }
+
+    fn wheel_steps(&self, mut scroll: Option<u32>, point: Point, delta: Point) -> Vec<WheelStep> {
+        let tree = &*self.scene.property_tree;
         let mut steps = Vec::new();
-        let (mut scroll, settled) = self.scroller_at(point, delta, root);
         while let Some((at, node)) = scroll.and_then(|at| Some((at, tree.scrolls.get(at as usize)?))) {
             if let Some(delta) = self.wheel_delta(node, point, delta) {
                 let held = self.index.held.get(at as usize).copied().unwrap_or(false);
@@ -930,7 +944,7 @@ impl<'a> SceneSpatial<'a> {
             }
             scroll = node.parent.map(|p| p.0);
         }
-        WheelRoute { handling, steps, site_targets: !settled }
+        steps
     }
 
     /// Where the child surface `placed` is now.

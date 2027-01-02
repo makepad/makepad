@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-driver-dxl2"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: DYNAMIXEL Protocol 2.0 codec and a shared-bus-safe XL330-M288-T servo bus"
+publish = false
+
+[lib]
+name = "dxl2"
+
+# Zero dependencies, by rule: no_std without alloc, over a serial trait the board implements.
+[dependencies]

@@ -80,7 +80,7 @@ fn temporal_aa_follows_the_mode_the_tier_and_the_output() {
     assert!(!r.taa_live(&cx, id), "Low keeps FXAA alone");
     r.set_taa(crate::TaaSettings { mode: crate::TaaMode::On, ..Default::default() });
     assert!(r.taa_live(&cx, id), "asked for on any tier");
-    r.set_graphics_tier(GraphicsTier::High);
+    r.set_graphics_tier(crate::quality_tier::GraphicsTier::High);
     r.set_taa(Default::default());
     r.set_fxaa(false);
     assert!(!r.taa_live(&cx, id), "no anti-aliasing asked for");
@@ -222,4 +222,75 @@ fn stock_reflections_and_fog_share_one_apply() {
         [fog, ssr] if fog.texture.texture_id() == fogged && ssr.texture.texture_id() == reflected))
         .expect("the merged pass must write fogged colour and reflection history together");
     assert_eq!(cx.get_pass_rect(apply, 1.0).unwrap().size, dvec2(65.0, 49.0), "round to the scene pixel grid");
+}
+
+/// The effects quality reaches every pass that spends it, keeps what the host asked, and gives it
+/// all back at full.
+#[test]
+fn the_fx_quality_thins_the_hosts_effects_and_gives_them_back() {
+    use crate::gpu_lightmap::GpuLightmapMode::{OnChange, Realtime};
+    let mut r = Renderer::default();
+    r.set_graphics_tier(crate::quality_tier::GraphicsTier::High);
+    r.set_hdr_output(true);
+    r.set_gpu_lightmap_mode(Realtime);
+    r.set_vfx_pass(true);
+    r.set_bloom(0.4);
+    r.set_ssr(crate::ssr::SsrSettings { strength: 0.5, max_distance: 30.0 });
+    r.set_volume_fog(makepad_scene::VolumeFog { density: 0.02, ..Default::default() });
+    r.set_gi_settings(Some(Default::default()));
+    let state = |r: &Renderer| (r.gpu_lightmap_mode(), r.vfx_in_pass(), r.bloom_share(), r.ssr.shown().strength,
+        r.volume_fog.shown().density, r.gi_mode(), r.csm_config(), r.grass_pixels, r.gi_config());
+    let full = state(&r);
+    assert_eq!((full.0, full.1, full.2, full.3, full.4, full.5), (Realtime, true, 0.4, 0.5, 0.02, crate::GiMode::Fast));
+
+    r.set_fx_quality(0.72);
+    let mid = state(&r);
+    assert_eq!((mid.0, mid.1), (Realtime, false));
+    assert!(mid.3 > 0.0 && mid.3 < 0.5, "reflections fade while they run: {}", mid.3);
+    r.set_fx_quality(0.4);
+    assert_eq!((r.gpu_lightmap_mode(), r.gi_mode(), r.ssr.shown().active()), (OnChange, crate::GiMode::Off, false));
+    assert!(r.volume_fog.shown().active() && r.volume_fog.shown().density < 0.02 && r.bloom_share() > 0.0);
+    r.set_fx_quality(0.0);
+    assert!(!r.volume_fog.shown().active() && r.bloom_share() == 0.0 && r.csm_config().far_range < full.6.far_range);
+    assert_eq!(r.csm_config().tile_resolution, full.6.tile_resolution, "the cascades keep their target");
+    assert_eq!(r.bloom(), 0.4, "the host's own share stands");
+    r.set_gpu_lightmap_mode(crate::gpu_lightmap::GpuLightmapMode::Off);
+    assert_eq!(r.gpu_lightmap_mode(), crate::gpu_lightmap::GpuLightmapMode::Off);
+    r.set_gpu_lightmap_mode(Realtime);
+    assert_eq!(r.gpu_lightmap_mode(), OnChange, "a host asking each frame does not undo the cut");
+    r.set_fx_quality(1.0);
+    assert_eq!(state(&r), full);
+}
+
+/// Dropping the attachments changes the scene pass's layout: no draw has a pipeline for it, and
+/// the picture stands still until they compile.
+#[test]
+fn a_low_fx_quality_stops_reflections_but_keeps_their_attachments() {
+    let cx = Cx::new(Box::new(|_, _| {}));
+    let mut r = Renderer::default();
+    r.set_hdr_output(true);
+    r.set_ssr(crate::ssr::SsrSettings { strength: 0.5, max_distance: 30.0 });
+    let attached = r.ssr_available(&cx);
+    assert_eq!(attached, cx.gpu_info().mixed_output_passes);
+    for step in 0..=20 {
+        r.set_fx_quality(1.0 - step as f32 / 20.0);
+        assert_eq!(r.ssr_available(&cx), attached, "FX {}", r.fx_budget().quality);
+    }
+    assert!(!r.ssr.shown().active(), "the trace itself stops");
+    r.set_ssr(Default::default());
+    assert!(!r.ssr_available(&cx), "a host that asks for none binds none");
+}
+
+/// Under settled lighting OnChange would bake a lightmap: the cascades stay per frame.
+#[test]
+fn a_settled_world_keeps_its_realtime_cascades_at_any_fx_quality() {
+    use crate::gpu_lightmap::GpuLightmapMode::{OnChange, Realtime};
+    let mut r = Renderer::default();
+    r.set_gpu_lightmap_mode(Realtime);
+    r.set_fx_quality(0.2);
+    assert_eq!(r.gpu_lightmap_mode(), OnChange);
+    r.apply_lighting(&makepad_scene::LightingConfig { mode: makepad_scene::LightingMode::Settled, ..Default::default() });
+    assert_eq!(r.gpu_lightmap_mode(), Realtime);
+    r.apply_lighting(&Default::default());
+    assert_eq!(r.gpu_lightmap_mode(), OnChange);
 }

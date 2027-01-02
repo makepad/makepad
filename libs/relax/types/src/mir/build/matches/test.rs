@@ -13,7 +13,7 @@ use crate::lang_items::LangItem;
 use crate::mir::build::thir::RangeEnd;
 use crate::mir::build::{BuildResult, Builder, UnsupportedReason};
 use crate::mir::{
-    BasicBlock, BinOp, CallSource, CastKind, Const, ConstOperand, ConstValue, FakeReadCause, Mutability, Operand, Place, Rvalue, SourceInfo, Span, SwitchTargets,
+    BasicBlock, BinOp, CallSource, CallTerm, CastKind, Const, ConstValue, FakeReadCause, MirArena, Mutability, Operand, Place, Rvalue, SourceInfo, Span,
     TerminatorKind, UnwindAction,
 };
 use crate::program::{DefId, DefKind, Prim};
@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 impl TerminatorKind {
     /// rustc `TerminatorKind::if_`: `switchInt(cond) -> [0: else, otherwise: then]`.
-    pub(super) fn if_(cond: Operand, then_block: BasicBlock, else_block: BasicBlock) -> TerminatorKind {
-        TerminatorKind::SwitchInt { discr: cond, targets: SwitchTargets { values: vec![0], targets: vec![else_block], otherwise: then_block } }
+    pub(super) fn if_(arena: &mut MirArena, cond: Operand, then_block: BasicBlock, else_block: BasicBlock) -> TerminatorKind {
+        arena.switch_int(cond, [0], [else_block], then_block)
     }
 }
 
@@ -88,13 +88,13 @@ impl Builder<'_> {
                         targets.push(block);
                     }
                 }
-                let switch_targets = SwitchTargets { values, targets, otherwise: otherwise_block };
                 let discr_ty = tys.prim(adt.repr_int.unwrap_or(Prim::Isize));
                 let discr = self.temp(discr_ty, test.span);
                 let si = self.source_info(scrutinee_span);
                 self.cfg.push_assign(block, si, discr.clone(), Rvalue::Discriminant(place));
                 let si = self.source_info(match_start_span);
-                self.cfg.terminate(block, si, TerminatorKind::SwitchInt { discr: Operand::Move(discr), targets: switch_targets });
+                let terminator = self.cfg.arena.switch_int(Operand::Move(discr), values, targets, otherwise_block);
+                self.cfg.terminate(block, si, terminator);
             }
 
             TestKind::SwitchInt => {
@@ -104,14 +104,14 @@ impl Builder<'_> {
                 let mut targets = Vec::new();
                 for (branch, &block) in target_blocks.iter() {
                     if let TestBranch::Constant(value) = branch {
-                        let Some(bits) = super::pattern_bits(value) else {
+                        let Some(bits) = super::pattern_bits(value, tys) else {
                             return Err(self.error(test.span, UnsupportedReason::UnresolvedFact("switch value is not a scalar")));
                         };
                         values.push(bits);
                         targets.push(block);
                     }
                 }
-                let terminator = TerminatorKind::SwitchInt { discr: Operand::Copy(place), targets: SwitchTargets { values, targets, otherwise: otherwise_block } };
+                let terminator = self.cfg.arena.switch_int(Operand::Copy(place), values, targets, otherwise_block);
                 let si = self.source_info(match_start_span);
                 self.cfg.terminate(block, si, terminator);
             }
@@ -119,7 +119,7 @@ impl Builder<'_> {
             TestKind::If => {
                 let success_block = target_block(TestBranch::Success);
                 let fail_block = target_block(TestBranch::Failure);
-                let terminator = TerminatorKind::if_(Operand::Copy(place), success_block, fail_block);
+                let terminator = TerminatorKind::if_(&mut self.cfg.arena, Operand::Copy(place), success_block, fail_block);
                 let si = self.source_info(match_start_span);
                 self.cfg.terminate(block, si, terminator);
             }
@@ -138,7 +138,7 @@ impl Builder<'_> {
                 if !matches!(tys.kind(value.ty), TyKind::Str) {
                     return Err(self.error(test.span, UnsupportedReason::UnresolvedFact("string test against a non-str value")));
                 }
-                let expected_value = Value { ty: ref_str_ty, valtree: value.valtree.clone() };
+                let expected_value = Value { ty: ref_str_ty, valtree: value.valtree };
                 let expected_value_operand = self.literal_operand(test.span, Const::Ty(ref_str_ty, TyConst::new_value(tys, expected_value.valtree, ref_str_ty)));
 
                 // Similarly, the scrutinized place has type `str`, but we need `&str`. Get a
@@ -163,7 +163,7 @@ impl Builder<'_> {
                 let fail_block = target_block(TestBranch::Failure);
 
                 let expected_value_ty = value.ty;
-                let expected_value_operand = self.literal_operand(test.span, Const::Ty(value.ty, TyConst::new_value(tys, value.valtree.clone(), value.ty)));
+                let expected_value_operand = self.literal_operand(test.span, Const::Ty(value.ty, TyConst::new_value(tys, value.valtree, value.ty)));
                 let actual_value_place = place;
 
                 // (Pattern types (`ty::Pat`) do not exist in Relax: no transmute to the base type.)
@@ -279,20 +279,18 @@ impl Builder<'_> {
         self.cfg.push_assign(block, source_info, ref_src.clone(), Rvalue::Ref(crate::mir::Region::ERASED, borrow_kind, place));
         // `let temp = <Ty as Deref>::deref(ref_src);`
         // or `let temp = <Ty as DerefMut>::deref_mut(ref_src);`
-        self.cfg.terminate(
-            block,
-            source_info,
-            TerminatorKind::Call {
-                func: Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_: method })),
-                args: vec![Operand::Move(ref_src)],
-                destination: temp,
-                target: Some(target_block),
-                unwind: UnwindAction::Continue,
-                call_source: CallSource::Misc,
-                fn_span: source_info.span,
-                arg_spans: vec![span],
-            },
-        );
+        let term = CallTerm {
+            func: self.literal_operand(span, method),
+            args: self.cfg.arena.operands([Operand::Move(ref_src)]),
+            destination: temp,
+            target: Some(target_block),
+            unwind: UnwindAction::Continue,
+            call_source: CallSource::Misc,
+            fn_span: source_info.span,
+            arg_spans: self.cfg.arena.spans([span]),
+        };
+        let kind = self.cfg.arena.call(term);
+        self.cfg.terminate(block, source_info, kind);
         Ok(())
     }
 
@@ -302,10 +300,11 @@ impl Builder<'_> {
         let result = self.temp(bool_ty, source_info.span);
 
         // result = op(left, right)
-        self.cfg.push_assign(block, source_info, result.clone(), Rvalue::BinaryOp(op, Box::new((left, right))));
+        self.cfg.push_assign(block, source_info, result.clone(), Rvalue::BinaryOp(op, (left, right)));
 
         // branch based on result
-        self.cfg.terminate(block, source_info, TerminatorKind::if_(Operand::Move(result), success_block, fail_block));
+        let kind = TerminatorKind::if_(&mut self.cfg.arena, Operand::Move(result), success_block, fail_block);
+        self.cfg.terminate(block, source_info, kind);
     }
 
     /// Compare two values of type `&str` using `<str as std::cmp::PartialEq>::eq`.
@@ -328,29 +327,24 @@ impl Builder<'_> {
         let bool_ty = tys.bool_;
         let eq_result = self.temp(bool_ty, source_info.span);
         let eq_block = self.cfg.start_new_block();
-        self.cfg.terminate(
-            block,
-            source_info,
-            TerminatorKind::Call {
-                func: Operand::Constant(Box::new(ConstOperand {
-                    span: source_info.span,
-                    // This constant comes from user input (a constant in a pattern): no user type.
-                    user_ty: None,
-                    const_: method,
-                })),
-                args: vec![val, expect],
-                destination: eq_result.clone(),
-                target: Some(eq_block),
-                unwind: UnwindAction::Continue,
-                call_source: CallSource::MatchCmp,
-                fn_span: source_info.span,
-                arg_spans: vec![Span::default(), Span::default()],
-            },
-        );
+        let term = CallTerm {
+            // This constant comes from user input (a constant in a pattern): no user type.
+            func: self.literal_operand(source_info.span, method),
+            args: self.cfg.arena.operands([val, expect]),
+            destination: eq_result.clone(),
+            target: Some(eq_block),
+            unwind: UnwindAction::Continue,
+            call_source: CallSource::MatchCmp,
+            fn_span: source_info.span,
+            arg_spans: self.cfg.arena.spans([Span::default(), Span::default()]),
+        };
+        let kind = self.cfg.arena.call(term);
+        self.cfg.terminate(block, source_info, kind);
         self.diverge_from(block)?;
 
         // check the result
-        self.cfg.terminate(eq_block, source_info, TerminatorKind::if_(Operand::Move(eq_result), success_block, fail_block));
+        let kind = TerminatorKind::if_(&mut self.cfg.arena, Operand::Move(eq_result), success_block, fail_block);
+        self.cfg.terminate(eq_block, source_info, kind);
         Ok(())
     }
 

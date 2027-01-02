@@ -1,4 +1,4 @@
-//! Pipes, event descriptors and other processes: none of them exist here.
+//! Pipes, timer descriptors and other processes: none of them exist here.
 //!
 //! (Sockets themselves are `net_sock`'s, served by the network domain; socket pairs are
 //! `fs_store::local_pair`'s.) There is one address
@@ -26,16 +26,6 @@ pub extern "C" fn pipe(_out: *mut c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn pipe2(_out: *mut c_int, _flags: c_int) -> c_int {
-    fail(ENOSYS)
-}
-
-#[no_mangle]
-pub extern "C" fn eventfd(_initial: u32, _flags: c_int) -> c_int {
-    fail(ENOSYS)
-}
-
-#[no_mangle]
-pub extern "C" fn epoll_create1(_flags: c_int) -> c_int {
     fail(ENOSYS)
 }
 

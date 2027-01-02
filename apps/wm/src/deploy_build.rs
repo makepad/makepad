@@ -58,7 +58,7 @@ pub fn build_launched(args: &[String]) -> ExitCode {
         };
         // A log, not a terminal: plain lines.
         cmd.env("CARGO_TERM_PROGRESS_WHEN", "never");
-        let what = if runner == Runner::Jit { format!("{id} (under the JIT: makepad-run)") } else { id.clone() };
+        let what = if runner == Runner::Jit { format!("{id} (under Relax: makepad-run)") } else { id.clone() };
         eprintln!(
             "makepad-wm-build: {what}: {} {}",
             cmd.get_program().to_string_lossy(),

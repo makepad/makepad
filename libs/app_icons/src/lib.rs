@@ -53,6 +53,7 @@ pub static ICONS: &[BundledIcon] = &[
     icon!("calculator"),
     icon!("fabric"),
     icon!("score"),
+    icon!("maths"),
     icon!("video"),
     icon!("route"),
     icon!("robot"),

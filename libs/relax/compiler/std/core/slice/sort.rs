@@ -4,7 +4,9 @@
 //! Freeze dispatch (real core's `T: Freeze` specialization) asks Relax's per-instance
 //! is_freeze intrinsic; other types keep insertion small-sort and preserve interior mutations.
 
-use crate::mem::{self, MaybeUninit};
+#![relax(hot)]
+
+use crate::mem;
 
 /// `T: Freeze` for this instance (no UnsafeCell outside indirection).
 #[inline(always)]
@@ -27,27 +29,36 @@ pub fn merge_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
         insertion_sort(v, is_less);
         return;
     }
-    driftsort_main(v, is_less);
+    #[cfg(relax_web)]
+    web_sort(v, is_less);
+    #[cfg(not(relax_web))]
+    stable::drift::sort_with_own_scratch(v, is_less);
+}
+
+/// Real core's driftsort_main: how many elements of scratch a stable sort of `len` gets.
+fn scratch_len(len: usize, size: usize) -> usize {
+    crate::cmp::max(
+        crate::cmp::max(
+            len - len / 2,
+            crate::cmp::min(len, 8_000_000 / size),
+        ),
+        48,
+    )
 }
 
 // As in real core: align 4 KiB of byte storage for T without constructing T.
+#[cfg(relax_web)]
 #[repr(C)]
 struct AlignedStorage<T> {
     align: [T; 0],
-    bytes: [MaybeUninit<u8>; 4096],
+    bytes: [mem::MaybeUninit<u8>; 4096],
 }
 
+#[cfg(relax_web)]
 #[inline(never)]
-fn driftsort_main<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
-    let len = v.len();
-    let alloc_len = crate::cmp::max(
-        crate::cmp::max(
-            len - len / 2,
-            crate::cmp::min(len, 8_000_000 / mem::size_of::<T>()),
-        ),
-        48,
-    );
-    let mut stack = MaybeUninit::<AlignedStorage<T>>::uninit();
+fn web_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    let alloc_len = scratch_len(v.len(), mem::size_of::<T>());
+    let mut stack = mem::MaybeUninit::<AlignedStorage<T>>::uninit();
     let stack_len = 4096 / mem::size_of::<T>();
     let mut heap: crate::vec::Vec<T>;
     let scratch = if stack_len >= alloc_len {
@@ -55,7 +66,7 @@ fn driftsort_main<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
         // uninitialized scratch, not live T values. The storage outlives the sort.
         unsafe {
             crate::intrinsics_mem::slice_from_raw_mut(
-                stack.as_mut_ptr() as *mut MaybeUninit<T>,
+                stack.as_mut_ptr() as *mut mem::MaybeUninit<T>,
                 stack_len,
             )
         }
@@ -64,20 +75,12 @@ fn driftsort_main<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
         // Vec length stays zero: scratch owns no elements, even during unwind.
         unsafe {
             crate::intrinsics_mem::slice_from_raw_mut(
-                heap.as_mut_ptr() as *mut MaybeUninit<T>,
+                heap.as_mut_ptr() as *mut mem::MaybeUninit<T>,
                 alloc_len,
             )
         }
     };
-    #[cfg(relax_web)]
     stable::merge::sort(v, scratch, is_less);
-    #[cfg(not(relax_web))]
-    stable::drift::sort(
-        v,
-        scratch,
-        len <= shared::smallsort::stable_small_sort_threshold::<T>() * 2,
-        is_less,
-    );
 }
 
 /// In-place unstable sort.
@@ -1100,31 +1103,152 @@ mod stable {
         //! This module contains the hybrid top-level loop combining bottom-up Mergesort with top-down
         //! Quicksort.
 
-        use crate::mem::MaybeUninit;
-        use crate::slice::sort::shared::find_existing_run;
+        use crate::heap::{self, DeallocGuard, Global, Layout};
+        use crate::mem::{align_of, MaybeUninit};
+        use crate::ptr::NonNull;
+        use crate::slice::sort::shared::{find_existing_run, smallsort};
 
         use crate::cmp;
         use crate::slice::sort::stable::merge::merge;
         use crate::slice::sort::stable::quicksort::quicksort;
 
-        /// Sorts `v` based on comparison function `is_less`. If `eager_sort` is true,
-        /// it will only do small-sorts and physical merges, ensuring O(N * log(N))
-        /// worst-case complexity. `scratch.len()` must be at least
-        /// `max(v.len() - v.len() / 2, 48)` otherwise the implementation may panic.
+        /// One sort with its types erased. Which runs to sort and merge, and in what order, does
+        /// not depend on the element or the comparator, so `drive` is compiled once. It calls a
+        /// typed function per run, unsorted stretch or merge, never per comparison.
+        ///
+        /// Each function takes a range of `v` as its start and length.
+        pub(super) struct Job {
+            v: *mut u8,
+            len: usize,
+            scratch: *mut u8,
+            scratch_len: usize,
+            is_less: *mut u8,
+            /// The longest slice the small sort takes.
+            small_len: usize,
+            /// The length of the run the range starts with, made ascending, or 0 if it is
+            /// shorter than the last argument.
+            find_run: unsafe fn(&Job, usize, usize, usize) -> usize,
+            /// Sorts the range: `quicksort::quicksort`.
+            quicksort: unsafe fn(&Job, usize, usize, u32, *const u8),
+            /// Merges the range's two sorted parts, the first as long as the last argument.
+            merge: unsafe fn(&Job, usize, usize, usize),
+        }
+
+        impl Job {
+            /// A job without scratch yet.
+            #[inline(always)]
+            fn new<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) -> Job {
+                Job {
+                    v: v.as_mut_ptr() as *mut u8,
+                    len: v.len(),
+                    scratch: align_of::<T>() as *mut u8,
+                    scratch_len: 0,
+                    is_less: is_less as *mut F as *mut u8,
+                    small_len: smallsort::stable_small_sort_threshold::<T>(),
+                    find_run: find_run::<T, F>,
+                    quicksort: quicksort::<T, F>,
+                    merge: merge_range::<T, F>,
+                }
+            }
+
+            /// # Safety
+            /// `T` and `F` are the types the job was made with, the range is in bounds, and no
+            /// other reference into `v`, the scratch or the comparator is used while these live.
+            #[inline(always)]
+            pub(super) unsafe fn parts<T, F>(&self, start: usize, len: usize) -> (&mut [T], &mut [MaybeUninit<T>], &mut F) {
+                // SAFETY: the caller's contract; the job's maker holds all three borrows.
+                unsafe {
+                    (
+                        crate::slice::from_raw_parts_mut((self.v as *mut T).add(start), len),
+                        crate::slice::from_raw_parts_mut(self.scratch as *mut MaybeUninit<T>, self.scratch_len),
+                        &mut *(self.is_less as *mut F),
+                    )
+                }
+            }
+        }
+
+        unsafe fn find_run<T, F: FnMut(&T, &T) -> bool>(job: &Job, start: usize, len: usize, min_len: usize) -> usize {
+            // SAFETY: drive passes ranges of the job's own slice.
+            let (v, _, is_less) = unsafe { job.parts::<T, F>(start, len) };
+            let (run_len, was_reversed) = find_existing_run(v, is_less);
+            if run_len < min_len {
+                return 0;
+            }
+            if was_reversed {
+                v[..run_len].reverse();
+            }
+            run_len
+        }
+
+        unsafe fn merge_range<T, F: FnMut(&T, &T) -> bool>(job: &Job, start: usize, len: usize, mid: usize) {
+            // SAFETY: as in find_run.
+            let (v, scratch, is_less) = unsafe { job.parts::<T, F>(start, len) };
+            merge(v, scratch, mid, is_less);
+        }
+
+        /// Sorts `v`, which has elements of nonzero size, in scratch on the stack or the heap.
+        #[cfg(not(relax_web))]
+        #[inline(always)]
+        pub fn sort_with_own_scratch<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+            let mut job = Job::new(v, is_less);
+            // SAFETY: the job borrows v and is_less for this call, and T has a size.
+            unsafe { drive_with_own_scratch(&mut job, Layout::new::<T>()) }
+        }
+
+        /// # Safety
+        /// As `drive`, and `elem` is the layout of the job's elements, of nonzero size.
+        #[cfg(not(relax_web))]
+        #[inline(never)]
+        unsafe fn drive_with_own_scratch(job: &mut Job, elem: Layout) {
+            // As in real core: 4 KiB on the stack save short sorts an allocation.
+            const STACK_BYTES: usize = 4096;
+            // Elements aligned to more are too large for 48 of them to fit.
+            #[repr(C, align(64))]
+            struct Stack([MaybeUninit<u8>; STACK_BYTES]);
+
+            let scratch_len = crate::slice::sort::scratch_len(job.len, elem.size());
+            let stack_len = STACK_BYTES / elem.size();
+            let eager_sort = job.len <= job.small_len * 2;
+            if stack_len >= scratch_len && elem.align() <= align_of::<Stack>() {
+                let mut stack = MaybeUninit::<Stack>::uninit();
+                job.scratch = stack.as_mut_ptr() as *mut u8;
+                job.scratch_len = stack_len;
+                // SAFETY: the caller's contract; the stack outlives the sort.
+                unsafe { drive(job, 0, job.len, eager_sort) };
+                return;
+            }
+            let layout = match elem.size().checked_mul(scratch_len) {
+                Some(size) => Layout::from_size_align(size, elem.align()).ok(),
+                None => None,
+            };
+            let Some(layout) = layout else { crate::panicking::panic_str("capacity overflow") };
+            // SAFETY: neither factor of the size is zero.
+            let Some(ptr) = NonNull::new(unsafe { heap::alloc(layout) }) else { heap::handle_alloc_error(layout) };
+            // The scratch owns no elements, even during unwind: only its block is freed.
+            let _block = DeallocGuard { ptr, layout, alloc: &Global };
+            job.scratch = ptr.as_ptr();
+            job.scratch_len = scratch_len;
+            // SAFETY: the caller's contract; the block outlives the sort.
+            unsafe { drive(job, 0, job.len, eager_sort) };
+        }
+
+        /// Sorts a range of the job's slice based on its comparison function. If `eager_sort` is
+        /// true, it will only do small-sorts and physical merges, ensuring O(N * log(N))
+        /// worst-case complexity. The scratch must hold at least
+        /// `max(len - len / 2, 48)` elements otherwise the implementation may panic.
         /// Fully ascending and descending inputs will be sorted with exactly N - 1
         /// comparisons.
         ///
         /// This is the main loop for driftsort, which uses powersort's heuristic to
         /// determine in which order to merge runs, see below for details.
-        pub fn sort<T, F: FnMut(&T, &T) -> bool>(
-            v: &mut [T],
-            scratch: &mut [MaybeUninit<T>],
-            eager_sort: bool,
-            is_less: &mut F,
-        ) {
-            let len = v.len();
+        ///
+        /// # Safety
+        /// The range is in bounds. The job's maker holds the slice, the scratch and the
+        /// comparator, and no reference into them is used during the call.
+        #[inline(never)]
+        pub(super) unsafe fn drive(job: &Job, start: usize, len: usize, eager_sort: bool) {
             if len < 2 {
-                return; // Removing this length check *increases* code size.
+                return;
             }
             let scale_factor = merge_tree_scale_factor(len);
 
@@ -1159,13 +1283,8 @@ mod stable {
                 // with root-level desired depth to fully collapse the merge tree.
                 let (next_run, desired_depth);
                 if scan_idx < len {
-                    next_run = create_run(
-                        &mut v[scan_idx..],
-                        scratch,
-                        min_good_run_len,
-                        eager_sort,
-                        is_less,
-                    );
+                    // SAFETY: the rest of the range, which is not empty.
+                    next_run = unsafe { create_run(job, start + scan_idx, len - scan_idx, min_good_run_len, eager_sort) };
                     desired_depth = merge_tree_depth(
                         scan_idx - prev_run.len(),
                         scan_idx,
@@ -1194,8 +1313,7 @@ mod stable {
                         let left = *runs.add(stack_len - 1);
                         let merged_len = left.len() + prev_run.len();
                         let merge_start_idx = scan_idx - merged_len;
-                        let merge_slice = v.get_unchecked_mut(merge_start_idx..scan_idx);
-                        prev_run = logical_merge(merge_slice, scratch, left, prev_run, is_less);
+                        prev_run = logical_merge(job, start + merge_start_idx, left, prev_run);
                         stack_len -= 1;
                     }
 
@@ -1219,7 +1337,8 @@ mod stable {
             }
 
             if !prev_run.sorted() {
-                stable_quicksort(v, scratch, is_less);
+                // SAFETY: the whole range.
+                unsafe { stable_quicksort(job, start, len) };
             }
         }
 
@@ -1291,28 +1410,27 @@ mod stable {
         }
 
         // Lazy logical runs as in Glidesort.
+        //
+        // SAFETY: the two runs are adjacent in the job's slice, the left one at `start`.
         #[inline(always)]
-        fn logical_merge<T, F: FnMut(&T, &T) -> bool>(
-            v: &mut [T],
-            scratch: &mut [MaybeUninit<T>],
-            left: DriftsortRun,
-            right: DriftsortRun,
-            is_less: &mut F,
-        ) -> DriftsortRun {
+        unsafe fn logical_merge(job: &Job, start: usize, left: DriftsortRun, right: DriftsortRun) -> DriftsortRun {
             // If one or both of the runs are sorted do a physical merge, using
             // quicksort to sort the unsorted run if present. We also *need* to
             // physically merge if the combined runs would not fit in the scratch space
             // anymore (as this would mean we are no longer able to quicksort them).
-            let len = v.len();
-            let can_fit_in_scratch = len <= scratch.len();
+            let len = left.len() + right.len();
+            let can_fit_in_scratch = len <= job.scratch_len;
             if !can_fit_in_scratch || left.sorted() || right.sorted() {
-                if !left.sorted() {
-                    stable_quicksort(&mut v[..left.len()], scratch, is_less);
+                // SAFETY: the two runs, then both.
+                unsafe {
+                    if !left.sorted() {
+                        stable_quicksort(job, start, left.len());
+                    }
+                    if !right.sorted() {
+                        stable_quicksort(job, start + left.len(), right.len());
+                    }
+                    (job.merge)(job, start, len, left.len());
                 }
-                if !right.sorted() {
-                    stable_quicksort(&mut v[left.len()..], scratch, is_less);
-                }
-                merge(v, scratch, left.len(), is_less);
 
                 DriftsortRun::new_sorted(len)
             } else {
@@ -1327,22 +1445,14 @@ mod stable {
         /// run. If not, the result depends on the value of `eager_sort`. If it is true,
         /// then a sorted run up to the type's small-sort threshold is returned, and if it
         /// is false an unsorted run of length `min_good_run_len` is returned.
-        fn create_run<T, F: FnMut(&T, &T) -> bool>(
-            v: &mut [T],
-            scratch: &mut [MaybeUninit<T>],
-            min_good_run_len: usize,
-            eager_sort: bool,
-            is_less: &mut F,
-        ) -> DriftsortRun {
-            let len = v.len();
+        ///
+        /// SAFETY: the run is made at the start of this range, which is in the job's slice.
+        #[inline(always)]
+        unsafe fn create_run(job: &Job, start: usize, len: usize, min_good_run_len: usize, eager_sort: bool) -> DriftsortRun {
             if len >= min_good_run_len {
-                let (run_len, was_reversed) = find_existing_run(v, is_less);
-
-                if run_len >= min_good_run_len {
-                    if was_reversed {
-                        v[..run_len].reverse();
-                    }
-
+                // SAFETY: the caller's range.
+                let run_len = unsafe { (job.find_run)(job, start, len, min_good_run_len) };
+                if run_len != 0 {
                     return DriftsortRun::new_sorted(run_len);
                 }
             }
@@ -1352,26 +1462,22 @@ mod stable {
                 // By not calling the small-sort directly here it can always be inlined into
                 // the quicksort itself, making the recursive base case faster and is generally
                 // more binary-size efficient.
-                let eager_run_len = cmp::min(
-                    crate::slice::sort::shared::smallsort::stable_small_sort_threshold::<T>(),
-                    len,
-                );
-                quicksort(&mut v[..eager_run_len], scratch, 0, None, is_less);
+                let eager_run_len = cmp::min(job.small_len, len);
+                // SAFETY: at most the caller's range.
+                unsafe { (job.quicksort)(job, start, eager_run_len, 0, crate::ptr::null()) };
                 DriftsortRun::new_sorted(eager_run_len)
             } else {
                 DriftsortRun::new_unsorted(cmp::min(min_good_run_len, len))
             }
         }
 
-        fn stable_quicksort<T, F: FnMut(&T, &T) -> bool>(
-            v: &mut [T],
-            scratch: &mut [MaybeUninit<T>],
-            is_less: &mut F,
-        ) {
+        /// SAFETY: the range is in the job's slice.
+        unsafe fn stable_quicksort(job: &Job, start: usize, len: usize) {
             // Limit the number of imbalanced partitions to `2 * floor(log2(len))`.
             // The binary OR by one is used to eliminate the zero-check in the logarithm.
-            let limit = 2 * (v.len() | 1).ilog2();
-            quicksort(v, scratch, limit, None, is_less);
+            let limit = 2 * (len | 1).ilog2();
+            // SAFETY: the caller's contract.
+            unsafe { (job.quicksort)(job, start, len, limit, crate::ptr::null()) };
         }
 
         /// Compactly stores the length of a run, and whether or not it is sorted. This
@@ -1585,24 +1691,32 @@ mod stable {
         use crate::slice::sort::is_freeze;
         use crate::slice::sort::shared::pivot::choose_pivot;
         use crate::slice::sort::shared::smallsort;
+        use crate::slice::sort::stable::drift::{self, Job};
         use crate::{mem::size_of, ptr};
 
-        /// Sorts `v` recursively using quicksort.
+        /// Sorts a range of the job's slice recursively using quicksort.
         /// Scratch must hold the entire run for partitioning. The caller only passes
         /// logical runs that fit; eager driftsort is the bounded-depth fallback.
         ///
-        /// `limit` when initialized with `c*log(v.len())` for some c ensures we do not
-        /// overflow the stack or go quadratic.
+        /// `limit` when initialized with `c*log(len)` for some c ensures we do not
+        /// overflow the stack or go quadratic. `left_ancestor_pivot` is null or a `T`.
+        ///
+        /// # Safety
+        /// As `drift::drive`, and the job was made with `T` and `F`.
         #[inline(never)]
-        pub fn quicksort<T, F: FnMut(&T, &T) -> bool>(
-            mut v: &mut [T],
-            scratch: &mut [MaybeUninit<T>],
+        pub(super) unsafe fn quicksort<T, F: FnMut(&T, &T) -> bool>(
+            job: &Job,
+            mut start: usize,
+            mut len: usize,
             mut limit: u32,
-            mut left_ancestor_pivot: Option<&T>,
-            is_less: &mut F,
+            left_ancestor_pivot: *const u8,
         ) {
+            // SAFETY: the caller's contract; the pivot is a local of a caller.
+            let mut left_ancestor_pivot = unsafe { (left_ancestor_pivot as *const T).as_ref() };
             loop {
-                let len = v.len();
+                // SAFETY: the range only shrinks. These are made again each time round, so none
+                // is used past the calls below that take the job.
+                let (v, scratch, is_less) = unsafe { job.parts::<T, F>(start, len) };
 
                 if len <= smallsort::stable_small_sort_threshold::<T>() {
                     smallsort::stable_small_sort(v, scratch, is_less);
@@ -1612,7 +1726,8 @@ mod stable {
                 if limit == 0 {
                     // We have had too many bad pivots, switch to O(n log n) fallback
                     // algorithm. In our case that is driftsort in eager mode.
-                    crate::slice::sort::stable::drift::sort(v, scratch, true, is_less);
+                    // SAFETY: the same range.
+                    unsafe { drift::drive(job, start, len, true) };
                     return;
                 }
                 limit -= 1;
@@ -1651,15 +1766,17 @@ mod stable {
                 if perform_equal_partition {
                     let mid_eq =
                         stable_partition(v, scratch, pivot_pos, true, &mut |a, b| !is_less(b, a));
-                    v = &mut v[mid_eq..];
+                    start += mid_eq;
+                    len -= mid_eq;
                     left_ancestor_pivot = None;
                     continue;
                 }
 
                 // Process left side with the next loop iter, right side with recursion.
-                let (left, right) = v.split_at_mut(left_partition_len);
-                quicksort(right, scratch, limit, pivot_ref, is_less);
-                v = left;
+                let pivot = pivot_ref.map_or(ptr::null(), |p| p as *const T as *const u8);
+                // SAFETY: a partition is no longer than the range.
+                unsafe { quicksort::<T, F>(job, start + left_partition_len, len - left_partition_len, limit, pivot) };
+                len = left_partition_len;
             }
         }
 

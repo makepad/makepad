@@ -523,7 +523,7 @@ impl PrintSheet {
         let stem = opening.title.rsplit_once('.').map_or(opening.title.as_str(), |(stem, _)| stem);
         let stem = stem.replace(['/', '\\', ':'], " ");
         let name = if stem.trim().is_empty() { "Document.pdf".into() } else { format!("{stem}.pdf") };
-        let id = LiveId(self.widget_uid().0 ^ live_id!(print_sheet_save).0);
+        let id = LiveId(self.widget_uid().0 ^ id!(print_sheet_save).0);
         let mut dialog = FileDialog::new().set_id(id).set_title("Save as PDF".to_string())
             .add_filter("PDF".into(), vec!["pdf".into()]).set_filename(name);
         if let Some(dir) = &opening.save_dir {
@@ -581,7 +581,7 @@ impl PrintSheet {
             let tint = [tint[0], tint[1], tint[2], 1.0];
             for part in [ids!(dot), ids!(fill)] {
                 if let Some(mut inner) = view.view(cx, part).borrow_mut() {
-                    inner.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(tint), &tint);
+                    inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(tint), &tint);
                     if part == ids!(fill) {
                         inner.walk.width = Size::Fixed(BAR_WIDTH * pill.level.unwrap_or(0) as f64 / 100.0);
                     }

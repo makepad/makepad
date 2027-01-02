@@ -28,9 +28,9 @@ pub fn parse(text: &str) -> (String, Vec<PkgErrors>) {
         match w.next() {
             Some("ERR") => {
                 let n = w.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-                errs.push(PkgErrors { pkg: w.next().unwrap_or("").to_string(), errors: n, first: Vec::new() });
+                errs.push(PkgErrors { pkg: w.next().unwrap_or("").into(), errors: n, first: Vec::new() });
             }
-            Some("??") => errs.push(PkgErrors { pkg: w.next().unwrap_or("").to_string(), errors: 0, first: vec!["no summary line".into()] }),
+            Some("??") => errs.push(PkgErrors { pkg: w.next().unwrap_or("").into(), errors: 0, first: vec!["no summary line".into()] }),
             _ if l.starts_with("    ") => {
                 if let Some(e) = errs.last_mut().filter(|e| e.first.len() < 3) {
                     e.first.push(crate::proto::clean(l.trim(), 240));
@@ -108,10 +108,10 @@ fn run(ctx: &Ctx, pair: Pair, back: Option<AllappsRun>) {
     let resumed = back.is_some();
     let mut r = back.unwrap_or_else(|| {
         let started = wall_ms();
-        AllappsRun { pair: pair.clone(), at_ms: started, verdict: "running".into(), log: dir.join(format!("{}.log", stamp(started))).to_string_lossy().into_owned(), ..Default::default() }
+        AllappsRun { pair: pair.clone(), at_ms: started, verdict: "running".into(), log: dir.join(format!("{}.log", stamp(started))).to_string_lossy().into_owned().into(), ..Default::default() }
     });
     let started = r.at_ms;
-    let log = std::path::PathBuf::from(&r.log);
+    let log = std::path::PathBuf::from(r.log.as_str());
     let save = |r: &AllappsRun| ctx.store.update(|d| d.allapps.running = Some(r.clone())).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     ctx.store.update(|d| {
         d.allapps.asked = false;
@@ -142,8 +142,8 @@ fn run(ctx: &Ctx, pair: Pair, back: Option<AllappsRun>) {
                     Held::acquire(&spec, &mut |_| {}, &|| false)?
                 }
             };
-            r.lease = held.id.clone();
-            r.node = held.node.clone();
+            r.lease = held.id.as_str().into();
+            r.node = held.node.as_str().into();
             save(&r);
             let res = if following {
                 let off = std::fs::metadata(&log).map_or(0, |m| m.len());
@@ -167,7 +167,7 @@ fn run(ctx: &Ctx, pair: Pair, back: Option<AllappsRun>) {
     })();
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let (verdict, errors) = parse(&text);
-    r.verdict = verdict;
+    r.verdict = verdict.into();
     r.errors = errors;
     r.secs = wall_ms().saturating_sub(started) / 1000;
     if let Err(e) = &outcome {

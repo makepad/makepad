@@ -7,17 +7,18 @@ use super::*;
 /// refused text.
 pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added_impls: &[DefId], visible_crates: &[bool], rekeyed: bool, tables: &mut Tables, rebuild: &Rebuild, staged: &mut Staged, pause: &LayoutPause, out: &mut Outcome) {
     let u = &mut *up;
-    let Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, ctfe_relevant, carry, changed_owners, imports0, journal_start, .. } = tables;
+    let Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, ctfe_relevant, carry, changed_owners, imports0, journal_start, coros0, .. } = tables;
     let (full_inputs, ctfe_relevant, carry, imports0, journal_start) = (*full_inputs, *ctfe_relevant, *carry, *imports0, *journal_start);
     let (saved_adts, saved_variants, saved_consts, saved_failed) = (std::mem::take(saved_adts), std::mem::take(saved_variants), std::mem::take(saved_consts), std::mem::take(saved_failed));
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { copies_before, aliases_before, evicted_exemplars, .. } = staged;
+    let Staged { copies_before, coro_before, aliases_before, evicted_exemplars, .. } = staged;
     let LayoutPause { staged_keeps, pre_paused, .. } = pause;
     let pre_paused = *pre_paused;
     if pre_paused {
         crate::inspect::instrument::resume_program();
     }
     restore_copies(u, std::mem::take(copies_before));
+    crate::zone_alloc::kept_with(|| u.built_digests.clear());
     if !staged_keeps.is_empty() {
         u.kept_old.retain(|s, _| !staged_keeps.contains(s));
         let fns = &u.fns;
@@ -26,7 +27,9 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     // nothing installs: the running versions come back, and everything built from the
     // refused text is dropped (built again from the running text when needed)
     u.flush_cache_records();
+    u.fold_linked_copies();
     let fw = jit::front_write();
+    forget_new_coroutines(u, coros0, std::mem::take(coro_before));
     let from = u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
     u.prog.unbind_defs(&added_defs);
     u.prog.unbind_imports_from(imports0);
@@ -76,7 +79,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     for &(l, p) in aliases_before.iter() {
         let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
         if lf.alias_of().is_none() && !lf.is_compiled() && pf.is_compiled() && pf.alias_of().is_none() && pf.meta().build_err.is_none() && crate::stale::lookup(pf.code).is_none() {
-            u.attach_alias(l, p);
+            u.restore_alias(l, p);
         }
     }
     let mut invalidated = u.reload_rir.take().unwrap_or_default();
@@ -100,23 +103,68 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
         u.consts.retain(|(d, _), _| !in_scope(prog, sc, *d));
         u.const_failed.retain(|(d, _)| !in_scope(prog, sc, *d));
     }
+    forget_initializers(u, consts_hit);
     for k in consts_hit.iter() {
         let ks: Vec<(DefId, Vec<TyId>)> = u.consts.keys().filter(|(d, _)| d == k).cloned().collect();
         for x in ks {
             u.consts.remove(&x);
         }
     }
-    for ((d, args), v) in saved_consts {
-        u.put_const(d, args, v);
-    }
+    restore_consts(u, saved_consts);
     for k in saved_failed {
         u.const_failed.insert(k);
     }
 }
 
+/// The coroutines lowered from the refused text lose that lowering and the frame it gave, and the
+/// rebuilt ones (`before`) take back what they had. Safety: under the front's write lock.
+unsafe fn forget_new_coroutines(u: &mut Unit, known: &CoroKeys, before: Vec<CoroBefore>) {
+    // Nothing of the edit is installed, so code that came since it began is a program thread's. Its
+    // poll function may have suspended values, and its maker or a caller of that has the frame's size
+    // built in, as has any code the future is passed on to: one such slot keeps every new frame, and
+    // a later lowering has to give it again (keep_coro_frame), as after a rollback.
+    let came = |s: usize| u.fns[s].is_compiled() && known.code.get(s) != Some(&u.fns[s].code);
+    let ran = (0..u.fns.len()).any(came);
+    let (mut slots, mut types) = (crate::fxhash::HashSet::default(), crate::fxhash::HashSet::default());
+    for (s, t) in u.tcx.coro_slot_ty.snapshot() {
+        if !known.slots.contains(&s) && !before.iter().any(|c| c.slot == s) && ran {
+            slots.insert(s);
+            types.insert(t);
+        }
+    }
+    for &s in &slots { u.keep_coro_frame(s); }
+    // (a state without a name cannot be checked: the lowering its code came from stays)
+    let unnamed: Vec<u32> = slots.iter().copied().filter(|&s| u.unnamed_state_in_use(s)).collect();
+    let replaced: Vec<TyId> = before.iter().filter_map(|c| c.state.map(|s| s.0).or_else(|| u.tcx.coro_slot_ty.get(&c.slot))).collect();
+    u.coro_rir.retain_exclusive(|s, _| (known.lowered.contains(s) || unnamed.contains(s)) && !before.iter().any(|c| c.slot == *s));
+    u.tcx.coro_shapes.retain_exclusive(|t, _| (known.shapes.contains(t) || types.contains(t)) && !replaced.contains(t));
+    u.tcx.coro_slot_ty.retain_exclusive(|s, _| known.slots.contains(s) || slots.contains(s));
+    let mut unframed = false;
+    u.tcx.coro_frames.retain_exclusive(|t, _| {
+        let keep = known.frames.contains(t) || types.contains(t);
+        unframed |= !keep;
+        keep
+    });
+    // (layouts were made from those frames)
+    if unframed { u.lay.clear(); }
+    for c in before {
+        if let Some(rir) = c.rir { u.coro_rir.insert(c.slot, rir); }
+        if let Some((ty, state)) = c.state { u.tcx.coro_shapes.insert(ty, state); }
+    }
+}
+
+/// A refused edit whose build lowers nothing itself: a program thread runs `meanwhile`.
+#[cfg(test)]
+pub(crate) unsafe fn refuse_over(up: *mut Unit, meanwhile: impl FnOnce()) {
+    let known = CoroKeys::of(&*up);
+    meanwhile();
+    let _fw = jit::front_write();
+    forget_new_coroutines(&mut *up, &known, Vec::new());
+}
+
 /// The refusal's outcome: a restart or a refusal with its reasons, after the retries that may
 /// still patch a part of the edit.
-pub(super) unsafe fn report_refusal(up: *mut Unit, edits: &[Edit], mut out: Outcome, kept: Option<usize>, retry_sources: Vec<(u32, String, Vec<u8>)>, breaking: &[DefId], frame_restart: Option<String>, miss_mark: usize, hold: bool, t0: Instant, retries: usize, module: bool, base: &IncludeBase, errs: Vec<String>, as_restart: bool) -> Outcome {
+pub(super) unsafe fn report_refusal(up: *mut Unit, edits: &[Edit], mut out: Outcome, kept: Option<usize>, retry_sources: Vec<(u32, String, Vec<u8>)>, breaking: &[DefId], frame_restart: Option<String>, miss_mark: usize, hold: bool, t0: Instant, retries: usize, module: bool, base: &IncludeBase, errs: Vec<String>, as_restart: bool, missing: Option<&mut Vec<u32>>) -> Outcome {
     let u = &mut *up;
     out.rung = if as_restart { Rung::Restart } else { Rung::Refuse };
     out.lines.extend(errs);
@@ -131,7 +179,7 @@ pub(super) unsafe fn report_refusal(up: *mut Unit, edits: &[Edit], mut out: Outc
         }
     }
     if as_restart && hold {
-        match hold_back(up, &edits, &out.lines, t0, retries, base) {
+        match hold_back(up, &edits, &out.lines, t0, retries, base, missing) {
             Ok(r) => return r,
             Err(Some(why)) => out.lines.push(why),
             Err(None) => {}

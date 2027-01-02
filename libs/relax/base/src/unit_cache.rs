@@ -547,7 +547,7 @@ pub fn worker_cores() -> usize {
 
 /// A cgroup v2 scope or any of its parents can throttle a compiler while the host
 /// still has free RAM. Inactive file pages can be reclaimed for compiler work.
-#[cfg(all(target_os = "linux", not(feature = "makepados")))]
+#[cfg(target_os = "linux")]
 fn linux_worker_headroom(mut available: u64, membership: &str, read: impl Fn(&Path) -> Option<String>) -> u64 {
     let Some(relative) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else { return available };
     let relative = Path::new(relative);
@@ -567,10 +567,25 @@ fn linux_worker_headroom(mut available: u64, membership: &str, read: impl Fn(&Pa
     available
 }
 
+/// Pages macOS can hand out without swapping, from the words of `vm_statistics64`. Its counters
+/// overlap: free_count includes the speculative pages, external_page_count (file-backed) includes
+/// them again and spans the active and inactive queues, and purgeable pages sit on those queues
+/// among the anonymous ones. So there are two sums that count no page twice, free + inactive and
+/// (free - speculative) + file-backed + purgeable, and the larger is the closer lower bound.
+#[cfg(any(test, target_os = "macos"))]
+fn mac_available_pages(words: &[u32]) -> Option<u64> {
+    let at = |i: usize| words.get(i).map(|&n| n as u64);
+    let (free, inactive) = (at(0)?, at(2)?);
+    let queues = free + inactive;
+    // a kernel older than these fields returns fewer words
+    let (Some(purgeable), Some(speculative), Some(external)) = (at(22), at(23), at(34)) else { return Some(queues) };
+    Some(queues.max(free.saturating_sub(speculative) + external + purgeable))
+}
+
 /// Available RAM in bytes at the start of a batch. Without a host probe, account for
 /// the process's own footprint against physical memory.
 pub fn worker_headroom() -> u64 {
-    #[cfg(all(target_os = "linux", not(feature = "makepados")))]
+    #[cfg(target_os = "linux")]
     if let Ok(info) = fs::read_to_string("/proc/meminfo") {
         if let Some(kib) = info.lines().find_map(|s| s.strip_prefix("MemAvailable:"))
             .and_then(|s| s.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()) {
@@ -588,7 +603,7 @@ pub fn worker_headroom() -> u64 {
             fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
             fn getpagesize() -> i32;
         }
-        // HOST_VM_INFO64: vm_statistics64 starts with free, active and inactive page counts.
+        // HOST_VM_INFO64: vm_statistics64 up to its rev1 fields.
         #[repr(align(8))]
         struct VmStats([u32; 38]);
         let mut stats = VmStats([0; 38]);
@@ -601,8 +616,10 @@ pub fn worker_headroom() -> u64 {
             mach_port_deallocate(mach_task_self_, host);
             (rc, getpagesize())
         };
-        if rc == 0 && count >= 3 && page > 0 {
-            return (stats.0[0] as u64 + stats.0[2] as u64) * page as u64;
+        if rc == 0 && page > 0 {
+            if let Some(pages) = mac_available_pages(&stats.0[..stats.0.len().min(count as usize)]) {
+                return pages * page as u64;
+            }
         }
     }
     #[cfg(windows)]
@@ -882,7 +899,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    #[cfg(all(target_os = "linux", not(feature = "makepados")))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn compiler_worker_scope_observes_parent_and_reclaimable_memory() {
         let read = |p: &Path| Some(match p.strip_prefix("/sys/fs/cgroup").unwrap().to_str().unwrap() {
@@ -902,6 +919,27 @@ mod tests {
         }), 0);
         assert_eq!(linux_worker_headroom(500, "1:cpu:/build/test", read), 500);
         assert_eq!(linux_worker_headroom(500, "0::/../build/test", |_| unreachable!()), 500);
+    }
+
+    #[test]
+    fn mac_headroom_counts_no_page_twice() {
+        let mut w = [0u32; 38];
+        // free (100 of them speculative), active, inactive, wired
+        (w[0], w[1], w[2], w[3]) = (1000, 5000, 2000, 700);
+        (w[22], w[23]) = (300, 100);
+        // file-backed (the speculative ones too) and anonymous
+        (w[34], w[35]) = (900, 6200);
+        assert_eq!(w[34] + w[35], w[1] + w[2] + w[23]);
+        assert_eq!(mac_available_pages(&w), Some(3000), "free + inactive");
+        (w[34], w[35]) = (4000, 3100);
+        assert_eq!(mac_available_pages(&w), Some(900 + 4000 + 300), "a large file cache");
+        assert_eq!(mac_available_pages(&w[..15]), Some(3000), "an older kernel's words");
+        assert_eq!(mac_available_pages(&w[..2]), None);
+        #[cfg(target_os = "macos")]
+        {
+            let headroom = worker_headroom();
+            assert!(headroom > 0 && headroom <= crate::stack::physical_memory() as u64, "{headroom}");
+        }
     }
 
     #[test]

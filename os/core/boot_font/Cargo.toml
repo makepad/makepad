@@ -4,9 +4,15 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
+# Nothing runs before the build: constant evaluation draws the lettering (src/lib.rs).
+build = false
 
-# Rasterize the boot lettering on the build host. Early boot cannot use floating point.
-[build-dependencies]
+# The atlas test keeps the path the sparse checkout test asks for (os/kvm_run/src/git_pack.rs).
+[[test]]
+name = "atlas"
+path = "build.rs"
+
+[dev-dependencies]
 ttf-parser = { path = "../../../libs/ttf-parser" }
 ab_glyph_rasterizer = { path = "../../../libs/ab_glyph_rasterizer" }
 

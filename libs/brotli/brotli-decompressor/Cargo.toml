@@ -37,6 +37,9 @@ keywords = [
 license = "BSD-3-Clause/MIT"
 repository = "https://github.com/dropbox/rust-brotli-decompressor"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [features]
 benchmark = []
 default = ["std"]

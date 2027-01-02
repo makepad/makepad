@@ -22,7 +22,7 @@ impl NetTransport for CookieResponse {
         let value = if kind == "repeat" { "same" } else { path.rsplit('/').next().unwrap() };
         let persist = if kind == "session" { "" } else { "; Max-Age=3600" };
         let mut response = RawHttpResponse::new(200, []);
-        response.headers = vec![("Set-Cookie".into(), format!("network={value}; Path=/; Secure{persist}"))];
+        response.headers = vec![("Set-Cookie".into(), format!("network={value}; Path=/; Secure{persist}").into())];
         Ok(response)
     }
 }

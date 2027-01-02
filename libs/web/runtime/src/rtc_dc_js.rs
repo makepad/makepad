@@ -191,10 +191,13 @@ pub(crate) fn deliver(cx: &mut JsContext, peer: u64, pc_obj: ObjId, ev: RtcEvent
                     DataChannelPayload::Binary(b) if blob => alloc_blob(vm, h, BlobData::new(b, "")),
                     DataChannelPayload::Binary(b) => JsValue::from_obj(vm.new_array_buffer(b)),
                 };
-                let (origin, empty, ports) = (vm.new_string(""), vm.new_string(""), JsValue::from_obj(vm.new_array(vec![])));
-                Ok(Some((obj, [("data", data), ("origin", origin), ("lastEventId", empty), ("source", JsValue::NULL), ("ports", ports)])))
+                let fields = crate::events_js::MessageFields::received(vm, data, "", JsValue::NULL, &[]);
+                Ok(Some((obj, h.new_message_event(vm, "message", fields).1)))
             })?;
-            match msg { Some((o, fields)) => fire(cx, o, "message", "MessageEvent", &fields), None => Ok(()) }
+            if let Some((obj, event)) = msg {
+                crate::events_js::dispatch(cx, JsValue::from_obj(obj), event)?;
+            }
+            Ok(())
         }
         RtcEvent::DataChannelBufferedAmountLow { id } => {
             let obj = with_host(cx, |_, h| Ok(h.sub.rtc.peers.get(&peer).and_then(|p| p.channels.get(&id)).and_then(|t| h.sub.rtc.channels.get(t)).map(|c| c.obj)))?;

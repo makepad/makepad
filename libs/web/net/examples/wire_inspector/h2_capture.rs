@@ -79,7 +79,7 @@ fn serve_http1(
                 .ok_or_else(|| invalid("missing HTTP/1 header colon"))?;
             let name = std::str::from_utf8(&line[..colon]).map_err(invalid)?;
             let value: String = line[colon + 1..].iter().copied().map(char::from).collect();
-            headers.push((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()));
+            headers.push((name.into(), value.trim_matches([' ', '\t']).into()));
         }
     }
     let (method, path) = request_line.ok_or_else(|| invalid("missing HTTP/1 request line"))?;
@@ -195,7 +195,7 @@ pub fn pseudo_request(headers: &Headers) -> io::Result<(String, String)> {
         headers
             .iter()
             .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.to_string())
             .ok_or_else(|| invalid(format!("missing {name}")))
     };
     Ok((get(":method")?, get(":path")?))
@@ -276,7 +276,7 @@ fn serve_h2(
                     response
                         .headers
                         .into_iter()
-                        .map(|(k, v)| (k.into_bytes(), v.into_bytes())),
+                        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())),
                 );
                 send(
                     stream,

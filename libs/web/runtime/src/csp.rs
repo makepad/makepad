@@ -9,6 +9,7 @@
 //! Cost: a document without a policy answers every check from an empty list.
 
 use crate::sri::{Hash, ALGORITHMS};
+use makepad_compact_str::CompactStr;
 use makepad_web_net::{CrossOriginOpenerPolicy, Origin, Url};
 use std::sync::Arc;
 
@@ -194,8 +195,9 @@ impl Policy {
     /// has one when `exists`.
     pub(crate) fn allows_trusted_policy(&self, name: &str, exists: bool) -> bool {
         let Some(list) = self.directive("trusted-types") else { return true };
+        let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-=_/@.%#".contains(&b));
         !(exists && !has_token(list, "'allow-duplicates'"))
-            && list.iter().any(|t| t == "*" || (!t.starts_with('\'') && t == name))
+            && list.iter().any(|t| t == "*" || (valid && t == name))
     }
 
     /// Whether `block-all-mixed-content` keeps a secure document from asking for `url` in the clear.
@@ -268,7 +270,7 @@ impl Policy {
 
 impl Csp {
     /// The policies of a response from `url`.
-    pub(crate) fn from_headers(headers: &[(String, String)], url: &Url) -> Self {
+    pub(crate) fn from_headers(headers: &[(CompactStr, CompactStr)], url: &Url) -> Self {
         let mut openers = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("cross-origin-opener-policy"));
         // A header that is repeated or malformed says nothing.
         let opener = match (openers.next(), openers.next()) {
@@ -321,9 +323,13 @@ impl Csp {
 
     /// Puts every policy to `allows`, those that only report first, and hands each refusal to
     /// `refused`. True when no enforced policy refused.
-    pub(crate) fn check(&self, allows: impl Fn(&Policy) -> bool, mut refused: impl FnMut(&Arc<Policy>)) -> bool {
+    pub(crate) fn check(&self, allows: impl Fn(&Policy) -> bool, refused: impl FnMut(&Arc<Policy>)) -> bool {
+        self.check_in_order([true, false], allows, refused)
+    }
+
+    fn check_in_order(&self, dispositions: [bool; 2], allows: impl Fn(&Policy) -> bool, mut refused: impl FnMut(&Arc<Policy>)) -> bool {
         let mut allowed = true;
-        for report_only in [true, false] {
+        for report_only in dispositions {
             for policy in self.policies.iter().filter(|p| p.report_only == report_only && !allows(p)) {
                 refused(policy);
                 allowed &= report_only;

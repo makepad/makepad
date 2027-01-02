@@ -127,7 +127,7 @@ impl OutOfScopePrecomputer<'_> {
                 self.borrows_out_of_scope_at_location.insert(Location { block: start.block, statement_index }, index);
                 continue; // The loan is dead on this path; do not visit successors.
             }
-            self.visit_terminator(&self.body.projs, block.terminator.as_ref().unwrap(), start);
+            self.visit_terminator(&self.body.arena, block.terminator.as_ref().unwrap(), start);
         }
         self.visited.clear();
     }
@@ -178,7 +178,7 @@ impl Analysis for Borrows<'_> {
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
         match &stmt.kind {
             StatementKind::Assign(lhs, rhs) => {
-                if let Rvalue::Ref(_, _, place) = rhs {
+                if let Rvalue::Ref(_, _, place) = &self.body.arena[*rhs] {
                     if ignore_borrow(place, self.tcx, self.body, self.borrow_set.locals_state_at_exit()) { return; }
                     for &index in self.borrow_set.borrows_at_location(&at).expect("missing borrow at reservation") {
                         state.insert(index);
@@ -236,10 +236,10 @@ impl<'a> Borrowck<'a> {
 pub fn is_single_block_acyclic(body: &Body) -> bool {
     body.basic_blocks.len() == 1 && matches!(body.basic_blocks[0].terminator.as_ref().map(|t| &t.kind),
         Some(TerminatorKind::Return | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_)
-            | TerminatorKind::Unreachable | TerminatorKind::TailCall { .. } | TerminatorKind::CoroutineDrop))
+            | TerminatorKind::Unreachable | TerminatorKind::TailCall(_) | TerminatorKind::CoroutineDrop))
 }
 enum ResultsMode<'a> {
-    MultiBlock { cfg: Cfg<'a>, borrows: Option<Results<'a>>, uninits: Results<'a>, ever_inits: Results<'a> },
+    MultiBlock { cfg: Cfg, borrows: Option<Results<'a>>, uninits: Results<'a>, ever_inits: Results<'a> },
     SingleBlock { borrowck: &'a Borrowck<'a>, has_borrows: bool },
 }
 pub struct BorrowckResults<'a> { mode: ResultsMode<'a> }
@@ -319,7 +319,7 @@ impl BorrowckCursor<'_, '_> {
                         Some(stmt) => if step % 2 == 0 { analysis.apply_early_statement_effect(state, stmt, at) } else { analysis.apply_primary_statement_effect(state, stmt, at) },
                         None => {
                             let term = data.terminator.as_ref().expect("unfinished MIR block");
-                            if step % 2 == 0 { analysis.apply_early_terminator_effect(state, term, at) } else { analysis.apply_primary_terminator_effect(state, term, at); }
+                            if step % 2 == 0 { analysis.apply_early_terminator_effect(state, term, at) } else { analysis.apply_primary_terminator_effect(state, &body.arena, term, at); }
                         }
                     };
                     if *has_borrows { apply(&borrowck.borrows, borrows); }

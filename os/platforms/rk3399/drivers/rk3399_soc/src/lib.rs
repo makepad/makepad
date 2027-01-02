@@ -18,6 +18,7 @@ pub mod dwmmc;
 pub mod ext4_pinned;
 pub mod gpio;
 pub mod i2c;
+pub mod irq_line;
 pub mod mmio;
 pub mod opp;
 pub mod pmu;

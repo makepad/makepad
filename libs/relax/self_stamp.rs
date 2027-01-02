@@ -15,7 +15,12 @@ use std::path::PathBuf;
 mod srchash;
 
 // This module is mounted by build scripts that need no Relax VFS at their crate root.
-mod vfs {
+// (canonicalize: the native macro sets' generator only, native_macros/gen.rs)
+#[allow(dead_code)]
+pub mod vfs {
+    pub fn canonicalize(p: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+        std::fs::canonicalize(p)
+    }
     pub fn read(p: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
         std::fs::read(p)
     }

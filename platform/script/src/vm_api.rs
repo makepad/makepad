@@ -606,8 +606,8 @@ impl ScriptVm<'_> {
         self.bx.heap.fn_script_ip(f).and_then(|ip| self.bx.code.fn_image(&self.bx.heap, ip)).unwrap_or_else(ScriptFnImage::empty)
     }
 
-    /// The tokens of the script fn whose code holds `ip`, each with its
-    /// document place (ScriptCode::fn_tokens_placed). None when there is none.
+    /// The text of the script fn whose code holds `ip`, and its tokens'
+    /// document places (ScriptCode::fn_tokens_placed). None when there is none.
     // (an op: marked one by one in this impl, and not inline(always), which compiles on the caller's side)
     #[relax_api(run)]
     pub fn fn_tokens_placed_raw(&self, ip: ScriptIp, out: &mut ScriptFnTokensRaw) -> bool {
@@ -615,7 +615,7 @@ impl ScriptVm<'_> {
             Some(t) => {
                 out.file = relax_api::string_to_words(t.file);
                 out.tokens = relax_api::vec_to_words(t.tokens);
-                out.closure = t.closure;
+                out.text = relax_api::string_to_words(t.text);
                 true
             }
             None => false,
@@ -979,19 +979,19 @@ impl ScriptVmBase {
 }
 
 impl ScriptVm<'_> {
-    /// The tokens of the script fn whose code holds `ip`, each with its document place
-    /// (`ScriptCode::fn_tokens_placed`). None when there is none. Not an op: the owned String
+    /// The text of the script fn whose code holds `ip`, and its tokens' document places
+    /// (`ScriptCode::fn_tokens_placed`). None when there is none. Not an op: the owned Strings
     /// and Vec come across as words (`fn_tokens_placed_raw`) and are rebuilt by whichever side
     /// compiles this fn.
     #[inline(never)]
     pub fn fn_tokens_placed(&self, ip: ScriptIp) -> Option<ScriptFnTokens> {
-        let mut raw = ScriptFnTokensRaw { file: [0; 3], tokens: [0; 3], closure: false };
+        let mut raw = ScriptFnTokensRaw { file: [0; 3], text: [0; 3], tokens: [0; 3] };
         if !self.fn_tokens_placed_raw(ip, &mut raw) { return None; }
         // SAFETY: the words came from string_to_words / vec_to_words in the op just above.
         Some(unsafe {
             ScriptFnTokens {
                 file: relax_api::string_from_words(raw.file),
-                closure: raw.closure,
+                text: relax_api::string_from_words(raw.text),
                 tokens: relax_api::vec_from_words(raw.tokens),
             }
         })

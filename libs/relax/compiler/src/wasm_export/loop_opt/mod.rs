@@ -17,7 +17,7 @@ pub(super) struct Config {
 }
 
 fn eligible(f: &Func) -> bool {
-    !f.naked && f.guard_calls.is_empty() && !f.blocks.iter().any(|b| matches!(b.term, Term::Invoke(..)))
+    !f.naked() && !f.blocks.iter().any(|b| matches!(b.term, Term::Invoke(..)))
 }
 
 fn compact(f: &mut Func) {
@@ -92,14 +92,14 @@ pub(super) fn finish(funcs: &mut BTreeMap<u32, Box<Func>>) {
 fn reg_counts(f: &Func) -> Vec<(u32, u32)> {
     let mut counts = vec![(0u32, 0u32); f.vregs.len()];
     let mut uses = Vec::new();
-    for p in &f.params { counts[p.0 as usize].0 += 1; }
+    for p in &f.params { counts[p.vreg.0 as usize].0 += 1; }
     for b in &f.blocks {
-        for i in &b.insts {
-            i.for_uses(|v| counts[v.0 as usize].1 += 1);
-            i.defs(|v| counts[v.0 as usize].0 += 1);
+        for i in b.insts {
+            i.for_uses(&f.ops, |v| counts[v.0 as usize].1 += 1);
+            i.defs(&f.ops, |v| counts[v.0 as usize].0 += 1);
         }
         uses.clear();
-        regalloc::term_uses(&b.term, &mut uses);
+        regalloc::term_uses(&f.ops, &b.term, &mut uses);
         for v in &uses { counts[v.0 as usize].1 += 1; }
     }
     counts
@@ -111,11 +111,11 @@ fn reg_counts(f: &Func) -> Vec<(u32, u32)> {
 pub(super) fn divide(options: &crate::options::Options, f: &mut Func) {
     let candidate = |i: &Inst| matches!(i,
         Inst::IBin(IOp::Div | IOp::Rem, U32, ..) | Inst::IBin(IOp::Rem, U64, ..));
-    if !f.blocks.iter().flat_map(|b| &b.insts).any(candidate) { return; }
+    if !f.blocks.iter().flat_map(|b| b.insts).any(candidate) { return; }
     let mut constants = vec![(false, None); f.vregs.len()];
-    for p in &f.params { constants[p.0 as usize].0 = true; }
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        i.defs(|v| {
+    for p in &f.params { constants[p.vreg.0 as usize].0 = true; }
+    for i in f.blocks.iter().flat_map(|b| b.insts) {
+        i.defs(&f.ops, |v| {
             let d = &mut constants[v.0 as usize];
             *d = (true, match *i {
                 Inst::Iconst(_, k) if !d.0 && k > 1 && !(k as u64).is_power_of_two() => Some(k),
@@ -125,19 +125,19 @@ pub(super) fn divide(options: &crate::options::Options, f: &mut Func) {
     }
     let mut known = None;
     for bi in 0..f.blocks.len() {
-        for j in (0..f.blocks[bi].insts.len()).rev() {
-            let i = &f.blocks[bi].insts[j];
+        for j in (0..f.blocks.insts(bi).len()).rev() {
+            let i = &f.blocks.insts(bi)[j];
             if !candidate(i) { continue; }
             let Inst::IBin(op, ty, dst, x, divisor) = *i else { unreachable!() };
             let Some(k) = constants[divisor.0 as usize].1 else { continue };
             if ty == U64 {
-                f.blocks[bi].insts[j] = Inst::IBinI(op, ty, dst, x, k);
+                f.blocks.at_mut(bi).set(j, Inst::IBinI(op, ty, dst, x, k));
                 continue;
             }
             let Ok(d) = u32::try_from(k) else { continue };
             let widths = known.get_or_insert_with(|| passes::zero_above(options, f, &vec![false; f.vregs.len()]));
             if !(1..=32).contains(&widths[x.0 as usize]) {
-                f.blocks[bi].insts[j] = Inst::IBinI(op, ty, dst, x, k);
+                f.blocks.at_mut(bi).set(j, Inst::IBinI(op, ty, dst, x, k));
                 continue;
             }
             // With P=2^(32+floor(log2 d)), one of the two reciprocal
@@ -162,10 +162,9 @@ pub(super) fn divide(options: &crate::options::Options, f: &mut Func) {
                 code.push(Inst::IBinI(IOp::Mul, U32, t, q, k));
                 code.push(Inst::IBin(IOp::Sub, U32, dst, x, t));
             }
-            let b = &mut f.blocks[bi];
-            let pos = b.pos[j];
-            b.pos.splice(j..=j, std::iter::repeat(pos).take(code.len()));
-            b.insts.splice(j..=j, code);
+            let mut b = f.blocks.at_mut(bi);
+            let pos = b.pos().at(j);
+            b.splice(j..=j, code, pos);
         }
     }
 }
@@ -187,17 +186,17 @@ pub(super) fn lower_copies(funcs: &mut BTreeMap<u32, Box<Func>>, link: &super::s
         let mut sites = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             for (p, i) in b.insts.iter().enumerate() {
-                let Inst::Call(Callee::Host(sym), args, out) = i else { continue };
+                let Some(CallRef { callee: Callee::Host(sym), args, rets: out, .. }) = f.ops.as_call(i) else { continue };
                 if !out.is_empty() || sym.off != 0 || !copies.contains(&sym.id) { continue; }
-                let &[d, s, n] = args.as_slice() else { continue };
+                let &[d, s, n] = args else { continue };
                 if d != s { sites.push((bi, p, d, s, n)); }
             }
         }
         if sites.is_empty() { return; }
         let mut sizes = vec![(false, None); f.vregs.len()];
-        for p in &f.params { sizes[p.0 as usize].0 = true; }
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            i.defs(|v| {
+        for p in &f.params { sizes[p.vreg.0 as usize].0 = true; }
+        for i in f.blocks.iter().flat_map(|b| b.insts) {
+            i.defs(&f.ops, |v| {
                 let state = &mut sizes[v.0 as usize];
                 *state = (true, match *i {
                     Inst::Iconst(_, k @ (1 | 2 | 4 | 8)) if !state.0 => Some(Length::Constant(k as u32)),
@@ -211,20 +210,13 @@ pub(super) fn lower_copies(funcs: &mut BTreeMap<u32, Box<Func>>, link: &super::s
             let Some(size) = sizes[n.0 as usize].1 else { continue };
             changed = true;
             if let Length::Constant(size) = size {
-                f.blocks[bi].insts[p] = Inst::Copy(d, s, size);
+                f.blocks.at_mut(bi).set(p, Inst::Copy(d, s, size));
                 continue;
             }
-            let b = &mut f.blocks[bi];
-            let pos = b.pos[p];
-            let tail = Block {
-                insts: b.insts.split_off(p + 1), pos: b.pos.split_off(p + 1),
-                term: std::mem::replace(&mut b.term, Term::Unreachable), term_pos: b.term_pos, count: b.count,
-            };
-            let call = b.insts.pop().unwrap();
-            b.pos.pop();
-            let join = f.blocks.len() as u32;
-            f.blocks.push(tail);
-            let block = |i, term| Block { insts: vec![i], pos: vec![pos], term, term_pos: pos, count: -1. };
+            let pos = f.blocks.pos(bi).at(p);
+            let join = f.blocks.split_block(bi, p + 1) as u32;
+            let call = f.blocks.at_mut(bi).pop().unwrap();
+            let block = |i, term| BlockBuf { insts: vec![i], pos: vec![pos], term, term_pos: pos, count: -1. };
             let mut other = join + 1;
             f.blocks.push(block(call, Term::Jump(join)));
             for bytes in [8, 4, 2, 1] {
@@ -234,11 +226,10 @@ pub(super) fn lower_copies(funcs: &mut BTreeMap<u32, Box<Func>>, link: &super::s
                 let cmp = Inst::ICmpI(Cond::Eq, false, c, n, i64::from(bytes));
                 let term = Term::Branch(c, copy, other);
                 if bytes == 1 {
-                    let b = &mut f.blocks[bi];
-                    b.insts.push(cmp);
-                    b.pos.push(pos);
+                    let mut b = f.blocks.at_mut(bi);
+                    b.push(cmp, pos);
                     b.term = term;
-                    b.term_pos = pos;
+                    b.set_term_pos(pos);
                 } else {
                     other = f.blocks.len() as u32;
                     f.blocks.push(block(cmp, term));
@@ -255,7 +246,6 @@ mod tests {
     use super::*;
 
     fn finish(f: &mut Func) {
-        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
         f.verify().unwrap();
     }
 
@@ -264,22 +254,22 @@ mod tests {
         for (same, shift, fold) in [(true, 16, true), (true, 24, false), (false, 16, false)] {
             let mut f = Func::new("bytes".into(), 0);
             let [p, x, y, lo, a, hi, word] = std::array::from_fn(|_| f.vreg(Cls::I));
-            f.params = vec![p];
-            f.rets = vec![Cls::I];
+            f.params = vec![p.into()];
+            f.set_rets([Cls::I]);
             f.block();
-            f.blocks[0].insts = vec![
+            f.blocks.at_mut(0).set_insts(vec![
                 Inst::Load(Mem::Int(4, false), x, p, 0),
                 Inst::Load(Mem::Int(4, false), y, p, 4),
                 Inst::IBinI(IOp::And, U64, lo, x, 65535),
                 Inst::IBinI(IOp::Shr, U64, a, if same { x } else { y }, shift),
                 Inst::IBinI(IOp::Shl, U64, hi, a, 16),
                 Inst::IBin(IOp::Or, U64, word, lo, hi),
-            ];
-            f.blocks[0].term = Term::Ret(vec![word]);
+            ], 0);
+            f.blocks[0].term = Term::Ret1(word);
             finish(&mut f);
             memory::fold_bytes(&mut f);
             f.verify().unwrap();
-            assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Or, ..))), !fold);
+            assert_eq!(f.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(IOp::Or, ..))), !fold);
         }
     }
 
@@ -288,32 +278,31 @@ mod tests {
         for (same, store, load) in [(true, false, false), (true, true, false), (true, false, true), (false, false, false)] {
             let mut f = Func::new("bounds".into(), 0);
             let [x, n] = std::array::from_fn(|_| f.vreg(Cls::I));
-            f.params = vec![x, n];
+            f.params = vec![x.into(), n.into()];
             for _ in 0..7 { f.block(); }
             for b in 0..3 {
                 let idx = if b == 0 { x } else { f.vreg(Cls::I) };
                 let test = f.vreg(Cls::I);
                 if b == 1 && load {
                     let value = f.vreg(Cls::I);
-                    f.blocks[b].insts.push(Inst::Load(Mem::Int(1, false), value, x, 0));
-                    f.blocks[3].insts.push(Inst::Store(Mem::Int(1, false), x, 1, value));
+                    f.blocks.at_mut(b).push(Inst::Load(Mem::Int(1, false), value, x, 0), 0);
+                    f.blocks.at_mut(3).push(Inst::Store(Mem::Int(1, false), x, 1, value), 0);
                 }
-                let code = &mut f.blocks[b].insts;
-                if b == 2 && store { code.push(Inst::Store(Mem::Int(1, false), x, 0, n)); }
-                if b != 0 { code.push(Inst::IBinI(IOp::Add, U32, idx, x, b as i64)); }
-                code.push(Inst::ICmp(Cond::Lt, false, test, idx, n));
+                let mut code = f.blocks.at_mut(b);
+                if b == 2 && store { code.push(Inst::Store(Mem::Int(1, false), x, 0, n), 0); }
+                if b != 0 { code.push(Inst::IBinI(IOp::Add, U32, idx, x, b as i64), 0); }
+                code.push(Inst::ICmp(Cond::Lt, false, test, idx, n), 0);
                 f.blocks[b].term = Term::Branch(test, b as u32 + 1, b as u32 + 4);
                 let callee = if !same && b == 2 { 2 } else { 1 };
-                f.blocks[b + 4].insts.push(Inst::Call(Callee::Fn(callee), vec![idx, n], vec![]));
+                let call = f.ops.call(Callee::Fn(callee), [idx, n], []);
+                f.blocks.at_mut(b + 4).push(call, 0);
                 f.blocks[b + 4].term = Term::Unreachable;
             }
-            f.blocks[3].term = Term::Ret(vec![]);
+            f.blocks[3].term = Term::Ret0;
             finish(&mut f);
             memory::group_bounds(&mut f);
             f.verify().unwrap();
-            let errors: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| {
-                if let Inst::Call(_, args, _) = i { Some(args.as_slice()) } else { None }
-            }).collect();
+            let errors: Vec<_> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| f.ops.as_call(i).map(|c| c.args)).collect();
             if same && !store && !load {
                 assert_eq!(errors.len(), 2);
                 assert!(errors.iter().any(|a| *a == [n, n]));
@@ -329,21 +318,21 @@ mod tests {
         for swap in [false, true] {
             let mut f = Func::new("exchange".into(), 0);
             let [x, y, z, a, b, c, d] = std::array::from_fn(|_| f.vreg(Cls::I));
-            f.params = vec![x, y, z];
+            f.set_params([x, y, z]);
             f.block();
             let dst = if swap { y } else { z };
             let word = Mem::Int(8, false);
-            f.blocks[0].insts = vec![
+            f.blocks.at_mut(0).set_insts(vec![
                 Inst::Load(word, a, x, 0), Inst::Load(word, b, x, 8),
                 Inst::Load(word, c, y, 0), Inst::Load(word, d, y, 8),
                 Inst::Store(word, x, 0, c), Inst::Store(word, x, 8, d),
                 Inst::Store(word, dst, 0, a), Inst::Store(word, dst, 8, b),
-            ];
-            f.blocks[0].term = Term::Ret(vec![]);
+            ], 0);
+            f.blocks[0].term = Term::Ret0;
             finish(&mut f);
             simd::pack_transfers(&mut f);
             f.verify().unwrap();
-            let all = || f.blocks.iter().flat_map(|b| &b.insts);
+            let all = || f.blocks.iter().flat_map(|b| b.insts);
             assert_eq!(all().filter(|i| matches!(i, Inst::VLoad(..))).count(), if swap { 2 } else { 0 });
             assert_eq!(all().filter(|i| matches!(i, Inst::Store(..))).count(), 4);
             assert_eq!(all().any(|i| matches!(i, Inst::ICmpI(Cond::Le, false, _, _, 0xffff_fff0))), swap);

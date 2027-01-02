@@ -92,7 +92,7 @@ impl PageSession {
         if let JsException::Thrown(e) = error {
             let formatted = js.with_context(Some(&mut self.host), |cx| {
                 let mark = cx.root_mark(); cx.root(e);
-                let result = if !filename.is_empty() || lineno > 0 {
+                let result = if !filename.is_empty() || lineno > 0 || self.config.worker_scope.is_some() {
                     crate::events_extra::report_exception_at(cx, e, filename, lineno, colno)
                 } else {
                     report_throw(cx, e)
@@ -108,6 +108,12 @@ impl PageSession {
         self.host.js_errors += 1;
         let message = budget_message(self.js.as_ref().unwrap(), &self.config);
         self.host.console(3, message);
+        // The engine empties its job queue as it aborts, so how many there were is not known. Once
+        // a document: a page that keeps overrunning would fill its console.
+        let overran = self.js.as_ref().unwrap().last_budget_limit() == Some(makepad_js::BudgetLimit::RunTime);
+        if overran && !std::mem::replace(&mut self.host.timers.dropped_jobs_told, true) {
+            self.host.console(2, "Promise reactions queued when the script was aborted were dropped: what awaits them never goes on".into());
+        }
     }
 
     /// A microtask checkpoint, then rejection reports, for as long as either leads to more.
@@ -164,10 +170,24 @@ impl PageSession {
                     break;
                 }
             }
-            if self.has_pending_rejections() {
+            if let Some(js) = self.js.as_mut().filter(|js| js.has_pending_rejections()) {
+                let (unhandled, handled) = js.defer_promise_rejections();
+                for (handled, list) in [(true, handled), (false, unhandled)] {
+                    for (promise, reason) in list {
+                        self.host.page.dom_tasks.push_back(crate::events_extra::DomTask::Rejection { promise, reason, handled });
+                    }
+                }
+            }
+            // A parser-inserted script and a rendering update finish their
+            // synchronous work before the next DOM manipulation task runs.
+            if !self.host.page.dom_tasks.is_empty() && !self.host.events.defer_dom_tasks
+                && self.host.frames.insertion_point_doc.is_none() && self.host.raf_running.is_empty()
+                && self.pending.is_none() {
                 if first_report.get_or_insert_with(Instant::now).elapsed() >= REPORT_SLICE { break; }
                 ran = true;
-                self.report_promise_rejections(events);
+                let doc = self.document;
+                self.run_dom_task(events);
+                if self.document != doc { return; }
             } else if !jobs { break; }
         }
         if let Some(js) = &mut self.js {
@@ -210,9 +230,11 @@ impl PageSession {
         let (ok,value) = match result {
             Ok(v) => (true,v),
             Err(e) => {
+                let told = self.host.events_out.len();
                 self.report_error(e);
-                let message = self.host.events_out.last().and_then(|e| match e {
-                    RuntimeEvent::Page(PageEvent::Console {message,..}) => Some(message.clone()), _ => None,
+                // The error itself, not a warning about what it led to.
+                let message = self.host.events_out.iter().skip(told).rev().find_map(|e| match e {
+                    RuntimeEvent::Page(PageEvent::Console {level: 3,message}) => Some(message.clone()), _ => None,
                 }).unwrap_or_else(|| "uncaught exception".into());
                 (false,message)
             }
@@ -256,6 +278,33 @@ fn checkpoint_restores_time_and_defers_rejections_after_an_abort() {
     page.microtask_checkpoint(&mut events);
     assert_eq!(page.js.as_mut().unwrap().get_global("handled"), JsValue::number(1.0));
     assert_eq!(page.host.js_errors, 1);
+}
+
+#[test]
+fn every_evaluation_that_overruns_its_time_answers_with_that() {
+    let config = crate::RuntimeConfig { script_ops_budget: 1 << 50, turn_time_budget: Some(Duration::from_millis(10)), ..Default::default() };
+    let mut page = PageSession::with_transport(makepad_web_types::Size::new(400., 300.), config, makepad_web_net::MockTransport::default());
+    for round in 0..2 {
+        let mut events = Vec::new();
+        page.eval_command(1, "while (true) {}", &mut events);
+        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::EvalResult { ok: false, value, .. })
+            if value.starts_with("Script aborted"))), "round {round}: {events:?}");
+    }
+}
+
+#[test]
+fn a_page_hears_once_that_overrunning_its_time_drops_its_jobs() {
+    let config = crate::RuntimeConfig { turn_ops_budget: 1 << 50, turn_time_budget: Some(Duration::from_millis(10)), ..Default::default() };
+    let mut page = PageSession::with_transport(makepad_web_types::Size::new(400., 300.), config, makepad_web_net::MockTransport::default());
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        page.js.as_mut().unwrap().eval_with_host("queueMicrotask(() => { while (true) {} }); queueMicrotask(() => {})", "test", &mut page.host).unwrap();
+        page.microtask_checkpoint(&mut events);
+    }
+    events.append(&mut page.host.events_out);
+    let told = |start: &str| events.iter().filter(|e| matches!(e,
+        RuntimeEvent::Page(PageEvent::Console { message, .. }) if message.starts_with(start))).count();
+    assert_eq!((told("Script aborted: execution budget exceeded (ran 0.01 s"), told("Promise reactions queued")), (2, 1));
 }
 
 #[test]

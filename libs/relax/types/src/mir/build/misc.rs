@@ -22,13 +22,13 @@ pub(in crate::mir::build) fn is_trivially_pure_clone_copy(tys: &Types, ty: TyId)
 }
 
 impl Builder<'_> {
-    pub(in crate::mir::build) fn literal_operand(&self, span: Span, const_: Const) -> Operand {
-        Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_ }))
+    pub(in crate::mir::build) fn literal_operand(&mut self, span: Span, const_: Const) -> Operand {
+        self.cfg.arena.constant(ConstOperand { span, user_ty: None, const_ })
     }
 
     /// An integer-like scalar constant (`Const::from_bits`).
     pub(in crate::mir::build) fn scalar_const(&self, bits: u128, size: u8, ty: TyId) -> Const {
-        Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), ty)
+        Const::Val(ConstValue::Scalar(Scalar::int(bits, size)), ty)
     }
 
     /// misc.rs:`push_usize`.
@@ -45,7 +45,7 @@ impl Builder<'_> {
     pub(crate) fn place_ty(&self, place: &Place) -> BuildResult<PlaceTy> {
         let tcx = self.root.cx.tcx;
         let mut ty = PlaceTy::from_ty(self.local_decls.ty(place.local));
-        for elem in self.projs.elems(place.proj) {
+        for elem in self.cfg.arena.projs.elems(place.proj) {
             ty = match ty.projection_ty(tcx, elem) {
                 Some(ty) => ty,
                 None => return Err(self.error(Span::default(), UnsupportedReason::UnresolvedFact("ill-typed place projection"))),
@@ -74,10 +74,10 @@ impl Builder<'_> {
                 // The length is a constant, but one statement keeps the array "used" for borrowck.
                 self.cfg.push_fake_read(block, source_info, FakeReadCause::ForIndex, place);
                 let const_ = Const::Ty(tcx.tys.prim(Prim::Usize), len);
-                Ok(Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_ })))
+                Ok(self.literal_operand(span, const_))
             }
             TyKind::Slice(_) => {
-                let direct = matches!(self.projs.elems(place.proj), [PlaceElem::Deref]) && is_trivially_pure_clone_copy(&tcx.tys, self.local_decls.ty(place.local));
+                let direct = matches!(self.cfg.arena.projs.elems(place.proj), [PlaceElem::Deref]) && is_trivially_pure_clone_copy(&tcx.tys, self.local_decls.ty(place.local));
                 let ptr_or_ref = if direct {
                     // directly passed to `PtrMetadata`: only for `Copy` types, `&mut [_]` must pass NLL
                     Operand::Copy(Place::local(place.local))

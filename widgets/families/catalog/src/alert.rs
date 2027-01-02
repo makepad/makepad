@@ -950,8 +950,8 @@ impl Alert {
     /// its keyframe and a lost frame can freeze a fraction, so a settled
     /// track's STATE is the truth, not the last number it wrote.
     fn settle(&mut self, cx: &Cx) {
-        if !self.animator.is_track_animating(live_id!(open))
-            && self.animator.groups.get(&live_id!(open)).is_some()
+        if !self.animator.is_track_animating(id!(open))
+            && self.animator.groups.get(&id!(open)).is_some()
         {
             self.shown = if self.animator_in_state(cx, ids!(open.on)) {
                 1.0
@@ -1086,9 +1086,9 @@ impl WidgetNode for Alert {
     /// out the button's children and hide the button itself.)
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         for (id, slot) in [
-            (live_id!(action), &self.action),
-            (live_id!(secondary), &self.secondary),
-            (live_id!(media), &self.media),
+            (id!(action), &self.action),
+            (id!(secondary), &self.secondary),
+            (id!(media), &self.media),
         ] {
             if !slot.is_empty() {
                 visit(id, slot.clone());
@@ -1332,7 +1332,7 @@ impl Widget for Alert {
             self.draw_bg.redraw(cx);
         }
         // The fold has run its course: the alert is not there any more.
-        if self.closing && !self.animator.is_track_animating(live_id!(open)) {
+        if self.closing && !self.animator.is_track_animating(id!(open)) {
             self.closing = false;
             self.visible = false;
             self.draw_bg.redraw(cx);
@@ -1560,7 +1560,7 @@ impl WidgetNode for BannerHost {
 
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if !self.banner.is_empty() {
-            visit(live_id!(banner), self.banner.clone());
+            visit(id!(banner), self.banner.clone());
         }
     }
 

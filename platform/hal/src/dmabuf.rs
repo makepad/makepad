@@ -22,7 +22,7 @@ pub trait Api {
 #[relax_api::relax_api(loader = "the loader's HAL: JIT code reaches it through the `hal_*` ops")]
 impl Hal {
     fn with_dmabuf<R>(&self, session: u32, f: impl FnOnce(&mut dyn Api, &mut Session) -> Result<R, String>) -> Result<R, String> {
-        let mut state = crate::lock(&self.state);
+        let mut state = self.state();
         let state = &mut *state;
         let session = state.world.session_mut(session).filter(|s| s.attached && !s.closing).ok_or("closed HAL session")?;
         let api = state.backend.as_mut().and_then(|(_, b)| b.dmabuf()).ok_or("renderer has no DMA-BUF interop")?;

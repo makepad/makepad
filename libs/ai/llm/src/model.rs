@@ -1,4 +1,5 @@
 mod deepseek_v41_config;
+mod gemma4_config;
 mod gguf_meta;
 mod minimax_m3_config;
 mod nemochonk_config;
@@ -10,6 +11,11 @@ use crate::TensorType;
 
 use crate::deepseek_v41::DeepSeekV41Tensors;
 use crate::error::{LlamaError, Result};
+use crate::gemma4::Gemma4Tensors;
+use crate::gemma4_runtime::{
+    gemma4_execution_plan, gemma4_execution_plan_with_tensors, gemma4_hybrid_decode_spec,
+    gemma4_hybrid_decode_spec_with_tensors,
+};
 use crate::gguf::{GgufFile, GgufTensorInfo};
 use crate::minimax_m3::MiniMaxM3Tensors;
 use crate::nemochonk::NemoChonkTensors;
@@ -42,6 +48,8 @@ use crate::weights::GgufWeightLayout;
 use std::path::Path;
 
 pub use deepseek_v41_config::{Csa2Mode, DeepSeekV41Config};
+pub use gemma4_config::{Gemma4Config, Gemma4RopeClass};
+pub(crate) use gemma4_config::{check_ranges, MAX_LAYERS, MAX_WIDTH};
 use gguf_meta::{optional_u32, optional_utf8_string, required_utf8_string};
 pub use minimax_m3_config::{
     DsparkMtpConfig, MiniMaxM3Config, MiniMaxRopeScaling, MiniMaxVisionMeta, MsaConfig,
@@ -57,6 +65,7 @@ pub enum LlamaArchitecture {
     Qwen35Moe,
     Qwen4,
     MiniMaxM3,
+    Gemma4,
     DeepSeekV41,
     NemoChonk,
     Unknown(String),
@@ -69,6 +78,7 @@ impl LlamaArchitecture {
             "qwen35moe" => Self::Qwen35Moe,
             "qwen4" | "qwen4exp" | "qwen4_moe" | "qwen4moe" => Self::Qwen4,
             "minimax-m3" | "minimax_m3" | "minimaxm3" => Self::MiniMaxM3,
+            "gemma4" => Self::Gemma4,
             "nemochonk" => Self::NemoChonk,
             arch if deepseek_v41_config::ARCH_ALIASES.contains(&arch) => Self::DeepSeekV41,
             other => Self::Unknown(other.to_owned()),
@@ -81,6 +91,7 @@ impl LlamaArchitecture {
             Self::Qwen35Moe => "qwen35moe",
             Self::Qwen4 => "qwen4",
             Self::MiniMaxM3 => "minimax-m3",
+            Self::Gemma4 => "gemma4",
             Self::DeepSeekV41 => "deepseek4",
             Self::NemoChonk => "nemochonk",
             Self::Unknown(name) => name.as_str(),
@@ -108,6 +119,7 @@ pub struct LlamaModel {
     pub minimax_m3: Option<MiniMaxM3Config>,
     pub deepseek_v41: Option<DeepSeekV41Config>,
     pub nemochonk: Option<NemoChonkConfig>,
+    pub gemma4: Option<Gemma4Config>,
     /// Mirrors llama.cpp `llama_model_params::load_mtp`: when false the
     /// trailing `blk.N.nextn.*` multi-token-prediction block is not part of
     /// the tensor inventory at all, so it costs no VRAM. Speculative decoding
@@ -123,6 +135,7 @@ pub(crate) enum ModelTensors {
     Qwen35Moe(Qwen35MoeTensors),
     Qwen4(Qwen4Tensors),
     MiniMaxM3(MiniMaxM3Tensors),
+    Gemma4(Gemma4Tensors),
 }
 
 impl LlamaModel {
@@ -164,6 +177,10 @@ impl LlamaModel {
             LlamaArchitecture::NemoChonk => Some(NemoChonkConfig::from_gguf(&gguf)?),
             _ => None,
         };
+        let gemma4 = match architecture_kind {
+            LlamaArchitecture::Gemma4 => Some(Gemma4Config::from_gguf(&gguf)?),
+            _ => None,
+        };
 
         Ok(Self {
             gguf,
@@ -175,6 +192,7 @@ impl LlamaModel {
             minimax_m3,
             deepseek_v41,
             nemochonk,
+            gemma4,
             load_mtp: false,
             ple_in_vram,
         })
@@ -315,7 +333,23 @@ impl LlamaModel {
         GgufWeightLayout::nemochonk_stage(self, 0..self.require_nemochonk()?.block_count)
     }
 
+    pub fn require_gemma4(&self) -> Result<&Gemma4Config> {
+        self.gemma4.as_ref().ok_or_else(|| {
+            LlamaError::unsupported(format!(
+                "model architecture '{}' is not gemma4",
+                self.architecture.name()
+            ))
+        })
+    }
+
+    pub fn gemma4_tensors(&self) -> Result<Gemma4Tensors> {
+        Gemma4Tensors::from_model(self)
+    }
+
     pub fn context_length(&self) -> Result<u32> {
+        if let Some(cfg) = &self.gemma4 {
+            return Ok(cfg.context_length);
+        }
         if let Some(cfg) = &self.nemochonk {
             return Ok(cfg.context_length as u32);
         }
@@ -341,6 +375,9 @@ impl LlamaModel {
     }
 
     pub fn embedding_length(&self) -> Result<u32> {
+        if let Some(cfg) = &self.gemma4 {
+            return Ok(cfg.embedding_length);
+        }
         if let Some(cfg) = &self.nemochonk {
             return Ok(cfg.embedding_length as u32);
         }
@@ -380,6 +417,7 @@ impl LlamaModel {
             LlamaArchitecture::MiniMaxM3 => Ok(ModelTensors::MiniMaxM3(
                 MiniMaxM3Tensors::from_model_with_mtp(self, load_mtp)?,
             )),
+            LlamaArchitecture::Gemma4 => Ok(ModelTensors::Gemma4(Gemma4Tensors::from_model(self)?)),
             _ => Err(LlamaError::unsupported(format!(
                 "execution plan builder is not implemented for architecture '{}'",
                 self.architecture.name()
@@ -396,6 +434,7 @@ impl LlamaModel {
             ModelTensors::Qwen35Moe(t) => qwen35moe_execution_plan_with_tensors(self, t),
             ModelTensors::Qwen4(t) => qwen4_execution_plan_with_tensors(self, t),
             ModelTensors::MiniMaxM3(t) => minimax_m3_execution_plan_with_tensors(self, t),
+            ModelTensors::Gemma4(t) => gemma4_execution_plan_with_tensors(self, t),
         }
     }
 
@@ -442,6 +481,14 @@ impl LlamaModel {
                 recurrent_s_type,
             ),
             ModelTensors::MiniMaxM3(t) => minimax_m3_hybrid_decode_spec_with_tensors(
+                self,
+                t,
+                max_context,
+                max_sequences,
+                attention_k_type,
+                attention_v_type,
+            ),
+            ModelTensors::Gemma4(t) => gemma4_hybrid_decode_spec_with_tensors(
                 self,
                 t,
                 max_context,
@@ -498,6 +545,7 @@ impl LlamaModel {
                 attention_v_type,
                 restricted_head,
             ),
+            ModelTensors::Gemma4(_) => Ok(None),
         }
     }
 
@@ -539,6 +587,13 @@ impl LlamaModel {
                 recurrent_s_type,
             ),
             LlamaArchitecture::MiniMaxM3 => minimax_m3_hybrid_decode_spec(
+                self,
+                max_context,
+                max_sequences,
+                attention_k_type,
+                attention_v_type,
+            ),
+            LlamaArchitecture::Gemma4 => gemma4_hybrid_decode_spec(
                 self,
                 max_context,
                 max_sequences,
@@ -605,6 +660,7 @@ impl LlamaModel {
             LlamaArchitecture::Qwen35Moe => qwen35moe_execution_plan(self),
             LlamaArchitecture::Qwen4 => qwen4_execution_plan(self),
             LlamaArchitecture::MiniMaxM3 => minimax_m3_execution_plan(self),
+            LlamaArchitecture::Gemma4 => gemma4_execution_plan(self),
             LlamaArchitecture::DeepSeekV41 => self.deepseek_v41_tensors()?.execution_plan(self),
             LlamaArchitecture::NemoChonk => self.nemochonk_tensors()?.execution_plan(self),
             _ => Err(LlamaError::unsupported(format!(

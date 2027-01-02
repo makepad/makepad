@@ -1,10 +1,9 @@
 // M46: an ordinary fn B that A's code inlined is edited while a frame of A is on another thread's
 // stack (parked inside A after A's first B call). A is built at O3 (RELAX_O3_CALLS=1 makes
 // it hot at once; each run sleeps so its O3 code installs before the thread parks in it), which
-// inlines B: the parked frame's next B is the old copy inside old A. Each run releases the thread
-// the previous run parked inside A, prints what that A call returned, then parks a new one.
+// inlines B. The edit rebuilds A for its next call; the parked frame ends in the code it entered.
+// Each run releases the thread the previous run parked inside A, then parks a new one.
 //   A = B(0) + B(1);  v0: B(i) = i + 10;  v1: B(i) = i + 20
-//   stacked across v0 -> v1: B(0) old (10) + B(1) new (21): 31
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -60,7 +59,9 @@ fn run() {
         while !DONE.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        println!("out stacked {}", RESULT.load(Ordering::SeqCst));
+        // the parked frame's second call: the old copy, or the new code where A had no copy
+        let r = RESULT.load(Ordering::SeqCst);
+        assert!(r == 21 || r == 31, "the parked frame returned {r}");
     }
     println!("out fresh {}", a(false));
     std::thread::sleep(std::time::Duration::from_millis(300));

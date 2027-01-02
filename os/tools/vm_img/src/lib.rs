@@ -15,7 +15,7 @@ mod fixture;
 #[cfg(test)]
 mod tests;
 
-use makepad_os_core::ota::Sha256;
+use makepad_os_core::{lz4_boot, ota::Sha256};
 use std::{fs::{self, File}, io::{self, Read, Write}, path::{Path, PathBuf}};
 
 pub const ROOT: &str = "MKPVMRT1";
@@ -76,6 +76,15 @@ fn copy(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Store a raw kernel packed, for the host to restore before it boots. A bzImage carries its own
+/// compression and stays as it is.
+fn store_kernel(source: &Path, dest: &Path, arch: Arch) -> io::Result<()> {
+    let raw = boot::restored(regular(source)?, arch)?;
+    let bzimage = arch == Arch::X86_64 && !raw.starts_with(b"\x7fELF");
+    let image = if bzimage { raw } else { lz4_boot::pack(&raw).map_err(|e| invalid(format!("pack kernel: {e:?}")))? };
+    File::create_new(dest)?.write_all(&image)
+}
+
 fn artifacts(arch: Arch, initrd: bool) -> Vec<String> {
     let mut files = vec![ROOT.to_owned(), TARGET.to_owned(), arch.kernel().to_owned()];
     if initrd { files.push(INITRD.into()); }
@@ -118,7 +127,7 @@ pub fn build(spec: &Build, out: &Path) -> io::Result<Vec<String>> {
     }
     fs::create_dir(out)?;
     let result = (|| {
-        copy(&spec.kernel, &out.join(spec.arch.kernel()))?;
+        store_kernel(&spec.kernel, &out.join(spec.arch.kernel()), spec.arch)?;
         if let Some(file) = &spec.initrd { copy(file, &out.join(INITRD))?; }
         boot::kernel(out, spec.arch)?;
         let mut init = regular(&spec.init)?;

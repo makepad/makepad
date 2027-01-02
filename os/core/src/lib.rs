@@ -47,6 +47,7 @@ pub mod font8x16;
 pub mod gpt;
 pub mod gpu_types;
 pub mod hal;
+pub mod handoff;
 pub mod hv;
 pub mod hv_decode;
 pub mod jit_hud;
@@ -70,6 +71,7 @@ pub mod mkpos_img;
 pub mod net_proto;
 pub mod nvme;
 pub mod ota;
+pub mod ota_phrase;
 #[cfg(any(test, feature = "alloc"))]
 pub mod ota_patch;
 #[cfg(any(test, feature = "alloc"))]
@@ -81,6 +83,9 @@ pub mod phys_mmio;
 pub mod policy;
 pub mod r8125;
 pub mod reclaim;
+#[cfg(any(test, feature = "alloc"))]
+pub mod resident_pal;
+pub mod rk3566_ota;
 pub mod rt;
 pub mod safe_hw;
 pub mod self_update;
@@ -99,10 +104,12 @@ pub mod sync;
 pub mod timer;
 pub mod touchpad_gesture;
 pub mod tpm2;
+pub mod uboot_env;
 pub mod uefi_map;
 pub mod usb;
 pub mod virtio;
 pub mod wall_clock;
+#[cfg(any(test, feature = "alloc"))]
 pub mod xhci;
 
 /// Allocation and initialization shared by AArch64 regular and hard-RT threads.

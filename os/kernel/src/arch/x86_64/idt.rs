@@ -21,40 +21,29 @@ use super::context::{fpu_restore, fpu_save, FpuState};
 use super::gdt::{FAULT_STACK_SIZE, KERNEL_CS, IRQ_STACK_SIZE};
 use super::percpu::{self, cpu_local};
 use super::uaccess::{self, VA_LOW_END};
+use super::interrupt_policy::{DeviceFence, Vectors};
 use super::{apic, cli, cpuid, read_cr2, read_cr3, sti, RacyCell, X64};
 use core::arch::{asm, naked_asm};
 use core::fmt::Write;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{FaultContext, PalFaultAction, PalFaultHandler, FAULT_VEC_KICK, JIT_FAULT_STACK, JIT_TCB_STACK_HI, JIT_TCB_STACK_LO};
 use makepad_os_core::hal::RtFaultReason;
 use makepad_os_core::lockdep::IrqDepthGuard;
 use makepad_os_core::drv::irq::RouteId;
+use makepad_os_core::rt::CpuRuntimeState;
+use makepad_os_core::safe_hw::poll_bounded;
+use makepad_os_core::slab::MAX_CPUS;
 
 pub const VEC_BREAKPOINT: u64 = 0x03;
 pub const VEC_NMI: u64 = 0x02;
 pub const VEC_DOUBLE_FAULT: u64 = 0x08;
 pub const VEC_GENERAL_PROTECTION: u64 = 0x0D;
 pub const VEC_PAGE_FAULT: u64 = 0x0E;
-pub const VEC_TIMER: u8 = 0x30;
-/// IOAPIC pin `gsi` arrives on vector `VEC_IRQ_BASE + gsi` (see `PlatformIrqController::enable`).
-pub const VEC_IRQ_BASE: u8 = 0x40;
-/// Message-signalled interrupts (PCIe MSI-X / MSI) arrive on `VEC_MSIX_BASE..+MSIX_VECTORS`,
-/// always at the boot core (an OsJit core): no device interrupt ever reaches a Hard-RT core.
-pub const VEC_MSIX_BASE: u8 = 0x60;
-/// Lower priority than the device vectors, above the last IOAPIC line.
-pub const VEC_PCI_DRAIN: u8 = 0x5F;
-const _: () = assert!(VEC_IRQ_BASE as usize + IRQ_LINES <= VEC_PCI_DRAIN as usize
-    && VEC_PCI_DRAIN >> 4 < VEC_MSIX_BASE >> 4);
-pub const MSIX_VECTORS: usize = 32;
-pub const IRQ_LINES: usize = 24;
-pub const VEC_TLB_SHOOTDOWN: u8 = 0xF0;
-pub const VEC_WATCHDOG: u8 = 0xF1;
-pub const VEC_RESCHEDULE: u8 = 0xF2;
-pub const VEC_ICACHE_SYNC: u8 = 0xF3;
-pub const VEC_HV_SYNC: u8 = 0xF4;
-pub const VEC_HALT: u8 = 0xFE;
-pub const VEC_SPURIOUS: u8 = 0xFF;
+pub use super::interrupt_policy::{
+    msix_slot, Affinity, IRQ_LINES, MSIX_VECTORS, VEC_DEVICE_FENCE, VEC_HALT, VEC_HV_SYNC, VEC_ICACHE_SYNC, VEC_IRQ_BASE, VEC_MSIX_BASE, VEC_RESCHEDULE, VEC_SPURIOUS,
+    VEC_TIMER, VEC_TLB_SHOOTDOWN, VEC_WATCHDOG,
+};
 
 /// Number of `int3` traps taken (the trap machinery's own liveness check).
 pub static BP_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -71,61 +60,66 @@ pub fn register_irq(gsi: u32, handler: fn()) -> bool {
     (gsi as usize) < IRQ_LINES && IRQ_HANDLERS[gsi as usize].compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
-/// The state of each message-signalled vector: `MSIX_STATE_FREE`, `MSIX_STATE_BUSY` (being
-/// claimed or released: its context is changing), or the address of its handler (a kernel
-/// `fn(u32)`, always `>= 2`). The context each handler is called with sits beside it.
-static MSIX_HANDLERS: [AtomicUsize; MSIX_VECTORS] = [const { AtomicUsize::new(MSIX_STATE_FREE) }; MSIX_VECTORS];
-static MSIX_CTX: [AtomicU32; MSIX_VECTORS] = [const { AtomicU32::new(0) }; MSIX_VECTORS];
-const MSIX_STATE_FREE: usize = 0;
-const MSIX_STATE_BUSY: usize = 1;
+static MSIX: Vectors<MSIX_VECTORS> = Vectors::new();
 
 /// Claims a free message-signalled vector for `handler`, which runs like a `register_irq`
-/// handler (interrupts off, before the EOI) and is given `ctx`. The vector, or `None` when all
-/// are taken.
-///
-/// The slot goes FREE -> BUSY, then the context is stored, then the handler is published: an
-/// interrupt that arrives meanwhile (a spurious one: no device is programmed with the vector
-/// yet) sees FREE or BUSY and is counted as unclaimed, never a handler with a stale context.
+/// handler (interrupts off, before the EOI), on whichever core the vector is sent to, and is
+/// given `ctx`. The vector, or `None` when all are taken.
 pub fn register_msix(handler: fn(u32), ctx: u32) -> Option<u8> {
-    debug_assert!((handler as usize) > MSIX_STATE_BUSY);
-    for (i, slot) in MSIX_HANDLERS.iter().enumerate() {
-        if slot.compare_exchange(MSIX_STATE_FREE, MSIX_STATE_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            MSIX_CTX[i].store(ctx, Ordering::Release);
-            slot.store(handler as usize, Ordering::Release);
-            return Some(VEC_MSIX_BASE + i as u8);
-        }
-    }
-    None
+    MSIX.claim(handler as usize, ctx).map(|slot| VEC_MSIX_BASE + slot as u8)
 }
 
 /// Gives back a vector `register_msix` handed out. Returns whether the vector was held. The
-/// caller made sure no device is programmed with it any more, so no interrupt arrives on it.
+/// caller has masked it at its device and detached it from `apic::STEERING`.
 ///
-/// The slot goes handler -> BUSY (one caller wins a race to release it; a second release
-/// returns `false`), the context is cleared, and only then is it FREE: a `register_msix` can
-/// never claim it before its context is cleared, and an interrupt during the release never
-/// calls a handler (with context 0 or otherwise).
+/// Its handler is not called from here on, and the vector is free for another device only once
+/// every core it was sent to has been drained; until then this waits, so the caller may sleep.
+/// A core that does not drain in 2 s keeps the vector out of use for good.
 pub fn unregister_msix(vector: u8) -> bool {
-    let Some(i) = vector.checked_sub(VEC_MSIX_BASE).map(usize::from).filter(|&i| i < MSIX_VECTORS) else {
-        return false;
-    };
-    let cur = MSIX_HANDLERS[i].load(Ordering::Acquire);
-    if cur <= MSIX_STATE_BUSY {
-        return false;
+    let Some(slot) = msix_slot(vector).filter(|&slot| MSIX.retire(slot)) else { return false };
+    let visited = apic::STEERING.lock().take_visited(slot);
+    if (0..u64::BITS).filter(|core| visited >> core & 1 != 0).all(drain_core) {
+        MSIX.free(slot);
+    } else {
+        kprintln!("[irq] vector {:#x} did not drain and stays out of use", vector);
     }
-    if MSIX_HANDLERS[i].compare_exchange(cur, MSIX_STATE_BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    MSIX_CTX[i].store(0, Ordering::Release);
-    MSIX_HANDLERS[i].store(MSIX_STATE_FREE, Ordering::Release);
     true
 }
 
 /// MSI-X vectors handed out and not given back.
 #[cfg(feature = "selftest")]
 pub fn msix_vectors_in_use() -> usize {
-    // A BUSY slot is held too (mid-claim or mid-release): a leak check counts it.
-    MSIX_HANDLERS.iter().filter(|h| h.load(Ordering::Acquire) != MSIX_STATE_FREE).count()
+    MSIX.in_use()
+}
+
+static FENCES: [DeviceFence; MAX_CPUS] = [const { DeviceFence::new() }; MAX_CPUS];
+
+/// Waits until `core` has handled every device interrupt that was pending there when this was
+/// called. The caller masked the source and read back from the device first, so that its last
+/// message has reached the core. `false` after 2 s.
+pub fn drain_core(core: u32) -> bool {
+    let fence = &FENCES[core as usize];
+    let mut request = None;
+    poll_bounded(super::time::monotonic_ns, 2_000_000_000, 10_000_000, || {
+        if let Some(request) = request {
+            // A core that turns Hard-RT meanwhile takes what is pending first, but may close
+            // its interrupts before the second fence that answers the request.
+            let drained = fence.has_passed(request) || percpu::cpu(core).runtime_state() == CpuRuntimeState::HardRt;
+            return Ok(drained.then_some(()));
+        }
+        // A claimed core gives its vectors away under this lock, and takes what is pending
+        // after that. So a fence sent under it arrives before the core turns Hard-RT.
+        let _steering = apic::STEERING.lock();
+        match percpu::cpu(core).runtime_state() {
+            CpuRuntimeState::HardRt => return Ok(Some(())), // drained on its way there
+            CpuRuntimeState::Draining => {}
+            _ => {
+                request = Some(fence.request());
+                apic::send_ipi(core, VEC_DEVICE_FENCE);
+            }
+        }
+        Ok(None)
+    }, crate::sched::yield_now).is_ok()
 }
 
 /// What the entry stubs leave on the stack, lowest address first.
@@ -470,6 +464,7 @@ fn exception(frame: &mut TrapFrame) -> Exception {
     let _irq = IrqDepthGuard::<X64>::enter();
     match frame.vector {
         VEC_PAGE_FAULT => page_fault(frame),
+        VEC_NMI if crate::mm::vmm::note_laggard(frame.rip) => Exception::Done,
         VEC_NMI | VEC_DOUBLE_FAULT | 18 => fatal_exception(frame),
         _ if image_takes(frame) => Exception::ToImage,
         VEC_GENERAL_PROTECTION if percpu::ready_here() && !cpu_local().in_rt_mode.load(Ordering::Acquire) => {
@@ -503,7 +498,7 @@ fn image_fault_frame(frame: &TrapFrame) -> u64 {
 /// call (the handler is ordinary SSE code) and its integer registers are in the frame.
 fn deliver_to_image(frame: &mut TrapFrame, vector: u64, error_code: u64, cr2: u64) {
     let Some(hook) = image_fault_hook() else { fatal_exception(frame) };
-    let mut ctx = FaultContext { vector, error_code, cr2, rip: frame.rip, rsp: frame.rsp, rbp: frame.rbp, rdi: frame.rdi, rsi: frame.rsi };
+    let mut ctx = FaultContext { vector, error_code, cr2, rip: frame.rip, rsp: frame.rsp, rbp: frame.rbp, rdi: frame.rdi, rsi: frame.rsi, lr: 0 };
     let mut fpu = MaybeUninit::<FpuState>::uninit();
     unsafe { fpu_save(fpu.as_mut_ptr()) };
     sti();
@@ -570,9 +565,10 @@ fn interrupt(frame: &mut TrapFrame) {
             cpuid(0, 0); // serialising: nothing decoded before the patch survives
             apic::eoi();
         }
-        v if v == VEC_PCI_DRAIN as u64 => {
+        v if v == VEC_DEVICE_FENCE as u64 => {
             let _irq = IrqDepthGuard::<X64>::enter();
-            crate::dev::pci::passthrough::on_drain();
+            let core = cpu_local().id();
+            if FENCES[core as usize].take() { apic::send_ipi(core, VEC_DEVICE_FENCE); }
             apic::eoi();
         }
         v if v == VEC_HV_SYNC as u64 => {
@@ -616,15 +612,15 @@ fn interrupt(frame: &mut TrapFrame) {
         v if (VEC_MSIX_BASE as u64..VEC_MSIX_BASE as u64 + MSIX_VECTORS as u64).contains(&v) => {
             {
                 let _irq = IrqDepthGuard::<X64>::enter();
-                let i = (v - VEC_MSIX_BASE as u64) as usize;
-                match MSIX_HANDLERS[i].load(Ordering::Acquire) {
+                match MSIX.handler((v - VEC_MSIX_BASE as u64) as usize) {
                     // Free, or claimed/released right now: nobody to call yet (or any more).
-                    MSIX_STATE_FREE | MSIX_STATE_BUSY => {
+                    None => {
                         UNCLAIMED_IRQS.fetch_add(1, Ordering::Relaxed);
                     }
-                    handler => {
+                    Some((handler, ctx)) => {
+                        // SAFETY: only `register_msix` claims a slot, with a `fn(u32)`.
                         let handler: fn(u32) = unsafe { core::mem::transmute(handler) };
-                        handler(MSIX_CTX[i].load(Ordering::Acquire));
+                        handler(ctx);
                     }
                 }
             }
@@ -642,6 +638,22 @@ fn interrupt(frame: &mut TrapFrame) {
 }
 
 const PF_PRESENT: u64 = 1 << 0;
+
+/// On whose behalf the page of this fault is brought in. The kernel's own touches cannot fail
+/// gracefully (a probe of the image's stack on the way into the PAL, its heap), save for a
+/// guarded copy, which can; nor can those of the image's fault handler, which is what deals
+/// with a refusal and so must not meet one.
+fn fault_class(frame: &TrapFrame) -> crate::mm::FrameClass {
+    use crate::mm::FrameClass;
+    if frame.rip >= VA_LOW_END {
+        let guarded = uaccess::lookup_fixup_demand(frame.rip, frame.error_code).is_some();
+        return if guarded { FrameClass::Image } else { FrameClass::Kernel };
+    }
+    let thread = crate::sched::current_ptr();
+    // SAFETY: the running thread, which cannot end while this handles its fault.
+    let jit = if thread.is_null() { None } else { unsafe { (*thread).jit.as_ref() } };
+    if jit.is_some_and(|jit| on_stack(frame.rsp, jit.fault_stack_top, JIT_FAULT_STACK)) { FrameClass::Kernel } else { FrameClass::Image }
+}
 
 fn page_fault(frame: &mut TrapFrame) -> Exception {
     use crate::mm::vmm::{self, DemandFault};
@@ -665,20 +677,13 @@ fn page_fault(frame: &mut TrapFrame) -> Exception {
     // to the faulting instruction. One table walk and one frame; no I/O, no sleeping.
     let mut why = "";
     if frame.error_code & PF_PRESENT == 0 {
-        match vmm::demand_fault(cr2, frame.error_code) {
+        match vmm::demand_fault(cr2, frame.error_code, fault_class(frame)) {
             DemandFault::Mapped => return Exception::Done,
             DemandFault::NotDemand => {}
             DemandFault::Guard => why = "guard page hit: ",
-            // No frame for a page that should be there: nothing the image's handler could do.
-            DemandFault::OutOfMemory => {
-                if cr2 < VA_LOW_END {
-                    if let Some(fixup) = uaccess::lookup_fixup_demand(frame.rip, frame.error_code) {
-                        frame.rip = fixup;
-                        return Exception::Done;
-                    }
-                }
-                fatal_exception_why(frame, "out of memory while paging in: ");
-            }
+            // No frame for a page that should be there. The image's handler gets it like any
+            // other fault of its code, and ends the domain that touched the page.
+            DemandFault::OutOfMemory => why = "out of memory while paging in: ",
         }
     }
     if cr2 < VA_LOW_END {

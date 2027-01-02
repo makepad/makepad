@@ -260,22 +260,24 @@ mod canvas_residency_tests {
     #[test]
     fn canvas2d_context_loss_fires_lost_then_restored_unless_canceled() {
         let (mut page, _) = page("<canvas id=c width=8 height=8></canvas><canvas id=d width=8 height=8></canvas><script>
-            const out = {c: [], d: []}, c = document.getElementById('c'), d = document.getElementById('d');
+            const out = {c: [], d: []}, c = document.getElementById('c'), d = document.getElementById('d'), states = [];
             for (const k of ['contextlost', 'contextrestored']) {
                 c.addEventListener(k, e => out.c.push(e.type));
+                c.addEventListener(k, () => states.push(c.getContext('2d').isContextLost()));
                 d.addEventListener(k, e => { out.d.push(e.type); e.preventDefault(); });
             }
             c.getContext('2d').fillRect(0, 0, 1, 1); d.getContext('2d').fillRect(0, 0, 1, 1);
             </script>");
         for id in ["c", "d"] {
             let s = page.host.canvases.get_mut(&node(&page, id)).unwrap();
-            (s.context_lost, s.origin_clean) = (true, id == "d");
+            (s.context_loss, s.origin_clean) = (crate::canvas2d::ContextLoss::Pending, id == "d");
         }
         // The commit that finds the loss queues the events; the next turn delivers them.
         js(&mut page, "0");
         js(&mut page, "0");
         // Each canvas hears its own events in order; canvases go in no particular order.
         assert_eq!(js(&mut page, "out.c.join() + '|' + out.d.join()"), "contextlost,contextrestored|contextlost");
+        assert_eq!(js(&mut page, "states.concat(d.getContext('2d').isContextLost()).join()"), "true,false,true");
         assert!(page.host.gpu3d.bitmaps.lost.is_empty());
         let clean = |id| page.host.canvases[&node(&page, id)].origin_clean;
         assert_eq!((clean("c"), clean("d")), (false, true), "a lost bitmap keeps the canvas's taint");
@@ -505,15 +507,13 @@ pub(crate) fn prepare_gpu_image(h: &mut WebHost, into: NodeId, pixels: f32) {
     if h.canvases.get(&into).is_some_and(|d| d.gpu.is_none() && d.wants_gpu_image(pixels)) { attach_canvas_gpu(h, into); }
 }
 
-/// A device lost the GPU bitmap of canvas `n`: `contextlost` is due at it on the next turn.
-pub(crate) fn canvas_lost(h: &mut WebHost, n: NodeId) {
-    if !h.gpu3d.bitmaps.lost.contains(&n) { h.gpu3d.bitmaps.lost.push(n); }
-}
-
 /// Returns `None` on backpressure. In that case the caller retains all writes.
 pub(crate) fn canvas_commit(h: &mut WebHost, node: NodeId) -> Option<ResourceOp> {
     let op = commit_bitmap(h, node);
-    if h.canvases.get_mut(&node).is_some_and(|s| std::mem::take(&mut s.context_lost)) { canvas_lost(h, node); }
+    if let Some(s) = h.canvases.get_mut(&node).filter(|s| s.context_loss == crate::canvas2d::ContextLoss::Pending) {
+        s.context_loss = crate::canvas2d::ContextLoss::Reported;
+        if !h.gpu3d.bitmaps.lost.contains(&node) { h.gpu3d.bitmaps.lost.push(node); }
+    }
     op
 }
 
@@ -1309,9 +1309,11 @@ impl PageSession {
         // page cancels it, the bitmap is back, cleared, and `contextrestored` follows.
         for n in std::mem::take(&mut self.host.gpu3d.bitmaps.lost) {
             if !self.host.canvases.contains_key(&n) { continue; }
-            let target = crate::events_extra::FireTarget::Node(n);
+            let target = crate::events_extra::FireTarget::Canvas(n);
             if self.fire_at(target, "contextlost", "Event", false, true, Default::default(), events) {
-                self.fire_at(crate::events_extra::FireTarget::Node(n), "contextrestored", "Event", false, false, Default::default(), events);
+                let Some(surface) = self.host.canvases.get_mut(&n) else { continue };
+                surface.context_loss = crate::canvas2d::ContextLoss::None;
+                self.fire_at(target, "contextrestored", "Event", false, false, Default::default(), events);
             }
         }
         if !self.host.gpu3d.in_use() { return; }

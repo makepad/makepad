@@ -1,8 +1,8 @@
 //! The iwlwifi PCIe transport: TX queues of TFH transfer descriptors (TFDs), the RX queue of
 //! receive buffers, and the context-info blocks the firmware boots from.
 //!
-//! Layouts follow Linux `iwlwifi` (`iwl-fh.h`, `iwl-context-info.h`,
-//! `iwl-context-info-gen3.h`) for the families of [`IwlFamily`]:
+//! The layouts are Intel's, used under the BSD-3-Clause option of its driver
+//! (`THIRD_PARTY_NOTICES.md` at the repo root), for the families of [`IwlFamily`]:
 //!
 //! - A TFD is 256 bytes: `num_tbs: u16`, then 25 packed transfer buffers of `len: u16,
 //!   addr: u64`. Each queue is a ring of TFDs plus a byte-count table the scheduler reads.

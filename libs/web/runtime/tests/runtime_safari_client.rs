@@ -25,7 +25,7 @@ const PNG: &[u8] = &[
 
 fn route(mock: &mut MockTransport, method: &str, url: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
     let mut response = RawHttpResponse::new(status, body);
-    response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
     mock.insert(method, &Url::parse(url).unwrap(), response);
 }
 

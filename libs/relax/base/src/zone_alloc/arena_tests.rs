@@ -181,11 +181,12 @@ mod tests {
         if size <= SMALL_MAX {
             let h = DEFAULT.sub_hdr(off >> SUB_SHIFT);
             let s = lock(&h.shared.state);
-            (s.generation, s.committed as usize, h.shared.live.load(Ordering::Relaxed) as usize)
+            (s.generation, s.committed as usize, Arena::sub_carved_live(h, &s).1)
         } else {
             let h = &DEFAULT.headers[off / CHUNK];
             let s = lock(&h.shared.state);
-            (s.generation, s.committed, h.shared.live.load(Ordering::Relaxed))
+            let live = if s.attached { h.owner.live.load(Ordering::Relaxed) } else { h.shared.live.load(Ordering::Relaxed) };
+            (s.generation, s.committed, live)
         }
     }
 
@@ -196,14 +197,18 @@ mod tests {
     unsafe fn alloc_48() -> *mut u8 {
         assert!(init());
         let l = Layout::from_size_align(48, 16).unwrap();
-        let p = DEFAULT.from_current(CLASS_48, 48, 48);
+        let p = DEFAULT.from_current(CLASS_48, 48);
         let p = if p.is_null() { DEFAULT.alloc_slow(l, true, CLASS_48, 48, false) } else { p };
         assert!(!p.is_null() && owns(p) && p as usize % 16 == 0);
         p
     }
     unsafe fn free_48(p: *mut u8) {
         let idx = (p as usize - DEFAULT.base.load(Ordering::Relaxed)) >> SUB_SHIFT;
-        DEFAULT.dealloc_sub_slow(p, Layout::from_size_align(48, 16).unwrap(), 48, idx);
+        if DEFAULT.current_of(CLASS_48).index == idx {
+            DEFAULT.push_sub_owned(idx, CLASS_48, p, 48);
+        } else {
+            DEFAULT.dealloc_sub_slow(p, 48, idx);
+        }
     }
 
     #[test]
@@ -215,6 +220,7 @@ mod tests {
             let c = class_for(need);
             assert_eq!(c, class_calc(need), "{need}");
             assert!(class_size(c) >= need && (c == 0 || class_size(c - 1) < need), "{need}");
+            assert_eq!(DEFAULT.class_idx(need, 16), class_calc(need.next_power_of_two()), "{need}");
         }
     }
 
@@ -483,12 +489,12 @@ mod tests {
             let bytes = if size == SMALL_MAX { SUB_CHUNK } else { CHUNK };
             let warm = burst_warm_limit() >= bytes;
             let unit = std::thread::spawn(move || {
-                let _scope = test_scope();
                 let mut blocks = Vec::with_capacity(bytes / size);
                 let mut unit = None;
                 let decommits = events()[E_DECOMMIT];
                 unsafe {
                     for round in 0..3 {
+                        let scope = test_scope();
                         let commits = events()[E_COMMIT];
                         for _ in 0..bytes / size {
                             blocks.push(checked(size, 16));
@@ -501,6 +507,8 @@ mod tests {
                         }
                         unit = Some(addr);
                         for (p, l) in blocks.drain(..) { RelaxAlloc.dealloc(p, l); }
+                        assert_eq!(unit_state(addr as *mut u8, size).1, bytes, "the open scope keeps its unit");
+                        drop(scope);
                         assert_eq!(unit_state(addr as *mut u8, size).1, if warm { bytes } else { 0 });
                     }
                 }
@@ -513,6 +521,241 @@ mod tests {
             assert_eq!(unit_state(unit as *mut u8, size).1, 0, "trim drained the departed worker");
             assert_eq!(stats(), before);
         }
+    }
+
+    /// A block another thread frees while the job runs is the owner's next slot; the job's end hands
+    /// the owner's units back, and one with a survivor goes when the survivor does.
+    #[test]
+    fn a_job_reuses_remote_frees_and_hands_its_units_back() {
+        let _serial = crate::zone_alloc::test_serial();
+        for size in [SMALL_MAX, 8192] {
+            trim();
+            let before = stats();
+            let (p, l) = {
+                let _phase = crate::zone_alloc::compiler();
+                let _job = crate::zone_alloc::job("test", true);
+                unsafe {
+                    let unit = if size == SMALL_MAX { SUB_CHUNK } else { CHUNK };
+                    let mut blocks: Vec<_> = (0..unit / size).map(|_| checked(size, 16)).collect();
+                    let (gone, layout) = (blocks[3].0 as usize, blocks[3].1);
+                    std::thread::scope(|s| { s.spawn(|| RelaxAlloc.dealloc(gone as *mut u8, layout)); });
+                    blocks[3] = checked(size, 16);
+                    assert_eq!(blocks[3].0 as usize, gone, "size {size}: the full unit had a freed slot");
+                    for &(p, l) in &blocks[1..] { RelaxAlloc.dealloc(p, l); }
+                    assert_eq!(unit_state(blocks[0].0, size).2, 1);
+                    blocks[0]
+                }
+            };
+            assert!(CURRENT.with(|c| c.get()).iter().all(|c| c.index == NONE), "a thread between jobs holds a unit");
+            unsafe { RelaxAlloc.dealloc(p, l) };
+            trim();
+            assert_eq!(stats(), before, "size {size}");
+        }
+    }
+
+    /// A job's block grows and shrinks where it is within its slot or its run, and the bytes a
+    /// job's budget counts follow it.
+    #[test]
+    fn burst_blocks_resize_in_place() {
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        {
+            let _scope = test_scope();
+            let _watch = crate::zone_alloc::watch_passes(CHUNK, || {});
+            let used = || crate::zone_alloc::burst_usage();
+            unsafe {
+                for (size, sizes) in [(33, [64, 40]), (5000, [8192, 4097]), ((256 << 10) + 1, [CHUNK, 300 << 10])] {
+                    let (mut p, mut l) = checked(size, 16);
+                    for n in sizes {
+                        let at = p as usize;
+                        p = RelaxAlloc.realloc(p, l, n);
+                        assert_eq!(p as usize, at, "{size} -> {n}");
+                        l = Layout::from_size_align(n, 16).unwrap();
+                        assert_eq!((used(), stats().1), ((n, false), before.1 + n));
+                        assert!(std::slice::from_raw_parts(p, size.min(n)).iter().all(|&b| b == 0x5a));
+                        std::ptr::write_bytes(p, 0x5a, n);
+                    }
+                    RelaxAlloc.dealloc(p, l);
+                }
+                let (p, l) = checked(CHUNK + 1, 16);
+                RelaxAlloc.dealloc(p, l);
+                assert_eq!(used(), (CHUNK + 1, true));
+            }
+        }
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    /// A large block shrunk to a fraction of its run gives the rest back at once, so one that
+    /// outlives its job holds what it uses.
+    #[test]
+    fn a_shrunk_large_burst_block_gives_its_tail_back() {
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let (p, l) = {
+            let _scope = test_scope();
+            unsafe {
+                let (p, l) = checked(16 * CHUNK, 16);
+                let q = RelaxAlloc.realloc(p, l, 300 << 10);
+                (q, Layout::from_size_align(300 << 10, 16).unwrap())
+            }
+        };
+        let held = (300usize << 10).next_multiple_of(PAGE);
+        assert_eq!(stats(), (before.0 + held, before.1 + l.size(), before.2 + 1));
+        unsafe {
+            assert!(std::slice::from_raw_parts(p, l.size()).iter().all(|&b| b == 0x5a));
+            RelaxAlloc.dealloc(p, l);
+        }
+        // its 16 chunks of address space do not wait on the warm list for the 300 KB
+        assert_eq!(stats(), before);
+        // a block that uses its whole run does wait there
+        let (p, l) = {
+            let _scope = test_scope();
+            unsafe { checked(300 << 10, 16) }
+        };
+        unsafe { RelaxAlloc.dealloc(p, l) };
+        assert_eq!(stats(), (before.0 + held, before.1, before.2 + 1));
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    /// A scope that ends inside a `copy_out` of itself is not counted again when that returns, and
+    /// one opened there goes on routing after it.
+    #[test]
+    fn scopes_may_end_and_begin_inside_copy_out() {
+        let _serial = crate::zone_alloc::test_serial();
+        let _phase = crate::zone_alloc::compiler();
+        let count = || (DEPTH.with(Cell::get), SUSPENDED.with(Cell::get));
+        let job = crate::zone_alloc::job("test", true);
+        assert!(active());
+        copy_out(|| drop(job));
+        assert_eq!(count(), (0, 0));
+        assert!(CURRENT.with(|c| c.get()).iter().all(|c| c.index == NONE));
+        let outer = enter_scratch();
+        let inner = copy_out(|| {
+            assert!(!active());
+            let inner = enter_scratch();
+            assert!(active());
+            copy_out(|| assert_eq!(count(), (0, 2)));
+            assert_eq!(count(), (1, 1));
+            inner
+        });
+        assert_eq!(count(), (2, 0));
+        drop(outer);
+        assert!(active());
+        let _ = std::panic::catch_unwind(|| copy_out(|| std::panic::resume_unwind(Box::new(()))));
+        assert_eq!(count(), (1, 0));
+        drop(inner);
+        assert_eq!(count(), (0, 0));
+    }
+
+    /// A trim inside a scope takes the thread's units back only in the use it had them in.
+    #[test]
+    fn a_trim_reattaches_only_the_same_use_of_a_unit() {
+        let _serial = crate::zone_alloc::test_serial();
+        for size in [64usize, 8192] {
+            trim();
+            let before = stats();
+            let _scope = test_scope();
+            unsafe {
+                let (p, l) = checked(size, 16);
+                let class = DEFAULT.class_idx(size, 16);
+                let index = DEFAULT.current_of(class).index;
+                let generation = unit_state(p, size).0;
+                trim();
+                assert_eq!(DEFAULT.current_of(class).index, index, "size {size}: the unit in use left its thread");
+                DEFAULT.detach_thread();
+                DEFAULT.attach_again(class, index, generation.wrapping_sub(1));
+                assert_eq!(DEFAULT.current_of(class).index, NONE, "size {size}: another use of the unit was taken");
+                DEFAULT.attach_again(class, index, generation);
+                assert_eq!(DEFAULT.current_of(class).index, index);
+                RelaxAlloc.dealloc(p, l);
+            }
+            trim();
+            assert_eq!(stats(), before);
+        }
+    }
+
+    /// A trim while jobs run leaves them their warm units and returns the rest; the last job to end
+    /// returns all of them, so an idle process holds none.
+    #[test]
+    fn a_trim_beside_running_jobs_waits_for_the_last_to_end() {
+        let _serial = crate::zone_alloc::test_serial();
+        // Prime the calling thread's burst slot before trimming so a subsequent worker cannot
+        // collide on slot 0 and have its warm chunks evicted by the caller's `burst_trim()`.
+        {
+            let _scope = test_scope();
+            unsafe { let (p, l) = checked(8192, 16); RelaxAlloc.dealloc(p, l); }
+        }
+        trim();
+        let before = stats();
+        let (parked, go) = (Barrier::new(3), Barrier::new(3));
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let _phase = crate::zone_alloc::compiler();
+                    let _job = crate::zone_alloc::job("test", true);
+                    let fill = || unsafe {
+                        let blocks: Vec<_> = [64, 8192, 3 << 20].map(|size| checked(size, 16)).into();
+                        for (p, l) in blocks { RelaxAlloc.dealloc(p, l); }
+                    };
+                    fill();
+                    parked.wait();
+                    go.wait();
+                    fill();
+                });
+            }
+            parked.wait();
+            let warm = stats();
+            assert!(warm.0 >= before.0 + (3 << 20) && warm.1 == before.1, "{warm:?}");
+            let decommits = events()[E_DECOMMIT];
+            crate::zone_alloc::burst_trim();
+            assert_eq!((stats(), events()[E_DECOMMIT]), (warm, decommits), "the trim took a running job's units");
+            go.wait();
+        });
+        assert_eq!(stats(), before, "the last job left warm units behind");
+        // with no job open a trim returns everything itself
+        {
+            let _scope = test_scope();
+            unsafe { let (p, l) = checked(8192, 16); RelaxAlloc.dealloc(p, l); }
+        }
+        assert!(stats().0 > before.0);
+        crate::zone_alloc::burst_trim();
+        assert_eq!(stats(), before);
+    }
+
+    /// A freed large block's run serves the next one of as many chunks without a commit, and a
+    /// zeroed block from it reads as zeros.
+    #[test]
+    fn large_burst_blocks_reuse_a_warm_run_and_zero_it() {
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let _scope = test_scope();
+        unsafe {
+            let (p, l) = checked(3 << 20, 16);
+            std::ptr::write_bytes(p, 0xee, l.size());
+            RelaxAlloc.dealloc(p, l);
+            let commits = events()[E_COMMIT];
+            for size in [(2 << 20) + 1, 3 << 20, 4 << 20] {
+                let l = Layout::from_size_align(size, 16).unwrap();
+                let q = RelaxAlloc.alloc_zeroed(l);
+                assert_eq!(q, p, "size {size}: the warm run was not reused");
+                assert!(std::slice::from_raw_parts(q, size).iter().all(|&b| b == 0), "size {size}: old bytes");
+                std::ptr::write_bytes(q, 0xee, size);
+                RelaxAlloc.dealloc(q, l);
+            }
+            assert_eq!(events()[E_COMMIT], commits);
+            // past the bound for one run it goes back at once
+            let warm = stats();
+            let (p, l) = checked(WARM_LARGE_ONE_MAX + 1, 16);
+            RelaxAlloc.dealloc(p, l);
+            assert_eq!(stats(), warm);
+        }
+        trim();
+        assert_eq!(stats(), before);
     }
 
     #[test]
@@ -614,8 +857,8 @@ mod tests {
             ("trim_epoch", offset_of!(Arena, trim_epoch)), ("next", offset_of!(Arena, next)),
             ("growing", offset_of!(Arena, growing)), ("inside", offset_of!(Arena, inside)), ("warm", offset_of!(ArenaTables, warm)),
             ("warm_large", offset_of!(ArenaTables, warm_large)), ("warm_sub", offset_of!(ArenaTables, warm_sub)),
-            ("pool", offset_of!(ArenaTables, pool)), ("partial", offset_of!(ArenaTables, partial)),
-            ("sub_pool", offset_of!(ArenaTables, sub_pool)), ("headers", offset_of!(ArenaTables, headers)),
+            ("pool", offset_of!(ArenaTables, pool)), ("listed", offset_of!(ArenaTables, listed)), ("partial", offset_of!(ArenaTables, partial)), ("sub_free", offset_of!(ArenaTables, sub_free)),
+            ("sub_pool", offset_of!(ArenaTables, sub_pool)), ("sub_refill", offset_of!(ArenaTables, sub_refill)), ("headers", offset_of!(ArenaTables, headers)),
         ] {
             assert!(offset >= line, "{name} shares the read-mostly line");
             assert_eq!(offset % line, 0, "{name} must start on its own line");
@@ -678,10 +921,12 @@ mod tests {
             assert!(std::slice::from_raw_parts(kept, 48).iter().all(|&b| b == 0xA5));
             assert_eq!(sub_check(kept), vec![kept as usize]);
             free_48(kept);
-            // empty: it leaves use, and the trim decommits it
-            assert!(!sub_probe(kept).in_use);
+            // empty: it stays the thread's, and the trim takes it out of use and decommits it
+            let s = sub_probe(kept);
+            assert_eq!((s.live, s.attached, s.committed), (0, true, SUB_CHUNK));
             trim();
-            assert_eq!(sub_probe(kept).committed, 0);
+            let s = sub_probe(kept);
+            assert_eq!((s.in_use, s.attached, s.committed), (false, false, 0));
         }
         assert_eq!(stats(), before);
     }
@@ -847,6 +1092,106 @@ mod tests {
         assert_eq!(stats(), before);
     }
 
+    /// Warm units fill every stripe from one thread, within the list's bounds, and any thread
+    /// takes them all back.
+    #[test]
+    fn warm_stripes_share_one_bound_and_are_stolen_from() {
+        // SAFETY: all-zero is an empty list.
+        let warm: Box<Warm<WARM_SUB_BYTES_MAX>> = unsafe { Box::new_zeroed().assume_init() };
+        for touched in [16, WARM_SUB_TOUCHED_MAX, SUB_CHUNK] {
+            let mut put = 0;
+            while warm.put(put, touched) {
+                put += 1;
+            }
+            assert_eq!(put, WARM_MAX.min(WARM_SUB_BYTES_MAX / touched));
+            assert_eq!((warm.stocked.get(), warm.full.get()), (u16::MAX, u16::MAX));
+            let mut got: Vec<usize> = std::thread::scope(|s| {
+                let takers: Vec<_> = (0..4).map(|_| s.spawn(|| std::iter::from_fn(|| warm.take()).collect::<Vec<_>>())).collect();
+                takers.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            });
+            got.sort();
+            assert!(got.into_iter().eq(0..put), "each unit comes back once");
+            assert_eq!((warm.stocked.get(), warm.full.get()), (0, 0));
+        }
+        // units of both sizes (a program heap's sub-chunks wait warm at any fill) keep the byte bound
+        let size = |i: usize| [SUB_CHUNK, WARM_SUB_TOUCHED_MAX, WARM_SUB_TOUCHED_MAX][i % 3];
+        let put = (0..).take_while(|&i| warm.put(i, size(i))).count();
+        let bytes: usize = (0..put).map(size).sum();
+        assert!(bytes <= WARM_SUB_BYTES_MAX && bytes > WARM_SUB_BYTES_MAX / 2, "{put} units, {bytes} bytes");
+        assert_eq!(std::iter::from_fn(|| warm.take()).count(), put);
+        assert_eq!((warm.stocked.get(), warm.full.get()), (0, 0));
+        // four units of 124 KB leave 16 KB in each stripe, and a unit that size takes it
+        let room = 16 << 10;
+        assert!((0..4 * STRIPES).all(|i| warm.put(i, SUB_CHUNK - (4 << 10))));
+        assert_eq!(warm.full.get(), 0);
+        assert!((0..STRIPES).all(|i| warm.put(4 * STRIPES + i, room)), "a stripe with room refused a unit");
+        assert!(!warm.put(5 * STRIPES, 16));
+        assert_eq!(warm.full.get(), u16::MAX);
+        assert_eq!(std::iter::from_fn(|| warm.take()).count(), 5 * STRIPES);
+        assert_eq!((warm.stocked.get(), warm.full.get()), (0, 0));
+        assert_eq!(stripes_from_own(u16::MAX).next(), Some(stripe()));
+        let mut all: Vec<usize> = stripes_from_own(u16::MAX).collect();
+        all.sort();
+        assert!(all.into_iter().eq(0..STRIPES));
+    }
+
+    /// Threads that race for the sub-chunks of a region's last whole chunk never find the region full
+    /// while one is free: not while another thread cuts the chunk, nor while it goes back whole.
+    #[test]
+    fn racing_threads_share_the_last_chunk_without_false_exhaustion() {
+        let _serial = crate::zone_alloc::test_serial();
+        SUBS_FOR_NEW_HEAPS.with(|s| s.set(true));
+        let a = Arena::create();
+        SUBS_FOR_NEW_HEAPS.with(|s| s.set(false));
+        let a = &*a.unwrap();
+        for order in (0..MAX_ORDER).rev() {
+            assert!(lock(&a.pool).take_units(1 << order).is_some());
+        }
+        let last = {
+            let mut pool = lock(&a.pool);
+            let last = pool.take_units(1).unwrap();
+            assert!(pool.take_units(1).is_none(), "one whole chunk is left");
+            pool.release_units(last, 1);
+            last
+        };
+        let mut got: Vec<usize> = std::thread::scope(|s| {
+            // the first thread has the chunk out of the pool and cannot list its sub-chunks yet
+            let stripe = lock(&a.sub_pool[cut_stripe(last)]);
+            let mut takers = vec![s.spawn(|| a.take_sub())];
+            while lock(&a.pool).heads[0] != 0 {
+                std::thread::yield_now();
+            }
+            let started = Arc::new(Barrier::new(SUBS_PER_CHUNK));
+            for _ in 1..SUBS_PER_CHUNK {
+                let started = started.clone();
+                takers.push(s.spawn(move || {
+                    started.wait();
+                    a.take_sub()
+                }));
+            }
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(stripe);
+            takers.into_iter().map(|t| t.join().unwrap().expect("a chunk being cut is not a full region")).collect()
+        });
+        got.sort();
+        assert!(got.iter().copied().eq((0..SUBS_PER_CHUNK).map(|j| last * SUBS_PER_CHUNK + j)), "each sub-chunk once");
+        assert_eq!(a.take_sub(), Err(3), "the region is full");
+        for i in got {
+            a.sub_give_back(i);
+        }
+        // each thread holds one at most, so one is free whenever a thread asks
+        std::thread::scope(|s| {
+            for _ in 0..SUBS_PER_CHUNK {
+                s.spawn(|| for _ in 0..1000 {
+                    a.sub_give_back(a.take_sub().expect("a sub-chunk is free"));
+                });
+            }
+        });
+        assert_eq!(a.sub_free.get(), 0);
+        assert_eq!(lock(&a.pool).take_units(1), Some(last), "the chunk is whole again");
+    }
+
     #[test]
     fn subdivided_superchunk_returns_to_buddy_pool_when_all_16_empty() {
         let _serial = crate::zone_alloc::test_serial();
@@ -877,9 +1222,9 @@ mod tests {
             assert_eq!(stats(), before);
             for &c in &chunks {
                 assert!(!DEFAULT.headers[c].shared.subdivided.load(Ordering::Acquire), "chunk {c} is still cut");
-                assert_eq!(lock(&DEFAULT.sub_pool).free_mask[c], 0);
+                assert_eq!(sub_probe((base + c * CHUNK) as *const u8).free_mask, 0);
             }
-            assert_eq!(lock(&DEFAULT.sub_pool).head, 0, "no cut chunk is left with a free sub-chunk");
+            assert_eq!(DEFAULT.sub_free.get(), 0, "no cut chunk is left with a free sub-chunk");
             // back in the pool whole: a 2 MB block takes one of them, and reads as zeros
             let l = Layout::from_size_align(CHUNK, 16).unwrap();
             let big = RelaxAlloc.alloc_zeroed(l);

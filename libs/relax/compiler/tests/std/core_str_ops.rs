@@ -309,3 +309,33 @@ fn a09_parse_bool() {
     }
 }
 
+
+// ASCII runs are read a word at a time: one byte past them is found at every offset of a word,
+// whatever the alignment and the length left behind it.
+#[test]
+fn ascii_runs_end_at_the_first_other_byte() {
+    const PLAIN: bool = "a constant longer than one word".is_ascii();
+    const MIXED: bool = "a constant longer than on\u{e9} word".is_ascii();
+    const VALID: bool = std::str::from_utf8(b"a constant longer than one word\xff").is_err();
+    assert!(PLAIN && !MIXED && VALID);
+    let mut bytes = [b'x'; 48];
+    for start in 0..8 {
+        for end in start..bytes.len() {
+            let text = &bytes[start..end];
+            assert!(text.is_ascii() && std::str::from_utf8(text).unwrap().is_ascii());
+        }
+        for at in start..40 {
+            bytes[at] = 0x80;
+            for end in at + 1..bytes.len() {
+                let text = &bytes[start..end];
+                assert!(!text.is_ascii());
+                let error = std::str::from_utf8(text).unwrap_err();
+                assert_eq!((error.valid_up_to(), error.error_len()), (at - start, Some(1)));
+            }
+            bytes[at..at + 2].copy_from_slice("\u{e9}".as_bytes());
+            let text = std::str::from_utf8(&bytes[start..]).unwrap();
+            assert!(!text.is_ascii() && text.chars().count() == 47 - start);
+            bytes[at..at + 2].fill(b'x');
+        }
+    }
+}

@@ -404,7 +404,8 @@ fn evict(packages: &mut BTreeMap<String, Package>, subscribed: &HashSet<String>)
     if !gone.is_empty() { crate::memstat::trim(); }
     gone
 }
-fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a mut BTreeMap<String, Package>, watch: &mut ServeWatch, pkg: &str, overlays: &BTreeMap<String, String>, subscribed: &HashSet<String>) -> Result<&'a mut Package, String> {
+/// `measure`: its check says what it cost, if it loads now (serve.rs `Session::budget`).
+fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a mut BTreeMap<String, Package>, watch: &mut ServeWatch, pkg: &str, overlays: &BTreeMap<String, String>, subscribed: &HashSet<String>, measure: bool) -> Result<&'a mut Package, String> {
     if !packages.contains_key(pkg) {
         if pkg.starts_with('-') { return Err("invalid package name".into()); }
         for name in evict(packages, subscribed) { eprintln!("relax serve: {name} unloaded (the least recently used of {RESIDENT}): it loads again at its next use"); }
@@ -413,6 +414,8 @@ fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a
         let mut args = vec!["--json".into()];
         args.push(pkg.into());
         let mut session = Session::load(sess, &args)?;
+        session.load_ms = start.elapsed().as_secs_f64()*1000.0;
+        session.measure = measure;
         session.check();
         for (path, text) in overlays { if session.contains(path) { session.did_change(path.clone(), text.clone()); } }
         let manifests = manifests(root, session.unit.prog.crates.iter().map(|c| c.root_path().to_string()));
@@ -610,8 +613,16 @@ fn serve_until_idle(sess: &std::sync::Arc<crate::Session>, root: &Path, claim: C
                         "shutdown" => { serve_os::STOP.store(true, Ordering::Relaxed); Ok("null".into()) }
                         "check" | "subscribe" | "schema" => {
                             let pkg = string(params,"pkg")?;
-                            let p = package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held)?;
-                            if p.flush(&overlays, &mut watch) { pending.push((pkg.into(), result(&p.session,None))); }
+                            let top = match params.get("remarks") {
+                                Some(Json::Num(n)) if method == "check" && n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= 9007199254740991.0 => Some(*n as usize),
+                                None => None,
+                                _ => return Err("remarks must be a positive number, of a check".into()),
+                            };
+                            let p = package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held, top.is_some())?;
+                            p.session.measure = top.is_some();
+                            let flushed = p.flush(&overlays, &mut watch);
+                            p.session.measure = false;
+                            if flushed { pending.push((pkg.into(), result(&p.session,None))); }
                             if method == "subscribe" { client.subscriptions.insert(pkg.into()); return Ok("null".into()); }
                             if method == "schema" {
                                 let result = crate::serve_query::schema(&mut p.session, string(params,"path")?);
@@ -621,7 +632,11 @@ fn serve_until_idle(sess: &std::sync::Arc<crate::Session>, root: &Path, claim: C
                             if let Some(paths) = params.get("paths") {
                                 if !matches!(paths, Json::Arr(v) if v.iter().all(|p|matches!(p, Json::Str(_)))) { return Err("paths must be an array of strings".into()); }
                             }
-                            Ok(result(&p.session, params.get("paths")))
+                            let answer = result(&p.session, params.get("paths"));
+                            Ok(match top {
+                                Some(top) => format!("{},\"remarks\":{}}}", &answer[..answer.len() - 1], p.session.budget(top)),
+                                None => answer,
+                            })
                         }
                         "didChange" => {
                             let path = canonical(string(params,"path")?);
@@ -640,9 +655,9 @@ fn serve_until_idle(sess: &std::sync::Arc<crate::Session>, root: &Path, claim: C
                         }
                         "hover" | "definition" => {
                             let path = canonical(string(params,"path")?);
-                            if let Some(Json::Str(pkg)) = params.get("pkg") { package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held)?; }
+                            if let Some(Json::Str(pkg)) = params.get("pkg") { package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held, false)?; }
                             if !packages.values().any(|p|p.session.contains(&path)) {
-                                let pkg = owner_package(&path,root)?; package(sess, root, &mut packages, &mut watch, &pkg, &overlays, &held)?;
+                                let pkg = owner_package(&path,root)?; package(sess, root, &mut packages, &mut watch, &pkg, &overlays, &held, false)?;
                             }
                             let (pkg,p) = packages.iter_mut().find(|(_,p)|p.session.contains(&path)).ok_or("file has no loaded package; supply pkg or check it first")?;
                             p.used = Instant::now();
@@ -662,7 +677,7 @@ fn serve_until_idle(sess: &std::sync::Arc<crate::Session>, root: &Path, claim: C
             let held: HashSet<String> = clients.values().flat_map(|c| c.subscriptions.iter().cloned()).collect();
             for pkg in &held {
                 if dropped.contains(pkg) {
-                    match package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held) {
+                    match package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held, false) {
                         Ok(p) => pending.push((pkg.clone(), result(&p.session, None))),
                         Err(e) => eprintln!("relax serve: {pkg} did not load again: {e}"),
                     }
@@ -835,9 +850,94 @@ fn auto_serve(rest: &[&String], no_serve: bool, cross: bool, grants: bool, detac
         && !set("DEVHUB_JOB") && !set("MAKEPAD_DEVHUB_WORKER") && !set("RELAX_CHECK_GROUP")
         && !filled("RUSTFLAGS") && !filled("CARGO_ENCODED_RUSTFLAGS")
         && !matches!(env("RELAX_CACHE").as_deref(), Some("off" | "0" | "readonly" | "verify"))
-        && !set("RELAX_OPT") && !set("RELAX_REMARKS")
+        && !set("RELAX_OPT") && !set("RELAX_AOT_CLASS") && !set("RELAX_REMARKS")
         && !detached.iter().chain(crate::options::GRANTS.iter().map(|(_, name)| name)).any(|k| set(*k))
 }
+/// What `check --remarks` asks for: what the check cost and what an edit costs (serve.rs
+/// `Session::budget`), or with a fn filter those fns' O3 remarks (check.rs `remarks`).
+/// `--remarks[=<N> | =<fn filter>]`, `--remarks-top <N>` (rows a list, `REMARKS_TOP` without),
+/// `--remarks-json` (or `--json` beside `--remarks`); RELAX_CHECK_REMARKS=1 is `--remarks`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Remarks { pub(crate) filter: Option<String>, pub(crate) top: usize, pub(crate) json: bool }
+const REMARKS_TOP: usize = 15;
+impl Remarks {
+    /// The request in `args`, if any, and the arguments that are not its own.
+    fn parse(args: &[String], env: Option<&str>) -> Result<(Option<Remarks>, Vec<String>), String> {
+        let mut ask = Remarks { filter: None, top: REMARKS_TOP, json: args.iter().any(|a| a == "--json") };
+        let mut on = env.is_some_and(|v| !v.is_empty() && v != "0");
+        let mut rest = Vec::new();
+        let rows = |v: &str| v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--remarks-top wants a positive number, not `{v}`"));
+        let mut words = args.iter();
+        while let Some(a) = words.next() {
+            let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
+            match (name, value) {
+                ("--remarks", None) => {}
+                ("--remarks", Some("")) => return Err("--remarks=<N> is the rows of each list, --remarks=<fn filter> the fns built at O3 for their remarks".into()),
+                ("--remarks", Some(v)) if v.bytes().all(|b| b.is_ascii_digit()) => ask.top = rows(v)?,
+                ("--remarks", Some(v)) => ask.filter = Some(v.into()),
+                ("--remarks-top", v) => ask.top = rows(v.or_else(|| words.next().map(String::as_str)).unwrap_or(""))?,
+                ("--remarks-json", None) => ask.json = true,
+                _ => { rest.push(a.clone()); continue; }
+            }
+            on = true;
+        }
+        Ok((on.then_some(ask), rest))
+    }
+}
+
+/// serve.rs `Session::budget`'s object in words.
+pub(crate) fn budget_text(json: &str) -> String {
+    use std::fmt::Write;
+    let v = match crate::json::parse(json.as_bytes()) { Ok(v) => v, Err(e) => return format!("remarks: {e}\n") };
+    fn num(v: &Json, k: &str) -> f64 { v.get(k).map_or(0.0, Json::num) }
+    fn text<'a>(v: &'a Json, k: &str) -> &'a str { v.get(k).map_or("", Json::str) }
+    fn rows<'a>(v: &'a Json, k: &str) -> &'a [Json] { v.get(k).map_or(&[], Json::arr) }
+    let place = |v: &Json| format!("{}  {}:{}", text(v, "path"), text(v, "file"), num(v, "line"));
+    let mut o = String::new();
+    let (rechecked, total) = (num(&v, "rechecked"), num(&v, "bodies_total"));
+    if let Some(e @ Json::Obj(_)) = v.get("edit") {
+        let _ = writeln!(o, "remarks: the last edit: {}: {rechecked} of {total} bodies checked, {} pruned, {:.0} ms", text(e, "mode"), (total - rechecked).max(0.0), num(&v, "check_ms"));
+        for f in rows(e, "files") { let _ = writeln!(o, "  edited {}", f.str()); }
+        if let Some(w @ Json::Obj(_)) = e.get("why") {
+            let (item, file, line) = (text(w, "item"), text(w, "file"), num(w, "line"));
+            let _ = write!(o, "  why not only what its names reach: {} [{}]", text(w, "text"), text(w, "cause"));
+            if !item.is_empty() { let _ = write!(o, ": {item}"); }
+            if !file.is_empty() { let _ = write!(o, "  {file}"); if line > 0.0 { let _ = write!(o, ":{line}"); } }
+            o.push('\n');
+        }
+        let coarse = rows(e, "coarse_crates");
+        if !coarse.is_empty() { let _ = writeln!(o, "  every body checked in {}: what they see of the edit has no name", coarse.iter().map(Json::str).collect::<Vec<_>>().join(", ")); }
+    }
+    if matches!(v.get("measured"), Some(Json::Bool(true))) {
+        // (an edit loads nothing, and is taken in before the check's phases)
+        let edited = matches!(v.get("edit"), Some(Json::Obj(_)));
+        let load = if edited { String::new() } else { format!("load {:.0} ms, ", num(&v, "load_ms")) };
+        let _ = writeln!(o, "remarks: {load}check {:.0} ms wall; {rechecked} of {total} bodies checked, {:.0} ms CPU", num(&v, "check_ms"), num(&v, "bodies_cpu_ms"));
+        let phases: f64 = rows(&v, "phases").iter().map(|p| num(p, "ms")).sum();
+        if edited { let _ = writeln!(o, "  {:>9.1} ms  before the check: the edit parsed, its crates collected again", (num(&v, "check_ms") - phases).max(0.0)); }
+        for p in rows(&v, "phases") { let _ = writeln!(o, "  {:>9.1} ms  {}", num(p, "ms"), text(p, "name")); }
+        let crates = rows(&v, "crates");
+        if !crates.is_empty() { let _ = writeln!(o, "remarks: body checks by crate (CPU)"); }
+        for c in crates { let _ = writeln!(o, "  {:>9.1} ms  {:>6} bodies  {}", num(c, "cpu_ms"), num(c, "bodies"), text(c, "name")); }
+        let bodies = rows(&v, "bodies");
+        if !bodies.is_empty() { let _ = writeln!(o, "remarks: slowest bodies (CPU ms: all, typeck, borrowck, evaluation)"); }
+        for b in bodies { let _ = writeln!(o, "  {:>9.1} {:>8.1} {:>8.1} {:>8.1}  {}", num(b, "cpu_ms"), num(b, "typeck_ms"), num(b, "borrowck_ms"), num(b, "eval_ms"), place(b)); }
+    } else {
+        let _ = writeln!(o, "remarks: no check ran for this request (nothing changed); `makepad check --remarks <package>` measures every body");
+    }
+    if let Some(w) = v.get("widest") {
+        let why = text(w, "unknown");
+        if !why.is_empty() { let _ = writeln!(o, "remarks: what an edit reaches is not known: {why}"); return o; }
+        let _ = writeln!(o, "remarks: widest items: of {} bodies, those checked again after an edit of the item's interface, and those that name it", num(w, "bodies"));
+        let _ = writeln!(o, "  ({} of them after any such edit a name in their crate's text shows. A served edit of a trait, trait impl, constant, alias, macro or `use` checks every body above it)", num(w, "always"));
+        for r in rows(w, "items") {
+            let same = num(r, "same_name") - 1.0;
+            let _ = writeln!(o, "  {:>7} {:>7}  {}{}", num(r, "rechecked"), num(r, "dependents"), place(r), if same > 0.0 { format!("  (and {same} more of its name)") } else { String::new() });
+        }
+    }
+    o
+}
+
 /// A plain `check [--json] <package>` goes to the workspace's check server (`auto_serve`), started
 /// when none runs, and falls back quietly to the one-shot check when none answers. Flags changing
 /// compilation retain their one-shot meaning. `--serve` insists (an explicit --serve with such
@@ -848,14 +948,18 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         Ok(a) => a,
         Err(code) => return code,
     };
+    let (remarks, args) = match Remarks::parse(&args, std::env::var("RELAX_CHECK_REMARKS").ok().as_deref()) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("relax: {e}"); return 2; }
+    };
     let args = &args[..];
     let start = args.iter().any(|a|a=="--serve");
-    // --remarks[=<fn filter>]: always checked here, one schema 1 object on stdout (check.rs)
-    if let Some(filter) = args.iter().find_map(|a| if a == "--remarks" { Some(None) } else { a.strip_prefix("--remarks=").map(Some) }) {
-        if start { eprintln!("relax: --remarks checks in-process; drop --serve"); return 2; }
-        if filter == Some("") { eprintln!("relax: --remarks=<fn filter> names the fns built at O3 for their remarks (--remarks alone: effects only)"); return 2; }
-        let rest: Vec<String> = args.iter().filter(|a| !matches!(a.as_str(), "--remarks" | "--no-serve") && !a.starts_with("--remarks=")).cloned().collect();
-        return crate::check::remarks(sess, &rest, filter);
+    if let Some(ask) = &remarks {
+        if start && ask.filter.is_some() { eprintln!("relax: --remarks=<fn filter> builds in-process; drop --serve"); return 2; }
+        if !start {
+            let rest: Vec<String> = args.iter().filter(|a| *a != "--no-serve").cloned().collect();
+            return crate::check::remarks(sess, &rest, ask);
+        }
     }
     let never = args.iter().any(|a|a=="--no-serve");
     let json = args.iter().any(|a|a=="--json");
@@ -873,7 +977,10 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()));
     if start || auto {
         let reach = if start { Reach::Explicit } else { Reach::Auto };
-        let response = connect(sess, reach).and_then(|dir|request(&dir,"check",&format!("{{\"pkg\":{}}}",quote(rest[0]))));
+        let response = connect(sess, reach).and_then(|dir|request(&dir,"check",&match &remarks {
+            Some(ask) => format!("{{\"pkg\":{},\"remarks\":{}}}",quote(rest[0]),ask.top),
+            None => format!("{{\"pkg\":{}}}",quote(rest[0])),
+        }));
         match response {
             Ok(v) => {
                 for d in v.get("diagnostics").map_or(&[][..],Json::arr) {
@@ -886,6 +993,10 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
                 let ms = summary.get("ms").map_or(0.0,Json::num) as u64;
                 if json { println!("{{\"type\":\"summary\",\"errors\":{errors},\"warnings\":{warnings},\"ms\":{ms}}}"); }
                 else { eprintln!("relax check: {errors} errors, {ms} ms"); }
+                if let (Some(ask), Some(budget)) = (&remarks, v.get("remarks")) {
+                    let budget = encode(budget);
+                    if ask.json { println!("{{\"type\":\"remarks\",\"schema\":1,\"check\":{budget}}}"); } else { print!("{}", budget_text(&budget)); }
+                }
                 return if errors == 0 { 0 } else { 1 };
             }
             Err(e) if start => { eprintln!("relax: {e}"); return 2; }
@@ -1069,7 +1180,7 @@ mod tests {
         }
         for off in [("CI", "1"), ("CI", "true"), ("RELAX_AUTO_SERVE", "0"), ("RELAX_NO_SERVE", "1"), ("DEVHUB_JOB", "J7"), ("MAKEPAD_DEVHUB_WORKER", "1"),
             ("MAKEPAD_DEVHUB_LEASE", "lease"), ("RELAX_CHECK_GROUP", "41"), ("RUSTFLAGS", "-D warnings"), ("CARGO_ENCODED_RUSTFLAGS", "-Dwarnings"),
-            ("RELAX_CACHE", "verify"), ("RELAX_CACHE", "off"), ("RELAX_CACHE", "0"), ("RELAX_CACHE", "readonly"), ("RELAX_OPT", "-o3skipcold"),
+            ("RELAX_CACHE", "verify"), ("RELAX_CACHE", "off"), ("RELAX_CACHE", "0"), ("RELAX_CACHE", "readonly"), ("RELAX_OPT", "-o3skipcold"), ("RELAX_AOT_CLASS", "full"),
             ("RELAX_REMARKS", "1"), ("RELAX_ALLOW_C", "1")] {
             assert!(!auto(&[&pkg], &[off]), "{off:?} checks in-process");
         }
@@ -1127,5 +1238,21 @@ mod tests {
         assert!(!dir.join("endpoint").exists() && !dir.join("lock").exists(), "the idle exit removes the endpoint and the lock");
         assert!(socket.is_none_or(|s| !s.exists()), "the idle exit removes the socket");
         assert!(lock(&dir).unwrap().is_some(), "the next server claims the folder");
+    }
+
+    #[test]
+    fn remarks_words_are_parsed_and_kept_from_the_check() {
+        let of = |s: &str, env: Option<&str>| Remarks::parse(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>(), env).map(|(r, rest)| (r, rest.join(" ")));
+        let ask = |top, json| Some(Remarks { filter: None, top, json });
+        assert_eq!(of("--serve app", None), Ok((None, "--serve app".into())), "not asked for");
+        assert_eq!(of("app", Some("0")), Ok((None, "app".into())));
+        assert_eq!(of("app", Some("1")), Ok((ask(REMARKS_TOP, false), "app".into())), "RELAX_CHECK_REMARKS=1");
+        assert_eq!(of("--serve --remarks app", None), Ok((ask(15, false), "--serve app".into())));
+        assert_eq!(of("--remarks=7 app", None), Ok((ask(7, false), "app".into())));
+        for words in ["--remarks --remarks-top 3 app", "--remarks-top=3 app"] { assert_eq!(of(words, None), Ok((ask(3, false), "app".into())), "{words}"); }
+        assert_eq!(of("app --remarks-json", None), Ok((ask(15, true), "app".into())));
+        assert_eq!(of("--json --remarks app", None), Ok((ask(15, true), "--json app".into())));
+        assert_eq!(of("--remarks=view::draw app", None), Ok((Some(Remarks { filter: Some("view::draw".into()), top: 15, json: false }), "app".into())), "O3 remarks of a fn");
+        for bad in ["--remarks= app", "--remarks=0 app", "--remarks-top app", "app --remarks-top", "--remarks-top=0 app"] { assert!(of(bad, None).is_err(), "{bad}"); }
     }
 }

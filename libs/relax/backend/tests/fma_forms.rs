@@ -23,7 +23,7 @@ fn build(w: bool) -> Code {
     let (cls, mem, sz) = if w { (Cls::F64, Mem::F64, 8) } else { (Cls::F32, Mem::F32, 4) };
     let mut f = Func::new("fma_forms".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(cls)).collect();
@@ -49,9 +49,8 @@ fn build(w: bool) -> Code {
     for (k, x) in xs.iter().enumerate() {
         insts.push(Inst::Store(mem, pd, (outs.len() + k) as i32 * sz, *x));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&options(), &f, &env).unwrap();
@@ -142,7 +141,7 @@ fn build_loads(w: bool) -> Code {
     let (cls, mem, sz) = if w { (Cls::F64, Mem::F64, 8) } else { (Cls::F32, Mem::F32, 4) };
     let mut f = Func::new("fold_loads".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(cls)).collect();
@@ -169,9 +168,8 @@ fn build_loads(w: bool) -> Code {
     for (k, v) in outs.iter().chain(xs.iter()).enumerate() {
         insts.push(Inst::Store(mem, pd, k as i32 * sz, *v));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&options(), &f, &env).unwrap();

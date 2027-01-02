@@ -222,7 +222,7 @@ impl ApplicationPane {
             }
             Err(e) => {
                 self.cookie_busy = false;
-                self.view.label(cx, ids!(storage_info)).set_text(cx, &e.to_string());
+                self.view.ui(cx).text(id!(storage_info), e);
             }
         }
     }
@@ -233,8 +233,7 @@ impl ApplicationPane {
     }
     fn reset_editor(&mut self, cx: &mut Cx) {
         self.edited = None;
-        self.view.text_input(cx, ids!(storage_key)).set_text(cx, "");
-        self.view.text_input(cx, ids!(storage_value)).set_text(cx, "");
+        self.view.ui(cx).text(id!(storage_key), "").text(id!(storage_value), "");
     }
     /// Reads the page's storage again when it shows another document or on `force`, and takes up
     /// what came of the last edit or question.
@@ -265,7 +264,7 @@ impl ApplicationPane {
         match w.take_storage_edit() {
             Some(Ok(())) => self.reset_editor(cx),
             Some(Err(err)) => {
-                self.view.label(cx, ids!(storage_info)).set_text(cx, &err);
+                self.view.ui(cx).text(id!(storage_info), err);
                 self.reading = false;
             }
             None => {}
@@ -282,8 +281,8 @@ impl ApplicationPane {
     }
     fn show_count(&self, cx: &mut Cx, count: usize) {
         let scope = if self.origin.is_empty() { "Opaque origin" } else { &self.origin };
-        let info = format!("{scope} · {count} {}", if self.kind.is_some() { "keys" } else { "cookies" });
-        self.view.label(cx, ids!(storage_info)).set_text(cx, &info);
+        let noun = if self.kind.is_some() { "keys" } else { "cookies" };
+        self.view.ui(cx).text(id!(storage_info), format_args!("{scope} · {count} {noun}"));
     }
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
         let (Some((id, document)), Some(wire)) = (w.shown_document(), w.active_placement_id()) else { return };
@@ -301,25 +300,26 @@ impl ApplicationPane {
                     }
                     self.show_count(cx, self.cookies.len());
                     if let Some(err) = &update.error {
-                        self.view.label(cx, ids!(storage_info)).set_text(cx, err);
+                        self.view.ui(cx).text(id!(storage_info), err);
                     }
                 }
             }
         }
         let tabs = [
-            (ids!(cookie_tab), None),
-            (ids!(local_tab), Some(Storage::Local)),
-            (ids!(session_tab), Some(Storage::Session)),
+            (id!(cookie_tab), None),
+            (id!(local_tab), Some(Storage::Local)),
+            (id!(session_tab), Some(Storage::Session)),
         ];
-        for (path, kind) in tabs {
-            if self.view.button(cx, path).clicked(a) {
+        let clicks = self.view.clicks(cx, a);
+        for id in clicks.as_slice() {
+            if let Some(kind) = choice_of(&tabs, *id) {
                 self.kind = kind;
                 self.cookie_busy = false;
                 self.pairs.clear();
                 for (p, k) in tabs {
-                    crate::devtools::mark_button(cx, self.view.button(cx, p), k == kind);
+                    crate::devtools::mark_button(cx, self.view.button(cx, &[p]), k == kind);
                 }
-                self.view.widget(cx, ids!(kv_editor)).set_visible(cx, kind.is_some());
+                self.view.ui(cx).show(id!(kv_editor), kind.is_some());
                 self.reset_editor(cx);
                 self.view.portal_list(cx, ids!(entries)).set_first_id_and_scroll(0, 0.);
                 self.refresh(cx, w, true);
@@ -327,18 +327,14 @@ impl ApplicationPane {
                 return;
             }
         }
-        let clear = self.view.button(cx, ids!(clear_all)).clicked(a);
+        let clear = clicks.as_slice().contains(&id!(clear_all));
         let mut delete = None;
-        for (i, item) in self.view.portal_list(cx, ids!(entries)).items_with_actions(a) {
-            if item.button(cx, ids!(delete)).clicked(a) {
+        for (i, id) in self.view.portal_list(cx, ids!(entries)).row_clicks(cx, a) {
+            if id == id!(delete) {
                 delete = Some(i);
-            }
-            if self.kind.is_some() && item.button(cx, ids!(key)).clicked(a) {
-                if let Some((k, v)) = self.pairs.get(i) {
-                    self.edited = Some(k.clone());
-                    self.view.text_input(cx, ids!(storage_key)).set_text(cx, k);
-                    self.view.text_input(cx, ids!(storage_value)).set_text(cx, v);
-                }
+            } else if let Some((k, v)) = self.pairs.get(i).filter(|_| self.kind.is_some() && id == id!(key)) {
+                self.edited = Some(k.clone());
+                self.view.ui(cx).text(id!(storage_key), k).text(id!(storage_value), v);
             }
         }
         if let Some(kind) = self.kind {
@@ -347,7 +343,7 @@ impl ApplicationPane {
                 vec![StorageEdit::Clear]
             } else if let Some((k, _)) = delete.and_then(|i| self.pairs.get(i)) {
                 vec![StorageEdit::Remove(k.clone())]
-            } else if self.view.button(cx, ids!(save)).clicked(a) || value.returned(a).is_some() {
+            } else if clicks.as_slice().contains(&id!(save)) || value.returned(a).is_some() {
                 StorageEdit::save(
                     self.edited.as_deref(),
                     self.view.text_input(cx, ids!(storage_key)).text(),
@@ -380,30 +376,20 @@ impl Widget for ApplicationPane {
     fn draw_walk(&mut self, cx: &mut Cx2d, s: &mut Scope, w: Walk) -> DrawStep {
         while let Some(step) = self.view.draw_walk(cx, s, w).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
-                let kv = self.kind.is_some();
-                list.set_item_range(cx, 0, if kv { self.pairs.len() } else { self.cookies.len() });
-                while let Some(i) = list.next_visible_item(cx) {
-                    if kv {
-                        let Some((k, v)) = self.pairs.get(i) else { continue };
-                        let item = list.item(cx, i, id!(Pair));
-                        item.button(cx, ids!(key)).set_text(cx, k);
-                        item.label(cx, ids!(value)).set_text(cx, v);
-                        item.draw_all(cx, s);
-                    } else {
-                        let Some(c) = self.cookies.get(i) else { continue };
-                        let item = list.item(cx, i, id!(Cookie));
-                        item.label(cx, ids!(name)).set_text(cx, &c.name);
-                        item.label(cx, ids!(value)).set_text(cx, &c.value);
-                        item.label(cx, ids!(scope)).set_text(
-                            cx,
-                            &format!("{}  {}{}", c.domain, c.path, if c.host_only { " · host-only" } else { "" }),
-                        );
-                        item.label(cx, ids!(same_site)).set_text(cx, &c.same_site);
-                        item.widget(cx, ids!(http_only_pill)).set_visible(cx, c.http_only);
-                        item.widget(cx, ids!(secure_pill)).set_visible(cx, c.secure);
-                        item.label(cx, ids!(expiry)).set_text(cx, &expiry(c.expires));
-                        item.draw_all(cx, s);
-                    }
+                if self.kind.is_some() {
+                    list.draw_rows(cx, s, self.pairs.len(), id!(Pair), |ui, i| {
+                        let (k, v) = &self.pairs[i];
+                        ui.text(id!(key), k).text(id!(value), v);
+                    });
+                } else {
+                    list.draw_rows(cx, s, self.cookies.len(), id!(Cookie), |ui, i| {
+                        let c = &self.cookies[i];
+                        let host_only = if c.host_only { " · host-only" } else { "" };
+                        ui.text(id!(name), &c.name).text(id!(value), &c.value).text(id!(same_site), &c.same_site);
+                        ui.text(id!(scope), format_args!("{}  {}{host_only}", c.domain, c.path));
+                        ui.show(id!(http_only_pill), c.http_only).show(id!(secure_pill), c.secure);
+                        ui.text(id!(expiry), expiry(c.expires));
+                    });
                 }
             }
         }

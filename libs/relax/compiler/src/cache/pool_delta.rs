@@ -6,7 +6,7 @@
 use super::pool_io::{pool_error, read_exact_at, PoolLayout};
 use super::pool_pack::WireSha;
 use relax_pool_wire::{fast::{BindingBlocks, FastBindingRow, FastBindings, FastColdRow, FastLaunch, FastRows, BLOCK_SIZE},
-    frame, index::Section, page::{PageEntry, PageLayout, PageTables}, to_usize,
+    frame, index::Section, page::{PageEntry, PageLayout, PageTables}, proofs::ProofColumn, to_usize,
     FileId16, MappedBytes, PoolError, PoolFile, PoolFileKind, WireError, WireReader, WireWriter};
 use std::fs::File;
 use std::sync::{Arc, OnceLock};
@@ -19,7 +19,8 @@ fn invalid() -> WireError { WireError::Invalid { field: "desktop index delta" } 
 
 pub(super) struct Delta {
     pub len: u64,
-    base: File,
+    pub base: Arc<File>,
+    pub base_id: FileId16,
     bytes: OnceLock<Arc<dyn MappedBytes>>,
 }
 
@@ -48,11 +49,16 @@ impl Delta {
         let len = r.u64()?;
         let base = File::open(layout.file(PoolFile { kind: PoolFileKind::Index, id })).map_err(pool_error)?;
         let size = base.metadata().map_err(pool_error)?.len();
-        if id.is_zero() || len <= stored || len > size.saturating_add(stored.saturating_mul(frame::LZ4_MAX_EXPANSION)) {
+        let mut head = [0; MAGIC.len()];
+        read_exact_at(&base, 0, &mut head).map_err(pool_error)?;
+        if head == *MAGIC || id.is_zero() || len <= stored || len > size.saturating_add(stored.saturating_mul(frame::LZ4_MAX_EXPANSION)) {
             return Err(invalid().into());
         }
-        Ok(Some(Self { len, base, bytes: OnceLock::new() }))
+        Ok(Some(Self { len, base: Arc::new(base), base_id: id, bytes: OnceLock::new() }))
     }
+
+    /// The same open base, with no image made of it yet.
+    pub fn again(&self) -> Self { Self { len: self.len, base: self.base.clone(), base_id: self.base_id, bytes: OnceLock::new() } }
 
     pub fn bytes(&self, file: &File) -> Result<Arc<dyn MappedBytes>, PoolError> {
         if let Some(image) = self.bytes.get() { return Ok(image.clone()); }
@@ -282,6 +288,7 @@ impl Base {
         frame::lz4_decode(self.bytes(Section::ColdHydration)?, &[], &mut hashes)?;
         let blocks = BindingBlocks::decode(self.bytes(Section::FastBindings)?, header.bindings, &hashes)?;
         let proof_at = proof_end - blocks.proofs.len();
+        let proof_end = proof_at + ProofColumn::decode(blocks.proofs)?.certs.len();
         let rows = FastRows::<FastColdRow>::decode(cold)?;
         let per = rows.len().div_ceil(super::image_workers().max(1)).max(1);
         crate::pool::scope(|scope| {
@@ -359,7 +366,12 @@ impl Base {
                     let (plan, tail) = external.split_at_checked(external_len).ok_or(invalid())?;
                     pieces(&mut chunks, index, &directory, None);
                     pieces(&mut chunks, plan, &[], search.map(|(at, end)| (at + old_len, end)));
-                    pieces(&mut chunks, tail, &proofs, None);
+                    // Shared reads and their numbers have no slot. Look for them near the same
+                    // place before the end of the old column.
+                    let shared = tail.len() - ProofColumn::decode(tail)?.certs.len();
+                    let (certs, shared) = tail.split_at(tail.len() - shared);
+                    pieces(&mut chunks, certs, &proofs, None);
+                    pieces(&mut chunks, shared, &[], search.map(|(at, end)| (end.saturating_sub(shared.len()).max(at), end)));
                 }
                 Section::FastColdIndex => pieces(&mut chunks, s.bytes, &rows, None),
                 Section::FastNames => pieces(&mut chunks, s.bytes, &names, None),

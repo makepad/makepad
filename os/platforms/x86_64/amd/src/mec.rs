@@ -15,7 +15,7 @@ use crate::mmu::AmdVmSpace;
 use crate::pci::AmdGpuFamily;
 use crate::pm4::Pm4Buf;
 use crate::regs::{cp, mec, RegBases};
-use crate::{poll, AmdError, GpuAlloc, GpuBuf};
+use crate::{wait_done, AmdError, GpuAlloc, GpuBuf};
 
 /// Ring size in dwords (16 KiB).
 pub const MEC_RING_DWORDS: usize = 4096;
@@ -152,6 +152,13 @@ impl MecQueue {
         off
     }
 
+    /// Empty again, for a MEC that was reset: what it had not finished counts as retired.
+    fn rewind(&mut self, alloc: &mut impl GpuAlloc) {
+        self.wptr_dwords = 0;
+        alloc.write_u64(&self.wb, 0, 0);
+        alloc.write_u64(&self.wb, FENCE_OFFSET, self.next_fence.wrapping_sub(1));
+    }
+
     pub fn completed_fence(&self, alloc: &impl GpuAlloc) -> u64 {
         alloc.read_u64(&self.wb, FENCE_OFFSET)
     }
@@ -200,7 +207,7 @@ impl MecQueue {
         seq: u64,
         timeout_ns: u64,
     ) -> Result<(), AmdError> {
-        if !poll(clock, timeout_ns, 1_000, || self.is_done(alloc, seq)) {
+        if !wait_done(clock, timeout_ns, || self.is_done(alloc, seq)) {
             return Err(AmdError::Timeout("MEC fence"));
         }
         Ok(())
@@ -233,6 +240,12 @@ impl MecEngine {
         self.high.is_idle(alloc) && self.low.is_idle(alloc)
     }
 
+    pub(crate) fn rewind(&mut self, alloc: &mut impl GpuAlloc) {
+        self.high.rewind(alloc);
+        self.low.rewind(alloc);
+        self.realtime_seq = 0;
+    }
+
     pub(crate) fn realtime_pending(&self, alloc: &impl GpuAlloc) -> bool {
         self.realtime_seq != 0 && !self.high.is_done(alloc, self.realtime_seq)
     }
@@ -244,6 +257,6 @@ pub(crate) enum MecState {
     Ready(MecEngine),
     /// Bring-up failed and the hardware released its buffers.
     Failed,
-    /// An HQD would not stop: its DMA stays pinned until device reset.
+    /// An HQD would not stop: its DMA stays pinned.
     Wedged,
 }

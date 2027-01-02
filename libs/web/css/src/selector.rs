@@ -2,6 +2,7 @@
 //! Selectors Level 4: grammar, specificity and a right-to-left matcher.
 
 use crate::tokenizer::{block_end, serialize, tokenize, Token};
+use makepad_compact_str::CompactStr;
 use std::fmt;
 
 pub use crate::nth_cache::sibling_index;
@@ -133,10 +134,10 @@ pub trait SelectorElement: Copy {
     fn is_popover_open(self) -> bool {
         false
     }
-    /// The element's own language from a source other than its `lang` /
-    /// `xml:lang` attributes (`None` to read those).
+    /// The element's own language. Documents with namespace information
+    /// override this to distinguish XML attributes from names containing a colon.
     fn lang(&self) -> Option<&str> {
-        None
+        self.attr("xml:lang").or_else(|| self.attr("lang"))
     }
     /// The document's language (HTTP `Content-Language`, `<meta http-equiv>`),
     /// used when no ancestor declares one (HTML §3.2.6.2).
@@ -201,7 +202,7 @@ pub struct SelectorList {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartSelector {
-    pub names: Vec<String>,
+    pub names: Vec<CompactStr>,
     pub state: Vec<SimpleSelector>,
 }
 
@@ -224,6 +225,8 @@ pub struct Compound {
     /// neighbour in the source); unused on the last.
     pub combinator: Combinator,
 }
+
+const _: () = assert!(std::mem::size_of::<Compound>() <= 32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combinator {
@@ -358,7 +361,7 @@ pub enum NsPrefix {
 /// none outside a sheet, so a prefix in `querySelector` stays an error.
 #[derive(Default)]
 pub(crate) struct Namespaces {
-    prefixes: std::collections::BTreeMap<String, NsPrefix>,
+    prefixes: std::collections::BTreeMap<CompactStr, NsPrefix>,
     default: Option<NsPrefix>,
 }
 
@@ -408,7 +411,7 @@ pub(crate) fn declare_namespace(prelude: &[Token]) -> bool {
     NAMESPACES.with(|n| {
         let mut n = n.borrow_mut();
         match prefix {
-            Some(prefix) => { n.prefixes.insert(prefix.to_owned(), ns); }
+            Some(prefix) => { n.prefixes.insert(prefix.into(), ns); }
             None => n.default = Some(ns),
         }
     });
@@ -424,8 +427,8 @@ pub(crate) fn namespace_preludes() -> Vec<Vec<Token>> {
     NAMESPACES.with(|n| {
         let n = n.borrow();
         let url = |ns: &NsPrefix| Token::String(match ns {
-            NsPrefix::Named(uri) => uri.to_string(),
-            _ => String::new(),
+            NsPrefix::Named(uri) => uri.clone().into(),
+            _ => CompactStr::new(),
         });
         n.default.iter().map(|ns| vec![url(ns)]).chain(n.prefixes.iter().map(|(prefix, ns)| {
             vec![Token::Ident(prefix.clone()), url(ns)]
@@ -446,17 +449,19 @@ pub(crate) fn default_namespace() -> NsPrefix {
 pub enum SimpleSelector {
     Universal(NsPrefix),
     /// Type name as written. Only HTML elements allow ASCII case folding.
-    Type(NsPrefix, String),
-    Id(String),
-    Class(String),
+    Type(NsPrefix, CompactStr),
+    Id(CompactStr),
+    Class(CompactStr),
     /// `name` is ASCII lowercase; `authored` is the name as written when that differs.
-    Attr { ns: NsPrefix, name: String, authored: Option<Box<str>>, op: AttrOp, value: String, case: AttrCase },
+    Attr { ns: NsPrefix, name: CompactStr, authored: Option<Box<str>>, op: AttrOp, value: CompactStr, case: AttrCase },
     Pseudo(PseudoClass),
     /// A pseudo-class written after the selector's pseudo-element
     /// (`::scroll-marker:target-current`): it tests the pseudo-element's
     /// state, never the originating element. Kept in the subject compound.
     PostPseudo(PseudoClass),
 }
+
+const _: () = assert!(std::mem::size_of::<SimpleSelector>() <= 96);
 
 /// One argument of `:has()`: a selector anchored at the `:has()` element
 /// by its leading combinator (descendant when none is written).
@@ -517,7 +522,7 @@ pub enum PseudoClass {
     /// `:has(<relative-selector-list>)`.
     Has(Vec<RelativeSelector>),
     /// `:lang(<language-range>#)`.
-    Lang(Vec<String>),
+    Lang(Vec<CompactStr>),
     /// `:dir(ltr | rtl)`.
     Dir(crate::style::Direction),
     /// `:fullscreen`.
@@ -530,10 +535,10 @@ pub enum PseudoClass {
     /// Whether a search highlight is the current match (CSS Pseudo 4 §3.5).
     SearchCurrent(bool),
     /// Functional pseudo-element argument, tested with the other pseudo state.
-    HighlightName(String),
+    HighlightName(CompactStr),
     Defined,
     AnimatedImage,
-    CustomState(String),
+    CustomState(CompactStr),
     /// `:heading` (empty levels) and `:heading(<integer>#)` (Selectors 5 §8.3): an `h1`-`h6` element.
     Heading(Vec<i32>),
     /// `:host-context(<compound>)`: a shadow host that it, or an ancestor of it, matches.
@@ -715,8 +720,57 @@ impl<'a> SelParser<'a> {
     }
 
     /// `forgiving`: an invalid selector is dropped instead of failing the list.
+    /// The tokens from here on, without what blocks and functions hold.
+    fn top_level(&self) -> impl Iterator<Item = &'a Token> {
+        let (t, mut i) = (self.t, self.pos);
+        std::iter::from_fn(move || {
+            let token = t.get(i)?;
+            i = crate::tokenizer::component_end(t, i);
+            Some(token)
+        })
+    }
+
+    // Rules keep their selectors, so the lists are sized for what the tokens spell.
+
+    fn selectors_ahead(&self) -> usize {
+        let commas = self.top_level().filter(|t| **t == Token::Comma).count();
+        if self.peek().is_some() { commas + 1 } else { 0 }
+    }
+
+    fn compounds_ahead(&self) -> usize {
+        let (mut n, mut gap) = (0, true);
+        for t in self.top_level().take_while(|t| **t != Token::Comma) {
+            if *t == Token::Whitespace || explicit_combinator(t).is_some() {
+                gap = true;
+            } else if std::mem::take(&mut gap) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// `::` starts a pseudo-element, which is no simple selector.
+    fn simples_ahead(&self) -> usize {
+        let mut n = usize::from(matches!(self.peek(), Some(Token::Ident(_) | Token::Delim('|' | '*'))));
+        let mut colons = 0;
+        for t in self.top_level() {
+            match t {
+                Token::Comma | Token::Whitespace => break,
+                t if explicit_combinator(t).is_some() => break,
+                Token::Colon => {
+                    colons += 1;
+                    continue;
+                }
+                Token::Delim('.' | '&') | Token::Hash { .. } | Token::LeftBracket => n += 1,
+                _ => {}
+            }
+            n += usize::from(std::mem::take(&mut colons) == 1);
+        }
+        n
+    }
+
     pub(crate) fn parse_list(&mut self, forgiving: bool) -> Result<SelectorList, CssError> {
-        let mut selectors = Vec::new();
+        let mut selectors = Vec::with_capacity(self.selectors_ahead());
         let mut after_comma = false;
         loop {
             self.skip_ws();
@@ -777,7 +831,7 @@ impl<'a> SelParser<'a> {
         }
         let mut pseudo_element = None;
         let (mut slotted, mut part) = (None, None);
-        let mut parts: Vec<Compound> = Vec::new();
+        let mut parts: Vec<Compound> = Vec::with_capacity(self.compounds_ahead());
         let first = self.parse_compound(&mut pseudo_element, &mut slotted, &mut part)?;
         parts.push(Compound { simples: first, combinator: Combinator::Descendant });
         loop {
@@ -859,7 +913,7 @@ impl<'a> SelParser<'a> {
         slotted: &mut Option<Compound>,
         part: &mut Option<Box<PartSelector>>,
     ) -> Result<Vec<SimpleSelector>, CssError> {
-        let mut simples = Vec::new();
+        let mut simples = Vec::with_capacity(self.simples_ahead());
         if matches!(self.peek(), Some(Token::Ident(_) | Token::Delim('|' | '*'))) {
             let default = if self.grammar == Grammar::Query { || NsPrefix::Any } else { default_namespace };
             let (ns, name, rest) = qualified_name(&self.t[self.pos..], default, self.grammar)
@@ -924,7 +978,7 @@ impl<'a> SelParser<'a> {
                                 let (args, _) = self.take_block();
                                 let arg = crate::shorthand::trim(args);
                                 let name = crate::effects::custom_ident(arg, &[]).ok_or_else(|| self.error())?;
-                                simples.push(SimpleSelector::PostPseudo(PseudoClass::HighlightName(name.to_owned())));
+                                simples.push(SimpleSelector::PostPseudo(PseudoClass::HighlightName(name.into())));
                                 *pseudo_element = Some(PseudoElement::Highlight);
                             }
                             _ => {
@@ -1004,11 +1058,11 @@ fn parse_attr(inner: &[Token], grammar: Grammar) -> Option<SimpleSelector> {
         (name.clone(), None)
     } else {
         let authored = name.bytes().any(|b| b.is_ascii_uppercase()).then(|| name.as_str().into());
-        (name.to_ascii_lowercase(), authored)
+        (crate::values::lowercase(name).into(), authored)
     };
     let rest = crate::shorthand::trim(rest);
     if rest.is_empty() {
-        return Some(SimpleSelector::Attr { ns, name, authored, op: AttrOp::Exists, value: String::new(), case: AttrCase::Default });
+        return Some(SimpleSelector::Attr { ns, name, authored, op: AttrOp::Exists, value: CompactStr::new(), case: AttrCase::Default });
     }
     let (op, after) = match rest {
         [Token::Delim('='), after @ ..] => (AttrOp::Equals, after),
@@ -1024,7 +1078,7 @@ fn parse_attr(inner: &[Token], grammar: Grammar) -> Option<SimpleSelector> {
     let value = match val_tok {
         Token::Ident(v) | Token::String(v) => v.clone(),
         other @ (Token::Number { .. } | Token::Dimension { .. }) if grammar != Grammar::Query => {
-            serialize(std::slice::from_ref(other))
+            serialize(std::slice::from_ref(other)).into()
         }
         _ => return None,
     };
@@ -1056,8 +1110,8 @@ pub(crate) fn parse_an_plus_b(tokens: &[Token]) -> Option<(i32, i32)> {
     // `n` dimensions and idents: `2n`, `-n`, `n-3` (`-` ends the name), `2n-`.
     let a_of = |num: Option<f32>, unit: &str, neg: bool| -> Option<(i32, Option<i32>, bool)> {
         let a = match num { Some(v) => int(v)?, None if neg => -1, None => 1 };
-        let u = unit.to_ascii_lowercase();
-        match u.as_str() {
+        let u = crate::values::lowercase(unit);
+        match &*u {
             "n" => Some((a, None, false)),
             "n-" => Some((a, None, true)),
             _ => u.strip_prefix("n-").and_then(digits).map(|b| (a, Some(-b), false)),

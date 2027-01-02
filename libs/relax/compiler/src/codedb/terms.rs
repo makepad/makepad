@@ -140,7 +140,7 @@ impl Encoder<'_> {
             ConstKind::Value(value) => {
                 out.code.push(3);
                 self.put_ty(value.ty, out)?;
-                match value.valtree.kind() {
+                match value.valtree.kind(self.tys) {
                     ValTreeKind::Leaf(x) => { out.code.push(0); x.size().put(&mut out.code)?; x.to_bits(x.size()).put(&mut out.code)?; }
                     ValTreeKind::Branch(all) => { out.code.push(1); self.each(all, out, |c, out| self.put_const(c, out))?; }
                 }

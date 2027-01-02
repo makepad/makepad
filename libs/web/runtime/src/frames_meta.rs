@@ -74,11 +74,6 @@ fn checkpoint(h: &mut WebHost, iframe: NodeId, parser_inserted: bool, done: bool
 /// A parser step may have consumed the entire head and body before yielding to the host.
 pub(crate) fn parser_meta_checkpoint(h: &mut WebHost, iframe: NodeId, done: bool) {
     checkpoint(h, iframe, true, done);
-    // `document.close()` ends an opened document without the frame load that follows its
-    // `<meta http-equiv=refresh>`; every other end of parsing leaves a parser or an XML document.
-    let closed = done && h.frames.by_iframe.get(&iframe)
-        .is_some_and(|f| f.active && f.parser.is_none() && !h.documents.xml.contains(&f.doc));
-    if closed { crate::frames_nav::follow_frame_refresh(h, iframe); }
 }
 
 pub(crate) fn latch_responsive_meta(h: &mut WebHost, iframe: NodeId) {

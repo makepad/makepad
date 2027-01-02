@@ -213,7 +213,7 @@ impl Subtree<'_> {
         // A mask's source and content finish in separate targets. Clip shapes
         // and mask luminance apply on the composite draw, also on a cache hit.
         let mut params = DepHasher::new().value(spec.kind).value(self.source)
-            .value(self.tile.map(|tile| tile.cell)).value(spec.stages.len());
+            .value(self.tile.map(|tile| (tile.cell, tile.ground))).value(spec.stages.len());
         for stage in &spec.stages {
             params = match stage {
                 FxStage::Svg(_) => return None,
@@ -251,6 +251,10 @@ impl Subtree<'_> {
         params = crops(params, spec, inner)?;
         origins.clear();
         let mut current = self.id;
+        // A tile is no layer of the plan: the groups in it count from its first.
+        let base = if self.tile.is_none() { self.id } else {
+            self.ops.iter().find_map(|op| if let PlanOp::BeginLayer(id) = op { Some(*id) } else { None }).unwrap_or(0)
+        };
         let mut deps = DepHasher::new().word(ink.head.doc_incarnation).word(ink.head.nav_epoch)
             .value(ink.head.surface_id).word(dpi.to_bits()).rect(shift(spec.extent, inner));
         let mut resources = DepHasher::new();
@@ -267,13 +271,14 @@ impl Subtree<'_> {
                 }
                 PlanOp::BeginLayer(id) if nested => {
                     let child = &self.plan.layers[*id as usize];
-                    if child.parent != Some(current) || !child.stages.is_empty() || child.shape.is_some()
+                    let outer = self.tile.is_some() && origins.is_empty();
+                    if !outer && child.parent != Some(current) || !child.stages.is_empty() || child.shape.is_some()
                         || !matches!(child.kind, LayerKind::Blend(_) | LayerKind::Mask | LayerKind::Opacity | LayerKind::Isolate)
                     { return None; }
                     // Snap in the very same parent grid as begin_layer. The child's
                     // translated origin can round differently from its parent's.
                     let (pass, origin) = DisplayListPainter::prepare_layer(child, inner, dpi);
-                    deps = deps.word(6).value(id.checked_sub(self.id)?).value(child.kind)
+                    deps = deps.word(6).value(id.checked_sub(base)?).value(child.kind)
                         .value(child.luminance).floats(&[child.opacity]);
                     deps = clipped(target(deps, pass.rect, pass.px), child.outer_clip, inner);
                     deps = crops(deps, child, origin)?;
@@ -282,12 +287,12 @@ impl Subtree<'_> {
                     continue;
                 }
                 PlanOp::EndLayer(id) if nested && *id == current => {
-                    deps = deps.word(7).value(id.checked_sub(self.id)?);
+                    deps = deps.word(7).value(id.checked_sub(base)?);
                     (current, inner) = origins.pop()?;
                     continue;
                 }
                 PlanOp::MaskSource(id) if nested && *id == current => {
-                    deps = deps.word(8).value(id.checked_sub(self.id)?);
+                    deps = deps.word(8).value(id.checked_sub(base)?);
                     continue;
                 }
                 PlanOp::Draw(draw) => draw,
@@ -307,10 +312,16 @@ impl Subtree<'_> {
                 wt::DisplayItem::DrawCanvas { canvas, .. } => Generation::Picture { revision: self.resources.canvas(*canvas)?.generation, inset: false },
                 _ => self.generation(draw.item, &mut background)?,
             };
-            if matches!(generation, Generation::Svg { raster: true, .. }) { return None; }
-            pins_bitmap |= matches!(generation, Generation::Picture { .. });
-            resources = resources.value(generation);
             let xf = Affine::translation(inner.x, inner.y).then_inner(&draw.transform);
+            if matches!(generation, Generation::Svg { raster: true, .. }) {
+                // The size of a raster follows the budget, unless every budget has room for it.
+                let wt::DisplayItem::DrawSvg { rect, .. } = item else { return None };
+                let side = |v: f32| f64::from(v) * f64::from(xf.raster_scale()) * dpi;
+                let (w, h) = (side(rect.width), side(rect.height));
+                if !(w <= 4096. && h <= 4096.) { return None; }
+            }
+            pins_bitmap |= matches!(generation, Generation::Picture { .. } | Generation::Svg { raster: true, .. });
+            resources = resources.value(generation);
             deps = deps.word(4).value(local).floats(&[xf.a, xf.b, xf.c, xf.d, xf.tx, xf.ty, draw.opacity])
                 .value((draw.on_grid, draw.pixelated));
             deps = match &draw.matrix {
@@ -358,6 +369,7 @@ struct LayerKey {
     root: Descriptor,
     inner: wt::Point,
     dpi: f64,
+    ground: Option<wt::Color>,
     ops: Vec<PlanOp>,
     children: HashMap<u32, Descriptor>,
     planes: Vec<crate::paint_plan::PlanePlan>,
@@ -411,12 +423,13 @@ impl LayerKey {
             }
         }
         let list = tree.shared.cloned().unwrap_or_else(|| SharedList::View(Rc::new(snapshot)));
-        Some(Self { list, id: tree.id, root, inner, dpi, ops, children, planes, ink, budget })
+        let ground = tree.tile.and_then(|tile| tile.ground);
+        Some(Self { list, id: tree.id, root, inner, dpi, ground, ops, children, planes, ink, budget })
     }
 
     fn matches(&self, tree: &Subtree, inner: wt::Point, dpi: f64, stats: &PaintStats) -> bool {
         let spec = tree.spec();
-        if self.dpi != dpi || self.ops.len() != tree.ops.len() || !self.root.matches(spec, tree, self, true)
+        if self.dpi != dpi || self.ground != tree.tile.and_then(|tile| tile.ground) || self.ops.len() != tree.ops.len() || !self.root.matches(spec, tree, self, true)
             || self.budget.is_some_and(|b| b != (stats.texels_left, stats.passes_left))
         { return false; }
         // Compare in target space, including the fractional device-pixel phase. Nested
@@ -870,9 +883,10 @@ mod tests {
             plan_full_into(&list, viewport_of(&list), Default::default(), &mut plan, None);
             let mut stats = plan.stats;
             stats.passes_left = 1;
-            assert!(scroll_tiles(&list, &plan, wt::Point::ZERO, 1., &mut stats).is_none());
+            assert!(scroll_tiles(&list, &plan, wt::Point::ZERO, 1., false, &mut stats).is_none());
             let mut stats = plan.stats;
-            let tiles = scroll_tiles(&list, &plan, wt::Point::ZERO, 1., &mut stats).unwrap();
+            let (tiles, whole) = scroll_tiles(&list, &plan, wt::Point::ZERO, 1., false, &mut stats).unwrap();
+            assert!(whole);
             assert_eq!(stats.layer_texels, 2 * 512 * 512);
             assert_eq!(tiles[0].ops.len(), 1);
             let tile = &tiles[1];

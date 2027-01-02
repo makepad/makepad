@@ -15,7 +15,7 @@ impl MediaDecodeBackend for Demuxed {
     fn capabilities(&self) -> MediaCodecSupport {
         let video = CodecCapability { supported: true, hardware: false, max_width: 3840, max_height: 2160, ten_bit: false };
         MediaCodecSupport {
-            h264: video.clone(), hevc: CodecCapability::default(), vp9: video, av1: CodecCapability::default(),
+            h264: video.clone(), hevc: CodecCapability::default(), vp8: CodecCapability::default(), vp9: video, av1: CodecCapability::default(),
             aac: true, opus: true, vorbis: true, mp3: true, flac: true,
         }
     }

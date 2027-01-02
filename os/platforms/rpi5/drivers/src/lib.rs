@@ -9,10 +9,12 @@
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
+pub mod bringup;
 pub mod dma;
 pub mod gem_eth;
 pub mod gpio_clk;
 pub mod msix;
+pub mod net;
 pub mod pcie;
 pub mod pcie_nvme;
 pub mod phy_bcm54213;

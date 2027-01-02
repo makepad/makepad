@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Static positions and containing blocks for out-of-flow grid children.
 
+use makepad_compact_str::CompactStr;
 use crate::bfc::Inner;
 use crate::box_tree::BoxNode;
 use crate::grid_place::GridAbsInfo;
@@ -13,7 +14,7 @@ use std::ops::Range;
 
 pub(crate) fn grid_abspos<'a>(
     inner: &mut Inner<'a>, b: &'a BoxNode<'a>, x: &Positions, y: &Positions,
-    used: crate::grid::UsedGridTracks, explicit: [Range<usize>; 2], names: [Vec<(String, usize)>; 2], padding: EdgeSizes,
+    used: crate::grid::UsedGridTracks, explicit: [Range<usize>; 2], names: [Vec<(CompactStr, usize)>; 2], padding: EdgeSizes,
     inline: subgrid::InlineGroups,
 ) {
     let bs = &b.style.box_style;

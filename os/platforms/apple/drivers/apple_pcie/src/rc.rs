@@ -142,6 +142,8 @@ struct Port<M: Mmio> {
     quiesced: bool,
     /// The requester id this driver put in each `RID2SID` slot.
     slots: [Option<u16>; port::RID2SID_MAX_ENTRIES],
+    /// The Gen4 message vectors in use, one bit each.
+    msi_vectors: u32,
 }
 
 /// What `attach_dma` / `enable_msi` set up for an endpoint, for `detach_endpoint`.
@@ -149,6 +151,8 @@ struct Port<M: Mmio> {
 struct Binding {
     slot: Option<usize>,
     msi: Option<u16>,
+    /// A vector of the endpoint's own port ([`ApplePcie::enable_gen4_msi`]).
+    port_msi: Option<u8>,
 }
 
 /// A 256-bit set of bus numbers.
@@ -193,7 +197,7 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         if !msi_ok || ports.len() > MAX_PORTS || cfg.bus_start >= cfg.bus_end || ports.iter().any(|(i, _)| *i >= 32) {
             return Err(HalError::InvalidArg);
         }
-        let mut ports: Vec<Port<M>> = ports.into_iter().map(|(index, mmio)| Port { index, mmio, state: PortState::Disabled, quiesced: false, slots: [None; port::RID2SID_MAX_ENTRIES] }).collect();
+        let mut ports: Vec<Port<M>> = ports.into_iter().map(|(index, mmio)| Port { index, mmio, state: PortState::Disabled, quiesced: false, slots: [None; port::RID2SID_MAX_ENTRIES], msi_vectors: 0 }).collect();
         ports.sort_by_key(|p| p.index);
         if ports.windows(2).any(|w| w[0].index == w[1].index) {
             return Err(HalError::InvalidArg);
@@ -482,19 +486,7 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
                     let at = u16::from(d.msix_cap) + 2;
                     cfg.write16(at, cfg.read16(at) & !MSIX_CTRL_ENABLE);
                 }
-                let at = u16::from(d.msi_cap);
-                // One vector: Multiple Message Enable (bits 6:4) stays 0.
-                let ctrl = cfg.read16(at + 2) & !(MSI_CTRL_ENABLE | 0x70);
-                cfg.write16(at + 2, ctrl);
-                cfg.write32(at + 4, doorbell as u32);
-                let data_at = if ctrl & MSI_CTRL_64BIT != 0 {
-                    cfg.write32(at + 8, (doorbell >> 32) as u32);
-                    at + 12
-                } else {
-                    at + 8
-                };
-                cfg.write16(data_at, vector);
-                cfg.write16(at + 2, ctrl | MSI_CTRL_ENABLE);
+                self.program_msi(d, vector);
             }
         }
         cfg.write16(PCI_COMMAND, cfg.read16(PCI_COMMAND) | PCI_CMD_INTX_DISABLE);
@@ -507,32 +499,94 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
     pub fn enable_gen4_polled_msi_sink(&mut self, ep_idx: usize) -> Result<(), HalError> {
         let ep = *self.endpoints.get(ep_idx).ok_or(HalError::InvalidArg)?;
         let pos = self.port_pos(ep.port_index).ok_or(HalError::NotFound)?;
+        let target = u8::try_from(usize::from(ep.port_index) * MAX_MSI_VECTORS).map_err(|_| HalError::Unsupported)?;
+        self.route_gen4_msi(pos, &ep.desc, target);
+        Ok(())
+    }
+
+    /// As [`Self::enable_gen4_polled_msi_sink`], over a vector of the endpoint's own, and returns
+    /// the AIC line it raises. Every port has [`MAX_MSI_VECTORS`] lines in a row from `aic_base`,
+    /// in port order; `count` is how many the platform describes. A port beyond them, or an
+    /// endpoint without MSI, is refused before any register is touched.
+    pub fn enable_gen4_msi(&mut self, ep_idx: usize, aic_base: u32, count: u32) -> Result<u32, HalError> {
+        let ep = *self.endpoints.get(ep_idx).ok_or(HalError::InvalidArg)?;
+        let pos = self.port_pos(ep.port_index).ok_or(HalError::NotFound)?;
+        if self.port_state(ep.port_index) == PortState::Disabled {
+            return Err(HalError::Io);
+        }
+        let first = u32::from(ep.port_index) * MAX_MSI_VECTORS as u32;
+        if self.cfg.gen != RcGen::Gen4 || ep.desc.msi_cap == 0 || aic_base == 0 || first + MAX_MSI_VECTORS as u32 > count {
+            return Err(HalError::Unsupported);
+        }
+        let first = u8::try_from(first).map_err(|_| HalError::Unsupported)?;
+        let last = u32::from(first) + MAX_MSI_VECTORS as u32 - 1;
+        aic_base.checked_add(last).ok_or(HalError::InvalidArg)?;
+        let target = match self.bindings[ep_idx].port_msi {
+            Some(target) => target,
+            None => {
+                let used = &mut self.ports[pos].msi_vectors;
+                let free = used.trailing_ones() as u8;
+                if usize::from(free) >= MAX_MSI_VECTORS {
+                    return Err(HalError::OutOfMemory);
+                }
+                *used |= 1 << free;
+                let target = first + free;
+                self.bindings[ep_idx].port_msi = Some(target);
+                target
+            }
+        };
+        self.route_gen4_msi(pos, &ep.desc, target);
+        Ok(aic_base + u32::from(target))
+    }
+
+    /// What the port of an endpoint with a message vector says about it: `INTSTAT`, `MSICFG`,
+    /// the doorbell and the vector's map entry.
+    pub fn gen4_msi_state(&self, ep_idx: usize) -> Option<[u32; 4]> {
+        let target = self.bindings.get(ep_idx)?.port_msi?;
+        let p = &self.ports[self.port_pos(self.endpoints[ep_idx].port_index)?];
+        (!p.quiesced).then(|| [port::INTSTAT, port::MSICFG, port::GEN4_MSIADDR, port::gen4_msimap_reg(target)].map(|reg| p.mmio.r32(reg)))
+    }
+
+    /// The port's side first, so the endpoint's first message finds its way. `target` counts over
+    /// all ports: it is the message data, the index of the map entry and the vector that raises.
+    fn route_gen4_msi(&self, pos: usize, desc: &PciDeviceDesc, target: u8) {
         let doorbell = self.cfg.msi_doorbell;
         if self.cfg.gen == RcGen::Gen4 {
             let r = &self.ports[pos].mmio;
             r.w32(port::INTMSK, u32::MAX);
             r.w32(port::GEN4_MSIADDR, doorbell as u32);
             r.w32(port::GEN4_MSIADDR_HI, (doorbell >> 32) as u32);
-            r.w32(port::GEN4_MSIMAP_BASE, port::GEN4_MSIMAP_ENABLE);
+            r.w32(port::gen4_msimap_reg(target), port::GEN4_MSIMAP_ENABLE | u32::from(target));
             r.w32(port::MSICFG, port::MSICFG_EN);
         }
-        let cfg = self.config(ep.desc.addr);
+        let cfg = self.config(desc.addr);
         cfg.write16(PCI_COMMAND, cfg.read16(PCI_COMMAND) | PCI_CMD_INTX_DISABLE);
-        if ep.desc.msi_cap != 0 {
-            let at = u16::from(ep.desc.msi_cap);
-            let ctrl = cfg.read16(at + 2) & !(MSI_CTRL_ENABLE | 0x70);
-            cfg.write16(at + 2, ctrl);
-            cfg.write32(at + 4, doorbell as u32);
-            let data_at = if ctrl & MSI_CTRL_64BIT != 0 {
-                cfg.write32(at + 8, (doorbell >> 32) as u32);
-                at + 12
-            } else {
-                at + 8
-            };
-            cfg.write16(data_at, 0);
-            cfg.write16(at + 2, ctrl | MSI_CTRL_ENABLE);
+        if desc.msi_cap != 0 {
+            if desc.msix_cap != 0 {
+                let at = u16::from(desc.msix_cap) + 2;
+                cfg.write16(at, cfg.read16(at) & !MSIX_CTRL_ENABLE);
+            }
+            self.program_msi(desc, u16::from(target));
         }
-        Ok(())
+    }
+
+    /// Points the endpoint's MSI capability at the doorbell and enables one vector.
+    fn program_msi(&self, desc: &PciDeviceDesc, vector: u16) {
+        let cfg = self.config(desc.addr);
+        let doorbell = self.cfg.msi_doorbell;
+        let at = u16::from(desc.msi_cap);
+        // One vector: Multiple Message Enable (bits 6:4) stays 0.
+        let ctrl = cfg.read16(at + 2) & !(MSI_CTRL_ENABLE | 0x70);
+        cfg.write16(at + 2, ctrl);
+        cfg.write32(at + 4, doorbell as u32);
+        let data_at = if ctrl & MSI_CTRL_64BIT != 0 {
+            cfg.write32(at + 8, (doorbell >> 32) as u32);
+            at + 12
+        } else {
+            at + 8
+        };
+        cfg.write16(data_at, vector);
+        cfg.write16(at + 2, ctrl | MSI_CTRL_ENABLE);
     }
 
     /// Disables bus mastering and clears the endpoint's `PORT_RID2SID` entry on teardown/kexec.
@@ -555,6 +609,12 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         if let (Some(slot), Some(pos)) = (binding.slot, self.port_pos(ep.port_index)) {
             if !self.ports[pos].quiesced {
                 self.clear_rid2sid(pos, slot);
+            }
+        }
+        if let (Some(target), Some(p)) = (binding.port_msi, self.ports.iter_mut().find(|p| p.index == ep.port_index)) {
+            p.msi_vectors &= !(1 << (usize::from(target) % MAX_MSI_VECTORS));
+            if !p.quiesced {
+                p.mmio.w32(port::gen4_msimap_reg(target), 0);
             }
         }
         if let Some(v) = binding.msi {

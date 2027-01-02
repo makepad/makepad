@@ -409,18 +409,17 @@ fn forwarders_redirect_direct_calls_but_preserve_cycles_and_addresses() {
         let mut f = Func::new("wrapper".into(), 0);
         let x = f.vreg(Cls::I);
         let r = f.vreg(Cls::I);
-        f.params.push(x);
-        f.rets.push(Cls::I);
+        f.params.push(x.into());
+        f.push_ret(Cls::I);
         f.block();
-        f.blocks[0].insts.push(Inst::Call(Callee::Fn(to), vec![x], vec![r]));
-        f.blocks[0].pos.push(0);
-        f.blocks[0].term = Term::Ret(vec![r]);
+        let call = f.ops.call(Callee::Fn(to), [x], [r]);
+        f.blocks.at_mut(0).push(call, 0);
+        f.blocks[0].term = Term::Ret1(r);
         f
     };
     let mut root = wrapper(1);
     let addr = root.vreg(Cls::I);
-    root.blocks[0].insts.push(Inst::FnAddr(addr, 1));
-    root.blocks[0].pos.push(0);
+    root.blocks.at_mut(0).push(Inst::FnAddr(addr, 1), 0);
     let funcs = [(0, root), (1, wrapper(2)), (2, wrapper(3)),
         (3, wrapper(4)), (4, wrapper(5)), (5, wrapper(4)), (6, wrapper(7)), (7, wrapper(4))];
     let mut graph = graph::Graph::default();
@@ -430,63 +429,60 @@ fn forwarders_redirect_direct_calls_but_preserve_cycles_and_addresses() {
     }
     assert!(!graph.collapse(|id| id == 3).is_empty());
     let (_, funcs) = graph.finish(1);
-    assert!(matches!(funcs[&0].blocks[0].insts[0], Inst::Call(Callee::Fn(3), ..)));
-    assert!(matches!(funcs[&0].blocks[0].insts[1], Inst::FnAddr(_, 1)));
+    assert!(matches!(funcs[&0].ops.as_call(&funcs[&0].blocks.insts(0)[0]), Some(relax_backend::rir::CallRef { callee: Callee::Fn(3), .. })));
+    assert!(matches!(funcs[&0].blocks.insts(0)[1], Inst::FnAddr(_, 1)));
     for (from, to) in [(4, 5), (5, 4), (6, 7), (7, 4)] {
-        assert!(matches!(funcs[&from].blocks[0].insts[0], Inst::Call(Callee::Fn(id), ..) if id == to));
+        assert!(matches!(funcs[&from].ops.as_call(&funcs[&from].blocks.insts(0)[0]), Some(relax_backend::rir::CallRef { callee: Callee::Fn(id), .. }) if id == to));
     }
 }
 
 #[test]
 fn private_aggregate_calls_require_a_fresh_partial_result_and_private_argument() {
-    use relax_backend::rir::{Callee, Cls, IOp, Mem, Term, U32};
+    use relax_backend::rir::{any_call, CALL_SRET, Callee, Cls, IOp, Mem, NOALIAS, OWNED, Term, U32};
     use super::super::abi_opt;
     let word = Mem::Int(4, false);
     let mut g = Func::new("maybe".into(), 0);
     let [p, a, tag, field, value] = std::array::from_fn(|_| g.vreg(Cls::I));
-    g.params = vec![p, a, tag];
-    g.sret = Some(p);
-    g.owned.push(a);
-    g.noalias = vec![p, a];
-    g.deref.push((a, 8));
+    g.set_params([p, a, tag]);
+    g.set_sret(Some(p));
+    g.mark(a, OWNED);
+    for v in [p, a] { g.mark(v, NOALIAS); }
+    g.set_deref(a, 8);
     for _ in 0..3 { g.block(); }
-    g.blocks[0].insts = vec![Inst::Store(Mem::Int(1, false), p, 0, tag)];
+    g.blocks.at_mut(0).set_insts(vec![Inst::Store(Mem::Int(1, false), p, 0, tag)], 0);
     g.blocks[0].term = Term::Branch(tag, 1, 2);
-    g.blocks[1].insts = vec![Inst::IBinI(IOp::Add, U32, field, a, 4), Inst::Load(word, value, field, 0),
-        Inst::Store(word, p, 4, value)];
-    g.blocks[1].term = Term::Ret(vec![]);
-    g.blocks[2].term = Term::Ret(vec![]);
-    for b in &mut g.blocks { b.pos.resize(b.insts.len(), 0); }
+    g.blocks.at_mut(1).set_insts(vec![Inst::IBinI(IOp::Add, U32, field, a, 4), Inst::Load(word, value, field, 0),
+        Inst::Store(word, p, 4, value)], 0);
+    g.blocks[1].term = Term::Ret0;
+    g.blocks[2].term = Term::Ret0;
 
     let mut f = Func::new("caller".into(), 0);
     let [dst, src, tag, x, y] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![tag];
-    f.rets = vec![Cls::I, Cls::I];
+    f.set_params([tag]);
+    f.set_rets([Cls::I, Cls::I]);
     let r = f.slot(8, 4);
     let s = f.slot(8, 4);
-    f.slots[r as usize].ret = true;
-    f.slots[s as usize].arg = true;
-    f.sret_callees.push(1);
+    f.slots[r as usize].set_ret(true);
+    f.slots[s as usize].set_arg(true);
     f.block();
-    f.blocks[0].insts = vec![Inst::SlotAddr(dst, r), Inst::SlotAddr(src, s),
-        Inst::Store(word, src, 4, tag), Inst::Call(Callee::Fn(1), vec![dst, src, tag], vec![]),
-        Inst::Load(Mem::Int(1, false), x, dst, 0), Inst::Load(word, y, dst, 4)];
-    f.blocks[0].pos = vec![0; 6];
-    f.blocks[0].term = Term::Ret(vec![x, y]);
+    f.blocks.at_mut(0).set_insts(vec![Inst::SlotAddr(dst, r), Inst::SlotAddr(src, s),
+        Inst::Store(word, src, 4, tag), f.ops.call_with(Callee::Fn(1), CALL_SRET, &[dst, src, tag], &[]),
+        Inst::Load(Mem::Int(1, false), x, dst, 0), Inst::Load(word, y, dst, 4)], 0);
+    f.blocks[0].term = Term::Ret2([x, y]);
 
     let mut rejected = BTreeMap::from([(0, Box::new(f.clone())), (1, Box::new(g.clone()))]);
     let bad = rejected.get_mut(&0).unwrap();
-    bad.slots[s as usize].arg = false;
-    bad.blocks[0].insts.insert(3, Inst::Store(word, dst, 4, tag));
-    bad.blocks[0].pos.push(0);
+    bad.slots[s as usize].set_arg(false);
+    bad.blocks.at_mut(0).insert(3, Inst::Store(word, dst, 4, tag), 0);
     abi_opt::promote(&mut rejected, &HashSet::from([0]), 2, 2, |_| {});
-    assert_eq!(rejected[&1].params, g.params);
+    assert_eq!(rejected[&1].params.iter().map(|p| p.key()).collect::<Vec<_>>(), g.params.iter().map(|p| p.key()).collect::<Vec<_>>());
 
     let mut funcs = BTreeMap::from([(0, Box::new(f)), (1, Box::new(g))]);
     abi_opt::promote(&mut funcs, &HashSet::from([0]), 2, 2, |_| {});
-    assert_eq!(funcs[&1].rets, [Cls::I, Cls::I]);
-    assert!(funcs[&1].owned.is_empty() && funcs[&1].sret.is_none());
-    assert!(funcs[&0].sret_callees.is_empty());
+    assert_eq!(funcs[&1].rets(), [Cls::I, Cls::I]);
+    assert!(!funcs[&1].any_marked(OWNED) && funcs[&1].sret().is_none());
+    let calls: Vec<_> = funcs[&0].blocks.iter().flat_map(|b| b.insts).filter(|i| matches!(i, any_call!())).collect();
+    assert!(!calls.is_empty() && calls.iter().all(|i| !funcs[&0].ops.as_call(i).unwrap().sret()));
     let mut m = wasm::Module::new(wasm::Options { compressed_data: true, sp0: true, ..Default::default() });
     for (&id, f) in &funcs {
         f.verify().unwrap();
@@ -515,15 +511,14 @@ fn check_table_adapter(calls: usize) {
     let x = target.vreg(Cls::I);
     let y = target.vreg(Cls::I);
     let value = target.vreg(Cls::I);
-    target.params = vec![x, y];
-    target.rets.push(Cls::I);
+    target.set_params([x, y]);
+    target.push_ret(Cls::I);
     target.block();
     target.blocks[0].term = Term::Branch(y, 1, 2);
     for inst in [Inst::Iconst(value, -9), Inst::Conv(Conv::IntToInt(I32), value, x)] {
         let b = target.block() as usize;
-        target.blocks[b].insts.push(inst);
-        target.blocks[b].pos.push(0);
-        target.blocks[b].term = Term::Ret(vec![value]);
+        target.blocks.at_mut(b).push(inst, 0);
+        target.blocks[b].term = Term::Ret1(value);
     }
 
     let mut caller = Func::new("caller".into(), 0);
@@ -531,20 +526,21 @@ fn check_table_adapter(calls: usize) {
     let y = caller.vreg(Cls::I);
     let fp = caller.vreg(Cls::I);
     let zero = caller.vreg(Cls::I);
-    caller.params = vec![x, y, fp];
-    caller.rets.push(Cls::I);
+    caller.set_params([x, y, fp]);
+    caller.push_ret(Cls::I);
     caller.block();
-    caller.blocks[0].insts.push(Inst::Iconst(zero, 0));
+    caller.blocks.at_mut(0).push(Inst::Iconst(zero, 0), 0);
     let mut arg = x;
     for _ in 0..calls {
         let r = caller.vreg(Cls::I);
-        caller.blocks[0].insts.push(Inst::Call(Callee::Fn(1), vec![arg, zero], vec![r]));
+        let call = caller.ops.call(Callee::Fn(1), [arg, zero], [r]);
+        caller.blocks.at_mut(0).push(call, 0);
         arg = r;
     }
     let ret = caller.vreg(Cls::I);
-    caller.blocks[0].insts.push(Inst::Call(Callee::Indirect(fp), vec![arg, y], vec![ret]));
-    caller.blocks[0].pos = vec![0; calls + 2];
-    caller.blocks[0].term = Term::Ret(vec![ret]);
+    let call1 = caller.ops.call(Callee::Indirect(fp), [arg, y], [ret]);
+    caller.blocks.at_mut(0).push(call1, 0);
+    caller.blocks[0].term = Term::Ret1(ret);
     caller.verify().unwrap();
     target.verify().unwrap();
     let mut m = wasm::Module::new(wasm::Options { compressed_data: true, ..Default::default() });
@@ -567,12 +563,12 @@ fn check_table_adapter(calls: usize) {
 #[test]
 fn unresolved_edges_remove_stale_trace() {
     isolated_test!(unresolved_edges_remove_stale_trace);
-    use relax_backend::rir::{Callee, Inst, Term};
+    use relax_backend::rir::{Callee, Term};
     let mut f = Func::new("root".into(), 0);
     let b = f.block() as usize;
-    f.blocks[b].insts.push(Inst::Call(Callee::Fn(4), vec![], vec![]));
-    f.blocks[b].pos.push(0);
-    f.blocks[b].term = Term::Ret(vec![]);
+    let call = f.ops.call(Callee::Fn(4), [], []);
+    f.blocks.at_mut(b).push(call, 0);
+    f.blocks[b].term = Term::Ret0;
     let mut m = wasm::Module::new(wasm::Options { untraced_import: false, ..Default::default() });
     m.add_func(2, &f);
     m.table_index(7);

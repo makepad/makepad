@@ -102,10 +102,33 @@ mod unix {
 mod imp {
     pub use super::unix::{get, key_create};
 
-    #[cfg(not(relax))]
+    #[cfg(all(not(relax), not(all(feature = "makepados", makepad_os))))]
     thread_local! {
         /// this thread's block (static TLS: JIT code reads it at fs:[env.tls_key])
         static TLS_BLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(all(not(relax), not(all(feature = "makepados", makepad_os))))]
+    fn set_cell(b: u64) { TLS_BLOCK.with(|c| c.set(b)); }
+
+    /// MakepadOS keeps the block in a word of the thread's control block instead: a linked slab
+    /// has the offset in its instructions, and this image's own thread-locals move with every build.
+    #[cfg(all(not(relax), feature = "makepados", makepad_os))]
+    fn set_cell(b: u64) {
+        // SAFETY: the kernel gives every thread of the image a control block, whose word at this
+        // offset is Relax's alone (std_shim `JIT_TCB_TLS_BLOCK`).
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("mov qword ptr fs:[{o}], {b}", o = const super::makepados_block_offset(true), b = in(reg) b,
+                options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let tp: u64;
+            core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
+            (tp.wrapping_add_signed(super::makepados_block_offset(false)) as *mut u64).write(b)
+        };
     }
 
     #[cfg(not(relax))]
@@ -113,12 +136,15 @@ mod imp {
         unsafe {
             super::unix::pthread_setspecific(key as usize, b);
         }
-        TLS_BLOCK.with(|c| c.set(b as u64));
+        set_cell(b as u64);
     }
 
     /// This (native) runtime's block cell's signed byte offset from the thread pointer (`fs:[0]`
     /// on x86-64 Linux, `tpidr_el0` on AArch64 Linux).
-    #[cfg(all(not(relax), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(not(relax), feature = "makepados", makepad_os))]
+    fn cell_offset() -> i64 { super::makepados_block_offset(cfg!(target_arch = "x86_64")) }
+
+    #[cfg(all(not(relax), not(all(feature = "makepados", makepad_os)), any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn cell_offset() -> i64 {
         let tp: u64;
         #[cfg(target_arch = "x86_64")]
@@ -203,6 +229,17 @@ mod imp {
         }
         c
     }
+}
+
+/// MakepadOS: the word of a thread's control block that holds its thread-local block, and the size
+/// of the control block (std_shim `JIT_TCB_TLS_BLOCK`, the OS's `JIT_TCB_SIZE`).
+pub const MAKEPADOS_TCB_WORD: usize = 0x70;
+pub const MAKEPADOS_TCB_SIZE: usize = 256;
+
+/// That word's offset from the thread pointer: the control block starts at it on x86-64, and ends
+/// at it on arm64. The same in every image, so a build machine links slabs with it.
+pub const fn makepados_block_offset(x86_64: bool) -> i64 {
+    if x86_64 { MAKEPADOS_TCB_WORD as i64 } else { MAKEPADOS_TCB_WORD as i64 - MAKEPADOS_TCB_SIZE as i64 }
 }
 
 const LINUX_TLS_RESERVE: usize = 16 << 10;
@@ -475,6 +512,14 @@ impl<'a> TlsReservation<'a> {
         }
     }
 
+    /// Gives back what it took, and places from `block` from here on.
+    pub(crate) fn restart(&mut self, block: TlsArena<'a>) {
+        self.give_back();
+        self.block = block;
+    }
+
+    fn give_back(&mut self) { for (arena, t) in self.taken.drain(..).rev() { arena.give_back(&t); } }
+
     /// The launch's domain is installed: its places stay the process's until the run ends.
     pub fn commit(mut self) {
         self.taken.clear();
@@ -483,9 +528,7 @@ impl<'a> TlsReservation<'a> {
 
 impl Drop for TlsReservation<'_> {
     fn drop(&mut self) {
-        for (arena, t) in self.taken.drain(..).rev() {
-            arena.give_back(&t);
-        }
+        self.give_back();
     }
 }
 

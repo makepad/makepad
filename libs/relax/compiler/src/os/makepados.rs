@@ -22,6 +22,9 @@ extern "C" {
     /// Makes code just written through its write view at `[addr, addr + len)` executable (PAL v20):
     /// 0, or a negative errno.
     fn __mkp_code_publish_sync(addr: u64, len: usize) -> i32;
+    /// The protection of the execute view of whole code pages: `PROT_NONE`, `PROT_R` or `PROT_RX`.
+    /// 0, or a negative errno.
+    fn __mkp_wx_protect_rx(addr: u64, len: usize, prot: u8) -> i32;
     /// What `__mkp_code_publish_sync` provides: the PAL's `PAL_CODE_SYNC_*` bits.
     fn __mkp_code_publish_caps() -> u32;
 }
@@ -29,7 +32,7 @@ extern "C" {
 pub(crate) mod mem {
     #[cfg(target_arch = "aarch64")]
     use super::__mkp_icache_sync;
-    use super::{__mkp_code_alias, __mkp_code_publish_caps, __mkp_code_publish_sync, __mkp_wx_reserve_unit, __mkp_wx_retire_unit};
+    use super::{__mkp_code_alias, __mkp_code_publish_caps, __mkp_code_publish_sync, __mkp_wx_protect_rx, __mkp_wx_reserve_unit, __mkp_wx_retire_unit};
     use crate::os::mem::{CodeMemCaps, CodeMemError};
 
     /// os/abi's `PAL_CODE_SYNC_CHECKED`: the kernel's code publication checks its range and reports
@@ -39,6 +42,10 @@ pub(crate) mod mem {
     const EPERM: i32 = 1;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
+    // `__mkp_wx_protect_rx`'s protections.
+    const PROT_NONE: u8 = 0;
+    const PROT_R: u8 = 1;
+    const PROT_RX: u8 = 2;
 
     /// A unit's reservation, or OutOfMemory: the kernel has no room (and reserved nothing).
     pub(crate) fn try_reserve(code: usize, rest: usize) -> Result<u64, CodeMemError> {
@@ -76,12 +83,44 @@ pub(crate) mod mem {
         if !code_caps().checked_sync {
             return Err(CodeMemError::Unsupported);
         }
-        match __mkp_code_publish_sync(addr, len) {
+        checked(__mkp_code_publish_sync(addr, len))
+    }
+
+    fn checked(status: i32) -> Result<(), CodeMemError> {
+        match status {
             0 => Ok(()),
             e if e == -EINVAL || e == -EFAULT => Err(CodeMemError::InvalidRange),
             e if e == -EPERM => Err(CodeMemError::Unsupported),
             _ => Err(CodeMemError::SyncFailed),
         }
+    }
+
+    /// No core can fetch from the band's pages until each is sealed. The write view stays.
+    pub(crate) fn close_band(addr: u64, len: usize) -> Result<(), CodeMemError> {
+        // SAFETY: a plain call: the kernel refuses a range that is not whole pages of code memory,
+        // and nothing runs in these (`reserve_sealed_band`).
+        checked(unsafe { __mkp_wx_protect_rx(addr, len, PROT_NONE) })
+    }
+
+    /// Pages of a band that code there reads: no core ever fetches from them.
+    ///
+    /// # Safety
+    /// As for `os::mem::seal_data_pages`.
+    pub(crate) unsafe fn protect_band_data(addr: u64, len: usize) -> Result<(), CodeMemError> {
+        // SAFETY: as for `close_band`.
+        checked(unsafe { __mkp_wx_protect_rx(addr, len, PROT_R) })
+    }
+
+    /// `Seal::Pages`: the caches are told of the code through its write view while no core can
+    /// fetch it, then its pages turn executable on every core.
+    ///
+    /// # Safety
+    /// As for `os::mem::seal_and_sync_code_pages`.
+    pub(crate) unsafe fn seal_band_pages(addr: u64, len: usize) -> Result<(), CodeMemError> {
+        // SAFETY: the caller's: the pages hold whole code that no core can fetch yet.
+        unsafe { sync_icache_checked(addr, len) }?;
+        // SAFETY: as for `close_band`. The caches know the code by now.
+        checked(unsafe { __mkp_wx_protect_rx(addr, len, PROT_RX) })
     }
 
     /// `reserve` at exactly `at`; 0 when the range is taken.
@@ -91,6 +130,7 @@ pub(crate) mod mem {
 
     /// Gives a reservation back: both views of its code and its data.
     pub fn release(base: u64, code: usize, rest: usize) {
+        crate::os::mem::drop_bands(base, base + code as u64);
         unsafe { __mkp_wx_retire_unit(base, code, rest) }
     }
 

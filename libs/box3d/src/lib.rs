@@ -3,6 +3,7 @@
 //
 // The module layout mirrors the C source files one to one.
 
+#![cfg_attr(relax, relax(hot))]
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::needless_range_loop)]

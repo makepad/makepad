@@ -27,10 +27,12 @@
 
 use super::pool_symbols::{DepTarget, SymArena, SymError, SymRef, TwinBorrow};
 use makepad_core_util::sha256::Sha256;
+use relax_pool_wire::fast::{FastColdRow, FastRows};
 use relax_pool_wire::index::{select_candidate, FunctionEntry};
+use relax_pool_wire::proofs::ProofColumn;
 use relax_pool_wire::recipe::AppSeal;
 use relax_pool_wire::record::{BodyFeatureStamp, ReloadDep, ReloadKind, TargetArch};
-use relax_pool_wire::{Digest32, LoweringMode, NeverCancel, TierRank, TierVerdict, WireError, WireReader, WireWriter};
+use relax_pool_wire::{proofs, Digest32, LoweringMode, NeverCancel, TierRank, TierVerdict, WireError, WireReader, WireWriter};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -44,7 +46,7 @@ pub const LEGACY_DOMAIN: &[u8] = b"relax-legacy-v1\0";
 /// The certificate record's schema.
 pub const CERT_SCHEMA: u16 = 1;
 const BODY_CERT_SCHEMA: u16 = 2;
-const PROJECTED_CERT_SCHEMA: u16 = 3;
+const PROJECTED_CERT_SCHEMA: u16 = proofs::PROJECTED;
 const COMPACT_BODY_SCHEMA: u16 = 4;
 
 /// Why a key or certificate could not be made or read.
@@ -98,34 +100,60 @@ pub(crate) fn sha(parts: &[&[u8]]) -> Digest32 {
     Digest32(hash.finalize())
 }
 
-/// Feed the same wire encoding to SHA-256 without materializing a record.
-struct CertHash(Sha256);
-
-impl CertHash {
-    fn new(domain: &[u8]) -> Self {
-        let mut hash = Sha256::new();
-        hash.update(domain);
-        Self(hash)
-    }
-
-    fn finish(self) -> Digest32 { Digest32(self.0.finalize()) }
+/// Coalesce the wire writer's tags, lengths and digests before each update.
+pub(super) struct WireHash {
+    hash: Sha256,
+    buffer: [u8; 256],
+    used: usize,
 }
 
-impl WireWriter for CertHash {
+impl WireHash {
+    pub(super) fn new(domain: &[u8]) -> Self {
+        let mut out = Self { hash: Sha256::new(), buffer: [0; 256], used: 0 };
+        out.update(domain);
+        out
+    }
+
+    pub(super) fn finish(mut self) -> Digest32 {
+        self.hash.update(&self.buffer[..self.used]);
+        Digest32(self.hash.finalize())
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        if bytes.len() > self.buffer.len() - self.used {
+            self.hash.update(&self.buffer[..self.used]);
+            self.used = 0;
+            if bytes.len() >= self.buffer.len() {
+                self.hash.update(bytes);
+                return;
+            }
+        }
+        self.buffer[self.used..self.used + bytes.len()].copy_from_slice(bytes);
+        self.used += bytes.len();
+    }
+}
+
+impl WireWriter for WireHash {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
-        self.0.update(bytes);
+        self.update(bytes);
         Ok(())
     }
 }
 
 /// A canonical digest of `parts` under `domain`, each part length-delimited.
 pub fn key_of(domain: &[u8], parts: &[&[u8]]) -> Digest32 {
-    Digest32(key_prefix(domain, parts).finalize())
+    key_of_each(domain, parts.iter().copied())
 }
 
-fn key_prefix(domain: &[u8], parts: &[&[u8]]) -> Sha256 {
-    let mut hash = Sha256::new();
-    hash.update(domain);
+/// [`key_of`] parts that lie in no one slice.
+pub(super) fn key_of_each<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> Digest32 {
+    key_prefix(domain, parts).finish()
+}
+
+fn key_prefix<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> WireHash {
+    let mut hash = WireHash::new(domain);
     hash.update(&[0]);
     for p in parts {
         hash.update(&(p.len() as u64).to_le_bytes());
@@ -179,14 +207,13 @@ impl OwnInputProof {
     pub fn parts(&self) -> &[(OwnPart, Digest32)] { &self.parts }
 
     pub fn digest(&self) -> Digest32 {
-        let mut b = Vec::with_capacity(OWN_DOMAIN.len() + 4 + self.parts.len() * 33);
-        b.extend_from_slice(OWN_DOMAIN);
-        b.extend_from_slice(&(self.parts.len() as u32).to_le_bytes());
+        let mut hash = WireHash::new(OWN_DOMAIN);
+        hash.update(&(self.parts.len() as u32).to_le_bytes());
         for (k, d) in &self.parts {
-            b.push(*k as u8);
-            b.extend_from_slice(&d.0);
+            hash.update(&[*k as u8]);
+            hash.update(&d.0);
         }
-        Digest32(makepad_core_util::sha256::sha256(&b))
+        hash.finish()
     }
 }
 
@@ -217,7 +244,7 @@ pub enum ReadKind {
     Layout = 7,
     /// one end of a kept call: argument and result classes, hidden parameters, unwinding
     CallContract = 8,
-    /// an inlined body copy, by its callee and whether a frame can wait inside it
+    /// an inlined body copy, keyed by its callee
     InlineCopy = 9,
     /// a call kept through a permanent dispatch slot: the callee's interface
     KeptCall = 10,
@@ -241,10 +268,6 @@ pub enum ReadKind {
     Allocator = 19,
     /// a PGO guarded devirtualisation target (canonical symbol, signature, indirect fallback)
     GuardedTarget = 20,
-    /// a guard producer and the copy version it protects
-    GuardProducer = 21,
-    /// signed patch and copy offsets
-    PatchOffset = 22,
     AddressTaken = 23,
     VtableMaker = 24,
     RealtimeNote = 25,
@@ -257,10 +280,10 @@ pub enum ReadKind {
 }
 
 impl ReadKind {
-    pub const ALL: [ReadKind; 28] = [ReadKind::Source, ReadKind::NameLookup, ReadKind::TraitImpl, ReadKind::Specialization, ReadKind::AssocConst,
+    pub const ALL: [ReadKind; 26] = [ReadKind::Source, ReadKind::NameLookup, ReadKind::TraitImpl, ReadKind::Specialization, ReadKind::AssocConst,
         ReadKind::Projection, ReadKind::Layout, ReadKind::CallContract, ReadKind::InlineCopy, ReadKind::KeptCall, ReadKind::Nounwind,
         ReadKind::Nocapture, ReadKind::IpSummary, ReadKind::CoarseFile, ReadKind::CoarseInterface, ReadKind::ConstValue, ReadKind::ConstReader,
-        ReadKind::FoldedLoad, ReadKind::Allocator, ReadKind::GuardedTarget, ReadKind::GuardProducer, ReadKind::PatchOffset,
+        ReadKind::FoldedLoad, ReadKind::Allocator, ReadKind::GuardedTarget,
         ReadKind::AddressTaken, ReadKind::VtableMaker, ReadKind::RealtimeNote, ReadKind::OwnLowering, ReadKind::Profile, ReadKind::ContractWitness];
 
     pub fn from_u8(v: u8) -> Result<ReadKind, WireError> {
@@ -302,8 +325,12 @@ impl Subject {
         }
     }
 
+    fn tag(&self) -> u8 {
+        match self { Subject::Code(_) => 1, Subject::InlineOnly(_) => 2, Subject::Symbolic(_) => 3, Subject::SelfRef => 4, Subject::Key(_) => 5 }
+    }
+
     fn put(&self, o: &mut impl WireWriter) -> Result<(), WireError> {
-        o.put_u8(match self { Subject::Code(_) => 1, Subject::InlineOnly(_) => 2, Subject::Symbolic(_) => 3, Subject::SelfRef => 4, Subject::Key(_) => 5 })?;
+        o.put_u8(self.tag())?;
         if let Some(d) = self.digest() { o.put(&d.0)?; }
         Ok(())
     }
@@ -376,11 +403,11 @@ impl Fact {
 }
 
 /// A read's context: which of several reads of one subject this is (an argument, a site, an
-/// offset range, whether a frame can wait in a copy). ZERO: none.
+/// offset range). ZERO: none.
 pub fn context_of(domain: &[u8], parts: &[&[u8]]) -> Digest32 { key_of(domain, parts) }
 
-/// An inline copy's context: whether a frame can wait inside it (it holds a call or a cycle).
-pub fn inline_context(waits: bool) -> Digest32 { common_contexts()[1 + waits as usize] }
+/// An inline copy's context.
+pub fn inline_context() -> Digest32 { common_contexts()[1] }
 
 pub(crate) fn retained_context() -> Digest32 { common_contexts()[3] }
 
@@ -389,7 +416,8 @@ pub(super) fn summary_file_context() -> Digest32 { common_contexts()[4] }
 /// The high three bits of a stamped read select one of these contexts.
 /// Zero carries all 32 bytes. Summary, replay and reload hashes always
 /// consume the original question, independent of its storage encoding.
-fn common_contexts() -> &'static [Digest32; 5] {
+/// The third has no reader; it keeps the numbers of the ones after it.
+pub(super) fn common_contexts() -> &'static [Digest32; 5] {
     static VALUES: OnceLock<[Digest32; 5]> = OnceLock::new();
     VALUES.get_or_init(|| [Digest32::ZERO, context_of(b"relax-inline-ctx-v1", &[&[0]]),
         context_of(b"relax-inline-ctx-v1", &[&[1]]), context_of(b"relax-retained-input-v1", &[]),
@@ -407,12 +435,6 @@ pub fn range_context(off: u64, len: u64) -> Digest32 { context_of(b"relax-range-
 pub enum AllocAssumption { Static = 1, Type = 2, Route = 3, Shim = 4 }
 
 pub fn alloc_context(a: AllocAssumption) -> Digest32 { context_of(b"relax-alloc-v1", &[&[a as u8]]) }
-
-/// A fact of signed patch or copy offsets, in their order.
-pub fn offsets_fact(offsets: &[i64]) -> Fact {
-    let b: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
-    Fact::of(b"relax-offsets-v1", &[&b])
-}
 
 /// One read of a certificate.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -485,6 +507,12 @@ impl CertRead {
     /// What identifies the read apart from its fact.
     fn question(&self) -> (ReadKind, Subject, Digest32) { (self.kind, self.subject, self.context) }
 
+    /// The first bytes of `question`'s order, which decide nearly every comparison.
+    fn leads(&self) -> u128 {
+        let head = self.subject.digest().map_or(0, |d| u64::from_be_bytes(*d.0.first_chunk().unwrap()));
+        u128::from(self.kind as u8) << 72 | u128::from(self.subject.tag()) << 64 | u128::from(head)
+    }
+
     fn get(r: &mut WireReader<'_>, compact: bool) -> Result<CertRead, CertError> {
         let code = r.u8()?;
         let kind = ReadKind::from_u8(if compact { code & 31 } else { code })?;
@@ -523,6 +551,9 @@ pub struct CertBuilder {
 
 impl CertBuilder {
     pub fn new() -> CertBuilder { CertBuilder::default() }
+
+    /// With room for `reads`.
+    pub(super) fn with_room(reads: usize) -> CertBuilder { CertBuilder { reads: Vec::with_capacity(reads), ..CertBuilder::default() } }
 
     pub(super) fn profile(&mut self, family: Digest32, generation: u64, code: &[u8]) {
         self.reads.push(profile_read(family, generation, code));
@@ -564,9 +595,12 @@ impl CertBuilder {
             (false, None) => Coverage::Exact,
             (true, None) => return Err(CertError::Blind),
         };
+        // A bare lowering's name lookup and own proof are already in
+        // strict order. Distinct kinds cannot repeat or conflict.
+        if matches!(&self.reads[..], [a, b] if a.kind < b.kind) { return Ok((self.reads, coverage)); }
         // ReadKind and Subject are ordered by wire tag. The fact never breaks a
         // tie, since two different answers to one question are a conflict.
-        self.reads.sort_unstable_by_key(CertRead::question);
+        self.reads.sort_unstable_by(|a, b| a.leads().cmp(&b.leads()).then_with(|| a.question().cmp(&b.question())));
         self.reads.dedup();
         if self.reads.windows(2).any(|w| w[0].question() == w[1].question()) { return Err(CertError::Conflict); }
         if self.reads.is_empty() && coverage == Coverage::Exact { return Err(CertError::Empty); }
@@ -580,17 +614,17 @@ impl CertBuilder {
         let (mut reads, coverage) = self.checked_reads(None)?;
         // A sealed copy can name both its exact lowering and the
         // callee's input family in one fact. Only combine answers
-        // after rejecting conflicts. Preserve the wait context and
+        // after rejecting conflicts. Preserve
         // any purely transitive dependency. Unsealed environments
         // still answer the original questions independently.
         if reads.iter().any(|r| r.kind == ReadKind::InlineCopy) {
             let retained = retained_context();
-            let contexts = [inline_context(false), inline_context(true)];
+            let copied = inline_context();
             reads.dedup_by(|b, a| {
                 if a.kind != ReadKind::InlineCopy || b.kind != a.kind || a.subject != b.subject
                     || !matches!(a.subject, Subject::InlineOnly(_)) { return false; }
                 let (input, copy) = if a.context == retained { (*a, *b) } else { (*b, *a) };
-                if input.context != retained || !contexts.contains(&copy.context) { return false; }
+                if input.context != retained || copy.context != copied { return false; }
                 let (Fact::Digest(family), Fact::Digest(body)) = (input.fact, copy.fact) else { return false };
                 let fact = Fact::of(b"relax-inline-family-v1", &[&body.0, &family.0]);
                 *a = CertRead { fact, ..copy };
@@ -734,7 +768,7 @@ impl ProofMap {
 
     pub(crate) fn slot(&self, count: usize, sym: &Digest32) -> Option<u32> {
         if let Some(image) = self.image() {
-            if count != image.head.total_syms() as usize { return None; }
+            if count != image.total_syms() as usize { return None; }
             return image.slot(sym).ok()?;
         }
         let bindings = self.bindings().ok()?;
@@ -790,9 +824,22 @@ impl ProofMap {
         Ok(summary)
     }
 
+    /// The certificate of a checked `slot`.
+    fn decode(&self, slot: u32) -> Arc<Fields> {
+        if self.image().is_some() { return self.image_fields(slot).expect("checked image certificate"); }
+        let row = self.row(slot).expect("pinned winner");
+        let bytes = self.canonical(&row).expect("pinned certificate span").bytes;
+        Arc::new(Fields::decode(&bytes).expect("checked certificate bytes"))
+    }
+
     /// The reads of an image slot, checked against its startup winner when it has one.
     fn image_fields(&self, slot: u32) -> Result<Arc<Fields>, WireError> {
         let row = self.row(slot)?;
+        if let Some(app) = self.image().and_then(|image| image.archive()) {
+            let (reads, stamp) = app.reads(slot)?;
+            return Ok(Arc::new(Fields { reads, coverage: Coverage::Exact, features: self.stamps.get(stamp as usize).copied(), compact: true, projection: None,
+                digest: OnceLock::from(row.cert_digest), summary: OnceLock::from(row.dep_summary_digest) }));
+        }
         if row.dep_summary_digest.is_zero() { self.image_proof(slot, &row) } else { self.startup_proof(slot) }
     }
 
@@ -824,7 +871,7 @@ impl ProofMap {
         let image = self.image().ok_or(WireError::CorruptBlock)?;
         let cell = image.startup.get(slot as usize).ok_or(WireError::CorruptBlock)?;
         image.check_tier(slot, Some(row.verdict()?))?;
-        if row.profile_gen != generation || row.pack_idx as usize >= image.packs.len() || stamp >= self.stamps.len()
+        if row.profile_gen != generation || row.pack_idx as usize >= self.pack_ids.len() || stamp >= self.stamps.len()
             || row.name_off.checked_add(u64::from(row.name_len)).is_none()
             || row.proof_off.checked_add(u64::from(row.proof_len)).is_none() {
             return Err(WireError::CorruptBlock);
@@ -835,6 +882,13 @@ impl ProofMap {
             if w.row != other.row || w.name != other.name || w.stamp != stamp { return Err(WireError::CorruptBlock); }
         }
         Ok(Cert(Certificate::Pinned { map: self.clone(), slot, stamp: Some(stamp), decoded: OnceLock::new() }))
+    }
+
+    /// The proof of a release archive's body: its root and block hashes cover the row, and the app's
+    /// seal was checked when it was opened.
+    pub(crate) fn pin_archived(self: &Arc<Self>, slot: u32, stamp: u32) -> Result<Cert, WireError> {
+        if self.image().and_then(|image| image.archive()).is_none() || stamp as usize >= self.stamps.len() { return Err(WireError::CorruptBlock); }
+        Ok(Cert(Certificate::Pinned { map: self.clone(), slot, stamp: Some(stamp as usize), decoded: OnceLock::new() }))
     }
 
     /// Selection and later edits read the same winner from this sealed generation.
@@ -868,8 +922,12 @@ impl ProofMap {
         self.tables()?.fast_row_name(row)
     }
 
-    fn bytes(&self, at: u64, len: u32) -> Result<&[u8], WireError> {
-        relax_pool_wire::fast::FastExterns(&self.map.as_ref().as_ref()[self.proofs.clone()]).bytes(at, len)
+    /// The canonical certificate of a desktop winner. The caller checks it against `row`.
+    fn canonical(&self, row: &FastColdRow) -> Result<ExpandedProof, WireError> {
+        let column = ProofColumn::decode(&self.map.as_ref().as_ref()[self.proofs.clone()])?;
+        let launch = self.tables()?.fast_launch().map_err(|_| WireError::Invalid { field: "proof launch" })?;
+        let rows = FastRows::<FastColdRow>::decode(&self.map.as_ref().as_ref()[self.cold.clone()])?;
+        expand_proof(&column, row, launch.feature_stamps, &mut |slot| rows.sym(slot as usize))
     }
 
     /// Keep the verdict only for the precise owner and immutable inputs it
@@ -880,6 +938,12 @@ impl ProofMap {
         let pinned = |stamp, fields| Cert(Certificate::Pinned { map: self.clone(), slot, stamp, decoded: OnceLock::from(fields) });
         let row = self.row(slot)?;
         if let Some(image) = self.image() {
+            if let Some(app) = image.archive() {
+                if row.sym != owner || env.sealed_inputs() != Some(self.inputs) { return Err(WireError::Invalid { field: "archive owner" }.into()); }
+                let cert = self.pin_archived(slot, app.stamp_of(slot)?)?;
+                cert.check_reads()?;
+                return Ok(cert);
+            }
             let cert = Cert(Certificate::Owned(self.image_fields(slot)?));
             let stamp = cert.features().map(|s| self.stamps.iter().position(|v| *v == s));
             if row.sym != owner || image.slot(&owner)? != Some(slot) || env.sealed_inputs() != Some(self.inputs)
@@ -889,17 +953,345 @@ impl ProofMap {
             let Certificate::Owned(fields) = cert.0 else { unreachable!() };
             return Ok(pinned(stamp.flatten(), fields));
         }
-        let bytes = self.bytes(row.proof_off, row.proof_len)?;
-        let cert = Fields::open(bytes, &row.cert_digest)
+        let ExpandedProof { bytes, made } = self.canonical(&row)?;
+        let cert = Fields::open(&bytes, &row.cert_digest)
             .map_err(|_| WireError::Invalid { field: "mapped certificate" })?;
         let stamp = cert.features.map(|s| self.stamps.iter().position(|v| *v == s)
             .ok_or(WireError::Invalid { field: "unmeasured body features" })).transpose()?;
         if row.sym != owner || cert.summary.get() != Some(&row.dep_summary_digest) || env.sealed_inputs() != Some(self.inputs)
-            || !cert.validate_reads(&owner, env, Some(bytes)).is_hit() {
+            || !cert.validate_made(&owner, env, Some(&bytes), Some(made)).is_hit() {
             return Err(WireError::Invalid { field: "pinned certificate identity" }.into());
         }
         Ok(pinned(stamp, Arc::new(cert)))
     }
+}
+
+/// What expanding a certificate computed for its owner, so that checking it need not again. Holds
+/// only for bytes that pass their row's digest.
+#[derive(Clone, Copy)]
+struct Made {
+    /// The app's measured inputs, for which any projection was sealed.
+    app: Digest32,
+    /// Whether the replay guard was computed too.
+    guard: bool,
+}
+
+pub(super) struct ExpandedProof {
+    pub bytes: Vec<u8>,
+    made: Made,
+}
+
+/// The canonical certificate a desktop page keeps in compact form for the winner `row`. The
+/// caller checks it against the row's digest.
+pub(super) fn expand_proof(column: &ProofColumn<'_>, row: &FastColdRow,
+    stamps: FastRows<'_, (TargetArch, BodyFeatureStamp)>, slot_sym: &mut dyn FnMut(u32) -> Result<Digest32, WireError>)
+    -> Result<ExpandedProof, WireError> {
+    let mut bytes = Vec::with_capacity(4096);
+    let guard = column.expand(row, stamps, common_contexts(), slot_sym, &super::pool_pack::WireSha, &mut bytes)?;
+    Ok(ExpandedProof { bytes, made: Made { app: column.sealed_inputs, guard } })
+}
+
+/// A page's certificates in compact form, in pieces to write one after the other, and the span of
+/// each certificate in them.
+pub(super) struct CompactProofs {
+    pub pieces: Vec<Vec<u8>>,
+    pub spans: Vec<(u64, u32)>,
+}
+
+/// One worker's certificates taken apart. Equal reads are kept once.
+#[derive(Default)]
+struct SplitProofs {
+    /// Everything of a certificate before its reads, and where each one's ends.
+    heads: Vec<u8>,
+    head_ends: Vec<usize>,
+    /// The reads of each certificate as rows of `ends`, and where each one's end.
+    reads: Vec<u32>,
+    read_ends: Vec<usize>,
+    /// The distinct reads: their bytes, where each one's end, their hash, and how many times a
+    /// certificate names one that others may share.
+    forms: Vec<u8>,
+    ends: Vec<usize>,
+    hashes: Vec<u64>,
+    uses: Vec<u32>,
+    /// The rows others may share, by the [`merge_bucket`] of their hash and then ascending, and
+    /// where each bucket's end.
+    shareable: Vec<u32>,
+    bucket_ends: Vec<usize>,
+}
+
+/// Equal reads of all workers meet in one of these, so that each merges on its own.
+const MERGE_BUCKETS: usize = 64;
+
+fn merge_bucket(hash: u64) -> usize { (hash >> (u64::BITS - MERGE_BUCKETS.trailing_zeros())) as usize }
+
+/// The first of equal reads: its worker, its row there and how many certificates name it.
+#[derive(Clone, Copy)]
+struct MergedRead {
+    part: u32,
+    row: u32,
+    uses: usize,
+}
+
+const _: () = assert!(std::mem::size_of::<MergedRead>() <= 16 && !std::mem::needs_drop::<MergedRead>());
+
+/// The equal reads of one bucket.
+struct MergedBucket {
+    /// In the order certificates first name them.
+    reads: Vec<MergedRead>,
+    /// For each worker's rows of the bucket in turn, the one of `reads` it equals. `u32::MAX`:
+    /// another read of the same hash came first, so it stays with its certificate.
+    links: Vec<u32>,
+    /// Where each worker's links start.
+    starts: Vec<usize>,
+}
+
+impl MergedBucket {
+    fn of(parts: &[SplitProofs], bucket: usize) -> Self {
+        let count = parts.iter().map(|part| part.bucket(bucket).len()).sum();
+        let mut known = super::FxHashMap::with_capacity_and_hasher(count, Default::default());
+        let (mut reads, mut links, mut starts) = (Vec::<MergedRead>::new(), Vec::with_capacity(count), Vec::with_capacity(parts.len()));
+        for (p, part) in parts.iter().enumerate() {
+            starts.push(links.len());
+            for &i in part.bucket(bucket) {
+                let uses = part.uses[i as usize] as usize;
+                let row = *known.entry(part.hashes[i as usize]).or_insert(reads.len() as u32);
+                links.push(match reads.get_mut(row as usize) {
+                    None => {
+                        reads.push(MergedRead { part: p as u32, row: i, uses });
+                        row
+                    }
+                    Some(first) if parts[first.part as usize].form(first.row as usize) == part.form(i as usize) => {
+                        first.uses += uses;
+                        row
+                    }
+                    Some(_) => u32::MAX,
+                });
+            }
+        }
+        Self { reads, links, starts }
+    }
+
+    /// The reads worker `part` was the first to name, by ascending row.
+    fn first_in(&self, part: usize) -> &[MergedRead] {
+        let start = self.reads.partition_point(|r| (r.part as usize) < part);
+        let len = self.reads[start..].partition_point(|r| r.part as usize == part);
+        &self.reads[start..start + len]
+    }
+}
+
+/// Powers of two of a read's use count.
+const USE_CLASSES: usize = usize::BITS as usize;
+
+/// The shared reads one worker was the first to name.
+struct SharedRows {
+    /// The use class of each of its rows, or `NOT_SHARED`.
+    classes: Vec<u8>,
+    /// How many rows each class has, and their bytes.
+    sizes: [(usize, usize); USE_CLASSES],
+}
+
+const NOT_SHARED: u8 = u8::MAX;
+
+/// Room for one worker's shared reads of one use class.
+#[derive(Default)]
+struct SharedSpan<'a> {
+    /// The number of its first read, and where that starts.
+    number: u32,
+    start: u32,
+    area: &'a mut [u8],
+    ends: &'a mut [u32],
+}
+
+impl SharedRows {
+    fn of(part: &SplitProofs, p: usize, merged: &[MergedBucket]) -> Self {
+        let mut classes = vec![NOT_SHARED; part.ends.len()];
+        for read in merged.iter().flat_map(|bucket| bucket.first_in(p)) {
+            if proofs::shares(read.uses, part.form(read.row as usize).len()) { classes[read.row as usize] = read.uses.ilog2() as u8; }
+        }
+        let mut sizes = [(0, 0); USE_CLASSES];
+        for (i, &class) in classes.iter().enumerate().filter(|&(_, &c)| c != NOT_SHARED) {
+            let (rows, bytes) = &mut sizes[class as usize];
+            *rows += 1;
+            *bytes += part.form(i).len();
+        }
+        Self { classes, sizes }
+    }
+
+    /// Copies the shared reads to their `spans`, one for each class. The number of each row.
+    fn place(&self, part: &SplitProofs, mut spans: Vec<SharedSpan<'_>>) -> Vec<u32> {
+        let mut taken = [(0, 0); USE_CLASSES];
+        self.classes.iter().enumerate().map(|(i, &class)| {
+            if class == NOT_SHARED { return u32::MAX; }
+            let (span, (row, at)) = (&mut spans[class as usize], &mut taken[class as usize]);
+            let form = part.form(i);
+            span.area[*at..*at + form.len()].copy_from_slice(form);
+            *at += form.len();
+            span.ends[*row] = span.start + *at as u32;
+            *row += 1;
+            span.number + *row as u32 - 1
+        }).collect()
+    }
+}
+
+impl SplitProofs {
+    fn form(&self, i: usize) -> &[u8] { &self.forms[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]] }
+
+    fn of(certs: &[proofs::ProofCert<'_>], inputs: &proofs::ProofInputs<'_>, slot_of: &dyn Fn(&Digest32) -> Option<u32>) -> Result<Self, WireError> {
+        let mut all = Self { head_ends: Vec::with_capacity(certs.len()), read_ends: Vec::with_capacity(certs.len()), ..Self::default() };
+        let mut known: super::FxHashMap<u64, u32> = Default::default();
+        let mut heads = Vec::new();
+        for cert in certs {
+            proofs::split_cert(cert, inputs, common_contexts(), slot_of, &super::pool_pack::WireSha, &mut heads, &mut |form, shareable| {
+                let hash = if shareable { proofs::read_hash(form) } else { 0 };
+                all.read(&mut known, hash, form, shareable);
+            })?;
+            all.head_ends.push(heads.len());
+            all.read_ends.push(all.reads.len());
+        }
+        all.heads = heads;
+        all.sort_shareable();
+        Ok(all)
+    }
+
+    /// Adds a read to the certificate being taken apart.
+    fn read(&mut self, known: &mut super::FxHashMap<u64, u32>, hash: u64, form: &[u8], shareable: bool) {
+        let new = self.ends.len() as u32;
+        let row = if shareable { *known.entry(hash).or_insert(new) } else { new };
+        // Another read of the same hash is a row each time. Which of them the certificates name
+        // first, and so which one is shared, only the merge knows.
+        let held = row != new && self.form(row as usize) == form;
+        if held { self.uses[row as usize] += 1; } else {
+            self.forms.extend_from_slice(form);
+            self.ends.push(self.forms.len());
+            self.hashes.push(hash);
+            self.uses.push(u32::from(shareable));
+        }
+        self.reads.push(if held { row } else { new });
+    }
+
+    fn sort_shareable(&mut self) {
+        let rows = || self.hashes.iter().zip(&self.uses).enumerate().filter(|(_, (_, &uses))| uses != 0).map(|(i, (&hash, _))| (i as u32, merge_bucket(hash)));
+        let mut next = [0; MERGE_BUCKETS];
+        for (_, bucket) in rows() { next[bucket] += 1; }
+        let mut count = 0;
+        for at in &mut next { count += std::mem::replace(at, count); }
+        let mut sorted = vec![0; count];
+        for (i, bucket) in rows() {
+            sorted[next[bucket]] = i;
+            next[bucket] += 1;
+        }
+        self.shareable = sorted;
+        self.bucket_ends = next.to_vec();
+    }
+
+    /// The shareable rows of `bucket`, ascending.
+    fn bucket(&self, bucket: usize) -> &[u32] {
+        &self.shareable[if bucket == 0 { 0 } else { self.bucket_ends[bucket - 1] }..self.bucket_ends[bucket]]
+    }
+
+    /// The number of each row of this worker, `p`, given those of the rows each worker was the
+    /// first to name.
+    fn numbers(&self, p: usize, merged: &[MergedBucket], numbers: &[Vec<u32>]) -> Vec<u32> {
+        let mut out = vec![u32::MAX; self.ends.len()];
+        for (b, bucket) in merged.iter().enumerate() {
+            for (&i, &link) in self.bucket(b).iter().zip(&bucket.links[bucket.starts[p]..]) {
+                let Some(first) = bucket.reads.get(link as usize) else { continue };
+                out[i as usize] = numbers[first.part as usize][first.row as usize];
+            }
+        }
+        out
+    }
+
+    /// The certificates with each read `shared` numbers replaced by its number, and their lengths.
+    fn encode(&self, shared: &[u32]) -> Result<(Vec<u8>, Vec<u32>), WireError> {
+        let mut out = Vec::with_capacity(self.heads.len() + self.reads.len() * 4);
+        let mut lens = Vec::with_capacity(self.head_ends.len());
+        let (mut head, mut read) = (0, 0);
+        for (&head_end, &read_end) in self.head_ends.iter().zip(&self.read_ends) {
+            let start = out.len();
+            out.extend_from_slice(&self.heads[head..head_end]);
+            for &i in &self.reads[read..read_end] {
+                match shared[i as usize] {
+                    u32::MAX => out.extend_from_slice(self.form(i as usize)),
+                    n => proofs::put_shared(n, &mut out)?,
+                }
+            }
+            lens.push(u32::try_from(out.len() - start).map_err(|_| WireError::Overflow { field: "certificate length" })?);
+            (head, read) = (head_end, read_end);
+        }
+        Ok((out, lens))
+    }
+}
+
+/// `f` of each item, on a worker each, in the order of the items.
+fn on_workers<T: Send, R: Send>(items: impl Iterator<Item = T>, f: impl Fn(usize, T) -> Result<R, WireError> + Sync) -> Result<Vec<R>, WireError> {
+    crate::pool::scope(|scope| {
+        let f = &f;
+        let jobs: Vec<_> = items.enumerate().map(|(i, item)| scope.spawn(move || f(i, item))).collect();
+        jobs.into_iter().map(|job| job.join().map_err(|_| WireError::Invalid { field: "proof worker" })?).collect()
+    })
+}
+
+/// The [`ProofColumn`] of `certs`, each with a span of its own, whatever the number of `workers`.
+/// `slot_of` gives the slot of a symbol of the page.
+pub(super) fn compact_proofs(certs: &[proofs::ProofCert<'_>], stamps: &[(TargetArch, BodyFeatureStamp)], sealed_inputs: Digest32,
+    slot_of: &(dyn Fn(&Digest32) -> Option<u32> + Sync), workers: usize) -> Result<CompactProofs, WireError> {
+    let workers = workers.max(1);
+    let per = certs.len().div_ceil(workers).max(1);
+    let mut scopes = on_workers(certs.chunks(per), |_, part| proofs::cert_scopes(part))?.concat();
+    scopes.sort_unstable();
+    scopes.dedup();
+    let inputs = proofs::ProofInputs { stamps, scopes: &scopes, sealed_inputs };
+    let parts = on_workers(certs.chunks(per), |_, part| SplitProofs::of(part, &inputs, slot_of))?;
+    let (area, ends, numbers, merged) = merge_reads(&parts, workers)?;
+    let encoded = on_workers(parts.iter(), |p, part| part.encode(&part.numbers(p, &merged, &numbers)))?;
+    let mut pieces = Vec::with_capacity(encoded.len() + 1);
+    let mut spans = Vec::with_capacity(certs.len());
+    let mut off = 0u64;
+    for (bytes, lens) in encoded {
+        for len in lens {
+            spans.push((off, len));
+            off += u64::from(len);
+        }
+        pieces.push(bytes);
+    }
+    let mut tail = Vec::with_capacity(area.len() + ends.len() * 4 + scopes.len() * Digest32::LEN + 64);
+    ProofColumn::encode_tail(&area, &ends, &scopes, &sealed_inputs, &mut tail)?;
+    pieces.push(tail);
+    Ok(CompactProofs { pieces, spans })
+}
+
+/// The bytes of the shared reads and where each one's end, the number of every row its worker was
+/// the first to name, and the merged reads.
+///
+/// The most used reads get the shortest numbers, and lie together. Powers of two keep the numbers
+/// when an edit changes a few counts, so the next index stays a small delta. Within one they are in
+/// the order certificates first name them.
+fn merge_reads(parts: &[SplitProofs], workers: usize) -> Result<(Vec<u8>, Vec<u32>, Vec<Vec<u32>>, Vec<MergedBucket>), WireError> {
+    let per = MERGE_BUCKETS.div_ceil(workers);
+    let merged: Vec<_> = on_workers((0..MERGE_BUCKETS).step_by(per), |_, start| {
+        Ok((start..MERGE_BUCKETS.min(start + per)).map(|b| MergedBucket::of(parts, b)).collect::<Vec<_>>())
+    })?.into_iter().flatten().collect();
+    let shared = on_workers(parts.iter(), |p, part| Ok(SharedRows::of(part, p, &merged)))?;
+    let (rows, bytes) = shared.iter().flat_map(|s| s.sizes).fold((0, 0), |(rows, bytes), (r, b)| (rows + r, bytes + b));
+    if u32::try_from(bytes).is_err() || u32::try_from(rows).is_err() { return Err(WireError::Overflow { field: "shared reads" }); }
+    let (mut area, mut ends) = (vec![0; bytes], vec![0; rows]);
+    let mut spans: Vec<Vec<_>> = shared.iter().map(|_| (0..USE_CLASSES).map(|_| SharedSpan::default()).collect()).collect();
+    let (mut free_area, mut free_ends) = (area.as_mut_slice(), ends.as_mut_slice());
+    let (mut number, mut start) = (0, 0);
+    for class in (0..USE_CLASSES).rev() {
+        for (shared, spans) in shared.iter().zip(&mut spans) {
+            let (rows, bytes) = shared.sizes[class];
+            let (area, ends);
+            (area, free_area) = free_area.split_at_mut(bytes);
+            (ends, free_ends) = free_ends.split_at_mut(rows);
+            spans[class] = SharedSpan { number, start, area, ends };
+            number += rows as u32;
+            start += bytes as u32;
+        }
+    }
+    let numbers = on_workers(parts.iter().zip(&shared).zip(spans), |_, ((part, shared), spans)| Ok(shared.place(part, spans)))?;
+    Ok((area, ends, numbers, merged))
 }
 
 /// A sealed certificate. A mapped winner already holds both digests and its
@@ -927,11 +1319,11 @@ struct Projection {
 }
 
 impl Projection {
-    const LEN: usize = 2 + 2 * Digest32::LEN;
+    const LEN: usize = proofs::PROJECTION_LEN;
 
     fn new(owner: Digest32, scope: Digest32, app: Digest32, cert: Digest32) -> Result<Self, CertError> {
         if owner.is_zero() || scope.is_zero() || app.is_zero() || cert.is_zero() { return Err(CertError::Zero); }
-        let seal = key_of(b"relax-app-certificate-v1", &[&app.0, &owner.0, &scope.0, &cert.0]);
+        let seal = proofs::projection_seal(&app, &owner, &scope, &cert, &super::pool_pack::WireSha);
         Ok(Self { scope, seal })
     }
 
@@ -1010,11 +1402,14 @@ impl<'a> StoredProof<'a> {
         Ok(self)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Projection::LEN + self.body.len());
+    pub fn identity(&self) -> Result<Vec<u8>, WireError> {
+        use relax_pool_wire::index::Identity;
+        let len = Projection::LEN + self.body.len();
+        let mut bytes = Vec::with_capacity(Identity::HEAD_LEN + len);
+        Identity::encode_header(self.cert.digest(), Identity::CERT, len, &mut bytes)?;
         self.cert.fields().projection.expect("stored projection").encode(&mut bytes);
         bytes.extend_from_slice(self.body);
-        bytes
+        Ok(bytes)
     }
 }
 
@@ -1057,13 +1452,16 @@ impl Cert {
     fn fields(&self) -> &Fields {
         match &self.0 {
             Certificate::Owned(fields) => fields,
-            Certificate::Pinned { map, slot, decoded, .. } => decoded.get_or_init(|| {
-                if map.image().is_some() { return map.image_fields(*slot).expect("checked image certificate"); }
-                let row = map.row(*slot).expect("pinned winner");
-                let bytes = map.bytes(row.proof_off, row.proof_len).expect("pinned certificate span");
-                Arc::new(Fields::decode(bytes).expect("checked certificate bytes"))
-            }),
+            Certificate::Pinned { map, slot, decoded, .. } => decoded.get_or_init(|| map.decode(*slot)),
         }
+    }
+
+    /// The certificate for one look at it: unlike this one's, the reads it had to decode go with it.
+    pub(crate) fn detached(&self) -> Cert {
+        Cert(Certificate::Owned(match &self.0 {
+            Certificate::Owned(fields) => fields.clone(),
+            Certificate::Pinned { map, slot, decoded, .. } => decoded.get().cloned().unwrap_or_else(|| map.decode(*slot)),
+        }))
     }
 
     fn make_mut(&mut self) -> &mut Fields {
@@ -1149,7 +1547,6 @@ impl Cert {
                 ReadKind::Nounwind => ReloadKind::Nounwind,
                 ReadKind::Nocapture => ReloadKind::Nocapture,
                 ReadKind::IpSummary => ReloadKind::IpSummary,
-                ReadKind::GuardProducer | ReadKind::PatchOffset => ReloadKind::GuardProducer,
                 ReadKind::GuardedTarget => ReloadKind::GuardedTarget,
                 ReadKind::CoarseFile => ReloadKind::SummaryFile,
                 ReadKind::Source if r.context == summary_file_context() => ReloadKind::SummaryFile,
@@ -1199,12 +1596,29 @@ impl Cert {
         Ok(())
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    fn encode_after(&self, prefix: usize, o: &mut Vec<u8>) {
         let projection = self.fields().projection;
-        let mut o = Vec::with_capacity(8 + self.reads().len() * 80 + if projection.is_some() { Projection::LEN } else { 0 });
-        if let Some(p) = projection { p.encode(&mut o); }
-        self.write(&mut o).expect("checked certificate");
-        o
+        let stamp = if self.features().is_some() { 2 + BodyFeatureStamp::LEN } else { 0 };
+        o.clear();
+        o.reserve(prefix + 7 + stamp + self.reads().len() * 80 + if projection.is_some() { Projection::LEN } else { 0 });
+        o.resize(prefix, 0);
+        if let Some(p) = projection { p.encode(o); }
+        self.write(o).expect("checked certificate");
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.encode_after(0, &mut bytes);
+        bytes
+    }
+
+    pub(super) fn identity_into(&self, digest: Digest32, bytes: &mut Vec<u8>) -> Result<(), WireError> {
+        use relax_pool_wire::index::Identity;
+        self.encode_after(Identity::HEAD_LEN, bytes);
+        let (prefix, payload) = bytes.split_at_mut(Identity::HEAD_LEN);
+        let mut head = relax_pool_wire::SliceWriter::new(prefix);
+        Identity::encode_header(digest, Identity::CERT, payload.len(), &mut head)?;
+        head.finish()
     }
 
     /// A record back: strictly ascending reads, no two facts for one read, known tags, no zero
@@ -1219,7 +1633,7 @@ impl Cert {
             return map.row(*slot).expect("pinned winner").cert_digest;
         }
         *self.fields().digest.get_or_init(|| {
-            let mut hash = CertHash::new(CERT_DOMAIN);
+            let mut hash = WireHash::new(CERT_DOMAIN);
             self.write(&mut hash).expect("checked certificate");
             hash.finish()
         })
@@ -1231,7 +1645,7 @@ impl Cert {
             return map.row(*slot).and_then(|row| map.summary(*slot, &row)).expect("pinned winner");
         }
         *self.fields().summary.get_or_init(|| {
-            let mut hash = CertHash::new(SUMMARY_DOMAIN);
+            let mut hash = WireHash::new(SUMMARY_DOMAIN);
             hash.put_u8(matches!(self.coverage(), Coverage::GraphEnv(_)) as u8).expect("infallible hash");
             for r in self.reads() { r.put_question(&mut hash).expect("infallible hash"); }
             hash.finish()
@@ -1308,7 +1722,7 @@ impl Fields {
         if need > r.remaining() { return Err(WireError::Truncated { at: r.position(), need }.into()); }
         let mut reads: Vec<CertRead> = Vec::new();
         reads.try_reserve_exact(n).map_err(|_| WireError::NoRoom { at: r.position(), need: n })?;
-        let mut summary = CertHash::new(SUMMARY_DOMAIN);
+        let mut summary = WireHash::new(SUMMARY_DOMAIN);
         summary.put_u8(matches!(coverage, Coverage::GraphEnv(_)) as u8)?;
         for _ in 0..n {
             let read = CertRead::get(&mut r, compact)?;
@@ -1341,7 +1755,7 @@ impl Fields {
             len += r.encoded_len();
         }
         let (index, prefix) = own?;
-        let mut hash = key_prefix(b"relax-body-inputs-v1", &[&owner.0, &inputs.0]);
+        let mut hash = key_prefix(b"relax-body-inputs-v1", [&owner.0[..], &inputs.0]);
         hash.update(&(len as u64).to_le_bytes());
         let mut scratch = [0; CertRead::MAX_LEN];
         let mut lowering = self.reads[index];
@@ -1359,7 +1773,7 @@ impl Fields {
                 hash.update(r.wire(&mut scratch));
             }
         }
-        Some((index, Digest32(hash.finalize())))
+        Some((index, hash.finish()))
     }
 
     fn check_replay(&self, owner: Digest32, inputs: Digest32, checked: Option<&[u8]>) -> Result<(), Miss> {
@@ -1369,9 +1783,14 @@ impl Fields {
     }
 
     fn validate_reads(&self, owner: &Digest32, env: &dyn FactEnv, checked: Option<&[u8]>) -> Verdict {
+        self.validate_made(owner, env, checked, None)
+    }
+
+    /// [`Self::validate_reads`]; `made`: what the expansion of these bytes computed for `owner`.
+    fn validate_made(&self, owner: &Digest32, env: &dyn FactEnv, checked: Option<&[u8]>, made: Option<Made>) -> Verdict {
         // Demand can forward sealed answers through a per-read snapshot. Check
         // the app guard once, whether the measurement arrives up front or later.
-        let mut verified_app = None;
+        let mut verified_app = made.map(|m| m.app);
         let mut scope = |app| {
             let Some(p) = self.projection else { return Some(app) };
             if let Some(verified) = verified_app { return (verified == app).then_some(p.scope); }
@@ -1379,12 +1798,14 @@ impl Fields {
             verified_app = Some(app);
             Some(p.scope)
         };
-        let mut replayed = None;
+        let mut replayed = made.filter(|m| m.guard).map(|m| self.projection.map_or(m.app, |p| p.scope));
         if let Some(p) = self.projection {
             if env.sealed_inputs().is_some_and(|app| scope(app).is_none()) { return Verdict::Miss(Miss::EnvChanged); }
             if self.coverage == Coverage::Exact {
-                if let Err(miss) = self.check_replay(*owner, p.scope, checked) { return Verdict::Miss(miss); }
-                replayed = Some(p.scope);
+                if replayed.is_none() {
+                    if let Err(miss) = self.check_replay(*owner, p.scope, checked) { return Verdict::Miss(miss); }
+                    replayed = Some(p.scope);
+                }
             } else if self.coverage != Coverage::GraphEnv(p.scope) {
                 return Verdict::Miss(Miss::EnvChanged);
             }
@@ -1642,7 +2063,7 @@ pub(crate) mod tests {
     fn baseline() -> CertBuilder {
         let mut b = CertBuilder::new();
         b.read(ReadKind::OwnLowering, Subject::SelfRef, Digest32::ZERO, Fact::legacy(10));
-        b.read(ReadKind::InlineCopy, inlinee(), inline_context(false), Fact::legacy(11));
+        b.read(ReadKind::InlineCopy, inlinee(), inline_context(), Fact::legacy(11));
         b.read(ReadKind::Nounwind, fact_callee(), Digest32::ZERO, Fact::Bool(true));
         b.read(ReadKind::Nocapture, fact_callee(), context_of(b"arg", &[&[0]]), Fact::of(b"nocap", &[&[1]]));
         b.read(ReadKind::AssocConst, assoc(), Digest32::ZERO, Fact::of(b"value", &[&7u32.to_le_bytes()]));
@@ -1657,7 +2078,7 @@ pub(crate) mod tests {
     /// guarded devirtualisation target.
     fn pgo() -> CertBuilder {
         let mut b = baseline();
-        b.read(ReadKind::InlineCopy, xcrate(), inline_context(true), Fact::legacy(12));
+        b.read(ReadKind::InlineCopy, xcrate(), inline_context(), Fact::legacy(12));
         b.read(ReadKind::GuardedTarget, target(), Digest32::ZERO, guard_fact(0x77));
         b
     }
@@ -1740,7 +2161,7 @@ pub(crate) mod tests {
             assert!(StoredProof::open(&body.bytes, &body.cert_digest).is_err());
             assert!(StoredProof::open(&page.bytes, &d(7)).is_err());
             let stored = || StoredProof::open(&page.bytes, &body.cert_digest).unwrap();
-            assert_eq!(stored().encode(), page.bytes);
+            assert_eq!(relax_pool_wire::index::Identity::decode(&stored().identity().unwrap()).unwrap().payload, page.bytes);
             assert_eq!(cert.reload_deps(OWNER), deps);
             assert_eq!(Cert::decode(&page.bytes).unwrap().record(), page);
             let mapped = Fields::open(&page.bytes, &body.cert_digest).unwrap();
@@ -1781,13 +2202,126 @@ pub(crate) mod tests {
             opened.project(OWNER, scope.environment, next.environment).unwrap();
             let adopted = stored().reproject(OWNER, scope.environment, first.environment, &next).unwrap();
             assert!(std::ptr::eq(adopted.body, &page.bytes[Projection::LEN..]));
-            assert_eq!(adopted.encode(), opened.encode());
+            assert_eq!(relax_pool_wire::index::Identity::decode(&adopted.identity().unwrap()).unwrap().payload, opened.encode());
             assert_eq!(adopted.cert(), &opened);
             assert!(opened.validate(&OWNER, &next).is_hit());
             assert!(!opened.validate(&OWNER, &first).is_hit());
             assert_ne!(opened.encode(), page.bytes);
             assert_eq!(opened.digest(), body.cert_digest);
             assert_eq!(opened.summary_digest(), body.summary_digest);
+        }
+    }
+
+    #[test]
+    fn a_compact_column_is_the_same_for_any_worker_count_and_expands_only_to_its_certificates() {
+        let (scope, inputs, stamp) = (d(9), d(10), |cert: &mut Cert| cert.stamp(TargetArch::X86_64, 0).unwrap());
+        let owner = |i: usize| Digest32([i as u8 + 100; 32]);
+        let sealed: Vec<Cert> = (0..40).map(|i| {
+            let mut b = if i % 3 == 0 { pgo() } else { baseline() };
+            b.read(ReadKind::NameLookup, Subject::Code(owner(i / 2)), Digest32::ZERO, Fact::Digest(d(i as u8 + 1)));
+            let projected = i % 4 != 0;
+            let mut cert = b.seal_body(owner(i), Some(if projected { scope } else { inputs })).unwrap();
+            if i % 5 != 0 { stamp(&mut cert); }
+            if projected { cert.project(owner(i), scope, inputs).unwrap(); }
+            cert
+        }).collect();
+        let records: Vec<_> = sealed.iter().map(Cert::record).collect();
+        let certs: Vec<_> = records.iter().enumerate().map(|(i, r)| proofs::ProofCert { canonical: &r.bytes, owner: owner(i) }).collect();
+        let stamps: Vec<_> = sealed[1].features().into_iter().collect();
+        let slot_of = |sym: &Digest32| (0..40).find(|&i| owner(i) == *sym).map(|i| i as u32);
+        let compact = |workers| {
+            let c = compact_proofs(&certs, &stamps, inputs, &slot_of, workers).unwrap();
+            (c.pieces.concat(), c.spans)
+        };
+        let (bytes, spans) = compact(1);
+        for workers in [2, 3, 7, 8, 64] { assert_eq!(compact(workers), (bytes.clone(), spans.clone()), "{workers} workers"); }
+        assert!(bytes.len() * 3 < records.iter().map(|r| r.bytes.len()).sum::<usize>(), "{} bytes", bytes.len());
+
+        let mut stamp_bytes = Vec::new();
+        for s in &stamps { relax_pool_wire::record::TableItem::put(s, &mut stamp_bytes).unwrap(); }
+        let expand = |bytes: &[u8], i: usize, span: (u64, u32)| {
+            let row = FastColdRow { sym: owner(i), cert_digest: records[i].cert_digest, proof_off: span.0, proof_len: span.1, ..Default::default() };
+            let mut sym = |slot: u32| (slot < 40).then(|| owner(slot as usize)).ok_or(WireError::Invalid { field: "slot" });
+            expand_proof(&ProofColumn::decode(bytes)?, &row, FastRows::decode(&stamp_bytes)?, &mut sym)
+        };
+        for (i, &span) in spans.iter().enumerate() {
+            assert_eq!(expand(&bytes, i, span).unwrap().bytes, records[i].bytes, "certificate {i}");
+            // Another slot's certificate never passes for this one.
+            let other = expand(&bytes, i, spans[(i + 1) % spans.len()]);
+            assert!(!other.is_ok_and(|p| Fields::open(&p.bytes, &records[i].cert_digest).is_ok()));
+        }
+        // A damaged or short column is refused, or gives a certificate the row or the app refuses.
+        let env = super::super::pool_runtime::AppFactEnv { abi: d(8), environment: inputs };
+        let check = |bytes: &[u8], what: &str, at: usize| for i in [0, 1, 3] {
+            let Ok(ExpandedProof { bytes: got, made }) = expand(bytes, i, spans[i]) else { continue };
+            let Ok(cert) = Fields::open(&got, &records[i].cert_digest) else { continue };
+            let passes = cert.validate_reads(&owner(i), &env, Some(&got)).is_hit();
+            assert_eq!(passes, cert.validate_made(&owner(i), &env, Some(&got), Some(made)).is_hit(), "{what} {at}, certificate {i}");
+            assert!(!passes || got == records[i].bytes, "{what} {at}, certificate {i}");
+        };
+        let mut bad = bytes.clone();
+        for at in 0..bytes.len() {
+            bad[at] ^= 0x41;
+            check(&bad, "byte", at);
+            bad[at] ^= 0x41;
+            check(&bytes[..at], "length", at);
+        }
+    }
+
+    /// Reads of every use class, of lengths on both sides of what sharing pays for, and with equal
+    /// hashes within and across workers, against the merge as one thread does it.
+    #[test]
+    fn merged_reads_are_those_of_one_thread_for_any_worker_count() {
+        // (hash, form, shareable), one read per certificate.
+        let mut state = 7u64;
+        let mut random = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) % n
+        };
+        let certs: Vec<(u64, Vec<u8>, bool)> = (0..6000).map(|_| {
+            // The lower a read's number, the more often it comes.
+            let class = random(11);
+            let id = random(1 << class);
+            let form = [&id.to_le_bytes()[..], &class.to_le_bytes()].concat().repeat(5)[..1 + (id % 60) as usize + 2 * class as usize].to_vec();
+            let hash = if id % 7 == 3 { id % 5 } else { proofs::read_hash(&form) };
+            (hash, form, random(9) != 0)
+        }).collect();
+
+        // One map over all certificates, then a stable sort by use class.
+        let mut known = HashMap::new();
+        let mut rows: Vec<(&[u8], usize)> = Vec::new();
+        let of: Vec<Option<usize>> = certs.iter().map(|(hash, form, shareable)| {
+            if !shareable { return None; }
+            let row = *known.entry(*hash).or_insert(rows.len());
+            if row == rows.len() { rows.push((form, 0)); }
+            if rows[row].0 != &form[..] { return None; }
+            rows[row].1 += 1;
+            Some(row)
+        }).collect();
+        let mut order: Vec<_> = (0..rows.len()).filter(|&r| proofs::shares(rows[r].1, rows[r].0.len())).collect();
+        order.sort_by_key(|&r| std::cmp::Reverse(rows[r].1.ilog2()));
+        let area = order.iter().flat_map(|&r| rows[r].0).copied().collect::<Vec<u8>>();
+        let ends = order.iter().scan(0, |at, &r| { *at += rows[r].0.len() as u32; Some(*at) }).collect::<Vec<_>>();
+        let number = |row: Option<usize>| row.and_then(|r| order.iter().position(|&o| o == r)).map_or(u32::MAX, |n| n as u32);
+        let expected: Vec<_> = of.into_iter().map(number).collect();
+        assert!(order.len() < rows.len(), "some reads are too rare or short to share");
+        assert!(order.iter().map(|&r| rows[r].1.ilog2()).collect::<std::collections::BTreeSet<_>>().len() > 4, "several use classes");
+        assert!(certs.iter().zip(&expected).any(|((hash, _, shareable), n)| *shareable && *hash < 5 && *n == u32::MAX), "a read that lost its hash");
+
+        for workers in [1, 2, 3, 8, 64, 100] {
+            let parts: Vec<_> = certs.chunks(certs.len().div_ceil(workers)).map(|certs| {
+                let (mut part, mut known) = (SplitProofs::default(), Default::default());
+                for (hash, form, shareable) in certs { part.read(&mut known, *hash, form, *shareable); }
+                part.sort_shareable();
+                part
+            }).collect();
+            let (got_area, got_ends, numbers, merged) = merge_reads(&parts, workers).unwrap();
+            assert!(got_area == area && got_ends == ends, "{workers} workers");
+            let got: Vec<_> = parts.iter().enumerate().flat_map(|(p, part)| {
+                let numbers = part.numbers(p, &merged, &numbers);
+                part.reads.iter().map(move |&i| numbers[i as usize]).collect::<Vec<_>>()
+            }).collect();
+            assert!(got == expected, "{workers} workers");
         }
     }
 
@@ -1829,14 +2363,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sealed_copy_proves_both_inputs_and_keeps_each_wait_context() {
+    fn sealed_copy_proves_both_inputs() {
         let env = super::super::pool_runtime::AppFactEnv { abi: d(8), environment: d(9) };
         let build = |body, family| {
             let mut b = CertBuilder::new();
             b.read(ReadKind::OwnLowering, Subject::SelfRef, Digest32::ZERO, Fact::legacy(10));
-            for waits in [false, true] {
-                b.read(ReadKind::InlineCopy, inlinee(), inline_context(waits), Fact::legacy(body));
-            }
+            b.read(ReadKind::InlineCopy, inlinee(), inline_context(), Fact::legacy(body));
             b.read(ReadKind::InlineCopy, inlinee(), retained_context(), Fact::Digest(d(family)));
             b.read(ReadKind::InlineCopy, xcrate(), retained_context(), Fact::Digest(d(5)));
             b
@@ -1844,11 +2376,9 @@ pub(crate) mod tests {
         let sealed = |body, family| build(body, family).seal_body(OWNER, Some(d(9))).unwrap();
         let base = sealed(11, 12);
         let deps = base.reload_deps(OWNER);
-        assert_eq!(deps.len(), 3);
-        assert_eq!(base.reads().len(), 4);
-        for waits in [false, true] {
-            assert!(base.reads().iter().any(|r| r.subject == inlinee() && r.context == inline_context(waits)));
-        }
+        assert_eq!(deps.len(), 2);
+        assert_eq!(base.reads().len(), 3);
+        assert!(base.reads().iter().any(|r| r.subject == inlinee() && r.context == inline_context()));
         assert!(base.reads().iter().any(|r| r.subject == xcrate() && r.fact == Fact::Digest(d(5))));
         assert!(Cert::decode(&base.encode()).unwrap().validate(&OWNER, &env).is_hit());
         for other in [sealed(13, 12), sealed(11, 13)] {
@@ -1862,7 +2392,7 @@ pub(crate) mod tests {
         }
         // Older sealed records retain the pair as separate questions.
         let mut separate = build(11, 12).seal_body(OWNER, None).unwrap();
-        assert_eq!(separate.reads().len(), 5);
+        assert_eq!(separate.reads().len(), 4);
         let (index, guard) = separate.fields().replay(OWNER, d(9), None).unwrap();
         separate.edit().reads[index].context = guard;
         assert!(Cert::decode(&separate.encode()).unwrap().validate(&OWNER, &env).is_hit());
@@ -1877,7 +2407,7 @@ pub(crate) mod tests {
         let env = MapEnv::of(&cert, OWNER);
         assert_eq!(cert.validate(&OWNER, &env), Verdict::Hit);
         let changes: [(&str, ReadKind, Subject, Digest32, Fact); 9] = [
-            ("inlined callee", ReadKind::InlineCopy, inlinee(), inline_context(false), Fact::legacy(99)),
+            ("inlined callee", ReadKind::InlineCopy, inlinee(), inline_context(), Fact::legacy(99)),
             ("nounwind callee now unwinds", ReadKind::Nounwind, fact_callee(), Digest32::ZERO, Fact::Bool(false)),
             ("nocapture callee now captures", ReadKind::Nocapture, fact_callee(), context_of(b"arg", &[&[0]]), Fact::of(b"nocap", &[&[0]])),
             ("associated const", ReadKind::AssocConst, assoc(), Digest32::ZERO, Fact::of(b"value", &[&8u32.to_le_bytes()])),
@@ -1943,7 +2473,7 @@ pub(crate) mod tests {
         assert_eq!(won.verdict.rank, TierRank::O3Pgo);
         // app B lacks that target: the PGO certificate does not prove, its valid baseline still wins
         let mut app_b = MapEnv::of(&base, OWNER);
-        app_b.set(ReadKind::InlineCopy, xcrate(), inline_context(true), Fact::legacy(12));
+        app_b.set(ReadKind::InlineCopy, xcrate(), inline_context(), Fact::legacy(12));
         app_b.set(ReadKind::GuardedTarget, target(), Digest32::ZERO, Fact::Absent);
         let won = elect(&family, LoweringMode::Normal, &OWNER, &candidates, &mut cert_of, &app_b).unwrap().unwrap();
         assert_eq!(won.verdict.rank, TierRank::O3Baseline);
@@ -2052,7 +2582,7 @@ pub(crate) mod tests {
     fn reverse_edges_cover_every_installed_dependency_and_distinguish_its_proof() {
         let mut reads = CertBuilder::new();
         for kind in [ReadKind::InlineCopy, ReadKind::KeptCall, ReadKind::Nounwind, ReadKind::Nocapture,
-            ReadKind::GuardProducer, ReadKind::GuardedTarget, ReadKind::CoarseFile, ReadKind::AddressTaken,
+            ReadKind::GuardedTarget, ReadKind::CoarseFile, ReadKind::AddressTaken,
             ReadKind::VtableMaker, ReadKind::Layout, ReadKind::IpSummary, ReadKind::ConstReader] {
             reads.read(kind, Subject::Code(OWNER), d(42), Fact::Bool(true));
         }
@@ -2104,6 +2634,35 @@ pub(crate) mod tests {
         assert!(CertRead::get(&mut WireReader::new(&wire), false).is_err());
         wire[0] |= 7 << 5;
         assert!(CertRead::get(&mut WireReader::new(&wire), true).is_err());
+    }
+
+    #[test]
+    fn wire_hash_keeps_partial_blocks_across_small_and_large_writes() {
+        let bytes = std::array::from_fn::<_, 2051, _>(|i| (i * 13 + i / 256) as u8);
+        for size in [1, 55, 63, 64, 65, 255, 256, 257, 1024] {
+            let mut hash = WireHash::new(&bytes[..1]);
+            for chunk in bytes[1..].chunks(size) { hash.put(chunk).unwrap(); }
+            assert_eq!(hash.finish(), sha(&[&bytes]));
+        }
+    }
+
+    #[test]
+    fn packed_read_order_breaks_prefix_ties_and_rejects_conflicting_facts() {
+        let mut late = d(1);
+        late.0[31] += 1;
+        let mut reads = CertBuilder::new();
+        for sym in [late, d(1)] {
+            for context in [d(3), d(2)] {
+                reads.read(ReadKind::Layout, Subject::Code(sym), context, Fact::Bool(true));
+            }
+        }
+        let cert = reads.seal(None).unwrap();
+        assert_eq!(cert.reads().len(), 4);
+        assert!(cert.reads().windows(2).all(|pair| pair[0].question() < pair[1].question()));
+        let mut conflict = CertBuilder::new();
+        conflict.reads.extend_from_slice(cert.reads());
+        conflict.read(ReadKind::Layout, Subject::Code(d(1)), d(2), Fact::Bool(false));
+        assert_eq!(conflict.seal(None).unwrap_err(), CertError::Conflict);
     }
 
     #[test]
@@ -2180,7 +2739,22 @@ pub(crate) mod tests {
         // Every assigned tag round-trips. All unassigned bytes are refused.
         for k in ReadKind::ALL { assert_eq!(ReadKind::from_u8(k as u8).unwrap(), k); }
         for tag in 0..=u8::MAX {
-            assert_eq!(ReadKind::from_u8(tag).is_ok(), (1..=ReadKind::ALL.len()).contains(&(tag as usize)));
+            assert_eq!(ReadKind::from_u8(tag).is_ok(), (1..=28).contains(&tag) && !(21..=22).contains(&tag));
+        }
+    }
+
+    #[test]
+    fn an_own_proof_hashes_its_parts_in_one_run_of_bytes() {
+        for n in [1, 2, 9] {
+            let parts = (1..=n).flat_map(|i| [(OwnPart::Body, Digest32([i; 32])), (OwnPart::Layout, Digest32([0x80 + i; 32]))]);
+            let proof = OwnInputProof::new(parts).unwrap();
+            let mut bytes = OWN_DOMAIN.to_vec();
+            bytes.extend_from_slice(&(proof.parts().len() as u32).to_le_bytes());
+            for (k, d) in proof.parts() {
+                bytes.push(*k as u8);
+                bytes.extend_from_slice(&d.0);
+            }
+            assert_eq!(proof.digest(), Digest32(makepad_core_util::sha256::sha256(&bytes)));
         }
     }
 
@@ -2245,19 +2819,19 @@ pub(crate) mod tests {
     fn gate_contexts_capture_copies_self_and_unknown() {
         use crate::gate::{CodeDigest, Dg};
         use crate::jit::Callee;
-        let digest = |ctx: Vec<(Callee, Dg, bool)>| CodeDigest { own: Dg::Resolved(5), ctx: ctx.into() };
+        let digest = |ctx: Vec<(Callee, Dg)>| CodeDigest { own: Dg::Resolved(5), ctx: ctx.into() };
         let resolve = |g: &Dg| match g { Dg::Resolved(x) => Some(*x), _ => None };
         let name = |c: Callee| c.as_slot().map(|s| Subject::InlineOnly(d(s as u8)));
-        let full = digest(vec![(Callee::from_slot(3), Dg::Resolved(7), true), (Callee::CTX_SELF, Dg::Resolved(8), false), (Callee::from_slot(3), Dg::Resolved(7), true)]);
+        let full = digest(vec![(Callee::from_slot(3), Dg::Resolved(7)), (Callee::CTX_SELF, Dg::Resolved(8)), (Callee::from_slot(3), Dg::Resolved(7))]);
         let mut b = CertBuilder::new();
         crate::gate::cert_reads(&full, &mut { resolve }, &mut { name }, &mut b);
         assert!(!b.is_blind());
         let cert = b.seal(None).unwrap();
         assert_eq!(cert.reads().len(), 3, "own lowering, one copy (deduplicated), the self copy");
         assert!(cert.reads().iter().any(|r| r.kind == ReadKind::InlineCopy && r.subject == Subject::SelfRef));
-        assert!(cert.reads().iter().any(|r| r.subject == Subject::InlineOnly(d(3)) && r.context == inline_context(true) && r.fact == Fact::legacy(7)));
+        assert!(cert.reads().iter().any(|r| r.subject == Subject::InlineOnly(d(3)) && r.context == inline_context() && r.fact == Fact::legacy(7)));
         // a callee that cannot be named, a digest that does not resolve: blind
-        for ctx in [vec![(Callee::NO_SLOT, Dg::Resolved(7), true)], vec![(Callee::from_slot(4), Dg::Unknown, false)]] {
+        for ctx in [vec![(Callee::NO_SLOT, Dg::Resolved(7))], vec![(Callee::from_slot(4), Dg::Unknown)]] {
             let mut b = CertBuilder::new();
             crate::gate::cert_reads(&digest(ctx), &mut { resolve }, &mut { name }, &mut b);
             assert!(b.is_blind());
@@ -2301,7 +2875,7 @@ pub(crate) mod tests {
         let callee = |cls: Cls| {
             let mut f = Func::new("target".into(), 0);
             let p = f.vreg(cls);
-            f.params.push(p);
+            f.params.push(p.into());
             f
         };
         let (int, float) = (callee(Cls::I), callee(Cls::F64));

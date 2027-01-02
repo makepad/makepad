@@ -611,6 +611,20 @@
         }
     }
 
+    /// Events visit the items by id whatever slots they hold, and after a change to the items the
+    /// kept order is made again, also when their number is the same.
+    #[test]
+    fn the_event_order_follows_the_live_items() {
+        let mut order = Vec::new();
+        for ids in [&[7, 2, 9][..], &[7, 2, 9], &[7, 9, 2], &[7, 4, 9], &[7, 4], &[]] {
+            sync_event_order(&mut order, ids);
+            let mut sorted = ids.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(order.iter().map(|&(id, _)| id).collect::<Vec<_>>(), sorted);
+            assert!(order.iter().all(|&(id, slot)| ids[slot as usize] == id));
+        }
+    }
+
     /// The list alone as the root a bare `Cx` hands every event to.
     #[derive(Default)]
     struct MountedList(WidgetRef);
@@ -638,9 +652,9 @@
         let hovered = |cx: &Cx| row.borrow::<crate::button::Button>().unwrap().animator_in_state(cx, ids!(hover.on));
         // One mouse message through the loop; answers whether the list handed it to any item.
         let send = |cx: &mut Cx, msg: StudioToApp| {
-            list.borrow_mut().unwrap().event_item_ids.clear();
+            list.borrow_mut().unwrap().event_order.clear();
             cx.dispatch_studio_msg(msg, WindowId(1, 1), DVec2::default());
-            !list.borrow().unwrap().event_item_ids.is_empty()
+            !list.borrow().unwrap().event_order.is_empty()
         };
         let to = |at: DVec2, time: f64| StudioToApp::MouseMove(RemoteMouseMove { x: at.x, y: at.y, time, ..Default::default() });
         let bits = MouseButton::PRIMARY.bits();

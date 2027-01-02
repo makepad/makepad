@@ -23,8 +23,6 @@
 //! A header may instead be an overlay: values over a regular lattice, coloured through a palette,
 //! and marks per lattice cell, drawn over the part's own paint on whatever surface the renderer
 //! drew.
-//!
-//! SHADER LAW: unary minus has the lowest precedence; write `(0.0 - a) - b`.
 
 use crate::makepad_platform::*;
 

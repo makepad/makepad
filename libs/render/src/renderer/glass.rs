@@ -173,6 +173,8 @@ impl GlassView {
 
 #[derive(Default)]
 pub(super) struct GlassState {
+    /// The near rooms behind panes (renderer/portals.rs).
+    pub(super) portals: super::portals::PortalState,
     views: Vec<GlassView>,
     prefilter: Option<Box<DrawGlassPrefilter>>,
     seed: Option<Box<DrawGlassSeed>>,
@@ -435,11 +437,11 @@ impl Renderer {
                 field = tex;
                 ctl = [2.0, origin.y, 1.0 / (r[2] - r[0]), 0.5 / (r[3] - r[1])];
             }
-            dv.set_uniform(cx.cx, live_id!(shore_rect), &r);
-            dv.set_uniform(cx.cx, live_id!(shore_sky), &[sky.x, sky.y, sky.z]);
+            dv.set_uniform(cx.cx, id!(shore_rect), &r);
+            dv.set_uniform(cx.cx, id!(shore_sky), &[sky.x, sky.y, sky.z]);
         }
         dv.set_texture(2, field);
-        dv.set_uniform(cx.cx, live_id!(shore_ctl), &ctl);
+        dv.set_uniform(cx.cx, id!(shore_ctl), &ctl);
         if dv.can_instance() { cx.cx.add_instance(dv); }
     }
 
@@ -567,7 +569,7 @@ mod tests {
             }
             assert_eq!(renderer.clustered.uw, [[0.0; 4]; 3], "only the surface absorbs the captured bed");
             let slots = &draw.draw_shaders[shader.index].mapping.textures;
-            for (name, tex) in [(live_id!(sierra_opaque), &view.colour), (live_id!(sierra_depth), &view.depth)] {
+            for (name, tex) in [(id!(sierra_opaque), &view.colour), (id!(sierra_depth), &view.depth)] {
                 let at = slots.iter().position(|t| t.id == name).unwrap();
                 assert_eq!(surface.texture_slots[at].as_ref().unwrap().texture_id(), tex.texture_id());
             }

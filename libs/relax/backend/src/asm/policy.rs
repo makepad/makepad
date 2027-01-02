@@ -1,5 +1,5 @@
-//! Static policy for machine code Relax runs without having generated it: superoptimizer
-//! candidates and cached bytes (`Kind::Function`), and the `asm!` blocks of audited leaves
+//! Static policy for machine code Relax runs without having generated it: cached
+//! bytes (`Kind::Function`), and the `asm!` blocks of audited leaves
 //! (`Kind::Inline`, `allow_effect(inline_asm, ..)`). Decode the whole section, including
 //! unreachable bytes. A branch into an immediate or a fixup rewriting an opcode would invalidate
 //! the decoder's instruction boundaries. This checks instructions and control flow, not

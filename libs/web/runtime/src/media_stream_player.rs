@@ -72,8 +72,10 @@ pub(crate) fn src_object_set(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> J
             else { return Err(vm.type_error("srcObject must be a MediaSource, a MediaStream or null")) };
         ensure_player(h, n).src_object = kind; // load_media lets go of a bound stream first
         load_media(h, n);
-        Ok(JsValue::UNDEFINED)
-    })
+        Ok(())
+    })?;
+    crate::html_media::await_stable_state(cx)?;
+    Ok(JsValue::UNDEFINED)
 }
 
 #[cfg(feature = "rtc")]
@@ -330,7 +332,7 @@ mod live {
         if p.ready_state == HAVE_ENOUGH_DATA && !p.paused && !p.fired_playing {
             p.fired_playing = true;
             h.media_playback.pending_node_events.push_back((node, "playing"));
-            for cap in p.play_promises.drain(..) { h.media_playback.pending_play_settles.push((cap, None)); }
+            for cap in p.play_promises.drain(..) { h.media_playback.pending_media_settles.push((cap, None)); }
         }
         // A live stream cannot seek: a seek lands where it is.
         if p.seeking {

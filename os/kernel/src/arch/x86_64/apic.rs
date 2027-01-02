@@ -1,12 +1,15 @@
 //! Interrupt controllers: the legacy 8259A pair (remapped and masked), the local APIC in x2APIC
 //! mode (xAPIC MMIO as fallback) and every IOAPIC the firmware lists.
 //!
-//! Every device interrupt, pin or message, is aimed at the boot core. Without interrupt
-//! remapping a pin's or a message's destination is 8 bits wide, so that only works while the
-//! boot core's APIC id is below 255 (`device_irq_target`); on a machine where it is not, no
-//! device interrupt is routed at all, rather than one sent to the wrong core.
+//! Every interrupt pin is aimed at the boot core; a message goes where `STEERING` says. Without
+//! interrupt remapping a destination is 8 bits wide, so only a core whose APIC id is below 255
+//! can be named. The boot core is the fallback of every route: on a machine where its id is not
+//! (`device_irq_target`), no device interrupt is routed at all, rather than one sent to the
+//! wrong core. Host devices never sit behind an active remapper (`iommu`); an assigned one's
+//! destination is in its remapping entry.
 
-use super::{interrupt_policy, percpu, RankedKLock, X64};
+use super::interrupt_policy::{self, IrqCore, Steering, MSIX_VECTORS};
+use super::{percpu, RankedKLock, X64};
 use super::{cpuid, inb, outb, rdmsr, time, wrmsr, MSR_APIC_BASE};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::acpi::{MadtIso, MAX_MADT_IOAPICS};
@@ -14,6 +17,7 @@ use makepad_os_core::lockdep::rank;
 use makepad_os_core::safe_hw::poll_bounded;
 use makepad_os_core::hal::{Arch, HalError, IrqController, PageFlags};
 use makepad_os_core::paging::PTE_ADDR_MASK;
+use makepad_os_core::rt::CpuRuntimeState;
 use makepad_os_core::timer::{lapic_oneshot_ticks, next_timer_interval_ns, DEFAULT_TICK_NS};
 
 const APIC_BASE_ENABLE: u64 = 1 << 11;
@@ -36,6 +40,7 @@ const REG_TIMER_DIV: u32 = 0x3E;
 const LVT_MASKED: u64 = 1 << 16;
 const LVT_TIMER_ONESHOT: u64 = 0;
 const ICR_ASSERT: u64 = 1 << 14;
+const ICR_NMI: u64 = 0x400;
 const ICR_INIT: u64 = 0x500;
 const ICR_STARTUP: u64 = 0x600;
 const TIMER_DIV_16: u64 = 0b0011;
@@ -189,6 +194,11 @@ pub fn send_ipi(target_core: u32, vector: u8) {
     send_ipi_to_apic(percpu::cpu(target_core).apic_id.load(Ordering::Relaxed), vector);
 }
 
+/// Reaches a core that keeps its interrupts off.
+pub fn send_nmi(target_core: u32) {
+    write_icr(percpu::cpu(target_core).apic_id.load(Ordering::Relaxed), ICR_NMI | ICR_ASSERT);
+}
+
 pub fn send_init(apic_id: u32) {
     write_icr(apic_id, ICR_INIT | ICR_ASSERT);
 }
@@ -244,8 +254,13 @@ fn program_oneshot_ns(local: &percpu::CpuLocal, now: u64, interval: u64) {
     write(REG_TIMER_INIT, u64::from(ticks));
 }
 
+/// Stops this core's tick. A core that a Hard-RT thread has claimed also gives its device
+/// interrupts away here; the handoff then takes what is still pending, before the RT entry.
 pub fn timer_mask() {
     if let Some(local) = percpu::try_cpu_local() {
+        if local.runtime_state() == CpuRuntimeState::Draining {
+            crate::dev::pci::evacuate_interrupts(local.id());
+        }
         local.timer_enabled.store(false, Ordering::Relaxed);
         local.timer_deadline_ns.store(u64::MAX, Ordering::Relaxed);
     }
@@ -343,6 +358,26 @@ fn ioapic_pin(gsi: u32) -> Option<(u64, u32)> {
 pub fn device_irq_target() -> Option<u32> {
     let id = percpu::cpu(0).apic_id.load(Ordering::Relaxed);
     (id <= MAX_DEVICE_IRQ_APIC_ID).then_some(id)
+}
+
+/// Where each message-signalled vector goes. Whoever writes a message's destination, or masks
+/// it for good, holds this lock across the device writes and the update here.
+pub static STEERING: RankedKLock<Steering<MSIX_VECTORS>, { rank::IRQ_DEV }> = RankedKLock::new(Steering::new());
+
+/// The cores as `Steering::pick` weighs them. A core's claim by a Hard-RT thread is visible here
+/// before that core comes for `STEERING` to give its vectors away, so a vector aimed under the
+/// lock either avoids the core or is moved off it.
+pub fn irq_cores() -> impl Iterator<Item = IrqCore> {
+    let boot = percpu::cpu(0).phys_core_id.load(Ordering::Relaxed);
+    (0..percpu::cpu_count()).map(move |core| {
+        let c = percpu::cpu(core);
+        IrqCore {
+            core,
+            eligible: c.online.load(Ordering::Acquire) && c.runtime_state() == CpuRuntimeState::OsJit
+                && c.apic_id.load(Ordering::Relaxed) <= MAX_DEVICE_IRQ_APIC_ID,
+            beside_boot: c.phys_core_id.load(Ordering::Relaxed) == boot,
+        }
+    })
 }
 
 /// The platform interrupt controller as the HAL sees it: local APIC plus IOAPIC.

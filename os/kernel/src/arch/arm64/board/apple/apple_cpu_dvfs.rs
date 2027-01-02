@@ -6,7 +6,13 @@
 //! - Voltage scaling is hardware-autonomous via ACC/APSC; zero PMP/SPMI programming required.
 //! - Lock-free, allocation-free hot path: pure atomics for busy/idle tracking + non-blocking CAS
 //!   serialization when stepping `CLUSTER_PSTATE`.
+//! - An idle cluster steps down one ladder rung at a time. A wakeup returns to the top rung the
+//!   thermal cap allows in one step.
 #![forbid(unsafe_code)]
+
+/// Declared here because the host tests build this module: it covers the other Apple files.
+#[path = "apple_service_policy.rs"]
+pub mod service_policy;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
@@ -50,6 +56,12 @@ pub const DVFS_POLL_TIMEOUT_US: u64 = 400;
 pub const IDLE_HYSTERESIS_NS: u64 = 150_000_000;
 /// Rate limit between down-step transitions (`4 ms`).
 pub const MIN_DOWNSTEP_INTERVAL_NS: u64 = 4_000_000;
+
+/// The shortest sleep a due step asks for, so a busy register never makes the service spin.
+const MIN_SERVICE_SLEEP_NS: u64 = 50_000;
+
+/// A thermal cap that holds nothing back, per mille of the top clock.
+pub const UNCAPPED: u16 = 1000;
 
 const UNMAPPED_CLUSTER: u8 = u8::MAX;
 const MAX_CORES: usize = 64;
@@ -105,6 +117,29 @@ impl Cluster {
             Self::Ecpu0 => 8,
             Self::Pcpu0 => 20,
         }
+    }
+
+    /// Cataloged P-states, slowest first: the only ones the governor asks for. The uncataloged
+    /// PCPU0 `P8..P17` are passed over.
+    const fn rungs(self) -> &'static [u8] {
+        match self {
+            Self::Ecpu0 => &[1, 2, 3, 4, 5, 6, 7, 8],
+            Self::Pcpu0 => &[1, 2, 3, 4, 5, 6, 7, 18, 19, 20],
+        }
+    }
+
+    /// The fastest rung within `per_mille` of the cluster's top clock, `min_ps` below them all.
+    pub fn ceiling_ps(self, per_mille: u16) -> u8 {
+        let top = pstate_mhz(self, self.max_ps()).unwrap_or(0);
+        let limit = u64::from(top) * u64::from(per_mille.min(UNCAPPED));
+        self.rungs().iter().copied().rev()
+            .find(|&ps| pstate_mhz(self, ps).is_some_and(|mhz| u64::from(mhz) * 1000 <= limit))
+            .unwrap_or(self.min_ps())
+    }
+
+    /// The next rung below `ps`, never below `floor`.
+    fn rung_below(self, ps: u8, floor: u8) -> u8 {
+        self.rungs().iter().copied().rev().find(|&rung| rung < ps).unwrap_or(floor).max(floor)
     }
 
     pub const fn clamp_ps(self, ps: u8) -> u8 {
@@ -306,6 +341,14 @@ pub struct ClusterGovernor {
     cur_ps: AtomicU8,
     transitions: AtomicU64,
     hw_busy: AtomicBool,
+    /// The fastest P-state the thermal cap allows.
+    ceiling_ps: AtomicU8,
+    /// The service thread sleeps until this busy cluster goes idle.
+    watched: AtomicBool,
+    /// It did, and nobody told the service thread yet.
+    went_idle: AtomicBool,
+    /// When the service thread looks again after such a wake.
+    look_ns: AtomicU64,
 }
 
 impl ClusterGovernor {
@@ -320,7 +363,24 @@ impl ClusterGovernor {
             cur_ps: AtomicU8::new(cluster.boot_ps()),
             transitions: AtomicU64::new(0),
             hw_busy: AtomicBool::new(false),
+            ceiling_ps: AtomicU8::new(cluster.boost_ps()),
+            watched: AtomicBool::new(false),
+            went_idle: AtomicBool::new(false),
+            look_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Applies from the next [`Self::evaluate`] on, also to a busy cluster.
+    pub fn set_cap(&self, per_mille: u16) {
+        self.ceiling_ps.store(self.cluster.ceiling_ps(per_mille), Ordering::Release);
+    }
+
+    fn boost_ps(&self) -> u8 {
+        self.cluster.boost_ps().min(self.ceiling_ps.load(Ordering::Acquire))
+    }
+
+    fn floor_ps(&self) -> u8 {
+        self.cluster.idle_ps().min(self.boost_ps())
     }
 
     pub fn seed_initialized(&self, target_ps: u8, cur_ps: u8, now_ns: u64) {
@@ -358,13 +418,17 @@ impl ClusterGovernor {
             let prev = self.busy_mask.fetch_and(!bit, Ordering::AcqRel);
             if prev & !bit == 0 {
                 let ts = now_ns.max(1);
-                let _ = self.idle_since_ns.compare_exchange(0, ts, Ordering::AcqRel, Ordering::Acquire);
+                let _ = self.idle_since_ns.compare_exchange(0, ts, Ordering::SeqCst, Ordering::SeqCst);
+                if self.watched.load(Ordering::SeqCst) && self.watched.swap(false, Ordering::SeqCst) {
+                    self.look_ns.store(ts.saturating_add(IDLE_HYSTERESIS_NS), Ordering::Release);
+                    self.went_idle.store(true, Ordering::Release);
+                }
             }
         }
     }
 
     fn request_boost(&self, now_ns: u64) -> Option<u8> {
-        let boost = self.cluster.boost_ps();
+        let boost = self.boost_ps();
         let prev = self.target_ps.swap(boost, Ordering::AcqRel);
         if prev != boost {
             self.last_step_ns.store(now_ns, Ordering::Release);
@@ -372,39 +436,63 @@ impl ClusterGovernor {
         (self.hw_ps.load(Ordering::Acquire) != boost).then_some(boost)
     }
 
-    /// Evaluates cluster load against `IDLE_HYSTERESIS_NS` and returns `Some(ps)` only when the
-    /// hardware P-state needs to change.
+    /// Evaluates cluster load and the thermal cap, and returns `Some(ps)` only when the hardware
+    /// P-state needs to change. After `IDLE_HYSTERESIS_NS` of idleness the target goes down one
+    /// rung every `MIN_DOWNSTEP_INTERVAL_NS` until it reaches the idle P-state.
     pub fn evaluate(&self, now_ns: u64) -> Option<u8> {
         if self.busy_mask.load(Ordering::Acquire) != 0 {
             self.idle_since_ns.store(0, Ordering::Release);
             return self.request_boost(now_ns);
         }
+        // A cap is a ceiling at once: it does not wait for the ladder.
+        self.target_ps.fetch_min(self.boost_ps(), Ordering::AcqRel);
         let ts = now_ns.max(1);
         let since = match self.idle_since_ns.compare_exchange(0, ts, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => ts,
             Err(existing) => existing,
         };
-        if now_ns.saturating_sub(since) < IDLE_HYSTERESIS_NS {
-            let want = self.target_ps.load(Ordering::Acquire);
-            return (self.hw_ps.load(Ordering::Acquire) != want).then_some(want);
+        let target = self.target_ps.load(Ordering::Acquire);
+        let floor = self.floor_ps();
+        if target > floor
+            && now_ns.saturating_sub(since) >= IDLE_HYSTERESIS_NS
+            && now_ns.saturating_sub(self.last_step_ns.load(Ordering::Acquire)) >= MIN_DOWNSTEP_INTERVAL_NS
+            && self.target_ps.compare_exchange(target, self.cluster.rung_below(target, floor), Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            self.last_step_ns.store(now_ns, Ordering::Release);
         }
-        let low = self.cluster.idle_ps();
-        let cur_target = self.target_ps.load(Ordering::Acquire);
-        if cur_target != low {
-            let last = self.last_step_ns.load(Ordering::Acquire);
-            if now_ns.saturating_sub(last) < MIN_DOWNSTEP_INTERVAL_NS {
-                return None;
-            }
-            if self.busy_mask.load(Ordering::Acquire) != 0 {
-                self.idle_since_ns.store(0, Ordering::Release);
-                return self.request_boost(now_ns);
-            }
-            if self.target_ps.compare_exchange(cur_target, low, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                self.last_step_ns.store(now_ns, Ordering::Release);
-            }
+        // A core that woke during the step wins.
+        if self.busy_mask.load(Ordering::Acquire) != 0 {
+            self.idle_since_ns.store(0, Ordering::Release);
+            return self.request_boost(now_ns);
         }
         let want = self.target_ps.load(Ordering::Acquire);
         (self.hw_ps.load(Ordering::Acquire) != want).then_some(want)
+    }
+
+    /// When an idle cluster's next rung is due: `idle_since + 150 ms`, then one rung interval
+    /// after the last step. `None` while it is busy or at its floor, so a settled cluster asks
+    /// for no wakeup.
+    pub fn next_step_ns(&self) -> Option<u64> {
+        let since = self.idle_since_ns.load(Ordering::Acquire);
+        if since == 0 || self.busy_mask.load(Ordering::Acquire) != 0 || self.target_ps.load(Ordering::Acquire) <= self.floor_ps() {
+            return None;
+        }
+        let step = self.last_step_ns.load(Ordering::Acquire).saturating_add(MIN_DOWNSTEP_INTERVAL_NS);
+        Some(since.saturating_add(IDLE_HYSTERESIS_NS).max(step))
+    }
+
+    /// When the service thread has to look next. A busy cluster names no time: its last core to
+    /// go idle wakes the thread ([`LoadGovernor::take_idle_edge`]). One that keeps going idle and
+    /// busy again does so once per idle window.
+    pub fn next_look_ns(&self, now_ns: u64) -> Option<u64> {
+        if let Some(step) = self.next_step_ns() { return Some(step); }
+        if self.busy_mask.load(Ordering::Acquire) == 0 && self.target_ps.load(Ordering::Acquire) <= self.floor_ps() { return None; }
+        let look = self.look_ns.load(Ordering::Acquire);
+        if now_ns < look { return Some(look); }
+        self.watched.store(true, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // The core may have gone idle just before it could see that.
+        self.next_step_ns()
     }
 
     /// Apply at most one transition per service pass. A concurrent change to target_ps
@@ -461,6 +549,21 @@ impl LoadGovernor {
         &self.clusters[cluster.index()]
     }
 
+    /// Caps both clusters at `per_mille` of their top clocks (`UNCAPPED`: no cap).
+    pub fn set_thermal_cap(&self, per_mille: u16) {
+        for cluster in &self.clusters {
+            cluster.set_cap(per_mille);
+        }
+    }
+
+    /// How long the service thread may sleep at `now_ns` without missing a step-down: the
+    /// earliest cluster deadline, at most `limit_ns`.
+    pub fn sleep_ns(&self, now_ns: u64, limit_ns: u64) -> u64 {
+        self.clusters.iter().filter_map(|c| c.next_look_ns(now_ns))
+            .map(|due| due.saturating_sub(now_ns).max(MIN_SERVICE_SLEEP_NS))
+            .fold(limit_ns, u64::min)
+    }
+
     pub fn register_core(&self, slot: usize, mpidr: u64) -> Option<Cluster> {
         if slot >= MAX_CORES {
             return None;
@@ -495,6 +598,11 @@ impl LoadGovernor {
         }
     }
 
+    /// True once after a cluster the service thread watches went idle: it has to be woken.
+    pub fn take_idle_edge(&self) -> bool {
+        self.clusters.iter().fold(false, |edge, c| edge | (c.went_idle.load(Ordering::Acquire) && c.went_idle.swap(false, Ordering::AcqRel)))
+    }
+
     /// Updates `slot`'s activity state and evaluates both clusters so an active core's tick can
     /// step down a sleeping sibling cluster once its `150 ms` idle window elapses.
     pub fn on_tick(&self, slot: usize, active: bool, now_ns: u64) -> [Option<u8>; 2] {
@@ -512,8 +620,9 @@ impl LoadGovernor {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod live {
     use super::*;
-    use crate::arch::arm64::{apple_boot::{apple_hw::Regs, apple_wdt}, timer};
+    use crate::arch::arm64::{apple_aic, apple_boot::{apple_hw::Regs, apple_jit, apple_wdt}, irq, timer};
     use core::fmt::Write;
+    use core::sync::atomic::AtomicU16;
 
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static CLUSTER_VA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -541,15 +650,46 @@ mod live {
         (va != 0).then(|| RegsIo(Regs::from_va(va, DVFS_MAP_SIZE)))
     }
 
+    /// The thermal cap in per mille of each cluster's top clock. Published before `init` too.
+    static THERMAL_CAP: AtomicU16 = AtomicU16::new(UNCAPPED);
+
+    /// The thermal governor's current cap (`None`: none). Any thread. The next service pass
+    /// applies it.
+    pub fn set_thermal_cap(per_mille: Option<u16>) {
+        let cap = per_mille.unwrap_or(UNCAPPED);
+        if THERMAL_CAP.swap(cap, Ordering::AcqRel) != cap { apple_jit::wake_svc(); }
+    }
+
+    /// Wakes the service thread for a cluster that went idle on core `slot`, which holds no
+    /// scheduler lock. The thread may be this very core's, about to sleep: it interrupts itself.
+    fn tell_service(slot: usize) {
+        if !GOV.take_idle_edge() { return; }
+        apple_jit::wake_svc();
+        if slot == 0 { apple_aic::send_ipi_slot(slot, irq::SGI_KICK); }
+    }
+
     /// The pinned service thread is the sole runtime MMIO writer. Scheduler callbacks
     /// only publish desired states. A change during an apply is retried next service pass.
+    /// Evaluating here steps an idle cluster down although its cores take no scheduler tick.
     pub fn service() {
         if !ACTIVE.load(Ordering::Acquire) { return; }
+        GOV.set_thermal_cap(THERMAL_CAP.load(Ordering::Acquire));
+        let now_ns = timer::monotonic_ns();
         for cluster in Cluster::ALL {
             if let Some(io) = cluster_io(cluster) {
+                let _ = GOV.cluster(cluster).evaluate(now_ns);
                 let _ = GOV.cluster(cluster).apply_target(&io);
             }
         }
+    }
+
+    /// The service thread's next futex timeout: `limit_ns`, or less when a cluster's next
+    /// step-down is due sooner. The timeout is a one-shot deadline, so no tick is needed.
+    pub fn service_sleep_ns(limit_ns: u64) -> u64 {
+        if !ACTIVE.load(Ordering::Acquire) { return limit_ns; }
+        // A transition the hardware was too busy for is tried again soon.
+        let retry = Cluster::ALL.iter().any(|&c| { let s = GOV.cluster(c).snapshot(); s.hw_ps != s.target_ps });
+        GOV.sleep_ns(timer::monotonic_ns(), if retry { limit_ns.min(MIN_DOWNSTEP_INTERVAL_NS) } else { limit_ns })
     }
 
     fn fmt_ps(out: &mut dyn Write, cluster: Cluster, ps: u8) {
@@ -635,6 +775,7 @@ mod live {
             return;
         }
         GOV.note_core_idle(slot, now_ns);
+        tell_service(slot);
     }
 
     pub fn on_sched_tick(slot: usize, active: bool, now_ns: u64) {
@@ -642,6 +783,7 @@ mod live {
             return;
         }
         let _ = GOV.on_tick(slot, active, now_ns);
+        tell_service(slot);
     }
 
     pub fn snapshots() -> Option<[ClusterSnapshot; 2]> {
@@ -715,7 +857,7 @@ mod live {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use live::{
     init, log_live_status, mark_core_runnable, note_core_busy, note_core_idle, on_sched_tick,
-    read_live_status, register_core, service, snapshots,
+    read_live_status, register_core, service, service_sleep_ns, set_thermal_cap, snapshots,
     teardown_for_kexec,
 };
 
@@ -1036,11 +1178,13 @@ mod tests {
             assert_eq!(p_req, None, "PCPU0 stays at P20 while core 7 is busy");
         }
 
-        // At t = 152 ms (150 ms after first idle sample at t = 2 ms), ECPU0 steps down to P1 while PCPU0 stays at P20.
-        let [e_req, p_req] = gov.on_tick(0, false, 152_000_000);
-        assert_eq!(e_req, Some(1), "ECPU0 drops to P1 (900 MHz) after 150 ms idle");
-        assert_eq!(p_req, None, "PCPU0 remains boosted while core 7 is active");
-        assert_eq!(gov.cluster(Cluster::Ecpu0).apply_target(&e_io), Ok(true));
+        // From t = 152 ms (150 ms after first idle sample at t = 2 ms), ECPU0 walks down to P1 while PCPU0 stays at P20.
+        for (i, ps) in (1..=7).rev().enumerate() {
+            let [e_req, p_req] = gov.on_tick(0, false, 152_000_000 + i as u64 * MIN_DOWNSTEP_INTERVAL_NS);
+            assert_eq!(e_req, Some(ps), "ECPU0 steps down one rung at a time");
+            assert_eq!(p_req, None, "PCPU0 remains boosted while core 7 is active");
+            assert_eq!(gov.cluster(Cluster::Ecpu0).apply_target(&e_io), Ok(true));
+        }
         assert_eq!(gov.cluster(Cluster::Ecpu0).snapshot().hw_ps, 1);
         assert_eq!(gov.cluster(Cluster::Ecpu0).snapshot().cur_ps, 1);
 
@@ -1056,18 +1200,22 @@ mod tests {
         assert_eq!(gov.cluster(Cluster::Ecpu0).apply_target(&e_io), Ok(true));
         assert_eq!(gov.cluster(Cluster::Ecpu0).snapshot().hw_ps, 8);
 
-        // Now core 7 goes idle too: PCPU0 counts 150 ms from t=310 ms and steps down to P3 (1512 MHz) at t=460 ms.
+        // Now core 7 goes idle too: PCPU0 counts 150 ms from t=310 ms and walks down to P3 (1512 MHz) from t=460 ms.
         gov.note_core_idle(7, 310_000_000);
         assert_eq!(gov.on_tick(0, false, 459_000_000)[1], None, "PCPU0 stays P20 at 149 ms idle");
-        assert_eq!(gov.on_tick(0, false, 460_000_000)[1], Some(3), "PCPU0 drops to P3 (1512 MHz) at 150 ms idle");
-        assert_eq!(gov.cluster(Cluster::Pcpu0).apply_target(&p_io), Ok(true));
+        for (i, ps) in [19, 18, 7, 6, 5, 4, 3].into_iter().enumerate() {
+            let t = 460_000_000 + i as u64 * MIN_DOWNSTEP_INTERVAL_NS;
+            assert_eq!(gov.on_tick(0, false, t)[1], Some(ps), "PCPU0 passes over the uncataloged P8..P17");
+            assert_eq!(gov.cluster(Cluster::Pcpu0).apply_target(&p_io), Ok(true));
+            assert_eq!(gov.on_tick(0, false, t + 1_000_000)[1], None, "one rung per interval");
+        }
         assert_eq!(gov.cluster(Cluster::Pcpu0).snapshot().hw_ps, 3);
 
         // Instant PCPU0 wakeup on UI thread landing on core 8 -> immediate P20 (4464 MHz)!
-        assert_eq!(gov.note_core_busy(8, 461_000_000), Some((Cluster::Pcpu0, 20)));
+        assert_eq!(gov.note_core_busy(8, 490_000_000), Some((Cluster::Pcpu0, 20)));
         assert_eq!(gov.cluster(Cluster::Pcpu0).apply_target(&p_io), Ok(true));
         assert_eq!(gov.cluster(Cluster::Pcpu0).snapshot().hw_ps, 20);
-        assert_eq!(gov.cluster(Cluster::Pcpu0).snapshot().transitions, 2);
+        assert_eq!(gov.cluster(Cluster::Pcpu0).snapshot().transitions, 8);
 
         // `mark_core_runnable` cancels an impending 150 ms down-step without touching MMIO.
         gov.note_core_idle(8, 500_000_000);
@@ -1075,5 +1223,91 @@ mod tests {
         gov.mark_core_runnable(8);
         assert_eq!(gov.on_tick(0, false, 660_000_000)[1], None, "runnable wakeup prevents down-step");
         assert_eq!([Cluster::ALL[0].name(), Cluster::ALL[1].name()], ["ECPU0", "PCPU0"]);
+    }
+
+    #[test]
+    fn thermal_cap_is_a_ceiling_for_boost_ladder_and_floor() {
+        assert_eq!([1000, 600, 250, 0].map(|cap| Cluster::Pcpu0.ceiling_ps(cap)), [20, 7, 1, 1]);
+        assert_eq!([1000, 600, 250, 0].map(|cap| Cluster::Ecpu0.ceiling_ps(cap)), [8, 3, 1, 1]);
+        assert_eq!(Cluster::Pcpu0.ceiling_ps(u16::MAX), 20);
+
+        let gov = ClusterGovernor::new(Cluster::Pcpu0);
+        let io = MockDvfsIo::new(0, 20);
+        gov.seed_initialized(20, 20, 1);
+        assert_eq!(gov.note_core_busy(0, 10), None);
+        // A busy cluster comes down in one step and does not boost past the cap.
+        gov.set_cap(600);
+        assert_eq!(gov.evaluate(20), Some(7));
+        assert_eq!(gov.apply_target(&io), Ok(true));
+        assert_eq!(gov.note_core_busy(0, 30), None);
+        // An emergency cap below the idle P-state is the floor too, and needs no idle window.
+        gov.note_core_idle(0, 40);
+        gov.set_cap(250);
+        assert_eq!(gov.evaluate(50), Some(1));
+        assert_eq!(gov.next_step_ns(), None);
+        assert_eq!(gov.apply_target(&io), Ok(true));
+        // Cooled down: an idle cluster stays low, a wakeup boosts at once.
+        gov.set_cap(UNCAPPED);
+        assert_eq!(gov.evaluate(60), None);
+        assert_eq!(gov.note_core_busy(0, 70), Some(20));
+    }
+
+    #[test]
+    fn one_deadline_per_step_and_none_once_settled() {
+        const MS: u64 = 1_000_000;
+        let gov = LoadGovernor::new();
+        let cluster = gov.cluster(Cluster::Pcpu0);
+        gov.set_thermal_cap(UNCAPPED);
+        gov.cluster(Cluster::Ecpu0).seed_initialized(1, 1, 1);
+        cluster.seed_initialized(20, 20, 1);
+        cluster.note_core_busy(0, 5 * MS);
+        assert_eq!(cluster.next_step_ns(), None, "a busy cluster needs no wakeup");
+        assert_eq!(gov.sleep_ns(5 * MS, 1000 * MS), 1000 * MS);
+
+        cluster.note_core_idle(0, 10 * MS);
+        assert_eq!(cluster.next_step_ns(), Some(160 * MS), "idle_since + 150 ms");
+        assert_eq!(gov.sleep_ns(10 * MS, 1000 * MS), 150 * MS);
+        assert_eq!(gov.sleep_ns(10 * MS, MS), MS, "the service's own period is shorter");
+        assert_eq!(gov.sleep_ns(200 * MS, MS), MIN_SERVICE_SLEEP_NS, "an overdue step never spins");
+
+        // Sleeping from deadline to deadline, with no tick in between, walks the whole ladder.
+        let (mut now, mut wakes) = (10 * MS, 0);
+        while let Some(due) = cluster.next_step_ns() {
+            assert!(due > now);
+            now = due;
+            wakes += 1;
+            assert!(cluster.evaluate(now).is_some());
+        }
+        assert_eq!((cluster.snapshot().target_ps, wakes, now), (3, 7, 160 * MS + 6 * MIN_DOWNSTEP_INTERVAL_NS));
+        assert_eq!(gov.sleep_ns(now, 1000 * MS), 1000 * MS, "a settled cluster lets the core sleep");
+    }
+
+    #[test]
+    fn a_busy_cluster_names_no_time_and_its_last_idle_core_wakes_the_service() {
+        const MS: u64 = 1_000_000;
+        let gov = LoadGovernor::new();
+        gov.cluster(Cluster::Ecpu0).seed_initialized(1, 1, 1);
+        gov.cluster(Cluster::Pcpu0).seed_initialized(20, 20, 1);
+        for slot in [7, 8] {
+            gov.register_core(slot, 0x100 + slot as u64 - 6);
+            gov.note_core_busy(slot, MS);
+        }
+        assert_eq!(gov.sleep_ns(MS, u64::MAX), u64::MAX, "nothing to look at while it is busy");
+        gov.note_core_idle(7, 10 * MS);
+        assert!(!gov.take_idle_edge(), "another core still runs");
+        gov.note_core_idle(8, 20 * MS);
+        assert!(gov.take_idle_edge() && !gov.take_idle_edge(), "the last one tells, once");
+        assert_eq!(gov.sleep_ns(20 * MS, u64::MAX), 150 * MS, "the first step down");
+        // Work that comes and goes wakes nobody again within the window.
+        for at in [30, 50, 70] {
+            gov.note_core_busy(8, at * MS);
+            assert_eq!(gov.sleep_ns(at * MS, u64::MAX), (170 - at) * MS);
+            gov.note_core_idle(8, (at + 10) * MS);
+            assert!(!gov.take_idle_edge());
+        }
+        gov.note_core_busy(8, 160 * MS);
+        assert_eq!(gov.sleep_ns(170 * MS, u64::MAX), u64::MAX, "busy again at the look: back to waiting for the edge");
+        gov.note_core_idle(8, 180 * MS);
+        assert!(gov.take_idle_edge());
     }
 }

@@ -43,7 +43,6 @@ use crate::{
     widget_tree::CxWidgetExt,
 };
 use makepad_jobs::{board, JobEnd, JobId, JobSnapshot};
-use std::collections::HashMap;
 
 /// What the user asked of an ended job, for the app to act on.
 #[derive(Clone, Debug, PartialEq)]
@@ -329,11 +328,11 @@ pub struct JobList {
     #[live]
     empty_label: String,
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
-    rows: HashMap<JobId, WidgetRef>,
+    rows: FastHashMap<JobId, WidgetRef>,
     #[rust]
-    headings: HashMap<LiveId, WidgetRef>,
+    headings: FastHashMap<LiveId, WidgetRef>,
 }
 
 impl JobList {
@@ -347,7 +346,7 @@ impl JobList {
         if let Some(row) = self.rows.get(&id) {
             return Some(row.clone());
         }
-        let row = self.template(cx, live_id!(Row))?;
+        let row = self.template(cx, id!(Row))?;
         cx.widget_tree_insert_child(self.uid, LiveId(id.0), row.clone());
         self.rows.insert(id, row.clone());
         Some(row)
@@ -357,7 +356,7 @@ impl JobList {
         if let Some(h) = self.headings.get(&key) {
             return Some(h.clone());
         }
-        let h = self.template(cx, live_id!(Heading))?;
+        let h = self.template(cx, id!(Heading))?;
         cx.widget_tree_insert_child(self.uid, key, h.clone());
         self.headings.insert(key, h.clone());
         Some(h)
@@ -488,7 +487,7 @@ impl Widget for JobList {
         let (running, ended) = listed(&jobs);
         if jobs.is_empty() {
             let text = self.empty_label.clone();
-            if let Some(h) = self.heading(cx.cx.cx, live_id!(empty)) {
+            if let Some(h) = self.heading(cx.cx.cx, id!(empty)) {
                 h.set_text(cx.cx.cx, &text);
                 h.draw_all(cx, scope);
             }
@@ -501,7 +500,7 @@ impl Widget for JobList {
         }
         if !ended.is_empty() {
             let text = self.history_label.clone();
-            if let Some(h) = self.heading(cx.cx.cx, live_id!(history)) {
+            if let Some(h) = self.heading(cx.cx.cx, id!(history)) {
                 h.set_text(cx.cx.cx, &text);
                 h.draw_all(cx, scope);
             }

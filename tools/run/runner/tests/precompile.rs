@@ -36,11 +36,11 @@ fn compiler(base: &Path, workers: usize) -> Command {
         .env("RELAX_STD", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../libs/relax/compiler/std"))
         .env("RELAX_HOME", base.join("home")).env_remove("RELAX_LOADER")
         .env("RELAX_CACHE_DIR", base.join("run")).env("RELAX_TARGET_DIR", base.join("target"))
-        .env("CARGO_NET_OFFLINE", "true").env("RELAX_JIT_OBS", "1").env_remove("RELAX_PGO")
+        .env("CARGO_NET_OFFLINE", "true").env("RELAX_JIT_OBS", "1")
         .env("MAKEPAD_CPU_CORES", workers.to_string()).env("RELAX_JOBS", workers.to_string())
-        .env_remove("MAKEPAD_FORCE_PRECOMPILE").env_remove("RELAX_O3_ONLY").env_remove("RELAX_PRELINK_ALL").env_remove("RELAX_AHEAD_O3")
+        .env_remove("MAKEPAD_FORCE_PRECOMPILE").env_remove("RELAX_O3_ONLY").env_remove("RELAX_PRELINK_ALL")
         .env_remove("MAKEPAD_JIT_CACHE_DIR").env_remove("RELAX_WORKSPACE").env_remove("RELAX_REPORT_TO")
-        .env_remove("RELAX_SCRIPT_DEPTH").env_remove("RELAX_SCRIPT_CHAIN").env_remove("CARGO");
+        .env_remove("RELAX_OPT").env_remove("RELAX_AOT_CLASS").env_remove("RELAX_SCRIPT_DEPTH").env_remove("RELAX_SCRIPT_CHAIN").env_remove("CARGO");
     command
 }
 
@@ -396,6 +396,11 @@ fn check_warm(log: &str, base: &Path, published: u64, cold: u64) {
     }
 }
 
+/// A run whose O3 cache could not be readied compiles on demand and never changes tiers.
+fn check_on_demand(log: &str) {
+    assert!(log.contains("compiling on demand, at O3 only") && !log.contains("tiered"), "{log}");
+}
+
 fn crate_hits(log: &str, name: &str) -> u64 {
     let prefix = format!("pool crate {name} logical=");
     let id = log.lines().find_map(|l| l.strip_prefix(&prefix)).unwrap_or_else(|| panic!("{log}"))
@@ -420,10 +425,10 @@ edition = "2021"
 [workspace]
 "#).unwrap();
     let report = base.join("progress");
-    // An app's run (`--ahead`) starts from its whole O3 cache, linked before
-    // main, as a Runner record's (RELAX_O3_ONLY=1) does. RELAX_O3_ONLY=0 tiers.
+    // An app's run starts from its whole O3 cache, linked before main. The words
+    // and variables that once chose that, or its tiers, change nothing.
     let mut source = 0;
-    for (value, o3_only) in [(7, None), (7, Some("1")), (9, None), (11, Some("0"))] {
+    for (value, words, o3_only) in [(7, &[][..], None), (7, &["--ahead", "--o3-only"], Some("1")), (9, &["--ahead=minimal"], None), (11, &[], Some("0"))] {
         let miss = value != source;
         if miss {
             source = value;
@@ -431,26 +436,23 @@ edition = "2021"
                 fn main() {{ std::fs::write("../result", [{value}u8]).unwrap(); }}
             "#)).unwrap();
         }
-        let aot = o3_only != Some("0");
         let mut command = compiler(&base, 2);
         if let Some(o3_only) = o3_only { command.env("RELAX_O3_ONLY", o3_only); }
-        let out = command.args(["run", "--ahead", "--offline", "--report-to"]).arg(&report)
+        let out = command.arg("run").args(words).args(["--offline", "--report-to"]).arg(&report)
             .args(["auto-o3", "--", "--no-live"]).output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
         let events = fs::read_to_string(&report).unwrap();
         let done = events.lines().find(|line| line.starts_with("o3_done\t"));
-        assert_eq!(done.is_some(), miss && aot, "{events}\n{log}");
+        assert_eq!(done.is_some(), miss, "{events}\n{log}");
         if let Some(line) = done {
             assert_eq!(line.split('\t').nth(5), Some("2"), "{events}");
             assert!(events.find(line).unwrap() < events.find("main\t").unwrap(), "{events}");
         }
-        assert_eq!(log.contains("relax pool: prelink=all installed "), aot, "{log}");
+        assert!(log.contains("relax pool: prelink=all installed "), "{log}");
         let obs = barrier_fields(&log, "exit");
-        if aot {
-            assert_eq!(obs.get("boot_path"), Some(&"pool_v2"), "{log}");
-            assert_eq!(obs.get("fns_compiled"), Some(&"0"), "{log}");
-        }
+        assert_eq!(obs.get("boot_path"), Some(&"pool_v2"), "{log}");
+        assert_eq!(obs.get("fns_compiled"), Some(&"0"), "{log}");
         assert_eq!(fs::read(base.join("result")).unwrap(), [value]);
         fs::remove_file(base.join("result")).unwrap();
         fs::remove_file(&report).unwrap();
@@ -459,14 +461,74 @@ edition = "2021"
     // launcher a failed precompile and an exit for a runnable app.
     let alias = base.join("alias");
     std::os::unix::fs::symlink(&base, &alias).unwrap();
-    let out = compiler(&base, 2).env("RELAX_O3_ONLY", "1").env("MAKEPAD_JIT_CACHE_DIR", alias.join("isolated"))
-        .args(["run", "--ahead", "--offline", "--report-to"]).arg(&report)
+    let out = compiler(&base, 2).env("MAKEPAD_JIT_CACHE_DIR", alias.join("isolated"))
+        .args(["run", "--offline", "--report-to"]).arg(&report)
         .arg("auto-o3").output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && log.contains("starting with tiered compilation"), "{log}");
+    assert!(out.status.success(), "{log}");
+    check_on_demand(&log);
     assert!(!log.contains("prelink=all"), "{log}");
     assert!(!fs::read_to_string(&report).unwrap().contains("error\t"));
     assert_eq!(fs::read(base.join("result")).unwrap(), [11]);
+}
+
+/// A function's class is its own: a mark adds one build in full to the store every app shares, and
+/// each app's other functions stay as they were. Only the A/B override has a cache of its own.
+#[test]
+fn a_hot_mark_rebuilds_its_function_alone_for_every_app() {
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!("relax-hot-mark-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    let _scratch = Scratch(base.clone());
+    let app = base.join("app");
+    for (name, dep, src) in [("shared", "", ""), ("one", "shared = { path = \"../shared\" }", "one"), ("two", "shared = { path = \"../shared\" }", "two"), ("three", "shared = { path = \"../shared\" }", "three")] {
+        fs::create_dir_all(app.join(name).join("src")).unwrap();
+        fs::write(app.join(name).join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{dep}\n")).unwrap();
+        if !src.is_empty() {
+            fs::write(app.join(name).join("src/main.rs"), format!(
+                "fn main() {{ std::fs::write(\"../{src}\", shared::sum(std::hint::black_box(100)).to_string()).unwrap(); }}")).unwrap();
+        }
+    }
+    fs::write(app.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"one\", \"two\", \"three\", \"shared\"]\n").unwrap();
+    let shared = |mark: &str| fs::write(app.join("shared/src/lib.rs"), format!(r#"
+        fn step(x: u32) -> u32 {{ x.rotate_left(5) ^ 0x9e37 }}
+        #[inline(never)] fn other(n: u32) -> u32 {{ (0..n).fold(7, |a, i| step(a) ^ i) }}
+        pub fn sum(n: u32) -> u32 {{ mix(n) ^ other(n) }}
+        {mark} #[inline(never)] fn mix(n: u32) -> u32 {{ let mut a = 1; for i in 0..n {{ a = step(a).wrapping_add(i); }} a }}
+    "#)).unwrap();
+    let report = base.join("progress");
+    // The functions built, not taken from the store.
+    let precompile = |package: &str, class: Option<&str>| {
+        let mut command = compiler(&base, 2);
+        if let Some(class) = class { command.env("RELAX_AOT_CLASS", class); }
+        let out = command.args(["precompile", "--offline", "--report-to"]).arg(&report).arg(package).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success() && !log.contains("warning"), "{log}");
+        let events = fs::read_to_string(&report).unwrap();
+        fs::remove_file(&report).unwrap();
+        events.lines().find(|l| l.starts_with("o3_done\t")).map_or(0, |l| {
+            let field = |n: usize| l.split('\t').nth(n).unwrap().parse::<usize>().unwrap();
+            field(1) - field(6)
+        })
+    };
+    shared("");
+    let all = precompile("one", None);
+    assert!(all > 100, "{all}");
+    let second = precompile("two", None);
+    assert!(second < 10, "the second app builds its own code alone: {second} of {all}");
+    shared("#[relax(hot)]");
+    // An attribute belongs to its crate's interface: mix, other and the main that holds sum.
+    for app in ["one", "two"] {
+        let built = precompile(app, None);
+        assert!((1..=3).contains(&built), "{app}: the mark builds its own crate's functions alone: {built}");
+    }
+    let third = precompile("three", None);
+    assert!(third < 10, "a new app takes the build in full and the bounded ones: {third} of {all}");
+    let full = precompile("one", Some("full"));
+    assert!((100..all).contains(&full), "the override has its own cache, and copies away more functions: {full} of {all}");
+    assert_eq!(precompile("one", None), 0, "and leaves the default's alone");
+
+    let out = compiler(&base, 2).env("RELAX_AOT_CLASS", "most").args(["precompile", "--offline", "one"]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("RELAX_AOT_CLASS"));
 }
 
 #[test]
@@ -477,7 +539,10 @@ fn unanchored_path_dependency_still_runs_with_ahead() {
     for (name, manifest, file, source) in [
         ("dep", "", "lib", "pub fn value() -> u8 { 17 }"),
         ("app", "[workspace]\n[dependencies]\ndep = { path = \"../dep\" }", "main",
-            r#"fn main() { std::fs::write("../result", [dep::value()]).unwrap(); }"#),
+            r#"fn main() {
+                let prelink = std::env::var("RELAX_PRELINK_ALL").is_ok_and(|v| v == "1") as u8;
+                std::fs::write("../result", [dep::value(), prelink]).unwrap();
+            }"#),
     ] {
         let dir = base.join(name);
         fs::create_dir_all(dir.join("src")).unwrap();
@@ -485,14 +550,15 @@ fn unanchored_path_dependency_still_runs_with_ahead() {
         fs::write(dir.join(format!("src/{file}.rs")), source).unwrap();
     }
     let report = base.join("progress");
-    let out = compiler(&base, 2).env("RELAX_O3_ONLY", "1")
+    let out = compiler(&base, 2)
         .args(["run", "--ahead", "--o3-only", "--offline", "--report-to"]).arg(&report)
         .args(["app", "--", "--o3-only"]).output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && log.contains("starting with tiered compilation"), "{log}");
+    assert!(out.status.success(), "{log}");
+    check_on_demand(&log);
     let events = fs::read_to_string(&report).unwrap();
     assert!(!events.contains("o3_done\t") && !events.contains("error\t"), "{events}");
-    assert_eq!(fs::read(base.join("result")).unwrap(), [17]);
+    assert_eq!(fs::read(base.join("result")).unwrap(), [17, 1]);
 }
 
 #[test]
@@ -581,14 +647,14 @@ fn precompile_reuses_allocating_code_and_binds_each_apps_global_allocator() {
     fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
     let _scratch = Scratch(base.clone());
     let app = base.join("app");
-    for name in ["shared", "plain", "counting"] {
+    for name in ["shared", "plain", "other", "counting"] {
         fs::create_dir_all(app.join(name).join("src")).unwrap();
         let mut package = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
         if name != "shared" { package.push_str("[dependencies]\nshared = { path = \"../shared\" }\n"); }
         fs::write(app.join(name).join("Cargo.toml"), package).unwrap();
     }
     fs::write(app.join("Cargo.toml"), r#"[workspace]
-members = ["shared", "plain", "counting"]
+members = ["shared", "plain", "other", "counting"]
 resolver = "2"
 "#).unwrap();
     fs::write(app.join("shared/src/lib.rs"), r#"
@@ -610,7 +676,9 @@ resolver = "2"
             }
         }
     "#).unwrap();
-    fs::write(app.join("plain/src/main.rs"), "fn main() { shared::exercise(); }").unwrap();
+    for name in ["plain", "other"] {
+        fs::write(app.join(name).join("src/main.rs"), "fn main() { shared::exercise(); }").unwrap();
+    }
     fs::write(app.join("counting/src/main.rs"), r#"
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -641,7 +709,8 @@ resolver = "2"
             assert_eq!(CALLS.load(Relaxed) - before, 5);
         }
     "#).unwrap();
-    for (name, hits) in [("plain", 0), ("counting", 1)] {
+    // Code that calls the default allocator directly serves only the apps that use it.
+    for (name, hits) in [("plain", 0), ("other", 1), ("counting", 0)] {
         let out = compiler(&base, 2).args(["precompile", "--offline", name]).env("RELAX_VERBOSE", "1").output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
@@ -679,7 +748,7 @@ fn a_relaunch_precompiles_its_edit_in_its_window_and_starts_warm() {
     // the launcher's report of the run's start, which no relaunch writes to
     let launch = base.join("launch");
     let run = |value: u8, precompiled: bool| {
-        let out = compiler(&base, 2).env("RELAX_O3_ONLY", "1").args(["run", "--ahead", "--offline", "--report-to"]).arg(&launch)
+        let out = compiler(&base, 2).args(["run", "--offline", "--report-to"]).arg(&launch)
             .arg("relaunch-o3").output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
@@ -696,7 +765,7 @@ fn a_relaunch_precompiles_its_edit_in_its_window_and_starts_warm() {
         let report = relax_runner::PrecompileReport::new().unwrap();
         let path = report.path().to_path_buf();
         let mut precompile = compiler(&base, 2);
-        precompile.env("RELAX_O3_ONLY", "1").env("RELAX_PRELINK_ALL", "1").env("RELAX_REPORT_TO", &launch)
+        precompile.env("RELAX_PRELINK_ALL", "1").env("RELAX_REPORT_TO", &launch)
             .args(["precompile", "--report-to"]).arg(&path).args(["--ahead", "--offline", "relaunch-o3"]);
         let mut steps = Vec::new();
         let done = report.follow(precompile, |phase, done, total, item| steps.push((phase, done, total, item.to_string())), || called_off);
@@ -721,6 +790,13 @@ fn a_relaunch_precompiles_its_edit_in_its_window_and_starts_warm() {
     edit("\"nine\"");
     let (failed, _) = relaunch(false);
     assert!(failed.unwrap_err().starts_with("O3 precompile failed"));
+    // a start on the same edit shows its error, runs nothing and stays O3-only
+    fs::remove_file(base.join("result")).unwrap();
+    let out = compiler(&base, 2).args(["run", "--ahead", "--offline", "relaunch-o3"]).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && log.contains("mismatched types"), "{log}");
+    check_on_demand(&log);
+    assert!(!base.join("result").exists());
 
     edit("11");
     assert_eq!(relaunch(false).0, Ok(()));

@@ -126,7 +126,7 @@ fn lower_with_cache_taken(u: &mut Unit, target: u32) {
     assert!(made.unwrap(), "reader failed to lower the slot");
     let lowered = front.lowered.lock().unwrap();
     let Some(LoweredState::Ready(l)) = lowered.get(&target) else { panic!("expected a ready lowering") };
-    assert!(!l.func.plain_calls, "the stored clean verdict must select verified lowering");
+    assert!(!l.func.plain_calls(), "the stored clean verdict must select verified lowering");
     assert!(!l.callees.iter().any(|k| matches!(k, FnKey::Plain(_))), "verified lowering called a plain twin");
 }
 

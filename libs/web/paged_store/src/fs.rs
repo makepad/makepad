@@ -169,6 +169,30 @@ pub(crate) fn validate_path(rel: &str, allow_root: bool) -> io::Result<()> {
     validate_components(rel)
 }
 
+/// Creates `dir` and its missing ancestors, private to the user, each on disk before anything is
+/// put in it. So a directory with something in it is there to stay, and opening it syncs nothing.
+#[cfg(unix)]
+fn create_root(dir: &Path) -> io::Result<()> {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => if entries.next().is_some() { return Ok(()) },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() { create_root(parent)?; }
+            let mut builder = fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    // An empty one may be left by a process that ended before this.
+    dir.parent().map_or(Ok(()), |parent| File::open(parent)?.sync_all())
+}
+
+#[cfg(not(unix))]
+fn create_root(dir: &Path) -> io::Result<()> { fs::create_dir_all(dir) }
+
 fn validate_components(rel: &str) -> io::Result<()> {
     if rel.contains(['\0', '\\', ':'])
         || rel.split('/').any(|s| s.is_empty() || s.ends_with(['.', ' ']))
@@ -236,15 +260,7 @@ impl StdFs {
             encryption: None,
         };
         store.validate_root()?;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(&store.root)?;
-        // This is the first barrier for the profile itself, outside our relative namespace.
-        #[cfg(unix)]
-        for dir in store.root.ancestors() {
-            File::open(dir)?.sync_all()?;
-        }
+        create_root(&store.root)?;
         Ok(store)
     }
 
@@ -503,5 +519,25 @@ mod tests {
         assert_eq!(file.len()?, 6);
         drop(file);
         fs::remove_dir_all(base)
+    }
+
+    #[cfg(all(unix, not(makepad_os)))]
+    #[test]
+    fn a_new_root_is_private_and_one_in_use_opens_without_a_barrier() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut nonce = [0; 16];
+        makepad_network::os_random(&mut nonce)?;
+        let base = std::env::temp_dir().join(format!("paged-{}", crate::base32(&nonce)));
+        fs::create_dir(&base)?;
+        let (parent, root) = (base.join("a"), base.join("a/profile"));
+        StdFs::new(&root)?;
+        for dir in [&parent, &root] { assert_eq!(fs::metadata(dir)?.permissions().mode() & 0o777, 0o700); }
+        fs::write(root.join("used"), b"x")?;
+        // A parent that cannot be read cannot be synced either.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300))?;
+        let reopened = create_root(&root);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+        fs::remove_dir_all(base)?;
+        reopened
     }
 }

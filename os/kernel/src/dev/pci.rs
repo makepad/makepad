@@ -2,9 +2,11 @@
 //! message-signalled interrupts. The kernel only finds, maps and routes; a driver (the NVIDIA
 //! driver in the JIT image) programs its device through `KernelPalTable` v4.
 //!
-//! Every MSI-X / MSI message targets the boot core (an OsJit core) on a vector of
-//! `idt::VEC_MSIX_BASE..`: a device interrupt never reaches a Hard-RT core. Its handler counts
-//! and wakes (`irq_seq_word`); the driver's thread does the work.
+//! Every MSI-X / MSI message has a vector of `idt::VEC_MSIX_BASE..` and goes to an OsJit core:
+//! the boot core, or for a NIC and for the queues of a multi-queue device a worker core
+//! (`apic::STEERING`). A core that a Hard-RT thread claims gives its messages away first
+//! (`evacuate_interrupts`), so a device interrupt never reaches a Hard-RT core. The handler
+//! counts and wakes (`irq_seq_word`); the driver's thread does the work.
 //!
 //! INTx is not offered: routing a legacy pin needs the ACPI `_PRT`, which needs an AML
 //! interpreter. A function with neither MSI-X nor MSI gets `Unsupported`.
@@ -16,13 +18,15 @@
 //! asleep (D3hot) is woken the first time a driver takes it.
 
 use crate::arch::x86_64::percpu::cpu;
+use crate::arch::x86_64::idt::msix_slot;
+pub use crate::arch::x86_64::idt::Affinity;
 use crate::arch::x86_64::{acpi_reader, apic, idt, time};
 use crate::mm::vmm;
 use crate::sched::futex::futex_wake;
 use crate::sched::mutex::{KMutex, KMutexGuard};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::BootInfo;
 use makepad_os_core::acpi::{self, McfgInfo};
 use makepad_os_core::hal::{HalError, PageFlags};
@@ -97,14 +101,16 @@ struct IrqHandle {
     seq: AtomicU32,
     /// `(function index + 1) << 16 | entry`, 0 = free.
     owner: AtomicU32,
-    /// The vector `enable_irq` registered for it, for `stop_device` to give back.
+    /// The vector `enable_irq` registered for it, for `stop_device` to give back; 0 = none.
     vector: AtomicU32,
+    /// The function's MSI-X table (kernel address), 0 for MSI. Set before the vector is steered.
+    table: AtomicU64,
 }
 
 // Published once and retained until reset. Quiesce can read the topology
 // and claimed bits even when an AP was parked in a driver operation.
 static FUNCTIONS: AtomicPtr<Vec<Function>> = AtomicPtr::new(core::ptr::null_mut());
-static IRQS: [IrqHandle; MAX_IRQ_HANDLES] = [const { IrqHandle { seq: AtomicU32::new(0), owner: AtomicU32::new(0), vector: AtomicU32::new(0) } }; MAX_IRQ_HANDLES];
+static IRQS: [IrqHandle; MAX_IRQ_HANDLES] = [const { IrqHandle { seq: AtomicU32::new(0), owner: AtomicU32::new(0), vector: AtomicU32::new(0), table: AtomicU64::new(0) } }; MAX_IRQ_HANDLES];
 
 fn functions() -> &'static [Function] {
     // SAFETY: init publishes the fully populated vector once and never
@@ -510,7 +516,8 @@ pub fn enable_device(index: u32, mem: bool, bus_master: bool) -> Result<(), HalE
 /// Takes function `index` back from a driver that did not start it, or whose device does not
 /// confirm it stopped: bus mastering off, so the device reads and writes no memory whatever
 /// it still believes it was given; its interrupts off (MSI-X masked as a whole and per entry,
-/// MSI off); and every interrupt handle and vector `enable_irq` gave it handed back. Memory
+/// MSI off); and every interrupt handle and vector `enable_irq` gave it handed back, once the
+/// cores its interrupts went to have handled the last of them (so the caller may sleep). Memory
 /// decoding and the BAR mappings stay, so the driver can still read its registers, and a later
 /// `enable_device` and `enable_irq` start it again.
 pub fn stop_device(index: u32) -> Result<(), HalError> {
@@ -526,13 +533,25 @@ fn stop_locked(index: u32, f: &Function, state: &DeviceState) -> Result<(), HalE
         if owner >> 16 != index + 1 {
             continue;
         }
-        if state.msix_table_va != 0 {
-            let at = state.msix_table_va + u64::from(owner & 0xFFFF) * u64::from(MSIX_ENTRY_LEN) + u64::from(MSIX_ENTRY_VECTOR_CTRL);
-            // SAFETY: entry `owner & 0xFFFF` of the table `map_msix_table` mapped;
-            // `enable_irq` checked the entry against the table's size.
-            unsafe { (at as *mut u32).write_volatile(MSIX_ENTRY_CTRL_MASKED) };
+        let vector = h.vector.load(Ordering::Acquire) as u8;
+        if let Some(slot) = msix_slot(vector) {
+            // Masked and detached in one step: an evacuation would unmask the entry again.
+            let mut steering = apic::STEERING.lock();
+            if state.msix_table_va != 0 {
+                let at = state.msix_table_va + u64::from(owner & 0xFFFF) * u64::from(MSIX_ENTRY_LEN) + u64::from(MSIX_ENTRY_VECTOR_CTRL);
+                // SAFETY: entry `owner & 0xFFFF` of the table `map_msix_table` mapped;
+                // `enable_irq` checked the entry against the table's size. The read returns
+                // after the mask and every message the device sent before it.
+                unsafe {
+                    (at as *mut u32).write_volatile(MSIX_ENTRY_CTRL_MASKED);
+                    (at as *const u32).read_volatile();
+                }
+            }
+            steering.detach(slot);
         }
-        idt::unregister_msix(h.vector.load(Ordering::Acquire) as u8);
+        // Forgotten before it is free: from then on it can be another handle's.
+        h.vector.store(0, Ordering::Release);
+        idt::unregister_msix(vector);
         h.owner.store(0, Ordering::Release);
     }
     Ok(())
@@ -587,6 +606,7 @@ impl Drop for IrqClaimGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Some(vector) = self.vector {
+                IRQS[self.handle as usize].vector.store(0, Ordering::Release);
                 idt::unregister_msix(vector);
             }
             IRQS[self.handle as usize].owner.store(0, Ordering::Release);
@@ -652,11 +672,40 @@ fn write_vector(table: u64, entry: u16, address: u64, data: u32) -> bool {
         && read(MSIX_ENTRY_ADDR_HI) == (address >> 32) as u32 && read(MSIX_ENTRY_DATA) == data
 }
 
-/// Points MSI-X entry `entry` (or the MSI capability) at the boot core's `vector`. The caller
-/// checked that the function has it.
-fn program_vector(f: &Function, table: u64, entry: u16, vector: u8) {
-    let apic = u64::from(cpu(0).apic_id.load(Ordering::Relaxed));
-    let address = MSI_ADDRESS_BASE | (apic & 0xFF) << 12;
+/// The message address of `core`, whose APIC id fits (`apic::irq_cores`, `device_irq_target`).
+fn message_address(core: u32) -> u64 {
+    MSI_ADDRESS_BASE | u64::from(cpu(core).apic_id.load(Ordering::Relaxed) & 0xFF) << 12
+}
+
+/// Moves every device interrupt off `core`, which a Hard-RT thread has claimed. Called on that
+/// core with interrupts off; what already reached it is still pending and has its handler.
+///
+/// Cost: one load per interrupt handle, and per vector moved a handful of device accesses.
+pub(crate) fn evacuate_interrupts(core: u32) {
+    let mut steering = apic::STEERING.lock();
+    for h in IRQS.iter() {
+        let vector = h.vector.load(Ordering::Acquire) as u8;
+        let Some(slot) = msix_slot(vector).filter(|&slot| steering.target(slot) == Some(core)) else { continue };
+        let owner = h.owner.load(Ordering::Acquire);
+        let Ok(f) = function((owner >> 16).wrapping_sub(1)) else { continue };
+        let to = steering.pick(Affinity::Worker, apic::irq_cores());
+        // The reads after the writes return behind every message the device sent to `core`.
+        if f.desc.msix_cap != 0 {
+            write_vector(h.table.load(Ordering::Acquire), owner as u16, message_address(to), u32::from(vector));
+        } else {
+            // The vector stays, so one aligned write moves the message: it is never torn.
+            let at = u16::from(f.desc.msi_cap) + 4;
+            f.cfg.write32(at, message_address(to) as u32);
+            f.cfg.read32(at);
+        }
+        steering.aim(slot, to);
+    }
+}
+
+/// Points MSI-X entry `entry` (or the MSI capability) at `core`'s `vector`. The caller checked
+/// that the function has it.
+fn program_vector(f: &Function, table: u64, entry: u16, vector: u8, core: u32) {
+    let address = message_address(core);
     let d = f.desc;
     if d.msix_cap != 0 {
         write_vector(table, entry, address, u32::from(vector));
@@ -680,23 +729,29 @@ fn program_vector(f: &Function, table: u64, entry: u16, vector: u8) {
     f.cfg.write32(PCI_COMMAND, u32::from(command | PCI_CMD_INTX_DISABLE));
 }
 
+/// `enable_irq_on` with the default core: the boot core for a device's first message, a worker
+/// for each further one, which a multi-queue device has per queue.
+pub fn enable_irq(index: u32, entry: u16) -> Result<u32, HalError> {
+    enable_irq_on(index, entry, if entry == 0 { Affinity::Boot } else { Affinity::Worker })
+}
+
 /// Routes MSI-X entry `entry` (or, without MSI-X, the function's single MSI message, entry 0)
-/// to the boot core and returns its handle. Enabling it again returns the same handle.
+/// to a core of `affinity` and returns its handle. Enabling it again returns the same handle.
 ///
 /// Per-function serialization ensures that two threads enabling the same entry
 /// get one handle. The function, the entry and the MSI-X table's place in its BAR are checked
 /// before a handle or a vector is taken; a failure after that gives both back.
-pub fn enable_irq(index: u32, entry: u16) -> Result<u32, HalError> {
+pub fn enable_irq_on(index: u32, entry: u16, affinity: Affinity) -> Result<u32, HalError> {
     if index >= 0xFFFF {
         return Err(HalError::InvalidArg);
     }
-    // A message names its target core in 8 bits: without a boot core it can name, no device
-    // interrupt is routed (never one to another core).
+    // A message names its target core in 8 bits: without a boot core it can name there is
+    // nowhere to fall back to, and no device interrupt is routed.
     if apic::device_irq_target().is_none() {
         return Err(HalError::Unsupported);
     }
     let owner = ((index + 1) << 16) | u32::from(entry);
-    let (handle, vector) = {
+    let (handle, vector, core) = {
         let (f, mut state) = wake(index)?;
         if let Some(h) = IRQS.iter().position(|h| h.owner.load(Ordering::Acquire) == owner) {
             return Ok(h as u32);
@@ -720,13 +775,22 @@ pub fn enable_irq(index: u32, entry: u16) -> Result<u32, HalError> {
         let mut claim = IrqClaimGuard { handle, vector: None, armed: true };
         let vector = idt::register_msix(on_irq, handle).ok_or(HalError::NoSpace)?;
         claim.vector = Some(vector);
-        IRQS[handle as usize].vector.store(u32::from(vector), Ordering::Release);
+        let slot = msix_slot(vector).ok_or(HalError::NoSpace)?;
+        let h = &IRQS[handle as usize];
+        h.table.store(state.msix_table_va, Ordering::Release);
+        h.vector.store(u32::from(vector), Ordering::Release);
         f.claimed.store(true, Ordering::Release);
-        program_vector(f, state.msix_table_va, entry, vector);
+        let core = {
+            let mut steering = apic::STEERING.lock();
+            let core = steering.pick(affinity, apic::irq_cores());
+            program_vector(f, state.msix_table_va, entry, vector, core);
+            steering.aim(slot, core);
+            core
+        };
         claim.armed = false;
-        (handle, vector)
+        (handle, vector, core)
     };
-    kprintln!("[pci] function {} interrupt {} -> vector {:#x} on core 0 (handle {})", index, entry, vector, handle);
+    kprintln!("[pci] function {} interrupt {} -> vector {:#x} on core {} (handle {})", index, entry, vector, core, handle);
     Ok(handle)
 }
 

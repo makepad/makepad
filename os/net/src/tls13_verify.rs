@@ -678,7 +678,7 @@ mod tests {
         }, &Signer::P384(&p384_root_d));
         for suite in [TlsCipherSuite::Aes256GcmSha384, TlsCipherSuite::ChaCha20Poly1305Sha256] {
             let mut srv = TlsConn::new_server(TlsServerConfig { key_x963: p256_key, cert_der: p256_leaf.clone() }, [21; 32], [22; 32], [23; 32]).unwrap();
-            srv.prefer_suite = Some(suite);
+            srv.prefer_server_suites(&[suite]);
             let mut cli = TlsConn::new_client(TlsClientConfig {
                 server_name: Some("p256.example.test".into()),
                 verify: TlsVerifyMode::WebPki { roots: p384_roots.clone(), now_utc_secs: Some(NOW_2026) },

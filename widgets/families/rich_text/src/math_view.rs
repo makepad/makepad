@@ -5,8 +5,11 @@ use makepad_draw::{
     shader::draw_glyph::GlyphShapeId,
     text::{font::Font, font_family::FontFamilyId},
 };
-use makepad_latex_math::{self as latex_math, Joint, LayoutGlyph, LayoutItem, LayoutRule, MathStyle};
+use makepad_latex_math::{self as latex_math, Joint, LayoutGlyph, LayoutItem, LayoutRule, MathNode, MathStyle};
 use std::{collections::HashSet, rc::Rc};
+
+// The tree and layout types the view takes and hands out.
+pub use makepad_latex_math;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -72,9 +75,9 @@ pub struct MathView {
     #[live]
     text: String,
     #[live]
-    color: Vec4,
+    pub color: Vec4,
     #[live(11.0)]
-    font_size: f64,
+    pub font_size: f64,
     /// Lay out in TeX's text style: smaller fractions and limits beside the
     /// operator for inline math. Off uses display style.
     #[live(false)]
@@ -86,6 +89,12 @@ pub struct MathView {
     /// the formula.
     #[live]
     source_style: TextStyle,
+    /// The formula as a tree, set by the host; it takes the place of `text`.
+    #[rust]
+    math_node: Option<MathNode>,
+    /// The formula changed in a way `old_text` does not tell.
+    #[rust]
+    formula_changed: bool,
     #[rust]
     old_text: String,
     #[rust]
@@ -126,7 +135,7 @@ impl Widget for MathView {
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
         node.role = a11y_tree::Role::Image;
-        makepad_platform::a11y::set_string(&mut node.name, &self.text());
+        makepad_platform::a11y::set_string(&mut node.name, &self.text);
     }
 
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
@@ -144,18 +153,16 @@ impl Widget for MathView {
         let h = layout.height;
         // A Fill width centres the formula in it (display math); otherwise
         // the view is as wide as the formula.
-        let centred = walk.width.is_fill();
-        if !centred {
+        if !walk.width.is_fill() {
             walk.width = Size::Fixed(w as f64);
         }
         walk.height = Size::Fixed(h as f64);
         walk.margin.top += self.baseline_offset;
+        walk.baseline = turtle::Baseline::At(layout.ascent);
 
         let mut bounds = cx.walk_turtle_with_area(&mut self.area, walk);
         self.drawn = Some(cx.drawing_id());
-        if centred {
-            bounds.pos.x += ((bounds.size.x - w as f64) / 2.0).max(0.0);
-        }
+        bounds.pos = formula_pos(bounds, w);
         let color = self.color;
         // While a document writer captures text, a glyph whose face it embeds is drawn
         // by the writer as a shape instead, under the formula's source (without the lines
@@ -221,14 +228,90 @@ impl Widget for MathView {
     /// Redraws only for a new formula: a host sets the text on every draw,
     /// and a redraw asked while drawing records again in the next frame.
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
-        if self.text != text {
+        let was_node = self.math_node.take().is_some();
+        self.formula_changed |= was_node;
+        if was_node || self.text != text {
             self.text = text.to_string();
             self.redraw(cx);
         }
     }
 }
 
+/// Where the formula's top left is in the rect the view took: centred across
+/// a wider one.
+fn formula_pos(view: Rect, width: f32) -> DVec2 {
+    dvec2(view.pos.x + ((view.size.x - width as f64) / 2.0).max(0.0), view.pos.y)
+}
+
 impl MathView {
+    /// Shows a formula built as a tree, in display style or in text style
+    /// (`inline`), until `set_text` gives a TeX source again. Redraws only for
+    /// a new formula. The tree has no source text: `set_source_text` gives one.
+    pub fn set_math_node(&mut self, cx: &mut Cx, node: MathNode, display: bool) {
+        if self.inline == display {
+            self.inline = !display;
+            self.redraw(cx);
+        }
+        if self.math_node.as_ref() != Some(&node) {
+            self.math_node = Some(node);
+            self.formula_changed = true;
+            self.text.clear();
+            self.redraw(cx);
+        }
+    }
+
+    /// What a screen reader says and a document writer sets for copying, for
+    /// a formula shown by `set_math_node`, which clears it when the formula
+    /// changes. A view showing its `text` ignores this.
+    pub fn set_source_text(&mut self, source: &str) {
+        if self.math_node.is_some() && self.text != source {
+            self.text = source.to_string();
+        }
+    }
+
+    /// The formula's layout as last drawn, in logical pixels: its parts, and
+    /// the walk from a part to those around it.
+    pub fn math_layout(&self) -> Option<&latex_math::LayoutOutput> {
+        self.layout_cache.as_ref()
+    }
+
+    /// The size the formula takes at the present `font_size`, for a host that has to fit it.
+    pub fn formula_size(&mut self, cx: &mut Cx2d) -> DVec2 {
+        self.compile_math(cx);
+        self.layout_cache.as_ref().map_or(dvec2(0.0, 0.0), |l| dvec2(l.width as f64, l.height as f64))
+    }
+
+    /// The innermost part at `abs`, a pointer position, as last drawn
+    /// (`LayoutOutput::hit_test_part`), and the name of the innermost `\id`
+    /// group around it, empty when there is none.
+    pub fn hit_test_part(&self, cx: &Cx, abs: DVec2) -> Option<(usize, &str)> {
+        let layout = self.layout_cache.as_ref()?;
+        let at = abs - self.baseline_start(cx, layout)?;
+        let part = layout.hit_test_part(at.x, at.y)?;
+        Some((part, layout.parts[part].ids.last().map_or("", |id| id.as_str())))
+    }
+
+    /// The box of a part where it was last drawn, for an underline, a
+    /// highlight or a popover; `None` before the first draw.
+    pub fn part_rect(&self, cx: &Cx, part_idx: usize) -> Option<Rect> {
+        let layout = self.layout_cache.as_ref()?;
+        let b = layout.part_bounds(u32::try_from(part_idx).ok()?)?;
+        let start = self.baseline_start(cx, layout)?;
+        Some(Rect {
+            pos: start + dvec2(b.x as f64, b.y as f64),
+            size: dvec2(b.width as f64, b.height as f64),
+        })
+    }
+
+    /// Where the layout's origin, the left end of the baseline, was drawn. Read
+    /// from the area, which follows an alignment applied after the draw.
+    fn baseline_start(&self, cx: &Cx, layout: &latex_math::LayoutOutput) -> Option<DVec2> {
+        if !self.area.is_valid(cx) {
+            return None;
+        }
+        Some(formula_pos(self.area.rect(cx), layout.width) + dvec2(0.0, layout.ascent as f64))
+    }
+
     /// Sizes the formula for text `scale` times the base size (a heading's
     /// inline math); 1 draws it at `font_size`.
     pub fn set_text_scale(&mut self, cx: &mut Cx, scale: f64) {
@@ -260,12 +343,14 @@ impl MathView {
     fn compile_math(&mut self, cx: &mut Cx2d) {
         let font_family_id = self.draw_text.text_style.font_family_id();
         self.draw_text.text_style.ensure_fonts_loaded(cx.cx.cx);
-        if self.text == self.old_text
+        let empty = self.math_node.is_none() && self.text.is_empty();
+        if !self.formula_changed
+            && (self.math_node.is_some() || self.text == self.old_text)
             && self.font_size == self.old_font_size
             && self.inline == self.old_inline
             && self.text_scale == self.old_text_scale
             && self.old_font_family_id == Some(font_family_id)
-            && (self.layout_cache.is_some() || self.text.is_empty())
+            && (self.layout_cache.is_some() || empty)
             && !(self.shared_shapes && self.drawn != Some(cx.drawing_id()))
         {
             return;
@@ -274,13 +359,14 @@ impl MathView {
         let keep = self.drawn == Some(cx.drawing_id());
         self.shared_shapes = keep;
 
+        self.formula_changed = false;
         self.old_text = self.text.clone();
         self.old_font_size = self.font_size;
         self.old_inline = self.inline;
         self.old_text_scale = self.text_scale;
         self.old_font_family_id = Some(font_family_id);
 
-        if self.text.is_empty() {
+        if empty {
             self.layout_cache = None;
             self.components.clear();
             if !keep {
@@ -304,10 +390,17 @@ impl MathView {
             return;
         };
 
-        let nodes = latex_math::parse(&self.text);
+        let parsed;
+        let nodes = match &self.math_node {
+            Some(node) => std::slice::from_ref(node),
+            None => {
+                parsed = latex_math::parse(&self.text);
+                &parsed
+            }
+        };
         let layout_size = self.layout_size();
         let Some(layout) = latex_math::layout(
-            &nodes,
+            nodes,
             layout_font.data().as_slice(),
             layout_size,
             if self.inline {
@@ -469,4 +562,76 @@ fn push_component(dg: &DrawGlyph, shape_id: GlyphShapeId, glyphs: Vec<ComponentG
         size: shape.size,
         glyphs,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::makepad_draw::cx_draw::CxDraw;
+
+    fn frame(cx: &mut Cx, view: &mut MathView, pass: &DrawPass, list: &mut DrawList2d, walk: Walk) {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        // Aligned to the end, so the view moves after it is drawn.
+        let layout = Layout { align: Align { x: 1.0, y: 1.0 }, ..Layout::flow_down() };
+        cx2d.begin_root_turtle(dvec2(400.0, 300.0), Layout::flow_down());
+        cx2d.begin_turtle(Walk::fixed(400.0, 300.0), layout);
+        let _ = view.draw_walk(&mut cx2d, &mut Scope::empty(), walk);
+        cx2d.end_turtle();
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    #[test]
+    fn a_built_formula_maps_parts_to_the_screen_and_back() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let mut view = cx.with_vm(MathView::script_new_with_default);
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(400.0, 300.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let number = |n: &str| MathNode::id("n", vec![MathNode::Text(n.into())]);
+            let frac = |n: &str| MathNode::Frac(vec![number(n)], vec![MathNode::Char('x')]);
+
+            view.set_math_node(&mut cx, frac("12"), true);
+            assert_eq!(view.part_rect(&cx, 0), None, "nothing drawn yet");
+            let fit = Walk::new(Size::fit(), Size::fit());
+            for walk in [fit, Walk { width: Size::fill(), ..fit }] {
+                frame(&mut cx, &mut view, &pass, &mut list, walk);
+                let area = view.area.rect(&cx);
+                assert!(area.pos.y > 100.0, "aligned after the draw: {area:?}");
+                let n = view.math_layout().unwrap().part_named("n").unwrap();
+                let rect = view.part_rect(&cx, n).unwrap();
+                assert!(area.contains(rect.pos) && area.contains(rect.pos + rect.size), "{rect:?} in {area:?}");
+                let (part, name) = view.hit_test_part(&cx, rect.center()).unwrap();
+                assert_eq!(name, "n");
+                assert!(view.math_layout().unwrap().part_ancestors(part).contains(&n));
+                assert_eq!(view.hit_test_part(&cx, area.pos - dvec2(50.0, 50.0)), None);
+            }
+
+            // A new number lays out again; the source text for readers does not.
+            let width = |view: &MathView| view.math_layout().unwrap().width;
+            let two_digits = width(&view);
+            view.set_source_text("12/x");
+            view.set_math_node(&mut cx, frac("12"), true);
+            assert_eq!(view.text, "12/x");
+            view.set_math_node(&mut cx, frac("1234"), true);
+            assert_eq!(view.text, "");
+            frame(&mut cx, &mut view, &pass, &mut list, fit);
+            assert!(width(&view) > two_digits);
+
+            // Text takes over from the tree, and the tree from text.
+            view.set_text(&mut cx, "x");
+            frame(&mut cx, &mut view, &pass, &mut list, fit);
+            assert_eq!(view.math_layout().unwrap().part_named("n"), None);
+            view.set_math_node(&mut cx, frac("12"), true);
+            view.set_text(&mut cx, "x");
+            frame(&mut cx, &mut view, &pass, &mut list, fit);
+            assert_eq!(view.math_layout().unwrap().items.len(), 1);
+        });
+    }
 }

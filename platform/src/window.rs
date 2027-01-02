@@ -681,7 +681,9 @@ impl WindowHandle {
     /// Startup-only: seeds what `CxOsOp::CreateWindow` builds the native window from.
     ///
     /// `is_fullscreen` creates the window fullscreen on every desktop backend (the same window
-    /// state as `fullscreen()`). See `WindowRef::configure_window` for the full contract.
+    /// state as `fullscreen()`). Android, iOS and tvOS ignore it for the app's main window, which
+    /// fills the screen anyway: call `fullscreen()` there to hide the system bars.
+    /// See `WindowRef::configure_window` for the full contract.
     pub fn configure_window(
         &mut self,
         cx: &mut Cx,

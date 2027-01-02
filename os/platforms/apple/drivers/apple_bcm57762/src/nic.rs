@@ -298,7 +298,6 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         phy::sync_mac(&self.mmio, self.link);
         self.mmio.w32(MAC_TX_MODE, ENABLE | MAC_TX_MODE_MBUF_LOCKUP_FIX);
         self.mmio.w32(MAC_RX_MODE, ENABLE);
-        self.mmio.w32(MSGINT_MODE, ENABLE);
         self.mmio.w32(MISC_HOST_CTRL, HOST_CTRL | MASK_PCI_INT);
         self.mmio.w32(MAILBOX_INTERRUPT_0, 0);
     }
@@ -324,6 +323,9 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         self.link
     }
 
+    /// A link sample is under way: [`Self::service_link`] has to move it on.
+    pub fn link_poll_active(&self) -> bool { self.link_poll.is_some() }
+
     fn set_link(&mut self, link: NetLink) {
         if self.link != link {
             phy::sync_mac(&self.mmio, link);
@@ -348,13 +350,20 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         }
     }
 
-    /// Only unmask once the PCIe endpoint and its interrupt receiver are both armed.
-    pub fn set_interrupts(&mut self, enabled: bool) {
-        if self.running {
-            let mask = if enabled { 0 } else { MASK_PCI_INT };
-            self.mmio.w32(MISC_HOST_CTRL, HOST_CTRL | mask);
-            let _ = self.mmio.r32(MISC_HOST_CTRL);
-        }
+    /// Lets the chip send messages. Only after its PCI MSI capability was enabled; the other bits
+    /// keep what the reset gave them.
+    pub fn enable_messages(&mut self) {
+        if self.running { self.mmio.w32(MSGINT_MODE, self.mmio.r32(MSGINT_MODE) | ENABLE); }
+    }
+
+    /// Only unmask once the PCIe endpoint and its interrupt receiver are both armed. False if the
+    /// chip does not report the state asked for.
+    pub fn set_interrupts(&mut self, enabled: bool) -> bool {
+        if !self.running { return false; }
+        let want = host_ctrl(enabled);
+        self.mmio.w32(MISC_HOST_CTRL, want);
+        // The upper half is the chip's revision.
+        self.mmio.r32(MISC_HOST_CTRL) & 0xffff == want
     }
 
     pub fn stop(&mut self, clock: &impl Clock) -> Result<(), HalError> {
@@ -532,5 +541,70 @@ impl<M: Mmio, B: DmaMem> NetDevice for Bcm57762<M, B> {
 
     fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
         self.batch().recv(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// An MDIO port that answers each read `busy` polls after it was issued: link up, 1 Gb/s.
+    struct Mdio { command: Cell<u32>, busy: Cell<u32> }
+    impl Mmio for Mdio {
+        fn r8(&self, _: u32) -> u8 { 0 }
+        fn w8(&self, _: u32, _: u8) {}
+        fn r16(&self, _: u32) -> u16 { 0 }
+        fn w16(&self, _: u32, _: u16) {}
+        fn r32(&self, off: u32) -> u32 {
+            if off != MAC_MI_COM { return 0; }
+            if self.busy.get() != 0 {
+                self.busy.set(self.busy.get() - 1);
+                return MI_BUSY;
+            }
+            if (self.command.get() >> 16) & 31 == 1 { 4 } else { 7 << 8 }
+        }
+        fn w32(&self, off: u32, v: u32) {
+            if off == MAC_MI_COM {
+                self.command.set(v);
+                self.busy.set(2);
+            }
+        }
+    }
+
+    struct NoMem;
+    impl DmaMem for NoMem {
+        fn bus(&self) -> u64 { 0 }
+        fn len(&self) -> usize { 0 }
+        fn read(&self, _: usize, _: &mut [u8]) {}
+        fn write(&self, _: usize, _: &[u8]) {}
+        fn r32(&self, _: usize) -> u32 { 0 }
+        fn w32(&self, _: usize, _: u32) {}
+        fn r64(&self, _: usize) -> u64 { 0 }
+        fn w64(&self, _: usize, _: u64) {}
+    }
+
+    struct Still;
+    impl Clock for Still {
+        fn now_ns(&self) -> u64 { 0 }
+        fn wait(&self, _: u64) {}
+    }
+
+    #[test]
+    fn a_link_sample_is_active_only_from_its_start_to_its_answer() {
+        let mut nic = Bcm57762 {
+            mmio: Mdio { command: Cell::new(0), busy: Cell::new(0) }, status_blk: NoMem, tx_ring: NoMem, rx_std_ring: NoMem,
+            rx_ret_ring: NoMem, tx_bufs: NoMem, rx_bufs: NoMem, tx_prod: 0, tx_cons: 0, rx_std_prod: 0, rx_ret_cons: 0,
+            last_ack: StatusSnapshot::default(), mac: [0; 6], link: NetLink::default(), link_poll: None, rx_bad: 0, running: true,
+        };
+        nic.service_link(&Still, false);
+        assert!(!nic.link_poll_active(), "nobody asked for a sample");
+        nic.service_link(&Still, true);
+        let steps = (1..100).find(|_| {
+            assert!(nic.link_poll_active());
+            nic.service_link(&Still, false);
+            !nic.link_poll_active()
+        });
+        assert!(steps.is_some_and(|n| n > 1) && nic.link().up);
     }
 }

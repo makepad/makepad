@@ -284,6 +284,7 @@ pub(crate) fn disarm(seq: u64) {
 /// Waits up to `timeout` for the capture of request `seq`.
 #[relax_api::relax_api(loader = "the loader's frame capture (inspect `grab`): JIT code has no use for it")]
 pub fn wait(seq: u64, timeout: std::time::Duration) -> Option<Arc<Capture>> {
+    crate::may_wait();
     let deadline = std::time::Instant::now() + timeout;
     let mut st = state();
     loop {

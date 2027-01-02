@@ -12,5 +12,8 @@ pub mod tables;
 pub use params::*;
 pub use pass::*;
 
-/// Register the CORTAO draw types after `makepad_draw::script_mod`.
-pub use shaders::script_mod;
+/// Register the CORTAO draw types, and the cloud dome they read, after `makepad_draw::script_mod`.
+pub fn script_mod(vm: &mut makepad_draw::ScriptVm) -> makepad_draw::ScriptValue {
+    crate::cloud_dome::require(vm);
+    shaders::script_mod(vm)
+}

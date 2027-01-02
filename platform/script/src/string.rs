@@ -10,30 +10,24 @@ use ::std::sync::Arc;
 
 #[relax_api(handle, clone, run)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct ScriptRcString(pub Arc<String>);
+pub struct ScriptRcString(pub Arc<str>);
 
 #[relax_api(run)]
 impl ScriptRcString {
     #[relax_api(run)]
-    pub fn as_str(&self) -> &str { self.0.as_str() }
+    pub fn as_str(&self) -> &str { &self.0 }
 
     #[relax_api(run)]
-    pub fn from_str(value: &str) -> Self { Self(Arc::new(value.to_owned())) }
+    pub fn from_str(value: &str) -> Self { Self(value.into()) }
 
     pub fn new(str: String) -> Self {
-        Self(Arc::new(str))
+        Self(str.into())
     }
 }
 
 impl Borrow<str> for ScriptRcString {
     fn borrow(&self) -> &str {
-        (*self.0).as_str()
-    }
-}
-
-impl Borrow<String> for ScriptRcString {
-    fn borrow(&self) -> &String {
-        &(*self.0)
+        &self.0
     }
 }
 

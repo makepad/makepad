@@ -8,7 +8,7 @@
 //! 64-bit NEON vectors (uint8x8_t ...) live in the low half of a V128; 256-bit AVX vectors
 //! are two V128 halves (every AVX2 intrinsic here works per 128-bit lane or per half).
 
-use relax_backend::rir::{Block, Cls, Func, Inst, IntTy, Mem, Term, VReg, VW, VX};
+use relax_backend::rir::{BlockBuf, Cls, Func, Inst, IntTy, Mem, VReg, VW, VX};
 
 #[derive(Clone, Copy, PartialEq)]
 enum K {
@@ -438,20 +438,20 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
     // lowered shape: [result address if a vector result] + one param per argument
     let vec_ret = matches!(ret, Some(K::V) | Some(K::N) | Some(K::W));
     let np = args.len() + vec_ret as usize;
-    if f.params.len() != np || f.cabi.is_some() {
+    if f.params.len() != np || f.aux().cabi.is_some() {
         return f;
     }
-    if vec_ret && !f.rets.is_empty() || matches!(ret, Some(K::I)) && f.rets.len() != 1 || ret.is_none() && !f.rets.is_empty() {
+    if vec_ret && !f.rets().is_empty() || matches!(ret, Some(K::I)) && f.rets().len() != 1 || ret.is_none() && !f.rets().is_empty() {
         return f;
     }
     for (k, a) in args.iter().enumerate() {
-        if f.vregs[f.params[k + vec_ret as usize].0 as usize] != Cls::I {
+        if f.vregs[f.params[k + vec_ret as usize].vreg.0 as usize].cls() != Cls::I {
             return f;
         }
         let _ = a;
     }
     let params = f.params.clone();
-    let pos = f.blocks.first().and_then(|b| b.pos.first().copied()).unwrap_or(0);
+    let pos = f.blocks.first().and_then(|b| b.pos().first()).unwrap_or(0);
     let vregs_len = f.vregs.len();
     let mut b = Bd { f: &mut f, insts: Vec::new() };
     let mut vals = Vec::new();
@@ -460,22 +460,22 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
         vals.push(match a {
             K::V => {
                 let d = b.vreg(Cls::V128);
-                b.insts.push(Inst::VLoad(d, p, 0));
+                b.insts.push(Inst::VLoad(d, p.vreg, 0));
                 Val::V(d)
             }
             K::N => {
                 let t = b.vreg(Cls::I);
-                b.insts.push(Inst::Load(Mem::Int(8, false), t, p, 0));
+                b.insts.push(Inst::Load(Mem::Int(8, false), t, p.vreg, 0));
                 Val::V(b.vx1(VX::FromLo64, t))
             }
             K::W => {
                 let lo = b.vreg(Cls::V128);
                 let hi = b.vreg(Cls::V128);
-                b.insts.push(Inst::VLoad(lo, p, 0));
-                b.insts.push(Inst::VLoad(hi, p, 16));
+                b.insts.push(Inst::VLoad(lo, p.vreg, 0));
+                b.insts.push(Inst::VLoad(hi, p.vreg, 16));
                 Val::W(lo, hi)
             }
-            K::I => Val::S(p),
+            K::I => Val::S(p.vreg),
         });
     }
     let r = match gen(&mut b, &vals, consts).or_else(|| shift256(short, &mut b, &vals, consts)) {
@@ -488,23 +488,22 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
     };
     let mut rets = Vec::new();
     match ret {
-        Some(K::V) => b.insts.push(Inst::VStore(params[0], 0, v(r))),
+        Some(K::V) => b.insts.push(Inst::VStore(params[0].vreg, 0, v(r))),
         Some(K::N) => {
             let t = b.vx1(VX::Extract(VW::D, 0), v(r));
-            b.insts.push(Inst::Store(Mem::Int(8, false), params[0], 0, t));
+            b.insts.push(Inst::Store(Mem::Int(8, false), params[0].vreg, 0, t));
         }
         Some(K::W) => {
             let (lo, hi) = w(r);
-            b.insts.push(Inst::VStore(params[0], 0, lo));
-            b.insts.push(Inst::VStore(params[0], 16, hi));
+            b.insts.push(Inst::VStore(params[0].vreg, 0, lo));
+            b.insts.push(Inst::VStore(params[0].vreg, 16, hi));
         }
         Some(K::I) => rets.push(v(r)),
         None => {}
     }
     let insts = std::mem::take(&mut b.insts);
     drop(b);
-    let n = insts.len();
-    f.blocks = vec![Block { insts, pos: vec![pos; n], term: Term::Ret(rets), term_pos: pos, count: -1.0 }];
+    f.blocks = vec![BlockBuf::at(insts, f.ops.ret(rets), pos)].into();
     f.digest = None;
     f
 }
@@ -519,11 +518,11 @@ mod tests {
         let mut f = Func::new(name.into(), 0);
         let arg = f.vreg(Cls::I);
         let result = f.vreg(Cls::I);
-        f.params.push(arg);
-        f.rets.push(Cls::I);
+        f.params.push(arg.into());
+        f.push_ret(Cls::I);
         f.block();
-        f.blocks[0].insts.push(Inst::Load(Mem::Int(4, false), result, arg, 0));
-        f.blocks[0].term = Term::Ret(vec![result]);
+        f.blocks.at_mut(0).push(Inst::Load(Mem::Int(4, false), result, arg, 0), 0);
+        f.blocks[0].term = relax_backend::rir::Term::Ret1(result);
         f.digest = Some(crate::gate::take(&f));
         let vregs_len = f.vregs.len();
 
@@ -572,14 +571,14 @@ mod tests {
             // the lowered shape: the result's address, then a, b and c by address
             let mut f = Func::new(name.clone(), 0);
             let params: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
-            f.params = params;
+            f.set_params(params);
             f.block();
-            f.blocks[0].term = Term::Ret(vec![]);
+            f.blocks[0].term = relax_backend::rir::Term::Ret0;
             let mut options = crate::options::Options::default();
             options.opt.push("+checkra".into());
             let f = lower_intrinsic(&options, &name, &[], f);
             f.verify().unwrap();
-            let dots: Vec<VX> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+            let dots: Vec<VX> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| match i {
                 Inst::VX3(op, ..) => Some(*op),
                 _ => None,
             }).collect();
@@ -589,6 +588,7 @@ mod tests {
             let input = EvalInput { args: (0..4).map(|buf| Arg::Buf { buf, off: 0 }).collect(), bufs, ro: vec![] };
             let EvalOutcome::Return(_, mem) = eval(&f, &input) else { panic!("{short}: rir_eval did not return") };
             assert_eq!(mem.bufs[0], want, "rir_eval {short}");
+            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
             for dot in [None, Some(true), Some(false)] {
                 let mut options = options.clone();
                 options.cpu.arm_dotprod = dot;

@@ -251,3 +251,13 @@ fn const_pattern_generic_and_unnormalized_aliases_stay_opaque() {
         assert_eq!(tcx.dcx.err_count(), 0, "unexpected constant evaluation diagnostic");
     });
 }
+
+#[test]
+fn ctor_is_copy_and_string_patterns_stay_checked() {
+    fn copy<T: Copy>() {}
+    copy::<super::constructor::Ctor>();
+    let source = "pub fn f(s: &str) -> u8 { match s { \"a\" => 1, \"b\\n\" => 2, _ => 3 } }
+        pub fn open(s: &str) -> u8 { match s { \"a\" => 1, \"b\" => 2 } }";
+    assert!(errors(source, "f").is_empty());
+    assert_eq!(errors(source, "open").len(), 1);
+}

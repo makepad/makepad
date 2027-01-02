@@ -295,10 +295,20 @@ impl BoundArea {
 impl crate::js_host::WebHost {
     /// Hosted frames inherit their top-level site from the browser's grant.
     pub(crate) fn storage_key(&self, origin: &Origin) -> Option<StorageKey> {
-        match &self.config.storage_client {
-            Some(client) => client.partition_key(origin),
-            None => StorageKey::from_origins(&self.page.origin, origin),
+        if let Some(client) = &self.config.storage_client { return client.partition_key(origin); }
+        if let Some(creator) = self.config.worker_scope.as_ref().and_then(|s| s.creator.as_ref()) {
+            return creator.partition.as_ref().filter(|key| key.origin() == origin).cloned();
         }
+        StorageKey::from_origins(&self.page.origin, origin)
+    }
+
+    /// A popup is hosted by its opener but has a top-level storage partition of its own.
+    pub(crate) fn context_storage_key(&self, context: Option<makepad_web_dom::NodeId>, origin: &Origin) -> Option<StorageKey> {
+        use crate::frame_proxy::{context_doc, top_context_of};
+        let top = context_doc(self, top_context_of(self, context)).unwrap_or(self.page.doc);
+        // A service worker serves every page of the origin that registered it.
+        if top == self.page.doc && self.sub.sw_cache.scope.is_none() { self.storage_key(origin) }
+        else { StorageKey::from_origins(&self.document_origin(top), origin) }
     }
 
     pub(crate) fn storage_request(&mut self, doc: Option<makepad_web_dom::NodeId>, kind: Kind, op: StorageOp)

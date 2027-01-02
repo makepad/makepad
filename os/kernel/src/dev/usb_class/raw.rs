@@ -163,13 +163,14 @@ pub unsafe fn serial_io<P: Platform>(port_id: u32, buf: *mut u8, len: usize, fla
 }
 
 /// # Safety
-/// `req` is null or valid, and its `data` null or valid for `len` bytes.
-pub unsafe fn device_xfer<P: Platform>(dev_id: u32, req: *mut UsbXferReq) -> i32 {
+/// `req` is null or valid, and its `data` null or valid for `len` bytes. `caller` is the thread
+/// that made the call.
+pub unsafe fn device_xfer<P: Platform>(caller: reg::Caller, dev_id: u32, req: *mut UsbXferReq) -> i32 {
     // Safety: the caller's contract.
     let Some(req) = (if req.is_aligned() { unsafe { req.as_mut() } } else { None }) else { return -EINVAL };
     // Safety: the caller's contract for `data`.
     match unsafe { out(req.data as usize as *mut u8, req.len as usize) } {
-        Some(data) => reg::device_xfer::<P>(dev_id, req, data),
+        Some(data) => reg::device_xfer::<P>(caller, dev_id, req, data),
         None => {
             req.status = -EINVAL;
             -EINVAL

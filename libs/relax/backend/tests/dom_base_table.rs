@@ -6,28 +6,26 @@
 //! block).
 use relax_backend::regalloc;
 use relax_backend::rir::*;
-use std::sync::Arc;
 
 #[test]
 fn switch_edges_count_for_the_domain_base_block() {
     let mut f = Func::new("dom_table".to_string(), 0);
     let x = f.vreg(Cls::I);
-    f.params = vec![x];
+    f.set_params([x]);
     // b0 -> b1 (the dispatch) -> case blocks 2..8 (case k is b(2 + k)), default b8
     let blocks: Vec<u32> = (0..9).map(|_| f.block()).collect();
     f.blocks[0].term = Term::Jump(blocks[1]);
     let targets: Vec<u32> = (0..6).map(|k| 2 + k).collect();
-    f.blocks[1].term = Term::Switch(x, Arc::new(SwitchTable::new(0, targets, 8)));
+    f.blocks[1].term = Term::Switch(x, f.ops.new_switch(SwitchTable::new(0, targets, 8)));
     for k in 0..6u32 {
         let b = 2 + k;
         if k == 3 || k == 5 {
             let d = f.vreg(Cls::I);
-            f.blocks[b as usize].insts.push(Inst::Addr(d, Sym { id: 1, off: 0 }));
-            f.blocks[b as usize].pos.push(0);
+            f.blocks.at_mut(b as usize).push(Inst::Addr(d, Sym { id: 1, off: 0 }), 0);
         }
-        f.blocks[b as usize].term = Term::Ret(Vec::new());
+        f.blocks[b as usize].term = Term::Ret0;
     }
-    f.blocks[8].term = Term::Ret(Vec::new());
+    f.blocks[8].term = Term::Ret0;
     // sym id 1 is a Domain symbol (class byte 3)
     static CLASS: [u8; 2] = [0, 3];
     let reach = regalloc::reachable(&f);

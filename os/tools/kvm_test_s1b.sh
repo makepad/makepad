@@ -4,13 +4,13 @@
 # x86_64-unknown-linux-gnu Rust targets, a C compiler driver that knows where libgcc_eh.a is,
 # and binutils (readelf, nm, objdump).
 #
-# Static audits of the image (makepad-jit):
+# Static audits of the image (makepad-relax):
 #   - a static executable (ET_EXEC, x86-64) whose entry lies in the JIT host window at 1 GiB;
 #   - separate read+execute, read-only and read-write PT_LOADs, none writable and executable;
 #     a PT_TLS and a PT_GNU_EH_FRAME; no PT_DYNAMIC and no PT_INTERP;
 #   - no undefined symbol: every C library name is answered by makepad-os-std-shim;
-#   - no AVX instruction (the kernel saves the FXSAVE state only), but in the three relax-lex
-#     routines that are picked at run time where the CPU reports AVX2;
+#   - no AVX instruction (the kernel turns AVX on only where the CPU has it), but in the three
+#     relax-lex routines that are picked at run time where the CPU reports AVX2;
 #   - nothing under os depends on a crate outside this repository or turns on a
 #     nightly feature; the production kernel holds no SIMD or x87 instruction.
 #
@@ -32,13 +32,13 @@ done
 # Each crate builds into its own target directory, whatever CARGO_TARGET_DIR the caller has.
 PROD_TARGET="$ROOT/os/kernel/target/production"
 VMM_TARGET="$ROOT/os/kvm_run/target"
-JIT_TARGET="$ROOT/os/jit_host/target"
+JIT_TARGET="$ROOT/os/relax_host/target"
 (cd "$ROOT/os/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$ROOT/os/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$ROOT/os/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$ROOT/os/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 # A caller that names a default build target gets the host binary one level down.
 if [ ! -x "$VMM" ]; then
@@ -46,7 +46,7 @@ if [ ! -x "$VMM" ]; then
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$KERNEL" || { echo "ERROR: the kernel was not built under $PROD_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 DISK="/tmp/makepados_slice1b_disk.img"
 APP="/tmp/makepados_slice1b_hello_live.rs"
@@ -75,34 +75,35 @@ need() { grep -Eq -- "$2" "$1" || fail "$3"; }
 # --- static audits -----------------------------------------------------------------------
 
 { readelf -hW "$JIT"; readelf -lW "$JIT"; } > "$HEADERS"
-need "$HEADERS" "^ *Type: +EXEC " "makepad-jit is not a static executable (ET_EXEC)"
-need "$HEADERS" "^ *Machine: +Advanced Micro Devices X86-64" "makepad-jit is not an x86-64 image"
+need "$HEADERS" "^ *Type: +EXEC " "makepad-relax is not a static executable (ET_EXEC)"
+need "$HEADERS" "^ *Machine: +Advanced Micro Devices X86-64" "makepad-relax is not an x86-64 image"
 ENTRY="$(awk '/Entry point address:/ { print $4 }' "$HEADERS")"
 if [ "$((ENTRY))" -lt "$((0x40000000))" ] || [ "$((ENTRY))" -ge "$((0x80000000))" ]; then
-  fail "makepad-jit's entry $ENTRY is outside the JIT host window 0x40000000..0x80000000"
+  fail "makepad-relax's entry $ENTRY is outside the JIT host window 0x40000000..0x80000000"
 fi
 # Program header lines: Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align, the flags
 # being the text between the sixth field and the alignment.
 awk '$1 == "LOAD" { flags = $0; sub(/^ *LOAD +(0x[0-9a-f]+ +){5}/, "", flags); sub(/ +0x[0-9a-f]+ *$/, "", flags); gsub(/ /, "", flags); print flags }' "$HEADERS" | sort | uniq -c > "$HEADERS.loads"
 cat "$HEADERS.loads" >> "$HEADERS"
-grep -Eq '^ *1 RE$' "$HEADERS.loads" || fail "makepad-jit has no single read+execute PT_LOAD"
-grep -Eq '^ *1 R$' "$HEADERS.loads" || fail "makepad-jit has no single read-only PT_LOAD"
-grep -Eq '^ *1 RW$' "$HEADERS.loads" || fail "makepad-jit has no single read-write PT_LOAD"
-if grep -Eq 'RWE' "$HEADERS.loads"; then fail "makepad-jit has a writable and executable PT_LOAD"; fi
+grep -Eq '^ *1 RE$' "$HEADERS.loads" || fail "makepad-relax has no single read+execute PT_LOAD"
+grep -Eq '^ *1 R$' "$HEADERS.loads" || fail "makepad-relax has no single read-only PT_LOAD"
+grep -Eq '^ *1 RW$' "$HEADERS.loads" || fail "makepad-relax has no single read-write PT_LOAD"
+if grep -Eq 'RWE' "$HEADERS.loads"; then fail "makepad-relax has a writable and executable PT_LOAD"; fi
 rm -f "$HEADERS.loads"
-need "$HEADERS" "^ *TLS " "makepad-jit has no PT_TLS"
-need "$HEADERS" "^ *GNU_EH_FRAME " "makepad-jit has no PT_GNU_EH_FRAME"
-if grep -Eq '^ *(DYNAMIC|INTERP) ' "$HEADERS"; then fail "makepad-jit has a PT_DYNAMIC or PT_INTERP: it is not static"; fi
+need "$HEADERS" "^ *TLS " "makepad-relax has no PT_TLS"
+need "$HEADERS" "^ *GNU_EH_FRAME " "makepad-relax has no PT_GNU_EH_FRAME"
+if grep -Eq '^ *(DYNAMIC|INTERP) ' "$HEADERS"; then fail "makepad-relax has a PT_DYNAMIC or PT_INTERP: it is not static"; fi
 
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 
 # AVX: a ymm or zmm register, or a VEX-encoded mnemonic (they start with v; the few
-# non-vector instructions that do are named). The kernel never turns AVX state on, so the
-# CPU reports no usable AVX and an AVX instruction would trap. Three routines of relax-lex
-# are compiled for AVX2 whatever the build's target CPU is (`#[target_feature]`, chosen at
-# run time by `is_x86_feature_detected!`); they are the one exception, counted here, and
-# the image's first step proves on the live machine that the detection says no.
+# non-vector instructions that do are named). The kernel turns AVX state on only where
+# the CPU has it, so an AVX instruction outside a run-time choice would trap on the others.
+# Three routines of relax-lex are compiled for AVX2 whatever the build's target CPU is
+# (`#[target_feature]`, chosen at run time by `is_x86_feature_detected!`); they are the one
+# exception, counted here. AVX-512 stays off: the image's first step proves on the live
+# machine that the detection says so.
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
   /^ *[0-9a-f]+:/ {
@@ -119,7 +120,7 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     }
   }' > "$AVX"
 if grep -q '^FORBIDDEN ' "$AVX"; then
-  fail "makepad-jit holds $(grep -c '^FORBIDDEN ' "$AVX") AVX instructions outside the run-time dispatched routines (first: $(grep -m 1 '^FORBIDDEN ' "$AVX"))"
+  fail "makepad-relax holds $(grep -c '^FORBIDDEN ' "$AVX") AVX instructions outside the run-time dispatched routines (first: $(grep -m 1 '^FORBIDDEN ' "$AVX"))"
 fi
 DISPATCHED="$(grep -c '^DISPATCHED ' "$AVX" || true)"
 

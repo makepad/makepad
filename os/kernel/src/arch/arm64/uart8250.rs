@@ -1,8 +1,7 @@
-//! Early console on the DesignWare 8250 APB UART (`UART2` at `0xff1a_0000` on the DHO900: 32-bit
-//! register stride, as the device tree's `reg-shift = <2>` says), with a RAM ring of everything
-//! printed; and the board's immediate fan-safety switch.
+//! Early console on a DesignWare 8250 APB UART (32-bit register stride, as the device tree's
+//! `reg-shift = <2>` says), with a RAM ring of everything printed. The board names the UART.
 //!
-//! The loader leaves the UART at the console's rate (115200 8N1), so no divisor is touched.
+//! The loader leaves the UART at the console's rate, so no divisor is touched.
 
 #[cfg(not(feature = "board-apple"))]
 use super::{mmu, pstore_console};
@@ -11,11 +10,11 @@ use core::sync::atomic::AtomicU64;
 #[cfg(not(feature = "board-apple"))]
 use makepad_os_core::console_ring::try_tx_text;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 use makepad_os_core::{console_ring::LockFreeConsoleRing, lockdep};
 
-#[cfg(not(feature = "board-apple"))]
-pub const UART2_PA: u64 = 0xFF1A_0000;
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+pub use super::board::rk3399::{fan_is_on, fan_on_early, GPIO4_PA, UART2_PA};
 #[cfg(not(feature = "board-apple"))]
 const THR: u64 = 0x00;
 #[cfg(not(feature = "board-apple"))]
@@ -25,16 +24,6 @@ const LSR_THRE: u32 = 1 << 5;
 /// How long a byte may wait for the transmitter (about 10 ms at 115200 baud is 100 bytes).
 #[cfg(not(feature = "board-apple"))]
 const THRE_SPINS: u32 = 200_000;
-
-/// The DHO900's fan: `GPIO4_A5`, active high.
-#[cfg(not(feature = "board-apple"))]
-pub const GPIO4_PA: u64 = 0xFF79_0000;
-#[cfg(not(feature = "board-apple"))]
-pub const FAN_BIT: u32 = 1 << 5;
-#[cfg(not(feature = "board-apple"))]
-const GPIO_SWPORTA_DR: u64 = 0x00;
-#[cfg(not(feature = "board-apple"))]
-const GPIO_SWPORTA_DDR: u64 = 0x04;
 
 #[cfg(not(feature = "board-apple"))]
 static UART_VA: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +40,82 @@ const USR_TFNF: u32 = 1 << 1;
 #[cfg(not(feature = "board-apple"))]
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// The transmitter's interrupt: it says that the FIFO ran empty, and is on only while text waits.
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+mod tx_irq {
+    use super::*;
+    use crate::drv::irq::MissedIrqs;
+
+    const IER: u64 = 0x04;
+    const IER_THRE: u32 = 1 << 1;
+    /// What the FIFO holds: 6 ms at the console's rate.
+    const FIFO_BYTES: usize = 64;
+    /// Longer than any FIFO takes. Text that still waits then was not reported.
+    const LATE_NS: u64 = 50_000_000;
+
+    static LIVE: AtomicBool = AtomicBool::new(false);
+    /// When it was last turned on; 0 once it came.
+    static ARMED_NS: AtomicU64 = AtomicU64::new(0);
+    static MISSED: MissedIrqs = MissedIrqs::new();
+
+    fn set(on: bool) {
+        let va = UART_VA.load(Ordering::Acquire);
+        if va == 0 { return; }
+        wr(va, IER, if on { IER_THRE } else { 0 });
+        // Complete at the UART before the line is looked at again.
+        let _ = rd(va, IER);
+    }
+
+    /// The line is attached (`true`), or its text goes out at the scheduler's ticks again.
+    pub fn use_irq(on: bool) {
+        LIVE.store(on, Ordering::Release);
+        set(false);
+        if on { arm(); }
+    }
+
+    /// After a drain by a thread or a dispatcher: the interrupt takes over what is left.
+    pub(super) fn arm() {
+        fence(Ordering::SeqCst);
+        if UART_TX_RING.is_empty() || !LIVE.load(Ordering::Acquire) { return; }
+        ARMED_NS.store(super::super::timer::monotonic_ns().max(1), Ordering::Release);
+        set(true);
+    }
+
+    /// Whether the interrupt is still to be counted on for the text that waits.
+    pub(super) fn carries() -> bool {
+        if !LIVE.load(Ordering::Acquire) { return false; }
+        let armed = ARMED_NS.load(Ordering::Acquire);
+        armed != 0 && super::super::timer::monotonic_ns().saturating_sub(armed) < LATE_NS
+    }
+
+    /// Text that waited for an interrupt which never came is a miss; a few in a row and the
+    /// line is not used again. Before the drain that moves that text.
+    pub(super) fn audit() {
+        let armed = ARMED_NS.load(Ordering::Acquire);
+        if armed == 0 || carries() || UART_TX_RING.is_empty() || !LIVE.load(Ordering::Acquire) { return; }
+        if ARMED_NS.compare_exchange(armed, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+        if MISSED.timed_out(rd(UART_VA.load(Ordering::Acquire), LSR) & LSR_THRE != 0) {
+            use_irq(false);
+            CONSOLE_RING.push_chunk(b"[irq] uart2: does not report an empty FIFO, polled from now on\n");
+        }
+    }
+
+    /// The handler: refills the FIFO. True if the FIFO was empty.
+    #[cfg_attr(relax, makepad::allow_effect(unbounded_loop, reason = "moves at most one FIFO of text"))]
+    pub fn interrupt() -> bool {
+        set(false);
+        let raised = rd(UART_VA.load(Ordering::Acquire), LSR) & LSR_THRE != 0;
+        ARMED_NS.store(0, Ordering::Release);
+        MISSED.delivered();
+        if FATAL_ACTIVE.load(Ordering::Acquire) { return raised; }
+        // Nothing sent: the ring is empty, or its drain was interrupted and arms this again.
+        if UART_TX_RING.try_drain(FIFO_BYTES, try_tx_uart_nonblocking) != 0 { arm(); }
+        raised
+    }
+}
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+pub use tx_irq::{interrupt as tx_interrupt, use_irq as use_tx_irq};
+
 #[cfg(not(feature = "board-apple"))]
 fn rd(va: u64, off: u64) -> u32 {
     // SAFETY: `va` is the mapped register block.
@@ -60,21 +125,6 @@ fn rd(va: u64, off: u64) -> u32 {
 fn wr(va: u64, off: u64, v: u32) {
     // SAFETY: as above.
     unsafe { ((va + off) as *mut u32).write_volatile(v) }
-}
-
-/// Turns the cooling fan on: data bit latched high, then the pin made an output. Needs only
-/// the device window; GPIO4's clock runs from reset and the pin's mux resets to GPIO.
-#[cfg(not(feature = "board-apple"))]
-pub fn fan_on_early() {
-    let va = mmu::mmio_va(GPIO4_PA);
-    wr(va, GPIO_SWPORTA_DR, rd(va, GPIO_SWPORTA_DR) | FAN_BIT);
-    wr(va, GPIO_SWPORTA_DDR, rd(va, GPIO_SWPORTA_DDR) | FAN_BIT);
-}
-
-#[cfg(not(feature = "board-apple"))]
-pub fn fan_is_on() -> bool {
-    let va = mmu::mmio_va(GPIO4_PA);
-    rd(va, GPIO_SWPORTA_DR) & FAN_BIT != 0 && rd(va, GPIO_SWPORTA_DDR) & FAN_BIT != 0
 }
 
 #[cfg(not(feature = "board-apple"))]
@@ -111,14 +161,39 @@ impl Write for Raw {
         #[cfg(not(feature = "board-apple"))]
         pstore_console::append_fatal_bytes(s.as_bytes());
         #[cfg(not(feature = "board-apple"))]
-        for &b in s.as_bytes() {
-            if b == b'\n' {
-                putc_fatal(b'\r');
-            }
-            putc_fatal(b);
-        }
+        puts_fatal(s);
         Ok(())
     }
+}
+
+#[cfg(not(feature = "board-apple"))]
+fn puts_fatal(s: &str) {
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            putc_fatal(b'\r');
+        }
+        putc_fatal(b);
+    }
+}
+
+/// One more line of the failing core's report, for a board whose `finish_fatal` can fail.
+#[cfg(feature = "board-rk3566")]
+pub fn fatal_line(args: fmt::Arguments) {
+    let _ = Raw.write_fmt(args);
+    let _ = Raw.write_str("\n");
+}
+
+/// One line to the UART alone, before a reset. It takes no lock and reaches no log.
+#[cfg(feature = "board-rk3566")]
+pub fn raw_line(args: fmt::Arguments) {
+    struct Wire;
+    impl Write for Wire {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            puts_fatal(s);
+            Ok(())
+        }
+    }
+    let _ = writeln!(Wire, "{args}");
 }
 
 #[cfg(not(feature = "board-apple"))]
@@ -140,9 +215,34 @@ fn try_tx_uart_nonblocking(bytes: &[u8]) -> usize {
     })
 }
 
+/// Whether text waits for a drain that no interrupt will do. The scheduler has a core come back
+/// for it. The RK3566 needs no such call: its boot core keeps the tick.
+#[cfg(not(feature = "board-rk3566"))]
+pub fn pending() -> bool {
+    #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+    if CONSOLE_RING.is_empty() && tx_irq::carries() { return false; }
+    #[cfg(not(feature = "board-apple"))]
+    if !UART_TX_RING.is_empty() { return !FATAL_ACTIVE.load(Ordering::Acquire); }
+    !CONSOLE_RING.is_empty() && !FATAL_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Drains `ring` with `drain`, and looks again after giving its guard back: a writer that found
+/// the guard taken meanwhile has left its text to this core. Text that two passes could not move
+/// (a full FIFO, a chunk still being written) is for the next caller, see `pending`.
+fn drain_all(ring: &LockFreeConsoleRing, mut drain: impl FnMut() -> usize) {
+    // Pairs with the same fence of the other side: this core sees the text, or that one the guard free.
+    fence(Ordering::SeqCst);
+    let mut stuck = 0;
+    while stuck < 2 {
+        stuck = if drain() == 0 { stuck + 1 } else { 0 };
+        fence(Ordering::SeqCst);
+        if ring.is_empty() { break; }
+    }
+}
+
 pub fn try_drain(_max_uart_bytes: usize) {
     if FATAL_ACTIVE.load(Ordering::Acquire) || !lockdep::can_drain_console_now::<super::Arm64>() { return; }
-    CONSOLE_RING.try_drain(4096, |chunk| {
+    drain_all(&CONSOLE_RING, || CONSOLE_RING.try_drain(4096, |chunk| {
         if FATAL_ACTIVE.load(Ordering::Acquire) { return 0; }
         #[cfg(feature = "board-apple")]
         if super::apple_mmu::is_ready() { super::apple_boot::apple_hw::log(chunk); }
@@ -152,9 +252,38 @@ pub fn try_drain(_max_uart_bytes: usize) {
             UART_TX_RING.push_chunk(chunk);
         }
         chunk.len()
-    });
+    }));
     #[cfg(not(feature = "board-apple"))]
-    if _max_uart_bytes != 0 { UART_TX_RING.try_drain(_max_uart_bytes, try_tx_uart_nonblocking); }
+    {
+        #[cfg(feature = "board-rk3399")]
+        tx_irq::audit();
+        let mut left = _max_uart_bytes;
+        drain_all(&UART_TX_RING, || {
+            let sent = UART_TX_RING.try_drain(left, try_tx_uart_nonblocking);
+            left -= sent;
+            sent
+        });
+        #[cfg(feature = "board-rk3399")]
+        tx_irq::arm();
+    }
+}
+
+/// Waits until every line printed so far is in the retained logs, for `console_ring::SETTLE_NS` at
+/// most. Another core may be moving some of them, or may be writing a log: this waits for no lock, and
+/// what it cannot move stays in the console's ring. False if some text is not in the logs.
+#[cfg(feature = "board-rk3566")]
+#[must_use]
+pub fn settle() -> bool {
+    let may_drain = lockdep::can_drain_console_now::<super::Arm64>();
+    let fatal = || FATAL_ACTIVE.load(Ordering::Acquire);
+    let settled = CONSOLE_RING.settle(|chunk| {
+        if !may_drain || fatal() || !pstore_console::try_append(chunk) { return false; }
+        UART_TX_RING.push_chunk(chunk);
+        true
+    }, super::timer::monotonic_ns, fatal);
+    // What the UART has room for. The next drain sends the rest.
+    UART_TX_RING.try_drain(64, try_tx_uart_nonblocking);
+    settled
 }
 
 pub fn print(args: fmt::Arguments) {
@@ -175,7 +304,7 @@ pub fn dropped() -> u64 {
 }
 
 /// The end of the line: interrupts off, the report written without the console lock (its
-/// holder may be what failed), then this core stops. The fan stays on. On Apple, once the
+/// holder may be what failed), then this core stops. On Apple, once the
 /// MMU is up, the board's terminal path takes over: crash slot, USB-C log, reset.
 pub fn fatal(write: impl FnOnce(&mut dyn Write)) -> ! {
     // SAFETY: masking interrupts on this core.

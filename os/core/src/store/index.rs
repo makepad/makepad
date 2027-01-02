@@ -441,7 +441,8 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     pub(super) fn lookup_kv(&mut self, key: &[u8]) -> Result<Option<KvRecord>, HalError> {
         check_key(key)?;
         if self.index_ready() {
-            return Ok(self.index.index.as_ref().unwrap().get(key).copied());
+            let found = self.index.index.as_ref().unwrap().get(key).copied();
+            return found.map(|rec| self.checked_kv(rec)).transpose();
         }
         Ok(self.walk_kv(key)?.map(|(_, rec)| rec))
     }

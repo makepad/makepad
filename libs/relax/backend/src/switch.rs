@@ -2,6 +2,7 @@
 //! `char` match, or an enum's discriminant match, in the order the arms were written) become the
 //! cheapest of
 //!   * a jump table (`Term::Switch`) for a dense set of values,
+//!   * a packed value lookup or character mask in one or two integer registers,
 //!   * bit tests (one shift-and-mask per target) for a few targets over a span of at most 64,
 //!   * a balanced binary search over the case ranges, ending in one range test (`x - lo <= hi - lo`,
 //!     unsigned) per range,
@@ -17,6 +18,7 @@
 
 use crate::regalloc::{for_defs, for_uses, term_uses};
 use crate::rir::*;
+use crate::stats::opt_off;
 
 /// Shared with the middle end so one objective can travel all the way to lowering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -36,13 +38,50 @@ struct Test {
     cond: Cond,
     signed: bool,
     k: i64,
+    /// An already lowered unsigned range: (x | bit) - base <= k.
+    range: Option<(i64, i64)>,
     t: u32,
     e: u32,
 }
 
+impl Test {
+    fn values(self, signed: bool) -> Ranges {
+        let Some((base, bit)) = self.range else { return holds(self.cond, enc(self.k, signed)) };
+        let mut r = Vec::new();
+        let mut add = |start| {
+            let lo = enc(start, signed);
+            let hi = lo.wrapping_add(self.k as u64);
+            if hi < lo {
+                r.push((0, hi));
+                r.push((lo, u64::MAX));
+            } else {
+                r.push((lo, hi));
+            }
+        };
+        if bit != 0 { add(base ^ bit); }
+        add(base);
+        r
+    }
+
+    fn insts(self) -> usize {
+        match self.range {
+            None => 1,
+            Some((_, 0)) => 2,
+            Some(_) => 3,
+        }
+    }
+}
+
+// Clearing the bit gives the other range only if it stays set throughout
+// the matched interval.
+fn foldable_range(base: i64, width: i64, bit: i64) -> bool {
+    bit > 0 && (bit as u64).is_power_of_two() && base & bit != 0
+        && base >= 0 && width < bit - (base & (bit - 1))
+}
+
 /// An independent immediate may have been scheduled after the compare.
-fn comparison(b: &Block, speed: bool) -> Option<&Inst> {
-    match b.insts.as_slice() {
+fn comparison(b: BlockRef<'_>, speed: bool) -> Option<&Inst> {
+    match b.insts {
         [.., cmp @ Inst::ICmpI(_, _, d, x, _), Inst::Iconst(v, _)] if speed && v != d && v != x => Some(cmp),
         _ => b.insts.last(),
     }
@@ -60,7 +99,7 @@ impl CaseWeights {
     pub fn new(f: &Func, rpo: impl DoubleEndedIterator<Item = usize>) -> Self {
         let mut tests = vec![(VReg(0), 0, 0); f.blocks.len()];
         for b in rpo.rev() {
-            let block = &f.blocks[b];
+            let block = f.blocks.at(b);
             let Term::Branch(c, t, e) = block.term else { continue };
             let Some(&Inst::ICmpI(cond, _, d, x, _)) = comparison(block, true) else { continue };
             if d != c || d == x || t == e { continue; }
@@ -150,7 +189,7 @@ fn intersect(a: &Ranges, b: &Ranges) -> Ranges {
     out
 }
 
-fn subtract(a: &Ranges, b: &Ranges) -> Ranges {
+fn subtract(a: &Ranges, b: &[(u64, u64)]) -> Ranges {
     let mut cur: Ranges = a.clone();
     for &(bl, bh) in b {
         let mut next = Vec::with_capacity(cur.len() + 1);
@@ -230,17 +269,17 @@ impl Chain<'_> {
                 continue;
             };
             if let Some(cost) = self.cost { self.input_bytes += cost.branch(t.k); }
-            if !matches!(t.cond, Cond::Eq | Cond::Ne) && self.signed != t.signed {
+            if t.range.is_none() && !matches!(t.cond, Cond::Eq | Cond::Ne) && self.signed != t.signed {
                 return Walk::Again(t.signed);
             }
-            let p = holds(t.cond, enc(t.k, self.signed));
+            let p = t.values(self.signed);
             let yes = intersect(&s, &p);
             let no = subtract(&s, &p);
-            let block = &self.f.blocks[b as usize];
+            let block = self.f.blocks.at(b as usize);
             let Term::Branch(c, _, _) = block.term else { unreachable!() };
             let reuse = !first && self.uses[c.0 as usize] > 1;
             if !first {
-                if let [Inst::Iconst(v, k), Inst::ICmpI(..)] | [Inst::ICmpI(..), Inst::Iconst(v, k)] = block.insts.as_slice() {
+                if let [Inst::Iconst(v, k), Inst::ICmpI(..)] | [Inst::ICmpI(..), Inst::Iconst(v, k)] = block.insts {
                     if *v != c && self.uses[v.0 as usize] != 0 {
                         writes.retain(|(d, _)| d != v);
                         writes.push((*v, *k));
@@ -270,8 +309,142 @@ struct Cluster {
     to: u32,
 }
 
+/// One result, either returned directly or assigned on every edge into a join.
+#[derive(Clone, Copy, PartialEq)]
+enum Exit {
+    Return,
+    Join(VReg, u32),
+}
+
+/// A small lookup table. Power-of-two field widths let a shift select a
+/// field, with the low six bits indexing either word identically.
+struct Packed {
+    base: i64,
+    len: u32,
+    bits: u32,
+    words: [u64; 2],
+}
+
+impl Packed {
+    fn new(base: i64, len: u32, bits: u32) -> Self {
+        Self { base, len, bits, words: [0; 2] }
+    }
+
+    fn set(&mut self, i: u32, k: u64) {
+        let shift = i * self.bits;
+        self.words[(shift / 64) as usize] |= k << (shift % 64);
+    }
+}
+
+/// The middle end can already have turned the tail of a match into nested
+/// selects. Follow the comparisons in priority order, splitting only the
+/// values that actually reach this arm.
+fn constant_arm(ops: &OpPool, b: BlockRef<'_>, x: VReg, uses: &[u32], ranges: &Ranges, values: &mut Vec<(u64, u64, i64)>, signed: bool) -> Option<Exit> {
+    let dest = |i: &Inst| match *i {
+        Inst::Iconst(d, _) | Inst::Mov(d, _) | Inst::Sel(d, ..) => Some(d),
+        Inst::ICmpI(Cond::Eq | Cond::Ne, _, d, a, _) if a == x => Some(d),
+        _ => None,
+    };
+    let mut v = dest(b.insts.last()?)?;
+    let exit = match &b.term {
+        Term::Jump(j) => Exit::Join(v, *j),
+        _ if let Some(r) = ops.as_ret(&b.term) && *r == [v] => Exit::Return,
+        _ => return None,
+    };
+    if let [Inst::Iconst(_, k)] = b.insts {
+        values.extend(ranges.iter().map(|&(l, h)| (l, h, *k)));
+        return Some(exit);
+    }
+    // At most 128 one-bit fields, each built from a compare, constant and select.
+    // Only the final assignment may be visible outside this straight-line tree.
+    if b.insts.len() > 3 * 128 + 2 { return None; }
+    let mut defs = Vec::new();
+    for (i, inst) in b.insts.iter().enumerate() {
+        let d = dest(inst)?;
+        if d == x || defs.iter().any(|&(r, _)| r == d) { return None; }
+        if i + 1 != b.insts.len() && uses[d.0 as usize] != 1 { return None; }
+        defs.push((d, i));
+    }
+    let mut consumed = 0;
+    let mut get = |v, before| {
+        let &(_, i) = defs.iter().find(|&&(r, i)| r == v && i < before)?;
+        consumed += 1;
+        Some((i, &b.insts[i]))
+    };
+    let mut rest = ranges.clone();
+    let mut before = b.insts.len();
+    loop {
+        let (i, inst) = get(v, before)?;
+        before = i;
+        match *inst {
+            Inst::Mov(_, a) => v = a,
+            Inst::Iconst(_, k) => {
+                values.extend(rest.into_iter().map(|(l, h)| (l, h, k)));
+                break;
+            }
+            Inst::Sel(_, c, a, b) => {
+                let (_, &Inst::ICmpI(cond, _, _, _, key)) = get(c, i)? else { return None };
+                let (hit, miss) = if cond == Cond::Eq { (a, b) } else { (b, a) };
+                let (_, &Inst::Iconst(_, k)) = get(hit, i)? else { return None };
+                let key = enc(key, signed);
+                if rest.iter().any(|&(l, h)| l <= key && key <= h) {
+                    values.push((key, key, k));
+                    rest = subtract(&rest, &[(key, key)]);
+                }
+                v = miss;
+            }
+            _ => return None,
+        }
+    }
+    (consumed == defs.len()).then_some(exit)
+}
+
+fn lookup(f: &Func, leaves: &[(u32, Ranges)], x: VReg, uses: &[u32], signed: bool) -> Option<Node> {
+    let mut values = Vec::new();
+    let mut exit = None;
+    for (to, ranges) in leaves {
+        let e = constant_arm(&f.ops, f.blocks.at(*to as usize), x, uses, ranges, &mut values, signed)?;
+        if exit.replace(e).is_some_and(|prev| prev != e) { return None; }
+    }
+    let default = values.iter().max_by_key(|&&(l, h, _)| h - l)?.2;
+    values.retain(|&(_, _, v)| v != default);
+    if values.len() < 3 { return None; }
+    // Use offsets from any member so a dense run crossing zero or the sign
+    // bit is still dense. Reject long ranges before narrowing the offsets.
+    let anchor = values[0].0;
+    let (mut lo, mut hi, mut min, mut max) = (0, 0, default, default);
+    for &(l, h, v) in &values {
+        let start = l.wrapping_sub(anchor) as i64;
+        if h - l >= 128 || !(-127..=127).contains(&start) { return None; }
+        lo = lo.min(start);
+        hi = hi.max(start + (h - l) as i64);
+        min = min.min(v);
+        max = max.max(v);
+    }
+    let len = (hi - lo + 1) as u32;
+    let offset = if (0..=u16::MAX as i64).contains(&min) && max <= u16::MAX as i64 { 0 } else { min };
+    let bits = (64 - (max.wrapping_sub(offset) as u64).leading_zeros()).next_power_of_two();
+    if bits > 16 || len * bits > 128 || (len * bits > 64 && values.len() < 5) { return None; }
+    let base = anchor.wrapping_add(lo as u64);
+    let mut table = Packed::new(dec(base, signed), len, bits);
+    let mut slots = [default; 128];
+    for (l, h, v) in values {
+        let start = l.wrapping_sub(base) as usize;
+        slots[start..=start + (h - l) as usize].fill(v);
+    }
+    for (i, &v) in slots[..len as usize].iter().enumerate() {
+        table.set(i as u32, (v - offset) as u64);
+    }
+    Some(Node::Lookup { table, offset, default, exit: exit? })
+}
+
 enum Node {
     Goto(u32),
+    Lookup { table: Packed, offset: i64, default: i64, exit: Exit },
+    /// Two equal-sized ranges differing by a single bit.
+    Fold { lo: i64, width: i64, bit: i64, to: u32, no: Box<Node> },
+    /// One character class, optionally with a different out-of-range target.
+    Class { table: Packed, yes: u32, no: u32, outside: u32 },
     /// `lo <= x <= hi` goes to `to`, else on
     Range { lo: u64, hi: u64, to: u32, no: Box<Node> },
     /// `x < pivot` goes left
@@ -279,6 +452,17 @@ enum Node {
     /// at most 64 values from `lo`: per target the mask of its values; others go `default`
     Bits { lo: u64, span: u64, groups: Vec<(u32, u64)>, default: u32 },
     Table { lo: u64, targets: Vec<u32>, default: u32 },
+}
+
+impl Node {
+    fn has_table(&self) -> bool {
+        match self {
+            Node::Table { .. } => true,
+            Node::Range { no, .. } | Node::Fold { no, .. } => no.has_table(),
+            Node::Split { lt, ge, .. } => lt.has_table() || ge.has_table(),
+            _ => false,
+        }
+    }
 }
 
 /// fewest clusters for a jump table on x86-64 / wasm (LLVM's default); `lower_switches` takes the
@@ -311,6 +495,47 @@ struct Planner {
 }
 
 impl Planner {
+    fn class(&self, cl: &[Cluster], signed: bool) -> Option<Node> {
+        let first = cl[0];
+        let yes = first.to;
+        // A punctuation or digit test can precede a pair such as 'e' | 'E'.
+        if let [a, b, c] = cl {
+            if a.to != b.to && b.to == c.to {
+                if let Some(pair) = self.class(&cl[1..], signed) {
+                    return Some(Node::Range { lo: a.lo, hi: a.hi, to: a.to, no: Box::new(pair) });
+                }
+            }
+        }
+        if let [a, b] = cl {
+            let bit = a.lo ^ b.lo;
+            if a.to == b.to && bit.is_power_of_two() && bit <= i32::MAX as u64
+                && a.lo / bit == a.hi / bit && a.hi ^ bit == b.hi {
+                return Some(Node::Fold {
+                    lo: dec(b.lo, signed), width: (a.hi - a.lo) as i64, bit: bit as i64,
+                    to: yes, no: Box::new(Node::Goto(self.default)),
+                });
+            }
+        }
+        let span = cluster_span(cl);
+        if span > 128 || cl.len() < 3 { return None; }
+        let no = cl.iter().find(|c| c.to != yes).map_or(self.default, |c| c.to);
+        if no != self.default {
+            // A final ASCII guard can leave two outcomes inside [0,127]
+            // and a third outside. The complement must cover every hole.
+            if cl.len() < 5 || cl.iter().any(|c| c.to != yes && c.to != no)
+                || cl.windows(2).any(|p| p[0].hi + 1 != p[1].lo) {
+                return None;
+            }
+        } else if span <= 64 {
+            return None; // already handled by Bits
+        }
+        let mut table = Packed::new(dec(first.lo, signed), span as u32, 1);
+        for c in cl.iter().filter(|c| c.to == yes) {
+            for v in c.lo..=c.hi { table.set((v - first.lo) as u32, 1); }
+        }
+        Some(Node::Class { table, yes, no, outside: self.default })
+    }
+
     fn bits(&self, cl: &[Cluster], span: u128, dests: &[u32]) -> Node {
         let lo = cl[0].lo;
         let mut groups: Vec<(u32, u64)> = dests.iter().map(|d| (*d, 0u64)).collect();
@@ -371,6 +596,31 @@ impl Planner {
         }
         let mid = n / 2;
         Node::Split { pivot: cl[mid].lo, lt: Box::new(self.plan(&cl[..mid])), ge: Box::new(self.plan(&cl[mid..])) }
+    }
+
+    /// Keep a leading range test in front when it settles most of the case
+    /// values. It costs a subtract, compare and branch (an OR more when folded),
+    /// while a mask adds a word select, a shift and a second branch for the same
+    /// hits, and a tree adds its pivots. Only the other values use those forms.
+    /// `likely`: the measured share of the first arm, when there is one.
+    fn lead(&self, cl: &[Cluster], first: Test, likely: Option<bool>, signed: bool) -> Option<Node> {
+        let (base, bit) = first.range?;
+        let hits = first.values(signed);
+        let size = |r: &[(u64, u64)]| r.iter().map(|&(l, h)| (h - l) as u128 + 1).sum::<u128>();
+        let total: u128 = cl.iter().map(|c| (c.hi - c.lo) as u128 + 1).sum();
+        if !likely.unwrap_or(2 * size(&hits) > total) { return None; }
+        let rest: Vec<Cluster> = cl.iter().flat_map(|c| {
+            subtract(&vec![(c.lo, c.hi)], &hits).into_iter().map(|(lo, hi)| Cluster { lo, hi, to: c.to })
+        }).collect();
+        let no = if rest.is_empty() { Node::Goto(self.default) }
+            else { self.class(&rest, signed).unwrap_or_else(|| self.plan(&rest)) };
+        let no = Box::new(no);
+        Some(if bit != 0 {
+            Node::Fold { lo: base, width: first.k, bit, to: first.t, no }
+        } else {
+            let lo = enc(base, signed);
+            Node::Range { lo, hi: lo.checked_add(first.k as u64)?, to: first.t, no }
+        })
     }
 
     /// Price the linear chain, the whole-span forms, and the balanced tree whose
@@ -490,9 +740,8 @@ struct Emit<'a> {
 
 impl Emit<'_> {
     fn int(&mut self, b: u32, i: Inst) {
-        let blk = &mut self.f.blocks[b as usize];
-        blk.insts.push(i);
-        blk.pos.push(self.pos);
+        let mut blk = self.f.blocks.at_mut(b as usize);
+        blk.push(i, self.pos);
     }
     fn reg(&mut self) -> VReg {
         self.f.vreg(Cls::I)
@@ -522,13 +771,42 @@ impl Emit<'_> {
         r
     }
 
+    fn index(&mut self, b: u32, base: i64) -> VReg {
+        if base == 0 { return self.x; }
+        let d = self.reg();
+        self.sub_k(b, d, self.x, base);
+        d
+    }
+
+    fn extract(&mut self, b: u32, table: &Packed, index: VReg) -> VReg {
+        let mut word = self.iconst(b, table.words[0] as i64);
+        if table.len * table.bits > 64 && table.words[0] != table.words[1] {
+            let high = self.iconst(b, table.words[1] as i64);
+            let low = self.reg();
+            self.cmp_k(b, Cond::Lt, false, low, index, (64 / table.bits) as i64);
+            let selected = self.reg();
+            self.int(b, Inst::Sel(selected, low, word, high));
+            word = selected;
+        }
+        let mut shift = index;
+        if table.bits > 1 {
+            shift = self.reg();
+            self.int(b, Inst::IBinI(IOp::Shl, U64, shift, index, table.bits.trailing_zeros() as i64));
+        }
+        let shifted = self.reg();
+        self.int(b, Inst::IBin(IOp::Shr, U64, shifted, word, shift));
+        let value = self.reg();
+        self.int(b, Inst::IBinI(IOp::And, U64, value, shifted, (1 << table.bits) - 1));
+        value
+    }
+
     /// Block that runs `n`: its goto target, or a new block.
     fn block_for(&mut self, n: Node) -> u32 {
         if let Node::Goto(t) = n {
             return t;
         }
         let b = self.f.block();
-        self.f.blocks[b as usize].term_pos = self.pos;
+        self.f.blocks.set_term_pos(b as usize, self.pos);
         self.fill(b, n);
         b
     }
@@ -538,6 +816,57 @@ impl Emit<'_> {
         let signed = self.signed;
         match n {
             Node::Goto(t) => self.f.blocks[b as usize].term = Term::Jump(t),
+            Node::Lookup { table, offset, default, exit } => {
+                let i = self.index(b, table.base);
+                let mut value = self.extract(b, &table, i);
+                if offset != 0 {
+                    let k = self.iconst(b, offset);
+                    let d = self.reg();
+                    self.int(b, Inst::IBin(IOp::Add, U64, d, value, k));
+                    value = d;
+                }
+                let d = match exit {
+                    Exit::Return => self.reg(),
+                    Exit::Join(d, _) => d,
+                };
+                let valid = self.reg();
+                if table.bits == 1 && default == 0 && offset == 0 {
+                    self.cmp_k(b, Cond::Lt, false, valid, i, table.len as i64);
+                    self.int(b, Inst::IBin(IOp::And, U64, d, valid, value));
+                } else {
+                    let other = self.iconst(b, default);
+                    self.cmp_k(b, Cond::Lt, false, valid, i, table.len as i64);
+                    self.int(b, Inst::Sel(d, valid, value, other));
+                }
+                self.f.blocks[b as usize].term = match exit {
+                    Exit::Return => Term::Ret1(d),
+                    Exit::Join(_, j) => Term::Jump(j),
+                };
+            }
+            Node::Fold { lo, width, bit, to, no } => {
+                let no = self.block_for(*no);
+                let folded = self.reg();
+                self.int(b, Inst::IBinI(IOp::Or, U64, folded, self.x, bit));
+                let c = self.reg();
+                if width == 0 {
+                    self.cmp_k(b, Cond::Eq, false, c, folded, lo);
+                } else {
+                    let delta = self.reg();
+                    self.sub_k(b, delta, folded, lo);
+                    self.cmp_k(b, Cond::Le, false, c, delta, width);
+                }
+                self.f.blocks[b as usize].term = Term::Branch(c, to, no);
+            }
+            Node::Class { table, yes, no, outside } => {
+                let i = self.index(b, table.base);
+                let valid = self.reg();
+                self.cmp_k(b, Cond::Lt, false, valid, i, table.len as i64);
+                let inside = self.f.block();
+                self.f.blocks.set_term_pos(inside as usize, self.pos);
+                self.f.blocks[b as usize].term = Term::Branch(valid, inside, outside);
+                let bit = self.extract(inside, &table, i);
+                self.f.blocks[inside as usize].term = Term::Branch(bit, yes, no);
+            }
             Node::Range { lo, hi, to, no } => {
                 let no = self.block_for(*no);
                 let c = self.reg();
@@ -576,7 +905,7 @@ impl Emit<'_> {
                     .iter()
                     .map(|_| {
                         let nb = self.f.block();
-                        self.f.blocks[nb as usize].term_pos = self.pos;
+                        self.f.blocks.set_term_pos(nb as usize, self.pos);
                         nb
                     })
                     .collect();
@@ -594,7 +923,7 @@ impl Emit<'_> {
             }
             Node::Table { lo, targets, default } => {
                 let x = self.x;
-                self.f.blocks[b as usize].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(dec(lo, signed), targets, default)));
+                self.f.blocks[b as usize].term = Term::Switch(x, self.f.ops.new_switch(SwitchTable::new(dec(lo, signed), targets, default)));
             }
         }
     }
@@ -631,20 +960,28 @@ pub(crate) fn lower_wasm(options: &relax_session::Options, f: &Func) -> Option<(
 }
 
 fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense_loop_table: usize, size_first: bool, objective: SwitchObjective) -> Option<(Func, Vec<u32>)> {
-    if options.no_jump_tables || f.baseline {
+    if options.no_jump_tables || f.baseline() {
         return None;
     }
-    // cheap pre-scan: a chain needs a few blocks ending in a compare and a branch on it
     let speed = objective == SwitchObjective::Speed && !size_first;
+    let hot_arm = speed && !opt_off(options, "-hotarm");
+    let masks = speed && !opt_off(options, "-swmask");
+    let lut = speed && !opt_off(options, "-swlut");
+    let select = speed && !opt_off(options, "-ifconv") && !opt_off(options, "-lateif");
+    // Avoid allocating the switch analysis for functions with no candidates.
     let mut cands = 0usize;
+    let mut choice = false;
     for b in &f.blocks {
+        if let Term::Branch(_, t, e) = b.term {
+            choice |= select && t != e && [t, e].iter().any(|&a| matches!(f.blocks[a as usize].term, Term::Jump(_) | any_ret!()));
+        }
         if let (Term::Branch(c, _, _), Some(Inst::ICmpI(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _))) = (&b.term, comparison(b, speed)) {
             if d == c {
                 cands += 1;
             }
         }
     }
-    if cands < 3 {
+    if !choice && cands < (if lut { 1 } else if masks { 2 } else { 3 }) {
         return None;
     }
     let nv = f.vregs.len();
@@ -653,20 +990,20 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
     let mut kval: Vec<i64> = vec![0; nv];
     let mut tu = Vec::new();
     for b in &f.blocks {
-        for i in &b.insts {
-            for_uses(i, |u| uses[u.0 as usize] += 1);
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
+        for i in b.insts {
+            for_uses(&f.ops, i, |u| uses[u.0 as usize] += 1);
+            for_defs(&f.ops, i, |d| ndef[d.0 as usize] += 1);
             if let Inst::Iconst(d, k) = i {
                 kval[d.0 as usize] = *k;
             }
         }
-        term_uses(&b.term, &mut tu);
+        term_uses(&f.ops, &b.term, &mut tu);
         for u in &tu {
             uses[u.0 as usize] += 1;
         }
     }
     for p in &f.params {
-        ndef[p.0 as usize] += 2;
+        ndef[p.vreg.0 as usize] += 2;
     }
     let konst = |v: VReg| -> Option<i64> {
         if ndef[v.0 as usize] != 1 {
@@ -679,7 +1016,7 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
     let is_const = {
         let mut m = vec![false; nv];
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 if let Inst::Iconst(d, _) = i {
                     m[d.0 as usize] = ndef[d.0 as usize] == 1;
                 }
@@ -693,24 +1030,47 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
     let restore = |x: VReg| speed
         && cands >= min_dense_loop_table && uses[x.0 as usize] as usize >= min_dense_loop_table;
     let mut tests: Vec<Option<Test>> = vec![None; nb];
+    let mut scheduled = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let Term::Branch(c, t, e) = b.term else { continue };
         if t == e {
             continue;
         }
         tests[bi] = match comparison(b, speed) {
-            Some(Inst::ICmpI(cond, signed, d, x, k)) if *d == c && *x != c => Some(Test { x: *x, cond: *cond, signed: *signed, k: *k, t, e }),
+            Some(Inst::ICmpI(cond, signed, d, x, k)) if *d == c && *x != c => Some(Test { x: *x, cond: *cond, signed: *signed, k: *k, range: None, t, e }),
             Some(Inst::ICmp(cond, signed, d, x, y)) if *d == c && *x != c && *y != c => match (konst(*x), konst(*y)) {
-                (_, Some(k)) => Some(Test { x: *x, cond: *cond, signed: *signed, k, t, e }),
-                (Some(k), None) => Some(Test { x: *y, cond: swap(*cond), signed: *signed, k, t, e }),
+                (_, Some(k)) => Some(Test { x: *x, cond: *cond, signed: *signed, k, range: None, t, e }),
+                (Some(k), None) => Some(Test { x: *y, cond: swap(*cond), signed: *signed, k, range: None, t, e }),
                 _ => None,
             },
             _ => None,
         }.filter(|test| uses[c.0 as usize] == 1 || restore(test.x));
+        if masks && uses[c.0 as usize] == 1 {
+            // Unsigned subtraction tests made by the range folder. Only the
+            // full-width operation wraps at the same boundary as our ranges.
+            if let [prefix @ .., Inst::IBinI(IOp::Sub, U64, delta, x, base),
+                Inst::ICmpI(cond @ (Cond::Le | Cond::Lt), false, d, a, k)] = b.insts {
+                if *d != c || a != delta || uses[a.0 as usize] != 1 || x == a || *x == c || *k <= 0 { continue; }
+                let width = *k - i64::from(*cond == Cond::Lt);
+                let mut value = *x;
+                let mut bit = 0;
+                if let Some(Inst::IBinI(IOp::Or, U64, d, src, mask)) = prefix.last() {
+                    if d == x && *src != c && src != x && src != a && uses[x.0 as usize] == 1
+                        && foldable_range(*base, width, *mask) {
+                        value = *src;
+                        bit = *mask;
+                    } else if src == x && d != x && prefix.len() == 1 && uses[d.0 as usize] == 1 && ndef[d.0 as usize] == 1 {
+                        scheduled.push((bi, *d, *mask));
+                    }
+                }
+                tests[bi] = Some(Test { x: value, cond: *cond, signed: false, k: width, range: Some((*base, bit)), t, e });
+            }
+        }
     }
     // An extra immediate can be restored at the target, unless it changes
     // the value being tested. The compare's own single-use constant dies.
-    let mut lone: Vec<bool> = f.blocks.iter().enumerate().map(|(bi, b)| match (tests[bi], b.insts.as_slice()) {
+    let mut lone: Vec<bool> = f.blocks.iter().enumerate().map(|(bi, b)| match (tests[bi], b.insts) {
+        (Some(t), _) if t.range.is_some() => b.insts.len() == t.insts(),
         (Some(_), [_]) => true,
         (Some(t), [Inst::Iconst(k, _), Inst::ICmpI(..)] | [Inst::ICmpI(..), Inst::Iconst(k, _)]) => restore(t.x) && *k != t.x,
         (Some(t), [Inst::Iconst(k, kv), Inst::ICmp(_, _, _, x, y)]) => *kv == t.k && uses[k.0 as usize] == 1 && (y == k && *x == t.x || x == k && *y == t.x),
@@ -723,7 +1083,7 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         let mut entered = vec![false; nb];
         entered[0] = true;
         for b in &f.blocks {
-            for s in b.term.succs() {
+            for s in b.term.succs(&f.ops) {
                 if std::mem::replace(&mut entered[s as usize], true) {
                     lone[s as usize] = false;
                 }
@@ -758,6 +1118,11 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         if is_link[head] {
             continue;
         }
+        let linked = [h.t, h.e].iter().any(|&to| lone[to as usize] && tests[to as usize].is_some_and(|t| t.x == h.x));
+        if !linked && !(lut && [h.t, h.e].iter().any(|&b| {
+            let arm = f.blocks.at(b as usize);
+            matches!(arm.term, Term::Jump(_) | any_ret!()) && matches!(arm.insts.first(), Some(Inst::ICmpI(..)))
+        })) { continue; }
         // Size walks stop at shared successors. Each test can contribute at
         // most two edges, including the edges to the leaves.
         let budget = if wasm { 2 * nb + 1 } else { 600 };
@@ -785,6 +1150,7 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         }
         let signed = chain.signed;
         let mut leaves = std::mem::take(&mut chain.leaves);
+        let packed = if lut && chain.edges.is_empty() { lookup(f, &leaves, h.x, &uses, signed) } else { None };
         // per target: sorted merged ranges
         for l in &mut leaves {
             l.1.sort();
@@ -813,7 +1179,7 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         let n = cl.len();
         // A shared tail can need a different set of constants for every arm.
         // Spend at most the compare and branch per cluster on restoring them.
-        if n < 3 || chain.edges.iter().map(|(_, writes)| writes.len() + 1).sum::<usize>() > 2 * n {
+        if n == 0 || chain.edges.iter().map(|(_, writes)| writes.len() + 1).sum::<usize>() > 2 * n {
             continue;
         }
         // Compute depths on the original CFG only when a dense chain can use the lower threshold.
@@ -824,7 +1190,25 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
                 && depths.get_or_insert_with(|| crate::regalloc::loop_depths(f, &crate::regalloc::reachable(f)))[head] > 0
         };
         let planner = Planner { default, min_table, min_dense_loop_table, in_loop };
-        let node = if let Some(cost) = cost {
+        let node = if let Some(node) = packed.or_else(|| if masks { planner.class(&cl, signed) } else { None }) {
+            node
+        } else if n < 3 && !(masks && budget - chain.budget > 2 * n + 1) {
+            continue;
+        } else if hot_arm && n == 3 && budget - chain.budget <= 2 * n + 1
+            && [h.t, h.e].iter().any(|&to| {
+                let count = f.blocks.count(to as usize);
+                let total = f.blocks.count(head);
+                if total > 0.0 && count >= 0.0 {
+                    count > total * 0.5 && leaves.iter().any(|l| l.0 == to)
+                } else {
+                    to == default
+                }
+            }) {
+            // A short chain already reaches the likely arm in one test. Sorting
+            // the other ranges can split a single else into several tests, e.g.
+            // x >= k, then x == 1. Each binary test adds two visits to the walk.
+            continue;
+        } else if let Some(cost) = cost {
             let (bytes, node) = planner.compact(&cl, Costs { signed, ..cost });
             if bytes >= chain.input_bytes {
                 continue;
@@ -836,21 +1220,28 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         if size_first && !matches!(node, Node::Table { .. } | Node::Bits { .. }) {
             continue;
         }
+        // A jump table settles every case at once.
+        let node = if masks && matches!(node, Node::Class { .. } | Node::Bits { .. } | Node::Split { .. })
+            && !node.has_table() && leaves.iter().any(|l| l.0 == h.t) {
+            let (count, total) = (f.blocks.count(h.t as usize), f.blocks.count(head));
+            let likely = (total > 0.0 && count >= 0.0).then(|| count > total * 0.5);
+            planner.lead(&cl, h, likely, signed).unwrap_or(node)
+        } else { node };
         let g = out.get_or_insert_with(|| f.clone());
-        let pos = g.blocks[head].term_pos;
+        let pos = g.blocks.term_pos(head);
         // The head still executes. Keep its compare if another use needs it.
-        let hb = &mut g.blocks[head];
+        let mut hb = g.blocks.at_mut(head);
         if matches!(hb.term, Term::Branch(c, _, _) if uses[c.0 as usize] == 1) {
-            let i = hb.insts.len() - 1 - usize::from(matches!(hb.insts.last(), Some(Inst::Iconst(..))));
-            hb.insts.remove(i);
-            if i < hb.pos.len() { hb.pos.remove(i); }
+            let i = hb.insts().len() - 1 - usize::from(matches!(hb.insts().last(), Some(Inst::Iconst(..))));
+            let start = i + 1 - h.insts();
+            hb.remove_range(start..=i);
         }
         let mut em = Emit { f: g, x: h.x, signed, pos };
         for (to, writes) in chain.edges {
             let edge = em.f.block();
             origin.push(to);
             for (d, k) in writes { em.int(edge, Inst::Iconst(d, k)); }
-            em.f.blocks[edge as usize].term_pos = pos;
+            em.f.blocks.set_term_pos(edge as usize, pos);
             em.f.blocks[edge as usize].term = Term::Jump(to);
         }
         let before = em.f.blocks.len();
@@ -859,10 +1250,170 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
             origin.push(head as u32);
         }
     }
+    let reorder = !scheduled.is_empty() && !opt_off(options, "-swfold");
+    if choice || reorder {
+        let entries = entry_counts(f);
+        if choice { convert_choices(f, &uses, &is_link, &entries, &mut out); }
+        if reorder {
+            // A fold was scheduled before an independent range with the same
+            // hit. Try the wider folded interval first so its hits skip the
+            // second test, without changing either target.
+            for (head, y, bit) in scheduled {
+                let Some(a @ Test { range: Some((lo, 0)), .. }) = tests[head] else { continue };
+                let next = a.e as usize;
+                let Some(b @ Test { range: Some((base, 0)), .. }) = tests[next] else { continue };
+                if b.x != y || b.t != a.t || b.k <= a.k || !foldable_range(base, b.k, bit)
+                    || entries[next] != 1 || !lone[next] || f.blocks.count(head) > 0.0 { continue; }
+                if out.as_ref().is_some_and(|g| [head, next].iter().any(|&i| g.blocks[i].term != f.blocks[i].term)) { continue; }
+                let g = out.get_or_insert_with(|| f.clone());
+                // Both temporaries in each range have only the local use.
+                // Keep their identities and the outgoing edges in place.
+                for (i, start, x, base, width) in [(head, 1, y, base, b.k), (next, 0, a.x, lo, a.k)] {
+                    let Inst::IBinI(_, _, d, ..) = f.blocks.insts(i)[start] else { unreachable!() };
+                    let Term::Branch(c, ..) = f.blocks[i].term else { unreachable!() };
+                    g.blocks.at_mut(i).set(start, Inst::IBinI(IOp::Sub, U64, d, x, base));
+                    g.blocks.at_mut(i).set(start + 1, Inst::ICmpI(Cond::Le, false, c, d, width));
+                }
+            }
+        }
+    }
     let mut g = out?;
     let order = crate::dom::relayout_order(&mut g);
     let origin: Vec<u32> = order.iter().map(|b| origin[*b as usize]).collect();
     Some((g, origin))
+}
+
+/// One cheap integer expression. Only the last destination escapes the arm.
+/// A temporary must have its sole read in the very next instruction, so it
+/// can keep its register even if both arms execute. The final assignment
+/// always waits for the select (including an in-place update or a swap).
+struct Arm<'a> {
+    code: &'a [Inst],
+    dst: VReg,
+    cost: usize,
+}
+
+impl<'a> Arm<'a> {
+    fn read(ops: &OpPool, b: BlockRef<'a>, uses: &[u32]) -> Option<Self> {
+        if b.insts.len() > 5 { return None; }
+        let mut last = None;
+        let mut cost = 0;
+        for (i, inst) in b.insts.iter().enumerate() {
+            let d = match *inst {
+                Inst::Mov(d, _) | Inst::Iconst(d, _) => d,
+                Inst::IBin(IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor, _, d, ..)
+                | Inst::IBinI(IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor | IOp::Shl | IOp::Shr, _, d, ..)
+                | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::Conv(Conv::IntToInt(_), d, _)
+                | Inst::ICmp(_, _, d, ..) | Inst::ICmpI(_, _, d, ..) => {
+                    cost += 1;
+                    d
+                }
+                _ => return None,
+            };
+            if let Some(next) = b.insts.get(i + 1) {
+                let mut local = false;
+                next.for_uses(ops, |v| local |= v == d);
+                if !local || uses[d.0 as usize] != 1 { return None; }
+            }
+            last = Some(d);
+        }
+        let dst = if let Some(r) = ops.as_ret(&b.term) {
+            let &[d] = r else { return None };
+            if last.is_some_and(|v| v != d) { return None; }
+            d
+        } else {
+            last?
+        };
+        (cost <= 3).then_some(Self { code: b.insts, dst, cost })
+    }
+
+    fn emit(&self, em: &mut Emit<'_>, head: u32) -> VReg {
+        let Some((last, prefix)) = self.code.split_last() else { return self.dst };
+        for i in prefix { em.int(head, i.clone()); }
+        if let Inst::Mov(_, v) = *last { return v; }
+        let temp = em.reg();
+        let mut result = last.clone();
+        match &mut result {
+            Inst::Iconst(d, _) | Inst::IBin(_, _, d, ..) | Inst::IBinI(_, _, d, ..)
+            | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::Conv(_, d, _)
+            | Inst::ICmp(_, _, d, ..) | Inst::ICmpI(_, _, d, ..) => *d = temp,
+            _ => unreachable!(),
+        }
+        em.int(head, result);
+        temp
+    }
+}
+
+/// Incoming edges, including the implicit entry into the first block.
+pub(crate) fn entry_counts(f: &Func) -> Vec<u32> {
+    let mut entries = vec![0u32; f.blocks.len()];
+    entries[0] = 1;
+    for b in &f.blocks {
+        for s in b.term.succs(&f.ops) { entries[s as usize] += 1; }
+    }
+    entries
+}
+
+/// After switch selection, catch arithmetic arms and direct returns missed
+/// by the earlier copy/compare pass. Never speculate memory, division, calls,
+/// or the branch that guards a trap.
+fn convert_choices(f: &Func, uses: &[u32], links: &[bool], entries: &[u32], out: &mut Option<Func>) {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let Term::Branch(c, t, e) = b.term else { continue };
+        if t == e || links[bi] || out.as_ref().is_some_and(|g| !matches!(g.blocks[bi].term, Term::Branch(d, _, _) if d == c)) { continue; }
+        // Preserve the emitter's memory-operand float compare and single
+        // bit branch. Materializing these conditions can cost more than
+        // the branch and destroys the fused instruction.
+        match b.insts {
+            [.., Inst::FCmp(_, _, d, ..)] if *d == c => continue,
+            [.., Inst::IBinI(IOp::And, _, v, _, mask), Inst::ICmpI(Cond::Eq | Cond::Ne, _, d, a, 0)]
+                if *d == c && v == a && (*mask as u64).is_power_of_two() => continue,
+            _ => {}
+        }
+        let (mut yes, no) = (f.blocks.at(t as usize), f.blocks.at(e as usize));
+        let mut guard = None;
+        let mut taken = t;
+        // (a && b) ? x : y, e.g. choosing a digit conversion by radix.
+        if let (Term::Branch(next, hit, miss), [cmp @ (Inst::ICmp(..) | Inst::ICmpI(..))]) = (&yes.term, yes.insts) {
+            if *miss == e && entries[t as usize] == 1 && uses[next.0 as usize] == 1
+                && matches!(Cmp::of(cmp), Some((d, _)) if d == *next) {
+                guard = Some((*next, cmp));
+                taken = *hit;
+                yes = f.blocks.at(taken as usize);
+            }
+        }
+        let (a, z, join) = match (&yes.term, &no.term) {
+            (Term::Jump(j), _) if *j == e => (true, false, Some(e)),
+            (_, Term::Jump(j)) if *j == taken => (false, true, Some(taken)),
+            (Term::Jump(j), Term::Jump(k)) if j == k => (true, true, Some(*j)),
+            (any_ret!(), any_ret!()) => (true, true, None),
+            _ => continue,
+        };
+        if taken == e || (a && entries[taken as usize] != 1) || (z && entries[e as usize] != 1 + u32::from(guard.is_some())) { continue; }
+        if b.count() > 0.0 && [(a, yes), (z, no)].iter().any(|&(arm, block)| {
+            arm && block.count() >= 0.0 && (block.count() < b.count() * 0.1 || block.count() > b.count() * 0.9)
+        }) { continue; }
+        let left = if a { Arm::read(&f.ops, yes, uses) } else { None };
+        let right = if z { Arm::read(&f.ops, no, uses) } else { None };
+        if (a && left.is_none()) || (z && right.is_none()) { continue; }
+        let Some(dst) = left.as_ref().or(right.as_ref()).map(|arm| arm.dst) else { continue };
+        if left.iter().chain(&right).any(|arm| f.cls(arm.dst) != Cls::I || (join.is_some() && arm.dst != dst)) { continue; }
+        let cost = left.iter().chain(&right).map(|arm| arm.cost).sum::<usize>();
+        if cost > if guard.is_some() { 4 } else { 3 } { continue; }
+        let head = bi as u32;
+        let mut em = Emit { f: out.get_or_insert_with(|| f.clone()), x: c, signed: false, pos: b.term_pos() };
+        let cond = if let Some((next, cmp)) = guard {
+            em.int(head, cmp.clone());
+            let combined = em.reg();
+            em.int(head, Inst::Sel(combined, c, next, c));
+            combined
+        } else { c };
+        let x = left.map_or(dst, |arm| arm.emit(&mut em, head));
+        let y = right.map_or(dst, |arm| arm.emit(&mut em, head));
+        let d = if join.is_some() { dst } else { em.reg() };
+        em.int(head, Inst::Sel(d, cond, x, y));
+        em.f.blocks[bi].term = join.map_or_else(|| Term::Ret1(d), Term::Jump);
+    }
 }
 
 fn swap(c: Cond) -> Cond {
@@ -890,7 +1441,7 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (bi, b) in f.blocks.iter().enumerate() {
         if reach[bi] {
-            for t in b.term.succs() {
+            for t in b.term.succs(&f.ops) {
                 preds[t as usize].push(bi as u32);
             }
         }
@@ -898,19 +1449,20 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
     // The initial call reaches block zero without traversing any backedge.
     for (bi, b) in f.blocks.iter().enumerate().skip(1) {
         let Term::Switch(x, tab) = &b.term else { continue };
+        let tab = f.ops.switch(*tab);
         if !reach[bi] || tab.min != 0 || preds[bi].is_empty() {
             continue;
         }
         let mut redefined = false;
-        for i in &b.insts {
-            for_defs(i, |d| redefined |= d == *x);
+        for i in b.insts {
+            for_defs(&f.ops, i, |d| redefined |= d == *x);
         }
         if redefined {
             continue;
         }
         let len = tab.targets.len() as i64;
         let ok = preds[bi].iter().all(|&p| {
-            let pb = &f.blocks[p as usize];
+            let pb = f.blocks.at(p as usize);
             let Term::Branch(c, t, e) = pb.term else { return false };
             if t == e {
                 return false;
@@ -920,7 +1472,7 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
             for i in pb.insts.iter().rev() {
                 let mut dc = false;
                 let mut dx = false;
-                for_defs(i, |d| {
+                for_defs(&f.ops, i, |d| {
                     dc |= d == c;
                     dx |= d == *x;
                 });
@@ -951,6 +1503,10 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
 }
 
 #[cfg(test)]
+#[path = "tests/switch_ifconv.rs"]
+mod switch_ifconv;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use SwitchObjective::{SizeCompressed, SizeRaw, Speed};
@@ -959,17 +1515,16 @@ mod tests {
     fn cases(keys: &[i64], signed: bool, arms: usize) -> Func {
         let mut f = Func::new("switch_cases".into(), 0);
         let (x, out) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![x, out];
-        f.rets.push(Cls::I);
+        f.set_params([x, out]);
+        f.push_ret(Cls::I);
         let mut test = f.block();
         let mut targets = Vec::new();
         for i in 0..=arms {
             let v = f.vreg(Cls::I);
             let t = f.block();
-            let b = &mut f.blocks[t as usize];
-            b.insts = vec![Inst::Iconst(v, i as i64), Inst::Store(Mem::Int(8, false), out, 0, v)];
-            b.pos = vec![0; 2];
-            b.term = Term::Ret(vec![v]);
+            let mut b = f.blocks.at_mut(t as usize);
+            b.set_insts(vec![Inst::Iconst(v, i as i64), Inst::Store(Mem::Int(8, false), out, 0, v)], 0);
+            b.term = Term::Ret1(v);
             targets.push(t);
         }
         for (i, &key) in keys.iter().enumerate() {
@@ -987,9 +1542,8 @@ mod tests {
                 let k = f.vreg(Cls::I);
                 vec![Inst::Iconst(k, key), Inst::ICmp(cond, signed, c, x, k)]
             };
-            let b = &mut f.blocks[test as usize];
-            b.pos = vec![0; insts.len()];
-            b.insts = insts;
+            let mut b = f.blocks.at_mut(test as usize);
+            b.set_insts(insts, 0);
             b.term = Term::Branch(c, targets[1 + i % arms], next);
             test = next;
         }
@@ -1002,16 +1556,15 @@ mod tests {
         let mut f = Func::new("entry_switch".into(), 0);
         let x = f.vreg(Cls::I);
         let c = f.vreg(Cls::I);
-        f.params.push(x);
+        f.params.push(x.into());
         let entry = f.block();
         let check = f.block();
         let exit = f.block();
-        f.blocks[0].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(0, vec![check, exit], exit)));
-        let b = &mut f.blocks[check as usize];
-        b.insts.push(Inst::ICmpI(Cond::Lt, false, c, x, 2));
-        b.pos.push(0);
+        f.blocks[0].term = Term::Switch(x, f.ops.new_switch(SwitchTable::new(0, vec![check, exit], exit)));
+        let mut b = f.blocks.at_mut(check as usize);
+        b.push(Inst::ICmpI(Cond::Lt, false, c, x, 2), 0);
         b.term = Term::Branch(c, entry, exit);
-        f.blocks[exit as usize].term = Term::Ret(Vec::new());
+        f.blocks[exit as usize].term = Term::Ret0;
         f.verify().unwrap();
         assert!(!switch_in_range(&f)[0]);
     }
@@ -1025,7 +1578,7 @@ mod tests {
             g.verify().unwrap();
             // Eight 85-label tables cost less than 680 two-byte entries.
             let mut tables: Vec<_> = g.blocks.iter().filter_map(|b| match &b.term {
-                Term::Switch(_, t) => Some(t),
+                Term::Switch(_, t) => Some(g.ops.switch(*t)),
                 _ => None,
             }).collect();
             tables.sort_by_key(|t| t.min);
@@ -1038,7 +1591,7 @@ mod tests {
                     let index = keys.binary_search(&next);
                     assert_eq!(t == table.default, index.is_err());
                     let want = index.map_or(0, |i| i as i64 + 1);
-                    assert!(matches!(g.blocks[t as usize].insts[0], Inst::Iconst(_, v) if v == want));
+                    assert!(matches!(g.blocks.insts(t as usize)[0], Inst::Iconst(_, v) if v == want));
                     next += 1;
                 }
             }
@@ -1061,11 +1614,14 @@ mod tests {
             assert!(lower(&small, SizeRaw).is_none());
             assert!(lower(&small, SizeCompressed).is_none());
             let (g, _) = lower(&padded, SizeRaw).unwrap();
-            assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if t.targets.len() == 25 && t.targets[12] == t.default));
+            assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if { let t = g.ops.switch(*t); t.targets.len() == 25 && t.targets[12] == t.default }));
             // A split into two unpadded tables may still win.
             if let Some((g, _)) = lower(&padded, SizeCompressed) {
                 assert!(g.blocks.iter().all(|b| match &b.term {
-                    Term::Switch(_, t) => !t.targets.contains(&t.default),
+                    Term::Switch(_, t) => {
+                        let t = g.ops.switch(*t);
+                        !t.targets.contains(&t.default)
+                    }
                     _ => true,
                 }));
             }
@@ -1098,7 +1654,7 @@ mod tests {
                 let g = lowered.as_ref().map_or(&f, |(g, _)| g);
                 g.verify().unwrap();
                 slots.push(g.blocks.iter().map(|b| match &b.term {
-                    Term::Switch(_, t) => t.targets.len(),
+                    Term::Switch(_, t) => g.ops.switch(*t).targets.len(),
                     _ => 0,
                 }).sum::<usize>());
                 // Include inline jump tables in measured text, with no second switch pass.
@@ -1146,7 +1702,7 @@ mod tests {
             tests.push(e as usize);
         }
         let Term::Branch(first, arm, _) = f.blocks[0].term else { unreachable!() };
-        f.blocks[arm as usize].term = Term::Ret(vec![first]);
+        f.blocks[arm as usize].term = Term::Ret1(first);
         let Term::Branch(c, shared, _) = f.blocks[tests[5]].term else { unreachable!() };
         let value = f.vreg(Cls::I);
         let out = f.params[1];
@@ -1154,30 +1710,30 @@ mod tests {
         // have multiple definitions, and the first comparison is also read
         // on its false path.
         for (i, k, at) in [(5, 42, 0), (7, 51, 1)] {
-            let b = &mut f.blocks[tests[i]];
-            b.insts.insert(at, Inst::Iconst(value, k));
-            b.pos.insert(at, 0);
+            let mut b = f.blocks.at_mut(tests[i]);
+            b.insert(at, Inst::Iconst(value, k), 0);
         }
         for i in 6..=8 {
-            let b = &mut f.blocks[tests[i]];
+            let mut b = f.blocks.at_mut(tests[i]);
+            if i == 8 {
+                let Inst::ICmpI(_, _, r, _, _) = &mut *b.inst_mut(0) else { unreachable!() };
+                *r = c;
+            }
             let Term::Branch(d, t, _) = &mut b.term else { unreachable!() };
             *t = shared;
             if i == 8 {
-                let Inst::ICmpI(_, _, r, _, _) = &mut b.insts[0] else { unreachable!() };
-                *r = c;
                 *d = c;
             }
         }
-        let b = &mut f.blocks[shared as usize];
-        b.insts = vec![Inst::Store(Mem::Int(8, false), out, 0, value)];
-        b.pos = vec![0];
-        b.term = Term::Ret(vec![c]);
+        let mut b = f.blocks.at_mut(shared as usize);
+        b.set_insts(vec![Inst::Store(Mem::Int(8, false), out.vreg, 0, value)], 0);
+        b.term = Term::Ret1(c);
         f.verify().unwrap();
         let mut opts = relax_session::Options::default();
         let (g, origin) = lower_switches(&opts, &f, MIN_TABLE_CLUSTERS_ARM64).unwrap();
         g.verify().unwrap();
         assert_eq!(origin.len(), g.blocks.len());
-        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if t.targets.len() == 24));
+        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if g.ops.switch(*t).targets.len() == 24));
         opts.no_jump_tables = true;
         let body = native::compile(&opts, &g, &native::Env::standalone(true)).unwrap();
         let code = crate::exec::Code::new(&body.code).unwrap();
@@ -1198,13 +1754,12 @@ mod tests {
         }
 
         // A write to the selector starts a new chain.
-        let b = &mut f.blocks[tests[14]];
-        b.insts.insert(0, Inst::Iconst(f.params[0], 14));
-        b.pos.insert(0, 0);
+        let mut b = f.blocks.at_mut(tests[14]);
+        b.insert(0, Inst::Iconst(f.params[0].vreg, 14), 0);
         opts.no_jump_tables = false;
         let (g, _) = lower_switches(&opts, &f, MIN_TABLE_CLUSTERS_ARM64).unwrap();
         g.verify().unwrap();
-        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if t.targets.len() == 14));
+        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if g.ops.switch(*t).targets.len() == 14));
     }
 
     #[test]
@@ -1212,19 +1767,18 @@ mod tests {
         fn table_len(cases: usize, arms: usize, holes: usize, in_loop: bool) -> Option<usize> {
             let mut f = Func::new("state_switch".into(), 0);
             let state = f.vreg(Cls::I);
-            f.params.push(state);
-            f.rets.push(Cls::I);
+            f.params.push(state.into());
+            f.push_ret(Cls::I);
             let entry = f.block();
             let head = f.block();
             let exit = f.block();
             f.blocks[entry as usize].term = Term::Jump(head);
-            f.blocks[exit as usize].term = Term::Ret(vec![state]);
+            f.blocks[exit as usize].term = Term::Ret1(state);
             let mut targets = Vec::new();
             for arm in 0..arms {
                 let target = f.block();
-                let block = &mut f.blocks[target as usize];
-                block.insts.push(Inst::IBinI(IOp::Add, U64, state, state, (arm + 1) as i64));
-                block.pos.push(0);
+                let mut block = f.blocks.at_mut(target as usize);
+                block.push(Inst::IBinI(IOp::Add, U64, state, state, (arm + 1) as i64), 0);
                 block.term = Term::Jump(if in_loop { head } else { exit });
                 targets.push(target);
             }
@@ -1233,9 +1787,8 @@ mod tests {
                 let key = if i < cases / 2 { i } else { i + holes };
                 let next = if i + 1 == cases { exit } else { f.block() };
                 let cmp = f.vreg(Cls::I);
-                let block = &mut f.blocks[test as usize];
-                block.insts.push(Inst::ICmpI(Cond::Eq, false, cmp, state, key as i64));
-                block.pos.push(0);
+                let mut block = f.blocks.at_mut(test as usize);
+                block.push(Inst::ICmpI(Cond::Eq, false, cmp, state, key as i64), 0);
                 block.term = Term::Branch(cmp, targets[i % arms], next);
                 test = next;
             }
@@ -1244,7 +1797,7 @@ mod tests {
             ).expect("the compare chain should be lowered");
             g.verify().unwrap();
             g.blocks.iter().find_map(|b| match &b.term {
-                Term::Switch(_, table) => Some(table.targets.len()),
+                Term::Switch(_, table) => Some(g.ops.switch(*table).targets.len()),
                 _ => None,
             })
         }

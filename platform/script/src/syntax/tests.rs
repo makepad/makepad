@@ -85,8 +85,12 @@ fn a_brace_is_an_object_after_a_type_or_glued_name_and_a_block_after_a_condition
 
 #[test]
 fn operators_continue_across_lines_as_in_the_vm() {
-    let s = sx("let a = 1 +\n  2\nlet b = x\n-1\nlet c = f(x)\n  .g(y)\n");
+    let s = sx("let a = 1 +\n  2\nlet b = x\n- 1\nlet c = f(x)\n  .g(y)\n");
     assert_eq!(s.statements().len(), 3);
+    // `-1` against its operand starts a statement, but not inside brackets.
+    assert_eq!(sx("let b = x\n-1").statements().len(), 2);
+    assert_eq!(sx("f(x\n-1)").statements()[0].children().len(), sx("f(x - 1)").statements()[0].children().len());
+    assert_eq!(sx("[x\n-1]").statements()[0].items().unwrap().len(), 1);
     assert_eq!(sx("[1 -2]").statements()[0].items().unwrap().len(), 1);
     assert_eq!(sx("[1, -2]").statements()[0].items().unwrap().len(), 2);
     assert_eq!(sx("[1 - 2]").statements()[0].items().unwrap().len(), 1);
@@ -121,6 +125,14 @@ fn tree_walks_fit_the_budget_taken_at_parse_entry() {
     let flat = format!("{}f()", "f() + ".repeat(160));
     assert!(parse(&flat).expect("a flat operator chain parses").diagnostics().is_empty(),
         "sibling operands do not consume one another's nesting allowance");
+}
+
+#[test]
+fn text_the_tokenizer_drops_is_located() {
+    for (src, at) in [("let a = b \\ c", 10), ("f(x) `", 5), ("a // `\n+ b` + c", 10), ("a /* ` */ ` + c", 10)] {
+        assert_eq!(sx(src).diagnostics().first().map(|d| d.at), Some(at), "{src}");
+    }
+    assert!(sx("let a = 0..4 /* ` */\nlet b = 10.5ms // \\\nlet c = 2.\n").diagnostics().is_empty());
 }
 
 #[test]

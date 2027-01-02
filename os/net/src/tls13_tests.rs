@@ -65,7 +65,7 @@ fn configured_aes_backends_run_during_handshake_and_after_key_update() {
         cc.aes256_gcm = Some(counting());
         let mut client = TlsConn::new_client(cc, [1; 32], [2; 32], [3; 32]).unwrap();
         let mut server = TlsConn::new_server(cfg.clone(), [4; 32], [5; 32], [6; 32]).unwrap();
-        server.prefer_suite = Some(suite);
+        server.prefer_server_suites(&[suite]);
         pump(&mut client, &mut server).unwrap();
         assert_eq!(client.cipher_suite(), Some(suite));
         assert!(SEALED.swap(0, Relaxed) > 0);
@@ -82,6 +82,118 @@ fn configured_aes_backends_run_during_handshake_and_after_key_update() {
 }
 
 #[test]
+fn an_aes256_backend_set_after_the_handshake_does_every_record_and_survives_key_updates() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SEALED: AtomicUsize = AtomicUsize::new(0);
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    // No cipher at all, so a record that reached the portable code could not be read.
+    let backend = crate::aead_ext::Aes256GcmBackend {
+        seal: |_, _, _, _, tag| { SEALED.fetch_add(1, Relaxed); *tag = [0x5a; 16]; true },
+        open: |_, _, _, _, tag| { OPENED.fetch_add(1, Relaxed); Some(*tag == [0x5a; 16]) },
+    };
+    let (mut client, mut server) = pair(&server_config(), 3);
+    server.prefer_server_suites(&[TlsCipherSuite::Aes256GcmSha384]);
+    pump(&mut client, &mut server).unwrap();
+    assert_eq!(client.cipher_suite(), Some(TlsCipherSuite::Aes256GcmSha384));
+    for conn in [&mut client, &mut server] {
+        assert!(!conn.has_record_backend());
+        conn.set_aes256_gcm_backend(backend);
+        assert!(conn.has_record_backend());
+    }
+    let data: Vec<u8> = (0..2 * MAX_PLAINTEXT + 5).map(|i| i as u8).collect();
+    for round in 0..3 {
+        SEALED.store(0, Relaxed);
+        OPENED.store(0, Relaxed);
+        assert_eq!(exchange(&mut server, &mut client, &data), data);
+        assert_eq!(exchange(&mut client, &mut server, &data), data);
+        assert_eq!((SEALED.load(Relaxed), OPENED.load(Relaxed)), (6, 6), "round {round}");
+        client.request_key_update().unwrap();
+        pump(&mut client, &mut server).unwrap();
+    }
+}
+
+#[test]
+fn a_servers_gcm_backends_do_every_record_or_decline_to_the_portable_cipher() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SEALED: AtomicUsize = AtomicUsize::new(0);
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    // No cipher at all: a record the portable code did on either side could not be read.
+    fn marks<const K: usize>() -> crypto::AesGcmBackend<K> {
+        crypto::AesGcmBackend { seal: |_, _, _, _, tag| { *tag = [0x5a; 16]; true }, open: |_, _, _, _, tag| Some(*tag == [0x5a; 16]) }
+    }
+    fn counted_marks<const K: usize>() -> crypto::AesGcmBackend<K> {
+        crypto::AesGcmBackend {
+            seal: |k, n, a, d, t| { SEALED.fetch_add(1, Relaxed); (marks().seal)(k, n, a, d, t) },
+            open: |k, n, a, d, t| { OPENED.fetch_add(1, Relaxed); (marks().open)(k, n, a, d, t) },
+        }
+    }
+    fn declines<const K: usize>() -> crypto::AesGcmBackend<K> {
+        crypto::AesGcmBackend {
+            seal: |_, _, _, _, _| { SEALED.fetch_add(1, Relaxed); false },
+            open: |_, _, _, _, _| { OPENED.fetch_add(1, Relaxed); None },
+        }
+    }
+    let calls = || (SEALED.swap(0, Relaxed), OPENED.swap(0, Relaxed));
+
+    for suite in [TlsCipherSuite::Aes128GcmSha256, TlsCipherSuite::Aes256GcmSha384] {
+        for (hardware, installed) in [(true, true), (false, true), (false, false)] {
+            let (mut client, mut server) = pair(&server_config(), 5);
+            server.prefer_server_suites(&[suite]);
+            if hardware {
+                client.set_gcm_backends(Some(marks()), Some(marks()));
+                server.set_gcm_backends(Some(counted_marks()), Some(counted_marks()));
+            } else if installed {
+                server.set_gcm_backends(Some(declines()), Some(declines()));
+            }
+            let each = usize::from(installed);
+            pump(&mut client, &mut server).unwrap();
+            assert_eq!((server.cipher_suite(), server.has_record_backend()), (Some(suite), installed));
+            let (sealed, opened) = calls();
+            assert!(sealed >= each && opened >= each, "the handshake's records");
+            assert!(installed || (sealed, opened) == (0, 0));
+
+            // Either side may ask for new keys: a KeyUpdate each way, then data under them.
+            for server_asks in [false, true] {
+                if server_asks { server.request_key_update().unwrap() } else { client.request_key_update().unwrap() }
+                pump(&mut client, &mut server).unwrap();
+                assert_eq!(calls(), (each, each));
+                assert_eq!(exchange(&mut client, &mut server, b"input"), b"input");
+                assert_eq!(exchange(&mut server, &mut client, b"video"), b"video");
+                assert_eq!(calls(), (each, each));
+            }
+
+            // One damaged tag bit: no plaintext comes out, and the connection is over.
+            client.write_app(b"secret").unwrap();
+            let mut wire = Vec::new();
+            client.take_wire(&mut wire);
+            *wire.last_mut().unwrap() ^= 1;
+            assert_eq!(server.feed_wire(&wire), Err(TlsError::BadRecordMac));
+            assert_eq!(calls().1, each);
+            assert_eq!(server.buffered_app_len(), 0);
+            assert_eq!(server.read_app(&mut [0; 16]), Err(TlsError::BadRecordMac));
+        }
+    }
+}
+
+#[test]
+fn a_server_takes_its_first_preferred_suite_the_client_offers() {
+    for (chacha, expected) in [(true, TlsCipherSuite::ChaCha20Poly1305Sha256), (false, TlsCipherSuite::Aes256GcmSha384)] {
+        let (mut client, mut server) = pair(&server_config(), 4);
+        server.prefer_server_suites(&[TlsCipherSuite::ChaCha20Poly1305Sha256, TlsCipherSuite::Aes256GcmSha384]);
+        let mut hello = Vec::new();
+        client.take_wire(&mut hello);
+        if !chacha {
+            // The hello's three suites follow its header, version, random and session id.
+            let suites = 44 + usize::from(hello[43]) + 2;
+            let offered = hello[suites..].windows(2).position(|s| s == [0x13, 0x03]).unwrap();
+            hello[suites + offered + 1] = 0xff;
+        }
+        server.feed_wire(&hello).unwrap();
+        assert_eq!(server.suite, expected);
+    }
+}
+
+#[test]
 fn server_sends_intermediates_after_the_leaf() {
     let cfg = server_config();
     let (mut client, mut server) = pair(&cfg, 0);
@@ -92,7 +204,7 @@ fn server_sends_intermediates_after_the_leaf() {
     assert_eq!(list.vec24().unwrap(), cfg.cert_der);
     assert_eq!(list.vec24().unwrap(), another);
     list.end().unwrap();
-    server.prefer_server_suite(TlsCipherSuite::Aes256GcmSha384);
+    server.prefer_server_suites(&[TlsCipherSuite::Aes256GcmSha384]);
     pump(&mut client, &mut server).unwrap();
     assert_eq!(client.cipher_suite(), Some(TlsCipherSuite::Aes256GcmSha384));
     assert_eq!(client.peer_cert_chain_der(), &[cfg.cert_der, another]);
@@ -799,7 +911,7 @@ fn tls13_psk_hrr_recomputes_ch2_binder_and_drops_on_hash_mismatch() {
         let mut client = psk_client(&cfg, ticket.clone());
         let mut server = TlsConn::new_server(cfg.clone(), [4; 32], [5; 32], [6; 32]).unwrap();
         server.prefer_group = Some(GROUP_P256);
-        server.prefer_suite = Some(suite);
+        server.prefer_server_suites(&[suite]);
         server.server_ticket = Some(ticket.clone());
         let mut ch1 = Vec::new();
         client.take_wire(&mut ch1);

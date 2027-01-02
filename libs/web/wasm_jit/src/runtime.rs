@@ -258,6 +258,8 @@ fn call_entry(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, jit: &Epoch, idx: usiz
     ctx.entry_ptr = code.fast.unwrap_or_default();
     let fuel = ctx.fuel;
     jit.stats.jit_calls.fetch_add(1, Ordering::Relaxed);
+    // Any thread that holds the module may have compiled this body (`has_func`).
+    relax_backend::exec::sync_published();
     // SAFETY: lower emits this standalone signature for both thunks and io-only bodies. The
     // epoch pins both generations. The caller checked the frame and scratch requirements.
     unsafe {

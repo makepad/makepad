@@ -255,8 +255,8 @@ pub fn find_use(cx: &DiagCx<'_>, region_vid: RegionVid, start: Location) -> Opti
         let block = &body.basic_blocks[p.block.0 as usize];
         let mut visitor = DefUseVisitor { cx, region_vid, result: None };
         let is_statement = p.statement_index < block.statements.len();
-        if is_statement { visitor.visit_statement(&body.projs, &block.statements[p.statement_index], p); }
-        else { visitor.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), p); }
+        if is_statement { visitor.visit_statement(&body.arena, &block.statements[p.statement_index], p); }
+        else { visitor.visit_terminator(&body.arena, block.terminator.as_ref().unwrap(), p); }
         match visitor.result {
             Some(DefUseResult::Def) => {}
             Some(DefUseResult::UseLive(local)) => return Some(Cause::LiveVar(local, p)),
@@ -267,7 +267,7 @@ pub fn find_use(cx: &DiagCx<'_>, region_vid: RegionVid, start: Location) -> Opti
                     struct Targets(Vec<BasicBlock>);
                     impl Visitor for Targets { fn visit_target(&mut self, b: &BasicBlock, unwind: bool, _: Location) { if !unwind { self.0.push(*b); } } }
                     let mut t = Targets(vec![]);
-                    t.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), p);
+                    t.visit_terminator(&body.arena, block.terminator.as_ref().unwrap(), p);
                     queue.extend(t.0.into_iter().map(|bb| Location { block: bb, statement_index: 0 }));
                 }
             }
@@ -307,20 +307,24 @@ fn later_use_kind(cx: &DiagCx<'_>, borrow: &BorrowInfo, span: Span, location: Lo
     let block = &body.basic_blocks[location.block.0 as usize];
     let function_span = |func: &Operand| -> Span {
         match func {
-            Operand::Constant(c) => c.span,
+            Operand::Constant(c) => body.arena[*c].span,
             Operand::RuntimeChecks(_) => span,
             Operand::Copy(place) | Operand::Move(place) => {
                 if place.proj.is_empty() && cx.local_name(place.local).is_none() { body.local_decls.source_info(place.local).span } else { span }
             }
         }
     };
-    let kind = if let Some(Statement { kind: StatementKind::FakeRead(FakeReadCause::ForLet(_), place), .. }) = block.statements.get(location.statement_index) {
+    let let_read = block.statements.get(location.statement_index).and_then(|s| match s.kind {
+        StatementKind::FakeRead(id) if matches!(body.arena[id].cause, FakeReadCause::ForLet(_)) => Some(body.arena[id].place),
+        _ => None,
+    });
+    let kind = if let Some(place) = let_read {
         if place.proj.is_empty() && matches!(cx.tcx.tys.kind(body.local_decls.ty(place.local)), TyKind::Closure(..)) { LaterUseKind::ClosureCapture }
         else { LaterUseKind::FakeLetRead }
     } else if was_captured_by_trait_object(cx, borrow) {
         LaterUseKind::TraitCapture
     } else if location.statement_index == block.statements.len() {
-        if let Some(Terminator { kind: TerminatorKind::Call { func, call_source: CallSource::Normal, .. }, .. }) = &block.terminator {
+        if let Some(CallTerm { func, call_source: CallSource::Normal, .. }) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&body.arena)) {
             return (LaterUseKind::Call, function_span(func), None);
         }
         LaterUseKind::Other
@@ -344,9 +348,9 @@ fn was_captured_by_trait_object(cx: &DiagCx<'_>, borrow: &BorrowInfo) -> bool {
             let stmt = &block.statements[current.statement_index];
             if let StatementKind::Assign(place, rvalue) = &stmt.kind {
                 let into = if place.proj.is_empty() { Some(place.local) }
-                    else if body.projs.elems(place.proj) == [PlaceElem::Deref] { Some(place.local) } else { None };
+                    else if body.arena.projs.elems(place.proj) == [PlaceElem::Deref] { Some(place.local) } else { None };
                 let Some(into) = into else { queue.push(Location { statement_index: current.statement_index + 1, ..current }); continue; };
-                match rvalue {
+                match &body.arena[*rvalue] {
                     Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
                         if p.proj.is_empty() && p.local == target { target = into; }
                     }
@@ -366,9 +370,9 @@ fn was_captured_by_trait_object(cx: &DiagCx<'_>, borrow: &BorrowInfo) -> bool {
                 }
             }
             queue.push(Location { statement_index: current.statement_index + 1, ..current });
-        } else if let Some(Terminator { kind: TerminatorKind::Call { destination, target: Some(next), args, .. }, .. }) = &block.terminator {
+        } else if let Some(CallTerm { destination, target: Some(next), args, .. }) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&body.arena)) {
             if destination.proj.is_empty() {
-                let found = args.iter().any(|a| matches!(a, Operand::Move(p) if p.proj.is_empty() && p.local == target));
+                let found = body.arena[*args].iter().any(|a| matches!(a, Operand::Move(p) if p.proj.is_empty() && p.local == target));
                 if found { target = destination.local; queue.push(Location { block: *next, statement_index: 0 }); }
             }
         }

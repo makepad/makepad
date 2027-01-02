@@ -205,6 +205,15 @@ mod tests {
     }
 
     #[test]
+    fn classic_quick_launch_shows_only_launchable_apps_with_browser_and_dso() {
+        let pick = |have: &[&str]| classic_quick_launch_for(|id| have.contains(&id));
+        assert_eq!(pick(&["browser", "dso", "settings"]), vec![None, Some("browser"), Some("dso")]);
+        assert_eq!(pick(&["browser", "files", "terminal"]), vec![None, Some("browser"), Some("files"), Some("terminal")]);
+        assert_eq!(pick(&["browser", "dso", "files", "terminal"]), vec![None, Some("browser"), Some("dso"), Some("files"), Some("terminal")]);
+        assert_eq!(pick(&[]), vec![None]);
+    }
+
+    #[test]
     fn classic_taskbar_matches_the_work_area_on_a_displaced_screen() {
         let screen = rect(-1280.0, 40.0, 1280.0, 800.0);
         let mut style = StyleTween::default();
@@ -352,7 +361,7 @@ mod tests {
             shelf.bounds = rect(screen.pos.x, bottom - h, screen.size.x, h);
             shelf.hits = shelf.bar_data.taskbar_cells(style, shelf.bounds)
                 .map(|(module, _, cell)| (cell, ShelfHit::Module(module))).collect();
-            for module in [BarModule::Tray(0), BarModule::Network, BarModule::Audio, BarModule::Clock] {
+            for module in [BarModule::Tray(0), BarModule::Network, BarModule::Audio, BarModule::Monitor, BarModule::Clock] {
                 let hit = ShelfHit::Module(module);
                 let anchor = shelf.anchor(&hit).unwrap();
                 assert_eq!(shelf.hit(anchor.pos + anchor.size * 0.5), Some(hit));
@@ -404,6 +413,9 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
     let MacCaption = set_type_default() do #(MacCaption::script_api(vm))
+    // Square chrome lies on whole points and is told from its distance to the edges alone; only
+    // rounded chrome measures a box. The caption glyphs are `DrawMacCaption`'s: in here they
+    // would cost every title bar and button their registers.
     set_type_default() do #(DrawDesktopChrome::script_shader(vm)) {
         ..mod.draw.DrawQuad
         color: #eeeeee
@@ -415,52 +427,56 @@ script_mod! {
         title_gradient: 0.0
         title_gradient_end: #a6caf0
         frame_width: 0.0
-        caption: MacCaption.None
-        caption_ink: #0000
         pixel: fn() {
             let p = self.pos * self.rect_size
-            let sdf = Sdf2d.viewport(p)
-            // The content quad has hard, pixel-aligned edges. Extend the
-            // title's SDF by half a device pixel so its straight edges and
-            // bottom junction cover the same pixels without a dark AA seam.
-            let bleed = if self.top_only > 0.5 {0.5 / self.draw_pass.dpi_factor} else {0.0}
-            sdf.box_y(-bleed, -bleed, self.rect_size.x+2.0*bleed, self.rect_size.y+2.0*bleed, self.radius*0.5, self.radius*0.5*(1.0-self.top_only))
-            if self.frame_width > 0.0 {
-                sdf.rect(self.frame_width, self.frame_width, self.rect_size.x - 2.0*self.frame_width, self.rect_size.y - 2.0*self.frame_width)
-                sdf.subtract()
+            let q = self.rect_size - p
+            let near = min(p.x, p.y)
+            let far = min(q.x, q.y)
+            let inset = min(near, far)
+            // Inside a frame: nearly all of the window.
+            if self.frame_width > 0.0 && inset >= self.frame_width { return vec4(0.0) }
+            // A coverage ramp would blend a square frame's edges into the desk, and show the
+            // wallpaper along a title's join with the app surface.
+            let square = self.radius <= 0.0 && self.frame_width + self.top_only + self.bevel >= 1.0
+            let bevel = if inset < 2.0 {self.bevel} else {0.0}
+            // The plain face of square chrome: nearly all of a title or a button.
+            if square && bevel + self.selected <= 0.0 {
+                return vec4(mix(self.color.rgb, self.title_gradient_end.rgb, self.pos.x * self.title_gradient) * self.color.w, self.color.w)
             }
-            let pixel=floor((p+self.rect_pos)*self.draw_pass.dpi_factor)
-            let checker=step(0.5,fract((pixel.x+pixel.y)*0.5))
-            let fill=mix(self.color.rgb,vec3(1.0),self.selected*checker)
-            let base=mix(fill,self.title_gradient_end.rgb,self.pos.x*self.title_gradient)
-            // Whole-point rings: the bottom and right edges own the corners.
-            let tl=floor(min(p.x,p.y))
-            let br=floor(min(self.rect_size.x-p.x,self.rect_size.y-p.y))
-            // Raised frames have a face-coloured rim. Soft buttons have
-            // the white highlight on the outside and invert when pressed.
-            let frame = self.frame_width > 0.0
-            let outer_light = if frame {#xd4d0c8} else {#xffffff}
-            let inner_light = if frame {#xffffff} else {#xd4d0c8}
-            let outer=if tl<br {mix(outer_light,#x404040,self.pressed)}else{mix(#x404040,#xffffff,self.pressed)}
-            let inner=if tl<br {mix(inner_light,#x808080,self.pressed)}else{mix(#x808080,#xd4d0c8,self.pressed)}
-            let distance=min(tl,br)
-            let edge=if distance<1.0 {outer}else{inner}
-            let color=mix(base,edge.rgb,(1.0-step(2.0,distance))*self.bevel)
-            // A square frame lies on whole points: each of its rings one colour, with no
-            // coverage ramp blending its outer and inner edges into the desk.
-            if self.frame_width > 0.0 && self.radius == 0.0 {
-                if min(min(p.x,p.y),min(self.rect_size.x-p.x,self.rect_size.y-p.y)) >= self.frame_width {
-                    return vec4(0.0)
+            let lit = floor(near) < floor(far)
+            var alpha = self.color.w
+            if !square {
+                let half = self.rect_size * 0.5
+                let k = min(self.radius, min(half.x, half.y))
+                let b = max(p, q) - self.rect_size + vec2(k, k)
+                var d = min(max(b.x, b.y), 0.0) + length(max(b, vec2(0.0, 0.0))) - k
+                if self.frame_width > 0.0 {
+                    d = max(d, 0.0 - length(max(vec2(self.frame_width) - min(p, q), vec2(0.0, 0.0))))
                 }
-                return vec4(color*self.color.w,self.color.w)
+                alpha *= clamp(d * -0.70710678 * self.draw_pass.dpi_factor, 0.0, 1.0)
             }
-            // Window titles are rectangular content inside the complete
-            // window's compositor mask. A second SDF coverage ramp here
-            // exposes the wallpaper along the join with the app surface.
-            if (self.top_only > 0.5 || self.bevel >= 1.0) && self.radius == 0.0 {
-                return vec4(color*self.color.w,self.color.w)
-            }
-            sdf.fill(vec4(color,self.color.w))
+            let at = floor((p + self.rect_pos) * self.draw_pass.dpi_factor)
+            let checker = self.selected * step(0.5, fract((at.x + at.y) * 0.5))
+            // Two whole-point rings, the bottom and right edges owning the corners. Raised
+            // frames have a face-coloured rim. Soft buttons have the white highlight on the
+            // outside and invert when pressed.
+            let outer = inset < 1.0
+            let light = if outer == (self.frame_width > 0.0) {#xd4d0c8.rgb} else {#xffffff.rgb}
+            let shade = if outer {0.25098039} else {0.50196078}
+            let sunk = if lit {self.pressed} else {1.0 - self.pressed}
+            let ring = mix(light, vec3(shade), sunk)
+            let fill = mix(self.color.rgb, vec3(1.0), checker)
+            let face = mix(fill, self.title_gradient_end.rgb, self.pos.x * self.title_gradient)
+            return vec4(mix(face, ring, bevel) * alpha, alpha)
+        }
+    }
+    // The glyph on a macOS window button, over its face.
+    set_type_default() do #(DrawMacCaption::script_shader(vm)) {
+        ..mod.draw.DrawQuad
+        caption: MacCaption.None
+        ink: #0000
+        pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
             let c = self.rect_size * 0.5
             match self.caption {
                 MacCaption.Close => {
@@ -468,24 +484,24 @@ script_mod! {
                     sdf.line_to(c.x+2.8,c.y+2.8)
                     sdf.move_to(c.x-2.8,c.y+2.8)
                     sdf.line_to(c.x+2.8,c.y-2.8)
-                    sdf.stroke(self.caption_ink,1.35)
+                    sdf.stroke(self.ink,1.35)
                 }
                 MacCaption.Minimize => {
                     sdf.move_to(c.x-3.25,c.y)
                     sdf.line_to(c.x+3.25,c.y)
-                    sdf.stroke(self.caption_ink,1.5)
+                    sdf.stroke(self.ink,1.5)
                 }
                 MacCaption.Maximize => {
                     sdf.move_to(c.x-3.1,c.y-0.9)
                     sdf.line_to(c.x+0.9,c.y+3.1)
                     sdf.line_to(c.x-3.1,c.y+3.1)
                     sdf.close_path()
-                    sdf.fill(self.caption_ink)
+                    sdf.fill(self.ink)
                     sdf.move_to(c.x+3.1,c.y+0.9)
                     sdf.line_to(c.x-0.9,c.y-3.1)
                     sdf.line_to(c.x+3.1,c.y-3.1)
                     sdf.close_path()
-                    sdf.fill(self.caption_ink)
+                    sdf.fill(self.ink)
                 }
                 _ => {}
             }
@@ -563,10 +579,16 @@ pub struct DrawDesktopChrome {
     pub title_gradient_end: Vec4f,
     #[live]
     pub frame_width: f32,
+}
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawMacCaption {
+    #[deref]
+    draw_super: DrawQuad,
     #[live]
     pub caption: MacCaption,
     #[live]
-    pub caption_ink: Vec4f,
+    pub ink: Vec4f,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShelfHit {
@@ -793,7 +815,7 @@ impl DesktopShelf {
         // On small desktops collapse Quick Launch before squeezing window titles.
         let room = tray.pos.x - left - if clients.is_empty() { 0.0 } else { 28.0 };
         let quick = ((room - 24.0) / 22.0).floor().max(0.0) as usize;
-        let shortcuts = [None, Some("browser"), Some("files"), Some("terminal")];
+        let shortcuts = classic_quick_launch(&state.launchable);
         for (i, app) in shortcuts.into_iter().take(quick).enumerate() {
             if i == 0 {
                 self.classic_divider(cx, left, top, light, shadow);
@@ -1002,7 +1024,7 @@ impl DesktopShelf {
             }
         }
         if !mac && hit == ShelfHit::Launcher {
-            self.start_logo.draw_vars.set_dyn_instance(cx, live_id!(opacity), &[opacity]);
+            self.start_logo.draw_vars.set_dyn_instance(cx, id!(opacity), &[opacity]);
             self.start_logo.draw_abs(cx, icon_box);
         } else if matches!(hit, ShelfHit::More(_)) {
             // The apps that did not fit: a tile of the weight of an app icon
@@ -1227,6 +1249,20 @@ pub(crate) fn dock_items(state: &WmState) -> Vec<crate::shell::menu::MenuItem> {
     windows_items(state, &dock_windows(state))
 }
 
+fn classic_quick_launch_for(mut allows: impl FnMut(&str) -> bool) -> Vec<Option<&'static str>> {
+    let mut out = vec![None];
+    for id in ["browser", "dso", "files", "terminal"] {
+        if allows(id) {
+            out.push(Some(id));
+        }
+    }
+    out
+}
+
+fn classic_quick_launch(launchable: &crate::apps::Launchable) -> Vec<Option<&'static str>> {
+    classic_quick_launch_for(|id| crate::clients::find_app(id).is_some_and(|app| launchable.allows(&app)))
+}
+
 fn windows_items(state: &WmState, windows: &[(ClientId, &crate::clients::ClientSlot)]) -> Vec<crate::shell::menu::MenuItem> {
     // The dock's pinned apps are the taskbar's shortcuts, in launcher order.
     // The full catalog lives in Start.
@@ -1301,7 +1337,7 @@ fn dock_drop(state: &WmState) -> f64 {
 }
 /// The dock's resting place at its full height plus its margin below the
 /// screen edge: sliding this far hides all of it.
-const DOCK_SLIDE_TRAVEL: f64 = 96.0;
+pub(crate) const DOCK_SLIDE_TRAVEL: f64 = 96.0;
 pub fn dock_bounds(state: &WmState, size: Vec2d) -> Rect {
     let screen = dock_screen(state, rect(0.0,0.0,size.x,size.y));
     shelf_layout(screen, &state.style, mac_dock_plan(screen, state), dock_drop(state))
@@ -1360,7 +1396,7 @@ impl Widget for DesktopShelf {
                     rgb(221, 221, 237)
                 };
                 let tint_alpha = if dark { 0.32 } else { 0.20 };
-                script_apply_eval!(cx,self.glass,{draw_bg +: {tint_color: #(tint) tint_alpha: #(tint_alpha)}});
+                script_apply_eval!(cx,self.glass,{draw_bg +: {tint_color: #(tint) fallback_color: #(tint) tint_alpha: #(tint_alpha)}});
             }
             let opacity = (1.0 - t.weights[0]) as f32;
             if opacity > 0.001 && dock_shown(state) {
@@ -1395,7 +1431,7 @@ impl Widget for DesktopShelf {
                     if let Some(mut glass) = self.glass.borrow_mut::<gauss_view::GaussRoundedView>()
                     {
                         // Glass uses half the visible corner radius.
-                        glass.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(corner_radius), &[radius * 0.5]);
+                        glass.draw_bg.draw_vars.set_dyn_instance(cx, id!(corner_radius), &[radius * 0.5]);
                         glass.draw_surface_with_backdrop(
                             cx,
                             r,
@@ -1410,7 +1446,7 @@ impl Widget for DesktopShelf {
                     if let (false, Some(snapshot), Some(mut glass)) = (state.accessibility.reduce_transparency,
                         state.dock_backdrop.clone(), self.acrylic.borrow_mut::<gauss_view::GaussRoundedView>())
                     {
-                        glass.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+                        glass.draw_bg.draw_vars.set_dyn_instance(cx, id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
                         glass.draw_surface_with_backdrop(cx, r, Some(snapshot), acrylic);
                     } else {
                         self.d.solid(cx, r, alpha(tint, acrylic));
@@ -1442,7 +1478,7 @@ impl Widget for DesktopShelf {
                 if style == DesktopStyle::Windows2000 {
                     // The square taskbar must cover even the last pixel row.
                     self.d.solid(cx, r, self.chrome.color);
-                } else if style != DesktopStyle::Windows {
+                } else if style != DesktopStyle::Windows && self.chrome.color.w > 0.0 {
                     self.chrome.draw_abs(cx, r);
                 }
                 for style in [

@@ -2,6 +2,7 @@
 //! map, an open-addressing table keyed by a hash of the lowercased UTF-16 name.
 
 use crate::Headers;
+use makepad_compact_str::CompactStr;
 
 const SECRET: [u64; 3] = [0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9, 0x4b33_a62e_d433_d4a3];
 
@@ -48,10 +49,10 @@ fn rapidhash(key: &[u8]) -> u64 {
     mix(product as u64 ^ SECRET[0] ^ len as u64, (product >> 64) as u64 ^ SECRET[1])
 }
 
-type Slot = Option<(usize, (String, String))>;
+type Slot = Option<(usize, (CompactStr, CompactStr))>;
 
 /// Triangular probing in a power-of-two table. A repeated name joins the first one's value.
-fn insert(slots: &mut [Slot], hash: usize, field: (String, String)) -> bool {
+fn insert(slots: &mut [Slot], hash: usize, field: (CompactStr, CompactStr)) -> bool {
     let mask = slots.len() - 1;
     let mut at = hash & mask;
     for step in 1.. {
@@ -96,7 +97,7 @@ mod tests {
 
     /// The map's order for `names`, added in this order.
     fn order(names: &str) -> String {
-        let fields = names.split(' ').map(|name| (name.to_owned(), String::new())).collect();
+        let fields = names.split(' ').map(|name| (name.into(), CompactStr::new())).collect();
         map_order(fields).into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(" ")
     }
 
@@ -128,7 +129,7 @@ mod tests {
 
     #[test]
     fn a_repeated_name_joins_the_first_value() {
-        let fields = [("X-Token", "a"), ("x-token", "b")].map(|(k, v)| (k.to_owned(), v.to_owned()));
-        assert_eq!(map_order(fields.into()), [("X-Token".to_owned(), "a, b".to_owned())]);
+        let fields = [("X-Token", "a"), ("x-token", "b")].map(|(k, v)| (k.into(), v.into()));
+        assert_eq!(map_order(fields.into()), [("X-Token".into(), "a, b".into())]);
     }
 }

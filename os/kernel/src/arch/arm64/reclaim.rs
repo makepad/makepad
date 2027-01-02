@@ -40,7 +40,7 @@ fn next_window(regions: &[Region], eligible: &dyn Fn(&Region) -> bool, from: u64
 
 fn slice(any: bool) -> Slice {
     let regions = pal_arm64::lock_regions();
-    if RT_THREADS.load(Ordering::Acquire) != 0 { return Slice::default(); }
+    if rt_active() { return Slice::default(); }
     let mut state = STATE.lock();
     let State { clock, thrash, ghosts } = &mut *state;
     let (windows, step) = store_mmap::with_evictable(|eligible| {
@@ -129,6 +129,9 @@ pub(super) fn rt_begins() {
     for_each_aged(|_, w| { apple_mmu::mark_accessed(w.base, w.len); true });
 }
 
+/// Whether a Hard-RT thread exists or is being made.
+pub(super) fn rt_active() -> bool { RT_THREADS.load(Ordering::Acquire) != 0 }
+
 pub(super) fn rt_ended() { RT_THREADS.fetch_sub(1, Ordering::AcqRel); }
 
 /// How often the idle sampler runs, in ns; 0: never.
@@ -150,7 +153,7 @@ pub(super) fn sample_idle(now: u64) {
         || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() { return; }
     let (mut anon, mut file) = ((0, 0), (0, 0));
     for_each_aged(|r, w| {
-        if RT_THREADS.load(Ordering::Acquire) != 0 { return false; }
+        if rt_active() { return false; }
         let (resident, idle) = apple_mmu::age_range(w.base, w.len);
         let sum = if matches!(r.kind, Kind::Anon(_)) { &mut anon } else { &mut file };
         sum.0 += resident;

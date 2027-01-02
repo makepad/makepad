@@ -21,21 +21,31 @@ const DEFAULT_BUDGET: usize = 64 << 20;
 /// not all fit (nor are kept as pixels) is not cached: a restored page never shows a blank picture.
 pub(crate) const RETAINED_ENCODED_BYTES: usize = 16 << 20;
 
-#[derive(Default)]
 pub struct CacheBudget {
     used: AtomicUsize,
+    limit: usize,
     broker: Option<Arc<dyn crate::RendererBrokerChannel>>,
 }
 
+impl Default for CacheBudget {
+    fn default() -> Self { Self::new(DEFAULT_BUDGET) }
+}
+
 impl CacheBudget {
+    /// The documents kept by all the sites that share it hold at most `limit` bytes, and never
+    /// more than the 64 MiB of the default.
+    pub fn new(limit: usize) -> Self {
+        Self { used: AtomicUsize::new(0), limit: limit.min(DEFAULT_BUDGET), broker: None }
+    }
+
     pub(crate) fn remote(broker: Arc<dyn crate::RendererBrokerChannel>) -> Self {
-        Self { used: AtomicUsize::new(0), broker: Some(broker) }
+        Self { broker: Some(broker), ..Self::default() }
     }
 
     pub(crate) fn reserve(&self, bytes: usize) -> bool {
         if let Some(broker) = &self.broker { return broker.cache_reserve(bytes); }
         self.used.try_update(Ordering::AcqRel, Ordering::Acquire,
-            |n| n.checked_add(bytes).filter(|&next| next <= DEFAULT_BUDGET)).is_ok()
+            |n| n.checked_add(bytes).filter(|&next| next <= self.limit)).is_ok()
     }
 
     pub(crate) fn release(&self, bytes: usize) {
@@ -190,10 +200,12 @@ impl PageSession {
         while self.bfcache_bytes() > bytes { self.bfcache.entries.pop_front(); }
     }
 
+    /// Lets go of kept documents, the oldest first, then of the shown one's garbage.
     pub fn memory_pressure(&mut self, pressure: MemoryPressureLevel) {
         let count = self.bfcache.entries.len();
         let keep = if pressure == MemoryPressureLevel::Critical { 0 } else { count / 2 };
         self.bfcache.entries.drain(..count - keep);
+        self.collect_garbage();
     }
 
     /// Whether the document can be kept within its site (`BfCache`): the renderer's resources
@@ -229,7 +241,23 @@ impl PageSession {
     }
 
     pub(crate) fn transition(&mut self, kind: &str, events: &mut Events) {
+        if kind == "pageshow" { self.host.sub.wiz.perf.restored(); }
         let init = crate::events_extra::EventInit { flags: &[("persisted", true)], ..Default::default() };
         self.fire(None, kind, "PageTransitionEvent", false, false, init, events);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn sites_share_one_limit_and_give_back_what_they_held() {
+        let budget = Arc::new(CacheBudget::new(100));
+        let held = budget.reserve(60).then(|| Reservation(budget.clone(), 60));
+        assert!(held.is_some() && !budget.reserve(50) && budget.reserve(40));
+        drop(held);
+        assert!(budget.reserve(60) && !budget.reserve(1));
+        assert_eq!((CacheBudget::new(usize::MAX).limit, CacheBudget::default().limit), (DEFAULT_BUDGET, DEFAULT_BUDGET));
     }
 }

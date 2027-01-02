@@ -17,7 +17,8 @@
 
 use crate::fetch_worker::{DecodedPayload, FetchCompleted, NavId, ResourceKind};
 use crate::PageSession;
-use makepad_web_net::{HttpProtocol, NetTiming, Url};
+use makepad_compact_str::CompactStr;
+use makepad_web_net::{Headers, HttpProtocol, NetTiming, Url};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,8 +61,8 @@ pub struct DevToolsNetEntry {
     pub duration_ms: f64,
     pub timing: makepad_web_net::NetTiming,
     pub redirect_count: u8,
-    pub request_headers: Vec<(String, String)>,
-    pub response_headers: Vec<(String, String)>,
+    pub request_headers: Headers,
+    pub response_headers: Headers,
     /// Bounded UTF-8 preview (<= 64 KiB) or concise binary summary (`[Image 800×600 RGBA]`).
     pub response_preview: Option<String>,
     pub preview_truncated: bool,
@@ -91,8 +92,8 @@ pub struct FetchTelemetry {
     pub(crate) redirects: Option<Arc<[Url]>>,
     /// Fetch's timing allow failed flag: a hop of the redirect chain withheld its timing.
     pub(crate) timing_allow_failed: bool,
-    pub(crate) request_headers: Vec<(String, String)>,
-    pub(crate) response_headers: Vec<(String, String)>,
+    pub(crate) request_headers: Headers,
+    pub(crate) response_headers: Headers,
     pub(crate) decoded_bytes: usize,
     pub(crate) preview: Option<String>,
     pub(crate) preview_truncated: bool,
@@ -171,7 +172,7 @@ impl FetchTelemetry {
     /// gives a preview of its first 64 KiB, anything else a one-line summary; a script's text
     /// is kept whole once the Sources panel asked, else its first 64 KiB. `local` says no
     /// wire was involved (a file, a `data:` URL, a service worker's answer).
-    pub(crate) fn answer(&mut self, status: u16, headers: &[(String, String)], content_type: Option<&str>, body: &[u8], local: bool, capture: &NetCapture) {
+    pub(crate) fn answer(&mut self, status: u16, headers: &[(CompactStr, CompactStr)], content_type: Option<&str>, body: &[u8], local: bool, capture: &NetCapture) {
         self.status = Some(status);
         self.mime = content_type.map(|t| t.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default();
         if self.response_headers.is_empty() { self.response_headers = headers.to_vec(); }

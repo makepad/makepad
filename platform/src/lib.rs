@@ -53,6 +53,7 @@ pub mod ui_progress;
 pub mod storage;
 pub mod video;
 pub mod native_layer;
+pub mod web_reach;
 pub use native_layer::{NativeContent, NativeLayer, NativeLayerId, NativeLayerStyle, NativeLayerMode, NativeLayerHandle, NativeLayerEvent, NativeLayerEventKind};
 pub mod gpu_texture;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
@@ -376,6 +377,7 @@ pub use {
             QuitReason,
             QuitRequestedEvent,
             SafeAreaInsets,
+            SavedKeyFocus,
             SelectionHandleDragEvent,
             SelectionHandleKind,
             SelectionHandlePhase,
@@ -477,8 +479,9 @@ pub use {
     },
     app_main::*,
     arc_string_mut::ArcStringMut,
+    makepad_compact_str::CompactStr,
     component_list::ComponentList,
-    component_map::{ComponentMap, FastHashMap, FastHashSet},
+    component_map::{ComponentEntry, ComponentMap, FastHashMap, FastHashSet},
     //makepad_image_formats::image,
     log::*,
     makepad_math::makepad_micro_serde,

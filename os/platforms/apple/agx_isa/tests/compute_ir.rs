@@ -70,6 +70,84 @@ fn every_verified_device_format_uses_its_aligned_array_stride() {
 }
 
 #[test]
+fn exponential_call_trees_are_refused() {
+    let doubling = |levels: u32| {
+        let mut m = IrModule::new();
+        let mut f = entry();
+        let dst = buffer(&mut m, &mut f, TY_U32, true);
+        let zero = f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
+        let place = f.expr(ExprKind::Index(dst, zero), TY_U32);
+        let call = f.expr(ExprKind::Call(1, vec![]), TY_U32);
+        f.body.push(Stmt::Assign(place, call));
+        m.functions.push(f);
+        for k in 1..=levels {
+            let mut f = IrFunction::new(format!("f{k}"), TY_U32);
+            let value = if k == levels {
+                f.expr(ExprKind::Lit(IrLit::U32(1)), TY_U32)
+            } else {
+                let [a, b] = [(); 2].map(|_| f.expr(ExprKind::Call(k + 1, vec![]), TY_U32));
+                f.expr(ExprKind::Binary(BinOp::Add, a, b), TY_U32)
+            };
+            f.body.push(Stmt::Return(value));
+            m.functions.push(f);
+        }
+        m
+    };
+    AgxIsaBackend.compile_compute(&doubling(4), 0).unwrap();
+    let error = AgxIsaBackend.compile_compute(&doubling(40), 0).map(|_| ()).unwrap_err();
+    assert!(format!("{error:?}").contains("expanded entry exceeds"), "{error:?}");
+}
+
+/// The SPIR-V reader bounds nesting. The compiler recurses along it and must
+/// reach that bound on the stack that a guest's GPU worker has.
+#[test]
+fn deepest_accepted_nesting_fits_the_worker_stack() {
+    let deepest = |build: fn(usize) -> IrModule| {
+        let (mut low, mut high) = (1, 4096);
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if makepad_shader::spirv_read::ir_check(&build(mid)).is_ok() { low = mid } else { high = mid }
+        }
+        assert!(low > 200, "{low}");
+        build(low)
+    };
+    let expression = |levels| {
+        let mut m = IrModule::new();
+        let mut f = entry();
+        let dst = buffer(&mut m, &mut f, TY_U32, true);
+        let zero = f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
+        let place = f.expr(ExprKind::Index(dst, zero), TY_U32);
+        let mut value = place;
+        for _ in 0..levels { value = f.expr(ExprKind::Unary(UnOp::BitNot, value), TY_U32); }
+        f.body.push(Stmt::Assign(place, value));
+        m.functions.push(f);
+        m
+    };
+    let calls = |levels| {
+        let mut m = IrModule::new();
+        let mut f = entry();
+        let dst = buffer(&mut m, &mut f, TY_U32, true);
+        let zero = f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
+        let place = f.expr(ExprKind::Index(dst, zero), TY_U32);
+        let call = f.expr(ExprKind::Call(1, vec![]), TY_U32);
+        f.body.push(Stmt::Assign(place, call));
+        m.functions.push(f);
+        for k in 1..=levels as u32 {
+            let mut f = IrFunction::new(format!("f{k}"), TY_U32);
+            let kind = if k == levels as u32 { ExprKind::Lit(IrLit::U32(1)) } else { ExprKind::Call(k + 1, vec![]) };
+            let value = f.expr(kind, TY_U32);
+            f.body.push(Stmt::Return(value));
+            m.functions.push(f);
+        }
+        m
+    };
+    for m in [deepest(expression), deepest(calls)] {
+        std::thread::Builder::new().stack_size(16 << 20)
+            .spawn(move || AgxIsaBackend.compile_compute(&m, 0).map(|_| ()).unwrap()).unwrap().join().unwrap();
+    }
+}
+
+#[test]
 fn uniform_block_and_struct_parameter_use_the_shared_field_layout() {
     let mut m = IrModule::new();
     let mut f = entry();

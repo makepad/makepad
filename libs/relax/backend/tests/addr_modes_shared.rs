@@ -29,8 +29,8 @@ fn func(vector: bool, shared_shift: bool) -> Func {
     let sh = if vector { 4 } else { 2 };
     let mut f = Func::new("addr_shared".into(), 0);
     let (p, i) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, i];
-    f.rets = vec![];
+    f.set_params([p, i]);
+    f.set_rets([]);
     f.block();
     let (s, a) = (f.vreg(Cls::I), f.vreg(Cls::I));
     let mut insts = vec![Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, s, i, sh), Inst::IBin(IOp::Add, IntTy { bits: 64, signed: false }, a, p, s)];
@@ -48,15 +48,14 @@ fn func(vector: bool, shared_shift: bool) -> Func {
         insts.extend([Inst::Load(Mem::F32, x, a, 0), Inst::FBin(FOp::Add, false, y, x, x), Inst::Store(Mem::F32, st, 0, y)]);
     }
     for k in insts {
-        f.blocks[0].insts.push(k);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(k, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     relax_backend::passes::addr_modes(&mut f);
     // arm64: both accesses take the register-offset form; the add and the shift go
     #[cfg(target_arch = "aarch64")]
-    assert!(!f.blocks[0].insts.iter().any(|k| matches!(k, Inst::IBin(IOp::Add, ..) | Inst::IBinI(IOp::Shl, ..))), "{}", f.dump());
+    assert!(!f.blocks.insts(0).iter().any(|k| matches!(k, Inst::IBin(IOp::Add, ..) | Inst::IBinI(IOp::Shl, ..))), "{}", f.dump());
     f
 }
 

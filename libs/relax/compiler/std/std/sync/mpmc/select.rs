@@ -1,16 +1,4 @@
 //! Port of real std's mpmc select (MIT/Apache-2.0).
-/// Temporary data that gets initialized during a blocking operation, and is consumed by
-/// `read` or `write`.
-///
-/// Each field contains data associated with a specific channel flavor.
-#[derive(Debug, Default)]
-pub struct Token {
-    pub(crate) array: super::array::ArrayToken,
-    pub(crate) list: super::list::ListToken,
-    #[allow(dead_code)]
-    pub(crate) zero: super::zero::ZeroToken,
-}
-
 /// Identifier associated with an operation by a specific thread on a specific channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Operation(usize);

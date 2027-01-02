@@ -1,4 +1,4 @@
-//! Host integration tests for `os/jit_host/src/hal_mali.rs`, driving the real
+//! Host integration tests for `os/relax_host/src/hal_mali.rs`, driving the real
 //! `MaliBackend` on `makepad_os_mali::mock::MockMaliHw` with a compiled `MKPMAL1` `DrawQuad`
 //! shader, `CmdWriter` `FramePacket`, and live FT5422 touch input events.
 //!
@@ -9,15 +9,15 @@
 extern crate alloc;
 
 #[allow(dead_code)]
-#[path = "../../../../jit_host/src/hal_mali.rs"]
+#[path = "../../../../relax_host/src/hal_mali.rs"]
 mod hal_mali;
 #[allow(dead_code)]
-#[path = "../../../../jit_host/src/wm_scanout.rs"]
+#[path = "../../../../relax_host/src/wm_scanout.rs"]
 mod wm_scanout;
 
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dho900_input::ft5422::{
@@ -156,11 +156,13 @@ const TEX: Id = Id::new(1, 1);
 const W: u32 = 128;
 const H: u32 = 64;
 
-/// Only the test can raise FS. A real swapchain and its W1C logic run on the worker.
+/// Only the test can raise FS. A real swapchain and its W1C logic run on the worker, whose
+/// allocations so far each access notes.
 #[derive(Clone, Default)]
-struct Panel(Arc<AtomicBool>);
+struct Panel(Arc<AtomicBool>, Arc<AtomicUsize>);
 impl Mmio for Panel {
     fn r32(&self, off: u32) -> u32 {
+        self.1.store(ALLOCS.get(), Ordering::Release);
         if off == reg::INTR_RAW_STATUS0 && self.0.load(Ordering::Acquire) {
             bits::INTR_FS
         } else {
@@ -168,6 +170,7 @@ impl Mmio for Panel {
         }
     }
     fn w32(&self, off: u32, v: u32) {
+        self.1.store(ALLOCS.get(), Ordering::Release);
         if off == reg::INTR_CLEAR0 && v & bits::INTR_FS != 0 {
             self.0.store(false, Ordering::Release);
         }
@@ -195,6 +198,8 @@ struct PausableGpu {
     hw: MockMaliHw,
     pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     stuck: Arc<AtomicBool>,
+    /// The worker's thread dies when it leaves the pause.
+    dies: Arc<AtomicBool>,
 }
 impl Mmio for PausableGpu {
     fn r8(&self, off: u32) -> u8 {
@@ -218,6 +223,7 @@ impl Mmio for PausableGpu {
                 let _ = entered.send(());
                 // A failed assertion in the test drops the sender and releases the worker.
                 let _ = release.recv_timeout(WAIT);
+                assert!(!self.dies.load(Ordering::Acquire), "the test ends this worker");
             }
             if self.stuck.load(Ordering::Acquire) {
                 self.hw.set_reg(job::js_reg(0, job::JS_STATUS), makepad_os_mali::JsStatus::RAW_ACTIVE);
@@ -250,8 +256,17 @@ impl GpuAlloc for TrackingAlloc {
         self.alloc.read_buf(buf, off, dst);
     }
     fn write_buf(&mut self, buf: &GpuBuf, off: usize, src: &[u8]) {
+        if let Some((entered, release)) = SLOW_COPY.take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(WAIT).expect("the copy goes on");
+        }
         self.alloc.write_buf(buf, off, src);
     }
+}
+
+thread_local! {
+    /// The thread's next copy into GPU memory says that it began and waits.
+    static SLOW_COPY: Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { Cell::new(None) };
 }
 
 struct Rig {
@@ -264,6 +279,7 @@ struct Rig {
     freed: Arc<Mutex<Vec<u64>>>,
     gate: JobGate,
     stuck: Arc<AtomicBool>,
+    dies: Arc<AtomicBool>,
     /// Where the backend publishes desktop frames and takes viewer input from.
     links: (&'static wm_scanout::DesktopScanout, &'static RemoteInput),
 }
@@ -296,7 +312,8 @@ impl Rig {
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let stuck = Arc::new(AtomicBool::new(false));
-        let mmio = PausableGpu { hw: hw.clone(), stuck: stuck.clone(), pause: Mutex::new(paused.then_some((entered_tx, release_rx))) };
+        let dies = Arc::new(AtomicBool::new(false));
+        let mmio = PausableGpu { hw: hw.clone(), stuck: stuck.clone(), dies: dies.clone(), pause: Mutex::new(paused.then_some((entered_tx, release_rx))) };
         let alloc = TrackingAlloc { alloc, freed: freed.clone() };
         let boot_fb_pa = Arc::new(AtomicU64::new(0));
         let boot_fb = boot_fb_pa.clone();
@@ -348,7 +365,7 @@ impl Rig {
             hal.open(&OpenReq { backend: backend_id::AUTO, app_key: 0xD50, dpi_hint: 1.0, ..Default::default() });
         assert_eq!(info.backend, backend_id::MALI);
         let links = links.lock().unwrap().take().expect("the backend opened");
-        Self { boot_fb_pa: boot_fb_pa.load(Ordering::Acquire), hal, info, input, hw, panel, freed, stuck, gate: JobGate { entered, release }, links }
+        Self { boot_fb_pa: boot_fb_pa.load(Ordering::Acquire), hal, info, input, hw, panel, freed, stuck, dies, gate: JobGate { entered, release }, links }
     }
 
     fn window(&self) -> CmdWriter {
@@ -592,10 +609,11 @@ fn async_upload_never_corrupts_in_flight_frame() {
     let rig = Rig::new(true);
     let pa = rig.begin_texture_frame();
     let mut w = CmdWriter::new(rig.info.session);
-    w.texture_readback(TEX, 10, [2, 0, u32::MAX, 2]);
+    w.texture_readback(TEX, 10, [2, 0, 1, 2]);
     // Two BGRA rows, each one pixel wide, in a three-pixel texture with padded stride.
     w.texture_update_owned(TEX, 0, [2, 0, 1, 2], 0, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    w.texture_readback(TEX, 11, [2, 0, u32::MAX, 2]);
+    // Wider than the texture: it reads what there is.
+    w.texture_readback(TEX, 11, [2, 0, 9, 2]);
     w.snapshot(WIN, 12);
     w.texture_readback(TEX, 13, [3, 0, 1, 1]);
     rig.hal.submit(&w.buf());
@@ -721,7 +739,7 @@ fn direct_backend(paused: bool) -> (MaliBackend<MockGpuAlloc, hal_mali::NoInput>
     let (entered_tx, entered) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
     let gpu = PausableGpu {
-        hw: hw.clone(), stuck: Default::default(),
+        hw: hw.clone(), stuck: Default::default(), dies: Default::default(),
         pause: Mutex::new(paused.then_some((entered_tx, release_rx))),
     };
     let clock = FakeClock::default();
@@ -751,7 +769,7 @@ fn mali_vb_ib_skips_cpu_shadow() {
     draw_quad(&mut cmd, 1, 0, 2, pass_load::CLEAR);
     // SAFETY: cmd owns the payloads until submit returns.
     backend.submit(&mut world, sid, &unsafe { cmd.buf().view().unwrap() });
-    let pixels = backend.window_pixels(&mut world, sid, Some(WIN)).unwrap();
+    let pixels = backend.begin_window_read(&mut world, sid, Some(WIN)).unwrap().wait(WAIT).unwrap();
     backend.step(&mut world, sid);
     let session = world.session(sid).unwrap();
     assert_eq!(session.last_frame_done, 1);
@@ -778,13 +796,23 @@ fn mali_vb_ib_skips_cpu_shadow() {
     let mut cmd = CmdWriter::new(sid);
     draw_quad(&mut cmd, 2, 1, 1, pass_load::CLEAR);
     backend.submit(&mut world, sid, &unsafe { cmd.buf().view().unwrap() });
-    backend.window_pixels(&mut world, sid, Some(WIN)).unwrap();
+    backend.begin_window_read(&mut world, sid, Some(WIN)).unwrap().wait(WAIT).unwrap();
     backend.step(&mut world, sid);
     let session = world.session(sid).unwrap();
     assert_eq!(session.last_frame_done, 2);
     assert_eq!((session.stats.failed_frames, session.stats.skipped_draws, session.stats.bad_args), (0, 0, 0));
     assert_eq!(hw.executed_jobs().len(), 6);
     assert_eq!(hw.r32(mmu::MMU_IRQ_RAWSTAT), 0);
+
+    // A draw without its instances is dropped and counted.
+    let skipped = hal_mali::stats().skipped_draws;
+    let mut cmd = CmdWriter::new(sid);
+    cmd.buffer_destroy(inst);
+    draw_quad(&mut cmd, 3, 0, 1, pass_load::CLEAR);
+    // SAFETY: cmd owns the payloads until submit returns.
+    backend.submit(&mut world, sid, &unsafe { cmd.buf().view().unwrap() });
+    assert_eq!(world.session(sid).unwrap().stats.skipped_draws, 1);
+    assert!(hal_mali::stats().skipped_draws > skipped);
 }
 
 #[test]
@@ -808,7 +836,7 @@ fn mali_triple_frame_slots_queue_three_frames_without_overflow() {
     }
     assert_eq!(world.session(sid).unwrap().last_frame_done, 0);
     gate.release.send(()).unwrap();
-    backend.window_pixels(&mut world, sid, Some(WIN)).unwrap();
+    backend.begin_window_read(&mut world, sid, Some(WIN)).unwrap().wait(WAIT).unwrap();
     backend.step(&mut world, sid);
     let mut store = EventStore::new(sid, 64, 4096);
     let mut buf = store.buf();
@@ -826,7 +854,7 @@ fn warmed_quad_packet_and_gpu_descriptors_allocate_nothing() {
 
     let (hw, alloc) = MockMaliHw::new(16 << 20);
     let clock = FakeClock::default();
-    let mut dev = MaliDevice::init(PausableGpu { hw, stuck: Default::default(), pause: Mutex::new(None) }, &clock, alloc).unwrap();
+    let mut dev = MaliDevice::init(PausableGpu { hw, stuck: Default::default(), dies: Default::default(), pause: Mutex::new(None) }, &clock, alloc).unwrap();
     let fb = FbTarget {
         buf: dev.alloc.alloc_gpu((W * H * 4) as usize, PAGE_SIZE).unwrap(),
         width: W,
@@ -835,16 +863,15 @@ fn warmed_quad_packet_and_gpu_descriptors_allocate_nothing() {
         format: ColorTargetFormat::Bgra8888Linear,
         owned: true,
     };
-    let (tx, rx) = mpsc::sync_channel(1);
+    let panel = Panel::default();
+    let vop = panel.clone();
     let mut backend = MaliBackend::from_device_with_handoff(
         dev,
         clock,
         hal_mali::NoInput,
         fb,
-        |b| VopPresenter::new(Panel::default(), b),
-        Some(Arc::new(move |_, _| {
-            let _ = tx.send(ALLOCS.get());
-        })),
+        |b| VopPresenter::new(vop, b),
+        None,
         Arc::new(BootHandoff::new()),
     )
     .unwrap();
@@ -855,7 +882,19 @@ fn warmed_quad_packet_and_gpu_descriptors_allocate_nothing() {
     // SAFETY: cmds owns every slice throughout the test.
     let view = unsafe { buf.view() }.unwrap();
     backend.submit(&mut world, sid, &view);
-    let mut previous_worker = rx.recv_timeout(WAIT).unwrap();
+    // the worker's allocations once it presented the next frame (every one is numbered as `view`)
+    let worker_allocs = |backend: &mut MaliBackend<_, _>, world: &mut World, frame: u64| {
+        let started = Instant::now();
+        let mut done = 0;
+        while done == 0 {
+            assert!(started.elapsed() < WAIT, "frame {frame} did not finish");
+            backend.step(world, sid);
+            world.session_mut(sid).unwrap().events.drain_with(|e, _| done += (e.tag == makepad_hal::events::event_tag::FrameDone) as u32);
+            std::thread::yield_now();
+        }
+        panel.1.load(Ordering::Acquire)
+    };
+    let mut previous_worker = worker_allocs(&mut backend, &mut world, 1);
     for frame in 2..=8 {
         backend.step(&mut world, sid);
         let session = world.session_mut(sid).unwrap();
@@ -863,7 +902,7 @@ fn warmed_quad_packet_and_gpu_descriptors_allocate_nothing() {
         let submitted = backend.frame(session, sid, WIN, target::WINDOW, 0, &view, 0).unwrap();
         let host_allocs = ALLOCS.get() - before;
         assert!(submitted.window && submitted.deps.is_empty());
-        let worker = rx.recv_timeout(WAIT).unwrap();
+        let worker = worker_allocs(&mut backend, &mut world, frame);
         if frame > 3 {
             assert_eq!(host_allocs, 0, "warmed packet and in-place uniform packing");
             assert_eq!(worker - previous_worker, 0, "warmed GPU descriptors and worker FIFO");
@@ -928,6 +967,59 @@ fn hung_gpu_refuses_queued_work_and_keeps_dma_storage() {
     assert!(!rig.freed.lock().unwrap().contains(&pa), "unconfirmed DMA storage was freed");
 }
 
+#[test]
+fn a_pipeline_create_never_delays_another_sessions_batch() {
+    let rig = Rig::new(false);
+    let (hal, code) = (&rig.hal, compile_midgard_quad());
+    let other = hal.open(&OpenReq { backend: backend_id::MALI, app_key: 0x51, ..Default::default() }).session;
+    assert_ne!(other, 0);
+    let creates_while = |sid: u32, during: &dyn Fn()| std::thread::scope(|scope| {
+        let ((entered, began), (go, release)) = (mpsc::channel(), mpsc::channel());
+        let code = &code;
+        let creating = scope.spawn(move || {
+            SLOW_COPY.set(Some((entered, release)));
+            hal.submit(&quad_resources(sid, code).buf());
+        });
+        began.recv_timeout(WAIT).expect("the shader copy");
+        during();
+        go.send(()).unwrap();
+        creating.join().unwrap();
+    });
+    creates_while(rig.info.session, &|| {
+        let mut w = CmdWriter::new(other);
+        w.query_reply(7, b"ran");
+        hal.submit(&w.buf());
+        assert!(hal.with_world(|w| w.session(other).unwrap().replies.iter().any(|r| r.0 == 7)));
+    });
+    rig.until(|e| matches!(e, HalEvent::PipelineReady { .. }));
+    // the session ends while its shaders are copied: their memory goes with it
+    let freed = rig.freed.lock().unwrap().len();
+    creates_while(other, &|| assert!(hal.close(other)));
+    assert_eq!(rig.freed.lock().unwrap().len(), freed + 2);
+}
+
+#[test]
+fn a_dying_worker_ends_a_drain_and_fails_its_reads() {
+    let rig = Rig::new(true);
+    let sid = rig.info.session;
+    let pa = rig.begin_texture_frame();
+    let mut w = CmdWriter::new(sid);
+    w.texture_destroy(TEX);
+    clear_frame(&mut w, 2);
+    rig.hal.submit(&w.buf());
+    let completion = rig.hal.frame_completion(sid).expect("a completion");
+    rig.dies.store(true, Ordering::Release);
+    rig.gate.release.send(()).unwrap();
+    assert!(matches!(completion.wait(WAIT), Some(Err(_))), "who waits for the queue hears that it ended");
+    rig.until(|e| matches!(e, HalEvent::FrameDone { frame: 2, .. }));
+    let asked = Instant::now();
+    assert!(rig.hal.window_pixels(sid, None).is_none());
+    rig.hal.close(sid);
+    rig.hal.before_exit();
+    assert!(asked.elapsed() < WAIT, "nobody waits for a thread that is gone");
+    assert!(!rig.freed.lock().unwrap().contains(&pa), "storage of a job nobody saw end was freed");
+}
+
 fn clear_frame_color(w: &mut CmdWriter, frame: u64, rgba: [f32; 4]) {
     w.frame_begin(frame, FrameMeta::default());
     let mut load = [pass_load::DONT_CARE; 5];
@@ -976,6 +1068,9 @@ fn offscreen_work_does_not_stop_the_panel_clock() {
     clear_frame(&mut hidden, 1);
     hal.submit(&hidden.buf());
     rig.gate.entered.recv_timeout(WAIT).expect("hidden frame reached JS0");
+    let mut ask = CmdWriter::new(rig.info.session);
+    ask.frame_request(WIN);
+    hal.submit(&ask.buf());
     hal.clock_advance(1_000_000_000);
     let mut ready = false;
     rig.pump(Duration::ZERO, |e| ready |= matches!(e, HalEvent::FrameReady { window: WIN, .. }));
@@ -1298,7 +1393,7 @@ fn a_visible_lease_covers_the_resident_app_until_it_closes() {
     assert_eq!(pixel(lease), [255, 0, 0, 255]);
     touch(lease, 40);
 
-    // 3. The covered app's frames retire without GPU work; its beats go on.
+    // 3. The covered app's frames retire without GPU work; it gets the beats it asks for.
     let jobs = rig.hw.executed_jobs().len();
     let mut w = CmdWriter::new(app);
     clear_frame_color(&mut w, 2, [1.0, 1.0, 1.0, 1.0]);
@@ -1306,6 +1401,9 @@ fn a_visible_lease_covers_the_resident_app_until_it_closes() {
     pump_sid_until(&rig.hal, app, |e| matches!(e, HalEvent::FrameDone { frame: 2, .. }));
     assert_eq!(rig.hw.executed_jobs().len(), jobs, "a covered frame runs no GPU job");
     assert_eq!(pixel(lease), [255, 0, 0, 255]);
+    let mut w = CmdWriter::new(app);
+    w.frame_request(WIN);
+    rig.hal.submit(&w.buf());
     pump_sid_until(&rig.hal, app, |e| matches!(e, HalEvent::FrameReady { .. }));
 
     // 4. Closing the lease gives the app the display and input back, with a redraw.
@@ -1401,13 +1499,12 @@ fn open_desktop_window(rig: &Rig, wm: u32, size: [u32; 2]) -> Vec<String> {
     outputs.unwrap_or_default()
 }
 
-/// The WM asks for a virtual display (the panels off); answers once its window has the size.
+/// The WM asks for a virtual display (the panels off); answers once its window has the `drawn` size.
 #[cfg(target_os = "linux")]
-fn show_virtual_display(rig: &Rig, wm: u32, req: u64, mode: &str) -> Vec<String> {
+fn show_virtual_display(rig: &Rig, wm: u32, req: u64, mode: &str, drawn: [u32; 2]) -> Vec<String> {
     let mut w = CmdWriter::new(wm);
     w.direct_display_virtual(req, 2, &makepad_hal::buffers::pack_strs(&[mode, "off"]));
     rig.hal.submit(&w.buf());
-    let size = makepad_hal::direct::VirtualDisplay::parse(mode, "off").expect("a virtual mode");
     let (mut answered, mut placed, mut outputs) = (false, false, None);
     pump_sid_until(&rig.hal, wm, |e| {
         match e {
@@ -1415,13 +1512,95 @@ fn show_virtual_display(rig: &Rig, wm: u32, req: u64, mode: &str) -> Vec<String>
                 assert!(ok, "{}", String::from_utf8_lossy(message));
                 answered = true;
             }
-            HalEvent::Geom { w, h, .. } => placed |= (w, h) == (f64::from(size.width), f64::from(size.height)),
+            HalEvent::Geom { w, h, .. } => placed |= [w, h] == drawn.map(f64::from),
             HalEvent::DirectDisplays { inventory, .. } => outputs = Some(output_names(inventory)),
             _ => {}
         }
         answered && placed && outputs.is_some()
     });
     outputs.unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completions_include_uploads_and_reads_without_an_intervening_frame() {
+    let rig = Rig::with_desktop(true);
+    let hal = &rig.hal;
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    open_desktop_window(&rig, wm, [1280, 720]);
+    show_virtual_display(&rig, wm, 7, "128x64@60", [128, 64]);
+    let mut draw = CmdWriter::new(wm);
+    clear_frame(&mut draw, 1);
+    hal.submit(&draw.buf());
+    rig.gate.entered.recv_timeout(WAIT).expect("desktop reached JS0");
+
+    let sid = rig.info.session;
+    let idle = hal.frame_completion(sid).unwrap().poll();
+    let mut upload = CmdWriter::new(sid);
+    upload.texture_create(TEX, usage::SAMPLED, format::RGBA8, 1, 1, [1, 1], Attr::default());
+    upload.texture_update_owned(TEX, 0, [0, 0, 1, 1], 0, vec![1, 2, 3, 4]);
+    hal.submit(&upload.buf());
+    let uploaded = hal.frame_completion(sid).unwrap();
+    let mut read = CmdWriter::new(sid);
+    read.texture_readback(TEX, 37, [0, 0, 1, 1]);
+    hal.submit(&read.buf());
+    let copied = hal.frame_completion(sid).unwrap();
+    let pending = (uploaded.poll().is_none(), copied.poll().is_none());
+    rig.gate.release.send(()).unwrap();
+    assert!(matches!(idle, Some(Ok(None))));
+    assert_eq!(pending, (true, true));
+    assert!(matches!(uploaded.wait(WAIT), Some(Ok(None))));
+    assert!(matches!(copied.wait(WAIT), Some(Ok(None))));
+    rig.until(|event| match event {
+        HalEvent::Readback { req: 37, status, lease, .. } => {
+            assert_eq!(status, readback::OK);
+            // SAFETY: this test is the sole consumer of this event's lease.
+            let bytes = unsafe { makepad_hal::lease::Held::from_payload(lease) }.unwrap();
+            assert_eq!(&*bytes, &[1, 2, 3, 4]);
+            true
+        }
+        _ => false,
+    });
+    hal.before_exit();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_desktop_can_record_one_frame_while_the_previous_window_is_drawing() {
+    let rig = Rig::with_desktop(true);
+    let hal = &rig.hal;
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    open_desktop_window(&rig, wm, [1280, 720]);
+    show_virtual_display(&rig, wm, 7, "128x64@60", [128, 64]);
+    let submit = |frame| {
+        let mut w = CmdWriter::new(wm);
+        clear_frame_color(&mut w, frame, [1.0, 0.0, 0.0, 1.0]);
+        hal.submit(&w.buf());
+        hal.frame_completion(wm).unwrap()
+    };
+    let request = || {
+        let mut w = CmdWriter::new(wm);
+        w.frame_request(WIN);
+        hal.submit(&w.buf());
+        hal.clock_advance(100_000_000);
+        let mut store = EventStore::new(wm, 128, 4096);
+        let mut buf = store.buf();
+        let n = hal.pump(0, &mut buf);
+        store.reader(n, buf.arena_len).filter(|(_, e)| matches!(e, HalEvent::FrameReady { .. })).count()
+    };
+    let first = submit(1);
+    rig.gate.entered.recv_timeout(WAIT).expect("first window reached JS0");
+    let ready = request();
+    let second = submit(2);
+    let extra = request();
+    let pending = first.poll().is_none() && second.poll().is_none() && rig.links.0.try_read().is_none();
+    rig.gate.release.send(()).unwrap();
+    assert_eq!((ready, extra), (1, 0));
+    assert!(pending, "recording permission is independent of scanout and fences");
+    assert!(matches!(first.wait(WAIT), Some(Ok(None))));
+    assert!(matches!(second.wait(WAIT), Some(Ok(None))));
+    assert_eq!(rig.links.0.try_read().unwrap().frame.frame, 2);
+    hal.before_exit();
 }
 
 /// The launched WM draws on head 1 beside the scope: full screen at the virtual display's
@@ -1437,7 +1616,7 @@ fn the_launched_wm_draws_its_own_head_beside_the_scope() {
     assert_eq!((wm_info.max_window, rig.info.max_window), ([4096, 4096], [W, H]), "only the desktop outgrows the panel");
     assert_eq!(scanout.size(), Some([1280, 720]), "headless: the default desktop");
     assert!(open_desktop_window(&rig, wm, [1280, 720]).is_empty(), "no HDMI and no virtual display yet, never the panel");
-    assert_eq!(show_virtual_display(&rig, wm, 7, "128x64@60"), ["virtual"]);
+    assert_eq!(show_virtual_display(&rig, wm, 7, "128x64@60", [128, 64]), ["virtual"]);
     assert_eq!(scanout.size(), Some([W, H]));
     assert!(scanout.try_read().is_none(), "nothing drawn yet");
 
@@ -1446,14 +1625,12 @@ fn the_launched_wm_draws_its_own_head_beside_the_scope() {
     clear_frame_color(&mut w, 1, [1.0, 0.0, 0.0, 1.0]);
     rig.hal.submit(&w.buf());
     rig.gate.entered.recv_timeout(WAIT).expect("the WM's frame reached the GPU");
-    let (notified, done) = mpsc::channel();
-    let mut completion = rig.hal.frame_completion(wm, Arc::new(move || { let _ = notified.send(()); })).expect("a completion");
+    let completion = rig.hal.frame_completion(wm).expect("a completion");
     assert!(completion.poll().is_none() && scanout.try_read().is_none());
-    let mut idle_panel = rig.hal.frame_completion(scope, Arc::new(|| {})).expect("a completion");
+    let idle_panel = rig.hal.frame_completion(scope).expect("a completion");
     assert!(matches!(idle_panel.poll(), Some(Ok(None))), "the scope's head has nothing in flight");
     rig.gate.release.send(()).unwrap();
-    done.recv_timeout(WAIT).expect("notified");
-    assert!(matches!(completion.poll(), Some(Ok(None))));
+    assert!(matches!(completion.wait(WAIT), Some(Ok(None))), "answered with no pump turning");
     let read = scanout.try_read().expect("the published frame");
     let frame = read.frame;
     assert_eq!((frame.width, frame.height, frame.stride_bytes, frame.frame), (W, H, W * 4, 1));
@@ -1500,7 +1677,7 @@ fn the_launched_wm_draws_its_own_head_beside_the_scope() {
     assert_eq!(scanout.size(), None);
     let wm = open_root(&rig, 0xA12, 0, true).session;
     assert!(open_desktop_window(&rig, wm, [1280, 720]).is_empty(), "a relaunched WM starts headless");
-    assert_eq!(show_virtual_display(&rig, wm, 8, "128x64@60"), ["virtual"]);
+    assert_eq!(show_virtual_display(&rig, wm, 8, "128x64@60", [128, 64]), ["virtual"]);
     let mut w = CmdWriter::new(wm);
     clear_frame_color(&mut w, 1, [0.0, 1.0, 0.0, 1.0]);
     rig.hal.submit(&w.buf());
@@ -1508,6 +1685,122 @@ fn the_launched_wm_draws_its_own_head_beside_the_scope() {
     assert_eq!(rig.freed.lock().unwrap().iter().filter(|&&pa| pa == frame.pa).count(), 1, "the closed desktop's buffer is freed once");
     let relaunched = scanout.try_read().expect("the relaunched desktop's frame").frame;
     assert_eq!(rig.hw.ram().lock().unwrap().read_u32_pa(relaunched.pa), Some(0xFF00_FF00));
+    rig.hal.before_exit();
+}
+
+/// An app in the WM that always has frames queued (a scope viewer on a slow GPU) takes neither the
+/// WM's beat nor the panel's, and its frames reach the texture the WM samples, also at a new size.
+#[test]
+fn a_busy_child_of_the_wm_leaves_both_heads_their_beats_and_shows_its_frames() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+    let rig = Rig::with_desktop(true);
+    let hal = &rig.hal;
+    let scope = rig.info.session;
+    hal.submit(&rig.window().buf());
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    open_desktop_window(&rig, wm, [1280, 720]);
+    let child = open_root(&rig, 0xC01, wm, false).session;
+    let draw = |frame, rgba| {
+        let mut w = CmdWriter::new(child);
+        clear_frame_color(&mut w, frame, rgba);
+        hal.submit(&w.buf());
+    };
+    let mut w = CmdWriter::new(child);
+    w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 32.0, 16.0], false);
+    hal.submit(&w.buf());
+    draw(1, RED);
+    draw(2, RED);
+    rig.gate.entered.recv_timeout(WAIT).expect("the child's frame reached the GPU");
+
+    // 1. Both heads beat while the child's frames keep the GPU.
+    let drawn = hal.frame_completion(child).expect("a completion");
+    for sid in [wm, scope] {
+        let mut w = CmdWriter::new(sid);
+        w.frame_request(WIN);
+        hal.submit(&w.buf());
+        let mut ready = false;
+        let asked = Instant::now();
+        while !ready && asked.elapsed() < WAIT / 3 {
+            pump_sid_for(hal, sid, Duration::from_millis(20), |e| ready |= matches!(e, HalEvent::FrameReady { .. }));
+        }
+        assert!(ready, "session {sid} waits for the child's frames");
+    }
+    assert!(drawn.poll().is_none(), "the child's frames are still on the GPU");
+    rig.gate.release.send(()).unwrap();
+
+    // 2. The WM hears of the frames and samples them, at the old size and then at the new one.
+    let shown = |frame| {
+        let (mut size, mut alias) = (None, Id::NONE);
+        pump_sid_until(hal, wm, |e| match e {
+            HalEvent::ChildWindow { w, h, .. } => { size = Some([w, h]); false }
+            HalEvent::ChildFrame { texture, frame: f, .. } => { alias = texture; f >= frame }
+            _ => false,
+        });
+        let mut w = CmdWriter::new(wm);
+        w.texture_readback(alias, frame as u32, [0, 0, 1, 1]);
+        hal.submit(&w.buf());
+        let mut pixel = Vec::new();
+        pump_sid_until(hal, wm, |e| match e {
+            HalEvent::Readback { req, status, lease, .. } if req == frame as u32 => {
+                assert_eq!(status, readback::OK, "the WM samples nothing for frame {frame}");
+                // SAFETY: this test is the sole consumer of this event's lease.
+                pixel = unsafe { makepad_hal::lease::Held::from_payload(lease) }.unwrap().to_vec();
+                true
+            }
+            _ => false,
+        });
+        (size, pixel)
+    };
+    assert_eq!(shown(2).1, [255, 0, 0, 255]);
+    let mut w = CmdWriter::new(wm);
+    w.child_geom(WIN, child, [64.0, 32.0], 1.0);
+    hal.submit(&w.buf());
+    draw(3, GREEN);
+    draw(4, GREEN);
+    assert_eq!(shown(4), (Some([64, 32]), vec![0, 255, 0, 255]));
+
+    // 3. All three go on drawing.
+    draw(5, RED);
+    draw(6, RED);
+    for (sid, frame) in [(wm, 1), (scope, 1)] {
+        let mut w = CmdWriter::new(sid);
+        clear_frame(&mut w, frame);
+        hal.submit(&w.buf());
+        pump_sid_until(hal, sid, |e| matches!(e, HalEvent::FrameDone { frame: 1, .. }));
+    }
+    pump_sid_until(hal, child, |e| matches!(e, HalEvent::FrameDone { frame: 6, .. }));
+    hal.before_exit();
+}
+
+/// A reader that asks for completions and never looks at them holds up neither head: the GPU
+/// thread leaves its answer and goes on, and only the sessions' own events tell of the frames.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_one_reader_never_polling_both_heads_still_finish_their_frames() {
+    let rig = Rig::with_desktop(false);
+    let scope = rig.info.session;
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    open_desktop_window(&rig, wm, [1280, 720]);
+    show_virtual_display(&rig, wm, 7, "128x64@60", [128, 64]);
+    let mut panel = rig.window();
+    let mut desktop = CmdWriter::new(wm);
+    let mut never_polled = Vec::new();
+    for frame in 1..=4 {
+        clear_frame_color(&mut panel, frame, [0.0, 0.0, 1.0, 1.0]);
+        rig.hal.submit(&panel.buf());
+        never_polled.push(rig.hal.frame_completion(scope).expect("a completion"));
+        clear_frame_color(&mut desktop, frame, [1.0, 0.0, 0.0, 1.0]);
+        rig.hal.submit(&desktop.buf());
+        let read = rig.hal.frame_completion(wm).expect("a completion");
+        assert!(matches!(read.wait(WAIT), Some(Ok(None))), "the desktop's frame {frame}");
+        for sid in [scope, wm] {
+            pump_sid_until(&rig.hal, sid, |e| matches!(e, HalEvent::FrameDone { frame: f, .. } if f == frame));
+        }
+        panel = CmdWriter::new(scope);
+        desktop = CmdWriter::new(wm);
+    }
+    drop(never_polled);
     rig.hal.before_exit();
 }
 
@@ -1553,6 +1846,15 @@ fn viewer_input_drives_the_wm_alone_and_touch_drives_the_scope_alone() {
         moved && pressed && keyed && typed
     });
     pump_sid_for(&rig.hal, scope, Duration::from_millis(40), |e| assert!(!is_input(&e), "the viewer's input reached the scope"));
+
+    // A viewer's window larger than what is drawn for it: the pointer reaches the drawn pixels'
+    // corners, exactly, and nothing past them.
+    show_virtual_display(&rig, wm, 1, "2236x1570@120", [1536, 1080]);
+    for ([x, y], at) in [([0, 0], (0.0, 0.0)), ([1535, 1079], (1535.0, 1079.0)), ([767, 539], (767.0, 539.0)), ([1600, 1200], (1535.0, 1079.0))] {
+        for (kind, code, value) in [(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y), (EV_SYN, SYN_REPORT, 0)] { remote.push(kind, code, value); }
+        rig.hal.wake_session(wm);
+        pump_sid_until(&rig.hal, wm, |e| matches!(e, HalEvent::MouseMove { x, y, .. } if (x, y) == at));
+    }
 
     // The panel's touch goes to the scope.
     {

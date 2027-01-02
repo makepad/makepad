@@ -90,8 +90,7 @@ fn compile_checker(
     input: &[Vec<f32>; 2],
     bindings: &AudioBindings<'_>,
 ) -> Result<AudioShaderRef, Vec<ShaderError>> {
-    let tokens = parse::lex(source).map_err(|e| vec![e])?;
-    let mut items = parse::Parser::new(&tokens).items().map_err(|e| vec![e])?;
+    let mut items = parse::parse(source).map_err(|e| vec![e])?;
     let predicate = items.iter().find_map(|item| match item {
         parse::Item::Fn(f) if f.name == check && f.span.start >= test_start => Some(f),
         _ => None,
@@ -121,19 +120,13 @@ fn compile_checker(
             position += 1
             if {check}(frame, {input_arg}vec2(l, r)) == true {{ 1.0 }} else {{ 0.0 }}
         }}");
-    let mut tokens = parse::lex(&entry).map_err(|e| vec![e])?;
-    for t in &mut tokens {
-        // Internal globals cannot be spelled by the author. Diagnostics about
-        // the generated call (arity or return type) point to the predicate.
-        if let parse::Tk::Ident(name) = &mut t.tk {
-            if matches!(name.as_str(), "input" | "position") {
-                name.insert(0, ':');
-            }
-        }
-        t.start = span.start;
-        t.end = span.end;
+    // The generated globals cannot be spelled by the author. Diagnostics about
+    // the generated call (arity or return type) point to the predicate.
+    let mut entry = crate::fuse::rename(parse::parse_at(&entry, parse::Place::Site(span)).map_err(|e| vec![e])?, ":");
+    if let Some(parse::Item::Fn(f)) = entry.last_mut() {
+        f.name = "effect".into();
     }
-    items.extend(parse::Parser::new(&tokens).items().map_err(|e| vec![e])?);
+    items.extend(entry);
     let roots = [check.to_owned(), "effect".to_owned(), "init".to_owned()].into_iter().collect();
     with_audition_recording(&AudioBindings { samples: &samples, ..*bindings }, |b| {
         let mut imports = AudioImports::new(source.len());

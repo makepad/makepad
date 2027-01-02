@@ -954,6 +954,7 @@ impl IrFnCompiler {
                 self.skip_next_neg = false;
             }
             Opcode::NEG => self.handle_neg(vm, output),
+            Opcode::POW => self.handle_pow(vm, output, opargs),
             Opcode::MUL => self.handle_arithmetic(vm, output, opargs, BinOp::Mul, false),
             Opcode::DIV => self.handle_arithmetic(vm, output, opargs, BinOp::Div, false),
             Opcode::MOD => self.handle_arithmetic(vm, output, opargs, BinOp::Rem, false),
@@ -1159,7 +1160,8 @@ impl IrFnCompiler {
             Opcode::BREAK => self.emit(Stmt::Break),
             Opcode::BREAKIFNOT => self.handle_breakifnot(vm, output),
             Opcode::CONTINUE => self.emit(Stmt::Continue),
-            Opcode::RANGE => self.handle_range(vm),
+            Opcode::RANGE => self.handle_range(vm, output, false),
+            Opcode::RANGE_INCLUSIVE => self.handle_range(vm, output, true),
             Opcode::IS => {
                 script_err_shader!(self.trap, "IS: type check `x is Type` not supported in shaders");
             }

@@ -5,6 +5,9 @@ edition = "2021"
 description = "GGUF LLM family (Qwen). Graph builders + Metal/CUDA exec. Was libs/llama (aiarch.md §1)."
 license = "MIT"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [dependencies]
 makepad-ai-loader = { path = "../loader" }
 makepad-zune-png = { path = "../../zune/zune-png" }

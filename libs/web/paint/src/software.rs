@@ -728,6 +728,10 @@ fn rasterize(list: &DisplayList, resources: &SoftwareResources, white_canvas: bo
     while let Some(kind) = r.frames.last().map(Frame::kind) {
         r.pop(kind);
     }
+    let mut bars = Vec::new();
+    let outer = Rect::new(0.0, 0.0, list.viewport.width, list.viewport.height);
+    list.scrollbars.paint(outer, list.content_size, list.root_scroll(), &mut bars);
+    for item in &bars { r.item(list, item); }
     let mut fb = RgbaFramebuffer { width: w as u32, height: h as u32, rgba: Vec::with_capacity(w as usize * h as usize * 4) };
     for p in &r.layers[0].px {
         let a = p[3].clamp(0.0, 1.0);

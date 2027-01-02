@@ -6,8 +6,6 @@
 //! - `os/docs/hw/intel/command-stream-and-guc.md`
 //! - `os/docs/hw/intel/eu-xve-isa.md`
 
-use alloc::vec::Vec;
-
 use crate::cs::CmdBuf;
 use crate::pci::IntelGpuGen;
 
@@ -273,25 +271,6 @@ impl SamplerState {
         // DW3: TCX [8:6], TCY [5:3], TCZ [2:0]
         let dw3 = (wrap(wrap_u) << 6) | (wrap(wrap_v) << 3) | wrap(wrap_v);
         Self { words: [dw0, dw1, dw2, dw3] }
-    }
-}
-
-/// Binding table mapping integer binding-table indices (`BTI 0..`) to byte offsets inside the
-/// Surface State heap (`STATE_BASE_ADDRESS::SurfaceStateBaseAddress`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BindingTable {
-    pub surface_offsets: Vec<u32>,
-}
-
-impl BindingTable {
-    pub fn new() -> Self {
-        Self { surface_offsets: Vec::new() }
-    }
-
-    pub fn push_offset(&mut self, offset_bytes: u32) -> u32 {
-        let bti = self.surface_offsets.len() as u32;
-        self.surface_offsets.push(offset_bytes & !0x3F);
-        bti
     }
 }
 

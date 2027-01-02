@@ -141,10 +141,10 @@ impl VfxLocalLights {
 
     pub fn bind(&self, cx: &mut Cx, dv: &mut DrawVars) {
         for (i, (pos, color)) in [
-            (live_id!(vfx_lpos0), live_id!(vfx_lcol0)),
-            (live_id!(vfx_lpos1), live_id!(vfx_lcol1)),
-            (live_id!(vfx_lpos2), live_id!(vfx_lcol2)),
-            (live_id!(vfx_lpos3), live_id!(vfx_lcol3)),
+            (id!(vfx_lpos0), id!(vfx_lcol0)),
+            (id!(vfx_lpos1), id!(vfx_lcol1)),
+            (id!(vfx_lpos2), id!(vfx_lcol2)),
+            (id!(vfx_lpos3), id!(vfx_lcol3)),
         ]
         .into_iter()
         .enumerate()
@@ -152,7 +152,7 @@ impl VfxLocalLights {
             dv.set_uniform(cx, pos, &self.pos[i]);
             dv.set_uniform(cx, color, &self.color[i]);
         }
-        dv.set_uniform(cx, live_id!(vfx_lcount), &[self.count as f32]);
+        dv.set_uniform(cx, id!(vfx_lcount), &[self.count as f32]);
     }
 }
 

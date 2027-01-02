@@ -278,7 +278,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
         words += n as usize;
         params.push((names.get(k).cloned().unwrap_or_else(|| format!("arg{}", k)), text, n, shape));
     }
-    let int_params = f.params.iter().filter(|v| Some(**v) != f.sret && f.vregs[v.0 as usize] == relax_backend::rir::Cls::I).count();
+    let int_params = f.param_vregs().filter(|v| Some(*v) != f.sret() && f.cls(*v) == relax_backend::rir::Cls::I).count();
     ArgPlan { params, exact: int_params == words }
 }
 
@@ -728,12 +728,12 @@ pub fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
 /// Adds the probe calls to slot `id`'s RIR: `enter` (Some) at the entry or before the first
 /// instruction on `line` (file, line), `exit` before every return.
 fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, enter: (&'static str, u64), exit: Option<u64>, line: Option<(u32, u32)>, with_args: bool, hit: &mut bool) {
-    use relax_backend::rir::{Callee, Inst, Term};
+    use relax_backend::rir::{any_ret, Callee, Inst};
     let sym = |name: &'static str, addr: u64| u.syms.intern(crate::syms::SymKind::Rt(name), addr);
     let enter_sym = sym(enter.0, enter.1);
     // a breakpoint also receives the fn's first five integer parameter words (zeros past them)
     let words: Vec<relax_backend::rir::VReg> = if with_args {
-        f.params.iter().copied().filter(|v| Some(*v) != f.sret && f.vregs[v.0 as usize] == relax_backend::rir::Cls::I).take(5).collect()
+        f.param_vregs().filter(|v| Some(*v) != f.sret() && f.cls(*v) == relax_backend::rir::Cls::I).take(5).collect()
     } else {
         Vec::new()
     };
@@ -749,23 +749,22 @@ fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, enter
                 args.push(z);
             }
         }
-        f.blocks[b].insts.insert(at, Inst::Call(Callee::Host(s), args, Vec::new()));
-        f.blocks[b].pos.insert(at, pos);
+        let call1 = f.ops.call(Callee::Host(s), args, []);
+        f.blocks.at_mut(b).insert(at, call1, pos);
         for (r, c) in consts.into_iter().rev() {
-            f.blocks[b].insts.insert(at, Inst::Iconst(r, c));
-            f.blocks[b].pos.insert(at, pos);
+            f.blocks.at_mut(b).insert(at, Inst::Iconst(r, c), pos);
         }
     };
     match line {
         None => {
-            let pos = f.blocks.first().and_then(|b| b.pos.first().copied()).unwrap_or(0);
+            let pos = f.blocks.first().and_then(|b| b.pos().first()).unwrap_or(0);
             call(f, 0, 0, enter_sym, pos, &words);
             *hit = true;
         }
         Some(l) => {
             'found: for b in 0..f.blocks.len() {
-                for k in 0..f.blocks[b].insts.len() {
-                    let p = f.blocks[b].pos[k];
+                for k in 0..f.blocks.insts(b).len() {
+                    let p = f.blocks.pos(b).at(k);
                     if on_line(u, p, l) {
                         call(f, b, k, enter_sym, p, &words);
                         *hit = true;
@@ -778,9 +777,9 @@ fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, enter
     if let Some(x) = exit {
         let xs = sym("inspect_exit", x);
         for b in 0..f.blocks.len() {
-            if matches!(f.blocks[b].term, Term::Ret(_)) {
-                let at = f.blocks[b].insts.len();
-                let pos = f.blocks[b].term_pos;
+            if matches!(f.blocks[b].term, any_ret!()) {
+                let at = f.blocks.insts(b).len();
+                let pos = f.blocks.term_pos(b);
                 call(f, b, at, xs, pos, &[]);
             }
         }
@@ -929,46 +928,37 @@ fn edit_restart(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u6
         let mut k = 0;
         let mut cur = b;
         loop {
-            let n = f.blocks[cur].insts.len();
-            let Some(at) = (k..n).find(|&i| matches!(&f.blocks[cur].insts[i], Inst::Call(Callee::Fn(_) | Callee::Indirect(_), _, _))
-                || matches!(&f.blocks[cur].insts[i], Inst::Call(Callee::Host(h), _, _) if *h != land && *h != resume)) else { break };
+            let n = f.blocks.insts(cur).len();
+            let Some(at) = (k..n).find(|&i| matches!(f.ops.as_call(&f.blocks.insts(cur)[i]), Some(relax_backend::rir::CallRef { callee: Callee::Fn(_) | Callee::Indirect(_), .. }))
+                || matches!(f.ops.as_call(&f.blocks.insts(cur)[i]), Some(relax_backend::rir::CallRef { callee: Callee::Host(h), .. }) if h != land && h != resume)) else { break };
             let last = at + 1 == n;
             if last && matches!(f.blocks[cur].term, Term::Invoke(..)) {
                 break;
             }
             // split after the call: the rest moves to a new block, the call becomes an invoke
-            let rest_insts = f.blocks[cur].insts.split_off(at + 1);
-            let rest_pos = f.blocks[cur].pos.split_off(at + 1);
-            let next = f.block();
-            let term = std::mem::replace(&mut f.blocks[cur].term, Term::Invoke(next, pad));
-            let term_pos = f.blocks[cur].term_pos;
-            f.blocks[next as usize].insts = rest_insts;
-            f.blocks[next as usize].pos = rest_pos;
-            f.blocks[next as usize].term = term;
-            f.blocks[next as usize].term_pos = term_pos;
-            cur = next as usize;
+            let next = f.blocks.split_block(cur, at + 1);
+            f.blocks.set_count(next, -1.0);
+            f.blocks[cur].term = Term::Invoke(next as u32, pad);
+            cur = next;
             k = 0;
         }
     }
     // entry: argument copies, then the original entry (now a block of its own: block 0 keeps no
     // predecessors)
     let body = f.block();
-    let entry_insts = std::mem::take(&mut f.blocks[0].insts);
-    let entry_pos = std::mem::take(&mut f.blocks[0].pos);
+    let (entry_insts, entry_pos) = f.blocks.at_mut(0).take();
     let entry_term = std::mem::replace(&mut f.blocks[0].term, Term::Jump(body));
-    f.blocks[body as usize].insts = entry_insts;
-    f.blocks[body as usize].pos = entry_pos;
+    f.blocks.at_mut(body as usize).replace(&entry_insts, &entry_pos);
     f.blocks[body as usize].term = entry_term;
-    f.blocks[body as usize].term_pos = f.blocks[0].term_pos;
+    f.blocks.set_term_pos(body as usize, f.blocks.term_pos(0));
     // blocks that jumped to 0 (none should) now reach the body
     let params = f.params.clone();
     let mut saved = Vec::new();
     for p in &params {
-        let c = f.vregs[p.0 as usize];
+        let c = f.cls(p.vreg);
         let v = f.vreg(c);
         saved.push((v, *p));
-        f.blocks[0].insts.push(Inst::Mov(v, *p));
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(Inst::Mov(v, p.vreg), 0);
     }
     // the decision
     let sym = |name: &'static str, addr: u64| u.syms.intern(crate::syms::SymKind::Rt(name), addr);
@@ -981,38 +971,34 @@ fn edit_restart(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u6
     let second = f.block();
     let resume_blk = f.block();
     {
-        let b = &mut f.blocks[pad as usize];
-        b.insts.push(Inst::Iconst(sv, site as i64));
-        b.insts.push(Inst::Call(Callee::Host(decide), vec![sv], vec![d]));
-        b.insts.push(Inst::ICmpI(Cond::Eq, false, c1, d, 1));
-        b.pos.extend([0, 0, 0]);
+        let mut b = f.blocks.at_mut(pad as usize);
+        b.push(Inst::Iconst(sv, site as i64), 0);
+        b.push(f.ops.call(Callee::Host(decide), [sv], [d]), 0);
+        b.push(Inst::ICmpI(Cond::Eq, false, c1, d, 1), 0);
         b.term = Term::Branch(c1, restart, second);
     }
     for (v, p) in &saved {
-        f.blocks[restart as usize].insts.push(Inst::Mov(*p, *v));
-        f.blocks[restart as usize].pos.push(0);
+        f.blocks.at_mut(restart as usize).push(Inst::Mov(p.vreg, *v), 0);
     }
     f.blocks[restart as usize].term = Term::Jump(body);
     f.blocks[resume_blk as usize].term = Term::Resume;
-    let returnable = f.sret.is_none() && f.cabi.is_none() && f.rets.iter().all(|c| *c == Cls::I);
+    let returnable = f.sret().is_none() && f.aux().cabi.is_none() && f.rets().iter().all(|c| *c == Cls::I);
     if returnable {
         let ret = f.block();
-        f.blocks[second as usize].insts.push(Inst::ICmpI(Cond::Eq, false, c2, d, 2));
-        f.blocks[second as usize].pos.push(0);
+        f.blocks.at_mut(second as usize).push(Inst::ICmpI(Cond::Eq, false, c2, d, 2), 0);
         f.blocks[second as usize].term = Term::Branch(c2, ret, resume_blk);
         let word = sym("inspect_return_word", rt_inspect_return_word as *const () as u64);
         let mut rv = Vec::new();
-        for k in 0..f.rets.len() {
+        for k in 0..f.rets().len() {
             let kv = f.vreg(Cls::I);
             let r = f.vreg(Cls::I);
-            let b = &mut f.blocks[ret as usize];
-            b.insts.push(Inst::Iconst(kv, k as i64));
-            b.insts.push(Inst::Call(Callee::Host(word), vec![kv], vec![r]));
-            b.pos.extend([0, 0]);
+            let mut b = f.blocks.at_mut(ret as usize);
+            b.push(Inst::Iconst(kv, k as i64), 0);
+            b.push(f.ops.call(Callee::Host(word), [kv], [r]), 0);
             rv.push(r);
         }
-        f.blocks[ret as usize].term = Term::Ret(rv);
-        Some(f.rets.len())
+        f.blocks[ret as usize].term = f.ops.ret(rv);
+        Some(f.rets().len())
     } else {
         f.blocks[second as usize].term = Term::Jump(resume_blk);
         None
@@ -1403,6 +1389,16 @@ pub fn program_thread(t: &super::threads::Thread) -> bool {
         return true;
     }
     !(runtime_name(&t.name) || (t.handle != 0 && t.handle == crate::owner::owner_tid()))
+}
+
+#[cfg(test)]
+pub(crate) static UNLISTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the platform lists the program's threads. One that lists none cannot say what they run.
+pub(crate) fn lists_program() -> bool {
+    #[cfg(test)]
+    if UNLISTED.load(Relaxed) { return false; }
+    super::threads::list().iter().any(program_thread)
 }
 
 /// A name the runtime gives its own threads: its compilers, checks, monitor, writers and the owner

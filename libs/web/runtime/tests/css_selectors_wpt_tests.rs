@@ -194,6 +194,32 @@ fn shadow_host_reaches_its_tree_and_context() {
 }
 
 #[test]
+fn direction_and_language_follow_their_own_shadow_tree_rules() {
+    let mut page = page("<div id=h lang=fr dir=rtl><span lang=es>abc</span></div>");
+    assert_eq!(eval(&mut page, r#"
+        const host = document.getElementById('h'), root = host.attachShadow({mode:'open'});
+        root.innerHTML = '<div dir=auto><slot></slot></div>';
+        const slot = root.querySelector('slot'), child = host.firstChild;
+        const values = [slot.matches(':lang(fr)'), child.matches(':lang(es)'), slot.parentNode.matches(':dir(rtl)')];
+        slot.dir = 'auto';
+        values.push(slot.matches(':dir(ltr)'));
+        child.textContent = 'א';
+        values.push(slot.matches(':dir(rtl)'));
+        child.dir = 'ltr';
+        values.push(slot.matches(':dir(ltr)'));
+        const foreign = document.createElementNS('urn:example', 'child');
+        foreign.setAttribute('lang', 'es');
+        host.append(foreign);
+        values.push(foreign.matches(':lang(fr)'));
+        host.setAttribute('xml:lang', 'it');
+        values.push(host.matches(':lang(fr)'));
+        host.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:lang', 'de');
+        values.push(host.matches(':lang(de)'));
+        values.join()
+    "#), "true,true,true,true,true,true,true,true,true");
+}
+
+#[test]
 fn language_disabledness_and_compound_arguments() {
     let mut page = page("<div id=h lang=fr></div><select disabled><optgroup id=g><option id=o></option></optgroup></select>");
     eval(&mut page, "const root = document.getElementById('h').attachShadow({mode:'open'}); \

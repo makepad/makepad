@@ -157,7 +157,7 @@ impl Unit {
         // the take's check; an unevaluated one ends the lowering (the request below: NeedsUnit)
         if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
             if let Some(a) = self.front.consts.get(&(d, args.clone())) {
-                LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((d, args, a)));
+                LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((d, args, a, true)));
                 return Some(a);
             }
             if ahead_trace() {
@@ -179,7 +179,8 @@ impl Unit {
     pub fn const_block_shared(&self, body: &crate::typeck::Body, bl: crate::ast::BlockId, t: TyId, parent: u32) -> Option<Vec<u8>> {
         let what = BodyConst::Block(bl, t);
         if let Some(v) = self.front.body_consts.get(&what.key(self, parent)) {
-            return (v.0 != 0).then(|| unsafe { std::slice::from_raw_parts(v.0 as *const u8, v.1 as usize) }.to_vec());
+            note_body_value(self, v.reads.as_deref());
+            return (v.addr != 0).then(|| unsafe { std::slice::from_raw_parts(v.addr as *const u8, v.len as usize) }.to_vec());
         }
         if want_body_const(self, body, parent, what) {
             return None;
@@ -189,14 +190,19 @@ impl Unit {
 
     pub(super) fn const_block(&mut self, body: &Body, bl: crate::ast::BlockId, t: TyId, parent: u32) -> Option<Vec<u8>> {
         let partial0 = partial_layouts();
+        let cert = CertGuard::reads();
         let bytes = crate::ctfe::eval_const_block(self, body, bl, t);
+        let cert = cert.finish();
         // (not kept when made from a layout so far: const_addr_inner)
         if partial_layouts() != partial0 {
             return bytes;
         }
+        // (without a value it is lowered as code, which reads its own consts)
+        let reads = bytes.as_ref().and_then(|_| cert_const_reads(self, &cert));
+        note_body_value(self, reads.as_deref());
         let _k = crate::zone_alloc::kept();
-        let v = bytes.as_ref().map_or((0, 0), |b| (Box::leak(b.clone().into_boxed_slice()).as_ptr() as u64, b.len() as u32));
-        self.front.body_consts.insert(BodyConst::Block(bl, t).key(self, parent), v);
+        let (addr, len) = bytes.as_ref().map_or((0, 0), |b| (Box::leak(b.clone().into_boxed_slice()).as_ptr() as u64, b.len() as u32));
+        self.front.body_consts.insert(BodyConst::Block(bl, t).key(self, parent), BodyValue { addr, len, reads });
         bytes
     }
 
@@ -206,7 +212,8 @@ impl Unit {
     pub fn promoted_addr_shared(&self, body: &Body, e: crate::ast::ExprId, t: TyId, parent: u32) -> Result<Option<u64>, String> {
         let what = BodyConst::Promoted(e, t);
         if let Some(v) = self.front.body_consts.get(&what.key(self, parent)) {
-            return Ok(Some(v.0));
+            note_body_value(self, v.reads.as_deref());
+            return Ok(Some(v.addr));
         }
         if want_body_const(self, body, parent, what) {
             return Ok(None);
@@ -217,16 +224,22 @@ impl Unit {
     pub(super) fn promoted_addr(&mut self, body: &Body, e: crate::ast::ExprId, t: TyId, parent: u32) -> Result<u64, String> {
         let key = BodyConst::Promoted(e, t).key(self, parent);
         if let Some(v) = self.front.body_consts.get(&key) {
-            return Ok(v.0);
+            note_body_value(self, v.reads.as_deref());
+            return Ok(v.addr);
         }
         let partial0 = partial_layouts();
-        let a = self.eval_promoted(body, e, t, parent)?;
+        let cert = CertGuard::reads();
+        let a = self.eval_promoted(body, e, t, parent);
+        let cert = cert.finish();
+        let a = a?;
         // (not kept when made from a layout so far: const_addr_inner)
         if partial_layouts() != partial0 {
             return Ok(a);
         }
+        let reads = cert_const_reads(self, &cert);
+        note_body_value(self, reads.as_deref());
         let _k = crate::zone_alloc::kept();
-        self.front.body_consts.insert(key, (a, 0));
+        self.front.body_consts.insert(key, BodyValue { addr: a, len: 0, reads });
         Ok(a)
     }
 
@@ -294,7 +307,7 @@ impl Unit {
     pub fn static_addr_shared(&self, d: DefId) -> u64 {
         if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
             if let Some(a) = self.front.consts.get(&(d, Vec::new())) {
-                LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((d, Vec::new(), a)));
+                LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((d, Vec::new(), a, true)));
                 return a;
             }
             // a background build's front: the owner's drain initializes and publishes it, and the
@@ -326,30 +339,30 @@ impl Unit {
         a
     }
 
+    /// The item whose initializer makes the value: for a trait's associated const, the impl's.
+    pub(super) fn const_item(&self, d: DefId, args: Vec<TyId>) -> (DefId, Vec<TyId>) {
+        if self.prog.def(d).kind != DefKind::AssocConst || self.prog.def(self.prog.def(d).parent).kind != DefKind::Trait { return (d, args); }
+        let instance = crate::instance::Instance::expect_resolve(&self.tcx, &self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), d, &args);
+        let InstanceKind::Item(def) = instance.def else { panic!("non-item associated const") };
+        (def, instance.compact_args(&self.tcx))
+    }
+
     pub(super) fn const_addr_inner(&mut self, d: DefId, mut args: Vec<TyId>) -> Option<u64> {
         args.iter_mut().for_each(|t| *t = self.tcx.tys.erase_regions(*t));
-        // (the innermost build is the reader when it is one of this unit's)
-        let unit = self as *const Unit as usize;
-        let reader = BUILD_STACK.try_with(|s| s.borrow().last().copied()).ok().flatten().filter(|b| b.0 == unit).map(|b| b.1);
+        // (the innermost build is the reader)
+        let reader = building_slot(self);
         if let Some(r) = reader {
             note_const_reader(self, d, r);
         }
         // a trait's associated const: the impl's (or the trait's default) for these args
-        let (d, mut args) = if self.prog.def(d).kind == DefKind::AssocConst && self.prog.def(self.prog.def(d).parent).kind == DefKind::Trait {
-            {
-                let instance = crate::instance::Instance::expect_resolve(&self.tcx, &self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), d, &args);
-                let InstanceKind::Item(def) = instance.def else { panic!("non-item associated const") };
-                (def, instance.compact_args(&self.tcx))
-            }
-        } else {
-            (d, args)
-        };
+        let (d, mut args) = self.const_item(d, args);
         if let Some(r) = reader {
             note_const_reader(self, d, r);
         }
         args.iter_mut().for_each(|t| *t = self.tcx.tys.erase_regions(*t));
         if let Some(&a) = self.consts.get(&(d, args.clone())) {
             cert_note_value(self, d, &args);
+            if let Some(r) = reader { note_const_value(self, d, &args, r); }
             return Some(a);
         }
         if refuses_tainted(self, d) { return None; }
@@ -363,6 +376,8 @@ impl Unit {
         if let Some(a) = unsafe { crate::cache::const_value(self.self_ptr.0, d, &args) } {
             // the cached image is the shared read-only one: per domain where it reaches a static
             let a = crate::domain::rehome_const(self, a);
+            warm_inputs(self, d, &args);
+            if let Some(r) = reader { note_const_value(self, d, &args, r); }
             self.put_const(d, args, a);
             return Some(a);
         }
@@ -421,6 +436,8 @@ impl Unit {
                 }
                 INIT_NS[4].fetch_add(cpu_ns() - t_rec, Ordering::Relaxed);
                 crate::zone_alloc::kept_with(|| self.const_certs.insert((d, args.clone()), cert));
+                note_const_inputs(self, d, &args);
+                if let Some(r) = reader { note_const_value(self, d, &args, r); }
                 // the cache keeps the shared read-only image; the unit uses the per-domain one
                 // where the value reaches a static (domain.rs rehome_const)
                 let a = crate::domain::rehome_const(self, a);
@@ -460,6 +477,7 @@ impl Unit {
     pub fn static_addr(&mut self, d: DefId) -> u64 {
         let a = self.static_addr_inner(d);
         self.publish_ready_static(d, a);
+        if let Some(r) = building_slot(self) { note_static_value(self, d, r); }
         a
     }
 
@@ -489,15 +507,13 @@ impl Unit {
             // its initializer needed a module the post-boot loader has loaded since: run it
             // again into the same storage (its symbol already names that address)
             if DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.self_ptr.0 as usize, d.0)) {
-                let pending = PendingInit::arm(self, d);
-                cert_note_code();
-                let r = self.run_init(d, Vec::new(), a);
-                pending.disarm();
+                let (r, cert) = self.run_static(d, a);
                 if r.is_none() {
                     if self.cache_target_only { return self.reject_static(d, a); }
                     if DEFERRED_ABORT.with(|f| f.get()) { crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert((self.self_ptr.0 as usize, d.0))); }
                     return a;
                 }
+                self.note_static_cert(d, cert);
                 let sym = self.syms.intern(crate::syms::SymKind::Static(d), a);
                 crate::domain::capture_static(self, sym);
                 crate::domain::materialize(self, sym);
@@ -637,13 +653,7 @@ impl Unit {
         }
         let cached = unsafe { crate::cache::const_value(self.self_ptr.0, d, &[]) };
         let ctfe_code = self.stats.ctfe_code;
-        let ran = cached.is_none().then(|| {
-            let pending = PendingInit::arm(self, d);
-            let cert = CertGuard::begin(FnKey::Inst(d, Vec::new()));
-            let r = self.run_init(d, Vec::new(), buf);
-            pending.disarm();
-            (r, cert.finish())
-        });
+        let ran = cached.is_none().then(|| self.run_static(d, buf));
         if let Some(t0) = t_trace {
             let how = if cached.is_some() { "cached" } else if self.stats.ctfe_code != ctfe_code { "code" } else { "ctfe" };
             eprintln!("static-trace: {} {} {} {:.0} us", how, self.prog.syms.str(self.prog.crates[self.prog.def(d).krate as usize].name), self.prog.def_path(d), (cpu_ns() - t0) as f64 / 1e3);
@@ -662,7 +672,7 @@ impl Unit {
         } else {
             let cert = ran.map(|r| r.1).expect("ran");
             self.record_static(d, t, buf, &cert);
-            crate::zone_alloc::kept_with(|| self.const_certs.insert((d, Vec::new()), cert));
+            self.note_static_cert(d, cert);
             self.validate_final(d, t, buf);
         }
         let sym = self.syms.intern(crate::syms::SymKind::Static(d), buf);
@@ -670,6 +680,20 @@ impl Unit {
         // every other live domain gets its own copy of the new static (none: nothing to do)
         crate::domain::materialize(self, sym);
         buf
+    }
+
+    /// Runs static `d`'s initializer into its storage `buf`, with the certificate of its value.
+    fn run_static(&mut self, d: DefId, buf: u64) -> (Option<u64>, ConstCert) {
+        let pending = PendingInit::arm(self, d);
+        let cert = CertGuard::begin(FnKey::Inst(d, Vec::new()));
+        let r = self.run_init(d, Vec::new(), buf);
+        pending.disarm();
+        (r, cert.finish())
+    }
+
+    fn note_static_cert(&mut self, d: DefId, cert: ConstCert) {
+        crate::zone_alloc::kept_with(|| self.const_certs.insert((d, Vec::new()), cert));
+        note_const_inputs(self, d, &[]);
     }
 
     fn reject_static(&mut self, d: DefId, buf: u64) -> u64 {
@@ -711,24 +735,119 @@ impl Unit {
         r
     }
 
-    /// ctfe::eval_into. A constant it reads that waits for the post-boot loader (NeedsLoad,
-    /// const_eval_to_valtree) means no CTFE value: the initializer's code is built instead,
+    /// ctfe::eval_into, then interpret_into for what it declines.
+    /// A constant it reads that waits for the post-boot loader (NeedsLoad, const_eval_to_valtree) means no CTFE value: the initializer's code is built instead,
     /// and that build defers (DEFERRED_RETRY) with the caller's storage kept (static_addr).
-    pub(super) fn ctfe_eval_into(&mut self, d: DefId, args: &[TyId], buf: u64) -> bool {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::ctfe::eval_into(self, d, args, buf))) {
-            Ok(false) if self.cache_target_only && args.is_empty() && self.prog.session.options.ctfe != crate::options::Ctfe::Off => {
-                let Some(bytes) = relax_types::const_eval::interp::integer_bytes(&self.prog, &self.tcx, d) else { return false };
-                let Some(ty) = self.tcx.const_ty(&self.prog, d) else { return false };
-                if self.layout_of(ty).size as usize != bytes.len() { return false; }
-                // SAFETY: the initializer's caller allocated buf for this exact
-                // layout. The interpreter returned owned, fully defined bytes.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()); }
-                true
-            }
+    pub(crate) fn ctfe_eval_into(&mut self, d: DefId, args: &[TyId], buf: u64) -> bool {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::ctfe::eval_into(self, d, args, buf) || self.interpret_into(d, args, buf))) {
             Ok(ok) => ok,
             Err(p) if p.is::<crate::preempt::NeedsLoad>() => false,
             Err(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    /// Evaluates the initializer with rustc's memory model (relax_types::const_eval::interp): `&mut`
+    /// and raw pointers to locals, partly initialized values. Its memory becomes data objects whose
+    /// relocations are the pointers the evaluation made, never words that look like addresses.
+    /// Only where an initializer's code cannot run: elsewhere that code has the value.
+    fn interpret_into(&mut self, d: DefId, args: &[TyId], buf: u64) -> bool {
+        if !self.interpreted_initializers_only() || self.prog.session.options.ctfe == crate::options::Ctfe::Off || self.ptr_bytes() != 8 { return false; }
+        let placed = relax_types::const_eval::interp::export_item(&self.prog, &self.tcx, &self.lay, d, args)
+            .and_then(|value| self.place_exported(d, args, value, buf));
+        if let Err(why) = &placed {
+            crate::ctfe::add_failure(why);
+            if crate::ctfe::trace_on() { eprintln!("ctfe: {}: {why}", self.prog.def_path(d)); }
+        }
+        placed.is_ok()
+    }
+
+    /// Stores the exported `value` of const/static `d` in `buf`, the memory it reaches in data objects.
+    fn place_exported(&mut self, d: DefId, args: &[TyId], value: relax_types::const_eval::interp::ExportedValue, buf: u64) -> Result<(), String> {
+        use crate::syms::DataKind;
+        use relax_types::const_eval::interp::ExportTarget;
+        let t = self.tcx.const_ty(&self.prog, d).map(|t| self.tcx.tys.subst_erasing_regions(t, args)).ok_or("no type")?;
+        if self.layout_of(t).size as usize != value.allocs[0].bytes.len() { return Err("the value's size is not its type's".into()); }
+        // a data image finds what a word points to by its address (aot_kernel::materialize_data): outside
+        // its target it would name another object
+        for r in value.allocs.iter().flat_map(|a| &a.relocs) {
+            let inside = match r.target {
+                ExportTarget::Function(_) => r.addend == 0,
+                // (an object keeps the address one past its end, Unit::data)
+                ExportTarget::Alloc(n) => r.addend <= value.allocs[n as usize].bytes.len() as u64,
+                // (a static does not: Syms::static_span_containing)
+                ExportTarget::Static(s) => {
+                    let size = self.layout_of(self.tcx.const_ty(&self.prog, s).ok_or("no type of a static")?).size as u64;
+                    r.addend == 0 || r.addend < size
+                }
+            };
+            if !inside {
+                return Err(match r.target {
+                    ExportTarget::Function(_) => "a pointer with an offset into a function".into(),
+                    ExportTarget::Alloc(_) => "a pointer outside the memory it was made from".into(),
+                    ExportTarget::Static(s) => format!("a pointer outside static {}", self.prog.def_path(s)),
+                });
+            }
+        }
+        // statics and functions first: one without an address leaves nothing half made
+        let mut items = HashMap::new();
+        for r in value.allocs.iter().flat_map(|a| &a.relocs) {
+            let at = match r.target {
+                ExportTarget::Alloc(0) => return Err("a pointer to the value itself".into()),
+                ExportTarget::Alloc(_) => continue,
+                _ if items.contains_key(&r.target) => continue,
+                ExportTarget::Static(s) => {
+                    let addr = self.ctfe_static_addr(s).ok_or_else(|| format!("static {} has no address", self.prog.def_path(s)))?;
+                    (addr, self.static_sym(s))
+                }
+                ExportTarget::Function(f) => {
+                    let Some(at) = crate::ctfe::fn_address(self, f) else {
+                        return Err(format!("function {} has no address", crate::typeck::ty_to_string(false, &self.prog, &self.tcx, f)));
+                    };
+                    at
+                }
+            };
+            items.insert(r.target, at);
+        }
+        // every object has its address before any is written: they may point at each other
+        let placed: Vec<Option<(u64, relax_backend::rir::Sym)>> = value.allocs.iter().enumerate().map(|(i, a)| {
+            if i == 0 || a.bytes.is_empty() { return None; }
+            let at = if a.mutable { self.rw_data_obj(a.bytes.len() as u64, a.align, DataKind::Relocs(Vec::new())) }
+                else if a.relocs.is_empty() { self.data_dedup(&a.bytes, a.align) }
+                else { self.data(&a.bytes, a.align, DataKind::Relocs(Vec::new())) };
+            Some((at, self.data_sym(at)))
+        }).collect();
+        for (i, a) in value.allocs.iter().enumerate() {
+            let mut bytes = a.bytes.clone();
+            let mut relocs = Vec::with_capacity(a.relocs.len());
+            for r in &a.relocs {
+                let target = match r.target {
+                    ExportTarget::Alloc(n) => placed[n as usize],
+                    item => items.get(&item).copied(),
+                };
+                let addr = match (target, r.target) {
+                    (Some((addr, sym)), _) => { relocs.push((r.offset as u32, sym.plus(r.addend as i64))); addr }
+                    // zero-sized memory has no storage: its address is its alignment
+                    (None, ExportTarget::Alloc(n)) => value.allocs[n as usize].align,
+                    (None, _) => unreachable!("placed above"),
+                };
+                bytes[r.offset as usize..r.offset as usize + 8].copy_from_slice(&addr.wrapping_add(r.addend).to_le_bytes());
+            }
+            if i == 0 {
+                // the item's own storage is read by its type: a pointer its type does not show
+                // would stay an address of this process
+                let words = crate::syms::value_pointer_offsets(self, t, &bytes).map(|mut w| { w.sort_unstable(); w });
+                if !words.is_some_and(|w| relocs.iter().all(|(o, _)| w.binary_search(o).is_ok())) { return Err("a pointer its type does not show".into()); }
+                // SAFETY: the initializer's caller allocated buf for this type's layout, whose
+                // size the value has.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
+            } else if let (Some((at, _)), false) = (placed[i], a.relocs.is_empty() && !a.mutable) {
+                // SAFETY: the object was allocated above with this many bytes.
+                unsafe { write_bytes(at, &bytes) };
+                self.syms.set_data_kind(at, DataKind::Relocs(relocs));
+            }
+        }
+        for (def, args) in value.bodies { cert_note_body(|| FnKey::Inst(def, args)); }
+        Ok(())
     }
 
     /// relax_types::const_eval::interp for a non-generic constant, static or anonymous constant of a
@@ -1012,7 +1131,7 @@ impl Unit {
     /// source position of the instruction containing it)
     pub fn pc_to_src(&self, pc: u64) -> Option<(u32, String)> {
         let id = self.find_fn(pc)?;
-        Some(self.src_at(id, pc))
+        Some(self.src_at(id, pc, true))
     }
 }
 
@@ -1041,7 +1160,7 @@ mod linked_linux {
     unsafe impl Sync for Symbol {}
 
     #[used]
-    #[link_section = ".data.rel.ro.relax.HOST_SYMBOLS"]
+    #[link_section = "mkp_jit_symbols"]
     static HOST_SYMBOLS: [Symbol; 9] = [
         Symbol { name: "freeifaddrs", address: freeifaddrs as *const () },
         Symbol { name: "getgid", address: getgid as *const () },
@@ -1078,11 +1197,21 @@ pub(super) fn loader_static(name: &[u8]) -> Option<usize> {
     }
 }
 
+/// The program's `std::process::abort()`: an app beside its host ends alone (domain.rs), any other
+/// program's process gets its SIGABRT.
+#[cfg(unix)]
+extern "C" fn recorded_abort() -> ! {
+    crate::domain::abort_current("aborted");
+    std::process::abort()
+}
+
 /// Symbols the loader provides to the programs it runs (found through dlsym).
 pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
     match name {
         #[cfg(unix)]
         b"exit" => Some(recorded_exit as *const () as usize),
+        #[cfg(unix)]
+        b"abort" => Some(recorded_abort as *const () as usize),
         #[cfg(unix)]
         b"fork" => Some(relax_fork as *const () as usize),
         // the loader keeps these itself (rand 0.8's ReseedingRng registers its fork handler at its
@@ -1290,11 +1419,14 @@ pub(crate) struct CertGuard(pub(super) bool);
 
 impl CertGuard {
     pub(crate) fn begin(key: FnKey) -> CertGuard {
-        crate::zone_alloc::kept_with(|| CONST_CERTS.with(|c| {
-            let mut keys = crate::fxhash::HashSet::default();
-            keys.insert(key);
-            c.borrow_mut().push(ConstCert { keys, items: Default::default(), idents: Default::default(), complete: true });
-        }));
+        let mut keys = crate::fxhash::HashSet::default();
+        keys.insert(key);
+        CertGuard::with(keys)
+    }
+    /// The evaluation of a value with no identity of its own (BodyConst): what it reads.
+    pub(super) fn reads() -> CertGuard { CertGuard::with(Default::default()) }
+    fn with(keys: crate::fxhash::HashSet<FnKey>) -> CertGuard {
+        crate::zone_alloc::kept_with(|| CONST_CERTS.with(|c| c.borrow_mut().push(ConstCert { keys, items: Default::default(), idents: Default::default(), complete: true })));
         CertGuard(true)
     }
     /// this evaluation's certificate; the evaluation around it (if any) read the value: it takes it in
@@ -1325,6 +1457,20 @@ impl Drop for CertGuard {
     }
 }
 
+/// The certificates this thread records, set aside while it evaluates for another reader (a type's
+/// constant, another request): none of them reads what is evaluated meanwhile.
+pub(super) struct CertsAside(Vec<ConstCert>);
+
+impl CertsAside {
+    pub(super) fn enter() -> CertsAside { CertsAside(CONST_CERTS.with(|c| std::mem::take(&mut *c.borrow_mut()))) }
+}
+
+impl Drop for CertsAside {
+    fn drop(&mut self) {
+        let _ = CONST_CERTS.try_with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
 /// CTFE interpreted body `key` (a `const fn` instance) for the evaluations recording
 pub(crate) fn cert_note_body(key: impl FnOnce() -> FnKey) {
     let _ = CONST_CERTS.try_with(|c| {
@@ -1344,7 +1490,7 @@ pub(crate) fn cert_recording() -> bool {
 }
 
 /// The evaluations recording read constant/static `d`'s value (`args`): its certificate, if this
-/// run has one, else they are incomplete.
+/// run has one, else they are incomplete (a static named before it has its value: by its name).
 pub(crate) fn cert_note_value(u: &Unit, d: DefId, args: &[TyId]) {
     let _ = CONST_CERTS.try_with(|c| {
         let mut c = c.borrow_mut();
@@ -1352,12 +1498,13 @@ pub(crate) fn cert_note_value(u: &Unit, d: DefId, args: &[TyId]) {
         let key = (d, args.to_vec());
         if let Some(cert) = u.const_certs.get(&key) {
             crate::zone_alloc::kept_with(|| top.take_in(cert));
-        } else if let Some(cert) = u.const_cert_keys.get(&key).copied().and_then(|ck| crate::cache::decode_const_cert(u, ck)) {
+        } else if let Some(cert) = u.const_cert_keys.get(&key).copied().and_then(|ck| crate::cache::decode_const_cert(u, d, args, ck)) {
             crate::zone_alloc::kept_with(|| top.take_in(&cert));
         } else {
             top.complete = false;
             top.items = Default::default();
             top.idents = Default::default();
+            if u.prog.def(d).kind == DefKind::Static { crate::zone_alloc::kept_with(|| { top.keys.insert(FnKey::Inst(d, Vec::new())); }); }
         }
     });
 }
@@ -1626,6 +1773,16 @@ pub(crate) enum BodyConst {
     Block(crate::ast::BlockId, TyId),
 }
 
+/// A BodyConst's evaluated value: the address of a promoted constant's data; an inline const
+/// block's bytes (0: it is lowered as code).
+#[derive(Clone)]
+pub(super) struct BodyValue {
+    pub(super) addr: u64,
+    len: u32,
+    /// the consts it was computed from: each slot that uses the value reads them (note_body_value)
+    reads: Option<std::sync::Arc<[DefId]>>,
+}
+
 impl BodyConst {
     /// FrontShared::body_consts's key for slot `slot`'s body: a slot is one instance, and its
     /// expressions keep their meaning until a source change, which bumps the epoch
@@ -1717,6 +1874,8 @@ pub(crate) fn const_drain_front(front: &FrontShared) {
     let aux = u.aux;
     let drained = |item: u64, ok: bool| if !aux { left_out_drained(item, ok) };
     let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
+    // (asked for ahead of a lowering that may never use it: the one that does reads it)
+    let _unread = Unread::enter();
     let mut seen: crate::fxhash::HashSet<Wanted> = Default::default();
     for (w, e) in want {
         // (what it makes, or finds made, ends the waits of the left-out builds that asked for it;
@@ -1755,9 +1914,10 @@ pub(crate) fn const_drain_front(front: &FrontShared) {
                     drained(item, true);
                     continue;
                 }
-                // as the slot's own lowering: its reader of the constants this evaluation reads
-                // (a patch of one rebuilds the slot), a deferred retry of this evaluation only
+                // in the slot's build, a deferred retry of this evaluation only. The slot reads the
+                // value's constants where its lowering uses the value
                 let depth = BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); s.push((up as usize, slot)); s.len() - 1 });
+                let _unread = Unread::enter();
                 let deferred = DEFERRED_ABORT.with(|a| a.replace(false));
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match what {
                     BodyConst::Promoted(e, t) => u.promoted_addr(&body.0, e, t, slot).is_ok(),
@@ -1938,6 +2098,7 @@ mod target_cache_tests {
         for target in [MakepadOsTarget::X86_64, MakepadOsTarget::Arm64Llsc] {
             let mut session = crate::Session::default();
             target.configure(&mut session.options);
+            session.options.opt.retain(|o| o != "-statictls");
             let (mut u, _) = unit_of_session("target_reserve", source, &[], session);
             u.cache_target_only = true;
             let cache = Cache::open_in(&u, Mode::ReadOnly, root.join(target.tag())).unwrap();
@@ -1981,8 +2142,8 @@ mod target_cache_tests {
     }
 
     #[test]
-    fn target_cache_interpreter_only_transfers_defined_integer_values() {
-        isolated_test!(target_cache_interpreter_only_transfers_defined_integer_values);
+    fn target_cache_interpreter_only_transfers_defined_values() {
+        isolated_test!(target_cache_interpreter_only_transfers_defined_values);
         let source = r#"#![no_std]
             pub const COUNT: usize = match () { _ if cfg!(target_os = "linux") => 3, _ => 1 };
             pub const NOT_INT: &u64 = &17;
@@ -1994,16 +2155,230 @@ mod target_cache_tests {
         u.cache_target_only = true;
         owner::call(owner::Class::Program, || {
             let [count, ptr, failed] = ["COUNT", "NOT_INT", "FAILED"].map(|s| snapshot_def(&u, 0, s));
-            let bytes = |d| relax_types::const_eval::interp::integer_bytes(&u.prog, &u.tcx, d);
-            assert_eq!(bytes(count).unwrap(), 3u64.to_le_bytes());
-            assert!(bytes(ptr).is_none());
-            assert!(bytes(failed).is_none());
+            let at = u.const_addr(ptr, Vec::new()).unwrap();
+            // SAFETY: a `&'static u64` whose initializer succeeded.
+            assert_eq!(unsafe { **(at as *const *const u64) }, 17);
+            assert_eq!(u.const_addr(failed, Vec::new()), None);
             let addr = u.const_addr(count, Vec::new()).unwrap();
             // SAFETY: count is a successfully evaluated, target-width usize.
             assert_eq!(unsafe { *(addr as *const u64) }, 3);
             assert_eq!(u.stats.ctfe_code, 0);
             assert!(!u.fns.iter().any(|f| f.is_compiled()));
         });
+    }
+
+    /// A data image finds a pointer's target by its address: a pointer that leaves its object, or that its
+    /// type hides, has no value. One past the end of the value's own memory stays that object's.
+    #[test]
+    fn exported_pointers_outside_their_objects_are_refused() {
+        isolated_test!(exported_pointers_outside_their_objects_are_refused);
+        let source = r#"
+            pub static S: [u64; 2] = [1, 2];
+            pub fn id(x: u8) -> u8 { x }
+            unsafe extern "C" { fn outside(x: u8) -> u8; }
+            #[repr(transparent)] pub struct P(*const u8);
+            unsafe impl Sync for P {}
+            pub union Hidden { to: &'static u64, bits: u64 }
+            const fn moved(p: *const u8, by: isize) -> P { let mut p = p; let at = &mut p; *at = (*at).wrapping_offset(by); P(p) }
+
+            pub static LAST: P = moved((&raw const S).cast(), 15);
+            pub static END: P = moved((&raw const *&[3u64, 4]).cast(), 16);
+            pub static ENTRY: P = moved(id as fn(u8) -> u8 as *const u8, 0);
+            pub static FOREIGN: P = moved(outside as unsafe extern "C" fn(u8) -> u8 as *const u8, 0);
+
+            pub static STATIC_END: P = moved((&raw const S).cast(), 16);
+            pub static STATIC_TAIL: &[u64] = { let mut n = 0; { let m = &mut n; *m = S.len(); } S.split_at(n).1 };
+            pub static WRAPPED: P = moved((&raw const *&[3u64, 4]).cast(), -8);
+            pub static PAST: P = moved((&raw const *&[3u64, 4]).cast(), 17);
+            pub static IN_FN: P = moved(id as fn(u8) -> u8 as *const u8, 1);
+            pub static IN_FOREIGN: P = moved(outside as unsafe extern "C" fn(u8) -> u8 as *const u8, 1);
+            pub static ZST: P = moved((&raw const *&()).cast(), 8);
+            pub static HIDDEN: Hidden = { let mut h = Hidden { bits: 0 }; let at = &mut h; at.to = &17; h };
+            pub static DEAD: P = { let p; { let x = 3u8; p = moved(&raw const x, 0); } p };
+        "#;
+        let dir = crate::cache::tests::snapshot_dir("exported_pointers", source);
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::On;
+        session.options.tyck_ahead = false;
+        session.options.tier1 = false;
+        let session = std::sync::Arc::new(session);
+        let (prog, core, app) = crate::load_with_std(&session, dir.join("app.rs").to_str().unwrap(), "app", false).unwrap();
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        u.aot_target = true;
+        // SAFETY: the unit outlives its use below; this isolated process has no other.
+        unsafe { crate::jit::UNIT = &mut *u; }
+        owner::call(owner::Class::Program, || {
+            for (name, _addend) in [("LAST", 15), ("END", 16), ("ENTRY", 0), ("FOREIGN", 0)] {
+                let d = snapshot_def(&u, app, name);
+                assert_ne!(u.static_addr(d), 0, "{name}: {:?} {:?}", u.errors, crate::ctfe::last_failure());
+                #[cfg(feature = "cross-backends")]
+                {
+                    use crate::aot_kernel::{materialize_data, DataRelocTarget};
+                    let id = u.static_sym(d).id;
+                    let (image, _, _) = materialize_data(&u, id, &u.syms.kind(id).unwrap()).unwrap();
+                    let [r] = &image.relocs[..] else { panic!("{name}") };
+                    assert_eq!((r.offset, r.addend), (0, _addend), "{name}");
+                    assert!(match (name, &r.target) {
+                        ("LAST", DataRelocTarget::Static(d)) => u.prog.name(*d) == "S",
+                        ("END", DataRelocTarget::AnonRodata(_)) | ("ENTRY", DataRelocTarget::Fn(_)) => true,
+                        ("FOREIGN", DataRelocTarget::Foreign(n)) => n == "outside",
+                        _ => false,
+                    }, "{name}");
+                }
+            }
+            for (name, why) in [
+                ("STATIC_END", "a pointer outside static"), ("STATIC_TAIL", "a pointer outside static"),
+                ("WRAPPED", "outside the memory it was made from"), ("PAST", "outside the memory it was made from"), ("ZST", "outside the memory it was made from"),
+                ("IN_FN", "an offset into a function"), ("IN_FOREIGN", "an offset into a function"),
+                ("HIDDEN", "a pointer its type does not show"), ("DEAD", "dangling pointer"),
+            ] {
+                let d = snapshot_def(&u, app, name);
+                assert_eq!(u.static_addr(d), 0, "{name}");
+                let failure = crate::ctfe::last_failure().unwrap_or_default();
+                assert!(failure.contains(why), "{name}: {failure}");
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Initializers that borrow a local mutably or by raw pointer have the same values, and the same
+    /// pointers, interpreted for a target, interpreted for this process, and run as code.
+    #[test]
+    fn initializers_that_need_memory_have_one_value_interpreted_or_run() {
+        isolated_test!(initializers_that_need_memory_have_one_value_interpreted_or_run);
+        let source = concat!("mod sip {", include_str!("../../../base/src/sip.rs"), "}", r#"
+            use std::mem::{ManuallyDrop, MaybeUninit, transmute};
+            pub struct Sum { total: u64, n: u32 }
+            impl Sum { const fn add(&mut self, x: u64) { self.total += x; self.n += 1; } }
+            pub static METHOD: u64 = { let mut s = Sum { total: 0, n: 0 }; s.add(40); s.add(2); s.total * 100 + s.n as u64 };
+            pub static ZEROED: u64 = 5 + unsafe { MaybeUninit::<[u64; 2]>::zeroed().assume_init() }[1];
+            pub static INNER: u64 = ManuallyDrop::into_inner(ManuallyDrop::new(0x1234));
+            pub static RADIX: u64 = match u64::from_str_radix("fedcba9876543210", 16) { Ok(n) => n, Err(_) => panic!("not a number") };
+            pub static HASH: u64 = { let mut h = sip::Sip128::new(); h.str("relax"); h.finish128() as u64 };
+            // the identity of os/relax_host, which any std compiles
+            const fn vec_layout() -> [u64; 4] {
+                let (s, v, ns, nv) = unsafe {
+                    (transmute::<String, [usize; 3]>(String::new()),
+                     transmute::<Vec<u64>, [usize; 3]>(Vec::new()),
+                     transmute::<ManuallyDrop<Option<String>>, [MaybeUninit<usize>; 3]>(ManuallyDrop::new(None)),
+                     transmute::<ManuallyDrop<Option<Vec<u64>>>, [MaybeUninit<usize>; 3]>(ManuallyDrop::new(None)))
+                };
+                let ptr = if s[1] == 1 { 1 } else { 2 };
+                assert!(v[ptr] == 8 && s[ptr] == 1 && s[0] == 0 && v[0] == 0);
+                let none = unsafe { ns[0].assume_init() };
+                assert!(none == unsafe { nv[0].assume_init() } && none > isize::MAX as usize);
+                [ptr as u64, 0, 3 - ptr as u64, none as u64]
+            }
+            const fn none_word() -> u64 { vec_layout()[3] }
+            pub static VEC: [u64; 4] = vec_layout();
+            pub static NONE_WORD: u64 = none_word();
+            const fn tag<X>() -> [u64; 2] {
+                const {
+                    let some = ManuallyDrop::new(Some(unsafe { MaybeUninit::<X>::zeroed().assume_init() }));
+                    let at = (&some as *const ManuallyDrop<Option<X>>).cast::<u8>();
+                    let off = match unsafe { &*at.cast::<Option<X>>() } {
+                        Some(x) => unsafe { (x as *const X).cast::<u8>().offset_from(at) as u64 },
+                        None => panic!(),
+                    };
+                    let mut image = MaybeUninit::<Option<X>>::uninit();
+                    unsafe { image.as_mut_ptr().cast::<u8>().write_bytes(0xff, size_of::<Option<X>>()) };
+                    [off, unsafe { *image.as_ptr().cast::<u8>() } as u64]
+                }
+            }
+
+            #[repr(C)] pub struct Row { pub words: &'static [u64], pub name: &'static str, pub run: fn(u64) -> u64, pub to: &'static u64, pub next: Option<&'static Row> }
+            pub fn id<T>(t: T) -> T { t }
+            const fn row(next: Option<&'static Row>) -> Row {
+                let mut row = Row { words: { const TAG: [u64; 2] = tag::<u32>(); &TAG }, name: "", run: id::<u64>, to: &METHOD, next: None };
+                let at = &mut row;
+                at.name = "row";
+                at.next = next;
+                row
+            }
+            pub static ROW: Row = row(Some({ const LAST: Row = row(None); &LAST }));
+            pub struct Link(pub &'static Link, pub u64);
+            const fn link(to: &'static Link) -> Link { let mut l = Link(to, 0); { let n = &mut l.1; *n = 9; } l }
+            pub static A: Link = link(&B);
+            pub static B: Link = link(&A);
+
+            const NAMES: [&str; 2] = ["one", "two"];
+            pub static PROVIDED: [Meta; NAMES.len()] = [Meta { name: NAMES[0], hash: METHOD_HASH }, Meta { name: NAMES[1], hash: 2 }];
+            const METHOD_HASH: u64 = match u64::from_str_radix("ff", 16) { Ok(n) => n, Err(_) => panic!() };
+            #[repr(C)] pub struct Meta { name: &'static str, hash: u64 }
+            #[repr(C)] pub struct Identity { crates: &'static [Meta], sets: &'static [Meta] }
+            pub static IDENTITY: Identity = { const SETS: u64 = none_word(); Identity { crates: &PROVIDED, sets: &[Meta { name: "set", hash: SETS }] } };
+        "#);
+        let dir = crate::cache::tests::snapshot_dir("memory_initializers", source);
+        for (mode, target) in [("target", true), ("process", false)] {
+            let mut session = crate::Session::default();
+            session.options.ctfe = crate::options::Ctfe::On;
+            session.options.tyck_ahead = false;
+            session.options.tier1 = false;
+            let session = std::sync::Arc::new(session);
+            let (prog, core, app) = crate::load_with_std(&session, dir.join("app.rs").to_str().unwrap(), "app", false).unwrap();
+            let mut tcx = Tcx::new();
+            tcx.collect(&prog);
+            assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+            let mut u = Unit::new(prog, tcx, core);
+            u.cache_target_only = target;
+            // SAFETY: the unit outlives its use below; this isolated process has no other.
+            unsafe { crate::jit::UNIT = &mut *u; }
+            owner::call(owner::Class::Program, || {
+                let mut at = |name: &str| {
+                    let d = snapshot_def(&u, app, name);
+                    let a = u.static_addr(d);
+                    assert_ne!(a, 0, "{mode} {name}: {:?} {:?}", u.errors, crate::ctfe::last_failure());
+                    a
+                };
+                // SAFETY: every address read is a static's or one stored by its initializer, of the
+                // repr(C) types and word pairs above.
+                let words = |a: u64, n: usize| unsafe { std::slice::from_raw_parts(a as *const u64, n) }.to_vec();
+                let text = |p: u64, n: u64| String::from_utf8(unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) }.to_vec()).unwrap();
+                let hash = { let mut h = relax_base::sip::Sip128::new(); h.str("relax"); h.finish128() as u64 };
+                for (name, value) in [("METHOD", 4202), ("ZEROED", 5), ("INNER", 0x1234), ("RADIX", 0xfedc_ba98_7654_3210), ("HASH", hash), ("NONE_WORD", u64::MAX)] {
+                    assert_eq!(words(at(name), 1), [value], "{mode} {name}");
+                }
+                assert_eq!(words(at("VEC"), 4), [1, 0, 2, u64::MAX], "{mode}");
+                let method = at("METHOD");
+                let row = words(at("ROW"), 7);
+                let last = words(row[6], 7);
+                for r in [&row, &last] {
+                    assert_eq!((words(r[0], 2), r[1]), (vec![4, 255], 2), "{mode}");
+                    assert_eq!((text(r[2], r[3]).as_str(), r[5]), ("row", method), "{mode}");
+                }
+                assert_eq!((row[4], last[6]), (last[4], 0), "{mode}");
+                let (a, b) = (at("A"), at("B"));
+                assert_eq!((words(a, 2), words(b, 2)), (vec![b, 9], vec![a, 9]), "{mode}");
+                let (provided, identity) = (at("PROVIDED"), words(at("IDENTITY"), 4));
+                assert_eq!((identity[0], identity[1], identity[3]), (provided, 2, 1), "{mode}");
+                let (first, set) = (words(provided, 6), words(identity[2], 3));
+                assert_eq!((text(first[3], first[4]).as_str(), first[2], first[5]), ("two", 255, 2), "{mode}");
+                assert_eq!((text(set[0], set[1]).as_str(), set[2]), ("set", u64::MAX), "{mode}");
+                assert_eq!(u.thunk_slot(row[4]).map(|s| u.prog.name(match *u.fns[s as usize].key() { FnKey::Inst(d, _) => d, ref k => panic!("{k:?}") })), Some("id"), "{mode}");
+                assert_eq!(u.stats.ctfe_code > 0, !target, "{mode}");
+                assert!(u.errors.is_empty(), "{mode}: {:?}", u.errors);
+                // The image of an ahead-of-time build names what each word points to.
+                #[cfg(feature = "cross-backends")]
+                if target {
+                    use crate::aot_kernel::{materialize_data, DataRelocTarget};
+                    let id = u.static_sym(snapshot_def(&u, app, "ROW")).id;
+                    let (image, _, _) = materialize_data(&u, id, &u.syms.kind(id).unwrap()).unwrap();
+                    let mut relocs = image.relocs;
+                    relocs.sort_by_key(|r| r.offset);
+                    assert_eq!(relocs.iter().map(|r| (r.offset, r.addend)).collect::<Vec<_>>(), [(0, 0), (16, 0), (32, 0), (40, 0), (48, 0)]);
+                    assert!(matches!(relocs[2].target, DataRelocTarget::Fn(s) if u.thunk_slot(row[4]) == Some(s)));
+                    assert!(matches!(relocs[3].target, DataRelocTarget::Static(d) if u.prog.name(d) == "METHOD"));
+                    let DataRelocTarget::AnonRodata(next) = relocs[4].target else { panic!("the promoted row") };
+                    let (next, _, _) = materialize_data(&u, next, &u.syms.kind(next).unwrap()).unwrap();
+                    assert_eq!(next.relocs.len(), 4);
+                    assert!(!next.writable);
+                }
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

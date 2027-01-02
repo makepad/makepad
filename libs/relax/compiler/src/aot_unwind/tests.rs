@@ -238,26 +238,30 @@ fn staged_arguments_are_removed_before_landing() {
 fn emit(arch: Arch, invoke: bool, force_frame: bool) -> rir::Compiled {
     let mut f = rir::Func::new("unwind".into(), 0);
     let arg = f.vreg(rir::Cls::I);
-    f.params.push(arg);
-    f.rets.push(rir::Cls::I);
+    f.params.push(arg.into());
+    f.push_ret(rir::Cls::I);
     f.block();
     if invoke {
         let out = f.vreg(rir::Cls::I);
         let (normal, pad) = (f.block(), f.block());
-        f.blocks[0].insts.push(rir::Inst::Call(rir::Callee::Part(None), vec![arg], vec![out]));
-        f.blocks[0].pos.push(1);
+        let call = f.ops.call(rir::Callee::Part(None), [arg], [out]);
+        f.blocks.at_mut(0).push(call, 1);
         f.blocks[0].term = rir::Term::Invoke(normal, pad);
-        f.blocks[normal as usize].term = rir::Term::Ret(vec![out]);
-        f.blocks[pad as usize].term = rir::Term::Ret(vec![arg]);
+        f.blocks[normal as usize].term = rir::Term::Ret1(out);
+        f.blocks[pad as usize].term = rir::Term::Ret1(arg);
     } else {
-        f.blocks[0].term = rir::Term::Ret(vec![arg]);
+        f.blocks[0].term = rir::Term::Ret1(arg);
     }
+    emit_with(arch, &f, force_frame)
+}
+
+fn emit_with(arch: Arch, f: &rir::Func, force_frame: bool) -> rir::Compiled {
     let mut options = relax_session::Options::default();
     if force_frame { options.opt.push("-frameless".into()); }
     if arch == Arch::X64SysV {
-        x64::compile(&options, &f, &x64::Env::standalone(false)).unwrap()
+        x64::compile(&options, f, &x64::Env::standalone(false)).unwrap()
     } else {
-        arm64::compile(&options, &f, &arm64::Env::standalone(false)).unwrap()
+        arm64::compile(&options, f, &arm64::Env::standalone(false)).unwrap()
     }
 }
 
@@ -319,6 +323,58 @@ fn compiled_trailer_preserves_unsorted_saves_and_staging_without_a_pad() {
 }
 
 #[test]
+fn a_planned_frame_that_no_path_makes_is_no_frame() {
+    // a sibling call alone: its staging is laid out, and no path makes a frame for it
+    for arch in ARCHES {
+        let conv = if arch == Arch::X64SysV { rir::CConv::SysV64 } else { rir::CConv::Aapcs64 };
+        let mut f = rir::Func::new("sibling".into(), 0);
+        let arg = f.vreg(rir::Cls::I);
+        f.params.push(arg.into());
+        f.block();
+        let sig = f.ops.new_csig(rir::CSig { conv, args: vec![rir::CArg::Scalar(rir::Mem::Int(8, false))], ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: true, math: false });
+        let call = f.ops.call(rir::Callee::CFn(7, sig), [arg], []);
+        f.blocks.at_mut(0).push(call, 1);
+        f.blocks[0].term = rir::Term::Ret0;
+        let framed = emit_with(arch, &f, true);
+        assert_eq!(Function::from_compiled(arch, 128, &framed).unwrap()[0].kind, FrameKind::StandardFp);
+        assert!(framed.frame_size > 0, "the call's staging is planned");
+        let body = emit_with(arch, &f, false);
+        let info = rir::split_unwind_info(&body.code).host.unwrap();
+        assert_eq!((body.frame_size, info.sp_off, info.saved.len()), (0, 0, 0), "{arch:?}");
+        let functions = Function::from_compiled(arch, 128, &body).unwrap();
+        assert_eq!((functions[0].kind, functions[0].fp_offset, functions[0].saved.len()), (FrameKind::FramelessLeaf, 0, 0));
+        encode(arch, functions).unwrap();
+    }
+    // a trailer with a frame that the code never makes is malformed
+    for (arch, code, saved) in [(Arch::X64SysV, [0xe9, 0, 0, 0, 0, 0xcc, 0xcc, 0xcc], 3), (Arch::Arm64SysV, [0, 0, 0, 0x14, 0, 0, 0, 0x14], 19)] {
+        let body = |saved: &[u32], pads: &[(u32, u32)], sp_off: u32| {
+            let mut body = emit(arch, false, false);
+            body.code = code.to_vec();
+            body.text_len = 8;
+            body.frame_size = if arch == Arch::X64SysV { sp_off - 8 * saved.len() as u32 } else { sp_off };
+            for word in rir::unwind_info_words(saved, pads, &[], sp_off) { body.code.extend(word.to_le_bytes()); }
+            Function::from_compiled(arch, 128, &body).map(|f| f[0].kind)
+        };
+        assert_eq!(body(&[], &[], 0), Ok(FrameKind::FramelessLeaf));
+        assert_eq!(body(&[saved], &[], 16), Err(UnwindError::Trailer), "a saved register");
+        assert_eq!(body(&[], &[], 16), Err(UnwindError::Trailer), "a frame size");
+        assert_eq!(body(&[], &[(4, 4)], 0), Err(UnwindError::Trailer), "a call without a frame");
+    }
+    // `bl .+8`, `bl .-4`, `blr x0` and `blr x30`, first or last; not `br x16`, `ret` or `b`.
+    for (op, call) in [(0x9400_0002u32, true), (0x97ff_ffff, true), (0xd63f_0000, true), (0xd63f_03c0, true), (0xd61f_0200, false), (0xd65f_03c0, false), (0x17ff_ffff, false)] {
+        for code in [[op, 0xd503_201f], [0xd503_201f, op]] {
+            let mut body = emit(Arch::Arm64SysV, false, false);
+            body.code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            body.text_len = 8;
+            body.frame_size = 0;
+            for word in rir::unwind_info_words(&[], &[], &[], 0) { body.code.extend(word.to_le_bytes()); }
+            let functions = Function::from_compiled(Arch::Arm64SysV, 128, &body);
+            if call { assert_eq!(functions.unwrap_err(), UnwindError::Trailer, "{op:#x}"); } else { assert_eq!(functions.unwrap()[0].kind, FrameKind::FramelessLeaf, "{op:#x}"); }
+        }
+    }
+}
+
+#[test]
 fn deterministic_paged_indexes_and_wide_shape_ids() {
     let mut frames = Vec::new();
     for mask in 0..300u32 {
@@ -352,6 +408,39 @@ fn deterministic_paged_indexes_and_wide_shape_ids() {
     frames.reverse();
     for f in &mut frames { f.sites.reverse(); }
     assert_eq!(encode(arch, frames).unwrap(), bytes);
+}
+
+#[test]
+fn tables_do_not_depend_on_the_workers() {
+    for arch in ARCHES {
+        let x64 = arch == Arch::X64SysV;
+        for count in [0, 1, 15, 16, 17, 33, 257, 1000] {
+            let frames: Vec<_> = (0..count).map(|i| {
+                let mut f = function(i * 80 + i / 7 * 16);
+                let saved = i % if x64 { 6 } else { 11 };
+                f.saved = (0..saved).map(|k| if !x64 { 19 + k } else if k == 0 { 3 } else { 11 + k }).collect();
+                f.fp_offset = 96 + i % 5 * 16;
+                if i % 3 == 0 { f.sites = (0..i % 40).map(|k| CallSite { call_off: k, call_len: 1, action: Action::Cleanup(60 - k / 4 * 4) }).collect(); }
+                if x64 && i % 4 == 0 { f.staged = vec![(12, 16), (40, 32)]; }
+                f
+            }).collect();
+            let serial = encode(arch, frames.clone()).unwrap();
+            let placed: Vec<_> = frames.iter().map(|f| (f.fn_start_off, f)).collect();
+            for workers in [0, 1, 2, 3, 7, 16, 64] {
+                assert_eq!(encode_placed(arch, &placed, workers).unwrap(), serial, "{arch:?} {count} functions, {workers} workers");
+            }
+            // A split check refuses what the whole one does, whichever run meets it.
+            let table = UnwindTable::shaped(&serial).unwrap();
+            let blocks = frames.len().div_ceil(16);
+            for cut in 1..blocks { table.check(0..cut).unwrap(); table.check(cut..blocks).unwrap(); }
+        }
+        let mut frames: Vec<_> = (0..100).map(|i| function(i * 64)).collect();
+        let error = |frames: &[Function], workers| encode_placed(arch, &frames.iter().map(|f| (f.fn_start_off, f)).collect::<Vec<_>>(), workers).unwrap_err();
+        frames[70].fn_start_off -= 4;
+        assert_eq!(error(&frames, 1), UnwindError::Range);
+        frames[40].fp_offset = 8;
+        for workers in [1, 2, 7, 64] { assert_eq!(error(&frames, workers), UnwindError::Shape); }
+    }
 }
 
 #[test]
@@ -525,4 +614,39 @@ fn makepad_scale_ledger() {
             size as f64 * 100.0 / baseline as f64, baseline - size);
     }
     assert!(size < 4_357_248);
+}
+
+#[test]
+fn a_walk_searches_past_cleanups_and_stops_at_each_one_it_executes() {
+    for arch in ARCHES {
+        let (mut frames, stack) = chain(arch);
+        frames[2].sites = vec![site(Action::Catch(48))];
+        let bytes = encode(arch, frames).unwrap();
+        let table = UnwindTable::linked(&bytes).unwrap();
+        let go = |i, phase| walk(&table, BASE, &stack, registers(arch, i), PanicKind::Rust, phase);
+        let caught = Stop::Done(UnwindOutcome::Caught(landing(arch, 2)));
+        assert_eq!(go(4, Phase::Search { cleaning: None }), caught);
+        assert_eq!(go(4, Phase::Execute), Stop::Cleanup { landing: landing(arch, 3), caller: Some(registers(arch, 2)) });
+        assert_eq!(go(2, Phase::Execute), caught);
+        // a panic of a destructor may be caught before it reaches the frame being cleaned up
+        assert_eq!(go(4, Phase::Search { cleaning: Some(fp(1)) }), caught);
+        assert_eq!(go(4, Phase::Search { cleaning: Some(fp(3)) }), Stop::Done(UnwindOutcome::AbortDoublePanic));
+    }
+}
+
+#[test]
+fn the_trampolines_describe_their_catch_frame() {
+    for arch in [Arch::X64SysV, Arch::Arm64SysV] {
+        let (object, frames) = trampoline::object(arch).unwrap();
+        for name in ["__mkp_begin_unwind", trampoline::RESUME, "__mkp_land", "__mkp_try"] {
+            assert!(object.defs.iter().any(|d| d.global && d.name == name && object.sections[d.section as usize].exec), "{name}");
+        }
+        let [(name, frame)] = &frames[..] else { panic!("{frames:?}") };
+        assert_eq!(*name, "__mkp_try");
+        let bytes = encode(arch, vec![frame.clone()]).unwrap();
+        let call = frame.sites[0];
+        let found = UnwindTable::parse(&bytes).unwrap().lookup(call.call_off + call.call_len - 1).unwrap();
+        assert_eq!(found.site, Some(call));
+    }
+    assert!(trampoline::object(Arch::Arm64Darwin).is_err());
 }

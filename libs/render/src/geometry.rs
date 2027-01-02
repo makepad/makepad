@@ -267,7 +267,7 @@ mod shape_tests {
         // magnified texel to its centre (glTF NEAREST) but still hands the
         // raw, unwrapped uv to the repeat sampler.
         assert!(
-            decl.contains("var suv = self.v_uv") && decl.contains("self.tex.sample_repeat(suv)"),
+            decl.contains("var suv = self.v_uv") && decl.contains("self.tex.sample_bias_repeat(suv, self.lod_ctl.x)"),
             "world albedo must REPEAT-sample raw UVs"
         );
         assert!(
@@ -364,12 +364,12 @@ mod shape_tests {
         skinned.draw_vars.ensure_compiled(&mut cx);
         pbr.skinned.draw_vars.ensure_compiled(&mut cx);
         assert_eq!(
-            skinned.uniform_value(&cx, live_id!(double_sided))[0],
+            skinned.uniform_value(&cx, id!(double_sided))[0],
             1.0,
             "DrawSceneSkinned defaults to two-sided matching cull_mode: @None"
         );
         assert_eq!(
-            pbr.skinned.uniform_value(&cx, live_id!(double_sided))[0],
+            pbr.skinned.uniform_value(&cx, id!(double_sided))[0],
             0.0,
             "DrawScenePbr defaults to single-sided matching CullMode::Back"
         );
@@ -380,7 +380,7 @@ mod shape_tests {
                 .dyn_uniforms
                 .inputs
                 .iter()
-                .filter(|u| u.id == live_id!(double_sided))
+                .filter(|u| u.id == id!(double_sided))
                 .count();
             assert_eq!(count, 1, "{label} must declare exactly one double_sided uniform");
         }

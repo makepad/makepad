@@ -16,12 +16,13 @@ pub mod scalar;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
-#[cfg(all(feature = "std", not(makepad_os), target_arch = "aarch64", target_os = "macos"))]
+// Relax does not assemble SME: its builds use NEON.
+#[cfg(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos"))]
 mod sme2;
 #[cfg(all(feature = "std", not(makepad_os), target_arch = "x86_64"))]
 mod x86;
 
-pub use backend::{CpuMatrix, gemm_f32, gemm_f16_acc_f32, gemv_q4_0_f32, gemv_q4_k_f32, gemv_q8_0_f32};
+pub use backend::{CpuMatrix, PackedF32, gemm_f32, gemm_packed_f32, gemm_f16_acc_f32, gemv_q4_0_f32, gemv_q4_k_f32, gemv_q8_0_f32};
 pub use detect::{CpuMatrixCaps, detect};
 pub use makepad_ai_accel::{AccelError, AccelResult, CpuMatrixBackend, StorageEncoding};
 

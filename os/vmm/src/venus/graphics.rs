@@ -3,74 +3,114 @@
 
 use super::*;
 
+const DEPTH_RESOLVE: u32 = 1000199001;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Attachment {
+    format: ImageFormat,
+    samples: Samples,
+}
+
+/// The attachments of a pass and the index of each one the subpass uses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Attachments {
-    formats: [u32; 2],
+    list: [Option<Attachment>; 4],
     color: usize,
     depth: Option<usize>,
+    /// Take the resolved samples of the color and the depth attachment.
+    resolve: [Option<usize>; 2],
 }
 
 impl Attachments {
-    fn count(&self) -> usize { 1 + usize::from(self.depth.is_some()) }
+    fn count(&self) -> usize { self.list.iter().flatten().count() }
+
+    fn targets(&self) -> [Option<Attachment>; 2] { [self.list[self.color], self.depth.and_then(|i| self.list[i])] }
+
+    /// With one subpass, resolve attachments do not take part.
+    pub(super) fn compatible(&self, other: &Self) -> bool { self.targets() == other.targets() }
+
+    fn samples(&self) -> Samples { self.list[self.color].map_or(Samples::One, |a| a.samples) }
+
+    /// Every attachment must have one role, formats and samples that suit it,
+    /// and a backend that renders to them.
+    fn check(&self, caps: &ImageCaps) -> Result<()> {
+        let mut roles = [Some(self.color), self.depth, self.resolve[0], self.resolve[1]];
+        roles.sort_unstable();
+        ensure(roles.windows(2).all(|w| w[0].is_none() || w[0] != w[1]))?;
+        ensure(roles.iter().flatten().count() == self.count())?;
+        let get = |i: usize| self.list.get(i).copied().flatten().ok_or(Fatal);
+        let color = get(self.color)?;
+        ensure(!color.format.is_depth() && (caps.half_float || color.format != ImageFormat::Rgba16F))?;
+        ensure(caps.multisample || color.samples == Samples::One)?;
+        let depth = self.depth.map(get).transpose()?;
+        ensure(depth.is_none_or(|d| caps.depth && d.format.is_depth() && d.samples == color.samples))?;
+        for (from, to) in [Some(color), depth].into_iter().zip(self.resolve) {
+            let Some(to) = to else { continue };
+            let from = from.ok_or(Fatal)?;
+            ensure(from.samples == Samples::Four)?;
+            ensure(get(to)? == Attachment { samples: Samples::One, ..from })?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Pass {
     pub(super) attachments: Attachments,
-    clear: [bool; 2],
+    clear: [bool; 4],
 }
 
 pub(super) struct Framebuffer {
     attachments: Attachments,
     color: Handle,
     depth: Option<Handle>,
+    resolve: [Option<Handle>; 2],
     area: [u32; 4],
 }
 
-fn reference(r: &mut Reader<'_>, v2: bool) -> Result<usize> {
+/// None for VK_ATTACHMENT_UNUSED.
+fn reference(r: &mut Reader<'_>, v2: bool) -> Result<Option<usize>> {
     if v2 { r.header(1000109001)?; }
     let index = r.u32()? as usize;
     r.u32()?; // layout
     if v2 { r.u32()?; } // aspect mask
-    Ok(index)
+    Ok((index != u32::MAX as usize).then_some(index))
 }
 
 impl Pass {
-    pub(super) fn read(r: &mut Reader<'_>, v2: bool) -> Result<Self> {
+    pub(super) fn read(r: &mut Reader<'_>, v2: bool, caps: &ImageCaps) -> Result<Self> {
         r.ptr()?;
         r.header(if v2 { 1000109004 } else { 38 })?;
         ensure(r.u32()? == 0)?;
         let count = r.count()?;
-        ensure((1..=2).contains(&count))?;
-        let mut formats = [0; 2];
-        let mut clear = [false; 2];
+        ensure((1..=4).contains(&count))?;
+        let mut list = [None; 4];
+        let mut clear = [false; 4];
         for i in 0..count {
             if v2 { r.header(1000109000)?; }
             ensure(r.u32()? == 0)?;
-            formats[i] = r.u32()?;
-            ensure(r.u32()? == 1)?; // single sample
+            list[i] = Some(Attachment { format: resources::format(r.u32()?)?, samples: resources::samples(r.u32()?)? });
             let load = r.u32()?;
             ensure(load <= 2)?;
             clear[i] = load == 1;
             r.skip(5 * 4)?; // store, stencil load/store, layouts
         }
         ensure(r.count()? == 1)?;
-        if v2 { r.header(1000109002)?; }
+        let mut resolve = [None; 2];
+        if v2 && !r.chain(1000109002, &[DEPTH_RESOLVE])?.is_empty() {
+            let (depth, _stencil) = (r.u32()?, r.u32()?);
+            if r.present()? { resolve[1] = reference(r, v2)?; }
+            ensure(resolve[1].is_none() || depth == 1)?; // SAMPLE_ZERO, the one mode reported
+        }
         ensure(r.u32()? == 0 && r.u32()? == 0)?;
         if v2 { ensure(r.u32()? == 0)?; } // no multiview
         ensure(r.count()? == 0 && r.count()? == 1)?;
-        let color = reference(r, v2)?;
-        ensure(color < count && matches!(formats[color], 37 | 44))?;
-        if r.optional(1)? { ensure(reference(r, v2)? == u32::MAX as usize)?; }
-        let depth = if r.present()? {
-            let index = reference(r, v2)?;
-            if index == u32::MAX as usize { None } else {
-                ensure(index < count && formats[index] == 126)?;
-                Some(index)
-            }
-        } else { None };
-        let attachments = Attachments { formats, color, depth };
-        ensure(attachments.count() == count && r.count()? == 0)?;
+        let color = reference(r, v2)?.ok_or(Fatal)?;
+        if r.optional(1)? { resolve[0] = reference(r, v2)?; }
+        let depth = if r.present()? { reference(r, v2)? } else { None };
+        let attachments = Attachments { list, color, depth, resolve };
+        attachments.check(caps)?;
+        ensure(r.count()? == 0)?;
         for _ in 0..r.count()? {
             if v2 { r.header(1000109003)?; }
             r.skip(if v2 { 32 } else { 28 })?;
@@ -92,7 +132,8 @@ impl Pass {
             ensure(r.u32()? == 0 && r.u32()? == 2)?;
             r.array(4)?;
             let words = four_words(r)?;
-            if required {
+            // A resolve replaces whatever its target held inside the render area.
+            if required && !self.attachments.resolve.contains(&Some(index)) {
                 if index == self.attachments.color { clear.color = Some(words.map(f32::from_bits)); }
                 else { clear.depth = Some(f32::from_bits(words[0])); }
             }
@@ -102,7 +143,7 @@ impl Pass {
 }
 
 impl Framebuffer {
-    pub(super) fn read(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pass>) -> Result<Self> {
+    pub(super) fn read(vk: &Vulkan, r: &mut Reader<'_>, passes: &FastMap<u64, Pass>) -> Result<Self> {
         r.ptr()?;
         r.header(37)?;
         ensure(r.u32()? == 0)?; // no imageless attachments
@@ -113,14 +154,15 @@ impl Framebuffer {
         for _ in 0..n { images.push(vk.get(r.u64()?, Kind::View)?); }
         let (width, height) = (r.u32()?, r.u32()?);
         ensure(r.u32()? == 1)?;
-        for (&image, format) in images.iter().zip(attachments.formats) {
+        for (&image, attachment) in images.iter().zip(attachments.list.iter().flatten()) {
             let info = vk.image_info(image)?;
             ensure((width, height) == (info.width, info.height))?;
-            ensure(info.format == resources::format(format)?)?;
+            ensure((info.format, info.samples) == (attachment.format, attachment.samples))?;
         }
         let color = images[attachments.color];
         let depth = attachments.depth.map(|i| images[i]);
-        Ok(Self { attachments, color, depth, area: [0, 0, width, height] })
+        let resolve = attachments.resolve.map(|i| i.map(|i| images[i]));
+        Ok(Self { attachments, color, depth, resolve, area: [0, 0, width, height] })
     }
 
     pub(super) fn begin(&self, r: &mut Reader<'_>, pass: &Pass, v2: bool) -> Result<(RecordCmd, [u32; 4])> {
@@ -133,7 +175,9 @@ impl Framebuffer {
         ensure(area == self.area || (clear.color.is_none() && clear.depth.is_none()))?;
         if v2 { r.ptr()?; r.header(1000109005)?; }
         ensure(r.u32()? == 0)?; // inline
-        Ok((RecordCmd::BeginRenderPass { color: self.color, depth: self.depth, clear }, area))
+        let [color, depth] = self.resolve;
+        let resolve = (color.is_some() || depth.is_some()).then_some(Resolve { color, depth, area });
+        Ok((RecordCmd::BeginRenderPass { color: self.color, depth: self.depth, clear, resolve }, area))
     }
 }
 
@@ -217,7 +261,32 @@ fn vertex_input(r: &mut Reader<'_>, streams: &mut [Option<(usize, u32)>; 2]) -> 
     Ok(layout)
 }
 
-pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pass>)
+fn compare(op: u32) -> Result<CompareOp> {
+    Ok(match op {
+        0 => CompareOp::Never,
+        1 => CompareOp::Less,
+        2 => CompareOp::Equal,
+        3 => CompareOp::LessOrEqual,
+        4 => CompareOp::Greater,
+        5 => CompareOp::NotEqual,
+        6 => CompareOp::GreaterOrEqual,
+        7 => CompareOp::Always,
+        _ => return Err(Fatal),
+    })
+}
+
+/// Source factor, destination factor and operation of one half of a blend.
+fn blending(equation: [u32; 3]) -> Result<Blend> {
+    match equation {
+        [1, 0, 0] => Ok(Blend::Replace),
+        [1, 7, 0] => Ok(Blend::Over),
+        [1, 1, 0] => Ok(Blend::Add),
+        [_, _, 4] => Ok(Blend::Max), // factors do not apply
+        _ => Err(Fatal),
+    }
+}
+
+pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &FastMap<u64, Pass>)
     -> Result<(GraphicsPipelineDesc, DrawConfig)> {
     r.header(28)?;
     ensure(r.u32()? & !7 == 0 && r.count()? == 2)?;
@@ -256,30 +325,35 @@ pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pa
         front_ccw = front == 0;
         r.skip(16)?; // depth bias factors and line width
     }
+    let mut samples = Samples::One;
+    let mut alpha_to_coverage = false;
     if state(r, 24)? {
-        ensure(r.u32()? == 1 && r.u32()? == 0)?;
+        samples = resources::samples(r.u32()?)?;
+        ensure(r.u32()? == 0)?; // no sample shading
         r.u32()?;
-        if r.optional(1)? { ensure(r.u32()? & 1 != 0)?; }
-        ensure(r.u32()? == 0 && r.u32()? == 0)?;
+        let every = (1 << samples.count()) - 1;
+        if r.optional(1)? { ensure(r.u32()? & every == every)?; }
+        alpha_to_coverage = r.u32()? != 0;
+        ensure(r.u32()? == 0)?; // no alpha to one
     }
-    let (mut depth_test, mut depth_write) = (false, false);
+    let (mut depth_test, mut depth_write, mut depth_compare) = (false, false, CompareOp::default());
     if state(r, 25)? {
         depth_test = r.u32()? != 0;
         depth_write = r.u32()? != 0 && depth_test;
-        let compare = r.u32()?;
-        ensure(!depth_test || compare == 1)?;
+        depth_compare = compare(r.u32()?)?;
         ensure(r.u32()? == 0 && r.u32()? == 0)?;
         r.skip(16 * 4)?;
     }
-    let mut blend = false;
+    let mut blend = Blend::Replace;
     if state(r, 26)? {
         ensure(r.u32()? == 0)?;
         r.u32()?; // logicOp
         ensure(r.count()? == 1)?;
-        blend = r.u32()? != 0;
-        for _ in 0..2 {
-            let factors = [r.u32()?, r.u32()?, r.u32()?];
-            ensure(!blend || factors == [1, 7, 0])?; // premultiplied source over
+        let enabled = r.u32()? != 0;
+        let [color, alpha] = [[r.u32()?, r.u32()?, r.u32()?], [r.u32()?, r.u32()?, r.u32()?]];
+        if enabled {
+            blend = blending(color)?;
+            ensure(blend == blending(alpha)?)?;
         }
         ensure(r.u32()? == 15)?;
         r.array(4)?;
@@ -296,10 +370,12 @@ pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pa
     }
     let layout = vk.get(r.u64()?, Kind::PipelineLayout)?;
     let attachments = passes.get(&r.u64()?).ok_or(Fatal)?.attachments;
-    ensure(r.u32()? == 0 && (!depth_test || attachments.depth.is_some()))?;
+    ensure(r.u32()? == 0 && (!depth_test || attachments.depth.is_some()) && samples == attachments.samples())?;
+    // The pass has checked the depth and the samples of its attachments.
+    ensure(!alpha_to_coverage || vk.caps.images.multisample)?;
     Ok((GraphicsPipelineDesc {
         vertex_module, vertex_entry, fragment_module, fragment_entry, layout, vertex_layout,
-        cull, front_ccw, depth_test, depth_write, blend,
+        cull, front_ccw, depth_test, depth_write, depth_compare, blend, samples, alpha_to_coverage,
     }, DrawConfig { streams, viewport: view, scissor, attachments }))
 }
 
@@ -307,12 +383,17 @@ pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pa
 mod tests {
     use super::*;
 
+    fn single(format: ImageFormat) -> Attachments {
+        let color = Attachment { format, samples: Samples::One };
+        Attachments { list: [Some(color), None, None, None], color: 0, depth: None, resolve: [None; 2] }
+    }
+
     #[test]
     fn partial_render_areas_must_fit_and_cannot_clear_outside_the_rect() {
-        let attachments = Attachments { formats: [44, 0], color: 0, depth: None };
-        let fb = Framebuffer { attachments, color: Handle(10), depth: None, area: [0, 0, 32, 16] };
+        let attachments = single(ImageFormat::Bgra8);
+        let fb = Framebuffer { attachments, color: Handle(10), depth: None, resolve: [None; 2], area: [0, 0, 32, 16] };
         let begin = |area: [u32; 4], clear, v2| -> Result<_> {
-            let pass = Pass { attachments, clear: [clear, false] };
+            let pass = Pass { attachments, clear: [clear, false, false, false] };
             let mut w = Writer::default();
             w.words(&area);
             w.u32(1);
@@ -331,7 +412,7 @@ mod tests {
             let (cmd, clipped) = begin(area, false, v2).unwrap();
             assert_eq!(clipped, area);
             assert!(matches!(cmd, RecordCmd::BeginRenderPass {
-                color: Handle(10), depth: None, clear: Clear { color: None, depth: None },
+                color: Handle(10), depth: None, clear: Clear { color: None, depth: None }, resolve: None,
             }));
             assert!(begin(area, true, v2).is_err());
             assert!(begin(fb.area, true, v2).is_ok());
@@ -347,8 +428,8 @@ mod tests {
         vk.insert(11, Kind::Shader, Some(Handle(101))).unwrap();
         vk.insert(12, Kind::Shader, Some(Handle(102))).unwrap();
         vk.insert(13, Kind::PipelineLayout, Some(Handle(103))).unwrap();
-        let attachments = Attachments { formats: [37, 0], color: 0, depth: None };
-        let passes = HashMap::from([(14, Pass { attachments, clear: [false; 2] })]);
+        let attachments = single(ImageFormat::Rgba8);
+        let passes = FastMap::from_iter([(14, Pass { attachments, clear: [false; 4] })]);
         let mut w = Writer::default();
         w.chain(28, &[]);
         w.words(&[0, 2]);
@@ -380,6 +461,7 @@ mod tests {
         w.chain(24, &[]);
         w.words(&[0, 1, 0, 0]);
         w.u64(0);
+        let alpha_to_coverage = w.0.len();
         w.words(&[0, 0]);
         w.u64(0); // depth
         w.u64(1);
@@ -401,9 +483,14 @@ mod tests {
         assert_eq!((desc.vertex_module, desc.fragment_module), (Handle(101), Handle(102)));
         assert_eq!(desc.vertex_entry, "main");
         assert_eq!(desc.cull, Cull::Back);
-        assert!(desc.blend && desc.front_ccw);
+        assert!(desc.blend == Blend::Over && desc.front_ccw);
         assert_eq!(draw.viewport, None);
         assert_eq!(draw.scissor, Some([0, 0, 32, 16]));
+        assert!(!desc.alpha_to_coverage);
+        w.0[alpha_to_coverage] = 1;
+        assert!(pipeline(&vk, &mut Reader::new(&w.0), &passes).unwrap().0.alpha_to_coverage);
+        vk.caps.images = ImageCaps::default();
+        assert!(pipeline(&vk, &mut Reader::new(&w.0), &passes).is_err());
     }
 
     #[test]
@@ -428,8 +515,10 @@ mod tests {
         w.words(&[0, 3]); // depth at 0
         w.zeros(24); // preserve and dependency arrays
         let mut r = Reader::new(&w.0);
-        let pass = Pass::read(&mut r, false).unwrap();
+        let caps = ImageCaps { depth: true, ..ImageCaps::default() };
+        let pass = Pass::read(&mut r, false, &caps).unwrap();
         assert_eq!(r.remaining(), 0);
+        assert!(Pass::read(&mut Reader::new(&w.0), false, &ImageCaps::default()).is_err());
 
         let mut values = Writer::default();
         values.u32(2);
@@ -468,5 +557,96 @@ mod tests {
         let last = w.0.len() - 4;
         w.0[last] = 4;
         assert!(vertex_input(&mut Reader::new(&w.0), &mut [None; 2]).is_err());
+    }
+
+    #[test]
+    fn multisampled_passes_resolve_color_and_depth_inside_the_render_area() {
+        // Color, its resolve, depth and its resolve, as [format, samples, load].
+        let usual = [[97, 4, 1], [97, 1, 2], [126, 4, 1], [126, 1, 2]];
+        let full = ImageCaps { half_float: true, depth: true, multisample: true, blit: true };
+        let read_with = |caps: ImageCaps, list: &[[u32; 3]], refs: [u32; 4], mode: u32| {
+            let mut w = Writer::default();
+            w.u64(1);
+            w.chain(1000109004, &[]);
+            w.words(&[0, list.len() as u32]);
+            w.u64(list.len() as u64);
+            for &[format, samples, load] in list {
+                w.chain(1000109000, &[]);
+                w.words(&[0, format, samples, load, 0, 2, 1, 0, 1]);
+            }
+            let [color, resolve, depth, depth_resolve] = refs;
+            let reference = |w: &mut Writer, index: u32| {
+                w.chain(1000109001, &[]);
+                w.words(&[index, 2, 1]);
+            };
+            w.u32(1);
+            w.u64(1);
+            w.chain(1000109002, &[DEPTH_RESOLVE]);
+            w.words(&[mode, 0]);
+            w.u64(1);
+            reference(&mut w, depth_resolve);
+            w.words(&[0, 0, 0, 0]);
+            w.u64(0); // input
+            w.u32(1);
+            w.u64(1);
+            reference(&mut w, color);
+            w.u64(1);
+            reference(&mut w, resolve);
+            w.u64(1);
+            reference(&mut w, depth);
+            w.zeros(12 * 3); // preserve, dependencies and views
+            let mut r = Reader::new(&w.0);
+            let pass = Pass::read(&mut r, true, &caps)?;
+            assert_eq!(r.remaining(), 0);
+            Ok::<_, Fatal>(pass)
+        };
+        let read = |list: &[[u32; 3]], refs, mode| read_with(full, list, refs, mode);
+        let none = u32::MAX;
+        for caps in [ImageCaps { half_float: false, ..full }, ImageCaps { depth: false, ..full }, ImageCaps { multisample: false, ..full }] {
+            assert!(read_with(caps, &usual, [0, 1, 2, 3], 1).is_err(), "{caps:?}");
+        }
+        let pass = read(&usual, [0, 1, 2, 3], 1).unwrap();
+        let attachments = pass.attachments;
+        assert_eq!(attachments.samples(), Samples::Four);
+        assert!(attachments.compatible(&read(&[usual[2], usual[0]], [1, none, 0, none], 0).unwrap().attachments));
+        assert!(!attachments.compatible(&read(&usual[..2], [0, 1, none, none], 0).unwrap().attachments));
+        assert!(!attachments.compatible(&single(ImageFormat::Rgba16F)));
+        for (list, refs, mode) in [
+            (usual, [0, 1, 2, 3], 2), // AVERAGE
+            (usual, [0, 0, 2, 3], 1), (usual, [0, 1, 2, none], 1), (usual, [0, 1, 2, 4], 1), (usual, [2, 1, 0, 3], 1),
+            ([[97, 1, 1], usual[1], usual[2], usual[3]], [0, 1, 2, 3], 1),
+            ([usual[0], [37, 1, 2], usual[2], usual[3]], [0, 1, 2, 3], 1),
+            ([usual[0], [97, 4, 2], usual[2], usual[3]], [0, 1, 2, 3], 1),
+            ([[97, 2, 1], usual[1], usual[2], usual[3]], [0, 1, 2, 3], 1),
+        ] { assert!(read(&list, refs, mode).is_err(), "{list:?} {refs:?} {mode}"); }
+
+        let fb = Framebuffer { attachments, color: Handle(1), depth: Some(Handle(3)), resolve: [Some(Handle(2)), Some(Handle(4))],
+            area: [0, 0, 8, 8] };
+        let mut w = Writer::default();
+        w.words(&[0, 0, 8, 8, 3]);
+        w.u64(3);
+        for words in [[2f32.to_bits(); 4], [9; 4], [0.5f32.to_bits(), 0, 0, 0]] {
+            w.words(&[0, 2]);
+            w.array(&words);
+        }
+        w.u32(0);
+        let (cmd, area) = fb.begin(&mut Reader::new(&w.0), &pass, false).unwrap();
+        assert_eq!(area, [0, 0, 8, 8]);
+        assert!(matches!(cmd, RecordCmd::BeginRenderPass {
+            color: Handle(1), depth: Some(Handle(3)), clear: Clear { color: Some([2., 2., 2., 2.]), depth: Some(0.5) },
+            resolve: Some(Resolve { color: Some(Handle(2)), depth: Some(Handle(4)), area: [0, 0, 8, 8] }),
+        }));
+    }
+
+    #[test]
+    fn compare_ops_and_blend_equations_follow_the_vulkan_numbers() {
+        use CompareOp::*;
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(compare),
+            [Never, Less, Equal, LessOrEqual, Greater, NotEqual, GreaterOrEqual, Always].map(Ok));
+        assert_eq!(compare(8), Err(Fatal));
+        for (equation, blend) in [
+            ([1, 0, 0], Ok(Blend::Replace)), ([1, 7, 0], Ok(Blend::Over)), ([1, 1, 0], Ok(Blend::Add)), ([6, 7, 4], Ok(Blend::Max)),
+            ([6, 7, 0], Err(Fatal)), ([1, 7, 1], Err(Fatal)), ([1, 1, 3], Err(Fatal)),
+        ] { assert_eq!(blending(equation), blend, "{equation:?}"); }
     }
 }

@@ -42,6 +42,12 @@ pub fn afg_increment(f_uhz: u64) -> u64 {
     trunc_i64(f_uhz as f64 / afg::CLOCK_UHZ * TWO_52) as u64
 }
 
+/// The increment that plays one table sample every 1/`rate_hz` seconds: the table repeats at
+/// `rate_hz / 8192`. A table sample is 2^39 of the accumulator.
+pub fn afg_stream_increment(rate_hz: u32) -> u64 {
+    (u64::from(rate_hz) << 39) / 156_250_000
+}
+
 pub fn afg_mod_increment(f_uhz: u64) -> u64 {
     trunc_i64(f_uhz as f64 / afg::MOD_CLOCK_UHZ * TWO_48) as u64
 }
@@ -102,7 +108,10 @@ impl Afg {
     }
 
     pub fn set_frequency<B: FpgaBus>(&mut self, f: &mut Fpga<B>, f_uhz: u64) {
-        let inc = afg_increment(f_uhz);
+        self.set_increment(f, afg_increment(f_uhz));
+    }
+
+    pub fn set_increment<B: FpgaBus>(&mut self, f: &mut Fpga<B>, inc: u64) {
         Self::bank(f, afg::BANK_A, |f| {
             for (i, &r) in afg::INC.iter().enumerate() {
                 f.wr(r, ((inc >> (16 * i)) & 0xffff) as u32);
@@ -138,6 +147,23 @@ impl Afg {
             f.wr(afg::WAVE_START, 0);
             f.wr(afg::WAVE_END, (afg::WAVE_LEN - 1) as u32);
             for &s in wave.iter().take(afg::WAVE_LEN) {
+                f.wr_once(afg::WAVE_DATA, s as i32 as u32);
+            }
+        });
+    }
+
+    /// Writes the table from `start_idx` on and leaves CTRL alone, so the output plays on. Samples
+    /// past the end of the table are dropped. That the FPGA takes them without a gap is what
+    /// [`afg_probe_judge`] tells.
+    pub fn write_wave_slice<B: FpgaBus>(&mut self, f: &mut Fpga<B>, start_idx: usize, samples: &[i16]) {
+        let n = samples.len().min(afg::WAVE_LEN.saturating_sub(start_idx));
+        if n == 0 {
+            return;
+        }
+        Self::bank(f, afg::BANK_B, |f| {
+            f.wr(afg::WAVE_START, start_idx as u32);
+            f.wr(afg::WAVE_END, (start_idx + n - 1) as u32);
+            for &s in &samples[..n] {
                 f.wr_once(afg::WAVE_DATA, s as i32 as u32);
             }
         });
@@ -183,6 +209,296 @@ impl Afg {
 /// One period of a full-scale sine.
 pub fn sine_table() -> Vec<i16> {
     (0..afg::WAVE_LEN).map(|i| trunc_i64(32767.0 * sin(2.0 * core::f64::consts::PI * i as f64 / afg::WAVE_LEN as f64)) as i16).collect()
+}
+
+/// How a stream reaches the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfgStreamMode {
+    /// The table plays in a loop and the half behind the playhead is filled again.
+    PingPong,
+    /// Every sample is a write to the offset DAC, with a table of zeros playing.
+    Direct,
+}
+
+/// A stream's level: the output range and its measured DAC codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AfgStreamLevel {
+    pub relay: u8,
+    /// The amplitude code of the peak (`PingPong`).
+    pub amp: u16,
+    /// The offset code of 0 V, and the codes from there to the peak (`Direct`).
+    pub offset_zero: u16,
+    pub offset_peak: i32,
+}
+
+/// Samples a stream refills at a time: half the table.
+pub const AFG_HALF: usize = afg::WAVE_LEN / 2;
+/// Samples `Direct` asks for at a time.
+const AFG_BLOCK: usize = 64;
+/// The FPGA's oscillator and the CPU's timer are two crystals, together at most this far apart,
+/// and the playhead cannot be read back.
+const AFG_CLOCK_PPM: u64 = 100;
+/// The playhead's uncertainty, in samples, at which the table starts over: at the first silence,
+/// or without one.
+const AFG_REANCHOR_QUIET: u64 = 512;
+const AFG_REANCHOR: u64 = 1536;
+/// One table sample of the phase accumulator, and its clocks per nanosecond (5/32).
+const AFG_SAMPLE_BITS: u32 = 39;
+
+/// A stream of samples out of the generator, paced by its own phase accumulator.
+///
+/// The thread that calls [`Self::service`] owns the generator's registers; nothing on that path
+/// allocates, locks or waits. The playhead follows from the time since CTRL went on.
+pub struct AfgStream {
+    afg: Afg,
+    mode: AfgStreamMode,
+    level: AfgStreamLevel,
+    rate_hz: u32,
+    rate_inc: u64,
+    inc: u64,
+    /// The playhead at `since_ns`, in accumulator units since the start.
+    base: u128,
+    since_ns: u64,
+    started_ns: u64,
+    /// Samples handed over since the start.
+    written: u64,
+    running: bool,
+    /// The table or block being filled, and how much of a block is played.
+    buf: Vec<i16>,
+    at: usize,
+    /// Halves or samples that came after their time.
+    pub late: u32,
+    /// Times the table started over because the two clocks had drifted.
+    pub anchors: u32,
+}
+
+impl AfgStream {
+    /// None for a rate the table cannot follow.
+    pub fn new(mode: AfgStreamMode, rate_hz: u32, level: AfgStreamLevel) -> Option<Self> {
+        if !(8_000..=192_000).contains(&rate_hz) {
+            return None;
+        }
+        let inc = afg_stream_increment(rate_hz);
+        let len = if mode == AfgStreamMode::PingPong { AFG_HALF } else { AFG_BLOCK };
+        Some(Self {
+            afg: Afg::new(), mode, level, rate_hz, rate_inc: inc, inc, base: 0, since_ns: 0, started_ns: 0, written: 0,
+            running: false, buf: alloc::vec![0; len], at: len, late: 0, anchors: 0,
+        })
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    pub fn increment(&self) -> u64 {
+        self.inc
+    }
+
+    /// Samples that have left the output by `now`.
+    pub fn played(&self, now: u64) -> u64 {
+        (self.units(now) >> AFG_SAMPLE_BITS) as u64
+    }
+
+    fn units(&self, now: u64) -> u128 {
+        self.base + u128::from(self.inc) * u128::from(now.saturating_sub(self.since_ns)) * 5 / 32
+    }
+
+    /// When sample `n` is due.
+    fn due(&self, n: u64) -> u64 {
+        let ahead = (u128::from(n) << AFG_SAMPLE_BITS).saturating_sub(self.base);
+        self.since_ns + (ahead * 32).div_ceil(u128::from(self.inc) * 5) as u64
+    }
+
+    /// When [`Self::service`] has work again.
+    pub fn next_ns(&self) -> u64 {
+        match self.mode {
+            // The half that was written first is free once the playhead has left it.
+            AfgStreamMode::PingPong => self.due(self.written - AFG_HALF as u64),
+            AfgStreamMode::Direct => self.due(self.written),
+        }
+    }
+
+    /// Output on. The levels are at zero while the relays move, and the table is full before the
+    /// first sample plays. `fill` gives the next samples.
+    pub fn start<B: FpgaBus, G: GpioBus, C: Clock>(&mut self, f: &mut Fpga<B>, gpio: &mut G, clock: &C, fill: &mut dyn FnMut(&mut [i16])) {
+        self.quiet(f, gpio, clock);
+        self.afg.basic_mode(f);
+        self.afg.set_relays(gpio, clock, self.level.relay);
+        self.inc = self.rate_inc;
+        self.afg.set_increment(f, self.inc);
+        self.begin(f, clock, false, fill);
+        gpio.set(pins::FG_M2C, true);
+        self.running = true;
+    }
+
+    /// CTRL off, a new table, CTRL on: the playhead is at sample 0 at a time that is known. `keep`
+    /// begins with the half in the buffer.
+    fn begin<B: FpgaBus, C: Clock>(&mut self, f: &mut Fpga<B>, clock: &C, keep: bool, fill: &mut dyn FnMut(&mut [i16])) {
+        Afg::bank(f, afg::BANK_B, |f| f.wr(afg::CTRL, 0));
+        self.afg.set_phase(f, 0);
+        let direct = self.mode == AfgStreamMode::Direct;
+        if direct {
+            self.buf.fill(0);
+        }
+        for start in (0..afg::WAVE_LEN).step_by(self.buf.len()) {
+            if !direct && !(keep && start == 0) {
+                fill(&mut self.buf);
+            }
+            self.afg.write_wave_slice(f, start, &self.buf);
+        }
+        self.afg.set_level(f, if direct { 0 } else { self.level.amp }, self.level.offset_zero);
+        Afg::bank(f, afg::BANK_B, |f| f.wr(afg::CTRL, 1));
+        self.since_ns = clock.now_ns();
+        self.started_ns = self.since_ns;
+        self.base = 0;
+        self.at = self.buf.len();
+        self.written = if direct { 0 } else { afg::WAVE_LEN as u64 };
+    }
+
+    /// Does what is due at this time; true when `fill` gave samples.
+    pub fn service<B: FpgaBus, C: Clock>(&mut self, f: &mut Fpga<B>, clock: &C, fill: &mut dyn FnMut(&mut [i16])) -> bool {
+        let now = clock.now_ns();
+        if !self.running || now < self.next_ns() {
+            return false;
+        }
+        match self.mode {
+            AfgStreamMode::PingPong => self.fill_half(f, clock, now, fill),
+            AfgStreamMode::Direct => self.put_sample(f, now, fill),
+        }
+    }
+
+    fn fill_half<B: FpgaBus, C: Clock>(&mut self, f: &mut Fpga<B>, clock: &C, now: u64, fill: &mut dyn FnMut(&mut [i16])) -> bool {
+        let played = self.played(now);
+        let drift = (now - self.started_ns) / 1000 * u64::from(self.rate_hz) / 1_000_000 * AFG_CLOCK_PPM / 1_000_000;
+        let overrun = played + drift + 64 >= self.written;
+        if overrun {
+            self.late += 1;
+        }
+        // The buffer still has the half that has just begun to play.
+        let quiet = self.buf.iter().all(|s| s.unsigned_abs() < 33);
+        if overrun || drift >= AFG_REANCHOR || drift >= AFG_REANCHOR_QUIET && quiet {
+            self.anchors += u32::from(!overrun);
+            if overrun {
+                // What it holds has been heard twice; the source gives one half at a time.
+                self.buf.fill(0);
+            }
+            self.begin(f, clock, true, fill);
+            return true;
+        }
+        fill(&mut self.buf);
+        self.afg.write_wave_slice(f, self.written as usize % afg::WAVE_LEN, &self.buf);
+        self.written += AFG_HALF as u64;
+        true
+    }
+
+    fn put_sample<B: FpgaBus>(&mut self, f: &mut Fpga<B>, now: u64, fill: &mut dyn FnMut(&mut [i16])) -> bool {
+        let behind = self.played(now).saturating_sub(self.written);
+        if behind > 0 {
+            self.late = self.late.wrapping_add(1);
+        }
+        // Samples whose time has passed are skipped, not played late.
+        let mut filled = false;
+        for _ in 0..=behind.min(AFG_BLOCK as u64) {
+            if self.at == self.buf.len() {
+                fill(&mut self.buf);
+                self.at = 0;
+                filled = true;
+            }
+            self.at += 1;
+        }
+        self.written = self.written.max(self.played(now)) + 1;
+        let v = i32::from(self.level.offset_zero) + i32::from(self.buf[self.at - 1]) * self.level.offset_peak / 32767;
+        Afg::bank(f, afg::BANK_A, |f| f.wr_once(afg::OFFSET, v.clamp(0, 0xffff) as u32));
+        filled
+    }
+
+    /// Plays `ppm` faster or slower than the nominal rate, from `now` on, to follow a source whose
+    /// clock is another one.
+    pub fn trim<B: FpgaBus>(&mut self, f: &mut Fpga<B>, now: u64, ppm: i32) {
+        let inc = (self.rate_inc as i64 + self.rate_inc as i64 * i64::from(ppm.clamp(-1000, 1000)) / 1_000_000) as u64;
+        if inc == self.inc {
+            return;
+        }
+        self.base = self.units(now);
+        self.since_ns = now;
+        self.inc = inc;
+        // `Direct` is paced by the CPU: its table of zeros needs no pace.
+        if self.mode == AfgStreamMode::PingPong {
+            self.afg.set_increment(f, inc);
+        }
+    }
+
+    /// Output off: CTRL and the output path first, then both DACs to 0 V.
+    pub fn stop<B: FpgaBus, G: GpioBus, C: Clock>(&mut self, f: &mut Fpga<B>, gpio: &mut G, clock: &C) {
+        self.quiet(f, gpio, clock);
+        self.running = false;
+    }
+
+    fn quiet<B: FpgaBus, G: GpioBus, C: Clock>(&mut self, f: &mut Fpga<B>, gpio: &mut G, clock: &C) {
+        self.afg.enable(f, gpio, clock, 0, false);
+        self.afg.set_level(f, 0, self.level.offset_zero);
+    }
+}
+
+/// What the generator's output says about table writes while it plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfgProbe {
+    /// Every half arrived and the output never paused: `PingPong` works.
+    Updates,
+    /// The first table plays on: writes are ignored, or taken only once.
+    Stuck,
+    /// The output pauses while the table is written.
+    Gaps,
+    /// No test tone in the samples: the output is not connected to that input, or the capture
+    /// is shorter than nine halves of the table (0.77 s at 48 kHz).
+    NoSignal,
+}
+
+/// Cycles of the test tone in a half.
+const PROBE_CYCLES: usize = 32;
+
+/// The test tone's next half: every third one is at half level, so with two halves in the table
+/// no fixed content looks like it.
+pub fn afg_probe_half(index: u64, out: &mut [i16]) {
+    let level = if index % 3 == 2 { 12_000.0 } else { 24_000.0 };
+    let n = out.len();
+    for (i, s) in out.iter_mut().enumerate() {
+        let turn = (i * PROBE_CYCLES % n) as f64 / n as f64;
+        *s = trunc_i64(level * sin(2.0 * core::f64::consts::PI * turn)) as i16;
+    }
+}
+
+/// Judges a capture of the test tone, taken at `capture_hz` while the tone streams at `rate_hz`.
+pub fn afg_probe_judge(samples: &[u16], capture_hz: u32, rate_hz: u32) -> AfgProbe {
+    let cycle = (u64::from(capture_hz) * AFG_HALF as u64 / u64::from(rate_hz.max(1))) as usize / PROBE_CYCLES;
+    if cycle < 16 || samples.len() / cycle < 9 * PROBE_CYCLES {
+        return AfgProbe::NoSignal;
+    }
+    let swings: Vec<u32> = samples.chunks_exact(cycle).map(|c| {
+        let (lo, hi) = c.iter().fold((u16::MAX, 0), |(lo, hi), &v| (v.min(lo), v.max(hi)));
+        u32::from(hi - lo)
+    }).collect();
+    let top = swings.iter().copied().max().unwrap_or(0);
+    if top < 1000 {
+        return AfgProbe::NoSignal;
+    }
+    if swings.iter().any(|&s| s * 4 < top) {
+        return AfgProbe::Gaps;
+    }
+    // A cycle on the edge between two halves can look like either.
+    let mut low = swings.iter().enumerate().filter(|s| s.1 * 4 < top * 3).map(|s| s.0);
+    let Some(mut last) = low.next() else { return AfgProbe::Stuck };
+    let (mut first, mut distances) = (last, Vec::new());
+    for at in low {
+        if at > last + PROBE_CYCLES / 2 {
+            distances.push(at - first);
+            first = at;
+        }
+        last = at;
+    }
+    // The capture may begin inside a low half, so the first distance says little.
+    let steady = distances.len() > 1 && distances[1..].iter().all(|d| d.abs_diff(3 * PROBE_CYCLES) <= 3);
+    if steady { AfgProbe::Updates } else { AfgProbe::Stuck }
 }
 
 // --- logic analyzer -------------------------------------------------------------------------------
@@ -549,6 +865,177 @@ mod tests {
         assert_eq!(pins::AFG_IN.map(|p| st.gpio_level(p)), [true, true, false, true, true]);
         assert_eq!(st.afg_relay_history, vec![0x0b, 0x1b], "low four lines first, then all five");
         assert_eq!(f.sh.get(0x3000), 1, "output on");
+    }
+
+    const LEVEL: AfgStreamLevel = AfgStreamLevel { relay: 0x10, amp: 0x4000, offset_zero: 0x8000, offset_peak: -10_000 };
+
+    /// A stream whose samples count up from 1, by register writes `(reg, value)`.
+    struct Stream {
+        sim: Sim,
+        clock: SimClock,
+        f: Fpga<crate::mock::SimFpga>,
+        gpio: crate::mock::SimGpio,
+        s: AfgStream,
+        next: i16,
+        silent: bool,
+    }
+
+    impl Stream {
+        fn start(mode: AfgStreamMode) -> Self {
+            let sim = Sim::new();
+            let s = AfgStream::new(mode, 48_000, LEVEL).unwrap();
+            let mut t = Self { f: Fpga::new(sim.fpga()), gpio: sim.gpio(), sim, clock: SimClock::default(), s, next: 1, silent: false };
+            let next = &mut t.next;
+            t.s.start(&mut t.f, &mut t.gpio, &t.clock, &mut |out| count(out, next, false));
+            t
+        }
+        fn service_at(&mut self, ns: u64) -> bool {
+            self.clock.wait(ns.saturating_sub(self.clock.now_ns()));
+            self.sim.st().writes.clear();
+            let (next, silent) = (&mut self.next, self.silent);
+            self.s.service(&mut self.f, &self.clock, &mut |out| count(out, next, silent))
+        }
+        fn wrote(&self, reg: u32) -> Vec<u32> {
+            self.sim.st().writes.iter().filter(|w| w.0 == reg).map(|w| w.1).collect()
+        }
+    }
+
+    fn count(out: &mut [i16], next: &mut i16, silent: bool) {
+        for s in out {
+            *s = if silent { 0 } else { *next };
+            *next = next.wrapping_add(1);
+        }
+    }
+
+    #[test]
+    fn wave_slices_leave_the_output_on_and_the_increment_is_exact() {
+        let sim = Sim::new();
+        let mut f = Fpga::new(sim.fpga());
+        Afg::new().write_wave_slice(&mut f, 4096, &[-1, 2, 3]);
+        assert_eq!(sim.st().writes, vec![(0x3ff0, 1), (0x3030, 4096), (0x3034, 4098), (0x3038, 0xffff_ffff), (0x3038, 2), (0x3038, 3), (0x3ff0, 0)]);
+        sim.st().writes.clear();
+        Afg::new().write_wave_slice(&mut f, 8191, &[7, 8]);
+        assert_eq!(sim.st().writes, vec![(0x3ff0, 1), (0x3030, 8191), (0x3034, 8191), (0x3038, 7), (0x3ff0, 0)], "cut at the end");
+        sim.st().writes.clear();
+        Afg::new().write_wave_slice(&mut f, 8192, &[7]);
+        assert!(sim.st().writes.is_empty());
+        // 48000 / 8192 Hz is 5.859375 Hz: 2^52 * 5.859375 / 156.25 MHz.
+        assert_eq!((afg_stream_increment(48_000), afg_increment(5_859_375)), (168_884_986, 168_884_986));
+        assert_eq!(AfgStream::new(AfgStreamMode::Direct, 200_000, LEVEL).map(|s| s.increment()), None);
+    }
+
+    #[test]
+    fn a_ping_pong_stream_refills_the_half_behind_the_playhead_without_stopping() {
+        let mut t = Stream::start(AfgStreamMode::PingPong);
+        {
+            let st = t.sim.st();
+            let at = |reg, v| st.writes.iter().rposition(|&w| w == (reg, v)).unwrap();
+            assert!(at(0x3000, 0) < at(0x3034, 8191) && at(0x3034, 8191) < at(0x3070, 0xffff - 0x4000), "the level rises over a full table");
+            assert_eq!(st.writes[at(0x3070, 0xffff - 0x4000)..].iter().filter(|w| w.0 == 0x3000).collect::<Vec<_>>(), [&(0x3000, 1)]);
+            assert!(st.gpio_level(pins::FG_M2C) && st.afg_relay_history == [0, 0x10]);
+        }
+        let start = t.clock.now_ns();
+        let half_ns = 4096 * 1_000_000_000 / 48_000;
+        assert!(!t.service_at(start + half_ns - 1000), "the playhead is still in the first half");
+        for half in 0..5u64 {
+            let due = t.s.next_ns();
+            assert!(due.abs_diff(start + (half + 1) * half_ns) < 2_000, "half {half}");
+            assert!(t.service_at(due));
+            assert_eq!(t.s.played(due), (half + 1) * 4096);
+            let first = (half as u32 % 2) * 4096;
+            assert_eq!((t.wrote(0x3030), t.wrote(0x3034)), (vec![first], vec![first + 4095]));
+            let data = t.wrote(0x3038);
+            assert_eq!((data.len(), data[0] as i16), (4096, (8193 + half as i64 * 4096) as i16));
+            assert!(t.wrote(0x3000).is_empty(), "CTRL is not touched");
+            assert!(!t.service_at(due + 1000), "once a half");
+        }
+        assert_eq!((t.s.late, t.s.anchors), (0, 0));
+
+        // 100 ppm faster: the playhead does not jump, the next half is due 8.5 us earlier.
+        let (now, due) = (t.clock.now_ns(), t.s.next_ns());
+        let played = t.s.played(now);
+        t.sim.st().writes.clear();
+        t.s.trim(&mut t.f, now, 100);
+        assert_eq!((t.s.played(now), t.s.increment(), t.wrote(0x3048).len()), (played, 168_884_986 + 16_888, 1));
+        assert!((8_000..9_000).contains(&(due - t.s.next_ns())));
+
+        // The thread came a whole table late: it starts over with fresh samples.
+        t.service_at(due + 3 * half_ns);
+        assert_eq!((t.s.late, t.wrote(0x3000), t.wrote(0x3038).len()), (1, vec![0, 1], 8192));
+        let now = t.clock.now_ns();
+        assert_eq!(t.s.played(now), 0);
+
+        t.s.stop(&mut t.f, &mut t.gpio, &t.clock);
+        assert_eq!((t.f.sh.get(0x3000), t.f.sh.get(0x3070), t.f.sh.get(0x3078)), (0, 0xffff, 0x8000));
+        assert!(!t.sim.st().gpio_level(pins::FG_M2C) && !t.s.running());
+        assert!(!t.service_at(u64::MAX / 4), "nothing plays after the stop");
+    }
+
+    #[test]
+    fn a_long_stream_starts_over_in_a_silence_before_the_clocks_drift_a_half_apart() {
+        for silent in [true, false] {
+            let mut t = Stream::start(AfgStreamMode::PingPong);
+            t.silent = silent;
+            let start = t.clock.now_ns();
+            while t.s.anchors == 0 {
+                let due = t.s.next_ns();
+                assert!(t.service_at(due));
+            }
+            let s = (t.clock.now_ns() - start) / 1_000_000_000;
+            assert_eq!(s / 10, if silent { 10 } else { 32 }, "{s} s");
+            // Nothing is lost: the half that had just begun goes in again, then the next one.
+            let data = t.wrote(0x3038);
+            assert_eq!((data.len(), t.s.late), (8192, 0));
+            assert!(silent || data.windows(2).all(|w| w[1] as i16 == (w[0] as i16).wrapping_add(1)));
+        }
+    }
+
+    #[test]
+    fn a_direct_stream_writes_the_offset_dac_at_the_sample_rate() {
+        let mut t = Stream::start(AfgStreamMode::Direct);
+        assert_eq!(t.f.sh.get(0x3070), 0xffff, "the table and its amplitude stay at zero");
+        assert!(t.wrote(0x3038).iter().all(|&v| v == 0) && t.wrote(0x3038).len() == 8192);
+        let start = t.clock.now_ns();
+        let mut codes = Vec::new();
+        for n in 0..100 {
+            let due = t.s.next_ns();
+            assert!(due.abs_diff(start + n * 1_000_000_000 / 48_000) <= 1);
+            t.service_at(due);
+            codes.extend(t.wrote(0x3078));
+            assert_eq!(t.sim.st().writes.len(), 3, "bank, code, bank");
+            assert!(!t.service_at(due + 100));
+        }
+        let code = |n: i32| (0x8000 - n * 10_000 / 32767) as u32;
+        assert_eq!(codes, (1..=100).map(code).collect::<Vec<_>>());
+        // Held up for ten samples: they are skipped and the pace stays.
+        let due = t.s.next_ns() + 10 * 1_000_000_000 / 48_000 + 100;
+        t.service_at(due);
+        assert_eq!((t.wrote(0x3078), t.s.late), (vec![code(111)], 1));
+        t.s.stop(&mut t.f, &mut t.gpio, &t.clock);
+        assert_eq!((t.f.sh.get(0x3078), t.f.sh.get(0x3000)), (0x8000, 0));
+    }
+
+    #[test]
+    fn the_probe_tells_live_updates_from_a_stuck_table_gaps_and_no_cable() {
+        // One second at 100 kHz of what the output plays, by the half that is in the table.
+        let capture = |half: &dyn Fn(u64) -> u64, gap: bool| -> Vec<u16> {
+            let mut tables = [vec![0i16; AFG_HALF], vec![0; AFG_HALF]];
+            afg_probe_half(0, &mut tables[0]);
+            afg_probe_half(2, &mut tables[1]);
+            (0..100_000u64).map(|i| {
+                let at = 1500 + i * 48_000 / 100_000;
+                let (n, in_half) = (at / AFG_HALF as u64, at as usize % AFG_HALF);
+                let v = if gap && in_half < 300 { 0 } else { tables[usize::from(half(n) % 3 == 2)][in_half] };
+                (32768 + i32::from(v) / 2) as u16
+            }).collect()
+        };
+        let judge = |samples: &[u16]| afg_probe_judge(samples, 100_000, 48_000);
+        assert_eq!(judge(&capture(&|n| n, false)), AfgProbe::Updates);
+        assert_eq!(judge(&capture(&|n| n % 2, false)), AfgProbe::Stuck, "the first table for ever");
+        assert_eq!(judge(&capture(&|n| 2 * (n % 2), false)), AfgProbe::Stuck, "taken once");
+        assert_eq!(judge(&capture(&|n| n, true)), AfgProbe::Gaps);
+        assert_eq!(judge(&[32768; 100_000]), AfgProbe::NoSignal);
+        assert_eq!(judge(&capture(&|n| n, false)[..50_000]), AfgProbe::NoSignal, "too short");
     }
 
     #[test]

@@ -9,6 +9,8 @@
 //! directory ordering returns StrictUnavailable through CacheError::Io. In-memory profiles
 //! promise only visibility to subsequent requests on the same hub.
 
+use makepad_compact_str::CompactStr;
+use makepad_web_net::Headers;
 use makepad_web_net::storage::{database, maintain, paged, profile, read_legacy_kv};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
@@ -26,7 +28,7 @@ pub const CACHE_STORAGE_ORIGIN_QUOTA: usize = usize::MAX;
 pub struct CacheRequest {
     pub url: String,
     pub method: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
 }
 
 /// A stored response.
@@ -37,7 +39,7 @@ pub struct CacheResponse {
     /// `basic`, `cors`, `default` or `opaque`.
     pub kind: String,
     pub url: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
 }
 
@@ -101,8 +103,8 @@ struct Job {
 impl CacheOp {
     // Account for queued allocations without inspecting body bytes.
     fn charge(&self, origin: &str) -> usize {
-        fn headers(fields: &[(String, String)]) -> usize {
-            std::mem::size_of_val(fields) + fields.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>()
+        fn headers(fields: &[(CompactStr, CompactStr)]) -> usize {
+            std::mem::size_of_val(fields) + crate::headers_js::heap_bytes(fields)
         }
         fn request(q: &CacheRequest) -> usize {
             q.url.capacity() + q.method.capacity() + headers(&q.headers)
@@ -315,7 +317,7 @@ fn without_fragment(url: &str) -> &str { url.split('#').next().unwrap_or(url) }
 fn without_query(url: &str) -> &str { let u = without_fragment(url); u.split('?').next().unwrap_or(u) }
 
 /// The field names of a response's `Vary` headers, lowercased.
-pub(crate) fn vary_fields(headers: &[(String, String)]) -> Vec<String> {
+pub(crate) fn vary_fields(headers: &[(CompactStr, CompactStr)]) -> Vec<String> {
     headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("vary"))
         .flat_map(|(_, v)| v.split(','))
         .map(|f| f.trim().to_ascii_lowercase())
@@ -323,7 +325,7 @@ pub(crate) fn vary_fields(headers: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+fn header<'a>(headers: &'a [(CompactStr, CompactStr)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
@@ -343,30 +345,31 @@ impl Enc {
     fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn bytes(&mut self, b: &[u8]) { self.u64(b.len() as u64); self.0.extend_from_slice(b); }
     fn str(&mut self, s: &str) { self.bytes(s.as_bytes()); }
-    fn pairs(&mut self, p: &[(String, String)]) {
+    fn pairs(&mut self, p: &[(CompactStr, CompactStr)]) {
         self.u64(p.len() as u64);
         for (k, v) in p { self.str(k); self.str(v); }
     }
 }
 
 struct Dec<'a>(&'a [u8]);
-impl Dec<'_> {
+impl<'a> Dec<'a> {
     fn u64(&mut self) -> Option<u64> {
         let (head, rest) = self.0.split_at_checked(8)?;
         self.0 = rest;
         Some(u64::from_le_bytes(head.try_into().ok()?))
     }
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = usize::try_from(self.u64()?).ok()?;
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
-        Some(head.to_vec())
+        Some(head)
     }
-    fn str(&mut self) -> Option<String> { String::from_utf8(self.bytes()?).ok() }
-    fn pairs(&mut self) -> Option<Vec<(String, String)>> {
+    fn str(&mut self) -> Option<&'a str> { std::str::from_utf8(self.bytes()?).ok() }
+    fn string(&mut self) -> Option<String> { self.str().map(str::to_owned) }
+    fn pairs(&mut self) -> Option<Headers> {
         let n = self.u64()?;
         let mut out = Vec::new();
-        for _ in 0..n { out.push((self.str()?, self.str()?)); }
+        for _ in 0..n { out.push((self.str()?.into(), self.str()?.into())); }
         Some(out)
     }
 }
@@ -383,9 +386,9 @@ fn encode(e: &Entry, body: &[u8]) -> Vec<u8> {
 fn decode(bytes: &[u8]) -> Option<Entry> {
     let mut r = Dec(bytes);
     let seq = r.u64()?;
-    let req = CacheRequest { url: r.str()?, method: r.str()?, headers: r.pairs()? };
+    let req = CacheRequest { url: r.string()?, method: r.string()?, headers: r.pairs()? };
     let status = u16::try_from(r.u64()?).ok()?;
-    let resp = CacheResponse { status, status_text: r.str()?, kind: r.str()?, url: r.str()?, headers: r.pairs()?, body: r.bytes()? };
+    let resp = CacheResponse { status, status_text: r.string()?, kind: r.string()?, url: r.string()?, headers: r.pairs()?, body: r.bytes()?.to_vec() };
     r.0.is_empty().then_some(Entry { seq, req, resp, blob: None })
 }
 

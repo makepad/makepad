@@ -21,7 +21,7 @@ pub fn connect_headers(authority: &str, path: &str, origin: &str) -> Headers {
         ("origin", origin),
     ]
     .iter()
-    .map(|(n, v)| (n.to_string(), v.to_string()))
+    .map(|(n, v)| ((*n).into(), (*v).into()))
     .collect()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

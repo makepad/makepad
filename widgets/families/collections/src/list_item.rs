@@ -40,6 +40,7 @@
 //! rows. Swipe actions, drag handles and per-row menus are the host's
 //! widgets, dropped into the trailing slot.
 
+use std::borrow::Cow;
 use crate::{
     animator::{Animator, AnimatorImpl},
     family_api::measure,
@@ -178,22 +179,22 @@ fn longest_fitting(count: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
 
 /// `text` cut to `max_w` with an ellipsis where it was cut, or empty when
 /// there is no room even for the ellipsis: half a word is worse than none.
-fn elide(draw_text: &DrawText, cx: &mut Cx2d, text: &str, max_w: f64) -> String {
+fn elide<'a>(draw_text: &DrawText, cx: &mut Cx2d, text: &'a str, max_w: f64) -> Cow<'a, str> {
     if text.is_empty() || max_w <= 0.0 {
-        return String::new();
+        return "".into();
     }
     // The ordinary line fits, and costs one measurement.
     if measure(draw_text, cx, text) <= max_w {
-        return text.to_string();
+        return text.into();
     }
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let keep = longest_fitting(starts.len() - 1, |count| {
         measure(draw_text, cx, &format!("{}{}", &text[..starts[count]], ELLIPSIS)) <= max_w
     });
     if keep == 0 && measure(draw_text, cx, ELLIPSIS) > max_w {
-        return String::new();
+        return "".into();
     }
-    format!("{}{}", &text[..starts[keep]], ELLIPSIS)
+    format!("{}{}", &text[..starts[keep]], ELLIPSIS).into()
 }
 
 /// One line, cut to the width it has and placed by its ink rather than by
@@ -550,7 +551,7 @@ impl ListItem {
     /// it, so the ROW's align pass has nothing left to move — which is what
     /// makes every rect measured during this draw the rect that is drawn.
     fn draw_slot(&mut self, cx: &mut Cx2d, scope: &mut Scope, name: LiveId) -> Rect {
-        let leading = name == live_id!(leading);
+        let leading = name == id!(leading);
         let slot = if leading { self.leading.clone() } else { self.trailing.clone() };
         let width = match (leading, self.leading_width > 0.0) {
             (true, true) => Size::Fixed(self.leading_width),
@@ -617,7 +618,7 @@ impl Widget for ListItem {
         layout.align = Align::default();
         self.draw_bg.begin(cx, walk, layout);
 
-        let lead = self.draw_slot(cx, scope, live_id!(leading));
+        let lead = self.draw_slot(cx, scope, id!(leading));
         // The text column is deferred: drawn now it would take the whole
         // row and leave the trailing slot nowhere to be.
         let text_walk = Walk { width: Size::fill(), height: Size::fill(), ..Walk::default() };
@@ -627,7 +628,7 @@ impl Widget for ListItem {
         } else {
             Some(cx.walk_turtle(text_walk))
         };
-        let trail = self.draw_slot(cx, scope, live_id!(trailing));
+        let trail = self.draw_slot(cx, scope, id!(trailing));
         if let Some(deferred) = deferred.as_mut() {
             let resolved = deferred.resolve(cx);
             text_rect = Some(cx.walk_turtle(resolved));
@@ -823,6 +824,34 @@ impl ListItemRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text that fits is drawn as it is, not as a copy of it.
+    #[test]
+    fn only_a_cut_line_is_copied() {
+        crate::on_test_cx(|| {
+            let cx = &mut crate::checkout_test_cx();
+            let item = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {use mod.widgets.* ListItem{}});
+                ListItem::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(400.0, 100.0));
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let cx = &mut Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            let text = "A line of a list";
+            let width = measure(&item.draw_text, cx, text);
+            assert!(matches!(elide(&item.draw_text, cx, text, width), Cow::Borrowed(whole) if std::ptr::eq(whole, text)));
+            let cut = elide(&item.draw_text, cx, text, width * 0.6);
+            assert!(cut.ends_with(ELLIPSIS) && text.starts_with(cut.trim_end_matches(ELLIPSIS)), "{cut:?}");
+            assert!(measure(&item.draw_text, cx, &cut) <= width * 0.6);
+            for nothing in [elide(&item.draw_text, cx, "", width), elide(&item.draw_text, cx, text, 0.0), elide(&item.draw_text, cx, text, 1.0)] {
+                assert_eq!(nothing, "");
+            }
+            cx.end_pass(&pass);
+        });
+    }
 
     /// The block of lines sits in the middle of the row's height whatever
     /// the count, and the gap only ever falls BETWEEN two lines. Getting

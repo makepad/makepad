@@ -32,9 +32,13 @@ pub(crate) fn detach(h: &mut WebHost, node: NodeId) {
 pub(crate) enum Insertion { Insert, Replace, Markup }
 
 pub(crate) fn connect_parent(h: &mut WebHost, parent: NodeId) {
-    if h.is_in_active_doc(parent) && h.page.dom.element_data(parent).is_some_and(|e| {
-        crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started
-    }) {
+    let Some(e) = h.page.dom.element_data(parent) else { return };
+    if e.already_started || !crate::scripts::is_script_el(e) { return; }
+    if e.parser_inserted {
+        // DOM insertions during parsing do not contribute to the script's
+        // trusted text slot. Keep any value already checked by a setter.
+        h.frames.reporting.script_texts.entry(parent).or_default();
+    } else {
         crate::scripts::script_connected(h, parent);
     }
 }
@@ -44,6 +48,13 @@ pub(crate) fn connect_parent(h: &mut WebHost, parent: NodeId) {
 pub(crate) fn connect_subtree(h: &mut WebHost, root: NodeId, kind: Insertion) {
     inserted(h, root);
     if !h.is_in_active_doc(root) { return; }
+    if h.page.dom.element_data(root).is_some_and(|e| e.is_html("head") || e.is_html("html") ||
+        e.is_html("meta") && e.attr("http-equiv").is_some_and(|s| s.trim().eq_ignore_ascii_case("content-security-policy"))) {
+        h.settle_meta_policies(h.owner_document(root));
+    }
+    if h.page.dom.element_data(root).is_some_and(|e| e.is_html("html") || e.is_html("body") || e.is_html("frameset")) {
+        crate::events_js::parser_handlers_for(h, h.owner_document(root));
+    }
     if kind == Insertion::Markup {
         crate::frames::connected_subtree(h, root);
         crate::frames::markup_inserted(h, root);

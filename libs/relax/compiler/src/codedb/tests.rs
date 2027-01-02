@@ -1,5 +1,5 @@
 use super::*;
-use crate::cache::pool_symbols::{tests::{def as pool_def, ty as pool_ty, every_kind}, Node, OwnerPlace, SymArena};
+use crate::cache::pool_symbols::{tests::{def as pool_def, ty as pool_ty, every_kind}, CoroFrame, CoroutineNode, Node, OwnerPlace, SymArena};
 use relax_base::sha256::sha256;
 use relax_front::program::{DefKind, Prim};
 use relax_pool_wire::{recipe::{AppKey, AppSeal}, Digest32, SourceFence};
@@ -36,7 +36,7 @@ fn recipe(count: u32) -> AppRecipe {
     }).collect();
     AppRecipe {
         root: count - 1, crates, order: FrontOrder { set: 9, identity: 11, common: 1 },
-        provided_host: None,
+        provided_host: None, interfaces: Default::default(),
     }
 }
 
@@ -131,7 +131,7 @@ fn detached_parents_and_same_ordinal_different_capture_or_frame() {
     let place = OwnerPlace::Ordinal { ordinal: 1137, fingerprint: 12551 };
     let mut meta = metadata();
     for (index, (capture, frame)) in [("i8", 1), ("u8", 1), ("u8", 2)].into_iter().enumerate() {
-        let node = Node::Coroutine { owner, place: place.clone(), captures: vec![pool_ty(capture)], frame: hash(frame) };
+        let node = Node::Coroutine(Box::new(CoroutineNode { owner, place: place.clone(), captures: vec![pool_ty(capture)], frame: CoroFrame { size: 24, align: 8, shape: hash(frame), ty: hash(3) } }));
         let key = pool.intern(hash(1), node).unwrap();
         let function = Function::from_pool(&pool.expanded(key)).unwrap();
         meta.slots.insert(index as u32, Slot { function, forward: None });
@@ -140,8 +140,8 @@ fn detached_parents_and_same_ordinal_different_capture_or_frame() {
     assert_eq!(first_slots(&meta.slots).unwrap().len(), 3);
     let mut fresh = SymArena::new();
     let coro = meta.slots[&0].function.bind(&mut fresh).unwrap();
-    let Node::Coroutine { owner, .. } = fresh.node(coro) else { panic!() };
-    assert!(matches!(fresh.node(*owner), Node::Detached { .. }));
+    let Node::Coroutine(c) = fresh.node(coro) else { panic!() };
+    assert!(matches!(fresh.node(c.owner), Node::Detached { .. }));
 }
 
 #[test]
@@ -1300,6 +1300,15 @@ mod writer_tests {
         let probe = |name: &str| shapes.probes.iter().find(|(i, _)| i.kind == InputKind::Module && i.name.ends_with(name)).map(|(_, d)| d.is_some());
         assert_eq!(probe("shared.rs"), Some(true));
         assert_eq!(recipe.certify(&p), Ok(()));
+        // What was read ahead gives the same recipe, and the certificate reads the files again.
+        let ahead = InputsAhead::read(&p);
+        assert!(ahead.is_of(&p.files) && !ahead.is_of(&p.files[1..]));
+        let facts = GraphFacts { root: recipe.root, ..GraphFacts::default() };
+        let after = || AppRecipe::after(&p, &facts, Some(&ahead)).unwrap();
+        assert_eq!(after(), recipe);
+        dir.write("shared.rs", "pub struct Same;");
+        assert_eq!(after().certify(&p), Err(Error::Stale));
+        dir.write("shared.rs", SHARED);
         let old = write_generation(&*store, &p, &t, recipe.clone()).unwrap();
 
         let refused = |why: &str| {

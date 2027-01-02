@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn supplied_tree_and_resident_reach_the_boot_partition_and_store() {
-        use makepad_os_core::{abi::VA_JIT_HOST_BASE, elf::{EM_AARCH64, ET_EXEC, PF_R, PF_X, PT_LOAD}, ota::DEFAULT_JIT_KEY};
+        use makepad_os_core::{abi::VA_JIT_HOST_BASE, elf::{EM_AARCH64, ET_EXEC, PF_R, PF_X, PT_LOAD}, self_update::LEGACY_RESIDENT_KEY};
         let root = tempdir().unwrap();
         let mut build = fixture(root.path());
         let out = root.path().join("normal.img");
@@ -328,7 +328,7 @@ mod tests {
         let mut work = vec![0; store::workspace_len(blocks)];
         let mut store = Store::mount(Partition { file: &mut file, blocks }, &mut work).unwrap();
         let mut buf = [0; 128];
-        assert_eq!(store.get_kv(DEFAULT_JIT_KEY.as_bytes(), &mut buf), Ok(128));
+        assert_eq!(store.get_kv(LEGACY_RESIDENT_KEY, &mut buf), Ok(128), "this kernel does not hold the newer name");
         assert_eq!(buf, elf);
         assert_eq!(store.get_kv(BOOT_APP_KEY.as_bytes(), &mut buf), Ok(2));
         assert_eq!(&buf[..2], b"wm");

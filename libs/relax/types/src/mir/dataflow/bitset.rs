@@ -64,6 +64,7 @@ impl<'a> BitRowMut<'a> {
     #[inline] pub fn intersect(&mut self, other: &BitSet) -> bool { self.combine(other, SetOp::Intersect) }
     #[inline] pub fn subtract(&mut self, other: &BitSet) -> bool { self.combine(other, SetOp::Subtract) }
 
+    #[inline(always)]
     fn combine(&mut self, other: &BitSet, op: SetOp) -> bool {
         assert_eq!(self.size, other.size);
         let mut changed = 0;

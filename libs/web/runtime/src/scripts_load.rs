@@ -5,21 +5,19 @@ use crate::csp::{Destination, Inline, Request};
 use crate::session_ext::CorsSetting;
 
 impl PageSession {
-    /// Why the response with `headers` from `url` is no classic script, going by its type alone: by
-    /// that type a document, style sheet, picture or recording, or not JavaScript where the server
-    /// asked for no guessing (`X-Content-Type-Options: nosniff`).
+    /// Apply the Fetch type check to classic scripts, including non-HTTP resources.
     pub(crate) fn refused_script_type(headers: &makepad_web_net::Headers, content_type: Option<&str>, url: &Url) -> Option<String> {
         let extracted = makepad_web_net::MimeType::extract_from_headers(headers)
             .or_else(|| content_type.and_then(makepad_web_net::MimeType::parse));
-        let mime = extracted.as_ref().map(|m| m.essence()).unwrap_or_default();
-        let refused = matches!(mime.as_str(), "text/html" | "application/xhtml+xml" | "text/css" | "text/csv")
-            || extracted.as_ref().is_some_and(|m| m.is_image() || m.is_audio_or_video())
-            || makepad_web_net::has_nosniff(headers) && !extracted.as_ref().is_some_and(makepad_web_net::MimeType::is_javascript);
-        refused.then(|| format!("Cannot execute {url} as a script (Content-Type: {mime})"))
+        makepad_web_net::blocks_script_mime(extracted.as_ref(), makepad_web_net::has_nosniff(headers)).then(|| {
+            let mime = extracted.map(|m| m.essence()).unwrap_or_default();
+            format!("Cannot execute {url} as a script (Content-Type: {mime})")
+        })
     }
 
-    pub(super) fn external_ready(&mut self,id: u64,n: NodeId,events: &mut Events) {
+    pub(crate) fn external_ready(&mut self,id: u64,n: NodeId,events: &mut Events) {
         let Some(result)=self.host.page.script_sources.remove(&id) else {return};
+        self.host.page.render_scripts.remove(&n);
         // HTML "execute the script element": moved out of its preparation-time
         // document (or that document went away), it neither runs nor fires.
         if let Some(prepared) = self.host.modules.classic.prepared_in.remove(&id) {
@@ -29,9 +27,9 @@ impl PageSession {
         let doc = self.document;
         self.host.pinned_nodes.push(n);
         let event=match result {
-            Ok(ExternalScript { source, url, permit }) => {
-                self.run_script(n, &source, Some(&url), events);
-                if let (Some(cache), Some(permit)) = (&self.config.script_cache, permit) { cache.compiled(&permit); }
+            Ok(script) => {
+                self.run_script(n, ClassicScript::External(&script), events);
+                if let (Some(cache), Some(permit)) = (&self.config.script_cache, script.permit) { cache.compiled(&permit); }
                 "load"
             }
             Err(error)=>{
@@ -75,7 +73,7 @@ impl PageSession {
                 if let Some(refused) = Self::refused_script_type(&headers, content_type.as_deref(), &final_url) { return Err(refused); }
                 let (source, encoding) = charset::decode_script(bytes, content_type.as_deref(), script_cs.as_deref());
                 let permit = permit.filter(|_| encoding == charset::Charset::Utf8);
-                Ok(ExternalScript { source, url: final_url.to_string(), permit })
+                Ok(ExternalScript { source, url: final_url.to_string(), permit, muted_errors: !asked_cors && !same_origin_chain })
             }
             _=>Err("Invalid script resource".into()),
         });
@@ -86,7 +84,7 @@ impl PageSession {
                 return;
             }
             self.finish_parser_blocking_script(id, events);
-        } else if let Some(n)=self.host.page.async_scripts.remove(&id) {self.external_ready(id,n,events);}
+        } else if self.host.page.async_scripts.contains_key(&id) { self.run_async_script(AsyncScript::Classic(id), events); }
         else {
             self.drain_ordered(events);
             if self.document == doc && self.host.page.parser.is_none() { self.drain_defer(events); }
@@ -118,35 +116,53 @@ impl PageSession {
         }))
     }
 
-    /// Whether the policies of its document let inline classic script `n` run.
-    pub(super) fn allows_inline_script(&mut self, n: NodeId) -> bool {
-        let (doc, code) = (self.host.owner_document(n), child_text_content(&self.host.page.dom, n));
-        self.host.csp_allows_inline(None, doc, Some(n), Inline::Script, &code)
+    /// Preparation can be queued across script callbacks. Check the original
+    /// document before consulting its policies or reporting a violation.
+    pub(super) fn can_prepare_script(&mut self, options: &ScriptOptions) -> bool {
+        let doc = options.document;
+        if self.host.owner_document(options.node) != doc || !self.host.is_active_doc(doc) || !self.host.scripts_allowed(doc) {
+            return false;
+        }
+        let ScriptInput::Inline(code) = &options.input else { return true };
+        options.kind != ScriptKind::Classic ||
+            self.host.csp_allows_inline(None, doc, Some(options.node), Inline::Script, code)
+    }
+
+    /// If preparation ended before fetching a parser-blocking script, what
+    /// was written after the script can be parsed immediately.
+    pub(super) fn release_unfetched_script(&mut self, n: NodeId) {
+        let page = &mut self.host.page;
+        if page.parser_blocked_on.is_none() && page.blocking_script == Some(n) {
+            page.blocking_script = None;
+            let after = page.pending_writes.remove(&n);
+            if let Some(p) = page.parser.as_mut() {
+                p.script_done();
+                if let Some(after) = after { p.insert_at_cursor(&after); }
+            }
+        }
     }
 
     /// Prepares a script its document's policies allow. A refused external one fails to load; a
     /// refused inline one does nothing.
     pub(super) fn prepare_allowed_script(&mut self, mut options: ScriptOptions, events: &mut Events) {
         let (n, cors) = (options.node, options.cors != CorsSetting::NoCors);
-        if options.kind == ScriptKind::Classic && options.src.is_none() && !self.allows_inline_script(n) { return; }
+        if !self.can_prepare_script(&options) {
+            self.release_unfetched_script(n);
+            return;
+        }
         // One that waits for the parser's fetch slot is checked when it has it.
-        let waits = options.parser && self.host.page.parser_blocked_on.is_some() && options.src.is_some() && !options.asynchronous && !options.defer;
-        if let Some(src) = options.src.as_deref().filter(|src| options.kind == ScriptKind::Classic && !waits && !src.is_empty()) {
-            let doc = self.host.owner_document(n);
+        let waits = options.parser && self.host.page.parser_blocked_on.is_some() && options.input.url().is_some() && !options.asynchronous && !options.defer;
+        if let Some(src) = options.input.url().filter(|src| options.kind == ScriptKind::Classic && !waits && !src.is_empty()) {
+            let doc = options.document;
             self.host.settle_meta_policies(doc);
             let mut url = Url::parse_with_base(src, &self.host.document_base(doc)).ok();
             let upgraded = url.as_mut().is_some_and(|url| self.host.upgrade_insecure(doc, url));
             if url.as_ref().is_some_and(|url| !self.host.csp_allows_script(n, url, false)) {
-                let page = &mut self.host.page;
-                page.pending_script_errors.push_back(n);
-                // The parser does not wait for it, so what was written after it comes next.
-                if page.parser_blocked_on.is_none() && page.blocking_script == Some(n) {
-                    page.blocking_script = None;
-                    if let (Some(p), Some(after)) = (page.parser.as_mut(), page.pending_writes.remove(&n)) { p.insert_at_cursor(&after); }
-                }
+                self.host.page.dom_tasks.push_back(crate::events_extra::DomTask::ScriptError(n));
+                self.release_unfetched_script(n);
                 return;
             }
-            if upgraded { options.src = url.map(|url| url.to_string()); }
+            if upgraded { options.input = ScriptInput::External(url.unwrap().to_string()); }
         }
         self.prepare_script(options, events);
         if cors {
@@ -187,8 +203,10 @@ impl PageSession {
                 crate::frames_nav::complete_frame_stylesheet(self, iframe_id, load_id, &url, refused, events);
             }
             _ => {
+                let sheet = matches!(kind, ResourceKind::Stylesheet { .. }).then(|| url.to_string());
                 let url = if allowed { url } else { crate::csp::refused_url() };
-                self.fetch_subresource_for(doc, kind, url, cors, events);
+                let sent = self.fetch_subresource_for(doc, kind, url, cors, events);
+                if let Some(url) = sheet.filter(|_| !sent) { self.host.sheet_not_sent(&url); }
             }
         }
     }
@@ -234,12 +252,13 @@ impl PageSession {
         }, None))
     }
 
-    pub(super) fn finish_parser_blocking_script(&mut self, id: u64, events: &mut Events) {
+    pub(crate) fn finish_parser_blocking_script(&mut self, id: u64, events: &mut Events) {
+        if !self.takes_script(ScriptQueue::Document) { return; }
         let doc = self.document;
         self.host.page.parser_blocked_on=None;
         let finished = self.host.page.blocking_script.take();
         let after_writes = finished.and_then(|n| self.host.page.pending_writes.remove(&n));
-        if let Some(n)=finished {self.external_ready(id,n,events);}
+        if let Some(n)=finished { self.external_ready(id,n,events); }
         if self.document != doc { return; }
         while self.host.page.parser_blocked_on.is_none() {
             let Some(next) = self.host.page.written_scripts.pop_front() else { break };
@@ -260,11 +279,12 @@ impl PageSession {
     }
 
     pub(crate) fn resume_style_blocked(&mut self, events: &mut Events) {
+        if matches!(self.host.page.style_blocked, Some(StyleBlocked::Inline(_))) && !self.takes_script(ScriptQueue::Document) { return; }
         match self.host.page.style_blocked.take() {
-            Some(StyleBlocked::Inline(n)) => {
+            Some(StyleBlocked::Inline((n, code))) => {
                 let doc = self.document;
                 if self.host.page.dom.node(n).is_some() && self.host.owner_document(n) == self.host.page.doc {
-                    self.prepare_script(ScriptOptions::new(&self.host, n, true), events);
+                    self.run_script(n, ClassicScript::Inline(&code), events);
                 }
                 if self.document != doc || self.host.page.parser_blocked_on.is_some() { return; }
                 if let Some(p) = self.host.page.parser.as_mut() { p.script_done(); }
@@ -282,17 +302,17 @@ impl PageSession {
         self.host.page.draining_ordered = true;
         let doc = self.document;
         while self.document == doc && self.pending.is_none() {
-            match self.host.page.ordered_scripts.front().copied() {
-                Some(DeferItem::Classic { script_id,node }) if self.host.page.script_sources.contains_key(&script_id) => {
-                    self.host.page.ordered_scripts.pop_front();
-                    self.external_ready(script_id,node,events);
-                }
+            let Some(next) = self.host.page.ordered_scripts.front().copied() else { break };
+            let ready = match next {
+                DeferItem::Classic { script_id,.. } => self.host.page.script_sources.contains_key(&script_id),
                 // A frame document's graph may wait here too; a frame that went away took it along.
-                Some(DeferItem::Module { graph_id,.. }) if self.host.module_graph_ready(graph_id) != Some(false) => {
-                    self.host.page.ordered_scripts.pop_front();
-                    if self.host.module_graph_ready(graph_id).is_some() { self.run_graph(graph_id,events); }
-                }
-                _ => break,
+                DeferItem::Module { graph_id,.. } => self.host.module_graph_ready(graph_id) != Some(false),
+            };
+            if !ready || !self.takes_script(ScriptQueue::Ordered) { break; }
+            self.host.page.ordered_scripts.pop_front();
+            match next {
+                DeferItem::Classic { script_id,node } => self.external_ready(script_id,node,events),
+                DeferItem::Module { graph_id,.. } => if self.host.module_graph_ready(graph_id).is_some() { self.run_graph(graph_id,events); },
             }
         }
         if self.document == doc { self.host.page.draining_ordered = false; }
@@ -303,21 +323,21 @@ impl PageSession {
         self.host.modules.draining_defer = true;
         let doc = self.document;
         while self.document == doc && self.pending.is_none() && self.host.page.parser.is_none() && !self.host.modules.evaluating_defer {
+            let Some(next) = self.host.page.defer_queue.front().copied() else { break };
             // Deferred scripts wait for script-blocking style sheets; the id is unused.
-            if !self.host.page.defer_queue.is_empty() && self.script_blocking_sheet_pending() {
+            if self.script_blocking_sheet_pending() {
                 self.host.page.style_blocked.get_or_insert(StyleBlocked::External(0));
                 break;
             }
-            match self.host.page.defer_queue.front().copied() {
-                Some(DeferItem::Classic { script_id, node }) if self.host.page.script_sources.contains_key(&script_id) => {
-                    self.host.page.defer_queue.pop_front();
-                    self.external_ready(script_id,node,events);
-                }
-                Some(DeferItem::Module { graph_id, node }) if self.host.modules.is_ready(graph_id) => {
-                    self.host.page.defer_queue.pop_front();
-                    self.run_deferred_module(graph_id,node,events);
-                }
-                _ => break,
+            let ready = match next {
+                DeferItem::Classic { script_id, .. } => self.host.page.script_sources.contains_key(&script_id),
+                DeferItem::Module { graph_id, .. } => self.host.modules.is_ready(graph_id),
+            };
+            if !ready || !self.takes_script(ScriptQueue::Document) { break; }
+            self.host.page.defer_queue.pop_front();
+            match next {
+                DeferItem::Classic { script_id, node } => self.external_ready(script_id,node,events),
+                DeferItem::Module { graph_id, node } => { self.run_deferred_module(graph_id,node,events); }
             }
         }
         if self.document == doc { self.host.modules.draining_defer = false; }
@@ -325,28 +345,25 @@ impl PageSession {
 
     pub(crate) fn finish_parsing_events(&mut self,events: &mut Events) {
         let doc = self.document;
-        // A handler may insert another empty script. Give that element its
-        // own turn and leave pending elements rooted until dispatch.
-        for _ in 0..self.host.page.pending_script_errors.len() {
-            if self.pending.is_some() { return; }
-            let node = self.host.page.pending_script_errors.pop_front().unwrap();
-            self.fire_node(node,"error","Event",false,false,Default::default(),events);
+        if !self.host.page.dom_tasks.is_empty() && self.pending.is_none() {
+            self.microtasks(events);
             if self.document != doc { return; }
         }
         if self.pending.is_some() || self.document==0 || self.host.ready_state!=ReadyState::Interactive || !self.host.page.defer_queue.is_empty() || self.host.modules.evaluating_defer {return;}
         if !self.host.page.dom_content_loaded {
             self.host.page.dom_content_loaded=true;
             self.host.page.timing.dcl_start(self.host.clock.now());
-            self.fire(Some(self.host.page.doc),"DOMContentLoaded","Event",true,false,Default::default(),events);
+            self.fire_content_loaded(self.host.page.doc, events);
             if self.document == doc { self.host.page.timing.dcl_end(self.host.clock.now()); }
         }
-        if self.document != doc || self.pending.is_some() { return; }
-        if self.outstanding==0 && self.host.page.ordered_scripts.is_empty() && !self.host.modules.has_script_loads() {
+        if self.document != doc || self.pending.is_some() || self.host.documents.open_parsers.contains_key(&self.host.page.doc)
+            || !self.host.page.dom_content_loaded { return; }
+        if self.outstanding==0 && !self.async_script_waits() && self.host.page.ordered_scripts.is_empty() && !self.host.modules.has_script_loads() {
             // This transition also latches window.load for this document:
             // later resource completions no longer enter the Interactive arm.
             self.host.ready_state=ReadyState::Complete;
             self.host.page.timing.complete(self.host.clock.now());
-            self.fire(Some(self.host.page.doc),"readystatechange","Event",false,false,Default::default(),events);
+            self.fire_readiness_change(self.host.page.doc, DocumentPhase::Loaded, events);
             if self.document != doc || self.pending.is_some() { return; }
             self.host.page.timing.load_start(self.host.clock.now());
             self.fire(None,"load","Event",false,false,Default::default(),events);
@@ -376,20 +393,37 @@ impl PageSession {
         let mut resources = 0usize;
         while self.document == doc {
             self.host.reconcile_dom();
+            // Passive loads have no turn of their own in between: take those in front out of the
+            // queue together. Nothing withdraws one from it.
+            let passive = self.host.actions.iter().take(MAX_RESOURCE_ACTIONS_PER_TURN.saturating_sub(resources))
+                .take_while(|a| matches!(a, HostAction::Resource(..))).count();
+            if passive > 1 {
+                resources += passive;
+                for action in self.host.actions.drain(..passive).collect::<Vec<_>>() {
+                    let HostAction::Resource(kind, url) = action else { unreachable!("counted above") };
+                    self.load_resource(kind, url, events);
+                    if self.document != doc { break; }
+                    // A refused load may have told script, which may have changed the page.
+                    if self.host.page.generation != Some(self.host.page.dom.generation()) { self.host.reconcile_dom(); }
+                }
+                continue;
+            }
             let Some(first) = self.host.actions.first() else { break };
             if matches!(first,HostAction::Resource(..)) {
                 resources += 1;
                 if resources > MAX_RESOURCE_ACTIONS_PER_TURN {
                     // Only the loads go; scripts, fetches and navigations queued with them still run.
-                    let mut fonts = Vec::new();
+                    let (mut fonts, mut sheets) = (Vec::new(), Vec::new());
                     self.host.actions.retain(|a| match a {
                         HostAction::Resource(ResourceKind::Font { face_id },_) => { fonts.push(*face_id); false }
+                        HostAction::Resource(ResourceKind::Stylesheet { .. }, url) => { sheets.push(url.to_string()); false }
                         HostAction::Resource(..) => false,
                         _ => true,
                     });
                     if resources == MAX_RESOURCE_ACTIONS_PER_TURN + 1 {
                         self.host.console(2,"Resource loads left out: more than 1024 in one turn".into());
                     }
+                    for url in sheets { self.host.sheet_not_sent(&url); }
                     for face_id in fonts { self.font_arrived(face_id,Err("resource limit".into()),events); }
                     continue;
                 }
@@ -403,7 +437,9 @@ impl PageSession {
                 for action in std::mem::take(&mut self.host.actions) {
                     if self.nav_id != nav { break; }
                     match action {
+                        HostAction::Resource(ResourceKind::Stylesheet { .. }, url) => self.host.sheet_not_sent(&url.as_str()),
                         HostAction::JsFetch(job) => fetches.push(job.id),
+                        HostAction::AbortFetches(ids) => fetches.extend(ids),
                         HostAction::ModuleFetch { url_id, .. } => self.module_arrived(url_id,Err("Host action limit exceeded".into()),events),
                         HostAction::ModuleAdvance => self.advance_module_graphs(events),
                         HostAction::ModuleDeferContinue => self.drain_defer(events),
@@ -421,13 +457,19 @@ impl PageSession {
                 HostAction::Resource(kind,url)=>self.load_resource(kind,url,events),
                 HostAction::RunDynamicScript(script)=>self.prepare_allowed_script(script,events),
                 HostAction::JsFetch(job) => self.submit_js_fetch(job, events),
+                HostAction::AbortFetches(ids) => self.cancel_js_fetches(ids, "Document loading stopped"),
                 HostAction::ModuleFetch { url_id, url, credentials, blocks_load, blob } => self.submit_module_fetch(url_id,url,credentials,blocks_load,blob,events),
                 HostAction::ModuleAdvance => self.advance_module_graphs(events),
                 HostAction::ModuleDeferContinue => self.drain_defer(events),
                 HostAction::ModuleFrameProgress(doc) => self.frame_module_progress(doc, events),
                 HostAction::FrameNavigate(iframe) => self.navigate_iframe(iframe, events),
-                HostAction::FrameNavigateUrl(iframe, url) => self.navigate_iframe_url(iframe, url, events),
+                HostAction::FrameNavigateUrl { iframe, source, url } => {
+                    if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) { frame.nav_source = Some(source); }
+                    self.navigate_iframe_url(iframe, url, events);
+                }
                 HostAction::FrameReload(iframe) => self.reload_frame(iframe, events),
+                HostAction::WrittenFrameScript { doc, serial, script } => self.continue_written_frame(doc, serial, Some(script), events),
+                HostAction::FrameDocumentClosed { doc, serial } => self.continue_written_frame(doc, serial, None, events),
                 HostAction::FrameLoadRelease => { self.outstanding = self.outstanding.saturating_sub(1); }
                 HostAction::FramePushState(iframe) => self.push_frame_state(iframe, events),
                 HostAction::WindowStop(frame) => crate::frames_nav::stop_window(self, frame),

@@ -154,7 +154,7 @@ fn a_public_page_reaches_no_local_or_private_address_by_any_transport() {
         // goes to the transport behind it.
         let mut inner = MockTransport::default();
         let page = url("https://public.example/");
-        inner.insert("GET", &page, RawHttpResponse { headers: vec![("Alt-Svc".into(), format!("h3=\":{h3_port}\""))], ..RawHttpResponse::new(200, "tcp") });
+        inner.insert("GET", &page, RawHttpResponse { headers: vec![("Alt-Svc".into(), format!("h3=\":{h3_port}\"").into())], ..RawHttpResponse::new(200, "tcp") });
         let h3 = AltSvcTransport::new(inner).with_resolver(move |_, port| Ok(vec![SocketAddr::new(ip, port)]));
         with_initiator(AddressSpace::Public, || for _ in 0..2 {
             assert_eq!(h3.round_trip(&get("https://public.example/"), &limits).unwrap().body, b"tcp");
@@ -166,9 +166,10 @@ fn a_public_page_reaches_no_local_or_private_address_by_any_transport() {
     assert!(targets.len() >= 6);
     assert_eq!(watched.connections(), 0, "a refused connection was opened");
     assert_eq!(datagrams.recv(&mut [0; 64]).unwrap_err().kind(), ErrorKind::WouldBlock, "a refused datagram was sent");
-    // Keep the allowed connection alive until the listener accepts it.
+    // The allowed one arrives. Its connect may return before the listener has it, so wait for it.
     let allowed = with_initiator(AddressSpace::Local, || SocketWsTransport.connect(&url(&format!("ws://127.0.0.1:{port}/")), WAIT).unwrap());
-    assert_eq!(watched.connections(), 1);
+    watched.0.accept().unwrap();
+    assert_eq!(watched.connections(), 0);
     drop(allowed);
 }
 
@@ -323,7 +324,7 @@ fn redirects_and_preflights_are_held_to_the_same_addresses() {
     impl NetTransport for Redirects {
         fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
             if req.url.origin() != origin(PUBLIC_PAGE) { return self.1.round_trip(req, limits); }
-            Ok(RawHttpResponse { headers: vec![("Location".into(), self.0.clone())], ..RawHttpResponse::new(302, "") })
+            Ok(RawHttpResponse { headers: vec![("Location".into(), self.0.as_str().into())], ..RawHttpResponse::new(302, "") })
         }
     }
     let watched = Watched::new();

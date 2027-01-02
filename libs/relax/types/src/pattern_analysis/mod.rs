@@ -674,11 +674,11 @@ impl<'a> Cx<'a> {
                 if !self.type_marked_structural(t) { self.not_structural(t, pos); return; }
                 let Some(a) = self.tcx.adts.get(&d) else { return };
                 if a.is_union { return; }
-                let Some(branches) = v.try_to_branch() else { return };
+                let Some(branches) = v.try_to_branch(&self.tcx.tys) else { return };
                 let branches: Vec<crate::consts::Value> = match branches.iter().map(|c| child(self, c)).collect::<Option<_>>() { Some(b) => b, None => return };
                 let (vi, fields): (usize, &[crate::consts::Value]) = if a.is_enum {
                     let Some((first, rest)) = branches.split_first() else { return };
-                    let Some(l) = first.valtree.try_to_leaf() else { return };
+                    let Some(l) = first.valtree.try_to_leaf(&self.tcx.tys) else { return };
                     (l.to_bits(l.size()) as usize, rest)
                 } else { (0, &branches[..]) };
                 let tys = self.variant_field_tys(d, vi as u32, args);
@@ -686,7 +686,7 @@ impl<'a> Cx<'a> {
             }
             // NaN equals nothing: no pattern (const_to_pat NaNPattern)
             TyKind::Float(p) => {
-                if let Some(l) = v.try_to_leaf() {
+                if let Some(l) = v.try_to_leaf(&self.tcx.tys) {
                     let bits = l.to_bits(l.size());
                     let nan = if p == Prim::F32 { f32::from_bits(bits as u32).is_nan() } else if p == Prim::F64 { f64::from_bits(bits as u64).is_nan() } else { false };
                     if nan {
@@ -698,12 +698,12 @@ impl<'a> Cx<'a> {
             }
             TyKind::Ref(_, inner, _) => { let inner = self.reveal(inner); self.structural_walk(v, inner, pos, depth + 1) }
             TyKind::Tuple(l) => {
-                let Some(branches) = v.try_to_branch() else { return };
+                let Some(branches) = v.try_to_branch(&self.tcx.tys) else { return };
                 let tys: Vec<TyId> = self.tcx.tys.list(l).to_vec();
                 for (c, ft) in branches.iter().zip(tys) { if let Some(f) = child(self, c) { self.structural_walk(&f.valtree, ft, pos, depth + 1); } }
             }
             TyKind::Array(e, _) | TyKind::Slice(e) => {
-                let Some(branches) = v.try_to_branch() else { return };
+                let Some(branches) = v.try_to_branch(&self.tcx.tys) else { return };
                 for c in branches.iter() { if let Some(f) = child(self, c) { self.structural_walk(&f.valtree, e, pos, depth + 1); } }
             }
             _ => {}
@@ -715,7 +715,7 @@ impl<'a> Cx<'a> {
         if !matches!(self.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_)) {
             return None;
         }
-        let leaf = self.const_value(d, key, t)?.try_to_leaf()?;
+        let leaf = self.const_value(d, key, t)?.try_to_leaf(&self.tcx.tys)?;
         Some(leaf.to_bits(leaf.size()))
     }
 
@@ -759,7 +759,7 @@ impl<'a> Cx<'a> {
         let child = |cx: &Self, c: &crate::consts::Const| c.try_to_value(&cx.tcx.tys);
         match self.kind(t) {
             TyKind::Bool | TyKind::Char | TyKind::Int(_) => {
-                let leaf = v.try_to_leaf()?;
+                let leaf = v.try_to_leaf(&self.tcx.tys)?;
                 let c = self.scalar_ctor(t, leaf.to_bits(leaf.size()))?;
                 Some(self.push(c, Vec::new(), 0, t, pos))
             }
@@ -769,14 +769,14 @@ impl<'a> Cx<'a> {
                 Some(self.push(Ctor::Ref, vec![(0, f)], 1, t, pos))
             }
             TyKind::Str => {
-                let bytes: Vec<u8> = v.try_to_branch()?.iter().map(|c| {
-                    let l = child(self, c)?.valtree.try_to_leaf()?;
+                let bytes: Vec<u8> = v.try_to_branch(&self.tcx.tys)?.iter().map(|c| {
+                    let l = child(self, c)?.valtree.try_to_leaf(&self.tcx.tys)?;
                     Some(l.to_bits(l.size()) as u8)
                 }).collect::<Option<_>>()?;
-                Some(self.push(Ctor::Str(String::from_utf8(bytes).ok()?), Vec::new(), 0, t, pos))
+                Some(self.push(Ctor::Str(self.prog.syms.intern_late(std::str::from_utf8(&bytes).ok()?)), Vec::new(), 0, t, pos))
             }
             TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Array(..) | TyKind::Slice(_) => {
-                let branches: Vec<crate::consts::Value> = v.try_to_branch()?.iter().map(|c| child(self, c)).collect::<Option<_>>()?;
+                let branches: Vec<crate::consts::Value> = v.try_to_branch(&self.tcx.tys)?.iter().map(|c| child(self, c)).collect::<Option<_>>()?;
                 let (ctor, arity, fields): (Ctor, usize, &[crate::consts::Value]) = match self.kind(t) {
                     TyKind::Tuple(l) => (Ctor::Struct, self.tcx.tys.list(l).len(), &branches[..]),
                     TyKind::Adt(ad, _, _) => {
@@ -786,7 +786,7 @@ impl<'a> Cx<'a> {
                         }
                         if a.is_enum {
                             let (first, rest) = branches.split_first()?;
-                            let l = first.valtree.try_to_leaf()?;
+                            let l = first.valtree.try_to_leaf(&self.tcx.tys)?;
                             let vi = l.to_bits(l.size()) as u32;
                             (Ctor::Variant(vi), a.variants.get(vi as usize)?.fields.len(), rest)
                         } else {
@@ -880,7 +880,7 @@ impl<'a> Cx<'a> {
                 if !matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst) { return None; }
                 let t = self.tcx.type_of(self.prog, d).ok()?;
                 let TyKind::Float(p) = self.kind(t) else { return None };
-                let leaf = self.const_value(d, e.0, t)?.try_to_leaf()?;
+                let leaf = self.const_value(d, e.0, t)?.try_to_leaf(&self.tcx.tys)?;
                 let bits = leaf.to_bits(leaf.size());
                 match p { Prim::F32 => Some(f32::from_bits(bits as u32) as f64), Prim::F64 => Some(f64::from_bits(bits as u64)), _ => None }
             }
@@ -897,7 +897,7 @@ impl<'a> Cx<'a> {
             (ExprKind::Lit(LitKind::Str | LitKind::RawStr), TyKind::Ref(_, inner, _)) if matches!(self.kind(inner), TyKind::Str) => {
                 // `&str` literals: a `&` around the `str` constant
                 let s = crate::lit::unescape_str(std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(literal))).ok()?);
-                let f = self.push(Ctor::Str(s), Vec::new(), 0, inner, pos);
+                let f = self.push(Ctor::Str(self.prog.syms.intern_late(&s)), Vec::new(), 0, inner, pos);
                 return Some(self.push(Ctor::Ref, vec![(0, f)], 1, t, pos));
             }
             (ExprKind::Lit(LitKind::ByteStr), TyKind::Ref(_, inner, _)) => {
@@ -1111,7 +1111,7 @@ impl<'a> Cx<'a> {
     pub fn print_witness(&self, w: &WitnessPat) -> String {
         match &w.ctor {
             Ctor::Bool(b) => b.to_string(),
-            Ctor::Str(s) => format!("{:?}", s),
+            Ctor::Str(s) => format!("{:?}", self.prog.syms.str(*s)),
             Ctor::IntRange(r) => self.print_range(r, w.ty),
             Ctor::Struct | Ctor::Variant(_) | Ctor::UnionField => {
                 let fields: Vec<(String, bool)> = w.fields.iter().map(|f| (self.print_witness(f), Self::would_print_as_wildcard(f))).collect();

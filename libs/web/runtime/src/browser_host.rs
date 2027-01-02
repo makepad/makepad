@@ -8,6 +8,7 @@ use crate::context_fork::{
     RetentionPressureReport,
 };
 use crate::site_wire::SiteLoad;
+use crate::web_apis::shows_as;
 use crate::{
     BrowserServicesHandle, CommittedFrame, PageSession, ProfileId, RuntimeEvent,
     SiteCommand, SiteError, SiteEvent, SiteKey, SiteQuery, SiteReply, SiteTransport,
@@ -267,6 +268,14 @@ pub struct TabSpec {
     pub dpi: f32,
     pub dark: bool,
     pub visible: bool,
+}
+
+impl TabSpec {
+    /// These settings for a tab at another address.
+    fn at(&self, initial_url: String) -> Self {
+        let Self { initial_url: _, viewport, dpi, dark, visible } = *self;
+        Self { initial_url, viewport, dpi, dark, visible }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -958,7 +967,6 @@ impl Context {
             SiteEvent::Runtime { event: RuntimeEvent::OpenUrl { url, new_tab, mut initiator }, .. } => {
                 if tab.embed.is_some() || !tab.origin.same_origin(&initiator.origin) { return Ok(()); }
                 let group = tab.key.coop_group;
-                let origin = tab.origin.to_string();
                 let proxy = initiator.popup_proxy_id;
                 if initiator.popup_action != crate::PopupAction::Open {
                     let Some((target, remote)) = proxy.and_then(|id| self.groups.get(&group)?.route(tab_id, id)) else { return Ok(()) };
@@ -969,41 +977,41 @@ impl Context {
                         crate::PopupAction::Focus | crate::PopupAction::Close => {}
                         action => {
                             if let crate::PopupAction::Message { target_origin, .. } = action {
-                                if target_origin != "*" && target_origin != &dest.origin.to_string() { return Ok(()); }
+                                if target_origin != "*" && !shows_as(&dest.origin, target_origin) { return Ok(()); }
                             }
                             self.processes[&dest.key].transport.send(SiteCommand::Popup {
-                                tab_id: dest.summary.root_frame_id.0, proxy: remote, origin, action: action.clone(),
+                                tab_id: dest.summary.root_frame_id.0, proxy: remote, origin: tab.origin.to_string(), action: action.clone(),
                             })?;
                             if *action == crate::PopupAction::Sever {
                                 self.groups.get_mut(&group).unwrap().remove(tab_id);
-                                let old = self.tabs[&tab_id].key.clone();
-                                let mut key = old.clone();
-                                key.coop_group = host.id()?;
-                                let renderer = self.processes.remove(&old).unwrap();
+                                let group = host.id()?;
+                                let key = &mut self.tabs.get_mut(&tab_id).unwrap().key;
+                                let renderer = self.processes.remove(key).unwrap();
+                                key.coop_group = group;
                                 self.processes.insert(key.clone(), renderer);
-                                self.tabs.get_mut(&tab_id).unwrap().key = key;
                             }
                         }
                     }
                     return Ok(());
                 }
                 let group = if new_tab && initiator.noopener { host.id()? } else { group };
-                let name = initiator.target.clone();
                 let target = if !new_tab { tab_id } else {
-                    self.groups.get(&group).and_then(|g| g.named(&name)).unwrap_or(TabHandle(host.id()?))
+                    self.groups.get(&group).and_then(|g| g.named(&initiator.target)).unwrap_or(TabHandle(host.id()?))
                 };
                 if new_tab && !initiator.noopener {
                     initiator.opener_group_id = Some(group);
                     initiator.opener_tab_id = Some(tab_id.0);
                 }
-                let spec = TabSpec { initial_url: url.clone(), ..tab.spec.clone() };
+                let spec = tab.spec.at(url.clone());
+                // Only a popup the opener can reach is registered, under its name.
+                let named = proxy.filter(|_| new_tab).map(|proxy| (proxy, initiator.target.clone()));
                 let load = SiteLoad::Navigate { url: url.clone(), initiator: Some(initiator) };
                 // Until its response policy is known, a popup must not share
                 // the opener's process. A COOP split can then rekey it in place.
                 let nonce = if new_tab { host.id()? } else { tab.key.sandbox_nonce };
                 host.place(self, target, spec, Some(load), group, nonce)?;
                 if !new_tab { return Ok(()); }
-                if let Some(proxy) = proxy {
+                if let Some((proxy, name)) = named {
                     self.groups.entry(group).or_insert_with(|| crate::BrowsingContextGroup::new(group))
                         .register(tab_id, target, proxy, &name);
                 }
@@ -1021,7 +1029,7 @@ impl Context {
                 };
                 if let Some(to) = destination {
                     let target = self.tab(to)?;
-                    if message.target_origin == "*" || target.origin.to_string() == message.target_origin {
+                    if message.target_origin == "*" || shows_as(&target.origin, &message.target_origin) {
                         self.processes[&target.key].transport.send(SiteCommand::DeliverFrameMessage {
                             tab_id: target.summary.root_frame_id.0, nav_epoch: target.latest.as_ref().map_or(1, |f| f.nav_epoch),
                             source: message.child.is_none().then_some(wt::SurfaceId(wire_id)),
@@ -1049,7 +1057,7 @@ impl Context {
                 if tab.embed.is_some() || command_seq < tab.navigation_command_seq { return Ok(()); }
                 let Some(load) = tab.responses.navigation(load) else { return Ok(()) };
                 let Some(initial_url) = load.url(&tab.history) else { return Ok(()) };
-                let spec = TabSpec { initial_url, ..tab.spec.clone() };
+                let spec = tab.spec.at(initial_url);
                 let (group, nonce) = (tab.key.coop_group, tab.key.sandbox_nonce);
                 host.place(self, tab_id, spec, Some(load), group, nonce)?;
                 return Ok(());
@@ -1651,7 +1659,7 @@ impl<const I: bool> BrowserContext<I> {
             }
         }
         self.broker.bind_frame(c.id, tab, frame)?;
-        if let Origin::Tuple { host, .. } = &origin { c.profile.cookie_hosts.lock().unwrap().insert(host.clone()); }
+        if let Origin::Tuple { host, .. } = &origin { c.profile.cookie_hosts.lock().unwrap().insert(host.to_string()); }
         c.routes.insert(frame, tab);
         c.processes.insert(key.clone(), renderer);
         let summary = TabSummary {
@@ -1667,7 +1675,7 @@ impl<const I: bool> BrowserContext<I> {
         frames: Vec<crate::site_wire::EmbeddedFrameRequest>) -> Result<(), HostError> {
         let t = c.tab(parent)?;
         let url = Url::parse(&t.summary.url).map_err(|_| invalid_reply("iframe parent"))?;
-        let (wire, group, spec) = (t.summary.root_frame_id.0, t.key.coop_group, t.spec.clone());
+        let (wire, group, spec) = (t.summary.root_frame_id.0, t.key.coop_group, t.spec.at(String::new()));
         let renderer = c.processes[&t.key].clone();
         let responses = t.responses.clone();
         let mut existing: HashMap<_, _> = c.tabs.iter().filter_map(|(&id, tab)|
@@ -1687,7 +1695,7 @@ impl<const I: bool> BrowserContext<I> {
             let child = TabHandle(self.id()?);
             let embed = Embed { parent, request: f.request };
             // A nested A -> B -> A cannot share the root's renderer settings.
-            self.place_frame(c, child, TabSpec { initial_url, viewport: f.viewport, ..spec.clone() },
+            self.place_frame(c, child, TabSpec { viewport: f.viewport, ..spec.at(initial_url) },
                 Some(load), group, self.id()?, Some(embed))?;
             let surface_id = wt::SurfaceId(c.tab(child)?.summary.root_frame_id.0);
             if let Err(err) = renderer.transport.send(SiteCommand::BindSurface { tab_id: wire, nav_epoch: epoch,
@@ -1771,7 +1779,7 @@ impl<const I: bool> BrowserContext<I> {
                     return Err(HostError::NotAuthorized("stale history target".into()));
                 }
                 if owns_history(&t.origin, &t.spec.initial_url, &entry.url) { return Ok(false); }
-                let spec = TabSpec { initial_url: entry.url.clone(), ..t.spec.clone() };
+                let spec = t.spec.at(entry.url.clone());
                 self.place(c, tab, spec, Some(SiteLoad::Traverse(index)), t.key.coop_group, t.key.sandbox_nonce)?;
                 Ok(true)
             })?;
@@ -2084,7 +2092,7 @@ impl<const I: bool> BrowserHost for BrowserContext<I> {
             c.drain(self)?;
             let t = c.tab(tab)?;
             t.check(t.summary.root_frame_id)?;
-            let spec = TabSpec { initial_url: url, ..t.spec.clone() };
+            let spec = t.spec.at(url);
             self.place(c, tab, spec, None, t.key.coop_group, t.key.sandbox_nonce)?;
             Ok(())
         })
@@ -2275,7 +2283,7 @@ impl<const I: bool> BrowserHost for BrowserContext<I> {
             };
             let t = c.tab(target)?;
             if doc != t.document() { return Ok(Err(WebMcpErrorCode::StaleDocument)); }
-            if call.expected_origin != t.origin.to_string() { return Ok(Err(WebMcpErrorCode::OriginMismatch)); }
+            if !shows_as(&t.origin, &call.expected_origin) { return Ok(Err(WebMcpErrorCode::OriginMismatch)); }
             if !c.webmcp_allowed(target)? { return Ok(Err(WebMcpErrorCode::PermissionDenied)); }
             let process = &c.processes[&t.key];
             let peer = AuthenticatedPeer { context_id: ctx, process_incarnation: process.id };

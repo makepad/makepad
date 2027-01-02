@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 mod adler32;
 mod crc32;
 mod decompress;

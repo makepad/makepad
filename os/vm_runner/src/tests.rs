@@ -17,16 +17,16 @@ fn warm_gate_requires_a_verdict_even_with_pool_timings() {
     assert_eq!(metrics.pool_link_ms, Some(65));
     assert_eq!(metrics.frame1_ms, Some(6000));
     assert_eq!(metrics.hydration_ms, None);
-    assert!(!metrics.ready(true) && !metrics.warm_hit);
-    assert!(metrics.check(Some(6), true).is_err());
-    assert_eq!(metrics.check(Some(6), false), Ok(()));
-    assert!(metrics.check(Some(5), false).is_err());
+    assert!(!metrics.ready(ExpectLaunch::Strict) && !metrics.warm_hit);
+    assert!(metrics.check(Some(6), ExpectLaunch::Strict).is_err());
+    assert_eq!(metrics.check(Some(6), ExpectLaunch::Any), Ok(()));
+    assert!(metrics.check(Some(5), ExpectLaunch::Any).is_err());
     sink.push(HIT.as_bytes());
     sink.push(b"\r\n");
-    assert_eq!(sink.metrics().check(Some(6), true), Ok(()));
+    assert_eq!(sink.metrics().check(Some(6), ExpectLaunch::Strict), Ok(()));
     sink.push(b"[jit-boot] makepad-wm: front requested (Some(Slot(77)))\n");
     assert_eq!(sink.metrics().missing_slots, 1);
-    assert!(sink.metrics().check(Some(6), true).is_err());
+    assert!(sink.metrics().check(Some(6), ExpectLaunch::Strict).is_err());
 }
 
 const HIT: &str = "relax-pool-launch v1 hit gen=9 required=17 linked=17 missing=0 compiled=0 \
@@ -43,8 +43,8 @@ fn zero_duration_is_measured_without_background_hydration() {
     let profile = boot_log(&PROFILE.replace("65ms", "0ms").replace("6000", "0"));
     assert_eq!(profile.launch, None);
     assert_eq!(profile.pool_link_ms, Some(0));
-    assert_eq!(profile.check(Some(0), false), Ok(()));
-    assert!(profile.check(Some(0), true).is_err());
+    assert_eq!(profile.check(Some(0), ExpectLaunch::Any), Ok(()));
+    assert!(profile.check(Some(0), ExpectLaunch::Strict).is_err());
 
     for front in [FrontStatus::NotNeeded, FrontStatus::Pending, FrontStatus::Ready] {
         let line = HIT.replace("ready", front.as_str());
@@ -53,8 +53,8 @@ fn zero_duration_is_measured_without_background_hydration() {
             version: 1, miss: None, generation: 9, required: 17, linked: 17, missing: 0,
             compiled: 0, demand: 0, urgent: 0, front, first_present_us: Some(0), elapsed_us: 0,
         })));
-        assert!(m.ready(true) && m.warm_hit);
-        assert_eq!(m.check(Some(0), true), Ok(()));
+        assert!(m.ready(ExpectLaunch::Strict) && m.warm_hit);
+        assert_eq!(m.check(Some(0), ExpectLaunch::Strict), Ok(()));
     }
 }
 
@@ -64,9 +64,9 @@ fn first_present_deadline_uses_exact_pool_time_even_with_profile_frames() {
         let line = HIT.replace("present_us=0", &format!("present_us={time}"));
         for log in [format!("{PROFILE}{line}"), format!("{line}\n{PROFILE}")] {
             let m = boot_log(&log);
-            assert_eq!(m.check(Some(6), true).is_ok(), pass, "{line}");
-            assert_eq!(m.check(Some(6), false).is_ok(), pass, "{line}");
-            assert_eq!(m.check(None, true), Ok(()));
+            assert_eq!(m.check(Some(6), ExpectLaunch::Strict).is_ok(), pass, "{line}");
+            assert_eq!(m.check(Some(6), ExpectLaunch::Any).is_ok(), pass, "{line}");
+            assert_eq!(m.check(None, ExpectLaunch::Strict), Ok(()));
         }
     }
 }
@@ -77,8 +77,8 @@ fn fast_fallback_and_partial_launches_never_pass_strict_warm() {
         let line = HIT.replace("hit", &format!("miss={}", reason.as_str())).replace("present_us=0", "present_us=1");
         let m = boot_log(&format!("{PROFILE}{line}"));
         assert_eq!(m.launch.unwrap().unwrap().miss, Some(reason));
-        assert!(m.check(Some(6), true).unwrap_err().contains(reason.as_str()));
-        assert_eq!(m.check(Some(6), false), Ok(()));
+        assert!(m.check(Some(6), ExpectLaunch::Strict).unwrap_err().contains(reason.as_str()));
+        assert_eq!(m.check(Some(6), ExpectLaunch::Any), Ok(()));
     }
     for (from, to) in [
         ("hit", "miss=cold-store"), ("gen=9", "gen=0"), ("linked=17", "linked=16"),
@@ -89,10 +89,41 @@ fn fast_fallback_and_partial_launches_never_pass_strict_warm() {
         for log in [line.clone(), format!("{HIT}\n{line}\n{PROFILE}{HIT}")] {
             let m = boot_log(&log);
             assert_eq!(m.launch, Some(Ok(LaunchVerdict::parse(&line).unwrap())));
-            assert!(m.ready(true) && !m.warm_hit, "{line}");
-            assert!(m.check(Some(6), true).is_err(), "{line}");
-            assert!(m.check(None, true).is_err(), "{line}");
+            assert!(m.ready(ExpectLaunch::Strict) && !m.warm_hit, "{line}");
+            assert!(m.check(Some(6), ExpectLaunch::Strict).is_err(), "{line}");
+            assert!(m.check(None, ExpectLaunch::Strict).is_err(), "{line}");
         }
+    }
+}
+
+#[test]
+fn stored_launches_may_link_on_demand_and_nothing_else() {
+    let linked = HIT.replace("demand=0", "demand=5");
+    let waits = "[boot-prof] jit-warm: compiled=0 demand_compiles=5";
+    for log in [HIT.to_string(), linked.clone(), format!("{PROFILE}{waits}\n{linked}"), format!("{linked}\n{HIT}")] {
+        let m = boot_log(&log);
+        assert!(m.ready(ExpectLaunch::Stored));
+        assert_eq!(m.check(Some(0), ExpectLaunch::Stored), Ok(()), "{log}");
+        assert_eq!(m.check(None, ExpectLaunch::Strict).is_ok(), log == HIT, "{log}");
+    }
+    let late = boot_log(&linked.replace("present_us=0", "present_us=6000001"));
+    assert!(late.check(Some(6), ExpectLaunch::Stored).unwrap_err().contains("limit 6 s"));
+    // Without a verdict the run goes on, to its deadline.
+    let silent = boot_log(&format!("{PROFILE}{waits}"));
+    assert!(!silent.ready(ExpectLaunch::Stored) && silent.check(None, ExpectLaunch::Stored).is_err());
+    for (from, to) in [
+        ("hit", "miss=cold-store"), ("gen=9", "gen=0"), ("linked=17", "linked=16"), ("missing=0", "missing=1"),
+        ("compiled=0", "compiled=1"), ("urgent=0", "urgent=1"), ("front=ready", "front=failed"), ("v1", "v2"),
+    ] {
+        // (a front that fails after a launch that linked on demand, too)
+        let bad = linked.replace(from, to);
+        for log in [bad.clone(), format!("{linked}\n{bad}\n{linked}"), format!("{HIT}\n{bad}\n{HIT}")] {
+            assert!(boot_log(&log).check(None, ExpectLaunch::Stored).is_err(), "{log}");
+        }
+    }
+    for failure in ["[boot-prof] jit-warm: compiled=1 demand_compiles=1", "[jit-boot] makepad-wm: front requested (Some(Slot(77)))",
+        "[jit-boot] makepad-wm: cold boot 3 ms after the probe began"] {
+        assert!(boot_log(&format!("{linked}\n{failure}")).check(None, ExpectLaunch::Stored).is_err(), "{failure}");
     }
 }
 
@@ -107,9 +138,9 @@ fn invalid_pool_logs_cannot_fall_back_to_a_profile_or_a_later_hit() {
         for log in [format!("{PROFILE}{bad}"), format!("{bad}\n{PROFILE}{HIT}")] {
             let m = boot_log(&log);
             assert!(matches!(m.launch, Some(Err(_))), "{bad}");
-            assert!(m.ready(true) && !m.warm_hit);
-            assert!(m.check(Some(6), true).is_err());
-            assert!(m.check(None, true).is_err());
+            assert!(m.ready(ExpectLaunch::Strict) && !m.warm_hit);
+            assert!(m.check(Some(6), ExpectLaunch::Strict).is_err());
+            assert!(m.check(None, ExpectLaunch::Strict).is_err());
         }
     }
     assert_eq!(boot_log(&HIT.replace("v1", "v2")).launch, Some(Err(WireError::BadVersion { found: 2 })));
@@ -130,7 +161,7 @@ fn explicit_failures_survive_mixed_logs() {
         for log in [format!("{HIT}\n{failure}"), format!("{failure}\n{HIT}")] {
             let m = boot_log(&log);
             assert!(!m.warm_hit, "{log}");
-            assert!(m.check(Some(6), true).is_err(), "{log}");
+            assert!(m.check(Some(6), ExpectLaunch::Strict).is_err(), "{log}");
         }
     }
 }

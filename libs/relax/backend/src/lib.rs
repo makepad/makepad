@@ -5,6 +5,8 @@
 //! ([`bitops`]) analyses the emitters run. Front ends: Relax's Rust (relax-codegen optimises
 //! it first) and Splash kernels. [`probe`] lets a front end observe compile phases.
 
+#![cfg_attr(relax_unwind, relax(hot))]
+
 // thread-locals take no pthread key each on Android (libs/thread_local)
 #[macro_use(thread_local)]
 extern crate makepad_thread_local;
@@ -26,6 +28,8 @@ pub mod arm64 {
 }
 pub mod asm;
 pub mod bitops;
+pub mod bitset_simd;
+#[cfg(feature = "verify")]
 pub mod bv;
 pub mod cabi;
 pub mod dbgloc;
@@ -38,7 +42,6 @@ pub mod merge;
 pub mod pair256;
 pub mod passes;
 pub mod probe;
-pub mod profile;
 pub mod regalloc;
 pub mod remark;
 pub mod rir;
@@ -49,6 +52,7 @@ pub mod standalone;
 pub mod stats;
 pub mod switch;
 pub mod tail;
+#[cfg(feature = "verify")]
 pub mod verify_sem;
 mod leb128;
 #[cfg(any(test, feature = "cross-backends"))]

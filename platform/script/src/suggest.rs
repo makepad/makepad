@@ -566,7 +566,7 @@ fn value_or_nil(heap: &ScriptHeap, obj_ptr: ScriptObject, key: ScriptValue) -> S
 
         let object = &heap.objects[ptr];
         if let Some(value) = object.map.get(&key) {
-            return value.value;
+            return *value;
         }
         if let Some(next_ptr) = object.proto.as_object() {
             ptr = next_ptr;
@@ -655,7 +655,7 @@ pub fn suggest_property(heap: &ScriptHeap, obj_ptr: ScriptObject, key: ScriptVal
         // Collect from map
         for (map_key, map_value) in object.map.iter() {
             if let Some(name) = key_to_string_opt(heap, *map_key) {
-                add_candidate(name, map_value.value);
+                add_candidate(name, *map_value);
             }
         }
 
@@ -807,7 +807,7 @@ fn slot_entries(heap: &ScriptHeap, obj_ptr: ScriptObject) -> Vec<(ScriptValue, S
         let object = &heap.objects[ptr];
         for (key, entry) in object.map.iter() {
             if key.as_id().is_some() && !out.iter().any(|(k, _)| k == key) {
-                out.push((*key, entry.value));
+                out.push((*key, *entry));
             }
         }
         match object.proto.as_object() {

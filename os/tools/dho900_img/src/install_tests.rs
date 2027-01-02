@@ -208,14 +208,11 @@ fn internal_store_stops_before_upload_if_dd_lacks_a_success_line() {
 
 #[test]
 fn internal_store_seed_uploads_in_runs_with_superblocks_last_and_mounts_with_the_warm_cache() {
-    use dho900_pkg::jit_cache::{JitCache, TableWriter};
+    use dho900_pkg::jit_cache::CodeDb;
     use makepad_os_core::store::GitPackExtentHeader;
     let seal = "ab".repeat(32);
     let (meta, root) = (format!("/cache/codedb/{seal}/{seal}.meta"), format!("/cache/codedb/{seal}/root"));
-    let mut cache = TableWriter::default();
-    cache.push(&meta, &[8; 50_000]).unwrap();
-    cache.push(&root, &[7; 192]).unwrap();
-    let cache = cache.finish().unwrap();
+    let cache = CodeDb::encode(&[(meta.clone(), vec![8; 50_000]), (root.clone(), vec![7; 192])]).unwrap();
     let h = GitPackExtentHeader::new([1; 20], [2; 20], 0, 32, 1072, "refs/heads/work").unwrap();
     let mut pack = vec![0; h.total_len().unwrap() as usize];
     h.encode(&mut pack).unwrap();
@@ -229,7 +226,9 @@ fn internal_store_seed_uploads_in_runs_with_superblocks_last_and_mounts_with_the
         ota_key: None,
         compress_jit: true,
         web_clients: None,
-        jit_cache: Some(crate::store_img::CacheSeed::Legacy(JitCache::decode(cache.clone()).unwrap())),
+        wifi_fw: None,
+        jit_cache: Some(crate::store_img::CacheSeed::CodeDb(CodeDb::open(cache.clone()).unwrap())),
+        slabs: None,
     };
     assert!(InternalStoreSeed::new(inputs(512)).unwrap_err().contains(">= 1024"));
     let seed = InternalStoreSeed::new(inputs(1024)).unwrap();
@@ -688,22 +687,14 @@ mod pool {
     use crate::{pkg_cli, store_img::{self, CacheSeed}};
     use dho900_pkg::{
         entries::{self, PoolArchive, RIGOL_TARGET},
-        jit_cache::{V2Entry, V2Kind, V2Reader, V2Writer, V2_MIN_CHUNK},
+        jit_cache::{archive_key, fixture, inspect_archive, Install, SlabsBundle, RELEASE_DIR, RELEASE_SELECTOR_KEY},
         pkg::{self, names, Compression, Input},
     };
     use makepad_os_core::{
-        jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity, SourcePacks, PoolSealInputs,
+        jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, receiver_cpu_features, PackIdentity, SourcePacks, PoolSealInputs,
             PoolTarget, ReleaseQualification, ReleaseSpec},
         mkpos_img::{inspect_cache_store, seed_pool_cache_store, PoolState},
-        pool_wire::{
-            frame::PackBuilder,
-            index::{encode_index, AppEntry, Binding, FunctionEntry, Identity, Index, PackEntry, Page, Section},
-            page::{encode_catalog, encode_page, page_head_len, seal_digest, PageEntry, PageKind, StoredSection},
-            recipe::{AppRecipe, Ordinals},
-            record::{BodyFeatureStamp, DiagTail, FnRecord, Record, StampedFnRecord, Table, ABI_A64_LSE},
-            Digest32, FileId16, FrameLocator, FrontStatus, GenTuple, LaunchVerdict, LoweringMode, NeverCancel,
-            PoolFeatureFlags, SectionEncoding, TierRank, TierVerdict, WireReader,
-        },
+        pool_wire::{Digest32, FrontStatus, LaunchVerdict, NeverCancel},
         store::GitPackExtentHeader,
     };
 
@@ -730,77 +721,13 @@ mod pool {
         store_img::encode_std_bundle(&[("lib.rs".into(), b"std".to_vec())]).unwrap()
     }
 
-    // One shared O3 implementation, with independent app seals and observations.
-    fn archive(target: PoolTarget, observations: usize) -> (Vec<u8>, Vec<u8>) {
-        archive_with_body(target, observations, target, false)
-    }
+    /// The apps of a release for `target`, and the receipts of the first `observations` of them.
+    fn archive(target: PoolTarget, observations: usize) -> (Vec<u8>, Vec<u8>) { archive_with(target, observations, target, true) }
 
-    fn image_id(digest: Digest32) -> FileId16 {
-        let id = sha(&[b"MKPIDXID".as_slice(), &digest.0].concat());
-        FileId16(id.0[..FileId16::LEN].try_into().unwrap())
-    }
-
-    // Repack the observed selections as one independent image per app. Each
-    // has one local slot, and both reference the same physical pack.
-    fn image_catalog(index: &Index<'_>, generation: u64) -> (Vec<u8>, Vec<(V2Entry, Vec<u8>)>) {
-        let (mut rows, mut refs, mut images) = (Vec::new(), Vec::new(), Vec::new());
-        for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
-            let app = AppEntry::decode(&mut WireReader::new(row)).unwrap();
-            let recipe = index.recipe(&app).unwrap();
-            let (mut apps, mut bindings, mut recipes) = (Vec::new(), Vec::new(), Vec::new());
-            AppEntry { first_binding: 0, recipe_off: 0, ..app }.encode(&mut apps).unwrap();
-            index.binding(&app, 0).unwrap().encode(&mut bindings).unwrap();
-            recipe.encode(&mut recipes).unwrap();
-            let sections: [(Section, &[u8]); 7] = [
-                (Section::Packs, index.bytes(Section::Packs)), (Section::Functions, index.bytes(Section::Functions)),
-                (Section::Bindings, &bindings), (Section::Symbols, &[0; 8]), (Section::Identities, index.bytes(Section::Identities)),
-                (Section::Apps, &apps), (Section::Recipes, &recipes),
-            ];
-            let sections = sections.map(|(section, bytes)| StoredSection { section, bytes, encoding: SectionEncoding::Raw, raw_len: bytes.len() as u64 });
-            let mut bytes = Vec::new();
-            encode_page(1, &sections, &sha, &mut bytes).unwrap();
-            let sha256 = sha(&bytes);
-            let file = image_id(sha256);
-            let len = bytes.len() as u64;
-            PageEntry { key: app.key, kind: PageKind::Image, seal: seal_digest(&recipe.seal, &sha).unwrap(),
-                written: 1, file, file_len: len, head_sha256: sha(&bytes[..page_head_len(&bytes).unwrap()]),
-                first_ref: images.len() as u64, ref_count: 1 }.encode(&mut rows).unwrap();
-            refs.extend(0u32.to_le_bytes());
-            images.push((V2Entry { kind: V2Kind::Page, id: file, len, sha256 }, bytes));
-        }
-        let mut root = Vec::new();
-        encode_catalog(generation, index.bytes(Section::Packs), &rows, &refs, &mut root).unwrap();
-        (root, images)
-    }
-
-    fn archive_with_body(target: PoolTarget, observations: usize, code: PoolTarget, paged: bool) -> (Vec<u8>, Vec<u8>) {
-        let cpu = |t| if t == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 };
-        let d = sha(b"family");
-        let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true,
-            provisional: false, counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
-        let mut body = FnRecord { object_id: d, fn_code_key: d, cert_digest: d, verdict, target_arch: code.arch(),
-            abi_flags: cpu(code), code_align: 4, frame_size: 0, entry_off: 0, text_len: 4, code: &[0; 4],
-            syms: Table::new(&[]), relocs: Table::new(&[]), unwind: &[], part: None, diag: DiagTail::EMPTY };
-        let mut builder = PackBuilder::new(if paged { 64 } else { 4096 }).unwrap();
-        let record = if paged {
-            let stamp = BodyFeatureStamp { ir_feature_mask: BodyFeatureStamp::CORE_ABI, feature_epoch: d, core_abi: 1 };
-            body.object_id = StampedFnRecord { body, stamp }.digest(&sha).unwrap();
-            builder.push_stamped(&StampedFnRecord { body, stamp }).unwrap()
-        } else {
-            body.object_id = body.digest(&sha).unwrap();
-            builder.push(&Record::Fn(body)).unwrap()
-        };
-        let pack = builder.finish(&sha).unwrap();
-        let pack_id = FileId16([7; 16]);
-        let mut packs = Vec::new();
-        PackEntry { pack_id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut packs).unwrap();
-        let f = FunctionEntry { fn_code_key: d, cert_digest: d, object_id: body.object_id, dep_summary_digest: d,
-            locator: FrameLocator { pack_id, frame_id: 0, raw_offset: 0, raw_len: record.len }, cert_locator: None, verdict };
-        let (mut functions, mut ids) = (Vec::new(), Vec::new());
-        f.encode(&mut functions).unwrap();
-        Identity { namespace: d, tag: 1, payload: b"entry" }.encode(&mut ids).unwrap();
+    /// As [`archive`], with code for `code` and complete at O3 or not.
+    fn archive_with(target: PoolTarget, observations: usize, code: PoolTarget, complete: bool) -> (Vec<u8>, Vec<u8>) {
         let std = dho900_pkg::hex(&sha(b"relax-std-tree-v1\0\x06\0\0\0\0\0\0\0lib.rs\x03\0\0\0\0\0\0\0std").0);
-        let input = PoolSealInputs { app: "wm", target, profile: "release", cpu_features: cpu(target),
+        let input = PoolSealInputs { app: "wm", target, profile: "release", cpu_features: receiver_cpu_features(target),
             packs: SourcePacks { base: PackIdentity::from_bytes(&git(1)).unwrap(),
                 commercial: (target == RIGOL_TARGET).then(|| PackIdentity::from_bytes(&git(3)).unwrap()), apps: None }, std_digest: &std,
             cfgs: &[], binary: makepad_os_core::lz4_boot::elf_merkle_sha256(&elf()),
@@ -809,102 +736,57 @@ mod pool {
         let source = pristine_pool_source_seal(&input).unwrap();
         let mut inputs = vec![input];
         if target == RIGOL_TARGET { inputs.push(PoolSealInputs { app: "dso", ..input }); }
-        inputs.sort_by_key(|i| pool_app_seal(i, &source).unwrap().key);
-        let (mut apps, mut recipes, mut bindings, mut symbols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let empty = Ordinals::new(&[]);
-        for (i, input) in inputs.iter().enumerate() {
-            let seal = pool_app_seal(input, &source).unwrap();
-            let off = recipes.len() as u64;
-            AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]), cold: empty,
-                data: empty, statics: empty, vtables: empty, ctors: empty, order: empty }.encode(&mut recipes).unwrap();
-            AppEntry { key: seal.key, first_binding: i as u64, binding_count: 1, recipe_off: off,
-                recipe_len: recipes.len() as u64 - off }.encode(&mut apps).unwrap();
-            Binding { symbol: sha(&ids), identity_off: 0, identity_len: ids.len() as u64, fn_code_key: d,
-                mode: LoweringMode::Normal, selected: Some(f.selection()) }.encode(&mut bindings).unwrap();
-            symbols.extend(0u64.to_le_bytes());
-        }
-        let pages = [(Section::Packs, packs), (Section::Functions, functions), (Section::Bindings, bindings),
-            (Section::Symbols, symbols), (Section::Identities, ids), (Section::Apps, apps), (Section::Recipes, recipes)];
-        let pages = pages.each_ref().map(|(section, bytes)| Page { section: *section, bytes });
-        let mut root = Vec::new();
-        encode_index(42, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
-        let tuple = GenTuple { generation: 42, index_id: FileId16([9; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
-        let index = Index::decode(&root, tuple, &NeverCancel).unwrap();
+        let mut seals: Vec<_> = inputs.iter().map(|i| pool_app_seal(i, &source).unwrap()).collect();
+        // The CPU partition the bodies are stamped with.
+        for seal in &mut seals { if code != target { seal.feature_flags = u64::from(receiver_cpu_features(code)); } }
+        let bytes = fixture::archive_with(code.arch(), &seals, 1, 16, complete);
+        if observations == 0 { return (bytes, Vec::new()); }
+        let info = inspect_archive(&bytes[..], target, None, &mut [0; 4096], &NeverCancel).unwrap();
         let hit = LaunchVerdict { version: LaunchVerdict::VERSION, generation: 42, required: 1, linked: 1, miss: None,
             missing: 0, compiled: 0, demand: 0, urgent: 0, front: FrontStatus::Ready, first_present_us: Some(0), elapsed_us: 0 };
-        let mut meta = Vec::new();
+        let mut receipts = Vec::new();
         for input in inputs.iter().take(observations) {
             let spec = ReleaseSpec { app: input.app, target };
-            ReleaseQualification::qualify(&spec, input, &source, &index, tuple, &hit, &NeverCancel).unwrap().encode(&mut meta).unwrap();
+            ReleaseQualification::qualify(&spec, input, &source, &info, &hit).unwrap().encode(&mut receipts).unwrap();
         }
-        let (root, tuple, images) = if paged {
-            let (catalog, pages) = image_catalog(&index, tuple.generation);
-            let root_sha256 = sha(&catalog);
-            let tuple = GenTuple { index_id: image_id(root_sha256), root_len: catalog.len() as u64, root_sha256, ..tuple };
-            (catalog, tuple, pages)
-        } else { (root, tuple, Vec::new()) };
-        let mut entries = vec![V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
-            V2Entry { kind: V2Kind::Pack, id: pack_id, len: pack.len() as u64, sha256: sha(&pack) }];
-        entries.extend(images.iter().map(|(entry, _)| *entry));
-        if !meta.is_empty() {
-            entries.push(V2Entry { kind: V2Kind::Meta, id: FileId16::ZERO, len: meta.len() as u64, sha256: sha(&meta) });
-        }
-        let mut writer = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, entries).unwrap();
-        for bytes in [&root, &pack].into_iter().chain(images.iter().map(|(_, bytes)| bytes)).chain([&meta]).filter(|b| !b.is_empty()) {
-            writer.write(bytes).unwrap();
-            writer.end_entry().unwrap();
-        }
-        (writer.finish().unwrap(), meta)
+        (bytes, receipts)
+    }
+
+    fn open(bytes: Vec<u8>, receipts: &[u8], strict: bool) -> Result<PoolArchive, String> {
+        let receipts = if receipts.is_empty() { Vec::new() } else { entries::qualifications(receipts)? };
+        PoolArchive::open(bytes, &receipts, strict)
     }
 
     #[test]
-    fn split_function_and_paged_payload_match_the_cold_store() {
-        for paged in [false, true] {
-            let bytes = archive_with_body(RIGOL_TARGET, 2, RIGOL_TARGET, paged).0;
-            let pool = PoolArchive::open(&bytes[..], true).unwrap();
-            let mut image = vec![0; 64 * STORE_BLOCK_SIZE];
-            seed_pool_cache_store(&mut image, pool.bytes(), RIGOL_TARGET).unwrap();
-            let mut ws = vec![0; workspace_len(64)];
-            let mut store = Store::mount(image.as_mut_slice(), &mut ws).unwrap();
-            assert_eq!(store.kv_count(), if paged { 5 } else { 3 }, "selector, root, one shared pack and optional app pages");
-            let mut blocks = 0u64;
-            store.for_each_kv(b"/cache/code/", |rec| blocks += u64::from(rec.block_count)).unwrap();
-            assert_eq!(pool.payload_blocks(), blocks);
-        }
-        let lse = archive_with_body(RIGOL_TARGET, 2, PoolTarget::Aarch64LinuxLse, true).0;
-        assert!(PoolArchive::open(lse, true).unwrap_err().contains("LL/SC function record"));
-    }
-
-    #[test]
-    fn seeded_store_matches_core_and_exports_only_the_pinned_root() {
+    fn seeded_store_matches_core_and_exports_the_installed_archive() {
         let (bytes, _) = archive(RIGOL_TARGET, 2);
-        let seed = CacheSeed::decode(bytes.clone(), true).unwrap();
+        let pool = open(bytes.clone(), &[], false).unwrap();
+        let blocks = pool.payload_blocks();
         let mut reference = vec![0; 64 * STORE_BLOCK_SIZE];
-        let selected = seed_pool_cache_store(&mut reference, &bytes[..], RIGOL_TARGET).unwrap();
-        let (mut image, summary) = store_img::build_seeded(64, &[], &[], &[], None, None, Some(&seed)).unwrap();
-        assert_eq!(summary.cache_keys, 3);
+        let selected = seed_pool_cache_store(&mut reference, &bytes[..], Install::new(RIGOL_TARGET)).unwrap();
+        let (mut image, summary) = store_img::build_seeded(64, &[], &[], &[], None, None, Some(&CacheSeed::Pool(pool))).unwrap();
+        assert_eq!(summary.cache_keys, 2, "the selector and the archive");
         let mut ws = vec![0; workspace_len(64)];
         let mut store = Store::mount(image.as_mut_slice(), &mut ws).unwrap();
         for app in ["dso", "wm"] {
             let state = inspect_cache_store(&mut store, RIGOL_TARGET.tag(), app).unwrap();
             assert!(state.legacy.is_none());
-            let PoolState::Warm { current, previous: None } = state.pool else { panic!("missing pool") };
-            assert_eq!(current.tuple, selected.current);
-            assert_eq!((current.tuple.generation, current.apps, current.packs), (1, 2, 1));
-            assert!(current.app.unwrap().o3.complete());
+            let PoolState::Warm { current, previous: None } = state.pool else { panic!("missing archive") };
+            assert_eq!((current.tuple, current.apps), (selected.current, 2));
+            assert!(current.app.unwrap().complete_o3);
         }
-        store.put_kv(b"/cache/code/packs/11111111111111111111111111111111.pack", b"unreachable").unwrap();
+        let mut stored = 0u64;
+        let key = archive_key(&selected.current);
+        store.for_each_kv(RELEASE_DIR.as_bytes(), |rec| if rec.key() == key.as_bytes() { stored += u64::from(rec.block_count) }).unwrap();
+        assert!(stored > 0 && stored <= blocks);
         let path = temp_dir("pool-store");
         fs::write(&path, image).unwrap();
         let held = fs::File::open(&path).unwrap();
         held.try_lock().unwrap();
         assert!(store_img::export_pool(&path, &[], None).is_err());
         drop(held);
-        let export = store_img::export_pool(&path, &[], None).unwrap();
-        let reader = V2Reader::open(export.bytes()).unwrap();
-        assert_eq!(reader.head().root, selected.current);
-        assert_eq!(reader.entries().len(), 2);
-        assert!(store_img::export_warm_cache(&path).is_err());
+        assert_eq!(store_img::export_pool(&path, &[], None).unwrap().bytes(), bytes);
+        assert!(store_img::export_codedb(&path, None).is_err());
         fs::remove_file(path).unwrap();
     }
 
@@ -913,27 +795,29 @@ mod pool {
         for target in [PoolTarget::Aarch64LinuxLse, PoolTarget::X86_64Linux] {
             let bytes = archive(target, 1).0;
             assert!(entries::check_entry(names::JIT_CACHE, &bytes).is_err());
-            assert!(CacheSeed::decode(bytes, false).is_err());
-            let mislabeled = archive_with_body(RIGOL_TARGET, 2, target, false).0;
-            assert!(PoolArchive::open(mislabeled, true).unwrap_err().contains("LL/SC function record"));
+            assert!(CacheSeed::decode(bytes, &[], false).is_err());
+            assert!(open(archive_with(RIGOL_TARGET, 0, target, true).0, &[], false).is_err(), "mislabeled {target:?} code");
         }
-        for paged in [false, true] {
-            for count in [0, 1] {
-                let bytes = archive_with_body(RIGOL_TARGET, count, RIGOL_TARGET, paged).0;
-                PoolArchive::open(bytes.clone(), false).unwrap();
-                assert!(PoolArchive::open(bytes, true).unwrap_err().contains("MKPREL02"));
-            }
+        let (bytes, receipts) = archive(RIGOL_TARGET, 2);
+        open(bytes.clone(), &receipts, true).unwrap();
+        for count in [0, 1] {
+            let receipts = &receipts[..count * ReleaseQualification::LEN];
+            open(bytes.clone(), receipts, false).unwrap();
+            assert!(open(bytes.clone(), receipts, true).unwrap_err().contains("MKPREL03"));
         }
-        let (mut bytes, _) = archive(RIGOL_TARGET, 2);
-        let seed = CacheSeed::decode(bytes.clone(), true).unwrap();
-        assert!(CacheSeed::decode(bytes[..bytes.len() - 1].to_vec(), false).is_err());
-        let at = bytes.len() - 50;
-        bytes[at] ^= 1;
-        assert!(CacheSeed::decode(bytes, false).is_err());
-        let extra = [("/other".into(), vec![1; 9 * STORE_BLOCK_SIZE])];
+        let twice = receipts[..ReleaseQualification::LEN].repeat(2);
+        assert!(open(bytes.clone(), &twice, true).unwrap_err().contains("two receipts"));
+        let partial = archive_with(RIGOL_TARGET, 0, RIGOL_TARGET, false).0;
+        assert!(open(partial.clone(), &[], true).unwrap_err().contains("complete O3"));
+        assert!(open(partial, &receipts, false).unwrap_err().contains("MKPREL03"), "receipts of another archive");
+        assert!(CacheSeed::decode(bytes[..bytes.len() - 1].to_vec(), &[], false).is_err());
+        let mut altered = bytes.clone();
+        altered[bytes.len() - 50] ^= 1;
+        assert!(CacheSeed::decode(altered, &[], false).is_err());
+        let seed = CacheSeed::decode(bytes, &entries::qualifications(&receipts).unwrap(), true).unwrap();
+        let extra = [("/other".into(), vec![1; 6 * STORE_BLOCK_SIZE])];
         store_img::build_with_kv(16, &[], &[], &extra).unwrap();
-        let err = store_img::build_seeded(16, &[], &[], &extra, None, None, Some(&seed)).unwrap_err();
-        assert!(err.contains("seed MKPJCP02"), "{err}");
+        assert!(store_img::build_seeded(16, &[], &[], &extra, None, None, Some(&seed)).is_err());
         let path = temp_dir("pool-capacity");
         store_img::write_seeded(&path, 64, &[], &[], &extra, None, None, &seed).unwrap();
         let before = fs::read(&path).unwrap();
@@ -941,26 +825,27 @@ mod pool {
         assert_eq!(fs::read(&path).unwrap(), before);
         fs::remove_file(path).unwrap();
         assert!(store_img::build_seeded(u64::MAX, &[], &[], &[], None, None, Some(&seed)).is_err());
-        let extra = [("/cache/code/selector.bin".into(), vec![0; 192])];
+        let extra = [(RELEASE_SELECTOR_KEY.into(), vec![0; 192])];
         assert!(store_img::build_seeded(64, &[], &[], &extra, None, None, Some(&seed)).is_err());
     }
 
     #[test]
     fn qualification_is_bound_to_the_actual_package_inputs() {
-        let pool = PoolArchive::open(archive(RIGOL_TARGET, 2).0, true).unwrap();
+        let (bytes, receipts) = archive(RIGOL_TARGET, 2);
+        let pool = open(bytes, &receipts, true).unwrap();
         let jit = entries::test_mkplz4(&elf());
         let commercial = git(3);
-        store_img::check_pool_inputs(&pool, &jit, &bundle(), &git(1), Some(&commercial)).unwrap();
+        pool.check_inputs(&jit, &bundle(), &git(1), Some(&commercial)).unwrap();
         let other = entries::test_mkplz4(&entries::test_elf(b"another host"));
-        assert!(store_img::check_pool_inputs(&pool, &other, &bundle(), &git(1), Some(&commercial)).is_err());
+        assert!(pool.check_inputs(&other, &bundle(), &git(1), Some(&commercial)).is_err());
         let std = store_img::encode_std_bundle(&[("lib.rs".into(), b"changed".to_vec())]).unwrap();
-        assert!(store_img::check_pool_inputs(&pool, &jit, &std, &git(1), Some(&commercial)).is_err());
-        assert!(store_img::check_pool_inputs(&pool, &jit, &bundle(), &git(1), None).is_err());
-        assert!(store_img::check_pool_inputs(&pool, &jit, &bundle(), &git(2), Some(&commercial)).is_err());
+        assert!(pool.check_inputs(&jit, &std, &git(1), Some(&commercial)).is_err());
+        assert!(pool.check_inputs(&jit, &bundle(), &git(1), None).is_err());
+        assert!(pool.check_inputs(&jit, &bundle(), &git(2), Some(&commercial)).is_err());
         let mut base = git(1);
         let h = GitPackExtentHeader::decode(&base, base.len() as u64).unwrap();
         base[h.pack_offset as usize] ^= 1;
-        assert!(store_img::check_pool_inputs(&pool, &jit, &bundle(), &base, Some(&commercial)).is_err());
+        assert!(pool.check_inputs(&jit, &bundle(), &base, Some(&commercial)).is_err());
     }
 
     #[test]
@@ -996,25 +881,33 @@ mod pool {
         assert!(put(&[]).unwrap_err().contains("requires the boot set"));
         assert!(put(&["--jit-elf", &path("other"), "--std-bundle", &path("std"), "--git-pack", &path("base"),
             "--commercial-pack", &path("commercial")]).unwrap_err().contains("rerun jit-prewarm"));
+        // Slabs go along with the archive they were made from.
+        let slabs = |observations| fixture::slabs(open(archive(RIGOL_TARGET, observations).0, &[], false).unwrap().info());
+        fs::write(path("slabs"), slabs(2)).unwrap();
+        let with_slabs = |jit: &str| crate::ota::check_boot_set(&cache, &["--jit-elf", &path(jit), "--std-bundle", &path("std"), "--git-pack", &path("base"),
+            "--commercial-pack", &path("commercial"), "--slabs", &path("slabs")]);
+        assert!(checked.1.is_none());
+        assert_eq!(with_slabs("elf").unwrap().1.unwrap().files().len(), 5, "a Base slab, and an App slab and a record of each app");
+        fs::write(path("slabs"), fixture::slabs(&inspect_archive(&archive(PoolTarget::X86_64Linux, 1).0[..], PoolTarget::X86_64Linux, None,
+            &mut vec![0; 1 << 16], &NeverCancel).unwrap())).unwrap();
+        assert!(with_slabs("elf").unwrap_err().contains("another archive"));
+        fs::write(path("slabs"), b"slabs").unwrap();
+        assert!(with_slabs("elf").unwrap_err().contains("--slabs"));
         let original = fs::read(&cache).unwrap();
         fs::write(&cache, b"replaced after verification").unwrap();
-        assert_eq!(checked.bytes(), original);
+        assert_eq!(checked.0.bytes(), original);
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn signed_pool_round_trip_through_usb_and_reference_export() {
-        for paged in [false, true] { signed_round_trip(paged); }
-    }
-
-    fn signed_round_trip(paged: bool) {
         let dir = temp_dir("signed-pool");
         fs::create_dir(&dir).unwrap();
         let path = |name| dir.join(name).to_str().unwrap().to_string();
         let run = |cmd: fn(&[String], &mut Vec<u8>) -> crate::Result<()>, args: &[&str]| {
             cmd(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut Vec::new())
         };
-        let (bytes, receipts) = archive_with_body(RIGOL_TARGET, 2, RIGOL_TARGET, paged);
+        let (bytes, receipts) = archive(RIGOL_TARGET, 2);
         for (name, data) in [("jit", elf()), ("std", bundle()), ("base", git(1)), ("commercial", git(3)),
             ("cache", bytes.clone()), ("receipts", receipts)] {
             fs::write(path(name), data).unwrap();
@@ -1026,7 +919,8 @@ mod pool {
                 "--commercial-pack", &path("commercial"), "--strict"];
             run(pkg_cli::pack, &[&args[..], extra].concat())
         };
-        pack(&["--jit-cache", &path("cache")]).unwrap();
+        assert!(pack(&["--jit-cache", &path("cache")]).unwrap_err().contains("MKPREL03"));
+        pack(&["--jit-cache", &path("cache"), "--qualification", &path("receipts")]).unwrap();
         let public = dho900_pkg::load_key32(&path("pub"), "key").unwrap();
         let signed = fs::read(path("pkg")).unwrap();
         let verified = pkg::verify(&signed, &public).unwrap();
@@ -1043,19 +937,22 @@ mod pool {
         small.kernel = None;
         small.jit_elf.resize(4 << 20, 0);
         assert!(small.disk_len().unwrap_err().contains("capacity"));
-        let seed = InternalStoreSeed::new(pkg_cli::usb_inputs(&v, 1024, None).unwrap()).unwrap();
-        assert!(seed.manifest().contains("MKPJIT02"));
+        let slabs = fixture::slabs(open(bytes.clone(), &[], false).unwrap().info());
+        let with_slabs = |slabs: &[u8]| InternalStoreSeed::new(crate::usb_make::UsbInputs { slabs: Some(slabs.to_vec()), ..pkg_cli::usb_inputs(&v, 1024, None).unwrap() });
+        assert!(with_slabs(&slabs[..slabs.len() - 1]).is_err());
+        let seed = with_slabs(&slabs).unwrap();
+        assert!(seed.manifest().contains("MKPPOOL3") && seed.manifest().contains("/cache/slabs keys=5 "));
         let mut ws = vec![0; workspace_len(1024 * 256)];
         let mut store = Store::mount(seed.disk, &mut ws).unwrap();
+        for (key, value) in SlabsBundle::open(slabs).unwrap().files() {
+            let mut held = vec![0; value.len()];
+            assert_eq!(store.get_kv(key.as_bytes(), &mut held), Ok(value.len()));
+            assert_eq!(held, value, "{key}");
+        }
         assert!(matches!(inspect_cache_store(&mut store, RIGOL_TARGET.tag(), "dso").unwrap().pool, PoolState::Warm { .. }));
-        run(pkg_cli::export_jit_cache, &["--store", &path("usb"), "--out", &path("export"), "--pool-v2",
+        run(pkg_cli::export_jit_cache, &["--store", &path("usb"), "--out", &path("export"), "--pool",
             "--qualification", &path("receipts")]).unwrap();
-        let exported = PoolArchive::open(fs::read(path("export")).unwrap(), true).unwrap();
-        let pages = |archive: &[u8]| V2Reader::open(archive).unwrap().entries().iter()
-            .filter(|entry| entry.kind == V2Kind::Page).copied().collect::<Vec<_>>();
-        let expected = pages(&bytes);
-        assert_eq!(expected.len(), if paged { 2 } else { 0 });
-        assert_eq!(pages(exported.bytes()), expected, "export preserves both normalized image pages");
+        assert_eq!(fs::read(path("export")).unwrap(), bytes);
         assert!(pack(&["--warm-store", &path("usb")]).is_err());
         pack(&["--warm-store", &path("usb"), "--qualification", &path("receipts")]).unwrap();
         run(pkg_cli::verify_pkg, &[&path("pkg"), "--pubkey", &path("pub"), "--strict"]).unwrap();
@@ -1073,14 +970,16 @@ mod pool {
         }).collect();
         let cache = inputs.iter().position(|i| i.name == names::JIT_CACHE).unwrap();
         assert_eq!(inputs[cache].compression, Compression::None);
-        inputs[cache].data = archive_with_body(RIGOL_TARGET, 0, RIGOL_TARGET, paged).0;
+        let receipts = inputs.iter().position(|i| i.name == names::QUALIFICATION).unwrap();
+        inputs.remove(receipts);
+        let cache = inputs.iter().position(|i| i.name == names::JIT_CACHE).unwrap();
         fs::write(path("pkg"), pkg::pack(&release, &inputs, &key).unwrap()).unwrap();
         run(pkg_cli::verify_pkg, &[&path("pkg"), "--pubkey", &path("pub")]).unwrap();
         assert!(run(pkg_cli::verify_pkg, &[&path("pkg"), "--pubkey", &path("pub"), "--strict"]).is_err());
-        assert!(install().unwrap_err().contains("MKPREL02"));
+        assert!(install().unwrap_err().contains("MKPREL03"));
         inputs[cache].data = archive(PoolTarget::X86_64Linux, 1).0;
         fs::write(path("pkg"), pkg::pack(&release, &inputs, &key).unwrap()).unwrap();
-        assert!(install().unwrap_err().contains("MKPJCP02"));
+        assert!(install().unwrap_err().contains("MKPPOOL3"));
         assert!(run(pkg_cli::verify_pkg, &[&path("pkg"), "--pubkey", &path("pub")]).is_err());
         assert!(store_img::export_pool(&usb, &[], None).is_ok(), "failed installs preserve the prior USB image");
         fs::remove_dir_all(dir).unwrap();

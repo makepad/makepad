@@ -20,15 +20,14 @@ fn compile(f: &Func) -> Code {
 fn func(op: BitOp, load: u8, sh: i64) -> Func {
     let mut f = Func::new("narrow".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
-    f.rets = vec![Cls::I];
+    f.set_params([p]);
+    f.set_rets([Cls::I]);
     f.block();
     let (x, t, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     for i in [Inst::Load(Mem::Int(load, false), x, p, 0), Inst::IBit(op, t, x), Inst::IBinI(IOp::Shr, IntTy { bits: 64, signed: false }, d, t, sh)] {
-        f.blocks[0].insts.push(i);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(i, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     f
 }

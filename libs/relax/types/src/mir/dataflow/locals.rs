@@ -6,34 +6,34 @@ use PlaceContext::{MutatingUse as Write, NonMutatingUse as Read, NonUse};
 
 /// rustc_mir_dataflow/src/impls/borrowed_locals.rs:21,64. Fake borrows are
 /// excluded, so this is a limited alias analysis, not borrowck's borrow tracking.
-/// Holds the analysed body's projection table.
-pub struct MaybeBorrowedLocals<'a> { pub projs: &'a ProjTable }
+/// Holds the analysed body's arena.
+pub struct MaybeBorrowedLocals<'a> { pub arena: &'a MirArena }
 impl<'a> MaybeBorrowedLocals<'a> {
-    pub fn new(body: &'a Body) -> Self { Self { projs: &body.projs } }
+    pub fn new(body: &'a Body) -> Self { Self { arena: &body.arena } }
 }
 
 impl Analysis for MaybeBorrowedLocals<'_> {
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
-        BorrowTransfer(state).visit_statement(self.projs, stmt, at);
+        BorrowTransfer(state).visit_statement(self.arena, stmt, at);
     }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
-        BorrowTransfer(state).visit_terminator(self.projs, term, at);
-        TerminatorEdges::for_terminator(term)
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, at: Location) -> TerminatorEdges {
+        BorrowTransfer(state).visit_terminator(self.arena, term, at);
+        TerminatorEdges::for_terminator(arena, term)
     }
 }
 
 struct BorrowTransfer<'a>(&'a mut BitSet);
 impl Visitor for BorrowTransfer<'_> {
-    fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
-        self.super_statement(projs, stmt, at);
+    fn visit_statement(&mut self, arena: &MirArena, stmt: &Statement, at: Location) {
+        self.super_statement(arena, stmt, at);
         if let StatementKind::StorageDead(local) = stmt.kind { self.0.remove(local.0 as usize); }
     }
-    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
-        self.super_rvalue(projs, rv, at);
+    fn visit_rvalue(&mut self, arena: &MirArena, rv: &Rvalue, at: Location) {
+        self.super_rvalue(arena, rv, at);
         match rv {
             Rvalue::RawPtr(_, place) | Rvalue::Ref(_, BorrowKind::Shared | BorrowKind::Mut { .. }, place) => {
-                if !projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
+                if !arena.projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
             }
             Rvalue::Ref(_, BorrowKind::Fake(_), _) | Rvalue::Use(_) | Rvalue::Repeat(..)
             | Rvalue::ThreadLocalRef(_) | Rvalue::Cast(..) | Rvalue::BinaryOp(..)
@@ -41,40 +41,41 @@ impl Visitor for BorrowTransfer<'_> {
             | Rvalue::CopyForDeref(_) => {}
         }
     }
-    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
-        self.super_terminator(projs, term, at);
+    fn visit_terminator(&mut self, arena: &MirArena, term: &Terminator, at: Location) {
+        self.super_terminator(arena, term, at);
         // Drop glue can expose &mut self through a raw pointer (rustc borrowed_locals.rs:106).
-        if let TerminatorKind::Drop { place, .. } = &term.kind {
-            if !projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
+        if let TerminatorKind::Drop(id) = term.kind {
+            let place = arena[id].place;
+            if !arena.projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
         }
     }
 }
 
 /// rustc_mir_dataflow/src/impls/liveness.rs:34,96,163. Tracks direct uses, not
 /// accesses via existing references; pair with MaybeBorrowedLocals when needed.
-/// Holds the analysed body's projection table.
-pub struct MaybeLiveLocals<'a> { pub projs: &'a ProjTable }
+/// Holds the analysed body's arena.
+pub struct MaybeLiveLocals<'a> { pub arena: &'a MirArena }
 impl<'a> MaybeLiveLocals<'a> {
-    pub fn new(body: &'a Body) -> Self { Self { projs: &body.projs } }
+    pub fn new(body: &'a Body) -> Self { Self { arena: &body.arena } }
 }
 impl Analysis for MaybeLiveLocals<'_> {
     fn direction(&self) -> Direction { Direction::Backward }
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
-        LiveTransfer(state).visit_statement(self.projs, stmt, at);
+        LiveTransfer(state).visit_statement(self.arena, stmt, at);
     }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
-        LiveTransfer(state).visit_terminator(self.projs, term, at);
-        TerminatorEdges::for_terminator(term)
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, at: Location) -> TerminatorEdges {
+        LiveTransfer(state).visit_terminator(self.arena, term, at);
+        TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, _block: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, _block: BasicBlock, places: CallReturnPlaces) {
         match places {
             CallReturnPlaces::Call(place) => {
                 if place.proj.is_empty() { state.remove(place.local.0 as usize); }
             }
             CallReturnPlaces::Yield(place) => {
-                apply_def_use(self.projs, state, place, Write(W::Yield));
-                LiveTransfer(state).projection(self.projs, place, Write(W::Yield), Location::default());
+                apply_def_use(&self.arena.projs, state, &place, Write(W::Yield));
+                LiveTransfer(state).projection(&self.arena.projs, &place, Write(W::Yield), Location::default());
             }
         }
     }
@@ -191,11 +192,11 @@ impl Analysis for MaybeStorageDead {
 
 /// rustc_mir_dataflow/src/impls/storage_liveness.rs:109. Whether each local requires storage at a
 /// location, i.e. whether its storage can go away without being observed.
-pub struct MaybeRequiresStorage<'r, 'a> { borrowed_locals: std::cell::RefCell<ResultsCursor<'r, 'a>>, projs: &'a ProjTable }
+pub struct MaybeRequiresStorage<'r, 'a> { borrowed_locals: std::cell::RefCell<ResultsCursor<'r, 'a>>, arena: &'a MirArena }
 impl<'r, 'a> MaybeRequiresStorage<'r, 'a> {
     pub fn new(borrowed_locals: ResultsCursor<'r, 'a>) -> Self {
-        let projs = &borrowed_locals.body().projs;
-        Self { borrowed_locals: std::cell::RefCell::new(borrowed_locals), projs }
+        let arena = &borrowed_locals.body().arena;
+        Self { borrowed_locals: std::cell::RefCell::new(borrowed_locals), arena }
     }
     /// Kill locals that are fully moved and have not been borrowed.
     fn check_for_move(&self, state: &mut BitSet, at: Location) {
@@ -204,8 +205,8 @@ impl<'r, 'a> MaybeRequiresStorage<'r, 'a> {
         let mut visitor = MoveVisitor { state, borrowed_locals: &mut borrowed };
         let block = &body.basic_blocks[at.block.0 as usize];
         match block.statements.get(at.statement_index) {
-            Some(stmt) => visitor.visit_statement(&body.projs, stmt, at),
-            None => visitor.visit_terminator(&body.projs, block.terminator.as_ref().expect("terminator"), at),
+            Some(stmt) => visitor.visit_statement(&body.arena, stmt, at),
+            None => visitor.visit_terminator(&body.arena, block.terminator.as_ref().expect("terminator"), at),
         }
     }
 }
@@ -226,7 +227,7 @@ impl Analysis for MaybeRequiresStorage<'_, '_> {
     }
     fn apply_early_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
         // If a place is borrowed in a statement, it needs storage for that statement.
-        BorrowTransfer(state).visit_statement(self.projs, stmt, at);
+        BorrowTransfer(state).visit_statement(self.arena, stmt, at);
         match &stmt.kind {
             StatementKind::StorageDead(l) => { state.remove(l.0 as usize); }
             // If a place is assigned to in a statement, it needs storage for that statement.
@@ -240,19 +241,19 @@ impl Analysis for MaybeRequiresStorage<'_, '_> {
     }
     fn apply_early_terminator_effect(&self, state: &mut BitSet, term: &Terminator, at: Location) {
         // If a place is borrowed in a terminator, it needs storage for that terminator.
-        BorrowTransfer(state).visit_terminator(self.projs, term, at);
+        BorrowTransfer(state).visit_terminator(self.arena, term, at);
         // (a `Yield`'s resume argument is not generated: it is written only when the coroutine is
         // resumed, so it needs storage after the yield, not before)
-        if let TerminatorKind::Call { destination, .. } = &term.kind { state.insert(destination.local.0 as usize); }
+        if let TerminatorKind::Call(id) = term.kind { state.insert(self.arena[id].destination.local.0 as usize); }
     }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, at: Location) -> TerminatorEdges {
         // A call's destination requires storage for the call and after it returns successfully, but not
         // after a panic: kill it here and generate it again in the call return effect.
-        if let TerminatorKind::Call { destination, .. } = &term.kind { state.remove(destination.local.0 as usize); }
+        if let TerminatorKind::Call(id) = term.kind { state.remove(arena[id].destination.local.0 as usize); }
         self.check_for_move(state, at);
-        TerminatorEdges::for_terminator(term)
+        TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, _block: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, _block: BasicBlock, places: CallReturnPlaces) {
         match places { CallReturnPlaces::Call(place) | CallReturnPlaces::Yield(place) => { state.insert(place.local.0 as usize); } }
     }
 }

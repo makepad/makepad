@@ -303,9 +303,8 @@ pub fn code_installed(u: &crate::jit::Unit, id: u32) {
         first
     };
     if first {
-        // queued also on the owner: an install inside a publish (a counted build's, an O3 build's)
-        // must not run the rebuild's front there (rule I-PUB; zone_swap's probe of path_dump, whose
-        // inliner got a counted build: "front inside a publish")
+        // queued also on the owner: an install inside a publish (an O3 build's) must
+        // not run the rebuild's front there (rule I-PUB: "front inside a publish")
         state.defer(cover_new_inliners);
     }
 }

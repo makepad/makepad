@@ -3,27 +3,20 @@
 //! zero-filled destination and fs_exfat's MakepadVolume (feature mkpos-img).
 //! All offsets outside the filesystem adapter are bytes from the start of disk.
 //!
-//! The cache store carries the JIT's code as a v2 code pool (an `MKPJIT02`
-//! selector over immutable index roots and packs) beside its sealed CodeDB
-//! generations. A store with neither is a valid cold store. A retired `MKPJIT01`
-//! manifest an older install left is still reported, by its own decoder, so an
-//! installer can clear it.
+//! The cache store carries an installed pool archive (`MKPPOOL3`), its prelinked slabs and the CodeDB
+//! generations sealed beside it, for the JIT the image boots. A store with neither is a valid cold store. A
+//! retired `MKPJIT01` manifest an older install left is still reported, so an installer can
+//! clear it.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use crate::abi::{BootArch, crc32_ieee};
 use crate::gpt::{self, GptEntry, GptHeader, NsGeometry, GPT_ENTRY_LEN, GPT_TABLE_ENTRIES};
 use crate::hal::HalError;
-use crate::jit_cache_pack::{import_v2, inspect_stored_image, is_warm_key, POOL_DIR, read_pool_file, read_selected, wire_sha,
-    ArchiveError, ArchiveSource, ImportMode, ImportOutcome, JitCache, PackCheck, PackFrames, PackMode, Transfer};
-use crate::jit_manifest::{hash_target_tag, pool_app_digest, pool_o3_coverage, warm_pairing_digest, JitBootManifest, O3Coverage, PoolApp,
-    PoolKey, PoolTarget, JIT_CODE_SNAP_PATH, JIT_MANIFEST_BYTES, JIT_MANIFEST_PATH};
-use crate::ota::Sha256;
-use crate::pool_wire::index::{AppEntry, Index, LiveKind, PackEntry, Section};
-use crate::pool_wire::page::{index_schema, Catalog, PageKind, PageTables, PAGED_SCHEMA};
-use crate::pool_wire::recipe::AppSeal;
-use crate::pool_wire::{Digest32, FileId16, GenTuple, NeverCancel, PoolError, PoolFile, PoolFileKind, SelectorV2, WireError,
-    WireReader};
-use crate::store::{workspace_len, BlockDevice, KvChunk, Store, STORE_BLOCK_SIZE as B};
+use crate::jit_cache_pack::{inspect_stored, install, installed, ArchiveApp, ArchiveError, ArchiveSource, CodeDb, Install, InstallOutcome, SlabsBundle};
+use crate::jit_manifest::{hash_target_tag, pool_app_digest, JitBootManifest, PoolApp, PoolTarget, JIT_CODE_SNAP_PATH, JIT_MANIFEST_BYTES,
+    JIT_MANIFEST_PATH};
+use crate::pool_wire::{Digest32, GenTuple, NeverCancel, SelectorV2, WireError};
+use crate::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE as B};
 
 const SECTOR: u64 = 512;
 const ESP_LBA: u64 = 2048;
@@ -111,42 +104,43 @@ pub struct MkposImage<'a> {
     pub home_mpfs: &'a [u8],
 }
 
-/// Create a fresh MKPSTORE on a zero-filled buffer from a checked table, committing the pool
-/// selector last. Refuse non-warm keys before formatting the buffer.
-pub fn seed_cache_store(image: &mut [u8], cache: &JitCache) -> Result<()> {
-    if image.len() % B != 0 || cache.iter().any(|(path, _)| !is_warm_key(path)) { return Err(HalError::InvalidArg); }
-    let mut work = vec![0; workspace_len((image.len() / B) as u64)];
-    let mut store = Store::format(image, &mut work)?;
-    cache.unpack_selector_last(|path, data| store.put_kv(path.as_bytes(), data))?;
-    store.flush()
+/// Create a fresh, empty MKPSTORE on a zero-filled buffer: a cold store. The JIT compiles from
+/// source and publishes to a pool of its own.
+pub fn seed_cold_cache_store(image: &mut [u8]) -> Result<()> { seed(image, |_| Ok(())) }
+
+/// Create a fresh MKPSTORE on a zero-filled buffer holding the sealed CodeDB generations of `db`.
+pub fn seed_codedb_store(image: &mut [u8], db: &CodeDb) -> Result<()> { seed(image, |store| put_codedb(store, db)) }
+
+/// Create a fresh MKPSTORE on a zero-filled buffer holding the pool archive `archive` streams,
+/// for a MakepadOS `target`. All of it is checked before the store selects it. `NoSpace` means a
+/// larger buffer may fit. Returns the store's selector.
+pub fn seed_pool_cache_store<S: ArchiveSource>(image: &mut [u8], archive: S, how: Install) -> Result<SelectorV2> {
+    if !how.target.makepados() { return Err(HalError::InvalidArg); }
+    seed(image, |store| match install(store, archive, how, &mut vec![0; BOUNCE], &NeverCancel).map_err(hal_error)? {
+        InstallOutcome::Committed { selector, .. } => Ok(selector),
+        InstallOutcome::Unknown => Err(HalError::Io),
+        InstallOutcome::AlreadySelected { .. } => Err(HalError::Corrupt),
+    })
 }
 
-/// Create a fresh, empty MKPSTORE on a zero-filled buffer: a cold store with
-/// no selector. The JIT compiles from source and publishes the first generation.
-pub fn seed_cold_cache_store(image: &mut [u8]) -> Result<()> {
+/// Writes the files of `db`, every generation's root after its segments.
+pub fn put_codedb<D: BlockDevice>(store: &mut Store<'_, D>, db: &CodeDb) -> Result<()> {
+    db.files().into_iter().try_for_each(|(key, value)| store.put_kv(key.as_bytes(), value))
+}
+
+/// Writes the files of `slabs`, every launch record after the slabs it names. They go in before their
+/// archive: its [`install`] keeps the slabs of the archives it selects and drops all others.
+pub fn put_slabs<D: BlockDevice>(store: &mut Store<'_, D>, slabs: &SlabsBundle) -> Result<()> {
+    slabs.files().into_iter().try_for_each(|(key, value)| store.put_kv(key.as_bytes(), value))
+}
+
+fn seed<T>(image: &mut [u8], fill: impl FnOnce(&mut Store<'_, &mut [u8]>) -> Result<T>) -> Result<T> {
     if image.len() % B != 0 { return Err(HalError::InvalidArg); }
     let mut work = vec![0; workspace_len((image.len() / B) as u64)];
-    Store::format(image, &mut work).map(drop)
-}
-
-/// Create a fresh MKPSTORE on a zero-filled buffer holding the generation an
-/// `MKPJCP02` archive exports, for a MakepadOS `target`. The common importer
-/// checks the whole archive before it commits and derives generation 1 here;
-/// the sender's counter never reaches the store. `NoSpace` means a larger
-/// buffer may fit. Returns the published selector.
-pub fn seed_pool_cache_store<S: ArchiveSource>(image: &mut [u8], archive: S, target: PoolTarget) -> Result<SelectorV2> {
-    if image.len() % B != 0 || !target.makepados() { return Err(HalError::InvalidArg); }
-    let mut work = vec![0; workspace_len((image.len() / B) as u64)];
     let mut store = Store::format(image, &mut work)?;
-    let fresh = ImportMode::Replace { expected: None };
-    match import_v2(&mut store, archive, target, fresh, &mut vec![0; BOUNCE], &NeverCancel).map_err(hal_error)? {
-        ImportOutcome::Committed { selector, .. } => {
-            store.flush()?;
-            Ok(selector)
-        }
-        ImportOutcome::Unknown => Err(HalError::Io),
-        ImportOutcome::AlreadySelected { .. } | ImportOutcome::Unchanged { .. } => Err(HalError::Corrupt),
-    }
+    let out = fill(&mut store)?;
+    store.flush()?;
+    Ok(out)
 }
 
 /// The JIT code a cache store holds for an image's target and default app.
@@ -157,38 +151,25 @@ pub struct CacheState {
     pub pool: PoolState,
 }
 
-/// A cache store's v2 code pool.
+/// The pool archives a cache store has installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolState {
-    /// No `MKPJIT02` selector: a valid cold store.
+    /// Nothing is installed: a valid cold store.
     Cold,
-    /// The selected generation, and the previous one the selector advertises,
-    /// both checked in full. A one-file root holds the image's app.
+    /// The selected archive, and the one it replaced, each read and checked in full. The
+    /// selected one holds the image's app.
     Warm { current: PoolGeneration, previous: Option<PoolGeneration> },
 }
 
-/// A generation whose root, pages, packs (length, digest, frames and records) and
-/// locators checked out, with every sealed app a warm pairing of the image's target
-/// and sealed for its CPU partition.
+/// An installed archive that has the root its selector names and whose apps the image's target
+/// boots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolGeneration {
+    /// The file's length and root hash.
     pub tuple: GenTuple,
-    pub apps: u64,
-    /// The image's app as an installer sealed it (its first profile in key order).
-    pub app: Option<PoolAppState>,
-    /// The builds its apps keep by their own keys, whatever source each is of. Whether one is
-    /// for this image only its JIT can tell.
-    pub builds: u64,
-    pub packs: u64,
-    /// The index root's bytes plus those of every page and pack it names.
-    pub bytes: u64,
-}
-
-/// An app's seal in a generation and the O3 coverage of its bindings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolAppState {
-    pub seal: AppSeal,
-    pub o3: O3Coverage,
+    pub apps: u32,
+    /// The image's app.
+    pub app: Option<ArchiveApp>,
 }
 
 /// Store reads stream through this many bytes, a whole number of blocks.
@@ -198,8 +179,7 @@ const BOUNCE: usize = 16 * B;
 fn hal_error(e: ArchiveError) -> HalError {
     match e {
         ArchiveError::Store(e @ (HalError::Io | HalError::NoSpace | HalError::OutOfMemory)) => e,
-        ArchiveError::Pool(PoolError::NoSpace) => HalError::NoSpace,
-        ArchiveError::Pool(PoolError::Io) | ArchiveError::Io => HalError::Io,
+        ArchiveError::Io => HalError::Io,
         ArchiveError::Wire(WireError::NoRoom { .. }) => HalError::OutOfMemory,
         _ => HalError::Corrupt,
     }
@@ -210,8 +190,8 @@ fn invalid(field: &'static str) -> ArchiveError {
 }
 
 /// The JIT code `store` holds for an image built for `target_tag` and `app`.
-/// The `MKPJIT01` manifest and the v2 pool are reported side by side, each
-/// read by its own decoder ([`inspect_pool_store`] for the pool).
+/// The `MKPJIT01` manifest and the installed archives are reported side by side
+/// ([`inspect_pool_store`] for the archives).
 pub fn inspect_cache_store<D: BlockDevice>(store: &mut Store<'_, D>, target_tag: &str, app: &str) -> Result<CacheState> {
     let legacy = if store.stat_kv(JIT_MANIFEST_PATH.as_bytes())?.is_some() {
         let mut bytes = [0; JIT_MANIFEST_BYTES];
@@ -229,210 +209,26 @@ pub fn inspect_cache_store<D: BlockDevice>(store: &mut Store<'_, D>, target_tag:
     Ok(CacheState { legacy, pool })
 }
 
-/// What the code pool files of a cache table carry for one app.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CachePoolApp {
-    /// The table holds no pool files.
-    NoPool,
-    /// A pool with no canonical record of the app: the resident boots it cold.
-    NoApp,
-    /// The pool holds the app's canonical record. The resident checks the seal against its own
-    /// sources, compiler and host ABI before any of it runs.
-    Canonical(AppSeal),
-}
-
-/// Reads the code pool files of `cache` as a store would hold them and says what they carry for
-/// `app`. A pool that does not decode is an error: the caller decides whether that refuses the
-/// image.
-pub fn verify_cache_pool(cache: &JitCache, target: PoolTarget, app: PoolApp) -> core::result::Result<CachePoolApp, String> {
-    let files: Vec<_> = cache.iter().filter(|(key, _)| key.starts_with(POOL_DIR)).collect();
-    if files.is_empty() { return Ok(CachePoolApp::NoPool); }
-    let bytes: u64 = files.iter().map(|(_, value)| value.len() as u64).sum();
-    let blocks = bytes.div_ceil(B as u64) + 2 * files.len() as u64 + 256;
-    let (mut disk, mut work) = (vec![0; blocks as usize * B], vec![0; workspace_len(blocks)]);
-    let mut store = Store::format(disk.as_mut_slice(), &mut work).map_err(|e| format!("pool check store: {e:?}"))?;
-    for (key, value) in files { store.put_kv(key.as_bytes(), value).map_err(|e| format!("{key}: {e:?}"))?; }
-    match inspect_pool_store(&mut store, target.tag(), app.id()).map_err(|e| format!("code pool: {e}"))? {
-        PoolState::Warm { current: PoolGeneration { app: Some(state), .. }, .. } => Ok(CachePoolApp::Canonical(state.seal)),
-        PoolState::Warm { .. } | PoolState::Cold => Ok(CachePoolApp::NoApp),
-    }
-}
-
-/// The v2 code pool of `store` for an image built for `target_tag` and `app`.
-/// A missing selector is a cold pool. A selector is warm only when it decodes,
-/// its current generation and the previous one it advertises check out in full
-/// for a MakepadOS target, and a current one of one file holds `app`. Anything less
-/// is refused, never reported cold or warm.
+/// The installed archives of `store` for an image built for `target_tag` and `app`. No selector
+/// is a cold pool. A selector is warm only when it decodes, the archives it names have the roots
+/// it names, and the current one holds `app`. Anything less is refused, never reported cold or
+/// warm.
 pub fn inspect_pool_store<D: BlockDevice>(store: &mut Store<'_, D>, target_tag: &str, app: &str)
     -> core::result::Result<PoolState, ArchiveError> {
-    let receiver = read_selected(store)?;
-    let Some(selector) = receiver.selector else { return Ok(PoolState::Cold) };
+    let Some(selector) = installed(store)? else { return Ok(PoolState::Cold) };
     let target = PoolTarget::parse(target_tag).filter(|t| t.makepados()).ok_or(invalid("pool target"))?;
     let app = pool_app_digest(PoolApp::parse(app).ok_or(invalid("pool app"))?.id());
     let mut bounce = vec![0; BOUNCE];
-    let current = check_generation(store, selector.current, &receiver.root, target, app, &mut bounce)?;
-    if current.app.is_none() && index_schema(&receiver.root) != Some(PAGED_SCHEMA) {
-        return Err(invalid("generation without the image's app"));
-    }
-    let previous = match selector.previous {
-        Some(tuple) => {
-            let root = read_root(store, tuple)?;
-            Some(check_generation(store, tuple, &root, target, app, &mut bounce)?)
-        }
-        None => None,
-    };
+    let current = inspect_generation(store, selector.current, target, app, &mut bounce)?;
+    if current.app.is_none() { return Err(invalid("archive without the image's app")); }
+    let previous = selector.previous.map(|tuple| inspect_generation(store, tuple, target, app, &mut bounce)).transpose()?;
     Ok(PoolState::Warm { current, previous })
 }
 
-fn read_root<D: BlockDevice>(store: &mut Store<'_, D>, tuple: GenTuple) -> core::result::Result<Vec<u8>, ArchiveError> {
-    let key = PoolKey::of(PoolFile { kind: PoolFileKind::Index, id: tuple.index_id });
-    let rec = store.stat_kv(key.as_bytes())?.ok_or(invalid("missing index root"))?;
-    if u64::from(rec.byte_len) != tuple.root_len { return Err(invalid("index root length")); }
-    let mut root = Vec::new();
-    root.try_reserve_exact(rec.byte_len as usize).map_err(|_| HalError::OutOfMemory)?;
-    root.resize(rec.byte_len as usize, 0);
-    store.get_kv(key.as_bytes(), &mut root)?;
-    Ok(root)
-}
-
-/// Streams one pack the root names through the same checks an import runs.
-fn check_pack<D: BlockDevice>(store: &mut Store<'_, D>, row: &PackEntry, mode: PackMode, bounce: &mut [u8])
-    -> core::result::Result<PackFrames, ArchiveError> {
-    let key = PoolKey::of(PoolFile { kind: PoolFileKind::Pack, id: row.pack_id });
-    let rec = store.stat_kv(key.as_bytes())?.ok_or(ArchiveError::MissingPack(row.pack_id))?;
-    if u64::from(rec.byte_len) != row.file_len { return Err(invalid("pack length")); }
-    let mut check = PackCheck::new_with_mode(row.file_len, mode)?;
-    let mut sha = Sha256::new();
-    let mut cursor = store.open_kv_read(key.as_bytes())?;
-    loop {
-        match store.read_kv_chunk(&mut cursor, bounce)? {
-            KvChunk::Data { n, .. } => {
-                sha.update(&bounce[..n]);
-                check.feed(&bounce[..n])?;
-            }
-            KvChunk::Done => break,
-            KvChunk::Changed => return Err(ArchiveError::Store(HalError::Corrupt)),
-        }
-    }
-    if Digest32(sha.finalize()) != row.sha256 { return Err(ArchiveError::Digest("pack")); }
-    Ok(check.finish()?)
-}
-
-/// A generation's packs, each read through, and whether a locator names it.
-struct Packs {
-    frames: Vec<(FileId16, PackFrames)>,
-    used: Vec<bool>,
-}
-
-impl Packs {
-    /// Reads the packs in the order of their ids. With them, their bytes.
-    fn read<D: BlockDevice>(store: &mut Store<'_, D>, transfer: Transfer<'_>, bounce: &mut [u8])
-        -> core::result::Result<(Packs, u64), ArchiveError> {
-        let count = usize::try_from(transfer.pack_count()).map_err(|_| WireError::Overflow { field: "pack count" })?;
-        let mut frames = Vec::new();
-        let mut used = Vec::new();
-        frames.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
-        used.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
-        used.resize(count, false);
-        let mut bytes = 0u64;
-        for i in 0..count {
-            let row = transfer.pack(i as u64)?;
-            frames.push((row.pack_id, check_pack(store, &row, transfer.pack_mode(row.pack_id)?, bounce)?));
-            bytes = bytes.checked_add(row.file_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
-        }
-        Ok((Packs { frames, used }, bytes))
-    }
-
-    /// Validate every reference and mark its pack in the shared catalog.
-    fn locate(&mut self, index: &Index<'_>) -> core::result::Result<(), ArchiveError> {
-        crate::jit_cache_pack::for_each_locator(index, |loc, target| {
-            let i = self.frames.binary_search_by_key(&loc.pack_id, |p| p.0).map_err(|_| ArchiveError::MissingPack(loc.pack_id))?;
-            if self.frames[i].1.startup.is_some() { return Err(invalid("ordinary index pack")); }
-            self.frames[i].1.check_target(&loc, target)?;
-            self.used[i] = true;
-            Ok(())
-        })
-    }
-
-    /// Every pack is named by a locator.
-    fn finish(self) -> core::result::Result<u64, ArchiveError> {
-        if self.used.contains(&false) { return Err(ArchiveError::Extra("unreferenced pack")); }
-        Ok(self.frames.len() as u64)
-    }
-}
-
-/// Every app of `index` suits `target`. With them, the first that is `app`.
-fn check_apps(index: &Index<'_>, target: PoolTarget, app: Digest32) -> core::result::Result<Option<PoolAppState>, ArchiveError> {
-    let mut image_app = None;
-    for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
-        let entry = AppEntry::decode(&mut WireReader::new(row))?;
-        if !warm_pairing_digest(target, &entry.key) { return Err(ArchiveError::AppRefused(entry.key)); }
-        let seal = index.recipe(&entry)?.seal;
-        let cpu = u32::try_from(seal.feature_flags).map_err(|_| invalid("app CPU features"))?;
-        target.check_cpu_features(cpu).map_err(|_| invalid("app CPU features"))?;
-        if image_app.is_none() && entry.key.app_id_digest == app {
-            image_app = Some(PoolAppState { seal, o3: pool_o3_coverage(index, &seal, &NeverCancel)? });
-        }
-    }
-    Ok(image_app)
-}
-
-fn check_generation<D: BlockDevice>(
-    store: &mut Store<'_, D>, tuple: GenTuple, root: &[u8], target: PoolTarget, app: Digest32, bounce: &mut [u8],
-) -> core::result::Result<PoolGeneration, ArchiveError> {
-    if index_schema(root) == Some(PAGED_SCHEMA) { return check_paged(store, tuple, root, target, app, bounce); }
-    let index = Index::decode(root, tuple, &NeverCancel)?;
-    let apps = index.count(Section::Apps);
-    if apps == 0 { return Err(invalid("no app")); }
-    let app = check_apps(&index, target, app)?;
-    let (mut packs, bytes) = Packs::read(store, Transfer::Flat(index), bounce)?;
-    packs.locate(&index)?;
-    let bytes = bytes.checked_add(tuple.root_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
-    Ok(PoolGeneration { tuple, apps, app, builds: 0, packs: packs.finish()?, bytes })
-}
-
-/// A root in two levels: its catalog, then each page.
-fn check_paged<D: BlockDevice>(
-    store: &mut Store<'_, D>, tuple: GenTuple, root: &[u8], target: PoolTarget, app: Digest32, bounce: &mut [u8],
-) -> core::result::Result<PoolGeneration, ArchiveError> {
-    let catalog = Catalog::decode(root, tuple, &wire_sha)?;
-    let (mut packs, mut bytes) = Packs::read(store, Transfer::Paged(catalog), bounce)?;
-    let (mut apps, mut last, mut image_app, mut builds) = (0, None, None, 0);
-    for page in catalog.pages() {
-        let page = page?;
-        apps += u64::from(last.replace(page.key) != Some(page.key));
-        bytes = bytes.checked_add(page.file_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
-        if page.kind == PageKind::Image {
-            if let Some(report) = inspect_stored_image(store, &catalog, &page, &packs.frames, &mut packs.used, bounce)? {
-                if !warm_pairing_digest(target, &page.key) { return Err(ArchiveError::AppRefused(page.key)); }
-                if image_app.is_none() && page.key.app_id_digest == app {
-                    let o3 = O3Coverage { slots: report.total_syms.into(), selected: report.physical.into(),
-                        o3: u64::from(report.launch.mapped_o3_baseline) + u64::from(report.launch.mapped_o3_pgo),
-                        compile_only_cold: report.unselected.into(), compile_only_required: 0 };
-                    image_app = Some(PoolAppState { seal: report.launch.seal, o3 });
-                }
-                continue;
-            }
-        }
-        let file = read_pool_file(store, PoolFile { kind: PoolFileKind::Index, id: page.file }, page.file_len)?;
-        let tables = PageTables::open(&file, &page, &wire_sha)?;
-        let mut decoded = Vec::new();
-        decoded.try_reserve_exact(tables.decoded_len()?).map_err(|_| HalError::OutOfMemory)?;
-        decoded.resize(tables.decoded_len()?, 0);
-        tables.load(&file, &mut decoded, &wire_sha, &NeverCancel)?;
-        let index = tables.index(&file, &decoded)?;
-        index.check(&wire_sha, &NeverCancel)?;
-        packs.locate(&index)?;
-        match page.kind {
-            PageKind::Image => {
-                crate::jit_cache_pack::check_catalog_image(&catalog, &page, &index)?;
-                image_app = image_app.or(check_apps(&index, target, app)?);
-            }
-            PageKind::Store => for i in 0..index.count(Section::Live) { builds += u64::from(index.live(i)?.kind == LiveKind::Code); },
-        }
-    }
-    let bytes = bytes.checked_add(tuple.root_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
-    Ok(PoolGeneration { tuple, apps, app: image_app, builds, packs: packs.finish()?, bytes })
+fn inspect_generation<D: BlockDevice>(store: &mut Store<'_, D>, tuple: GenTuple, target: PoolTarget, app: Digest32, bounce: &mut [u8])
+    -> core::result::Result<PoolGeneration, ArchiveError> {
+    let info = inspect_stored(store, &tuple, target, bounce, &NeverCancel)?;
+    Ok(PoolGeneration { tuple, apps: info.apps.len() as u32, app: info.app(&app).copied() })
 }
 
 fn check_images<F: ImageVolume>(cache: &[u8], home: &[u8], target_tag: &str, app: &str) -> Result<CacheState> {
@@ -697,18 +493,16 @@ pub fn inspect_mkpos_image<F: ImageVolume>(disk: &[u8]) -> Result<ImageInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jit_cache_pack::{export_v2, TableWriter, V2_MIN_CHUNK};
-    use crate::jit_manifest::pool_fixture::{inputs, pool, seal, AppSpec, MemPool, TestPool};
-    use crate::jit_manifest::{JIT_FLAG_SNAPSHOT_RECORDED, JIT_MANIFEST_MAGIC, JIT_MANIFEST_VERSION, POOL_SELECTOR_KEY};
-    use crate::pool_wire::record::ABI_A64_LSE;
-    use crate::pool_wire::{PoolReader, SELECTOR_LEN};
+    use crate::jit_cache_pack::{archive_key, fixture, inspect_archive, stale_slabs, CODEDB_DIR, RELEASE_SELECTOR_KEY, SLABS_DIR};
+    use crate::jit_manifest::pool_fixture::{inputs, seal};
+    use crate::jit_manifest::{JIT_MANIFEST_MAGIC, JIT_MANIFEST_VERSION};
+    use crate::pool_wire::SELECTOR_LEN;
 
     const BLOCKS: usize = 256;
 
-    fn archive(p: &TestPool) -> Vec<u8> {
-        let mem = MemPool::new(p);
-        let lease = mem.pin_generation().unwrap().unwrap();
-        export_v2(&mem, &lease, p.tuple, &[], V2_MIN_CHUNK, Vec::new(), &NeverCancel).unwrap()
+    fn archive(target: PoolTarget, apps: &[&'static str], revision: u8) -> Vec<u8> {
+        let seals: Vec<_> = apps.iter().map(|app| seal(&inputs(app, target))).collect();
+        fixture::archive(target.arch(), &seals, revision)
     }
 
     fn mounted<R>(image: &mut [u8], f: impl FnOnce(&mut Store<'_, &mut [u8]>) -> R) -> R {
@@ -724,9 +518,9 @@ mod tests {
         mounted(image, |s| inspect_pool_store(s, tag, app))
     }
 
-    fn import(image: &mut [u8], p: &TestPool, target: PoolTarget, mode: ImportMode) -> SelectorV2 {
-        match mounted(image, |s| import_v2(s, &archive(p)[..], target, mode, &mut [0; 2 * B], &NeverCancel)) {
-            Ok(ImportOutcome::Committed { selector, .. }) => selector,
+    fn add(image: &mut [u8], bytes: &[u8], target: PoolTarget) -> SelectorV2 {
+        match mounted(image, |s| install(s, bytes, Install::new(target), &mut [0; 2 * B], &NeverCancel)) {
+            Ok(InstallOutcome::Committed { selector, .. }) => selector,
             other => panic!("{other:?}"),
         }
     }
@@ -741,15 +535,6 @@ mod tests {
         m
     }
 
-    fn generation(tuple: GenTuple, p: &TestPool, app: Option<PoolAppState>) -> PoolGeneration {
-        let packs: u64 = p.packs.iter().map(|(_, bytes)| bytes.len() as u64).sum();
-        PoolGeneration { tuple, apps: 1, app, builds: 0, packs: p.packs.len() as u64, bytes: tuple.root_len + packs }
-    }
-
-    fn o3(slots: u64) -> O3Coverage {
-        O3Coverage { slots, selected: slots, o3: slots, compile_only_required: 0, compile_only_cold: 0 }
-    }
-
     #[test]
     fn a_cold_store_has_no_selector_and_inspects_cold() {
         let mut image = vec![0; BLOCKS * B];
@@ -761,202 +546,137 @@ mod tests {
         // An empty or zeroed selector is damage, never a cold store.
         for bytes in [&[][..], &[0; SELECTOR_LEN][..]] {
             let mut damaged = image.clone();
-            mounted(&mut damaged, |s| s.put_kv(POOL_SELECTOR_KEY.as_bytes(), bytes)).unwrap();
+            mounted(&mut damaged, |s| s.put_kv(RELEASE_SELECTOR_KEY.as_bytes(), bytes)).unwrap();
             assert_eq!(state(&mut damaged, "x86_64-linux", "wm"), Err(HalError::Corrupt));
         }
+        let root = format!("{CODEDB_DIR}{}/root", "ab".repeat(32));
+        let db = CodeDb::open(CodeDb::encode(&[(root.clone(), b"root".to_vec())]).unwrap()).unwrap();
+        seed_codedb_store(&mut image, &db).unwrap();
+        assert_eq!(pool_state(&mut image, "x86_64-linux", "wm"), Ok(PoolState::Cold));
+        assert!(mounted(&mut image, |s| s.stat_kv(root.as_bytes())).unwrap().is_some());
     }
 
     #[test]
-    fn warm_stores_report_their_generations_apps_and_extents() {
+    fn warm_stores_report_their_archives_and_apps() {
         let x64 = PoolTarget::X86_64Linux;
-        let wm = AppSpec::new(seal(&inputs("wm", x64)), &[1, 2, 3], &[1, 2]);
-        let first = pool(7, &[wm.clone()], &[11, 12], 2);
         let mut image = vec![0; BLOCKS * B];
-        let one = seed_pool_cache_store(&mut image, &archive(&first)[..], x64).unwrap();
-        assert_eq!((one.current.generation, one.previous), (1, None), "the store derives its own generation");
-        let wm_first = Some(PoolAppState { seal: wm.seal, o3: o3(3) });
-        let warm = PoolState::Warm { current: generation(one.current, &first, wm_first), previous: None };
-        assert_eq!(state(&mut image, "x86_64-linux", "wm"), Ok(CacheState { legacy: None, pool: warm }));
+        let one = seed_pool_cache_store(&mut image, &archive(x64, &["wm"], 1)[..], Install::new(x64)).unwrap();
+        assert_eq!((one.current.generation, one.previous), (1, None));
+        let app = Some(ArchiveApp { seal: seal(&inputs("wm", x64)), complete_o3: true });
+        let first = PoolGeneration { tuple: one.current, apps: 1, app };
+        assert_eq!(state(&mut image, "x86_64-linux", "wm"), Ok(CacheState { legacy: None, pool: PoolState::Warm { current: first, previous: None } }));
 
-        // The next generation advertises the first as previous; both are checked and reported.
-        let next = pool(9, &[AppSpec::new(wm.seal, &[4, 5], &[3])], &[13], 4);
-        let two = import(&mut image, &next, x64, ImportMode::Replace { expected: Some(one) });
+        // The next archive keeps the first as previous; both are checked and reported.
+        let two = add(&mut image, &archive(x64, &["wm", "calculator"], 2), x64);
         assert_eq!((two.current.generation, two.previous), (2, Some(one.current)));
-        let wm_next = Some(PoolAppState { seal: wm.seal, o3: o3(2) });
-        let warm = PoolState::Warm { current: generation(two.current, &next, wm_next), previous: Some(generation(one.current, &first, wm_first)) };
+        let warm = PoolState::Warm { current: PoolGeneration { tuple: two.current, apps: 2, app }, previous: Some(first) };
         assert_eq!(pool_state(&mut image, "x86_64-linux", "wm"), Ok(warm));
 
-        // The transitional manifest is read by its own decoder and reported beside the pool.
+        // The transitional manifest is read by its own decoder and reported beside the archives.
         mounted(&mut image, |s| s.put_kv(JIT_MANIFEST_PATH.as_bytes(), &v1_manifest("x86_64-linux"))).unwrap();
         let legacy = JitBootManifest::from_bytes(&v1_manifest("x86_64-linux")).ok();
         assert_eq!(state(&mut image, "x86_64-linux", "wm"), Ok(CacheState { legacy, pool: warm }));
 
-        // Every app must suit the image's target and the current generation must hold its app.
-        assert_eq!(pool_state(&mut image, "aarch64-linux-lse", "wm"), Err(ArchiveError::AppRefused(wm.seal.key)));
+        // The image's target must run the archive, and the archive must hold the image's app.
+        assert_eq!(pool_state(&mut image, "aarch64-linux-lse", "wm"), Err(ArchiveError::WrongTarget));
         assert_eq!(pool_state(&mut image, "x86_64-macos", "wm"), Err(invalid("pool target")));
         assert_eq!(pool_state(&mut image, "x86_64-linux", "makepad-wm"), Err(invalid("pool app")));
-        assert_eq!(pool_state(&mut image, "x86_64-linux", "dso"), Err(invalid("generation without the image's app")));
+        assert_eq!(pool_state(&mut image, "x86_64-linux", "dso"), Err(invalid("archive without the image's app")));
 
-        // The Rigol boots either of two apps from one generation.
+        // The Rigol boots either of two apps from one archive.
         let llsc = PoolTarget::Aarch64LinuxLlsc;
-        let dso = AppSpec::new(seal(&inputs("dso", llsc)), &[1, 2], &[1]);
-        let scope_wm = AppSpec::new(seal(&inputs("wm", llsc)), &[3, 4, 5], &[]);
-        let both = pool(3, &[dso.clone(), scope_wm.clone()], &[21], 3);
         let mut image = vec![0; BLOCKS * B];
-        let selector = seed_pool_cache_store(&mut image, &archive(&both)[..], llsc).unwrap();
-        for (app, spec, slots) in [("dso", &dso, 2), ("wm", &scope_wm, 3)] {
-            let current = PoolGeneration { apps: 2, app: Some(PoolAppState { seal: spec.seal, o3: o3(slots) }), ..generation(selector.current, &both, None) };
-            assert_eq!(pool_state(&mut image, "aarch64-linux-llsc", app), Ok(PoolState::Warm { current, previous: None }));
+        seed_pool_cache_store(&mut image, &archive(llsc, &["dso", "wm"], 1)[..], Install::new(llsc)).unwrap();
+        for app in ["dso", "wm"] {
+            let Ok(PoolState::Warm { current, previous: None }) = pool_state(&mut image, llsc.tag(), app) else { panic!() };
+            assert_eq!((current.apps, current.app.unwrap().seal), (2, seal(&inputs(app, llsc))));
         }
+    }
 
-        // An LSE body sealed under the LL/SC partition faults on an ARMv8.0 board.
-        let mut lse_body = seal(&inputs("wm", llsc));
-        lse_body.feature_flags = u64::from(ABI_A64_LSE);
+    #[test]
+    fn slabs_put_before_their_archive_stay_while_a_launch_can_take_them() {
+        let x64 = PoolTarget::X86_64Linux;
         let mut image = vec![0; BLOCKS * B];
-        seed_pool_cache_store(&mut image, &archive(&pool(1, &[AppSpec::new(lse_body, &[1], &[])], &[31], 1))[..], llsc).unwrap();
-        assert_eq!(pool_state(&mut image, "aarch64-linux-llsc", "wm"), Err(invalid("app CPU features")));
+        seed_cold_cache_store(&mut image).unwrap();
+        let made = [1, 2, 3].map(|revision| {
+            let bytes = archive(x64, &["wm"], revision);
+            let info = inspect_archive(&bytes[..], x64, None, &mut [0; B], &NeverCancel).unwrap();
+            (SlabsBundle::open(fixture::slabs(&info)).unwrap(), bytes)
+        });
+        for (slabs, bytes) in &made {
+            mounted(&mut image, |s| put_slabs(s, slabs)).unwrap();
+            add(&mut image, bytes, x64);
+            mounted(&mut image, |s| {
+                for (key, value) in slabs.files() {
+                    let mut got = vec![0; value.len()];
+                    assert_eq!(s.get_kv(key.as_bytes(), &mut got), Ok(value.len()), "{key}");
+                    assert_eq!(got, value, "{key}");
+                }
+                assert!(stale_slabs(s, || ()).unwrap().is_empty());
+            });
+        }
+        // Without slabs of their own, two more archives leave none of the last one's.
+        for revision in [4, 5] { add(&mut image, &archive(x64, &["wm"], revision), x64); }
+        let mut left = 0;
+        mounted(&mut image, |s| s.for_each_kv(SLABS_DIR.as_bytes(), |rec| {
+            left += usize::from(rec.flags & crate::store::KV_FLAG_TOMBSTONE == 0);
+        })).unwrap();
+        assert_eq!(left, 0);
     }
 
     /// Applies `edit` to a copy of `image` and returns how the pool inspects, after checking that
     /// the cache store as a whole is refused.
-    fn refused(image: &[u8], edit: impl FnOnce(&mut Store<'_, &mut [u8]>)) -> core::result::Result<PoolState, ArchiveError> {
+    fn refused(image: &[u8], edit: impl FnOnce(&mut Store<'_, &mut [u8]>)) -> ArchiveError {
         let mut copy = image.to_vec();
         mounted(&mut copy, edit);
         assert_eq!(state(&mut copy, "aarch64-linux-lse", "wm"), Err(HalError::Corrupt), "never cold or warm");
-        pool_state(&mut copy, "aarch64-linux-lse", "wm")
+        pool_state(&mut copy, "aarch64-linux-lse", "wm").unwrap_err()
     }
 
     #[test]
-    fn damaged_incomplete_or_confused_pools_fail_closed() {
+    fn damaged_or_incomplete_archives_fail_closed() {
         let lse = PoolTarget::Aarch64LinuxLse;
-        let wm = AppSpec::new(seal(&inputs("wm", lse)), &[1, 2, 3], &[1]);
-        let first = pool(1, &[wm.clone()], &[11, 12], 2);
-        let next = pool(2, &[AppSpec::new(wm.seal, &[4, 5], &[2])], &[13], 2);
+        let (old, new) = (archive(lse, &["wm"], 1), archive(lse, &["wm"], 2));
         let mut image = vec![0; BLOCKS * B];
-        let one = seed_pool_cache_store(&mut image, &archive(&first)[..], lse).unwrap();
-        let two = import(&mut image, &next, lse, ImportMode::Replace { expected: Some(one) });
-        assert!(matches!(pool_state(&mut image, "aarch64-linux-lse", "wm"), Ok(PoolState::Warm { previous: Some(_), .. })));
-
-        let selector = POOL_SELECTOR_KEY.as_bytes();
-        let file = |kind, id| PoolKey::of(PoolFile { kind, id });
-        let root = file(PoolFileKind::Index, two.current.index_id);
-        let previous_root = file(PoolFileKind::Index, one.current.index_id);
-        let pack = |n: u8| file(PoolFileKind::Pack, FileId16([n; 16]));
-        let value = |key: &PoolKey| {
-            let mut copy = image.clone();
-            mounted(&mut copy, |s| {
-                let mut out = vec![0; s.stat_kv(key.as_bytes()).unwrap().unwrap().byte_len as usize];
-                s.get_kv(key.as_bytes(), &mut out).unwrap();
-                out
-            })
-        };
+        let one = seed_pool_cache_store(&mut image, &old[..], Install::new(lse)).unwrap();
+        let two = add(&mut image, &new, lse);
+        let selector = RELEASE_SELECTOR_KEY.as_bytes();
         let encoded = two.encode().unwrap();
-        let selector_with = |at: usize, bytes: &[u8]| {
-            let mut s = encoded;
-            s[at..at + bytes.len()].copy_from_slice(bytes);
-            s
-        };
-        let crc_flip = selector_with(SELECTOR_LEN - 1, &[encoded[SELECTOR_LEN - 1] ^ 1]);
-
-        // The selector: damage, length, and MKPJIT01 bytes, magic, version or flags in its place.
-        assert!(matches!(refused(&image, |s| s.put_kv(selector, &crc_flip).unwrap()), Err(ArchiveError::Wire(WireError::BadChecksum { .. }))));
-        assert_eq!(refused(&image, |s| s.put_kv(selector, &encoded[..SELECTOR_LEN - 1]).unwrap()), Err(invalid("selector length")));
+        let mut flipped = encoded;
+        flipped[SELECTOR_LEN - 1] ^= 1;
+        assert!(matches!(refused(&image, |s| s.put_kv(selector, &flipped).unwrap()), ArchiveError::Wire(WireError::BadChecksum { .. })));
+        assert_eq!(refused(&image, |s| s.put_kv(selector, &encoded[..SELECTOR_LEN - 1]).unwrap()), ArchiveError::Digest("selector length"));
         assert_eq!(refused(&image, |s| s.put_kv(selector, &v1_manifest("aarch64-linux-lse")).unwrap()),
-            Err(ArchiveError::Wire(WireError::BadMagic { found: JIT_MANIFEST_MAGIC })));
-        assert_eq!(refused(&image, |s| s.put_kv(selector, &selector_with(0, &JIT_MANIFEST_MAGIC)).unwrap()),
-            Err(ArchiveError::Wire(WireError::BadMagic { found: JIT_MANIFEST_MAGIC })));
-        assert_eq!(refused(&image, |s| s.put_kv(selector, &selector_with(8, &JIT_MANIFEST_VERSION.to_le_bytes())).unwrap()),
-            Err(ArchiveError::Wire(WireError::BadVersion { found: JIT_MANIFEST_VERSION })));
-        assert_eq!(refused(&image, |s| s.put_kv(selector, &selector_with(12, &JIT_FLAG_SNAPSHOT_RECORDED.to_le_bytes())).unwrap()),
-            Err(ArchiveError::Wire(WireError::Reserved { field: "selector flags" })));
+            ArchiveError::Wire(WireError::BadMagic { found: JIT_MANIFEST_MAGIC }));
 
-        // The current root: missing, truncated, or other bytes.
-        let root_bytes = value(&root);
-        assert_eq!(refused(&image, |s| s.delete_kv(root.as_bytes()).unwrap()), Err(ArchiveError::Store(HalError::NotFound)));
-        assert_eq!(refused(&image, |s| s.put_kv(root.as_bytes(), &root_bytes[..root_bytes.len() - 1]).unwrap()), Err(invalid("pool file length")));
-        let mut other = root_bytes.clone();
-        *other.last_mut().unwrap() ^= 1;
-        assert_eq!(refused(&image, |s| s.put_kv(root.as_bytes(), &other).unwrap()), Err(invalid("root sha256")));
-
-        // A current pack: missing, truncated, or other bytes of the same length.
-        let pack_bytes = value(&pack(13));
-        assert_eq!(refused(&image, |s| s.delete_kv(pack(13).as_bytes()).unwrap()), Err(ArchiveError::MissingPack(FileId16([13; 16]))));
-        assert_eq!(refused(&image, |s| s.put_kv(pack(13).as_bytes(), &pack_bytes[..pack_bytes.len() - 1]).unwrap()), Err(invalid("pack length")));
-        let mut other = pack_bytes.clone();
-        *other.last_mut().unwrap() ^= 1;
-        assert!(refused(&image, |s| s.put_kv(pack(13).as_bytes(), &other).unwrap()).is_err());
-
-        // The advertised previous generation is retained, so its damage is the store's.
-        assert_eq!(refused(&image, |s| s.delete_kv(previous_root.as_bytes()).unwrap()), Err(invalid("missing index root")));
-        assert_eq!(refused(&image, |s| s.delete_kv(pack(11).as_bytes()).unwrap()), Err(ArchiveError::MissingPack(FileId16([11; 16]))));
-
-        // MKPJCP02 bytes in the MKPJIT01 manifest's place: the legacy decoder refuses them.
-        let mut confused = image.clone();
-        mounted(&mut confused, |s| s.put_kv(JIT_MANIFEST_PATH.as_bytes(), &encoded)).unwrap();
-        assert_eq!(state(&mut confused, "aarch64-linux-lse", "wm"), Err(HalError::Corrupt));
-        assert!(matches!(pool_state(&mut confused, "aarch64-linux-lse", "wm"), Ok(PoolState::Warm { .. })));
+        for (tuple, bytes, other) in [(&two.current, &new, &old), (&one.current, &old, &new)] {
+            let key = archive_key(tuple);
+            assert_eq!(refused(&image, |s| s.delete_kv(key.as_bytes()).unwrap()), ArchiveError::Store(HalError::NotFound));
+            assert_eq!(refused(&image, |s| s.put_kv(key.as_bytes(), &bytes[..bytes.len() - 1]).unwrap()), ArchiveError::Digest("stored length"));
+            for at in [100, bytes.len() / 2, bytes.len() - 1] {
+                let mut bad = bytes.clone();
+                bad[at] ^= 1;
+                refused(&image, |s| s.put_kv(key.as_bytes(), &bad).unwrap());
+            }
+            // Another whole archive of the same length has another root.
+            assert_eq!(other.len(), bytes.len());
+            assert_eq!(refused(&image, |s| s.put_kv(key.as_bytes(), other).unwrap()), ArchiveError::Wire(WireError::CorruptBlock));
+        }
     }
 
     #[test]
     fn seeding_checks_the_archive_and_the_partition_first() {
         let lse = PoolTarget::Aarch64LinuxLse;
-        let wm = AppSpec::new(seal(&inputs("wm", lse)), &[1, 2, 3], &[1]);
-        let p = pool(1, &[wm], &[11], 2);
-        let bytes = archive(&p);
+        let bytes = archive(lse, &["wm"], 1);
         let mut image = vec![0; BLOCKS * B];
-        assert_eq!(seed_pool_cache_store(&mut image, &bytes[..], PoolTarget::X86_64Linux), Err(HalError::Corrupt), "another partition's app");
-        assert_eq!(seed_pool_cache_store(&mut image, &bytes[..], PoolTarget::Aarch64MacosLse), Err(HalError::InvalidArg), "a desktop pool");
-        assert_eq!(seed_pool_cache_store(&mut image, &bytes[..bytes.len() - 1], lse), Err(HalError::Corrupt), "a truncated archive");
-
-        // MKPJCP01 and MKPJCP02 never stand in for each other.
-        let mut v1 = TableWriter::default();
-        v1.push(JIT_MANIFEST_PATH, &v1_manifest("aarch64-linux-lse")).unwrap();
-        let v1 = v1.finish().unwrap();
-        assert_eq!(seed_pool_cache_store(&mut image, &v1[..], lse), Err(HalError::Corrupt));
-        assert!(JitCache::decode(bytes).is_err());
-        let before = image.clone();
-        assert_eq!(seed_cache_store(&mut image, &JitCache::decode(v1).unwrap()), Err(HalError::InvalidArg));
-        assert_eq!(image, before);
-        let mut db = TableWriter::default();
-        db.push(&format!("/cache/codedb/{}/root", "ab".repeat(32)), b"root").unwrap();
-        seed_cache_store(&mut image, &JitCache::decode(db.finish().unwrap()).unwrap()).unwrap();
-        assert_eq!(pool_state(&mut image, lse.tag(), "wm"), Ok(PoolState::Cold));
-
+        let seal_of = |app, target| seal(&inputs(app, target));
+        let mut seed = |bytes: &[u8], target| seed_pool_cache_store(&mut image, bytes, Install::new(target));
+        assert_eq!(seed(&bytes, PoolTarget::X86_64Linux), Err(HalError::Corrupt), "another partition's app");
+        assert_eq!(seed(&bytes, PoolTarget::Aarch64MacosLse), Err(HalError::InvalidArg), "a desktop pool");
+        assert_eq!(seed(&bytes[..bytes.len() - 1], lse), Err(HalError::Corrupt), "a truncated archive");
         // Too small a store says so, and a larger one takes the same archive.
-        let data: Vec<u8> = (1..=60).collect();
-        let packs: Vec<u8> = (1..=30).collect();
-        let big = archive(&pool(1, &[AppSpec::new(seal(&inputs("wm", lse)), &[1, 2, 3], &data)], &packs, 1));
-        let mut tight = vec![0; 16 * B];
-        assert_eq!(seed_pool_cache_store(&mut tight, &big[..], lse), Err(HalError::NoSpace));
-        seed_pool_cache_store(&mut image, &big[..], lse).unwrap();
-        assert!(matches!(pool_state(&mut image, "aarch64-linux-lse", "wm"), Ok(PoolState::Warm { current: PoolGeneration { packs: 21, .. }, .. })));
-    }
-
-    #[test]
-    fn replace_sixty_mib_in_a_tight_store() {
-        let mut disk = vec![0; 128 << 20];
-        let mut work = vec![0; workspace_len((disk.len() / B) as u64)];
-        let mut store = Store::format(&mut disk[..], &mut work).unwrap();
-        store.put_kv(b"/keep", &vec![7; 9 << 20]).unwrap();
-        let mut writer = TableWriter::default();
-        writer.push(JIT_MANIFEST_PATH, b"new").unwrap();
-        writer.push_with(JIT_CODE_SNAP_PATH, 60 << 20, |v| { v.fill(3); Ok(()) }).unwrap();
-        let cache = JitCache::decode(writer.finish().unwrap()).unwrap();
-        let payload = cache.get(JIT_CODE_SNAP_PATH).unwrap();
-        store.put_kv(b"/cache/old", payload).unwrap();
-        store.put_kv(JIT_MANIFEST_PATH.as_bytes(), b"old").unwrap();
-        assert!(store.free_blocks() * (B as u64) < payload.len() as u64);
-        store.delete_kv(JIT_MANIFEST_PATH.as_bytes()).unwrap();
-        store.flush().unwrap();
-        assert_eq!(store.delete_prefix_with(b"/cache/", || {}).unwrap(), 1);
-        store.flush().unwrap();
-        cache.unpack_selector_last(|path, data| store.put_kv(path.as_bytes(), data)).unwrap();
-        let mut store = Store::mount(store.into_device(), &mut work).unwrap();
-        assert!(store.stat_kv(b"/keep").unwrap().is_some());
-        assert!(store.stat_kv(b"/cache/old").unwrap().is_none());
-        assert_eq!(store.stat_kv(JIT_CODE_SNAP_PATH.as_bytes()).unwrap().unwrap().byte_len, 60 << 20);
-        let mut out = [0; 3];
-        store.get_kv(JIT_MANIFEST_PATH.as_bytes(), &mut out).unwrap();
-        assert_eq!(&out, b"new");
+        let big = fixture::archive_with(lse.arch(), &[seal_of("wm", lse)], 1, 200, true);
+        seed(&big, lse).unwrap();
+        assert_eq!(seed_pool_cache_store(&mut vec![0; 32 * B], &big[..], Install::new(lse)), Err(HalError::NoSpace));
     }
 }

@@ -634,7 +634,7 @@
         assert!(card.size.x > 0.0, "the card is drawn");
         sheet.handle_event(&mut cx, &press(card.pos + card.size * 0.5), &mut Scope::empty());
         // Some capture of the still-held press is cancelled — not the press.
-        let mouse: crate::event::DigitId = live_id!(mouse).into();
+        let mouse: crate::event::DigitId = id!(mouse).into();
         let partial = finger_cancel(&mut cx, mouse, crate::event::DigitDevice::Mouse { button: MouseButton::PRIMARY }, false);
         sheet.handle_event(&mut cx, &partial, &mut Scope::empty());
         let outside = dvec2(20.0, 20.0);

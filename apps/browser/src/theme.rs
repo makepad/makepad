@@ -88,6 +88,7 @@ impl Palette {
                 omnibox_chip_hover: #x47494eff\n\
                 omnibox_text: #xe8eaedff\n\
                 omnibox_placeholder: #x9aa0a6ff\n\
+                omnibox_warning: #xfdd663ff\n\
                 omnibox_cursor: #x8ab4f8ff\n\
                 omnibox_selection: #x8ab4f844\n\
                 menu_bg: #x292a2dff\n\
@@ -144,6 +145,7 @@ impl Palette {
                 omnibox_chip_hover: #xe2e5e9ff\n\
                 omnibox_text: #x202124ff\n\
                 omnibox_placeholder: #x5f6368ff\n\
+                omnibox_warning: #x8a5000ff\n\
                 omnibox_cursor: #x1a73e8ff\n\
                 omnibox_selection: #x1a73e833\n\
                 menu_bg: #xffffffff\n\
@@ -422,10 +424,10 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm,<crate::App as AppMain>::script_mod));
-        let panel = app.ui.widget(&cx,ids!(console_panel));
-        assert!(!panel.visible());
+        assert!(app.ui.widget(&cx,ids!(console_panel)).is_empty());
         app.toggle_console(&mut cx);
-        assert!(panel.visible());
+        let panel = app.ui.widget(&cx,ids!(console_panel));
+        assert!(!panel.is_empty() && panel.visible());
         assert!(app.ui.widget(&cx,ids!(console_log)).borrow::<crate::chrome::ConsoleLogView>().is_some());
         assert!(app.ui.widget(&cx,ids!(console_input)).borrow::<TextInput>().is_some());
         let url = native_welcome_url(&crate::palette());

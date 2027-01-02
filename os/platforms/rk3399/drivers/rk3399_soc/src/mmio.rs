@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::{SocError, SocResult};
+use makepad_os_core::safe_hw::PollError;
 
 /// 32/64-bit register access by physical address, plus the time base the drivers' timeouts use.
 pub trait MmioSpace {
@@ -23,6 +24,28 @@ pub trait MmioSpace {
     }
     /// Busy-waits `us` microseconds.
     fn delay_us(&self, us: u64);
+    /// [`MmioSpace::delay_us`], or `Timeout` if the clock did not move that far: the time cannot be
+    /// trusted to have passed.
+    fn try_delay_us(&self, us: u64) -> SocResult<()> {
+        let start = self.now_us();
+        self.delay_us(us);
+        if self.now_us().wrapping_sub(start) < us { Err(SocError::Timeout) } else { Ok(()) }
+    }
+    /// Waits at least `us` microseconds for a device that is busy on its own. A binding with
+    /// threads sleeps.
+    fn pause_us(&self, us: u64) {
+        self.delay_us(us)
+    }
+    /// Sleeps until the device's interrupt, `timeout_us` at most, if this binding can do that now. `arm(true)`
+    /// lets the device raise it, and `arm(false)` no more; nobody sleeps if `ready` holds in between. It may end
+    /// early, so the caller looks again. False without a sleep: the caller polls.
+    fn wait_irq(&self, _timeout_us: u64, _arm: &dyn Fn(bool), _ready: &dyn Fn() -> bool) -> bool {
+        false
+    }
+    /// Whether the driver is to end what it does at its next step, as somebody else needs the device.
+    fn must_stop(&self) -> bool {
+        false
+    }
     /// A monotonic microsecond count, for timeouts.
     fn now_us(&self) -> u64;
 
@@ -47,20 +70,36 @@ impl<M: MmioSpace + ?Sized> MmioSpace for &M {
     fn delay_us(&self, us: u64) {
         (**self).delay_us(us)
     }
+    fn try_delay_us(&self, us: u64) -> SocResult<()> {
+        (**self).try_delay_us(us)
+    }
+    fn pause_us(&self, us: u64) {
+        (**self).pause_us(us)
+    }
+    fn wait_irq(&self, timeout_us: u64, arm: &dyn Fn(bool), ready: &dyn Fn() -> bool) -> bool {
+        (**self).wait_irq(timeout_us, arm, ready)
+    }
+    fn must_stop(&self) -> bool {
+        (**self).must_stop()
+    }
     fn now_us(&self) -> u64 {
         (**self).now_us()
     }
 }
 
-/// Polls `done` until it holds or `timeout_us` passes, 1 us apart.
+/// Polls `done` until it holds or `timeout_us` passes, 1 us apart. A clock that stands still ends it
+/// at the first pause, without another look: no result counts that came in a time nobody measured.
 pub fn poll_until<M: MmioSpace + ?Sized>(mmio: &M, timeout_us: u64, mut done: impl FnMut() -> bool) -> SocResult<()> {
     makepad_os_core::safe_hw::poll_bounded(
         || mmio.now_us().wrapping_mul(1000),
         timeout_us.saturating_mul(1000),
         u32::try_from(timeout_us).unwrap_or(u32::MAX),
-        || Ok(done().then_some(())),
-        || mmio.delay_us(1),
-    ).or_else(|_| if done() { Ok(()) } else { Err(SocError::Timeout) })
+        || {
+            if done() { return Ok(Some(())); }
+            mmio.try_delay_us(1).map(|()| None).map_err(|_| PollError::BusFault)
+        },
+        || (),
+    ).or_else(|e| if e != PollError::BusFault && done() { Ok(()) } else { Err(SocError::Timeout) })
 }
 
 /// The registers a mock device model sees and changes.
@@ -206,5 +245,19 @@ mod tests {
         assert_eq!(poll_until(&m, 50, || false), Err(SocError::Timeout), "a condition that never holds times out");
         assert!(m.now_us() - t0 >= 50, "the mock clock moved by the timeout");
         assert_eq!(poll_until(&m, 50, || true), Ok(()), "a held condition returns at once");
+
+        /// A clock that stops at 10 us.
+        struct Stops(MockMmio);
+        impl MmioSpace for Stops {
+            fn read32(&self, addr: u64) -> u32 { self.0.read32(addr) }
+            fn write32(&self, addr: u64, value: u32) { self.0.write32(addr, value) }
+            fn delay_us(&self, us: u64) { self.0.delay_us(us) }
+            fn now_us(&self) -> u64 { self.0.now_us().min(10) }
+        }
+        let m = Stops(MockMmio::new());
+        assert_eq!((m.try_delay_us(7), MmioSpace::try_delay_us(&&m, 7)), (Ok(()), Err(SocError::Timeout)), "stopped halfway");
+        let mut looks = 0;
+        assert_eq!(poll_until(&m, 1_000_000, || { looks += 1; looks > 1 }), Err(SocError::Timeout));
+        assert_eq!(looks, 1, "a stopped clock ends it before the look that would pass");
     }
 }

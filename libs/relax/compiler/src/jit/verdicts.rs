@@ -86,13 +86,13 @@ impl CodeKind {
 
     pub fn from_pool_tier(v: PoolVerdict, origin: u8) -> Option<Self> {
         v.validate().ok()?;
-        if origin == origin::INSPECT || origin == origin::O3_BASELINE && v.rank != TierRank::O3Baseline
+        if origin == origin::INSPECT || origin == origin::O3_BASELINE && !v.rank.is_baseline_o3()
             || v.counting_eligible && (v.capped || v.profile_present || v.mode == LoweringMode::Ctfe) { return None; }
         let tier = match v.rank {
             TierRank::InternalBase => tier::BASELINE,
             TierRank::O1 => tier::O1,
             TierRank::O2 => tier::O2,
-            TierRank::O3Baseline | TierRank::O3Pgo => tier::O3,
+            TierRank::O3Baseline | TierRank::O3Full | TierRank::O3Pgo => tier::O3,
         };
         Some(Self::new(tier, origin))
     }
@@ -119,16 +119,17 @@ pub(super) fn pool_installs(candidate: Option<PoolVerdict>, current: Option<Pool
 }
 
 impl Unit {
-    pub(crate) fn pool_candidate(&self, id: u32, kind: CodeKind, provisional: bool, capped: bool,
+    pub(crate) fn pool_candidate(&self, id: u32, kind: CodeKind, full: bool, provisional: bool, capped: bool,
         profile_gen: u64) -> Option<PoolVerdict> {
-        self.pool_candidate_with_unverified(id, kind, self.fns[id as usize].is_unverified(Ordering::Acquire),
-            provisional || self.fns[id as usize].meta().rir.as_ref().is_some_and(|r| !r.pending.is_empty()), capped, profile_gen)
+        self.pool_candidate_with_unverified(id, kind, full, self.fns[id as usize].is_unverified(Ordering::Acquire),
+            provisional || self.fns[id as usize].meta().rir.as_ref().is_some_and(|r| !r.aux().pending.is_empty()), capped, profile_gen)
     }
 
     /// The certificate a build of slot `id` has earned: `built_unverified` is whether that build
     /// was lowered before its owner's verdict, which the slot's flag no longer tells once the
-    /// verdict is in.
-    pub(crate) fn pool_candidate_with_unverified(&self, id: u32, kind: CodeKind, built_unverified: bool,
+    /// verdict is in. `full`: the build was one in full, which the slot's class of now does not tell
+    /// either (a promotion may have come since).
+    pub(crate) fn pool_candidate_with_unverified(&self, id: u32, kind: CodeKind, full: bool, built_unverified: bool,
         provisional: bool, capped: bool, profile_gen: u64) -> Option<PoolVerdict> {
         let f = &self.fns[id as usize];
         let (mode, owner) = match *f.key() {
@@ -137,8 +138,10 @@ impl Unit {
             FnKey::Sandbox(_) => (LoweringMode::Sandbox, id),
             _ => (LoweringMode::Normal, id),
         };
-        kind.pool_tier(mode, self.verdict_clean(owner) && !built_unverified, provisional,
-            counted_key(self, f.key()), capped, profile_gen)
+        let mut v = kind.pool_tier(mode, self.verdict_clean(owner) && !built_unverified, provisional,
+            counted_key(self, f.key()), capped, profile_gen)?;
+        if v.rank == TierRank::O3Baseline && mode == LoweringMode::Normal && full { v.rank = TierRank::O3Full; }
+        Some(v)
     }
 
     /// The installed body's certificate, never that of a borrowed twin or
@@ -247,6 +250,53 @@ impl<'a> SlotWord<'a> {
     pub(super) unsafe fn commit_install(&self, expected: DispatchVersion, target: u64,
         spans: &[(u64, usize)], cancel: &dyn relax_pool_wire::Cancel, before_release: impl FnOnce(),
     ) -> Result<(), InstallError> {
+        // SAFETY: the caller's contract, and the head of a thunk in the Unit's code memory.
+        self.commit_with(expected, target, spans, cancel, before_release, |at, head| unsafe { code_mem::heads::patch(at, head) }).map(drop)
+    }
+
+    /// [`SlotWord::commit_install`] of resident code, for one slot of many: the instruction cache is
+    /// not told of a head this turns. True: the caller owes the slot a [`SlotWord::flush_heads`].
+    /// Until then a core may run the old head, whose table-word path reads the word stored first.
+    ///
+    /// # Safety
+    /// As for `commit_install` with no spans.
+    pub(super) unsafe fn commit_install_deferred_head(&self, expected: DispatchVersion, target: u64) -> Result<bool, InstallError> {
+        self.commit_with(expected, target, &[], &relax_pool_wire::NeverCancel, || {}, |at, head| {
+            // SAFETY: the write view of the head of a thunk in the Unit's code memory.
+            unsafe { code_mem::heads::store(at, head) }
+        })
+    }
+
+    /// Tells the instruction cache of the heads that `ids` turned, near ones together.
+    pub(super) fn flush_heads(slots: &relax_backend::rir::SlotTable, ids: &mut [u32]) {
+        /// Syncing the thunks between two heads this near costs less than another call.
+        const GAP: u32 = 128;
+        ids.sort_unstable();
+        let segment = |id| relax_backend::rir::SlotTable::locate(id).0;
+        for run in ids.chunk_by(|&a, &b| b - a <= GAP && segment(a) == segment(b)) {
+            let (first, last) = (slots.thunk(run[0]), slots.thunk(run[run.len() - 1]));
+            // SAFETY: thunks of one segment of the committed slot code, readable for the Unit's life.
+            unsafe { os::mem::flush_code(first, (last - first) as usize + THUNK_SIZE); }
+        }
+    }
+
+    /// The first words of a slot nothing has published, whose stub and thunk are synced: `entry`
+    /// in the table and the lazy stub as the target. The thunk's head keeps the table-word path it
+    /// was written with.
+    ///
+    /// # Safety
+    /// The caller alone names this slot, and `initialized` says it has no words yet.
+    pub(super) unsafe fn init_private_slot(&self, entry: u64) {
+        debug_assert!(!self.initialized());
+        (self.slots.table(self.id) as *mut u64).write(entry);
+        self.word().store(self.slots.stub(self.id), Ordering::Relaxed);
+        self.sequence().store(2, Ordering::Release);
+    }
+
+    /// Commits `target`, and turns the thunk's head with `patch(thunk, head)` if it changes: whether
+    /// it did.
+    unsafe fn commit_with(&self, expected: DispatchVersion, target: u64, spans: &[(u64, usize)], cancel: &dyn relax_pool_wire::Cancel,
+        before_release: impl FnOnce(), patch: impl FnOnce(u64, code_mem::heads::Word)) -> Result<bool, InstallError> {
         use os::mem::CodeMemError;
         if expected.sequence & 1 != 0 || expected.sequence.checked_add(2).is_none() || target == 0 {
             return Err(InstallError::Stale);
@@ -268,34 +318,32 @@ impl<'a> SlotWord<'a> {
         }
         before_release();
         self.word().store(target, Ordering::SeqCst);
-        #[cfg(target_arch = "aarch64")]
-        self.sync_head(target);
+        let turned = !os::mem::no_codegen() && {
+            let turned = self.sync_head(target, patch);
+            code_mem::EntryPad::follow(self.id, self.slots.thunk(self.id), expected.target, target);
+            turned
+        };
         seq.store(expected.sequence + 2, Ordering::Release);
-        Ok(())
+        Ok(turned)
     }
 
-    /// A receiver thunk's head for the target just stored, while the claim is held: a direct `b`
-    /// to sealed code (`os::mem::sealed_code`: published where no core could have fetched it
-    /// before), in reach; else the table-word path (a lazy or count stub, a single install, code
-    /// out of reach). A core may run either head while it changes (both are `b`), and either
-    /// reaches a live target. A thunk without a head (an entry wrapper, `immutable_thunk`) stays
-    /// as it is.
-    #[cfg(target_arch = "aarch64")]
-    fn sync_head(&self, target: u64) {
-        if os::mem::no_codegen() {
-            return;
-        }
+    /// The thunk's head for the target just stored, while the claim is held: a direct branch to
+    /// sealed code (`os::mem::sealed_code`: published where no core could have fetched it before,
+    /// or before every core synchronised), in reach; else the table-word path (a lazy or count
+    /// stub, a single install, code out of reach). A core may run either head while it changes,
+    /// and either reaches a live target. A thunk that marks its slot's entries has no head and
+    /// stays as it is. Whether `patch` wrote one.
+    fn sync_head(&self, target: u64, patch: impl FnOnce(u64, code_mem::heads::Word)) -> bool {
         let at = self.slots.thunk(self.id);
+        let sealed = os::mem::sealed_code(target);
         // SAFETY: a published thunk is readable code for the Unit's lifetime.
-        let head = unsafe { std::ptr::read_volatile(at as *const u32) };
-        if !x64::is_thunk_head(head) {
-            return;
-        }
-        let want = if os::mem::sealed_code(target) { x64::thunk_head(at, target) } else { x64::THUNK_HEAD_TABLE };
-        if head != want {
-            // SAFETY: one aligned word of a thunk in the Unit's code memory.
-            unsafe { os::mem::patch_code_u32(at, want) };
-        }
+        let head = unsafe { code_mem::heads::read(at) };
+        // Most x86-64 targets where nothing seals: the thunk is as it was built.
+        if !sealed && !code_mem::heads::may_be_direct(head) { return false; }
+        let Some(table) = code_mem::heads::table(self.slots, self.id) else { return false };
+        let want = if sealed { code_mem::heads::direct(at, target, table).unwrap_or(table) } else { table };
+        if head != want { patch(at, want); }
+        head != want
     }
 
     /// Owner-only redirect. An off-owner counter can win between sampling
@@ -306,7 +354,7 @@ impl<'a> SlotWord<'a> {
                 let current = self.version();
                 assert!(current.sequence != 0 && current.sequence < u64::MAX - 1 && v != 0, "invalid pool redirect");
                 // SAFETY: owner redirects reuse resident targets, including the
-                // lazy stub, a synced count stub or another slot's entry.
+                // lazy stub or another slot's entry.
                 if unsafe { self.commit_install(current, v, &[], &relax_pool_wire::NeverCancel, || {}) }.is_ok() { return; }
                 std::hint::spin_loop();
             }
@@ -317,22 +365,6 @@ impl<'a> SlotWord<'a> {
         }
         self.word().store(v, o);
         sync_thunk(self.slots, self.id);
-    }
-    pub(crate) fn compare_exchange(&self, cur: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
-        if self.slots.table_stride() == POOL_STRIDE {
-            let expected = DispatchVersion { sequence: self.sequence().load(Ordering::Acquire), target: cur };
-            // SAFETY: counter transitions only exchange the already published
-            // stub and the body that was synchronized before arming it.
-            if expected.sequence != 0 && unsafe { self.commit_install(expected, new, &[], &relax_pool_wire::NeverCancel, || {}) }.is_ok() {
-                return Ok(cur);
-            }
-            return Err(self.load(err));
-        }
-        let r = self.word().compare_exchange(cur, new, ok, err);
-        if r.is_ok() {
-            sync_thunk(self.slots, self.id);
-        }
-        r
     }
 }
 
@@ -380,6 +412,14 @@ pub(super) fn tier_rec(slots: &relax_backend::rir::SlotTable, id: u32) -> *const
 
 pub(super) struct TierActive(pub(super) u32);
 
+impl TierActive {
+    /// Registers a build of slot `id`: until the guard drops, `Unit::drop` waits on another thread.
+    pub(super) fn enter(id: u32) -> Self {
+        TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        Self(id)
+    }
+}
+
 impl Drop for TierActive {
     fn drop(&mut self) {
         let mut active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,146 +427,6 @@ impl Drop for TierActive {
         drop(active);
         TIER1_FINISHED.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// A slot's TIER_INBOX link word: the low half of its tier record's word 6 (both targets are
-/// little-endian; the record is 8-byte aligned).
-pub(super) unsafe fn tier_link<'a>(rec: *const AtomicU64) -> &'a std::sync::atomic::AtomicU32 {
-    &*(rec.add(6) as *const std::sync::atomic::AtomicU32)
-}
-
-/// A slot's queue reason (Q_*) while it is on TIER_INBOX: the high half of word 6.
-pub(super) unsafe fn tier_why<'a>(rec: *const AtomicU64) -> &'a std::sync::atomic::AtomicU32 {
-    &*((rec.add(6) as *const std::sync::atomic::AtomicU32).add(1))
-}
-
-/// Bit 31 of `tier_why(rec)` (`rec[6]` high 32 bits): `1` while slot `id` owns its intrusive
-/// `TIER_INBOX` link (`tier_link(rec)`, `rec[6]` low 32 bits) until `drain_tier_inbox` has read
-/// `tier_link(rec)` in `IdStack::walk` and released bit 31. Prevents duplicate `IdStack::push`
-/// cycles even if a live patch or recount resets `T_QUEUED` before a drain runs.
-pub(super) const INBOX_QUEUED: u32 = 1 << 31;
-pub(super) const INBOX_WHY_MASK: u32 = 0xff;
-
-pub(super) unsafe fn tier_inbox_push(rec: *const AtomicU64, id: u32, why: u8, rate: u64) {
-    (*rec.add(7)).store(rate, Ordering::Relaxed);
-    let why_word = tier_why(rec);
-    let mut cur = why_word.load(Ordering::Acquire);
-    let claimed = loop {
-        let next = INBOX_QUEUED | (why as u32);
-        match why_word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break (cur & INBOX_QUEUED) == 0,
-            Err(actual) => cur = actual,
-        }
-    };
-    if claimed {
-        TIER_INBOX.push(id, tier_link(rec));
-    }
-    tier_wake();
-}
-
-pub(super) fn drain_tier_inbox() {
-    if TIER_INBOX.is_empty() {
-        return;
-    }
-    let token = TIER_INBOX.take_all();
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    if up.is_null() {
-        return;
-    }
-    let slots = unsafe { &(&*up).slots };
-    let mut items = Vec::new();
-    crate::lockfree::IdStack::walk(
-        token,
-        |id| unsafe { tier_link(tier_rec(slots, id)).load(Ordering::Relaxed) },
-        |id| unsafe {
-            let rec = tier_rec(slots, id);
-            // `IdStack::walk` already loaded `tier_link(rec)` before invoking this callback.
-            // Releasing `INBOX_QUEUED` via `swap(0, AcqRel)` guarantees any later producer's
-            // `0 -> 1` CAS happens-after our load of `tier_link(rec)`.
-            let rate = (*rec.add(7)).load(Ordering::Relaxed);
-            let why = (tier_why(rec).swap(0, Ordering::AcqRel) & INBOX_WHY_MASK) as u8;
-            items.push((id, why, rate));
-        },
-    );
-    let now = wall_ns();
-    let fns = unsafe { &(&*up).fns };
-    let mut verdicts = Vec::new();
-    for &(id, why, rate) in items.iter().rev() {
-        churn_queued(id);
-        tier_push_locked(id, why, rate, now);
-        // (a slot's key never changes, its flag is an atomic: read off the owner)
-        if (id as usize) < fns.len() && (fns[id as usize].is_unverified(Ordering::Relaxed) || matches!(*fns[id as usize].key(), FnKey::Plain(_))) {
-            verdicts.push(id);
-        }
-    }
-    if !verdicts.is_empty() {
-        let mut h = HOT_VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
-        crate::zone_alloc::kept_with(|| h.extend(verdicts));
-    }
-}
-
-/// SPEC-V: the slots queued hot since the last pick whose code is unverified, and twins (for their
-/// base's verdict), get their checks first in the background checker's queue as they turn hot, not
-/// when their O3 builds start. A large app, cold, queued 13.6k jobs after its first present:
-/// WidgetRef::handle_event's twin waited 23 s for its build, nothing asked for its base's verdict
-/// (a twin has no owner of its own), and the first verdict request came 10 s after the first
-/// frame; the hot UI fns ran twin code for the whole run. A pool worker after its inbox drain: one
-/// owner publish per batch, nothing on the program's threads.
-pub(crate) fn prioritize_hot_verdicts() {
-    let ids = std::mem::take(&mut *HOT_VERDICTS.lock().unwrap_or_else(|e| e.into_inner()));
-    if ids.is_empty() {
-        return;
-    }
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    if up.is_null() || TIER_STOP.load(Ordering::SeqCst) {
-        return;
-    }
-    let _job = compile_job();
-    owner::publish(|| unsafe { prioritize_verdicts(up, &ids) });
-}
-
-/// Slot `id`, queued for O3 by its calls or loops at cost rate `rate`, stays queued: a worker took
-/// it for its build, or the run ends with it queued and not gone cold (record_queued_at_exit). Its
-/// queued verdict goes into the cache: a later launch that links its code counts it rather than
-/// making it final (stored_tier_verdict), unless a verdict after this one parked it or its O3 code
-/// was stored.
-/// Unit lock held.
-pub(super) unsafe fn record_queued(up: *mut Unit, id: u32, rate: u64) {
-    let u = &mut *up;
-    if u.immutable_dispatch() { return; }
-    if let Some(mut c) = u.cache.take() {
-        c.record_tier_queued(u, id, rate);
-        u.cache = Some(c);
-    }
-}
-
-/// The run ends (owner, unit lock): the entries still queued for their calls or loops store their
-/// queued verdicts, but not those whose code went cold waiting (o3_pick_cold's rule: their record
-/// under the threshold): a backlog the workers never reached is mostly startup bursts, which the
-/// next launch's counted builds parked.
-pub(crate) fn record_queued_at_exit(u: &mut Unit) {
-    if u.immutable_dispatch() { return; }
-    let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return };
-    if u.cache.is_none() {
-        return;
-    }
-    let cold_leaves = ahead_policy().o3_cold_leaves;
-    let now = tier_clock();
-    let keep: Vec<(u32, u64)> = queue::tiers().iter()
-        .filter(|e| matches!(e.1, Q_CALLS | Q_LOOP) && (e.0 as usize) < u.fns.len()
-            && !(cold_leaves && unsafe { tier_cost_now(tier_rec(&u.slots, e.0), threshold, now).0 < threshold }))
-        .map(|e| (e.0, e.3)).collect();
-    let up: *mut Unit = u;
-    for (id, rate) in keep {
-        unsafe { record_queued(up, id, rate) };
-    }
-}
-
-/// A tier push happened: one parked pool worker looks.
-#[inline]
-pub(super) fn tier_wake() {
-    TIER_GEN.fetch_add(1, Ordering::SeqCst);
-    queue::wake();
 }
 
 /// Every parked worker looks (stop, admission changes).
@@ -539,7 +439,6 @@ pub(super) fn tier_wake_all() {
 pub(crate) fn stop_compiling() {
     TIER_STOP.store(true, Ordering::SeqCst);
     SPEC_STOP.store(true, Ordering::SeqCst);
-    crate::postframe::wake_image_window();
     crate::borrowck::lazy::stop();
     crate::preempt::stop_all();
     tier_wake_all();
@@ -571,33 +470,13 @@ pub(crate) unsafe fn end_unit(up: *mut Unit, no_thread_in_it: bool) {
     }
 }
 
-pub(super) const Q_CALLS: u8 = 0;
+/// Why a slot's O3 build is queued: built again (a patch, a verdict, a front that is ready now)
+pub(super) const Q_RETIER: u8 = 0;
 
-pub(super) const Q_LOOP: u8 = 1;
+/// Its `#[relax::optimize]` mark asks for O3
+pub(super) const Q_MARKED: u8 = 1;
 
-pub(super) const Q_RETIER: u8 = 2;
-
-pub(super) const Q_MARKED: u8 = 3;
-
-/// PGO: a counted build's window is over (pgo_poll)
-pub(super) const Q_PROFILED: u8 = 4;
-
-pub(super) const Q_WHY: [&str; 5] = ["calls", "loop", "retier", "marked", "profiled"];
-
-/// Queued by how the slot runs (rt_hot: its calls, its loops): its O2 build (o2_hot), then its
-/// counted build
-pub(super) fn queued_hot(why: u8) -> bool {
-    matches!(why, Q_CALLS | Q_LOOP)
-}
-
-/// SPEC-V: a promotion that waits for a body's clean verdict.
-#[derive(Clone, Copy)]
-pub(super) enum Await {
-    /// an O3 build, queued for `why` at `rate`
-    Tier(u8, u64),
-    /// an O2 build of baseline code
-    O2,
-}
+pub(super) use crate::inspect::tierlog::Q_WHY;
 
 /// SPEC-V: what the last sweep looked at (its unit, patch state and collect epoch: any change makes the
 /// next sweep look at every flagged slot) and the slots flagged since (unit, slot).
@@ -623,18 +502,44 @@ pub(super) fn note_verified(u: &Unit, id: u32) {
 
 /// SPEC-V: slot `id` of `u` was flagged unverified (its next sweep looks at it).
 pub(crate) fn note_unverified(u: &Unit, id: u32) {
-    // (a verdict is wanted from now on: an idle worker looks again)
+    {
+        let mut st = SWEEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::zone_alloc::kept_with(|| st.flagged.push((u as *const Unit as usize, id)));
+    }
+    // Ensure housekeeping workers exist and wake one so late borrow-check verdicts
+    // (including required runtime checks) are applied even without prior queue jobs.
+    if !u.aux { super::queue::start(); }
     w0_wake();
-    let mut st = SWEEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    crate::zone_alloc::kept_with(|| st.flagged.push((u as *const Unit as usize, id)));
 }
 
-pub(super) fn await_verdict(id: u32, w: Await) {
+/// The startup's release: until it (`released`) the links of twins' stored code (twin_stored) wait
+/// here for their bases: (unit, twin, stored O3 code).
+pub(super) struct BaseSlots {
+    pub(super) released: bool,
+    pub(super) twins: Vec<(usize, u32, bool)>,
+}
+
+/// The startup released its workers (after the first present): the twins linked so far ask for
+/// their bases. Unit lock held.
+pub(super) unsafe fn release_base(up: *mut Unit) {
+    if !(*up).hydrate.is_ready() { return; }
+    let twins = {
+        let mut g = BASE.lock().unwrap_or_else(|e| e.into_inner());
+        g.released = true;
+        std::mem::take(&mut g.twins)
+    };
+    for (unit, t, o3) in twins {
+        if unit == up as usize { twin_stored(up, t, o3); }
+    }
+}
+
+/// SPEC-V: slot `id`'s O3 build, asked for `why`, waits for a clean verdict.
+pub(super) fn await_verdict(id: u32, why: u8) {
     SWEPT.store(u64::MAX, Ordering::Relaxed);
     w0_wake();
     let mut a = AWAIT_VERDICT.lock().unwrap_or_else(|e| e.into_inner());
-    if !a.iter().any(|x| x.0 == id && matches!((x.1, w), (Await::Tier(..), Await::Tier(..)) | (Await::O2, Await::O2))) {
-        crate::zone_alloc::kept_with(|| a.push((id, w)));
+    if !a.iter().any(|x| x.0 == id) {
+        crate::zone_alloc::kept_with(|| a.push((id, why)));
     }
 }
 
@@ -642,7 +547,7 @@ pub(super) fn await_verdict(id: u32, w: Await) {
 pub(crate) fn specv_held() -> bool {
     let mut s = SPECV_HOLD.load(Ordering::Relaxed);
     if s == u8::MAX {
-        s = if specv_hold_ms().is_some() { 2 } else { 0 };
+        s = if specv_hold().is_some() { 2 } else { 0 };
         let _ = SPECV_HOLD.compare_exchange(u8::MAX, s, Ordering::Relaxed, Ordering::Relaxed);
         s = SPECV_HOLD.load(Ordering::Relaxed);
     }
@@ -650,61 +555,19 @@ pub(crate) fn specv_held() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let at = FIRST_PRESENT_NS.load(Ordering::Acquire);
-            if at == 0 || wall_ns() < at + specv_hold_ms().unwrap_or(0) * 1_000_000 {
-                return true;
-            }
+            let held = match specv_hold() {
+                Some(SpecvHold::Ms(ms)) => {
+                    let at = FIRST_PRESENT_NS.load(Ordering::Acquire);
+                    at == 0 || wall_ns() < at + ms * 1_000_000
+                }
+                Some(SpecvHold::File(path)) => std::path::Path::new(path).exists(),
+                None => false,
+            };
+            if held { return true; }
             specv_release();
             false
         }
     }
-}
-
-pub(super) const PEND_WHY_NAMES: [&str; 6] = ["verdict pending", "no RIR", "baseline body", "provisional body", "complete body", "building"];
-
-/// The state of slot `m`, a pending slot of a completion build that came out provisional again
-/// (an index into PEND_WHY).
-pub(super) fn pend_why(u: &Unit, m: u32) -> usize {
-    let f = &u.fns[m as usize];
-    if f.is_unverified(Ordering::Relaxed) && verdict_awaited(u, m) {
-        return 0;
-    }
-    if f.is_building() {
-        return 5;
-    }
-    match inline_body(f) {
-        None => 1,
-        Some(r) if r.baseline => 2,
-        Some(r) if !r.pending.is_empty() => 3,
-        Some(_) => 4,
-    }
-}
-
-pub(crate) fn provisional_summary() -> String {
-    let n = |i: usize| PROVISIONAL_COUNT[i].load(Ordering::Relaxed);
-    let why = PEND_WHY_NAMES.iter().enumerate().map(|(i, w)| format!("{w} {}", PEND_WHY[i].load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ");
-    let linked = LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len());
-    let b = |i: usize| LINKED_PROVISIONAL_BUILDS[i].load(Ordering::Relaxed);
-    format!("{} stored, {} completions queued, {} replaced by complete bodies, {} completions discarded as provisional again (their pending slots: {why}), {} waiting at exit; {} preparations left out fronts a take could not make, {} had fact answers from a body not complete; {} linked from provisional entries, builds started for them: verified O1 {} over baseline code and {} over O1 or O2 code, {} O2 over O2 code, {} O2 tier-ups", n(0), n(1), n(2), n(5), PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).len(), n(3), n(4), linked, b(0), b(1), b(2), b(3))
-}
-
-/// Slot `m`, a pending slot of a provisional body, is final now: its verdict is in and the body
-/// callers take in (if it has one yet) is complete. A baseline body counts as final: the
-/// completion build builds the normal one. A verdict that is in and not clean is final too: the
-/// slot is never inlined into verified code.
-pub(super) fn pending_final(u: &Unit, m: u32) -> bool {
-    let f = &u.fns[m as usize];
-    if f.is_unverified(Ordering::Relaxed) {
-        return !verdict_awaited(u, m);
-    }
-    inline_body(f).is_none_or(|r| r.baseline || r.pending.is_empty())
-}
-
-/// Slot `s`'s provisional body (pending slots `pending`) can be completed now: the slot is
-/// verified (an unverified one is rebuilt at its verdict: the specv sweep) and its pending slots
-/// are all final.
-pub(super) fn completion_ready(u: &Unit, s: u32, pending: &[u32]) -> bool {
-    !u.fns[s as usize].is_unverified(Ordering::Relaxed) && pending.iter().all(|&m| pending_final(u, m))
 }
 
 /// Recover a missing record from source without installing any code. A fresh
@@ -729,22 +592,22 @@ pub(crate) unsafe fn compile_pool_recovery(up: *mut Unit, root: u32)
     };
     if !ready(&*up, root) || !(&*up).refresh_verified(root) { return None; }
     rebuild_rir_for_inspect(up, root).ok()?;
-    if !(&*up).fns[root as usize].meta().rir.as_ref()?.pending.is_empty() {
+    if !(&*up).fns[root as usize].meta().rir.as_ref()?.aux().pending.is_empty() {
         let mut stack = vec![(root, false)];
         let mut expanded = crate::fxhash::HashSet::default();
         while let Some((id, rebuild)) = stack.pop() {
             if !ready(&*up, id) || !(&*up).refresh_verified(id) { return None; }
             let f = &(&*up).fns[id as usize];
-            let Some(r) = inline_body(f).filter(|r| !r.pending.is_empty()) else { continue };
+            let Some(r) = inline_body(f).filter(|r| !r.aux().pending.is_empty()) else { continue };
             if !rebuild {
                 // A shared dependency is complete by its next visit. An
                 // unfinished second visit closes a cycle, so fail closed.
                 if !expanded.insert(id) { return None; }
                 stack.push((id, true));
-                stack.extend(r.pending.iter().rev().map(|&c| (c, false)));
+                stack.extend(r.aux().pending.iter().rev().map(|&c| (c, false)));
                 continue;
             }
-            if id != root && !export_full() && f.meta().rir.as_ref().is_some_and(|r| r.full) {
+            if id != root && !export_full() && f.meta().rir.as_ref().is_some_and(|r| r.full()) {
                 // Keep the full O2 input alongside its new normal body.
                 (&mut *up).fns[id as usize].meta_mut().normal_rir = None;
                 build_rir_mode(up, id, RirMode::Normal).ok()?;
@@ -752,127 +615,21 @@ pub(crate) unsafe fn compile_pool_recovery(up: *mut Unit, root: u32)
                 rebuild_rir_for_inspect(up, id).ok()?;
             }
             let fresh = inline_body(&(&*up).fns[id as usize])?;
-            if upgradable(fresh) || !fresh.pending.is_empty() { return None; }
+            if upgradable(fresh) || !fresh.aux().pending.is_empty() { return None; }
         }
     }
     let input = (&*up).fns[root as usize].meta().rir.clone()?;
-    if !ready(&*up, root) || upgradable(&input) || !input.pending.is_empty() { return None; }
+    if !ready(&*up, root) || upgradable(&input) || !input.aux().pending.is_empty() { return None; }
     let code = compile_fn_with_features(up, root).ok()?;
     let f = &(&*up).fns[root as usize];
     (ready(&*up, root) && !f.is_unverified(Ordering::Acquire)
         && std::sync::Arc::ptr_eq(&input, f.meta().rir.as_ref()?)).then_some(code)
 }
 
-/// Slot `id`'s completion build: a verified O1 rebuild (o1v_enqueue: once per slot), noted in
-/// COMPLETING.
-pub(super) unsafe fn completion_enqueue(up: *mut Unit, id: u32) {
-    crate::zone_alloc::kept_with(|| COMPLETING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((up as usize, id)));
-    if o1v_enqueue(up, id, false) {
-        PROVISIONAL_COUNT[1].fetch_add(1, Ordering::Relaxed);
-    } else if let Some(s) = COMPLETING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        s.remove(&(up as usize, id));
-    }
-}
-
-/// The completion of provisional bodies (PROVISIONAL) whose pending slots are all final now:
-/// each gets one verified O1 rebuild in the background (completion_enqueue: once per slot, after
-/// the first present), whose body and cache entry replace the provisional ones; bottom-up, as a
-/// completion makes its callers' pending slot final. A completion that comes out provisional
-/// again is discarded (o2_finish): the body and its entry stay provisional, and a later session
-/// completes them only if it builds the slot again for another reason. Under the unit lock.
-pub(super) unsafe fn complete_provisional(up: *mut Unit) {
-    let u = &*up;
-    let mut ready = Vec::new();
-    {
-        let mut g = PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|(k, s, pending)| {
-            if *k != up as usize {
-                return true;
-            }
-            // completed meanwhile (a complete body replaced it)
-            if inline_body(&u.fns[*s as usize]).is_some_and(|r| r.pending.is_empty()) {
-                return false;
-            }
-            if completion_ready(u, *s, pending) {
-                ready.push(*s);
-                return false;
-            }
-            true
-        });
-    }
-    for s in ready {
-        completion_enqueue(up, s);
-    }
-}
-
-/// Slot `id` just linked an entry (cache.rs link_entry): provisional code is noted
-/// (LINKED_PROVISIONAL), nothing more. Owner thread.
-pub(super) unsafe fn linked_provisional(up: *mut Unit, id: u32) {
-    if let Some(level) = (&mut *up).cache.as_mut().and_then(|c| c.last_provisional.take()) {
-        note_linked_provisional(up, id, level);
-    }
-}
-
-/// Provisional code of level `level` (baseline 0, O1 1, O2 2) installed from the cache or the
-/// startup image.
-pub(super) fn note_linked_provisional(up: *mut Unit, id: u32, level: u8) {
-    crate::zone_alloc::kept_with(|| LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((up as usize, id), level));
-}
-
-pub(super) fn note_linked_provisional_batch(up: *mut Unit, items: &[(u32, u8)]) {
-    if items.is_empty() { return; }
-    crate::zone_alloc::kept_with(|| {
-        let mut linked = LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner());
-        let linked = linked.get_or_insert_with(Default::default);
-        linked.reserve(items.len());
-        linked.extend(items.iter().map(|&(id, level)| ((up as usize, id), level)));
-    });
-}
-
-/// o2_build_install: a build starting for slot `id` (`o1`: a verified O1 rebuild), counted when
-/// the slot's code was linked from a provisional entry (LINKED_PROVISIONAL_BUILDS).
-pub(super) fn count_linked_provisional_build(up: *mut Unit, id: u32, o1: bool) {
-    let Some(level) = LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(up as usize, id)).copied()) else { return };
-    let i = if o1 {
-        if COMPLETING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&(up as usize, id))) {
-            return;
-        }
-        usize::from(level >= 1)
-    } else if level >= 2 {
-        2
-    } else {
-        3
-    };
-    LINKED_PROVISIONAL_BUILDS[i].fetch_add(1, Ordering::Relaxed);
-}
-
-/// After store_rir's own work, on each of its paths: a provisional body stored (`.2`) whose
-/// pending slots are all final already gets its completion build (a verdict that came in while
-/// it was built); a provisional body replaced by a complete one (`.3`) may complete those that
-/// took it in (complete_provisional).
-pub(super) struct CompleteAfter(pub(super) *mut Unit, pub(super) u32, pub(super) bool, pub(super) bool);
-
-impl Drop for CompleteAfter {
-    fn drop(&mut self) {
-        let (up, id, provisional, completed) = (self.0, self.1, self.2, self.3);
-        unsafe {
-            if completed {
-                complete_provisional(up);
-            } else if provisional && inline_body(&(&*up).fns[id as usize]).is_some_and(|r| !r.pending.is_empty() && completion_ready(&*up, id, &r.pending)) {
-                completion_enqueue(up, id);
-            }
-        }
-    }
-}
-
 /// SPEC-V repro hook: the held verdicts are released (once per hold).
 pub(crate) fn specv_release() {
     let s = SPECV_HOLD.load(Ordering::Relaxed);
     if (s == 1 || s == 2) && SPECV_HOLD.compare_exchange(s, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        let held = std::mem::take(&mut *O1V_HELD.lock().unwrap_or_else(|e| e.into_inner()));
-        if !held.is_empty() {
-            for (unit, id) in held { queue::o2(unit, id, queue::O2Kind::Verified, wall_ns()); }
-        }
         SPECV_RELEASES.fetch_add(1, Ordering::Relaxed);
         SWEPT.store(u64::MAX, Ordering::Relaxed);
         crate::inspect::flightrec::event("specv.release", "SPEC-V repro hook: the held verdicts are released", 0, 0);
@@ -956,7 +713,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                     || !owners.is_empty() && u.verdict_owner(id as u32).is_some_and(|d| owners.contains(&d));
                 if was_cleared || looked && u.refresh_verified(id as u32) {
                     if specv_trace() {
-                        eprintln!("specv @{:.3} verified #{} {} (o3={} plain_calls={})", wall_ns() as f64 / 1e9, id, short_name(&f.name()), f.is_o3(Ordering::Relaxed), f.meta().rir.as_ref().map_or(false, |r| r.plain_calls));
+                        eprintln!("specv @{:.3} verified #{} {} (o3={} plain_calls={})", wall_ns() as f64 / 1e9, id, short_name(&f.name()), f.is_o3(Ordering::Relaxed), f.meta().rir.as_ref().map_or(false, |r| r.plain_calls()));
                     }
                     // D3: the installed code lacks the verdict's disjoint-index checks; O3 code built
                     // while unverified lacks its noalias facts: built again
@@ -1046,24 +803,11 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             });
         }
         relower_twin_callers(up, &tc);
-        // the rest of the compiled slots verified after their build: a verified O1 rebuild becomes
-        // their entry (their code and entry were the unverified lowering; the twin callers among
-        // them get their O2 build above)
-        for &c in &verified {
-            if u.fns[c as usize].is_compiled() && !tc.below.contains(&c) {
-                o1v_enqueue(up, c, false);
-            }
-        }
-        // provisional bodies whose pending slots were these
-        if !verified.is_empty() {
-            complete_provisional(up);
-        }
-        for &id in &relower { tier_push(id, Q_RETIER, 0); }
-        // D3: built for its run-time checks at its pick, hot or not (o3_pick_cold never leaves
-        // it), without spending the slot's retiers
+        for &id in &relower { tier_push(id, Q_RETIER); }
+        // D3: built for its run-time checks, without spending the slot's retiers
         for &id in &relower_fix {
             (*tier_rec(&u.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed);
-            tier_push(id, Q_RETIER, 0);
+            tier_push(id, Q_RETIER);
         }
         for &r in &rejected_in {
             if specv_trace() {
@@ -1080,48 +824,25 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
         if (!verified.is_empty() || !relower.is_empty() || !relower_fix.is_empty() || !failed.is_empty()) && crate::inspect::flightrec::on() {
             // (why code is rebuilt right after: the recorder's answer to a verdict-driven change)
             let first = relower.iter().chain(relower_fix.iter()).chain(tc.below.iter()).take(4).map(|&c| short_name(&u.fns[c as usize].name()).to_string()).collect::<Vec<_>>().join(", ");
-            crate::inspect::flightrec::event("specv.sweep", &format!("{} verified late, {} O3 rebuilt, {} twin callers to O2, {} rejected; {} bases run twin code so far: {}", verified.len(), relower.len() + relower_fix.len(), tc.below.len(), failed.len(), SPECV_BORROWS.load(Ordering::Relaxed), first), verified.len() as u64, (relower.len() + relower_fix.len()) as u64);
+            crate::inspect::flightrec::event("specv.sweep", &format!("{} verified late, {} O3 rebuilt, {} twin callers queued, {} rejected; {} bases run twin code so far: {}", verified.len(), relower.len() + relower_fix.len(), tc.below.len(), failed.len(), SPECV_BORROWS.load(Ordering::Relaxed), first), verified.len() as u64, (relower.len() + relower_fix.len()) as u64);
         }
-        let released: Vec<(u32, Await)> = {
+        let released: Vec<(u32, u8)> = {
             let mut a = AWAIT_VERDICT.lock().unwrap_or_else(|e| e.into_inner());
             // the list outlives the compiler zone (a swap destroys it): the kept part is allocated
             // in the kept heap (assigning a Vec made outside kept_with kept its zone buffer, and
             // the next await_verdict after a swap faulted reading it)
             // an O3 build of unverified code waits only for a live patch's verdict (Unit::o3_allowed)
             let all = std::mem::take(&mut *a);
-            let (go, keep): (Vec<_>, Vec<_>) = crate::zone_alloc::kept_with(|| all.into_iter().partition(|(id, w)| match w {
-                Await::Tier(..) => u.o3_allowed(*id),
-                Await::O2 => !u.fns[*id as usize].is_unverified(Ordering::Relaxed),
-            }));
+            let (go, keep): (Vec<_>, Vec<_>) = crate::zone_alloc::kept_with(|| all.into_iter().partition(|(id, ..)| u.o3_allowed(*id)));
             *a = keep;
             go
         };
-        for (id, w) in released {
-            match w {
-                Await::Tier(why, rate) => tier_push(id, why, rate),
-                Await::O2 => {
-                    O2_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(&(up as usize, id));
-                    o2_base(up, id);
-                }
-            }
-        }
+        for (id, why) in released { tier_push(id, why); }
     });
 }
 
 /// slots one publish of sweep_verdicts looks at
 pub(super) const SWEEP_CHUNK: usize = 4096;
-
-/// Queue the borrowed base for its own O2 build.
-pub(super) unsafe fn borrow_build_enqueue(up: *mut Unit, id: u32) {
-    if !queue::takes_jobs() { return; }
-    // (an O2 build: marked hot, as o2_base marks the slots it queues)
-    (&*up).fns[id as usize].set_hot_hint(true, Ordering::Relaxed);
-    O2_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((up as usize, id));
-    crate::zone_alloc::kept_with(|| queue::o2(up as usize, id, queue::O2Kind::Borrow, wall_ns()));
-}
-
-/// SPEC-V: at most this many callees are built ahead of one replacement's install (prebuild_callees)
-pub(super) const PREBUILD_MAX: usize = 256;
 
 /// SPEC-V (inspect): why linked code's call to a twin stays a twin call, the first clause of the
 /// retarget rule that fails (Unit::twin_kept), in its order
@@ -1149,14 +870,13 @@ pub(crate) fn twin_kept_summary() -> Option<String> {
     (l + i > 0).then(|| format!("twin calls kept as twin calls: {l} at links ({ls}), {i} in the image written ({is})"))
 }
 
-/// SPEC-V: twin `t` got code and its base has none: the base gets its own (verified) build in the
+/// SPEC-V: twin `t` got code and its base has none: the base gets its own build in the
 /// background, so it has a code entry. A twin whose base never ran is called by linked code
 /// (startup image, cache entries lowered before the caller's verdict) that no relowering here
 /// reaches; with the base's entry the next launch's image and links send those calls to the base
 /// (build_image, twin_link_target) instead of running the twin. `hot`: the twin proved the body
-/// hot (its O3 build, or stored O3 code): the base is built at O3 too, after its O2 build gives it
-/// code, so the next launch links O3 code for it instead of building it. True: asked for now.
-/// Owner thread.
+/// hot (its O3 build, or stored O3 code): a compiled base goes on to its own O3 build. True:
+/// asked for now. Owner thread.
 pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
     let u = &*up;
     if !queue::takes_jobs() || u.cache.is_none() { return false; }
@@ -1165,24 +885,16 @@ pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
         return false;
     }
     let f = &u.fns[b as usize];
-    let already_fast = f.is_compiled() && (!hot || f.is_o3(Ordering::Relaxed) || f.is_o3_baseline(Ordering::Acquire) || f.is_cached_o2(Ordering::Relaxed));
+    let already_fast = f.is_compiled() && (!hot || f.is_o3(Ordering::Relaxed) || f.is_o3_baseline(Ordering::Acquire));
     if already_fast || f.meta().build_err.is_some() || !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)) || matches!(u.verdict_state(b), Verdict::Failed(_)) {
         return false;
     }
-    let queued = o2_twin_base(up, b);
-    if hot && !f.is_o3(Ordering::Relaxed) {
-        if !queued && f.is_compiled() && f.meta().rir_from == RIR_TIER_UP {
-            take_twin_o3_base(up, b);
-            take_twin_heat(u, b, t);
-            return queue_now(u, b, Q_MARKED, 0);
-        }
-        let key = (up as usize, b);
-        crate::zone_alloc::kept_with(|| {
-            let mut bases = TWIN_O3_BASES.lock().unwrap_or_else(|e| e.into_inner());
-            if !bases.contains(&key) { bases.push(key); }
-        });
+    if f.is_compiled() {
+        if !queue_now(u, b, Q_MARKED) { return false; }
+    } else {
+        SPEC_UNIT.store(up, Ordering::Release);
+        queue::spec(up as usize, b);
     }
-    if !queued { return false; }
     TWIN_BASE_BUILDS.fetch_add(1, Ordering::Relaxed);
     if specv_trace() {
         eprintln!("specv @{:.3} #{} {}: base of {}twin #{} built in the background", wall_ns() as f64 / 1e9, b, short_name(&u.fns[b as usize].name()), if hot { "hot " } else { "" }, t);
@@ -1260,10 +972,12 @@ mod tests {
     fn immutable_tier_eligibility_and_profile_order() {
         let v = |tier, gen| CodeKind::new(tier, origin::FRESH).pool_tier(LoweringMode::Normal, true, false, true, false, gen);
         let mut current = None;
-        for (i, (tier, gen)) in [(tier::BASELINE, 0), (tier::O1, 0), (tier::O2, 0), (tier::O3, 0), (tier::O3, 7)].into_iter().enumerate() {
-            let next = v(tier, gen).unwrap();
+        let full = PoolVerdict { rank: TierRank::O3Full, ..v(tier::O3, 0).unwrap() };
+        for (i, (tier, next)) in [(tier::BASELINE, v(tier::BASELINE, 0)), (tier::O1, v(tier::O1, 0)), (tier::O2, v(tier::O2, 0)),
+            (tier::O3, v(tier::O3, 0)), (tier::O3, Some(full)), (tier::O3, v(tier::O3, 7))].into_iter().enumerate() {
+            let next = next.unwrap();
             assert_eq!(next.rank as usize, i);
-            assert_eq!(next.counting_eligible, i < 4);
+            assert_eq!(next.counting_eligible, i < 5);
             assert_eq!(CodeKind::from_pool_tier(next, origin::IMAGE).unwrap().tier, tier);
             assert!(pool_promotes(next, current));
             current = Some(next);
@@ -1292,8 +1006,8 @@ mod tests {
     }
 
     #[test]
-    fn immutable_thunk_tiers_rearm_alias_and_rollback() {
-        isolated_test!(immutable_thunk_tiers_rearm_alias_and_rollback);
+    fn immutable_thunk_tiers_alias_and_rollback() {
+        isolated_test!(immutable_thunk_tiers_alias_and_rollback);
         let mut u = pool_unit("pool_ladder");
         owner::call(owner::Class::Program, || unsafe {
             let body = x64::jump_to(seven as *const () as u64);
@@ -1309,65 +1023,50 @@ mod tests {
             let first = u.install(0, &body, &[], vec![], 0).unwrap();
             check(&u, 2, 7);
             u.arm_counter(0, first);
-            let stub = slot_word(&u, 0);
-            let bytes = image(stub, x64::COUNT_STUB_SIZE);
-            check(&u, 3, 7);
+            assert_eq!(slot_word(&u, 0), first);
+            check(&u, 2, 7);
             let rec = tier_rec(&u.slots, 0);
-            assert!(settle_final(&u, 0));
-            check(&u, 4, 7);
-            {
-                let _kind = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
-                u.install(0, &body, &[], vec![], 0).unwrap();
-                assert_eq!(u.pool_verdict(0), None);
-                assert_eq!(u.pool_incumbent(0).unwrap().rank, TierRank::O1);
-            }
-            check(&u, 5, 7);
+            assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_COUNTING);
             {
                 let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
                 u.install(0, &better, &[], vec![], 0).unwrap();
             }
-            check(&u, 6, 9);
-            assert_eq!((*rec.add(3)).swap(T_REARMING, Ordering::SeqCst), T_FINAL);
-            FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
-            let base = u.install_pool_o3(0, &body, &[], &[], &[], &digest, 0, true).unwrap();
-            (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
-            assert!(!settle_final(&u, 0));
-            assert_ne!(stub, slot_word(&u, 0));
+            check(&u, 3, 9);
+            let base = u.install_pool_o3(0, &body, &[], &[], &[], &digest, 0).unwrap();
+            assert_eq!(slot_word(&u, 0), base);
             assert_eq!((*rec.add(1)).load(Ordering::Acquire), base);
-            assert_eq!(image(stub, x64::COUNT_STUB_SIZE), bytes);
-            check(&u, 7, 7);
+            check(&u, 4, 7);
             {
                 let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
                 assert!(u.install(0, &better, &[], vec![], 0).is_err());
             }
-            check(&u, 7, 7);
-            let pgo = u.install_pool_o3(0, &better, &[], &[], &[], &digest, 1, false).unwrap();
-            check(&u, 8, 9);
+            check(&u, 4, 7);
+            let pgo = u.install_pool_o3(0, &better, &[], &[], &[], &digest, 1).unwrap();
+            check(&u, 5, 9);
             assert_eq!(u.pool_verdict(0).unwrap().rank, TierRank::O3Pgo);
-            assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
             assert_eq!((*rec.add(1)).load(Ordering::Acquire), pgo);
-            assert!(u.install_pool_o3(0, &body, &[], &[], &[], &digest, 1, false).is_err());
+            assert!(u.install_pool_o3(0, &body, &[], &[], &[], &digest, 1).is_err());
             let gen = u.begin_patch();
             let patched = u.install(0, &body, &[], vec![], gen).unwrap();
-            check(&u, 9, 7);
+            check(&u, 6, 7);
             assert!(u.install(0, &body, &[], vec![], gen).is_err());
             let promoted = {
                 let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
                 u.install(0, &body, &[], vec![], 0).unwrap()
             };
-            check(&u, 10, 7);
+            check(&u, 7, 7);
             assert_eq!(u.rollback_gen(gen), vec![0]);
             assert!(crate::stale::lookup(patched).is_some());
             assert!(crate::stale::lookup(promoted).is_some());
             assert_eq!(slot_word(&u, 0), pgo);
             assert!(u.fns[0].is_o3(Ordering::Acquire));
-            check(&u, 11, 9);
+            check(&u, 8, 9);
             u.attach_alias(1, 0);
             assert_eq!(run(u.slots.thunk(1)), 9);
             assert_eq!(u.pool_verdict(1), None);
             u.detach_alias(1);
             assert_eq!(SlotWord::of(&u.slots, 1).version().sequence, 6);
-            check(&u, 11, 9);
+            check(&u, 8, 9);
             assert_eq!(run(first), 7);
             assert_eq!(u.code.read().unwrap().slot_at(first), Some(0));
             TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
@@ -1381,9 +1080,9 @@ mod tests {
         owner::call(owner::Class::Program, || {
             let code = x64::jump_to(seven as *const () as u64);
             let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
-            let cap = u.pool_candidate(0, CodeKind::new(tier::O1, origin::FRESH), false, true, 0).unwrap();
+            let cap = u.pool_candidate(0, CodeKind::new(tier::O1, origin::FRESH), false, false, true, 0).unwrap();
             let version = u.fns[0].version;
-            let at = u.install_pool_body(0, version, &code, &[], &[], &[], &digest, cap, false, &NeverCancel).unwrap();
+            let at = u.install_pool_body(0, version, &code, &[], &[], &[], &digest, cap, &NeverCancel).unwrap();
             assert_eq!(u.pool_verdict(0), Some(cap));
             u.arm_counter(0, at);
             assert_eq!(slot_word(&u, 0), at);
@@ -1517,15 +1216,15 @@ mod tests {
         assert_eq!(slot.load(Ordering::Acquire), old);
     }
 
-    /// A receiver thunk's head follows its slot's target under the claim (`SlotWord::sync_head`):
-    /// a direct `b` to sealed code, the table-word path to anything else. Eight threads call
+    /// A thunk's head follows its slot's target under the claim (`SlotWord::sync_head`): a direct
+    /// branch to sealed code, the table-word path to anything else. Eight threads call
     /// through the thunk all the while, four with a JIT thread block and four without one (a
     /// native audio thread before its first entry), and every call reaches a live target, also
     /// after a sealed target they ran is retired by a trap fill.
-    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn receiver_thunk_heads_follow_their_target_under_eight_callers() {
-        isolated_test!(receiver_thunk_heads_follow_their_target_under_eight_callers);
+    fn thunk_heads_and_entry_pads_follow_their_slot_under_eight_callers() {
+        isolated_test!(thunk_heads_and_entry_pads_follow_their_slot_under_eight_callers);
+        use code_mem::heads;
         use std::sync::atomic::AtomicBool;
         rt_fn! { leaf fn eleven() -> u64 { 11 } }
         rt_fn! { leaf fn thirteen() -> u64 { 13 } }
@@ -1535,7 +1234,7 @@ mod tests {
         // Each target on a page of its own (a trap fill takes whole pages): sealed in the band
         // where there is one, or a single install.
         let place = |f: u64, sealed: bool| owner::call(owner::Class::Program, || {
-            let code = x64::jump_to(f);
+            let code = body_code(f);
             if !sealed || u.sealed_end == 0 {
                 let at = u.code_bump(WIN_CODE, page, page);
                 // SAFETY: a fresh page of the code window, published below before any call.
@@ -1547,7 +1246,9 @@ mod tests {
             }
             let at = try_bump(&u.sealed_next, page, page, u.sealed_end).unwrap();
             let (next, used) = (AtomicU64::new(at), AtomicU64::new(0));
-            let piece = [PoolCode { kind: PoolCodeKind::Jump, code: &code, relocs: &[], binds: &[], align: 16, group: None }];
+            let kind = PoolCodeKind::Body { id: 1, kind: CodeKind::new(tier::O3, origin::FRESH), twin: false };
+            let body: Vec<u8> = code.iter().copied().chain(relax_backend::rir::unwind_info_words(&[], &[], &[], 0).into_iter().flat_map(u32::to_le_bytes)).collect();
+            let piece = [PoolCode { kind, code: &body, relocs: &[], binds: &[], align: 16, group: None }];
             let batch = PoolBatch { code: &piece, target: PoolTarget::Window { next: &next, end: at + page, used: &used, seal: true },
                 tls_key: None, tls_slow: None, resume: None, separate_groups: None, strict_wx: true, workers: 1 };
             let published = link_pool_batch(None, &batch, &NeverCancel).unwrap();
@@ -1562,14 +1263,43 @@ mod tests {
         let thunk = u.slots.thunk(1);
         let slot = SlotWord::of(&u.slots, 1);
         // SAFETY: the slot's thunk is published and permanent.
-        let head = || unsafe { std::ptr::read_volatile(thunk as *const u32) };
-        assert!(x64::is_thunk_head(head()), "a pool slot's thunk has a head: {:#x}", head());
+        let head = || unsafe { heads::read(thunk) };
+        let table = heads::table(&u.slots, 1).expect("a pool slot's thunk has a head");
+        assert_eq!(head(), table);
+        // SAFETY: a sealed body has its pad before it.
+        let pad_word = |body: (u64, usize)| unsafe { heads::read(body.0 - heads::SIZE) };
         let commit = |to: (u64, usize)| {
             // SAFETY: every target is published, resident code for the test's lifetime.
             unsafe { slot.commit_install(slot.version(), to.0, &[], &NeverCancel, || {}) }.unwrap();
-            let want = if sealed && to != c { x64::thunk_head(thunk, to.0) } else { x64::THUNK_HEAD_TABLE };
+            let want = if sealed && to != c { heads::direct(thunk, to.0, table).unwrap() } else { table };
             assert_eq!(head(), want, "the head for {:#x}", to.0);
+            assert_eq!(heads::table(&u.slots, 1), Some(table), "either head is known as one");
+            if !sealed { return; }
+            // Every pad this slot ever turned leads to its target: into the body, or to the thunk.
+            for body in [a, b, d] {
+                let pad = body.0 - heads::SIZE;
+                let want = if body == to { heads::OPEN } else { heads::jump(pad, thunk).unwrap() };
+                assert_eq!(pad_word(body), want, "the pad of {:#x} for {:#x}", body.0, to.0);
+            }
         };
+        if sealed {
+            // Another slot of the same body neither turns its pad nor opens it.
+            let alias = SlotWord::of(&u.slots, 0);
+            for to in [a.0, c.0, a.0, u.slots.stub(0)] {
+                // SAFETY: as in `commit`.
+                unsafe { alias.commit_install(alias.version(), to, &[], &NeverCancel, || {}) }.unwrap();
+                assert_eq!(pad_word(a), heads::OPEN);
+            }
+            // With its thunk out of a branch's reach a pad stays open: no call was linked to it.
+            code_mem::EntryPad::follow(1, thunk + (1 << 32), a.0, c.0);
+            assert_eq!(pad_word(a), heads::OPEN);
+            // A pad never linked may be open while its slot is elsewhere; one pass over the
+            // versions turns each.
+            for to in [a, b, d] {
+                // SAFETY: as in `commit`.
+                unsafe { slot.commit_install(slot.version(), to.0, &[], &NeverCancel, || {}) }.unwrap();
+            }
+        }
         commit(a);
         let (stop, wrong, calls) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
         let generation = AtomicU64::new(0);
@@ -1589,14 +1319,17 @@ mod tests {
                         let _ = crate::jit::tls_block();
                     }
                     let mut synced = u64::MAX;
-                    while !stop.load(Ordering::Relaxed) {
+                    // As callers linked to the thunk, and to the pad of each version.
+                    let entries = if sealed { vec![thunk, a.0 - heads::SIZE, b.0 - heads::SIZE, d.0 - heads::SIZE] } else { vec![thunk] };
+                    for &entry in entries.iter().cycle() {
+                        if stop.load(Ordering::Relaxed) { break; }
                         let now = generation.load(Ordering::Acquire);
                         if now != synced {
-                            // SAFETY: an isb: what this thread fetches next was written before `now`.
-                            unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+                            // What this thread fetches next was written before `now`.
+                            context_sync();
                             synced = now;
                         }
-                        if !matches!(run(thunk), 7 | 9 | 11 | 13) {
+                        if !matches!(run(entry), 7 | 9 | 11 | 13) {
                             wrong.fetch_add(1, Ordering::Relaxed);
                         }
                         calls.fetch_add(1, Ordering::Relaxed);
@@ -1628,8 +1361,135 @@ mod tests {
             wait("the callers stopped after the fill", &|| calls.load(Ordering::Relaxed) >= before + 8);
         });
         assert_eq!(wrong.load(Ordering::Relaxed), 0, "every call reached a live target ({} calls)", calls.load(Ordering::Relaxed));
-        assert!(image(d.0, d.1).chunks_exact(4).all(|w| w == crate::invalid::TRAP));
+        assert!(image(d.0, d.1).chunks(4).all(|w| w == &crate::invalid::TRAP[..w.len()]));
         assert_eq!(run(thunk), 7);
+        if sealed {
+            // A caller suspended since before the fill returns through the retired body's pad.
+            assert_eq!([a, b, d].map(|v| run(v.0 - heads::SIZE)), [7; 3]);
+        }
+    }
+
+    /// A jump to `f`, as long as a body's unwind record wants the code before it: whole words.
+    fn body_code(f: u64) -> Vec<u8> {
+        let mut code = x64::jump_to(f);
+        code.resize(code.len().next_multiple_of(4), 0xcc);
+        code
+    }
+
+    fn context_sync() {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: an isb changes no register or memory.
+        unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+        #[cfg(not(target_arch = "aarch64"))]
+        std::hint::black_box(core::arch::x86_64::__cpuid(0));
+    }
+
+    /// Calls turn from their slot's thunk to its body's pad while threads run them, wherever their
+    /// field lies (x86-64: at every place in a quadword, so also across two), and then follow the
+    /// slot. A call keeps its thunk when its slot's code is not sealed.
+    #[test]
+    fn direct_calls_link_and_retarget_under_running_callers() {
+        isolated_test!(direct_calls_link_and_retarget_under_running_callers);
+        use crate::cache::pool_reloc::Local;
+        use code_mem::{heads, DirectCalls};
+        use relax_pool_wire::{RelocRole, WireReloc};
+        use std::sync::atomic::AtomicBool;
+        const ROUNDS: usize = 200;
+        /// One per place of the field in a quadword.
+        const CALLERS: usize = 8;
+        let u = pool_unit("pool_direct_calls");
+        let sealed = u.sealed_window().is_some();
+        let publish = |pieces: &[PoolCode<'_>]| {
+            let batch = PoolBatch { code: pieces, target: u.sealed_window().unwrap_or_else(|| u.pool_window()),
+                tls_key: None, tls_slow: None, resume: None, separate_groups: None, strict_wx: false, workers: 1 };
+            link_pool_batch(None, &batch, &NeverCancel).unwrap()
+        };
+        let body = |f: u64| {
+            let code: Vec<u8> = body_code(f).into_iter()
+                .chain(relax_backend::rir::unwind_info_words(&[], &[], &[], 0).into_iter().flat_map(u32::to_le_bytes)).collect();
+            let kind = PoolCodeKind::Body { id: 1, kind: CodeKind::new(tier::O3, origin::FRESH), twin: false };
+            publish(&[PoolCode { kind, code: &code, relocs: &[], binds: &[], align: 16, group: None }]).at[0]
+        };
+        let (a, b) = (body(seven as *const () as u64), body(nine as *const () as u64));
+        let slot = SlotWord::of(&u.slots, 1);
+        // SAFETY: both bodies are published and stay for the test's lifetime.
+        let set = |to: u64| unsafe { slot.commit_install(slot.version(), to, &[], &NeverCancel, || {}) }.unwrap();
+        // `k` instructions, a frame, the call, and back.
+        let caller = |k: usize| -> (Vec<u8>, u32) {
+            if cfg!(target_arch = "aarch64") {
+                let words = std::iter::repeat_n(0xd503_201f_u32, k).chain([0xa9bf_7bfd, 0x9400_0000, 0xa8c1_7bfd, 0xd65f_03c0]);
+                (words.flat_map(u32::to_le_bytes).collect(), k as u32 * 4 + 4)
+            } else {
+                // push rbp; call rel32; pop rbp; ret
+                (std::iter::repeat_n(0x90, k).chain([0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3]).collect(), k as u32 + 2)
+            }
+        };
+        let code: [_; CALLERS] = std::array::from_fn(caller);
+        let relocs = code.each_ref().map(|c| [WireReloc { off: c.1, field: heads::CALL, role: RelocRole::Call, local: 0, addend: 0 }]);
+        let thunk = u.slots.thunk(1);
+        let binds = [pool_layout::Bind::Fixed(Local::Function { table: u.slots.table(1), body: u.slots.body(1), callable: thunk, thunk })];
+        let pieces: [_; CALLERS] = std::array::from_fn(|i| PoolCode { kind: PoolCodeKind::Jump, code: &code[i].0, relocs: &relocs[i], binds: &binds, align: 16, group: None });
+        // Where the call of caller `i` at `at` goes.
+        let dest = |at: u64, i: usize| {
+            let at = at + u64::from(code[i].1);
+            // SAFETY: a published caller's branch, which no one is changing.
+            let w = unsafe { std::ptr::read_unaligned(at as *const u32) };
+            if cfg!(target_arch = "aarch64") {
+                assert_eq!(w >> 26, 0b100101, "still a bl");
+                return at.wrapping_add_signed(((w << 6) as i32 >> 4).into());
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { std::ptr::read_volatile((at - 1) as *const u8) }, 0xe8, "still a call");
+            (at + 4).wrapping_add_signed((w as i32).into())
+        };
+        set(a);
+        let live: [AtomicU64; CALLERS] = Default::default();
+        let (stop, wrong) = (AtomicBool::new(false), AtomicU64::new(0));
+        let calls: [AtomicU64; 4] = Default::default();
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            for n in &calls {
+                let (live, stop, wrong) = (&live, &stop, &wrong);
+                scope.spawn(move || while !stop.load(Ordering::Relaxed) {
+                    for at in live {
+                        let at = at.load(Ordering::Acquire);
+                        if at != 0 && !matches!(run(at), 7 | 9) { wrong.fetch_add(1, Ordering::Relaxed); }
+                    }
+                    n.fetch_add(1, Ordering::Release);
+                });
+            }
+            // Every thread has run each live caller since.
+            let turn = || for n in &calls {
+                let (from, t0) = (n.load(Ordering::Acquire), std::time::Instant::now());
+                while n.load(Ordering::Acquire) < from + 2 {
+                    assert!(t0.elapsed().as_secs() < 30, "a caller hangs");
+                    std::thread::yield_now();
+                }
+            };
+            for round in 0..ROUNDS {
+                let batch = publish(&pieces);
+                assert_eq!(batch.sealed, sealed);
+                for (live, &at) in live.iter().zip(&batch.at) { live.store(at, Ordering::Release); }
+                turn();
+                let direct = DirectCalls::default();
+                direct.note_calls(&pieces, &batch);
+                direct.note_body(1, a);
+                assert_eq!(direct.link(&u.slots, 1 + round % 3), if sealed { (CALLERS, 0) } else { (0, 0) });
+                let to = if sealed { a - heads::SIZE } else { thunk };
+                for (i, &at) in batch.at.iter().enumerate() { assert_eq!(dest(at, i), to, "round {round}, caller {i}"); }
+                turn();
+                // An edit reaches every linked call, and a rollback leads back.
+                for (body, value) in [(b, 9), (a, 7)] {
+                    set(body);
+                    for &at in &batch.at { assert_eq!(run(at), value); }
+                }
+            }
+        });
+        assert_eq!(wrong.load(Ordering::Relaxed), 0, "every call reached a live target");
     }
 
     #[test]
@@ -1643,7 +1503,6 @@ mod tests {
             let live = u.install(1, &x64::jump_to(nine as *const () as u64), &[], vec![], gen).unwrap();
             assert_eq!(dead / os::mem::page_size(), live / os::mem::page_size());
             u.arm_counter(0, dead);
-            assert_ne!(slot_word(&u, 0), dead);
             assert_eq!(run(u.slots.thunk(0)), 7);
             let g = Group::Patch { slot: 0, gen };
             assert_eq!(invalid::invalidate(&mut u, |x| x == g, gen, "invalidated code", None, "layout change").0, 1);
@@ -1653,7 +1512,6 @@ mod tests {
             // SAFETY: terminal invalidation retains the tier record.
             unsafe {
                 assert_eq!((*rec.add(3)).load(Ordering::Acquire), 0);
-                assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
                 assert_eq!((*rec.add(1)).load(Ordering::Acquire), u.slots.stub(0));
             }
             TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
@@ -1716,8 +1574,7 @@ mod tests {
             release_base(&mut *u);
             // Demand and speculative links also report cold twins directly.
             if !o3 { twin_stored(&mut *u, t, false); }
-            assert_eq!(installed_o2(&u, base), o3, "O2 admission for the base");
-            assert_eq!(take_twin_o3_base(&mut *u, base), o3, "O3 follow-up for the hot base");
+            assert_eq!(TWIN_BASE_STORED.load(Ordering::Relaxed), u64::from(o3), "a build of the base");
         });
         if !o3 {
             let base = ids[0];
@@ -1731,107 +1588,21 @@ mod tests {
             assert!(u.cache.as_ref().unwrap().is_linked(base), "demand links the twin entry for the base");
             assert_eq!(SPECV_BORROWS.load(Ordering::Relaxed), 0);
             assert_eq!(LAZY_FRONTS.load(Ordering::Relaxed), before);
-            assert!(!installed_o2(&u, base));
         }
         drop(u);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn prelink_cold_twin_does_not_queue_o2_twin_base() {
-        isolated_test!(prelink_cold_twin_does_not_queue_o2_twin_base);
+    fn prelink_cold_twin_does_not_queue_its_base() {
+        isolated_test!(prelink_cold_twin_does_not_queue_its_base);
         check_prelinked_twin(false);
     }
 
     #[test]
-    fn prelink_o3_twin_still_queues_hot_twin_base() {
-        isolated_test!(prelink_o3_twin_still_queues_hot_twin_base);
+    fn prelink_o3_twin_queues_its_base() {
+        isolated_test!(prelink_o3_twin_queues_its_base);
         check_prelinked_twin(true);
-    }
-
-    #[test]
-    fn borrow_build_skips_twin_fallback_and_builds_o2_with_callees() {
-        isolated_test!(borrow_build_skips_twin_fallback_and_builds_o2_with_callees);
-        use crate::cache::{Cache, CacheCell, Mode, tests::{slot, unit_over}};
-        crate::borrowck::lazy::disable_gandalf();
-        let root = std::env::temp_dir().join(format!("relax-borrowed-base-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let dep = root.join("dep.rs");
-        std::fs::write(&dep, "#![no_std] pub fn input() -> u32 { 1 }").unwrap();
-        std::fs::write(root.join("app.rs"), "#![no_std]
-            #[inline(never)] pub fn callee(x: u32) -> u32 { x + 1 }
-            #[inline(never)] pub fn other(x: u32) -> u32 { x ^ 3 }
-            pub fn fresh(x: u32) -> u32 { callee(x) ^ other(x) }
-            pub fn stale() {}").unwrap();
-        let crates: &[(&str, &[&str])] = &[("dep", &[]), ("app", &["dep"])];
-        let (mut writer, index) = unit_over(&root, crates);
-        queue::stop_workers(std::time::Duration::from_secs(1));
-        HEADLESS.store(true, Ordering::Release);
-        let cache_dir = root.join("cache");
-        owner::call(owner::Class::Program, || unsafe {
-            let mut c = Cache::open_in(&writer, Mode::ReadOnly, cache_dir.clone()).unwrap();
-            c.mode = Mode::On;
-            for name in ["fresh", "stale"] {
-                let b = slot(&writer, index["app"], name);
-                let t = writer.plain_twin(b);
-                let (code, pc, relocs, used_features) = compile_fn_with_features(&mut *writer, t).unwrap();
-                c.record(&writer, t, &code, &relocs, &pc, used_features);
-                if name == "stale" {
-                    let dep = slot(&writer, index["dep"], "input");
-                    writer.body_deps.insert(b, vec![dep]);
-                    c.record(&writer, b, &code, &relocs, &pc, used_features);
-                }
-            }
-            c.flush().unwrap();
-        });
-        std::fs::write(dep, "#![no_std] pub fn input() -> u32 { 2 }").unwrap();
-        let (mut u, index) = unit_over(&root, crates);
-        let up: *mut Unit = &mut *u;
-        let mut c = Cache::open_in(&u, Mode::ReadOnly, cache_dir).unwrap();
-        c.mode = Mode::On;
-        u.cache = Some(Box::new(CacheCell::new(c)));
-        let callee = slot(&u, index["app"], "callee");
-        let other = slot(&u, index["app"], "other");
-        owner::call(owner::Class::Program, || unsafe {
-            let t = u.plain_twin(other);
-            let (code, pc, relocs) = compile_fn(up, t).unwrap();
-            u.install(t, &code, &relocs, pc, 0).unwrap();
-        });
-        for (name, stale) in [("fresh", false), ("stale", true)] {
-            let b = slot(&u, index["app"], name);
-            let mut work = owner::call(owner::Class::Program, || unsafe {
-                let t = u.plain_twin(b);
-                assert!(u.has_stored_entry(t));
-                assert_eq!(u.has_stored_entry(b), stale);
-                let (code, pc, relocs) = compile_fn(up, t).unwrap();
-                u.install(t, &code, &relocs, pc, 0).unwrap();
-                let queued = queue::o2_non_verified_pending();
-                assert!(u.borrow_twin(b).is_some());
-                assert!(installed_o2(&u, b));
-                assert_eq!(queue::o2_non_verified_pending(), queued + 1);
-                assert!(!queue::cancel_o2(up as usize, b), "a borrow stays queued for its own entry");
-                let rejected = u.cache.as_ref().unwrap().stats.cert_rejects;
-                let w = borrow_begin(up, b).expect("only the base's own valid code can satisfy its borrow");
-                assert!(!w.o1 && !w.prep.func.baseline);
-                assert!(u.fns[b as usize].is_borrowed() && !u.fns[b as usize].is_compiled());
-                assert_eq!(u.cache.as_ref().unwrap().stats.cert_rejects - rejected, u64::from(stale));
-                u.fns[callee as usize].set_ran_before(true, Ordering::Relaxed);
-                w
-            });
-            work.kind = queue::O2Kind::Borrow; // run_o2 stamps the dequeued kind
-            unsafe { o2_build_install(up, work); }
-            owner::call(owner::Class::Program, || unsafe {
-                assert!(u.fns[b as usize].is_compiled() && !u.fns[b as usize].is_borrowed());
-                assert!(u.fns[callee as usize].is_compiled(), "callee built ahead of the borrow install");
-                assert!(u.fns[other as usize].is_borrowed() && installed_o2(&u, other),
-                    "callee running its twin borrowed and queued for O2");
-                assert!(!O1V_SEEN.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(up as usize, other))),
-                    "borrowed callee already queued for O2 is not duplicated as O1v");
-                u.flush_cache_records();
-                assert_eq!(u.cache.as_mut().unwrap().slot_entry_rank(&*up, b), Some(Some(crate::cache::RANK_O1 + 2)));
-            });
-        }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1845,42 +1616,24 @@ mod tests {
             u.cache = Some(Box::new(crate::cache::CacheCell::new(c)));
             let base = ids[0];
             let t = u.plain_twin(base);
-            u.fns[base as usize].set_compiled(true);
             let up: *mut Unit = &mut *u;
-            assert!(!twin_base_build(up, t, false));
+            let state = &*tier_rec(&(*up).slots, base).add(3);
+            u.fns[base as usize].set_compiled(true);
+            assert!(!twin_base_build(up, t, false), "compiled code is enough for a cold twin");
+            assert!(!twin_base_build(up, t, true), "nothing runs in the base yet");
+            state.store(T_COUNTING, Ordering::Release);
             assert!(twin_base_build(up, t, true));
-            assert!(!twin_base_build(up, t, true), "unique O2 job");
-            assert!(installed_o2(&u, base) && take_twin_o3_base(up, base));
-            assert!(!take_twin_o3_base(up, base), "unique O3 follow-up");
-            o2_forget(up, base);
-            u.fns[base as usize].set_cached_o2(true, Ordering::Relaxed);
-            assert!(!twin_base_build(up, t, true));
-            u.fns[base as usize].set_cached_o2(false, Ordering::Relaxed);
-            u.fns[base as usize].set_o3(true, Ordering::Relaxed);
-            assert!(!twin_base_build(up, t, true));
+            assert_eq!(state.load(Ordering::Acquire), T_QUEUED);
+            assert!(queue::tiers().iter().any(|e| e.0 == base));
+            assert!(!twin_base_build(up, t, true), "one O3 build");
+            for baseline in [false, true] {
+                state.store(T_COUNTING, Ordering::Release);
+                u.fns[base as usize].set_o3(!baseline, Ordering::Relaxed);
+                u.fns[base as usize].set_o3_baseline(baseline, Ordering::Release);
+                assert!(!twin_base_build(up, t, true), "O3 code has nowhere to go");
+            }
         });
         std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
-/// SPEC-V: base `b` takes its twin `t`'s heat: the twin ran in its place (the same body), so the
-/// base's own record saw none of it, and its O3 build (from the twin's counts: Unit::profile_of)
-/// would wait behind every slot that ran -- past the end of a short run, whose next launch then
-/// built it. Read with the slot records' races (an estimate either way: slot_heat).
-pub(super) unsafe fn take_twin_heat(u: &Unit, b: u32, t: u32) {
-    let Some(threshold) = u.tier1.as_ref().map(|x| x.threshold).filter(|_| !twin_pgo_off(&u.prog.session.options)) else { return };
-    let (now, wall) = tier_clocks();
-    let (rb, rt) = (tier_rec(&u.slots, b), tier_rec(&u.slots, t));
-    let cost = tier_cost_now(rt, threshold, now).0.max(tier_cost_now(rb, threshold, now).0);
-    tier_record_check(rb, threshold, cost, now, wall);
-}
-
-/// Whether slot `id` of `up` waited for its O2 install to go on to O3 (taken off the list).
-pub(super) fn take_twin_o3_base(up: *mut Unit, id: u32) -> bool {
-    let mut g = TWIN_O3_BASES.lock().unwrap_or_else(|e| e.into_inner());
-    match g.iter().position(|&x| x == (up as usize, id)) {
-        Some(i) => { g.swap_remove(i); true }
-        None => false,
     }
 }
 
@@ -1890,41 +1643,34 @@ pub(super) fn ran_in_twin_code(u: &Unit, c: u32) -> bool {
     u.plain_twin_of(c).is_some_and(|t| u.fns[t as usize].meta().rir.is_some() && !u.fns[t as usize].is_compiled())
 }
 
-/// A background replacement (O3 build, O2 worker build) about to be installed calls, through
-/// `relocs`, slots that have no code yet but ran inside the code it replaces (inlined there, or in
-/// twin code), or in the session that made the startup image (`ran_before`: the image's baseline
-/// code inlined tiny drop glue and core fns, and its installs link no inlining records below O3 --
-/// the SETTLE-TIER sweep's ~1300 O2 builds over running baseline slots of a large app's warm plate made
-/// ~200 lazy compiles of them on the program's threads, each restarting the JIT's quiet), or that
-/// an O3 build kept as calls because their bodies were not there yet (`absent`: inline candidates
-/// of a warm session, whose code came from the disk cache). SPEC-V
-/// bases whose twins have code borrow it (borrow_twin); the others link their stored entry, or get
-/// an O2 build here, on this worker, before the swap -- and so do theirs, up to PREBUILD_MAX -- so
-/// the program's first calls into the new code never compile on its threads (a warm session's
-/// first O3 tier-ups compiled ~100 such helpers on the UI thread). After the first present only
-/// (startup stays lazy). Called off the owner, between a build and its install.
+/// SPEC-V: at most this many callees are built ahead of one replacement's install (prebuild_callees)
+const PREBUILD_MAX: usize = 256;
+
+/// A background replacement (an O3 build) about to be installed calls, through `relocs`, slots that
+/// have no code yet but ran inside the code it replaces (inlined there, or in twin code), or in the
+/// session that made the startup image (`ran_before`), or that the build kept as calls because
+/// their bodies were not there yet (`absent`: inline candidates of a warm session, whose code came
+/// from the disk cache). SPEC-V bases whose twins have code borrow it (borrow_twin); the others
+/// link their stored entry, or get their first code built here, on this worker, before the swap
+/// -- and so do theirs, up to PREBUILD_MAX -- so the program's first calls into the new code never
+/// compile on its threads. After the first present only (startup stays lazy). Called off the owner,
+/// between a build and its install.
 pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::rir::RelocAt], absent: &[u32]) {
     if !past_startup() {
         return;
     }
-    // builds ahead of the install: nothing calls them before it, so they run behind (on Apple
-    // silicon off the performance cores while the person's work runs), and the O3 job's own kind
-    // comes back for its install
+    // nothing calls these before the install, so they run behind (on Apple silicon off the
+    // performance cores while the person's work runs), and the O3 job's own kind comes back for it
     let _behind = WorkBehind::on();
-    let calls = |relocs: &[relax_backend::rir::RelocAt]| -> Vec<u32> {
-        let mut v: Vec<u32> = relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) => Some(c), _ => None }).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let mut todo = calls(relocs);
+    let mut calls: Vec<u32> = relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) => Some(c), _ => None }).collect();
     let mut seen: Vec<u32> = Vec::new();
     let mut built = 0usize;
-    while !todo.is_empty() && built < PREBUILD_MAX {
-        let cands = std::mem::take(&mut todo);
+    while !calls.is_empty() && built < PREBUILD_MAX {
+        calls.sort_unstable();
+        calls.dedup();
         let reached: Vec<u32> = owner::publish(|| {
             let u = &mut *up;
-            cands.into_iter().filter(|&c| {
+            std::mem::take(&mut calls).into_iter().filter(|&c| {
                 if c as usize >= u.fns.len() { return false; }
                 let f = &u.fns[c as usize];
                 if f.is_compiled() || f.meta().build_err.is_some() || !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Glue(..)) {
@@ -1939,39 +1685,26 @@ pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::ri
                 f.is_ran_before(Ordering::Relaxed) || ran_in_twin_code(u, c) || u.has_copies(c) || absent.contains(&c)
             }).collect()
         });
-        // the stored entry's link, one take per slot (rule I-PUB): a link may need what a publish
-        // never runs -- a static's initializer, its own front under RELAX_CACHE=verify -- and
-        // then bails; the slot then gets the O2 build below, whose take bails or leaves it to the
-        // program's own lazy compile in the same way (I-PURE)
-        let need: Vec<u32> = reached.into_iter().filter(|&c| !matches!(owner::publish_or_bail(|| ready_code_locked(up, c).is_some()), Ok(true))).collect();
-        for c in need {
-            if seen.contains(&c) || built >= PREBUILD_MAX {
-                continue;
-            }
+        for c in reached {
+            if seen.contains(&c) { continue; }
             seen.push(c);
+            // the stored entry's link, one take per slot (rule I-PUB): a link may need what a publish
+            // never runs -- a static's initializer, its own front under RELAX_CACHE=verify -- and
+            // then bails
+            let ready = || matches!(owner::publish_or_bail(|| ready_code_locked(up, c).is_some()), Ok(true));
+            if ready() { continue; }
+            if built >= PREBUILD_MAX { break; }
             built += 1;
-            // (an O2 build: marked hot, as o2_base marks the slots it queues)
-            let front = owner::publish(|| {
-                (&*up).fns[c as usize].set_hot_hint(true, Ordering::Relaxed);
-                (&*up).front.clone()
+            // (a build whose take bails leaves the slot to the program's own lazy compile: I-PURE)
+            if !spec_build(up, c) || !ready() { continue; }
+            SPECV_PREBUILT.fetch_add(1, Ordering::Relaxed);
+            owner::publish(|| {
+                let u = &*up;
+                if let Some(refs) = u.code.read().unwrap_or_else(|e| e.into_inner()).refs_at(u.fns[c as usize].code) {
+                    calls.extend(refs.slots().iter().copied());
+                }
             });
-            O2_TAKEN.fetch_add(1, Ordering::Relaxed);
-            let _site = FrontSite::enter(4);
-            let Some(w) = take_prefronted(&front, Some(c), || o2_begin(up, c)).unwrap_or_else(|| { o2_take_dropped(up, c); None }) else { continue };
-            let done = w.run();
-            if let Ok(Ok((_, _, cc))) = &done.built {
-                todo.extend(calls(&cc.relocs));
-            }
-            owner::publish(|| o2_finish(up, done, false));
-            if owner::publish(|| (&*up).fns[c as usize].is_compiled()) {
-                SPECV_PREBUILT.fetch_add(1, Ordering::Relaxed);
-            }
-            if specv_trace() {
-                let n = owner::publish(|| short_name(&(&*up).fns[c as usize].name()).to_string());
-                eprintln!("specv @{:.3} #{} {} built ahead of a replacement that calls it (it ran inside twin code)", wall_ns() as f64 / 1e9, c, n);
-            }
         }
-        todo.retain(|c| !seen.contains(c));
     }
 }
 
@@ -1983,9 +1716,8 @@ pub(super) fn short_name(n: &str) -> &str {
 /// SPEC-V: the slots among `cands` (None: every slot) whose current lowering calls `twin` (None:
 /// any twin built at O3), by what brings them to the base slots: `o3` verified and built at O3
 /// (retier: lowered again as verified code, so the hot chain under them reaches the slots
-/// themselves: noalias, inlining, cache entries, PGO counts); `below` verified, below O3 (an O2
-/// build lowers them again: a per-frame caller that never reaches O3 otherwise called the twin for
-/// the whole session, and twins get no counted build); `unverified` (their verdicts go first in
+/// themselves: noalias, inlining, cache entries, PGO counts); `below` verified, below O3 (an O3
+/// build lowers them again); `unverified` (their verdicts go first in
 /// the checker's queue). Unit read. (A slot that merely turned hot once -- a loader, a lukewarm UI
 /// fn -- is not rebuilt at O3 for its twins.)
 #[derive(Default)]
@@ -2013,7 +1745,7 @@ pub(super) fn twin_callers(u: &Unit, cands: &[u32], twin: Option<u32>) -> TwinCa
             out.below.push(c);
         }
     };
-    let rir_calls = |c: u32| u.fns[c as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls && r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(t), _, _) if hot(*t)))));
+    let rir_calls = |c: u32| u.fns[c as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls() && r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(r.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Fn(t), .. }) if hot(t)))));
     cands.iter().copied().filter(|&c| rir_calls(c)).for_each(|c| classify(&mut out, c));
     // the lowerings that called `twin` (TWIN_USERS, kept when their RIR is dropped): a twin's
     // callers are mostly twins themselves (a twin calls twins), so the chain is walked up to the
@@ -2061,54 +1793,8 @@ pub(crate) fn note_twin_user(u: &Unit, caller: u32, twin: u32) {
     });
 }
 
-/// SPEC-V: `caller`'s frame called twin `twin` (a program thread: never waits on a lock)
-pub(super) fn twin_seen(u: &Unit, caller: u32, twin: u32) {
-    let key = (u as *const Unit as usize, twin);
-    let Ok(mut m) = TWIN_USERS.try_lock() else { return };
-    let new = crate::zone_alloc::kept_with(|| {
-        let v = m.entry(key).or_default();
-        let new = !v.contains(&caller);
-        if new {
-            v.push(caller);
-        }
-        new
-    });
-    drop(m);
-    if new && u.fns[twin as usize].is_o3(Ordering::Relaxed) {
-        if let Ok(mut p) = TWIN_PENDING.try_lock() {
-            crate::zone_alloc::kept_with(|| p.push((key.0, caller)));
-        }
-    }
-}
-
-/// SPEC-V: the run-time-seen callers of hot twins (TWIN_PENDING): classified and brought to the base
-/// slots as at a twin's O3 install (unit read on the owner)
-pub(super) unsafe fn drain_twin_pending(up: *mut Unit) {
-    let ids: Vec<u32> = std::mem::take(&mut *TWIN_PENDING.lock().unwrap_or_else(|e| e.into_inner())).into_iter().filter(|e| e.0 == up as usize).map(|e| e.1).collect();
-    if ids.is_empty() {
-        return;
-    }
-    let u = &*up;
-    let mut tc = TwinCallers::default();
-    for c in ids {
-        let f = &u.fns[c as usize];
-        if !f.is_compiled() || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_) | FnKey::Glue(..) | FnKey::Shim(_)) {
-            continue;
-        }
-        if f.is_unverified(Ordering::Relaxed) { tc.unverified.push(c) } else if f.is_o3(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
-    }
-    if specv_trace() {
-        let l = |v: &Vec<u32>| format!("{} [{}]", v.len(), v.iter().take(4).map(|&c| format!("#{} {}", c, short_name(&u.fns[c as usize].name()))).collect::<Vec<_>>().join(", "));
-        eprintln!("specv @{:.3} twin callers seen: unverified {} / verified-O3 {} / verified-below-O3 {}", wall_ns() as f64 / 1e9, l(&tc.unverified), l(&tc.o3), l(&tc.below));
-    }
-    for &c in &tc.o3 {
-        tier_push(c, Q_RETIER, 0);
-    }
-    relower_twin_callers(up, &tc);
-}
-
 /// SPEC-V: brings twin callers below O3 to the base slots (twin_callers; the O3 ones are the
-/// caller's to retier): an O2 build lowers them again; unverified ones have their owners' verdicts
+/// caller's to retier): an O3 build lowers them again; unverified ones have their owners' verdicts
 /// checked first (Gandalf RANK_HOT: it runs them even while compiles go on) and wait for them.
 pub(super) unsafe fn relower_twin_callers(up: *mut Unit, tc: &TwinCallers) {
     let key = up as usize;
@@ -2118,11 +1804,8 @@ pub(super) unsafe fn relower_twin_callers(up: *mut Unit, tc: &TwinCallers) {
             v.retain(|c| !tc.o3.contains(c) && !tc.below.contains(c));
         }
     }
-    for &c in &tc.below {
-        O2_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(&(key, c));
-        o2_twin_base(up, c);
-    }
     let u = &*up;
+    for &c in &tc.below { queue_now(u, c, Q_MARKED); }
     if !tc.unverified.is_empty() {
         {
             let mut a = TWIN_AWAIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2180,70 +1863,24 @@ pub(super) unsafe fn prioritize_verdicts(up: *mut Unit, ids: &[u32]) {
     }
 }
 
-/// Tier record word 5: final by a parked verdict an earlier run stored for the slot's code
-/// (stored_tier_verdict): its loops do not count it again (rt_loop_hot), the settled state's
-/// re-arm for a patch does (settle_rearm_all)
-pub(super) const STORED_PARKED: u64 = 1 << 60;
-
-/// Tier record word 5: final by the verdict an earlier run stored for the slot's code, parked or
-/// never hot (stored_tier_verdict): the settled state's periodic look recounts it at a raised bar
-/// (STORED_RECOUNT), or leaves it final when parked (settle_rearm_all); a patch or, unless
-/// parked, its own loop turning hot counts it again
-pub(super) const STORED_FINAL: u64 = 1 << 56;
-
-/// Tier record word 5: a slot final by a stored verdict counts again for the settled state's
-/// periodic look (settle_recount): it is queued at STORED_RISE x the threshold (tier_bar), and the
-/// look's sweep makes it final again, its marks kept (settle_recount_end)
-pub(super) const STORED_RECOUNT: u64 = 1 << 55;
-
-/// Tier record word 5 bits 53..54: remaining call-heat windows for unhinted image code.
-pub(super) const WARM_CONFIRM_SHIFT: u32 = 53;
-pub(super) const WARM_CONFIRM_MASK: u64 = 0b11 << WARM_CONFIRM_SHIFT;
-pub(super) const WARM_CONFIRM_INIT: u64 = 1 << WARM_CONFIRM_SHIFT;
-
-/// How far over the threshold a stored decision's recount must come to reopen it: the run that
-/// stored it counted other code (baseline or O1, whose size weighs its calls) at other rates, and
-/// slots near the bar crossed it on a warm launch's faster code. Its sweep comes at least a window
-/// (SETTLE_WINDOW_NS, two half-lives) after the count starts, where a steady rate shows three
-/// quarters of its cost: a recount reopens a slot running at 2 to 2.7 x the threshold's rate.
-pub(super) const STORED_RISE: u64 = 2;
-
 /// Tier record word 5: the counted code bytes (below the flag bits)
 pub(super) const CODE_BYTES: u64 = (1 << 48) - 1;
-
-/// Tier record word 5: the slot's O3 entry, queued by its calls, left at its pick to count again
-/// (o3_pick_cold): queued again since, it is built at its next pick, its recount the evidence.
-pub(super) const PICK_RECOUNTED: u64 = 1 << 63;
-
-/// Tier record word 5: the slot's rebuild (a retier) left at its pick to count again (o3_pick_cold):
-/// queued again by its count stub, it is queued as that rebuild (queue_counting).
-pub(super) const RETIER_WAIT: u64 = 1 << 57;
 
 /// Tier record word 5: the slot's queued rebuild is asked for correctness (its code inlined a callee
 /// the borrow checker rejected, or lacks its run-time checks): built at its pick, hot or not.
 pub(super) const RETIER_FIX: u64 = 1 << 58;
 
-/// A queued slot's record at its O3 pick: its cost under the threshold (its code went cold while
-/// it waited), or None at or over it.
-pub(super) unsafe fn queued_cold(rec: *const AtomicU64, threshold: u64, now: u64) -> Option<u64> {
-    let (cost, _) = tier_cost_now(rec, threshold, now);
-    (cost < threshold).then_some(cost)
-}
-
 /// A slot whose O3 build gave way at its take (compile_tier1: a front it needs was not made in the
-/// take's rounds, e.g. right after a patch) counts again in its count stub, from the cost it has:
-/// it was picked on evidence, so queued again it is built at its next pick (PICK_RECOUNTED). Left
-/// queued without its stub, nothing queued it again: hot code stayed below O3 for the rest of the
-/// run. Once per change (bail_stamp): a take that gives way again with nothing changed since the
-/// last one leaves the slot queued without its stub, and the next change counts it again
-/// (rearm_bailed). Counted again after every take, a cause that lasts made a loop at the rate of
-/// the slot's calls: each next call queued it for the same take (a live session's O3 workers, ~68
-/// takes a second for minutes with nothing edited, 11-17). `why`: what the take gave way on (the
+/// take's rounds, e.g. right after a patch) is queued again, once per change (bail_stamp): a take
+/// that gives way again with nothing changed since the last one waits for the next change
+/// (rearm_bailed), or a cause that lasts would make a loop. `why`: what the take gave way on (the
 /// bail, the slot whose front it needed, why that front was not made: AF_*). Atomics and a short
-/// lock, as o3_pick_cold (the take's thread holds no unit lock here).
+/// lock (the take's thread holds no unit lock here).
 pub(super) unsafe fn count_again_after_bail(up: *mut Unit, id: u32, why: (&'static str, Option<u32>, u8)) {
     let u = &*up;
-    if u.tier1.is_none() || id as usize >= u.fns.len() || (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) != T_QUEUED {
+    // (a correctness rebuild of code at O3 is queued without a tier state of its own)
+    if u.tier1.is_none() || id as usize >= u.fns.len()
+        || (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) != T_QUEUED && !u.fix_pending(id) {
         return;
     }
     let stamp = bail_stamp(up);
@@ -2263,7 +1900,7 @@ pub(super) unsafe fn count_again_after_bail(up: *mut Unit, id: u32, why: (&'stat
         })
     };
     if !wait {
-        count_again_now(up, id);
+        tier_push(id, Q_RETIER);
         return;
     }
     crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_REFUSED, crate::inspect::tierlog::REFUSE_UNCHANGED, 0, 0);
@@ -2292,7 +1929,7 @@ pub(super) unsafe fn bail_stamp(up: *const Unit) -> [u64; 3] {
 }
 
 /// The slots of unit `up` that wait after their O3 take gave way twice (count_again_after_bail)
-/// count again once something changed since: one more take each per change. The tick (run_tick).
+/// are queued again once something changed since: one more take each per change. The tick (run_tick).
 pub(crate) fn rearm_bailed(up: *mut Unit) {
     if up.is_null() || BAILED_WAITING.load(Ordering::Relaxed) == 0 {
         return;
@@ -2313,7 +1950,7 @@ pub(crate) fn rearm_bailed(up: *mut Unit) {
         go
     };
     for id in go {
-        unsafe { count_again_now(up, id) };
+        tier_push(id, Q_RETIER);
     }
 }
 
@@ -2327,273 +1964,3 @@ pub(super) fn bail_done(up: *mut Unit, id: u32) {
     }
 }
 
-/// count_again_after_bail's count: queued slot `id`'s count stub goes back in front of its code,
-/// from the cost it has.
-pub(super) unsafe fn count_again_now(up: *mut Unit, id: u32) {
-    let u = &*up;
-    let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return };
-    if id as usize >= u.fns.len() {
-        return;
-    }
-    let rec = tier_rec(&u.slots, id);
-    let tok = next_queue_tok();
-    if (*rec.add(3)).compare_exchange(T_QUEUED, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return;
-    }
-    let (code, stub) = ((*rec.add(1)).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire));
-    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
-        return;
-    }
-    let (now, wall) = tier_clocks();
-    let (cost, _) = tier_cost_now(rec, threshold, now);
-    // (other code in the slot -- its O3 code, a patch's -- fails the exchange: it stays)
-    let s = SlotWord::of(&u.slots, id);
-    let installed_stub = if code == 0 || stub == 0 {
-        let _ = (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst);
-        return;
-    } else if s.load(Ordering::SeqCst) == stub {
-        false
-    } else if s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        true
-    } else {
-        let _ = (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst);
-        return;
-    };
-    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
-        if installed_stub {
-            let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-        }
-        return;
-    }
-    count_again_fields(rec, threshold, cost, now, wall, true);
-    if (*rec.add(3)).compare_exchange(tok, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        if installed_stub {
-            let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-        }
-        return;
-    }
-    crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_LEFT, code);
-    if tier1_trace() {
-        eprintln!("O3q @{:.3} #{} counts again after its take gave way: cost {} of {}", wall_ns() as f64 / 1e9, id, cost, threshold);
-    }
-}
-
-pub(super) unsafe fn count_again_fields(rec: *const AtomicU64, threshold: u64, cost: u64, now: u64, wall: u64, recount: bool) {
-    tier_record_check(rec, threshold, cost, now, wall);
-    (*rec.add(5)).fetch_and(!(LOOP_CHARGED | LOOP_HOT_AT | PICK_RECOUNTED), Ordering::Relaxed);
-    if recount {
-        (*rec.add(5)).fetch_or(PICK_RECOUNTED, Ordering::Relaxed);
-    }
-}
-
-/// A queued slot whose entry left at its pick counts again in its count stub, from the cost it has
-/// now: code that still runs queues itself again soon. `recount`: it left to be counted again (a
-/// calls entry), and its next pick builds it (PICK_RECOUNTED).
-#[cfg(test)]
-pub(super) unsafe fn count_again(rec: *const AtomicU64, threshold: u64, cost: u64, now: u64, wall: u64, recount: bool) {
-    count_again_fields(rec, threshold, cost, now, wall, recount);
-    (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
-}
-
-/// What an O3 pick does with a queued slot's entry (o3_pick_cold).
-#[derive(Debug, PartialEq)]
-pub(super) enum Pick {
-    Build,
-    /// a calls entry under the threshold: its count stub goes back and it counts again, cost so far
-    Recount(u64),
-    /// a loop entry under the threshold: its code went cold while it waited
-    Cold(u64),
-}
-
-/// The part of a calls entry's wait its cost does not decay for: its count stub is out of the
-/// slot, so nothing charges its record, and a cost that decayed in a wait this long says nothing
-/// about its code.
-pub(super) const CALLS_WAIT_GRACE_NS: u64 = 2_000_000_000;
-
-/// Whether a calls entry that waited `waited` ns and has `cost` now was still at the threshold
-/// but for the decay of its wait (up to CALLS_WAIT_GRACE_NS of it). A longer wait decays it: a
-/// slot queued barely over the threshold counts again, one far over it (code a startup burst
-/// left hot) is still built.
-pub(super) fn calls_wait_forgiven(cost: u64, waited: u64, threshold: u64) -> bool {
-    if waited == 0 {
-        return false;
-    }
-    let back = (waited.min(CALLS_WAIT_GRACE_NS) as f64 / COST_HALF_LIFE_NS).exp2();
-    // (the record's whole-unit rounding)
-    cost as f64 * back >= (threshold - threshold / 256) as f64
-}
-
-/// The pick's decision for a queued slot's record `rec` queued for `why`, `waited` ns after it
-/// was queued. A calls entry's stub is out of the slot while it waits (queue_counting): its calls
-/// do not charge the record, so the decay of a short wait is not held against it
-/// (calls_wait_forgiven), and after a long one a cost under the threshold says nothing: it is
-/// counted again (its loops still charge it: at or over, it is built). Loop counters charge the record while it waits, so a loop entry under the
-/// threshold went cold (a profiled entry's pick reads its counts: profiled_pick_cold). One that
-/// left to be counted again and queued itself again is built: its recount is the evidence.
-pub(super) unsafe fn pick_decision(rec: *const AtomicU64, why: u8, threshold: u64, now: u64, waited: u64) -> Pick {
-    if (*rec.add(5)).fetch_and(!PICK_RECOUNTED, Ordering::Relaxed) & PICK_RECOUNTED != 0 {
-        return Pick::Build;
-    }
-    match queued_cold(rec, threshold, now) {
-        None => Pick::Build,
-        Some(cost) if why == Q_CALLS && calls_wait_forgiven(cost, waited, threshold) => Pick::Build,
-        Some(cost) if why == Q_CALLS => Pick::Recount(cost),
-        Some(cost) => Pick::Cold(cost),
-    }
-}
-
-/// A rebuild's pick (o3_pick_cold). One asked for correctness (RETIER_FIX) is built. One asked
-/// because the code could be better now (a callee it kept as a call turned hot, a verdict came, a
-/// twin tiered up, its build was dropped for other code) is built on the record's evidence as a
-/// calls entry is: no count stub charges the record while the slot waits, so under the threshold it
-/// counts again, and it is built once it queues itself again.
-pub(super) unsafe fn retier_decision(rec: *const AtomicU64, threshold: u64, now: u64) -> Pick {
-    if (*rec.add(5)).fetch_and(!RETIER_FIX, Ordering::Relaxed) & RETIER_FIX != 0 {
-        return Pick::Build;
-    }
-    // Forgive decay up to CALLS_WAIT_GRACE_NS since the record's last check (matching Q_CALLS):
-    // a verdict-driven retier shortly after O3 installed builds without a spurious recount
-    // (which loop-hot low-call-rate O3 slots cannot pass without loop counters), while cold
-    // startup code retiered many seconds later still recounts before rebuilding.
-    let since_check = now.saturating_sub((*rec.add(4)).load(Ordering::Relaxed));
-    pick_decision(rec, Q_CALLS, threshold, now, since_check)
-}
-
-/// The O3 entry a worker picked (run_o3): an entry queued by its calls, its loops or its counted
-/// window is built only on evidence at the pick, not at the queueing seconds before (a large app's
-/// cold start: 3k entries, most of them load code that had stopped running when a worker reached
-/// it 25 s later). Loop counters (rt_loop_hot) charge the record while it waits: under the
-/// threshold, the entry leaves. A profiled entry is judged by its counts, in its window's units
-/// (profiled_pick_cold): it leaves only when its code went cold. A calls entry's count stub is out of the
-/// slot while it waits: under the threshold, its stub goes back and it counts again, and queued
-/// again it is built at its next pick (pick_decision). A slot queued by its calls or loops counts
-/// again in its count stub and queues itself again once it is hot; a profiled one stays in its
-/// counted code as a parked lukewarm window, which pgo_poll queues again once its counts show the
-/// work. A rebuild (retier) is decided by retier_decision; one that leaves gets a count stub in
-/// front of the code the slot runs now (Unit::retier_recount). True: it left. The AOT levels build
-/// every entry (o3_cold_leaves).
-pub(super) fn o3_pick_cold(entry: (u32, u8, u64, u64)) -> bool {
-    let (id, why, at, _) = entry;
-    if !matches!(why, Q_CALLS | Q_LOOP | Q_PROFILED | Q_RETIER) {
-        return false;
-    }
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    if up.is_null() {
-        return false;
-    }
-    let u = unsafe { &*up };
-    let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return false };
-    if id as usize >= u.fns.len() {
-        return false;
-    }
-    unsafe {
-        let rec = tier_rec(&u.slots, id);
-        // a rebuild waiting in its count stub (it left at an earlier pick): this entry asks for that
-        // same rebuild (queued before the leave, or after it), and leaves as well. Built here, it
-        // was built cold: the slot counts, it is not queued (one asked for correctness is built)
-        if why == Q_RETIER && ahead_policy().o3_cold_leaves && retier_waiting(rec) && (*rec.add(5)).load(Ordering::Relaxed) & RETIER_FIX == 0 {
-            crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::LEFT, why, wall_ns().saturating_sub(at), 0);
-            return true;
-        }
-        if (*rec.add(3)).load(Ordering::Acquire) != T_QUEUED || !ahead_policy().o3_cold_leaves {
-            if why == Q_RETIER {
-                (*rec.add(5)).fetch_and(!RETIER_FIX, Ordering::Relaxed);
-            }
-            return false;
-        }
-        // a profiled entry: its window's evidence, in the window's units
-        if why == Q_PROFILED {
-            let Some(per_s) = profiled_pick_cold(id, wall_ns()) else { return false };
-            // its counted code stays, its window parked (its counters, as profiled_heat keeps
-            // them while the build runs; gone: built)
-            if !pgo_park_profiled(id) {
-                return false;
-            }
-            let waited = wall_ns().saturating_sub(at);
-            crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::LEFT, why, waited, per_s);
-            TIER_LEFT.fetch_add(1, Ordering::Relaxed);
-            TIER_LEFT_BY[2].fetch_add(1, Ordering::Relaxed);
-            profiled_left(id);
-            owner::publish(|| {
-                let u = &mut *up;
-                if let Some(mut c) = u.cache.take() {
-                    if (id as usize) < u.fns.len() {
-                        c.record_tier_parked(u, id);
-                    }
-                    u.cache = Some(c);
-                }
-                o2_for_cache(up, id);
-            });
-            if tier1_trace() {
-                eprintln!("O3q @{:.3} #{} left at its pick after {:.1} s: {} insts/s since it was queued, under {}", wall_ns() as f64 / 1e9, id, waited as f64 / 1e9, per_s, PGO_MIN_WORK);
-            }
-            return true;
-        }
-        let (now, wall) = tier_clocks();
-        let decision = if why == Q_RETIER { retier_decision(rec, threshold, now) } else { pick_decision(rec, why, threshold, now, wall.saturating_sub(at)) };
-        let (cost, recount) = match decision {
-            Pick::Build => return false,
-            Pick::Recount(cost) => (cost, true),
-            Pick::Cold(cost) => (cost, false),
-        };
-        let waited = wall_ns().saturating_sub(at);
-        if why == Q_RETIER {
-            if !owner::publish(|| (&mut *up).retier_recount(id, threshold, cost, now, wall)) {
-                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
-                return false;
-            }
-        } else {
-            let tok = next_queue_tok();
-            if (*rec.add(3)).compare_exchange(T_QUEUED, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
-                return false;
-            }
-            let code = (*rec.add(1)).load(Ordering::Acquire);
-            let stub = (*rec.add(2)).load(Ordering::Acquire);
-            if (*rec.add(3)).load(Ordering::SeqCst) != tok {
-                return true;
-            }
-            let s = SlotWord::of(&u.slots, id);
-            // other code went into the slot (a patch): its record says nothing about it, and it
-            // is built
-            let installed_stub = if code == 0 || stub == 0 {
-                if (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                    return true;
-                }
-                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
-                return false;
-            } else if s.load(Ordering::SeqCst) == stub {
-                false
-            } else if s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                true
-            } else {
-                if (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                    return true;
-                }
-                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
-                return false;
-            };
-            if (*rec.add(3)).load(Ordering::SeqCst) != tok {
-                if installed_stub {
-                    let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-                }
-                return true;
-            }
-            count_again_fields(rec, threshold, cost, now, wall, recount);
-            if (*rec.add(3)).compare_exchange(tok, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                if installed_stub {
-                    let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-                }
-                return true;
-            }
-            crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_LEFT, code);
-        }
-        crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::LEFT, why, waited, cost);
-        TIER_LEFT.fetch_add(1, Ordering::Relaxed);
-        TIER_LEFT_BY[usize::from(!recount)].fetch_add(1, Ordering::Relaxed);
-        if tier1_trace() {
-            eprintln!("O3q @{:.3} #{} left at its pick after {:.1} s: cost {} of {}", wall_ns() as f64 / 1e9, id, waited as f64 / 1e9, cost, threshold);
-        }
-        true
-    }
-}

@@ -34,8 +34,7 @@ impl ClosureSignatures {
 
 impl Fcx<'_> {
     pub(super) fn normalize_signature(&mut self, t: TyId) -> TyId {
-        let t = self.infcx.deeply_resolve_ignoring_regions(t);
-        self.normalize_body_type(t)
+        self.norm(t)
     }
 
     pub(super) fn init_body_regions(&mut self) {
@@ -118,16 +117,11 @@ impl Fcx<'_> {
         self.tcx.tys.intern(TyKind::FnPtr(ps, ret, *c, count))
     }
 
-    /// Instantiate a call's item signature and its direct Fn-family bounds
-    /// together. Early parameters belong to this call; the Fn bound's own late
-    /// parameters stay bound. Register the projections before checking arguments
-    /// so deduction also works through blocks, borrows, and pending Self vars.
-    pub(super) fn instantiate_call_signature(&mut self, d: DefId, args: &[crate::consts::GenericArg], sig: &FnSigT) -> (Vec<TyId>, TyId) {
-        let poly = self.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
-        let poly = self.tcx.instantiate_ty(self.prog, d, args, poly);
-        let opened = self.infcx.instantiate_binder_with_infer(poly);
-        let TyKind::FnPtr(ps, ret, _, _) = *self.tcx.tys.kind(opened) else { unreachable!() };
-        (self.tcx.tys.list(ps).to_vec(), ret)
+    /// Substitute inside the signature binder, then open it once for the call.
+    pub(super) fn instantiate_call_signature(&self, d: DefId, args: &[crate::consts::GenericArg], sig: &FnSigT) -> (Vec<TyId>, TyId) {
+        let (mut inputs, ret) = self.tcx.instantiate_sig_tys(self.prog, d, args, sig.params(&self.tcx.tys), sig.ret);
+        let ret = self.infcx.instantiate_fn_binder_parts(&mut inputs, ret, None);
+        (inputs, ret)
     }
 
     /// Remove exactly one binder. Nested binders protect their own variables;

@@ -17,6 +17,10 @@ const WIRE_OVERHEAD: u64 = 78;
 /// The link speed taken when the device does not say (Mbit/s).
 const DEFAULT_LINK_MBPS: u64 = 1000;
 
+/// How late the send clock may run and still make up for it. The segments of a longer delay
+/// are not sent together: they would fill the queues of the path.
+pub(super) const LATE_NS: u64 = 2_000_000;
+
 /// Nanoseconds a segment of `n` payload bytes and its framing take on a link of `link_mbps`
 /// Mbit/s (0: unknown, taken as 1 GbE).
 fn frame_ns(n: usize, link_mbps: u32) -> u64 {
@@ -139,11 +143,10 @@ impl Congestion {
         self.arm_probe(now);
         // 1.25 cwnd per RTT, bounded by the segment's frame time on the link:
         // a faster clock fills the device queue, which drops what it cannot take.
-        // The kernel's one-shot clock has a 50 us floor. Carry at most one
-        // tick of pacing credit while backlogged, none across an idle gap.
+        // A flight under way carries what its wake was late; an idle gap carries nothing.
         let us = if self.srtt_us == 0 { 1000 } else { self.srtt_us };
         let interval = (800 * us * n as u64).div_ceil(self.cwnd as u64);
-        let start = scheduled.unwrap_or(now).max(now.saturating_sub(50_000));
+        let start = scheduled.unwrap_or(now).max(now.saturating_sub(LATE_NS));
         self.next_tx_ns = start + interval.max(frame_ns(n, link_mbps));
     }
 
@@ -243,7 +246,9 @@ impl Congestion {
                     self.recovery = None;
                     self.cwnd = self.ssthresh;
                 }
-                None if self.cwnd < self.ssthresh => self.cwnd = (self.cwnd + bytes.min(self.mss)).min(TX_CAP),
+                // Every byte counts: a receiver that acknowledges many segments at once must not
+                // hold the window down. The send clock spreads what the ACK lets go.
+                None if self.cwnd < self.ssthresh => self.cwnd = (self.cwnd + bytes).min(self.ssthresh),
                 None => {
                     self.credit += bytes;
                     if self.credit >= self.cwnd {

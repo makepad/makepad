@@ -149,3 +149,32 @@
             draw(&mut cx, &root, &pass, &mut body, &overlay);
         }
     }
+
+    /// A cached background's inputs are compared every draw, in the two buffers it already has.
+    #[test]
+    fn a_cached_background_compares_its_inputs_in_place() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                SolidView{width: 200. height: 100. cache_bg: true}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut body = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        // The first draw fills one buffer and the second the other; from then on both are reused.
+        draw(&mut cx, &root, &pass, &mut body, &overlay);
+        let mut state = |cx: &mut Cx| {
+            draw(cx, &root, &pass, &mut body, &overlay);
+            let view = root.borrow::<View>().unwrap();
+            let cache = view.bg_cache.as_ref().unwrap();
+            assert!(!cache.key.is_empty() && cache.scratch_key == cache.key);
+            (cache.key.as_ptr(), cache.scratch_key.as_ptr(), cache.rendered_at)
+        };
+        let first = state(&mut cx);
+        assert_eq!(state(&mut cx), first, "the same inputs render nothing and allocate no key");
+    }

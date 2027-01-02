@@ -9,16 +9,15 @@ fn build(w: bool, c: u64) -> (Func, bool) {
     let cls = if w { Cls::F64 } else { Cls::F32 };
     let mut f = Func::new("recip_div".into(), 0);
     let x = f.vreg(cls);
-    f.params = vec![x];
-    f.rets = vec![cls];
+    f.set_params([x]);
+    f.set_rets([cls]);
     f.block();
     let k = f.vreg(cls);
     let d = f.vreg(cls);
     for i in [Inst::Fconst(k, c, w), Inst::FBin(FOp::Div, w, d, x, k)] {
-        f.blocks[0].insts.push(i);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(i, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     let options = relax_session::Options::default();
     passes::simplify(&options, &mut f, None, true, true);

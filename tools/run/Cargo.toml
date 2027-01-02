@@ -82,8 +82,10 @@ makepad-git = { path = "../../libs/git" }
 makepad-loader-switch = { path = "../../libs/loader_switch" }
 relax-api = { workspace = true, features = ["host-shims"] }
 relax-compiler = { workspace = true }
+relax-inspect = { workspace = true }
 relax-runner = { path = "runner" }
 makepad-run-native-macros = { path = "native_macros" }
+relax-native-macros = { workspace = true }
 relax-session = { workspace = true }
 makepad-remote = { workspace = true }
 # provided crates (Relax binds their C-shaped fns to this binary's code; loader-core.md section 8)
@@ -109,6 +111,6 @@ makepad-network = { path = "../../platform/network" }
 # `makepad change-report`: checks a change report exactly as makepad.nl does (docs/agents/change-report.md)
 makepad-change-report = { path = "../../libs/change_report" }
 relax-light-http = { workspace = true }
-
-[dev-dependencies]
+# `makepad os build` checks an image as the board does (`alloc`: a resident's descriptor)
+makepad-os-core = { path = "../../os/core", features = ["alloc"] }
 relax-base = { workspace = true }

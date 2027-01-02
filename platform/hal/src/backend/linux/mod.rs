@@ -75,7 +75,7 @@ pub struct Shared {
     ops: Mutex<Vec<Op>>,
     inbox: Mutex<HashMap<u32, EventQueue>>,
     surfaces: Mutex<HashMap<Key, Arc<Native>>>,
-    wake: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    wake: Mutex<Vec<crate::doorbell::Doorbell>>,
     run: Mutex<Run>,
     ready: Condvar,
     announced: AtomicBool,
@@ -149,7 +149,7 @@ impl Shared {
     pub fn start(
         &'static self,
         flags: u32,
-        wake: Arc<dyn Fn() + Send + Sync>,
+        wake: crate::doorbell::Doorbell,
     ) -> Result<(), String> {
         if log_enabled() {
             eprintln!("[hal-linux] shell startup requested flags={flags:#x}");
@@ -159,6 +159,7 @@ impl Shared {
                 "Linux windows require expect_main_loop/run_main_loop on the main thread".into(),
             );
         }
+        crate::may_wait();
         self.flags.fetch_or(flags, Ordering::Release);
         lock(&self.wake).push(wake);
         let mut run = lock(&self.run);
@@ -295,7 +296,7 @@ impl Shared {
         }
         let wakes = lock(&self.wake).clone();
         for wake in wakes {
-            wake();
+            wake.ring();
         }
     }
     fn window_failed(&self, key: Key, reason: &str) {
@@ -561,7 +562,7 @@ fn prefer(vulkan: Result<super::vulkan::Vulkan, String>, gl: impl FnOnce() -> Re
 }
 
 /// Linux desktop's backend when none is forced, both on the one shell start; see [`preference`].
-pub fn open(flags: u32, wake: Arc<dyn Fn() + Send + Sync>, sessions: super::SessionNotify, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Box<dyn super::Backend>, String> {
+pub fn open(flags: u32, wake: crate::doorbell::Doorbell, sessions: crate::doorbell::SessionBells, notify: crate::doorbell::Doorbell) -> Result<Box<dyn super::Backend>, String> {
     use super::{gl::GlBackend, vulkan::Vulkan};
     if flags & open_flags::OFFSCREEN_WINDOWS != 0 {
         return prefer(Vulkan::new(flags, sessions, notify.clone()), || GlBackend::new(flags, wake, notify));

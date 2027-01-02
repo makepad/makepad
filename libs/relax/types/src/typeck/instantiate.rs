@@ -29,9 +29,8 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
     // The body now uses the caller's parameters, including consts nested in
     // types. Keep their clauses for subsequent borrowck type operations.
     b.param_env = (env.param_env != crate::tcx::ParamEnvId::EMPTY).then_some(env.param_env);
-    let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
-    let full = tcx.complete_args(prog, body.def, args, regions);
-    let mut folded = HashMap::default();
+    let full = indices.args_with_erased_regions(&tcx.tys, args);
+    let mut folded = crate::types::fold::SmallMap::new();
     let mut s = |ty: TyId| {
         use crate::types::TypeFlags;
         // Neither the binder nor the normalizer rewrites an alias-free
@@ -39,7 +38,7 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
         if !tcx.tys.flags(ty).intersects(TypeFlags::HAS_PARAM | TypeFlags::HAS_ALIAS) {
             return Ok(tcx.tys.erase_regions(ty));
         }
-        if let Some(&ty) = folded.get(&ty) { return Ok(ty); }
+        if let Some(ty) = folded.get(ty) { return Ok(ty); }
         // Every lifetime argument above is erased. Substitute into the
         // cached erased form to avoid interning an intermediate for each
         // instance. Nested binders keep their bound regions.

@@ -1,11 +1,12 @@
-//! The Pi boots the ARM64 LSE window manager. Its producer includes the
-//! available child apps in the same pool, alongside their CodeDB generations.
+//! The Pi boots the ARM64 LSE window manager. Its producer puts the available child
+//! apps in the same archive, and their CodeDB generations and prelinked slabs in bundles beside it.
 use crate::{Progress, StoreFile};
 use makepad_git::{Repository, StatusOptions};
 use makepad_os_core::{
-    hal::HalError, jit_cache_pack::{is_warm_key, JitCache, POOL_DIR},
-    jit_manifest::{PoolApp, PoolTarget, POOL_SELECTOR_KEY},
+    hal::HalError, jit_cache_pack::{archive_key, inspect_archive, is_warm_key, CodeDb, Install, SlabsBundle, RELEASE_SELECTOR_KEY},
+    jit_manifest::{PoolApp, PoolTarget},
     mkpos_img::{inspect_pool_store, seed_pool_cache_store, PoolState},
+    pool_wire::NeverCancel,
     store::{self, bundle_encode, bundle_len, GitPackExtentHeader, Store, GIT_PACK_HEADER_LEN, STORE_BLOCK_SIZE as B},
 };
 use makepad_shared_bytes::HostBuf;
@@ -18,12 +19,13 @@ fn command(repo: &Path, dir: &Path) -> Command {
     let cache = repo.join("target/jit-prewarm");
     let mut cmd = Command::new(bin);
     cmd.current_dir(repo).args(["--target", TARGET.tag(), "--app", PoolApp::Wm.id(), "--strict"])
-        .arg("--jit-elf").arg(dir.join("makepad-jit.elf"))
+        .arg("--jit-elf").arg(dir.join("makepad-relax.elf"))
         .arg("--std-bundle").arg(dir.join("std.bundle"))
         .arg("--git-pack").arg(dir.join("git.pack"))
         .arg("--cache-dir").arg(&cache)
-        .arg("--out").arg(dir.join("pool.pack"))
-        .arg("--out-codedb").arg(dir.join("codedb.pack"));
+        .arg("--out").arg(dir.join("pool.v3"))
+        .arg("--out-codedb").arg(dir.join("codedb.bundle"))
+        .arg("--out-slabs").arg(dir.join("slabs.bundle"));
     let commercial = dir.join("apps.pack");
     if commercial.is_file() { cmd.arg("--commercial-pack").arg(commercial); }
     let startup = cache.join(TARGET.tag()).join("startup");
@@ -68,8 +70,8 @@ fn std_bundle(mut repo: Repository, root: makepad_git::ObjectId) -> Result<Vec<u
 }
 
 // The SD writer takes individual key/value files. Import into a private
-// store first so the shared importer validates the archive and derives the
-// receiving selector. Write that selector after the entire closure.
+// store first so the shared installer checks the archive and derives the
+// receiving selector. Write that selector last.
 fn store_files(dir: &Path) -> Result<Vec<StoreFile>, String> {
     let out = dir.join("cache");
     fs::create_dir(&out).map_err(|e| e.to_string())?;
@@ -82,33 +84,37 @@ fn store_files(dir: &Path) -> Result<Vec<StoreFile>, String> {
         Ok(())
     };
     {
-        let db = JitCache::unpack_codedb(&crate::read_input(&dir.join("codedb.pack"))?)?;
-        for (key, data) in db.iter() { add(key, data)?; }
+        let db = CodeDb::open(crate::read_input(&dir.join("codedb.bundle"))?.to_vec())?;
+        for (key, data) in db.files() { add(&key, data)?; }
     }
-    let archive = HostBuf::from_file_mmap_or_read(&dir.join("pool.pack")).map_err(|e| e.to_string())?;
+    // A producer that could prelink no app leaves none.
+    let slabs = dir.join("slabs.bundle");
+    let slabs = slabs.is_file().then(|| SlabsBundle::open(crate::read_input(&slabs)?.to_vec())).transpose()?;
+    let archive = HostBuf::from_file_mmap_or_read(&dir.join("pool.v3")).map_err(|e| e.to_string())?;
+    if let Some(slabs) = &slabs {
+        let info = inspect_archive(archive.as_slice(), TARGET, None, &mut vec![0; 1 << 16], &NeverCancel).map_err(|e| format!("invalid Pi archive: {e}"))?;
+        slabs.check_archive(&info)?;
+    }
+    for (key, data) in slabs.iter().flat_map(SlabsBundle::files) { add(&key, data)?; }
     let mut blocks = archive.len().div_ceil(B) + store::STORE_MIN_BLOCKS as usize;
     let disk = loop {
         let size = blocks.checked_mul(B).ok_or("pool too large")?;
         let mut disk = Vec::new();
         disk.try_reserve_exact(size).map_err(|e| e.to_string())?;
         disk.resize(size, 0);
-        match seed_pool_cache_store(&mut disk, archive.as_slice(), TARGET) {
+        match seed_pool_cache_store(&mut disk, archive.as_slice(), Install::new(TARGET)) {
             Ok(_) => break disk,
             Err(HalError::NoSpace) => blocks = blocks.checked_mul(2).ok_or("pool too large")?,
-            Err(e) => return Err(format!("invalid Pi pool: {e:?}")),
+            Err(e) => return Err(format!("invalid Pi archive: {e:?}")),
         }
     };
     let mut work = vec![0; store::workspace_len(blocks as u64)];
     let mut store = Store::mount(disk.as_slice(), &mut work).map_err(|e| format!("mount pool: {e:?}"))?;
     let state = inspect_pool_store(&mut store, TARGET.tag(), PoolApp::Wm.id()).map_err(|e| e.to_string())?;
-    if !matches!(state, PoolState::Warm { current, .. } if current.app.is_some()) {
-        return Err("Missing WM in the Pi pool".into());
-    }
-    let mut entries = Vec::new();
-    store.for_each_kv(POOL_DIR.as_bytes(), |rec| entries.push(*rec)).map_err(|e| format!("list pool: {e:?}"))?;
-    entries.sort_unstable_by_key(|rec| rec.key() == POOL_SELECTOR_KEY.as_bytes());
-    for rec in entries {
-        let key = std::str::from_utf8(rec.key()).map_err(|e| e.to_string())?;
+    let PoolState::Warm { current, .. } = state else { return Err("Missing archive in the Pi pool".into()) };
+    if current.app.is_none() { return Err("Missing WM in the Pi archive".into()); }
+    for key in [archive_key(&current.tuple).as_str(), RELEASE_SELECTOR_KEY] {
+        let rec = store.stat_kv(key.as_bytes()).ok().flatten().ok_or_else(|| format!("{key}: missing from the pool"))?;
         let start = rec.start_block as usize * B;
         add(key, &disk[start..start + rec.byte_len as usize])?;
     }
@@ -117,7 +123,7 @@ fn store_files(dir: &Path) -> Result<Vec<StoreFile>, String> {
 
 pub(crate) fn run(repo: &Path, dir: &Path, progress: &mut dyn FnMut(Progress)) -> Result<Vec<StoreFile>, String> {
     // Kernel-only EEPROM and SSH probes have no resident to seal against.
-    if !dir.join("makepad-jit.elf").is_file() {
+    if !dir.join("makepad-relax.elf").is_file() {
         progress(Progress { stage: "Kernel only, no JIT prewarm", done: 1, total: 1, bytes: 0 });
         return Ok(Vec::new());
     }
@@ -170,9 +176,9 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(&args[..5], &["--target", "aarch64-linux-lse", "--app", "wm", "--strict"]);
         assert!(args.windows(2).any(|pair| pair[0] == "--startup-cohort" && Path::new(pair[1]) == startup));
-        for (flag, name) in [("--jit-elf", "makepad-jit.elf"), ("--std-bundle", "std.bundle"),
-            ("--git-pack", "git.pack"), ("--commercial-pack", "apps.pack"), ("--out", "pool.pack"),
-            ("--out-codedb", "codedb.pack")] {
+        for (flag, name) in [("--jit-elf", "makepad-relax.elf"), ("--std-bundle", "std.bundle"),
+            ("--git-pack", "git.pack"), ("--commercial-pack", "apps.pack"), ("--out", "pool.v3"),
+            ("--out-codedb", "codedb.bundle"), ("--out-slabs", "slabs.bundle")] {
             assert!(args.windows(2).any(|pair| pair[0] == flag && Path::new(pair[1]) == path.join(name)), "{flag}");
         }
     }

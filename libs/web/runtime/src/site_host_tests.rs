@@ -13,10 +13,10 @@ struct TestSite {
 
 impl TestSite {
     fn new(name: &str, measurer: Box<dyn SiteTextMeasurerOps>) -> Self {
-        Self::with_release(name, measurer, None)
+        Self::with_release(name, measurer, None, Duration::from_secs(20))
     }
 
-    fn with_release(name: &str, measurer: Box<dyn SiteTextMeasurerOps>, release_heap: Option<fn()>) -> Self {
+    fn with_release(name: &str, measurer: Box<dyn SiteTextMeasurerOps>, release_heap: Option<fn()>, heap_trim_interval: Duration) -> Self {
         let (wake, signal) = mpsc::sync_channel(1);
         let config = SiteTransportConfig {
             site_key: SiteKey(name.into()), unresponsive_threshold: Duration::from_millis(25),
@@ -24,7 +24,7 @@ impl TestSite {
                 script_ops_budget: u64::MAX, turn_ops_budget: u64::MAX, fetch_workers: 1, ..Default::default()
             }),
             ui_wake: Some(Arc::new(move || { let _ = wake.try_send(()); })),
-            release_heap,
+            release_heap, heap_trim_interval,
             ..Default::default()
         };
         let transport = ThreadSiteTransport::spawn(config, measurer).unwrap();
@@ -339,6 +339,14 @@ fn site_thread_panic_is_contained_to_single_site() {
 }
 
 #[test]
+fn a_page_that_was_busy_says_so_when_its_turn_ends() {
+    let site = TestSite::fixed("busy");
+    site.eval("for (const end = Date.now() + 100; Date.now() < end;);");
+    site.unresponsive();
+    site.until(|event| matches!(event, SiteEvent::Responsive { tab_id: 1 }));
+}
+
+#[test]
 fn site_thread_watchdog_aborts_infinite_loop() {
     let a = TestSite::fixed("watchdog");
     a.eval("1+1");
@@ -530,7 +538,7 @@ fn check_queues(commands: Vec<SiteCommand>, check: impl Fn(&[SiteCommand])) {
 fn site_busy_wheels_sum_at_the_same_point_and_preserve_observation_order() {
     use SiteCommand::*;
     let wheel = |tab_id, wheel_seq, dy| Wheel { tab_id, nav_epoch: 2, doc_incarnation: 4, wheel_seq,
-        dispatch: WheelDispatch::Continue, prediction: None, x: 23., y: 17., dx: 0.5, dy };
+        dispatch: WheelDispatch::Continue, act: WheelAct::Scroll, prediction: None, x: 23., y: 17., dx: 0.5, dy };
     let mut commands: Vec<_> = (1..=300).map(|seq| wheel(1, seq, 2.)).collect();
     commands.extend([
         wheel(2, 1, 1.), wheel(1, 301, 1.), wheel(1, 302, -7.), wheel(1, 303, -1.),
@@ -538,7 +546,7 @@ fn site_busy_wheels_sum_at_the_same_point_and_preserve_observation_order() {
         Query { tab_id: 1, req_id: 2, query: SiteQuery::A11yPageState }, wheel(1, 305, -1.),
         Page { tab_id: 1, cmd: PageCommand::Reload }, wheel(1, 306, -3.), wheel(1, 305, -3.),
         Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq: 307,
-            dispatch: WheelDispatch::Continue, prediction: None, x: 23., y: 200., dx: 0.5, dy: -1. },
+            dispatch: WheelDispatch::Continue, act: WheelAct::Scroll, prediction: None, x: 23., y: 200., dx: 0.5, dy: -1. },
     ]);
     check_queues(commands, |batch| assert!(matches!(batch, [
         Wheel { wheel_seq: 300, x: 23., y: 17., dx: 150., dy: 600., .. },
@@ -554,7 +562,7 @@ fn wheel_merging_preserves_target_boundaries_even_at_the_same_point() {
     use SiteCommand::Wheel;
     use WheelDispatch::*;
     let wheel = |wheel_seq, dispatch| Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq, dispatch,
-        prediction: (wheel_seq == 2).then_some((4, wt::Point::new(0., 25.))), x: 10., y: 20., dx: 0., dy: 5. };
+        act: WheelAct::Scroll, prediction: (wheel_seq == 2).then_some((4, wt::Point::new(0., 25.))), x: 10., y: 20., dx: 0., dy: 5. };
     check_queues(vec![wheel(1, Continue), wheel(2, Start), wheel(3, Continue), wheel(4, Chained), wheel(5, Continue)],
         |batch| assert!(matches!(batch, [
             Wheel { wheel_seq: 1, dispatch: Continue, .. }, Wheel { wheel_seq: 3, dispatch: Start, prediction: Some((4, _)), dy: 10., .. },
@@ -583,10 +591,19 @@ fn a_delayed_wheel_is_acknowledged_without_scrolling_the_new_document() {
     let (nav, doc) = load();
     assert_ne!(old, nav);
     let at = |nav_epoch, doc_incarnation, wheel_seq| SiteCommand::Wheel {
-        tab_id: 1, nav_epoch, doc_incarnation, wheel_seq, dispatch: WheelDispatch::Continue, prediction: None, x: 10., y: 20., dx: 0., dy: 80.,
+        tab_id: 1, nav_epoch, doc_incarnation, wheel_seq, dispatch: WheelDispatch::Continue, act: WheelAct::Scroll, prediction: None, x: 10., y: 20., dx: 0., dy: 80.,
     };
     let wheels = vec![at(old, doc, 1), at(nav, doc + 1, 2), at(nav, doc, 3)];
     check_queues(wheels.clone(), |batch| assert_eq!(batch.len(), 3));
+    // The steps of a glide add up while the site is busy, and never into the wheel it was asked about.
+    let act = |wheel_seq, act| {
+        let mut cmd = at(nav, doc, wheel_seq);
+        if let SiteCommand::Wheel { act: a, .. } = &mut cmd { *a = act; }
+        cmd
+    };
+    check_queues(vec![act(1, WheelAct::Ask), act(2, WheelAct::Step), act(3, WheelAct::Step)], |batch| {
+        assert!(matches!(batch, [_, SiteCommand::Wheel { act: WheelAct::Step, wheel_seq: 3, dy: 160., .. }]));
+    });
     for cmd in wheels {
         site.send(cmd);
     }
@@ -796,7 +813,7 @@ fn site_inbox_coalesces_on_enqueue_and_close_aborts_hung_tab_when_full() {
         "the newest scroll, then the newest render: {pending:?}");
     for wheel_seq in 1..=300 {
         a.send(SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq,
-            dispatch: WheelDispatch::Continue, prediction: None, x: 16., y: 29., dx: 0., dy: 2. });
+            dispatch: WheelDispatch::Continue, act: WheelAct::Scroll, prediction: None, x: 16., y: 29., dx: 0., dy: 2. });
     }
     for width in 901..=960 {
         a.send(SiteCommand::Resize { tab_id: 1, width: width as f32, height: 640., dpi: 1. });
@@ -848,6 +865,25 @@ fn js(s: &mut PageSession, source: &str) -> String {
 
 fn wheel_at(s: &mut PageSession, x: f32, y: f32, dy: f32) {
     s.handle_command(PageCommand::Input(WebInputEvent::Wheel { x, y, dx: 0., dy }), &mut wt::FixedTextMeasurer);
+}
+
+#[test]
+fn an_asked_wheel_scrolls_by_its_steps_alone_and_keeps_its_scroller() {
+    let mut s = wheel_page("<!doctype html><style>body{margin:0;height:3000px}div{height:80px;overflow:auto}p{height:900px;margin:0}</style>
+        <main style='height:60px'></main><div id=pane><p></div><script>
+        var calls=[], stop=false; addEventListener('wheel',e=>{ calls.push(e.deltaY+':'+e.cancelable); if (stop) e.preventDefault() },{passive:false})</script>");
+    let wheel = |s: &mut PageSession, act, dispatch, dy| {
+        s.handle_wheel(act, dispatch, wt::Point::new(10., 20.), wt::Point::new(0., dy), &mut wt::FixedTextMeasurer);
+        s.host.input.wheel_remainder.y
+    };
+    let state = "[scrollY,pane.scrollTop,...calls].join()";
+    assert_eq!(wheel(&mut s, WheelAct::Ask, WheelDispatch::Start, 100.), 100., "let through, all of it is left to glide by");
+    assert_eq!(js(&mut s, state), "0,0,100:true", "asking scrolls nothing");
+    for _ in 0..5 { wheel(&mut s, WheelAct::Step, WheelDispatch::Continue, 20.); }
+    assert_eq!(js(&mut s, state), "100,0,100:true", "the page keeps the wheel over the pane it brought to the pointer, unheard");
+    js(&mut s, "stop=true");
+    assert_eq!(wheel(&mut s, WheelAct::Ask, WheelDispatch::Continue, 30.), 0., "canceled");
+    assert_eq!(js(&mut s, state), "100,0,100:true,30:true");
 }
 
 #[test]
@@ -945,7 +981,7 @@ fn site_wheel_projects_partial_deltas_through_scaled_and_turned_scrollports() {
 fn site_wheel_projects_a_change_of_heading_before_adding_deltas() {
     use WheelDispatch::*;
     let wheel = |wheel_seq, dispatch, dx, dy| SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4,
-        wheel_seq, dispatch, prediction: None, x: 80., y: 40., dx, dy };
+        wheel_seq, dispatch, act: WheelAct::Scroll, prediction: None, x: 80., y: 40., dx, dy };
     check_queues(vec![wheel(1, Start, 5., 0.), wheel(2, ContinueProjected, 5., 0.),
         wheel(3, ContinueProjected, 0., 10.)], |batch| {
         assert_eq!(batch.len(), 2);
@@ -973,7 +1009,7 @@ fn projected_wheel_handoffs_keep_the_steps_that_reverse_at_the_parent() {
         ("1,1,1,2,0,0", "80px;height:90px", 40., 60., 0., 10., "0,10,0,10"),
     ] {
         let wheel = |wheel_seq, dispatch| SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4,
-            wheel_seq, dispatch, prediction: None, x, y, dx, dy };
+            wheel_seq, dispatch, act: WheelAct::Scroll, prediction: None, x, y, dx, dy };
         let next = WheelDispatch::continuation(wt::input::WheelCoalescing::Separate);
         check_queues(vec![wheel(1, Start), wheel(2, next)], |batch| {
             assert_eq!(batch.len(), 2);
@@ -1180,7 +1216,7 @@ fn site_hibernation_sheds_frame_caches_keeps_page_and_repaints_on_show() {
     assert!(tab.last_frame.is_none() && tab.session.display_list().is_none(), "a change while hibernated paints nothing");
 
     // Through the site's thread: hidden and hibernated, then shown with a fresh frame.
-    let site = TestSite::with_release("hibernate", Box::new(wt::FixedTextMeasurer), Some(count_heap_release));
+    let site = TestSite::with_release("hibernate", Box::new(wt::FixedTextMeasurer), Some(count_heap_release), Duration::from_secs(20));
     site.load(page);
     let shown = |e: &SiteEvent| matches!(e, SiteEvent::Frame(f) if f.tab_id == 1);
     let SiteEvent::Frame(before) = site.until(shown) else { unreachable!() };
@@ -1204,6 +1240,84 @@ fn site_hibernation_sheds_frame_caches_keeps_page_and_repaints_on_show() {
     site.send(SiteCommand::CloseTab { tab_id: 1 });
     assert!(matches!(site.query(SiteQuery::A11yPageState), Err(SiteError::TabNotFound(1))));
     assert_eq!(HEAP_RELEASES.load(Ordering::Relaxed), released + 2, "closing a tab gives pages back");
+}
+
+/// Free pages go back in a pause of the site's work, at most once an interval, and not at all
+/// after work that freed little. What a page without pauses freed goes back late, not never.
+#[test]
+fn heap_trim_waits_for_a_pause_and_an_interval() {
+    static RELEASES: AtomicU64 = AtomicU64::new(0);
+    let (ms, interval) = (Duration::from_millis, Duration::from_secs(20));
+    let start = Instant::now();
+    let site = || HeapTrim::new(Some(|| { RELEASES.fetch_add(1, Ordering::Relaxed); }), interval, start);
+    let mut trim = site();
+    let later = start + interval * 2;
+    trim.turn(later, later + ms(10), false);
+    assert_eq!(trim.due(), None, "light work leaves nothing to give back");
+    trim.turn(later, later + ms(600), false);
+    assert_eq!(trim.due(), Some(later + ms(1100)), "the pause after heavy work");
+    trim.turn(later + ms(700), later + ms(700), true);
+    assert_eq!(trim.due(), Some(later + ms(1200)), "the pause after a navigation");
+    for n in 1..100 { trim.turn(later + ms(700 + 100 * n), later + ms(700 + 100 * n), n % 9 == 0); }
+    assert_eq!(trim.due(), Some(later + ms(5700)), "a page that never pauses");
+    trim.release();
+    assert_eq!((RELEASES.load(Ordering::Relaxed), trim.due()), (1, None));
+
+    let mut trim = site();
+    trim.last = later + ms(600);
+    trim.turn(later, later + ms(700), false);
+    assert_eq!(trim.due(), None, "work before a release in the same turn is done with");
+
+    let mut trim = site();
+    trim.turn(start, start + ms(600), true);
+    assert_eq!(trim.due(), Some(start + interval), "no sooner than an interval after the last");
+    let mut none = HeapTrim::new(None, interval, start);
+    none.turn(start, start + ms(600), true);
+    assert_eq!(none.due(), None);
+}
+
+#[test]
+fn a_shown_tab_gives_pages_back_after_a_navigation_and_a_large_collection() {
+    static RELEASES: AtomicU64 = AtomicU64::new(0);
+    let mut tab = TabState::new(PageSession::new(VIEW, crate::RuntimeConfig::default()));
+    let m = &mut TestMeasurer::default();
+    tab.session.handle_command(load("<script>window.big = new Uint8Array(40 << 20)</script>"), m);
+    assert!(tab.freed_memory() && !tab.freed_memory(), "a new document, once");
+    tab.session.handle_command(eval("window.big = null"), m);
+    tab.session.collect_garbage();
+    assert!(tab.freed_memory() && !tab.freed_memory(), "a script heap that shrank, once");
+
+    // Memory pressure releases by itself: what it collects asks for no second release.
+    let config = SiteTransportConfig::default();
+    let (shared, _events) = Shared::channel(true, None, config.unresponsive_threshold);
+    let trim = HeapTrim::new(None, config.heap_trim_interval, Instant::now());
+    let mut worker = SiteWorker::new(shared, config.services, trim, config.create_session, config.stack_size, Box::new(wt::FixedTextMeasurer));
+    worker.make_tab(1, VIEW);
+    let tab = worker.tabs.get_mut(&1).unwrap();
+    tab.session.handle_command(load("<script>window.big = new Uint8Array(40 << 20)</script>"), m);
+    tab.freed_memory();
+    tab.session.handle_command(eval("window.big = null"), m);
+    worker.broadcast(SiteCommand::MemoryPressure(crate::MemoryPressureLevel::Critical));
+    let tab = worker.tabs.get_mut(&1).unwrap();
+    assert!(tab.heap.1 < 40 << 20, "the pressure collected it");
+    assert!(!tab.freed_memory());
+
+    let interval = Duration::from_millis(80);
+    let site = TestSite::with_release("trim", Box::new(wt::FixedTextMeasurer), Some(|| { RELEASES.fetch_add(1, Ordering::Relaxed); }), interval);
+    let released = |more_than: u64| {
+        let deadline = Instant::now() + WAIT;
+        while RELEASES.load(Ordering::Relaxed) <= more_than {
+            assert!(Instant::now() < deadline, "no release");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    released(0);
+    thread::sleep(interval * 2);
+    let idle = RELEASES.load(Ordering::Relaxed);
+    thread::sleep(interval * 2);
+    assert_eq!(RELEASES.load(Ordering::Relaxed), idle, "an idle site does not wake for it");
+    site.load("<p>next</p>");
+    released(idle);
 }
 
 #[test]

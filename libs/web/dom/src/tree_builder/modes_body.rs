@@ -116,6 +116,7 @@ impl HtmlParser {
                 "script" => {
                     let el = self.insert_html(d, t);
                     d.set_script_flags(el, true, self.context.is_some() && self.stream.is_none());
+                    if let Some(script) = d.element_mut(el) { script.script_line = self.tkz.source_line(); }
                     self.tkz.set_state(State::ScriptData);
                     self.orig_mode = self.mode;
                     self.mode = Mode::Text;
@@ -318,7 +319,11 @@ impl HtmlParser {
                 self.insert_comment(d, &c);
                 Step::Done
             }
-            Token::StartTag(tag) => self.in_body_start(d, tag),
+            Token::StartTag(mut tag) => {
+                let step = self.in_body_start(d, &mut tag);
+                self.tkz.recycle(&mut tag);
+                step
+            }
             Token::EndTag(tag) => self.in_body_end(d, tag),
             Token::Eof => {
                 if !self.template_modes.is_empty() {
@@ -330,23 +335,23 @@ impl HtmlParser {
         }
     }
 
-    fn in_body_start(&mut self, d: &mut Dom, mut tag: Tag) -> Step {
+    fn in_body_start(&mut self, d: &mut Dom, tag: &mut Tag) -> Step {
         match tag.name.as_str() {
             "html" => {
                 if !self.has_open(d, "template") {
                     if let Some(&root) = self.open.first() {
-                        Self::merge_attrs(d, root, &tag);
+                        Self::merge_attrs(d, root, tag);
                     }
                 }
             }
             "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template"
-            | "title" => return self.in_head(d, Token::StartTag(tag)),
+            | "title" => return self.in_head(d, Token::StartTag(std::mem::take(tag))),
             "body" => {
                 let body = self.open.get(1).copied().filter(|&n| is_html(d, n, "body"));
                 if let Some(body) = body {
                     if !self.has_open(d, "template") {
                         self.frameset_ok = false;
-                        Self::merge_attrs(d, body, &tag);
+                        Self::merge_attrs(d, body, tag);
                     }
                 }
             }
@@ -357,7 +362,7 @@ impl HtmlParser {
                         d.detach(body);
                         if self.context.is_some() { self.detached_body = Some(body); }
                         self.pop_to_len(d, 1);
-                        self.insert_html(d, &tag);
+                        self.insert_html(d, tag);
                         self.mode = Mode::InFrameset;
                     }
                 }
@@ -366,18 +371,18 @@ impl HtmlParser {
             | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu"
             | "nav" | "ol" | "p" | "search" | "section" | "summary" | "ul" => {
                 self.close_p_if_in_button_scope(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.close_p_if_in_button_scope(d);
                 if self.current_is_any(d, &HEADINGS) {
                     self.pop(d);
                 }
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "pre" | "listing" => {
                 self.close_p_if_in_button_scope(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.ignore_lf = true;
                 self.frameset_ok = false;
             }
@@ -385,7 +390,7 @@ impl HtmlParser {
                 let in_template = self.has_open(d, "template");
                 if self.form.is_none() || in_template {
                     self.close_p_if_in_button_scope(d);
-                    let el = self.insert_html(d, &tag);
+                    let el = self.insert_html(d, tag);
                     if !in_template {
                         self.form = Some(el);
                     }
@@ -410,11 +415,11 @@ impl HtmlParser {
                     }
                 }
                 self.close_p_if_in_button_scope(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "plaintext" => {
                 self.close_p_if_in_button_scope(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.tkz.set_state(State::Plaintext);
             }
             "button" => {
@@ -423,7 +428,7 @@ impl HtmlParser {
                     self.pop_until(d, &["button"]);
                 }
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.frameset_ok = false;
             }
             "a" => {
@@ -433,20 +438,20 @@ impl HtmlParser {
                     };
                     self.adoption_agency(d, "a");
                     if let Some(i) = self.afe_index(old) {
-                        self.afe.remove(i);
+                        self.remove_format(i);
                     }
                     if let Some(i) = self.open_index(old) {
                         self.remove_open_at(d, i);
                     }
                 }
                 self.reconstruct_formatting(d);
-                let el = self.insert_html(d, &tag);
-                self.push_format(el, tag);
+                let el = self.insert_html(d, tag);
+                self.push_format(el, std::mem::take(tag));
             }
             "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => {
                 self.reconstruct_formatting(d);
-                let el = self.insert_html(d, &tag);
-                self.push_format(el, tag);
+                let el = self.insert_html(d, tag);
+                self.push_format(el, std::mem::take(tag));
             }
             "nobr" => {
                 self.reconstruct_formatting(d);
@@ -454,12 +459,12 @@ impl HtmlParser {
                     self.adoption_agency(d, "nobr");
                     self.reconstruct_formatting(d);
                 }
-                let el = self.insert_html(d, &tag);
-                self.push_format(el, tag);
+                let el = self.insert_html(d, tag);
+                self.push_format(el, std::mem::take(tag));
             }
             "applet" | "marquee" | "object" => {
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.afe.push(FormatEntry::Marker);
                 self.frameset_ok = false;
             }
@@ -467,40 +472,40 @@ impl HtmlParser {
                 if d.quirks_mode(self.doc) != QuirksMode::Quirks {
                     self.close_p_if_in_button_scope(d);
                 }
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.frameset_ok = false;
                 self.mode = Mode::InTable;
             }
             "area" | "br" | "embed" | "img" | "keygen" | "wbr" => {
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.pop(d);
                 self.frameset_ok = false;
             }
             "input" => {
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.pop(d);
                 if !tag.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
                     self.frameset_ok = false;
                 }
             }
             "param" | "source" | "track" => {
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.pop(d);
             }
             "hr" => {
                 self.close_p_if_in_button_scope(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.pop(d);
                 self.frameset_ok = false;
             }
             "image" => {
-                tag.name = "img".to_string();
-                return Step::Reprocess(Token::StartTag(tag));
+                tag.name = "img".into();
+                return Step::Reprocess(Token::StartTag(std::mem::take(tag)));
             }
             "textarea" => {
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.ignore_lf = true;
                 self.tkz.set_state(State::Rcdata);
                 self.orig_mode = self.mode;
@@ -511,17 +516,17 @@ impl HtmlParser {
                 self.close_p_if_in_button_scope(d);
                 self.reconstruct_formatting(d);
                 self.frameset_ok = false;
-                self.parse_text_element(d, &tag, State::Rawtext);
+                self.parse_text_element(d, tag, State::Rawtext);
             }
             "iframe" => {
                 self.frameset_ok = false;
-                self.parse_text_element(d, &tag, State::Rawtext);
+                self.parse_text_element(d, tag, State::Rawtext);
             }
-            "noembed" => self.parse_text_element(d, &tag, State::Rawtext),
-            "noscript" if self.scripting => self.parse_text_element(d, &tag, State::Rawtext),
+            "noembed" => self.parse_text_element(d, tag, State::Rawtext),
+            "noscript" if self.scripting => self.parse_text_element(d, tag, State::Rawtext),
             "select" => {
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
                 self.frameset_ok = false;
                 self.mode = match self.mode {
                     Mode::InTable | Mode::InCaption | Mode::InTableBody | Mode::InRow | Mode::InCell => {
@@ -535,24 +540,24 @@ impl HtmlParser {
                     self.pop(d);
                 }
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "rb" | "rtc" => {
                 if self.in_scope(d, &["ruby"], Scope::Default) {
                     self.generate_implied_end_tags(d, None);
                 }
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "rp" | "rt" => {
                 if self.in_scope(d, &["ruby"], Scope::Default) {
                     self.generate_implied_end_tags(d, Some("rtc"));
                 }
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
             "math" | "svg" => {
                 self.reconstruct_formatting(d);
                 let ns = if tag.name == "math" { MathMl } else { Svg };
-                self.insert_element(d, &tag, ns);
+                self.insert_element(d, tag, ns);
                 if tag.self_closing {
                     self.pop(d);
                 }
@@ -560,7 +565,7 @@ impl HtmlParser {
             "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {}
             _ => {
                 self.reconstruct_formatting(d);
-                self.insert_html(d, &tag);
+                self.insert_html(d, tag);
             }
         }
         Step::Done
@@ -637,7 +642,7 @@ impl HtmlParser {
                     self.clear_afe_to_marker();
                 }
             }
-            "br" => return self.in_body_start(d, Tag::named("br")),
+            "br" => return self.in_body_start(d, &mut Tag::named("br")),
             _ => self.any_other_end_tag(d, name),
         }
         Step::Done
@@ -678,12 +683,11 @@ impl HtmlParser {
             let Some(fe_afe) = self.afe_after_marker(subject) else {
                 return false;
             };
-            let FormatEntry::Element(fe, fe_tag) = &self.afe[fe_afe] else {
+            let FormatEntry::Element(fe, _) = self.afe[fe_afe] else {
                 return true;
             };
-            let (fe, fe_tag) = (*fe, fe_tag.clone());
             let Some(fe_open) = self.open_index(fe) else {
-                self.afe.remove(fe_afe);
+                self.remove_format(fe_afe);
                 return true;
             };
             if !self.node_in_scope(d, fe) {
@@ -693,12 +697,16 @@ impl HtmlParser {
                 .find(|&i| d.element_data(self.open[i]).is_some_and(is_special));
             let Some(furthest_open) = furthest_open else {
                 self.pop_to_len(d, fe_open);
-                self.afe.remove(fe_afe);
+                self.remove_format(fe_afe);
                 return true;
             };
             if fe_open == 0 {
                 return true;
             }
+            let FormatEntry::Element(_, fe_tag) = &self.afe[fe_afe] else {
+                return true;
+            };
+            let fe_tag = fe_tag.clone();
             let furthest = self.open[furthest_open];
             let common_ancestor = self.open[fe_open - 1];
             let mut bookmark = fe_afe;
@@ -717,7 +725,7 @@ impl HtmlParser {
                 let mut node_afe = self.afe_index(node);
                 if inner > 3 {
                     if let Some(i) = node_afe.take() {
-                        self.afe.remove(i);
+                        self.remove_format(i);
                         if i < bookmark {
                             bookmark -= 1;
                         }
@@ -727,10 +735,9 @@ impl HtmlParser {
                     self.remove_open_at(d, node_index);
                     continue;
                 };
-                let FormatEntry::Element(_, tag) = &self.afe[node_afe] else {
+                let FormatEntry::Element(_, tag) = std::mem::replace(&mut self.afe[node_afe], FormatEntry::Marker) else {
                     continue;
                 };
-                let tag = tag.clone();
                 let replacement = self.create_element_for(d, &tag, Html, common_ancestor);
                 self.afe[node_afe] = FormatEntry::Element(replacement, tag);
                 self.open[node_index] = replacement;
@@ -749,7 +756,7 @@ impl HtmlParser {
             }
             self.insert_at(d, replacement, (furthest, None));
             if let Some(i) = self.afe_index(fe) {
-                self.afe.remove(i);
+                self.remove_format(i);
                 if i < bookmark {
                     bookmark -= 1;
                 }

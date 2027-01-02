@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const PACKETS: u32 = 3;
 const FRAMES: u32 = 1024;
 const RATE: u32 = 48_000;
+/// When a wait counts as hung. It includes the JIT compiling the page and its decoders on a cold
+/// cache, so it says nothing about speed.
+const HUNG: Duration = Duration::from_secs(60);
 
 #[path = "../../runtime/tests/media_progressive/fixture.rs"]
 mod fixture;
@@ -178,12 +181,20 @@ fn progressive_avc_aac_reaches_the_stereo_mixer() {
     for byte in fixture::indexed_mp4(3) { write!(html, "%{byte:02x}").unwrap(); }
     html.push_str("'></video><script>window.movie=document.querySelector('video')</script>");
     page.handle_command(PageCommand::LoadHtml { base_url: "https://media.test/".into(), html }, &mut FixedTextMeasurer);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // The output device pulls at its own rate and wakes no page for it. The page runs when it
+    // asked to: on a wake, or when a timer of its own is due.
+    let block = Duration::from_secs(1024) / RATE;
+    let deadline = Instant::now() + HUNG;
     let mut left = [0.0; 1024];
     let mut right = [0.0; 1024];
+    let mut woken = true;
+    let mut page_due = None;
     loop {
-        page.poll(&mut FixedTextMeasurer);
-        assert_eq!(eval(&mut page, "movie.error?.message || 'ok'"), "ok");
+        if woken {
+            page.poll(&mut FixedTextMeasurer);
+            assert_eq!(eval(&mut page, "movie.error?.message || 'ok'"), "ok");
+            page_due = page.next_wakeup().map(|wait| Instant::now() + wait);
+        }
         backend.mixer().render(48_000., 0, &mut left, &mut right);
         let rms = (left.iter().map(|x| x * x).sum::<f32>() / left.len() as f32).sqrt();
         if rms > 0.01 {
@@ -193,8 +204,14 @@ fn progressive_avc_aac_reaches_the_stereo_mixer() {
             println!("progressive AVC/AAC audio_rms={rms} channels=2 duration=0.128");
             break;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero() && ready.recv_timeout(remaining).is_ok(), "no audible AAC: {}",
+        let next_block = Instant::now() + block;
+        let until = page_due.map_or(next_block, |due| next_block.min(due));
+        woken = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => page_due.is_some_and(|due| due <= Instant::now()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the page dropped its wake"),
+        };
+        assert!(Instant::now() < deadline, "no audible AAC: {}",
             eval(&mut page, "[movie.readyState,movie.error?.message,movie.paused,movie.currentTime].join()"));
     }
 }
@@ -202,7 +219,7 @@ fn progressive_avc_aac_reaches_the_stereo_mixer() {
 // Drive the same indexed movie through a deterministic decoder and the production sink.
 // These checks also run where the platform lacks an H.264 or AAC decoder.
 mod video_surface {
-    use super::{fixture, mpsc, Arc, Duration, FixedTextMeasurer, HostMediaBackend, Instant, PageCommand, PageEvent, PageSession, RuntimeConfig, RuntimeEvent, Size};
+    use super::{fixture, mpsc, Arc, Duration, FixedTextMeasurer, HostMediaBackend, Instant, PageCommand, PageEvent, PageSession, RuntimeConfig, RuntimeEvent, Size, HUNG};
     use makepad_web_media_host::sink::{SinkWakes, SurfaceSink, VideoSurface};
     use makepad_web_runtime::{ResourceOp, VideoSourceHandoff};
     use makepad_web_types::media::*;
@@ -301,7 +318,7 @@ mod video_surface {
         let mut page = PageSession::new(Size::new(320., 240.), config);
         let mut events = page.handle_command(movie(pictures), &mut FixedTextMeasurer);
         events.extend(page.poll(&mut FixedTextMeasurer));
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         loop {
             let mut frames = events.into_iter().filter_map(|event| match event {
                 RuntimeEvent::Resource(ResourceOp::PutVideoFrame { frame, schedule, .. }) => Some((frame, schedule)),
@@ -362,7 +379,7 @@ mod video_surface {
     }
 
     fn wait_pcm(clock: &dyn PlaybackClock, page_wake: &mpsc::Receiver<()>, samples: u32) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         while clock.snapshot().buffered_frames < samples {
             page_wake.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("AAC input drained");
         }
@@ -400,7 +417,7 @@ mod video_surface {
         // Consume two real AAC packets per image. The test drives output block
         // times, and the production mixer's position paces the display. No page
         // calls or sleeps between startup and the last presentation.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         let origin = host_now_ns();
         // Packet PTS and sample offsets are independently truncated to nanoseconds.
         let last_sample_ns = 1_000_000_000 / 48_000 + 2;
@@ -434,7 +451,7 @@ mod video_surface {
         eval(&mut page, "v.currentTime = 0; v.play()");
         assert_eq!(clock.snapshot().generation, initial.seek_gen + 1);
         wait_pcm(&**clock, &page_wake, 14 * 2048);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         let (stamp, first) = loop {
             if let Some(first) = source.take_due(host_now_ns(), None) { break first; }
             ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("seek picture");
@@ -485,7 +502,7 @@ mod video_surface {
             assert!(source.next_due_ns(host_now_ns(), None).is_none());
             page.set_visibility(true, &mut FixedTextMeasurer);
             page.poll(&mut FixedTextMeasurer);
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + HUNG;
             let (stamp, frame) = loop {
                 if let Some(taken) = source.take_due(host_now_ns(), None) { break taken; }
                 ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("resumed platform picture");
@@ -516,7 +533,7 @@ mod video_surface {
         assert_eq!(clock.snapshot().buffered_frames, 10 * 2048);
         page.set_visibility(true, &mut FixedTextMeasurer);
         page.poll(&mut FixedTextMeasurer);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         let (stamp, frame) = loop {
             if let Some(taken) = source.preview() { break taken; }
             ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("resumed video at the DAC");
@@ -648,7 +665,7 @@ mod video_surface {
             tab_id: 1, url: "about:blank".into(), viewport: Size::new(320., 240.), dpi: 1., dark: false, network_tools_open: false,
         }).unwrap();
         site.send(SiteCommand::Page { tab_id: 1, cmd: movie(6) }).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HUNG;
         let mut source = 'offer: loop {
             while let Some(event) = site.try_recv() {
                 if let SiteEvent::Resources { ops, .. } = event {
@@ -664,7 +681,7 @@ mod video_surface {
         let shown = Arc::downgrade(&picture);
         acknowledge(&mut *source, stamp, &picture, now);
         drop(picture);
-        let settle = || { site.query_sync(1, SiteQuery::A11yPageState, Duration::from_secs(3)).unwrap(); };
+        let settle = || { site.query_sync(1, SiteQuery::A11yPageState, HUNG).unwrap(); };
         site.send(SiteCommand::RenderOpportunity { tab_id: 1, cycle_id: 1, vsync_ns: now }).unwrap();
         settle();
         let mut idle = false;

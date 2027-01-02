@@ -35,7 +35,20 @@ pub mod host;
 pub mod instrument;
 pub mod mem;
 mod names;
-pub use names::plain_name;
+pub use names::{hot_name, plain_name};
+
+/// Of each of `slots`: whether a `#[relax(hot)]` or a level of the source covers it (as far as the
+/// front is loaded), and whether it runs a build in full. Empty: the owner did not answer.
+pub fn hot_classes(slots: Vec<u32>) -> std::collections::HashMap<u32, (bool, bool)> {
+    crate::owner::call_within(crate::owner::Class::Job, 5_000, move || {
+        // SAFETY: the owner keeps the unit through this call.
+        let Some(u) = (unsafe { crate::jit::cur_unit().as_ref() }) else { return Default::default() };
+        slots.into_iter().filter(|&id| (id as usize) < u.fns.len()).map(|id| {
+            let named = u.hydrate.pool_bridge().is_none() || u.published_slot_key(id).is_some();
+            (id, (named && crate::jit::is_marked(u, id), u.pool_verdict(id).is_some_and(|v| v.rank == relax_pool_wire::TierRank::O3Full)))
+        }).collect()
+    }).unwrap_or_default()
+}
 pub use names::plain_name as asm_plain;
 pub mod natbin;
 pub mod patches;
@@ -198,11 +211,19 @@ pub fn start(app: &str) {
             return;
         }
     };
-    // (a `--silent` run's stderr is the program's: a test reading it sees only the program)
-    if crate::harness::live::enabled() || !TEST_RUN.load(Relaxed) && !crate::run::silent() {
+    // (a `--silent` run's stderr is the program's: a test reading it sees only the program; on a
+    // person's terminal the line shows only for a run launched to be driven, or --verbose, while a
+    // log always has it: devhub finds a window manager's client by it)
+    let told = remote_request() == makepad_remote::ask::Request::On || crate::run::VERBOSE.load(Relaxed) || !crate::tui::stderr_is_terminal();
+    if crate::harness::live::enabled() || told && !TEST_RUN.load(Relaxed) && !crate::run::silent() {
         eprintln!("{}", makepad_remote::startup_line(tool, pid, app, &sock));
         if let Some(run_pid) = run_pid {
             eprintln!("[{tool}-remote] run={run_pid} pid={pid}");
+        }
+    } else {
+        crate::tui::log_only(&makepad_remote::startup_line(tool, pid, app, &sock));
+        if let Some(run_pid) = run_pid {
+            crate::tui::log_only(&format!("[{tool}-remote] run={run_pid} pid={pid}"));
         }
     }
     events::start();
@@ -1466,26 +1487,38 @@ fn serve_first_services(endpoint: &makepad_remote::Endpoint) {
 
 // ------------------------------------------------------------------ program wait entries
 
+thread_local! {
+    /// The thread is between `relax_wait_enter` and the wait's end (`wait_left`).
+    static IN_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Relax std's sync/raw.rs and sys/posix.rs: a program thread blocks on a futex (kind: 1 mutex, 2
 /// condvar, 3 read lock, 4 write lock, 5 park, 6 once; holder: a mutex holder's tag) or joins a
 /// thread (kind 7; holder: its pthread handle).
-pub extern "C" fn relax_wait_enter(kind: u32, addr: usize, holder: usize) {
+///
+/// # Safety
+/// Until `relax_wait_leave` (or a `relax_wait_interrupted` that unwinds) the thread must not allocate
+/// or free in its program heap, nor leave it: `zone_alloc::domain::before_wait`'s contract.
+pub unsafe extern "C" fn relax_wait_enter(kind: u32, addr: usize, holder: usize) {
     // asleep a program thread keeps no CPU token: what it sleeps on (another job, a lock its holder
     // keeps while it waits for a build) may need one
     if !crate::owner::in_fork_child() {
         makepad_cpu_budget::lend();
     }
+    let _ = IN_WAIT.try_with(|w| w.set(true));
     if kind == 7 {
         // a join: the holder is the joined thread's pthread handle
         crate::waits::enter(crate::waits::Kind::Join, 0, holder as u64, "join");
         return;
     }
+    const LABELS: [&str; 9] = ["futex", "mutex", "condvar", "rwlock read", "rwlock write", "park", "once", "join", "sleep"];
+    crate::waits::enter(crate::waits::Kind::Futex, addr as u64, holder as u64, LABELS.get(kind as usize).copied().unwrap_or("futex"));
     // a wait is where a program thread may go quiet: its program heap's current chunks are
     // settled first (the blocks other threads freed into them, their free pages; a pass over
     // its classes, small next to the futex call)
-    crate::zone_alloc::domain::before_wait();
-    const LABELS: [&str; 9] = ["futex", "mutex", "condvar", "rwlock read", "rwlock write", "park", "once", "join", "sleep"];
-    crate::waits::enter(crate::waits::Kind::Futex, addr as u64, holder as u64, LABELS.get(kind as usize).copied().unwrap_or("futex"));
+    // SAFETY: last, so that nothing here allocates after it; from the return to `wait_left`, which
+    // ends it first, the caller keeps the contract (Relax std only makes the wait's system calls).
+    unsafe { crate::zone_alloc::domain::before_wait() };
 }
 
 pub extern "C" fn relax_wait_leave() {
@@ -1501,12 +1534,23 @@ pub extern "C" fn relax_wait_interrupted() {
     crate::jit::watchdog_at_wait(wait_left);
 }
 
+/// The thread's frames are cut away, by a contained fault, a watchdog's interrupt or the run's end:
+/// a wait they were in ends here, since its `relax_wait_leave` never runs. Before anything on the way
+/// out allocates or runs program code.
+pub(crate) fn wait_abandoned() {
+    if IN_WAIT.try_with(|w| w.get()).unwrap_or(false) {
+        wait_left();
+    }
+}
+
 /// A wait's end in the registry, the CPU budget and the program heap.
 fn wait_left() {
+    // (first: what follows may allocate)
+    crate::zone_alloc::domain::after_wait();
+    let _ = IN_WAIT.try_with(|w| w.set(false));
     if !crate::owner::in_fork_child() {
         makepad_cpu_budget::take_back();
     }
-    crate::zone_alloc::domain::after_wait();
     crate::waits::leave();
 }
 

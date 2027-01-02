@@ -20,8 +20,7 @@ impl Link for NoImports {
 
 fn block(f: &mut Func, insts: Vec<Inst>, term: Term) {
     let b = f.block() as usize;
-    f.blocks[b].pos.resize(insts.len(), 0);
-    f.blocks[b].insts = insts;
+    f.blocks.at_mut(b).set_insts(insts, 0);
     f.blocks[b].term = term;
 }
 
@@ -42,11 +41,11 @@ fn instance(f: &Func, memory64: bool) -> Instance {
 // The false edge jumps to a merge. The emitter branches on the inverse predicate.
 fn inverted_branch(mut f: Func, mut insts: Vec<Inst>, cond: VReg) -> Instance {
     let result = f.vreg(Cls::I);
-    f.rets = vec![Cls::I];
+    f.set_rets([Cls::I]);
     insts.insert(0, Inst::Iconst(result, 0));
     block(&mut f, insts, Term::Branch(cond, 1, 2));
     block(&mut f, vec![Inst::Iconst(result, 1)], Term::Jump(2));
-    block(&mut f, vec![], Term::Ret(vec![result]));
+    block(&mut f, vec![], Term::Ret1(result));
     instance(&f, false)
 }
 
@@ -56,7 +55,7 @@ fn inverted_integer_branches() {
         for op in [Cond::Eq, Cond::Ne, Cond::Lt, Cond::Le, Cond::Gt, Cond::Ge] {
             let mut f = Func::new("compare".into(), 0);
             let (arg, x, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-            f.params = vec![arg];
+            f.set_params([arg]);
             let mut i = inverted_branch(f, vec![
                 Inst::Conv(Conv::IntToInt(ty), x, arg),
                 Inst::ICmpI(op, ty.signed, c, x, 0),
@@ -82,15 +81,15 @@ fn zero_test_as_select_condition_and_as_integer() {
     let mut f = Func::new("zero_test".into(), 0);
     let (arg, x, zero) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let (eq, ne, selected) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![arg];
-    f.rets = vec![Cls::I; 2];
+    f.set_params([arg]);
+    f.set_rets([Cls::I; 2]);
     block(&mut f, vec![
         Inst::Conv(Conv::IntToInt(U32), x, arg),
         Inst::Iconst(zero, 0),
         Inst::ICmp(Cond::Ne, false, ne, x, zero),
         Inst::ICmp(Cond::Eq, false, eq, x, zero),
         Inst::Sel(selected, eq, zero, x),
-    ], Term::Ret(vec![ne, selected]));
+    ], Term::Ret2([ne, selected]));
     let mut i = instance(&f, false);
     for bits in [0u64, 7, 0x8000_0000, 1 << 32] {
         let x = bits as u32;
@@ -103,7 +102,7 @@ fn inverted_float_branch_includes_unordered_inputs() {
     for cls in [Cls::F32, Cls::F64] {
         let mut f = Func::new("less".into(), 0);
         let (a, b, c) = (f.vreg(cls), f.vreg(cls), f.vreg(Cls::I));
-        f.params = vec![a, b];
+        f.set_params([a, b]);
         let wide = cls == Cls::F64;
         let mut i = inverted_branch(f, vec![Inst::FCmp(Cond::Lt, wide, c, a, b)], c);
         let bits = |x: f64| if wide { x.to_bits() } else { (x as f32).to_bits() as u64 };
@@ -119,8 +118,8 @@ fn address_addition_wraps_before_memory_access() {
     for (ty, add, off) in [(U32, 32, 0), (I64, 32, 0), (I64, 0, 32)] {
         let mut f = Func::new("wrap".into(), 0);
         let (base, value, read) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![base, value];
-        f.rets = vec![Cls::I];
+        f.set_params([base, value]);
+        f.set_rets([Cls::I]);
         // Separate single-use additions so both are candidates for folding.
         let mut insts = Vec::new();
         for store in [true, false] {
@@ -131,7 +130,7 @@ fn address_addition_wraps_before_memory_access() {
             }
             insts.push(if store { Inst::Store(word, p, off, value) } else { Inst::Load(word, read, p, off) });
         }
-        block(&mut f, insts, Term::Ret(vec![read]));
+        block(&mut f, insts, Term::Ret1(read));
         for memory64 in [false, true] {
             let mut i = instance(&f, memory64);
             let base = if memory64 { u64::MAX - 15 } else { u32::MAX as u64 - 15 };
@@ -146,8 +145,8 @@ fn address_addition_wraps_before_memory_access() {
 fn mixed_locals_live_across_the_loop_and_leb_boundary() {
     let mut f = Func::new("checksum".into(), 0);
     let (seed, rounds, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![seed, rounds];
-    f.rets = vec![Cls::I];
+    f.set_params([seed, rounds]);
+    f.set_rets([Cls::I]);
     let mut init = vec![Inst::Iconst(sum, 0)];
     let mut body = Vec::new();
     for k in 0..140 {
@@ -162,7 +161,7 @@ fn mixed_locals_live_across_the_loop_and_leb_boundary() {
     block(&mut f, init, Term::Jump(1));
     block(&mut f, vec![], Term::Branch(rounds, 2, 3));
     block(&mut f, body, Term::Jump(1));
-    block(&mut f, vec![], Term::Ret(vec![sum]));
+    block(&mut f, vec![], Term::Ret1(sum));
     let mut i = instance(&f, false);
     let seed = 0x1234_5678_ffff_fff0u64;
     let mut expected = 0u64;
@@ -181,12 +180,13 @@ fn switch_bounds_match_the_extension_domain() {
     for (ty, min) in [(I32, -2i64), (U32, 0), (U32, u32::MAX as i64 - 4), (U32, -1), (U64, 0)] {
         let mut f = Func::new("switch".into(), 0);
         let (arg, x, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![arg];
-        f.rets = vec![Cls::I];
+        f.set_params([arg]);
+        f.set_rets([Cls::I]);
         let table = SwitchTable::new(min, vec![1, 2, 1, 3, 3], 3);
-        block(&mut f, vec![Inst::Conv(Conv::IntToInt(ty), x, arg)], Term::Switch(x, std::sync::Arc::new(table)));
+        let table = f.ops.new_switch(table);
+        block(&mut f, vec![Inst::Conv(Conv::IntToInt(ty), x, arg)], Term::Switch(x, table));
         for arm in 1..=3 {
-            block(&mut f, vec![Inst::Iconst(r, arm)], Term::Ret(vec![r]));
+            block(&mut f, vec![Inst::Iconst(r, arm)], Term::Ret1(r));
         }
         let compact = emit(&f, Options::default());
         let full = emit(&f, Options { compact_switch: false, ..Options::default() });
@@ -206,12 +206,12 @@ fn switch_bounds_match_the_extension_domain() {
 fn unused_arithmetic_keeps_its_trapping_inputs() {
     let mut f = Func::new("dead".into(), 0);
     let (ptr, loaded, quotient, dead) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ptr];
+    f.set_params([ptr]);
     block(&mut f, vec![
         Inst::Load(Mem::Int(4, false), loaded, ptr, 0),
         Inst::IBin(IOp::Div, U32, quotient, loaded, ptr),
         Inst::Mov(dead, quotient),
-    ], Term::Ret(vec![]));
+    ], Term::Ret0);
     let mut i = instance(&f, false);
     assert!(i.call_export("run", &[4]).unwrap().is_empty());
     assert!(i.call_export("run", &[0]).is_err());
@@ -245,8 +245,8 @@ fn sparse_data_preserves_alignment_and_overlay_order() {
 fn unresolved_table_slots_include_relocations_and_code() {
     let mut f = Func::new("address".into(), 0);
     let r = f.vreg(Cls::I);
-    f.rets = vec![Cls::I];
-    block(&mut f, vec![Inst::FnAddr(r, 2)], Term::Ret(vec![r]));
+    f.set_rets([Cls::I]);
+    block(&mut f, vec![Inst::FnAddr(r, 2)], Term::Ret1(r));
     let mut m = Module::new(Options::default());
     m.add_func(0, &f);
     assert_eq!(m.table_index(7), 1);
@@ -267,14 +267,15 @@ fn short_indices_prioritize_frequent_callees() {
     let mut funcs: Vec<_> = (0..160).map(|k| {
         let mut f = Func::new("constant".into(), 0);
         let x = f.vreg(Cls::I);
-        f.rets = vec![Cls::I];
-        block(&mut f, vec![Inst::Iconst(x, k)], Term::Ret(vec![x]));
+        f.set_rets([Cls::I]);
+        block(&mut f, vec![Inst::Iconst(x, k)], Term::Ret1(x));
         f
     }).collect();
     let mut caller = Func::new("caller".into(), 0);
     let r = caller.vreg(Cls::I);
-    caller.rets = vec![Cls::I];
-    block(&mut caller, vec![Inst::Call(Callee::Fn(127), vec![], vec![r]); 10], Term::Ret(vec![r]));
+    caller.set_rets([Cls::I]);
+    let call = caller.ops.call(Callee::Fn(127), [], [r]);
+    block(&mut caller, vec![call; 10], Term::Ret1(r));
     funcs.push(caller);
     let build = |hot_calls| {
         let mut m = Module::new(Options { hot_calls, ..Options::default() });
@@ -293,9 +294,9 @@ fn typed_reference_and_frame_offsets_fold() {
     let mut f = Func::new("offset".into(), 0);
     let (ptr, value, addr, frame, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let slot = f.slot(32, 8);
-    f.params = vec![ptr, value];
-    f.deref = vec![(ptr, 32)];
-    f.rets = vec![Cls::I];
+    f.set_params([ptr, value]);
+    f.set_deref(ptr, 32);
+    f.set_rets([Cls::I]);
     let word = Mem::Int(4, false);
     block(&mut f, vec![
         Inst::IBinI(IOp::Add, U32, addr, ptr, 8),
@@ -304,7 +305,7 @@ fn typed_reference_and_frame_offsets_fold() {
         Inst::SlotAddr(frame, slot),
         Inst::Store(word, frame, 8, r),
         Inst::Load(word, r, frame, 8),
-    ], Term::Ret(vec![r]));
+    ], Term::Ret1(r));
     let folded = emit(&f, Options::default());
     let explicit = emit(&f, Options { fold_offsets: false, ..Options::default() });
     assert!(folded.stats.code < explicit.stats.code);
@@ -319,11 +320,11 @@ fn typed_reference_and_frame_offsets_fold() {
 fn returning_arm_needs_no_else() {
     let mut f = Func::new("returns".into(), 0);
     let (cond, x, y) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![cond, x, y];
-    f.rets = vec![Cls::I];
+    f.set_params([cond, x, y]);
+    f.set_rets([Cls::I]);
     block(&mut f, vec![], Term::Branch(cond, 1, 2));
-    block(&mut f, vec![], Term::Ret(vec![x]));
-    block(&mut f, vec![], Term::Ret(vec![y]));
+    block(&mut f, vec![], Term::Ret1(x));
+    block(&mut f, vec![], Term::Ret1(y));
     let compact = emit(&f, Options::default());
     let normal = emit(&f, Options { compact_branches: false, ..Options::default() });
     assert!(compact.stats.code < normal.stats.code);
@@ -345,18 +346,19 @@ fn nested_frames_keep_the_callers_slot_and_restore_the_stack() {
         Inst::SlotAddr(p, slot),
         Inst::Iconst(x, 11),
         Inst::Store(word, p, 0, x),
-    ], Term::Ret(vec![]));
+    ], Term::Ret0);
     let mut f = Func::new("outer".into(), 0);
     let (p, x, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let slot = f.slot(8, 8);
-    f.params = vec![x];
-    f.rets = vec![Cls::I];
+    f.set_params([x]);
+    f.set_rets([Cls::I]);
+    let call = f.ops.call(Callee::Fn(1), [], []);
     block(&mut f, vec![
         Inst::SlotAddr(p, slot),
         Inst::Store(word, p, 0, x),
-        Inst::Call(Callee::Fn(1), vec![], vec![]),
+        call,
         Inst::Load(word, r, p, 0),
-    ], Term::Ret(vec![r]));
+    ], Term::Ret1(r));
     for memory64 in [false, true] {
         let build = |compact_frames| {
             let mut m = Module::new(Options { memory64, compact_frames, ..Options::default() });

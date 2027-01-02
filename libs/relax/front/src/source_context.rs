@@ -19,22 +19,28 @@ pub struct Context {
 }
 impl Context {
     pub fn new(_root: &str, sources: Arc<SourceRegistry>, session: &crate::Session) -> Arc<Self> {
-        Self::with_reads(sources, session, crate::vfs::ReadSnapshot::new(session.runtime.profile))
+        Self::with_reads(sources, session, crate::vfs::ReadSnapshot::new(session.runtime.profile), crate::macro_reg::world_builder())
     }
-    fn with_reads(sources: Arc<SourceRegistry>, session: &crate::Session, reads: Arc<crate::vfs::ReadSnapshot>) -> Arc<Self> {
+    fn with_reads(sources: Arc<SourceRegistry>, session: &crate::Session, reads: Arc<crate::vfs::ReadSnapshot>, world_builder: bool) -> Arc<Self> {
         Arc::new(Self { sources, reads, session: crate::Session { options: session.options.clone(), runtime: session.runtime.clone() },
             rust_outlines: Default::default(), outline_reuse: Default::default(),
-            demand_identity: OnceLock::new(), fingerprint: OnceLock::new(), world_builder: crate::macro_reg::world_builder() })
+            demand_identity: OnceLock::new(), fingerprint: OnceLock::new(), world_builder })
+    }
+    /// An outline-only plan reads the same sources but owns its selection and parse reuse.
+    pub(crate) fn for_outline(&self) -> Arc<Self> {
+        Self::with_reads(self.sources.clone(), &self.session, self.reads.clone(), self.world_builder)
     }
     /// Whether the macro world's builder made this context (a crate of the world it builds).
     pub(crate) fn world_builder(&self) -> bool { self.world_builder }
     pub fn for_units(crates: &[crate::crates::CrateUnit], sources: Arc<SourceRegistry>, session: &crate::Session) -> Vec<Arc<Self>> {
         let reads = crate::vfs::ReadSnapshot::new(session.runtime.profile);
-        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone())).collect()
+        let builder = crate::macro_reg::world_builder();
+        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone(), builder)).collect()
     }
     pub fn for_crates(crates: &[crate::preload::PreCrate], sources: Arc<SourceRegistry>, session: &crate::Session) -> Vec<Arc<Self>> {
         let reads = crate::vfs::ReadSnapshot::new(session.runtime.profile);
-        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone())).collect()
+        let builder = crate::macro_reg::world_builder();
+        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone(), builder)).collect()
     }
     pub fn bind_source_reads(&self) -> crate::vfs::ReadScope { self.reads.bind() }
     pub fn finish_load(&mut self) { self.fingerprint(); self.release_prescan(); }
@@ -93,10 +99,6 @@ impl Context {
     pub fn fingerprint(&self) -> u128 { *self.fingerprint.get_or_init(|| self.demand_identity.get().copied().unwrap_or(0)) }
     pub fn restore_fingerprint(&self, fingerprint: u128) { let _ = self.fingerprint.set(fingerprint); }
     pub fn set_demand_identity(&self, identity: u128) { let _ = self.demand_identity.set(identity); }
-    pub fn source_site(&self, path: &str, span: SourceSpan) -> (String, usize) {
-        let id = if span.file == 0 { self.sources.source_id(path) } else { span.file };
-        self.sources.get(id).map(|s| (s.path.clone(), s.line_col(span.lo).0)).unwrap_or_else(|_| (path.into(), 0))
-    }
     pub fn diagnostic(
         &self,
         path: &str,

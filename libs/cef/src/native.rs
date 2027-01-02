@@ -368,6 +368,7 @@ struct CefApi {
         output: *mut ffi::cef_string_t,
     ) -> c_int,
     cef_string_utf16_clear: unsafe extern "C" fn(str_: *mut ffi::cef_string_t),
+    cef_string_userfree_utf16_free: unsafe extern "C" fn(str_: ffi::cef_string_userfree_t),
     cef_string_list_size: unsafe extern "C" fn(list: ffi::cef_string_list_t) -> usize,
     cef_string_list_value: unsafe extern "C" fn(
         list: ffi::cef_string_list_t,
@@ -477,6 +478,8 @@ struct SharedBrowserState {
     /// `window.open` / target=_blank requests, cancelled as native popups and
     /// handed to the embedder to open as tabs.
     popup_requests: Mutex<Vec<String>>,
+    /// Addresses of the main frame that the guard refused.
+    refused_navigations: Mutex<Vec<String>>,
     /// The latest decoded favicon bitmap (BGRA, premultiplied).
     favicon: Mutex<Option<Frame>>,
     favicon_url: Mutex<String>,
@@ -627,6 +630,26 @@ struct ClientHandler {
     load_handler: *mut LoadHandler,
     life_span_handler: *mut LifeSpanHandler,
     audio_handler: *mut AudioHandler,
+    /// Null for a browser without a guard.
+    request_handler: *mut RequestHandler,
+}
+
+/// Asks the browser's guard about its documents, and hands out what asks it about every request.
+#[repr(C)]
+struct RequestHandler {
+    cef_request_handler: ffi::cef_request_handler_t,
+    ref_count: AtomicUsize,
+    resources: *mut ResourceRequestHandler,
+    guard: Arc<dyn crate::RequestGuard>,
+    state: Arc<SharedBrowserState>,
+}
+
+#[repr(C)]
+struct ResourceRequestHandler {
+    cef_resource_request_handler: ffi::cef_resource_request_handler_t,
+    ref_count: AtomicUsize,
+    guard: Arc<dyn crate::RequestGuard>,
+    state: Arc<SharedBrowserState>,
 }
 
 #[repr(C)]
@@ -759,6 +782,27 @@ impl_ref_counted!(
     download_image_release,
     download_image_has_one_ref,
     download_image_has_at_least_one_ref,
+    no_drop_hook
+);
+
+unsafe fn request_drop_hook(this: *mut RequestHandler) {
+    release_param((*this).resources);
+}
+
+impl_ref_counted!(
+    RequestHandler,
+    request_add_ref,
+    request_release,
+    request_has_one_ref,
+    request_has_at_least_one_ref,
+    request_drop_hook
+);
+impl_ref_counted!(
+    ResourceRequestHandler,
+    resource_request_add_ref,
+    resource_request_release,
+    resource_request_has_one_ref,
+    resource_request_has_at_least_one_ref,
     no_drop_hook
 );
 
@@ -1003,6 +1047,7 @@ fn runtime() -> Result<&'static Runtime> {
                 )?,
                 cef_string_utf8_to_utf16: load_symbol(&library, b"cef_string_utf8_to_utf16\0")?,
                 cef_string_utf16_clear: load_symbol(&library, b"cef_string_utf16_clear\0")?,
+                cef_string_userfree_utf16_free: load_symbol(&library, b"cef_string_userfree_utf16_free\0")?,
                 cef_string_list_size: load_symbol(&library, b"cef_string_list_size\0")?,
                 cef_string_list_value: load_symbol(&library, b"cef_string_list_value\0")?,
             }
@@ -2774,6 +2819,7 @@ unsafe extern "system" fn client_release(self_: *mut ffi::cef_base_ref_counted_t
         if !(*client).audio_handler.is_null() {
             release_ref_counted(&mut (*(*client).audio_handler).cef_audio_handler.base as *mut _);
         }
+        release_param((*client).request_handler);
         drop(Box::from_raw(client));
         1
     } else {
@@ -3032,6 +3078,205 @@ unsafe extern "system" fn client_get_render_handler(
         return &mut (*render).cef_render_handler;
     }
     ptr::null_mut()
+}
+
+unsafe extern "system" fn client_get_request_handler(self_: *mut ffi::cef_client_t) -> *mut c_void {
+    add_ref_and_return((*(self_ as *mut ClientHandler)).request_handler) as *mut c_void
+}
+
+/// A request's address, and what it is for.
+unsafe fn read_request(request: *mut ffi::cef_request_t) -> (String, crate::RequestKind) {
+    let kind = match (*request).get_resource_type.map(|get| get(request)) {
+        Some(ffi::RT_MAIN_FRAME) => crate::RequestKind::MainFrame,
+        Some(ffi::RT_SUB_FRAME) => crate::RequestKind::SubFrame,
+        _ => crate::RequestKind::Resource,
+    };
+    let text = (*request).get_url.map_or(ptr::null_mut(), |get| get(request));
+    let url = cef_string_to_string(text);
+    if let (false, Ok(runtime)) = (text.is_null(), runtime()) {
+        (runtime.api.cef_string_userfree_utf16_free)(text);
+    }
+    (url, kind)
+}
+
+impl SharedBrowserState {
+    /// The main frame stays where it is; its owner hears of it.
+    fn refuse(&self, url: String, kind: crate::RequestKind) {
+        if kind == crate::RequestKind::MainFrame {
+            self.refused_navigations.lock().unwrap().push(url);
+            self.nav_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// On the UI thread, before a document or what it is redirected to is loaded. What has to be asked
+/// for waits in `resource_request_on_before_resource_load`, which sees documents too.
+unsafe extern "system" fn request_on_before_browse(
+    self_: *mut ffi::cef_request_handler_t,
+    browser: *mut ffi::cef_browser_t,
+    frame: *mut ffi::cef_frame_t,
+    request: *mut ffi::cef_request_t,
+    _user_gesture: c_int,
+    _is_redirect: c_int,
+) -> c_int {
+    let is_main = !frame.is_null() && (*frame).is_main.is_some_and(|is_main| is_main(frame) != 0);
+    release_param(browser);
+    release_param(frame);
+    if request.is_null() {
+        return 1;
+    }
+    let (url, _) = read_request(request);
+    release_param(request);
+    let handler = &*(self_ as *mut RequestHandler);
+    let kind = if is_main { crate::RequestKind::MainFrame } else { crate::RequestKind::SubFrame };
+    let refused = matches!(handler.guard.admit(&url, kind), crate::Admission::Refuse);
+    if refused {
+        handler.state.refuse(url, kind);
+    }
+    refused as c_int
+}
+
+unsafe extern "system" fn request_get_resource_request_handler(
+    self_: *mut ffi::cef_request_handler_t,
+    browser: *mut ffi::cef_browser_t,
+    frame: *mut ffi::cef_frame_t,
+    request: *mut ffi::cef_request_t,
+    _is_navigation: c_int,
+    _is_download: c_int,
+    _request_initiator: *const ffi::cef_string_t,
+    _disable_default_handling: *mut c_int,
+) -> *mut ffi::cef_resource_request_handler_t {
+    release_param(browser);
+    release_param(frame);
+    release_param(request);
+    add_ref_and_return((*(self_ as *mut RequestHandler)).resources) as *mut ffi::cef_resource_request_handler_t
+}
+
+/// A request that waits for its guard's answer; one that is never given refuses it.
+struct Waiting(*mut ffi::cef_callback_t);
+
+// SAFETY: CEF's callbacks are reference counted atomically and may be answered on any thread.
+unsafe impl Send for Waiting {}
+
+impl Waiting {
+    fn answer(mut self, goes_on: bool) {
+        self.give(goes_on);
+    }
+
+    fn give(&mut self, goes_on: bool) {
+        let callback = std::mem::replace(&mut self.0, ptr::null_mut());
+        if callback.is_null() {
+            return;
+        }
+        // SAFETY: this held the reference that CEF handed over with the request, and gives it back.
+        unsafe {
+            if let Some(answer) = if goes_on { (*callback).cont } else { (*callback).cancel } {
+                answer(callback);
+            }
+            release_param(callback);
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.give(false);
+    }
+}
+
+/// On the IO thread, before each request and each address it is redirected to.
+unsafe extern "system" fn resource_request_on_before_resource_load(
+    self_: *mut ffi::cef_resource_request_handler_t,
+    browser: *mut ffi::cef_browser_t,
+    frame: *mut ffi::cef_frame_t,
+    request: *mut ffi::cef_request_t,
+    callback: *mut ffi::cef_callback_t,
+) -> ffi::cef_return_value_t {
+    release_param(browser);
+    release_param(frame);
+    if request.is_null() {
+        release_param(callback);
+        return ffi::RV_CANCEL;
+    }
+    let (url, kind) = read_request(request);
+    release_param(request);
+    let handler = &*(self_ as *mut ResourceRequestHandler);
+    match handler.guard.admit(&url, kind) {
+        crate::Admission::Allow => {
+            release_param(callback);
+            ffi::RV_CONTINUE
+        }
+        crate::Admission::Ask(ask) if !callback.is_null() => {
+            let waiting = Waiting(callback);
+            let state = handler.state.clone();
+            handler.guard.run(Box::new(move || {
+                let goes_on = ask();
+                if !goes_on {
+                    state.refuse(url, kind);
+                }
+                waiting.answer(goes_on);
+            }));
+            ffi::RV_CONTINUE_ASYNC
+        }
+        _ => {
+            release_param(callback);
+            handler.state.refuse(url, kind);
+            ffi::RV_CANCEL
+        }
+    }
+}
+
+impl RequestHandler {
+    fn allocate(guard: Arc<dyn crate::RequestGuard>, state: Arc<SharedBrowserState>) -> *mut RequestHandler {
+        let resources = Box::into_raw(Box::new(ResourceRequestHandler {
+            cef_resource_request_handler: ffi::cef_resource_request_handler_t {
+                base: ffi::cef_base_ref_counted_t {
+                    size: std::mem::size_of::<ffi::cef_resource_request_handler_t>(),
+                    add_ref: Some(resource_request_add_ref),
+                    release: Some(resource_request_release),
+                    has_one_ref: Some(resource_request_has_one_ref),
+                    has_at_least_one_ref: Some(resource_request_has_at_least_one_ref),
+                },
+                get_cookie_access_filter: None,
+                on_before_resource_load: Some(resource_request_on_before_resource_load),
+                get_resource_handler: None,
+                on_resource_redirect: None,
+                on_resource_response: None,
+                get_resource_response_filter: None,
+                on_resource_load_complete: None,
+                on_protocol_execution: None,
+            },
+            ref_count: AtomicUsize::new(1),
+            guard: guard.clone(),
+            state: state.clone(),
+        }));
+        Box::into_raw(Box::new(Self {
+            cef_request_handler: ffi::cef_request_handler_t {
+                base: ffi::cef_base_ref_counted_t {
+                    size: std::mem::size_of::<ffi::cef_request_handler_t>(),
+                    add_ref: Some(request_add_ref),
+                    release: Some(request_release),
+                    has_one_ref: Some(request_has_one_ref),
+                    has_at_least_one_ref: Some(request_has_at_least_one_ref),
+                },
+                on_before_browse: Some(request_on_before_browse),
+                on_open_urlfrom_tab: None,
+                get_resource_request_handler: Some(request_get_resource_request_handler),
+                get_auth_credentials: None,
+                on_certificate_error: None,
+                on_select_client_certificate: None,
+                on_render_view_ready: None,
+                on_render_process_unresponsive: None,
+                on_render_process_responsive: None,
+                on_render_process_terminated: None,
+                on_document_available_in_main_frame: None,
+            },
+            ref_count: AtomicUsize::new(1),
+            resources,
+            guard,
+            state,
+        }))
+    }
 }
 
 unsafe extern "system" fn client_get_display_handler(self_: *mut ffi::cef_client_t) -> *mut c_void {
@@ -4578,6 +4823,7 @@ impl ClientHandler {
         load_handler: *mut LoadHandler,
         life_span_handler: *mut LifeSpanHandler,
         audio_handler: *mut AudioHandler,
+        request_handler: *mut RequestHandler,
     ) -> *mut ClientHandler {
         Box::into_raw(Box::new(Self {
             cef_client: ffi::cef_client_t {
@@ -4605,7 +4851,7 @@ impl ClientHandler {
                 get_load_handler: Some(client_get_load_handler),
                 get_print_handler: Some(client_null_handler),
                 get_render_handler: Some(client_get_render_handler),
-                get_request_handler: Some(client_null_handler),
+                get_request_handler: Some(client_get_request_handler),
                 on_process_message_received: None,
             },
             ref_count: AtomicUsize::new(1),
@@ -4614,6 +4860,7 @@ impl ClientHandler {
             load_handler,
             life_span_handler,
             audio_handler,
+            request_handler,
         }))
     }
 }
@@ -4779,6 +5026,18 @@ impl Browser {
         scale_factor: f32,
         options: BrowserOptions,
     ) -> Result<Self> {
+        Self::new_guarded(url, width, height, scale_factor, options, None)
+    }
+
+    /// [`Self::new_with_options`] for a browser that loads only what `guard` admits.
+    pub fn new_guarded(
+        url: &str,
+        width: usize,
+        height: usize,
+        scale_factor: f32,
+        options: BrowserOptions,
+        guard: Option<Arc<dyn crate::RequestGuard>>,
+    ) -> Result<Self> {
         let state = Arc::new(SharedBrowserState::new(width, height, scale_factor));
         let browser = Arc::new(AtomicUsize::new(0));
         let error = Arc::new(Mutex::new(None));
@@ -4799,12 +5058,14 @@ impl Browser {
                 let load_handler = LoadHandler::allocate(state.clone());
                 let life_span_handler = LifeSpanHandler::allocate(state.clone());
                 let audio_handler = AudioHandler::allocate(state.clone());
+                let request_handler = guard.map_or(ptr::null_mut(), |guard| RequestHandler::allocate(guard, state.clone()));
                 let client = ClientHandler::allocate(
                     render_handler,
                     display_handler,
                     load_handler,
                     life_span_handler,
                     audio_handler,
+                    request_handler,
                 );
 
                 let url = CefString::new(
@@ -5151,6 +5412,11 @@ impl Browser {
     /// URLs the page asked to open in a new window (cancelled as popups).
     pub fn take_popup_requests(&mut self) -> Vec<String> {
         std::mem::take(&mut *self.state.popup_requests.lock().unwrap())
+    }
+
+    /// Addresses that the main frame was to go to and the guard refused.
+    pub fn take_refused_navigations(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.state.refused_navigations.lock().unwrap())
     }
 
     /// The latest favicon bitmap (BGRA8 premultiplied), once per change.

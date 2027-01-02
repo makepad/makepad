@@ -251,6 +251,17 @@
     "menu": "other"
   },
   {
+    "id": "maths",
+    "title": "Maths",
+    "package": "makepad-maths",
+    "binary": "makepad-maths",
+    "workspace": "makepad/apps/apps/maths",
+    "features": [
+      "ai"
+    ],
+    "menu": "other"
+  },
+  {
     "id": "mixer",
     "title": "Mixer",
     "package": "makepad-app-mixer",

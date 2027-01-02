@@ -18,6 +18,7 @@
 
 use crate::compositor::{CompositorFrame, CompositorScrollResult, CompositorState, FrameInstallAction, ScrollFallbackReason};
 use crate::image_store::WebResourceStore;
+use crate::draw_web_box::premultiplied;
 use crate::painter::{Affine, DisplayListPainter, PaintStats, PaintViewport};
 use crate::perf_stats::RenderProfileSnapshot;
 use crate::text_measurer::MakepadTextMeasurer;
@@ -124,24 +125,40 @@ impl BarGeom {
     }
 }
 
-/// The viewport's scroll offset in `list`: that of its outermost `PushScroll`.
+/// The viewport's scroll offset in `list`.
 pub fn scroll_offset_of(list: &wt::DisplayList) -> wt::Point {
-    let root = list.items.iter().find_map(|item| match item {
-        wt::DisplayItem::PushScroll { id: wt::ScrollId(0), offset } => Some(*offset),
-        _ => None,
-    });
-    root.unwrap_or(wt::Point::ZERO)
+    list.root_scroll()
 }
 
-/// The bars of a list scrolled to `scroll`: across, then down. Each stops short of the corner
-/// when the other one shows.
+/// The breadth of the bars' tracks: their gutter's, or that of the overlay bars.
+fn bar_breadth(list: &wt::DisplayList, view: wt::Size) -> f32 {
+    let thickness = list.scrollbars.thickness;
+    if thickness > 0.0 { thickness.min(view.width).min(view.height) } else { BAR_TRACK }
+}
+
+/// Where the tracks that show begin along the edges of `view`, and how long they are: across,
+/// then down. Each leaves the corner free when the other one shows.
+fn bar_tracks(list: &wt::DisplayList, view: wt::Size) -> [Option<(f32, f32)>; 2] {
+    let (style, port, content) = (&list.scrollbars, list.scrollbars.port(list.viewport), list.content_size);
+    let shows = |axis: usize, extent: f32| {
+        let extent = if extent > 0.5 { extent } else { 0.0 };
+        // An empty track shows only in a gutter: an overlay bar without a thumb is nothing.
+        (extent > 0.0 || style.thickness > 0.0) && style.shows(axis, extent)
+    };
+    let (x, y) = (shows(0, content.width - port.width), shows(1, content.height - port.height));
+    let breadth = bar_breadth(list, view);
+    let corner = |other: bool| if other { breadth } else { 0.0 };
+    [x.then(|| (corner(y && style.left), view.width - corner(y))), y.then(|| (0.0, view.height - corner(x)))]
+}
+
+/// The bars of a list scrolled to `scroll` on the edges of `track`: across, then down.
 fn bars_of(list: &wt::DisplayList, scroll: wt::Point, track: wt::Size) -> [Option<BarGeom>; 2] {
-    let (view, content) = (list.viewport, list.content_size);
-    let corner = |other_content: f32, other_view: f32| if other_content > other_view + 0.5 { BAR_TRACK } else { 0.0 };
-    [
-        compute_bar_geom(view.width, content.width, scroll.x, track.width - corner(content.height, view.height), BAR_MIN_THUMB),
-        compute_bar_geom(view.height, content.height, scroll.y, track.height - corner(content.width, view.width), BAR_MIN_THUMB),
-    ]
+    let (style, port, content) = (&list.scrollbars, list.scrollbars.port(list.viewport), list.content_size);
+    let [x, y] = bar_tracks(list, track);
+    let bar = |axis: usize, track: Option<(f32, f32)>, port: f32, content: f32, scroll: f32| {
+        compute_bar_geom(port, content, scroll - style.min_scroll(axis, content - port), track?.1, BAR_MIN_THUMB)
+    };
+    [bar(0, x, port.width, content.width, scroll.x), bar(1, y, port.height, content.height, scroll.y)]
 }
 
 /// What happened when the compositor was offered a picture.
@@ -939,23 +956,6 @@ impl WebSurface {
         wt::Size::new(w, h)
     }
 
-    fn paint_viewport(&self, list: &wt::DisplayList) -> PaintViewport {
-        let target = self.viewport(list);
-        let mut committed = list.viewport;
-        // A styled root scrollbar is ink in the old gutter. On growth
-        // the surface draws the live thumb at the new drawable edge.
-        if let Some(frame) = self.compositor.committed.as_ref().filter(|f| f.viewport == list.viewport) {
-            let clip = frame.clip_rect;
-            if target.width > committed.width && clip.width > 0. {
-                committed.width = committed.width.min(clip.right());
-            }
-            if target.height > committed.height && clip.height > 0. {
-                committed.height = committed.height.min(clip.bottom());
-            }
-        }
-        PaintViewport { target, committed }
-    }
-
     fn report_viewport(&mut self, cx: &mut Cx, size: (f32, f32, f32)) {
         if self.reported != Some(size) {
             self.reported = Some(size);
@@ -974,20 +974,28 @@ impl WebSurface {
         bars_of(list, self.scroll, self.viewport(list))
     }
 
-    /// The bar whose track holds the point `(x, y)` of the surface: 0 across, 1 down.
+    /// The bar whose track holds the point `(x, y)` of the surface: 0 across, 1 down. A thin
+    /// track is as easy to catch as any other.
     fn bar_at(&self, x: f32, y: f32) -> Option<usize> {
-        let view = self.viewport(self.display_list.as_ref()?);
-        let bars = self.bars();
-        let on = |axis: usize, along: f32, off: f32, extent: f32| {
-            bars[axis].is_some_and(|bar| off >= extent - BAR_TRACK && off <= extent && along >= 0.0 && along <= bar.track_len)
-        };
-        if on(1, y, x, view.width) {
+        let list = self.display_list.as_ref()?;
+        let view = self.viewport(list);
+        let reach = bar_breadth(list, view).max(BAR_TRACK);
+        let (bars, tracks) = (self.bars(), bar_tracks(list, view));
+        let on = |axis: usize, along: f32, off: f32| bars[axis].is_some() && (0.0..=reach).contains(&off)
+            && tracks[axis].is_some_and(|(start, len)| along >= start && along <= start + len);
+        if on(1, y, if list.scrollbars.left { x } else { view.width - x }) {
             Some(1)
-        } else if on(0, x, y, view.height) {
+        } else if on(0, x, view.height - y) {
             Some(0)
         } else {
             None
         }
+    }
+
+    /// `along` the surface as a length down the track of `axis`.
+    fn on_track(&self, axis: usize, along: f32) -> f32 {
+        let start = self.display_list.as_ref().and_then(|list| bar_tracks(list, self.viewport(list))[axis]).map_or(0.0, |(start, _)| start);
+        along - start
     }
 
     fn set_bar_hover(&mut self, cx: &mut Cx, bar: Option<usize>) {
@@ -997,13 +1005,14 @@ impl WebSurface {
         }
     }
 
-    /// A press on bar `axis`, `along` px down its track. On the thumb it takes the thumb where
+    /// A press on bar `axis`, `along` px down the surface. On the thumb it takes the thumb where
     /// it is; on the track it brings the middle of the thumb under the pointer. Either way the
     /// thumb then follows the pointer until the release.
     fn press_bar(&mut self, cx: &mut Cx, axis: usize, along: f32) {
         let Some(bar) = self.bars()[axis] else { return };
-        let on_thumb = along >= bar.thumb_pos && along <= bar.thumb_pos + bar.thumb_len;
-        self.bar_drag = Some((axis, if on_thumb { (along - bar.thumb_pos) / bar.thumb_len } else { 0.5 }));
+        let at = self.on_track(axis, along) - bar.thumb_pos;
+        let on_thumb = (0.0..=bar.thumb_len).contains(&at);
+        self.bar_drag = Some((axis, if on_thumb { at / bar.thumb_len } else { 0.5 }));
         if !on_thumb {
             self.drag_bar(cx, along);
         }
@@ -1011,51 +1020,65 @@ impl WebSurface {
     }
 
     /// Asks for the scroll offset that keeps the held thumb under the pointer, `along` px down
-    /// its track.
+    /// the surface.
     fn drag_bar(&mut self, cx: &mut Cx, along: f32) {
         let Some((axis, grab)) = self.bar_drag else { return };
         let Some(bar) = self.bars()[axis] else { return };
-        let to = bar.scroll_at(along - grab * bar.thumb_len);
+        let min = self.display_list.as_ref().map_or(0.0, |list| list.scrollbars.min_scroll(axis, bar.max_scroll));
+        let to = min + bar.scroll_at(self.on_track(axis, along) - grab * bar.thumb_len);
         let (x, y) = if axis == 0 { (to, self.scroll.y) } else { (self.scroll.x, to) };
         cx.widget_action(self.uid, WebSurfaceAction::ScrollTo { x, y });
     }
 
-    /// Draws the bars over the page whose top-left corner is at `origin`: a grey pill for each
-    /// thumb, with a hairline that is dark on a light page and light on a dark one, so it shows
-    /// on both. The bar under the pointer or in the hand is broader and stronger and shows its
-    /// track.
+    /// Draws the bars over the page whose top-left corner is at `origin`: a pill for each thumb,
+    /// broader under the pointer or in the hand. A page that sets `scrollbar-color` gets its two
+    /// colors and nothing else. Any other gets a grey thumb with a hairline that is dark on a
+    /// light page and light on a dark one, so it shows on both, and a track while it is lit.
     fn draw_bars(&mut self, cx: &mut Cx2d, origin: Vec2d, list: &wt::DisplayList) {
-        let bars = self.bars();
-        if bars == [None; 2] {
+        let (view, bg, style) = (self.viewport(list), list.background, &list.scrollbars);
+        let (bars, tracks) = (self.bars(), bar_tracks(list, view));
+        if tracks == [None; 2] {
             return;
         }
-        let (view, bg) = (self.viewport(list), list.background);
         let (left, top) = (origin.x as f32, origin.y as f32);
         let light_page = bg.a == 0 || 0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32 > 127.5;
         let rim = if light_page { vec4(0.0, 0.0, 0.0, 0.3) } else { vec4(0.4, 0.4, 0.4, 0.4) };
         let grey = |alpha: f32| vec4(0.5 * alpha, 0.5 * alpha, 0.5 * alpha, alpha);
+        let track_breadth = bar_breadth(list, view);
+        let narrow = (track_breadth * 0.5).max(4.0).min(track_breadth);
+        let wide = (track_breadth * 2.0 / 3.0).max(5.0).min(track_breadth);
         let draw = &mut self.painter.draw_box;
         // Over everything the page drew, whatever shader drew it last.
         draw.new_draw_call(cx);
         for axis in 0..2 {
-            let Some(bar) = bars[axis] else { continue };
+            let Some((start, track_len)) = tracks[axis] else { continue };
             let held = self.bar_drag.is_some_and(|(dragged, _)| dragged == axis);
             let lit = held || (self.bar_drag.is_none() && self.bar_hover == Some(axis));
-            let (breadth, alpha) = if held { (8.0, 0.92) } else if lit { (8.0, 0.78) } else { (6.0, 0.55) };
+            let (breadth, alpha) = if held { (wide, 0.92) } else if lit { (wide, 0.78) } else { (narrow, 0.55) };
             // A stretch of the bar, `breadth` px broad and centred in the track.
             let place = |pos: f32, len: f32, breadth: f32| {
-                let inset = (BAR_TRACK - breadth) * 0.5;
+                let inset = (track_breadth - breadth) * 0.5;
                 if axis == 0 {
-                    wt::Rect::new(left + pos, top + view.height - BAR_TRACK + inset, len, breadth)
+                    wt::Rect::new(left + start + pos, top + view.height - track_breadth + inset, len, breadth)
                 } else {
-                    wt::Rect::new(left + view.width - BAR_TRACK + inset, top + pos, breadth, len)
+                    let edge = if style.left { 0.0 } else { view.width - track_breadth };
+                    wt::Rect::new(left + edge + inset, top + start + pos, breadth, len)
                 }
             };
-            if lit {
-                draw.draw_fill(cx, Affine::IDENTITY, place(0.0, bar.track_len, BAR_TRACK), wt::BorderRadii::ZERO, grey(0.16), None);
+            let track = match style.colors {
+                Some([_, track]) => premultiplied(track, 1.0),
+                None => grey(if lit { 0.16 } else { 0.0 }),
+            };
+            if track.w > 0.0 {
+                draw.draw_fill(cx, Affine::IDENTITY, place(0.0, track_len, track_breadth), wt::BorderRadii::ZERO, track, None);
             }
+            let Some(bar) = bars[axis] else { continue };
             let thumb = place(bar.thumb_pos + 1.0, (bar.thumb_len - 2.0).max(0.0), breadth);
             let radii = wt::BorderRadii::all(breadth * 0.5);
+            if let Some([color, _]) = style.colors {
+                draw.draw_fill(cx, Affine::IDENTITY, thumb, radii, premultiplied(color, 1.0), None);
+                continue;
+            }
             draw.draw_fill(cx, Affine::IDENTITY, thumb, radii, grey(alpha), None);
             draw.draw_border(cx, Affine::IDENTITY, thumb, radii, wt::EdgeSizes::all(1.0), [rim; 4], [wt::BorderStyle::Solid; 4], None);
         }
@@ -1219,10 +1242,23 @@ impl Widget for WebSurface {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let ground = self.draw_bg.color;
-        if self.display_list.is_some() {
-            self.draw_bg.color = vec4(1.0, 1.0, 1.0, 1.0);
-        }
-        let rect = self.draw_bg.draw_walk(cx, walk);
+        let size = cx.peek_walk_turtle(walk).size;
+        let hidden = self.display_list.as_ref().is_some_and(|list| {
+            let page = self.viewport(list);
+            list.background.a == 255 && f64::from(page.width) >= size.x && f64::from(page.height) >= size.y
+        });
+        let rect = if hidden {
+            // The page paints over all of it. The area still takes the input.
+            let mut area = self.draw_bg.area();
+            let rect = cx.walk_turtle_with_area(&mut area, walk);
+            self.draw_bg.draw_vars.area = area;
+            rect
+        } else {
+            if self.display_list.is_some() {
+                self.draw_bg.color = vec4(1.0, 1.0, 1.0, 1.0);
+            }
+            self.draw_bg.draw_walk(cx, walk)
+        };
         self.draw_bg.color = ground;
         let size = (rect.size.x as f32, rect.size.y as f32, cx.current_dpi_factor() as f32);
         self.report_viewport(cx, size);
@@ -1234,7 +1270,7 @@ impl Widget for WebSurface {
             use crate::layers::SharedList;
             let mut viewport_layers = crate::compositor::CompositorLayers::default();
             viewport_layers.overrides.pinch = self.compositor.layers.overrides.pinch;
-            let viewport = self.paint_viewport(&list);
+            let viewport = PaintViewport { target: self.viewport(&list), committed: list.viewport };
             let surface = match (&self.compositor.committed, self.spatial_structure_gen) {
                 (Some(frame), Some((gen, zoom))) if frame.structure_gen == gen => {
                     let layers = &mut self.compositor.layers;

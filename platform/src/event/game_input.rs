@@ -38,6 +38,38 @@ pub struct JoystickState {
     pub buttons: u32,
 }
 
+/// What a large flight stick has beside its [`JoystickState`]: `Cx::joystick_extras`, by the same
+/// index as `game_input_states`. All zero for any other device.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JoystickExtras {
+    /// Buttons 33..=128: bit 0 of the first word is HID button usage 33.
+    pub more_buttons: [u32; 3],
+    /// The other axes, -1..1: Z, Rx, Ry, Slider, Dial.
+    pub aux: [f32; 5],
+    /// What the stick reports about its motors, in [`force_status`] bits.
+    pub force_status: u8,
+}
+
+/// The bits of [`JoystickExtras::force_status`].
+/// The same as the HAL's `media::game::force_status` (the wire between them).
+pub mod force_status {
+    pub const ACTUATORS_ENABLED: u8 = 1 << 0;
+    /// The safety switch lets the motors run.
+    pub const SAFETY_SWITCH: u8 = 1 << 1;
+    pub const ACTUATOR_POWER: u8 = 1 << 2;
+    pub const OVERRIDE_SWITCH: u8 = 1 << 3;
+    pub const PAUSED: u8 = 1 << 4;
+    pub const EFFECT_PLAYING: u8 = 1 << 5;
+}
+
+// Studio's wire does not carry the extras, and the other platforms get their sticks from it.
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
+impl crate::cx::Cx {
+    pub fn joystick_extras(&self, _index: usize) -> JoystickExtras {
+        JoystickExtras::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GamepadState {
     pub a: f32,
@@ -254,9 +286,13 @@ impl std::fmt::Debug for GameInputOutput {
 /// What an app asks of a platform-driven force-feedback device: a constant
 /// force −1..1 of the device maximum (+ pushes the rim right, subject to the
 /// device's own convention), and a centring spring and a damper 0..1.
+///
+/// On a flight stick `constant` pushes right and `constant_y` toward the user. A wheel has no y
+/// axis: leave it 0 there, or the HAL refuses the target.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ForceTarget {
     pub constant: f32,
+    pub constant_y: f32,
     pub spring: f32,
     pub damper: f32,
 }
@@ -280,6 +316,7 @@ pub struct GameInputForce {
 struct ForceShared {
     epoch: Instant,
     constant: AtomicU32,
+    constant_y: AtomicU32,
     spring: AtomicU32,
     damper: AtomicU32,
     /// Milliseconds since `epoch` of the last write, plus one (0 = never).
@@ -307,6 +344,7 @@ impl GameInputForce {
             shared: Arc::new(ForceShared {
                 epoch: Instant::now(),
                 constant: AtomicU32::new(0),
+                constant_y: AtomicU32::new(0),
                 spring: AtomicU32::new(0),
                 damper: AtomicU32::new(0),
                 stamp_ms: AtomicU64::new(0),
@@ -326,12 +364,19 @@ impl GameInputForce {
     pub fn set(&self, target: ForceTarget) {
         let s = &self.shared;
         let unit = |v: f32, lo: f32| if v.is_finite() { v.clamp(lo, 1.0) } else { 0.0 };
-        s.constant.store(unit(target.constant, -1.0).to_bits(), Ordering::Relaxed);
-        s.spring.store(unit(target.spring, 0.0).to_bits(), Ordering::Relaxed);
-        s.damper.store(unit(target.damper, 0.0).to_bits(), Ordering::Relaxed);
+        let target = ForceTarget {
+            constant: unit(target.constant, -1.0),
+            constant_y: unit(target.constant_y, -1.0),
+            spring: unit(target.spring, 0.0),
+            damper: unit(target.damper, 0.0),
+        };
+        s.constant.store(target.constant.to_bits(), Ordering::Relaxed);
+        s.constant_y.store(target.constant_y.to_bits(), Ordering::Relaxed);
+        s.spring.store(target.spring.to_bits(), Ordering::Relaxed);
+        s.damper.store(target.damper.to_bits(), Ordering::Relaxed);
         s.stamp_ms.store(s.epoch.elapsed().as_millis() as u64 + 1, Ordering::Release);
         if let Some(sink) = &self.sink {
-            sink(ForceTarget { constant: unit(target.constant, -1.0), spring: unit(target.spring, 0.0), damper: unit(target.damper, 0.0) });
+            sink(target);
         }
     }
 
@@ -341,7 +386,7 @@ impl GameInputForce {
         let s = &self.shared;
         let stamp = s.stamp_ms.load(Ordering::Acquire);
         let f = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
-        let target = ForceTarget { constant: f(&s.constant), spring: f(&s.spring), damper: f(&s.damper) };
+        let target = ForceTarget { constant: f(&s.constant), constant_y: f(&s.constant_y), spring: f(&s.spring), damper: f(&s.damper) };
         let age = (stamp != 0).then(|| {
             Duration::from_millis((s.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(stamp))
         });
@@ -362,7 +407,7 @@ pub struct ForceCommands {
 
 /// The platform-free half of a backend's force driving: from the app's
 /// target and its age to the effect updates, sending only changes, never
-/// restarting on a stale target. A backend keeps one per device and applies
+/// restarting on a stale target. For devices with one force axis: `constant_y` is not theirs. A backend keeps one per device and applies
 /// what [`ForceApplier::step`] returns.
 #[derive(Clone, Debug, Default)]
 pub struct ForceApplier {
@@ -599,7 +644,7 @@ mod tests {
         let c = applier.step(target, age, t0);
         assert_eq!(c, ForceCommands { constant: Some(0), spring: Some(0), damper: Some(0), restart: false });
         // A write: the changed parameters and a start.
-        force.set(ForceTarget { constant: 0.5, spring: 0.3, damper: 0.0 });
+        force.set(ForceTarget { constant: 0.5, spring: 0.3, ..Default::default() });
         let (target, age) = force.latest();
         assert!(age.unwrap() < FORCE_STALE_AFTER);
         let c = applier.step(target, age, t0);
@@ -611,9 +656,9 @@ mod tests {
         assert_eq!(c, ForceCommands { restart: true, ..Default::default() }, "a held force is restarted inside its duration");
         assert!(FORCE_REFRESH_EVERY < FORCE_EFFECT_DURATION);
         // Out-of-range and non-finite writes are clamped / zeroed.
-        force.set(ForceTarget { constant: -7.0, spring: f32::NAN, damper: 2.0 });
+        force.set(ForceTarget { constant: -7.0, constant_y: 7.0, spring: f32::NAN, damper: 2.0 });
         let (target, _) = force.latest();
-        assert_eq!(target, ForceTarget { constant: -1.0, spring: 0.0, damper: 1.0 });
+        assert_eq!(target, ForceTarget { constant: -1.0, constant_y: 1.0, spring: 0.0, damper: 1.0 });
         // The app stops writing: zeros, and never a restart.
         let stale = Some(FORCE_STALE_AFTER + Duration::from_millis(1));
         let c = applier.step(target, stale, t0 + Duration::from_secs(1));

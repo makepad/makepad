@@ -556,6 +556,28 @@ fn video_texture_samples_level_zero_all_three_arches() {
 }
 
 #[test]
+fn a_reused_uniform_bank_is_packed_like_a_new_one() {
+    let (bin, _) = compile_splash_draw(AmdArch::Gfx11Rdna3, "DrawText.splash", SHADER_DRAW_TEXT);
+    let copies = bin.bank_copies();
+    let data: Vec<u8> = (1..=255).cycle().take(4096).collect();
+    let blocks = [&data[..]; makepad_os_amd_isa::binary::block::COUNT];
+    let sizes = vec![[7.0, 3.0]; bin.textures.len()];
+    let mut fresh = Vec::new();
+    bin.pack_bank_into(&copies, &blocks, &sizes, &mut fresh).unwrap();
+    assert_eq!(fresh.len(), bin.cbuf0_bytes as usize);
+    let at = bin.textures[0].size_offset.unwrap() as usize;
+    assert_eq!(fresh[at..at + 8], [7f32.to_le_bytes(), 3f32.to_le_bytes()].concat());
+    // What an earlier, longer bank left behind neither shows nor costs a new allocation.
+    let mut kept = vec![0xee; fresh.len() + 64];
+    let storage = kept.as_ptr();
+    bin.pack_bank_into(&copies, &blocks, &sizes, &mut kept).unwrap();
+    assert_eq!((kept.as_ptr(), &kept), (storage, &fresh));
+    let empty = [&[][..]; makepad_os_amd_isa::binary::block::COUNT];
+    bin.pack_bank_into(&[], &empty, &[[0.0; 2]], &mut kept).unwrap();
+    assert!(kept.iter().all(|&b| b == 0));
+}
+
+#[test]
 fn legacy_draw_binaries_must_fit_the_first_descriptor_group() {
     let (mut text, _) = compile_splash_draw(AmdArch::Gfx11Rdna3, "DrawText.splash", SHADER_DRAW_TEXT);
     for count in [8, 9] {

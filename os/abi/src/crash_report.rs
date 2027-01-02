@@ -3,7 +3,7 @@
 //! bounded (`<= 200` byte) QR payload formatter.
 //!
 //! Strictly `#![no_std]` and allocation-free so the UEFI loader, kernel,
-//! `jit_host`, `makepad-os-wm`, and `apps/wm` share the exact same schema.
+//! `relax_host`, `makepad-os-wm`, and `apps/wm` share the exact same schema.
 
 use core::fmt::{self, Write};
 

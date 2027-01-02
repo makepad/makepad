@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(2);
 
-type Fields = Vec<(String, String)>;
+type Fields = makepad_web_net::Headers;
 
 struct Origin {
     html: mpsc::Sender<(BodyWriter, CancelToken)>,
@@ -224,6 +224,21 @@ fn styled_content_reaches_the_display_list_while_the_html_peer_is_still_open() {
     assert_eq!(tab.eval("document.querySelectorAll('p').length"), "2");
     let doc = &tab.page.devtools_network_entries()[0];
     assert_eq!((doc.id, doc.state, doc.start_offset_ms), (id, makepad_web_runtime::DevToolsNetState::Finished, 0.));
+}
+
+/// Hints for later pages never hold the load, and what a page asks for after it is its own work.
+#[test]
+fn a_page_has_loaded_whatever_it_prefetches_or_asks_for_later() {
+    let (mut tab, mut html, _) = Tab::open();
+    html.write(b"<p>text</p><script nonce=test>
+        var loads = 0;
+        for (const href of ['/lib/retry.txt', '/lib/hang.js']) document.head.append(Object.assign(document.createElement('link'), { rel: 'prefetch', href }));
+        onload = () => { loads++; document.body.append(Object.assign(new Image, { src: '/lib/hang.svg' })); };
+        </script>").unwrap();
+    html.finish(vec![]).unwrap();
+    tab.until(|t| !t.page.is_loading() && t.paths().len() == 3);
+    assert_eq!(tab.eval("[loads, document.readyState].join()"), "1,complete");
+    assert_eq!(tab.paths(), ["/lib/hang.js", "/lib/hang.svg", "/lib/retry.txt"]);
 }
 
 #[test]
@@ -975,7 +990,7 @@ fn streamed_document_cache_requires_valid_eof_and_revalidates_on_reload() {
                 let bytes = makepad_fast_inflate::gzip_compress(format!("<title>{title}</title>").as_bytes(), 1);
                 headers.push(("Content-Type".into(), "text/html;charset=utf-8".into()));
                 headers.push(("Content-Encoding".into(), "gzip".into()));
-                headers.push(("Content-Length".into(), (bytes.len() + usize::from(broken)).to_string()));
+                headers.push(("Content-Length".into(), (bytes.len() + usize::from(broken)).to_string().into()));
                 writer.write(&bytes)?;
                 200
             };

@@ -380,10 +380,16 @@ fn devhub_requires_seed_private_disk_read_only_source_then_writable_lease() {
             6 => Ok(()),
             n => panic!("unexpected overlay mount at step {n}"),
         },
+        release_target: || match STEP_INDEX.fetch_add(1, Ordering::SeqCst) {
+            8 => Err(std::io::Error::other("target busy")),
+            9 => Ok(()),
+            n => panic!("unexpected release at step {n}"),
+        },
         ..GuestSystem::host()
     };
     let mut host = ScriptedHost::start(config);
     let source = Message::MountWorkspace { tag: "workspace".into(), target: "/run/devhub/base".into(), read_only: true };
+    let release = Message::MountWorkspace { tag: "target".into(), target: "/target".into(), read_only: true };
     let lease = Message::MountWorkspace { tag: "lease".into(), target: "/lease".into(), read_only: false };
     assert_eq!(host.next().message, Message::TemplateReady);
     host.send(STREAM_CONTROL, source.clone());
@@ -426,6 +432,8 @@ fn devhub_requires_seed_private_disk_read_only_source_then_writable_lease() {
     assert_eq!(host.next().message, Message::ExecAck { ok: false, reason: crate::NOT_MOUNTED.into() });
     host.send(STREAM_CONTROL, source);
     assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    host.send(STREAM_CONTROL, release.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }), "a mount is still missing");
     host.send(STREAM_EXEC_BASE, exec_open("true", false));
     assert_eq!(host.next().message, Message::ExecAck { ok: false, reason: crate::NOT_MOUNTED.into() });
     host.send(STREAM_CONTROL, lease.clone());
@@ -434,9 +442,101 @@ fn devhub_requires_seed_private_disk_read_only_source_then_writable_lease() {
     assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
     host.send(STREAM_PTY, sh("printf '%s' \"$HOME,$CARGO_HOME,$CARGO_TARGET_DIR,$TMPDIR,$HTTP_PROXY\""));
     let (out, code, _) = host.run_to_exit(STREAM_PTY);
-    assert_eq!((code, out.as_str()), (0, "/tmp,/target/cargo-home,/target/build,/lease/tmp,"));
+    assert_eq!((code, out.as_str()), (0, "/tmp,/target/cargo-home,/target/build,/target/tmp,"));
     assert_eq!(STEP_INDEX.load(Ordering::SeqCst), 8);
+    host.send(STREAM_PTY, release.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }), "only on the control stream");
+    // Given back once, even in vain, the disk serves no further command.
+    for ok in [false, true] {
+        host.send(STREAM_CONTROL, release.clone());
+        assert!(matches!(host.next().message, Message::MountAck { ok: done, .. } if done == ok));
+        host.send(STREAM_PTY, sh("printf late"));
+        let (out, code, _) = host.run_to_exit(STREAM_PTY);
+        assert!(code == 126 && out.contains(crate::RELEASED));
+    }
     host.finish();
+}
+
+/// The host's request, a worker that serves it, the socket to PID 1 and PID 1's own steps. Only the
+/// mount and the process table are stand-ins: no test may end processes it did not start.
+#[test]
+fn pid_1_ends_the_guests_processes_and_answers_the_worker_that_asked() {
+    use crate::release;
+    use std::os::unix::net::UnixStream;
+    let proc = std::env::temp_dir().join(format!("agent-vm-release-{}", std::process::id()));
+    let table = |pid: i32| {
+        std::fs::create_dir_all(proc.join(pid.to_string())).unwrap();
+        std::fs::write(proc.join(pid.to_string()).join("stat"), format!("{pid} (x) S 1 1 1 0 -1 4194304 0")).unwrap();
+    };
+    let worker = std::process::id() as i32;
+    for pid in [1, worker] { table(pid); }
+    let mut config = GuestConfig::devhub();
+    config.default_cwd = std::env::current_dir().unwrap();
+    config.system = GuestSystem {
+        apply_resume_seed: |_, _| (true, true),
+        mount_target: || Ok(()),
+        mount_build_root: || Ok(()),
+        mount_workspace: |_, _, _| Ok(()),
+        release_target: release::request,
+        ..GuestSystem::host()
+    };
+    let mut host = ScriptedHost::start(config);
+    assert_eq!(host.next().message, Message::TemplateReady);
+    host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [1; 64], epoch_ns: 1, generation: 1 });
+    assert!(matches!(host.next().message, Message::ResumeAck { rng_ok: true, .. }));
+    for &(tag, target, read_only) in makepad_agent_vm_proto::BUILD_MOUNTS {
+        host.send(STREAM_CONTROL, Message::MountWorkspace { tag: tag.into(), target: target.into(), read_only });
+        assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    }
+    host.send(STREAM_PTY, sh("echo pid=$$.; exec sleep 60"));
+    let out = host.output_until(STREAM_PTY, ".");
+    let stray: i32 = out.split_once("pid=").unwrap().1.split_once('.').unwrap().0.parse().unwrap();
+    table(stray);
+
+    let release = Message::MountWorkspace { tag: "target".into(), target: "/target".into(), read_only: true };
+    host.send(STREAM_CONTROL, release.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, reason } if reason.contains("no PID 1")));
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let worker_end = theirs.try_clone().unwrap();
+    release::connect(theirs).unwrap();
+    assert!(release::connect(UnixStream::pair().unwrap().0).is_err());
+    let init = {
+        let proc = proc.clone();
+        std::thread::spawn(move || {
+            let (mut killed, mut mounts) = (Vec::new(), 0);
+            release::serve(ours, || release::release(|| release::strays(&proc, worker), |pid| {
+                killed.push(pid);
+                crate::sys::signal_group(pid, makepad_agent_vm_proto::SIGKILL)?;
+                std::fs::remove_dir_all(proc.join(pid.to_string()))
+            }, || {
+                mounts += 1;
+                match mounts {
+                    1 => Err(std::io::Error::from_raw_os_error(16)),
+                    2 => Err(std::io::Error::other("a write was lost")),
+                    _ => Ok(()),
+                }
+            }));
+            (killed, mounts)
+        })
+    };
+    // The guest's program ends, and the worker is still there to say so.
+    let (mut exit, mut answer) = (None, None);
+    host.send(STREAM_CONTROL, release.clone());
+    while exit.is_none() || answer.is_none() {
+        match host.next().message {
+            Message::ExitStatus { signal, .. } => exit = Some(signal),
+            Message::MountAck { ok, reason } => answer = Some((ok, reason)),
+            Message::PtyOut { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!((exit, answer), (Some(makepad_agent_vm_proto::SIGKILL), Some((false, "PID 1: a write was lost".into()))));
+    host.send(STREAM_CONTROL, release);
+    assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    host.finish();
+    worker_end.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(init.join().unwrap(), (vec![stray], 3));
+    std::fs::remove_dir_all(proc).unwrap();
 }
 
 #[test]

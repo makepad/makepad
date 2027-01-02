@@ -37,7 +37,7 @@ use makepad_os_core::hal::HalError;
 use makepad_os_core::lockdep::rank;
 use makepad_os_core::usb::MAX_REPORT_EVENTS;
 use makepad_os_core::virtio::EV_SYN;
-use makepad_os_core::xhci::{halt_controller, Controller, Note};
+use makepad_os_core::xhci::{halt_controller, note_log::NoteLog, Controller};
 use makepad_os_usb_class::{ControllerCaps, KernelUsbHost, Platform, POLL_NS};
 
 const MAX_CONTROLLERS: usize = 8;
@@ -187,6 +187,9 @@ struct Unit {
     /// What hangs on the controller: devices, keyboards, mice, devices behind hubs (a byte each).
     #[cfg(feature = "selftest")]
     shape: AtomicU32,
+    /// Host system errors or controller halts reported by the driver.
+    #[cfg(feature = "selftest")]
+    stops: AtomicU32,
 }
 
 impl Unit {
@@ -207,6 +210,8 @@ impl Unit {
             dma_idle: AtomicU32::new(0),
             #[cfg(feature = "selftest")]
             shape: AtomicU32::new(0),
+            #[cfg(feature = "selftest")]
+            stops: AtomicU32::new(0),
         }
     }
 
@@ -249,44 +254,10 @@ fn started() -> &'static [Unit] {
 }
 
 /// Says on the console what the driver noted: the lines a person (and the QEMU gate) reads.
-fn report(index: usize, ctl: &mut Ctl, reconnect: &mut Option<(Note, u64)>) {
-    let mut next = ctl.take_note();
-    while let Some(note) = next {
-        next = ctl.take_note();
-        // A reset can remove and re-address the same route in one pump.
-        // Keep the first pair, every standalone removal and every error.
-        if let Note::Gone { slot } = note {
-            let pair = next.filter(|n| matches!(*n, Note::Addressed { slot: other, .. } if other == slot));
-            if let Some((last, repeats)) = reconnect.as_mut() {
-                if pair == Some(*last) {
-                    *repeats = repeats.saturating_add(1);
-                    if repeats.is_power_of_two() {
-                        kprintln!("[xhci] {}: slot {} disconnect and re-address repeated {} times", index, slot, repeats);
-                    }
-                    next = ctl.take_note();
-                    continue;
-                }
-            }
-            *reconnect = pair.map(|address| (address, 0));
-        }
-        match note {
-            Note::Addressed { slot, route, speed, vendor, product } => {
-                kprintln!("[xhci] {}: slot {} on root port {} route {:#x}: {:?} speed, id {:04x}:{:04x}", index, slot, route.root_port, route.string, speed, vendor, product)
-            }
-            Note::Hub { slot, ports, usb3 } => kprintln!("[xhci] hub ready: slot {}, {} ports, USB {}", slot, ports, if usb3 { 3 } else { 2 }),
-            Note::Keyboard { slot, interface } => kprintln!("[xhci] hid keyboard ready: slot {} interface {}", slot, interface),
-            Note::Mouse { slot, interface } => kprintln!("[xhci] hid mouse ready: slot {} interface {}", slot, interface),
-            Note::Gone { slot } => kprintln!("[xhci] {}: slot {} gone", index, slot),
-            Note::HubPortError { slot, port, fault } => kprintln!("[xhci] {}: hub slot {} port {} status or clear failed: {:?}", index, slot, port, fault),
-            Note::Failed { route, step, fault } => kprintln!("[xhci] {}: root port {} route {:#x}: no device brought up, {:?} failed: {:?}", index, route.root_port, route.string, step, fault),
-            Note::EndpointReset { slot, dci, code } => kprintln!("[xhci] {}: slot {} endpoint {} reset after completion code {}", index, slot, dci, code),
-            Note::Stopped { status } => kprintln!("[xhci] controller {} stopped, status {:#x}", index, status),
-        }
-    }
-    let lost = ctl.take_notes_lost();
-    if lost != 0 {
-        kprintln!("[xhci] {}: {} more notes than the driver keeps", index, lost);
-    }
+fn report(index: usize, ctl: &mut Ctl, log: &mut NoteLog) {
+    let _stopped = log.write(index, ctl, &mut |line| kprintln!("{}", line));
+    #[cfg(feature = "selftest")]
+    if _stopped { UNITS[index].stops.fetch_add(1, Ordering::AcqRel); }
     let overrun = UNITS[index].overrun.swap(0, Ordering::Relaxed);
     if overrun != 0 {
         kprintln!("[xhci] {}: {} events found the ring full", index, overrun);
@@ -306,7 +277,7 @@ fn controller_thread(index: usize) {
     // The class devices (audio, MIDI, video, storage, serial, Ethernet, full HID) on this
     // controller; boot keyboards and mice stay the driver's own.
     let mut host = KernelUsbHost::<UsbPlatform>::new(index as u8, word);
-    let mut reconnect = None;
+    let mut notes = NoteLog::default();
     while ctl.is_running() {
         // Read before the pump: an interrupt during it ends the sleep below at once.
         let seq = word.load(Ordering::Acquire);
@@ -317,7 +288,7 @@ fn controller_thread(index: usize) {
         // change must not prevent class I/O, stop or unplug from running.
         ctl.set_input_room(unit.room());
         let more = ctl.pump_with(&mut dma, &clock, &mut |event| unit.push(event), &mut host);
-        report(index, &mut ctl, &mut reconnect);
+        report(index, &mut ctl, &mut notes);
         if !ctl.is_running() {
             break;
         }
@@ -380,7 +351,7 @@ fn controller_thread(index: usize) {
         }
     }
     unit.starved.store(false, Ordering::Release);
-    report(index, &mut ctl, &mut reconnect);
+    report(index, &mut ctl, &mut notes);
     #[cfg(feature = "selftest")]
     unit.shape.store(0, Ordering::Release);
     (*ctl).free(&mut dma, quiet);
@@ -710,7 +681,8 @@ impl Seen {
 /// 2. the hub plugged in again: the same devices, key H, and exactly the buffers of before;
 /// 3. in a kernel a kexec started (so the first kernel's controller is still running when it
 ///    is handed on): Ctrl+C held while the controller reports a host system error. Both come
-///    up, the controller's thread ends, and every DMA buffer went back.
+///    up, the controller resets and restarts itself, all devices come back, and no DMA buffer
+///    is leaked.
 #[cfg(feature = "selftest")]
 fn mock_selftest(bi: &BootInfo, unit: &'static Unit) -> bool {
     use makepad_os_core::xhci::mock_gate::{MAGIC, PHASE_HOST_ERROR, PHASE_INPUT_THEN_UNPLUG, PHASE_REPLUG, REG_SCRIPT, REG_SCRIPT_LEFT, REG_SLOTS_IN_USE, SHAPE};
@@ -790,14 +762,22 @@ fn mock_selftest(bi: &BootInfo, unit: &'static Unit) -> bool {
     // hands a running controller on, which is the path a kexec must get right.
     let stop_tested = bi.boot_epoch >= 1;
     if stop_tested {
+        let stops_before = unit.stops.load(Ordering::Acquire);
         bar.w32(REG_SCRIPT, PHASE_HOST_ERROR);
         let after_stop: [u8; 11] = [2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1];
         if !wait(&mut seen, "phase 3 (a host system error with Ctrl+C held)", &|seen| {
-            seen.presses == after_stop && seen.down == 0 && seen.stray == 0 && UP.load(Ordering::Acquire) == 0 && dma() == 0
+            unit.stops.load(Ordering::Acquire) > stops_before
+                && seen.presses == after_stop
+                && seen.down == 0
+                && seen.stray == 0
+                && UP.load(Ordering::Acquire) == 1
+                && shape() == SHAPE
+                && dma() == full
+                && bar.r32(REG_SLOTS_IN_USE) == u32::from(SHAPE[0])
         }) {
             return false;
         }
-        kprintln!("[xhci] mock selftest: controller stopped with keys held: released, 0 DMA buffers kept");
+        kprintln!("[xhci] mock selftest: host error recovered with keys released, {} slots and {} DMA buffers restored", SHAPE[0], dma());
     }
     kprintln!(
         "MAKEPADOS_XHCI_MOCK_GATE_PASS: epoch={} hub_children={} kbd=ok rollover=ok mouse=ok unplug_releases=ok replug=ok dma_leak=0 stop_releases={}",

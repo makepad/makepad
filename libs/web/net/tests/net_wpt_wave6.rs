@@ -51,9 +51,9 @@ fn w6_wpt_content_length_parsing_vectors() {
         (&[""], Some(None)),
     ];
     for &(vals, expected) in cases {
-        let headers: Vec<(String, String)> = vals
+        let headers: makepad_web_net::Headers = vals
             .iter()
-            .map(|&v| ("Content-Length".to_string(), v.to_string()))
+            .map(|&v| ("Content-Length".into(), v.into()))
             .collect();
         let got = parse_content_length(&headers).ok();
         assert_eq!(got, expected, "Content-Length mismatch for {vals:?}");

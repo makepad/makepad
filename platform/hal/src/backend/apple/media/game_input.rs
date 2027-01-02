@@ -60,8 +60,7 @@ impl GameInput {
             let (list, ring) = (connections.clone(), signal.clone());
             let block = objc_block!(move |note: ObjcId| {
                 let controller: ObjcId = msg_send![note, object];
-                let vendor_name: ObjcId = msg_send![controller, vendorName];
-                let name = nsstring_to_string(vendor_name);
+                let name = Self::controller_name(controller);
                 list.lock().unwrap_or_else(|e| e.into_inner()).connected.push((controller as u64, name));
                 ring.set();
             });

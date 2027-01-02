@@ -2823,8 +2823,7 @@ fn audio_port_kinds_follow_writes_through_helpers() {
     let code = format!("{PORT_EFFECT} let unused = output(2) let mixed = output(1)")
         .replace("fn block() {", "fn update() { mixed = 1 } fn block() { update();")
         .replace("send(read_key()", "update(); send(read_key()");
-    let toks = parse::lex(&code).unwrap();
-    let items = parse::Parser::new(&toks).items().unwrap();
+    let items = parse::parse(&code).unwrap();
     let lowered = lower::lower(&items, usize::MAX).unwrap();
     let ports: Vec<_> = lowered.ports.iter().map(|p| (p.name.as_str(), p.output, p.channels, p.first, p.control)).collect();
     assert_eq!(ports, [
@@ -3153,9 +3152,8 @@ fn fft_init_backends_agree() {
         {
             use makepad_script_compute::{lower, native, parse};
             let src = format!("let re=sample(1) let im=sample(1) fn init() {{ {body} }} fn effect(l,r) {{ re[0] }}");
-            let tokens = parse::lex(&src).unwrap();
             let mut items = makepad_script_compute::parse_prelude(makepad_script_audio_aot::PRELUDE, src.len());
-            items.extend(parse::Parser::new(&tokens).items().unwrap());
+            items.extend(parse::parse(&src).unwrap());
             let samples = |id: &str| Some((1, 65536, if id == "re" { &input[..65536] } else { &input[65536..] }));
             let lowered = lower::lower_with_samples(&items, src.len()+1, &samples).unwrap();
             assert!(native::compile_with(lowered.init.as_ref().unwrap(), 0).is_some(), "native code emitted for {name} init N=65536");

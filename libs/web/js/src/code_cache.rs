@@ -33,7 +33,7 @@ use crate::vm::Vm;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Which cache `Vm::compile_script` consults.
@@ -134,7 +134,9 @@ impl State {
 /// hydrating or doing IO.
 pub struct CodeCache {
     state: Mutex<State>,
-    budget_bytes: usize,
+    /// What the entries hold together, but for a single one that is larger.
+    budget_bytes: AtomicUsize,
+    max_entry_bytes: usize,
     min_source_len: usize,
     counters: Counters,
 }
@@ -161,10 +163,31 @@ impl CodeCache {
                 bytes: 0,
                 tick: 0,
             }),
-            budget_bytes,
+            budget_bytes: AtomicUsize::new(budget_bytes),
+            max_entry_bytes: budget_bytes,
             min_source_len,
             counters: Counters::default(),
         }
+    }
+
+    /// Keeps the entries within `bytes`, evicting now. A script that fit the budget the cache was
+    /// made with is still kept, alone when it must be: compiling it again costs more.
+    pub fn set_budget_bytes(&self, bytes: usize) {
+        self.budget_bytes.store(bytes, Relaxed);
+        let retired = self.evict(&mut self.lock());
+        drop(retired);
+    }
+
+    fn evict(&self, state: &mut State) -> Vec<Entry> {
+        let mut retired = Vec::new();
+        while state.bytes > self.budget_bytes.load(Relaxed) && state.entries.len() > 1 {
+            let Some(oldest) = state.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) else { break };
+            let gone = state.entries.remove(&oldest).expect("oldest entry");
+            state.bytes -= gone.bytes;
+            retired.push(gone);
+            self.counters.evictions.fetch_add(1, Relaxed);
+        }
+        retired
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -285,7 +308,7 @@ impl CodeCache {
 
     fn insert_at(&self, generation: u64, script: Arc<CachedScript>, preloaded: bool) -> bool {
         let bytes = script.heap_bytes();
-        if bytes > self.budget_bytes {
+        if bytes > self.max_entry_bytes {
             return false;
         }
         // A bundle can own thousands of functions. Reclaim them after
@@ -302,13 +325,7 @@ impl CodeCache {
             retired.push(old);
         }
         state.bytes += bytes;
-        while state.bytes > self.budget_bytes {
-            let Some(oldest) = state.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) else { break };
-            let gone = state.entries.remove(&oldest).expect("oldest entry");
-            state.bytes -= gone.bytes;
-            retired.push(gone);
-            self.counters.evictions.fetch_add(1, Relaxed);
-        }
+        retired.extend(self.evict(&mut state));
         true
     }
 
@@ -416,19 +433,48 @@ fn code_epoch() -> u64 {
 }
 
 /// What makes an encoded script readable only by the code that wrote it: the
-/// format, the opcode table, the predefined atoms and the executable, and the
-/// run's live patches. Under Relax the executable is the JIT host, so this
-/// crate's own sources name the code that runs.
+/// format, the bytecode's encoding, the predefined atoms and the build, and the
+/// run's live patches.
 pub(crate) fn build_fingerprint() -> u64 {
     static FINGERPRINT: OnceLock<u64> = OnceLock::new();
     let build = *FINGERPRINT.get_or_init(|| build_identity(wire::FORMAT_VERSION));
     build ^ code_epoch().wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// `build_fingerprint` before live patches: the same in every run of one build.
+/// `build_fingerprint` before live patches: the same in every run of one build. A build nothing
+/// names gets a random one, so no other run reads its scripts, nor it theirs.
 fn build_identity(format_version: u32) -> u64 {
+    let sources = cfg!(relax).then(|| Path::new(env!("CARGO_MANIFEST_DIR")));
+    let build_id = std::env::var("MAKEPAD_BUILD_ID").ok();
+    identity_with(format_version, sources, std::env::current_exe().ok().as_deref(), build_id.as_deref())
+        .unwrap_or_else(|| random_key()[0])
+}
+
+/// The text of the files that define what an encoded script's numbers mean: every operand
+/// constant (`special::TRUE`), flag and table, whatever is added to them.
+const ENCODING: [u64; 3] = [
+    text_hash(include_str!("reg_bytecode.rs")),
+    text_hash(include_str!("bytecode.rs")),
+    text_hash(include_str!("code_cache/wire.rs")),
+];
+
+/// FNV-1a, at compile time: the texts themselves stay out of the binary.
+const fn text_hash(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let (mut hash, mut i) = (0xcbf2_9ce4_8422_2325u64, 0);
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// The identity of the build that `sources` (this crate's folder), `exe` and `build_id` name;
+/// `None` when none of them does. Under Relax the executable is the JIT host, so the sources come
+/// first; where they did not come along, the executable and the host's `build_id` count.
+fn identity_with(format_version: u32, sources: Option<&Path>, exe: Option<&Path>, build_id: Option<&str>) -> Option<u64> {
     use std::fmt::Write;
-    let mut text = format!("{format_version}|{}|{}|", env!("CARGO_PKG_VERSION"), std::mem::size_of::<crate::bytecode::FunctionBytecode>());
+    let mut text = format!("{format_version}|{}|{}|{ENCODING:x?}|", env!("CARGO_PKG_VERSION"), std::mem::size_of::<crate::bytecode::FunctionBytecode>());
     for op in crate::reg_bytecode::Opcode::all() {
         let _ = write!(text, "{op:?}={:?};", op.shape());
     }
@@ -436,15 +482,17 @@ fn build_identity(format_version: u32) -> u64 {
         text.push_str(name);
         text.push('\0');
     }
-    if let Ok(exe) = std::env::current_exe() {
-        file_stamp(&mut text, &exe, exe.display());
+    let mut named = exe.is_some_and(|exe| file_stamp(&mut text, exe, exe.display()));
+    let stamped = text.len();
+    if !sources.is_some_and(|dir| source_stamp(&mut text, dir)) {
+        text.truncate(stamped); // (a tree read in part)
+        if let Some(id) = build_id.filter(|id| !id.is_empty()) {
+            let _ = write!(text, "|build:{id}");
+            named = true;
+        }
+        if !named { return None; }
     }
-    // Sources that cannot be listed leave nothing to tie files to but this run.
-    #[cfg(relax)]
-    if !source_stamp(&mut text, Path::new(env!("CARGO_MANIFEST_DIR"))) {
-        let _ = write!(text, "|run {:?}", random_key());
-    }
-    sip13_128([0, 0], text.as_bytes()) as u64
+    Some(sip13_128([0, 0], text.as_bytes()) as u64)
 }
 
 /// A file's name, length and modification time, or false.
@@ -456,9 +504,9 @@ fn file_stamp(text: &mut String, path: &Path, name: impl std::fmt::Display) -> b
     true
 }
 
-/// Stamps every file under `crate_dir/src` and the manifest, in path order.
-/// An edit between runs changes the stamp; an unchanged tree keeps it.
-#[cfg(any(relax, test))]
+/// Stamps every file under `crate_dir/src` and the manifest by content, in path order.
+/// An edit between runs changes the stamp; an unchanged tree keeps it. Modification times would
+/// not do: MakepadOS shows one time for all files of its source image, and the boot's for edited ones.
 fn source_stamp(text: &mut String, crate_dir: &Path) -> bool {
     let mut files = vec![crate_dir.join("Cargo.toml")];
     let mut dirs = vec![crate_dir.join("src")];
@@ -474,7 +522,15 @@ fn source_stamp(text: &mut String, crate_dir: &Path) -> bool {
         }
     }
     files.sort();
-    files.iter().all(|file| file_stamp(text, file, file.strip_prefix(crate_dir).unwrap_or(file).display()))
+    let mut bytes = Vec::new();
+    files.iter().all(|file| {
+        use std::fmt::Write;
+        bytes.clear();
+        let Ok(len) = std::fs::File::open(file).and_then(|mut f| f.read_to_end(&mut bytes)) else { return false };
+        let name = file.strip_prefix(crate_dir).unwrap_or(file).display();
+        let _ = write!(text, "|{name}|{len}|{:032x}", sip13_128([0, 0], &bytes));
+        true
+    })
 }
 
 fn hash_key(bytes: [u8; 16]) -> [u64; 2] {
@@ -640,4 +696,28 @@ pub(crate) fn sip13_128(key: [u64; 2], data: &[u8]) -> u128 {
     }
     let high = v[0] ^ v[1] ^ v[2] ^ v[3];
     u128::from(low) | u128::from(high) << 64
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::JsRuntime;
+
+    #[test]
+    fn a_smaller_budget_evicts_now_and_keeps_one_script_that_is_larger() {
+        let cache = Arc::new(CodeCache::new(CodeCache::DEFAULT_BUDGET_BYTES, 0));
+        let mut rt = JsRuntime::new();
+        rt.set_code_cache(CodeCacheChoice::Custom(cache.clone()));
+        let source = |i: usize| format!("var v{i} = [{}].length; v{i}", "1,".repeat(300));
+        for i in 0..4 { rt.eval(&source(i), "budget.js").unwrap(); }
+        let full = cache.stats();
+        assert_eq!(full.entries, 4);
+        cache.set_budget_bytes(full.bytes_cached as usize * 5 / 8);
+        assert_eq!((cache.stats().entries, cache.stats().evictions), (2, 2));
+        cache.set_budget_bytes(1);
+        assert_eq!(cache.stats().entries, 1, "the newest stays");
+        rt.eval(&source(4), "budget.js").unwrap();
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(rt.eval(&source(4), "budget.js").map(|_| cache.stats().hits).unwrap(), full.hits + 1);
+    }
 }

@@ -2,12 +2,41 @@
 //! clear it (honoured by the host at the next process start: nothing is deleted under the
 //! running compiler) and a restart into a new process. Only where the WM runs under
 //! `makepad run` (RELAX_HOME is set by the host); elsewhere there is no cache to show.
+use makepad_wm_api::os_settings::CacheClear;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
-const UNKNOWN: u64 = u64::MAX;
-static SIZE: AtomicU64 = AtomicU64::new(UNKNOWN);
-static MEASURING: AtomicBool = AtomicBool::new(false);
+static SIZE: Meter = Meter::new();
+static OWED: Owed = Owed::new();
+
+/// The measurements the last clear asked for still owes: one when it is over, and one more when the
+/// files it left to a running app are gone.
+struct Owed(AtomicU8);
+
+impl Owed {
+    const NOTHING: u8 = 0;
+    const CLEARED: u8 = 1;
+    const RECLAIMED: u8 = 2;
+
+    const fn new() -> Self { Self(AtomicU8::new(Self::NOTHING)) }
+
+    fn cleared(&self) { self.0.store(Self::CLEARED, Ordering::Release); }
+
+    /// Whether to measure, with the host at `clear`.
+    fn due(&self, clear: Option<&CacheClear>) -> bool {
+        match self.0.load(Ordering::Acquire) {
+            Self::NOTHING => false,
+            Self::RECLAIMED => clear != Some(&CacheClear::Reclaiming),
+            _ => clear != Some(&CacheClear::Running),
+        }
+    }
+
+    /// A measurement began, with the host at `clear`.
+    fn measured(&self, clear: Option<&CacheClear>) {
+        let rest = if clear == Some(&CacheClear::Reclaiming) { Self::RECLAIMED } else { Self::NOTHING };
+        self.0.store(rest, Ordering::Release);
+    }
+}
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("RELAX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
@@ -31,20 +60,73 @@ fn dir_bytes(dir: &std::path::Path) -> u64 {
     total
 }
 
-/// Measures the cache on a thread of its own (the page shows "measuring…" meanwhile).
-pub fn refresh() {
-    let Some(home) = home() else { return };
-    if MEASURING.swap(true, Ordering::AcqRel) { return; }
-    let _ = std::thread::Builder::new().name("jit-cache-size".into()).spawn(move || {
-        SIZE.store(dir_bytes(&home.join("target")), Ordering::Release);
-        MEASURING.store(false, Ordering::Release);
-    });
+/// The cache's size as last measured, on a thread of its own. A measurement that began before the
+/// size was forgotten counts for nothing.
+struct Meter {
+    /// How often the size was forgotten (upper 16 bits), and the size in KiB (`UNKNOWN`: none).
+    size: AtomicU64,
+    measuring: AtomicBool,
+}
+
+impl Meter {
+    const UNKNOWN: u64 = (1 << 48) - 1;
+
+    const fn new() -> Self { Self { size: AtomicU64::new(Self::UNKNOWN), measuring: AtomicBool::new(false) } }
+
+    fn kib(&self) -> Option<u64> {
+        let kib = self.size.load(Ordering::Acquire) & Self::UNKNOWN;
+        (kib != Self::UNKNOWN).then_some(kib)
+    }
+
+    fn forget(&self) {
+        let _ = self.size.try_update(Ordering::AcqRel, Ordering::Acquire,
+            |size| Some(((size >> 48).wrapping_add(1) << 48) | Self::UNKNOWN));
+    }
+
+    /// Hands the measurement to `spawn`. False while an earlier one runs, or when none starts.
+    fn measure(&'static self, bytes: impl FnOnce() -> u64 + Send + 'static,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) -> bool {
+        if self.measuring.swap(true, Ordering::AcqRel) { return false; }
+        let epoch = self.size.load(Ordering::Acquire) >> 48;
+        let started = spawn(Box::new(move || {
+            let kib = (bytes() >> 10).min(Self::UNKNOWN - 1);
+            let _ = self.size.try_update(Ordering::AcqRel, Ordering::Acquire,
+                |size| (size >> 48 == epoch).then_some(epoch << 48 | kib));
+            self.measuring.store(false, Ordering::Release);
+        }));
+        if started.is_err() { self.measuring.store(false, Ordering::Release); }
+        started.is_ok()
+    }
+}
+
+/// The folders the cache is in: MakepadOS keeps its own in the store.
+fn folders() -> Vec<PathBuf> {
+    if cfg!(makepad_os) {
+        return ["/cache/code", "/cache/codedb", "/cache/startup"].map(PathBuf::from).to_vec();
+    }
+    home().map(|home| home.join("target")).into_iter().collect()
+}
+
+/// Measures the cache on a thread of its own (the page shows "measuring…" meanwhile). False while
+/// an earlier measurement still runs, or when none can start.
+pub fn refresh() -> bool {
+    let folders = folders();
+    !folders.is_empty() && SIZE.measure(move || folders.iter().map(|dir| dir_bytes(dir)).sum(),
+        |scan| std::thread::Builder::new().name("jit-cache-size".into()).spawn(scan).map(drop))
+}
+
+/// Measures again once the clear asked for is over (`clear`: where the host says it is), and again
+/// once the last of its files is gone.
+pub fn measure_after_clear(clear: Option<&CacheClear>) {
+    if !OWED.due(clear) { return; }
+    // (one that began while files still went is out of date too)
+    SIZE.forget();
+    if refresh() { OWED.measured(clear); }
 }
 
 /// "123.4 MB", or None while it is being measured.
 pub fn size_text() -> Option<String> {
-    let bytes = SIZE.load(Ordering::Acquire);
-    (bytes != UNKNOWN).then(|| format!("{:.1} MB", bytes as f64 / 1048576.0))
+    SIZE.kib().map(|kib| format!("{:.1} MB", kib as f64 / 1024.0))
 }
 
 /// A clear was asked for and the process has not restarted since.
@@ -76,7 +158,7 @@ pub fn restart() {
 
 use makepad_os_abi::jit_prewarm::{
     parse_prewarm_ipc_json, parse_prewarm_target_spec, PrewarmIpcCommand, PrewarmTargetPlan,
-    PREWARM_OP_CANCEL, PREWARM_OP_PAUSE, PREWARM_OP_RESUME,
+    PREWARM_OP_CANCEL, PREWARM_OP_CLEAR_CACHE, PREWARM_OP_PAUSE, PREWARM_OP_RESUME,
 };
 
 #[cfg(makepad_os)]
@@ -110,14 +192,15 @@ pub fn prewarm_o3_request(spec: &str) -> Result<usize, String> {
     #[cfg(not(makepad_os))]
     {
         let _ = spec;
-        Err("prewarm_o3 is only available under MakepadOS JIT".to_string())
+        Err("prewarm_o3 is only available under the MakepadOS Relax domain".to_string())
     }
 }
 
 const EPERM: i64 = 1;
 const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
+const EBUSY: i64 = 16;
 const ENODEV: i64 = 19;
-#[cfg(not(makepad_os))]
 const ENOSYS: i64 = 38;
 
 /// The host's report, or the errno it answered with.
@@ -151,26 +234,49 @@ fn read_status() -> Result<String, i64> {
 pub fn prewarm_o3_status() -> Result<String, String> {
     read_status().map_err(|errno| match prewarm_o3_available() {
         true => format!("prewarm_o3 status failed (errno {errno})"),
-        false => "prewarm_o3 is only available under MakepadOS JIT".to_string(),
+        false => "prewarm_o3 is only available under the MakepadOS Relax domain".to_string(),
     })
 }
 
 /// Controls the MakepadOS O3 pre-warm coordinator (`PREWARM_OP_RESUME`, `_PAUSE`, `_CANCEL`).
 pub fn prewarm_o3_control(op: u32) -> Result<(), String> {
+    control(op).map_err(|errno| match errno {
+        ENOSYS => "prewarm_o3 is only available under the MakepadOS Relax domain".to_string(),
+        errno => format!("prewarm_o3 control failed (errno {errno})"),
+    })
+}
+
+/// Asks the host for `op`, or the errno it answered with.
+fn control(op: u32) -> Result<(), i64> {
     #[cfg(makepad_os)]
     {
         // SAFETY: integer-only host control ABI.
         let rc = unsafe { mkp_jit_prewarm_control(op) };
-        if rc < 0 {
-            Err(format!("prewarm_o3 control failed (errno {})", -rc))
-        } else {
-            Ok(())
-        }
+        if rc < 0 { Err(-i64::from(rc)) } else { Ok(()) }
     }
     #[cfg(not(makepad_os))]
     {
         let _ = op;
-        Err("prewarm_o3 is only available under MakepadOS JIT".to_string())
+        Err(ENOSYS)
+    }
+}
+
+/// Starts clearing the compile cache; the host's report says when it is over. Refused while
+/// anything compiles, with nothing deleted.
+pub fn clear_cache() -> Result<(), String> {
+    control(PREWARM_OP_CLEAR_CACHE).map_err(clear_refusal)?;
+    SIZE.forget();
+    OWED.cleared();
+    Ok(())
+}
+
+fn clear_refusal(errno: i64) -> String {
+    match errno {
+        EBUSY => "Relax is compiling. Wait for it, or cancel the pre-warm, and clear the cache again.".into(),
+        EAGAIN => "Relax was busy for a moment. Clear the cache again.".into(),
+        ENOMEM => "The Relax cache was not cleared: there was no memory to start.".into(),
+        EPERM | ENODEV | ENOSYS => "This desktop cannot clear its Relax cache.".into(),
+        errno => format!("The Relax cache was not cleared (errno {errno})."),
     }
 }
 
@@ -450,9 +556,9 @@ impl JitStatusSnapshot {
     pub fn badge(&self) -> JitBadge {
         if self.fg_active_compiles > 0 {
             let app = self.fg_active_app.as_deref();
-            let mut tooltip = format!("{} waits for the JIT", app.unwrap_or("An app"));
+            let mut tooltip = format!("{} waits for Relax", app.unwrap_or("An app"));
             if self.fg_stall_ms >= 100 { tooltip.push_str(&format!(" ({:.1} s)", self.fg_stall_ms as f64 / 1000.0)); }
-            return JitBadge { tone: JitTone::Busy, text: format!("JIT {}", app.unwrap_or("O1")), percent: None, tooltip };
+            return JitBadge { tone: JitTone::Busy, text: format!("Relax {}", app.unwrap_or("O1")), percent: None, tooltip };
         }
         let text = self.active_app.as_deref().map_or_else(|| "O3".to_string(), |app| format!("O3 {app}"));
         let percent = self.percent.map(|p| p as u8);
@@ -476,11 +582,11 @@ impl JitStatusSnapshot {
         let (tone, tooltip) = if self.state == JitRunState::Failed {
             (JitTone::Failed, format!("Relax O3 stopped: {}", self.last_error.as_deref().unwrap_or("an error")))
         } else if self.all_ready() {
-            (JitTone::Idle, "Relax JIT: all active apps ready".to_string())
+            (JitTone::Idle, "Relax Compiler: all active apps ready".to_string())
         } else if self.apps_total > 0 {
-            (JitTone::Idle, format!("Relax JIT: idle \u{b7} {}/{} apps warm", self.apps_ready, self.apps_total))
+            (JitTone::Idle, format!("Relax Compiler: idle \u{b7} {}/{} apps warm", self.apps_ready, self.apps_total))
         } else {
-            (JitTone::Idle, "Relax JIT: idle".to_string())
+            (JitTone::Idle, "Relax Compiler: idle".to_string())
         };
         JitBadge { tone, text: String::new(), percent: None, tooltip }
     }
@@ -527,7 +633,7 @@ pub struct JitBadge {
 impl JitBadge {
     /// Where no pre-warm answers: `reason` says why.
     fn unavailable(reason: &str) -> Self {
-        Self { tone: JitTone::Unavailable, text: String::new(), percent: None, tooltip: format!("Relax JIT: {reason}") }
+        Self { tone: JitTone::Unavailable, text: String::new(), percent: None, tooltip: format!("Relax Compiler: {reason}") }
     }
 
     /// Something compiles: the WM looks at the JIT more often.
@@ -586,7 +692,7 @@ impl JitLaunch {
     /// A running domain whose code waits for the JIT (the host's `jit-busy` words).
     pub fn waiting(app: &str, detail: &str) -> Self {
         let phase = detail.trim_start_matches([':', ' ']);
-        let phase = if phase.is_empty() { "JIT compiling\u{2026}" } else { phase };
+        let phase = if phase.is_empty() { "Relax compiling\u{2026}" } else { phase };
         Self { app: app.to_string(), phase: phase.to_string(), progress: None }
     }
 
@@ -595,7 +701,7 @@ impl JitLaunch {
         let mut tooltip = format!("Starting {}: {}", self.app, self.phase);
         if more > 0 { tooltip.push_str(&format!(" (+{more} more)")); }
         let percent = self.progress.map(|p| (p * 100.0) as u8);
-        JitBadge { tone: JitTone::Busy, text: format!("JIT {}", self.app), percent, tooltip }
+        JitBadge { tone: JitTone::Busy, text: format!("Relax {}", self.app), percent, tooltip }
     }
 }
 
@@ -762,7 +868,7 @@ impl JitPoll {
                 self.status = None;
                 self.report = Some(match errno {
                     EPERM => "Not allowed here".into(),
-                    EAGAIN => "The JIT is busy".into(),
+                    EAGAIN => "Relax is busy".into(),
                     ENODEV => "Pre-warm is not running".into(),
                     errno => format!("Pre-warm does not answer (error {errno})"),
                 });
@@ -952,9 +1058,9 @@ mod prewarm_tests {
         let o3 = badge(RICH);
         assert_eq!((o3.active(), o3.label().as_str(), o3.widest().as_str()), (true, "O3 msh 42%", "O3 msh 100%"));
         assert_eq!(badge(r#"{"state":"running","percent":64}"#).label(), "O3 64%");
-        assert_eq!(badge(r#"{"state":"running","app":"msh","percent":64,"fg_active_compiles":2}"#).label(), "JIT O1");
+        assert_eq!(badge(r#"{"state":"running","app":"msh","percent":64,"fg_active_compiles":2}"#).label(), "Relax O1");
         let waits = badge(r#"{"state":"paused","pause_reason":"ui_busy","fg_active_compiles":2,"fg_active_app":"msh","fg_stall_ms":1240}"#);
-        assert_eq!((waits.label().as_str(), waits.tooltip.as_str()), ("JIT msh", "msh waits for the JIT (1.2 s)"));
+        assert_eq!((waits.label().as_str(), waits.tooltip.as_str()), ("Relax msh", "msh waits for Relax (1.2 s)"));
         assert!(!badge(r#"{"state":"paused","pause_reason":"ui_busy"}"#).active());
 
         let mut poll = JitPoll::default();
@@ -970,7 +1076,7 @@ mod prewarm_tests {
         assert!(!poll.active() && !poll.badge().unwrap().active());
         poll.take(Err(ENODEV), 13.0);
         let gone = poll.badge().unwrap();
-        assert_eq!((gone.tone, gone.pill(), gone.tooltip.as_str()), (JitTone::Unavailable, false, "Relax JIT: Pre-warm is not running"));
+        assert_eq!((gone.tone, gone.pill(), gone.tooltip.as_str()), (JitTone::Unavailable, false, "Relax Compiler: Pre-warm is not running"));
         assert_eq!(PrewarmCardState::from_report(poll.report()), PrewarmCardState::Unavailable { reason: "Pre-warm is not running".into() });
     }
 
@@ -1017,9 +1123,9 @@ mod prewarm_tests {
         assert_eq!(seen(S::Paused, r#""user_paused""#, None),
             (JitTone::Paused, "O3 paused".to_string(), false, None, format!("Relax O3 paused (by you): {walk}")));
         assert_eq!(seen(S::Idle, "null", None),
-            (JitTone::Idle, String::new(), false, None, "Relax JIT: idle \u{b7} 2/5 apps warm".to_string()));
+            (JitTone::Idle, String::new(), false, None, "Relax Compiler: idle \u{b7} 2/5 apps warm".to_string()));
         assert_eq!(seen(S::Done, "null", None),
-            (JitTone::Idle, String::new(), false, None, "Relax JIT: all active apps ready".to_string()));
+            (JitTone::Idle, String::new(), false, None, "Relax Compiler: all active apps ready".to_string()));
         assert_eq!(seen(S::Failed, "null", Some("no store")),
             (JitTone::Failed, String::new(), false, None, "Relax O3 stopped: no store".to_string()));
 
@@ -1044,13 +1150,13 @@ mod prewarm_tests {
         assert!(!poll.set_launch(7, Some(terminal()), 1.15), "the same report again changes nothing");
         let busy = poll.badge().unwrap();
         assert!(poll.active() && busy.active());
-        assert_eq!((busy.label().as_str(), busy.tooltip.as_str(), busy.progress()), ("JIT Terminal 42%", "Starting Terminal: load", Some(0.42)));
+        assert_eq!((busy.label().as_str(), busy.tooltip.as_str(), busy.progress()), ("Relax Terminal 42%", "Starting Terminal: load", Some(0.42)));
 
         assert!(poll.set_launch(8, Some(JitLaunch::waiting("Notes", ": ")), 1.2));
         assert_eq!(poll.badge().unwrap().tooltip, "Starting Terminal: load (+1 more)");
         assert!(poll.set_launch(7, None, 1.3));
         let notes = poll.badge().unwrap();
-        assert_eq!((notes.label().as_str(), notes.tooltip.as_str()), ("JIT Notes", "Starting Notes: JIT compiling\u{2026}"));
+        assert_eq!((notes.label().as_str(), notes.tooltip.as_str()), ("Relax Notes", "Starting Notes: Relax compiling\u{2026}"));
         assert_eq!(poll.launches().map(|l| l.app.as_str()).collect::<Vec<_>>(), ["Notes"]);
         assert!(poll.set_launch(8, None, 1.4));
         assert!(!poll.active() && poll.badge().is_some_and(|b| b.tone == JitTone::Idle), "an ended launch leaves the pill at once");
@@ -1059,9 +1165,55 @@ mod prewarm_tests {
         // a desktop without a pre-warm (no report): the item comes with the launch and goes with it
         let mut desk = JitPoll::default();
         desk.set_launch(3, Some(JitLaunch::compiling("Files", 120.0, "")), 0.0);
-        assert_eq!(desk.badge().map(|b| (b.label(), b.tooltip.clone())), Some(("JIT Files 100%".to_string(), "Starting Files: compiling".to_string())));
+        assert_eq!(desk.badge().map(|b| (b.label(), b.tooltip.clone())), Some(("Relax Files 100%".to_string(), "Starting Files: compiling".to_string())));
         desk.set_launch(3, None, 0.1);
         assert!(desk.badge().is_none() && !desk.active());
+    }
+
+    #[test]
+    fn a_refused_clear_says_what_to_do() {
+        assert!(clear_refusal(EBUSY).contains("cancel the pre-warm"));
+        for other in [EAGAIN, ENOMEM, 5] { assert!(!clear_refusal(other).contains("compiling"), "{other}"); }
+        assert!(clear_refusal(ENODEV).contains("cannot clear"));
+        if !prewarm_o3_available() {
+            assert_eq!(clear_cache(), Err(clear_refusal(ENOSYS)));
+            assert!(!OWED.due(Some(&CacheClear::Done)), "a refused clear measures nothing");
+        }
+    }
+
+    #[test]
+    fn a_clear_is_measured_when_it_is_over_and_when_its_last_files_are_gone() {
+        use CacheClear::*;
+        let owed = Owed::new();
+        // Each report the page sees, and whether it measures then.
+        let measures = |reports: &[CacheClear]| reports.iter().map(|at| {
+            let due = owed.due(Some(at));
+            if due { owed.measured(Some(at)); }
+            due
+        }).collect::<Vec<_>>();
+        assert_eq!(measures(&[Ready, Reclaiming, Done]), [false; 3], "nothing was cleared");
+        owed.cleared();
+        assert_eq!(measures(&[Running, Reclaiming, Reclaiming, Done, Done]), [false, true, false, true, false]);
+        owed.cleared();
+        assert_eq!(measures(&[Running, Done, Done]), [false, true, false]);
+        owed.cleared();
+        assert_eq!(measures(&[Reclaiming, Ready, Ready]), [true, true, false], "a pre-warm took over");
+    }
+
+    #[test]
+    fn a_measurement_from_before_a_clear_counts_for_nothing() {
+        static METER: Meter = Meter::new();
+        let mut scan = None;
+        assert!(!METER.measure(|| 1 << 20, |_| Err(std::io::ErrorKind::OutOfMemory.into())));
+        assert!(METER.measure(|| 8 << 20, |s| { scan = Some(s); Ok(()) }), "a failed start leaves nothing measuring");
+        assert!(!METER.measure(|| 0, |_| panic!("one at a time")));
+        METER.forget();
+        scan.take().unwrap()();
+        assert_eq!(METER.kib(), None, "the old total");
+        assert!(METER.measure(|| 2 << 20, |s| { s(); Ok(()) }));
+        assert_eq!(METER.kib(), Some(2048));
+        METER.forget();
+        assert_eq!(METER.kib(), None);
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub enum Kind {
 pub const KIND_NAMES: [&str; 9] = ["none", "owner", "pump", "query", "build", "futex", "join", "token", "check"];
 
 const ROWS: usize = 1024;
+const _: () = assert!(ROWS.is_power_of_two());
 
 struct Row {
     /// the waiting thread's handle (0: free row)
@@ -140,14 +141,20 @@ pub(crate) unsafe fn reset_statics() {
     relax_session::reset_static(&JIT_TOKEN_WAITS, AtomicU64::new(0));
 }
 
+/// Where a thread's search for a free row starts. Handles that are pointers lie a stack apart, so
+/// the page number tells them apart, and the product's high bits are the ones all of it reaches.
+/// Handles that count up (`counted`: MakepadOS's, from 1 and never used again) all start at the first
+/// row, so the table's committed pages follow the threads alive, not the threads ever started.
+fn start_row(thread: u64, counted: bool) -> usize {
+    if counted { return 0; }
+    ((thread >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - ROWS.ilog2())) as usize
+}
+
 fn row() -> Option<&'static Row> {
     let i = MINE.try_with(|m| {
         if m.0.get() == usize::MAX {
             let t = me();
-            #[cfg(feature = "makepados")]
-            let start = 0;
-            #[cfg(not(feature = "makepados"))]
-            let start = (t as usize >> 4).wrapping_mul(0x9e37_79b9) % ROWS;
+            let start = start_row(t, cfg!(makepad_os));
             for k in 0..ROWS {
                 let j = (start + k) % ROWS;
                 if TABLE[j].thread.load(Relaxed) == 0
@@ -333,6 +340,18 @@ fn read(r: &Row) -> Option<Wait> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_spread_pointer_handles_and_pack_counted_ones() {
+        // the distances between thread handles with 2 MB and 8 MB stacks (Linux) and 512 KB (macOS)
+        for stack in [0x20_0000, 0x20_1000, 0x80_1000, 0x8_c000] {
+            let starts: std::collections::HashSet<usize> = (0..64).map(|k| start_row(0x7f3a_12bf_f6c0 + k * stack, false)).collect();
+            assert!(starts.len() >= 48, "{stack:#x}: {} starts for 64 threads", starts.len());
+            assert!(starts.iter().all(|&s| s < ROWS));
+        }
+        // both sides of the page number's steps
+        assert!((1..=5000).chain([8191, 8192, 8193, u64::MAX]).all(|id| start_row(id, true) == 0), "counted handles pack from the first row");
+    }
 
     /// A thread is the JIT's only once marked, its row says so, and its waits for an app token are
     /// counted at the boundary. (`token_wait` itself, pre-woken: in a test under the JIT the budget's

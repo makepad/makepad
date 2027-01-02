@@ -24,7 +24,6 @@ mod render_bundle;
 mod resources;
 mod wgsl_reflect;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use makepad_js::error::JsResult;
@@ -36,7 +35,7 @@ use makepad_js::{
 };
 use makepad_web_types::{
     GpuBackend, GpuCanvasSurface, GpuColorAttachment, GpuCommand, GpuError, GpuLoadOp, GpuRenderTarget, GpuStoreOp,
-    ReadbackTarget, SanitizedAdapterInfo,
+    HandleSlab, ReadbackTarget, SanitizedAdapterInfo,
 };
 
 pub use adapter_device::{destroy_origin_devices, poll_devices};
@@ -279,28 +278,28 @@ pub struct WebGpuHostState {
     /// The events being dispatched, innermost last, each with whether a listener stopped its
     /// immediate propagation.
     pub(crate) dispatching: Vec<(ObjId, bool)>,
-    pub(crate) adapters: HashMap<u64, AdapterState>,
-    pub(crate) adapter_infos: HashMap<u64, SanitizedAdapterInfo>,
-    pub(crate) limits_objects: HashMap<u64, ResolvedLimits>,
-    pub(crate) devices: HashMap<u64, DeviceState>,
-    pub(crate) canvas_contexts: HashMap<u64, CanvasContextState>,
-    pub(crate) buffers: HashMap<u64, BufferState>,
-    pub(crate) textures: HashMap<u64, TextureState>,
-    pub(crate) texture_views: HashMap<u64, TextureViewState>,
-    pub(crate) samplers: HashMap<u64, SamplerState>,
-    pub(crate) shader_modules: HashMap<u64, ShaderModuleState>,
-    pub(crate) query_sets: HashMap<u64, QuerySetState>,
-    pub(crate) bind_group_layouts: HashMap<u64, BindGroupLayoutState>,
-    pub(crate) pipeline_layouts: HashMap<u64, PipelineLayoutState>,
-    pub(crate) bind_groups: HashMap<u64, BindGroupState>,
-    pub(crate) render_pipelines: HashMap<u64, RenderPipelineState>,
-    pub(crate) compute_pipelines: HashMap<u64, ComputePipelineState>,
-    pub(crate) command_encoders: HashMap<u64, CommandEncoderState>,
-    pub(crate) render_passes: HashMap<u64, RenderPassState>,
-    pub(crate) compute_passes: HashMap<u64, ComputePassState>,
-    pub(crate) render_bundle_encoders: HashMap<u64, RenderBundleEncoderState>,
-    pub(crate) render_bundles: HashMap<u64, RenderBundleState>,
-    pub(crate) command_buffers: HashMap<u64, CommandBufferState>,
+    pub(crate) adapters: HandleSlab<AdapterState>,
+    pub(crate) adapter_infos: HandleSlab<SanitizedAdapterInfo>,
+    pub(crate) limits_objects: HandleSlab<ResolvedLimits>,
+    pub(crate) devices: HandleSlab<DeviceState>,
+    pub(crate) canvas_contexts: HandleSlab<CanvasContextState>,
+    pub(crate) buffers: HandleSlab<BufferState>,
+    pub(crate) textures: HandleSlab<TextureState>,
+    pub(crate) texture_views: HandleSlab<TextureViewState>,
+    pub(crate) samplers: HandleSlab<SamplerState>,
+    pub(crate) shader_modules: HandleSlab<ShaderModuleState>,
+    pub(crate) query_sets: HandleSlab<QuerySetState>,
+    pub(crate) bind_group_layouts: HandleSlab<BindGroupLayoutState>,
+    pub(crate) pipeline_layouts: HandleSlab<PipelineLayoutState>,
+    pub(crate) bind_groups: HandleSlab<BindGroupState>,
+    pub(crate) render_pipelines: HandleSlab<RenderPipelineState>,
+    pub(crate) compute_pipelines: HandleSlab<ComputePipelineState>,
+    pub(crate) command_encoders: HandleSlab<CommandEncoderState>,
+    pub(crate) render_passes: HandleSlab<RenderPassState>,
+    pub(crate) compute_passes: HandleSlab<ComputePassState>,
+    pub(crate) render_bundle_encoders: HandleSlab<RenderBundleEncoderState>,
+    pub(crate) render_bundles: HandleSlab<RenderBundleState>,
+    pub(crate) command_buffers: HandleSlab<CommandBufferState>,
 }
 
 impl WebGpuHostState {
@@ -324,28 +323,28 @@ impl WebGpuHostState {
             pending_map_completions: Vec::new(),
             pending_uncaptured_devices: Vec::new(),
             dispatching: Vec::new(),
-            adapters: HashMap::new(),
-            adapter_infos: HashMap::new(),
-            limits_objects: HashMap::new(),
-            devices: HashMap::new(),
-            canvas_contexts: HashMap::new(),
-            buffers: HashMap::new(),
-            textures: HashMap::new(),
-            texture_views: HashMap::new(),
-            samplers: HashMap::new(),
-            shader_modules: HashMap::new(),
-            query_sets: HashMap::new(),
-            bind_group_layouts: HashMap::new(),
-            pipeline_layouts: HashMap::new(),
-            bind_groups: HashMap::new(),
-            render_pipelines: HashMap::new(),
-            compute_pipelines: HashMap::new(),
-            command_encoders: HashMap::new(),
-            render_passes: HashMap::new(),
-            compute_passes: HashMap::new(),
-            render_bundle_encoders: HashMap::new(),
-            render_bundles: HashMap::new(),
-            command_buffers: HashMap::new(),
+            adapters: HandleSlab::default(),
+            adapter_infos: HandleSlab::default(),
+            limits_objects: HandleSlab::default(),
+            devices: HandleSlab::default(),
+            canvas_contexts: HandleSlab::default(),
+            buffers: HandleSlab::default(),
+            textures: HandleSlab::default(),
+            texture_views: HandleSlab::default(),
+            samplers: HandleSlab::default(),
+            shader_modules: HandleSlab::default(),
+            query_sets: HandleSlab::default(),
+            bind_group_layouts: HandleSlab::default(),
+            pipeline_layouts: HandleSlab::default(),
+            bind_groups: HandleSlab::default(),
+            render_pipelines: HandleSlab::default(),
+            compute_pipelines: HandleSlab::default(),
+            command_encoders: HandleSlab::default(),
+            render_passes: HandleSlab::default(),
+            compute_passes: HandleSlab::default(),
+            render_bundle_encoders: HandleSlab::default(),
+            render_bundles: HandleSlab::default(),
+            command_buffers: HandleSlab::default(),
         }
     }
 
@@ -385,6 +384,37 @@ impl WebGpuHostState {
         id
     }
 
+    /// The handle a new object of `class` keeps its state under. Handles of two classes can be
+    /// equal; the object's class tells them apart.
+    pub(crate) fn reserve(&mut self, class: HostClass) -> u64 {
+        match class {
+            HostClass::GpuAdapter => self.adapters.reserve(),
+            HostClass::GpuAdapterInfo => self.adapter_infos.reserve(),
+            HostClass::GpuSupportedLimits => self.limits_objects.reserve(),
+            HostClass::GpuDevice => self.devices.reserve(),
+            HostClass::GpuCanvasContext => self.canvas_contexts.reserve(),
+            HostClass::GpuBuffer => self.buffers.reserve(),
+            HostClass::GpuTexture => self.textures.reserve(),
+            HostClass::GpuTextureView => self.texture_views.reserve(),
+            HostClass::GpuSampler => self.samplers.reserve(),
+            HostClass::GpuShaderModule => self.shader_modules.reserve(),
+            HostClass::GpuQuerySet => self.query_sets.reserve(),
+            HostClass::GpuBindGroupLayout => self.bind_group_layouts.reserve(),
+            HostClass::GpuPipelineLayout => self.pipeline_layouts.reserve(),
+            HostClass::GpuBindGroup => self.bind_groups.reserve(),
+            HostClass::GpuRenderPipeline => self.render_pipelines.reserve(),
+            HostClass::GpuComputePipeline => self.compute_pipelines.reserve(),
+            HostClass::GpuCommandEncoder => self.command_encoders.reserve(),
+            HostClass::GpuRenderPassEncoder => self.render_passes.reserve(),
+            HostClass::GpuComputePassEncoder => self.compute_passes.reserve(),
+            HostClass::GpuRenderBundleEncoder => self.render_bundle_encoders.reserve(),
+            HostClass::GpuRenderBundle => self.render_bundles.reserve(),
+            HostClass::GpuCommandBuffer => self.command_buffers.reserve(),
+            // The other classes keep no state of their own.
+            _ => self.fresh_id(),
+        }
+    }
+
     pub(crate) fn ctor(&self, class: HostClass) -> ObjId {
         self.ctors[class as usize]
     }
@@ -394,7 +424,7 @@ impl WebGpuHostState {
     }
 
     fn fresh_host(&mut self, vm: &mut Vm, class: HostClass, refs: Vec<JsValue>) -> (u64, ObjId) {
-        let id = self.fresh_id();
+        let id = self.reserve(class);
         (id, self.alloc_host(vm, class, id, refs))
     }
 
@@ -505,8 +535,8 @@ impl WebGpuHostState {
         // A device stays alive while it can still be lost or has work to report; after that only
         // while scripts reach it. A buffer (and so its device) stays alive while its mapping is
         // pending.
-        for (id, dev) in &self.devices {
-            if !dev.lost_settled || dev.has_pending_work() || self.pending_uncaptured_devices.contains(id) {
+        for (id, dev) in self.devices.iter() {
+            if !dev.lost_settled || dev.has_pending_work() || self.pending_uncaptured_devices.contains(&id) {
                 dev.trace(tracer);
             }
         }

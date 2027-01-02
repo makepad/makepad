@@ -151,6 +151,7 @@ fn get_video_config(input: &mut WireIn<'_>) -> Result<VideoCodecConfig> {
         1 => VideoCodecKind::Hevc,
         2 => VideoCodecKind::Vp9,
         3 => VideoCodecKind::Av1,
+        4 => VideoCodecKind::Vp8,
         _ => return Err(invalid()),
     };
     let (width, height) = (input.u32()?, input.u32()?);

@@ -883,7 +883,7 @@ fn iframe_preserves_window_constructor_prototypes_and_isolated_navigator() {
         "true|intact|42"
     );
     // Cross-origin isolated iframe reads `navigator.*` getters without `Illegal invocation`.
-    assert_eq!(tab.eval("got[0]"), "xo:string:MacIntel:true");
+    assert_eq!(tab.eval("got[0] === 'xo:string:' + navigator.platform + ':true'"), "true");
     // Same-origin cross-frame Proxy preserves `.prototype`, statics, `instanceof`, `===`, and target realm.
     assert_eq!(tab.eval("window.soReport"), "true|intact|42|true|42|ParentDoc:true");
     assert_eq!(tab.eval("so.contentWindow.childReadTitle()"), "ChildDoc:true");

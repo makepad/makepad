@@ -19,6 +19,7 @@ pub mod probe;
 
 #[path = "pool_inputs.rs"]
 mod pool_inputs;
+pub(crate) use pool_inputs::PoolRevision;
 
 tagged! {
     InputKind {
@@ -183,6 +184,19 @@ impl super::CodeDbRoot {
 }
 
 impl PreCrate {
+    /// The revision covers every measured field and the identities of the
+    /// dependencies, which are all among the `earlier` crates.
+    fn revise(&mut self, earlier: &[PreCrate]) -> Result<(), Error> {
+        self.id.revision = Digest32::ZERO;
+        let mut content = Vec::new();
+        self.put(&mut content)?;
+        for &d in &self.image_deps {
+            earlier.get(d as usize).ok_or(Error::Corrupt("preload dependency"))?.id.put(&mut content)?;
+        }
+        self.id.revision = digest(&content);
+        Ok(())
+    }
+
     pub(super) fn validate_env(&self, env: Option<&RecordedEnv>) -> Result<(), Error> {
         let mut vars = env.into_iter().flat_map(|e| &e.env_vars);
         for (input, expected) in &self.probes {
@@ -222,6 +236,20 @@ record! {
         crates: Vec<PreCrate>,
         order: FrontOrder,
         provided_host: Option<ProvidedHost>,
+        /// Derived from the probed sources, so a launch without a front can name
+        /// the same pool families.
+        interfaces: Interfaces,
+    }
+}
+
+record! {
+    /// What the code of other items can take from a source file. A body is an input
+    /// of just the code that reads it.
+    #[derive(Default)]
+    Interfaces {
+        /// The crates their files' interfaces stand for.
+        crates: BTreeSet<u32>,
+        files: BTreeMap<String, Digest32>,
     }
 }
 
@@ -230,6 +258,8 @@ impl AppRecipe {
         if self.root as usize >= self.crates.len() || self.order.common as usize > self.crates.len() {
             return Err(Error::Corrupt("front order"));
         }
+        if self.interfaces.crates.last().is_some_and(|&k| k as usize >= self.crates.len())
+            || self.interfaces.files.values().any(Digest32::is_zero) { return Err(Error::Corrupt("source interfaces")); }
         let mut logical = BTreeSet::new();
         for (i, c) in self.crates.iter().enumerate() {
             if !logical.insert(c.id.logical) { return Err(Error::DuplicateKey); }
@@ -382,7 +412,7 @@ impl<'a> Inputs<'a> {
             }
         }
         let mut unique = crate::fxhash::HashSet::default();
-        names.retain(|name| unique.insert(*name));
+        { let read = self.read.borrow(); names.retain(|name| !read.contains_key(*name) && unique.insert(*name)); }
         let snapshot = vfs::read_snapshot();
         let anchors = &self.anchors;
         let results = super::writer::par_map(names.len(), 8, |i| {
@@ -480,7 +510,25 @@ impl<'a> Inputs<'a> {
         Ok(LateInput { input: Input { kind, name }, in_hole: bits & LATE_HOLE != 0, in_items: bits & LATE_ITEMS != 0 })
     }
 
+    fn source_key(&self, path: &str) -> LateInput {
+        LateInput { input: Input { kind: InputKind::LateSource, name: self.name(path) }, in_hole: false, in_items: false }
+    }
+
     /// What each crate has read so far, as the Program holds it.
+    /// The module files the front looked for: the crate of each, and whether it was there.
+    fn modules(&self) -> Vec<(usize, Input, bool)> {
+        let prog = self.prog;
+        let mut folders = crate::fxhash::HashMap::default();
+        for (k, krate) in prog.crates.iter().enumerate() {
+            folders.entry(folder_of(krate)).or_insert(k);
+        }
+        prog.module_probes.iter().map(|(path, found)| {
+            // The innermost crate folder holds it. Lower crates win a shared one.
+            let owner = path.rmatch_indices(['/', '\\']).find_map(|(end, _)| folders.get(&path[..end])).copied().unwrap_or(0);
+            (owner, Input { kind: InputKind::Module, name: self.name(path) }, *found)
+        }).collect()
+    }
+
     fn observed<'b>(&self, extra: impl Iterator<Item = &'b Input>) -> Result<Vec<Observed>, Error> {
         let prog = self.prog;
         let started = (self.probed.is_some() && prog.session.options.verbose).then(std::time::Instant::now);
@@ -502,15 +550,7 @@ impl<'a> Inputs<'a> {
             if *probes.entry(source).or_insert(digest) != digest { return Err(Error::Stale); }
         }
         let names_ms = ms();
-        let mut folders = crate::fxhash::HashMap::default();
-        for (k, krate) in prog.crates.iter().enumerate() {
-            folders.entry(folder_of(krate)).or_insert(k);
-        }
-        let modules: Vec<_> = prog.module_probes.iter().map(|(path, found)| {
-            // The innermost crate folder holds it. Lower crates win a shared one.
-            let owner = path.rmatch_indices(['/', '\\']).find_map(|(end, _)| folders.get(&path[..end])).copied().unwrap_or(0);
-            (owner, Input { kind: InputKind::Module, name: self.name(path) }, *found)
-        }).collect();
+        let modules = self.modules();
         self.prefetch(&modules, extra);
         for (owner, input, found) in modules {
             let content = self.file_digest(&input.name)?;
@@ -526,7 +566,7 @@ impl<'a> Inputs<'a> {
                 rows.push((key, Some(hash)));
             }
             for path in sources {
-                rows.push((LateInput { input: Input { kind: InputKind::LateSource, name: self.name(&path) }, in_hole: false, in_items: false }, None));
+                rows.push((self.source_key(&path), None));
             }
             for (key, hash) in rows {
                 let (content, ledger_hash) = self.late(k, &key.input)?;
@@ -559,6 +599,37 @@ impl<'a> Inputs<'a> {
         }
         Ok(())
     }
+}
+
+/// What a recipe takes from the sources alone, read beside the check of the program. The later
+/// certificate reads the files again, so one that changed since ends the write.
+#[derive(Clone)]
+pub(crate) struct InputsAhead {
+    files: Vec<std::sync::Arc<crate::parser::ParsedFile>>,
+    interfaces: Interfaces,
+    read: crate::fxhash::HashMap<String, Option<(Digest32, u128)>>,
+}
+
+impl InputsAhead {
+    pub(super) fn read(prog: &Program) -> Self {
+        let inputs = Inputs::new(prog);
+        let anchors = &inputs.anchors;
+        let interfaces = crate::pool::scope(|scope| {
+            let interfaces = scope.spawn(|| inputs_interfaces(prog, anchors));
+            inputs.prefetch(&inputs.modules(), std::iter::empty());
+            interfaces.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        });
+        let read = inputs.read.into_inner().into_iter().filter_map(|(name, found)| Some((name, found.ok()?))).collect();
+        Self { files: prog.files.clone(), interfaces, read }
+    }
+
+    pub(super) fn is_of(&self, files: &[std::sync::Arc<crate::parser::ParsedFile>]) -> bool {
+        self.files.len() == files.len() && self.files.iter().zip(files).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+    }
+}
+
+fn inputs_interfaces(prog: &Program, anchors: &Anchors) -> Interfaces {
+    Interfaces::of_program(prog, |path| anchors.anchored(path).unwrap_or_else(|| path.to_owned()))
 }
 
 type Observed = (BTreeMap<Input, Option<Digest32>>, BTreeMap<LateInput, LateProof>);
@@ -596,9 +667,33 @@ fn absent<T>(read: io::Result<T>) -> Result<Option<T>, Error> {
 impl AppRecipe {
     /// Settle the declarations first (`settle_declarations`). Their constants can
     /// read further late inputs, which the recipe has to hold.
-    pub fn of_program(prog: &Program, facts: &GraphFacts) -> Result<Self, Error> {
+    pub fn of_program(prog: &Program, facts: &GraphFacts) -> Result<Self, Error> { Self::after(prog, facts, None) }
+
+    /// `of_program` with what was read of the same program `ahead`.
+    pub(super) fn after(prog: &Program, facts: &GraphFacts, ahead: Option<&InputsAhead>) -> Result<Self, Error> {
         if let Some(error) = facts.input_error { return Err(error); }
         let inputs = Inputs::new(prog);
+        let ahead = ahead.filter(|_| inputs.overlaid.is_empty() && !vfs::recording());
+        if let Some(ahead) = ahead {
+            inputs.read.borrow_mut().extend(ahead.read.iter().map(|(name, found)| (name.clone(), Ok(*found))));
+        }
+        let anchors = &inputs.anchors;
+        // The interfaces read the Program alone, so they are stated beside the measured inputs.
+        let (crates, interfaces) = crate::pool::scope(|scope| {
+            let interfaces = scope.spawn(|| ahead.map_or_else(|| inputs_interfaces(prog, anchors), |ahead| ahead.interfaces.clone()));
+            let crates = Self::measured_crates(&inputs, facts);
+            (crates, interfaces.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
+        let graph = crate::crate_image::GraphRecipe::new(&prog.load_recipe);
+        let order = FrontOrder { set: graph.set, identity: graph.identity, common: facts.common };
+        let recipe = Self { root: facts.root, crates: crates?, order, provided_host: facts.provided_host.clone(), interfaces };
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// Every crate of the program with the content of each input it has read.
+    fn measured_crates(inputs: &Inputs<'_>, facts: &GraphFacts) -> Result<Vec<PreCrate>, Error> {
+        let prog = inputs.prog;
         let number = |k: usize| u32::try_from(k).map_err(|_| Error::Overflow);
         let ids = crate_logical_ids(prog, &inputs.anchors).map_err(|_| Error::DuplicateKey)?;
         let mut crates: Vec<PreCrate> = Vec::with_capacity(ids.len());
@@ -635,19 +730,64 @@ impl AppRecipe {
                 } else { inputs.probe(k, &input)? };
                 if krate.probes.insert(input, observed).is_some_and(|prior| prior != observed) { return Err(Error::Stale); }
             }
-            let mut content = Vec::new();
-            krate.put(&mut content)?;
-            for &d in &krate.image_deps {
-                crates.get(d as usize).ok_or(Error::Corrupt("preload dependency"))?.id.put(&mut content)?;
-            }
-            krate.id.revision = digest(&content);
+            krate.revise(&crates)?;
             crates.push(krate);
         }
-        let graph = crate::crate_image::GraphRecipe::new(&prog.load_recipe);
-        let order = FrontOrder { set: graph.set, identity: graph.identity, common: facts.common };
-        let recipe = Self { root: facts.root, crates, order, provided_host: facts.provided_host.clone() };
-        recipe.validate()?;
-        Ok(recipe)
+        Ok(crates)
+    }
+
+    /// Take over what each crate's constants read when its base was written. A base stays only
+    /// if each of those inputs still has its content, every read seen here is among them and the
+    /// crate gets the base's identity. Returns the crates that lose theirs. One pass in crate
+    /// order: a crate's dependencies are final before it.
+    pub(super) fn adopt_late(&mut self, prog: &Program, base: &mut [Option<super::base::BaseCrate>]) -> Result<BTreeSet<u32>, Error> {
+        if base.len() != self.crates.len() { return Err(Error::Corrupt("crate bases")); }
+        let mut inputs = None;
+        let mut moved = vec![false; base.len()];
+        let mut lost = BTreeSet::new();
+        for (k, slot) in base.iter_mut().enumerate() {
+            let (earlier, rest) = self.crates.split_at_mut(k);
+            let c = &mut rest[0];
+            let id = c.id;
+            if c.image_deps.iter().any(|&d| moved.get(d as usize) == Some(&true)) { c.revise(earlier)?; }
+            if let Some(b) = slot {
+                if c.late != b.late && c.late.iter().all(|(input, proof)| b.late.get(input) == Some(proof)) {
+                    let inputs = inputs.get_or_insert_with(|| Inputs::new(prog));
+                    let mut same = true;
+                    for (input, proof) in &b.late {
+                        same = inputs.late(k, &input.input)? == (proof.content, proof.ledger_hash);
+                        if !same { break; }
+                    }
+                    if same {
+                        let own = std::mem::replace(&mut c.late, b.late.clone());
+                        c.revise(earlier)?;
+                        if c.id != b.id { c.late = own; c.revise(earlier)?; }
+                    }
+                }
+                if c.id != b.id || c.late != b.late {
+                    *slot = None;
+                    lost.insert(k as u32);
+                }
+            }
+            moved[k] = c.id != id;
+        }
+        Ok(lost)
+    }
+
+    /// Whether the recipe holds every late read the Program has made by now.
+    pub(crate) fn has_late_reads(&self, prog: &Program) -> Result<bool, Error> {
+        let inputs = Inputs::new(prog);
+        let ledger = LateLedger::of(prog, &inputs.nodes);
+        if ledger.reads.len() != self.crates.len() { return Ok(false); }
+        for ((c, reads), sources) in self.crates.iter().zip(ledger.reads).zip(ledger.sources) {
+            for (kind, name, hash) in reads {
+                if c.late.get(&inputs.read_key(kind, name)?).is_none_or(|proof| proof.ledger_hash != hash) { return Ok(false); }
+            }
+            for path in sources {
+                if !c.late.contains_key(&inputs.source_key(&path)) { return Ok(false); }
+            }
+        }
+        Ok(true)
     }
 
     /// Revalidate only reads made by the private collection. Skipped files

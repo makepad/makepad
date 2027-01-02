@@ -124,15 +124,22 @@ fn raw_array(elem: Layout, n: usize) -> Result<Layout, TryReserveError> {
     }
 }
 
+/// # Safety: `cap` elements of `elem` must fit in the original allocation.
+#[inline]
+unsafe fn buffer_layout(cap: usize, elem: Layout) -> Layout {
+    // SAFETY: the stored capacity came from a valid layout.
+    unsafe { Layout::from_size_align_unchecked(cap.wrapping_mul(elem.size()), elem.align()) }
+}
+
 #[inline(never)]
 fn raw_shrink_to<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut Cap, target: usize, elem: Layout, alloc: &A) {
     // SAFETY: the old allocation fits and the target has fewer elements.
-    let old = unsafe { Layout::from_size_align_unchecked(elem.size() * cap.get(), elem.align()) };
+    let old = unsafe { buffer_layout(cap.get(), elem) };
     if target == 0 {
         unsafe { alloc.deallocate(*ptr, old) };
         *ptr = elem.dangling_ptr();
     } else {
-        let new_layout = unsafe { Layout::from_size_align_unchecked(elem.size() * target, elem.align()) };
+        let new_layout = unsafe { buffer_layout(target, elem) };
         match unsafe { alloc.shrink(*ptr, old, new_layout) } {
             Ok(p) => *ptr = p.cast::<u8>(),
             Err(_) => heap::handle_alloc_error(new_layout),
@@ -141,10 +148,12 @@ fn raw_shrink_to<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut Cap, target: usi
     *cap = unsafe { Cap::new::<u8>(target) };
 }
 
-// Wasm shares this body for size.
+/// One release path per allocator, independent of the element type.
+/// # Safety: a nonzero layout must describe a live block of `alloc`
+/// whose contents have already been dropped or moved out.
 #[cfg_attr(relax_web, inline(never))]
 #[cfg_attr(not(relax_web), inline)]
-fn raw_dealloc<A: Allocator>(ptr: NonNull<u8>, layout: Layout, alloc: &A) {
+pub(crate) unsafe fn raw_dealloc<A: Allocator>(ptr: NonNull<u8>, layout: Layout, alloc: &A) {
     if layout.size() != 0 {
         // SAFETY: the buffer still has its original layout and allocator.
         unsafe { alloc.deallocate(ptr, layout) }
@@ -155,6 +164,7 @@ fn raw_dealloc<A: Allocator>(ptr: NonNull<u8>, layout: Layout, alloc: &A) {
 /// (RawVecInner::finish_grow): the allocator's error is an AllocError of the new layout.
 /// # Safety: `cap` is zero or `ptr` is allocated by `alloc` for `cap` elements
 /// of this layout. `new_cap` is greater than `cap`.
+#[relax(hot)]
 #[inline(never)]
 pub(crate) unsafe fn raw_grow_to<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut Cap, new_cap: usize, elem: Layout, alloc: &A) -> Result<(), TryReserveError> {
     let new_layout = raw_array(elem, new_cap)?;
@@ -162,7 +172,7 @@ pub(crate) unsafe fn raw_grow_to<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut 
         alloc.allocate(new_layout)
     } else {
         // the current allocation's layout was valid when it was made
-        let old = unsafe { Layout::from_size_align_unchecked(elem.size() * cap.get(), elem.align()) };
+        let old = unsafe { buffer_layout(cap.get(), elem) };
         unsafe { alloc.grow(*ptr, old, new_layout) }
     };
     match memory {
@@ -189,6 +199,7 @@ pub(crate) fn handle_error(e: TryReserveError) -> ! {
 
 /// Room for `additional` more after `len`, growing amortized (doubling, at least the minimum
 /// non-zero capacity), as RawVecInner::grow_amortized.
+#[relax(hot)]
 #[inline(never)]
 fn raw_reserve<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut Cap, len: usize, additional: usize, elem: Layout, alloc: &A) -> Result<(), TryReserveError> {
     if elem.size() == 0 {
@@ -225,6 +236,7 @@ fn raw_reserve_or_abort<A: Allocator>(ptr: &mut NonNull<u8>, cap: &mut Cap, len:
     }
 }
 
+#[relax(hot)]
 #[inline(never)]
 fn raw_alloc_zeroed(elem: Layout, n: usize) -> NonNull<u8> {
     let layout = match raw_array(elem, n) {
@@ -237,6 +249,7 @@ fn raw_alloc_zeroed(elem: Layout, n: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p) }
 }
 
+#[relax(hot)]
 #[inline(never)]
 unsafe fn raw_fill_doubling(start: *mut u8, size: usize, n: usize) {
     let end = n * size;
@@ -312,12 +325,6 @@ impl<T> Vec<T> {
         let (ptr, len, capacity) = self.into_raw_parts();
         // a Vec's pointer is never null
         (unsafe { NonNull::new_unchecked(ptr) }, len, capacity)
-    }
-
-    /// The layout of an existing buffer of `cap` elements (real alloc's RawVecInner::current_memory:
-    /// the buffer was allocated with it, so its size cannot overflow -- no check, no panic path)
-    pub(crate) fn current_layout(cap: usize) -> Layout {
-        unsafe { Layout::from_size_align_unchecked(cap.wrapping_mul(crate::mem::size_of::<T>()), crate::mem::align_of::<T>()) }
     }
 }
 
@@ -596,8 +603,10 @@ impl<T, A: Allocator> Vec<T, A> {
             #[cold]
             fn drop(&mut self) {
                 let remaining = self.original_len - self.read;
+                // SAFETY: the elements from `read` on were not visited, and the slots from `write` up
+                // to them are holes.
                 unsafe {
-                    im::copy(im::ptr_add(self.v.ptr.as_ptr() as *const T, self.read), im::ptr_add_mut(self.v.ptr.as_ptr(), self.write), remaining);
+                    raw_shift(self.v.ptr.as_ptr() as *mut u8, self.read, self.write, remaining, crate::mem::size_of::<T>());
                     self.v.set_len(self.write + remaining);
                 }
             }
@@ -818,10 +827,17 @@ impl<T, A: Allocator> Vec<T, A> {
         let mut f = f;
         let len = self.len;
         if new_len > len {
-            self.reserve(new_len - len);
-            while self.len < new_len {
+            let n = new_len - len;
+            self.reserve(n);
+            // SAFETY: reserve(n) left room for n elements after len.
+            let dst = unsafe { im::ptr_add_mut(self.ptr.as_ptr(), len) };
+            let mut guard = SetLenOnDrop { len: &mut self.len, local_len: 0 };
+            while guard.local_len < n {
                 let v = f();
-                self.push(v);
+                // SAFETY: the reserved tail covers n writes. If f panics
+                // the guard publishes exactly the initialized prefix.
+                unsafe { im::ptr_write(im::ptr_add_mut(dst, guard.local_len), v) };
+                guard.local_len += 1;
             }
         } else {
             self.truncate(new_len);
@@ -898,7 +914,7 @@ impl<T: Clone, A: Allocator> Vec<T, A> {
         }
     }
 
-    #[cfg_attr(not(relax_web), inline)]
+    #[cfg_attr(not(relax_web), inline(always))]
     pub fn extend_from_slice(&mut self, other: &[T]) {
         if unsafe { im::is_copy::<T>() } {
             // SAFETY: the borrow of self is exclusive and T is Copy.
@@ -909,25 +925,35 @@ impl<T: Clone, A: Allocator> Vec<T, A> {
     }
 
     fn extend_from_clones(&mut self, other: &[T]) {
-        self.reserve(other.len());
-        let mut i = 0;
-        while i < other.len() {
-            unsafe { im::ptr_write(im::ptr_add_mut(self.ptr.as_ptr(), self.len), other[i].clone()) };
-            self.len += 1;
-            i += 1;
+        let n = other.len();
+        self.reserve(n);
+        // SAFETY: as in clone_elements: n readable elements, and room for n after len.
+        unsafe { self.clone_elements(im::slice_ptr(other), n) }
+    }
+
+    /// Appends clones of the `n` elements at `src`; if a clone panics, those written stay.
+    /// # Safety: `src` is valid for `n` elements the new tail does not overlap, and the
+    /// buffer has room for `n` more.
+    unsafe fn clone_elements(&mut self, src: *const T, n: usize) {
+        let dst = im::ptr_add_mut(self.ptr.as_ptr(), self.len);
+        if im::is_copy::<T>() {
+            im::copy_nonoverlapping(src, dst, n);
+            self.len += n;
+            return;
+        }
+        let mut guard = SetLenOnDrop { len: &mut self.len, local_len: 0 };
+        while guard.local_len < n {
+            let v = (*im::ptr_add(src, guard.local_len)).clone();
+            im::ptr_write(im::ptr_add_mut(dst, guard.local_len), v);
+            guard.local_len += 1;
         }
     }
 
     pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
         let (start, end) = crate::slice::range(&src, self.len);
         self.reserve(end - start);
-        let mut i = start;
-        while i < end {
-            let v = unsafe { (*im::ptr_add(self.ptr.as_ptr() as *const T, i)).clone() };
-            unsafe { im::ptr_write(im::ptr_add_mut(self.ptr.as_ptr(), self.len), v) };
-            self.len += 1;
-            i += 1;
-        }
+        // SAFETY: start..end is initialized and below len, and the reserve left room for it.
+        unsafe { self.clone_elements(im::ptr_add(self.ptr.as_ptr() as *const T, start), end - start) }
     }
 }
 
@@ -975,11 +1001,11 @@ fn primitive_is_zero<T>(v: &T) -> bool {
     }
 }
 
-/// extend_with's length guard (real alloc's SetLenOnDrop): the elements written so far count
-/// even if a clone panics.
-struct SetLenOnDrop<'a> {
-    len: &'a mut usize,
-    local_len: usize,
+/// The length guard of a loop that writes the tail in place (real alloc's SetLenOnDrop): the
+/// elements written so far count even if making the next one panics.
+pub(crate) struct SetLenOnDrop<'a> {
+    pub(crate) len: &'a mut usize,
+    pub(crate) local_len: usize,
 }
 
 impl<'a> Drop for SetLenOnDrop<'a> {
@@ -988,21 +1014,30 @@ impl<'a> Drop for SetLenOnDrop<'a> {
     }
 }
 
+/// A slice drop destroys the remaining elements even on unwind. Keep
+/// the allocation guard alive until the slice has finished dropping.
+/// # Safety: `ptr` must own the initialized range of `len` elements.
+#[relax(hot)]
+#[inline(never)]
+unsafe fn drop_elements<T, Guard>(ptr: *mut T, len: usize, _guard: Guard) {
+    // SAFETY: the caller has transferred this range to the slice drop.
+    unsafe { im::drop_in_place(im::slice_from_raw_mut(ptr, len) as *mut [T]); }
+}
+
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
     fn drop(&mut self) {
         // library/alloc/src/vec/mod.rs: Vec::drop leaves deallocation to RawVec's
         // field drop, including on unwind. A zero-sized layout has no allocation.
+        // SAFETY: cap is the buffer's stored capacity, zero for a ZST.
+        let layout = unsafe { buffer_layout(self.cap.get(), Layout::new::<T>()) };
         if !crate::mem::needs_drop::<T>() {
-            raw_dealloc(self.ptr.cast::<u8>(), Vec::<T>::current_layout(self.cap.get()), &self.alloc);
+            // SAFETY: the vector owns this block and no element needs dropping.
+            unsafe { raw_dealloc(self.ptr.cast::<u8>(), layout, &self.alloc) };
             return;
         }
-        let _guard = heap::DeallocGuard { ptr: self.ptr.cast::<u8>(), layout: Vec::<T>::current_layout(self.cap.get()), alloc: &self.alloc };
-        // SAFETY: the initialized prefix belongs to the vector. A single
-        // slice drop also destroys the remaining elements on unwind.
-        unsafe {
-            let s = im::slice_from_raw_mut(self.ptr.as_ptr(), self.len) as *mut [T];
-            im::drop_in_place(s);
-        }
+        let guard = heap::DeallocGuard { ptr: self.ptr.cast::<u8>(), layout, alloc: &self.alloc };
+        // SAFETY: the initialized prefix belongs to the vector.
+        unsafe { drop_elements(self.ptr.as_ptr(), self.len, guard); }
     }
 }
 
@@ -1338,6 +1373,8 @@ impl<'a, T: Clone, const N: usize> From<&'a [T; N]> for Cow<'a, [T]> {
 }
 
 impl<T> FromIterator<T> for Vec<T> {
+    // Nearly every iterator type is collected at one site: a second function per type otherwise.
+    #[inline(always)]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> {
         let mut v = Vec::new();
         v.extend(iter);
@@ -1357,21 +1394,19 @@ macro_rules! extend_trusted {
         // SAFETY: reserve(n) left room for n elements after len.
         let dst = unsafe { im::ptr_add_mut($vec.ptr.as_ptr(), $vec.len) };
         let mut guard = SetLenOnDrop { len: &mut $vec.len, local_len: 0 };
+        // Never ask past the promised items: a zip's next would take one more from its left side.
         while guard.local_len < n {
-            match $iter.next() {
-                Some($x) => {
-                    // SAFETY: the reserved tail covers n writes. On panic
-                    // the guard publishes exactly the initialized prefix.
-                    unsafe { im::ptr_write(im::ptr_add_mut(dst, guard.local_len), $item) };
-                    guard.local_len += 1;
-                }
-                None => break,
-            }
+            let Some($x) = $iter.next() else { break };
+            // SAFETY: the reserved tail covers n writes. On panic the guard publishes exactly
+            // the initialized prefix.
+            unsafe { im::ptr_write(im::ptr_add_mut(dst, guard.local_len), $item) };
+            guard.local_len += 1;
         }
     }};
 }
 
 impl<T, A: Allocator> Extend<T> for Vec<T, A> {
+    #[relax(hot)]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let mut iter = iter.into_iter();
         // real alloc's SpecExtend: a TrustedLen iterator takes extend_trusted (its size hint is
@@ -1381,8 +1416,8 @@ impl<T, A: Allocator> Extend<T> for Vec<T, A> {
             extend_trusted!(self, iter, x => x);
             return;
         }
-        let (lower, _) = iter.size_hint();
-        self.reserve(lower);
+        // The hint is read only when full, so after an item: flatten's leaves out its first list
+        // before that.
         while let Some(x) = iter.next() {
             if self.len == self.capacity() {
                 let (lower, _) = iter.size_hint();

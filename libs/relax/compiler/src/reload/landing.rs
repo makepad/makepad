@@ -7,20 +7,25 @@ use super::*;
 /// The program announced it can restart with its state (std::relax::restart_supported).
 pub(super) static RESTART_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Why this process's unit cannot be trusted (None: it can): a compiler panic inside an edit's
-/// transaction, or an internal compiler error at a call after edits. No edit applies to it again:
+/// The units (by address) that cannot be trusted, and why: a compiler panic inside an edit's
+/// transaction, or an internal compiler error at a call after edits. No edit applies to one again:
 /// the recovery is a next run (run_end::restart: the same sources, the warm cache, the app's state
 /// when it left one).
-pub(super) static UNIT_SUSPECT: relax_session::sync::Mutex<Option<String>> = relax_session::sync::Mutex::new(None);
+pub(super) static UNIT_SUSPECT: relax_session::sync::Mutex<Vec<(usize, String)>> = relax_session::sync::Mutex::new(Vec::new());
 
-pub(crate) fn mark_unit_suspect(why: &str) {
+pub(crate) fn mark_unit_suspect(up: *const Unit, why: &str) {
     let _k = crate::zone_alloc::kept();
     let mut s = UNIT_SUSPECT.lock().unwrap_or_else(|e| e.into_inner());
-    if s.is_none() { *s = Some(why.lines().next().unwrap_or("").to_string()); }
+    if s.iter().all(|(u, _)| *u != up as usize) { s.push((up as usize, why.lines().next().unwrap_or("").to_string())); }
 }
 
-pub(crate) fn unit_suspect() -> Option<String> {
-    UNIT_SUSPECT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn unit_suspect(up: *const Unit) -> Option<String> {
+    UNIT_SUSPECT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(u, _)| *u == up as usize).map(|(_, why)| why.clone())
+}
+
+/// `up` goes: another unit may take its address.
+pub(crate) fn forget_suspect(up: *const Unit) {
+    UNIT_SUSPECT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, _)| *u != up as usize);
 }
 
 /// A restart is due (an edit needs one); the program polls this at its safe point.
@@ -177,7 +182,7 @@ pub(crate) fn landing_held() -> usize {
 /// Whether the change of `path` waits: it says what a held landing wrote there. Its stamp stays,
 /// so the scan after `hold off` sees it changed. Once `settled` (the save's quiet window is over)
 /// on other text, the file is the person's: it is held no more.
-pub(super) fn held_back(path: &str, settled: bool) -> bool {
+pub(crate) fn held_back(path: &str, settled: bool) -> bool {
     let key = crate::vfs::normalize_path(path);
     let Some((landed, _, take)) = LANDING_HOLD.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() else { return false };
     if crate::vfs::read_unheld(path).ok().map(|data| crate::vfs::blob_oid(&data)) != landed {
@@ -202,7 +207,7 @@ pub(super) fn held_back(path: &str, settled: bool) -> bool {
 pub(super) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&RESTART_SUPPORTED, std::sync::atomic::AtomicBool::new(false));
-    reset(&UNIT_SUSPECT, relax_session::sync::Mutex::new(None));
+    reset(&UNIT_SUSPECT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&RESTART_REQUESTED, std::sync::atomic::AtomicBool::new(false));
     reset(&RESTART_ANYWAY, std::sync::atomic::AtomicBool::new(false));
     reset(&PINNED, std::sync::atomic::AtomicBool::new(false));

@@ -21,25 +21,21 @@ fn archive(rel: &Path) -> bool {
     rel.parent() == Some(Path::new(BUILD_ARCHIVES)) && rel.file_name().and_then(|s| s.to_str()).is_some_and(is_input_hash)
 }
 
-pub(super) fn check_root(root: &Path, rel: &Path) -> Result<(), i32> {
-    if !rel.as_os_str().is_empty() && !scratch(rel) && !control(rel) && rel != Path::new("bin") && !command(rel)
-        && rel != Path::new(BUILD_ARCHIVES) && !archive(rel) {
-        return Err(EACCES);
-    }
-    if !fs::symlink_metadata(root).map_err(|e| errno(&e))?.is_dir() {
-        return Err(EACCES);
-    }
-    Ok(())
+/// Whether the guest may name `rel` at all.
+pub(super) fn visible(rel: &Path) -> bool {
+    rel.as_os_str().is_empty() || scratch(rel) || control(rel) || rel == Path::new("bin") || command(rel)
+        || rel == Path::new(BUILD_ARCHIVES) || archive(rel)
 }
 
-pub(super) fn check_entry(root: &Path, path: &Path) -> Result<(), i32> {
+pub(super) fn check_root(root: &Path, rel: &Path) -> Result<fs::Metadata, i32> {
+    if !visible(rel) { return Err(EACCES); }
+    host_meta(root)?.ok_or(ENOENT).and_then(|m| if m.is_dir() { Ok(m) } else { Err(EACCES) })
+}
+
+pub(super) fn check_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, i32> {
     // Neither links into hidden host files nor links out of the share are
     // valid. A missing leaf is fine for create and for a not-yet-sent tell.
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(errno(&e)),
-    };
+    let Some(meta) = host_meta(path)? else { return Ok(None) };
     if !meta.is_dir() && !meta.is_file() {
         return Err(EACCES);
     }
@@ -51,13 +47,16 @@ pub(super) fn check_entry(root: &Path, path: &Path) -> Result<(), i32> {
     if path.parent() == Some(root) && meta.is_file() != control(rel) || (command(rel) || archive(rel)) && !meta.is_file() {
         return Err(EACCES);
     }
-    Ok(())
+    Ok(Some(meta))
 }
 
 #[derive(Default)]
 struct Binding {
     inode_base: u64,
     fs: Option<WorkspaceFs>,
+    limits: handles::LeaseLimits,
+    /// Free and total bytes where the lease directories are, when the host can tell.
+    host_space: Option<fn() -> Option<(u64, u64)>>,
 }
 
 /// One handle per boot or template clone. Linux can mount the empty root
@@ -66,6 +65,16 @@ struct Binding {
 pub struct LeaseMount(Arc<Mutex<Binding>>);
 
 impl LeaseMount {
+    #[cfg(test)]
+    fn limited(limits: handles::LeaseLimits) -> Self {
+        Self(Arc::new(Mutex::new(Binding { limits, ..Binding::default() })))
+    }
+
+    /// How the guest's `statfs` learns what the host has left: `query` gives free and total bytes.
+    pub fn report_host_space(&self, query: fn() -> Option<(u64, u64)>) {
+        self.0.lock().unwrap().host_space = Some(query);
+    }
+
     pub fn bind(&self, root: &Path) -> io::Result<()> {
         if !fs::symlink_metadata(root)?.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "invalid lease root"));
@@ -84,6 +93,7 @@ impl LeaseMount {
             return Err(io::Error::other("lease inode space exhausted"));
         }
         fs.last_ino = binding.inode_base.max(FS_ROOT_INO);
+        fs.usage.limits = binding.limits;
         binding.fs = Some(fs);
         Ok(())
     }
@@ -120,13 +130,7 @@ impl WorkspaceFs {
         let rel = self.child(parent, name)?;
         self.jail.writable(&rel)?;
         if self.getattr(parent)?.mode & S_IFMT != S_IFDIR { return Err(ENOTDIR); }
-        let path = self.jail.resolve(&rel)?;
-        if self.inos.contains_key(&rel) { return Err(EEXIST); }
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(EEXIST),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(errno(&e)),
-        }
+        if self.jail.walk(&rel)?.1.is_some() || self.inos.contains_key(&rel) { return Err(EEXIST); }
         let ino = self.ino(&rel)?;
         let node = self.nodes.get_mut(&ino).unwrap();
         node.backing = backing;
@@ -154,8 +158,37 @@ impl LeaseFs {
 }
 
 impl FsBackend for LeaseFs {
-    fn cache_valid_s(&self) -> u64 {
-        0
+    /// Only the guest changes names and attributes in the scratch folders. The host appends to
+    /// the streams and fills the rest while the guest looks.
+    fn cache_valid_s(&self, ino: u64) -> u64 {
+        self.with(|fs| fs.path(ino).map(|p| u64::from(scratch(&p)))).unwrap_or(0)
+    }
+
+    fn stat_fs(&mut self) -> FsStat {
+        let (limit, query, room, nodes) = {
+            let binding = self.mount.0.lock().unwrap();
+            let fs = binding.fs.as_ref().filter(|_| binding.inode_base == self.inode_base);
+            let (room, nodes) = fs.map_or((0, MAX_INODES), |fs| (fs.usage.room(), fs.nodes.len()));
+            (binding.limits.bytes, binding.host_space, room, nodes)
+        };
+        // The host's store has locks of its own: it is asked without the lease's.
+        let (host_free, host_total) = query.and_then(|query| query()).unwrap_or((u64::MAX, u64::MAX));
+        let bytes = limit.min(host_total);
+        // What the lease may still add, or what the host has left if that is less. A guest that
+        // removed files it did not write may add more than the limit, but no more is ever shown.
+        FsStat { bytes, free: room.min(host_free).min(bytes), files: MAX_INODES as u64, files_free: MAX_INODES.saturating_sub(nodes) as u64 }
+    }
+
+    /// A lease has no hard links: the host cannot tell a second name the guest made from one that
+    /// leads to a file outside of the lease, so it refuses every file with two (`check_entry`).
+    /// `EPERM` is what `link(2)` says of such a file system, and callers copy instead.
+    fn link(&mut self, ino: u64, parent: u64, name: &[u8]) -> Result<FsAttr, i32> {
+        self.with(|fs| {
+            let rel = fs.child(parent, name)?;
+            fs.jail.writable(&rel)?;
+            fs.jail.writable(&fs.path(ino)?)?;
+            Err(EPERM)
+        })
     }
 
     fn host_stream(&self, ino: u64) -> bool {
@@ -164,18 +197,16 @@ impl FsBackend for LeaseFs {
 
     fn open(&mut self, ino: u64) -> Result<(), i32> {
         self.with(|fs| {
-            let node = fs.nodes.get_mut(&ino).ok_or(ENOENT)?;
+            let node = fs.nodes.get(&ino).ok_or(ENOENT)?;
             if node.guest_only() { return Err(EBADF); }
-            if matches!(node.backing, Backing::Host) {
-                let path = node.path.as_deref().ok_or(ENOENT)?;
-                // Host streams follow the current name on every read. Only
-                // scratch files can be kept open for guest changes.
-                if scratch(path) {
-                    fs.jail.writable(path)?;
-                    node.backing = Backing::Open(OpenOptions::new().read(true).write(true).open(fs.jail.resolve(path)?).map_err(|e| errno(&e))?);
-                }
+            let opens = node.opens.checked_add(1).ok_or(ENFILE)?;
+            // Host streams follow the current name on every read. Only
+            // scratch files can be kept open for guest changes.
+            if matches!(node.backing, Backing::Host) && scratch(node.path.as_deref().ok_or(ENOENT)?) {
+                let file = fs.open_scratch(ino)?;
+                fs.hold(ino, file);
             }
-            node.opens = node.opens.checked_add(1).ok_or(ENFILE)?;
+            fs.nodes.get_mut(&ino).unwrap().opens = opens;
             Ok(())
         })
     }
@@ -185,7 +216,7 @@ impl FsBackend for LeaseFs {
             let node = fs.nodes.get_mut(&ino).ok_or(ENOENT)?;
             node.opens = node.opens.checked_sub(1).ok_or(EBADF)?;
             if node.opens == 0 {
-                node.backing = Backing::Host;
+                fs.drop_handle(ino);
                 fs.reap(ino);
             }
             Ok(())
@@ -300,11 +331,9 @@ impl FsBackend for LeaseFs {
         self.with(|fs| {
             let node = fs.nodes.get(&ino).ok_or(ENOENT)?;
             if node.opens == 0 { return Err(EBADF); }
-            if let Backing::Open(file) = &node.backing {
-                if node.path.is_some() {
-                    file.sync_all().map_err(|e| errno(&e))?;
-                }
-            }
+            if node.path.is_none() || !node.unsynced { return Ok(()); }
+            if let Some(file) = fs.handle(ino)? { file.sync_all().map_err(|e| errno(&e))?; }
+            fs.nodes.get_mut(&ino).unwrap().unsynced = false;
             Ok(())
         })
     }
@@ -313,6 +342,156 @@ impl FsBackend for LeaseFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_mount(name: &str, limits: handles::LeaseLimits) -> (PathBuf, LeaseMount, LeaseFs, u64) {
+        let root = std::env::temp_dir().join(format!("vmm-lease-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let mount = LeaseMount::limited(limits);
+        mount.bind(&root).unwrap();
+        let mut dev = mount.fs();
+        let tmp = dev.lookup(1, b"tmp").unwrap().ino;
+        (root, mount, dev, tmp)
+    }
+
+    #[test]
+    fn a_guest_holding_many_files_keeps_few_host_handles() {
+        const CAP: usize = 48;
+        let (root, mount, mut dev, tmp) = scratch_mount("handles", handles::LeaseLimits { files: CAP, ..Default::default() });
+        let held = || mount.0.lock().unwrap().fs.as_ref().unwrap().usage.open_files();
+        let name = |i: usize| format!("f{i}").into_bytes();
+        let files: Vec<u64> = (0..1200).map(|i| {
+            let ino = dev.create(tmp, &name(i), 0o644).unwrap().ino;
+            dev.write(ino, 0, &name(i)).unwrap();
+            assert!(held() <= CAP);
+            ino
+        }).collect();
+        // Parked files read, grow and sync as if they had stayed open, also under a new name.
+        dev.rename(tmp, b"f1", tmp, b"moved", 0).unwrap();
+        for (i, &ino) in files.iter().enumerate() {
+            dev.write(ino, 8, b"!").unwrap();
+            assert!(dev.read(ino, 0, 64).unwrap().starts_with(&name(i)));
+            assert!(held() <= CAP);
+        }
+        dev.flush(files[1]).unwrap();
+        assert_eq!(dev.getattr(files[1]).unwrap().size, 9);
+        // Unlinked or replaced while parked: still readable, and never closed behind the guest.
+        dev.unlink(tmp, b"f2").unwrap();
+        dev.rename(tmp, b"f3", tmp, b"f4", 0).unwrap();
+        for i in 5..CAP + 3 { dev.unlink(tmp, &name(i)).unwrap(); }
+        assert_eq!(dev.unlink(tmp, b"f1000"), Err(ENFILE));
+        assert_eq!(dev.create(tmp, b"more", 0o644), Err(ENFILE));
+        assert_eq!(held(), CAP);
+        for i in [2, 4, CAP + 2] { assert!(dev.read(files[i], 0, 64).unwrap().starts_with(&name(i))); }
+        for &ino in &files { dev.release(ino).unwrap(); }
+        assert_eq!(held(), 0);
+        dev.create(tmp, b"more", 0o644).unwrap();
+        mount.release();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lease_past_its_bytes_gets_enospc_and_removal_gives_them_back() {
+        let (root, mount, mut dev, tmp) = scratch_mount("bytes", handles::LeaseLimits { bytes: 1000, ..Default::default() });
+        fs::write(root.join("tmp/host"), [0; 500]).unwrap();
+        let a = dev.create(tmp, b"a", 0o644).unwrap().ino;
+        dev.write(a, 0, &[1; 600]).unwrap();
+        dev.write(a, 0, &[2; 600]).unwrap();
+        assert_eq!(dev.write(a, 600, &[1; 401]), Err(ENOSPC));
+        assert_eq!(dev.write(a, u64::MAX, b"x"), Err(EINVAL));
+        assert_eq!(dev.truncate(a, 1001), Err(ENOSPC));
+        assert_eq!(dev.truncate(a, 1000).unwrap().size, 1000);
+        let b = dev.create(tmp, b"b", 0o644).unwrap().ino;
+        assert_eq!(dev.write(b, 0, b"x"), Err(ENOSPC));
+        // What the guest holds open is still there after the unlink, until it closes it.
+        dev.unlink(tmp, b"a").unwrap();
+        assert_eq!(dev.write(b, 0, b"x"), Err(ENOSPC));
+        dev.release(a).unwrap();
+        dev.write(b, 0, &[1; 1000]).unwrap();
+        dev.release(b).unwrap();
+        dev.unlink(tmp, b"host").unwrap();
+        let c = dev.create(tmp, b"c", 0o644).unwrap().ino;
+        dev.write(c, 0, &[1; 500]).unwrap();
+        dev.release(c).unwrap();
+        dev.rename(tmp, b"c", tmp, b"b", 0).unwrap();
+        let d = dev.create(tmp, b"d", 0o644).unwrap().ino;
+        dev.write(d, 0, &[1; 1000]).unwrap();
+        assert_eq!(dev.truncate(d, 1001), Err(ENOSPC));
+        mount.release();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lease_never_shows_more_free_than_it_holds_and_asks_the_host_unlocked() {
+        thread_local!(static ASKED: std::cell::RefCell<Option<LeaseMount>> = const { std::cell::RefCell::new(None) });
+        let (root, mount, mut dev, tmp) = scratch_mount("statfs", handles::LeaseLimits { bytes: 1000, ..Default::default() });
+        let space = |dev: &mut LeaseFs| { let s = dev.stat_fs(); (s.free, s.bytes) };
+        fs::write(root.join("tmp/host"), [0; 500]).unwrap();
+        let a = dev.create(tmp, b"a", 0o644).unwrap().ino;
+        dev.write(a, 0, &[1; 300]).unwrap();
+        assert_eq!(space(&mut dev), (700, 1000));
+        // The guest removes more than it wrote.
+        dev.unlink(tmp, b"host").unwrap();
+        assert_eq!(space(&mut dev), (1000, 1000));
+        ASKED.set(Some(mount.clone()));
+        mount.report_host_space(|| ASKED.with_borrow(|mount| {
+            assert!(mount.as_ref().unwrap().0.try_lock().is_ok(), "the host is asked under the lease's lock");
+            Some((900, 800))
+        }));
+        assert_eq!(space(&mut dev), (800, 800));
+        mount.report_host_space(|| Some((200, 5000)));
+        assert_eq!(space(&mut dev), (200, 1000));
+        mount.release();
+        assert_eq!(space(&mut dev), (0, 1000));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_scratch_name_costs_one_walk_and_keeps_its_inode() {
+        let (root, mount, mut dev, tmp) = scratch_mount("walks", handles::LeaseLimits::default());
+        let dir = dev.mkdir(tmp, b"d", 0o755).unwrap().ino;
+        fn lookups<R>(change: impl FnOnce() -> R) -> (usize, R) {
+            let before = HOST_LOOKUPS.get();
+            let out = change();
+            (HOST_LOOKUPS.get() - before, out)
+        }
+        // The lease root, `tmp`, `d`, and the name itself where the operation has to know what it is.
+        assert_eq!(lookups(|| dev.lookup(dir, b"a")), (4, Err(ENOENT)));
+        let (n, file) = lookups(|| dev.create(dir, b"a", 0o644).unwrap().ino);
+        assert_eq!(n, 3);
+        let unsynced = |ino| mount.0.lock().unwrap().fs.as_ref().unwrap().nodes[&ino].unsynced;
+        assert_eq!(lookups(|| dev.write(file, 0, b"held")), (0, Ok(4)));
+        assert!(unsynced(file));
+        assert_eq!(lookups(|| dev.flush(file)), (0, Ok(())));
+        assert!(!unsynced(file), "the next close has nothing to sync");
+        assert_eq!(lookups(|| dev.rename(dir, b"a", dir, b"b", RENAME_NOREPLACE)), (8, Ok(())));
+        assert_eq!(dev.lookup(dir, b"b").unwrap().ino, file);
+        assert_eq!(dev.lookup(dir, b"a"), Err(ENOENT));
+        assert_eq!(dev.read(file, 0, 8).unwrap(), b"held");
+        assert_eq!(lookups(|| dev.unlink(dir, b"b")), (4, Ok(())));
+        assert_eq!(lookups(|| dev.mkdir(dir, b"e", 0o755).is_ok()), (3, true));
+        for i in 0..8 { fs::write(root.join(format!("tmp/d/{i}")), b"").unwrap(); }
+        let (n, entries) = lookups(|| dev.readdir(dir).unwrap().len());
+        assert_eq!((n, entries), (3 + 9, 9), "the folder once, then each entry");
+        mount.release();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_is_a_host_link_is_never_followed_by_create() {
+        let (root, mount, mut dev, tmp) = scratch_mount("planted", handles::LeaseLimits::default());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../log", root.join("tmp/dangling")).unwrap();
+            assert_eq!(dev.create(tmp, b"dangling", 0o644), Err(EEXIST));
+            assert_eq!(dev.mkdir(tmp, b"dangling", 0o755), Err(EEXIST));
+            assert_eq!(dev.rename(tmp, b"dangling", tmp, b"mine", 0), Err(EACCES));
+        }
+        assert_eq!(dev.create(tmp, &[b'n'; 256], 0o644), Err(EACCES));
+        assert!(!root.join("log").exists());
+        mount.release();
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn lease_only_exposes_scratch_children_and_retires_device_handles() {

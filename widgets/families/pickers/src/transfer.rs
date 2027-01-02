@@ -639,10 +639,10 @@ impl Widget for Transfer {
         if self.searchable {
             // Drawn here rather than by a container, so nothing else puts
             // them in the tree and a host can reach ids!(transfer.left_search).
-            cx.widget_tree_insert_child(self.uid, live_id!(left_search), self.left_search.clone());
+            cx.widget_tree_insert_child(self.uid, id!(left_search), self.left_search.clone());
             cx.widget_tree_insert_child(
                 self.uid,
-                live_id!(right_search),
+                id!(right_search),
                 self.right_search.clone(),
             );
             let _ = self.left_search.draw_walk(
@@ -667,6 +667,10 @@ impl Widget for Transfer {
     fn set_disabled(&mut self, cx: &mut Cx, disabled: bool) {
         self.left_search.set_disabled(cx, disabled);
         self.right_search.set_disabled(cx, disabled);
+    }
+
+    fn disabled(&self, cx: &Cx) -> bool {
+        self.left_search.disabled(cx)
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

@@ -17,8 +17,7 @@ fn options() -> relax_session::Options {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(p, q): t_m = q + m * 97 (m < T, all live); two rounds of acc = rotl(acc ^ t_m, 5) over every
@@ -27,8 +26,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> (Func, VReg) {
     let mut f = Func::new("spilled_base_reuse".into(), 0);
     let (p, q) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, q];
-    f.rets = vec![Cls::I];
+    f.set_params([p, q]);
+    f.set_rets([Cls::I]);
     let b0 = f.block();
     let t: Vec<VReg> = (0..T).map(|_| f.vreg(Cls::I)).collect();
     for m in 0..T {
@@ -52,7 +51,7 @@ fn build() -> (Func, VReg) {
     push(&mut f, b0, Inst::IBin(IOp::Add, W, ab, a, b7));
     push(&mut f, b0, Inst::IBin(IOp::Add, W, acc, acc, ab));
     round(&mut f);
-    f.blocks[b0 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b0 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     (f, p)
 }

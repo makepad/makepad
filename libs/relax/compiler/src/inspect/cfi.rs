@@ -21,6 +21,7 @@ pub struct Regs {
     pub r15: u64,
 }
 
+#[derive(PartialEq)]
 struct Module {
     lo: u64,
     hi: u64,
@@ -80,6 +81,9 @@ fn refresh_index() {
     let mut mods: Vec<Module> = Vec::new();
     unsafe { dl_iterate_phdr(cb, &mut mods as *mut Vec<Module> as *mut u8) };
     mods.sort_unstable_by_key(|m| m.lo);
+    let now = INDEX.load(Acquire);
+    // SAFETY: a published index is never freed.
+    if !now.is_null() && unsafe { &*now }.mods == mods { return; }
     INDEX.store(Box::into_raw(Box::new(Index { mods })), Release);
 }
 
@@ -562,9 +566,9 @@ fn call_reaches(ret: u64, lo: u64, hi: u64, read: &dyn Fn(u64) -> Option<u64>) -
         let call = ret.wrapping_sub(if extended { 3 } else { 2 });
         let rex = if extended { 0x4c } else { 0x48 };
         let modrm = ((b[7] & 7) << 3) | 5;
-        // 32 bytes leaves room around the observed 13-byte sequence for argument setup.
+        // 64 bytes leaves room for the argument setup and hoisted loads before the call (46 bytes seen).
         // A pattern inside another instruction is accepted only if its target names this very function.
-        let load = (7..=32).find_map(|back| {
+        let load = (7..=64).find_map(|back| {
             let at = call.wrapping_sub(back);
             let w = read(at)?.to_le_bytes();
             if w[0] != rex || !matches!(w[1], 0x8b | 0x8d) || w[2] != modrm {
@@ -596,9 +600,7 @@ fn call_reaches(ret: u64, lo: u64, hi: u64, read: &dyn Fn(u64) -> Option<u64>) -
 /// Where a stub at `t` jumps:
 /// - `[endbr64] [bnd] jmp [rip + disp]` (a PLT entry, a veneer);
 /// - `jmp rel32` (a JIT slot's thunk head: to the code, or to its table path);
-/// - `mov rax, slot; jmp [rax]` (that table path: the slot's word);
-/// - `mov rax, counter; sub qword [rax], imm32; jle hot; jmp rel32` or `...; mov r11, code;
-///   jmp r11` (a tier-up count stub, relax_backend x64::count_stub: on to the code).
+/// - `mov rax, slot; jmp [rax]` (that table path: the slot's word).
 /// (`mov reg, imm` in each form the backend's mov_ri gives a nonzero value: `mov_imm`)
 fn jump_stub_target(t: u64, read: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
     let rel32 = |at: u64, b: &[u8]| at.wrapping_add(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64 as u64);
@@ -616,16 +618,7 @@ fn jump_stub_target(t: u64, read: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
         if next[0] == 0xff && next[1] == 0x20 {
             return read(imm);
         }
-        if next[..3] != [0x48, 0x81, 0x28] || next[7] != 0x7e {
-            return None;
-        }
-        let jmp = read(at.wrapping_add(9))?.to_le_bytes();
-        if jmp[0] == 0xe9 {
-            return Some(rel32(at.wrapping_add(14), &jmp[1..5]));
-        }
-        let (11, code, len) = mov_imm(at.wrapping_add(9), read)? else { return None };
-        let far = read(at.wrapping_add(9 + len))?.to_le_bytes();
-        return (far[..3] == [0x41, 0xff, 0xe3]).then_some(code);
+        return None;
     }
     let skip = (w[0] == 0xf2) as usize;
     if w[skip] != 0xff || w[skip + 1] != 0x25 {
@@ -911,29 +904,19 @@ mod frame_of_its_call_tests {
         assert_eq!(call_reaches(other_ret, FUNC.0, FUNC.1, &read), Ok(false), "the nearer load into rax names another function");
 
         // a JIT call: the slot's thunk (relax_backend's own encodings), its head straight to the
-        // code, or to its table path, whose word names a count stub that goes on to the code
-        use relax_backend::x64::{count_stub, thunk, thunk_head};
+        // code, or to its table path, whose word names the code
+        use relax_backend::x64::{thunk, thunk_head};
         let thunk_at = 0x6000u64;
         let mut direct = thunk(0x6800);
         direct[..8].copy_from_slice(&thunk_head(thunk_at, FUNC.0).to_le_bytes());
         let read = memory(&[stack(&[0xa000, ret, 0]), call_to(ret, thunk_at), (thunk_at, direct)]);
         assert_eq!(rbp_of_its_call(FUNC.0, FUNC.1, SP, 8, &read), Ok(Some(SP)), "a thunk's head jumps to the code");
-        // a count stub in reach of the code jumps by rel32, one far from it through r11; a low
-        // table word or counter takes mov_ri's short form, a high one its imm64 form
-        let high = (0x6100_0000_0000u64, 0x6100_0000_0100u64);
-        let cases = [
-            (0x6800u64, 0x5800u64, 0x7100u64, FUNC, [0xe9u8, 0], "a low word and counter, the stub's jmp rel32"),
-            (0x5f00_0000_6800, 0x5f00_0000_0000, 0x7100_0000_0000, FUNC, [0x41, 0xbb], "a high word and counter, the stub's mov r11, imm32; jmp r11"),
-            (0x5f00_0000_6800, 0x5f00_0000_0000, 0x7100_0000_0000, high, [0x49, 0xbb], "high code, the stub's movabs r11; jmp r11"),
-        ];
-        for (word, stub_at, counter, code, form, what) in cases {
+        // a low table word takes mov_ri's short form, a high one its imm64 form
+        for (word, what) in [(0x6800u64, "a low word"), (0x5f00_0000_6800, "a high word")] {
             let mut table = thunk(word);
             table[..8].copy_from_slice(&thunk_head(thunk_at, 0).to_le_bytes());
-            let stub = count_stub(stub_at, counter, 3, code.0, 0x7200_0000_0000, 9);
-            let jmp_at = if counter >> 32 == 0 { 14 } else { 19 };
-            assert!(stub[jmp_at] == form[0] && (form[1] == 0 || stub[jmp_at + 1] == form[1]), "{what}: the encoding this case is about");
-            let read = memory(&[stack(&[0xa000, ret, 0]), call_to(ret, thunk_at), (thunk_at, table), (word, stub_at.to_le_bytes().to_vec()), (stub_at, stub)]);
-            assert_eq!(rbp_of_its_call(code.0, code.1, SP, 8, &read), Ok(Some(SP)), "the thunk's table path and {what} reach the code");
+            let read = memory(&[stack(&[0xa000, ret, 0]), call_to(ret, thunk_at), (thunk_at, table), (word, FUNC.0.to_le_bytes().to_vec())]);
+            assert_eq!(rbp_of_its_call(FUNC.0, FUNC.1, SP, 8, &read), Ok(Some(SP)), "the thunk's table path through {what} reaches the code");
         }
         // a thunk whose head jumps to itself: a cycle is reported as one, not as no call found
         let mut cycle = thunk(0x6800);

@@ -268,7 +268,9 @@ pub fn lan_said(lan: &Lan) -> String {
 /// its session, which can be before DHCP gave the box its address: it listened nowhere then, and
 /// the box stayed out of the fleet for 30 min until its hub was restarted (11-07). A node with no
 /// address yet (none private, or its conf's `host` not on the box yet) looks again on each tick
-/// of its JIT scan ([`Local::on_scan`]) and listens once it has one. A wildcard bind would need no
+/// of its JIT scan ([`Local::on_scan`]) and listens once it has one. It looks on after that: a
+/// machine that gets another address (a new lease, another link) listens there too, and the
+/// listener on the old one serves again when that address comes back. A wildcard bind would need no
 /// wait, but the fleet's bind rule refuses it (`check_lan_bind`): it serves every interface.
 struct LanListener {
     host: Option<IpAddr>,
@@ -277,26 +279,41 @@ struct LanListener {
     listen: Box<dyn Fn(SocketAddr) -> std::io::Result<SocketAddr> + Send>,
     /// once it listens (the LAN beacon)
     listening: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
+    /// every address it listens on: a listener lasts as long as the node
+    on: Vec<SocketAddr>,
 }
 
 impl LanListener {
     /// One look (`ip`: this machine's private LAN address, if it has one): whether it is done,
-    /// listening or refused for good; else it waits for the address, and [`Lan`] says so.
+    /// listening on its conf's `host` or refused for good. Else it looks again, for its address or
+    /// for the next one, and [`Lan`] says where it listens or what it waits for.
     fn tick(&mut self, ip: &dyn Fn() -> Option<IpAddr>) -> bool {
         let Some(ip) = self.host.or_else(ip) else {
-            *self.lan.lock().unwrap() = Err("no private LAN address yet: it listens once the machine has one".into());
+            if self.on.is_empty() {
+                *self.lan.lock().unwrap() = Err("no private LAN address yet: it listens once the machine has one".into());
+            }
             return false;
         };
+        if let Some(&a) = self.on.iter().find(|a| a.ip() == ip) {
+            *self.lan.lock().unwrap() = Ok(a);
+            return false;
+        }
         match (self.listen)(SocketAddr::new(ip, self.port)) {
             Ok(a) => {
                 *self.lan.lock().unwrap() = Ok(a);
+                self.on.push(a);
                 if let Some(listening) = self.listening.take() {
                     listening(a);
                 }
-                true
+                self.host.is_some()
             }
             Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
                 *self.lan.lock().unwrap() = Err(format!("{ip} is not on this machine yet: it listens once it is"));
+                false
+            }
+            // (a node that served an address goes on: only a first refusal is for good)
+            Err(e) if !self.on.is_empty() => {
+                *self.lan.lock().unwrap() = Err(format!("{ip} refused its listener: {e}: it tries again"));
                 false
             }
             Err(e) => {
@@ -397,7 +414,7 @@ fn jit_log(local: &Local, line: &str, out: &mut Vec<String>) {
         // a JIT that panicked and ended: its log under its kept name
         .or_else(|| pid.and_then(|p| local.kept_log(p)));
     let Some(path) = path else {
-        return out.push(format!("{{\"err\":{}}}", json_str(&format!("no JIT or launch `{who}` with a log here"))));
+        return out.push(format!("{{\"err\":{}}}", json_str(&format!("no Relax app or launch `{who}` with a log here"))));
     };
     let text = read_tail(&path, 512 << 10);
     let lines: Vec<&str> = text.lines().collect();
@@ -520,7 +537,7 @@ fn keep_over_exec(cmd: &mut std::process::Command, fd: i32) {
 
 /// Execs `cmd` in place of this process, the control listener ([`keep_control_over_exec`]), the
 /// log's stamper ([`crate::logstamp::keep_over_exec`]) and [`keep_fds`]'s descriptors kept over
-/// it, every connection shut down first ([`makepad_remote::conn::shut_down_all`]). Returns only
+/// it, every connection shut down last ([`makepad_remote::conn::shut_down_all`]). Returns only
 /// when the exec failed, with its error: the hooks ran in this process, so close-on-exec is set
 /// again and no child this image starts inherits the listener, the log or those descriptors; the
 /// connections' peers dial again.
@@ -530,8 +547,17 @@ pub fn exec(cmd: &mut std::process::Command) -> std::io::Error {
     let kept = keep_kept_fds(cmd);
     let hooks = EXEC_HOOKS.get();
     if let Some((before, _)) = hooks { before(); }
-    // each connection ends for its peer, even where a child holds a copy of its socket
-    makepad_remote::conn::shut_down_all();
+    // each connection ends for its peer, even where a child holds a copy of its socket: in the last
+    // hook, as this image serves on until the exec replaces it, and under the JIT an exec writes
+    // the disk cache before its hooks. Shut down ahead of that, a call asked again reached this
+    // image once more, on a connection nothing ended (12-22)
+    // SAFETY: an exec runs its hooks in this process, not in a forked child
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(cmd, || {
+            makepad_remote::conn::shut_down_all();
+            Ok(())
+        });
+    }
     let e = exec_keeping(cmd, CONTROL.load(std::sync::atomic::Ordering::Relaxed));
     if let Some((_, failed)) = hooks { failed(); }
     crate::logstamp::exec_failed();
@@ -679,7 +705,7 @@ impl Node {
         let peers = Arc::new(Mutex::new(Peers::default()));
         let sink_slot: Arc<Mutex<Option<makepad_remote::watch::WatchSink>>> = Arc::new(Mutex::new(None));
         let s = sink_slot.clone();
-        let local = start_step("its JITs' watch", || Local::start(
+        let local = start_step("its Relax apps' watch", || Local::start(
             &conf.name,
             conf.hitch_ms,
             conf.embedded,
@@ -753,6 +779,7 @@ impl Node {
                     beacon_log(&format!("devhub: {e}"));
                 }
             })),
+            on: Vec::new(),
         };
         // A node that cannot listen ends, loudly: the master can never dial it, so it serves
         // nothing. A Windows box's hub could not load its TLS key (NCryptImportKey: NTE_PERM), said so
@@ -766,14 +793,17 @@ impl Node {
         } else {
             let lan = node.lan.clone();
             let embedded = node.conf.embedded;
+            let mut said = lan.lock().unwrap().clone();
             node.local.on_scan(Box::new(move || {
                 let done = listener.tick(&lan_ip);
-                if done {
+                let now = lan.lock().unwrap().clone();
+                if now != said {
+                    said = now;
                     log(&format!("devhub: {}", lan_said(&lan)));
-                    if let Some(why) = refused(&lan).filter(|_| !embedded) {
-                        log(&format!("devhub: {why}: the master cannot dial this node, so its hub ends"));
-                        std::process::exit(2);
-                    }
+                }
+                if let Some(why) = refused(&lan).filter(|_| done && !embedded) {
+                    log(&format!("devhub: {why}: the master cannot dial this node, so its hub ends"));
+                    std::process::exit(2);
                 }
                 done
             }));
@@ -833,7 +863,7 @@ mod tests {
     /// box's hub came up 4 s before DHCP gave the box its address and listened nowhere for 30 min
     /// (11-07). Each look before says why it waits, an address its conf names that is not on the
     /// box yet waits the same, the beacon starts once it listens, and any other refusal is for
-    /// good.
+    /// good. A box that gets another address listens there too, on each address once.
     #[test]
     fn a_hub_started_before_its_lan_address_listens_once_it_appears() {
         use super::{Lan, LanListener};
@@ -849,6 +879,7 @@ mod tests {
             lan: lan.clone(),
             listen: Box::new(move |bind: SocketAddr| -> std::io::Result<SocketAddr> { if b.load(Ordering::Relaxed) { Ok(bind) } else { Err(std::io::ErrorKind::AddrNotAvailable.into()) } }),
             listening: Some(Box::new(move |_: SocketAddr| { n.fetch_add(1, Ordering::Relaxed); })),
+            on: Vec::new(),
         };
         let addr: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
         let a = addr.clone();
@@ -861,11 +892,19 @@ mod tests {
         assert!(why().starts_with("10.77.0.5 is not on this machine yet"), "{}", why());
         assert_eq!(super::refused(&lan), None, "a wait for its address is no refusal: the hub stays");
         bindable.store(true, Ordering::Relaxed);
-        assert!(listener.tick(&ip), "it listens once the address is there");
+        assert!(!listener.tick(&ip), "it listens once the address is there, and looks on");
         assert_eq!(*lan.lock().unwrap(), Ok("10.77.0.5:8797".parse::<SocketAddr>().unwrap()));
         assert_eq!(super::lan_said(&lan), "LAN 10.77.0.5:8797");
         assert_eq!(super::refused(&lan), None, "listening: no refusal");
         assert_eq!(beacons.load(Ordering::Relaxed), 1, "the beacon starts once it listens");
+        // a new lease: it listens there too; no address for a while keeps what it has
+        for (next, on) in [(Some("10.77.0.9"), "10.77.0.9:8797"), (None, "10.77.0.9:8797"), (Some("10.77.0.5"), "10.77.0.5:8797"), (Some("10.77.0.9"), "10.77.0.9:8797")] {
+            *addr.lock().unwrap() = next.map(|a| a.parse().unwrap());
+            assert!(!listener.tick(&ip));
+            assert_eq!(*lan.lock().unwrap(), Ok(on.parse::<SocketAddr>().unwrap()));
+        }
+        assert_eq!(listener.on.len(), 2, "one listener for each address");
+        assert_eq!(beacons.load(Ordering::Relaxed), 1, "and one beacon");
         // a conf's own address waits for the box the same; another refusal ends the looks
         let refused: Lan = Arc::new(Mutex::new(Err(String::new())));
         let mut listener = LanListener {
@@ -874,6 +913,7 @@ mod tests {
             lan: refused.clone(),
             listen: Box::new(|_: SocketAddr| -> std::io::Result<SocketAddr> { Err(std::io::ErrorKind::PermissionDenied.into()) }),
             listening: None,
+            on: Vec::new(),
         };
         assert!(listener.tick(&|| None));
         assert!(super::lan_said(&refused).starts_with("not listening on the LAN"), "{}", super::lan_said(&refused));

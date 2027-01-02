@@ -821,8 +821,8 @@ fn rotated_and_skewed_affine_plan_and_range_control() {
         let matrix = painter.draw_box.xf_abcd;
         svg.set_transform(&cx, matrix, vec2(12.0, 8.0));
         // DrawSvg updates its first six lanes for each mesh. The web transform must survive it.
-        for (uniform, expected) in [(live_id!(svg_xf_abcd), &[matrix.x, matrix.y, matrix.z, matrix.w][..]),
-                (live_id!(svg_xf_txty), &[12.0, 8.0][..])] {
+        for (uniform, expected) in [(id!(svg_xf_abcd), &[matrix.x, matrix.y, matrix.z, matrix.w][..]),
+                (id!(svg_xf_txty), &[12.0, 8.0][..])] {
             let (offset, slots) = svg.draw_vars.uniform_range(&cx, uniform).expect("reflected SVG transform");
             assert!(offset >= 6, "SVG transform overlaps DrawSvg scale, offset, time or rotation");
             assert_eq!(slots, expected.len());
@@ -888,6 +888,41 @@ fn text_measurer_units_signs_and_families() {
     });
 }
 
+/// No transform turns text into outlines on a GPU that prefers SDF text.
+#[test]
+fn transformed_text_stays_on_the_atlas_where_sdf_text_is_preferred() {
+    use makepad_widgets::makepad_platform::makepad_hal::{backend_id, info_flags, HalInfo};
+    let (sin, cos) = 10f32.to_radians().sin_cos();
+    let mut list = page(Vec::new());
+    list.push(DisplayItem::PushTransform([12.0 * cos, 12.0 * sin, -12.0 * sin, 12.0 * cos, 20.0, 30.0]));
+    list.push_text_run(Point::new(0.0, 0.0), 100.0, "Atlas", &FontSpec::default(), Color::BLACK, TextDecoration::default());
+    list.push(DisplayItem::PopTransform);
+    on_test_cx(move || {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.hal_attach_session(HalInfo { backend: backend_id::MALI, flags: info_flags::PREFER_SDF_TEXT, ..Default::default() });
+        cx.init_cx_os();
+        cx.with_vm(register);
+        let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
+        let mut store = WebResourceStore::new();
+        let pass = DrawPass::new(&mut cx);
+        let size = dvec2(320.0, 200.0);
+        pass.set_size(&mut cx, size);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut drawing = Cx2d::new(&mut draw);
+        drawing.begin_pass(&pass, None);
+        draw_list.begin_always(&mut drawing);
+        drawing.begin_root_turtle(size, Layout::flow_down());
+        painter.paint(&mut drawing, dvec2(0.0, 0.0), &list, &mut store);
+        drawing.end_pass_sized_turtle();
+        draw_list.end(&mut drawing);
+        drawing.end_pass(&pass);
+        assert_eq!(painter.stats.drawn, 1, "the text run was culled");
+        assert!(!painter.draw_text.force_slug);
+    });
+}
+
 #[test]
 fn web_text_compiles_all_backends_and_carries_slug_and_rounded_clip() {
     let rect = Rect::new(10.0, 20.0, 200.0, 60.0);
@@ -934,8 +969,15 @@ fn web_text_compiles_all_backends_and_carries_slug_and_rounded_clip() {
                 for name in ["sample_web_slug_pixel", "rounded_cover"] {
                     assert!(source.contains(name), "text on {backend} lacks {name}");
                 }
-                assert!(!source.lines().any(|line| line.contains("floor(") && line.contains("baseline_y")),
-                    "text on {backend} snaps its baseline to a pixel");
+                // Only `glyph_position` may use the pixel grid: it places the native coverage images.
+                // Outlines and fields go where the page puts them.
+                let mut coverage_only = false;
+                for line in source.lines() {
+                    if line.starts_with('}') { coverage_only = false; }
+                    if line.contains("glyph_position(") && line.trim_end().ends_with('{') { coverage_only = true; }
+                    assert!(coverage_only || !(line.contains("floor(") && line.contains("baseline_y")),
+                        "text on {backend} snaps its baseline to a pixel: {line}");
+                }
             }
             assert!(vm.take_errors().is_empty(), "the text shader left script errors");
         });

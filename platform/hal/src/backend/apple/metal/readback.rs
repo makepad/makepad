@@ -1,13 +1,13 @@
 //! Pixels back from the GPU: `TextureReadback`, `Snapshot` (events when the command
 //! buffer that holds the copy completes, ordered after the frames in the same batch), and the
-//! host's synchronous window read. Moved from os/apple/metal.rs (`encode_texture_readback`,
+//! host's window read. Moved from os/apple/metal.rs (`encode_texture_readback`,
 //! `encode_render_texture_captures`, the pick readback in metal_pick.rs).
 
 use super::device::Done;
 use super::resources::*;
-use super::{Metal, Win};
-use crate::backend::Pixels;
-use crate::session::{Session, HOST};
+use super::Metal;
+use crate::backend::{Pixels, WindowRead};
+use crate::session::{Session, World, HOST};
 use crate::types::*;
 use makepad_apple_sys::*;
 use std::sync::Mutex;
@@ -299,25 +299,17 @@ impl Metal {
         self.queue_copy(obj, format::BGRA8, rect, move |status, pixels| mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status, rect, lease: (!pixels.is_empty()).then(|| crate::lease::Lease::from_vec(pixels, 0)) }));
     }
 
-    /// The window's pixels now, for the host: waits for the GPU. Only the host's thread calls it.
-    pub(super) fn read_window(&self, win: &Win) -> Option<Pixels> {
-        let (w, h) = (win.w, win.h);
-        let (row, rows) = row_layout(format::BGRA8, w, h);
-        let stride = (row + 255) & !255;
-        let length = stride * rows;
-        let staging = self.dev.pool_buffer(crate::ledger::Pool::Staging, length)?;
-        unsafe {
-            let cb: ObjcId = msg_send![self.dev.queue, commandBuffer];
-            let blit: ObjcId = msg_send![cb, blitCommandEncoder];
-            let size = MTLSize { width: w as u64, height: h as u64, depth: 1 };
-            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-            let _: () = msg_send![blit, copyFromTexture: win.tex.obj.as_id() sourceSlice: 0u64 sourceLevel: 0u64 sourceOrigin: origin sourceSize: size toBuffer: staging.as_id() destinationOffset: 0u64 destinationBytesPerRow: stride destinationBytesPerImage: length];
-            let _: () = msg_send![blit, endEncoding];
-            let _: () = msg_send![cb, commit];
-            let _: () = msg_send![cb, waitUntilCompleted];
-        }
-        let mut rgba = unpack(staging.as_id(), &Plane { option: 0, row, rows, stride, offset: 0 })?;
-        finish_rows(format::BGRA8, &mut rgba);
-        Some(Pixels { w, h, rgba })
+    /// The window's pixels now, for the host, which waits for them without the HAL. The copy joins
+    /// the open command buffer (a pump's glyph uploads leave one) and commits it: that buffer has
+    /// its place in the queue already, so anything behind it would wait for the next submit.
+    pub(super) fn read_window(&mut self, world: &mut World, sid: u32, window: Id) -> Option<WindowRead> {
+        let win = self.retained_window(sid, window)?;
+        let (obj, w, h) = (win.tex.obj.as_id(), win.w, win.h);
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.queue_copy(obj, format::BGRA8, [0, 0, w, h], move |status, rgba| {
+            let _ = reply.send((status == readback::OK).then_some(Pixels { w, h, rgba }));
+        });
+        self.end_session_batch(world, HOST);
+        Some(WindowRead::Pending(rx))
     }
 }

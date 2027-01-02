@@ -6,6 +6,7 @@ use crate::session::{about_blank, ResizeDamage};
 use crate::session_ext::CorsSetting;
 use crate::style_parallel::{compute_styles_with_table_hints, SizeChange};
 use crate::tree_build::{build_layout_input, layout_id, presentational_hints, BuildContext, TableHints, ContainerBox, CssTraits, ImageState, Pictures, Sheets};
+use makepad_compact_str::CompactStr;
 use makepad_web_css::{BackgroundImage, Display, FastMap, RuleOriginKind, Stylesheet, ViewportCtx};
 use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeId};
 use makepad_web_layout::{compute_layout_reusing, LayoutFragCache, LayoutNodeId, LayoutProfile, LayoutWork, PaintableTree, PrevLayout, Reuse};
@@ -14,7 +15,7 @@ use makepad_web_net::{
     CspFrameAncestors, NetTiming, Origin, ReferrerPolicy, Url, XFrameOptions,
 };
 use makepad_web_types::{FixedTextMeasurer, FontMetrics, FontSpec, Point, Size, TextMeasurer};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[path = "page_reconcile.rs"]
 mod page_reconcile;
@@ -162,25 +163,16 @@ pub(crate) struct DocMeta {
 
 impl DocMeta {
     /// `document.referrer` from the referring URL and policy, the policy of the
-    /// response's last valid `Referrer-Policy`, and the encoding by BOM, then
-    /// the `Content-Type` charset, then UTF-8.
-    pub(crate) fn from_response(headers: &[(String, String)], bytes: &[u8], content_type: Option<&str>,
+    /// response's last valid `Referrer-Policy`, and the document decoder's encoding.
+    pub(crate) fn from_response(headers: &[(CompactStr, CompactStr)], charset: crate::charset::Charset, content_type: Option<&str>,
         referrer: Option<&Url>, referring_policy: ReferrerPolicy, url: &Url) -> Self {
         let referrer_policy = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy"))
             .filter_map(|(_, v)| ReferrerPolicy::parse_header(v)).last().unwrap_or_default();
-        let declared = || {
-            let ct = content_type?.to_ascii_lowercase();
-            let label = ct.split(';').find_map(|p| p.trim().strip_prefix("charset=").map(str::to_owned))?;
-            crate::charset::from_label(&label)
-        };
-        use crate::charset::Charset;
-        let charset = Charset::strip_bom(bytes).map(|(_, enc)| enc)
-            .or_else(declared).or_else(|| crate::charset::meta_prescan(bytes)).unwrap_or(Charset::Utf8);
         let charset_name = charset.name();
         let xhtml = content_type.and_then(|ct| ct.split(';').next())
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/xhtml+xml"));
         Self { xhtml, nav_timing: None, referrer: referrer.and_then(|r| compute_referrer(r, url, referring_policy)), referrer_policy, charset_name,
-            content_language: headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("content-language"))
+            content_language: headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-language"))
                 .and_then(|(_, v)| crate::dom_adapter::single_language(v)),
             last_modified: headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("last-modified"))
                 .and_then(|(_, v)| crate::documents::last_modified(v)),
@@ -198,6 +190,7 @@ impl DocMeta {
 /// Network durations and page-clock offsets for this document's navigation.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NavTimingMarks {
+    pub navigation_start_ms: f64,
     pub net_timing: Option<NetTiming>,
     pub redirect_count: u8,
     pub dom_interactive_ms: Option<f64>,
@@ -218,8 +211,8 @@ impl NavTimingMarks {
 }
 
 /// Parser script waiting for a script-blocking style sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StyleBlocked { Inline(NodeId), External(u64) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StyleBlocked { Inline((NodeId, String)), External(u64) }
 
 /// Metadata paired with the current paint tree. Changes accumulate across
 /// style-only reads until the next layout consumes them.
@@ -247,11 +240,18 @@ pub(crate) struct Page {
     pub parser_blocked_on: Option<u64>,
     /// Parser-created styles and stylesheet links that may still block scripts.
     pub parser_sheets: HashSet<NodeId>,
+    /// A link can begin blocking only before the body is present. Once
+    /// captured, each expectation may be satisfied or canceled, never rearmed.
+    pub expected_elements: Option<Vec<(NodeId, String)>>,
+    pub render_scripts: HashSet<NodeId>,
     /// True during the parser's own reconciliation before a script.
     pub parser_sheet_turn: bool,
     pub style_blocked: Option<StyleBlocked>,
     /// The external script prepared directly by the parser, excluding document.write.
     pub parser_sheet_script: Option<u64>,
+    /// The markup is a navigation's, wherever its response came from: its scripts run in time
+    /// slices. Markup a command hands over is parsed when the command returns.
+    pub parser_yields: bool,
     pub defer_queue: VecDeque<crate::modules_js::DeferItem>,
     pub async_scripts: HashMap<u64, NodeId>,
     pub ordered_scripts: VecDeque<crate::modules_js::DeferItem>,
@@ -263,7 +263,7 @@ pub(crate) struct Page {
     pub script_integrity: HashMap<u64, String>,
     pub script_charset: HashMap<u64, String>,
     pub blocking_script: Option<NodeId>,
-    pub pending_script_errors: VecDeque<NodeId>,
+    pub dom_tasks: VecDeque<crate::events_extra::DomTask>,
     pub doc_write_depth: u8,
     pub doc_write_bytes: usize,
     pub write_truncated: bool,
@@ -285,7 +285,7 @@ pub(crate) struct Page {
     #[cfg(test)]
     pub(crate) full_layouts: usize,
     scope_roots: Vec<(NodeId, Vec<i32>)>,
-    pub sheet_cache: HashMap<String, page_reconcile::ExternalSheet>,
+    pub sheet_cache: HashMap<String, std::sync::Arc<page_reconcile::ExternalSheet>>,
     pub preferred_sheet_set: Option<String>,
     /// Only texts still present in this document, scoped to the current base URL.
     inline_sheets: HashMap<std::sync::Arc<str>, ParsedSheet>,
@@ -296,8 +296,7 @@ pub(crate) struct Page {
     /// Picture entries by `(initiator origin, URL, CORS mode, request modifiers)`: one fetch
     /// per distinct request.
     pub(crate) image_keys: HashMap<(String, String, u8, String), usize>,
-    /// The external style sheet each absolute URL a sheet names came from: its referrer.
-    pub(crate) sheet_url_referrers: HashMap<String, Url>,
+    pub(crate) sheet_url_referrers: UrlReferrers,
     /// The registered properties whose URLs the loaded sheets resolve.
     pub(crate) registered_urls: HashSet<String>,
     /// The cache key of each URL's one in-flight style sheet load: every completion answers
@@ -343,6 +342,41 @@ pub(crate) struct Page {
     warned_container_limit: bool,
 }
 
+/// The external style sheet each absolute URL a sheet names came from: its referrer.
+#[derive(Default)]
+pub(crate) struct UrlReferrers {
+    /// Those of the document's own sheets, which come first.
+    pub document: HashMap<String, Url>,
+    /// Those of the shadow trees' sheets, by tree: they go when the tree loads others.
+    trees: HashMap<String, BTreeMap<NodeId, Url>>,
+    /// How often `drop_trees` went through them.
+    #[cfg(test)]
+    pub scans: usize,
+}
+
+impl UrlReferrers {
+    pub fn get(&self, url: &str) -> Option<&Url> {
+        self.document.get(url).or_else(|| self.trees.get(url)?.values().next())
+    }
+
+    /// Takes `own`, what the sheets of the shadow tree at `root` name.
+    pub fn add_tree(&mut self, root: NodeId, own: HashMap<String, Url>) {
+        for (url, referrer) in own { self.trees.entry(url).or_default().insert(root, referrer); }
+    }
+
+    /// Forgets what the sheets of these shadow trees named. Costs a look at each URL a tree names,
+    /// unless there are no `roots`.
+    pub fn drop_trees<'a>(&mut self, roots: impl Iterator<Item = &'a NodeId> + Clone) {
+        if roots.clone().next().is_none() { return; }
+        #[cfg(test)]
+        { self.scans += 1; }
+        self.trees.retain(|_, by_tree| {
+            for root in roots.clone() { by_tree.remove(root); }
+            !by_tree.is_empty()
+        });
+    }
+}
+
 impl Page {
     /// Nothing of the last layout is a start for the next one.
     pub(crate) fn forget_layout(&mut self) {
@@ -374,8 +408,9 @@ impl Page {
             sheets: Sheets::default(),
             traits: CssTraits::default(),
             pictures: Pictures::default(),
-            parser_sheets: HashSet::new(), parser_sheet_turn: false, style_blocked: None, parser_sheet_script: None,
-            parser: None, parser_blocked_on: None, blocking_script: None, pending_script_errors: VecDeque::new(),
+            parser_sheets: HashSet::new(), parser_sheet_turn: false, style_blocked: None, parser_sheet_script: None, parser_yields: false,
+            expected_elements: None, render_scripts: HashSet::new(),
+            parser: None, parser_blocked_on: None, blocking_script: None, dom_tasks: VecDeque::new(),
             defer_queue: VecDeque::new(), async_scripts: HashMap::new(), ordered_scripts: VecDeque::new(), written_scripts: VecDeque::new(), pending_writes: HashMap::new(), draining_ordered: false, non_force_async: HashSet::new(), script_sources: HashMap::new(), script_integrity: HashMap::new(), script_charset: HashMap::new(),
             doc_write_depth: 0, doc_write_bytes: 0, write_truncated: false, dom_content_loaded: false,
             generation: None, sheets_changed: true, table_hints: None, reconcile_walks: 0, sheet_specs: vec![], scope_roots: vec![], sheet_cache: HashMap::new(), preferred_sheet_set: None,
@@ -386,7 +421,7 @@ impl Page {
             full_restyles: 0,
             #[cfg(test)]
             full_layouts: 0,
-            requested_css: HashSet::new(), style_pictures: HashSet::new(), image_urls: HashMap::new(), image_keys: HashMap::new(), sheet_url_referrers: HashMap::new(), registered_urls: HashSet::new(), sheet_inflight: HashMap::new(), sheet_queue: HashMap::new(), image_meta: HashMap::new(), scroll_state: Default::default(), svg_sources: HashMap::new(), fe_image_pending: HashMap::new(), inline_svg_nodes: Vec::new(), svg_use_docs: HashMap::new(),
+            requested_css: HashSet::new(), style_pictures: HashSet::new(), image_urls: HashMap::new(), image_keys: HashMap::new(), sheet_url_referrers: UrlReferrers::default(), registered_urls: HashSet::new(), sheet_inflight: HashMap::new(), sheet_queue: HashMap::new(), image_meta: HashMap::new(), scroll_state: Default::default(), svg_sources: HashMap::new(), fe_image_pending: HashMap::new(), inline_svg_nodes: Vec::new(), svg_use_docs: HashMap::new(),
             referrer: None, referrer_policy: ReferrerPolicy::default(),
             coop: CrossOriginOpenerPolicy::default(), coep: CrossOriginEmbedderPolicy::default(),
             charset_name: "UTF-8",

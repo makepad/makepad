@@ -140,6 +140,21 @@ pub struct ParsedUrl {
     pub target: String,
 }
 
+impl ParsedUrl {
+    /// If the host is a numeric IP literal (IPv4 or bracketed IPv6), returns its exact `SocketAddr`
+    /// without invoking DNS resolution.
+    pub fn numeric_addr(&self) -> Option<std::net::SocketAddr> {
+        let host = self.host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(&self.host);
+        host.parse::<std::net::IpAddr>().ok().map(|ip| std::net::SocketAddr::new(ip, self.port))
+    }
+
+    /// The host is a loopback address in digits. A name never is, `localhost` included: what it
+    /// resolves to is not known here.
+    pub fn is_loopback(&self) -> bool {
+        self.numeric_addr().is_some_and(|addr| addr.ip().to_canonical().is_loopback())
+    }
+}
+
 pub fn parse_url(url: &str) -> Result<ParsedUrl, AssetAiError> {
     let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
@@ -154,17 +169,32 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, AssetAiError> {
         Some(pos) => (&rest[..pos], rest[pos..].to_string()),
         None => (rest, "/".to_string()),
     };
-    let (host, port) = match authority.rfind(':') {
-        Some(pos) => {
-            let port = authority[pos + 1..]
-                .parse::<u16>()
-                .map_err(|_| AssetAiError::Http(format!("bad port in url: {url}")))?;
-            (authority[..pos].to_string(), port)
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let close = rest_v6
+            .find(']')
+            .ok_or_else(|| AssetAiError::Http(format!("unclosed ipv6 bracket in url: {url}")))?;
+        let host = authority[..close + 2].to_string();
+        let after = &rest_v6[close + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| AssetAiError::Http(format!("bad port in url: {url}")))?
+        } else {
+            return Err(AssetAiError::Http(format!("bad ipv6 authority in url: {url}")));
+        };
+        (host, port)
+    } else {
+        match authority.rfind(':') {
+            Some(pos) => {
+                let port = authority[pos + 1..]
+                    .parse::<u16>()
+                    .map_err(|_| AssetAiError::Http(format!("bad port in url: {url}")))?;
+                (authority[..pos].to_string(), port)
+            }
+            None => (authority.to_string(), default_port),
         }
-        None => (
-            authority.to_string(),
-            if https { 443 } else { 80 },
-        ),
     };
     if host.is_empty() {
         return Err(AssetAiError::Http(format!("empty host in url: {url}")));
@@ -252,7 +282,11 @@ fn connect(url: &ParsedUrl) -> Result<Transport, AssetAiError> {
         // probe joining nine boxes went dark for minutes because four of
         // them had stopped answering with a reset. Each resolved address
         // gets CONNECT_TIMEOUT; the last error is the one reported.
-        let stream = makepad_network::lan::hub_connect_host("ai-hub http", &url.host, url.port, Some(CONNECT_TIMEOUT))
+        let stream = if let Some(addr) = url.numeric_addr() {
+            makepad_network::lan::hub_connect_timeout("ai-hub http", &addr, CONNECT_TIMEOUT)
+        } else {
+            makepad_network::lan::hub_connect_host("ai-hub http", &url.host, url.port, Some(CONNECT_TIMEOUT))
+        }
             .map_err(|e| {
                 let message = format!("connect {}:{}: {e}", url.host, url.port);
                 if e.kind() == std::io::ErrorKind::PermissionDenied { AssetAiError::Http(message) }

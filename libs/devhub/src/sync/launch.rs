@@ -940,9 +940,9 @@ fn launch_reply(conf: &SyncConf, spec: &Spec, publish: &crate::local::Publish, m
             let id = format!("{machine}/{}#{pid}", spec.app);
             let mode = if spec.visible { "visible" } else { "hidden" };
             let line = match &jit {
-                Some(_) => format!("launch: {} {mode} as {id}, JIT up", spec.app),
-                None if makepad_remote::relay::proc_start(pid).is_none() => format!("launch: {} {mode} #{pid} ended before its JIT came up (log {})", spec.app, log.display()),
-                None => format!("launch: {} {mode} #{pid} started; its JIT has not announced itself yet", spec.app),
+                Some(_) => format!("launch: {} {mode} as {id}, Relax up", spec.app),
+                None if makepad_remote::relay::proc_start(pid).is_none() => format!("launch: {} {mode} #{pid} ended before its Relax Compiler came up (log {})", spec.app, log.display()),
+                None => format!("launch: {} {mode} #{pid} started; its Relax Compiler has not announced itself yet", spec.app),
             };
             publish(hub_record(machine, &spec.app, pid, "launch", if jit.is_some() { Sev::Info } else { Sev::Warn }, line, String::new()));
             // `id` is the launch's (stop, launch-log); `inspect` the JIT's (a Mac's runs in a child)

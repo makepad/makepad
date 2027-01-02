@@ -78,8 +78,8 @@ fn kept_nodes_are_stored<D: MpfsBlockDevice>(fs: &Mpfs<D>, disk: &mut Disk) {
     let used: std::collections::BTreeSet<_> = space.free.occupied(fs.sb.total_blocks).collect();
     for (b, node) in fs.clean.iter() {
         assert!(used.contains(&b), "block {b} is free");
-        let stored = btree::Node::read(disk, &fs.sb, node.id, b).unwrap();
-        assert!(stored.encode(b, 1) == node.encode(b, 1), "block {b} changed");
+        let stored = btree::Node::read(disk, &fs.sb, node.id(), b).unwrap();
+        assert!(stored.sealed(b, 1) == node.sealed(b, 1), "block {b} changed");
     }
 }
 
@@ -106,8 +106,21 @@ fn tree_blocks_are_read_once_and_kept_as_written() {
 }
 
 #[test]
+fn a_cursor_may_be_longer_than_any_name() {
+    let mut fs = volume();
+    let long = "a".repeat(255);
+    for name in ["a", &long, "b"] { fs.create_file(ROOT, name, 0o600).unwrap(); }
+    let after = |fs: &mut Mpfs<Disk>, cursor: &str| -> Vec<String> {
+        fs.readdir(ROOT, Some(cursor), usize::MAX).unwrap().into_iter().map(|e| e.name).collect()
+    };
+    assert_eq!(after(&mut fs, &"a".repeat(254)), [&long, "b"]);
+    assert_eq!(after(&mut fs, &"a".repeat(300)), ["b"]);
+    assert!(fs.readdir(ROOT, None, 0).unwrap().is_empty());
+}
+
+#[test]
 fn kept_nodes_are_bounded_and_the_used_ones_stay() {
-    let node = std::sync::Arc::new(btree::Node::empty(format::FS));
+    let node = btree::Node::new(format::FS, 0, []).unwrap();
     let mut kept = btree::Clean::default();
     for b in 0..10_000 {
         kept.insert(b, node.clone());
@@ -139,7 +152,7 @@ fn tree_splits_sorted_cursor_and_merges() {
     names.reverse();
     fs.commit_txg().unwrap();
     clean(&mut fs.dev);
-    assert!(fs.node(format::FS, fs.sb.fs_tree_root).unwrap().level >= 2);
+    assert!(fs.node(format::FS, fs.sb.fs_tree_root).unwrap().level() >= 2);
     let mut got = Vec::<String>::new();
     loop {
         let page = fs.readdir(dir, got.last().map(String::as_str), 7).unwrap();
@@ -152,7 +165,7 @@ fn tree_splits_sorted_cursor_and_merges() {
     fs.rmdir(ROOT, "dir").unwrap();
     fs.commit_txg().unwrap();
     clean(&mut fs.dev);
-    assert_eq!(fs.node(format::FS, fs.sb.fs_tree_root).unwrap().level, 0);
+    assert_eq!(fs.node(format::FS, fs.sb.fs_tree_root).unwrap().level(), 0);
     assert_eq!(fs.sb.used_blocks, 8);
 }
 
@@ -287,7 +300,7 @@ fn rebuild_indexes_and_recover_missing_dirent() {
     fs.write(f, 0, &[8; 5000]).unwrap();
     fs.reflink(f, ROOT, "twin").unwrap();
     fs.snapshot_create("keep", 1).unwrap();
-    fs.atomic(|fs| fs.set(fs::key(ROOT, fs::DIRENT, b"rescued"), None)).unwrap();
+    fs.atomic(|fs| fs.set(&fs::key(ROOT, fs::DIRENT, b"rescued"), None)).unwrap();
     fs.commit_txg().unwrap();
     flip(&mut fs.dev, fs.sb.alloc_tree_root);
     flip(&mut fs.dev, fs.sb.refcount_tree_root);
@@ -318,7 +331,7 @@ fn scrub_quarantine_and_read_only_salvage() {
     fs.commit_txg().unwrap();
     let root = fs.stat(f).unwrap().extent_root;
     let node = fs.node(format::FS, root).unwrap();
-    let b = fs::Extent::decode(&node.rows[0]).unwrap().phys;
+    let b = fs::Extent::decode(node.rec(0)).unwrap().phys;
     flip(&mut fs.dev, b);
     assert!(fsck::check(&mut fs.dev, false).clean());
     assert_eq!(fsck::check(&mut fs.dev, true).corrupt_paths, ["/nested/bad"]);
@@ -351,7 +364,7 @@ fn damaged_leaf_keeps_sibling_files_salvageable() {
     }
     fs.commit_txg().unwrap();
     let root = fs.node(format::FS, fs.sb.fs_tree_root).unwrap();
-    let leaf = root.rows.last().unwrap().ptr().unwrap();
+    let leaf = root.recs().last().unwrap().ptr().unwrap();
     flip(&mut fs.dev, leaf);
     let before = fs.dev.writes;
     let mut found = Vec::new();
@@ -731,7 +744,7 @@ fn extent_splits_clone_mutation_and_fragmented_free_tree() {
     }
     fs.commit_txg().unwrap();
     clean(&mut fs.dev);
-    assert!(fs.node(format::REFS, fs.sb.refcount_tree_root).unwrap().level > 0);
+    assert!(fs.node(format::REFS, fs.sb.refcount_tree_root).unwrap().level() > 0);
     let mut fs = Mpfs::mount(fs.into_device()).unwrap();
     let mut data = vec![0; original.len()];
     fs.read(f, 0, &mut data).unwrap();
@@ -739,7 +752,7 @@ fn extent_splits_clone_mutation_and_fragmented_free_tree() {
     fs.unlink(ROOT, "large").unwrap();
     fs.commit_txg().unwrap();
     clean(&mut fs.dev);
-    assert!(fs.node(format::FREE, fs.sb.alloc_tree_root).unwrap().level > 0);
+    assert!(fs.node(format::FREE, fs.sb.alloc_tree_root).unwrap().level() > 0);
     let mut fs = Mpfs::mount(fs.into_device()).unwrap();
     fs.read(clone, 0, &mut data).unwrap();
     for (i, chunk) in data.chunks_exact(BLOCK_SIZE).enumerate() {
@@ -755,15 +768,17 @@ fn extent_splits_clone_mutation_and_fragmented_free_tree() {
 fn fsck_detects_valid_crc_overlaps_leaks_and_bad_links() {
     let mut fs = volume();
     let b = fs.sb.alloc_tree_root;
-    let mut free = (*fs.node(format::FREE, b).unwrap()).clone();
-    assert_eq!(free.rows.len(), 1);
-    let start = format::int(&free.rows[0].key, 0).unwrap();
-    let len = free.rows[0].ptr().unwrap();
-    free.rows[0] = btree::Row::link((start + 1).to_le_bytes().to_vec(), len - 1);
-    fs.dev.write_block(b, &free.encode(b, fs.sb.txg).unwrap()).unwrap();
+    let free = fs.node(format::FREE, b).unwrap();
+    assert_eq!(free.len(), 1);
+    let start = format::int(free.rec(0).key, 0).unwrap();
+    let len = free.rec(0).ptr().unwrap();
+    let index = |start: u64, len: u64| {
+        let row = btree::Rec { key: &start.to_le_bytes(), value: &len.to_le_bytes() };
+        btree::Node::new(format::FREE, 0, [row]).unwrap()
+    };
+    fs.dev.write_block(b, &index(start + 1, len - 1).sealed(b, fs.sb.txg)).unwrap();
     assert_eq!(fsck::check(&mut fs.dev, false).leaked_blocks, 1);
-    free.rows[0] = btree::Row::link((start - 1).to_le_bytes().to_vec(), len + 1);
-    fs.dev.write_block(b, &free.encode(b, fs.sb.txg).unwrap()).unwrap();
+    fs.dev.write_block(b, &index(start - 1, len + 1).sealed(b, fs.sb.txg)).unwrap();
     assert_eq!(fsck::check(&mut fs.dev, false).double_allocations, 1);
     fsck::repair(&mut fs.dev, false).unwrap();
     let mut fs = Mpfs::mount(fs.into_device()).unwrap();
@@ -810,5 +825,107 @@ fn rollback_preserves_the_only_intact_ring_slot() {
     assert_eq!(report.source_txg, 1);
     assert!(report.txg > 4);
     assert_eq!(fs.dev.pages[&1], source);
+    clean(&mut fs.dev);
+}
+
+/// Fills the volume through `f`, one block at a time, until a write is refused.
+fn fill(fs: &mut Mpfs<Disk>, f: u64) -> u64 {
+    let mut page = 0;
+    loop {
+        match fs.write(f, page * 4096, &[7; BLOCK_SIZE]) {
+            Ok(_) => page += 1,
+            Err(e) => {
+                assert_eq!(e, Error::NoSpace);
+                return page
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_volume_still_deletes_commits_and_gets_its_space_back() {
+    for blocks in [64, 512, 4096] {
+        let mut fs = Mpfs::format(Disk::new(blocks), [6; 16], "full").unwrap();
+        let keep = fs.create_file(ROOT, "keep", 0o600).unwrap();
+        fs.write(keep, 0, b"keep").unwrap();
+        let big = fs.create_file(ROOT, "big", 0o600).unwrap();
+        fs.commit_txg().unwrap();
+        let empty = fs.statfs().free_blocks;
+        let pages = fill(&mut fs, big);
+        assert!(pages > empty * 3 / 4, "{pages} of {empty} blocks were writable");
+        // The full state is durable, and so is the way out of it.
+        for _ in 0..8 {
+            fs.commit_txg().unwrap();
+            assert_eq!(fs.write(big, pages * 4096, &[1; 64 * BLOCK_SIZE]), Err(Error::NoSpace));
+        }
+        clean(&mut fs.dev);
+        let mut fs = Mpfs::mount(fs.into_device()).unwrap();
+        fs.truncate(big, (pages / 2) * 4096 + 5).unwrap();
+        fs.commit_txg().unwrap();
+        assert!(fill(&mut fs, big) > pages / 3, "the first half is written anew into the freed one");
+        fs.commit_txg().unwrap();
+        fs.open(big).unwrap();
+        fs.unlink(ROOT, "big").unwrap();
+        fs.commit_txg().unwrap();
+        // The machine stops with the deleted file open: the next mount reaps it, still full.
+        let mut fs = Mpfs::mount(fs.into_device()).unwrap();
+        fs.commit_txg().unwrap();
+        fs.commit_txg().unwrap();
+        clean(&mut fs.dev);
+        assert!(fs.statfs().free_blocks + 2 >= empty, "{} of {empty}", fs.statfs().free_blocks);
+        let again = fs.create_file(ROOT, "again", 0o600).unwrap();
+        fs.write(again, 0, &vec![9; pages as usize / 2 * BLOCK_SIZE]).unwrap();
+        fs.commit_txg().unwrap();
+        clean(&mut fs.dev);
+        let mut buf = [0; 4];
+        fs.read(keep, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"keep");
+    }
+}
+
+#[test]
+fn a_full_volume_deletes_a_file_with_many_attributes() {
+    let mut fs = volume();
+    let f = fs.create_file(ROOT, "tagged", 0o600).unwrap();
+    for i in 0..200 { fs.setxattr(f, &format!("user.{i:03}"), &[i as u8; 1300]).unwrap() }
+    let big = fs.create_file(ROOT, "big", 0o600).unwrap();
+    fill(&mut fs, big);
+    fs.commit_txg().unwrap();
+    fs.unlink(ROOT, "tagged").unwrap();
+    fs.commit_txg().unwrap();
+    clean(&mut fs.dev);
+    assert_eq!(fs.stat(f), Err(Error::NotFound));
+}
+
+#[test]
+fn deferred_blocks_are_kept_as_ranges() {
+    let mut fs = Mpfs::format(Disk::new(1 << 16), [3; 16], "ranges").unwrap();
+    let f = fs.create_file(ROOT, "f", 0o600).unwrap();
+    fs.write(f, 0, &vec![1; 20_000 * BLOCK_SIZE]).unwrap();
+    fs.commit_txg().unwrap();
+    fs.unlink(ROOT, "f").unwrap();
+    let deferred = &fs.space.as_ref().unwrap().deferred_free;
+    assert!(deferred.count > 20_000);
+    assert!(deferred.ranges() < 40, "{} ranges", deferred.ranges());
+    fs.commit_txg().unwrap();
+    clean(&mut fs.dev);
+}
+
+#[test]
+fn contradictory_free_space_asks_for_a_remount() {
+    let mut fs = volume();
+    let f = fs.create_file(ROOT, "f", 0o600).unwrap();
+    fs.write(f, 0, &[4; 9000]).unwrap();
+    fs.commit_txg().unwrap();
+    // A block of the committed tree listed as free: deleting its owner frees it twice.
+    let root = fs.stat(f).unwrap().extent_root;
+    fs.space.as_mut().unwrap().free.insert(root, 1).unwrap();
+    fs.unlink(ROOT, "f").unwrap();
+    assert_eq!(fs.commit_txg(), Err(Error::NeedsRemount));
+    assert_eq!(fs.create_file(ROOT, "g", 0o600), Err(Error::NeedsRemount));
+    let mut fs = Mpfs::mount(fs.into_device()).unwrap();
+    assert_eq!(fs.lookup(ROOT, "f").unwrap().ino, f);
+    fs.unlink(ROOT, "f").unwrap();
+    fs.commit_txg().unwrap();
     clean(&mut fs.dev);
 }

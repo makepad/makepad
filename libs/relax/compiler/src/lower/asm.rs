@@ -414,7 +414,7 @@ impl<'a> Lcx<'a> {
         }
         let v = self.lower_expr(x);
         let r = self.to_leaves(v, t);
-        let blk = &self.f.blocks[self.cur as usize];
+        let blk = self.f.blocks.at(self.cur as usize);
         for i in blk.insts.iter().rev() {
             if let Inst::Iconst(d, k) = i {
                 if *d == r[0] {
@@ -775,9 +775,11 @@ impl<'a> Lcx<'a> {
         }
         let mem = if host && !naked && self.closure_of.is_none() { self.asm_contract(&ops, &in_ops, &code, &fixups)? } else { AsmMemContract::default() };
         let block = AsmBlock { code, fixups, ins: in_regs, outs: out_regs, regs: used | writes, writes, opts, mem };
-        self.emit(Inst::Call(Callee::Asm(Box::new(block)), ins, rets));
+        let block = self.f.ops.new_asm(block);
+        let call = self.f.ops.call(Callee::Asm(block), ins, rets);
+        self.emit(call);
         if naked {
-            self.f.naked = true;
+            self.f.set_naked(true);
         }
         if noreturn && selector.is_none() {
             self.term(Term::Unreachable);
@@ -795,7 +797,7 @@ impl<'a> Lcx<'a> {
                 let (yes, next) = (self.f.block(), self.f.block());
                 self.term(Term::Branch(taken, yes, next));
                 self.switch(yes);
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 self.lower_expr(*block);
                 self.drop_stmt_temps_from(mark);
                 self.goto(join);
@@ -886,7 +888,7 @@ fn regs_of(ops: &[AsmOp], regs: &[Option<(PReg, Option<Class>)>], d: VReg, outs:
 
 #[cfg(test)]
 mod tests {
-    use relax_backend::rir::{AsmBlock, AsmMemContract, Callee, Inst, ASM_REGISTER_ONLY};
+    use relax_backend::rir::{AsmBlock, AsmMemContract, Callee, ASM_REGISTER_ONLY};
 
     /// The RIR of `name` in `source` (one unit each, so one fn's error stays its own).
     fn rir(source: &str, name: &str) -> Result<relax_backend::rir::Func, String> {
@@ -901,8 +903,9 @@ mod tests {
 
     /// The `asm!` blocks of `name` in `source`.
     fn blocks(source: &str, name: &str) -> Result<Vec<AsmBlock>, String> {
-        Ok(rir(source, name)?.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-            Inst::Call(Callee::Asm(a), ..) => Some((**a).clone()),
+        let f = rir(source, name)?;
+        Ok(f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| match f.ops.as_call(i)?.callee {
+            Callee::Asm(a) => Some(f.ops.asm(a).clone()),
             _ => None,
         }).collect())
     }
@@ -979,7 +982,7 @@ mod tests {
     fn zmm_and_kreg_operands() {
         isolated_test!(zmm_and_kreg_operands);
         use relax_backend::asm::{dis, Arch};
-        use relax_backend::rir::{Conv, IntTy};
+        use relax_backend::rir::{Conv, Inst, IntTy};
         let source = r#"#![no_std]
             pub fn not_mask(m: u16) -> u16 {
                 let r: u16;
@@ -1050,8 +1053,8 @@ mod tests {
         assert_eq!(lines, [format!("kmovw k1, {}", gpr(b.ins[0], 32)), "knotw k2, k1".to_string(), format!("kmovw {}, k2", gpr(b.outs[0], 32))]);
         // kmovw reads 16 bits: a signed byte goes in zero-extended (-1i8 is k = 0x00ff, not 0xffff)
         let f = rir(source, "byte_mask").unwrap();
-        let insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).collect();
-        let Some(Inst::Call(Callee::Asm(_), ins, _)) = insts.iter().find(|i| matches!(i, Inst::Call(Callee::Asm(_), ..))) else { panic!("{insts:?}") };
+        let insts: Vec<_> = f.blocks.iter().flat_map(|b| b.insts).collect();
+        let Some(relax_backend::rir::CallRef { callee: Callee::Asm(_), args: ins, .. }) = insts.iter().filter_map(|i| f.ops.as_call(i)).find(|c| matches!(c.callee, Callee::Asm(_))) else { panic!("{insts:?}") };
         assert!(insts.iter().any(|i| matches!(i, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: false }), d, _) if *d == ins[0])), "{insts:?}");
         for (name, why) in [("k0", "the k0 AVX mask register cannot be used as an operand"), ("k0_class", "`kreg0` can only be used as a clobber"),
             ("modifier", "invalid asm template modifier `e`"), ("float_mask", "cannot be used with this register class")] {

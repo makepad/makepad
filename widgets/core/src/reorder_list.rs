@@ -1064,13 +1064,13 @@ mod cancel_tests {
         let mut drag = ReorderDrag::press(0, 110.0);
         drag.move_to(300.0, 4.0, &rows);
         assert!(drag.commit().is_some(), "the drag would commit; the test proves nothing otherwise");
-        list.drag_handle = live_id!(grip);
+        list.drag_handle = id!(grip);
         list.drag = Some(drag);
         // The host takes the mouse press itself away.
-        cx.fingers.cancel_digit(live_id!(mouse).into());
+        cx.fingers.cancel_digit(id!(mouse).into());
         let cancel = Event::FingerCancel(crate::event::FingerCancelEvent {
             window_id: WindowId(1, 1),
-            digit_id: live_id!(mouse).into(),
+            digit_id: id!(mouse).into(),
             device: DigitDevice::Mouse { button: MouseButton::PRIMARY },
             abs: dvec2(10.0, 300.0),
             time: 1.0,

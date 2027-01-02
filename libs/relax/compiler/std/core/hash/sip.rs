@@ -4,6 +4,8 @@
 //! Message words are single unaligned loads (real core's load_int_le!); an integer write takes the
 //! short path (rustc_data_structures' sip128 short_write): the same bytes, no byte slice.
 
+#![relax(hot)]
+
 use super::Hasher;
 use crate::ptr;
 

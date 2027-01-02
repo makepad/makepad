@@ -2,6 +2,7 @@
 
 //! WPT response headers and byte-preserving template expansion.
 use crate::http_server::LoopbackPorts;
+use makepad_compact_str::CompactStr;
 use makepad_web_net::{Headers, RawHttpRequest};
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -67,7 +68,7 @@ pub(crate) struct Context<'a> {
     pub path: &'a str,
     pub hosts: Hosts,
     pub ports: LoopbackPorts,
-    pub query: Vec<(String, String)>,
+    pub query: Vec<(CompactStr, CompactStr)>,
 }
 
 pub(crate) fn set(headers: &mut Headers, name: &str, value: &str) {
@@ -165,7 +166,7 @@ impl Sidecars {
             for (key, _) in fields { headers.retain(|(k, _)| !k.eq_ignore_ascii_case(key)); }
             for (key, value) in fields {
                 let value = ctx.substitute(value.as_bytes());
-                headers.push((key.clone(), String::from_utf8_lossy(&value).into_owned()));
+                headers.push((key.clone(), String::from_utf8_lossy(&value).into()));
             }
         };
         let dir = path.rsplit_once('/').map_or("", |(d, _)| d);

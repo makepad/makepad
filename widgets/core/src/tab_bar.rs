@@ -3,11 +3,11 @@ use crate::{
     event::ScrollDirection,
     makepad_derive_widget::*,
     makepad_draw::*,
+    scan::ScanSpawned,
     scroll_bars::ScrollBars,
     tab::{Tab, TabAction},
     widget::*,
 };
-use std::collections::HashMap;
 use crate::widget_tree::CxWidgetExt;
 
 /// A sample of finger position and time, used for flick velocity calculation.
@@ -45,7 +45,7 @@ script_mod! {
         margin: 0.
 
         draw_drag +: {
-            draw_depth: 10
+            draw_depth: 10.0
             color: theme.color_bg_container
         }
 
@@ -244,11 +244,14 @@ pub struct TabBar {
 
     // Templates stored as rooted ScriptObjectRef - populated in on_after_apply
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
     /// Each tab is a widget of its own, registered in the widget tree as
     /// this bar's child under its tab id (the design tweaker picks them).
     #[rust]
     tabs: ComponentMap<LiveId, (WidgetRef, LiveId)>,
+    /// A collect run's tab per template, drawn after the bar (see `crate::scan`).
+    #[rust]
+    scan_spawned: ScanSpawned,
     /// The widget-tree node the tabs hang under. A bar embedded in a Dock
     /// is not a tree node itself (the Dock owns it by value), so the Dock
     /// hands in its own uid and the tabs read as `dock.<tab_id>`.
@@ -501,13 +504,19 @@ impl Widget for TabBar {
         }
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, _walk: Walk) -> DrawStep {
+    /// Spawns a tab of every template: the app adds its tabs as it runs.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
         if self.draw_state.begin(cx, ()) {
             return DrawStep::make_step();
         }
         if let Some(()) = self.draw_state.get() {
             self.draw_state.end();
         }
+        self.scan_spawned.draw(cx, scope);
         DrawStep::done()
     }
 }
@@ -857,4 +866,24 @@ pub enum TabBarAction {
     TabCloseWasPressed(LiveId),
     #[default]
     None,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dragged tab's ground is first drawn in a drag, so nothing before that says it's broken.
+    #[test]
+    fn the_drag_ground_has_a_shader_that_compiles() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let widget = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {use mod.widgets.* TabBar{}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut bar = widget.borrow_mut::<TabBar>().unwrap();
+        bar.draw_drag.draw_vars.ensure_compiled(&mut cx);
+        assert!(bar.draw_drag.draw_vars.can_instance());
+        assert_eq!(bar.draw_drag.draw_depth, 10.0);
+    }
 }

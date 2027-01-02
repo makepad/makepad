@@ -950,3 +950,34 @@ fn coplanar_caps_over_an_earlier_unions_needles_stay_closed() {
     }
     assert!(failed.is_empty(), "every union closed, manifold and without flat triangles:\n{}", failed.join("\n"));
 }
+
+/// The parts of a union are kept until it is built: together they count, not only the last mesh.
+#[test]
+fn a_byte_limit_covers_the_steps_and_what_they_ask_for() {
+    let sphere = |segments, rings| Op::Sphere { radius: 5.0, segments, rings };
+    let mut g = Graph::new();
+    let balls: Vec<NodeId> = (0..40).map(|i| {
+        let source = g.push(sphere(64 + i, 32)).unwrap();
+        g.push(Op::Transform { source, at: [20.0 * f64::from(i), 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }).unwrap()
+    }).collect();
+    let limited = |most_bytes| {
+        let mut evaluator = Evaluator::new();
+        evaluator.most_bytes = most_bytes;
+        evaluator
+    };
+    let mut e = limited(4 << 20);
+    assert!(e.mesh(&g, balls[0], None).is_ok(), "one fits");
+    let why = balls.iter().find_map(|id| e.mesh(&g, *id, None).err()).expect("all of them do not");
+    assert!(why.message.contains("more than 4 MB"), "{}", why.message);
+    // What no evaluation used for some rounds makes room again.
+    (0..8).for_each(|_| e.begin());
+    assert!(e.mesh(&g, balls[39], None).is_ok());
+    let mut free = Evaluator::new();
+    assert!(balls.iter().all(|id| free.mesh(&g, *id, None).is_ok()));
+    // A count that no memory holds is refused before anything is made of it.
+    for op in [sphere(4_000_000_000, 4_000_000_000), Op::Torus { radius: 9.0, tube: 1.0, segments: 1_000_000, sides: 1_000_000 }, Op::Cylinder { radius: 1.0, top_radius: 1.0, height: 1.0, segments: u32::MAX }] {
+        let id = g.push(op).unwrap();
+        let why = limited(512 << 20).mesh(&g, id, None).unwrap_err();
+        assert!(why.message.contains("more than 512 MB"), "{}", why.message);
+    }
+}

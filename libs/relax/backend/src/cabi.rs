@@ -331,7 +331,9 @@ pub fn plan(sig: &CSig, t: Target) -> Plan {
                         ArgPlan::Parts(parts)
                     } else {
                         fi = n_flt;
-                        ArgPlan::Stack(st.take(round_up(a.size, 8), a.align.max(8)), a.size)
+                        // Apple packs it as its members would be: f32s at 4 bytes
+                        let slot = if apple { 1 } else { 8 };
+                        ArgPlan::Stack(st.take(round_up(a.size, slot), a.align.max(slot)), a.size)
                     }
                 } else {
                     let words = (a.size + 7) / 8;
@@ -437,6 +439,22 @@ mod tests {
         let p = plan(&CSig { conv: CConv::Host, args: vec![CArg::Scalar(I64), CArg::Scalar(I32), CArg::Scalar(Mem::F64)], ret: None, n_fixed: 1, ret_narrow: None, unwinds: false, math: false }, Target::Darwin64);
         assert_eq!(p.args[1], ArgPlan::Scalar(PLoc::Stack(0), 8));
         assert_eq!(p.args[2], ArgPlan::Scalar(PLoc::Stack(8), 8));
+    }
+
+    /// Float aggregates past the float registers: Apple packs them at their own size and
+    /// alignment (as clang and rustc do), standard AAPCS64 gives each whole 8-byte slots.
+    #[test]
+    fn float_aggregates_on_the_stack() {
+        let agg = |n: u32| CArg::Agg(CAgg { size: 4 * n, align: 4, fields: (0..n).map(|k| (4 * k, Mem::F32)).collect() });
+        let mut args = vec![CArg::Scalar(Mem::F64); 8];
+        args.extend([agg(3), CArg::Scalar(Mem::F32), agg(3), agg(1), CArg::Scalar(Mem::F64)]);
+        let sig = CSig { conv: CConv::Host, args, ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
+        let at = |t| plan(&sig, t).args[8..].iter().map(|a| match a {
+            ArgPlan::Stack(o, _) | ArgPlan::Scalar(PLoc::Stack(o), _) => *o,
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>();
+        assert_eq!(at(Target::Darwin64), [0, 12, 16, 28, 32]);
+        assert_eq!(at(Target::Aapcs64), [0, 16, 24, 40, 48]);
     }
 
     /// Standard AAPCS64 (Linux/Android, e.g. JNI's variadic Call*Method): variadic arguments

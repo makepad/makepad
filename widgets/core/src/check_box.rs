@@ -1171,7 +1171,7 @@ impl CheckBox {
         // instance is emitted so a label-first box draws its mark at the end.
         self.draw_bg.set_uniform(
             cx,
-            live_id!(mark_at_end),
+            id!(mark_at_end),
             &[if self.label_before { 1.0 } else { 0.0 }],
         );
         // The toggle's knob follows the drag through two uniforms the
@@ -1181,8 +1181,8 @@ impl CheckBox {
             Some(drag) if drag.moved => (1.0, drag.pos),
             _ => (0.0, 0.0),
         };
-        self.draw_bg.set_uniform(cx, live_id!(drag), &[drag]);
-        self.draw_bg.set_uniform(cx, live_id!(drag_pos), &[drag_pos]);
+        self.draw_bg.set_uniform(cx, id!(drag), &[drag]);
+        self.draw_bg.set_uniform(cx, id!(drag_pos), &[drag_pos]);
         // The knob's liquid motion, read for the face: the five values of
         // the cap's motion, and the knob's position while the motion or a
         // drag drives it. The springs work in points of the knob's travel.
@@ -1190,22 +1190,22 @@ impl CheckBox {
             let travel = self.knob_travel(cx);
             self.cap_motion.resize(travel);
             let mut size = [0.0f32];
-            self.draw_bg.get_uniform(cx, live_id!(size), &mut size);
+            self.draw_bg.get_uniform(cx, id!(size), &mut size);
             let (value, dragging) = self.knob_motion_value(cx);
             let (stretch, dir, press, sqa, sqx, drawn) =
                 self.cap_motion.read(value, (size[0] as f64 * 0.5).max(1.0), dragging);
-            self.draw_bg.set_uniform(cx, live_id!(cap_stretch), &[stretch]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_dir), &[dir]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_press), &[press]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_squash_along), &[sqa]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_squash_across), &[sqx]);
+            self.draw_bg.set_uniform(cx, id!(cap_stretch), &[stretch]);
+            self.draw_bg.set_uniform(cx, id!(cap_dir), &[dir]);
+            self.draw_bg.set_uniform(cx, id!(cap_press), &[press]);
+            self.draw_bg.set_uniform(cx, id!(cap_squash_along), &[sqa]);
+            self.draw_bg.set_uniform(cx, id!(cap_squash_across), &[sqx]);
             // The knob stays where the motion has it at rest too: handed back
             // to the animator's `active` the frame the motion stopped, it
             // jumped by whatever the two still differed (a hair, or more
             // while the animator still eased), just after it had settled.
             let follow = 1.0;
-            self.draw_bg.set_uniform(cx, live_id!(knob_t), &[drawn as f32]);
-            self.draw_bg.set_uniform(cx, live_id!(knob_follow), &[follow]);
+            self.draw_bg.set_uniform(cx, id!(knob_t), &[drawn as f32]);
+            self.draw_bg.set_uniform(cx, id!(knob_follow), &[follow]);
         }
         self.draw_bg.begin(cx, walk, self.layout);
 
@@ -1278,7 +1278,7 @@ impl CheckBox {
                 let rect = self.draw_bg.area().rect(cx);
                 let label_rect = label_area.rect(cx);
                 let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
-                self.draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
+                self.draw_bg.set_instance_on_area(cx, id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
             }
         }
         self.draw_knob_icons(cx);
@@ -1345,7 +1345,7 @@ impl CheckBox {
             return true;
         }
         let mut aspect = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(pill_aspect), &mut aspect);
+        self.draw_bg.get_uniform(cx, id!(pill_aspect), &mut aspect);
         aspect[0] > 0.0
     }
 
@@ -1378,18 +1378,18 @@ impl CheckBox {
     /// whose shader has no pill.
     fn knob_geometry(&mut self, cx: &mut Cx) -> Option<(DVec2, f64, f32)> {
         let mut aspect = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(pill_aspect), &mut aspect);
+        self.draw_bg.get_uniform(cx, id!(pill_aspect), &mut aspect);
         let mut size = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(size), &mut size);
+        self.draw_bg.get_uniform(cx, id!(size), &mut size);
         if aspect[0] <= 0.0 || size[0] <= 0.0 {
             return None;
         }
         let mut border = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(border_size), &mut border);
+        self.draw_bg.get_uniform(cx, id!(border_size), &mut border);
         let mut inset = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(knob_inset), &mut inset);
+        self.draw_bg.get_uniform(cx, id!(knob_inset), &mut inset);
         let mut active = [0.0f32];
-        self.draw_bg.get_instance(cx, live_id!(active), &mut active);
+        self.draw_bg.get_instance(cx, id!(active), &mut active);
         let knob_t = match self.drag {
             Some(drag) if drag.moved => drag.pos,
             _ => active[0],
@@ -1412,7 +1412,7 @@ impl CheckBox {
     /// The mark box's middle on the window: our middle, moved to line up with the label's first line.
     fn mark_box_center_y(&self, cx: &Cx, rect: Rect) -> f64 {
         let mut offset_y = [0.0f32];
-        self.draw_bg.get_instance_on_area(cx, live_id!(mark_box_offset_y), &mut offset_y);
+        self.draw_bg.get_instance_on_area(cx, id!(mark_box_offset_y), &mut offset_y);
         rect.pos.y + rect.size.y * 0.5 + offset_y[0] as f64
     }
 
@@ -1457,9 +1457,9 @@ impl CheckBox {
             return None;
         }
         let mut aspect = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(pill_aspect), &mut aspect);
+        self.draw_bg.get_uniform(cx, id!(pill_aspect), &mut aspect);
         let mut size = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(size), &mut size);
+        self.draw_bg.get_uniform(cx, id!(size), &mut size);
         let th = size[0] as f64;
         let w = th * aspect[0] as f64;
         if th <= 0.0 {
@@ -1483,10 +1483,10 @@ impl CheckBox {
         let press = if self.drag.is_some() { 1.0 } else { 0.0 };
         if self.field.tick(cx, event, press) {
             let (f, a, c, t) = self.field.read(press);
-            self.draw_bg.set_uniform(cx, live_id!(cap_field), &[f]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_pointer_along), &[a]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_pointer_across), &[c]);
-            self.draw_bg.set_uniform(cx, live_id!(cap_time), &[t]);
+            self.draw_bg.set_uniform(cx, id!(cap_field), &[f]);
+            self.draw_bg.set_uniform(cx, id!(cap_pointer_along), &[a]);
+            self.draw_bg.set_uniform(cx, id!(cap_pointer_across), &[c]);
+            self.draw_bg.set_uniform(cx, id!(cap_time), &[t]);
             self.draw_bg.redraw(cx);
         }
         match event {
@@ -1507,13 +1507,13 @@ impl CheckBox {
 
     fn knob_travel(&mut self, cx: &mut Cx) -> f64 {
         let mut aspect = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(pill_aspect), &mut aspect);
+        self.draw_bg.get_uniform(cx, id!(pill_aspect), &mut aspect);
         let mut size = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(size), &mut size);
+        self.draw_bg.get_uniform(cx, id!(size), &mut size);
         let mut border = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(border_size), &mut border);
+        self.draw_bg.get_uniform(cx, id!(border_size), &mut border);
         let mut inset = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(knob_inset), &mut inset);
+        self.draw_bg.get_uniform(cx, id!(knob_inset), &mut inset);
         let size = size[0] as f64;
         if self.knob_centred(cx) {
             return (size * aspect[0] as f64 - size).max(1.0);
@@ -1527,7 +1527,7 @@ impl CheckBox {
     /// height rather than the round toggle's.
     fn knob_centred(&mut self, cx: &mut Cx) -> bool {
         let mut centred = [0.0f32];
-        self.draw_bg.get_uniform(cx, live_id!(knob_centred), &mut centred);
+        self.draw_bg.get_uniform(cx, id!(knob_centred), &mut centred);
         centred[0] > 0.5
     }
 
@@ -1730,7 +1730,7 @@ impl Widget for CheckBox {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(checked) {
+        if method == id!(checked) {
             let is_active = vm.with_cx(|cx| self.animator_in_state(cx, ids!(active.on)));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(is_active));
         }
@@ -1911,7 +1911,7 @@ impl Widget for CheckBox {
                         // The knob picks up from where the slide has taken it
                         // so far, anchored to the pointer from here on.
                         let mut active = [0.0f32];
-                        self.draw_bg.get_instance(cx, live_id!(active), &mut active);
+                        self.draw_bg.get_instance(cx, id!(active), &mut active);
                         drag.moved = true;
                         drag.start_pos = active[0];
                         drag.start_x = fe.abs.x;
@@ -1957,13 +1957,6 @@ impl Widget for CheckBox {
 impl CheckBoxRef {
     pub fn changed(&self, actions: &Actions) -> Option<bool> {
         self.borrow().and_then(|inner| inner.changed(actions))
-    }
-
-    pub fn set_text(&self, text: &str) {
-        if let Some(mut inner) = self.borrow_mut() {
-            let s = inner.text.as_mut_empty();
-            s.push_str(text);
-        }
     }
 
     pub fn active(&self, cx: &Cx) -> bool {

@@ -55,9 +55,9 @@ fn eof_unbraced_lambda_let_binds() {
     errs.extend(vm.take_errors());
     assert!(errs.is_empty(), "eval errors: {errs:?}");
     // Body must not have run at eval: hits still 0.
-    let hits = resolve(vm, "auto_close_eof_unbraced", live_id!(hits));
+    let hits = resolve(vm, "auto_close_eof_unbraced", id!(hits));
     assert_eq!(hits.as_number(), Some(0.0), "lambda body ran at eval time");
-    let c = resolve(vm, "auto_close_eof_unbraced", live_id!(c));
+    let c = resolve(vm, "auto_close_eof_unbraced", id!(c));
     let is_fn = c.as_object().map(|o| vm.bx.heap.is_fn(o)).unwrap_or(false);
     assert!(is_fn, "c did not bind to a fn (got {c:?})");
     let out = vm.call(c, &[NIL]);
@@ -74,7 +74,7 @@ fn eof_braced_lambda_let_binds() {
     let mut errs = vm.bx.captured_errors.take().unwrap().into_iter().map(|e| e.text).collect::<Vec<String>>();
     errs.extend(vm.take_errors());
     assert!(errs.is_empty(), "eval errors: {errs:?}");
-    let c = resolve(vm, "auto_close_eof_braced", live_id!(c));
+    let c = resolve(vm, "auto_close_eof_braced", id!(c));
     let is_fn = c.as_object().map(|o| vm.bx.heap.is_fn(o)).unwrap_or(false);
     assert!(is_fn, "c did not bind to a fn (got {c:?})");
     let out = vm.call(c, &[NIL]);
@@ -86,7 +86,7 @@ fn eof_braced_lambda_let_binds() {
 fn eof_call_result_let_binds() {
     let vm = &mut test_vm();
     let _ = eval_str(vm, "callres", "\nfn nine(){ 9 }\nlet c = nine()");
-    let c = resolve(vm, "auto_close_eof_callres", live_id!(c));
+    let c = resolve(vm, "auto_close_eof_callres", id!(c));
     assert_eq!(c.as_number(), Some(9.0), "got {c:?}");
 }
 
@@ -147,7 +147,7 @@ fn notrap_scope_probe_is_silent() {
             .expect("body scope")
     };
     vm.bx.captured_errors = Some(Vec::new());
-    let miss = vm.bx.heap.scope_value(scope, live_id!(on_app_resize), NoTrap);
+    let miss = vm.bx.heap.scope_value(scope, id!(on_app_resize), NoTrap);
     assert!(miss.is_err() || miss.is_nil(), "expected a miss, got {miss:?}");
     let mut errs = vm.bx.captured_errors.take().unwrap().into_iter().map(|e| e.text).collect::<Vec<String>>();
     errs.extend(vm.take_errors());
@@ -155,7 +155,7 @@ fn notrap_scope_probe_is_silent() {
 
     vm.bx.captured_errors = Some(Vec::new());
     let trap = vm.trap();
-    let _miss = vm.bx.heap.scope_value(scope, live_id!(on_app_resize), trap);
+    let _miss = vm.bx.heap.scope_value(scope, id!(on_app_resize), trap);
     let mut errs = vm.bx.captured_errors.take().unwrap().into_iter().map(|e| e.text).collect::<Vec<String>>();
     errs.extend(vm.take_errors());
     assert!(

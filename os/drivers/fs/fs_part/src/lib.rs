@@ -45,6 +45,15 @@ pub struct DiskProbe {
     pub partitions: Vec<ProbedPartition>,
 }
 
+/// The filesystem kind of one partition among others. A partition that cannot be read or
+/// checked is listed as `Unknown`, so it does not hide its neighbours.
+fn partition_kind(probed: Result<FsKind, FsError>) -> Result<FsKind, FsError> {
+    match probed {
+        Err(FsError::DeviceGone) => Err(FsError::DeviceGone),
+        other => Ok(other.unwrap_or(FsKind::Unknown)),
+    }
+}
+
 /// Scans a block device for GPT (primary + backup fallback), MBR (primary + EBR chain),
 /// ISO-hybrid, or superfloppy volumes and identifies each partition's `FsKind`.
 pub fn scan_disk<B: BlockReader>(dev: &mut B) -> Result<DiskProbe, FsError> {
@@ -68,7 +77,7 @@ pub fn scan_disk<B: BlockReader>(dev: &mut B) -> Result<DiskProbe, FsError> {
         if let Some(mut parts) = gpt::try_parse_gpt(dev, &lba0, has_ee)? {
             for p in &mut parts {
                 let cached = (p.start_lba == 0).then_some(lba0.as_slice());
-                p.fs_kind = magic::probe_fs_kind_cached(dev, p.start_lba, p.sector_count, cached, None)?;
+                p.fs_kind = partition_kind(magic::probe_fs_kind_cached(dev, p.start_lba, p.sector_count, cached, None))?;
             }
             return Ok(DiskProbe {
                 table_kind: PartitionTableKind::Gpt,
@@ -108,7 +117,7 @@ pub fn scan_disk<B: BlockReader>(dev: &mut B) -> Result<DiskProbe, FsError> {
         for p in &mut parts {
             let cached0 = (p.start_lba == 0).then_some(lba0.as_slice());
             let cached_iso = (p.start_lba == 0).then_some(cached_pvd.as_deref()).flatten();
-            p.fs_kind = magic::probe_fs_kind_cached(dev, p.start_lba, p.sector_count, cached0, cached_iso)?;
+            p.fs_kind = partition_kind(magic::probe_fs_kind_cached(dev, p.start_lba, p.sector_count, cached0, cached_iso))?;
         }
         return Ok(DiskProbe {
             table_kind,

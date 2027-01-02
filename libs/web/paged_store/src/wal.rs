@@ -5,6 +5,10 @@ use format::*;
 use std::collections::HashMap;
 use std::sync::{RwLock, atomic::{AtomicBool, Ordering}};
 
+/// Where a segment ends on a store whose file sync rewrites the whole file: a strict commit then
+/// costs at most this much beside its own frame, however long the log is.
+const WHOLE_FILE_SEGMENT: u64 = 512 << 10;
+
 pub(crate) struct Delta {
     pub tx_id: u64,
     pub next: u64,
@@ -192,7 +196,13 @@ fn sync_chain(db: &PagedDb, chain: &[Arc<WalSegment>], durable: u64, durable_gen
 
 pub(crate) fn commit(tx: &mut WriteTx<'_>, durability: Durability) -> Result<()> {
     let db = &(*tx.db).clone();
-    if tx.base.wal_chain.is_empty() { rotate(db, tx.base.meta.next_page_id)?; }
+    // Only a log that is durable to its end goes on in a new segment, so that no crash
+    // leaves the new one behind without what it continues.
+    let full = db.fs.caps().whole_file_sync_fallback && tx.base.wal_chain.last().is_some_and(|seg| {
+        let c = db.coord.lock().unwrap();
+        seg.bytes() >= WHOLE_FILE_SEGMENT && c.durable_tx_id == tx.base.meta.tx_id && c.durable_gen >= seg.generation
+    });
+    if full || tx.base.wal_chain.is_empty() { rotate(db, tx.base.meta.next_page_id)?; }
     let (chain, durable, durable_gen) = {
         let c = db.coord.lock().unwrap();
         c.available()?;
@@ -579,6 +589,60 @@ pub(crate) fn verify_chain(view: &Published, anchor: &Meta, fold: &mut Fold) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a store that syncs whole files, a strict commit writes a bounded part of the log, and
+    /// every commit is there after a power cut, also one right after a new segment began.
+    #[test]
+    fn whole_file_syncs_stay_small_as_the_log_grows() -> Result<()> {
+        const SIZE: usize = 4072 * 24;
+        let fs = Arc::new(FaultInjectingFs::with_caps(FsCaps::makepad_store(), 1));
+        let db = Profile::open(fs.clone())?.create(b"s", b"d", Config::default(), |_| Ok(()))?;
+        let reopen = || Profile::open(Arc::new(fs.power_cut()))?.open_db(b"s", b"d", Config::default(), None);
+        let put = |n: u32, durability| -> Result<()> {
+            let mut tx = db.write()?;
+            tx.put(&n.to_be_bytes(), &[n as u8; SIZE])?;
+            tx.commit(durability)?;
+            Ok(())
+        };
+        let segments = || db.coord.lock().unwrap().published.wal_chain.len();
+        let mut last = segments();
+        for n in 0..12 {
+            fs.clear_events();
+            put(n, Durability::Strict)?;
+            let synced: Vec<_> = fs.events().into_iter().filter(|e| e.op == Op::Sync).map(|e| e.path).collect();
+            assert_eq!(synced.len(), 1, "commit {n} syncs one file: {synced:?}");
+            assert!(fs.open_read_only(&synced[0])?.len()? <= WHOLE_FILE_SEGMENT + (128 << 10));
+            let began = segments() != last;
+            last = segments();
+            if began && last == 2 || n == 11 {
+                let db = reopen()?;
+                db.verify()?;
+                let snap = db.snapshot()?;
+                for k in 0..=n { assert_eq!(snap.get(&k.to_be_bytes())?, Some(vec![k as u8; SIZE])); }
+            }
+        }
+        assert!(last > 2, "{last} segments");
+        // Unsynced commits stay in one segment: the log never forks past what is durable.
+        for n in 12..18 { put(n, Durability::Relaxed)?; }
+        assert!(segments() <= last + 1);
+        reopen()?.verify()?;
+        put(18, Durability::Strict)?;
+        assert_eq!(reopen()?.snapshot()?.get(&17u32.to_be_bytes())?, Some(vec![17; SIZE]));
+        db.checkpoint()?;
+        db.verify()?;
+        assert_eq!(reopen()?.snapshot()?.get(&18u32.to_be_bytes())?, Some(vec![18; SIZE]));
+        // Other stores append to one segment, as before.
+        let fs = Arc::new(FaultInjectingFs::new());
+        let db = Profile::open(fs)?.create(b"s", b"d", Config::default(), |_| Ok(()))?;
+        for n in 0..8u32 {
+            let mut tx = db.write()?;
+            tx.put(&n.to_be_bytes(), &[1; SIZE])?;
+            tx.commit(Durability::Strict)?;
+        }
+        assert_eq!(db.coord.lock().unwrap().published.wal_chain.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn replay_rejects_checksummed_overflow_cycle() -> Result<()> {
         let fs = Arc::new(FaultInjectingFs::new());

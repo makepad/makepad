@@ -24,7 +24,7 @@
 
 use {
     super::{
-        font::{draws_emoji_in_colour, has_color_bitmaps, Font, FontId},
+        font::{colour_face_draws_glyph, draws_emoji_in_colour, has_color_bitmaps, Font, FontId},
         font_face::{FontFace, ParsedFontFace},
         font_family::{FontDiagnostics, FontFamily, FontFamilyId},
         layouter::{LaidoutText, Layouter},
@@ -143,6 +143,8 @@ pub(crate) struct SystemFallback {
     /// ([`Self::index_ready`] said no): the index's arrival redraws.
     index_waited: bool,
     prewarm: Prewarm,
+    /// Whether the OS has fonts to look among: without them a miss is settled as it is asked.
+    has_os_fonts: bool,
     /// What landed changed a text drawn before, whichever draw took it in: the
     /// signal hook redraws ([`Self::land`]).
     pending_redraw: bool,
@@ -155,6 +157,7 @@ impl SystemFallback {
         let mut fallback = Self {
             lookups: FxHashMap::default(), emoji_lookups: Default::default(), weights: Default::default(), pool, bundled_after,
             index_waited: false, prewarm: Prewarm::NotStarted, pending_redraw: false,
+            has_os_fonts: system_fonts::has_system_fonts(),
         };
         if bundled_after {
             fallback.start_prewarm();
@@ -460,6 +463,10 @@ impl SystemFallback {
             return;
         }
         let mut misses = std::mem::take(&mut weight.queued);
+        if !self.has_os_fonts {
+            self.exhaust(bold, &misses);
+            return;
+        }
         let known: Vec<FontId> = layouter.loader.system_fallbacks().iter().map(|(id, _)| *id).collect();
         let joined: Vec<_> = known.iter().map(|&id| layouter.loader.get_or_load_font(id).clone()).collect();
         for (_, presentation, text) in &mut misses {
@@ -509,14 +516,24 @@ impl SystemFallback {
         match self.pool.submit(Class::Visible, move || resolve(groups, bold, &known, system_fonts::fallback_candidates)) {
             Ok(task) => self.weights[usize::from(bold)].running = Some((task, misses)),
             // No workers (a single-threaded web build): no OS fonts there either.
-            Err(_) => {
-                for (diagnostics, presentation, text) in &misses {
-                    for unit in lookup_units(*presentation, text) {
-                        self.record(bold, *presentation, unit, Lookup::Exhausted);
-                        self.warn_uncovered(unit, diagnostics);
-                    }
-                }
+            Err(_) => self.exhaust(bold, &misses),
+        }
+    }
+
+    /// Settles `misses` where there are no OS fonts to ask, and says once which characters no
+    /// face draws.
+    fn exhaust(&mut self, bold: bool, misses: &Misses) {
+        let mut undrawn = String::new();
+        for (_, presentation, text) in misses {
+            for unit in lookup_units(*presentation, text) {
+                self.record(bold, *presentation, unit, Lookup::Exhausted);
+                undrawn.extend(unit.chars().find(|&ch| !needs_no_glyph(ch)
+                    && mark_missing_glyph_for_warning(&WARNED_MISSING_GLYPHS, ch)));
             }
+        }
+        if !undrawn.is_empty() {
+            let next = if self.bundled_after { "; the bundled faces are next" } else { "" };
+            log!("text: no font of the families draws {undrawn:?}, and there are no system fonts{next}");
         }
     }
 }
@@ -534,20 +551,29 @@ fn lookup_units(presentation: Presentation, text: &str) -> impl Iterator<Item = 
 /// or an emoji cluster in colour, shaped whole as the shaper draws it.
 fn draws(face: &ParsedFontFace, presentation: Presentation, unit: &str) -> bool {
     match presentation {
-        Presentation::Text => draws_characters(face.face(), unit),
+        Presentation::Text => draws_characters(face, unit),
         Presentation::Emoji => has_color_bitmaps(face.face()) && draws_emoji_in_colour(face, unit),
     }
 }
 
-/// Whether `face` has a glyph for each character of `unit` that needs one.
-fn draws_characters(face: &ttf_parser::Face<'_>, unit: &str) -> bool {
-    unit.chars().filter(|&ch| !needs_no_glyph(ch)).all(|ch| face.glyph_index(ch).is_some())
+/// Whether `face` draws each character of `unit` that needs a glyph. A colour face may map one to a
+/// glyph it has nothing to draw for (iOS's emoji are bitmaps we cannot read): that is not drawn. A
+/// flag's letters may be blank alone: they are drawn when a flag is.
+fn draws_characters(face: &ParsedFontFace, unit: &str) -> bool {
+    let is_colour_face = has_color_bitmaps(face.face());
+    unit.chars().filter(|&ch| !needs_no_glyph(ch)).all(|ch| {
+        face.face().glyph_index(ch).is_some_and(|id| {
+            !is_colour_face
+                || colour_face_draws_glyph(face.face(), id)
+                || matches!(ch, '\u{1F1E6}'..='\u{1F1FF}') && draws_emoji_in_colour(face, "\u{1F1FA}\u{1F1F8}")
+        })
+    })
 }
 
 /// [`draws`] for a face of the families, which shapes each emoji cluster once ([`Font::draws_emoji`]).
 fn font_draws(font: &Font, presentation: Presentation, unit: &str) -> bool {
     match presentation {
-        Presentation::Text => font.with_ttf_parser_face(|face| draws_characters(face, unit)),
+        Presentation::Text => draws_characters(font.face().parsed(), unit),
         Presentation::Emoji => font.draws_emoji(unit),
     }
 }
@@ -591,7 +617,8 @@ fn join(layouter: &mut Layouter, found: Found, bold: bool) -> bool {
 /// The OS lookup of every group, in order, on a worker: the candidates that draw some of
 /// the group's characters, mapped and parsed, until every one is drawn or no candidate
 /// draws the rest. A backend may name one face for the first characters alone (CoreText):
-/// the rest is asked for again, so a face found for some never hides another from the rest.
+/// the rest is asked for again, so a face found for some never hides another from the rest, and
+/// where that brings nothing the first character is asked for alone, then left undrawn.
 /// An emoji cluster is asked for whole (its selector or keycap mark picks the OS's colour
 /// face, CoreText's for `☝️` but not for `☝`) and takes a colour face; where no candidate has
 /// one, the first that draws it plain joins too (the shaper tries the colour faces first).
@@ -607,9 +634,15 @@ fn resolve(groups: Vec<(Script, Presentation, String)>, bold: bool, known: &[Fon
         asked.extend(rest.iter().map(|unit| (unit.to_string(), presentation)));
         // A candidate that draws none of the rest draws none of what is left of it later.
         let (mut tried, mut plain): (Vec<FontId>, Option<Found>) = (Vec::new(), None);
+        let mut first_alone = false;
         while !rest.is_empty() {
             let before = rest.len();
-            let query = if presentation == Presentation::Emoji { Cow::Borrowed(text.as_str()) } else { Cow::Owned(rest.concat()) };
+            let query = match presentation {
+                Presentation::Emoji => Cow::Borrowed(text.as_str()),
+                // The text selector keeps CoreText from naming its emoji face.
+                Presentation::Text if first_alone => Cow::Owned(format!("{}\u{FE0E}", rest[0])),
+                Presentation::Text => Cow::Owned(rest.concat()),
+            };
             for font in candidates(&query, bold) {
                 let id = system_font_id(&font, bold);
                 if known.contains(&id) || tried.contains(&id) || found.iter().any(|f| f.id == id) {
@@ -635,9 +668,18 @@ fn resolve(groups: Vec<(Script, Presentation, String)>, bold: bool, known: &[Fon
                     break;
                 }
             }
-            if rest.len() == before {
+            if rest.len() < before {
+                first_alone = false;
+                continue;
+            }
+            // Only CoreText answers for the first characters alone; the others looked at them all.
+            if presentation == Presentation::Emoji || !cfg!(target_vendor = "apple") {
                 break;
             }
+            if first_alone {
+                rest.remove(0);
+            }
+            first_alone = !first_alone;
         }
         // No colour face draws the emoji: the face that draws it plain does, unless a bundled one can.
         found.extend(plain.filter(|_| !rest.is_empty()));
@@ -808,6 +850,21 @@ mod tests {
         assert_eq!(fallback.in_flight(), 0);
     }
 
+    /// Without OS fonts a miss is settled in the layout that met it: no lookup, no load and no
+    /// redraw, also with a task pool at hand.
+    #[test]
+    fn without_os_fonts_a_miss_is_settled_at_once() {
+        let cx = Cx::new(Box::new(|_, _| {}));
+        let (mut fallback, mut layouter, family) = plex_fallback(cx.task_pool());
+        fallback.has_os_fonts = false;
+        fallback.prewarm = Prewarm::Done;
+        assert!(!fallback.request(&mut layouter, family, "\u{0641}\u{0627}"));
+        assert_eq!(fallback.bundled_may_take(&mut layouter, family, "\u{0641}\u{0627}"), "\u{0641}\u{0627}");
+        assert_eq!(fallback.request_emoji(&mut layouter, family, "\u{1F600}"), (Some("\u{1F600}"), false));
+        assert_eq!(fallback.in_flight(), 0);
+        assert!(!fallback.land(&mut layouter));
+    }
+
     /// A combining mark (`x̅`, `x` + U+0305) drawn by a bundled face that came in for another text
     /// must still trigger an OS lookup even when the base scalar `x` is already in `lookups`.
     #[test]
@@ -867,5 +924,75 @@ mod tests {
         fallback.take_answer(&mut layouter, false, plain, misses);
         assert_eq!(layouter.loader.system_fallbacks().len(), 1);
         assert_eq!(fallback.bundled_may_take(&mut layouter, family, "\u{26BE}"), "\u{26BE}");
+    }
+
+    /// IBM Plex Sans as a colour face: an `sbix` table with a PNG for `é`, a bitmap in a format we
+    /// do not read for `ñ` and none for the rest, with or without Plex's own outlines.
+    fn plex_with_bitmaps(with_outlines: bool) -> ParsedFontFace {
+        let plex = include_bytes!("../../../widgets/resources/IBMPlexSans-Text.ttf");
+        let be = |at: usize, len: usize| plex[at..at + len].iter().fold(0, |n, &byte| n << 8 | usize::from(byte));
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..be(4, 2)).map(|i| 12 + 16 * i).map(|record| {
+            let (offset, len) = (be(record + 8, 4), be(record + 12, 4));
+            (plex[record..record + 4].try_into().unwrap(), plex[offset..offset + len].to_vec())
+        }).filter(|(tag, _)| with_outlines || tag != b"glyf").collect();
+
+        let face = ttf_parser::Face::parse(plex, 0).unwrap();
+        let bitmap = |ch: char| match ch {
+            // A PNG up to its size, which is all that is read here: 1 by 1.
+            'é' => b"\0\0\0\0png \x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec(),
+            _ => b"\0\0\0\0emjc\0\0\0\0".to_vec(),
+        };
+        let bitmaps = ['é', 'ñ'].map(|ch| (face.glyph_index(ch).unwrap().0, bitmap(ch)));
+        // One strike of 64 pixels per em: where each glyph's bitmap starts, then the bitmaps.
+        let glyphs = face.number_of_glyphs();
+        let mut strike = vec![0, 64, 0, 72];
+        let mut data = Vec::new();
+        for id in 0..=glyphs {
+            strike.extend((4 + 4 * (u32::from(glyphs) + 1) + data.len() as u32).to_be_bytes());
+            data.extend(bitmaps.iter().filter(|(glyph, _)| *glyph == id).flat_map(|(_, bytes)| bytes));
+        }
+        tables.push((*b"sbix", [&[0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 12][..], &strike, &data].concat()));
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let mut font = [&plex[..4], &(tables.len() as u16).to_be_bytes(), &[0; 6]].concat();
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, table) in &tables {
+            font.extend([&tag[..], &[0; 4], &(offset as u32).to_be_bytes(), &(table.len() as u32).to_be_bytes()].concat());
+            offset += table.len().next_multiple_of(4);
+        }
+        for (_, mut table) in tables {
+            table.resize(table.len().next_multiple_of(4), 0);
+            font.extend(table);
+        }
+        ParsedFontFace::parse(HostBuf::from_vec(font), 0).unwrap()
+    }
+
+    /// A colour face draws a character by a bitmap we can read or, where it has no bitmap, by an
+    /// outline: a face with both keeps its outline-only letters (`ü`), and the outline beside a
+    /// bitmap we cannot read (`ñ`) does not count.
+    #[test]
+    fn a_colour_face_draws_what_it_has_a_bitmap_or_an_outline_for() {
+        let drawn = |face: &ParsedFontFace| ["é", "ñ", "ü", "\u{0E01}"].map(|unit| draws(face, Presentation::Text, unit));
+        let both = plex_with_bitmaps(true);
+        assert!(has_color_bitmaps(both.face()));
+        assert_eq!(drawn(&both), [true, false, true, false]);
+        assert_eq!(drawn(&plex_with_bitmaps(false)), [true, false, false, false]);
+
+        let noto = ParsedFontFace::parse(HostBuf::from_file_mmap_or_read(&noto_emoji().path).unwrap(), 0).unwrap();
+        for unit in ["\u{1F600}", "\u{1F1FA}", "\u{20E3}"] {
+            assert!(draws(&noto, Presentation::Text, unit), "{unit:?}");
+        }
+    }
+
+    /// CoreText names a face for the first characters of a text alone: one no font draws hides
+    /// none of those after it.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_character_no_font_draws_does_not_hide_the_rest() {
+        let plex = SystemFont { path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources/IBMPlexSans-Text.ttf"), index: 0 };
+        let first_only = |text: &str, _: bool| if text.starts_with('é') { vec![plex.clone()] } else { Vec::new() };
+        let answer = resolve(vec![(Script::Common, Presentation::Text, "\u{0E01}\u{0E02}é\u{0E03}".to_string())], false, &[], first_only);
+        assert_eq!(answer.found.len(), 1);
+        assert_eq!(answer.uncovered, FxHashSet::from_iter(["\u{0E01}", "\u{0E02}", "\u{0E03}"].map(|unit| (unit.to_string(), Presentation::Text))));
     }
 }

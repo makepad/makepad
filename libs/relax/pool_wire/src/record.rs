@@ -22,7 +22,7 @@
 //!            IEEE CRC-32, so a reader can skip the tail and check it on its own later
 //! ```
 
-use crate::codec::{checked_mul, crc32_ieee, crc32_ieee_update, to_usize, WireError, WireReader, WireWriter};
+use crate::codec::{checked_mul, crc32_ieee_update, to_usize, WireError, WireReader, WireWriter};
 use crate::types::{Digest32, RelocField, TierVerdict, WireReloc};
 use core::cmp::Ordering;
 use core::fmt;
@@ -199,6 +199,7 @@ impl TableItem for Digest32 {
         w.put(&self.0)
     }
 
+    #[inline]
     fn get(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Digest32(r.array()?))
     }
@@ -323,12 +324,11 @@ pub enum DiagKind {
     Note = 3,
     /// Function display key ([`FnName`]).
     FnName = 4,
-    /// Instruction offsets and real source locations ([`SourceLocation`]).
-    PcSource = 5,
-    /// Inlined call chains by instruction range ([`InlineSite`]).
-    InlineFrames = 6,
     /// Dependency proofs for this installed body ([`ReloadDeps`]).
     ReloadDeps = 7,
+    /// The function's line table (`crate::lines::FunctionLines`). It travels with a record, last in
+    /// its tail, and is no part of its identity: a pack keeps it in its LINES section.
+    Lines = 8,
 }
 
 impl DiagKind {
@@ -338,9 +338,8 @@ impl DiagKind {
             2 => Ok(DiagKind::PcMap),
             3 => Ok(DiagKind::Note),
             4 => Ok(DiagKind::FnName),
-            5 => Ok(DiagKind::PcSource),
-            6 => Ok(DiagKind::InlineFrames),
             7 => Ok(DiagKind::ReloadDeps),
+            8 => Ok(DiagKind::Lines),
             tag => Err(WireError::UnknownTag { field: "diag kind", tag: tag as u64 }),
         }
     }
@@ -365,94 +364,111 @@ impl DiagEntry<'_> {
 /// ([`FnRecord::decode_hot`]) and check it on its own when it is needed.
 #[derive(Clone, Copy)]
 pub struct DiagTail<'a> {
-    repr: DiagRepr<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum DiagRepr<'a> {
-    Items(&'a [DiagEntry<'a>]),
-    Wire { bytes: &'a [u8], crc32: u32 },
+    items: &'a [DiagEntry<'a>],
+    /// Entries as stored, after `items`.
+    wire: &'a [u8],
+    /// The bytes of the [`DiagKind::Lines`] entry that ends the tail; empty for none.
+    lines: &'a [u8],
+    /// The checksum a decoded tail came with.
+    stored_crc: Option<u32>,
 }
 
 impl<'a> DiagTail<'a> {
-    pub const EMPTY: DiagTail<'static> = DiagTail { repr: DiagRepr::Items(&[]) };
+    pub const EMPTY: DiagTail<'static> = DiagTail::new(&[]);
 
+    /// A tail of `entries`, none of them a line table ([`DiagTail::with_lines`]).
     pub const fn new(entries: &'a [DiagEntry<'a>]) -> Self {
-        DiagTail { repr: DiagRepr::Items(entries) }
+        DiagTail { items: entries, wire: &[], lines: &[], stored_crc: None }
+    }
+
+    /// The tail without its line table.
+    pub fn without_lines(&self) -> Self {
+        if self.lines.is_empty() { *self } else { DiagTail { lines: &[], stored_crc: None, ..*self } }
+    }
+
+    /// The tail with `lines` as its line table, empty for none.
+    pub fn with_lines(&self, lines: &'a [u8]) -> Self {
+        if lines.is_empty() { self.without_lines() } else { DiagTail { lines, stored_crc: None, ..*self } }
+    }
+
+    /// The line table's bytes, empty for none; meaningful once the tail is checked.
+    pub fn lines(&self) -> &'a [u8] { self.lines }
+
+    fn lines_entry(&self) -> Option<DiagEntry<'a>> {
+        (!self.lines.is_empty()).then_some(DiagEntry { kind: DiagKind::Lines, bytes: self.lines })
     }
 
     /// The tail's encoded length.
     pub fn wire_len(&self) -> Result<u64, WireError> {
-        match self.repr {
-            DiagRepr::Items(items) => items
-                .iter()
-                .try_fold(0u64, |n, e| n.checked_add(DiagEntry::HEAD_LEN as u64)?.checked_add(e.bytes.len() as u64))
-                .ok_or(WireError::Overflow { field: "diag length" }),
-            DiagRepr::Wire { bytes, .. } => Ok(bytes.len() as u64),
-        }
+        self.items.iter().copied().chain(self.lines_entry())
+            .try_fold(self.wire.len() as u64, |n, e| n.checked_add(DiagEntry::HEAD_LEN as u64)?.checked_add(e.bytes.len() as u64))
+            .ok_or(WireError::Overflow { field: "diag length" })
     }
 
     fn crc(&self) -> u32 {
-        match self.repr {
-            DiagRepr::Items(items) => items.iter().fold(0, |crc, e| {
-                let crc = crc32_ieee_update(crc, &(e.kind as u16).to_le_bytes());
-                let crc = crc32_ieee_update(crc, &(e.bytes.len() as u64).to_le_bytes());
-                crc32_ieee_update(crc, e.bytes)
-            }),
-            DiagRepr::Wire { crc32, .. } => crc32,
-        }
+        if let Some(crc) = self.stored_crc { return crc; }
+        let entry = |crc, e: &DiagEntry<'_>| {
+            let crc = crc32_ieee_update(crc, &(e.kind as u16).to_le_bytes());
+            let crc = crc32_ieee_update(crc, &(e.bytes.len() as u64).to_le_bytes());
+            crc32_ieee_update(crc, e.bytes)
+        };
+        let crc = crc32_ieee_update(self.items.iter().fold(0, entry), self.wire);
+        self.lines_entry().iter().fold(crc, entry)
     }
 
     fn write(&self, w: &mut impl WireWriter) -> Result<(), WireError> {
-        match self.repr {
-            DiagRepr::Items(items) => items.iter().try_for_each(|e| {
-                w.put_u16(e.kind as u16)?;
-                w.put_u64(e.bytes.len() as u64)?;
-                w.put(e.bytes)
-            }),
-            DiagRepr::Wire { bytes, .. } => w.put(bytes),
+        fn entry(w: &mut impl WireWriter, e: &DiagEntry<'_>) -> Result<(), WireError> {
+            w.put_u16(e.kind as u16)?;
+            w.put_u64(e.bytes.len() as u64)?;
+            w.put(e.bytes)
         }
+        for e in self.items { entry(w, e)?; }
+        w.put(self.wire)?;
+        if let Some(e) = self.lines_entry() { entry(w, &e)?; }
+        Ok(())
     }
 
     fn read(r: &mut WireReader<'a>, len: u64, crc32: u32) -> Result<Self, WireError> {
-        Ok(DiagTail { repr: DiagRepr::Wire { bytes: r.take(to_usize(len, "diag length")?)?, crc32 }, })
+        let bytes = r.take(to_usize(len, "diag length")?)?;
+        let mut tail = DiagTail { wire: bytes, stored_crc: Some(crc32), ..DiagTail::EMPTY };
+        let mut entries = WireReader::new(bytes);
+        while entries.remaining() > DiagEntry::HEAD_LEN {
+            let at = bytes.len() - entries.remaining();
+            let (kind, len) = (entries.u16()?, entries.u64()?);
+            // A malformed tail stays whole, for `check` to refuse.
+            let Some(body) = usize::try_from(len).ok().and_then(|n| entries.take(n).ok()) else { break };
+            if kind == DiagKind::Lines as u16 && entries.remaining() == 0 && !body.is_empty() { (tail.wire, tail.lines) = (&bytes[..at], body); }
+        }
+        Ok(tail)
     }
 
     /// The entries, as written; meaningful once [`DiagTail::check`] passed.
     fn entries(&self) -> DiagIter<'a> {
-        match self.repr {
-            DiagRepr::Items(items) => DiagIter { repr: DiagIterRepr::Items(items.iter()) },
-            DiagRepr::Wire { bytes, .. } => DiagIter { repr: DiagIterRepr::Wire(WireReader::new(bytes)) },
-        }
+        DiagIter { items: self.items.iter(), wire: WireReader::new(self.wire), lines: self.lines_entry() }
     }
 
     /// Checks the tail: its checksum (as decoded), then known kinds in ascending order, none
     /// empty, and each kind's grammar. Only function records carry instruction locations.
     fn check(&self, body: Option<&FnRecord<'_>>) -> Result<(), WireError> {
-        let mut prev = None;
-        match self.repr {
-            DiagRepr::Items(items) => {
-                for e in items {
-                    check_diag_entry(prev, e, body)?;
-                    prev = Some(e.kind);
-                }
-            }
-            DiagRepr::Wire { bytes, crc32 } => {
-                let computed = crc32_ieee(bytes);
-                if computed != crc32 {
-                    return Err(WireError::BadChecksum { stored: crc32, computed });
-                }
-                let mut r = WireReader::new(bytes);
-                while r.remaining() > 0 {
-                    let kind = DiagKind::from_u16(r.u16()?)?;
-                    let len = r.u64()?;
-                    let e = DiagEntry { kind, bytes: r.take(to_usize(len, "diag entry")?)? };
-                    check_diag_entry(prev, &e, body)?;
-                    prev = Some(kind);
-                }
-            }
+        if let Some(stored) = self.stored_crc {
+            let computed = DiagTail { stored_crc: None, ..*self }.crc();
+            if computed != stored { return Err(WireError::BadChecksum { stored, computed }); }
         }
-        Ok(())
+        let mut prev = None;
+        if self.items.iter().any(|e| e.kind == DiagKind::Lines) { return Err(WireError::Invalid { field: "line table entry" }); }
+        let mut entry = |e: &DiagEntry<'_>| {
+            check_diag_entry(prev, e, body)?;
+            prev = Some(e.kind);
+            Ok::<_, WireError>(())
+        };
+        self.items.iter().try_for_each(&mut entry)?;
+        let mut r = WireReader::new(self.wire);
+        while r.remaining() > 0 {
+            let kind = DiagKind::from_u16(r.u16()?)?;
+            let len = r.u64()?;
+            entry(&DiagEntry { kind, bytes: r.take(to_usize(len, "diag entry")?)? })?;
+        }
+        self.lines_entry().iter().try_for_each(entry)
     }
 }
 
@@ -491,7 +507,11 @@ fn check_diag_entry(prev: Option<DiagKind>, e: &DiagEntry<'_>, body: Option<&FnR
             function()?;
             FnName::decode(e.bytes)?;
         }
-        DiagKind::PcSource | DiagKind::InlineFrames => e.visit_sources(function()?, |_| {})?,
+        DiagKind::Lines => {
+            let _body = function()?;
+            #[cfg(any(test, feature = "alloc"))]
+            crate::lines::FunctionLines::validate(e.bytes, _body.target_arch, _body.text_len)?;
+        }
         DiagKind::ReloadDeps => {
             function()?;
             ReloadDeps::decode(e.bytes)?;
@@ -521,30 +541,20 @@ impl fmt::Debug for DiagTail<'_> {
 /// A checked diagnostic tail's entries, in order.
 #[derive(Clone)]
 pub struct DiagIter<'a> {
-    repr: DiagIterRepr<'a>,
-}
-
-#[derive(Clone)]
-enum DiagIterRepr<'a> {
-    Items(core::slice::Iter<'a, DiagEntry<'a>>),
-    Wire(WireReader<'a>),
+    items: core::slice::Iter<'a, DiagEntry<'a>>,
+    wire: WireReader<'a>,
+    lines: Option<DiagEntry<'a>>,
 }
 
 impl<'a> Iterator for DiagIter<'a> {
     type Item = DiagEntry<'a>;
 
     fn next(&mut self) -> Option<DiagEntry<'a>> {
-        match &mut self.repr {
-            DiagIterRepr::Items(it) => it.next().copied(),
-            DiagIterRepr::Wire(r) => {
-                if r.remaining() == 0 {
-                    return None;
-                }
-                let kind = DiagKind::from_u16(r.u16().ok()?).ok()?;
-                let len = usize::try_from(r.u64().ok()?).ok()?;
-                Some(DiagEntry { kind, bytes: r.take(len).ok()? })
-            }
-        }
+        if let Some(e) = self.items.next() { return Some(*e); }
+        if self.wire.remaining() == 0 { return self.lines.take(); }
+        let kind = DiagKind::from_u16(self.wire.u16().ok()?).ok()?;
+        let len = usize::try_from(self.wire.u64().ok()?).ok()?;
+        Some(DiagEntry { kind, bytes: self.wire.take(len).ok()? })
     }
 }
 
@@ -852,15 +862,19 @@ impl<'a> FnRecord<'a> {
     }
 
     /// The record's content digest: SHA-256 of `"relax-object-v1\0"` and the record's encoding
-    /// with `object_id` zeroed. A function record's `object_id` is this digest (it covers the
-    /// family, certificate, verdict and every unlinked byte, and no pack position).
+    /// with `object_id` zeroed and no line table. A function record's `object_id` is this digest
+    /// (it covers the family, certificate, verdict and every unlinked byte, and no pack position).
     #[cfg(any(test, feature = "alloc"))]
     pub fn digest(&self, sha: &impl crate::frame::Sha256) -> Result<Digest32, WireError> {
         self.validate()?;
-        let mut v = digest_buffer(DIGEST_DOMAIN, self.encoded_len()?)?;
-        self.write(&mut v, &Digest32::ZERO)?;
+        let bare = self.without_lines();
+        let mut v = digest_buffer(DIGEST_DOMAIN, bare.encoded_len()?)?;
+        bare.write(&mut v, &Digest32::ZERO)?;
         Ok(sha.sha256(&v))
     }
+
+    /// The record as a pack stores it.
+    pub fn without_lines(&self) -> Self { FnRecord { diag: self.diag.without_lines(), ..*self } }
 }
 
 const DIGEST_DOMAIN: &[u8] = b"relax-object-v1\0";
@@ -937,6 +951,21 @@ impl<'a> StampedFnRecord<'a> {
         self.write(w, &self.body.object_id)
     }
 
+    /// Appends the record's encoding with its own [`Self::digest`] as its `object_id`, whatever
+    /// that field holds, and returns the digest: each byte is written once.
+    #[cfg(any(test, feature = "alloc"))]
+    pub fn encode_with_digest(&self, out: &mut alloc::vec::Vec<u8>, sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Digest32, WireError> {
+        self.body.validate()?;
+        self.stamp.check()?;
+        let need = to_usize(self.encoded_len()?, "record length")?;
+        out.try_reserve_exact(need).map_err(|_| WireError::NoRoom { at: out.len(), need })?;
+        let from = out.len();
+        self.write(out, &Digest32::ZERO)?;
+        let id = self.stored_digest(&out[from..], &self.body.fn_code_key, &self.body.cert_digest, sha256)?;
+        out[from + RecordHeader::LEN + BodyFeatureStamp::LEN..][..Digest32::LEN].copy_from_slice(&id.0);
+        Ok(id)
+    }
+
     /// Structural checks only, for use after authenticating the containing block.
     /// [`FnRecord::diag_entries`] verifies the skipped tail on demand.
     pub fn decode_hot(bytes: &'a [u8]) -> Result<Self, WireError> {
@@ -967,7 +996,8 @@ impl<'a> StampedFnRecord<'a> {
     }
 
     /// Use this identity for both installation and reload, including after a later
-    /// tier wins election. It covers the stamp and every body byte with object_id zero.
+    /// tier wins election. It covers the stamp and every body byte with object_id zero, and
+    /// no line table.
     #[cfg(any(test, feature = "alloc"))]
     pub fn digest(&self, sha: &impl crate::frame::Sha256) -> Result<Digest32, WireError> {
         self.body.validate()?;
@@ -976,9 +1006,42 @@ impl<'a> StampedFnRecord<'a> {
 
     #[cfg(any(test, feature = "alloc"))]
     fn object_digest(&self, sha: &impl crate::frame::Sha256) -> Result<Digest32, WireError> {
-        let mut v = digest_buffer(Self::DOMAIN, self.encoded_len()?)?;
-        self.write(&mut v, &Digest32::ZERO)?;
+        let bare = self.without_lines();
+        let mut v = digest_buffer(Self::DOMAIN, bare.encoded_len()?)?;
+        bare.write(&mut v, &Digest32::ZERO)?;
         Ok(sha.sha256(&v))
+    }
+
+    /// The record as a pack stores it.
+    pub fn without_lines(&self) -> Self { Self { body: self.body.without_lines(), ..*self } }
+
+    /// The digest of the record `bytes` decoded to, as [`Self::digest`] gives it for a record of
+    /// this family and certificate, without encoding it again.
+    pub(crate) fn stored_digest(&self, bytes: &[u8], fn_code_key: &Digest32, cert_digest: &Digest32,
+        sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Digest32, WireError> {
+        self.stored_parts(bytes, Self::DOMAIN, [&Digest32::ZERO, fn_code_key, cert_digest], sha256)
+    }
+
+    /// The stored image of these decoded bytes, with a caller-supplied prefix and identity.
+    /// Moving the last line entry out of the tail changes just two lengths and the tail CRC.
+    pub(crate) fn stored_parts<T>(&self, bytes: &[u8], prefix: &[u8], ids: [&Digest32; 3],
+        visit: impl FnOnce(&[&[u8]]) -> T) -> Result<T, WireError> {
+        const IDS: usize = RecordHeader::LEN + BodyFeatureStamp::LEN;
+        const REST: usize = IDS + 3 * Digest32::LEN;
+        // The tail's length and checksum end the fixed part.
+        const FIXED: usize = BodyFeatureStamp::LEN + FnRecord::FIXED_LEN;
+        const TAIL: usize = FIXED - 12;
+        let ids = ids.map(|id| id.0.as_slice());
+        let kept = self.body.diag.without_lines();
+        if self.body.diag.lines().is_empty() {
+            return Ok(visit(&[prefix, &bytes[..IDS], ids[0], ids[1], ids[2], &bytes[REST..]]));
+        }
+        let kept_len = kept.wire_len()?;
+        let end = bytes.len() - to_usize(self.body.diag.wire_len()? - kept_len, "diag length")?;
+        let len = (end as u64).to_le_bytes();
+        let (tail_len, crc) = (kept_len.to_le_bytes(), kept.crc().to_le_bytes());
+        Ok(visit(&[prefix, &bytes[..RecordHeader::LEN - 8], &len, &bytes[RecordHeader::LEN..IDS], ids[0], ids[1], ids[2],
+            &bytes[REST..TAIL], &tail_len, &crc, &bytes[FIXED..end]]))
     }
 
     /// Authenticate all bytes against the selected object. As in decode_hot,
@@ -989,14 +1052,14 @@ impl<'a> StampedFnRecord<'a> {
     }
 
     /// The digest of the record without its identity (object id, code key, certificate): records
-    /// that agree on it differ in those 96 bytes alone, diagnostics included, and one stored copy
+    /// that agree on it differ in those 96 bytes and their line tables alone, and one stored copy
     /// serves them all through [`Self::decode_as`].
     #[cfg(any(test, feature = "alloc"))]
     pub fn body_digest(&self, sha: &impl crate::frame::Sha256) -> Result<Digest32, WireError> {
         Self { body: FnRecord { fn_code_key: Digest32::ZERO, cert_digest: Digest32::ZERO, ..self.body }, ..*self }.object_digest(sha)
     }
 
-    /// [`Self::body_digest`] of a stored record, without decoding or copying it.
+    /// [`Self::body_digest`] of a record a pack stores, without decoding or copying it.
     pub fn stored_body_digest(bytes: &[u8], sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Digest32, WireError> {
         let at = RecordHeader::LEN + BodyFeatureStamp::LEN;
         let rest = bytes.get(at + 3 * Digest32::LEN..).ok_or(WireError::Truncated { at: bytes.len(), need: at + 3 * Digest32::LEN })?;
@@ -1009,10 +1072,7 @@ impl<'a> StampedFnRecord<'a> {
     pub fn decode_as(bytes: &'a [u8], object_id: Digest32, fn_code_key: Digest32, cert_digest: Digest32,
         sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Self, WireError> {
         let rec = Self::decode_hot(bytes)?;
-        let at = RecordHeader::LEN + BodyFeatureStamp::LEN;
-        // decode_hot has already read the three digests after the stamp.
-        let parts: [&[u8]; 6] = [Self::DOMAIN, &bytes[..at], &Digest32::ZERO.0, &fn_code_key.0, &cert_digest.0, &bytes[at + 3 * Digest32::LEN..]];
-        if object_id.is_zero() || sha256(&parts) != object_id {
+        if object_id.is_zero() || rec.stored_digest(bytes, &fn_code_key, &cert_digest, sha256)? != object_id {
             return Err(WireError::Invalid { field: "stamped object digest" });
         }
         Ok(Self { body: FnRecord { object_id, fn_code_key, cert_digest, ..rec.body }, ..rec })
@@ -1023,10 +1083,7 @@ impl<'a> StampedFnRecord<'a> {
     pub fn decode_verified_parts(bytes: &'a [u8], selected: Digest32,
         sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Self, WireError> {
         let rec = Self::decode_hot(bytes)?;
-        let at = RecordHeader::LEN + BodyFeatureStamp::LEN;
-        // decode_hot has already read the complete object id after the stamp.
-        let parts: [&[u8]; 4] = [Self::DOMAIN, &bytes[..at], &Digest32::ZERO.0, &bytes[at + Digest32::LEN..]];
-        if rec.body.object_id != selected || sha256(&parts) != selected {
+        if rec.body.object_id != selected || rec.stored_digest(bytes, &rec.body.fn_code_key, &rec.body.cert_digest, sha256)? != selected {
             return Err(WireError::Invalid { field: "stamped object digest" });
         }
         Ok(rec)
@@ -1440,7 +1497,7 @@ pub(crate) mod tests {
         b.extend_from_slice(&16u64.to_le_bytes());
         b.extend_from_slice(&4u64.to_le_bytes());
         b.extend_from_slice(&(diag.len() as u64).to_le_bytes());
-        b.extend_from_slice(&crc32_ieee(&diag).to_le_bytes());
+        b.extend_from_slice(&crate::codec::crc32_ieee(&diag).to_le_bytes());
         assert_eq!(b.len(), FnRecord::FIXED_LEN);
         b.extend_from_slice(&A64_CODE);
         for s in A64_SYMS {
@@ -1573,6 +1630,36 @@ pub(crate) mod tests {
         assert_eq!(FnRecord::decode(&encode_fn(&x64)), Ok(x64));
         static A64_ON_X64: [WireReloc; 1] = [WireReloc { off: 4, field: RelocField::A64Adrp, role: RelocRole::Sym, local: 1, addend: 0 }];
         assert_eq!(FnRecord { relocs: Table::new(&A64_ON_X64), ..x64 }.validate(), Err(inv("reloc field for target")));
+    }
+
+    #[test]
+    fn one_pass_gives_the_digest_and_the_bytes_of_two() {
+        use crate::v3::{LineRow, Lines};
+        let sha = |parts: &[&[u8]]| test_digest(&parts.concat());
+        let stamp = BodyFeatureStamp { ir_feature_mask: 0x101, feature_epoch: d(5), core_abi: 7 };
+        let row = LineRow { pc: 4, site: 0, file: 0, line: 3, column: 1 };
+        let table = crate::lines::FunctionLines { strings: alloc::vec!["a.rs".into()], lines: Lines { sites: Vec::new(), rows: alloc::vec![row] } }
+            .encode(TargetArch::Aarch64, 24).unwrap();
+        let whole = a64_record();
+        let bare = FnRecord { diag: DiagTail::EMPTY, syms: Table::new(&[]), relocs: Table::new(&[]), part: None, ..whole };
+        for body in [whole, bare, FnRecord { diag: whole.diag.with_lines(&table), ..whole }, FnRecord { diag: bare.diag.with_lines(&table), ..bare }] {
+            let mut rec = StampedFnRecord { body, stamp };
+            let mut once = b"before".to_vec();
+            let id = rec.encode_with_digest(&mut once, sha).unwrap();
+            assert_eq!(rec.digest(&test_digest), Ok(id));
+            rec.body.object_id = id;
+            let mut twice = b"before".to_vec();
+            rec.encode(&mut twice).unwrap();
+            assert_eq!(once, twice);
+            assert_eq!(StampedFnRecord::decode_verified_parts(&once[6..], id, sha), Ok(rec));
+        }
+        let refused = StampedFnRecord { body: FnRecord { entry_off: 3, ..whole }, stamp };
+        let unstamped = StampedFnRecord { body: whole, stamp: BodyFeatureStamp { core_abi: 0, ..stamp } };
+        for bad in [refused, unstamped] {
+            let mut out = b"before".to_vec();
+            assert_eq!(bad.encode_with_digest(&mut out, sha), Err(bad.digest(&test_digest).unwrap_err()));
+            assert_eq!(out, b"before");
+        }
     }
 
     #[test]
@@ -1752,7 +1839,7 @@ pub(crate) mod tests {
             let len = (tail_at + tail.len()) as u64;
             b[8..16].copy_from_slice(&len.to_le_bytes());
             b[191..199].copy_from_slice(&(tail.len() as u64).to_le_bytes());
-            b[199..203].copy_from_slice(&crc32_ieee(tail).to_le_bytes());
+            b[199..203].copy_from_slice(&crate::codec::crc32_ieee(tail).to_le_bytes());
             b.extend_from_slice(tail);
             b
         };

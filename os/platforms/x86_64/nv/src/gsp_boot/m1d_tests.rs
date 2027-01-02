@@ -1288,7 +1288,7 @@ fn guest_draw_ir() -> (makepad_shader::shader_ir::IrModule, makepad_shader::shad
 #[test]
 fn gb202_guest_draw_uses_private_indices_after_copy() -> Result<(), NvError> {
     use crate::gb202_runtime::guest::INDICES;
-    use crate::gpu_exec::exec::{Clear, Cmd, Cull, DrawState, Fault, GpuContext, GpuError, ImageFormat,
+    use crate::gpu_exec::exec::{Blend, Clear, Cmd, CompareOp, Cull, DrawState, Fault, GpuContext, GpuError, ImageFormat, Samples,
         IndexBind, IndexType, Placement, Target, VertexBind};
     use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
     let tx = Arc::new(copy_peer(Reject::None));
@@ -1311,13 +1311,14 @@ fn gb202_guest_draw_uses_private_indices_after_copy() -> Result<(), NvError> {
     let indices = a.alloc(8, 4, Placement::HostVisible).unwrap();
     let state = DrawState {
         viewport: [0., 8., 8., -8., 0., 1.], scissor: [0, 0, 8, 8], cull: Cull::None, front_ccw: true,
-        depth_test: false, depth_write: false, blend: false,
+        depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend: Blend::Replace,
+        samples: Samples::One, alpha_to_coverage: false,
     };
-    let target = Target { mem: target.id, offset: 0, width: 8, height: 8, row_pitch: 256, format: ImageFormat::Rgba8 };
+    let target = Target { mem: target.id, offset: 0, width: 8, height: 8, row_pitch: 256, format: ImageFormat::Rgba8, samples: Samples::One };
     let vertex = [VertexBind { mem: geometry.id, offset: 0, len: 48, stride: 16 }];
     let cmds = [
         Cmd::Write { dst: indices.id, off: 0, data: &[255, 255, 2, 0, 3, 0, 4, 0] },
-        Cmd::BeginPass { color: target, depth: None, clear: Clear { color: Some([0.; 4]), depth: None } },
+        Cmd::BeginPass { color: target, depth: None, clear: Clear { color: Some([0.; 4]), depth: None }, resolve: None },
         Cmd::Draw {
             prog, state: &state, params: &[], vertex: &vertex, textures: &[],
             index: Some(IndexBind { mem: indices.id, offset: 0, ty: IndexType::U16 }),

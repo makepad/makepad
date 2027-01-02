@@ -505,8 +505,8 @@ fn check_scatter_batch_destinations(cx: &Cx, scatter: &DrawGiScatter, cache: &Sc
     let shader = scatter.quad.draw_vars.draw_shader_id.unwrap();
     let mapping = &cx.draw_shaders[shader.index].mapping;
     let offset = |id| mapping.instances.inputs.iter().find(|p| p.id == id).unwrap().offset;
-    let tile_offset = offset(live_id!(gi_tile));
-    let size_offset = offset(live_id!(rect_size));
+    let tile_offset = offset(id!(gi_tile));
+    let size_offset = offset(id!(rect_size));
     let retained = cache.instances.as_ref().unwrap();
     for rows in [batch_height, 4, 1, 0, batch_height] {
         let (instances, count) = cache.batch(rows);
@@ -656,7 +656,7 @@ fn gi_shaders_compile_without_errors() {
         }
         let mut trace = DrawGiTrace::script_new_with_default(vm).quad.draw_vars;
         let trace_id = trace.shader_id_in(vm).expect("GI trace registered");
-        assert!(vm.cx().draw_shaders[trace_id.index].mapping.textures.iter().any(|t| t.id == live_id!(gi_skyline)),
+        assert!(vm.cx().draw_shaders[trace_id.index].mapping.textures.iter().any(|t| t.id == id!(gi_skyline)),
             "the compiled trace exposes the skyline sampler");
         // Hits and radiance carry packed integers and distances (f32); the
         // gathered tiles and the field are filterable f16.

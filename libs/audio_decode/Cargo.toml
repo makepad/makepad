@@ -3,9 +3,12 @@ name = "makepad-audio-decode"
 version = "0.1.0"
 authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
-description = "From-scratch MP3 (MPEG-1/2/2.5 Layer III), Ogg Vorbis, and FLAC decoders in safe Rust, no dependencies"
+description = "From-scratch MP3 (MPEG-1/2/2.5 Layer III), Ogg Vorbis, FLAC, and AAC-LC decoders in safe Rust, no dependencies"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
 
 [package.metadata.makepad.fuzz]
 "test:fuzz" = { targets = ["audio_stream"], minutes = 30 }

@@ -553,7 +553,7 @@ impl Tour {
             cx.send_trigger(
                 area,
                 Trigger {
-                    id: live_id!(scroll_focus_nav),
+                    id: id!(scroll_focus_nav),
                     from,
                 },
             );
@@ -686,19 +686,19 @@ impl Widget for Tour {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(start) {
+        if method == id!(start) {
             vm.with_cx_mut(|cx| self.start(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(stop) {
+        if method == id!(stop) {
             vm.with_cx_mut(|cx| self.stop(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(next) {
+        if method == id!(next) {
             vm.with_cx_mut(|cx| self.next(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(back) {
+        if method == id!(back) {
             vm.with_cx_mut(|cx| self.back(cx));
             return ScriptAsyncResult::Return(NIL);
         }

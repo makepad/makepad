@@ -19,6 +19,196 @@ pub fn schema(session: &mut Session, path: &str) -> Result<String, String> {
     session.code_query(method, request.get("params").ok_or("missing code params")?)
 }
 
+/// What of an edit no name shows the reach of (`names_tell_why`), or what else has an edit check
+/// everything above it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FallbackCause {
+    AttributesChanged, RemovedUse, AddedUse, NonQuietAttr,
+    ConstFn, AsyncFn, OpaqueReturnType, HiddenReturnType,
+    TraitImpl, Trait, TypeAlias, ConstOrStatic, MacroOrMod, Layout, Visibility, OtherItem,
+    Unclassified, ParseError, UnknownState, UnplacedError, MixedEdit, InterfacesNotCompared, NewFile, LazySession,
+}
+impl FallbackCause {
+    /// Its name in the JSON remarks, and in words.
+    pub(crate) fn text(self) -> (&'static str, &'static str) {
+        use FallbackCause::*;
+        match self {
+            AttributesChanged => ("attributes_changed", "attributes changed"),
+            RemovedUse => ("removed_uses", "a `use` is gone or another"),
+            AddedUse => ("added_use", "a `use` was added"),
+            NonQuietAttr => ("non_quiet_attr", "an attribute that can change what the item means"),
+            ConstFn => ("const_fn", "a const fn: constants evaluate its body"),
+            AsyncFn => ("async_fn", "an async fn: its callers see the future its body makes"),
+            OpaqueReturnType => ("opaque_return_type", "a fn returning `impl Trait`: its callers see the type its body makes"),
+            HiddenReturnType => ("hidden_return_type", "a macro or `gen` in a fn's header: its body may make the type its callers see"),
+            TraitImpl => ("trait_impl", "a trait impl, or an item of one"),
+            Trait => ("trait", "a trait, or an item of one"),
+            TypeAlias => ("type_alias", "a type alias"),
+            ConstOrStatic => ("const_or_static", "a constant or static"),
+            MacroOrMod => ("macro_or_mod", "a macro, module or extern block"),
+            Layout => ("layout", "a type's or static's declaration"),
+            Visibility => ("visibility", "a module's visibility"),
+            OtherItem => ("other_item", "an item that is no plain fn, type or inherent impl"),
+            Unclassified => ("unclassified", "an item whose old and new declarations do not pair"),
+            ParseError => ("parse_error", "a file does not parse"),
+            UnknownState => ("unknown_state", "the program did not parse before the edit, or was not checked"),
+            UnplacedError => ("unplaced_error", "the last check found an error in no file of the program"),
+            MixedEdit => ("mixed_edit", "an edit of bodies in one crate beside one of another's interface, or conflicting impls"),
+            InterfacesNotCompared => ("interfaces_not_compared", "the interfaces before and after cannot be compared"),
+            NewFile => ("new_file", "a file the program had not loaded"),
+            LazySession => ("lazy_session", "the session skips unused modules, whose reach is not known"),
+        }
+    }
+}
+
+/// Why an edit checked everything above it, and what in it says so.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct NarrowFallbackReason {
+    pub(crate) cause: FallbackCause,
+    /// the item (its path, or its text's head), or what else there is to say
+    pub(crate) what: String,
+    pub(crate) file: String,
+    /// 0: the whole file
+    pub(crate) line: u32,
+}
+impl NarrowFallbackReason {
+    fn new(cause: FallbackCause, what: impl Into<String>, file: &str, line: u32) -> Self { Self { cause, what: what.into(), file: file.into(), line } }
+    fn json(&self) -> String {
+        use crate::serve_rpc::quote;
+        let (code, text) = self.cause.text();
+        format!("{{\"cause\":\"{code}\",\"text\":{},\"item\":{},\"file\":{},\"line\":{}}}", quote(text), quote(&self.what), quote(&self.file), self.line)
+    }
+}
+
+/// Whether the names of an edit's items (check_reuse.rs `Dirty`) tell what it can reach; Err: the
+/// first thing in it they do not. Only edits
+/// of plain bodies, and plain fns, types and inherent impls that come and go (a changed signature is
+/// a fn that went and one that came), do; anything else -- a constant's, a static's or a const fn's
+/// value, a layout, a macro, an attribute, a trait or an impl of one, a module, a `use` (a glob above
+/// brings its trait's methods into scope, whose callers write neither name), a fn whose callers see
+/// a type its body makes -- checks everything above it again. `file`: the version `new` replaces.
+fn names_tell_why(prog: &crate::program::Program, file: u32, new: &crate::parser::ParsedFile, plan: &crate::reload::Plan) -> Result<(), NarrowFallbackReason> {
+    use crate::ast::{ItemId, ItemKind};
+    use crate::parser::ParsedFile;
+    use FallbackCause as Why;
+    let path = prog.file_paths[file as usize].as_str();
+    let before = &*prog.files[file as usize];
+    let line = |pf: &ParsedFile, at: u32| pf.line_col(at).0 as u32;
+    // (an impl or a `use` has no name: its text up to its body)
+    let head = |pf: &ParsedFile, lo: u32| {
+        let text = String::from_utf8_lossy(pf.bytes(lo, lo.saturating_add(160))).into_owned();
+        text.split(['{', ';']).next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let kind = |k: &ItemKind| match k {
+        ItemKind::Impl(_) => Why::TraitImpl,
+        ItemKind::Trait(_) | ItemKind::TraitAlias(_) => Why::Trait,
+        ItemKind::TypeAlias(_) => Why::TypeAlias,
+        ItemKind::Const(..) | ItemKind::Static(..) => Why::ConstOrStatic,
+        ItemKind::Use(_) | ItemKind::ExternCrate(_) => Why::AddedUse,
+        ItemKind::Mod(_) | ItemKind::MacroRules(_) | ItemKind::Mac(_) | ItemKind::ForeignMod(_) => Why::MacroOrMod,
+        _ => Why::OtherItem,
+    };
+    let plain_fn = |pf: &ParsedFile, item: ItemId| -> Result<(), Why> {
+        let it = pf.ast.item(item);
+        let ItemKind::Fn(sig, _, _) = &it.kind else { return Err(kind(&it.kind)) };
+        let sig = pf.ast.fn_sig(*sig);
+        if sig.konst { return Err(Why::ConstFn); }
+        if sig.asyncness { return Err(Why::AsyncFn); }
+        let Some((body, _)) = crate::reload::fn_body_span(pf, &it.kind) else { return Err(Why::OtherItem) };
+        if pf.returns_impl(it.lo, body) { return Err(Why::OpaqueReturnType); }
+        if crate::cache::header_hides_type(pf, it.lo, body) { return Err(Why::HiddenReturnType); }
+        Ok(())
+    };
+    // (any other attribute can give an item a meaning its name does not tell: `lang`, `rustc_*`)
+    let quiet = |pf: &ParsedFile, item: ItemId| if pf.ast.list(pf.ast.item(item).attrs).iter().all(|a|
+        a.toks.lo < a.toks.hi && matches!(pf.tok_text(a.toks.lo), "doc" | "allow" | "expect" | "warn" | "deny" | "forbid" | "inline")) { Ok(()) } else { Err(Why::NonQuietAttr) };
+    let inherent = |d: DefId| crate::check_reuse::inherent_impl(prog, d);
+    let old = |d: DefId| { let def = prog.def(d); (&*prog.files[def.file as usize], def.item) };
+    let plain_def = |d: DefId| {
+        let (pf, item) = old(d);
+        plain_fn(pf, item)?;
+        if prog.opaque_types_defined_by.get(&d).is_none_or(|made| made.is_empty()) { Ok(()) } else { Err(Why::OpaqueReturnType) }
+    };
+    let of_old = |d: DefId, why: Why| {
+        let ((pf, item), def) = (old(d), prog.def(d));
+        let it = pf.ast.item(item);
+        let what = if def.kind == DefKind::Impl { head(pf, it.lo) } else { crate::lower::display_path(prog, d) };
+        NarrowFallbackReason::new(why, what, &prog.file_paths[def.file as usize], line(pf, it.lo))
+    };
+    let of_new = |item: ItemId, why: Why| {
+        let it = new.ast.item(item);
+        let what = if new.text(it.name).is_empty() { head(new, it.lo) } else { new.text(it.name).to_string() };
+        NarrowFallbackReason::new(why, what, path, line(new, it.lo))
+    };
+    if plan.attributes_changed { return Err(NarrowFallbackReason::new(Why::AttributesChanged, "", path, 0)); }
+    if let Some(&at) = plan.removed_uses.first() { return Err(NarrowFallbackReason::new(Why::RemovedUse, head(before, at), path, line(before, at))); }
+    for c in &plan.changes {
+        let (d, why) = match *c {
+            Change::Body(d) => (d, plain_def(d).err()),
+            Change::Const(d) | Change::StaticInit(d) => (d, Some(Why::ConstOrStatic)),
+            Change::Layout(d) => (d, Some(Why::Layout)),
+            Change::Vis(d) => (d, Some(Why::Visibility)),
+            Change::Macro(_) => return Err(NarrowFallbackReason::new(Why::MacroOrMod, "a `macro_rules!`", path, 0)),
+        };
+        if let Some(why) = why { return Err(of_old(d, why)); }
+    }
+    for (j, at) in &plan.added {
+        let item = ItemId(*j);
+        let known = || {
+            if let Err(d) = at { if !inherent(*d) { return Err(if prog.def(*d).kind == DefKind::Trait { Why::Trait } else { Why::TraitImpl }); } }
+            quiet(new, item)?;
+            match &new.ast.item(item).kind {
+                ItemKind::Fn(..) => plain_fn(new, item),
+                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Union(_) => Ok(()),
+                ItemKind::Impl(r) if new.ast.row(*r).trait_.is_none() => new.ast.list(new.ast.row(*r).items).iter().try_for_each(|i| { plain_fn(new, *i)?; quiet(new, *i) }),
+                k => Err(kind(k)),
+            }
+        };
+        known().map_err(|why| of_new(item, why))?;
+    }
+    for &d in &plan.removed {
+        let known = || {
+            let (pf, item) = old(d);
+            quiet(pf, item)?;
+            match prog.def(d).kind {
+                DefKind::Fn => plain_def(d),
+                DefKind::AssocFn if inherent(prog.def(d).parent) => plain_def(d),
+                DefKind::AssocFn => Err(if prog.def(prog.def(d).parent).kind == DefKind::Trait { Why::Trait } else { Why::TraitImpl }),
+                DefKind::Impl if inherent(d) => Ok(()),
+                DefKind::Struct | DefKind::Enum | DefKind::Union => Ok(()),
+                _ => Err(if matches!(pf.ast.item(item).kind, ItemKind::ExternCrate(_)) { Why::RemovedUse } else { kind(&pf.ast.item(item).kind) }),
+            }
+        };
+        known().map_err(|why| of_old(d, why))?;
+    }
+    Ok(())
+}
+
+/// How the last edit was checked (`Session::budget`).
+pub(crate) struct EditReport {
+    pub(crate) mode: EditMode,
+    /// why not `Narrow`
+    pub(crate) why: Option<NarrowFallbackReason>,
+    pub(crate) files: Vec<String>,
+    /// the crates every body of which was checked again though names tell: what they see of the
+    /// edit has no name (an inner attribute, a glob import, an unexpanded macro)
+    pub(crate) coarse: Vec<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EditMode {
+    /// the bodies its names reach, or for an edit of bodies alone those bodies
+    Narrow,
+    /// every body of the edited crates and of those above them
+    Broad,
+    /// the program loaded again
+    Rebuild,
+}
+impl EditMode {
+    pub(crate) fn text(self) -> &'static str {
+        match self { EditMode::Narrow => "narrow-pruned", EditMode::Broad => "broad-recheck", EditMode::Rebuild => "full-rebuild" }
+    }
+}
+
 pub struct Session {
     pub unit: Box<Unit>,
     pub root: u32,
@@ -45,6 +235,10 @@ pub struct Session {
     pub rss_before_trim_mb: f64,
     pub rss_mb: f64,
     pub ms: f64,
+    /// Its checks measure what they cost (`budget`).
+    pub(crate) measure: bool,
+    pub(crate) load_ms: f64,
+    pub(crate) edit: Option<EditReport>,
 }
 
 impl Session {
@@ -165,9 +359,10 @@ impl Session {
             unit.tcx.publish_file_bodies(&primed);
         }
         relax_front::macros::uses::take_snapshot().distribute(&mut bank.macro_uses);
+        bank.keep_collected(&unit.prog, &unit.tcx, &own_crates);
         let lazy = !unit.prog.session.options.source_eager;
         let mut session = Self { unit, root, own_crates, code_view: None, sources, deep: false, lazy, checked: Vec::new(), exit_code: 0, bank, front_lines: errors, front, items: HashMap::new(), files,
-            parse_errors, failed_probes: Vec::new(), rechecked: 0, paths_gen: 1, rss_before_trim_mb: 0.0, rss_mb: 0.0, ms: 0.0 };
+            parse_errors, failed_probes: Vec::new(), rechecked: 0, paths_gen: 1, rss_before_trim_mb: 0.0, rss_mb: 0.0, ms: 0.0, measure: false, load_ms: 0.0, edit: None };
         // Late-resolved item macros initially live in separate expansion files. Normalize
         // those crates once, before readiness, so the first body edit pairs the same items.
         if !normalize.is_empty() {
@@ -192,6 +387,7 @@ impl Session {
 
     fn check_current(&mut self) {
         self.rechecked = 0;
+        self.bank.budget = self.measure.then(Default::default);
         if !self.parse_errors.is_empty() { self.exit_code = 1; return; }
         crate::syms::set_unit(&mut *self.unit);
         (self.exit_code, self.checked) = crate::check::check_resident(&mut self.unit, self.root,
@@ -203,6 +399,40 @@ impl Session {
                 if !self.checked.contains(&d) { self.checked.push(d); }
             }
         }
+    }
+
+    /// What the last check cost, if it was measured (`measure`), what an edit of the items most
+    /// bodies rest on would, and how the last edit was checked: one JSON object, the `top` of each
+    /// list (serve_rpc.rs `budget_text` says it in words).
+    pub(crate) fn budget(&mut self, top: usize) -> String {
+        use crate::serve_rpc::quote;
+        let list = |rows: Vec<String>| format!("[{}]", rows.join(","));
+        let widest = if self.query_ready() { self.bank.widest(&self.unit.prog, &self.own_crates, top) } else { Err("a file does not parse".into()) };
+        let prog = &self.unit.prog;
+        let krate = |k: u32| quote(prog.syms.str(prog.crates[k as usize].name));
+        let place = |d: DefId| {
+            let def = prog.def(d);
+            let it = prog.files[def.file as usize].ast.item(def.item);
+            let at = prog.error_location(def.file, if it.name.hi > it.name.lo { it.name.lo } else { it.lo });
+            format!("\"path\":{},\"crate\":{},\"file\":{},\"line\":{}", quote(&crate::lower::display_path(prog, d)), krate(def.krate), quote(at.source.path()), at.source.line_col(at.span.lo).0)
+        };
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let none = crate::check::CheckBudget::default();
+        let cost = self.bank.budget.as_ref().unwrap_or(&none);
+        let phases = cost.phases.iter().map(|(name, ms)| format!("{{\"name\":{},\"ms\":{ms:.3}}}", quote(name))).collect();
+        let crates = cost.crates(prog).into_iter().take(top).map(|(k, n, ns)| format!("{{\"name\":{},\"bodies\":{n},\"cpu_ms\":{:.3}}}", krate(k), ms(ns))).collect();
+        let bodies = cost.slowest(top).into_iter().map(|b| format!("{{{},\"cpu_ms\":{:.3},\"typeck_ms\":{:.3},\"borrowck_ms\":{:.3},\"eval_ms\":{:.3}}}",
+            place(b.def), ms(b.total()), ms(b.typeck()), ms(b.borrowck()), ms(b.eval()))).collect();
+        let widest = match widest {
+            Ok(w) => format!("{{\"bodies\":{},\"always\":{},\"items\":{}}}", w.bodies, w.always, list(w.rows.iter()
+                .map(|r| format!("{{{},\"same_name\":{},\"dependents\":{},\"rechecked\":{}}}", place(r.def), r.items, r.dependents, r.rechecked)).collect())),
+            Err(why) => format!("{{\"unknown\":{}}}", quote(&why)),
+        };
+        let edit = self.edit.as_ref().map_or("null".into(), |e| format!("{{\"mode\":\"{}\",\"why\":{},\"files\":{},\"coarse_crates\":{}}}", e.mode.text(),
+            e.why.as_ref().map_or("null".into(), |w| w.json()), list(e.files.iter().map(|f| quote(f)).collect()), list(e.coarse.iter().map(|c| quote(c)).collect())));
+        let owners = crate::check::body_owners(prog, &self.own_crates).len();
+        format!("{{\"measured\":{},\"load_ms\":{:.3},\"check_ms\":{:.3},\"rechecked\":{},\"bodies_total\":{owners},\"bodies_cpu_ms\":{:.3},\"phases\":{},\"crates\":{},\"bodies\":{},\"widest\":{widest},\"edit\":{edit}}}",
+            self.bank.budget.is_some(), self.load_ms, self.ms, self.rechecked, ms(cost.bodies.iter().map(|b| b.total()).sum()), list(phases), list(crates), list(bodies))
     }
 
     pub(crate) fn item_count(&self) -> usize {
@@ -238,6 +468,7 @@ impl Session {
     }
 
     fn apply_texts_inner(&mut self, edits: Vec<(String, std::io::Result<Vec<u8>>)>, check_bodies: bool) {
+        self.edit = None;
         let changes: Vec<_> = edits.iter().map(|(p, text)| (p.as_str(), text.as_ref().ok().map(|s| s.as_slice()))).collect();
         if let Err(error) = crate::native_macros::reload(&changes, self.unit.prog.session.runtime.profile) {
             self.parse_errors.insert("native-macros".into(), Diagnostic::new("macro", "", 0, 0, error));
@@ -254,9 +485,12 @@ impl Session {
         // demand closure and publish a canonical program before any query runs.
         // A code view has already reached the whole package. Its body edits
         // can use the same per-owner invalidation as an eager session.
-        if !self.unit.prog.load_recipe.is_empty() && ((self.lazy && self.code_view.is_none())
-            || edits.iter().any(|(p, _)| self.file(p).is_none())) {
+        let new_file = edits.iter().find(|(p, _)| self.file(p).is_none()).map(|(p, _)| p.clone());
+        let files: Vec<String> = edits.iter().map(|(p, _)| p.clone()).collect();
+        if !self.unit.prog.load_recipe.is_empty() && ((self.lazy && self.code_view.is_none()) || new_file.is_some()) {
             self.rebuild_sources(edits, check_bodies, false);
+            let why = new_file.map_or_else(|| NarrowFallbackReason::new(FallbackCause::LazySession, "", &files[0], 0), |f| NarrowFallbackReason::new(FallbackCause::NewFile, "", &f, 0));
+            self.edit = check_bodies.then_some(EditReport { mode: EditMode::Rebuild, why: Some(why), files, coarse: Vec::new() });
             return;
         }
         relax_front::macros::uses::clear();
@@ -273,6 +507,9 @@ impl Session {
             for (e, d) in retained { crate::diag::record(e, d); }
         }
         self.rechecked = 0;
+        // (nothing is known of a program that did not parse, nor of one no check followed)
+        let mut names_fail = (!check_bodies || !self.parse_errors.is_empty())
+            .then(|| NarrowFallbackReason::new(FallbackCause::UnknownState, "", self.parse_errors.keys().min().map_or("", |p| p), 0));
         let mut dirty = HashSet::new();
         let mut legacy_owners = Vec::new();
         let mut rebuild = HashSet::new();
@@ -319,6 +556,7 @@ impl Session {
                 let pairs = match plan {
                     Ok(plan) => {
                         if trace { eprintln!("relax check plan: {}: {} changes, {} added, {} removed, {} uses removed", path, plan.changes.len(), plan.added.len(), plan.removed.len(), plan.removed_uses.len()); }
+                        if names_fail.is_none() { names_fail = names_tell_why(&self.unit.prog, file, &v.pf, &plan).err(); }
                         if !plan.added.is_empty() || !plan.removed.is_empty() || !plan.removed_uses.is_empty() || plan.attributes_changed { rebuild.insert(krate); }
                         for change in plan.changes {
                             match change {
@@ -345,6 +583,7 @@ impl Session {
                     Err(why) => {
                         if trace { eprintln!("relax check rebuild: {}: {:?}", path, why); }
                         macro_rebuild |= why.iter().any(|e| e.contains("macro"));
+                        names_fail.get_or_insert_with(|| NarrowFallbackReason::new(FallbackCause::Unclassified, why.first().map_or("", |e| e.split(" -- ").next().unwrap_or(e)), &path, 0));
                         rebuild.insert(krate);
                         crate::reload::pair_items(&self.unit.prog.files[file as usize], &v.pf).0
                     }
@@ -355,15 +594,48 @@ impl Session {
                 versions.push((v, pairs, digest));
             }
         }
+        if !versions.is_empty() || !rebuild.is_empty() {
+            match self.bank.collected_in(&self.unit.prog) {
+                Some(of) if of.is_empty() => {}
+                of => {
+                    rebuild.extend(versions.iter().map(|(v, ..)| self.unit.prog.file_crate[v.old as usize]));
+                    rebuild.extend(of.unwrap_or_else(|| self.own_crates.iter().copied().collect()));
+                    names_fail.get_or_insert_with(|| NarrowFallbackReason::new(FallbackCause::MixedEdit, "conflicting impls", &files[0], 0));
+                }
+            }
+        }
+        let classified_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let files0 = self.unit.prog.files.len();
+        let (crates, affected) = self.recollects(rebuild.iter().copied().collect(), macro_rebuild);
+        if names_fail.is_none() {
+            names_fail = if macro_rebuild { Some(NarrowFallbackReason::new(FallbackCause::MacroOrMod, "", &files[0], 0)) }
+                else if let Some(p) = self.parse_errors.keys().min() { Some(NarrowFallbackReason::new(FallbackCause::ParseError, "", p, 0)) }
+                else { versions.iter().find(|(v, ..)| !crates.contains(&self.unit.prog.file_crate[v.old as usize]))
+                    .map(|(v, ..)| NarrowFallbackReason::new(FallbackCause::MixedEdit, "", &v.path, 0)) };
+        }
+        // (an edit of bodies alone checks those bodies, whatever they are, when everything parsed)
+        if rebuild.is_empty() && self.parse_errors.is_empty() { names_fail = None; }
+        let carry = if rebuild.is_empty() || names_fail.is_some() { None } else {
+            let errored = self.errored();
+            if errored.is_none() { names_fail = Some(NarrowFallbackReason::new(FallbackCause::UnplacedError, "", "", 0)); }
+            errored.map(|errored| self.bank.before_edit(&self.unit.prog, &self.unit.tcx, &crates, &affected, &errored))
+        };
+        if let Some(why) = names_fail.as_ref().filter(|_| trace) { eprintln!("relax check: no verdict stands: {why:?}"); }
+        let mut coarse = Vec::new();
+        let carried_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut body_files = Vec::new();
         let imports0 = self.unit.prog.imports.len();
         for path in parsed_paths { self.bank.macro_uses.remove(&path); }
         relax_front::macros::uses::take_snapshot().distribute(&mut self.bank.macro_uses);
+        // (a version whose crate is collected again has its declarations linked there, once and for
+        // every crate that sees them: no crate's are with the file)
+        let unseen = vec![false; self.unit.prog.crates.len()];
         for (v, pairs, digest) in versions {
             let path = v.path.clone();
             let old = v.old;
             let committed = if rebuild.is_empty() { self.unit.prog.commit_body_version(v, &pairs) }
-                else { self.unit.prog.commit_version(v, &pairs) };
+                else if crates.contains(&self.unit.prog.file_crate[old as usize]) { self.unit.prog.commit_version_in(v, &pairs, &unseen) }
+                else { let visible = self.unit.prog.crates_seeing_files([old].into_iter()); self.unit.prog.commit_version_in(v, &pairs, &visible) };
             match committed {
                 Ok(f) => { self.bank.edited(&self.unit.prog, old, f, digest); body_files.push(old); body_files.push(f); self.replace_file(&path, old, f); },
                 Err(e) => { self.parse_errors.insert(path.clone(), crate::diag::from_legacy(&e, "parse")); }
@@ -408,25 +680,12 @@ impl Session {
         let recollected = !rebuild.is_empty();
         if !rebuild.is_empty() {
             self.parse_errors.remove(""); // Retry any failed crate recollection.
-            // Recollect only edited crates. All package functions are rechecked because new
-            // items/impls can change previously failed lookups (no old edge exists for those).
-            let mut crates: Vec<_> = rebuild.into_iter().collect(); crates.sort_unstable();
-            let names: Vec<_> = crates.iter().map(|k| self.unit.prog.crates[*k as usize].name).collect();
-            for (k, c) in self.unit.prog.crates.iter().enumerate() {
-                if names.contains(&c.name) && !crates.contains(&(k as u32)) { crates.push(k as u32); }
-            }
-            crates.sort_unstable();
-            let mut affected = crates.clone();
-            loop {
-                let n = affected.len();
-                for (k, c) in self.unit.prog.crates.iter().enumerate() {
-                    if !affected.contains(&(k as u32)) && c.deps.iter().any(|(_, d)| affected.contains(d)) { affected.push(k as u32); }
-                }
-                if affected.len() == n { break; }
-            }
-            // Consumers contain expanded syntax, so changing a macro also requires
-            // reparsing dependent crates, in their original dependency/load order.
-            if macro_rebuild { crates = affected.clone(); crates.sort_unstable(); }
+            // (what the collection's queries report is kept: `keep_collected`)
+            self.unit.tcx.dcx = Default::default();
+            self.unit.query_errors = self.unit.tcx.dcx.clone();
+            // Recollect only edited crates; the package's verdicts the edit's names do not reach
+            // stand (`ResidentBank::recollected`), any other item is checked again: new items and
+            // impls can change previously failed lookups (no old edge exists for those).
             self.bank.before_recollect(&self.unit.prog, &affected);
             // Every affected crate leaves the tables before any is collected again: a dependent's
             // impl or signature can name a def the recollection tombstones.
@@ -464,7 +723,7 @@ impl Session {
                     match snapshot.parse(text) {
                         Ok(v) => {
                             let pairs = crate::reload::pair_items(&self.unit.prog.files[f as usize], &v.pf).0;
-                            match self.unit.prog.commit_version(v, &pairs) {
+                            match self.unit.prog.commit_version_in(v, &pairs, &unseen) {
                                 Ok(n) => { self.replace_file(&path, f, n); },
                                 Err(e) => { self.parse_errors.insert(path, crate::diag::from_legacy(e.trim_end_matches(" -- fix the syntax; the running code is unchanged"), "parse")); }
                             }
@@ -485,14 +744,15 @@ impl Session {
                     Err(e) => { self.parse_errors.insert(String::new(), crate::diag::from_legacy(&e, "resolve")); }
                 }
             }
+            let recollected_ms = start.elapsed().as_secs_f64() * 1000.0;
             // Dependent crates keep their files and DefIds, but signatures may name the
             // replaced definitions and must be collected again (they left the tables above).
-            let collected = affected.clone();
-            for krate in affected.into_iter().filter(|k| !crates.contains(k)) {
+            for krate in affected.iter().copied().filter(|k| !crates.contains(k)) {
                 let defs: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(i, d)| d.krate == krate && self.unit.prog.is_live_def(DefId(*i as u32))).map(|(i, _)| DefId(i as u32)).collect();
                 self.unit.tcx.errors.retain(|e| !self.files.iter().any(|(p, of)| of.iter().any(|f| self.unit.prog.file_crate[*f as usize] == krate) && e.starts_with(p)));
                 self.unit.tcx.collect_check(&self.unit.prog, &defs);
             }
+            let dependents_ms = start.elapsed().as_secs_f64() * 1000.0;
             for (path, of) in self.unit.prog.current_source_module_files(|_| true) {
                 let Some(&i) = of.last() else { continue };
                 self.sources.entry(path.clone()).or_insert_with(|| self.unit.prog.files[i as usize].src[..self.unit.prog.files[i as usize].src_len as usize].to_vec());
@@ -500,11 +760,26 @@ impl Session {
             }
             for path in reparsed { self.bank.macro_uses.remove(&path); }
             relax_front::macros::uses::take_snapshot().distribute(&mut self.bank.macro_uses);
-            let mask: Vec<_> = (0..self.unit.prog.crates.len()).map(|k| collected.contains(&(k as u32))).collect();
+            let mask: Vec<_> = (0..self.unit.prog.crates.len()).map(|k| affected.contains(&(k as u32))).collect();
             self.unit.prog.run_import_sim(&mask);
             // coherence once, after every affected crate is collected again
-            self.unit.tcx.check_coherence_of(&self.unit.prog, Some(&collected));
-            self.bank.recollected(&self.unit.prog, &collected);
+            self.unit.tcx.check_coherence_of(&self.unit.prog, Some(&affected));
+            self.bank.keep_collected(&self.unit.prog, &self.unit.tcx, &self.own_crates);
+            let coherence_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let carry = carry.filter(|_| self.parse_errors.is_empty());
+            match self.bank.recollected(&self.unit.prog, &self.unit.tcx, &self.own_crates, &crates, &affected, files0, carry) {
+                Ok(of) => coarse = of.iter().map(|&k| self.unit.prog.syms.str(self.unit.prog.crates[k as usize].name).to_string()).collect(),
+                Err(why) if names_fail.is_none() => {
+                    let failed = self.parse_errors.keys().min();
+                    let cause = if failed.is_some() { FallbackCause::ParseError } else { FallbackCause::InterfacesNotCompared };
+                    names_fail = Some(NarrowFallbackReason::new(cause, why.unwrap_or_default(), failed.unwrap_or(&files[0]), 0));
+                }
+                Err(_) => {}
+            }
+            if trace {
+                eprintln!("relax check timing: carry {:.1}, commit {:.1}, recollect {:.1}, dependents {:.1}, coherence {:.1}, verdicts {:.1} ms", carried_ms - classified_ms, parsed_ms - carried_ms,
+                    recollected_ms - parsed_ms, dependents_ms - recollected_ms, coherence_ms - dependents_ms, start.elapsed().as_secs_f64() * 1000.0 - coherence_ms);
+            }
             self.refresh_front();
         }
         if recollected || !self.query_ready() {
@@ -518,6 +793,12 @@ impl Session {
             }
             return;
         }
+        if names_fail.is_none() {
+            if let Some(p) = self.parse_errors.keys().min() {
+                names_fail = Some(NarrowFallbackReason::new(FallbackCause::ParseError, "", p, 0));
+            }
+        }
+        self.edit = Some(EditReport { mode: if names_fail.is_some() { EditMode::Broad } else { EditMode::Narrow }, why: names_fail, files, coarse });
         let invalidated_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.check_current();
         if let Some(view) = &mut self.code_view {
@@ -531,6 +812,44 @@ impl Session {
             eprintln!("relax check timing: parse/classify/commit {:.3}, invalidate/front {:.3}, check {:.3}, trim {:.3} ms",
                 parsed_ms, invalidated_ms - parsed_ms, checked_ms - invalidated_ms, self.ms - checked_ms);
         }
+    }
+
+    /// The crates an edit of the interfaces of `edited` collects again, and with them every crate
+    /// above them. Consumers contain expanded syntax, so changing a macro (`macros`) also requires
+    /// reparsing dependent crates, in their original dependency/load order.
+    fn recollects(&self, mut edited: Vec<u32>, macros: bool) -> (Vec<u32>, Vec<u32>) {
+        let prog = &self.unit.prog;
+        let names: Vec<_> = edited.iter().map(|k| prog.crates[*k as usize].name).collect();
+        for (k, c) in prog.crates.iter().enumerate() {
+            if names.contains(&c.name) && !edited.contains(&(k as u32)) { edited.push(k as u32); }
+        }
+        edited.sort_unstable();
+        let mut affected = edited.clone();
+        loop {
+            let n = affected.len();
+            for (k, c) in prog.crates.iter().enumerate() {
+                if !affected.contains(&(k as u32)) && c.deps.iter().any(|(_, d)| affected.contains(d)) { affected.push(k as u32); }
+            }
+            if affected.len() == n { break; }
+        }
+        if macros { edited = affected.clone(); edited.sort_unstable(); }
+        (edited, affected)
+    }
+
+    /// The crates the last check found an error in (each that holds the error's file: a library and
+    /// a binary can both declare it); None: one is in no file of the program.
+    fn errored(&self) -> Option<HashSet<u32>> {
+        let prog = &self.unit.prog;
+        let mut crates = HashSet::new();
+        for d in self.checked.iter().filter(|d| d.severity == crate::diag::Severity::Error) {
+            let mut found = false;
+            for (f, _) in prog.file_paths.iter().enumerate().filter(|(f, p)| **p == d.file && prog.is_current_version(*f as u32)) {
+                crates.insert(prog.file_crate[f]);
+                found = true;
+            }
+            if !found { return None; }
+        }
+        Some(crates)
     }
 
     fn rebuild_sources(&mut self, edits: Vec<(String, std::io::Result<Vec<u8>>)>, check_bodies: bool, force_eager: bool) {
@@ -617,6 +936,7 @@ impl Session {
         self.checked.clear();
         self.refresh_front();
         self.bank = crate::check::ResidentBank::new(&self.unit.prog, &self.own_crates);
+        self.bank.keep_collected(&self.unit.prog, &self.unit.tcx, &self.own_crates);
         if check_bodies { self.check(); }
         self.ms = start.elapsed().as_secs_f64() * 1000.0;
     }
@@ -759,6 +1079,8 @@ mod resident_tests {
         fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
     }
 
+    /// `app.rs` on `dep.rs`, and on an `other.rs` on `dep.rs` when there is one; all on a `core.rs`
+    /// when there is one.
     fn unit(dir: &Path) -> (Box<Unit>, u32, u32) {
         relax_front::macros::uses::clear();
         relax_front::macros::uses::record(true);
@@ -771,10 +1093,21 @@ mod resident_tests {
         let cfg = crate::cfg::CfgSet::host(&sess, &[]);
         let dep_path = dir.join("dep.rs").to_string_lossy().into_owned();
         let app_path = dir.join("app.rs").to_string_lossy().into_owned();
-        crate::borrowck::event::set_app_scope(vec![dep_path.clone(), app_path.clone()]);
-        let dep = prog.load_crate("dep", &dep_path, 2021, cfg.clone(), Vec::new()).unwrap();
-        let name = prog.syms.intern("dep");
-        let app = prog.load_crate("app", &app_path, 2021, cfg, vec![(name, dep)]).unwrap();
+        let other_path = dir.join("other.rs").to_string_lossy().into_owned();
+        crate::borrowck::event::set_app_scope(vec![dep_path.clone(), other_path.clone(), app_path.clone()]);
+        let core_path = dir.join("core.rs").to_string_lossy().into_owned();
+        let mut deps = Vec::new();
+        if Path::new(&core_path).exists() {
+            let core = prog.load_crate("core", &core_path, 2021, cfg.clone(), Vec::new()).unwrap();
+            deps.push((prog.syms.intern("core"), core));
+        }
+        let dep = prog.load_crate("dep", &dep_path, 2021, cfg.clone(), deps.clone()).unwrap();
+        deps.push((prog.syms.intern("dep"), dep));
+        if Path::new(&other_path).exists() {
+            let other = prog.load_crate("other", &other_path, 2021, cfg.clone(), deps.clone()).unwrap();
+            deps.push((prog.syms.intern("other"), other));
+        }
+        let app = prog.load_crate("app", &app_path, 2021, cfg, deps).unwrap();
         prog.resolve_imports();
         prog.own_crates = vec![true; prog.crates.len()];
         for c in &mut prog.crates { c.validate = true; }
@@ -788,10 +1121,11 @@ mod resident_tests {
         relax_types::lint::reset_sink();
         relax_types::lint_levels::clear_expectations();
         crate::borrowck::clear_verdict_notes();
-        let (mut u, dep, app) = unit(dir);
+        let (mut u, _, app) = unit(dir);
+        let own: Vec<u32> = (0..u.prog.crates.len() as u32).collect();
         crate::syms::set_unit(&mut *u);
         let front = u.prog.errors.iter().chain(&u.tcx.errors).cloned().collect();
-        let (code, expected, _) = crate::check::check_crate_impl(&mut u, app, &[dep, app], front, false, false, None, None);
+        let (code, expected, _) = crate::check::check_crate_impl(&mut u, app, &own, front, false, false, None, None);
         unsafe { crate::jit::retire_unit(&mut *u); }
         assert_eq!(s.exit_code, code, "{step}: exit status, resident {:?}, one-shot {expected:?}", s.diagnostics());
         assert_eq!(s.diagnostics(), expected, "{step}: ordered diagnostics and spans");
@@ -893,6 +1227,199 @@ mod resident_tests {
     }
 
     fn has(ds: &[Diagnostic], text: &str) -> bool { ds.iter().any(|d| d.message.contains(text)) }
+
+    /// The summaries an effect search made are kept between checks: each edit under a kept one
+    /// (a dependency's body, a new rank, an unasked body) reports what a one-shot check does.
+    #[test]
+    fn serve_kept_effect_summaries_follow_every_edit() {
+        isolated_test!(serve_kept_effect_summaries_follow_every_edit);
+        let dep = |low: u32, leaf: &str| format!("#![no_std]\npub struct Guard;\npub struct Table;\nimpl Table {{\n\
+            #[relax::lock_rank({low})] pub fn low(&self) -> Guard {{ Guard }}\n#[relax::lock_rank(8)] pub fn high(&self) -> Guard {{ Guard }}\n}}\n\
+            pub fn through(t: &Table) {{ leaf(t); }}\nfn leaf(t: &Table) {{ {leaf} }}\n");
+        let app = |body: &str, n: u32| format!("#![no_std]\nuse dep::Table;\npub fn holds(t: &Table) {{ let _g = t.high(); middle(t); }}\n\
+            fn middle(t: &Table) {{ {body} }}\npub fn other() -> u32 {{ {n} }}\n");
+        let (dir, mut s) = start("effects", &[("dep.rs", &dep(1, "let _ = t;")), ("app.rs", &app("dep::through(t);", 1))]);
+        let inverts = |ds: &[Diagnostic]| ds.iter().any(|d| d.code == "E9002");
+        assert!(!inverts(&step(&mut s, &dir, "app.rs", &app("dep::through(t);", 2), "an unrelated body")));
+        assert!(inverts(&step(&mut s, &dir, "dep.rs", &dep(1, "let _g = t.low();"), "a dependency's body takes the lower rank")));
+        assert!(inverts(&step(&mut s, &dir, "app.rs", &app("dep::through(t);", 3), "an unrelated body, still inverted")));
+        assert!(!inverts(&step(&mut s, &dir, "dep.rs", &dep(9, "let _g = t.low();"), "its rank is above")));
+        assert!(inverts(&step(&mut s, &dir, "dep.rs", &dep(2, "let _g = t.low();"), "its rank is below again")));
+        assert!(!inverts(&step(&mut s, &dir, "app.rs", &app("let _ = t;", 3), "the call is gone")));
+        assert!(inverts(&step(&mut s, &dir, "app.rs", &app("let _g = t.low();", 3), "an unasked body asks")));
+        // a private signature reaches no body of `app`, the effects of its fn do
+        assert!(inverts(&step(&mut s, &dir, "app.rs", &app("dep::through(t);", 3), "it calls again")));
+        let signed = |leaf: &str| dep(2, leaf).replace("leaf(t); }", "leaf(t, 1); }").replace("fn leaf(t: &Table)", "fn leaf(t: &Table, _n: u32)");
+        assert!(inverts(&step(&mut s, &dir, "dep.rs", &signed("let _g = t.low();"), "a private signature and the lower rank")));
+        assert!(!inverts(&step(&mut s, &dir, "dep.rs", &dep(2, "let _ = t;"), "neither")));
+        assert!(inverts(&step(&mut s, &dir, "dep.rs", &signed("let _g = t.low();"), "both, over a clean check")));
+    }
+
+    const PRUNE_DEP: &str = "#![no_std]\nfn helper(x: u32) -> u32 { x }\npub fn value() -> u32 { helper(1) }\npub fn lone() -> u32 { 2 }\npub fn idle() -> u32 { 3 }\n\
+        pub struct S(pub u32);\nimpl S {\npub fn get(&self) -> u32 { self.0 }\npub fn put(&self) -> u32 { self.0 }\n}\n";
+    const PRUNE_OTHER: &str = "#![no_std]\npub fn quiet() -> u32 { 5 }\npub fn sum(a: u32) -> u32 { a }\n\
+        pub enum Kind { Small, Big }\nuse Kind::Small;\nuse self::sum as total;\npub fn kind(big: bool) -> Kind { if big { Kind::Big } else { let _ = total(1); Small } }\n";
+    const PRUNE_APP: &str = "#![no_std]\nuse dep::S;\npub fn a() -> u32 { dep::value() }\npub fn b() -> u32 { dep::lone() }\npub fn c(s: &S) -> u32 { s.get() }\npub fn d() -> u32 { other::sum(4) }\n";
+
+    /// `dep`'s interface edits check again only the crates and bodies their names reach.
+    #[test]
+    fn serve_interface_edit_checks_only_what_names_it() {
+        isolated_test!(serve_interface_edit_checks_only_what_names_it);
+        let (dir, mut s) = start("prune", &[("dep.rs", PRUNE_DEP), ("other.rs", PRUNE_OTHER), ("app.rs", PRUNE_APP)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let names = |s: &Session| s.bank.fresh_crates.iter().map(|k| s.unit.prog.syms.str(s.unit.prog.crates[*k as usize].name).to_string()).collect::<Vec<_>>();
+        let e0308 = |ds: &[Diagnostic], file: &str| ds.iter().any(|d| d.code == "E0308" && d.file.ends_with(file));
+
+        let private = PRUNE_DEP.replace("helper(x: u32) -> u32 { x }", "helper(x: u32, y: u32) -> u32 { x + y }").replace("helper(1)", "helper(1, 2)");
+        assert!(step(&mut s, &dir, "dep.rs", &private, "a private signature").is_empty());
+        assert!(s.bank.iface_changed);
+        assert_eq!(names(&s), ["dep"], "nothing above a private fn is checked");
+        assert_eq!(s.rechecked, 2, "the helper and its caller");
+        assert!(e0308(&step(&mut s, &dir, "dep.rs", &private.replace("y: u32", "y: bool"), "its caller is wrong"), "dep.rs"));
+        assert!(step(&mut s, &dir, "dep.rs", &private, "its caller is right again").is_empty());
+
+        let added = format!("{private}fn spare() -> u32 {{ 9 }}\n");
+        assert!(has(&step(&mut s, &dir, "dep.rs", &added, "a private item added"), "`spare` is never used"));
+        assert_eq!((names(&s), s.rechecked), (vec!["dep".to_string()], 1), "the new item alone");
+        assert!(step(&mut s, &dir, "dep.rs", &private, "a private item removed").is_empty());
+        assert_eq!((names(&s), s.rechecked), (vec!["dep".to_string()], 0), "no body is another");
+
+        let idle = private.replace("idle() -> u32 { 3 }", "idle() -> bool { true }");
+        assert!(step(&mut s, &dir, "dep.rs", &idle, "a pub signature nobody names").is_empty());
+        assert_eq!((names(&s), s.rechecked), (vec!["dep".to_string()], 1), "no crate above names it");
+
+        let lone = idle.replace("lone() -> u32 { 2 }", "lone() -> bool { false }");
+        assert!(e0308(&step(&mut s, &dir, "dep.rs", &lone, "a pub signature `app` names"), "app.rs"));
+        assert_eq!(names(&s), ["dep", "app"], "`other` does not name it");
+        assert_eq!(s.rechecked, 2, "the fn and the one body that names it");
+        assert!(step(&mut s, &dir, "dep.rs", &idle, "restored").is_empty());
+        assert!(!s.bank.fresh_crates.contains(&1), "`other` stands");
+
+        assert!(e0308(&step(&mut s, &dir, "dep.rs", &idle.replace("get(&self) -> u32 { self.0 }", "get(&self) -> bool { true }"), "a method `app` calls"), "app.rs"));
+        assert!(step(&mut s, &dir, "dep.rs", &idle, "the method restored").is_empty());
+        let ds = step(&mut s, &dir, "dep.rs", &idle.replace("pub fn lone() -> u32 { 2 }\n", ""), "a pub fn `app` names is gone");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error && d.file.ends_with("app.rs")), "{ds:?}");
+        assert!(step(&mut s, &dir, "dep.rs", &idle, "it is back").is_empty());
+        // (an app body after a carried one: its facts name the definitions as they are now)
+        assert!(e0308(&step(&mut s, &dir, "app.rs", &PRUNE_APP.replace("{ dep::value() }", "{ dep::idle() }"), "a body over the carried crates"), "app.rs"));
+        assert!(step(&mut s, &dir, "app.rs", PRUNE_APP, "app restored").is_empty());
+    }
+
+    /// Added items that change what a crate above resolves are found there.
+    #[test]
+    fn serve_added_items_reach_globs_and_failed_lookups() {
+        isolated_test!(serve_added_items_reach_globs_and_failed_lookups);
+        let app = "#![no_std]\nuse dep::*;\nuse other::*;\npub fn a() -> u32 { quiet() }\npub fn b(s: &S) -> u32 { s.get() }\n";
+        let (dir, mut s) = start("prune_added", &[("dep.rs", PRUNE_DEP), ("other.rs", PRUNE_OTHER), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let error = |ds: &[Diagnostic]| ds.iter().any(|d| d.severity == crate::diag::Severity::Error && d.file.ends_with("app.rs"));
+        let shadow = format!("{PRUNE_DEP}pub fn quiet() -> bool {{ true }}\n");
+        assert!(error(&step(&mut s, &dir, "dep.rs", &shadow, "a second glob brings the name")), "ambiguous");
+        assert!(step(&mut s, &dir, "dep.rs", PRUNE_DEP, "one glob brings it").is_empty());
+        let missing = app.replace("quiet() }", "quiet() + late() }").replace("s.get()", "s.get() + s.more()");
+        assert!(error(&step(&mut s, &dir, "app.rs", &missing, "two failed lookups")));
+        let late = format!("{PRUNE_DEP}pub fn late() -> u32 {{ 7 }}\n");
+        assert!(error(&step(&mut s, &dir, "dep.rs", &late, "one of them found")), "the method is still missing");
+        assert!(step(&mut s, &dir, "dep.rs", &format!("{late}impl S {{ pub fn more(&self) -> u32 {{ 8 }} }}\n"), "both found").is_empty());
+        assert!(error(&step(&mut s, &dir, "dep.rs", &late, "the impl is gone")));
+    }
+
+    /// Conflicting impls are found by queries the collection asks once: each check after reports
+    /// them, where they are now, until they are gone; a session that loads with them too.
+    #[test]
+    fn serve_conflicting_impls_stay_reported() {
+        isolated_test!(serve_conflicting_impls_stay_reported);
+        let dep = "#![no_std]\npub trait T {}\npub struct P(pub u32);\nimpl T for P {}\nimpl P { pub fn one(&self) -> u32 { self.0 } }\npub fn f() -> u32 { 1 }\n";
+        let app = "#![no_std]\npub fn a(p: &dep::P) -> u32 { p.one() + dep::f() }\n";
+        let twice = dep.replace("impl T for P {}\n", "impl T for P {}\nimpl<X> T for X {}\n");
+        let (dir, mut s) = start("conflicts", &[("dep.rs", &twice), ("app.rs", app)]);
+        let conflict = |ds: &[Diagnostic], code: &str| ds.iter().any(|d| d.code == code);
+        assert!(conflict(&s.diagnostics(), "E0119"), "{:?}", s.diagnostics());
+        assert!(conflict(&step(&mut s, &dir, "app.rs", &app.replace("+ dep::f()", "+ 2"), "a body above"), "E0119"));
+        assert!(conflict(&step(&mut s, &dir, "dep.rs", &twice.replace("{ 1 }", "{ 2 }"), "a body beside"), "E0119"));
+        assert!(conflict(&step(&mut s, &dir, "dep.rs", &format!("{}\n\n{}", "#![no_std]", &twice["#![no_std]\n".len()..]), "two lines down"), "E0119"));
+        assert!(step(&mut s, &dir, "dep.rs", dep, "one impl").is_empty());
+        assert!(conflict(&step(&mut s, &dir, "dep.rs", &twice, "both again"), "E0119"));
+        assert!(step(&mut s, &dir, "dep.rs", dep, "one impl again").is_empty());
+        let same = format!("{dep}impl P {{ pub fn one(&self) -> u32 {{ 1 }} }}\n");
+        assert!(conflict(&step(&mut s, &dir, "dep.rs", &same, "a method defined twice"), "E0592"));
+        assert!(step(&mut s, &dir, "dep.rs", dep, "one method").is_empty());
+        assert!(step(&mut s, &dir, "app.rs", app, "app as it was").is_empty());
+    }
+
+    /// Edits no name tells the reach of check every crate above again, as a one-shot check does.
+    #[test]
+    fn serve_edits_names_do_not_tell_check_everything_above() {
+        isolated_test!(serve_edits_names_do_not_tell_check_everything_above);
+        let dep = "#![no_std]\npub trait T { fn t(&self) -> u32 { 1 } }\npub struct P;\npub struct Q(pub u32);\nimpl T for P {}\nimpl T for Q {}\n\
+            pub const N: usize = 2;\npub const fn len() -> usize { 2 }\n#[macro_export]\nmacro_rules! one { () => { 1u32 }; }\n";
+        let app = "#![no_std]\nuse dep::T;\npub fn a(p: &dep::P) -> u32 { p.t() }\npub fn b() -> [u8; 2] { [0u8; dep::N] }\npub fn c() -> [u8; 2] { [0u8; dep::len()] }\n\
+            pub fn d() -> u32 { dep::one!() }\npub fn e() -> dep::Q { dep::Q(1) }\n";
+        let (dir, mut s) = start("prune_coarse", &[("dep.rs", dep), ("other.rs", PRUNE_OTHER), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        for (from, to, what) in [
+            ("impl T for P {}\n", "", "a trait impl removed"),
+            ("impl T for P {}\n", "impl T for P {}\nimpl<X> T for X {}\n", "overlapping impls"),
+            ("N: usize = 2", "N: usize = 3", "a constant"),
+            ("len() -> usize { 2 }", "len() -> usize { 3 }", "a const fn"),
+            ("1u32", "true", "a macro"),
+            ("Q(pub u32)", "Q(pub u32, pub u32)", "a layout"),
+            ("{ fn t(&self) -> u32 { 1 } }", "{ fn t(&self) -> bool { true } }", "a trait"),
+        ] {
+            let edited = dep.replace(from, to);
+            assert_ne!(edited, dep, "{what}");
+            let ds = step(&mut s, &dir, "dep.rs", &edited, what);
+            assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error), "{what}: {ds:?}");
+            assert!(step(&mut s, &dir, "dep.rs", dep, "restored").is_empty(), "{what} restored");
+        }
+    }
+
+    /// A dependent's own names stay its own when a crate below it is collected again.
+    #[test]
+    fn serve_recollection_keeps_a_dependents_extern_crate_self() {
+        isolated_test!(serve_recollection_keeps_a_dependents_extern_crate_self);
+        let app = "#![no_std]\nextern crate self as app;\npub fn a() -> u32 { dep::value() }\npub fn b() -> u32 { app::a() }\n";
+        let (dir, mut s) = start("self_crate", &[("dep.rs", PRUNE_DEP), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let private = PRUNE_DEP.replace("helper(x: u32) -> u32 { x }", "helper(x: u32, y: u32) -> u32 { x + y }").replace("helper(1)", "helper(1, 2)");
+        assert!(step(&mut s, &dir, "dep.rs", &private, "a private signature").is_empty());
+        assert!(s.bank.iface_changed);
+        assert!(step(&mut s, &dir, "dep.rs", PRUNE_DEP, "restored").is_empty());
+    }
+
+    /// A trait a glob brings into scope is written by no caller of its methods.
+    #[test]
+    fn serve_removed_reexport_of_a_trait_reaches_glob_callers() {
+        isolated_test!(serve_removed_reexport_of_a_trait_reaches_glob_callers);
+        let core = "#![no_std]\npub mod str { pub trait FromStr { fn from_str(s: &str) -> Self; } }\n";
+        let dep = format!("{PRUNE_DEP}pub mod base {{ pub trait T {{ fn t(&self) -> u32 {{ 1 }} }} impl T for u32 {{}} }}\npub use core::str::FromStr;\npub use base::T as Alias;\n");
+        let app = "#![no_std]\nuse dep::*;\npub struct N;\nimpl core::str::FromStr for N { fn from_str(_: &str) -> N { N } }\n\
+            pub fn a() -> N { N::from_str(\"1\") }\npub fn b() -> u32 { 5u32.t() + value() }\n";
+        let (dir, mut s) = start("glob_trait", &[("core.rs", core), ("dep.rs", &dep), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        for reexport in ["pub use core::str::FromStr;\n", "pub use base::T as Alias;\n"] {
+            let edited = dep.replace(reexport, "");
+            assert_ne!(edited, dep);
+            let ds = step(&mut s, &dir, "dep.rs", &edited, reexport);
+            assert!(ds.iter().any(|d| d.code == "E0599" && d.file.ends_with("app.rs")), "{reexport}: {ds:?}");
+            assert!(step(&mut s, &dir, "dep.rs", &dep, "restored").is_empty(), "{reexport} restored");
+        }
+    }
+
+    /// The body of a fn whose return type a macro hides makes the type its callers see.
+    #[test]
+    fn serve_macro_hidden_opaque_return_reaches_callers() {
+        isolated_test!(serve_macro_hidden_opaque_return_reaches_callers);
+        let core = "#![no_std]\n#![feature(lang_items, auto_traits)]\n#[lang = \"sized\"] pub trait Sized {}\n#[lang = \"copy\"] pub trait Copy {}\npub auto trait Send {}\n";
+        let dep = "#![no_std]\n#![feature(negative_impls)]\npub struct Free;\npub struct Held;\nimpl core::Copy for Free {}\nimpl core::Copy for Held {}\nimpl !core::Send for Held {}\n\
+            macro_rules! ret { () => { impl core::Copy }; }\npub fn make() -> ret!() { Free }\n";
+        let app = "#![no_std]\nfn send<T: core::Send>(_: T) {}\npub fn a() { send(dep::make()) }\n";
+        let (dir, mut s) = start("hidden_opaque", &[("core.rs", core), ("dep.rs", dep), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "dep.rs", &dep.replace("{ Free }", "{ Held }"), "a body that makes a type not `Send`");
+        assert!(ds.iter().any(|d| d.code == "E0277" && d.file.ends_with("app.rs")), "{ds:?}");
+        assert!(step(&mut s, &dir, "dep.rs", dep, "restored").is_empty());
+    }
 
     #[test]
     fn serve_6a3_body_edit_keeps_non_hole_and_raw_string_const_cached() {
@@ -1187,6 +1714,146 @@ mod resident_tests {
         let name = (0..prog.defs.len() as u32).rev().map(DefId)
             .find(|&d| prog.def(d).kind == DefKind::Trait && prog.syms.str(prog.def(d).name) == "Name" && prog.is_live_def(d)).expect("the recollected trait");
         assert_eq!(s.unit.tcx.trait_impls_of(prog, name).len(), 2, "the base's and the app's impl name the recollected trait");
+    }
+
+    /// The session's remarks, parsed; both forms of them hold.
+    fn remarks(s: &mut Session, top: usize) -> crate::json::Json {
+        let doc = s.budget(top);
+        makepad_strict_json::parse(doc.as_bytes()).unwrap_or_else(|e| panic!("{e}: {doc}"));
+        assert!(crate::serve_rpc::budget_text(&doc).starts_with("remarks: "), "{doc}");
+        crate::json::parse(doc.as_bytes()).unwrap()
+    }
+    fn at<'a>(v: &'a crate::json::Json, path: &str) -> &'a crate::json::Json {
+        path.split('.').fold(v, |v, k| match k.parse::<usize>() { Ok(i) => &v.arr()[i], Err(_) => v.get(k).unwrap_or_else(|| panic!("no {k} of {path}")) })
+    }
+
+    /// Each kind of edit no name shows the reach of is told by its cause and place, and has every
+    /// crate above checked; the edits names do show are not.
+    #[test]
+    fn serve_remarks_name_what_makes_an_edit_check_broadly() {
+        isolated_test!(serve_remarks_name_what_makes_an_edit_check_broadly);
+        let dep = "#![no_std]\npub trait T { fn t(&self) -> u32 { 1 } }\npub struct P;\nimpl T for P {}\nimpl P {\npub fn one(&self) -> u32 { 1 }\n}\n\
+            pub mod base { pub fn far() -> u32 { 1 } }\npub use base::far;\npub const N: u32 = 2;\npub const fn len() -> u32 { 2 }\n\
+            #[inline]\npub fn plain(x: u32) -> u32 { x }\npub type Alias = u32;\n#[macro_export]\nmacro_rules! m { () => { 1u32 }; }\n";
+        let app = "#![no_std]\npub fn a(p: &dep::P) -> u32 { p.one() }\npub fn b() -> u32 { dep::plain(1) }\n";
+        let (dir, mut s) = start("causes", &[("dep.rs", dep), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        assert!(matches!(at(&remarks(&mut s, 5), "edit"), crate::json::Json::Null), "nothing was edited");
+        use FallbackCause as Why;
+        let mut wrong = Vec::new();
+        for (from, to, cause, item, line) in [
+            ("{ x }", "{ x + 1 }", None, "", 0),
+            ("plain(x: u32) -> u32 { x }", "plain(x: u32) -> u32 { x }\npub fn more(y: u32) -> u32 { y }", None, "", 0),
+            ("one(&self) -> u32 { 1 }", "one(&self) -> u32 { 1 }\npub fn two(&self, y: u32) -> u32 { y }", None, "", 0),
+            ("pub use base::far;\n", "", Some(Why::RemovedUse), "pub use base::far", 9),
+            ("pub use base::far;\n", "pub use base::far;\npub use base::far as near;\n", Some(Why::AddedUse), "pub use base::far as near", 10),
+            ("#![no_std]\n", "#![no_std]\n#![allow(dead_code)]\n", Some(Why::AttributesChanged), "", 0),
+            ("#[inline]\npub fn plain", "#[inline]\n#[must_use]\npub fn plain", Some(Why::Unclassified), "`plain`", 0),
+            ("impl T for P {}\n", "", Some(Why::TraitImpl), "impl T for P", 4),
+            ("N: u32 = 2", "N: u32 = 3", Some(Why::ConstOrStatic), "dep::N", 10),
+            ("len() -> u32 { 2 }", "len() -> u32 { 3 }", Some(Why::ConstFn), "dep::len", 11),
+            ("1u32", "2u32", Some(Why::MacroOrMod), "", 0),
+            ("pub type Alias = u32;\n", "pub type Alias = u32;\npub type Other = u32;\n", Some(Why::TypeAlias), "Other", 15),
+            ("pub type Alias = u32;\n", "pub type Alias = u32;\npub trait U {}\n", Some(Why::Trait), "U", 15),
+            ("pub type Alias = u32;\n", "pub type Alias = u32;\npub fn opaque() -> impl T { P }\n", Some(Why::OpaqueReturnType), "opaque", 15),
+            ("pub type Alias = u32;\n", "pub type Alias = u32;\npub async fn later() {}\n", Some(Why::AsyncFn), "later", 15),
+            ("pub type Alias = u32;\n", "pub type Alias = u32;\n#[no_mangle]\npub fn exported() {}\n", Some(Why::NonQuietAttr), "exported", 0),
+        ] {
+            let edited = dep.replace(from, to);
+            assert_ne!(edited, dep, "{to}");
+            // (the shared rule itself, on the plan the session classifies)
+            let path = dir.0.join("dep.rs").to_string_lossy().into_owned();
+            let file = s.file(&path).unwrap();
+            let v = s.unit.prog.parse_version(file, &path, edited.clone().into_bytes()).unwrap();
+            if let Ok(plan) = crate::reload::classify(&s.unit.prog, file, &v.pf, &path, &Default::default()) {
+                let of_plan = names_tell_why(&s.unit.prog, file, &v.pf, &plan).err().map(|w| w.cause);
+                if of_plan != cause { wrong.push(format!("{to}: the plan: {of_plan:?}, not {cause:?}")); }
+            }
+            drop(v);
+            std::fs::write(&path, &edited).unwrap();
+            s.did_change(path.clone(), edited);
+            let e = s.edit.as_ref().unwrap();
+            let place = e.why.as_ref().is_none_or(|w| w.what.contains(item) && w.file == path && (line == 0 || w.line == line));
+            if e.mode != (if cause.is_some() { EditMode::Broad } else { EditMode::Narrow }) || e.why.as_ref().map(|w| w.cause) != cause || !place {
+                wrong.push(format!("{to}: {:?} {:?}, not {cause:?} {item} {line}", e.mode, e.why));
+            }
+            if let Some(cause) = cause { assert_eq!(at(&remarks(&mut s, 5), "edit.why.text").str(), cause.text().1, "{to}"); }
+            step(&mut s, &dir, "dep.rs", dep, "restored");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A measured check says which bodies it checked and what each cost; one that is not measured
+    /// keeps nothing. The counts of an edit are the session's.
+    #[test]
+    fn serve_remarks_measure_only_when_asked() {
+        isolated_test!(serve_remarks_measure_only_when_asked);
+        let (dir, mut s) = start("measure", &[("dep.rs", PRUNE_DEP), ("other.rs", PRUNE_OTHER), ("app.rs", PRUNE_APP)]);
+        assert!(s.bank.budget.is_none(), "a check nobody asked the cost of");
+        let v = remarks(&mut s, 5);
+        assert!(matches!(at(&v, "measured"), crate::json::Json::Bool(false)) && at(&v, "bodies").arr().is_empty());
+        let total = at(&v, "bodies_total").num();
+
+        s.measure = true;
+        let edited = PRUNE_DEP.replace("{ helper(1) }", "{ helper(2) }");
+        assert!(step(&mut s, &dir, "dep.rs", &edited, "a body").is_empty());
+        let v = remarks(&mut s, 5);
+        assert_eq!((at(&v, "edit.mode").str(), at(&v, "rechecked").num(), at(&v, "bodies").arr().len()), ("narrow-pruned", 1.0, 1));
+        assert_eq!((at(&v, "bodies.0.path").str(), at(&v, "bodies.0.line").num()), ("dep::value", 3.0));
+        assert_eq!((at(&v, "crates.0.name").str(), at(&v, "crates.0.bodies").num()), ("dep", 1.0));
+        assert_eq!(at(&v, "bodies_total").num(), total);
+        assert!(at(&v, "bodies.0.cpu_ms").num() >= at(&v, "bodies.0.typeck_ms").num());
+        assert!(at(&v, "phases").arr().iter().any(|p| at(p, "name").str() == "bodies"));
+
+        let signed = edited.replace("lone() -> u32 { 2 }", "lone() -> bool { true }");
+        assert!(!step(&mut s, &dir, "dep.rs", &signed, "a signature").is_empty());
+        let v = remarks(&mut s, 1);
+        assert_eq!((at(&v, "edit.mode").str(), at(&v, "rechecked").num(), at(&v, "bodies").arr().len()), ("narrow-pruned", 2.0, 1), "one row of two bodies");
+        // a removed body-local fn must not stay in bodies_total or widest.always as a phantom body
+        let with_local = PRUNE_DEP.replace("{ helper(1) }", "{ fn inner() -> u32 { 0 } helper(1) + inner() }");
+        assert!(step(&mut s, &dir, "dep.rs", &with_local, "add body-local fn").is_empty());
+        let v = remarks(&mut s, 5);
+        assert_eq!(at(&v, "bodies_total").num(), total + 1.0);
+        assert!(step(&mut s, &dir, "dep.rs", PRUNE_DEP, "remove body-local fn").is_empty());
+        let v = remarks(&mut s, 5);
+        assert_eq!((at(&v, "bodies_total").num(), at(&v, "widest.always").num()), (total, 0.0));
+
+        // a file that does not parse is no panic, reports broad-recheck/parse_error, and has no reach to tell
+        let path = dir.0.join("dep.rs").to_string_lossy().into_owned();
+        s.did_change(path, "pub fn (".into());
+        let v = remarks(&mut s, 5);
+        assert!(at(&v, "bodies").arr().is_empty() && !at(&v, "widest.unknown").str().is_empty());
+        assert_eq!((at(&v, "edit.mode").str(), at(&v, "edit.why.cause").str()), ("broad-recheck", "parse_error"));
+    }
+
+    /// What the remarks say an item's edit checks again is what the session then checks.
+    #[test]
+    fn serve_remarks_reach_is_what_an_edit_checks() {
+        isolated_test!(serve_remarks_reach_is_what_an_edit_checks);
+        let dep = "#![no_std]\npub struct Hub(pub u32);\npub struct Holder(pub Hub);\npub fn hub() -> u32 { 1 }\npub fn rare() -> u32 { 2 }\n\
+            pub fn make() -> Holder { Holder(Hub(hub())) }\n";
+        let app = "#![no_std]\npub fn a() -> u32 { dep::hub() }\npub fn b() -> u32 { dep::hub() + 1 }\npub fn c() -> u32 { dep::make().0.0 }\npub fn d() -> u32 { 4 }\n";
+        let (dir, mut s) = start("reach", &[("dep.rs", dep), ("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let v = remarks(&mut s, 50);
+        let row = |v: &crate::json::Json, path: &str| {
+            let r = at(v, "widest.items").arr().iter().find(|r| at(r, "path").str() == path).unwrap_or_else(|| panic!("no {path}"));
+            (at(r, "dependents").num() as usize, at(r, "rechecked").num() as usize)
+        };
+        assert_eq!(row(&v, "dep::hub").0, 4, "its own body, `make`, `a` and `b`");
+        // the struct in a field of the one `make` returns reaches the caller that names neither
+        assert!(row(&v, "dep::Hub").1 > row(&v, "dep::Hub").0, "{:?}", row(&v, "dep::Hub"));
+        let ranked: Vec<f64> = at(&v, "widest.items").arr().iter().map(|r| at(r, "rechecked").num()).collect();
+        assert!(ranked.is_sorted_by(|a, b| a >= b), "{ranked:?}");
+        assert_eq!(s.budget(50), s.budget(50), "the same ranking each time");
+        for (path, from, to) in [("dep::hub", "hub() -> u32 { 1 }", "hub() -> u16 { 1 }"), ("dep::rare", "rare() -> u32 { 2 }", "rare() -> u16 { 2 }"),
+            ("dep::Hub", "Hub(pub u32)", "Hub(pub u32, pub u32)")] {
+            let reach = row(&v, path).1;
+            step(&mut s, &dir, "dep.rs", &dep.replace(from, to), path);
+            let e = s.edit.as_ref().unwrap();
+            if e.mode == EditMode::Narrow { assert_eq!(s.rechecked, reach, "{path}"); } else { assert!(s.rechecked >= reach, "{path}"); }
+            assert!(step(&mut s, &dir, "dep.rs", dep, "restored").is_empty());
+        }
     }
 }
 

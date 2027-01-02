@@ -15,6 +15,10 @@ wrapper sources. It removes only
 proc-macro entry annotations and redirects their token imports. There is no snapshot
 or manual sync step; changing those sources rebuilds the identity and bindings.
 
+Relax does not run these build scripts: a host answers them in its own process from the set it
+links (`Set::generate`, tools/run/src/script_answers.rs), so a system that starts no processes can
+build them. A tree whose script or generator differs from the host's runs its own.
+
 The compiler validates every source and manifest in a macro's dependency closure, its
 edition, feature policy, and dependency aliases before dispatching to this library.
 Changing a wrapper, helper, implementation, or dependency makes that unit use the JIT.

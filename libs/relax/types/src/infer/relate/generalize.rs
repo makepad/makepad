@@ -3,8 +3,8 @@ use super::*;
 use crate::consts::{ConstKind, InferConst, IsRigid};
 use crate::infer::type_variable::TypeVariableValue;
 use crate::infer::unify_key::ConstVariableValue;
-use crate::types::{RegionKind, UniverseIndex};
-use crate::fxhash::HashMap;
+use crate::types::{RegionKind, TypeFlags, UniverseIndex};
+use crate::types::fold::SmallMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TermVid { Ty(u32), Const(u32) }
@@ -16,7 +16,7 @@ struct Generalizer<'a, 'tcx> {
     for_universe: UniverseIndex,
     ambient_variance: V,
     in_alias: bool,
-    cache: HashMap<(TyId, V, bool), TyId>,
+    cache: SmallMap<(TyId, V, bool), TyId>,
 }
 
 impl InferCtxt<'_> {
@@ -34,7 +34,7 @@ impl InferCtxt<'_> {
             let TypeVariableValue::Unknown { universe } = table.probe(target_vid) else { panic!("resolved target") };
             (universe, table.root_var(target_vid))
         };
-        let mut generalizer = Generalizer { infcx: self, prog: prog, root_vid: TermVid::Ty(root), for_universe: universe, ambient_variance: variance, in_alias: false, cache: HashMap::default() };
+        let mut generalizer = Generalizer { infcx: self, prog: prog, root_vid: TermVid::Ty(root), for_universe: universe, ambient_variance: variance, in_alias: false, cache: SmallMap::new() };
         let generalized = generalizer.tys(source, source)?;
         if let TyKind::Infer(vid) = self.tcx.tys.kind(generalized) {
             self.inner.borrow_mut().type_variables().equate(target_vid, *vid);
@@ -50,7 +50,7 @@ impl InferCtxt<'_> {
             let ConstVariableValue::Unknown { universe } = table.probe_value(target_vid) else { panic!("resolved target") };
             (universe, table.find(target_vid))
         };
-        let mut generalizer = Generalizer { infcx: self, prog: relation.prog(), root_vid: TermVid::Const(root), for_universe: universe, ambient_variance: V::Inv, in_alias: false, cache: HashMap::default() };
+        let mut generalizer = Generalizer { infcx: self, prog: relation.prog(), root_vid: TermVid::Const(root), for_universe: universe, ambient_variance: V::Inv, in_alias: false, cache: SmallMap::new() };
         let generalized = generalizer.consts(source, source)?;
         if let ConstKind::Infer(InferConst::Var(vid)) = self.tcx.tys.const_kind(generalized) {
             self.inner.borrow_mut().const_unification_table().union(target_vid, vid.0);
@@ -86,8 +86,12 @@ impl<'tcx> TypeRelation<'tcx> for Generalizer<'_, 'tcx> {
     fn tys(&mut self, ty: TyId, other: TyId) -> Result<TyId, TypeError> {
         assert_eq!(ty, other);
         let infcx = self.infcx;
+        // Only inference variables can form a cycle. Placeholders need a universe
+        // check, and free regions and non-rigid aliases can need fresh variables.
+        if !infcx.tcx.tys.flags(ty).intersects(TypeFlags::HAS_NON_REGION_INFER | TypeFlags::HAS_PLACEHOLDER
+            | TypeFlags::HAS_FREE_REGIONS | TypeFlags::HAS_ALIAS) { return Ok(ty); }
         let key = (ty, self.ambient_variance, self.in_alias);
-        if let Some(&ty) = self.cache.get(&key) { return Ok(ty); }
+        if let Some(ty) = self.cache.get(key) { return Ok(ty); }
         let value = match infcx.tcx.tys.kind(ty) {
             TyKind::Infer(vid) => {
                 let mut inner = infcx.inner.borrow_mut();
@@ -156,7 +160,7 @@ impl<'tcx> TypeRelation<'tcx> for Generalizer<'_, 'tcx> {
                 ConstKind::Alias(rigid, alias)
             }
             ConstKind::Value(value) => {
-                if let Some(branches) = value.valtree.try_to_branch() {
+                if let Some(branches) = value.valtree.try_to_branch(tys) {
                     for &branch in branches { self.consts(branch, branch)?; }
                 }
                 return Ok(ct);

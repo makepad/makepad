@@ -1,4 +1,4 @@
-//! The kernel's side of the resident JIT image: loading `makepad-jit`, and the
+//! The kernel's side of the resident JIT image: loading `makepad-relax`, and the
 //! `KernelPalTable` its C library layer calls.
 //!
 //! The image is a static Linux x86-64 executable linked at 1 GiB. It runs in ring 0 in the
@@ -22,7 +22,7 @@ use makepad_os_core::abi::{
 };
 use makepad_os_usb_class::registry as usb;
 use makepad_os_usb_class::telemetry::{list_threads, CachedMilliC, NET_IO, STORE_IO};
-use crate::mm::{self, phys_to_virt, vmm, PAGE_SIZE};
+use crate::mm::{self, phys_to_virt, vmm, FrameClass, PAGE_SIZE};
 use crate::sched::futex::{self, FutexWaitResult};
 use crate::sched::mutex::KMutex;
 use crate::sched::{self, TidError};
@@ -33,8 +33,8 @@ use core::arch::x86_64::{_rdrand64_step, _rdseed64_step};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use makepad_os_core::abi::{
-    check_home_io, HOME_BLOCK_SIZE, BootInfo, CpuTopoEntry, FramebufferInfo, IrqInject, KernelPalTable, StoreKvSnap, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_HW_CSPRNG, BOOT_FLAG_KVM,
-    JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, OTA_PATCH_REPLY_TEXT_MAX, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
+    check_home_io, HOME_BLOCK_SIZE, BootInfo, CpuTopoEntry, FramebufferInfo, H264EncodeRequest, IrqInject, KernelPalTable, StoreKvSnap, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_HW_CSPRNG, BOOT_FLAG_KVM,
+    pal_absent, JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, OTA_PATCH_REPLY_TEXT_MAX, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
     VA_JIT_HOST_BASE, VA_JIT_HOST_END, VA_WC_BASE, WALL_CLOCK_FALLBACK_SECS, WX_ALIAS_DELTA,
 };
 use makepad_os_core::abi::{
@@ -46,7 +46,7 @@ use makepad_os_core::aead::wipe_bytes;
 use makepad_os_core::csprng::FastKeyErasureRng;
 use makepad_os_core::elf::{ElfTlsInfo, ParsedElf64, EM_X86_64};
 use makepad_os_core::hal::{CodeProt, CoreRole, HalError, PageFlags};
-use makepad_os_core::lz4_boot;
+use makepad_os_core::{lz4_boot, self_update::{KernelInterfaces, PC_RESIDENT_KEYS}};
 use makepad_os_core::{abi::WallClockInfo, wall_clock::*};
 use crate::arch::x86_64::{acpi_reader, rtc, RankedKLock};
 use makepad_os_core::lockdep::rank;
@@ -80,10 +80,6 @@ const ENOSYS: i32 = 38;
 const EBADMSG: i32 = 74;
 const ETIMEDOUT: i32 = 110;
 
-/// The store key a resident JIT image is loaded from when the loader passed none.
-const IMAGE_KEY: &[u8] = b"/sys/makepad-jit.elf";
-/// Preferred LZ4-compressed store key for the resident JIT image.
-const IMAGE_LZ4_KEY: &[u8] = b"/sys/makepad-jit.elf.lz4";
 /// Upper bound on an uncompressed resident JIT image decoded from `MKPLZ401`.
 const MAX_JIT_IMAGE_BYTES: u64 = 256 << 20;
 /// What the hypervisor's exit port takes (`makepad-kvm` ends its run on it).
@@ -278,7 +274,7 @@ extern "C" fn vm_map_copy(hint: u64, len: usize, prot: u32, flags: u32, src: *co
         || (src_len != 0 && !uaccess::user_range_ok(src as usize, src_len)) { return 0; }
     let Some(span) = (len as u64).checked_next_multiple_of(PAGE_SIZE) else { return 0 };
     let Ok(mut frames) = makepad_os_core::paging::copy_tables::Frames::populate((span / PAGE_SIZE) as usize,
-        || mm::alloc_zeroed_frame().map(|p| p.0), |pa| { let _ = mm::free_order(makepad_os_core::hal::PhysAddr(pa), 0); },
+        || mm::alloc_zeroed_order_for(FrameClass::Image, 0).map(|p| p.0), |pa| { let _ = mm::free_order(makepad_os_core::hal::PhysAddr(pa), 0); },
         |i, pa| {
             let off = i * PAGE_SIZE as usize;
             let n = (PAGE_SIZE as usize).min(src_len.saturating_sub(off));
@@ -327,7 +323,7 @@ extern "C" fn vm_mincore(addr: u64, len: u64, out: *mut u8, out_len: u64) -> i32
             // A non-present leaf can still be reserved. A code write alias
             // shares the reservation of its executable view.
             match vmm::vma_lookup(va).map(|v| v.kind) {
-                Some(vmm::VmaKind::AnonRw | vmm::VmaKind::JitCode { .. }) => {}
+                Some(vmm::VmaKind::AnonRw | vmm::VmaKind::KernelHeap | vmm::VmaKind::KernelStack | vmm::VmaKind::JitCode { .. }) => {}
                 None if va.checked_sub(WX_ALIAS_DELTA).and_then(vmm::vma_lookup)
                     .is_some_and(|v| matches!(v.kind, vmm::VmaKind::JitCode { rw_alias: true })) => {}
                 _ => return Err(-ENOMEM),
@@ -397,12 +393,17 @@ impl<T: PartialEq> PalAllocations<T> {
     }
 }
 
+/// The kernel's heap may use the kernel's reserve. What it hands to the image may not.
+fn image_may_take(bytes: usize) -> bool {
+    mm::admits(FrameClass::Image, bytes.div_ceil(PAGE_SIZE as usize))
+}
+
 static PAL_HEAP: KMutex<PalAllocations<(usize, Layout)>, { rank::KMUTEX_LIFECYCLE }> = KMutex::new(PalAllocations::new());
 
 extern "C" fn heap_alloc(size: usize, align: usize) -> *mut u8 {
     probe_stack();
     let Ok(layout) = Layout::from_size_align(size.max(1), align.max(1)) else { return core::ptr::null_mut() };
-    if !PAL_HEAP.lock().reserve() { return core::ptr::null_mut(); }
+    if !image_may_take(layout.size()) || !PAL_HEAP.lock().reserve() { return core::ptr::null_mut(); }
     // SAFETY: the validated layout has a nonzero size.
     let ptr = unsafe { alloc::alloc::alloc(layout) };
     PAL_HEAP.lock().finish((!ptr.is_null()).then_some((ptr as usize, layout)));
@@ -423,6 +424,7 @@ extern "C" fn heap_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size
     probe_stack();
     let layout = |size: usize| Layout::from_size_align(size.max(1), align.max(1));
     let (Ok(old), Ok(new)) = (layout(old_size), layout(new_size)) else { return core::ptr::null_mut() };
+    if new.size() > old.size() && !image_may_take(new.size()) { return core::ptr::null_mut(); }
     {
         let mut heap = PAL_HEAP.lock();
         if !heap.take((ptr as usize, old)) { return core::ptr::null_mut(); }
@@ -481,6 +483,7 @@ extern "C" fn thread_set_name(ptr: *const u8, len: usize) {
     let len = len.min(name.len());
     if unsafe { uaccess::try_copy_from_user(&mut name[..len], ptr as usize) }.is_ok() {
         sched::set_current_name(&name[..len]);
+        usb::thread_named(sched::current_tid(), &name[..len]);
     }
 }
 
@@ -635,22 +638,24 @@ enum BootEvent {
     FirstFrame,
     Verified,
     Unhealthy,
+    UpdateBuilding,
 }
 
 impl BootEvent {
     const fn parse(role: CoreRole, event: u32) -> Result<Self, i32> {
-        use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_VERIFIED};
+        use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_VERIFIED, BOOT_NOTIFY_UPDATE_BUILDING};
         if matches!(role, CoreRole::HardRt) { return Err(-EPERM); }
         match event {
             BOOT_NOTIFY_APP_FIRST_FRAME => Ok(Self::FirstFrame),
             BOOT_NOTIFY_APP_VERIFIED => Ok(Self::Verified),
             BOOT_NOTIFY_APP_EXITED | BOOT_NOTIFY_APP_FAILED => Ok(Self::Unhealthy),
+            BOOT_NOTIFY_UPDATE_BUILDING => Ok(Self::UpdateBuilding),
             _ => Err(-EINVAL),
         }
     }
 }
 
-enum BootNotifyAction { Disarm, Rearm, None }
+enum BootNotifyAction { Steady, Rearm, Feed, None }
 
 pub(crate) struct AppBoot {
     first_frame: bool,
@@ -670,12 +675,15 @@ impl AppBoot {
             BootEvent::FirstFrame => {
                 if self.first_frame { return BootNotifyAction::None; }
                 self.first_frame = true;
-                if !trial && self.app_failsafe_disarmed() { return BootNotifyAction::Disarm; }
+                if !trial && self.app_failsafe_disarmed() { return BootNotifyAction::Steady; }
             }
             BootEvent::Verified => self.verified = true,
             BootEvent::Unhealthy => {
                 self.unhealthy = true;
                 if !trial { return BootNotifyAction::Rearm; }
+            }
+            BootEvent::UpdateBuilding => {
+                if makepad_os_core::abi::update_build_feeds_watchdog(trial, self.first_frame, self.unhealthy) { return BootNotifyAction::Feed; }
             }
         }
         BootNotifyAction::None
@@ -684,26 +692,31 @@ impl AppBoot {
 
 // The kernel binary has no host test harness. Check the policy on every x86 build.
 const _: () = {
-    use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_VERIFIED};
+    use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_VERIFIED, BOOT_NOTIFY_UPDATE_BUILDING};
     const fn event(raw: u32) -> BootEvent {
         let Ok(ev) = BootEvent::parse(CoreRole::OsJit, raw) else { panic!("invalid boot event") };
         ev
     }
     const fn check_failure(raw: u32) {
         let mut app = AppBoot::INITIAL;
-        assert!(matches!(app.notify(BootEvent::FirstFrame, false), BootNotifyAction::Disarm));
+        assert!(matches!(app.notify(BootEvent::FirstFrame, false), BootNotifyAction::Steady));
         assert!(matches!(app.notify(event(raw), false), BootNotifyAction::Rearm));
         assert!(!app.app_failsafe_disarmed());
         let mut trial = AppBoot::INITIAL;
         assert!(matches!(trial.notify(event(raw), true), BootNotifyAction::None));
+        assert!(matches!(trial.notify(event(BOOT_NOTIFY_UPDATE_BUILDING), false), BootNotifyAction::None));
         assert!(matches!(trial.notify(BootEvent::FirstFrame, false), BootNotifyAction::None));
         assert!(!trial.app_failsafe_disarmed());
     }
     let mut app = AppBoot::INITIAL;
+    assert!(matches!(app.notify(event(BOOT_NOTIFY_UPDATE_BUILDING), true), BootNotifyAction::None));
+    assert!(matches!(app.notify(event(BOOT_NOTIFY_UPDATE_BUILDING), false), BootNotifyAction::Feed));
+    assert!(!app.first_frame && !app.verified && !app.unhealthy);
     assert!(matches!(app.notify(event(BOOT_NOTIFY_APP_VERIFIED), false), BootNotifyAction::None));
     assert!(app.verified && !app.app_failsafe_disarmed());
-    assert!(matches!(app.notify(event(BOOT_NOTIFY_APP_FIRST_FRAME), false), BootNotifyAction::Disarm));
+    assert!(matches!(app.notify(event(BOOT_NOTIFY_APP_FIRST_FRAME), false), BootNotifyAction::Steady));
     assert!(matches!(app.notify(BootEvent::FirstFrame, false), BootNotifyAction::None));
+    assert!(matches!(app.notify(event(BOOT_NOTIFY_UPDATE_BUILDING), false), BootNotifyAction::None));
     let mut trial = AppBoot::INITIAL;
     assert!(matches!(trial.notify(BootEvent::FirstFrame, true), BootNotifyAction::None));
     assert!(trial.app_failsafe_disarmed());
@@ -724,26 +737,53 @@ extern "C" fn boot_notify(event: u32) -> i32 {
         Err(e) => return e,
     };
     let mut app = APP_BOOT.lock();
-    let trial = crate::self_update::trial_running();
+    // (a slot the UEFI loader tries is a trial too: a build may not renew it, though a first frame
+    // or a failure is taken as on any boot)
+    let trial = crate::self_update::trial_running()
+        || matches!(ev, BootEvent::UpdateBuilding) && crate::boot_info().boot_flags & makepad_os_core::abi::BOOT_FLAG_TRIAL_BOOT != 0;
     if !app.first_frame && matches!(ev, BootEvent::FirstFrame) {
         log_shootdowns("by the app's first frame");
         if trial { kprintln!("[pal] app first frame seen (trial watchdog remains armed)"); }
     }
     match app.notify(ev, trial) {
-        BootNotifyAction::Disarm => {
-            watchdog::system_disarm();
-            kprintln!("[pal] app first frame seen: boot failsafe watchdog disarmed");
+        BootNotifyAction::Steady => {
+            kprintln!("[pal] app first frame seen: the boot failsafe gives way to the steady-state watchdog");
+            watchdog::system_steady();
         }
         BootNotifyAction::Rearm => {
+            watchdog::ui_gone();
             let secs = crate::boot_info().net.watchdog_secs();
             if secs != 0 {
                 watchdog::system_arm(secs);
                 kprintln!("[pal] app unhealthy (event={}): boot failsafe watchdog re-armed ({}s)", event, secs);
             }
         }
+        // (the failsafe's own feed: it renews nothing a supervisor judges)
+        BootNotifyAction::Feed => watchdog::system_feed(),
         BootNotifyAction::None => {}
     }
     0
+}
+
+/// The trial has let go of the watchdog, by a commit or a jump that failed: an app that drew
+/// meanwhile is watched from here on.
+fn watch_after_trial() {
+    let app = APP_BOOT.lock();
+    if app.app_failsafe_disarmed() && !crate::self_update::trial_running() {
+        crate::arch::x86_64::watchdog::system_steady();
+    }
+}
+
+extern "C" fn pal_self_update_kexec(budget_ms: u32) -> i32 {
+    let rc = crate::self_update::kernel_self_update_kexec(budget_ms);
+    watch_after_trial();
+    rc
+}
+
+extern "C" fn pal_self_update_commit() -> i32 {
+    let rc = crate::self_update::kernel_self_update_commit();
+    watch_after_trial();
+    rc
 }
 
 /// How many TLB shootdowns reached other cores, for boot and launch timelines.
@@ -795,7 +835,8 @@ extern "C" fn cpu_core_stats(out: *mut PalCoreStat, cap: usize) -> usize {
     let total = percpu::cpu_count();
     for core in 0..total.min(u32::try_from(cap).unwrap_or(u32::MAX)) {
         let c = percpu::cpu(core);
-        let times = c.account.read(monotonic_ns());
+        let now = monotonic_ns();
+        let times = c.account.read(now);
         let tid = c.current_tid.load(Ordering::Relaxed);
         let record = PalCoreStat {
             core_id: core,
@@ -803,6 +844,7 @@ extern "C" fn cpu_core_stats(out: *mut PalCoreStat, cap: usize) -> usize {
             core_class: sched::pal_core_class(c),
             online: u8::from(c.online.load(Ordering::Acquire)),
             arch_tag: PAL_ARCH_X86_64,
+            freq_mhz: cpu_power::core_mhz(core, now),
             temp_mc: i32::MIN,
             busy_ns: times.busy_ns,
             idle_ns: times.idle_ns,
@@ -1479,15 +1521,16 @@ extern "C" fn store_list(prefix: *const u8, prefix_len: usize, out: *mut u8, cap
     unsafe { uaccess::try_copy_to_user(out as usize, &list) }.map_or_else(i64::from, |()| need as i64)
 }
 
+/// A VM volume of 0 bytes is freed (`Store::alloc_or_free_extent`).
 extern "C" fn store_alloc_ext(id: u64, bytes: u64, align_2m: u32, kind: u8, out_lba: *mut u64) -> i32 {
     probe_stack();
     if !out_lba.is_null() {
         if let Err(e) = probe_output(out_lba.cast(), size_of::<u64>()) { return e; }
     }
-    match store::with(|s| s.alloc_extent(id, bytes, align_2m != 0, kind)) {
-        Ok(extent) => {
+    match store::with(|s| s.alloc_or_free_extent(id, bytes, align_2m != 0, kind)) {
+        Ok(start) => {
             if !out_lba.is_null() {
-                if let Err(e) = unsafe { write_user(out_lba, &extent.start_block) } { return e; }
+                if let Err(e) = unsafe { write_user(out_lba, &start) } { return e; }
             }
             0
         }
@@ -1654,6 +1697,9 @@ extern "C" fn ota_patch_reply(meta: *const OtaPatchMeta, status: u16, text: *con
         return -EINVAL;
     }
     let Ok(meta) = (unsafe { read_user(meta) }) else { return -EFAULT };
+    // `Arc` has no fallible constructor. What its small block may take is in the kernel's
+    // reserve, which is whole when the image is admitted.
+    if !image_may_take(text_len) { return -ENOMEM; }
     let text = match user_input(text, text_len) {
         Ok(text) => alloc::sync::Arc::<[u8]>::from(text),
         Err(e) => return e,
@@ -1730,6 +1776,7 @@ extern "C" fn pal_input_poll_events(out: *mut VirtioInputEvent, cap: usize, time
     if out.is_null() || out as usize % core::mem::align_of::<VirtioInputEvent>() != 0 {
         return if cap == 0 { 0 } else { -i64::from(EFAULT) };
     }
+    crate::arch::x86_64::watchdog::ui_polled(timeout_ns);
     // Return a batch at a time. Any further events stay in the device queues.
     let mut events = [VirtioInputEvent::new(0, 0, 0); PAGE_SIZE as usize / size_of::<VirtioInputEvent>()];
     let cap = cap.min(events.len());
@@ -1756,6 +1803,17 @@ extern "C" fn pal_net_mac(out_mac: *mut u8) -> i32 {
 extern "C" fn pal_net_link_mbps() -> u32 {
     probe_stack();
     net::link_mbps()
+}
+
+// The board's video engines sit on its GPUs, which the resident image drives itself.
+extern "C" fn pal_h264_encoder_id() -> u32 {
+    probe_stack();
+    0
+}
+
+extern "C" fn pal_h264_encode_dma(_: *const H264EncodeRequest, _: *mut u8, _: usize, _: *mut u32) -> i64 {
+    probe_stack();
+    -i64::from(ENODEV)
 }
 
 static WALL_CLOCK: AtomicWallClock = AtomicWallClock::new_fallback();
@@ -1987,7 +2045,7 @@ extern "C" fn usb_device_xfer(dev_id: u32, req: *mut UsbXferReq) -> i32 {
     let rc = match data {
         Err(e) => e,
         Ok(mut data) => {
-            let rc = usb::device_xfer::<UsbPlatform>(dev_id, &mut request, &mut data);
+            let rc = usb::device_xfer::<UsbPlatform>(usb::Caller::of(sched::current_tid()), dev_id, &mut request, &mut data);
             if input && rc == 0 {
                 unsafe { uaccess::try_copy_to_user(ptr as usize, &data[..request.actual as usize]) }.err().unwrap_or(0)
             } else { rc }
@@ -2168,7 +2226,7 @@ extern "C" fn pal_dma_alloc(bytes: usize, flags: u32, out_va: *mut u64, out_dma:
     if out_va.is_null() || out_dma.is_null() {
         return -EFAULT;
     }
-    if !PAL_DMA.lock().reserve() { return -ENOMEM; }
+    if !image_may_take(bytes) || !PAL_DMA.lock().reserve() { return -ENOMEM; }
     let (va, dma) = match mm::dma::alloc(bytes, flags) {
         Ok(pair) => pair,
         Err(e) => {
@@ -2453,8 +2511,8 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     usb_serial_list, usb_serial_config, usb_serial_io,
     usb_device_list, usb_device_xfer,
     kernel_self_update_stage: crate::self_update::kernel_self_update_stage,
-    kernel_self_update_kexec: crate::self_update::kernel_self_update_kexec,
-    kernel_self_update_commit: crate::self_update::kernel_self_update_commit,
+    kernel_self_update_kexec: pal_self_update_kexec,
+    kernel_self_update_commit: pal_self_update_commit,
     kernel_self_update_status: crate::self_update::kernel_self_update_status,
     thread_set_sched, thread_current_cpu, thread_cpu_ns,
     reboot_mode, boot_notify,
@@ -2486,6 +2544,16 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     store_stage_close,
     net_link_mbps: pal_net_link_mbps,
     ota_patch_reply,
+    h264_encoder_id: pal_h264_encoder_id,
+    h264_encode_dma: pal_h264_encode_dma,
+    platform_irq_attach: pal_absent::platform_irq_attach,
+    platform_irq_wait: pal_absent::platform_irq_wait,
+    platform_irq_ack: pal_absent::platform_irq_ack,
+    lease_submit: pal_absent::lease_submit,
+    lease_return: pal_absent::lease_return,
+    clock_page_info: pal_absent::clock_page_info,
+    rt_channel_try_submit: pal_absent::rt_channel_try_submit,
+    rt_channel_poll: pal_absent::rt_channel_poll,
 });
 
 /// The image file read from the store into anonymous memory of its own, which `release`
@@ -2547,14 +2615,23 @@ impl StagedImage {
         }
     }
 
+    /// The shared resident, of a boot whose slot and loader bring none.
     fn from_store() -> Option<Self> {
-        let staged = Self::from_store_key(IMAGE_LZ4_KEY).or_else(|| Self::from_store_key(IMAGE_KEY))?;
-        if lz4_boot::is_mkplz4(staged.bytes()) {
-            let decompressed = Self::decompress_mkplz4(staged.bytes(), "the store");
-            staged.release();
-            return decompressed;
-        }
-        Some(staged)
+        PC_RESIDENT_KEYS.into_iter().find_map(Self::from_store_key)
+    }
+
+    /// Starts the image this holds, packed or not.
+    fn start(self, source: &str, bi: &BootInfo) -> Option<u64> {
+        let image = if lz4_boot::is_mkplz4(self.bytes()) {
+            let unpacked = Self::decompress_mkplz4(self.bytes(), source);
+            self.release();
+            unpacked?
+        } else {
+            self
+        };
+        let tid = start_image(image.bytes(), source, bi);
+        image.release();
+        tid
     }
 
     fn bytes(&self) -> &[u8] {
@@ -2601,33 +2678,50 @@ fn load_image(elf: &[u8]) -> Result<ParsedElf64, &'static str> {
     Ok(parsed)
 }
 
-/// Loads the resident JIT image, if the loader passed one (`BootInfo::initrd_*`) or the store
-/// holds one, and starts its first thread at its entry point with the table. Returns that
-/// thread's id.
+/// Loads the resident JIT image and starts its first thread at its entry point with the table.
+/// Returns that thread's id. The slot this kernel was booted from comes first: a resident paired
+/// with it is the one the update was tried with, and if it is refused nothing else is started.
+/// Then the loader's (`BootInfo::initrd_*`), then the store's shared one. A loader's resident
+/// installed after the slot was filled comes before the slot's.
 ///
 /// The loader's copy stays where it is: a kexec hands the same `initrd_*` to the next kernel,
 /// which starts the image from it again.
 pub fn start_jit_host(bi: &BootInfo) -> Option<u64> {
     init_wall_clock(bi);
+    match crate::self_update::slot_resident() {
+        Ok(Some((pair, key))) => {
+            let staged = StagedImage::from_store_key(key)?;
+            if let Err(e) = pair.check_image(staged.bytes()) {
+                kprintln!("[jit] the resident of slot {} was not started: {:?}", pair.slot, e);
+                staged.release();
+                return None;
+            }
+            return staged.start("the active slot", bi);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            kprintln!("[jit] the active slot's resident was not started: {:?}", e);
+            return None;
+        }
+    }
     if bi.initrd_phys != 0 && bi.initrd_len != 0 {
         let raw = unsafe { core::slice::from_raw_parts(phys_to_virt(bi.initrd_phys), bi.initrd_len as usize) };
         if lz4_boot::is_mkplz4(raw) {
-            let staged = StagedImage::decompress_mkplz4(raw, "the loader")?;
-            let tid = start_image(staged.bytes(), "the loader", bi);
-            staged.release();
-            return tid;
+            return StagedImage::decompress_mkplz4(raw, "the loader")?.start("the loader", bi);
         }
         return start_image(raw, "the loader", bi);
     }
-    let staged = StagedImage::from_store()?;
-    let tid = start_image(staged.bytes(), "the store", bi);
-    staged.release();
-    tid
+    StagedImage::from_store()?.start("the store", bi)
 }
 
 /// Loads the image file `elf` and starts its first thread; nothing of `elf` is referred to
 /// once this returns. All storage formats seal the same uncompressed ELF.
 fn start_image(elf: &[u8], source: &str, bi: &BootInfo) -> Option<u64> {
+    let mut read = |off: usize, out: &mut [u8]| off.checked_add(out.len()).and_then(|end| elf.get(off..end)).map(|b| out.copy_from_slice(b)).is_some();
+    if let Err(why) = KernelInterfaces::OWN.admit_image(elf.len(), &mut read) {
+        kprintln!("[jit] the JIT image from {} is not for this kernel: {:?}", source, why);
+        return None;
+    }
     let sha256 = lz4_boot::elf_merkle_sha256(elf);
     let parsed = match load_image(elf) {
         Ok(parsed) => parsed,

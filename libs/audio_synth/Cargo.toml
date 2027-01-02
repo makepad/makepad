@@ -6,6 +6,9 @@ description = "Shared realtime synthesis: band-limited oscillators, filters, rev
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [features]
 default = []
 # The heavy instruments (modelled pianos, physical instruments, drum kits,

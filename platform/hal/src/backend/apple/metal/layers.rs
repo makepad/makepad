@@ -64,6 +64,11 @@ impl Windows {
 
     pub fn contains(&self, sid: u32, window: Id) -> bool { self.windows.get(&(sid, window)).is_some_and(|w| w.active.load(std::sync::atomic::Ordering::Acquire)) }
 
+    /// Whether a window of native views is composited by `parent`.
+    pub fn composes(&self, parent: (u32, Id)) -> bool {
+        self.windows.values().any(|w| w.parent == Some(parent) && w.active.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// A badge/composition frame belongs to the physical host, while its native views
     /// may belong to a borrower. Preserve their last committed geometry and hide upper surfaces.
     pub fn composition(&mut self, parent: (u32, Id), dpi: f32) -> Option<Prepared> {

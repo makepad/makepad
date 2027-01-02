@@ -61,6 +61,15 @@ impl<T> Box<T> {
     }
 }
 
+#[inline(never)]
+fn allocate_in<A: Allocator>(layout: Layout, alloc: &A) -> NonNull<u8> {
+    if layout.size() == 0 { return layout.dangling_ptr(); }
+    match alloc.allocate(layout) {
+        Ok(p) => p.cast::<u8>(),
+        Err(_) => heap::handle_alloc_error(layout),
+    }
+}
+
 impl<T, A: Allocator> Box<T, A> {
     /// rustc 1.100.0 (allocator_api): `x` in a block of `alloc`; a zero-sized T takes none (its
     /// pointer is dangling, as library/'s)
@@ -71,15 +80,8 @@ impl<T, A: Allocator> Box<T, A> {
     /// (unstable allocator_ext) an uninitialized block of `alloc`; its failure is
     /// handle_alloc_error's, as library/'s
     pub fn new_uninit_in(alloc: A) -> Box<MaybeUninit<T>, A> {
-        let ptr = if crate::mem::size_of::<T>() == 0 {
-            NonNull::dangling()
-        } else {
-            let layout = Layout::new::<MaybeUninit<T>>();
-            match alloc.allocate(layout) {
-                Ok(p) => p.cast::<MaybeUninit<T>>(),
-                Err(_) => heap::handle_alloc_error(layout),
-            }
-        };
+        let ptr = allocate_in(Layout::new::<MaybeUninit<T>>(), &alloc).cast::<MaybeUninit<T>>();
+        // SAFETY: the allocation has the requested layout and stays with its allocator.
         unsafe { Box::from_non_null_in(ptr, alloc) }
     }
     /// Moves the value out and frees the allocation, as `*boxed` does.
@@ -104,9 +106,8 @@ impl<T, A: Allocator> Box<T, A> {
             let allocation = unsafe { Box::from_non_null_in(raw.cast::<MaybeUninit<U>>(), alloc) };
             Box::write(allocation, f(value))
         } else {
-            if crate::mem::size_of::<T>() != 0 {
-                unsafe { alloc.deallocate(raw.cast(), Layout::new::<T>()) }
-            }
+            // SAFETY: take moved the value out and left its block in allocation.
+            unsafe { crate::vec::raw_dealloc(raw.cast(), Layout::new::<T>(), &alloc) };
             Box::new_in(f(value), alloc)
         }
     }

@@ -26,16 +26,6 @@ use makepad_os_core::hal::HalError;
 use makepad_os_core::store::BlockDevice;
 use makepad_os_usb_class::{registry, Platform};
 
-pub const fn stage2_policy(chip: u16) -> BringupPolicy {
-    if chip == 0x8132 {
-        // M4 (t8132): live AscV6 read-only SMC telemetry + 10-core SMP + PCIe/BCM57762/BCM4388 +
-        // non-DFU USB-C xHCI host ports + ANS3 NVMe.
-        BringupPolicy { smc: true, smp: true, pcie: true, usb_host: true, ans_nvme: true }
-    } else {
-        BringupPolicy::for_chip(chip)
-    }
-}
-
 #[derive(Default)]
 pub struct Bringup {
     pcie: Option<PcieHw>,
@@ -178,6 +168,7 @@ impl Bringup {
     pub fn has_net_control(&self) -> bool { self.pcie.as_ref().is_some_and(PcieHw::has_net_control) }
     pub fn take_net_kexec(&mut self) -> Option<Prepared> { self.pcie.as_mut().and_then(PcieHw::take_kexec) }
     pub fn take_net_reboot(&mut self) -> bool { self.pcie.as_mut().is_some_and(PcieHw::take_reboot) }
+    pub fn take_net_host_contact(&mut self) -> bool { self.pcie.as_mut().is_some_and(PcieHw::take_host_contact) }
     pub fn set_net_ota_key(&mut self, key: [u8; 32]) {
         if let Some(p) = self.pcie.as_mut() {
             p.set_ota_key(key);

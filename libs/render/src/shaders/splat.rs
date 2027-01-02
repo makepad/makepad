@@ -498,7 +498,7 @@ script_mod! {
                 dx = vec2(width, 0.0)
                 dy = vec2(0.0, width)
             }
-            return self.tex.sample_grad_aniso_repeat(p, dx, dy)
+            return self.tex.sample_grad_aniso_repeat(p, dx * self.lod_ctl.y, dy * self.lod_ctl.y)
         }
 
         splat_weight: fn(l: float, wa: vec4, wb: vec4) -> float {
@@ -598,9 +598,9 @@ script_mod! {
             let p1 = vec3(u1.x, u1.y, l)
             let u2 = self.splat_hex_uv(c2, uv)
             let p2 = vec3(u2.x, u2.y, l)
-            return self.normal_map.sample_grad_aniso_repeat(p0, du1, du2) * w.x
-                + self.normal_map.sample_grad_aniso_repeat(p1, du1, du2) * w.y
-                + self.normal_map.sample_grad_aniso_repeat(p2, du1, du2) * w.z
+            return self.normal_map.sample_grad_aniso_repeat(p0, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.x
+                + self.normal_map.sample_grad_aniso_repeat(p1, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.y
+                + self.normal_map.sample_grad_aniso_repeat(p2, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.z
         }
 
         // How far hex tiling is on for layer l at this pixel: fully where its
@@ -867,7 +867,7 @@ script_mod! {
             let far = smoothstep(25.0, 140.0, dist)
             if self.triplanar != 0.0 && far > 0.001 && mv.w <= 0.0 && self.splat_weight(l, self.splat_hex_a, self.splat_hex_b) < 0.5 {
                 let s2 = s * 0.173
-                let t2 = self.tex.sample_grad_aniso_repeat(vec3(wp.x * s2 + 0.31, wp.z * s2 - 0.47, l), vec2(dx.x, dx.z) * s2, vec2(dy.x, dy.z) * s2)
+                let t2 = self.tex.sample_grad_aniso_repeat(vec3(wp.x * s2 + 0.31, wp.z * s2 - 0.47, l), vec2(dx.x, dx.z) * s2 * self.lod_ctl.y, vec2(dy.x, dy.z) * s2 * self.lod_ctl.y)
                 tex = vec4(mix(tex.xyz, t2.xyz, 0.5 * far * bw.y), tex.w)
             }
             // World macro variation (the layer's own), else on terrain the
@@ -912,7 +912,7 @@ script_mod! {
             ), 1.0))
             // One read for both the normal and roughness, at the same hit.
             var normal_rough = vec4(0.5, 0.5, 1.0, 0.5)
-            if hex < 1.0 { normal_rough = self.normal_map.sample_grad_aniso_repeat(vec3(uv.x, uv.y, l), du1, du2) }
+            if hex < 1.0 { normal_rough = self.normal_map.sample_grad_aniso_repeat(vec3(uv.x, uv.y, l), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) }
             if hex > 0.0 { normal_rough = mix(normal_rough, self.splat_hex_normal(l, uv, du1, du2, hex_weights), hex) }
             let determinant = du1.x * du2.y - du1.y * du2.x
             if p.w > 0.00001 && abs(determinant) > 0.00000001 {
@@ -927,9 +927,17 @@ script_mod! {
             if water > 0.0 { n = normalize(mix(n, geometric_normal, water)) }
             let dry_rough = clamp(p.y + (normal_rough.w - 0.5) * 0.7 + macro_field.y * mv.z + band_wear.y, 0.04, 1.0)
             let wet_rough = mix(dry_rough, 0.08, wet)
-            let mr = self.mat_metal_rough(vec2(clamp(p.z, 0.0, 1.0) * (1.0 - water), mix(wet_rough, 0.03, water)))
-            let f0 = mix(mix(vec3(0.04, 0.04, 0.04), surf.xyz, mr.x), vec3(0.02, 0.02, 0.02), water)
-            let lit = self.shade_mr_surface(surf.xyz, surf.w, mr, n, vec3(0.0, 0.0, 0.0), f0, sun_visibility, gi_pre)
+            // What the paint keeps of the weather where it stands (shaders/weathering.rs).
+            var paint = surf.xyz
+            var rough = wet_rough
+            if self.is_aged() {
+                let age = self.aged_at(wp, geometric_normal)
+                paint = self.aged_albedo(paint, age, self.weather_porosity(wet_rough, clamp(p.z, 0.0, 1.0)))
+                rough = self.aged_rough(wet_rough, age)
+            }
+            let mr = self.mat_metal_rough(vec2(clamp(p.z, 0.0, 1.0) * (1.0 - water), mix(rough, 0.03, water)))
+            let f0 = mix(mix(vec3(0.04, 0.04, 0.04), paint, mr.x), vec3(0.02, 0.02, 0.02), water)
+            let lit = self.shade_mr_surface(paint, surf.w, mr, n, vec3(0.0, 0.0, 0.0), f0, sun_visibility, gi_pre)
             // Reflection eligibility from the layer, not the texel: the
             // normal map's roughness swing lifts single texels of a dry
             // layer over the floor, and their traces change almost nothing.

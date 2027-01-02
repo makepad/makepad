@@ -121,6 +121,113 @@ impl FileDigest {
     }
 }
 
+/// What compiled code can observe of a definition beyond its crate's interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ItemText {
+    /// The interface states all of it.
+    Interface,
+    /// The outermost fn, static or const it is in. `nested`: that item's body defines it.
+    Body { digest: relax_pool_wire::Digest32, nested: bool },
+    /// Not attributable to one item. Only the whole crate's text stands for it.
+    Unknown,
+}
+
+struct BodyText {
+    lo: u32,
+    hi: u32,
+    digest: std::sync::OnceLock<relax_pool_wire::Digest32>,
+}
+
+/// The items of one parse that own code, each digested on first use.
+pub(crate) struct BodyTexts {
+    file: Arc<ParsedFile>,
+    reached: Vec<bool>,
+    items: Vec<BodyText>,
+}
+
+impl BodyTexts {
+    pub(crate) fn new(file: &Arc<ParsedFile>) -> Self {
+        let reached = reached_items(&file.ast);
+        let mut items: Vec<_> = file.ast.items.iter().enumerate()
+            .filter(|&(i, it)| reached[i] && owns_code(&it.kind) && it.lo < it.hi && it.hi as usize <= file.src.len())
+            .map(|(_, it)| BodyText { lo: it.lo, hi: it.hi, digest: Default::default() }).collect();
+        items.sort_unstable_by_key(|t| t.lo);
+        Self { file: file.clone(), reached, items }
+    }
+
+    pub(crate) fn is_of(&self, file: &Arc<ParsedFile>) -> bool { Arc::ptr_eq(&self.file, file) }
+
+    pub(crate) fn of(&self, item: ItemId) -> ItemText {
+        let pf = &*self.file;
+        let (Some(it), Some(&reached)) = (pf.ast.items.get(item.0 as usize), self.reached.get(item.0 as usize)) else { return ItemText::Unknown };
+        if reached && !owns_code(&it.kind) { return ItemText::Interface; }
+        // Token files name positions in other sources.
+        if pf.token_input { return ItemText::Unknown; }
+        let Some(text) = self.around(it.lo) else { return ItemText::Unknown };
+        ItemText::Body { digest: *text.digest.get_or_init(|| self.digest(text)), nested: !reached }
+    }
+
+    /// The item that `pos` is written in, or that calls the macro it was expanded from.
+    fn around(&self, mut pos: u32) -> Option<&BodyText> {
+        for _ in 0..4096 {
+            let k = self.items.partition_point(|t| t.lo <= pos);
+            if let Some(text) = k.checked_sub(1).map(|k| &self.items[k]).filter(|t| pos < t.hi) { return Some(text); }
+            match self.file.exp_map.floor(pos) {
+                Some((_, (_, hi, call))) if pos <= hi && call != pos => pos = call,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The bytes and where they start give every position the item's code can hold, also
+    /// those of the macros it calls: each is reported at its call. What a macro expands to
+    /// follows from its definition, which is interface text, and these bytes. The expansions
+    /// themselves are left out: a body may not be parsed yet when its key is asked for.
+    fn digest(&self, text: &BodyText) -> relax_pool_wire::Digest32 {
+        let pf = &*self.file;
+        let (line, column) = pf.location(text.lo);
+        let mut at = Vec::new();
+        for v in [u64::from(pf.diagnostic_pos(text.lo)), line as u64, column as u64] { at.extend_from_slice(&v.to_le_bytes()); }
+        // A copied region counts its lines from another text.
+        for &(at_, line, column) in &pf.line_origins.0 {
+            for v in [at_, line, column] { at.extend_from_slice(&v.to_le_bytes()); }
+        }
+        super::pool_cert::key_of(b"relax-item-text-v1", &[&at, pf.bytes(text.lo, text.hi)])
+    }
+}
+
+fn owns_code(kind: &ItemKind) -> bool {
+    matches!(kind, ItemKind::Fn(..) | ItemKind::Static(..) | ItemKind::Const(..))
+}
+
+/// Everything code outside a file's bodies can take from it: its interface, the static
+/// initializers and constant positions (`check_extra`), and each body whose hidden type
+/// the signature gives away in a form `fn_hole` does not look for.
+pub(crate) fn code_interface(pf: &ParsedFile, d: &FileDigest, places: &CratePlaces) -> relax_pool_wire::Digest32 {
+    let mut hidden = Vec::new();
+    for &(item, lo, hi) in &d.holes {
+        let it = &pf.ast.items[item as usize];
+        if matches!(it.kind, ItemKind::Fn(..)) && header_hides_type(pf, it.lo, lo) { hidden.push(pf.bytes(lo, hi)); }
+    }
+    let base = [d.iface.to_le_bytes(), check_extra(pf, places).to_le_bytes()].concat();
+    let parts: Vec<_> = std::iter::once(&base[..]).chain(hidden).collect();
+    super::pool_cert::key_of(b"relax-file-interface-v1", &parts)
+}
+
+/// A macro in a return type can expand to `impl Trait`, and a `gen fn` returns its own body.
+pub(crate) fn header_hides_type(pf: &ParsedFile, lo: u32, hi: u32) -> bool {
+    if lo >= hi { return true; }
+    let src = pf.bytes(lo, hi);
+    if !src.contains(&b'!') && !src.windows(3).any(|w| w == b"gen") { return false; }
+    let (mut name, mut found) = (false, false);
+    let ok = crate::lexer::semantic_tokens(src, pf.edition, |t| {
+        found |= t.kind == T::Not && name || &src[t.lo as usize..t.hi as usize] == b"gen";
+        name = matches!(t.kind, T::Ident | T::RawIdent);
+    });
+    found || ok.is_err()
+}
+
 fn text_range(pf: &ParsedFile) -> (u32, u32) {
     let lo = pf.toks.get(0).filter(|t| t.kind != T::Eof).map_or(0, |t| t.lo);
     // The text includes what item-level macros expanded to (it follows the authored bytes in
@@ -420,8 +527,7 @@ fn place_sites(pf: &ParsedFile, places: &CratePlaces, in_body: impl Fn(u32) -> b
         k > 0 && use_reach[k - 1] > pos
     };
     let mut sites = Vec::new();
-    for i in 0..pf.toks.len() {
-        let t = pf.toks.at(i);
+    for (i, t) in pf.toks.iter().enumerate() {
         let Some(name) = ident_name(pf, t) else { continue };
         if !places.matches_ident(name) { continue; }
         let call = pf.call_site(t.lo);
@@ -1361,8 +1467,7 @@ pub(crate) fn may_expand(pf: &ParsedFile, (lo, hi): (u32, u32)) -> bool {
     if pf.toks.get(a).is_none_or(|t| t.lo != lo) { return true; }
     let mut prev = T::Eof;
     let mut end = lo;
-    for i in a..n {
-        let Some(t) = pf.toks.get(i) else { return true };
+    for t in pf.toks.iter_from(a) {
         if t.lo >= hi { break; }
         match t.kind {
             T::Not if prev == T::Ident => return true,
@@ -1819,7 +1924,7 @@ fn interface_pass<T: Default + Send>(n: usize, read: impl Fn(usize) -> T + Sync)
     interface_pass_until(n, &AtomicBool::new(false), read)
 }
 
-fn interface_pass_until<T: Default + Send>(n: usize, stop: &AtomicBool, read: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(super) fn interface_pass_until<T: Default + Send>(n: usize, stop: &AtomicBool, read: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let mut out: Vec<_> = std::iter::repeat_with(T::default).take(n).collect();
     scan(n, super::pass_threads(n), stop, read, |(i, value)| out[i] = value);
     out

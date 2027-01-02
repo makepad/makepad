@@ -7,28 +7,27 @@ const U64: IntTy = IntTy { bits: 64, signed: false };
 const U32: IntTy = IntTy { bits: 32, signed: false };
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 /// fn(x) { y = x + k (or x - k); ret <sub> } with `sub` built from (x, y)
 fn build(add: IOp, k: i64, it: IntTy, sub: impl Fn(VReg, VReg) -> (VReg, VReg)) -> Func {
     let mut f = Func::new("subk".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
+    f.params.push(x.into());
+    f.push_ret(Cls::I);
     f.block();
     let (y, z) = (f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, Inst::IBinI(add, U64, y, x, k));
     let (a, b) = sub(x, y);
     push(&mut f, Inst::IBin(IOp::Sub, it, z, a, b));
-    f.blocks[0].term = Term::Ret(vec![z]);
+    f.blocks[0].term = Term::Ret1(z);
     f
 }
 
 fn ret_const(f: &Func) -> Option<i64> {
-    let Term::Ret(ref v) = f.blocks[0].term else { return None };
-    f.blocks[0].insts.iter().find_map(|i| match *i {
+    let Some(v) = f.ops.as_ret(&f.blocks[0].term) else { return None };
+    f.blocks.insts(0).iter().find_map(|i| match *i {
         Inst::Iconst(d, k) if d == v[0] => Some(k),
         _ => None,
     })

@@ -24,6 +24,8 @@ pub use cssom::{
     validate_declaration, CSS_PROP_TABLE,
 };
 pub mod layout_props;
+mod layer_list;
+pub use layer_list::{ClipLayers, LayerList, LayerProperty, OriginLayers, PositionLayers, RepeatLayers, SizeLayers};
 mod transform;
 pub mod font_units;
 mod decor_props;

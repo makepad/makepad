@@ -20,7 +20,7 @@
 //!   match: the upper bound of iterated safe ICF and shape-polymorphic lowering.
 
 use crate::fast::FastStartupFn;
-use crate::frame::{lz4_decode, PackLayout, PackTables, RecordEntry, Sha256};
+use crate::frame::{lz4_decode, PackLayout, PackSection, PackTables, RecordEntry, Sha256};
 use crate::blocks::decode_blocks;
 use crate::image::{verify_image, ColdDigest, FastDataMap, ImageHead, ImageLaunch, ImageSection, ImageSource, MetaBlock, Placement};
 use crate::index::{require, PackEntry};
@@ -48,7 +48,7 @@ const ARCHIVE_HEAD: usize = 112;
 const ARCHIVE_ENTRY: usize = 64;
 const CHUNK_HEAD: usize = 8;
 /// The diagnostic kinds a record's tail may hold ([`DiagKind`] numbers them from 1).
-pub const DIAG_KINDS: usize = DiagKind::ReloadDeps as usize;
+pub const DIAG_KINDS: usize = DiagKind::Lines as usize;
 
 fn invalid(field: &'static str) -> WireError {
     WireError::Invalid { field }
@@ -296,6 +296,9 @@ pub struct PackSum {
     pub data_records: u64,
     pub data_bytes: u64,
     pub data_stored: u64,
+    /// The line tables' section, stored, and the bytes of its strings, records' and sharers' tables.
+    pub lines_stored: u64,
+    pub lines: [u64; 3],
 }
 
 /// A physical slot of an app: the record it selects, its symbol and whether it is a startup winner.
@@ -306,6 +309,9 @@ pub struct Slot {
     pub object: Digest32,
     /// The slot's symbol, truncated: one function's identity across apps.
     pub sym: u128,
+    /// Its family and certificate in this app, truncated. A shared record holds the other function's.
+    pub family: u128,
+    pub cert: u128,
     pub startup: bool,
 }
 
@@ -394,6 +400,9 @@ impl Census {
         let tables = PackTables::parse(&layout, &file[to_usize(start, "pack tables")?..to_usize(end, "pack tables")?], &SoftSha)?;
         let mut sum = PackSum { startup: row.pack_flags == PackEntry::STARTUP, file_len: file.len() as u64, raw: tables.raw_len(),
             ..PackSum::default() };
+        let row = layout.row(PackSection::Lines);
+        let lines = layout.lines(&file[to_usize(row.offset, "line section")?..to_usize(row.stored_end()?, "line section")?], &SoftSha)?;
+        (sum.lines_stored, sum.lines) = (row.stored_len, lines.sizes());
         // Each frame's place in the stream, for each record's share of the stored bytes.
         let mut spans = Vec::with_capacity(tables.frame_count() as usize);
         let mut at = 0u64;
@@ -484,7 +493,7 @@ impl Census {
             let (starts, records) = self.places.get(&pack.pack_id).ok_or(invalid("shared record pack"))?;
             let at = starts.get(p.frame_id as usize).ok_or(invalid("shared record frame"))? + u64::from(p.raw_off);
             let i = records.binary_search_by_key(&at, |r| r.0).map_err(|_| invalid("shared record"))?;
-            walk.slots.push(Slot { slot, object: records[i].1, sym: 0, startup: false });
+            walk.slots.push(Slot { slot, object: records[i].1, sym: 0, family: 0, cert: 0, startup: false });
         }
         // One cold placement per slot with a body; a sealed image adds each startup copy in pack 0.
         walk.slots.sort_unstable_by_key(|s| s.slot);
@@ -505,7 +514,7 @@ impl Census {
             s.startup = startup.binary_search(&s.slot).is_ok();
             let at = s.slot as usize * ColdDigest::LEN;
             let row = ColdDigest::decode(digests.get(at..at + ColdDigest::LEN).ok_or(invalid("cold digest row"))?)?;
-            s.sym = short(&row.sym);
+            (s.sym, s.family, s.cert) = (short(&row.sym), short(&row.family), short(&row.cert_digest));
             if walk.shared.binary_search_by_key(&s.slot, |r| r.0).is_ok() { continue; }
             require(row.object_id == s.object, "cold digest object")?;
             let (off, len) = *walk.names.get(s.slot as usize).ok_or(invalid("slot name"))?;
@@ -540,7 +549,7 @@ impl Census {
             let mut selected = Vec::with_capacity(app.slots.len());
             for s in &app.slots {
                 let fn_index = *index.get(&s.object).ok_or(invalid("slot record missing from its packs"))?;
-                selected.push(Selected { fn_index, sym: s.sym, startup: s.startup });
+                selected.push(Selected { fn_index, sym: s.sym, family: s.family, cert: s.cert, startup: s.startup });
             }
             app.slots = Vec::new();
             apps.push(AppPool { app, selected });
@@ -592,7 +601,7 @@ impl Bodies {
             _ => (FnRecord::decode_hot(bytes)?, None),
         };
         let mut sum = FnSum {
-            rank: body.verdict.rank as u8,
+            rank: body.verdict.rank.to_u8(),
             code: to_u32(body.code.len() as u64)?,
             unwind: to_u32((body.unwind.len() + body.part.map_or(0, |p| p.unwind.len())) as u64)?,
             syms: to_u32(body.syms.len() as u64)?,
@@ -688,7 +697,7 @@ impl ImageSource for Walk<'_> {
     }
 
     fn function(&mut self, slot: u32, _: &Placement, object_id: &Digest32) -> Result<(), WireError> {
-        self.slots.push(Slot { slot, object: *object_id, sym: 0, startup: false });
+        self.slots.push(Slot { slot, object: *object_id, sym: 0, family: 0, cert: 0, startup: false });
         Ok(())
     }
 
@@ -709,8 +718,10 @@ impl ImageSource for Walk<'_> {
 pub struct Selected {
     /// Into [`Pool::fns`].
     pub fn_index: u32,
-    /// The slot's symbol, truncated.
+    /// The slot's symbol, family and certificate, truncated.
     pub sym: u128,
+    pub family: u128,
+    pub cert: u128,
     pub startup: bool,
 }
 
@@ -739,13 +750,14 @@ impl Pool {
     }
 }
 
-/// A tier's short name.
+/// The short name of a tier's stored byte (`TierRank::to_u8`).
 pub fn tier_label(rank: u8) -> &'static str {
     match rank {
         0 => "base",
         1 => "O1",
         2 => "O2",
         3 => "O3",
+        5 => "O3 full",
         _ => "O3+PGO",
     }
 }

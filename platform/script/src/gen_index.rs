@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 /// Generational index system for detecting use-after-free bugs.
 ///
 /// A GenVec stores data along with a generation counter per slot. When an item is freed

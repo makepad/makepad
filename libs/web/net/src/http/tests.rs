@@ -673,3 +673,139 @@ fn a_dial_answers_the_waiters_its_admitted_space_covers() {
     stop.send(()).unwrap();
     peer.join().unwrap();
 }
+
+/// A leaf certificate good for `names`, valid from 2025 to 2099.
+fn cert_for(names: &[&str]) -> Vec<u8> {
+    use makepad_os_net::crypto::{build_p256_x509_cert, der_read, der_tlv, p256_key_from_secret};
+    let cert = build_p256_x509_cert(&p256_key_from_secret(&[7; 32]).unwrap(), "fixture", None);
+    let (_, body, _) = der_read(&cert).unwrap();
+    let (_, mut fields, signed) = der_read(body).unwrap();
+    let names: Vec<u8> = names.iter().flat_map(|name| der_tlv(0x82, name.as_bytes())).collect();
+    let san = der_tlv(0x30, &[&[6, 3, 0x55, 0x1d, 0x11][..], &der_tlv(4, &der_tlv(0x30, &names))].concat());
+    let mut tbs = Vec::new();
+    while !fields.is_empty() {
+        let (tag, value, rest) = der_read(fields).unwrap();
+        if tag == 0xa3 {
+            let (_, extensions, _) = der_read(value).unwrap();
+            tbs.extend(der_tlv(tag, &der_tlv(0x30, &[extensions, &san].concat())));
+        } else {
+            tbs.extend_from_slice(&fields[..fields.len() - rest.len()]);
+        }
+        fields = rest;
+    }
+    der_tlv(0x30, &[der_tlv(0x30, &tbs), signed.to_vec()].concat())
+}
+
+fn domain(url: &Url) -> &str {
+    let Some(Host::Domain(host)) = url.host() else { panic!("a named host") };
+    host
+}
+
+/// Keeps a session to `port` as the one `origin` has, its peer verified by a certificate for `names`.
+fn seed(pool: &Arc<Pool>, origin: &Url, port: u16, names: Option<&[&str]>) -> h2::Client {
+    let route = pool.acquire(origin.origin(), true, Duration::from_secs(5), |_| {
+        let client = h2::Client::start(BrowserStream::connect_plain("127.0.0.1", port, Duration::from_secs(5))?)?;
+        Ok(Fresh::Http2(match names { Some(names) => client.verified(domain(origin), cert_for(names)), None => client }))
+    }, None, None);
+    let Ok(Route::Shared(client)) = route else { panic!("a shared session") };
+    client
+}
+
+#[test]
+fn a_session_ends_with_its_last_client() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || accept_h2(&listener));
+    let client = h2::Client::start(BrowserStream::connect_plain("127.0.0.1", port, Duration::from_secs(5)).unwrap()).unwrap();
+    let mut peer = peer.join().unwrap();
+    drop(client.clone());
+    frame(&mut peer, 4, 0, 0, &[]);
+    assert_eq!(receive(&mut peer).0, 4);
+    frame(&mut peer, 6, 0, 0, b"pingtest");
+    assert_eq!(receive(&mut peer).0, 6, "a client is left");
+    drop(client);
+    // Far sooner than the idle limit: the read has its own of five seconds.
+    assert_eq!(peer.read_to_end(&mut Vec::new()).unwrap(), 0);
+}
+
+#[test]
+fn a_session_answers_for_the_hosts_its_certificate_and_address_cover() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let peer = h2_peer(listener, 2, stopped);
+    let url = |host: &str| Url::parse(&format!("https://{host}/")).unwrap();
+    let find = |pool: &Arc<Pool>, url: &Url, ip: [u8; 4]| {
+        crate::with_lookup(move |_, port| Ok(vec![(ip, port).into()]), || {
+            pool.coalesced(url, domain(url), Duration::from_secs(5), None).map(|client| client.conn_id())
+        })
+    };
+    let (home, there) = (url("example.test"), [127, 0, 0, 1]);
+    let pool = Arc::<Pool>::default();
+    let client = seed(&pool, &home, port, Some(&["example.test", "*.example.test"]));
+    let www = url("www.example.test");
+    assert_eq!(find(&pool, &www, there), Some(client.conn_id()));
+    assert_eq!(find(&pool, &www, [127, 0, 0, 2]), None, "it resolves to another address");
+    assert_eq!(find(&pool, &url("other.test"), there), None, "the certificate does not name it");
+    assert_eq!(find(&pool, &url("www.example.test:8443"), there), None, "another port is another service");
+    let public = with_initiator(AddressSpace::Public, || find(&pool, &www, there));
+    assert_eq!(public, None, "a public page gets no session into the local network");
+    assert!(!client.vouches_for("www.example.test", 0), "outside the certificate's validity");
+
+    assert!(!client.refuses(&home, 421), "a 421 for the session's own host is the answer");
+    assert!(client.refuses(&www, 421) && !client.refuses(&www, 404));
+    pool.misdirected(&www, &client);
+    assert_eq!(find(&pool, &www, there), None, "a refused origin shares no more");
+    assert_eq!(find(&pool, &url("en.example.test"), there), Some(client.conn_id()), "others still do");
+
+    let pool = Arc::<Pool>::default();
+    seed(&pool, &home, port, None);
+    assert_eq!(find(&pool, &www, there), None, "a peer that showed no certificate answers for its own host");
+    stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_redirect_target_shares_the_session_until_a_421_sends_it_to_its_own() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let mut shared = accept_h2(&listener);
+        frame(&mut shared, 4, 0, 0, &[]);
+        let mut decoder = Decoder::default();
+        for (id, answer) in [(1, &[0x89][..]), (3, b"\x08\x03421"), (5, b"\x08\x03421")] {
+            let block = loop {
+                let (kind, _, stream, block) = receive(&mut shared);
+                if (kind, stream) == (1, id) { break block; }
+            };
+            let fields = decoder.decode(&block, 8192, 64).unwrap();
+            let authority = fields.iter().find(|(name, _)| name == b":authority").unwrap();
+            assert!(authority.1.starts_with(if id == 5 { b"en.example.test" } else { b"www.example.test" }));
+            frame(&mut shared, 1, 5, id, answer);
+            if id == 1 { continue; }
+            // The request comes again on a connection of its own, which starts a TLS handshake.
+            listener.set_nonblocking(true).unwrap();
+            let due = Instant::now() + Duration::from_secs(5);
+            let mut own = loop {
+                if let Ok((socket, _)) = listener.accept() { break socket; }
+                assert!(Instant::now() < due, "the request on stream {id} never came again");
+                thread::sleep(Duration::from_millis(2));
+            };
+            own.set_nonblocking(false).unwrap();
+            let mut hello = [0; 1];
+            own.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [0x16]);
+        }
+    });
+    let transport = TcpTransport::default();
+    let url = |host: &str| Url::parse(&format!("https://{host}:{port}/")).unwrap();
+    seed(&transport.pool, &url("example.test"), port, Some(&["*.example.test"]));
+    let get = |host| transport.round_trip_stream(StreamRequest::new("GET", url(host)), CancelToken::new());
+    crate::with_lookup(|_, port| Ok(vec![([127, 0, 0, 1], port).into()]), || {
+        assert_eq!(get("www.example.test").unwrap().head.status, 204);
+        assert!(matches!(get("www.example.test"), Err(NetError::Io(_))), "the peer hangs up on the handshake");
+        let buffered = RawHttpRequest { url: url("en.example.test"), ..request("/") };
+        assert!(matches!(transport.round_trip(&buffered, &NetLimits::default()), Err(NetError::Io(_))));
+    });
+    peer.join().unwrap();
+}

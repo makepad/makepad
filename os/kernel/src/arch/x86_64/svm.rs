@@ -1,13 +1,13 @@
 //! AMD-V (SVM + 4-level NPT) hypervisor backend.
 //!
 //! Strictly integer-only in kernel `.text`: FPU/SSE context swaps delegate exclusively to
-//! `crate::arch::x86_64::context::{fpu_save, fpu_restore}` so `tools/check_no_simd.sh` passes
+//! `crate::arch::x86_64::context::{guest_fpu_enter, guest_fpu_leave}` so `tools/check_no_simd.sh` passes
 //! with 0 violations.
 
-use super::context::{fpu_restore, fpu_save, FpuState};
+use super::context::{guest_fpu_enter, guest_fpu_leave, FpuState, FxImage};
 use super::percpu::cpu_local;
 use super::vmm::{
-    apply_pending_completion, fetch_guest_insn_bytes, guest_read_phys, query_sanitized_cpuid, translate_guest_va_to_gpa, ArchVcpu, IrqQueue, PendingCompletion, VcpuRunContext,
+    apply_pending_completion, begin_string, fetch_guest_insn_bytes, fetch_string, string_after_memory_exit, query_sanitized_cpuid, events, ArchVcpu, IrqQueue, PendingCompletion, VcpuRunContext,
     MAX_INNER_EXITS,
 };
 use super::{
@@ -26,10 +26,15 @@ use makepad_os_core::hv::{
     SVM_EXIT_VINTR, SVM_INTERCEPT2_CLGI, SVM_INTERCEPT2_SKINIT, SVM_INTERCEPT2_STGI, SVM_INTERCEPT2_VMLOAD, SVM_INTERCEPT2_VMMCALL, SVM_INTERCEPT2_VMRUN, SVM_INTERCEPT2_VMSAVE,
     SVM_INTERCEPT_CPUID, SVM_INTERCEPT_HLT, SVM_INTERCEPT_INIT, SVM_INTERCEPT_INTR, SVM_INTERCEPT_IOIO_PROT, SVM_INTERCEPT_MSR_PROT, SVM_INTERCEPT_NMI, SVM_INTERCEPT_SHUTDOWN,
     SVM_INTERCEPT_VINTR, SVM_TLB_CTRL_FLUSH_ALL, SVM_TLB_CTRL_FLUSH_ASID, SVM_TLB_CTRL_NONE, SVM_V_IGN_TPR_BIT, SVM_V_INTR_MASKING_BIT, SVM_V_IRQ_BIT,
+    SVM_V_TPR_MASK, VmcbCache, SVM_CLEAN_ALL, SVM_CLEAN_ASID, SVM_CLEAN_CONTROL_REGS, SVM_CLEAN_CR2, SVM_CLEAN_DEBUG_REGS, SVM_CLEAN_INTERCEPTS,
+    SVM_CLEAN_NESTED_PAGING, SVM_CLEAN_NOT_CACHED, SVM_CLEAN_SEGMENTS, SVM_CLEAN_TABLES, SVM_CLEAN_VINTR,
 };
-use makepad_os_core::hv_decode::{self, MmioOp};
+use makepad_os_core::hv_decode::{self, CodeSize, MmioOp, StringInsn, StringNext};
 
 const VM_CR_SVMDIS: u64 = 1 << 4;
+/// XSETBV leaves the guest, as it always does under VMX: a guest is told it has no XSAVE, and
+/// with AVX enabled it would reach the host's upper YMM halves.
+const SVM_INTERCEPT2_XSETBV: u32 = 1 << 13;
 const MSR_TSC: u32 = 0x10;
 const IOPM_ORDER: usize = 2; // 16 KiB contiguous (covers 12 KiB AMD IOPM)
 const MSRPM_ORDER: usize = 1; // 8 KiB contiguous (AMD MSRPM)
@@ -39,6 +44,7 @@ pub struct SvmCaps {
     pub nasid: u32,
     pub has_npt: bool,
     pub has_nrips: bool,
+    pub has_vmcb_clean: bool,
     pub has_flush_by_asid: bool,
     pub has_decode_assists: bool,
 }
@@ -64,6 +70,7 @@ pub fn probe() -> Option<SvmCaps> {
         nasid,
         has_npt,
         has_nrips: edx & (1 << 3) != 0,
+        has_vmcb_clean: edx & (1 << 5) != 0,
         has_flush_by_asid: edx & (1 << 6) != 0,
         has_decode_assists: edx & (1 << 7) != 0,
     })
@@ -229,12 +236,15 @@ fn msrpm_allow(msrpm: &mut [u8; 8192], msr: u32, allow_read: bool, allow_write: 
 pub struct SvmVcpu {
     caps: SvmCaps,
     vmcb_pa: PhysAddr,
+    vmcb_cache: VmcbCache,
+    /// The VMCB as the last exit left it: every entry checks its clean bits against it.
+    #[cfg(feature = "selftest")]
+    vmcb_at_exit: PhysAddr,
     iopm_pa: PhysAddr,
     msrpm_pa: PhysAddr,
     gprs: SvmGprs,
-    guest_fpu: FpuState,
+    guest_fpu: FxImage,
     guest_apic_base: u64,
-    guest_cr8: u64,
     asid: u32,
     asid_gen: u64,
     asid_core: u32,
@@ -252,6 +262,14 @@ impl SvmVcpu {
             return Err(HalError::OutOfMemory);
         };
         let Some(msrpm_pa) = mm::alloc_zeroed_order(MSRPM_ORDER) else {
+            let _ = mm::free_order(iopm_pa, IOPM_ORDER);
+            let _ = mm::free_order(vmcb_pa, 0);
+            return Err(HalError::OutOfMemory);
+        };
+
+        #[cfg(feature = "selftest")]
+        let Some(vmcb_at_exit) = mm::alloc_zeroed_frame() else {
+            let _ = mm::free_order(msrpm_pa, MSRPM_ORDER);
             let _ = mm::free_order(iopm_pa, IOPM_ORDER);
             let _ = mm::free_order(vmcb_pa, 0);
             return Err(HalError::OutOfMemory);
@@ -283,12 +301,14 @@ impl SvmVcpu {
         let mut vcpu = Self {
             caps,
             vmcb_pa,
+            vmcb_cache: VmcbCache::EMPTY,
+            #[cfg(feature = "selftest")]
+            vmcb_at_exit,
             iopm_pa,
             msrpm_pa,
             gprs: SvmGprs::default(),
-            guest_fpu: FpuState::INIT,
+            guest_fpu: FxImage::INIT,
             guest_apic_base: GUEST_DEFAULT_APIC_BASE,
-            guest_cr8: 0,
             asid: 0,
             asid_gen: 0,
             asid_core: u32::MAX,
@@ -304,19 +324,24 @@ impl SvmVcpu {
         unsafe { &*(phys_to_virt(self.vmcb_pa.0) as *const Vmcb) }
     }
 
-    fn vmcb_mut(&mut self) -> &mut Vmcb {
+    /// The VMCB, to write fields of `groups` (`SVM_CLEAN_*`). A cached field written under another
+    /// group's name keeps its old value in the guest.
+    fn vmcb_mut(&mut self, groups: u32) -> &mut Vmcb {
+        self.vmcb_cache.wrote(groups);
         unsafe { &mut *(phys_to_virt(self.vmcb_pa.0) as *mut Vmcb) }
     }
 
     fn init_vmcb(&mut self) {
         let iopm_pa = self.iopm_pa.0;
         let msrpm_pa = self.msrpm_pa.0;
-        let vmcb = self.vmcb_mut();
+        let vmcb = self.vmcb_mut(SVM_CLEAN_ALL);
+        vmcb.ctrl.intercept_exceptions = events::EXCEPTION_INTERCEPTS;
         vmcb.ctrl.intercept_misc1 = SVM_INTERCEPT_INTR
             | SVM_INTERCEPT_NMI
             | SVM_INTERCEPT_INIT
             | SVM_INTERCEPT_CPUID
             | SVM_INTERCEPT_HLT
+            | events::SVM_INTERCEPT_INVD
             | SVM_INTERCEPT_IOIO_PROT
             | SVM_INTERCEPT_MSR_PROT
             | SVM_INTERCEPT_SHUTDOWN;
@@ -326,7 +351,8 @@ impl SvmVcpu {
             | SVM_INTERCEPT2_VMSAVE
             | SVM_INTERCEPT2_STGI
             | SVM_INTERCEPT2_CLGI
-            | SVM_INTERCEPT2_SKINIT;
+            | SVM_INTERCEPT2_SKINIT
+            | SVM_INTERCEPT2_XSETBV;
         vmcb.ctrl.iopm_base_pa = iopm_pa;
         vmcb.ctrl.msrpm_base_pa = msrpm_pa;
         vmcb.ctrl.guest_asid = 1;
@@ -373,15 +399,78 @@ impl SvmVcpu {
         (vmcb.save.efer & EFER_LMA != 0) && (vmcb.save.cs.attrib & (1 << 9) != 0)
     }
 
+    /// Writes the registers back and leaves `pending_completion` alone.
+    fn store_regs(&mut self, regs: &VcpuRegs) {
+        self.gprs = SvmGprs {
+            rbx: regs.rbx,
+            rcx: regs.rcx,
+            rdx: regs.rdx,
+            rsi: regs.rsi,
+            rdi: regs.rdi,
+            rbp: regs.rbp,
+            r8: regs.r8,
+            r9: regs.r9,
+            r10: regs.r10,
+            r11: regs.r11,
+            r12: regs.r12,
+            r13: regs.r13,
+            r14: regs.r14,
+            r15: regs.r15,
+        };
+        let vmcb = self.vmcb_mut(SVM_CLEAN_NOT_CACHED);
+        vmcb.save.rax = regs.rax;
+        vmcb.save.rsp = regs.rsp;
+        vmcb.save.rip = regs.rip;
+        vmcb.save.rflags = regs.rflags | 0x2;
+    }
+
+    /// Stores what an emulated instruction, or one iteration of it, did.
+    fn finish_insn(&mut self, regs: &VcpuRegs, run: &mut VcpuRunState) {
+        self.store_regs(regs);
+        // Completing the intercepted instruction ends any preceding STI/MOV SS shadow.
+        self.vmcb_mut(SVM_CLEAN_NOT_CACHED).ctrl.interrupt_shadow &= !1;
+        run.ready_for_irq = u8::from(self.guest_ready_for_irq() && self.pending_irqs.is_empty());
+    }
+
+    /// One iteration of a string instruction. True when `run` holds an exit.
+    fn run_string(&mut self, insn: StringInsn, npt: &NestedPageTable, run: &mut VcpuRunState, ctx: &VcpuRunContext<'_>) -> Result<bool, HalError> {
+        let mut regs = self.get_regs();
+        let sregs = self.get_sregs();
+        let cpl = self.vmcb().save.cpl;
+        let next = begin_string(insn, &mut self.pending_completion, &mut regs, &sregs, cpl, run, npt, ctx)?;
+        // A read has done nothing yet: `run_once` finishes it with the value.
+        if !matches!(next, StringNext::Read { .. }) {
+            self.finish_insn(&regs, run);
+        }
+        Ok(next != StringNext::Resume)
+    }
+
     fn guest_ready_for_irq(&self) -> bool {
         let vmcb = self.vmcb();
         (vmcb.save.rflags & RFLAGS_IF != 0) && (vmcb.ctrl.interrupt_shadow & 1 == 0)
     }
 
+    /// Asks for an exit as soon as the guest can take an interrupt, or stops asking. Writes only
+    /// what changes: both groups stay clean from one entry to the next.
+    fn set_irq_window(&mut self, wanted: bool) {
+        let ctrl = &self.vmcb().ctrl;
+        let (mut intercepts, mut vintr) = (ctrl.intercept_misc1 & !SVM_INTERCEPT_VINTR, ctrl.v_intr_ctrl & SVM_V_TPR_MASK | SVM_V_INTR_MASKING_BIT);
+        if wanted {
+            intercepts |= SVM_INTERCEPT_VINTR;
+            vintr |= SVM_V_IRQ_BIT | SVM_V_IGN_TPR_BIT;
+        }
+        let (new_intercepts, new_vintr) = (ctrl.intercept_misc1 != intercepts, ctrl.v_intr_ctrl != vintr);
+        if new_intercepts {
+            self.vmcb_mut(SVM_CLEAN_INTERCEPTS).ctrl.intercept_misc1 = intercepts;
+        }
+        if new_vintr {
+            self.vmcb_mut(SVM_CLEAN_VINTR).ctrl.v_intr_ctrl = vintr;
+        }
+    }
+
     fn prepare_event_injection(&mut self, request_irq_window: bool) -> bool {
         let ready = self.guest_ready_for_irq();
-        let tpr = self.guest_cr8 & 0xF;
-        self.vmcb_mut().ctrl.event_inj = 0;
+        self.vmcb_mut(SVM_CLEAN_NOT_CACHED).ctrl.event_inj = 0;
 
         if let Some(irq) = self.pending_irqs.peek() {
             let can_inject = if irq.kind == IRQ_KIND_INTR { ready } else { true };
@@ -392,35 +481,15 @@ impl SvmVcpu {
                     | ((u64::from(irq.has_error_code) & 1) << 11)
                     | (1u64 << 31)
                     | (u64::from(irq.error_code) << 32);
-                let vmcb = self.vmcb_mut();
-                vmcb.ctrl.event_inj = ev;
-                vmcb.ctrl.intercept_misc1 &= !SVM_INTERCEPT_VINTR;
-                vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | tpr;
-                return false;
+                self.vmcb_mut(SVM_CLEAN_NOT_CACHED).ctrl.event_inj = ev;
             }
-            // Wait for IF=1 && !interrupt_shadow via VINTR intercept.
-            let vmcb = self.vmcb_mut();
-            vmcb.ctrl.intercept_misc1 |= SVM_INTERCEPT_VINTR;
-            vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | SVM_V_IRQ_BIT | SVM_V_IGN_TPR_BIT | tpr;
+            // Otherwise wait for IF=1 && !interrupt_shadow via VINTR intercept.
+            self.set_irq_window(!can_inject);
             return false;
         }
 
-        if request_irq_window {
-            if ready {
-                let vmcb = self.vmcb_mut();
-                vmcb.ctrl.intercept_misc1 &= !SVM_INTERCEPT_VINTR;
-                vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | tpr;
-                return true;
-            }
-            let vmcb = self.vmcb_mut();
-            vmcb.ctrl.intercept_misc1 |= SVM_INTERCEPT_VINTR;
-            vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | SVM_V_IRQ_BIT | SVM_V_IGN_TPR_BIT | tpr;
-        } else {
-            let vmcb = self.vmcb_mut();
-            vmcb.ctrl.intercept_misc1 &= !SVM_INTERCEPT_VINTR;
-            vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | tpr;
-        }
-        false
+        self.set_irq_window(request_irq_window && !ready);
+        request_irq_window && ready
     }
 
     fn requeue_undelivered_event(&mut self) {
@@ -433,7 +502,7 @@ impl SvmVcpu {
                 _pad: 0,
                 error_code: (info >> 32) as u32,
             };
-            self.pending_irqs.push_front(irq);
+            self.pending_irqs.requeue(irq);
         }
     }
 }
@@ -443,6 +512,8 @@ impl Drop for SvmVcpu {
         let _ = mm::free_order(self.msrpm_pa, MSRPM_ORDER);
         let _ = mm::free_order(self.iopm_pa, IOPM_ORDER);
         let _ = mm::free_order(self.vmcb_pa, 0);
+        #[cfg(feature = "selftest")]
+        let _ = mm::free_order(self.vmcb_at_exit, 0);
     }
 }
 
@@ -473,27 +544,7 @@ impl ArchVcpu for SvmVcpu {
 
     fn set_regs(&mut self, regs: &VcpuRegs) -> Result<(), HalError> {
         self.pending_completion = PendingCompletion::None;
-        self.gprs = SvmGprs {
-            rbx: regs.rbx,
-            rcx: regs.rcx,
-            rdx: regs.rdx,
-            rsi: regs.rsi,
-            rdi: regs.rdi,
-            rbp: regs.rbp,
-            r8: regs.r8,
-            r9: regs.r9,
-            r10: regs.r10,
-            r11: regs.r11,
-            r12: regs.r12,
-            r13: regs.r13,
-            r14: regs.r14,
-            r15: regs.r15,
-        };
-        let vmcb = self.vmcb_mut();
-        vmcb.save.rax = regs.rax;
-        vmcb.save.rsp = regs.rsp;
-        vmcb.save.rip = regs.rip;
-        vmcb.save.rflags = regs.rflags | 0x2;
+        self.store_regs(regs);
         Ok(())
     }
 
@@ -514,7 +565,7 @@ impl ArchVcpu for SvmVcpu {
             cr2: vmcb.save.cr2,
             cr3: vmcb.save.cr3,
             cr4: vmcb.save.cr4,
-            cr8: self.guest_cr8,
+            cr8: vmcb.ctrl.v_intr_ctrl & SVM_V_TPR_MASK & 0xF,
             efer: vmcb.save.efer & !EFER_SVME,
             apic_base: self.guest_apic_base,
             pat: vmcb.save.g_pat,
@@ -531,8 +582,11 @@ impl ArchVcpu for SvmVcpu {
 
     fn set_sregs(&mut self, sregs: &VcpuSregs) -> Result<(), HalError> {
         self.guest_apic_base = if sregs.apic_base == 0 { GUEST_DEFAULT_APIC_BASE } else { sregs.apic_base };
-        self.guest_cr8 = sregs.cr8 & 0xF;
-        let vmcb = self.vmcb_mut();
+        let vmcb = self.vmcb_mut(
+            SVM_CLEAN_SEGMENTS | SVM_CLEAN_TABLES | SVM_CLEAN_CONTROL_REGS | SVM_CLEAN_CR2 | SVM_CLEAN_NESTED_PAGING | SVM_CLEAN_VINTR,
+        );
+        // The guest's CR8 is V_TPR: it moves to and from it without an exit.
+        vmcb.ctrl.v_intr_ctrl = vmcb.ctrl.v_intr_ctrl & !SVM_V_TPR_MASK | sregs.cr8 & 0xF;
         vmcb.save.cs = VmcbSeg::from(sregs.cs);
         vmcb.save.ds = VmcbSeg::from(sregs.ds);
         vmcb.save.es = VmcbSeg::from(sregs.es);
@@ -581,7 +635,7 @@ impl ArchVcpu for SvmVcpu {
             return Err(HalError::InvalidArg);
         }
         self.guest_fpu.0 = state.fxsave;
-        let vmcb = self.vmcb_mut();
+        let vmcb = self.vmcb_mut(SVM_CLEAN_DEBUG_REGS);
         vmcb.save.dr6 = state.dr6;
         vmcb.save.dr7 = state.dr7;
         vmcb.ctrl.interrupt_shadow = u64::from(state.interrupt_shadow);
@@ -596,39 +650,16 @@ impl ArchVcpu for SvmVcpu {
         // Apply pending userspace read/CPUID/RDMSR completion before re-entering guest.
         if run.complete_pending != 0 {
             let mut regs = self.get_regs();
-            let (cr0, cr3, cr4, efer) = {
-                let s = &self.vmcb().save;
-                (s.cr0, s.cr3, s.cr4, s.efer)
-            };
-            let is_64 = self.guest_is_64bit();
             let mut pending = self.pending_completion;
-            let res = apply_pending_completion(&mut pending, &mut regs, run, &npt, cr0, cr3, cr4, efer, is_64, ctx);
+            let exits = apply_pending_completion(&mut pending, &mut regs, run, &npt, ctx);
             self.pending_completion = pending;
-            res?;
-            // Write updated regs back without clearing pending_completion.
-            self.gprs = SvmGprs {
-                rbx: regs.rbx,
-                rcx: regs.rcx,
-                rdx: regs.rdx,
-                rsi: regs.rsi,
-                rdi: regs.rdi,
-                rbp: regs.rbp,
-                r8: regs.r8,
-                r9: regs.r9,
-                r10: regs.r10,
-                r11: regs.r11,
-                r12: regs.r12,
-                r13: regs.r13,
-                r14: regs.r14,
-                r15: regs.r15,
-            };
-            let vmcb = self.vmcb_mut();
-            vmcb.save.rax = regs.rax;
-            vmcb.save.rsp = regs.rsp;
-            vmcb.save.rip = regs.rip;
-            vmcb.save.rflags = regs.rflags | 0x2;
-            // Completing the intercepted instruction ends any preceding STI/MOV SS shadow.
-            vmcb.ctrl.interrupt_shadow &= !1;
+            let exits = exits?;
+            self.finish_insn(&regs, run);
+            if exits {
+                // The destination of a copy between two devices.
+                run.guest_rip = regs.rip;
+                return Ok(());
+            }
         }
 
         for _ in 0..MAX_INNER_EXITS {
@@ -662,22 +693,38 @@ impl ArchVcpu for SvmVcpu {
             let host_vmcb_pa = cpu_local().hv_host_vmcb_pa.load(Ordering::Acquire);
             let guest_vmcb_pa = self.vmcb_pa.0;
             {
-                let asid = self.asid;
-                let vmcb = self.vmcb_mut();
-                vmcb.ctrl.n_cr3 = npt.ncr3();
-                vmcb.ctrl.np_enable = 1;
-                vmcb.ctrl.guest_asid = asid;
+                let (asid, n_cr3) = (self.asid, npt.ncr3());
+                if self.vmcb().ctrl.n_cr3 != n_cr3 {
+                    self.vmcb_mut(SVM_CLEAN_NESTED_PAGING).ctrl.n_cr3 = n_cr3;
+                }
+                if self.vmcb().ctrl.guest_asid != asid {
+                    self.vmcb_mut(SVM_CLEAN_ASID).ctrl.guest_asid = asid;
+                }
+                let clean = self.vmcb_cache.enter(cpu_local().id());
+                #[cfg(feature = "selftest")]
+                {
+                    // SAFETY: this vCPU's own frame, written as a VMCB after every exit.
+                    let old = unsafe { &*(phys_to_virt(self.vmcb_at_exit.0) as *const Vmcb) };
+                    let stale = clean & self.vmcb().changed_groups(old);
+                    assert!(stale == 0, "VMCB groups {stale:#x} changed but are marked clean ({clean:#x})");
+                }
+                let clean = if self.caps.has_vmcb_clean { clean } else { 0 };
+                let vmcb = self.vmcb_mut(SVM_CLEAN_NOT_CACHED);
                 vmcb.ctrl.tlb_control = tlb_ctrl;
-                vmcb.ctrl.vmcb_clean = 0;
+                vmcb.ctrl.vmcb_clean = clean;
             }
 
             let mut host_fpu = MaybeUninit::<FpuState>::uninit();
             unsafe {
-                fpu_save(host_fpu.as_mut_ptr());
-                fpu_restore(&self.guest_fpu);
+                guest_fpu_enter(host_fpu.as_mut_ptr(), &self.guest_fpu);
                 svm_vmenter(guest_vmcb_pa, host_vmcb_pa, &mut self.gprs);
-                fpu_save(&mut self.guest_fpu);
-                fpu_restore(host_fpu.as_ptr());
+                guest_fpu_leave(&mut self.guest_fpu, host_fpu.as_ptr());
+            }
+            self.vmcb_cache.exited(self.vmcb().ctrl.exit_code != SVM_EXIT_INVALID);
+            #[cfg(feature = "selftest")]
+            // SAFETY: two distinct frames of this vCPU, one VMCB each.
+            unsafe {
+                core::ptr::copy_nonoverlapping(phys_to_virt(guest_vmcb_pa), phys_to_virt(self.vmcb_at_exit.0), mm::PAGE_SIZE as usize);
             }
             ctx.leave_guest();
             X64::restore_irqs(flags);
@@ -706,10 +753,7 @@ impl ArchVcpu for SvmVcpu {
                     continue;
                 }
                 SVM_EXIT_VINTR => {
-                    let tpr = self.guest_cr8 & 0xF;
-                    let vmcb = self.vmcb_mut();
-                    vmcb.ctrl.intercept_misc1 &= !SVM_INTERCEPT_VINTR;
-                    vmcb.ctrl.v_intr_ctrl = SVM_V_INTR_MASKING_BIT | tpr;
+                    self.set_irq_window(false);
                     if !self.pending_irqs.is_empty() {
                         // Loop immediately so prepare_event_injection delivers our queued IRQ!
                         continue;
@@ -730,9 +774,29 @@ impl ArchVcpu for SvmVcpu {
                     self.pending_completion = PendingCompletion::Cpuid { leaf, subleaf, next_rip };
                     return Ok(());
                 }
+                events::SVM_EXIT_DB => {
+                    // The exit left the cause in the guest's DR6.
+                    let dr7 = events::dr7_on_debug(self.vmcb().save.dr7);
+                    self.vmcb_mut(SVM_CLEAN_DEBUG_REGS).save.dr7 = dr7;
+                    self.pending_irqs.raise(events::exception(events::VEC_DB, None));
+                    continue;
+                }
+                events::SVM_EXIT_AC => {
+                    self.pending_irqs.raise(events::exception(events::VEC_AC, Some(info1 as u32)));
+                    continue;
+                }
+                events::SVM_EXIT_INVD => {
+                    // Skipped: it would throw away modified lines of the host as well, and a
+                    // guest may not count on any line being lost.
+                    let next_rip = if self.caps.has_nrips && nrip != 0 { nrip } else { rip.wrapping_add(2) };
+                    let vmcb = self.vmcb_mut(SVM_CLEAN_NOT_CACHED);
+                    vmcb.save.rip = next_rip;
+                    vmcb.ctrl.interrupt_shadow &= !1;
+                    continue;
+                }
                 SVM_EXIT_HLT => {
                     let next_rip = if self.caps.has_nrips && nrip != 0 { nrip } else { rip.wrapping_add(1) };
-                    let vmcb = self.vmcb_mut();
+                    let vmcb = self.vmcb_mut(SVM_CLEAN_NOT_CACHED);
                     vmcb.save.rip = next_rip;
                     // Completing HLT ends any preceding STI/MOV SS shadow (e.g. `sti; hlt`).
                     vmcb.ctrl.interrupt_shadow &= !1;
@@ -743,7 +807,6 @@ impl ArchVcpu for SvmVcpu {
                 SVM_EXIT_IOIO => {
                     let is_in = info1 & 1 != 0;
                     let is_str = info1 & (1 << 2) != 0;
-                    let is_rep = info1 & (1 << 3) != 0;
                     let size: u8 = if info1 & (1 << 4) != 0 {
                         1
                     } else if info1 & (1 << 5) != 0 {
@@ -757,44 +820,14 @@ impl ArchVcpu for SvmVcpu {
                     run.gpa_or_port = port;
 
                     if is_str {
-                        let is_64 = self.guest_is_64bit();
-                        if is_rep {
-                            let cnt = if is_64 { self.gprs.rcx } else { self.gprs.rcx & 0xFFFF_FFFF };
-                            if cnt == 0 {
-                                self.vmcb_mut().save.rip = next_rip;
-                                continue;
+                        let done = fetch_string(&npt, &self.get_sregs(), rip).and_then(|insn| self.run_string(insn, &npt, run, ctx));
+                        match done {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => continue,
+                            Err(_) => {
+                                run.exit_reason = VcpuExitReason::InternalError as u32;
+                                return Ok(());
                             }
-                        }
-                        if is_in {
-                            let dst_gva = if is_64 { self.gprs.rdi } else { self.gprs.rdi & 0xFFFF_FFFF };
-                            run.exit_reason = VcpuExitReason::IoIn as u32;
-                            self.pending_completion = PendingCompletion::StringIoIn { size, dst_gva, rep: is_rep, next_rip };
-                            return Ok(());
-                        } else {
-                            let src_gva = if is_64 { self.gprs.rsi } else { self.gprs.rsi & 0xFFFF_FFFF };
-                            let (cr0, cr3, cr4, efer) = {
-                                let s = &self.vmcb().save;
-                                (s.cr0, s.cr3, s.cr4, s.efer)
-                            };
-                            let gpa = translate_guest_va_to_gpa(&npt, cr0, cr3, cr4, efer, src_gva)?;
-                            let mut buf = [0u8; 8];
-                            guest_read_phys(&npt, gpa, &mut buf[..size as usize])?;
-                            run.data = u64::from_le_bytes(buf);
-                            run.exit_reason = VcpuExitReason::IoOut as u32;
-                            let df = (self.vmcb().save.rflags & (1 << 10)) != 0;
-                            let step = u64::from(size);
-                            let next_rsi = if df { self.gprs.rsi.wrapping_sub(step) } else { self.gprs.rsi.wrapping_add(step) };
-                            self.gprs.rsi = if is_64 { next_rsi } else { next_rsi & 0xFFFF_FFFF };
-                            if is_rep {
-                                let next_rcx = if is_64 { self.gprs.rcx.wrapping_sub(1) } else { self.gprs.rcx.wrapping_sub(1) & 0xFFFF_FFFF };
-                                self.gprs.rcx = next_rcx;
-                                if next_rcx == 0 {
-                                    self.vmcb_mut().save.rip = next_rip;
-                                }
-                            } else {
-                                self.vmcb_mut().save.rip = next_rip;
-                            }
-                            return Ok(());
                         }
                     }
 
@@ -809,7 +842,7 @@ impl ArchVcpu for SvmVcpu {
                         };
                         run.data = self.vmcb().save.rax & mask;
                         run.exit_reason = VcpuExitReason::IoOut as u32;
-                        self.vmcb_mut().save.rip = next_rip;
+                        self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                     }
                     return Ok(());
                 }
@@ -822,33 +855,33 @@ impl ArchVcpu for SvmVcpu {
                             if is_write {
                                 let val = (self.vmcb().save.rax & 0xFFFF_FFFF) | ((self.gprs.rdx & 0xFFFF_FFFF) << 32);
                                 // Hide SVME from guest while preserving it in VMCB for AMD hardware.
-                                self.vmcb_mut().save.efer = (val & !EFER_SVME) | EFER_SVME;
+                                self.vmcb_mut(SVM_CLEAN_CONTROL_REGS).save.efer = (val & !EFER_SVME) | EFER_SVME;
                             } else {
                                 let val = self.vmcb().save.efer & !EFER_SVME;
-                                self.vmcb_mut().save.rax = val & 0xFFFF_FFFF;
+                                self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rax = val & 0xFFFF_FFFF;
                                 self.gprs.rdx = val >> 32;
                             }
-                            self.vmcb_mut().save.rip = next_rip;
+                            self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                             continue;
                         }
                         MSR_PAT => {
                             if is_write {
                                 let val = (self.vmcb().save.rax & 0xFFFF_FFFF) | ((self.gprs.rdx & 0xFFFF_FFFF) << 32);
-                                self.vmcb_mut().save.g_pat = val;
+                                self.vmcb_mut(SVM_CLEAN_NESTED_PAGING).save.g_pat = val;
                             } else {
                                 let val = self.vmcb().save.g_pat;
-                                self.vmcb_mut().save.rax = val & 0xFFFF_FFFF;
+                                self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rax = val & 0xFFFF_FFFF;
                                 self.gprs.rdx = val >> 32;
                             }
-                            self.vmcb_mut().save.rip = next_rip;
+                            self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                             continue;
                         }
                         MSR_IA32_MISC_ENABLE => {
                             if !is_write {
-                                self.vmcb_mut().save.rax = 1; // fast-strings enable
+                                self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rax = 1; // fast-strings enable
                                 self.gprs.rdx = 0;
                             }
-                            self.vmcb_mut().save.rip = next_rip;
+                            self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                             continue;
                         }
                         _ => {
@@ -856,7 +889,7 @@ impl ArchVcpu for SvmVcpu {
                             if is_write {
                                 run.data = (self.vmcb().save.rax & 0xFFFF_FFFF) | ((self.gprs.rdx & 0xFFFF_FFFF) << 32);
                                 run.exit_reason = VcpuExitReason::Wrmsr as u32;
-                                self.vmcb_mut().save.rip = next_rip;
+                                self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                             } else {
                                 run.exit_reason = VcpuExitReason::Rdmsr as u32;
                                 self.pending_completion = PendingCompletion::Rdmsr { next_rip };
@@ -873,6 +906,10 @@ impl ArchVcpu for SvmVcpu {
                         // Retry the same instruction, including guest page-walk A/D updates.
                         continue;
                     }
+                    // EXITINFO1 has a page fault's error code: bit 4 is an instruction fetch.
+                    if present && info1 & 1 << 4 != 0 && ctx.handle_fetch_fault(&npt, gpa)? {
+                        continue;
+                    }
 
                     // Fetch guest instruction bytes (DecodeAssists first, else page-walk fallback).
                     let mut insn = [0u8; 15];
@@ -883,14 +920,27 @@ impl ArchVcpu for SvmVcpu {
                             insn[..n].copy_from_slice(&ctrl.guest_ins_bytes[..n]);
                             Ok(n)
                         } else {
-                            let s = &self.vmcb().save;
-                            fetch_guest_insn_bytes(&npt, s.cr0, s.cr3, s.cr4, s.efer, rip, &mut insn)
+                            fetch_guest_insn_bytes(&npt, &self.get_sregs(), rip, &mut insn)
                         }
                     };
                     let Ok(avail) = insn_avail else {
                         run.exit_reason = VcpuExitReason::InternalError as u32;
                         return Ok(());
                     };
+                    // The element's own addresses decide between RAM, ROM and MMIO: only one of
+                    // the two sides faulted. A mapped page faults here only for a ROM write.
+                    if let Ok(string) = hv_decode::decode_string(&insn[..avail], CodeSize::of(&self.get_sregs())) {
+                        let (cpl, rflags) = (self.vmcb().save.cpl, self.vmcb().save.rflags);
+                        if (!present || is_write) && string_after_memory_exit(&string, cpl, rflags) {
+                            match self.run_string(string, &npt, run, ctx) {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => continue,
+                                Err(_) => {}
+                            }
+                        }
+                        run.exit_reason = VcpuExitReason::InternalError as u32;
+                        return Ok(());
+                    }
                     let is_64 = self.guest_is_64bit();
                     let Ok((decoded, dst_width)) = hv_decode::decode_mmio_with_dst_width(&insn[..avail], is_64) else {
                         run.exit_reason = VcpuExitReason::InternalError as u32;
@@ -900,7 +950,7 @@ impl ArchVcpu for SvmVcpu {
 
                     // Write to present read-only ROM slot: ignore cleanly and advance RIP.
                     if present && is_write {
-                        self.vmcb_mut().save.rip = next_rip;
+                        self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                         continue;
                     }
                     if present {
@@ -920,7 +970,7 @@ impl ArchVcpu for SvmVcpu {
                             run.exit_reason = VcpuExitReason::MmioWrite as u32;
                             run.access_size = size;
                             run.data = hv_decode::eval_mmio_write(&regs, decoded.op);
-                            self.vmcb_mut().save.rip = next_rip;
+                            self.vmcb_mut(SVM_CLEAN_NOT_CACHED).save.rip = next_rip;
                         }
                     }
                     return Ok(());
@@ -945,6 +995,7 @@ impl ArchVcpu for SvmVcpu {
         self.asid_core = u32::MAX;
         self.asid_gen = 0;
         self.asid = 0;
+        self.vmcb_cache = VmcbCache::EMPTY;
         Ok(())
     }
 }

@@ -36,6 +36,157 @@ pub(super) fn js(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn c3_render_expectation_waits_until_the_target_leaves_the_open_stack() {
+    let html = r#"<!doctype html><link rel=expect href='#target' blocking=render>
+        <script>requestAnimationFrame(() => {document.title = target.textContent.trim()})</script>
+        <div id=target>part<script src=first.js></script>two</div>
+        <script src=second.js></script><div id=end></div>"#;
+    let mut page = load(html, &[("first.js", "text/javascript", b""), ("second.js", "text/javascript", b"")]);
+    let first = page.worker.recv_timeout(Duration::from_secs(2)).expect("first script");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "", "the target is still being parsed");
+    page.turn(Some(first), true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title + ':' + typeof end"), "parttwo:undefined");
+    settle(&mut page);
+    assert_eq!(js(&mut page, "end.id"), "end");
+}
+
+#[test]
+fn c3_resource_wake_releases_the_first_visible_frame_with_its_callbacks() {
+    let html = r#"<!doctype html><link rel=expect href='#target' blocking=render>
+        <script>requestAnimationFrame(() => {document.title = String(!!document.getElementById('end'))})</script>
+        <div id=target><script src=first.js></script></div>
+        <script src=second.js></script><div id=end></div>"#;
+    let mut page = load(html, &[("first.js", "text/javascript", b""), ("second.js", "text/javascript", b"")]);
+    let first = page.worker.recv_timeout(Duration::from_secs(2)).expect("first script");
+    page.turn(Some(first), false, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "false");
+    settle(&mut page);
+    assert_eq!(js(&mut page, "end.id"), "end");
+}
+
+#[test]
+fn c3_idle_drain_renders_an_unblocked_document_before_resuming_the_parser() {
+    let html = r#"<!doctype html><link rel=expect href='#target' blocking=render>
+        <script>requestAnimationFrame(() => {document.title = target.textContent + ':' + typeof after})</script>
+        <div id=target>one<script src=first.js></script>two</div>
+        <script src=second.js></script><div id=after></div>"#;
+    let mut page = load(html, &[("first.js", "text/javascript", b""), ("second.js", "text/javascript", b"")]);
+    settle(&mut page);
+    assert_eq!(js(&mut page, "document.title + ':' + after.id"), "onetwo:undefined:after");
+}
+
+#[test]
+fn c3_inserted_anchor_releases_rendering_before_a_written_script_resumes() {
+    let mut page = load(r#"<!doctype html><link rel=expect href='#target' blocking=render>
+        <body><script>
+        requestAnimationFrame(() => {document.title = String(!!document.getElementById('later'))});
+        const anchor = document.createElement('a');
+        anchor.name = 'target';
+        document.body.append(anchor);
+        document.write('<script src="/slow.js"><\/script>');
+        </script><p id=later>next</p>"#, &[("slow.js", "text/javascript", b"")]);
+    let script = page.worker.recv_timeout(Duration::from_secs(2)).expect("script");
+    assert!(page.has_pending_raf(), "the inserted anchor has satisfied the expectation");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "false");
+    page.turn(Some(script), false, &mut FixedTextMeasurer);
+    settle(&mut page);
+}
+
+#[test]
+fn c3_fragment_expectation_resolves_relative_to_the_document_base() {
+    let mut page = load(r#"<!doctype html><base href="/other">
+        <link rel=expect href='#later' blocking=render>
+        <script>requestAnimationFrame(() => {document.title = String(!!document.getElementById('later'))})</script>
+        <body><p>first</p><script>document.write('<script src="/slow.js"><\/script>')</script>
+        <p id=later>next</p>"#, &[("slow.js", "text/javascript", b"")]);
+    let script = page.worker.recv_timeout(Duration::from_secs(2)).expect("script");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "false");
+    page.turn(Some(script), false, &mut FixedTextMeasurer);
+    settle(&mut page);
+}
+
+#[test]
+fn c3_render_expectation_can_be_canceled_but_not_started_in_the_body() {
+    let html = r#"<!doctype html><link id=cancel rel=expect href='#never' blocking=render>
+        <link id=late rel=expect href='#never'>
+        <body><script>
+        cancel.blocking = ''; late.blocking = 'render';
+        requestAnimationFrame(() => {document.title = document.readyState})
+        </script><script src=wait.js></script>"#;
+    let mut page = load(html, &[("wait.js", "text/javascript", b"")]);
+    let script = page.worker.recv_timeout(Duration::from_secs(2)).expect("script");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "loading");
+    page.turn(Some(script), false, &mut FixedTextMeasurer);
+    settle(&mut page);
+}
+
+#[test]
+fn c3_render_blocking_async_script_holds_callbacks_until_execution() {
+    let mut page = load(r#"<!doctype html><script async blocking=render src=wait.js></script>
+        <body><script>requestAnimationFrame(() => {document.title = String(window.ran)})</script>"#,
+        &[("wait.js", "text/javascript", b"window.ran = true")]);
+    let script = page.worker.recv_timeout(Duration::from_secs(2)).expect("script");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "");
+    page.turn(Some(script), true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "true");
+}
+
+#[test]
+fn c3_sync_head_script_stays_blocking_when_an_observer_inserts_a_body() {
+    let mut page = load(r#"<!doctype html><script>
+        const observer = new MutationObserver(() => {
+            const script = document.getElementById('wait');
+            if (!script) return;
+            observer.disconnect();
+            script.blocking = '';
+            document.body = document.createElement('body');
+            requestAnimationFrame(() => {document.title = String(window.ran)});
+        });
+        observer.observe(document.head, {childList:true});
+        </script><script id=wait src=wait.js blocking=render></script>"#,
+        &[("wait.js", "text/javascript", b"window.ran = true")]);
+    let script = page.worker.recv_timeout(Duration::from_secs(2)).expect("script");
+    page.tick(true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "String(!!document.body) + ':' + document.title"), "true:");
+    page.turn(Some(script), true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut page, "document.title"), "true");
+}
+
+#[test]
+fn c3_parser_script_owns_its_cleanup_microtasks_only() {
+    let mut page = load(r#"<!doctype html><script id=first>
+        const log = [];
+        Promise.resolve().then(() => log.push(document.currentScript?.id));
+        document.addEventListener('DOMContentLoaded', () => log.push(document.currentScript === null));
+        </script><script id=next>log.push(document.currentScript.id)</script>"#, &[]);
+    settle(&mut page);
+    assert_eq!(js(&mut page, "log.join()"), "first,next,true");
+}
+
+#[test]
+fn c3_dynamic_markup_is_forbidden_only_while_the_parser_constructs_an_element() {
+    let mut page = load(r#"<!doctype html><body><script>
+        const log = [];
+        customElements.define('x-probe', class extends HTMLElement {
+            constructor() {
+                super();
+                try { document.open(); log.push('opened'); } catch (e) { log.push(e.name); }
+            }
+        });
+        document.createElement('x-probe');
+        document.write('<x-probe></x-probe>');
+        log.push('returned');
+        </script><p>end</p>"#, &[]);
+    settle(&mut page);
+    assert_eq!(js(&mut page, "log.concat(document.querySelector('p').textContent).join()"), "opened,InvalidStateError,returned,end");
+}
+
+#[test]
 fn c3_parser_waits_for_style_import_before_inline_script() {
     let html = "<!doctype html><style>@import url(a.css);</style><i id=t></i>\
         <script>document.title=getComputedStyle(t).getPropertyValue('--x') || 'absent'</script>";

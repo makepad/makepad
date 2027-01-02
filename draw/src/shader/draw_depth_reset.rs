@@ -72,7 +72,7 @@ mod tests {
         let mapping = &cx.draw_shaders[call.draw_shader_id.index].mapping.instances;
         let row = item.instances.as_ref().unwrap();
         assert_eq!(row.len(), mapping.total_slots);
-        let depth = mapping.find(live_id!(far_depth)).unwrap();
+        let depth = mapping.find(id!(far_depth)).unwrap();
         assert_eq!(row[depth.offset], 1.0);
     }
 }

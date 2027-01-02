@@ -18,14 +18,19 @@ use crate::js_host::{accessor, arg, field, method, own, prop, host_parts, with_h
 use crate::messaging_js::{define_interface, dyn_id, illegal, new_proto};
 use crate::scripts::ReadyState;
 use crate::session::{Events, PageSession};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsValue, ObjId, PropFlags, RealmId};
 use makepad_web_net::{HttpProtocol, NetTiming, Url};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
+use std::rc::Rc;
 use std::time::Instant;
 
-const SUPPORTED: [&str; 6] = ["longtask", "mark", "measure", "navigation", "paint", "resource"];
+const LCP: &str = "largest-contentful-paint";
+const SUPPORTED: [&str; 7] = [LCP, "longtask", "mark", "measure", "navigation", "paint", "resource"];
 const TOP: RealmId = RealmId(0);
 /// The read-only attributes of `PerformanceTiming`, which a window's mark names may not take.
 const TIMING_ATTRIBUTES: [(&str, makepad_js::NativeCallback); 21] = [
@@ -44,9 +49,10 @@ const TIMING_ATTRIBUTES: [(&str, makepad_js::NativeCallback); 21] = [
 
 #[derive(Clone, Debug)]
 pub(crate) enum PerfEntryKind {
-    Mark(ObjId),
-    Measure(ObjId),
+    Mark,
+    Measure,
     Paint,
+    LargestText { element: makepad_web_dom::NodeHandle, id: String, size: u64 },
     LongTask,
     Resource(ResourceTimingData),
     Navigation(NavigationTimingData),
@@ -112,6 +118,9 @@ pub(crate) struct NavigationTimingData {
 pub(crate) struct PerfEntryRecord {
     pub name: String,
     pub kind: PerfEntryKind,
+    navigation_id: u64,
+    // Observers and the timeline share the same wrapper, even after clear*().
+    object: Cell<Option<ObjId>>,
     pub start_time: f64,
     pub duration: f64,
 }
@@ -119,18 +128,24 @@ pub(crate) struct PerfEntryRecord {
 impl PerfEntryRecord {
     fn entry_type(&self) -> &'static str {
         match self.kind {
-            PerfEntryKind::Mark(_) => "mark", PerfEntryKind::Measure(_) => "measure", PerfEntryKind::Paint => "paint",
+            PerfEntryKind::Mark => "mark", PerfEntryKind::Measure => "measure", PerfEntryKind::Paint => "paint",
+            PerfEntryKind::LargestText { .. } => LCP,
             PerfEntryKind::LongTask => "longtask", PerfEntryKind::Resource(_) => "resource",
             PerfEntryKind::Navigation(_) => "navigation",
         }
     }
 
-    fn user_entry(&self) -> Option<JsValue> {
-        match self.kind { PerfEntryKind::Mark(o) | PerfEntryKind::Measure(o) => Some(JsValue::from_obj(o)), _ => None }
+    fn wrapper(&self) -> Option<JsValue> {
+        self.object.get().map(JsValue::from_obj)
     }
 
     /// What it takes in a timeline; the `detail` is the JS heap's.
-    fn bytes(&self) -> usize { std::mem::size_of::<Self>() + self.name.len() }
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.name.len() + match &self.kind {
+            PerfEntryKind::LargestText { id, .. } => id.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,25 +158,30 @@ pub(crate) struct LivePerfObserver {
     callback: ObjId,
     types: Vec<&'static str>,
     mode: ObserveMode,
-    buffer: Vec<PerfEntryRecord>,
+    buffer: Vec<Rc<PerfEntryRecord>>,
     observing: bool,
+    report_drops: bool,
 }
 
 /// One window's performance timeline.
 struct Timeline {
-    entries: Vec<PerfEntryRecord>,
+    entries: Vec<Rc<PerfEntryRecord>>,
     /// `PerfEntryRecord::bytes` of all `entries`.
     bytes: usize,
     resource_buffer_size: usize,   // default 250
     resource_count: usize,
+    dropped: HashMap<&'static str, u64>,
+    navigation_id: u64,
     overflow_logged: bool,
-    /// This window's time origin, in ms after the top-level one.
+    /// This window's time origin, in whole ms after the top-level one, so it falls on a
+    /// millisecond of the epoch too ([`time_origin`]).
     origin_offset: f64,
 }
 
 impl Default for Timeline {
     fn default() -> Self {
-        Self { entries: Vec::new(), bytes: 0, resource_buffer_size: 250, resource_count: 0, overflow_logged: false, origin_offset: 0.0 }
+        Self { entries: Vec::new(), bytes: 0, resource_buffer_size: 250, resource_count: 0, dropped: HashMap::new(),
+            navigation_id: 100 + RandomState::new().hash_one(()) % 9901, overflow_logged: false, origin_offset: 0.0 }
     }
 }
 
@@ -183,6 +203,7 @@ pub(crate) struct PerfObserverState {
     /// `performance.navigation`, one per realm.
     pub nav_objs: HashMap<RealmId, ObjId>,
     paint_emitted: bool,
+    largest_text: u64,
     /// When the first paint happened, in milliseconds since the time origin.
     first_paint_ms: Option<f64>,
     nav_emitted: bool,
@@ -201,7 +222,7 @@ impl PerfObserverState {
             tr.mark_obj(o.callback);
         }
         let buffered = self.observers.values().flat_map(|o| &o.buffer);
-        for entry in self.timelines.values().flat_map(|t| &t.entries).chain(buffered).filter_map(PerfEntryRecord::user_entry) {
+        for entry in self.timelines.values().flat_map(|t| &t.entries).chain(buffered).filter_map(|r| r.wrapper()) {
             tr.mark_value(entry);
         }
     }
@@ -209,12 +230,19 @@ impl PerfObserverState {
     /// Registers the `performance` object `id` of the window in `realm`.
     pub(crate) fn add_window(&mut self, id: u64, realm: RealmId, origin_offset: f64) {
         self.object_realms.insert(id, realm);
-        self.timelines.entry(realm).or_default().origin_offset = origin_offset;
+        self.timelines.entry(realm).or_default().origin_offset = origin_offset.floor();
     }
 
     /// The window in `realm` shows another document, whose timeline starts empty.
     pub(crate) fn restart_window(&mut self, realm: RealmId, origin_offset: f64) {
-        self.timelines.insert(realm, Timeline { origin_offset, ..Default::default() });
+        self.timelines.insert(realm, Timeline { origin_offset: origin_offset.floor(), ..Default::default() });
+    }
+
+    /// Entries created before a history restoration retain their navigation ID.
+    pub(crate) fn restored(&mut self) {
+        for t in self.timelines.values_mut() {
+            t.navigation_id += 1 + RandomState::new().hash_one(()) % 100;
+        }
     }
 
     /// Moves the timeline and the observers of the window in `realm` into a state of their own.
@@ -252,10 +280,16 @@ impl PerfObserverState {
     pub(crate) fn finalize_object(&mut self, id: u64) { self.observers.remove(&id); }
 }
 
+fn navigation_id(h: &WebHost, realm: RealmId) -> u64 {
+    if h.config.worker_scope.is_some() { return 0; }
+    h.sub.wiz.perf.timelines.get(&realm).map_or(0, |t| t.navigation_id)
+}
+
 /// Adds `rec` to the timeline of the window in `realm` and to the buffers of its observers
 /// watching that type.
 fn queue_entry(h: &mut WebHost, realm: RealmId, rec: PerfEntryRecord) {
     let p = &mut h.sub.wiz.perf;
+    let rec = Rc::new(rec);
     let ty = rec.entry_type();
     for o in p.observers.values_mut().filter(|o| o.observing && o.realm == realm && o.types.contains(&ty)) {
         o.buffer.push(rec.clone());
@@ -263,10 +297,10 @@ fn queue_entry(h: &mut WebHost, realm: RealmId, rec: PerfEntryRecord) {
     }
     let t = p.timelines.entry(realm).or_default();
     let buffered = ty != "resource" || t.resource_count < t.resource_buffer_size;
-    if !buffered { return; }
     let bytes = t.bytes + rec.bytes();
-    if !h.config.queue_holds(bytes) {
-        if !std::mem::replace(&mut t.overflow_logged, true) {
+    if !buffered || !h.config.queue_holds(bytes) {
+        *t.dropped.entry(ty).or_default() += 1;
+        if buffered && !std::mem::replace(&mut t.overflow_logged, true) {
             let count = t.entries.len();
             h.console(2, format!("Performance timeline is full ({count} entries); later entries reach observers only"));
         }
@@ -286,6 +320,13 @@ pub(crate) fn receiver_realm(vm: &Vm, h: &WebHost, t: JsValue) -> RealmId {
 /// `performance.now()` of the window in `realm`.
 pub(crate) fn now_in(h: &WebHost, realm: RealmId) -> f64 {
     h.clock.coarsened_now() - h.sub.wiz.perf.origin_offset(realm)
+}
+
+/// `performance.timeOrigin` of the window in `realm` (HR-Time §6): the epoch millisecond it falls
+/// in. `Date.now()` and `timing.navigationStart` count whole milliseconds, and neither may
+/// precede it: pages pass their distance to it on as a mark's `startTime`.
+fn time_origin(h: &WebHost, realm: RealmId) -> f64 {
+    h.clock.time_origin_ms().floor() + h.sub.wiz.perf.origin_offset(realm)
 }
 
 fn ms(us: u32) -> f64 { f64::from(us) / 1000.0 }
@@ -312,7 +353,7 @@ impl ResourceTimingData {
     }
 }
 
-pub(crate) fn encoded_body_size(headers: &[(String, String)], transfer: usize, decoded: usize) -> u64 {
+pub(crate) fn encoded_body_size(headers: &[(CompactStr, CompactStr)], transfer: usize, decoded: usize) -> u64 {
     if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")) {
         let header_len = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
         transfer.saturating_sub(header_len).max(1).min(transfer) as u64
@@ -321,21 +362,38 @@ pub(crate) fn encoded_body_size(headers: &[(String, String)], transfer: usize, d
     }
 }
 
-pub(crate) fn init_navigation(h: &mut WebHost, meta: NavDocMeta) { h.sub.wiz.perf.nav_meta = meta; }
+pub(crate) fn init_navigation(h: &mut WebHost, meta: NavDocMeta) {
+    h.sub.wiz.perf.nav_meta = meta;
+    align_time_origin(h);
+}
+
+/// Starts the page's clock on the millisecond of the epoch its navigation began in. The rest of
+/// that millisecond is then part of every time read from the clock, so that a frame's own origin,
+/// a whole number of milliseconds later, falls on the millisecond its navigation began in too.
+fn align_time_origin(h: &mut WebHost) {
+    let origin = h.clock.time_origin_ms();
+    if origin.fract() == 0.0 { return; }
+    let lead = h.page.timing.net_timing.map_or(0.0, |nt| net_lead_ms(&nt)) + origin.fract();
+    h.clock.set_nav_lead_ms(lead);
+    // An epoch time has steps of 1/4096 ms: rounded to one, the origin can miss the millisecond.
+    if h.clock.time_origin_ms() < origin.floor() { h.clock.set_nav_lead_ms(lead - 1.0 / 1024.0); }
+}
 
 /// Timing of a completed subresource, anchored at the page clock's response end.
 pub(crate) fn record_resource_from_net(h: &mut WebHost, sample: ResourceNetSample<'_>) {
     let t = sample.telemetry;
     let nt = &t.timing;
-    let now = h.clock.response_end(t.finished);
+    let now = h.clock.network_time(t.finished).unwrap_or_else(|| h.clock.coarsened_now());
     let sum = phase_sum(nt);
     let elapsed = t.finished.saturating_duration_since(t.started).as_secs_f64() * 1000.0;
-    let span = ms(nt.total_us).max(sum).max(elapsed).min(now);
-    let start = coarsen((now - span).max(0.0));
+    // Round each endpoint on the same timeline as performance.now(). Subtracting
+    // an unrounded duration from a rounded end could predate the initiating call.
+    let start = h.clock.network_time(t.started).map_or_else(
+        || coarsen((now - ms(nt.total_us).max(sum).max(elapsed)).max(0.0)), |at| at.min(now));
+    let span = now - start;
     let tao_passed = !t.timing_allow_failed && ((sample.same_origin_chain && sample.final_url.origin() == h.page.origin) || {
-        let origin = h.page.origin.to_string();
         t.response_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
-            .flat_map(|(_, v)| v.split(',')).any(|v| v.trim() == "*" || v.trim() == origin)
+            .flat_map(|(_, v)| v.split(',')).any(|v| v.trim() == "*" || crate::web_apis::shows_as(&h.page.origin, v.trim()))
     });
     let mut data = ResourceTimingData {
         initiator_type: sample.initiator_type, fetch_start: start, response_end: now, tao_passed, ..Default::default()
@@ -349,6 +407,7 @@ pub(crate) fn record_resource_from_net(h: &mut WebHost, sample: ResourceNetSampl
         data.response_status = t.status.unwrap_or(0);
     }
     queue_entry(h, TOP, PerfEntryRecord { name: sample.requested_url.to_string(), kind: PerfEntryKind::Resource(data),
+        navigation_id: navigation_id(h, TOP), object: Cell::new(None),
         start_time: start, duration: (now - start).max(0.0) });
 }
 
@@ -363,11 +422,11 @@ fn build_navigation_entry(h: &WebHost) -> PerfEntryRecord {
         response_status: meta.status, tao_passed: true, ..Default::default()
     };
     resource.set_phases(&nt, 1.0);
-    navigation_entry(meta.initial_url.clone(), meta.nav_type, resource, marks, 0.0)
+    navigation_entry(meta.initial_url.clone(), meta.nav_type, resource, marks, 0.0, navigation_id(h, TOP))
 }
 
 fn navigation_entry(name: String, nav_type: &'static str, resource: ResourceTimingData,
-    marks: &crate::page::NavTimingMarks, origin: f64) -> PerfEntryRecord {
+    marks: &crate::page::NavTimingMarks, origin: f64, navigation_id: u64) -> PerfEntryRecord {
     let mut previous = resource.response_end;
     let mut milestone = |offset: Option<f64>| offset.map_or(0.0, |v| { previous = coarsen(v - origin).max(previous); previous });
     let nav = NavigationTimingData {
@@ -376,7 +435,7 @@ fn navigation_entry(name: String, nav_type: &'static str, resource: ResourceTimi
         load_event_start: milestone(marks.load_start_ms), load_event_end: milestone(marks.load_end_ms),
         nav_type, redirect_count: u16::from(marks.redirect_count),
     };
-    PerfEntryRecord { name, start_time: 0.0, duration: nav.load_event_end, kind: PerfEntryKind::Navigation(nav) }
+    PerfEntryRecord { name, navigation_id, object: Cell::new(None), start_time: 0.0, duration: nav.load_event_end, kind: PerfEntryKind::Navigation(nav) }
 }
 
 fn navigation_frame(h: &WebHost, realm: RealmId) -> Option<&crate::frames::FrameState> {
@@ -392,7 +451,7 @@ fn frame_navigation_entry(h: &WebHost, realm: RealmId) -> Option<PerfEntryRecord
     let resource = ResourceTimingData {
         initiator_type: "navigation", response_status: 200, tao_passed: true, ..Default::default()
     };
-    Some(navigation_entry(name, "navigate", resource, &frame.timing, h.sub.wiz.perf.origin_offset(realm)))
+    Some(navigation_entry(name, "navigate", resource, &frame.timing, h.sub.wiz.perf.origin_offset(realm), navigation_id(h, realm)))
 }
 
 /// A task the lane ran: a long task entry when it took more than 50 ms.
@@ -400,7 +459,8 @@ pub(crate) fn note_task(h: &mut WebHost, started: Instant) {
     let ms = started.elapsed().as_secs_f64() * 1000.;
     if ms <= 50. { return; }
     let now = h.clock.coarsened_now();
-    queue_entry(h, TOP, PerfEntryRecord { name: "self".into(), kind: PerfEntryKind::LongTask, start_time: (now - ms).max(0.), duration: ms });
+    queue_entry(h, TOP, PerfEntryRecord { name: "self".into(), kind: PerfEntryKind::LongTask,
+        navigation_id: navigation_id(h, TOP), object: Cell::new(None), start_time: (now - ms).max(0.), duration: ms });
 }
 
 /// Work for the next turn: callbacks to run, or a lifecycle entry due that an observer waits for.
@@ -408,14 +468,14 @@ pub(crate) fn note_task(h: &mut WebHost, started: Instant) {
 pub(crate) fn has_pending(h: &WebHost) -> bool {
     let p = &h.sub.wiz.perf;
     let watched = |ty| p.observers.values().any(|o| o.observing && o.realm == TOP && o.types.contains(&ty));
-    p.delivery_queued || (!p.paint_emitted && h.has_rendered_once && watched("paint"))
-        || (!p.nav_emitted && h.ready_state == ReadyState::Complete && h.page.timing.load_end_ms.is_some() && watched("navigation"))
+    p.delivery_queued || h.config.worker_scope.is_none() && ((!p.paint_emitted && h.has_rendered_once && watched("paint"))
+        || (!p.nav_emitted && h.ready_state == ReadyState::Complete && h.page.timing.load_end_ms.is_some() && watched("navigation")))
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     h.sub.wiz.perf.classes = Classes::register(vm);
-    let obs = define_interface(vm, h, "PerformanceObserver", "", construct);
-    method(vm, obs, "observe", 1, observe);
+    let obs = crate::messaging_js::define_constructor(vm, h, "PerformanceObserver", "", 1, construct);
+    method(vm, obs, "observe", 0, observe);
     method(vm, obs, "disconnect", 0, |cx, t, _| with_host(cx, |vm, h| {
         let id = observer_id(vm, h, t)?;
         if let Some(o) = h.sub.wiz.perf.observers.get_mut(&id) {
@@ -433,7 +493,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         Ok(entry_array(vm, h, realm, &records))
     }));
     let ctor = own(vm, obs, "constructor").as_obj().unwrap();
-    let types = SUPPORTED.iter().map(|t| vm.new_string(t)).collect();
+    let types = SUPPORTED.iter().filter(|&&t| t != LCP || h.config.worker_scope.is_none()).map(|t| vm.new_string(t)).collect();
     let types = vm.new_array(types);
     vm.freeze_object(types);
     let key = vm.atoms.intern("supportedEntryTypes");
@@ -442,14 +502,14 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, list, "getEntries", 0, |cx, t, _| list_entries(cx, t, None, None));
     method(vm, list, "getEntriesByType", 1, |cx, t, a| {
         if a.is_empty() { return type_error(cx, "getEntriesByType requires a type"); }
-        let ty = cx.to_string(a[0])?.to_string();
-        list_entries(cx, t, None, Some(ty))
+        let ty = cx.to_string(a[0])?;
+        list_entries(cx, t, None, Some(&*ty))
     });
     method(vm, list, "getEntriesByName", 1, |cx, t, a| {
         if a.is_empty() { return type_error(cx, "getEntriesByName requires a name"); }
-        let name = cx.to_string(a[0])?.to_string();
-        let ty = if arg(a, 1).is_undefined() { None } else { Some(cx.to_string(a[1])?.to_string()) };
-        list_entries(cx, t, Some(name), ty)
+        let name = cx.to_string(a[0])?;
+        let ty = if arg(a, 1).is_undefined() { None } else { Some(cx.to_string(a[1])?) };
+        list_entries(cx, t, Some(&*name), ty.as_deref())
     });
     let entry = define_interface(vm, h, "PerformanceEntry", "", illegal);
     for (name, get) in ENTRY_ATTRIBUTES { accessor(vm, entry, name, Some(get), None); }
@@ -467,8 +527,16 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let get: makepad_js::NativeCallback = if name == "PerformanceMark" { detail::<false> } else { detail::<true> };
         accessor(vm, proto, "detail", Some(get), None);
     }
-    if h.config.worker_scope.is_none() { install_legacy_navigation(vm, h); }
+    if h.config.worker_scope.is_none() {
+        define_interface(vm, h, "LargestContentfulPaint", "PerformanceEntry", illegal);
+        install_legacy_navigation(vm, h);
+    }
     let perf = h.bootstrap_root_proto("Performance");
+    accessor(vm, perf, "timeOrigin", Some(|cx, t, _| {
+        check_receiver(cx, t)?;
+        let (vm, h) = host_parts(cx)?;
+        Ok(JsValue::number(time_origin(h, receiver_realm(vm, h, t))))
+    }), None);
     method(vm, perf, "toJSON", 0, performance_to_json);
     method(vm, perf, "mark", 1, mark_method);
     method(vm, perf, "measure", 1, measure_method);
@@ -476,15 +544,15 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, perf, "getEntriesByType", 1, |cx, t, a| {
         check_receiver(cx, t)?;
         if a.is_empty() { return type_error(cx, "getEntriesByType requires a type"); }
-        let ty = cx.to_string(a[0])?.to_string();
-        timeline(cx, t, None, Some(ty))
+        let ty = cx.to_string(a[0])?;
+        timeline(cx, t, None, Some(&*ty))
     });
     method(vm, perf, "getEntriesByName", 1, |cx, t, a| {
         check_receiver(cx, t)?;
         if a.is_empty() { return type_error(cx, "getEntriesByName requires a name"); }
-        let name = cx.to_string(a[0])?.to_string();
-        let ty = if arg(a, 1).is_undefined() { None } else { Some(cx.to_string(a[1])?.to_string()) };
-        timeline(cx, t, Some(name), ty)
+        let name = cx.to_string(a[0])?;
+        let ty = if arg(a, 1).is_undefined() { None } else { Some(cx.to_string(a[1])?) };
+        timeline(cx, t, Some(&*name), ty.as_deref())
     });
     method(vm, perf, "clearMarks", 0, |cx, t, a| clear(cx, t, a, "mark"));
     method(vm, perf, "clearMeasures", 0, |cx, t, a| clear(cx, t, a, "measure"));
@@ -544,9 +612,10 @@ fn new_mark(cx: &mut JsContext, realm: RealmId, a: &[JsValue]) -> JsResult<PerfE
     };
     let detail = clone_detail(cx, realm, detail)?;
     let (vm, h) = host_parts(cx)?;
-    let slots = entry_slots(vm, &name, "mark", start_time, 0.0, detail);
+    let navigation_id = navigation_id(h, realm);
+    let slots = entry_slots(vm, &name, "mark", start_time, 0.0, navigation_id, detail);
     let o = vm.alloc_host_object(Some(h.proto_for_realm(realm, "PerformanceMark")), h.sub.wiz.perf.classes.mark, 0, slots);
-    Ok(PerfEntryRecord { name, kind: PerfEntryKind::Mark(o), start_time, duration: 0.0 })
+    Ok(PerfEntryRecord { name, kind: PerfEntryKind::Mark, navigation_id, object: Cell::new(Some(o)), start_time, duration: 0.0 })
 }
 
 fn construct_mark(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -679,9 +748,10 @@ fn measure_method(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsV
     let detail = clone_detail(cx, realm, detail)?;
     let (vm, h) = host_parts(cx)?;
     let duration = end_time - start_time;
-    let slots = entry_slots(vm, &name, "measure", start_time, duration, detail);
+    let navigation_id = navigation_id(h, realm);
+    let slots = entry_slots(vm, &name, "measure", start_time, duration, navigation_id, detail);
     let o = vm.alloc_host_object(Some(h.proto_for_realm(realm, "PerformanceMeasure")), h.sub.wiz.perf.classes.measure, 0, slots);
-    queue_entry(h, realm, PerfEntryRecord { name, kind: PerfEntryKind::Measure(o), start_time, duration });
+    queue_entry(h, realm, PerfEntryRecord { name, kind: PerfEntryKind::Measure, navigation_id, object: Cell::new(Some(o)), start_time, duration });
     Ok(JsValue::from_obj(o))
 }
 
@@ -699,8 +769,7 @@ fn navigation_values(cx: &mut JsContext, t: JsValue) -> JsResult<(f64, f64)> {
 /// Navigation Timing §8.1. The legacy attributes are epoch milliseconds.
 fn legacy_times(h: &WebHost, realm: RealmId) -> [f64; TIMING_ATTRIBUTES.len()] {
     let origin = h.sub.wiz.perf.origin_offset(realm);
-    // The epoch millisecond the time origin falls in, as `Date.now()` reads it: never after `timeOrigin`.
-    let start = (h.clock.time_origin_ms() + origin).floor();
+    let start = time_origin(h, realm);
     let marks = if realm == TOP { h.page.timing } else { navigation_frame(h, realm).map(|f| f.timing).unwrap_or_default() };
     let nt = marks.net_timing.unwrap_or_default();
     let next = |at: f64, duration: f64| (at + duration).round().max(at);
@@ -803,27 +872,28 @@ fn construct(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue>
     let obj = vm.alloc_host_object(Some(proto), class_id, id, vec![]);
     let realm = vm.current_realm();
     h.sub.wiz.perf.observers.insert(id, LivePerfObserver { realm, obj, callback: callback.as_obj().unwrap(), types: Vec::new(),
-        mode: ObserveMode::Unset, buffer: Vec::new(), observing: false });
+        mode: ObserveMode::Unset, buffer: Vec::new(), observing: false, report_drops: false });
     Ok(JsValue::from_obj(obj))
 }
 
 fn observe(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let id = with_host(cx, |vm, h| observer_id(vm, h, t))?;
     let options = arg(a, 0);
-    let (entry_types, ty, buffered) = if options.is_object() {
-        let buffered = prop(cx, options, "buffered")?;
-        (prop(cx, options, "entryTypes")?, prop(cx, options, "type")?, cx.vm.truthy(buffered))
-    } else { (JsValue::UNDEFINED, JsValue::UNDEFINED, false) };
-    if entry_types.is_undefined() == ty.is_undefined() {
-        return Err(cx.vm.type_error("observe() needs exactly one of entryTypes and type"));
-    }
+    if !options.is_object() { return type_error(cx, "Missing observation options"); }
+    let buffered = prop(cx, options, "buffered")?;
+    let entry_types = prop(cx, options, "entryTypes")?;
     let multiple = !entry_types.is_undefined();
     let mut names = Vec::new();
     if multiple {
-        crate::web_apis::for_each_iterable(cx, entry_types, |cx, v| { names.push(cx.to_string(v)?.to_string()); Ok(()) })?;
-    } else {
-        names.push(cx.to_string(ty)?.to_string());
+        if !entry_types.is_object() { return type_error(cx, "entryTypes must be a sequence"); }
+        crate::web_apis::for_each_iterable(cx, entry_types, |cx, v| { names.push(cx.to_string(v)?); Ok(()) })?;
     }
+    let ty = prop(cx, options, "type")?;
+    if multiple == !ty.is_undefined() || (multiple && !buffered.is_undefined()) {
+        return type_error(cx, "Use entryTypes alone or type with optional buffered");
+    }
+    if !multiple { names.push(cx.to_string(ty)?); }
+    let buffered = cx.vm.truthy(buffered);
     let (vm, h) = host_parts(cx)?;
     emit_lifecycle_entries(h);
     let mode = if multiple { ObserveMode::Multiple } else { ObserveMode::Single };
@@ -831,14 +901,15 @@ fn observe(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if current != ObserveMode::Unset && current != mode {
         return Err(h.dom_exception(vm, "InvalidModificationError", "Cannot mix entryTypes and type on one observer"));
     }
-    let types: Vec<&'static str> = names.iter().filter_map(|n| SUPPORTED.iter().copied().find(|s| *s == n.as_str())).collect();
+    let types: Vec<&'static str> = names.iter().filter_map(|n| SUPPORTED.iter().copied()
+        .find(|s| **s == **n && (*s != LCP || h.config.worker_scope.is_none()))).collect();
     if types.is_empty() {
         h.console(2, format!("PerformanceObserver: no supported entry types in {names:?}"));
         return Ok(JsValue::UNDEFINED);
     }
     let p = &mut h.sub.wiz.perf;
     let o = p.observers.get_mut(&id).unwrap();
-    (o.mode, o.observing) = (mode, true);
+    (o.mode, o.observing, o.report_drops) = (mode, true, true);
     if multiple {
         o.types = types;
     } else {
@@ -873,13 +944,14 @@ fn resource_fields(vm: &mut Vm, o: ObjId, r: &ResourceTimingData) {
 
 // Performance Timeline §4.3. Page-defined properties may shadow the
 // prototype accessors without changing the values seen by observers.
-const ENTRY_ATTRIBUTES: [(&str, makepad_js::NativeCallback); 4] = [
+const ENTRY_ATTRIBUTES: [(&str, makepad_js::NativeCallback); 5] = [
     ("name", entry_attribute::<0>), ("entryType", entry_attribute::<1>),
     ("startTime", entry_attribute::<2>), ("duration", entry_attribute::<3>),
+    ("navigationId", entry_attribute::<4>),
 ];
 
-fn entry_slots(vm: &mut Vm, name: &str, ty: &str, start: f64, duration: f64, detail: JsValue) -> Vec<JsValue> {
-    vec![vm.new_string(name), vm.new_string(ty), JsValue::number(start), JsValue::number(duration), detail]
+fn entry_slots(vm: &mut Vm, name: &str, ty: &str, start: f64, duration: f64, navigation_id: u64, detail: JsValue) -> Vec<JsValue> {
+    vec![vm.new_string(name), vm.new_string(ty), JsValue::number(start), JsValue::number(duration), JsValue::number(navigation_id as f64), detail]
 }
 
 fn entry_id(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<(ObjId, HostClassId)> {
@@ -895,20 +967,32 @@ fn entry_attribute<const I: usize>(cx: &mut JsContext, t: JsValue, _: &[JsValue]
     Ok(crate::js_host::internal(vm, t, I))
 }
 
-fn entry_object(vm: &mut Vm, h: &WebHost, rec: &PerfEntryRecord) -> JsValue {
+fn entry_object(vm: &mut Vm, h: &mut WebHost, rec: &PerfEntryRecord) -> JsValue {
+    if let Some(entry) = rec.wrapper() { return entry; }
     let proto = match rec.kind {
-        PerfEntryKind::Mark(o) | PerfEntryKind::Measure(o) => return JsValue::from_obj(o),
+        PerfEntryKind::Mark | PerfEntryKind::Measure => unreachable!("user timing entries are created with their wrappers"),
+        PerfEntryKind::LargestText { .. } => "LargestContentfulPaint",
         PerfEntryKind::Paint => "PerformancePaintTiming", PerfEntryKind::LongTask => "PerformanceLongTaskTiming",
         PerfEntryKind::Resource(_) => "PerformanceResourceTiming", PerfEntryKind::Navigation(_) => "PerformanceNavigationTiming",
     };
     let proto = h.proto(vm, proto);
-    let slots = entry_slots(vm, &rec.name, rec.entry_type(), rec.start_time, rec.duration, JsValue::UNDEFINED);
+    let slots = entry_slots(vm, &rec.name, rec.entry_type(), rec.start_time, rec.duration, rec.navigation_id, JsValue::UNDEFINED);
     let o = vm.alloc_host_object(Some(proto), h.sub.wiz.perf.classes.entry, 0, slots);
     vm.temp_roots.push(JsValue::from_obj(o));
     match &rec.kind {
-        PerfEntryKind::Mark(_) | PerfEntryKind::Measure(_) => {}
+        PerfEntryKind::Mark | PerfEntryKind::Measure => {}
         PerfEntryKind::LongTask => { let a = vm.new_array(vec![]); field(vm, o, "attribution", JsValue::from_obj(a)); }
         PerfEntryKind::Paint => {}
+        PerfEntryKind::LargestText { element, id, size } => {
+            num(vm, o, "renderTime", rec.start_time);
+            num(vm, o, "loadTime", 0.);
+            num(vm, o, "size", *size as f64);
+            text(vm, o, "id", id);
+            text(vm, o, "url", "");
+            let target = h.page.dom.resolve(*element).filter(|&n| h.page.dom.subtree_root(n) == h.page.doc)
+                .map_or(JsValue::NULL, |n| h.wrap_node(vm, n));
+            field(vm, o, "element", target);
+        }
         PerfEntryKind::Resource(r) => resource_fields(vm, o, r),
         PerfEntryKind::Navigation(n) => {
             resource_fields(vm, o, &n.resource);
@@ -921,6 +1005,7 @@ fn entry_object(vm: &mut Vm, h: &WebHost, rec: &PerfEntryRecord) -> JsValue {
             text(vm, o, "type", n.nav_type);
         }
     }
+    rec.object.set(Some(o));
     vm.temp_roots.pop();
     JsValue::from_obj(o)
 }
@@ -932,10 +1017,10 @@ fn detail<const MEASURE: bool>(cx: &mut JsContext, t: JsValue, _: &[JsValue]) ->
     Ok(crate::js_host::internal(cx.vm, t, ENTRY_ATTRIBUTES.len()))
 }
 
-fn entry_array(vm: &mut Vm, h: &WebHost, realm: RealmId, records: &[PerfEntryRecord]) -> JsValue {
+fn entry_array(vm: &mut Vm, h: &mut WebHost, realm: RealmId, records: &[Rc<PerfEntryRecord>]) -> JsValue {
     let mark = vm.temp_roots.len();
     // The observer may still have marks that were cleared from their timeline.
-    vm.temp_roots.extend(records.iter().filter_map(PerfEntryRecord::user_entry));
+    vm.temp_roots.extend(records.iter().filter_map(|r| r.wrapper()));
     // Entries belong to the observed timeline. Web IDL creates the sequence
     // in the operation's realm even when another window's method was borrowed.
     let items = vm.in_realm(realm, |vm| records.iter().map(|r| {
@@ -948,21 +1033,21 @@ fn entry_array(vm: &mut Vm, h: &WebHost, realm: RealmId, records: &[PerfEntryRec
     JsValue::from_obj(array)
 }
 
-fn matches(rec: &PerfEntryRecord, name: &Option<String>, ty: &Option<String>) -> bool {
-    name.as_ref().is_none_or(|n| *n == rec.name) && ty.as_ref().is_none_or(|t| t == rec.entry_type())
+fn matches(rec: &PerfEntryRecord, name: Option<&str>, ty: Option<&str>) -> bool {
+    name.is_none_or(|n| n == rec.name) && ty.is_none_or(|t| t == rec.entry_type())
 }
 
-fn timeline(cx: &mut JsContext, t: JsValue, name: Option<String>, ty: Option<String>) -> JsResult<JsValue> {
+fn timeline(cx: &mut JsContext, t: JsValue, name: Option<&str>, ty: Option<&str>) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
     emit_lifecycle_entries(h);
     let realm = receiver_realm(vm, h, t);
     let entries = h.sub.wiz.perf.timelines.get(&realm).map_or(&[][..], |t| &t.entries);
-    let mut records: Vec<PerfEntryRecord> = entries.iter().filter(|r| matches(r, &name, &ty)).cloned().collect();
-    if ty.as_deref().is_none_or(|t| t == "navigation") {
+    let mut records: Vec<Rc<PerfEntryRecord>> = entries.iter().filter(|r| r.entry_type() != LCP && matches(r, name, ty)).cloned().collect();
+    if h.config.worker_scope.is_none() && ty.is_none_or(|t| t == "navigation") {
         let nav = if realm == TOP {
             (!h.sub.wiz.perf.nav_emitted).then(|| build_navigation_entry(h))
         } else { frame_navigation_entry(h, realm) };
-        if let Some(nav) = nav.filter(|nav| matches(nav, &name, &ty)) { records.push(nav); }
+        if let Some(nav) = nav.filter(|nav| matches(nav, name, ty)) { records.push(Rc::new(nav)); }
     }
     records.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     Ok(entry_array(vm, h, realm, &records))
@@ -970,17 +1055,17 @@ fn timeline(cx: &mut JsContext, t: JsValue, name: Option<String>, ty: Option<Str
 
 fn clear(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str) -> JsResult<JsValue> {
     check_receiver(cx, t)?;
-    let name = if arg(a, 0).is_undefined() || kind == "resource" { None } else { Some(cx.to_string(a[0])?.to_string()) };
+    let name = if arg(a, 0).is_undefined() || kind == "resource" { None } else { Some(cx.to_string(a[0])?) };
     let (vm, h) = host_parts(cx)?;
     let realm = receiver_realm(vm, h, t);
     let t = h.sub.wiz.perf.timelines.entry(realm).or_default();
-    t.entries.retain(|e| e.entry_type() != kind || name.as_ref().is_some_and(|n| *n != e.name));
-    t.bytes = t.entries.iter().map(PerfEntryRecord::bytes).sum();
+    t.entries.retain(|e| e.entry_type() != kind || name.as_ref().is_some_and(|n| **n != *e.name));
+    t.bytes = t.entries.iter().map(|r| r.bytes()).sum();
     if kind == "resource" { t.resource_count = 0; }
     Ok(JsValue::UNDEFINED)
 }
 
-fn list_entries(cx: &mut JsContext, t: JsValue, name: Option<String>, ty: Option<String>) -> JsResult<JsValue> {
+fn list_entries(cx: &mut JsContext, t: JsValue, name: Option<&str>, ty: Option<&str>) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
     dyn_id(vm, t, h.sub.wiz.perf.classes.entry_list).ok_or_else(|| vm.type_error("Illegal invocation"))?;
     let all = crate::js_host::internal(vm, t, 0);
@@ -988,7 +1073,7 @@ fn list_entries(cx: &mut JsContext, t: JsValue, name: Option<String>, ty: Option
     let mut out = Vec::new();
     for &entry in elements {
         let read = |i| crate::js_host::internal(vm, entry, i).as_str_id().map(|s| vm.str_slice(s));
-        if name.as_deref().is_none_or(|n| read(0) == Some(n)) && ty.as_deref().is_none_or(|k| read(1) == Some(k)) {
+        if name.is_none_or(|n| read(0) == Some(n)) && ty.is_none_or(|k| read(1) == Some(k)) {
             out.push(entry);
         }
     }
@@ -1006,7 +1091,7 @@ fn to_json(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     // Resource, navigation and long-task timing also expose their own fields.
     if class == h.sub.wiz.perf.classes.entry {
         for key in vm.own_keys(src) {
-            if vm.atoms.is_symbol(key) || vm.own_flags(out, key).is_some() { continue; }
+            if vm.atoms.is_symbol(key) || vm.own_flags(out, key).is_some() || key == vm.atoms.intern("element") { continue; }
             if let Some((makepad_js::object::SlotValue::Data(v), flags)) = vm.get_own(src, key) {
                 if flags.enumerable() { vm.define_value(out, key, v, PropFlags::DEFAULT); }
             }
@@ -1028,6 +1113,11 @@ impl PageSession {
             if records.is_empty() { continue; }
             records.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
             let (obj, callback, timeline) = (JsValue::from_obj(o.obj), JsValue::from_obj(o.callback), o.realm);
+            let dropped = std::mem::take(&mut o.report_drops).then(|| {
+                self.host.sub.wiz.perf.timelines.get(&timeline).map_or(0, |t| {
+                    t.dropped.iter().filter(|(ty, _)| o.types.contains(ty)).map(|(_, n)| *n).sum::<u64>()
+                })
+            });
             if !self.run_js_task(events, |cx| {
                 cx.root(obj);
                 cx.root(callback);
@@ -1038,14 +1128,35 @@ impl PageSession {
                         let entries = entry_array(vm, h, timeline, &records);
                         let class_id = h.sub.wiz.perf.classes.entry_list;
                         let proto = h.proto(vm, "PerformanceObserverEntryList");
-                        Ok(JsValue::from_obj(vm.alloc_host_object(Some(proto), class_id, 0, vec![entries])))
+                        vm.temp_roots.push(entries);
+                        let options = vm.new_object();
+                        if let Some(count) = dropped { num(vm, options, "droppedEntriesCount", count as f64); }
+                        vm.temp_roots.push(JsValue::from_obj(options));
+                        let list = vm.alloc_host_object(Some(proto), class_id, 0, vec![entries]);
+                        vm.temp_roots.pop();
+                        vm.temp_roots.pop();
+                        Ok((JsValue::from_obj(list), JsValue::from_obj(options)))
                     })
                 });
-                list.and_then(|list| { cx.root(list); cx.call(callback, obj, &[list, obj]) })
+                list.and_then(|(list, options)| { cx.root(list); cx.root(options); cx.call(callback, obj, &[list, obj, options]) })
             }) { return; }
             if self.document != doc { return; }
         }
     }
+}
+
+/// Sample new layout, not timer turns or compositor-only frames. Input
+/// ends candidate collection for the lifetime of the document.
+pub(crate) fn record_text_paint(h: &mut WebHost) {
+    if !h.config.enable_js || h.input.has_been_activated() || h.is_hidden(h.page.doc) || h.config.worker_scope.is_some() { return; }
+    let Some((node, size)) = crate::observers_js::largest_text_block(h, h.sub.wiz.perf.largest_text) else { return };
+    let Some(element) = h.page.dom.handle(node) else { return };
+    let id = if h.page.dom.subtree_root(node) == h.page.doc {
+        h.page.dom.get_attr(node, "id").unwrap_or("").to_owned()
+    } else { String::new() };
+    h.sub.wiz.perf.largest_text = size;
+    queue_entry(h, TOP, PerfEntryRecord { name: String::new(), kind: PerfEntryKind::LargestText { element, id, size },
+        navigation_id: navigation_id(h, TOP), object: Cell::new(None), start_time: h.clock.coarsened_now(), duration: 0. });
 }
 
 /// When the document first painted, in milliseconds since the time origin; none before it painted.
@@ -1056,17 +1167,52 @@ pub(crate) fn first_paint_ms(h: &mut WebHost) -> Option<f64> {
 
 /// The navigation entry once the document is complete, and the paint entries once it painted.
 fn emit_lifecycle_entries(h: &mut WebHost) {
+    if h.config.worker_scope.is_some() { return; }
     let now = h.clock.coarsened_now();
     if !h.sub.wiz.perf.paint_emitted && h.has_rendered_once {
         h.sub.wiz.perf.paint_emitted = true;
         h.sub.wiz.perf.first_paint_ms = Some(now);
         for name in ["first-paint", "first-contentful-paint"] {
-            queue_entry(h, TOP, PerfEntryRecord { name: name.into(), kind: PerfEntryKind::Paint, start_time: now, duration: 0. });
+            queue_entry(h, TOP, PerfEntryRecord { name: name.into(), kind: PerfEntryKind::Paint,
+                navigation_id: navigation_id(h, TOP), object: Cell::new(None), start_time: now, duration: 0. });
         }
     }
     if !h.sub.wiz.perf.nav_emitted && h.ready_state == ReadyState::Complete && h.page.timing.load_end_ms.is_some() {
         h.sub.wiz.perf.nav_emitted = true;
         queue_entry(h, TOP, build_navigation_entry(h));
+    }
+}
+
+/// The frame's navigation starts 7.5 ms into a page that began `eighths` of a millisecond, or a
+/// network response, before or after a whole one.
+#[test]
+fn a_frames_time_origin_carries_the_fraction_of_its_pages() {
+    use makepad_web_net::MockTransport;
+    use makepad_web_types::Size;
+
+    const N: f64 = 2e12;
+    let child = RealmId(9);
+    for (eighths, total_us) in (0..8).map(|n| (n, 0)).chain((0..200).map(|n| (n % 8, 82_000 + n * 7))) {
+        let mut page = PageSession::with_transport(Size::new(400., 300.), Default::default(), MockTransport::default());
+        let h = &mut page.host;
+        let lead = f64::from(total_us) / 1000.0;
+        let began = N + f64::from(eighths) / 8.0 - lead;
+        h.clock.start_after(N + f64::from(eighths) / 8.0);
+        h.page.timing.net_timing = Some(NetTiming { total_us, ..Default::default() });
+        h.clock.set_nav_lead_ms(lead);
+        init_navigation(h, NavDocMeta::default());
+        assert_eq!(time_origin(h, TOP), began.floor(), "{eighths}/8, {lead} ms");
+        let fraction = began.fract();
+        assert!(now_in(h, TOP) >= lead + fraction - 0.25, "the clock runs from its origin");
+
+        // Read from the clock 7.5 ms after the navigation began: 0.75 + 7.5 is in the ninth one.
+        h.sub.wiz.perf.add_window(1, child, fraction + 7.5);
+        assert_eq!(time_origin(h, child), (began + 7.5).floor(), "{eighths}/8, {lead} ms");
+        h.clock.advance(std::time::Duration::from_micros(7500));
+        assert!(now_in(h, child) >= 0.0);
+        assert_eq!(time_origin(h, child) + now_in(h, child), time_origin(h, TOP) + now_in(h, TOP));
+        assert_eq!(legacy_times(h, child)[0], time_origin(h, child));
+        assert!(time_origin(h, child) <= h.clock.date_now().floor());
     }
 }
 

@@ -59,7 +59,11 @@
 //   prepass's host surface hook and bindings at full-resolution pixel centres.
 // - Not in CORTAO: the upsample can follow the camera from the depth's frame to the
 //   next (CortaoPass::follow_camera): each pixel looks for the surface that moves onto
-//   it, and the resolve marks what moves with the camera instead.
+//   it. What moves by itself carries its own motion (CortaoPass::set_movers) through the
+//   resolve and the upsample, and the occlusion it casts beside it goes with it; without
+//   it the resolve marks what it can tell moves with the camera.
+// - Not in CORTAO: the history counts its frames, so a surface that comes into view
+//   averages what it has seen instead of holding on to its first, noisy frame.
 // - Not in CORTAO: the chain carries a four-channel pack, (visibility, world
 //   bent normal as octahedral fields, contact visibility). The bent normal sums
 //   the unoccluded rays of the tap loop's mask; an optional screen-space march
@@ -75,6 +79,7 @@
 //! (which may take `depth_normal`, the normal of `surface`'s positions).
 //! The half-resolution upsample mirrors that prepass's `surface` hook.
 
+use crate::taa::{OBJECT_MOTION_MAX, OBJECT_MOTION_NONE, OBJECT_MOTION_RESTS};
 use makepad_draw::*;
 
 script_mod! {
@@ -238,7 +243,8 @@ script_mod! {
         return vec4(linear.x, cortao_dir_encode(dir), linear.w)
     }
     // In a chain that follows the camera (CortaoPass::set_follow_camera) the resolve adds
-    // two to the contact visibility of a surface that stood still on the screen.
+    // two to the contact visibility of a surface a mover can occlude or, where the movers
+    // are unknown, of one that stood still on the screen.
     let cortao_pack_contact = fn(v: vec4f) -> vec4f {
         if v.w > 1.5 { return vec4(v.xyz, v.w - 2.0) }
         return v
@@ -248,6 +254,33 @@ script_mod! {
         x = (x & 858993459u) + ((x >> 2u) & 858993459u)
         x = (x + (x >> 4u)) & 252645135u
         return (x * 16843009u) >> 24u
+    }
+
+    // What moved by itself (CortaoPass::set_movers).
+    mod.draw.CortaoMovers = {
+        // Aligned with the depth: xy = previous minus current uv, OBJECT_MOTION_* elsewhere.
+        mover_tex: texture_2d(float)
+        // x = 0 unknown, 1 nothing moved, 2 mover_tex; yz = the occlusion radius in uv at
+        // depth one.
+        u_movers: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        mover_at: fn(uv: vec2f) -> vec2f {
+            if self.u_movers.x < 1.5 { return vec2(#(OBJECT_MOTION_NONE), 0.0) }
+            return self.mover_tex.sample_nearest(uv).xy
+        }
+        // The mover here, or else one in reach to occlude a surface at `depth`.
+        mover_near: fn(uv: vec2f, depth: float) -> vec2f {
+            var found = self.mover_at(uv)
+            if self.u_movers.x < 1.5 || found.x < #(OBJECT_MOTION_MAX) { return found }
+            // The filter carries the occlusion a little past the radius.
+            let reach = self.u_movers.yz * 1.3 / max(depth, 0.000001)
+            for i in 0..12 {
+                let a = f32(i) * 2.3999632
+                let tap = clamp(uv + vec2(cos(a), sin(a)) * reach * sqrt((f32(i) + 0.5) * 0.0833333), vec2(0.0, 0.0), vec2(1.0, 1.0))
+                found = self.mover_at(tap)
+                if found.x < #(OBJECT_MOTION_MAX) { break }
+            }
+            return found
+        }
     }
 
     mod.draw.CortaoTaps = struct { taps: array{vec4f 48} }
@@ -388,7 +421,10 @@ script_mod! {
         radiance0: texture_2d(float)
         radiance1: texture_2d(float)
         radiance2: texture_2d(float)
-        radiance3: texture_2d(float)
+        radiance3: texture_2d(float),
+        ..mod.draw.CloudDome
+        // Toward the sun the clouds stand before, in the world.
+        u_cloud_sun: uniform(vec4(0.0, 1.0, 0.0, 0.0))
         taps: uniform_buffer(draw.CortaoTaps)
         u_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
         u_depth_code: uniform(vec4(1.0, 0.0, 1.0, 1.0))
@@ -735,7 +771,8 @@ script_mod! {
                     bent_view = normalize(tangent * bent.x + bitangent * bent.y + normal * bent.z)
                 }
                 let bent_world = vec3(dot(self.u_world_x.xyz, bent_view), dot(self.u_world_y.xyz, bent_view), dot(self.u_world_z.xyz, bent_view))
-                let contact = self.contact(surface_position, surface_normal, depth, atlas_size, fract(dither + 0.5))
+                let place = vec3(dot(self.u_world_x.xyz, surface_position), dot(self.u_world_y.xyz, surface_position), dot(self.u_world_z.xyz, surface_position))
+                let contact = self.contact(surface_position, surface_normal, depth, atlas_size, fract(dither + 0.5)) * self.cloud_sun(place, self.u_cloud_sun.xyz)
                 let visibility = 1.0 - f32(cortao_popcount(ray_bits)) / self.u_counts.y
                 self.fb0 = vec4(visibility, cortao_dir_encode(bent_world), contact)
                 if self.u_near.x > 0.5 {
@@ -875,7 +912,8 @@ script_mod! {
         // xy = internal pixels, w = internal atlas height.
         u_upsample_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
         // x = the colour pack (DrawCortaoFilter's u_pack), y = `follow` the camera.
-        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.CortaoMovers
         // The depth's view space -> the clip space the picture is drawn with
         // (CortaoPass::follow_camera).
         u_clip_from_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
@@ -896,8 +934,79 @@ script_mod! {
             return vec2(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w) * self.u_size.xy
         }
 
-        stood_still: fn(pixel: vec2f) -> bool {
+        // The depth at which the picture shows a surface of the depth.
+        shown_depth: fn(surface: vec4f) -> float {
+            return (self.u_clip_from_view * vec4(surface.xyz, 1.0)).w
+        }
+
+        marked: fn(pixel: vec2f) -> bool {
             return self.upsample_ao_tex.sample_nearest((pixel + vec2(0.5, 0.5)) / self.u_size.xy).w > 1.5
+        }
+
+        // The surface at this pixel does not stand still in the world.
+        moves: fn(pixel: vec2f) -> bool {
+            if self.u_movers.x < 0.5 { return self.marked(pixel) }
+            return self.mover_at((pixel + vec2(0.5, 0.5)) / self.u_size.xy).x < #(OBJECT_MOTION_MAX)
+        }
+
+        // Do two pixels of the depth lie on one plane? Along it the inverse depth is linear on
+        // the screen.
+        level: fn(a: vec2f, surface: vec4f, b: vec2f, other: vec4f) -> bool {
+            let inverse = -1.0 / surface.z
+            let right = self.surface(a + vec2(1.0, 0.0))
+            let down = self.surface(a + vec2(0.0, 1.0))
+            if right.w <= 0.0 || down.w <= 0.0 { return false }
+            let slope = vec2(-1.0 / right.z - inverse, -1.0 / down.z - inverse)
+            let expected = inverse + dot(slope, b - a)
+            return expected > 0.0 && abs(-other.z * expected - 1.0) < 0.05
+        }
+
+        // The pack of the surface at `depth` in this pixel.
+        gather: fn(pixel: vec2f, depth: float) -> vec4f {
+            let colored = self.u_pack.x
+            let size = self.u_upsample_size.xy
+            let uv = (pixel + vec2(0.5, 0.5)) / self.u_size.xy
+            let footprint = uv * size - vec2(0.5, 0.5)
+            let base = floor(footprint)
+            let fraction = footprint - base
+            // Relative depth differences of 5% or more get zero weight.
+            // Squaring this linear falloff keeps silhouettes from bleeding.
+            let depth_falloff = 20.0
+            let depth_epsilon = 0.000001
+            var sum = vec4(0.0, 0.0, 0.0, 0.0)
+            var bent = vec3(0.0, 0.0, 0.0)
+            var weight_sum = 0.0
+            var nearest = cortao_pack_open(colored)
+            var nearest_error = 0.0
+            var have_nearest = false
+            for i in 0..4 {
+                let offset = vec2(f32(i & 1u), f32(i >> 1u))
+                let q = clamp(base + offset, vec2(0.0, 0.0), size - vec2(1.0, 1.0))
+                let atlas_uv = (q + vec2(0.5, 0.5)) / vec2(size.x, self.u_upsample_size.w)
+                let packed = asuint(self.upsample_atlas_tex.sample_nearest(atlas_uv).x)
+                // Use atlas depth even with temporal AO; unpack ignores the normal bits.
+                let sample_depth = cortao_depth_unpack(packed, self.u_depth_code)
+                let ao = cortao_pack_contact(self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size))
+                let error = abs(sample_depth - depth)
+                let bilinear = mix(vec2(1.0, 1.0) - fraction, fraction, offset)
+                var similarity = 0.0
+                if packed != 0u {
+                    // Missing surfaces have no depth to match. If all four
+                    // are missing, the fallback remains unoccluded.
+                    if !have_nearest || error < nearest_error {
+                        nearest = ao
+                        nearest_error = error
+                        have_nearest = true
+                    }
+                    similarity = max(1.0 - depth_falloff * error / max(depth, depth_epsilon), 0.0)
+                }
+                let weight = bilinear.x * bilinear.y * similarity * similarity
+                sum = sum + cortao_pack_linear(ao, colored) * weight
+                bent = bent + cortao_pack_dir(ao, colored) * weight
+                weight_sum = weight_sum + weight
+            }
+            if weight_sum > 0.0 { return cortao_pack_close(sum / weight_sum, bent, colored) }
+            return nearest
         }
 
         vertex: mod.draw.DrawCortaoPrepass.vertex
@@ -910,13 +1019,17 @@ script_mod! {
             var pixel = floor(self.frag.xy)
             var surface = self.surface(pixel)
             var sure = 1.0
+            // The pixel that held this place beside a mover, and its surface.
+            var ridden = pixel
+            var beside = vec4(0.0, 0.0, 0.0, 0.0)
             if self.u_pack.y > 0.5 {
+                let own = surface
+                let last = self.u_size.xy - vec2(1.0, 1.0)
                 // The camera moved since the depth, and what stands in the world moved over the
                 // screen: look for the pixel whose surface the picture shows here.
                 var miss = centre - self.shown(pixel, surface)
-                if max(abs(miss.x), abs(miss.y)) > 0.75 && !self.stood_still(pixel) {
-                    let own = surface
-                    let last = self.u_size.xy - vec2(1.0, 1.0)
+                var lost = self.moves(pixel)
+                if max(abs(miss.x), abs(miss.y)) > 0.75 && !(lost && self.u_movers.x < 0.5) {
                     for i in 0..2 {
                         if max(abs(miss.x), abs(miss.y)) <= 0.75 { break }
                         let next = floor(pixel + vec2(0.5, 0.5) + miss)
@@ -927,60 +1040,56 @@ script_mod! {
                         if next.x == pixel.x && next.y == pixel.y { miss = centre - self.shown(pixel, surface) }
                     }
                     sure = 1.0 - smoothstep(2.0, 6.0, max(abs(miss.x), abs(miss.y)))
+                    lost = self.moves(pixel)
                     // What would land here left with the camera: this pixel's own is as good.
-                    if self.stood_still(pixel) {
+                    if lost {
                         pixel = centre - vec2(0.5, 0.5)
                         surface = own
                         sure = 1.0
                     }
                 }
+                if self.u_movers.x > 1.5 {
+                    // A mover goes on as it went. Where it comes to stand, its surface shows;
+                    // beside it the ground takes its occlusion from where the mover is now,
+                    // not from the trail that stands in the world behind it.
+                    var motion = vec2(#(OBJECT_MOTION_NONE), 0.0)
+                    if own.w > 0.0 && self.marked(centre - vec2(0.5, 0.5)) {
+                        motion = self.mover_near(centre / self.u_size.xy, -own.z)
+                    } else if surface.w > 0.0 && self.marked(pixel) {
+                        motion = self.mover_near((pixel + vec2(0.5, 0.5)) / self.u_size.xy, -surface.z)
+                    }
+                    if motion.x < #(OBJECT_MOTION_MAX) {
+                        ridden = clamp(floor(centre + motion * self.u_size.xy), vec2(0.0, 0.0), last)
+                        // Its near parts move more than its far ones: the one found there knows.
+                        let part = self.mover_at((ridden + vec2(0.5, 0.5)) / self.u_size.xy)
+                        if part.x < #(OBJECT_MOTION_MAX) { ridden = clamp(floor(centre + part * self.u_size.xy), vec2(0.0, 0.0), last) }
+                        let there = self.surface(ridden)
+                        if there.w > 0.0 {
+                            let behind = self.shown_depth(surface)
+                            let arrives = self.moves(ridden) && (surface.w <= 0.0 || -there.z < behind * 1.01)
+                            if lost || arrives {
+                                pixel = ridden
+                                surface = there
+                                sure = 1.0
+                            } else if !self.moves(ridden) && self.level(pixel, surface, ridden, there) {
+                                beside = there
+                            }
+                        }
+                    }
+                }
             }
             if surface.w > 0.0 && surface.z < 0.0 {
-                let depth = -surface.z
-                let size = self.u_upsample_size.xy
-                let uv = (pixel + vec2(0.5, 0.5)) / self.u_size.xy
-                let footprint = uv * size - vec2(0.5, 0.5)
-                let base = floor(footprint)
-                let fraction = footprint - base
-                // Relative depth differences of 5% or more get zero weight.
-                // Squaring this linear falloff keeps silhouettes from bleeding.
-                let depth_falloff = 20.0
-                let depth_epsilon = 0.000001
-                var sum = vec4(0.0, 0.0, 0.0, 0.0)
-                var bent = vec3(0.0, 0.0, 0.0)
-                var weight_sum = 0.0
-                var nearest = cortao_pack_open(colored)
-                var nearest_error = 0.0
-                var have_nearest = false
-                for i in 0..4 {
-                    let offset = vec2(f32(i & 1u), f32(i >> 1u))
-                    let q = clamp(base + offset, vec2(0.0, 0.0), size - vec2(1.0, 1.0))
-                    let atlas_uv = (q + vec2(0.5, 0.5)) / vec2(size.x, self.u_upsample_size.w)
-                    let packed = asuint(self.upsample_atlas_tex.sample_nearest(atlas_uv).x)
-                    // Use atlas depth even with temporal AO; unpack ignores the normal bits.
-                    let sample_depth = cortao_depth_unpack(packed, self.u_depth_code)
-                    let ao = cortao_pack_contact(self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size))
-                    let error = abs(sample_depth - depth)
-                    let bilinear = mix(vec2(1.0, 1.0) - fraction, fraction, offset)
-                    var similarity = 0.0
-                    if packed != 0u {
-                        // Missing surfaces have no depth to match. If all four
-                        // are missing, the fallback remains unoccluded.
-                        if !have_nearest || error < nearest_error {
-                            nearest = ao
-                            nearest_error = error
-                            have_nearest = true
-                        }
-                        similarity = max(1.0 - depth_falloff * error / max(depth, depth_epsilon), 0.0)
-                    }
-                    let weight = bilinear.x * bilinear.y * similarity * similarity
-                    sum = sum + cortao_pack_linear(ao, colored) * weight
-                    bent = bent + cortao_pack_dir(ao, colored) * weight
-                    weight_sum = weight_sum + weight
+                var result = self.gather(pixel, -surface.z)
+                if beside.w > 0.0 {
+                    let other = self.gather(ridden, -beside.z)
+                    var lighter = other.x > result.x
+                    if colored > 0.5 { lighter = other.x + other.y + other.z > result.x + result.y + result.z }
+                    let contact = max(other.w, result.w)
+                    if lighter { result = other }
+                    result.w = contact
                 }
-                var result = nearest
-                if weight_sum > 0.0 { result = cortao_pack_close(sum / weight_sum, bent, colored) }
-                self.fb0 = mix(cortao_pack_open(colored), result, sure)
+                // Nothing is known to occlude it; what shades the sun around it shades it too.
+                self.fb0 = vec4(mix(cortao_pack_open(colored), result, sure).xyz, result.w)
             }
         }
     }
@@ -989,7 +1098,8 @@ script_mod! {
         ..mod.draw.DrawQuad
         // fb0 = the pack (the output contract: visibility, bent normal fields, contact);
         // fb1 = the geometry it is for: linear depth (0: background) and the view
-        // normal's octahedral fields in [0, 1].
+        // normal's octahedral fields in [0, 1], and the frames its history holds, negative
+        // on what moves by itself.
         color_format: @Rgba16F
         // Raw writes, never blended over the old history.
         alpha_blend: false
@@ -1010,7 +1120,8 @@ script_mod! {
         // Current view -> previous view (rigid, column-major).
         u_previous_from_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         // x = the colour pack (DrawCortaoFilter's u_pack), y = the upsample follows the camera.
-        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.CortaoMovers
         frag: fragment_position()
         fb1: fragment_output(1, vec4f)
         depth_clip: 0.0
@@ -1036,17 +1147,22 @@ script_mod! {
             var result = current
             // What a chain that follows the camera learns of the frame before the depth's.
             var uncovered = 0.0
-            var stands = 0.0
+            var marks = 0.0
             self.fb1 = vec4(0.0, 0.0, 0.0, 1.0)
             if packed != 0u {
                 let depth = cortao_depth_unpack(packed, self.u_depth_code)
                 let normal_bits = asuint(self.normals_tex.sample_nearest(atlas_uv).x)
                 let normal = cortao_oct_decode(normal_bits)
                 let fields = vec2(f32((normal_bits >> 11u) & 2047u), f32(normal_bits & 2047u)) * (1.0 / 2047.0)
+                let motion = self.mover_at(uv)
+                let moves = motion.x < #(OBJECT_MOTION_MAX)
+                let rests = !moves && motion.x < #((OBJECT_MOTION_RESTS + OBJECT_MOTION_NONE) * 0.5)
+                if self.u_pack.y > 0.5 && self.mover_near(uv, depth).x < #(OBJECT_MOTION_MAX) { marks = 2.0 }
+                var frames = 1.0
                 if self.u_current.z > 0.0 {
                     let view = cortao_unproject_offset(uv, depth, self.u_unproject, self.u_current.x, self.u_current.y, vec3(0.0, 0.0, 0.0))
                     let q = (self.u_previous_from_view * vec4(view, 1.0)).xyz
-                    let expected = -q.z
+                    var expected = -q.z
                     if expected > 0.0 {
                         let projection = self.u_previous
                         var previous_uv = vec2(projection.x * q.x + self.u_previous_mode.x * q.y + projection.z,
@@ -1055,13 +1171,18 @@ script_mod! {
                             previous_uv = vec2(projection.x * q.x + self.u_previous_mode.x * q.y + projection.z * q.z,
                                                projection.y * q.y + projection.w * q.z) / expected
                         }
+                        if moves {
+                            previous_uv = uv + motion
+                            expected = depth
+                        }
                         if previous_uv.x >= 0.0 && previous_uv.y >= 0.0 && previous_uv.x <= 1.0 && previous_uv.y <= 1.0 {
                             let geometry = self.history_geometry_tex.sample_nearest(previous_uv)
                             let history_bits = 1065353216u | (u32(round(geometry.y * 2047.0)) << 11u) | u32(round(geometry.z * 2047.0))
                             // The surface it saw must face as this one does: a floor's history never
                             // lands on the side of a box that arrived over it, nor the reverse.
                             let turned = (self.u_previous_from_view * vec4(normal, 0.0)).xyz
-                            if self.u_pack.y > 0.5 {
+                            // Known movers take what they cast along in the upsample.
+                            if self.u_pack.y > 0.5 && self.u_movers.x < 0.5 {
                                 // What stood in front of this surface has moved off it, and so has
                                 // what casts the contact shadow it left here, which would lie
                                 // behind it by now. A static caster keeps its own (it touches the
@@ -1075,9 +1196,11 @@ script_mod! {
                                 // Did it stand still on the screen rather than in the world?
                                 let before = self.history_geometry_tex.sample_nearest(uv).x
                                 let still = abs(before - depth)
-                                if before > 0.0 && still < 0.02 * depth && abs(geometry.x - expected) > max(2.0 * still, 0.002 * depth) { stands = 2.0 }
+                                if before > 0.0 && still < 0.02 * depth && abs(geometry.x - expected) > max(2.0 * still, 0.002 * depth) { marks = 2.0 }
                             }
-                            if geometry.x > 0.0 && abs(geometry.x - expected) <= 0.05 * expected && dot(turned, cortao_oct_decode(history_bits)) > 0.8 {
+                            // A mover's history is its own, and the world's never a mover's.
+                            let same = rests || moves == (geometry.w < 0.0)
+                            if same && geometry.x > 0.0 && abs(geometry.x - expected) <= 0.05 * expected && dot(turned, cortao_oct_decode(history_bits)) > 0.8 {
                                 // The current 3x3 neighbourhood bounds what the history may say, per
                                 // channel: its mean within one deviation, inside its range. A contact
                                 // shadow left by a moved actor falls back in a frame; one noisy dark
@@ -1103,7 +1226,9 @@ script_mod! {
                                 low = max(low, mean - deviation)
                                 high = min(high, mean + deviation)
                                 let history = cortao_pack_contact(self.history_tex.sample_nearest(previous_uv))
-                                let weight = self.u_current.z
+                                let held = abs(geometry.w)
+                                let weight = min(self.u_current.z, held / (held + 1.0))
+                                frames = min(held + 1.0, 64.0)
                                 let old = cortao_pack_linear(history, colored)
                                 let kept = clamp(old, low, high)
                                 let linear = mix(mine, kept, vec4(weight, weight, weight, weight))
@@ -1119,8 +1244,9 @@ script_mod! {
                         }
                     }
                 }
-                result.w = mix(result.w, 1.0, uncovered) + stands
-                self.fb1 = vec4(depth, fields.x, fields.y, 1.0)
+                result.w = mix(result.w, 1.0, uncovered) + marks
+                if moves { frames = -frames }
+                self.fb1 = vec4(depth, fields.x, fields.y, frames)
             }
             self.fb0 = result
         }

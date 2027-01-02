@@ -321,6 +321,14 @@ impl LocalService {
         if self.policy.is_on_device() && request.route.is_some() {
             return Err(AssetAiError::Params("on-device speech cannot delegate a job to the fleet".into()));
         }
+        // Before anything is sent. Another hub may be asked to install the model, without a picture.
+        let named = request.route_domain.as_deref().and_then(Domain::parse);
+        let model = crate::registry::embedded_registry().find(&request.model).map(|spec| spec.domain);
+        let private = [Some(domain), named, model].into_iter().flatten().any(Domain::stays_on_this_machine);
+        let install = request.pull_only == Some(true) && !request.carries_media();
+        if private && !install && (request.route.is_some() || !crate::hub_order::is_loopback(&self.base_url)) {
+            return Err(AssetAiError::Params(format!("{} requests stay on this machine: not sent to {}", Domain::Face.as_str(), self.base_url)));
+        }
         let mut request_with_model = None;
         // A routed request leaves the choice to the receiving hub, which picks across the fleet
         // (its `route_domain` names the domain); that hub need not have a model of its own.

@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 const INLINE_SVG_HANDLE_BIT: u64 = 1 << 63;
 const MAX_RASTER_SIDE: u32 = 4096;
+/// The cache holds this much at most, whatever the hardware or the frame asks for.
 const MAX_CACHED_TEXELS: u64 = 64 * 1024 * 1024;
 
 /// Rendering tier chosen once when an SVG enters [`WebResourceStore`].
@@ -161,23 +162,28 @@ struct RasterLru<T> {
     order: BTreeMap<u64, RasterKey>,
     clock: u64,
     used: u64,
+    /// `clock` as the frame began: the entries used since are on screen.
+    frame: u64,
 }
 
 impl<T> Default for RasterLru<T> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), order: BTreeMap::new(), clock: 0, used: 0 }
+        Self { entries: HashMap::new(), order: BTreeMap::new(), clock: 0, used: 0, frame: 0 }
     }
 }
 
 impl<T> RasterLru<T> {
-    fn get_or_insert(&mut self, key: RasterKey, budget: u64, new: impl FnOnce() -> T) -> &mut T {
+    /// Past `budget` the entries go that this frame has not used, past `max` any.
+    fn get_or_insert(&mut self, key: RasterKey, budget: u64, max: u64, new: impl FnOnce() -> T) -> &mut T {
         self.clock += 1;
         if let Some((_, stamp)) = self.entries.get_mut(&key) {
             self.order.remove(stamp);
             *stamp = self.clock;
         } else {
             while self.used + texels(key) > budget {
-                let Some((_, victim)) = self.order.pop_first() else { break };
+                let Some((&stamp, &victim)) = self.order.first_key_value() else { break };
+                if stamp > self.frame && self.used + texels(key) <= max { break; }
+                self.order.remove(&stamp);
                 self.used -= texels(victim);
                 self.entries.remove(&victim);
             }
@@ -531,6 +537,7 @@ pub(crate) struct SvgRasterCache {
 
 impl SvgRasterCache {
     pub(crate) fn next_frame(&mut self, res: &WebResourceStore) {
+        self.lru.frame = self.lru.clock;
         if self.picture_gen == res.picture_gen && !self.resolving { return; }
         self.picture_gen = res.picture_gen;
         self.resolving = false;
@@ -582,7 +589,9 @@ impl SvgRasterCache {
         let px = (pw, ph);
         let key = (handle, source.generation, px);
         let defs = self.defs.as_ref().filter(|_| handle.0 & INLINE_SVG_HANDLE_BIT != 0).map(|d| &d.1);
-        let entry = self.lru.get_or_insert(key, MAX_CACHED_TEXELS, || {
+        // A raster is a texture of four bytes a texel.
+        let keep = (cx.hardware_budgets().texture_cache_bytes as u64 / 4).min(MAX_CACHED_TEXELS);
+        let entry = self.lru.get_or_insert(key, keep, MAX_CACHED_TEXELS, || {
             Entry::new(cx, &source.doc, defs.map(Arc::as_ref), px, self.has_fonts)
         });
         if entry.waiting {
@@ -623,15 +632,31 @@ mod tests {
     fn raster_lru_charges_texels_and_evicts_in_exact_draw_order() {
         let mut lru = RasterLru::default();
         let key = |n, side| (wt::SvgHandle(n), 1, (side, side));
-        for n in 0..100 { lru.get_or_insert(key(n, 1), 100, || ()); }
+        for n in 0..100 { lru.get_or_insert(key(n, 1), 100, 100, || ()); }
         assert_eq!((lru.entries.len(), lru.used), (100, 100));
-        lru.get_or_insert(key(0, 1), 100, || panic!("hit must not allocate"));
-        lru.get_or_insert(key(100, 9), 100, || ());
+        lru.get_or_insert(key(0, 1), 100, 100, || panic!("hit must not allocate"));
+        lru.get_or_insert(key(100, 9), 100, 100, || ());
         assert_eq!((lru.entries.len(), lru.used), (20, 100));
         assert!(lru.entries.contains_key(&key(0, 1)));
         assert!((1..=81).all(|n| !lru.entries.contains_key(&key(n, 1))));
         lru.retain(|(h, _, _), _| h.0 != 100);
         assert_eq!((lru.entries.len(), lru.order.len(), lru.used), (19, 19, 19));
+    }
+
+    #[test]
+    fn a_small_raster_budget_never_evicts_what_the_frame_draws() {
+        let mut lru = RasterLru::default();
+        let key = |n| (wt::SvgHandle(n), 1, (10, 10));
+        let mut frame = |pictures: std::ops::Range<u64>| {
+            lru.frame = lru.clock;
+            let mut drawn = 0;
+            for n in pictures { lru.get_or_insert(key(n), 300, 1000, || drawn += 1); }
+            (drawn, lru.entries.len(), lru.used)
+        };
+        assert_eq!(frame(0..8), (8, 8, 800), "a frame over the budget keeps all it shows");
+        assert_eq!(frame(0..8), (0, 8, 800), "and the next draws none of them again");
+        assert_eq!(frame(8..10), (2, 3, 300), "scrolled away, they make room");
+        assert_eq!(frame(10..22), (12, 10, 1000), "up to the most the cache ever holds");
     }
 
     #[test]

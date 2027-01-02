@@ -6,21 +6,27 @@ description = "Speech family: IndexTTS-2.5 + Kokoro speech synthesis engines (te
 license = "MIT"
 
 [features]
-default = ["whisper", "vad", "kokoro", "indextts"]
+default = ["whisper", "moonshine", "vad", "kokoro", "indextts", "voiceprint"]
 # Whisper speech-to-text (CPU SIMD / Metal / CUDA / Vulkan).
 whisper = []
+# Moonshine speech-to-text for short commands (one CPU thread).
+moonshine = ["dep:makepad-ai-cpu-matrix", "dep:makepad-micro-serde"]
 # Silero voice-activity detection.
 vad = []
 # Kokoro-82M text-to-speech (+ its G2P).
 kokoro = []
 # IndexTTS-2.5 character-voice text-to-speech (its kernels come from makepad-ai-sfx).
 indextts = ["dep:makepad-ai-common", "dep:makepad-ai-sfx"]
+# WeSpeaker ResNet34 speaker embedding and speaker matching (CPU).
+voiceprint = ["dep:makepad-ai-cpu-matrix", "dep:makepad-micro-serde"]
 # Precompile the Whisper ggml Metal library at build time (else runtime source compile).
 metal-precompile = []
 
 [dependencies]
 makepad-ai-common = { path = "../common", optional = true }
+makepad-ai-cpu-matrix = { path = "../../cpu_matrix", optional = true }
 makepad-ai-loader = { path = "../../loader" }
+makepad-micro-serde = { path = "../../../micro_serde", optional = true }
 # Only the IndexTTS modules use the SA3/MOSS/Woosh kernels (and so pull in ai-h3).
 makepad-ai-sfx = { path = "../sfx", optional = true }
 

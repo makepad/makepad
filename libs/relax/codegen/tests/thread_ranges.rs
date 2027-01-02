@@ -25,8 +25,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(p, n): acc = 0; i = 0; loop { v = if i < n { i += 1; p[i - 1] as u32 } else { NONE };
@@ -34,8 +33,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> Func {
     let mut f = Func::new("thread_ranges".into(), 0);
     let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, n];
-    f.rets = vec![Cls::I];
+    f.set_params([p, n]);
+    f.set_rets([Cls::I]);
     let v: Vec<VReg> = (0..16).map(|_| f.vreg(Cls::I)).collect();
     let (acc, i, val, w) = (v[0], v[1], v[2], v[3]);
     let b: Vec<u32> = (0..9).map(|_| f.block()).collect();
@@ -69,7 +68,7 @@ fn build() -> Func {
     push(&mut f, lb, Inst::IBinI(IOp::Mul, U64, v[8], acc, 31));
     push(&mut f, lb, Inst::IBin(IOp::Add, U64, acc, v[8], w));
     f.blocks[lb as usize].term = Term::Jump(b[1]);
-    f.blocks[b[8] as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b[8] as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }

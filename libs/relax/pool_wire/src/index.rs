@@ -293,12 +293,19 @@ impl<'a> Identity<'a> {
     /// Domain separator of the compiler's input certificate.
     pub const CERT_DOMAIN: &'static [u8] = b"relax-inputs-v1\0";
 
-    pub fn encoded_len(&self) -> usize { Digest32::LEN + 2 + 8 + self.payload.len() }
+    pub const HEAD_LEN: usize = Digest32::LEN + 2 + 8;
+
+    pub fn encoded_len(&self) -> usize { Self::HEAD_LEN + self.payload.len() }
+
+    /// The caller appends exactly `len` payload bytes, possibly in several pieces.
+    pub fn encode_header(namespace: Digest32, tag: u16, len: usize, w: &mut impl WireWriter) -> Result<(), WireError> {
+        w.put(&namespace.0)?;
+        w.put_u16(tag)?;
+        w.put_u64(len as u64)
+    }
 
     pub fn encode(&self, w: &mut impl WireWriter) -> Result<(), WireError> {
-        w.put(&self.namespace.0)?;
-        w.put_u16(self.tag)?;
-        w.put_u64(self.payload.len() as u64)?;
+        Self::encode_header(self.namespace, self.tag, self.payload.len(), w)?;
         w.put(self.payload)
     }
 

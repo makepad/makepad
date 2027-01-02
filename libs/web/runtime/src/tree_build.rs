@@ -213,9 +213,10 @@ pub(crate) const BASE_SHEETS: usize = 2;
 /// Base style engine shared by document rendering, child-iframe CSSOM, and iframe a11y:
 /// UA stylesheet + constant carousel UA rules + the document's presentational hints.
 pub(crate) fn base_style_engine(hints: &Stylesheet) -> StyleEngine {
+    static CAROUSEL_SHEET: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
     let mut engine = StyleEngine::new();
     engine.add_author_stylesheet_with_source(
-        parse_stylesheet(carousel::CAROUSEL_UA_CSS),
+        CAROUSEL_SHEET.get_or_init(|| parse_stylesheet(carousel::CAROUSEL_UA_CSS)).clone(),
         makepad_web_css::RuleOriginKind::PresentationalHint,
     );
     crate::view_transitions_css::add_ua_rules(&mut engine);
@@ -398,12 +399,10 @@ fn table_hint_css(dom: &Dom, doc: NodeId) -> String {
             if matches!(value.as_str(), "top" | "middle" | "bottom" | "baseline") &&
                 matches!(tag, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot") {
                 let base = format!("{tag}[valign=\"{raw}\"]");
-                let mut selectors = vec![base.clone()];
-                if !matches!(tag, "td" | "th") {
-                    let row = if tag == "tr" { base } else { format!("{base}>tr:not([valign])") };
-                    for cell in ["td", "th"] { selectors.push(format!("{row}>{cell}:not([valign])")) }
-                }
-                rules.insert(format!(":where({}){{vertical-align:{value}}}", selectors.join(",")));
+                let row = if tag == "tr" { "" } else { ">tr:not([valign])" };
+                rules.insert(if matches!(tag, "td" | "th") { format!(":where({base}){{vertical-align:{value}}}") } else {
+                    format!(":where({base},{base}{row}>td:not([valign]),{base}{row}>th:not([valign])){{vertical-align:{value}}}")
+                });
             }
         }
     }
@@ -855,50 +854,50 @@ impl Pictures {
         build_images::scale_by_density(size, self.densities.get(&img).copied().unwrap_or(1.0))
     }
 
-    fn resolve_svg_bg_sizes(&self, images: &[BackgroundImage], sizes: &mut Vec<BackgroundSize>) {
-        let mut adjusted = false;
-        let mut next: Vec<BackgroundSize> = Vec::new();
+    /// `sizes` (not empty) by layer, with those of SVG images without a natural size or ratio adapted;
+    /// None when they stay as they are.
+    fn svg_bg_sizes(&self, images: &[BackgroundImage], sizes: &[BackgroundSize]) -> Option<Vec<BackgroundSize>> {
+        let mut next: Option<Vec<BackgroundSize>> = None;
         for (i, img) in images.iter().enumerate() {
-            let cur = sizes.get(i % sizes.len().max(1)).cloned().unwrap_or(BackgroundSize::Auto);
-            let mut out = cur.clone();
+            let cur = &sizes[i % sizes.len()];
+            let mut fitted = None;
             if let BackgroundImage::Url(url) = img {
                 if let Some(ImageState::Svg { intrinsic, .. }) = self.background_urls.get(url).map(|&idx| self.states[idx]) {
                     if intrinsic.abs_w.is_none() && intrinsic.abs_h.is_none() && intrinsic.has_viewbox {
                         if matches!(cur, BackgroundSize::Auto | BackgroundSize::Explicit(LengthOrAuto::Auto, LengthOrAuto::Auto)) {
-                            out = BackgroundSize::Contain;
+                            fitted = Some(BackgroundSize::Contain);
                         }
                     } else if !intrinsic.has_viewbox && (intrinsic.abs_w.is_none() || intrinsic.abs_h.is_none()) {
-                        let full = LengthOrAuto::Length(LengthPercentage::Percent(100.0));
-                        let iw = intrinsic.abs_w.map_or(full.clone(), LengthOrAuto::px);
-                        let ih = intrinsic.abs_h.map_or(full.clone(), LengthOrAuto::px);
-                        out = match cur.clone() {
-                            BackgroundSize::Cover | BackgroundSize::Contain => BackgroundSize::Explicit(full.clone(), full),
-                            BackgroundSize::Auto => BackgroundSize::Explicit(iw, ih),
-                            BackgroundSize::Explicit(w, h) => BackgroundSize::Explicit(
-                                if w == LengthOrAuto::Auto { iw } else { w },
-                                if h == LengthOrAuto::Auto { ih } else { h },
-                            ),
-                        };
+                        let full = || LengthOrAuto::Length(LengthPercentage::Percent(100.0));
+                        let side = |natural: Option<f32>| natural.map_or_else(full, LengthOrAuto::px);
+                        let given = |set: &LengthOrAuto, natural| if *set == LengthOrAuto::Auto { side(natural) } else { set.clone() };
+                        fitted = Some(match cur {
+                            BackgroundSize::Cover | BackgroundSize::Contain => BackgroundSize::Explicit(full(), full()),
+                            BackgroundSize::Auto => BackgroundSize::Explicit(side(intrinsic.abs_w), side(intrinsic.abs_h)),
+                            BackgroundSize::Explicit(w, h) => BackgroundSize::Explicit(given(w, intrinsic.abs_w), given(h, intrinsic.abs_h)),
+                        });
                     }
                 }
             }
-            if out != cur {
-                if !adjusted {
-                    adjusted = true;
-                    next = (0..i).map(|j| sizes.get(j % sizes.len().max(1)).cloned().unwrap_or(BackgroundSize::Auto)).collect();
-                }
-            }
-            if adjusted {
-                next.push(out);
+            if let Some(fitted) = fitted.filter(|fitted| fitted != cur) {
+                next.get_or_insert_with(|| sizes.iter().cycle().take(i).cloned().collect()).push(fitted);
+            } else if let Some(next) = &mut next {
+                next.push(cur.clone());
             }
         }
-        if adjusted {
-            *sizes = next;
-        }
+        next
     }
 
     pub(crate) fn used_style(&self, style: &ComputedStyle) -> ComputedStyle {
         self.resolve_style(style).into_owned()
+    }
+
+    /// [`Self::used_style`] of a shared style, which is that style itself when nothing in it changes.
+    fn shared_used_style(&self, style: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+        match self.resolve_style(style) {
+            Cow::Owned(used) if used != **style => Arc::new(used),
+            _ => Arc::clone(style),
+        }
     }
 
     fn resolve_style<'a>(&self, style: &'a ComputedStyle) -> Cow<'a, ComputedStyle> {
@@ -937,27 +936,25 @@ impl Pictures {
             }
             self.resolve_image_fallbacks(bs, style);
             let paint = bs.paint_mut();
-            self.resolve_svg_bg_sizes(&paint.background_images, &mut paint.background_sizes);
+            if let Some(sizes) = self.svg_bg_sizes(&paint.background_images, &paint.background_sizes) { paint.background_sizes = sizes.into(); }
         }
         // Mask layers are images like background layers and share their table.
         let mask_urls = bs.fx.mask.as_ref().is_some_and(|mask| has_url(&mask.images));
         if let Some(mask) = if mask_urls { bs.fx_mut().mask.as_mut() } else { None } {
             let mask = std::sync::Arc::make_mut(mask);
             mask.pictures = mask.images.iter().map(picture).collect();
-            self.resolve_svg_bg_sizes(&mask.images, &mut mask.sizes);
+            if let Some(sizes) = self.svg_bg_sizes(&mask.images, &mask.sizes) { mask.sizes = sizes; }
             self.resolve_remote_svg_masks(mask);
         }
         self.resolve_remote_svg_clip(bs);
         self.resolve_remote_svg_filter(bs);
         // `::first-letter` and `::first-line` keep their own styles on the block's: their
         // layers resolve the same way.
-        if let Some(letter) = bs.first_letter.clone().filter(|l| shows(l)) {
-            bs.first_letter = Some(std::sync::Arc::new(self.used_style(&letter)));
+        if let Some(letter) = bs.first_letter.as_ref().filter(|l| shows(l)) {
+            bs.first_letter = Some(self.shared_used_style(letter));
         }
-        if let Some(line) = bs.ext.as_ref().and_then(|e| e.first_line.clone()).filter(|l| shows(l)) {
-            let line = std::sync::Arc::new(self.used_style(&line));
-            if let Some(ext) = bs.ext.as_mut() { ext.first_line = Some(line); }
-        }
+        let line = bs.ext.as_ref().and_then(|e| e.first_line.as_ref()).filter(|l| shows(l)).map(|l| self.shared_used_style(l));
+        if let (Some(line), Some(ext)) = (line, bs.ext.as_mut()) { ext.first_line = Some(line); }
         // An `outside` marker's `list-style-image` (CSS Lists 3 §3.2), for the marker painter.
         if bs.display == Display::ListItem {
             if let Some(picture) = self.marker_picture(style, None) {
@@ -1143,21 +1140,19 @@ impl<'a> Builder<'a> {
         };
         // A string marker is the whole marker: like `content`, it gets no gap before the item.
         let from_content = from_content || matches!(item.inherited.list_style_type, makepad_web_css::ListStyleType::Custom(_));
-        let style = style.map(|s| {
-            let used = self.cx.pictures.used_style(s);
-            if used == **s { Arc::clone(s) } else { Arc::new(used) }
-        });
+        let style = style.map(|s| self.cx.pictures.shared_used_style(s));
         Some(Box::new(MarkerInput { text, style, from_content }))
     }
 
     /// The `::backdrop` box of an element in the top layer (CSS Position 4 §4.2). It comes just
     /// before its element, so that it paints right below it in top-layer order.
     fn backdrop(&mut self, owner: NodeId) -> Option<LayoutInputNode> {
-        let style = self.cx.styles.elements.get(&owner)?.box_style.ext.as_deref()?.backdrop.clone()?;
+        let styles = self.cx.styles;
+        let style = styles.elements.get(&owner)?.box_style.ext.as_deref()?.backdrop.as_ref()?;
         if style.box_style.display == Display::None { return None; }
         let id = self.generated_id(owner);
         self.pseudo_boxes.entry(owner).or_default()[crate::pseudo_element_js::BACKDROP_SLOT] = Some(id);
-        Some(element_node(id, "::backdrop", self.cx.pictures.used_style(&style), Vec::new(), Replacement::default(), None))
+        Some(element_node(id, "::backdrop", self.cx.pictures.shared_used_style(style), Vec::new(), Replacement::default(), None))
     }
 
     fn pseudo(&mut self, owner: NodeId, tag: &str, style: &ComputedStyle, depth: u32) -> Option<LayoutInputNode> {
@@ -1422,11 +1417,27 @@ fn element_node(
 ) -> LayoutInputNode {
     LayoutInputNode::Element {
         id,
-        tag: tag.to_string(),
+        tag: tag.into(),
         style: style.into(),
         children,
         table_span: TableSpan::ONE,
         replaced: replacement,
         marker,
     }
+}
+
+#[test]
+fn a_style_that_pictures_leave_alone_is_shared() {
+    let mut pictures = Pictures::default();
+    let mut style = ComputedStyle::default();
+    let plain = Arc::new(style.clone());
+    assert!(Arc::ptr_eq(&pictures.shared_used_style(&plain), &plain));
+
+    pictures.states.push(ImageState::Raster { handle: ImageHandle(4), size: Size::new(10., 6.) });
+    pictures.background_urls.insert("l.png".into(), 0);
+    style.box_style.paint_mut().background_images = vec![BackgroundImage::Url("l.png".into())];
+    let pictured = Arc::new(style);
+    let used = pictures.shared_used_style(&pictured);
+    assert!(!Arc::ptr_eq(&used, &pictured));
+    assert_eq!(*used, pictures.used_style(&pictured));
 }

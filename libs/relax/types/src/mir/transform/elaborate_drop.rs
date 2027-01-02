@@ -23,8 +23,9 @@ impl Unwind {
 pub(crate) trait DropElaborator {
     fn drop_style(&self, path: usize, mode: DropFlagMode) -> DropStyle;
     fn drop_flag(&self, path: usize) -> Option<Local>;
-    fn clear_drop_flag(&self, patch: &mut MirPatch, loc: Location, path: usize, mode: DropFlagMode);
-    fn subpath(&self, path: usize, projection: &PlaceElem) -> Option<usize>;
+    fn clear_drop_flag(&self, patch: &mut MirPatch, arena: &mut MirArena, loc: Location, path: usize, mode: DropFlagMode);
+    /// `projs` holds the move paths' places.
+    fn subpath(&self, projs: &ProjTable, path: usize, projection: &PlaceElem) -> Option<usize>;
 }
 #[derive(Clone)]
 pub(crate) struct DropSite {
@@ -35,25 +36,27 @@ pub(crate) struct DropSite {
     pub source: SourceInfo,
 }
 pub(crate) struct DropCtxt<'a> {
-    pub body: &'a Body,
+    /// The body's locals and arena: new nodes and projections are appended to the arena.
+    pub decls: &'a LocalDecls,
+    pub arena: &'a mut MirArena,
     pub provider: &'a dyn DropProvider,
     pub elaborator: &'a dyn DropElaborator,
     pub patch: &'a mut MirPatch,
 }
-pub(crate) fn integer(ty: TyId, bits: u128, size: u8, span: Span) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span, user_ty: None,
-        const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), ty) }))
+pub(crate) fn integer(arena: &mut MirArena, ty: TyId, bits: u128, size: u8, span: Span) -> Operand {
+    arena.constant(ConstOperand { span, user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::int(bits, size)), ty) })
 }
-pub(crate) fn function(provider: &dyn DropProvider, def: DefId, args: Vec<TyId>, span: Span) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span, user_ty: None,
-        const_: Const::Val(ConstValue::ZeroSized, provider.tcx().tys.intern(TyKind::FnDef(def, provider.tcx().tys.mk_list(&args), crate::types::RegionArgsId::EMPTY))) }))
+pub(crate) fn function(arena: &mut MirArena, provider: &dyn DropProvider, def: DefId, args: &[TyId], span: Span) -> Operand {
+    let tys = &provider.tcx().tys;
+    arena.constant(ConstOperand { span, user_ty: None,
+        const_: Const::Val(ConstValue::ZeroSized, tys.intern(TyKind::FnDef(def, tys.mk_list(args), crate::types::RegionArgsId::EMPTY))) })
 }
 impl DropCtxt<'_> {
-    /// `place` projected by `elem`, in the patch's projection table.
-    fn project(&mut self, place: &Place, elem: PlaceElem) -> Place { self.patch.projs.project_place(*place, elem) }
+    /// `place` projected by `elem`, in the body's projection table.
+    fn project(&mut self, place: &Place, elem: PlaceElem) -> Place { self.arena.projs.project_place(*place, elem) }
     fn ty(&self, place: &Place) -> Result<TyId, DropError> {
-        let mut ty = PlaceTy::from_ty(self.patch.local_ty(self.body, place.local));
-        for elem in self.patch.projs.elems(place.proj) {
+        let mut ty = PlaceTy::from_ty(self.patch.local_ty(self.decls, place.local));
+        for elem in self.arena.projs.elems(place.proj) {
             ty = ty.projection_ty(self.provider.tcx(), elem).ok_or(DropError::InvalidMir("invalid drop place"))?;
         }
         Ok(ty.ty)
@@ -61,16 +64,19 @@ impl DropCtxt<'_> {
     fn block(&mut self, site: &DropSite, unwind: Unwind, statements: Vec<Statement>, term: TerminatorKind) -> BasicBlock {
         self.patch.block(site.source, unwind.cleanup(), statements, term)
     }
-    fn assign(&self, site: &DropSite, place: Place, value: Rvalue) -> Statement {
-        Statement { source_info: site.source, kind: StatementKind::Assign(place, value) }
+    fn assign(&mut self, site: &DropSite, place: Place, value: Rvalue) -> Statement {
+        Statement { source_info: site.source, kind: self.arena.assign(place, value) }
     }
     fn temp(&mut self, site: &DropSite, ty: TyId) -> Place { Place::local(self.patch.temp(ty, site.source)) }
     fn goto(&mut self, site: &DropSite, target: BasicBlock, unwind: Unwind) -> BasicBlock {
         self.block(site, unwind, Vec::new(), TerminatorKind::Goto { target })
     }
     fn drop_block(&mut self, site: &DropSite, target: BasicBlock, unwind: Unwind) -> BasicBlock {
-        self.block(site, unwind, Vec::new(), TerminatorKind::Drop {
-            place: site.place.clone(), target, unwind: unwind.action(), replace: false })
+        let kind = self.drop_term(site.place, target, unwind);
+        self.block(site, unwind, Vec::new(), kind)
+    }
+    fn drop_term(&mut self, place: Place, target: BasicBlock, unwind: Unwind) -> TerminatorKind {
+        self.arena.drop_term(DropTerm { place, target, unwind: unwind.action(), replace: false })
     }
     fn flag_test(&mut self, site: &DropSite, on_set: BasicBlock, on_unset: BasicBlock, unwind: Unwind) -> BasicBlock {
         match self.elaborator.drop_style(site.path, DropFlagMode::Shallow) {
@@ -78,16 +84,15 @@ impl DropCtxt<'_> {
             DropStyle::Static => on_set,
             DropStyle::Conditional | DropStyle::Open => {
                 let flag = self.elaborator.drop_flag(site.path).expect("conditional drop without flag");
-                self.block(site, unwind, Vec::new(), TerminatorKind::SwitchInt {
-                    discr: Operand::Copy(Place::local(flag)),
-                    targets: SwitchTargets { values: vec![0], targets: vec![on_unset], otherwise: on_set } })
+                let kind = self.arena.switch_int(Operand::Copy(Place::local(flag)), [0], [on_unset], on_set);
+                self.block(site, unwind, Vec::new(), kind)
             }
         }
     }
     fn reset(&mut self, site: &DropSite, mode: DropFlagMode, succ: BasicBlock, unwind: Unwind) -> BasicBlock {
         if unwind.cleanup() { return succ; }
         let bb = self.goto(site, succ, unwind);
-        self.elaborator.clear_drop_flag(self.patch, Location { block: bb, statement_index: 0 }, site.path, mode);
+        self.elaborator.clear_drop_flag(self.patch, self.arena, Location { block: bb, statement_index: 0 }, site.path, mode);
         bb
     }
     fn complete(&mut self, site: &DropSite) -> BasicBlock {
@@ -97,8 +102,7 @@ impl DropCtxt<'_> {
     pub fn elaborate(&mut self, site: &DropSite, bb: BasicBlock) -> Result<(), DropError> {
         let kind = match self.elaborator.drop_style(site.path, DropFlagMode::Deep) {
             DropStyle::Dead => TerminatorKind::Goto { target: site.succ },
-            DropStyle::Static => TerminatorKind::Drop { place: site.place.clone(), target: site.succ,
-                unwind: site.unwind.action(), replace: false },
+            DropStyle::Static => self.drop_term(site.place, site.succ, site.unwind),
             DropStyle::Conditional => TerminatorKind::Goto { target: self.complete(site) },
             DropStyle::Open => TerminatorKind::Goto { target: self.open(site)? },
         };
@@ -139,7 +143,7 @@ impl DropCtxt<'_> {
             let field = FieldIdx(i as u32);
             let ty = self.provider.field_ty(ty, variant, field)?;
             let elem = PlaceElem::Field(field, ty);
-            fields.push((self.project(base, elem), self.elaborator.subpath(path, &elem)));
+            fields.push((self.project(base, elem), self.elaborator.subpath(&self.arena.projs, path, &elem)));
         }
         Ok(fields)
     }
@@ -159,15 +163,17 @@ impl DropCtxt<'_> {
         let prog = self.provider.program();
         let method = *prog.traits[prog.def(drop_trait).sub as usize].first()
             .ok_or(DropError::InvalidMir("missing Drop method"))?;
-        let func = function(self.provider, method, vec![ty], site.source.span);
+        let func = function(self.arena, self.provider, method, &[ty], site.source.span);
         let ref_ty = self.provider.tcx().tys.intern(TyKind::Ref(true, ty, crate::types::RegionId::ERASED));
         let receiver = self.temp(site, ref_ty);
         let unit = self.temp(site, self.provider.tcx().tys.unit);
         let stmt = self.assign(site, receiver.clone(), Rvalue::Ref(Region::ERASED,
             BorrowKind::Mut { kind: MutBorrowKind::Default }, site.place.clone()));
-        Ok(self.block(site, unwind, vec![stmt], TerminatorKind::Call { func, args: vec![Operand::Move(receiver)],
+        let term = CallTerm { func, args: self.arena.operands([Operand::Move(receiver)]),
             destination: unit, target: Some(succ), unwind: unwind.action(), call_source: CallSource::Misc,
-            fn_span: site.source.span, arg_spans: vec![site.source.span] }))
+            fn_span: site.source.span, arg_spans: self.arena.spans([site.source.span]) };
+        let kind = self.arena.call(term);
+        Ok(self.block(site, unwind, vec![stmt], kind))
     }
     /// Relax's OwnedBox contract is field 0 = NonNull<T>, without rustc's Unique
     /// wrapper. This is a fixed library ABI, never inferred by walking field shapes.
@@ -178,7 +184,7 @@ impl DropCtxt<'_> {
         let ptr_ty = self.provider.tcx().tys.intern(TyKind::Ptr(false, inner));
         let ptr = self.temp(site, ptr_ty);
         let interior = self.project(&ptr, PlaceElem::Deref);
-        let path = self.elaborator.subpath(site.path, &PlaceElem::Deref);
+        let path = self.elaborator.subpath(&self.arena.projs, site.path, &PlaceElem::Deref);
         let drop = if self.provider.needs_drop(inner)? { self.subdrop(site, &interior, path, succ, unwind)? } else { succ };
         let stmt = self.assign(site, ptr, Rvalue::Cast(CastKind::Transmute, Operand::Copy(storage), ptr_ty));
         Ok(self.block(site, unwind, vec![stmt], TerminatorKind::Goto { target: drop }))
@@ -211,7 +217,7 @@ impl DropCtxt<'_> {
         for (i, variant) in adt.variants.iter().enumerate() {
             let v = VariantIdx(i as u32);
             let elem = PlaceElem::Downcast(None, v);
-            if let Some(path) = self.elaborator.subpath(site.path, &elem) {
+            if let Some(path) = self.elaborator.subpath(&self.arena.projs, site.path, &elem) {
                 let base = self.project(&site.place, elem);
                 let fields = self.fields(ty, Some(v), &base, path, variant.fields.len())?;
                 values.push(adt.discriminant_for_variant(self.provider.tcx(), self.provider.program(), i as u32).ok_or(DropError::InvalidMir("invalid drop variant"))?.val);
@@ -248,8 +254,8 @@ impl DropCtxt<'_> {
         let discr = self.temp(site, ty);
         let stmt = self.assign(site, discr.clone(), Rvalue::Discriminant(site.place.clone()));
         let otherwise = blocks.pop().unwrap();
-        let switch = self.block(site, unwind, vec![stmt], TerminatorKind::SwitchInt {
-            discr: Operand::Move(discr), targets: SwitchTargets { values: values.to_vec(), targets: blocks, otherwise } });
+        let kind = self.arena.switch_int(Operand::Move(discr), values.iter().copied(), blocks, otherwise);
+        let switch = self.block(site, unwind, vec![stmt], kind);
         self.flag_test(site, switch, succ, unwind)
     }
     /// Save the element pointer and advance before Drop: cleanup starts at the
@@ -260,24 +266,24 @@ impl DropCtxt<'_> {
         let ptr = self.temp(site, ptr_ty);
         let done = self.temp(site, tcx.tys.bool_);
         let cur_place = Place::local(cur);
-        let one = integer(tcx.tys.usize_, 1, 8, site.source.span);
+        let one = integer(self.arena, tcx.tys.usize_, 1, 8, site.source.span);
         let element = self.project(&site.place, PlaceElem::Index(cur));
         let statements = vec![
             self.assign(site, ptr, Rvalue::RawPtr(RawPtrKind::Mut, element)),
-            self.assign(site, cur_place.clone(), Rvalue::BinaryOp(BinOp::Add, Box::new((Operand::Move(cur_place.clone()), one)))),
+            self.assign(site, cur_place.clone(), Rvalue::BinaryOp(BinOp::Add, (Operand::Move(cur_place.clone()), one))),
         ];
         let drop = self.block(site, unwind, statements, TerminatorKind::Unreachable);
         let compare = self.assign(site, done.clone(), Rvalue::BinaryOp(BinOp::Eq,
-            Box::new((Operand::Copy(cur_place), Operand::Copy(Place::local(len))))));
-        let head = self.block(site, unwind, vec![compare], TerminatorKind::SwitchInt {
-            discr: Operand::Move(done), targets: SwitchTargets { values: vec![0], targets: vec![drop], otherwise: succ } });
+            (Operand::Copy(cur_place), Operand::Copy(Place::local(len)))));
+        let switch = self.arena.switch_int(Operand::Move(done), [0], [drop], succ);
+        let head = self.block(site, unwind, vec![compare], switch);
         let pointee = self.project(&ptr, PlaceElem::Deref);
-        self.patch.terminator(drop, TerminatorKind::Drop { place: pointee, target: head,
-            unwind: unwind.action(), replace: false });
+        let kind = self.drop_term(pointee, head, unwind);
+        self.patch.terminator(drop, kind);
         head
     }
     fn slice(&mut self, site: &DropSite, elem: TyId) -> Result<BasicBlock, DropError> {
-        if self.patch.projs.elems(site.place.proj) != [PlaceElem::Deref] { return Err(DropError::InvalidMir("slice shim dropee must be a pointer dereference")); }
+        if self.arena.projs.elems(site.place.proj) != [PlaceElem::Deref] { return Err(DropError::InvalidMir("slice shim dropee must be a pointer dereference")); }
         let usize_ty = self.provider.tcx().tys.usize_;
         let len = self.patch.temp(usize_ty, site.source);
         let cur = self.patch.temp(usize_ty, site.source);
@@ -286,9 +292,10 @@ impl DropCtxt<'_> {
             Unwind::InCleanup => Unwind::InCleanup,
         };
         let head = self.drop_loop(site, elem, cur, len, site.succ, unwind);
+        let zero = integer(self.arena, usize_ty, 0, 8, site.source.span);
         let statements = vec![
             self.assign(site, Place::local(len), Rvalue::UnaryOp(UnOp::PtrMetadata, Operand::Copy(Place::local(site.place.local)))),
-            self.assign(site, Place::local(cur), Rvalue::Use(integer(usize_ty, 0, 8, site.source.span))),
+            self.assign(site, Place::local(cur), Rvalue::Use(zero)),
         ];
         let entry = self.block(site, unwind, statements, TerminatorKind::Goto { target: head });
         let reset = self.reset(site, DropFlagMode::Deep, entry, unwind);
@@ -299,15 +306,16 @@ impl DropCtxt<'_> {
         if let Some(size) = size {
             let mut fields = Vec::new(); let mut start = 0; let mut found = false;
             for offset in 0..size {
-                let projection = PlaceElem::ConstantIndex { offset, min_length: size, from_end: false };
-                if let Some(path) = self.elaborator.subpath(site.path, &projection) {
-                    if start < offset { fields.push((self.project(&site.place, PlaceElem::Subslice { from: start, to: offset, from_end: false }), None)); }
+                // An element no place can name has no move path either.
+                let Some(projection) = PlaceElem::try_constant_index(offset, size, false) else { continue };
+                if let Some(path) = self.elaborator.subpath(&self.arena.projs, site.path, &projection) {
+                    if start < offset { fields.push((self.project(&site.place, PlaceElem::subslice(start, offset, false)), None)); }
                     fields.push((self.project(&site.place, projection), Some(path)));
                     start = offset + 1; found = true;
                 }
             }
             if found {
-                if start < size { fields.push((self.project(&site.place, PlaceElem::Subslice { from: start, to: size, from_end: false }), None)); }
+                if start < size { fields.push((self.project(&site.place, PlaceElem::subslice(start, size, false)), None)); }
                 // rustc:1167 reverses these partitions before building the ladder.
                 fields.reverse();
                 let succ = self.reset(site, DropFlagMode::Shallow, site.succ, site.unwind);

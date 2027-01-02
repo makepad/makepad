@@ -2,7 +2,6 @@
 
 //! `GPUCommandEncoder`, `GPUCommandBuffer`, and shared pass bind-group helpers.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use makepad_js::error::JsResult;
@@ -12,7 +11,7 @@ use makepad_web_types::gpu_types::{check_texture_region, mip_extent};
 use makepad_web_types::{
     GpuBufferUsage, GpuColorAttachment, GpuCommand, GpuDepthStencilAttachment, GpuError, GpuLoadOp,
     GpuRenderTarget, GpuResourceBinding, GpuStoreOp, GpuTextureAspect, GpuTextureCopyEndpoint,
-    GpuTextureCopyOp, GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, GpuTextureViewDimension,
+    GpuTextureCopyOp, GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, GpuTextureViewDimension, HandleSlab,
 };
 
 use crate::adapter_device::record_device_error;
@@ -110,7 +109,7 @@ pub(crate) fn encoder_call(
 fn record_command(
     cx: &mut JsContext<'_>,
     id: u64,
-    build: impl FnOnce(u64, &HashMap<u64, BufferState>, &HashMap<u64, QuerySetState>) -> Result<GpuCommand, String>,
+    build: impl FnOnce(u64, &HandleSlab<BufferState>, &HandleSlab<QuerySetState>) -> Result<GpuCommand, String>,
 ) -> JsResult<JsValue> {
     encoder_call(cx, |s| {
         let enc = s.command_encoders.get_mut(&id)?;
@@ -207,7 +206,7 @@ impl ProgrammableBindings {
     }
 
     pub fn set_group(&mut self, index: u32, group: Option<u64>, offsets: Vec<u32>, device: u64,
-        groups: &HashMap<u64, BindGroupState>) -> Result<(), String>
+        groups: &HandleSlab<BindGroupState>) -> Result<(), String>
     {
         let slot = self.groups.get_mut(index as usize).ok_or_else(|| format!("Bind group index {index} >= maxBindGroups"))?;
         if let Some(id) = group {
@@ -222,7 +221,7 @@ impl ProgrammableBindings {
         Ok(())
     }
 
-    pub fn check(&mut self, groups: &HashMap<u64, BindGroupState>, layouts: &HashMap<u64, BindGroupLayoutState>) -> Result<(), String> {
+    pub fn check(&mut self, groups: &HandleSlab<BindGroupState>, layouts: &HandleSlab<BindGroupLayoutState>) -> Result<(), String> {
         if self.checked { return Ok(()) }
         let Some(pipeline) = &self.pipeline else { return Err("A pipeline must be set before drawing or dispatching".into()) };
         for (index, entries) in pipeline.entries.iter().enumerate() {
@@ -242,7 +241,7 @@ impl ProgrammableBindings {
         Ok(())
     }
 
-    pub fn flush(&mut self, groups: &HashMap<u64, BindGroupState>) -> Option<Vec<GpuResourceBinding>> {
+    pub fn flush(&mut self, groups: &HandleSlab<BindGroupState>) -> Option<Vec<GpuResourceBinding>> {
         if !self.dirty { return None }
         self.dirty = false;
         let mut out = Vec::new();

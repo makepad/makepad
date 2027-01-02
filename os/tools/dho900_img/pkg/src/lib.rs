@@ -9,7 +9,8 @@
 //!   streamed from a file.
 //! - `entries`: content checks for the well-known entries, shared by `dho900-img` and the
 //!   desktop installer.
-//! - `jit_cache`: `jit-cache.pack`, the warm Relax JIT cache a release can carry for `/cache`.
+//! - `jit_cache`: the warm Relax JIT cache a release can carry for `/cache`: an `MKPPOOL3`
+//!   archive of its apps, or an `MKPBDL01` bundle of CodeDB generations.
 //!
 //! Zero external crates; SHA-256 is the core crate's.
 

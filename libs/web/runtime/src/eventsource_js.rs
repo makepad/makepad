@@ -213,22 +213,15 @@ fn chunk(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 fn fire(cx: &mut JsContext, t: JsValue, kind: &str, message: Option<(&str, &str)>) -> JsResult<()> {
     let event = with_host(cx, |vm, h| {
-        let class = if message.is_some() { "MessageEvent" } else { "Event" };
         vm.check_string_len(kind.len())?;
-        let (_, ev) = h.new_event(vm, class, LiveEvent::new(kind, false, false, JsValue::NULL));
         if let Some((text, origin)) = message {
             vm.check_string_len(text.len())?;
-            let obj = ev.as_obj().unwrap();
             let text = vm.new_string(text);
-            let origin = vm.new_string(origin);
-            let last = internal(vm, t, LAST_ID);
-            let ports = JsValue::from_obj(vm.new_array(vec![]));
-            for (key, value) in [("data", text), ("origin", origin), ("lastEventId", last),
-                ("source", JsValue::NULL), ("ports", ports)] {
-                field(vm, obj, key, value);
-            }
+            let mut fields = events_js::MessageFields::received(vm, text, origin, JsValue::NULL, &[]);
+            fields.last_event_id = internal(vm, t, LAST_ID);
+            return Ok(h.new_message_event(vm, kind, fields).1);
         }
-        Ok(ev)
+        Ok(h.new_event(vm, "Event", LiveEvent::new(kind, false, false, JsValue::NULL)).1)
     })?;
     events_js::dispatch(cx, t, event).map(|_| ())
 }

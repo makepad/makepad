@@ -4,7 +4,7 @@
 use super::super::timer;
 use super::apple_hw::{self, Regs, Result};
 use super::apple_m0_contract::{
-    recovery_seconds, wdt_recovery_writes, wdt_reset_writes, WDT_RECOVERY_CHANNEL, WDT_RECOVERY_MAX_SECS, WDT_RECOVERY_SECS,
+    recovery_seconds, wdt_recovery_writes, wdt_reset_writes, GpuDeadline, WDT_RECOVERY_CHANNEL, WDT_RECOVERY_MAX_SECS, WDT_RECOVERY_SECS,
 };
 use core::arch::asm;
 use core::fmt::{self, Write};
@@ -78,22 +78,26 @@ pub fn arm_recovery(secs: u32) -> bool {
     armed
 }
 
+/// The last pass of `apple-svc`. `apple-house` feeds WD1, so it must vouch for that thread too.
+static SERVICE_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static UI_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static STORE_PROGRESS: AtomicU64 = AtomicU64::new(0);
-static GPU_STARTED: AtomicU64 = AtomicU64::new(u64::MAX);
+static GPU: GpuDeadline = GpuDeadline::new();
 
-// The hardware bridge holds one scanout across its passes until present or cancel.
-// Retrying a busy acquire must not renew the deadline.
-pub(super) fn begin_frame() {
-    let _ = GPU_STARTED.compare_exchange(u64::MAX, timer::monotonic_ns(), Ordering::Release, Ordering::Relaxed);
-}
+/// The answer to the bridge's acquire of `slot`: only a buffer it got starts the deadline.
+pub(super) fn frame_acquired(slot: Option<usize>) -> i32 { GPU.acquired(slot, timer::monotonic_ns()) }
 
-pub(super) fn end_frame() {
-    GPU_STARTED.store(u64::MAX, Ordering::Release);
-}
+pub(super) fn end_frame() { GPU.returned(); }
+
+/// The GPU cannot start again: WD1 resets the machine, through the crash slot.
+pub(super) fn gpu_lost() { GPU.lose(timer::monotonic_ns()); }
 
 pub(in crate::arch::arm64) fn ui_progress() {
     UI_PROGRESS.store(timer::monotonic_ns(), Ordering::Release);
+}
+
+pub(super) fn service_progress() {
+    SERVICE_PROGRESS.store(timer::monotonic_ns(), Ordering::Release);
 }
 
 pub(super) fn store_progress() {
@@ -110,15 +114,16 @@ pub(super) enum Stall {
     Ui,
     Storage,
     Gpu,
+    Service,
 }
 
 impl fmt::Display for Stall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self { Self::Ui => "UI", Self::Storage => "storage", Self::Gpu => "GPU" })
+        f.write_str(match self { Self::Ui => "UI", Self::Storage => "storage", Self::Gpu => "GPU", Self::Service => "device service" })
     }
 }
 
-/// A running service thread alone cannot vouch for a blocked compositor or store. An
+/// A running thread alone cannot vouch for a blocked compositor, store or device service. An
 /// idle, unlocked store that nobody reads is healthy. Busy ANS requests report each successful chunk.
 /// A stall is not rearmed: in the last quarter before WD1 would reset the machine, it ends
 /// in `fatal_watchdog`, so a hang reaches the crash slot.
@@ -127,13 +132,14 @@ pub(super) fn kick_jit() {
     let now = timer::monotonic_ns();
     let ui = UI_PROGRESS.load(Ordering::Acquire);
     let store = STORE_PROGRESS.load(Ordering::Acquire);
-    let gpu = GPU_STARTED.load(Ordering::Acquire);
-    match recovery_seconds(now, ui, store, gpu) {
+    let gpu = GPU.since();
+    let service = SERVICE_PROGRESS.load(Ordering::Acquire);
+    match recovery_seconds(now, ui.min(service), store, gpu) {
         Some(secs) if u64::from(secs) * 1_000_000_000 > PRE_BITE_NS => {
             let _ = arm_recovery(secs);
         }
         _ => {
-            let (stall, since) = [(Stall::Ui, ui), (Stall::Storage, store), (Stall::Gpu, gpu)]
+            let (stall, since) = [(Stall::Ui, ui), (Stall::Storage, store), (Stall::Gpu, gpu), (Stall::Service, service)]
                 .into_iter().min_by_key(|&(_, at)| at).unwrap_or((Stall::Ui, ui));
             let deadline = WD1_DEADLINE.load(Ordering::Acquire);
             if deadline != 0 && now.saturating_add(PRE_BITE_NS) >= deadline {

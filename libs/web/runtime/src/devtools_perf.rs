@@ -255,6 +255,8 @@ pub(crate) struct DevToolsHostState {
     /// A deep capture is armed: layout is profiled and selectors are counted.
     pub recording: bool,
     pub frame_accum: FrameAccum,
+    /// The phases of a document up to its first frame, which are timed whoever watches.
+    pub first_frame: Option<FramePhaseTimings>,
     timed_js_depth: u16,
     /// Layouts script forced in the running turn, and the time of all but the first.
     turn: (u16, u32),
@@ -270,10 +272,10 @@ impl DevToolsHostState {
     #[inline]
     pub fn active(&self) -> bool { self.monitoring || self.recording }
 
-    /// The start of a phase, or `None` (and no clock read) while nothing is watching.
+    /// The start of a phase, or `None` (and no clock read) after the first frame while nothing is watching.
     #[inline]
     pub fn start(&self) -> Option<Instant> {
-        if self.active() { Some(Instant::now()) } else { None }
+        (self.active() || self.first_frame.is_some()).then(Instant::now)
     }
 
     /// Adds the time since `start` to the phase `slot` picks; returns it.
@@ -281,8 +283,10 @@ impl DevToolsHostState {
     pub fn lap(&mut self, start: Option<Instant>, slot: fn(&mut FramePhaseTimings) -> &mut u32) -> u32 {
         let Some(start) = start else { return 0 };
         let us = micros(start);
-        let slot = slot(&mut self.frame_accum.phases);
-        *slot = slot.saturating_add(us);
+        for phases in std::iter::once(&mut self.frame_accum.phases).chain(&mut self.first_frame) {
+            let slot = slot(phases);
+            *slot = slot.saturating_add(us);
+        }
         us
     }
 
@@ -353,7 +357,7 @@ fn kind_name(kind: LayoutContextKind) -> &'static str {
 /// `div#feed.grid`: the tag, the id and up to three classes.
 pub(crate) fn element_label(dom: &Dom, node: NodeId) -> String {
     let Some(el) = dom.element_data(node) else { return String::new() };
-    let mut label = el.tag.clone();
+    let mut label = el.tag.to_string();
     if let Some(id) = el.id().filter(|id| !id.is_empty()) {
         label.push('#');
         label.push_str(id);

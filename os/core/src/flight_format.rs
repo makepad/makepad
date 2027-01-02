@@ -104,6 +104,35 @@ macro_rules! coded_enum {
 }
 
 coded_enum! {
+    /// What an event in a kernel's per-CPU ring records. Its source is the CPU's index. The
+    /// driver framework and the executive tag theirs with sources of their own.
+    KernelEvent: u16 {
+        /// A boot step: detail is the step, the arguments its numbers.
+        Milestone = 1,
+        /// A fatal path started: detail is its `FatalCause` code.
+        Fatal = 2,
+        /// The watchdog acted: detail is its seconds or 0, arg0 the subsystem.
+        Watchdog = 3,
+        /// The clock this CPU last ran at: detail is MHz, the arguments the APERF and MPERF
+        /// cycles it was measured over.
+        Clock = 4,
+        /// A step of a board's service loop or display path: detail is the board's step code,
+        /// arg0 a count, arg1 the time it took in microseconds.
+        Stage = 5,
+        /// A GPU pass retired: detail is its session, arg0 its frame, arg1 the time since its
+        /// submission in nanoseconds.
+        GpuPass = 6,
+    }
+}
+
+impl KernelEvent {
+    /// The ring record of this event on `cpu`, at `now_ns` of the kernel's monotonic clock.
+    pub const fn on(self, cpu: usize, now_ns: u64, detail: u32, arg0: u64, arg1: u64) -> FlightEvent {
+        FlightEvent { tsc_ns: now_ns, tag: event_tag(cpu as u16, self.code(), detail), arg0, arg1 }
+    }
+}
+
+coded_enum! {
     /// Why the previous boot ended, as its header or a hardware latch says.
     ResetCause: u32 {
         Unknown = 0,
@@ -881,6 +910,18 @@ mod tests {
     use super::*;
     use crate::flight_ring::FlightRing;
     use std::vec;
+
+    #[test]
+    fn kernel_events_keep_the_codes_older_crash_slots_hold() {
+        use KernelEvent::*;
+        for (event, code) in [(Milestone, 1), (Fatal, 2), (Watchdog, 3), (Clock, 4), (Stage, 5), (GpuPass, 6)] {
+            let record = event.on(9, 77, 0xffff_fff0, 5, 6);
+            assert_eq!(split_event_tag(record.tag), (9, code, 0xffff_fff0));
+            assert_eq!((record.tsc_ns, record.arg0, record.arg1), (77, 5, 6));
+            assert_eq!(KernelEvent::from_code(code), event);
+        }
+        assert_eq!(KernelEvent::from_code(7), Other(7));
+    }
 
     fn header(generation: u64) -> FlightHeader {
         FlightHeader {

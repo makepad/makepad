@@ -1,11 +1,12 @@
 //! Validate the boot formats used by os/vmm/src/boot_linux{,_arm64}.rs.
-//! Read only the headers, even when vmlinux contains large debug sections.
+//! A packed kernel is restored first: the checks see the bytes the VMM loads.
 use crate::{invalid, regular, Arch, INITRD};
 use makepad_os_core::{
     arm64::{ImageHeader, IMAGE_HEADER_LEN},
     elf::{EM_AARCH64, EM_X86_64, ET_EXEC, MAX_ELF_SEGMENTS, PF_X, PT_LOAD},
     hv::HV_MAX_MEM_SLOT_BYTES,
-    linux_x86::{initrd_start, BzImage, HEADER_LEN, LOW_RAM_END_MAX},
+    linux_x86::{initrd_start, BzImage, LOW_RAM_END_MAX},
+    lz4_boot,
 };
 use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
@@ -78,15 +79,20 @@ pub fn elf(arch: Arch, kernel: bool, len: u64, mut read: impl FnMut(u64, &mut [u
     Ok((high, interpreter))
 }
 
-fn file_elf(file: &mut File, arch: Arch, kernel: bool) -> io::Result<u64> {
-    elf(arch, kernel, file.metadata()?.len(), |pos, bytes| {
+pub fn init(file: &mut File, arch: Arch) -> io::Result<()> {
+    elf(arch, false, file.metadata()?.len(), |pos, bytes| {
         file.seek(SeekFrom::Start(pos))?;
         file.read_exact(bytes)
-    }).map(|(high, _)| high)
+    }).map(|_| ()).map_err(|e| invalid(format!("agent-init: {e}")))
 }
 
-pub fn init(file: &mut File, arch: Arch) -> io::Result<()> {
-    file_elf(file, arch, false).map(|_| ()).map_err(|e| invalid(format!("agent-init: {e}")))
+/// The kernel's own bytes, whether the file holds them plain or packed.
+pub fn restored(mut file: File, arch: Arch) -> io::Result<Vec<u8>> {
+    let mut image = Vec::new();
+    file.read_to_end(&mut image)?;
+    // No kernel larger than the RAM it loads into can boot.
+    let limit = match arch { Arch::X86_64 => LOW_RAM_END_MAX, Arch::Aarch64 => HV_MAX_MEM_SLOT_BYTES };
+    lz4_boot::unpack(image, limit).map_err(|e| invalid(format!("damaged packed kernel: {e:?}")))
 }
 
 pub fn kernel(dir: &Path, arch: Arch) -> io::Result<()> {
@@ -98,16 +104,19 @@ pub fn kernel(dir: &Path, arch: Arch) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    let mut file = regular(&dir.join(arch.kernel()))?;
+    let image = restored(regular(&dir.join(arch.kernel()))?, arch)?;
+    let size = image.len() as u64;
     let fits = match arch {
         Arch::X86_64 => {
-            let mut prefix = [0; HEADER_LEN];
-            file.read_exact(&mut prefix[..4])?;
-            let (end, top) = if &prefix[..4] == b"\x7fELF" {
-                (file_elf(&mut file, arch, true)?, LOW_RAM_END_MAX)
+            let (end, top) = if image.starts_with(b"\x7fELF") {
+                let (end, _) = elf(arch, true, size, |pos, bytes| {
+                    let from = usize::try_from(pos).ok().and_then(|pos| image.get(pos..)?.get(..bytes.len()));
+                    bytes.copy_from_slice(from.ok_or(io::ErrorKind::UnexpectedEof)?);
+                    Ok(())
+                })?;
+                (end, LOW_RAM_END_MAX)
             } else {
-                file.read_exact(&mut prefix[4..])?;
-                let header = BzImage::parse(&prefix, file.metadata()?.len()).map_err(invalid)?;
+                let header = BzImage::parse(&image, size).map_err(invalid)?;
                 // Every DevHub boot needs these arguments. The VMM checks the
                 // full command line and actual guest RAM once devices are known.
                 let placed = header.place(LOW_RAM_END_MAX, "makepad.devhub=1 init=/init".len()).map_err(invalid)?;
@@ -116,10 +125,7 @@ pub fn kernel(dir: &Path, arch: Arch) -> io::Result<()> {
             initrd == 0 || initrd_start(end, top, initrd).is_ok()
         }
         Arch::Aarch64 => {
-            let mut bytes = [0; IMAGE_HEADER_LEN];
-            file.read_exact(&mut bytes)?;
-            let header = ImageHeader::parse(&bytes).map_err(|_| invalid("invalid arm64 Image magic"))?;
-            let size = file.metadata()?.len();
+            let header = ImageHeader::parse(&image).map_err(|_| invalid("invalid arm64 Image magic"))?;
             if header.flags & 1 != 0 || header.image_size == 0 || size <= IMAGE_HEADER_LEN as u64 {
                 return Err(invalid("expected a little-endian uncompressed arm64 Image with image_size"));
             }

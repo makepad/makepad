@@ -240,7 +240,7 @@ fn parse_body(block: &[Token], guards: &mut Vec<Guard>, out: &mut Vec<BodyDecl>)
             } else {
                 for d in parse_declaration_list(segment) {
                     if !d.important && (d.name.starts_with("--") || d.name == "result") {
-                        out.push(BodyDecl { guards: guards.to_vec(), name: d.name, value: d.value });
+                        out.push(BodyDecl { guards: guards.to_vec(), name: d.name.into(), value: d.value });
                     }
                 }
             }

@@ -4,7 +4,7 @@ use crate::ast::PatId;
 use crate::borrowck::body::{BodyKind, CheckedBody};
 use crate::const_eval::{ConstEvalProvider, ErrorHandled, EvalToValTreeResult, ValTreeCreationError};
 use crate::consts::{Const, GenericArg, ScalarInt, ValTree};
-use crate::mir::build::thir::{Cx, Pat, PatKind, PatRangeBoundary, Pinnedness};
+use crate::mir::build::thir::{Cx, PatId as ThirPatId, PatKind, PatRangeBoundary, Pinnedness};
 use crate::mir::build::{BuildCx, BuildResult, BuildRoot, UnsupportedReason};
 use crate::mir::{BindingMode, ByRef, Mutability};
 use crate::program::{DefId, Prim, Program};
@@ -92,11 +92,12 @@ fn with_body_cx<R>(prog: &Program, tcx: &Tcx, name: &str, f: impl FnOnce(&mut Cx
 }
 
 /// A compact rendering of a THIR pattern.
-pub(crate) fn show(cx: &Cx<'_>, pat: &Pat) -> String {
+pub(crate) fn show(cx: &Cx<'_>, pat: ThirPatId) -> String {
+    let thir = &cx.thir;
     let tcx = cx.root.cx.tcx;
     let prog = cx.root.cx.prog;
-    let list = |ps: &[Pat]| ps.iter().map(|p| show(cx, p)).collect::<Vec<_>>().join(", ");
-    match &pat.kind {
+    let list = |ps| thir.list(ps).iter().map(|&p| show(cx, p)).collect::<Vec<_>>().join(", ");
+    match thir[pat].kind {
         PatKind::Missing => "<missing>".into(),
         PatKind::Wild => "_".into(),
         PatKind::Binding { name, mode, var, subpattern, is_primary, .. } => {
@@ -106,52 +107,51 @@ pub(crate) fn show(cx: &Cx<'_>, pat: &Pat) -> String {
                 ByRef::Yes(Mutability::Mut) => "ref mut ",
             };
             let m = if mode.1 == Mutability::Mut { "mut " } else { "" };
-            let sub = subpattern.as_ref().map(|s| format!(" @ {}", show(cx, s))).unwrap_or_default();
-            format!("{by}{m}{}#{}{}{sub}", prog.syms.str(*name), var.0, if *is_primary { "" } else { "'" })
+            let sub = subpattern.get().map(|s| format!(" @ {}", show(cx, s))).unwrap_or_default();
+            format!("{by}{m}{}#{}{}{sub}", prog.syms.str(name), var.0, if is_primary { "" } else { "'" })
         }
         PatKind::Variant { adt_def, variant_index, subpatterns, .. } => {
-            let a = &tcx.adts[adt_def];
-            let fields = subpatterns.iter().map(|f| format!("{}: {}", f.field.0, show(cx, &f.pattern))).collect::<Vec<_>>().join(", ");
-            format!("{}::{}({fields})", prog.syms.str(prog.def(*adt_def).name), prog.syms.str(a.variants[variant_index.0 as usize].name))
+            let a = &tcx.adts[&adt_def];
+            let fields = thir.list(subpatterns).iter().map(|f| format!("{}: {}", f.field.0, show(cx, f.pattern))).collect::<Vec<_>>().join(", ");
+            format!("{}::{}({fields})", prog.syms.str(prog.def(adt_def).name), prog.syms.str(a.variants[variant_index.0 as usize].name))
         }
         PatKind::Leaf { subpatterns } => {
-            let fields = subpatterns.iter().map(|f| format!("{}: {}", f.field.0, show(cx, &f.pattern))).collect::<Vec<_>>().join(", ");
+            let fields = thir.list(subpatterns).iter().map(|f| format!("{}: {}", f.field.0, show(cx, f.pattern))).collect::<Vec<_>>().join(", ");
             format!("Leaf({fields})")
         }
-        PatKind::Deref { pin, subpattern } => format!("{}*{}", if *pin == Pinnedness::Pinned { "pin " } else { "" }, show(cx, subpattern)),
+        PatKind::Deref { pin, subpattern } => format!("{}*{}", if pin == Pinnedness::Pinned { "pin " } else { "" }, show(cx, subpattern)),
         PatKind::DerefPattern { subpattern, .. } => format!("deref({})", show(cx, subpattern)),
         PatKind::Constant { value } => {
-            let tys = &tcx.tys;
-            match value.valtree.try_to_leaf() {
+            let value = &thir[value];
+            match value.valtree.try_to_leaf(&tcx.tys) {
                 Some(l) => format!("{}", l.to_bits(l.size())),
                 None => format!("const<{}>", crate::typeck::ty_to_string(false, prog, tcx, value.ty)),
             }
-            .to_string()
-                + &{ let _ = tys; String::new() }
         }
         PatKind::Range(r) => {
+            let r = &thir[r];
             let b = |b: &PatRangeBoundary| match b {
-                PatRangeBoundary::Finite(v) => v.try_to_leaf().map_or("?".into(), |l| format!("{}", l.to_bits(l.size()))),
+                PatRangeBoundary::Finite(v) => v.try_to_leaf(&tcx.tys).map_or("?".into(), |l| format!("{}", l.to_bits(l.size()))),
                 PatRangeBoundary::NegInfinity => "-inf".into(),
                 PatRangeBoundary::PosInfinity => "+inf".into(),
             };
             format!("{}..{}{}", b(&r.lo), if r.end == crate::mir::build::thir::RangeEnd::Included { "=" } else { "" }, b(&r.hi))
         }
         PatKind::Slice { prefix, slice, suffix } | PatKind::Array { prefix, slice, suffix } => {
-            let is_array = matches!(pat.kind, PatKind::Array { .. });
+            let is_array = matches!(thir[pat].kind, PatKind::Array { .. });
             let mut parts = vec![];
             if !prefix.is_empty() {
                 parts.push(list(prefix));
             }
-            if let Some(s) = slice {
-                parts.push(format!("{}..", if matches!(s.kind, PatKind::Wild) { String::new() } else { format!("{} @ ", show(cx, s)) }));
+            if let Some(s) = slice.get() {
+                parts.push(format!("{}..", if matches!(thir[s].kind, PatKind::Wild) { String::new() } else { format!("{} @ ", show(cx, s)) }));
             }
             if !suffix.is_empty() {
                 parts.push(list(suffix));
             }
             format!("{}[{}]", if is_array { "arr" } else { "slice" }, parts.join(", "))
         }
-        PatKind::Or { pats } => format!("({})", pats.iter().map(|p| show(cx, p)).collect::<Vec<_>>().join(" | ")),
+        PatKind::Or { pats } => format!("({})", thir.list(pats).iter().map(|&p| show(cx, p)).collect::<Vec<_>>().join(" | ")),
         PatKind::Guard { subpattern, .. } => format!("{} if ..", show(cx, subpattern)),
         PatKind::Never => "!".into(),
         PatKind::Error(_) => "<error>".into(),
@@ -161,7 +161,7 @@ pub(crate) fn show(cx: &Cx<'_>, pat: &Pat) -> String {
 fn lower_patterns(cx: &mut Cx<'_>, body: &typeck::Body) -> BuildResult<Vec<String>> {
     top_patterns(cx.root.cx.prog, body).into_iter().map(|p| {
         let pat = cx.lower_pattern(p)?;
-        Ok(show(cx, &pat))
+        Ok(show(cx, pat))
     }).collect()
 }
 
@@ -297,8 +297,8 @@ fn ascriptions(source: &str) -> Vec<Vec<(crate::mir::Variance, String)>> {
         for p in tops {
             let pat = cx.lower_pattern(p).unwrap_or_else(|e| panic!("{e:?}"));
             let mut here = Vec::new();
-            pat.walk_always(|p| {
-                for a in p.extra.iter().flat_map(|e| e.ascriptions.iter()) {
+            cx.thir.walk_pat_always(pat, |id, _| {
+                for a in cx.thir.pat_extra(id).iter().flat_map(|e| e.ascriptions.iter()) {
                     here.push((a.variance, format!("{:?}", a.annotation.user_ty.value.kind)));
                 }
             });
@@ -328,10 +328,10 @@ fn let_annotation_becomes_a_covariant_ascription() {
             .expect("the let annotation");
         let span = cx.pat_span(p);
         let pat = cx.lower_pattern_for_let(p, Some((crate::ast::TyId(ty), span))).unwrap();
-        let ascriptions = &pat.extra.as_ref().unwrap().ascriptions;
+        let ascriptions = &cx.thir.pat_extra(pat).unwrap().ascriptions;
         assert_eq!(ascriptions.len(), 1);
         assert_eq!(ascriptions[0].variance, crate::mir::Variance::Covariant);
-        assert_eq!(ascriptions[0].annotation.inferred_ty, pat.ty);
+        assert_eq!(ascriptions[0].annotation.inferred_ty, cx.thir[pat].ty);
     });
 }
 

@@ -11,42 +11,42 @@ mod irq_probe;
 pub use irq_probe::PlatformIrq;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 use makepad_os_core::arm64::{gicd_irouter, gicr_stride, gicr_typer_matches, icc_sgi1r, GICR_TYPER_LAST};
 #[cfg(feature = "board-virt")]
 pub(super) use super::board::TIMER_PPI_INTID;
 #[cfg(not(feature = "board-virt"))]
 pub(super) use makepad_os_core::arm64::TIMER_PPI_INTID;
 use makepad_os_core::hal::{HalError, IrqController};
-#[cfg(feature = "board-virt")]
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
 use makepad_os_core::drv::irq::RouteId;
 use makepad_os_core::lockdep::IrqDepthGuard;
 use makepad_os_core::safe_hw::drain_bounded;
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 unsafe fn read32(base: u64, off: u64) -> u32 {
     ((base + off) as *const u32).read_volatile()
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 unsafe fn write32(base: u64, off: u64, value: u32) {
     ((base + off) as *mut u32).write_volatile(value)
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 unsafe fn read64(base: u64, off: u64) -> u64 {
     ((base + off) as *const u64).read_volatile()
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 unsafe fn write64(base: u64, off: u64, value: u64) {
     ((base + off) as *mut u64).write_volatile(value)
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 use v3_regs::*;
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 mod v3_regs {
     pub(super) const GICD_CTLR: u64 = 0x000;
     pub(super) const GICD_ISENABLER: u64 = 0x100;
@@ -57,11 +57,17 @@ mod v3_regs {
     pub(super) const GICD_TYPER: u64 = 0x004;
     pub(super) const GICD_IGROUPR: u64 = 0x080;
     pub(super) const GICD_ICPENDR: u64 = 0x280;
+    /// "Interrupt Clear-Active": an interrupt a previous kernel acknowledged and never ended
+    /// is not delivered again until this clears it.
+    pub(super) const GICD_ICACTIVER: u64 = 0x380;
     pub(super) const GICD_IPRIORITYR: u64 = 0x400;
     pub(super) const GICD_IROUTER: u64 = 0x6000;
     pub(super) const GICD_CTLR_RWP: u32 = 1 << 31;
     pub(super) const GICD_CTLR_ARE_NS: u32 = 1 << 4;
     pub(super) const GICD_CTLR_ENABLE_GRP1NS: u32 = 1 << 1;
+    pub(super) const GICR_CTLR: u64 = 0x000;
+    /// A write to `ICENABLER0` has not reached every agent yet.
+    pub(super) const GICR_CTLR_RWP: u32 = 1 << 3;
     pub(super) const GICR_TYPER: u64 = 0x008;
     /// SGIs and PPIs are configured in a redistributor's second 64 KiB frame.
     pub(super) const GICR_SGI_FRAME: u64 = 0x1_0000;
@@ -74,6 +80,24 @@ mod v3_regs {
     /// Frames scanned when the device tree gives no redistributor region size.
     pub(super) const GICR_MAX_FRAMES: u64 = 64;
     pub(super) const WAKE_SPINS: u32 = 1_000_000;
+
+    /// The two writes that leave register `reg`'s 32 interrupts neither pending nor active,
+    /// once they are masked. The same offsets serve a redistributor's SGI frame, as `reg` 0.
+    pub(super) const fn clear_writes(reg: u32) -> [(u64, u32); 2] {
+        let off = reg as u64 * 4;
+        [(GICD_ICPENDR + off, u32::MAX), (GICD_ICACTIVER + off, u32::MAX)]
+    }
+
+    // GICv3 architecture: GICD_ICPENDR<n> at 0x0280 + 4n, GICD_ICACTIVER<n> at 0x0380 + 4n, and
+    // GICR_ICPENDR0 and GICR_ICACTIVER0 at the same offsets of the SGI frame.
+    const _: () = {
+        let [pending, active] = clear_writes(0);
+        assert!(pending.0 == 0x280 && active.0 == 0x380 && pending.1 == !0 && active.1 == !0);
+        // INTID 146 (the VEPU) is bit 18 of register 4; register 31 is the last there is.
+        let [pending, active] = clear_writes(146 / 32);
+        assert!(pending.0 == 0x290 && active.0 == 0x390);
+        assert!(clear_writes(31)[0].0 < 0x300 && clear_writes(31)[1].0 < 0x400);
+    };
 }
 
 #[cfg_attr(relax, makepad::allow_effect(indirect_open, reason = "one system-register read"))]
@@ -88,7 +112,7 @@ pub fn core_mpidr(slot: usize) -> Option<u64> {
     super::psci::CPUS.get(slot).map(|c| c.mpidr.load(Ordering::Acquire)).filter(|&m| m != u64::MAX)
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 /// `reg` of an `arm,gic-v3` node: distributor first, redistributors second, as kernel virtual
 /// addresses. The CPU interface is system registers (`ICC_*_EL1`, written here by encoding).
 pub struct GicV3Controller {
@@ -98,12 +122,17 @@ pub struct GicV3Controller {
     pub gicr_len: u64,
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 impl GicV3Controller {
     /// The redistributor serving the core `mpidr`, matched on `GICR_TYPER[63:32]` against its
-    /// full affinity: on the RK3399 the A72 cores are Aff1 = 1, Aff0 = 0..1, so their frames are
-    /// not at the flat indices 4 and 5 a core number would give.
+    /// full affinity, never a core number: the RK3399's A72 cores are Aff1 = 1, Aff0 = 0..1, and
+    /// each Cortex-A55 of the RK3566 has its number in Aff1 with Aff0 = 0.
     pub fn redistributor_for(&self, mpidr: u64) -> Option<u64> {
+        self.find_frame(|_, typer| gicr_typer_matches(typer, mpidr))
+    }
+
+    /// The first redistributor frame `wanted` takes, given its address and `GICR_TYPER`.
+    fn find_frame(&self, mut wanted: impl FnMut(u64, u64) -> bool) -> Option<u64> {
         let limit = if self.gicr_len != 0 { self.gicr_len } else { GICR_MAX_FRAMES * 0x2_0000 };
         let mut off = 0;
         // A frame is at least 128 KiB (`gicr_stride`), which bounds the walk.
@@ -113,7 +142,7 @@ impl GicV3Controller {
             }
             let frame = self.gicr + off;
             let typer = unsafe { read64(frame, GICR_TYPER) };
-            if gicr_typer_matches(typer, mpidr) {
+            if wanted(frame, typer) {
                 return Some(frame);
             }
             if typer & GICR_TYPER_LAST != 0 {
@@ -137,13 +166,56 @@ impl GicV3Controller {
         }
     }
 
+    /// Every SPI masked, that in force, and then neither pending nor active.
+    fn quiet_distributor(&self) {
+        let regs = 1..self.lines().min(1020) / 32;
+        // SAFETY: the distributor's registers, within the lines it implements.
+        unsafe {
+            for reg in regs.clone() {
+                write32(self.gicd, GICD_ICENABLER + u64::from(reg) * 4, u32::MAX);
+            }
+            self.wait_rwp();
+            for (off, value) in regs.flat_map(clear_writes) {
+                write32(self.gicd, off, value);
+            }
+        }
+    }
+
+    /// The same for the SGIs and PPIs of the core behind the redistributor `rd`.
+    fn quiet_redistributor(rd: u64) {
+        let sgi = rd + GICR_SGI_FRAME;
+        // SAFETY: a frame `find_frame` or `redistributor_for` found.
+        unsafe {
+            write32(sgi, GICD_ICENABLER, u32::MAX);
+            for _ in 0..WAKE_SPINS {
+                if read32(rd, GICR_CTLR) & GICR_CTLR_RWP == 0 { break; }
+                core::hint::spin_loop();
+            }
+            for (off, value) in clear_writes(0) {
+                write32(sgi, off, value);
+            }
+        }
+    }
+
+    /// Leaves nothing enabled, pending or active for the next kernel, which may be an
+    /// older one that clears less itself. The devices are stopped, the other cores parked and
+    /// interrupts masked at this one.
+    #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+    pub fn quiet_for_handoff(&self) {
+        self.quiet_distributor();
+        let _ = self.find_frame(|frame, _| { Self::quiet_redistributor(frame); false });
+        // SAFETY: a barrier only: the writes are complete before the jump.
+        unsafe { asm!("dsb sy", "isb", options(nostack, preserves_flags)) }
+    }
+
     /// Interrupt lines the distributor implements.
     pub fn lines(&self) -> u32 {
         ((unsafe { read32(self.gicd, GICD_TYPER) } & 0x1F) + 1) * 32
     }
 
-    /// The distributor, once, from the boot core: every SPI non-secure group 1, masked, not
-    /// pending, at the default priority and routed to the boot core by affinity.
+    /// The distributor, once, from the boot core: every SPI non-secure group 1, masked, neither
+    /// pending nor active, whatever the last kernel left, at the default priority and routed to
+    /// the boot core by affinity.
     ///
     /// # Safety
     /// Programs the interrupt hardware; interrupts must be masked at the CPU.
@@ -153,11 +225,9 @@ impl GicV3Controller {
         let lines = self.lines().min(1020);
         let boot = gicd_irouter(read_mpidr());
         for reg in 1..lines / 32 {
-            let off = u64::from(reg) * 4;
-            write32(self.gicd, GICD_IGROUPR + off, 0xFFFF_FFFF);
-            write32(self.gicd, GICD_ICENABLER + off, 0xFFFF_FFFF);
-            write32(self.gicd, GICD_ICPENDR + off, 0xFFFF_FFFF);
+            write32(self.gicd, GICD_IGROUPR + u64::from(reg) * 4, 0xFFFF_FFFF);
         }
+        self.quiet_distributor();
         let prio = u32::from_ne_bytes([GIC_PRIORITY; 4]);
         for irq in (32..lines).step_by(4) {
             write32(self.gicd, GICD_IPRIORITYR + u64::from(irq), prio);
@@ -169,8 +239,9 @@ impl GicV3Controller {
         self.wait_rwp();
     }
 
-    /// This core's redistributor and CPU interface: wake it, SGIs enabled, PPIs masked until a
-    /// driver enables them, priorities set, group 1 on.
+    /// This core's redistributor and CPU interface: wake it, drop what the last kernel left
+    /// pending or active, SGIs enabled, PPIs masked until a driver enables them, priorities set,
+    /// group 1 on.
     ///
     /// # Safety
     /// As `init_distributor`, on the core being set up.
@@ -190,7 +261,7 @@ impl GicV3Controller {
         }
         let sgi = rd + GICR_SGI_FRAME;
         write32(sgi, GICD_IGROUPR, 0xFFFF_FFFF);
-        write32(sgi, GICD_ICENABLER, 0xFFFF_0000);
+        Self::quiet_redistributor(rd);
         write32(sgi, GICD_ISENABLER, 0x0000_FFFF);
         let prio = u32::from_ne_bytes([GIC_PRIORITY; 4]);
         for i in 0..8 {
@@ -215,7 +286,7 @@ impl GicV3Controller {
     }
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 impl IrqController for GicV3Controller {
     unsafe fn init(&self) -> Result<(), HalError> {
         self.init_distributor();
@@ -270,7 +341,7 @@ impl IrqController for GicV3Controller {
 /// The installed distributor and its CPU interface (v2) or redistributors (v3).
 static GIC_D: AtomicU64 = AtomicU64::new(0);
 static GIC_R: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 static GIC_R_LEN: AtomicU64 = AtomicU64::new(0);
 static SGI_COUNT: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
@@ -279,23 +350,25 @@ static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LAST_IRQ_ELR: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 pub(super) static LAST_IRQ_LR: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 pub(super) static LAST_IRQ_SP: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
+pub(super) static LAST_IRQ_FP: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 pub(super) static LAST_IRQ_NS: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
 
-#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+/// Publishes the controller the board found, for every core and the interrupt vector.
+#[cfg(all(feature = "gic-v3", not(feature = "board-apple")))]
 pub fn install_gic(gic: &GicV3Controller) {
     GIC_D.store(gic.gicd, Ordering::Release);
     GIC_R.store(gic.gicr, Ordering::Release);
     GIC_R_LEN.store(gic.gicr_len, Ordering::Release);
 }
 
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "gic-v3")]
 pub fn gic() -> Option<GicV3Controller> {
     let gicd = GIC_D.load(Ordering::Acquire);
     (gicd != 0).then(|| GicV3Controller { gicd, gicr: GIC_R.load(Ordering::Acquire), gicr_len: GIC_R_LEN.load(Ordering::Acquire) })
 }
 
 /// Masks a device line at the distributor, complete before an end-of-interrupt that follows.
-#[cfg(feature = "board-virt")]
+#[cfg(any(all(feature = "board-rk3399", not(feature = "board-apple")), feature = "board-rk3566"))]
 pub fn mask_line(intid: u32) {
     if let Some(gic) = gic() {
         gic.disable(intid);
@@ -304,11 +377,27 @@ pub fn mask_line(intid: u32) {
     }
 }
 
-#[cfg(feature = "board-virt")]
+/// Unmasks a device line at the distributor. The write has reached it when this returns, so a
+/// look at the device that follows cannot miss a completion the interrupt will not report.
+#[cfg(any(all(feature = "board-rk3399", not(feature = "board-apple")), feature = "board-rk3566"))]
 pub fn unmask_line(intid: u32) {
     if let Some(gic) = gic() {
         gic.enable(intid);
+        // SAFETY: a barrier, and a read of the register just written.
+        unsafe {
+            asm!("dsb sy", options(nostack, preserves_flags));
+            read32(gic.gicd, GICD_ISENABLER + u64::from(intid / 32) * 4);
+        }
     }
+}
+
+/// Whether this core takes no interrupts now.
+#[cfg(feature = "board-rk3566")]
+pub fn is_masked() -> bool {
+    let daif: u64;
+    // SAFETY: reads this core's interrupt masks.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    daif & (1 << 7) != 0
 }
 
 #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
@@ -377,6 +466,7 @@ pub(super) fn enter_irq(frame: &super::vectors::TrapFrame) -> IrqDepthGuard<supe
         LAST_IRQ_ELR[c].store(frame.elr, Ordering::Relaxed);
         LAST_IRQ_LR[c].store(frame.x[30], Ordering::Relaxed);
         LAST_IRQ_SP[c].store(frame.sp_el0, Ordering::Relaxed);
+        LAST_IRQ_FP[c].store(frame.x[29], Ordering::Relaxed);
         LAST_IRQ_NS[c].store(super::timer::monotonic_ns(), Ordering::Relaxed);
     }
     guard
@@ -404,42 +494,42 @@ pub fn handle_irq(frame: &mut super::vectors::TrapFrame) {
         // INTID but preserve the full acknowledgement until EOI.
         #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
         let id = raw & 0x3ff;
-        #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+        #[cfg(feature = "gic-v3")]
         let id = raw;
-        // The controller's end-of-interrupt value: the raw acknowledgement, or what an
-        // attachment's route returned for it.
-        let eoi = match id {
+        match id {
             0..=15 => {
                 if id == u32::from(SGI_RESCHED) { super::sched_arm64::request_resched(); }
                 if let Some(count) = SGI_COUNT.get(c) {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
-                raw
             }
             TIMER_PPI_INTID => {
                 super::timer::on_tick();
                 #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
                 if c == 0 { super::board::rpi5::heartbeat(); }
-                raw
+                #[cfg(feature = "board-rk3566")]
+                if c == 0 { super::board::rk3566::heartbeat(); }
             }
             #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
-            32.. if super::board::rpi5::peripherals::handle_irq(id) => raw,
+            32.. if super::board::rpi5::peripherals::handle_irq(id) => {}
+            #[cfg(feature = "board-rk3566")]
+            32.. if super::board::rk3566::irq_line::handle_irq(id) => {}
             _ => {
                 // An attachment's line goes through its route; anything else is masked.
-                #[cfg(feature = "board-virt")]
-                let routed = crate::drv::irq::DEVICES.dispatch(RouteId(id as u16), raw, super::timer::monotonic_ns());
-                #[cfg(not(feature = "board-virt"))]
-                let routed = None;
-                routed.unwrap_or_else(|| {
+                #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+                let routed = crate::drv::irq::DEVICES.dispatch(RouteId(id as u16), raw, super::timer::monotonic_ns()).is_some();
+                #[cfg(not(all(feature = "board-rk3399", not(feature = "board-apple"))))]
+                let routed = false;
+                if !routed {
                     gic.disable(id);
-                    #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+                    #[cfg(feature = "gic-v3")]
                     // SAFETY: complete the mask write before EOI can reassert a level interrupt.
                     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) }
-                    raw
-                })
+                }
             }
-        };
-        gic.eoi(eoi);
+        }
+        // A route gives its acknowledgement back unchanged, so every source ends the same way.
+        gic.eoi(raw);
     });
     if handled == 0 {
         SPURIOUS.fetch_add(1, Ordering::Relaxed);

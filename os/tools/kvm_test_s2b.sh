@@ -4,7 +4,7 @@
 # device, a crashing app contained with its memory given back, an app patched live on screen.
 # Needs what kvm_test_s1c.sh needs, and python3 on the host.
 #
-# Static audits: as kvm_test_s2a.sh (makepad-jit: 0 undefined symbols and 0 AVX instructions;
+# Static audits: as kvm_test_s2a.sh (makepad-relax: 0 undefined symbols and 0 AVX instructions;
 # 0 crates from outside this repository and 0 nightly features under os; 0 SIMD or
 # x87 in the kernel), makepad-os-wm depends on nothing at all, its sources and the apps hold
 # no `unsafe`.
@@ -38,20 +38,20 @@ done
 
 PROD_TARGET="$ROOT/os/kernel/target/production"
 VMM_TARGET="$ROOT/os/kvm_run/target"
-JIT_TARGET="$ROOT/os/jit_host/target"
+JIT_TARGET="$ROOT/os/relax_host/target"
 (cd "$ROOT/os/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$ROOT/os/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$ROOT/os/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$ROOT/os/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   VMM="$(find "$VMM_TARGET" -maxdepth 3 -type f -name makepad-kvm -path '*/release/*' | head -n 1)"
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$KERNEL" || { echo "ERROR: the kernel was not built under $PROD_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 SRC="/tmp/makepados_slice2b_src"
 DISK="/tmp/makepados_slice2b_disk.img"
@@ -86,7 +86,7 @@ need() { grep -Eq -- "$2" "$1" || fail "$3"; }
 # --- static audits -----------------------------------------------------------------------
 
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
@@ -100,7 +100,7 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     plain = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
     if (line ~ /[yz]mm[0-9]/ || (m ~ /^v/ && !plain)) print "AVX " fn " " line
   }' > "$AVX"
-test ! -s "$AVX" || fail "makepad-jit holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
+test ! -s "$AVX" || fail "makepad-relax holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
 
 OUTSIDE="$(awk '
   FNR == 1 { deps = 0 }

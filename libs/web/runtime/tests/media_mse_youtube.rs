@@ -6,8 +6,8 @@
 use makepad_web_paint::software::{rasterize_display_list, SoftwareResources};
 use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::media::{
-    host_ns_at, AudioClockSnapshot, AudioCodecConfig, CodecCapability, EncodedAudioPacket, EncodedVideoPacket,
-    MediaCodecSupport, MediaDecodeBackend, MediaDecodeError, MediaDecoderSession, VideoCodecConfig,
+    host_ns_at, AudioClockSnapshot, AudioCodecConfig, AudioCodecKind, CodecCapability, EncodedAudioPacket, EncodedVideoPacket,
+    MediaCodecSupport, MediaDecodeBackend, MediaDecodeError, MediaDecoderSession, VideoCodecConfig, VideoCodecKind,
     VideoColorSpace, VideoFrameBacking, VideoFrameSurface, VideoHandle, VideoPixelLayout, VideoRotation,
 };
 use makepad_web_types::{Color, DisplayItem, FixedTextMeasurer, PageCommand, PageEvent, Size};
@@ -24,6 +24,7 @@ struct MockState {
     pushed_video: Vec<EncodedVideoPacket>, pushed_audio: Vec<EncodedAudioPacket>,
     flushes: Vec<(u64, i64)>, pending_frames: Vec<VideoFrameSurface>, playing: bool,
     video_capacity: usize,
+    sessions_created: usize,
     no_sessions: bool,
 }
 
@@ -34,7 +35,7 @@ impl MockState {
             generation: 0, next_frame_id: 1, video_w: 640, video_h: 360, nv12_fill: (173, 42, 26),
             video_configs: Vec::new(), audio_configs: Vec::new(), pushed_video: Vec::new(),
             pushed_audio: Vec::new(), flushes: Vec::new(), pending_frames: Vec::new(), playing: false,
-            video_capacity: usize::MAX, no_sessions: false,
+            video_capacity: usize::MAX, sessions_created: 0, no_sessions: false,
         }
     }
 }
@@ -60,7 +61,7 @@ impl MockBackend {
     fn hw_full() -> Self {
         let hw = CodecCapability { supported: true, hardware: true, max_width: 3840, max_height: 2160, ten_bit: true };
         Self::new(MediaCodecSupport {
-            h264: hw.clone(), hevc: CodecCapability::default(), vp9: hw, av1: CodecCapability::default(),
+            h264: hw.clone(), hevc: CodecCapability::default(), vp8: hw.clone(), vp9: hw, av1: CodecCapability::default(),
             aac: true, opus: true, vorbis: true, mp3: true, flac: true,
         })
     }
@@ -76,7 +77,9 @@ struct MockSession(Arc<Mutex<MockState>>);
 impl MediaDecodeBackend for MockBackend {
     fn capabilities(&self) -> MediaCodecSupport { self.0.lock().unwrap().caps.clone() }
     fn create_session(&self, _: VideoHandle, _: Arc<dyn Fn() + Send + Sync>) -> Result<Box<dyn MediaDecoderSession>, MediaDecodeError> {
-        if self.0.lock().unwrap().no_sessions { return Err(MediaDecodeError::Closed); }
+        let mut state = self.0.lock().unwrap();
+        if state.no_sessions { return Err(MediaDecodeError::Closed); }
+        state.sessions_created += 1;
         Ok(Box::new(MockSession(Arc::clone(&self.0))))
     }
 }
@@ -327,11 +330,11 @@ fn ebml_unk(id: u32) -> Vec<u8> { let mut out = Vec::new(); ebml_id(&mut out, id
 fn ebml_u(id: u32, v: u64) -> Vec<u8> { let b = v.to_be_bytes(); let s = b.iter().position(|&x| x != 0).unwrap_or(7); ebml(id, &b[s..]) }
 fn ebml_f(id: u32, v: f64) -> Vec<u8> { ebml(id, &v.to_be_bytes()) }
 
-fn webm_vp9_init(w: u64, h: u64, dur_ms: f64) -> Vec<u8> {
+fn webm_video_init(codec: &[u8], w: u64, h: u64, dur_ms: f64) -> Vec<u8> {
     let hdr = ebml(0x1A45_DFA3, &ebml(0x4282, b"webm"));
     let info = ebml(0x1549_A966, &[ebml_u(0x2AD7_B1, 1_000_000), ebml_f(0x4489, dur_ms)].concat());
     let track = ebml(0xAE, &[
-        ebml_u(0xD7, 1), ebml_u(0x83, 1), ebml(0x86, b"V_VP9"), ebml_u(0x23E3_83, 33_333_333),
+        ebml_u(0xD7, 1), ebml_u(0x83, 1), ebml(0x86, codec), ebml_u(0x23E3_83, 33_333_333),
         ebml(0xE0, &[ebml_u(0xB0, w), ebml_u(0xBA, h)].concat()),
     ].concat());
     [hdr, ebml_unk(0x1853_8067), info, ebml(0x1654_AE6B, &track)].concat()
@@ -455,9 +458,108 @@ fn mse_fmp4_end_to_end_playback_and_av_sync() {
 }
 
 #[test]
+fn mse_webm_vp8_passes_raw_pictures_to_the_decoder() {
+    let backend = MockBackend::hw_full();
+    let mut p = make_session(backend.clone(), "<video id='v'></video>");
+    let picture = [0x10, 0x02, 0, 0x9d, 0x01, 0x2a, 64, 0, 48, 0];
+    let bytes = js_u8(&[webm_video_init(b"V_VP8", 64, 48, 1000.0), webm_cluster(0, &[(0, true, &picture)])].concat());
+    eval(&mut p, &format!(r#"
+        window.v = document.getElementById('v'); window.ms = new MediaSource();
+        ms.onsourceopen = () => {{
+            const sb = ms.addSourceBuffer('video/webm; codecs="vp8"');
+            sb.onupdateend = () => ms.endOfStream();
+            sb.appendBuffer({bytes});
+        }};
+        v.src = URL.createObjectURL(ms);
+        v.play();
+    "#));
+    for _ in 0..4 { p.advance_time(Duration::from_millis(33), true, &mut FixedTextMeasurer); }
+    assert_eq!(eval(&mut p, "[v.videoWidth, v.videoHeight].join()"), "64,48");
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.video_configs[0].codec, VideoCodecKind::Vp8);
+    assert_eq!(state.pushed_video[0].bytes, picture);
+}
+
+#[test]
+fn encoded_chunk_source_buffers_feed_the_media_tracks_and_settle_after_append() {
+    let backend = MockBackend::hw_full();
+    let mut p = make_session(backend.clone(), "<video id='v'></video>");
+    eval(&mut p, r#"
+        window.v = document.getElementById('v'); window.ms = new MediaSource(); window.log = [];
+        const videoConfig = {codec:'vp09.00.10.08',codedWidth:64,codedHeight:48};
+        const audioConfig = {codec:'opus',sampleRate:48000,numberOfChannels:1};
+        const picture = (type, timestamp, byte) => new EncodedVideoChunk({
+            type, timestamp, duration:20000, data:Uint8Array.of(byte)
+        });
+        ms.onsourceopen = async () => {
+            const video = ms.addSourceBuffer({videoConfig});
+            const audio = ms.addSourceBuffer({audioConfig});
+            const packets = [picture('key',0,9), picture('delta',20000,7)];
+            const done = video.appendEncodedChunks(packets);
+            log.push(video.updating);
+            await done;
+            log.push(video.updating, video.buffered.end(0));
+            await audio.appendEncodedChunks(new EncodedAudioChunk({
+                type:'key',timestamp:0,data:Uint8Array.of(0xf8, 0xff, 0xfe)
+            }));
+            log.push(ms.activeSourceBuffers.length);
+            ms.endOfStream();
+            v.play();
+        };
+        v.src = URL.createObjectURL(ms);
+    "#);
+    for _ in 0..8 { p.advance_time(Duration::from_millis(10), true, &mut FixedTextMeasurer); }
+    assert_eq!(eval(&mut p, "log.join()"), "true,false,0.04,2");
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.video_configs[0].codec, VideoCodecKind::Vp9);
+    assert_eq!(state.audio_configs[0].codec, AudioCodecKind::Opus);
+    assert_eq!(state.pushed_video[0].bytes, [9]);
+    assert_eq!(state.pushed_video[1].pts_ns, 20_000_000);
+    assert_eq!(state.pushed_video[1].bytes, [7]);
+    assert_eq!(state.pushed_audio[0].duration_ns, 20_000_000);
+}
+
+#[test]
+fn encoded_chunk_source_buffers_validate_before_updating_and_abort_pending_promises() {
+    let mut p = make_session_with_budget(MockBackend::hw_full(), "<video id='v'></video>", 1);
+    eval(&mut p, r#"
+        window.ms = new MediaSource(); window.log = [];
+        const videoConfig = {codec:'vp8'};
+        const audioConfig = {codec:'opus',sampleRate:48000,numberOfChannels:2};
+        const check = f => { try { f(); log.push('missed'); } catch (e) { log.push(e.name); } };
+        check(() => ms.addSourceBuffer({audioConfig,videoConfig}));
+        check(() => ms.addSourceBuffer({audioConfig}));
+        ms.onsourceopen = async () => {
+            check(() => ms.addSourceBuffer({videoConfig:{codec:'unsupported'}}));
+            check(() => ms.addSourceBuffer(null));
+            const sb = ms.addSourceBuffer({videoConfig});
+            check(() => sb.changeType(null));
+            check(() => sb.appendBuffer(Uint8Array.of(1)));
+            const picture = timestamp => new EncodedVideoChunk({type:'key',timestamp,duration:10000,data:Uint8Array.of(1)});
+            const packet = picture(0);
+            for (const input of [{}, picture(1e17), [packet, packet]]) {
+                try { await sb.appendEncodedChunks(input); } catch (e) { log.push(e.name); }
+            }
+            log.push(sb.updating, sb.buffered.length);
+            for (const stop of [() => sb.abort(), () => ms.removeSourceBuffer(sb)]) {
+                const done = sb.appendEncodedChunks(packet);
+                stop();
+                try { await done; } catch (e) { log.push(e.name); }
+            }
+        };
+        document.querySelector('video').src = URL.createObjectURL(ms);
+    "#);
+    for _ in 0..8 { p.poll(&mut FixedTextMeasurer); }
+    assert_eq!(eval(&mut p, "log.join()"), concat!(
+        "TypeError,InvalidStateError,NotSupportedError,NotSupportedError,NotSupportedError,",
+        "InvalidStateError,TypeError,TypeError,QuotaExceededError,false,0,AbortError,AbortError"
+    ));
+}
+
+#[test]
 fn mse_metadata_sizes_video_and_notifies_before_any_frame() {
     let mut p = make_session(MockBackend::hw_full(), "<video id='v'></video>");
-    let init = js_u8(&webm_vp9_init(640, 360, 2000.0));
+    let init = js_u8(&webm_video_init(b"V_VP9", 640, 360, 2000.0));
     let (_, mut events) = eval_events(&mut p, &format!(r#"
         var v = document.querySelector('video'), ms = new MediaSource(), sizes = [];
         v.onresize = () => sizes.push([v.videoWidth, v.videoHeight].join('x'));
@@ -518,7 +620,7 @@ fn a_quarter_turned_track_plays_at_its_turned_size() {
 #[test]
 fn mse_track_lists_follow_their_source_buffer() {
     let mut p = make_session(MockBackend::hw_full(), "<video id='v'></video>");
-    let init = js_u8(&webm_vp9_init(640, 360, 2000.0));
+    let init = js_u8(&webm_video_init(b"V_VP9", 640, 360, 2000.0));
     eval(&mut p, &format!(r#"
         window.v = document.getElementById('v'); window.ms = new MediaSource(); window.log = [];
         ms.onsourceopen = () => {{
@@ -545,7 +647,7 @@ fn mse_webm_vp9_opus_streaming_and_seek() {
     let backend = MockBackend::hw_full();
     let mut p = make_session(backend.clone(), "<video id='v'></video>");
 
-    let v_init = webm_vp9_init(640, 360, 2000.0);
+    let v_init = webm_video_init(b"V_VP9", 640, 360, 2000.0);
     let a_init = webm_opus_init(2000.0);
     let mut v_media = Vec::new();
     for c in 0..4u64 {
@@ -1799,6 +1901,34 @@ fn small_frames(at_ms: u64, count: usize, dur_ms: u32) -> Vec<u8> {
 }
 
 #[test]
+fn media_source_opens_one_decoder_after_all_tracks_are_known() {
+    let backend = MockBackend::hw_full();
+    let mut p = make_session(backend.clone(), "<video id='v'></video>");
+    eval(&mut p, r#"
+        window.v = document.getElementById('v'); window.ms = new MediaSource();
+        ms.onsourceopen = () => {
+            window.sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+        };
+        v.src = URL.createObjectURL(ms);
+        v.play();
+    "#);
+    for _ in 0..3 { p.poll(&mut FixedTextMeasurer); }
+    assert_eq!(eval(&mut p, "[ms.readyState,v.readyState].join()"), "open,0");
+    assert_eq!(backend.0.lock().unwrap().sessions_created, 0);
+    eval(&mut p, &format!("sb.appendBuffer({})", js_u8(&small_init())));
+    p.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "v.readyState"), "1");
+    assert_eq!(backend.0.lock().unwrap().sessions_created, 1);
+    let data = [small_init(), small_frames(0, 4, 250)].concat();
+    eval(&mut p, &format!("sb.appendBuffer({})", js_u8(&data)));
+    p.poll(&mut FixedTextMeasurer);
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.sessions_created, 1);
+    assert_eq!(state.pushed_video.len(), 4);
+    assert!(state.playing);
+}
+
+#[test]
 fn current_time_and_fast_seek_have_distinct_pre_metadata_behavior() {
     let mut p = make_session(MockBackend::hw_full(), "<video id='v'></video>");
     assert_eq!(eval(&mut p, &format!(r#"
@@ -2212,6 +2342,29 @@ fn source_buffer_settings_keep_update_errors_and_reopen_order() {
     assert_eq!(got, "ended,0.125,Infinity,TypeError,open,true,InvalidStateError,TypeError,TypeError,InvalidStateError,InvalidStateError");
     p.poll(&mut FixedTextMeasurer);
     assert_eq!(eval(&mut p, "log.join()"), "open,start,end");
+}
+
+/// Every assignment of `src` or `srcObject` selects its resource in a microtask of its own, in
+/// turn with those of the script. Only microtasks read the state here: a read by the script queues
+/// a pending selection too.
+#[test]
+fn each_load_selects_its_resource_in_its_own_microtask() {
+    for assign in ["e.srcObject = new MediaSource()", "e.src = URL.createObjectURL(new MediaSource())"] {
+        let mut p = make_session(MockBackend::hw_full(), "");
+        eval(&mut p, &format!(r#"
+            var log = [];
+            const assign = e => {{ {assign}; }};
+            const then = (name, e) => Promise.resolve().then(() => log.push(name + e.networkState));
+            const [a, b, c] = [0, 1, 2].map(() => document.createElement('video'));
+            for (const [name, e] of Object.entries({{ a, b, c }})) e.onloadstart = () => log.push(name + ' loadstart');
+            then('a', a); assign(a); then('a', a);
+            // The second load of an element takes the place of its first.
+            assign(b); then('b', b); assign(b); then('b', b);
+            assign(c); then('c', c);
+        "#));
+        for _ in 0..2 { p.poll(&mut FixedTextMeasurer); }
+        assert_eq!(eval(&mut p, "log.join()"), "a3,a2,b3,b2,c2,a loadstart,b loadstart,c loadstart", "{assign}");
+    }
 }
 
 #[test]

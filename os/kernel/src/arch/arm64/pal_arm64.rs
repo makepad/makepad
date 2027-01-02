@@ -24,12 +24,13 @@ use makepad_os_core::store::{BlockDevice, ExtentEntry, KvChunk, KvStream, Store,
 use makepad_os_core::store::stage_table::StageTable;
 use makepad_os_core::pool_wire::{PoolError, PublishOutcome, SelectorV2};
 use super::vectors::{self, SavedFaultFrame, TrapFrame, FAULT_STACK_HEADROOM, SAVED_FAULT_FRAME_SIZE};
-use super::hv_pal::Hypervisor;
+use super::hv_pal::{Hypervisor, NewPages};
 use super::{mm_heap, mmu, psci, sched_arm64, timer, uart8250};
 use makepad_os_core::elf::ElfTlsInfo;
 use alloc::alloc::{alloc_zeroed, dealloc, realloc, Layout};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use core::mem::size_of_val;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -41,7 +42,10 @@ use makepad_os_rk3399_soc::{i2c::I2c, rk808_rtc};
 use makepad_os_core::ota::OtaPatchMeta;
 use makepad_os_core::arm64::PteFlags;
 use makepad_os_core::hal::HalError;
+use makepad_os_core::ota_phrase::{canonicalize_ota_key_text, OTA_KEY_FILE_MAX, OTA_KEY_PATHS};
 use makepad_os_core::lockdep::rank;
+pub(super) use makepad_os_core::slab::ranges::find;
+use makepad_os_core::slab::ranges::{self, RangeKind, RegionList};
 use makepad_os_core::sync::{IrqGuard, IrqSpinLock, RankedIrqSpinLock, LOCK_FLAG_NO_ALLOC, LOCK_FLAG_RT_SAFE};
 use makepad_os_usb_class::registry as usb;
 use super::usb_platform::Arm64UsbPlatform as UsbPlatform;
@@ -71,6 +75,7 @@ const EBADF: i32 = 9;
 const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EACCES: i32 = 13;
+const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
@@ -116,7 +121,8 @@ pal_values!(
     UsbSerialPortInfo, UsbSerialConfig, UsbDeviceSummary, UsbXferReq,
     PalSysTelemetry, PalCoreStat, PalThreadStat, VcpuRunState, IrqInject, makepad_os_core::hv::VcpuRegs,
     makepad_os_core::hv::VcpuRegsArm64, makepad_os_core::hv::HvSharedFrame,
-    StorePublishResult, StoreHold,
+    makepad_os_core::hv::HvMemRange, makepad_os_core::hv::HvRamStats,
+    StorePublishResult, StoreHold, H264EncodeRequest, PalClockPageInfo, PalLeaseSubmit, PalLeaseToken,
 );
 
 fn copy_in<T: PalValue>(dst: &mut [T], src: *const T) -> Result<(), i32> {
@@ -165,43 +171,51 @@ pub(super) enum Kind {
     Anon(u32),
     StoreFile { pin: u64, seq: u64, va_origin: u64, file_origin: u64, prot: u32 },
     /// The code part of a unit: its view's protection (0 none, 1 read-only, 2 read+execute).
-    Code(u8),
+    Code { unit: u64, prot: u8 },
     /// The write alias of a unit's code part.
     Alias { rest: u64 },
     UnitData { unit: u64, prot: u32 },
     Stack,
     Image(u32),
     Lz4Image { segment: usize, prot: u32 },
+    /// Unmapped, and its pages go chunk by chunk (`drain_dying`). No lookup finds it.
+    Dying(PageOwner),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Region {
-    pub(super) base: u64,
-    pub(super) len: u64,
-    pub(super) kind: Kind,
+pub(super) type Region = ranges::Region<Kind>;
+
+impl RangeKind for Kind {
+    fn dying(self) -> Self { Kind::Dying(self.owner()) }
+    fn is_dying(self) -> bool { matches!(self, Kind::Dying(_)) }
+    fn joins(self, next: Self) -> bool {
+        // A stack begins with its guard, an alias stands for its unit, and an image's regions are
+        // its segments: those stay whole. Code and data name their unit, so those of two units
+        // that touch stay apart.
+        self == next && matches!(self, Kind::Anon(_) | Kind::StoreFile { .. } | Kind::UnitData { .. } | Kind::Code { .. })
+    }
 }
 
 /// Lock order: `REGIONS -> {HEAP, mmu::LOCK} -> BUDDY`. Taken only through `lock_regions`.
-static REGIONS: IrqSpinLock<Vec<Region>, super::Arm64> = IrqSpinLock::new(Vec::new());
+static REGIONS: IrqSpinLock<RegionList<Kind>, super::Arm64> = IrqSpinLock::new(RegionList::new());
 /// The core holding `REGIONS`, `u32::MAX` when none. A fault this core takes while it holds
 /// the lock (a recursive `page_in`) panics with a report instead of spinning on itself.
 static REGIONS_OWNER: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// `REGIONS` held, with `REGIONS_OWNER` set to this core and IRQs+FIQs masked throughout.
 pub(super) struct RegionsGuard {
-    guard: Option<IrqGuard<'static, Vec<Region>, super::Arm64>>,
+    guard: Option<IrqGuard<'static, RegionList<Kind>, super::Arm64>>,
     saved: usize,
 }
 
 impl core::ops::Deref for RegionsGuard {
-    type Target = Vec<Region>;
-    fn deref(&self) -> &Vec<Region> {
+    type Target = RegionList<Kind>;
+    fn deref(&self) -> &RegionList<Kind> {
         self.guard.as_deref().unwrap()
     }
 }
 
 impl core::ops::DerefMut for RegionsGuard {
-    fn deref_mut(&mut self) -> &mut Vec<Region> {
+    fn deref_mut(&mut self) -> &mut RegionList<Kind> {
         self.guard.as_deref_mut().unwrap()
     }
 }
@@ -268,27 +282,18 @@ fn code_flags(prot: u8) -> Option<PteFlags> {
     }
 }
 
-pub(super) fn find(regions: &[Region], va: u64) -> Option<Region> {
-    regions.iter().copied().find(|r| va >= r.base && va - r.base < r.len)
+/// The frames the mappings of each kind own, and those of guests' RAM, counted where a page gets
+/// its frame and where the frame is freed. The write alias of a code page owns the frame both
+/// views share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageOwner {
+    Image, Anon, UnitData, Code, Stack, StoreFile,
+    /// Only the Apple boards run guests.
+    #[cfg(feature = "board-apple")]
+    GuestVm,
 }
 
-/// Splits the regions at `at` so a range can change on its own.
-fn split_at(regions: &mut Vec<Region>, at: u64) {
-    for i in 0..regions.len() {
-        let r = regions[i];
-        if r.base < at && at - r.base < r.len {
-            regions[i].len = at - r.base;
-            regions.push(Region { base: at, len: r.base + r.len - at, kind: r.kind });
-        }
-    }
-}
-
-/// The frames the mappings of each kind own, counted where a page gets its frame and where the
-/// frame is freed. The write alias of a code page owns the frame both views share.
-#[derive(Clone, Copy)]
-pub(super) enum PageOwner { Image, Anon, UnitData, Code, Stack, StoreFile }
-
-const PAGE_OWNERS: [&str; 6] = ["image", "anon", "unit_data", "code", "stack", "store_file"];
+const PAGE_OWNERS: [&str; 7] = ["image", "anon", "unit_data", "code", "stack", "store_file", "guest_vm"];
 static OWNED_FRAMES: [AtomicU64; PAGE_OWNERS.len()] = [const { AtomicU64::new(0) }; PAGE_OWNERS.len()];
 
 impl Kind {
@@ -296,10 +301,11 @@ impl Kind {
         match self {
             Kind::Anon(_) => PageOwner::Anon,
             Kind::StoreFile { .. } => PageOwner::StoreFile,
-            Kind::Code(_) | Kind::Alias { .. } => PageOwner::Code,
+            Kind::Code { .. } | Kind::Alias { .. } => PageOwner::Code,
             Kind::UnitData { .. } => PageOwner::UnitData,
             Kind::Stack => PageOwner::Stack,
             Kind::Image(_) | Kind::Lz4Image { .. } => PageOwner::Image,
+            Kind::Dying(owner) => owner,
         }
     }
 }
@@ -309,31 +315,41 @@ impl PageOwner {
     pub(super) fn freed(self, frames: u64) { OWNED_FRAMES[self as usize].fetch_sub(frames, Ordering::Relaxed); }
 }
 
-/// One line: what each kind of mapping holds, and what else the frame allocator gave out
-/// (kernel heap, DMA, GPU, page tables).
+/// One line: what each kind of mapping and the guests' RAM hold, and what else the frame
+/// allocator gave out (kernel heap, DMA, GPU, page tables).
 pub(super) fn log_memory(why: &str) {
+    log_memory_at(why, mm_heap::free_frame_count());
+}
+
+fn log_memory_at(why: &str, free: u64) {
     const KIB: u64 = mm_heap::PAGE as u64 >> 10;
     let owned = OWNED_FRAMES.each_ref().map(|n| n.load(Ordering::Relaxed));
-    let (free, total) = (mm_heap::free_frame_count(), mm_heap::total_frame_count());
+    let total = mm_heap::total_frame_count();
     let used = total.saturating_sub(free);
-    let [image, anon, unit_data, code, stack, store_file] = owned.map(|n| n * KIB);
-    let [n0, n1, n2, n3, n4, n5] = PAGE_OWNERS;
+    // Telemetry includes memory outside the frame allocator. Live heap
+    // bytes are part of the kernel residual, never an additional owner.
+    let boot_kib = BOOT_RAM.load(Ordering::Acquire) >> 10;
+    let resident = boot_kib.saturating_sub(free * KIB);
+    let outside = boot_kib.saturating_sub(total * KIB);
+    let heap = mm_heap::heap_bytes() >> 10;
+    let [image, anon, unit_data, code, stack, store_file, guest_vm] = owned.map(|n| n * KIB);
+    let [n0, n1, n2, n3, n4, n5, n6] = PAGE_OWNERS;
     #[cfg(feature = "board-apple")]
     let (evicted, refaulted) = super::reclaim::counts();
     #[cfg(not(feature = "board-apple"))]
     let (evicted, refaulted) = (0, 0);
-    kprintln!("[mem] {why}: used_KiB={} free_KiB={} {n0}={image} {n1}={anon} {n2}={unit_data} {n3}={code} {n4}={stack} {n5}={store_file} kernel={} {n5}_evicted={evicted} {n5}_refaulted={refaulted} reserve_min={}/{}",
+    kprintln!("[mem] {why}: used_KiB={} free_KiB={} {n0}={image} {n1}={anon} {n2}={unit_data} {n3}={code} {n4}={stack} {n5}={store_file} {n6}={guest_vm} kernel={} {n5}_evicted={evicted} {n5}_refaulted={refaulted} reserve_min={}/{} resident_KiB={resident} outside_pool_KiB={outside} kernel_heap_live_KiB={heap}",
         used * KIB, free * KIB, used.saturating_sub(owned.iter().sum()) * KIB, mm_heap::reserve_min(), mm_heap::RESERVE_FRAMES);
 }
 
 /// Logs memory when its use moved by 256 MiB since the last line.
-fn log_memory_moves() {
+fn log_memory_moves(free: u64) {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     const STEP: u64 = (256 << 20) / mm_heap::PAGE as u64;
-    let used = mm_heap::total_frame_count().saturating_sub(mm_heap::free_frame_count());
+    let used = mm_heap::total_frame_count().saturating_sub(free);
     let last = LOGGED.load(Ordering::Relaxed);
     if used.abs_diff(last) >= STEP && LOGGED.compare_exchange(last, used, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        log_memory("moved");
+        log_memory_at("moved", free);
     }
 }
 
@@ -346,9 +362,40 @@ pub(super) fn release_pages(base: u64, len: u64, owner: PageOwner) {
 
 /// `Board::release_mmap_pages` for each region in the range: no page is mapped outside one.
 fn release_mmap_range(regions: &[Region], base: u64, len: u64) {
-    for r in regions.iter().filter(|r| r.base < base + len && base < r.base + r.len) {
-        let (lo, hi) = (r.base.max(base), (r.base + r.len).min(base + len));
+    for r in ranges::overlapping(regions, base, len) {
+        let (lo, hi) = (r.base.max(base), r.end().min(base + len));
         r.kind.owner().freed(Board::release_mmap_pages(lo, hi - lo));
+    }
+}
+
+/// Finishes the unmap of what is dying in `[base, base + len)`, whoever began it. `REGIONS` is
+/// let go after every chunk, and a due thread switch happens there. Nothing in the range is dying
+/// when it returns the lock.
+fn drain_dying(mut regions: RegionsGuard, base: u64, len: u64) -> RegionsGuard {
+    let release = |r: Region, prune: bool| {
+        r.kind.owner().freed(Board::release_mmap_pages(r.base, r.len));
+        if prune { Board::release_mmap_tables(r.base, r.len); }
+    };
+    while ranges::retire_chunk(&mut regions, base, len, Board::LEAF, release) {
+        if !ranges::overlapping(&regions, base, len).iter().any(|r| r.kind.is_dying()) { break; }
+        drop(regions);
+        sched_arm64::yield_if_requested();
+        regions = lock_regions();
+    }
+    regions
+}
+
+/// Gives back the pages of the live regions in `[base, base + len)`, `REGIONS` taken for a chunk
+/// at a time. The mappings stay: the next access starts over with a fresh page.
+fn decommit(base: u64, len: u64) {
+    let (mut at, end) = (base, base + len);
+    while at < end {
+        let regions = lock_regions();
+        let Some(r) = ranges::live_chunk(&regions, at, end, Board::LEAF) else { return };
+        r.kind.owner().freed(Board::release_mmap_pages(r.base, r.len));
+        drop(regions);
+        at = r.end();
+        sched_arm64::yield_if_requested();
     }
 }
 
@@ -361,62 +408,96 @@ pub(super) enum PageIn {
     NotMapped,
 }
 
+/// The most pages one fault backs: the aligned 64 KiB around it with 4 KiB leaves, and the page
+/// alone with larger ones.
+const FAULT_AROUND: usize = if Board::LEAF == 4096 { 16 } else { 1 };
+
+/// The zeroed frames of one fault: the faulting page's first, then its neighbours'.
+type SpareFrames = [Option<mm_heap::SpareFrame>; FAULT_AROUND];
+
+/// Neighbours are a guess, so they get frames only while more than a sixteenth of RAM is free.
+fn frames_plentiful() -> bool { mm_heap::free_frame_count() > mm_heap::total_frame_count() / 16 }
+
 /// Resolve resident/zero-backed pages atomically or return a store plan for sleepable I/O.
+/// Fresh frames are allocated and zeroed with `REGIONS` free, and everything is looked up again
+/// before they are mapped.
 fn page_in_step(va: u64, write: bool, exec: bool, frame: Option<&TrapFrame>) -> PageIn {
+    let mut spare: SpareFrames = [const { None }; FAULT_AROUND];
+    loop {
+        let wanted = match try_page_in(va, write, exec, frame, &mut spare) {
+            Ok(done) => return done,
+            Err(wanted) => if wanted > 1 && frames_plentiful() { wanted } else { 1 },
+        };
+        for slot in &mut spare[..wanted] {
+            *slot = mm_heap::SpareFrame::zeroed();
+            if slot.is_none() { break; }
+        }
+        if spare[0].is_none() { return PageIn::Unbacked(HalError::OutOfMemory); }
+    }
+}
+
+/// One attempt of `page_in_step`. `Err` is the number of frames it can use when it takes one and
+/// `spare` has none.
+fn try_page_in(va: u64, write: bool, exec: bool, frame: Option<&TrapFrame>, spare: &mut SpareFrames) -> Result<PageIn, usize> {
     let regions = lock_regions_checked(Some((va, write, exec)));
-    let Some(r) = find(&regions, va) else { return PageIn::NotMapped };
+    let Some(r) = find(&regions, va) else { return Ok(PageIn::NotMapped) };
     let large_anon = MMAP_PAGE != Board::LEAF && matches!(r.kind, Kind::Anon(_));
     let page_size = if large_anon { MMAP_PAGE } else { Board::LEAF };
     let page = va & !(page_size - 1);
+    // The addresses whose pages one fault may back: one kind of mapping under one protection.
+    let mut around = (page, page + page_size);
     // The two views of a code page share one frame.
     let (rx_va, flags_rx, alias_va) = match r.kind {
         Kind::Lz4Image { segment, prot } => {
-            if write || (exec && prot & PAL_PROT_EXEC == 0) { return PageIn::NotMapped; }
-            if Board::translate(page).is_some() { return PageIn::Mapped; }
-            let Some(frame) = frame else { return PageIn::NotMapped };
+            if write || (exec && prot & PAL_PROT_EXEC == 0) { return Ok(PageIn::NotMapped); }
+            if Board::translate(page).is_some() { return Ok(PageIn::Mapped); }
+            let Some(frame) = frame else { return Ok(PageIn::NotMapped) };
             drop(regions);
-            return store_mmap::image_fault(frame, || super::jit_image_load::fault(segment, page));
+            return Ok(store_mmap::image_fault(frame, || super::jit_image_load::fault(segment, page)));
         }
         Kind::StoreFile { prot, .. } => {
-            if write || prot == 0 || (exec && prot & PAL_PROT_EXEC == 0) { return PageIn::NotMapped; }
+            if write || prot == 0 || (exec && prot & PAL_PROT_EXEC == 0) { return Ok(PageIn::NotMapped); }
             let fault_page = va & !(MMAP_PAGE - 1);
-            if mmap_page_present(fault_page) { return PageIn::Mapped; }
-            return store_mmap::plan_window(r, fault_page).map_or(PageIn::NotMapped, PageIn::StoreFill);
+            if mmap_page_present(fault_page) { return Ok(PageIn::Mapped); }
+            return Ok(store_mmap::plan_window(r, fault_page).map_or(PageIn::NotMapped, PageIn::StoreFill));
         }
         Kind::UnitData { prot, .. } => {
-            let Some(f) = anon_flags(prot) else { return PageIn::NotMapped };
-            if exec || (write && !f.writable()) { return PageIn::NotMapped; }
+            let Some(f) = anon_flags(prot) else { return Ok(PageIn::NotMapped) };
+            if exec || (write && !f.writable()) { return Ok(PageIn::NotMapped); }
+            around = (r.base, r.end());
             (page, Some(f), None)
         }
         Kind::Stack => {
-            if exec || page < r.base + STACK_GUARD { return PageIn::NotMapped; }
+            if exec || page < r.base + STACK_GUARD { return Ok(PageIn::NotMapped); }
             (page, Some(PteFlags::JitRw), None)
         }
         Kind::Image(prot) | Kind::Anon(prot) => {
-            let Some(f) = anon_flags(prot) else { return PageIn::NotMapped };
+            let Some(f) = anon_flags(prot) else { return Ok(PageIn::NotMapped) };
             if (write && !f.writable()) || (exec && !f.executable()) {
-                return PageIn::NotMapped;
+                return Ok(PageIn::NotMapped);
             }
+            if matches!(r.kind, Kind::Anon(_)) && !large_anon { around = (r.base, r.end()); }
             (page, Some(f), None)
         }
-        Kind::Code(prot) => {
+        Kind::Code { prot, .. } => {
             let f = code_flags(prot);
             if write || f.is_none() || (exec && !f.is_some_and(|f| f.executable())) {
-                return PageIn::NotMapped;
+                return Ok(PageIn::NotMapped);
             }
             (page, f, Some(page + WX_ALIAS_DELTA))
         }
         Kind::Alias { .. } => {
             if exec {
-                return PageIn::NotMapped;
+                return Ok(PageIn::NotMapped);
             }
             let rx = page - WX_ALIAS_DELTA;
-            let prot = match find(&regions, rx).map(|r| r.kind) {
-                Some(Kind::Code(p)) => p,
-                _ => return PageIn::NotMapped,
+            let Some((code, prot)) = find(&regions, rx).and_then(|c| match c.kind { Kind::Code { prot, .. } => Some((c, prot)), _ => None }) else {
+                return Ok(PageIn::NotMapped);
             };
+            around = (r.base.max(code.base + WX_ALIAS_DELTA), r.end().min(code.end() + WX_ALIAS_DELTA));
             (rx, code_flags(prot), Some(page))
         }
+        Kind::Dying(_) => return Ok(PageIn::NotMapped),
     };
     // The permanent write alias owns each code frame, even when the executable
     // view temporarily has protection NONE. Only ordinary mappings own themselves.
@@ -425,8 +506,14 @@ fn page_in_step(va: u64, write: bool, exec: bool, frame: Option<&TrapFrame>) -> 
     let pa = match resident {
         Some(pa) => pa,
         None => {
-            let Some(pa) = mm_heap::alloc_frames(0) else { return PageIn::Unbacked(HalError::OutOfMemory) };
-            unsafe { core::ptr::write_bytes(mmu::phys_to_virt(pa) as *mut u8, 0, page_size as usize) };
+            let window = page_size * FAULT_AROUND as u64;
+            let from = around.0.max(page & !(window - 1));
+            let to = around.1.min((page & !(window - 1)) + window);
+            let absent = |at: &u64| *at != page && Board::translate(*at).is_none();
+            let Some(fresh) = spare[0].take() else {
+                return Err(1 + (from..to).step_by(page_size as usize).filter(absent).count());
+            };
+            let pa = fresh.take();
             let flags = if alias_va.is_some() { PteFlags::JitRw } else { flags_rx.unwrap() };
             let result = if large_anon {
                 Board::map_frame(owner, pa, flags)
@@ -435,20 +522,36 @@ fn page_in_step(va: u64, write: bool, exec: bool, frame: Option<&TrapFrame>) -> 
             };
             if let Err(e) = result {
                 mm_heap::free_frames(pa, 0);
-                return PageIn::Unbacked(e);
+                return Ok(PageIn::Unbacked(e));
             }
-            r.kind.owner().mapped(1);
+            let mut mapped = 1;
+            let neighbours = (from..to).step_by(page_size as usize).filter(absent);
+            for (at, fresh) in neighbours.zip(spare[1..].iter_mut().map_while(Option::take)) {
+                let pa = fresh.take();
+                if board::vm::map_page_owned(at, pa, flags, true).is_err() {
+                    mm_heap::free_frames(pa, 0);
+                    break;
+                }
+                mapped += 1;
+                // Only the write alias of code has neighbours with a second view. A view that
+                // stays absent faults on its own.
+                if let (Some(_), Some(flags)) = (alias_va, flags_rx) {
+                    let rx = at - WX_ALIAS_DELTA;
+                    if Board::translate(rx).is_none() { let _ = board::vm::map_page_owned(rx, pa, flags, false); }
+                }
+            }
+            r.kind.owner().mapped(mapped);
             pa
         }
     };
     if let (Some(_), Some(flags)) = (alias_va, flags_rx) {
         if Board::translate(rx_va).is_none() {
             if let Err(e) = board::vm::map_page_owned(rx_va, pa, flags, false) {
-                return PageIn::Unbacked(e);
+                return Ok(PageIn::Unbacked(e));
             }
         }
     }
-    PageIn::Mapped
+    Ok(PageIn::Mapped)
 }
 
 /// Says why a permitted access faulted, so running out of frames never reads as a wild
@@ -476,15 +579,13 @@ impl StackMapping {
         let page = Board::LEAF;
         let len = (size as u64).checked_next_multiple_of(page)?.checked_add(STACK_GUARD)?;
         let mut regions = lock_regions();
+        // The first gap that holds it: one walk, as the regions are in order.
         let mut base = VA_STACK_BASE;
-        loop {
-            let end = base.checked_add(len)?;
-            if end > VA_HEAP_BASE { return None; }
-            match regions.iter().find(|r| r.base < end && base < r.base + r.len) {
-                Some(r) => base = r.base + r.len,
-                None => break,
-            }
+        for r in ranges::overlapping(&regions, VA_STACK_BASE, VA_HEAP_BASE - VA_STACK_BASE) {
+            if r.base.saturating_sub(base) >= len { break; }
+            base = r.end();
         }
+        if base.checked_add(len)? > VA_HEAP_BASE { return None; }
         regions.try_reserve(1).ok()?;
         regions.push(Region { base, len, kind: Kind::Stack });
         drop(regions);
@@ -502,8 +603,9 @@ impl StackMapping {
 impl Drop for StackMapping {
     fn drop(&mut self) {
         let mut regions = lock_regions();
-        release_pages(self.lo(), self.hi() - self.lo(), PageOwner::Stack);
-        regions.retain(|r| !(r.base == self.base && r.kind == Kind::Stack));
+        // The region is the whole range, so nothing splits.
+        ranges::tombstone(&mut regions, self.base, self.len, |_| {});
+        drain_dying(regions, self.base, self.len);
     }
 }
 
@@ -537,7 +639,7 @@ extern "C" fn wx_reserve_unit(at_hint: u64, code_len: usize, rest_len: usize, ou
     if end > VA_JIT_RW_BASE { return 0; }
     NEXT_UNIT.store(end, Ordering::Relaxed);
     if code != 0 {
-        regions.push(Region { base, len: code, kind: Kind::Code(2) });
+        regions.push(Region { base, len: code, kind: Kind::Code { unit: base, prot: 2 } });
         regions.push(Region { base: base + WX_ALIAS_DELTA, len: code, kind: Kind::Alias { rest } });
     }
     if rest != 0 {
@@ -567,16 +669,16 @@ extern "C" fn wx_protect_rx(rx_addr: u64, len: usize, prot: u8) -> i32 {
     let mut va = base;
     while va < base + len {
         match find(&regions, va) {
-            Some(r) if matches!(r.kind, Kind::Code(_)) => va = r.base + r.len,
+            Some(r) if matches!(r.kind, Kind::Code { .. }) => va = r.base + r.len,
             _ => return -EINVAL,
         }
     }
-    if !reserve_region_edits(&mut regions, base, len, 0) { return -ENOMEM; }
-    split_at(&mut regions, base);
-    split_at(&mut regions, base + len);
-    for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) {
-        r.kind = Kind::Code(prot);
-    }
+    if !regions.reserve_edits(base, len, 0) { return -ENOMEM; }
+    let Ok(()) = regions.change(base, len, |_, _, kind| -> Result<(), Infallible> {
+        if let Kind::Code { prot: current, .. } = kind { *current = prot; }
+        Ok(())
+    });
+    regions.coalesce(base, base + len);
     let res = board::vm::protect_range_batched(base, len, code_flags(prot), false, |pa| mm_heap::free_frames(pa, 0));
     res.map_or_else(|e| -errno(e), |()| 0)
 }
@@ -591,7 +693,7 @@ extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
     let alias = rx_base + WX_ALIAS_DELTA;
     let mut regions = lock_regions();
     let matches_unit = if code != 0 {
-        regions.iter().any(|r| r.base == alias && r.len == code && r.kind == Kind::Alias { rest })
+        find(&regions, alias) == Some(Region { base: alias, len: code, kind: Kind::Alias { rest } })
     } else if rest != 0 {
         let mut at = rx_base;
         while at < rx_base + rest {
@@ -605,11 +707,14 @@ extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
         false
     };
     if !matches_unit { return; }
-    regions.retain(|r| !(rx_base..rx_base + total).contains(&r.base) && !(alias..alias + code).contains(&r.base));
-    // The code view first (it may or may not own its frame), then the alias.
-    release_pages(rx_base, code, PageOwner::Code);
-    release_pages(rx_base + code, rest, PageOwner::UnitData);
-    release_pages(alias, code, PageOwner::Code);
+    // The code view first: the alias owns the frames, and a page of it faults only while its code
+    // is live. The unit's regions end where it does, so nothing splits.
+    ranges::tombstone(&mut regions, rx_base, total, |_| {});
+    regions = drain_dying(regions, rx_base, total);
+    if code != 0 {
+        ranges::tombstone(&mut regions, alias, code, |_| {});
+        drain_dying(regions, alias, code);
+    }
 }
 
 extern "C" fn icache_sync(rx_addr: u64, len: usize) {
@@ -625,27 +730,51 @@ extern "C" fn code_publish_sync(rx_addr: u64, len: usize) -> i32 {
     let end = match code_publish_end(rx_addr, len) { Ok(end) => end, Err(e) => return e };
     if rx_addr < VA_JIT_RX_BASE || end > VA_JIT_RW_BASE { return -EFAULT; }
     let page = Board::LEAF;
-    // REGIONS pins both views against retirement and mprotect. Keep IRQ-off
-    // work to one page and never issue a cache op on an absent RX mapping.
+    // What one hold of REGIONS cleans, with IRQs off: tens of microseconds.
+    const HOLD: u64 = 128 << 10;
+    // From here on one invalidation of the whole instruction cache costs less than one per line.
+    let whole = end - rx_addr > HOLD;
+    let mut invalidate = whole;
+    // REGIONS pins both views against retirement and mprotect. The write alias owns each code
+    // page, touched in the RX view or not, and the PIPT data cache sees the same lines through the
+    // linear map: one walk of the alias finds all there is to clean. One barrier ends the walk, on
+    // the core that did it: the next hold may run on another.
+    let clean = |at: u64, stop: u64| {
+        let base = at & !(page - 1);
+        let pages = (stop - base).div_ceil(page) as usize;
+        board::vm::for_each_mapped_page(base + WX_ALIAS_DELTA, pages, |alias, pa| {
+            let rx = alias - WX_ALIAS_DELTA;
+            let (from, to) = (at.max(rx), stop.min(rx + page));
+            mmu::dcache_clean_pou_range_no_barrier(mmu::phys_to_virt(pa) + (from - rx), (to - from) as usize);
+        });
+        mmu::cache_barrier();
+    };
     let mut at = rx_addr;
     while at < end {
         let regions = lock_regions();
-        if !matches!(find(&regions, at).map(|r| r.kind), Some(Kind::Code(_))) { return -EFAULT; }
-        let base = at & !(page - 1);
-        let next = end.min(base + page);
-        let bytes = (next - at) as usize;
-        if Board::translate(base).is_some() {
-            // The PIPT data cache sees the same lines as the write alias.
-            mmu::icache_sync_range(at, bytes);
-        } else {
-            // A protected RX view may still have a populated write alias.
-            board::vm::for_each_mapped_page(base + WX_ALIAS_DELTA, 1, |_, pa| {
-                mmu::dcache_clean_pou_range(mmu::phys_to_virt(pa) + (at - base), bytes);
-                mmu::icache_invalidate_all();
-            });
+        let Some(region) = find(&regions, at).filter(|r| matches!(r.kind, Kind::Code { .. })) else { return -EFAULT };
+        let stop = end.min(region.base + region.len).min((at & !(page - 1)) + HOLD);
+        clean(at, stop);
+        if whole {
+            at = stop;
+            continue;
         }
-        at = next;
+        while at < stop {
+            let base = at & !(page - 1);
+            let next = stop.min(base + page);
+            // Never issue a cache op on an absent RX mapping.
+            if Board::translate(base).is_some() {
+                mmu::icache_invalidate_range_no_barrier(at, (next - at) as usize);
+            } else {
+                invalidate = true;
+            }
+            at = next;
+        }
+        mmu::cache_barrier();
+        mmu::instruction_barrier();
     }
+    // It names no address, so the mappings may change under it.
+    if invalidate { mmu::icache_invalidate_all(); }
     0
 }
 
@@ -666,7 +795,7 @@ fn alloc_mmap_va(regions: &[Region], hint: u64, len: u64, flags: u32) -> Option<
         return (hint % MMAP_PAGE == 0 && mutable_window(hint, len)).then_some(hint);
     }
     if hint >= VA_MMAP_BASE && hint % MMAP_PAGE == 0 && hint.checked_add(len).is_some_and(|end|
-        end <= VA_MMAP_END && !regions.iter().any(|r| r.base < end && hint < r.base + r.len)) {
+        end <= VA_MMAP_END && ranges::overlapping(regions, hint, len).is_empty()) {
         return Some(hint);
     }
     let stride = len.checked_next_multiple_of(BLOCK_2M)?;
@@ -674,56 +803,64 @@ fn alloc_mmap_va(regions: &[Region], hint: u64, len: u64, flags: u32) -> Option<
     loop {
         let end = candidate.checked_add(stride)?;
         if end > VA_MMAP_END { return None; }
-        let Some(hit) = regions.iter().find(|r| r.base < candidate + len && candidate < r.base + r.len)
+        let Some(hit) = ranges::overlapping(regions, candidate, len).last()
             else { return Some(candidate) };
         candidate = (hit.base + hit.len).checked_next_multiple_of(BLOCK_2M)?.max(end);
     }
 }
 
-// Reserve both possible splits and the new record before changing any mappings.
-fn reserve_region_edits(regions: &mut Vec<Region>, base: u64, len: u64, extra: usize) -> bool {
-    let splits: usize = [base, base + len].into_iter().map(|at|
-        regions.iter().filter(|r| r.base < at && at - r.base < r.len).count()
-    ).sum();
-    regions.try_reserve(splits + extra).is_ok()
-}
-
-fn remove_mmap_regions(regions: &mut Vec<Region>, base: u64, len: u64) -> store_mmap::RemovedPins {
-    split_at(regions, base);
-    split_at(regions, base + len);
+fn remove_mmap_regions(regions: &mut RegionList<Kind>, base: u64, len: u64) -> store_mmap::RemovedPins {
     let mut removed = store_mmap::RemovedPins::default();
-    regions.retain(|r| {
-        if r.base < base || r.base >= base + len { return true; }
-        if let Kind::StoreFile { pin, .. } = r.kind { removed.record(pin); }
-        false
-    });
+    regions.remove(base, len, |kind| if let Kind::StoreFile { pin, .. } = kind { removed.record(pin); });
     removed
 }
 
-pub(super) fn map_mmap_region(hint: u64, len: usize, flags: u32, kind: impl FnOnce(u64) -> Option<Kind>) -> u64 {
+pub(super) fn map_mmap_region(hint: u64, len: usize, flags: u32, kind: impl FnMut(u64) -> Option<Kind>) -> u64 {
     map_mmap_region_with(hint, len, flags, kind, |_| {})
 }
 
+/// `PAL_MAP_FIXED` replaces what is mapped there in one step. A long range gives its pages back
+/// first, chunk by chunk, but only once the replacement has all it can fail to get. `kind` is
+/// asked again after that, as `REGIONS` was free meanwhile.
 fn map_mmap_region_with(hint: u64, len: usize, flags: u32,
-    kind: impl FnOnce(u64) -> Option<Kind>, publish: impl FnOnce(u64)) -> u64 {
+    mut kind: impl FnMut(u64) -> Option<Kind>, publish: impl FnOnce(u64)) -> u64 {
     let Some((_, len)) = page_span(0, len, MMAP_PAGE) else { return 0 };
     let mut regions = lock_regions();
     let Some(base) = alloc_mmap_va(&regions, hint, len, flags) else { return 0 };
     if flags & PAL_MAP_DECOMMIT != 0 {
         if flags & PAL_MAP_FIXED == 0 { return 0; }
-        release_mmap_range(&regions, base, len);
+        drop(regions);
+        decommit(base, len);
         return base;
     }
-    let overlaps = regions.iter().any(|r| r.base < base + len && base < r.base + r.len);
+    let mut early = None;
+    if flags & PAL_MAP_FIXED != 0 && len > ranges::chunk_bytes(Board::LEAF) {
+        if !regions.reserve_edits(base, len, 1) { return 0; }
+        early = kind(base);
+        if early.is_none() { return 0; }
+        drop(regions);
+        decommit(base, len);
+        regions = lock_regions();
+    }
+    if flags & (PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE) != 0 { regions = drain_dying(regions, base, len); }
+    let overlaps = !ranges::overlapping(&regions, base, len).is_empty();
     if overlaps && flags & PAL_MAP_FIXED == 0 { return 0; }
-    if !reserve_region_edits(&mut regions, base, len, 1) { return 0; }
-    let Some(kind) = kind(base) else { return 0 };
+    let ready = if regions.reserve_edits(base, len, 1) { kind(base) } else { None };
+    let Some(kind) = ready else {
+        if let Some(Kind::StoreFile { pin, .. }) = early {
+            let mut unused = store_mmap::RemovedPins::default();
+            unused.record(pin);
+            store_mmap::gc_removed_pins(&regions, &unused);
+        }
+        return 0;
+    };
     let removed = if overlaps {
         release_mmap_range(&regions, base, len);
         Some(remove_mmap_regions(&mut regions, base, len))
     } else { None };
     publish(base);
     regions.push(Region { base, len, kind });
+    regions.coalesce(base, base + len);
     if let Some(removed) = removed { store_mmap::gc_removed_pins(&regions, &removed); }
     if (VA_MMAP_BASE..VA_MMAP_END).contains(&base) {
         if let Some(advance) = (base + len).checked_next_multiple_of(BLOCK_2M) {
@@ -742,8 +879,11 @@ extern "C" fn vm_map_copy(hint: u64, len: usize, prot: u32, flags: u32, src: *co
     let exec = prot & PAL_PROT_EXEC != 0;
     let Ok(mut frames) = Frames::populate(span as usize / page, || mm_heap::alloc_frames(0), |pa| mm_heap::free_frames(pa, 0), |i, pa| {
         let direct = mmu::phys_to_virt(pa);
-        let buf = unsafe { core::slice::from_raw_parts_mut(direct as *mut u8, page) };
-        buf.fill(0);
+        // SAFETY: a fresh frame.
+        let buf = unsafe {
+            mm_heap::zero_frames(pa, page);
+            core::slice::from_raw_parts_mut(direct as *mut u8, page)
+        };
         let off = i * page;
         let n = page.min(src_len.saturating_sub(off));
         if n != 0 { unsafe { try_copy_from_guest(&mut buf[..n], src as usize + off) }.map_err(|_| HalError::InvalidArg)?; }
@@ -773,11 +913,11 @@ extern "C" fn vm_unmap(addr: u64, len: usize) -> i32 {
     let Some((base, len)) = page_span(addr, len, MMAP_PAGE) else { return -EINVAL };
     if base != addr || !mutable_window(base, len) { return -EINVAL; }
     let mut regions = lock_regions();
-    if !reserve_region_edits(&mut regions, base, len, 0) { return -ENOMEM; }
-    release_mmap_range(&regions, base, len);
-    let removed = remove_mmap_regions(&mut regions, base, len);
-    Board::release_mmap_tables(base, len);
+    if !regions.reserve_edits(base, len, 0) { return -ENOMEM; }
+    let mut removed = store_mmap::RemovedPins::default();
+    ranges::tombstone(&mut regions, base, len, |kind| if let Kind::StoreFile { pin, .. } = kind { removed.record(pin); });
     store_mmap::gc_removed_pins(&regions, &removed);
+    drain_dying(regions, base, len);
     0
 }
 
@@ -811,7 +951,7 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
         if base.checked_add(len).is_none_or(|end| end > VA_JIT_RW_BASE) { return -EINVAL; }
         let mut regions = lock_regions();
         return match find(&regions, base).map(|r| r.kind) {
-            Some(Kind::Code(_)) => {
+            Some(Kind::Code { .. }) => {
                 drop(regions);
                 if prot & PAL_PROT_WRITE != 0 { return -EINVAL; }
                 let view = if prot & PAL_PROT_EXEC != 0 { 2 } else { u8::from(prot & PAL_PROT_READ != 0) };
@@ -827,15 +967,15 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
                         _ => return -EINVAL,
                     }
                 }
-                if !reserve_region_edits(&mut regions, base, len, 0) { return -ENOMEM; }
-                split_at(&mut regions, base);
-                split_at(&mut regions, base + len);
+                if !regions.reserve_edits(base, len, 0) { return -ENOMEM; }
                 let data_prot = prot & (PAL_PROT_READ | PAL_PROT_WRITE);
                 let res = board::vm::protect_range_batched(base, len, anon_flags(data_prot), true, |pa| mm_heap::free_frames(pa, 0));
                 if let Err(e) = res { return -errno(e); }
-                for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) {
-                    if let Kind::UnitData { prot: current, .. } = &mut r.kind { *current = data_prot; }
-                }
+                let Ok(()) = regions.change(base, len, |_, _, kind| -> Result<(), Infallible> {
+                    if let Kind::UnitData { prot: current, .. } = kind { *current = data_prot; }
+                    Ok(())
+                });
+                regions.coalesce(base, base + len);
                 0
             }
             _ => -EINVAL,
@@ -857,30 +997,35 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
     }
     if has_store && prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) != 0 { return -EACCES; }
     if wx { return -EINVAL; }
-    if !reserve_region_edits(&mut regions, base, len, 0) { return -ENOMEM; }
-    split_at(&mut regions, base);
-    split_at(&mut regions, base + len);
-    for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) {
-        let retain = matches!(r.kind, Kind::Anon(_));
+    if !regions.reserve_edits(base, len, 0) { return -ENOMEM; }
+    let done = regions.change(base, len, |base, len, kind| -> Result<(), HalError> {
+        let retain = matches!(kind, Kind::Anon(_));
         if !retain && anon_flags(prot).is_none() {
-            r.kind.owner().freed(Board::release_mmap_pages(r.base, r.len));
-        } else if let Err(e) = Board::protect_mmap_pages(r.base, r.len, anon_flags(prot), retain) { return -errno(e); }
-        match &mut r.kind {
+            kind.owner().freed(Board::release_mmap_pages(base, len));
+        } else {
+            Board::protect_mmap_pages(base, len, anon_flags(prot), retain)?;
+        }
+        match kind {
             Kind::Anon(current) | Kind::StoreFile { prot: current, .. } => *current = prot,
             _ => unreachable!(),
         }
-    }
-    0
+        Ok(())
+    });
+    regions.coalesce(base, base + len);
+    done.map_or_else(|e| -errno(e), |()| 0)
 }
 
 extern "C" fn vm_reserve_arena_4g() -> u64 {
     if thread_is_rt() != 0 { return 0; }
     let mut regions = lock_regions();
     if regions.try_reserve(1).is_err() { return 0; }
-    // A 4 GiB arena, demand-paged read+write, at an 8 GiB stride: guards on both sides.
-    let Ok(base) = NEXT_ARENA.try_update(Ordering::AcqRel, Ordering::Acquire, |base| {
-        base.checked_add(SFI_ARENA_STRIDE).filter(|end| *end <= VA_DOM_STATIC_BASE)
-    }) else { return 0 };
+    // A 4 GiB arena, demand-paged read+write, at an 8 GiB stride: guards on both sides. A fixed
+    // mapping may lie in this window (`mutable_window`): an arena goes past it, guards and all.
+    // REGIONS serializes the cursor.
+    let from = NEXT_ARENA.load(Ordering::Relaxed);
+    let guard = SFI_ARENA_STRIDE - SFI_ARENA_SIZE;
+    let Some(base) = ranges::free_slot(&regions, VA_SFI_BASE..VA_DOM_STATIC_BASE, from, SFI_ARENA_STRIDE, guard) else { return 0 };
+    NEXT_ARENA.store(base + SFI_ARENA_STRIDE, Ordering::Relaxed);
     regions.push(Region { base, len: SFI_ARENA_SIZE, kind: Kind::Anon(PAL_PROT_READ | PAL_PROT_WRITE) });
     base
 }
@@ -1093,7 +1238,10 @@ extern "C" fn thread_set_name(p: *const u8, len: usize) {
     if p.is_null() { return; }
     let mut name = [0; NAME_BYTES];
     let n = name.len().min(len);
-    if copy_in(&mut name[..n], p).is_ok() { sched_arm64::thread_set_name(name.as_ptr(), n); }
+    if copy_in(&mut name[..n], p).is_ok() {
+        sched_arm64::thread_set_name(name.as_ptr(), n);
+        usb::thread_named(thread_current(), &name[..n]);
+    }
 }
 
 extern "C" fn thread_get_name(id: u64, out: *mut u8, cap: usize) -> usize {
@@ -1107,7 +1255,7 @@ fn guest_entry(pc: u64) -> bool {
     if pc % 4 != 0 { return false; }
     match find(&lock_regions(), pc).map(|r| r.kind) {
         Some(Kind::Image(prot) | Kind::Lz4Image { prot, .. } | Kind::Anon(prot)) => prot & PAL_PROT_EXEC != 0,
-        Some(Kind::Code(2)) => true,
+        Some(Kind::Code { prot: 2, .. }) => true,
         _ => false,
     }
 }
@@ -1291,7 +1439,7 @@ pub fn redirect_to_fault_hook(frame: &mut TrapFrame, vector: u64, kind: u64) -> 
     if target < fault_lo + FAULT_STACK_HEADROOM { return false; }
     let saved = SavedFaultFrame {
         trap: *frame,
-        ctx: FaultContext { vector, error_code: frame.esr, cr2: frame.far, rip: frame.elr, rsp: frame.sp_el0, rbp: frame.x[29], rdi: frame.x[0], rsi: frame.x[1] },
+        ctx: FaultContext { vector, error_code: frame.esr, cr2: frame.far, rip: frame.elr, rsp: frame.sp_el0, rbp: frame.x[29], rdi: frame.x[0], rsi: frame.x[1], lr: frame.x[30] },
         hook: hook as u64,
         kind,
     };
@@ -1455,6 +1603,15 @@ extern "C" fn store_put_ident(key: *const u8, key_len: usize, data: *const u8, d
     boot_prof::measure_status(PalOp::Put, data_len, || store_put_inner(key, key_len, data, data_len, out))
 }
 
+/// A program changes the device's OTA key: only to one that works, at once and for later boots.
+fn put_ota_key(data: *const u8, len: usize) -> Result<u64, i32> {
+    let mut file = [0; OTA_KEY_FILE_MAX];
+    let file = file.get_mut(..len).ok_or(-EINVAL)?;
+    unsafe { try_copy_from_guest(file, data as usize) }?;
+    let key = core::str::from_utf8(file).ok().and_then(canonicalize_ota_key_text).ok_or(-EINVAL)?;
+    Board::put_ota_key(file, &key)
+}
+
 fn store_put_inner(key: *const u8, key_len: usize, data: *const u8, data_len: usize, out: *mut u64) -> i32 {
     // Fault in the result while the caller can still page it in, before committing.
     if !out.is_null() {
@@ -1469,6 +1626,12 @@ fn store_put_inner(key: *const u8, key_len: usize, data: *const u8, data_len: us
     if super::update::reserved_key(key_buf) { return -EINVAL; }
     if data_len > u32::MAX as usize { return -EINVAL; }
     if data_len != 0 && !guest_range_ok(data as usize, data_len) { return -EFAULT; }
+    if key_buf == OTA_KEY_PATHS[0] {
+        return match put_ota_key(data, data_len) {
+            Ok(ident) => if out.is_null() { 0 } else { write_guest(out, ident) },
+            Err(e) => e,
+        };
+    }
     // Copy before taking STORE: the source itself can be a store-backed
     // mapping. Use separate chunks so a large put needs no contiguous block.
     let mut chunks = Vec::new();
@@ -1868,12 +2031,13 @@ fn store_list_inner(prefix: *const u8, prefix_len: usize, out: *mut u8, cap: usi
     copy_store_result(result, out)
 }
 
+/// A VM volume of 0 bytes is freed (`Store::alloc_or_free_extent`).
 extern "C" fn store_alloc_ext(id: u64, bytes: u64, align_2m: u32, kind: u8, out_lba: *mut u64) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     if !out_lba.is_null() && !guest_range_ok(out_lba as usize, size_of::<u64>()) { return -EFAULT; }
-    match with_store(|s| s.alloc_extent(id, bytes, align_2m != 0, kind)) {
+    match with_store(|s| s.alloc_or_free_extent(id, bytes, align_2m != 0, kind)) {
         Err(e) => -errno(e),
-        Ok(e) if !out_lba.is_null() => unsafe { try_copy_to_guest(out_lba as usize, &e.start_block.to_ne_bytes()) }.err().unwrap_or(0),
+        Ok(start) if !out_lba.is_null() => unsafe { try_copy_to_guest(out_lba as usize, &start.to_ne_bytes()) }.err().unwrap_or(0),
         Ok(_) => 0,
     }
 }
@@ -2036,7 +2200,8 @@ extern "C" fn sys_telemetry(out: *mut PalSysTelemetry) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     let now = timer::monotonic_ns();
     TELEMETRY_ASKED_NS.store(now.max(1), Ordering::Relaxed);
-    log_memory_moves();
+    let free = mm_heap::free_frame_count();
+    log_memory_moves(free);
     #[cfg(feature = "board-apple")]
     super::reclaim::sample_idle(now);
     let (pkg_temp_mc, fan_rpm, sampled_ns) = board_sensors(now);
@@ -2046,7 +2211,7 @@ extern "C" fn sys_telemetry(out: *mut PalSysTelemetry) -> i32 {
         cpu_count: psci::online_count() as u32,
         uptime_ns: now,
         total_ram_bytes: BOOT_RAM.load(Ordering::Acquire),
-        free_ram_bytes: mm_heap::free_frame_count() * mm_heap::PAGE as u64,
+        free_ram_bytes: free * mm_heap::PAGE as u64,
         store_read_bytes: STORE_IO.read_bytes.load(Ordering::Relaxed),
         store_write_bytes: STORE_IO.write_bytes.load(Ordering::Relaxed),
         store_read_ops: STORE_IO.read_ops.load(Ordering::Relaxed),
@@ -2283,11 +2448,32 @@ extern "C" fn usb_serial_io(port_id: u32, buf: *mut u8, len: usize, flags: u32, 
     n
 }
 
+/// One operation on the rear port in device mode, `USB_XFER_GADGET`.
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+fn usb_gadget_call(dev_id: u32, xfer: &mut UsbXferReq) -> Result<(), i32> {
+    use makepad_os_dwc3_gadget::port::{answers, CALL_MAX};
+    let len = xfer.len as usize;
+    if dev_id != USB_DEV_GADGET || len > CALL_MAX { return Err(-EINVAL); }
+    let [a, b, c, d, e, f, g, h] = xfer.setup;
+    let (op, arg) = (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]));
+    let ptr = xfer.data as *mut u8;
+    let mut data = guest_buffer(ptr, len, !answers(op))?;
+    let n = super::dwc3_gadget::call(op, arg, &mut data);
+    if n < 0 { return Err(n as i32); }
+    if answers(op) { copy_out(ptr, &data[..(n as usize).min(len)])?; }
+    xfer.actual = n as u32;
+    Ok(())
+}
+
 extern "C" fn usb_device_xfer(dev_id: u32, req: *mut UsbXferReq) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     let mut xfer = match read_guest(req) { Ok(r) => r, Err(e) => return e };
     xfer.actual = 0;
     let transfer = |xfer: &mut UsbXferReq| -> Result<(), i32> {
+        #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+        if xfer.kind == USB_XFER_GADGET {
+            return usb_gadget_call(dev_id, xfer);
+        }
         let (direction, len) = match xfer.kind {
             USB_XFER_CONTROL => {
                 let length = u16::from_le_bytes([xfer.setup[6], xfer.setup[7]]);
@@ -2300,7 +2486,7 @@ extern "C" fn usb_device_xfer(dev_id: u32, req: *mut UsbXferReq) -> i32 {
         let input = direction & 0x80 != 0;
         let dst = xfer.data as *mut u8;
         let mut data = guest_buffer(dst, len, !input)?;
-        let rc = usb::device_xfer::<UsbPlatform>(dev_id, xfer, &mut data);
+        let rc = usb::device_xfer::<UsbPlatform>(usb::Caller::of(thread_current()), dev_id, xfer, &mut data);
         if rc != 0 { return Err(rc); }
         if input { copy_out(dst, &data[..xfer.actual as usize])?; }
         Ok(())
@@ -2395,7 +2581,36 @@ extern "C" fn pci_irq_wait(_handle: u32, _last_seq: u32, _timeout_ns: i64) -> i6
 
 // --- DMA: contiguous frames, Normal non-cacheable (the RK3399's masters do not snoop) -------------------
 
-pub(super) static DMA: KMutex<Vec<(u64, u64, usize)>, { rank::KMUTEX_DMA }> = KMutex::new(Vec::new()); // (va, pa, order)
+pub(super) static DMA: KMutex<Vec<DmaBuf>, { rank::KMUTEX_DMA }> = KMutex::new(Vec::new());
+
+pub(super) struct DmaBuf {
+    pub va: u64,
+    pub pa: u64,
+    pub order: usize,
+    /// Engines at work on it. It is not freed under them.
+    pub pins: u32,
+}
+
+/// Keeps the DMA buffer at this address while an engine reads it.
+struct DmaPin(u64);
+
+impl DmaPin {
+    /// Pins the buffer that holds `dma`, with how far the buffer goes on from there.
+    fn take(dma: u64) -> Option<(Self, u64)> {
+        DMA.lock().iter_mut().find_map(|buf| {
+            let end = buf.pa + (Board::LEAF << buf.order);
+            if !(buf.pa..end).contains(&dma) { return None; }
+            buf.pins += 1;
+            Some((Self(buf.va), end - dma))
+        })
+    }
+}
+
+impl Drop for DmaPin {
+    fn drop(&mut self) {
+        if let Some(buf) = DMA.lock().iter_mut().find(|buf| buf.va == self.0) { buf.pins -= 1; }
+    }
+}
 
 extern "C" fn dma_alloc(len: usize, flags: u32, out_va: *mut u64, out_dma: *mut u64) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
@@ -2419,10 +2634,12 @@ extern "C" fn dma_free(va: u64) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     let found = {
         let mut list = DMA.lock();
-        list.iter().position(|d| d.0 == va).map(|i| list.swap_remove(i))
+        let at = list.iter().position(|d| d.va == va);
+        if at.is_some_and(|i| list[i].pins != 0) { return -EBUSY; }
+        at.map(|i| list.swap_remove(i))
     };
     match found {
-        Some((va, pa, order)) => {
+        Some(DmaBuf { va, pa, order, .. }) => {
             Board::release_dma_alias(va, pa, order);
             mm_heap::free_frames(pa, order);
             0
@@ -2435,6 +2652,66 @@ extern "C" fn dma_sync(_va: u64, _len: usize, _flags: u32) -> i32 {
     -ENOSYS
 }
 
+// --- the SoC's hardware H.264 encoder ----------------------------------------------------------
+
+extern "C" fn h264_encoder_id() -> u32 {
+    if thread_is_rt() != 0 { return 0; }
+    Board::h264_encoder_id()
+}
+
+/// How far the picture at `dma` goes on when it lies in one of the HDMI head's buffers and the
+/// head scans one of them out now. Those buffers belong to the head for as long as the kernel
+/// runs, so an unplug during the encode leaves the engine reading RAM nobody else was given.
+#[cfg(all(feature = "board-rk3399", not(any(feature = "board-apple", feature = "board-virt"))))]
+fn hdmi_picture(dma: u64) -> Option<u64> {
+    use super::dho900_display::{scanout_for_handoff, SCANOUT_REGIONS};
+    // Before the display is up, asking for its scanout would reset the VOPs.
+    if Board::framebuffer().0.present == 0 { return None; }
+    let regions = scanout_for_handoff();
+    // The panel's buffer, the head's, then {window 0, window 2, IOMMU} of VOPL and of VOPB.
+    ranges::scanout_picture(&regions[1..SCANOUT_REGIONS - 6], regions[SCANOUT_REGIONS - 3], dma)
+}
+#[cfg(not(all(feature = "board-rk3399", not(any(feature = "board-apple", feature = "board-virt")))))]
+fn hdmi_picture(_dma: u64) -> Option<u64> { None }
+
+extern "C" fn h264_encode_dma(req: *const H264EncodeRequest, out: *mut u8, cap: usize, out_key: *mut u32) -> i64 {
+    if thread_is_rt() != 0 { return -i64::from(EPERM); }
+    if req.is_null() || out.is_null() || cap == 0 || out_key.is_null() { return -i64::from(EINVAL); }
+    if !guest_range_ok(req as usize, size_of::<H264EncodeRequest>()) || !guest_range_ok(out as usize, cap)
+        || !guest_range_ok(out_key as usize, size_of::<u32>()) {
+        return -i64::from(EFAULT);
+    }
+    let req = match read_guest(req) {
+        Ok(req) => req,
+        Err(e) => return i64::from(e),
+    };
+    // The engine reads physical memory: only the caller's own DMA buffers, and the picture the
+    // image draws on the external display.
+    let (_pin, len) = match DmaPin::take(req.dma) {
+        Some((pin, len)) => (Some(pin), len),
+        None => match hdmi_picture(req.dma) {
+            Some(len) => (None, len),
+            None => return -i64::from(EINVAL),
+        },
+    };
+    let mut fault = 0;
+    let done = Board::h264_encode(&req, len, cap, &mut |at, bytes| match copy_out(out.wrapping_add(at), bytes) {
+        Ok(()) => true,
+        Err(e) => {
+            fault = e;
+            false
+        }
+    });
+    match done {
+        _ if fault != 0 => i64::from(fault),
+        Ok((bytes, key)) => match write_guest(out_key, u32::from(key)) {
+            0 => bytes as i64,
+            e => i64::from(e),
+        },
+        Err(e) => i64::from(e),
+    }
+}
+
 // --- version 5: Hard-RT threads and the CPU topology -------------------------------------------
 // A72 workers own RT entries until destroy releases the core for the next job.
 
@@ -2445,9 +2722,9 @@ extern "C" fn rt_thread_spawn(cfg: *const RtThreadConfig, entry: extern "C" fn(*
     // Avoid pulling in the cold ELF for a probe on a machine without a suitable RT core.
     let Ok((policy, class)) = cfg.validate() else { return 0 };
     if policy == SmtPolicy::PairCoRun || class == CoreClass::Little { return 0; }
-    if !psci::CPUS.iter().enumerate().skip(1).any(|(slot, cpu)| {
-        (cfg.core_hint == RT_CORE_AUTO || cfg.core_hint as usize == slot)
-            && cpu.online.load(Ordering::Acquire) && psci::role(slot) == makepad_os_core::hal::CoreRole::HardRt
+    if !psci::online_cpus().any(|slot| {
+        slot != 0 && (cfg.core_hint == RT_CORE_AUTO || cfg.core_hint as usize == slot)
+            && psci::role(slot) == makepad_os_core::hal::CoreRole::HardRt
     }) { return 0; }
     if super::jit_image_load::prepare_rt().is_err() { return 0; }
     let tls = *IMAGE_TLS.lock();
@@ -2475,13 +2752,16 @@ extern "C" fn rt_thread_spawn_pair(cfg: *const RtThreadConfig, _e0: extern "C" f
     }
 }
 extern "C" fn cpu_topology(out: *mut CpuTopoEntry, cap: usize) -> usize {
-    use makepad_os_core::hal::CoreRole;
-    use makepad_os_core::rt::CpuRuntimeState;
+    use makepad_os_core::{arm64::RtPhase, hal::CoreRole, rt::CpuRuntimeState};
     let mut n = 0;
     for (slot, cpu) in psci::CPUS.iter().enumerate().filter(|(_, c)| c.mpidr.load(Ordering::Relaxed) != u64::MAX) {
         if n < cap && !out.is_null() {
-            let state = if psci::role(slot) == CoreRole::HardRt { CpuRuntimeState::HardRt } else { CpuRuntimeState::OsJit };
-            let online = cpu.online.load(Ordering::Acquire);
+            let online = psci::is_online(slot);
+            let state = match psci::role(slot) {
+                CoreRole::HardRt if sched_arm64::rt_phase(slot) == RtPhase::Draining => CpuRuntimeState::Draining,
+                CoreRole::HardRt => CpuRuntimeState::HardRt,
+                CoreRole::OsJit => CpuRuntimeState::OsJit,
+            };
             let entry = CpuTopoEntry {
                 core_id: slot as u32, phys_core_id: slot as u32, apic_id: cpu.mpidr.load(Ordering::Relaxed) as u32,
                 smt_idx: 0, core_class: if psci::is_big(slot) { 1 } else { 2 }, state: state as u8, online: online as u8,
@@ -2538,15 +2818,30 @@ extern "C" fn vm_create(flags: u32, out_vm_id: *mut u32) -> i32 {
 extern "C" fn vm_map_mem(vm_id: u32, gpa: u64, len: u64, flags: u32, out_host_va: *mut u64) -> i32 {
     vm_call(|| {
         if !guest_range_ok(out_host_va as usize, size_of::<u64>()) { return Err(-EFAULT); }
-        let va = hv().map_mem(vm_id, gpa, len, flags).map_err(|e| -e)?;
+        // Zeroing takes a while and must not hold up the other VMs.
+        let plan = hv().plan_map(vm_id, gpa, len, flags).map_err(|e| -e)?;
+        let ram = plan.back().map_err(|e| -e)?;
+        let va = hv().map_new(ram).map_err(|e| -e)?;
         copy_out(out_host_va, &[va])
     })
+}
+
+/// Keeps the ranges off the stack of every other control operation. They are not allocated: a
+/// discard has to work when memory has run out.
+#[inline(never)]
+fn vm_discard(vm_id: u32, src: *const makepad_os_core::hv::HvMemRange, count: usize) -> Result<(), i32> {
+    use makepad_os_core::hv::{HvMemRange, HV_DISCARD_MAX};
+    let mut ranges = [HvMemRange::default(); HV_DISCARD_MAX];
+    let ranges = ranges.get_mut(..count).filter(|r| !r.is_empty()).ok_or(-EINVAL)?;
+    for (i, range) in ranges.iter_mut().enumerate() { *range = read_guest(src.wrapping_add(i))?; }
+    hv().discard(vm_id, ranges).map_err(|e| -e)
 }
 
 extern "C" fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len: usize) -> i32 {
     use makepad_os_core::hv::{
         HvCaps, VcpuRegs, VcpuRegsArm64, VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_GET_REGS_ARM64, VCPU_CTL_KICK,
         VCPU_CTL_QUERY_CAPS, VCPU_CTL_SET_REGS, VCPU_CTL_SET_REGS_ARM64,
+        HvMemRange, VCPU_CTL_DISCARD_RAM, VCPU_CTL_RAM_STATS,
         HvSharedFrame, VCPU_CTL_ALLOC_FRAME, VCPU_CTL_FREE_FRAME, VCPU_CTL_IMPORT_FRAME, VCPU_CTL_REVOKE_FRAMES,
     };
     if thread_is_rt() != 0 { return -EPERM; }
@@ -2597,6 +2892,15 @@ extern "C" fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, a
                 _ => hv().free_frame(vm_id, frame),
             }.map_err(|e| -e)
         }
+        VCPU_CTL_DISCARD_RAM => {
+            if vcpu_id != 0 || arg_len % size_of::<HvMemRange>() != 0 { return Err(-EINVAL); }
+            vm_discard(vm_id, arg_ptr.cast(), arg_len / size_of::<HvMemRange>())
+        }
+        VCPU_CTL_RAM_STATS => {
+            if vcpu_id != 0 || arg_len != size_of::<makepad_os_core::hv::HvRamStats>() { return Err(-EINVAL); }
+            let stats = hv().ram_stats(vm_id).map_err(|e| -e)?;
+            copy_out(arg_ptr.cast(), &[stats])
+        }
         // The sregs and xstate records are x86 state.
         _ => Err(-ENOSYS),
     })
@@ -2606,7 +2910,7 @@ extern "C" fn vm_vcpu_run(vm_id: u32, vcpu_id: u32, run: *mut VcpuRunState) -> i
     vm_call(|| {
         let mut state = read_guest(run.cast_const())?;
         let mut cpu = hv().start_run(vm_id, vcpu_id, &mut state).map_err(|e| -e)?;
-        let result = cpu.enter(&mut state, |ipa| hv().cow(vm_id, ipa));
+        let result = cpu.enter(&mut state, |ipa, page| hv().cow(vm_id, ipa, page));
         hv().finish_run(cpu);
         result.map_err(|e| -e)?;
         copy_out(run, &[state])
@@ -2655,7 +2959,9 @@ extern "C" fn vm_mem_read(vm_id: u32, gpa: u64, dst: *mut u8, len: usize) -> i32
 extern "C" fn vm_mem_write(vm_id: u32, gpa: u64, src: *const u8, len: usize) -> i32 {
     vm_call(|| {
         let buf = guest_buffer(src, len, true)?;
-        hv().mem_write(vm_id, gpa, &buf).map_err(|e| -e)
+        let (port, pages) = hv().plan_write(vm_id, gpa, buf.len()).map_err(|e| -e)?;
+        let mut pages = NewPages::new(port, pages).map_err(|e| -e)?;
+        hv().mem_write(vm_id, gpa, &buf, &mut pages).map_err(|e| -e)
     })
 }
 
@@ -2678,6 +2984,21 @@ extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush:
     if flush != 0 { status(with_store(|s| s.flush())) } else { 0 }
 }
 
+// --- version 26: the board's, -ENODEV without them ---------------------------------------------
+
+extern "C" fn platform_irq_attach(source: u32, trigger: u32, out_handle: *mut u32) -> i32 { Board::platform_irq_attach(source, trigger, out_handle) }
+extern "C" fn platform_irq_wait(handle: u32, last_seq: u32, timeout_ns: i64) -> i64 { Board::platform_irq_wait(handle, last_seq, timeout_ns) }
+extern "C" fn platform_irq_ack(handle: u32, seq: u32) -> i32 { Board::platform_irq_ack(handle, seq) }
+extern "C" fn lease_submit(req: *const PalLeaseSubmit) -> i32 { Board::lease_submit(req) }
+extern "C" fn lease_return(token: *const PalLeaseToken, op: u32) -> i32 { Board::lease_return(token, op) }
+extern "C" fn clock_page_info(out: *mut PalClockPageInfo) -> i32 { Board::clock_page_info(out) }
+extern "C" fn rt_channel_try_submit(channel: u32, msg: *const u8, len: usize) -> i32 {
+    // The channel drives an actuator: never from a thread that nothing would stop.
+    if !sched_arm64::may_actuate() { return -EPERM; }
+    Board::rt_channel_try_submit(channel, msg, len)
+}
+extern "C" fn rt_channel_poll(channel: u32, out: *mut u8, cap: usize) -> i64 { Board::rt_channel_poll(channel, out, cap) }
+
 // --- the table --------------------------------------------------------------------------------------------
 
 
@@ -2685,6 +3006,10 @@ extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush:
 // assembly veneer before Rust can acquire an allocator, MMU or store lock. A
 // page-in on the caller's stack must never recursively acquire one of those locks.
 // An entry called from kernel code is already on SP_EL1.
+//
+// The outermost call ends in `leave_pal`, which masks interrupts and returns the DAIF to go
+// back to. They come on again only when the frame is popped, so an interrupt sees either a
+// masked exit or the two instructions of the tail, which `finish_tail` completes for it.
 core::arch::global_asm!(r#"
     .text
     .balign 4
@@ -2694,11 +3019,43 @@ arm64_enter_pal:
     msr spsel,#1
     stp x29,x30,[sp,#-16]!
     blr x16
+    stp x0,x1,[sp,#-16]!
+    bl {leave_pal}
+    mov x17,x0
+    ldp x0,x1,[sp],#16
     ldp x29,x30,[sp],#16
+    msr daif,x17
+    .global arm64_pal_tail
+arm64_pal_tail:
     msr spsel,#0
     ret
+    .global arm64_pal_tail_end
+arm64_pal_tail_end:
 1:  br x16
-"#);
+"#, leave_pal = sym leave_pal);
+
+extern "C" fn leave_pal() -> u64 {
+    use makepad_os_core::hal::Arch;
+    let daif: u64;
+    // SAFETY: reads this core's interrupt masks.
+    unsafe { core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    let _ = super::Arm64::disable_irqs();
+    // DAIF has the mask bits where SPSR has them.
+    sched_arm64::leave_pal(super::Arm64::spsr_irqs_enabled(daif));
+    daif
+}
+
+/// Ends the PAL veneer's tail in the frame of an interrupt taken there.
+pub(super) fn finish_tail(frame: &mut TrapFrame) {
+    extern "C" {
+        fn arm64_pal_tail();
+        fn arm64_pal_tail_end();
+    }
+    let pc = |label: unsafe extern "C" fn()| label as usize as u64;
+    if let Some((elr, spsr)) = makepad_os_core::arm64::finish_pal_tail(frame.elr, frame.spsr, frame.x[30], pc(arm64_pal_tail)..pc(arm64_pal_tail_end)) {
+        (frame.elr, frame.spsr) = (elr, spsr);
+    }
+}
 macro_rules! pal_table {
     ($($name:ident),* $(,)?) => {
         $(core::arch::global_asm!(concat!(".text\n.balign 4\n.global arm64_pal_", stringify!($name),
@@ -2765,6 +3122,9 @@ pal_table!(
     store_stage_close,
     net_link_mbps,
     ota_patch_reply,
+    h264_encoder_id, h264_encode_dma,
+    platform_irq_attach, platform_irq_wait, platform_irq_ack, lease_submit, lease_return,
+    clock_page_info, rt_channel_try_submit, rt_channel_poll,
 );
 use super::update::{kernel_self_update_commit, kernel_self_update_kexec, kernel_self_update_stage, kernel_self_update_status};
 
@@ -2780,6 +3140,15 @@ pub(super) fn or_boot_flags(mask: u32) { BOOT_FLAGS.fetch_or(mask & !BOOT_FLAG_H
 #[cfg(not(feature = "board-apple"))]
 pub(super) fn wall_clock_secs_kernel() -> u64 { wall_clock_secs() }
 
+/// An update build stands in for the app these boards' watchdogs wait for. The RK3399's is fed by
+/// its OTA responder, app or not.
+fn update_build_progress() {
+    #[cfg(feature = "board-apple")]
+    super::apple_boot::apple_wdt::ui_progress();
+    #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
+    super::rk3399_boot::boot_progress();
+}
+
 extern "C" fn boot_notify(event: u32) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     match event {
@@ -2791,6 +3160,10 @@ extern "C" fn boot_notify(event: u32) -> i32 {
         }
         BOOT_NOTIFY_APP_VERIFIED => APP_VERIFIED.store(true, Ordering::Release),
         BOOT_NOTIFY_APP_EXITED | BOOT_NOTIFY_APP_FAILED => APP_UNHEALTHY.store(true, Ordering::Release),
+        BOOT_NOTIFY_UPDATE_BUILDING => {
+            let trial = BOOT_FLAGS.load(Ordering::Acquire) & BOOT_FLAG_TRIAL_BOOT != 0;
+            if update_build_feeds_watchdog(trial, app_first_frame_seen(), app_unhealthy()) { update_build_progress(); }
+        }
         _ => return -EINVAL,
     }
     0
@@ -2809,11 +3182,11 @@ pub(super) fn hw_csprng_ready() -> bool {
     BOOT_FLAGS.load(Ordering::Acquire) & BOOT_FLAG_HW_CSPRNG != 0
 }
 
-#[cfg(not(feature = "board-apple"))]
 pub(super) fn set_boot_identity(slot: u32, flags: u32) {
     BOOT_SLOT.store(slot, Ordering::Release);
-    // Only this kernel's successful hardware seed can assert CSPRNG readiness.
-    BOOT_FLAGS.update(Ordering::AcqRel, Ordering::Acquire, |old| (old & BOOT_FLAG_HW_CSPRNG) | (flags & !BOOT_FLAG_HW_CSPRNG));
+    // What this kernel found out about its own hardware: a boot identity neither asserts nor clears it.
+    const HARDWARE_FLAGS: u32 = BOOT_FLAG_HW_CSPRNG | BOOT_FLAG_H264_ENCODER;
+    BOOT_FLAGS.update(Ordering::AcqRel, Ordering::Acquire, |old| (old & HARDWARE_FLAGS) | (flags & !HARDWARE_FLAGS));
 }
 
 static BOOT_RAM: AtomicU64 = AtomicU64::new(0);

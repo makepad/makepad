@@ -420,7 +420,7 @@ fn form_tool(h: &WebHost, index: &makepad_web_paint::PaintIndex, node: NodeId, n
     for child in dom.descendants(node) {
         let Some(el) = dom.element_data(child) else { continue };
         if !(el.is_html("input") || el.is_html("select") || el.is_html("textarea")) { continue; }
-        let kind = if el.is_html("input") { input_type(el) } else { el.tag.clone() };
+        let kind = if el.is_html("input") { input_type(el) } else { el.tag.to_string() };
         password |= kind == "password";
         if matches!(kind.as_str(), "submit" | "button" | "reset" | "image" | "hidden" | "file")
             || crate::dom_adapter::is_disabled(dom, child) || el.attr("readonly").is_some() { continue; }

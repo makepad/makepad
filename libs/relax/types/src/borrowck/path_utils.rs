@@ -59,7 +59,7 @@ pub fn borrow_of_local_data(projs: &crate::mir::ProjTable, place: &Place) -> boo
 /// (directly, or through the reference that a by-reference capture is), the upvar's index. This can only
 /// be `self` in the current MIR, because that is the only time we directly access the fields of a closure.
 pub fn is_upvar_field_projection(tcx: &Tcx, body: &Body, place: &Place) -> Option<crate::mir::FieldIdx> {
-    is_upvar_field_projection_slice(tcx, body, place.local, body.projs.elems(place.proj))
+    is_upvar_field_projection_slice(tcx, body, place.local, body.arena.projs.elems(place.proj))
 }
 pub fn is_upvar_field_projection_slice(tcx: &Tcx, body: &Body, local: Local, mut projection: &[PlaceElem]) -> Option<crate::mir::FieldIdx> {
     let mut by_ref = false;

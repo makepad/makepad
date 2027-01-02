@@ -3,6 +3,7 @@
 //! `MetalMrtPipeline`, `describe_mrt_attachments`); the shader compiler (Cx side) made the MSL,
 //! nothing is composed here.
 
+use super::compiles::CompileSlot;
 use super::device::{Device, Done, Mailbox};
 use super::resources::{mtl_format, MtlFmt};
 use crate::types::*;
@@ -668,7 +669,7 @@ pub(super) fn create(
     let device = RcObjcId::from_unowned(NonNull::new(dev.device).expect("device"));
     let job = state.clone();
     let precise = desc.flags & pipeline_flags::PRECISE != 0;
-    dev.compile(Box::new(move || compile(device, job, precise)));
+    dev.compiles.push(Arc::as_ptr(&state) as usize, move |slot| compile(device, job, precise, slot));
     state
 }
 
@@ -762,7 +763,9 @@ pub fn compile_msl(source: &str) -> Result<(), String> {
 /// The line a precise-math MSL source starts with (`shader_ir_metal`).
 const PRECISE_PRAGMA: &str = "#pragma clang fp contract(off)";
 
-fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
+/// Submits the library and then the base state. `slot` is held until the pipeline is ready or
+/// failed.
+fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool, slot: Arc<CompileSlot>) {
     if ready.blend_add && ready.can_blend {
         if let Some(error) = add_blend_error(&ready.declared, ready.written) {
             ready.failure(error);
@@ -777,6 +780,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
         if library == nil {
             let description = library_errors(describe_error(error, "Metal returned no library"));
             ready.failure(format!("{description}\n{callback_source}"));
+            slot.release();
             return;
         }
         let pool: ObjcId = unsafe { msg_send![class!(NSAutoreleasePool), new] };
@@ -795,6 +799,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
                 ready.render_state.as_ref(),
             );
             let ready = ready.clone();
+            let slot = slot.clone();
             let completion = objc_block!(move |pipeline: ObjcId, error: ObjcId| {
                 ready.settle(match NonNull::new(pipeline) {
                     Some(p) => Ok(RcObjcId::from_unowned(p)),
@@ -802,12 +807,14 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
                         format!("blend_op: @Add requires Metal color attachment blending for {:?}: {}", ready.declared, describe_error(error, "Metal returned no pipeline"))
                     } else { describe_error(error, "Metal returned no pipeline") }),
                 });
+                slot.release();
             });
             unsafe {
                 let _: () = msg_send![callback_device.as_id(), newRenderPipelineStateWithDescriptor: descriptor.as_id() completionHandler: &completion];
             }
         } else {
             ready.failure("Metal library is missing vertex_main or fragment_main".into());
+            slot.release();
         }
         unsafe {
             let _: () = msg_send![pool, release];
@@ -822,7 +829,6 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
 mod tests {
     use super::*;
     use super::super::Pool;
-    use std::sync::mpsc;
     use std::time::Duration;
 
     const MSL: &str = "#include <metal_stdlib>
@@ -877,8 +883,8 @@ program_source:9:1: warning: unused variable 'b'\n    int b;";
     #[test]
     fn depth_and_color_only_passes_select_distinct_psos_and_survive_relaunch() {
         let _pool = Pool::new();
-        let (wake, events) = mpsc::channel();
-        let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
+        let (bells, events) = crate::doorbell::SessionBells::heard();
+        let mailbox = Mailbox::new(bells);
         let dev = Device::new(mailbox).expect("Metal device");
         let desc = PipelineDesc { outputs: 1, color_formats: [format::RGBA8, 0, 0, 0], ..Default::default() };
         let create_state = |taken| create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, &desc, None, "depth formats", taken);
@@ -924,8 +930,8 @@ program_source:9:1: warning: unused variable 'b'\n    int b;";
 
     /// With no layout probes, base compilation posts exactly one completion.
     fn compile_base(desc: &PipelineDesc) -> (Device, Arc<PipeState>, Result<(), String>) {
-        let (wake, events) = mpsc::channel();
-        let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
+        let (bells, events) = crate::doorbell::SessionBells::heard();
+        let mailbox = Mailbox::new(bells);
         let dev = Device::new(mailbox).expect("Metal device");
         let state = create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, desc, None, "base compile", None);
         events.recv_timeout(Duration::from_secs(30)).expect("base compile completion");
@@ -989,7 +995,7 @@ program_source:9:1: warning: unused variable 'b'\n    int b;";
     #[test]
     fn select_stays_pending_before_base_ready_for_non_base_states() {
         let _pool = Pool::new();
-        let dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
+        let dev = Device::new(Mailbox::new(crate::doorbell::SessionBells::heard().0)).expect("Metal device");
         let formats = [MtlFmt::BGRA8_UNORM];
         let depth = MtlFmt::DEPTH32_FLOAT;
         let state = pending_state(&dev, &formats, depth);
@@ -1055,8 +1061,8 @@ program_source:9:1: warning: unused variable 'b'\n    int b;";
     #[test]
     fn a_wanted_declared_layout_answers_once_its_solid_state_is_built() {
         let _pool = Pool::new();
-        let (wake, events) = mpsc::channel();
-        let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
+        let (bells, events) = crate::doorbell::SessionBells::heard();
+        let mailbox = Mailbox::new(bells);
         let dev = Device::new(mailbox).expect("Metal device");
         let desc = PipelineDesc { outputs: 1, color_formats: [format::BGRA8, 0, 0, 0], ..Default::default() };
         let state = create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, &desc, None, "declared want", None);
@@ -1089,7 +1095,7 @@ program_source:9:1: warning: unused variable 'b'\n    int b;";
     #[test]
     fn a_probed_state_waits_for_the_base_and_wakes_a_pass_waiting_on_it() {
         let _pool = Pool::new();
-        let dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
+        let dev = Device::new(Mailbox::new(crate::doorbell::SessionBells::heard().0)).expect("Metal device");
         let formats = [MtlFmt::BGRA8_UNORM];
         let depth = MtlFmt::DEPTH32_FLOAT;
         let state = Arc::new(pending_state(&dev, &formats, depth));

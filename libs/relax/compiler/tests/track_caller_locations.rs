@@ -99,3 +99,12 @@ fn locations_in_a_local_macro() {
     assert_eq!(file, file!());
     assert_eq!(line, panic_line);
 }
+
+// parentheses are part of an expression's place in the source
+#[test]
+fn parenthesized_call_is_at_its_parenthesis() {
+    #[track_caller]
+    fn column() -> u32 { std::panic::Location::caller().column() }
+    let plain = column(); let inside = 0 + (column());
+    assert_eq!((plain, inside), (17, 44));
+}

@@ -68,6 +68,48 @@ pub fn set_glyph_rendering(cx: &mut Cx, glyph_rendering: GlyphRendering) {
 #[cfg(target_arch = "wasm32")]
 const ATLAS_IDLE_SECS: f64 = 300.0;
 
+/// How long after a window's last scale change its scale counts as still.
+#[cfg(not(target_arch = "wasm32"))]
+const SCALE_SETTLE_SECS: f64 = 0.2;
+
+/// Whether a window's scale is moving (a scale slider, a pinch): changing again before it settled.
+/// Strikes fitted to one exact size would each be drawn for a single frame then, so text draws
+/// from images that serve every size, and gets its strikes back once the scale rests.
+#[derive(Default)]
+struct ScaleMotion {
+    /// Each window's scale and when it last changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    seen: Vec<(WindowId, f64, Option<f64>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    settle: Timer,
+    moving: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ScaleMotion {
+    /// Takes the windows' scales as a draw finds them; true when a moving scale moved on.
+    fn follow(&mut self, scales: impl Iterator<Item = (WindowId, f64)>, now: f64) -> bool {
+        let mut moved = false;
+        let mut kept = 0;
+        for (window, scale) in scales {
+            let changed = match self.seen.get(kept) {
+                Some((id, old, changed)) if *id == window => {
+                    if *old == scale { *changed } else {
+                        moved |= changed.is_some_and(|at| now - at < SCALE_SETTLE_SECS);
+                        Some(now)
+                    }
+                }
+                _ => None,
+            };
+            if kept < self.seen.len() { self.seen[kept] = (window, scale, changed); } else { self.seen.push((window, scale, changed)); }
+            kept += 1;
+        }
+        self.seen.truncate(kept);
+        self.moving |= moved;
+        moved
+    }
+}
+
 #[derive(Default)]
 struct LazyFontRequests {
     requested: FxHashSet<(FontFamilyId, LazyFontFamily)>,
@@ -114,6 +156,7 @@ pub struct Fonts {
     /// Outside native coverage, outline glyphs at or above this size draw as Slug curves.
     slug_min_dpxs_per_em: f32,
     prefer_sdf_text: bool,
+    scale_motion: ScaleMotion,
     glyph_rendering: GlyphRendering,
     default_outline_rasterization_mode: OutlineRasterizationMode,
     #[cfg(target_arch = "wasm32")]
@@ -153,6 +196,11 @@ impl Fonts {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(cx: &mut Cx, settings: layouter::Settings) -> Self {
         let layouter = Layouter::new(settings);
+        if cx.prefers_sdf_text() {
+            // These backends' text shader (`platform_text_override::sdf_only`) reads only the plain
+            // field of a multi-channel glyph, so making one is work nobody sees.
+            layouter.rasterizer().borrow_mut().set_outline_rasterization_mode(OutlineRasterizationMode::Sdf);
+        }
         let default_outline_rasterization_mode = layouter.rasterizer().borrow().outline_rasterization_mode();
         let mut fonts = Self {
             layouter,
@@ -179,6 +227,7 @@ impl Fonts {
             // while Slug-capable backends render Bezier curves directly.
             slug_min_dpxs_per_em: if cx.prefers_sdf_text() { f32::INFINITY } else { 0.0 },
             prefer_sdf_text: cx.prefers_sdf_text(),
+            scale_motion: Default::default(),
             glyph_rendering: GlyphRendering::PlatformDefault,
             default_outline_rasterization_mode,
             unavailable_fonts: FxHashSet::default(),
@@ -242,6 +291,7 @@ impl Fonts {
             slug_atlas: SlugAtlas::new(cx),
             slug_min_dpxs_per_em: 0.0,
             prefer_sdf_text: false,
+            scale_motion: Default::default(),
             glyph_rendering: GlyphRendering::PlatformDefault,
             default_outline_rasterization_mode,
             msdf_job_sender,
@@ -329,7 +379,7 @@ impl Fonts {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn coverage_size(&self, dpi: f64, dpxs_per_em: f32) -> Option<f32> {
-        if self.glyph_rendering != GlyphRendering::PlatformDefault || (dpi >= 2.0 && !self.prefer_sdf_text) {
+        if self.scale_motion.moving || self.glyph_rendering != GlyphRendering::PlatformDefault || (dpi >= 2.0 && !self.prefer_sdf_text) {
             return None;
         }
         // Equivalent point sizes and font scales can differ by a few ulps.
@@ -342,7 +392,9 @@ impl Fonts {
     }
 
     pub fn should_use_slug_glyph(&self, dpxs_per_em: f32) -> bool {
-        dpxs_per_em >= self.slug_min_dpxs_per_em
+        // Up to the smallest field every size shares one image; past it each size has its own.
+        let shared = || self.layouter.rasterizer().borrow().msdf_resolution().min_dpxs_per_em;
+        dpxs_per_em >= self.slug_min_dpxs_per_em || (self.scale_motion.moving && dpxs_per_em > shared())
     }
 
     /// Returns whether a glyph should come from an SDF the worker builds, drawing with Slug until then.
@@ -778,11 +830,29 @@ impl Fonts {
         }
     }
 
+    /// Text gets the strikes of its exact size back once a moving scale rests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn handle_event(cx: &mut Cx, event: &Event) {
+        let Event::Timer(timer) = event else { return };
+        let Some(fonts) = cx.get_global_ref::<Rc<RefCell<Fonts>>>().cloned() else { return };
+        let Ok(mut fonts) = fonts.try_borrow_mut() else { return };
+        if fonts.scale_motion.settle.is_timer(timer).is_some() {
+            fonts.scale_motion.settle = Timer::empty();
+            fonts.scale_motion.moving = false;
+            cx.redraw_all();
+        }
+    }
+
     /// The start of a draw. Under the HAL: takes what the font service answered since the last one
     /// (the atlas textures lent to this session, the glyphs that arrived or were taken back).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx, _draw_event: &DrawEvent) {
         use crate::makepad_platform::{hal_font_wire as wire, HalFontEvent};
+        let scales = cx.windows.id_iter().map(|id| (id, cx.windows[id].window_geom.dpi_factor));
+        if self.scale_motion.follow(scales, Cx::monotonic_now()) {
+            cx.stop_timer(self.scale_motion.settle);
+            self.scale_motion.settle = cx.start_timeout(SCALE_SETTLE_SECS);
+        }
         for event in cx.hal_take_font_events() {
             let mut rasterizer = self.layouter.rasterizer().borrow_mut();
             let client = rasterizer.client_mut();
@@ -980,6 +1050,7 @@ mod tests {
         assert!(!slug_cx.prefers_sdf_text());
         let slug_fonts = super::Fonts::new(&mut slug_cx, super::layouter::Settings::default());
         assert_eq!(slug_fonts.slug_min_dpxs_per_em, 0.0);
+        assert_eq!(slug_fonts.outline_rasterization_mode(), super::OutlineRasterizationMode::Msdf);
         assert_eq!(slug_fonts.coverage_size(1.0, 32.0_f32.next_up()), Some(32.0));
         assert_eq!(slug_fonts.coverage_size(1.0, 32.001), None);
         assert_eq!(slug_fonts.coverage_size(2.0, 24.0), None);
@@ -993,6 +1064,7 @@ mod tests {
         assert!(sdf_cx.prefers_sdf_text());
         let mut sdf_fonts = super::Fonts::new(&mut sdf_cx, super::layouter::Settings::default());
         assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.outline_rasterization_mode(), super::OutlineRasterizationMode::Sdf);
         assert_eq!(sdf_fonts.coverage_size(1.25, 24.0), Some(24.0));
         assert_eq!(sdf_fonts.coverage_size(2.0, 20.0), Some(20.0));
         assert_eq!(sdf_fonts.coverage_size(2.0, 24.0), None);
@@ -1006,6 +1078,59 @@ mod tests {
         assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), None);
         sdf_fonts.apply_glyph_rendering(super::GlyphRendering::PlatformDefault);
         assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.outline_rasterization_mode(), super::OutlineRasterizationMode::Sdf);
         assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), Some(16.0));
+    }
+
+    /// A scale dragged there and back between 1x and 3x draws every step from the same images: once
+    /// it moves, one curve or shared field a glyph, and never another strike.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_moving_scale_asks_the_host_for_no_new_sizes() {
+        use super::super::{font::{Font, FontId}, font_face::FontFace};
+        use crate::makepad_platform::{hal_font_wire::kind, makepad_hal::{info_flags, HalInfo}, HostBuf, WindowId};
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources/IBMPlexSans-Text.ttf");
+        for flags in [0, info_flags::PREFER_SDF_TEXT] {
+            let mut cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
+            cx.hal_attach_session(HalInfo { flags, ..Default::default() });
+            let mut fonts = super::Fonts::new(&mut cx, super::layouter::Settings::default());
+            let face = FontFace::from_data_and_index(HostBuf::from_file_mmap_or_read(&path).unwrap(), 0).unwrap();
+            let font = Font::new(FontId::from(0xF0_u64), fonts.rasterizer().clone(), face, 0.0, 0.0);
+            // The images one frame at `scale` asks the host for, as (kind, glyph, size).
+            let draw = |fonts: &mut super::Fonts, scale: f64, now: f64| {
+                fonts.scale_motion.follow([(WindowId(0, 1), scale)].into_iter(), now);
+                for points in [9.0f32, 12.0, 13.5, 20.0] {
+                    let px = points * 4.0 / 3.0 * scale as f32;
+                    for glyph in [36, 44, 50] {
+                        if let Some(size) = fonts.coverage_size(scale, px) {
+                            fonts.rasterizer().borrow_mut().rasterize_coverage(&font, glyph, size);
+                        } else if fonts.should_use_slug_glyph(px) {
+                            fonts.get_or_cache_slug_glyph(&font, glyph);
+                        } else {
+                            fonts.rasterizer().borrow_mut().rasterize_glyph(&font, glyph, px);
+                        }
+                    }
+                }
+                let outbox = fonts.rasterizer().borrow_mut().client_mut().take_outbox();
+                outbox.requests.into_iter().flat_map(|(_, kind, glyphs)| glyphs.into_iter().map(move |g| (kind, g.0))).collect::<Vec<_>>()
+            };
+            let strikes = draw(&mut fonts, 1.0, 0.0);
+            assert_eq!(strikes.len(), 12, "a strike a glyph and size");
+            assert!(strikes.iter().all(|(k, _)| *k == kind::COVERAGE));
+            let mut asked = Vec::new();
+            for step in 1..=400i32 {
+                let scale = f64::from(300 - (step - 200).abs()) / 100.0;
+                let news = draw(&mut fonts, scale, f64::from(step) / 60.0);
+                assert_eq!(fonts.scale_motion.moving, step > 1, "one change is no motion");
+                if step > 1 { asked.extend(news); }
+            }
+            asked.sort();
+            let kinds: &[u32] = if flags == 0 { &[kind::SLUG] } else { &[kind::SDF, kind::SLUG] };
+            let mut once: Vec<_> = kinds.iter().flat_map(|k| [36, 44, 50].map(|g| (*k, g))).collect();
+            once.sort();
+            assert_eq!(asked, once, "each glyph once for the whole drag");
+            fonts.scale_motion.moving = false;
+            assert_eq!(fonts.coverage_size(1.0, 16.0), Some(16.0), "at rest the strikes are back");
+        }
     }
 }

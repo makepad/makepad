@@ -1,18 +1,13 @@
-//! Arbitrary-precision integers: the arithmetic behind the BigInt type
-//! (ECMA-262 §6.1.6.2). Sign and magnitude, with the magnitude in base 2^32,
-//! least significant limb first. Nothing here knows the VM.
+//! The BigInt type's arithmetic (ECMA-262 §6.1.6.2): `makepad_bigint` under
+//! JavaScript's rules. The engine's size limit, the operations that fail, the
+//! fixed-width wraps and the source and string grammars are here. Nothing
+//! here knows the VM.
 
-mod muldiv;
-
+use makepad_bigint::BigInt;
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct JsBigInt {
-    neg: bool,
-    /// Invariant: no leading zero limb (`mag.last() != Some(&0)`); zero is
-    /// `{ neg: false, mag: [] }`.
-    mag: Vec<u32>,
-}
+pub struct JsBigInt(BigInt);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BigIntError {
@@ -24,80 +19,23 @@ pub enum BigIntError {
 /// The longest BigInt an operation may produce.
 pub const MAX_BIGINT_BITS: u64 = 1 << 30;
 
-fn trim(mag: &mut Vec<u32>) {
-    while mag.last() == Some(&0) {
-        mag.pop();
-    }
-}
-
-fn cmp_mag(a: &[u32], b: &[u32]) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
-}
-
-fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(long.len() + 1);
-    let mut carry = 0u64;
-    for (i, &x) in long.iter().enumerate() {
-        let sum = x as u64 + short.get(i).copied().unwrap_or(0) as u64 + carry;
-        out.push(sum as u32);
-        carry = sum >> 32;
-    }
-    if carry != 0 {
-        out.push(carry as u32);
-    }
-    out
-}
-
-/// `a - b` for `a >= b`.
-fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len());
-    let mut borrow = 0i64;
-    for (i, &x) in a.iter().enumerate() {
-        let diff = x as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
-        out.push(diff as u32);
-        borrow = i64::from(diff < 0);
-    }
-    trim(&mut out);
-    out
-}
-
-fn shl_mag(mag: &[u32], n: u64) -> Vec<u32> {
-    let (limbs, bits) = ((n / 32) as usize, (n % 32) as u32);
-    let mut out = vec![0u32; limbs];
-    let mut carry = 0u32;
-    for &x in mag {
-        out.push(if bits == 0 { x } else { (x << bits) | carry });
-        carry = if bits == 0 { 0 } else { x >> (32 - bits) };
-    }
-    if carry != 0 {
-        out.push(carry);
-    }
-    out
-}
-
-fn shr_mag(mag: &[u32], n: u64) -> Vec<u32> {
-    let (limbs, bits) = ((n / 32) as usize, (n % 32) as u32);
-    let Some(rest) = mag.get(limbs..) else { return Vec::new() };
-    let mut out: Vec<u32> = (0..rest.len())
-        .map(|i| {
-            let high = rest.get(i + 1).copied().unwrap_or(0);
-            if bits == 0 { rest[i] } else { (rest[i] >> bits) | (high << (32 - bits)) }
-        })
-        .collect();
-    trim(&mut out);
-    out
+/// A bit count for `usize` shifts. One past the address space is past every
+/// magnitude as well, so it saturates.
+fn bit_count(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 impl JsBigInt {
-    pub(crate) fn from_parts(neg: bool, mut mag: Vec<u32>) -> Self {
-        trim(&mut mag);
-        JsBigInt { neg: neg && !mag.is_empty(), mag }
+    /// A decimal literal with more digits converts at run time, under fuel.
+    pub const EAGER_DECIMAL_DIGITS: usize = 1024;
+
+    pub(crate) fn from_parts(neg: bool, mag: Vec<u32>) -> Self {
+        JsBigInt(BigInt::from_parts(neg, mag))
     }
 
     /// Unsigned little-endian magnitude for structured serialization.
     pub fn magnitude_le(&self) -> Vec<u8> {
-        let mut bytes: Vec<_> = self.mag.iter().flat_map(|limb| limb.to_le_bytes()).collect();
+        let mut bytes: Vec<_> = self.magnitude().iter().flat_map(|limb| limb.to_le_bytes()).collect();
         bytes.truncate((self.bit_len() as usize).div_ceil(8));
         bytes
     }
@@ -112,86 +50,29 @@ impl JsBigInt {
     }
 
     pub fn from_i64(v: i64) -> Self {
-        let m = v.unsigned_abs();
-        Self::from_parts(v < 0, vec![m as u32, (m >> 32) as u32])
+        JsBigInt(BigInt::from_i64(v))
     }
 
     pub fn from_u64(v: u64) -> Self {
-        Self::from_parts(false, vec![v as u32, (v >> 32) as u32])
+        JsBigInt(BigInt::from_u64(v))
     }
 
     pub fn from_i128(v: i128) -> Self {
-        let m = v.unsigned_abs();
-        Self::from_parts(
-            v < 0,
-            vec![m as u32, (m >> 32) as u32, (m >> 64) as u32, (m >> 96) as u32],
-        )
+        JsBigInt(BigInt::from_i128(v))
     }
 
     pub fn to_i128(&self) -> Option<i128> {
-        if self.mag.len() > 4 {
-            return None;
-        }
-        let mut m = 0u128;
-        for (i, &limb) in self.mag.iter().enumerate() {
-            m |= (limb as u128) << (i * 32);
-        }
-        if self.neg {
-            if m == (i128::MAX as u128) + 1 {
-                Some(i128::MIN)
-            } else if m <= i128::MAX as u128 {
-                Some(-(m as i128))
-            } else {
-                None
-            }
-        } else if m <= i128::MAX as u128 {
-            Some(m as i128)
-        } else {
-            None
-        }
+        self.0.to_i128()
     }
 
     /// The BigInt of a finite integral double, exactly; `None` otherwise.
     pub fn from_f64(n: f64) -> Option<Self> {
-        if !n.is_finite() || n.fract() != 0.0 {
-            return None;
-        }
-        if n == 0.0 {
-            return Some(Self::default());
-        }
-        let bits = n.abs().to_bits();
-        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
-        let shift = (bits >> 52) as i64 - 1075;
-        let mag = Self::from_u64(mantissa).mag;
-        let mag = if shift >= 0 { shl_mag(&mag, shift as u64) } else { shr_mag(&mag, (-shift) as u64) };
-        Some(Self::from_parts(n < 0.0, mag))
+        BigInt::from_f64(n).map(JsBigInt)
     }
 
     /// The nearest double (ties to even); `±Infinity` from 2^1024 on.
     pub fn to_f64(&self) -> f64 {
-        let bits = self.bit_len();
-        let magnitude = if bits <= 64 {
-            self.low_u64() as f64
-        } else if bits > 1024 {
-            f64::INFINITY
-        } else {
-            // The top 64 bits, with every lower bit folded into a sticky
-            // bit, round the same way the whole number does.
-            let shift = bits - 64;
-            let top = shr_mag(&self.mag, shift);
-            let mut top = top[0] as u64 | ((top[1] as u64) << 32);
-            let whole = (shift / 32) as usize;
-            let partial = self.mag[whole] & ((1u32 << (shift % 32)) - 1);
-            if partial != 0 || self.mag[..whole].iter().any(|&x| x != 0) {
-                top |= 1;
-            }
-            top as f64 * 2f64.powi(shift as i32)
-        };
-        if self.neg { -magnitude } else { magnitude }
-    }
-
-    fn low_u64(&self) -> u64 {
-        self.mag.first().copied().unwrap_or(0) as u64 | ((self.mag.get(1).copied().unwrap_or(0) as u64) << 32)
+        self.0.to_f64()
     }
 
     /// The value modulo 2^64, as a signed integer.
@@ -201,178 +82,148 @@ impl JsBigInt {
 
     /// The value modulo 2^64.
     pub fn to_u64_wrapping(&self) -> u64 {
-        if self.neg { self.low_u64().wrapping_neg() } else { self.low_u64() }
+        let limb = |i: usize| self.magnitude().get(i).copied().unwrap_or(0) as u64;
+        let low = limb(0) | (limb(1) << 32);
+        if self.is_negative() { low.wrapping_neg() } else { low }
     }
 
     pub fn is_zero(&self) -> bool {
-        self.mag.is_empty()
+        self.0.is_zero()
     }
 
     pub fn is_negative(&self) -> bool {
-        self.neg
+        self.0.is_negative()
     }
 
     /// Bits in the magnitude; 0 for zero.
     pub fn bit_len(&self) -> u64 {
-        match self.mag.last() {
-            Some(top) => self.mag.len() as u64 * 32 - top.leading_zeros() as u64,
-            None => 0,
-        }
+        self.0.bit_len() as u64
     }
 
     /// Heap bytes the limbs take (for allocation accounting).
     pub fn byte_size(&self) -> usize {
-        self.mag.len() * 4
+        self.limbs() * 4
     }
 
     /// Limbs in the magnitude: the `n` of the cost formulas.
     pub fn limbs(&self) -> usize {
-        self.mag.len()
+        self.magnitude().len()
     }
 
     /// The magnitude, least significant limb first (`from_parts` inverts it).
     pub(crate) fn magnitude(&self) -> &[u32] {
-        &self.mag
+        self.0.magnitude()
     }
 
     pub fn neg(&self) -> Self {
-        Self::from_parts(!self.neg, self.mag.clone())
-    }
-
-    fn add_signed(&self, o: &Self, o_neg: bool) -> Self {
-        if self.neg == o_neg {
-            return Self::from_parts(self.neg, add_mag(&self.mag, &o.mag));
-        }
-        match cmp_mag(&self.mag, &o.mag) {
-            Ordering::Less => Self::from_parts(o_neg, sub_mag(&o.mag, &self.mag)),
-            _ => Self::from_parts(self.neg, sub_mag(&self.mag, &o.mag)),
-        }
+        JsBigInt(-&self.0)
     }
 
     pub fn add(&self, o: &Self) -> Self {
-        self.add_signed(o, o.neg)
+        JsBigInt(&self.0 + &o.0)
     }
 
     pub fn sub(&self, o: &Self) -> Self {
-        self.add_signed(o, !o.neg)
+        JsBigInt(&self.0 - &o.0)
+    }
+
+    pub fn mul(&self, o: &Self) -> Result<Self, BigIntError> {
+        if !self.is_zero() && !o.is_zero() && self.bit_len() + o.bit_len() > MAX_BIGINT_BITS + 1 {
+            return Err(BigIntError::TooLarge);
+        }
+        Ok(JsBigInt(&self.0 * &o.0))
+    }
+
+    /// The quotient truncates towards zero; the remainder takes the
+    /// dividend's sign.
+    pub fn div_rem(&self, o: &Self) -> Result<(Self, Self), BigIntError> {
+        if o.is_zero() {
+            return Err(BigIntError::DivisionByZero);
+        }
+        let (q, r) = self.0.div_rem(&o.0);
+        Ok((JsBigInt(q), JsBigInt(r)))
+    }
+
+    /// The result's length is estimated first, so an impossible power fails
+    /// before any work.
+    pub fn pow(&self, e: &Self) -> Result<Self, BigIntError> {
+        if e.is_negative() {
+            return Err(BigIntError::NegativeExponent);
+        }
+        if e.is_zero() {
+            return Ok(Self::from_u64(1));
+        }
+        if self.bit_len() <= 1 {
+            // 0, 1 and -1 never grow.
+            return Ok(if e.0.is_even() { JsBigInt(self.0.abs()) } else { self.clone() });
+        }
+        match e.magnitude() {
+            &[exp] if self.bit_len() * exp as u64 <= MAX_BIGINT_BITS => Ok(JsBigInt(self.0.pow(exp))),
+            _ => Err(BigIntError::TooLarge),
+        }
     }
 
     pub fn cmp(&self, o: &Self) -> Ordering {
-        match (self.neg, o.neg) {
-            (false, true) => Ordering::Greater,
-            (true, false) => Ordering::Less,
-            (false, false) => cmp_mag(&self.mag, &o.mag),
-            (true, true) => cmp_mag(&o.mag, &self.mag),
-        }
+        self.0.cmp(&o.0)
     }
 
     /// Exact comparison with a double; `None` for NaN.
     pub fn cmp_f64(&self, n: f64) -> Option<Ordering> {
-        if n.is_nan() {
-            return None;
-        }
-        if n.is_infinite() {
-            return Some(if n > 0.0 { Ordering::Less } else { Ordering::Greater });
-        }
-        // Against the integer part first; a tie is broken by the fraction.
-        let whole = Self::from_f64(n.trunc())?;
-        Some(self.cmp(&whole).then_with(|| 0.0f64.partial_cmp(&n.fract()).unwrap_or(Ordering::Equal)))
-    }
-
-    /// Two's complement in `limbs` limbs (enough to hold the sign bit).
-    fn to_twos(&self, limbs: usize) -> Vec<u32> {
-        let mut out = self.mag.clone();
-        out.resize(limbs, 0);
-        if self.neg {
-            let mut carry = true;
-            for x in &mut out {
-                let (v, c) = (!*x).overflowing_add(u32::from(carry));
-                *x = v;
-                carry = c;
-            }
-        }
-        out
-    }
-
-    fn from_twos(mut limbs: Vec<u32>) -> Self {
-        let neg = limbs.last().is_some_and(|&top| top >> 31 != 0);
-        if neg {
-            let mut carry = true;
-            for x in &mut limbs {
-                let (v, c) = (!*x).overflowing_add(u32::from(carry));
-                *x = v;
-                carry = c;
-            }
-        }
-        Self::from_parts(neg, limbs)
-    }
-
-    fn bitwise(&self, o: &Self, f: fn(u32, u32) -> u32) -> Self {
-        let limbs = self.mag.len().max(o.mag.len()) + 1;
-        let (a, b) = (self.to_twos(limbs), o.to_twos(limbs));
-        Self::from_twos(a.iter().zip(&b).map(|(&x, &y)| f(x, y)).collect())
+        self.0.cmp_f64(n)
     }
 
     pub fn bit_and(&self, o: &Self) -> Self {
-        self.bitwise(o, |x, y| x & y)
+        JsBigInt(&self.0 & &o.0)
     }
 
     pub fn bit_or(&self, o: &Self) -> Self {
-        self.bitwise(o, |x, y| x | y)
+        JsBigInt(&self.0 | &o.0)
     }
 
     pub fn bit_xor(&self, o: &Self) -> Self {
-        self.bitwise(o, |x, y| x ^ y)
+        JsBigInt(&self.0 ^ &o.0)
     }
 
     /// `~x`, which is `-x - 1`.
     pub fn bit_not(&self) -> Self {
-        self.add(&Self::from_u64(1)).neg()
+        JsBigInt(!&self.0)
     }
 
     pub fn shl(&self, n: u64) -> Result<Self, BigIntError> {
-        if self.is_zero() {
-            return Ok(Self::default());
-        }
-        if self.bit_len().saturating_add(n) > MAX_BIGINT_BITS {
+        if !self.is_zero() && self.bit_len().saturating_add(n) > MAX_BIGINT_BITS {
             return Err(BigIntError::TooLarge);
         }
-        Ok(Self::from_parts(self.neg, shl_mag(&self.mag, n)))
+        Ok(JsBigInt(&self.0 << bit_count(n)))
     }
 
     /// Arithmetic shift right: rounds towards negative infinity.
     pub fn shr(&self, n: u64) -> Self {
-        if !self.neg {
-            return Self::from_parts(false, shr_mag(&self.mag, n));
-        }
-        // floor(-m / 2^n) is -(((m - 1) >> n) + 1).
-        let less_one = sub_mag(&self.mag, &[1]);
-        Self::from_parts(true, add_mag(&shr_mag(&less_one, n), &[1]))
+        JsBigInt(&self.0 >> bit_count(n))
     }
 
-    fn low_bits(&self, bits: u64) -> Vec<u32> {
-        let whole = (bits / 32) as usize;
-        let mut out: Vec<u32> = self.mag.iter().take(whole + 1).copied().collect();
+    /// The magnitude modulo 2^bits.
+    fn low_bits(&self, bits: u64) -> BigInt {
+        let whole = bit_count(bits / 32);
+        let mut out: Vec<u32> = self.magnitude().iter().take(whole.saturating_add(1)).copied().collect();
         if let Some(top) = out.get_mut(whole) {
             *top &= (1u32 << (bits % 32)) - 1;
         }
-        trim(&mut out);
-        out
+        BigInt::from_parts(false, out)
     }
 
     /// The value modulo 2^bits (`BigInt.asUintN`).
     pub fn as_uint_n(&self, bits: u64) -> Result<Self, BigIntError> {
-        if !self.neg && bits >= self.bit_len() {
+        if !self.is_negative() && bits >= self.bit_len() {
             return Ok(self.clone());
         }
         let low = self.low_bits(bits);
-        if !self.neg || low.is_empty() {
-            return Ok(Self::from_parts(false, low));
+        if !self.is_negative() || low.is_zero() {
+            return Ok(JsBigInt(low));
         }
         if bits > MAX_BIGINT_BITS {
             return Err(BigIntError::TooLarge);
         }
-        Ok(Self::from_parts(false, sub_mag(&shl_mag(&[1], bits), &low)))
+        Ok(JsBigInt((BigInt::one() << bit_count(bits)) - low))
     }
 
     /// The value wrapped into `-2^(bits-1) .. 2^(bits-1)` (`BigInt.asIntN`).
@@ -385,9 +236,54 @@ impl JsBigInt {
         }
         let wrapped = self.as_uint_n(bits)?;
         if wrapped.bit_len() == bits {
-            return Ok(Self::from_parts(true, sub_mag(&shl_mag(&[1], bits), &wrapped.mag)));
+            return Ok(JsBigInt(wrapped.0 - (BigInt::one() << bit_count(bits))));
         }
         Ok(wrapped)
+    }
+
+    /// Digits in `radix` (2..=36), lower case, with a leading `-`.
+    pub fn to_string_radix(&self, radix: u32) -> String {
+        self.0.to_str_radix(radix)
+    }
+
+    /// Digits alone: a sign is the caller's grammar.
+    fn parse_digits(digits: &str, radix: u32) -> Option<BigInt> {
+        if digits.starts_with(['+', '-']) {
+            return None;
+        }
+        BigInt::from_str_radix(digits, radix).ok()
+    }
+
+    /// A numeric literal's text without its `n` suffix and separators:
+    /// decimal, or `0x`/`0o`/`0b` digits.
+    pub fn parse_literal(src: &str) -> Option<Self> {
+        let radix = match src.as_bytes().get(..2) {
+            Some(b"0x" | b"0X") => 16,
+            Some(b"0o" | b"0O") => 8,
+            Some(b"0b" | b"0B") => 2,
+            _ => 10,
+        };
+        let digits = if radix == 10 { src } else { &src[2..] };
+        Self::parse_digits(digits, radix).map(JsBigInt)
+    }
+
+    /// `StringToBigInt` (ECMA-262 §7.1.14): white space is trimmed, the
+    /// empty string is zero, and only a decimal may carry a sign.
+    pub fn parse_string(s: &str) -> Option<Self> {
+        let t = s.trim_matches(crate::value::is_js_whitespace);
+        if t.is_empty() {
+            return Some(Self::default());
+        }
+        if matches!(t.as_bytes().get(..2), Some(b"0x" | b"0X" | b"0o" | b"0O" | b"0b" | b"0B")) {
+            return Self::parse_literal(t);
+        }
+        let (neg, digits) = match t.as_bytes()[0] {
+            b'-' => (true, &t[1..]),
+            b'+' => (false, &t[1..]),
+            _ => (false, t),
+        };
+        let n = Self::parse_digits(digits, 10)?;
+        Some(JsBigInt(if neg { -n } else { n }))
     }
 }
 
@@ -445,7 +341,7 @@ mod tests {
             }
             let (q, r) = a.div_rem(&b).unwrap();
             assert_eq!(q.mul(&b).unwrap().add(&r), a, "q*b + r == a for {a:?} / {b:?}");
-            assert!(cmp_mag(&r.mag, &b.mag) == Ordering::Less, "|r| < |b|");
+            assert!(r.0.abs() < b.0.abs(), "|r| < |b|");
             assert!(r.is_zero() || r.is_negative() == a.is_negative(), "the remainder takes the dividend's sign");
             let p = a.mul(&b).unwrap();
             assert_eq!(p.div_rem(&b).unwrap(), (a.clone(), JsBigInt::default()), "(a*b)/b == a");
@@ -528,7 +424,7 @@ mod tests {
                     let step = back.mul(&JsBigInt::from_u64(radix as u64)).unwrap();
                     back = step.add(&JsBigInt::from_u64(d.to_digit(radix).expect("digit") as u64));
                 }
-                assert_eq!(JsBigInt::from_parts(text.starts_with('-'), back.mag), a, "radix {radix}: {text}");
+                assert_eq!(JsBigInt::from_parts(text.starts_with('-'), back.magnitude().to_vec()), a, "radix {radix}: {text}");
             }
             assert_eq!(big(&a.to_string_radix(10)), a, "decimal parses back");
         }

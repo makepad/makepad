@@ -19,10 +19,7 @@ impl H3Connection {
             .map_err(std::io::Error::other)?
             .into_iter()
             .map(|(k, v)| {
-                (
-                    String::from_utf8(k).expect("validated ASCII field name"),
-                    crate::http::latin1(v),
-                )
+                (crate::http::latin1(&k), crate::http::latin1(&v))
             })
             .collect();
         let id = self.request_with_limits(c, &fields, req.body.is_empty(), limits.clone())?;

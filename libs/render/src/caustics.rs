@@ -269,12 +269,12 @@ impl CausticPass {
         dv.ensure_compiled(cx.cx);
         g.copy.draw_vars.ensure_compiled(cx.cx);
         bind(cx.cx, dv);
-        dv.set_uniform(cx.cx, live_id!(caustic_tile), &[frame.rect[0], frame.rect[1], span, frame.time]);
-        dv.set_uniform(cx.cx, live_id!(caustic_sun), &[toward.x, toward.y, toward.z, span * (1.0 + 2.0 * MARGIN) / GRID_CELLS as f32]);
-        dv.set_uniform(cx.cx, live_id!(caustic_atlas), &[0.0, 0.0, CAUSTIC_SPAN as f32, px * px]);
+        dv.set_uniform(cx.cx, id!(caustic_tile), &[frame.rect[0], frame.rect[1], span, frame.time]);
+        dv.set_uniform(cx.cx, id!(caustic_sun), &[toward.x, toward.y, toward.z, span * (1.0 + 2.0 * MARGIN) / GRID_CELLS as f32]);
+        dv.set_uniform(cx.cx, id!(caustic_atlas), &[0.0, 0.0, CAUSTIC_SPAN as f32, px * px]);
         g.grid.draw_vars.geometry_id = Some(g.geometry.geometry_id());
         if let Some(atlas) = frame.atlas {
-            crate::fast_gi::bind_texture(cx.cx, &mut g.copy.draw_vars, live_id!(source), atlas);
+            crate::fast_gi::bind_texture(cx.cx, &mut g.copy.draw_vars, id!(source), atlas);
         }
         let size = dvec2(ATLAS as f64, ATLAS as f64);
         let mut cx2 = Cx2d::new(cx);

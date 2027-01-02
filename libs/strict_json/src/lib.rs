@@ -11,6 +11,8 @@
 //!
 //! The writer half exists for request bodies (search) and test fixtures.
 
+use std::borrow::Cow;
+
 pub const MAX_DEPTH: u32 = 8;
 /// The depth for AI tool schemas and tool-call streams, parsed with
 /// `parse_depth(.., TOOL_JSON_DEPTH)`. A tool's argument schema nests about
@@ -246,7 +248,7 @@ pub fn parse_picked(
     let text = std::str::from_utf8(bytes).map_err(|_| "invalid utf-8")?;
     let mut p = P { b: text.as_bytes(), i: 0, max_depth, last_key_wins };
     p.skip_ws();
-    let value = p.picked(0, &[], pick)?.unwrap_or(Value::Null);
+    let value = p.picked(0, &mut Vec::new(), pick)?.unwrap_or(Value::Null);
     p.skip_ws();
     if p.i != p.b.len() {
         return Err("trailing data");
@@ -361,12 +363,16 @@ impl<'a> P<'a> {
         }
     }
 
-    fn picked(
+    /// `path` is one stack for the whole walk: each child's step is pushed for its visit.
+    fn picked<'s>(
         &mut self,
         depth: u32,
-        path: &[Step<'_>],
+        path: &mut Vec<Step<'s>>,
         pick: &dyn Fn(&[Step<'_>]) -> Pick,
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Value>, &'static str>
+    where
+        'a: 's,
+    {
         if depth > self.max_depth {
             return Err("nesting too deep");
         }
@@ -382,30 +388,40 @@ impl<'a> P<'a> {
         let object = self.next()? == b'{';
         let start = self.i;
         let end = if object { b'}' } else { b']' };
-        let mut pairs: Vec<(usize, String, Value)> = Vec::new();
+        let mut pairs: Vec<(usize, Cow<'a, str>, Value)> = Vec::new();
         let mut items = Vec::new();
         let mut index = 0;
         self.skip_ws();
         if self.peek() != Some(end) {
             loop {
                 self.skip_ws();
-                let mut child_path = path.to_vec();
-                let key;
+                let mut key = Cow::Borrowed("");
                 let key_start = self.i;
                 if object {
-                    key = self.string()?;
+                    key = self.key()?;
                     if !self.last_key_wins && self.first_key(start, key_start, depth)?.is_some() {
                         return Err("duplicate key");
                     }
                     self.skip_ws();
                     self.expect(b':')?;
-                    child_path.push(Step::Key(&key));
-                } else {
-                    key = String::new();
-                    child_path.push(Step::Index(index));
                 }
                 self.skip_ws();
-                let value = self.picked(depth + 1, &child_path, pick)?;
+                let step = match &key {
+                    _ if !object => Some(Step::Index(index)),
+                    Cow::Borrowed(key) => Some(Step::Key(*key)),
+                    Cow::Owned(_) => None,
+                };
+                let value = if let Some(step) = step {
+                    path.push(step);
+                    let value = self.picked(depth + 1, path, pick)?;
+                    path.pop();
+                    value
+                } else {
+                    // The text of a key with escapes lives here only, so its visit gets a path of its own.
+                    let mut path = path.clone();
+                    path.push(Step::Key(&key));
+                    self.picked(depth + 1, &mut path, pick)?
+                };
                 if object {
                     let previous = pairs.iter().position(|(_, k, _)| *k == key);
                     match (previous, value) {
@@ -431,7 +447,7 @@ impl<'a> P<'a> {
         self.expect(end)?;
         Ok(Some(if object {
             pairs.sort_unstable_by_key(|(first, _, _)| *first);
-            Value::Obj(pairs.into_iter().map(|(_, key, value)| (key, value)).collect())
+            Value::Obj(pairs.into_iter().map(|(_, key, value)| (key.into_owned(), value)).collect())
         } else { Value::Arr(items) }))
     }
 
@@ -626,9 +642,21 @@ impl<'a> P<'a> {
     }
 
     fn string(&mut self) -> Result<String, &'static str> {
-        let mut out = String::new();
+        self.key().map(Cow::into_owned)
+    }
+
+    /// The next string: a slice of the input unless escapes have to be decoded.
+    fn key(&mut self) -> Result<Cow<'a, str>, &'static str> {
+        let start = self.i;
+        self.scan_string(None)?;
+        let raw = &self.b[start + 1..self.i - 1];
+        if !raw.contains(&b'\\') {
+            return std::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| "invalid utf-8");
+        }
+        let mut out = String::with_capacity(raw.len());
+        self.i = start;
         self.scan_string(Some(&mut out))?;
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 
     fn scan_string(&mut self, mut out: Option<&mut String>) -> Result<(), &'static str> {
@@ -704,8 +732,40 @@ impl<'a> P<'a> {
 }
 
 #[cfg(test)]
+#[path = "../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skipped_key_does_not_allocate() {
+        let text = |rows: usize| {
+            let row = r#"{"skipped key":"skipped text","n":[1,{"deep":null}],"kept":"kept text"}"#;
+            format!("[{}]", vec![row; rows].join(","))
+        };
+        let allocations = |text: &str| test_alloc::measured(|| {
+            let value = parse_picked(text.as_bytes(), 8, false, &|path| match path {
+                [] | [Step::Index(_)] => Pick::Open,
+                [_, Step::Key("kept")] => Pick::KeepString,
+                _ => Pick::Skip,
+            }).unwrap();
+            assert_eq!(value.as_arr().unwrap()[0].to_json(), r#"{"kept":"kept text"}"#);
+        });
+        // Per row: the list being collected, the object's, and the kept key and text.
+        let (some, more) = (text(64), text(128));
+        let per_row = (allocations(&more) - allocations(&some)) as f64 / 64.0;
+        assert!(per_row <= 4.1, "{per_row} allocations per row");
+
+        // A key with escapes reaches the pick decoded, at any depth below it.
+        let value = parse_picked(br#"{"\u0061":{"b":{"\n":1,"c":2}}}"#, 8, false, &|path| match path {
+            [] | [Step::Key("a")] | [Step::Key("a"), Step::Key("b")] => Pick::Open,
+            [Step::Key("a"), Step::Key("b"), Step::Key("\n")] => Pick::Keep,
+            _ => Pick::Skip,
+        }).unwrap();
+        assert_eq!(value.to_json(), r#"{"a":{"b":{"\n":1}}}"#);
+    }
 
     #[test]
     fn picked_children_exclude_skipped_strings_and_array_members() {

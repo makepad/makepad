@@ -35,16 +35,20 @@ pub(super) struct SettledInputs {
 impl Renderer {
     /// Apply a world's camera-following probe lighting without invalidating
     /// an unchanged field. Soft local shadows stay enabled after GI is disabled.
+    /// The effects quality in force takes its share of the strength, down to none.
     pub fn set_gi_settings(&mut self, settings: Option<makepad_scene::GiSettings>) {
-        if let Some(settings) = settings {
+        self.fx.gi_asked = settings;
+        let share = self.fx.budget.gi_strength;
+        if let Some(settings) = settings.filter(|_| share > 0.0) {
+            let settings = makepad_scene::GiSettings { strength: settings.strength * share, ..settings };
             let config = crate::GiConfig { gpu_budget_ms: self.gi_budget_ms, ..crate::GiConfig::from(settings) };
             if self.gi_config() != config {
                 self.set_gi_config(config);
             }
-            self.set_gi_mode(crate::GiMode::Fast);
+            self.gi.set_mode(crate::GiMode::Fast);
             self.set_soft_local_shadows(true);
         } else {
-            self.set_gi_mode(crate::GiMode::Off);
+            self.gi.set_mode(crate::GiMode::Off);
         }
     }
 
@@ -63,6 +67,7 @@ impl Renderer {
         self.set_pcss(lighting.pcss);
         self.set_lighting_mode(lighting.mode, lighting.bounds);
         self.lighting = lighting;
+        if !self.fx.budget.realtime_sun { self.sync_sun_mode(); }
         if had_atlas != self.world_atlas_required() {
             self.clear_world_atlas();
             self.rebuild_csm_static_casters();
@@ -152,6 +157,7 @@ impl Renderer {
         self.gi.settled.release();
         self.volume_fog.reset();
         self.ssr.reset();
+        self.ibl.clouds.forget();
         self.radiance.reset();
         self.gpu_baker.debug_redirty();
         self.clustered.shadows.invalidate();
@@ -178,25 +184,32 @@ impl Renderer {
     /// while the sun casts shadows, takes the sun's contact shadows off the last
     /// frame's sun.
     pub fn run_screen_ao(&mut self, cx: &mut Cx2d, scene_pass: &DrawPass, depth: &Texture, size: DVec2, mut params: ScreenAoParams) {
+        // A dropped pass fades out first, its contacts with it.
+        let share = self.fx.budget.ao_strength;
+        params.strength *= share;
         let strength = params.strength;
         // Re-enabling AO must not blend a history from before it was off.
         params.reset |= self.ssao.is_none();
         let contact = self.screen_contact();
         let near = self.screen_near_light();
         let colored = near.is_some();
-        let out = if strength > 0.0 && crate::ssao::ssao_available(cx.cx.gpu_info().float16_blend_targets) { self.gi.run_screen_ao(cx, scene_pass.draw_pass_id(), depth, size, params, contact, near) } else { None };
+        self.gi.set_screen_ao_movers(self.taa.objects.last_movers());
+        let out = if strength > 0.0 && crate::ssao::ssao_available(cx.cx.gpu_info().float16_blend_targets) { self.gi.run_screen_ao(cx, scene_pass.draw_pass_id(), depth, size, params, contact, near, self.ibl.clouds.sample().filter(|_| contact.steps > 0)) } else { None };
         let bound = out.is_some();
         self.set_ssao(out.map(|t| (t, strength.min(1.0))));
         if bound {
             // The colour pack holds the bent normal's sky in its colour, not as a direction.
             let bent = if colored { 0.0 } else { BENT_NORMAL_WEIGHT };
-            self.ssao_terms = [if contact.steps > 0 { CONTACT_STRENGTH } else { 0.0 }, bent, if colored { 1.0 } else { 0.0 }];
+            self.ssao_terms = [if contact.steps > 0 { CONTACT_STRENGTH * share } else { 0.0 }, bent, if colored { 1.0 } else { 0.0 }];
         }
     }
 
+    /// The pack [`Self::run_screen_ao`] bound for this frame, at the scene's size.
+    pub fn screen_ao(&self) -> Option<&Texture> { self.ssao.as_ref().map(|(pack, _)| pack) }
+
     /// Probe GI and the settled lightmap already carry the near bounce.
     pub(super) fn screen_bounce_wanted(&self) -> bool {
-        self.graphics_tier.budget().ssgi && !self.gi.shader_features().0 && !self.gpu_baker.settled_active()
+        self.fx.budget.tier.ssgi && !self.gi.shader_features().0 && !self.gpu_baker.settled_active()
     }
 
     /// Gather only over a pyramid that the last frame's post chain rebuilt.
@@ -216,7 +229,7 @@ impl Renderer {
     /// and casts shadows: with them off (`GpuLightmapMode::Off`) every receiver
     /// sees the full sun, so a contact has no shadow to finish.
     fn screen_contact(&self) -> crate::cortao::CortaoContact {
-        let budget = self.graphics_tier.budget();
+        let budget = self.fx.budget.tier;
         let shadows = self.gpu_baker.mode() != crate::gpu_lightmap::GpuLightmapMode::Off;
         match self.screen_ao_sun {
             Some(sun) if budget.contact_shadows && budget.contact_taps > 0 && shadows && sun.dir.y > 0.0 => crate::cortao::CortaoContact {
@@ -439,7 +452,7 @@ mod tests {
     fn the_contact_march_follows_the_suns_shadows() {
         use crate::gpu_lightmap::GpuLightmapMode;
         let mut renderer = Renderer::default();
-        let taps = renderer.graphics_tier.budget().contact_taps;
+        let taps = renderer.fx.budget.tier.contact_taps;
         assert!(taps > 0, "the default tier marches contacts");
         renderer.screen_ao_sun = Some(SunLight { dir: vec3f(0.3, 0.8, 0.5).normalize(), ..Default::default() });
         for (mode, steps) in [(GpuLightmapMode::Realtime, taps), (GpuLightmapMode::OnChange, taps), (GpuLightmapMode::Off, 0)] {

@@ -1,0 +1,20 @@
+[package]
+name = "makepad-maths-core"
+version = "0.1.0"
+edition = "2021"
+description = "The mathematics of Makepad Maths: exact numbers and units, terms as values of Splash, symbolic algebra and calculus, compiled numeric kernels, composable scenes and a reactive document"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "makepad_maths_core"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-bigint = { workspace = true }
+makepad-script = { path = "../../platform/script" }
+makepad-latex-math = { path = "../latex_math" }
+# Without native-jit the compute core interprets; the native back ends exist on these two hosts.
+makepad-script-compute = { path = "../../platform/script/compute", default-features = false }
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
+makepad-script-compute = { path = "../../platform/script/compute", features = ["native-jit"] }

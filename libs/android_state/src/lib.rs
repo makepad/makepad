@@ -139,6 +139,9 @@ pub const JOB_SERVICE_CLASS: &str = "dev.makepad.android.MakepadJobService";
 ///
 /// `env` and `intent` are valid only during the handler call: the handler reads what it needs
 /// from the intent before it returns.
+///
+/// Nothing here tells who sent the intent. One forwarded from the main activity, or from another
+/// exported component, can come from any app: its data and extras are untrusted input.
 pub struct RawIntent {
     /// The JNI environment of the calling thread.
     pub env: *mut jni_sys::JNIEnv,
@@ -161,6 +164,19 @@ pub type IntentHandler = Arc<dyn Fn(RawIntent) + Send + Sync>;
 
 /// Registers `handler` for intents whose action is `action`. Returns `false`, keeping the
 /// first handler, when the action already has one.
+///
+/// The one handler gets the action's intents from every source:
+/// - a broadcast ([`INTENT_RECEIVER_CLASS`]);
+/// - an intent that must start an activity ([`INTENT_ACTIVITY_CLASS`]);
+/// - an intent that starts the main activity or reaches the running one, when one of the
+///   `<intent-filter>`s the manifest gives that activity accepts it (never `ACTION_MAIN`).
+///
+/// The main activity is exported, so any app can send the last kind: treat such an intent, its
+/// data and its extras as untrusted input. Give the app's private intents actions of their own,
+/// which no filter of the main activity declares.
+///
+/// The main activity's `ACTION_VIEW` and `ACTION_SEND` intents still arrive as `Event::AppOpen`
+/// too: an app that registers a handler for one of them acts on only one of the two.
 pub fn register_intent_handler(action: &str, handler: impl Fn(RawIntent) + Send + Sync + 'static) -> bool {
     register(&INTENT_HANDLERS, action.to_string(), Arc::new(handler))
 }

@@ -257,3 +257,22 @@ fn conv_channels_padding_and_dilation() {
     cpu.conv1d_small(&x, &w, axis, [4, 2, 2, 2], &mut out).unwrap();
     assert_eq!(out, [9., -4., 28., -2.]);
 }
+
+#[test]
+fn packed_weights_give_the_same_product_at_every_edge() {
+    let mut scratch = Vec::new();
+    for [m, n, k] in [[1, 1, 1], [9, 5, 3], [16, 16, 16], [32, 32, 17], [33, 31, 40], [70, 65, 33], [128, 100, 9]] {
+        let a: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 - 3.0).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| (i % 13) as f32 - 6.0).collect();
+        let packed = PackedF32::new(b.clone(), n, k).unwrap();
+        let mut out = vec![f32::NAN; m * n];
+        gemm_packed_f32(&a, &packed, &mut scratch, &mut out).unwrap();
+        // Small whole numbers: exact in any order.
+        for (i, got) in out.iter().enumerate() {
+            let want: f32 = (0..k).map(|j| a[i / n * k + j] * b[i % n * k + j]).sum();
+            assert_eq!(*got, want, "{m}x{n}x{k} at {i}");
+        }
+        assert!(gemm_packed_f32(&a, &packed, &mut scratch, &mut out[1..]).is_err());
+        assert!(PackedF32::new(b, n + 1, k).is_err());
+    }
+}

@@ -8,6 +8,7 @@
 //! slow reader could grow without end keep their newest entries and count what they dropped
 //! (MIDI input, Ethernet input); queues a writer fills take what fits and say how much.
 
+use super::passthrough::Link;
 use super::Platform;
 #[path = "records.rs"]
 mod records;
@@ -19,6 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 use makepad_os_core::abi::*;
 use core::marker::PhantomData;
+use makepad_os_core::usb::{SetupPacket, UsbSpeed};
 use makepad_os_core::sync::{rank, KMutex, KMutexGuard, MutexChecks, MutexPlatform};
 use usb_audio::pcm::AudioRing;
 use usb_cdc_acm::TtyPort;
@@ -46,7 +48,7 @@ impl<P: Platform> MutexPlatform for RegistryPlatform<P> {
 pub(super) struct RegistryMutex<T>(KMutex<T, (), { rank::KMUTEX_USB }>);
 
 impl<T> RegistryMutex<T> {
-    const fn new(data: T) -> Self { Self(KMutex::new(data)) }
+    pub(super) const fn new(data: T) -> Self { Self(KMutex::new(data)) }
 
     pub(super) fn lock<P: Platform>(&self) -> KMutexGuard<'_, T, RegistryPlatform<P>, { rank::KMUTEX_USB }> {
         P::assert_lock_context();
@@ -84,6 +86,8 @@ pub static MIDI_SEQ: AtomicU32 = AtomicU32::new(0);
 pub static VIDEO_SEQ: AtomicU32 = AtomicU32::new(0);
 pub static SERIAL_SEQ: AtomicU32 = AtomicU32::new(0);
 pub static NET_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Moves when a device comes, goes or changes hands: what the lists below answer may differ.
+pub static TOPOLOGY_SEQ: AtomicU32 = AtomicU32::new(0);
 /// MIDI input events and Ethernet frames dropped because nobody read them in time.
 pub static MIDI_DROPPED: AtomicU32 = AtomicU32::new(0);
 pub static NET_DROPPED: AtomicU32 = AtomicU32::new(0);
@@ -116,6 +120,15 @@ fn wait_for<P: Platform, T>(word: &AtomicU32, timeout_ns: i64, mut ready: impl F
     }
 }
 
+/// Sleeps until `TOPOLOGY_SEQ` is no longer `seen`, at most `timeout_ns` (`None`: no limit), and
+/// returns it. A caller lists the devices after it got a sequence, and waits with that one: a
+/// change in between ends the wait at once.
+pub fn wait_topology<P: Platform>(seen: u32, timeout_ns: Option<u64>) -> u32 {
+    let timeout = timeout_ns.map_or(-1, |ns| i64::try_from(ns).unwrap_or(i64::MAX));
+    let _ = wait_for::<P, ()>(&TOPOLOGY_SEQ, timeout, || (TOPOLOGY_SEQ.load(Acquire) != seen).then_some(()));
+    TOPOLOGY_SEQ.load(Acquire)
+}
+
 // --- jobs: work only the controller thread can do ----------------------------------------------
 
 pub enum Req {
@@ -126,7 +139,47 @@ pub enum Req {
     AudioClose { capture: bool },
     VideoOpen { cfg: UsbVideoStreamCfg },
     VideoClose,
-    Xfer { req: UsbXferReq, buf: Vec<u8> },
+    Xfer { caller: Caller, req: UsbXferReq, buf: Vec<u8> },
+    /// Read the device's own name into its entry. Nobody waits.
+    Name,
+    /// Take the device from the class drivers.
+    Claim { link: Arc<Link> },
+    /// Give it back to them.
+    Release,
+    PassControl { setup: SetupPacket, buf: Vec<u8> },
+    PassConfigure { config: Vec<u8> },
+    PassInterface { interface: u8, setting: u8 },
+    PassReset { address: u8 },
+}
+
+/// Who asks for a raw transfer. Only a [`Caller::GameHost`] reaches a flight base's motors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// A program, a guest's device model, any other part of the resident image.
+    Other,
+    GameHost,
+}
+
+/// The name the resident image gives its game host's thread.
+const GAME_HOST_NAME: &[u8] = b"usb-game";
+/// That thread's id; 0 before there is one. Thread ids are never used twice.
+static GAME_HOST: AtomicU64 = AtomicU64::new(0);
+
+/// Thread `tid` took a name. The first to take the game host's keeps the role while the system
+/// runs. The resident image starts its own early at boot, before it compiles or runs a program.
+/// Programs share its table, address space and privilege, so this keeps every program that uses
+/// the table as it is meant from the motors; it cannot hold one that sets out to break the kernel.
+pub fn thread_named(tid: u64, name: &[u8]) {
+    if tid != 0 && name == GAME_HOST_NAME {
+        let _ = GAME_HOST.compare_exchange(0, tid, Relaxed, Relaxed);
+    }
+}
+
+impl Caller {
+    /// Who the kernel thread `tid` is, which must be the one that made the call.
+    pub fn of(tid: u64) -> Self {
+        if tid != 0 && GAME_HOST.load(Relaxed) == tid { Self::GameHost } else { Self::Other }
+    }
 }
 
 pub struct Job {
@@ -136,6 +189,9 @@ pub struct Job {
 }
 
 impl Job {
+    fn new(req: Req) -> Arc<Self> {
+        Arc::new(Self { req: RegistryMutex::new(Some(req)), result: AtomicI64::new(0), done: AtomicBool::new(false) })
+    }
     pub fn finish<P: Platform>(&self, result: i64) {
         self.result.store(result, Relaxed);
         self.done.store(true, Release);
@@ -161,6 +217,10 @@ impl Jobs {
     pub fn take<P: Platform>(&self) -> Option<Arc<Job>> {
         self.0.lock::<P>().1.pop_front()
     }
+    /// Puts back what `take` gave, as the next one.
+    pub fn put_back<P: Platform>(&self, job: Arc<Job>) {
+        self.0.lock::<P>().1.push_front(job);
+    }
     pub fn close<P: Platform>(&self) -> VecDeque<Arc<Job>> {
         let mut q = self.0.lock::<P>();
         q.0 = true;
@@ -176,9 +236,9 @@ impl Default for Jobs {
 
 /// Queues `req` on `dev_id`'s controller thread and waits for it: the result and the request
 /// with its buffers.
-fn run_job<P: Platform>(dev_id: u32, req: Req) -> (i64, Option<Req>) {
+pub(super) fn run_job<P: Platform>(dev_id: u32, req: Req) -> (i64, Option<Req>) {
     let Some((jobs, wake)) = with_dev::<P, _>(dev_id, |d| (d.jobs.clone(), d.wake)) else { return (-i64::from(ENODEV), None) };
-    let job = Arc::new(Job { req: RegistryMutex::new(Some(req)), result: AtomicI64::new(0), done: AtomicBool::new(false) });
+    let job = Job::new(req);
     if !jobs.post::<P>(job.clone()) {
         return (-i64::from(ENODEV), None);
     }
@@ -285,7 +345,8 @@ impl SerialShared {
     pub fn gone(&self) {
         self.gone.store(true, Release);
     }
-    fn read<P: Platform>(&self, dst: &mut [u8]) -> Result<usize, i32> {
+    /// `wake`: the controller thread's, which waits for room once the port's ring was full.
+    fn read<P: Platform>(&self, dst: &mut [u8], wake: &'static AtomicU32) -> Result<usize, i32> {
         let mut state = self.port.lock::<P>();
         if !state.stash.is_empty() {
             let n = state.stash.len().min(dst.len());
@@ -293,7 +354,11 @@ impl SerialShared {
             state.stash.drain(..n);
             return Ok(n);
         }
-        state.port.read(dst).map_err(|e| super::errno(e) as i32)
+        let read = state.port.read(dst).map_err(|e| super::errno(e) as i32);
+        if state.port.take_unblocked() {
+            bump::<P>(wake);
+        }
+        read
     }
 }
 
@@ -406,9 +471,34 @@ pub struct DevEntry {
     pub video: Option<(UsbVideoDeviceInfo, Arc<VideoShared>)>,
     pub blk: Option<UsbBlkDeviceInfo>,
     pub serial: Vec<(UsbSerialPortInfo, Arc<SerialShared>)>,
+    /// Class, subclass and protocol: the first interface's where the device leaves them to it.
+    pub kind: [u8; 3],
+    /// Why nobody may claim the device; 0 when anybody may.
+    pub protected: u8,
+    /// The device's own name, once somebody asked for it.
+    pub label: Label,
 }
 
+#[derive(Clone, Copy, Default)]
+pub enum Label {
+    #[default]
+    Unread,
+    Asked,
+    Read([u8; 48]),
+}
+
+/// `DevEntry::protected`: the disk the system runs from. The mark stays until it is unplugged.
+pub const PROTECTED_STORE: u8 = 2;
+/// The Ethernet adapter that carries the network, protected by being bound as one.
+pub const PROTECTED_UPLINK: u8 = 3;
+/// A flight base: whoever sits behind the device port would drive its motors unchecked. The mark
+/// stays too. The device port has no name for it and answers a claim with `EBUSY`.
+pub const PROTECTED_MOTOR: u8 = 5;
+
 impl DevEntry {
+    fn protection(&self) -> u8 {
+        if self.protected == 0 && self.summary.bound & USB_BOUND_NET != 0 { PROTECTED_UPLINK } else { self.protected }
+    }
     pub fn new(id: u32, summary: UsbDeviceSummary, wake: &'static AtomicU32, jobs: Arc<Jobs>) -> Self {
         Self {
             id,
@@ -422,6 +512,9 @@ impl DevEntry {
             video: None,
             blk: None,
             serial: Vec::new(),
+            kind: [summary.class, 0, 0],
+            protected: 0,
+            label: Label::Unread,
         }
     }
 }
@@ -451,8 +544,21 @@ pub fn remove<P: Platform>(id: u32) {
     wake_all::<P>();
 }
 
+/// Puts `entry` in the place of the one with its id, whose name and protection stay.
+pub fn replace<P: Platform>(mut entry: DevEntry) {
+    let old = {
+        let mut devs = DEVICES.lock::<P>();
+        devs.iter_mut().find(|d| d.id == entry.id).map(|d| {
+            (entry.kind, entry.protected, entry.label) = (d.kind, d.protected, d.label);
+            core::mem::replace(d, entry)
+        })
+    };
+    drop(old);
+    wake_all::<P>();
+}
+
 fn wake_all<P: Platform>() {
-    for word in [&JOB_SEQ, &AUDIO_SEQ, &MIDI_SEQ, &VIDEO_SEQ, &SERIAL_SEQ, &NET_SEQ] {
+    for word in [&JOB_SEQ, &AUDIO_SEQ, &MIDI_SEQ, &VIDEO_SEQ, &SERIAL_SEQ, &NET_SEQ, &TOPOLOGY_SEQ] {
         bump::<P>(word);
     }
 }
@@ -473,6 +579,83 @@ fn list<P: Platform, T: Copy>(out: &mut [T], mut each: impl FnMut(&DevEntry, &mu
         });
     }
     n
+}
+
+// --- lending a device to the device port ---------------------------------------------------------
+
+/// A device as the device port offers it.
+#[derive(Clone, Copy, Debug)]
+pub struct PassCandidate {
+    pub summary: UsbDeviceSummary,
+    pub kind: [u8; 3],
+    /// Why `reserve` refuses it; 0 when it does not.
+    pub protected: u8,
+    pub name: [u8; 48],
+}
+
+/// The devices of one controller. The first call asks each for its name; until a device
+/// answered, and when it has none, its ids stand in.
+pub fn pass_candidates<P: Platform>(controller: u8) -> Vec<PassCandidate> {
+    let mut unread = Vec::new();
+    let mut out = Vec::new();
+    for d in DEVICES.lock::<P>().iter_mut().filter(|d| d.summary.controller == controller) {
+        if matches!(d.label, Label::Unread) {
+            d.label = Label::Asked;
+            unread.push((d.jobs.clone(), d.wake));
+        }
+        let name = match d.label {
+            Label::Read(name) if name[0] != 0 => name,
+            _ => usb_name(d.summary.name.split(|&b| b == 0).next().unwrap_or(&[])),
+        };
+        out.push(PassCandidate { summary: d.summary, kind: d.kind, protected: d.protection(), name });
+    }
+    for (jobs, wake) in unread {
+        jobs.post::<P>(Job::new(Req::Name));
+        bump::<P>(wake);
+    }
+    out
+}
+
+pub(super) fn set_label<P: Platform>(id: u32, name: [u8; 48]) {
+    if let Some(d) = DEVICES.lock::<P>().iter_mut().find(|d| d.id == id) {
+        d.label = Label::Read(name);
+    }
+}
+
+/// Keeps `dev_id` from being claimed for `reason`; 0 allows it again. 0, -ENODEV, or -EBUSY
+/// for a device already claimed, one the system runs from and a flight base.
+pub fn mark_protected<P: Platform>(dev_id: u32, reason: u8) -> i32 {
+    let mut devs = DEVICES.lock::<P>();
+    let Some(d) = devs.iter_mut().find(|d| d.id == dev_id) else { return -ENODEV };
+    if d.summary.bound == USB_BOUND_PASSTHROUGH || (matches!(d.protected, PROTECTED_STORE | PROTECTED_MOTOR) && reason != d.protected) {
+        return -EBUSY;
+    }
+    d.protected = reason;
+    0
+}
+
+/// The system runs from `dev_id` until it is unplugged.
+pub fn mark_store_device<P: Platform>(dev_id: u32) -> i32 {
+    mark_protected::<P>(dev_id, PROTECTED_STORE)
+}
+
+/// Books `dev_id` for one claimant, in the same step that checks it may be claimed.
+pub(super) fn reserve<P: Platform>(dev_id: u32) -> Result<UsbSpeed, i32> {
+    let mut devs = DEVICES.lock::<P>();
+    let d = devs.iter_mut().find(|d| d.id == dev_id).ok_or(-ENODEV)?;
+    if d.protection() != 0 || d.summary.bound == USB_BOUND_PASSTHROUGH {
+        return Err(-EBUSY);
+    }
+    let speed = UsbSpeed::from_port_speed(d.summary.speed.into()).ok_or(-ENODEV)?;
+    d.summary.bound = USB_BOUND_PASSTHROUGH;
+    Ok(speed)
+}
+
+/// Wakes the controller thread of `dev_id`.
+pub(super) fn nudge<P: Platform>(dev_id: u32) {
+    if let Some(wake) = with_dev::<P, _>(dev_id, |d| d.wake) {
+        bump::<P>(wake);
+    }
 }
 
 pub fn midi_push<P: Platform>(port_id: u32, packets: &[[u8; 4]]) {
@@ -525,6 +708,7 @@ pub fn audio_close<P: Platform>(handle: u32) -> i32 {
 
 /// Playback takes `buf`'s frames, capture fills them: `buf` holds interleaved `f32` bit
 /// patterns, `buf.len() / channels` frames at most. Converted with integer arithmetic only.
+/// The answer is 0 only for an empty `buf`: with frames to move it moves some or says why not.
 pub fn audio_io<P: Platform>(handle: u32, buf: &mut [u32], timeout_ns: i64) -> i64 {
     let capture = handle & 1 != 0;
     let Some(streams) = with_dev::<P, _>(handle >> 1, |d| d.audio_streams.clone()) else { return -i64::from(ENODEV) };
@@ -532,7 +716,7 @@ pub fn audio_io<P: Platform>(handle: u32, buf: &mut [u32], timeout_ns: i64) -> i
     let ch = usize::from(channels.max(1));
     let frames = buf.len() / ch;
     if frames == 0 {
-        return 0;
+        return if buf.is_empty() { 0 } else { -i64::from(EINVAL) };
     }
     let mut tmp = [0i32; 256];
     let chunk = tmp.len() / ch * ch;
@@ -727,14 +911,14 @@ pub fn serial_config<P: Platform>(port_id: u32, cfg: &UsbSerialConfig) -> i32 {
 }
 
 pub fn serial_read<P: Platform>(port_id: u32, dst: &mut [u8], timeout_ns: i64) -> i64 {
-    let (port, _) = match serial_port::<P>(port_id) {
+    let (port, wake) = match serial_port::<P>(port_id) {
         Ok(p) => p,
         Err(e) => return i64::from(e),
     };
     if dst.is_empty() {
         return 0;
     }
-    wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.read::<P>(dst) {
+    wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.read::<P>(dst, wake) {
         Ok(0) if port.gone.load(Acquire) => Some(-i64::from(ENODEV)),
         Ok(0) => None,
         Ok(n) => Some(n as i64),
@@ -765,7 +949,7 @@ pub fn serial_write<P: Platform>(port_id: u32, src: &[u8], timeout_ns: i64) -> i
 
 /// `USB_SERIAL_READY_*` bits, waiting up to `timeout_ns` for one of them to be set.
 pub fn serial_poll<P: Platform>(port_id: u32, timeout_ns: i64) -> i64 {
-    let (port, _) = match serial_port::<P>(port_id) {
+    let (port, wake) = match serial_port::<P>(port_id) {
         Ok(p) => p,
         Err(_) => return USB_SERIAL_READY_HANGUP,
     };
@@ -778,6 +962,9 @@ pub fn serial_poll<P: Platform>(port_id: u32, timeout_ns: i64) -> i64 {
             let mut b = [0u8; 256];
             if let Ok(n) = state.port.read(&mut b) {
                 state.stash.extend_from_slice(&b[..n]);
+            }
+            if state.port.take_unblocked() {
+                bump::<P>(wake);
             }
         }
         let mut ready = if state.port.write_ready() { USB_SERIAL_READY_WRITE } else { 0 };
@@ -794,14 +981,19 @@ pub fn device_list<P: Platform>(out: &mut [UsbDeviceSummary]) -> usize {
 }
 
 /// One raw transfer; `data` is the caller's buffer. Fills `req.actual` and `req.status`.
-pub fn device_xfer<P: Platform>(dev_id: u32, req: &mut UsbXferReq, data: &mut [u8]) -> i32 {
+pub fn device_xfer<P: Platform>(caller: Caller, dev_id: u32, req: &mut UsbXferReq, data: &mut [u8]) -> i32 {
     req.actual = 0;
-    let r = device_xfer_inner::<P>(dev_id, req, data);
+    let r = device_xfer_inner::<P>(caller, dev_id, req, data);
     req.status = r;
     r
 }
 
-fn device_xfer_inner<P: Platform>(dev_id: u32, req: &mut UsbXferReq, data: &mut [u8]) -> i32 {
+fn device_xfer_inner<P: Platform>(caller: Caller, dev_id: u32, req: &mut UsbXferReq, data: &mut [u8]) -> i32 {
+    if dev_id == USB_DEV_TOPOLOGY && req.kind == USB_XFER_CONTROL && req.setup[..2] == USB_TOPOLOGY_SETUP {
+        let seen = u32::from_le_bytes([req.setup[2], req.setup[3], req.setup[4], req.setup[5]]);
+        req.actual = wait_topology::<P>(seen, (req.timeout_ms != u32::MAX).then(|| u64::from(req.timeout_ms) * 1_000_000));
+        return 0;
+    }
     let Some(bound) = with_dev::<P, _>(dev_id, |d| d.summary.bound) else { return -ENODEV };
     if bound != 0 {
         return -EBUSY;
@@ -815,8 +1007,8 @@ fn device_xfer_inner<P: Platform>(dev_id: u32, req: &mut UsbXferReq, data: &mut 
         _ => return -EINVAL,
     };
     let buf = if dir_in { vec![0; data.len()] } else { data.to_vec() };
-    match run_job::<P>(dev_id, Req::Xfer { req: *req, buf }) {
-        (0, Some(Req::Xfer { req: done, buf })) => {
+    match run_job::<P>(dev_id, Req::Xfer { caller, req: *req, buf }) {
+        (0, Some(Req::Xfer { req: done, buf, .. })) => {
             req.actual = done.actual.min(data.len() as u32);
             if dir_in {
                 let n = req.actual as usize;

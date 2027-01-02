@@ -10,8 +10,7 @@ use relax_codegen::version;
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(1);
+    f.blocks.at_mut(b as usize).push(i, 1);
 }
 fn term(f: &mut Func, b: u32, t: Term) {
     f.blocks[b as usize].term = t;
@@ -32,7 +31,7 @@ fn eval(f: &Func, args: &[u64], mem0: &[u8]) -> Out {
     let mut mem = mem0.to_vec();
     let mut r = vec![0u64; f.vregs.len()];
     for (p, a) in f.params.iter().zip(args) {
-        r[p.0 as usize] = *a;
+        r[p.vreg.0 as usize] = *a;
     }
     let mut stores = 0usize;
     let mut b = 0usize;
@@ -40,11 +39,11 @@ fn eval(f: &Func, args: &[u64], mem0: &[u8]) -> Out {
     loop {
         steps += 1;
         assert!(steps < 10_000_000, "runaway");
-        if b > 8 {
-            // past axpy's 8 blocks and the guard: a block the versioning added (the clone) ran
+        if b >= 8 && b + 1 < f.blocks.len() {
+            // axpy's clone follows its eight blocks and precedes the final guard.
             CLONE_STEPS.with(|c| c.set(c.get() + 1));
         }
-        for i in &f.blocks[b].insts {
+        for i in f.blocks.insts(b) {
             match *i {
                 Inst::Iconst(d, k) => r[d.0 as usize] = k as u64,
                 Inst::Mov(d, s) => r[d.0 as usize] = r[s.0 as usize],
@@ -66,7 +65,7 @@ fn eval(f: &Func, args: &[u64], mem0: &[u8]) -> Out {
                     mem[p..p + 4].copy_from_slice(&(r[s.0 as usize] as u32).to_le_bytes());
                     stores += 1;
                 }
-                Inst::Call(Callee::Host(_), ref a, _) => {
+                _ if let Some(CallRef { callee: Callee::Host(_), args: a, .. }) = f.ops.as_call(i) => {
                     return Out::Panic(r[a[0].0 as usize], r[a[1].0 as usize], mem, stores);
                 }
                 ref other => panic!("eval: {other:?}"),
@@ -75,7 +74,9 @@ fn eval(f: &Func, args: &[u64], mem0: &[u8]) -> Out {
         match &f.blocks[b].term {
             Term::Jump(t) => b = *t as usize,
             Term::Branch(c, t, e) => b = if r[c.0 as usize] != 0 { *t as usize } else { *e as usize },
-            Term::Ret(vs) => return Out::Ret(vs.iter().map(|v| r[v.0 as usize]).collect(), mem, stores),
+            // (a cold end without a call: a panic of no index)
+            Term::Unreachable => return Out::Panic(u64::MAX, u64::MAX, mem, stores),
+            _ if let Some(vs) = f.ops.as_ret(&f.blocks[b].term) => return Out::Ret(vs.iter().map(|v| r[v.0 as usize]).collect(), mem, stores),
             t => panic!("eval: {t:?}"),
         }
     }
@@ -149,7 +150,7 @@ fn axpy_sym(k: i64, check_y: bool, sym: bool) -> Func {
     let mut f = Func::new("axpy".into(), 0);
     let v: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::I)).collect();
     let (y, ylen, x, xlen, n, start) = (v[0], v[1], v[2], v[3], v[4], v[5]);
-    f.params.extend([y, ylen, x, xlen, n, start, v[6], v[7]]);
+    f.set_params([y, ylen, x, xlen, n, start, v[6], v[7]]);
     for _ in 0..8 {
         f.block();
     }
@@ -198,12 +199,13 @@ fn axpy_sym(k: i64, check_y: bool, sym: bool) -> Func {
     push(&mut f, 4, Inst::Store(Mem::Int(4, false), ya, 0, s));
     term(&mut f, 4, Term::Jump(1));
     // b5: exit, returns the counter (a value read after the loop)
-    f.rets.push(Cls::I);
-    term(&mut f, 5, Term::Ret(vec![i]));
+    f.push_ret(Cls::I);
+    term(&mut f, 5, Term::Ret1(i));
     for (b, (a0, a1)) in [(6u32, (t, ylen)), (7u32, (xi, xlen))] {
         let sym = f.vreg(Cls::I);
         push(&mut f, b, Inst::Iconst(sym, 0));
-        push(&mut f, b, Inst::Call(Callee::Host(Sym { id: 5, off: 0 }), vec![a0, a1, sym], Vec::new()));
+        let call = f.ops.call(Callee::Host(Sym { id: 5, off: 0 }), [a0, a1, sym], []);
+        push(&mut f, b, call);
         term(&mut f, b, Term::Unreachable);
     }
     f
@@ -259,15 +261,139 @@ fn versioned(mut f: Func) -> (Func, Func) {
     (orig, f)
 }
 
+fn clone_checks(orig: &Func, new: &Func) -> usize {
+    let cold = |b: u32| matches!(new.blocks[b as usize].term, Term::Unreachable);
+    new.blocks.iter().skip(orig.blocks.len()).filter(|b| matches!(b.term, Term::Branch(_, t, e) if cold(t) || cold(e))).count()
+}
+
 #[test]
 fn axpy_two_checks_offset_zero() {
     let (orig, new) = versioned(axpy(0, true));
     assert!(clone_has_no_checks(&new));
-    // the clone's two checks are gone: count Branch terms to cold blocks in appended blocks
-    let cold = |b: u32| matches!(new.blocks[b as usize].term, Term::Unreachable);
-    let clone_checks = new.blocks[8..].iter().filter(|b| matches!(b.term, Term::Branch(_, t, e) if cold(t) || cold(e))).count();
-    assert_eq!(clone_checks, 0);
+    assert_eq!(clone_checks(&orig, &new), 0);
     run_cases(&orig, &new);
+}
+
+fn fixed_axpy(k: i64, check_y: bool, step: i64, len: i64) -> Func {
+    let mut f = axpy(k, check_y);
+    for b in [2, 3] {
+        for inst in f.blocks.at_mut(b).insts_mut().iter_mut() {
+            match *inst {
+                Inst::ICmp(cc, false, d, x, _) => *inst = Inst::ICmpI(cc, false, d, x, len),
+                Inst::IBinI(IOp::Add, _, _, _, ref mut s) if b == 2 => *s = step,
+                _ => {}
+            }
+        }
+    }
+    f
+}
+
+fn fixed_run(orig: &Func, new: &Func, start: u64, n: u64, fast: bool) -> Out {
+    // The panic blocks still receive the two lengths as parameters.
+    let args = [0, 64, 288, 64, n, start];
+    let mem = [1; 544];
+    let expected = eval(orig, &args, &mem);
+    CLONE_STEPS.with(|c| c.set(0));
+    let got = eval(new, &args, &mem);
+    assert_eq!(got, expected, "start {start} n {n}");
+    assert_eq!(CLONE_STEPS.with(|c| c.get() != 0), fast, "start {start} n {n}");
+    got
+}
+
+#[test]
+fn fixed_array_guard_is_shared_and_preserves_panics() {
+    for (k, check_y, step, limit) in [(0, true, 1, 64), (3, false, 1, 61), (3, false, 2, 61)] {
+        let (orig, new) = versioned(fixed_axpy(k, check_y, step, 64));
+        new.verify().unwrap();
+        assert_eq!(clone_checks(&orig, &new), 0);
+        let guard = new.blocks.insts(new.blocks.len() - 1);
+        assert!(matches!(guard, [Inst::ICmpI(Cond::Le, false, _, n, end)] if *n == orig.params[4].vreg && *end == limit), "{guard:?}");
+        let start = if step == 2 { 1 } else { 0 };
+        assert!(matches!(fixed_run(&orig, &new, start, limit as u64, true), Out::Ret(..)));
+        let stores = (limit as u64 - start) / step as u64;
+        assert!(matches!(fixed_run(&orig, &new, start, limit as u64 + 1, false), Out::Panic(64, 64, _, s) if s == stores as usize));
+    }
+}
+
+#[test]
+fn fixed_array_impossible_offset_stays_checked() {
+    let (orig, new) = versioned(fixed_axpy(70, true, 1, 64));
+    new.verify().unwrap();
+    assert_eq!(clone_checks(&orig, &new), 1);
+    assert!(matches!(new.blocks.insts(new.blocks.len() - 1), [Inst::ICmpI(Cond::Le, false, _, _, 64)]));
+    assert!(matches!(fixed_run(&orig, &new, 0, 1, true), Out::Panic(70, 64, _, 0)));
+    for mut f in [fixed_axpy(70, false, 1, 64), fixed_axpy(0, false, 1, -1)] {
+        let before = f.dump();
+        assert!(!version::version_bounds_loops(&relax_session::Options::default(), &mut f));
+        assert_eq!(f.dump(), before);
+    }
+}
+
+#[test]
+fn fixed_array_negative_offset_guards_both_ends() {
+    for step in [1, 2] {
+        let (orig, new) = versioned(fixed_axpy(-2, false, step, 64));
+        new.verify().unwrap();
+        assert_eq!(clone_checks(&orig, &new), 0);
+        let guard = new.blocks.insts(new.blocks.len() - 1);
+        let Inst::ICmp(_, _, _, iv, n) = orig.blocks.insts(1)[0] else { unreachable!() };
+        if step == 1 {
+            assert!(matches!(guard, [Inst::ICmpI(Cond::Le, false, _, end, 64), Inst::ICmpI(Cond::Ge, false, _, start, 2),
+                Inst::IBin(IOp::And, ..)] if *end == n && *start == iv), "{guard:?}");
+        } else {
+            assert!(guard.iter().any(|i| matches!(i, Inst::ICmpI(Cond::Le, false, _, v, -3) if *v == n)));
+            assert!(guard.iter().any(|i| matches!(i, Inst::ICmpI(Cond::Le, false, _, v, 64) if *v != n)));
+        }
+        assert!(matches!(fixed_run(&orig, &new, 1, 64, false), Out::Panic(u64::MAX, 64, _, 0)));
+        assert!(matches!(fixed_run(&orig, &new, 2, 64, true), Out::Ret(..)));
+        assert!(matches!(fixed_run(&orig, &new, 2, 67, false), Out::Panic(64, 64, _, _)));
+    }
+}
+
+#[test]
+fn larger_loops_need_three_proven_checks() {
+    for checks in 1..=3 {
+        let mut f = Func::new("multi_slice".into(), 0);
+        let [i, n, acc, x, y, z, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.set_params([i, n, acc, x, y, z]);
+        let [entry, head, exit, cold, latch] = std::array::from_fn(|_| f.block());
+        let body: [u32; 10] = std::array::from_fn(|_| f.block());
+        term(&mut f, entry, Term::Jump(head));
+        push(&mut f, head, Inst::ICmp(Cond::Lt, false, c, i, n));
+        term(&mut f, head, Term::Branch(c, body[0], exit));
+        // Twelve loop blocks and 102 instructions regardless of the number of checks.
+        for (j, &b) in body.iter().enumerate() {
+            for _ in 0..9 {
+                push(&mut f, b, Inst::IBin(IOp::Add, U64, acc, acc, i));
+            }
+            let next = body.get(j + 1).copied().unwrap_or(latch);
+            if j < checks {
+                push(&mut f, b, Inst::ICmp(Cond::Ge, false, c, i, [x, y, z][j]));
+                term(&mut f, b, Term::Branch(c, cold, next));
+            } else {
+                push(&mut f, b, Inst::IBin(IOp::Add, U64, acc, acc, i));
+                term(&mut f, b, Term::Jump(next));
+            }
+        }
+        push(&mut f, latch, Inst::IBinI(IOp::Add, U64, i, i, 1));
+        term(&mut f, latch, Term::Jump(head));
+        term(&mut f, cold, Term::Unreachable);
+        f.push_ret(Cls::I);
+        term(&mut f, exit, Term::Ret1(acc));
+        f.verify().unwrap();
+        let orig = f.clone();
+        assert_eq!(version::version_bounds_loops(&relax_session::Options::default(), &mut f), checks == 3);
+        f.verify().unwrap();
+        assert_eq!(clone_checks(&orig, &f), 0);
+        for args in [
+            [0, 5, 0, 5, 6, 7],
+            [0, 5, 0, 4, 6, 7],
+            [0, 5, 0, 5, 4, 7],
+            [0, 5, 0, 5, 6, 4],
+        ] {
+            assert_eq!(eval(&orig, &args, &[]), eval(&f, &args, &[]));
+        }
+    }
 }
 
 #[test]
@@ -287,11 +413,11 @@ fn negative_offset_needs_start() {
 #[test]
 fn clone_renames_values_only_cold_blocks_read() {
     let (_, new) = versioned(axpy(0, true));
-    let t = match new.blocks[2].insts[0] {
+    let t = match new.blocks.insts(2)[0] {
         Inst::Mov(d, _) => d,
         _ => unreachable!(),
     };
-    let clone_defines_t = new.blocks[8..].iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Mov(d, _) if *d == t)));
+    let clone_defines_t = new.blocks.iter().skip(8).any(|b| b.insts.iter().any(|i| matches!(i, Inst::Mov(d, _) if *d == t)));
     assert!(!clone_defines_t);
 }
 
@@ -300,16 +426,13 @@ fn clone_renames_values_only_cold_blocks_read() {
 #[test]
 fn outside_def_of_index_copy() {
     let mut f = axpy(0, true);
-    let t = match f.blocks[2].insts[0] {
+    let t = match f.blocks.insts(2)[0] {
         Inst::Mov(d, _) => d,
         _ => unreachable!(),
     };
-    f.blocks[5].insts.insert(0, Inst::Iconst(t, 0));
-    f.blocks[5].pos.insert(0, 1);
+    f.blocks.at_mut(5).insert(0, Inst::Iconst(t, 0), 1);
     let (orig, new) = versioned(f);
-    let cold = |b: u32| matches!(new.blocks[b as usize].term, Term::Unreachable);
-    let clone_checks = new.blocks[8..].iter().filter(|b| matches!(b.term, Term::Branch(_, t, e) if cold(t) || cold(e))).count();
-    assert_eq!(clone_checks, 0);
+    assert_eq!(clone_checks(&orig, &new), 0);
     run_cases(&orig, &new);
 }
 
@@ -330,7 +453,7 @@ fn stepped_counter_offsets() {
     for step in [2i64, 3] {
         for (k, sym) in [(-1i64, false), (-2, false), (0, true), (-1, true), (2, true)] {
             let mut f = axpy_sym(k, true, sym);
-            for i in f.blocks[2].insts.iter_mut() {
+            for i in f.blocks.at_mut(2).insts_mut().iter_mut() {
                 if let Inst::IBinI(IOp::Add, _, _, _, s) = i {
                     *s = step;
                 }
@@ -349,10 +472,37 @@ fn not_counted_left_alone() {
     // the bound redefined in the loop: no counted loop, nothing versioned
     let mut f = axpy(0, true);
     let n = f.params[4];
-    push(&mut f, 4, Inst::IBinI(IOp::Add, U64, n, n, 0));
+    push(&mut f, 4, Inst::IBinI(IOp::Add, U64, n.vreg, n.vreg, 0));
     let before = f.blocks.len();
     assert!(!version::version_bounds_loops(&relax_session::Options::default(), &mut f));
     assert_eq!(f.blocks.len(), before);
+}
+
+/// `for t in start..n` as Range::next leaves it: the body's copy of the counter is made in the
+/// header, in front of the test.
+fn copy_in_header(mut f: Func) -> Func {
+    let copy = f.blocks.at_mut(2).remove(0);
+    assert!(matches!(copy, Inst::Mov(..)));
+    f.blocks.at_mut(1).insert(0, copy, 0);
+    f.verify().unwrap();
+    f
+}
+
+#[test]
+fn counter_copied_in_the_header_is_proved() {
+    for k in [0, 2, -1] {
+        let (orig, new) = versioned(copy_in_header(axpy(k, true)));
+        assert_eq!(clone_checks(&orig, &new), 0, "k {k}");
+        run_cases(&orig, &new);
+    }
+    for (k, step) in [(0, 1), (3, 1), (3, 2)] {
+        let (orig, new) = versioned(copy_in_header(fixed_axpy(k, true, step, 64)));
+        assert_eq!(clone_checks(&orig, &new), 0, "k {k} step {step}");
+        let limit = 64 - k as u64;
+        let start = step as u64 - 1;
+        assert!(matches!(fixed_run(&orig, &new, start, limit, true), Out::Ret(..)));
+        assert!(matches!(fixed_run(&orig, &new, start, limit + 1, false), Out::Panic(64, 64, ..)));
+    }
 }
 
 #[test]
@@ -360,19 +510,17 @@ fn stale_read_after_increment_not_proved() {
     // the x index reads i after the increment (i + 0 is the next value): it may equal n, so the
     // check stays in the clone; the y check (fresh t) is still versioned
     let mut f = axpy(0, true);
-    let i = match f.blocks[0].insts[0] {
+    let i = match f.blocks.insts(0)[0] {
         Inst::Mov(d, _) => d,
         _ => unreachable!(),
     };
-    let xi = match f.blocks[3].insts[0] {
+    let xi = match f.blocks.insts(3)[0] {
         Inst::IBinI(_, _, d, _, _) => d,
         _ => unreachable!(),
     };
-    f.blocks[3].insts[0] = Inst::IBinI(IOp::Add, U64, xi, i, 0);
+    f.blocks.at_mut(3).set(0, Inst::IBinI(IOp::Add, U64, xi, i, 0));
     let (orig, new) = versioned(f);
-    let cold = |b: u32| matches!(new.blocks[b as usize].term, Term::Unreachable);
-    let clone_checks = new.blocks[8..].iter().filter(|b| matches!(b.term, Term::Branch(_, t, e) if cold(t) || cold(e))).count();
-    assert_eq!(clone_checks, 1);
+    assert_eq!(clone_checks(&orig, &new), 1);
     // memory comparison: the x read at i reaches index n, inside the 128-word buffer
     run_cases(&orig, &new);
 }
@@ -384,7 +532,7 @@ fn clone_shape_vectorises() {
     let p: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
     let k = f.vreg(Cls::F32);
     let (y, ylen, x, _xlen) = (p[0], p[1], p[2], p[3]);
-    f.params.extend([p[0], p[1], p[2], p[3], k]);
+    f.set_params([p[0], p[1], p[2], p[3], k]);
     for _ in 0..4 {
         f.block();
     }
@@ -406,14 +554,15 @@ fn clone_shape_vectorises() {
     push(&mut f, 1, Inst::Store(Mem::F32, ya, 0, s));
     push(&mut f, 1, Inst::ICmp(Cond::Lt, false, c1, i, ylen));
     term(&mut f, 1, Term::Branch(c1, 1, 2));
-    term(&mut f, 2, Term::Ret(vec![]));
+    term(&mut f, 2, Term::Ret0);
     let mut g = f.clone();
     let n0 = f.blocks.len();
     let ch = relax_codegen::loops::vectorize_reductions(&relax_session::Options::default(), &mut f);
     assert!(ch && f.blocks.len() > n0, "vectorised");
     // t read in an unreachable block outside the loop (an original loop's panic block)
     let b = g.block();
-    push(&mut g, b, Inst::Call(Callee::Host(Sym { id: 5, off: 0 }), vec![t, ylen], Vec::new()));
+    let read = g.ops.call(Callee::Host(Sym { id: 5, off: 0 }), [t, ylen], []);
+    push(&mut g, b, read);
     term(&mut g, b, Term::Unreachable);
     let n0 = g.blocks.len();
     let ch = relax_codegen::loops::vectorize_reductions(&relax_session::Options::default(), &mut g);
@@ -426,7 +575,7 @@ fn unswitch_invariant_branch() {
     let mut f = Func::new("unsw".into(), 0);
     let p: Vec<VReg> = (0..5).map(|_| f.vreg(Cls::I)).collect();
     let (y, x, n, flag, _) = (p[0], p[1], p[2], p[3], p[4]);
-    f.params.extend([p[0], p[1], p[2], p[3]]);
+    f.set_params([p[0], p[1], p[2], p[3]]);
     for _ in 0..6 {
         f.block();
     }
@@ -450,8 +599,8 @@ fn unswitch_invariant_branch() {
     push(&mut f, 4, Inst::Store(Mem::Int(4, false), ya, 0, z));
     push(&mut f, 4, Inst::IBinI(IOp::Add, U64, i, i, 1));
     term(&mut f, 4, Term::Jump(1));
-    f.rets.push(Cls::I);
-    term(&mut f, 5, Term::Ret(vec![i]));
+    f.push_ret(Cls::I);
+    term(&mut f, 5, Term::Ret1(i));
     let orig = f.clone();
     assert!(version::unswitch_loops(&relax_session::Options::default(), &mut f));
     // neither copy branches on flag any more
@@ -469,13 +618,75 @@ fn unswitch_invariant_branch() {
     }
 }
 
+/// `for i in 0..n { if f1 { y[i] += 1 }; y[i] += 2 (x `shared`); if f2 { y[i] += 3 } }`, f1 and f2 as
+/// `conds` names them among two parameters: two conditions, or one tested twice.
+fn two_tests(conds: [usize; 2], shared: usize) -> Func {
+    let mut f = Func::new("two_tests".into(), 0);
+    let p: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
+    let (y, n) = (p[0], p[1]);
+    f.set_params(&p);
+    for _ in 0..8 {
+        f.block();
+    }
+    let (i, c, off, ya) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    let bump = |f: &mut Func, b: u32, k: i64| {
+        let (v, w) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        push(f, b, Inst::Load(Mem::Int(4, false), v, ya, 0));
+        push(f, b, Inst::IBinI(IOp::Add, IntTy { bits: 32, signed: false }, w, v, k));
+        push(f, b, Inst::Store(Mem::Int(4, false), ya, 0, w));
+    };
+    push(&mut f, 0, Inst::Iconst(i, 0));
+    term(&mut f, 0, Term::Jump(1));
+    push(&mut f, 1, Inst::ICmp(Cond::Lt, false, c, i, n));
+    term(&mut f, 1, Term::Branch(c, 2, 7));
+    push(&mut f, 2, Inst::IBinI(IOp::Shl, U64, off, i, 2));
+    push(&mut f, 2, Inst::IBin(IOp::Add, U64, ya, y, off));
+    term(&mut f, 2, Term::Branch(p[2 + conds[0]], 3, 4));
+    bump(&mut f, 3, 1);
+    term(&mut f, 3, Term::Jump(4));
+    for _ in 0..shared {
+        bump(&mut f, 4, 2);
+    }
+    term(&mut f, 4, Term::Branch(p[2 + conds[1]], 5, 6));
+    bump(&mut f, 5, 3);
+    term(&mut f, 5, Term::Jump(6));
+    push(&mut f, 6, Inst::IBinI(IOp::Add, U64, i, i, 1));
+    term(&mut f, 6, Term::Jump(1));
+    term(&mut f, 7, Term::Ret0);
+    f.verify().unwrap();
+    f
+}
+
+/// A condition tested twice in one loop: each of the two loops loses both tests. Two conditions:
+/// one of them is unswitched, the other stays. What both loops keep counts against the budget, so
+/// a loop that is mostly shared code stays one loop.
+#[test]
+fn unswitch_folds_every_test_of_a_condition_within_its_budget() {
+    let mem: Vec<u8> = (0..128u32).flat_map(|j| (j * 5 + 1).to_le_bytes()).collect();
+    for (conds, shared, unswitched, left) in [([0, 0], 1, true, 0), ([0, 1], 1, true, 2), ([0, 0], 20, false, 2), ([0, 1], 20, false, 2)] {
+        let orig = two_tests(conds, shared);
+        let mut f = orig.clone();
+        assert_eq!(version::unswitch_loops(&relax_session::Options::default(), &mut f), unswitched, "{conds:?} x{shared}");
+        f.verify().unwrap();
+        let reach = reachable(&f);
+        let tests = |b: BlockRef<'_>| matches!(b.term, Term::Branch(c, _, _) if f.params[2..].iter().any(|p| p.vreg == c));
+        assert_eq!(f.blocks.iter().zip(&reach).filter(|(b, r)| **r && tests(*b)).count(), left, "{conds:?} x{shared}\n{}", f.dump());
+        for n in [0u64, 1, 2, 9] {
+            for flags in 0..4u64 {
+                let args = [0, n, flags & 1, flags >> 1];
+                assert_eq!(eval(&orig, &args, &mem), eval(&f, &args, &mem), "{conds:?} x{shared} n {n} flags {flags}");
+            }
+        }
+    }
+}
+
 /// `out[i] = a[i].wrapping_mul(3) ^ b[i] >> 1` (u32) after versioning and rotation: b0 tests
 /// `0 < n`, b1 is the loop (one block), b2 returns.
 fn u32_map() -> Func {
     let mut f = Func::new("mix_clone".into(), 0);
     let p: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
     let (out, a, b, n) = (p[0], p[1], p[2], p[3]);
-    f.params.extend([out, a, b, n]);
+    f.set_params([out, a, b, n]);
     for _ in 0..3 {
         f.block();
     }
@@ -500,7 +711,7 @@ fn u32_map() -> Func {
     push(&mut f, 1, Inst::Store(Mem::Int(4, false), oa, 0, x));
     push(&mut f, 1, Inst::ICmp(Cond::Lt, false, c1, i, n));
     term(&mut f, 1, Term::Branch(c1, 1, 2));
-    term(&mut f, 2, Term::Ret(vec![]));
+    term(&mut f, 2, Term::Ret0);
     f
 }
 
@@ -525,7 +736,7 @@ fn stream_map_entry_tests_run_length_first() {
     let Term::Branch(_, entry, _) = f.blocks[0].term else { panic!("b0: {:?}", f.blocks[0].term) };
     let Term::Branch(_, guard, short) = f.blocks[entry as usize].term else { panic!("entry: {:?}", f.blocks[entry as usize].term) };
     assert_eq!(short, 1, "a short run goes to the scalar loop");
-    assert!(f.blocks[entry as usize].insts.len() <= 2, "the entry tests the run length only: {:?}", f.blocks[entry as usize].insts);
+    assert!(f.blocks.insts(entry as usize).len() <= 2, "the entry tests the run length only: {:?}", f.blocks.insts(entry as usize));
     assert!(matches!(f.blocks[guard as usize].term, Term::Branch(_, _, 1)), "the full guard falls back to the scalar loop");
 }
 
@@ -537,7 +748,7 @@ fn stream_map_entry_tests_run_length_first() {
 fn ordering_diamond_becomes_selects() {
     let mut f = Func::new("ord".into(), 0);
     let p: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
-    f.params.extend(p.iter().copied());
+    f.set_params(&p);
     let (a, b, base, mid) = (p[0], p[1], p[2], p[3]);
     for _ in 0..4 {
         f.block();
@@ -556,8 +767,8 @@ fn ordering_diamond_becomes_selects() {
     push(&mut f, 3, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: true }), o8, o));
     push(&mut f, 3, Inst::ICmpI(Cond::Eq, true, g, o8, 1));
     push(&mut f, 3, Inst::Sel(r, g, base, mid));
-    f.rets.push(Cls::I);
-    term(&mut f, 3, Term::Ret(vec![r]));
+    f.push_ret(Cls::I);
+    term(&mut f, 3, Term::Ret1(r));
     let orig = f.clone();
     relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
     relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
@@ -571,8 +782,8 @@ fn ordering_diamond_becomes_selects() {
     }
     // one compare (`a <= b`) and one select remain
     let live: usize = f.blocks.iter().enumerate().filter(|(bi, _)| reach[*bi]).map(|(_, b)| b.insts.len()).sum();
-    assert!(live <= 2, "left: {:?}", f.blocks.iter().map(|b| &b.insts).collect::<Vec<_>>());
-    assert_eq!(branches, 0, "branch left:\n{:?}", f.blocks.iter().map(|b| (&b.insts, &b.term)).collect::<Vec<_>>());
+    assert!(live <= 2, "left: {:?}", f.blocks.iter().map(|b| b.insts).collect::<Vec<_>>());
+    assert_eq!(branches, 0, "branch left:\n{:?}", f.blocks.iter().map(|b| (b.insts, b.term)).collect::<Vec<_>>());
 }
 
 /// The same step once the Ordering is already a select tree (`a < b ? -1 : (a == b ? 0 : 1)`,
@@ -581,7 +792,7 @@ fn ordering_diamond_becomes_selects() {
 fn ordering_select_tree_folds() {
     let mut f = Func::new("ord2".into(), 0);
     let p: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
-    f.params.extend(p.iter().copied());
+    f.set_params(&p);
     let (a, b, base, mid) = (p[0], p[1], p[2], p[3]);
     f.block();
     let v: Vec<VReg> = (0..10).map(|_| f.vreg(Cls::I)).collect();
@@ -596,8 +807,8 @@ fn ordering_select_tree_folds() {
     push(&mut f, 0, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: true }), o8, o));
     push(&mut f, 0, Inst::ICmpI(Cond::Eq, true, g, o8, 1));
     push(&mut f, 0, Inst::Sel(r, g, base, mid));
-    f.rets.push(Cls::I);
-    term(&mut f, 0, Term::Ret(vec![r]));
+    f.push_ret(Cls::I);
+    term(&mut f, 0, Term::Ret1(r));
     let orig = f.clone();
     for _ in 0..2 {
         relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
@@ -609,7 +820,7 @@ fn ordering_select_tree_folds() {
         }
     }
     let live: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
-    assert!(live <= 2, "left: {:?}", f.blocks.iter().map(|b| &b.insts).collect::<Vec<_>>());
+    assert!(live <= 2, "left: {:?}", f.blocks.iter().map(|b| b.insts).collect::<Vec<_>>());
 }
 
 /// `x % c == 0` and `x % c != 0` (u32 and u64) become a multiply by c's inverse (and a rotate for even
@@ -622,17 +833,17 @@ fn divisibility_tests_fold() {
                 let it = IntTy { bits, signed: false };
                 let mut f = Func::new("rem".into(), 0);
                 let x = f.vreg(Cls::I);
-                f.params.push(x);
+                f.params.push(x.into());
                 f.block();
                 let (kc, r, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
                 push(&mut f, 0, Inst::Iconst(kc, c as i64));
                 push(&mut f, 0, Inst::IBin(IOp::Rem, it, r, x, kc));
                 push(&mut f, 0, Inst::ICmpI(if eq { Cond::Eq } else { Cond::Ne }, false, d, r, 0));
-                f.rets.push(Cls::I);
-                term(&mut f, 0, Term::Ret(vec![d]));
+                f.push_ret(Cls::I);
+                term(&mut f, 0, Term::Ret1(d));
                 let orig = f.clone();
                 relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
-                assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Rem | IOp::MulHi, ..))), "c {c} bits {bits}: {:?}", f.blocks[0].insts);
+                assert!(!f.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(IOp::Rem | IOp::MulHi, ..))), "c {c} bits {bits}: {:?}", f.blocks.insts(0));
                 let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
                 // inputs around c and m, taken mod 2^64 (then masked to the width): c near u64::MAX wraps
                 let mut xs: Vec<u64> = vec![0, 1, 2, c.wrapping_sub(1), c, c.wrapping_add(1), c.wrapping_mul(2), c.wrapping_mul(3).wrapping_sub(1), m, m - 1, m / c * c, (m / c * c).wrapping_add(1)];
@@ -658,7 +869,7 @@ fn bool_selects_and_unit_divisors_fold() {
     for (k1, k0) in [(1i64, 0i64), (0, 1)] {
         let mut f = Func::new("sel01".into(), 0);
         let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params.extend([a, b]);
+        f.set_params([a, b]);
         f.block();
         let v: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::I)).collect();
         push(&mut f, 0, Inst::Iconst(v[0], k1));
@@ -669,11 +880,11 @@ fn bool_selects_and_unit_divisors_fold() {
         push(&mut f, 0, Inst::IBin(IOp::Div, U64, v[5], a, v[4]));
         push(&mut f, 0, Inst::IBin(IOp::Rem, IntTy { bits: 32, signed: true }, v[6], b, v[4]));
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, v[7], v[3], v[5]));
-        f.rets.extend([Cls::I, Cls::I]);
-        term(&mut f, 0, Term::Ret(vec![v[7], v[6]]));
+        f.set_rets([Cls::I, Cls::I]);
+        term(&mut f, 0, Term::Ret2([v[7], v[6]]));
         let orig = f.clone();
         relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
-        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Sel(..) | Inst::IBin(IOp::Div | IOp::Rem, ..))), "{:?}", f.blocks[0].insts);
+        assert!(!f.blocks.insts(0).iter().any(|i| matches!(i, Inst::Sel(..) | Inst::IBin(IOp::Div | IOp::Rem, ..))), "{:?}", f.blocks.insts(0));
         for x in [0u64, 1, 5, 9, u64::MAX] {
             for y in [0u64, 1, 5, 9, (-3i64) as u64] {
                 assert_eq!(eval(&orig, &[x, y], &[]), eval(&f, &[x, y], &[]), "a {x} b {y} k1 {k1}");
@@ -689,7 +900,7 @@ fn float_loads_read_as_bits_load_integers() {
     for (fm, w, im) in [(Mem::F32, false, Mem::Int(4, false)), (Mem::F64, true, Mem::Int(8, false))] {
         let mut f = Func::new("lb".into(), 0);
         let p = f.vreg(Cls::I);
-        f.params.push(p);
+        f.params.push(p.into());
         f.block();
         let x = f.vreg(if w { Cls::F64 } else { Cls::F32 });
         let (d, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
@@ -698,10 +909,10 @@ fn float_loads_read_as_bits_load_integers() {
         push(&mut f, 0, Inst::Conv(Conv::FToBits(w), d, x));
         push(&mut f, 0, Inst::Load(im, y, p, 16));
         push(&mut f, 0, Inst::Conv(Conv::BitsToF(w), z, y));
-        f.rets.extend([Cls::I, if w { Cls::F64 } else { Cls::F32 }]);
-        term(&mut f, 0, Term::Ret(vec![d, z]));
+        f.set_rets([Cls::I, if w { Cls::F64 } else { Cls::F32 }]);
+        term(&mut f, 0, Term::Ret2([d, z]));
         relax_backend::passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
-        let insts = &f.blocks[0].insts;
+        let insts = f.blocks.insts(0);
         assert!(!insts.iter().any(|i| matches!(i, Inst::Conv(..))), "{insts:?}");
         assert!(insts.iter().any(|i| matches!(i, Inst::Load(m, _, _, 8) if *m == im)), "{insts:?}");
         assert!(insts.iter().any(|i| matches!(i, Inst::Load(m, _, _, 16) if *m == fm)), "{insts:?}");
@@ -715,7 +926,7 @@ fn float_loads_read_as_bits_load_integers() {
 fn previous_iv_copy_reads_the_stepped_pointer() {
     let mut f = Func::new("gap".into(), 0);
     let (base, end) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.extend([base, end]);
+    f.set_params([base, end]);
     for _ in 0..4 {
         f.block();
     }
@@ -735,11 +946,11 @@ fn previous_iv_copy_reads_the_stepped_pointer() {
     push(&mut f, 2, Inst::Mov(g, r));
     push(&mut f, 2, Inst::IBinI(IOp::Add, U64, r, r, 4));
     term(&mut f, 2, Term::Jump(1));
-    f.rets.push(Cls::I);
-    term(&mut f, 3, Term::Ret(vec![g]));
+    f.push_ret(Cls::I);
+    term(&mut f, 3, Term::Ret1(g));
     let orig = f.clone();
     assert!(version::prev_iv_copies(&relax_session::Options::default(), &mut f));
-    assert!(f.blocks[2].insts.iter().any(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, rr, -4) if *rr == r)), "{:?}", f.blocks[2].insts);
+    assert!(f.blocks.insts(2).iter().any(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, rr, -4) if *rr == r)), "{:?}", f.blocks.insts(2));
     assert!(!version::prev_iv_copies(&relax_session::Options::default(), &mut f), "a second round finds nothing");
     let mem0: Vec<u8> = (0..64u8).collect();
     for n in [0u64, 1, 2, 5, 8] {
@@ -748,21 +959,90 @@ fn previous_iv_copy_reads_the_stepped_pointer() {
     }
     // the step twice per iteration (lomuto's source unrolling): both copies' reads rewritten
     let mut u = orig.clone();
-    let body = u.blocks[2].insts.clone();
-    u.blocks[2].insts.extend(body);
-    u.blocks[2].pos = vec![1; u.blocks[2].insts.len()];
+    let body = u.blocks.insts(2).to_vec();
+    u.blocks.at_mut(2).extend(body, 0);
+    let n = u.blocks.insts(2).len();
+    u.blocks.at_mut(2).set_all_pos(vec![1; n]);
     let u0 = u.clone();
     assert!(version::prev_iv_copies(&relax_session::Options::default(), &mut u));
-    let n_rewrites = u.blocks[2].insts.iter().filter(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, rr, -4) if *rr == r)).count();
-    assert_eq!(n_rewrites, 2, "{:?}", u.blocks[2].insts);
+    let n_rewrites = u.blocks.insts(2).iter().filter(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, rr, -4) if *rr == r)).count();
+    assert_eq!(n_rewrites, 2, "{:?}", u.blocks.insts(2));
     for n in [0u64, 2, 4, 6] {
         let args = [0u64, 4 + 4 * n];
         assert_eq!(eval(&u0, &args, &mem0), eval(&u, &args, &mem0), "unrolled n {n}");
     }
     // entry offset that does not match the step: left alone
     let mut h = orig.clone();
-    h.blocks[0].insts[1] = Inst::IBinI(IOp::Add, U64, r, base, 8);
+    h.blocks.at_mut(0).set(1, Inst::IBinI(IOp::Add, U64, r, base, 8));
     assert!(!version::prev_iv_copies(&relax_session::Options::default(), &mut h));
+    // The same register supplies different bases. The first store must still be at byte 0.
+    let mut h = orig;
+    h.blocks.at_mut(0).insert(1, Inst::IBinI(IOp::Add, U64, base, base, 4), 1);
+    let expected = eval(&h, &[0, 12], &mem0);
+    let changed = version::prev_iv_copies(&relax_session::Options::default(), &mut h);
+    assert_eq!(eval(&h, &[0, 12], &mem0), expected);
+    assert!(!changed);
+}
+
+// Two trips through the outer header load 16 then 24. The inner loop's
+// first store uses the earlier pointer, even though base has only one def.
+fn check_previous_iv_across_reload(carried_copy: bool) {
+    let mut f = Func::new("reloaded_base".into(), 0);
+    let [p, first, base, g, r, c, value] = std::array::from_fn(|_| f.vreg(Cls::I));
+    f.set_params([p]);
+    f.push_ret(Cls::I);
+    let [entry, outer, latch, pre, head, body, exit] = std::array::from_fn(|_| f.block());
+    push(&mut f, entry, Inst::Iconst(first, 1));
+    push(&mut f, entry, Inst::Iconst(value, 42));
+    term(&mut f, entry, Term::Jump(outer));
+    let load = Inst::Load(Mem::Int(4, false), base, p, 0);
+    let right = Inst::IBinI(IOp::Add, U64, r, base, 4);
+    if carried_copy {
+        let saved = f.vreg(Cls::I);
+        push(&mut f, outer, load);
+        push(&mut f, latch, Inst::Mov(saved, base));
+        push(&mut f, pre, Inst::Mov(g, saved));
+        push(&mut f, pre, right);
+    } else {
+        // The first trip's copy is dead. The second reads base before the reload.
+        push(&mut f, outer, Inst::Mov(g, base));
+        push(&mut f, outer, load);
+        push(&mut f, outer, right);
+    }
+    push(&mut f, outer, Inst::IBinI(IOp::Add, U64, p, p, 8));
+    term(&mut f, outer, Term::Branch(first, latch, pre));
+    push(&mut f, latch, Inst::Iconst(first, 0));
+    term(&mut f, latch, Term::Jump(outer));
+    term(&mut f, pre, Term::Jump(head));
+    push(&mut f, head, Inst::ICmpI(Cond::Lt, false, c, r, 32));
+    term(&mut f, head, Term::Branch(c, body, exit));
+    push(&mut f, body, Inst::Store(Mem::Int(4, false), g, 0, value));
+    push(&mut f, body, Inst::Mov(g, r));
+    push(&mut f, body, Inst::IBinI(IOp::Add, U64, r, r, 4));
+    term(&mut f, body, Term::Jump(head));
+    term(&mut f, exit, Term::Ret1(g));
+    f.verify().unwrap();
+
+    let mut mem = [0u8; 32];
+    mem[0] = 16;
+    mem[8] = 24;
+    let mut stored = mem.to_vec();
+    stored[16] = 42;
+    let expected = Out::Ret(vec![28], stored, 1);
+    assert_eq!(eval(&f, &[0], &mem), expected);
+    let changed = version::prev_iv_copies(&relax_session::Options::default(), &mut f);
+    assert_eq!(eval(&f, &[0], &mem), expected);
+    assert!(!changed);
+}
+
+#[test]
+fn previous_iv_rejects_copy_carried_by_outer_loop() {
+    check_previous_iv_across_reload(true);
+}
+
+#[test]
+fn previous_iv_rejects_intervening_load_in_same_block() {
+    check_previous_iv_across_reload(false);
 }
 
 /// `for x in v { s = s.wrapping_add(x as u64) }` over a Vec's IntoIter, rotated with the counter
@@ -775,8 +1055,8 @@ enum Read { CopyBefore, CopyAfter, CounterAfter }
 fn copied_counter_sum(read: Read, entry: bool) -> (Func, VReg, VReg) {
     let mut f = Func::new("into_iter_sum".into(), 0);
     let (base, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.extend([base, n]);
-    f.rets.push(Cls::I);
+    f.set_params([base, n]);
+    f.push_ret(Cls::I);
     for _ in 0..4 {
         f.block();
     }
@@ -807,18 +1087,25 @@ fn copied_counter_sum(read: Read, entry: bool) -> (Func, VReg, VReg) {
     push(&mut f, 2, Inst::Mov(acc, s));
     push(&mut f, 2, Inst::ICmp(Cond::Eq, false, c1, i, n));
     term(&mut f, 2, Term::Branch(c1, 3, 2));
-    term(&mut f, 3, Term::Ret(vec![acc]));
+    term(&mut f, 3, Term::Ret1(acc));
     (f, i, w)
 }
 
 /// The reduction matcher takes the two-register counter (the loop the vector part leaves keeps
 /// `w == i`), and refuses an element read after the step: the vector part would sum one element
-/// early. Nor without `w = i` on the way in.
+/// early. Nor without `w = i` on the way in. (`-lagiv`: the counters are merged before it otherwise,
+/// and VE has no copy to set.)
 #[test]
 fn sum_over_copied_counter_vectorises() {
+    let mut two = relax_session::Options::default();
+    two.opt.push("-lagiv".into());
     let (mut f, i, w) = copied_counter_sum(Read::CopyBefore, true);
     let n0 = f.blocks.len();
-    assert!(relax_codegen::loops::vectorize_reductions(&relax_session::Options::default(), &mut f), "vectorised");
+    let mut merged = f.clone();
+    assert!(relax_codegen::loops::vectorize_reductions(&relax_session::Options::default(), &mut merged), "vectorised");
+    assert_eq!(merged.blocks.len(), n0 + 4);
+    assert!(!merged.blocks.iter().skip(2).any(|b| b.insts.contains(&Inst::Mov(w, i))), "one counter: {}", merged.dump());
+    assert!(relax_codegen::loops::vectorize_reductions(&two, &mut f), "vectorised");
     assert_eq!(f.blocks.len(), n0 + 4, "H, H2, V and VE in front of the loop");
     let ve = f.blocks.iter().find(|b| b.insts.iter().any(|x| matches!(x, Inst::VX(VX::AddAcross(_), ..)))).expect("VE");
     let refresh = ve.insts.iter().position(|x| *x == Inst::Mov(w, i));
@@ -826,7 +1113,7 @@ fn sum_over_copied_counter_vectorises() {
     for (read, entry) in [(Read::CopyAfter, true), (Read::CounterAfter, true), (Read::CopyBefore, false)] {
         let (mut g, _, _) = copied_counter_sum(read, entry);
         let before = g.dump();
-        assert!(!relax_codegen::loops::vectorize_reductions(&relax_session::Options::default(), &mut g), "refused: read after the step {}, w = i on entry {entry}", read != Read::CopyBefore);
+        assert!(!relax_codegen::loops::vectorize_reductions(&two, &mut g), "refused: read after the step {}, w = i on entry {entry}", read != Read::CopyBefore);
         assert_eq!(g.dump(), before);
     }
 }

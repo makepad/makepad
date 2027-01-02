@@ -83,7 +83,7 @@ fn fold_to_valtree(tcx: &Tcx, prog: &Program, key: &ConstEvalKey, fold_only: boo
             Err(_) => return Folded::Value(Err(evaluation_error())),
         };
         let crate::instance::InstanceKind::Item(def) = instance.def else { return Folded::Value(Err(evaluation_error())); };
-        resolved = ConstEvalKey { typing_env: key.typing_env, def, args: instance.args.into() };
+        resolved = ConstEvalKey { typing_env: key.typing_env, def, args: instance.args_slice(&tcx.tys).into() };
         &resolved
     } else { key };
     let def = prog.def(key.def);

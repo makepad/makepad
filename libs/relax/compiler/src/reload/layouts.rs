@@ -100,7 +100,7 @@ pub(super) fn layout_edit(u: &Unit, d: DefId, fresh: &crate::tcx::AdtT, running_
 /// field keeps its type and place, a field whose name changed being a rename (its old name gone,
 /// its new one new). (Names of tuple fields are their positions.)
 pub(super) fn struct_change(u: &Unit, old: &crate::tcx::AdtT, fresh: &crate::tcx::AdtT) -> Option<String> {
-    let repr = |a: &crate::tcx::AdtT| (a.is_union, a.repr_c, a.repr_int, a.repr_align, a.repr_packed, a.valid_start(), a.valid_end(), a.no_niche, a.flags);
+    let repr = |a: &crate::tcx::AdtT| (a.is_union, a.repr_c, a.repr_transparent, a.repr_int, a.repr_align, a.repr_packed, a.valid_start(), a.valid_end(), a.no_niche, a.flags);
     if repr(old) != repr(fresh) {
         return Some("its repr changed".to_string());
     }
@@ -253,6 +253,9 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
             }
         }
     }
+    // how each is returned (a result of two words in registers, by its variants' scalars): the
+    // code this edit does not rebuild keeps that
+    let was_parts: Vec<_> = reach.iter().map(|(t, _)| crate::lower::ret_parts_in(u, &u.lay, *t)).collect();
     let running_adt = u.tcx.adts.get(&d).cloned();
     let mut rustc: Option<Vec<crate::layout::Layout>> = None;
     let mut why: Option<String> = None;
@@ -260,14 +263,15 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
     for c in cands {
         let tags_now: Vec<u128> = c.tag_pin().map_or_else(|| after.to_vec(), |p| p.tags.clone());
         u.tcx.adts.insert(d, c.clone());
-        let Some(lays) = probe_layouts(u, &reach) else {
+        let Some((lays, now_parts)) = probe_layouts(u, &reach) else {
             why.get_or_insert_with(|| "a type holding it cannot be laid out again to check it (a coroutine's frame or a closure's captures are not known here)".to_string());
             break;
         };
         let changed = reach.iter().zip(&lays).zip(&is_inst).find_map(|(((t, was), now), &inst)| {
             running_change(was, now, inst.then_some((&at[..], &old_tags[..], &tags_now[..])))
                 .map(|w| format!("the values of `{}` made before the edit would be read wrong: {w}", crate::typeck::type_name(&u.prog, &u.tcx, *t)))
-        });
+        }).or_else(|| reach.iter().zip(was_parts.iter().zip(&now_parts)).find(|(_, (was, now))| was != now)
+            .map(|((t, _), _)| format!("the code using `{}` from before the edit would not fit: it would be returned otherwise", crate::typeck::type_name(&u.prog, &u.tcx, *t))));
         let as_rustc = rustc.as_ref().is_none_or(|r| r.iter().zip(&lays).all(|(r, l)| same_as_rustc(l, r)));
         match changed {
             None if as_rustc => {
@@ -479,14 +483,15 @@ pub(super) fn holds_by_value(u: &Unit, t: TyId, d: DefId, memo: &mut crate::fxha
 
 /// The layouts of `reach`'s types under the definitions the Tcx has now (a placement enum_place
 /// tries), laid out apart from the running ones (Layouts::probe). None: one needs what is not
-/// known there (a coroutine's frame, a closure's environment).
-pub(super) fn probe_layouts(u: &Unit, reach: &[(TyId, &'static crate::layout::Layout)]) -> Option<Vec<crate::layout::Layout>> {
+/// known there (a coroutine's frame, a closure's environment). With each, how it is returned
+/// (lower's ret_parts).
+pub(super) fn probe_layouts(u: &Unit, reach: &[(TyId, &'static crate::layout::Layout)]) -> Option<(Vec<crate::layout::Layout>, Vec<Option<Vec<crate::layout::Leaf>>>)> {
     let probe = u.lay.probe();
     reach.iter().map(|(t, _)| {
         let lcx = crate::layout::LayoutCx::new(&u.prog);
         let l = probe.of(&lcx, &u.tcx, *t).clone();
         let known = lcx.missing.borrow().is_empty();
-        known.then_some(l)
+        known.then(|| (l, crate::lower::ret_parts_in(u, &probe, *t)))
     }).collect()
 }
 
@@ -716,6 +721,11 @@ pub(super) fn fresh_layout_struct(u: &Unit, d: DefId, versions: &[(crate::progra
     false
 }
 
+/// Why struct `d` takes no new layout in a running program none of whose threads can be listed.
+pub(super) fn unread_threads(u: &Unit, d: DefId) -> Option<String> {
+    (!u.unentered && !crate::inspect::instrument::lists_program()).then(|| format!("struct `{}` changed its layout, and the threads running here cannot be read to see that none holds a value of it in the old one -- restart the app", def_name(&u.prog, d)))
+}
+
 /// Live sessions (M10), for a struct that takes its new layout (fresh_layout_struct; `s`: it and
 /// the ADTs holding it, holding_adts): where a running value of it may be, as the restart's reason.
 /// A static or thread-local the run knows (placed, or with its place reserved) whose type can hold
@@ -724,8 +734,11 @@ pub(super) fn fresh_layout_struct(u: &Unit, d: DefId, versions: &[(crate::progra
 /// layout (value_reads_layout: it is not evaluated again).
 /// Values behind pointers converted to other types, and frames, are asked apart (raw_builder; the
 /// frames at the install). None: no running value of it is left.
+/// Code that never ran made no trait object: the makers of its vtables are rebuilt with the edit
+/// (rebuild_fresh_users).
 pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) -> Option<String> {
     let name = def_name(&u.prog, d);
+    if let Some(why) = unread_threads(u, d) { return Some(why); }
     let h = Handlers::new(u, s);
     let held = |t: TyId| h.reaches(t);
     let mut at: Vec<DefId> = u.statics.keys().chain(u.tls_places.keys()).copied().collect();
@@ -739,14 +752,14 @@ pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) 
             return Some(format!("struct `{}` changed its layout, and `{}` may hold values of it in the old one -- restart the app", name, u.prog.def_path(n)));
         }
     }
-    let lowered = stored_vtables(u);
+    let lowered = if u.unentered { Default::default() } else { stored_vtables(u) };
     if let Some(&(src, _)) = lowered.values().find(|(src, _)| held(*src)) {
         return Some(format!("struct `{}` changed its layout, and the running code made trait objects of {}, which may hold values of it in the old one -- restart the app", name, object_type_name(u, src)));
     }
     // the vtables of code linked from the disk cache or placed from the startup image are not in
     // Unit::vtables: the code each one holds says whose it is (a warm session took a struct's
     // new layout while a trait object the stored code made held a value of it, 11-14)
-    if let Some((a, n)) = u.syms.vtable_objs().into_iter().find(|(a, _)| !lowered.contains_key(a) && stored_vtable_holds(u, *a, s)) {
+    if let Some((a, n)) = u.syms.vtable_objs().into_iter().find(|(a, _)| !u.unentered && !lowered.contains_key(a) && stored_vtable_holds(&h, *a)) {
         let of = stored_vtable_type_name(u, a).unwrap_or_else(|| format!("`{}`", vtable_name_types(&n).map_or_else(|| n.clone(), |t| t.0)));
         return Some(format!("struct `{}` changed its layout, and the running code made trait objects of {}, which may hold values of it in the old one -- restart the app", name, of));
     }
@@ -766,8 +779,9 @@ pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) 
 /// ADTs `s` (ty_holds), as the code it holds shows (syms::data_thunks: its entries and its
 /// supertraits'): the drop glue's type, a method instance's generic arguments and receiver, a
 /// shim's arguments (the closure type of a call through `dyn FnOnce`), and for a closure's body
-/// its owner's generic arguments. A slot whose identity did not decode says nothing.
-pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
+/// what it captures and its owner's generic arguments. A slot whose identity did not decode says nothing.
+pub(super) fn stored_vtable_holds(h: &Handlers, a: u64) -> bool {
+    let (u, s) = (h.u, h.held);
     let held = |t: &TyId| ty_holds(u, *t, s, 0);
     let mut thunks = Vec::new();
     crate::syms::data_thunks(u, a, &mut thunks);
@@ -775,7 +789,8 @@ pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
         let mut owner = false;
         loop {
             match u.fns[sl as usize].key() {
-                FnKey::Closure(_, _, p) => {
+                FnKey::Closure(file, e, p) => {
+                    if closure_holds(h, *file, *e, *p) { break true; }
                     owner = true;
                     sl = *p;
                 }
@@ -786,6 +801,21 @@ pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
             }
         }
     })
+}
+
+/// Whether the closure or coroutine body `e` of `file`, in the code of slot `owner`, captures or
+/// keeps a value of one of the ADTs `h` asks for (one whose type is not known counts as holding one).
+fn closure_holds(h: &Handlers, file: u32, e: u32, owner: u32) -> bool {
+    let (u, s) = (h.u, h.held);
+    let Some((f, args)) = slot_instance(u, owner) else { return true };
+    // (the owner's arguments alone can bring one where no name of one is seen)
+    if !h.visible()[u.prog.def(f).krate as usize] { return false; }
+    if e & crate::tcx::ASYNC_FN_BODY != 0 {
+        let owner = u.tcx.tys.intern(crate::types::TyKind::FnDef(f, u.tcx.tys.mk_list(&args), crate::types::RegionArgsId::EMPTY));
+        return coroutine_saved(u, file, e, owner).is_none_or(|v| v.iter().any(|t| ty_holds(u, *t, s, 0)));
+    }
+    let body = u.tcx.typeck(&u.prog, f);
+    body.file != file || !body.closures.contains(&e) || ty_holds(u, body.ty(crate::ast::ExprId(e)), s, 0)
 }
 
 /// Live sessions (M10): whether the value of constant or static `c` at `args` was computed from the

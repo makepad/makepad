@@ -48,6 +48,9 @@ extern crate self as fs_store;
 #[path = "alloc.rs"]
 pub(crate) mod heap;
 #[cfg(test)]
+#[path = "lru.rs"]
+pub(crate) mod lru;
+#[cfg(test)]
 #[path = "sync.rs"]
 pub(crate) mod sync;
 #[cfg(test)]
@@ -83,6 +86,7 @@ use makepad_os_core::abi::{
     USB_BLK_WRITE_PROTECTED, USB_SERIAL_IO_POLL, USB_SERIAL_IO_WRITE, USB_SERIAL_READY_HANGUP,
     USB_SERIAL_ACM, USB_SERIAL_BRIDGE, USB_SERIAL_READY_READ, USB_SERIAL_READY_WRITE,
 };
+use makepad_os_core::abi::time_zone::TIME_ZONE_PATH;
 use makepad_os_core::ota::Sha256;
 use makepad_os_core::store::{
     decode_overlay_manifest_count, decode_overlay_manifest_entry, Bundle, GitPackExtentHeader,
@@ -156,6 +160,15 @@ pub use store_kv::*;
 #[path = "fs_store/fd_table.rs"]
 mod fd_table;
 pub(crate) use fd_table::*;
+#[path = "fs_store/epoll.rs"]
+mod epoll;
+#[cfg(not(test))]
+pub use epoll::*;
+#[cfg(not(test))]
+pub(crate) use epoll::{socket_ready, sockets_down};
+#[path = "fs_store/eventfd.rs"]
+mod eventfd;
+pub use eventfd::{eventfd, eventfd_read, eventfd_write};
 #[path = "fs_store/local_pair.rs"]
 mod local_pair;
 use local_pair::LocalEnd;
@@ -203,6 +216,9 @@ pub use meta_ops::*;
 mod dir_stream;
 pub use dir_stream::*;
 
+#[cfg(all(test, feature = "self-tests"))]
+#[path = "../../../platform/src/test_alloc.rs"]
+mod test_alloc;
 #[cfg(test)]
 #[path = "fs_store/test_env.rs"]
 pub(crate) mod test_env;
@@ -286,6 +302,11 @@ unsafe fn resolve(dirfd: c_int, path: *const c_char, follow: bool)
 
 #[cfg(test)]
 pub(crate) mod tests {
+include!("fs_store/test_volume.rs");
+
+// `feature` is the including crate's: one that only borrows the mock runs none of these.
+#[cfg(feature = "self-tests")]
+mod cases {
 include!("fs_store/tests.rs");
 
 #[test]
@@ -345,5 +366,6 @@ fn scoped_source_reads_and_whiteouts_are_private_and_read_only() {
     assert!(Arc::ptr_eq(&base, &base_git("makepad").unwrap()));
     assert!(!mirror().has_below(OVERLAY_SRC_PREFIX));
     assert!(!mirror().has_below(OVERLAY_DELETED_PREFIX));
+}
 }
 }

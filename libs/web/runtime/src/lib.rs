@@ -172,6 +172,12 @@ mod modules_js;
 mod scripts;
 mod script_cache;
 pub use script_cache::ScriptCache;
+
+impl ScriptCache {
+    /// Keeps the compiled scripts in memory within `bytes`; those on disk stay.
+    pub fn limit_memory(&self, bytes: usize) { self.code.set_budget_bytes(bytes); }
+}
+
 mod selector_match;
 mod selector_query;
 mod svg_embed;
@@ -541,12 +547,44 @@ macro_rules! config_projections {
     };
 }
 
+/// The fetch threads a session starts with, from its first request on; its pool grows past them
+/// while more requests are in flight. Two on a machine of six cores or fewer, which paints and
+/// runs the page on the same cores.
+fn default_fetch_workers() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| if n.get() <= 6 { 2 } else { 4 }))
+}
+
+/// The user agent a browser starts with. `MAKEPAD_BROWSER_PROFILE` picks another than the default,
+/// which names this browser beside the Chrome release it is compatible with: `chromium` is Chrome's
+/// own, `makepad` names this browser alone.
+fn default_user_agent() -> &'static str {
+    static AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let profile = std::env::var("MAKEPAD_BROWSER_PROFILE").ok();
+        user_agent_of(profile.as_deref()).unwrap_or_else(|| {
+            eprintln!("browser: MAKEPAD_BROWSER_PROFILE={:?} is not \"chromium\" or \"makepad\"; using the default", profile.unwrap_or_default());
+            makepad_web_net::BROWSER_USER_AGENT.into()
+        })
+    })
+}
+
+/// The user agent of the named profile; none for a name that is no profile.
+fn user_agent_of(profile: Option<&str>) -> Option<String> {
+    match profile {
+        None | Some("") => Some(makepad_web_net::BROWSER_USER_AGENT.into()),
+        Some("chromium") => Some(makepad_web_net::CHROMIUM_USER_AGENT.into()),
+        Some("makepad") => Some(makepad_web_net::ClientProfile::makepad().user_agent),
+        Some(_) => None,
+    }
+}
+
 config_projections! {
     renderer {
         max_argon2_memory_kib: u32 = 64 << 10,
         fetch_favicons: bool = false,
         wire_profile: WireProfile = WireProfile::ChromiumMacOs,
-        user_agent: String = makepad_web_net::CHROMIUM_USER_AGENT.to_string(),
+        user_agent: String = default_user_agent().to_string(),
         accept_language: String = makepad_web_net::SAFARI_ACCEPT_LANGUAGE.to_string(),
         max_import_depth: u8 = 4,
         max_subresources: usize = 4096,
@@ -578,7 +616,7 @@ config_projections! {
         max_custom_elements: usize = 16_384,
         max_adopted_stylesheets: usize = 1024,
         max_inflight_fetches: usize = 32,
-        fetch_workers: usize = 4,
+        fetch_workers: usize = default_fetch_workers(),
         storage_quota_bytes: usize = RuntimeConfig::DEFAULT_STORAGE_QUOTA_BYTES,
         skip_service_worker: bool = false,
         embedded_document: bool = false,
@@ -714,9 +752,17 @@ impl RendererBrokerChannel for BrokerEndpoint {
 }
 
 impl RuntimeConfig {
-    /// A desktop Chrome on a Mac: the default.
+    /// A desktop Chrome on a Mac.
     pub fn chromium_macos() -> Self {
-        Self::default()
+        Self {
+            user_agent: makepad_web_net::ClientProfile::chromium_macos(makepad_web_net::CHROMIUM_MAJOR_VERSION).user_agent,
+            ..Self::default()
+        }
+    }
+
+    /// This browser under its own name alone, on the system it runs on.
+    pub fn makepad() -> Self {
+        Self { user_agent: makepad_web_net::ClientProfile::makepad().user_agent, ..Self::default() }
     }
 
     /// A desktop Safari on a Mac.
@@ -731,21 +777,21 @@ impl RuntimeConfig {
     /// The `User-Agent` the wire profile sends: a stock user agent of the other profile follows
     /// the profile, so switching only `wire_profile` never sends a mixed identity.
     pub fn effective_user_agent(&self) -> &str {
-        use makepad_web_net::{CHROMIUM_USER_AGENT, SAFARI_USER_AGENT};
+        use makepad_web_net::{ClientProfile, BROWSER_USER_AGENT, SAFARI_USER_AGENT};
         match self.wire_profile {
-            WireProfile::ChromiumMacOs if self.user_agent == SAFARI_USER_AGENT => CHROMIUM_USER_AGENT,
-            WireProfile::SafariMacOs if self.user_agent == CHROMIUM_USER_AGENT => SAFARI_USER_AGENT,
+            WireProfile::ChromiumMacOs if self.user_agent == SAFARI_USER_AGENT => BROWSER_USER_AGENT,
+            WireProfile::SafariMacOs if ClientProfile::is_stock_chromium(&self.user_agent) => SAFARI_USER_AGENT,
             _ => &self.user_agent,
         }
     }
 
     pub fn client_profile(&self) -> makepad_web_net::ClientProfile {
-        use makepad_web_net::{ClientProfile, CHROMIUM_MAJOR_VERSION};
+        use makepad_web_net::ClientProfile;
+        let user_agent = self.effective_user_agent();
         let mut profile = match self.wire_profile {
-            WireProfile::SafariMacOs => ClientProfile::safari_macos(),
-            WireProfile::ChromiumMacOs => ClientProfile::chromium_macos(CHROMIUM_MAJOR_VERSION),
+            WireProfile::SafariMacOs => ClientProfile { user_agent: user_agent.into(), ..ClientProfile::safari_macos() },
+            WireProfile::ChromiumMacOs => ClientProfile::for_user_agent(user_agent),
         };
-        self.effective_user_agent().clone_into(&mut profile.user_agent);
         profile.accept_language.clone_from(&self.accept_language);
         profile
     }

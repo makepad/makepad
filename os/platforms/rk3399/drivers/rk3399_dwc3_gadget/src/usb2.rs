@@ -22,30 +22,59 @@ pub const GET_LINE_CODING: u8 = 0x21;
 pub const SET_CONTROL_LINE_STATE: u8 = 0x22;
 pub const SEND_BREAK: u8 = 0x23;
 
+/// The numbers cross the kernel boundary: append, never reorder.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
 pub enum GadgetProfile {
     #[default]
-    HidKeyboard,
-    UsbMidi,
-    HidMouse,
-    CdcSerial,
-    CompositeDebug,
+    HidKeyboard = 0,
+    UsbMidi = 1,
+    HidMouse = 2,
+    CdcSerial = 3,
+    CompositeDebug = 4,
+    HidGamepad = 5,
+    HidMedia = 6,
+    /// A sound card: what the host plays reaches the audio monitor.
+    UsbAudio = 7,
+}
+/// One HID function. Its interface number depends on the profile that carries it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hid {
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Media,
+}
+impl Hid {
+    /// Boot devices answer GET/SET_PROTOCOL; the others have no boot report.
+    pub fn boot(self) -> bool {
+        matches!(self, Self::Keyboard | Self::Mouse)
+    }
 }
 impl GadgetProfile {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::HidKeyboard,
         Self::UsbMidi,
         Self::HidMouse,
         Self::CdcSerial,
         Self::CompositeDebug,
+        Self::HidGamepad,
+        Self::HidMedia,
+        Self::UsbAudio,
     ];
+    pub fn from_index(index: u32) -> Option<Self> {
+        Self::ALL.get(index as usize).copied()
+    }
     pub fn product(self) -> &'static str {
         match self {
             Self::HidKeyboard => "Makepad HID Keyboard",
             Self::UsbMidi => "Makepad MIDI Controller",
-            Self::HidMouse => "Makepad HID Mouse",
+            Self::HidMouse => "Makepad HID Touchpad",
             Self::CdcSerial => "Makepad Serial",
             Self::CompositeDebug => "Makepad Composite Debug",
+            Self::HidGamepad => "Makepad HID Gamepad",
+            Self::HidMedia => "Makepad Media Deck",
+            Self::UsbAudio => "Makepad Scope Audio",
         }
     }
     pub fn keyboard(self) -> bool {
@@ -57,10 +86,19 @@ impl GadgetProfile {
     pub fn midi(self) -> bool {
         matches!(self, Self::UsbMidi | Self::CompositeDebug)
     }
+    pub fn hid(self, interface: u16) -> Option<Hid> {
+        match (self, interface) {
+            (Self::HidKeyboard | Self::CompositeDebug, 0) => Some(Hid::Keyboard),
+            (Self::HidMouse, 0) | (Self::CompositeDebug, 1) => Some(Hid::Mouse),
+            (Self::HidGamepad, 0) => Some(Hid::Gamepad),
+            (Self::HidMedia, 0) => Some(Hid::Media),
+            _ => None,
+        }
+    }
     pub fn interfaces(self) -> u8 {
         match self {
             Self::CompositeDebug => 4,
-            Self::UsbMidi | Self::CdcSerial => 2,
+            Self::UsbMidi | Self::CdcSerial | Self::UsbAudio => 2,
             _ => 1,
         }
     }
@@ -118,22 +156,119 @@ impl BootKeyboardReport {
         b[2..].copy_from_slice(&self.keys);
         b
     }
+    pub fn parse(b: [u8; 8]) -> Self {
+        let [modifiers, _, keys @ ..] = b;
+        Self { modifiers, keys }
+    }
 }
+/// Relative motion. `pan` is horizontal scroll, positive to the right.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct MouseReport {
     pub buttons: u8,
     pub dx: i8,
     pub dy: i8,
     pub wheel: i8,
+    pub pan: i8,
 }
 impl MouseReport {
-    pub fn bytes(self) -> [u8; 4] {
-        [
-            self.buttons & 7,
-            self.dx.max(-127) as u8,
-            self.dy.max(-127) as u8,
-            self.wheel.max(-127) as u8,
-        ]
+    pub const BOOT_BYTES: usize = 3;
+    pub fn bytes(self) -> [u8; 5] {
+        let axis = |v: i8| v.max(-127) as u8;
+        [self.buttons & 7, axis(self.dx), axis(self.dy), axis(self.wheel), axis(self.pan)]
+    }
+    pub fn parse(b: [u8; 5]) -> Self {
+        Self { buttons: b[0], dx: b[1] as i8, dy: b[2] as i8, wheel: b[3] as i8, pan: b[4] as i8 }
+    }
+}
+/// 16 buttons, an 8-way hat (0 is up, clockwise, 8 is released) and two sticks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GamepadReport {
+    pub buttons: u16,
+    pub hat: u8,
+    pub left: [i8; 2],
+    pub right: [i8; 2],
+}
+impl Default for GamepadReport {
+    fn default() -> Self {
+        Self { buttons: 0, hat: Self::HAT_RELEASED, left: [0; 2], right: [0; 2] }
+    }
+}
+impl GamepadReport {
+    pub const HAT_RELEASED: u8 = 8;
+    /// The hat direction for held D-pad arms. Opposite arms cancel.
+    pub fn hat(up: bool, right: bool, down: bool, left: bool) -> u8 {
+        match (i8::from(right) - i8::from(left), i8::from(down) - i8::from(up)) {
+            (0, -1) => 0,
+            (1, -1) => 1,
+            (1, 0) => 2,
+            (1, 1) => 3,
+            (0, 1) => 4,
+            (-1, 1) => 5,
+            (-1, 0) => 6,
+            (-1, -1) => 7,
+            _ => Self::HAT_RELEASED,
+        }
+    }
+    pub fn bytes(self) -> [u8; 7] {
+        let [lo, hi] = self.buttons.to_le_bytes();
+        let axis = |v: i8| v.max(-127) as u8;
+        [lo, hi, self.hat.min(Self::HAT_RELEASED), axis(self.left[0]), axis(self.left[1]),
+            axis(self.right[0]), axis(self.right[1])]
+    }
+    pub fn parse(b: [u8; 7]) -> Self {
+        Self {
+            buttons: u16::from_le_bytes([b[0], b[1]]),
+            hat: b[2],
+            left: [b[3] as i8, b[4] as i8],
+            right: [b[5] as i8, b[6] as i8],
+        }
+    }
+}
+/// HID Usage Tables, Consumer page (0x0c).
+pub mod consumer {
+    pub const BRIGHTNESS_UP: u16 = 0x6f;
+    pub const BRIGHTNESS_DOWN: u16 = 0x70;
+    pub const NEXT: u16 = 0xb5;
+    pub const PREVIOUS: u16 = 0xb6;
+    pub const STOP: u16 = 0xb7;
+    pub const PLAY_PAUSE: u16 = 0xcd;
+    pub const MUTE: u16 = 0xe2;
+    pub const VOLUME_UP: u16 = 0xe9;
+    pub const VOLUME_DOWN: u16 = 0xea;
+}
+/// The media deck's two reports: one held consumer usage (0 releases it), or a
+/// macro key chord.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaReport {
+    Consumer(u16),
+    Macro(BootKeyboardReport),
+}
+impl MediaReport {
+    pub const CONSUMER_ID: u8 = 1;
+    pub const MACRO_ID: u8 = 2;
+    pub fn bytes(self) -> ([u8; 8], usize) {
+        let mut b = [0; 8];
+        match self {
+            Self::Consumer(usage) => {
+                let [lo, hi] = usage.min(0x3ff).to_le_bytes();
+                b[..3].copy_from_slice(&[Self::CONSUMER_ID, lo, hi]);
+                (b, 3)
+            }
+            Self::Macro(r) => {
+                b[..2].copy_from_slice(&[Self::MACRO_ID, r.modifiers]);
+                b[2..].copy_from_slice(&r.keys);
+                (b, 8)
+            }
+        }
+    }
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        match *b {
+            [Self::CONSUMER_ID, lo, hi] => Some(Self::Consumer(u16::from_le_bytes([lo, hi]))),
+            [Self::MACRO_ID, modifiers, a, b, c, d, e, f] => {
+                Some(Self::Macro(BootKeyboardReport { modifiers, keys: [a, b, c, d, e, f] }))
+            }
+            _ => None,
+        }
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,17 +292,6 @@ impl MidiEventPacket {
     }
     pub fn program_change(ch: u8, program: u8) -> Self {
         Self::voice(12, ch, program, 0)
-    }
-    pub fn summary(self) -> &'static str {
-        match self.0[0] & 15 {
-            8 => "Note off",
-            9 if self.0[3] == 0 => "Note off",
-            9 => "Note on",
-            11 => "Control change",
-            12 => "Program change",
-            14 => "Pitch bend",
-            _ => "MIDI event",
-        }
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

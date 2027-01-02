@@ -2,7 +2,7 @@
 use makepad_os_core::abi::VA_HHDM_BASE;
 use makepad_os_apple_core::apple_silicon::{
     l1_index_16k, l2_index_16k, l3_index_16k, l2_block_desc_16k, l3_page_desc_16k,
-    BLOCK_SIZE_32M, PAGE_SIZE_16K,
+    BLOCK_SIZE_32M, ENTRIES_PER_16K_TABLE, PAGE_SIZE_16K,
 };
 use makepad_os_core::arm64::{desc_is_wx, PteFlags, DESC_AF, DESC_PXN, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, DESC_VALID};
 use makepad_os_core::dtb::{DtbMemRegion, DTB_MAX_REGIONS};
@@ -16,6 +16,7 @@ pub const APPLE_JIT_RW_BASE: u64 = 0xffff_ff00_0000_0000;
 pub const APPLE_JIT_WINDOW_SIZE: u64 = 512 << 30;
 
 const PAGE: u64 = PAGE_SIZE_16K as u64;
+const PRUNE_BATCH: usize = 64;
 const DESC_16K_ADDR_MASK: u64 = 0x0000_ffff_ffff_c000;
 const DESC_32M_ADDR_MASK: u64 = 0x0000_ffff_fe00_0000;
 const EMPTY: DtbMemRegion = DtbMemRegion { base: 0, size: 0 };
@@ -23,15 +24,25 @@ type Result<T> = core::result::Result<T, HalError>;
 type Entry = (u64, usize);
 type MmioWindow = (u64, u64, PteFlags, u64);
 
-#[derive(Default)]
+/// Changed leaves whose translations are still to be dropped, behind one barrier.
 struct Invalidations {
-    pages: [u64; 16],
+    pages: [u64; 64],
     count: usize,
+    all: bool,
 }
 
 impl Invalidations {
-    fn push(&mut self, va: u64) {
-        if let Some(slot) = self.pages.get_mut(self.count) { *slot = va; }
+    fn new() -> Self { Self { pages: [0; 64], count: 0, all: false } }
+
+    /// More pages than fit cost one broadcast of everything. That also empties the TLB of a
+    /// Hard-RT core, so while one may run the pages go by address, however many.
+    fn push(&mut self, mem: &mut impl TableBacking, va: u64) {
+        if self.all { return; }
+        if self.count == self.pages.len() {
+            if !mem.rt_active() { self.all = true; return; }
+            self.flush(mem);
+        }
+        self.pages[self.count] = va;
         self.count += 1;
     }
 
@@ -39,12 +50,8 @@ impl Invalidations {
         if self.count == 0 { return; }
         mem.dsb_ishst();
         // Both invalidation primitives complete with DSB ISH before any make or frame reuse.
-        if self.count > self.pages.len() {
-            mem.invalidate_all();
-        } else {
-            for &va in &self.pages[..self.count] { mem.invalidate(va); }
-        }
-        self.count = 0;
+        if self.all { mem.invalidate_all(); } else { mem.invalidate(&self.pages[..self.count]); }
+        (self.count, self.all) = (0, false);
     }
 }
 
@@ -58,9 +65,22 @@ trait TableBacking {
     fn alloc_zeroed_frame(&mut self) -> Result<u64>;
     fn free_frame(&mut self, pa: u64);
     fn dsb_ishst(&mut self);
-    fn invalidate(&mut self, va: u64);
+    /// Drops every translation of each address, and the cached walks that lead to it.
+    fn invalidate(&mut self, vas: &[u64]);
     fn invalidate_all(&mut self);
     fn isb(&mut self);
+    /// Whether a Hard-RT thread may be running, which pays for every broadcast of everything.
+    fn rt_active(&self) -> bool;
+
+    /// Frees detached `tables`, `vas` an address below each.
+    fn free_detached(&mut self, tables: &[u64], vas: &[u64]) {
+        if tables.is_empty() { return; }
+        // A walk can cache a parent after the last leaf invalidation. Retire
+        // those walks before the buddy writes into any detached child.
+        self.dsb_ishst();
+        self.invalidate(vas);
+        for &pa in tables { self.free_frame(pa); }
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +137,7 @@ impl<B: TableBacking> Tables16k<B> {
     }
 
     fn publish_copy_pages(&mut self, base: u64, frames: &[u64], flags: Option<PteFlags>) {
+        self.mem.dsb_ishst(); // The frames' contents must be visible before their translations.
         for (i, &pa) in frames.iter().enumerate() {
             let desc = flags.map_or(pa | DESC_TABLE_OR_PAGE, |f| l3_page_desc_16k(pa, f));
             let entry = self.leaf(base + i as u64 * PAGE, false).expect("prepared copy table");
@@ -169,6 +190,7 @@ impl<B: TableBacking> Tables16k<B> {
     fn map_raw_desc_checked(&mut self, va: u64, desc: u64) -> Result<()> {
         if desc & 3 != 3 || desc_is_wx(desc) { return Err(HalError::InvalidArg); }
         let entry = self.leaf(va, true)?;
+        self.mem.dsb_ishst(); // The page's contents must be visible before its translation.
         self.install(entry, desc)?;
         self.publish();
         Ok(())
@@ -187,6 +209,8 @@ impl<B: TableBacking> Tables16k<B> {
 
     fn map_pages_owned(&mut self, base: u64, pages: &[(u64, bool)], flags: PteFlags) -> Result<()> {
         if base & (PAGE - 1) != 0 { return Err(HalError::UnalignedAddress); }
+        if pages.is_empty() { return Ok(()); }
+        self.mem.dsb_ishst(); // The pages' contents must be visible before their translations.
         for (i, &(pa, owned)) in pages.iter().enumerate() {
             let va = base + i as u64 * PAGE;
             if pa & (PAGE - 1) != 0 || pa > DESC_16K_ADDR_MASK {
@@ -204,9 +228,7 @@ impl<B: TableBacking> Tables16k<B> {
                 return Err(e);
             }
         }
-        if !pages.is_empty() {
-            self.publish();
-        }
+        self.publish();
         Ok(())
     }
 
@@ -244,17 +266,77 @@ impl<B: TableBacking> Tables16k<B> {
         self.unmap_leaves(base, len, |_| true, |_, pa| on_owned(pa));
     }
 
+    fn empty_heap_table(&self, pa: u64, slots: core::ops::Range<usize>) -> bool {
+        // The only non-buddy tables are in the kernel image, outside the usable spans.
+        if !self.usable[..self.usable_len].iter().any(|r| pa >= r.base && pa + PAGE <= r.base + r.size) {
+            return false;
+        }
+        // Scan outwards for a live neighbour on either side of a small free.
+        // Even an invalid PROT_NONE entry still holds its frame.
+        let live = |i| self.mem.read((pa, i)) != 0;
+        let mut right = slots.end..ENTRIES_PER_16K_TABLE;
+        for i in (0..slots.start).rev() {
+            if live(i) || right.next().is_some_and(live) { return false; }
+        }
+        !right.chain(slots).any(live)
+    }
+
+    /// The caller holds REGIONS. A copy prepares its tables and publishes into them in one hold,
+    /// so no prune sees them empty.
+    fn prune_tables(&mut self, base: u64, len: u64) {
+        if len == 0 || (base | len) & (PAGE - 1) != 0 { return; }
+        let Some(last) = base.checked_add(len - 1).filter(|&va| va_is_low_47(va)) else { return };
+        let (mut batch, mut vas) = ([0; PRUNE_BATCH], [0; PRUNE_BATCH]);
+        let mut count = 0;
+        let mut detach = |mem: &mut B, entry, pa, va| {
+            mem.write(entry, 0);
+            (batch[count], vas[count]) = (pa, va);
+            count += 1;
+            if count == batch.len() {
+                mem.free_detached(&batch, &vas);
+                count = 0;
+            }
+        };
+        let mut va = base;
+        while va <= last {
+            let root = (self.low, l1_index_16k(va));
+            let d1 = self.mem.read(root);
+            let end = last.min(va | ((1 << 36) - 1));
+            if d1 & 3 != 3 { va = end + 1; continue; }
+            let l2 = d1 & DESC_16K_ADDR_MASK;
+            let slots = l2_index_16k(va)..l2_index_16k(end) + 1;
+            let first = va;
+            let mut kept = false;
+            while va <= end {
+                let entry = (l2, l2_index_16k(va));
+                let d2 = self.mem.read(entry);
+                let stop = end.min(va | (BLOCK_SIZE_32M - 1));
+                let l3 = d2 & DESC_16K_ADDR_MASK;
+                if d2 & 3 == 3 && self.empty_heap_table(l3, l3_index_16k(va)..l3_index_16k(stop) + 1) {
+                    detach(&mut self.mem, entry, l3, va);
+                } else if d2 != 0 {
+                    kept = true;
+                }
+                va = stop + 1;
+            }
+            if !kept && self.empty_heap_table(l2, slots) {
+                detach(&mut self.mem, root, l2, first);
+            }
+        }
+        self.mem.free_detached(&batch[..count], &vas[..count]);
+    }
+
     /// Unmaps the leaves `take` picks by their descriptor. `on_owned` gets the address and frame
     /// of each that owned its frame, once no translation of it is left.
     fn unmap_leaves(&mut self, base: u64, len: u64, take: impl Fn(u64) -> bool, mut on_owned: impl FnMut(u64, u64)) {
         if (base | len) & (PAGE - 1) != 0 { return; }
-        let mut tlb = Invalidations::default();
+        let mut tlb = Invalidations::new();
         let mut frames = [(0u64, 0u64); 64];
         let mut count = 0;
         self.walk_leaves(base, len, |mem, va, entry, old| {
             if !take(old) { return; }
             mem.write(entry, 0);
-            if old & DESC_VALID != 0 { tlb.push(va); }
+            if old & DESC_VALID != 0 { tlb.push(mem, va); }
             if old & DESC_SW_OWNED != 0 {
                 frames[count] = (va, old & DESC_16K_ADDR_MASK);
                 count += 1;
@@ -279,14 +361,14 @@ impl<B: TableBacking> Tables16k<B> {
     /// Clears the accessed flag of every resident page, so that its next access faults. Returns
     /// how many are resident, and how many of those were not accessed since the last call.
     fn age_range(&mut self, base: u64, len: u64) -> (u64, u64) {
-        let mut tlb = Invalidations::default();
+        let mut tlb = Invalidations::new();
         let (mut resident, mut idle) = (0, 0);
         self.walk_leaves(base, len, |mem, va, entry, old| {
             if old & DESC_VALID == 0 { return; }
             resident += 1;
             if old & DESC_AF == 0 { idle += 1; return; }
             mem.write(entry, old & !DESC_AF);
-            tlb.push(va);
+            tlb.push(mem, va);
         });
         tlb.flush(&mut self.mem);
         (resident, idle)
@@ -324,13 +406,15 @@ impl<B: TableBacking> Tables16k<B> {
 
         // Break every live translation while retaining the frame and ownership in the
         // invalid descriptor. The writer lock excludes other table edits across both passes.
-        let mut tlb = Invalidations::default();
+        let mut tlb = Invalidations::new();
         self.walk_leaves(base, len, |mem, va, entry, old| {
             if old & DESC_VALID != 0 {
                 mem.write(entry, old & !DESC_VALID);
-                tlb.push(va);
+                tlb.push(mem, va);
             }
         });
+        // Retained pages may be written before they become valid. A flush brings the barrier.
+        if tlb.count == 0 { self.mem.dsb_ishst(); }
         tlb.flush(&mut self.mem);
         if let Some(f) = flags {
             self.walk_leaves(base, len, |mem, _, entry, old| {
@@ -380,9 +464,11 @@ impl<B: TableBacking> Tables16k<B> {
         if valid {
             self.mem.write(entry, if flags.is_none() && retain { new.unwrap() } else { 0 });
             self.mem.dsb_ishst();
-            self.mem.invalidate(va);
+            self.mem.invalidate(&[va]);
         } else if flags.is_none() && !retain {
             self.mem.write(entry, 0);
+        } else if flags.is_some() {
+            self.mem.dsb_ishst(); // A retained page's contents must be visible before its translation.
         }
         if let Some(desc) = new.filter(|_| flags.is_some()) {
             self.mem.write(entry, desc);
@@ -562,11 +648,13 @@ pub(super) const PAGE_16K_ORDER: usize = (PAGE_SIZE_16K / super::mm_heap::PAGE).
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod hardware {
     use super::*;
-    use super::super::{mm_heap, Arm64, RacyCell};
+    use super::super::{mm_heap, reclaim, Arm64, RacyCell};
     use core::arch::asm;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use makepad_os_core::sync::IrqSpinLock;
 
+    /// Bytes unmapped per `LOCK` hold.
+    const UNMAP_CHUNK: u64 = 128 * PAGE;
     const _: () = assert!(mm_heap::PAGE.is_power_of_two() && PAGE_SIZE_16K >= mm_heap::PAGE
         && (mm_heap::PAGE << PAGE_16K_ORDER) == PAGE_SIZE_16K);
 
@@ -623,16 +711,19 @@ mod hardware {
         }
         fn alloc_zeroed_frame(&mut self) -> Result<u64> {
             let pa = mm_heap::alloc_frames(PAGE_16K_ORDER).ok_or(HalError::OutOfMemory)?;
-            unsafe { core::ptr::write_bytes((VA_HHDM_BASE + pa) as *mut u8, 0, PAGE_SIZE_16K) };
+            // SAFETY: a fresh frame.
+            unsafe { mm_heap::zero_frames(pa, PAGE_SIZE_16K) };
             Ok(pa)
         }
         fn free_frame(&mut self, pa: u64) { mm_heap::free_frames(pa, PAGE_16K_ORDER); }
         fn dsb_ishst(&mut self) { unsafe { asm!("dsb ishst", options(nostack)) }; }
-        fn invalidate(&mut self, va: u64) {
-            unsafe { asm!("tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) & 0xfff_ffff_ffff, options(nostack)) };
+        fn invalidate(&mut self, vas: &[u64]) {
+            for va in vas { unsafe { asm!("tlbi vaae1is, {}", in(reg) (va >> 12) & 0xfff_ffff_ffff, options(nostack)) }; }
+            unsafe { asm!("dsb ish", "isb", options(nostack)) };
         }
         fn invalidate_all(&mut self) { unsafe { asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }; }
         fn isb(&mut self) { unsafe { asm!("isb", options(nostack)) }; }
+        fn rt_active(&self) -> bool { reclaim::rt_active() }
     }
 
     pub fn init(kernel_pa: u64, kernel_len: u64, fdt_pa: u64, fdt_len: u64) {
@@ -665,7 +756,16 @@ mod hardware {
     pub fn map_page_owned(va: u64, pa: u64, flags: PteFlags, owned: bool) -> Result<()> { LOCK.lock().map_page_owned(va, pa, flags, owned) }
     pub fn map_pages_owned(base: u64, pages: &[(u64, bool)], flags: PteFlags) -> Result<()> { LOCK.lock().map_pages_owned(base, pages, flags) }
     pub fn unmap_page(va: u64) -> Result<u64> { LOCK.lock().unmap_page(va) }
-    pub fn unmap_range_batched(base: u64, len: u64, on_owned: impl FnMut(u64)) { LOCK.lock().unmap_range_batched(base, len, on_owned); }
+    pub fn unmap_range_batched(base: u64, len: u64, mut on_owned: impl FnMut(u64)) {
+        if (base | len) & (PAGE - 1) != 0 { return; }
+        for off in (0..len).step_by(UNMAP_CHUNK as usize) {
+            LOCK.lock().unmap_range_batched(base + off, UNMAP_CHUNK.min(len - off), &mut on_owned);
+        }
+    }
+    pub fn prune_tables(base: u64, len: u64) {
+        let mut mmu = LOCK.lock();
+        if mmu.mem.heap_ready { mmu.prune_tables(base, len); }
+    }
     pub fn evict_range(base: u64, len: u64, any: bool, on_owned: impl FnMut(u64, u64)) { LOCK.lock().evict_range(base, len, any, on_owned); }
     pub fn age_range(base: u64, len: u64) -> (u64, u64) { LOCK.lock().age_range(base, len) }
     pub fn mark_accessed(base: u64, len: u64) { LOCK.lock().mark_accessed(base, len); }
@@ -753,39 +853,206 @@ mod hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_os_core::abi::VA_MMAP_BASE;
     use makepad_os_core::arm64::DESC_AP_RO;
     use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Debug, PartialEq)]
-    enum Event { Write(Entry, u64), StoreBarrier, Invalidate(u64), InvalidateAll, Isb }
+    enum Event { Write(Entry, u64), StoreBarrier, Invalidate(u64), InvalidateAll, Isb, Free(u64) }
     #[derive(Default)]
     struct Mock {
         entries: BTreeMap<Entry, u64>,
+        reads: core::cell::Cell<usize>,
         events: Vec<Event>,
         frames: BTreeSet<u64>,
+        heap_ready: bool,
+        rt: bool,
         next: u64,
         fail_frame: Option<usize>,
         fail_table_at: Option<u64>,
     }
-    impl TableBacking for Mock {
-        fn read(&self, e: Entry) -> u64 { self.entries.get(&e).copied().unwrap_or(0) }
-        fn write(&mut self, e: Entry, d: u64) { self.events.push(Event::Write(e, d)); self.entries.insert(e, d); }
-        fn alloc_table(&mut self) -> Result<u64> {
+    impl Mock {
+        fn next_page(&mut self) -> Result<u64> {
             if Some(self.next) == self.fail_table_at { return Err(HalError::OutOfMemory); }
             self.next += PAGE;
             Ok(self.next)
         }
+    }
+    impl TableBacking for Mock {
+        fn read(&self, e: Entry) -> u64 {
+            self.reads.set(self.reads.get() + 1);
+            self.entries.get(&e).copied().unwrap_or(0)
+        }
+        fn write(&mut self, e: Entry, d: u64) {
+            self.events.push(Event::Write(e, d));
+            if d == 0 { self.entries.remove(&e); } else { self.entries.insert(e, d); }
+        }
+        fn alloc_table(&mut self) -> Result<u64> {
+            if self.heap_ready { self.alloc_zeroed_frame() } else { self.next_page() }
+        }
         fn alloc_zeroed_frame(&mut self) -> Result<u64> {
             if self.fail_frame == Some(self.frames.len()) { return Err(HalError::OutOfMemory); }
-            let pa = self.alloc_table()?;
+            let pa = self.next_page()?;
             assert!(self.frames.insert(pa));
             Ok(pa)
         }
-        fn free_frame(&mut self, pa: u64) { assert!(self.frames.remove(&pa)); }
+        fn free_frame(&mut self, pa: u64) {
+            assert!(self.frames.remove(&pa));
+            self.events.push(Event::Free(pa));
+        }
         fn dsb_ishst(&mut self) { self.events.push(Event::StoreBarrier); }
-        fn invalidate(&mut self, va: u64) { self.events.push(Event::Invalidate(va)); }
+        fn invalidate(&mut self, vas: &[u64]) { self.events.extend(vas.iter().map(|&va| Event::Invalidate(va))); }
         fn invalidate_all(&mut self) { self.events.push(Event::InvalidateAll); }
         fn isb(&mut self) { self.events.push(Event::Isb); }
+        fn rt_active(&self) -> bool { self.rt }
+    }
+
+    fn heap_tables() -> Tables16k<Mock> {
+        let mut m = Tables16k::new(Mock { next: PAGE * 2, ..Mock::default() }, PAGE, PAGE * 2);
+        m.map_direct_regions(&[DtbMemRegion { base: BLOCK_SIZE_32M, size: BLOCK_SIZE_32M }]).unwrap();
+        m.mem.next = BLOCK_SIZE_32M - PAGE;
+        m.mem.heap_ready = true;
+        m
+    }
+
+    #[test]
+    fn apple_mmu_prune_preserves_neighbours_and_retires_walks_before_reuse() {
+        let mut m = heap_tables();
+        let va = VA_MMAP_BASE + 17 * PAGE;
+        let pa = 1 << 40;
+        m.map_page(va - PAGE, pa, PteFlags::KernelRo).unwrap();
+        m.map_page(va, pa + PAGE, PteFlags::KernelRo).unwrap();
+        m.map_page_owned(va + PAGE, pa + 2 * PAGE, PteFlags::JitRw, true).unwrap();
+        m.retain_none(va + PAGE).unwrap();
+        let l2 = m.level2(va, false).unwrap();
+        let l3 = m.leaf(va, false).unwrap().0;
+        m.unmap_page(va).unwrap();
+        m.mem.events.clear();
+        m.mem.reads.set(0);
+        m.prune_tables(va, PAGE);
+        assert_eq!(m.mem.reads.get(), 3, "the live neighbour ends the scan");
+        assert!(m.mem.events.is_empty());
+        m.unmap_page(va - PAGE).unwrap();
+        m.mem.events.clear();
+        m.prune_tables(va - PAGE, PAGE);
+        assert!(m.mem.events.is_empty(), "a retained PROT_NONE sibling pins its table");
+        m.prune_tables(va + PAGE, PAGE);
+        assert!(m.mem.events.is_empty(), "check the entire table including the requested span");
+        m.set_flags(va + PAGE, PteFlags::KernelRo).unwrap();
+        assert_eq!(m.translate(va + PAGE).unwrap().0, pa + 2 * PAGE);
+        m.retain_none(va + PAGE).unwrap();
+        let mut freed = Vec::new();
+        m.unmap_range_batched(va + PAGE, PAGE, |frame| freed.push(frame));
+        assert_eq!(freed, [pa + 2 * PAGE]);
+        m.mem.events.clear();
+        m.prune_tables(va + PAGE, PAGE);
+        assert_eq!(m.mem.events, [
+            Event::Write(l2, 0), Event::Write((m.low, l1_index_16k(va)), 0),
+            Event::StoreBarrier, Event::Invalidate(va + PAGE), Event::Invalidate(va + PAGE), Event::Free(l3), Event::Free(l2.0),
+        ]);
+        m.mem.events.clear();
+        m.prune_tables(va + PAGE, PAGE);
+        assert!(m.mem.events.is_empty() && m.mem.frames.is_empty());
+        m.mem.next = l2.0 - PAGE;
+        m.map_page(va, pa, PteFlags::KernelRo).unwrap();
+        assert_eq!(m.leaf(va, false).unwrap().0, l3);
+        assert_eq!(m.translate(va + PAGE), None);
+    }
+
+    #[test]
+    fn apple_mmu_prune_keeps_boot_tables_blocks_and_the_high_root() {
+        let mut m = heap_tables();
+        let root = l1_index_16k(VA_MMAP_BASE);
+        // An early L2 containing an early L3 and a block, then an empty early L2.
+        m.mem.write((m.low, root), 4 * PAGE | 3);
+        m.mem.write((4 * PAGE, 0), 5 * PAGE | 3);
+        m.mem.write((4 * PAGE, 1), l2_block_desc_16k(BLOCK_SIZE_32M, PteFlags::KernelRo));
+        m.mem.write((m.low, root + 1), 6 * PAGE | 3);
+        let va = VA_MMAP_BASE + (2 << 36);
+        let high = VA_HHDM_BASE + va;
+        m.leaf(va, true).unwrap();
+        let high_leaf = m.leaf(high, true).unwrap();
+        m.mem.events.clear();
+        m.prune_tables(VA_MMAP_BASE, va - VA_MMAP_BASE);
+        for (addr, len) in [(va, 0), (va + 1, PAGE), (va, PAGE - 1), (va, 1 << 47), (high, PAGE), (high, 1 << 47)] {
+            m.prune_tables(addr, len);
+        }
+        assert!(m.mem.events.is_empty());
+        m.prune_tables(va, PAGE);
+        assert_eq!(m.leaf(va, false), Err(HalError::NotMapped));
+        assert_eq!(m.leaf(high, false), Ok(high_leaf));
+        assert_eq!(m.mem.frames.len(), 2);
+    }
+
+    #[test]
+    fn apple_mmu_prune_crosses_l1_after_copy_and_leaves_the_next_l3() {
+        let mut m = heap_tables();
+        let base = VA_MMAP_BASE + (1 << 36) - PAGE;
+        let pa = 1 << 40;
+        m.map_page(base, pa, PteFlags::KernelRo).unwrap();
+        let mut plan = makepad_os_core::paging::copy_tables::Plan::new(2 * PAGE, PAGE).unwrap();
+        m.prepare_copy_tables(&mut plan, base, base + 2 * PAGE).unwrap();
+        m.unmap_range_batched(base, PAGE, |_| panic!());
+        m.publish_copy_pages(base, &[pa + PAGE, pa + 2 * PAGE], None);
+        let sibling = base + PAGE + BLOCK_SIZE_32M;
+        let outside = m.leaf(sibling, true).unwrap();
+        let mut freed = Vec::new();
+        m.unmap_range_batched(base, 2 * PAGE, |frame| freed.push(frame));
+        assert_eq!(freed, [pa + PAGE, pa + 2 * PAGE]);
+        m.mem.events.clear();
+        m.prune_tables(base, 2 * PAGE);
+        assert_eq!(m.mem.frames.len(), 2);
+        assert_eq!(m.leaf(sibling, false), Ok(outside));
+        // The left L3 and its L2, then the first L3 of the next L2, whose sibling stays.
+        let dropped: Vec<_> = m.mem.events.iter().filter(|e| matches!(e, Event::Invalidate(_) | Event::InvalidateAll)).collect();
+        assert_eq!(dropped, [&Event::Invalidate(base), &Event::Invalidate(base), &Event::Invalidate(base + PAGE)]);
+        m.prune_tables(sibling, PAGE);
+        assert!(m.mem.frames.is_empty());
+    }
+
+    #[test]
+    fn apple_mmu_prune_batches_full_tables_and_drains_the_tail() {
+        let mut m = heap_tables();
+        let count = PRUNE_BATCH + 1;
+        for i in 0..count {
+            m.leaf(VA_MMAP_BASE + i as u64 * BLOCK_SIZE_32M, true).unwrap();
+        }
+        m.mem.events.clear();
+        m.mem.reads.set(0);
+        m.prune_tables(VA_MMAP_BASE, count as u64 * BLOCK_SIZE_32M);
+        assert!(m.mem.frames.is_empty());
+        assert!(m.mem.reads.get() <= 1 + count + (count + 1) * ENTRIES_PER_16K_TABLE);
+        let mut events = m.mem.events.iter();
+        // An address below each L3 table, then one below the L2 table that held them.
+        let mut below = (0..count as u64).map(|i| VA_MMAP_BASE + i * BLOCK_SIZE_32M).chain([VA_MMAP_BASE]);
+        for n in [PRUNE_BATCH, 2] {
+            for _ in 0..n { assert!(matches!(events.next(), Some(Event::Write(_, 0)))); }
+            assert_eq!(events.next(), Some(&Event::StoreBarrier));
+            for _ in 0..n { assert_eq!(events.next(), Some(&Event::Invalidate(below.next().unwrap()))); }
+            for _ in 0..n { assert!(matches!(events.next(), Some(Event::Free(_)))); }
+        }
+        assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn apple_mmu_prune_bounds_table_memory_across_a_thousand_mmap_frees() {
+        let mut m = heap_tables();
+        let stride = 2 << 20;
+        let per_table = BLOCK_SIZE_32M / stride;
+        for group in (0..1000u64).step_by(per_table as usize) {
+            let pages = (group..(group + per_table).min(1000)).map(|i| VA_MMAP_BASE + i * stride);
+            for va in pages.clone() { m.map_page(va, 1 << 40, PteFlags::KernelRo).unwrap(); }
+            assert_eq!(m.mem.frames.len(), 2);
+            for va in pages {
+                m.unmap_page(va).unwrap();
+                m.mem.reads.set(0);
+                m.prune_tables(va, PAGE);
+                if !m.mem.frames.is_empty() {
+                    assert!(m.mem.reads.get() <= 2 + 2 * (stride / PAGE) as usize);
+                }
+            }
+            assert!(m.mem.frames.is_empty());
+        }
     }
 
     #[test]
@@ -980,6 +1247,61 @@ mod tests {
         assert_eq!(m.mem.events, [Event::Write(ea, 0), Event::Write(eb, 0),
             Event::StoreBarrier, Event::Invalidate(a), Event::Invalidate(b)]);
         assert_eq!(m.translate(0).unwrap().0, pa + PAGE * 2);
+    }
+
+    #[test]
+    fn a_page_is_visible_before_its_translation() {
+        let mut m = heap_tables();
+        let (base, pa) = (VA_MMAP_BASE, 1 << 40);
+        let steps: [&dyn Fn(&mut Tables16k<Mock>); 5] = [
+            &|m| m.map_page(base, pa, PteFlags::KernelRo).unwrap(),
+            &|m| m.map_pages_owned(base + PAGE, &[(pa + PAGE, true), (pa + 2 * PAGE, true)], PteFlags::KernelRo).unwrap(),
+            &|m| m.publish_copy_pages(base, &[pa], Some(PteFlags::KernelRo)),
+            &|m| { m.retain_none(base).unwrap(); m.mem.events.clear(); m.set_flags(base, PteFlags::KernelRo).unwrap() },
+            &|m| {
+                m.retain_none(base).unwrap();
+                m.mem.events.clear();
+                m.protect_range_batched(base, PAGE, Some(PteFlags::KernelRo), false, |_| {}).unwrap()
+            },
+        ];
+        // The L3 table exists, so the first barrier can only be the page's own.
+        m.map_page(base + 3 * PAGE, pa + 3 * PAGE, PteFlags::KernelRo).unwrap();
+        for (i, step) in steps.iter().enumerate() {
+            m.mem.events.clear();
+            step(&mut m);
+            assert_eq!(m.mem.events[0], Event::StoreBarrier, "step {i}");
+            assert!(m.mem.events.iter().any(|e| matches!(e, Event::Write(_, d) if d & DESC_VALID != 0)), "step {i}");
+        }
+    }
+
+    #[test]
+    fn no_broadcast_of_everything_reaches_a_hard_rt_core() {
+        const PAGES: u64 = 200;
+        let base = VA_MMAP_BASE;
+        for rt in [false, true] {
+            let mut m = heap_tables();
+            m.mem.rt = rt;
+            for i in 0..PAGES { m.map_page(base + i * PAGE, (1 << 40) + i * PAGE, PteFlags::JitRw).unwrap(); }
+            let steps: [&dyn Fn(&mut Tables16k<Mock>); 3] = [
+                &|m| { m.age_range(base, PAGES * PAGE); },
+                &|m| m.protect_range_batched(base, PAGES * PAGE, Some(PteFlags::KernelRo), true, |_| {}).unwrap(),
+                &|m| m.unmap_range_batched(base, PAGES * PAGE, |_| {}),
+            ];
+            for step in steps {
+                m.mem.events.clear();
+                step(&mut m);
+                let all = m.mem.events.iter().filter(|e| **e == Event::InvalidateAll).count();
+                let pages: BTreeSet<_> = m.mem.events.iter().filter_map(|e| match e { Event::Invalidate(va) => Some(*va), _ => None }).collect();
+                if rt {
+                    assert_eq!((all, pages), (0, (0..PAGES).map(|i| base + i * PAGE).collect()), "each page by its address");
+                } else {
+                    assert_eq!((all, pages.len()), (1, 0));
+                }
+            }
+            m.mem.events.clear();
+            m.prune_tables(base, PAGES * PAGE);
+            assert!(m.mem.frames.is_empty() && !m.mem.events.contains(&Event::InvalidateAll));
+        }
     }
 
     #[test]

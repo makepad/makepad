@@ -2,87 +2,11 @@
 //! - AES-256 (FIPS 197, constant-time `u128` bitsliced S-box) & AES-256-GCM (SP 800-38D).
 //! - ChaCha20-Poly1305 (RFC 8439), HChaCha20, and XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha).
 
-use crate::crypto::constant_time_eq;
+use crate::crypto::{constant_time_eq, mix_columns, shift_rows, sub_bytes, Ghash};
 
 // =============================================================================================
 // AES-256 & AES-256-GCM (constant-time bitsliced u128 lanes)
 // =============================================================================================
-
-const fn lanes(byte: u8) -> u128 {
-    byte as u128 * 0x0101_0101_0101_0101_0101_0101_0101_0101
-}
-
-const ONES: u128 = lanes(0x01);
-const LOW7: u128 = lanes(0x7f);
-
-#[inline]
-fn lane_mask(x: u128) -> u128 {
-    (x << 8).wrapping_sub(x)
-}
-
-#[inline]
-fn xtime(a: u128) -> u128 {
-    let hi = (a >> 7) & ONES;
-    ((a & LOW7) << 1) ^ (hi << 4) ^ (hi << 3) ^ (hi << 1) ^ hi
-}
-
-#[inline]
-fn gf_mul(mut a: u128, mut b: u128) -> u128 {
-    let mut p = 0;
-    for _ in 0..8 {
-        p ^= a & lane_mask(b & ONES);
-        a = xtime(a);
-        b = (b >> 1) & LOW7;
-    }
-    p
-}
-
-#[inline]
-fn rotl_lanes(x: u128, n: u32) -> u128 {
-    ((x << n) & lanes(0xffu8 << n)) | ((x >> (8 - n)) & lanes(0xffu8 >> (8 - n)))
-}
-
-fn sub_bytes(x: u128) -> u128 {
-    let x2 = gf_mul(x, x);
-    let x3 = gf_mul(x2, x);
-    let x6 = gf_mul(x3, x3);
-    let x12 = gf_mul(x6, x6);
-    let x15 = gf_mul(x12, x3);
-    let x30 = gf_mul(x15, x15);
-    let x60 = gf_mul(x30, x30);
-    let x120 = gf_mul(x60, x60);
-    let x240 = gf_mul(x120, x120);
-    let x252 = gf_mul(x240, x12);
-    let inv = gf_mul(x252, x2);
-    inv ^ rotl_lanes(inv, 1) ^ rotl_lanes(inv, 2) ^ rotl_lanes(inv, 3) ^ rotl_lanes(inv, 4) ^ lanes(0x63)
-}
-
-fn shift_rows(x: u128) -> u128 {
-    let b = x.to_le_bytes();
-    let mut out = [0u8; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[c * 4 + r] = b[((c + r) % 4) * 4 + r];
-        }
-    }
-    u128::from_le_bytes(out)
-}
-
-const fn lanes32(word: u32) -> u128 {
-    word as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001
-}
-
-#[inline]
-fn rotr_columns(v: u128, s: u32) -> u128 {
-    ((v >> s) & lanes32(u32::MAX >> s)) | ((v << (32 - s)) & lanes32(u32::MAX << (32 - s)))
-}
-
-fn mix_columns(x: u128) -> u128 {
-    let r1 = rotr_columns(x, 8);
-    let r2 = rotr_columns(x, 16);
-    let r3 = rotr_columns(x, 24);
-    xtime(x ^ r1) ^ r1 ^ r2 ^ r3
-}
 
 /// AES-256 with 14 rounds (60 expanded 32-bit words, 15 round keys).
 #[derive(Clone)]
@@ -124,32 +48,21 @@ impl Aes256 {
     }
 }
 
-fn ghash_mul(mut x: u128, mut v: u128) -> u128 {
-    const R: u128 = 0xe1 << 120;
-    let mut product = 0u128;
-    for _ in 0..128 {
-        product ^= v & 0u128.wrapping_sub(x >> 127);
-        x <<= 1;
-        v = (v >> 1) ^ (R & 0u128.wrapping_sub(v & 1));
-    }
-    product
-}
-
 pub type Aes256GcmBackend = crate::crypto::AesGcmBackend<15>;
 
 /// AES-256-GCM with 96-bit nonces and 128-bit tags (NIST SP 800-38D).
 #[derive(Clone)]
 pub struct Aes256Gcm {
     aes: Aes256,
-    h: u128,
+    hash: Ghash,
     pub(crate) backend: Option<Aes256GcmBackend>,
 }
 
 impl Aes256Gcm {
     pub fn new(key: &[u8; 32]) -> Self {
         let aes = Aes256::new(key);
-        let h = u128::from_be_bytes(aes.encrypt_block(&[0; 16]));
-        Self { aes, h, backend: None }
+        let hash = Ghash::new(u128::from_be_bytes(aes.encrypt_block(&[0; 16])));
+        Self { aes, hash, backend: None }
     }
 
     pub fn set_backend(&mut self, backend: Aes256GcmBackend) {
@@ -173,16 +86,7 @@ impl Aes256Gcm {
     }
 
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-        let mut hash = 0u128;
-        for input in [aad, ciphertext] {
-            for chunk in input.chunks(16) {
-                let mut block = [0u8; 16];
-                block[..chunk.len()].copy_from_slice(chunk);
-                hash = ghash_mul(hash ^ u128::from_be_bytes(block), self.h);
-            }
-        }
-        let lengths = (u128::from(aad.len() as u64 * 8) << 64) | u128::from(ciphertext.len() as u64 * 8);
-        hash = ghash_mul(hash ^ lengths, self.h);
+        let hash = self.hash.digest(aad, ciphertext);
         let mask = self.aes.encrypt_block(&Self::counter(nonce, 1));
         (hash ^ u128::from_be_bytes(mask)).to_be_bytes()
     }

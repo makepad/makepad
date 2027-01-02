@@ -967,15 +967,15 @@ impl Widget for CommandPalette {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(open) {
+        if method == id!(open) {
             vm.with_cx_mut(|cx| self.open(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(close) {
+        if method == id!(close) {
             vm.with_cx_mut(|cx| self.close(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(toggle) {
+        if method == id!(toggle) {
             vm.with_cx_mut(|cx| self.toggle(cx));
             return ScriptAsyncResult::Return(NIL);
         }

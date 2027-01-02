@@ -455,7 +455,7 @@ script_mod! {
         ..mod.draw.BakePass
         fields: texture_2d(float)
         // x: 0 normals and height, 1 occlusion and roughness to the fourth;
-        // y: the relief's depth in tiles.
+        // y: the relief's depth in tiles, z: 1 for the roughness in place of the height.
         surface: uniform(vec4(0.0, 0.01, 0.0, 0.0))
         at: fn(x: f32, y: f32) -> vec2 {
             let n = self.target.x
@@ -472,7 +472,9 @@ script_mod! {
                 // Scaled first: any authored strength stays finite.
                 let most = max(max(abs(dx), abs(dy)), 1.0)
                 let v = vec3(0.0 - dx / most, dy / most, 1.0 / most)
-                self.fb0 = vec4(v / sqrt(dot(v, v)), here.x)
+                var beside = here.x
+                if self.surface.z > 0.5 { beside = here.y }
+                self.fb0 = vec4(v / sqrt(dot(v, v)), beside)
                 return
             }
             // The sky each of eight directions leaves open: the squared cosine
@@ -559,7 +561,7 @@ script_mod! {
         b2: texture_2d(float)
         b3: texture_2d(float)
         // x: the full level's side; y: 0 colour, 1 normals, 2 occlusion,
-        // roughness and metal; z: the metal.
+        // roughness and metal, 3 normals and roughness; z: the metal.
         map: uniform(vec4(1.0, 0.0, 0.0, 0.0))
 
         side_of: fn(level: f32) -> f32 {
@@ -596,7 +598,7 @@ script_mod! {
         texel: fn(level: f32, side: f32, x: f32, y: f32) -> vec4 {
             let a = self.read_a(level, side, x, y)
             if self.map.y < 0.5 { return vec4(self.srgb(a.x), self.srgb(a.y), self.srgb(a.z), a.w) }
-            if self.map.y < 1.5 { return vec4(a.xyz / max(sqrt(dot(a.xyz, a.xyz)), 0.000001) * 0.5 + vec3(0.5, 0.5, 0.5), a.w) }
+            if self.map.y < 1.5 || self.map.y > 2.5 { return vec4(a.xyz / max(sqrt(dot(a.xyz, a.xyz)), 0.000001) * 0.5 + vec3(0.5, 0.5, 0.5), a.w) }
             var r4 = min(a.y, 1.0)
             if level > 0.5 && r4 < 0.999999 {
                 // Averaged normals are shorter the more they spread, and what
@@ -675,6 +677,7 @@ script_mod! {
             let c = floor(self.texel(at.x, at.y, self.around(bx * 4.0 + k - y * 4.0, at.y), self.around(by * 4.0 + y, at.y)) * 255.0 + vec4(0.5, 0.5, 0.5, 0.5))
             // Normals keep x and y; z follows from them.
             if self.map.y > 0.5 && self.map.y < 1.5 { return vec4(clamp(c.x, 0.0, 255.0), clamp(c.y, 0.0, 255.0), 255.0, 255.0) }
+            if self.map.y > 2.5 { return clamp(vec4(c.x, c.y, 255.0, c.w), vec4(0.0, 0.0, 0.0, 0.0), vec4(255.0, 255.0, 255.0, 255.0)) }
             return clamp(c, vec4(0.0, 0.0, 0.0, 0.0), vec4(255.0, 255.0, 255.0, 255.0))
         }
         line_of: fn(block: f32) -> vec4 {

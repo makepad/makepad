@@ -86,7 +86,7 @@ impl<'a> DeepRejectCtxt<'a> {
         let bk=self.tys.const_kind(b);
         if matches!(bk, ConstKind::Param(_) | ConstKind::Alias(..) | ConstKind::Error | ConstKind::Infer(_) | ConstKind::Bound(..)) { return true; }
         match (self.tys.const_kind(a),bk) {
-            (ConstKind::Value(a),ConstKind::Value(b)) => a.valtree==b.valtree,
+            (ConstKind::Value(a),ConstKind::Value(b)) => a.valtree.same(b.valtree,self.tys),
             (ConstKind::Param(a),ConstKind::Param(b)) => self.instantiate_lhs || a==b,
             (ConstKind::Param(_),_) => self.instantiate_lhs,
             (ConstKind::Placeholder(a),ConstKind::Placeholder(b)) => a==b,

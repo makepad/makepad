@@ -466,6 +466,54 @@ fn gen4_cold_probe_stream_binding_and_quiesce() {
 }
 
 #[test]
+fn gen4_msi_takes_a_port_vector_and_returns_it_on_detach() {
+    let rc = Bank::new(|_, _, _| {});
+    rc.put(core_rc::CTL, core_rc::CTL_RUN);
+    rc.put(core_rc::STAT, core_rc::STAT_READY);
+    let ecam = ecam();
+    let port = cold_port();
+    let mut platform = Platform::new(&port, true, Ok(()));
+    let cfg = PcieConfig { gen: RcGen::Gen4, msi_count: 0, ..Default::default() };
+    let mut host = ApplePcie::probe(cfg, &ecam, &rc, vec![(2, &port)], &[], &mut platform, Ticks::default()).unwrap();
+    let idx = host.find_by_id(0x14e4, 0x1682).unwrap();
+    let cap = (1 << 20) + 0x40;
+    let enabled = |ecam: &Bank| ecam.r32(cap) >> 16 & 1 != 0;
+
+    // Port 2's lines are the third 32: a platform that describes fewer leaves everything alone.
+    let (port_writes, cfg_writes) = (port.writes.borrow().len(), ecam.writes.borrow().len());
+    assert_eq!(host.enable_gen4_msi(idx, 0x5e2, 32), Err(HalError::Unsupported));
+    assert_eq!(host.enable_gen4_msi(idx, 0, 96), Err(HalError::Unsupported));
+    assert_eq!((port.writes.borrow().len(), ecam.writes.borrow().len()), (port_writes, cfg_writes));
+
+    for _ in 0..2 {
+        assert_eq!(host.enable_gen4_msi(idx, 0x5e2, 96), Ok(0x5e2 + 64), "asking again keeps the vector");
+    }
+    let doorbell = cfg.msi_doorbell as u32;
+    assert_eq!(&port.writes.borrow()[port_writes..port_writes + 5], &[(port::INTMSK, u32::MAX), (port::GEN4_MSIADDR, doorbell),
+        (port::GEN4_MSIADDR_HI, 0), (0x3900, port::GEN4_MSIMAP_ENABLE | 0x40), (port::MSICFG, port::MSICFG_EN)]);
+    assert!(enabled(&ecam));
+    assert_eq!((ecam.r32(cap + 4), ecam.r32(cap + 8) & 0xffff), (doorbell, 0x40), "the message data counts over all ports");
+    assert_eq!(host.gen4_msi_state(idx), Some([port.r32(port::INTSTAT), port::MSICFG_EN, doorbell, port::GEN4_MSIMAP_ENABLE | 0x40]));
+    assert_eq!(host.config(host.endpoints()[idx].desc.addr).window().map(|(_, off)| off), Some(1 << 20));
+
+    host.detach_endpoint(idx);
+    assert!(!enabled(&ecam));
+    assert_eq!(port.r32(0x3900), 0);
+    assert_eq!(host.gen4_msi_state(idx), None);
+    assert_eq!(host.enable_gen4_msi(idx, 0x5e2, 96), Ok(0x5e2 + 64), "the vector is free again");
+    host.enable_gen4_polled_msi_sink(idx).unwrap();
+    assert!(enabled(&ecam));
+    assert_eq!((port.r32(0x3900), ecam.r32(cap + 8) & 0xffff), (port::GEN4_MSIMAP_ENABLE | 0x40, 0x40));
+    assert_eq!(port.r32(0x3800), 0, "port 0's vector belongs to another function");
+
+    // The port's clocks are off after this: detaching must not touch its map.
+    host.quiesce_port(2, &mut platform);
+    let writes = port.writes.borrow().len();
+    host.detach_endpoint(idx);
+    assert_eq!(port.writes.borrow().len(), writes);
+}
+
+#[test]
 fn gen4_warm_kexec_restarts_gtb_when_ready_is_sticky() {
     let rc = Bank::new(|_, _, _| {});
     rc.put(core_rc::CTL, 0);

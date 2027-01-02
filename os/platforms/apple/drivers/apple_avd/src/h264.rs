@@ -274,7 +274,13 @@ impl<'a> RawNalBitReader<'a> {
             if start >= self.raw.len() {
                 return Err(AvdError::BitstreamError);
             }
-            Ok((start, 0, false))
+            // A header ending in `00` followed by payload `00 03`: that `03` is an EPB `AVP0`
+            // cannot recognize, as it starts fresh at the payload's first byte.
+            let skip_boundary_epb = start == self.next_byte
+                && self.zeros_seen == 1
+                && self.raw[start] == 0
+                && self.raw.get(start + 1) == Some(&0x03);
+            Ok((start, 0, skip_boundary_epb))
         } else {
             // CAVLC starts immediately at the current raw bit with no byte alignment.
             if self.bit_in_byte == 0 {
@@ -300,7 +306,7 @@ impl<'a> RawNalBitReader<'a> {
 }
 
 /// Copies the raw VCL slice payload (`raw_nal[payload_offset..]`) into `dst`, handling the rare
-/// CAVLC boundary-EPB case cleanly while preserving all internal `00 00 03` EPBs for hardware.
+/// boundary-EPB case cleanly while preserving all internal `00 00 03` EPBs for hardware.
 pub fn append_slice_payload_for_hw(
     raw_nal: &[u8],
     payload_offset: usize,
@@ -497,14 +503,35 @@ pub struct AvdH264Sps {
     pub full_range: bool,
     /// VUI `matrix_coefficients` (`1`=BT.709, `5/6`=BT.601, `9`=BT.2020, `2`=unspecified).
     pub matrix_coefficients: u8,
-    pub max_num_reorder_frames: Option<u8>,
+    /// How many pictures can come before one in decode order and after it in output order: the VUI's
+    /// `max_num_reorder_frames`, or what §E.2.1 infers without it.
+    pub reorder_depth: u8,
+}
+
+/// `MaxDpbFrames` (§A.3.1, table A-1) of a level for frames of `frame_mbs` macroblocks.
+fn max_dpb_frames(level_idc: u8, frame_mbs: u32) -> u8 {
+    let max_dpb_mbs: u32 = match level_idc {
+        9 | 10 => 396,
+        11 => 900,
+        12 | 13 | 20 => 2_376,
+        21 => 4_752,
+        22 | 30 => 8_100,
+        31 => 18_000,
+        32 => 20_480,
+        40 | 41 => 32_768,
+        42 => 34_816,
+        50 => 110_400,
+        51 | 52 => 184_320,
+        _ => 696_320,
+    };
+    (max_dpb_mbs / frame_mbs).min(16) as u8
 }
 
 impl AvdH264Sps {
     pub fn parse(raw_nal: &[u8]) -> Result<Self, AvdError> {
         let mut br = RawNalBitReader::new(raw_nal)?;
         let profile_idc = br.read_bits(8)? as u8;
-        let _constraints = br.read_bits(8)?;
+        let constraints = br.read_bits(8)?;
         let level_idc = br.read_bits(8)? as u8;
         let sps_id = br.read_ue()?;
         if sps_id >= 32 {
@@ -575,7 +602,7 @@ impl AvdH264Sps {
             _ => return Err(AvdError::BitstreamError),
         }
 
-        let max_num_ref_frames = (br.read_ue()? as u8).min(16);
+        let max_num_ref_frames = br.read_ue()?.min(16) as u8;
         let _gaps_allowed = br.read_flag()?;
         let pic_width_in_mbs = br.read_ue()?.checked_add(1).ok_or(AvdError::BitstreamError)?;
         let pic_height_in_map_units =
@@ -675,12 +702,25 @@ impl AvdH264Sps {
                     let _ = br.read_ue()?;
                     let _ = br.read_ue()?;
                     let _ = br.read_ue()?;
-                    max_num_reorder_frames = Some((br.read_ue()? as u8).min(16));
+                    max_num_reorder_frames = Some(br.read_ue()?.min(16) as u8);
                     let _ = br.read_ue()?;
                 }
                 Ok(())
             })();
         }
+
+        // §E.2.1: a stream that does not say may use all of its DPB, but not in the intra profiles. Order
+        // type 2 is decode order. Constrained baseline promises nothing: its P slices can reorder too.
+        let set3 = constraints & 0x10 != 0;
+        let intra_only = matches!(profile_idc, 44 | 86 | 100 | 110 | 122 | 244) && set3;
+        let reorder_depth = max_num_reorder_frames.unwrap_or(if intra_only || pic_order_cnt_type == 2 {
+            0
+        } else {
+            // The older profiles say level 1b, which the others call 9, with 11 and a constraint flag.
+            let level = if level_idc == 11 && set3 && matches!(profile_idc, 66 | 77 | 88) { 9 } else { level_idc };
+            // A level too low for the picture still leaves room for the references.
+            max_dpb_frames(level, pic_width_in_mbs * pic_height_in_mbs).max(max_num_ref_frames)
+        });
 
         Ok(Self {
             profile_idc,
@@ -712,7 +752,7 @@ impl AvdH264Sps {
             display_height,
             full_range,
             matrix_coefficients,
-            max_num_reorder_frames,
+            reorder_depth,
         })
     }
 
@@ -870,7 +910,7 @@ pub struct ParsedSlice {
     pub payload_len: usize,
     /// 3-bit CAVLC bit offset (`0` for CABAC).
     pub cavlc_bit_offset: u8,
-    /// True only in the rare CAVLC case where `raw_nal[payload_offset + 1] == 0x03` is a boundary EPB.
+    /// True only in the rare case where `raw_nal[payload_offset + 1] == 0x03` is a boundary EPB.
     pub skip_boundary_epb: bool,
 }
 
@@ -1158,6 +1198,8 @@ struct DpbEntry {
     long_term_frame_idx: u32,
     poc: i32,
     decode_seq: u64,
+    /// The slot's colocated-MV store holds this picture's own motion (P, B) or was cleared for it.
+    motion_ready: bool,
 }
 
 impl DpbEntry {
@@ -1168,6 +1210,7 @@ impl DpbEntry {
         long_term_frame_idx: 0,
         poc: 0,
         decode_seq: 0,
+        motion_ready: false,
     };
 }
 
@@ -1175,8 +1218,14 @@ impl DpbEntry {
 /// into ready-to-submit [`AvdH264PicParams`] + flat slice VCL payload buffer (`SID 0`).
 pub struct AvdH264Parser {
     sps: Vec<Option<AvdH264Sps>>,
+    /// The PPSs as they came last, for the next IDR.
     pps: Vec<Option<AvdH264Pps>>,
-    active_sps_id: Option<u8>,
+    /// The PPSs of the running coded video sequence. One for an SPS that waits for its IDR leaves the one
+    /// of its ID here.
+    active_pps: Vec<Option<AvdH264Pps>>,
+    /// The SPS the running coded video sequence was started with. Another of its ID that comes before
+    /// the next IDR is for that one (§7.4.1.2.1).
+    active_sps: Option<Box<AvdH264Sps>>,
     dpb_slot_count: usize,
     dpb: [DpbEntry; 17],
     max_long_term_frame_idx: Option<u32>,
@@ -1200,6 +1249,8 @@ struct PendingDpbMarking {
     first_slice: ParsedSlice,
     max_num_ref_frames: u8,
     max_frame_num: u32,
+    /// The picture's own motion goes to its slot's colocated-MV store (P and B pictures).
+    writes_motion: bool,
 }
 
 /// Prepared hardware picture ready to copy `bitstream_buf` to `SID 0` and call `build_h264_cmdbuf`.
@@ -1209,6 +1260,16 @@ pub struct PreparedH264Picture {
     pub poc: i32,
     pub is_idr: bool,
     pub is_ref: bool,
+    /// Every picture before this one also comes out before it: an IDR, or a picture that resets the
+    /// references (C.4.4).
+    pub starts_order: bool,
+    /// Its place among the pictures since the last that started the order: `poc`, or 0 for that one.
+    pub output_poc: i32,
+    /// Pictures before this one that have not come out by now never do: an IDR with
+    /// `no_output_of_prior_pics_flag`.
+    pub drops_waiting: bool,
+    /// [`AvdH264Sps::reorder_depth`] of the picture's SPS.
+    pub reorder_depth: usize,
     pub display_width: u32,
     pub display_height: u32,
     pub crop_left_px: u32,
@@ -1216,6 +1277,9 @@ pub struct PreparedH264Picture {
     pub full_range: bool,
     pub matrix_coefficients: u8,
     pub pic_params: AvdH264PicParams,
+    /// DPB slots of colocated pictures (`RefPicList1[0]` of a B slice) that are intra and so stored no
+    /// motion: their stores still hold an older picture's. The caller zeroes them before submitting.
+    pub clear_coloc_slots: Vec<usize>,
     marking: PendingDpbMarking,
 }
 
@@ -1229,7 +1293,6 @@ pub struct AvdSessionAddresses<'a> {
     pub scratch_c: u64,
     pub scratch_d: u64,
     pub coloc_a: u64,
-    pub coloc_b: u64,
     pub dpb_slots: &'a [AvdDpbSlotDvas],
     pub out_y: u64,
     pub out_y_stride: u32,
@@ -1243,7 +1306,8 @@ impl AvdH264Parser {
         Self {
             sps: vec![None; 32],
             pps: vec![None; 256],
-            active_sps_id: None,
+            active_pps: vec![None; 256],
+            active_sps: None,
             dpb_slot_count: dpb_slot_count.clamp(2, 17),
             dpb: [DpbEntry::EMPTY; 17],
             max_long_term_frame_idx: None,
@@ -1293,17 +1357,45 @@ impl AvdH264Parser {
         // (`alloc_dpb_slot`); an IDR's marking then empties the whole DPB.
         self.dpb[pic.cur_dpb_slot] = DpbEntry::EMPTY;
         self.commit_dpb_marking(m.max_num_ref_frames, m.max_frame_num, &m.first_slice, pic.cur_dpb_slot, pic.poc);
+        self.dpb[pic.cur_dpb_slot].motion_ready = m.writes_motion;
         if m.first_slice.is_idr {
             self.awaiting_idr = false;
         }
     }
 
     pub fn active_sps(&self) -> Option<&AvdH264Sps> {
-        self.active_sps_id.and_then(|id| self.sps[usize::from(id)].as_ref())
+        self.active_sps.as_deref()
+    }
+
+    /// Keeps a PPS for the next IDR, and for the running sequence if it is of its SPS.
+    fn store_pps(&mut self, pps: AvdH264Pps) {
+        let id = usize::from(pps.pps_id);
+        if self.active_sps.is_some() && self.sps[usize::from(pps.sps_id)].as_ref() == self.active_sps.as_deref() {
+            self.active_pps[id] = Some(pps.clone());
+        }
+        self.pps[id] = Some(pps);
+    }
+
+    /// The parameter sets of a coded slice. An IDR's become the active ones; until there has been an
+    /// IDR, any slice's do. Another slice that names an SPS other than the active one is an error.
+    fn slice_parameter_sets(&mut self, nal: &NalSlice<'_>) -> Result<(&AvdH264Sps, &AvdH264Pps), AvdError> {
+        let id = usize::from(peek_raw_slice_pps_id(nal.raw)?);
+        if nal.nal_unit_type == 5 || self.awaiting_idr {
+            let pps = self.pps[id].as_ref().ok_or(AvdError::BitstreamError)?;
+            let sps = self.sps[usize::from(pps.sps_id)].as_ref().ok_or(AvdError::BitstreamError)?;
+            if self.active_sps.as_deref() != Some(sps) {
+                self.active_sps = Some(Box::new(sps.clone()));
+            }
+            self.active_pps.clone_from(&self.pps);
+        }
+        let sps = self.active_sps.as_deref().ok_or(AvdError::BitstreamError)?;
+        let pps = self.active_pps[id].as_ref().filter(|pps| pps.sps_id == sps.sps_id).ok_or(AvdError::BitstreamError)?;
+        Ok((sps, pps))
     }
 
     /// Parses SPS/PPS NALs in an Annex-B access unit without requiring DMA addresses yet.
-    /// Returns the active SPS once seen so callers can lazily allocate resolution-matched `SID 0` buffers.
+    /// Returns the SPS of the unit's picture, so callers can lazily allocate resolution-matched `SID 0`
+    /// buffers. Parameter sets without a picture change nothing that is in use, and give `None`.
     pub fn ingest_parameter_sets(&mut self, annex_b_au: &[u8]) -> Result<Option<&AvdH264Sps>, AvdError> {
         for nal in split_annex_b_nals(annex_b_au) {
             match nal.nal_unit_type {
@@ -1314,21 +1406,18 @@ impl AvdH264Parser {
                     }
                     let id = s.sps_id;
                     self.sps[usize::from(id)] = Some(s);
-                    self.active_sps_id = Some(id);
                 }
                 8 => {
                     let p = AvdH264Pps::parse(nal.raw, &self.sps)?;
-                    let id = p.pps_id;
-                    let sps_id = p.sps_id;
-                    self.pps[usize::from(id)] = Some(p);
-                    if self.sps[usize::from(sps_id)].is_some() {
-                        self.active_sps_id = Some(sps_id);
-                    }
+                    self.store_pps(p);
                 }
+                // A unit can carry the parameter sets of other renditions, or switch to one whose sets
+                // came before.
+                1 | 5 => return Ok(Some(self.slice_parameter_sets(&nal)?.0)),
                 _ => {}
             }
         }
-        Ok(self.active_sps())
+        Ok(None)
     }
 
     fn compute_poc(&mut self, sps: &AvdH264Sps, s: &ParsedSlice) -> i32 {
@@ -1497,6 +1586,8 @@ impl AvdH264Parser {
             AvdH264SliceType::I => return (Vec::new(), Vec::new(), false),
         }
 
+        // §8.2.4.3: each operation inserts its picture at `ref_idx_l` and drops the picture's later
+        // entry only, so a picture named twice (weighted prediction does) keeps both entries.
         let apply_mod = |list: &mut Vec<usize>, ops: &[RefListModOp], active: usize| {
             let mut pic_num_pred = s.frame_num as i32;
             let mut ref_idx_l = 0usize;
@@ -1531,10 +1622,10 @@ impl AvdH264Parser {
                     _ => None,
                 };
                 if let Some(sl) = target_slot {
-                    if let Some(pos) = list.iter().position(|&x| x == sl) {
-                        list.remove(pos);
-                    }
                     let ins = ref_idx_l.min(list.len());
+                    if let Some(pos) = list[ins..].iter().position(|&x| x == sl) {
+                        list.remove(ins + pos);
+                    }
                     list.insert(ins, sl);
                     ref_idx_l += 1;
                 }
@@ -1617,6 +1708,7 @@ impl AvdH264Parser {
                 long_term_frame_idx: 0,
                 poc: cur_poc,
                 decode_seq: self.decode_seq,
+                motion_ready: false,
             };
             self.prev_has_mmco5 = false;
             return;
@@ -1718,6 +1810,7 @@ impl AvdH264Parser {
                             long_term_frame_idx,
                             poc: if has_mmco5 { 0 } else { cur_poc },
                             decode_seq: self.decode_seq,
+                            motion_ready: false,
                         };
                         marked_cur_long = true;
                     }
@@ -1750,9 +1843,15 @@ impl AvdH264Parser {
                 long_term_frame_idx: 0,
                 poc: if has_mmco5 { 0 } else { cur_poc },
                 decode_seq: self.decode_seq,
+                motion_ready: false,
             };
         }
         self.prev_has_mmco5 = has_mmco5;
+        if has_mmco5 {
+            // §8.2.1.1: the next pictures count from this one's POC 0, also past a non-reference one.
+            (self.prev_poc_msb, self.prev_poc_lsb) = (0, 0);
+            self.prev_frame_num = 0;
+        }
     }
 
     /// Parses one Annex-B access unit, packs raw VCL slice payloads into `bitstream_out` (to be
@@ -1770,7 +1869,6 @@ impl AvdH264Parser {
         bitstream_out.clear();
         let nals = split_annex_b_nals(annex_b_au);
         let mut parsed_slices: Vec<(NalSlice<'_>, ParsedSlice)> = Vec::new();
-        let mut pic_sps_id = None;
         let mut pic_pps_id = None;
 
         for nal in nals {
@@ -1782,35 +1880,25 @@ impl AvdH264Parser {
                     }
                     let id = s.sps_id;
                     self.sps[usize::from(id)] = Some(s);
-                    self.active_sps_id = Some(id);
                 }
                 8 => {
                     let p = AvdH264Pps::parse(nal.raw, &self.sps)?;
-                    let id = p.pps_id;
-                    self.pps[usize::from(id)] = Some(p);
+                    self.store_pps(p);
                 }
                 1 | 5 => {
-                    let pps_id = peek_raw_slice_pps_id(nal.raw)?;
-                    let pps = self.pps[usize::from(pps_id)]
-                        .as_ref()
-                        .ok_or(AvdError::BitstreamError)?;
-                    let sps = self.sps[usize::from(pps.sps_id)]
-                        .as_ref()
-                        .ok_or(AvdError::BitstreamError)?;
+                    let (sps, pps) = self.slice_parameter_sets(&nal)?;
                     let s = ParsedSlice::parse(nal, sps, pps)?;
                     if s.redundant_pic_cnt != 0 {
                         continue;
                     }
                     pic_pps_id = Some(pps.pps_id);
-                    pic_sps_id = Some(sps.sps_id);
-                    self.active_sps_id = Some(sps.sps_id);
                     parsed_slices.push((nal, s));
                 }
                 _ => {}
             }
         }
 
-        let (Some(sps_id), Some(pps_id)) = (pic_sps_id, pic_pps_id) else {
+        let Some(pps_id) = pic_pps_id else {
             return Ok(None);
         };
         if self.awaiting_idr && !parsed_slices[0].1.is_idr {
@@ -1820,8 +1908,8 @@ impl AvdH264Parser {
             return Err(AvdError::InvalidDpbSlot);
         }
 
-        let sps = self.sps[usize::from(sps_id)].clone().ok_or(AvdError::BitstreamError)?;
-        let pps = self.pps[usize::from(pps_id)].clone().ok_or(AvdError::BitstreamError)?;
+        let sps = self.active_sps.as_deref().cloned().ok_or(AvdError::BitstreamError)?;
+        let pps = self.active_pps[usize::from(pps_id)].clone().ok_or(AvdError::BitstreamError)?;
         let first_slice = parsed_slices[0].1.clone();
         let cur_poc = self.compute_poc(&sps, &first_slice);
         let cur_slot = self.alloc_dpb_slot(first_slice.is_idr);
@@ -1852,9 +1940,6 @@ impl AvdH264Parser {
 
         // Pack VCL slice payloads into contiguous `bitstream_out` and assemble `AvdH264SliceParams`.
         let mut hw_slices: Vec<AvdH264SliceParams> = Vec::with_capacity(parsed_slices.len());
-        let has_b_slice = parsed_slices
-            .iter()
-            .any(|(_, s)| s.slice_type == AvdH264SliceType::B);
         for (nal, s) in &parsed_slices {
             let (off_in_buf, len_in_buf) = append_slice_payload_for_hw(
                 nal.raw,
@@ -1880,7 +1965,6 @@ impl AvdH264Parser {
                 alpha_c0_div2: s.alpha_c0_div2,
                 beta_div2: s.beta_div2,
                 cabac_init_idc: s.cabac_init_idc,
-                coloc_en: has_b_slice,
                 temporal_direct,
                 b_l1_0_lt,
                 ref_list_l0,
@@ -1890,6 +1974,17 @@ impl AvdH264Parser {
                 chroma_log2_weight_denom: s.chroma_log2_weight_denom,
                 weights: s.weights.clone(),
             });
+        }
+
+        // Every inter picture leaves its motion in its own slot's store; the direct modes of a B slice
+        // read the store of its `RefPicList1[0]` (H.264 §8.4.1.2.1).
+        let mut clear_coloc_slots = Vec::new();
+        for s in hw_slices.iter().filter(|s| s.slice_type == AvdH264SliceType::B) {
+            let Some(&idx) = s.ref_list_l1.first() else { continue };
+            let Some(sl) = slot_to_ref_idx.iter().position(|&r| r == Some(idx)) else { continue };
+            if !core::mem::replace(&mut self.dpb[sl].motion_ready, true) {
+                clear_coloc_slots.push(sl);
+            }
         }
 
         let scaling = pps
@@ -1922,7 +2017,6 @@ impl AvdH264Parser {
             scratch_c: addrs.scratch_c,
             scratch_d: addrs.scratch_d,
             coloc_a: addrs.coloc_a,
-            coloc_b: addrs.coloc_b,
             cur_dpb: addrs.dpb_slots[cur_slot],
             out_y: addrs.out_y,
             out_y_stride: addrs.out_y_stride,
@@ -1933,11 +2027,16 @@ impl AvdH264Parser {
             slices: hw_slices,
         };
 
+        let starts_order = first_slice.is_idr || first_slice.mmco.iter().any(|op| matches!(op, MmcoOp::ResetAllRefs));
         Ok(Some(PreparedH264Picture {
             cur_dpb_slot: cur_slot,
             poc: cur_poc,
             is_idr: first_slice.is_idr,
             is_ref: first_slice.nal_ref_idc != 0,
+            starts_order,
+            output_poc: if starts_order { 0 } else { cur_poc },
+            drops_waiting: first_slice.is_idr && first_slice.no_output_of_prior_pics_flag,
+            reorder_depth: usize::from(sps.reorder_depth),
             display_width: sps.display_width,
             display_height: sps.display_height,
             crop_left_px: sps.crop_left_px,
@@ -1945,7 +2044,9 @@ impl AvdH264Parser {
             full_range: sps.full_range,
             matrix_coefficients: sps.matrix_coefficients,
             pic_params,
+            clear_coloc_slots,
             marking: PendingDpbMarking {
+                writes_motion: needs_refs,
                 generation: self.generation,
                 max_num_ref_frames: sps.max_num_ref_frames,
                 max_frame_num: 1u32 << (sps.log2_max_frame_num_minus4 + 4),
@@ -1958,86 +2059,41 @@ impl AvdH264Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bprobe::{add_epb, BitWriter};
     use crate::direct::{build_h264_cmdbuf, AvdCmdStream, AvdH264BufferLayout};
 
-    struct BitWriter {
-        bytes: Vec<u8>,
-        cur: u8,
-        bits: u8,
-    }
-
     impl BitWriter {
-        fn new() -> Self {
-            Self { bytes: Vec::new(), cur: 0, bits: 0 }
-        }
-        fn put_bit(&mut self, b: bool) {
-            self.cur = (self.cur << 1) | u8::from(b);
-            self.bits += 1;
-            if self.bits == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.bits = 0;
-            }
-        }
-        fn put_bits(&mut self, v: u32, n: u8) {
-            for i in (0..n).rev() {
-                self.put_bit(((v >> i) & 1) != 0);
-            }
-        }
-        fn put_ue(&mut self, v: u32) {
-            let code = v + 1;
-            let len = 32 - code.leading_zeros();
-            for _ in 0..(len - 1) {
-                self.put_bit(false);
-            }
-            self.put_bits(code, len as u8);
-        }
-        fn put_se(&mut self, v: i32) {
-            let code = if v <= 0 { (-v * 2) as u32 } else { (v * 2 - 1) as u32 };
-            self.put_ue(code);
-        }
-        fn finish_rbsp(&mut self) -> Vec<u8> {
-            self.put_bit(true);
-            while self.bits != 0 {
-                self.put_bit(false);
-            }
-            self.bytes.clone()
-        }
         fn finish_cabac_align(&mut self, tail: &[u8]) -> Vec<u8> {
-            while self.bits != 0 {
-                self.put_bit(true);
-            }
+            self.align(true);
             let mut out = self.bytes.clone();
             out.extend_from_slice(tail);
             out
         }
     }
 
-    fn add_epb(nal_hdr: u8, rbsp: &[u8]) -> Vec<u8> {
-        let mut out = vec![nal_hdr];
-        let mut zeros = 0u8;
-        for &b in rbsp {
-            if zeros >= 2 && b <= 3 {
-                out.push(0x03);
-                zeros = 0;
-            }
-            out.push(b);
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-        }
-        out
+    fn make_test_sps(width: u32, height: u32, high_profile: bool, log2_poc_m4: u8) -> Vec<u8> {
+        make_test_sps_refs(width, height, high_profile, log2_poc_m4, 2)
     }
 
-    fn make_test_sps(width: u32, height: u32, high_profile: bool, log2_poc_m4: u8) -> Vec<u8> {
+    fn make_test_sps_refs(width: u32, height: u32, high_profile: bool, log2_poc_m4: u8, max_refs: u32) -> Vec<u8> {
+        make_test_sps_with(0, width, height, if high_profile { (100, 0x00) } else { (66, 0xc0) }, (0, log2_poc_m4), max_refs, None)
+    }
+
+    /// `profile` with its constraint flags, `order` the POC type and the POC LSB bits past 4, `reorder`
+    /// the VUI's `max_num_reorder_frames`.
+    fn make_test_sps_with(
+        id: u32, width: u32, height: u32, (profile, constraints): (u32, u32), (order_type, log2_poc_m4): (u32, u8), max_refs: u32, reorder: Option<u32>,
+    ) -> Vec<u8> {
         let mb_w = width.div_ceil(16);
         let mb_h = height.div_ceil(16);
         let crop_r = (mb_w * 16 - width) / 2;
         let crop_b = (mb_h * 16 - height) / 2;
         let mut bw = BitWriter::new();
-        bw.put_bits(if high_profile { 100 } else { 66 }, 8);
-        bw.put_bits(if high_profile { 0x00 } else { 0xc0 }, 8);
+        bw.put_bits(profile, 8);
+        bw.put_bits(constraints, 8);
         bw.put_bits(31, 8); // level 3.1
-        bw.put_ue(0); // sps_id
-        if high_profile {
+        bw.put_ue(id); // sps_id
+        if matches!(profile, 86 | 100) {
             bw.put_ue(1); // chroma 4:2:0
             bw.put_ue(0); // bit_depth_luma_minus8
             bw.put_ue(0); // bit_depth_chroma_minus8
@@ -2045,9 +2101,11 @@ mod tests {
             bw.put_bit(false); // seq_scaling_matrix_present_flag
         }
         bw.put_ue(0); // log2_max_frame_num_minus4 (4 bits)
-        bw.put_ue(0); // pic_order_cnt_type = 0
-        bw.put_ue(u32::from(log2_poc_m4));
-        bw.put_ue(2); // max_num_ref_frames
+        bw.put_ue(order_type); // pic_order_cnt_type
+        if order_type == 0 {
+            bw.put_ue(u32::from(log2_poc_m4));
+        }
+        bw.put_ue(max_refs); // max_num_ref_frames
         bw.put_bit(false); // gaps
         bw.put_ue(mb_w - 1);
         bw.put_ue(mb_h - 1);
@@ -2062,14 +2120,30 @@ mod tests {
         } else {
             bw.put_bit(false);
         }
-        bw.put_bit(false); // vui_parameters_present_flag
+        bw.put_bit(reorder.is_some()); // vui_parameters_present_flag
+        if let Some(reorder) = reorder {
+            bw.put_bits(0, 8); // nothing up to pic_struct_present_flag
+            bw.put_bits(0b11, 2); // bitstream_restriction_flag, motion vectors over the edges
+            for value in [0, 0, 10, 10, reorder, max_refs.max(reorder)] {
+                bw.put_ue(value);
+            }
+        }
         add_epb(0x67, &bw.finish_rbsp())
     }
 
     fn make_test_pps(cabac: bool, t8x8: bool) -> Vec<u8> {
+        make_test_pps_of(0, cabac, t8x8)
+    }
+
+    /// The PPS `id` of the SPS `id`.
+    fn make_test_pps_of(id: u32, cabac: bool, t8x8: bool) -> Vec<u8> {
+        make_test_pps_with(id, id, cabac, t8x8)
+    }
+
+    fn make_test_pps_with(id: u32, sps: u32, cabac: bool, t8x8: bool) -> Vec<u8> {
         let mut bw = BitWriter::new();
-        bw.put_ue(0); // pps_id
-        bw.put_ue(0); // sps_id
+        bw.put_ue(id); // pps_id
+        bw.put_ue(sps); // sps_id
         bw.put_bit(cabac);
         bw.put_bit(false); // bottom_field_pic_order
         bw.put_ue(0); // num_slice_groups_minus1
@@ -2104,11 +2178,16 @@ mod tests {
     /// 4-bit `frame_num`, 7-bit POC LSB, CABAC, default reference lists, sliding-window marking.
     /// `slice_type` is the raw code (`0` P, `1` B, `2` I).
     fn cabac_slice(nal_hdr: u8, slice_type: u32, frame_num: u32, poc_lsb: u32) -> Vec<u8> {
+        cabac_slice_of(0, nal_hdr, slice_type, frame_num, poc_lsb, false)
+    }
+
+    /// The same for the PPS `pps`, and with `reset` marking that forgets all references.
+    fn cabac_slice_of(pps: u32, nal_hdr: u8, slice_type: u32, frame_num: u32, poc_lsb: u32, reset: bool) -> Vec<u8> {
         let is_idr = nal_hdr & 0x1f == 5;
         let mut bw = BitWriter::new();
         bw.put_ue(0); // first_mb
         bw.put_ue(slice_type);
-        bw.put_ue(0); // pps
+        bw.put_ue(pps);
         bw.put_bits(frame_num, 4);
         if is_idr {
             bw.put_ue(0); // idr_pic_id
@@ -2125,9 +2204,12 @@ mod tests {
             }
         }
         if nal_hdr & 0x60 != 0 {
-            bw.put_bit(false); // no_output_of_prior_pics (IDR) / adaptive_ref_pic_marking_mode
+            bw.put_bit(reset); // no_output_of_prior_pics (IDR) / adaptive_ref_pic_marking_mode
             if is_idr {
                 bw.put_bit(false); // long_term_reference
+            } else if reset {
+                bw.put_ue(5);
+                bw.put_ue(0);
             }
         }
         if slice_type != 2 {
@@ -2145,7 +2227,7 @@ mod tests {
         (0..4)
             .map(|i| {
                 AvdDpbSlotDvas::from_contiguous(
-                    0x100_0200_0000 + (i as u64) * (layout.dpb_slot_total_bytes as u64),
+                    0x100_0200_0000 + (i as u64) * (layout.dpb_slot_span_bytes() as u64),
                     &layout,
                 )
             })
@@ -2161,7 +2243,6 @@ mod tests {
             scratch_c: 0x100_012c_0000,
             scratch_d: 0x100_012d_0000,
             coloc_a: 0x100_012e_0000,
-            coloc_b: 0x100_012f_0000,
             dpb_slots,
             out_y: 0x100_0108_c200,
             out_y_stride: 640,
@@ -2251,6 +2332,20 @@ mod tests {
         assert_eq!(len, parsed.payload_len);
         // Internal `00 00 03 00` MUST stay intact in the DMA buffer for hardware!
         assert!(dma_buf.windows(4).any(|w| w == [0x00, 0x00, 0x03, 0x00]));
+
+        // CABAC: the EPB of a zero pair split between header and payload goes, later ones stay.
+        for (raw, want) in [
+            (&[0x41u8, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x03][..], &[0x00u8, 0x01, 0x00, 0x00, 0x03][..]),
+            (&[0x41, 0x80, 0x00, 0x00, 0x03, 0x01], &[0x00, 0x00, 0x03, 0x01]),
+        ] {
+            let mut br = RawNalBitReader::new(raw).unwrap();
+            br.read_bits(8).unwrap();
+            let (off, bit, skip) = br.slice_payload_location(true).unwrap();
+            assert_eq!((off, bit), (2, 0));
+            let mut out = Vec::new();
+            append_slice_payload_for_hw(raw, off, skip, &mut out).unwrap();
+            assert_eq!(out, want);
+        }
     }
 
     #[test]
@@ -2314,7 +2409,7 @@ mod tests {
         ];
         let layout = AvdH264BufferLayout::compute(128, 96, 4).unwrap();
         let dpb_slots: Vec<AvdDpbSlotDvas> = (0..4)
-            .map(|i| AvdDpbSlotDvas::from_contiguous(0x100_0200_0000 + (i as u64) * (layout.dpb_slot_total_bytes as u64), &layout))
+            .map(|i| AvdDpbSlotDvas::from_contiguous(0x100_0200_0000 + (i as u64) * (layout.dpb_slot_span_bytes() as u64), &layout))
             .collect();
         let addrs = AvdSessionAddresses {
             fifo_slot: 0,
@@ -2324,7 +2419,6 @@ mod tests {
             scratch_c: 0x100_0103_0000,
             scratch_d: 0x100_0104_0000,
             coloc_a: 0x100_0105_0000,
-            coloc_b: 0x100_0106_0000,
             dpb_slots: &dpb_slots,
             out_y: 0x100_0110_0000,
             out_y_stride: 128,
@@ -2436,7 +2530,7 @@ mod tests {
         let s = &b.pic_params.slices[0];
         assert_eq!((s.ref_list_l0.as_slice(), s.ref_list_l1.as_slice()), (&[0u8][..], &[1u8][..]));
         build_h264_cmdbuf(&b.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.words[1], 0x2db8_02e0); // `PIC_CFG` bit 12 clear: no recon DPB write
+        assert_eq!(cmd.words[1], 0x2db8_12e0);
         assert_eq!((cmd.words[50], cmd.words[59]), (0x1100_0004, 0x1101_fffc));
         parser.commit_picture(&b);
 
@@ -2446,5 +2540,395 @@ mod tests {
         assert_eq!(p2.cur_dpb_slot, b.cur_dpb_slot);
         let poc_diffs: Vec<i32> = p2.pic_params.refs.iter().map(|r| r.poc_diff).collect();
         assert_eq!(poc_diffs, [12, 4]);
+    }
+
+    /// The 144p shape that hung live `AVD v4`: a non-reference B at POC 11 with three references.
+    #[test]
+    fn b_pictures_of_a_16x9_mb_pyramid_take_the_motion_of_their_own_l1_0() {
+        let sps = make_test_sps_refs(256, 144, true, 3, 3);
+        let pps = make_test_pps(true, true);
+        let layout = AvdH264BufferLayout::compute(256, 144, 4).unwrap();
+        assert_eq!((layout.mb_w, layout.mb_h), (16, 9));
+        assert_eq!(layout.dpb_slot_span_bytes(), layout.dpb_slot_total_bytes + 0x4000);
+        let span = layout.dpb_slot_span_bytes() as u64;
+        let slots: Vec<AvdDpbSlotDvas> =
+            (0..4).map(|i| AvdDpbSlotDvas::from_contiguous(0x100_0200_0000 + i * span, &layout)).collect();
+        for w in slots.windows(2) {
+            assert_eq!(w[0].coloc + layout.coloc_b_bytes as u64, w[1].y_hdr);
+        }
+        let addrs = AvdSessionAddresses { out_y_stride: 256, out_uv_stride: 256, ..addrs_640x360(&slots) };
+        let mut parser = AvdH264Parser::new(4);
+        let mut bs = Vec::new();
+        let mut decode = |nals: &[&[u8]]| {
+            let pic = parser.prepare_access_unit(&annex_b(nals), &addrs, &mut bs).unwrap().unwrap();
+            parser.commit_picture(&pic);
+            pic
+        };
+
+        // Decode order I0, P12, reference B8, then the non-reference b11, b4, b6.
+        decode(&[&sps, &pps, &cabac_slice(0x65, 2, 0, 0)]);
+        let p12 = decode(&[&cabac_slice(0x21, 0, 1, 12)]);
+        assert_eq!((p12.cur_dpb_slot, p12.pic_params.cur_dpb.coloc), (1, slots[1].coloc));
+        let b8 = decode(&[&cabac_slice(0x21, 1, 2, 8)]);
+        assert_eq!((b8.cur_dpb_slot, b8.clear_coloc_slots.len()), (2, 0));
+
+        // `b11`'s colocated picture is P12, although B8 decoded after it.
+        let b11 = decode(&[&cabac_slice(0x01, 1, 3, 11)]);
+        assert_eq!((b11.poc, b11.is_ref, b11.pic_params.refs.len()), (11, false, 3));
+        assert!(b11.clear_coloc_slots.is_empty());
+        let mut cmd = AvdCmdStream::default();
+        build_h264_cmdbuf(&b11.pic_params, &mut cmd).unwrap();
+        let w = &cmd.words;
+        assert_eq!(w.len(), 93);
+        assert_eq!((w[1], w[3], w[5]), (0x2db8_12e0, 0x008f_00ff, 0x0011_001f));
+        assert_eq!((b11.cur_dpb_slot, w[44], w[45]), (3, slots[3].coloc as u32, 0x100));
+        assert_eq!((w[50], w[59], w[68]), (0x2100_000b, 0x2101_ffff, 0x2100_0003));
+        assert_eq!(w[84..], [0x2dc0_0002, 0x2dc0_0101, 0x2dd0_0000, 0x2a00_0000, 0x0000_800f, 0x2d04_0000, slots[1].coloc as u32, 0x100, 0x2b00_0400]);
+
+        // B8 is the colocated picture of b4 and b6 and stored its own motion: nothing to clear, and
+        // neither picture may write it or P12's.
+        for poc in [4, 6] {
+            let b = decode(&[&cabac_slice(0x01, 1, 3, poc)]);
+            build_h264_cmdbuf(&b.pic_params, &mut cmd).unwrap();
+            assert_eq!((cmd.words[44], cmd.words[cmd.words.len() - 3]), (slots[3].coloc as u32, slots[2].coloc as u32));
+            assert!(b.clear_coloc_slots.is_empty());
+        }
+
+        // An intra colocated picture stored none: its store is cleared once, for its first reader.
+        decode(&[&cabac_slice(0x65, 2, 0, 0)]);
+        decode(&[&cabac_slice(0x21, 0, 1, 4)]);
+        for clear in [&[0usize][..], &[]] {
+            assert_eq!(decode(&[&cabac_slice(0x01, 1, 2, 6)]).clear_coloc_slots, clear);
+        }
+    }
+
+    #[test]
+    fn poc_after_a_reference_reset_counts_from_zero_past_a_non_reference_picture() {
+        let slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&slots);
+        let mut parser = AvdH264Parser::new(4);
+        let mut bs = Vec::new();
+        let (sps, pps) = (make_test_sps(640, 360, true, 3), make_test_pps(true, true));
+        let mut decode = |au: Vec<u8>, reset: bool| {
+            let mut pic = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+            if reset {
+                pic.marking.first_slice.adaptive_ref_pic_marking_mode_flag = true;
+                pic.marking.first_slice.mmco = vec![MmcoOp::ResetAllRefs];
+            }
+            parser.commit_picture(&pic);
+            pic.poc
+        };
+        decode(annex_b(&[&sps, &pps, &cabac_slice(0x65, 2, 0, 0)]), false);
+        assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 1, 60)]), false), 60);
+        assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 2, 120)]), true), 120);
+        assert_eq!(decode(annex_b(&[&cabac_slice(0x01, 0, 1, 2)]), false), 2);
+        assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 1, 4)]), false), 4);
+    }
+
+    #[test]
+    fn the_reorder_depth_follows_from_the_sps() {
+        const CONSTRAINED_BASELINE: (u32, u32) = (66, 0xc0);
+        const BASELINE: (u32, u32) = (66, 0);
+        const MAIN: (u32, u32) = (77, 0);
+        const HIGH: (u32, u32) = (100, 0);
+        for (profile, order, max_refs, reorder, depth) in [
+            (HIGH, 0, 4, Some(2), 2),
+            (HIGH, 0, 4, Some(0), 0),
+            // 256 + 2, which is no 2.
+            (HIGH, 0, 4, Some(258), 16),
+            // Level 3.1 has room for 19 frames of this size, whatever the number of references.
+            (MAIN, 0, 1, None, 16),
+            (HIGH, 0, 16, None, 16),
+            (HIGH, 2, 4, None, 0),
+            (CONSTRAINED_BASELINE, 0, 4, None, 16),
+            (CONSTRAINED_BASELINE, 2, 4, None, 0),
+            (CONSTRAINED_BASELINE, 0, 4, Some(1), 1),
+            (BASELINE, 0, 4, None, 16),
+            (BASELINE, 2, 4, None, 0),
+            ((66, 0x80), 0, 4, None, 16),
+            ((100, 0x10), 0, 4, None, 0),
+            ((86, 0x10), 0, 4, None, 0),
+        ] {
+            let sps = AvdH264Sps::parse(&make_test_sps_with(0, 640, 360, profile, (order, 3), max_refs, reorder)).unwrap();
+            assert_eq!(sps.reorder_depth, depth, "{profile:?} order {order} refs {max_refs} vui {reorder:?}");
+        }
+        // Level 11 is 1b with the third constraint flag, but only in the older profiles.
+        for (profile, level, depth) in [
+            ((66, 0x10), 11, 4), ((77, 0x10), 11, 4), ((88, 0x10), 11, 4), ((66, 0), 11, 9), ((77, 0), 11, 9), ((77, 0x10), 12, 16),
+            ((100, 0), 9, 4), ((100, 0), 11, 9),
+        ] {
+            let mut nal = make_test_sps_with(0, 176, 144, profile, (0, 3), 1, None);
+            nal[3] = level;
+            assert_eq!(AvdH264Sps::parse(&nal).unwrap().reorder_depth, depth, "{profile:?} level {level}");
+        }
+    }
+
+    #[test]
+    fn the_dpb_of_a_level_shrinks_with_the_picture() {
+        for (level, width, height, frames) in [
+            (9, 176, 144, 4), (10, 176, 144, 4), (11, 176, 144, 9), (31, 1280, 720, 5), (40, 1920, 1088, 4), (42, 1920, 1088, 4), (51, 3840, 2160, 5), (51, 1920, 1088, 16),
+            (30, 1920, 1088, 0),
+        ] {
+            assert_eq!(max_dpb_frames(level, width / 16 * (height / 16)), frames, "level {level} at {width}x{height}");
+        }
+    }
+
+    /// One reference and no VUI, in decode order 0, 6, 4, 2: the depth is the DPB's, not the references'.
+    #[test]
+    fn a_stream_that_reorders_deeper_than_it_references_comes_out_in_order() {
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let sets = [make_test_sps_refs(640, 360, true, 3, 1), make_test_pps(true, true)];
+        let mut queue = crate::AvdOutputQueue::default();
+        let mut shown = Vec::new();
+        for (au, poc) in [
+            (annex_b(&[&sets[0], &sets[1], &cabac_slice(0x65, 2, 0, 0)]), 0),
+            (annex_b(&[&cabac_slice(0x21, 0, 1, 6)]), 6),
+            (annex_b(&[&cabac_slice(0x21, 0, 2, 4)]), 4),
+            (annex_b(&[&cabac_slice(0x21, 0, 3, 2)]), 2),
+        ] {
+            let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!(pic.output_poc, poc);
+            parser.commit_picture(&pic);
+            queue.start_picture(pic.starts_order, pic.drops_waiting, 1);
+            assert!(!queue.is_next(poc, pic.reorder_depth), "picture {poc} may have others before it");
+            let nv12 = queue.buffer();
+            queue.push(poc, poc, nv12, pic.reorder_depth);
+        }
+        queue.release_all();
+        let (mut out, mut poc) = ([0; 1], 0);
+        while queue.pop_into(&mut out, &mut poc) == Ok(1) { shown.push(poc); }
+        assert_eq!(shown, [0, 2, 4, 6]);
+    }
+
+    /// Parameter sets of a rendition to come, by themselves or before its IDR, leave the running one's
+    /// size, references and slices alone, also when they take its IDs.
+    #[test]
+    fn parameter_sets_wait_for_the_idr_that_uses_them() {
+        for id in [0, 1] {
+            let dpb_slots = dpb_slots_640x360();
+            let addrs = addrs_640x360(&dpb_slots);
+            let mut parser = AvdH264Parser::new(4);
+            let running = [make_test_sps(640, 360, true, 3), make_test_pps(true, true)];
+            let coming = annex_b(&[&make_test_sps_with(id, 320, 180, (100, 0), (0, 3), 2, None), &make_test_pps_of(id, true, true)]);
+            let mut decode = |au: Vec<u8>, mbs| {
+                let sps = parser.ingest_parameter_sets(&au).unwrap().unwrap();
+                assert_eq!((sps.pic_width_in_mbs, sps.pic_height_in_mbs), mbs);
+                let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+                assert_eq!((pic.pic_params.mb_w, pic.pic_params.mb_h), mbs);
+                parser.commit_picture(&pic);
+                // The sets alone are no picture, and no reason to replace buffers.
+                assert_eq!(parser.ingest_parameter_sets(&coming).unwrap(), None);
+                assert!(parser.prepare_access_unit(&coming, &addrs, &mut Vec::new()).unwrap().is_none());
+                assert!(!parser.awaiting_idr());
+                (pic.poc, pic.pic_params.refs.len())
+            };
+            assert_eq!(decode(annex_b(&[&running[0], &running[1], &cabac_slice(0x65, 2, 0, 0)]), (40, 23)), (0, 0));
+            assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 1, 6)]), (40, 23)), (6, 1));
+            assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 2, 12)]), (40, 23)), (12, 2));
+            assert_eq!(decode(annex_b(&[&cabac_slice_of(id, 0x65, 2, 0, 0, false)]), (20, 12)), (0, 0));
+        }
+    }
+
+    /// A PPS for a sequence to come that takes the running one's ID: the slices before the IDR go on with
+    /// theirs, while a PPS of the running sequence takes effect at once.
+    #[test]
+    fn a_pps_of_another_sps_waits_for_the_idr_that_uses_it() {
+        for id in [0, 1] {
+            let dpb_slots = dpb_slots_640x360();
+            let addrs = addrs_640x360(&dpb_slots);
+            let mut parser = AvdH264Parser::new(4);
+            let sets = annex_b(&[&make_test_sps(640, 360, true, 3), &make_test_pps(true, true)]);
+            let coming = annex_b(&[&make_test_sps_with(id, 320, 180, (100, 0), (0, 3), 2, None), &make_test_pps_with(0, id, true, false)]);
+            let mut decode = |au: Vec<u8>| {
+                let sps = parser.ingest_parameter_sets(&au).unwrap().unwrap();
+                let size = (sps.pic_width_in_mbs, sps.pic_height_in_mbs);
+                let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+                assert_eq!((pic.pic_params.mb_w, pic.pic_params.mb_h), size);
+                parser.commit_picture(&pic);
+                (size, pic.pic_params.transform_8x8_mode_flag, pic.pic_params.refs.len())
+            };
+            assert_eq!(decode([sets, annex_b(&[&cabac_slice(0x65, 2, 0, 0)])].concat()), ((40, 23), true, 0));
+            assert_eq!(decode(annex_b(&[&make_test_pps(true, false), &cabac_slice(0x21, 0, 1, 6)])), ((40, 23), false, 1));
+            assert_eq!(decode(annex_b(&[&make_test_pps(true, true), &cabac_slice(0x21, 0, 2, 12)])), ((40, 23), true, 2));
+            // With a picture of the running sequence, which goes on, and then its own IDR.
+            assert_eq!(decode([coming, annex_b(&[&cabac_slice(0x21, 0, 3, 18)])].concat()), ((40, 23), true, 2));
+            assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 4, 24)])), ((40, 23), true, 2));
+            assert_eq!(decode(annex_b(&[&cabac_slice(0x65, 2, 0, 0)])), ((20, 12), false, 0));
+            assert_eq!(decode(annex_b(&[&cabac_slice(0x21, 0, 1, 6)])), ((20, 12), false, 1));
+        }
+    }
+
+    /// Only an IDR starts a sequence: another slice of a PPS that never belonged to the running one is
+    /// refused, and costs neither its size nor its references.
+    #[test]
+    fn a_slice_of_another_sps_without_an_idr_is_refused() {
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let first = annex_b(&[&make_test_sps(640, 360, true, 3), &make_test_pps(true, true), &cabac_slice(0x65, 2, 0, 0)]);
+        let pic = parser.prepare_access_unit(&first, &addrs, &mut Vec::new()).unwrap().unwrap();
+        parser.commit_picture(&pic);
+        let stray = annex_b(&[
+            &make_test_sps_with(1, 320, 180, (100, 0), (0, 3), 2, None), &make_test_pps_of(1, true, true), &cabac_slice_of(1, 0x21, 0, 1, 6, false),
+        ]);
+        assert_eq!(parser.ingest_parameter_sets(&stray), Err(AvdError::BitstreamError));
+        assert!(parser.prepare_access_unit(&stray, &addrs, &mut Vec::new()).is_err());
+        assert_eq!(parser.active_sps().map(|sps| sps.pic_width_in_mbs), Some(40));
+        let next = parser.prepare_access_unit(&annex_b(&[&cabac_slice(0x21, 0, 1, 6)]), &addrs, &mut Vec::new()).unwrap().unwrap();
+        assert_eq!(next.pic_params.refs.len(), 1);
+    }
+
+    #[test]
+    fn an_idr_says_whether_waiting_pictures_still_come_out() {
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let sets = annex_b(&[&make_test_sps(640, 360, true, 3), &make_test_pps(true, true)]);
+        for (nal_hdr, frame_num, flag, wanted) in [(0x65, 0, false, (true, false)), (0x65, 0, true, (true, true)), (0x21, 1, true, (true, false))] {
+            let slice_type = if nal_hdr == 0x65 { 2 } else { 0 };
+            let au = [sets.clone(), annex_b(&[&cabac_slice_of(0, nal_hdr, slice_type, frame_num, 0, flag)])].concat();
+            let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!((pic.starts_order, pic.drops_waiting), wanted);
+            parser.commit_picture(&pic);
+        }
+    }
+
+    /// Renditions of other sizes and depths, whose parameter sets come with the picture, all at once
+    /// up front, or not again: the buffers and the output order go by the picture's own SPS.
+    #[test]
+    fn a_switch_takes_the_size_and_order_of_the_pictures_own_sps() {
+        let sps = [
+            make_test_sps_with(0, 640, 360, (100, 0), (0, 3), 2, Some(2)),
+            make_test_sps_with(1, 320, 180, (100, 0), (0, 3), 3, None),
+        ];
+        let pps = [0, 1].map(|id| make_test_pps_of(id, true, true));
+        let idr = |id| cabac_slice_of(id, 0x65, 2, 0, 0, false);
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        for (au, mbs, depth) in [
+            (annex_b(&[&sps[0], &sps[1], &pps[0], &pps[1], &idr(0)]), (40, 23), 2),
+            (annex_b(&[&idr(1)]), (20, 12), 16),
+            (annex_b(&[&sps[1], &pps[1], &idr(0)]), (40, 23), 2),
+            (annex_b(&[&sps[1], &pps[1], &idr(1)]), (20, 12), 16),
+        ] {
+            let sps = parser.ingest_parameter_sets(&au).unwrap().unwrap();
+            assert_eq!((sps.pic_width_in_mbs, sps.pic_height_in_mbs), mbs);
+            let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!((pic.pic_params.mb_w, pic.pic_params.mb_h), mbs);
+            assert_eq!((pic.reorder_depth, pic.starts_order, pic.output_poc), (depth, true, 0));
+            parser.commit_picture(&pic);
+        }
+    }
+
+    #[test]
+    fn a_reference_reset_starts_the_output_order_over() {
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let sets = [make_test_sps(640, 360, true, 3), make_test_pps(true, true)];
+        let mut order = Vec::new();
+        for au in [
+            annex_b(&[&sets[0], &sets[1], &cabac_slice(0x65, 2, 0, 0)]),
+            annex_b(&[&cabac_slice(0x21, 0, 1, 60)]),
+            annex_b(&[&cabac_slice_of(0, 0x21, 0, 2, 100, true)]),
+            annex_b(&[&cabac_slice(0x21, 0, 1, 2)]),
+        ] {
+            let pic = parser.prepare_access_unit(&au, &addrs, &mut Vec::new()).unwrap().unwrap();
+            parser.commit_picture(&pic);
+            order.push((pic.starts_order, pic.output_poc));
+        }
+        assert_eq!(order, [(true, 0), (false, 60), (true, 0), (false, 2)]);
+    }
+
+    /// §7.3.3 B-slice header with every optional field a stream may carry: both list sizes, both
+    /// list modifications, `weighted_bipred_idc` 1 (table present) and 2 (no table, §7.4.2.2).
+    #[test]
+    fn b_slice_header_with_all_optional_fields_ends_at_the_exact_payload_byte() {
+        let sps = AvdH264Sps::parse(&make_test_sps_refs(256, 144, true, 3, 3)).unwrap();
+        let mut sps_tbl: [Option<AvdH264Sps>; 32] = core::array::from_fn(|_| None);
+        sps_tbl[0] = Some(sps.clone());
+        let base = AvdH264Pps::parse(&make_test_pps(true, false), &sps_tbl).unwrap();
+        for (wp, spatial, is_ref) in [(0, true, false), (1, false, true), (2, true, true), (2, false, false)] {
+            let pps = AvdH264Pps { weighted_bipred_idc: wp, ..base.clone() };
+            let mut bw = BitWriter::new();
+            bw.put_ue(0); // first_mb
+            bw.put_ue(6); // B, all slices of the picture
+            bw.put_ue(0); // pps
+            bw.put_bits(5, 4); // frame_num
+            bw.put_bits(22, 7); // poc lsb
+            bw.put_bit(spatial);
+            bw.put_bit(true); // num_ref_idx_active_override
+            bw.put_ue(1); // two L0 entries
+            bw.put_ue(0); // one L1 entry
+            bw.put_bit(true); // L0 modification
+            bw.put_ue(0);
+            bw.put_ue(2);
+            bw.put_ue(3);
+            bw.put_bit(true); // L1 modification
+            bw.put_ue(1);
+            bw.put_ue(0);
+            bw.put_ue(3);
+            if wp == 1 {
+                bw.put_ue(5);
+                bw.put_ue(4);
+                for _ in 0..3 {
+                    bw.put_bit(true);
+                    bw.put_se(-7);
+                    bw.put_se(3);
+                    bw.put_bit(false);
+                }
+            }
+            if is_ref {
+                bw.put_bit(true); // adaptive marking: drop one short-term picture
+                bw.put_ue(1);
+                bw.put_ue(0);
+                bw.put_ue(0);
+            }
+            bw.put_ue(1); // cabac_init_idc
+            bw.put_se(-5); // slice_qp_delta
+            bw.put_ue(0); // dbf
+            bw.put_se(1);
+            bw.put_se(-2);
+            let payload = [0x5a, 0x01, 0x02];
+            let raw = add_epb(if is_ref { 0x41 } else { 0x01 }, &bw.finish_cabac_align(&payload));
+            let nal = NalSlice { raw: &raw, nal_ref_idc: raw[0] >> 5, nal_unit_type: 1, offset_in_au: 0 };
+            let s = ParsedSlice::parse(nal, &sps, &pps).unwrap();
+            assert_eq!((s.slice_type, s.direct_spatial_mv_pred_flag, s.wp_mode), (AvdH264SliceType::B, spatial, wp));
+            assert_eq!((s.num_ref_idx_l0_active, s.num_ref_idx_l1_active), (2, 1));
+            assert_eq!(s.ref_mod_l0, [RefListModOp { idc: 0, value: 2 }]);
+            assert_eq!(s.ref_mod_l1, [RefListModOp { idc: 1, value: 0 }]);
+            assert_eq!((s.weights.len(), s.mmco.len()), (if wp == 1 { 3 } else { 0 }, usize::from(is_ref)));
+            assert_eq!((s.cabac_init_idc, s.slice_qp, s.alpha_c0_div2, s.beta_div2), (1, 21, 1, -2));
+            assert_eq!(&raw[s.payload_offset..], payload);
+        }
+    }
+
+    #[test]
+    fn ref_list_modification_keeps_both_entries_of_a_picture_named_twice() {
+        let sps_nal = make_test_sps(640, 360, true, 3);
+        let pps_nal = make_test_pps(true, true);
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let mut bs = Vec::new();
+        for au in [
+            annex_b(&[&sps_nal, &pps_nal, &cabac_slice(0x65, 2, 0, 0)]),
+            annex_b(&[&cabac_slice(0x21, 0, 1, 2)]),
+        ] {
+            let pic = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+            parser.commit_picture(&pic);
+        }
+        let pic = parser.prepare_access_unit(&annex_b(&[&cabac_slice(0x21, 0, 2, 4)]), &addrs, &mut bs).unwrap().unwrap();
+        let mut s = pic.marking.first_slice.clone();
+        // `frame_num` 1 twice: 2 - 1, then a full `MaxFrameNum` (16) back to itself.
+        s.ref_mod_l0 = vec![RefListModOp { idc: 0, value: 0 }, RefListModOp { idc: 0, value: 15 }];
+        s.num_ref_idx_l0_active = 3;
+        let mut idx = [None; 17];
+        (idx[0], idx[1]) = (Some(0), Some(1));
+        let sps = parser.active_sps().unwrap().clone();
+        assert_eq!(parser.build_ref_lists(&sps, &s, pic.poc, &idx).0, [1, 1, 0]);
     }
 }

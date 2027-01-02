@@ -61,7 +61,7 @@ mod typed_tests {
         SurfaceOperation::Stroke { material:0, channel:SurfaceChannel::BaseColor, layer:"paint".into(), points:vec![[0.5;2];257], radius:0.1, hardness:0.5, opacity:1., color:[1.;4], mask:false }.check(&Limits::default()).unwrap();
         let l = Limits::default(); let channel = SurfaceChannel::BaseColor;
         let image = RgbaImage { width: 1, height: 1, pixels: vec![128, 64, 32, 255] };
-        let layer = SurfaceLayer { id: "paint".into(), image, mask: Some(vec![255]), opacity: 0.5, blend: SurfaceBlend::Multiply, visible: true, pattern: Some(pattern()), derived: None, mips: vec![] };
+        let layer = SurfaceLayer { id: "paint".into(), image, mask: Some(vec![255]), opacity: 0.5, blend: SurfaceBlend::Multiply, visible: true, pattern: Some(pattern()), derived: None, mips: vec![], chunks: vec![] };
         let ops = vec![
             SurfaceOperation::Material { material: 0, value: SurfaceMaterial::default() },
             SurfaceOperation::RemoveMaterial { material: 0 },

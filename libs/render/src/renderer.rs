@@ -31,7 +31,8 @@ use crate::stage::{Stage, StageMode};
 use crate::particles::ParticleInstance;
 use crate::shaders::DrawSceneFirework;
 use crate::sun::SunLight;
-use crate::thermometer::{Quality, Thermometer};
+use crate::fx_budget::FxBudget;
+use crate::thermometer::Thermometer;
 
 /// A pass allocated between clock updates starts on the same clock as its siblings.
 pub(crate) fn new_scene_pass(cx: &mut Cx, name: &str, time: Option<f32>) -> DrawPass {
@@ -236,6 +237,15 @@ pub struct RenderStats {
     /// clear (`csm_draws` is 0 when none is in view) or kept.
     pub csm_whole: bool,
     pub csm_gpu_ms: f32,
+    /// Occlusion (occlusion.rs): the faces drawn into this view's raster, what
+    /// drawing them cost the CPU, and the clusters of single large models
+    /// that stood wholly behind them (whole copies count as `model_culled`).
+    pub occluders: u64,
+    pub occlusion_us: u64,
+    pub clusters_occluded: u64,
+    /// Triangles the model lanes submitted to this view, over every layer
+    /// and copy drawn.
+    pub submitted_triangles: usize,
     /// Dynamic shadows drawn through the GPU SDF-silhouette quad
     /// (characters + driven cars).
     pub sdf_shadow_instances: u64,
@@ -272,6 +282,26 @@ pub struct LooseBox {
     pub transform: Mat4f,
     pub size: Vec3f,
     pub color: Vec4f,
+}
+
+/// The effects quality in force and what the host asked for before it. Renderer state for the same
+/// reason the bake is: a headset can run much leaner than the PC beside it and the two stay in
+/// lockstep, because nothing it thins is simulated.
+struct EffectsState {
+    /// The tier's budget at the quality in force ([`Renderer::set_fx_quality`]).
+    budget: FxBudget,
+    /// Dormant until the host calls [`Renderer::report_frame_ms`].
+    governor: Thermometer,
+    /// The sun-shadow mode asked for; a low quality renders a leaner one.
+    sun_asked: Option<crate::gpu_lightmap::GpuLightmapMode>,
+    /// The probe lighting asked for, at full strength.
+    gi_asked: Option<makepad_scene::GiSettings>,
+}
+
+impl Default for EffectsState {
+    fn default() -> Self {
+        Self { budget: FxBudget::full(crate::quality_tier::GraphicsTier::High.budget()), governor: Thermometer::default(), sun_asked: None, gi_asked: None }
+    }
 }
 
 /// GPU-side caches for one view family: unit shape geometries, the packed
@@ -560,6 +590,7 @@ pub struct Renderer {
     /// The tier's GI probe budget, ms: kept through a host's GI settings (renderer/gi.rs).
     gi_budget_ms: f32,
     graphics_tier: crate::quality_tier::GraphicsTier,
+    fx: EffectsState,
     pending_max_anisotropy: Option<u8>,
     grass_rings: [Vec<(f32, f32)>; crate::grass::LEVELS],
     grass_flower_rings: [Vec<(f32, f32)>; crate::grass::LEVELS],
@@ -820,11 +851,6 @@ pub struct Renderer {
     /// state by construction: the sim has no field for it, so a device may
     /// bake at a different quality than its peers without diverging.
     bake: LightBake,
-    /// Adaptive quality (thermometer.rs). Renderer state for the same reason
-    /// the bake is: a Quest can run three levels leaner than the PC beside it
-    /// and the two stay in lockstep, because nothing it dials is simulated.
-    /// Dormant until the host calls [`Renderer::report_frame_ms`].
-    thermometer: Thermometer,
     /// Orbit-preview look-at depth for Realtime CSM. `Some` fits cascade 0
     /// to that plane so shadow texels stay roughly one screen pixel under
     /// zoom; `None` keeps the village-scale ladder (walk / game).
@@ -853,6 +879,7 @@ mod bake_passes;
 mod model_query;
 mod draw_models;
 mod occluder_fade;
+mod occlusion;
 pub(crate) mod variants;
 mod skinned;
 mod frame;
@@ -860,7 +887,11 @@ mod frame_layers;
 mod gi;
 mod volume_fog;
 mod motion;
+mod portals;
+pub(crate) mod object_motion;
 mod post;
+mod proxy_city;
+pub(crate) use proxy_city::CityOrder;
 mod ssr;
 mod stream_draw;
 mod grass_draw;
@@ -989,9 +1020,6 @@ impl Default for Renderer {
             smoke_volumes: Vec::new(),
             smoke_draw: None,
             spark_geometry: None,
-            // 60Hz until the host says otherwise, and dormant regardless
-            // until someone reports a frame time.
-            thermometer: Thermometer::new(60.0),
             shadow_mesh: ShadowMeshBuilder::default(),
             receiver_boxes: Vec::new(),
             occluder_boxes: Vec::new(),
@@ -1029,6 +1057,7 @@ impl Default for Renderer {
             fog_steps: 24.0,
             gi_budget_ms: crate::quality_tier::GraphicsTier::High.budget().gi_budget_ms,
             graphics_tier: crate::quality_tier::GraphicsTier::High,
+            fx: EffectsState::default(),
             pending_max_anisotropy: None,
             grass_rings: Default::default(),
             grass_flower_rings: Default::default(),
@@ -1175,7 +1204,7 @@ impl Renderer {
     /// after the scene draw, in the same drawing.
     pub fn prepare_planar_mirror(&mut self, cx: &mut Cx, world: &World, scene: &SceneState3D, pixels: DVec2, movers: u64) -> bool {
         use crate::planar_mirror::{content_key, mirror_candidates, mirror_size, pick_plane, MirrorCamera, MirrorKey, MirrorPlan, MirrorSample, MirrorTargets};
-        let budget = self.graphics_tier.budget();
+        let budget = self.fx.budget.tier;
         let float_targets = cx.gpu_info().float16_blend_targets;
         #[cfg(test)]
         let float_targets = float_targets || self.planar_mirror.assume_float_targets;
@@ -1327,7 +1356,10 @@ impl Renderer {
             time: scene.time, camera_pos: face.eye, view: face.view, projection: face.projection,
             viewport_rect: Rect { pos: dvec2(0.0, 0.0), size },
         };
+        // The clouds move on and a capture does not: the reflections add them live.
+        self.ibl.without_clouds = self.ssr.active();
         let stats = self.draw_scene_view(&mut Cx3d::new(cx.cx), &mut targets.list, &mut view_draws, world, state, models_draw);
+        self.ibl.without_clouds = false;
         cx.cx.end_pass(&targets.pass);
         self.reflection_probes.captures.fold(cx.cx, targets, &face, host, time);
         Some(stats)

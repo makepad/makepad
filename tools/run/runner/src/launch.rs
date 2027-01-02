@@ -24,8 +24,8 @@
 //!
 //! `makepad` with no arguments: the app RELAX_APP names, otherwise the launch record
 //! `runner` in the loader folder, then the host's default (the `makepad` binary: the
-//! runner of the checkout it was built from). The Runner's own run is O3-only with run-ahead O3,
-//! as the records it writes for its apps are (`runner_boot`).
+//! runner of the checkout it was built from). Its code is O3 code, as its apps' is, so they
+//! find what they share in the code cache.
 //!
 //! A record grants nothing: an `arg` before `--` that is a grant (`--allow-*`: options.rs GRANTS)
 //! is an error naming it, as a record is a file RELAX_HOME names, and a grant is the person's
@@ -225,22 +225,10 @@ fn record_for_app(home: &Path, id: Option<&str>, default: Option<fn() -> Option<
             } else {
                 Some(runner.read())
             };
-            record.map(|r| r.map(runner_boot))
+            record
         }
         Some(id) => Some(read(home, id)),
     }
-}
-
-/// The Runner's own run (its loader folder's record, or the host's default) boots as the apps it
-/// starts do: O3-only with run-ahead O3 (`--o3-only --ahead`). Its first code is O3 code, which
-/// the apps it starts then find in the shared code cache. A record that sets either keeps its own.
-fn runner_boot(mut l: Launch) -> Launch {
-    if l.args.first().is_some_and(|a| a == "run") {
-        for name in ["RELAX_O3_ONLY", "RELAX_AHEAD_O3"] {
-            if !l.env.iter().any(|(k, _)| k == name) { l.env.push((name.to_string(), "1".to_string())); }
-        }
-    }
-    l
 }
 
 pub(super) fn resolve_for_start(raw: &[Vec<u8>], default: Option<fn() -> Option<Launch>>, start: Option<RunnerStart>) -> Option<Result<Vec<Vec<u8>>, String>> {
@@ -405,25 +393,6 @@ mod tests {
         assert_eq!(record(start()).args, ["confirmed"], "an ordinary start recovers after the watcher exits");
         assert!(!root.join("pending").exists() && root.join("rolled-back").is_file(), "the ordinary loader settled the switch");
         std::fs::remove_dir_all(temp).unwrap();
-    }
-
-    #[test]
-    fn the_runner_boots_o3_only_and_ahead() {
-        fn checkout() -> Option<Launch> {
-            Some(Launch { id: "runner".into(), args: vec!["run".into(), "--quiet".into(), "makepad-runner".into()], ..Launch::default() })
-        }
-        let var = |k: &str, v: &str| (k.to_string(), v.to_string());
-        let home = std::env::temp_dir().join(format!("runner-boot-{}", std::process::id()));
-        let runner = record_for_app(&home, None, Some(checkout), Some(RunnerStart { dir: None, trial: false })).unwrap().unwrap();
-        assert_eq!(runner.env, [var("RELAX_O3_ONLY", "1"), var("RELAX_AHEAD_O3", "1")]);
-        assert_eq!(runner.args, ["run", "--quiet", "makepad-runner"], "its words are its record's");
-        let own = runner_boot(Launch { env: vec![var("RELAX_O3_ONLY", "0")], ..checkout().unwrap() });
-        assert_eq!(own.env, [var("RELAX_O3_ONLY", "0"), var("RELAX_AHEAD_O3", "1")], "a record's own setting stays");
-        // an app runs as the record the Runner wrote for it says
-        std::fs::create_dir_all(dir(&home)).unwrap();
-        std::fs::write(dir(&home).join("calc.launch"), "arg\trun\narg\tcalc\n").unwrap();
-        assert!(record_for_app(&home, Some("calc"), None, None).unwrap().unwrap().env.is_empty());
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

@@ -206,6 +206,11 @@ impl Inputs {
                 self.protected(&path, Path::new(std_dir), Kind::Std);
             }
         }
+        self.read_heads(workspace);
+    }
+
+    /// The commits the watched files' checkouts are at now.
+    pub(super) fn read_heads(&mut self, workspace: &str) {
         let mut repos = super::git::Repositories::default();
         repos.include(self.paths.keys().map(String::as_str));
         self.heads = repos.heads(workspace).map(|h| (h, super::unix_ms(std::time::SystemTime::now()) as u64));

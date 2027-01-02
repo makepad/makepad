@@ -17,13 +17,13 @@ pub(super) fn gather_used_muts(body: &Body, moves: &MoveData, used: &mut BitSet)
     }
     struct Gather<'a> { temporary: BitSet, never: &'a mut BitSet, used: &'a mut BitSet, moves: &'a MoveData }
     impl Visitor for Gather<'_> {
-        fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
+        fn visit_statement(&mut self, arena: &MirArena, stmt: &Statement, at: Location) {
             if let StatementKind::Assign(place, _) = &stmt.kind { self.never.remove(place.local.0 as usize); }
-            self.super_statement(projs, stmt, at);
+            self.super_statement(arena, stmt, at);
         }
-        fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
-            if let TerminatorKind::Call { destination, .. } = &term.kind { self.never.remove(destination.local.0 as usize); }
-            self.super_terminator(projs, term, at);
+        fn visit_terminator(&mut self, arena: &MirArena, term: &Terminator, at: Location) {
+            if let Some(call) = term.kind.as_call(arena) { self.never.remove(call.destination.local.0 as usize); }
+            self.super_terminator(arena, term, at);
         }
         fn visit_local(&mut self, local: &Local, ctx: PlaceContext, at: Location) {
             if matches!(ctx, PlaceContext::MutatingUse(W::Store | W::Call | W::Yield | W::AsmOutput))
@@ -37,6 +37,6 @@ pub(super) fn gather_used_muts(body: &Body, moves: &MoveData, used: &mut BitSet)
     }
     let mut gather = Gather { temporary, never: &mut never_initialized, used, moves };
     // Promoted bodies have separate local indices.
-    for (b, data) in body.basic_blocks.iter().enumerate() { gather.visit_basic_block_data(&body.projs, BasicBlock(b as u32), data); }
+    for (b, data) in body.basic_blocks.iter().enumerate() { gather.visit_basic_block_data(&body.arena, BasicBlock(b as u32), data); }
     used.union(&never_initialized);
 }

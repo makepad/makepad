@@ -5,7 +5,7 @@
 //! served without a round trip; a stale one goes back to the server with its validators
 //! (`If-None-Match`, `If-Modified-Since`) and a `304` refreshes it.
 //!
-//! Entries are keyed on the URL without fragment, the initiating document's origin, the
+//! Entries are keyed on the URL without fragment, the top-level site and initiating origin, the
 //! credentials mode and whether credentials were sent, then selected by the request fields
 //! the response names in `Vary` and always by `Authorization`, `Cookie` and `Cookie2`, so a
 //! response never crosses a login session. A single byte range is answered from a fresh stored
@@ -37,8 +37,10 @@ use crate::http::{
     content_coding, header_items, header_name_in, joined_values, push_network_field, remove_fields,
     single, values, Headers, CREDENTIAL_FIELDS,
 };
+use crate::origin::StorageKey;
 use crate::structured::{dictionary, Item, Member};
 use crate::url::UrlSearchParams;
+use makepad_compact_str::CompactStr;
 use crate::{CredentialsMode, NetError, Origin, PublicSuffixList, RawHttpRequest, RawHttpResponse, RequestDestination, Url};
 use makepad_civil_time::{days_in_month, from_ymd, now_secs, year_of, Day, MONTH_ABBR, WEEKDAY_ABBR, WEEKDAY_NAMES};
 use std::borrow::Cow;
@@ -71,8 +73,8 @@ pub struct CacheStats {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CacheKey {
     pub url: String,
-    /// The initiating document's origin.
-    pub origin: Origin,
+    /// Top-level site and initiating document's origin.
+    pub partition: StorageKey,
     pub credentials: CredentialsMode,
     /// Whether this hop carried credentials (cookies).
     pub credentialed: bool,
@@ -82,7 +84,7 @@ pub(crate) struct CacheKey {
 #[derive(Clone)]
 pub(crate) struct Stored {
     pub status: u16,
-    pub status_text: Option<String>,
+    pub status_text: Option<CompactStr>,
     pub headers: Headers,
     pub body: Arc<[u8]>,
     /// `body` is already decoded, whatever `Content-Encoding` says.
@@ -105,7 +107,7 @@ impl Stored {
     /// RFC 9111 §4: a response served from the cache carries its current age.
     pub(crate) fn with_age(mut self, age: i64) -> Self {
         remove_fields(&mut self.headers, &["age"]);
-        self.headers.push(("Age".into(), age.to_string()));
+        self.headers.push(("Age".into(), format_args!("{age}").into()));
         self
     }
 
@@ -138,7 +140,7 @@ pub(crate) struct Entry {
     /// The response's `No-Vary-Search`; `None` matches the URL exactly.
     search: Option<SearchVariance>,
     /// The request fields this response was selected by: lowercase name and joined value.
-    vary: Vec<(String, Option<String>)>,
+    vary: Vec<(CompactStr, Option<CompactStr>)>,
     stored: Stored,
     response_time: i64,
     /// RFC 9111 §4.2.3 `corrected_initial_age`.
@@ -228,7 +230,7 @@ impl Entry {
     /// storing it or it could never be reused. `body` runs only for a storable response.
     pub(crate) fn new(
         key: &CacheKey,
-        request: &[(String, String)],
+        request: &[(CompactStr, CompactStr)],
         wire: &RawHttpRequest,
         response: &RawHttpResponse,
         body: impl FnOnce() -> Arc<[u8]>,
@@ -266,15 +268,15 @@ impl Entry {
             return None;
         }
         // Credentials always select: a session's response never answers another session.
-        let mut vary: Vec<(String, Option<String>)> = Vec::new();
+        let mut vary: Vec<(CompactStr, Option<CompactStr>)> = Vec::new();
         let names = values(headers, "vary").flat_map(crate::http::comma_parts).chain(CREDENTIAL_FIELDS);
         for name in names.filter(|s| !s.is_empty()) {
             if name == "*" || !crate::http::token(name) {
                 return None;
             }
             if !vary.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                let value = field(request, name).map(Cow::into_owned);
-                vary.push((name.to_ascii_lowercase(), value));
+                let value = field(request, name).map(CompactStr::from);
+                vary.push((crate::http::lowercase(name), value));
             }
         }
         let expires = values(headers, "expires").next();
@@ -309,13 +311,13 @@ impl Entry {
         strip_non_storable_headers(&mut stored_headers);
         let bytes = 128 + key.url.len() + body_len
             + stored_headers.iter().map(|(k, v)| 16 + k.len() + v.len()).sum::<usize>()
-            + vary.iter().map(|(n, v)| 32 + n.len() + v.as_ref().map_or(0, String::len)).sum::<usize>();
+            + vary.iter().map(|(n, v)| 32 + n.len() + v.as_ref().map_or(0, |v| v.len())).sum::<usize>();
         if bytes > MAX_CACHE_ENTRY_BYTES {
             return None;
         }
         Some(Entry {
             key: key.clone(),
-            session_only: set_cookie || matches!(key.origin, Origin::Opaque(_))
+            session_only: set_cookie || matches!(key.partition.origin(), Origin::Opaque(_))
                 || request.iter().any(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
                 || !wire.url.username().is_empty() || !wire.url.password().is_empty()
                 || vary.iter().any(|(name, value)| value.is_some() && matches!(name.as_str(),
@@ -336,7 +338,7 @@ impl Entry {
     }
 
     /// Lets the documents of `partition` use this response as the dictionary it says it is.
-    pub(crate) fn offer_as_dictionary(&mut self, url: &Url, partition: &Origin, limit: usize) {
+    pub(crate) fn offer_as_dictionary(&mut self, url: &Url, partition: &StorageKey, limit: usize) {
         let stored = &self.stored;
         if stored.status == 200 {
             self.dictionary = Dictionary::new(&stored.headers, url, partition, || {
@@ -353,12 +355,12 @@ impl Entry {
     /// Whether this entry was stored for `key`, or for a URL its `No-Vary-Search` equates.
     fn answers(&self, key: &CacheKey) -> bool {
         let stored = &self.key;
-        stored.origin == key.origin && stored.credentials == key.credentials && stored.credentialed == key.credentialed
+        stored.partition == key.partition && stored.credentials == key.credentials && stored.credentialed == key.credentialed
             && (stored.url == key.url
                 || self.search.as_ref().is_some_and(|search| search.equates(&stored.url, &key.url)))
     }
 
-    fn selects(&self, request: &[(String, String)]) -> bool {
+    fn selects(&self, request: &[(CompactStr, CompactStr)]) -> bool {
         self.vary.iter().all(|(name, value)| field(request, name).as_deref() == value.as_deref())
     }
 }
@@ -375,8 +377,8 @@ struct SearchVariance {
 }
 
 enum IgnoredParams {
-    Only(Vec<String>),
-    AllExcept(Vec<String>),
+    Only(Vec<CompactStr>),
+    AllExcept(Vec<CompactStr>),
 }
 
 impl SearchVariance {
@@ -429,7 +431,7 @@ fn heuristically_cacheable(status: u16) -> bool {
 }
 
 /// The request's values of `name`, trimmed and joined with ", ".
-fn field<'a>(request: &'a [(String, String)], name: &'a str) -> Option<Cow<'a, str>> {
+fn field<'a>(request: &'a [(CompactStr, CompactStr)], name: &'a str) -> Option<Cow<'a, str>> {
     joined_values(request, name, ", ")
 }
 
@@ -506,7 +508,7 @@ struct Directives {
 
 impl Directives {
     /// `Cache-Control` of a response or (`response == false`) a request.
-    fn parse(headers: &[(String, String)], response: bool) -> Self {
+    fn parse(headers: &[(CompactStr, CompactStr)], response: bool) -> Self {
         let mut d = Directives::default();
         let mut immutable = false;
         let mut had_directives = false;
@@ -553,7 +555,7 @@ impl Directives {
     }
 }
 
-fn pragma_no_cache(headers: &[(String, String)]) -> bool {
+fn pragma_no_cache(headers: &[(CompactStr, CompactStr)]) -> bool {
     values(headers, "pragma").any(|v| v.split(',').any(|d| d.trim().eq_ignore_ascii_case("no-cache")))
 }
 
@@ -583,7 +585,7 @@ pub fn public_script(request: &Headers, response: &Headers) -> bool {
 /// `bytes=first-last`, `bytes=first-` or (`first` absent) the suffix `bytes=-last`.
 type ByteRange = (Option<usize>, Option<usize>);
 
-fn byte_range(request: &[(String, String)]) -> Option<ByteRange> {
+fn byte_range(request: &[(CompactStr, CompactStr)]) -> Option<ByteRange> {
     let value = field(request, "range")?;
     let (first, last) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
     let number = |s: &str| match s.trim() {
@@ -600,7 +602,7 @@ fn byte_range(request: &[(String, String)]) -> Option<ByteRange> {
 }
 
 /// `Content-Range: bytes first-last/total` of a `206`.
-fn content_range(headers: &[(String, String)]) -> Option<(usize, usize, usize)> {
+fn content_range(headers: &[(CompactStr, CompactStr)]) -> Option<(usize, usize, usize)> {
     let value = field(headers, "content-range")?;
     let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = span.split_once('-')?;
@@ -652,7 +654,7 @@ impl Stored {
         let mut headers = self.headers;
         replace_fields(&mut headers, tail.headers, &[]);
         remove_fields(&mut headers, &["content-range", "content-length"]);
-        headers.push(("Content-Length".into(), total.to_string()));
+        headers.push(("Content-Length".into(), format_args!("{total}").into()));
         let mut body = Vec::with_capacity(total);
         body.extend_from_slice(&self.body);
         body.extend_from_slice(&tail.body);
@@ -786,7 +788,9 @@ impl Entry {
         }
         let mut out = id.to_vec();
         string(&mut out, &self.key.url);
-        string(&mut out, &self.key.origin.to_string());
+        // A row lacking the top-level site cannot safely migrate into any partition.
+        out.push(1);
+        string(&mut out, &self.key.partition.to_string());
         out.push(match self.key.credentials { CredentialsMode::Omit => 0, CredentialsMode::SameOrigin => 1, CredentialsMode::Include => 2 });
         out.push(u8::from(self.key.credentialed));
         out.extend(self.response_time.to_le_bytes());
@@ -807,33 +811,34 @@ impl Entry {
         fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
             input.split_off(..N)?.try_into().ok()
         }
-        fn string(input: &mut &[u8]) -> Option<String> {
+        fn string<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
             let n = usize::try_from(u64::from_le_bytes(take(input)?)).ok()?;
-            std::str::from_utf8(input.split_off(..n)?).ok().map(str::to_owned)
+            std::str::from_utf8(input.split_off(..n)?).ok()
         }
         fn flag(input: &mut &[u8]) -> Option<bool> {
             match take(input)? { [0] => Some(false), [1] => Some(true), _ => None }
         }
         let record = bytes;
         let id = take(&mut bytes)?;
-        let url = Url::parse(&string(&mut bytes)?).ok()?;
-        let origin = Url::parse(&string(&mut bytes)?).ok()?.origin();
+        let url = Url::parse(string(&mut bytes)?).ok()?;
+        if take(&mut bytes)? != [1] { return None; }
+        let partition = StorageKey::parse(string(&mut bytes)?)?;
         let credentials = match take(&mut bytes)? {
             [0] => CredentialsMode::Omit, [1] => CredentialsMode::SameOrigin, [2] => CredentialsMode::Include, _ => return None,
         };
-        let key = CacheKey { url: url.without_fragment(), origin, credentials, credentialed: flag(&mut bytes)? };
+        let key = CacheKey { url: url.without_fragment(), partition, credentials, credentialed: flag(&mut bytes)? };
         let time = i64::from_le_bytes(take(&mut bytes)?);
         let age = i64::from_le_bytes(take(&mut bytes)?);
         if time < 0 || age < 0 { return None; }
         let status = u16::from_le_bytes(take(&mut bytes)?);
         let decoded = flag(&mut bytes)?;
-        let status_text = if flag(&mut bytes)? { Some(string(&mut bytes)?) } else { None };
+        let status_text = if flag(&mut bytes)? { Some(string(&mut bytes)?.into()) } else { None };
         let mut headers = Vec::new();
         for _ in 0..u64::from_le_bytes(take(&mut bytes)?) {
-            headers.push((string(&mut bytes)?, string(&mut bytes)?));
+            headers.push((string(&mut bytes)?.into(), string(&mut bytes)?.into()));
         }
         let mut request = Vec::new();
-        while !bytes.is_empty() { request.push((string(&mut bytes)?, string(&mut bytes)?)); }
+        while !bytes.is_empty() { request.push((string(&mut bytes)?.into(), string(&mut bytes)?.into())); }
         let wire = RawHttpRequest { method: "GET".into(), url, headers: request, body: Vec::new() };
         let response = RawHttpResponse { status, status_text, headers, body: Vec::new() };
         // Re-run the same admission and selector rules on recovery. Bodies
@@ -915,11 +920,12 @@ impl Writeback {
         }
     }
 
-    fn flush(&self, db: &PagedDb, drain: Drain) -> paged::Result<()> {
+    /// The rows it saved, with their bodies' blobs.
+    fn flush(&self, db: &PagedDb, drain: Drain) -> paged::Result<Vec<(u64, BlobId)>> {
         let writes = matches!(drain, Drain::All);
         {
             let pending = self.pending.lock().unwrap();
-            if pending.removals.is_empty() && (!writes || pending.saves.is_empty()) { return Ok(()); }
+            if pending.removals.is_empty() && (!writes || pending.saves.is_empty()) { return Ok(Vec::new()); }
         }
         // Claim the batch under the database writer. A concurrent invalidation
         // either cancels an unclaimed save or serializes after this transaction.
@@ -932,9 +938,10 @@ impl Writeback {
             } else { Vec::new() };
             (saves, pending.removals.clone())
         };
-        if saves.is_empty() && removals.is_empty() { return Ok(()); }
+        if saves.is_empty() && removals.is_empty() { return Ok(Vec::new()); }
+        let mut saved = Vec::with_capacity(saves.len());
         let result = (|| -> paged::Result<()> {
-            for (id, row) in &mut saves { row.put(&mut tx, *id)?; }
+            for (id, row) in &mut saves { saved.push((*id, row.put(&mut tx, *id)?)); }
             for &id in &removals {
                 let key = index_key(id);
                 let blob = tx.get(&key)?.and_then(|row| row.get(..32)?.try_into().ok());
@@ -956,7 +963,7 @@ impl Writeback {
         }
         storage::maintain(db);
         if db.blob_gc_pending() { db.collect_blobs()?; }
-        Ok(())
+        Ok(saved)
     }
 }
 
@@ -1045,6 +1052,14 @@ impl ProfileNetwork {
         self.cache.lock().unwrap().on_clear = Some(Arc::new(notify));
     }
 
+    /// Keeps the bodies in memory of the responses that are on disk too within `bytes`, the
+    /// least recently used going first. They stay in the cache and are read again when used.
+    pub fn limit_cache_memory(&self, bytes: usize) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.resident_bytes = bytes;
+        cache.shed_bodies();
+    }
+
     /// Called by the profile worker and at orderly shutdown.
     pub fn flush_cache(&self) -> paged::Result<()> {
         let (db, writer) = {
@@ -1053,7 +1068,8 @@ impl ProfileNetwork {
             (cache.disk.clone().unwrap(), writer)
         };
         let routes = self.context.flush_alternatives(&db);
-        writer.flush(&db, Drain::All).and(routes)
+        let saved = writer.flush(&db, Drain::All).map(|saved| self.cache.lock().unwrap().saved(saved));
+        saved.and(routes)
     }
 
     /// Called by the profile worker and at orderly shutdown.
@@ -1085,6 +1101,8 @@ pub struct HttpCache {
     next_id: u64,
     tick: u64,
     bytes: usize,
+    /// The body bytes kept in memory of the responses that are on disk too.
+    resident_bytes: usize,
     /// First id after the last invalidation. An older lookup may retire
     /// entries it could have seen, but can't replace later responses.
     epoch: u64,
@@ -1106,7 +1124,7 @@ impl HttpCache {
     pub fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             disk: None, writer: None, on_clear: None, shared: None, bind_context: false, max_bytes, max_entries, entries: HashMap::new(), by_url: HashMap::new(), lru: BTreeMap::new(),
-            dictionaries: BTreeSet::new(), next_id: 0, tick: 0, bytes: 0, epoch: 0, stats: CacheStats::default(),
+            dictionaries: BTreeSet::new(), next_id: 0, tick: 0, bytes: 0, resident_bytes: usize::MAX, epoch: 0, stats: CacheStats::default(),
         }
     }
 
@@ -1243,6 +1261,7 @@ impl HttpCache {
             self.remove(id);
             return Ok((Lookup::Miss, epoch));
         }
+        let warmed = e.cold.is_some();
         if let Some(body) = &e.cold {
             let Some(verified) = body.verified.get() else {
                 return Err(BodyRead { db: self.disk.clone().unwrap(), blob: e.blob.unwrap(), body: body.clone() });
@@ -1256,6 +1275,7 @@ impl HttpCache {
         }
         let mut stored = e.stored.clone();
         self.touch(id);
+        if warmed { self.shed_bodies(); }
         if revalidate {
             return Ok((Lookup::Revalidate { id, stored, age }, epoch));
         }
@@ -1266,9 +1286,9 @@ impl HttpCache {
             stored.status = 206;
             stored.status_text = Some("Partial Content".into());
             remove_fields(&mut stored.headers, &["content-range", "content-length"]);
-            let range = format!("bytes {}-{}/{total}", offset + start, offset + end - 1);
+            let range = format_args!("bytes {}-{}/{total}", offset + start, offset + end - 1).into();
             stored.headers.push(("Content-Range".into(), range));
-            stored.headers.push(("Content-Length".into(), (end - start).to_string()));
+            stored.headers.push(("Content-Length".into(), format_args!("{}", end - start).into()));
             stored.body = stored.body[start..end].into();
         }
         self.stats.hits += 1;
@@ -1280,7 +1300,7 @@ impl HttpCache {
     /// entry `revalidated` changes nothing once that entry is gone (evicted, invalidated or
     /// replaced by a concurrent fetch), and nothing is stored after a `clear` or `invalidate`
     /// since the lookup. Only versions already present at lookup are then retired.
-    pub(crate) fn record(&mut self, key: &CacheKey, request: &[(String, String)], entry: Option<Entry>,
+    pub(crate) fn record(&mut self, key: &CacheKey, request: &[(CompactStr, CompactStr)], entry: Option<Entry>,
                          revalidated: Option<u64>, epoch: u64) {
         if let Some(mut cache) = self.shared() { return cache.record(key, request, entry, revalidated, epoch); }
         if revalidated.is_some() { self.stats.revalidations += 1 } else { self.stats.misses += 1 }
@@ -1311,7 +1331,7 @@ impl HttpCache {
     /// The best dictionary for a request for `url` from a document of `partition` (RFC 9842
     /// §2.2): one that is fresh or may be served stale, the most recent among equals. A request
     /// without credentials is never offered what one with credentials fetched.
-    pub(crate) fn dictionary(&mut self, partition: &Origin, url: &Url, destination: RequestDestination, credentialed: bool, now: i64) -> Option<Offer> {
+    pub(crate) fn dictionary(&mut self, partition: &StorageKey, url: &Url, destination: RequestDestination, credentialed: bool, now: i64) -> Option<Offer> {
         if let Some(mut cache) = self.shared() { return cache.dictionary(partition, url, destination, credentialed, now); }
         if self.dictionaries.is_empty() { return None; }
         let target = url.origin();
@@ -1373,13 +1393,16 @@ impl HttpCache {
         self.flush_removals();
     }
 
-    pub(crate) fn after_write(&mut self, urls: &[String], entry: Option<Entry>, epoch: u64) {
+    /// Return the version a delayed body may publish against. A clear or
+    /// invalidation while the request was in flight still wins.
+    pub(crate) fn after_write(&mut self, urls: &[String], entry: Option<Entry>, epoch: u64) -> Option<u64> {
         if let Some(mut cache) = self.shared() { return cache.after_write(urls, entry, epoch); }
         let current = epoch >= self.epoch;
         self.invalidate(urls);
         if let Some(entry) = entry.filter(|_| current) {
             self.insert(entry);
         }
+        current.then_some(self.next_id)
     }
 
     fn insert(&mut self, mut entry: Entry) {
@@ -1425,6 +1448,30 @@ impl HttpCache {
         }
     }
 
+    /// The profile's worker wrote these responses.
+    fn saved(&mut self, rows: Vec<(u64, BlobId)>) {
+        for (id, blob) in rows {
+            if let Some(entry) = self.entries.get_mut(&id) { entry.blob = Some(blob); }
+        }
+        self.shed_bodies();
+    }
+
+    /// Lets go of the least recently used bodies that disk has too, down to `resident_bytes`.
+    /// O(entries), after disk work only.
+    fn shed_bodies(&mut self) {
+        if self.resident_bytes == usize::MAX { return; }
+        let on_disk = |e: &Entry| e.blob.is_some() && e.cold.is_none() && e.dictionary.is_none() && !e.stored.body.is_empty();
+        let mut held: usize = self.entries.values().filter(|e| on_disk(e)).map(|e| e.stored.body.len()).sum();
+        for id in self.lru.values() {
+            if held <= self.resident_bytes { break; }
+            let Some(entry) = self.entries.get_mut(id).filter(|e| on_disk(e)) else { continue };
+            let len = entry.stored.body.len();
+            entry.cold = Some(Arc::new(ColdBody { len, verified: OnceLock::new() }));
+            entry.stored.body = Arc::default();
+            held -= len;
+        }
+    }
+
     // Explicit invalidations wait for earlier removals, including those
     // of rows that have already aged out of memory.
     fn flush_removals(&self) {
@@ -1463,7 +1510,7 @@ mod tests {
 
     fn response(status: u16, fields: &[(&str, &str)], body: &[u8]) -> RawHttpResponse {
         let mut res = RawHttpResponse::new(status, body);
-        res.headers = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        res.headers = fields.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         res
     }
 
@@ -1485,7 +1532,7 @@ mod tests {
 
     fn key(path: &str) -> CacheKey {
         let url = Url::parse(&format!("https://lru.test/{path}")).unwrap();
-        CacheKey { url: url.without_fragment(), origin: url.origin(), credentials: CredentialsMode::Include, credentialed: true }
+        CacheKey { url: url.without_fragment(), partition: StorageKey::from(&url.origin()), credentials: CredentialsMode::Include, credentialed: true }
     }
 
     fn entry(key: &CacheKey, fields: &[(&str, &str)], size: usize, at: i64) -> Option<Entry> {
@@ -1768,6 +1815,30 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_limit_sheds_bodies_and_keeps_every_response() -> paged::Result<()> {
+        let owner = paged::Profile::open(Arc::new(paged::FaultInjectingFs::new()))?;
+        let keys = ["first", "second", "third"].map(key);
+        let mut cache = HttpCache::open(&owner)?;
+        cache.resident_bytes = 1000;
+        let (wake, _woken) = std::sync::mpsc::sync_channel(1);
+        cache.writer = Some(Writeback { pending: Arc::default(), wake });
+        for k in &keys { cache.record(k, &[], entry(k, &[("Cache-Control", "max-age=300")], 512, 1), None, 0); }
+        let held = |cache: &HttpCache| cache.entries.values().map(|e| e.stored.body.len()).sum::<usize>();
+        assert_eq!(held(&cache), 3 * 512, "nothing goes before it is on disk");
+        let saved = cache.writer.clone().unwrap().flush(cache.disk.as_ref().unwrap(), Drain::All)?;
+        assert_eq!(saved.len(), 3);
+        cache.saved(saved);
+        assert_eq!(held(&cache), 512);
+        for k in keys.iter().chain(&keys) {
+            let Lookup::Fresh(hit) = cache.lookup(k, &vec![], 2, CacheMode::Default).0 else { panic!("lost {}", k.url) };
+            assert_eq!(hit.body.len(), 512);
+            assert_eq!((held(&cache), cache.stats().entries), (512, 3));
+        }
+        assert_eq!(cache.stats().hits, 6);
+        Ok(())
+    }
+
+    #[test]
     fn persistent_cache_recovers_vary_partitions_and_discards_only_bad_sidecars() -> paged::Result<()> {
         let profile = paged::Profile::open(Arc::new(paged::FaultInjectingFs::new()))?;
         let mut cache = HttpCache::open(&profile)?;
@@ -1794,7 +1865,10 @@ mod tests {
         assert!(matches!(cache.lookup(&a, &request, 2, CacheMode::Default).0, Lookup::Miss));
         assert_eq!(cache.stats().entries, 1);
         assert!(matches!(cache.lookup(&b, &vec![], 2, CacheMode::Default).0, Lookup::Miss));
-        let partition = CacheKey { origin: Url::parse("https://other.test/").unwrap().origin(), ..b.clone() };
+        let other = Url::parse("https://other.test/").unwrap().origin();
+        let partition = CacheKey { partition: StorageKey::from(&other), ..b.clone() };
+        assert!(matches!(cache.lookup(&partition, &request, 2, CacheMode::Default).0, Lookup::Miss));
+        let partition = CacheKey { partition: StorageKey::from_origins(&other, b.partition.origin()).unwrap(), ..b.clone() };
         assert!(matches!(cache.lookup(&partition, &request, 2, CacheMode::Default).0, Lookup::Miss));
         let Lookup::Fresh(hit) = cache.lookup(&b, &request, 2, CacheMode::Default).0 else { panic!("lost sibling") };
         assert_eq!(&*hit.body, b"two");
@@ -1827,6 +1901,20 @@ mod tests {
             assert_eq!(single(&upgrade.head.headers, "location").unwrap(), Some("https://site.test/page"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn same_origin_frames_reuse_only_their_top_level_sites_cache() {
+        let url = Url::parse("https://frame.test/item").unwrap();
+        let mut client = FetchClient::new(MockTransport::default());
+        client.transport.insert("GET", &url, response(200, &[("Cache-Control", "max-age=600")], b"body"));
+        for (page, requests) in [("https://frame.test/", 1), ("https://first.example/", 2),
+            ("https://cdn.first.example/", 2), ("http://first.example/", 3), ("https://frame.test/", 3)] {
+            let req = FetchRequest::cors(url.clone(), url.origin());
+            let top = Url::parse(page).unwrap().origin();
+            crate::fetch::with_top_level_site(Some(top), || client.fetch(req)).unwrap();
+            assert_eq!(sent(&client), requests, "{page}");
+        }
     }
 
     #[test]
@@ -1992,6 +2080,38 @@ mod tests {
         assert_eq!((hit.timing.protocol, hit.timing.transfer_bytes), (HttpProtocol::Local, 0), "a hit is a local hop");
         assert_eq!(hit.response.body, b"shared");
         assert_eq!(shared.cache_stats().hits, 1);
+    }
+
+    #[test]
+    fn streamed_cache_obeys_status_and_invalidates_writes_before_eof() {
+        let url = Url::parse("https://cache.test/data").unwrap();
+        let get = || FetchRequest::get(url.clone());
+        let fresh = ("Cache-Control", "max-age=600");
+        let mut mock = MockTransport::default();
+        mock.insert("GET", &url, response(203, &[fresh], b""));
+        mock.insert("PATCH", &url, response(200, &[fresh, ("Content-Location", "/data")], b""));
+        let client = SharedFetchClient::new(mock, NetLimits::default());
+        let head = |req: FetchRequest| {
+            let meta = FetchMetadata::default_for(&req);
+            client.fetch_stream_head(req, meta, CacheMode::Default, &|_| true).unwrap().1.unwrap()
+        };
+        let cached = || client.fetch_with_cache_mode_detailed(get(), FetchMetadata::default_for(&get()), CacheMode::OnlyIfCached);
+        let first = head(get());
+        assert!(cached().is_err());
+        first.complete(Some(b"original"));
+        let hit = cached().unwrap().response;
+        assert_eq!(hit.status, 203);
+        assert_eq!(hit.body, b"original");
+        let mut edit = get();
+        edit.method = "PATCH".into();
+        let update = head(edit.clone());
+        assert!(cached().is_err(), "the old representation is already invalid");
+        update.complete(Some(b"new"));
+        assert_eq!(cached().unwrap().response.body, b"new");
+        let delayed = head(edit);
+        client.clear_cache();
+        delayed.complete(Some(b"late"));
+        assert!(cached().is_err());
     }
 
     #[test]

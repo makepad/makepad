@@ -5,11 +5,14 @@
 //! Cost: with no definitions every hook returns at once. With definitions,
 //! an insertion or removal walks the moved subtree (shadow trees included);
 //! the checkpoint after a turn scans the documents of the windows that have
-//! definitions once per DOM generation for elements they can upgrade.
+//! definitions once per DOM generation for elements they can upgrade. A
+//! `define` looks at the elements of its name only: the undefined custom
+//! elements are listed by name once per DOM generation, and upgrades keep the list.
 use crate::element_internals_js::{Association, Internals};
 use crate::fetch_js::Capability;
 use crate::js_host::{accessor, method, host_parts, with_host, HostClass, WebHost, WrapperKind};
 use crate::session::{Events, PageSession};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, ObjId, RealmId};
@@ -55,6 +58,8 @@ impl CustomElementDef {
 pub(crate) enum ReactionKind {
     /// Takes the definition the registry of this realm has for the element.
     Upgrade(RealmId),
+    /// An element the document parser created after its definition was installed.
+    ParserUpgrade(RealmId),
     Connected,
     Disconnected,
     ConnectedMove,
@@ -70,6 +75,15 @@ pub(crate) enum ConstructionEntry {
     AlreadyConstructed,
 }
 
+/// The undefined custom elements of a document by name, each list in shadow-including tree order.
+struct CandidatesByName {
+    doc: NodeId,
+    /// [`Dom::custom_element_generation`] of the tree the lists were read from, or since when
+    /// only elements in them were upgraded: those stay listed, and are passed over.
+    generation: u64,
+    names: FastMap<CompactStr, Vec<NodeId>>,
+}
+
 #[derive(Default)]
 pub(crate) struct CustomElementsState {
     pub registry_obj: Option<ObjId>,
@@ -82,6 +96,8 @@ pub(crate) struct CustomElementsState {
     /// does not change it.
     element_realms: FastMap<NodeId, RealmId>,
     pub construction_stack: Vec<ConstructionEntry>,
+    /// Documents whose parser is currently invoking a custom element constructor.
+    pub parser_constructors: Vec<NodeId>,
     /// Per-element custom element reaction queues (HTML §4.13.5).
     pub element_reactions: HashMap<NodeId, VecDeque<ReactionKind>>,
     /// The current element queue at the top of the [CEReactions] stack.
@@ -95,6 +111,7 @@ pub(crate) struct CustomElementsState {
     /// never upgraded again.
     failed: HashSet<NodeId>,
     scanned_generation: Option<u64>,
+    by_candidate_name: Option<CandidatesByName>,
     /// Elements the upgrade scans have looked at: the undefined custom elements, however
     /// large the documents around them.
     pub(crate) scanned_candidates: usize,
@@ -164,6 +181,7 @@ impl CustomElementsState {
             }
         }
         for &n in self.current_queue.iter().chain(self.reaction_stack.iter().flatten()) { pin(n); }
+        for &doc in &self.parser_constructors { pin(doc); }
         for e in &self.construction_stack {
             if let ConstructionEntry::Upgrade { node, .. } = e { pin(*node); }
         }
@@ -176,6 +194,7 @@ impl CustomElementsState {
             q.retain(|n| !freed.contains(n));
         }
         self.failed.retain(|n| !freed.contains(n));
+        if self.by_candidate_name.as_ref().is_some_and(|c| freed.contains(&c.doc)) { self.by_candidate_name = None; }
         self.element_realms.retain(|n, _| !freed.contains(n));
         self.associated.retain(|n, _| !freed.contains(n));
         self.reassociate.retain(|n| !freed.contains(n));
@@ -186,7 +205,7 @@ impl CustomElementsState {
     pub(crate) fn forget_realm(&mut self, realm: RealmId) {
         self.element_realms.retain(|_, r| *r != realm);
         self.element_reactions.retain(|_, queue| {
-            queue.retain(|r| !matches!(r, ReactionKind::Upgrade(r) if *r == realm));
+            queue.retain(|r| !matches!(r, ReactionKind::Upgrade(r) | ReactionKind::ParserUpgrade(r) if *r == realm));
             !queue.is_empty()
         });
     }
@@ -220,7 +239,7 @@ impl WebHost {
     /// The definition an HTML element's tag names, when it has one.
     pub(crate) fn element_definition(&self, n: NodeId) -> Option<&CustomElementDef> {
         let e = self.page.dom.element_data(n).filter(|e| e.ns == Namespace::Html)?;
-        if !self.custom_elements.by_name.contains_key(&e.tag) { return None; }
+        if !self.custom_elements.by_name.contains_key(e.tag.as_str()) { return None; }
         self.custom_elements.def(&e.tag, self.element_registry(n)?)
     }
 
@@ -237,6 +256,36 @@ impl WebHost {
         self.custom_elements.scanned_candidates += candidates.len();
         for n in candidates {
             if let Some(realm) = self.upgrade_from(n) { self.custom_elements.enqueue(n, ReactionKind::Upgrade(realm)); }
+        }
+    }
+
+    /// Upgrade reactions for the elements of `doc` named `name`, which was just defined.
+    fn enqueue_defined(&mut self, doc: NodeId, name: &str) {
+        let (dom, ce) = (&self.page.dom, &mut self.custom_elements);
+        let generation = dom.custom_element_generation();
+        if ce.by_candidate_name.as_ref().is_none_or(|c| c.doc != doc || c.generation != generation) {
+            let candidates = dom.custom_element_candidates(doc);
+            ce.scanned_candidates += candidates.len();
+            let mut names: FastMap<CompactStr, Vec<NodeId>> = FastMap::default();
+            for n in candidates {
+                let Some(e) = dom.element_data(n) else { continue };
+                names.entry(e.tag.clone()).or_default().push(n);
+            }
+            ce.by_candidate_name = Some(CandidatesByName { doc, generation, names });
+        }
+        // The registry takes a name once, so its elements are not asked for again.
+        let nodes = ce.by_candidate_name.as_mut().and_then(|c| c.names.remove(name)).unwrap_or_default();
+        for n in nodes {
+            if let Some(realm) = self.upgrade_from(n) { self.custom_elements.enqueue(n, ReactionKind::Upgrade(realm)); }
+        }
+    }
+
+    /// Records whether the definition of `n`, an element being upgraded, has run.
+    fn set_upgraded(&mut self, n: NodeId, defined: bool) {
+        let before = self.page.dom.custom_element_generation();
+        self.page.dom.set_custom_defined(n, defined);
+        if let Some(c) = self.custom_elements.by_candidate_name.as_mut().filter(|c| c.generation == before) {
+            c.generation = self.page.dom.custom_element_generation();
         }
     }
 }
@@ -282,7 +331,11 @@ pub(crate) fn removing(h: &mut WebHost, node: NodeId) {
         let media = &mut h.media;
         media.modal_dialogs.retain(|&n| !gone(n));
         media.open_popovers.retain(|&n| !gone(n));
-        media.fullscreen_element = media.fullscreen_element.filter(|&n| !gone(n));
+        if let Some(n) = media.fullscreen_element.filter(|&n| dom.is_shadow_including_ancestor(node, n)) {
+            media.fullscreen_element = None;
+            let doc = h.owner_document(n);
+            h.media_playback.pending_node_events.push_back((doc, "fullscreenchange"));
+        }
         h.dirty.style = true;
     }
     if h.custom_elements.by_name.is_empty() || !h.in_a_document(node) { return; }
@@ -373,6 +426,9 @@ pub(crate) fn set_attr(h: &mut WebHost, n: NodeId, name: &str, value: Option<&st
     let old = h.page.dom.get_attr(n, name).map(str::to_owned);
     if old.is_none() && value.is_none() { return; }
     if let (Some(old), None) = (&old,value) {h.attrs.removed(n,name,old);}
+    if name == "open" && old.is_some() != value.is_some() && h.page.dom.is_element(n, Namespace::Html, "details") {
+        h.queue_details_toggle(n, old.is_some());
+    }
     let slotting = name == "slot";
     if slotting { crate::shadow_js::signal_for(h, n); }
     match value {
@@ -462,7 +518,8 @@ pub(crate) fn drain_reactions(cx: &mut JsContext) -> JsResult<()> {
                 Err(e) => break Err(e),
             };
             let ran = match next {
-                ReactionKind::Upgrade(realm) => upgrade(cx, node, realm),
+                ReactionKind::Upgrade(realm) => upgrade(cx, node, realm, false),
+                ReactionKind::ParserUpgrade(realm) => upgrade(cx, node, realm, true),
                 other => callback(cx, node, other),
             };
             if let Err(e) = ran { break Err(e); }
@@ -493,7 +550,7 @@ fn callback(cx: &mut JsContext, node: NodeId, kind: ReactionKind) -> JsResult<()
             ReactionKind::FormAssociated(_) => d.form_associated_cb,
             ReactionKind::FormDisabled(_) => d.form_disabled_cb,
             ReactionKind::FormReset => d.form_reset_cb,
-            ReactionKind::Upgrade(_) => None,
+            ReactionKind::Upgrade(_) | ReactionKind::ParserUpgrade(_) => None,
         };
         let Some(cb) = cb else { return Ok(None) };
         let this = h.wrap_node(vm, node);
@@ -538,18 +595,20 @@ fn report_thrown(cx: &mut JsContext, thrower: ObjId, e: JsValue) -> JsResult<()>
 /// HTML's "upgrade an element": queues its observed attributes and, when connected,
 /// `connectedCallback`, then runs the constructor over it. What the constructor does to the
 /// element queues nothing, and one that throws leaves nothing queued.
-fn upgrade(cx: &mut JsContext, n: NodeId, realm: RealmId) -> JsResult<()> {
+fn upgrade(cx: &mut JsContext, n: NodeId, realm: RealmId, parser: bool) -> JsResult<()> {
     let found = with_host(cx, |vm, h| {
         let Some(e) = h.page.dom.element_data(n).filter(|e| !e.custom_defined) else { return Ok(None) };
         let Some(d) = h.custom_elements.def(&e.tag, realm).filter(|_| !h.custom_elements.failed.contains(&n)) else { return Ok(None) };
         let mut queue = VecDeque::new();
         if d.attr_changed_cb.is_some() {
-            queue.extend(e.attrs.iter().filter(|a| d.observed_attrs.contains(&a.name))
-                .map(|a| ReactionKind::AttrChanged { name: a.name.clone(), old: None, new: Some(a.value.clone()) }));
+            queue.extend(e.attrs.iter().filter(|a| d.observed_attrs.iter().any(|o| a.name == *o))
+                .map(|a| ReactionKind::AttrChanged { name: a.name.to_string(), old: None, new: Some(a.value.to_string()) }));
         }
         if d.connected_cb.is_some() && h.in_a_document(n) { queue.push_back(ReactionKind::Connected); }
         let (ctor, refused) = (d.ctor, d.shadow_disabled && h.page.dom.shadow_root(n).is_some());
+        let doc = parser.then(|| h.owner_document(n));
         let ce = &mut h.custom_elements;
+        if let Some(doc) = doc { ce.parser_constructors.push(doc); }
         ce.failed.insert(n);
         ce.element_realms.insert(n, realm);
         if !queue.is_empty() { ce.element_reactions.entry(n).or_default().append(&mut queue); }
@@ -560,13 +619,17 @@ fn upgrade(cx: &mut JsContext, n: NodeId, realm: RealmId) -> JsResult<()> {
     let c = JsValue::from_obj(ctor);
     let mark = cx.root_mark();
     let result = refusal.map_or_else(|| cx.construct(c, &[], c), Err);
+    // At an empty script stack, constructor cleanup includes a checkpoint
+    // while this document's dynamic markup insertion counter is still set.
+    let result = if parser { crate::events_js::after_callback(cx, result) } else { result };
     if let Ok(v) = result { cx.root(v); }
     let outcome = with_host(cx, |vm, h| {
         h.custom_elements.construction_stack.pop();
+        if parser { h.custom_elements.parser_constructors.pop(); }
         let same = result.as_ref().is_ok_and(|v| v.as_obj().is_some() && v.as_obj() == h.wrapper(n, WrapperKind::Node));
         let done = same && h.page.dom.element_data(n).is_some_and(|e| e.custom_defined);
         if !done {
-            h.page.dom.set_custom_defined(n, false);
+            h.set_upgraded(n, false);
             let ce = &mut h.custom_elements;
             ce.associated.remove(&n);
             ce.element_reactions.remove(&n);
@@ -615,7 +678,7 @@ pub(crate) fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsR
         // Adopted by the document of another window since: the registry there has no such class.
         if h.document_registry(h.owner_document(node)).is_some_and(|r| r != realm) { return Err(vm.type_error("Illegal constructor")); }
         // The existing wrapper keeps its identity and takes the class's prototype.
-        h.page.dom.set_custom_defined(node, true);
+        h.set_upgraded(node, true);
         if in_forms { h.associate(node); }
         let wrapper = h.wrap_node(vm, node);
         set_wrapper_proto(vm, wrapper, proto);
@@ -764,7 +827,7 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let ce = &mut h.custom_elements;
         ce.by_name.entry(name.clone()).or_default().push(def);
         ce.by_ctor.insert(ctor_obj, (realm, name.clone()));
-        if let Some(doc) = h.registry_document(realm) { h.enqueue_upgrades(doc); }
+        if let Some(doc) = h.registry_document(realm) { h.enqueue_defined(doc, &name); }
         Ok(h.custom_elements.when_defined.remove(&(realm, name.clone())))
     });
     let result = cap.and_then(|cap| {
@@ -863,19 +926,16 @@ fn registry_of(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValu
     Ok(registry.map_or(JsValue::NULL, JsValue::from_obj))
 }
 
-impl PageSession {
-    /// After a turn: queues upgrades for connected elements a definition
-    /// now covers (the parser made them), then runs the queued reactions and
-    /// schedules pending `slotchange` events.
-    pub(crate) fn custom_element_checkpoint(&mut self, events: &mut Events) {
-        let h = &mut self.host;
+impl WebHost {
+    fn enqueue_parser_upgrades(&mut self) {
+        let h = self;
         // Only a change to the set of undefined custom elements can make a new upgrade due:
         // attribute, text and other tree edits leave the candidates where they were.
         let generation = h.page.dom.custom_element_generation();
         if !h.custom_elements.by_name.is_empty() && h.custom_elements.scanned_generation != Some(generation) {
             h.custom_elements.scanned_generation = Some(generation);
             let queued: HashSet<NodeId> = h.custom_elements.element_reactions.iter()
-                .filter_map(|(&n, q)| q.iter().any(|r| matches!(r, ReactionKind::Upgrade(_))).then_some(n))
+                .filter_map(|(&n, q)| q.iter().any(|r| matches!(r, ReactionKind::Upgrade(_) | ReactionKind::ParserUpgrade(_))).then_some(n))
                 .collect();
             // The windows with definitions: scanning the documents of the others finds nothing.
             let realms: HashSet<RealmId> = h.custom_elements.by_name.values().flatten().map(|d| d.realm).collect();
@@ -884,15 +944,91 @@ impl PageSession {
                 h.custom_elements.scanned_candidates += candidates.len();
                 for n in candidates {
                     let Some(realm) = h.upgrade_from(n).filter(|_| !queued.contains(&n)) else { continue };
-                    h.custom_elements.enqueue(n, ReactionKind::Upgrade(realm));
+                    h.custom_elements.enqueue(n, ReactionKind::ParserUpgrade(realm));
                 }
             }
         }
+    }
+}
+
+/// A nested document.write parser must finish constructing its elements before
+/// it returns to the calling script or executes another one.
+pub(crate) fn written_element_checkpoint(cx: &mut JsContext) -> JsResult<()> {
+    let queued = with_host(cx, |_, h| {
+        let before = h.custom_elements.current_queue.len();
+        h.enqueue_parser_upgrades();
+        Ok(h.custom_elements.current_queue.len() > before)
+    })?;
+    if queued { drain_reactions(cx)?; }
+    Ok(())
+}
+
+impl PageSession {
+    /// After a turn: queues upgrades for connected elements a definition
+    /// now covers (the parser made them), then runs the queued reactions and
+    /// schedules pending `slotchange` events.
+    pub(crate) fn custom_element_checkpoint(&mut self, events: &mut Events) {
+        let h = &mut self.host;
+        h.enqueue_parser_upgrades();
         let slots = !h.shadow.pending_slotchanges.is_empty() && !h.shadow.slotchange_queued;
         if h.custom_elements.current_queue.is_empty() && h.custom_elements.reassociate.is_empty() && !slots { return; }
         self.run_js_task(events, |cx| {
             drain_reactions(cx)?;
             crate::shadow_js::schedule_slotchange(cx)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PageSession, RuntimeConfig, RuntimeEvent};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
+
+    fn eval(page: &mut PageSession, source: &str) -> String {
+        page.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer).into_iter()
+            .find_map(|e| match e { RuntimeEvent::Page(PageEvent::EvalResult { value, .. }) => Some(value), _ => None }).unwrap()
+    }
+
+    /// 1,200 elements of 50 names, a third of them in shadow trees: each `define` upgrades its own
+    /// in tree order, and all of them together look at each element once.
+    #[test]
+    fn defining_many_names_looks_at_each_candidate_once() {
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), makepad_web_net::MockTransport::default());
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(), html: "<main id=m></main>".into() }, &mut FixedTextMeasurer);
+        assert_eq!(eval(&mut page, "var log = [], tag = n => 'x-e' + n % 50, make = (n, inner = '') => `<${tag(n)} n=${n}>${inner}</${tag(n)}>`;
+            let html = '';
+            for (let n = 0; n < 1200; n += 3) html += make(n, `<div n=${n + 1}></div>` + make(n + 2));
+            m.innerHTML = html;
+            for (const host of m.querySelectorAll('div')) host.attachShadow({ mode: 'open' }).innerHTML = make(+host.getAttribute('n'));
+            m.querySelectorAll('*').length"), "1200");
+        let scanned = page.host.custom_elements.scanned_candidates;
+        assert_eq!(eval(&mut page, "for (let t = 49; t >= 0; t--) customElements.define(tag(t), class extends HTMLElement {
+                constructor() { super(); log.push(+this.getAttribute('n')) } });
+            const expected = [];
+            for (let t = 49; t >= 0; t--) for (let n = t; n < 1200; n += 50) expected.push(n);
+            [log.length, log.join() === expected.join()].join()"), "1200,true");
+        assert_eq!(page.host.custom_elements.scanned_candidates - scanned, 1200);
+        // What comes later, or is moved, is found as well, in the order it has then.
+        assert_eq!(eval(&mut page, "log = []; m.innerHTML = '<x-late n=1></x-late><x-late n=2></x-late><x-other n=3></x-other>';
+            customElements.define('x-first', class extends HTMLElement {});
+            m.append(m.firstChild);
+            customElements.define('x-late', class extends HTMLElement { constructor() { super(); log.push(this.getAttribute('n'));
+                if (log.length === 1) m.insertAdjacentHTML('beforeend', '<x-other n=4></x-other>') } });
+            customElements.define('x-other', class extends HTMLElement { constructor() { super(); log.push(this.getAttribute('n')) } });
+            log.join()"), "2,1,3,4");
+    }
+
+    /// A host comes before its shadow tree and that before its children; a name that a
+    /// constructor defines has its elements upgraded there and then.
+    #[test]
+    fn upgrades_go_through_the_shadow_tree_first_and_nest() {
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), makepad_web_net::MockTransport::default());
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
+            html: "<x-a n=a1><x-a n=a3></x-a><x-b n=b2></x-b></x-a><x-a n=a4></x-a>".into() }, &mut FixedTextMeasurer);
+        assert_eq!(eval(&mut page, "var log = [];
+            document.querySelector('x-a').attachShadow({ mode: 'open' }).innerHTML = '<x-b n=b1></x-b><x-a n=a2></x-a>';
+            customElements.define('x-a', class extends HTMLElement { constructor() { super(); log.push(this.getAttribute('n'));
+                if (log.length === 1) customElements.define('x-b', class extends HTMLElement { constructor() { super(); log.push(this.getAttribute('n')) } }) } });
+            log.join()"), "a1,b1,b2,a2,a3,a4");
     }
 }

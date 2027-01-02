@@ -1,3 +1,4 @@
+#![cfg_attr(relax, relax(hot))]
 #![doc = include_str!("../README.md")]
 
 pub mod bruteforce_bitmap;

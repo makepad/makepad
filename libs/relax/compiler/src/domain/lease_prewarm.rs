@@ -70,7 +70,7 @@ pub(super) fn prepare<B: LiveBackend>(u: &mut Unit, root: u32, package: &str,
     // SAFETY: the same private unit stays pinned while the off-owner upgrade
     // and record drain finish. No process-global tier worker can access it.
     let (upgrades, write) = unsafe {
-        let jit::o3_baseline::LeaseUpgrade::Complete(upgrades) = jit::o3_baseline::upgrade_lease(u, || pause() != Ok(false)) else {
+        let jit::LeaseUpgrade::Complete(upgrades) = jit::upgrade_lease(u, || pause() != Ok(false)) else {
             return Err(PrepareError::Interrupted);
         };
         check(source, overlay, &clocks, pause)?;
@@ -113,7 +113,7 @@ pub fn installed(parent: &crate::Session, package: &str, manifest: &str, flags: 
     if crate::vfs::source().is_some() || super::current_lease().is_some() || crate::owner::is_owner() {
         return Err("installed prewarm requires the resident worker".into());
     }
-    if !jit::o3_baseline::enabled() || !parent.options.tier1 { return Ok(None); }
+    if !jit::upgrades_enabled() || !parent.options.tier1 { return Ok(None); }
     check(source, overlay, &clocks, pause)?;
     let (session, workspace) = super::lease_session(parent);
     if workspace != "/src" || crate::vfs::relative_path(manifest, &workspace).is_none() {

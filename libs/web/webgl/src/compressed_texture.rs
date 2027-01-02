@@ -8,6 +8,7 @@ use makepad_web_types::{GpuTexDataLayout, GpuTextureAspect, GpuTextureDesc, GpuT
     GpuTextureFormat, GpuTextureUsage, GpuTextureWriteDst};
 
 use crate::constants as gl;
+use crate::state::WebGlContext;
 use crate::texture_ops::cube_face_layer;
 use crate::{arg, astc, bc6h, etc2, pvrtc, with_active_ctx, with_ctx_mut};
 
@@ -390,41 +391,43 @@ pub(crate) fn upload<const VOLUME: bool, const SUB: bool>(cx: &mut JsContext<'_>
         };
         let pixels = f.decode(&bytes, [w,h,d])?;
         if w == 0 || h == 0 || d == 0 { return Ok(JsValue::UNDEFINED); }
-        let (gpu, mip, layer) = if SUB {
-            let image = t.image(level, if VOLUME { z } else { face }).ok_or(gl::INVALID_OPERATION)?;
-            ctx.flush_if_pass_uses_texture(Some(image.id));
-            (image.id, image.mip, image.layer)
-        } else if !VOLUME {
-            ctx.flush_if_pass_uses_images(id);
-            let usage = crate::texture_ops::texture_usage_for(ctx, f.storage);
-            let t = ctx.textures.get_mut(&id).unwrap();
-            let (image, _) = t.define_image(ctx.device.as_mut(), level, face, w, h, f.storage, internal, usage).map_err(|_| gl::OUT_OF_MEMORY)?;
-            (image.id, image.mip, image.layer)
-        } else {
-            let old = t.gpu_id;
-            let fits = old.is_some() && t.gl_internal_format == internal && (t.width >> level).max(1) == w
-                && (t.height >> level).max(1) == h && t.depth_or_layers == d && level < t.mip_levels;
-            ctx.flush_if_pass_uses_texture(old);
-            let t = ctx.textures.get_mut(&id).unwrap();
-            if !fits {
-                let mips = 32 - bw.max(bh).leading_zeros();
-                let gpu = ctx.device.create_texture(GpuTextureDesc {
-                    width: bw, height: bh, depth_or_array_layers: d, mip_level_count: mips, sample_count: 1,
-                    dimension: GpuTextureDimension::D2, format: f.storage, usage: GpuTextureUsage::TEXTURE_BINDING.union(GpuTextureUsage::COPY_DST),
-                    is_cubemap: false, is_array: true, label: None,
-                }).map_err(|_| gl::OUT_OF_MEMORY)?;
-                t.release_images(ctx.device.as_mut());
-                t.set_storage(gpu, f.storage, internal, [bw, bh, d], mips);
-                t.uninit_ds.clear();
-            }
-            t.define(level, 0);
-            (t.gpu_id.ok_or(gl::INVALID_OPERATION)?, level, 0)
+        let store = |ctx: &mut WebGlContext| {
+            let (gpu, mip, layer) = if SUB {
+                let image = ctx.textures[&id].image(level, if VOLUME { z } else { face }).ok_or(gl::INVALID_OPERATION)?;
+                ctx.flush_if_pass_uses_texture(Some(image.id));
+                (image.id, image.mip, image.layer)
+            } else if !VOLUME {
+                let usage = crate::texture_ops::texture_usage_for(ctx, f.storage);
+                let t = ctx.textures.get_mut(&id).unwrap();
+                let (image, _) = t.define_image(ctx.device.as_mut(), level, face, w, h, f.storage, internal, usage).map_err(|_| gl::OUT_OF_MEMORY)?;
+                (image.id, image.mip, image.layer)
+            } else {
+                let t = &ctx.textures[&id];
+                let old = t.gpu_id;
+                let fits = old.is_some() && t.gl_internal_format == internal && (t.width >> level).max(1) == w
+                    && (t.height >> level).max(1) == h && t.depth_or_layers == d && level < t.mip_levels;
+                let t = ctx.textures.get_mut(&id).unwrap();
+                if !fits {
+                    let mips = 32 - bw.max(bh).leading_zeros();
+                    let gpu = ctx.device.create_texture(GpuTextureDesc {
+                        width: bw, height: bh, depth_or_array_layers: d, mip_level_count: mips, sample_count: 1,
+                        dimension: GpuTextureDimension::D2, format: f.storage, usage: GpuTextureUsage::TEXTURE_BINDING.union(GpuTextureUsage::COPY_DST),
+                        is_cubemap: false, is_array: true, label: None,
+                    }).map_err(|_| gl::OUT_OF_MEMORY)?;
+                    t.forget_images();
+                    t.set_storage(gpu, f.storage, internal, [bw, bh, d], mips);
+                    t.uninit_ds.clear();
+                }
+                t.define(level, 0);
+                (t.gpu_id.ok_or(gl::INVALID_OPERATION)?, level, 0)
+            };
+            let dst = GpuTextureWriteDst { texture: gpu, mip_level: mip, origin: [x,y,layer], aspect: GpuTextureAspect::All };
+            ctx.device.write_texture(dst, &pixels, GpuTexDataLayout {
+                offset: 0, bytes_per_row: Some(w*f.storage.bytes_per_pixel().unwrap()), rows_per_image: Some(h), width: w, height: h,
+                depth_or_array_layers: d, flip_y: false, premultiply_alpha: false,
+            }).map_err(|_| gl::INVALID_OPERATION)
         };
-        let dst = GpuTextureWriteDst { texture: gpu, mip_level: mip, origin: [x,y,layer], aspect: GpuTextureAspect::All };
-        ctx.device.write_texture(dst, &pixels, GpuTexDataLayout {
-            offset: 0, bytes_per_row: Some(w*f.storage.bytes_per_pixel().unwrap()), rows_per_image: Some(h), width: w, height: h,
-            depth_or_array_layers: d, flip_y: false, premultiply_alpha: false,
-        }).map_err(|_| gl::INVALID_OPERATION)?;
+        if SUB { store(ctx)?; } else { ctx.redefine_images(id, store)?; }
         Ok(JsValue::UNDEFINED)
     })
 }

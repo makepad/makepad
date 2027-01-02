@@ -104,7 +104,7 @@ pub fn compile_compute_ir(ir: &IrModule, entry: FuncId) -> Result<(NativeKernel,
     // Normalize explicit entry returns (including nested early exits) with
     // the same one-shot loop transformation used for helper calls.
     let entry = makepad_shader::shader_ir_compute::build_compute_entry(&mut m, entry);
-    inline_entry(&mut m, entry, NO_EXPR as usize)?;
+    inline_entry(&mut m, entry, crate::MAX_ENTRY_EXPRS)?;
     prune_const_ifs(&mut m, entry);
     let f = &m.functions[entry as usize];
     capabilities::check(&m, f)?;
@@ -306,7 +306,10 @@ impl Lower<'_> {
                 match w {
                     Word::Gpr(r) if r.shared() => Ok(Word::Gpr(self.out.snapshot(&r)?)),
                     Word::Const(v) if local.mutable => Ok(Word::Gpr(self.out.literal(v)?)),
-                    Word::Id(id) if local.mutable => Ok(Word::Gpr(self.out.read_id(id)?)),
+                    Word::Id(id) if local.mutable => {
+                        let r = self.out.read_id(id)?;
+                        Ok(Word::Gpr(self.out.snapshot(&r)?))
+                    }
                     _ => Ok(w),
                 }
             }).collect::<Result<_>>()?

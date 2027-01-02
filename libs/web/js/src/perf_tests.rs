@@ -823,6 +823,25 @@ fn array_callback_mutation_deopt() {
 }
 
 #[test]
+fn array_like_search_observes_length_getters_and_reordered_properties() {
+    let src = r#"
+        const proto = {1: 'inherited'}, a = Object.create(proto);
+        const target = {};
+        let reads = 0;
+        a[0] = NaN; a[1] = 'own'; a[2] = target;
+        Object.defineProperty(a, 'length', {get() { return ++reads === 2 ? 1 : 3 }});
+        const find = value => Array.prototype.indexOf.call(a, value);
+        const out = [find(target), find(target), Array.prototype.includes.call(a, NaN)];
+        delete a[1];
+        out.push(find('inherited'), Array.prototype.lastIndexOf.call(a, target));
+        Object.defineProperty(a, 1, {get() { delete a[2]; return 0 }});
+        out.push(find(target), reads);
+        out.join()
+    "#;
+    assert_eq!(eval_str(src), "2,-1,true,1,2,-1,6");
+}
+
+#[test]
 fn array_dense_indexof_nan_negzero_holes() {
     let src = r#"
         const out = [

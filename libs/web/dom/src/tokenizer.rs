@@ -11,6 +11,7 @@
 mod input;
 mod states;
 
+use makepad_compact_str::CompactStr;
 use std::collections::VecDeque;
 
 use crate::markers::MarkerKind;
@@ -20,15 +21,15 @@ use crate::entities::{c1_replacement, match_entity_prefix_bytes, MAX_ENTITY_NAME
 /// A start or end tag token.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tag {
-    pub name: String,
+    pub name: CompactStr,
     /// In source order, without duplicates (the first of a name wins).
-    pub attrs: Vec<(String, String)>,
+    pub attrs: Vec<(CompactStr, CompactStr)>,
     pub self_closing: bool,
 }
 
 impl Tag {
     pub fn named(name: &str) -> Tag {
-        Tag { name: name.to_string(), attrs: Vec::new(), self_closing: false }
+        Tag { name: name.into(), attrs: Vec::new(), self_closing: false }
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -50,11 +51,11 @@ pub enum Token {
     Doctype(Doctype),
     StartTag(Tag),
     EndTag(Tag),
-    Comment(String),
+    Comment(CompactStr),
     /// A run of tab, line feed, form feed, carriage return and space.
-    Whitespace(String),
+    Whitespace(CompactStr),
     /// A run of characters that are neither whitespace nor NUL.
-    Text(String),
+    Text(CompactStr),
     /// One U+0000 from the data state or a CDATA section.
     Null,
     Eof,
@@ -159,7 +160,7 @@ fn numeric_reference(code: u32) -> char {
     }
 }
 
-/// `?target data?` (the text of a `<?` construct up to its first `>`) as a
+/// `?target data?` (the text inside a `<?…?>` construct) as a
 /// processing instruction's target and data. `xml` and `xml-stylesheet`
 /// declarations stay comments.
 fn split_instruction(comment: &str) -> Option<(&str, &str)> {
@@ -190,6 +191,9 @@ pub struct Tokenizer {
     /// Strip one leading BOM for documents, never for fragments.
     pub(crate) strip_bom: bool,
     pos: usize,
+    /// Last cursor and one-based source line requested by tree construction.
+    line_cursor: usize,
+    line: u32,
     /// No more input will be fed.
     eof: bool,
     /// The last fed character was a CR (already turned into LF).
@@ -203,17 +207,25 @@ pub struct Tokenizer {
     limited: bool,
     state: State,
     queue: VecDeque<Token>,
+    // Tokens are collected in the `String`s below, which keep their capacity.
     run: String,
     run_is_ws: bool,
     tag: Tag,
+    /// Emptied attribute lists of finished tags, for the tags to come.
+    spare_attrs: Vec<Vec<(CompactStr, CompactStr)>>,
+    tag_name: String,
     tag_is_end: bool,
-    attr: Option<(String, String)>,
+    /// An attribute is open: its name and value so far are the next two.
+    in_attr: bool,
+    attr_name: String,
+    attr_value: String,
     comment: String,
     /// The open bogus comment began with `<?`.
     instruction_open: bool,
+    instruction_quote: Option<char>,
     /// `(data, target)` of each comment token that is a processing instruction,
     /// in emission order.
-    pub(crate) instructions: VecDeque<(String, String)>,
+    pub(crate) instructions: VecDeque<(CompactStr, CompactStr)>,
     /// Read every `<?` construct with a target as a processing instruction;
     /// otherwise only the markers, the rest staying bogus comments.
     pub(crate) all_instructions: bool,
@@ -240,6 +252,8 @@ impl Tokenizer {
             numeric: None,
             strip_bom: false,
             pos: 0,
+            line_cursor: 0,
+            line: 1,
             eof: false,
             pending_cr: false,
             insertion_points: Vec::new(),
@@ -250,10 +264,15 @@ impl Tokenizer {
             run: String::new(),
             run_is_ws: false,
             tag: Tag::default(),
+            spare_attrs: Vec::new(),
+            tag_name: String::new(),
             tag_is_end: false,
-            attr: None,
+            in_attr: false,
+            attr_name: String::new(),
+            attr_value: String::new(),
             comment: String::new(),
             instruction_open: false,
+            instruction_quote: None,
             instructions: VecDeque::new(),
             all_instructions: false,
             doctype: Doctype::default(),
@@ -344,7 +363,8 @@ impl Tokenizer {
         if self.run.is_empty() {
             return;
         }
-        let run = std::mem::take(&mut self.run);
+        let run = CompactStr::from(&self.run);
+        self.run.clear();
         self.queue.push_back(if self.run_is_ws { Token::Whitespace(run) } else { Token::Text(run) });
     }
 
@@ -394,16 +414,21 @@ impl Tokenizer {
     }
 
     fn emit_comment(&mut self) {
-        let mut comment = std::mem::take(&mut self.comment);
-        if std::mem::take(&mut self.instruction_open) {
-            let split = split_instruction(&comment)
-                .filter(|(target, _)| self.all_instructions || MarkerKind::from_target(target).is_some())
-                .map(|(target, data)| (target.to_owned(), data.to_owned()));
+        let comment = if std::mem::take(&mut self.instruction_open) {
+            self.instruction_quote = None;
+            let split = split_instruction(&self.comment)
+                .filter(|(target, _)| self.all_instructions || MarkerKind::from_target(target).is_some());
             if let Some((target, data)) = split {
-                self.instructions.push_back((data.clone(), target));
-                comment = data;
+                let comment = CompactStr::from(data);
+                self.instructions.push_back((comment.clone(), target.into()));
+                comment
+            } else {
+                CompactStr::from(&self.comment)
             }
-        }
+        } else {
+            CompactStr::from(&self.comment)
+        };
+        self.comment.clear();
         self.emit(Token::Comment(comment));
     }
 
@@ -414,32 +439,36 @@ impl Tokenizer {
 
     fn start_tag(&mut self, end: bool) {
         self.tag = Tag::default();
+        self.tag_name.clear();
         self.tag_is_end = end;
-        self.attr = None;
+        self.in_attr = false;
     }
 
     fn start_attr(&mut self) {
         self.finish_attr();
-        self.attr = Some((String::new(), String::new()));
+        self.in_attr = true;
+        self.attr_name.clear();
+        self.attr_value.clear();
     }
 
     fn finish_attr(&mut self) {
-        if let Some((name, value)) = self.attr.take() {
-            if !self.tag.attrs.iter().any(|(n, _)| *n == name) {
-                self.tag.attrs.push((name, value));
+        if std::mem::take(&mut self.in_attr) && self.tag.attr(&self.attr_name).is_none() {
+            if self.tag.attrs.capacity() == 0 {
+                self.tag.attrs = self.spare_attrs.pop().unwrap_or_default();
             }
+            self.tag.attrs.push(((&self.attr_name).into(), (&self.attr_value).into()));
         }
     }
 
     fn attr_name_push(&mut self, c: char) {
-        if let Some((name, _)) = &mut self.attr {
-            name.push(c);
+        if self.in_attr {
+            self.attr_name.push(c);
         }
     }
 
     fn attr_value_push(&mut self, c: char) {
-        if let Some((_, value)) = &mut self.attr {
-            value.push(c);
+        if self.in_attr {
+            self.attr_value.push(c);
         }
     }
 
@@ -447,9 +476,10 @@ impl Tokenizer {
         self.state = State::Data;
         self.finish_attr();
         let mut tag = std::mem::take(&mut self.tag);
+        tag.name = (&self.tag_name).into();
         if self.tag_is_end {
             // An end tag carries neither attributes nor a self-closing flag.
-            tag.attrs.clear();
+            self.recycle(&mut tag);
             tag.self_closing = false;
             self.emit(Token::EndTag(tag));
         } else {
@@ -459,8 +489,27 @@ impl Tokenizer {
         }
     }
 
+    /// Takes back the attribute list of a tag that is done with, keeping its capacity.
+    pub(crate) fn recycle(&mut self, tag: &mut Tag) {
+        if tag.attrs.capacity() != 0 {
+            let mut attrs = std::mem::take(&mut tag.attrs);
+            attrs.clear();
+            self.spare_attrs.push(attrs);
+        }
+    }
+
+    /// An upper estimate of the bytes of character data between the last token and the next
+    /// tag, as far as the input reaches.
+    pub(crate) fn text_ahead(&self) -> usize {
+        if !self.queue.is_empty() {
+            return 0;
+        }
+        let rest = self.input.get(self.pos..self.end()).unwrap_or("");
+        self.run.len() + rest.find('<').unwrap_or(rest.len())
+    }
+
     fn appropriate_end_tag(&self) -> bool {
-        self.tag_is_end && !self.last_start_tag.is_empty() && self.tag.name == self.last_start_tag
+        self.tag_is_end && !self.last_start_tag.is_empty() && self.tag_name == self.last_start_tag
     }
 
     fn raw_state(raw: Raw) -> State {
@@ -598,8 +647,8 @@ impl Tokenizer {
             }
             CharRef::Literal => self.attr_value_push('&'),
             CharRef::Named(value) => {
-                if let Some((_, v)) = &mut self.attr {
-                    v.push_str(value);
+                if self.in_attr {
+                    self.attr_value.push_str(value);
                 }
             }
             CharRef::Numeric => {}

@@ -130,12 +130,14 @@ impl HydrateGate {
         // Selection shares parsed inputs with the reader. Its scoped workers
         // must inherit compiler storage, including during projection replay.
         let _inputs = crate::zone_alloc::job("CodeDB projection", false);
-        let (mut prog, mut types, runtime) = {
-            // Parallel impl heads race to intern types. Replaying a launch
-            // requires exactly the same prefix before restoring later IDs.
-            let _order = crate::pmhost::SingleLoad::when(self.resume.get().is_some());
-            front.prepare_pool(path, roots, cancel)?
-        };
+        // A resumed launch must repeat the numbers of its first projection: ReplayScope keeps
+        // whatever hands them out on this thread.
+        // The dictionary of the running image needs nothing of the front: staging meets it, or its
+        // error, decoded (Bridge::check_front).
+        let (mut prog, mut types, runtime) = crate::pool::scope(|scope| {
+            scope.spawn(|| { let _ = bridge.arena(); });
+            front.prepare_pool(path, roots, cancel)
+        })?;
         for path in edits {
             let selection = runtime.selection(Some(path), Default::default(), cancel)?;
             runtime.extend(&mut prog, &mut types, selection, cancel)?;
@@ -220,10 +222,10 @@ impl Unit {
                 gate.runtime.set(runtime).unwrap_or_else(|_| unreachable!());
                 u.set_cache(cache);
                 crate::run::set_diagnostics(u.tcx.dcx.clone());
-                set_shared_front(u, u.core_crate);
+                set_shared_front(u);
                 Ok(())
             })?;
-            if first_present_seen() { o2_release_later(); }
+            if first_present_seen() { queue::wake(); }
             startup_wake();
             Ok(())
         })
@@ -279,6 +281,17 @@ impl Unit {
 
     pub(super) unsafe fn demand_pool_slot(up: *mut Unit, slot: u32) -> Result<(), String> {
         Self::materialize_pool_slots(up, owner::Class::Program, &[slot], &|| Ok(()))
+    }
+
+    /// Gives pool slot `id` the identity that a sparse front has not read yet. CodeDB selection
+    /// never runs on the owner: an unnamed slot is an error there.
+    pub(crate) unsafe fn name_bound_slot(up: *mut Unit, id: u32) -> Result<(), String> {
+        let u = &*up;
+        if u.published_slot_key(id).is_some()
+            || !u.hydrate.pool_bridge().is_some_and(|b| (id as usize) < b.slot_count()) { return Ok(()); }
+        if owner::is_owner() { return Err("cannot name pool slot on owner".into()); }
+        if !u.hydrate.is_ready() { return Ok(()); }
+        Self::demand_pool_slot(up, id)
     }
 
     pub(crate) const POOL_BIND_BATCH: usize = 16;
@@ -421,12 +434,125 @@ impl Unit {
 }
 
 pub(crate) fn pool_front_idle() -> bool {
+    pool_front_unused() && queue::counts().iter().all(|&n| n == 0)
+}
+
+/// Nothing works on the front; builds may be queued.
+fn pool_front_unused() -> bool {
     !QUIT_SEEN.load(Ordering::Acquire) && !crate::run_threads::ending() && !crate::preempt::is_stopped()
         && !PATCH_OPEN.load(Ordering::SeqCst) && RELOADING.load(Ordering::Acquire) == 0
         && !crate::typeck_bg::running() && !crate::run::capture_running() && crate::pmhost::calls_in_flight() == 0
-        && queue::counts().iter().all(|&n| n == 0) && queue::running().iter().all(|&n| n == 0)
+        && queue::running().iter().all(|&n| n == 0)
         && TIER_ACTIVE.try_lock().is_ok_and(|a| a.is_empty())
         && crate::borrowck::lazy::queued() == 0 && crate::borrowck::lazy::running().is_none()
+}
+
+/// Whether no build of `u` is under way or waits to be stored.
+/// The program's owner asks, holding `front_write`.
+fn builds_settled(u: &Unit) -> bool {
+    u.flights.is_empty() && u.pending_cache_records.is_empty()
+        && !u.fns.iter().any(|f| f.is_building() || f.is_inflight(Ordering::Acquire))
+}
+
+/// An empty front to put in the place of a unit's own, made off the owner.
+struct EmptyFront { shared: FrontShared, prog: Program, tcx: Tcx, diagnostics: relax_types::infer::diagnostics::DiagCtxt }
+
+impl EmptyFront {
+    fn new(session: &std::sync::Arc<crate::Session>) -> Self {
+        let tcx = Tcx::new();
+        Self { shared: FrontShared::new(session), prog: Program::new(session), diagnostics: tcx.dcx.clone(), tcx }
+    }
+
+    /// Takes the front out of `u`, whose installed code goes on. The unit keeps the names that
+    /// code and its thread-local places have. On the owner, under `front_write`; the caller drops
+    /// what comes back off the owner.
+    fn swap(mut self, u: &mut Unit) -> (Program, Tcx, std::sync::Arc<FrontShared>, impl Sized) {
+        use std::mem::{replace, take};
+        let shell = &mut self.shared;
+        shell.census_id = u.front.census_id;
+        shell.checker_id = u.front.checker_id;
+        shell.consts = u.front.consts.clone();
+        shell.tls = u.front.tls.clone();
+        shell.body_consts = u.front.body_consts.clone();
+        shell.linked_start.store(true, Ordering::Relaxed);
+        if let Some(keys) = u.front.slot_keys.0.get() { shell.slot_keys.0.set(keys.clone()).unwrap_or_else(|_| unreachable!()); }
+        queue::retire_front(&u.front);
+        let mut tcx = replace(&mut u.tcx, self.tcx);
+        u.tcx.const_eval_provider = tcx.const_eval_provider.take();
+        let prog = replace(&mut u.prog, self.prog);
+        let front = replace(&mut u.front, std::sync::Arc::new(self.shared));
+        let rest = (u.cache.take(), u.sparse_bindings.take(), replace(&mut u.query_errors, self.diagnostics),
+            take(&mut u.bodies), take(&mut u.old_bodies), take(&mut u.coro_rir), take(&mut u.ctfe_fn_bodies));
+        crate::run::set_diagnostics(u.tcx.dcx.clone());
+        relax_session::memo_local::retire_all();
+        (prog, tcx, front, rest)
+    }
+}
+
+/// Frees what a front that left its unit still held outside it.
+pub(crate) fn release_front_memory() {
+    drop_compile_memos();
+    relax_types::tcx::drop_process_memos();
+    crate::program::drop_shared_std();
+    crate::pool::retire_idle();
+    crate::pack::release_resident();
+    crate::memstat::release_unused_heap_pages();
+}
+
+/// Why no front leaves the unit of an app that has ended: it goes with the unit.
+pub const APP_ENDED: &str = "the app has ended";
+
+/// Takes the compiler front from an app that a newly linked one replaces, for hosts whose memory
+/// does not hold two. The app runs on from the code it has and links more of its stored code; its
+/// queued builds go. Whoever asks for its compiler from now on hears `why`. An error says why the front stays.
+///
+/// # Safety
+/// The caller pins the unit and is not its owner.
+pub unsafe fn release_pool_front(up: *mut Unit, why: &str) -> Result<(), &'static str> {
+    // SAFETY: the pin; a unit's session and gate are set before anyone shares it.
+    let (session, gate) = unsafe { (unit_session(up), (*std::ptr::addr_of!((*up).hydrate)).clone()) };
+    let bridge = gate.pool_bridge().ok_or("the app has no stored code")?;
+    let empty = EmptyFront::new(&session);
+    // A build that runs may take long: the caller asks again.
+    if BG_ACTIVE.load(Ordering::SeqCst) != 0 { return Err("compiles are running"); }
+    // No worker takes a job of this unit between the look at the queue and the swap.
+    pause_compile_jobs("release of a replaced app's front", false);
+    let old = owner::call(owner::Class::Program, || {
+        let write = front_try_write().ok_or("the front is being read")?;
+        // SAFETY: only the program owner swaps the pinned unit, under the front write.
+        let u = unsafe { &mut *up };
+        if u.pool_stopped() { return Err(APP_ENDED); }
+        if !gate.is_ready() { return Err("no front is attached"); }
+        u.flush_cache_records();
+        let own = |job: &queue::Job| match job {
+            queue::Job::Spec(unit, _) | queue::Job::Reach(unit, ..) => *unit == up as usize,
+            queue::Job::O3(_) => TIER_UNIT.load(Ordering::Acquire) == up,
+            queue::Job::Promote(ask) => ask.unit == up as usize,
+            queue::Job::Tick | queue::Job::Check(_) => false,
+        };
+        if !pool_front_unused() { return Err("a patch, a check or a build is at work"); }
+        if queue::any(|job| !own(job) && !matches!(job, queue::Job::Tick)) { return Err("another program's builds are queued"); }
+        if !builds_settled(u) || owner::program_waiting() { return Err("compiled code waits to be installed or stored"); }
+        let mut cycle = gate.runtime.0.try_write().map_err(|_| "the front is being asked for")?;
+        // The last Arc must be ours: nobody selects from this front or waits for it.
+        if std::sync::Arc::strong_count(&cycle) != 1 { return Err("the front is being waited for"); }
+        if !bridge.suspend() { return Err("stored code is being published"); }
+        queue::retain(|job| !own(job));
+        let mut next = hydrate::HydrateGate::deferred();
+        next.pool.set(bridge.clone()).unwrap_or_else(|_| unreachable!());
+        next.state = gate.state.clone();
+        gate.state.store(HydrateState::Deferred as u8, Ordering::Release);
+        next.mark_failed(why.to_string());
+        let old = (empty.swap(u), std::mem::replace(&mut *cycle, std::sync::Arc::new(next)));
+        drop(write);
+        Ok(old)
+    });
+    resume_compile_jobs(false);
+    let old = old?;
+    old.0.2.retire_memos();
+    drop(old);
+    release_front_memory();
+    Ok(())
 }
 
 /// The monitor owns the retired values after the single owner turn. Keep
@@ -439,20 +565,16 @@ pub(crate) unsafe fn retire_pool_front(up: *mut Unit, gate: &HydrateGate, genera
     let Some(hook) = gate.resume.get().cloned() else { return false };
     // SAFETY: the run pins this unit and its immutable session through monitor shutdown.
     let session = unsafe { unit_session(up) };
-    let mut shell = FrontShared::new(&session);
-    let prog = Program::new(&session);
-    let tcx = Tcx::new();
-    let diagnostics = tcx.dcx.clone();
+    let empty = EmptyFront::new(&session);
     let empty_types = crate::types::Types::new();
     let retired = owner::call(owner::Class::Program, || {
         let write = front_try_write()?;
         // SAFETY: only the program owner swaps the pinned unit, under the front write.
         let u = unsafe { &mut *up };
         if !std::ptr::eq(&*u.hydrate, gate) || !gate.is_ready() || u.pool_stopped()
-            || !pool_front_idle() || generation != reclaim_generation() || u.patch_gen != 0
-            || u.prog.has_edit_versions() || u.sparse_bindings.is_none() || u.cache.is_none()
-            || !u.flights.is_empty() || !u.pending_cache_records.is_empty()
-            || u.fns.iter().any(|f| f.is_building() || f.is_inflight(Ordering::Acquire)) {
+            || generation != reclaim_generation() || u.patch_gen != 0
+            || u.prog.has_edit_versions() || !pool_front_idle()
+            || u.sparse_bindings.is_none() || u.cache.is_none() || !builds_settled(u) {
             return None;
         }
         let source = bridge.boot.current.try_read().ok()?;
@@ -473,29 +595,14 @@ pub(crate) unsafe fn retire_pool_front(up: *mut Unit, gate: &HydrateGate, genera
         next.set_on_urgent(Box::new(move || hook()));
         if cycle.counts_restored() { next.count_restored(); }
         next.state = gate.state.clone();
-        shell.census_id = u.front.census_id;
-        shell.checker_id = u.front.checker_id;
-        shell.consts = u.front.consts.clone();
-        shell.tls = u.front.tls.clone();
-        shell.body_consts = u.front.body_consts.clone();
-        shell.linked_start.store(true, Ordering::Relaxed);
-        if let Some(keys) = u.front.slot_keys.0.get() { shell.slot_keys.0.set(keys.clone()).unwrap_or_else(|_| unreachable!()); }
-        queue::retire_front(&u.front);
-        let mut old_tcx = replace(&mut u.tcx, tcx);
-        u.tcx.const_eval_provider = old_tcx.const_eval_provider.take();
-        let mut old_prog = replace(&mut u.prog, prog);
+        let (mut old_prog, mut old_tcx, old_front, rest) = empty.swap(u);
         replay.saved = Some(PoolIdentities {
             symbols: old_prog.syms.clone(), types: replace(&mut old_tcx.tys, empty_types),
             coroutines: take(&mut old_tcx.coroutines), defs: old_prog.defs.len(),
             paths: take(&mut old_prog.file_paths), crates: take(&mut old_prog.file_crate),
             epoch: old_tcx.collect_epoch.load(Ordering::SeqCst),
         });
-        let old_front = replace(&mut u.front, Arc::new(shell));
-        let old = (old_prog, old_tcx, old_front, u.cache.take(), u.sparse_bindings.take(), live,
-            replace(&mut *cycle, Arc::new(next)), replace(&mut u.query_errors, diagnostics),
-            take(&mut u.bodies), take(&mut u.old_bodies), take(&mut u.coro_rir), take(&mut u.ctfe_fn_bodies));
-        crate::run::set_diagnostics(u.tcx.dcx.clone());
-        relax_session::memo_local::retire_all();
+        let old = (old_prog, old_tcx, old_front, rest, live, replace(&mut *cycle, Arc::new(next)));
         gate.state.store(HydrateState::Deferred as u8, Ordering::Release);
         drop(write);
         Some(old)
@@ -503,12 +610,7 @@ pub(crate) unsafe fn retire_pool_front(up: *mut Unit, gate: &HydrateGate, genera
     let Some(old) = retired else { return false };
     old.2.retire_memos();
     drop(old);
-    drop_compile_memos();
-    relax_types::tcx::drop_process_memos();
-    crate::program::drop_shared_std();
-    crate::pool::retire_idle();
-    crate::pack::release_resident();
-    crate::memstat::release_unused_heap_pages();
+    release_front_memory();
     true
 }
 
@@ -522,6 +624,43 @@ pub(super) enum Front {
 /// A staged build keeps the emitter's mask. The cache supplies no new mask
 /// when it resolves a reachable slot from an existing record.
 pub(crate) type StagedCode = (Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, Option<u64>);
+
+/// Runs `job(0..jobs)` on up to `threads` pool threads. The owner keeps serving (constants for type
+/// checks, back ends' finishes) until all are done.
+fn off_owner(jobs: usize, threads: usize, job: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let finished = std::sync::atomic::AtomicUsize::new(0);
+    let helpers = threads.max(1).min(jobs);
+    crate::pool::scope(|sc| {
+        for _ in 0..helpers {
+            sc.spawn(|| {
+                // counted when this helper is done, also if it panics (the owner waits for all)
+                struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::Release);
+                        owner::wake();
+                    }
+                }
+                let _done = Done(&finished);
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= jobs { break; }
+                    job(k);
+                }
+            });
+        }
+        // the scope's join does not wait
+        owner::pump_wait(&|| finished.load(Ordering::Acquire) == helpers);
+    });
+}
+
+/// A panicked back end's build error.
+fn back_end_panic(p: &(dyn std::any::Any + Send), name: impl FnOnce() -> String) -> String {
+    if let Some(fatal) = p.downcast_ref::<crate::infer::diagnostics::FatalError>() { return fatal.0.clone(); }
+    let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
+    format!("internal compiler error in {}: {} -- Relax bug, report it", name(), msg)
+}
 
 /// Hot reload: builds a set of slots with the unit lock held only for their front ends (type
 /// check + lowering); optimisation and code generation run with the lock released, on up to
@@ -537,8 +676,7 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
     // fronts, under the lock; each front's slots go in flight at once (no other thread starts
     // them meanwhile). A later front of this batch that inlines one of them does not wait for it
     // (wait_inflight skips BATCH_FLIGHT): its back end starts only after the last front.
-    type Lc = Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)>;
-    let mut work: Vec<(u32, Front, String, Lc)> = Vec::new();
+    let mut work: Vec<(u32, Front, String)> = Vec::new();
     let mut flight: Vec<u32> = Vec::new();
     struct ClearBatch;
     impl Drop for ClearBatch { fn drop(&mut self) { let _ = BATCH_FLIGHT.try_with(|b| b.borrow_mut().clear()); } }
@@ -558,7 +696,7 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                         BATCH_FLIGHT.with(|b| b.borrow_mut().push(x));
                     }
                 }
-                work.push((id, f, u.fns[id as usize].name().to_string(), loop_syms(u, id)));
+                work.push((id, f, u.fns[id as usize].name().to_string()));
             }
             Err(e) => out.push((id, Err(e))),
         }
@@ -572,73 +710,41 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
     // back ends, off the unit (on helper threads; the owner serves requests meanwhile)
     type Digest = Option<std::sync::Arc<crate::gate::CodeDigest>>;
     type Built = (u32, Result<(Option<(std::sync::Arc<relax_backend::rir::Func>, Vec<(u32, usize)>, u64)>, Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, u64, Digest), String>, Vec<Deferred>);
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let results: relax_session::sync::Mutex<Vec<Built>> = relax_session::sync::Mutex::new(Vec::new());
-    let work_cells: Vec<relax_session::sync::Mutex<Option<(u32, Front, String, Lc)>>> = work.into_iter().map(|w| relax_session::sync::Mutex::new(Some(w))).collect();
-    let finished = std::sync::atomic::AtomicUsize::new(0);
-    let helpers = threads.max(1).min(work_cells.len().max(1));
-    crate::pool::scope(|sc| {
-        for _ in 0..helpers {
-            sc.spawn(|| {
-                // counted when this helper is done, also if it panics (the owner waits for all)
-                struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
-                impl Drop for Done<'_> {
-                    fn drop(&mut self) {
-                        self.0.fetch_add(1, Ordering::Release);
-                        owner::wake();
-                    }
+    let work_cells: Vec<relax_session::sync::Mutex<Option<(u32, Front, String)>>> = work.into_iter().map(|w| relax_session::sync::Mutex::new(Some(w))).collect();
+    off_owner(work_cells.len(), threads, |k| {
+        let Some((id, front, name)) = work_cells[k].lock().unwrap().take() else { return };
+        let _census_context = relax_codegen::exec_census::Context::new(census_unit, false);
+        let _cost = relax_codegen::fncost::Record::new(id, 0, "ahead");
+        relax_codegen::fncost::name(id, &name);
+        let mut done: Vec<Deferred> = Vec::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+            let t0 = cpu_ns();
+            let (rir, opt) = match front {
+                Front::Codegen(r) => (r, None),
+                Front::Opt(p, prep_ns) => {
+                    let (f, inl) = optimize_tree(options, id, p, &mut done)?;
+                    let f = std::sync::Arc::new(f);
+                    let ns = cpu_ns() - t0 + prep_ns;
+                    (f.clone(), Some((f, inl, ns)))
                 }
-                let _done = Done(&finished);
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    if k >= work_cells.len() {
-                        break;
-                    }
-                    let Some((id, front, name, lc)) = work_cells[k].lock().unwrap().take() else { continue };
-                    let _census_context = relax_codegen::exec_census::Context::new(census_unit, false);
-                    let _cost = relax_codegen::fncost::Record::new(id, 0, "ahead");
-                    relax_codegen::fncost::name(id, &name);
-                    let mut done: Vec<Deferred> = Vec::new();
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
-                        let t0 = cpu_ns();
-                        let (rir, opt) = match front {
-                            Front::Codegen(r) => (r, None),
-                            Front::Opt(p, prep_ns) => {
-                                let (f, inl) = optimize_tree(options, id, p, &mut done)?;
-                                let f = std::sync::Arc::new(f);
-                                let ns = cpu_ns() - t0 + prep_ns;
-                                (f.clone(), Some((f, inl, ns)))
-                            }
-                        };
-                        let cg = tier0_codegen_rir(options, &rir, fold, rotate);
-                        crate::wasm_export::capture(export_unit, id, &cg);
-                        let cg = with_loop_counters(cg, lc);
-                        let e = &env;
-                        let env = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: e.opt_regs && !rir.baseline, syms: e.syms, sym_class: e.sym_class, near: e.near };
-                        let c = {
-                            let _arena = crate::zone_alloc::job("ahead back end", session.runtime.burst_arena);
-                            copied_out(compile_for_slots(options, &cg, &env, None)?)
-                        };
-                        note_frame(id, c.frame_size, slot_bytes(&cg), false);
-                        dump_o1(&cg, &c);
-                        // (live sessions: the digest of what this code was built from goes with it)
-                        let digest = crate::gate::keeping().then(|| crate::gate::of_func(&rir));
-                        Ok((opt, c.code, c.pc_map, c.relocs, c.used_features, digest))
-                    }));
-                    let r = match r {
-                        Ok(r) => r,
-                        Err(p) => {
-                            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
-                            Err(if let Some(fatal) = p.downcast_ref::<crate::infer::diagnostics::FatalError>() { fatal.0.clone() } else { format!("internal compiler error in {}: {} -- Relax bug, report it", name, msg) })
-                        }
-                    };
-                    results.lock().unwrap().push((id, r, done));
-                }
-            });
-        }
-        // the helpers are pure: the owner keeps serving (constants for type checks, back ends'
-        // finishes) until all are done, then the scope's join does not wait
-        owner::pump_wait(&|| finished.load(Ordering::Acquire) == helpers);
+            };
+            let cg = tier0_codegen_rir(options, &rir, fold, rotate);
+            crate::wasm_export::capture(export_unit, id, &cg);
+            let e = &env;
+            let env = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: e.opt_regs && !rir.baseline(), syms: e.syms, sym_class: e.sym_class, near: e.near };
+            let c = {
+                let _arena = crate::zone_alloc::job("ahead back end", session.runtime.burst_arena);
+                copied_out(compile_for_slots(options, &cg, &env, None)?)
+            };
+            note_frame(id, c.frame_size, slot_bytes(&cg), false);
+            dump_o1(&cg, &c);
+            // (live sessions: the digest of what this code was built from goes with it)
+            let digest = crate::gate::keeping().then(|| crate::gate::of_func(&rir));
+            Ok((opt, c.code, c.pc_map, c.relocs, c.used_features, digest))
+        }));
+        let r = r.unwrap_or_else(|p| Err(back_end_panic(&*p, || name.clone())));
+        results.lock().unwrap().push((id, r, done));
     });
     // results (unit)
     for (id, r, done) in results.into_inner().unwrap() {
@@ -664,10 +770,12 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                         store_rir(up, id, f, inl, ns, RIR_OWN);
                     }
                 }
-                if let Some(d) = digest {
-                    let u = &mut *up;
-                    crate::zone_alloc::kept_with(|| u.built_digests.insert(id, d));
-                }
+                let u = &mut *up;
+                crate::zone_alloc::kept_with(|| match digest {
+                    Some(digest) => { u.built_digests.insert(id, PatchBuild { digest, direct: None }); }
+                    // (an earlier direct build of this patch is not this code)
+                    None => { u.built_digests.remove(&id); }
+                });
                 out.push((id, Ok((code, map, relocs, Some(used_features)))));
             }
             Err(e) => out.push((id, Err(e))),
@@ -675,6 +783,112 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
     }
     end_flight(up, &flight);
     out
+}
+
+/// Hot reload: builds a set of slots for their install as one patch group, each once, at the tier
+/// it stays at: O3, or baseline code for a cold one. The owner lowers them and the callees they may
+/// copy (`fronts`: the edit's, for all its batches); the rest runs off it on up to `threads` threads, as in `compile_batch_off_lock`, which
+/// takes the slots no static O3 build is for: a body the borrow checker did not pass (baseline
+/// code until its verdict), a twin and a probed fn.
+pub(crate) unsafe fn compile_batch_direct_o3(up: *mut Unit, ids: &[u32], threads: usize, fronts: &mut PatchFronts) -> Vec<(u32, Result<StagedCode, String>)> {
+    let u = &*up;
+    if u.tier1.is_none() || crate::coverage::on() || crate::wasm_export::enabled() {
+        return compile_batch_off_lock(up, ids, threads);
+    }
+    let (mut direct, mut tiered): (Vec<u32>, Vec<u32>) = ids.iter().partition(|&&id| {
+        let f = &u.fns[id as usize];
+        !matches!(f.key(), FnKey::Plain(_) | FnKey::Ctfe(_) | FnKey::Sandbox(_)) && !f.is_instrumented(Ordering::Acquire) && u.certified(id)
+    });
+    // The callees the last builds of these slots called or copied are likely to be wanted again: they
+    // are fronted beside the slots, whose own fronts can take as long as all of theirs.
+    let mut ahead = direct.clone();
+    if threads > 1 {
+        let known = |id: u32| u.fact_deps.inlined_of(id).iter().chain(u.fns[id as usize].meta().calls.iter()).copied();
+        let mut seen: crate::fxhash::HashSet<u32> = direct.iter().copied().collect();
+        let callees: Vec<u32> = direct.iter().flat_map(|&id| known(id).chain(u.fact_deps.inlined_of(id).iter().flat_map(|&c| known(c))))
+            .filter(|&c| seen.insert(c)).collect();
+        ahead.extend(callees.into_iter().filter(|&c| PatchFronts::wanted(&mut *up, c)));
+    }
+    front_off_owner(up, &ahead, &|turn| turn(), &|n, job| off_owner(n, threads, job));
+    let mut out = Vec::new();
+    direct.retain(|&id| {
+        let t0 = cpu_ns();
+        let r = front_guarded(up, id, || fronts.lower(up, id));
+        crate::gate::note_lowering(cpu_ns().saturating_sub(t0));
+        match r {
+            Ok(true) => return true,
+            Ok(false) => tiered.push(id),
+            Err(e) => {
+                let u = &mut *up;
+                u.reload_errors.insert(id);
+                u.fns[id as usize].meta_mut().build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
+                out.push((id, Err(e)));
+            }
+        }
+        false
+    });
+    crate::reload::trace_sub("direct_lower");
+    let work: Vec<_> = fronts.targets(up, &direct, &|n, job| off_owner(n, threads, job)).into_iter()
+        .map(|(id, target)| relax_session::sync::Mutex::new(Some((id, target, (&*up).fns[id as usize].name().to_string())))).collect();
+    // (one nothing took: a later edit's build would find it out of date)
+    let unused = {
+        let mut lowered = (&*up).front.lowered.lock().unwrap_or_else(|e| e.into_inner());
+        ahead.iter().filter_map(|id| if matches!(lowered.get(id), Some(LoweredState::Ready(_))) { lowered.remove(id) } else { None }).collect::<Vec<_>>()
+    };
+    drop(unused);
+    crate::reload::trace_sub("direct_candidates");
+    let flight: Vec<u32> = work.iter().filter_map(|w| w.lock().unwrap().as_ref().map(|w| w.0))
+        .filter(|&id| !(&*up).fns[id as usize].is_inflight(Ordering::Acquire)).collect();
+    for &id in &flight { begin_flight(up, id, owner::owner_tid(), &[id]); }
+    let session = unit_session(up);
+    let unit = up as usize;
+    let census_unit = (&*up).front.census_id;
+    let results = relax_session::sync::Mutex::new(Vec::new());
+    off_owner(work.len(), threads, |k| {
+        let Some((id, target, name)) = work[k].lock().unwrap().take() else { return };
+        let _census_context = relax_codegen::exec_census::Context::new(census_unit, false);
+        let _cost = relax_codegen::fncost::Record::new(id, 1, "O3");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _arena = crate::zone_alloc::job("live edit O3", session.runtime.burst_arena);
+            // (RELAX_DUMP only. The owner may serve a load or a commit while this builds)
+            let pos_str = |pos| {
+                let _front = front_read("live edit dump");
+                // SAFETY: the owner waits for this build, so the unit outlives it; the read lock
+                // keeps the program's files as they are.
+                unsafe { (&*(unit as *mut Unit)).pos_str(relax_backend::rir::pos_file(pos), pos as u32) }
+            };
+            target.build(&session.options, id, &pos_str)
+                .map_err(|e| crate::zone_alloc::copy_out(|| e.clone()))
+        }));
+        let r = r.unwrap_or_else(|p| Err(back_end_panic(&*p, || name)));
+        results.lock().unwrap().push((id, r));
+    });
+    for (id, r) in results.into_inner().unwrap() {
+        out.push((id, r.map(|body| note_direct_build(&mut *up, body))));
+    }
+    end_flight(up, &flight);
+    crate::reload::trace_sub("direct_o3");
+    if !tiered.is_empty() { out.extend(compile_batch_off_lock(up, &tiered, threads)); }
+    out
+}
+
+/// What a direct build stands on goes on record (a later edit of a body it copied, or asked
+/// whether it unwinds, builds it again), and its tier with it to its install.
+fn note_direct_build(u: &mut Unit, body: cache_target::TargetBaseline) -> StagedCode {
+    let id = body.slot;
+    note_frame(id, body.compiled.frame_size, 0, true);
+    note_body_deps(u, id, body.inlined.iter().copied().chain(body.nounwind.iter().filter(|x| x.1).map(|x| x.0)));
+    u.fact_deps.record_inlined(id, body.inlined.iter().copied());
+    u.fact_deps.record_nounwind(id, body.nounwind.iter().filter(|x| x.1).map(|x| x.0));
+    u.record_unverified_inlines(id, &[]);
+    for &c in &body.inlined {
+        u.exec_event(c, "inline");
+        if c != id { note_inlined_copy(u, c, id); }
+    }
+    let tier = if body.cold { tier::BASELINE } else { tier::O3 };
+    crate::zone_alloc::kept_with(|| u.built_digests.insert(id, PatchBuild { digest: body.digest, direct: Some((tier, body.inlined.as_slice().into(), body.nounwind.as_slice().into())) }));
+    let c = body.compiled;
+    (c.code, c.pc_map, c.relocs, Some(c.used_features))
 }
 
 /// A deferred inline candidate's upgrade of baseline (or SPEC-V unverified) RIR to normal RIR
@@ -694,7 +908,7 @@ pub(super) unsafe fn split_upgrade(up: *mut Unit, id: u32) -> Option<Prep> {
     if !upgradable(r) || f.is_building() || f.is_inflight(Ordering::Acquire) || f.meta().build_err.is_some() {
         return None;
     }
-    if r.plain_calls || !f.is_d3_lowered(Ordering::Relaxed) && u.disjoint_checks(id).is_some() || matches!(*f.key(), FnKey::Sandbox(_)) {
+    if r.plain_calls() || !f.is_d3_lowered(Ordering::Relaxed) && u.disjoint_checks(id).is_some() || matches!(*f.key(), FnKey::Sandbox(_)) {
         let _ = build_rir_mode(up, id, RirMode::Normal);
         return None;
     }
@@ -775,6 +989,12 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
     if let Some(e) = &(&*up).fns[id as usize].meta().build_err {
         return Err(e.to_string());
     }
+    front_guarded(up, id, || prepare_rir_from(up, id, true, None, mode)).map(|(p, ns)| Front::Opt(p, ns))
+}
+
+/// Runs slot `id`'s front as its open build: the builds an unwind leaves open are closed, and an
+/// internal error is the slot's build error.
+pub(super) unsafe fn front_guarded<T>(up: *mut Unit, id: u32, front: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     begin_build(up, id)?;
     let depth0 = BUILD_STACK.try_with(|s| s.borrow().len()).unwrap_or(0);
     let child0 = BUILD_CHILD.try_with(|c| c.borrow().len()).unwrap_or(0);
@@ -783,7 +1003,7 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
     install_ice_hook();
     crate::lifeline::clear_panic_at();
     let scope = IceScope::enter();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, None, mode)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(front));
     drop(scope);
     if r.is_err() {
         let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
@@ -799,8 +1019,7 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
     end_build(up, id);
     let u = &mut *up;
     match r {
-        Ok(Ok((p, ns))) => Ok(Front::Opt(p, ns)),
-        Ok(Err(e)) => Err(e),
+        Ok(r) => r,
         Err(p) if p.is::<crate::preempt::OwnerBusy>() || p.is::<crate::preempt::PublishBail>() => std::panic::resume_unwind(p),
         Err(p) => {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
@@ -818,7 +1037,9 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
 pub(super) enum SplitKind {
     Demand,
     Spec,
-    Startup,
+    /// (tests) A speculative build whose staged code holds its cache record for the first call.
+    #[cfg(all(test, unix))]
+    Held,
 }
 
 /// A split compile's back end: inlining, optimisation and code generation of a front's result.
@@ -835,8 +1056,6 @@ pub(crate) struct BackWork {
     pub(super) env: x64::Env,
     pub(super) fold: bool,
     pub(super) rotate: bool,
-    /// the code counts its loops (loop_syms)
-    pub(super) lc: Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)>,
     pub(super) session: std::sync::Arc<crate::Session>,
     pub(super) name: String,
     /// wall ns when the front ended (SPLIT_NS)
@@ -864,43 +1083,6 @@ pub(crate) enum Begin {
     Back(BackWork),
 }
 
-/// What `link_cached_ahead_on_owner` did with a slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkCached {
-    /// its stored code waits for its first call
-    Linked,
-    /// it has code, or code that waits, already
-    AlreadyDone,
-    /// the cache verifies its entries: the slot is built (spec_build)
-    Verify,
-    /// the cache has no entry that still links
-    Missed,
-}
-
-/// (owner) The code a disk-cache lookup of slot `id` just returned, left for the slot's first call
-/// as run-ahead O3 leaves it (LinkedAhead: what a link does to the tiering waits for that call),
-/// and counted (AO_CACHED). `split_begin`'s and `link_cached_ahead_on_owner`'s.
-pub(super) unsafe fn store_linked_ahead_spec(up: *mut Unit, id: u32, code: Vec<u8>, map: PcMap, crelocs: Vec<relax_backend::rir::RelocAt>) {
-    let u = &mut *up;
-    let Some(c) = u.cache.as_mut() else { return };
-    let (digest, o2, provisional) = (c.last_digest.take(), std::mem::take(&mut c.last_o2), c.last_provisional.take());
-    let callees = std::mem::take(&mut c.last_callees);
-    let kept = std::mem::take(&mut c.last_kept);
-    let tier1 = c.last_tier1.take().map(|inlined| (inlined, kept));
-    if u.fns[id as usize].meta().spec.is_none() {
-        u.reload_specs.insert(id);
-        let mut sc = SpecCode::linked(&code, map, &crelocs);
-        sc.digest = digest;
-        sc.deferred = Some(crate::zone_alloc::slots_with(|| Box::new(LinkedAhead { callees, tier1, o2, provisional })));
-        u.fns[id as usize].meta_mut().spec = Some(sc);
-        u.fns[id as usize].meta_mut().spec_state = 1;
-        u.exec_note(id, crate::exec_profile::SPEC);
-        let session = crate::jit::unit_session(up);
-        note_spec_built(&session.options, &*up, id);
-        AHEAD_O3_STATS[AO_CACHED].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 /// A speculative lookup either returns code to stage or installs a stored alias on the
 /// owner. Both callers check the slot after lookup since a relocation may also install it.
 unsafe fn spec_cache_lookup(up: *mut Unit, id: u32) -> Option<crate::cache::LinkedCode<PcMap>> {
@@ -922,32 +1104,6 @@ unsafe fn spec_cache_lookup(up: *mut Unit, id: u32) -> Option<crate::cache::Link
     code
 }
 
-/// (owner, inside `publish_or_bail`) Links slot `id` from the disk cache and leaves the code for
-/// its first call, without a build of its own (run-ahead O3's batch: ahead_o3_step_and_link_batch).
-/// A link may reach what a publish may not run (a static's initializer the cache has no value
-/// for): that bails, and the caller's `catch_unwind` sees the `PublishBail`.
-pub(crate) unsafe fn link_cached_ahead_on_owner(up: *mut Unit, id: u32) -> LinkCached {
-    owner::forbid_in_strict_publish("a warm-cache link", id);
-    {
-        let u = &*up;
-        let f = &u.fns[id as usize];
-        if f.is_compiled() || f.meta().spec.is_some() {
-            return LinkCached::AlreadyDone;
-        }
-        let Some(c) = u.cache.as_ref() else { return LinkCached::Missed };
-        if matches!(c.mode, crate::cache::Mode::Verify) {
-            return LinkCached::Verify;
-        }
-    }
-    let r = spec_cache_lookup(up, id);
-    if (&*up).fns[id as usize].is_compiled() {
-        return LinkCached::AlreadyDone;
-    }
-    let Some((code, map, crelocs)) = r else { return LinkCached::Missed };
-    store_linked_ahead_spec(up, id, code, map, crelocs);
-    LinkCached::Linked
-}
-
 /// The front of a split compile of slot `id` (unit call, outermost): the disk cache first for a
 /// speculative build, then type check + lower (+ inline candidates' fronts); the slot and its
 /// deferred candidates are in flight until `split_finish`.
@@ -955,7 +1111,7 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
     split_begin_as(up, id, if spec { SplitKind::Spec } else { SplitKind::Demand })
 }
 
-unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
+pub(super) unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
     let spec = kind != SplitKind::Demand;
     let _why = why_compile(&*up, id);
     cost_name(up, id);
@@ -965,24 +1121,11 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
     if kind == SplitKind::Spec {
         let r = spec_cache_lookup(up, id);
         if (&*up).fns[id as usize].is_compiled() { return Begin::Done(Split::Spec); }
-        let ahead = r.is_some() && ahead_o3_builds_first_code(up, id) && !(&*up).cache.as_ref().is_some_and(|c| matches!(c.mode, crate::cache::Mode::Verify));
-        if ahead {
-            if let Some((code, map, crelocs)) = r {
-                store_linked_ahead_spec(up, id, code, map, crelocs);
-            }
-            return Begin::Done(Split::Spec);
-        }
         if let Some((code, map, crelocs)) = r {
             let u = &mut *up;
-            let callees = u.cache.as_mut().map(|c| std::mem::take(&mut c.last_callees)).unwrap_or_default();
             let t1 = u.cache.as_mut().and_then(|c| c.last_tier1.take());
             let kept = u.cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default();
             let digest = u.cache.as_mut().and_then(|c| c.last_digest.take());
-            if u.cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)) {
-                o2_cached(up, id);
-            }
-            linked_provisional(up, id);
-            let u = &mut *up;
             if !u.fns[id as usize].is_compiled() && u.fns[id as usize].meta().spec.is_none() {
                 // cached O3 code: no call counter once installed, inlined slots know it
                 if let Some(inl) = &t1 {
@@ -990,16 +1133,14 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
                 }
                 twin_stored(up, id, t1.is_some());
                 let u = &mut *up;
-                // a seeded slot (spec_seed: the previous run's manifest -- code that ran there)
+                // a seeded slot (PoolSeed::reserve: code that ran there)
                 // is installed now, as its first call would: that call then finds it ready instead
                 // of installing it on the UI thread (JITLOOP-B: an app's warm Play installed
                 // ~24k staged links there, 1.2 s of UI blocks)
-                if u.fns[id as usize].is_baseline_hint(Ordering::Relaxed) {
+                // (as is a base that runs its twin's code: it has no first call to install it at)
+                if u.fns[id as usize].is_baseline_hint(Ordering::Relaxed) || u.fns[id as usize].is_borrowed() {
                     u.exec_note(id, crate::exec_profile::SPEC);
                     install_spec(up, id, code, SpecMap::Linked(map), crelocs, digest, None);
-                    let u = &mut *up;
-                    let d = u.fns[id as usize].meta().spec_depth;
-                    spec_enqueue_cached(up, &callees, d);
                     return Begin::Done(Split::Spec);
                 }
                 u.reload_specs.insert(id);
@@ -1010,9 +1151,6 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
                 u.exec_note(id, crate::exec_profile::SPEC);
                 note_spec_built(options, &*up, id);
             }
-            let u = &mut *up;
-            let d = u.fns[id as usize].meta().spec_depth;
-            spec_enqueue_cached(up, &callees, d);
             return Begin::Done(Split::Spec);
         }
     }
@@ -1029,29 +1167,8 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
         Err(e) => return Begin::Done(Split::Failed(e)),
     };
     let mut slots = vec![id];
-    if let Front::Codegen(rir) = &front {
-        if !spec && cold_start_front(&(&*up).front) {
-            SPEC_OUTCOMES[1].fetch_add(1, Ordering::Relaxed);
-            startup_calls(&mut *up, id, rir, &[]);
-        }
-    }
     if let Front::Opt(p, _) = &front {
         deferred_slots(p, &mut slots);
-        // the callees go to the speculative workers now, not after this back end: the ones
-        // O1 will inline (ready or deferred candidates) are left out
-        let mut skip: Vec<u32> = p.callees.iter().map(|x| x.0).collect();
-        skip.extend(p.deferred.iter().map(|x| x.0));
-        let depth = if spec { (&*up).fns[id as usize].meta().spec_depth } else { 0 };
-        if !spec && cold_start_front(&(&*up).front) {
-            // Only a demanded caller starts its callees. Its eventual install
-            // records the root for the post-present policy.
-            startup_calls(&mut *up, id, &p.func, &skip);
-        } else if kind != SplitKind::Startup && (!pipelined() || !defer_startup_root(up, id, depth)) {
-            let _ph = rt_ph(1);
-            if !(spec && ahead_o3_builds_first_code(up, id)) {
-                spec_enqueue_calls(up, id, &p.func, &skip, depth);
-            }
-        }
     }
     let _ph = rt_ph(2);
     // (its back end runs on the thread the front is served for)
@@ -1073,7 +1190,6 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
             r.cpu[0] += c1 - c0;
         });
     }
-    let lc = loop_syms(u, id);
     let memo = bmemo::worthy(u, id);
     let record_pc = u.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::ReadOnly
         && (c.pool_backend() == crate::cache::PoolBackendMode::LegacyV1 || !u.immutable_dispatch())
@@ -1083,7 +1199,7 @@ unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
     if !reserve_flight(up, id, holder, &slots, kind) {
         std::panic::resume_unwind(Box::new(crate::preempt::PublishBail { what: "demand", slots: Vec::new(), builds: Vec::new(), flight: None }));
     }
-    Begin::Back(BackWork { id, capture_unit, kind, front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo, record_pc })
+    Begin::Back(BackWork { id, capture_unit, kind, front, slots, epoch, env, fold, rotate, session, name, w1, memo, record_pc })
 }
 
 impl BackWork {
@@ -1115,7 +1231,7 @@ impl BackWork {
             }
             BACK_ENDS_HELD.fetch_sub(1, Ordering::SeqCst);
         }
-        let BackWork { id, capture_unit, kind, mut front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo: worthy, record_pc } = self;
+        let BackWork { id, capture_unit, kind, mut front, slots, epoch, env, fold, rotate, session, name, w1, memo: worthy, record_pc } = self;
         let spec = kind != SplitKind::Demand;
         let options = &session.options;
         let runtime = &session.runtime;
@@ -1131,9 +1247,9 @@ impl BackWork {
             if let Front::Opt(p, _) = &mut front {
                 if worthy && bmemo::on(options) {
                     let a = now();
-                    let k = bmemo::key(id, p, (fold, rotate, env.opt_regs, lc.is_some(), epoch));
+                    let k = bmemo::key(id, p, (fold, rotate, env.opt_regs, epoch));
                     let b = now();
-                    let hit = bmemo::lookup(&k, p, lc.map(|x| x.0));
+                    let hit = bmemo::lookup(&k, p);
                     let c = now();
                     bmemo::STATS[4].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
                     bt[0] += b - a;
@@ -1188,16 +1304,15 @@ impl BackWork {
             let t1 = cpu_ns();
             let cg = tier0_codegen_rir(options, &rir, fold, rotate);
             crate::wasm_export::capture(capture_unit, id, &cg);
-            let cg = with_loop_counters(cg, lc);
             let mut env = env;
-            env.opt_regs &= !rir.baseline;
-            compile_watch(Some((&format!("codegen {}", cg.name), relax_codegen::opt::inst_count(&cg))));
+            env.opt_regs &= !rir.baseline();
+            compile_watch(Some((&format!("codegen {}", cg.name()), relax_codegen::opt::inst_count(&cg))));
             let mps = crate::memstat::peak_start();
             let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || {
                 let _arena = crate::zone_alloc::job("back-end job", runtime.burst_arena);
                 compile_for_slots(options, &cg, &env, None).map(copied_out)
             });
-            crate::memstat::note_big("codegen", &cg.name, mps, || cg_shape(&cg));
+            crate::memstat::note_big("codegen", cg.name(), mps, || cg_shape(&cg));
             compile_watch(None);
             let c = c?;
             let a = now();
@@ -1223,7 +1338,7 @@ impl BackWork {
             let a = now();
             if let Some((k, prep)) = memo {
                 let done = std::mem::take(&mut done_out);
-                bmemo::store(k, prep, &mut opt, &c.code, &c.pc_map, &c.relocs, c.used_features, t2 - t1, &done, frame, t2 - t0, lc.map(|x| x.0));
+                bmemo::store(k, prep, &mut opt, &c.code, &c.pc_map, &c.relocs, c.used_features, t2 - t1, &done, frame, t2 - t0);
                 done_out = done;
             }
             let b = now();
@@ -1321,38 +1436,34 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
             COMPILED_FNS.fetch_add(1, Ordering::Relaxed);
             if !u.aux { jit_obs().inc_fns_compiled(1); }
             crate::boot_stats::fn_installed(id, u.aux, code.len());
-            if spec {
+            if spec && u.fns[id as usize].is_borrowed() && !CHECK_FIRST.load(Ordering::Relaxed) {
+                // It runs its twin's code: no first call reaches its stub to install a staged copy.
+                u.exec_note(id, crate::exec_profile::SPEC);
+                install_compiled_owned(up, id, code.into(), map, relocs.into(), Some(used_features), pc);
+                Split::Spec
+            } else if spec {
                 // The slot owns the staged copy. Move the original buffers into
                 // the pending cache record, which may outlive that slot's code.
                 let f = &u.fns[id as usize];
                 let staged = f.meta().spec.is_none().then(|| SpecCode::fresh(&code, &map, &relocs, used_features, f));
-                let ahead = ahead_o3_builds_first_code(up, id);
-                let startup = kind == SplitKind::Startup;
-                let mut held = None;
-                if let Some(c) = u.cache.take() {
+                let record = u.cache.take().and_then(|c| {
                     let p = c.defer_record(u, id, code, relocs, map, used_features, pc);
                     u.cache = Some(c);
-                    if let Some(p) = p {
-                        if ahead || startup {
-                            held = Some(crate::zone_alloc::slots_with(|| std::sync::Arc::new(p)));
-                        } else {
-                            u.defer_cache_record(p);
-                        }
-                    }
-                }
+                    p
+                });
+                let held = record.and_then(|p| match kind {
+                    #[cfg(all(test, unix))]
+                    SplitKind::Held => Some(crate::zone_alloc::slots_with(|| std::sync::Arc::new(p))),
+                    _ => { u.defer_cache_record(p); None }
+                });
                 let u = &mut *up;
                 if let Some(mut sc) = staged {
                     u.reload_specs.insert(id);
                     sc.held = held;
                     u.fns[id as usize].meta_mut().spec = Some(sc);
                     u.fns[id as usize].meta_mut().spec_state = 1;
-                    if startup && cold_start_front(&u.front) { startup_spec_staged(id); }
                     u.exec_note(id, crate::exec_profile::SPEC);
                     note_spec_built(options, &*up, id);
-                    let d = u.fns[id as usize].meta().spec_depth;
-                    if !ahead && !startup {
-                        spec_enqueue(up, id, d);
-                    }
                 }
                 Split::Spec
             } else {
@@ -1366,31 +1477,6 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
         Err(_) if spec => Split::Spec,
         Err(e) => Split::Installed(install_error(up, id, &e)),
     }
-}
-
-thread_local! {
-    static STARTUP_JOB: std::cell::Cell<Option<(usize, u32)>> = const { std::cell::Cell::new(None) };
-}
-
-/// Keep run_spec's normal lifetime and error guards. Only this worker's
-/// matching request uses the startup policy, even if its check crosses present.
-pub(super) fn with_startup_spec<R>(unit: usize, id: u32, work: impl FnOnce() -> R) -> R {
-    struct Restore(Option<(usize, u32)>);
-    impl Drop for Restore {
-        fn drop(&mut self) { STARTUP_JOB.set(self.0); }
-    }
-    let _restore = Restore(STARTUP_JOB.replace(Some((unit, id))));
-    let _no_init = WantConsts(WANT_CONSTS.with(|w| w.replace(false)));
-    work()
-}
-
-pub(super) fn startup_spec_job(unit: usize, id: u32) -> bool {
-    STARTUP_JOB.get() == Some((unit, id))
-}
-
-/// Includes inline candidates of the current speculative preparation.
-pub(super) fn in_startup_spec(u: &Unit) -> bool {
-    STARTUP_JOB.get().is_some_and(|(unit, _)| unit == u as *const Unit as usize)
 }
 
 /// A speculative build of slot `id` driven from a background thread (rules I-PUB, I-PURE): its
@@ -1410,95 +1496,34 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
     // a slot with a stored code entry links it (split_begin looks the disk cache up first): its
     // type check and lowering are not made ahead. One whose entry no longer links (a dependency
     // was edited) needs its front in the take, which bails for it (take_prefronted).
-    let startup = startup_spec_job(up as usize, id);
-    let front = if startup {
-        if !cold_start_front(&(&*up).front) { return true; }
-        // run_spec just checked and lowered this slot. An empty store cannot link it.
-        // Leave an unfinished front for demand instead of making the owner run it.
-        if demand_claimed(up as usize, id) {
-            SPEC_OUTCOMES[if owner::request_waiting() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        let front = (&*up).front.clone();
-        if !matches!(front.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&id), Some(LoweredState::Ready(_)))
-            && !front.leaf_lowerings.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
-            SPEC_OUTCOMES[4].fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        front
-    } else {
-        let Some((front, stored)) = owner::publish(|| fresh(up).then(|| {
-            let u = &mut *up;
-            let stored = u.has_stored_entry(id) || u.cache.as_ref().is_some_and(|c| c.has_stored_alias(u, id));
-            (u.front.clone(), stored)
-        })) else { return true };
-        if !stored { prefront_slot(&front, id); }
-        front
-    };
+    let Some((front, stored)) = owner::publish(|| fresh(up).then(|| {
+        let u = &mut *up;
+        let stored = u.has_stored_entry(id) || u.cache.as_ref().is_some_and(|c| c.has_stored_alias(u, id));
+        (u.front.clone(), stored)
+    })) else { return true };
+    if !stored { prefront_slot(&front, id); }
     let begin = || {
-        if startup && (!cold_start_front(&front) || owner::main_waiting() || owner::request_waiting()
-            || demand_claimed(up as usize, id)) {
-            SPEC_OUTCOMES[5].fetch_add(1, Ordering::Relaxed);
-            return Begin::Done(Split::Spec);
-        }
-        if !fresh(up) || !startup && demand_claimed(up as usize, id) {
-            if startup { SPEC_OUTCOMES[6].fetch_add(1, Ordering::Relaxed); }
-            return Begin::Done(Split::Spec);
-        }
+        if !fresh(up) || demand_claimed(up as usize, id) { return Begin::Done(Split::Spec); }
         COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
-        if startup {
-            with_startup_spec(up as usize, id, || split_begin_as(up, id, SplitKind::Startup))
-        } else {
-            split_begin(up, id, true)
-        }
+        split_begin(up, id, true)
     };
-    // Retry once for the exact missing fronts while the owner is free.
-    // Leave initializer requests and further work to demand.
-    let b = if startup {
-        let take = || take_fronts_once(&Tree::default(), false, begin);
-        let mut result = take();
-        if let Err(missing) = &result {
-            let idle = || cold_start_front(&front) && !demand_claimed(up as usize, id)
-                && !owner::main_waiting() && !owner::request_waiting();
-            if missing.what == "front" && !missing.slots.is_empty() && idle() {
-                SPEC_OUTCOMES[26].fetch_add(1, Ordering::Relaxed);
-                let ready = missing.slots.iter().all(|&s| {
-                    if s == id || demand_claimed(up as usize, s) || !idle() { return false; }
-                    let Some(FnKey::Inst(d, args)) = front.slot_keys.get(&s) else { return false };
-                    typeck_ahead(&front, d, args, 0, false, false);
-                    idle() && lower_ahead(&front, s, false) == AF_OK
-                });
-                if ready && idle() {
-                    SPEC_OUTCOMES[27].fetch_add(1, Ordering::Relaxed);
-                    result = take();
-                }
-            }
-        }
-        match result {
-            Ok(b) => Some(b),
-            Err(b) => {
-                SPEC_OUTCOMES[match b.what { "front" => 7, "demand" => 8, "initializer" => 9, _ => 10 }].fetch_add(1, Ordering::Relaxed);
-                spec_dropped(up as usize, id, || format!("startup take deferred for {}", b.what));
-                return true;
-            }
-        }
-    } else {
-        take_prefronted(&front, None, begin)
-    };
+    let b = take_prefronted(&front, begin);
     drop(front);
     match b {
         Some(Begin::Back(w)) => {
             let mut guard = FlightGuard::new(up, w.slots.clone());
             busy::note(busy::SPEC);
-            if startup { SPEC_OUTCOMES[11].fetch_add(1, Ordering::Relaxed); }
             let d = w.run();
-            owner::publish(|| split_finish(up, d, &mut guard));
+            owner::publish(|| {
+                test_compile_panic(up, id);
+                split_finish(up, d, &mut guard)
+            });
             COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
             busy::touch();
             SPEC_BACK_RAN.with(|b| b.set(true));
             true
         }
-        Some(Begin::Done(Split::Failed(e))) if e == YIELDED => startup,
+        Some(Begin::Done(Split::Failed(e))) if e == YIELDED => false,
         Some(Begin::Done(Split::Failed(e))) => {
             spec_dropped(up as usize, id, || format!("its build failed: {e}"));
             true
@@ -1521,6 +1546,23 @@ pub(super) unsafe fn refront_settled(up: *mut Unit, id: u32, needs: bool) -> (bo
         }
     }
     (needs, u.front.clone())
+}
+
+/// Checks and lowers the instances among `slots` on other threads, for the owner's builds of them to
+/// take: most of the work of a front. None of them has a build open. What needs the owner runs in a
+/// turn `on_owner` takes there.
+pub(super) unsafe fn front_off_owner(up: *mut Unit, slots: &[u32], on_owner: &dyn Fn(&mut dyn FnMut()), off_owner: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) {
+    if slots.len() < 2 { return; }
+    let (mut instances, mut front) = (Vec::new(), None);
+    on_owner(&mut || for &id in slots {
+        if !matches!((&*up).fns[id as usize].key(), FnKey::Inst(..)) { continue; }
+        // (an earlier edit's build may have used its front up)
+        front = Some(refront_settled(up, id, true).1);
+        instances.push(id);
+    });
+    if let Some(front) = front.filter(|_| instances.len() > 1) {
+        off_owner(instances.len(), &|k| { prefront_slot_once(&front, instances[k]); });
+    }
 }
 
 /// Rounds of fronts a background build's take may ask for (`take_prefronted`): each round fronts
@@ -1557,8 +1599,9 @@ pub(super) fn fronts_held() -> bool {
     FRONTS_HELD.load(Ordering::SeqCst) != 0
 }
 
+/// Counts a front made off the owner; `t0`: `diag_cpu_ns` as it began.
 pub(super) fn prefront_count(t0: u64) {
-    let ns = cpu_ns() - t0;
+    let ns = diag_cpu_since(t0);
     PREFRONTS[0].fetch_add(1, Ordering::Relaxed);
     PREFRONTS[1].fetch_add(ns, Ordering::Relaxed);
     let k = FRONT_SITE.try_with(|s| s.get()).unwrap_or(0) as usize;
@@ -1601,30 +1644,65 @@ pub(super) fn prefront_slot(front: &FrontShared, id: u32) -> bool {
 }
 
 pub(super) fn prefront_slot_once(front: &FrontShared, id: u32) -> bool {
-    let key = match front.slot_keys.get(&id) {
-        Some(FnKey::Inst(d, args)) => (d, args),
-        Some(FnKey::Closure(..)) => return prefront_closure(front, id),
-        Some(FnKey::Plain(base)) => return prefront_twin(front, id, base),
+    // The desktop directory is append-only. Borrow its key under the read
+    // lowering needs anyway, without copying the instance's arguments.
+    let mut read = front.desktop_parents.get().map(|_| front_read("lower_ahead"));
+    let owned;
+    let key = if let Some(r) = &read {
+        if !front.alive.load(Ordering::Acquire) { return prefront_fail(AF_OTHER); }
+        let u = r.unit_of(front);
+        if id as usize >= u.fns.len() { return prefront_fail(AF_STALE); }
+        u.fns[id as usize].key()
+    } else {
+        let Some(k) = front.slot_keys.get(&id) else { return prefront_fail(AF_NOT_BODY) };
+        owned = k;
+        &owned
+    };
+    let d = match *key {
+        FnKey::Inst(d, _) => d,
+        FnKey::Closure(..) => { drop(read); return prefront_closure(front, id); }
+        FnKey::Plain(base) => { drop(read); return prefront_twin(front, id, base); }
+        // (only a desktop walk takes one: take_desktop_lowered; drop plans and clone/unnamed glue stay on the owner)
+        FnKey::Shim(_) => return match read {
+            Some(read) => prefront_made(front, id, read),
+            None => prefront_fail(AF_NOT_BODY),
+        },
+        FnKey::Glue(kind, _) if !matches!(kind, GLUE_CLONE | GLUE_UNNAMED) && !is_drop_plan_glue(kind) => return match read {
+            Some(read) => prefront_made(front, id, read),
+            None => prefront_fail(AF_NOT_BODY),
+        },
         _ => return prefront_fail(AF_NOT_BODY),
     };
-    let t0 = cpu_ns();
-    if front.ahead.contains_key(&key) { PREFRONTS[4].fetch_add(1, Ordering::Relaxed); }
+    let t0 = diag_cpu_ns();
     let why = {
         let _preemptible = crate::preempt::Preemptible::on();
-        let mut why = AF_OK;
-        // twice at most: a body checked before the declarations were collected again leaves the
-        // map in lower_ahead (stale), and is checked again under the current collection
-        for _ in 0..2 {
-            typeck_ahead(front, key.0, key.1.clone(), 0, false, false);
-            PREFRONTS[2].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
+        let check = || {
+            let start = diag_cpu_ns();
+            check_definition(front, d);
+            if start != 0 { PREFRONTS[2].fetch_add(diag_cpu_since(start), Ordering::Relaxed); }
+        };
+        let ready = ahead_ready(d);
+        if !ready {
+            // A preempted check must be able to give up its last front read.
+            drop(read.take());
+            check();
+        }
+        let mut why = lower_under_read(front, id, true, read);
+        // A hint can outlive a take, a wave or another front. A stale
+        // collection is removed under the claim lock by lower_under_read.
+        if (why == AF_UNCHECKED && ready) || why == AF_STALE {
+            check();
             why = lower_ahead(front, id, true);
-            if why != AF_STALE || front.ahead.contains_key(&key) { break; }
+        } else if ready && t0 != 0 {
+            PREFRONTS[4].fetch_add(1, Ordering::Relaxed);
         }
         why
     };
-    let d = key.0;
     prefront_count(t0);
-    prefronted(id);
+    if t0 != 0 { prefronted(id); }
+    // The claim published this slot. A concurrent desktop take can
+    // consume it at any time and the caller already handles a lost take.
+    if why == AF_OK && front.desktop_parents.get().is_some() { return true; }
     let ok = matches!(front.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&id), Some(LoweredState::Ready(_)));
     if !ok {
         let why = if why == AF_OK { AF_OTHER } else { why };
@@ -1678,7 +1756,10 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
     if !front.alive.load(Ordering::Acquire) { return prefront_fail(AF_OTHER); }
     let u = r.unit_of(front);
     let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
-    if generation.is_some_and(|e| e != epoch) { return prefront_fail(AF_STALE); }
+    let kept = if generation.is_some_and(|e| e != epoch) {
+        if front.desktop_parents.get().is_none() { return prefront_fail(AF_STALE); }
+        None
+    } else { kept };
     // Recording a coroutine's frame layout belongs to build_rir_lowered on the owner.
     if !closure_in_parse(u, cfile, ce) || u.tcx.coroutines.contains(&(cfile, ce)) {
         return prefront_fail(AF_REFUSED);
@@ -1701,9 +1782,8 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
             let missing = !crate::program::take_missing().is_empty();
             match made {
                 Ok(Some(b)) if !missing && b.file == cfile => {
-                    if let Some(parents) = front.desktop_parents.get().filter(|_| b.errors.is_empty() && b.deferred_misses.is_empty()) {
-                        let (generation, shared) = parents.insert_first(parent, (epoch, b));
-                        if generation != epoch || shared.file != cfile { return prefront_fail(AF_STALE); }
+                    if front.desktop_parents.get().is_some() && b.errors.is_empty() && b.deferred_misses.is_empty() {
+                        let Some(shared) = front.share_parent(parent, epoch, b) else { return prefront_fail(AF_STALE) };
                         shared
                     } else { b }
                 }
@@ -1744,7 +1824,46 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
         }
         LowerClaim::start(front, into, &mut pending)
     };
-    let t0 = cpu_ns();
+    lower_claimed(claim, u, into, patch, epoch, body.file, Some(body.clone()), || {
+        let _plain = PlainLower::enter(plain.map(|t| (id, t)));
+        if !ahead_values_ready(u, id, &body) { return Ok(None); }
+        LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
+        lower_checked_body(u, id, &key, &body).map(|(func, _, d3)| Some((func, d3)))
+    })
+}
+
+/// `prefront_slot_once` of a shim or type glue: made from its key alone, with no body to check
+/// and no constant to wait for.
+fn prefront_made(front: &FrontShared, id: u32, read: FrontRead) -> bool {
+    if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(true) { return prefront_fail(AF_NESTED); }
+    let u = read.unit_of(front);
+    let key = u.fns[id as usize].key();
+    let claim = {
+        let mut pending = front.lowered.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = pending.get(&id) {
+            return matches!(state, LoweredState::Ready(_)) || prefront_fail(AF_PENDING);
+        }
+        LowerClaim::start(front, id, &mut pending)
+    };
+    let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
+    lower_claimed(claim, u, id, patch_epoch(), epoch, u.key_file(key), None, || {
+        let Some(func) = u.made_body(id).transpose()? else { return Ok(None) };
+        // Its placeholder for a value the owner has to make is never published.
+        if LOWER_AHEAD_IDS.with(|a| a.borrow().wanted) { lower_ahead_needs_unit(); }
+        Ok(Some((func, false)))
+    })
+}
+
+pub(super) fn is_shape_verify_panic(p: &(dyn std::any::Any + Send)) -> bool {
+    p.downcast_ref::<&str>().is_some_and(|s| s.contains("RELAX_SHAPE_VERIFY"))
+        || p.downcast_ref::<String>().is_some_and(|s| s.contains("RELAX_SHAPE_VERIFY"))
+}
+
+/// Runs `lower` as the lowering ahead of slot `into` that `claim` reserved, and publishes it.
+/// None from `lower`: a value only the owner can make is missing.
+fn lower_claimed(claim: LowerClaim<'_>, u: &Unit, into: u32, patch: u64, epoch: u64, file: u32, body: Option<std::sync::Arc<Body>>,
+    lower: impl FnOnce() -> Result<Option<(relax_backend::rir::Func, bool)>, String>) -> bool {
+    let t0 = diag_cpu_ns();
     let _preemptible = crate::preempt::Preemptible::on();
     let _ = crate::program::take_missing();
     install_ice_hook();
@@ -1752,14 +1871,11 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         LOWERING_AHEAD.with(|a| a.set(true));
         let _guard = LowerAheadGuard;
-        let _plain = PlainLower::enter(plain.map(|t| (id, t)));
-        if !ahead_values_ready(u, id, &body) { return Ok(None); }
-        LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
-        let (mut func, _, d3) = lower_checked_body(u, id, &key, &body)?;
+        let Some((mut func, d3)) = lower()? else { return Ok(None) };
         if !crate::coverage::on() { func.digest = Some(crate::gate::take(&func)); }
         crate::lower::rt_check_notes(u, into, &func);
-        let (callees, consts, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.tls)) });
-        Ok::<_, String>(Some(LoweredAhead { patch, epoch, file: body.file, func, d3, body: Some(body.clone()), callees, consts, tls }))
+        let (callees, consts, reads, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.reads), std::mem::take(&mut a.tls)) });
+        Ok::<_, String>(Some(LoweredAhead { patch, epoch, file, func, d3, body, callees, consts, reads, tls }))
     }));
     drop(scope);
     let missing = !crate::program::take_missing().is_empty();
@@ -1770,7 +1886,7 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
             why = AF_NEEDS_UNIT;
             None
         }
-        Err(p) if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) => {
+        Err(p) if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) || is_shape_verify_panic(&*p) => {
             std::panic::resume_unwind(p);
         }
         Err(p) if !p.is::<crate::preempt::NeedsUnit>() && !crate::preempt::is_cancelled(&*p) => {
@@ -1788,7 +1904,7 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
         }
         Ok(Err(e)) => {
             if ahead_trace() {
-                eprintln!("ahead-lower of closure #{} made nothing: {}", id, e);
+                eprintln!("ahead-lower of #{} made nothing: {}", into, e);
             }
             why = AF_OTHER;
             None
@@ -1807,23 +1923,20 @@ pub(super) fn prefronted(id: u32) {
 /// The take of a background build (rules I-PUB, I-PURE): `take` runs as a publish that may run no
 /// front; a slot it needed a front for is fronted here (`prefront_slot`) and `take` runs again.
 /// A slot is fronted again when its lowering was taken and is needed again (each slot at most
-/// FRONT_TRIES times). `leave_out` (O2 builds): once an inline candidate's front cannot be
-/// made, a last round builds without the candidates that still need fronts (they stay calls,
-/// FRONTS_DONE, as O3's snapshot leaves them out). None: the build bails (a front lowering ahead
+/// FRONT_TRIES times). None: the build bails (a front lowering ahead
 /// cannot make, an initializer, JIT code, a wait; counted in owner::BAILS and, with its cause, in
-/// TAKE_DROP), and is dropped whole. `leave_out`: the O2 build's slot.
+/// TAKE_DROP), and is dropped whole.
 /// Its takes are a build tree's: the build's inline candidates (and the callees its facts read)
 /// are built first, bottom-up, each in its own takes (build_children), and the build is taken
 /// again; such a round is no front round (its depth no longer spends PREFRONT_ROUNDS).
 #[track_caller]
-pub(super) fn take_prefronted<R>(front: &FrontShared, leave_out: Option<u32>, mut take: impl FnMut() -> R) -> Option<R> {
+pub(super) fn take_prefronted<R>(front: &FrontShared, mut take: impl FnMut() -> R) -> Option<R> {
     let mut fronted: Vec<(u32, u8)> = Vec::new();
     let mut why = (TD_ROUNDS, AF_OK, u32::MAX);
-    let mut last = false;
     let mut tree = Tree::default();
     let mut rounds = 0;
     while rounds < PREFRONT_ROUNDS {
-        let r = take_fronts_once(&tree, last, &mut take);
+        let r = take_fronts_once(&tree, &mut take);
         match r {
             Ok(r) => return Some(r),
             Err(b) if b.what == "build" => {
@@ -1838,10 +1951,6 @@ pub(super) fn take_prefronted<R>(front: &FrontShared, leave_out: Option<u32>, mu
                 rounds += 1;
                 if b.slots.is_empty() {
                     why = (match b.what { "front" => TD_NO_SLOT, "initializer" => TD_INITIALIZER, "jit" => TD_JIT, _ => TD_WAIT }, AF_OK, u32::MAX);
-                    break;
-                }
-                // (the last round left out the candidates: what still bails is the root's own)
-                if last {
                     break;
                 }
                 let mut failed = None;
@@ -1867,18 +1976,7 @@ pub(super) fn take_prefronted<R>(front: &FrontShared, leave_out: Option<u32>, mu
                     if front_failed {
                         why = (TD_FRONT, af, s);
                     }
-                    let Some(root) = leave_out else { break };
-                    // (O2 census: the front that sent the build to its last round)
-                    O2_FRONT_FAILS[(s != root) as usize][if front_failed { af } else { AF_OK } as usize].fetch_add(1, Ordering::Relaxed);
-                    if o2_trace() {
-                        let at = if af == AF_NEEDS_UNIT { NEEDS_UNIT_AT.try_with(|a| a.get()).ok().flatten().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default() } else { String::new() };
-                        let whose = if s == root { "own front".to_string() } else {
-                            let kind = match front.slot_keys.get(&s) { Some(FnKey::Inst(..)) => "inst", Some(FnKey::Closure(..)) => "closure", Some(FnKey::Plain(_)) => "twin", Some(FnKey::Ctfe(_)) => "ctfe", Some(FnKey::Glue(..)) => "glue", _ => "other" };
-                            format!("candidate #{} ({}) front", s, kind)
-                        };
-                        eprintln!("relax O2: #{} {} not made off the owner: {}{}", root, whose, if front_failed { PREFRONT_FAIL_NAMES[af as usize] } else { "fronted 3 times" }, at);
-                    }
-                    last = true;
+                    break;
                 }
             }
         }
@@ -1904,8 +2002,7 @@ pub(super) const FRONT_TRIES: u8 = 3;
 
 /// How a build tree's child is built (its take, tree_child): the call the preparation that asked
 /// for it would have made inside its own take. Low bits: split_front_as Tier0 (a locked build's
-/// `build_rir`), split_front_as Normal, split_upgrade, split_normal; flags: the O2 flag of the asking
-/// preparation (its `full`: O2Scope), RT_KEEP
+/// `build_rir`), split_front_as Normal, split_upgrade, split_normal; flag: RT_KEEP
 pub(super) const HOW_T0: u8 = 0;
 
 pub(super) const HOW_NEW: u8 = 1;
@@ -1914,11 +2011,9 @@ pub(super) const HOW_UP: u8 = 2;
 
 pub(super) const HOW_BESIDE: u8 = 3;
 
-pub(super) const HOW_O2: u8 = 4;
+pub(super) const HOW_RT: u8 = 4;
 
-pub(super) const HOW_RT: u8 = 8;
-
-/// One root build's tree (take_prefronted, build_off_owner, compile_tier1, counted_build): the
+/// One root build's tree (take_prefronted, build_off_owner, compile_tier1): the
 /// children its thread ran (built, or nothing to build), by slot and whether it was the slot's
 /// upgrade (HOW_UP, HOW_BESIDE: a locked build's candidate is built, then upgraded, in one
 /// preparation; tree_class), and those it could not build now (`left`: left out of their callers,
@@ -1996,7 +2091,7 @@ pub(super) fn tree_ask(c: u32, how: u8) -> u8 {
         } else if tree.done.contains(&tree_class(c, how)) {
             TREE_DONE
         } else {
-            let how = how | if o2_build() { HOW_O2 } else { 0 } | if RT_KEEP.with(|k| k.get()) { HOW_RT } else { 0 };
+            let how = how | if RT_KEEP.with(|k| k.get()) { HOW_RT } else { 0 };
             if !s.asks.iter().any(|x| x.0 == c) {
                 s.asks.push((c, how));
             }
@@ -2065,9 +2160,8 @@ pub(super) enum TreeOut {
 }
 
 /// (owner, a build tree's take) child `c`'s preparation, the call `how` names (tree_ask), under
-/// the asking preparation's O2 and real-time flags. None: nothing to build.
+/// the asking preparation's real-time flag. None: nothing to build.
 pub(super) unsafe fn tree_child(up: *mut Unit, c: u32, how: u8) -> Result<Option<Prep>, String> {
-    let _o2 = O2Scope::set(how & HOW_O2 != 0);
     let _rt = (how & HOW_RT != 0).then(RtKeepOn::on);
     match how & 3 {
         HOW_T0 | HOW_NEW => match split_front_as(up, c, if how & 3 == HOW_T0 { RirMode::Tier0 } else { RirMode::Normal }) {
@@ -2322,10 +2416,10 @@ pub(super) struct TakenBack(pub(super) Option<Vec<(*mut Unit, u32, relax_backend
 
 /// Return every completed lowering to the front if this publish needs more work.
 #[track_caller]
-fn take_fronts_once<R>(tree: &Tree, last: bool, take: impl FnOnce() -> R) -> Result<R, crate::preempt::PublishBail> {
+fn take_fronts_once<R>(tree: &Tree, take: impl FnOnce() -> R) -> Result<R, crate::preempt::PublishBail> {
     owner::publish_or_bail(|| {
         let _back = TakenBack::start();
-        let _done = FrontsDone::set(last);
+        let _done = FrontsDone::set(false);
         let _tree = TreeTake::enter(tree, &[]);
         let r = take();
         TakenBack::keep();
@@ -2484,48 +2578,273 @@ pub(super) unsafe fn build_rir_or_skip(up: *mut Unit, id: u32, mode: RirMode) ->
     }
 }
 
+// ------------------------------------------------------------ the launch level and speculative builds
+
+/// The run's level (the driver sets it from `--ahead=` / RELAX_AHEAD before main).
+pub fn set_ahead_level(l: crate::options::AheadLevel) {
+    AHEAD_LEVEL.store(l as u8, Ordering::Relaxed);
+}
+
+pub fn ahead_level() -> crate::options::AheadLevel {
+    match AHEAD_LEVEL.load(Ordering::Relaxed) {
+        0 => crate::options::AheadLevel::Minimal,
+        2 => crate::options::AheadLevel::AotMax,
+        3 => crate::options::AheadLevel::AotMin,
+        _ => crate::options::AheadLevel::Balanced,
+    }
+}
+
+/// What a level allows (see the section comment).
+pub(crate) struct AheadPolicy {
+    /// speculation depth (None: RELAX_SPEC_DEPTH)
+    pub(super) spec_depth: Option<u8>,
+    /// built-ahead results nobody called expire (RELAX_SPEC_TTL_MS)
+    pub(super) spec_expire: bool,
+    /// Gandalf checks every body of the app, not only the ones that ran
+    pub(super) borrowck_discovery: bool,
+    /// an AOT level: it says when its ahead set is built (ahead_complete_tick)
+    pub(super) aot: bool,
+}
+
+pub(crate) fn ahead_policy() -> &'static AheadPolicy {
+    use crate::options::AheadLevel;
+    const MINIMAL: AheadPolicy = AheadPolicy { spec_depth: Some(0), spec_expire: true, borrowck_discovery: false, aot: false };
+    const BALANCED: AheadPolicy = AheadPolicy { spec_depth: None, spec_expire: true, borrowck_discovery: false, aot: false };
+    const AOT: AheadPolicy = AheadPolicy { spec_depth: Some(AOT_DEPTH), spec_expire: false, borrowck_discovery: true, aot: true };
+    match ahead_level() {
+        AheadLevel::Minimal => &MINIMAL,
+        AheadLevel::Balanced => &BALANCED,
+        AheadLevel::AotMax | AheadLevel::AotMin => &AOT,
+    }
+}
+
+/// aot: speculation follows every call of what it built (a depth no call chain reaches)
+pub(super) const AOT_DEPTH: u8 = 250;
+
+/// Whether Gandalf's whole-app discovery runs (the level's policy).
+pub(crate) fn borrowck_discovery() -> bool {
+    ahead_policy().borrowck_discovery
+}
+
+/// Is the machine running on battery power (read once, at the first speculation)?
+pub fn on_battery() -> bool {
+    os::proc::on_battery()
+}
+
+pub(super) fn spec_depth_max(options: &crate::options::Options) -> u8 {
+    ahead_policy().spec_depth.unwrap_or(options.spec_depth)
+}
+
+/// a worker's front whose build another thread took over while it was suspended
+/// a background front that gave way to a program thread's request (queued again)
+pub(super) const YIELDED: &str = "(background build gave way)";
+
+/// Slots queued to be built ahead (postframe::ahead_progress).
+pub(crate) fn ahead_queued() -> u64 {
+    queue::counts()[queue::SPEC] as u64
+}
+
+pub(crate) fn ahead_running() -> u64 {
+    queue::running()[queue::SPEC] as u64
+}
+
+pub(super) fn note_entered(_u: &Unit, id: u32) {
+    relax_codegen::fncost::event("call", id);
+}
+
+pub(super) fn skip_initializer_seed(u: &Unit, id: u32) -> bool {
+    // Native anonymous const bodies have the same demand-evaluation boundary.
+    if matches!(*u.fns[id as usize].key(), FnKey::Inst(d, _) if matches!(u.prog.def(d).kind, DefKind::Static | DefKind::Const | DefKind::AssocConst | DefKind::AnonConst)) {
+        SEED_INITIALIZERS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        true
+    } else { false }
+}
+
+pub(super) const AHEAD_QUIET_NS: u64 = 2_000_000_000;
+
+/// aot-max / aot-min: once the ahead set is fully built, one line says so ("ahead complete: N
+/// fns, T s"); its products are in the warm cache by then (the monitor's mid-run cache writes,
+/// spill_cache), so a quit halfway keeps what was built. The monitor's tick calls this.
+pub fn ahead_complete_tick() {
+    if !ahead_policy().aot || AHEAD_COMPLETE.load(Ordering::Relaxed) || !FIRST_PRESENT.load(Ordering::Acquire) || startup_phase() {
+        return;
+    }
+    let fns = COMPILED_FNS.load(Ordering::Relaxed) + TIER1_INSTALLS.load(Ordering::Relaxed);
+    let activity = fns + crate::borrowck::lazy::checked();
+    let now = wall_ns();
+    let mut seen = AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 != activity {
+        *seen = (activity, now);
+        return;
+    }
+    drop(seen);
+    // one lock at a time (each its own statement: no two held together)
+    let spec = queue::counts()[queue::SPEC];
+    let tier = queue::tiers().len();
+    let tier_active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let checks = crate::borrowck::lazy::queued();
+    let queued = spec + tier + tier_active + checks > 0
+        || BG_ACTIVE.load(Ordering::SeqCst) > JOB_DEPTH.with(|d| (d.get() > 0) as u32);
+    let since = AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).1;
+    if queued || now.saturating_sub(since) < AHEAD_QUIET_NS {
+        return;
+    }
+    AHEAD_COMPLETE.store(true, Ordering::Relaxed);
+    let t = crate::clock::ms_since_start() as f64 / 1e3 - AHEAD_QUIET_NS as f64 / 1e9;
+    eprintln!("relax: ahead complete ({}): {} fns, {:.1} s", ahead_level().name(), fns, t);
+}
+
+/// A speculative result of slot `id` is ready: it expires if not called within the TTL -- unless
+/// the slot was seeded (`PoolSeed::reserve`): that code ran before and is kept until its call, however late (JITLOOP-B:
+/// an app's warm Play 30 s after the launch re-linked ~16k expired manifest slots on the UI
+/// thread, 0.5-0.9 s blocks).
+pub(super) fn note_spec_built(options: &crate::options::Options, u: &Unit, id: u32) {
+    if u.fns[id as usize].is_baseline_hint(Ordering::Relaxed) {
+        return;
+    }
+    if spec_ttl_ns(options) != 0 && ahead_policy().spec_expire {
+        SPEC_BUILT.lock().unwrap().push((id, wall_ns()));
+    }
+}
+
+pub fn spec_ttl_ns(options: &crate::options::Options) -> u64 {
+    options.spec_ttl_ms * 1_000_000
+}
+
+/// Drops speculative results older than the TTL that were never called (their code, and their
+/// RIR when no build inlined it and none is using it now): the slot is back to "not built"
+/// and compiles on its first call. Only when the unit lock is free right now (never waits).
+pub fn expire_spec(options: &crate::options::Options) {
+    if let Some((now, ttl)) = spec_expiry_due(options) {
+        // what it took is freed here, off the owner
+        drop(owner::publish(|| expire_spec_now(now, ttl)));
+    }
+}
+
+/// (now, ttl) when the oldest speculative result is past its TTL.
+pub(super) fn spec_expiry_due(options: &crate::options::Options) -> Option<(u64, u64)> {
+    // The startup manifest's slots are preparation for this frame. Do not discard them before
+    // it arrives and make the main thread compile them again. Normal TTL
+    // accounting resumes at the first present, including time already spent waiting. A
+    // headless program (released on quiet, startup_main) keeps what it built.
+    if startup_phase() || !FIRST_PRESENT.load(Ordering::Acquire) { return None; }
+    let ttl = spec_ttl_ns(options);
+    if ttl == 0 || !ahead_policy().spec_expire {
+        return None;
+    }
+    let now = wall_ns();
+    let g = SPEC_BUILT.lock().unwrap();
+    if g.first().map_or(true, |x| now.saturating_sub(x.1) < ttl) {
+        return None;
+    }
+    Some((now, ttl))
+}
+
+/// The sweep (on the owner): speculative code older than the TTL and never called goes. What it
+/// takes from the slots comes back, to be freed off the owner.
+pub(super) fn expire_spec_now(now: u64, ttl: u64) -> ExpiredSpec {
+    let mut out = ExpiredSpec::default();
+    let up = SPEC_UNIT.load(Ordering::Acquire);
+    if up.is_null() {
+        return out;
+    }
+    let u = unsafe { &mut *up };
+    let mut g = SPEC_BUILT.lock().unwrap();
+    let cut = g.partition_point(|x| now.saturating_sub(x.1) >= ttl);
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for &(id, _) in &g[..cut] {
+        if id as usize >= u.fns.len() {
+            continue;
+        }
+        let has_copies = u.has_copies(id);
+        let f = &mut u.fns[id as usize];
+        if f.is_compiled() || f.meta().spec_state != 1 || f.is_inflight(Ordering::Acquire) || f.is_building() {
+            continue;
+        }
+        if let Some(spec) = f.meta_mut().spec.take() {
+            u.reload_specs.remove(&id);
+            bytes += (std::mem::size_of::<SpecCode>() + spec.code.capacity() + spec.map.bytes() + spec.relocs.capacity() * std::mem::size_of::<relax_backend::rir::RelocAt>()) as u64;
+            out.code.push(spec);
+            f.meta_mut().spec_state = 3;
+            n += 1;
+            if !has_copies {
+                f.meta_mut().normal_rir = None;
+                f.meta_mut().lowering = None;
+                if let Some(r) = f.meta_mut().rir.take() {
+                    bytes += relax_codegen::opt::inst_count(&r) as u64 * 80;
+                    out.rir.push(r);
+                }
+            }
+        }
+    }
+    g.drain(..cut);
+    SPEC_EXPIRED[0].fetch_add(n, Ordering::Relaxed);
+    SPEC_EXPIRED[1].fetch_add(bytes, Ordering::Relaxed);
+    out
+}
+
+pub(super) fn run_spec(unit: usize, id: u32) {
+    set_worker(true);
+        let _job = compile_job();
+        let up = SPEC_UNIT.load(Ordering::Acquire);
+        if up as usize != unit || SPEC_STOP.load(Ordering::Acquire) { return; }
+        // the unit the queue was for was retired (retire_unit)
+        if up.is_null() {
+            return;
+        }
+        // This also covers a yielded build's second turn, not only explicit hints.
+        if unsafe { skip_initializer_seed(&*up, id) } { return; }
+        // a panic escaping the build (outside its own catch_unwind) must not leave the unit
+        // lock held by a thread that is gone: every lazy compile would wait for it forever
+        let _census_context = unsafe { (&*up).exec_context(false) };
+        let _cost = relax_codegen::fncost::Record::new(id, 0, relax_codegen::fncost::spec_origin(id));
+        let _startup = StartupCompile::new();
+        if !unsafe { (&*up).spec_cached.contains(&id) } {
+            unsafe { typeck_ahead_slot(up, id) };
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { spec_build(up, id) }));
+        // (compiles only: a warm-cache link ahead is not a function built -- the warm-up hint and
+        // the ring said "N functions" for a warm start's manifest links)
+        if FIRST_PRESENT.load(Ordering::Relaxed) && matches!(r, Ok(true)) && SPEC_BACK_RAN.with(|b| b.get()) {
+            crate::postframe::AHEAD_DONE.fetch_add(1, Ordering::Relaxed);
+        }
+        match r {
+            // gave way to a program thread: first in line again
+            Ok(false) => queue::spec(unit, id),
+            Ok(true) => {}
+            Err(p) => {
+                SPEC_PANICS.fetch_add(1, Ordering::Relaxed);
+                spec_dropped(unit, id, || format!("a panic escaped its build: {}", payload_text(&*p)));
+            }
+        }
+}
+
+/// A speculative build of slot `id` ended without its code (`why`, made only when someone looks):
+/// nothing builds it again until something calls it. A flight recorder event; and (tests) the
+/// answer to a test waiting for that build at BACK_END_GATE that it will not come.
+pub(super) fn spec_dropped(unit: usize, id: u32, why: impl FnOnce() -> String) {
+    #[cfg(test)]
+    if matches!(BACK_END_GATE.load(Ordering::SeqCst), 1 | 3) {
+        BACK_END_STOPPED.0.lock().unwrap_or_else(|e| e.into_inner()).push((unit, id, why()));
+        BACK_END_STOPPED.1.notify_all();
+        return;
+    }
+    if crate::inspect::flightrec::on() {
+        crate::inspect::flightrec::event("compile.spec_dropped", &format!("#{id} {}", why()), id as u64, unit as u64);
+    }
+}
+
+/// spec_build's take gave up (take_prefronted, its reason in TAKE_DROP): counted by the reason.
+pub(super) fn spec_take_dropped(unit: usize, id: u32) {
+    let (td, af, slot) = TAKE_DROP.try_with(|d| d.get()).unwrap_or((TD_ROUNDS, AF_OK, u32::MAX));
+    SPEC_TAKE_DROPS[td as usize].fetch_add(1, Ordering::Relaxed);
+    spec_dropped(unit, id, || format!("its take gave up: {} {} (slot #{})", TD_NAMES[td as usize], if td == TD_FRONT { PREFRONT_FAIL_NAMES[af as usize] } else { "" }, slot));
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_startup_backend_finishing_after_present_only_stages_its_root() {
-        isolated_test!(a_startup_backend_finishing_after_present_only_stages_its_root);
-        crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = crate::jit::tests::unit_of_opt("late_spec", r#"#![no_std]
-            pub fn parent(x: u32) -> u32 { child(x) }
-            #[inline(never)] pub fn child(x: u32) -> u32 { x ^ 3 }
-        "#, &["parent", "child"], false, &["+basenoinl_all"]);
-        let (parent, child) = (ids[0], ids[1]);
-        let up = &mut *u as *mut Unit;
-        queue::stop_workers(std::time::Duration::from_secs(1));
-        STARTUP_PHASE.store(1, Ordering::Release);
-        CODE_CACHE_EMPTY.store(true, Ordering::Release);
-        PIPELINE.store(true, Ordering::Release);
-        SPEC_UNIT.store(up, Ordering::Release);
-        set_ahead_level(crate::options::AheadLevel::Balanced);
-        assert!(reserve_startup_spec(parent));
-        assert!(prefront_slot(&u.front, parent));
-        // SAFETY: this test owns the live unit through the owner finish.
-        let Begin::Back(w) = owner::call(owner::Class::Program, || unsafe {
-            split_begin_as(up, parent, SplitKind::Startup)
-        }) else { panic!("no startup backend") };
-        let mut guard = FlightGuard::new(up, w.slots.clone());
-        FIRST_PRESENT.store(true, Ordering::Release);
-        STARTUP_PHASE.store(0, Ordering::Release);
-        startup_spec_report();
-        let result = w.run();
-        owner::publish(|| {
-            // SAFETY: the owner's finish consumes the matching flight.
-            assert!(matches!(unsafe { split_finish(up, result, &mut guard) }, Split::Spec));
-            assert!(u.fns[parent as usize].meta().spec.is_some());
-            assert!(!u.fns[parent as usize].is_inflight(Ordering::Acquire));
-            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX);
-            assert!(STARTUP_SLOTS.lock().unwrap().is_empty());
-        });
-        queue::retain(|_| false);
-        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
-    }
 
     #[test]
     fn build_children_batch_preserves_bottom_up_order() {
@@ -2564,9 +2883,9 @@ mod tests {
         owner::call(owner::Class::Program, || {
             for &id in leaves { assert!(u.fns[id as usize].meta().rir.is_some(), "missing stored RIR for #{id}"); }
             let a = u.fns[leaves[0] as usize].meta().rir.as_ref().unwrap();
-            assert!(a.inl_slots.contains(&leaves[1]), "A inlined the stored B on its retry");
+            assert!(a.aux().inl_slots.contains(&leaves[1]), "A inlined the stored B on its retry");
             let c = u.fns[leaves[2] as usize].meta().rir.as_ref().unwrap();
-            assert!(c.inl_slots.contains(&leaves[count - 1]), "a child outside the first wave was stored before its parent");
+            assert!(c.aux().inl_slots.contains(&leaves[count - 1]), "a child outside the first wave was stored before its parent");
         });
     }
 }

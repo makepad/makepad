@@ -552,7 +552,8 @@ def main():
     # a guard unit no GUARDS entry names any more (renamed, or the guard removed) is gone too
     guard_units = [guard_unit(name, target) for name, target, _ in GUARDS]
     gone = [words for words in retry if words[1] not in by_name or (words[0] == "present" and words[1] not in PRESENT_ARGS)
-            or (words[0] == "guard" and words not in guard_units) or (words[0] == "boundary" and words[1] not in BOUNDARY_APPS)]
+            or (words[0] == "guard" and words not in guard_units) or (words[0] == "boundary" and words[1] not in BOUNDARY_APPS)
+            or (words[0] == "suite" and jit_suites and words[1] not in jit_suites)]
     live = [words for words in retry if words not in gone]
     retry_presents = {words[1] for words in live if words[0] == "present"}
     retry_devhub = any(words[0] == "devhub" for words in live)

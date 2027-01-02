@@ -1,3 +1,4 @@
+#![cfg_attr(relax, relax(hot))]
 #![cfg_attr(feature = "nightly", feature(portable_simd))]
 
 pub mod bbox;

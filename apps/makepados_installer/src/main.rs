@@ -4,7 +4,10 @@
 //! `--privileged-op <request>` is the elevated child the installer starts
 //! through the macOS administrator sheet: it is answered by the shared core
 //! before any window opens. `--makepados-usb-write …` is the elevated USB
-//! stick writer (`usb_stick::helper_main`), answered the same way.
+//! stick writer (`usb_stick::helper_main`), answered the same way, and
+//! `--makepados-store-seed …` the elevated writer of a PC's store partition
+//! (`pc_store_seed::helper_main`). `pc-probe`, `pc-install`, `pc-switch` and
+//! `pc-uninstall` are the PC installer without a window (`pc_cli`).
 //! `--startup-status` inspects the startup disks and `--sync-host-assets`
 //! runs the installed stub's normal authorized Sync without opening a window.
 //! `--simulate`
@@ -79,6 +82,12 @@ impl AppMain for App {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(code) = makepad_app_makepados_installer::vm_image::command_line(&args[1..]) {
+            return Some(code);
+        }
+        if let Some(code) = makepad_app_makepados_installer::pc_cli::command_line(&args[1..]) {
+            return Some(code);
+        }
+        if let Some(code) = makepad_app_makepados_installer::pc_store_seed::helper_main(&args) {
             return Some(code);
         }
         if let Some(code) = makepad_app_makepados_installer::usb_stick::helper_main(&args) {

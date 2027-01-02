@@ -1,7 +1,7 @@
 //! Hardware AES-GCM for programs under the JIT, which emits no AES or carryless-multiply
 //! instructions. The loader answers a program's `dlsym(RTLD_DEFAULT, "mkp_aes256_gcm_seal_v1")`
 //! (jit/link.rs loader_symbol) with these functions, the C contract the MakepadOS resident
-//! registers (os/jit_host/src/hw_aes.rs): 1 = done, 0 = declined (the program's portable code
+//! registers (os/relax_host/src/hw_aes.rs): 1 = done, 0 = declined (the program's portable code
 //! runs instead), -1 = bad tag. Round keys are the little-endian lanes makepad-os-net expands.
 
 #[cfg(all(not(relax), not(feature = "makepados"), any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -14,7 +14,7 @@ pub(crate) fn symbol(_name: &[u8]) -> Option<usize> {
 }
 
 #[cfg(all(not(relax), not(feature = "makepados"), any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[path = "../../../../os/jit_host/src/apple_aes.rs"]
+#[path = "../../../../os/relax_host/src/apple_aes.rs"]
 mod native;
 
 #[cfg(all(not(relax), not(feature = "makepados"), any(target_arch = "aarch64", target_arch = "x86_64")))]

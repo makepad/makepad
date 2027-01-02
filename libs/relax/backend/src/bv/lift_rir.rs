@@ -27,12 +27,13 @@
 //! terminator, value or memory shape not modelled bit for bit refuses ([`LiftErr::Unsupported`],
 //! its offset the block), which callers read as "not proven".
 
+use relax_base::fxhash::HashMap as FxHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::dag::{from_signed, mask, BvId, Dag, FpOpKind, MemId, SymPtr};
 use super::LiftErr;
-use crate::rir::{BitOp, Cls, Cmp, Cond, Conv, FOp, FUn, Func, IOp, Inst, IntTy, Mem, NanBits, RoundTo, SwitchTable, Term, VReg, VW, VX};
+use crate::rir::{HAS_DEREF, NOALIAS, NONNULL, OpPool, any_call, any_ret, BitOp, Cls, Cmp, Cond, Conv, FOp, FUn, Func, IOp, Inst, IntTy, Mem, NanBits, RoundTo, SwitchTable, Term, VReg, VW, VX};
 use crate::rir_eval::{Arg, EvalInput};
 
 /// Bounds of one lift; past any of them it refuses
@@ -143,11 +144,11 @@ pub struct Layout {
     /// The first function's parameter registers and their variables, in order
     param_in: Vec<(VReg, ParamVars)>,
     /// A block lift's live-in values, by register and class
-    live_in: HashMap<(u32, Cls), RVal>,
+    live_in: FxHashMap<(u32, Cls), RVal>,
     /// Registers whose value reaches an address (those of them that are inputs are pointers)
     roots: Vec<bool>,
     /// Stack slots' regions, by slot and size
-    slots: HashMap<(u32, u32), u16>,
+    slots: FxHashMap<(u32, u32), u16>,
     next_var: u32,
     /// Every variable's name for reports: first variable, count, name
     names: Vec<(u32, u32, String)>,
@@ -159,7 +160,7 @@ pub struct Layout {
 
 impl Layout {
     fn new(limits: RirLimits, roots: Vec<bool>) -> Layout {
-        Layout { limits, regions: Vec::new(), params: Vec::new(), param_in: Vec::new(), live_in: HashMap::new(), roots, slots: HashMap::new(), next_var: 0, names: Vec::new(), facts: Vec::new() }
+        Layout { limits, regions: Vec::new(), params: Vec::new(), param_in: Vec::new(), live_in: FxHashMap::default(), roots, slots: FxHashMap::default(), next_var: 0, names: Vec::new(), facts: Vec::new() }
     }
 
     fn take_vars(&mut self, n: u32, name: String) -> Result<u16, LiftErr> {
@@ -201,10 +202,10 @@ impl Layout {
 
     fn slot(&mut self, dag: &mut Dag, f: &Func, s: u32) -> Result<SymPtr, LiftErr> {
         let Some(size) = f.slots.get(s as usize).map(|x| x.size) else {
-            return Err(LiftErr::unsupported(0, format!("{}: slot {} does not exist", f.name, s)));
+            return Err(LiftErr::unsupported(0, format!("{}: slot {} does not exist", f.name(), s)));
         };
         if size > self.limits.max_slot {
-            return Err(LiftErr::unsupported(0, format!("{}: slot {} of {} bytes", f.name, s, size)));
+            return Err(LiftErr::unsupported(0, format!("{}: slot {} of {} bytes", f.name(), s, size)));
         }
         if let Some(&region) = self.slots.get(&(s, size)) {
             let off = dag.mk_const(64, 0);
@@ -254,15 +255,15 @@ impl Layout {
             return Err(LiftErr::unsupported(0, "the parameter lists differ"));
         }
         for (k, (&p, &q)) in before.params.iter().zip(&after.params).enumerate() {
-            let cls = before.vregs[p.0 as usize];
-            if after.vregs[q.0 as usize] != cls {
+            let cls = before.cls(p.vreg);
+            if after.cls(q.vreg) != cls {
                 return Err(LiftErr::unsupported(0, format!("parameter {} changed class", k)));
             }
             let root = |v: VReg| self.roots.get(v.0 as usize) == Some(&true);
-            if cls == Cls::I && (root(p) || root(q)) {
-                let noalias = before.noalias.contains(&p) || before.sret == Some(p);
+            if cls == Cls::I && (root(p.vreg) || root(q.vreg)) {
+                let noalias = before.has(p.vreg, NOALIAS) || before.sret() == Some(p.vreg);
                 let ptr = self.add_region(dag, RegionKind::Param(k), self.limits.param_bytes, None, noalias)?;
-                if let Some(&(_, n)) = before.deref.iter().find(|d| d.0 == p) {
+                if let Some(n) = before.deref_of(p.vreg) {
                     let c = dag.mk_const(64, n as u128);
                     let fact = dag.mk_ule(c, self.info(ptr.region).len);
                     self.facts.push(fact);
@@ -270,27 +271,27 @@ impl Layout {
                 let r = self.info(ptr.region);
                 let Some(len_var) = r.len_var else { return Err(LiftErr::unsupported(0, format!("parameter {} has no length variable", k))) };
                 self.params.push(RVal::Ptr(ptr));
-                self.param_in.push((p, ParamVars::Buf(BufVars { region: r.id, base_var: r.base_var, cap: r.cap, len_var })));
+                self.param_in.push((p.vreg, ParamVars::Buf(BufVars { region: r.id, base_var: r.base_var, cap: r.cap, len_var })));
             } else if cls == Cls::I {
-                let id = self.take_vars(1, format!("v{}", p.0))?;
+                let id = self.take_vars(1, format!("v{}", p.vreg.0))?;
                 let x = dag.mk_var(id, 64);
-                if let Some(&(_, bytes, signed)) = before.param_ints.iter().find(|t| t.0 == p).filter(|t| (1..8).contains(&t.1)) {
+                if let Some((bytes, signed)) = p.int().filter(|t| (1..8).contains(&t.0)) {
                     let e = ext_ty(dag, x, IntTy { bits: 8 * bytes, signed });
                     let fact = dag.mk_eq(x, e);
                     self.facts.push(fact);
                 }
                 // a reference nothing here reads through (a slice's pointer passed on)
-                if before.nonnull.contains(&p) || before.deref.iter().any(|d| d.0 == p) {
+                if before.has(p.vreg, NONNULL) || before.has(p.vreg, HAS_DEREF) {
                     let z = dag.mk_const(64, 0);
                     let fact = dag.mk_ne(x, z);
                     self.facts.push(fact);
                 }
                 self.params.push(RVal::Bits(x));
-                self.param_in.push((p, ParamVars::Int(id)));
+                self.param_in.push((p.vreg, ParamVars::Int(id)));
             } else {
-                let (x, vars) = self.fresh(dag, cls, format!("v{}", p.0))?;
+                let (x, vars) = self.fresh(dag, cls, format!("v{}", p.vreg.0))?;
                 self.params.push(x);
-                self.param_in.push((p, vars));
+                self.param_in.push((p.vreg, vars));
             }
         }
         Ok(())
@@ -373,19 +374,19 @@ impl Layout {
 
 /// Registers whose value reaches an address operand of `insts` through copies, additions,
 /// subtractions of an offset and selects (of an addition, the operand not made as an integer)
-fn address_roots(n: usize, insts: &[&Inst]) -> Vec<bool> {
+fn address_roots(n: usize, insts: &[(&OpPool, &Inst)]) -> Vec<bool> {
     let mut r = vec![false; n];
     // per register: its definitions, and those that make a plain integer
     let mut defs = vec![(0u32, 0u32); n];
-    for i in insts {
-        let int = match **i {
+    for &(ops, i) in insts {
+        let int = match *i {
             Inst::IBin(op, ..) | Inst::IBinI(op, ..) => !matches!(op, IOp::Add | IOp::Sub),
             Inst::Load(Mem::Int(b, _), ..) | Inst::LoadX(Mem::Int(b, _), ..) => b < 8,
             Inst::VX(op, ..) => op.scalar_result(),
             Inst::Iconst(..) | Inst::INeg(..) | Inst::INot(..) | Inst::IBit(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::FCmp(..) | Inst::Conv(..) | Inst::VExtract(..) | Inst::VAny(..) => true,
             _ => false,
         };
-        i.for_defs(|d| {
+        i.for_defs(ops, |d| {
             if let Some(x) = defs.get_mut(d.0 as usize) {
                 x.0 += 1;
                 x.1 += int as u32;
@@ -402,7 +403,7 @@ fn address_roots(n: usize, insts: &[&Inst]) -> Vec<bool> {
             _ => false,
         }
     }
-    for i in insts {
+    for (_, i) in insts {
         match **i {
             Inst::Load(_, _, b, _) | Inst::Store(_, b, _, _) | Inst::LoadX(_, _, b, ..) | Inst::StoreX(_, b, ..) | Inst::VLoad(_, b, _) | Inst::VStore(b, ..) | Inst::VLoadX(_, b, ..) | Inst::VStoreX(b, ..)
             | Inst::VMaskLoad(_, b, ..) | Inst::VMaskStore(b, ..) => {
@@ -417,7 +418,7 @@ fn address_roots(n: usize, insts: &[&Inst]) -> Vec<bool> {
     }
     loop {
         let mut grew = false;
-        for i in insts {
+        for (_, i) in insts {
             let on = |r: &[bool], d: VReg| r.get(d.0 as usize) == Some(&true);
             match **i {
                 Inst::Mov(d, s) if on(&r, d) => grew |= mark(&mut r, s),
@@ -1164,7 +1165,7 @@ struct PathState {
     mem: MemId,
     /// In a function lift, the bytes of each stack slot the path wrote at a known offset (the
     /// rest are poison, as a fresh frame's slots); absent: none
-    written: HashMap<u16, Vec<bool>>,
+    written: FxHashMap<u16, Vec<bool>>,
 }
 
 /// The bytes a lift stored into one region: by offset, or somewhere (a symbolic offset)
@@ -1174,7 +1175,7 @@ struct WriteSet {
     symbolic: bool,
 }
 
-type Writes = HashMap<u16, WriteSet>;
+type Writes = FxHashMap<u16, WriteSet>;
 
 /// How a lifted block ends
 enum Exit {
@@ -1204,15 +1205,15 @@ struct Lift<'a> {
 impl<'a> Lift<'a> {
     fn new(dag: &'a mut Dag, lay: &'a mut Layout, f: &'a Func, facts: bool, fresh_slots: bool) -> Lift<'a> {
         let ub = dag.mk_bool(false);
-        Lift { dag, lay, f, facts, fresh_slots, ub, writes: HashMap::new(), steps: 0, block: 0 }
+        Lift { dag, lay, f, facts, fresh_slots, ub, writes: FxHashMap::default(), steps: 0, block: 0 }
     }
 
     fn err(&self, what: impl std::fmt::Display) -> LiftErr {
-        LiftErr::unsupported(self.block, format!("{}: block {}: {}", self.f.name, self.block, what))
+        LiftErr::unsupported(self.block, format!("{}: block {}: {}", self.f.name(), self.block, what))
     }
 
     fn cls(&self, v: VReg) -> Cls {
-        self.f.vregs[v.0 as usize]
+        self.f.cls(v)
     }
 
     fn halves_of(&self, d: VReg) -> usize {
@@ -1229,7 +1230,7 @@ impl<'a> Lift<'a> {
         if x != RVal::Entry {
             return Ok(x);
         }
-        let x = self.lay.live_in(self.dag, v, self.f.vregs[i])?;
+        let x = self.lay.live_in(self.dag, v, self.f.vregs[i].cls())?;
         st.regs[i] = x;
         Ok(x)
     }
@@ -1414,13 +1415,13 @@ impl<'a> Lift<'a> {
         let f = self.f;
         let mut facts = Vec::new();
         if let Mem::Int(n, false) = m {
-            if let Some(&(_, _, lo, hi)) = f.ranged.iter().find(|r| r.0 == d && r.1 == n) {
+            if let Some(&(_, _, lo, hi)) = f.aux().ranged.iter().find(|r| r.0 == d && r.1 == n) {
                 let (l, h) = (self.dag.mk_const(64, lo as u128), self.dag.mk_const(64, hi as u128));
                 let (a, b) = (self.dag.mk_ule(l, v), self.dag.mk_ule(v, h));
                 facts.push(self.dag.mk_and(a, b));
             }
         }
-        if f.nonnull.contains(&d) {
+        if f.has(d, NONNULL) {
             let z = self.dag.mk_const(64, 0);
             facts.push(self.dag.mk_ne(v, z));
         }
@@ -1534,12 +1535,12 @@ impl<'a> Lift<'a> {
     /// definition) from a base that is: what passes::fold_nonnull reads of the mark
     fn offset_fact(&mut self, d: VReg, base: BvId, v: BvId, path: BvId) {
         let f = self.f;
-        if !f.nonnull.contains(&d) {
+        if !f.has(d, NONNULL) {
             return;
         }
-        let mut defs = f.params.iter().filter(|&&p| p == d).count();
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            i.for_defs(|x| defs += (x == d) as usize);
+        let mut defs = f.params.iter().filter(|p| p.vreg == d).count();
+        for i in f.blocks.iter().flat_map(|b| b.insts) {
+            i.for_defs(&f.ops, |x| defs += (x == d) as usize);
         }
         if defs != 1 {
             return;
@@ -1808,7 +1809,7 @@ impl<'a> Lift<'a> {
                 st.regs[d.0 as usize] = merge_val(self.dag, cb, x, y);
             }
             Inst::SelCmp(d, c, a, b) => {
-                let cb = or_poison!(self.cmp(st, c)?, d);
+                let cb = or_poison!(self.cmp(st, self.f.ops.cmp(c))?, d);
                 let (x, y) = (self.read(st, a)?, self.read(st, b)?);
                 st.regs[d.0 as usize] = merge_val(self.dag, cb, x, y);
             }
@@ -1909,7 +1910,7 @@ impl<'a> Lift<'a> {
                 for k in 0..n {
                     let mut bytes = lanes(self.dag, ha[k], 8);
                     bytes.extend(lanes(self.dag, hb[k], 8));
-                    let r: Vec<BvId> = idx.iter().map(|&j| if j < 32 { bytes[j as usize] } else { zero }).collect();
+                    let r: Vec<BvId> = self.f.ops.shuffle(idx).iter().map(|&j| if j < 32 { bytes[j as usize] } else { zero }).collect();
                     out.push(join(self.dag, &r));
                 }
                 Self::set_vec(st, d, out);
@@ -1923,7 +1924,7 @@ impl<'a> Lift<'a> {
                 let out = (0..n).map(|k| dot(self.dag, op == VX::SDot, hc[k], ha[k], hb[k])).collect();
                 Self::set_vec(st, d, out);
             }
-            Inst::Call(..) => return Err(self.err("a call")),
+            any_call!() => return Err(self.err("a call")),
             Inst::VX3(..)
             | Inst::Coverage { .. }
             | Inst::Addr(..)
@@ -1955,12 +1956,13 @@ impl<'a> Lift<'a> {
                 let z = self.dag.mk_const(64, 0);
                 Exit::Branch { cond: self.dag.mk_ne(x, z), taken: *t, other: *e }
             }
-            Term::BranchCmp(c, t, e) => match self.cmp(st, *c)? {
+            Term::BranchCmp(c, t, e) => match self.cmp(st, self.f.ops.cmp(*c))? {
                 Some(cond) => Exit::Branch { cond, taken: *t, other: *e },
                 None => return Err(self.err("a branch on poison")),
             },
-            Term::Switch(v, table) => Exit::Switch { val: self.observe_bits(st, *v, 64)?, table: table.clone() },
-            Term::Ret(vs) => {
+            Term::Switch(v, table) => Exit::Switch { val: self.observe_bits(st, *v, 64)?, table: Arc::new(self.f.ops.switch(*table).clone()) },
+            any_ret!() => {
+                let vs = self.f.ops.as_ret(t).unwrap();
                 let mut out = Vec::with_capacity(vs.len());
                 for &v in vs {
                     match self.read(st, v)? {
@@ -1984,11 +1986,11 @@ impl<'a> Lift<'a> {
 fn acyclic_order(f: &Func) -> Result<Vec<usize>, LiftErr> {
     let nb = f.blocks.len();
     if nb == 0 {
-        return Err(LiftErr::unsupported(0, format!("{}: no blocks", f.name)));
+        return Err(LiftErr::unsupported(0, format!("{}: no blocks", f.name())));
     }
     let mut state = vec![0u8; nb];
     let mut post = Vec::with_capacity(nb);
-    let mut stack: Vec<(usize, Vec<u32>, usize)> = vec![(0, f.blocks[0].term.succs().collect(), 0)];
+    let mut stack: Vec<(usize, Vec<u32>, usize)> = vec![(0, f.blocks[0].term.succs(&f.ops).collect(), 0)];
     state[0] = 1;
     while let Some(top) = stack.last_mut() {
         let Some(&t) = top.1.get(top.2) else {
@@ -2001,12 +2003,12 @@ fn acyclic_order(f: &Func) -> Result<Vec<usize>, LiftErr> {
         top.2 += 1;
         let t = t as usize;
         match state.get(t) {
-            None => return Err(LiftErr::unsupported(0, format!("{}: a branch to block {} of {}", f.name, t, nb))),
+            None => return Err(LiftErr::unsupported(0, format!("{}: a branch to block {} of {}", f.name(), t, nb))),
             Some(0) => {
                 state[t] = 1;
-                stack.push((t, f.blocks[t].term.succs().collect(), 0));
+                stack.push((t, f.blocks[t].term.succs(&f.ops).collect(), 0));
             }
-            Some(1) => return Err(LiftErr::unsupported(t, format!("{}: a loop at block {}", f.name, t))),
+            Some(1) => return Err(LiftErr::unsupported(t, format!("{}: a loop at block {}", f.name(), t))),
             Some(_) => {}
         }
     }
@@ -2071,23 +2073,23 @@ struct FuncLift {
 fn lift_func(dag: &mut Dag, lay: &mut Layout, f: &Func, facts: bool) -> Result<FuncLift, LiftErr> {
     let limits = lay.limits;
     if f.blocks.len() > limits.max_blocks {
-        return Err(LiftErr::unsupported(0, format!("{}: {} blocks", f.name, f.blocks.len())));
+        return Err(LiftErr::unsupported(0, format!("{}: {} blocks", f.name(), f.blocks.len())));
     }
     let order = acyclic_order(f)?;
     let mut regs = vec![RVal::Unset; f.vregs.len()];
     for (k, p) in f.params.iter().enumerate() {
-        regs[p.0 as usize] = lay.params[k];
+        regs[p.vreg.0 as usize] = lay.params[k];
     }
     let yes = dag.mk_bool(true);
     let mut pending: Vec<Vec<(BvId, PathState)>> = vec![Vec::new(); f.blocks.len()];
-    pending[0].push((yes, PathState { regs, mem: MemId::INIT, written: HashMap::new() }));
+    pending[0].push((yes, PathState { regs, mem: MemId::INIT, written: FxHashMap::default() }));
     let mut leaves = Vec::new();
     let mut lift = Lift::new(dag, lay, f, facts, true);
     for b in order {
         let entries = std::mem::take(&mut pending[b]);
         for (path, mut st) in merge_paths(lift.dag, entries) {
             lift.block = b;
-            for i in &f.blocks[b].insts {
+            for i in f.blocks.insts(b) {
                 lift.step(&mut st, i, path)?;
             }
             match lift.exit(&mut st, &f.blocks[b].term, path)? {
@@ -2132,12 +2134,12 @@ struct BlockLift {
 }
 
 fn lift_block(dag: &mut Dag, lay: &mut Layout, f: &Func, b: usize, facts: bool) -> Result<BlockLift, LiftErr> {
-    let Some(blk) = f.blocks.get(b) else { return Err(LiftErr::unsupported(b, format!("{}: no block {}", f.name, b))) };
+    let Some(blk) = f.blocks.get(b) else { return Err(LiftErr::unsupported(b, format!("{}: no block {}", f.name(), b))) };
     let yes = dag.mk_bool(true);
-    let mut st = PathState { regs: vec![RVal::Entry; f.vregs.len()], mem: MemId::INIT, written: HashMap::new() };
+    let mut st = PathState { regs: vec![RVal::Entry; f.vregs.len()], mem: MemId::INIT, written: FxHashMap::default() };
     let mut lift = Lift::new(dag, lay, f, facts, false);
     lift.block = b;
-    for i in &blk.insts {
+    for i in blk.insts {
         lift.step(&mut st, i, yes)?;
     }
     let exit = lift.exit(&mut st, &blk.term, yes)?;
@@ -2258,8 +2260,8 @@ fn finish(d: &mut Dag, lay: Layout, outputs: Vec<(String, BvId, BvId)>, ub_befor
 
 /// 512-bit vectors are not modelled (`RVal::Wide` holds two 128-bit halves): a body with one refuses
 fn no_v512(before: &Func, after: &Func) -> Result<(), LiftErr> {
-    match [before, after].iter().find(|f| f.vregs.contains(&Cls::V512)) {
-        Some(f) => Err(LiftErr::unsupported(0, format!("{}: a 512-bit vector", f.name))),
+    match [before, after].iter().find(|f| f.vregs.iter().any(|i| i.cls() == Cls::V512)) {
+        Some(f) => Err(LiftErr::unsupported(0, format!("{}: a 512-bit vector", f.name()))),
         None => Ok(()),
     }
 }
@@ -2269,20 +2271,20 @@ fn no_v512(before: &Func, after: &Func) -> Result<(), LiftErr> {
 /// `before` is, the same return values, the same bytes in every caller buffer
 pub fn func_obligation(dag: &mut Dag, before: &Func, after: &Func, limits: RirLimits) -> Result<(Obligation, Layout), LiftErr> {
     no_v512(before, after)?;
-    if before.rets != after.rets {
+    if before.rets() != after.rets() {
         return Err(LiftErr::unsupported(0, "the return classes differ"));
     }
-    let insts: Vec<&Inst> = before.blocks.iter().chain(&after.blocks).flat_map(|b| &b.insts).collect();
+    let insts: Vec<(&OpPool, &Inst)> = [before, after].into_iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.insts).map(|i| (&f.ops, i))).collect();
     let mut lay = Layout::new(limits, address_roots(before.vregs.len().max(after.vregs.len()), &insts));
     lay.enter_params(dag, before, after)?;
     let b = lift_func(dag, &mut lay, before, true)?;
     let a = lift_func(dag, &mut lay, after, false)?;
     lay.check_aliasing(&[&b.writes, &a.writes], false)?;
-    if b.leaves.iter().chain(&a.leaves).any(|l| l.1.len() != before.rets.len()) {
+    if b.leaves.iter().chain(&a.leaves).any(|l| l.1.len() != before.rets().len()) {
         return Err(LiftErr::unsupported(0, "a return of another arity than the signature's"));
     }
     let mut outs = Vec::new();
-    for (k, &cls) in before.rets.iter().enumerate() {
+    for (k, &cls) in before.rets().iter().enumerate() {
         let vb: Vec<(BvId, RVal)> = b.leaves.iter().map(|l| (l.0, l.1[k])).collect();
         let va: Vec<(BvId, RVal)> = a.leaves.iter().map(|l| (l.0, l.1[k])).collect();
         let (x, y) = (merge_leaf_vals(dag, &vb, cls)?, merge_leaf_vals(dag, &va, cls)?);
@@ -2305,7 +2307,7 @@ pub fn func_obligation(dag: &mut Dag, before: &Func, after: &Func, limits: RirLi
 pub fn block_obligation(dag: &mut Dag, before: &Func, after: &Func, b: usize, live_out: &[VReg], limits: RirLimits) -> Result<(Obligation, Layout), LiftErr> {
     let (Some(xb), Some(xa)) = (before.blocks.get(b), after.blocks.get(b)) else { return Err(LiftErr::unsupported(b, "no such block")) };
     no_v512(before, after)?;
-    let insts: Vec<&Inst> = xb.insts.iter().chain(&xa.insts).collect();
+    let insts: Vec<(&OpPool, &Inst)> = xb.insts.iter().map(|i| (&before.ops, i)).chain(xa.insts.iter().map(|i| (&after.ops, i))).collect();
     let mut lay = Layout::new(limits, address_roots(before.vregs.len().max(after.vregs.len()), &insts));
     let lb = lift_block(dag, &mut lay, before, b, true)?;
     let la = lift_block(dag, &mut lay, after, b, false)?;
@@ -2336,10 +2338,10 @@ pub fn block_obligation(dag: &mut Dag, before: &Func, after: &Func, b: usize, li
     for &v in live_out {
         let i = v.0 as usize;
         let (Some(&cb), Some(&ca)) = (before.vregs.get(i), after.vregs.get(i)) else { return Err(LiftErr::unsupported(b, format!("v{} is live after the block in one function only", v.0))) };
-        if cb != ca {
+        if cb.cls() != ca.cls() {
             return Err(LiftErr::unsupported(b, format!("v{} changed class", v.0)));
         }
-        let at_exit = |dag: &mut Dag, lay: &mut Layout, x: RVal| if x == RVal::Entry { lay.live_in(dag, v, cb) } else { Ok(x) };
+        let at_exit = |dag: &mut Dag, lay: &mut Layout, x: RVal| if x == RVal::Entry { lay.live_in(dag, v, cb.cls()) } else { Ok(x) };
         let x = at_exit(dag, &mut lay, lb.regs[i])?;
         let y = at_exit(dag, &mut lay, la.regs[i])?;
         compare(dag, &mut outs, format!("v{} after block {}", v.0, b), x, y)?;
@@ -2369,15 +2371,15 @@ pub fn liveness(f: &Func) -> Liveness {
     for (bi, b) in f.blocks.iter().enumerate() {
         let (g, k) = (&mut gen[bi * words..(bi + 1) * words], &mut kill[bi * words..(bi + 1) * words]);
         let bit = |x: &[u64], v: VReg| x[v.0 as usize / 64] >> (v.0 % 64) & 1 == 1;
-        for i in &b.insts {
-            i.for_uses(|u| {
+        for i in b.insts {
+            i.for_uses(&f.ops, |u| {
                 if !bit(k, u) {
                     g[u.0 as usize / 64] |= 1 << (u.0 % 64);
                 }
             });
-            i.for_defs(|d| k[d.0 as usize / 64] |= 1 << (d.0 % 64));
+            i.for_defs(&f.ops, |d| k[d.0 as usize / 64] |= 1 << (d.0 % 64));
         }
-        crate::regalloc::term_uses(&b.term, &mut tu);
+        crate::regalloc::term_uses(&f.ops, &b.term, &mut tu);
         for &u in &tu {
             if !bit(k, u) {
                 g[u.0 as usize / 64] |= 1 << (u.0 % 64);

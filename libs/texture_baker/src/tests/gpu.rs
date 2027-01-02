@@ -99,6 +99,8 @@ impl Bench {
     }
 }
 
+fn orm_of(set: &BakedSet) -> &BakedMap { set.orm.as_ref().expect("a model's set") }
+
 /// Mean and worst difference of `channels` of two RGBA images.
 fn difference(a: &[u8], b: &[u8], channels: std::ops::Range<usize>) -> (f64, u8) {
     assert_eq!(a.len(), b.len());
@@ -176,7 +178,7 @@ fn occlusion(normal: &[u8], n: usize, strength: f64) -> Vec<u8> {
 /// normals lost.
 fn averaged(set: &BakedSet, level: usize) -> [Vec<u8>; 3] {
     let (n, step) = (set.normal.size, 1 << level);
-    let (color, normal, orm) = (set.base_color.level(0), set.normal.level(0), set.orm.level(0));
+    let (color, normal, orm) = (set.base_color.level(0), set.normal.level(0), orm_of(set).level(0));
     let mut out = [Vec::new(), Vec::new(), Vec::new()];
     for y in 0..n / step { for x in 0..n / step {
         let (mut c, mut weight, mut cover, mut v, mut ao, mut r4) = ([0.0; 3], 0.0, 0.0, [0.0; 3], 0.0, 0.0);
@@ -223,17 +225,17 @@ fn gpu_bakes_match_the_cpu_and_its_codecs() {
         let mut closed = program.clone();
         closed.size = n as u32 + 1;
         let cpu = open_tile(&closed.evaluate().unwrap(), n);
-        for (map, gpu, cpu, channels) in [("colour", &plain.base_color, &cpu[0], 0..4), ("normal and height", &plain.normal, &cpu[1], 0..4), ("roughness", &plain.orm, &cpu[2], 1..2)] {
+        for (map, gpu, cpu, channels) in [("colour", &plain.base_color, &cpu[0], 0..4), ("normal and height", &plain.normal, &cpu[1], 0..4), ("roughness", orm_of(plain), &cpu[2], 1..2)] {
             let (mean, worst) = difference(gpu.level(0), cpu, channels);
             check(mean <= MEAN_MAX && worst <= WORST_MAX, format!("{name} {map}: mean {mean:.4}, worst {worst} of 255 from the CPU"));
         }
-        check(plain.orm.level(0).chunks_exact(4).all(|c| c[2] == 64), format!("{name}: metalness is the plan's"));
+        check(orm_of(plain).level(0).chunks_exact(4).all(|c| c[2] == 64), format!("{name}: metalness is the plan's"));
         let strength = program.outputs.as_ref().unwrap().normal_strength as f64;
-        let (mean, worst) = difference(plain.orm.level(0), &occlusion(plain.normal.level(0), n, strength), 0..1);
+        let (mean, worst) = difference(orm_of(plain).level(0), &occlusion(plain.normal.level(0), n, strength), 0..1);
         check(mean <= MEAN_MAX && worst <= WORST_MAX, format!("{name} occlusion: mean {mean:.4}, worst {worst}"));
         for level in 1..=n.ilog2() as usize {
             let cpu = averaged(plain, level);
-            for (map, gpu, cpu, channels) in [("colour", &plain.base_color, &cpu[0], 0..4), ("normal", &plain.normal, &cpu[1], 0..3), ("orm", &plain.orm, &cpu[2], 0..4)] {
+            for (map, gpu, cpu, channels) in [("colour", &plain.base_color, &cpu[0], 0..4), ("normal", &plain.normal, &cpu[1], 0..3), ("orm", orm_of(plain), &cpu[2], 0..4)] {
                 let (mean, worst) = difference(gpu.level(level), cpu, channels);
                 check(mean <= MEAN_MAX && worst <= WORST_MAX, format!("{name} level {level} {map}: mean {mean:.4}, worst {worst} from the average"));
             }
@@ -243,9 +245,9 @@ fn gpu_bakes_match_the_cpu_and_its_codecs() {
             let side = n >> level;
             let s = side as u32;
             let theirs7 = |plain: &[u8]| bc7::decode_image(&bc7::encode_image(plain, s, s, &run_inline).unwrap(), s, s).unwrap();
-            let (color, normal, orm) = (plain.base_color.level(level), plain.normal.level(level), plain.orm.level(level));
+            let (color, normal, orm) = (plain.base_color.level(level), plain.normal.level(level), orm_of(plain).level(level));
             let mut results = Vec::new();
-            for (map, plain, ours7, ours_astc) in [("colour", color, &bc.base_color, &astc.base_color), ("orm", orm, &bc.orm, &astc.orm)] {
+            for (map, plain, ours7, ours_astc) in [("colour", color, &bc.base_color, &astc.base_color), ("orm", orm, orm_of(bc), orm_of(astc))] {
                 let theirs = psnr(plain, &theirs7(plain), 0..4);
                 results.push((format!("BC7 {map}"), psnr(plain, &bc7::decode_image(ours7.level(level), s, s).unwrap(), 0..4), theirs, BC7_LOSS_MAX));
                 results.push((format!("ASTC {map}"), psnr(plain, &decode_astc(ours_astc.level(level), side), 0..4), theirs, ASTC_LOSS_MAX));
@@ -259,6 +261,41 @@ fn gpu_bakes_match_the_cpu_and_its_codecs() {
         }
     }
     assert!(broken.is_empty(), "the bake:\n{}", broken.join("\n"));
+}
+
+/// A painted layer's two maps against the CPU's, which packs its own the same
+/// way, and against the codec.
+#[test]
+fn a_layer_carries_height_and_roughness_in_its_alphas() {
+    let n = 128;
+    let mut bench = Bench::open();
+    let recipes = recipes(17);
+    let sets = bench.bake([Encoding::Rgba8, Encoding::Bc, Encoding::Astc4x4].into_iter().flat_map(|encoding| recipes.iter().map(move |(_, p)| BakePlan::layer(p, n, encoding).unwrap())).collect());
+    for (i, (name, program)) in recipes.iter().enumerate() {
+        let (plain, bc, astc) = (&sets[i], &sets[i + 4], &sets[i + 8]);
+        let mut closed = program.clone();
+        closed.size = n as u32 + 1;
+        let cpu = closed.evaluate().unwrap();
+        let open = |map: &[u8]| map.chunks_exact((n + 1) * 4).take(n).flat_map(|row| row[..n * 4].to_vec()).collect::<Vec<u8>>();
+        for (map, gpu, cpu) in [("colour and height", &plain.base_color, open(&cpu.albedo)), ("normal and roughness", &plain.normal, open(&cpu.normal))] {
+            let (mean, worst) = difference(gpu.level(0), &cpu, 0..4);
+            assert!(mean <= MEAN_MAX && worst <= WORST_MAX, "{name} {map}: mean {mean:.4}, worst {worst} of 255 from the CPU");
+        }
+        assert!([plain, bc, astc].iter().all(|set| set.orm.is_none()));
+        for level in 0..=n.ilog2() as usize - 2 {
+            let (side, s) = (n >> level, (n >> level) as u32);
+            // Blocks leave z out of a normal.
+            let flat: Vec<u8> = plain.normal.level(level).chunks_exact(4).flat_map(|c| [c[0], c[1], 255, c[3]]).collect();
+            for (map, plain, bc, astc) in [("colour", plain.base_color.level(level), &bc.base_color, &astc.base_color), ("normal", &flat[..], &bc.normal, &astc.normal)] {
+                let theirs = psnr(plain, &bc7::decode_image(&bc7::encode_image(plain, s, s, &run_inline).unwrap(), s, s).unwrap(), 0..4);
+                for (codec, ours, loss) in [("BC7", bc7::decode_image(bc.level(level), s, s).unwrap(), BC7_LOSS_MAX), ("ASTC", decode_astc(astc.level(level), side), ASTC_LOSS_MAX)] {
+                    let ours = psnr(plain, &ours, 0..4);
+                    println!("[layer] {name} level {level} {codec} {map}: {ours:.2} dB, the CPU's {theirs:.2}");
+                    assert!(ours >= theirs - loss, "{name} level {level} {codec} {map}: {ours:.2} dB, the CPU's {theirs:.2}");
+                }
+            }
+        }
+    }
 }
 
 /// A level's worth of recipes through one baker, each of four shapes with six
@@ -284,7 +321,7 @@ fn twenty_four_recipes_share_a_baker() {
             let sets = bench.bake(plans);
             let wall = started.elapsed();
             for set in &sets {
-                for map in [&set.base_color, &set.normal, &set.orm] { assert_eq!((map.size, map.data.len()), (side, BakedMap::chain_bytes(map.format, side))); }
+                for map in [&set.base_color, &set.normal, orm_of(set)] { assert_eq!((map.size, map.data.len()), (side, BakedMap::chain_bytes(map.format, side))); }
             }
             assert!(sets.iter().enumerate().all(|(i, a)| sets[..i].iter().all(|b| a.base_color != b.base_color)), "each recipe is its own");
             let layers: Vec<&BakedMap> = sets.iter().map(|s| &s.base_color).collect();

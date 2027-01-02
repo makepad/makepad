@@ -262,8 +262,12 @@ pub enum SymbolicKind { Runtime = 1, Foreign = 2, Provided = 3, Site = 4 }
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum OwnerPlace {
     Ordinal { ordinal: u32, fingerprint: u64 },
-    InFile { file: Digest32, expr: u32, fingerprint: u64 },
+    InFile(Box<InFilePlace>),
 }
+
+/// A place by file revision and expression.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct InFilePlace { pub file: Digest32, pub expr: u32, pub fingerprint: u64 }
 
 /// One field or element a drop plan drops: at `off`, by `callee` (a child plan or unplanned drop
 /// glue), `count` times `stride` apart, through an aligned temporary of `packed_copy`'s size and
@@ -304,30 +308,43 @@ pub enum DropShape {
     NicheGeneral { tag: TagAt, start: u128, span: u128, untagged: Vec<DropStep>, niche: Vec<(u32, Vec<DropStep>)> },
 }
 
-/// One symbol node. Each variant is one tag ([`Node::tag`]).
+/// What a coroutine saves across its awaits: the size and alignment of the area, the digest of its
+/// states and saved values, and the digest of the coroutine's type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CoroFrame { pub size: u32, pub align: u32, pub shape: Digest32, pub ty: Digest32 }
+
+/// A canonical drop plan: its `Drop::drop`, if any, and what it drops after that.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DropPlanNode { pub user_drop: Option<UserDrop>, pub shape: DropShape }
+
+/// A coroutine body: its owner, place and captures as a closure's, and its frame.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CoroutineNode { pub owner: SymRef, pub place: OwnerPlace, pub captures: Vec<TyBytes>, pub frame: CoroFrame }
+
+/// One symbol node. Each variant is one tag ([`Node::tag`]). An arena holds one for every symbol,
+/// so what only rare kinds need is boxed.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Node {
     /// a post-normalization instance: its definition and ordered arguments
     Instance { def: DefBytes, args: Vec<Arg> },
     VTableShim { def: DefBytes, args: Vec<Arg> },
     ReifyShim { def: DefBytes, reason: ReifyReason, args: Vec<Arg> },
-    FnPtrShim { def: DefBytes, fn_ptr: TyBytes, args: Vec<Arg> },
+    FnPtrShim { def: DefBytes, fn_ptr: Box<TyBytes>, args: Vec<Arg> },
     ClosureOnceShim { call_once: DefBytes, closure: DefBytes, track_caller: bool, args: Vec<Arg> },
-    FnPtrAsPtrShim { def: DefBytes, fn_ptr: TyBytes, args: Vec<Arg> },
-    FnPtrFromPtrShim { def: DefBytes, fn_ptr: TyBytes, args: Vec<Arg> },
+    FnPtrAsPtrShim { def: DefBytes, fn_ptr: Box<TyBytes>, args: Vec<Arg> },
+    FnPtrFromPtrShim { def: DefBytes, fn_ptr: Box<TyBytes>, args: Vec<Arg> },
     /// a type's own drop in place
     DropGlue { ty: TyBytes },
     CloneGlue { ty: TyBytes },
     /// a tuple struct's or variant's constructor as a fn value: its variant and fn pointer type
     CtorGlue { variant: u32, fn_ptr: TyBytes },
     /// a canonical drop plan by its structure (never its run-local plan index)
-    DropPlan { user_drop: Option<UserDrop>, shape: DropShape },
+    DropPlan(Box<DropPlanNode>),
     /// a closure body: its owner (any code identity, nested layers included), its place there and
     /// its captures' types in order (its environment's layout)
     Closure { owner: SymRef, place: OwnerPlace, captures: Vec<TyBytes> },
-    /// a coroutine body (an async block, an async fn's body): as a closure, with the digest of its
-    /// frame, states and the drops its states need
-    Coroutine { owner: SymRef, place: OwnerPlace, captures: Vec<TyBytes>, frame: Digest32 },
+    /// a coroutine body (an async block, an async fn's body): as a closure, with its frame
+    Coroutine(Box<CoroutineNode>),
     /// an owner with no code or slot of its own (a const's body, an item holding only closures):
     /// its identity, and its own owner when it is nested
     Detached { def: DefBytes, args: Vec<Arg>, parent: Option<SymRef> },
@@ -342,6 +359,8 @@ pub enum Node {
     /// an identity-only symbol
     Symbolic { kind: SymbolicKind, name: Box<[u8]> },
 }
+
+const _: () = assert!(std::mem::size_of::<Node>() <= 64);
 
 /// The wire tag of each node kind (`Identity::tag`). Zero is never a tag.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -386,6 +405,12 @@ impl SymTag {
         }
     }
 
+    /// An instance, glue or a shim: none of their fields refers to another symbol of the arena.
+    pub(crate) fn is_leaf(self) -> bool {
+        matches!(self, Self::Instance | Self::VTableShim | Self::ReifyShim | Self::FnPtrShim | Self::ClosureOnceShim
+            | Self::FnPtrAsPtrShim | Self::FnPtrFromPtrShim | Self::DropGlue | Self::CloneGlue | Self::CtorGlue)
+    }
+
     fn is_owner(self) -> bool {
         matches!(self, Self::Instance | Self::Closure | Self::Coroutine | Self::Detached)
     }
@@ -417,9 +442,9 @@ impl Node {
             Node::DropGlue { .. } => SymTag::DropGlue,
             Node::CloneGlue { .. } => SymTag::CloneGlue,
             Node::CtorGlue { .. } => SymTag::CtorGlue,
-            Node::DropPlan { .. } => SymTag::DropPlan,
+            Node::DropPlan(_) => SymTag::DropPlan,
             Node::Closure { .. } => SymTag::Closure,
-            Node::Coroutine { .. } => SymTag::Coroutine,
+            Node::Coroutine(_) => SymTag::Coroutine,
             Node::Detached { .. } => SymTag::Detached,
             Node::Plain { .. } => SymTag::Plain,
             Node::Sandbox { .. } => SymTag::Sandbox,
@@ -436,12 +461,22 @@ impl Node {
     /// identity-only symbol have none).
     pub fn has_code(&self) -> bool { self.tag().has_code() }
 
+    /// The owner, the place there and the captures of a closure or coroutine.
+    pub(crate) fn closure(&self) -> Option<(SymRef, &OwnerPlace, &[TyBytes])> {
+        match self {
+            Node::Closure { owner, place, captures } => Some((*owner, place, captures)),
+            Node::Coroutine(c) => Some((c.owner, &c.place, &c.captures)),
+            _ => None,
+        }
+    }
+
     /// Its child references in canonical order.
     pub fn children(&self) -> Vec<SymRef> {
         fn steps(out: &mut Vec<SymRef>, s: &[DropStep]) { out.extend(s.iter().map(|s| s.callee)); }
         let mut out = Vec::new();
         match self {
-            Node::DropPlan { user_drop, shape } => {
+            Node::DropPlan(plan) => {
+                let DropPlanNode { user_drop, shape } = &**plan;
                 out.extend(user_drop.iter().map(|u| u.key));
                 match shape {
                     DropShape::Flat(s) | DropShape::NicheUntaggedOnly { steps: s, .. } => steps(&mut out, s),
@@ -452,7 +487,8 @@ impl Node {
                     }
                 }
             }
-            Node::Closure { owner, .. } | Node::Coroutine { owner, .. } => out.push(*owner),
+            Node::Closure { owner, .. } => out.push(*owner),
+            Node::Coroutine(c) => out.push(c.owner),
             Node::Detached { parent, .. } => out.extend(*parent),
             Node::Plain { base } | Node::Sandbox { base, .. } | Node::Ctfe { base } => out.push(*base),
             Node::Alias { target, .. } => out.push(*target),
@@ -648,11 +684,11 @@ fn put_place(o: &mut Vec<u8>, p: &OwnerPlace) {
             put_u32(o, *ordinal);
             put_u64(o, *fingerprint);
         }
-        OwnerPlace::InFile { file, expr, fingerprint } => {
+        OwnerPlace::InFile(p) => {
             o.push(1);
-            o.extend_from_slice(&file.0);
-            put_u32(o, *expr);
-            put_u64(o, *fingerprint);
+            o.extend_from_slice(&p.file.0);
+            put_u32(o, p.expr);
+            put_u64(o, p.fingerprint);
         }
     }
 }
@@ -663,7 +699,7 @@ fn get_place(r: &mut WireReader<'_>) -> Result<OwnerPlace, SymError> {
         1 => {
             let file = Digest32(r.array()?);
             if file.is_zero() { return Err(SymError::NotCanonical("zero file revision")); }
-            OwnerPlace::InFile { file, expr: r.u32()?, fingerprint: r.u64()? }
+            OwnerPlace::InFile(Box::new(InFilePlace { file, expr: r.u32()?, fingerprint: r.u64()? }))
         }
         tag => return Err(WireError::UnknownTag { field: "owner place", tag: tag as u64 }.into()),
     })
@@ -718,7 +754,8 @@ fn put_steps(o: &mut Vec<u8>, steps: &[DropStep], child: &mut ChildOut<'_>) {
 }
 
 fn get_steps(r: &mut WireReader<'_>, child: &mut ChildIn<'_>) -> Result<Vec<DropStep>, SymError> {
-    let n = get_len(r, 18)?;
+    // Without the callee, which an archive's node keeps apart.
+    let n = get_len(r, 14)?;
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
         let off = r.u32()?;
@@ -762,7 +799,8 @@ fn put_body(o: &mut Vec<u8>, node: &Node, child: &mut ChildOut<'_>) {
             put_u32(o, *variant);
             fn_ptr.write(o);
         }
-        Node::DropPlan { user_drop, shape } => {
+        Node::DropPlan(plan) => {
+            let DropPlanNode { user_drop, shape } = &**plan;
             match user_drop {
                 None => o.push(0),
                 Some(u) => {
@@ -811,11 +849,15 @@ fn put_body(o: &mut Vec<u8>, node: &Node, child: &mut ChildOut<'_>) {
             put_place(o, place);
             put_tys(o, captures);
         }
-        Node::Coroutine { owner, place, captures, frame } => {
+        Node::Coroutine(c) => {
+            let CoroutineNode { owner, place, captures, frame } = &**c;
             child(o, *owner);
             put_place(o, place);
             put_tys(o, captures);
-            o.extend_from_slice(&frame.0);
+            put_u32(o, frame.size);
+            put_u32(o, frame.align);
+            o.extend_from_slice(&frame.shape.0);
+            o.extend_from_slice(&frame.ty.0);
         }
         Node::Detached { def, args, parent } => {
             put_bytes(o, &def.0);
@@ -863,9 +905,9 @@ fn get_body(tag: SymTag, r: &mut WireReader<'_>, file: Option<&Arc<crate::pack::
             };
             Node::ReifyShim { def, reason, args: get_args(r, file)? }
         }
-        SymTag::FnPtrShim => Node::FnPtrShim { def: def(r)?, fn_ptr: ty(r)?, args: get_args(r, file)? },
-        SymTag::FnPtrAsPtrShim => Node::FnPtrAsPtrShim { def: def(r)?, fn_ptr: ty(r)?, args: get_args(r, file)? },
-        SymTag::FnPtrFromPtrShim => Node::FnPtrFromPtrShim { def: def(r)?, fn_ptr: ty(r)?, args: get_args(r, file)? },
+        SymTag::FnPtrShim => Node::FnPtrShim { def: def(r)?, fn_ptr: Box::new(ty(r)?), args: get_args(r, file)? },
+        SymTag::FnPtrAsPtrShim => Node::FnPtrAsPtrShim { def: def(r)?, fn_ptr: Box::new(ty(r)?), args: get_args(r, file)? },
+        SymTag::FnPtrFromPtrShim => Node::FnPtrFromPtrShim { def: def(r)?, fn_ptr: Box::new(ty(r)?), args: get_args(r, file)? },
         SymTag::ClosureOnceShim => Node::ClosureOnceShim { call_once: def(r)?, closure: def(r)?, track_caller: get_bool(r)?, args: get_args(r, file)? },
         SymTag::DropGlue => Node::DropGlue { ty: ty(r)? },
         SymTag::CloneGlue => Node::CloneGlue { ty: ty(r)? },
@@ -896,10 +938,11 @@ fn get_body(tag: SymTag, r: &mut WireReader<'_>, file: Option<&Arc<crate::pack::
                 }
                 tag => return Err(WireError::UnknownTag { field: "drop shape", tag: tag as u64 }.into()),
             };
-            Node::DropPlan { user_drop, shape }
+            Node::DropPlan(Box::new(DropPlanNode { user_drop, shape }))
         }
         SymTag::Closure => Node::Closure { owner: child(r)?, place: get_place(r)?, captures: get_tys(r, file)? },
-        SymTag::Coroutine => Node::Coroutine { owner: child(r)?, place: get_place(r)?, captures: get_tys(r, file)?, frame: Digest32(r.array()?) },
+        SymTag::Coroutine => Node::Coroutine(Box::new(CoroutineNode { owner: child(r)?, place: get_place(r)?, captures: get_tys(r, file)?,
+            frame: CoroFrame { size: r.u32()?, align: r.u32()?, shape: Digest32(r.array()?), ty: Digest32(r.array()?) } })),
         SymTag::Detached => {
             let (def, args) = (def(r)?, get_args(r, file)?);
             let parent = match r.u8()? {
@@ -955,6 +998,60 @@ fn get_head(r: &mut WireReader<'_>) -> Result<(SymTag, Digest32, usize), SymErro
     let len = relax_pool_wire::to_usize(r.u64()?, "symbol body length")?;
     if len > r.remaining() { return Err(WireError::Truncated { at: r.position(), need: len }.into()); }
     Ok((tag, krate, len))
+}
+
+/// The crate of a [`SymArena::archive_node`] with `children` children.
+pub(super) fn archive_crate(bytes: &[u8], children: usize) -> Result<Digest32, SymError> {
+    let mut r = WireReader::new(bytes);
+    // The gaps end where the high bit is clear.
+    for _ in 0..children { while r.u8()? >= 0x80 {} }
+    r.u16()?;
+    Ok(Digest32(r.array()?))
+}
+
+/// The body bytes before each of a [`SymArena::archive_node`]'s `children` children.
+fn archive_gaps(r: &mut WireReader<'_>, children: usize) -> Result<Vec<usize>, SymError> {
+    let mut gaps = Vec::with_capacity(children);
+    for _ in 0..children {
+        let (mut gap, mut shift) = (0usize, 0);
+        loop {
+            let b = r.u8()?;
+            if shift > 21 { return Err(WireError::Overflow { field: "symbol child" }.into()); }
+            gap |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b < 0x80 { break; }
+        }
+        gaps.push(gap);
+    }
+    Ok(gaps)
+}
+
+/// The tag of a [`SymArena::archive_node`] with `children` children.
+pub(super) fn archive_tag(bytes: &[u8], children: usize) -> Result<SymTag, SymError> {
+    let mut r = WireReader::new(bytes);
+    archive_gaps(&mut r, children)?;
+    SymTag::from_u16(r.u16()?)
+}
+
+/// The symbol of a [`SymArena::archive_node`] whose children have the symbols `children`.
+pub(super) fn archive_sym(bytes: &[u8], children: &[Digest32]) -> Result<Digest32, SymError> {
+    let mut r = WireReader::new(bytes);
+    let gaps = archive_gaps(&mut r, children.len())?;
+    let tag = SymTag::from_u16(r.u16()?)?;
+    let krate = Digest32(r.array()?);
+    let mut o = SYM_DOMAIN.to_vec();
+    let mut bad = None;
+    put_row(&mut o, &krate, tag, |o| {
+        for (gap, child) in gaps.iter().zip(children) {
+            match r.take(*gap) {
+                Ok(b) => o.extend_from_slice(b),
+                Err(e) => { bad = Some(e); return; }
+            }
+            o.extend_from_slice(&child.0);
+        }
+        match r.take(r.remaining()) { Ok(b) => o.extend_from_slice(b), Err(e) => bad = Some(e) }
+    });
+    match bad { Some(e) => Err(e.into()), None => Ok(Digest32(makepad_core_util::sha256::sha256(&o))) }
 }
 
 // ------------------------------------------------------------ short lookups
@@ -1018,7 +1115,7 @@ struct Wave {
     bytes: Arc<crate::pack::Bytes>,
     crates: Vec<Digest32>,
     rows: Vec<Compact>,
-    edges: Vec<(usize, SymRef)>,
+    edges: Vec<(u32, SymRef)>,
     // Most dictionary traversal needs only the header and edges.
     typed: Vec<std::sync::OnceLock<Box<[std::sync::OnceLock<Arc<Entry>>; TYPED_PAGE]>>>,
 }
@@ -1031,6 +1128,38 @@ impl std::fmt::Debug for Wave {
 
 const TYPED_PAGE: usize = 64;
 
+/// A node's place among those of its depth in a desktop dictionary. The nodes lie all over memory,
+/// so what a comparison needs of one is read once.
+#[derive(Clone, Copy, Default)]
+struct DictKey {
+    def: u64,
+    /// The first bytes of the symbol, in its order.
+    sym: u64,
+    at: u32,
+    /// Whether the node ends its group.
+    ends_group: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<DictKey>() <= 24 && !std::mem::needs_drop::<DictKey>());
+
+/// One worker's nodes in arena order. Their children and where each one's end only for a sorted
+/// dictionary.
+#[derive(Default)]
+struct DictKeys {
+    keys: Vec<DictKey>,
+    children: Vec<SymRef>,
+    child_ends: Vec<usize>,
+}
+
+/// One worker's groups of a desktop dictionary.
+#[derive(Default)]
+struct DictGroups {
+    /// Its crates in the order its nodes first name them. `heads` numbers these.
+    crates: Vec<Digest32>,
+    heads: Vec<u8>,
+    payloads: Vec<u8>,
+}
+
 struct Compact {
     sym: Digest32,
     start: u32,
@@ -1041,7 +1170,7 @@ struct Compact {
 }
 
 impl Wave {
-    fn edges(&self, i: usize) -> &[(usize, SymRef)] {
+    fn edges(&self, i: usize) -> &[(u32, SymRef)] {
         &self.edges[self.rows[i].edge as usize..self.rows.get(i + 1).map_or(self.edges.len(), |r| r.edge as usize)]
     }
 
@@ -1085,6 +1214,10 @@ impl Symbol {
         match self { Self::Full(e) => e.node.tag(), Self::Packed(w, i) => w.rows[*i as usize].tag }
     }
 
+    fn fn_ptr_arg(&self) -> bool {
+        match self { Self::Full(e) => e.node.fn_ptr_arg(), Self::Packed(w, i) => w.rows[*i as usize].fn_ptr }
+    }
+
     fn alias(&self) -> Option<SymRef> {
         match self {
             Self::Full(e) => match e.node { Node::Alias { target, .. } => Some(target), _ => None },
@@ -1092,11 +1225,17 @@ impl Symbol {
         }
     }
 
-    fn order(&self, positions: &[u32]) -> (u32, u64) {
-        let depth = |r: SymRef| positions[r.index()] + 1;
+    /// Appends the children, and gives the hash of the definition.
+    fn sort_facts(&self, children: &mut Vec<SymRef>) -> u64 {
         match self {
-            Self::Full(e) => (e.node.children().into_iter().map(depth).max().unwrap_or(0), e.node.definition_hash()),
-            Self::Packed(w, i) => (w.edges(*i as usize).iter().map(|&(_, r)| depth(r)).max().unwrap_or(0), w.definition_hash(*i as usize)),
+            Self::Full(e) => {
+                children.extend(e.node.children());
+                e.node.definition_hash()
+            }
+            Self::Packed(w, i) => {
+                children.extend(w.edges(*i as usize).iter().map(|e| e.1));
+                w.definition_hash(*i as usize)
+            }
         }
     }
 
@@ -1109,6 +1248,7 @@ impl Symbol {
                 let body = w.body(*i as usize);
                 let mut start = 0;
                 for &(at, r) in w.edges(*i as usize) {
+                    let at = at as usize;
                     out.extend_from_slice(&body[start..at]);
                     child(out, r);
                     start = at + 4;
@@ -1462,7 +1602,8 @@ impl SymArena {
         let mut positions = Vec::with_capacity(entries.len());
         let mut offset = 0usize;
         let bytes = crate::pack::Scratch::default().append(dir, |out| {
-            let mut buf = Vec::new();
+            const BATCH: usize = 64 << 10;
+            let mut buf = Vec::with_capacity(BATCH);
             for (i, slot) in entries.iter().enumerate() {
                 let Symbol::Full(e) = slot else { continue };
                 if Arc::strong_count(e) != 1 { continue; }
@@ -1476,16 +1617,22 @@ impl SymArena {
                 let start = u32::try_from(offset).map_err(|_| std::io::Error::other("dictionary spill offset"))?;
                 let edge = u32::try_from(edges.len()).map_err(|_| std::io::Error::other("dictionary spill edges"))?;
                 rows.push(Compact { sym: e.sym, start, edge, krate, tag: e.node.tag(), fn_ptr: e.node.fn_ptr_arg() });
-                out.write_all(&e.node.definition_hash().to_le_bytes())?;
-                buf.clear();
+                buf.extend_from_slice(&e.node.definition_hash().to_le_bytes());
+                let body = buf.len();
                 put_body(&mut buf, &e.node, &mut |out, r| {
-                    edges.push((out.len(), r));
+                    // Relative to the body, whose full length is checked before publication.
+                    edges.push(((out.len() - body) as u32, r));
                     put_u32(out, r.0);
                 });
-                out.write_all(&buf)?;
-                offset = offset.checked_add(8 + buf.len()).ok_or_else(|| std::io::Error::other("dictionary spill size"))?;
+                let len = buf.len() - body;
+                u32::try_from(len).map_err(|_| std::io::Error::other("dictionary spill body"))?;
+                offset = offset.checked_add(8 + len).ok_or_else(|| std::io::Error::other("dictionary spill size"))?;
+                if buf.len() >= BATCH {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
             }
-            Ok(())
+            out.write_all(&buf)
         })?;
         edges.shrink_to_fit();
         let typed = (0..rows.len().div_ceil(TYPED_PAGE)).map(|_| Default::default()).collect();
@@ -1526,10 +1673,8 @@ impl SymArena {
                 Node::FnPtrShim { args, fn_ptr, .. } | Node::FnPtrAsPtrShim { args, fn_ptr, .. }
                 | Node::FnPtrFromPtrShim { args, fn_ptr, .. } => { compact(fn_ptr); args }
                 Node::DropGlue { ty } | Node::CloneGlue { ty } | Node::CtorGlue { fn_ptr: ty, .. } => { compact(ty); continue; }
-                Node::Closure { captures, .. } | Node::Coroutine { captures, .. } => {
-                    captures.iter_mut().for_each(&mut compact);
-                    continue;
-                }
+                Node::Closure { captures, .. } => { captures.iter_mut().for_each(&mut compact); continue; }
+                Node::Coroutine(c) => { c.captures.iter_mut().for_each(&mut compact); continue; }
                 _ => continue,
             };
             for arg in args {
@@ -1554,7 +1699,31 @@ impl SymArena {
 
     pub fn sym(&self, r: SymRef) -> Digest32 { self.entries[r.index()].sym() }
 
+    /// The digests of the first `end` symbols, for a reader that goes on beside later interning.
+    pub(super) fn syms(&self, end: usize) -> Vec<Digest32> {
+        let entries = &self.entries[..end];
+        let per = end.div_ceil(super::image_workers().max(1)).max(4096);
+        let mut syms = vec![Digest32::ZERO; end];
+        crate::pool::scope(|scope| {
+            let copy = |out: &mut [Digest32], part: &[Symbol]| for (out, e) in out.iter_mut().zip(part) { *out = e.sym(); };
+            let mut parts = syms.chunks_mut(per).zip(entries.chunks(per));
+            let first = parts.next();
+            for (out, part) in parts { scope.spawn(move || copy(out, part)); }
+            if let Some((out, part)) = first { copy(out, part); }
+        });
+        syms
+    }
+
     pub fn mode(&self, r: SymRef) -> LoweringMode { self.entries[r.index()].tag().mode() }
+
+    pub(super) fn has_code(&self, r: SymRef) -> bool { self.entries[r.index()].tag().has_code() }
+
+    pub(super) fn fn_ptr_arg(&self, r: SymRef) -> bool { self.entries[r.index()].fn_ptr_arg() }
+
+    /// Look up a projection's dictionary ordinal and verify its full structural key.
+    pub(super) fn at(&self, index: u32, key: &Digest32) -> Option<SymRef> {
+        (self.entries.get(index as usize)?.sym() == *key).then_some(SymRef(index))
+    }
 
     /// The node a full digest names, compared by canonical equality on insertion.
     pub fn lookup(&self, sym: &Digest32) -> Option<SymRef> { self.by_sym.get(sym, |r| self.sym(r)) }
@@ -1602,12 +1771,14 @@ impl SymArena {
             }
             Ok(())
         };
+        let closure_owner = |owner| if child(owner)?.is_owner() { Ok(()) } else { Err(SymError::NotCanonical("closure owner")) };
         fn ascending<K: Ord + Copy, V>(v: &[(K, V)]) -> bool { v.windows(2).all(|w| w[0].0 < w[1].0) }
         match node {
             Node::Instance { args: a, .. } | Node::VTableShim { args: a, .. } | Node::ReifyShim { args: a, .. } | Node::FnPtrShim { args: a, .. }
             | Node::ClosureOnceShim { args: a, .. } | Node::FnPtrAsPtrShim { args: a, .. } | Node::FnPtrFromPtrShim { args: a, .. } => args(a.as_slice())?,
             Node::DropGlue { .. } | Node::CloneGlue { .. } | Node::CtorGlue { .. } | Node::Symbolic { .. } => {}
-            Node::DropPlan { user_drop, shape } => {
+            Node::DropPlan(plan) => {
+                let DropPlanNode { user_drop, shape } = &**plan;
                 if let Some(u) = user_drop {
                     if !matches!(child(u.key)?, SymTag::Instance) { return Err(SymError::NotCanonical("user drop is no instance")); }
                 }
@@ -1624,9 +1795,8 @@ impl SymArena {
                     }
                 }
             }
-            Node::Closure { owner, .. } | Node::Coroutine { owner, .. } => {
-                if !child(*owner)?.is_owner() { return Err(SymError::NotCanonical("closure owner")); }
-            }
+            Node::Closure { owner, .. } => closure_owner(*owner)?,
+            Node::Coroutine(c) => closure_owner(c.owner)?,
             Node::Detached { args: a, parent, .. } => {
                 args(a.as_slice())?;
                 if let Some(p) = parent {
@@ -1666,12 +1836,28 @@ impl SymArena {
         self.insert(Entry { krate, node, sym })
     }
 
-    /// An instance has no dictionary-local references. Once its definition
-    /// and substitutions agree, its immutable entry can be shared verbatim.
-    pub(super) fn share_instance(&mut self, source: &Self, r: SymRef) -> Result<SymRef, SymError> {
-        let entry = source.entries.get(r.index()).ok_or(SymError::Missing)?.entry();
-        if !matches!(entry.node, Node::Instance { .. }) { return Err(SymError::NotCanonical("expected instance")); }
-        self.insert(entry.clone())
+    pub(super) fn reserve(&mut self, more: usize) {
+        self.entries.reserve(more);
+        self.by_sym.first.reserve(more);
+    }
+
+    /// A leaf has no dictionary-local references. Once all its fields
+    /// agree, its immutable entry can be shared verbatim.
+    pub(super) fn share_leaf(&mut self, source: &Self, r: SymRef) -> Result<SymRef, SymError> {
+        let symbol = source.entries.get(r.index()).ok_or(SymError::Missing)?;
+        if !symbol.tag().is_leaf() { return Err(SymError::NotCanonical("expected leaf symbol")); }
+        self.insert(symbol.entry().clone())
+    }
+
+    /// A closure without captures refers to its owner alone. Where `owner` is the owner's symbol
+    /// in this arena, nothing its digest covers differs from the closure's entry in `source`.
+    pub(super) fn share_closure(&mut self, source: &Self, r: SymRef, owner: SymRef) -> Result<SymRef, SymError> {
+        let Entry { krate, node, sym } = &**source.entries.get(r.index()).ok_or(SymError::Missing)?.entry();
+        let Node::Closure { owner: from, place, captures } = node else { return Err(SymError::NotCanonical("expected closure")) };
+        if !captures.is_empty() || source.sym(*from) != self.sym(owner) || self.krate(owner) != *krate {
+            return Err(SymError::NotCanonical("another closure owner"));
+        }
+        self.insert(Entry { krate: *krate, node: Node::Closure { owner, place: place.clone(), captures: Vec::new() }, sym: *sym })
     }
 
     fn insert(&mut self, entry: impl std::borrow::Borrow<Entry> + Into<Arc<Entry>>) -> Result<SymRef, SymError> {
@@ -1694,6 +1880,47 @@ impl SymArena {
         let mut o = Vec::new();
         put_expanded(&|r| self.entries[r.index()].entry().as_ref(), &mut o, r);
         o
+    }
+
+    /// Node `r` for an archive's dictionary ([`relax_pool_wire::v3::Node`]) and its children: the
+    /// body bytes before each child (LEB128), then tag, crate and the body without its children.
+    /// [`archive_sym`] gives its symbol back.
+    pub(super) fn archive_node(&self, r: SymRef) -> (Vec<u8>, Vec<SymRef>) {
+        let symbol = &self.entries[r.index()];
+        let (mut body, mut out, mut children, mut last) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        symbol.write(&mut body, &mut |body, child| {
+            let mut gap = body.len() - last;
+            last = body.len();
+            while gap >= 0x80 {
+                out.push(gap as u8 | 0x80);
+                gap >>= 7;
+            }
+            out.push(gap as u8);
+            children.push(child);
+        });
+        put_u16(&mut out, symbol.tag() as u16);
+        out.extend_from_slice(&symbol.krate().0);
+        out.extend_from_slice(&body);
+        (out, children)
+    }
+
+    /// Interns what [`SymArena::archive_node`] wrote as `bytes`. Its children are `children` here.
+    pub(super) fn intern_archived(&mut self, bytes: &[u8], children: &[SymRef]) -> Result<SymRef, SymError> {
+        let mut r = WireReader::new(bytes);
+        let gaps = archive_gaps(&mut r, children.len())?;
+        let tag = SymTag::from_u16(r.u16()?)?;
+        let krate = Digest32(r.array()?);
+        let mut at = r.position();
+        let mut rest = gaps.iter().zip(children);
+        let node = get_body(tag, &mut r, None, &mut |r| {
+            let (gap, &child) = rest.next().ok_or(SymError::Missing)?;
+            at += gap;
+            if r.position() != at { return Err(SymError::NotCanonical("archive child")); }
+            Ok(child)
+        })?;
+        if rest.next().is_some() { return Err(SymError::NotCanonical("archive children")); }
+        r.finish()?;
+        self.intern(krate, node)
     }
 
     /// The pool index identity of node `r` in symbol namespace `namespace`, its payload in `buf`.
@@ -1755,90 +1982,181 @@ impl SymArena {
     /// The in-memory arena and the live slot namespace never move.
     pub(super) fn append_desktop_dict(&self, out: &mut Vec<u8>, workers: usize, global: Option<Digest32>,
         ordinals: Option<&mut Vec<u32>>) -> Result<(), WireError> {
-        let mut order = Vec::with_capacity(self.len());
         let mut identity = Vec::new();
         let sorted = ordinals.is_some();
         let positions = ordinals.unwrap_or(&mut identity);
-        positions.clear();
-        for (i, symbol) in self.entries.iter().enumerate() {
-            let (depth, def) = if sorted { symbol.order(positions) } else { (0, 0) };
-            positions.push(depth);
-            order.push((depth, def, i));
-        }
-        if sorted {
-            super::pool_pack::sort_rows(&mut order, workers, |a, b| {
-                (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| self.entries[a.2].sym().cmp(&self.entries[b.2].sym()))
-            });
-        }
+        let worker = |_| WireError::Invalid { field: "dictionary worker" };
+        let order = self.desktop_order(sorted, positions, workers).map_err(worker)?;
         let mut groups = Vec::new();
         let mut start = 0;
-        for (at, &(_, _, i)) in order.iter().enumerate() {
-            positions[i] = at as u32;
-            if self.entries[i].sym().0[Digest32::LEN - 1] == 0 || at + 1 == self.len() {
+        for (at, key) in order.iter().enumerate() {
+            positions[key.at as usize] = at as u32;
+            if key.ends_group || at + 1 == order.len() {
                 groups.push(&order[start..=at]);
                 start = at + 1;
             }
         }
-        let entries = &self.entries;
-        let remap = |child: SymRef| positions[child.index()];
-        let compress = |groups: &[&[(u32, u64, usize)]]| -> Result<Vec<u8>, WireError> {
-            let mut payloads = Vec::new();
-            let mut raw = Vec::new();
-            for &group in groups {
-                raw.clear();
-                for &(_, _, i) in group {
-                    let e = &entries[i];
-                    // The single child of an alias is stored in its launch head.
-                    e.write(&mut raw, &mut |bytes, child| {
-                        if e.tag() != SymTag::Alias { put_u32(bytes, remap(child)); }
-                    });
-                }
-                put_len(&mut payloads, group.len());
-                put_u64(&mut payloads, raw.len() as u64);
-                let size = payloads.len();
-                put_u64(&mut payloads, 0);
-                let len = relax_pool_wire::frame::lz4_encode(&raw, &[], &mut payloads)?;
-                payloads[size..size + 8].copy_from_slice(&len.to_le_bytes());
-            }
-            Ok(payloads)
-        };
+        let positions = &*positions;
         let per = groups.len().div_ceil(workers.max(1)).max(1);
+        let parts = crate::pool::scope(|scope| {
+            let jobs: Vec<_> = groups.chunks(per).map(|part| scope.spawn(move || self.desktop_groups(part, positions))).collect();
+            jobs.into_iter().map(|job| job.join().map_err(worker)?).collect::<Result<Vec<_>, WireError>>()
+        })?;
+        put_u16(out, DESKTOP_DICT);
+        out.extend_from_slice(&global.unwrap_or(Digest32::ZERO).0);
+        let mut crates = FxHashMap::default();
+        let count = out.len();
+        put_u32(out, 0);
+        let numbers: Vec<Vec<u32>> = parts.iter().map(|part| part.crates.iter().map(|krate| {
+            let next = crates.len() as u32;
+            *crates.entry(*krate).or_insert_with(|| {
+                out.extend_from_slice(&krate.0);
+                next
+            })
+        }).collect()).collect();
+        out[count..count + 4].copy_from_slice(&(crates.len() as u32).to_le_bytes());
+        put_len(out, self.len());
+        // The final buffer can be as large as all partitions combined.
+        // Retire the input mappings before reserving it, in one pass.
+        if sorted { crate::pack::release_scratch(); }
+        // Zeroed storage is first touched by the worker that fills it.
+        let start = out.len();
+        let mut whole = vec![0; start + parts.iter().map(|part| part.heads.len() + part.payloads.len()).sum::<usize>()];
+        whole[..start].copy_from_slice(out);
+        let (mut heads, mut payloads) = whole[start..].split_at_mut(parts.iter().map(|part| part.heads.len()).sum());
         crate::pool::scope(|scope| {
-            let compress = &compress;
-            let jobs: Vec<_> = groups.chunks(per).map(|part| scope.spawn(move || compress(part))).collect();
-            put_u16(out, DESKTOP_DICT);
-            out.extend_from_slice(&global.unwrap_or(Digest32::ZERO).0);
-            let mut crates = FxHashMap::default();
-            let at = out.len();
-            put_u32(out, 0);
-            for &(_, _, i) in &order {
-                let krate = entries[i].krate();
-                let next = crates.len() as u32;
-                crates.entry(krate).or_insert_with(|| {
-                    out.extend_from_slice(&krate.0);
-                    next
+            for (part, numbers) in parts.into_iter().zip(&numbers) {
+                let (head, payload);
+                (head, heads) = std::mem::take(&mut heads).split_at_mut(part.heads.len());
+                (payload, payloads) = std::mem::take(&mut payloads).split_at_mut(part.payloads.len());
+                scope.spawn(move || {
+                    head.copy_from_slice(&part.heads);
+                    for head in head.chunks_exact_mut(DESKTOP_HEAD) {
+                        let krate = &mut head[2..6];
+                        let local = u32::from_le_bytes(krate.try_into().expect("four bytes"));
+                        krate.copy_from_slice(&numbers[local as usize].to_le_bytes());
+                    }
+                    payload.copy_from_slice(&part.payloads);
                 });
             }
-            out[at..at + 4].copy_from_slice(&(crates.len() as u32).to_le_bytes());
-            put_len(out, self.len());
-            for &(_, _, i) in &order {
-                let e = &entries[i];
-                put_u16(out, e.tag() as u16);
-                put_u32(out, crates[&e.krate()]);
-                put_u32(out, e.alias().map_or(u32::MAX, remap));
-                put_bool(out, match e { Symbol::Full(e) => e.node.fn_ptr_arg(), Symbol::Packed(w, i) => w.rows[*i as usize].fn_ptr });
+        });
+        *out = whole;
+        Ok(())
+    }
+
+    /// The nodes in the order of a desktop dictionary: by depth, definition and symbol if `sorted`,
+    /// else as they are. Leaves one entry for each in `positions`, whatever it is.
+    fn desktop_order(&self, sorted: bool, positions: &mut Vec<u32>, workers: usize) -> std::thread::Result<Vec<DictKey>> {
+        let per = self.len().div_ceil(workers.max(1)).max(1);
+        let parts = crate::pool::scope(|scope| {
+            let jobs: Vec<_> = self.entries.chunks(per).enumerate().map(|(k, part)| scope.spawn(move || {
+                let mut out = DictKeys { keys: Vec::with_capacity(part.len()), ..Default::default() };
+                for (i, symbol) in part.iter().enumerate() {
+                    let sym = symbol.sym().0;
+                    let mut key = DictKey { at: (k * per + i) as u32, ends_group: sym[Digest32::LEN - 1] == 0, ..Default::default() };
+                    if sorted {
+                        key.def = symbol.sort_facts(&mut out.children);
+                        key.sym = u64::from_be_bytes(*sym.first_chunk().expect("a digest's first bytes"));
+                        out.child_ends.push(out.children.len());
+                    }
+                    out.keys.push(key);
+                }
+                out
+            })).collect();
+            jobs.into_iter().map(|job| job.join()).collect::<std::thread::Result<Vec<_>>>()
+        })?;
+        positions.clear();
+        if !sorted {
+            positions.resize(self.len(), 0);
+            return Ok(parts.into_iter().flat_map(|part| part.keys).collect());
+        }
+        // A child lies before its parent. A node's position is its depth until the order is known.
+        positions.reserve(self.len());
+        // How many nodes of each depth there are, in all and in each part.
+        let mut depths = Vec::new();
+        let mut counts = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let mut own = vec![0; depths.len()];
+            let mut start = 0;
+            for &end in &part.child_ends {
+                let children = &part.children[start..end];
+                start = end;
+                let depth = children.iter().map(|c| positions[c.index()] + 1).max().unwrap_or(0);
+                positions.push(depth);
+                if depth as usize == own.len() { own.push(0); }
+                own[depth as usize] += 1;
             }
-            let mut payloads = Vec::with_capacity(jobs.len());
-            for job in jobs {
-                payloads.push(job.join().map_err(|_| WireError::Invalid { field: "dictionary worker" })??);
+            depths.resize(own.len(), 0);
+            for (all, nodes) in depths.iter_mut().zip(&own) { *all += nodes; }
+            counts.push(own);
+        }
+        let mut order = vec![DictKey::default(); self.len()];
+        // Each part fills its own range of every depth.
+        let mut ranges: Vec<Vec<&mut [DictKey]>> = parts.iter().map(|_| Vec::with_capacity(depths.len())).collect();
+        let mut rest = order.as_mut_slice();
+        for depth in 0..depths.len() {
+            for (ranges, own) in ranges.iter_mut().zip(&counts) {
+                let (range, next) = std::mem::take(&mut rest).split_at_mut(own.get(depth).copied().unwrap_or(0));
+                ranges.push(range);
+                rest = next;
             }
-            // The final buffer can be as large as all partitions combined.
-            // Retire the input mappings before reserving it, in one pass.
-            if sorted { crate::pack::release_scratch(); }
-            out.reserve_exact(payloads.iter().map(Vec::len).sum());
-            for bytes in payloads { out.extend_from_slice(&bytes); }
-            Ok(())
-        })
+        }
+        let at = &*positions;
+        crate::pool::scope(|scope| {
+            for (part, mut ranges) in parts.into_iter().zip(ranges) {
+                scope.spawn(move || {
+                    let mut next = vec![0; ranges.len()];
+                    for key in part.keys {
+                        let depth = at[key.at as usize] as usize;
+                        ranges[depth][next[depth]] = key;
+                        next[depth] += 1;
+                    }
+                });
+            }
+        });
+        // One depth after another: each sort divides all the workers.
+        let mut rest = order.as_mut_slice();
+        for nodes in depths {
+            let depth;
+            (depth, rest) = rest.split_at_mut(nodes);
+            super::pool_pack::sort_rows(depth, workers, |a, b| {
+                (a.def, a.sym).cmp(&(b.def, b.sym)).then_with(|| self.entries[a.at as usize].sym().cmp(&self.entries[b.at as usize].sym()))
+            });
+        }
+        Ok(order)
+    }
+
+    /// Encodes `groups`, with the child of a node by its place in `positions`.
+    fn desktop_groups(&self, groups: &[&[DictKey]], positions: &[u32]) -> Result<DictGroups, WireError> {
+        let remap = |child: SymRef| positions[child.index()];
+        let mut out = DictGroups { heads: Vec::with_capacity(groups.iter().map(|g| g.len()).sum::<usize>() * DESKTOP_HEAD), ..Default::default() };
+        let mut crates = FxHashMap::default();
+        let mut raw = Vec::new();
+        for &group in groups {
+            raw.clear();
+            for key in group {
+                let e = &self.entries[key.at as usize];
+                // The single child of an alias is stored in its launch head.
+                e.write(&mut raw, &mut |bytes, child| {
+                    if e.tag() != SymTag::Alias { put_u32(bytes, remap(child)); }
+                });
+                let krate = e.krate();
+                put_u16(&mut out.heads, e.tag() as u16);
+                put_u32(&mut out.heads, *crates.entry(krate).or_insert_with(|| {
+                    out.crates.push(krate);
+                    out.crates.len() as u32 - 1
+                }));
+                put_u32(&mut out.heads, e.alias().map_or(u32::MAX, remap));
+                put_bool(&mut out.heads, e.fn_ptr_arg());
+            }
+            put_len(&mut out.payloads, group.len());
+            put_u64(&mut out.payloads, raw.len() as u64);
+            let size = out.payloads.len();
+            put_u64(&mut out.payloads, 0);
+            let len = relax_pool_wire::frame::lz4_encode(&raw, &[], &mut out.payloads)?;
+            out.payloads[size..size + 8].copy_from_slice(&len.to_le_bytes());
+        }
+        Ok(out)
     }
 
     /// Every node once, in arena order, children by dictionary index.
@@ -1992,7 +2310,7 @@ impl SharingTable {
         if s.logical == s.exemplar { return Err(SymError::Cycle); }
         for d in [&s.logical, &s.exemplar] {
             let r = arena.lookup(d).ok_or(SymError::Missing)?;
-            if !arena.node(r).has_code() { return Err(SymError::NotCanonical("sharing of no code")); }
+            if !arena.has_code(r) { return Err(SymError::NotCanonical("sharing of no code")); }
         }
         if self.aliases.contains_key(&s.logical) || self.by_logical.contains_key(&s.exemplar) {
             // (one hop: an existing edge would chain on this one, and may close a cycle)
@@ -2103,31 +2421,31 @@ pub(crate) mod tests {
         for reason in [ReifyReason::Absent, ReifyReason::FnPtr, ReifyReason::Vtable] {
             v.push(a.intern(k, Node::ReifyShim { def: def("app::g"), reason, args: vec![] }).unwrap());
         }
-        v.push(a.intern(k, Node::FnPtrShim { def: def("core::ops::Fn::call"), fn_ptr: ty("fn(i32)"), args: vec![] }).unwrap());
+        v.push(a.intern(k, Node::FnPtrShim { def: def("core::ops::Fn::call"), fn_ptr: Box::new(ty("fn(i32)")), args: vec![] }).unwrap());
         for track_caller in [false, true] {
             v.push(a.intern(k, Node::ClosureOnceShim { call_once: def("core::ops::FnOnce::call_once"), closure: def("app::f::{closure#0}"), track_caller, args: vec![i32_arg.clone()] }).unwrap());
         }
-        v.push(a.intern(k, Node::FnPtrAsPtrShim { def: def("app::h"), fn_ptr: ty("fn()"), args: vec![] }).unwrap());
-        v.push(a.intern(k, Node::FnPtrFromPtrShim { def: def("app::h"), fn_ptr: ty("fn()"), args: vec![] }).unwrap());
+        v.push(a.intern(k, Node::FnPtrAsPtrShim { def: def("app::h"), fn_ptr: Box::new(ty("fn()")), args: vec![] }).unwrap());
+        v.push(a.intern(k, Node::FnPtrFromPtrShim { def: def("app::h"), fn_ptr: Box::new(ty("fn()")), args: vec![] }).unwrap());
         let drop_s = a.intern(k, Node::DropGlue { ty: ty("app::S") }).unwrap();
         v.push(drop_s);
         v.push(a.intern(k, Node::CloneGlue { ty: ty("(app::S, u8)") }).unwrap());
         v.push(a.intern(k, Node::CtorGlue { variant: 2, fn_ptr: ty("fn(u8) -> app::E") }).unwrap());
         let dtor = a.intern(k, Node::Instance { def: def("<app::S as Drop>::drop"), args: vec![] }).unwrap();
         let step = |callee, off, packed_copy| DropStep { off, callee, may_unwind: true, packed_copy, count: 1, stride: 0 };
-        let child = a.intern(k, Node::DropPlan { user_drop: Some(UserDrop { key: dtor, may_unwind: false }),
-            shape: DropShape::Flat(vec![step(drop_s, 0, None), DropStep { off: 8, callee: drop_s, may_unwind: false, packed_copy: Some((24, 8)), count: 4, stride: 24 }]) }).unwrap();
+        let child = a.intern(k, Node::DropPlan(Box::new(DropPlanNode { user_drop: Some(UserDrop { key: dtor, may_unwind: false }),
+            shape: DropShape::Flat(vec![step(drop_s, 0, None), DropStep { off: 8, callee: drop_s, may_unwind: false, packed_copy: Some((24, 8)), count: 4, stride: 24 }]) }))).unwrap();
         v.push(child);
         let tag = TagAt { off: 0, bytes: 1, signed: false };
-        v.push(a.intern(k, Node::DropPlan { user_drop: None, shape: DropShape::Direct { tag, variants: vec![(0, vec![step(child, 8, None)]), (2, vec![step(drop_s, 16, None)])] } }).unwrap());
-        v.push(a.intern(k, Node::DropPlan { user_drop: None, shape: DropShape::NicheUntaggedOnly { tag: TagAt { off: 0, bytes: 8, signed: false }, start: 1, span: 0, steps: vec![step(child, 0, None)] } }).unwrap());
-        v.push(a.intern(k, Node::DropPlan { user_drop: None, shape: DropShape::NicheGeneral { tag: TagAt { off: 4, bytes: 4, signed: true }, start: 7, span: 2, untagged: vec![step(child, 0, None)], niche: vec![(0, vec![step(drop_s, 8, None)]), (1, vec![])] } }).unwrap());
+        v.push(a.intern(k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Direct { tag, variants: vec![(0, vec![step(child, 8, None)]), (2, vec![step(drop_s, 16, None)])] } }))).unwrap());
+        v.push(a.intern(k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::NicheUntaggedOnly { tag: TagAt { off: 0, bytes: 8, signed: false }, start: 1, span: 0, steps: vec![step(child, 0, None)] } }))).unwrap());
+        v.push(a.intern(k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::NicheGeneral { tag: TagAt { off: 4, bytes: 4, signed: true }, start: 7, span: 2, untagged: vec![step(child, 0, None)], niche: vec![(0, vec![step(drop_s, 8, None)]), (1, vec![])] } }))).unwrap());
         // a detached owner with no code (a const) nested in an instance, a coroutine in it, a closure in that
         let detached = a.intern(k, Node::Detached { def: def("app::K"), args: vec![], parent: Some(inst) }).unwrap();
         v.push(detached);
-        let coro = a.intern(k, Node::Coroutine { owner: detached, place: OwnerPlace::Ordinal { ordinal: 0, fingerprint: 0x1234 }, captures: vec![ty("&u8")], frame: Digest32([7; 32]) }).unwrap();
+        let coro = a.intern(k, Node::Coroutine(Box::new(CoroutineNode { owner: detached, place: OwnerPlace::Ordinal { ordinal: 0, fingerprint: 0x1234 }, captures: vec![ty("&u8")], frame: CoroFrame { size: 24, align: 8, shape: Digest32([7; 32]), ty: Digest32([8; 32]) } }))).unwrap();
         v.push(coro);
-        let closure = a.intern(k, Node::Closure { owner: coro, place: OwnerPlace::InFile { file: Digest32([9; 32]), expr: 41, fingerprint: 0x55 }, captures: vec![ty("u32"), ty("&mut app::S")] }).unwrap();
+        let closure = a.intern(k, Node::Closure { owner: coro, place: OwnerPlace::InFile(Box::new(InFilePlace { file: Digest32([9; 32]), expr: 41, fingerprint: 0x55 })), captures: vec![ty("u32"), ty("&mut app::S")] }).unwrap();
         v.push(closure);
         v.push(a.intern(k, Node::Plain { base: closure }).unwrap());
         v.push(a.intern(k, Node::Sandbox { base: inst, policy: Digest32([3; 32]), transforms: 0b101 }).unwrap());
@@ -2136,6 +2454,52 @@ pub(crate) mod tests {
         v.push(a.intern(k, Node::Alias { kind: AliasKind::MonoFold, def: def("app::f"), args: vec![Arg::Ty(ty("u32"))], target: inst }).unwrap());
         v.push(a.intern(k, Node::Symbolic { kind: SymbolicKind::Runtime, name: b"relax_alloc"[..].into() }).unwrap());
         v
+    }
+
+    #[test]
+    fn precompile_shares_only_symbols_without_references() {
+        let (mut source, mut copy) = (SymArena::new(), SymArena::new());
+        let mut shared = std::collections::BTreeSet::new();
+        for r in every_kind(&mut source) {
+            let (tag, before) = (source.node(r).tag(), copy.len());
+            if !tag.is_leaf() {
+                assert_eq!(copy.share_leaf(&source, r), Err(SymError::NotCanonical("expected leaf symbol")), "{tag:?}");
+                assert_eq!(copy.len(), before);
+                continue;
+            }
+            assert!(source.node(r).children().is_empty());
+            let local = copy.share_leaf(&source, r).unwrap();
+            assert!(Arc::ptr_eq(&copy.pin(local), &source.pin(r)));
+            assert_eq!(copy.share_leaf(&source, r), Ok(local));
+            // An encoder arrives at the same symbol.
+            assert_eq!(copy.intern(source.krate(r), source.node(r).clone()), Ok(local));
+            assert_eq!((copy.sym(local), copy.len()), (source.sym(r), before + 1));
+            shared.insert(tag as u16);
+        }
+        assert_eq!(shared, (SymTag::Instance as u16..=SymTag::CtorGlue as u16).collect());
+        assert_eq!(copy.share_leaf(&source, SymRef(source.len() as u32)), Err(SymError::Missing));
+    }
+
+    #[test]
+    fn precompile_shares_a_closure_only_under_its_own_owner() {
+        let (mut source, mut copy) = (SymArena::new(), SymArena::new());
+        let owner = |a: &mut SymArena, name| a.intern(crate_a(), Node::Instance { def: def(name), args: vec![] }).unwrap();
+        let closure = |owner, captures| Node::Closure { owner, place: OwnerPlace::Ordinal { ordinal: 1, fingerprint: 7 }, captures };
+        let from = owner(&mut source, "app::f");
+        let r = source.intern(crate_a(), closure(from, vec![])).unwrap();
+        // The owners have different numbers in the two arenas.
+        let other = owner(&mut copy, "app::g");
+        let to = owner(&mut copy, "app::f");
+        let local = copy.share_closure(&source, r, to).unwrap();
+        assert_eq!((copy.sym(local), copy.node(local)), (source.sym(r), &closure(to, vec![])));
+        assert_eq!(copy.intern(crate_a(), closure(to, vec![])), Ok(local));
+        let captures = source.intern(crate_a(), closure(from, vec![ty("u8")])).unwrap();
+        let foreign = source.intern(crate_b(), closure(from, vec![])).unwrap();
+        let before = copy.len();
+        for (r, owner) in [(r, other), (captures, to), (foreign, to), (from, to)] {
+            assert!(matches!(copy.share_closure(&source, r, owner), Err(SymError::NotCanonical(_))));
+        }
+        assert_eq!(copy.len(), before);
     }
 
     #[test]
@@ -2175,10 +2539,19 @@ pub(crate) mod tests {
             (a.encode_dict(), bytes, positions)
         };
         let expected = dictionary(&arena);
+        let heads = |a: &SymArena| (0..a.len() as u32).map(|i| {
+            let r = SymRef(i);
+            (a.alias(r), a.has_code(r), a.fn_ptr_arg(r))
+        }).collect::<Vec<_>>();
+        let expected_heads = heads(&arena);
         let expanded: Vec<_> = (0..arena.len() as u32).map(|i| arena.expanded(SymRef(i))).collect();
         let dir = std::env::temp_dir().join(format!("relax-symbols-{}", crate::pack::nonce()));
         arena.spill_wave(0, &dir).unwrap();
         assert_eq!(dictionary(&arena), expected);
+        assert_eq!(heads(&arena), expected_heads);
+        assert_eq!(arena.at(root.0, &arena.sym(root)), Some(root));
+        assert_eq!(arena.at(root.0, &arena.sym(pinned)), None);
+        assert_eq!(arena.at(u32::MAX, &arena.sym(root)), None);
         let Symbol::Packed(wave, i) = &arena.entries[root.index()] else { panic!() };
         assert!(wave.typed[*i as usize / TYPED_PAGE].get().is_none());
         assert!(std::mem::size_of::<Compact>() <= 48);
@@ -2243,6 +2616,16 @@ pub(crate) mod tests {
         assert_eq!(later.index(), frozen.prefix.len());
         let tags: std::collections::HashSet<u16> = all.iter().map(|r| a.node(*r).tag() as u16).collect();
         assert_eq!(tags.len(), SymTag::ALL.len(), "every tag is covered");
+        // an archive's node and its children's symbols give the symbol, and the nodes the arena
+        let mut archived = SymArena::new();
+        for i in 0..a.len() {
+            let r = SymRef(i as u32);
+            let (bytes, children) = a.archive_node(r);
+            assert_eq!(archived.intern_archived(&bytes, &children).unwrap(), r, "{:?}", a.node(r).tag());
+            assert_eq!(archived.node(r), a.node(r));
+            let children: Vec<_> = children.into_iter().map(|c| a.sym(c)).collect();
+            assert_eq!(archive_sym(&bytes, &children).unwrap(), a.sym(r));
+        }
         // expanded: a fresh arena rebuilds each node, equal symbol, byte-identical again
         for &r in &all {
             let bytes = a.expanded(r);
@@ -2394,6 +2777,82 @@ pub(crate) mod tests {
         assert_eq!(encode([1, 2, 0], 1), encode([2, 0, 1], 3));
     }
 
+    /// Definitions and the first bytes of symbols repeat, and depths and crates mix.
+    #[test]
+    fn desktop_order_is_by_depth_definition_and_symbol_for_any_worker_count() {
+        let mut a = SymArena::new();
+        let mut depths: Vec<u32> = Vec::new();
+        for i in 0..9000u32 {
+            let krate = if i % 5 == 0 { crate_b() } else { crate_a() };
+            let base = SymRef(i.wrapping_mul(2_654_435_761) % i.max(1));
+            let (node, depth) = match i % 3 {
+                0 => (Node::Instance { def: def(&format!("f{}", i % 40)), args: vec![Arg::Ty(ty(&i.to_string()))] }, 0),
+                1 => (Node::Closure { owner: base, place: OwnerPlace::Ordinal { ordinal: i, fingerprint: 0 }, captures: Vec::new() }, depths[base.index()] + 1),
+                _ => (Node::Alias { kind: AliasKind::MonoFold, def: def(&format!("a{}", i % 40)), args: vec![Arg::Ty(ty(&i.to_string()))], target: base }, depths[base.index()] + 1),
+            };
+            let mut sym = [0; Digest32::LEN];
+            sym[0] = (i % 4) as u8;
+            sym[8..12].copy_from_slice(&i.wrapping_mul(2_654_435_761).to_be_bytes());
+            sym[31] = i as u8;
+            a.insert(Entry { krate, node, sym: Digest32(sym) }).unwrap();
+            depths.push(depth);
+        }
+        let mut order: Vec<u32> = (0..a.len() as u32).collect();
+        order.sort_by_key(|&i| {
+            let e = a.entries[i as usize].entry();
+            (depths[i as usize], e.node.definition_hash(), e.sym)
+        });
+        let mut positions = vec![0; a.len()];
+        for (at, &i) in order.iter().enumerate() { positions[i as usize] = at as u32; }
+        let mut first = None;
+        for workers in [1, 2, 3, 8, 64] {
+            let (mut bytes, mut got) = (Vec::new(), vec![7; 3]);
+            a.append_desktop_dict(&mut bytes, workers, None, Some(&mut got)).unwrap();
+            assert!(got == positions, "{workers} workers");
+            assert!(*first.get_or_insert_with(|| bytes.clone()) == bytes, "{workers} workers");
+        }
+        let bytes = first.unwrap();
+        // The crates in the order the nodes first name them, then a head for each node.
+        let krate = |i: u32| a.krate(SymRef(i));
+        let crates = [krate(order[0]), if krate(order[0]) == crate_a() { crate_b() } else { crate_a() }];
+        assert_eq!(bytes[38..102], [crates[0].0, crates[1].0].concat());
+        for (head, &i) in bytes[106..].chunks_exact(DESKTOP_HEAD).zip(&order) {
+            let e = &a.entries[i as usize];
+            assert_eq!(head[..2], (e.tag() as u16).to_le_bytes());
+            assert_eq!(crates[head[2] as usize], e.krate());
+            assert_eq!(head[6..10], e.alias().map_or(u32::MAX, |t| positions[t.index()]).to_le_bytes());
+        }
+    }
+
+    /// However many depths there are, wide or narrow, they share the workers.
+    #[test]
+    fn a_deep_dictionary_is_the_same_and_keeps_to_its_workers() {
+        isolated_test!(a_deep_dictionary_is_the_same_and_keeps_to_its_workers);
+        let mut a = SymArena::new();
+        let mut last = SymRef(0);
+        // Three wide depths, then a chain of narrow ones.
+        for i in 0..12_200u32 {
+            let node = match i {
+                0..4000 => Node::Instance { def: def(&format!("f{}", i % 40)), args: vec![Arg::Ty(ty(&i.to_string()))] },
+                _ => Node::Closure { owner: if i < 12_000 { SymRef(i - 4000) } else { last },
+                    place: OwnerPlace::Ordinal { ordinal: i, fingerprint: 0 }, captures: Vec::new() },
+            };
+            let mut sym = [1; Digest32::LEN];
+            sym[..4].copy_from_slice(&i.wrapping_mul(2_654_435_761).to_be_bytes());
+            last = a.insert(Entry { krate: crate_a(), node, sym: Digest32(sym) }).unwrap();
+        }
+        assert!(4000 * std::mem::size_of::<DictKey>() > relax_pool_wire::fast::BLOCK_SIZE);
+        let mut first = None;
+        for workers in [1, 2, 4] {
+            let (mut bytes, mut positions) = (Vec::new(), Vec::new());
+            a.append_desktop_dict(&mut bytes, workers, None, Some(&mut positions)).unwrap();
+            // A thread starts only when none is idle, so this is the most there were at once.
+            let started = crate::pool::stats().0;
+            assert!(started <= workers, "{started} threads for {workers} workers");
+            assert!(*first.get_or_insert_with(|| (bytes.clone(), positions.clone())) == (bytes, positions), "{workers} workers");
+        }
+    }
+
     #[test]
     fn desktop_dictionary_has_stable_groups_and_checked_cold_payloads() {
         let mut a = SymArena::new();
@@ -2539,10 +2998,10 @@ pub(crate) mod tests {
             (k, Node::Sandbox { base: inst, policy: Digest32::ZERO, transforms: 0 }),
             (k, Node::Alias { kind: AliasKind::TupleCtor, def: def("h"), args: vec![], target: alias }),
             (k, Node::Closure { owner: glue, place: OwnerPlace::Ordinal { ordinal: 0, fingerprint: 0 }, captures: vec![] }),
-            (k, Node::DropPlan { user_drop: Some(UserDrop { key: glue, may_unwind: false }), shape: DropShape::Flat(vec![]) }),
-            (k, Node::DropPlan { user_drop: None, shape: DropShape::Flat(vec![DropStep { off: 0, callee: inst, may_unwind: false, packed_copy: None, count: 1, stride: 0 }]) }),
-            (k, Node::DropPlan { user_drop: None, shape: DropShape::Flat(vec![DropStep { off: 0, callee: glue, may_unwind: false, packed_copy: None, count: 0, stride: 0 }]) }),
-            (k, Node::DropPlan { user_drop: None, shape: DropShape::Direct { tag: TagAt { off: 0, bytes: 1, signed: false }, variants: vec![(2, vec![]), (1, vec![])] } }),
+            (k, Node::DropPlan(Box::new(DropPlanNode { user_drop: Some(UserDrop { key: glue, may_unwind: false }), shape: DropShape::Flat(vec![]) }))),
+            (k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Flat(vec![DropStep { off: 0, callee: inst, may_unwind: false, packed_copy: None, count: 1, stride: 0 }]) }))),
+            (k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Flat(vec![DropStep { off: 0, callee: glue, may_unwind: false, packed_copy: None, count: 0, stride: 0 }]) }))),
+            (k, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Direct { tag: TagAt { off: 0, bytes: 1, signed: false }, variants: vec![(2, vec![]), (1, vec![])] } }))),
             (k, Node::Instance { def: def("f"), args: vec![Arg::Const { ty: ty("u8"), value: Box::new(ValTree::Leaf { size: 1, signed: false, bits: 256 }) }] }),
             (k, Node::Instance { def: def("f"), args: vec![Arg::Const { ty: ty("u8"), value: Box::new(ValTree::Leaf { size: 3, signed: false, bits: 0 }) }] }),
         ];

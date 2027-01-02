@@ -55,6 +55,7 @@ macro_rules! glog {
 
 const PAGE: usize = UAT_PAGE_SIZE as usize;
 const PAGE_ORDER: usize = mm_heap::order_for(PAGE, PAGE);
+const _: () = assert!(PAGE_ORDER == 0);
 /// Bounded waits: handshake/control polls use `POLL_US`; hot GPU retirement spins at `RETIRE_POLL_US`.
 const POLLS: u32 = 5000;
 const POLL_US: u64 = 200;
@@ -218,9 +219,40 @@ struct GpuMem {
     /// The last direct-map page a table walk confirmed.
     checked: Cell<u64>,
     pages: usize,
+    /// Zeroed and cleaned pages of the last run, not handed out yet.
+    spare: Vec<u64>,
+}
+
+/// Pages taken from the frame allocator, zeroed and cleaned at once: 256 KiB.
+const RUN_ORDER: usize = 4;
+
+impl Drop for GpuMem {
+    fn drop(&mut self) {
+        for &pa in &self.spare { mm_heap::free_frames(pa, PAGE_ORDER); }
+    }
 }
 
 impl GpuMem {
+    /// Fills `spare` from one contiguous run, or a single page where RAM is too fragmented.
+    fn refill(&mut self) -> Result<(), AgxMemError> {
+        self.spare.try_reserve(1 << RUN_ORDER).map_err(|_| AgxMemError::OutOfMemory)?;
+        let (pa, pages) = match mm_heap::alloc_run(RUN_ORDER) {
+            Some(pa) => (pa, 1 << RUN_ORDER),
+            None => (mm_heap::alloc_frames(PAGE_ORDER).ok_or(AgxMemError::OutOfMemory)?, 1),
+        };
+        let run = (0..pages as u64).map(|i| pa + i * UAT_PAGE_SIZE);
+        if pa + pages as u64 * UAT_PAGE_SIZE > GPTBAT_PA_LIMIT {
+            run.for_each(|pa| mm_heap::free_frames(pa, PAGE_ORDER));
+            return Err(AgxMemError::OutOfBounds);
+        }
+        // SAFETY: fresh frames of the direct map that nobody else holds.
+        unsafe { mm_heap::zero_frames(pa, pages * PAGE) };
+        apple_hw::dcache_clean_range(phys_to_virt(pa), pages * PAGE);
+        // Lowest first off the end.
+        self.spare.extend(run.rev());
+        Ok(())
+    }
+
     fn add_window(&mut self, pa: u64, len: u64) -> Result<(), &'static str> {
         let va = map_ram(pa, len).ok_or("GPU carveout does not map")?;
         glog!("[agx] window {pa:#x}+{len:#x} {}", if va == phys_to_virt(pa) { "in the direct map" } else { "mapped write-back" });
@@ -285,15 +317,8 @@ impl UatBarrierOps for GpuMem {
 
 impl UatMemory for GpuMem {
     fn alloc_page_16k(&mut self) -> Result<u64, AgxMemError> {
-        let pa = mm_heap::alloc_frames(PAGE_ORDER).ok_or(AgxMemError::OutOfMemory)?;
-        if pa + UAT_PAGE_SIZE > GPTBAT_PA_LIMIT {
-            mm_heap::free_frames(pa, PAGE_ORDER);
-            return Err(AgxMemError::OutOfBounds);
-        }
-        let va = phys_to_virt(pa);
-        // SAFETY: a fresh frame of the direct map that nobody else holds.
-        unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE) };
-        apple_hw::dcache_clean_range(va, PAGE);
+        if self.spare.is_empty() { self.refill()?; }
+        let pa = self.spare.pop().ok_or(AgxMemError::OutOfMemory)?;
         self.pages += 1;
         Ok(pa)
     }
@@ -912,7 +937,7 @@ impl Live {
         let ps_gfx = Regs::map(PS_GFX_PA, 4)?;
         let pmp = Regs::map(PMP_REPORT_PA, 0x2_0000)?;
         let before = ps_gfx.read(0)?;
-        let mut mem = GpuMem { windows: Vec::new(), checked: Cell::new(0), pages: 0 };
+        let mut mem = GpuMem { windows: Vec::new(), checked: Cell::new(0), pages: 0, spare: Vec::new() };
         let mut sapt = super::SaptMapping::map(carve.sapt)?;
         mem.windows.push(Window { pa: carve.sapt.pa, len: carve.sapt.mapped, va: sapt.va });
         // Handoff, shared L2, the firmware root and its boot tables, and the context table.

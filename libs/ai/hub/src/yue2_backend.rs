@@ -207,14 +207,46 @@ pub mod bands {
     }
 }
 
+#[cfg(feature = "ace-flash")]
+pub(crate) use timeline::score_timing;
+
+/// Scores to timelines, for every backend that writes ABC. (`audio` includes `ace-flash`.)
+#[cfg(feature = "ace-flash")]
+mod timeline {
+    use crate::protocol::{SongNoteJson, SongSectionJson, SongTimingJson, SONG_TIMING_FORMAT, SONG_TIMING_VERSION};
+    use makepad_ai_music::yue2::{yue2_score_timing, Yue2ScoreTiming};
+
+    /// The timeline an ABC score sets, as the wire carries it; `None` without countable bars.
+    pub(crate) fn score_timing(abc: &str) -> Option<SongTimingJson> {
+        yue2_score_timing(abc).map(timing_json)
+    }
+
+    pub(super) fn timing_json(timing: Yue2ScoreTiming) -> SongTimingJson {
+        SongTimingJson {
+            format: SONG_TIMING_FORMAT.to_string(),
+            version: SONG_TIMING_VERSION,
+            seconds: timing.seconds,
+            sections: timing
+                .sections
+                .into_iter()
+                .map(|s| SongSectionJson {
+                    name: s.name,
+                    start: s.start,
+                    end: s.end,
+                    notes: s.notes.into_iter().map(|(start, length)| SongNoteJson { start, length }).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[cfg(feature = "audio")]
 mod native {
-    use super::{bands, Yue2Job, Yue2Output};
+    use super::{bands, timeline::timing_json, Yue2Job, Yue2Output};
     use crate::backend::{BackendCtx, CancelToken, ProgressSink};
     use crate::error::AssetAiError;
     use makepad_ai_common::DiffusionError;
-    use crate::protocol::{SongNoteJson, SongSectionJson, SongTimingJson, SONG_TIMING_FORMAT, SONG_TIMING_VERSION};
-    use makepad_ai_music::yue2::{yue2_score_timing, Yue2Cot, Yue2Request, Yue2Sampling, Yue2ScoreTiming};
+    use makepad_ai_music::yue2::{yue2_score_timing, Yue2Cot, Yue2Request, Yue2Sampling};
     use makepad_ai_music::yue2_pipeline::{Yue2Pipeline, Yue2Progress, Yue2Vae};
     use std::path::PathBuf;
     use std::time::Instant;
@@ -262,7 +294,7 @@ mod native {
             if self.loaded.is_some() {
                 return Ok(());
             }
-            if !makepad_ai_common::backend::gpu_device_available() {
+            if !crate::backend::cuda_device_available() {
                 return Err(AssetAiError::Unavailable("yue2 needs a CUDA device".into()));
             }
             (ctx.progress)("loading yue2", 0.0);
@@ -377,24 +409,6 @@ mod native {
                 codec.tokens.len()
             );
             Ok(Yue2Output { timing: timing.map(timing_json), score: plan.abc, audio })
-        }
-    }
-
-    fn timing_json(timing: Yue2ScoreTiming) -> SongTimingJson {
-        SongTimingJson {
-            format: SONG_TIMING_FORMAT.to_string(),
-            version: SONG_TIMING_VERSION,
-            seconds: timing.seconds,
-            sections: timing
-                .sections
-                .into_iter()
-                .map(|s| SongSectionJson {
-                    name: s.name,
-                    start: s.start,
-                    end: s.end,
-                    notes: s.notes.into_iter().map(|(start, length)| SongNoteJson { start, length }).collect(),
-                })
-                .collect(),
         }
     }
 }

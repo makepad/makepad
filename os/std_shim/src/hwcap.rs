@@ -122,7 +122,7 @@ pub(crate) fn read_hwcap() -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::{arm64::*, AT_HWCAP, AT_HWCAP2};
 

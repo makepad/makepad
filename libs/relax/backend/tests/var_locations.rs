@@ -23,13 +23,12 @@ fn func(blocks: usize, values: usize) -> (Func, Vec<VReg>) {
 }
 
 fn push(f: &mut Func, b: usize, i: Inst) {
-    f.blocks[b].insts.push(i);
-    f.blocks[b].pos.push(0);
+    f.blocks.at_mut(b).push(i, 0);
 }
 
 /// A call of nothing: its position is a site.
-fn call() -> Inst {
-    Inst::Call(Callee::Host(Sym::new(1)), Vec::new(), Vec::new())
+fn call(f: &mut Func) -> Inst {
+    f.ops.call(Callee::Host(Sym::new(1)), [], [])
 }
 
 /// An allocation giving `f`'s values these homes; positions as the allocator numbers them.
@@ -45,7 +44,7 @@ fn alloc(f: &Func, loc: Vec<Loc>) -> Alloc {
 }
 
 fn name(f: &mut Func, local: u32, v: VReg) {
-    f.dbg.push(DbgVar { ctx: 0, local, loc: DbgLoc::Regs(vec![v]), k: Vec::new() });
+    f.aux_mut().dbg.push(DbgVar { ctx: 0, local, loc: DbgLoc::Regs(vec![v]), k: Vec::new() });
 }
 
 /// The table for every call of `f`, and per call (in code order) the (local, home) it locates.
@@ -53,7 +52,7 @@ fn located(f: &Func, al: &Alloc) -> Vec<Vec<(u32, Home)>> {
     let mut calls = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, i) in b.insts.iter().enumerate() {
-            if matches!(i, Inst::Call(..)) {
+            if matches!(i, any_call!()) {
                 calls.push((al.inst_pos(bi, ii), 100 + calls.len() as u32));
             }
         }
@@ -71,8 +70,9 @@ fn located(f: &Func, al: &Alloc) -> Vec<Vec<(u32, Home)>> {
 fn nothing_named_and_slot_variables_only() {
     let (mut f, v) = func(1, 2);
     push(&mut f, 0, Inst::Iconst(v[0], 1));
-    push(&mut f, 0, call());
-    f.blocks[0].term = Term::Ret(vec![]);
+    let site = call(&mut f);
+    push(&mut f, 0, site);
+    f.blocks[0].term = Term::Ret0;
     let al = alloc(&f, vec![Loc::Reg(19), Loc::None]);
     assert_eq!(located(&f, &al), vec![vec![]], "no named local: no table");
     // two slot variables: their frame homes, no leaf at any site
@@ -80,7 +80,7 @@ fn nothing_named_and_slot_variables_only() {
     let [pa, pb] = [(); 2].map(|_| f.vreg(Cls::I));
     push(&mut f, 0, Inst::SlotAddr(pa, a));
     push(&mut f, 0, Inst::SlotAddr(pb, b));
-    f.dbg = vec![DbgVar { ctx: 0, local: 3, loc: DbgLoc::Slot(a, 4), k: Vec::new() }, DbgVar { ctx: 0, local: 4, loc: DbgLoc::Slot(b, 0), k: Vec::new() }];
+    f.aux_mut().dbg = vec![DbgVar { ctx: 0, local: 3, loc: DbgLoc::Slot(a, 4), k: Vec::new() }, DbgVar { ctx: 0, local: 4, loc: DbgLoc::Slot(b, 0), k: Vec::new() }];
     let al = alloc(&f, vec![Loc::Reg(19), Loc::None, Loc::None, Loc::None]);
     let spill = |o: i32| o;
     for (shared, kinds) in [(false, [VarKind::Frame(-96), VarKind::Frame(-200)]), (true, [VarKind::Shared, VarKind::Shared])] {
@@ -103,10 +103,11 @@ fn a_value_is_located_where_it_lives_across_the_call() {
     // v[4]'s only read is before the call
     let sink = f.vreg(Cls::I);
     push(&mut f, 0, Inst::Mov(sink, v[4]));
-    push(&mut f, 0, call());
+    let site = call(&mut f);
+    push(&mut f, 0, site);
     // v[5] is written again before it is read: its value at the call is dead
     push(&mut f, 0, Inst::Iconst(v[5], 9));
-    f.blocks[0].term = Term::Ret(vec![v[0], v[1], v[2], v[3], v[5]]);
+    f.blocks[0].term = f.ops.ret([v[0], v[1], v[2], v[3], v[5]]);
     for (local, x) in v.iter().enumerate() {
         name(&mut f, local as u32, *x);
     }
@@ -129,8 +130,9 @@ fn copies_and_recomputations_stand_in() {
     push(&mut f, 0, Inst::Iconst(x, 5));
     push(&mut f, 0, Inst::Mov(copy, x));
     push(&mut f, 0, Inst::IBinI(IOp::Mul, U64, twice, copy, 2));
-    push(&mut f, 0, call());
-    f.blocks[0].term = Term::Ret(vec![copy]);
+    let site = call(&mut f);
+    push(&mut f, 0, site);
+    f.blocks[0].term = Term::Ret1(copy);
     name(&mut f, 0, x);
     name(&mut f, 1, twice);
     let al = alloc(&f, vec![Loc::None, Loc::Reg(19), Loc::None]);
@@ -143,8 +145,9 @@ fn copies_and_recomputations_stand_in() {
     push(&mut g, 0, Inst::Iconst(x, 5));
     push(&mut g, 0, Inst::Mov(copy, x));
     push(&mut g, 0, Inst::IBinI(IOp::Mul, U64, twice, copy, 2));
-    push(&mut g, 0, call());
-    g.blocks[0].term = Term::Ret(vec![copy, twice]);
+    let site = call(&mut g);
+    push(&mut g, 0, site);
+    g.blocks[0].term = Term::Ret2([copy, twice]);
     name(&mut g, 0, x);
     name(&mut g, 1, twice);
     // (`twice` lives across the call but has no home: recomputed from the copy's)
@@ -163,14 +166,16 @@ fn liveness_goes_around_a_loop_numbered_against_the_flow() {
     push(&mut f, 0, Inst::Iconst(y, 2));
     push(&mut f, 0, Inst::Iconst(c, 1));
     f.blocks[0].term = Term::Jump(2);
-    push(&mut f, 2, call());
+    let site = call(&mut f);
+    push(&mut f, 2, site);
     push(&mut f, 2, Inst::Iconst(y, 3));
     f.blocks[2].term = Term::Branch(c, 1, 3);
-    push(&mut f, 1, call());
+    let site = call(&mut f);
+    push(&mut f, 1, site);
     let t = f.vreg(Cls::I);
     push(&mut f, 1, Inst::Mov(t, y));
     f.blocks[1].term = Term::Jump(2);
-    f.blocks[3].term = Term::Ret(vec![x]);
+    f.blocks[3].term = Term::Ret1(x);
     name(&mut f, 0, x);
     name(&mut f, 1, y);
     let al = alloc(&f, vec![Loc::Reg(19), Loc::Reg(20), Loc::Reg(21), Loc::None]);
@@ -191,12 +196,13 @@ fn a_value_held_on_entry_is_lost_when_the_block_overwrites_its_home() {
         let t = f.vreg(Cls::I);
         push(&mut f, 1, Inst::Iconst(w, 7));
         push(&mut f, 1, Inst::Iconst(t, 8));
-        push(&mut f, 1, call());
-        f.blocks[1].term = Term::Ret(vec![]);
+        let site = call(&mut f);
+        push(&mut f, 1, site);
+        f.blocks[1].term = Term::Ret0;
         // x is live at b0's end (read on the path b1 is not on), dead throughout b1
         let tail = f.block() as usize;
         f.blocks[0].term = Term::Branch(other, 1, tail as u32);
-        f.blocks[tail].term = Term::Ret(vec![x]);
+        f.blocks[tail].term = Term::Ret1(x);
         name(&mut f, 0, x);
         let al = alloc(&f, vec![Loc::Stack(40), Loc::Reg(19), writer, Loc::None]);
         let want = if lost { vec![] } else { vec![(0, Home::Fp(-1040))] };

@@ -67,7 +67,7 @@ impl Document {
         let placed = native.and_then(|n| n.tabs.get(&tab.id));
         Self {
             tab: tab.id,
-            generation: placed.map_or(tab.nav_generation, |t| t.nav_generation),
+            generation: placed.map_or(tab.navigation, |t| t.navigation).generation,
             incarnation: placed.and_then(|t| t.latest_frame.as_ref().map(|f| f.doc_incarnation)),
             placement: placed.map(|t| (t.wire_id, t.navigation_command_seq,
                 t.history.current().map_or(t.documents, |entry| entry.document)
@@ -1294,12 +1294,12 @@ fn os_node(n: &WebA11yNode, origin: Vec2d) -> ax::Node {
     ax::Node {
         role,
         role_description: role_description.unwrap_or_default().into(),
-        name: n.name.clone(),
-        description: n.description.clone(),
+        name: n.name.to_string(),
+        description: n.description.to_string(),
         value: if states.contains(S::PROTECTED) && !n.value.is_empty() {
             "••••".into()
         } else {
-            n.value.clone()
+            n.value.to_string()
         },
         states,
         actions,
@@ -1308,7 +1308,7 @@ fn os_node(n: &WebA11yNode, origin: Vec2d) -> ax::Node {
         } else {
             ax::Rect { x: origin.x as f32 + b.x, y: origin.y as f32 + b.y, w: b.width, h: b.height }
         },
-        placeholder: n.placeholder.clone(),
+        placeholder: n.placeholder.to_string(),
         level: n.level.into(),
         toggle: ax::Toggle::from_u8(n.toggle as u8),
         live: ax::Live::from_u8(n.live as u8),

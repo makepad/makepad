@@ -17,7 +17,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("why-hung", "[probe_ms=200]", "is it stuck and why: verdict (deadlock / blocked / busy / idle), the wait chain or cycle, stacks of the threads in it"),
     ("capture", "[why=<text>]", "capture the JIT's state and flight recording; answers the likely cause and report path"),
     ("why-slow", "[s=3]", "where the time goes: ranked findings -- the main thread's CPU split (program / compiles / Relax runtime / system), its hot fns, the owner's service, other busy threads"),
-    ("prof", "[s=3] [hz=200] [threads=all|main|owner|program|compiler|<name>] [ev=cpu|cycles|instructions|branch-misses|cache-misses] [view=top|tree|callers|flame] [focus=<fn>] [fn=<fn>] [min=1] [n=15] [save=1]", "sampling profile of JIT and host frames: per-thread CPU, activity split, top fns by self time with their hottest line, inclusive fns; view=tree: the call tree with the JIT's inline levels as frames and each frame's tier (focus= re-roots at a fn, view=callers fn= inverts); save=1 / view=flame writes folded stacks; ev= samples a hardware event (Linux)"),
+    ("prof", "[s=3] [hz=200] [threads=all|main|owner|program|compiler|<name>] [ev=cpu|cycles|instructions|branch-misses|cache-misses] [view=top|tree|callers|flame|hot] [focus=<fn>] [fn=<fn>] [min=1] [n=15] [save=1]", "sampling profile of JIT and host frames: per-thread CPU, activity split, top fns by self time with their hottest line, inclusive fns; view=tree: the call tree with the JIT's inline levels as frames and each frame's tier (focus= re-roots at a fn, view=callers fn= inverts); save=1 / view=flame writes folded stacks; view=hot: samples per compiled fn, and hot=1 lists the hottest fns and modules no #[relax(hot)] covers; ev= samples a hardware event (Linux)"),
     ("pf", "<summary|frames|frame F<n>|top cpu|jit|gpu|hitches|timeline F<n>|lanes|why-slow|diff> [s=3] [save=x.mkpf] [base=y.mkpf]", "the profiler for agents: the client records the app's live `prof` stream (lanes, phases, waits, compile jobs, JIT installs with tiers, GPU passes) for s seconds and answers as compact text: finding first, tables, drill-down ids; file=<x.mkpf> pf ... answers on a recording"),
     ("rec", "status | save [last=60s|5m|all] [path=<file>] | mark <text> | on | off | replay (file=<x.mkpf>: client side)", "the flight recorder (always on, bounded memory): the last minutes of frames, every thread's spans and waits, the owner's requests with requester and call site, JIT installs, events (app marks, logs, panics, script errors, hitches, zone swaps), input; save = a .mkpf recording for `pf` queries and Scope; automatic recordings on a hitch over 1 s, a panic, a fatal fault"),
     ("timeline", "start [max_s=30] | stop | frames [n=30] | frame <n|slowest> | waits [s=3] [n=15] | save", "dataflow timeline: record UI phases, owner service, waits and wakes; per frame the critical path, work vs critical path vs wall, longest waits and who ended them; waits = contention by what was waited on; save = a .mkpf profile recording (Scope, `pf` queries)"),
@@ -41,10 +41,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("contention", "[s=3] [n=15]", "lock / condvar / park / owner waits grouped by what was waited on: total and longest wait, per frame, waiting threads, who ended them (records s seconds of timeline first; alias of timeline waits)"),
     ("counters", "[s=1] [n=12]", "hardware counters over a window: Linux per thread (cycles, instructions, IPC, branch and cache misses); macOS the process's instructions and cycles (all a non-root process gets)"),
     ("remarks", "<fn|@slot> [n=20] [json=1] [kind=all|inline|licm|bce|vec|spill|effect] [fresh=1]", "the O3 tier's optimisation remarks for the fn: every call its last O3 build kept (hot sites first) and why (no rule, budget, growth ceiling, cold, recursive, no body) with the numbers, the loads LICM hoisted or left in their loops, the bounds checks removed or kept, the vectorisers' loops, the values spilled to stack slots, the violations of its effect contract, and the tiers of its code; json=1: one `schema: 1` object, kind=: one kind of remark, fresh=1: an O3 build now of a fn whose code carries none (disk cache, startup image)"),
-    ("cache", "[verify [fn|all] [n=40]]", "verify: every inlined copy in the installed code (its line table's inline levels) that no edit of the inlined fn would build again (no slot of it reaches the code through the reload's host walk) -- an edit leaves the copy running old text -- marked guarded (a patch flag exits it) and recorded (the code's entry names it among its inputs: a later session's edit refuses the entry); without verify: where this session's code came from: the warm cache's lookups (hits; misses by reason: no entry for the key, invalidated, did not link, not storable), the startup image (placed / stale / failed), stores opened, entries recorded, and the installed code by tier and origin (fresh / warm-cache / warm-image / live-patch / inspect)"),
+    ("cache", "[verify [fn|all] [n=40]]", "verify: every inlined copy in the installed code (its line table's inline levels) that no edit of the inlined fn would build again (no slot of it reaches the code through the reload's host walk) -- an edit leaves the copy running old text -- marked recorded (the code's entry names it among its inputs: a later session's edit refuses the entry); without verify: where this session's code came from: the warm cache's lookups (hits; misses by reason: no entry for the key, invalidated, did not link, not storable), the startup image (placed / stale / failed), stores opened, entries recorded, and the installed code by tier and origin (fresh / warm-cache / warm-image / live-patch / inspect)"),
     ("code", "[n=<top>]", "JIT code growth (code is append-only, never freed): bytes and installs by source (first, tier-up, re-optimize, patch, module) and the fns with the most versions"),
-    ("versions", "<fn|file:line>", "every code version of the fn: per slot its installed, replaced and retired code (tier baseline/O1/counted/O2/O3/O3-guarded/instrumented, origin fresh/warm-cache/warm-image/live-patch/inspect, address, patch generation, cache key and build), which threads run in which, and the slots whose code holds an inlined copy of it"),
-    ("why-tier", "<fn|file:line|@slot> | stuck [n=20] | uncounted [n=20] | parked [n=20]", "`stuck`: how many hot fns ended below O3 with nothing pending, by reason. `parked`: the slots PGO parked in their counted code (too little work of their own a second: no O3 build while that holds), ranked by the work of their last window, with the running share, their code and whether an O2 body was built. Else why a fn is (not) at O3, answer first: per slot its count stub (armed, call weight, re-arms), its decayed cost against the threshold, the loop counter, cost checks by code version, the O3 queue (position, reason, age), the counted (PGO) window, the verdict, O3 builds installed / dropped / refused with reasons, retiers left, pins, and its last tier-up decisions"),
+    ("versions", "<fn|file:line>", "every code version of the fn: per slot its installed, replaced and retired code (tier baseline/O1/O3/O3-guarded/instrumented, origin fresh/warm-cache/warm-image/live-patch/inspect, address, patch generation, cache key and build), which threads run in which, and the slots whose code holds an inlined copy of it"),
+    ("why-tier", "<fn|file:line|@slot> | stuck [n=20]", "`stuck`: how many fns asked for O3 ended below it with nothing pending, by reason. Else why a fn is (not) at O3, answer first: per slot its tier record, the O3 queue (position, reason, age), the verdict, O3 builds installed / dropped / refused with reasons, retiers left, pins, and its last tier-up decisions"),
     ("tier", "<fn|file:line|@slot> o1|o3|auto [fresh=1] | (none: the pins)", "pins the fn and every slot that inlined it to a tier in the live process (A/B a suspected miscompile): o1 = O1 code generation, kept until `tier <fn> auto`; o3 = the o1 pin goes and they get O3 builds now (fresh=1: rebuild O3 code even where it runs, e.g. warm-cache code)"),
     ("break", "<fn>|<file>:<line> [tier=o1]", "breakpoint: a hit parks the thread at the call (stack intact) and raises a `break` event K<n>"),
     ("restartable", "<fn>", "a panic through the fn can be resumed with `restart` (the fn runs again from its entry with its original arguments) or `return <value>` (the call returns the value; integer-class returns)"),
@@ -65,7 +65,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("vms", "", "every live Splash VM: label, thread, heap objects / strings / arrays and bytes, GC runs and time, errors, evaluations"),
     ("live", "[after=<next>]", "an instant look for live graphs (no window, no sleep), one JSON line: now_ms, frames presented, live patches installed and the ones the newest presented window frame was built with (frame_patch), whether the live watcher is on a save (editing: 1 from the change it saw to its verdict) and the patch groups that run while their check has not reported (unverified), finished builds so far per kind (lazy, ahead, o2, o3, linked; diff two looks for a rate), queues [ahead,o2,o3], UI ms waited on the JIT; with after=<the last answer's next>: the UI frames since then (the last minute at most) as ft [[ms before now_ms the frame ended, ms it worked], ...]"),
     ("cpu", "", "one block per pool and the boundary between them: the app pool's CPU budget (running and queued jobs per class, waits and checkpoint warnings, who holds and waits for the tokens), the JIT pool (drains, section workers, jobs running and queued per class, its threads asleep on its own work, settled), and the boundary (waits for an app token on JIT threads, 0 by design; the program's threads asleep on the JIT)"),
-    ("jit", "[ms=250] | spent [n=20]","live compile activity in one line (what the JIT ring shows): busy or idle, the jobs running now, the queues per tier (ahead, O2, O3), builds finished and their rate over ms, the UI thread's JIT duty; spent: the CPU the compile jobs took so far by tier, and the slots whose O2 and O3 jobs took the most"),
+    ("jit", "[ms=250] | spent [n=20]","live compile activity in one line (what the JIT ring shows): busy or idle, the jobs running now, the queues per tier (ahead, O3), builds finished and their rate over ms, the UI thread's JIT duty; spent: the CPU the compile jobs took so far by tier, and the slots whose O3 jobs took the most"),
     ("jit queue", "[n=10]","running JIT jobs, then the unified queue in admission order: class, heat, UI path, wait, function"),
     ("threads", "", "every thread: name, role, state, CPU time, what it waits on; JIT threads: alive/restarting/dead, panics, heartbeat"),
     ("stacks", "[thread=<name|tid|main|owner|all>] [depth=12]", "symbolised stacks (identical stacks folded)"),
@@ -553,35 +553,24 @@ fn cmd_jit(req: &Req, out: &mut Out) {
     let f1 = crate::postframe::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     // the window as it was (a loaded machine oversleeps)
     let ms = (t0.elapsed().as_millis() as u64).max(1);
-    out.measured("JIT compile activity", "postframe::activity (atomics + O2/O3 queue locks), two looks", &[]);
+    out.measured("JIT compile activity", "postframe::activity (atomics + O3 queue lock), two looks", &[]);
     out.line(&jit_line(&a, &b, ms));
     // the session so far (cumulative): what was compiled -- first compiles the program waited for,
-    // first compiles ahead, O2 / verified O1 builds, O3 builds -- and what came from the disk cache;
+    // first compiles ahead, O3 builds -- and what came from the disk cache;
     // then what the UI felt of it after the first present: its longest JIT block (one episode of
     // waits, postframe::ui_blocked_ns), all blocked time, and the blocks long enough to show the
     // JIT indicator (postframe::BLOCK_SHOW_NS)
     let (max, all, blocks) = crate::postframe::ui_blocks();
     out.line(&format!(
-        "session: compiled {} first (program threads {}, ahead {}), O2 {}, O3 {}; warm links {}; UI blocked max {} ms, all {} ms, spinner {}",
+        "session: compiled {} first (program threads {}, ahead {}), O3 {}; warm links {}; UI blocked max {} ms, all {} ms, spinner {}",
         b.compiled,
         crate::jit::demand_compiled(),
         crate::jit::SPEC_FNS.load(std::sync::atomic::Ordering::Relaxed),
-        b.o2_done,
         b.o3_done,
         b.linked,
         max / 1_000_000,
         all / 1_000_000,
         blocks
-    ));
-    // PGO's counted windows: profiled picks that leave again and again are a queue and a pick that disagree
-    let (left, once, more) = crate::jit::profiled_left_counts();
-    out.line(&format!(
-        "PGO: {} counted builds, {} slots parked in their counted code now; profiled O3 picks that left: {} ({} slots once, {} more often)",
-        crate::jit::PGO_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
-        crate::jit::tier_parked(crate::jit::wall_ns()).len(),
-        left,
-        once,
-        more
     ));
     out.line(&crate::jit::queue_held_line());
     // a program that presents frames: its rate in the same window (0 = it draws nothing now)
@@ -620,7 +609,7 @@ fn cmd_live(req: &Req, out: &mut Out) {
         None => flightrec::frames_head(),
     };
     out.line(&format!(
-        "{{\"now_ms\":{:.1},\"frames\":{frames},\"patches\":{},\"frame_patch\":{},\"restart_pending\":{},\"restart_unfinished\":{},\"held\":{},\"editing\":{},\"unverified\":{},\"unverified_why\":{},{},\"lazy\":{},\"ahead\":{},\"o2\":{},\"o3\":{},\"linked\":{},\"q\":[{},{},{}],\"ui_wait_ms\":{},\"next\":{next},\"ft\":[{ft}]}}",
+        "{{\"now_ms\":{:.1},\"frames\":{frames},\"patches\":{},\"frame_patch\":{},\"restart_pending\":{},\"restart_unfinished\":{},\"held\":{},\"editing\":{},\"unverified\":{},\"unverified_why\":{},{},\"lazy\":{},\"ahead\":{},\"o2\":0,\"o3\":{},\"linked\":{},\"q\":[{},0,{}],\"ui_wait_ms\":{},\"next\":{next},\"ft\":[{ft}]}}",
         now as f64 / 1e6,
         crate::reload::patches_installed(),
         crate::postframe::FRAME_PATCH.load(Relaxed),
@@ -633,11 +622,9 @@ fn cmd_live(req: &Req, out: &mut Out) {
         runs_what(),
         a.demand(),
         a.ahead_done,
-        a.o2_done,
         a.o3_done,
         a.linked,
         a.ahead,
-        a.o2,
         a.o3 + a.o3_running,
         a.ui_wait_ns / 1_000_000
     ));
@@ -683,21 +670,17 @@ fn jit_line(a: &crate::postframe::Activity, b: &crate::postframe::Activity, ms: 
     if b.ahead_running > 0 && !b.ui_waiting {
         running.push(format!("{} ahead", b.ahead_running));
     }
-    if b.o2_running > 0 && (b.o3_slot.is_some() || b.ahead_running > 0 || b.ui_waiting || b.settling) {
-        running.push(format!("{} O2 builds", b.o2_running));
-    }
     parts.push(format!("running: {}", if running.is_empty() { "nothing".into() } else { running.join(", ") }));
-    parts.push(format!("queued: ahead {}, O2 {}, O3 {}", k(b.ahead.saturating_sub(b.ahead_running)), k(b.o2), k(b.o3)));
+    parts.push(format!("queued: ahead {}, O3 {}", k(b.ahead.saturating_sub(b.ahead_running)), k(b.o3)));
     let rate = built as f64 * 1000.0 / ms as f64;
     parts.push(format!(
-        "finished {} (+{} in {} ms = {:.0} fns/s: lazy {}, ahead {}, O2 {}, O3 {}, linked {})",
+        "finished {} (+{} in {} ms = {:.0} fns/s: lazy {}, ahead {}, O3 {}, linked {})",
         k(b.finished()),
         built,
         ms,
         rate,
         d(a.demand(), b.demand()),
         d(a.ahead_done, b.ahead_done),
-        d(a.o2_done, b.o2_done),
         d(a.o3_done, b.o3_done),
         d(a.linked, b.linked)
     ));
@@ -862,6 +845,17 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains("1 passed"), "{name} ({}): {stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
         false
+    }
+
+    #[test]
+    fn the_jit_line_says_what_runs() {
+        let idle = crate::postframe::Activity::default();
+        let line = super::jit_line(&idle, &idle, 100);
+        assert!(line.starts_with("idle") && line.contains("running: nothing · queued: "), "{line}");
+        let busy = crate::postframe::Activity { o3_running: 2, ahead_running: 1, ..idle };
+        let line = super::jit_line(&idle, &busy, 100);
+        let running = line.split(" · ").find_map(|p| p.strip_prefix("running: ")).unwrap_or_else(|| panic!("{line}"));
+        assert!(running.contains("2 O3 builds") && running.contains("1 ahead"), "{line}");
     }
 
     #[test]

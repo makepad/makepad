@@ -1,6 +1,6 @@
 //! Synchronous discovery before the resident image is published. Drivers
 //! receive the translated device tree and can bind to the shared PAL rings.
-use super::{property, Reply, Tag};
+use super::{property, rp1, sdhci, Reply, Tag};
 use crate::arch::arm64::{boot_prof, mmu, raw_net, sched_arm64};
 use makepad_os_core::{abi::{PciDeviceDesc, VirtioInputEvent}, arm64::PteFlags, dtb::DtbView, hal::HalError};
 
@@ -25,7 +25,7 @@ struct Driver<P> {
     // Acknowledge the device before returning true. Must be IRQ-safe.
     interrupt: fn(u32) -> bool,
 }
-const RP1: Option<Driver<Probe>> = None;
+const RP1: Option<Driver<Probe>> = Some(Driver { probe: rp1::probe, interrupt: rp1::handle_irq });
 const V3D: Option<Driver<GpuProbe>> = None;
 
 static DEVICES: makepad_os_core::sync::IrqSpinLock<Option<&'static dyn Devices>, crate::arch::arm64::Arm64> =
@@ -51,7 +51,7 @@ pub fn init(dtb: &DtbView) -> Result<(), HalError> {
 }
 
 pub fn handle_irq(id: u32) -> bool {
-    RP1.is_some_and(|d| (d.interrupt)(id)) || V3D.is_some_and(|d| (d.interrupt)(id))
+    sdhci::handle_irq(id) || RP1.is_some_and(|d| (d.interrupt)(id)) || V3D.is_some_and(|d| (d.interrupt)(id))
 }
 
 fn devices() -> Option<&'static dyn Devices> { *DEVICES.lock() }

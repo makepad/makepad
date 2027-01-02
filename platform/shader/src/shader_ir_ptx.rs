@@ -1,5 +1,10 @@
 //! NVIDIA PTX from an inlined Splash compute entry. Registers represent
 //! values and local variables. Shared addresses use 32 bits, global and local addresses 64.
+
+relax_api::option_layouts! {
+    (ExprId, u64),
+}
+
 use crate::shader_ir::*;
 use crate::shader_ir_compute::*;
 use std::fmt::{self, Display, Write};

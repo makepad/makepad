@@ -508,7 +508,9 @@ pub fn take(id: &str, pin: &Pin, root: &Path, out: &Path) -> Result<Taken, Strin
 /// refused, which idle trees go for room (claimed, [`Busy::Going`]), and its own claim; the
 /// removals and its checkout run with the lock free ([`Claim`]), so one lane's checkout holds up
 /// no other tree's start. The limit counts the trees on disk and those claimed on their way there,
-/// less those leaving: two new lanes at the limit never both pass it.
+/// less those leaving: two new lanes at the limit never both pass it. An idle tree that cannot go
+/// (a pool in use, a checkout that is not this node's) stays, said in what the take cleared, and
+/// the next one goes instead: one such tree never keeps every new lane off the box.
 /// `shares`: the lease reads the tree at its pin beside others that do, the shards of one tests
 /// bucket run ([`super::sched::tests_shard`]): one joins the tree as its sharing holders keep it,
 /// untouched, and the last one's release scrubs it. A shard that finds a sibling still checking
@@ -519,7 +521,7 @@ pub fn take_native(id: &str, pin: &Pin, work: &Path, lane: &str, limit: usize, f
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let root = native_root(work, lane);
     let out = work.join("recovered");
-    let (claim, evict) = {
+    let (claim, mut evict) = {
         let (mut h, mut waited) = (lock(), None);
         loop {
             let Some(x) = h.get_mut(&root) else { break };
@@ -540,19 +542,37 @@ pub fn take_native(id: &str, pin: &Pin, work: &Path, lane: &str, limit: usize, f
             break;
         }
         said_wait(id, &root, waited);
-        let evict = if root.exists() { Vec::new() } else { room_for(&mut h, work, lane, limit)? };
+        let evict = if root.exists() { Vec::new() } else { room_for(&mut h, work, lane, limit, &[])? };
         (Claim::mark(&mut h, &root, Busy::Moving(id.to_string()), Some((id, pin, shares))), evict)
     };
     let mut cleared = Released::default();
-    for (old, going) in evict {
-        let bytes = super::disk::dir_size(&native_root(work, &old)).0 + super::disk::dir_size(&native_target(work, &old)).0;
-        let r = remove_native_idle(work, &old)?;
-        going.end(|_| {});
-        cleared.bundles.extend(r.bundles);
-        cleared.removed.extend(r.removed);
-        cleared.repaired.extend(r.repaired);
-        cleared.evicted.push((old, bytes));
-        super::disk::empty_trash_soon(work);
+    let mut stuck: Vec<(String, String)> = Vec::new();
+    while !evict.is_empty() {
+        let before = stuck.len();
+        for (old, going) in evict {
+            let bytes = super::disk::dir_size(&native_root(work, &old)).0 + super::disk::dir_size(&native_target(work, &old)).0;
+            let r = remove_native_idle(work, &old);
+            going.end(|_| {});
+            match r {
+                Ok(r) => {
+                    cleared.bundles.extend(r.bundles);
+                    cleared.removed.extend(r.removed);
+                    cleared.repaired.extend(r.repaired);
+                    cleared.evicted.push((old, bytes));
+                    super::disk::empty_trash_soon(work);
+                }
+                Err(why) => {
+                    eprintln!("devhub: {id}: idle native tree {old} cannot go for room: {why}");
+                    cleared.kept.push(format!("idle native tree {old} cannot go for room: {why}"));
+                    stuck.push((old, why));
+                }
+            }
+        }
+        if stuck.len() == before { break; }
+        evict = {
+            let mut h = lock();
+            room_for(&mut h, work, lane, limit, &stuck)?
+        };
     }
     if super::caps::disk_space(work).map_or(0, |(free, _)| free) < floor { return Err("native trees busy: disk below its floor".into()); }
     let slot = Slot::wait(id, &root);
@@ -562,6 +582,7 @@ pub fn take_native(id: &str, pin: &Pin, work: &Path, lane: &str, limit: usize, f
     t.cleared.removed.extend(cleared.removed);
     t.cleared.repaired.extend(cleared.repaired);
     t.cleared.evicted.extend(cleared.evicted);
+    t.cleared.kept.extend(cleared.kept);
     if super::caps::disk_space(work).map_or(0, |(free, _)| free) < floor { return Err("native trees busy: disk below its floor after checkout".into()); }
     let at = t.pin.clone();
     claim.end(|x| {
@@ -577,27 +598,37 @@ pub fn take_native(id: &str, pin: &Pin, work: &Path, lane: &str, limit: usize, f
 /// caller runs with the lock free. Counted are the trees on disk and those claimed on their way
 /// there, less those leaving; a kept lane's tree stands outside the limit (the disk floor still
 /// holds for it), so no start waits on one, and none is taken: two lanes' trees took a kept lane's,
-/// its 47-min build's target with it, and nothing said so (11-24). None idle: a retryable wait.
-fn room_for(h: &mut Trees, work: &Path, lane: &str, limit: usize) -> Result<Vec<(String, Claim)>, String> {
+/// its 47-min build's target with it, and nothing said so (11-24). `stuck` are the trees this take
+/// could not remove, and why: they count, and are not chosen again. None idle: a retryable wait,
+/// or a plain error when all that is left is stuck, which no lease's end frees.
+fn room_for(h: &mut Trees, work: &Path, lane: &str, limit: usize, stuck: &[(String, String)]) -> Result<Vec<(String, Claim)>, String> {
     if limit == 0 { return Err("native trees busy: capacity is zero".into()); }
     let kept = kept_natives(work);
     let mut lanes: Vec<_> = natives(work).into_iter().filter(|(l, _)| !kept.contains(l) && l != lane).collect();
     lanes.sort_by_key(|(_, used)| *used);
     let busy = |h: &Trees, l: &str| h.get(&native_root(work, l)).and_then(|x| x.3.clone());
-    let leaving = lanes.iter().filter(|(l, _)| matches!(busy(h, l), Some(Busy::Going(_)))).count();
+    let leaving = lanes.iter().filter(|(l, _)| !stuck.iter().any(|(s, _)| s == l) && matches!(busy(h, l), Some(Busy::Going(_)))).count();
     let coming = h.iter().filter(|(root, x)| matches!(x.3, Some(Busy::Moving(_))) && !root.exists() && root.parent() == Some(work.join("native").as_path())
         && root.file_name().is_some_and(|n| n != lane && !kept.iter().any(|k| n == k.as_str()))).count();
     let mut count = lanes.len() - leaving + coming;
     let mut chosen = Vec::new();
     for (old, _) in &lanes {
         if count < limit { break; }
-        if h.get(&native_root(work, old)).is_some_and(Holders::taken) { continue; }
+        if stuck.iter().any(|(l, _)| l == old) || h.get(&native_root(work, old)).is_some_and(Holders::taken) { continue; }
         chosen.push(old.clone());
         count -= 1;
     }
     // claimed only once there is room: a claim dropped here, under the tree lock its end takes,
     // would hold this thread on that lock for ever (the first cut's at-the-limit case did)
-    if count >= limit { return Err("native trees busy: waiting for a free tree".into()); }
+    if count >= limit {
+        let why = stuck.iter().map(|(l, why)| format!("{l}: {why}")).collect::<Vec<_>>().join("; ");
+        let in_use = coming > 0 || lanes.iter().any(|(l, _)| h.get(&native_root(work, l)).is_some_and(Holders::taken));
+        return Err(match (stuck.is_empty(), in_use) {
+            (true, _) => "native trees busy: waiting for a free tree".into(),
+            (false, true) => format!("native trees busy: waiting for a free tree ({why})"),
+            (false, false) => format!("no native tree can go for room: {why}"),
+        });
+    }
     Ok(chosen.into_iter().map(|old| {
         let c = Claim::mark(h, &native_root(work, &old), Busy::Going(format!("its eviction for {lane}'s tree")), None);
         (old, c)
@@ -618,9 +649,7 @@ fn remove_native_idle(work: &Path, lane: &str) -> Result<Released, String> {
     }
     // to the trash in one move each, a delete under a lock no more: the stores forget the
     // worktrees that left
-    for path in [&root, &native_target(work, lane)] {
-        super::disk::to_trash(work, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    super::disk::native_to_trash(work, lane)?;
     for store in stores {
         let _admin = store.admin();
         run(None, Some(&store.git_dir), &[], &["worktree", "prune"])?;
@@ -1133,6 +1162,36 @@ mod tests {
         assert!(!why.contains("busy"), "{why}");
         assert!(lock().get(&native_root(&work, "h-bad")).is_none() && !held(&native_root(&work, "h-bad")), "a failed prepare leaves no claim: {why}");
         free("N6", "e-new");
+
+        // an idle tree that cannot go is passed over for the next oldest, said, and left unclaimed
+        let (e, i) = (native_root(&work, "e-new"), native_root(&work, "i-new"));
+        native("U0", "g-new").unwrap();
+        free("U0", "g-new");
+        let link = std::fs::read_to_string(e.join(".git")).unwrap();
+        std::fs::write(e.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let t = native("U1", "i-new").unwrap();
+        assert_eq!(t.cleared.evicted.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["g-new"]);
+        assert!(t.cleared.kept.len() == 1 && t.cleared.kept[0].contains("e-new") && t.cleared.kept[0].contains("not this node's worktree"), "{:?}", t.cleared.kept);
+        assert!(e.exists() && !held(&e), "the tree that stayed is claimed no more");
+        // with the other tree held it waits, the reason said; with only stuck trees left it fails
+        let why = native("U2", "j-new").unwrap_err();
+        assert!(why.contains("native trees busy:") && why.contains("not this node's worktree"), "{why}");
+        free("U1", "i-new");
+        let pool = native_target(&work, "i-new").join("relax/cache/code").join("a".repeat(64)).join("open");
+        std::fs::create_dir_all(pool.join("leases")).unwrap();
+        std::fs::write(pool.join("selector.lock"), "").unwrap();
+        let reader = std::fs::File::create(pool.join("leases/1-1.lease")).unwrap();
+        reader.lock_shared().unwrap();
+        let why = native("U3", "j-new").unwrap_err();
+        assert!(!why.contains("busy") && why.contains("not this node's worktree") && why.contains("Relax pool in use"), "{why}");
+        assert!(i.exists() && pool.exists() && !held(&e) && !held(&i) && !held(&native_root(&work, "j-new")), "a take that failed leaves no claim");
+        // its reader gone, the lane's own pool goes with its tree
+        drop(reader);
+        let t = native("U4", "j-new").unwrap();
+        assert_eq!(t.cleared.evicted.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["i-new"]);
+        assert!(!i.exists() && !pool.exists());
+        free("U4", "j-new");
+        std::fs::write(e.join(".git"), link).unwrap();
         let lists = [vec!["alpha".into()], vec!["beta".into(), "gamma".into()], vec!["delta".into(), "epsilon".into(), "zeta".into()]];
         let together = std::sync::Barrier::new(lists.len());
         std::thread::scope(|scope| {

@@ -711,13 +711,13 @@ mod tests {
     /// role sets the lifetime unless the caller says otherwise.
     #[test]
     fn an_error_stays_until_it_is_dealt_with() {
-        let plain = Toast::new(live_id!(a), "Saved");
+        let plain = Toast::new(id!(a), "Saved");
         assert_eq!(plain.life, ToastLife::Short);
-        let bad = Toast::new(live_id!(b), "Could not save").intent(BadgeIntent::Error);
+        let bad = Toast::new(id!(b), "Could not save").intent(BadgeIntent::Error);
         assert_eq!(bad.life, ToastLife::Indefinite);
         assert_eq!(bad.life.seconds(), None);
         // The caller still has the last word.
-        let insisted = Toast::new(live_id!(c), "Could not save")
+        let insisted = Toast::new(id!(c), "Could not save")
             .intent(BadgeIntent::Error)
             .life(ToastLife::Long);
         assert_eq!(insisted.life.seconds(), Some(8.0));

@@ -28,7 +28,7 @@ use crate::{HostClass, WebGpuHostState};
 
 pub(crate) struct BindGroupLayoutState {
     /// An automatic layout is exclusive to its originating pipeline.
-    pub exclusive_pipeline: Option<u64>,
+    pub exclusive_pipeline: Option<crate::pipelines_bind::ExclusivePipeline>,
     pub device_id: u64,
     pub entries: Vec<GpuBindGroupLayoutEntry>,
     pub access: GroupAccess,

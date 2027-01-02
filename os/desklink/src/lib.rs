@@ -3,6 +3,5 @@
 
 pub mod encoder;
 pub mod fleet_auth;
-pub mod h264_ipcm;
 pub mod server;
 pub mod wire;

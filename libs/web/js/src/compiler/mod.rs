@@ -64,7 +64,7 @@ enum Control {
 #[derive(Clone, Copy)]
 pub(crate) enum CompileMode<'a> {
     Script,
-    DynamicFunction(Option<crate::module::ModuleId>),
+    DynamicFunction(Option<crate::module::ModuleId>, usize),
     IndirectEval(Option<crate::module::ModuleId>),
     DirectEval(&'a DirectEvalSite),
     Module(crate::module::ModuleId, &'a [(Atom, BindingKind)]),
@@ -168,7 +168,7 @@ fn compile_body(
     let mut c = Compiler {
         module_id: match mode {
             CompileMode::DirectEval(site) => site.module_id,
-            CompileMode::IndirectEval(id) | CompileMode::DynamicFunction(id) => id,
+            CompileMode::IndirectEval(id) | CompileMode::DynamicFunction(id, _) => id,
             CompileMode::Module(id, _) => Some(id),
             CompileMode::Lazy(id) => id,
             CompileMode::Script => None,

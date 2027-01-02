@@ -19,6 +19,10 @@ pub(crate) struct ThreadData {
     /// initialisation on the thread, run by popping the list). A key's value never returns to 0
     /// (its destructor leaves LocalKey's DESTROYED marker), so each key is registered once.
     order: Vec<(u64, u32)>,
+    /// The block the thread started with, and those of the domains it entered that have a
+    /// thread-local layout of their own (jit/runtime.rs `enter_tls`). Word 1 of each is this record.
+    pub first_block: u64,
+    pub blocks: Vec<crate::jit::DomainBlock>,
 }
 
 impl ThreadData {
@@ -47,6 +51,8 @@ pub(crate) unsafe fn data(block: u64) -> &'static mut ThreadData {
             registrations: Vec::new(),
             values: Vec::new(),
             order: Vec::new(),
+            first_block: block,
+            blocks: Vec::new(),
         })) as u64;
     }
     &mut *(*slot as *mut ThreadData)
@@ -150,6 +156,24 @@ pub(crate) unsafe fn finish_caught(block: u64) -> (Vec<(u64, u64)>, bool) {
     (registrations, panicked)
 }
 
+/// Frees the record of a thread that stays when its run is over, and its domains' blocks. No destructor
+/// runs: their code went with the run, and the values with its heap.
+///
+/// # Safety
+/// `block` is the calling thread's, and nothing of the ended run is left that uses it.
+pub(crate) unsafe fn discard(block: u64) {
+    // SAFETY: the caller's live block, whose word 1 is null or the record `data` boxed. This thread
+    // alone uses it, and the block names it no more once it is taken.
+    let mut record = unsafe {
+        let slot = (block as *mut u64).add(1);
+        if *slot == 0 { return; }
+        Box::from_raw(*slot as *mut ThreadData)
+    };
+    crate::jit::leave_domain_blocks(record.first_block, std::mem::take(&mut record.blocks));
+    // SAFETY: the thread's first block, which is installed again.
+    unsafe { *(record.first_block as *mut u64).add(1) = 0 };
+}
+
 /// `finish`'s two passes, each destructor run by `run(key_base, dtor, value)`.
 unsafe fn finish_with(block: u64, mut run: impl FnMut(u64, usize, usize)) -> Vec<(u64, u64)> {
     let slot = (block as *mut u64).add(1);
@@ -162,10 +186,12 @@ unsafe fn finish_with(block: u64, mut run: impl FnMut(u64, usize, usize)) -> Vec
     // destructor marks its key DESTROYED for good (native/lazy.rs `destroy`: later access fails
     // with AccessError, nothing re-initialises it). Late keys (no drop glue: std registers no
     // destructor, the value is never destroyed) stay set and readable meanwhile.
-    // (A destructor in the code of a run that ended never runs: the values go with the domain.)
+    // (A destructor of a run that ended never runs: the values go with the domain. Its code may be
+    // there still, for the other runs that share it, so the key's domain is asked too.)
+    let gone = |key_base: u64, dtor: usize| crate::domain::is_ending(key_base) || crate::stale::in_ended_run(dtor as u64);
     while let Some((key_base, key)) = (*p).order.pop() {
         let Some((dtor, false)) = crate::domain::tls_destructor(key_base, key) else { continue };
-        if crate::stale::in_ended_run(dtor as u64) {
+        if gone(key_base, dtor) {
             continue;
         }
         // End the borrow before JIT runs: the destructor can initialise another TLS key.
@@ -193,14 +219,19 @@ unsafe fn finish_with(block: u64, mut run: impl FnMut(u64, usize, usize)) -> Vec
                 .map(move |(key, v)| (*base, key, *v))
         })
         .filter_map(|(base, key, v)| match crate::domain::tls_destructor(base, key as u32) {
-            Some((dtor, true)) if !crate::stale::in_ended_run(dtor as u64) => Some((base, dtor, v)),
+            Some((dtor, true)) => Some((base, dtor, v)),
             _ => None,
         })
         .collect();
     for (key_base, dtor, value) in late {
-        run(key_base, dtor, value);
+        // (asked for each: the run may end between two of them)
+        if !gone(key_base, dtor) {
+            run(key_base, dtor, value);
+        }
     }
-    *slot = 0;
+    let first = (*p).first_block;
+    crate::jit::leave_domain_blocks(first, std::mem::take(&mut (*p).blocks));
+    *(first as *mut u64).add(1) = 0;
     let registrations = std::mem::take(&mut (*p).registrations);
     drop(Box::from_raw(p));
     crate::zone_alloc::domain::enter(std::ptr::null());
@@ -272,6 +303,8 @@ impl Drop for ChildGuard {
 /// so it always has somewhere to go when the run ends under it. No JIT frame is on its OS stack.
 struct Start {
     enter: u64,
+    /// The unit of its domain, whose code the thread runs. Its place in the domain (`token`) keeps it.
+    unit: *mut crate::jit::Unit,
     base: u64,
     token: u64,
     body: Body,
@@ -331,11 +364,14 @@ fn thread_main(start: *mut Start) -> OsRet {
         }
         ChildGuard(s.children)
     };
+    // (before the domain: a kick that finds the thread in there asks for its unit)
+    crate::jit::set_thread_unit(s.unit);
     crate::domain::relax_domain_enter(s.base, s.token);
     // a thread of the program: its signal handlers run here (os/progsig.rs)
     let _program = crate::os::program_thread();
-    let on_stack = |enter: u64, f: u64, arg: u64| {
-        crate::stack::on_program_stack(crate::jit::program_stack_changed, || crate::jit::run_thread_body(enter, f, arg));
+    let mut run_ended = false;
+    let mut on_stack = |enter: u64, f: u64, arg: u64| {
+        crate::stack::on_program_stack(crate::jit::program_stack_changed, || run_ended = crate::jit::run_thread_body(enter, f, arg));
     };
     let ret = match s.body {
         Body::Relax { f, arg } => {
@@ -348,6 +384,9 @@ fn thread_main(start: *mut Start) -> OsRet {
         }
     };
     _program.end_with_thread();
+    // (with a place, the unit stays for the thread-locals' destructors: `tls_exit`)
+    if s.token == 0 { crate::jit::set_thread_unit(std::ptr::null_mut()); }
+    if run_ended { crate::os::thread::disown_current(); }
     ret
 }
 
@@ -360,14 +399,24 @@ extern "system" fn os_thread_start(p: *mut c_void) -> u32 {
     thread_main(p as *mut Start)
 }
 
+/// Whether `f` is code of the program that the calling thread is in: of its unit, or of its domain's.
+fn is_program_code(f: OsEntry) -> bool {
+    let at = f as *const () as usize as u64;
+    // SAFETY: the calling thread's place in the domain keeps its unit.
+    crate::jit::in_jit_code(at) || crate::domain::unit_of(crate::domain::current()).is_some_and(|u| unsafe { (*u).owns_code(at) })
+}
+
 /// The record a new thread starts from, with the place it holds in the domain of the calling thread.
 fn new_start(body: Body) -> *mut Start {
     let base = crate::domain::current();
     let token = crate::domain::relax_domain_reserve(base);
-    let enter = unsafe { (*crate::jit::cur_unit()).enter };
+    // (native code may have brought the calling thread into another unit's domain)
+    let unit = crate::domain::unit_of(base).map_or_else(crate::jit::cur_unit, <*const _>::cast_mut);
+    // SAFETY: the place in the domain keeps its unit. With none, JIT code of the live unit calls this.
+    let enter = unsafe { (*unit).enter };
     let _kept = crate::zone_alloc::kept();
     let children = worker_children_add();
-    Box::into_raw(Box::new(Start { enter, base, token, body, children }))
+    Box::into_raw(Box::new(Start { enter, unit, base, token, body, children }))
 }
 
 /// The thread did not start: its record and its place go.
@@ -423,7 +472,7 @@ pub extern "C" fn spawn(out: *mut u64, stack_size: usize, f: u64, arg: u64) -> i
 #[cfg(unix)]
 pub extern "C" fn pthread_create(t: *mut u64, attr: *const c_void, f: OsEntry, arg: *mut c_void) -> i32 {
     crate::jit::host_boundary("pthread_create", move || unsafe {
-        if !crate::jit::in_jit_code(f as *const () as usize as u64) {
+        if !is_program_code(f) {
             return os_pthread_create(t, attr, f, arg);
         }
         let start = new_start(Body::Os(OsBody { f, arg, ret: std::ptr::null_mut() }));
@@ -464,7 +513,7 @@ pub extern "C" fn spawn(out: *mut u64, stack_size: usize, f: u64, arg: u64) -> i
 #[cfg(windows)]
 pub extern "system" fn create_thread(attrs: *mut c_void, stack: usize, f: OsEntry, arg: *mut c_void, flags: u32, id: *mut u32) -> *mut c_void {
     crate::jit::host_boundary("CreateThread", move || unsafe {
-        if !crate::jit::in_jit_code(f as *const () as usize as u64) {
+        if !is_program_code(f) {
             return os_create_thread(attrs, stack, f, arg, flags, id);
         }
         let start = new_start(Body::Os(OsBody { f, arg, ret: 0 }));

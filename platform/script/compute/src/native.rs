@@ -285,11 +285,11 @@ pub(crate) fn pair_halves(f: &mut Func) {
     #[cfg(target_arch = "x86_64")]
     {
         let o = options();
-        if !f.halves.is_empty() && relax_backend::x64::host_avx(o) && !relax_backend::stats::opt_off(o, "-pair256") {
+        if !f.aux().halves.is_empty() && relax_backend::x64::host_avx(o) && !relax_backend::stats::opt_off(o, "-pair256") {
             relax_backend::pair256::pair256(f, relax_backend::pair256::Caps { avx2: o.cpu.avx2, fma: o.cpu.fma, ints: o.cpu.avx2 });
         }
     }
-    f.halves.clear();
+    f.aux_mut().halves.clear();
 }
 
 /// The lowered and optimised RIR of a program (tests, dumps).
@@ -319,9 +319,7 @@ pub(crate) struct Emitter<'f> {
 
 impl Emitter<'_> {
     fn push(&mut self, i: Inst) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        b.insts.push(i);
-        b.pos.push(0);
+        self.f.blocks.at_mut(self.cur as usize).push(i, 0);
     }
     fn k(&mut self, v: i64) -> VReg {
         let d = self.f.vreg(Cls::I);
@@ -446,10 +444,10 @@ fn lower(p: &Program, writable: u64, offset_limit: i32) -> Option<Func> {
     let mut regions = [VReg(0); 4];
     for r in regions.iter_mut() {
         *r = f.vreg(Cls::I);
-        f.params.push(*r);
+        f.params.push((*r).into());
     }
     let n_raw = f.vreg(Cls::I);
-    f.params.push(n_raw);
+    f.params.push(n_raw.into());
     let vals: Vec<VReg> = p.vals.iter().map(|t| f.vreg(cls_of(*t))).collect();
     let vars: Vec<VReg> = p.vars.iter().map(|t| f.vreg(cls_of(*t))).collect();
     let frame = if p.frame_words > 0 { Some(f.slot(p.frame_words * 4, 16)) } else { None };
@@ -477,15 +475,13 @@ fn lower(p: &Program, writable: u64, offset_limit: i32) -> Option<Func> {
         }
     }
     lx.block(&p.body);
-    lx.term(Term::Ret(Vec::new()));
+    lx.term(Term::Ret0);
     Some(lx.f)
 }
 
 impl<'a> Lx<'a> {
     fn emit(&mut self, i: Inst) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        b.insts.push(i);
-        b.pos.push(0);
+        self.f.blocks.at_mut(self.cur as usize).push(i, 0);
     }
 
     fn term(&mut self, t: Term) {
@@ -539,7 +535,7 @@ impl<'a> Lx<'a> {
     }
 
     fn sel(&mut self, c: VReg, a: VReg, b: VReg) -> VReg {
-        let d = self.f.vreg(self.f.vregs[a.0 as usize]);
+        let d = self.f.vreg(self.f.cls(a));
         self.emit(Inst::Sel(d, c, a, b));
         d
     }
@@ -749,7 +745,8 @@ impl<'a> Lx<'a> {
             at += 3;
         }
         let w = self.iconst(self.writable as i64);
-        self.emit(Inst::Call(rir::Callee::Host(rir::Sym::new(HOST_TRAMPOLINE)), vec![rec, self.regions[3], self.regions[0], w], Vec::new()));
+        let call = self.f.ops.call(rir::Callee::Host(rir::Sym::new(HOST_TRAMPOLINE)), [rec, self.regions[3], self.regions[0], w], []);
+        self.emit(call);
         for v in rets {
             let d = self.v(*v);
             let m = if self.p.vals[v.0 as usize] == Ty::F32 { Mem::F32 } else { W32 };
@@ -934,7 +931,7 @@ impl<'a> Lx<'a> {
 
     /// The i32 constant a vreg was just set to (constants are materialised at each use).
     fn const_of(&self, v: VReg) -> Option<i32> {
-        for i in self.f.blocks[self.cur as usize].insts.iter().rev() {
+        for i in self.f.blocks.insts(self.cur as usize).iter().rev() {
             if let Inst::Iconst(d, k) = i {
                 if *d == v {
                     return Some(*k as i32);

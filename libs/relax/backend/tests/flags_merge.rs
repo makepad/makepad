@@ -10,8 +10,7 @@ use relax_backend::x64;
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(x, take_add) = { v = take_add ? x + 12 : 0; if v == 0 { 111 } else { v } }, laid out so the
@@ -20,8 +19,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn merge_fn() -> Func {
     let mut f = Func::new("flags_merge".to_string(), 0);
     let (x, flag) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![x, flag];
-    f.rets = vec![Cls::I];
+    f.set_params([x, flag]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3, b4, b5) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let (z, c0, w, v, c, k) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::Iconst(z, 0));
@@ -37,8 +36,8 @@ fn merge_fn() -> Func {
     push(&mut f, b3, Inst::ICmpI(Cond::Eq, false, c, v, 0));
     f.blocks[b3 as usize].term = Term::Branch(c, b4, b5);
     push(&mut f, b4, Inst::Iconst(k, 111));
-    f.blocks[b4 as usize].term = Term::Ret(vec![k]);
-    f.blocks[b5 as usize].term = Term::Ret(vec![v]);
+    f.blocks[b4 as usize].term = Term::Ret1(k);
+    f.blocks[b5 as usize].term = Term::Ret1(v);
     let _ = w;
     f.verify().unwrap();
     f

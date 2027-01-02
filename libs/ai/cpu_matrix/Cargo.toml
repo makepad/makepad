@@ -15,4 +15,4 @@ std = ["makepad-ai-accel/std"]
 makepad-ai-accel = { path = "../accel", default-features = false }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }

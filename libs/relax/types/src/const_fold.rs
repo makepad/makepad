@@ -177,7 +177,7 @@ pub(crate) fn eval_query_expr(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: 
                             if let TyKind::Const(ct) = tcx.tys.kind(*arg) {
                                 if let Some(value) = ct.try_to_value(&tcx.tys) {
                                     if value.ty != ty { return None; }
-                                    let leaf = value.valtree.try_to_leaf()?;
+                                    let leaf = value.valtree.try_to_leaf(&tcx.tys)?;
                                     return Some(wrap_int(leaf.to_bits(leaf.size()) as i128, bytes, signed));
                                 }
                                 if matches!(tcx.tys.const_kind(*ct), crate::consts::ConstKind::Error) { return None; }
@@ -273,7 +273,7 @@ fn const_value(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: crat
         if !args.is_empty() { return None; }
         crate::const_eval::fold_without_execution(tcx, prog, typing_env, def)?.ok()?
     } else { tcx.const_eval_resolve(prog, typing_env, def, args).ok()? };
-    let leaf = value.try_to_leaf()?;
+    let leaf = value.try_to_leaf(&tcx.tys)?;
     Some(wrap_int(leaf.to_bits(leaf.size()) as i128, bytes, signed))
 }
 

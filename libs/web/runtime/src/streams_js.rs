@@ -157,7 +157,7 @@ pub(crate) fn settle_lock(
         }
     };
     if outcome.is_err() { mark_handled(cx, cap.value())?; }
-    cap.settle(cx, outcome.map(|()| JsValue::UNDEFINED).map_err(JsException::Thrown))?;
+    cap.settle_stream(cx, outcome.map(|()| JsValue::UNDEFINED).map_err(JsException::Thrown))?;
     Ok(())
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn type_error_value(cx: &mut JsContext, message: &str) -> JsResult<Js
 
 /// Leave an existing promise alone, including a reader's or writer's cached promise.
 pub(crate) fn or_rejected(cx: &mut JsContext, result: JsResult<JsValue>) -> JsResult<JsValue> {
-    result.or_else(|e| Capability::from_result(cx, Err(e)))
+    result.or_else(|e| Capability::from_stream_result(cx, Err(e)))
 }
 
 fn reader_closed(cx: &mut JsContext, t: JsValue, byob: bool) -> JsResult<JsValue> {
@@ -444,7 +444,7 @@ fn alloc_readable(vm: &mut Vm, h: &mut WebHost, proto: ObjId, byte_stream: bool,
 
 /// Marks the stream started once `start`'s result settles.
 fn start_readable(cx: &mut JsContext, ctrl: JsValue, result: JsValue) -> JsResult<()> {
-    let p = Capability::from_result(cx, Ok(result))?;
+    let p = Capability::from_stream_result(cx, Ok(result))?;
     react(cx, p, |cx, _, a| {
         let sid = with_host(cx, |vm, h| h.receiver_id(vm, arg(a, 0), HostClass::ReadableStreamController))?;
         state(cx, sid, |_, s| s.started = true)?;
@@ -955,7 +955,7 @@ fn fulfill_read(cx: &mut JsContext, sid: u64, request: ReadRequest, value: JsVal
         ReadRequest::Promise(cap) => {
             let result = read_result(cx.vm, value, done);
             cx.root(result);
-            cap.settle(cx, Ok(result))?;
+            cap.settle_stream(cx, Ok(result))?;
         }
         // The pipe watches the reader's `closed` promise.
         ReadRequest::Pipe(_) if done => {}
@@ -972,7 +972,7 @@ fn error_steps(cx: &mut JsContext, request: ReadRequest, error: JsValue) -> JsRe
     cx.root(error);
     request.root(cx);
     match request {
-        ReadRequest::Promise(cap) => { cap.settle(cx, Err(JsException::Thrown(error)))?; }
+        ReadRequest::Promise(cap) => { cap.settle_stream(cx, Err(JsException::Thrown(error)))?; }
         ReadRequest::Tee(holder) => tee::error_steps(cx, holder)?,
         ReadRequest::Pipe(_) | ReadRequest::Collect => {}
     }
@@ -1053,8 +1053,8 @@ pub(crate) fn cancel_stream(cx: &mut JsContext, sid: u64, reason: JsValue) -> Js
         (s.status, s.stored_error)
     })?;
     match status {
-        StreamStatus::Closed => return Capability::from_result(cx, Ok(JsValue::UNDEFINED)),
-        StreamStatus::Errored => return Capability::from_result(cx, Err(JsException::Thrown(error))),
+        StreamStatus::Closed => return Capability::from_stream_result(cx, Ok(JsValue::UNDEFINED)),
+        StreamStatus::Errored => return Capability::from_stream_result(cx, Err(JsException::Thrown(error))),
         StreamStatus::Readable => {}
     }
     let byob = byob_locked(cx, sid)?;
@@ -1719,7 +1719,7 @@ fn after_ongoing(cx: &mut JsContext, state: JsValue, step: JsValue) -> JsResult<
     let ongoing = prop(cx, state, "ongoing")?;
     let p = if ongoing.is_undefined() {
         let result = cx.call(step, JsValue::UNDEFINED, &[]);
-        Capability::from_result(cx, result)?
+        Capability::from_stream_result(cx, result)?
     } else {
         transform::then(cx, ongoing, step, step)?
     };
@@ -1742,7 +1742,7 @@ fn iterator_slots(cx: &mut JsContext, this: JsValue) -> JsResult<(JsValue, JsVal
 fn iterator_next(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let (reader, state) = match iterator_slots(cx, this) {
         Ok(slots) => slots,
-        Err(e) => return Capability::from_result(cx, Err(e)),
+        Err(e) => return Capability::from_stream_result(cx, Err(e)),
     };
     let step = transform::bound(cx, iterator_next_step, &[reader, state]);
     after_ongoing(cx, state, step)
@@ -1781,7 +1781,7 @@ fn iterator_return(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult
     let value = arg(a, 0);
     let (reader, state) = match iterator_slots(cx, this) {
         Ok(slots) => slots,
-        Err(e) => return Capability::from_result(cx, Err(e)),
+        Err(e) => return Capability::from_stream_result(cx, Err(e)),
     };
     let prevent = prop(cx, state, "preventCancel")?;
     let step = transform::bound(cx, iterator_return_step, &[reader, state, prevent, value]);
@@ -1857,14 +1857,14 @@ fn from_pull(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue>
     if cx.vm.truthy(arg(a, 2)) {
         // A sync iterator's values are awaited, its results are not.
         let (done, value) = iterator_result(cx, result)?;
-        let value = Capability::from_result(cx, Ok(value))?;
+        let value = Capability::from_stream_result(cx, Ok(value))?;
         let deliver = transform::bound(cx, |cx, _, a| {
             let done = cx.vm.truthy(arg(a, 1));
             from_deliver(cx, arg(a, 0), done, arg(a, 2))
         }, &[ctrl, JsValue::from_bool(done)]);
         transform::then(cx, value, deliver, JsValue::UNDEFINED)
     } else {
-        let result = Capability::from_result(cx, Ok(result))?;
+        let result = Capability::from_stream_result(cx, Ok(result))?;
         let deliver = transform::bound(cx, |cx, _, a| {
             let (done, value) = iterator_result(cx, arg(a, 1))?;
             from_deliver(cx, arg(a, 0), done, value)
@@ -1878,7 +1878,7 @@ fn from_cancel(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValu
     let key = cx.vm.atoms.intern("return");
     let Some(finish) = method_of(cx, iterator, key)? else { return Ok(JsValue::UNDEFINED) };
     let result = cx.call(finish, iterator, &[reason])?;
-    let result = Capability::from_result(cx, Ok(result))?;
+    let result = Capability::from_stream_result(cx, Ok(result))?;
     let check = transform::bound(cx, |cx, _, a| iterator_result_object(cx, arg(a, 0)), &[]);
     transform::then(cx, result, check, JsValue::UNDEFINED)
 }

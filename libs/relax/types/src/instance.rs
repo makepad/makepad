@@ -3,20 +3,23 @@ use crate::consts::GenericArg;
 use crate::lang_items::LangItem;
 use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
-use crate::types::{TyId, TyKind};
+use crate::types::{List, TyId, TyKind, Types};
 use crate::upvar::ClosureKind;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instance {
     pub def: InstanceKind,
-    pub args: Vec<GenericArg>,
+    /// Interned in the `Types` that resolved it (a scratch frame's list lives as long as the frame).
+    pub args: List<GenericArg>,
 }
+const _: () = assert!(std::mem::size_of::<Instance>() <= 24 && !std::mem::needs_drop::<Instance>());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InstanceKind {
     Item(DefId),
     Intrinsic(DefId),
-    Virtual(DefId, usize),
+    /// The method and its vtable word. (u32: a usize here makes `Instance` 32 bytes.)
+    Virtual(DefId, u32),
     Shim(ShimKind),
 }
 
@@ -54,9 +57,13 @@ impl ShimKind {
     }
 }
 impl Instance {
+    #[inline]
+    pub fn args_slice<'t>(&self, tys: &'t Types) -> &'t [GenericArg] { tys.list(self.args) }
+
     pub fn compact_args(&self, tcx: &Tcx) -> Vec<TyId> {
-        let mut args = Vec::new();
-        for arg in &self.args { match *arg {
+        let full = self.args_slice(&tcx.tys);
+        let mut args = Vec::with_capacity(full.len());
+        for arg in full { match *arg {
             GenericArg::Type(t) => args.push(t),
             GenericArg::Const(c) => args.push(tcx.tys.intern(TyKind::Const(c))),
             GenericArg::Lifetime(_) => {}
@@ -81,17 +88,13 @@ impl Instance {
         // instance.rs:715-722: self_kind is nonzero exactly for the
         // vtable-reachable methods whose generics include Self.
         if original.params(&tcx.tys).first().is_some_and(|p| matches!(tcx.tys.kind(*p), TyKind::Param(0))) && original.self_kind() != 0 {
-            let indices = tcx.generic_indices_of(prog, def);
-            let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
-            return Self { def: InstanceKind::Shim(ShimKind::VTable(def)), args: tcx.complete_args(prog, def, args, regions) };
+            return Self { def: InstanceKind::Shim(ShimKind::VTable(def)), args: tcx.generic_indices_of(prog, def).intern_args_with_erased_regions(&tcx.tys, args) };
         }
         let mut instance = crate::instance::Instance::expect_resolve(tcx, prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), def, args);
         match instance.def {
             InstanceKind::Item(d) if tcx.fn_sig(prog, d).is_some_and(|s| s.track_caller()) && !original.track_caller() && prog.def(prog.def(d).parent).kind != DefKind::Trait => {
                 if prog.def(d).kind == DefKind::Closure {
-                    let indices = tcx.generic_indices_of(prog, def);
-                    let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
-                    instance = Self { def: InstanceKind::Shim(ShimKind::Reify(def, None)), args: tcx.complete_args(prog, def, args, regions) };
+                    instance = Self { def: InstanceKind::Shim(ShimKind::Reify(def, None)), args: tcx.generic_indices_of(prog, def).intern_args_with_erased_regions(&tcx.tys, args) };
                 } else { instance.def = InstanceKind::Shim(ShimKind::Reify(d, None)); }
             }
             InstanceKind::Virtual(d, _) => instance.def = InstanceKind::Shim(ShimKind::Reify(d, None)),
@@ -100,7 +103,7 @@ impl Instance {
         instance
     }
 
-    pub fn new_raw(def: DefId, args: Vec<GenericArg>) -> Self { Self { def: InstanceKind::Item(def), args } }
+    pub fn new_raw(def: DefId, args: List<GenericArg>) -> Self { Self { def: InstanceKind::Item(def), args } }
 
     /// instance.rs:785-798,833-862. Closure types retain Relax's approved N4
     /// storage identity; the FnOnce adapter arguments are the call trait's args.
@@ -126,7 +129,7 @@ impl Instance {
                 let track_caller = false;
                 let TyKind::FnPtr(inputs, _, _, _) = tcx.tys.kind(closure_args.sig_as_fn_ptr_ty()) else { panic!("closure signature") };
                 let tupled_inputs = tcx.normalize_erasing_late_bound_regions(prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), tcx.tys.intern(TyKind::Tuple(inputs.clone())));
-                Self { def: InstanceKind::Shim(ShimKind::ClosureOnce { call_once, closure, track_caller }), args: vec![GenericArg::Type(ty), GenericArg::Type(tupled_inputs)] }
+                Self { def: InstanceKind::Shim(ShimKind::ClosureOnce { call_once, closure, track_caller }), args: tcx.tys.mk_list(&[GenericArg::Type(ty), GenericArg::Type(tupled_inputs)]) }
             }
             _ => {
                 // Synthetic closure args are the parent args followed by kind,
@@ -135,7 +138,7 @@ impl Instance {
                 args.push(GenericArg::Type(closure_args.kind_ty()));
                 args.push(GenericArg::Type(closure_args.sig_as_fn_ptr_ty()));
                 args.push(GenericArg::Type(closure_args.tupled_upvars_ty));
-                Self::new_raw(closure, args)
+                Self::new_raw(closure, tcx.tys.mk_list(&args))
             }
         }
     }
@@ -164,6 +167,112 @@ mod tests {
             (FnMut, Fn, Err(())), (FnMut, FnMut, Ok(false)), (FnMut, FnOnce, Ok(true)),
             (FnOnce, Fn, Err(())), (FnOnce, FnMut, Err(())), (FnOnce, FnOnce, Ok(false)),
         ] { assert_eq!(needs_fn_once_adapter_shim(actual, requested), expected); }
+    }
+
+    use crate::def_collector::NodeId;
+    use crate::tcx::resolve_bound_vars::tests::{lazy_source, named};
+    // (the array length is the signature's constant: a body's constants are numbered after it)
+    const NESTED: &str = "pub fn f(k: u32, _: [u8; 1 + 1]) -> u32 { let _n = [0u8; 4]; let outer = |x: u32| { let _inner = |y: u32| { let _z = y; k }; x }; k }\npub fn g() -> u32 { 2 }\n";
+
+    /// `NESTED`, lazily parsed: the program, its fn `f`, its file, and `f`'s two closures' types
+    /// and expressions, the outer first.
+    fn nested() -> (Program, Tcx, DefId, u32, Vec<(TyId, u32)>) {
+        let (prog, tcx, old) = lazy_source(NESTED);
+        let f = named(&prog, "f");
+        let body = tcx.typeck(&prog, f);
+        assert!(body.errors.is_empty(), "{:?}", body.errors);
+        let mut exprs = crate::program::closure_exprs(&prog, f);
+        exprs.sort_by_key(|&e| prog.files[old as usize].ast.expr(crate::ast::ExprId(e)).lo);
+        let types: Vec<_> = exprs.iter().map(|&e| (body.ty(crate::ast::ExprId(e)), e)).collect();
+        assert_eq!(types.len(), 2);
+        (prog, tcx, f, old, types)
+    }
+    fn edit(prog: &mut Program, tcx: &mut Tcx, f: DefId, file: u32, text: &str) -> (u32, Vec<(u32, u32)>) {
+        let version = prog.parse_version(file, "lazy.rs", text.as_bytes().to_vec()).unwrap();
+        let pairs: Vec<_> = (0..version.pf.ast.items.len() as u32).map(|i| (i, i)).collect();
+        let new = prog.commit_body_version(version, &pairs).unwrap();
+        prog.lower_body_declarations(&[f], &[new]);
+        publish(prog, tcx, f, &[file, new]);
+        (new, pairs)
+    }
+    fn publish(prog: &Program, tcx: &mut Tcx, f: DefId, files: &[u32]) {
+        tcx.clear_body_owner_declarations(&[f]);
+        tcx.publish_file_bodies(files);
+        tcx.grow_to(prog);
+    }
+    fn resolve(tcx: &Tcx, prog: &Program, ty: TyId) -> DefId { Instance::resolve_closure(tcx, prog, ty, ClosureKind::Fn).def.def_id() }
+    /// `f`'s closures of file version `old`, resolved from their types: `outer` in `f`, `inner` in `outer`.
+    fn assert_nested(tcx: &Tcx, prog: &Program, f: DefId, old: u32, types: &[(TyId, u32)]) -> Vec<DefId> {
+        let defs: Vec<DefId> = types.iter().map(|&(t, _)| resolve(tcx, prog, t)).collect();
+        for (&d, &(_, e)) in defs.iter().zip(types) {
+            assert!(d.is_body_local());
+            assert_eq!((prog.def(d).kind, prog.def(d).file, prog.name(d)), (DefKind::Closure, old, "{closure#0}"));
+            assert_eq!(prog.def_node(d), Some((old, NodeId::Closure(crate::ast::ExprId(e)))));
+            assert_eq!(crate::type_queries::typeck_root_def_id(prog, d), f);
+        }
+        assert_eq!((prog.def(defs[0]).parent, prog.def(defs[1]).parent), (f, defs[0]));
+        defs
+    }
+    /// The closures of `f`'s current text are its file's only ones, each with its node there, and
+    /// none is of `kept`.
+    fn assert_current(tcx: &Tcx, prog: &Program, f: DefId, file: u32, kept: &[DefId]) {
+        let current = tcx.typeck(prog, f);
+        assert!(current.file == file && current.errors.is_empty(), "{:?}", current.errors);
+        let mut now: Vec<DefId> = crate::program::closure_exprs(prog, f).iter().map(|&e| resolve(tcx, prog, current.ty(crate::ast::ExprId(e)))).collect();
+        assert!(now.iter().all(|d| !kept.contains(d)));
+        let mut held: Vec<DefId> = prog.defs_in_file(file).iter().map(|&d| DefId(d)).filter(|&d| prog.def(d).kind == DefKind::Closure).collect();
+        now.sort_unstable(); held.sort_unstable();
+        assert_eq!(now, held);
+        assert!(held.iter().all(|&d| prog.def_node(d).is_some_and(|(at, _)| at == file)));
+    }
+
+    /// A closure type of a replaced file version resolves to that version's closure, whatever the
+    /// owner's new body has at its place (a constant, another closure, nothing).
+    #[test]
+    fn a_closure_type_of_a_replaced_version_resolves_to_its_own_closure() {
+        let (mut prog, mut tcx, f, old, types) = nested();
+        let kept = assert_nested(&tcx, &prog, f, old, &types);
+        let (new, _) = edit(&mut prog, &mut tcx, f, old, &NESTED.replace("let outer", "let _a = [0u8; 3]; let _first = || 7u32; let outer"));
+        assert_eq!(assert_nested(&tcx, &prog, f, old, &types), kept);
+        assert_current(&tcx, &prog, f, new, &kept);
+        edit(&mut prog, &mut tcx, f, new, &NESTED.replace("let outer = |x: u32| { let _inner = |y: u32| { let _z = y; k }; x }; k", "k"));
+        assert_eq!(assert_nested(&tcx, &prog, f, old, &types), kept, "a later edit keeps them");
+    }
+
+    /// A refused edit gives the owner its lazily parsed body back; the next edit replaces that
+    /// body with nothing opened in between.
+    #[test]
+    fn a_closure_type_resolves_across_a_refused_edit_and_the_next() {
+        let (mut prog, mut tcx, f, old, types) = nested();
+        let kept = assert_nested(&tcx, &prog, f, old, &types);
+        let (refused, pairs) = edit(&mut prog, &mut tcx, f, old, &NESTED.replace("let outer", "let _first = || 7u32; let outer"));
+        prog.revert_version(old, refused, &pairs);
+        publish(&prog, &mut tcx, f, &[old, refused]);
+        assert!(prog.fn_is_lazy(f) && prog.body_defs.get(f).is_none());
+        let (new, _) = edit(&mut prog, &mut tcx, f, old, &NESTED.replace("let outer", "let _a = [0u8; 3]; let _other = || 8u32; let outer"));
+        assert!(prog.body_defs.get(f).is_none(), "nothing opened the body since the refusal");
+        assert_eq!(assert_nested(&tcx, &prog, f, old, &types), kept);
+        assert_current(&tcx, &prog, f, new, &kept);
+        // and a revert that finds the replaced body open
+        let (refused, pairs) = edit(&mut prog, &mut tcx, f, new, NESTED);
+        prog.revert_version(new, refused, &pairs);
+        publish(&prog, &mut tcx, f, &[new, refused]);
+        assert_eq!(assert_nested(&tcx, &prog, f, old, &types), kept);
+    }
+
+    /// A closure type decoded from a warm cache names a body nothing opened: it opens after the
+    /// edit, to the definitions it would have had before.
+    #[test]
+    fn a_closure_type_of_a_body_first_opened_after_its_edit_resolves() {
+        let (mut prog, mut tcx, f, old, types) = nested();
+        let before: Vec<_> = prog.opened_body_defs().map(|(d, x)| (d, prog.def_node(d), x.kind, x.name, x.parent, x.file, x.item, x.sub)).collect();
+        prog.body_defs = Default::default();
+        let (new, _) = edit(&mut prog, &mut tcx, f, old, &NESTED.replace("let outer", "let _a = [0u8; 3]; let _first = || 7u32; let outer"));
+        assert!(prog.body_defs.get(f).is_none());
+        let kept = assert_nested(&tcx, &prog, f, old, &types);
+        let after: Vec<_> = prog.opened_body_defs().map(|(d, x)| (d, prog.def_node(d), x.kind, x.name, x.parent, x.file, x.item, x.sub)).collect();
+        assert_eq!(after, before, "the names and ordinals of the replaced text, not of the new one");
+        assert_current(&tcx, &prog, f, new, &kept);
     }
 }
 

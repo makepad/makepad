@@ -55,6 +55,8 @@ pub struct ImageInput<'a> {
     pub packs: &'a [PackEntry],
     pub pack_heads: &'a [Digest32],
     pub profile_gens: &'a [ProfileGen],
+    /// The scopes of `proofs` ([`crate::proofs::cert_scopes`]).
+    pub cert_scopes: &'a [Digest32],
     pub startup: &'a [FastStartupFn],
     pub slots: &'a [Slot],
     /// Strictly ascending by symbol.
@@ -126,7 +128,7 @@ pub fn encode_image(input: &ImageInput<'_>, sha: &dyn Sha256) -> Result<Vec<u8>,
     let proof_hashes = block_digests(&proofs, &proof_blocks, sha);
     let name_hashes = block_digests(&names, &name_blocks, sha);
     let tables = LaunchTables { roots: input.roots, ctors: input.ctors, callbacks: input.callbacks, feature_stamps: input.feature_stamps,
-        pack_heads: input.pack_heads, profile_gens: input.profile_gens, digest_hashes: &digest_hashes, dict_hashes: &dict_hashes,
+        pack_heads: input.pack_heads, profile_gens: input.profile_gens, cert_scopes: input.cert_scopes, digest_hashes: &digest_hashes, dict_hashes: &dict_hashes,
         proof_hashes: &proof_hashes, name_hashes: &name_hashes, meta_hashes: &meta_hashes, slot_lookup_hashes: &slot_lookup_hashes,
         desc_lookup_hashes: &desc_lookup_hashes, desc_pool_hashes: &desc_pool_hashes, data_image_hashes: &data_image_hashes,
         data_map_hashes: &data_map_hashes };

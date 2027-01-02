@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::array::*;
 use crate::heap::*;
@@ -354,7 +356,7 @@ impl ScriptHeap {
             STR_VIEW => {
                 if let Some(s) = value.as_string() {
                     if let Some(d) = self.strings[s].as_ref() {
-                        let t = d.string.0.as_str();
+                        let t = d.string.as_str();
                         r.ptr = t.as_ptr();
                         r.len = t.len();
                         r.found = true;
@@ -388,6 +390,18 @@ impl ScriptHeap {
         r
     }
 
+    /// Heap string `value`'s text, shared with the heap (None: no heap string).
+    #[inline]
+    pub fn shared_string(&self, value: ScriptValue) -> Option<ScriptRcString> {
+        self.shared_string_ref(value).cloned()
+    }
+
+    /// Borrows heap string `value`'s shared text (None: no heap string).
+    #[relax_api(run)]
+    pub fn shared_string_ref(&self, value: ScriptValue) -> Option<&ScriptRcString> {
+        self.strings[value.as_string()?].as_ref().map(|data| &data.string)
+    }
+
     /// Charges the heap's allocation budget for an owned copy of `value`'s text (false: over
     /// budget, nothing to copy).
     pub fn charge_owned_string(&mut self, value: ScriptValue, operation: &'static str) -> bool {
@@ -410,12 +424,7 @@ impl ScriptHeap {
         if !self.charge_string_payload(value.len(), "creating a string") {
             return NIL;
         }
-        let mut owned = String::new();
-        if !self.reserve_for("out of memory while creating a string", crate::trap::NoTrap, |_| owned.try_reserve_exact(value.len())) {
-            return NIL;
-        }
-        owned.push_str(value);
-        self.store_unique_string(owned)
+        self.store_unique_str(value, "out of memory while creating a string")
     }
 
     pub fn temp_string_with<R, F: FnOnce(&mut Self, &mut String) -> R>(&mut self, cb: F) -> R {
@@ -553,7 +562,7 @@ impl ScriptHeap {
         }
 
         // check intern table
-        if let Some(index) = self.string_intern.get(&out).copied() {
+        if let Some(index) = self.string_intern.get(out.as_str()).copied() {
             self.recycle_string(out);
             return index.into();
         }
@@ -565,6 +574,9 @@ impl ScriptHeap {
         }
         self.store_unique_string(out)
     }
+
+    /// Longer texts ask for their memory before they are stored, and their buffers are not pooled.
+    const POOLED_STRING_BYTES: usize = 2 << 10;
 
     #[inline]
     fn string_metadata_bytes() -> usize {
@@ -591,16 +603,32 @@ impl ScriptHeap {
             self.recycle_string(out);
             return v;
         }
-        if let Some(index) = self.string_intern.get(&out).copied() {
+        if let Some(index) = self.string_intern.get(out.as_str()).copied() {
             self.recycle_string(out);
             return index.into();
         }
         self.store_unique_string(out)
     }
 
-    /// NIL when the table or its intern entry cannot be reserved (the
-    /// refusal is recorded); the buffer is then released.
+    /// [`Self::store_unique_str`] of a built text, whose buffer goes back to the pool.
     fn store_unique_string(&mut self, out: String) -> ScriptValue {
+        let value = self.store_unique_str(&out, "out of memory while storing a string");
+        // A big buffer would sit in the pool for texts that are nearly all short.
+        if !value.is_nil() && out.capacity() <= Self::POOLED_STRING_BYTES {
+            self.recycle_string(out);
+        }
+        value
+    }
+
+    /// NIL when the text, the table or its intern entry cannot be reserved
+    /// (the refusal is recorded).
+    fn store_unique_str(&mut self, out: &str, refusal: &'static str) -> ScriptValue {
+        // An `Arc` cannot report a refused allocation. A text big enough to be refused asks first.
+        if out.len() > Self::POOLED_STRING_BYTES
+            && !self.reserve_for(refusal, crate::trap::NoTrap, |_| Vec::<u8>::new().try_reserve_exact(out.len()))
+        {
+            return NIL;
+        }
         let reserved = if self.strings_free.is_empty() {
             self.reserve_string_slot()
         } else {
@@ -612,7 +640,7 @@ impl ScriptHeap {
         // fetch a free string
         if let Some(str) = self.strings_free.pop() {
             // str already has the correct generation from gc.rs sweep
-            let out = ScriptRcString::new(out);
+            let out = ScriptRcString::from_str(out);
             self.strings[str] = Some(ScriptStringData {
                 tag: Default::default(),
                 string: out.clone(),
@@ -620,7 +648,7 @@ impl ScriptHeap {
             self.string_intern.insert(out, str);
             str.into()
         } else {
-            let out = ScriptRcString::new(out);
+            let out = ScriptRcString::from_str(out);
             let (index, generation) = self.strings.push(Some(ScriptStringData {
                 tag: Default::default(),
                 string: out.clone(),

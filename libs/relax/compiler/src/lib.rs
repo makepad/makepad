@@ -301,6 +301,7 @@ pub mod restart_parent;
 pub mod run_end;
 mod harness;
 mod test_pkg;
+mod test_serve;
 pub mod tui;
 pub mod check;
 mod check_order;
@@ -334,12 +335,16 @@ mod host_syms;
 #[cfg_attr(not(feature = "cross-backends"), path = "aot/native_only.rs")]
 pub mod wasm_export;
 #[cfg(feature = "cross-backends")]
+#[path = "aot/code_classes.rs"]
+mod code_classes;
+#[cfg(feature = "cross-backends")]
 pub mod aot_kernel;
+#[cfg(feature = "cross-backends")]
+pub mod aot_resident;
 #[cfg(feature = "cross-backends")]
 pub mod aot_macho;
 #[cfg(feature = "cross-backends")]
 pub mod aot_elf;
-#[cfg(feature = "cross-backends")]
 pub mod aot_unwind;
 #[cfg(all(test, feature = "cross-backends"))]
 mod aot_kernel_tests;
@@ -349,8 +354,6 @@ pub mod cache_epoch;
 pub mod codegen_id;
 pub mod cache;
 pub mod codedb;
-// Tier 4: LLM superoptimisation and its durable cache (superopt/mod.rs)
-pub mod superopt;
 /// the digest gate's digests and its patch count (JITPERF)
 pub(crate) mod gate;
 pub mod clean;
@@ -738,6 +741,14 @@ fn a_sandboxed_host_takes_its_grants_from_its_words_and_bare_relax_from_its_envi
     for name in named.map(|(n, _)| n).into_iter().chain(["RELAX_SELF_EXEC"]) {
         assert_eq!(std::env::var_os(name), None, "a Sandboxed host drops {name} from its environment");
     }
+}
+
+/// Asks the OS for the program's thread-local key before a window brings frameworks that ask for
+/// theirs. Where the OS numbers keys as they are made and compiled code has the number in it, a
+/// precompile's slabs then fit the run that opens a window.
+pub fn claim_tls_key() {
+    #[cfg(target_vendor = "apple")]
+    jit::tls_key();
 }
 
 pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
@@ -1225,11 +1236,12 @@ pub fn std_pre_crates(sess: &std::sync::Arc<crate::Session>, simd: bool, overflo
     v
 }
 
-/// Program crates use the target's cfgs. Web traces must capture the code shipped to the
-/// browser, where there is no Relax session; native programs retain the Relax runtime paths.
+/// Program crates use the target's cfgs. `relax` says a Relax runtime runs the program: a
+/// browser has none, nor does a standalone image (`relax_standalone`), which takes the paths
+/// of an ordinary build.
 pub(crate) fn program_cfg(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> cfg::CfgSet {
     let mut cfg = cfg::CfgSet::host(sess, features);
-    if sess.options.check_target.web().is_none() {
+    if sess.options.check_target.web().is_none() && !cfg.holds("relax_standalone") {
         cfg.set.push("relax".to_string());
     }
     cfg
@@ -1837,6 +1849,7 @@ pub unsafe fn reset_statics() {
     stale::reset_statics();
     store::reset_statics();
     syms::reset_statics();
+    test_serve::reset_statics();
     tui::reset_statics();
     typeck_bg::reset_statics();
     wasm_export::reset_statics();

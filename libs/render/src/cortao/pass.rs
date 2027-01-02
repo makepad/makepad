@@ -199,6 +199,20 @@ pub struct CortaoNearLight {
     pub ground: [f32; 3],
 }
 
+/// What moved by itself between the depth's frame and the one before it. The depth alone
+/// cannot say: a vehicle the camera chases stands still on the screen while the world it
+/// is reprojected with streams past.
+#[derive(Clone, Default)]
+pub enum CortaoMovers {
+    /// The host does not know. A chain that follows the camera guesses.
+    #[default]
+    Unknown,
+    /// Nothing did.
+    None,
+    /// Their screen motion, aligned with the depth (`renderer/object_motion.rs`).
+    Drawn(Texture),
+}
+
 /// Murmur3's 32-bit finalizer, with wrapping arithmetic on both frame words.
 pub fn frame_seed(frame: u64) -> u32 {
     fn mix(mut x: u32) -> u32 {
@@ -364,8 +378,10 @@ pub struct CortaoPass {
     draw_upsample: Option<Box<DrawCortaoUpsample>>,
     upsample_source: Option<(DrawShaderId, u64)>,
     near: Option<CortaoNearLight>,
+    clouds: Option<crate::cloud_dome::CloudSample>,
     /// See [`CortaoPass::set_follow_camera`].
     follow: bool,
+    movers: CortaoMovers,
     /// The half-size upsample cannot run here: the host prepass binds so many
     /// textures that it (two more) would not fit a draw call's slots, or its
     /// pipeline failed to build. Said once, then the chain stays Full.
@@ -531,6 +547,9 @@ impl CortaoPass {
         self.near = near;
     }
 
+    /// Clouds whose shade joins the contact visibility.
+    pub fn set_clouds(&mut self, clouds: Option<crate::cloud_dome::CloudSample>) { self.clouds = clouds; }
+
     /// For a host whose picture is drawn a frame after the depth ([`CortaoDepth::Previous`]):
     /// the upsample, which then runs at Full too, puts the pack where the picture shows its
     /// surfaces, once [`CortaoPass::follow_camera`] says how the camera moved.
@@ -538,14 +557,17 @@ impl CortaoPass {
         self.follow = on;
     }
 
+    /// What moved by itself in the depth of the next run.
+    pub fn set_movers(&mut self, movers: CortaoMovers) { self.movers = movers; }
+
     /// Of the last [`CortaoPass::run`]: the clip space the picture is drawn with from the view
     /// space of its [`CortaoInput::camera`], for what stands still in the world.
     pub fn follow_camera(&mut self, cx: &mut Cx, clip_from_view: &Mat4f) {
         let (true, Some(draw), Some(stage)) = (self.follow, self.draw_upsample.as_mut(), self.stages.get(4)) else { return };
         let list = Area::Rect(RectArea { draw_list_id: stage.list.id(), rect_id: 0, redraw_id: 0 });
         let dv = &mut draw.draw_super.draw_vars;
-        dv.set_uniform_on_draw_list(cx, list, live_id!(u_clip_from_view), &clip_from_view.v);
-        dv.set_uniform_on_draw_list(cx, list, live_id!(u_pack), &[if self.near.is_some() { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0]);
+        dv.set_uniform_on_draw_list(cx, list, id!(u_clip_from_view), &clip_from_view.v);
+        dv.set_uniform_on_draw_list(cx, list, id!(u_pack), &[if self.near.is_some() { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0]);
     }
 
     /// Replace the prepass by a host-derived draw with surface callbacks.
@@ -580,11 +602,11 @@ impl CortaoPass {
         };
         if let (Some(draw), Some(stage)) = (self.draw_prepass.as_mut(), self.stages.get(0)) {
             let dv = &mut draw.draw_super.draw_vars;
-            dv.set_uniform_on_draw_list(cx, list(stage), live_id!(u_seed), &seed);
+            dv.set_uniform_on_draw_list(cx, list(stage), id!(u_seed), &seed);
         }
         if let (Some(draw), Some(stage)) = (self.draw_main.as_mut(), self.stages.get(1)) {
             let dv = &mut draw.draw_super.draw_vars;
-            dv.set_uniform_on_draw_list(cx, list(stage), live_id!(u_seed), &seed);
+            dv.set_uniform_on_draw_list(cx, list(stage), id!(u_seed), &seed);
         }
         if self.history_last.take().is_none() {
             return;
@@ -592,7 +614,7 @@ impl CortaoPass {
         if let (Some(draw), Some(stage)) = (self.draw_resolve.as_mut(), self.stages.get(3)) {
             self.resolve_current[2] = 0.0;
             let dv = &mut draw.draw_super.draw_vars;
-            dv.set_uniform_on_draw_list(cx, list(stage), live_id!(u_current), &self.resolve_current);
+            dv.set_uniform_on_draw_list(cx, list(stage), id!(u_current), &self.resolve_current);
         }
     }
 
@@ -777,13 +799,27 @@ impl CortaoPass {
             0.0,
         ];
         let mode = [if input.camera.ortho { 1.0 } else { 0.0 }];
+        // Screen motion is drawn for perspective views alone.
+        let known = match &self.movers {
+            _ if input.camera.ortho => 0.0,
+            CortaoMovers::Unknown => 0.0,
+            CortaoMovers::None => 1.0,
+            CortaoMovers::Drawn(_) => 2.0,
+        };
+        let movers = [known, input.config.radius * input.camera.px, input.config.radius * -input.camera.py, 0.0];
+        let set_movers = |cx: &Cx, dv: &mut DrawVars| {
+            // Unread unless `known` says so, but a slot is always bound.
+            let motion = if let CortaoMovers::Drawn(motion) = &self.movers { motion } else { &targets.packed };
+            set_texture_named(cx, dv, id!(mover_tex), motion);
+            dv.set_uniform(cx, id!(u_movers), &movers);
+        };
         let set_common = |cx: &Cx, dv: &mut DrawVars| {
-            dv.set_uniform(cx, live_id!(u_size), &dims);
-            dv.set_uniform(cx, live_id!(u_offsets_a), &offsets_a);
-            dv.set_uniform(cx, live_id!(u_offsets_b), &offsets_b);
-            dv.set_uniform(cx, live_id!(u_seed), &seed);
-            dv.set_uniform(cx, live_id!(u_proj_mode), &mode);
-            dv.set_uniform(cx, live_id!(u_depth_code), &input.camera.depth_code);
+            dv.set_uniform(cx, id!(u_size), &dims);
+            dv.set_uniform(cx, id!(u_offsets_a), &offsets_a);
+            dv.set_uniform(cx, id!(u_offsets_b), &offsets_b);
+            dv.set_uniform(cx, id!(u_seed), &seed);
+            dv.set_uniform(cx, id!(u_proj_mode), &mode);
+            dv.set_uniform(cx, id!(u_depth_code), &input.camera.depth_code);
         };
 
         let prepass = self.draw_prepass.as_mut()?;
@@ -792,7 +828,7 @@ impl CortaoPass {
         dv.set_texture(0, input.depth);
         dv.set_uniform(
             cx.cx,
-            live_id!(u_view_from_clip),
+            id!(u_view_from_clip),
             &input.camera.view_from_clip,
         );
         run_stage(
@@ -815,29 +851,31 @@ impl CortaoPass {
         dv.set_uniform_buffer(0, self.tap_uniforms.as_ref()?);
         dv.set_uniform(
             cx.cx,
-            live_id!(u_counts),
+            id!(u_counts),
             &[samples as f32, input.tier.rays() as f32, 0.0, 0.0],
         );
-        dv.set_uniform(cx.cx, live_id!(u_unproject), &main.unproject);
-        dv.set_uniform(cx.cx, live_id!(u_projection), &main.projection);
-        dv.set_uniform(cx.cx, live_id!(u_geometry), &geometry);
-        dv.set_uniform(cx.cx, live_id!(u_limits), &limits);
-        dv.set_uniform(cx.cx, live_id!(u_backface_boost), &[main.backface_boost]);
-        dv.set_uniform(cx.cx, live_id!(u_min_occluder), &[input.config.min_occluder]);
+        dv.set_uniform(cx.cx, id!(u_unproject), &main.unproject);
+        dv.set_uniform(cx.cx, id!(u_projection), &main.projection);
+        dv.set_uniform(cx.cx, id!(u_geometry), &geometry);
+        dv.set_uniform(cx.cx, id!(u_limits), &limits);
+        dv.set_uniform(cx.cx, id!(u_backface_boost), &[main.backface_boost]);
+        dv.set_uniform(cx.cx, id!(u_min_occluder), &[input.config.min_occluder]);
         // World from view is the view rotation's transpose: its rows are the columns
         // of `view_from_world` (column-major).
         let r = &input.camera.view_from_world;
-        dv.set_uniform(cx.cx, live_id!(u_world_x), &[r[0], r[1], r[2], 0.0]);
-        dv.set_uniform(cx.cx, live_id!(u_world_y), &[r[4], r[5], r[6], 0.0]);
-        dv.set_uniform(cx.cx, live_id!(u_world_z), &[r[8], r[9], r[10], 0.0]);
+        dv.set_uniform(cx.cx, id!(u_world_x), &[r[0], r[1], r[2], 0.0]);
+        dv.set_uniform(cx.cx, id!(u_world_y), &[r[4], r[5], r[6], 0.0]);
+        dv.set_uniform(cx.cx, id!(u_world_z), &[r[8], r[9], r[10], 0.0]);
         let contact = &input.config.contact;
         let toward = contact.toward_light;
         let view_light = std::array::from_fn::<f32, 3, _>(|row| (0..3).map(|col| r[col * 4 + row] * toward[col]).sum());
         let length = view_light.iter().map(|v| v * v).sum::<f32>().sqrt();
         let steps = if length > 1e-6 { contact.steps.min(CONTACT_MAX_STEPS) } else { 0 };
         let view_light = view_light.map(|v| if steps > 0 { v / length } else { 0.0 });
-        dv.set_uniform(cx.cx, live_id!(u_contact_dir), &[view_light[0], view_light[1], view_light[2], steps as f32]);
-        dv.set_uniform(cx.cx, live_id!(u_contact), &[contact.length, contact.thickness, 0.0, 0.0]);
+        dv.set_uniform(cx.cx, id!(u_contact_dir), &[view_light[0], view_light[1], view_light[2], steps as f32]);
+        dv.set_uniform(cx.cx, id!(u_contact), &[contact.length, contact.thickness, 0.0, 0.0]);
+        crate::cloud_dome::bind_clouds(cx.cx, dv, self.clouds.as_ref());
+        if let Some(c) = &self.clouds { dv.set_uniform(cx.cx, id!(u_cloud_sun), &[c.toward.x, c.toward.y, c.toward.z, 0.0]); }
         let colored = if self.near.is_some() { 1.0 } else { 0.0 };
         match &self.near {
             Some(near) => {
@@ -845,15 +883,15 @@ impl CortaoPass {
                     dv.set_texture(3 + k, level);
                 }
                 let first_level = if half { 0.0 } else { -1.0 };
-                dv.set_uniform(cx.cx, live_id!(u_near), &[1.0, first_level, 0.0, 0.0]);
-                dv.set_uniform(cx.cx, live_id!(u_sky), &[near.sky[0], near.sky[1], near.sky[2], 0.0]);
-                dv.set_uniform(cx.cx, live_id!(u_ground), &[near.ground[0], near.ground[1], near.ground[2], 0.0]);
+                dv.set_uniform(cx.cx, id!(u_near), &[1.0, first_level, 0.0, 0.0]);
+                dv.set_uniform(cx.cx, id!(u_sky), &[near.sky[0], near.sky[1], near.sky[2], 0.0]);
+                dv.set_uniform(cx.cx, id!(u_ground), &[near.ground[0], near.ground[1], near.ground[2], 0.0]);
             }
             None => {
                 for k in 0..crate::radiance_pyramid::RADIANCE_LEVELS {
                     dv.empty_texture(3 + k);
                 }
-                dv.set_uniform(cx.cx, live_id!(u_near), &[0.0; 4]);
+                dv.set_uniform(cx.cx, id!(u_near), &[0.0; 4]);
             }
         }
         run_stage(
@@ -871,16 +909,16 @@ impl CortaoPass {
         let dv = &mut draw_filter.draw_super.draw_vars;
         dv.set_texture(0, &targets.packed);
         dv.set_texture(1, &targets.raw);
-        dv.set_uniform(cx.cx, live_id!(u_depth_code), &input.camera.depth_code);
+        dv.set_uniform(cx.cx, id!(u_depth_code), &input.camera.depth_code);
         dv.set_uniform(
             cx.cx,
-            live_id!(u_size),
+            id!(u_size),
             &[filter.resolution[0], filter.resolution[1], dims[2], dims[3]],
         );
-        dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
+        dv.set_uniform(cx.cx, id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
         dv.set_uniform(
             cx.cx,
-            live_id!(u_filter),
+            id!(u_filter),
             &[
                 filter.depth_sensitivity,
                 filter.normal_sensitivity / 32.0,
@@ -921,23 +959,24 @@ impl CortaoPass {
             dv.set_texture(2, &history[1 - write][0]);
             dv.set_texture(3, &targets.normals);
             dv.set_texture(4, &history[1 - write][1]);
-            dv.set_uniform(cx.cx, live_id!(u_depth_code), &input.camera.depth_code);
-            dv.set_uniform(cx.cx, live_id!(u_size), &dims);
-            dv.set_uniform(cx.cx, live_id!(u_unproject), &main.unproject);
+            dv.set_uniform(cx.cx, id!(u_depth_code), &input.camera.depth_code);
+            dv.set_uniform(cx.cx, id!(u_size), &dims);
+            dv.set_uniform(cx.cx, id!(u_unproject), &main.unproject);
             self.resolve_current = [main.unproject_skew, mode[0], weight, 0.0];
-            dv.set_uniform(cx.cx, live_id!(u_current), &self.resolve_current);
+            dv.set_uniform(cx.cx, id!(u_current), &self.resolve_current);
             dv.set_uniform(
                 cx.cx,
-                live_id!(u_previous),
+                id!(u_previous),
                 &[previous.px, previous.py, previous.pz, previous.pw],
             );
             dv.set_uniform(
                 cx.cx,
-                live_id!(u_previous_mode),
+                id!(u_previous_mode),
                 &[previous.skew, if previous.ortho { 1.0 } else { 0.0 }, 0.0, 0.0],
             );
-            dv.set_uniform(cx.cx, live_id!(u_previous_from_view), &previous_from_view);
-            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, if follow { 1.0 } else { 0.0 }, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_previous_from_view), &previous_from_view);
+            dv.set_uniform(cx.cx, id!(u_pack), &[colored, if follow { 1.0 } else { 0.0 }, 0.0, 0.0]);
+            set_movers(cx.cx, dv);
             run_stage(
                 cx,
                 &mut self.stages,
@@ -958,17 +997,18 @@ impl CortaoPass {
             let draw_upsample = self.draw_upsample.as_mut()?;
             let dv = &mut draw_upsample.draw_super.draw_vars;
             copy_surface_bindings(cx.cx, &self.draw_prepass.as_ref()?.draw_vars, dv);
-            set_texture_named(cx.cx, dv, live_id!(depth_tex), input.depth);
-            set_texture_named(cx.cx, dv, live_id!(upsample_atlas_tex), &targets.packed);
-            set_texture_named(cx.cx, dv, live_id!(upsample_ao_tex), &output);
+            set_texture_named(cx.cx, dv, id!(depth_tex), input.depth);
+            set_texture_named(cx.cx, dv, id!(upsample_atlas_tex), &targets.packed);
+            set_texture_named(cx.cx, dv, id!(upsample_ao_tex), &output);
+            set_movers(cx.cx, dv);
             dv.set_uniform(
                 cx.cx,
-                live_id!(u_size),
+                id!(u_size),
                 &[full_width as f32, full_height as f32, dims[2], dims[3]],
             );
-            dv.set_uniform(cx.cx, live_id!(u_upsample_size), &dims);
-            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
-            dv.set_uniform(cx.cx, live_id!(u_depth_code), &input.camera.depth_code);
+            dv.set_uniform(cx.cx, id!(u_upsample_size), &dims);
+            dv.set_uniform(cx.cx, id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_depth_code), &input.camera.depth_code);
             let upsampled = targets.upsampled.as_ref()?;
             run_stage(
                 cx,
@@ -1163,6 +1203,30 @@ fn run_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host may register this module alone (`makepad-effects`), before the whole scene layer or
+    /// after it: the clouds its programs read come along once.
+    #[test]
+    fn registers_alone_with_the_clouds_it_reads() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            makepad_draw::script_mod(vm);
+            let dome = |vm: &mut ScriptVm| {
+                let draw = vm.value(vm.modules(), id!(draw)).as_object().unwrap();
+                vm.value(draw, id!(CloudDome)).as_object()
+            };
+            crate::cortao::script_mod(vm);
+            let first = dome(vm);
+            assert!(first.is_some());
+            crate::cortao::script_mod(vm);
+            assert!(dome(vm) == first, "a second registration made the clouds again");
+            crate::cloud_dome::script_mod(vm);
+            crate::cortao::script_mod(vm);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:#?}");
+        });
+    }
 
     #[test]
     fn spiral_taps_cover_the_disc_and_keep_the_first_mip_finite() {

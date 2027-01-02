@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 fn navigate(config: RuntimeConfig, url: &str, headers: &[(&str, &str)], html: &str) -> PageSession {
     let mut mock = MockTransport::default();
     let mut response = RawHttpResponse::new(200, html.as_bytes().to_vec());
-    response.headers = [("content-type", "text/html")].iter().chain(headers).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    response.headers = [("content-type", "text/html")].iter().chain(headers).map(|(k, v)| ((*k).into(), (*v).into())).collect();
     mock.insert("GET", &Url::parse(url).unwrap(), response);
     let mut page = PageSession::with_transport(Size::new(800., 600.), config, mock);
     page.handle_command(PageCommand::Navigate { url: url.into() }, &mut FixedTextMeasurer);

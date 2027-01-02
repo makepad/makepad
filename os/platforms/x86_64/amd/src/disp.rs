@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::regs::{dcn, RegBases};
-use crate::{poll, AmdError};
+use crate::{wait_done, AmdError};
 
 /// Live state read from an active UEFI-initialized DCN `HUBP` + `OTG` display pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,7 +197,7 @@ impl DcnDisplay {
         let prev_frame = self.frame_count(mmio, bases);
         self.submit_flip(mmio, bases, new_addr)?;
 
-        let flip_ok = poll(clock, 50_000_000, 5_000, || {
+        let flip_ok = wait_done(clock, 50_000_000, || {
             matches!(self.poll_flip_done(mmio, bases), Ok(Some(_)))
         });
         if !flip_ok {
@@ -205,7 +205,7 @@ impl DcnDisplay {
         }
 
         if wait_vsync {
-            let vsync_ok = poll(clock, 50_000_000, 10_000, || {
+            let vsync_ok = wait_done(clock, 50_000_000, || {
                 self.frame_count(mmio, bases) != prev_frame
             });
             if !vsync_ok {

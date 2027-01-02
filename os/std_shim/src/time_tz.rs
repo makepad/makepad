@@ -3,7 +3,8 @@ use crate::{fs_store, pal, set_errno, Lock, EFAULT};
 use alloc::{boxed::Box, vec::Vec};
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
-use makepad_os_core::wall_clock::{civil_to_unix_secs, unix_secs_to_civil, CivilDateTime, PosixTz, NS_PER_SEC};
+use makepad_os_core::abi::time_zone::PosixTz;
+use makepad_os_core::wall_clock::{civil_to_unix_secs, unix_secs_to_civil, CivilDateTime, NS_PER_SEC};
 
 const EOVERFLOW: i32 = 75;
 const UTC: &[u8] = b"UTC\0";
@@ -52,6 +53,8 @@ impl Zone {
 struct Cache {
     active: Option<Zone>,
     generation: u64,
+    // The time zone file's generation `active` was read at: a new choice shows at the next call.
+    file: u64,
     // tm_zone can outlive a call to tzset. Intern each distinct abbreviation once.
     names: Vec<&'static [u8]>,
 }
@@ -73,7 +76,7 @@ impl Cache {
         name
     }
 }
-static CACHE: Lock<Cache> = Lock::new(Cache { active: None, generation: 0, names: Vec::new() });
+static CACHE: Lock<Cache> = Lock::new(Cache { active: None, generation: 0, file: 0, names: Vec::new() });
 
 pub(crate) fn invalidate() {
     let mut cache = CACHE.lock();
@@ -94,7 +97,7 @@ fn file_tz() -> Option<PosixTz> {
             break None;
         }
         if n == 0 {
-            break PosixTz::parse(spec.trim_ascii());
+            break PosixTz::from_spec(&spec);
         }
         spec.extend_from_slice(&block[..n as usize]);
     };
@@ -104,9 +107,11 @@ fn file_tz() -> Option<PosixTz> {
 
 fn active() -> Zone {
     loop {
+        // Before the file is read, so a change during the read is read again.
+        let file = fs_store::time_zone_gen();
         let generation = {
             let cache = CACHE.lock();
-            if let Some(zone) = cache.active {
+            if let Some(zone) = cache.active.filter(|_| cache.file == file) {
                 return zone;
             }
             cache.generation
@@ -126,6 +131,7 @@ fn active() -> Zone {
             TZNAME = names.map(|s| s.as_ptr() as *mut c_char);
         }
         cache.active = Some(zone);
+        cache.file = file;
         return zone;
     }
 }
@@ -246,7 +252,7 @@ pub unsafe extern "C" fn timegm(tm: *mut Tm) -> i64 {
     make_time(tm, Zone::UTC)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     #[test]
@@ -284,5 +290,39 @@ mod tests {
             assert_eq!({ TIMEZONE }, -c_long::from(active().tz.std_east_secs));
             assert_eq!({ DAYLIGHT }, i32::from(active().tz.dst_rule.is_some()));
         }
+    }
+
+    /// A clock that never calls `tzset` again follows the zone a person picks.
+    #[test]
+    fn local_time_follows_the_time_zone_file_live() {
+        let _serial = fs_store::test_env::TEST_SERIAL.lock().unwrap();
+        fs_store::test_env::install_fresh_store(makepad_os_core::store::STORE_MIN_BLOCKS as usize);
+        let write = |text: &[u8]| unsafe {
+            let fd = fs_store::open(c"/cache/etc/tz.new".as_ptr(), 0o1101, 0o644);
+            assert_eq!(fs_store::write(fd, text.as_ptr().cast(), text.len()), text.len() as isize);
+            assert_eq!(fs_store::close(fd), 0);
+            assert_eq!(fs_store::rename(c"/cache/etc/tz.new".as_ptr(), c"/cache/etc/tz".as_ptr()), 0);
+        };
+        let clock = |utc: i64| unsafe {
+            let mut tm = core::mem::MaybeUninit::uninit();
+            assert!(!localtime_r(&utc, tm.as_mut_ptr()).is_null());
+            let tm = tm.assume_init();
+            (tm.tm_hour, tm.tm_min, tm.tm_gmtoff, tm.tm_isdst, fs_store::test_env::cstr(tm.tm_zone))
+        };
+        let (winter, summer) = (1_768_478_400, 1_784_116_800); // 2026-01-15 and 2026-07-15, 12:00 UTC
+        unsafe { tzset() };
+        assert_eq!(clock(winter), (12, 0, 0, 0, &b"UTC"[..]), "no file");
+        write(b"Europe/Amsterdam\n");
+        assert_eq!(clock(winter), (13, 0, 3600, 0, &b"CET"[..]));
+        assert_eq!(clock(summer), (14, 0, 7200, 1, &b"CEST"[..]));
+        // the last second of summer time, and the first of winter's
+        assert_eq!((clock(1_792_889_999).0, clock(1_792_890_000).0), (2, 2));
+        assert_eq!((clock(1_792_889_999).2, clock(1_792_890_000).2), (7200, 3600));
+        write(b"EST5EDT,M3.2.0,M11.1.0");
+        assert_eq!(clock(summer), (8, 0, -14400, 1, &b"EDT"[..]));
+        write(b"Asia/Kolkata");
+        assert_eq!(clock(summer), (17, 30, 19800, 0, &b"IST"[..]));
+        write(b"not a zone");
+        assert_eq!(clock(summer).2, 0, "an unreadable zone is UTC");
     }
 }

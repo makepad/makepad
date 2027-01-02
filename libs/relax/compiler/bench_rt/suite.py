@@ -197,6 +197,23 @@ def body_edit(root, anchor):
         file.write_bytes(original)
 
 
+def native_code(path, package):
+    """Bytes of a native binary's text section, and of the functions named after `package` in it."""
+    rows = []
+    for line in output(["nm", "-n", path]).splitlines():
+        row = line.split(None, 2)
+        if len(row) == 3 and row[1] in "tTwW":
+            rows.append((int(row[0], 16), row[2]))
+    own = sum(end - start for (start, fn), (end, _) in zip(rows, rows[1:]) if package in fn)
+    if sys.platform == "darwin":
+        found = re.search(r"Section __text: (\d+)", output(["size", "-m", path]))
+    else:
+        found = re.search(r"^\.text\s+(\d+)", output(["size", "-A", path]), re.M)
+    if not found or not own:
+        raise ValueError(f"no text section or no {package} symbols in {path}")
+    return int(found[1]), own
+
+
 class Suite:
     def __init__(self, args, temp, result):
         self.args, self.temp, self.result = args, temp, result
@@ -271,6 +288,62 @@ class Suite:
                                                "median": statistics.median(rs)})
         if len(ratios) != 36:
             raise ValueError(f"{len(ratios)}/36 checksum-verified results")
+
+    def aot(self):
+        """Precompiled O3 against rustc on programs nothing is tuned for: run speed, code size and
+        compile cost. The Relax size is every body the precompile emits, std's included; rustc's is
+        the text section of its binary. `own` counts the functions of the package alone. All in KiB."""
+        root, name = HERE / "untuned", "relax-bench-untuned"
+        cargo = dict(self.env, CARGO_TARGET_DIR=str(self.temp / "untuned"))
+        run(["cargo", "build", "--release", "--offline"], root, cargo)
+        native = binary(root, name, cargo)
+        env = dict(self.env, RELAX_CACHE_DIR=str(self.temp / "aot"))
+        _, stats = run([self.jit, "precompile", "--force", "--quiet", name, "--release", "--offline"], root, env, resources=True)
+        costs = self.temp / "aot-cost"
+        # The cost log slows the build it describes, so it gets a build of its own.
+        run([self.jit, "precompile", "--force", "--quiet", name, "--release", "--offline"], root,
+            dict(env, RELAX_CACHE_DIR=str(self.temp / "aot-size"), RELAX_FN_COST=str(costs)))
+        bodies = {}
+        for part in self.temp.glob("aot-cost.*"):
+            for line in part.read_text(errors="replace").splitlines():
+                row = line.split("\t")
+                if row[0] == "fn" and row[3] == "1" and int(row[12]):
+                    bodies[row[2]] = int(row[12]), row[13]
+        if not bodies:
+            raise ValueError("the precompile reported no emitted body")
+        text, own = native_code(native, name.replace("-", "_"))
+        relax_own = sum(size for size, fn in bodies.values() if name.replace("-", "_") in fn)
+        relax = sum(size for size, _ in bodies.values())
+        self.record("aot/build", dict(stats, code_kib=relax / 1024, own_kib=relax_own / 1024, code_ratio=relax / text,
+                                      own_ratio=relax_own / own, rustc_code=text / 1024, rustc_own_code=own / 1024),
+                    functions=len(bodies))
+        ratios = {}
+        calls = "5" if self.args.quick else "25"
+        for kernel in output([native, "--list"], root, self.env).splitlines():
+            try:
+                rounds = []
+                for turn in range(1 if self.args.quick else 3):
+                    sides = [("rustc", [native]), ("relax", [self.jit, "run", "--ahead", "--quiet", name, "--release", "--offline", "--"])]
+                    got = {}
+                    for side, cmd in sides[::-1] if turn % 2 else sides:
+                        log, _ = run([*cmd, kernel, calls], root, env)
+                        found = re.findall(r"^UNTUNED " + kernel + r" (\d+) (\d+) (\d+) (.*)$", log, re.M)
+                        if len(found) != 1:
+                            raise ValueError(f"missing {side} measurement for {kernel}")
+                        got[side] = found[0]
+                    if got["rustc"][3] != got["relax"][3]:
+                        raise ValueError(f"checksum mismatch: rustc {got['rustc'][3]}, Relax {got['relax'][3]}")
+                    rounds.append(got)
+                metrics = {}
+                for i, metric in enumerate(("time_ratio", "instructions_ratio", "cycles_ratio")):
+                    if all(int(side[i]) for r in rounds for side in r.values()):
+                        metrics[metric] = statistics.median(int(r["relax"][i]) / int(r["rustc"][i]) for r in rounds)
+                self.record("aot/" + kernel, metrics, checksum=rounds[0]["rustc"][3])
+                for metric, ratio in metrics.items():
+                    ratios.setdefault(metric, []).append(ratio)
+            except (RuntimeError, ValueError) as exc:
+                self.error("aot/" + kernel, exc)
+        self.record("aot/geomean", {m: math.exp(sum(map(math.log, r)) / len(r)) for m, r in ratios.items()})
 
     def warmup(self):
         for name in REPRESENTATIVE:
@@ -410,7 +483,7 @@ def markdown(result):
             case = cases.get("runtime/"+group)
             if case:
                 print(f"* {group}: geomean {case['metrics']['geomean']:.3f}×, median {case['metrics']['median']:.3f}×")
-    for pillar in ("warmup", "check", "mem"):
+    for pillar in ("warmup", "aot", "check", "mem"):
         rows = [(k,v) for k,v in cases.items() if k.startswith(pillar+"/") and v["status"] == "ok"]
         if rows:
             print(f"\n## {pillar}\n\n| Case | Metric | Value |\n|---|---|---:|")
@@ -451,7 +524,7 @@ def compare(result, baseline):
                 row(key,metric,a,b,"—","MISSING" if b is None else "NEW")
                 continue
             delta = (b/a-1)*100 if a else 0 if not b else None
-            regression = ((metric in lower or metric.endswith(("_ms","_s","_mib"))) and b > 1.05*a
+            regression = ((metric in lower or metric.endswith(("_ms","_s","_mib","_kib","_ratio"))) and b > 1.05*a
                           or metric in ("prep_hit_pct", "crate_verdicts_reused") and b < 0.95*a)
             # Zero calls is the sentinel for no observed steady window.
             if metric in ("calls_to_steady","ms_to_steady") and (not a or not b):
@@ -463,14 +536,14 @@ def compare(result, baseline):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--pillar", default="all", help="all or comma-separated runtime,warmup,check,mem")
+    ap.add_argument("--pillar", default="all", help="all or comma-separated runtime,warmup,aot,check,mem")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--compare", type=Path, metavar="BASELINE")
     ap.add_argument("--vs-cargo", action="store_true")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
-    pillars = ["runtime", "warmup", "check", "mem"] if args.pillar=="all" else args.pillar.split(",")
-    if not pillars or set(pillars)-{"runtime","warmup","check","mem"} or len(set(pillars)) != len(pillars):
+    pillars = ["runtime", "warmup", "aot", "check", "mem"] if args.pillar=="all" else args.pillar.split(",")
+    if not pillars or set(pillars)-{"runtime","warmup","aot","check","mem"} or len(set(pillars)) != len(pillars):
         ap.error("invalid --pillar")
     baseline = json.loads(args.compare.read_text()) if args.compare else None
     result = dict(schema=1, system=platform.system(), arch=platform.machine(), quick=args.quick,

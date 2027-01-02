@@ -239,11 +239,11 @@ impl PageSession {
         let el = dom.element_data(node).expect("element walk");
         DevToolsDomNode {
             node_id: node.0.get(), parent_id, depth,
-            tag: el.tag.clone(),
+            tag: el.tag.to_string(),
             id_attr: el.id().unwrap_or("").to_string(),
             classes: el.classes.join(" "),
             attrs: el.attrs.iter().take(12)
-                .map(|attr| (attr.name.clone(), attr.value.chars().take(96).collect())).collect(),
+                .map(|attr| (attr.name.to_string(), attr.value.chars().take(96).collect())).collect(),
             text_preview: preview(dom, node),
             child_count: self.inspect_children(node).count() as u32,
             is_iframe: el.tag == "iframe",
@@ -372,7 +372,7 @@ impl PageSession {
         let el = self.host.page.dom.element_data(node)?;
         Some(DevToolsHighlightGeometry {
             node_id,
-            tag: el.tag.clone(),
+            tag: el.tag.to_string(),
             id_attr: el.id().unwrap_or("").to_string(),
             classes: el.classes.join(" "),
             margin_box: inset(border_box, margin, -1.0),

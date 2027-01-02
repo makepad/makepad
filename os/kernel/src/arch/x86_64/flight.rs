@@ -18,11 +18,12 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use makepad_os_core::abi::{BootInfo, BOOT_FLAG_KEXEC, PSTORE_HEADER_LEN};
 use makepad_os_core::crash_slot::{RamFatal, SlotBuilder};
 use makepad_os_core::flight_format::{
-    event_tag, read_region, FatalCause, FatalEvidence, FatalRecord, FirstFatalSlot, FlightHeader, FormatError, HeaderCopy, RegionLayout,
+    read_region, FatalCause, FatalEvidence, FatalRecord, FirstFatalSlot, FlightHeader, FormatError, HeaderCopy, RegionLayout,
     ResetCause,
 };
-use makepad_os_core::flight_ring::{FlightEvent, FlightRing};
+use makepad_os_core::flight_ring::FlightRing;
 use makepad_os_core::policy::health::SubsystemId;
+pub use makepad_os_core::flight_format::KernelEvent as Event;
 
 /// The header and the first-fatal slot; the event rings live in kernel memory instead.
 const LAYOUT: RegionLayout = RegionLayout { sources: 0, ring_slots: 0 };
@@ -37,18 +38,6 @@ static EXEC_GENERATION: AtomicU64 = AtomicU64::new(0);
 const RINGS: usize = 8;
 const RING_SLOTS: usize = 64;
 static RING: [FlightRing<RING_SLOTS>; RINGS] = [const { FlightRing::new() }; RINGS];
-
-/// What a ring event records.
-#[derive(Clone, Copy, Debug)]
-#[repr(u16)]
-pub enum Event {
-    /// A boot step: detail is the step, the arguments its numbers.
-    Milestone = 1,
-    /// A fatal path started: detail is its `FatalCause` code.
-    Fatal = 2,
-    /// The watchdog acted: detail is its seconds or 0, arguments the subsystem.
-    Watchdog = 3,
-}
 
 /// The previous boot's complete fatal record, for the crash harvest when no slot on the disk
 /// holds that boot. Written once by `init` on the boot core before any other core runs.
@@ -226,15 +215,18 @@ pub fn this_boot_record() -> Option<FatalRecord> {
 }
 
 /// Notes an event in this core's ring without waiting: a collision with a nested writer drops
-/// it and counts it as lost.
+/// it and counts it as lost. A fatal or watchdog event is followed by the core's last measured
+/// clock: noting every measurement would push the boot's milestones out of the ring.
 pub fn note(event: Event, detail: u32, arg0: u64, arg1: u64) {
-    let core = super::percpu::core_id_checked().unwrap_or(0);
-    let _ = RING[core as usize % RINGS].push(FlightEvent {
-        tsc_ns: time::monotonic_ns(),
-        tag: event_tag(core as u16, event as u16, detail),
-        arg0,
-        arg1,
-    });
+    let core = super::percpu::core_id_checked().unwrap_or(0) as usize;
+    let ring = &RING[core % RINGS];
+    let now = time::monotonic_ns();
+    let _ = ring.push(event.on(core, now, detail, arg0, arg1));
+    if matches!(event, Event::Fatal | Event::Watchdog) {
+        if let Some(clock) = super::cpu_power::last_clock(core) {
+            let _ = ring.push(Event::Clock.on(core, now, clock.mhz, clock.aperf, clock.mperf));
+        }
+    }
 }
 
 /// Copies every core's ring into a crash slot image.

@@ -173,8 +173,8 @@ impl Row {
         let measured_ms = match l.cost_source { super::sched::CostSource::Measured(ms) | super::sched::CostSource::Scaled(ms) => Some(ms), _ => None };
         Row {
             id: l.id.clone(),
-            lane: l.req.lane.clone(),
-            agent: l.req.agent.clone().unwrap_or_default(),
+            lane: l.req.lane.to_string(),
+            agent: l.req.agent.clone().unwrap_or_default().into(),
             kind: l.req.kind.as_str().into(),
             state: l.state.as_str().into(),
             node: l.node.clone().unwrap_or_default(),
@@ -194,7 +194,7 @@ impl Row {
             gpus: l.cost.gpus,
             whole: l.req.whole,
             src: l.req.src.as_str().into(),
-            class: l.req.class.clone(),
+            class: l.req.class.to_string(),
             running: info.as_ref().map(|i| s(i, "running").to_string()).unwrap_or_default(),
             disk_mb: info.as_ref().and_then(|i| i.get("disk_mb")).and_then(num),
             waits: waits_of(&l.profile()),
@@ -745,7 +745,7 @@ mod tests {
     fn caps(name: &str) -> Caps {
         Caps {
             node: name.into(),
-            features: crate::lease::FEATURES.iter().map(|f| f.to_string()).collect(),
+            features: crate::lease::FEATURES.iter().map(|&f| f.into()).collect(),
             native_trees: crate::lease::caps::NATIVE_TREES,
             arch: "x86_64".into(),
             os: "linux".into(),

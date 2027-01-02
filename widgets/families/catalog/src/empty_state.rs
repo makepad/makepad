@@ -529,9 +529,9 @@ impl WidgetNode for EmptyState {
     /// which is exactly what a host asking for the action does not want.)
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         for (id, slot) in [
-            (live_id!(icon), &self.icon),
-            (live_id!(action), &self.action),
-            (live_id!(secondary), &self.secondary),
+            (id!(icon), &self.icon),
+            (id!(action), &self.action),
+            (id!(secondary), &self.secondary),
         ] {
             if !slot.is_empty() {
                 visit(id, slot.clone());

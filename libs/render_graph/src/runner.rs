@@ -595,20 +595,20 @@ impl GraphRunner {
                 }
             }
             let (w, h) = (p.size.0 as f32, p.size.1 as f32);
-            dv.set_uniform(cx.cx, live_id!(g_frame), &[frame.time, frame.frame, frame.ss_tap, frame.seed]);
-            dv.set_uniform(cx.cx, live_id!(g_size), &[w, h, 1.0 / w, 1.0 / h]);
+            dv.set_uniform(cx.cx, id!(g_frame), &[frame.time, frame.frame, frame.ss_tap, frame.seed]);
+            dv.set_uniform(cx.cx, id!(g_size), &[w, h, 1.0 / w, 1.0 / h]);
             let base = if self.px_scale > 0.0 { self.px_scale } else { 1.0 };
             let pass_px = base * w / plan_w.max(1.0);
             // history_ready in 0..1, plus 2 in a realtime preview.
             let mode = history_ready + if self.realtime { 2.0 } else { 0.0 };
-            dv.set_uniform(cx.cx, live_id!(g_misc), &[frame.exposure, aspect, mode, pass_px]);
-            dv.set_uniform(cx.cx, live_id!(g_cam), &frame.camera);
-            dv.set_uniform(cx.cx, live_id!(g_depth), &[if self.depth_from_view { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(g_misc), &[frame.exposure, aspect, mode, pass_px]);
+            dv.set_uniform(cx.cx, id!(g_cam), &frame.camera);
+            dv.set_uniform(cx.cx, id!(g_depth), &[if self.depth_from_view { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
             if let Some(v) = &self.view {
-                dv.set_uniform(cx.cx, live_id!(g_ivp), &v.inv_view_proj);
-                dv.set_uniform(cx.cx, live_id!(g_eye), &[v.eye[0], v.eye[1], v.eye[2], 1.0]);
-                dv.set_uniform(cx.cx, live_id!(g_fwd), &[v.forward[0], v.forward[1], v.forward[2], 0.0]);
-                dv.set_uniform(cx.cx, live_id!(g_pvp), &v.prev_view_proj);
+                dv.set_uniform(cx.cx, id!(g_ivp), &v.inv_view_proj);
+                dv.set_uniform(cx.cx, id!(g_eye), &[v.eye[0], v.eye[1], v.eye[2], 1.0]);
+                dv.set_uniform(cx.cx, id!(g_fwd), &[v.forward[0], v.forward[1], v.forward[2], 0.0]);
+                dv.set_uniform(cx.cx, id!(g_pvp), &v.prev_view_proj);
             }
             // The values of the given passes this one holds, in order.
             let vals = self.members.get(p.node).into_iter().flatten().filter_map(|&m| values.get(m)).flatten();

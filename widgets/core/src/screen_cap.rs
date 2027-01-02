@@ -1,7 +1,10 @@
 //! ScreenCap — CTRL+F10 records the window to an mp4, picture and sound.
 //!
-//! The hotkey works in every app, shipped or not; an app that wants its own
-//! recording key as well calls [`ScreenCap::toggle`].
+//! In a window the keys work while its developer tools are on
+//! ([`crate::window::WindowDevTools`]): in an app under development, not in a
+//! shipped one that has not asked for them. `hotkey_enabled: false` turns the
+//! recording key off alone; an app that wants its own recording key calls
+//! [`ScreenCap::toggle`], which always works.
 //!
 //! One widget, hardcoded into [`crate::window::Window`] the way the tweaker
 //! and the nav control are, so every Makepad app can record itself without
@@ -124,6 +127,7 @@ script_mod! {
         hotkey: KeyCode.F10
         hotkey_shift: false
         hotkey_ctrl: true
+        hotkey_enabled: true
         dot_size: 24.0
         dot_margin: 7.0
         max_fps: 60.0
@@ -227,6 +231,10 @@ pub struct ScreenCap {
     /// recorder sits beside the AI's bare F10 without stealing it.
     #[live(true)]
     hotkey_ctrl: bool,
+    /// Whether the hotkey records. An app that uses the key itself sets `screen_cap +:
+    /// {hotkey_enabled: false}` on its `Window`; [`ScreenCap::toggle`] still records.
+    #[live(true)]
+    hotkey_enabled: bool,
     #[live(24.0)]
     dot_size: f64,
     #[live(7.0)]
@@ -287,6 +295,25 @@ pub struct ScreenCap {
     /// Set on Shift+F10 so `Window` toggles the in-window annotation overlay.
     #[rust]
     annotate_requested: bool,
+    /// Whether any of the keys work (`set_shortcuts_enabled`).
+    #[rust(true)]
+    shortcuts_enabled: bool,
+    /// The session was started by a key, so turning the keys off ends it.
+    #[rust]
+    started_by_key: bool,
+}
+
+/// What a key press asks of the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    /// Shift+F10: the in-window annotation overlay.
+    Annotate,
+    /// Alt+F10: start or stop an issue report.
+    Report,
+    /// The recording key.
+    Record,
+    /// The recording key with Shift: 120 fps.
+    RecordHighFps,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -456,6 +483,50 @@ impl ScreenCap {
         self.redraw_requested = true;
     }
 
+    /// The hotkey, whatever Shift says (it picks the frame rate).
+    fn is_record_key(&self, ke: &KeyEvent) -> bool {
+        self.hotkey_enabled && ke.key_code == self.hotkey && ke.modifiers.control == self.hotkey_ctrl && !ke.is_repeat
+    }
+
+    /// The shortcut `ke` is, if any; none while the keys are off.
+    fn shortcut(&self, ke: &KeyEvent) -> Option<Shortcut> {
+        if !self.shortcuts_enabled {
+            return None;
+        }
+        // Shift+F10 is seen first, so a hotkey set up without Ctrl never takes it for recording.
+        if is_annotate_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
+            return Some(Shortcut::Annotate);
+        }
+        if is_report_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
+            return Some(Shortcut::Report);
+        }
+        if !self.is_record_key(ke) {
+            return None;
+        }
+        if ke.modifiers.shift == self.hotkey_shift {
+            return Some(Shortcut::Record);
+        }
+        let high_fps = !self.hotkey_shift && ke.modifiers.shift && ke.modifiers.control && !ke.modifiers.alt && !ke.modifiers.logo;
+        high_fps.then_some(Shortcut::RecordHighFps)
+    }
+
+    /// Turn the keys on or off; `Window` follows its developer tools. Turning them off ends a
+    /// recording or report a key started, which no key could stop any more. What the app
+    /// started itself goes on.
+    pub fn set_shortcuts_enabled(&mut self, cx: &mut Cx, enabled: bool) {
+        if self.shortcuts_enabled == enabled {
+            return;
+        }
+        self.shortcuts_enabled = enabled;
+        if !enabled && self.started_by_key {
+            if self.report.as_ref().is_some_and(|report| !report.stopped) {
+                self.toggle_report(cx);
+            } else if self.is_recording() {
+                self.stop(cx);
+            }
+        }
+    }
+
     pub fn toggle(&mut self, cx: &mut Cx) {
         self.toggle_at_fps(cx, capture_fps(self.max_fps).min(DEFAULT_FPS));
     }
@@ -530,6 +601,7 @@ impl ScreenCap {
         }
         let result = session.try_finish()?;
         self.session = None;
+        self.started_by_key = false;
         self.redraw_requested = true;
         Some(match result {
             Ok(path) => {
@@ -714,32 +786,19 @@ impl Widget for ScreenCap {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::KeyDown(ke) = event {
-            // Shift+F10 toggles the in-window live annotation overlay (draw on
-            // the UI and iterate live with AI or file an annotated issue). Seen
-            // first so a hotkey set up without Ctrl never takes it for recording.
-            if is_annotate_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.annotate_requested = true;
-            // Alt+F10 starts/stops an instant issue video report directly.
-            } else if is_report_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.toggle_report(cx);
-            // Every Makepad app can record itself: the hotkey needs no dev
-            // overlays.
-            } else if ke.key_code == self.hotkey
-                && ke.modifiers.control == self.hotkey_ctrl
-                && !ke.is_repeat
-            {
-                if ke.modifiers.shift == self.hotkey_shift {
-                    self.toggle(cx);
-                } else if !self.hotkey_shift
-                    && ke.modifiers.shift
-                    && ke.modifiers.control
-                    && !ke.modifiers.alt
-                    && !ke.modifiers.logo
-                    && !cx.global::<crate::widget_hooks::AiSlotRequests>().feedback_enabled
-                {
-                    self.toggle_at_fps(cx, HIGH_FPS);
+            let was_busy = self.is_busy();
+            match self.shortcut(ke) {
+                Some(Shortcut::Annotate) => self.annotate_requested = true,
+                Some(Shortcut::Report) => self.toggle_report(cx),
+                Some(Shortcut::Record) => self.toggle(cx),
+                Some(Shortcut::RecordHighFps) => {
+                    if !cx.global::<crate::widget_hooks::AiSlotRequests>().feedback_enabled {
+                        self.toggle_at_fps(cx, HIGH_FPS);
+                    }
                 }
+                None => {}
             }
+            self.started_by_key |= !was_busy && self.is_busy();
         }
         if self.notice_timer.is_event(event).is_some() {
             self.notice = None;
@@ -2061,6 +2120,48 @@ mod tests {
             ("F10", KeyModifiers::default()),
         ] {
             assert!(!is_report_key(KeyCode::F10, &modifiers, false), "{name} is not the report key");
+        }
+    }
+
+    #[test]
+    fn an_app_can_turn_the_record_key_off() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let ctrl = KeyModifiers { control: true, ..Default::default() };
+        let press = |is_repeat| KeyEvent { key_code: KeyCode::F10, is_repeat, modifiers: ctrl, time: 0.0 };
+        let [stock, off] = cx.with_vm(|vm| {
+            let stock = crate::script_eval!(vm, {use mod.widgets.* ScreenCap{}});
+            let off = crate::script_eval!(vm, {use mod.widgets.* ScreenCap{hotkey_enabled: false}});
+            [stock, off].map(|value| ScreenCap::script_from_value(vm, value))
+        });
+        assert!(stock.is_record_key(&press(false)));
+        assert!(!stock.is_record_key(&press(true)), "held down");
+        assert!(!off.is_record_key(&press(false)));
+    }
+
+    #[test]
+    fn the_keys_are_shortcuts_only_while_enabled() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let mut cap = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {use mod.widgets.* ScreenCap{}});
+            ScreenCap::script_from_value(vm, value)
+        });
+        let press = |shift, control, alt| KeyEvent {
+            key_code: KeyCode::F10, is_repeat: false, time: 0.0,
+            modifiers: KeyModifiers { shift, control, alt, ..Default::default() },
+        };
+        let keys = [
+            (press(true, false, false), Some(Shortcut::Annotate)),
+            (press(false, false, true), Some(Shortcut::Report)),
+            (press(false, true, false), Some(Shortcut::Record)),
+            (press(true, true, false), Some(Shortcut::RecordHighFps)),
+            (press(false, false, false), None),
+        ];
+        for (key, shortcut) in &keys {
+            assert_eq!(cap.shortcut(key), *shortcut, "{:?}", key.modifiers);
+        }
+        cap.set_shortcuts_enabled(&mut cx, false);
+        for (key, _) in &keys {
+            assert_eq!(cap.shortcut(key), None, "off: {:?}", key.modifiers);
         }
     }
 

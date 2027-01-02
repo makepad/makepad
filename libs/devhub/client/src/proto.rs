@@ -273,7 +273,7 @@ pub fn from_jit_event(machine: &str, app: &str, pid: u32, json: &str, hitch_ms: 
         }
         "engine_reply" => ("engine_reply", Sev::Req, format!("engine_reply {} {}: {}", text(&v, "id"), text(&v, "status"), text(&v, "message")), false),
         "engine_code_update" => ("engine_code_update", Sev::Req, format!("engine_code_update (fix is live): {}", text(&v, "message")), false),
-        "drop" => ("hub", Sev::Info, format!("hub: {} events of this JIT were lost (feed gap)", num(&v, "lost").unwrap_or(0.0)), false),
+        "drop" => ("hub", Sev::Info, format!("hub: {} events of this Relax app were lost (feed gap)", num(&v, "lost").unwrap_or(0.0)), false),
         _ => return None,
     };
     // an engine request is known by its own id (stable across hubs and restarts: replies name it);

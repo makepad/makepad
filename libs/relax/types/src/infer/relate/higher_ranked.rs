@@ -2,7 +2,7 @@
 // ported from N:rustc_infer/src/infer/mod.rs @8d1a764
 use super::*;
 use crate::types::{PlaceholderType, RegionKind, UniverseIndex};
-use crate::types::fold::TypeFolder;
+use crate::types::fold::{SmallMap, TypeFolder};
 use crate::infer::snapshot::CombinedSnapshot;
 
 impl InferCtxt<'_> {
@@ -21,11 +21,15 @@ impl InferCtxt<'_> {
     fn instantiate_fn_binder(&self, ty: TyId, universe: Option<UniverseIndex>) -> TyId {
         let tys = &self.tcx.tys;
         let TyKind::FnPtr(params, ret, header, _) = tys.kind(ty) else { panic!("expected fn binder") };
-        let mut replacer = BinderInstantiator { infcx: self, universe, values: Default::default() };
-        let mut inputs = Vec::with_capacity(tys.list(*params).len());
-        for &ty in tys.list(*params) { inputs.push(replacer.fold_ty(tys, ty, 0)); }
-        let output = replacer.fold_ty(tys, *ret, 0);
+        let mut inputs = tys.list(*params).to_vec();
+        let output = self.instantiate_fn_binder_parts(&mut inputs, *ret, universe);
         tys.intern(TyKind::FnPtr(tys.mk_list(&inputs), output, *header, 0))
+    }
+    /// One binder for all inputs and the output, in first-use order.
+    pub(crate) fn instantiate_fn_binder_parts(&self, inputs: &mut [TyId], output: TyId, universe: Option<UniverseIndex>) -> TyId {
+        let mut replacer = BinderInstantiator { infcx: self, universe, values: SmallMap::new() };
+        for ty in inputs { *ty = replacer.fold_ty(&self.tcx.tys, *ty, 0); }
+        replacer.fold_ty(&self.tcx.tys, output, 0)
     }
     pub fn leak_check(&self, outer_universe: UniverseIndex, snapshot: Option<&CombinedSnapshot>) -> Result<(), TypeError> {
         if self.skip_leak_check { return Ok(()); }
@@ -36,7 +40,7 @@ impl InferCtxt<'_> {
 struct BinderInstantiator<'a, 'tcx> {
     infcx: &'a InferCtxt<'tcx>,
     universe: Option<UniverseIndex>,
-    values: std::collections::HashMap<crate::consts::GenericArg, crate::consts::GenericArg>,
+    values: SmallMap<GenericArg, GenericArg>,
 }
 impl crate::types::fold::TypeFolder for BinderInstantiator<'_, '_> {
     fn fold_const(&mut self, tys: &crate::types::Types, ct: Const, depth: u32) -> Const {
@@ -44,7 +48,7 @@ impl crate::types::fold::TypeFolder for BinderInstantiator<'_, '_> {
         match tys.const_kind(ct) {
             ConstKind::Bound(d, bound) if d == depth => {
                 let key = GenericArg::Const(tys.intern_const(ConstKind::Bound(0, bound)));
-                let result = *self.values.entry(key).or_insert_with(|| GenericArg::Const(match self.universe {
+                let result = self.values.get_or_insert_with(key, || GenericArg::Const(match self.universe {
                     Some(universe) => tys.intern_const(ConstKind::Placeholder(PlaceholderConst { universe, bound })),
                     None => self.infcx.next_const_var(),
                 }));
@@ -58,10 +62,11 @@ impl crate::types::fold::TypeFolder for BinderInstantiator<'_, '_> {
 
     fn fold_ty(&mut self, tys: &crate::types::Types, ty: TyId, depth: u32) -> TyId {
         use crate::consts::GenericArg;
+        if !tys.has_vars_bound_at_or_above(ty, depth) { return ty; }
         match *tys.kind(ty) {
             TyKind::Bound(d, b) if d == depth => {
                 let key = GenericArg::Type(tys.intern(TyKind::Bound(0, b)));
-                let result = *self.values.entry(key).or_insert_with(|| GenericArg::Type(match self.universe {
+                let result = self.values.get_or_insert_with(key, || GenericArg::Type(match self.universe {
                     Some(universe) => tys.intern(TyKind::Placeholder(PlaceholderType { universe, bound: b.var })),
                     None => self.infcx.next_ty_var(),
                 }));
@@ -77,7 +82,7 @@ impl crate::types::fold::TypeFolder for BinderInstantiator<'_, '_> {
         match tys.region_kind(region) {
             RegionKind::ReBound(d, var) if d == depth => {
                 let key = GenericArg::Lifetime(tys.intern_region(RegionKind::ReBound(0, var)));
-                let result = *self.values.entry(key).or_insert_with(|| GenericArg::Lifetime(match self.universe {
+                let result = self.values.get_or_insert_with(key, || GenericArg::Lifetime(match self.universe {
                     Some(universe) => tys.intern_region(RegionKind::RePlaceholder { universe, var }),
                     None => self.infcx.next_region_var(),
                 }));
@@ -93,12 +98,12 @@ impl crate::types::fold::TypeFolder for BinderInstantiator<'_, '_> {
 
 impl InferCtxt<'_> {
     pub fn instantiate_predicate_binder_with_infer(&self, predicate: &crate::next_solver::Predicate) -> crate::next_solver::PredicateKind {
-        let mut f = BinderInstantiator { infcx: self, universe: None, values: Default::default() };
+        let mut f = BinderInstantiator { infcx: self, universe: None, values: SmallMap::new() };
         crate::next_solver::fold::fold_predicate_kind(&self.tcx.tys, &predicate.kind, &mut f, 0)
     }
     pub fn enter_forall_predicate_and_leak_universe(&self, predicate: &crate::next_solver::Predicate) -> crate::next_solver::PredicateKind {
-        let universe = if !predicate.has_bound_vars(&self.tcx.tys) { None } else { Some(self.create_next_universe()) };
-        let mut f = BinderInstantiator { infcx: self, universe, values: Default::default() };
+        if !predicate.has_bound_vars(&self.tcx.tys) { return predicate.kind; }
+        let mut f = BinderInstantiator { infcx: self, universe: Some(self.create_next_universe()), values: SmallMap::new() };
         crate::next_solver::fold::fold_predicate_kind(&self.tcx.tys, &predicate.kind, &mut f, 0)
     }
     pub fn instantiate_binder_args_with_infer(&self, args: &[GenericArg]) -> Vec<GenericArg> {
@@ -109,7 +114,7 @@ impl InferCtxt<'_> {
         self.instantiate_binder_args(args, Some(self.create_next_universe()))
     }
     fn instantiate_binder_args(&self, args: &[GenericArg], universe: Option<UniverseIndex>) -> Vec<GenericArg> {
-        let mut f = BinderInstantiator { infcx: self, universe, values: Default::default() };
+        let mut f = BinderInstantiator { infcx: self, universe, values: SmallMap::new() };
         let mut result = Vec::with_capacity(args.len());
         for &arg in args { result.push(crate::next_solver::fold::fold_arg(&self.tcx.tys, arg, &mut f, 0)); }
         result

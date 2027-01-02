@@ -10,7 +10,7 @@ use crate::eng3d::emit_blit_copy;
 use crate::forcewake::{ForcewakeDomain, ForcewakeGuard};
 use crate::gtt::{Ggtt, PpgttSpace, PteFlags, PAGE_SIZE};
 use crate::regs::{eng, guc};
-use crate::{poll, GpuAlloc, GpuBuf, IntelError};
+use crate::{poll, wait_done, GpuAlloc, GpuBuf, IntelError};
 
 /// Default ring buffer size in 32-bit DWORDs (4096 dwords = 16 KiB = 4 pages).
 pub const DEFAULT_RING_DWORDS: usize = 4096;
@@ -426,6 +426,30 @@ impl EngineRing {
         }
     }
 
+    /// Stop fetching and ask the engine to pause where a reset is safe. A hung one may not
+    /// answer and is reset all the same.
+    pub(crate) fn request_reset(&self, mmio: &impl Mmio, clock: &impl Clock) {
+        let base = self.engine.mmio_base();
+        mmio.w32(base + eng::RING_CTL, 0);
+        mmio.w32(base + eng::RING_RESET_CTL, eng::RESET_REQUEST << 16 | eng::RESET_REQUEST);
+        poll(clock, 700_000, 10_000, || mmio.r32(base + eng::RING_RESET_CTL) & eng::RESET_READY != 0);
+    }
+
+    /// Take the request back after the reset. `false` when the ring still fetches.
+    pub(crate) fn finish_reset(&self, mmio: &impl Mmio) -> bool {
+        let base = self.engine.mmio_base();
+        mmio.w32(base + eng::RING_RESET_CTL, eng::RESET_REQUEST << 16);
+        mmio.r32(base + eng::RING_CTL) & 1 == 0
+    }
+
+    /// Empty again on the primary PPGTT, for an engine that was reset: what it had not finished
+    /// counts as retired.
+    pub(crate) fn rewind(&mut self, alloc: &mut impl GpuAlloc, pml4: u64) {
+        self.tail_bytes = 0;
+        alloc.write_u64(&self.lrc_buf, PAGE_SIZE, pml4);
+        alloc.write_u64(&self.fence_buf, 0, self.next_seq.wrapping_sub(1));
+    }
+
     /// Confirm completion and remove both direct and saved PPGTT roots under Forcewake.
     pub(crate) fn disable(&self, mmio: &impl Mmio, alloc: &mut impl GpuAlloc) -> bool {
         let base = self.engine.mmio_base();
@@ -620,12 +644,11 @@ impl EngineRing {
         seq: u64,
         timeout_ns: u64,
     ) -> Result<(), IntelError> {
-        let ok = poll(clock, timeout_ns, 1_000, || {
+        let ok = wait_done(clock, timeout_ns, || {
             alloc.read_u64(&self.fence_buf, 0).wrapping_sub(seq) < (1u64 << 63)
         });
         if !ok {
-            let observed = alloc.read_u64(&self.fence_buf, 0);
-            return Err(IntelError::FenceMismatch { expected: seq, observed });
+            return Err(IntelError::Timeout(self.engine.name()));
         }
         Ok(())
     }

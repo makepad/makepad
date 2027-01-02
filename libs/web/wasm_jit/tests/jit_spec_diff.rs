@@ -435,6 +435,20 @@ fn spill_module(n: usize) -> Arc<CompiledModule> {
     module(&text)
 }
 #[test]
+fn bodies_another_thread_compiles_run_while_it_goes_on() {
+    const COUNT: usize = 400;
+    let funcs: String = (0..COUNT).map(|i| format!("(func (result i32) i32.const {i})")).collect();
+    let (mut store, jit) = setup(&format!("(module {funcs})"));
+    let module = store.instances[0].jit_module().unwrap().clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || assert!((0..COUNT).all(|i| module.has_func(i))));
+        for i in (0..COUNT).chain((0..COUNT).rev()) {
+            assert_eq!(call(&mut store, i, &[], &mut 32), Ok(vec![Val::I32(i as i32)]));
+        }
+    });
+    ran(&jit);
+}
+#[test]
 fn jit_host_stack_safety_small_worker_thread() {
     let m = spill_module(136);
     let jit = Arc::new(RelaxWasmJit::new());
@@ -606,11 +620,11 @@ fn jit_emitted_frame_bytes_extraction_and_cap() {
     };
     let mut f = Func::new("wasm_frame".into(), 0);
     f.block();
-    f.keep_frames = true;
+    f.set_keep_frames(true);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
-    f.blocks[0].term = Term::Ret(vec![x]);
+    f.set_params([x]);
+    f.set_rets([Cls::I]);
+    f.blocks[0].term = Term::Ret1(x);
     let e = standalone::compile(&relax_session::Options::default(), &mut f, Passes::Kernel, Alloc::Thorough, &|_| None)
         .unwrap();
     let info = split_unwind_info(e.code.bytes()).host.unwrap();
@@ -621,24 +635,23 @@ fn jit_emitted_frame_bytes_extraction_and_cap() {
     // Keep distinct vector values live across an opaque call so both register allocators spill.
     let mut spills = Func::new("wasm_spilled_frame".into(), 0);
     spills.block();
-    spills.keep_frames = true;
+    spills.set_keep_frames(true);
     let ptr = spills.vreg(Cls::I);
-    spills.params.push(ptr);
+    spills.params.push(ptr.into());
     let opaque = spills.vreg(Cls::I);
-    spills.params.push(opaque);
+    spills.params.push(opaque.into());
     let mut vectors = vec![];
     for i in 0..64 {
         let v = spills.vreg(Cls::V128);
-        spills.blocks[0].insts.push(Inst::VLoad(v, ptr, i * 16));
+        spills.blocks.at_mut(0).push(Inst::VLoad(v, ptr, i * 16), 0);
         vectors.push(v);
     }
-    spills.blocks[0].insts.push(Inst::Call(Callee::Indirect(opaque), vec![ptr], vec![]));
+    let clobber = spills.ops.call(Callee::Indirect(opaque), [ptr], []);
+    spills.blocks.at_mut(0).push(clobber, 0);
     for (i, v) in vectors.into_iter().enumerate() {
-        spills.blocks[0].insts.push(Inst::VStore(ptr, i as i32 * 16, v));
+        spills.blocks.at_mut(0).push(Inst::VStore(ptr, i as i32 * 16, v), 0);
     }
-    spills.blocks[0].term = Term::Ret(vec![]);
-    let count = spills.blocks[0].insts.len();
-    spills.blocks[0].pos.resize(count, 0);
+    spills.blocks[0].term = Term::Ret0;
     let spilled =
         standalone::compile(&relax_session::Options::default(), &mut spills, Passes::Blocks, Alloc::Thorough, &|_| {
             None

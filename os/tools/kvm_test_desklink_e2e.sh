@@ -6,8 +6,10 @@
 #   Pass B: Return-to-Linux failsafe watchdog keepalive + expiry reboot under KVM:
 #           boots with `watchdog_secs=4`, proves `ota ping` feeds the watchdog past 4s,
 #           then stops pinging and verifies automatic port-0xCF9 hardware reboot!
-#   Pass C: Production Desk Link (without /s2c/verify) + TLS 1.3 + H.264 Annex-B IDR/P
-#           + pointer/keyboard input + UDP `ota kexec` (epoch 0 -> epoch 1) + `ota reboot`!
+#   Pass C: Production Desk Link (without /s2c/verify) + TLS 1.3 + fleet authentication. A KVM
+#           guest has no hardware H.264 encoder and MakepadOS has no software one, so the viewer
+#           is refused with that reason, before and after a UDP `ota kexec` (epoch 0 -> epoch 1);
+#           then `ota reboot`!
 #   Pass D: (when QEMU + OVMF are installed) UEFI boot loading ONLY from \EFI\makepados\
 #           (zero MakepadOS files at ESP root \) including makepados.net propagation!
 set -euo pipefail
@@ -34,28 +36,27 @@ finish() {
 }
 trap finish EXIT
 
-# --- Build viewers + MakepadOS binaries ----------------------------------------------------------
-cargo build --release -p makepad-desk-link --features drive --bin desk-link-probe --bin desk-link-drive
+# --- Build the viewer + MakepadOS binaries ----------------------------------------------------------
+cargo build --release -p makepad-desk-link --features server --bin desk-link-probe
 host_tool() {
   local base="${CARGO_TARGET_DIR:-$ROOT/target}"
   if [ -x "$base/release/$1" ]; then echo "$base/release/$1"; return; fi
   find "$base" -maxdepth 3 -type f -path "*/release/$1" -executable -print -quit
 }
 PROBE="$(host_tool desk-link-probe)"
-DRIVE="$(host_tool desk-link-drive)"
-test -x "$PROBE" && test -x "$DRIVE" || fail "viewer binaries missing after build"
+test -x "$PROBE" || fail "viewer binary missing after build"
 
 PROD_TARGET="$OS/kernel/target/production"
 VMM_TARGET="$OS/kvm_run/target"
-JIT_TARGET="$OS/jit_host/target"
+JIT_TARGET="$OS/relax_host/target"
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$OS/platforms/x86_64/boot"     && cargo build --release --target x86_64-unknown-uefi --target-dir "$OS/platforms/x86_64/boot/target")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
 EFI="$OS/platforms/x86_64/boot/target/x86_64-unknown-uefi/release/BOOTX64.efi"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   VMM="$(find "$VMM_TARGET" -maxdepth 3 -type f -name makepad-kvm -path '*/release/*' | head -n 1)"
@@ -153,11 +154,11 @@ done
 for app in demo_live demo_input; do
   "$VMM" disk put "$DISK" "/apps/$app/src/main.rs" "$WM/domain/$app.rs"
 done
-for module in tcp crypto tls13; do
-  "$VMM" disk put "$DISK" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
+for f in "$OS"/net/src/*; do
+  if [ "${f##*/}" != lib.rs ]; then "$VMM" disk put "$DISK" "/apps/makepad_net/src/${f##*/}" "$f"; fi
 done
 "$VMM" disk put "$DISK" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
-for module in encoder h264_ipcm wire fleet_auth server; do
+for module in encoder wire fleet_auth server; do
   "$VMM" disk put "$DISK" "/apps/desklink_srv/src/$module.rs" "$DESK/src/$module.rs"
 done
 "$VMM" disk put "$DISK" /apps/desklink_srv/src/main.rs "$DESK/domain/main.rs"
@@ -167,12 +168,11 @@ done
 
 # --- Pass B & Pass C: Watchdog failsafe + Full Desk Link + kexec + reboot under KVM --------------
 export MAKEPAD_FLEET_DIR="$SRC/viewer"
-export GST_PLUGIN_FEATURE_RANK="avdec_h264:MAX"
-python3 -I -u - "$SRC" "$VMM" "$KERNEL" "$JIT" "$DISK" "$PROBE" "$DRIVE" <<'PY'
+python3 -I -u - "$SRC" "$VMM" "$KERNEL" "$JIT" "$DISK" "$PROBE" <<'PY'
 import pathlib, queue, re, subprocess, sys, threading, time
 
 src = pathlib.Path(sys.argv[1])
-vmm, kernel, jit, disk, probe, drive = sys.argv[2:]
+vmm, kernel, jit, disk, probe = sys.argv[2:]
 
 def run(*cmd, timeout=90):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
@@ -215,6 +215,15 @@ def wait_for(q, pat, timeout=120):
         if m:
             return m
 
+def require_refusal():
+    # The viewer passes TLS and fleet authentication and is told why there is no picture.
+    p = subprocess.run([probe, "127.0.0.1:18890", "--h264only", "--420", "--secs", "2"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    text = p.stdout.decode(errors="replace")
+    print(text, end="")
+    require(text, r"no hardware H\.264 encoder")
+    assert p.returncode != 0 and "welcome from" not in text, "a viewer was welcomed without an encoder"
+
 # === Pass B: Watchdog keepalive + expiry auto-reboot ===
 print("=== Pass B: return-to-Linux failsafe watchdog keepalive + expiry ===")
 vm, q, t = start_vm([
@@ -247,8 +256,8 @@ finally:
         vm.wait()
     t.join(timeout=5)
 
-# === Pass C: Production Desk Link + TLS 1.3 + H.264 + input + ota kexec + ota reboot ===
-print("=== Pass C: production Desk Link + input + ota kexec + ota reboot ===")
+# === Pass C: Production Desk Link + TLS 1.3 + clean refusal + ota kexec + ota reboot ===
+print("=== Pass C: production Desk Link + clean refusal + ota kexec + ota reboot ===")
 vm, q, t = start_vm([
     vmm, "--kernel", kernel, "--initrd", jit, "--cpus", "4", "--mem-mb", "512",
     "--disk", disk, "--udp-fwd", "19101:9000", "--tcp-fwd", "18890:8790",
@@ -256,18 +265,9 @@ vm, q, t = start_vm([
 ], "pass_c_desklink.log")
 try:
     wait_for(q, r"\[s2c\] ready: desklink on 8790", timeout=120)
-    probe_out = run(probe, "127.0.0.1:18890", "--h264only", "--420", "--input", "--secs", "2")
-    require(probe_out, r"desktop makepados-node \(node\)")
-    require(probe_out, r"welcome from makepados-node: screen 0 of 1 \(\[640, 480\]\), input true")
-    require(probe_out, r"bitstream OK: SPS profile_idc 66")
-    require(probe_out, r"0 pictures before a key frame, 0 key frames without SPS/PPS/IDR, 0 wrong key flags")
-    require(probe_out, r"pointer -> cursor round trip median [\d.]+ ms over [1-9]\d* moves")
-    pics, keys = map(int, require(probe_out, r"probe: (\d+) pictures \((\d+) key\)").groups())
-    assert pics > keys >= 1, (pics, keys)
-
-    drive_out = run(drive, "127.0.0.1:18890", "info", ",", "click", "482", "260", ",", "type", "HI", ",", "wait", "250")
-    wait_for(q, r'\[demo_input\] focused=true click=\(160,216\) text="HI"', timeout=30)
-    print("pass_c_desklink_tls13_h264_and_input_ok")
+    require_refusal()
+    wait_for(q, r"desklink: session \d+ refused: no hardware H\.264 encoder", timeout=30)
+    print("pass_c_desklink_tls13_refusal_ok")
 
     # Verify epoch 0 -> UDP ota kexec -> epoch 1 -> Desk Link back up -> UDP ota reboot!
     ping0 = run(vmm, "ota", "--to", "127.0.0.1:19101", "--timeout-ms", "2000", "--retries", "5", "ping")
@@ -278,6 +278,7 @@ try:
     wait_for(q, r"\[s2c\] ready: desklink on 8790", timeout=120)
     ping1 = run(vmm, "ota", "--to", "127.0.0.1:19101", "--timeout-ms", "2000", "--retries", "5", "ping")
     require(ping1, r"ota_ack request=ping status=Ok .* epoch=1 ")
+    require_refusal()
     print("pass_c_udp_ota_kexec_epoch1_desklink_ok")
 
     reboot_out = run(vmm, "ota", "--to", "127.0.0.1:19101", "--timeout-ms", "2000", "--retries", "5", "reboot")

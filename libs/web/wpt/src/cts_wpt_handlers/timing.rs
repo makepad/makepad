@@ -386,7 +386,7 @@ mod tests {
             let response = get(&url);
             assert_eq!(response.status, 302);
             assert_eq!(response.headers.contains(&(TAO.into(), "*".into())), allow);
-            url = response.headers.into_iter().find(|(k, _)| k == "Location").unwrap().1;
+            url = response.headers.into_iter().find(|(k, _)| k == "Location").unwrap().1.into();
             assert!(url.starts_with(next));
         }
         assert_eq!(url, "https://a.test/end?x=1&y=2");

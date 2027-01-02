@@ -7,6 +7,7 @@ use crate::parser::{parse_declaration_list, Declaration};
 use crate::tokenizer::{serialize, Token};
 use crate::values::{comp_ident, comma_items, split_components};
 use crate::{ListStyleType, LogicalEdge, MediaQueryList, ViewportCtx};
+use makepad_compact_str::CompactStr;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -59,7 +60,7 @@ fn integer(c: &[Token]) -> Option<i32> {
 /// The symbol's text and its specified CSS. An image has no text representation.
 fn symbol(c: &[Token]) -> Option<(String, String)> {
     if let [Token::String(s)] = c {
-        return Some((s.clone(), serialize(c)));
+        return Some((s.to_string(), serialize(c)));
     }
     if let Some(s) = custom_ident(c, &[]) {
         return Some((s.into(), css_escape(s)));
@@ -189,7 +190,7 @@ impl Rule {
 
 pub(crate) fn css_text(block: &[Token]) -> Option<String> {
     let mut rule = Rule::default();
-    let mut decls: Vec<(String, String)> = Vec::new();
+    let mut decls: Vec<(CompactStr, String)> = Vec::new();
     for d in parse_declaration_list(block) {
         if let Some(css) = rule.apply(&d) {
             // Preserve a textual fallback for consumers without image symbols.

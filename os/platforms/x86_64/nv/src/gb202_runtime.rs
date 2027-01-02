@@ -2336,7 +2336,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         self.advance_fences();
         self.poll_perf_lease();
         if let Err(err) = channel_events(&self.guard, &mut self.rm) {
-            if let Some(log) = self.log {
+            if let Some(log) = self.log.filter(|_| self.faulted.is_none()) {
                 let p_status = self.tx.bar0_read32(0x0040_0700);
                 let p_trap_addr = self.tx.bar0_read32(0x0040_0704);
                 let p_trap_lo = self.tx.bar0_read32(0x0040_0708);
@@ -4625,6 +4625,37 @@ mod tests {
         let (id, _) = rt.issue_domain_channel().unwrap();
         rt.domains.get_mut(&id.0).unwrap().pinned_maps.insert(7, (PINNED_VA_BASE, 1 << 16));
         (id, PinnedId(7))
+    }
+
+    #[test]
+    fn a_fault_of_the_shared_queue_stops_every_domain_until_a_new_boot() {
+        let tx = crate::SimNvTransport::default();
+        let boot = || {
+            let mut rt = bare_runtime(&tx, SparsePageTables::new(&tx).unwrap(), 0, 1);
+            let ids = [(); 2].map(|_| rt.issue_domain_channel().unwrap().0);
+            for id in ids {
+                let fence = rt.submit_3d_on(id, &flat_passes(1)).unwrap();
+                rt.gr.sem.write_u64(0, rt.gr.seq).unwrap();
+                rt.advance_fences();
+                assert_eq!((rt.domain_completed_fence(id), rt.fault_va()), (Ok(fence), None));
+            }
+            (rt, ids)
+        };
+        let (mut rt, [guilty, other]) = boot();
+        rt.submit_3d_on(guilty, &flat_passes(1)).unwrap();
+        rt.guard.0.link.lock().unwrap().fault = Some(NvError::Mmu("test fault"));
+        assert_eq!(rt.poll_events(), Err(NvError::Mmu("test fault")));
+        assert!(rt.fault_va().is_some());
+        for id in [guilty, other] {
+            assert!(matches!(rt.submit_3d_on(id, &flat_passes(1)), Err(NvError::Mmu(_))));
+            assert!(rt.release_domain_channel(id).is_err());
+        }
+        assert!(matches!(rt.shutdown(), Err(NvError::Mmu(_))));
+        assert_eq!(tx.live_dma_allocs(), 0);
+
+        let (rt, _) = boot();
+        rt.shutdown().unwrap();
+        assert_eq!(tx.live_dma_allocs(), 0);
     }
 
     #[test]

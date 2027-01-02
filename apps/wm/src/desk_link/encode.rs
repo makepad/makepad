@@ -32,28 +32,30 @@ pub use super::settings::Split;
 /// picture goes to them: `Feed::admit`).
 pub type Subscribers = Arc<Mutex<Vec<(Sender<Out>, Arc<Feed>)>>>;
 
-/// Hold capture only when all viewers following the stream are behind. A
+/// Hold capture only when all viewers following the stream are late. A
 /// momentary write backlog between pictures need not break a decoder's chain.
 pub(super) fn hold_capture<'a>(feeds: impl IntoIterator<Item = &'a Feed>) -> bool {
-    let mut behind = false;
+    let mut late = false;
     for feed in feeds {
         if !feed.watching() || feed.skipping() {
             continue;
         }
-        if !feed.behind() {
+        if !feed.late() {
             return false;
         }
-        behind = true;
+        late = true;
     }
-    behind
+    late
 }
 
-fn send_picture(viewers: &[(Sender<Out>, Arc<Feed>)], frame: u32, key: bool, picture: proto::Video) {
+/// True: at least one viewer's session took the picture.
+fn send_picture(viewers: &[(Sender<Out>, Arc<Feed>)], frame: u32, key: bool, picture: proto::Video) -> bool {
     // Let a slow viewer go only when a whole picture is ready to skip and
     // another viewer keeps up. A key frame's write may have drained by now.
     if viewers.len() > 1 && viewers.iter().any(|(_, feed)| feed.behind()) {
         server::hold(viewers.iter().map(|(_, feed)| &**feed));
     }
+    let mut taken = false;
     for (out, feed) in viewers {
         if !feed.admit(frame, key) {
             continue;
@@ -62,8 +64,11 @@ fn send_picture(viewers: &[(Sender<Out>, Arc<Feed>)], frame: u32, key: bool, pic
         // All sessions share the encoded payload. Only the handle is cloned.
         if out.send(Out::Video(picture.clone())).is_err() {
             feed.backlog.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            taken = true;
         }
     }
+    taken
 }
 
 pub enum Job {
@@ -107,9 +112,35 @@ pub struct EncodeStats {
     pub tile_us_sum: AtomicU64,
     pub tile_pictures: AtomicU64,
     scanout: Mutex<ScanoutTiming>,
+    /// Pictures given to a pipelined scanout encoder, and those that found the one before still
+    /// in it: how often both of its slots worked.
+    pipelined: AtomicU64,
+    overlapped: AtomicU64,
+    rate: RateWindow,
     /// The last picture sent out (its frame number): a viewer's `Stats` frame against it is how
     /// far that viewer is behind.
     pub last_frame: std::sync::atomic::AtomicU32,
+}
+
+/// Pictures encoded, and given to at least one viewer, since the last line. The line's timer is
+/// not exact, so the rates divide by the time that really passed.
+#[derive(Default)]
+struct RateWindow {
+    encoded: AtomicU64,
+    queued: AtomicU64,
+    /// 0 until the session starts.
+    since_ns: AtomicU64,
+}
+
+impl RateWindow {
+    fn take_line(&self, now_ns: u64) -> String {
+        let [encoded, queued] = [&self.encoded, &self.queued].map(|n| n.swap(0, Ordering::Relaxed));
+        let since = self.since_ns.swap(now_ns, Ordering::Relaxed);
+        let elapsed = now_ns.saturating_sub(since);
+        if since == 0 || elapsed == 0 || encoded == 0 { return String::new(); }
+        let fps = |n: u64| n as f64 * 1e9 / elapsed as f64;
+        format!(" · encode_fps={:.1} send_fps={:.1}", fps(encoded), fps(queued))
+    }
 }
 
 #[derive(Default)]
@@ -134,7 +165,24 @@ impl EncodeStats {
         t.encode_us += encode_us;
     }
 
+    #[cfg(any(makepad_os, test))]
+    fn pipelined_submit(&self, in_flight: usize) {
+        self.pipelined.fetch_add(1, Ordering::Relaxed);
+        self.overlapped.fetch_add(u64::from(in_flight > 0), Ordering::Relaxed);
+    }
+
+    fn take_overlap(&self) -> String {
+        let [pictures, overlapped] = [&self.pipelined, &self.overlapped].map(|n| n.swap(0, Ordering::Relaxed));
+        if pictures == 0 { return String::new(); }
+        format!(" · overlap {}%", overlapped.min(pictures) * 100 / pictures)
+    }
+
+    /// The end of the timeline's line: the picture rates, and a scanout stream's timing.
     pub(super) fn take_scanout_line(&self) -> String {
+        self.take_scanout_timing() + &self.take_overlap() + &self.rate.take_line(makepad_hal::clock_ns())
+    }
+
+    fn take_scanout_timing(&self) -> String {
         let t = match self.scanout.try_lock() {
             Ok(mut t) => std::mem::take(&mut *t),
             Err(_) => return String::new(),
@@ -147,13 +195,33 @@ impl EncodeStats {
 
     /// A new session's timeline counts from zero. Never waits for a timing sample.
     pub(super) fn reset(&self) {
-        for n in [&self.pictures, &self.refined, &self.encode_us_max, &self.tile_us_sum, &self.tile_pictures] {
+        for n in [&self.pictures, &self.refined, &self.encode_us_max, &self.tile_us_sum, &self.tile_pictures, &self.pipelined, &self.overlapped, &self.rate.encoded, &self.rate.queued] {
             n.store(0, Ordering::Relaxed);
         }
+        self.rate.since_ns.store(makepad_hal::clock_ns(), Ordering::Relaxed);
         if let Ok(mut t) = self.scanout.try_lock() {
             *t = ScanoutTiming::default();
         }
     }
+}
+
+/// Puts the calling stream worker in the interactive class: below the desktop's UI, above
+/// everything that is not live. Elsewhere the encoder's threads keep the system's default.
+fn prioritize_stream_worker() {
+    #[cfg(all(makepad_os, target_arch = "aarch64"))]
+    {
+        use makepad_widgets::makepad_platform::{thread::PriorityStatus, Cx, CxThreadPriority};
+        // MakepadOS maps UserInitiated to its INTERACTIVE class.
+        if Cx::set_thread_priority(CxThreadPriority::UserInitiated) != PriorityStatus::Applied {
+            super::note("desk link: a stream worker keeps the default priority");
+        }
+    }
+}
+
+/// `prioritize_stream_worker`, once per thread: for a callback on a worker spawned elsewhere.
+fn prioritize_stream_worker_once() {
+    thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
+    if !DONE.replace(true) { prioritize_stream_worker(); }
 }
 
 impl Encoder {
@@ -212,11 +280,10 @@ struct ScanoutFrame {
 }
 
 impl Workers {
-    #[cfg(any(makepad_os, test))]
+    #[cfg(makepad_os)]
     fn is_pipelined(&self) -> bool {
         match self {
             Self::Tiles(_) => false,
-            #[cfg(makepad_os)]
             Self::Scanout(_) => true,
         }
     }
@@ -252,6 +319,24 @@ impl Workers {
     }
 }
 
+/// How long a picture waits for its frame's GPU work. A GPU still busy then is late, not broken.
+#[cfg(any(makepad_os, test))]
+const FRAME_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the frame behind `ready` is over, failed ones too (their submission reports it), within
+/// `limit`. `meanwhile` runs every millisecond of the wait, so the picture before goes out as soon
+/// as it is encoded; `None` once it answers false.
+#[cfg(any(makepad_os, test))]
+fn await_frame(ready: &GpuCompletion, limit: Duration, mut meanwhile: impl FnMut() -> bool) -> Option<bool> {
+    let start = Instant::now();
+    loop {
+        let _ = ready.wait(Duration::from_millis(1));
+        if ready.poll().is_some() { return Some(true); }
+        if !meanwhile() { return None; }
+        if start.elapsed() >= limit { return Some(false); }
+    }
+}
+
 /// What the streams are opened for: a picture of another shape opens them again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Shape {
@@ -277,20 +362,20 @@ fn scanout_fence(job: &Job, size: [u32; 2], shape: Shape) -> Option<&GpuCompleti
     Some(ready)
 }
 
-/// A GPU-fenced encoder reads the latest submitted scanout, even while pending.
-/// A CPU-fenced encoder can start on a ready picture while its successor waits.
-#[cfg(any(makepad_os, test))]
-fn latest_scanout(mut job: Job, pending: &mut std::collections::VecDeque<Job>, size: [u32; 2], shape: Shape, gpu_fenced: bool) -> Job {
-    while let Some(ready) = pending.front().and_then(|next| scanout_fence(next, size, shape)) {
-        match ready.poll() {
-            Some(Ok(())) => {}
-            None if gpu_fenced => {}
-            _ => break,
+/// Queue a job. A single-stream scanout encoder keeps one waiting picture, the latest: a new one
+/// takes the place of the one before it, even while its frame is still on the GPU. Encoding the
+/// older one first would hold the newest back for a whole encode, longer than its fence takes.
+/// A frame that failed on the GPU replaces nothing.
+fn queue_job(job: Job, pending: &mut std::collections::VecDeque<Job>, _latest: Option<([u32; 2], Shape)>) {
+    #[cfg(any(makepad_os, test))]
+    if let Some((size, shape)) = _latest {
+        let waits = pending.back().is_some_and(|last| scanout_fence(last, size, shape).is_some());
+        if waits && scanout_fence(&job, size, shape).is_some_and(|ready| !matches!(ready.poll(), Some(Err(_)))) {
+            // The whole job goes, with its fence, timestamp and encoder hold.
+            pending.pop_back();
         }
-        // Move the entire job, including its fence, timestamp and encoder hold.
-        job = pending.pop_front().unwrap();
     }
-    job
+    pending.push_back(job);
 }
 
 /// A tile's answer, kept until every tile of its picture is in: its Annex-B, whether it is a key
@@ -312,6 +397,7 @@ struct PictureTag {
 impl PictureTag {
     fn complete(self, stats: &EncodeStats, took_us: u64) {
         stats.pictures.fetch_add(1, Ordering::Relaxed);
+        stats.rate.encoded.fetch_add(1, Ordering::Relaxed);
         stats.tile_us_sum.fetch_add(took_us, Ordering::Relaxed);
         stats.tile_pictures.fetch_add(1, Ordering::Relaxed);
         stats.last_frame.store(self.frame, Ordering::Relaxed);
@@ -401,6 +487,8 @@ fn open_streams(size: [u32; 2], fps: u32, kbps: u32, shape: Shape, done: &Sender
     }
     let done = done.clone();
     let sink: TileSink<PictureTag> = Arc::new(move |d: TileDone<PictureTag>| {
+        // The tile workers spawn in `makepad_desk_link` and first run code of this file here.
+        prioritize_stream_worker_once();
         let took_us = d.push().as_micros() as u64;
         let key = d.packets.as_ref().ok().and_then(|p| p.first()).is_some_and(|p| p.is_key);
         // A whole scanout normally arrives in one packet. Keep its allocation.
@@ -424,6 +512,7 @@ fn open_streams(size: [u32; 2], fps: u32, kbps: u32, shape: Shape, done: &Sender
             // The encoder loop can submit the next scanout immediately. This
             // worker delivers the last picture even if the desktop goes quiet.
             std::thread::Builder::new().name("desk-link-finish".into()).spawn(move || {
+                prioritize_stream_worker();
                 while let Some((frame, packets)) = completions.finish() {
                     let encoded_ns = makepad_hal::clock_ns();
                     drop(frame.held);
@@ -447,8 +536,13 @@ fn open_streams(size: [u32; 2], fps: u32, kbps: u32, shape: Shape, done: &Sender
 }
 
 fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers, wake: Arc<dyn Fn() + Send + Sync>, stats: Arc<EncodeStats>) {
+    prioritize_stream_worker();
     // the streams, for (size, split); dropping them ends their workers
     let mut streams: Option<(Streams, [u32; 2], Shape, bool)> = None;
+    // the picture one whole-picture stream takes: a later one replaces it in the queue
+    let latest = |streams: &Option<(Streams, [u32; 2], Shape, bool)>| {
+        streams.as_ref().filter(|(open, _, _, tiles)| !tiles && open.list.len() == 1).map(|(_, size, shape, _)| (*size, *shape))
+    };
     let mut pending_jobs: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     let mut in_flight = 0usize;
     // the tiles of the pictures being encoded (at most two): each picture's frame and parts
@@ -467,7 +561,9 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
         }
     };
     let send = |frame: u32, key: bool, picture: proto::Video| {
-        send_picture(&subscribers.lock().unwrap(), frame, key, picture);
+        if send_picture(&subscribers.lock().unwrap(), frame, key, picture) {
+            stats.rate.queued.fetch_add(1, Ordering::Relaxed);
+        }
     };
     // The next picture's number on the wire.
     let wire = Cell::new(0u32);
@@ -493,7 +589,7 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                     *in_flight -= 1;
                     take(d, streams, gathering, failed, fail);
                 }
-                Ok(LoopMsg::Job(j)) => pending_jobs.push_back(j),
+                Ok(LoopMsg::Job(j)) => queue_job(j, pending_jobs, latest(streams)),
                 Ok(LoopMsg::Stop) | Err(_) => return false,
             }
         }
@@ -512,7 +608,7 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                     *in_flight -= 1;
                     take(d, streams, gathering, failed, fail);
                 }
-                LoopMsg::Job(j) => pending_jobs.push_back(j),
+                LoopMsg::Job(j) => queue_job(j, pending_jobs, latest(streams)),
                 LoopMsg::Stop => return false,
             }
         }
@@ -550,16 +646,17 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                 Some(LoopMsg::Stop) | None => return,
             }
         };
-        // A single scanout worker may have spent a full encode on the previous
-        // picture. Collect the submissions made during that wait before choosing.
+        // A single scanout worker may spend a full encode on the previous picture. This one
+        // waits in the queue meanwhile, where a later one replaces it.
         #[cfg(any(makepad_os, test))]
         let job = match &streams {
             Some((open, size, shape, false)) if open.list.len() == 1 && scanout_fence(&job, *size, *shape).is_some() => {
+                pending_jobs.push_front(job);
                 if !drain_until(open.workers.previous_pictures(), &mut in_flight, &mut pending_jobs, &streams, &mut gathering, &mut failed, &mut fail)
                     || !drain_ready(&mut in_flight, &mut pending_jobs, &streams, &mut gathering, &mut failed, &mut fail) {
                     return;
                 }
-                latest_scanout(job, &mut pending_jobs, *size, *shape, open.workers.is_pipelined())
+                pending_jobs.pop_front().unwrap()
             }
             _ => job,
         };
@@ -604,6 +701,17 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                         }
                     }
                 }
+                // NVENC takes the frame's fence along. The Apple encoder reads the last scanout AGX
+                // presented, which is this picture only once its frame is over. A late frame is
+                // left out and keeps the key request.
+                #[cfg(makepad_os)]
+                if cfg!(target_arch = "aarch64") && streams.as_ref().is_some_and(|(open, ..)| open.workers.is_pipelined()) {
+                    match await_frame(&ready, FRAME_WAIT, || drain_ready(&mut in_flight, &mut pending_jobs, &streams, &mut gathering, &mut failed, &mut fail)) {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => return,
+                    }
+                }
                 let (open, _, _, tiles) = streams.as_ref().unwrap();
                 let n = open.list.len();
                 let tiles = *tiles;
@@ -637,6 +745,8 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                     if !drain_until(open.workers.previous_pictures(), &mut in_flight, &mut pending_jobs, &streams, &mut gathering, &mut failed, &mut fail) {
                         return;
                     }
+                    #[cfg(makepad_os)]
+                    if open.workers.is_pipelined() { stats.pipelined_submit(in_flight); }
                     let i = frame as usize % n;
                     let (Streams { list, workers }, ..) = streams.as_mut().unwrap();
                     if !workers.push(i, TileWork { surface, held, ready, kbps: share_kbps(kbps, list[i].share), key, refine, pts_100ns: frame as i64, tag }) {
@@ -658,7 +768,7 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_widgets::makepad_platform::video_file::{CompletionSource, SyncFile};
+    use makepad_widgets::makepad_platform::video_file::{CompletionSource, SourceAnswer};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
@@ -670,6 +780,48 @@ mod tests {
         stats.scanout_sample(2_000_000, 15_000_000, 19_000, 15_000);
         assert_eq!(stats.take_scanout_line(), " · scanout frames 2 (mean queue 19.0 ms, fence ~2.5 ms, encode 14.5 ms)");
         assert!(stats.take_scanout_line().is_empty());
+    }
+
+    #[test]
+    fn the_overlap_share_counts_pictures_submitted_beside_another() {
+        let stats = EncodeStats::default();
+        for in_flight in [0, 1, 1, 1] { stats.pipelined_submit(in_flight); }
+        assert_eq!(stats.take_scanout_line(), " · overlap 75%");
+        assert!(stats.take_scanout_line().is_empty());
+    }
+
+    /// The picture before must not wait in the queue while this one's frame is still drawn.
+    #[test]
+    fn a_frame_on_the_gpu_is_awaited_while_answers_go_out() {
+        struct Later(AtomicUsize);
+        impl CompletionSource for Later {
+            fn poll(&self) -> Option<SourceAnswer> { (self.0.load(Ordering::Acquire) >= 3).then_some(Ok(None)) }
+            fn wait(&self, _: Duration) -> Option<SourceAnswer> { self.poll() }
+        }
+        let frame = Arc::new(Later(AtomicUsize::new(0)));
+        let ready = GpuCompletion::from_source(frame.clone());
+        let meanwhile = || { frame.0.fetch_add(1, Ordering::AcqRel); true };
+        assert_eq!(await_frame(&ready, FRAME_WAIT, meanwhile), Some(true));
+        assert_eq!(frame.0.load(Ordering::Acquire), 3, "answers were taken until the frame was over");
+        let never = || GpuCompletion::from_source(Arc::new(Fence(Mutex::new(None))));
+        assert_eq!(await_frame(&never(), Duration::ZERO, || true), Some(false));
+        assert_eq!(await_frame(&never(), FRAME_WAIT, || false), None, "the encoder was stopped");
+        let failed = GpuCompletion::from_source(Arc::new(Fence(Mutex::new(Some(Err("GPU fault".into()))))));
+        assert_eq!(await_frame(&failed, FRAME_WAIT, || true), Some(true), "the submission reports the failure");
+    }
+
+    #[test]
+    fn picture_rates_divide_by_the_time_that_passed() {
+        let rate = RateWindow::default();
+        let count = |encoded, queued| {
+            rate.encoded.store(encoded, Ordering::Relaxed);
+            rate.queued.store(queued, Ordering::Relaxed);
+        };
+        count(9, 9);
+        assert_eq!(rate.take_line(1_000), "", "no start to measure from");
+        count(60, 45);
+        assert_eq!(rate.take_line(1_000 + 1_250_000_000), " · encode_fps=48.0 send_fps=36.0");
+        assert_eq!(rate.take_line(5_000_000_000), "", "nothing was encoded");
     }
 
     #[test]
@@ -702,7 +854,8 @@ mod tests {
         let viewers = [tx_a, tx_b, tx_c].map(|out| (out, Arc::new(Feed::new(false))));
         let video = proto::encode_video(1, true, 0, 0, 0, (0, 1, 0, 0), proto::pref::H264, &[1, 2, 3]);
         let original = video.tiles()[0].as_ptr();
-        send_picture(&viewers, 1, true, video);
+        assert!(send_picture(&viewers, 1, true, video));
+        assert!(!send_picture(&viewers[2..], 2, true, vec![1].into()), "its session is gone");
         for rx in [rx_a, rx_b] {
             let Ok(Out::Video(data)) = rx.try_recv() else { panic!("missing video") };
             assert_eq!(data.tiles()[0].as_ptr(), original);
@@ -801,58 +954,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn busy_worker_takes_latest_ready_scanout_and_releases_superseded_holds() {
-        let holds = Arc::new(AtomicUsize::new(0));
-        let first = picture(1, &holds);
-        let mut pending = VecDeque::from([picture(2, &holds), picture(3, &holds)]);
-        assert_eq!(holds.load(Ordering::Acquire), 3);
-        let selected = latest_scanout(first, &mut pending, SIZE, SHAPE, false);
-        assert!(pending.is_empty());
-        assert!(matches!(&selected, Job::Picture { built_ns: 3, kbps: 1003, .. }));
-        assert_eq!(holds.load(Ordering::Acquire), 1);
-        drop(selected);
-        assert_eq!(holds.load(Ordering::Acquire), 0);
+    struct Fence(Mutex<Option<SourceAnswer>>);
+    impl CompletionSource for Fence {
+        fn poll(&self) -> Option<SourceAnswer> { self.0.lock().unwrap().take() }
+        fn wait(&self, _: Duration) -> Option<SourceAnswer> { self.poll() }
     }
 
-    struct Pending;
-    impl CompletionSource for Pending {
-        fn poll(&mut self) -> Option<Result<Option<SyncFile>, String>> { None }
+    fn fenced(at: u64, holds: &Arc<AtomicUsize>, fence: Option<SourceAnswer>) -> Job {
+        let mut job = picture(at, holds);
+        if let Job::Picture { ready, .. } = &mut job { *ready = GpuCompletion::from_source(Arc::new(Fence(Mutex::new(fence)))); }
+        job
     }
 
+    const LATEST: Option<([u32; 2], Shape)> = Some((SIZE, SHAPE));
+
+    /// One picture encoding, one waiting, whatever comes meanwhile: the waiting one is always the
+    /// newest, with its own fence, rate and timestamp, and the capture never waits for a place.
     #[test]
-    fn unsignalled_last_scanout_stays_queued_without_delaying_a_ready_one() {
+    fn a_busy_encoder_keeps_only_the_latest_scanout_waiting() {
         let holds = Arc::new(AtomicUsize::new(0));
-        let mut last = picture(3, &holds);
-        if let Job::Picture { ready, .. } = &mut last {
-            *ready = GpuCompletion::from_source(Box::new(Pending));
+        let _encoding = picture(0, &holds);
+        let mut pending = VecDeque::new();
+        for at in 1..20 {
+            // the newest frame is still on the GPU, or done
+            let job = if at % 2 == 0 { picture(at, &holds) } else { fenced(at, &holds, None) };
+            queue_job(job, &mut pending, LATEST);
+            assert_eq!(pending.len(), 1);
+            assert!(matches!(&pending[0], Job::Picture { built_ns, kbps, .. } if *built_ns == at && *kbps == 1000 + at as u32));
+            assert_eq!(holds.load(Ordering::Acquire), 2, "the superseded picture's hold is released at once");
         }
-        let mut pending = VecDeque::from([picture(2, &holds), last]);
-        let selected = latest_scanout(picture(1, &holds), &mut pending, SIZE, SHAPE, false);
-        assert!(matches!(&selected, Job::Picture { built_ns: 2, .. }));
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(pending.front(), Some(Job::Picture { built_ns: 3, .. })));
-        assert!(scanout_fence(pending.front().unwrap(), SIZE, SHAPE).unwrap().poll().is_none());
-        assert_eq!(holds.load(Ordering::Acquire), 2);
+        assert!(scanout_fence(&pending[0], SIZE, SHAPE).unwrap().poll().is_none());
     }
 
     #[test]
-    fn gpu_fenced_scanout_uses_latest_submission_timestamp_and_hold() {
+    fn a_failed_frame_replaces_no_waiting_scanout_and_tiles_keep_every_picture() {
         let holds = Arc::new(AtomicUsize::new(0));
-        let mut last = picture(3, &holds);
-        if let Job::Picture { ready, .. } = &mut last {
-            *ready = GpuCompletion::from_source(Box::new(Pending));
-        }
-        let mut pending = VecDeque::from([picture(2, &holds), last]);
-        let selected = latest_scanout(picture(1, &holds), &mut pending, SIZE, SHAPE, true);
-        assert!(pending.is_empty());
-        assert!(matches!(&selected, Job::Picture { built_ns: 3, kbps: 1003, .. }));
-        assert!(scanout_fence(&selected, SIZE, SHAPE).unwrap().poll().is_none());
-        assert_eq!(holds.load(Ordering::Acquire), 1);
+        let mut pending = VecDeque::from([picture(1, &holds)]);
+        queue_job(fenced(2, &holds, Some(Err("GPU fault".into()))), &mut pending, LATEST);
+        assert_eq!(pending.len(), 2);
+        queue_job(picture(3, &holds), &mut pending, None);
+        assert_eq!(pending.len(), 3);
     }
 
     #[test]
-    fn scanout_selection_stops_at_controls_refinement_and_stream_changes() {
+    fn scanout_replacement_stops_at_controls_refinement_and_stream_changes() {
         let holds = Arc::new(AtomicUsize::new(0));
         let mut barriers = [Job::Keyframe, Job::Reset, picture(2, &holds), picture(2, &holds),
             picture(2, &holds), picture(2, &holds), picture(2, &holds), picture(2, &holds)];
@@ -864,10 +1009,11 @@ mod tests {
         // a resized desktop: the old size's last picture is never encoded as the new one's
         if let Job::Picture { surface, size, .. } = &mut barriers[7] { (surface.size, *size) = ([2560, 1440], [2560, 1440]); }
         for barrier in barriers {
-            let mut pending = VecDeque::from([barrier, picture(3, &holds)]);
-            let selected = latest_scanout(picture(1, &holds), &mut pending, SIZE, SHAPE, false);
-            assert!(matches!(selected, Job::Picture { built_ns: 1, .. }));
-            assert_eq!(pending.len(), 2);
+            let mut pending = VecDeque::from([picture(1, &holds)]);
+            queue_job(barrier, &mut pending, LATEST);
+            queue_job(picture(3, &holds), &mut pending, LATEST);
+            assert_eq!(pending.len(), 3);
+            assert!(matches!(pending[0], Job::Picture { built_ns: 1, .. }));
         }
     }
 }

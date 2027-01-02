@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! The RK3399 PMU's power domains and bus-idle handshakes, and the USB3 controllers' readiness.
+//! The RK3399 PMU's power domains and bus-idle handshakes, and the readiness of the USB3
+//! controllers and the video codec block.
 //!
 //! `PMU_PWRDN_CON` and `PMU_BUS_IDLE_REQ` are plain 32-bit registers, not hiword-masked: every
 //! change is a read-modify-write, so two drivers powering up their domains at once can put back
@@ -16,7 +17,7 @@
 //! stalls until a watchdog reset that can leave the secondary cores powered up behind PSCI, so
 //! the next kernel cannot start them.
 
-use crate::cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE};
+use crate::cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE};
 use crate::mmio::{poll_until, MmioSpace};
 use makepad_os_core::sync::TicketSpinLock;
 
@@ -32,6 +33,8 @@ pub const PMU_POLL_US: u64 = 20_000;
 /// Power domains in `PMU_PWRDN_CON` / `PMU_PWRDN_ST` (1 = off).
 pub const PD_TCPC1: u32 = 1 << 9;
 pub const PD_GPU: u32 = 1 << 15;
+/// The VPU: video encoder, decoder and their MMU.
+pub const PD_VCODEC: u32 = 1 << 16;
 pub const PD_VIO: u32 = 1 << 20;
 pub const PD_VO: u32 = 1 << 21;
 pub const PD_HDCP: u32 = 1 << 24;
@@ -40,6 +43,7 @@ pub const PD_GMAC: u32 = 1 << 25;
 pub const PD_USB3: u32 = 1 << 27;
 /// Bus-idle bits in `PMU_BUS_IDLE_REQ` / `_ST` / `_ACK` (1 = idle requested / idle).
 pub const IDLE_GPU: u32 = 1 << 0;
+pub const IDLE_VCODEC: u32 = 1 << 3;
 pub const IDLE_GMAC: u32 = 1 << 23;
 pub const IDLE_USB3: u32 = 1 << 12;
 
@@ -61,11 +65,22 @@ pub const GRF_USB3PHY1_USB3TOUSB2_EN: u16 = 1 << 3;
 pub const GRF_USB3PHY1_STATUS1: u64 = 0xE5C0;
 pub const GRF_USB3PHY1_PIPE_NOT_READY: u32 = 1 << 16;
 /// `CLKGATE_CON12`: `aclk_usb3` (0), both controllers' reference clocks (1, 2) and suspend
-/// clocks (3, 4), as mainline `clk-rk3399.c` has them. A set bit gates the clock.
+/// clocks (3, 4) (RK3399 TRM V1.3 part 1, `CRU_CLKGATE_CON12`). A set bit gates the clock.
 const USB3_GATES_CON12: u16 = 0x001f;
 /// `CLKGATE_CON30`: the USB3 NoC (0), both controllers' AXI clocks (1, 2), the AXI performance
 /// monitor (3) and the USB3 GRF (4).
 const USB3_GATES_CON30: u16 = 0x001f;
+
+/// The VPU's clocks and resets (`docs/hw-specs/rk3399-vepu-rga2.md` §1.3). `CLKSEL_CON7`: `aclk`
+/// is GPLL / 2 = 400 MHz, and `hclk` a quarter of that.
+const VCODEC_CLKSEL_CON7: (u16, u16) = (0x1fdf, 0x0341);
+/// `CLKGATE_CON4`: the `aclk` and `hclk` sources.
+const VCODEC_GATES_CON4: u16 = 0x0003;
+/// `CLKGATE_CON17`: `aclk` and `hclk`, each with its NoC side.
+const VCODEC_GATES_CON17: u16 = 0x000f;
+/// `SOFTRST_CON5`: the block's AXI and AHB resets (1, 3) and their NoC sides (0, 2).
+const VCODEC_RESETS_CON5: u16 = 0x000f;
+const VCODEC_BLOCK_RESETS_CON5: u16 = 0x000a;
 
 /// Powers up the domains `pd` and takes the buses `idle` out of idle, each waited for at most
 /// `PMU_POLL_US`, all under `lock`. True iff afterwards `PMU_PWRDN_ST & pd == 0` and
@@ -194,6 +209,76 @@ pub fn usb3_reachable<M: MmioSpace + ?Sized>(io: &M, ctl: usize) -> bool {
         && io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 18) & u32::from(srst) == 0
         && gate(12) & u32::from(USB3_GATES_CON12) == 0
         && gate(30) & u32::from(USB3_GATES_CON30) == 0
+}
+
+/// Readies the VPU for its first register access: clocks, power, bus idle and a reset pulse.
+/// True only when [`vcodec_reachable`] confirms all of it by reading back. On false only the CRU
+/// and PMU may have been touched, and the VPU must not be.
+pub fn vcodec_prepare_with<M: MmioSpace + ?Sized>(io: &M, power_up: impl FnOnce(u32, u32) -> bool) -> bool {
+    // The clocks come first: the bus-idle handshake needs them.
+    let (mask, value) = VCODEC_CLKSEL_CON7;
+    io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 4 * 7, hiword(mask, value));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 4, hiword(VCODEC_GATES_CON4, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 17, hiword(VCODEC_GATES_CON17, 0));
+    power_up(PD_VCODEC, IDLE_VCODEC) && vcodec_reset(io)
+}
+
+/// Pulses the VPU's resets, which stops whatever it runs. Whether it is reachable afterwards.
+pub fn vcodec_reset<M: MmioSpace + ?Sized>(io: &M) -> bool {
+    let reset = CRU_BASE + CRU_SOFTRST_CON0 + 4 * 5;
+    io.write32(reset, hiword(VCODEC_BLOCK_RESETS_CON5, VCODEC_BLOCK_RESETS_CON5));
+    io.delay_us(10);
+    io.write32(reset, hiword(VCODEC_RESETS_CON5, 0));
+    io.delay_us(10);
+    vcodec_reachable(io)
+}
+
+/// Whether the VPU's registers may be accessed, by reads of the PMU and the CRU only.
+pub fn vcodec_reachable<M: MmioSpace + ?Sized>(io: &M) -> bool {
+    io.read32(PMU_BASE + PMU_PWRDN_ST) & PD_VCODEC == 0
+        && bus_idle(io) & IDLE_VCODEC == 0
+        && io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 4) & u32::from(VCODEC_GATES_CON4) == 0
+        && io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 17) & u32::from(VCODEC_GATES_CON17) == 0
+        && io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 5) & u32::from(VCODEC_RESETS_CON5) == 0
+}
+
+/// The PMU and CRU registers that decide whether the VPU is reachable, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VcodecState {
+    pub pwrdn_con: u32,
+    pub pwrdn_st: u32,
+    pub idle_req: u32,
+    pub idle_st: u32,
+    pub idle_ack: u32,
+    pub clksel7: u32,
+    pub gate4: u32,
+    pub gate17: u32,
+    pub reset5: u32,
+}
+
+/// Reads [`VcodecState`]: safe whatever state the VPU is in.
+pub fn vcodec_state<M: MmioSpace + ?Sized>(io: &M) -> VcodecState {
+    let pmu = |offset| io.read32(PMU_BASE + offset);
+    VcodecState {
+        pwrdn_con: pmu(PMU_PWRDN_CON),
+        pwrdn_st: pmu(PMU_PWRDN_ST),
+        idle_req: pmu(PMU_BUS_IDLE_REQ),
+        idle_st: pmu(PMU_BUS_IDLE_ST),
+        idle_ack: pmu(PMU_BUS_IDLE_ACK),
+        clksel7: io.read32(CRU_BASE + CRU_CLKSEL_CON0 + 4 * 7),
+        gate4: io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 4),
+        gate17: io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 17),
+        reset5: io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 5),
+    }
+}
+
+impl core::fmt::Display for VcodecState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f, "pwrdn={:#x}/{:#x} idle={:#x}/{:#x}/{:#x} clksel7={:#x} gate4={:#x} gate17={:#x} reset5={:#x}",
+            self.pwrdn_con, self.pwrdn_st, self.idle_req, self.idle_st, self.idle_ack, self.clksel7, self.gate4, self.gate17, self.reset5,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -360,6 +445,45 @@ mod tests {
                 assert_eq!(m.writes_to(SOFTRST18), [hiword(srst, 0)]);
             }
             assert_eq!(m.dev.borrow().dwc3_accesses, 0);
+        }
+    }
+
+    #[test]
+    fn vcodec_is_prepared_by_the_cards_sequence_or_left_alone() {
+        const VPU: core::ops::Range<u64> = 0xff65_0000..0xff65_1000;
+        let (clksel, gate4, gate17, reset) = (CRU_BASE + 0x11c, CRU_BASE + 0x310, CRU_BASE + 0x344, CRU_BASE + 0x414);
+        // The board's recorded state: the VPU off, idled and gated.
+        let vpu = |dev| {
+            let m = soc(dev);
+            m.set(PMU_BASE + PMU_PWRDN_CON, 0x9ccf_0000);
+            m.set(PMU_BASE + PMU_BUS_IDLE_REQ, 0x2140_16f8);
+            m.set(gate4, 0xffff);
+            m.set(gate17, 0xffff);
+            m.set(reset, 0x00ff);
+            m
+        };
+        let m = vpu(Soc::default());
+        assert!(!vcodec_reachable(&m) && m.writes().is_empty());
+        assert!(vcodec_prepare_with(&m, |pd, idle| power_up_and_unidle_unlocked(&m, pd, idle)));
+        assert_eq!(m.writes(), [
+            (clksel, 0x1fdf_0341), (gate4, 0x0003_0000), (gate17, 0x000f_0000),
+            (PMU_BASE + PMU_PWRDN_CON, 0x9cce_0000), (PMU_BASE + PMU_BUS_IDLE_REQ, 0x2140_16f0),
+            (reset, 0x000a_000a), (reset, 0x000f_0000),
+        ]);
+        assert_eq!((m.get(gate4), m.get(gate17), m.get(reset)), (0xfffc, 0xfff0, 0x00f0), "other blocks' bits stand");
+        assert_eq!(vcodec_state(&m).to_string(),
+            "pwrdn=0x9cce0000/0x9cce0000 idle=0x214016f0/0x214016f0/0x214016f0 clksel7=0x341 gate4=0xfffc gate17=0xfff0 reset5=0xf0");
+        for (addr, bit) in [(gate4, 2), (gate17, 8), (reset, 8), (reset, 1)] {
+            m.set(addr, m.get(addr) | bit);
+            assert!(!vcodec_reachable(&m), "{addr:#x} bit {bit}");
+            m.set(addr, m.get(addr) & !bit);
+        }
+        assert!(vcodec_reachable(&m));
+        for dev in [Soc { stuck_pd: PD_VCODEC, ..Soc::default() }, Soc { stuck_idle: IDLE_VCODEC, ..Soc::default() }] {
+            let m = vpu(dev);
+            assert!(!vcodec_prepare_with(&m, |pd, idle| power_up_and_unidle_unlocked(&m, pd, idle)));
+            assert!(m.writes().iter().all(|(a, _)| !VPU.contains(a)));
+            assert!(m.writes_to(reset).is_empty(), "a block without power is not reset");
         }
     }
 

@@ -146,7 +146,8 @@ impl CanvasSwapchain {
             // A slow consumer may stall presentation, but drawing and readPixels
             // still need a writable target. Coalesce into one private attachment
             // until the next successful present, then resume direct rendering.
-            Err(LeaseError::Backpressure) => {
+            // Not on AGX, where the present's copy of it would run on the CPU.
+            Err(LeaseError::Backpressure) if !session.is_agx() => {
                 let bytes = attachment_bytes(self.desc, self.hal_color_format);
                 self.broker.reserve_attachment(bytes, limits)?;
                 self.private_color = Some(session.create_texture(

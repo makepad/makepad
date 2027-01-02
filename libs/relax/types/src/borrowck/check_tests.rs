@@ -1,3 +1,4 @@
+use crate::mir::transform::fixtures::{aggregate, assign_kind, call_to, drop_to, fake_read, konst, switch_to, yield_to};
 use super::check::{mir_borrowck, MirBorrowckResult};
 use super::constraints::{ConstraintCategory, OutlivesConstraint, OutlivesConstraintSet};
 use super::mir_nll::{compute_regions, LocationMap, RegionInput};
@@ -9,7 +10,7 @@ use crate::mir::*;
 use crate::mir::move_paths::MoveData;
 use crate::program::{DefId, Program};
 use crate::tcx::{Tcx, TypingEnv};
-use crate::types::{RegionId, TyId, TyKind, UniverseIndex};
+use crate::types::{List, RegionId, TyId, TyKind, UniverseIndex};
 
 fn p(i: u32) -> Place { Place::local(Local(i)) }
 fn at(b: u32, s: usize) -> Location { Location { block: BasicBlock(b), statement_index: s } }
@@ -24,12 +25,12 @@ fn body(tys: &[TyId], blocks: Vec<BasicBlockData>) -> Body {
             mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring,
             kind: if i == 0 { LocalKind::Return } else { LocalKind::UserVar } }).collect(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn reference(tcx: &Tcx, t: TyId, mutable: bool) -> TyId { tcx.tys.intern(TyKind::Ref(mutable, t, RegionId::ERASED)) }
-fn val(ty: TyId) -> Operand { Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) })) }
-fn assign(dst: u32, op: Operand) -> StatementKind { StatementKind::Assign(p(dst), Rvalue::Use(op)) }
-fn borrow(dst: u32, source: Place, region: u32, kind: BorrowKind) -> StatementKind { StatementKind::Assign(p(dst), Rvalue::Ref(Region(region), kind, source)) }
+fn val(ty: TyId) -> Operand { konst(Const::Val(ConstValue::ZeroSized, ty)) }
+fn assign(dst: u32, op: Operand) -> StatementKind { assign_kind(p(dst), Rvalue::Use(op)) }
+fn borrow(dst: u32, source: Place, region: u32, kind: BorrowKind) -> StatementKind { assign_kind(p(dst), Rvalue::Ref(Region(region), kind, source)) }
 fn mutable() -> BorrowKind { BorrowKind::Mut { kind: MutBorrowKind::Default } }
 fn two_phase() -> BorrowKind { BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow } }
 fn goto(b: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(b) } }
@@ -49,7 +50,7 @@ fn gather(tcx: &Tcx, body: &mut Body) -> MoveData {
 }
 fn check(tcx: &Tcx, body: &Body, scopes: &[Vec<Location>]) -> MirBorrowckResult {
     // gathering interns the body's move paths: check a copy
-    let mut body = body.clone();
+    let mut body = crate::mir::place_table::fixture::refreshed(body);
     let moves = gather(tcx, &mut body);
     let mut regions = compute_regions(tcx, &test_prog(), &body, input(&body, scopes), false);
     mir_borrowck(tcx, &test_prog(), &body, &mut regions, &moves)
@@ -105,10 +106,10 @@ fn storage_dead_drop_exit_and_temporary_lifetimes() {
     b.local_decls.set_kind(Local(1), LocalKind::UserVar);
     b.basic_blocks[0].statements.pop();
     assert_eq!(codes(&check(&tcx, &b, &[points(2)])), ["E0597"]);
-    b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Drop { place: p(1), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false };
+    b.basic_blocks[0].terminator.as_mut().unwrap().kind = drop_to(p(1), BasicBlock(1), UnwindAction::Continue, false);
     b.basic_blocks.push(block(vec![], TerminatorKind::Return));
     assert_eq!(codes(&check(&tcx, &b, &[points(2)])), ["E0597"]);
-    if let TerminatorKind::Drop { replace, .. } = &mut b.basic_blocks[0].terminator.as_mut().unwrap().kind { *replace = true; }
+    b.basic_blocks[0].terminator.as_mut().unwrap().kind = drop_to(p(1), BasicBlock(1), UnwindAction::Continue, true);
     assert_eq!(codes(&check(&tcx, &b, &[points(2)])), ["E0506"]);
 }
 #[test]
@@ -124,10 +125,8 @@ fn push_body(tcx: &Tcx) -> Body {
     // vec.push(vec.len()): reserve receiver, shared len call, activate receiver.
     body(&[tcx.tys.unit, t, r, reference(tcx, t, false), t], vec![
         block(vec![borrow(2, p(1), 1, two_phase()), borrow(3, p(1), 2, BorrowKind::Shared)],
-            TerminatorKind::Call { func: val(tcx.tys.unit), args: vec![Operand::Copy(p(3))], destination: p(4), target: Some(BasicBlock(1)),
-                unwind: UnwindAction::Continue, call_source: CallSource::Normal, fn_span: span(80), arg_spans: vec![] }),
-        block(vec![], TerminatorKind::Call { func: val(tcx.tys.unit), args: vec![Operand::Move(p(2)), Operand::Copy(p(4))], destination: p(0), target: Some(BasicBlock(2)),
-            unwind: UnwindAction::Continue, call_source: CallSource::Normal, fn_span: span(81), arg_spans: vec![] }),
+            call_to(val(tcx.tys.unit), vec![Operand::Copy(p(3))], p(4), Some(BasicBlock(1)), UnwindAction::Continue, CallSource::Normal, span(80), vec![])),
+        block(vec![], call_to(val(tcx.tys.unit), vec![Operand::Move(p(2)), Operand::Copy(p(4))], p(0), Some(BasicBlock(2)), UnwindAction::Continue, CallSource::Normal, span(81), vec![])),
         block(vec![], TerminatorKind::Return),
     ])
 }
@@ -158,7 +157,7 @@ fn partial_move_field_reinitialization_and_full_move_rejection() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let tuple = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t, t])));
     let f = |n| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(n), t)]);
     let mut b = body(&[tcx.tys.unit, tuple, t], vec![block(vec![assign(2, Operand::Move(f(0))),
-        StatementKind::Assign(f(0), Rvalue::Use(val(t))), assign(2, Operand::Copy(f(1)))], TerminatorKind::Return)]);
+        assign_kind(f(0), Rvalue::Use(val(t))), assign(2, Operand::Copy(f(1)))], TerminatorKind::Return)]);
     assert!(check(&tcx, &b, &[]).accepted());
     b.basic_blocks[0].statements[0].kind = assign(0, Operand::Move(p(1)));
     // One E0382 per set of move-outs: the later use of `_1.1` (not a prefix of the
@@ -171,7 +170,7 @@ fn partial_move_field_reinitialization_and_full_move_rejection() {
 #[test]
 fn mutable_reference_does_not_require_mutable_binding() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
-    let mut b = body(&[tcx.tys.unit, reference(&tcx, t, true)], vec![block(vec![StatementKind::Assign(
+    let mut b = body(&[tcx.tys.unit, reference(&tcx, t, true)], vec![block(vec![assign_kind(
         crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref]), Rvalue::Use(val(t)))], TerminatorKind::Return)]);
     b.local_decls.set_mutability(Local(1), Mutability::Not);
     assert!(check(&tcx, &b, &[]).accepted());
@@ -191,8 +190,7 @@ fn storage_dead_resets_immutable_initialization_history() {
 fn call_cleanup_does_not_initialize_destination() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
     let b = body(&[tcx.tys.unit, t, t], vec![
-        block(vec![], TerminatorKind::Call { func: val(tcx.tys.unit), args: vec![], destination: p(2), target: Some(BasicBlock(1)), unwind: UnwindAction::Cleanup(BasicBlock(2)),
-            call_source: CallSource::Normal, fn_span: span(80), arg_spans: vec![] }),
+        block(vec![], call_to(val(tcx.tys.unit), vec![], p(2), Some(BasicBlock(1)), UnwindAction::Cleanup(BasicBlock(2)), CallSource::Normal, span(80), vec![])),
         block(vec![assign(1, Operand::Copy(p(2)))], TerminatorKind::Return),
         block(vec![assign(1, Operand::Copy(p(2)))], TerminatorKind::UnwindResume),
     ]);
@@ -218,7 +216,7 @@ fn unsupported_metadata_is_not_an_acceptance() {
 #[test]
 fn loop_move_and_initially_uninitialized_loop_have_distinct_errors() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
-    let switch = || TerminatorKind::SwitchInt { discr: val(t), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } };
+    let switch = || switch_to(val(t), vec![0], vec![BasicBlock(1)], BasicBlock(2));
     let mut b = body(&[tcx.tys.unit, t, t], vec![block(vec![], goto(1)),
         block(vec![assign(2, Operand::Copy(p(1))), assign(2, Operand::Move(p(1)))], switch()), block(vec![], TerminatorKind::Return)]);
     assert!(codes(&check(&tcx, &b, &[])).iter().all(|&code| code == "E0382"));
@@ -230,11 +228,10 @@ fn loop_move_and_initially_uninitialized_loop_have_distinct_errors() {
 fn diamond_reassignment_and_two_phase_reservation_dominance() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let r = reference(&tcx, t, true);
     let mut b = body(&[tcx.tys.unit, t, r, t], vec![
-        block(vec![borrow(2, p(1), 1, two_phase())], TerminatorKind::SwitchInt { discr: val(t), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(2)], otherwise: BasicBlock(1) } }),
+        block(vec![borrow(2, p(1), 1, two_phase())], switch_to(val(t), vec![0], vec![BasicBlock(2)], BasicBlock(1))),
         block(vec![assign(3, Operand::Copy(p(1)))], goto(3)),
         block(vec![assign(3, Operand::Copy(p(1)))], goto(3)),
-        block(vec![], TerminatorKind::Call { func: val(tcx.tys.unit), args: vec![Operand::Move(p(2))], destination: p(0), target: Some(BasicBlock(4)), unwind: UnwindAction::Continue,
-            call_source: CallSource::Normal, fn_span: span(80), arg_spans: vec![] }),
+        block(vec![], call_to(val(tcx.tys.unit), vec![Operand::Move(p(2))], p(0), Some(BasicBlock(4)), UnwindAction::Continue, CallSource::Normal, span(80), vec![])),
         block(vec![], TerminatorKind::Return),
     ]);
     let live = vec![at(0,0), at(0,1), at(1,0), at(1,1), at(2,0), at(2,1), at(3,0)];
@@ -251,7 +248,7 @@ fn diamond_reassignment_and_two_phase_reservation_dominance() {
 fn nll_branch_frontier_expires_only_on_the_dead_branch() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let r = reference(&tcx, t, true);
     let b = body(&[tcx.tys.unit, t, r], vec![block(vec![borrow(2, p(1), 1, BorrowKind::Shared)],
-        TerminatorKind::SwitchInt { discr: val(t), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+        switch_to(val(t), vec![0], vec![BasicBlock(1)], BasicBlock(2))),
         block(vec![assign(1, val(t))], TerminatorKind::Return), block(vec![assign(1, val(t))], TerminatorKind::Return)]);
     let result = check(&tcx, &b, &[vec![at(0,0), at(0,1), at(2,0)]]);
     assert_eq!(codes(&result), ["E0506"]);
@@ -278,7 +275,7 @@ fn closure_capture_kinds_and_fake_guard_kinds() {
         assert_eq!(codes(&check(&tcx,&b,&[points(2),points(2)])),[code]);
     }
     let mut b = body(&[tcx.tys.unit,t,r],vec![block(vec![borrow(2,p(1),1,BorrowKind::Fake(FakeBorrowKind::Shallow)),
-        assign(1,val(t)), StatementKind::FakeRead(FakeReadCause::ForMatchGuard,p(2))],TerminatorKind::Return)]);
+        assign(1,val(t)), fake_read(FakeReadCause::ForMatchGuard,p(2))],TerminatorKind::Return)]);
     assert_eq!(codes(&check(&tcx,&b,&[points(3)])),["E0510"]);
     b.basic_blocks[0].statements.pop();
     assert_eq!(codes(&check(&tcx,&b,&[points(2)])),["E0506"]);
@@ -314,7 +311,7 @@ fn external_input(b: &Body) -> RegionInput {
 fn yielding(tcx: &Tcx, movability: Movability, borrowed: Place) -> Body {
     let t = tcx.tys.i32_; let r = reference(tcx, t, false);
     let mut b = body(&[tcx.tys.unit, t, r], vec![block(vec![assign(1, val(t)), borrow(2, borrowed, 1, BorrowKind::Shared)],
-        TerminatorKind::Yield { value: val(tcx.tys.unit), resume: BasicBlock(1), resume_arg: p(0), drop: None }),
+        yield_to(val(tcx.tys.unit), BasicBlock(1), p(0), None)),
         block(vec![assign(0, Operand::Copy(crate::mir::place_table::fixture::place(Local(2), &[PlaceElem::Deref])))], TerminatorKind::Return)]);
     b.arg_count = 0;
     b.coroutine = Some(CoroutineInfo { yield_ty: tcx.tys.unit, resume_ty: tcx.tys.unit, kind: CoroutineKind::Coroutine(movability) });
@@ -340,7 +337,7 @@ fn closure_assigning_upvar(tcx: &Tcx, mutability: Mutability, env_mutable: bool)
         tupled_upvars_ty: tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t]))) }));
     let env = tcx.tys.intern(TyKind::Ref(env_mutable, closure, RegionId::ERASED));
     let field = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), t)]);
-    let mut b = body(&[tcx.tys.unit, env], vec![block(vec![StatementKind::Assign(field, Rvalue::Use(val(t)))], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, env], vec![block(vec![assign_kind(field, Rvalue::Use(val(t)))], TerminatorKind::Return)]);
     b.local_decls.set_kind(Local(1), LocalKind::Arg); b.source.kind = BodyKind::Closure(1);
     b.upvars = vec![CapturedPlace { name: "x".into(), var: 0, root_ty: t, projection: vec![], ty: t, capture: UpvarCapture::ByValue, mutability,
         path_span: Span::default(), kind_span: Span::default() }];
@@ -370,7 +367,7 @@ fn a_variable_mutated_by_the_closure_it_is_moved_into_is_used_mut() {
         tupled_upvars_ty: tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t]))) }));
     // `let mut x = 0; let c = move || x += 1;` : `_2 = Closure(move _1)`.
     let mut b = body(&[tcx.tys.unit, t, closure], vec![block(vec![assign(1, val(t)),
-        StatementKind::Assign(p(2), Rvalue::Aggregate(Box::new(AggregateKind::Closure(id, vec![])), vec![Operand::Move(p(1))]))], TerminatorKind::Return)]);
+        assign_kind(p(2), aggregate(AggregateKind::Closure(id, List::EMPTY), vec![Operand::Move(p(1))]))], TerminatorKind::Return)]);
     b.arg_count = 0;
     b.local_decls.set_local_info(Local(1), LocalInfo::User(BindingForm::Var(Box::new(VarBindingForm { binding_mode: BindingMode(ByRef::No, Mutability::Mut), opt_ty_info: None,
         opt_match_place: None, pat_span: Span::default(), introductions: vec![], from_desugaring: false }))));
@@ -387,12 +384,11 @@ fn a_variable_mutated_by_the_closure_it_is_moved_into_is_used_mut() {
 #[test]
 fn subslice_reads_only_overlapping_moved_elements() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let array = tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(3)));
-    let elem = |offset| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::ConstantIndex { offset, min_length: 3, from_end: false }]);
-    let slice = |from, to| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Subslice { from, to, from_end: false }]);
+    let elem = |offset| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::constant_index(offset, 3, false)]);
+    let slice = |from, to| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::subslice(from, to, false)]);
     let mut b = body(&[tcx.tys.unit, array, t, array], vec![block(vec![assign(2, Operand::Move(elem(0))), assign(3, Operand::Move(slice(1, 3)))], TerminatorKind::Return)]);
     assert!(check(&tcx, &b, &[]).accepted());
-    let front = b.projs.place_from_slice(Local(1), &[PlaceElem::Subslice { from: 0, to: 2, from_end: false }]);
-    b.basic_blocks[0].statements[1].kind = assign(3, Operand::Move(front));
+    b.basic_blocks[0].statements[1].kind = assign(3, Operand::Move(slice(0, 2)));
     assert_eq!(codes(&check(&tcx, &b, &[])), ["E0382"]);
 }
 #[test]
@@ -426,11 +422,11 @@ fn destructor_prefix_borrow_and_illegal_field_move() {
     let ty = tcx.tys.intern(TyKind::Adt(def,tcx.tys.mk_list(&[]),crate::types::RegionArgsId::EMPTY)); let t=tcx.tys.i32_;
     let field = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(0),t)]);
     let mut b = body(&[tcx.tys.unit,ty,reference(&tcx,t,false),t],vec![block(vec![borrow(2,field.clone(),1,BorrowKind::Shared)],
-        TerminatorKind::Drop {place:p(1),target:BasicBlock(1),unwind:UnwindAction::Continue,replace:false}),block(vec![],TerminatorKind::Return)]);
+        drop_to(p(1), BasicBlock(1), UnwindAction::Continue, false)),block(vec![],TerminatorKind::Return)]);
     let moves=crate::mir::place_table::fixture::gather_moves(&mut b,&prog,&tcx,TypingEnv::fully_monomorphized(&prog),&|_|true);
     let mut regions=compute_regions(&tcx, &test_prog(), &b,input(&b,&[points(2)]),false);
     assert_eq!(codes(&mir_borrowck(&tcx, &test_prog(), &b,&mut regions,&moves)),["E0713"]);
-    b.basic_blocks[0].statements[0].kind=assign(3,Operand::Move(field));
+    b.basic_blocks[0].statements[0].kind=assign(3,Operand::Move(field)); b.arena = crate::mir::place_table::fixture::arena();
     let moves=crate::mir::place_table::fixture::gather_moves(&mut b,&prog,&tcx,TypingEnv::fully_monomorphized(&prog),&|_|true);
     let mut regions=compute_regions(&tcx, &test_prog(), &b,input(&b,&[]),false);
     assert_eq!(codes(&mir_borrowck(&tcx, &test_prog(), &b,&mut regions,&moves)),["E0509"]);
@@ -497,9 +493,7 @@ fn cnll4_reverse_postorder_uses_nightly_successor_order() {
     first.statements[0].source_info.span = span(10);
     let mut second = block(vec![assign(3,Operand::Copy(p(2)))],TerminatorKind::Return);
     second.statements[0].source_info.span = span(20);
-    let b = body(&[tcx.tys.unit,t,t,t],vec![block(vec![],TerminatorKind::SwitchInt {
-        discr:val(t),targets:SwitchTargets {values:vec![0],targets:vec![BasicBlock(1)],otherwise:BasicBlock(2)},
-    }),first,second]);
+    let b = body(&[tcx.tys.unit,t,t,t],vec![block(vec![],switch_to(val(t), vec![0], vec![BasicBlock(1)], BasicBlock(2))),first,second]);
     let result = check(&tcx,&b,&[]);
     assert_eq!(codes(&result),["E0381"]);
     assert_eq!(result.errors[0].span,span(10));
@@ -513,8 +507,7 @@ fn user(can_be_made_mutable: bool, match_place: Option<(Option<Place>, Span)>) -
     LocalInfo::user_var(BindingMode(if can_be_made_mutable { ByRef::No } else { ByRef::Yes(Mutability::Not) }, Mutability::Not), match_place, Span::default())
 }
 fn call(unit: TyId, args: Vec<Operand>, arg_spans: Vec<Span>, destination: Place) -> TerminatorKind {
-    TerminatorKind::Call { func: val(unit), args, destination, target: Some(BasicBlock(1)),
-        unwind: UnwindAction::Continue, call_source: CallSource::Normal, fn_span: span(80), arg_spans }
+    call_to(val(unit), args, destination, Some(BasicBlock(1)), UnwindAction::Continue, CallSource::Normal, span(80), arg_spans)
 }
 #[test]
 fn reaudit_moved_error_suppressed_for_prefix_of_reported_place() {
@@ -523,7 +516,7 @@ fn reaudit_moved_error_suppressed_for_prefix_of_reported_place() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let tuple = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t, t])));
     let f = |n| crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(n), t)]);
     let b = body(&[tcx.tys.unit, tuple, tuple], vec![block(vec![assign(2, Operand::Move(p(1))),
-        StatementKind::Assign(f(0), Rvalue::Use(val(t))), StatementKind::Assign(f(1), Rvalue::Use(val(t)))], TerminatorKind::Return)]);
+        assign_kind(f(0), Rvalue::Use(val(t))), assign_kind(f(1), Rvalue::Use(val(t)))], TerminatorKind::Return)]);
     let result = check(&tcx, &b, &[]);
     assert_eq!(codes(&result), ["E0382"]); assert_eq!(result.errors[0].span, span(2));
 }

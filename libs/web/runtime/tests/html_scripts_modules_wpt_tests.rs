@@ -72,8 +72,64 @@ fn log_of(page: &mut PageSession, entries: usize) -> String {
     sorted_log(page)
 }
 
+#[test]
+fn markup_body_handlers_are_forwarded_before_returning_to_script() {
+    let mut page = load("<body>", &[]);
+    assert_eq!(eval(&mut page, r#"
+        document.body.outerHTML = "<body onerror='log.push(arguments.callee.length, arguments.length, event)'></body>";
+        window.dispatchEvent(new ErrorEvent('error', {message:'first'}));
+        document.body.outerHTML = "<body onerror='log.push(arguments.length, event.type)'></body>";
+        window.dispatchEvent(new Event('error'));
+        log.join(',')
+    "#), "5,5,first,1,error");
+}
+
+#[test]
+fn inline_handler_scopes_preserve_local_bindings_and_the_original_owner() {
+    let mut page = load(r#"<form id=f><input id=x onclick="'use strict'; let id = 'local';
+        log.push([id, name, elements === f.elements, URL, event.type, (() => value)()]);" name=control value=first>
+        <div onclick="log.push(typeof elements)"></div></form>"#, &[]);
+    assert_eq!(eval(&mut page, r#"
+        const handler = x.onclick;
+        document.body.appendChild(x);
+        x.value = 'changed';
+        handler.call(window, new Event('demo'));
+        document.querySelector('div').click();
+        log.join('|')
+    "#), "local,control,true,https://example.test/p/page.html,demo,changed|undefined");
+}
+
+#[test]
+fn inline_script_errors_use_document_lines_and_attribute_errors_use_document_url() {
+    let mut page = load("<script>onerror = (msg, url, line) => { log.push([url === location.href, line]); return true }</script>\r\n\
+        <script>\ntry { throw 1 } catch {}\nthrow 'uncaught';\n</script>\n\
+        <script>let = ;</script>\n\
+        <button onclick='unknown()'></button><script>document.querySelector('button').click()</script>", &[]);
+    assert_eq!(eval(&mut page, "JSON.stringify([log[0], log[1], log[2][0]])"), "[[true,4],[true,6],true]");
+}
+
 fn sorted_log(page: &mut PageSession) -> String {
     eval(page, "log.slice().sort().join(' ')")
+}
+
+#[test]
+fn a_module_element_does_not_replace_its_frame_document() {
+    let mut page = load("<iframe src='frame.html'></iframe>", &[
+        ("/p/frame.html", 200, "text/html", "<!doctype html><script type=module src='write.js'></script><body>original"),
+        ("/p/write.js", 200, JS, "document.write('replacement'); document.close(); parent.log.push(document.body.textContent)"),
+    ]);
+    assert_eq!(sorted_log(&mut page), "original");
+    assert_eq!(eval(&mut page, "var d = frames[0].document; d.write('later'); d.close(); d.body.textContent"), "later");
+}
+
+#[test]
+fn writing_a_script_with_an_empty_url_does_not_stop_the_parser() {
+    let mut page = load(r#"<body><script>
+        document.write('<script src=""><\/script><b>first</b>');
+        document.write('<b>second</b>');
+        log.push(Array.from(document.querySelectorAll('b'), b => b.textContent).join('/'));
+    </script>"#, &[]);
+    assert_eq!(sorted_log(&mut page), "first/second");
 }
 
 #[test]
@@ -229,4 +285,18 @@ fn template_contents_live_in_an_inert_document_and_deep_clone_with_it() {
     ] {
         assert_eq!(eval(&mut page, check), "true", "{check}");
     }
+}
+
+#[test]
+fn closing_a_frame_while_its_written_script_loads_keeps_the_insertion_point() {
+    let mut page = load(r#"<iframe></iframe><script>
+        const d = frames[0].document;
+        d.write('<body>before<script src="nested.js"><\/script>after');
+        d.close();
+        log.push('closed');
+    </script>"#, &[
+        ("/p/nested.js", 200, JS, r#"parent.log.push('begin'); document.write("<script>parent.log.push('inside')</script>"); parent.log.push('end')"#),
+    ]);
+    assert_eq!(eval(&mut page, "log.join()"), "closed,begin,inside,end");
+    assert_eq!(eval(&mut page, "d.body.innerText"), "beforeafter");
 }

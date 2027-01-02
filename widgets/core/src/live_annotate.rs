@@ -1,8 +1,9 @@
 //! LiveAnnotate — Shift+F10 in-window on-UI annotation overlay and click-to-open
 //! AI status & steering popover anchored under the top-right JIT orb.
 //!
-//! Works in every Makepad app without any per-app wiring, embedded in
-//! [`crate::window::Window`] alongside [`crate::screen_cap::ScreenCap`].
+//! Works in every Makepad app under development without any per-app wiring:
+//! [`crate::window::Window`] holds it alongside [`crate::screen_cap::ScreenCap`] while its
+//! developer tools are on ([`crate::window::WindowDevTools`]), and builds it on first use.
 //!
 //! - Zero idle overhead: when closed and the AI popover is closed, no draw calls
 //!   are emitted, no pointer/key events are intercepted, and no UI timers or
@@ -747,7 +748,7 @@ pub fn app_status_path(dir: &Path, app_name: &str) -> PathBuf {
 }
 
 /// Current Unix epoch time in milliseconds.
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         (Cx::time_now() * 1000.0).max(0.0) as u64
@@ -1690,10 +1691,10 @@ fn fallback_canvas_png(window_size: DVec2, dpi: f64) -> Result<Vec<u8>, String> 
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct TaskSnapshot {
-    app: Option<LiveEditStatus>,
-    tasks: BTreeMap<String, LiveEditTask>,
-    cleared: HashSet<String>,
+pub(crate) struct TaskSnapshot {
+    pub(crate) app: Option<LiveEditStatus>,
+    pub(crate) tasks: BTreeMap<String, LiveEditTask>,
+    pub(crate) cleared: HashSet<String>,
 }
 
 impl TaskSnapshot {
@@ -1701,6 +1702,11 @@ impl TaskSnapshot {
         if self.tasks.get(&task.id).is_none_or(|old| task.at_ms >= old.at_ms) {
             self.tasks.insert(task.id.clone(), task);
         }
+    }
+
+    /// Whether it has anything to show: a window builds no overlay for a snapshot without.
+    pub(crate) fn is_active(&self, now: u64) -> bool {
+        self.app.as_ref().is_some_and(|s| !is_status_stale(s, now, None)) || self.tasks.values().any(|t| t.fresh(now))
     }
 }
 
@@ -1923,17 +1929,20 @@ impl TaskFileCache {
 
 /// The window’s background worker discovers new requests and app status files.
 /// On unchanged polls it only stats files. Only a changed snapshot wakes the UI.
-struct AppStatusWatcher {
-    stop: Arc<(Mutex<bool>, Condvar)>,
+/// Dropping it stops the worker.
+pub(crate) struct AppStatusWatcher {
+    pub(crate) stop: Arc<(Mutex<bool>, Condvar)>,
     paths: Arc<Mutex<Vec<PathBuf>>>,
+    title: String,
     rx: Receiver<TaskSnapshot>,
-    _handle: TaskHandle<()>,
+    /// `None` when the worker could not start: said once, not tried again on every event.
+    _handle: Option<TaskHandle<()>>,
 }
 
 impl AppStatusWatcher {
-    fn start(cx: &Cx, initial_paths: Vec<PathBuf>) -> Option<Self> {
+    pub(crate) fn start(cx: &Cx, window_title: &str) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let paths = Arc::new(Mutex::new(initial_paths));
+        let paths = Arc::new(Mutex::new(candidate_app_status_paths(&live_edits_dir(), window_title)));
         let thread_stop = stop.clone();
         let thread_paths = paths.clone();
         let (tx, rx) = channel();
@@ -1970,21 +1979,32 @@ impl AppStatusWatcher {
                     }
                 },
             )
-            .ok()?;
-        Some(Self {
+            .map_err(|error| error!("LiveAnnotate: cannot watch the AI status files: {error:?}"))
+            .ok();
+        Self {
             stop,
             paths,
+            title: window_title.to_string(),
             rx,
             _handle: handle,
-        })
+        }
     }
 
-    fn update_paths(&self, next: Vec<PathBuf>) {
-        if let Ok(mut guard) = self.paths.lock() {
-            if *guard != next {
-                *guard = next;
-            }
+    /// Follow the window's title, which names one of the watched files.
+    pub(crate) fn set_title(&mut self, window_title: &str) {
+        if self.title == window_title {
+            return;
         }
+        self.title = window_title.to_string();
+        let next = candidate_app_status_paths(&live_edits_dir(), window_title);
+        if let Ok(mut guard) = self.paths.lock() {
+            *guard = next;
+        }
+    }
+
+    /// The newest snapshot the worker found since the last call.
+    pub(crate) fn take_snapshot(&self) -> Option<TaskSnapshot> {
+        self.rx.try_iter().last()
     }
 
     fn stop(&self) {
@@ -2104,12 +2124,6 @@ pub struct LiveAnnotate {
     selected_task: Option<String>,
     #[rust]
     shown_tasks: Vec<LiveEditTask>,
-    #[rust]
-    app_watcher: Option<AppStatusWatcher>,
-    #[rust]
-    app_watcher_started: bool,
-    #[rust]
-    watched_title: String,
     /// True while the click-to-open AI status & steering popover card is open.
     #[rust]
     ai_popover_open: bool,
@@ -2233,28 +2247,10 @@ impl LiveAnnotate {
         false
     }
 
-    /// Start the lightweight background `app-<slug>.status.json` watcher once
-    /// (updating candidate paths if the window title changes). Costs zero UI
-    /// timers and zero redraws until a fresh status file exists.
-    pub fn ensure_app_watcher(&mut self, cx: &Cx, window_title: &str) {
-        if !window_title.is_empty() && self.window_title.is_empty() {
+    /// The window's title, which names the app in the packages written here.
+    pub fn set_window_title(&mut self, window_title: &str) {
+        if !window_title.is_empty() && self.window_title != window_title {
             self.window_title = window_title.to_string();
-        }
-        if !self.app_watcher_started {
-            self.app_watcher_started = true;
-            self.watched_title = window_title.to_string();
-            let paths = candidate_app_status_paths(&live_edits_dir(), window_title);
-            self.app_watcher = AppStatusWatcher::start(cx, paths);
-            return;
-        }
-        if self.watched_title != window_title {
-            self.watched_title = window_title.to_string();
-            if !window_title.is_empty() {
-                self.window_title = window_title.to_string();
-            }
-            if let Some(watcher) = &self.app_watcher {
-                watcher.update_paths(candidate_app_status_paths(&live_edits_dir(), window_title));
-            }
         }
     }
 
@@ -2938,8 +2934,34 @@ impl LiveAnnotate {
         active
     }
 
-    /// Process background completions, capture polling, per-edit & per-app
-    /// status updates, and the popover refresh timer (only when open).
+    /// Take what the window's [`AppStatusWatcher`] found in `<id>.status.json` and
+    /// `app-<slug>.status.json`.
+    pub(crate) fn apply_status(&mut self, cx: &mut Cx, snapshot: TaskSnapshot) {
+        let now_ms = unix_now_ms();
+        self.apply_snapshot(snapshot, now_ms);
+        if self.ai_popover_open {
+            let now_secs = Cx::monotonic_now();
+            let still_active = self.active_ai_status(now_ms).is_some();
+            let feedback_active = self.steer_feedback_until.is_some_and(|u| now_secs < u);
+            if !still_active && self.steer_draft.trim().is_empty() && !feedback_active {
+                self.close_ai_popover(cx);
+            } else {
+                self.sync_ai_popover_widgets(cx, now_ms, now_secs);
+                self.redraw_requested = true;
+            }
+        }
+    }
+
+    /// Close whatever is open, before the window drops the overlay.
+    pub(crate) fn close(&mut self, cx: &mut Cx) {
+        if self.active {
+            self.cancel(cx);
+        }
+        self.close_ai_popover(cx);
+    }
+
+    /// Process background completions, capture polling, and the popover
+    /// refresh timer (only when open).
     /// Called by `Window` only when `needs_background_events()` is true or on `Event::Signal`.
     pub fn handle_background_event(&mut self, cx: &mut Cx, event: &Event) {
         // 1. Poll clean frame capture delivery and transition Frame 0 -> visible overlay.
@@ -2994,26 +3016,7 @@ impl LiveAnnotate {
             }
         }
 
-        // 4. Drain background `<id>.status.json` and `app-<slug>.status.json` updates.
-        let update = self.app_watcher.as_ref().and_then(|w| w.rx.try_iter().last());
-        let got_update = update.is_some();
-        if let Some(snapshot) = update {
-            self.apply_snapshot(snapshot, unix_now_ms());
-        }
-        if got_update && self.ai_popover_open {
-            let now_ms = unix_now_ms();
-            let now_secs = Cx::monotonic_now();
-            let still_active = self.active_ai_status(now_ms).is_some();
-            let feedback_active = self.steer_feedback_until.is_some_and(|u| now_secs < u);
-            if !still_active && self.steer_draft.trim().is_empty() && !feedback_active {
-                self.close_ai_popover(cx);
-            } else {
-                self.sync_ai_popover_widgets(cx, now_ms, now_secs);
-                self.redraw_requested = true;
-            }
-        }
-
-        // 5. Handle lightweight 1 s elapsed/feedback tick ONLY while AI popover is open.
+        // 4. Handle lightweight 1 s elapsed/feedback tick ONLY while AI popover is open.
         if self.popover_timer.is_event(event).is_some() {
             if !self.ai_popover_open {
                 self.stop_popover_timer(cx);

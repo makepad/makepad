@@ -17,7 +17,7 @@ impl Site {
     fn route(&mut self, path: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
         let url = Url::parse_with_base(path, &Url::parse(BASE).unwrap()).unwrap();
         let mut response = RawHttpResponse::new(status, body);
-        response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         self.mock.insert("GET", &url, response);
     }
     fn js(&mut self, path: &str, source: &str) {

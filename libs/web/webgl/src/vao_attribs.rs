@@ -29,7 +29,7 @@ pub(crate) fn gl_create_vertex_array<const OES: bool>(
 ) -> JsResult<JsValue> {
     with_vao_ctx::<OES>(cx, this, ExtensionReturn::VertexArray, |vm, bindings, ctx| {
         let lost = ctx.is_lost();
-        let id = ctx.alloc_res_id();
+        let id = ctx.reserve(ResKind::Vao);
         let obj = make_res_obj(vm, bindings, ResKind::Vao, ctx.id, id);
         if !lost {
             ctx.vaos.insert(id, GlVao { js_obj: Some(obj), ..Default::default() });

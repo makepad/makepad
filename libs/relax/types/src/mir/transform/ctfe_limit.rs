@@ -13,8 +13,8 @@ pub fn ctfe_limit(body: &mut Body) {
         let node = BasicBlock(i as u32);
         if !doms.is_reachable(node) { return None; }
         let term = &block.terminator.as_ref().expect("missing terminator").kind;
-        if matches!(term, TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. })
-            || simplify::successors(term).into_iter().any(|succ| doms.dominates(succ, node))
+        if matches!(term, TerminatorKind::Call(_) | TerminatorKind::TailCall(_))
+            || simplify::successors(&body.arena, term).any(|succ| doms.dominates(succ, node))
         { Some(i) } else { None }
     }).collect();
     for index in indices {

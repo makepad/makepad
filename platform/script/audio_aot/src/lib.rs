@@ -240,7 +240,7 @@ pub fn compile_counting(code: &str) -> Result<AudioShaderRef, Vec<ShaderError>> 
 /// The library editor needs this metadata without generating render code.
 #[relax_api]
 pub fn declares_audio_kind(code: &str, kind: Kind) -> bool {
-    parse::lex(code).and_then(|tokens| parse::Parser::new(&tokens).items())
+    parse::parse(code)
         .and_then(|items| lower::audio_entry_kind(&items)).is_ok_and(|entry| entry == kind)
 }
 
@@ -272,8 +272,7 @@ impl AudioImports {
     }
 
     fn source(code: &str, bindings: &AudioBindings<'_>) -> Result<(Self, Vec<parse::Item>), ShaderError> {
-        let tokens = parse::lex(code)?;
-        let items = parse::Parser::new(&tokens).items()?;
+        let items = parse::parse(code)?;
         let mut imports = Self::new(code.len());
         let items = imports.resolve(items, bindings.modules)?;
         Ok((imports, items))

@@ -117,6 +117,7 @@ pub mod pthread {
     use crate::heap::TlsAllocCache;
     use core::cell::{Cell, UnsafeCell};
     use core::ffi::c_int;
+    use core::sync::atomic::{AtomicU32, Ordering};
     pub const FS_CAP_MAX: usize = 256;
     pub unsafe fn pthread_once(flag: *mut c_int, f: extern "C" fn()) {
         if *flag == 0 {
@@ -143,7 +144,19 @@ pub mod pthread {
         /// raised, while they hold: one each, put off until the holds are released.
         static INJECT_KICKS_ON_HOLD: Cell<usize> = const { Cell::new(0) };
         static INJECTED_PENDING: Cell<usize> = const { Cell::new(0) };
+        /// The thread's signal mask, as `pthread_sigmask` keeps it.
+        static BLOCKED: Cell<u64> = const { Cell::new(0) };
+        /// How many handlers ran on the thread, and the word each bumps (`SignalWatch`).
+        static HANDLED: Cell<u32> = const { Cell::new(0) };
+        static SIGNAL_WORD: Cell<*const AtomicU32> = const { Cell::new(core::ptr::null()) };
+        /// What `pthread_sigmask` fails with; 0: it works.
+        pub static SIGMASK_ERRNO: Cell<c_int> = const { Cell::new(0) };
+        /// Addresses `copy_guarded` faults on, beside the first page.
+        pub static UNMAPPED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
+
+    /// The signal a `kick` raises.
+    pub const SIGNAL: c_int = 10;
 
     pub fn current_alloc_cache() -> Option<*mut TlsAllocCache> {
         Some(TLS_ALLOC_CACHE.with(UnsafeCell::get))
@@ -169,6 +182,7 @@ pub mod pthread {
             IN_SIGNAL_HANDLER.with(|running| running.set(false));
             INJECT_KICKS_ON_HOLD.with(|left| left.set(0));
             INJECTED_PENDING.with(|pending| pending.set(0));
+            BLOCKED.set(0);
             super::forget_signals(std::thread::current().id());
         }
     }
@@ -226,7 +240,7 @@ pub mod pthread {
             return;
         }
         loop {
-            let raised = super::deliver_pending_signal();
+            let raised = BLOCKED.get() & (1 << (SIGNAL - 1)) == 0 && super::deliver_pending_signal();
             let injected = INJECTED_PENDING.with(|pending| {
                 let count = pending.get();
                 pending.set(count.saturating_sub(1));
@@ -240,9 +254,39 @@ pub mod pthread {
                     IN_SIGNAL_HANDLER.with(|running| running.set(true));
                     handler();
                     IN_SIGNAL_HANDLER.with(|running| running.set(false));
+                    HANDLED.set(HANDLED.get().wrapping_add(1));
+                    // SAFETY: a `SignalWatch` on this thread borrows the word.
+                    if let Some(word) = unsafe { SIGNAL_WORD.get().as_ref() } { word.fetch_add(1, Ordering::SeqCst); }
                 }
             }
         }
+    }
+
+    /// The resident `pthread::SignalWatch`.
+    pub struct SignalWatch<'a> {
+        outer: *const AtomicU32,
+        handled: u32,
+        _word: core::marker::PhantomData<&'a AtomicU32>,
+    }
+
+    impl<'a> SignalWatch<'a> {
+        pub fn new(word: &'a AtomicU32) -> Self {
+            Self { outer: SIGNAL_WORD.replace(word), handled: HANDLED.get(), _word: core::marker::PhantomData }
+        }
+        pub fn interrupted(&self) -> bool { HANDLED.get() != self.handled }
+    }
+
+    impl Drop for SignalWatch<'_> {
+        fn drop(&mut self) { SIGNAL_WORD.set(self.outer); }
+    }
+
+    /// The resident copy, with the faults a test asks for: nothing is copied then.
+    pub unsafe fn copy_guarded(dst: *mut u8, src: *const u8, len: usize) -> bool {
+        let (lo, hi) = UNMAPPED.get();
+        let there = |at: usize| at >= 4096 && (at + len <= lo || at >= hi);
+        if !there(dst as usize) || !there(src as usize) { return false; }
+        core::ptr::copy_nonoverlapping(src, dst, len);
+        true
     }
 
     pub fn futex_wait(word: *const u32, expected: u32, timeout_ns: i64) -> i32 {
@@ -255,6 +299,16 @@ pub mod pthread {
     pub fn futex_wake(word: *const u32, count: u32) -> u32 {
         (super::pal().futex_wake)(word, count)
     }
+    /// `SIG_SETMASK`. A signal that waited behind the mask is taken at the thread's next interrupt.
+    pub unsafe fn pthread_sigmask(_how: c_int, set: *const [u64; 16], old: *mut [u64; 16]) -> c_int {
+        if SIGMASK_ERRNO.get() != 0 { return SIGMASK_ERRNO.get(); }
+        if !old.is_null() { (*old)[0] = BLOCKED.get(); }
+        if !set.is_null() {
+            BLOCKED.set((*set)[0]);
+            if BLOCKED.get() & (1 << (SIGNAL - 1)) == 0 { super::kick_for_pending(); }
+        }
+        0
+    }
     pub fn sleep_ns(ns: u64) {
         super::TEST_MONOTONIC_NS.with(|clock| clock.set(clock.get() + ns));
     }
@@ -264,12 +318,39 @@ pub mod pthread {
 }
 
 pub mod net_sock {
+    use super::super::SocketId;
     use core::ffi::c_int;
-    pub fn on_close(_id: u32) {}
-    pub fn recv_from_fd(_id: u32, _nonblock: bool, _out: &mut [u8], _flags: c_int) -> isize {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static PROVIDER: AtomicU64 = AtomicU64::new(0);
+    pub fn provider() -> u64 { PROVIDER.load(Ordering::SeqCst) }
+    /// The network goes, as in the resident `unregister_net_ops`.
+    pub fn unregister() -> Option<Network> {
+        let gone = NETWORK.lock().unwrap().take();
+        PROVIDER.fetch_add(1, Ordering::SeqCst);
+        super::super::epoll::sockets_down();
+        gone
+    }
+    /// The calls of the network a test brings, or none: `sock_poll_events`, `sock_close`,
+    /// `sock_wait` and `sock_set_opt`.
+    #[derive(Clone, Copy)]
+    pub struct Network {
+        pub poll_events: fn(u32, i16) -> i16,
+        pub close: fn(u32),
+        pub wait: fn(u32, i16, i32) -> i16,
+        pub set_opt: fn(u32, u32, i64) -> i32,
+    }
+    pub static NETWORK: std::sync::Mutex<Option<Network>> = std::sync::Mutex::new(None);
+    fn network() -> Option<Network> {
+        *NETWORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn on_close(socket: SocketId) {
+        if socket.provider != provider() { return; }
+        if let Some(net) = network() { (net.close)(socket.id); }
+    }
+    pub fn recv_from_fd(_socket: SocketId, _nonblock: bool, _out: &mut [u8], _flags: c_int) -> isize {
         -1
     }
-    pub fn send_from_fd(_id: u32, _nonblock: bool, _data: &[u8], _flags: c_int) -> isize {
+    pub fn send_from_fd(_socket: SocketId, _nonblock: bool, _data: &[u8], _flags: c_int) -> isize {
         -1
     }
     pub unsafe fn recvmsg_pieces(_fd: c_int, _pieces: *const super::syscall::IoVec, _count: usize, _flags: c_int) -> isize {
@@ -278,11 +359,27 @@ pub mod net_sock {
     pub unsafe fn sendmsg_pieces(_fd: c_int, _pieces: *const super::syscall::IoVec, _count: usize, _flags: c_int, _to: Option<()>) -> isize {
         -1
     }
-    pub fn poll_events(_id: u32, _events: i16) -> i16 {
-        0
+    pub fn poll_events(socket: SocketId, events: i16) -> i16 {
+        if socket.provider != provider() { return 0x18; } // POLLERR | POLLHUP
+        network().map_or(0, |net| (net.poll_events)(socket.id, events))
     }
-    pub fn poll_signal() {}
-    pub fn wait(_id: u32, _events: i16, _ms: i32) -> i16 { 0 }
+    pub fn is_up() -> bool { network().is_some() }
+    pub fn poll_ticket() -> SocketId {
+        let generation = network().map_or(0, |net| (net.set_opt)(0, 0x107, 0)) as u32;
+        SocketId { id: generation | 1 << 31, provider: provider() }
+    }
+    pub fn poll_signal() {
+        if let Some(net) = network() { (net.set_opt)(0, 0x108, 0); }
+    }
+    /// Calls of `wait` that reached a network.
+    pub static WAITS: AtomicU64 = AtomicU64::new(0);
+    /// Without a deadline: the clock of these tests stands still.
+    pub fn wait(on: SocketId, events: i16) {
+        if on.provider != provider() { return; }
+        let Some(net) = network() else { return };
+        WAITS.fetch_add(1, Ordering::SeqCst);
+        (net.wait)(on.id, events, -1);
+    }
 }
 
 pub mod syscall {
@@ -1094,6 +1191,10 @@ extern "C" fn stub_thread_set_name(_: *const u8, _: usize) {}
 extern "C" fn stub_thread_get_name(_: u64, _: *mut u8, _: usize) -> usize { 0 }
 extern "C" fn stub_thread_kick(_: u64) -> i32 { 0 }
 extern "C" fn stub_thread_is_rt() -> u32 { 0 }
+std::thread_local! {
+    /// What the calling thread's `futex_wait`s fail with; 0: they work.
+    pub static FUTEX_ERRNO: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+}
 static FUTEX_WAITS: AtomicUsize = AtomicUsize::new(0);
 static FUTEX_WAKES: AtomicUsize = AtomicUsize::new(0);
 static THREAD_YIELDS: AtomicUsize = AtomicUsize::new(0);
@@ -1138,6 +1239,13 @@ pub fn kick(thread: ThreadId) {
     }
 }
 
+/// Kicks the calling thread when a signal is raised for it.
+fn kick_for_pending() {
+    let me = std::thread::current().id();
+    let mut parking = WAITERS.lock().unwrap();
+    if parking.signals.contains(&me) { parking.kicked.push(me); }
+}
+
 /// Takes one signal raised for the calling thread (`run_pending`): whether there was one.
 /// The kernel's lock is released before its handler runs.
 fn deliver_pending_signal() -> bool {
@@ -1165,6 +1273,9 @@ pub fn await_parked(count: usize) {
     assert!(parked >= count, "expected {count} parked futex waiters, found {parked}");
 }
 
+/// How many threads sleep on a futex now.
+pub fn parked() -> usize { WAITERS.lock().unwrap().waiters.len() }
+
 /// Takes the calling thread's kick, as the kernel's `kick.swap(false)` does.
 fn take_kick(parking: &mut Parking, me: ThreadId) -> bool {
     match parking.kicked.iter().position(|t| *t == me) {
@@ -1181,6 +1292,7 @@ extern "C" fn stub_futex_wait(word: *const u32, expected: u32, timeout_ns: i64) 
     let me = std::thread::current().id();
     let mut parking = WAITERS.lock().unwrap();
     FUTEX_WAITS.fetch_add(1, Ordering::Relaxed);
+    if FUTEX_ERRNO.get() != 0 { return -FUTEX_ERRNO.get(); }
     if take_kick(&mut parking, me) { return -EINTR; }
     if unsafe { &*word.cast::<AtomicU32>() }.load(Ordering::Acquire) != expected { return -EAGAIN; }
     let cv = Arc::new(Condvar::new());
@@ -1235,6 +1347,8 @@ extern "C" fn stub_ota_wait(_: u32, _: i64) -> u32 { 0 }
 extern "C" fn stub_input_poll(_: *mut VirtioInputEvent, _: usize, _: i64) -> i64 { 0 }
 extern "C" fn stub_net_mac(_: *mut u8) -> i32 { -ENOENT }
 extern "C" fn stub_net_link_mbps() -> u32 { 0 }
+extern "C" fn stub_h264_id() -> u32 { 0 }
+extern "C" fn stub_h264_encode(_: *const makepad_os_core::abi::H264EncodeRequest, _: *mut u8, _: usize, _: *mut u32) -> i64 { -19 }
 extern "C" fn stub_wall_secs() -> u64 { 1_767_225_600 }
 extern "C" fn stub_pci_count() -> u32 { 0 }
 extern "C" fn stub_pci_parent(_: u32, _: *mut u32) -> i32 { -ENOENT }
@@ -1569,6 +1683,16 @@ pub(crate) static MOCK_PAL: KernelPalTable = KernelPalTable {
     store_stage_close: pal_store_stage_close,
     net_link_mbps: stub_net_link_mbps,
     ota_patch_reply: stub_ota_reply,
+    h264_encoder_id: stub_h264_id,
+    h264_encode_dma: stub_h264_encode,
+    platform_irq_attach: makepad_os_core::abi::pal_absent::platform_irq_attach,
+    platform_irq_wait: makepad_os_core::abi::pal_absent::platform_irq_wait,
+    platform_irq_ack: makepad_os_core::abi::pal_absent::platform_irq_ack,
+    lease_submit: makepad_os_core::abi::pal_absent::lease_submit,
+    lease_return: makepad_os_core::abi::pal_absent::lease_return,
+    clock_page_info: makepad_os_core::abi::pal_absent::clock_page_info,
+    rt_channel_try_submit: makepad_os_core::abi::pal_absent::rt_channel_try_submit,
+    rt_channel_poll: makepad_os_core::abi::pal_absent::rt_channel_poll,
 };
 
 static MOCK_PAL_16K: KernelPalTable = KernelPalTable { page_size: 16384, ..MOCK_PAL };

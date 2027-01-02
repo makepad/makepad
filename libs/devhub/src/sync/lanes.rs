@@ -550,7 +550,7 @@ impl Lanes {
     fn save(&self) {
         let mut state = self.state.lock().unwrap();
         let vals: Vec<makepad_strict_json::Value> = state.values().filter_map(|l| makepad_strict_json::parse_depth(l.to_json().as_bytes(), 16).ok()).collect();
-        if let Err(e) = self.store.update(|d| d.merges = vals) { eprintln!("devhub merge state: {e}"); return; }
+        if let Err(e) = self.store.update(|d| d.merges = vals.into()) { eprintln!("devhub merge state: {e}"); return; }
         *state = self.store.read(|d| d.merges.iter().filter_map(|v| Lane::parse(&v.to_json())).map(|l| ((l.repo.clone(), l.branch.clone()), l)).collect());
     }
 

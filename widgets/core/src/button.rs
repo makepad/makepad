@@ -74,6 +74,8 @@ script_mod! {
             color_focus: uniform(theme.color_label_inner_focus)
             /** label ink when disabled */
             color_disabled: uniform(theme.color_label_inner_disabled)
+            /** label ink while shown on; negative means the ink of the other states */
+            color_active: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
 
             /** the label typeface */
             text_style: theme.font_regular{
@@ -87,14 +89,15 @@ script_mod! {
             /** the emissive ink lit label ink is pushed toward */
             material_glow_ink: uniform(theme.color_material_glow)
 
-            /** ink mix order: focus, hover, down, disabled; lit toward the
-             * glow ink while held or latched under an illuminating
+            /** ink mix order: focus, hover, down, active, disabled; lit toward
+             * the glow ink while held or latched under an illuminating
              * material; then faded out while loading */
             get_color: fn() {
                 let ink = self.color
                     .mix(self.color_focus, self.focus)
                     .mix(self.color_hover, self.hover)
                     .mix(self.color_down, self.down)
+                    .mix(self.color_active, self.active * step(-0.5, self.color_active.x))
                     .mix(self.color_disabled, self.disabled)
                 // Lit ink is one mix on a value already computed once per
                 // pixel: the glow's halo comes from the face, never from
@@ -124,7 +127,7 @@ script_mod! {
             disabled: instance(0.0)
             /** loading mix: fades the spinner arc in over the face 0..1 step 0.01 */
             loading: instance(0.0)
-            /** latched mix: a button shown on, as a toggle holds it. Under a material it stays where a press leaves it and keeps the light a press gives it; without one it draws nothing 0..1 step 0.01 */
+            /** latched mix: a button shown on, as a toggle holds it. Under a material it stays where a press leaves it and keeps the light a press gives it; without one it draws `color_active`, where that is set 0..1 step 0.01 */
             active: instance(0.0)
             /** the spinner's clock, ramped 0..1 once a second by the time track 0..1 step 0.01 */
             anim_time: instance(0.0)
@@ -174,6 +177,8 @@ script_mod! {
             color_focus: uniform(theme.color_outset_focus)
             /** face fill when disabled */
             color_disabled: uniform(theme.color_outset_disabled)
+            /** face fill while shown on, under the state layer; negative means the fill of the other states */
+            color_active: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
             /** this variant's own resting fill, which a style sheet that draws a face of its own draws for; `color` set away from it is a host's colour (see host_over) */
             color_default: uniform(theme.color_outset)
 
@@ -250,6 +255,11 @@ script_mod! {
             /** the emissive ink a held face and its halo take */
             material_glow_ink: uniform(theme.color_material_glow)
 
+            /** the host's resting colour: `color`, or `color_active` while shown on */
+            host_color: fn() -> vec4 {
+                return self.color.mix(self.color_active, self.active * step(-0.5, self.color_active.x))
+            }
+
             /** THE HOST'S COLOUR UNDER A STYLE SHEET. A sheet that replaces
              * `pixel` with a face of its own still owes the host the colour
              * it paints: an app lights a latch -- the page it is on, a mute
@@ -262,7 +272,7 @@ script_mod! {
              * default both helpers return what they are given, so the sheet
              * draws exactly what it always drew. */
             host_face: fn(face: vec3) -> vec3 {
-                let d = (self.color.rgb - self.color_default.rgb) * (1.0 - self.disabled) * step(0.5, self.color_default.a)
+                let d = (self.host_color().rgb - self.color_default.rgb) * (1.0 - self.disabled) * step(0.5, self.color_default.a)
                 return clamp(face + d, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
             }
 
@@ -270,7 +280,7 @@ script_mod! {
              * through: 1 at the default, 0 for a face the host keeps
              * transparent (a readout that takes a click) */
             host_alpha: fn() -> float {
-                return mix(1.0, clamp(self.color.a / max(self.color_default.a, 0.001), 0.0, 1.0), step(0.5, self.color_default.a))
+                return mix(1.0, clamp(self.host_color().a / max(self.color_default.a, 0.001), 0.0, 1.0), step(0.5, self.color_default.a))
             }
 
             /** `host_face` for a finished, premultiplied face: moved inside
@@ -280,7 +290,7 @@ script_mod! {
              * face at rest (a borderless button) gets the host's colour laid
              * under what the sheet drew, in the rect's rounded shape. */
             host_over: fn(res: vec4, m: float) -> vec4 {
-                let host = self.color
+                let host = self.host_color()
                 let own = self.color_default
                 let apart = abs(host - own)
                 if max(max(apart.x, apart.y), max(apart.z, apart.w)) < 0.002 {
@@ -477,6 +487,7 @@ script_mod! {
                     .mix(color_fill_focus, self.focus)
                     .mix(color_fill_hover, self.hover)
                     .mix(color_fill_down, self.down)
+                    .mix(Pal.premul(self.color_active), self.active * step(-0.5, self.color_active.x))
                     .mix(color_fill_disabled, self.disabled)
 
                 // The state layer below and every caller want straight alpha, so we convert back here.
@@ -1506,6 +1517,15 @@ pub struct Button {
     #[live]
     pub open: bool,
 
+    /// Shown on, as a toggle or the chosen one of a row holds it: the faces' `active` mix.
+    #[imperative]
+    #[live]
+    #[apply_state]
+    active: bool,
+    /// The `active` last written to the faces.
+    #[rust]
+    drawn_active: bool,
+
     #[layout]
     layout: Layout,
 
@@ -1610,6 +1630,11 @@ impl ScriptHook for Button {
             self.sync_loading(cx, animate);
             self.sync_open(cx, animate);
             self.sync_enabled(cx, animate);
+            // The apply may have put the faces' own `active` back. Off and never on, it is left
+            // to a host that writes `draw_bg.active` itself.
+            if self.active || self.drawn_active {
+                self.sync_active(cx);
+            }
         });
     }
 }
@@ -1777,11 +1802,11 @@ impl Widget for Button {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(text) {
+        if method == id!(text) {
             let str_val = vm.new_string(self.text.as_ref());
             return ScriptAsyncResult::Return(str_val.into());
         }
-        if method == live_id!(set_text) {
+        if method == id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -1795,14 +1820,14 @@ impl Widget for Button {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(on_click) {
+        if method == id!(on_click) {
             let uid = self.widget_uid();
             vm.with_cx_mut(|cx| {
                 cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_click.clone(), &[]);
             });
             return ScriptAsyncResult::Return(TRUE);
         }
-        if method == live_id!(on_press) {
+        if method == id!(on_press) {
             let uid = self.widget_uid();
             vm.with_cx_mut(|cx| {
                 cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_press.clone(), &[]);
@@ -2032,6 +2057,7 @@ impl Widget for Button {
         }
     }
 
+    #[cfg_attr(relax, relax(hot))]
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         if !self.visible {
             return DrawStep::done();
@@ -2203,6 +2229,35 @@ impl Button {
         self.draw_bg.redraw(cx);
     }
 
+    /// Whether the button is shown on.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Shows the button on or off. Redraws only when that changes: callers re-assert it every
+    /// frame.
+    pub fn set_active(&mut self, cx: &mut Cx, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.sync_active(cx);
+        }
+    }
+
+    /// Writes `active` to the face, label, and icons, where their shaders have it.
+    fn sync_active(&mut self, cx: &mut Cx) {
+        self.drawn_active = self.active;
+        let on = [self.active as u8 as f32];
+        let face = self.draw_bg.set_dyn_instance_changed(cx, id!(active), &on);
+        let label = self.draw_text.set_dyn_instance_changed(cx, id!(active), &on);
+        let icon = self.draw_icon.svg.is_some()
+            && self.draw_icon.draw_vars.set_dyn_instance_changed(cx, id!(active), &on);
+        let icon_end = self.draw_icon_end.svg.is_some()
+            && self.draw_icon_end.draw_vars.set_dyn_instance_changed(cx, id!(active), &on);
+        if face || label || icon || icon_end {
+            self.redraw(cx);
+        }
+    }
+
     /// Brings the open track in line with the `open` prop; a button whose
     /// animator has no such track, or already agrees, is left alone.
     fn sync_open(&mut self, cx: &mut Cx, animate: Animate) {
@@ -2223,6 +2278,7 @@ impl Button {
 
     /// The label, alone or stacked over the description in its own column
     /// when there is one.
+    #[cfg_attr(relax, relax(hot))]
     fn draw_label(&mut self, cx: &mut Cx2d) {
         let label: &str = if self.copied && !self.copied_text.is_empty() {
             &self.copied_text
@@ -2468,6 +2524,18 @@ impl ButtonRef {
         }
     }
 
+    /// See [`Button::active()`].
+    pub fn active(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.active())
+    }
+
+    /// See [`Button::set_active()`].
+    pub fn set_active(&self, cx: &mut Cx, active: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_active(cx, active);
+        }
+    }
+
     /// Resets the hover state of this button.
     ///
     /// This is useful in certain cases where the hover state should be reset
@@ -2564,11 +2632,11 @@ mod open_tests {
                 button.set_open_with(cx, true, Animate::No);
                 assert!(button.open());
                 assert!(button.animator_in_state(cx, ids!(open.on)));
-                assert!(!button.animator.is_track_animating(live_id!(open)), "cut, not played");
+                assert!(!button.animator.is_track_animating(id!(open)), "cut, not played");
                 button.set_open_with(cx, false, Animate::Yes);
                 assert!(!button.open());
                 assert!(button.animator_in_state(cx, ids!(open.off)));
-                assert!(button.animator.is_track_animating(live_id!(open)), "played");
+                assert!(button.animator.is_track_animating(id!(open)), "played");
             });
         });
     }

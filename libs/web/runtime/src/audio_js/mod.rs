@@ -512,8 +512,9 @@ fn decode_audio_data(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
 }
 
 /// Installs the WebAudio interfaces when the policy exposes them.
-pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
-    if h.config.web_audio_policy == WebAudioPolicy::Disabled { return; }
+pub(crate) fn install(cx: &mut JsContext) -> JsResult<()> {
+    let (vm, h) = host_parts(cx)?;
+    if h.config.web_audio_policy == WebAudioPolicy::Disabled { return Ok(()); }
     audio(h).classes = Some(Classes::register(vm));
     crate::audio_param_js::install(vm, h);
     buffer::install_buffer(vm, h);
@@ -542,6 +543,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             vm.define_value(ctor, length, JsValue::from_i32(required), PropFlags(PropFlags::CONFIGURABLE));
         }
     }
+    worklet_glue::install_bindings(cx)
 }
 
 /// A member of an event init dictionary that must hold an `AudioBuffer`.

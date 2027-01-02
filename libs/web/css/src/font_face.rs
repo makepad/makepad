@@ -320,7 +320,7 @@ fn scope_value(value: &mut Vec<Token>, families: &[String], key: u64, shorthand:
         match found {
             Some((from, n)) => {
                 out.extend_from_slice(&item[..from]);
-                out.push(Token::String(format!("{n}{FAMILY_SCOPE}{key}")));
+                out.push(Token::String(format_args!("{n}{FAMILY_SCOPE}{key}").into()));
                 out.extend_from_slice(&item[end..]);
             }
             None => out.extend_from_slice(item),
@@ -372,14 +372,14 @@ pub fn parse_font_src_list(tokens: &[Token]) -> Vec<FontSrc> {
 /// CSSOM quotes URL and local font names. Leave the other components,
 /// including URL request modifiers, in their original order.
 pub(crate) fn descriptor_text(tokens: &[Token]) -> String {
-    use crate::tokenizer::{block_end, push_string, serialize};
+    use crate::tokenizer::{block_end, push_string, serialize, serialize_into};
     let mut css = String::new();
     let (mut start, mut i) = (0, 0);
     while i < tokens.len() {
         let end = block_end(tokens, i);
         match &tokens[i] {
             Token::Url(url) => {
-                css.push_str(&serialize(&tokens[start..i]));
+                serialize_into(&mut css, &tokens[start..i]);
                 css.push_str("url(");
                 push_string(&mut css, url);
                 css.push(')');
@@ -389,7 +389,7 @@ pub(crate) fn descriptor_text(tokens: &[Token]) -> String {
                 let args = trim(&tokens[i + 1..end]);
                 if matches!(args.first(), Some(Token::Ident(_))) {
                     if let Some(local) = name(args) {
-                        css.push_str(&serialize(&tokens[start..i]));
+                        serialize_into(&mut css, &tokens[start..i]);
                         css.push_str("local(");
                         push_string(&mut css, &local);
                         css.push(')');
@@ -402,7 +402,7 @@ pub(crate) fn descriptor_text(tokens: &[Token]) -> String {
         i = end + 1;
     }
     if start == 0 { return serialize(tokens); }
-    css.push_str(&serialize(&tokens[start..]));
+    serialize_into(&mut css, &tokens[start..]);
     css
 }
 
@@ -419,7 +419,7 @@ pub(crate) fn source_value(value: &[Token]) -> Option<Vec<Token>> {
             let mut token = token.clone();
             match &mut token {
                 Token::Function(name) => tech = name.eq_ignore_ascii_case("tech"),
-                Token::Ident(name) if tech => name.make_ascii_lowercase(),
+                Token::Ident(name) if tech => *name = crate::values::lowercase(name).into(),
                 Token::RightParen => tech = false,
                 _ => {}
             }

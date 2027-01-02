@@ -3,7 +3,7 @@
 # under a devhub lease (land.sh: `makepad devhub lease build --node mini --rev <branch>,commercial=<branch> -- bash
 # tools/run/fixture/arm64_leg.sh --diff-fast`; CARGO_TARGET_DIR, offline cargo and the scratch dir come from the lease).
 #   1. cargo test --release -p relax-codegen -p relax-backend --no-fail-fast
-#   2. --diff-fast: build makepad-run and run diff_fast at o1 / base / o3 / counted
+#   2. --diff-fast: build makepad-run and run diff_fast at o1 / base / o2 / o3 / counted
 # Prints "ARM64-OK" (nothing fails but the known asm::tests_arm64::oracle_mem) or "ARM64-FAIL: <what>", and with
 # --diff-fast a "DIFF: ..." line; exit 0 / 1.
 set -u
@@ -45,7 +45,7 @@ if [ "${1:-}" = --diff-fast ]; then
   echo "BIN before the build: at $(date -u +%s) $(binid "$T/host/makepad")"
   if cargo build --profile host -j${CARGO_BUILD_JOBS:-8} -p makepad-run --bin makepad --bin makepad-launcher > "$log/build" 2>&1; then
     echo "BIN after the build: at $(date -u +%s) $(binid "$T/host/makepad")"
-    DIFF_PKG_TARGET=$T DIFF_CACHE=${ARM64_DIFF_CACHE:-$HOME/devhub/cache/diff_fast} DIFF_TIERS="o1 base o3 counted" \
+    DIFF_PKG_TARGET=$T DIFF_CACHE=${ARM64_DIFF_CACHE:-$HOME/devhub/cache/diff_fast} DIFF_TIERS="o1 base o2 o3 counted" \
       tools/run/fixture/diff_fast.sh > "$log/diff" 2>&1
     grep -a '^diff bin \|^diff enoent' "$log/diff" | cut -c1-240 | head -120
     grep -av '^diff bin \|^diff enoent' "$log/diff" | tail -20

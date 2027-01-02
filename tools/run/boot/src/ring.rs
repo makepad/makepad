@@ -132,12 +132,11 @@ pub enum Alert {
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Want {
     /// builds finished out of the queues since the JIT got busy, and builds still queued or
-    /// running (ahead, O2, O3)
+    /// running (ahead, O3)
     pub done: u64,
     pub pending: u64,
-    /// of the pending: functions queued or building ahead, O2 / verified O1 builds, O3 builds
+    /// of the pending: functions queued or building ahead, O3 builds
     pub ahead: u64,
-    pub o2: u64,
     pub o3: u64,
     /// a program thread compiles lazily (the UI thread's JIT duty cycle is up, or first compiles
     /// finished) without a queue to show
@@ -606,7 +605,7 @@ pub fn summary(want: Option<Want>, alert: Option<Alert>) -> String {
         return match alert {
             Alert::Stale => format!("paused on invalidated code · {tool} inspect {} panics", std::process::id(), tool = relax_base::tool_name()),
             Alert::Panic => format!("paused on a panic · {tool} inspect {} panics", std::process::id(), tool = relax_base::tool_name()),
-            Alert::RebuildFailed => "building the new JIT failed · the app runs the previous code (see the terminal)".into(),
+            Alert::RebuildFailed => "building the new Relax Compiler failed · the app runs the previous code (see the terminal)".into(),
             Alert::PatchFailed => "Live patch not applied · previous code is running · retrying when sources settle or change".into(),
             Alert::UpdateReady => "Update ready · click to restart".into(),
         };
@@ -614,12 +613,12 @@ pub fn summary(want: Option<Want>, alert: Option<Alert>) -> String {
     let Some(w) = want else { return "settled".into() };
     let mut parts = Vec::new();
     match w.rebuild {
-        1 => parts.push("building the new JIT".to_string()),
-        2 => parts.push("restarting into the new JIT".to_string()),
+        1 => parts.push("building the new Relax Compiler".to_string()),
+        2 => parts.push("restarting into the new Relax Compiler".to_string()),
         _ => {}
     }
     if w.block {
-        parts.push("UI waiting on the JIT".to_string());
+        parts.push("UI waiting on Relax".to_string());
     }
     if w.ahead > 0 && w.linking {
         // the queue ahead is warm-cache links (a warm start's manifest): nothing is compiled
@@ -628,9 +627,6 @@ pub fn summary(want: Option<Want>, alert: Option<Alert>) -> String {
         parts.push(format!("compiling {} fns", w.ahead));
     } else if w.lazy || w.block {
         parts.push("compiling".to_string());
-    }
-    if w.o2 > 0 {
-        parts.push(format!("O2 queue {}", w.o2));
     }
     if w.o3 > 0 {
         parts.push(format!("O3 queue {}", w.o3));

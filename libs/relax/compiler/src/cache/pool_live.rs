@@ -329,16 +329,13 @@ impl<R: PoolReader> PoolGenerationLease<R> {
         })?.unwrap_or_default())
     }
 
-    /// Read the complete seals for callers that require the image recipes.
+    /// The first image of `app`, newest first, whose authenticated seal `accept` takes. It reads the
+    /// part of a page that holds the seal, and expands no proof.
     pub(crate) fn desktop_image<T>(&self, app: Digest32,
-        mut accept: impl FnMut(relax_pool_wire::recipe::AppSeal) -> Option<T>) -> Result<Option<T>, PoolOpError> {
+        mut accept: impl FnMut(relax_pool_wire::recipe::AppSeal) -> Option<T>) -> Result<Option<T>, PoolOpError>
+    where R: Send + Sync + 'static, R::Lease: Send + Sync + 'static {
         for page in self.desktop_pages(app)? {
-            let opened = OpenPage::read(self, self, &page, &NeverCancel)?;
-            let index = opened.index()?;
-            let seal = index.recipe(&index.app(page.key)?)?.seal;
-            if seal.key != page.key || super::pool_index::seal_id(&seal)? != page.seal {
-                return Err(invalid("desktop seal").into());
-            }
+            let seal = super::pool_index::open_stored_seal(self, &page, &NeverCancel)?;
             if let Some(hit) = accept(seal) { return Ok(Some(hit)); }
         }
         Ok(None)

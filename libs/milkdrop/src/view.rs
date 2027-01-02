@@ -350,15 +350,15 @@ impl Widget for MilkdropView {
             };
             self.draw_blit.draw_vars.set_texture(0, &a);
             self.draw_blit.draw_vars.set_texture(1, &b);
-            self.draw_blit.draw_vars.set_uniform(cx, live_id!(u_mix), &[mix, 0.0, 0.0, 0.0]);
-            self.draw_blit.draw_vars.set_uniform(cx, live_id!(u_tint), &[self.tint.x, self.tint.y, self.tint.z, self.tint.w]);
-            for (id, c) in [(live_id!(u_map0), self.map0), (live_id!(u_map1), self.map1), (live_id!(u_map2), self.map2), (live_id!(u_map3), self.map3)] {
+            self.draw_blit.draw_vars.set_uniform(cx, id!(u_mix), &[mix, 0.0, 0.0, 0.0]);
+            self.draw_blit.draw_vars.set_uniform(cx, id!(u_tint), &[self.tint.x, self.tint.y, self.tint.z, self.tint.w]);
+            for (id, c) in [(id!(u_map0), self.map0), (id!(u_map1), self.map1), (id!(u_map2), self.map2), (id!(u_map3), self.map3)] {
                 self.draw_blit.draw_vars.set_uniform(cx, id, &[c.x, c.y, c.z, c.w]);
             }
-            self.draw_blit.draw_vars.set_uniform(cx, live_id!(u_map_amount), &[self.map_amount as f32, 0.0, 0.0, 0.0]);
-            self.draw_blit.draw_vars.set_uniform(cx, live_id!(u_filter), &[self.filter.x, self.filter.y, self.filter.z, self.filter.w]);
+            self.draw_blit.draw_vars.set_uniform(cx, id!(u_map_amount), &[self.map_amount as f32, 0.0, 0.0, 0.0]);
+            self.draw_blit.draw_vars.set_uniform(cx, id!(u_filter), &[self.filter.x, self.filter.y, self.filter.z, self.filter.w]);
             let uv = cover_uv(size.0 as f64 / size.1 as f64, rect.size.x / rect.size.y);
-            self.draw_blit.draw_vars.set_uniform(cx, live_id!(u_uv), &uv);
+            self.draw_blit.draw_vars.set_uniform(cx, id!(u_uv), &uv);
             self.shown = Some((a, b, mix));
             self.draw_blit.draw_abs(cx, rect);
             if self.light > 0.0 {
@@ -886,7 +886,7 @@ impl MilkDeck {
             for (pass, dir) in [(level * 2, [1.0f32, 0.0]), (level * 2 + 1, [0.0, 1.0])] {
                 let blur = &mut *fixed.blur;
                 blur.draw_vars.set_texture(0, &src);
-                blur.draw_vars.set_uniform(cx, live_id!(u_dir), &[dir[0], dir[1], if dir[1] > 0.0 { edge } else { 0.0 }, 0.0]);
+                blur.draw_vars.set_uniform(cx, id!(u_dir), &[dir[0], dir[1], if dir[1] > 0.0 { edge } else { 0.0 }, 0.0]);
                 let (done, rest) = t.blur.split_at_mut(pass);
                 let input = last.map_or(&t.main[next].pass, |i| &done[i].pass);
                 rest[0].run(cx, (w, h), &[input], &mut |cx, rect| {
@@ -962,7 +962,7 @@ fn wave_mode(draw: &mut DrawMilkWave, cx: &mut Cx2d, gpu: bool, thick: bool, dot
     };
     draw.draw_vars.set_uniform(
         cx,
-        live_id!(u_wave_mode),
+        id!(u_wave_mode),
         &[if gpu { 1.0 } else { 0.0 }, half, 0.0, if additive { 1.0 } else { 0.0 }],
     );
 }
@@ -1003,18 +1003,18 @@ fn draw_gpu_waves(cx: &mut Cx2d, waves: &mut [&mut DrawMilkWave; 4], params: &Fr
     for w in &params.gpu_waves {
         let draw: &mut DrawMilkWave = &mut *waves[w.slot.min(3)];
         wave_mode(draw, cx, true, w.thick, w.dots, w.additive);
-        draw.draw_vars.set_uniform(cx, live_id!(u_wave_rgba), &w.rgba);
-        draw.draw_vars.set_uniform(cx, live_id!(u_wave_t0), &w.t[0..4]);
-        draw.draw_vars.set_uniform(cx, live_id!(u_wave_t1), &w.t[4..8]);
+        draw.draw_vars.set_uniform(cx, id!(u_wave_rgba), &w.rgba);
+        draw.draw_vars.set_uniform(cx, id!(u_wave_t0), &w.t[0..4]);
+        draw.draw_vars.set_uniform(cx, id!(u_wave_t1), &w.t[4..8]);
         const Q: [LiveId; 8] = [
-            live_id!(u_q0),
-            live_id!(u_q1),
-            live_id!(u_q2),
-            live_id!(u_q3),
-            live_id!(u_q4),
-            live_id!(u_q5),
-            live_id!(u_q6),
-            live_id!(u_q7),
+            id!(u_q0),
+            id!(u_q1),
+            id!(u_q2),
+            id!(u_q3),
+            id!(u_q4),
+            id!(u_q5),
+            id!(u_q6),
+            id!(u_q7),
         ];
         for (i, id) in Q.iter().enumerate() {
             draw.draw_vars.set_uniform(cx, *id, &w.q[i * 4..i * 4 + 4]);

@@ -87,6 +87,7 @@ impl<'a> WireReader<'a> {
         self.bytes.len() - self.pos
     }
 
+    #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
         let short = WireError::Truncated { at: self.pos, need: n };
         let end = self.pos.checked_add(n).ok_or(short)?;
@@ -95,28 +96,37 @@ impl<'a> WireReader<'a> {
         Ok(out)
     }
 
+    #[inline]
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
+        let bytes = self.bytes.get(self.pos..).and_then(|b| b.first_chunk::<N>())
+            .ok_or(WireError::Truncated { at: self.pos, need: N })?;
+        self.pos += N;
+        Ok(*bytes)
     }
 
+    #[inline]
     pub fn u8(&mut self) -> Result<u8, WireError> {
-        Ok(self.array::<1>()?[0])
+        let &b = self.bytes.get(self.pos).ok_or(WireError::Truncated { at: self.pos, need: 1 })?;
+        self.pos += 1;
+        Ok(b)
     }
 
+    #[inline]
     pub fn u16(&mut self) -> Result<u16, WireError> {
         self.array().map(u16::from_le_bytes)
     }
 
+    #[inline]
     pub fn u32(&mut self) -> Result<u32, WireError> {
         self.array().map(u32::from_le_bytes)
     }
 
+    #[inline]
     pub fn u64(&mut self) -> Result<u64, WireError> {
         self.array().map(u64::from_le_bytes)
     }
 
+    #[inline]
     pub fn i64(&mut self) -> Result<i64, WireError> {
         self.array().map(i64::from_le_bytes)
     }
@@ -208,6 +218,7 @@ impl<'a> SliceWriter<'a> {
 }
 
 impl WireWriter for SliceWriter<'_> {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
         let room = WireError::NoRoom { at: self.pos, need: bytes.len() };
         let end = self.pos.checked_add(bytes.len()).ok_or(room)?;
@@ -219,6 +230,7 @@ impl WireWriter for SliceWriter<'_> {
 
 #[cfg(any(test, feature = "alloc"))]
 impl WireWriter for alloc::vec::Vec<u8> {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
         self.try_reserve(bytes.len()).map_err(|_| WireError::NoRoom { at: self.len(), need: bytes.len() })?;
         self.extend_from_slice(bytes);

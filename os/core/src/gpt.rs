@@ -270,7 +270,7 @@ impl WriteWindow {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GptRefusal {
     NoProtectiveMbr,
     HybridMbr,
@@ -279,7 +279,7 @@ pub enum GptRefusal {
     HeadersDisagree,
     EntriesCrc,
     EntrySize,
-    /// The header claims more than `GPT_MAX_ENTRIES` entries.
+    /// The header claims no entries, or more than `GPT_MAX_ENTRIES`.
     EntryCount,
     NoStorePartition,
     AmbiguousStorePartitions(u32),
@@ -424,7 +424,7 @@ fn verified_headers(dev: &mut impl LbaRead, ns: &NsGeometry, scratch: &mut [u8])
     if primary.entry_size < GPT_ENTRY_LEN as u32 || !primary.entry_size.is_power_of_two() || primary.entry_size as usize > lba_size {
         return Err(GptRefusal::EntrySize);
     }
-    if primary.num_entries > GPT_MAX_ENTRIES {
+    if !(1..=GPT_MAX_ENTRIES).contains(&primary.num_entries) {
         return Err(GptRefusal::EntryCount);
     }
 
@@ -445,6 +445,19 @@ fn verified_headers(dev: &mut impl LbaRead, ns: &NsGeometry, scratch: &mut [u8])
     }
 
     Ok((primary, backup))
+}
+
+/// Checks both headers and both entry arrays, and calls `each` with every used entry's index, the
+/// entry and its UTF-16LE name. For a board that knows its partitions by more than a type: what
+/// `each` saw counts only after an `Ok`, and whether the entries fit each other and the returned
+/// primary header's usable range is the caller's to judge.
+pub fn verify_table(dev: &mut impl LbaRead, ns: &NsGeometry, scratch: &mut [u8], mut each: impl FnMut(u32, &GptEntry, &[u8])) -> Result<GptHeader, GptRefusal> {
+    let (primary, backup) = verified_headers(dev, ns, scratch)?;
+    scan_entries(dev, &primary, Some(&backup), ns.lba_shift, scratch, |index, bytes| {
+        let entry = GptEntry::decode(bytes);
+        if !entry.is_unused() { each(index, &entry, &bytes[GPT_NAME_AT..GPT_ENTRY_LEN]); }
+    })?;
+    Ok(primary)
 }
 
 /// Revalidate a removable data volume before upgrading a read-only probe.
@@ -842,6 +855,19 @@ mod tests {
         reseal_header(&mut d, 1);
         d.lba(LBAS_512 - 1).fill(0);
         assert_eq!(refusal(&mut d), GptRefusal::EntryCount, "a header with more entries than any table has");
+        // No entries at all, in two sound headers that agree: the CRC of nothing is 0.
+        let mut d = good.clone();
+        for lba in [1, LBAS_512 - 1] {
+            d.lba(lba)[80..84].fill(0);
+            d.lba(lba)[88..92].fill(0);
+            reseal_header(&mut d, lba);
+        }
+        assert_eq!(refusal(&mut d), GptRefusal::EntryCount, "a table without entries");
+        let table = verify_table(&mut d, &NsGeometry { lba_count: LBAS_512, lba_shift: 9 }, &mut [0; 1024], |_, _, _| {});
+        assert_eq!(table.unwrap_err(), GptRefusal::EntryCount, "nor for a board that knows its partitions");
+        let mut d = good.clone();
+        d.lba(1)[40..48].copy_from_slice(&4100u64.to_le_bytes());
+        d.lba(LBAS_512 - 1).fill(0);
         d.lba(1)[80..84].copy_from_slice(&GPT_MAX_ENTRIES.to_le_bytes());
         reseal_header(&mut d, 1);
         assert_eq!(refusal(&mut d), GptRefusal::BackupHeader, "the largest count is read on, to the missing backup header");

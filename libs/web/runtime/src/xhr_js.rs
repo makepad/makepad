@@ -11,7 +11,7 @@ use crate::js_host::{accessor, arg, internal, method, own, host_parts, with_host
 use crate::session::{Events, PageSession};
 use crate::frames::FrameTask;
 use crate::fetch_worker::Transfer;
-use makepad_web_net::CancelToken;
+use makepad_web_net::{CancelToken, Headers};
 use makepad_web_net::url::percent_decode_bytes;
 use crate::timers::PageClock;
 use makepad_js::error::JsResult;
@@ -40,6 +40,7 @@ struct Request {
     url: Option<Url>,
     basic_auth: Option<String>,
     method: String,
+    /// Repeats grow a value in place.
     headers: Vec<(String, String)>,
     asynchronous: bool,
     credentials: bool,
@@ -140,7 +141,7 @@ impl Requests {
         for (_, (id, job, meta, auth)) in std::mem::take(&mut self.pending) {
             let fetch = job.fetch_id;
             let Some(active) = self.states.get_mut(&id).and_then(|r| r.active.as_mut()) else { continue };
-            let exchange = upload::Exchange { cancel: active.cancel.clone(), upload: None, last_id: None };
+            let exchange = upload::Exchange { cancel: active.cancel.clone(), keepalive: false, upload: None, last_id: None };
             if worker.submit_stream(job, meta, auth, active.redirects.take(), exchange, None).is_err() {
                 self.failed.push((id, fetch));
             }
@@ -166,22 +167,19 @@ impl Requests {
         };
         Some(Duration::from_secs_f64(((f64::from_bits(d) - now) / 1000.).max(0.)))
     }
-    pub fn abort_inflight_on_stop(&mut self, worker: &FetchPool) {
-        self.pending.clear();
-        self.deadlines.clear();
-        self.failed.clear();
+    pub fn abort_inflight_on_stop(&mut self, worker: &FetchPool, doc: Option<NodeId>) {
         for &id in &self.active {
-            if let Some(r) = self.states.get_mut(&id) {
-                if let Some(a) = &mut r.active {
-                    a.cancel.cancel();
-                    worker.cancel_fetch(a.worker);
-                    a.worker = FetchId(0);
-                    a.deadline = None;
-                }
-                if !self.aborted.iter().any(|&(aid, _)| aid == id) {
-                    self.aborted.push((id, r.generation));
-                }
-            }
+            let Some(r) = self.states.get_mut(&id) else { continue };
+            if doc.is_some_and(|doc| r.doc != doc) { continue; }
+            let Some(a) = &mut r.active else { continue };
+            if a.worker == FetchId(0) { continue; }
+            a.cancel.cancel();
+            worker.cancel_fetch(a.worker);
+            self.pending.remove(&a.worker.0);
+            self.receiving.remove(&a.worker);
+            if let Some(deadline) = a.deadline.take() { self.deadlines.remove(&(deadline, id)); }
+            a.worker = FetchId(0);
+            self.aborted.push((id, r.generation));
         }
     }
 
@@ -490,7 +488,7 @@ fn send_body(cx: &mut JsContext, v: JsValue) -> JsResult<SendBody> {
     let utf8_text = !object && !v.is_nullish() && cx.vm.as_bytes_view(v).is_none();
     let mut headers = Vec::new();
     let (bytes, present) = body_from_js(cx, v, &mut headers)?;
-    Ok(SendBody { bytes, present, content_type: headers.pop().map(|(_, v)| v), utf8_text })
+    Ok(SendBody { bytes, present, content_type: headers.pop().map(|(_, v)| v.into()), utf8_text })
 }
 
 /// `content_type` with a `charset` parameter other than UTF-8 rewritten, else `None`.
@@ -516,7 +514,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
         Ok((
             r.generation,
             matches!(r.method.as_str(), "GET" | "HEAD"),
-            r.headers.clone(),
+            r.headers.iter().map(|(k, v)| (k.into(), v.into())).collect::<Headers>(),
         ))
     })?;
     let (body, has_body) = if ignore_body {
@@ -524,10 +522,10 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     } else {
         if let Some((_, value)) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
             if let Some(utf8) = body.utf8_text.then(|| with_utf8_charset(value)).flatten() {
-                *value = utf8;
+                *value = utf8.into();
             }
         } else if let Some(content_type) = body.content_type {
-            headers.push(("Content-Type".into(), content_type));
+            headers.push(("Content-Type".into(), content_type.into()));
         }
         (body.bytes, body.present)
     };
@@ -547,6 +545,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
             referrer: h.document_referrer_url(doc),
             referrer_policy: h.document_referrer_policy(doc),
             user_activated: false,
+            top_level: h.fetch_top_level(doc),
             embedder_policy: h.document_coep(doc),
             ..Default::default()
         };
@@ -636,7 +635,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
             let (redirects, exchange) = with_host(cx, |_, h| {
                 h.xhrs.submit_pending(&worker);
                 let active = h.xhrs.states.get_mut(&id).unwrap().active.as_mut().unwrap();
-                Ok((active.redirects.take(), upload::Exchange { cancel: active.cancel.clone(), upload: None, last_id: None }))
+                Ok((active.redirects.take(), upload::Exchange { cancel: active.cancel.clone(), keepalive: false, upload: None, last_id: None }))
             })?;
             let (tx, rx) = channel();
             let outcome = if nav.is_none() || worker.submit_stream(job, meta, auth, redirects, exchange, Some(tx)).is_err() {
@@ -651,7 +650,13 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
                 })
             };
             match outcome {
-                Ok(done) => complete(cx, id, fetch, done.result)?,
+                Ok(done) => {
+                    let (_, h) = host_parts(cx)?;
+                    if let Some(sample) = PageSession::resource_net_sample(h, &done) {
+                        crate::perf_observer_js::record_resource_from_net(h, sample);
+                    }
+                    complete(cx, id, fetch, done.result)?;
+                }
                 Err(kind) => fail(cx, id, kind)?,
             }
         }
@@ -910,11 +915,8 @@ impl PageSession {
     fn deliver_transfers(&mut self, events: &mut Events) {
         for mut transfer in self.worker.take_transfers() {
             if let Some(mut done) = transfer.finished().filter(|done| done.nav_id == self.nav_id) {
-                if let (Some(t), Ok(DecodedPayload::Bytes { final_url, same_origin_chain, .. })) = (&done.telemetry, &done.result) {
-                    crate::perf_observer_js::record_resource_from_net(&mut self.host, crate::perf_observer_js::ResourceNetSample {
-                        initiator_type: if matches!(done.kind, ResourceKind::Xhr { .. }) { "xmlhttprequest" } else { "fetch" },
-                        requested_url: &done.requested_url, final_url, same_origin_chain: *same_origin_chain, telemetry: t,
-                    });
+                if let Some(sample) = Self::resource_net_sample(&self.host, &done) {
+                    crate::perf_observer_js::record_resource_from_net(&mut self.host, sample);
                 }
                 self.expire_overrun_xhr(&done, events);
                 self.devtools_net_answered(&mut done);

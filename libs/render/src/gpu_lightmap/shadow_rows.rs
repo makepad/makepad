@@ -83,8 +83,8 @@ impl ShadowRows {
     pub fn project(&mut self, cx: &Cx, lamp: bool, view: [Vec4f; 5], scissor: Option<[u32; 4]>) {
         let project = |vars: &mut DrawVars| {
             vars.options.scissor = scissor;
-            vars.set_uniform(cx, live_id!(lamp_face), &[if lamp { 1.0 } else { 0.0 }]);
-            let keys = [live_id!(view_rx), live_id!(view_ry), live_id!(view_rz), live_id!(view_tile), live_id!(depth_window)];
+            vars.set_uniform(cx, id!(lamp_face), &[if lamp { 1.0 } else { 0.0 }]);
+            let keys = [id!(view_rx), id!(view_ry), id!(view_rz), id!(view_tile), id!(depth_window)];
             for (id, v) in keys.into_iter().zip(view) {
                 vars.set_uniform(cx, id, &[v.x, v.y, v.z, v.w]);
             }
@@ -107,7 +107,7 @@ impl ShadowRows {
             let vars = &mut self.masked.as_mut().unwrap().depth.draw_vars;
             vars.geometry_id = Some(geometry);
             mask.bind(cx.cx, vars);
-            vars.set_uniform(cx.cx, live_id!(shadow_card), &[if card { 1.0 } else { 0.0 }]);
+            vars.set_uniform(cx.cx, id!(shadow_card), &[if card { 1.0 } else { 0.0 }]);
             self.mask_group = Some(key);
         }
         self.selected.push(self.offsets[index]);
@@ -245,14 +245,14 @@ mod tests {
                 assert_eq!(item.retained_instances.as_ref().unwrap().id(), rows.id());
                 let call = item.draw_call().unwrap();
                 let mapping = &draw.draw_shaders[call.draw_shader_id.index].mapping;
-                let slot = mapping.textures.iter().position(|t| t.id == live_id!(tex)).unwrap();
+                let slot = mapping.textures.iter().position(|t| t.id == id!(tex)).unwrap();
                 assert_eq!(call.texture_slots[slot].as_ref().unwrap().texture_id(), mask.texture.texture_id());
                 let scalar = |name| call.dyn_uniforms[mapping.dyn_uniforms.find(name).unwrap().offset];
-                let at = mapping.dyn_uniforms.find(live_id!(mask_ctl)).unwrap().offset;
+                let at = mapping.dyn_uniforms.find(id!(mask_ctl)).unwrap().offset;
                 assert_eq!(&call.dyn_uniforms[at..at + 4], &mask.ctl());
                 assert_eq!(call.options.scissor, scissor);
-                assert_eq!(scalar(live_id!(shadow_card)), if i == 5 { 1.0 } else { 0.0 });
-                assert_eq!(scalar(live_id!(lamp_face)), if lamp { 1.0 } else { 0.0 });
+                assert_eq!(scalar(id!(shadow_card)), if i == 5 { 1.0 } else { 0.0 });
+                assert_eq!(scalar(id!(lamp_face)), if lamp { 1.0 } else { 0.0 });
             }
             let fixed = &draw.draw_lists[items[0].sub_list().unwrap()].draw_items[0];
             assert_eq!(fixed.retained_instances.as_ref().unwrap().id(), rows.id());
@@ -260,7 +260,7 @@ mod tests {
             let call = fixed.draw_call().unwrap();
             assert_eq!(call.options.scissor, scissor);
             let uniforms = &draw.draw_shaders[call.draw_shader_id.index].mapping.dyn_uniforms;
-            let at = uniforms.find(live_id!(view_tile)).unwrap().offset;
+            let at = uniforms.find(id!(view_tile)).unwrap().offset;
             assert_eq!(call.dyn_uniforms[at + 2], tile.z);
             let scattered = &items[1];
             assert_eq!(scattered.retained_instances.as_ref().unwrap().id(), rows.id());

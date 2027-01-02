@@ -6,13 +6,12 @@
 //! rustc-env), then core/alloc/std (std unless RELAX_STD says otherwise) and every crate in
 //! dependency order, import resolution, signatures/layouts, the libraries the build scripts
 //! link, and finally `main` through its lazy stub: every function compiles on its first call.
-//! `--ahead=<level>` (RELAX_AHEAD; jit::AheadPolicy) sets how much is compiled ahead of the
-//! program's calls: `minimal`, `balanced` (default) or `aot`, which also compiles the functions the
-//! previous run compiled (recorded per package in <target>/relax/startup/<package>.startup,
-//! dirs.rs) on a worker while the program runs.
+//! A program and its tests run O3 code alone, precompiled where a program's cache is stale
+//! (runner); a build script runs once, on the code its first calls build. RELAX_AHEAD (jit::AheadPolicy) sets how much is compiled ahead of the
+//! program's calls: `minimal`, `balanced` (default) or `aot`.
 //!
 //! Options (before the package): `--units <json>` uses a saved unit graph instead of cargo;
-//! `--ahead=<level>`; `--quiet` (no progress display; compile errors still print); `--verbose`
+//! `--quiet` (no progress display; compile errors still print); `--verbose`
 //! (phase timings and info).
 //! Env: RELAX_VERBOSE=1, RELAX_STD, RELAX_ERRORS=N (resolve /
 //! signature errors printed, default 20), RELAX_REPORT=<path> (JSON boot report).
@@ -42,7 +41,7 @@ pub(crate) fn running_unit() -> *mut Unit {
     unsafe { RUN_UNIT }
 }
 
-/// Registers the resident `Unit` for bare-metal hosts (`makepad-jit`) so `domain::start_prepared_in_run`
+/// Registers the resident `Unit` for bare-metal hosts (`makepad-relax`) so `domain::start_prepared_in_run`
 /// can load child app domains into the running window manager's program unit.
 ///
 /// # Safety
@@ -53,7 +52,7 @@ pub unsafe fn set_running_unit(up: *mut Unit) {
 static PHASES: relax_session::sync::Mutex<Vec<(String, f64)>> = relax_session::sync::Mutex::new(Vec::new());
 static MAIN_START_MS: AtomicU64 = AtomicU64::new(0);
 static ERRORS_SEEN: AtomicU64 = AtomicU64::new(0);
-static QUIET: AtomicBool = AtomicBool::new(false);
+pub(crate) static QUIET: AtomicBool = AtomicBool::new(false);
 /// `--quit-after-present`: the run quits once its startup went quiet after the first present (a
 /// warm-up run: its cache is committed by the quit write as for any quit)
 static QUIT_AFTER_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -83,7 +82,6 @@ pub fn edits_pushed() -> bool {
     EDITS_PUSHED.load(Ordering::Acquire)
 }
 pub(crate) static VERBOSE: AtomicBool = AtomicBool::new(false);
-static STARTUP_PATH: relax_session::sync::Mutex<String> = relax_session::sync::Mutex::new(String::new());
 static REPORT_PATH: relax_session::sync::Mutex<String> = relax_session::sync::Mutex::new(String::new());
 /// The package's root crate and manifest dir (RELAX_MAIN_COMPILE_LOG's header).
 static ROOT_DIR: relax_session::sync::Mutex<String> = relax_session::sync::Mutex::new(String::new());
@@ -245,21 +243,26 @@ fn write_present<W: std::io::Write>(report: Option<&mut W>, reported_at: &Atomic
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: {tool} run [--units <unit-graph.json>] [--ahead] [--ahead=minimal|balanced|aot-max|aot-min] [--quiet] [--verbose] [--no-asm] [--allow-c] [--no-live] [--unattended] <package> [cargo flags] [-- program args]", tool = crate::tool_name());
+    eprintln!("usage: {tool} run [--units <unit-graph.json>] [--quiet] [--verbose] [--no-asm] [--allow-c] [--no-live] [--unattended] <package> [cargo flags] [-- program args]", tool = crate::tool_name());
     2
 }
 
 static GANDALF_CONSOLE: relax_session::sync::Mutex<Option<crate::gandalf_out::Console>> = relax_session::sync::Mutex::new(None);
 
+/// Whether `flag` is among a run's own words: what follows `--` is the program's.
+fn run_flag(args: &[String], flag: &str) -> bool {
+    args.iter().take_while(|a| a.as_str() != "--").any(|a| a == flag)
+}
+
 /// The borrow checker's printer, for each run (a run's end in place ends it: `end_console`).
 fn start_console(args: &[String]) {
-    if args.iter().any(|a| a == "--check") {
+    if run_flag(args, "--check") {
         return;
     }
     let _k = crate::zone_alloc::kept();
     let mut console = GANDALF_CONSOLE.lock().unwrap();
     if console.is_none() {
-        *console = Some(crate::gandalf_out::Console::start(crate::diag::enabled(), args.iter().any(|a| a == "--quiet" || a == "--silent")));
+        *console = Some(crate::gandalf_out::Console::start(crate::diag::enabled(), run_flag(args, "--quiet") || run_flag(args, "--silent")));
     }
 }
 
@@ -373,25 +376,54 @@ pub(crate) fn hosted_run() -> bool {
     HOSTED_RUN.load(Ordering::Acquire)
 }
 
-/// How a hosted run compiles again after its first compile (a restart in place, a retry of a build
-/// that failed), as the runner prepared it ([`set_prepare_compile`]).
-pub enum Compile {
-    /// with the run's own session and words
-    AsStarted,
-    /// with this session and these words, for this compile alone: the next one is prepared again
-    With(std::sync::Arc<crate::Session>, Vec<String>),
-    /// not at all: a restart or the run's end called it off while it was prepared ([`compile_called_off`])
-    CalledOff,
+/// What a hosted run does before a compile, on its compile thread with its window showing the boot:
+/// an app's run readies its O3 cache, which the edit that restarted it left stale. The first compile
+/// has it when its window opens for it ([`prepare_in_window`]), else the runner prepared it before
+/// the run. Told whether the cache is known to be stale (the look that opened the window first).
+/// Set once.
+static PREPARE_COMPILE: std::sync::OnceLock<fn(&std::sync::Arc<crate::Session>, bool)> = std::sync::OnceLock::new();
+
+/// The runner's preparation of a hosted run's compiles ([`PREPARE_COMPILE`]), set once.
+pub fn set_prepare_compile(prepare: fn(&std::sync::Arc<crate::Session>, bool)) {
+    let _ = PREPARE_COMPILE.set(prepare);
 }
 
-/// What a hosted run does before each compile after its first, on its compile thread with its window
-/// showing the boot (the first compile the runner prepares before the run): an app's run readies
-/// its O3 cache, which the edit that restarted it left stale, as its start did. Set once.
-static PREPARE_COMPILE: std::sync::OnceLock<fn(&std::sync::Arc<crate::Session>, &[String]) -> Compile> = std::sync::OnceLock::new();
+/// The run whose window opens before its first compile is prepared: its package and that package's
+/// folder ([`prepare_in_window`]). `cmd_run` takes it.
+static WINDOW_FIRST: relax_session::sync::Mutex<Option<(String, String)>> = relax_session::sync::Mutex::new(None);
 
-/// The runner's preparation of a hosted run's later compiles ([`PREPARE_COMPILE`]), set once.
-pub fn set_prepare_compile(prepare: fn(&std::sync::Arc<crate::Session>, &[String]) -> Compile) {
-    let _ = PREPARE_COMPILE.set(prepare);
+/// The first compile of `run <package>` (`args`: the words after `run`) needs a preparation that
+/// takes a while: a program that presents frames opens its window first and prepares in it
+/// ([`PREPARE_COMPILE`]), as a relaunch does. Returns the package's folder then. None: the program
+/// has no such window (a terminal tool, one that only uses the HAL's codecs), and the caller
+/// prepares before the run.
+pub fn prepare_in_window(sess: &std::sync::Arc<crate::Session>, args: &[String], package: &str) -> Option<String> {
+    let dir = preflight_hosted(sess, args).filter(|_| {
+        // (a stale cache's seal still says what kind of program it is)
+        if let Some(boot) = BOOT_CANDIDATE.lock().unwrap().as_ref() {
+            let window = desktop::WINDOW_HOST | desktop::PRESENTS;
+            return boot.seal.profile_flags & window == window;
+        }
+        BOOT_UNITS.lock().unwrap().as_ref().is_some_and(|(_, _, _, units, hal)| {
+            *hal && units.units.iter().any(|u| unitgraph::presents(&unitgraph::manifest_dir_of(&u.src_path)))
+        })
+    });
+    match &dir {
+        Some(dir) => {
+            // the window need not wait for the crate folders to know that it shows
+            PRESENTS_HINT.store(2, Ordering::Release);
+            *WINDOW_FIRST.lock().unwrap() = Some((package.to_string(), dir.clone()));
+        }
+        None => forget_preflight(),
+    }
+    dir
+}
+
+/// What the preflight found is from before the preparation: the run looks again, and links from
+/// the cache the preparation left.
+fn forget_preflight() {
+    BOOT_UNITS.lock().unwrap().take();
+    BOOT_CANDIDATE.lock().unwrap().take();
 }
 
 /// The compile being prepared is called off ([`PREPARE_COMPILE`]): a restart takes the run (a
@@ -404,10 +436,10 @@ pub fn compile_called_off() -> bool {
 pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     crate::run_end::leftovers::mark();
-    let json = args.iter().any(|a| a == "--json") && args.iter().any(|a| a == "--check");
+    let json = run_flag(args, "--json") && run_flag(args, "--check");
     let start = std::time::Instant::now();
     if json { crate::diag::enable(); }
-    if args.iter().any(|a| a == "--watch") {
+    if run_flag(args, "--watch") {
         session_cache_off();
     }
     start_console(args);
@@ -417,23 +449,28 @@ pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         HOST_THREAD.store(crate::inspect::threads::self_os_id(), Ordering::Release);
         let sess = sess.clone();
         let args = args.to_vec();
-        // the runner prepared the first compile before the run (`set_prepare_compile`)
+        // the runner prepared the first compile before the run, unless the window opens for it
         let mut first = true;
+        let mut window_first = WINDOW_FIRST.lock().unwrap().take();
         // (due from here: the inspect endpoint takes a relaunch before the compile thread runs)
         boot_begins();
         (host.run)(Box::new(move || {
             let _boot = Boot::on();
             start_console(&args);
-            let later = !std::mem::replace(&mut first, false);
-            let compile = match PREPARE_COMPILE.get() {
-                Some(prepare) if later => prepare(&sess, &args),
-                _ => Compile::AsStarted,
-            };
-            match compile {
-                Compile::AsStarted => cmd_run_inner(&sess, &args, None, Invocation::Run),
-                Compile::With(sess, args) => cmd_run_inner(&sess, &args, None, Invocation::Run),
-                Compile::CalledOff => 1,
+            let mut prepares = !std::mem::replace(&mut first, false);
+            let window_first = window_first.take();
+            let stale = window_first.is_some();
+            if let Some((package, dir)) = window_first {
+                prepares = true;
+                forget_preflight();
+                // (one that cannot open says so again at the start, which needs it)
+                if let Err(e) = (host.open)(&package, &dir) { eprintln!("relax: {e}"); }
             }
+            if let Some(prepare) = PREPARE_COMPILE.get().filter(|_| prepares) {
+                prepare(&sess, stale);
+                if compile_called_off() { return 1; }
+            }
+            cmd_run_inner(&sess, &args, None, Invocation::Run)
         }))
     } else {
         cmd_run_inner(sess, args, None, Invocation::Run)
@@ -529,7 +566,7 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
         if let Some(console) = GANDALF_CONSOLE.lock().unwrap().take() { console.detach(); }
         crate::why::event("boundary", "run-exit", 0, "", Some(crate::why::Cause::new("", 0, "exit", &code.to_string())));
     }
-    if json && (code != 0 || !args.iter().any(|a| a == "--watch")) {
+    if json && (code != 0 || !run_flag(args, "--watch")) {
         if code != 0 && crate::diag::emitted_errors() == 0 {
             crate::diag::emit(&crate::diag::Diagnostic::new("run", "", 0, 0, "check could not load or initialize the package"));
         }
@@ -912,6 +949,31 @@ fn start_hosted(spec: crate::domain::AppSpec, handoff: Handoff) -> Result<(), St
     })
 }
 
+/// What a pool link says to enter, in the order a launch enters it (`PoolLinkOutcome`).
+pub struct LinkedEntry {
+    pub ctors: Vec<u32>,
+    pub main: u32,
+    pub lang: Option<u32>,
+}
+
+/// Runs a pool-linked program as the run's app, in the app domain `id` that `spec` was prepared
+/// under (`domain::prepare`). A bare-metal host restarts its app this way without ending the run:
+/// it stops the old domain, links the app again and starts it here under a new id.
+///
+/// # Safety
+/// `unit` came whole from a pool link with `entry`, and nothing has entered it. The caller holds
+/// it until the next app started here.
+pub unsafe fn start_linked_app(unit: &std::sync::Arc<crate::domain::AppUnit>, entry: LinkedEntry, spec: crate::domain::AppSpec, id: u32) -> Result<(), Vec<String>> {
+    let up = unit.up();
+    crate::domain::hold_unit(id, unit);
+    let slots = jit::BootSlots { main: entry.main, lang: entry.lang, ctors: entry.ctors };
+    jit::set_runtime_unit(up);
+    set_running_unit(up);
+    set_app_domain(id);
+    *HANDOFF.lock().unwrap_or_else(|e| e.into_inner()) = Some(Handoff::Linked { root: 0, slots, allocator: None });
+    crate::domain::start_prepared_in_run(spec, id).map(|_| ())
+}
+
 fn legacy_stores() -> bool {
     crate::cache::PoolBackendMode::selected() == crate::cache::PoolBackendMode::LegacyV1
 }
@@ -1064,12 +1126,8 @@ pub(crate) fn resolve_package(
     }?;
     // what the loader's features add to the program's own packages only adds code, as
     // cargo's feature unification assumes of every feature
-    for u in &units.unified {
-        for f in &u.features {
-            if let Some(why) = crate::provided::non_additive_use(&u.dir, f) {
-                return Err(format!("{} {} is built into this JIT with its feature `{f}`, which the program's own build leaves off: the program would be built with it on, but `{f}` changes code that builds without it ({why}). Turn `{f}` on in the program's build, or build the JIT without it (tools/run/Cargo.toml)", u.name, u.version).into());
-            }
-        }
+    if let Some((u, f, why)) = crate::provided::non_additive_unified(&units.unified) {
+        return Err(format!("{} {} is built into this JIT with its feature `{f}`, which the program's own build leaves off: the program would be built with it on, but `{f}` changes code that builds without it ({why}). Turn `{f}` on in the program's build, or build the JIT without it (tools/run/Cargo.toml)", u.name, u.version).into());
     }
     // The graph builder strips non-crate edges. A dangling unit index must never
     // disappear with them or start naming a sysroot unit appended later.
@@ -1191,6 +1249,8 @@ pub(crate) fn resolve_package(
             bs.profile = p.script(dir, name, version, c.registry, bs.host || c.host_only || c.proc_macro);
         }
     }
+    #[cfg(feature = "cross-backends")]
+    crate::aot_resident::answer_script(&mut g, target_dir)?;
     let stream;
     {
         // The loader's provided crates are host code built for the machine: their shims bind
@@ -1522,6 +1582,7 @@ struct PendingPresentation {
     live: bool,
     /// The launched Unit: its restored bodies count from the present on.
     unit: usize,
+    pool_root: std::path::PathBuf,
 }
 
 static POOL_PRESENTED: relax_session::sync::Mutex<Option<PendingPresentation>> = relax_session::sync::Mutex::new(None);
@@ -1611,18 +1672,27 @@ fn linked_window_to_compile() {
 /// first edit, and the heaps are trimmed. Once the startup image is taken,
 /// its slots join the page's startup cohort.
 fn pool_presented() {
-    let Some(PendingPresentation { boot, live, unit }) = POOL_PRESENTED.lock().unwrap().take() else { return };
+    let Some(PendingPresentation { boot, live, unit, pool_root }) = POOL_PRESENTED.lock().unwrap().take() else { return };
     let _ = crate::run_threads::spawn("run-pool-pin", move || {
         makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
         // SAFETY: the run pins its Unit until all run threads exit.
         unsafe { Unit::arm_restored_pool_counters(unit as *mut Unit); }
         if let Err(e) = boot.release_probe() { verbose!("relax pool: {e}"); }
-        if live { boot.pin_sources_parallel(); }
+        if live {
+            boot.pin_sources(None);
+            // SAFETY: the run pins its Unit until all run threads exit.
+            unsafe { (*(unit as *const Unit)).hydrate.set_sources_pinned(); }
+        }
         crate::pack::release_resident();
         crate::memstat::release_unused_heap_pages();
         crate::memstat::print("pool source pins", &[]);
         // SAFETY: run threads finish before the pinned unit is released.
         unsafe { jit::pool_demand::startup_image_taken(RUN_UNIT) };
+        if jit::slab_load::wanted() {
+            use relax_pool_wire::PoolLease;
+            let pin = &*boot.lease;
+            crate::cache::pool_publish::slab_build::rebuild(pin, pin, pin.selector().current, &pool_root, &boot.seal, boot.source.sequence);
+        }
     });
 }
 
@@ -1663,7 +1733,10 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
         open_window(package, dir);
     }
     let opened = ms();
-    let linked = boot.launch_with(sess, || {
+    let pool_root = desktop_pool_root(workspace, false).map_err(|e| e.to_string())?;
+    let slabs = jit::slab_load::enabled().then(|| jit::SlabOffer::of_pool(&pool_root, &boot.seal)).flatten();
+    if !jit::slab_load::enabled() { verbose!("relax slab: off (RELAX_SLAB=0)"); }
+    let linked = boot.launch_with(sess, slabs.as_ref(), || {
         let arming = ms();
         let watch = if sess.options.live {
             Some(crate::reload::watch_events::PoolWatch::for_startup(&boot.files)?)
@@ -1713,11 +1786,14 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
     let vars = facts.env.clone();
     *ROOT_DIR.lock().unwrap() = format!("{name} {dir}");
     *APP_DIRS.lock().unwrap() = vec![dir.into()];
+    let own_dir = std::path::PathBuf::from(dir);
     *CRATE_DIRS.lock().unwrap() = facts.crate_dirs.clone();
     let u = Box::leak(out.unit);
     // SAFETY: snapshot the private unit before publishing any callback or
     // global pointer. The run pins it until all run threads exit.
-    let prelink = unsafe { jit::pool_demand::prepare_startup_prelink(u, &out.callbacks) };
+    let mut prelink = unsafe { jit::pool_demand::prepare_startup_prelink(u, &out.callbacks) };
+    // Slabs have the bodies, and keep them. What they lack links where the front end attaches.
+    let later = relax_session::sync::Mutex::new(prelink.take_if(|_| jit::slab_load::runs_slabs(u)));
     if !pointers.is_empty() {
         let mut owners = SLOT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
         for (ptr, &slot) in pointers.into_iter().zip(&out.callbacks) {
@@ -1743,12 +1819,37 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
     let addr = up as usize;
     let session = sess.clone();
     let boot = std::sync::Arc::new(boot);
-    *POOL_PRESENTED.lock().unwrap() = Some(PendingPresentation { boot: boot.clone(), live: sess.options.live, unit: addr });
+    *POOL_PRESENTED.lock().unwrap() = Some(PendingPresentation { boot: boot.clone(), live: sess.options.live, unit: addr, pool_root });
+    // The launched package's own files are the likeliest first edit: a save of one before the
+    // first present, which pins the rest, patches too.
+    if sess.options.live {
+        let boot = boot.clone();
+        let _ = crate::run_threads::spawn("run-pool-pin-own", move || boot.pin_sources(Some(&own_dir)));
+    }
     u.hydrate.on_restore(std::sync::Arc::new(move || {
         let Some(gate) = gate.upgrade() else { return };
         let (boot, session, worker) = (boot.clone(), session.clone(), gate.clone());
+        let later = later.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Err(e) = crate::run_threads::spawn("run-pool-restore", move || {
             let _z = crate::zone_alloc::compiler_thread();
+            let start = Instant::now();
+            // Both before the front end attaches: once an edit moved the sources, a slot without a
+            // record has no body in the pool to bind.
+            // SAFETY: the run pins its Unit.
+            let rest = match unsafe { jit::slab_load::adopt(addr as *mut Unit) } {
+                Ok((n, rest)) => {
+                    if n != 0 { verbose!("relax slab: {n} bodies adopted in {:.2} ms", start.elapsed().as_secs_f64() * 1e3); }
+                    rest
+                }
+                Err(e) => {
+                    eprintln!("relax: the records of the slabs: {e}");
+                    return worker.mark_failed(e);
+                }
+            };
+            if let Some(task) = later.filter(|_| rest) {
+                let linked = crate::run_threads::spawn("run-pool-prelink", task).is_ok_and(|w| w.join().is_ok());
+                if !linked { eprintln!("relax pool: the whole-pool prelink failed; the rest links on demand"); }
+            }
             let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: run threads finish before the pinned unit is released.
                 unsafe { boot.hydrate(&session, addr as *mut Unit, &worker) }
@@ -2045,6 +2146,13 @@ pub(crate) mod desktop_pool_tests {
     }
 
     #[test]
+    fn precompile_publishes_beside_only_with_known_room() {
+        for (resident, room, beside) in [(0, 0, false), (0, 8, false), (7, 8, true), (8, 8, false), (9, 8, false)] {
+            assert_eq!(publishes_beside(resident, room), beside, "{resident} resident, room {room}");
+        }
+    }
+
+    #[test]
     fn desktop_pool_preflight_keeps_launch_features_separate_from_runtime_flags() {
         for option in ["--ahead", "--quiet"] {
             let args = ["--report-to", "sample.report", option, "--cfg", "first", "--no-live", "--offline", "sample",
@@ -2071,6 +2179,13 @@ pub(crate) mod desktop_pool_tests {
         std::env::set_var("RELAX_STD", checkout.path());
         checkout_std_env(workspace.to_str().unwrap());
         assert_eq!(crate::std_dir(), checkout.path());
+    }
+
+    #[test]
+    fn a_runs_flags_end_where_the_programs_arguments_begin() {
+        let args = ["--json", "app", "--features", "x", "--", "--watch", "--check"].map(String::from);
+        assert!(super::run_flag(&args, "--json"));
+        assert!(!super::run_flag(&args, "--watch") && !super::run_flag(&args, "--check"));
     }
 
     #[test]
@@ -2364,6 +2479,13 @@ pub(crate) fn program_words(argv: Option<&[Vec<u8>]>, process: Vec<Vec<u8>>) -> 
     line.iter().position(|a| a == b"--").map_or_else(Vec::new, |d| line[d + 1..].to_vec())
 }
 
+/// Whether this process's program runs O3 code alone (`makepad run`, `makepad test`). A build script and a binary a
+/// test starts run once and briefly, so their first code ends them sooner; RELAX_O3=0 asks for code
+/// below O3.
+pub fn always_o3(options: &crate::options::Options) -> bool {
+    options.tier1 && ["RELAX_BUILD_SCRIPT", "RELAX_ARG0"].iter().all(|k| std::env::var_os(k).is_none())
+}
+
 enum Invocation<'a> {
     Run,
     Harness(&'a [Vec<u8>]),
@@ -2478,8 +2600,26 @@ fn report_precompile(kind: &str, built: u64, reached: u64, lower: u64, ms: u64, 
     }
 }
 
+/// The whole coherence check while `writing` measures the program, and the first error either of
+/// them met.
+pub(crate) fn coherence_beside(u: &mut Unit, writing: &desktop::MeasuringWrite) -> Result<(), String> {
+    // Until `wait` returns, both this and the writer only read the program and its types.
+    u.tcx.check_coherence_shared(&u.prog);
+    writing.wait();
+    // The writer states declarations nothing else has: their errors wait in the type context
+    // beside the orphan ones. Overlap queries report through the session. None can be deferred
+    // past sibling adoption.
+    u.tcx.flush_errs();
+    u.flush_query_errors(false);
+    u.tcx.errors.first().or_else(|| u.errors.first()).map_or(Ok(()), |error| Err(error.clone()))
+}
+
+/// Whether the image is published beside the compiler's end: not where the resident memory is
+/// unknown (0) or the process could not get as much again.
+fn publishes_beside(resident: u64, room: u64) -> bool { resident > 0 && resident < room }
+
 fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>,
-    write: desktop::DesktopWrite, settled: Option<u64>, force: bool) -> Result<(), String> {
+    write: desktop::DesktopWrite, settled: Option<crate::check::Settled>, force: bool) -> Result<(), String> {
     // The standalone compiler can finish the current immutable pack on
     // SIGINT or SIGTERM. A forced exit leaves the last durable checkpoint.
     crate::serve_os::signals();
@@ -2487,16 +2627,14 @@ fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::ca
     let u = unit.0.as_mut();
     let workers = u.session.runtime.parse_jobs.min(makepad_cpu_budget::cores() as usize).max(1);
     let t = Instant::now();
-    u.tcx.check_coherence(&u.prog);
-    // Overlap queries report through the session, orphan checks through
-    // the type context. Neither can be deferred past sibling adoption.
-    u.flush_query_errors(false);
-    if let Some(error) = u.tcx.errors.first().or_else(|| u.errors.first()) { return Err(error.clone()); }
-    if settled.is_some() {
+    let retires = settled.is_some();
+    let writing = write.measure(settled);
+    coherence_beside(u, &writing)?;
+    if retires {
         u.tcx.queries.retire_resolutions();
         u.tcx.retain_precompile_checks(&u.prog);
     }
-    let (recorder, mut roots, recording) = write.precompile(settled)?;
+    let (recorder, mut roots, recording) = writing.finish()?;
     let mut recording = Some(recording);
     phase("desktop CodeDB inputs", t);
     pool.begin_precompile(&recorder, u, &roots, force)?;
@@ -2555,12 +2693,13 @@ fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::ca
     };
     // Certification is the last reader of the front. Retire the inline
     // cache beside it, then drop the independent inputs and compiler in
-    // parallel. Join all three before allocating the launch dictionary.
+    // parallel.
     let retire_inline = walk.finish();
     let publication = Instant::now();
     let total = o3 + fallback;
-    let t = crate::pool::scope(|scope| {
-        scope.spawn(retire_inline);
+    let _slabs = pool.slabs_end();
+    let (t, retired, encoded, published, installed) = crate::pool::scope(|scope| {
+        let inline = scope.spawn(retire_inline);
         let retire_inputs = pending.certify_precompile()?;
         // A pass that ends on moved sources before certification starts
         // again under the same progress report.
@@ -2569,34 +2708,49 @@ fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::ca
         verbose!("relax precompile: owner {}", crate::owner::sites_summary(8));
         report("phase", "Publishing FastPage");
         let t = Instant::now();
-        scope.spawn(retire_inputs);
+        let inputs = scope.spawn(retire_inputs);
+        let publish = move || {
+            if inputs.join().is_err() { return Err("retiring the desktop inputs panicked".to_string()); }
+            let mut image = pending.finish()?;
+            use jit::pool_demand::cohort;
+            let observed = cohort::load_symbols(&cohort::path(&crate::dirs::relax_dir(), &image.recipe.seal.key));
+            if !observed.is_empty() { image.set_startup_cohort(&observed)?; }
+            if (image.functions.len() + image.checked.packed_count()) as u64 != total {
+                return Err("desktop body count changed".to_string());
+            }
+            crate::memstat::print("precompile dictionary", &[]);
+            verbose!("relax precompile: {} slots in the direct launch graph", image.recipe.order.len());
+            let encoded = t.elapsed();
+            let installed = pool.publish_desktop(image)?;
+            Ok((encoded, t.elapsed(), installed))
+        };
+        // The certified image holds nothing of the compiler, so it is published beside the
+        // compiler's end where the process can still get as much memory as it has. Elsewhere the
+        // compiler's pages go back before the launch dictionary is allocated.
+        let room = jit::available_ram().unwrap_or(0).min(crate::unit_cache::worker_headroom());
+        let publish = if publishes_beside(crate::memstat::resident(), room) { Ok(scope.spawn(publish)) } else { Err(publish) };
         drop(unit);
         jit::drop_compile_memos();
         relax_types::tcx::drop_process_memos();
         crate::program::drop_shared_std();
         crate::pack::release_resident();
-        Ok::<_, String>(t)
+        if inline.join().is_err() { return Err("retiring the inline cache panicked".to_string()); }
+        crate::zone_alloc::compiler_hand_back_idle();
+        crate::memstat::print("precompile frozen", &[]);
+        let retired = t.elapsed();
+        scope.spawn(crate::memstat::trim);
+        let (encoded, published, installed) = match publish {
+            Ok(job) => job.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(publish) => publish(),
+        }?;
+        Ok::<_, String>((t, retired, encoded, published, installed))
     })?;
-    crate::memstat::release_unused_heap_pages();
-    crate::memstat::print("precompile frozen", &[]);
-    let retired = t.elapsed();
-    let mut image = pending.finish()?;
-    use jit::pool_demand::cohort;
-    let observed = cohort::load_symbols(&cohort::path(&crate::dirs::relax_dir(), &image.recipe.seal.key));
-    if !observed.is_empty() { image.set_startup_cohort(&observed)?; }
-    if (image.functions.len() + image.checked.packed_count()) as u64 != total {
-        return Err("desktop body count changed".to_string());
-    }
-    crate::memstat::print("precompile dictionary", &[]);
-    verbose!("relax precompile: {} slots in the direct launch graph", image.recipe.order.len());
-    let encoded = t.elapsed();
-    let installed = pool.publish_desktop(image)?;
-    let installed_at = t.elapsed();
     if recorder.has_pending() { return Err("desktop pool refused precompiled bodies".into()); }
     phase("FastPage", t);
+    let collecting = Instant::now();
     let reclaimed = pool.collect_precompile()?;
     verbose!("relax precompile: publication ms certify {}, retire {}, encode {}, install {}, collect {}",
-        t.duration_since(publication).as_millis(), retired.as_millis(), (encoded - retired).as_millis(), (installed_at - encoded).as_millis(), (t.elapsed() - installed_at).as_millis());
+        t.duration_since(publication).as_millis(), retired.as_millis(), encoded.as_millis(), (published - encoded).as_millis(), collecting.elapsed().as_millis());
     verbose!("relax precompile: reclaimed {reclaimed} bytes");
     emit("o3_done", o3, total, fallback, reused);
     if !QUIET.load(Ordering::Relaxed) {
@@ -2619,8 +2773,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let mut force_precompile = precompile && std::env::var_os("MAKEPAD_FORCE_PRECOMPILE").is_some_and(|v| v == "1");
     let argv = if let Invocation::Harness(args) = invocation { Some(args) } else { None };
     let boot_start = std::time::SystemTime::now();
-    // Restore before resolution so a failed replacement compile is a JIT verdict too.
-    if crate::run_end::run_input("RELAX_JIT_RECOVERY").is_some() {
+    // Restore before resolution so a failed replacement compile is a JIT verdict too. A precompile
+    // pass before the program's run leaves the record to that run.
+    if !precompile && crate::run_end::run_input("RELAX_JIT_RECOVERY").is_some() {
         crate::hot_failure::enable();
         crate::hot_failure::restore();
     }
@@ -2669,10 +2824,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
     }
     jit::set_ahead_level(sess.runtime.ahead);
-    jit::set_ahead_o3(sess.runtime.ahead_o3);
-    // a build script's run (unitgraph.rs: RELAX_BUILD_SCRIPT) inherits an O3-only parent's
-    // environment, and runs once: its first code at O1 ends it sooner
-    jit::set_o3_only(sess.runtime.o3_only && std::env::var_os("RELAX_BUILD_SCRIPT").is_none());
     jit::pool_demand::set_prelink_all(std::env::var_os("RELAX_PRELINK_ALL").is_some_and(|v| v == "1"));
     let mut entries: Vec<String> = Vec::new();
     // `--exports a,b`: compile (and publish the addresses of) the `#[no_mangle]` / `#[export_name]`
@@ -2703,6 +2854,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let mut harness = false;
     let mut self_exec = false;
     let mut live_tests = false;
+    let mut serve_tests = false;
     let mut test_restart = None;
     let mut plain_test = false;
     let mut subject: Option<String> = None;
@@ -2716,19 +2868,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
             "--offline" | "--frozen" => cargo_flags.push(args[i].clone()),
             "--force" if precompile => force_precompile = true,
-            // how much is compiled ahead of the program's calls (jit::AheadPolicy); the
-            // environment carries it to processes this one starts
-            // run-ahead O3 (jit.rs): spare cores build what the program can reach at O3
-            "--ahead" => {
-                jit::set_ahead_o3(true);
-                std::env::set_var("RELAX_AHEAD_O3", "1");
-            }
-            // O3-only (optimize.rs o3_always): every fn's first code, a live edit's rebuild
-            // included, is its O3 build; the environment carries it to processes this one starts
-            "--o3-only" => {
-                jit::set_o3_only(true);
-                std::env::set_var("RELAX_O3_ONLY", "1");
-            }
+            // what every program's run does (always_o3)
+            a if a == "--ahead" || a == "--o3-only" || a.starts_with("--ahead=") => {}
             // a warm launch links its whole precompiled pool before entry, under the boot
             // progress: nothing links on demand after the first frame (pool_demand::prelink_all)
             a if a.starts_with("--prelink=") => {
@@ -2739,16 +2880,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 jit::pool_demand::set_prelink_all(true);
                 std::env::set_var("RELAX_PRELINK_ALL", "1");
             }
-            a if a.starts_with("--ahead=") => match crate::options::AheadLevel::parse(&a[8..]) {
-                Some(l) => {
-                    jit::set_ahead_level(l);
-                    std::env::set_var("RELAX_AHEAD", l.name());
-                }
-                None => {
-                    eprintln!("relax: --ahead=<level> wants minimal, balanced, aot-max or aot-min");
-                    return 2;
-                }
-            },
             "--harness" => {
                 harness = true;
                 HARNESS_RUN.store(true, Ordering::Release);
@@ -2761,6 +2892,15 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 i += 1;
             }
             "--live" => live_tests = true,
+            // `makepad test --serve`'s resident run (test_serve.rs): a live test session whose
+            // edits come with its requests
+            a if a.starts_with(crate::test_serve::FLAG) => {
+                if let Err(e) = crate::test_serve::start(&a[crate::test_serve::FLAG.len()..]) {
+                    eprintln!("relax test: {e}");
+                    return 2;
+                }
+                (live_tests, serve_tests) = (true, true);
+            }
             "--harness-restart" if i + 1 < args.len() => {
                 i += 1;
                 test_restart = Some(args[i].as_str());
@@ -2901,6 +3041,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if precompile && (check || watch || harness || plain_test || live_tests || selftest || !entries.is_empty() || !export_names.is_empty()) {
         return precompile_failed("expected a desktop package and its Cargo flags");
     }
+    let o3_only = sess.runtime.o3_only && always_o3(&driver_options)
+        && !(precompile || check || watch || selftest || self_exec) && export_names.is_empty();
+    jit::set_o3_only(o3_only);
     let boundary_options = boundary.as_ref().is_some_and(|b| b.len() == 1 && b[0] == "options");
     let boundary_target = (boundary_options && crate::cfg::CfgSet::host(sess, &[]).triple() != crate::cfg::CfgSet::machine(sess, &[]).triple())
         .then(|| crate::cfg::CfgSet::host(sess, &[]).triple());
@@ -2925,7 +3068,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let test_startup = oneshot_test && std::env::var_os("RELAX_TEST_O3").is_none_or(|v| v != "1");
     // Checks and warm prelinking can install code before the harness enters main.
     TEST_HARNESS_MODE.store(test_startup, Ordering::Relaxed);
-    let test_save = live_tests.then(|| crate::reload::host::TestSave::at_boot(boot_start));
+    let test_save = (live_tests && !serve_tests).then(|| crate::reload::host::TestSave::at_boot(boot_start));
     if live_tests {
         if let Err(e) = crate::harness::live::start(test_restart) {
             eprintln!("relax test: {e}");
@@ -2962,6 +3105,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         driver_options.live = true;
     }
     LIVE_SESSION.store(driver_options.live, Ordering::Release);
+    jit::set_promotes(driver_options.live && !live_tests && !precompile && !crate::coverage::on() && !cfg!(feature = "makepados")
+        && driver_options.tier1 && driver_options.bounded_straight().is_some() && !relax_backend::stats::opt_off(&driver_options, "-hotpromote"));
     EDITS_PUSHED.store(driver_options.live && store_live, Ordering::Release);
     // a live run parks a call of code that does not compile until a live edit fixes it (jit.rs
     // PARK_COMPILE_ERRORS); a test, a check and a run nothing can patch keep the error fatal
@@ -3016,7 +3161,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     driver_options.post_mono = check && std::env::var("RELAX_CHECK_BUILD").is_ok_and(|v| v == "1");
     driver_options.source_eager = target_cache || eager_sources(watch, sess.runtime.lazy_verify);
     // kept: the session is process state (the program's threads hold it)
-    let frozen = crate::zone_alloc::kept_with(|| std::sync::Arc::new(crate::Session { options: driver_options.clone(), runtime: sess.runtime.clone() }));
+    let runtime = crate::options::RuntimeOptions { o3_only, ..sess.runtime.clone() };
+    let frozen = crate::zone_alloc::kept_with(|| std::sync::Arc::new(crate::Session { options: driver_options.clone(), runtime }));
     let sess = &frozen;
     let options = &sess.options;
     let runtime = &sess.runtime;
@@ -3110,7 +3256,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             pre = Vec::new();
             while let Some(w) = words.next() {
                 if w == "--harness-restart" { words.next(); }
-                else if w != "--live" { pre.push(w); }
+                else if w != "--live" && !w.starts_with(crate::test_serve::FLAG) { pre.push(w); }
             }
         }
         pre[0] = exe.display().to_string();
@@ -4344,7 +4490,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // unit up front so constant initializers reuse and record KIND_CONST entries instead of
         // re-evaluating every constant on each warm check, and std check reuses the open cache.
         let lent_for_check = !selftest && u.cache.is_none()
-            && (boot_cache.is_some() || reuse.is_none())
+            && (boot_cache.is_some() || reuse.as_ref().is_none_or(|r| r.hits() < r.crates()))
             && match boot_cache.take().map(Ok).or_else(|| {
                 crate::cache::mode_from_env(options)
                     .filter(|&m| m != crate::cache::Mode::Verify)
@@ -4532,8 +4678,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
 
     let t = Instant::now();
-    let ahead = jit::ahead_policy().last_run;
-    let fn_defs = if legacy && ahead { startup_defs(&prog, &format!("{}/startup/{}.startup", target_dir, package)) } else { Vec::new() };
     // `main` lives at the root of the root crate (find_main)
     let root_crate = root;
     crate::layout::set_root_crate(root_crate);
@@ -4811,9 +4955,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     // after the cache is open: a validated warm start with the program's clean verdict stored skips the check
     crate::owner::call(crate::owner::Class::Program, || jit::start_background_coherence(&u));
-    *STARTUP_PATH.lock().unwrap() = if legacy {
-        crate::zone_alloc::kept_with(|| format!("{}/startup/{}.startup", target_dir, package))
-    } else { String::new() };
     if let Ok(p) = crate::zone_alloc::kept_with(|| std::env::var("RELAX_REPORT")) {
         *REPORT_PATH.lock().unwrap() = p;
     }
@@ -4938,7 +5079,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 s.prelink_rekeyed, ms(s.prelink_check_ns), s.prelink_changed + s.prelink_failed + s.prelink_had_code, s.prelink_changed, s.prelink_failed, s.prelink_had_code);
         }
     }
-    if !test_startup { unsafe { jit::spec_seed_manifest(up) }; }
     for (a, before) in crate::owner::MAIN_ACC.iter().zip(acc_before) {
         let now = a.load(Ordering::Relaxed);
         a.fetch_sub(now.saturating_sub(before).min(now), Ordering::Relaxed);
@@ -4948,15 +5088,26 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     crate::mainprof::start();
     MAIN_START_WALL.store(jit::wall_ns(), Ordering::Relaxed);
-    if ahead {
-        start_ahead(up, fn_defs);
-    }
     let mut domain_inputs = None;
+    #[cfg(unix)]
+    let mut served_sources = None;
     // a live session: hot reload of the program's own sources (reload.rs); none for store sources
     if crate::layout::LIVE_SESSION.load(Ordering::Relaxed) {
         // the app domain this boot starts takes the same inputs (handoff below)
         let inputs = live_inputs.map(crate::reload::PendingInputs::finish);
         domain_inputs = if HAL_RUN.load(Ordering::Acquire) { inputs.as_ref().map(crate::zone_alloc::kept_clone) } else { None };
+        #[cfg(unix)]
+        if serve_tests {
+            // (its requests look at the sources: no watcher)
+            let scripts = g.script_inputs.iter().filter_map(|(krate, i)| match i {
+                unitgraph::ScriptInput::Path { path, .. } | unitgraph::ScriptInput::Package { path, .. } => Some((path.clone(), g.env[*krate].iter().any(|(k, _)| k == "RELAX_SRC_STAMP"))),
+                unitgraph::ScriptInput::Environment { .. } => None,
+            }).filter(|(p, _)| !p.contains("/.cargo/registry/") && !p.contains("/.cargo/git/")).collect::<std::collections::BTreeSet<_>>();
+            served_sources = Some(unsafe { crate::reload::TestSync::new(up, inputs.unwrap_or_default(), scripts.into_iter().collect(), boot_start) });
+        } else {
+            crate::reload::start_watcher(up, inputs.unwrap_or_default());
+        }
+        #[cfg(not(unix))]
         crate::reload::start_watcher(up, inputs.unwrap_or_default());
     }
     if !HARNESS_RUN.load(Ordering::Acquire) && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() {
@@ -5169,6 +5320,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             let is_test_target = units.units.iter().any(|u| &u.src_path == p && u.kind.iter().any(|k| k == "test"));
             if is_test_target { rel.to_string() } else { format!("unittests {rel}") }
         };
+        #[cfg(unix)]
+        if let Some(sources) = served_sources {
+            return unsafe { crate::test_serve::serve(u, up, root, &label(subject_ci), sources) };
+        }
         let code = crate::harness::run(u, up, &[(label(subject_ci), root)]);
         let code = crate::check::finish_test_deps(code);
         flush_errors(true);
@@ -5921,60 +6076,6 @@ pub(crate) fn find_main(prog: &crate::program::Program, root: u32) -> Option<Def
     }
 }
 
-/// Non-generic fns listed (by def path) in the previous run's startup file, in order.
-fn startup_defs(prog: &crate::program::Program, path: &str) -> Vec<DefId> {
-    let list = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    // A path names one fn only when no other fn has it: the methods of different impls share
-    // theirs (`core::sync::atomic::::store` is every atomic type's), and a generic impl's
-    // method compiled with no type arguments does not normalize (aot warm runs: 63 internal
-    // compiler errors in the ahead worker). Ambiguous paths are left to the program's calls.
-    let mut by_path: std::collections::HashMap<String, Option<DefId>> = std::collections::HashMap::new();
-    for (i, d) in prog.defs.iter().enumerate() {
-        if matches!(d.kind, DefKind::Fn | DefKind::AssocFn) {
-            by_path.entry(prog.def_path(DefId(i as u32))).and_modify(|e| *e = None).or_insert(Some(DefId(i as u32)));
-        }
-    }
-    let mut out = Vec::new();
-    for l in list.lines() {
-        if let Some(Some(d)) = by_path.get(l.trim()) {
-            out.push(*d);
-        }
-    }
-    out
-}
-
-/// Ahead-of-call compilation on a worker (`--ahead=aot-max|aot-min`): the previous run's startup functions, in
-/// order, at worker priority. Compiles serialize with lazy compiles on the owner thread, so the
-/// worker overlaps with the program's own execution, not with its compiles.
-fn start_ahead(up: *mut Unit, defs: Vec<DefId>) {
-    let upn = up as usize;
-    { let _k = crate::zone_alloc::kept();
-    let _ = crate::run_threads::spawn("run-ahead", move || { let _z = crate::zone_alloc::compiler_thread();
-        makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
-        let up = upn as *mut Unit;
-        let t = Instant::now();
-        let mut n = 0;
-        for d in defs {
-            let _job = jit::compile_job();
-            let (id, done) = crate::owner::call(crate::owner::Class::Program, || {
-                let id = unsafe { (&mut *up).fn_id(FnKey::Inst(d, Vec::new())) };
-                let done = unsafe { (&*up).fns[id as usize].is_compiled() };
-                (id, done)
-            });
-            if !done {
-                let _origin = crate::clock::origin("fncost-ahead");
-                unsafe { jit::compile_slot(up, id) };
-                n += 1;
-            }
-        }
-        verbose!("relax: ahead worker compiled {} fns in {:.0} ms (t={:.0} ms)", n, t.elapsed().as_secs_f64() * 1e3, crate::clock::ms_since_start());
-    });
-    }
-}
-
 /// The compile errors this process reported, by `reported_key`: a failed build's stub install and
 /// the run's flushes (each error once), the background check (typeck_bg.rs), and the launcher
 /// report of a compile error a test met (jit.rs rt_catch_panic; its own key space).
@@ -6009,6 +6110,19 @@ pub(crate) fn note_failed_body(name: &str) {
         let _k = crate::zone_alloc::kept();
         v.push(name.to_string());
     }
+}
+
+/// Code of this run did not compile: its errors are printed once in a process.
+#[cfg(unix)]
+pub(crate) fn bodies_failed() -> bool {
+    ERRORS_SEEN.load(Ordering::Relaxed) != 0 || !FAILED_BODIES.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
+/// The compile errors a test run met, as its end prints them.
+#[cfg(unix)]
+pub(crate) fn run_errors() {
+    flush_errors(true);
+    failed_bodies_line();
 }
 
 /// A test run's last line about its compile errors (each printed in full when it happened): the
@@ -6137,20 +6251,16 @@ static SETTLE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Armed when `app check` finishes before the first present (or during a UI burst) so the monitor
 /// runs an early settle right after startup presents instead of waiting for 1 s quiet / 5 s trickle.
 static APP_CHECK_SETTLE_DUE: AtomicBool = AtomicBool::new(false);
-/// Monotonic counter incremented after each successful `try_settle` finishes its allocator trim.
-static SETTLE_COMPLETED: AtomicU64 = AtomicU64::new(0);
 /// Armed when `typeck_bg` finishes so `run-monitor` flushes queued verdicts promptly
 /// even if JIT compile counts have stopped changing.
 static TYPECK_BG_FLUSH_DUE: AtomicBool = AtomicBool::new(false);
 /// Queued background verdicts that make a mid-run write due while compiles go on (`verdicts_flush_due`).
 const VERDICT_FLUSH_BATCH: usize = 64;
 /// Tracked resident bytes, LRU epoch, and cached `RELAX_PREP_SHARED_MB` override for `jit::optimize`
-/// (`PREP_SHARED` & `COUNTED_COPIES`), kept here so `run::reset_statics` resets them cleanly.
+/// (`PREP_SHARED`), kept here so `run::reset_statics` resets them cleanly.
 pub(crate) static PREP_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PREP_SHARED_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PREP_SHARED_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
-pub(crate) static COUNTED_COPIES_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static COUNTED_COPIES_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST_PRESENT_WALL: AtomicU64 = AtomicU64::new(0);
 /// A domain's first frame re-arms settlement even when its code was already installed.
 static DOMAIN_PRESENT_WALL: AtomicU64 = AtomicU64::new(0);
@@ -6221,10 +6331,8 @@ pub fn settle() {
     monitor_wake();
 }
 
-/// Number of completed `try_settle` cycles whose allocator trim has finished.
-pub(crate) fn settle_completed() -> u64 {
-    SETTLE_COMPLETED.load(Ordering::Acquire)
-}
+/// How long a settle that holds back the front's readers waits for the owner to take it.
+const SETTLE_OWNER_MS: u64 = 100;
 
 /// Retires transient type-side query/solver caches during or right after cold `app check`,
 /// immediately yielding if a foreground `Program` request or collected capture is active so
@@ -6245,9 +6353,10 @@ pub(crate) fn retire_app_check(up: *mut Unit, trim: bool) -> Option<(usize, usiz
         crate::lifeline::beat();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let retired = crate::owner::call(crate::owner::Class::Program, || unsafe {
+    // (withdrawn as try_settle's)
+    let retired = crate::owner::call_within(crate::owner::Class::Program, SETTLE_OWNER_MS, || unsafe {
         jit::retire_type_side_unless(up, 20)
-    });
+    }).flatten();
     drop(_waiting);
     if let Some((values, entries)) = retired {
         if trim && (values > 0 || entries > 0) {
@@ -6312,7 +6421,7 @@ const MONITOR_QUIET: u32 = 50;
 /// What the monitor's duties follow: when none of it changes, there is nothing to do soon.
 fn monitor_activity() -> [u64; 10] {
     [
-        jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1],
+        jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed),
         jit::reclaim_generation(),
         jit::demand_compiled(),
         FIRST_PRESENT_WALL.load(Ordering::Relaxed),
@@ -6446,8 +6555,10 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         crate::lifeline::beat();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    // a front write: structural work, a program-class request (rule I-PUB: no publish)
-    let Some(Some((drops, pending, spill, at, landmark, retired))) = Some(crate::owner::call(crate::owner::Class::Program, || {
+    // a front write: structural work, a program-class request (rule I-PUB: no publish). Withdrawn
+    // when the owner is not free soon: a live patch there waits for its fronts on other threads,
+    // which give way for as long as this writer waits.
+    let Some(Some((drops, pending, spill, at, landmark, retired))) = crate::owner::call_within(crate::owner::Class::Program, SETTLE_OWNER_MS, || {
         // A request already in the owner queue can outlive the window.
         // The exit writer needs the compiler tables for its final calls.
         if jit::QUIT_SEEN.load(Ordering::Acquire) { return None; }
@@ -6474,7 +6585,7 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
             format!("{what} +{:.0} ms", jit::wall_ns().saturating_sub(present) as f64 / 1e6)
         };
         Some((drops, pending, spill, at, landmark, retired))
-    })) else { return false };
+    }) else { return false };
     // a retire refused (a reader that does not stop got in first) frees nothing to trim: the next
     // tick settles again
     let trim = trim && retired.is_some();
@@ -6485,7 +6596,6 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         let before = crate::memstat::process_rss();
         let trim_start = Instant::now();
         if trim { crate::zone_alloc::compiler_hand_back_idle(); crate::memstat::trim(); crate::pack::release_resident(); }
-        if retired.is_some() { SETTLE_COMPLETED.fetch_add(1, Ordering::Release); }
         let trim_ms = trim_start.elapsed().as_secs_f64() * 1e3;
         let after = crate::memstat::process_rss();
         crate::boot_stats::settle_done(before.0, after.0);
@@ -6677,7 +6787,7 @@ impl StartupWorker {
 }
 
 /// One optional promotion after the startup graph and settle tiers drain.
-/// The settle sweep increments its round before issuing the O2 jobs on
+/// The settle sweep increments its round before issuing its builds on
 /// the owner. Confirm the empty queues on the next monitor pass.
 #[derive(Default)]
 enum StartupCheckpoint {
@@ -6748,7 +6858,7 @@ impl PoolStartup {
     }
 
     fn progress(&self) -> (u64, u64) {
-        // Includes first-code builds held by run-ahead even when they
+        // Includes first-code builds held by a worker even when they
         // did not lead to an optimized candidate.
         let direct = self.worker.as_ref().map_or(0, |w| w.state.pending.load(Ordering::Acquire));
         (jit::COMPILED_FNS.load(Ordering::Relaxed), crate::postframe::ahead_progress().1 + direct)
@@ -6813,14 +6923,12 @@ impl PoolStartup {
                 if self.worker.is_some() && !calls.is_empty() {
                     // Keep direct calls ahead of their speculative helpers
                     // in each bounded turn. A helper queued on the shared
-                    // workers can otherwise wait for all settle-tier work.
+                    // workers can otherwise wait for all their other work.
                     calls.sort_by_key(|&id| !work.direct(id));
                     let batch = jit::PoolSeed::reserve(u, &calls);
                     (batch.len(), batch)
                 } else {
-                    // SAFETY: the owner holds the pinned resident, and
-                    // these calls came from this unit's code.
-                    if !calls.is_empty() { unsafe { jit::spec_seed(u, &calls); } }
+                    for seed in jit::PoolSeed::reserve(u, &calls) { seed.defer(); }
                     (calls.len(), Vec::new())
                 }
             });
@@ -6854,7 +6962,7 @@ impl PoolStartup {
         if self.roots_closed { return true; }
         if crate::postframe::image_window_open() { return false; }
         let (queued, active) = jit::live_tier_queues();
-        let o3 = (queued[1] + active[1]) as u64;
+        let o3 = (queued + active) as u64;
         let done = jit::o3_finished();
         let (built, ahead) = { let calls = self.calls(); (calls.completed(), calls.pending()) };
         let (direct_done, direct) = self.worker.as_deref().map_or((0, 0), StartupWorker::progress);
@@ -7022,7 +7130,6 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         // (wall ns, the UI thread's JIT wait ns so far) per tick: its waits over the last
         // RECORD_UI_WINDOW_NS, which the warm record's pass waits on
         let mut ui_marks: std::collections::VecDeque<(u64, u64)> = std::collections::VecDeque::new();
-        let mut teardown_started = false;
         let recording = pool_session().filter(|s| s.recording.get().is_some() && !jit::test_harness_mode());
         let mut recorded = false;
         let presents = recording.as_ref().and_then(|s| s.recording.get()).is_some_and(|r| r.presents());
@@ -7054,9 +7161,6 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             if now == activity { still = still.saturating_add(1) } else { (activity, still) = (now, 0) }
             crate::lifeline::beat();
             jit::poll_settled();
-            // a restored body ran hot without the front: its O3 build needs it (rule I-CALL: the
-            // program thread only noted it)
-            if hydrate.request_if_hot() { verbose!("relax pool: a hot restored body requests the front for O3"); }
             if !reported_present && jit::FIRST_PRESENT.load(Ordering::Acquire) {
                 reported_present = true;
                 if let Some(ms) = crate::inspect::snapshot::first_present_ms() {
@@ -7116,7 +7220,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     mem_snapshot = None;
                 }
             }
-            let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1];
+            let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed);
             let compiled = n != mid_seen;
             if compiled {
                 mid_seen = n;
@@ -7134,7 +7238,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             // the warm record (manifest, front graph, collected program) is written as soon
             // as its pieces are ready after the first present (a program that never presents:
             // once its startup went quiet, jit::live_startup_done), not after seconds of quiet
-            // (a cold run compiles O2 code for long after it): users close apps quickly, and
+            // (a cold run compiles O3 code for long after it): users close apps quickly, and
             // a killed run that wrote nothing left every relaunch unrestored. At most once a
             // second; the collected program's encode makes a unit call only when free.
             // A one-shot suite writes its warm record at exit so capture does not compete with tests.
@@ -7219,17 +7323,6 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     }
                 }) {
                     verbose!("relax pool: background write unavailable ({e}), retaining the pending records");
-                }
-            }
-            // the program's teardown is built ahead once the first frame has been up for 1 s (a
-            // program that never presents: 1 s after its quiet start) (jit::prepare_teardown): a
-            // quit then runs it instead of compiling it
-            let presented = jit::started_ns();
-            if ready && !teardown_started && presented != 0 && jit::wall_ns().saturating_sub(presented) >= 1_000_000_000 {
-                teardown_started = true;
-                let up = unsafe { RUN_UNIT };
-                if !up.is_null() {
-                    unsafe { jit::prepare_teardown(up) };
                 }
             }
             let _job = jit::compile_job();
@@ -7397,7 +7490,6 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 else if crate::cache::front_graph_pending() { Some("front graphs are pending") }
                 else if crate::typeck_bg::running() { Some("the background type check is running") }
                 else if mid_busy.load(Ordering::SeqCst) { Some("a mid-run cache write is running") }
-                else if !teardown_started { Some("the teardown is not scheduled") }
                 else if jit::QUIT_SEEN.load(Ordering::Relaxed) { Some("the run is quitting") }
                 else { None };
             if let Some(why) = rebuild_block.filter(|w| !w.is_empty()) {
@@ -7458,7 +7550,6 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             }
             // speculative results nobody called within the TTL go (memory: jit::expire_spec)
             jit::expire_spec(options);
-            jit::aot_drain();
             jit::ahead_complete_tick();
             // recorded disk-cache entries are written out as they pile up, not held to the exit
             { let _s = crate::inspect::timeline::span("run-monitor cache spill"); spill_cache(); }
@@ -7493,7 +7584,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 crate::zone_alloc::domain::densify_all(64);
             }
             if runtime.mem_trim && burst_at.elapsed() >= std::time::Duration::from_secs(5) {
-                let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1];
+                let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed);
                 if n != burst_seen {
                     burst_seen = n;
                     crate::zone_alloc::burst_trim();
@@ -7582,8 +7673,6 @@ extern "C" fn at_exit() {
         verbose!("relax quit: {} lazy compiles after the quit request, {:.0} ms",
             jit::QUIT_COMPILES[0].load(Ordering::Relaxed), jit::QUIT_COMPILES[1].load(Ordering::Relaxed) as f64 / 1e6);
     }
-    // (here, not in the run summary: every exit passes this point)
-    verbose!("relax: {}", jit::o2_drop_census());
     finish_run("exit", EXIT_SUMMARY.get().and_then(|exit| exit.code.get().copied()));
     // the run's exit work is done: its endpoint's socket and discovery file go now. Their own
     // atexit cleanup was registered before this handler, so it runs after it and after every exit
@@ -8046,8 +8135,9 @@ pub(crate) unsafe extern "C" fn relax_confine_roots(out: *mut u8, cap: usize) ->
 /// The app's own shutdown starts (it quit, its last window closed, a remote quit: platform
 /// cx.rs): the quit is marked from here, and the quit write starts, as for a signal.
 pub(crate) extern "C" fn relax_quit_started() {
-    // a child app of a window manager (a domain with a parent) quitting is not the run's end
-    if crate::domain::current_app_domain().and_then(crate::domain::info).is_some_and(|i| i.parent.is_some()) {
+    // a child app of a window manager (a domain with a parent) quitting is not the run's end, nor
+    // is an app of which the host has another run take over
+    if crate::domain::current_app_domain().is_some_and(|id| crate::domain::replaced(id) || crate::domain::info(id).is_some_and(|i| i.parent.is_some())) {
         return;
     }
     quit_mark();
@@ -8813,7 +8903,6 @@ fn summary_inner(why: &str) {
         if why != "stats" {
             {
                 let u = unsafe { &mut *up };
-                jit::record_queued_at_exit(u);
                 u.flush_cache_records();
             }
             if pool_session().is_some() {
@@ -8922,7 +9011,6 @@ fn summary_inner(why: &str) {
                     "relax cache: {} hits, {} misses, {} link failures, {} refused by their dependency certificate (per-item cpu: body digests {:.1} ms, certificates written {:.1} ms, checked {:.1} ms) (link {:.1} ms wall with the lock; by speculative workers {} hits {:.1} ms), {} recorded ({} in a wider crate's store, {} made from the program's {} sealed crates alone; shared stores: {} recorded, {} linked, {} kept out by a late input; {} not recorded for the checkout's path in their data), {} not storable {:?}; written {:?} in {:.1} ms",
                     st.hits, st.misses, st.link_fail, st.cert_rejects, st.body_ns as f64 / 1e6, st.cert_write_ns as f64 / 1e6, st.cert_check_ns as f64 / 1e6, st.link_ns as f64 / 1e6, st.spec_hits, st.spec_link_ns as f64 / 1e6, st.recorded, st.wider_store, st.sealed_records, st.sealed_crates, st.shared_records, st.shared_hits, st.shared_kept_out, st.checkout_text, st.unencodable, c.why_unencodable, r, t.elapsed().as_secs_f64() * 1e3
                 );
-                verbose!("{}", jit::install_ahead_line());
                 if let Some(s) = crate::front::summary() {
                     verbose!("{}", s);
                 }
@@ -9003,8 +9091,8 @@ fn summary_inner(why: &str) {
             if built > 0 || n[0] > 0.0 {
                 let dropped = jit::spec_drops_summary();
                 verbose!(
-                    "relax: pipelined compile: callers front {:.0} ms locked, back {:.0} ms unlocked, relock wait {:.0} ms, in-flight waits {:.0} ms; speculative {} built ({} called, {} unused; {} expired after RELAX_SPEC_TTL_MS, {:.0} MB freed{}), workers front {:.0} ms back {:.0} ms, {} cold calls skipped{}",
-                    n[0], n[1], n[2], n[3], built, used, built - used, jit::SPEC_EXPIRED[0].load(Ordering::Relaxed), jit::SPEC_EXPIRED[1].load(Ordering::Relaxed) as f64 / 1048576.0, if dropped.is_empty() { String::new() } else { format!("; dropped: {dropped}") }, n[4], n[5], jit::SPEC_COLD_SKIPPED.load(Ordering::Relaxed), if jit::spec_hot_only(options) { " (fall-through only)" } else { "" }
+                    "relax: pipelined compile: callers front {:.0} ms locked, back {:.0} ms unlocked, relock wait {:.0} ms, in-flight waits {:.0} ms; speculative {} built ({} called, {} unused; {} expired after RELAX_SPEC_TTL_MS, {:.0} MB freed{}), workers front {:.0} ms back {:.0} ms",
+                    n[0], n[1], n[2], n[3], built, used, built - used, jit::SPEC_EXPIRED[0].load(Ordering::Relaxed), jit::SPEC_EXPIRED[1].load(Ordering::Relaxed) as f64 / 1048576.0, if dropped.is_empty() { String::new() } else { format!("; dropped: {dropped}") }, n[4], n[5]
                 );
             }
         }
@@ -9024,7 +9112,6 @@ fn summary_inner(why: &str) {
             verbose!("relax: O3 candidate takes: {}", jit::cand_skip_summary());
             verbose!("relax: build trees off the owner (one body per take): {}", jit::tree_summary());
             verbose!("relax: O1 inline candidates by callee RIR (callers baseline/O1/full): {}", jit::inline_state_summary());
-            verbose!("relax: provisional bodies (pending slots): {}", jit::provisional_summary());
             verbose!("relax: fronts off the owner by job: {}", jit::prefront_site_summary());
             verbose!("relax: O3 install records on the owner: {}x {:.0} ms", jit::O3_INSTALL_REC[0].load(std::sync::atomic::Ordering::Relaxed), jit::O3_INSTALL_REC[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
             verbose!("relax: O3 owner cpu by part: {}", jit::o3_owner_summary());
@@ -9080,7 +9167,7 @@ fn summary_inner(why: &str) {
                         let class = match (r.behind, r.behind_own) { (0, 1) => "own-rt", (0, 2) => "own-consts", (0, 3) => "own-leftout", (0, _) => "idle", (c, _) => crate::owner::CLASS_NAMES.get(c as usize - 1).copied().unwrap_or("?") };
                         let site = r.behind_site.map_or("-".to_string(), |s| format!("{}:{}", s.file().rsplit('/').next().unwrap_or(s.file()), s.line()));
                         let from = if r.behind_from == 0 { "-".to_string() } else { crate::os::thread::name(r.behind_from).replace(' ', "~") };
-                        format!(" front {:.3} {:.3} {:.3} {:.3} prep {} {} {} back {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} epoch {} {} born {:.3} lowered {:.3} by {} lins {} taken {:.3} take {:.3} {:.3} behind {:.3} {} {} {} gap {:.3} {:.3} {:.3} {:.3} {:.3} fin {:.3} {:.3} {:.3} {:.3} inst {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} prest {:.3} {:.3} aft {:.3} {:.3} {:.3}",
+                        format!(" front {:.3} {:.3} {:.3} {:.3} prep {} {} {} back {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} epoch {} {} born {:.3} lowered {:.3} by {} lins {} taken {:.3} take {:.3} {:.3} behind {:.3} {} {} {} gap {:.3} {:.3} {:.3} {:.3} {:.3} fin {:.3} {:.3} {:.3} {:.3} inst {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} prest {:.3} {:.3} aft {:.3} {:.3}",
                             ms(r.front[0]), ms(r.front[1]), ms(r.front[2]), ms(r.front[3]), r.prep[0], r.prep[1], r.prep[2],
                             ms(r.back[0]), ms(r.back[1]), ms(r.back[2]), ms(r.back[3]), ms(r.back[4]), ms(r.back[5]), ms(r.back[6]), r.epoch[0], r.epoch[1],
                             at(born.get(r.slot as usize).copied().unwrap_or(0)), at(l.0), l.1, l.2, at(l.3),
@@ -9088,7 +9175,7 @@ fn summary_inner(why: &str) {
                             ms(r.gap[0]), ms(r.gap[1]), ms(r.gap[2]), ms(r.gap[3]), ms(r.gap[4]),
                             ms(r.fin[0]), ms(r.fin[1]), ms(r.fin[2]), ms(r.fin[3]),
                             ms(r.inst[0]), ms(r.inst[1]), ms(r.inst[2]), ms(r.inst[3]), ms(r.inst[4]), ms(r.inst[5]), ms(r.inst[6]), ms(r.inst[7]),
-                            ms(r.prest[0]), ms(r.prest[1]), ms(r.aft[0]), ms(r.aft[1]), ms(r.aft[2]))
+                            ms(r.prest[0]), ms(r.prest[1]), ms(r.aft[0]), ms(r.aft[1]))
                     }
                 ));
             }
@@ -9118,26 +9205,22 @@ fn summary_inner(why: &str) {
             if installed > 0 { verbose!("relax: queued O3 {installed} installs on {distinct} distinct slots"); }
             late.retain(|(_, h)| h.first_ms[crate::inspect::tierlog::ev::QUEUE as usize] >= 5000);
             if !late.is_empty() {
-                let mut on: std::collections::BTreeMap<String, u32> = Default::default();
                 let mut how: std::collections::BTreeMap<&str, u32> = Default::default();
                 for (_, h) in &late {
-                    let code = crate::inspect::tierlog::queued_on(h).map_or_else(|| "?".to_string(), |c| crate::inspect::codever::label(crate::inspect::codever::kind_at(u, c)));
-                    *on.entry(code).or_default() += 1;
                     *how.entry(crate::inspect::tierlog::outcome(h)).or_default() += 1;
                 }
                 let join = |m: Vec<(String, u32)>| m.into_iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ");
                 let eg: Vec<String> = late.iter().take(6).map(|(id, h)| format!("{} at {:.1} s ({})", crate::inspect::short(&u.fns[*id as usize].name(), 70), h.first_ms[crate::inspect::tierlog::ev::QUEUE as usize] as f64 / 1e3, crate::inspect::tierlog::outcome(h))).collect();
-                verbose!("relax: first queued for O3 after 5 s: {} slots; on code: {}; became: {}; first: {}", late.len(),
-                    join(on.into_iter().collect()), join(how.into_iter().map(|(k, n)| (k.to_string(), n)).collect()), eg.join("; "));
+                verbose!("relax: first queued for O3 after 5 s: {} slots; became: {}; first: {}", late.len(),
+                    join(how.into_iter().map(|(k, n)| (k.to_string(), n)).collect()), eg.join("; "));
             }
         }
         let q = jit::TIER_QUEUED.load(Ordering::Relaxed);
         if q > 0 {
             verbose!(
-                "relax: O3 (ahead {}): {} hot, {} left the queue at their pick (gone cold), {} installed ({} rebuild requests), {} dropped {:?}; {} RIRs rebuilt ({:.0} ms); snapshots {:.0} ms cpu on the owner (root {:.0}, candidates {:.0}, take tails {:.0}, singles + counts {:.0} ms; callee scans {:.0}, assembly {:.0} ms off it; {} inline candidates built there, {:.0} ms; {} fronts off it, {:.0} ms cpu; {} optimised off it, {:.0} ms cpu, {} panics, {} bails), back ends {:.0} ms cpu off it; bottom-up preparation {:.0} ms cpu ({} bodies simplified, {} kept, {} shared, {} of the simplified had disagreeing shared ones: body {} attrs {} presence {} preparation {} single {}); {} code bytes",
+                "relax: O3 (ahead {}): {} queued, {} installed ({} rebuild requests), {} dropped {:?}; {} RIRs rebuilt ({:.0} ms); snapshots {:.0} ms cpu on the owner (root {:.0}, candidates {:.0}, take tails {:.0}, singles + counts {:.0} ms; callee scans {:.0}, assembly {:.0} ms off it; {} inline candidates built there, {:.0} ms; {} fronts off it, {:.0} ms cpu; {} optimised off it, {:.0} ms cpu, {} panics, {} bails), back ends {:.0} ms cpu off it; bottom-up preparation {:.0} ms cpu ({} bodies simplified, {} kept, {} shared, {} of the simplified had disagreeing shared ones: body {} attrs {} presence {} preparation {} single {}); {} code bytes",
                 jit::ahead_level().name(),
                 q,
-                jit::TIER_LEFT.load(Ordering::Relaxed),
                 s.tier1_installed,
                 s.tier1_retier,
                 s.tier1_dropped,
@@ -9199,23 +9282,6 @@ fn summary_inner(why: &str) {
         if relax_backend::rir::unwind_stats_on() {
             let st = &relax_backend::rir::UNWIND_STATS;
             verbose!("relax: unwind bytes: pads {} KB, landing stubs {} KB, trailers {} KB; invokes emitted {}", st[0].load(Ordering::Relaxed) / 1024, st[1].load(Ordering::Relaxed) / 1024, st[2].load(Ordering::Relaxed) / 1024, st[3].load(Ordering::Relaxed));
-        }
-        // startup list: non-generic fns compiled during this run, in slot order (first-call order)
-        let mut list = String::new();
-        for f in u.fns.iter() {
-            if let FnKey::Inst(d, args) = f.key() {
-                if f.is_compiled() && args.is_empty() {
-                    list.push_str(&u.prog.def_path(*d));
-                    list.push('\n');
-                }
-            }
-        }
-        let path = STARTUP_PATH.lock().unwrap().clone();
-        if !path.is_empty() {
-            if let Some(dir) = std::path::Path::new(&path).parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, list);
         }
         // per-slot compile report: kind, crate, generic, compiled (= entered: compiles happen on
         // the first call through the lazy stub), RIR built, times inlined, cpu ns; last column
@@ -9670,6 +9736,44 @@ mod report_present_tests {
 }
 
 #[cfg(test)]
+mod settle_owner_tests {
+    use crate::{jit, owner::{call, pump_wait, Class}, preempt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A live patch waits on the owner for its fronts on other threads, which give way while a
+    /// writer waits: a settle that comes meanwhile withdraws, else neither ends.
+    #[test]
+    fn a_settle_withdraws_from_an_owner_whose_work_gives_way_to_it() {
+        isolated_test!(a_settle_withdraws_from_an_owner_whose_work_gives_way_to_it);
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut u = jit::Unit::new(crate::program::Program::new(&session), crate::tcx::Tcx::new(), 0);
+        let up = &mut *u as *mut jit::Unit;
+        let settle: [fn(*mut jit::Unit) -> bool; 2] = [|up| unsafe { super::settle_pass(up) }, |up| super::retire_app_check(up, false).is_some()];
+        for settle in settle {
+            let (patching, gave_way, settled, fronted) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                s.spawn(|| call(Class::Program, || {
+                    patching.store(true, Ordering::Release);
+                    pump_wait(&|| fronted.load(Ordering::Acquire));
+                }));
+                s.spawn(|| {
+                    let pause = || std::thread::sleep(std::time::Duration::from_micros(100));
+                    while !preempt::writer_waiting() && !settled.load(Ordering::Acquire) { pause(); }
+                    gave_way.store(preempt::writer_waiting(), Ordering::Release);
+                    while preempt::writer_waiting() { pause(); }
+                    fronted.store(true, Ordering::Release);
+                });
+                while !patching.load(Ordering::Acquire) { std::thread::yield_now(); }
+                let took = settle(up);
+                settled.store(true, Ordering::Release);
+                assert!(!took, "the owner was not free");
+            });
+            assert!(gave_way.load(Ordering::Acquire), "the settle waited for the owner as a writer");
+        }
+    }
+}
+
+#[cfg(test)]
 mod verdict_flush_tests {
     use super::verdicts_flush_due as due;
 
@@ -9761,7 +9865,7 @@ mod verdict_flush_tests {
     fn desktop_pool_checkpoint_waits_for_the_settle_builds_once() {
         use super::StartupCheckpoint;
         let mut checkpoint = StartupCheckpoint::default();
-        assert!(!checkpoint.request(|| true), "the owner may still be issuing O2 builds");
+        assert!(!checkpoint.request(|| true), "the owner may still be issuing builds");
         assert!(!checkpoint.request(|| false), "a new build reopens the gate");
         assert!(!checkpoint.request(|| true));
         assert!(checkpoint.request(|| true));
@@ -9898,7 +10002,6 @@ pub(crate) unsafe fn reset_statics() {
     reset(&LIVE_SESSION, AtomicBool::new(false));
     reset(&EDITS_PUSHED, AtomicBool::new(false));
     reset(&VERBOSE, AtomicBool::new(false));
-    reset(&STARTUP_PATH, relax_session::sync::Mutex::new(String::new()));
     reset(&ROOT_DIR, relax_session::sync::Mutex::new(String::new()));
     reset(&GANDALF_CONSOLE, relax_session::sync::Mutex::new(None));
     reset(&BOOT_CANDIDATE, relax_session::sync::Mutex::new(None));
@@ -9919,12 +10022,9 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SETTLE_REQUESTED, AtomicBool::new(false));
     reset(&APP_CHECK_SETTLE_DUE, AtomicBool::new(false));
     reset(&TYPECK_BG_FLUSH_DUE, AtomicBool::new(false));
-    reset(&SETTLE_COMPLETED, AtomicU64::new(0));
     reset(&PREP_SHARED_BYTES, AtomicU64::new(0));
     reset(&PREP_SHARED_EPOCH, AtomicU64::new(0));
     reset(&PREP_SHARED_CAP_OVERRIDE, AtomicU64::new(u64::MAX));
-    reset(&COUNTED_COPIES_BYTES, AtomicU64::new(0));
-    reset(&COUNTED_COPIES_EPOCH, AtomicU64::new(0));
     reset(&FIRST_PRESENT_WALL, AtomicU64::new(0));
     reset(&DOMAIN_PRESENT_WALL, AtomicU64::new(0));
     reset(&DOMAIN_PRESENT_NAME, relax_session::sync::Mutex::new(String::new()));

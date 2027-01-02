@@ -6,6 +6,7 @@
 //! [`EventDispatch::next`] names the next listener to call, and the runtime
 //! calls it with full access to the [`Dom`] before asking for the one after.
 
+use makepad_compact_str::CompactStr;
 use std::collections::HashMap;
 
 use crate::node::{AttrNamespace, NodeHandle, NodeId, ShadowMode};
@@ -407,12 +408,12 @@ pub struct MutationRecord<N = NodeId> {
     pub removed_nodes: Vec<N>,
     pub previous_sibling: Option<N>,
     pub next_sibling: Option<N>,
-    pub attribute_name: Option<String>,
+    pub attribute_name: Option<CompactStr>,
     /// Namespace of the changed attribute when it belongs to a foreign namespace.
     pub attribute_namespace: Option<AttrNamespace>,
     /// Filled by the tree for attribute and character data changes; an
     /// observer receives it only when it asked for old values.
-    pub old_value: Option<String>,
+    pub old_value: Option<CompactStr>,
 }
 
 impl MutationRecord {
@@ -717,7 +718,7 @@ impl Dom {
                             && match (&init.attribute_filter, &record.attribute_name) {
                                 (Some(filter), Some(name)) => {
                                     record.attribute_namespace.is_none()
-                                        && filter.iter().any(|f| f == name)
+                                        && filter.iter().any(|f| name == f)
                                 }
                                 _ => true,
                             }
@@ -736,7 +737,7 @@ impl Dom {
             if interested {
                 if let Some(mut pending) = record.map_nodes(|id| self.handle(id), wants_old) {
                     if wants_old && record.kind == MutationKind::CharacterData {
-                        pending.old_value = self.character_data(record.target).map(str::to_owned);
+                        pending.old_value = self.character_data(record.target).map(CompactStr::from);
                     }
                     self.events.observers[i].records.push(pending);
                 }

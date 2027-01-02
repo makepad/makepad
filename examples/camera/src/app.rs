@@ -223,8 +223,8 @@ impl App {
             return;
         }
 
-        let native_video = self.ui.video(cx, &[live_id!(camera_video_native)]);
-        let texture_video = self.ui.video(cx, &[live_id!(camera_video_texture)]);
+        let native_video = self.ui.video(cx, &[id!(camera_video_native)]);
+        let texture_video = self.ui.video(cx, &[id!(camera_video_texture)]);
 
         match self.desired_mode {
             CameraHomeMode::NoCamera => {

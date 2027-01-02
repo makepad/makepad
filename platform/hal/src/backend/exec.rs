@@ -457,14 +457,6 @@ pub fn pass_views_into(pass: &Pass, arena: &[u8], stream: &[u8], align: u32, vie
     Ok(())
 }
 
-/// Returns the pass's views in a new vector.
-#[cfg(any(windows, all(target_os = "linux", not(makepad_os)), target_os = "android"))]
-pub fn pass_views(pass: &Pass, arena: &[u8], stream: &[u8], align: u32) -> Result<Vec<PassView>, &'static str> {
-    let mut views = Vec::new();
-    pass_views_into(pass, arena, stream, align, &mut views)?;
-    Ok(views)
-}
-
 /// Session 0's badge `id` moved to `geom` (`None`: it closes): where its window routes the
 /// pointer to it, when it takes input.
 fn badge_moved(world: &mut World, id: Id, geom: Option<[f32; 4]>) {
@@ -831,10 +823,6 @@ pub fn free_retired_surfaces(gpu: &mut dyn Gpu, world: &mut World) {
 
 /// Fires the due timers of a session (a late pump fires once and re-arms from now).
 pub fn step_timers(world: &mut World, sid: u32) {
-    #[cfg(any(makepad_os, test))]
-    if let Some(host) = crate::audio_host::registered() {
-        crate::audio_host::poll_devices(host, world);
-    }
     let now = world.now();
     let Some(s) = world.session_mut(sid) else { return };
     s.events.set_time(now);
@@ -2078,7 +2066,9 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             Err(_) => s.stale(),
         },
         HalCmd::TextureReadback { id, req, rect } => {
-            if s.textures.get(sid, id).is_ok_and(|entry| entry.val.is_volume()) {
+            let [x, y, w, h] = rect;
+            let ends = x.checked_add(w).is_some() && y.checked_add(h).is_some();
+            if s.textures.get(sid, id).is_ok_and(|entry| entry.val.is_volume() || !ends) {
                 s.events.readback(req, readback::FAILED, rect, None);
             } else if s.textures.get(sid, id).is_ok() {
                 gpu.texture_readback(s, id, req, rect);
@@ -2561,7 +2551,7 @@ fn deny(world: &mut World, sid: u32) {
 }
 
 /// The four domain commands of a privileged session.
-fn domain_control(world: &mut World, sid: u32, c: HalCmd) {
+pub(crate) fn domain_control(world: &mut World, sid: u32, c: HalCmd) {
     match c {
         HalCmd::DomainStart { req, app, args } => {
             let text = |world: &World, id: StrId| world.session(sid).and_then(|s| s.string(id)).map(str::to_string);

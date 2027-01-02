@@ -1,0 +1,27 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "rk3399_vepu"
+crate = "makepad-os-driver-rk3399-vepu"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
+load_stage = "runtime"
+
+[match]
+dtb_compatible = ["rockchip,rk3399-vpu"]
+
+[capabilities]
+mmio = [
+    { name = "vpu", base = 0xff650000, len = 0x00001000 },
+    { name = "cru", base = 0xff760000, len = 0x00001000 },
+    { name = "pmu", base = 0xff310000, len = 0x00001000 },
+]
+clocks = ["aclk_vcodec", "hclk_vcodec"]
+# Completion is polled at 1 ms: a picture takes about 30.
+irq = false
+# Reference pictures, bitstream and tables; RK3399 DMA is not cache coherent.
+dma = "noncoherent"

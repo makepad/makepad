@@ -36,6 +36,8 @@ pub mod activity;
 pub mod backend;
 #[cfg(feature = "beats-native")]
 pub mod beats_backend;
+#[cfg(feature = "face-native")]
+pub mod face_backend;
 #[cfg(feature = "stems-native")]
 pub mod stems_backend;
 #[cfg(feature = "server")]
@@ -103,6 +105,10 @@ pub mod license;
 pub mod indextts_backend;
 #[cfg(any(feature = "tts", feature = "server"))]
 pub mod kokoro_backend;
+#[cfg(feature = "omni")]
+pub mod omni;
+#[cfg(feature = "omni")]
+pub mod omni_backend;
 #[cfg(feature = "stt")]
 pub mod whisper_backend;
 #[cfg(feature = "speech")]
@@ -171,6 +177,8 @@ pub mod rig_backend;
 pub mod rig_native_backend;
 #[cfg(feature = "server")]
 pub mod ace_backend;
+#[cfg(feature = "server")]
+pub mod ace_flash_backend;
 #[cfg(feature = "server")]
 pub mod yue2_backend;
 #[cfg(feature = "server")]

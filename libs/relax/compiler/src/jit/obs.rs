@@ -234,9 +234,6 @@ counters! {
         rt_lazy_entries inc_rt_lazy_entries,
     }
     Timing {
-        tier_stubs_emitted inc_tier_stubs_emitted,
-        tier_stub_bytes inc_tier_stub_bytes,
-        tier_icache_sync_us inc_tier_icache_sync_us,
         tier_promotions inc_tier_promotions,
     }
 }

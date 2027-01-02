@@ -333,56 +333,79 @@ pub fn evictable(s: &StreamSettings, foci: &[Vec3f], bounds: (Vec3f, Vec3f), pie
 // ── occlusion raster ────────────────────────────────────────────────────
 
 /// A coarse software depth buffer of the nearest big occluders (building
-/// boxes), and a conservative hi-Z test for chunk and cell boxes.
+/// boxes, walls), and a conservative hi-Z test for boxes behind them.
 ///
-/// Depth is view depth (clip w). Occluders write their exact interpolated
-/// depth; uncovered pixels stay at +inf. A box is hidden only when every
-/// pixel of its screen rect holds an occluder nearer than the box's nearest
-/// corner: 8×8 tile maxima answer whole tiles at once, edge tiles are read
-/// pixel by pixel. Missed occluders only ever keep things visible.
+/// Every pixel holds one over the FARTHEST view depth (clip w) an occluder
+/// has inside it, and only pixels an occluder covers whole are written: a
+/// pixel is ten or so of the picture's, and whatever shows past a wall's
+/// edge shows in a pixel the wall does not fill. Uncovered pixels stay 0. A
+/// box is hidden only when every pixel of its screen rect holds an occluder
+/// nearer than the box's nearest corner: 8×8 tile minima answer whole tiles
+/// at once, edge tiles are read pixel by pixel. Missed occluders only ever
+/// keep things visible.
 pub struct OcclusionRaster {
     pub width: usize,
     pub height: usize,
+    /// One over the depth; 0 where nothing covers the pixel.
     depth: Vec<f32>,
     tiles: Vec<f32>,
     clip: Mat4f,
     eye: Vec3f,
+    /// Faces drawn since [`Self::begin`].
     pub occluders: usize,
-    pub triangles: usize,
 }
 
 const OCC_TILE: usize = 8;
 const OCC_NEAR_W: f32 = 0.25;
+/// A tested box grows by this many raster pixels each way: over twice the
+/// sub-pixel offset a temporal resolve moves the drawn camera by.
+const OCC_MARGIN: f32 = 0.25;
+/// ...and stands this much nearer, so nothing hides behind its own surface.
+const OCC_BIAS: f32 = 1.0005;
+
+/// A linear function over the raster: `x * px + y * py + c`.
+#[derive(Clone, Copy, Default)]
+struct Slope { x: f64, y: f64, c: f64 }
+
+impl Slope {
+    /// The least value inside the pixel whose corner is given, as a
+    /// function of that corner.
+    fn least(self) -> Self { Self { c: self.c + self.x.min(0.0) + self.y.min(0.0), ..self } }
+    fn at(self, x: f64, y: f64) -> f64 { self.x * x + self.y * y + self.c }
+}
+
+/// One flat convex occluder on screen, with nothing clipped: the edges and
+/// the depth come from homogeneous coordinates, which hold behind the eye.
+#[derive(Clone, Copy)]
+pub struct ScreenQuad {
+    corners: [[f64; 3]; 4],
+    /// Inside where all are >= 0; edge `i` runs from corner `i` to the next.
+    edges: [Slope; 4],
+    /// One over the view depth.
+    iw: Slope,
+    /// Clip z over w: drawn within 0..1 only.
+    zw: Slope,
+}
 
 impl Default for OcclusionRaster {
     fn default() -> Self { Self::new(192, 112) }
 }
 
 impl OcclusionRaster {
-    /// A raster of no pixels that allocates nothing: what stands in while a
-    /// frame borrows the real one.
-    pub fn empty() -> Self {
-        OcclusionRaster {
-            width: 0, height: 0, depth: Vec::new(), tiles: Vec::new(),
-            clip: Mat4f::identity(), eye: Vec3f::default(), occluders: 0, triangles: 0,
-        }
-    }
-
     pub fn new(width: usize, height: usize) -> Self {
         let (w, h) = (width.max(OCC_TILE), height.max(OCC_TILE));
         OcclusionRaster {
-            width: w, height: h, depth: vec![f32::INFINITY; w * h],
-            tiles: vec![f32::INFINITY; w.div_ceil(OCC_TILE) * h.div_ceil(OCC_TILE)],
-            clip: Mat4f::identity(), eye: Vec3f::default(), occluders: 0, triangles: 0,
+            width: w, height: h, depth: vec![0.0; w * h],
+            tiles: vec![0.0; w.div_ceil(OCC_TILE) * h.div_ceil(OCC_TILE)],
+            clip: Mat4f::identity(), eye: Vec3f::default(), occluders: 0,
         }
     }
 
     pub fn begin(&mut self, clip: &Mat4f, eye: Vec3f) {
         self.clip = *clip;
         self.eye = eye;
-        self.depth.fill(f32::INFINITY);
+        if self.occluders != 0 { self.depth.fill(0.0); }
         self.occluders = 0;
-        self.triangles = 0;
     }
 
     fn to_clip(&self, p: Vec3f) -> Vec4f { self.clip.transform_vec4(vec4(p.x, p.y, p.z, 1.0)) }
@@ -395,153 +418,212 @@ impl OcclusionRaster {
             if i & 2 == 0 { min.y } else { max.y },
             if i & 4 == 0 { min.z } else { max.z },
         );
-        let corners: [Vec4f; 8] = std::array::from_fn(|i| self.to_clip(c(i)));
-        // Faces as corner quads (winding irrelevant: the rasterizer fills
-        // both), each with the test that the eye is on its outer side.
+        // Faces as corner loops, each with the test that the eye is on its
+        // outer side.
         const FACES: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
         let e = self.eye;
         let facing = [e.z < min.z, e.z > max.z, e.y < min.y, e.y > max.y, e.x < min.x, e.x > max.x];
-        for (f, front) in FACES.iter().zip(facing) {
-            if !front { continue; }
-            let poly = [corners[f[0]], corners[f[1]], corners[f[2]], corners[f[3]]];
-            self.polygon(&poly);
-        }
-        self.occluders += 1;
-    }
-
-    fn polygon(&mut self, poly: &[Vec4f; 4]) {
-        // Clip against w >= OCC_NEAR_W (the near plane) — a wall that runs
-        // past the camera is the best occluder there is.
-        let mut buf = [Vec4f::default(); 8];
+        let mut seen = [(FACES[0], None); 3];
         let mut n = 0;
-        for i in 0..4 {
-            let a = poly[i];
-            let b = poly[(i + 1) % 4];
-            let (ina, inb) = (a.w >= OCC_NEAR_W, b.w >= OCC_NEAR_W);
-            if ina { buf[n] = a; n += 1; }
-            if ina != inb {
-                let t = (OCC_NEAR_W - a.w) / (b.w - a.w);
-                buf[n] = vec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, OCC_NEAR_W);
-                n += 1;
+        for (face, front) in FACES.iter().zip(facing) {
+            if !front { continue; }
+            seen[n] = (*face, self.add_quad(&face.map(c)));
+            n += 1;
+        }
+        // The faces meet without a gap: the pixels astride a shared edge,
+        // and those around a corner all three share, are covered too.
+        let shared = |a: &[usize; 4], b: &[usize; 4]| {
+            let of = |q: &[usize; 4], i: usize| (q[i].min(q[(i + 1) % 4]), q[i].max(q[(i + 1) % 4]));
+            (0..4).find_map(|i| (0..4).find(|&j| of(a, i) == of(b, j)).map(|j| (i, j)))
+        };
+        for a in 0..n {
+            for b in a + 1..n {
+                let (Some(qa), Some(qb), Some((i, j))) = (seen[a].1, seen[b].1, shared(&seen[a].0, &seen[b].0)) else { continue };
+                self.add_seam(&qa, i, &qb, j);
             }
         }
-        if n < 3 { return; }
-        let (w, h) = (self.width as f32, self.height as f32);
-        let mut sp = [(0.0f32, 0.0f32, 0.0f32); 8];
-        for (s, v) in sp.iter_mut().zip(&buf[..n]) {
-            let iw = 1.0 / v.w;
-            *s = ((v.x * iw * 0.5 + 0.5) * w, (0.5 - v.y * iw * 0.5) * h, iw);
-        }
-        for i in 1..n - 1 {
-            self.triangle(sp[0], sp[i], sp[i + 1]);
-        }
-    }
-
-    fn triangle(&mut self, a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32)) {
-        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-        if area.abs() < 1e-6 { return; }
-        let x0 = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
-        let x1 = a.0.max(b.0).max(c.0).ceil().min(self.width as f32 - 1.0) as i32;
-        let y0 = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
-        let y1 = a.1.max(b.1).max(c.1).ceil().min(self.height as f32 - 1.0) as i32;
-        if x1 < x0 || y1 < y0 { return; }
-        self.triangles += 1;
-        let inv = 1.0 / area;
-        for y in y0..=y1 {
-            let py = y as f32 + 0.5;
-            let row = y as usize * self.width;
-            // The row's covered span from the three barycentrics (each
-            // linear in px), widened a pixel each way; every pixel in it
-            // still takes the exact test below, so only pixels that test
-            // outside are skipped (a large wall's bounding box is mostly
-            // outside its triangles).
-            let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
-            let mut limit = |a: f32, b: f32| {
-                // a * px + b >= 0
-                if a > 1e-6 { lo = lo.max(-b / a); } else if a < -1e-6 { hi = hi.min(-b / a); }
-            };
-            let (a0, b0) = ((b.1 - c.1) * inv, (b.0 * (c.1 - py) - (b.1 - py) * c.0) * inv);
-            let (a1, b1) = ((c.1 - a.1) * inv, (c.0 * (a.1 - py) - (c.1 - py) * a.0) * inv);
-            limit(a0, b0);
-            limit(a1, b1);
-            limit(-(a0 + a1), 1.0 - b0 - b1);
-            let xs = if lo.is_finite() { x0.max((lo - 0.5).floor() as i32 - 1) } else { x0 };
-            let xe = if hi.is_finite() { x1.min((hi - 0.5).ceil() as i32 + 1) } else { x1 };
-            if xe < xs { continue; }
-            // Branch-free over the span (the same arithmetic per pixel), so
-            // the row vectorizes.
-            let span = &mut self.depth[row + xs as usize..=row + xe as usize];
-            for (k, slot) in span.iter_mut().enumerate() {
-                let px = (xs + k as i32) as f32 + 0.5;
-                // Barycentrics (sign-agnostic: both windings fill).
-                let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) * inv;
-                let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) * inv;
-                let w2 = 1.0 - w0 - w1;
-                // 1/w interpolates linearly in screen space.
-                let iw = w0 * a.2 + w1 * b.2 + w2 * c.2;
-                let d = 1.0 / iw;
-                let inside = w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && iw > 0.0;
-                *slot = if inside && d < *slot { d } else { *slot };
-            }
-        }
-    }
-
-    /// Build the tile maxima after the last occluder.
-    pub fn finish(&mut self) {
-        let tw = self.width.div_ceil(OCC_TILE);
-        let th = self.height.div_ceil(OCC_TILE);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut m: f32 = 0.0;
-                for y in ty * OCC_TILE..((ty + 1) * OCC_TILE).min(self.height) {
-                    for x in tx * OCC_TILE..((tx + 1) * OCC_TILE).min(self.width) {
-                        m = m.max(self.depth[y * self.width + x]);
+        if let [(fa, Some(a)), (fb, Some(b)), (fc, Some(c))] = &seen {
+            if let Some(at) = fa.iter().position(|i| fb.contains(i) && fc.contains(i)) {
+                let corner = a.corners[at];
+                let mut edges = [Slope::default(); 6];
+                let mut k = 0;
+                for (q, face, others) in [(a, fa, [fb, fc]), (b, fb, [fa, fc]), (c, fc, [fa, fb])] {
+                    for i in 0..4 {
+                        if others.iter().any(|o| o.contains(&face[i]) && o.contains(&face[(i + 1) % 4])) { continue; }
+                        edges[k] = q.edges[i];
+                        k += 1;
                     }
                 }
-                self.tiles[ty * tw + tx] = m;
+                // The six are the box's outline: inside them any pixel will
+                // do, and near the corner two seams may both miss one.
+                if k == 6 { self.fill(&edges, &[*a, *b, *c], &[corner], 8.0); }
+            }
+        }
+    }
+
+    /// One flat convex face, its corners in order. `None` when it stands on
+    /// edge to the eye or wholly behind it, and covers nothing.
+    pub fn add_quad(&mut self, corners: &[Vec3f; 4]) -> Option<ScreenQuad> {
+        let quad = self.screen_quad(corners)?;
+        self.fill(&quad.edges, &[quad], &quad.corners, 0.0);
+        self.occluders += 1;
+        Some(quad)
+    }
+
+    /// The pixels astride the edge two faces share (`i` of `a`, `j` of `b`):
+    /// each lies partly in one and partly in the other, so neither writes
+    /// it. A point inside all their OTHER edges is in the face on its side.
+    pub fn add_seam(&mut self, a: &ScreenQuad, i: usize, b: &ScreenQuad, j: usize) {
+        let edges: [Slope; 6] = std::array::from_fn(|k| {
+            if k < 3 { a.edges[(i + 1 + k) % 4] } else { b.edges[(j + 1 + k - 3) % 4] }
+        });
+        self.fill(&edges, &[*a, *b], &[a.corners[i], a.corners[(i + 1) % 4]], 1.0);
+    }
+
+    fn screen_quad(&self, corners: &[Vec3f; 4]) -> Option<ScreenQuad> {
+        let (w, h) = (self.width as f64, self.height as f64);
+        let clip = corners.map(|p| self.to_clip(p));
+        if clip.iter().all(|c| c.w < OCC_NEAR_W) { return None; }
+        // Raster coordinates times w.
+        let p = clip.map(|c| [(c.x as f64 + c.w as f64) * 0.5 * w, (c.w as f64 - c.y as f64) * 0.5 * h, c.w as f64]);
+        let cross = |a: [f64; 3], b: [f64; 3]| Slope { x: a[1] * b[2] - a[2] * b[1], y: a[2] * b[0] - a[0] * b[2], c: a[0] * b[1] - a[1] * b[0] };
+        let along = |s: Slope, v: [f64; 3]| s.x * v[0] + s.y * v[1] + s.c * v[2];
+        // The corners span the face's plane through the eye: what is linear
+        // over the face is linear over the screen (the last corner lies in
+        // the plane of the other three).
+        let (bc, ca, ab) = (cross(p[1], p[2]), cross(p[2], p[0]), cross(p[0], p[1]));
+        let det = along(ab, p[2]);
+        let size = p[..3].iter().map(|v| v.iter().fold(0.0f64, |m, c| m.max(c.abs()))).product::<f64>();
+        if !det.is_finite() || det.abs() <= size * 1.0e-7 { return None; }
+        let over = |v: [f64; 3]| {
+            let of = |f: fn(&Slope) -> f64| (f(&bc) * v[0] + f(&ca) * v[1] + f(&ab) * v[2]) / det;
+            Slope { x: of(|s| s.x), y: of(|s| s.y), c: of(|s| s.c) }
+        };
+        let edges = std::array::from_fn(|i| {
+            let e = cross(p[i], p[(i + 1) % 4]);
+            // Unit normals: an edge value is a distance in pixels.
+            let scale = det.signum() / (e.x * e.x + e.y * e.y).sqrt().max(1.0e-12);
+            Slope { x: e.x * scale, y: e.y * scale, c: e.c * scale }
+        });
+        Some(ScreenQuad { corners: p, edges, iw: over([1.0; 3]), zw: over([clip[0].z as f64, clip[1].z as f64, clip[2].z as f64]) })
+    }
+
+    /// Write the pixels that lie wholly inside `edges`, at the farthest any
+    /// of `faces` is in each. Only the rect around `around` (grown by `grow`)
+    /// is visited.
+    fn fill(&mut self, edges: &[Slope], faces: &[ScreenQuad], around: &[[f64; 3]], grow: f64) {
+        let (w, h) = (self.width as f64, self.height as f64);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0.0f64, 0.0f64);
+        for v in around {
+            if v[2] < OCC_NEAR_W as f64 {
+                // Past the near plane the projection flips: any pixel may do.
+                (x0, y0, x1, y1) = (0.0, 0.0, w, h);
+                break;
+            }
+            let (x, y) = (v[0] / v[2], v[1] / v[2]);
+            (x0, x1, y0, y1) = (x0.min(x - grow), x1.max(x + grow), y0.min(y - grow), y1.max(y + grow));
+        }
+        let (x0, x1) = (x0.max(0.0).floor(), x1.min(w).ceil());
+        let (y0, y1) = (y0.max(0.0).floor(), y1.min(h).ceil());
+        if !(x1 > x0 && y1 > y0) { return; }
+        // What a pixel must satisfy: inside each edge, and drawn there (past
+        // the near plane, short of the far one, before the eye).
+        let mut limits = [Slope::default(); 16];
+        let mut n = 0;
+        let mut limit = |s: Slope| { limits[n] = s.least(); n += 1; };
+        for &e in edges { limit(Slope { c: e.c - 1.0e-3, ..e }); }
+        for f in faces {
+            limit(f.zw);
+            limit(Slope { x: -f.zw.x, y: -f.zw.y, c: 1.0 - f.zw.c });
+            limit(f.iw);
+        }
+        let limits = &limits[..n];
+        let far: [Slope; 3] = std::array::from_fn(|i| faces.get(i).unwrap_or(&faces[0]).iw.least());
+        for y in y0 as usize..y1 as usize {
+            let (mut lo, mut hi) = (x0, x1 - 1.0);
+            for l in limits {
+                let c = l.y * y as f64 + l.c;
+                if l.x > 0.0 { lo = lo.max(-c / l.x); } else if l.x < 0.0 { hi = hi.min(-c / l.x); } else if c < 0.0 { hi = -1.0; }
+            }
+            let (lo, hi) = (lo.ceil(), hi.floor());
+            if !(hi >= lo) { continue; }
+            let row = y * self.width;
+            let span = &mut self.depth[row + lo as usize..=row + hi as usize];
+            let first: [f32; 3] = std::array::from_fn(|i| far[i].at(lo, y as f64) as f32);
+            let step: [f32; 3] = std::array::from_fn(|i| far[i].x as f32);
+            if faces.len() == 1 {
+                for (k, slot) in span.iter_mut().enumerate() { *slot = slot.max(first[0] + step[0] * k as f32); }
+            } else {
+                for (k, slot) in span.iter_mut().enumerate() {
+                    let at = |i: usize| first[i] + step[i] * k as f32;
+                    *slot = slot.max(at(0).min(at(1)).min(at(2)));
+                }
+            }
+        }
+    }
+
+    /// Build the tile minima after the last occluder.
+    pub fn finish(&mut self) {
+        if self.occluders == 0 { return; }
+        let tw = self.width.div_ceil(OCC_TILE);
+        self.tiles.fill(f32::INFINITY);
+        for (y, row) in self.depth.chunks_exact(self.width).enumerate() {
+            let tiles = &mut self.tiles[y / OCC_TILE * tw..][..tw];
+            for (tile, run) in tiles.iter_mut().zip(row.chunks(OCC_TILE)) {
+                *tile = run.iter().fold(*tile, |m, v| m.min(*v));
             }
         }
     }
 
     /// True when the box is certainly hidden behind the rasterized occluders.
     pub fn occluded(&self, min: Vec3f, max: Vec3f) -> bool {
+        self.hides((min + max) * 0.5, [vec3f((max.x - min.x) * 0.5, 0.0, 0.0), vec3f(0.0, (max.y - min.y) * 0.5, 0.0), vec3f(0.0, 0.0, (max.z - min.z) * 0.5)], 1.0)
+    }
+
+    /// [`Self::occluded`] for the model-space box under `transform`, drawn at
+    /// `depth` times its true depth (1 for as it stands, 0 for never hidden).
+    pub fn occluded_obb(&self, min: Vec3f, max: Vec3f, transform: &Mat4f, depth: f32) -> bool {
+        let half = (max - min) * 0.5;
+        let t = &transform.v;
+        let axis = |k: usize, s: f32| vec3f(t[k] * s, t[k + 1] * s, t[k + 2] * s);
+        self.hides(transform.transform_vec4(((min + max) * 0.5).to_vec4()).to_vec3f(), [axis(0, half.x), axis(4, half.y), axis(8, half.z)], depth)
+    }
+
+    /// The box (or sheared box) of all points within `half` axes of `centre`.
+    fn hides(&self, centre: Vec3f, half: [Vec3f; 3], depth: f32) -> bool {
         if self.occluders == 0 { return false; }
+        let c = self.to_clip(centre);
+        let axes = half.map(|h| self.clip.transform_vec4(vec4(h.x, h.y, h.z, 0.0)));
+        let near = c.w - axes[0].w.abs() - axes[1].w.abs() - axes[2].w.abs();
+        // Reaches the near plane: never hidden. (Not a number: neither.)
+        if !(near >= OCC_NEAR_W && depth > 0.0) { return false; }
         let (w, h) = (self.width as f32, self.height as f32);
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        let mut near = f32::MAX;
         for i in 0..8 {
-            let p = vec3f(
-                if i & 1 == 0 { min.x } else { max.x },
-                if i & 2 == 0 { min.y } else { max.y },
-                if i & 4 == 0 { min.z } else { max.z },
-            );
-            let c = self.to_clip(p);
-            if c.w < OCC_NEAR_W { return false; }
-            let iw = 1.0 / c.w;
-            let (sx, sy) = ((c.x * iw * 0.5 + 0.5) * w, (0.5 - c.y * iw * 0.5) * h);
+            let s = |k: usize| if i >> k & 1 == 0 { -1.0f32 } else { 1.0 };
+            let p = c + axes[0] * s(0) + axes[1] * s(1) + axes[2] * s(2);
+            let iw = 1.0 / p.w;
+            let (sx, sy) = ((p.x * iw * 0.5 + 0.5) * w, (0.5 - p.y * iw * 0.5) * h);
             x0 = x0.min(sx); x1 = x1.max(sx); y0 = y0.min(sy); y1 = y1.max(sy);
-            near = near.min(c.w);
         }
+        (x0, y0, x1, y1) = (x0 - OCC_MARGIN, y0 - OCC_MARGIN, x1 + OCC_MARGIN, y1 + OCC_MARGIN);
         // Off screen entirely is the frustum's call, not ours.
-        if x1 < 0.0 || y1 < 0.0 || x0 >= w || y0 >= h { return false; }
+        if !(x1 >= 0.0 && y1 >= 0.0 && x0 < w && y0 < h) { return false; }
         // Pixel rect, clamped to the screen.
-        let px0 = x0.max(0.0).floor() as usize;
-        let py0 = y0.max(0.0).floor() as usize;
-        let px1 = (x1.min(w - 1.0).max(0.0)) as usize;
-        let py1 = (y1.min(h - 1.0).max(0.0)) as usize;
+        let (px0, py0) = (x0.max(0.0) as usize, y0.max(0.0) as usize);
+        let (px1, py1) = (x1.min(w - 1.0) as usize, y1.min(h - 1.0) as usize);
+        let behind = OCC_BIAS / (near * depth);
         let tw = self.width.div_ceil(OCC_TILE);
         for ty in py0 / OCC_TILE..=py1 / OCC_TILE {
             for tx in px0 / OCC_TILE..=px1 / OCC_TILE {
-                // Whole tile inside the rect: its maximum decides. A tile
+                // Whole tile inside the rect: its minimum decides. A tile
                 // the rect only clips is tested pixel by pixel, so the
                 // uncovered half of an edge tile cannot veto a hidden box.
-                if self.tiles[ty * tw + tx] < near { continue; }
+                if self.tiles[ty * tw + tx] > behind { continue; }
                 let (ax, bx) = ((tx * OCC_TILE).max(px0), ((tx + 1) * OCC_TILE - 1).min(px1));
                 let (ay, by) = ((ty * OCC_TILE).max(py0), ((ty + 1) * OCC_TILE - 1).min(py1));
                 for y in ay..=by {
-                    for x in ax..=bx {
-                        if self.depth[y * self.width + x] >= near { return false; }
-                    }
+                    if self.depth[y * self.width + ax..=y * self.width + bx].iter().any(|d| *d <= behind) { return false; }
                 }
             }
         }
@@ -653,49 +735,98 @@ mod tests {
         assert!(r.occluded(vec3f(-60.0, 0.0, -60.0), vec3f(-40.0, 20.0, -40.0)));
     }
 
-    /// The row spans skip only pixels outside the triangle: the depth
-    /// written equals the whole-bounding-box walk's, pixel for pixel.
+    /// Against the exact answer: rays through a dense grid of a box's own
+    /// points must all meet an occluder first whenever the raster calls it
+    /// hidden, whatever the eye and wherever the walls cut the near plane.
     #[test]
-    fn occluder_row_spans_write_what_the_bounding_box_walk_writes() {
-        fn walk(r: &mut OcclusionRaster, a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32)) {
-            let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            if area.abs() < 1e-6 { return; }
-            let x0 = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
-            let x1 = a.0.max(b.0).max(c.0).ceil().min(r.width as f32 - 1.0) as i32;
-            let y0 = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
-            let y1 = a.1.max(b.1).max(c.1).ceil().min(r.height as f32 - 1.0) as i32;
-            let inv = 1.0 / area;
-            for y in y0..=y1 {
-                let py = y as f32 + 0.5;
-                for x in x0..=x1 {
-                    let px = x as f32 + 0.5;
-                    let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) * inv;
-                    let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) * inv;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
-                    let iw = w0 * a.2 + w1 * b.2 + w2 * c.2;
-                    if iw <= 0.0 { continue; }
-                    let d = 1.0 / iw;
-                    let slot = &mut r.depth[y as usize * r.width + x as usize];
-                    if d < *slot { *slot = d; }
+    fn a_box_called_hidden_never_shows_a_point() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = |lo: f32, hi: f32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; lo + (hi - lo) * (seed as f32 / u32::MAX as f32) };
+        let mut r = OcclusionRaster::default();
+        let (mut hidden, mut shown) = (0, 0);
+        for _ in 0..60 {
+            let eye = vec3f(rnd(-20.0, 20.0), rnd(1.0, 60.0), rnd(-20.0, 20.0));
+            let clip = look(eye, eye + vec3f(rnd(-1.0, 1.0), rnd(-0.6, 0.3), rnd(-1.0, 1.0)));
+            let walls: Vec<(Vec3f, Vec3f)> = (0..10).map(|_| {
+                let at = vec3f(rnd(-60.0, 60.0), 0.0, rnd(-60.0, 60.0));
+                (at, at + vec3f(rnd(0.5, 50.0), rnd(5.0, 70.0), rnd(0.5, 50.0)))
+            }).filter(|(lo, hi)| aabb_distance(*lo, *hi, eye) > 0.0).collect();
+            r.begin(&clip, eye);
+            for (lo, hi) in &walls { r.add_box(*lo, *hi); }
+            r.finish();
+            for _ in 0..40 {
+                let lo = vec3f(rnd(-250.0, 250.0), rnd(0.0, 30.0), rnd(-250.0, 250.0));
+                let hi = lo + vec3f(rnd(0.2, 25.0), rnd(0.2, 40.0), rnd(0.2, 25.0));
+                if !r.occluded(lo, hi) { shown += 1; continue; }
+                hidden += 1;
+                for i in 0..125 {
+                    let f = |k: i32| k as f32 * 0.25;
+                    let p = lo + vec3f((hi.x - lo.x) * f(i % 5), (hi.y - lo.y) * f(i / 5 % 5), (hi.z - lo.z) * f(i / 25));
+                    let c = clip.transform_vec4(p.to_vec4());
+                    if c.x.abs() > c.w || c.y.abs() > c.w { continue; }
+                    let d = p - eye;
+                    let blocked = walls.iter().any(|(a, b)| {
+                        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+                        for (o, d, a, b) in [(eye.x, d.x, a.x, b.x), (eye.y, d.y, a.y, b.y), (eye.z, d.z, a.z, b.z)] {
+                            let (s, e) = ((a - o) / d, (b - o) / d);
+                            (t0, t1) = (t0.max(s.min(e)), t1.min(s.max(e)));
+                        }
+                        t0 <= t1
+                    });
+                    assert!(blocked, "eye {eye:?} sees {p:?} of {lo:?}..{hi:?}");
                 }
             }
         }
-        let (mut fast, mut slow) = (OcclusionRaster::new(192, 112), OcclusionRaster::new(192, 112));
-        let mut seed = 0x9e37_79b9u32;
-        let mut rnd = |lo: f32, hi: f32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; lo + (hi - lo) * (seed as f32 / u32::MAX as f32) };
-        for _ in 0..4000 {
-            let t: [(f32, f32, f32); 3] = std::array::from_fn(|_| (rnd(-60.0, 250.0), rnd(-60.0, 170.0), rnd(0.001, 1.0)));
-            fast.triangle(t[0], t[1], t[2]);
-            walk(&mut slow, t[0], t[1], t[2]);
-        }
-        // Thin slivers and near-horizontal edges.
-        for k in 0..400 {
-            let y = rnd(0.0, 112.0);
-            let t = [(rnd(-10.0, 200.0), y, 0.5), (rnd(-10.0, 200.0), y + (k % 3) as f32 * 0.01, 0.4), (rnd(-10.0, 200.0), y + rnd(0.0, 3.0), 0.3)];
-            fast.triangle(t[0], t[1], t[2]);
-            walk(&mut slow, t[0], t[1], t[2]);
-        }
-        assert!(fast.depth.iter().zip(&slow.depth).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(hidden > 200 && shown > 200, "{hidden} hidden, {shown} shown");
+    }
+
+    #[test]
+    fn what_peeks_out_or_reaches_the_eye_is_never_hidden() {
+        let eye = vec3f(0.0, 2.0, 0.0);
+        let clip = look(eye, vec3f(0.0, 2.0, -100.0));
+        let mut r = OcclusionRaster::default();
+        r.begin(&clip, eye);
+        r.add_box(vec3f(-20.0, 0.0, -80.0), vec3f(20.0, 60.0, -60.0));
+        r.finish();
+        // The wall's right edge is at x = 20 / 60 of the depth: at 120 m, 40 m.
+        let behind = |x: f32| (vec3f(x - 4.0, 0.0, -124.0), vec3f(x, 8.0, -120.0));
+        let (lo, hi) = behind(37.0);
+        assert!(r.occluded(lo, hi) && r.occluded_obb(lo, hi, &Mat4f::identity(), 1.0));
+        // 5 cm past the edge: a small part of one raster pixel.
+        let (lo, hi) = behind(40.05);
+        assert!(!r.occluded(lo, hi) && !r.occluded_obb(lo, hi, &Mat4f::identity(), 1.0));
+        // Around the eye, across the near plane, and behind the camera.
+        assert!(!r.occluded(vec3f(-1.0, 0.0, -200.0), vec3f(1.0, 4.0, 1.0)));
+        assert!(!r.occluded(vec3f(-1.0, 0.0, -200.0), vec3f(1.0, 4.0, -0.1)));
+        assert!(!r.occluded(vec3f(-5.0, 0.0, 100.0), vec3f(5.0, 5.0, 110.0)));
+        // The wall itself, and what touches its face.
+        assert!(!r.occluded(vec3f(-20.0, 0.0, -80.0), vec3f(20.0, 60.0, -60.0)));
+        assert!(!r.occluded(vec3f(-2.0, 0.0, -61.0), vec3f(2.0, 4.0, -60.0)));
+        // A wall wholly behind the camera, or past the near plane, hides nothing.
+        r.begin(&clip, eye);
+        r.add_box(vec3f(-90.0, -90.0, 60.0), vec3f(90.0, 90.0, 62.0));
+        r.add_quad(&[vec3f(-9.0, -9.0, -0.3), vec3f(9.0, -9.0, -0.3), vec3f(9.0, 9.0, -0.3), vec3f(-9.0, 9.0, -0.3)]);
+        r.finish();
+        assert!(!r.occluded(vec3f(-5.0, 0.0, -110.0), vec3f(5.0, 5.0, -100.0)));
+        assert!(!r.occluded(vec3f(-5.0, 0.0, 100.0), vec3f(5.0, 5.0, 110.0)));
+    }
+
+    /// Two faces of a tower meet on screen: what stands across the corner is
+    /// hidden, and an open gap between two walls hides nothing seen through it.
+    #[test]
+    fn a_corner_has_no_crack_and_a_gap_stays_open() {
+        let eye = vec3f(0.0, 40.0, 0.0);
+        let mut r = OcclusionRaster::new(768, 448);
+        r.begin(&look(eye, vec3f(0.0, 10.0, -100.0)), eye);
+        // Its near corner points at the eye, its roof below it: three faces.
+        r.add_box(vec3f(3.0, 0.0, -90.0), vec3f(40.0, 30.0, -50.0));
+        r.add_box(vec3f(-40.0, 0.0, -90.0), vec3f(-3.0, 30.0, -50.0));
+        r.finish();
+        assert!(r.occluded(vec3f(4.5, 1.0, -88.0), vec3f(30.0, 27.0, -80.0)), "astride the edges of three faces");
+        assert!(!r.occluded(vec3f(-20.0, 0.0, -130.0), vec3f(20.0, 5.0, -120.0)), "through the gap");
+        r.add_box(vec3f(-3.0, 0.0, -90.0), vec3f(-0.05, 30.0, -50.0));
+        r.add_box(vec3f(0.05, 0.0, -90.0), vec3f(3.0, 30.0, -50.0));
+        r.finish();
+        assert!(!r.occluded(vec3f(-20.0, 0.0, -130.0), vec3f(20.0, 5.0, -120.0)), "through ten centimetres of it");
     }
 }

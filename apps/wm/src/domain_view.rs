@@ -1,8 +1,8 @@
 //! A HAL child's lent surface in the ordinary desk. The HAL owns compilation and rendering;
 //! this widget only presents the latest frame and forwards input in the child's points.
 use crate::own_chrome::ChromePresses;
-use crate::tile::TileHost;
-use crate::window_frame::WindowEdge;
+use crate::tile::{draw_parts, TileHost};
+use crate::window_frame::{DrawWindowInside, WindowEdge};
 use makepad_app_host::ClientId;
 use makepad_widgets::*;
 use makepad_widgets::makepad_draw::render_target::{RenderTarget, RenderTargetFormat};
@@ -36,13 +36,15 @@ script_mod! {
         // The window's edge, where the desk shows this surface as the window (`set_window_edge`).
         radius: 0.0
         rim: vec2(0.0, 0.0)
-        window_edge: mod.draw.window_edge
+        window_cut: mod.draw.window_cut
         pixel: fn() {
+            // Before the surface is read, so that its colour takes no register meanwhile.
+            let cut = self.window_cut(self.pos * self.rect_size, self.rect_size, self.radius, self.rim)
             let uv = self.crop_origin + self.pos * self.crop_span
             let anchored = min(uv * self.expect_px, max(self.tex_px - vec2(0.5, 0.5), vec2(0.5, 0.5))) / self.tex_px
             let at = mix(uv, anchored, step(0.5, min(self.expect_px.x, self.expect_px.y)))
             let color = self.tex.sample(at) * self.fade * vec4(self.light, self.light, self.light, 1.0)
-            return self.window_edge(color, self.pos * self.rect_size, self.rect_size, self.radius, self.rim)
+            return vec4(vec3(self.rim.x * cut.x), cut.x) + color * cut.y
         }
     }
     let boot = #(boot_document(vm))
@@ -98,6 +100,23 @@ script_mod! {
         sigma: instance(4.0)
         pixel: boot.layer.pixel
     }
+    // The whole of a lean card's ground, one opaque quad: the deep field, its haze, and the baked
+    // disk turned to its place. `view`: the galaxy's centre and the bake's half side, in points.
+    mod.draw.LaunchGround = mod.draw.DrawQuad {
+        disk: texture_2d(float)
+        view: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        turn: uniform(vec2(1.0, 0.0))
+        light: uniform(1.0)
+        fault: uniform(0.0)
+        pixel: fn() {
+            let d = (self.pos * self.rect_size - self.view.xy) / self.view.z
+            let q = vec2(d.x * self.turn.x + d.y * self.turn.y, d.y * self.turn.x - d.x * self.turn.y)
+            let haze = max(1.0 - 0.4 * dot(d, d), 0.0)
+            let c = #x08060f.rgb + mix(#x150f2c.rgb, #x2a0d12.rgb, self.fault) * haze * haze
+            // (the bake is dark at its edge, which goes on past it)
+            return vec4(c + self.disk.sample(clamp(q * 0.5 + vec2(0.5), vec2(0.0), vec2(1.0))).rgb * self.light, 1.0)
+        }
+    }
     // The ground of what lies over a live app: a rounded plate, with sides as round as it is high.
     mod.draw.BusyPlate = mod.draw.DrawQuad {
         opacity: instance(0.0)
@@ -120,7 +139,9 @@ script_mod! {
         galaxy: mod.draw.DrawLaunch{}
         stars: mod.draw.LaunchStars{}
         blur: mod.draw.LaunchLayer{}
+        ground: mod.draw.LaunchGround{}
         draw_app: mod.widgets.DrawDomain{}
+        draw_inside: mod.draw.DrawWindowInside{}
         status: Label{text: "starting…" width: Fill align: Align{x: 0.5} draw_text.color: #xADB5D2 draw_text.text_style.font_size: 12}
         title: Label{text: "" width: Fill align: Align{x: 0.5} draw_text.color: #xF6F1EA draw_text.text_style.font_size: 14}
         busy_plate: mod.draw.BusyPlate{}
@@ -152,11 +173,24 @@ pub struct DrawLaunch {
 
 type Record = ([f32; 4], [f32; 4]);
 
+/// Of a lean card's functions and dust grains, one in this many is drawn.
+const LEAN_EVERY: u32 = 24;
+/// A lean card's next frame is asked for after this long (s): short of two 60 Hz refreshes, so
+/// the second one shows it.
+const LEAN_FRAME: f64 = 0.028;
+/// The side of the baked disk (pixels), and the half side it covers (disk radii, boot.splash's
+/// `disk_extent`).
+const DISK_BAKE: u32 = 256;
+const DISK_REACH: f32 = 1.4;
+
 #[derive(Default)]
 struct LaunchField {
     fixed: Vec<Record>,
     stars: Vec<Record>,
     slots: std::collections::HashMap<u32, usize>,
+    /// Functions installed, of which one in `every` is a star.
+    births: u32,
+    every: u32,
     previous: f32,
     reach: f32,
     rate: f32,
@@ -212,16 +246,16 @@ impl LaunchField {
     fn draw(&self, cx: &mut Cx2d, disk: &mut DrawLaunch, stars: &mut DrawLaunch, rect: Rect, dpi: f32, look: &FieldLook) {
         for (draw, records) in [(disk, &self.fixed), (stars, &self.stars)] {
             if records.is_empty() { continue; }
-            draw.draw_vars.set_uniform(cx, live_id!(viewport), &[rect.size.x as f32, rect.size.y as f32]);
-            draw.draw_vars.set_uniform(cx, live_id!(dpi), &[dpi]);
-            draw.draw_vars.set_uniform(cx, live_id!(time), &[look.time]);
-            draw.draw_vars.set_uniform(cx, live_id!(view), &look.view);
-            draw.draw_vars.set_uniform(cx, live_id!(field_params), &look.params);
-            draw.draw_vars.set_uniform(cx, live_id!(field_fall), &look.fall);
-            draw.draw_vars.set_uniform(cx, live_id!(field_stars), &[look.exposure, 0.0, 0.0, 0.0]);
-            draw.draw_vars.set_uniform(cx, live_id!(field_fault), &[look.fault, 0.0, 0.0, 0.0]);
-            draw.draw_vars.set_uniform(cx, live_id!(field_layer), &look.layer);
-            draw.draw_vars.set_uniform(cx, live_id!(field_bar), &look.bar);
+            draw.draw_vars.set_uniform(cx, id!(viewport), &[rect.size.x as f32, rect.size.y as f32]);
+            draw.draw_vars.set_uniform(cx, id!(dpi), &[dpi]);
+            draw.draw_vars.set_uniform(cx, id!(time), &[look.time]);
+            draw.draw_vars.set_uniform(cx, id!(view), &look.view);
+            draw.draw_vars.set_uniform(cx, id!(field_params), &look.params);
+            draw.draw_vars.set_uniform(cx, id!(field_fall), &look.fall);
+            draw.draw_vars.set_uniform(cx, id!(field_stars), &[look.exposure, 0.0, 0.0, 0.0]);
+            draw.draw_vars.set_uniform(cx, id!(field_fault), &[look.fault, 0.0, 0.0, 0.0]);
+            draw.draw_vars.set_uniform(cx, id!(field_layer), &look.layer);
+            draw.draw_vars.set_uniform(cx, id!(field_bar), &look.bar);
             draw.rect_pos = rect.pos.into();
             draw.rect_size = rect.size.into();
             draw.begin_many_instances(cx);
@@ -234,17 +268,22 @@ impl LaunchField {
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, lean: bool) {
+        self.every = if lean { LEAN_EVERY } else { 1 };
         self.reach = galaxy::REACH0;
         #[cfg(makepad_os)]
         { self.seen = Some(install_word(u32::MAX) as u32); }
-        for band in 0..4 {
-            self.fixed.push(([0.0; 4], [6.0, band as f32, 0.0, 0.0]));
+        // (a lean card's ground is `draw_ground`; its progress is the bar's alone)
+        if !lean {
+            for band in 0..4 {
+                self.fixed.push(([0.0; 4], [6.0, band as f32, 0.0, 0.0]));
+            }
+            for kind in [3.0, 4.0, 5.0, 7.0] {
+                self.fixed.push(([0.0; 4], [kind, 0.0, 0.0, 0.0]));
+            }
         }
-        for kind in [3.0, 4.0, 5.0, 7.0, 8.0] {
-            self.fixed.push(([0.0; 4], [kind, 0.0, 0.0, 0.0]));
-        }
-        for i in 0..galaxy::DUST {
+        self.fixed.push(([0.0; 4], [8.0, 0.0, 0.0, 0.0]));
+        for i in (0..galaxy::DUST).step_by(self.every as usize) {
             let d = galaxy::dust_at(i as u32);
             self.fixed.push(([d.angle, d.radius, d.size, d.target], [1.0, d.delay, d.turn, d.seed]));
         }
@@ -258,14 +297,16 @@ impl LaunchField {
             info[if f.o3 { 1 } else { 2 }] = time + 1.0;
         } else if !f.o3 {
             // An O3 install without a birth belongs to the already-running desktop.
-            let i = self.stars.len();
-            self.slots.insert(f.slot, i);
-            self.stars.push(galaxy::star_record(i as u32, 0.0, f.weight, time, 0.0, 0.0));
+            let birth = self.births;
+            self.births += 1;
+            if birth % self.every.max(1) != 0 { return; }
+            self.slots.insert(f.slot, self.stars.len());
+            self.stars.push(galaxy::star_record(birth, 0.0, f.weight, time, 0.0, 0.0));
         }
     }
 
     fn advance(&mut self, time: f32, linked: u32) {
-        let old = self.stars.len();
+        let (old, known) = (self.stars.len(), self.births);
         let dt = (time - self.previous).max(0.0);
         #[cfg(makepad_os)]
         if let Some(mut i) = self.seen {
@@ -279,17 +320,16 @@ impl LaunchField {
         }
         // Hosts without the install log only report a linked function count.
         if self.seen.is_none() {
-            for slot in old as u32..linked {
+            for slot in known..linked {
                 self.install(galaxy::Install { slot, weight: 56, o3: false, aux: false }, time);
             }
         }
-        let count = self.stars.len();
-        let born = (count - old) as f32;
+        let born = (self.stars.len() - old) as f32;
         for (i, (rect, _)) in self.stars[old..].iter_mut().enumerate() {
             rect[3] = self.previous + dt * (i + 1) as f32 / born;
         }
-        self.reach += (galaxy::reach_of(count as f32) - self.reach) * (1.0 - (-dt * 4.0).exp());
-        self.rate += (born / dt.max(1.0 / 240.0) - self.rate) * (1.0 - (-dt * 2.5).exp());
+        self.reach += (galaxy::reach_of(self.births as f32) - self.reach) * (1.0 - (-dt * 4.0).exp());
+        self.rate += ((self.births - known) as f32 / dt.max(1.0 / 240.0) - self.rate) * (1.0 - (-dt * 2.5).exp());
         self.previous = time;
     }
 }
@@ -305,9 +345,20 @@ pub struct MpDomainView {
     #[rust] blur_targets: Option<[RenderTarget; 2]>,
     #[rust] blurred_frame: Option<u64>,
     #[redraw] #[live] stars: DrawLaunch,
+    /// The card is drawn for a tile-based mobile GPU: the disk is baked once and the ground is one
+    /// quad that samples it, one star in `LEAN_EVERY` is drawn, no Gaussian is under the app that
+    /// fades in, and what moves is drawn at most 30 times a second.
+    #[rust(cfg!(makepad_os))] lean: bool,
+    #[redraw] #[live] ground: DrawQuad,
+    /// The baked disk, and whether it is the halted one.
+    #[rust] disk: Option<(RenderTarget, bool)>,
+    /// The next frame of a lean card.
+    #[rust] pace: Timer,
     #[rust] linked: u32,
     #[rust] field: LaunchField,
-    #[redraw] #[live] draw_app: DrawDomain,
+    /// The surface but for the window's edge, and the frame along it.
+    #[redraw] #[live] draw_inside: DrawWindowInside,
+    #[live] draw_app: DrawDomain,
     #[find] #[redraw] #[live] status: WidgetRef,
     #[rust] started: Option<f64>,
     #[rust] line: String,
@@ -325,6 +376,11 @@ pub struct MpDomainView {
     #[rust] surface: Option<LentId>,
     #[rust] ready: bool,
     #[rust] asked: Option<(Vec2d, f64)>,
+    /// The newest size and scale, while the child has yet to show a frame of the one it was told
+    /// (`asked`): a drag moves on faster than an app draws, and every size makes it new surfaces.
+    #[rust] wanted: Option<(Vec2d, f64)>,
+    /// The child is told `wanted` by then, whatever it shows.
+    #[rust] ask_late: Timer,
     #[rust] target: Option<Vec2d>,
     #[rust] child_size: Vec2d,
     /// The surface's pixels (its latest ChildWindow): what `presented_image` names.
@@ -335,6 +391,10 @@ pub struct MpDomainView {
     #[rust] live_resize: bool,
     /// The window's edge, while the desk shows this surface as the window.
     #[rust] edge: WindowEdge,
+    /// What of the surface its next draw shows (`set_visible_parts`).
+    #[rust] parts: Option<Vec<Rect>>,
+    /// The app fills its window: its surface has no see-through pixel.
+    #[rust] solid: bool,
     #[rust] crop: Option<(Vec2d, Vec2d)>,
     #[rust(1.0f32)] fade: f32,
     #[rust(true)] takes_key_focus: bool,
@@ -363,6 +423,9 @@ pub struct MpDomainView {
     #[rust] jit_field: Option<LaunchField>,
 }
 
+/// How long a child may take to show the size it was told before it is told the next one (s).
+const ASK_PATIENCE: f64 = 0.5;
+
 /// The badge over an app that waits for the JIT comes and goes over this long (s).
 const JIT_BUSY_FADE: f64 = 0.15;
 
@@ -381,6 +444,9 @@ impl MpDomainView {
                 Rect { pos: self.last_pointer, size: Vec2d::default() }, TextInputConfig::default()));
         }
     }
+
+    /// Whether the app fills its window (`desk::fills_its_window`).
+    pub(crate) fn set_solid(&mut self, solid: bool) { self.solid = solid; }
 
     pub fn linked_functions(&mut self, count: u32) {
         self.linked = count;
@@ -403,20 +469,20 @@ impl MpDomainView {
                 let source = if i == 0 { texture } else { &targets[0].texture };
                 let step = if i == 0 { [1.0 / w as f32, 0.0] } else { [0.0, 1.0 / h as f32] };
                 self.blur.draw_vars.set_texture(0, source);
-                self.blur.draw_vars.set_dyn_instance(cx, live_id!(dir), &step);
-                self.blur.draw_vars.set_dyn_instance(cx, live_id!(mode), &[i as f32 + 1.0]);
-                self.blur.draw_vars.set_dyn_instance(cx, live_id!(sigma), &[galaxy::SIGMA]);
+                self.blur.draw_vars.set_dyn_instance(cx, id!(dir), &step);
+                self.blur.draw_vars.set_dyn_instance(cx, id!(mode), &[i as f32 + 1.0]);
+                self.blur.draw_vars.set_dyn_instance(cx, id!(sigma), &[galaxy::SIGMA]);
                 self.blur.draw_abs(cx, draw);
                 targets[i].end(cx);
             }
             self.blurred_frame = Some(self.frames);
         }
         self.blur.draw_vars.set_texture(0, &targets[1].texture);
-        self.blur.draw_vars.set_uniform(cx, live_id!(dpi), &[dpi as f32]);
-        self.blur.draw_vars.set_uniform(cx, live_id!(rect), &[0.0, 0.0, rect.size.x as f32, rect.size.y as f32]);
-        self.blur.draw_vars.set_dyn_instance(cx, live_id!(mode), &[0.0]);
-        self.blur.draw_vars.set_dyn_instance(cx, live_id!(dim), &[galaxy::BLUR_DIM]);
-        self.blur.draw_vars.set_dyn_instance(cx, live_id!(opacity), &[self.fade]);
+        self.blur.draw_vars.set_uniform(cx, id!(dpi), &[dpi as f32]);
+        self.blur.draw_vars.set_uniform(cx, id!(rect), &[0.0, 0.0, rect.size.x as f32, rect.size.y as f32]);
+        self.blur.draw_vars.set_dyn_instance(cx, id!(mode), &[0.0]);
+        self.blur.draw_vars.set_dyn_instance(cx, id!(dim), &[galaxy::BLUR_DIM]);
+        self.blur.draw_vars.set_dyn_instance(cx, id!(opacity), &[self.fade]);
         self.blur.draw_abs(cx, rect);
     }
 
@@ -427,10 +493,52 @@ impl MpDomainView {
         self.shown
     }
 
+    /// The card moves: draws it again, on the next frame or, lean, on the next 30 Hz beat.
+    fn animate(&mut self, cx: &mut Cx) {
+        if !self.lean {
+            self.redraw(cx);
+        } else if self.pace.is_empty() {
+            self.pace = cx.start_timeout(LEAN_FRAME);
+        }
+    }
+
+    /// A lean card's ground: the whole tile once, opaque.
+    fn draw_ground(&mut self, cx: &mut Cx2d, rect: Rect, look: &FieldLook, light: f32) {
+        let halted = look.fault > 0.0;
+        if self.disk.as_ref().is_none_or(|(_, baked)| *baked != halted) {
+            let (mut target, _) = self.disk.take().unwrap_or_else(|| (RenderTarget::new(cx, "launch_disk"), halted));
+            target.ensure_kept(cx, (DISK_BAKE, DISK_BAKE), RenderTargetFormat::Bgra8);
+            target.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
+            let side = DISK_BAKE as f32;
+            let full = FieldLook {
+                time: 0.0,
+                view: [side * 0.5, side * 0.5, side * 0.5 / DISK_REACH, 1.0],
+                params: [0.0, 1.0, -1.0, -1.0],
+                fall: [1.0, 0.0, 0.0, -1.0],
+                exposure: 1.0,
+                fault: look.fault,
+                layer: [1.0, 1.0, 0.0, -1.0],
+                bar: [0.0; 4],
+            };
+            let disk = LaunchField { fixed: vec![([0.0; 4], [3.0, 0.0, 0.0, 0.0])], ..Default::default() };
+            disk.draw(cx, &mut self.galaxy, &mut self.stars, Rect { pos: Vec2d::default(), size: dvec2(side as f64, side as f64) }, 1.0, &full);
+            target.end(cx);
+            self.disk = Some((target, halted));
+        }
+        let Some((disk, _)) = &self.disk else { return };
+        let vars = &mut self.ground.draw_vars;
+        vars.set_texture(0, &disk.texture);
+        vars.set_uniform(cx, id!(view), &[look.view[0], look.view[1], look.view[2] * DISK_REACH, 0.0]);
+        vars.set_uniform(cx, id!(turn), &[look.params[0].cos(), look.params[0].sin()]);
+        vars.set_uniform(cx, id!(light), &[light]);
+        vars.set_uniform(cx, id!(fault), &[look.fault]);
+        self.ground.draw_abs(cx, rect);
+    }
+
     fn draw_field(&mut self, cx: &mut Cx2d, rect: Rect, dpi: f32, time: f32, elapsed: f32, working: bool) {
         let progress = self.step_progress(Cx::time_now());
         let field = &mut self.field;
-        if field.fixed.is_empty() { field.start(); }
+        if field.fixed.is_empty() { field.start(self.lean); }
         field.advance(time, self.linked);
         let (w, h) = (rect.size.x as f32, rect.size.y as f32);
         let (radius, cy) = galaxy::geometry(w, h, !working);
@@ -452,14 +560,18 @@ impl MpDomainView {
                 [(w - 72.0).min(260.0), label_top(h as f64) as f32 - 8.0, progress, 0.0]
             } else { [0.0; 4] },
         };
-        field.draw(cx, &mut self.galaxy, &mut self.stars, rect, dpi, &look);
+        if self.lean {
+            // the disk brightens with the progress; the app fades in over an opaque ground
+            self.draw_ground(cx, rect, &look, (0.35 + 0.65 * progress) * look.layer[1]);
+        }
+        self.field.draw(cx, &mut self.galaxy, &mut self.stars, rect, dpi, &look);
     }
 
     /// The app waits for the JIT in the middle of its run (`busy`), or goes on. Its last frame
     /// stays up; `detail` is what the badge over it says.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_jit_busy(&mut self, cx: &mut Cx, busy: bool, detail: &str) {
-        if busy { self.jit_busy_detail = if detail.is_empty() { "JIT compiling…" } else { detail }.to_string(); }
+        if busy { self.jit_busy_detail = if detail.is_empty() { "Relax compiling…" } else { detail }.to_string(); }
         if self.jit_busy == busy { return; }
         self.jit_busy = busy;
         self.redraw(cx);
@@ -498,8 +610,8 @@ impl MpDomainView {
         let words = rect.size.x >= 170.0 && rect.size.y >= 150.0;
         let middle = rect.pos + rect.size * 0.5 - dvec2(0.0, if words { 17.0 } else { 0.0 });
         let badge = Rect { pos: middle - dvec2(side, side) * 0.5, size: dvec2(side, side) }.device_round(dpi);
-        self.busy_plate.draw_vars.set_uniform(cx, live_id!(dpi), &[dpi as f32]);
-        self.busy_plate.draw_vars.set_dyn_instance(cx, live_id!(opacity), &[fade]);
+        self.busy_plate.draw_vars.set_uniform(cx, id!(dpi), &[dpi as f32]);
+        self.busy_plate.draw_vars.set_dyn_instance(cx, id!(opacity), &[fade]);
         self.busy_plate.draw_abs(cx, badge);
         // under it a pill as wide as its words, which are centred on their ink
         let caption = words.then(|| {
@@ -568,29 +680,64 @@ impl MpDomainView {
         if surface.is_some() { self.ready = false; }
         self.surface = Some(e.texture);
         self.window = Some(e.window);
+        let shown = (self.child_size, self.child_px);
         self.child_size = dvec2(e.width as f64 / e.dpi, e.height as f64 / e.dpi);
         self.child_px = [e.width, e.height];
         // A phone face supplies its own DPI. A resized boot card uses the child's DPI.
         let initial = self.early_size.take().or_else(|| self.target.map(|size| (size, e.dpi)));
-        if let Some((size, dpi)) = initial {
-            if size.x > 0.0 && size.y > 0.0 && self.asked != Some((size, dpi)) {
-                self.asked = Some((size, dpi));
-                cx.hal_child_geom(e.child, e.window, size, dpi);
-            }
-        }
+        if let Some((size, dpi)) = initial { self.ask(cx, size, dpi); }
+        if self.wanted.is_some() && self.shows_asked() { self.tell_wanted(cx); }
         match (&self.texture, surface) {
             (Some(texture), Some(surface)) => texture.set_hal_lent(cx, surface),
             (None, _) => self.texture = Some(Texture::from_hal_lent(cx, e.texture)),
+            // The answer to a request that changed nothing: the desk shows this window already.
+            (Some(_), None) if shown == (self.child_size, self.child_px) => return,
             (Some(_), None) => {}
         }
         self.serial += 1;
         self.redraw(cx);
     }
 
-    /// The size the child was told, in its pixels, while frames of another size are anchored
+    /// Tells the child its size and scale, once. The scale crosses the HAL as an `f32` and comes
+    /// back in the child's `ChildWindow`: compared any finer, the window's own scale and that
+    /// answer differ for good, and each frame would ask again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ask(&mut self, cx: &mut Cx, size: Vec2d, dpi: f64) {
+        if self.domain.is_none() || self.window.is_none() { return }
+        let ask = (size, dpi as f32 as f64);
+        if size.x <= 0.0 || size.y <= 0.0 || self.newest_ask() == Some(ask) { return; }
+        self.wanted = Some(ask);
+        if self.asked.is_none() || self.shows_asked() {
+            self.tell_wanted(cx);
+        } else if self.ask_late.is_empty() {
+            self.ask_late = cx.start_timeout(ASK_PATIENCE);
+        }
+    }
+
+    /// Tells the child the newest size.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tell_wanted(&mut self, cx: &mut Cx) {
+        cx.stop_timer(std::mem::replace(&mut self.ask_late, Timer::empty()));
+        let (Some(domain), Some(window), Some(ask)) = (self.domain, self.window, self.wanted.take()) else { return };
+        if self.asked != Some(ask) {
+            self.asked = Some(ask);
+            cx.hal_child_geom(domain, window, ask.0, ask.1);
+        }
+    }
+
+    /// The child's surface has the size it was told.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shows_asked(&self) -> bool {
+        self.asked.is_some_and(|(size, dpi)| window_pixels([size.x, size.y], dpi) == self.child_px)
+    }
+
+    /// The size and scale last asked for, told or not yet.
+    fn newest_ask(&self) -> Option<(Vec2d, f64)> { self.wanted.or(self.asked) }
+
+    /// The size the child is to have, in its pixels, while frames of another size are anchored
     /// at the top-left; zero once a frame of that size came after the live resize.
     fn expect_px(&mut self) -> Vec2f {
-        let told = self.asked.map(|(size, dpi)| window_pixels([size.x, size.y], dpi));
+        let told = self.newest_ask().map(|(size, dpi)| window_pixels([size.x, size.y], dpi));
         if self.anchor_frames && !self.live_resize && told.is_none_or(|told| told == self.child_px) {
             self.anchor_frames = false;
         }
@@ -607,14 +754,11 @@ impl MpDomainView {
     /// or with its first window if it has none yet.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn ask_size(&mut self, cx: &mut Cx, size: Vec2d, dpi: f64) {
-        let (Some(domain), Some(window)) = (self.domain, self.window) else {
+        if self.domain.is_none() || self.window.is_none() {
             self.early_size = Some((size, dpi));
             return;
-        };
-        if self.asked != Some((size, dpi)) {
-            self.asked = Some((size, dpi));
-            cx.hal_child_geom(domain, window, size, dpi);
         }
+        self.ask(cx, size, dpi);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -659,9 +803,12 @@ impl MpDomainView {
         self.ready = false;
         self.clear_jit_busy();
         self.asked = None;
+        self.wanted = None;
+        cx.stop_timer(std::mem::replace(&mut self.ask_late, Timer::empty()));
         self.first_frame = None;
         self.blur_targets = None;
         self.blurred_frame = None;
+        self.disk = None;
         self.started = None;
         self.field = LaunchField::default();
         self.linked = 0;
@@ -683,10 +830,25 @@ impl MpDomainView {
     }
 }
 
+/// What a window's card says of its app until the app draws: its name, then what goes on.
+pub(crate) fn launch_line(name: &str, status: DomainStatus, message: &str) -> String {
+    match status {
+        DomainStatus::Compiling => format!("{name}\n{message}"),
+        DomainStatus::Running => {
+            let what = message.strip_prefix("jit-busy").map_or(message, |detail| detail.trim_start_matches([':', ' ']));
+            format!("{name}\n{}", if what.is_empty() { "starting app" } else { what })
+        }
+        DomainStatus::Crashed => format!("crashed: {message}"),
+        DomainStatus::Exited => format!("exited {message}"),
+    }
+}
+
 #[cfg(test)]
 impl MpDomainView {
     /// The window's edge its surface draws with.
     pub(crate) fn window_edge(&self) -> WindowEdge { self.edge }
+    #[cfg(test)]
+    pub(crate) fn edge_shader(&self) -> usize { self.draw_app.draw_vars.draw_shader_id.unwrap().index }
     /// Its first frame came `secs` ago.
     pub(crate) fn first_frame_ago(&mut self, secs: f64) { self.first_frame = Some(crate::host::now() - secs); }
 }
@@ -696,7 +858,7 @@ impl TileHost for MpDomainView {
     fn set_status_line(&mut self, cx: &mut Cx, line: &str) {
         if self.started.is_none() {
             self.started = Some(Cx::time_now());
-            if self.field.fixed.is_empty() { self.field.start(); }
+            if self.field.fixed.is_empty() { self.field.start(self.lean); }
         }
         let (name, what) = line.split_once('\n').unwrap_or(("", line));
         self.title.set_text(cx, name);
@@ -731,6 +893,11 @@ impl TileHost for MpDomainView {
         self.anchor_frames |= on;
     }
     fn set_window_edge(&mut self, edge: Option<WindowEdge>) { self.edge = edge.unwrap_or_default(); }
+    fn opaque(&self) -> bool {
+        self.solid && self.ready && self.texture.is_some() && self.fade >= 1.0
+            && self.first_frame.is_some_and(|at| Reveal::at((crate::host::now() - at) as f32, false).done)
+    }
+    fn set_visible_parts(&mut self, parts: Option<Vec<Rect>>) { self.parts = parts; }
     fn set_close_crop(&mut self, crop: Option<(Vec2d, Vec2d)>) { self.crop = crop; }
     fn set_fade(&mut self, fade: f32) { self.fade = fade; }
     fn content_serial(&self) -> Option<u64> { (self.has_frame() && !self.jit_badge_shows()).then_some(self.serial) }
@@ -761,20 +928,15 @@ impl Widget for MpDomainView {
             .unwrap_or_else(|| cx.current_dpi_factor());
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect().device_round(dpi);
+        let parts = self.parts.take();
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(domain), Some(window)) = (self.domain, self.window) {
-            let size = self.target.unwrap_or(rect.size);
-            if size.x > 0.0 && size.y > 0.0 && self.asked != Some((size, dpi)) {
-                self.asked = Some((size, dpi));
-                cx.hal_child_geom(domain, window, size, dpi);
-            }
-        }
+        self.ask(cx, self.target.unwrap_or(rect.size), dpi);
         let elapsed = self.first_frame.filter(|_| self.ready).map_or(0.0, |at| (crate::host::now() - at) as f32);
         let reveal = Reveal::at(elapsed, false);
         let fade = reveal.sharp;
         if self.ready && !reveal.done {
-            self.draw_blurred(cx, rect, dpi);
-        } else if reveal.done && self.blur_targets.take().is_some() {
+            if !self.lean { self.draw_blurred(cx, rect, dpi); }
+        } else if reveal.done && (self.blur_targets.take().is_some() | self.disk.take().is_some()) {
             self.blurred_frame = None;
             self.field = LaunchField::default();
         }
@@ -783,25 +945,42 @@ impl Widget for MpDomainView {
             let time = if working { self.started.map_or(0.0, |t| (Cx::time_now() - t) as f32) } else { 1.5 };
             self.draw_field(cx, rect, dpi as f32, time, elapsed, working);
         }
-        if let Some(texture) = self.texture.as_ref().filter(|_| self.ready) {
-            self.draw_app.set_texture(0, texture);
+        if let Some(texture) = self.texture.clone().filter(|_| self.ready) {
             let (origin, span) = self.crop.unwrap_or((dvec2(0.0, 0.0), dvec2(1.0, 1.0)));
-            self.draw_app.crop_origin = vec2(origin.x as f32, origin.y as f32);
-            self.draw_app.crop_span = vec2(span.x as f32, span.y as f32);
-            self.draw_app.light = 1.0;
-            self.draw_app.fade = self.fade * fade;
-            self.draw_app.tex_px = vec2(self.child_px[0].max(1) as f32, self.child_px[1].max(1) as f32);
-            self.draw_app.expect_px = self.expect_px();
-            self.draw_app.radius = self.edge.radius;
-            self.draw_app.rim = self.edge.rim;
-            self.draw_app.draw_abs(cx, rect);
-            if fade < 1.0 { self.redraw(cx); }
+            let tex_px = vec2(self.child_px[0].max(1) as f32, self.child_px[1].max(1) as f32);
+            let expect_px = self.expect_px();
+            let (inside, frame) = self.edge.split(rect, parts, dpi);
+            let draw = &mut self.draw_inside;
+            draw.set_texture(0, &texture);
+            draw.crop = vec4(origin.x as f32, origin.y as f32, span.x as f32, span.y as f32);
+            // As `DrawDomain` places it: a frame of another size at its own size, or all of it.
+            (draw.stretch, draw.last) = if expect_px.x.min(expect_px.y) >= 0.5 {
+                (expect_px / tex_px, vec2((tex_px.x - 0.5).max(0.5), (tex_px.y - 0.5).max(0.5)) / tex_px)
+            } else {
+                (vec2(1.0, 1.0), vec2(f32::MAX, f32::MAX))
+            };
+            draw.tint = vec4(1.0, 1.0, 1.0, 1.0) * (self.fade * fade);
+            draw_parts(cx, inside.as_deref(), |cx| draw.draw_abs(cx, rect));
+            if !frame.is_empty() {
+                let draw = &mut self.draw_app;
+                draw.set_texture(0, &texture);
+                draw.crop_origin = vec2(origin.x as f32, origin.y as f32);
+                draw.crop_span = vec2(span.x as f32, span.y as f32);
+                draw.light = 1.0;
+                draw.fade = self.fade * fade;
+                draw.tex_px = tex_px;
+                draw.expect_px = expect_px;
+                draw.radius = self.edge.radius;
+                draw.rim = self.edge.rim;
+                draw_parts(cx, Some(&frame), |cx| draw.draw_abs(cx, rect));
+            }
+            if fade < 1.0 { self.animate(cx); }
             if self.jit_badge_shows() {
                 let now = crate::host::now();
                 self.step_jit_busy(now);
                 if self.jit_badge_shows() {
                     self.draw_jit_busy(cx, rect, dpi, now);
-                    if !self.hidden { self.redraw(cx); }
+                    if !self.hidden { self.animate(cx); }
                 }
             }
         } else {
@@ -813,7 +992,7 @@ impl Widget for MpDomainView {
                 self.title.draw_walk_all(cx, scope, label(y));
             }
             self.status.draw_walk_all(cx, scope, label(if rect.size.y > 90.0 { y + 24.0 } else { y }));
-            if self.started.is_some() && working && !self.hidden { self.redraw(cx); }
+            if self.started.is_some() && working && !self.hidden { self.animate(cx); }
         }
         cx.end_turtle_with_area(&mut self.area);
         self.update_ime(cx);
@@ -821,6 +1000,14 @@ impl Widget for MpDomainView {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if self.pace.is_event(event).is_some() {
+            self.pace = Timer::empty();
+            self.redraw(cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ask_late.is_event(event).is_some() { self.tell_wanted(cx); }
+        // the bake was GPU-only
+        if let Event::GpuReset = event { self.disk = None; }
         #[cfg(target_arch = "wasm32")]
         let _ = (cx, event);
         #[cfg(not(target_arch = "wasm32"))]
@@ -901,6 +1088,107 @@ mod launch_tests {
         assert_eq!(after.1[1], 1.4);
     }
 
+    /// A view with its style: its labels, its shaders.
+    fn styled_view(cx: &mut Cx) -> MpDomainView {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::device_shaders::script_mod(vm);
+            crate::window_frame::script_mod(vm);
+            super::script_mod(vm);
+            let value = script_eval!(vm, {mod.widgets.MpDomainView{}});
+            MpDomainView::script_from_value(vm, value)
+        })
+    }
+
+    /// Until its first frame a card shows each step of the link, then the functions as they come,
+    /// and what the app waits for in between.
+    #[test]
+    fn a_card_says_what_its_launch_does_until_the_first_frame() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = styled_view(&mut cx);
+        for (status, message, shows) in [
+            (DomainStatus::Compiling, "placing data", "placing data"),
+            (DomainStatus::Compiling, "preparing functions", "preparing functions"),
+            (DomainStatus::Running, "", "starting app"),
+            (DomainStatus::Running, "linked 120 functions", "linked 120 functions"),
+            (DomainStatus::Running, "jit-busy: linking functions", "linking functions"),
+            (DomainStatus::Running, "jit-busy", "starting app"),
+        ] {
+            view.set_status_line(&mut cx, &launch_line("Demo", status, message));
+            assert_eq!((view.title.text(), view.status.text()), ("Demo".to_string(), shows.to_string()));
+            assert!(!view.jit_badge_shows());
+        }
+        assert_eq!(launch_line("Demo", DomainStatus::Crashed, "out of memory"), "crashed: out of memory");
+    }
+
+    /// A lean card draws a few hundred small quads over its ground and spreads as the full one.
+    #[test]
+    fn a_lean_card_draws_a_share_of_the_galaxy() {
+        let mut fields = [false, true].map(|lean| {
+            let mut field = LaunchField::default();
+            field.start(lean);
+            #[cfg(makepad_os)]
+            { field.seen = None; }
+            field
+        });
+        for field in &mut fields {
+            for i in 1..=60 { field.advance(i as f32 / 30.0, i * 200); }
+        }
+        let [full, lean] = &fields;
+        assert_eq!((full.stars.len(), lean.stars.len()), (12_000, 500));
+        assert_eq!(lean.reach, full.reach);
+        assert!(lean.fixed.len() <= 1 + (galaxy::DUST as usize).div_ceil(LEAN_EVERY as usize), "{}", lean.fixed.len());
+        assert!(lean.fixed.iter().all(|(_, kind)| kind[0] == 1.0 || kind[0] == 8.0), "nothing as large as the tile");
+        for kind in [3.0, 4.0, 5.0, 6.0, 7.0] {
+            assert!(full.fixed.iter().any(|(_, k)| k[0] == kind), "{kind}");
+        }
+    }
+
+    /// A lean card bakes its disk once and asks for its next frame with one timer; a full one is
+    /// drawn on every frame.
+    #[test]
+    fn a_lean_card_bakes_once_and_paces_itself() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        for lean in [false, true] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut view = styled_view(&mut cx);
+            view.lean = lean;
+            view.set_status_line(&mut cx, "Demo\nstarting…");
+            let root = DrawPass::new(&mut cx);
+            let size = dvec2(640.0, 480.0);
+            root.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            let mut baked = None;
+            for frame in 0..3 {
+                cx.new_draw_event = DrawEvent::default();
+                let event = DrawEvent::default();
+                let mut draw = CxDraw::new(&mut cx, &event);
+                draw.begin_pass(&root, Some(1.0));
+                let mut cx2d = Cx2d::new(&mut draw);
+                list.begin_always(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_overlay());
+                view.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fill());
+                cx2d.end_pass_sized_turtle();
+                list.end(&mut cx2d);
+                drop(cx2d);
+                draw.end_pass(&root);
+                drop(draw);
+                assert_eq!(cx.new_draw_event.will_redraw(), !lean, "frame {frame}");
+                assert_eq!(view.pace.is_empty(), !lean);
+                assert_eq!(view.ground.area().is_empty(), !lean);
+                let disk = view.disk.as_ref().map(|(target, _)| (target.texture.texture_id(), view.pace.0));
+                assert_eq!(disk.is_some(), lean);
+                if frame > 0 { assert_eq!(disk, baked, "one bake, one timer"); }
+                baked = disk;
+            }
+            if lean {
+                let timer = Event::Timer(TimerEvent { timer_id: view.pace.0, time: None });
+                view.handle_event(&mut cx, &timer, &mut Scope::empty());
+                assert!(view.pace.is_empty() && cx.new_draw_event.will_redraw());
+            }
+        }
+    }
+
     /// A resize keeps the child's surface: its last frame stays up (no launch field, nothing
     /// blank) and shows at its own size until a frame of the size it was told comes after the drag.
     #[cfg(not(target_arch = "wasm32"))]
@@ -942,6 +1230,7 @@ mod launch_tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
+            crate::device_shaders::script_mod(vm);
             crate::window_frame::script_mod(vm);
             super::script_mod(vm);
             for (name, value) in [
@@ -949,6 +1238,7 @@ mod launch_tests {
                 ("disk", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawLaunch, "metal", false)})),
                 ("stars", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.LaunchStars, "metal", false)})),
                 ("layer", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.LaunchLayer, "metal", false)})),
+                ("ground", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.LaunchGround, "metal", false)})),
                 ("busy plate", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.BusyPlate, "metal", false)})),
             ] {
                 let source = vm.heap().string_with(value, |_heap, text| text.to_string()).expect("shader source");
@@ -983,6 +1273,81 @@ mod tests {
             let (size, dpi) = early.unwrap_or((target, e.dpi));
             assert_eq!(requests, [(e.child, e.window, size, dpi)]);
         }
+    }
+
+    /// A window scale no `f32` holds: the child's answer to a request is not a new one, neither
+    /// for the child nor for the desk's capture of the window.
+    #[test]
+    fn the_answer_to_a_size_request_asks_and_draws_nothing_more() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = cx.with_vm(MpDomainView::script_new);
+        let (size, dpi) = (dvec2(800.0, 500.0), 1.1f64);
+        let e = ChildWindowEvent {
+            child: 7, window: LentId { index: 1, gen: 1 }, texture: LentId { index: 2, gen: 1 },
+            width: 880, height: 550, dpi: dpi as f32 as f64, title: String::new(),
+        };
+        assert_ne!(e.dpi, dpi);
+        view.set_target_size(Some(size));
+        view.child_window(&mut cx, &e);
+        view.child_frame(&mut cx, e.texture);
+        let serial = view.content_serial();
+        for _ in 0..3 {
+            view.ask(&mut cx, size, dpi);
+            view.child_window(&mut cx, &e);
+        }
+        let asked = cx.take_platform_ops().into_iter().filter(|op| matches!(op, CxOsOp::ChildGeom { .. })).count();
+        assert_eq!((asked, view.content_serial()), (1, serial));
+    }
+
+    /// A scale dragged there and back faster than the child draws: it is told one size at a time,
+    /// always the newest, and at the end the last one.
+    #[test]
+    fn a_child_is_told_its_next_size_once_it_shows_the_last() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = cx.with_vm(MpDomainView::script_new);
+        let mut e = ChildWindowEvent {
+            child: 7, window: LentId { index: 1, gen: 1 }, texture: LentId { index: 2, gen: 1 },
+            width: 800, height: 500, dpi: 1.0, title: String::new(),
+        };
+        view.child_window(&mut cx, &e);
+        fn told(cx: &mut Cx) -> Vec<(Vec2d, f64)> {
+            cx.take_platform_ops().into_iter().filter_map(|op| match op {
+                CxOsOp::ChildGeom { size, dpi, .. } => Some((size, dpi)),
+                _ => None,
+            }).collect()
+        }
+        // A tile between fixed gaps in points: its pixels change a little with each step.
+        let tile = |step: i32| {
+            let dpi = f64::from(300 - (step - 200).abs()) / 100.0;
+            (dvec2(1920.0 / dpi - 24.0, 1080.0 / dpi - 48.0), dpi)
+        };
+        let (mut asks, mut at) = (Vec::new(), None);
+        for step in 0..=400 {
+            let (size, dpi) = tile(step);
+            view.ask_size(&mut cx, size, dpi);
+            let news = told(&mut cx);
+            assert!(news.len() <= 1);
+            if let Some(ask) = news.first() { assert!(at.is_none(), "two sizes at once"); at = Some((*ask, step)); asks.push(*ask); }
+            // The child shows a size four steps after it was told.
+            if let Some(((size, dpi), since)) = at.filter(|(_, since)| step - since >= 4) {
+                [e.width, e.height] = window_pixels([size.x, size.y], dpi);
+                e.dpi = dpi;
+                at = None;
+                view.child_window(&mut cx, &e);
+                if let Some(ask) = told(&mut cx).first() { assert!(since < step); at = Some((*ask, step)); asks.push(*ask); }
+            }
+        }
+        assert!((80..=102).contains(&asks.len()), "{} sizes for 400 steps", asks.len());
+        // One that shows nothing hears the newest size all the same.
+        if view.wanted.is_none() { view.ask_size(&mut cx, dvec2(700.0, 400.0), 1.0); }
+        if let Some(late) = view.wanted {
+            let timer = Event::Timer(TimerEvent { timer_id: view.ask_late.0, time: None });
+            view.handle_event(&mut cx, &timer, &mut Scope::empty());
+            assert_eq!(told(&mut cx), [(late.0, late.1)]);
+        }
+        assert!(view.wanted.is_none() && view.ask_late.is_empty());
+        view.clear_window(&mut cx);
+        assert!(view.newest_ask().is_none());
     }
 
     #[test]
@@ -1028,7 +1393,7 @@ mod tests {
 
         let settled = view.content_serial();
         assert!(settled.is_some());
-        view.set_jit_busy(&mut cx, true, "JIT compiling…");
+        view.set_jit_busy(&mut cx, true, "Relax compiling…");
         assert!(view.ready && view.content_serial().is_none(), "the tile keeps its frame and is drawn anew");
         for (at, fade) in [(10.0, 0.0), (10.075, 0.5), (10.15, 1.0), (12.0, 1.0)] {
             view.step_jit_busy(at);

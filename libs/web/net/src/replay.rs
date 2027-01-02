@@ -12,6 +12,7 @@ use crate::{
     NetError, NetLimits, NetTiming, NetTransport, OutgoingBody, RawHttpRequest, RawHttpResponse,
     ResponseMetadata, StreamHead, StreamRequest, StreamResponse, Url,
 };
+use makepad_compact_str::CompactStr;
 use makepad_network::digest::{sha256_hash, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -120,10 +121,10 @@ impl Secrets {
         changed
     }
 
-    fn scrub_text(&self, value: &mut String) -> bool {
-        let mut bytes = std::mem::take(value).into_bytes();
+    fn scrub_text(&self, value: &mut CompactStr) -> bool {
+        let mut bytes = value.as_bytes().to_vec();
         let changed = self.scrub(&mut bytes);
-        *value = String::from_utf8(bytes).unwrap_or_default();
+        if changed { *value = String::from_utf8(bytes).unwrap_or_default().into(); }
         changed
     }
 
@@ -163,7 +164,9 @@ impl Exchange {
         let encoding = http::content_coding(&self.head.headers).into_owned();
         let mut changed = secrets.scrub_headers(&mut self.head.headers);
         changed |= secrets.scrub_headers(&mut self.trailers);
-        if let Some(reason) = &mut self.head.status_text { changed |= secrets.scrub_text(reason); }
+        if let Some(reason) = &mut self.head.status_text {
+            changed |= secrets.scrub_text(reason);
+        }
         if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
             // Never save an opaque credential-bearing compressed response.
             // Keep the original framing and encoding when it is safe to do so.
@@ -473,8 +476,8 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
-    fn string(&mut self) -> Result<String, NetError> {
-        std::str::from_utf8(self.field()?).map(str::to_owned).map_err(|_| INVALID)
+    fn string(&mut self) -> Result<&'a str, NetError> {
+        std::str::from_utf8(self.field()?).map_err(|_| INVALID)
     }
 
     fn headers(&mut self, limits: &NetLimits) -> Result<Headers, NetError> {
@@ -482,7 +485,7 @@ impl<'a> Reader<'a> {
         if count > limits.max_headers { return Err(NetError::HeadersTooLarge); }
         let mut headers = Vec::new();
         for _ in 0..count {
-            headers.push((self.string()?, self.string()?));
+            headers.push((self.string()?.into(), self.string()?.into()));
         }
         http::check_headers(&headers, limits)?;
         Ok(headers)
@@ -551,7 +554,7 @@ impl ReplayCassette {
             let key = input.fixed()?;
             let status = u16::from_le_bytes(input.fixed()?);
             if status > 999 || status == 101 { return Err(INVALID); }
-            let status_text = input.flag()?.then(|| input.string()).transpose()?;
+            let status_text = input.flag()?.then(|| input.string()).transpose()?.map(CompactStr::from);
             if status_text.as_ref().is_some_and(|s| s.len() > limits.max_head_bytes
                 || s.contains(['\n', '\r', '\0'])) { return Err(INVALID); }
             let peer = input.string()?;

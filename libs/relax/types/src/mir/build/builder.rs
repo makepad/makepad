@@ -2,12 +2,12 @@
 use super::scope::Scopes;
 use super::place::{PlaceBase, PlaceBuilder};
 use super::scope::DropKind;
-use super::thir::{BodyTy as BodyKind, LocalVarId, PatKind, ThirBody};
+use super::thir::{BodyTy as BodyKind, LocalVarId, OptPatId, PatKind, ThirBody};
 use super::{BuildError, BuildResult, BuildRoot, Cfg, UnsupportedReason};
 use super::cfg::BlockAndExtension;
 use crate::borrowck::body::{BodyKind as OwnerKind, CheckedBody};
 use crate::expr_use::{self, Projection};
-use crate::mir::{BasicBlock, BindingForm, BindingMode, BodyKind as MirBodyKind, ByRef, FieldIdx, MirPhase, PlaceElem, Terminator, TerminatorKind, UpvarBorrowKind, UpvarCapture, VarBindingForm, VarBindingIntroduction, VariantIdx};
+use crate::mir::{BasicBlock, BindingForm, BindingMode, BodyKind as MirBodyKind, ByRef, CallTerm, FieldIdx, MirPhase, PlaceElem, TerminatorKind, UpvarBorrowKind, UpvarCapture, VarBindingForm, VarBindingIntroduction, VariantIdx};
 use crate::types::TyKind;
 use crate::upvar::CaptureKind;
 use super::cfg::BlockAnd;
@@ -89,8 +89,6 @@ pub struct Builder<'a> {
     pub upvars: Vec<CapturedPlace>,
     pub upvar_env: Option<UpvarEnv>,
     pub var_debug_info: Vec<VarDebugInfo>,
-    /// The projections of every place built so far; moved into the finished `Body`.
-    pub projs: crate::mir::ProjTable,
     /// Declaring the bindings of a desugaring's `let` (StmtKind::Let::super_).
     pub desugaring_let: bool,
     pub unit_temp: Option<Place>,
@@ -135,7 +133,7 @@ impl<'a> Builder<'a> {
             body_span: thir.span,
             arg_count,
             coroutine,
-            cfg: Cfg::default(),
+            cfg: Cfg::for_thir(&thir.thir),
             scopes: Scopes::new(),
             source_scopes: Vec::new(),
             source_scope: SourceScope(0),
@@ -144,12 +142,11 @@ impl<'a> Builder<'a> {
             fixed_temps: HashMap::default(),
             fixed_temps_scope: None,
             var_indices: HashMap::default(),
-            local_decls: LocalDecls::new(),
+            local_decls: LocalDecls::with_capacity(thir.thir.exprs.len() / 3 + arg_count + 2),
             canonical_user_type_annotations: Vec::new(),
             upvars: Vec::new(),
             upvar_env: None,
             var_debug_info: Vec::new(),
-            projs: crate::mir::ProjTable::new(),
             desugaring_let: false,
             unit_temp: None,
             allocs: AllocMap::default(),
@@ -210,7 +207,7 @@ impl<'a> Builder<'a> {
         // Allocate locals for the function arguments.
         for param_id in &thir.params {
             let param = &thir.thir[*param_id];
-            let span = param.pat.as_ref().map_or(thir.span, |pat| pat.span);
+            let span = param.pat.map_or(thir.span, |pat| thir.thir[pat].span);
             let source_info = SourceInfo { span, scope: SourceScope(0) };
             // Declare the argument and its debuginfo.
             let arg_local = Local(self.local_decls.len() as u32);
@@ -222,7 +219,7 @@ impl<'a> Builder<'a> {
                 kind: LocalKind::Arg,
                 local_info: LocalInfo::Boring,
             });
-            if let Some(name) = param.pat.as_ref().and_then(|pat| pat.simple_ident()) {
+            if let Some(name) = param.pat.and_then(|pat| thir.thir[pat].simple_ident()) {
                 self.var_debug_info.push(VarDebugInfo { name: self.root.cx.prog.syms.str(name).to_string(), source_info, place: Place::local(arg_local) });
             }
         }
@@ -238,16 +235,17 @@ impl<'a> Builder<'a> {
             let place = Place::local(local);
 
             // Make sure we drop (parts of) the argument even when not matched on.
-            self.schedule_drop(param.pat.as_ref().map_or(expr_span, |pat| pat.span), argument_scope, local, DropKind::Value)?;
+            self.schedule_drop(param.pat.map_or(expr_span, |pat| thir.thir[pat].span), argument_scope, local, DropKind::Value)?;
 
-            let Some(pat) = param.pat.as_ref() else {
+            let Some(pat_id) = param.pat else {
                 continue;
             };
             let original_source_scope = self.source_scope;
+            let pat = &thir.thir[pat_id];
             let span = pat.span;
             match &pat.kind {
                 // Don't introduce extra copies for simple bindings.
-                PatKind::Binding { var, mode: BindingMode(ByRef::No, mutability), subpattern: None, .. } => {
+                PatKind::Binding { var, mode: BindingMode(ByRef::No, mutability), subpattern: OptPatId::NONE, .. } => {
                     self.local_decls.set_mutability(local, *mutability);
                     self.local_decls.source_info_mut(local).scope = self.source_scope;
                     let local_info = if let Some(kind) = param.self_kind {
@@ -266,18 +264,18 @@ impl<'a> Builder<'a> {
                     self.var_indices.insert(*var, LocalsForNode::One(local));
                 }
                 _ => {
-                    scope = self.declare_bindings(scope, expr_span, pat, None, Some((Some(&place), span)))?;
+                    scope = self.declare_bindings(scope, expr_span, pat_id, None, Some((Some(&place), span)))?;
                     let place_builder = PlaceBuilder::from(local);
-                    block = self.place_into_pattern(block, pat, place_builder, false)?.into_block();
+                    block = self.place_into_pattern(block, pat_id, place_builder, false)?.into_block();
                 }
             }
             self.source_scope = original_source_scope;
         }
 
         // The patterns an async fn's coroutine matches against its captured arguments.
-        for (pat, var) in &thir.prologue {
-            scope = self.declare_bindings(scope, expr_span, pat, None, Some((None, pat.span)))?;
-            let place_builder = PlaceBuilder::from(PlaceBase::Upvar { var: *var });
+        for &(pat, var) in &thir.prologue {
+            scope = self.declare_bindings(scope, expr_span, pat, None, Some((None, thir.thir[pat].span)))?;
+            let place_builder = PlaceBuilder::from(PlaceBase::Upvar { var });
             block = self.place_into_pattern(block, pat, place_builder, false)?.into_block();
         }
 
@@ -329,7 +327,7 @@ impl<'a> Builder<'a> {
             self.var_debug_info.push(VarDebugInfo {
                 name: cp.name.clone(),
                 source_info: SourceInfo { span: Span { file: self.body_span.file, lo: place.span.lo, hi: place.span.hi }, scope: SourceScope(0) },
-                place: self.projs.place_from_slice(env, &projection),
+                place: self.cfg.arena.projs.place_from_slice(env, &projection),
             });
             upvars.push(cp);
         }
@@ -407,12 +405,11 @@ impl<'a> Builder<'a> {
         let never = self.root.cx.tcx.tys.never;
         for index in 0..self.cfg.basic_blocks.len() {
             let Some(term) = self.cfg.basic_blocks[index].terminator.as_ref() else { continue };
-            let TerminatorKind::Call { destination, target: Some(_), .. } = &term.kind else { continue };
-            let Ok(ty) = self.place_ty(destination).map(|t| t.ty) else { continue };
+            let TerminatorKind::Call(call) = term.kind else { continue };
+            let CallTerm { destination, target: Some(_), .. } = self.cfg.arena[call] else { continue };
+            let Ok(ty) = self.place_ty(&destination).map(|t| t.ty) else { continue };
             if ty == never {
-                if let Some(Terminator { kind: TerminatorKind::Call { target, .. }, .. }) = self.cfg.basic_blocks[index].terminator.as_mut() {
-                    *target = None;
-                }
+                self.cfg.arena[call].target = None;
             }
         }
     }
@@ -440,7 +437,7 @@ impl<'a> Builder<'a> {
             spread_arg: None,
             promoted: Vec::new(),
             coroutine: self.coroutine,
-            projs: self.projs,
+            arena: self.cfg.arena,
         })
     }
 

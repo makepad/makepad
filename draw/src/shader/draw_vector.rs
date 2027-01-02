@@ -47,7 +47,9 @@ script_mod! {
         v_param5: varying(float)
 
         vertex: fn() {
-            let pos = vec2(self.geom.x, self.geom.y);
+            // Paths hold window positions; rect_pos is how far an alignment moved
+            // what contains them after they were drawn.
+            let pos = vec2(self.geom.x, self.geom.y) + self.rect_pos;
             // uv.y <= 1 is cap coverage; round-cap carriers use
             // uv.y = 1 + cap_axis, where cap_axis runs 0..1 from centre to tip.
             let g_uv = unpack2f16(self.geom.uv)
@@ -66,6 +68,17 @@ script_mod! {
             self.v_param3 = g_p3c.x;
             self.v_param4 = self.geom.param4;
             self.v_param5 = self.geom.param5;
+            if self.geom.stroke_mult < -0.5 && self.geom.stroke_mult > -1.5 {
+                self.v_param0 = g_p0s.x + self.rect_pos.x;
+                self.v_param1 = g_p12.x + self.rect_pos.y;
+            } else if g_p0s.x > 0.5 {
+                self.v_param1 = g_p12.x + self.rect_pos.x;
+                self.v_param2 = g_p12.y + self.rect_pos.y;
+                if g_p0s.x < 1.5 {
+                    self.v_param3 = g_p3c.x + self.rect_pos.x;
+                    self.v_param4 = self.geom.param4 + self.rect_pos.y;
+                }
+            }
             let shifted = pos + self.draw_list.view_shift;
             self.v_world = shifted;
 
@@ -191,7 +204,7 @@ script_mod! {
         // Position in path/content coordinates for f32 metadata gradient evaluation.
         // Extending shaders that transform vertices (like DrawSvg) override this hook.
         grad_eval_pos: fn() -> vec2 {
-            return self.v_world - self.draw_list.view_shift
+            return self.v_world - self.draw_list.view_shift - self.rect_pos
         }
 
         eval_gradient: fn() {
@@ -338,7 +351,11 @@ script_mod! {
             let round_sd = 1.0 - length(vec2(self.v_tcoord.x * 2.0 - 1.0, cap_axis));
             let round_fw = length(vec2(dFdx(round_sd), dFdy(round_sd)));
             if cap > 1.0 {
-                alpha = clamp(round_sd / max(round_fw, 0.001), 0.0, 1.0)
+                var eff_fw = 1.0 / max(self.v_stroke_mult, 0.001);
+                if round_fw > 0.0001 {
+                    eff_fw = round_fw;
+                }
+                alpha = clamp(round_sd / eff_fw, 0.0, 1.0)
                     * self.get_stroke_mask();
                 if alpha * color.w <= 0.004 {
                     discard()
@@ -346,20 +363,36 @@ script_mod! {
             } else if self.v_stroke_mult > 1.5e6 {
                 let sd = self.v_tcoord.x;
                 let fw = length(vec2(dFdx(sd), dFdy(sd)));
-                alpha = clamp(0.5 + sd / max(fw, 0.001), 0.0, 1.0);
+                var eff_fw = 1.0;
+                if fw > 0.0001 {
+                    eff_fw = fw;
+                }
+                alpha = clamp(0.5 + sd / eff_fw, 0.0, 1.0);
                 if alpha * color.w <= 0.004 {
                     discard()
                 }
             } else if self.v_stroke_mult > 1e5 {
                 let d = self.v_tcoord.x * 2.0;
                 let fw = length(vec2(dFdx(d), dFdy(d)));
-                alpha = clamp(d / max(fw, 0.001), 0.0, 1.0);
+                var eff_fw = 1.0;
+                if fw > 0.0001 {
+                    eff_fw = fw;
+                }
+                alpha = clamp(d / eff_fw, 0.0, 1.0);
             } else {
                 let sd = 1.0 - abs(self.v_tcoord.x * 2.0 - 1.0);
                 let fw = length(vec2(dFdx(sd), dFdy(sd)));
                 let cap_fw = length(vec2(dFdx(cap), dFdy(cap)));
-                let cap_alpha = smoothstep(0.0, max(cap_fw, 0.001), cap);
-                alpha = clamp(sd / max(fw, 0.001), 0.0, 1.0)
+                var eff_fw = 1.0 / max(self.v_stroke_mult, 0.001);
+                if fw > 0.0001 {
+                    eff_fw = fw;
+                }
+                var eff_cap_fw = 1.0;
+                if cap_fw > 0.0001 {
+                    eff_cap_fw = cap_fw;
+                }
+                let cap_alpha = smoothstep(0.0, eff_cap_fw, cap);
+                alpha = clamp(sd / eff_fw, 0.0, 1.0)
                     * cap_alpha * self.get_stroke_mask();
             }
             return color * alpha

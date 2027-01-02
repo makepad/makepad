@@ -2025,15 +2025,9 @@ mod imp {
                 return Err("buffer contents returned null".to_string());
             }
 
-            let mut out = vec![0u8; len_bytes];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    ptr.add(readable_offset),
-                    out.as_mut_ptr(),
-                    len_bytes,
-                );
-            }
-            Ok(out)
+            // SAFETY: the range was checked against the buffer's length above, and the work that
+            // writes it is done
+            Ok(unsafe { std::slice::from_raw_parts(ptr.add(readable_offset), len_bytes) }.to_vec())
         }
 
         fn with_readable_buffer_bytes_range<R, F>(

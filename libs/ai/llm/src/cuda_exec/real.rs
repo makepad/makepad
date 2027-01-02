@@ -35,7 +35,7 @@ use makepad_ai_cuda::llm_ops::{
     quant_kind_bytes_per_256, quant_kind_is_official_only, quant_kind_mmq_ds4, quant_kind_routes,
     layer_norm, quantize_mmq_d4, quantize_mmq_ds4, quantize_q81,
     dequant_q8_0_f16, rms_norm_mul, rope_multi, rope_vision, sample_weigh, set_rows, softmax_mask, ssm_conv, unary, unary_mul,
-    upscale_bilinear, im2col_1d_f32, UNARY_COS, UNARY_SIN, UNARY_SQR,
+    upscale_bilinear, upscale_nearest, im2col_1d_f32, im2col_2d_f32, UNARY_COS, UNARY_SIN, UNARY_SQR,
 
     QUANT_IQ3S as MKLLM_QUANT_IQ3S, QUANT_IQ4NL as MKLLM_QUANT_IQ4NL,
     QUANT_IQ4XS as MKLLM_QUANT_IQ4XS, QUANT_Q3K as MKLLM_QUANT_Q3K,
@@ -1080,6 +1080,7 @@ enum KernelSel {
     // and is not a substitute.
     LayerNorm,
     UpscaleBilinear { aa: bool },
+    UpscaleNearest,
     // llama.cpp ggml-cuda.cu:3994-4004 RMS_NORM + MUL (+ ADD)
     NormMul { add: bool },
     RopeMulti,
@@ -1140,6 +1141,8 @@ enum KernelSel {
     Concat,
     // ggml IM2COL, 1D, f32 -> f32 (conv1d lowered to im2col + GEMM).
     Im2col1d,
+    // ggml IM2COL, 2D, f32 -> f32 or f16 (conv2d lowered to im2col + GEMM).
+    Im2col2d,
     SsmConv,
     // llama.cpp ggml-cuda.cu:4006 SSM_CONV + SILU
     SsmConvSilu,
@@ -1249,6 +1252,30 @@ fn unsupported_node(t: &Tensor, why: &str) -> LlamaError {
         t.op,
         why
     ))
+}
+
+/// Destination over source extent per axis, and the bilinear sample offset, as
+/// Metal's `dispatch_upscale` computes them.
+fn upscale_factors(t: &Tensor, s: &Tensor) -> ([f32; 4], f32) {
+    let mut sf: [f32; 4] = std::array::from_fn(|i| t.ne[i] as f32 / s.ne[i] as f32);
+    if (t.op_param_i32(0) & crate::core::GGML_SCALE_FLAG_ALIGN_CORNERS) == 0 {
+        return (sf, 0.5);
+    }
+    for i in 0..2 {
+        if t.ne[i] > 1 && s.ne[i] > 1 {
+            sf[i] = (t.ne[i] - 1) as f32 / (s.ne[i] - 1) as f32;
+        }
+    }
+    (sf, 0.0)
+}
+
+/// The extents as the kernels take them.
+fn extents_i32(t: &Tensor) -> Result<[i32; 4]> {
+    let mut out = [0; 4];
+    for (out, &ne) in out.iter_mut().zip(&t.ne) {
+        *out = i32::try_from(ne).map_err(|_| unsupported_node(t, &format!("extent {ne} exceeds i32")))?;
+    }
+    Ok(out)
 }
 
 fn select_kernel(
@@ -1577,15 +1604,21 @@ fn select_kernel(
             if s0.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 {
                 return Err(unsupported_node(t, "non-f32 upscale"));
             }
-            let mode_flags = t.op_param_i32(0);
-            if (mode_flags & 0xFF) != crate::core::ScaleMode::Bilinear as i32 {
-                return Err(unsupported_node(
-                    t,
-                    &format!("upscale mode {}", mode_flags & 0xFF),
-                ));
+            // The kernels write packed rows and address both sides in floats.
+            if t.nb[0] != 4 || s0.nb.iter().chain(&t.nb).any(|nb| nb % 4 != 0) {
+                return Err(unsupported_node(t, "upscale into strided rows or with unaligned strides"));
             }
-            KernelSel::UpscaleBilinear {
-                aa: (mode_flags & crate::core::GGML_SCALE_FLAG_ANTIALIAS) != 0,
+            let mode_flags = t.op_param_i32(0);
+            let known = 0xFF | crate::core::GGML_SCALE_FLAG_ALIGN_CORNERS | crate::core::GGML_SCALE_FLAG_ANTIALIAS;
+            if mode_flags & !known != 0 {
+                return Err(unsupported_node(t, &format!("upscale flags {mode_flags:#x}")));
+            }
+            match mode_flags & 0xFF {
+                m if m == crate::core::ScaleMode::Nearest as i32 => KernelSel::UpscaleNearest,
+                m if m == crate::core::ScaleMode::Bilinear as i32 => KernelSel::UpscaleBilinear {
+                    aa: (mode_flags & crate::core::GGML_SCALE_FLAG_ANTIALIAS) != 0,
+                },
+                m => return Err(unsupported_node(t, &format!("upscale mode {m}"))),
             }
         }
         Op::RmsNorm => KernelSel::Norm { l2: false },
@@ -1665,8 +1698,31 @@ fn select_kernel(
         }
         Op::Im2col => {
             let input = src(1)?;
-            if t.op_param_i32(6) != 0 {
-                return Err(unsupported_node(t, "2D im2col"));
+            let is_2d = t.op_param_i32(6);
+            if !matches!(is_2d, 0 | 1) {
+                return Err(unsupported_node(t, &format!("im2col is_2d flag {is_2d}")));
+            }
+            if is_2d == 1 {
+                if input.desc.ty != TensorType::F32 || !matches!(t.desc.ty, TensorType::F32 | TensorType::F16) {
+                    return Err(unsupported_node(t, "2D im2col needs f32 input and f32 or f16 output"));
+                }
+                // As on Metal, planes may be strided but rows are packed.
+                let packed_rows = input.nb[0] == 4 && input.nb[1] as i64 == 4 * input.ne[0];
+                if !packed_rows || input.nb[2] % 4 != 0 || input.nb[3] % 4 != 0 || !t.is_contiguous() {
+                    return Err(unsupported_node(t, "2D im2col with strided rows"));
+                }
+                // The output is [IC * KH * KW, OW, OH, N].
+                let kernel = src(0)?;
+                let cols = input.ne[2].checked_mul(kernel.ne[1]).and_then(|n| n.checked_mul(kernel.ne[0]));
+                if kernel.ne[2] != input.ne[2]
+                    || cols != Some(t.ne[0])
+                    || t.ne[3] != input.ne[3]
+                    || t.ne[1] < 0
+                    || t.ne[2] < 0
+                {
+                    return Err(unsupported_node(t, "2D im2col shape"));
+                }
+                return Ok(KernelSel::Im2col2d);
             }
             if input.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 {
                 return Err(unsupported_node(t, "im2col needs f32 input and output"));
@@ -4134,6 +4190,7 @@ impl Compiled {
                                 | KernelSel::Norm { .. }
                                 | KernelSel::LayerNorm
                                 | KernelSel::UpscaleBilinear { .. }
+                                | KernelSel::UpscaleNearest
                                 | KernelSel::Concat
                                 | KernelSel::GetRowsF32
                                 | KernelSel::GetRowsQuant(_) => {
@@ -5228,22 +5285,7 @@ impl ExecView<'_> {
             KernelSel::UpscaleBilinear { aa } => {
                 let s_id = self.src_id(&t, 0)?;
                 let s = &tensors[s_id];
-                // Mirrors metal_compiled.rs upscale arg construction.
-                let mut sf0 = t.ne[0] as f32 / s.ne[0] as f32;
-                let mut sf1 = t.ne[1] as f32 / s.ne[1] as f32;
-                let sf2 = t.ne[2] as f32 / s.ne[2] as f32;
-                let sf3 = t.ne[3] as f32 / s.ne[3] as f32;
-                let mode_flags = t.op_param_i32(0);
-                let mut poffs = 0.5f32;
-                if (mode_flags & crate::core::GGML_SCALE_FLAG_ALIGN_CORNERS) != 0 {
-                    poffs = 0.0;
-                    if t.ne[0] > 1 && s.ne[0] > 1 {
-                        sf0 = (t.ne[0] - 1) as f32 / (s.ne[0] - 1) as f32;
-                    }
-                    if t.ne[1] > 1 && s.ne[1] > 1 {
-                        sf1 = (t.ne[1] - 1) as f32 / (s.ne[1] - 1) as f32;
-                    }
-                }
+                let ([sf0, sf1, sf2, sf3], poffs) = upscale_factors(&t, s);
                 check(
                     unsafe {
                         upscale_bilinear(
@@ -5272,6 +5314,29 @@ impl ExecView<'_> {
                         )
                     },
                     "upscale_bilinear",
+                )
+            }
+            KernelSel::UpscaleNearest => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                let (sf, _) = upscale_factors(&t, s);
+                let (s_ne, t_ne) = (extents_i32(s)?, extents_i32(&t)?);
+                check(
+                    unsafe {
+                        upscale_nearest(
+                            self.ptr_of(s_id)?,
+                            self.ptr_of(node_id)?,
+                            s_ne,
+                            t_ne,
+                            sf,
+                            s.nb,
+                            t.nb[1],
+                            t.nb[2],
+                            t.nb[3],
+                            stream,
+                        )
+                    },
+                    "upscale_nearest",
                 )
             }
             KernelSel::RopeVision => {
@@ -5436,6 +5501,43 @@ impl ExecView<'_> {
                         )
                     },
                     "im2col",
+                )
+            }
+            KernelSel::Im2col2d => {
+                // src0 is the convolution kernel (only its extents are read),
+                // src1 the [IW, IH, IC, N] input.
+                let k_id = self.src_id(&t, 0)?;
+                let x_id = self.src_id(&t, 1)?;
+                let x = &tensors[x_id];
+                let [kw, kh, ..] = extents_i32(&tensors[k_id])?;
+                let [iw, ih, ic, n] = extents_i32(x)?;
+                let [_, ow, oh, _] = extents_i32(&t)?;
+                check(
+                    unsafe {
+                        im2col_2d_f32(
+                            self.ptr_of(x_id)?,
+                            self.ptr_of(node_id)?,
+                            iw,
+                            ih,
+                            ic,
+                            n,
+                            kw,
+                            kh,
+                            ow,
+                            oh,
+                            t.op_param_i32(0),
+                            t.op_param_i32(1),
+                            t.op_param_i32(2),
+                            t.op_param_i32(3),
+                            t.op_param_i32(4),
+                            t.op_param_i32(5),
+                            x.nb[2],
+                            x.nb[3],
+                            t.desc.ty == TensorType::F16,
+                            stream,
+                        )
+                    },
+                    "im2col_2d",
                 )
             }
             KernelSel::UnaryMul(op) => {
@@ -7175,6 +7277,72 @@ mod gated_delta_state_tests {
             .filter_map(|(i, case)| run(&runtime, case, 0x6d17 + i as u64))
             .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod spatial_selection_tests {
+    //! Malformed 2-D im2col and upscale nodes are refused at selection.
+    use super::{extents_i32, select_kernel, KernelSel};
+    use crate::cuda_exec::CudaGraphOptions;
+    use crate::{BufferUsage, Context, InitParams, ScaleMode, Tensor, TensorType};
+
+    /// Selects for `node` as built, which must succeed, then after each edit,
+    /// which must not.
+    fn refuses(tensors: &[Tensor], node: &Tensor, expected: fn(&KernelSel) -> bool, edits: &[(&str, fn(&mut Tensor))]) {
+        let select = |t: &Tensor| select_kernel(tensors, t, CudaGraphOptions::default());
+        assert!(select(node).is_ok_and(|kernel| expected(&kernel)));
+        for (what, edit) in edits {
+            let mut t = node.clone();
+            edit(&mut t);
+            assert!(select(&t).is_err(), "{what} was accepted");
+        }
+    }
+
+    #[test]
+    fn malformed_spatial_nodes_are_refused() {
+        let mut ctx = Context::new(InitParams { mem_size: 1 << 20, mem_buffer: None, no_alloc: false });
+        let (leaf, act) = (BufferUsage::Weights, BufferUsage::Activations);
+        let x = ctx.new_tensor(TensorType::F32, 4, &[8, 6, 3, 2], leaf).unwrap();
+        let k = ctx.new_tensor(TensorType::F32, 4, &[3, 2, 3, 1], leaf).unwrap();
+        let other_k = ctx.new_tensor(TensorType::F32, 4, &[3, 3, 2, 1], leaf).unwrap();
+        let col = ctx.im2col(k, x, 1, 1, 0, 0, 1, 1, true, TensorType::F32, act).unwrap();
+        let near = ctx.upscale_ext(x, 16, 12, 3, 2, ScaleMode::Nearest, false, false, act).unwrap();
+        let bilinear = ctx.upscale_ext(x, 16, 12, 3, 2, ScaleMode::Bilinear, true, true, act).unwrap();
+        let tensors = ctx.tensors();
+
+        // Shapes stay contiguous, so only the shape check can refuse them.
+        fn resize(t: &mut Tensor, axis: usize, ne: i64) {
+            t.ne[axis] = ne;
+            for i in 1..4 {
+                t.nb[i] = t.nb[i - 1] * t.ne[i - 1] as usize;
+            }
+        }
+        refuses(tensors, &tensors[col], |k| matches!(k, KernelSel::Im2col2d), &[
+            ("is_2d of 2", |t| t.set_op_param_i32(6, 2)),
+            ("is_2d of -1", |t| t.set_op_param_i32(6, -1)),
+            ("ne0 other than IC * KH * KW", |t| resize(t, 0, 17)),
+            ("ne3 other than N", |t| resize(t, 3, 1)),
+        ]);
+        // Same IC * KH * KW, other channel count.
+        let mut t = tensors[col].clone();
+        t.src[0] = Some(other_k);
+        assert!(select_kernel(tensors, &t, CudaGraphOptions::default()).is_err(), "kernel channels");
+
+        let edits: &[(&str, fn(&mut Tensor))] = &[
+            ("an unpacked destination", |t| t.nb = t.nb.map(|nb| nb * 2)),
+            ("an unaligned destination row", |t| t.nb[1] += 2),
+            ("an unknown flag", |t| t.op_params[0] |= 1 << 10),
+            ("the sign bit", |t| t.op_params[0] |= i32::MIN),
+            ("an unknown mode", |t| t.op_params[0] = 7),
+        ];
+        refuses(tensors, &tensors[near], |k| matches!(k, KernelSel::UpscaleNearest), edits);
+        refuses(tensors, &tensors[bilinear], |k| matches!(k, KernelSel::UpscaleBilinear { aa: true }), edits);
+
+        assert_eq!(extents_i32(&tensors[x]).unwrap(), [8, 6, 3, 2]);
+        let mut t = tensors[x].clone();
+        t.ne[1] = i64::from(i32::MAX) + 1;
+        assert!(extents_i32(&t).is_err(), "an extent past i32");
     }
 }
 

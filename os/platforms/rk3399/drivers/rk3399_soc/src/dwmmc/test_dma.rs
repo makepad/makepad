@@ -16,6 +16,8 @@ pub(super) struct DmaRam {
     prepared: Option<usize>,
     pub faults: std::collections::VecDeque<Fault>,
     pub retired: bool,
+    /// The card gets other bytes than the buffer holds.
+    corrupt_write: bool,
     pub copies: usize,
 }
 
@@ -32,7 +34,7 @@ impl MockIdmacMem {
         Self {
             ram: Arc::new(Mutex::new(DmaRam {
                 desc: vec![IdmacDesc::default(); 256], buf: vec![0; DMA_MIN_BYTES],
-                prepared: None, faults: Default::default(), retired: false, copies: 0,
+                prepared: None, faults: Default::default(), retired: false, corrupt_write: false, copies: 0,
             })),
             desc_bus: DESC_BASE, buf_bus: BUF_BASE, capacity: 256, len: DMA_MIN_BYTES,
         }
@@ -58,6 +60,12 @@ impl IdmacMemory for MockIdmacMem {
         out.copy_from_slice(&ram.buf[..out.len()]);
         ram.copies += 1;
     }
+    fn begin_device_read(&mut self, data: &[u8]) {
+        let mut ram = self.ram.lock().unwrap();
+        assert_ne!(ram.desc[0].des0 & IDMAC_OWN, 0, "descriptor publication precedes cache maintenance");
+        ram.buf[..data.len()].copy_from_slice(data);
+        ram.prepared = Some(data.len());
+    }
     fn retire(&mut self) { self.ram.lock().unwrap().retired = true; }
 }
 
@@ -68,14 +76,39 @@ pub(super) fn window(m: &MockMmio<Card>) -> (MockIdmacMem, Ram) {
     (mem, ram)
 }
 
-/// Follow bus addresses and the published length in each descriptor, as the engine does.
 pub(super) fn device_read(card: &Card, regs: &mut MockRegs, lba: u64) -> u32 {
+    let ram = card.dma_ram.clone().unwrap();
+    follow_chain(&ram, regs, IDSTS_RI, |buf, at| {
+        let sector = card.sector(lba + (at / SECTOR) as u64);
+        let start = at % SECTOR;
+        let n = (SECTOR - start).min(buf.len());
+        buf[..n].copy_from_slice(&sector[start..start + n]);
+        n
+    })
+}
+
+pub(super) fn device_write(card: &mut Card, regs: &mut MockRegs, lba: u64) -> u32 {
+    let ram = card.dma_ram.clone().unwrap();
+    let mut data = Vec::new();
+    let st = follow_chain(&ram, regs, IDSTS_TI, |buf, _| {
+        data.extend_from_slice(buf);
+        buf.len()
+    });
+    ram.lock().unwrap().prepared = None;
+    if ram.lock().unwrap().corrupt_write { data[0] ^= 0x80; }
+    card.write_bytes(lba, &data);
+    st
+}
+
+/// Follows bus addresses and the published length in each descriptor, as the engine does.
+/// `copy` moves what it can of the rest of one buffer, at an offset into the transfer.
+fn follow_chain(ram: &Ram, regs: &mut MockRegs, ended: u32, mut copy: impl FnMut(&mut [u8], usize) -> usize) -> u32 {
     let base = SDMMC_BASE;
     assert_eq!(regs.get(base + CTRL) & (CTRL_USE_IDMAC | CTRL_DMA_ENABLE), CTRL_USE_IDMAC | CTRL_DMA_ENABLE);
     assert_eq!(regs.get(base + BMOD), BMOD_DE | BMOD_FB);
     assert_eq!(regs.get(base + PLDMND), 1);
     assert_eq!(regs.get(base + IDINTEN), IDINTEN_ALL);
-    let mut ram = card.dma_ram.as_ref().unwrap().lock().unwrap();
+    let mut ram = ram.lock().unwrap();
     let total = regs.get(base + BYTCNT) as usize;
     assert_eq!(ram.prepared, Some(total));
     let fault = ram.faults.pop_front();
@@ -99,12 +132,7 @@ pub(super) fn device_read(card: &Card, regs: &mut MockRegs, lba: u64) -> u32 {
         let dst = (d.des2 - BUF_BASE) as usize;
         let mut copied = 0;
         while copied < len {
-            let at = transferred + copied;
-            let sector = card.sector(lba + (at / SECTOR) as u64);
-            let start = at % SECTOR;
-            let n = (SECTOR - start).min(len - copied);
-            ram.buf[dst + copied..dst + copied + n].copy_from_slice(&sector[start..start + n]);
-            copied += n;
+            copied += copy(&mut ram.buf[dst + copied..dst + len], transferred + copied);
         }
         let last = d.des0 & IDMAC_LD != 0;
         if !last || fault != Some(Fault::Own) { ram.desc[i].des0 &= !IDMAC_OWN; }
@@ -119,8 +147,9 @@ pub(super) fn device_read(card: &Card, regs: &mut MockRegs, lba: u64) -> u32 {
         bus = d.des3;
     }
     if fault == Some(Fault::Corrupt) { ram.buf[transferred - 1] ^= 0x80; }
+    ram.corrupt_write = fault == Some(Fault::Corrupt);
     regs.set(base + TCBCNT, transferred as u32);
     regs.set(base + TBBCNT, transferred as u32);
-    if fault != Some(Fault::NoRi) { regs.set(base + IDSTS, IDSTS_RI); }
+    if fault != Some(Fault::NoRi) { regs.set(base + IDSTS, ended); }
     INT_DTO
 }

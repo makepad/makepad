@@ -114,7 +114,7 @@ pub(super) fn set(sid: u32, id: u64, w: u32, h: u32, flags: u32, alpha: &[u8], t
         }
         let mut shown = TRAYS.with_borrow_mut(|t| t.iter_mut().find(|t| t.sid == sid && t.id == id).map(|t| std::mem::take(&mut t.shown))).unwrap_or_default();
         if button != nil {
-            let key = (w, h, hash_bytes(alpha));
+            let key = (w, h, crate::fnv::fnv1a(crate::fnv::OFFSET, alpha));
             if shown.image != Some(key) {
                 let image = template_image(w, h, alpha);
                 let () = msg_send![button, setImage: image];
@@ -377,11 +377,6 @@ pub(super) fn window_at(sid: u32, win: &Win, tray: u64, w: f32, h: f32) {
         }
     }
     win.send_geom();
-}
-
-/// FNV-1a over the glyph's alpha bytes.
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// Whether the pointer is over the status button (screen coordinates, y up).

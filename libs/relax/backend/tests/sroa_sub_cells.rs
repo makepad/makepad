@@ -22,8 +22,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(x, y): slot r (16 bytes); if x & 1 { r.tag = 0; r.ok = x * 3 (8 bytes at 8) }
@@ -32,8 +31,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> Func {
     let mut f = Func::new("sroa_sub_cells".into(), 0);
     let (x, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![x, y];
-    f.rets = vec![Cls::I];
+    f.set_params([x, y]);
+    f.set_rets([Cls::I]);
     let sl = f.slot(16, 8);
     let v: Vec<VReg> = (0..24).map(|_| f.vreg(Cls::I)).collect();
     let b: Vec<u32> = (0..6).map(|_| f.block()).collect();
@@ -61,14 +60,14 @@ fn build() -> Func {
     f.blocks[b[3] as usize].term = Term::Branch(v[8], b[4], b[5]);
     push(&mut f, b[4], Inst::Load(Mem::Int(8, false), v[9], v[0], 8));
     push(&mut f, b[4], Inst::IBinI(IOp::Add, U64, v[10], v[9], 1));
-    f.blocks[b[4] as usize].term = Term::Ret(vec![v[10]]);
+    f.blocks[b[4] as usize].term = Term::Ret1(v[10]);
     push(&mut f, b[5], Inst::Load(Mem::Int(4, false), v[11], v[0], 8));
     push(&mut f, b[5], Inst::IBinI(IOp::Mul, U64, v[12], v[11], 1000));
     push(&mut f, b[5], Inst::Load(Mem::Int(4, true), v[13], v[0], 12));
     push(&mut f, b[5], Inst::IBin(IOp::Add, U64, v[14], v[12], v[13]));
     push(&mut f, b[5], Inst::Load(Mem::Int(2, false), v[15], v[0], 8));
     push(&mut f, b[5], Inst::IBin(IOp::Add, U64, v[16], v[14], v[15]));
-    f.blocks[b[5] as usize].term = Term::Ret(vec![v[16]]);
+    f.blocks[b[5] as usize].term = Term::Ret1(v[16]);
     f.verify().unwrap();
     f
 }

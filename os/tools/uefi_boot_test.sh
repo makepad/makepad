@@ -63,10 +63,10 @@ PROD_TARGET="$OS/kernel/target/production"
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$OS/platforms/x86_64/boot"     && cargo build --release --target x86_64-unknown-uefi --target-dir "$OS/platforms/x86_64/boot/target")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$OS/kvm_run/target")
-(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/jit_host/target")
+(cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/relax_host/target")
 ST_KERNEL="$ST_TARGET/x86_64-unknown-none/release/makepados"
 PROD_KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$OS/jit_host/target/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$OS/relax_host/target/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$OS/kvm_run/target/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   # A CARGO_BUILD_TARGET in the environment puts the host build under target/<triple>/release.

@@ -172,6 +172,8 @@ fn rehome(u: &Unit, addr: u64, seen: &mut std::collections::HashMap<u64, u64>, f
 /// Each block made by `create` and its creating unit's compile-domain base. Only that unit's
 /// symbols describe the statics at offsets in the block.
 static BLOCKS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Of those blocks, the hold on the thread-local layout of the creating unit, where it has its own.
+static BLOCK_LAYOUTS: Mutex<Vec<(u64, crate::jit::TlsLayout)>> = Mutex::new(Vec::new());
 
 /// Bytes of a domain block (the unit's writable region; a block is address space until touched).
 pub const BLOCK_SIZE: usize = crate::jit::UNIT_RW_SIZE as usize;
@@ -179,9 +181,10 @@ pub const BLOCK_SIZE: usize = crate::jit::UNIT_RW_SIZE as usize;
 /// The domain a thread nothing assigned one to starts in (one native code started and calls
 /// into JIT code, e.g. a platform callback): the compile domain of the runtime's unit (the
 /// program's, `call_jit` / `set_runtime_unit`; a process can hold other units: the macro world's,
-/// test units). 0 before any unit ran code.
+/// a linked child's, test units). The same on every thread: a child's thread runs its own
+/// unit's code, and its domain is not the default one. 0 before any unit ran code.
 pub fn default_base() -> u64 {
-    let u = crate::jit::cur_unit();
+    let u = crate::jit::runtime_unit();
     if u.is_null() { 0 } else { unsafe { (&*u).syms.dom0() } }
 }
 
@@ -198,13 +201,12 @@ pub fn enter(base: u64) -> u64 {
 
 /// Switches the static block and heap together, preserving the thread's registrations.
 pub(crate) fn select(base: u64) -> u64 {
-    let slot = crate::jit::tls_block() as *mut u64;
     let heap = domains().iter().find(|d| d.info.base == base && base != 0)
         .and_then(|d| d.heap.as_deref()).map_or(std::ptr::null(), |h| h as *const _);
     unsafe {
         crate::zone_alloc::domain::enter(heap);
-        std::mem::replace(&mut *slot, base)
     }
+    crate::jit::enter_tls(base)
 }
 
 /// Where a thread is: its static block and its heap. A thread can name a block and be in no heap
@@ -223,12 +225,10 @@ impl Place {
     }
 
     pub(crate) fn put_back(self) {
-        // SAFETY: the block is this thread's own, live, and its first word is the base. `heap` is
-        // what this thread was in: its record is never freed, and one that went takes no thread in.
-        unsafe {
-            *(crate::jit::tls_block() as *mut u64) = self.base;
-            crate::zone_alloc::domain::restore(self.heap);
-        }
+        crate::jit::enter_tls(self.base);
+        // SAFETY: `heap` is what this thread was in: its record is never freed, and one that went
+        // takes no thread in.
+        unsafe { crate::zone_alloc::domain::restore(self.heap); }
     }
 }
 
@@ -357,15 +357,15 @@ pub(crate) fn enter_foreign_scope(scope: u64, keep_current: bool) -> Option<Fore
     let s = unsafe { &*(scope as *const ForeignScope) };
     let base = s.base.load(std::sync::atomic::Ordering::Acquire);
     if base == 0 { return None; }
+    relax_base::test_point!("foreign-enter");
     if keep_current && crate::zone_alloc::domain::current() == s.heap {
         let slot = crate::jit::tls_block_if_any();
         if slot != 0 && unsafe { *(slot as *const u64) } == base { return Some(ForeignSaved::NONE); }
     }
     crate::jit::fresh_thread();
-    let slot = crate::jit::tls_block() as *mut u64;
     let heap = crate::zone_alloc::domain::current();
+    let prev = crate::jit::enter_tls(base);
     unsafe {
-        let prev = std::mem::replace(&mut *slot, base);
         if heap != s.heap {
             crate::zone_alloc::domain::restore(s.heap);
         }
@@ -379,8 +379,8 @@ pub fn foreign_leave(saved: ForeignSaved) {
     if !saved.entered {
         return;
     }
+    crate::jit::enter_tls(saved.base);
     unsafe {
-        *(crate::jit::tls_block() as *mut u64) = saved.base;
         if crate::zone_alloc::domain::current() != saved.heap {
             crate::zone_alloc::domain::restore(saved.heap);
         }
@@ -645,12 +645,14 @@ pub(crate) fn threads_besides(base: u64, but: u64) -> Vec<String> {
 }
 
 /// Makes a new domain's block: reserved once (it never moves), holding the initial image of
-/// every static laid out so far. Returns its base.
+/// every static laid out so far. Returns its base. For a unit the front end built: only one that runs
+/// slabs has a thread-local layout, which more domains can run out of.
 pub fn create(u: &Unit) -> u64 {
-    create_block(u, None)
+    create_block(u, None).expect("a unit without a thread-local layout")
 }
 
-fn create_block(u: &Unit, root: Option<u32>) -> u64 {
+/// An error: the run has no room for one more domain with thread-locals of its own.
+fn create_block(u: &Unit, root: Option<u32>) -> Result<u64, String> {
     let crates = root.map(|k| domain_crates(&u.prog, k));
     // a wasm32 program's statics are in its window (web32.rs)
     let base = if crate::web32::on() { crate::web32::alloc(BLOCK_SIZE) } else { crate::os::mem::alloc_rw(BLOCK_SIZE) };
@@ -669,11 +671,20 @@ fn create_block(u: &Unit, root: Option<u32>) -> u64 {
     }
     {
         let _kept = crate::zone_alloc::kept();
+        // Before anything names the block.
+        let layout = match &u.tls_layout {
+            Some(own) => match own.also_for(base) {
+                Some(layout) => Some(layout),
+                None => { release(base); return Err("too many domains with thread-locals of their own".into()); }
+            },
+            None => None,
+        };
         BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).push((base, u.syms.dom0()));
+        if let Some(layout) = layout { BLOCK_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).push((base, layout)); }
     }
     // (a program's signal handler then finds room in the resource table from its first create)
     crate::domain_res::make_room();
-    base
+    Ok(base)
 }
 
 /// Gives a domain's block back (every thread of the domain is gone).
@@ -692,10 +703,14 @@ fn unpublish(base: u64) -> bool {
     let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = blocks.iter().position(|&(b, _)| b == base) else { return false };
     blocks.swap_remove(i);
+    BLOCK_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.0 != base);
     true
 }
 
 fn release(base: u64) {
+    // (a use of an ended run's statics faults, and no later run gets their address)
+    #[cfg(all(test, unix))]
+    if relax_base::test_points::on() && !crate::web32::on() { return crate::os::mem::guard_page(base, BLOCK_SIZE); }
     if crate::web32::on() { crate::web32::free(base, BLOCK_SIZE) } else { crate::os::mem::free(base, BLOCK_SIZE) }
 }
 
@@ -756,6 +771,7 @@ impl DomainCompileState {
     fn begin(&self) -> CompileGuard<'_> {
         if self.counts.fetch_add((1 << 32) | 1, Ordering::AcqRel) as u32 == 0 {
             self.since_ns.store(crate::clock::wall_ns().max(1), Ordering::Release);
+            if let Some(wake) = COMPILE_WAKE.get() { wake(); }
         }
         CompileGuard(self)
     }
@@ -785,6 +801,37 @@ fn bind_compiles(id: DomainId, base: u64) {
     };
     slot.key.store(u64::from(id) + 1, Ordering::Release);
     slot.base.store(base, Ordering::Release);
+}
+
+static COMPILE_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// The host's call as a domain's demand compiles begin after none were active, on the thread
+/// that waits for the compile: it must not block.
+pub fn set_compile_wake(wake: fn()) { let _ = COMPILE_WAKE.set(wake); }
+
+thread_local! {
+    /// The domain whose stored code this loader thread links.
+    static LINKING: std::cell::Cell<Option<DomainId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Names the loader thread's link steps after domain `id` until dropped.
+struct Linking;
+
+impl Linking {
+    fn new(id: DomainId) -> Self {
+        LINKING.set(Some(id));
+        Self
+    }
+}
+
+impl Drop for Linking {
+    fn drop(&mut self) { LINKING.set(None); }
+}
+
+/// The link on this thread reached `phase`. The host hears it when the link is a child's; a
+/// stopped launch ends at the link's own cancel checks.
+pub(crate) fn link_phase(phase: &str) {
+    if let Some(id) = LINKING.get() { let _ = compile_phase(id, phase); }
 }
 
 thread_local! {
@@ -839,6 +886,11 @@ pub fn compile_state(id: DomainId) -> (u32, u64, u32) {
 pub fn awaiting_first_present(id: DomainId) -> bool {
     compile_slot(id, u64::from(id) + 1)
         .is_some_and(|s| !s.presented.load(Ordering::Relaxed))
+}
+
+/// Whether this domain's functions all come linked from the pool, and none is compiled.
+pub fn links_from_pool(id: DomainId) -> bool {
+    domains().iter().any(|d| d.info.id == id && d.owned.as_ref().is_some_and(|o| o.unit.pooled_child()))
 }
 
 /// Edges of a continuous demand stall. A short gap between samples can
@@ -1001,12 +1053,14 @@ struct DomainThread {
     handle: u64,
     /// `os::thread::waiting_cell`, once it entered
     waiting: usize,
+    /// no thread of the app: the host keeps the block (`Domain::hold`)
+    hold: bool,
 }
 
 impl DomainThread {
     fn new(token: u64, name: String, os_id: u64, handle: u64) -> DomainThread {
         // (a handle here: made on the thread itself)
-        DomainThread { token, name, os_id, handle, waiting: if handle != 0 { crate::os::thread::waiting_cell() } else { 0 } }
+        DomainThread { token, name, os_id, handle, waiting: if handle != 0 { crate::os::thread::waiting_cell() } else { 0 }, hold: false }
     }
 }
 
@@ -1246,6 +1300,8 @@ struct Domain {
     compiling: bool,
     reclaiming: bool,
     cancel: bool,
+    /// the host has another run take over (`begin_replace`)
+    replaced: bool,
     /// the threads that still held the domain when a relaunch could not reuse it were reported
     /// (report_retained: once)
     reported: bool,
@@ -1253,35 +1309,100 @@ struct Domain {
     unit: usize,
     /// Sealed children and leased programs each own a private dispatch namespace.
     owned: Option<OwnedUnit>,
-    /// A pooled child's startup cohort and background tail (`ChildTail`).
+    /// The app's own unit, for a host that launches it again while this process goes on.
+    app: Option<std::sync::Arc<AppUnit>>,
+    /// A pooled child's startup cohort and background tail, or the host's work beside its app.
     tail: Option<ChildTail>,
     threads: Vec<DomainThread>,
     heap: Option<ProgramHeap>,
 }
 
-/// A pooled child's work after its first frame (`jit::pool_demand::ChildSettle`) on a thread of
-/// its own. Teardown stops it under the registry lock and joins it outside that lock, before the
+impl Domain {
+    /// Keeps the block, the heap and the code until `thread_finished` gets the token back.
+    fn hold(&mut self, name: &str) -> Hold {
+        let token = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
+        self.threads.push(DomainThread { hold: true, ..DomainThread::new(token, name.into(), 0, 0) });
+        Hold { base: self.info.base, token }
+    }
+}
+
+/// Keeps what an app runs on (its code, its heap, its block) mapped until it drops.
+pub struct Hold { base: u64, token: u64 }
+
+impl Drop for Hold {
+    fn drop(&mut self) { thread_finished(self.base, self.token); }
+}
+
+/// For a host that closes what calls into app `id`: a call under way may finish while it holds this,
+/// also when the app is ended meanwhile (`end_app` takes the code away and waits). None: it has ended.
+pub fn hold(id: DomainId, why: &str) -> Option<Hold> {
+    let _kept = crate::zone_alloc::kept();
+    let mut ds = domains();
+    let d = ds.iter_mut().find(|d| d.info.id == id && id != 0 && d.info.base != 0)?;
+    Some(d.hold(why))
+}
+
+/// A pooled child's work beside its `main` and after its first frame
+/// (`jit::pool_demand::ChildSettle`) on a thread of its own. Teardown stops it under the registry lock and joins it outside that lock, before the
 /// child's memory and unit go.
 struct ChildTail {
     stop: std::sync::Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// What a pooled child's tail linked, counted until the child goes.
+    _code: Option<std::sync::Arc<jit::pool_demand::TailCode>>,
 }
 
 impl ChildTail {
-    /// Child `id` settles (`child_settled`), then keeps its startup cohort and links its tail.
-    fn spawn(id: DomainId, up: *mut Unit, settle: jit::pool_demand::ChildSettle) -> Option<Self> {
+    /// Links the startup cohort child `id`, running `app`, kept last time, as work a person waits
+    /// for, on the cores its foreground leaves. Then it keeps this launch's, before the tail links
+    /// a body the startup has not called yet: once at `CHILD_FIRST_SAVE`, for a child closed soon,
+    /// and once the child settles or its startup is over. A child that settled first keeps what it
+    /// called until `CHILD_STARTUP` too: its first page or view. What it calls later, for the pages
+    /// or views opened then, it keeps apart, each time its links go quiet.
+    fn spawn(id: DomainId, app: String, up: *mut Unit, mut settle: jit::pool_demand::ChildSettle) -> Option<Self> {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let up = up as usize;
+        let code = Some(settle.code());
         let thread = std::thread::Builder::new().name(format!("domain-{id}-pool-tail")).spawn(move || {
             let _kept = crate::zone_alloc::kept();
-            let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool child tail");
-            if !child_settled(id, &flag) { return; }
-            // SAFETY: teardown stops and joins this thread before the child's unit goes.
-            unsafe { settle.run(up as *mut Unit, &*flag) };
+            {
+                let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::VISIBLE, "pool child startup");
+                // SAFETY: teardown stops and joins this thread before the child's unit goes.
+                unsafe { settle.stream(up as *mut Unit, &*flag) };
+            }
+            let save = |settle: &jit::pool_demand::ChildSettle, last| {
+                let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool child cohort");
+                // SAFETY: teardown stops and joins this thread before the child's unit goes.
+                unsafe { settle.save(up as *mut Unit, &app, last, &*flag) };
+            };
+            // Nothing the first frame waits for: its cores and the store are the child's till then.
+            if child_settled(id, &flag, CHILD_FIRST_SAVE, || settle.resume_tails()).is_none() || !child_shown(id, &flag, CHILD_FIRST_SAVE) { return; }
+            save(&settle, false);
+            let Some(quiet) = child_settled(id, &flag, CHILD_STARTUP, || ()) else { return };
+            save(&settle, !quiet);
+            {
+                let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool child tail");
+                settle.launched(&Yielding { id, stop: &flag });
+                // SAFETY: as above.
+                unsafe { settle.run(up as *mut Unit, &*flag) };
+            }
+            if quiet && child_shown(id, &flag, CHILD_STARTUP) { save(&settle, true); }
+            let mut kept = 0;
+            while settle.wait_for_calls(kept, &flag) {
+                // One save for a page or view, not one for each of its parts.
+                loop {
+                    kept = settle.calls();
+                    if !child_waited(id, &flag, CHILD_QUIET) { return; }
+                    if settle.calls() == kept { break; }
+                }
+                let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool child cohort");
+                // SAFETY: as above.
+                unsafe { settle.save_calls(up as *mut Unit, &app, &*flag) };
+            }
         });
         match thread {
-            Ok(thread) => Some(Self { stop, thread: Some(thread) }),
+            Ok(thread) => Some(Self { stop, thread: Some(thread), _code: code }),
             Err(e) => {
                 eprintln!("relax: pooled child domain {id} links on demand only, no tail thread: {e}");
                 None
@@ -1290,12 +1411,49 @@ impl ChildTail {
     }
 }
 
+/// How long after its launch an app without a frame still counts as launching: one that shows none
+/// holds up the others' tails no longer.
+const LAUNCH_LATEST: std::time::Duration = jit::pool_demand::LAUNCH_QUIET.saturating_mul(4);
+
+/// Whether a person may still wait for `d`: it presented no frame yet, or launched just now.
+fn launching(d: &Domain) -> bool {
+    let limit = if d.info.first_frame_ms.is_none() { LAUNCH_LATEST } else { jit::pool_demand::LAUNCH_QUIET };
+    d.compiling || d.started.elapsed() < limit && !child_ended(d)
+}
+
+/// Stops with child `id`'s tail. Each time it is asked it first lets pass what a person may wait
+/// for: the child's demand links, a program's request of the owner and the launch of an app.
+struct Yielding<'a> {
+    id: DomainId,
+    stop: &'a AtomicBool,
+}
+
+impl Yielding<'_> {
+    fn should_yield(&self) -> bool {
+        compile_state(self.id).0 != 0 || crate::owner::main_waiting() || crate::owner::program_waiting()
+            || jit::pool_demand::background_prelink_paused() || domains().iter().any(launching)
+    }
+}
+
+impl relax_pool_wire::Cancel for Yielding<'_> {
+    fn cancelled(&self) -> bool {
+        while !self.stop.load(Ordering::Acquire) && self.should_yield() {
+            jit::job_sleep(std::time::Duration::from_millis(5));
+        }
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for ChildTail {
     /// Never under the registry lock: the tail waits on it.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         CHANGED.notify_all();
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() {
+            // It may sleep until the child's next call (`ChildSettle::wait_for_calls`).
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1304,32 +1462,79 @@ impl Drop for ChildTail {
 const CHILD_QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 const CHILD_SETTLE_LATEST: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Waits until child `id` presented its first frame and its demand links (`compile_state`)
-/// went quiet: false when it ends or its tail is stopped first.
-fn child_settled(id: DomainId, stop: &AtomicBool) -> bool {
+/// How long after its first frame a pooled child keeps its startup demand for the first time, and
+/// when its startup counts as over: what it calls by then links ahead in its next launch, and a
+/// child still busy then has its tail link all the same.
+const CHILD_FIRST_SAVE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 40 } else { 2000 });
+const CHILD_STARTUP: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 200 } else { 15_000 });
+
+/// Whether child `d` ended, or is about to.
+fn child_ended(d: &Domain) -> bool {
+    d.cancel || d.reclaiming || d.thread_done || !d.compiling && d.threads.is_empty()
+        || matches!(d.info.state, DomainState::Crashed(_) | DomainState::Exited(_) | DomainState::Stopped)
+}
+
+/// How long ago child `d` presented its first frame, None before it.
+fn since_first_frame(d: &Domain) -> Option<std::time::Duration> {
+    d.info.first_frame_ms.map(|ms| d.started.elapsed().saturating_sub(std::time::Duration::from_secs_f64(ms / 1e3)))
+}
+
+/// Waits until `time` after the first frame of child `id`: false when it ends or is stopped first.
+fn child_shown(id: DomainId, stop: &AtomicBool, time: std::time::Duration) -> bool {
     let mut ds = domains();
-    let mut quiet: Option<(u32, std::time::Instant)> = None;
     loop {
         if stop.load(Ordering::Acquire) || crate::run_threads::ending() { return false; }
-        let Some(d) = ds.iter().find(|d| d.info.id == id) else { return false };
-        if d.cancel || d.reclaiming || d.thread_done || !d.compiling && d.threads.is_empty()
-            || matches!(d.info.state, DomainState::Crashed(_) | DomainState::Exited(_) | DomainState::Stopped) {
-            return false;
-        }
-        let Some(frame) = d.info.first_frame_ms else {
-            ds = ds.wait();
+        let Some(d) = ds.iter().find(|d| d.info.id == id).filter(|d| !child_ended(d)) else { return false };
+        let left = since_first_frame(d).map(|since| time.saturating_sub(since));
+        ds = match left {
+            Some(left) if left.is_zero() => return true,
+            Some(left) => ds.wait_timeout(left),
+            None => ds.wait(),
+        };
+    }
+}
+
+/// Waits for `time`: false when child `id` ends or is stopped first.
+fn child_waited(id: DomainId, stop: &AtomicBool, time: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + time;
+    let mut ds = domains();
+    loop {
+        if stop.load(Ordering::Acquire) || crate::run_threads::ending() { return false; }
+        if !ds.iter().any(|d| d.info.id == id && !child_ended(d)) { return false; }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return true; }
+        ds = ds.wait_timeout(left);
+    }
+}
+
+/// Waits until child `id` presented its first frame and its demand links (`compile_state`)
+/// went quiet (true), or `latest` after that frame if they do not (false): None when it ends or its
+/// tail is stopped first. `late` runs once if it has shown no frame by `CHILD_SETTLE_LATEST`:
+/// other apps wait no longer for one that may never.
+fn child_settled(id: DomainId, stop: &AtomicBool, latest: std::time::Duration, late: impl FnOnce()) -> Option<bool> {
+    let mut ds = domains();
+    let mut late = Some(late);
+    let mut quiet: Option<(u32, std::time::Instant)> = None;
+    loop {
+        if stop.load(Ordering::Acquire) || crate::run_threads::ending() { return None; }
+        let d = ds.iter().find(|d| d.info.id == id).filter(|d| !child_ended(d))?;
+        let Some(presented) = since_first_frame(d) else {
+            let left = CHILD_SETTLE_LATEST.saturating_sub(d.started.elapsed());
+            if left.is_zero() {
+                if let Some(late) = late.take() { late(); }
+            }
+            ds = if late.is_some() { ds.wait_timeout(left) } else { ds.wait() };
             continue;
         };
-        let presented = d.started.elapsed().saturating_sub(std::time::Duration::from_secs_f64(frame / 1e3));
         let (active, _, total) = compile_state(id);
         let now = std::time::Instant::now();
         match quiet {
             Some((seen, since)) if seen == total && active == 0 => {
-                if now - since >= CHILD_QUIET { return true; }
+                if now - since >= CHILD_QUIET { return Some(true); }
             }
             _ => quiet = Some((total, now)),
         }
-        if presented >= CHILD_SETTLE_LATEST { return true; }
+        if presented >= latest { return Some(false); }
         ds = ds.wait_timeout(CHILD_QUIET / 4);
     }
 }
@@ -1385,6 +1590,70 @@ impl Drop for OwnedUnit {
         // drained. Retirement removes its queued slot IDs before Unit::drop.
         unsafe { jit::retire_unit(self.unit.as_mut()); }
     }
+}
+
+/// The unit of an app that its host links and starts any number of times in one process
+/// (`run::start_linked_app`). It goes when the app's domain has ended and nobody holds it.
+pub struct AppUnit {
+    up: *mut Unit,
+    /// Threads of the host use it for the rest of the process.
+    resident: bool,
+}
+
+// SAFETY: a `Unit` is reached from every thread, under its owner's rules; this is its allocation.
+unsafe impl Send for AppUnit {}
+unsafe impl Sync for AppUnit {}
+
+impl AppUnit {
+    /// A unit fresh from a pool link. It does not count calls for a second build: the process has
+    /// one unit that does.
+    pub fn new(mut unit: Box<Unit>) -> std::sync::Arc<Self> {
+        unit.tier1 = None;
+        let _kept = crate::zone_alloc::kept();
+        std::sync::Arc::new(Self { up: Box::into_raw(unit), resident: false })
+    }
+
+    /// A unit the host keeps.
+    ///
+    /// # Safety
+    /// `up` stays alive for the rest of the process.
+    pub unsafe fn resident(up: *mut Unit) -> std::sync::Arc<Self> {
+        let _kept = crate::zone_alloc::kept();
+        std::sync::Arc::new(Self { up, resident: true })
+    }
+
+    pub fn up(&self) -> *mut Unit { self.up }
+}
+
+impl Drop for AppUnit {
+    fn drop(&mut self) {
+        if self.resident { return; }
+        // SAFETY: `new` made it of a box, and its last holder is gone: the domain lets go only
+        // after its threads left.
+        unsafe {
+            let front = (*self.up).hydrate.is_ready();
+            jit::retire_unit(self.up);
+            drop(Box::from_raw(self.up));
+            if front { jit::release_front_memory(); }
+        }
+    }
+}
+
+/// Domain `id` runs in `unit`, which stays until the domain's threads have left.
+pub(crate) fn hold_unit(id: DomainId, unit: &std::sync::Arc<AppUnit>) {
+    if let Some(d) = domains().iter_mut().find(|d| d.info.id == id) { d.app = Some(unit.clone()); }
+}
+
+/// Runs `task` on a thread of its own beside app `id`. The app's memory and unit stay until it
+/// returns, which it does soon after its flag is set.
+pub fn run_beside(id: DomainId, name: &str, task: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<(), String> {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let mut ds = domains();
+    let d = ds.iter_mut().find(|d| d.info.id == id && d.info.base != 0 && !d.reclaiming && d.tail.is_none()).ok_or("the app has ended")?;
+    let thread = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || task(&flag)).map_err(|e| e.to_string())?;
+    d.tail = Some(ChildTail { stop, thread: Some(thread), _code: None });
+    Ok(())
 }
 
 /// The C-layout `(argc, argv)` of the domain whose block is at `base` (`None`: process's own).
@@ -1456,6 +1725,19 @@ pub fn set_observer(f: impl Fn(DomainId, &DomainState) + Send + Sync + 'static) 
     *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
 }
 
+static PANIC_OBSERVER: std::sync::OnceLock<fn(DomainId, &str)> = std::sync::OnceLock::new();
+
+/// The host's callback for each panic and contained fault of an app domain, on the thread it is
+/// on: the program may catch it and go on.
+pub fn set_panic_observer(f: fn(DomainId, &str)) {
+    let _ = PANIC_OBSERVER.set(f);
+}
+
+pub(crate) fn note_panic(p: &crate::jit::PanicInfo) {
+    let Some(observer) = PANIC_OBSERVER.get() else { return };
+    if let Some(id) = current_app_domain() { observer(id, &format!("{}: {} at {}", p.kind, p.message, p.location)); }
+}
+
 fn set_state(id: DomainId, st: DomainState) {
     {
         let mut d = domains();
@@ -1478,7 +1760,7 @@ fn boot_domain(package: &str, base: u64, unit: usize) -> Domain {
         thread_done: false,
         main: 0,
         main_held: false,
-        compiling: false, reclaiming: false, cancel: false, reported: false, unit, owned: None, tail: None, threads: Vec::new(), heap: None,
+        compiling: false, reclaiming: false, cancel: false, replaced: false, reported: false, unit, owned: None, app: None, tail: None, threads: Vec::new(), heap: None,
     }
 }
 
@@ -1585,7 +1867,10 @@ unsafe fn run_boot_main(
             .inspect_err(|e| eprintln!("[FAIL] jit-boot: {package}: {e}"))?;
         match crate::jit::call_jit_in(up, base, target, arg) {
             Ok(_) => { end(0, DomainState::Exited(0)); Ok(()) }
-            Err(p) if p.kind == EXIT_KIND => Ok(()),
+            Err(p) if p.kind == EXIT_KIND => match state(0) {
+                Some(DomainState::Crashed(why)) => Err(format!("{package} crashed: {why}")),
+                _ => Ok(()),
+            },
             Err(p) if p.kind == jit::RUN_ENDED_KIND => { end_on_quit(0); Ok(()) }
             Err(p) => {
                 let report = crate::owner::call(crate::owner::Class::Job, || (&*up).report(&p));
@@ -1741,7 +2026,7 @@ pub fn report_retained(id: DomainId) {
         let mut ds = domains();
         let Some(d) = ds.iter_mut().find(|d| d.info.id == id) else { return };
         if std::mem::replace(&mut d.reported, true) { return; }
-        d.threads.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+        d.threads.iter().filter(|t| !t.hold).map(|t| t.name.clone()).collect::<Vec<_>>()
     };
     if !names.is_empty() { report_teardown_threads(id, &names); }
 }
@@ -1842,22 +2127,50 @@ pub fn set_run_end_wake(wake: fn()) {
     let _ = RUN_END_WAKE.set(wake);
 }
 
-/// Kicks the threads of the domains on `unit` once: ends the waits they are in. True: some are left.
-fn kick_threads(unit: usize) -> bool {
+static BLOCK_GOES: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+/// Called before an app's block goes, once no thread of the app is left: what the host keeps for the
+/// app under its block's address goes first.
+pub fn set_block_goes(goes: fn(u64)) {
+    let _ = BLOCK_GOES.set(goes);
+}
+
+/// Whose threads an end waits for.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// every app domain on this unit
+    Run(usize),
+    /// those but the leases, which run code of their own
+    Residents(usize),
+    /// the app in this block, its host's others go on (a later run of its id has another block)
+    App(u64),
+}
+
+impl Ending {
+    fn takes(self, d: &Domain) -> bool {
+        d.info.id != 0 && match self {
+            Ending::Run(unit) => d.unit == unit,
+            Ending::Residents(unit) => d.unit == unit && d.history == History::Resident,
+            Ending::App(base) => d.info.base == base,
+        }
+    }
+}
+
+/// Kicks the threads of the domains that end once: ends the waits they are in.
+fn kick_threads(ending: Ending) {
+    // (a kicked thread walks its native frames by these tables, which no signal handler can look for)
+    if crate::jit::slab_load::shares_code() { crate::inspect::cfi::refresh(); }
     if let Some(wake) = RUN_END_WAKE.get() {
         wake();
     }
     let me = crate::os::thread::current();
-    let mut any = false;
-    for d in domains().iter().filter(|d| d.unit == unit && d.info.id != 0) {
+    for d in domains().iter().filter(|d| ending.takes(d)) {
         for t in &d.threads {
-            any = true;
             if t.handle != 0 && t.handle != me {
                 crate::os::thread::end_kick(t.handle, t.waiting);
             }
         }
     }
-    any
 }
 
 /// Ends a run: every thread of every app domain on unit `up` ends, whatever it is doing, and its
@@ -1876,72 +2189,175 @@ fn kick_threads(unit: usize) -> bool {
 /// `up` null: the run's boot ended before its unit was in (its build failed), so it has no code
 /// and no program threads; nothing is ended.
 pub fn end_run(up: *mut Unit, grace: std::time::Duration) -> RunEnd {
-    let unit = up as usize;
-    let (threads, bases, children) = {
+    end_unit_apps(up, Ending::Run(up as usize), grace)
+}
+
+/// [`end_run`] of a resident app the host starts again, with the apps it loaded: the leases beside
+/// it (`start_prepared_lease`) go on, in code of their own.
+pub fn end_residents(up: *mut Unit, grace: std::time::Duration) -> RunEnd {
+    end_unit_apps(up, Ending::Residents(up as usize), grace)
+}
+
+/// The apps [`end_residents`] would end now.
+pub fn residents(up: *mut Unit) -> Vec<DomainId> {
+    let ending = Ending::Residents(up as usize);
+    domains().iter().filter(|d| ending.takes(d) && d.info.base != 0).map(|d| d.info.id).collect()
+}
+
+fn end_unit_apps(up: *mut Unit, ending: Ending, grace: std::time::Duration) -> RunEnd {
+    let _kept = crate::zone_alloc::kept();
+    let mut threads = 0;
+    let mut blocks = Vec::new();
+    let mut children = Vec::new();
+    {
         let mut ds = domains();
-        let mut n = 0;
-        let mut bases = Vec::new();
-        let mut children = Vec::new();
-        for d in ds.iter_mut().filter(|d| d.unit == unit && d.info.id != 0) {
+        for d in ds.iter_mut().filter(|d| ending.takes(d)) {
             d.cancel = true;
-            n += d.threads.len();
-            if d.info.base != 0 {
-                bases.push(d.info.base);
-            }
-            if let Some(child) = d.owned.as_ref().filter(|_| d.info.base != 0) {
-                // Pin the child's code until end_code returns outside the registry.
-                let token = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
-                children.push((std::ptr::from_ref(child.unit.as_ref()), d.info.base, token));
-                d.threads.push(DomainThread::new(token, "run end".into(), 0, 0));
-            }
+            threads += d.threads.iter().filter(|t| !t.hold).count();
+            // (one that `end_app` ends already is its caller's; the wait below sees it out)
+            if d.info.base == 0 || is_ending(d.info.base) { continue; }
+            if let Some(child) = &d.owned { children.push(std::ptr::from_ref(child.unit.as_ref())); }
+            blocks.push(Block::end(d));
         }
-        (n, bases, children)
-    };
-    note_ending(&bases, true);
+    }
     CHANGED.notify_all();
     let start = std::time::Instant::now();
     // (first: from here a signal, a fork or a thread's exit calls nothing of the run's)
-    let callbacks = crate::domain_res::take_back_callbacks(&bases);
-    for (child, base, token) in children {
-        // SAFETY: the registration above pins this Box until thread_finished.
+    let callbacks = crate::domain_res::take_back_callbacks(&bases_of(&blocks));
+    for child in children {
+        // SAFETY: its block's hold keeps this Box.
         unsafe { (*child).end_code(); }
-        thread_finished(base, token);
     }
     if !up.is_null() {
         unsafe { (*up).end_code() };
     }
+    wait_ended(ending, blocks, threads, callbacks, start, grace)
+}
+
+/// Ends app `id`, which runs in a unit of its own (`run::start_linked_app`, a pooled child or a
+/// lease), as [`end_run`] ends a run: its host and the host's other apps go on. As in a process,
+/// its threads go once its main has returned, which has `quit` for that, after a launch still under
+/// way has come to its own end. None: it has ended, another caller ends it, or it shares its
+/// parent's code, which cannot end under the parent.
+pub fn end_app(id: DomainId, quit: std::time::Duration, grace: std::time::Duration) -> Option<RunEnd> {
+    enum Code {
+        App(std::sync::Arc<AppUnit>),
+        /// kept by its block's hold
+        Child(*const Unit),
+    }
+    let _kept = crate::zone_alloc::kept();
+    let (code, block, threads) = {
+        let mut ds = domains();
+        let until = std::time::Instant::now() + quit;
+        // (a later run under the same id has another block)
+        let run = ds.iter().find(|d| d.info.id == id).map_or(0, |d| d.info.base);
+        while let Some(d) = ds.iter().find(|d| d.info.id == id && d.info.base != 0 && d.info.base == run) {
+            if d.compiling { ds = ds.wait(); continue; }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if d.thread_done || d.main_held || left.is_zero() { break; }
+            ds = ds.wait_timeout(left);
+        }
+        let d = ds.iter_mut().find(|d| d.info.id == id && id != 0 && run != 0 && d.info.base == run && !is_ending(run))?;
+        let code = match (&d.app, &d.owned) {
+            (Some(unit), _) => Code::App(unit.clone()),
+            (None, Some(child)) => Code::Child(std::ptr::from_ref(child.unit.as_ref())),
+            (None, None) => return None,
+        };
+        d.cancel = true;
+        let threads = d.threads.iter().filter(|t| !t.hold).count();
+        (code, Block::end(d), threads)
+    };
+    CHANGED.notify_all();
+    let start = std::time::Instant::now();
+    let base = block.base();
+    let callbacks = crate::domain_res::take_back_callbacks(&[base]);
+    match code {
+        // SAFETY: `unit` keeps it. The block's release takes the unit with it.
+        Code::App(unit) => unsafe { (*unit.up()).end_code() },
+        // SAFETY: the block's hold keeps this Box.
+        Code::Child(unit) => unsafe { (*unit).end_code() },
+    }
+    Some(wait_ended(Ending::App(base), vec![block], threads, callbacks, start, grace))
+}
+
+/// The block of an app that ends. It is in `ENDING` from the moment the end claims it until its last
+/// thread and its last caller have left and what it held has gone back, and the hold keeps it mapped
+/// until after that: no address in `ENDING` is ever free for another run's block.
+struct Block(Hold);
+
+impl Block {
+    /// Under the registry's lock, for a block not in `ENDING`: one caller ends it.
+    fn end(d: &mut Domain) -> Block {
+        note_ending(d.info.base, true);
+        Block(d.hold("its end"))
+    }
+
+    fn base(&self) -> u64 { self.0.base }
+
+    /// The registry has its domain still: a run's end that its threads outlast takes it out.
+    fn is_held(&self, ds: &[Domain]) -> bool { ds.iter().any(|d| d.threads.iter().any(|t| t.token == self.0.token)) }
+
+    /// Nothing but this end is left in it.
+    fn is_left(&self, ds: &[Domain]) -> bool {
+        self.is_held(ds)
+            && ds.iter().filter(|d| d.info.base == self.base()).all(|d| !d.compiling && d.threads.iter().all(|t| t.token == self.0.token))
+            && !crate::jit::has_app_caller(self.base())
+    }
+}
+
+fn bases_of(blocks: &[Block]) -> Vec<u64> { blocks.iter().map(Block::base).collect() }
+
+/// Releases the blocks everybody has left, after what they held of the OS.
+fn release_left(blocks: &mut Vec<Block>, released: &mut crate::domain_res::Released) {
+    let left: Vec<Block> = {
+        let ds = domains();
+        blocks.extract_if(.., |b| b.is_left(&ds)).collect()
+    };
+    if left.is_empty() { return; }
+    *released += crate::domain_res::give_back_run(&bases_of(&left));
+    for block in left {
+        note_ending(block.base(), false);
+        // (its hold goes, and the block with it: `teardown`)
+        drop(block);
+    }
+}
+
+/// The end from the code's on: the threads leave, and what they held goes back.
+fn wait_ended(ending: Ending, mut blocks: Vec<Block>, threads: usize, callbacks: u32, start: std::time::Instant, grace: std::time::Duration) -> RunEnd {
     let mut backoff = std::time::Duration::from_millis(1);
-    let end = |left, ms| RunEnd {
+    let mut released = crate::domain_res::Released { callbacks, ..Default::default() };
+    let end = |left, ms, released| RunEnd {
         threads,
         ms,
         left,
         abandoned: crate::jit::abandoned_frames(),
         called_in: CALLED_IN.load(std::sync::atomic::Ordering::Relaxed),
-        released: crate::domain_res::Released { callbacks, ..crate::domain_res::give_back_run(&bases) },
+        released,
     };
     loop {
         let spent = start.elapsed();
-        let any = kick_threads(unit) | crate::jit::kick_app_callers(&bases);
+        kick_threads(ending);
+        crate::jit::kick_app_callers();
+        release_left(&mut blocks, &mut released);
         let ds = domains();
-        if !any && !ds.iter().any(|d| d.unit == unit && d.info.id != 0 && (d.reclaiming || d.compiling)) {
+        if blocks.is_empty() && !ds.iter().any(|d| ending.takes(d) && (d.reclaiming || d.compiling || !d.threads.is_empty())) {
             drop(ds);
-            note_ending(&bases, false);
-            return end(Vec::new(), start.elapsed().as_secs_f64() * 1e3);
+            return end(Vec::new(), start.elapsed().as_secs_f64() * 1e3, released);
         }
         if spent >= grace {
             let left: Vec<_> = ds
                 .iter()
-                .filter(|d| d.unit == unit && d.info.id != 0)
-                .flat_map(|d| d.threads.iter().map(|t| (d.info.id, t.name.clone(), t.os_id)))
+                .filter(|d| ending.takes(d))
+                .flat_map(|d| d.threads.iter().filter(|t| blocks.iter().all(|b| b.0.token != t.token)).map(|t| (d.info.id, t.name.clone(), t.os_id)))
                 .collect();
             drop(ds);
             for id in left.iter().map(|l| l.0).collect::<HashSet<_>>() {
                 let names: Vec<String> = left.iter().filter(|l| l.0 == id).map(|l| l.1.clone()).collect();
                 report_teardown_threads(id, &names);
             }
-            let end = end(left, spent.as_secs_f64() * 1e3);
-            keep_kicking(unit, bases);
-            return end;
+            released += crate::domain_res::give_back_run(&bases_of(&blocks));
+            keep_kicking(ending, blocks);
+            return end(left, spent.as_secs_f64() * 1e3, released);
         }
         drop(ds.wait_timeout(backoff.min(grace - spent)));
         backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
@@ -1949,38 +2365,118 @@ pub fn end_run(up: *mut Unit, grace: std::time::Duration) -> RunEnd {
 }
 
 /// Kicks the threads a run's end left until the last has gone, on a thread of its own.
-fn keep_kicking(unit: usize, bases: Vec<u64>) {
+fn keep_kicking(ending: Ending, blocks: Vec<Block>) {
+    if blocks.is_empty() { return; }
     let _kept = crate::zone_alloc::kept();
+    // (without the thread the blocks stay as they are: their threads may still be in there)
+    let blocks = std::mem::ManuallyDrop::new(blocks);
     let _ = std::thread::Builder::new().name("run-end-left".into()).spawn(move || {
-        while kick_threads(unit) | crate::jit::kick_app_callers(&bases) {
+        let mut blocks = std::mem::ManuallyDrop::into_inner(blocks);
+        loop {
+            kick_threads(ending);
+            crate::jit::kick_app_callers();
+            release_left(&mut blocks, &mut Default::default());
+            // (those of `keep_left` are nobody's to release, and end for good)
+            {
+                let ds = domains();
+                blocks.extract_if(.., |b| !b.is_held(&ds)).for_each(std::mem::forget);
+            }
+            if blocks.is_empty() { return; }
             drop(domains().wait_timeout(std::time::Duration::from_secs(1)));
         }
-        note_ending(&bases, false);
     });
 }
 
-/// The domain blocks of the runs ending now, for the fault handler (no lock there). A block stays
-/// in here until the last thread of its run has gone, so no later run can have its address.
-static ENDING: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+/// Takes the domains that still have threads out of the registry, which the next run starts empty. What
+/// those threads run on stays for good, as the run's own unit does: their code, its shared Base, their
+/// heap and their block, which goes on counting as ending.
+///
+/// # Safety
+/// The run has ended (`end_run`), and the owner thread still serves.
+pub(crate) unsafe fn keep_left() {
+    let left: Vec<Domain> = {
+        let mut ds = domains();
+        ds.extract_if(.., |d| !d.threads.is_empty()).collect()
+    };
+    let _kept = crate::zone_alloc::kept();
+    for mut d in left {
+        let names: Vec<&str> = d.threads.iter().map(|t| t.name.as_str()).collect();
+        eprintln!("relax domain: {}: its memory stays, threads that did not end may use it: {}", d.info.id, names.join(", "));
+        if let Some(tail) = &d.tail { tail.stop.store(true, Ordering::Release); }
+        // SAFETY: nothing compiles for the run any more. The units stay in memory.
+        if let Some(own) = &mut d.owned { unsafe { jit::retire_unit(own.unit.as_mut()); } }
+        // SAFETY: as above.
+        if let Some(app) = d.app.as_ref().filter(|a| !a.resident) { unsafe { jit::retire_unit(app.up()); } }
+        let base = d.info.base;
+        BLOCK_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |l| l.0 == base).for_each(std::mem::forget);
+        std::mem::forget(d);
+    }
+    CHANGED.notify_all();
+}
 
-fn note_ending(bases: &[u64], ending: bool) {
-    use std::sync::atomic::Ordering::AcqRel;
-    for &b in bases {
-        let (from, to) = if ending { (0, b) } else { (b, 0) };
-        // (none free: more domains than ever ran at once; a fault on such a thread is fatal as ever)
-        let _ = ENDING.iter().find(|s| s.compare_exchange(from, to, AcqRel, std::sync::atomic::Ordering::Relaxed).is_ok());
+/// The domain blocks of the runs ending now, for the fault handler (no lock there): see [`Block`].
+/// Any number of them: a full table has a next one, which stays.
+static ENDING: EndingBlocks = EndingBlocks::EMPTY;
+
+struct EndingBlocks { blocks: [AtomicU64; 64], next: std::sync::atomic::AtomicPtr<EndingBlocks> }
+
+impl EndingBlocks {
+    const EMPTY: Self = Self { blocks: [const { AtomicU64::new(0) }; 64], next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) };
+
+    /// Signal-safe. A table is never freed.
+    fn next(&self) -> Option<&'static Self> { unsafe { self.next.load(Ordering::Acquire).as_ref() } }
+
+    fn all() -> impl Iterator<Item = &'static AtomicU64> {
+        std::iter::successors(Some(&ENDING), |t| t.next()).flat_map(|t| &t.blocks)
+    }
+
+    /// The table after this one, made if there is none.
+    fn grow(&self) -> &'static Self {
+        let made = crate::zone_alloc::kept_with(|| Box::into_raw(Box::new(Self::EMPTY)));
+        match self.next.compare_exchange(std::ptr::null_mut(), made, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: published, so it stays.
+            Ok(_) => unsafe { &*made },
+            Err(now) => {
+                // SAFETY: nobody saw `made`. The other one stays.
+                crate::zone_alloc::kept_with(|| drop(unsafe { Box::from_raw(made) }));
+                unsafe { &*now }
+            }
+        }
+    }
+}
+
+pub(crate) fn note_ending(base: u64, ending: bool) {
+    let (from, to) = if ending { (0, base) } else { (base, 0) };
+    let mut table = &ENDING;
+    while !table.blocks.iter().any(|s| s.compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed).is_ok()) {
+        table = match table.next() {
+            Some(next) => next,
+            None if ending => table.grow(),
+            None => return,
+        };
     }
 }
 
 /// Is the calling thread in a run that is ending? (a fault handler may ask)
 pub(crate) fn current_is_ending() -> bool {
-    use std::sync::atomic::Ordering::Acquire;
     let b = crate::jit::tls_block_if_any();
     if b == 0 {
         return false;
     }
     let base = unsafe { *(b as *const u64) };
-    base != 0 && ENDING.iter().any(|s| s.load(Acquire) == base)
+    is_ending(base)
+}
+
+/// Is the run whose domain block is at `base` ending? (a fault handler may ask)
+pub(crate) fn is_ending(base: u64) -> bool {
+    base != 0 && EndingBlocks::all().any(|s| s.load(Ordering::Acquire) == base)
+}
+
+/// The unit that the domain with its block at `base` runs in: a child's or a lease's own, else that of
+/// its run. None: no such domain, or one that no unit runs in yet.
+pub(crate) fn unit_of(base: u64) -> Option<*const Unit> {
+    if base == 0 { return None; }
+    domains().iter().find(|d| d.info.base == base).map(|d| d.owned.as_ref().map_or(d.unit as *const Unit, |o| std::ptr::from_ref(o.unit.as_ref()))).filter(|u| !u.is_null())
 }
 
 /// Close admission to app callbacks before the host cancels its producers and joins threads.
@@ -1989,11 +2485,19 @@ pub fn begin_stop(id: DomainId) {
     CHANGED.notify_all();
 }
 
+/// `begin_stop` of an app's run that another one takes over from: its quit is not the process's.
+pub fn begin_replace(id: DomainId) {
+    if let Some(d) = domains().iter_mut().find(|d| d.info.id == id && id != 0) { (d.cancel, d.replaced) = (true, true); }
+    CHANGED.notify_all();
+}
+
+pub(crate) fn replaced(id: DomainId) -> bool { domains().iter().any(|d| d.info.id == id && d.replaced) }
+
 /// JIT-channel integration point: a teardown record, never an app failure.
 /// Thread ids disambiguate repeated or OS-truncated names across incarnations.
 pub fn report_teardown_threads(domain: DomainId, names: &[String]) {
     let threads = domains().iter().find(|d| d.info.id == domain)
-        .map(|d| d.threads.iter().map(|t| (t.name.clone(), t.os_id)).collect::<Vec<_>>())
+        .map(|d| d.threads.iter().filter(|t| !t.hold).map(|t| (t.name.clone(), t.os_id)).collect::<Vec<_>>())
         .unwrap_or_default();
     if threads.is_empty() { return; }
     eprintln!("relax domain: {domain}: retaining mapping until thread exit: {}", names.join(", "));
@@ -2013,6 +2517,9 @@ fn notify_state(id: DomainId, state: &DomainState) {
 
 // Claim the same incarnation whose last registration the caller released.
 fn teardown(mut ds: Registry, id: DomainId) {
+    let unit = ds.iter().find(|d| d.info.id == id).map_or(0, |d| d.unit);
+    // (it runs in another app's code)
+    let beside = unit != 0 && ds.iter().any(|d| d.info.id != id && d.unit == unit);
     let Some(d) = ds.iter_mut().find(|d| d.info.id == id) else { return };
     if id == 0 || d.compiling || !d.threads.is_empty() { return; }
     if d.reclaiming || d.thread_done && d.info.base == 0 { return; }
@@ -2024,13 +2531,18 @@ fn teardown(mut ds: Registry, id: DomainId) {
     }
     d.reclaiming = true;
     let base = std::mem::take(&mut d.info.base);
+    // What an app beside another held goes with it. A program with its unit to itself keeps its own
+    // until its run or its process ends. (An end that claimed the block has given it back: `Block`.)
+    debug_assert!(!is_ending(base), "an ending block is held");
+    let gives_back = base != 0
+        && (d.app.is_some() || crate::run::app_domain() != Some(id) && (d.owned.is_some() || beside));
     if base != 0 {
         if let Some(slot) = COMPILES.iter().find(|s| s.base.load(Ordering::Relaxed) == base) {
             slot.retire();
         }
     }
     let heap = d.heap.take();
-    let owned = d.owned.take();
+    let owned = (d.owned.take(), d.app.take());
     // Stopped under the lock its settle wait holds; joined below, outside it.
     let tail = d.tail.take();
     if let Some(tail) = &tail { tail.stop.store(true, Ordering::Release); }
@@ -2041,6 +2553,8 @@ fn teardown(mut ds: Registry, id: DomainId) {
     drop(ds);
     // A pooled child's tail links into its unit and storage: it ends before either goes.
     drop(tail);
+    // (before the code goes: a signal or a process exit would call into it)
+    if gives_back { crate::domain_res::take_back_callbacks(&[base]); }
     // Unmapping and dropping tables can take time. Registry readers (including the UI) must
     // not wait behind those operations, and stop must not report completion ahead of them.
     // An address the heap owns must stay mapped until the heap is unregistered and its
@@ -2063,6 +2577,12 @@ fn teardown(mut ds: Registry, id: DomainId) {
     // A plain fork child keeps inherited PA heaps registered, including their static ranges.
     let retain_statics = heap.as_ref().is_some_and(|h| h.retains_statics_on_drop());
     drop(heap);
+    // (before the block goes: the records name their domain by its address)
+    if gives_back {
+        let line = crate::domain_res::give_back_run(&[base]).line();
+        if !line.is_empty() { eprintln!("relax domain: {id}: its end gave back{line}"); }
+    }
+    if let Some(goes) = BLOCK_GOES.get().filter(|_| base != 0) { goes(base); }
     if owns_block && !retain_statics {
         freed += block_committed(base);
         release(base);
@@ -2195,6 +2715,10 @@ struct LoadedCrate {
     // resident program owns the snapshot, and no consumer has accepted it.
     inputs: Option<Inputs>,
     krate: u32,
+    /// The boot graph's: the program's own, shared with every load.
+    boot: bool,
+    /// No later load takes it (`retire_loaded`). The next revision still follows from its node.
+    retired: bool,
     name: String,
     cfg: Vec<String>,
     path: String,
@@ -2243,7 +2767,7 @@ impl BootCrates {
         let _kept = crate::zone_alloc::kept();
         let sources = SOURCE_VERSIONS.get().map_or_else(SourceEpoch::now, |&(_, boot)| boot);
         Ok(Self(order.iter().copied().filter(|&ci| crate_of[ci] != u32::MAX)
-            .map(|ci| loaded_crate(nodes[ci].logical, crate_of[ci], &g.crates[ci], &cfgs[ci], None, sources)).collect()))
+            .map(|ci| LoadedCrate { boot: true, ..loaded_crate(nodes[ci].logical, crate_of[ci], &g.crates[ci], &cfgs[ci], None, sources) }).collect()))
     }
 
     /// Publish once the program is loaded, before the first child can start.
@@ -2255,7 +2779,7 @@ impl BootCrates {
 fn loaded_crate(ident: CrateLogicalId, krate: u32, c: &crate::crates::CrateUnit, cfg: &crate::cfg::CfgSet, errors: Option<&[String]>, sources: SourceEpoch) -> LoadedCrate {
     let mut set = cfg.set.clone();
     set.sort_unstable();
-    LoadedCrate { ident, sources, inputs: None, krate, name: c.name.clone(), cfg: set, path: c.src_path.clone(), errors: errors.map(|e| e.to_vec()) }
+    LoadedCrate { ident, sources, inputs: None, krate, boot: false, retired: false, name: c.name.clone(), cfg: set, path: c.src_path.clone(), errors: errors.map(|e| e.to_vec()) }
 }
 
 fn record_loaded(records: impl IntoIterator<Item = LoadedCrate>) {
@@ -2265,6 +2789,28 @@ fn record_loaded(records: impl IntoIterator<Item = LoadedCrate>) {
         loaded.retain(|x| x.ident != row.ident);
         loaded.push(row);
     }
+}
+
+/// As if no app had run beside the boot app: every load from here on makes its own revision of each
+/// crate the boot graph does not hold, so their functions compile again. What runs keeps the
+/// revisions it has, and those stay in memory: code only grows. The boot graph's crates stay
+/// shared, with the code apps had compiled of them. Returns how many crates it retired. Call it
+/// off the owner, with no domain loading.
+pub fn retire_loaded() -> usize {
+    let retired = {
+        let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        loaded.iter_mut().filter(|row| !row.boot).map(|row| usize::from(!std::mem::replace(&mut row.retired, true))).sum()
+    };
+    let up = crate::run::running_unit() as usize;
+    if up == 0 || retired == 0 { return retired; }
+    // An instance over a new revision's type would else run the code its shape has already.
+    crate::owner::call(crate::owner::Class::Program, || {
+        // SAFETY: the running unit is pinned, and only the owner changes its shapes.
+        let shapes = unsafe { &mut (*(up as *mut Unit)).shape_pool };
+        let exemplars: Vec<_> = shapes.key_of_phys.keys().copied().collect();
+        for slot in exemplars { shapes.evict_phys(slot); }
+    });
+    retired
 }
 
 /// Why a crate of the app's graph is loaded again when the unit has one of its name: the cfg
@@ -2488,7 +3034,7 @@ fn register(spec: &AppSpec, history: History) -> Result<DomainId, Vec<String>> {
             thread_done: false,
             main: 0,
             main_held: false,
-            compiling: true, reclaiming: false, cancel: false, reported: false, threads: Vec::new(), unit: 0, owned: None, tail: None, heap: None,
+            compiling: true, reclaiming: false, cancel: false, replaced: false, reported: false, threads: Vec::new(), unit: 0, owned: None, app: None, tail: None, heap: None,
         });
         count_loading(&d);
         id
@@ -2765,7 +3311,7 @@ fn load_prepared(up: *mut Unit, mut spec: AppSpec, id: DomainId, handoff: Option
         // allocator shims check nothing (Unit::routes_allocator).
         let probe = u.routes_allocator;
         t_main = std::time::Instant::now();
-        Ok::<_, String>((entry, create_block(u, Some(root)), allocator, probe))
+        Ok::<_, String>((entry, create_block(u, Some(root))?, allocator, probe))
     });
     if crate::preload::trace() {
         let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
@@ -3107,8 +3653,29 @@ pub(crate) fn exit_current(code: i32) -> bool {
     if crate::run::app_domain() == Some(id) {
         crate::os::proc::run_program_atexit();
     }
+    // (the host keeps both longer than the app's heap is there)
+    let _kept = crate::zone_alloc::kept();
     end(id, DomainState::Exited(code));
     crate::jit::leave_thread(EXIT_KIND, code.to_string())
+}
+
+/// `std::process::abort()` or a refused allocation on a thread of an app beside its host ends that
+/// app, not the process: it crashed for `why`, and the thread leaves its run as for an exit. False
+/// where the process is the app's own (a plain run, a fork's child) and on a thread in no app: the
+/// caller aborts the process. The app a loader booted (domain 0 with a unit, `run_boot_main`) is
+/// beside it too: the loader's services go on.
+pub(crate) fn abort_current(why: &str) -> bool {
+    if crate::owner::in_fork_child() { return false; }
+    // The host keeps the reason longer than the app's heap is there, and that heap may be full.
+    let _kept = crate::zone_alloc::kept();
+    let (base, own) = (current(), crate::run::app_domain());
+    let id = domains().iter().find(|d| base != 0 && d.info.base == base && match d.info.id {
+        0 => d.unit != 0,
+        id => d.app.is_some() || own != Some(id),
+    }).map(|d| d.info.id);
+    let Some(id) = id else { return false };
+    end(id, DomainState::Crashed(why.to_string()));
+    crate::jit::leave_thread(EXIT_KIND, "134".into())
 }
 
 /// A compile error or fault the run cannot go on past (`COMPILE_ERRORS_FATAL`): in an app domain
@@ -3117,6 +3684,17 @@ pub(crate) fn crash_current(msg: &str) -> bool {
     let Some(id) = current_app_domain() else { return false };
     end(id, DomainState::Crashed(msg.to_string()));
     true
+}
+
+/// App `id` runs in a unit of its own (`run::start_linked_app`): it can crash alone, and its host ends
+/// what is left of it (`end_app`).
+pub(crate) fn runs_alone(id: DomainId) -> bool {
+    domains().iter().any(|d| d.info.id == id && id != 0 && d.app.is_some())
+}
+
+/// App `id` cannot go on (`runs_alone`, or its host gives it up): its host hears why.
+pub fn crash(id: DomainId, why: &str) {
+    end(id, DomainState::Crashed(why.to_string()));
 }
 
 /// Whether the calling thread runs an app domain (not the process's own app).
@@ -3151,8 +3729,8 @@ pub struct RunGeneration<'a, R: relax_pool_wire::PoolReader> {
 /// the run's generation, the receiver seal for this package and a
 /// source/overlay check. The child links from the newest generation under a
 /// lease of its own; the run's hold stays as it is.
-/// Before its entry the child links its startup pack and the startup cohort its last launch
-/// kept under `cohort_root` (`<root>/startup/<app>.order`); every other body links on its own
+/// Before its entry the child links its startup pack. The startup cohort its last launch kept
+/// under `cohort_root` (`<root>/startup/<app>.order`) links beside its `main`; every other body links on its own
 /// demand, and after its first frame its tail links the rest in the background (`ChildTail`).
 /// An error leaves the registration intact for `start_prepared_in_run`.
 /// Run on the loader, outside owner and frontend locks.
@@ -3162,7 +3740,36 @@ pub fn start_pooled_in_run<R>(
 ) -> Result<DomainId, PoolLinkError>
 where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
     use relax_pool_wire::PoolLease;
+    let held = run.lease.selector().current;
+    start_linked_in_run(spec, id, (run.seal, held), request, demand, cohort_root, source_current, |launched, demand| {
+        // Background prewarm publishes children after the run pinned its
+        // generation. The sealed recipe proves an image's sources and receiver.
+        let newest = PoolGenerationLease::pin(run.lease.backend().0.clone())?
+            .filter(|newest| newest.selector().current.generation > held.generation);
+        jit::pool_link::stage_paged(newest.as_ref().unwrap_or(run.lease), launched, demand, || Ok(()))
+    })
+}
+
+/// As [`start_pooled_in_run`], for a run that `seal`'s app of `archive` launched: the child is
+/// another app of the same archive.
+pub fn start_archived_in_run(
+    spec: &AppSpec, id: DomainId, archive: &std::sync::Arc<crate::cache::pool_app::ReleaseArchive>, seal: relax_pool_wire::recipe::AppSeal,
+    request: &PoolLinkRequest<'_>, demand: jit::PoolDemandRequest, cohort_root: Option<&std::path::Path>, source_current: impl Fn() -> bool,
+) -> Result<DomainId, PoolLinkError> {
+    start_linked_in_run(spec, id, (seal, jit::pool_link::archive_tuple(archive)), request, demand, cohort_root, source_current,
+        |launched, demand| jit::pool_link::stage_archive(archive, launched, demand, || Ok(())))
+}
+
+/// `run`: the seal and generation of the run. `stage` maps the child's code.
+fn start_linked_in_run<'r>(
+    spec: &AppSpec, id: DomainId, run: (relax_pool_wire::recipe::AppSeal, relax_pool_wire::GenTuple), request: &PoolLinkRequest<'r>,
+    demand: jit::PoolDemandRequest, cohort_root: Option<&std::path::Path>, source_current: impl Fn() -> bool,
+    stage: impl FnOnce(&PoolLinkRequest<'r>, jit::PoolDemandRequest) -> Result<(jit::pool_link::PendingLaunch<'r>, ()), PoolLinkError>,
+) -> Result<DomainId, PoolLinkError> {
     use PoolLinkError::{AppSealMismatch, Cancelled, Unsupported};
+    let (run_seal, held) = run;
+    let _pause = jit::pool_demand::pause_background_prelink();
+    jit::pool_demand::quiet_after_launch();
     let _job = jit::compile_job();
     let _kept = crate::zone_alloc::kept();
     let parent = crate::run::running_unit();
@@ -3180,13 +3787,12 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
     // SAFETY: the loader registration keeps the run alive. Its session and
     // hydration gate are stable even while the parent attaches its front.
     let (gate, session) = unsafe { ((*std::ptr::addr_of!((*parent).hydrate)).clone(), jit::unit_session(parent)) };
-    let held = run.lease.selector().current;
     // A parent linked from the pool must run the run's own launch. A cold
     // parent has no bridge: its dispatch is this process's pool ABI.
     let parent_fence = match gate.pool_bridge() {
         Some(bridge) => {
             let launch = &bridge.boot.launch;
-            if launch.seal != run.seal || launch.index != held || launch.source != request.source
+            if launch.seal != run_seal || launch.index != held || launch.source != request.source
                 || launch.dispatch_abi != request.dispatch_abi || launch.routes_allocator != request.routes_allocator {
                 return Err(AppSealMismatch);
             }
@@ -3195,7 +3801,7 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
         None if request.dispatch_abi == crate::codegen_id::pool_abi().0 => None,
         None => return Err(AppSealMismatch),
     };
-    let mut expected = run.seal;
+    let mut expected = run_seal;
     expected.key.app_id_digest = request.seal.key.app_id_digest;
     // Hold the parent's and the child's source clocks across each check and
     // the final commit, so an edit cannot land between them. The usual
@@ -3216,24 +3822,23 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
         return Err(AppSealMismatch);
     }
     drop(pin_source()?);
-    // Background prewarm publishes children after the run pinned its
-    // generation. The sealed recipe proves an image's sources and receiver.
-    let newest = PoolGenerationLease::pin(run.lease.backend().0.clone())?
-        .filter(|newest| newest.selector().current.generation > held.generation);
-    let lease = newest.as_ref().unwrap_or(run.lease);
     let started = std::time::Instant::now();
-    let before = jit::jit_obs().snapshot().counters;
+    let begun = jit::jit_obs().snapshot();
+    let before = begun.counters;
     // Keep the pending TLS reservation until the heap, thread and final
     // source fence are ready. Never install a child as the default Unit.
     let stop = demand.cancel.clone();
-    // The two phases a linked child's launch shows between its package graph and its main.
+    // The phases a linked child's launch shows between its package graph and its main: these
+    // two, and the link's own between them (`link_phase`).
     compile_phase(id, "map").map_err(|_| Cancelled)?;
+    let linking = Linking::new(id);
     // The child links from its launch's image for its whole run, as the image it entered: its
     // own source fence stays at the launch's (`pin_source` checks the shared one up to entry).
     let launched = PoolLinkRequest { current: std::sync::Arc::new(std::sync::RwLock::new(request.source)), ..*request };
-    let (mut pending, ()) = jit::pool_link::stage_paged(lease, &launched, demand, || Ok(()))?;
+    let (mut pending, ()) = stage(&launched, demand)?;
+    drop(linking);
     compile_phase(id, "link").map_err(|_| Cancelled)?;
-    pending.prelink_child(cohort_root, request.cancel)?;
+    pending.prelink_child(request.cancel)?;
     if stop.load(Ordering::Acquire) { return Err(Cancelled); }
     // Every root the child enters first (entry, main, lang item, constructors, callbacks) is
     // installed; an older or incomplete image falls back here, before any address escapes.
@@ -3242,6 +3847,7 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
     let u = &mut *out.unit;
     let bridge = u.hydrate.pool_bridge().ok_or(Unsupported("missing child bridge"))?;
     let installs = bridge.bodies().count();
+    let generation = bridge.boot.launch.index.generation;
     let settle = jit::pool_demand::ChildSettle::prepare(u, cohort_root);
     let base = u.syms.dom0();
     let heap = ProgramHeap::new(base, None).ok_or(Unsupported("reserving domain heap"))?;
@@ -3259,7 +3865,7 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
         if d.cancel || request.cancel.cancelled() || stop.load(Ordering::Acquire) || u.pool_stopped() { return Err(Cancelled); }
         d.owned = Some(OwnedUnit { unit: pending.commit().unit, lease: None });
         // (the unit's box moved, never the unit: `up` still names it)
-        d.tail = settle.and_then(|settle| ChildTail::spawn(id, up as *mut Unit, settle));
+        d.tail = settle.and_then(|settle| ChildTail::spawn(id, spec.package.clone(), up as *mut Unit, settle));
         d.heap = Some(heap);
         d.info.base = base;
         d.info.spawn_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -3268,12 +3874,15 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
     };
     let loading = Loading(id);
     set_state(id, DomainState::Compiling("main".into()));
-    let after = jit::jit_obs().snapshot().counters;
-    eprintln!("[jit-obs] barrier=domain_entry domain={id} app={} boot_path=pool_v2 pool_gen={} source_gen={} frontend_requests={} frontend_hydrations={} fns_compiled={} legacy_reads={} legacy_mappings={} direct_installs={} link_ms={:.3}",
-        spec.package, lease.selector().current.generation, request.source.sequence, after.frontend_requests.saturating_sub(before.frontend_requests),
+    let ended = jit::jit_obs().snapshot();
+    let took = |t| ended.timing_ms(t) - begun.timing_ms(t);
+    let after = ended.counters;
+    eprintln!("[jit-obs] barrier=domain_entry domain={id} app={} boot_path=pool_v2 pool_gen={} source_gen={} frontend_requests={} frontend_hydrations={} fns_compiled={} legacy_reads={} legacy_mappings={} direct_installs={} link_ms={:.3} map_image_ms={:.3} place_ms={:.3} freeze_ms={:.3} prepare_ms={:.3} activate_ms={:.3}",
+        spec.package, generation, request.source.sequence, after.frontend_requests.saturating_sub(before.frontend_requests),
         after.frontend_starts.saturating_sub(before.frontend_starts), after.fns_compiled.saturating_sub(before.fns_compiled),
         after.legacy_reads.saturating_sub(before.legacy_reads), after.legacy_mappings.saturating_sub(before.legacy_mappings),
-        installs, started.elapsed().as_secs_f64() * 1e3);
+        installs, started.elapsed().as_secs_f64() * 1e3, took(jit::ObsTiming::MapImage), took(jit::ObsTiming::Place),
+        took(jit::ObsTiming::Freeze), took(jit::ObsTiming::Prepare), took(jit::ObsTiming::Activate));
     if release.send(token).is_err() { thread_finished(base, token); }
     drop(loading);
     Ok(id)
@@ -3338,9 +3947,19 @@ fn sealed_source(source_id: &str) -> bool {
 // for macros with the same path and version. Release it before running main.
 static GRAPHS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn resident_graph() -> std::sync::RwLockReadGuard<'static, ()> {
+/// Shares the resolver's state with the other resident loaders. Take it after a host lock
+/// that serializes builds, and never twice on a thread. The caller's compile job is idle
+/// while it waits.
+pub fn resident_graph() -> std::sync::RwLockReadGuard<'static, ()> {
     let _idle = jit::JobIdle::enter();
     GRAPHS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps every other loader and lease out while the resident registry itself is replaced.
+/// Ordered as [`resident_graph`].
+pub fn exclusive_graph() -> std::sync::RwLockWriteGuard<'static, ()> {
+    let _idle = jit::JobIdle::enter();
+    GRAPHS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 struct LeaseGraph {
@@ -3350,10 +3969,7 @@ struct LeaseGraph {
 }
 
 fn lease_graph() -> LeaseGraph {
-    let gate = {
-        let _idle = jit::JobIdle::enter();
-        GRAPHS.write().unwrap_or_else(|e| e.into_inner())
-    };
+    let gate = exclusive_graph();
     if crate::pmhost::world_alive() { crate::pmhost::free_world(); }
     LeaseGraph {
         _gate: gate,
@@ -3380,7 +3996,6 @@ fn lease_session(parent: &crate::Session) -> (std::sync::Arc<crate::Session>, St
     let mut session = crate::Session { options: parent.options.clone(), runtime: parent.runtime.clone() };
     session.options.live = true;
     session.options.source_eager = true;
-    session.runtime.ahead_o3 = false;
     (std::sync::Arc::new(session), workspace)
 }
 
@@ -3566,7 +4181,8 @@ fn drain_lease_tls(up: *mut Unit, base: u64) {
         // SAFETY: this is the calling thread's block and no app frames remain.
         unsafe {
             let (registrations, _) = crate::domain_threads::finish_caught(block);
-            crate::domain_threads::data(block).registrations = registrations;
+            // (the block it is in now: its first)
+            crate::domain_threads::data(jit::tls_block()).registrations = registrations;
         }
         select(base);
         0
@@ -3689,6 +4305,21 @@ where B::Lease: Sync {
     Ok(())
 }
 
+/// The crates `makepad check` covers in a lease: the root, the other targets of its package and
+/// the app crates of its graph (the scope run.rs sets for a check). The process's app scope and
+/// workspace folder (check.rs `app_crates`, `workspace_crates`) are the resident program's.
+fn lease_app_crates(prog: &crate::program::Program, root: u32, g: &crate::unitgraph::Graph, app_roots: &[String]) -> Vec<u32> {
+    use crate::vfs::normalize_path as norm;
+    let own_dir = &g.pkg[g.root].0;
+    let own = (0..g.crates.len()).filter(|&c| g.bins.contains(&c) || g.pkg[c].0 == *own_dir).map(|c| norm(&g.crates[c].src_path));
+    let roots: std::collections::HashSet<String> = app_roots.iter().cloned().chain(own).collect();
+    (0..prog.crates.len() as u32).filter(|&k| {
+        let c = &prog.crates[k as usize];
+        k == root || (!c.proc_macro && !matches!(prog.syms.str(c.name), "core" | "alloc" | "std" | "proc_macro")
+            && roots.contains(&norm(c.root_path())))
+    }).collect()
+}
+
 /// Check a lease without handing an unpinned package or any compiler storage
 /// to the caller. The private unit retires on success, error and unwind.
 pub fn check_lease(package: &str, cargo_flags: &[String], source_id: &str) -> Result<Vec<String>, String> {
@@ -3707,10 +4338,11 @@ pub fn check_lease(package: &str, cargo_flags: &[String], source_id: &str) -> Re
                 crate::run::ResolveError::ProvidedChanged(change) => format!("provided crate mismatch: {change:?}"),
                 crate::run::ResolveError::Failed(e) => e,
             })?;
-        let (_owned, loaded) = lease_front(&session, &workspace, &resolved.g, &resolved.order, &resolved.cfgs, LoadFor::Check)?;
+        let (owned, loaded) = lease_front(&session, &workspace, &resolved.g, &resolved.order, &resolved.cfgs, LoadFor::Check)?;
         drop(graph);
-        // SAFETY: _owned pins the unit and the crate indices belong to it.
-        Ok(unsafe { crate::check::check_domain_crates(loaded.unit, &loaded.crates) })
+        let crates = lease_app_crates(&owned.unit.prog, loaded.root_crate, &resolved.g, &resolved.app_roots);
+        // SAFETY: owned pins the unit and the crate indices belong to it.
+        Ok(unsafe { crate::check::check_domain_crates(loaded.unit, &crates) })
     })();
     crate::zone_alloc::kept_clone(&result)
 }
@@ -3752,7 +4384,7 @@ impl Drop for LeasePin {
 /// exit. Keep the owner available while waiting for the first quiet frame.
 /// Each compiler job ends before the registration can release the unit.
 pub fn settle_lease(id: DomainId, stop: &AtomicBool, pressure: impl FnOnce() -> bool) -> usize {
-    use jit::o3_baseline::LeaseUpgrade;
+    use jit::LeaseUpgrade;
     if crate::owner::is_owner() || stop.load(Ordering::Acquire) { return 0; }
     let started = {
         let mut ds = domains();
@@ -3761,7 +4393,7 @@ pub fn settle_lease(id: DomainId, stop: &AtomicBool, pressure: impl FnOnce() -> 
         if std::mem::replace(&mut lease.settling, true) { return 0; }
         d.started
     };
-    if !child_settled(id, stop) || pressure() { return 0; }
+    if child_settled(id, stop, CHILD_SETTLE_LATEST, || ()).is_none() || pressure() { return 0; }
     let Some(pin) = LeasePin::acquire(id) else { return 0 };
     if pin.scope.started != started { return 0; }
     let cancelled = || {
@@ -3775,7 +4407,7 @@ pub fn settle_lease(id: DomainId, stop: &AtomicBool, pressure: impl FnOnce() -> 
     };
     // SAFETY: this incarnation's registration pins compiler, dispatch and code
     // through all its owner turns. It is dropped after the pass, even on unwind.
-    match unsafe { jit::o3_baseline::upgrade_lease(pin.up, cancelled) } {
+    match unsafe { jit::upgrade_lease(pin.up, cancelled) } {
         LeaseUpgrade::Complete(n) | LeaseUpgrade::Interrupted(n) => n,
     }
 }
@@ -4645,7 +5277,7 @@ unsafe fn load_nodes(up: *mut Unit, g: &crate::unitgraph::Graph, order: &[usize]
                             let stale = graph_deps.clone().any(|(d, alias)| !deps.iter().any(|&(name, dep)|
                                 dep == crate_of[*d] && prog.syms.str(name) == alias));
                             let verified = current.as_ref().is_some_and(|now| record.inputs.as_ref().is_none_or(|was| was.holds_in(now)));
-                            if !stale && !changed.contains(&k) && (verified || trusted) {
+                            if !record.retired && !stale && !changed.contains(&k) && (verified || trusted) {
                                 if verified {
                                     record.inputs = current;
                                     record.sources = checked.sources;
@@ -5138,9 +5770,7 @@ mod tests {
         let mut parent = crate::Session::default();
         parent.options.tier1 = true;
         let (sess, _) = lease_session(&parent);
-        jit::set_o3_baseline_config(jit::O3BaselineConfig {
-            enabled: true, workers: 1, min_o1_code_len: 1, min_free_ram_bytes: 0, ..Default::default()
-        });
+        jit::set_upgrade_limits(jit::UpgradeLimits { min_free_ram_bytes: 0, ..Default::default() });
         let front = |purpose, checked: bool| {
             let _job = jit::compile_job();
             let _graph = lease_graph();
@@ -5167,10 +5797,10 @@ mod tests {
             let inputs = Arc::downgrade(owner.unit.prog.crates[loaded.root_crate as usize].env().unwrap().lease_inputs().unwrap());
             // The compiler can yield to foreground work even when the OS pause
             // probe below has seen no lease, cancellation, or memory pressure.
-            if interrupt { jit::set_o3_baseline_probes(|| true, || u64::MAX); }
+            if interrupt { jit::set_upgrade_probes(|| true, || u64::MAX); }
             let result = lease_prewarm::prepare(&mut owner.unit, loaded.root_crate, app, publisher,
                 fence, 0, Arc::new(move || (fence.sequence, 0)), 1, &|| Ok(false));
-            if interrupt { jit::set_o3_baseline_probes(|| false, || u64::MAX); }
+            if interrupt { jit::set_upgrade_probes(|| false, || u64::MAX); }
             drop(owner);
             assert!(code.upgrade().is_none() && inputs.upgrade().is_none());
             if interrupt {
@@ -5270,6 +5900,28 @@ mod tests {
         }
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_exclusive_graph_waits_for_resident_loaders_outside_its_job() {
+        isolated_test!(an_exclusive_graph_waits_for_resident_loaders_outside_its_job);
+        let shared = resident_graph();
+        std::thread::spawn(|| drop(resident_graph())).join().unwrap();
+        let (send, waiting) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _job = jit::compile_job();
+            send.send(()).unwrap();
+            let _graph = exclusive_graph();
+            assert!(GRAPHS.try_read().is_err());
+        });
+        waiting.recv().unwrap();
+        // Compile jobs park only once none counts as running: the waiting writer's must not.
+        jit::allocator_swap(0);
+        jit::allocator_swap(1);
+        assert!(!writer.is_finished());
+        drop(shared);
+        writer.join().unwrap();
+        assert!(GRAPHS.try_write().is_ok());
     }
 
     #[test]
@@ -5475,7 +6127,7 @@ mod tests {
             let name = if seal == self.child { "child" } else { "parent" };
             let mut graph = self.target.test_graph(&self.dir.join(name), src);
             let exports = exports.iter().map(|e| e.to_string()).collect();
-            let image = self.target.prepare_target_pool(&mut graph, self.dir.join(name).join("rows"), seal, &exports, &[]).unwrap();
+            let image = self.target.prepare_target_pool(&mut graph, &Default::default(), self.dir.join(name).join("rows"), seal, &exports, &[]).unwrap();
             let request = PublishRequest { source: self.source, overlay_gen: 0, attempts: 1, cancel: &relax_pool_wire::NeverCancel };
             if paged { return image.publish(&self.pool, request).unwrap().selector.current.generation; }
             image.publish_canonical(&self.pool, request);
@@ -5492,25 +6144,40 @@ mod tests {
     #[test]
     fn pooled_child_runs_on_the_parent_lease_and_rolls_back_before_entry() {
         isolated_test!(pooled_child_runs_on_the_parent_lease_and_rolls_back_before_entry);
-        exercise_pooled_child(false);
+        exercise_pooled_child(From::Canonical);
     }
 
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[test]
     fn fast_pool_parent_reopens_a_child_with_fresh_storage() {
         isolated_test!(fast_pool_parent_reopens_a_child_with_fresh_storage);
-        exercise_pooled_child(true);
+        exercise_pooled_child(From::Paged);
     }
 
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-    fn exercise_pooled_child(paged: bool) {
+    #[test]
+    fn an_archived_parent_reopens_a_child_of_its_archive() {
+        isolated_test!(an_archived_parent_reopens_a_child_of_its_archive);
+        exercise_pooled_child(From::Archive);
+    }
+
+    /// Where a run and its children link from.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[derive(Clone, Copy, PartialEq)]
+    enum From { Canonical, Paged, Archive }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn exercise_pooled_child(from: From) {
+        let paged = from != From::Canonical;
         use crate::cache::pool_runtime::AppFactEnv;
         use crate::codegen_id;
         use jit::{pool_link::PoolHost, PoolDemandRequest};
         use relax_pool_wire::{recipe::pool_app_digest, NeverCancel};
         use std::sync::{Arc, RwLock};
 
-        let fx = PoolRun::new("pool");
+        let mut fx = PoolRun::new("pool");
+        // An archive holds release builds.
+        if from == From::Archive { for seal in [&mut fx.parent, &mut fx.child] { seal.key.profile_digest = crate::cache::pool_publish::release_profile(); } }
         let (session, parent, child, source) = (fx.session.clone(), fx.parent, fx.child, fx.source);
         // MakepadOS encodes the Linux TLS key, which also reaches domain statics. Darwin, and
         // Linux under Relax (a two-load key: `x64::TLS_TWO_LOAD`), execute the same sealed call
@@ -5524,14 +6191,32 @@ mod tests {
         fx.publish(parent, PoolRun::PARENT, paged, &[]);
         fx.publish(child, program, paged, &[]);
         let lease = PoolGenerationLease::pin(fx.pool.clone()).unwrap().unwrap();
+        struct Held(Vec<u8>);
+        impl AsRef<[u8]> for Held { fn as_ref(&self) -> &[u8] { &self.0 } }
+        impl relax_pool_wire::MappedBytes for Held {}
+        let archive = (from == From::Archive).then(|| {
+            let bytes = crate::cache::pool_archive::release_archive(&*fx.pool, &NeverCancel).unwrap();
+            let archive = crate::cache::pool_app::ReleaseArchive::open(Arc::new(Held(bytes)), None).unwrap();
+            for seal in [&parent, &child] {
+                assert_eq!(archive.app_state(&seal.key.app_id_digest).unwrap(), Some((Some(*seal), true)));
+            }
+            assert_eq!(archive.app_state(&pool_app_digest("absent")).unwrap(), None);
+            archive
+        });
         let abi = codegen_id::pool_abi().0;
         let facts = |seal| Arc::new(AppFactEnv::new(seal, abi).unwrap());
         let demand = |facts| PoolDemandRequest { facts, abi_flags: 0, reach: Default::default(), cancel: Arc::default() };
         let host = PoolHost::for_receiver(&parent, abi, 0, &[]).unwrap();
         let parent_facts = facts(&parent);
         let request = PoolLinkRequest { session: &session, seal: parent, source, current: Arc::new(RwLock::new(source)),
-            dispatch_abi: abi, routes_allocator: false, host: &host, facts: &*parent_facts, callbacks: &[], workers: 1, cancel: &NeverCancel };
-        let out = if paged {
+            dispatch_abi: abi, routes_allocator: false, host: &host, facts: &*parent_facts, callbacks: &[], workers: 1, cancel: &NeverCancel, slabs: None };
+        let start = |spec: &AppSpec, id, req: &PoolLinkRequest<'_>, demand, check: &dyn Fn() -> bool| match &archive {
+            Some(archive) => start_archived_in_run(spec, id, archive, parent, req, demand, None, check),
+            None => start_pooled_in_run(spec, id, RunGeneration { lease: &lease, seal: parent }, req, demand, None, check),
+        };
+        let out = if let Some(archive) = &archive {
+            jit::pool_link::launch_archive(archive, &request, demand(parent_facts.clone()), || Ok(()), || true).unwrap().0
+        } else if paged {
             let (out, ()) = jit::pool_link::launch_paged(&lease, &request, demand(parent_facts.clone()), || Ok(())).unwrap();
             assert!(jit::jit_obs().snapshot().counters.mapped_o3_baseline > 0);
             out
@@ -5565,6 +6250,7 @@ mod tests {
         assert!(DROPPED_WHILE_PINNED.load(Ordering::Acquire));
         assert_eq!(state(primary_id), Some(DomainState::Exited(0)));
         assert_eq!(wm.hydrate.state(), jit::HydrateState::Deferred);
+        if archive.is_some() { jit::pool_demand::check_settled_archive(&wm); }
         assert_eq!(still_owned(primary_id), None);
         let child_facts = facts(&child);
         let child_host = PoolHost::for_receiver(&child, abi, 0, &[]).unwrap();
@@ -5585,7 +6271,7 @@ mod tests {
         })), ..Default::default() };
         let id = prepare(&spec).unwrap();
         let try_start = |req: &PoolLinkRequest<'_>, check: &dyn Fn() -> bool| {
-            start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, req, demand(child_facts.clone()), None, check)
+            start(&spec, id, req, demand(child_facts.clone()), check)
         };
         req.seal.host_provided_abi = child.abi;
         assert!(matches!(try_start(&req, &|| true), Err(PoolLinkError::AppSealMismatch)));
@@ -5597,8 +6283,8 @@ mod tests {
         let absent = facts(&req.seal);
         let host = PoolHost::for_receiver(&req.seal, abi, 0, &[]).unwrap();
         let other = PoolLinkRequest { facts: &*absent, host: &host, current: req.current.clone(), ..req };
-        let miss = start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, &other, demand(absent.clone()), None, || true);
-        assert!(matches!(miss, Err(PoolLinkError::MissingCompulsoryObject(_))), "{miss:?}");
+        let miss = start(&spec, id, &other, demand(absent.clone()), &|| true);
+        assert!(match miss { Err(PoolLinkError::MissingCompulsoryObject(_)) => archive.is_none(), Err(PoolLinkError::AppSealMismatch) => archive.is_some(), _ => false }, "{miss:?}");
         req.seal = child;
         let mut tls_used = || (wm.tls_alloc(0, 1), crate::os::tls::static_tls_arena().map(|(arena, _)| arena.in_use()));
         let tls = tls_used();
@@ -5606,12 +6292,14 @@ mod tests {
         let checked = std::cell::Cell::new(false);
         let separate = PoolLinkRequest { current: Arc::new(RwLock::new(source)), ..req };
         let stale = try_start(&separate, &|| {
+            assert!(jit::pool_demand::background_prelink_paused(), "background prelink reads beside the launch");
             if !checked.replace(true) { return true; }
             assert!(req.current.try_write().is_err(), "the parent source must still be pinned");
             assert!(separate.current.try_write().is_err(), "the child source must still be pinned");
             false
         });
         assert!(matches!(stale, Err(PoolLinkError::AppSealMismatch)), "{stale:?}");
+        assert!(!jit::pool_demand::background_prelink_paused(), "a refused launch ends its pause");
         assert_eq!(tls_used(), tls);
         let rolled_back = jit::jit_obs().snapshot().counters;
         assert_eq!(rolled_back.linked_o3_baseline, before.linked_o3_baseline);
@@ -5667,8 +6355,7 @@ mod tests {
         let twin = AppSpec { package: "parent".into(), id: Some(8), ..Default::default() };
         let twin_id = prepare(&twin).unwrap();
         let second = PoolLinkRequest { seal: parent, host: &own, facts: &*parent_facts, current: req.current.clone(), ..req };
-        assert_eq!(start_pooled_in_run(&twin, twin_id, RunGeneration { lease: &lease, seal: parent }, &second,
-            demand(parent_facts.clone()), None, || true).unwrap(), twin_id);
+        assert_eq!(start(&twin, twin_id, &second, demand(parent_facts.clone()), &|| true).unwrap(), twin_id);
         wait_thread_done(twin_id);
         assert_eq!(state(twin_id), Some(DomainState::Exited(0)));
         unsafe { crate::run::set_running_unit(std::ptr::null_mut()); jit::clear_runtime_unit_for_test(up); }
@@ -5696,7 +6383,7 @@ mod tests {
         let facts = Arc::new(AppFactEnv::new(&fx.child, abi).unwrap());
         let host = PoolHost::for_receiver(&fx.child, abi, 0, &[]).unwrap();
         let request = PoolLinkRequest { session: &fx.session, seal: fx.child, source: fx.source, current: Arc::new(RwLock::new(fx.source)),
-            dispatch_abi: abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 1, cancel: &NeverCancel };
+            dispatch_abi: abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 1, cancel: &NeverCancel, slabs: None };
         let absent = jit::pool_link::link_pending(&lease, &request).err();
         assert!(matches!(absent, Some(PoolLinkError::MissingCompulsoryObject(app)) if app == fx.child.key.app_id_digest), "{absent:?}");
         let path = fx.dir.join("cold.rs");
@@ -5809,7 +6496,7 @@ mod tests {
         fn request(&self) -> PoolLinkRequest<'_> {
             PoolLinkRequest { session: &self.fx.session, seal: self.fx.child, source: self.fx.source,
                 current: std::sync::Arc::new(std::sync::RwLock::new(self.fx.source)), dispatch_abi: crate::codegen_id::pool_abi().0,
-                routes_allocator: false, host: &self.host, facts: &*self.facts, callbacks: &[], workers: 2, cancel: &relax_pool_wire::NeverCancel }
+                routes_allocator: false, host: &self.host, facts: &*self.facts, callbacks: &[], workers: 2, cancel: &relax_pool_wire::NeverCancel, slabs: None }
         }
 
         /// Starts prepared child `spec` from the pool, keeping its cohort under `cohort`.
@@ -5881,8 +6568,8 @@ mod tests {
 
     /// A pooled child enters with only its startup pack linked, links the rest on its own demand
     /// in its own unit, keeps that demand as its startup cohort once it presented and went
-    /// quiet, then links its remaining bodies in the background. Its next launch links the
-    /// cohort before entry. The run's unit, front, decisions and compiles are untouched.
+    /// quiet, then links its remaining bodies in the background. Its next launch enters without
+    /// waiting for the cohort, which links beside its main. The run's unit, front, decisions and compiles are untouched.
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[test]
     fn a_pooled_child_links_on_demand_keeps_its_cohort_and_links_its_tail() {
@@ -5893,9 +6580,16 @@ mod tests {
         let file = jit::pool_demand::cohort::path(&cohort, &run.fx.child.key);
         // Whether `twice` was installed when main began: 1 no, 2 yes.
         let entered = Arc::new(AtomicU8::new(0));
-        let seen = entered.clone();
+        // Whether the entered child waits for its startup stream before it runs.
+        let streams = Arc::new(AtomicBool::new(false));
+        let (seen, wait) = (entered.clone(), streams.clone());
         let spec = AppSpec { package: "child".into(), id: Some(7), around: Some(Arc::new(move |run| {
             seen.store(1 + child_installed(7, "twice") as u8, Ordering::Release);
+            if wait.load(Ordering::Acquire) {
+                assert!(jit::pool_demand::background_prelink_paused(), "a tail reads beside the startup stream");
+                jit::pool_demand::HOLD_STREAM.store(false, Ordering::Release);
+                wait_for("the startup stream", || child_installed(7, "twice") && child_installed(7, "gate"));
+            }
             run();
         })), ..Default::default() };
         // The run's decisions, sized as a pool launch sizes them: the child's slots reuse its numbers.
@@ -5906,11 +6600,18 @@ mod tests {
         let id = run.start(&spec, Some(&cohort));
         wait_for("the child's demand link", || child_installed(id, "twice"));
         assert_eq!(entered.load(Ordering::Acquire), 1, "a fresh child links twice on its first call");
+        assert!(links_from_pool(id) && !links_from_pool(id + 1), "its progress says linking, not JIT");
         assert!(!child_installed(id, "cold"), "nothing links a cold body before the child settles");
         let linked = jit::jit_obs().snapshot().counters;
         assert!(linked.direct_installs > before.direct_installs);
+        // With no cohort to stream the launch's pages still stay for the first frame's demand.
+        std::thread::sleep(3 * CHILD_QUIET);
+        let releases = || jit::pool_demand::LAUNCH_RELEASES.load(Ordering::Relaxed);
+        assert_eq!(releases(), 0, "the launch's pages went before its first frame");
+        assert!(jit::pool_demand::background_prelink_paused());
         presented(id);
         wait_for("the child's tail", || child_installed(id, "cold"));
+        assert_eq!(releases(), 1);
         assert!(file.is_file(), "the settled child keeps its startup cohort");
         // The child spins in `gate`: its demand order (after its launch's) is complete, and only
         // the tail linked `cold`.
@@ -5921,21 +6622,96 @@ mod tests {
         wait_thread_done(id);
         assert_eq!(state(id), Some(DomainState::Exited(0)));
         assert_eq!(still_owned(id), None);
-        // The next launch links the kept cohort before entry: no call waits for a link.
+        // The next launch enters before it links any of the kept cohort, which then links beside
+        // its main: no call waits for a link.
         run.close();
         entered.store(0, Ordering::Release);
+        streams.store(true, Ordering::Release);
+        jit::pool_demand::HOLD_STREAM.store(true, Ordering::Release);
         let again = jit::jit_obs().snapshot().counters;
         assert_eq!(run.start(&spec, Some(&cohort)), id);
         run.open(false);
         wait_thread_done(id);
         assert_eq!(state(id), Some(DomainState::Exited(0)));
-        assert_eq!(entered.load(Ordering::Acquire), 2, "the kept cohort linked before entry");
+        assert_eq!(entered.load(Ordering::Acquire), 1, "entry waited for the kept cohort");
         let after = jit::jit_obs().snapshot().counters;
         assert_eq!(after.direct_installs, again.direct_installs, "a warm relaunch demand-linked");
+        // A child links on demand while its stream has not come, and its exit ends the stream.
+        run.close();
+        streams.store(false, Ordering::Release);
+        jit::pool_demand::HOLD_STREAM.store(true, Ordering::Release);
+        assert_eq!(run.start(&spec, Some(&cohort)), id);
+        run.open(true);
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(0)));
+        assert_eq!(still_owned(id), None);
+        assert!(!jit::pool_demand::background_prelink_paused(), "an ended child parks the other tails");
+        jit::pool_demand::HOLD_STREAM.store(false, Ordering::Release);
+        let after = jit::jit_obs().snapshot().counters;
         assert_eq!(jit::jit_obs().symbol_decision(0), Some(parent_decision));
         assert_eq!((after.frontend_requests, after.frontend_starts), (before.frontend_requests, before.frontend_starts));
         assert_eq!(after.fns_compiled, before.fns_compiled);
         assert!(run.wm.hydrate.is_ready() && run.wm.hydrate.pool_bridge().is_none());
+        run.finish();
+    }
+
+    /// A child that never goes quiet keeps its whole startup before anything of its tail starts.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn a_busy_child_keeps_its_startup_before_its_tail() {
+        isolated_test!(a_busy_child_keeps_its_startup_before_its_tail);
+        use std::sync::Arc;
+        let run = GatedRun::new("child-busy");
+        let busy = Arc::new(AtomicBool::new(true));
+        let wait = busy.clone();
+        let spec = AppSpec { package: "child".into(), id: Some(7), around: Some(Arc::new(move |run| {
+            let compile = begin_compile();
+            wait_for("the end of the child's busy startup", || !wait.load(Ordering::Acquire));
+            drop(compile);
+            run();
+        })), ..Default::default() };
+        let id = run.start(&spec, Some(&run.fx.dir.join("cache")));
+        let closed = || child_slot(id, "twice", |_, b, _| jit::pool_demand::startup_closed(b));
+        presented(id);
+        wait_for("the other tails", || !jit::pool_demand::background_prelink_paused());
+        assert!(closed(), "the tail began before the child's startup was kept");
+        assert!(!child_installed(id, "cold"), "the tail yields to a busy child");
+        busy.store(false, Ordering::Release);
+        wait_for("the child's tail", || child_installed(id, "cold"));
+        run.open(false);
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(0)));
+        assert_eq!(still_owned(id), None);
+        run.finish();
+    }
+
+    /// Where the board's memory is measured, a child's tail stops at the code budget and at the
+    /// reserve. What it leaves still links on the child's demand.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn a_childs_tail_keeps_to_the_boards_code_budget_and_reserve() {
+        isolated_test!(a_childs_tail_keeps_to_the_boards_code_budget_and_reserve);
+        static FREE: AtomicU64 = AtomicU64::new(0);
+        let run = GatedRun::new("child-budget");
+        let spec = AppSpec { package: "child".into(), id: Some(7), ..Default::default() };
+        jit::set_upgrade_probes(|| false, || FREE.load(Ordering::Relaxed));
+        // (free RAM, code budget, whether the tail links)
+        for (free, max_code_bytes, links) in [(1 << 30, 0, false), (264 << 20, 1 << 20, false), (1 << 30, 1 << 20, true)] {
+            FREE.store(free, Ordering::Relaxed);
+            jit::set_upgrade_limits(jit::UpgradeLimits { max_code_bytes, ..Default::default() });
+            let id = run.start(&spec, None);
+            wait_for("the child's demand link", || child_installed(id, "twice"));
+            presented(id);
+            wait_for("the tail's end", || domains().iter().find(|d| d.info.id == id).unwrap()
+                .tail.as_ref().unwrap().thread.as_ref().unwrap().is_finished());
+            assert_eq!(child_installed(id, "cold"), links, "{free} free, {max_code_bytes} of code");
+            run.open(true);
+            wait_thread_done(id);
+            assert_eq!(state(id), Some(DomainState::Exited(0)));
+            assert_eq!(still_owned(id), None);
+            run.close();
+        }
+        jit::set_upgrade_probes(|| false, || u64::MAX);
         run.finish();
     }
 
@@ -6024,11 +6800,43 @@ mod tests {
             let sym = unit.static_sym(DefId(i as u32));
             unit.syms.value(sym)
         }).collect();
-        let base = create_block(&unit, Some(3));
+        let base = create_block(&unit, Some(3)).unwrap();
         // SAFETY: the four u64 slots are live and exclusively owned by this test.
         let values: Vec<_> = offsets.iter().map(|off| unsafe { ((base + off) as *const u64).read_unaligned() }).collect();
         destroy(base);
         assert_eq!(values, [0, 11, 12, 13]);
+
+        // With thread-locals of its own the block needs an entry for them: with none left there is no block.
+        unit.tls_layout = crate::jit::TlsLayout::claim(unit.syms.dom0());
+        let before = blocks();
+        let mut taken = 0;
+        let held: Vec<_> = std::iter::from_fn(|| { taken += 8; unit.tls_layout.as_ref().unwrap().also_for(taken) }).collect();
+        assert!(create_block(&unit, Some(3)).is_err_and(|e| e.contains("too many domains")));
+        assert_eq!(blocks(), before);
+        drop(held);
+        destroy(create_block(&unit, Some(3)).unwrap());
+        assert_eq!(blocks(), before);
+    }
+
+    /// A worker of the host outlives the run whose thread-locals it has: their destructors are code
+    /// that is gone.
+    #[test]
+    fn a_thread_that_stays_forgets_an_ended_runs_values_without_their_destructors() {
+        isolated_test!(a_thread_that_stays_forgets_an_ended_runs_values_without_their_destructors);
+        extern "C" fn gone(_: *mut std::ffi::c_void) { std::process::abort() }
+        std::thread::spawn(|| {
+            crate::jit::fresh_thread();
+            let key = crate::domain_threads::key_create(gone as *const () as usize, 0);
+            crate::domain_threads::key_set(key, 8 as *const std::ffi::c_void);
+            // SAFETY: the calling thread's live block, whose word 1 is null or its record.
+            let record = |block: u64| unsafe { *(block as *const u64).add(1) };
+            assert_ne!(record(crate::jit::tls_block()), 0);
+            crate::jit::thread_locals_end();
+            crate::jit::fresh_thread();
+            assert_eq!(crate::jit::tls_block_if_any(), 0);
+            assert_eq!(record(crate::jit::tls_block()), 0);
+            assert!(crate::domain_threads::key_get(key).is_null());
+        }).join().unwrap();
     }
 
     #[test]
@@ -6291,6 +7099,58 @@ mod tests {
         assert!(state(id).is_none());
         assert_eq!(domains().len(), history);
         drop(guard);
+    }
+
+    /// A lease's program and its graph: (name, source path, package folder, proc macro) per crate,
+    /// the last one the root.
+    fn lease_scope_fixture(units: &[(&str, &str, &str, bool)]) -> (crate::program::Program, crate::unitgraph::Graph) {
+        let mut p = crate::program::Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let cfg = crate::cfg::CfgSet::host(&p.session, &[]);
+        let (mut crates, mut pkg) = (Vec::new(), Vec::new());
+        for &(name, path, dir, proc_macro) in units {
+            p.sources = std::sync::Arc::new(p.sources.overlay(path, b"pub fn f() {}".as_slice().into()));
+            let k = p.load_crate(name, path, 2021, cfg.clone(), vec![]).unwrap();
+            p.crates[k as usize].proc_macro = proc_macro;
+            crates.push(crate::crates::CrateUnit { name: name.into(), src_path: path.into(), edition: 2021, version: "1".into(),
+                registry: false, host: None, host_only: false, proc_macro, bin: path.contains("/bin/"), harness: false, build_script: false,
+                features: vec![], deps: vec![] });
+            pkg.push((dir.into(), name.into(), "1".into()));
+        }
+        let n = units.len();
+        let graph = crate::unitgraph::Graph {
+            crates, root: n - 1, build_scripts: vec![], build_units: None, script_inputs: Default::default(), pkg, cfgs: vec![vec![]; n],
+            env: vec![vec![]; n], link_libs: vec![], link_search: vec![], workspace_root: String::new(), native: None, raw: vec![], bins: vec![],
+        };
+        (p, graph)
+    }
+
+    /// A framework package is no app crate, but its own check covers its lib and every bin.
+    #[test]
+    fn lease_check_covers_every_target_of_a_framework_package() {
+        let (p, mut g) = lease_scope_fixture(&[
+            ("dep", "/ws/libs/dep/src/lib.rs", "/ws/libs/dep", false),
+            ("tool", "/ws/libs/tool/./src/lib.rs", "/ws/libs/tool", false),
+            ("other", "/ws/libs/tool/src/bin/other.rs", "/ws/libs/tool", false),
+            ("main", "/ws/libs/tool/src/bin/main.rs", "/ws/libs/tool", false),
+        ]);
+        g.bins = vec![3, 2];
+        assert_eq!(lease_app_crates(&p, 3, &g, &[]), [1, 2, 3]);
+    }
+
+    /// A lease's workspace need not be the host's: its helper crates are checked all the same,
+    /// its framework, macros and std are not.
+    #[test]
+    fn lease_check_covers_helpers_outside_the_host_workspace() {
+        let (p, g) = lease_scope_fixture(&[
+            ("core", "/lease/std/core/lib.rs", "/lease/std/core", false),
+            ("framework", "/lease/libs/framework/lib.rs", "/lease/libs/framework", false),
+            ("derive", "/lease/apps/app/derive/lib.rs", "/lease/apps/app/derive", true),
+            ("helper", "/lease/apps/app/./helper/lib.rs", "/lease/apps/app/helper", false),
+            ("app", "/lease/apps/app/lib.rs", "/lease/apps/app", false),
+        ]);
+        let roots: Vec<String> = ["std/core", "apps/app/derive", "apps/app/helper", "apps/app"].iter().map(|d| format!("/lease/{d}/lib.rs")).collect();
+        assert_eq!(crate::check::workspace_crates(&p, 4), [4], "the host's workspace holds no lease crate");
+        assert_eq!(lease_app_crates(&p, 4, &g, &roots), [3, 4]);
     }
 
     #[test]
@@ -6733,7 +7593,7 @@ mod tests {
             thread_done: false,
             main: 9,
             main_held: false,
-            compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0, owned: None, tail: None,
+            compiling: false, reclaiming: false, cancel: false, replaced: false, reported: false, unit: 0, owned: None, app: None, tail: None,
             threads: vec![DomainThread::new(9, "domain-77-held".into(), main_os_id, 0), DomainThread::new(10, "worker".into(), 4343, 0)],
             heap: None,
         });
@@ -6753,11 +7613,104 @@ mod tests {
         stop.join().unwrap();
         domains().retain(|d| d.info.id != id);
     }
+
+    /// A supervising host replaces an app's run and goes on: the old run's quit must not end the
+    /// compiles and links of the next one. A stop alone is the process's own.
+    #[test]
+    fn a_replaced_runs_quit_is_not_the_process_quit() {
+        isolated_test!(a_replaced_runs_quit_is_not_the_process_quit);
+        let quits = |replaced: bool| {
+            let mut run = boot_domain("run", 0x7000_0000, 0);
+            run.info.id = 77;
+            domains().push(run);
+            if replaced { begin_replace(77); } else { begin_stop(77); }
+            assert!(cancelled(77));
+            std::thread::spawn(|| {
+                unsafe { *(crate::jit::tls_block() as *mut u64) = 0x7000_0000; }
+                crate::run::relax_quit_started();
+                unsafe { *(crate::jit::tls_block() as *mut u64) = 0; }
+            }).join().unwrap();
+            domains().retain(|d| d.info.id != 77);
+            jit::QUIT_SEEN.load(Ordering::Acquire)
+        };
+        assert!(!quits(true));
+        assert!(quits(false));
+    }
+
+    /// An abort and a refused allocation of an app beside its host end that app: the host hears why,
+    /// ends what is left of it and goes on, and the files the app held are closed.
+    #[cfg(unix)]
+    #[test]
+    fn an_abort_ends_the_app_and_not_its_host() {
+        isolated_test!(an_abort_ends_the_app_and_not_its_host);
+        use std::sync::atomic::AtomicU64;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const APP: &str = r#"
+            use std::sync::atomic::{AtomicU64, Ordering};
+            fn fixture(p: *mut u64) {
+                let a = p as usize;
+                let flags = move || unsafe { &*(a as *const [AtomicU64; 4]) };
+                std::mem::forget(std::fs::File::open("/dev/null").unwrap());
+                let _spins = std::thread::spawn(move || loop { flags()[1].fetch_add(1, Ordering::Relaxed); });
+                while flags()[1].load(Ordering::Relaxed) == 0 { std::thread::yield_now(); }
+                if flags()[0].load(Ordering::SeqCst) == 0 { std::process::abort(); }
+                std::alloc::handle_alloc_error(std::alloc::Layout::new::<u64>());
+            }
+        "#;
+        let wait = std::time::Duration::from_secs(10);
+        for (kind, why) in [(0, "aborted"), (1, "out of memory")] {
+            let flags: &'static [AtomicU64; 4] = Box::leak(Box::default());
+            flags[0].store(kind, Ordering::SeqCst);
+            let (mut u, entry, root) = teardown_tests::fixture_of(APP, "fixture");
+            // the unit a pooled child owns: it goes before the process does and leaves tier-up alone
+            (u.retired, u.tier1) = (true, None);
+            let (id, base, main) = teardown_tests::launch_with(&mut u, entry, None, flags.as_ptr() as u64);
+            domains().iter_mut().find(|d| d.info.id == id).unwrap().owned = Some(OwnedUnit { unit: u, lease: None });
+            main.join().unwrap();
+            assert_eq!(state(id), Some(DomainState::Crashed(why.into())));
+            let end = end_app(id, wait, wait).expect("its thread spins on");
+            assert!(end.left.is_empty(), "{:?}", end.left);
+            assert_eq!((end.threads, end.released.files), (1, 1));
+            assert!(!blocks().contains(&base));
+            assert!(end_app(id, wait, wait).is_none(), "it has ended");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// An app that ends by itself gives back what it held, as one its host ends does.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_returns_gives_back_what_it_held() {
+        isolated_test!(an_app_that_returns_gives_back_what_it_held);
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut u, entry, root) = teardown_tests::fixture_of(r#"
+            use std::os::fd::IntoRawFd;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            fn fixture(p: *mut u64) {
+                let [go, fd] = unsafe { &*(p as *const [AtomicU64; 2]) };
+                while go.load(Ordering::SeqCst) == 0 { std::thread::yield_now(); }
+                fd.store(std::fs::File::open("/dev/null").unwrap().into_raw_fd() as u64, Ordering::SeqCst);
+            }
+        "#, "fixture");
+        let [go, fd]: &'static [AtomicU64; 2] = Box::leak(Box::default());
+        (u.retired, u.tier1) = (true, None);
+        let (id, base, main) = teardown_tests::launch_with(&mut u, entry, None, go as *const AtomicU64 as u64);
+        domains().iter_mut().find(|d| d.info.id == id).unwrap().owned = Some(OwnedUnit { unit: u, lease: None });
+        go.store(1, Ordering::SeqCst);
+        main.join().unwrap();
+        retire(id).unwrap();
+        wait_thread_done(id);
+        extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
+        const F_GETFD: i32 = 1;
+        assert_eq!(unsafe { fcntl(fd.load(Ordering::SeqCst) as i32, F_GETFD) }, -1, "its descriptor is closed");
+        assert_eq!(crate::domain_res::give_back_run(&[base]).files, 0, "nothing is left on record");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
 #[path = "domain_tests.rs"]
-mod teardown_tests;
+pub(crate) mod teardown_tests;
 
 #[cfg(test)]
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
@@ -6768,6 +7721,7 @@ pub(crate) unsafe fn reset_statics() {
     for slot in &COMPILES { slot.retire(); }
     RETIRED_COMPILES.store(0, Ordering::Relaxed);
     reset(&BLOCKS, Mutex::new(Vec::new()));
+    reset(&BLOCK_LAYOUTS, Mutex::new(Vec::new()));
     reset(&DOMAINS, Mutex::new(Vec::new()));
     reset(&LOADING, std::sync::atomic::AtomicUsize::new(0));
     reset(&TLS_KEYS, Mutex::new(Vec::new()));

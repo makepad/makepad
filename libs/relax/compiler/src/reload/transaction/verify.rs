@@ -3,12 +3,14 @@
 
 use super::*;
 
-/// Type-checks every changed body and live instance. Returns the checked bodies.
-pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs: &[DefId], tables: &Tables, before: &BeforeCommit, found: &mut Findings) -> Vec<crate::typeck::Body> {
+/// Type-checks every changed body and live instance. Returns the checked bodies and the search
+/// the effect directives made.
+pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs: &[DefId], tables: &Tables, before: &BeforeCommit, effects_before: Option<&EffectsSession>, found: &mut Findings) -> (Vec<crate::typeck::Body>, Option<effects::EffectsSearch>) {
     let Tables { added_defs, .. } = tables;
     let BeforeCommit { held_defs, .. } = before;
     let Findings { errs, real, as_restart, types_unapplied, .. } = found;
     let mut checked_bodies = Vec::new();
+    let mut effects_search = None;
     {
         let mut todo: Vec<(DefId, Vec<TyId>)> = Vec::new();
         let added_code: Vec<DefId> = added_defs.iter().copied().filter(|d| matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static)).collect();
@@ -67,6 +69,7 @@ pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs:
             }
         }
     }
+    trace_sub("bodies");
     let effects = relax_front::item_hints::has_effects(&u.prog);
     let contracts = relax_front::item_hints::has_contracts(&u.prog);
     if errs.is_empty() && !(*as_restart && *types_unapplied) && (effects || contracts) {
@@ -93,16 +96,14 @@ pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs:
         // A changed leaf can invalidate an unchanged callback, even when
         // neither has been compiled into a slot yet.
         if effects && errs.is_empty() {
-            let mut scope = vec![false; u.prog.crates.len()];
-            for (k, own) in scope.iter_mut().enumerate() {
-                *own = !crate::check::std_crate(&u.prog, k as u32);
-            }
-            let errors = relax_types::effects::verify(&u.prog, &u.tcx, &scope, summaries);
+            let (errors, search) = effects::search(u, summaries, effects_before, &tables.news);
+            effects_search = Some(search);
             real.extend(errors.iter().cloned());
             errs.extend(errors);
         }
+        trace_sub("effects");
     }
-    checked_bodies
+    (checked_bodies, effects_search)
 }
 
 #[cfg(test)]

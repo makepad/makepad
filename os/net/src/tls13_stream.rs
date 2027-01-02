@@ -2,13 +2,15 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::aead_ext::{Aes256Gcm, Aes256GcmBackend};
 
-/// The protection of one direction's records.
+/// The protection of one direction's records. `plain` is the storage the reading side opens
+/// its records in.
 pub(super) enum Protect {
     /// TLS 1.3: the nonce is the IV xor the record number; the content type is inside.
-    Tls13 { aead: RecordAead, iv: [u8; 12], seq: u64 },
+    Tls13 { aead: RecordAead, iv: [u8; 12], seq: u64, plain: Vec<u8> },
     /// TLS 1.2: a zero-padded GCM salt or the full ChaCha20 IV.
-    Tls12 { aead: RecordAead, iv: [u8; 12], seq: u64 },
+    Tls12 { aead: RecordAead, iv: [u8; 12], seq: u64, plain: Vec<u8> },
 }
 
 fn sequence_nonce(mut iv: [u8; 12], seq: u64) -> [u8; 12] {
@@ -30,7 +32,7 @@ impl Protect {
     pub(super) fn tls12(suite: TlsCipherSuite, key: &[u8], fixed_iv: &[u8]) -> Self {
         let mut iv = [0; 12];
         iv[..fixed_iv.len()].copy_from_slice(fixed_iv);
-        Self::Tls12 { aead: RecordAead::from_key(suite, key), iv, seq: 0 }
+        Self::Tls12 { aead: RecordAead::from_key(suite, key), iv, seq: 0, plain: Vec::new() }
     }
 
     fn aead(&mut self) -> &mut RecordAead {
@@ -46,6 +48,13 @@ impl Protect {
         }
     }
 
+    pub(super) fn aes256_gcm(&mut self) -> Option<&mut Aes256Gcm> {
+        match self.aead() {
+            RecordAead::Aes256Gcm(gcm) => Some(gcm),
+            _ => None,
+        }
+    }
+
     pub(super) fn with_backends(mut self, cfg: &TlsClientConfig) -> Self {
         match self.aead() {
             RecordAead::Aes128Gcm(gcm) => gcm.backend = cfg.aes128_gcm,
@@ -57,7 +66,7 @@ impl Protect {
 
     pub(super) fn tls13(suite: TlsCipherSuite, secret: &HashBuf) -> Protect {
         let (aead, iv) = RecordAead::from_secret(suite, secret);
-        Protect::Tls13 { aead, iv, seq: 0 }
+        Protect::Tls13 { aead, iv, seq: 0, plain: Vec::new() }
     }
 
     fn rekey(current: &mut Option<Self>, suite: TlsCipherSuite, secret: &HashBuf) {
@@ -84,6 +93,11 @@ impl Protect {
         let now = *seq;
         *seq = now.checked_add(1).ok_or(TlsError::SequenceExhausted)?;
         Ok(now)
+    }
+
+    fn plain(&mut self) -> &mut Vec<u8> {
+        let (Protect::Tls13 { plain, .. } | Protect::Tls12 { plain, .. }) = self;
+        plain
     }
 
     /// Appends one protected record of `kind` holding `plain` (at most `MAX_PLAINTEXT`).
@@ -120,17 +134,24 @@ impl Protect {
         Ok(())
     }
 
-    /// The content type and plaintext of the record (`header` and `payload` as received).
+    #[cfg(test)]
     pub(super) fn open(&mut self, header: &[u8; 5], payload: &[u8]) -> Result<(u8, Vec<u8>), TlsError> {
+        let mut plain = Vec::new();
+        Ok((self.open_into(header, payload, &mut plain)?, plain))
+    }
+
+    /// The content type of the record (`header` and `payload` as received), its plaintext in
+    /// `plain`.
+    fn open_into(&mut self, header: &[u8; 5], payload: &[u8], plain: &mut Vec<u8>) -> Result<u8, TlsError> {
         let seq = self.next_seq()?;
-        let mut plain = Vec::with_capacity(payload.len());
+        plain.clear();
         match self {
             Protect::Tls13 { aead, iv, .. } => {
                 if header[0] != CT_APPLICATION_DATA {
                     return Err(TlsError::UnexpectedMessage);
                 }
                 let nonce = sequence_nonce(*iv, seq);
-                if !aead.open(&nonce, header, payload, &mut plain) {
+                if !aead.open(&nonce, header, payload, plain) {
                     return Err(TlsError::BadRecordMac);
                 }
                 // The content type is the last byte that is not padding.
@@ -140,7 +161,7 @@ impl Protect {
                 if plain.len() > MAX_PLAINTEXT {
                     return Err(TlsError::RecordOverflow);
                 }
-                Ok((kind, plain))
+                Ok(kind)
             }
             Protect::Tls12 { aead, iv, .. } => {
                 let (nonce, sealed) = match aead {
@@ -156,10 +177,10 @@ impl Protect {
                 if len > MAX_PLAINTEXT {
                     return Err(TlsError::RecordOverflow);
                 }
-                if !aead.open(&nonce, &aad12(seq, header[0], len), sealed, &mut plain) {
+                if !aead.open(&nonce, &aad12(seq, header[0], len), sealed, plain) {
                     return Err(TlsError::BadRecordMac);
                 }
-                Ok((header[0], plain))
+                Ok(header[0])
             }
         }
     }
@@ -178,6 +199,34 @@ impl TlsConn {
                 gcm.set_backend(backend);
             }
         }
+    }
+
+    /// `set_aes128_gcm_backend` for an AES-256-GCM connection.
+    pub fn set_aes256_gcm_backend(&mut self, backend: Aes256GcmBackend) {
+        for keys in [&mut self.read, &mut self.write] {
+            if let Some(gcm) = keys.as_mut().and_then(Protect::aes256_gcm) {
+                gcm.set_backend(backend);
+            }
+        }
+    }
+
+    /// Whole-record AES-GCM for every protected record of a connection that has no keys yet:
+    /// its handshake, its data under either key size, and its later traffic keys.
+    pub fn set_gcm_backends(&mut self, aes128: Option<crypto::Aes128GcmBackend>, aes256: Option<Aes256GcmBackend>) {
+        // `traffic_keys` reads these for a server's keys too.
+        (self.client_cfg.aes128_gcm, self.client_cfg.aes256_gcm) = (aes128, aes256);
+    }
+
+    /// Whether a whole-record AES-GCM backend is installed in both directions.
+    pub fn has_record_backend(&self) -> bool {
+        [&self.read, &self.write].into_iter().all(|keys| match keys {
+            Some(Protect::Tls12 { aead, .. } | Protect::Tls13 { aead, .. }) => match aead {
+                RecordAead::Aes128Gcm(gcm) => gcm.backend.is_some(),
+                RecordAead::Aes256Gcm(gcm) => gcm.backend.is_some(),
+                RecordAead::ChaCha20Poly1305(_) => false,
+            },
+            None => false,
+        })
     }
 
     /// Optional outbound CTR fallback on hosts without full record acceleration.
@@ -215,10 +264,12 @@ impl TlsConn {
         if let State::Failed(e) = self.state {
             return Err(e);
         }
-        self.rx.extend_from_slice(bytes);
+        // Out of `self`, so that a record is processed where it arrived.
+        let mut rx = std::mem::take(&mut self.rx);
+        rx.extend_from_slice(bytes);
         let mut at = 0;
         let result = loop {
-            let rest = &self.rx[at..];
+            let rest = &rx[at..];
             if rest.len() < 5 {
                 break Ok(());
             }
@@ -230,13 +281,13 @@ impl TlsConn {
                 break Ok(());
             }
             let header: [u8; 5] = rest[..5].try_into().unwrap();
-            let payload = rest[5..5 + len].to_vec();
             at += 5 + len;
-            if let Err(e) = self.on_record(&header, &payload) {
+            if let Err(e) = self.on_record(&header, &rest[5..5 + len]) {
                 break Err(e);
             }
         };
-        self.rx.drain(..at);
+        rx.drain(..at);
+        self.rx = rx;
         result.map_err(|e| self.fail(e))
     }
 
@@ -293,15 +344,24 @@ impl TlsConn {
                 _ => Err(TlsError::UnexpectedMessage),
             };
         }
-        let (kind, plain) = match self.read.as_mut() {
-            Some(read) => read.open(header, payload)?,
-            None => {
-                if payload.len() > MAX_PLAINTEXT {
-                    return Err(TlsError::RecordOverflow);
-                }
-                (header[0], payload.to_vec())
+        let Some(read) = self.read.as_mut() else {
+            if payload.len() > MAX_PLAINTEXT {
+                return Err(TlsError::RecordOverflow);
             }
+            return self.on_plain(header[0], payload);
         };
+        let mut plain = std::mem::take(read.plain());
+        let kind = read.open_into(header, payload, &mut plain)?;
+        let result = self.on_plain(kind, &plain);
+        // To the keys of the next record, which this one may have changed.
+        if let Some(read) = self.read.as_mut() {
+            *read.plain() = plain;
+        }
+        result
+    }
+
+    /// Processes the content of one record, of content type `kind`.
+    fn on_plain(&mut self, kind: u8, plain: &[u8]) -> Result<(), TlsError> {
         match kind {
             CT_ALERT => {
                 if plain.len() != 2 {
@@ -320,7 +380,7 @@ impl TlsConn {
                 if plain.is_empty() {
                     return Err(TlsError::UnexpectedMessage);
                 }
-                self.hs_buf.extend_from_slice(&plain);
+                self.hs_buf.extend_from_slice(plain);
                 while self.hs_buf.len() >= 4 {
                     let len = (self.hs_buf[1] as usize) << 16 | (self.hs_buf[2] as usize) << 8 | self.hs_buf[3] as usize;
                     if len > MAX_HANDSHAKE_MESSAGE {
@@ -465,6 +525,24 @@ impl<S: Read + Write> TlsStream<S> {
         Self::accept_alpn(sock, cfg, random, &[])
     }
 
+    /// `accept` with this host's AES-GCM, if any (`TlsConn::set_gcm_backends`).
+    pub fn accept_with_gcm(
+        sock: S, cfg: TlsServerConfig, random: &[u8; 96], aes128: Option<crypto::Aes128GcmBackend>, aes256: Option<Aes256GcmBackend>,
+    ) -> std::io::Result<Self> {
+        Self::accept_alpn_with_gcm(sock, cfg, random, &[], aes128, aes256)
+    }
+
+    /// `accept_alpn` with this host's AES-GCM, as `accept_with_gcm`.
+    pub fn accept_alpn_with_gcm(
+        sock: S, cfg: TlsServerConfig, random: &[u8; 96], alpn: &[&[u8]], aes128: Option<crypto::Aes128GcmBackend>, aes256: Option<Aes256GcmBackend>,
+    ) -> std::io::Result<Self> {
+        let (r, x, p) = split_random(random);
+        let mut conn = TlsConn::new_server(cfg, r, x, p)?;
+        conn.set_server_alpn(alpn);
+        conn.set_gcm_backends(aes128, aes256);
+        TlsStream { conn, sock, buf: vec![0; 1 << 14], wire_out: Vec::new(), wire_off: 0 }.handshake()
+    }
+
     pub fn set_aes128_gcm_backend(&mut self, backend: crypto::Aes128GcmBackend) {
         self.conn.set_aes128_gcm_backend(backend);
     }
@@ -479,10 +557,7 @@ impl<S: Read + Write> TlsStream<S> {
 
     /// `accept`, choosing from `alpn` (most preferred first) the protocol the client offers.
     pub fn accept_alpn(sock: S, cfg: TlsServerConfig, random: &[u8; 96], alpn: &[&[u8]]) -> std::io::Result<Self> {
-        let (r, x, p) = split_random(random);
-        let mut conn = TlsConn::new_server(cfg, r, x, p)?;
-        conn.set_server_alpn(alpn);
-        TlsStream { conn, sock, buf: vec![0; 1 << 14], wire_out: Vec::new(), wire_off: 0 }.handshake()
+        Self::accept_alpn_with_gcm(sock, cfg, random, alpn, None, None)
     }
 
     /// Writes what is kept of earlier records, then what the connection has made since. An
@@ -648,4 +723,28 @@ fn draining_records_reuses_storage_and_preserves_a_wire_prefix() {
     conn.take_wire(&mut wire);
     assert_eq!(wire, b"onetwo");
     assert!(conn.tx.is_empty());
+}
+
+#[test]
+fn every_suite_seals_and_opens_in_kept_storage() {
+    use TlsCipherSuite::*;
+    let data: Vec<u8> = (0..MAX_PLAINTEXT).map(|i| (i * 7) as u8).collect();
+    for (suite, key_len, iv_len) in [(Aes128GcmSha256, 16, 4), (Aes256GcmSha384, 32, 4), (ChaCha20Poly1305Sha256, 32, 12)] {
+        let tls12 = || Protect::tls12(suite, &[0x31; 32][..key_len], &[0x55; 12][..iv_len]);
+        let secret = HashBuf::from_slice(&[0x72; 48][..suite.hash_len()]);
+        let tls13 = || Protect::tls13(suite, &secret);
+        for (mut write, mut read) in [(tls12(), tls12()), (tls13(), tls13())] {
+            let (mut wire, mut plain) = (Vec::new(), Vec::new());
+            let mut kept = None;
+            for len in [MAX_PLAINTEXT, 0, 1, 4096, MAX_PLAINTEXT] {
+                wire.clear();
+                write.seal(CT_APPLICATION_DATA, &data[..len], &mut wire).unwrap();
+                let (header, payload) = wire.split_first_chunk().unwrap();
+                assert_eq!(read.open_into(header, payload, &mut plain), Ok(CT_APPLICATION_DATA));
+                assert_eq!(plain, data[..len]);
+                let storage = [&wire, &plain].map(|v| (v.as_ptr(), v.capacity()));
+                assert_eq!(*kept.get_or_insert(storage), storage);
+            }
+        }
+    }
 }

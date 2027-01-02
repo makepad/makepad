@@ -17,9 +17,13 @@ const INPUT_TYPES: &[&str] = &[
 ];
 
 /// The state of an `input`'s `type`, lowercase; `text` when missing or unknown.
-pub(crate) fn input_type(data: &ElementData) -> String {
+pub(crate) fn input_type_name(data: &ElementData) -> &'static str {
     let raw = data.attr("type").map_or("", str::trim);
-    INPUT_TYPES.iter().find(|t| raw.eq_ignore_ascii_case(t)).unwrap_or(&"text").to_string()
+    INPUT_TYPES.iter().find(|t| raw.eq_ignore_ascii_case(t)).unwrap_or(&"text")
+}
+
+pub(crate) fn input_type(data: &ElementData) -> String {
+    input_type_name(data).to_string()
 }
 
 pub(crate) fn button_type(data: &ElementData) -> &'static str {
@@ -32,7 +36,7 @@ pub(crate) fn button_type(data: &ElementData) -> &'static str {
 
 fn reflected_value(data: &ElementData) -> Option<&str> {
     let default = if data.is_html("button") { "" } else if data.is_html("input") {
-        match input_type(data).as_str() {
+        match input_type_name(data) {
             "checkbox" | "radio" => "on",
             "button" | "hidden" | "submit" | "reset" | "image" => "",
             _ => return None,
@@ -49,7 +53,7 @@ pub(crate) fn assign_value(h: &mut WebHost, node: NodeId, value: String) {
 
 fn sanitized(h: &WebHost, node: NodeId, value: String) -> String {
     match h.page.dom.element_data(node) {
-        Some(data) if data.is_html("input") => sanitize(data, &input_type(data), value),
+        Some(data) if data.is_html("input") => sanitize(data, input_type_name(data), value),
         // A `textarea`'s API value has only LF line breaks.
         Some(data) if data.is_html("textarea") && value.contains('\r') => {
             value.replace("\r\n", "\n").replace('\r', "\n")
@@ -128,16 +132,26 @@ pub(crate) fn is_text_input_type(kind: &str) -> bool {
 /// stored as typed; script and markup values pass through this.
 pub(crate) fn sanitize(data: &ElementData, kind: &str, value: String) -> String {
     let strip_breaks = |v: String| if v.contains(['\r', '\n']) { v.replace(['\r', '\n'], "") } else { v };
-    let trim = |v: &str| v.trim_matches(|c: char| c.is_ascii_whitespace()).to_string();
+    let trim = |mut v: String| {
+        v.truncate(v.trim_end_matches(|c: char| c.is_ascii_whitespace()).len());
+        let lead = v.len() - v.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
+        v.drain(..lead);
+        v
+    };
     let keep = |ok: bool, v: String| if ok { v } else { String::new() };
     match kind {
         "text" | "search" | "tel" | "password" => strip_breaks(value),
-        "url" => trim(&strip_breaks(value)),
+        "url" => trim(strip_breaks(value)),
         "email" if data.attr("multiple").is_some() => {
             let value = strip_breaks(value);
-            value.split(',').map(trim).collect::<Vec<_>>().join(",")
+            let mut out = String::with_capacity(value.len());
+            for (i, part) in value.split(',').enumerate() {
+                if i > 0 { out.push(','); }
+                out.push_str(part.trim_matches(|c: char| c.is_ascii_whitespace()));
+            }
+            out
         }
-        "email" => trim(&strip_breaks(value)),
+        "email" => trim(strip_breaks(value)),
         "number" => keep(parse_float(&value).is_some(), value),
         "range" => {
             let params = range_params(data);
@@ -404,7 +418,7 @@ pub(crate) fn is_range(el: &ElementData) -> bool {
 
 /// True for a control whose value is typed.
 pub(crate) fn is_text_control(data: &ElementData) -> bool {
-    data.is_html("textarea") || (data.is_html("input") && is_text_input_type(&input_type(data)))
+    data.is_html("textarea") || (data.is_html("input") && is_text_input_type(input_type_name(data)))
 }
 
 /// The current value of a text field, or the value a control submits.
@@ -420,8 +434,8 @@ pub(crate) fn control_value(dom: &Dom, node: NodeId) -> String {
     if data.is_html("textarea") {
         return dom.text_content(node);
     }
-    let value = data.attr("value").unwrap_or("").to_string();
-    if data.is_html("input") { sanitize(data, &input_type(data), value) } else { value }
+    let value = data.attr("value").unwrap_or("").to_owned();
+    if data.is_html("input") { sanitize(data, input_type_name(data), value) } else { value }
 }
 
 pub(crate) fn collapsed(text: &str) -> String {
@@ -445,9 +459,14 @@ pub(crate) fn options(dom: &Dom, select: NodeId) -> Vec<SelectOption> {
     dom.descendants(select)
         .filter(|&n| dom.is_element(n, Namespace::Html, "option"))
         .map(|node| {
-            let text = collapsed(&dom.text_content(node));
-            let value = dom.get_attr(node, "value").map_or_else(|| text.clone(), str::to_string);
-            let label = dom.get_attr(node, "label").map_or(text, str::to_string);
+            let (value, label) = (dom.get_attr(node, "value"), dom.get_attr(node, "label"));
+            let text = || collapsed(&dom.text_content(node));
+            let (value, label) = match (value, label) {
+                (Some(value), Some(label)) => (value.to_owned(), label.to_owned()),
+                (Some(value), None) => (value.to_owned(), text()),
+                (None, Some(label)) => (text(), label.to_owned()),
+                (None, None) => { let text = text(); (text.clone(), text) }
+            };
             SelectOption { node, value, label }
         })
         .collect()
@@ -805,7 +824,7 @@ impl PageSession {
             }
             return true;
         }
-        matches!(key, " " | "Enter" | "F4") && (key == "F4" || picker_kind(h, n).as_deref() != Some("number"))
+        matches!(key, " " | "Enter" | "F4") && (key == "F4" || picker_kind(h, n) != Some("number"))
             && open_picker(h, n)
     }
 
@@ -842,7 +861,7 @@ struct PendingPicker {
     request: Arc<PickerRequest>,
     node: NodeHandle,
     document: NodeHandle,
-    kind: String,
+    kind: &'static str,
     options: Vec<NodeHandle>,
     answer: mpsc::Receiver<PickerAnswer>,
 }
@@ -867,12 +886,12 @@ impl FrameResponses {
     }
 }
 
-fn picker_kind(h: &WebHost, node: NodeId) -> Option<String> {
+fn picker_kind(h: &WebHost, node: NodeId) -> Option<&'static str> {
     let el = h.page.dom.element_data(node)?;
-    if el.is_html("select") && !crate::tree_build::list_box::is_list_box(el) { return Some("select".into()); }
+    if el.is_html("select") && !crate::tree_build::list_box::is_list_box(el) { return Some("select"); }
     if !el.is_html("input") || el.attr("readonly").is_some() { return None; }
-    let kind = input_type(el);
-    matches!(kind.as_str(), "date" | "time" | "color" | "number" | "file").then_some(kind)
+    let kind = input_type_name(el);
+    matches!(kind, "date" | "time" | "color" | "number" | "file").then_some(kind)
 }
 
 fn picker_click(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -907,7 +926,7 @@ fn open_picker(h: &mut WebHost, node: NodeId) -> bool {
             let Some(id) = dom.handle(opt.node) else { continue };
             ids.push(id);
             rows.push(makepad_web_types::WebA11yOptionSummary {
-                value: opt.value, label: opt.label, selected: Some(opt.node) == selected, disabled: is_disabled(dom, opt.node),
+                value: opt.value.into(), label: opt.label.into(), selected: Some(opt.node) == selected, disabled: is_disabled(dom, opt.node),
             });
         }
         if rows.is_empty() { return false; }
@@ -915,21 +934,20 @@ fn open_picker(h: &mut WebHost, node: NodeId) -> bool {
     let dom = &h.page.dom;
     let (send, answer) = mpsc::sync_channel(1);
     let wake = h.config.wake.clone();
-    let range = dom.element_data(node).and_then(|el| StepRange::of(el, &kind));
-    let state = kind.clone();
+    let range = dom.element_data(node).and_then(|el| StepRange::of(el, kind));
     let prompt = FormPicker {
         step: Box::new(move |value, delta| {
-            if state == "color" {
+            if kind == "color" {
                 let rgb = u32::from_str_radix(value.strip_prefix('#')?, 16).ok()?;
                 let channel = |shift: u32| ((rgb >> shift) & 255).saturating_add_signed(delta).min(255);
                 return Some(format!("#{:02x}{:02x}{:02x}", channel(16), channel(8), channel(0)));
             }
             let r = range.as_ref()?;
-            let current = value_to_number(&state, value).or(r.min).unwrap_or(0.);
+            let current = value_to_number(kind, value).or(r.min).unwrap_or(0.);
             let next = r.step_by(current, f64::from(delta), r.step?)?;
-            number_to_value(&state, next)
+            number_to_value(kind, next)
         }),
-        kind: kind.clone(), value: control_value(dom, node), multiple: dom.has_attr(node, "multiple"),
+        kind: kind.into(), value: control_value(dom, node), multiple: dom.has_attr(node, "multiple"),
         accept: dom.get_attr(node, "accept").unwrap_or_default().into(), options: rows,
         anchor: crate::elem_bindings::client_bounds(&h.paint_tree, dom, node),
         reply: Box::new(move |option, value, files| {
@@ -975,9 +993,9 @@ impl PageSession {
         let Some(node) = dom.resolve(pending.node) else { return };
         if !h.config.frame_responses.as_ref().is_some_and(|owner| pending.request.owner.ptr_eq(&Arc::downgrade(owner)))
             || dom.resolve(pending.document) != Some(h.owner_document(node)) || !h.is_in_active_doc(node)
-            || is_disabled(dom, node) || picker_kind(h, node).as_ref() != Some(&pending.kind) { return; }
+            || is_disabled(dom, node) || picker_kind(h, node) != Some(pending.kind) { return; }
         let (index, value, files) = answer.unwrap_or_default();
-        match pending.kind.as_str() {
+        match pending.kind {
             "select" => {
                 let Some(option) = index.and_then(|i| pending.options.get(i)).and_then(|&id| dom.resolve(id)) else { return };
                 if is_disabled(dom, option) || !crate::html_controls::options_of(h, node).contains(&option)
@@ -1022,4 +1040,19 @@ impl PageSession {
         }
         self.control_changed(node, events);
     }
+}
+
+#[test]
+fn sanitizing_trims_in_place() {
+    let (mut dom, _) = Dom::new_document();
+    let input = dom.create_element(Namespace::Html, "input");
+    let clean = |dom: &Dom, kind: &str, value: String| sanitize(dom.element_data(input).unwrap(), kind, value);
+    let typed = String::from(" \t https://t.test/a \u{a0} ");
+    let room = typed.as_ptr();
+    let url = clean(&dom, "url", typed);
+    assert_eq!((url.as_str(), url.as_ptr()), ("https://t.test/a \u{a0}", room), "only ASCII white space goes, without a copy");
+    assert_eq!(clean(&dom, "email", " a@t.test\r\n ".into()), "a@t.test");
+    assert_eq!(clean(&dom, "url", " \n ".into()), "");
+    dom.set_attr(input, "multiple", "");
+    assert_eq!(clean(&dom, "email", " a@t.test , b@t.test ,".into()), "a@t.test,b@t.test,");
 }

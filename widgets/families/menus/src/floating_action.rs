@@ -1634,8 +1634,8 @@ fn tab_target<T: Copy + PartialEq>(stops: &[T], focus: T, back: bool) -> Option<
 fn shadow_reach(draw: &DrawFloatingShadow, cx: &mut Cx) -> f64 {
     let mut blur = [0.0f32];
     let mut drop = [0.0f32];
-    draw.get_uniform(cx, live_id!(blur), &mut blur);
-    draw.get_uniform(cx, live_id!(offset_y), &mut drop);
+    draw.get_uniform(cx, id!(blur), &mut blur);
+    draw.get_uniform(cx, id!(offset_y), &mut drop);
     (blur[0] as f64 * 1.5 + (drop[0] as f64).abs()).max(2.0)
 }
 
@@ -1791,7 +1791,7 @@ impl ScriptHook for FloatingActionItem {
         self.button = self
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(button))
+            .find(|(id, _)| *id == id!(button))
             .map(|(_, child)| child.clone())
             .unwrap_or_default();
         let uid = self.uid;
@@ -1848,7 +1848,7 @@ impl WidgetNode for FloatingActionItem {
 
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if !self.button.is_empty() {
-            visit(live_id!(button), self.button.clone());
+            visit(id!(button), self.button.clone());
         }
     }
 
@@ -2266,7 +2266,7 @@ impl WidgetNode for FloatingAction {
 
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if !self.main.is_empty() {
-            visit(live_id!(main), self.main.clone());
+            visit(id!(main), self.main.clone());
         }
         for (id, item) in &self.items {
             visit(*id, item.clone());
@@ -2319,7 +2319,7 @@ impl FloatingAction {
         let mut items = Vec::new();
         let owner = self.draw_list.as_ref().map(|list| list.id());
         for (id, child) in &self.children {
-            if *id == live_id!(main) {
+            if *id == id!(main) {
                 self.main = child.clone();
             } else if let Some(mut inner) = child.borrow_mut::<FloatingActionItem>() {
                 inner.owner_list = owner;
@@ -2444,7 +2444,7 @@ impl FloatingAction {
         if self.turn_cache.is_empty() {
             let vm_id = cx.script_ref_vm_id(&self.source).unwrap_or(MAIN_SPLASH_VM_ID);
             self.turn_cache = ApplyCache::with_vm_id(vm_id);
-            self.turn_cache.leaf(cx, &[live_id!(draw_bg), live_id!(open)], ValueKind::F64);
+            self.turn_cache.leaf(cx, &[id!(draw_bg), id!(open)], ValueKind::F64);
         }
         self.turn_cache.set(cx, 0, value.into());
         if self.turn_cache.apply(cx, &mut *button) {
@@ -4795,7 +4795,7 @@ mod tests {
             assert!(!widget.main.is_empty(), "the main face was built");
             assert!(widget.main.borrow::<Button>().is_some(), "the main face is a button");
             let ids: Vec<LiveId> = widget.items.iter().map(|(id, _)| *id).collect();
-            assert_eq!(ids, vec![live_id!(upload), live_id!(folder)], "declaration order, the stray left out");
+            assert_eq!(ids, vec![id!(upload), id!(folder)], "declaration order, the stray left out");
             let upload = widget.items[0].1.borrow::<FloatingActionItem>().unwrap();
             assert_eq!(upload.label, "Upload");
             assert!(!upload.enabled);
@@ -5095,7 +5095,7 @@ mod tests {
         target.draw(&mut cx, &root);
         let two = action_area(&root, &cx, 1).rect(&cx).center();
         let reported = deliver(&mut cx, &root, &release(two));
-        assert!(reported.contains(&FloatingActionAction::Picked(live_id!(two))), "{reported:?}");
+        assert!(reported.contains(&FloatingActionAction::Picked(id!(two))), "{reported:?}");
         assert!(reported.contains(&FloatingActionAction::Closed), "{reported:?}");
         assert!(!is_open(&root, &cx));
         assert_eq!(cx.sweep_lock_area(), None, "the pick let go of the pointer");
@@ -5121,7 +5121,7 @@ mod tests {
         target.draw(&mut cx, &root);
         let one = action_area(&root, &cx, 0).rect(&cx).center();
         let reported = deliver(&mut cx, &root, &release(one));
-        assert!(reported.contains(&FloatingActionAction::Picked(live_id!(one))), "{reported:?}");
+        assert!(reported.contains(&FloatingActionAction::Picked(id!(one))), "{reported:?}");
         });
     }
 
@@ -5369,7 +5369,7 @@ mod tests {
         let reported = deliver(&mut cx, &root, &press(resting));
         assert!(!reported.contains(&FloatingActionAction::Closed), "a press on a resting place is not a press outside: {reported:?}");
         let reported = deliver(&mut cx, &root, &release(resting));
-        assert!(reported.contains(&FloatingActionAction::Picked(live_id!(two))), "{reported:?}");
+        assert!(reported.contains(&FloatingActionAction::Picked(id!(two))), "{reported:?}");
         });
     }
 
@@ -5493,14 +5493,14 @@ mod tests {
             WidgetRef::script_from_value(vm, value)
         });
         let ids = [
-            live_id!(one),
-            live_id!(two),
-            live_id!(three),
-            live_id!(four),
-            live_id!(five),
-            live_id!(six),
-            live_id!(seven),
-            live_id!(eight),
+            id!(one),
+            id!(two),
+            id!(three),
+            id!(four),
+            id!(five),
+            id!(six),
+            id!(seven),
+            id!(eight),
         ];
         let mut target = Target::new(&mut cx);
         target.draw(&mut cx, &root);

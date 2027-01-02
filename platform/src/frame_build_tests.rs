@@ -654,7 +654,7 @@ use mod.shader
             )
         });
         let index = cx.draw_shaders.shaders.len();
-        cx.draw_shaders.shaders.push(crate::draw_shader::CxDrawShader { debug_id: LiveId(0), pipeline_id: pipeline, mapping });
+        cx.draw_shaders.shaders.push(crate::draw_shader::CxDrawShader { debug_id: LiveId(0), pipeline_id: pipeline, mapping, options: Default::default() });
         if pipeline.is_none() {
             cx.draw_shaders.compile_set.insert(index);
         }

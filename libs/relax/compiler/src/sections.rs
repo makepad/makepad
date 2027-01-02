@@ -36,8 +36,7 @@ use crate::program::{DefId, DefKind};
 use crate::types::TyKind;
 use std::borrow::Cow;
 
-// only the tests read a plan until aot_macho and aot_elf place sections
-#[cfg(test)]
+#[cfg(any(test, feature = "cross-backends"))]
 pub(crate) mod aot;
 
 /// The object format whose section rules apply: how a `#[link_section]` names its section, which
@@ -100,7 +99,7 @@ fn group_of(fmt: SectionFormat, section: &str) -> Cow<'_, str> {
 
 /// The section and end (`true`: the end) a linker-defined bound symbol names; `link` is the
 /// `#[link_name]` as written (None: the item's own name).
-fn bound_of(fmt: SectionFormat, link: &str) -> Option<(String, bool)> {
+pub(crate) fn bound_of(fmt: SectionFormat, link: &str) -> Option<(String, bool)> {
     match fmt {
         SectionFormat::MachO => {
             // only the exact symbol: without `\x01` the C name gets Mach-O's `_` and names no bound

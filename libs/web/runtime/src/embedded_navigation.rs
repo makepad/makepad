@@ -41,6 +41,8 @@ pub struct FrameResponses {
     sandboxed: Mutex<std::collections::HashSet<FrameRequestId>>,
     root: Mutex<Option<(u64, Result<FetchedDocument, String>)>>,
     pub(crate) storage: Option<crate::StorageClient>,
+    /// The browser consumes the responses in another process: only complete ones reach it.
+    remote: bool,
 }
 
 #[derive(Default, Clone)]
@@ -53,6 +55,13 @@ impl FramePlacements {
 
     pub fn register_document(&self, wire: u64, storage: Option<crate::StorageClient>, policy: FrameSandbox) -> Arc<FrameResponses> {
         let responses = Arc::new(FrameResponses { storage, policy, ..Default::default() });
+        self.0.lock().unwrap().insert(wire, Arc::downgrade(&responses));
+        responses
+    }
+
+    /// The inbox of a page whose browser is another process.
+    pub(crate) fn register_remote(&self, wire: u64, storage: Option<crate::StorageClient>) -> Arc<FrameResponses> {
+        let responses = Arc::new(FrameResponses { storage, remote: true, ..Default::default() });
         self.0.lock().unwrap().insert(wire, Arc::downgrade(&responses));
         responses
     }
@@ -77,13 +86,24 @@ impl FrameResponses {
         self.frames.lock().unwrap().insert(key, (parent, load));
     }
 
+    /// Whether the document at `url` belongs to another placement of this process, which can
+    /// take its body while it arrives.
+    pub(crate) fn hands_over(&self, url: &Url) -> bool {
+        !self.remote && self.storage.as_ref().is_some_and(|s| !s.allows(&url.origin()))
+    }
+
+    /// The answer of navigation `nav` whose body still arrives.
+    pub(crate) fn record_live(&self, nav: u64, document: FetchedDocument) {
+        *self.root.lock().unwrap() = Some((nav, Ok(document)));
+    }
+
     pub(crate) fn record_navigation(&self, nav: u64, requested: &Url, result: &Result<DecodedPayload, String>) {
         let response = match result {
             Ok(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, .. }) => {
                 if self.storage.as_ref().is_some_and(|s| s.allows(&final_url.origin())) { return; }
                 let mime = content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                 Ok(FetchedDocument { bytes: bytes.clone(), headers: headers.clone(), final_url: final_url.clone(),
-                    content_type: content_type.clone(), mime, status: *status, timing: None })
+                    content_type: content_type.clone(), mime, status: *status, timing: None, rest: None })
             }
             Err(err) if !self.storage.as_ref().is_some_and(|s| s.allows(&requested.origin())) => Err(err.clone()),
             _ => return,
@@ -129,8 +149,8 @@ impl FrameResponses {
         let pending = Pending { url: final_url.clone(), intent: Intent::Push, restore: None,
             referrer: meta.referrer, referrer_policy: meta.referrer_policy };
         let document = FetchedDocument { bytes: std::mem::take(bytes), headers: headers.clone(), final_url: final_url.clone(),
-            content_type: content_type.clone(), mime, status: *status, timing: None };
-        let load = SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(document) }));
+            content_type: content_type.clone(), mime, status: *status, timing: None, rest: None };
+        let load = SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(document), started: None }));
         self.frames.lock().unwrap().insert(key, (parent, load));
     }
 
@@ -172,8 +192,8 @@ impl crate::site_wire::EmbeddedFrameRequest {
             let pending = Pending { url: url.clone(), intent: Intent::Push, restore: None,
                 referrer: Some(parent.clone()), referrer_policy: Default::default() };
             let document = FetchedDocument { bytes: html.as_bytes().to_vec(), headers: Vec::new(), final_url: url,
-                content_type: Some("text/html;charset=UTF-8".into()), mime: "text/html".into(), status: 200, timing: None };
-            SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(document) }))
+                content_type: Some("text/html;charset=UTF-8".into()), mime: "text/html".into(), status: 200, timing: None, rest: None };
+            SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(document), started: None }))
         } else {
             inbox.take(self.request, parent)?
         };
@@ -185,7 +205,7 @@ impl crate::site_wire::EmbeddedFrameRequest {
                 policy.push(' ');
                 policy.push_str(token);
             }
-            doc.headers.push(("content-security-policy".into(), policy));
+            doc.headers.push(("content-security-policy".into(), policy.into()));
         }
         Some(load)
     }

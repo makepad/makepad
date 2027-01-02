@@ -24,7 +24,7 @@ use crate::worker_wire::Mailbox;
 use crate::{RuntimeConfig, RuntimeEvent, WakeFn};
 use makepad_js::error::JsResult;
 use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
-use makepad_web_net::{CredentialsMode, RedirectMode, RequestDestination, RequestMode, Url};
+use makepad_web_net::{CredentialsMode, Headers, RedirectMode, RequestDestination, RequestMode, Url};
 use makepad_web_types::PageEvent;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,13 +34,35 @@ use std::time::{Duration, Instant};
 
 /// A version with no event in flight for this long goes to sleep.
 pub(crate) const SW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a fetch event may stay unsettled. Its request stopped waiting well before (the
+/// registry's `SW_FETCH_DEADLINE`); an answer until then still tells that the worker lives.
+pub(crate) const FETCH_EVENT_LIFETIME: Duration = Duration::from_secs(30);
+
+/// What a fetch event tells the request waiting for it.
+pub(crate) enum SwReply {
+    /// `respondWith()` got a response whose body still streams: only the worker answers now.
+    Accepted,
+    Settled(SwFetchInterceptResult),
+}
+
+/// The request that waits for a fetch event.
+pub(crate) struct SwCaller {
+    pub reply: Sender<SwReply>,
+    /// Dead once the request stopped waiting.
+    pub waits: Weak<()>,
+}
 
 pub(crate) enum SwTask {
     Activate,
-    Fetch(SwFetchInterceptRequest, Sender<SwFetchInterceptResult>),
+    Fetch(SwFetchInterceptRequest, SwCaller),
     Message { payload: WirePayload, client_id: String, client_url: String },
     SetJitEnabled(bool),
     Terminate,
+}
+
+impl SwTask {
+    /// Whether anything still wants this done: not a fetch whose request stopped waiting.
+    pub(crate) fn wanted(&self) -> bool { !matches!(self, Self::Fetch(_, caller) if caller.waits.strong_count() == 0) }
 }
 
 #[derive(Default)]
@@ -80,8 +102,8 @@ pub(crate) struct SwSpawn {
 enum Respond {
     NotCalled,
     Waiting,
-    Reading { status: u16, headers: Vec<(String, String)>, final_url: Url },
-    Done(SwFetchInterceptResult),
+    Reading { status: u16, headers: Headers, final_url: Url },
+    Done,
 }
 
 /// An `ExtendableEvent` in flight: its `waitUntil` promises, and a fetch's `respondWith`.
@@ -90,6 +112,8 @@ struct ExtRecord {
     failed: bool,
     respond: Respond,
     url: Option<Url>,
+    /// A fetch's request, until it has its answer.
+    caller: Option<SwCaller>,
     roots: Vec<JsValue>,
 }
 
@@ -109,6 +133,18 @@ impl SwScope {
         tr.mark_obj(self.settle_fn);
     }
     pub(crate) fn shutdown(&mut self) { self.records.clear(); }
+
+    /// Tells the request of fetch event `eid` at once: neither the worker's other events nor a
+    /// slow body may hold a decision back.
+    fn reply(&mut self, eid: u64, reply: SwReply) {
+        let Some(rec) = self.records.get_mut(&eid) else { return };
+        if matches!(reply, SwReply::Settled(_)) { rec.respond = Respond::Done; }
+        let Some(caller) = rec.caller.take() else { return };
+        // First the registry: the page's next request must find a worker that answers.
+        if let Some(r) = self.shared.upgrade() { r.fetch_answered(self.ver_id); }
+        let _ = caller.reply.send(reply);
+        if !matches!(rec.respond, Respond::Done) { rec.caller = Some(caller); }
+    }
 }
 
 pub(crate) fn spawn(spec: SwSpawn) -> std::io::Result<()> {
@@ -325,13 +361,16 @@ fn stream_settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<
         .and_then(|o| cx.vm.take_transferable_array_buffer(o));
     let (_, h) = host_parts(cx)?;
     let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) else { return Ok(JsValue::UNDEFINED) };
-    rec.respond = match std::mem::replace(&mut rec.respond, Respond::NotCalled) {
-        Respond::Reading { status, headers, final_url } => Respond::Done(match body {
-            Some(body) => SwFetchInterceptResult::Responded { status, headers, final_url, body },
-            None => SwFetchInterceptResult::NetworkError("The service worker response stream failed".into()),
-        }),
-        other => other,
-    };
+    match std::mem::replace(&mut rec.respond, Respond::Done) {
+        Respond::Reading { status, headers, final_url } => {
+            let answer = match body {
+                Some(body) => SwFetchInterceptResult::Responded { status, headers, final_url, body },
+                None => SwFetchInterceptResult::NetworkError("The service worker response stream failed".into()),
+            };
+            if let Some(s) = scope_of(h) { s.reply(eid, SwReply::Settled(answer)); }
+        }
+        other => rec.respond = other,
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -348,6 +387,7 @@ fn settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
                 final_url: Url::parse(&r.url).unwrap_or(url), status: r.status, headers: r.headers, body: r.body,
             },
             Ok((r, Some(stream))) => {
+                with_host(cx, |_, h| { if let Some(s) = scope_of(h) { s.reply(eid, SwReply::Accepted); } Ok(()) })?;
                 if read_response(cx, eid, r, stream, url).is_ok() { return Ok(JsValue::UNDEFINED); }
                 SwFetchInterceptResult::NetworkError("The service worker response stream failed".into())
             }
@@ -355,10 +395,11 @@ fn settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         })
     } else { None };
     let (_, h) = host_parts(cx)?;
-    let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) else { return Ok(JsValue::UNDEFINED) };
+    let Some(s) = scope_of(h) else { return Ok(JsValue::UNDEFINED) };
     if respond {
-        rec.respond = Respond::Done(result.unwrap_or_else(|| SwFetchInterceptResult::NetworkError("respondWith() promise rejected".into())));
-    } else {
+        let answer = result.unwrap_or_else(|| SwFetchInterceptResult::NetworkError("respondWith() promise rejected".into()));
+        s.reply(eid, SwReply::Settled(answer));
+    } else if let Some(rec) = s.records.get_mut(&eid) {
         rec.pending = rec.pending.saturating_sub(1);
         rec.failed |= !ok;
     }
@@ -366,8 +407,8 @@ fn settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 }
 
 /// Dispatches a `kind` event of interface `class` at the global (`on<kind>` first); `init` sets
-/// its fields. The event's id, to follow its record.
-fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<Url>, events: &mut Events,
+/// its fields; `fetch` is a fetch event's URL and request. The event's id, to follow its record.
+fn fire(session: &mut PageSession, class: &'static str, kind: &str, fetch: Option<(Url, SwCaller)>, events: &mut Events,
     init: impl FnOnce(&mut JsContext, ObjId) -> JsResult<()>) -> Option<u64> {
     session.set_fuel(session.config.script_ops_budget);
     let js = session.js.as_mut()?;
@@ -383,7 +424,8 @@ fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<
             init(cx, ev.as_obj().unwrap())?;
             let global = JsValue::from_obj(cx.vm.global);
             let handler = with_host(cx, |vm, h| {
-                let rec = ExtRecord { pending: 0, failed: false, respond: Respond::NotCalled, url, roots: vec![ev] };
+                let (url, caller) = fetch.unzip();
+                let rec = ExtRecord { pending: 0, failed: false, respond: Respond::NotCalled, url, caller, roots: vec![ev] };
                 scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?.records.insert(eid, rec);
                 let kind = &h.live_events[&eid].event.event_type;
                 Ok(own(vm, vm.global, &format!("on{kind}")))
@@ -415,22 +457,19 @@ fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<
     }
 }
 
-/// The outcome of event `eid` once settled: whether it failed, and a fetch's answer.
-fn finished(session: &mut PageSession, eid: u64, fetch: bool) -> Option<(bool, SwFetchInterceptResult)> {
+/// Whether event `eid` failed, once it settled; a fetch event once its request has its answer.
+fn finished(session: &mut PageSession, eid: u64, fetch: bool) -> Option<bool> {
     let s = scope_of(&mut session.host)?;
     let rec = s.records.get_mut(&eid)?;
     if fetch {
-        if matches!(rec.respond, Respond::Waiting | Respond::Reading { .. }) { return None; }
+        if !matches!(rec.respond, Respond::Done) { return None; }
     } else if rec.pending != 0 { return None; }
-    let answer = match std::mem::replace(&mut rec.respond, Respond::NotCalled) {
-        Respond::Done(r) => r, _ => SwFetchInterceptResult::Fallthrough,
-    };
     let failed = rec.failed;
     if rec.pending == 0 { s.records.remove(&eid); }
-    Some((failed, answer))
+    Some(failed)
 }
 
-enum Kind { Install, Activate, Fetch(Sender<SwFetchInterceptResult>, Instant), Message }
+enum Kind { Install, Activate, Fetch(Instant), Message }
 
 /// Writes the worker's console errors to the host's log; the rest is dropped.
 fn log_console(events: &mut Events, href: &str) {
@@ -460,7 +499,7 @@ fn run(spec: SwSpawn) {
     let jit_enabled = registry().and_then(|r| r.jit_enabled()).unwrap_or_else(|| client.config().effective_jit_enabled());
     let broadcast_hub = client.config().broadcast_hub.clone().or_else(|| registry().map(|r| r.broadcasts()));
     let worker_scope = Some(crate::worker_js::WorkerScope::service(script_url.clone(), mailbox.halt.clone()));
-    let config = RuntimeConfig { wake: Some(wake.clone()), fetch_workers: 1, worker_scope, jit_enabled, broadcast_hub, ..on_worker_stack(client.config().clone()) };
+    let config = RuntimeConfig { wake: Some(wake.clone()), worker_scope, jit_enabled, broadcast_hub, ..on_worker_stack(client.config().clone()) };
     let href = script_url.to_string();
     let mut runtime = WorkerRuntime::new(timezone, config, client.spawn_pool_no_sw(Some(wake)));
     let session = &mut runtime.bindings;
@@ -512,6 +551,7 @@ fn run(spec: SwSpawn) {
         while let Some(task) = mailbox.tasks.pop() { queue.push(task); }
         if !queue.is_empty() { idle_since = Instant::now(); }
         for task in queue {
+            if !task.wanted() { continue; }
             match task {
                 SwTask::Terminate => break 'serve,
                 SwTask::SetJitEnabled(enabled) => { runtime.bindings.set_local_jit_enabled(enabled); }
@@ -520,12 +560,16 @@ fn run(spec: SwSpawn) {
                     Some(eid) => inflight.push((eid, Kind::Activate)),
                     None => if let Some(r) = registry() { r.activate_done(ver_id) },
                 },
-                SwTask::Fetch(req, tx) => {
-                    let url = req.url.clone();
-                    let fired = fire(&mut runtime.bindings, "FetchEvent", "fetch", Some(url), &mut events, |cx, ev| fetch_fields(cx, ev, req));
-                    match fired {
-                        Some(eid) => inflight.push((eid, Kind::Fetch(tx, Instant::now() + crate::sw_registry::SW_FETCH_DEADLINE))),
-                        None => { let _ = tx.send(SwFetchInterceptResult::Fallthrough); }
+                SwTask::Fetch(req, caller) => {
+                    let fetch = Some((req.url.clone(), caller));
+                    // An event that could not run drops its caller, who then decides.
+                    if let Some(eid) = fire(&mut runtime.bindings, "FetchEvent", "fetch", fetch, &mut events, |cx, ev| fetch_fields(cx, ev, req)) {
+                        inflight.push((eid, Kind::Fetch(Instant::now() + FETCH_EVENT_LIFETIME)));
+                        if let Some(s) = scope_of(&mut runtime.bindings.host) {
+                            if s.records.get(&eid).is_some_and(|rec| matches!(rec.respond, Respond::NotCalled)) {
+                                s.reply(eid, SwReply::Settled(SwFetchInterceptResult::Fallthrough));
+                            }
+                        }
                     }
                 }
                 SwTask::Message { payload, client_id, client_url } => {
@@ -536,15 +580,16 @@ fn run(spec: SwSpawn) {
                 }
             }
         }
+        // An activation that never ends keeps what waits for it, but not for requests that gave up.
+        deferred.retain(SwTask::wanted);
         runtime.turn(&mut events);
         log_console(&mut events, &href);
         let now = Instant::now();
         inflight.retain_mut(|(eid, kind)| {
             let fetch = matches!(kind, Kind::Fetch(..));
-            let Some((failed, answer)) = finished(&mut runtime.bindings, *eid, fetch) else {
-                if let Kind::Fetch(tx, deadline) = kind {
+            let Some(failed) = finished(&mut runtime.bindings, *eid, fetch) else {
+                if let Kind::Fetch(deadline) = kind {
                     if *deadline <= now {
-                        let _ = tx.send(SwFetchInterceptResult::NetworkError("The service worker did not answer in time".into()));
                         if let Some(s) = scope_of(&mut runtime.bindings.host) { s.records.remove(eid); }
                         return false;
                     }
@@ -554,9 +599,8 @@ fn run(spec: SwSpawn) {
             match (&*kind, registry()) {
                 (Kind::Install, Some(r)) => r.install_done(ver_id, !failed),
                 (Kind::Activate, Some(r)) => r.activate_done(ver_id),
-                (Kind::Fetch(tx, _), _) => {
-                    let _ = tx.send(answer);
-                    // Reply promptly, retaining the event until waitUntil jobs finish.
+                (Kind::Fetch(_), _) => {
+                    // Its request has the answer; the event stays until its waitUntil jobs finish.
                     if scope_of(&mut runtime.bindings.host).is_some_and(|s| s.records.contains_key(eid)) {
                         *kind = Kind::Message;
                         return true;
@@ -572,7 +616,7 @@ fn run(spec: SwSpawn) {
         let mut wait = SW_IDLE_TIMEOUT.saturating_sub(idle).max(Duration::from_millis(1));
         if let Some(d) = runtime.next_wakeup() { wait = wait.min(d.max(Duration::from_millis(1))); }
         for (_, kind) in &inflight {
-            if let Kind::Fetch(_, deadline) = kind { wait = wait.min(deadline.saturating_duration_since(now)); }
+            if let Kind::Fetch(deadline) = kind { wait = wait.min(deadline.saturating_duration_since(now)); }
         }
         if !deferred.is_empty() && !activating(&inflight) { continue; }
         mailbox.idle.store(inflight.is_empty() && deferred.is_empty(), Ordering::Release);
@@ -647,10 +691,52 @@ fn extendable_message_event_adopts_ports_in_transfer_order_and_releases_them() {
     }).unwrap();
     let eid = fire(session, "ExtendableMessageEvent", "message", None, &mut events,
         |cx, ev| message_fields(cx, ev, payload, "sender", href)).unwrap();
-    assert!(matches!(finished(session, eid, false), Some((false, _))));
+    assert_eq!(finished(session, eid, false), Some(false));
     let seen = session.js.as_mut().unwrap().eval_with_host("self.received", href, &mut session.host).unwrap();
     assert_eq!(seen.as_bool(), Some(true));
     session.collect_garbage();
     let gone = "self.refs.length === 2 && self.refs.every(ref => ref.deref() === undefined)";
     assert_eq!(session.js.as_mut().unwrap().eval_with_host(gone, href, &mut session.host).unwrap().as_bool(), Some(true));
+}
+
+/// A request hears what the worker decided within the event that decided it, not after others.
+#[test]
+fn a_fetch_event_tells_its_request_at_once_what_it_decided() {
+    let href = "https://app.example/sw.js";
+    let worker_scope = Some(crate::worker_js::WorkerScope::service(Url::parse(href).unwrap(), Arc::default()));
+    let config = RuntimeConfig { skip_service_worker: true, worker_scope, ..Default::default() };
+    let pool = crate::FetchWorkerHandle::spawn_with_transport(makepad_web_net::MockTransport::default(), &config, Default::default());
+    let mut runtime = WorkerRuntime::new(None, config, pool);
+    let session = &mut runtime.bindings;
+    let mut events = Events::new();
+    let js = session.js.as_mut().unwrap();
+    js.with_context(Some(&mut session.host), |cx| install_scope(cx, Weak::new(), 1, Url::parse(href).unwrap())).unwrap();
+    js.eval_with_host(r#"
+        self.addEventListener('fetch', e => {
+            if (e.request.url.endsWith('/rejected')) e.respondWith(Promise.reject(new Error('no')));
+            if (e.request.url.endsWith('/slow')) e.respondWith(new Response(new ReadableStream({ start(c) { self.body = c; } })));
+            if (e.request.url.endsWith('/unsettled')) e.respondWith(new Promise(() => {}));
+        });
+    "#, href, &mut session.host).unwrap();
+    let waits = Arc::new(());
+    let mut ask = |session: &mut PageSession, path: &str| {
+        let url = Url::parse(&format!("https://app.example/{path}")).unwrap();
+        let req = SwFetchInterceptRequest { url: url.clone(), method: "GET".into(), headers: Vec::new(), body: vec![], mode: RequestMode::Cors,
+            credentials: CredentialsMode::Include, destination: RequestDestination::Empty, client_id: String::new() };
+        let (reply, heard) = std::sync::mpsc::channel();
+        let fetch = Some((url, SwCaller { reply, waits: Arc::downgrade(&waits) }));
+        (fire(session, "FetchEvent", "fetch", fetch, &mut events, |cx, ev| fetch_fields(cx, ev, req)).unwrap(), heard)
+    };
+    let (eid, heard) = ask(session, "rejected");
+    assert!(matches!(heard.try_recv(), Ok(SwReply::Settled(SwFetchInterceptResult::NetworkError(_)))));
+    assert_eq!(finished(session, eid, true), Some(false));
+    let (_, heard) = ask(session, "unsettled");
+    assert!(matches!(heard.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let (eid, heard) = ask(session, "slow");
+    assert!(matches!(heard.try_recv(), Ok(SwReply::Accepted)));
+    assert_eq!(finished(session, eid, true), None);
+    session.js.as_mut().unwrap().eval_with_host("self.body.enqueue(new Uint8Array([111, 107])); self.body.close()", href, &mut session.host).unwrap();
+    session.microtasks(&mut Events::new());
+    assert!(matches!(heard.try_recv(), Ok(SwReply::Settled(SwFetchInterceptResult::Responded { body, .. })) if body == b"ok"));
+    assert_eq!(finished(session, eid, true), Some(false));
 }

@@ -2,38 +2,56 @@
 //! the completion of the frame that drew it (`makepad_video::{SurfaceHandle, GpuCompletion}`).
 use crate::{Cx, Texture};
 use makepad_hal::completion as hal;
-use makepad_video::{CompletionSource, GpuCompletion, SurfaceFormat, SurfaceHandle, SyncFile};
+use makepad_video::{CompletionSource, GpuCompletion, SourceAnswer, SurfaceFormat, SurfaceHandle, SyncFile};
 #[cfg(any(all(target_os = "linux", not(makepad_os)), target_vendor = "apple", target_os = "windows"))]
 use makepad_video::SurfaceKind;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A frame completion answered: the readers waiting on one look, and the UI (a reader polling
-/// on the UI thread) wakes.
-extern "C" fn completion_answered() {
-    makepad_video::completion_notified();
-    crate::thread::SignalToUI::set_ui_signal();
-}
-
-/// The HAL's frame completion `id` (`hal_frame_completion`).
+/// The HAL's frame completion `id` (`hal_frame_completion`). Its answer wakes who waits for it
+/// and the session's pump (a reader polling on the UI thread).
 struct HalCompletion(u64);
 
+/// The completions some reader still holds without an answer.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a session wake may be a completion's answer: the app then hears `Event::Signal`, for
+/// readers that poll on the UI thread.
+pub(crate) fn completions_open() -> bool {
+    OPEN.load(Ordering::Relaxed) != 0
+}
+
+impl HalCompletion {
+    fn new(id: u64) -> HalCompletion {
+        OPEN.fetch_add(1, Ordering::Relaxed);
+        HalCompletion(id)
+    }
+}
+
 impl CompletionSource for HalCompletion {
-    fn poll(&mut self) -> Option<Result<Option<SyncFile>, String>> {
+    fn poll(&self) -> Option<SourceAnswer> {
         let mut fd = -1;
-        let answer = match hal::hal_frame_completion_poll(self.0, &mut fd) {
-            0 => return None,
-            1 => Ok(sync_file(fd)),
-            _ => Err(completion_error()),
-        };
-        self.0 = 0;
-        Some(answer)
+        answer(hal::hal_frame_completion_poll(self.0, &mut fd), fd)
+    }
+
+    fn wait(&self, timeout: std::time::Duration) -> Option<SourceAnswer> {
+        let mut fd = -1;
+        let ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        answer(hal::hal_frame_completion_wait(self.0, ns, &mut fd), fd)
+    }
+}
+
+fn answer(code: i32, fd: i32) -> Option<SourceAnswer> {
+    match code {
+        0 => None,
+        1 => Some(Ok(sync_file(fd))),
+        _ => Some(Err(completion_error())),
     }
 }
 
 impl Drop for HalCompletion {
     fn drop(&mut self) {
-        if self.0 != 0 {
-            hal::hal_frame_completion_drop(self.0);
-        }
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+        hal::hal_frame_completion_drop(self.0);
     }
 }
 
@@ -105,9 +123,9 @@ impl Cx {
     /// pictures this frame drew may be read outside Cx. One per frame, cloned per reader.
     pub fn frame_completion(&mut self) -> Result<GpuCompletion, String> {
         self.hal_submit_batch();
-        match hal::hal_frame_completion(self.hal.frames.w.session(), completion_answered) {
+        match hal::hal_frame_completion(self.hal.frames.w.session()) {
             0 => Err(completion_error()),
-            id => Ok(GpuCompletion::from_source(Box::new(HalCompletion(id)))),
+            id => Ok(GpuCompletion::from_source(std::sync::Arc::new(HalCompletion::new(id)))),
         }
     }
 }

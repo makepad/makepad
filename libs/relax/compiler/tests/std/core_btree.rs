@@ -53,3 +53,40 @@ fn a04_drop_ownership() {
     }
     println!("| all drops {}",count.get());
 }
+
+struct Key<'a> { id: u32, drops: &'a std::cell::Cell<u32> }
+impl Drop for Key<'_> { fn drop(&mut self) { self.drops.set(self.drops.get()+1); if self.id==37 { panic!("key"); } } }
+impl PartialEq for Key<'_> { fn eq(&self, o: &Self) -> bool { self.id==o.id } }
+impl Eq for Key<'_> {}
+impl PartialOrd for Key<'_> { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }
+impl Ord for Key<'_> { fn cmp(&self, o: &Self) -> std::cmp::Ordering { self.id.cmp(&o.id) } }
+thread_local! { static UNITS: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Unit;
+impl Drop for Unit { fn drop(&mut self) { UNITS.with(|u| u.set(u.get()+1)); } }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct UnitPanics;
+impl Drop for UnitPanics { fn drop(&mut self) { panic!("unit key"); } }
+fn unwinds<T>(t: T) -> bool { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(t))).is_err() }
+#[test]
+fn a05_drop_unwinds_and_units() {
+    let (keys,vals)=(std::cell::Cell::new(0),std::rc::Rc::new(std::cell::Cell::new(0)));
+    let mut m=BTreeMap::new();
+    for id in 0..100 { m.insert(Key{id,drops:&keys},Dropped{count:vals.clone()}); }
+    assert!(unwinds(m));
+    assert_eq!((keys.get(),vals.get()),(100,100));
+    let mut m=BTreeMap::new();
+    for id in 0..100 { m.insert(Key{id,drops:&keys},Unit); }
+    assert!(unwinds(m));
+    assert_eq!((keys.get(),UNITS.with(|u| u.get())),(200,100));
+    drop(BTreeMap::from([(Unit,Dropped{count:vals.clone()})]));
+    assert!(unwinds(BTreeMap::from([(UnitPanics,Unit)])));
+    assert_eq!((vals.get(),UNITS.with(|u| u.get())),(101,102));
+    // the map may outlive what its keys borrow
+    {
+        let mut m=BTreeMap::new();
+        { let k=Box::new(42); m.insert(&*k,Dropped{count:vals.clone()}); }
+    }
+    assert_eq!(vals.get(),102);
+    println!("| drop unwinds {} {}",keys.get(),vals.get());
+}

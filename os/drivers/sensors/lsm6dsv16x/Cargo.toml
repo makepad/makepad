@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-driver-lsm6dsv16x"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: ST LSM6DSV16X IMU with on-chip fusion (game rotation vector) over I2C"
+publish = false
+
+[lib]
+name = "lsm6dsv16x"
+
+# Zero dependencies, by rule: no_std without alloc, over an I2C trait the board implements.
+[dependencies]

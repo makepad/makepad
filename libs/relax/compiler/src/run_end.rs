@@ -116,7 +116,6 @@ pub unsafe fn end(up: *mut Unit, grace: Duration) -> Ended {
     crate::jit::stop_compiling();
     let stayed = crate::run_threads::end_all(THREADS_GRACE);
     crate::jit::stop_queue_workers(WORKERS_REPORT);
-    crate::superopt::end_run();
     crate::pool::retire_idle();
     makepad_cpu_budget::end_run();
     ms[2] = mark();
@@ -125,11 +124,14 @@ pub unsafe fn end(up: *mut Unit, grace: Duration) -> Ended {
     crate::pmhost::free_world();
     // (the owner's posted tasks are the run's: none runs on its unit once it retires)
     crate::owner::void_posts();
+    crate::domain::keep_left();
     let up = crate::run::take_run_unit();
     if !up.is_null() {
-        let no_thread_in_it = stayed.is_empty();
+        // (a program's thread in a native call asks for its unit when it is kicked)
+        let in_it: Vec<&str> = stayed.iter().chain(program.left.iter().map(|l| &l.1)).map(String::as_str).collect();
+        let no_thread_in_it = in_it.is_empty();
         if !no_thread_in_it {
-            eprintln!("relax: a run's end: its unit stays in memory, threads that did not end may read it: {stayed:?}");
+            eprintln!("relax: a run's end: its unit stays in memory, threads that did not end may read it: {in_it:?}");
         }
         crate::jit::end_unit(up, no_thread_in_it);
     }

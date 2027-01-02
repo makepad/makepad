@@ -96,6 +96,9 @@ fn on_program_stack_from<F: FnOnce()>(spares: &Spares<Segment>, bounds_changed: 
         f();
         return;
     };
+    // The crates built into this binary (the Splash VM, the audio compiler) ask libc for the
+    // thread's stack, which is not this one; the program's own calls get program_os.rs's answer.
+    makepad_stack_budget::set_host_stack(program_stack_bounds);
     struct Job<F> {
         f: Option<F>,
         bounds_changed: fn(),
@@ -292,6 +295,7 @@ fn grow<R, F: FnOnce() -> R>(f: F) -> R {
 
 /// Runs `f` on a fresh stack segment with a guard below the requested `bytes`. Panics, without
 /// running `f`, where it cannot bound the stack: `bytes` below 4096 or too large, or no segment.
+#[cfg(test)]
 pub fn on_bounded_stack<R, F: FnOnce() -> R>(bytes: usize, f: F) -> R {
     assert!(bytes >= 4096, "on_bounded_stack: {bytes} bytes is below the 4096-byte minimum");
     let Some(len) = bytes.checked_add(imp::GUARD) else {
@@ -364,6 +368,7 @@ pub fn note_thread_stack() {
 }
 
 /// The calling OS thread's usable stack size in bytes, if the OS reports it.
+#[cfg(test)]
 pub fn thread_stack_size() -> Option<usize> {
     let (lo, hi) = stack_bounds();
     (hi > lo).then(|| hi - lo)
@@ -1200,6 +1205,24 @@ mod tests {
         AT.store(at, std::sync::atomic::Ordering::Relaxed);
         let (_, seen) = on_program_stack(&spares, peek);
         assert_ne!(seen, MAGIC, "kept with its deep pages");
+        while let Some(s) = spares.take() {
+            super::imp::free_segment(s);
+        }
+    }
+
+    /// Code built into this binary sees the program stack's room, not the 64 KiB a stack nobody
+    /// describes counts as: the audio prelude did not parse in that.
+    #[test]
+    fn the_descent_budget_is_the_program_stacks() {
+        let spares = super::Spares::new();
+        let remaining = || {
+            let marker = 0u8;
+            makepad_stack_budget::remaining_stack_bytes(std::hint::black_box(&marker) as *const u8 as usize)
+        };
+        let own = remaining();
+        let ((lo, hi), room) = on_program_stack(&spares, remaining);
+        assert!(room > (hi - lo) / 2 && room < hi - lo, "{room} of {}", hi - lo);
+        assert!(remaining().abs_diff(own) < 64 << 10, "back on the thread's own stack");
         while let Some(s) = spares.take() {
             super::imp::free_segment(s);
         }

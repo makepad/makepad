@@ -67,11 +67,34 @@ fn live_counts(vm: &ScriptVm) -> [usize; 7] {
     [c.objects, c.arrays, c.strings, c.pods, c.handles, c.regexes, vm.heap().heap_stat(HEAP_STAT_POD_TYPES) as usize]
 }
 
-fn map_with_holes(keys: u64, removed: u64) -> ValueMap<u64, u64> {
+fn num(n: u64) -> ScriptValue { ScriptValue::from_f64(n as f64) }
+
+fn map_with_holes(keys: u64, removed: u64) -> ValueMap {
     let mut map = ValueMap::default();
-    for key in 0..keys { map.insert(key, key); }
-    for key in 0..removed { map.remove(&key); }
+    for key in 0..keys { map.insert(num(key), num(key)); }
+    for key in 0..removed { map.remove(&num(key)); }
     map
+}
+
+#[test]
+fn a_new_string_is_one_allocation_its_holders_share() {
+    let mut heap = ScriptHeap::default();
+    // Room in the tables and in the pool of buffers, so only the texts are counted.
+    let warm: Vec<_> = (0..100).map(|i| heap.new_string_from_str(&format!("warming up {i}"))).collect();
+    let mut made = Vec::with_capacity(2);
+    assert_eq!(requests_during(None, || {
+        made.push(heap.new_string_from_str("a text past the inline ones"));
+        made.push(heap.new_string_from_str("a text past the inline ones"));
+    }), 1);
+    assert_eq!(made[0], made[1]);
+    heap.new_string_concat(warm[0], warm[1]);
+    assert_eq!(requests_during(None, || { heap.new_string_concat(warm[2], warm[3]); }), 1);
+
+    let shared = heap.shared_string(made[0]).unwrap();
+    assert_eq!(shared.as_str().as_ptr(), heap.string(made[0].as_string().unwrap()).as_ptr());
+    assert!(heap.shared_string(ScriptValue::from_f64(1.0)).is_none());
+    drop(heap);
+    assert_eq!(shared.as_str(), "a text past the inline ones", "a holder keeps the text past its heap");
 }
 
 #[test]
@@ -84,12 +107,12 @@ fn value_map_first_spill_refuses_index_box_allocation() {
             assert!(result.is_err(), "first spill must propagate refusal {k}");
             assert_eq!(count, k + 1, "first spill must stop at refusal {k}");
             assert_eq!(map.len(), 16, "a refused spill must preserve the length");
-            assert!((0..16).all(|k| map.get(&k) == Some(&k)), "a refused spill must preserve every key");
+            assert!((0..16).all(|k| map.get(&num(k)) == Some(&num(k))), "a refused spill must preserve every key");
         } else {
             result.expect("the first spill should reserve successfully");
-            let inserts = requests_during(Some(0), || { map.insert(16, 16); });
+            let inserts = requests_during(Some(0), || { map.insert(num(16), num(16)); });
             assert_eq!(inserts, 0, "inserting the reserved seventeenth key must allocate nothing");
-            assert_eq!(map.get(&16), Some(&16), "the new index must find the seventeenth key");
+            assert_eq!(map.get(&num(16)), Some(&num(16)), "the new index must find the seventeenth key");
         }
         count
     };
@@ -102,21 +125,21 @@ fn check_bulk_reserve(keys: u64, removed: u64, additional: usize, cache_ranks: b
     let setup = || {
         let map = map_with_holes(keys, removed);
         if cache_ranks {
-            assert_eq!(map.get_index(0), Some(&(removed, removed)), "prime ranks on each fresh map");
+            assert_eq!(map.get_index(0), Some((num(removed), num(removed))), "prime ranks on each fresh map");
         }
         map
     };
     let end = 1000 + additional as u64;
-    let insert_batch = |map: &mut ValueMap<u64, u64>| {
-        for k in 1000..end { map.insert(k, k); }
+    let insert_batch = |map: &mut ValueMap| {
+        for k in 1000..end { map.insert(num(k), num(k)); }
     };
     let mut map = setup();
     let requests = requests_during(None, || map.try_reserve(additional).expect("reserve the batch"));
     let inserts = requests_during(None, || insert_batch(&mut map));
     assert_eq!(inserts, 0, "inserting the reserved batch must allocate nothing");
-    assert!((removed..keys).chain(1000..end).all(|k| map.get(&k) == Some(&k)), "all surviving and new keys must be indexed");
-    assert!((0..removed).all(|k| !map.contains_key(&k)), "removed keys must stay absent");
-    assert_eq!(map.get_index(map.len() - 1), Some(&(end - 1, end - 1)), "the last rank must find the last insertion");
+    assert!((removed..keys).chain(1000..end).all(|k| map.get(&num(k)) == Some(&num(k))), "all surviving and new keys must be indexed");
+    assert!((0..removed).all(|k| !map.contains_key(&num(k))), "removed keys must stay absent");
+    assert_eq!(map.get_index(map.len() - 1), Some((num(end - 1), num(end - 1))), "the last rank must find the last insertion");
 
     assert!(requests >= 2, "the batch must exercise both entries and index storage");
     for k in 0..requests {
@@ -126,8 +149,8 @@ fn check_bulk_reserve(keys: u64, removed: u64, additional: usize, cache_ranks: b
         assert!(result.is_err(), "bulk reserve must propagate refusal {k}");
         assert_eq!(count, k + 1, "bulk reserve must stop at refusal {k}");
         assert_eq!(map.len(), (keys - removed) as usize, "a refused reserve must preserve the length");
-        assert!((removed..keys).all(|k| map.get(&k) == Some(&k)), "a refused reserve must preserve lookups");
-        assert_eq!(map.get_index(0), Some(&(removed, removed)), "a refused reserve must preserve the first rank");
+        assert!((removed..keys).all(|k| map.get(&num(k)) == Some(&num(k))), "a refused reserve must preserve lookups");
+        assert_eq!(map.get_index(0), Some((num(removed), num(removed))), "a refused reserve must preserve the first rank");
     }
     let mut map = setup();
     map.try_reserve(additional).expect("reserve before denying every allocation");

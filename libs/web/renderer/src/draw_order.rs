@@ -103,8 +103,8 @@ impl GlyphSlots {
     pub(crate) fn of(cx: &Cx, vars: &DrawVars) -> Option<Self> {
         let inputs = &cx.draw_shaders[vars.draw_shader_id?.index].mapping.instances;
         let at = |id| inputs.find(id).filter(|i| i.slots == 2 && i.offset + 2 <= inputs.total_slots).map(|i| i.offset);
-        Some(Self { stride: inputs.total_slots, pos: at(live_id!(rect_pos))?, size: at(live_id!(rect_size))?,
-            run_offset: at(live_id!(run_offset))? })
+        Some(Self { stride: inputs.total_slots, pos: at(id!(rect_pos))?, size: at(id!(rect_size))?,
+            run_offset: at(id!(run_offset))? })
     }
 
     /// Parent alignment moves `rect_pos` after drawing. Preserve each glyph's position in

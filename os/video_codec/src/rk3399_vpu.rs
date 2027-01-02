@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Rockchip RK3399 VPU (RKVDEC, VDPU/Hantro G1, VEPU/H1) and RGA2 2D CSC/scale
-//! register shadow builders (`#![forbid(unsafe_code)]`, zero raw pointers).
+//! Pure-Rust Rockchip RK3399 decoder (RKVDEC, VDPU) and RGA2 colour conversion register shadow
+//! builders (`#![forbid(unsafe_code)]`, zero raw pointers). The VEPU encoder's registers are in
+//! its driver, `os/platforms/rk3399/drivers/rk3399_vepu`.
 //!
 //! All physical buffer addresses are strictly validated to be non-zero, DMA32 (`< 4 GiB`),
 //! and hardware-aligned before packing register words that the bare-metal RK3399 MMIO driver
@@ -13,8 +14,10 @@ use crate::{CodecError, MAX_SW_HEIGHT, MAX_SW_WIDTH};
 
 /// RK3399 RKVDEC stateless decoder MMIO base (H.264 / HEVC / VP9 up to 4K60).
 pub const RKVDEC_BASE: usize = 0xFF66_0000;
-/// RK3399 VDPU (Hantro G1) / VEPU (Hantro H1) MMIO base.
-pub const VDPU_BASE: usize = 0xFF65_0000;
+/// RK3399 VEPU encoder MMIO base.
+pub const VEPU_BASE: usize = 0xFF65_0000;
+/// RK3399 VDPU decoder and post-processor MMIO base, in the encoder's page.
+pub const VDPU_BASE: usize = 0xFF65_0400;
 /// RK3399 RGA2 2D hardware CSC / scale / rotation engine MMIO base.
 pub const RGA_BASE: usize = 0xFF68_0000;
 
@@ -243,128 +246,43 @@ impl VdpuH264Regs {
     }
 }
 
-/// Hantro H1 VEPU H.264 encode register pack (64 words).
-#[derive(Clone, Debug)]
-pub struct VepuH264EncRegs {
-    pub regs: [u32; 64],
-}
-
-impl VepuH264EncRegs {
-    pub fn build(
-        width: u32,
-        height: u32,
-        qp: u8,
-        is_idr: bool,
-        in_y_dma: u64,
-        in_uv_dma: u64,
-        out_bs_dma: u64,
-        out_bs_cap: u32,
-    ) -> Result<Self, CodecError> {
-        if width < 16 || height < 16 || width > 1920 || height > 1080 {
-            return Err(CodecError::DimensionOutOfBounds { width, height });
-        }
-        let iy = validate_dma32_addr(in_y_dma, 16)?;
-        let iuv = validate_dma32_addr(in_uv_dma, 16)?;
-        let bs = validate_dma32_addr(out_bs_dma, 16)?;
-        let mut regs = [0u32; 64];
-        regs[5] = bs;
-        regs[11] = iy;
-        regs[12] = iuv;
-        regs[14] = (3u32 << 1) | (u32::from(is_idr) << 3) | (1u32 << 0);
-        regs[15] = (width.div_ceil(16) << 19) | (height.div_ceil(16) << 10);
-        regs[24] = out_bs_cap;
-        regs[27] = u32::from(qp.min(51));
-        Ok(Self { regs })
-    }
-}
-
-/// RGA2 hardware rotation angle.
+/// One RGA2 pass from a BGRA8888 picture to NV12 of the same size, BT.709 limited range
+/// (`docs/hw-specs/rk3399-vepu-rga2.md` §4.3): the encoder's input path should its own RGB
+/// input prove unusable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RgaRotation {
-    Deg0 = 0,
-    Deg90 = 1,
-    Deg180 = 2,
-    Deg270 = 3,
+pub struct RgaBgraToNv12 {
+    pub width: u32,
+    pub height: u32,
+    pub src_dma: u64,
+    pub src_stride_bytes: u32,
+    pub dst_y_dma: u64,
+    pub dst_uv_dma: u64,
+    pub dst_stride_bytes: u32,
 }
 
-/// RGA2 target RGB output format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RgaDstFormat {
-    Rgbx8888 = 0,
-    Bgra8888 = 1,
-}
-
-/// Rockchip RGA2 2D hardware NV12 -> RGBX/BGRA CSC + bilinear scale + rotation descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RgaBlitDesc {
-    pub src_width: u32,
-    pub src_height: u32,
-    pub src_y_dma: u64,
-    pub src_uv_dma: u64,
-    pub dst_width: u32,
-    pub dst_height: u32,
-    pub dst_rgb_dma: u64,
-    pub dst_format: RgaDstFormat,
-    pub rotation: RgaRotation,
-    pub bt709: bool,
-    pub full_range: bool,
-}
-
-impl RgaBlitDesc {
-    /// Pack a 32-word RGA2 command descriptor, validating DMA32 addresses and alignments.
+impl RgaBgraToNv12 {
+    /// The 32 command words; word `n` is also the register at `0x100 + 4n`.
     pub fn pack_regs(&self) -> Result<[u32; 32], CodecError> {
-        if self.src_width < 16
-            || self.src_height < 16
-            || self.src_width > MAX_SW_WIDTH
-            || self.src_height > MAX_SW_HEIGHT
-            || (self.src_width & 1) != 0
-            || (self.src_height & 1) != 0
-        {
-            return Err(CodecError::DimensionOutOfBounds {
-                width: self.src_width,
-                height: self.src_height,
-            });
+        let (w, h) = (self.width, self.height);
+        if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) || w % 2 != 0 || h % 2 != 0 {
+            return Err(CodecError::DimensionOutOfBounds { width: w, height: h });
         }
-        if self.dst_width < 16
-            || self.dst_height < 16
-            || self.dst_width > MAX_SW_WIDTH
-            || self.dst_height > MAX_SW_HEIGHT
-        {
-            return Err(CodecError::DimensionOutOfBounds {
-                width: self.dst_width,
-                height: self.dst_height,
-            });
+        let (src, dst) = (self.src_stride_bytes, self.dst_stride_bytes);
+        if src < w * 4 || src % 4 != 0 || src / 4 > 0x7fff || dst < w || dst % 16 != 0 || dst / 4 > 0xfff {
+            return Err(CodecError::HardwareError("RGA2 stride"));
         }
-        let sy = validate_dma32_addr(self.src_y_dma, 16)?;
-        let suv = validate_dma32_addr(self.src_uv_dma, 16)?;
-        let drgb = validate_dma32_addr(self.dst_rgb_dma, 16)?;
-
+        let size = (h - 1) << 16 | (w - 1);
         let mut cmd = [0u32; 32];
-        let csc_mode = match (self.bt709, self.full_range) {
-            (false, false) => 1u32, // BT.601 limited
-            (false, true) => 2u32,  // BT.601 full
-            (true, false) => 3u32,  // BT.709 limited
-            (true, true) => 4u32,   // BT.709 full
-        };
-        let scale_x = (u64::from(self.src_width) << 16) / u64::from(self.dst_width);
-        let scale_y = (u64::from(self.src_height) << 16) / u64::from(self.dst_height);
-
-        cmd[0] = 0x0000_0001 | ((self.rotation as u32) << 4) | (csc_mode << 8); // mode_ctrl
-        cmd[1] = 0x0000_000A; // src_info: NV12 YCbCr 4:2:0 semi-planar
-        cmd[2] = sy;
-        cmd[3] = suv;
-        cmd[4] = suv; // V plane interleaved with U
-        cmd[5] = (self.src_width - 1) | ((self.src_height - 1) << 16);
-        cmd[6] = self.src_width; // src_vir_stride
-        cmd[7] = scale_x as u32;
-        cmd[8] = scale_y as u32;
-        cmd[9] = match self.dst_format {
-            RgaDstFormat::Rgbx8888 => 0x0000_0001,
-            RgaDstFormat::Bgra8888 => 0x0000_0007,
-        };
-        cmd[10] = drgb;
-        cmd[11] = (self.dst_width - 1) | ((self.dst_height - 1) << 16);
-        cmd[12] = self.dst_width * 4; // dst_vir_stride (bytes)
+        cmd[0] = 0x80; // bit blit, interrupt when done
+        cmd[1] = 0x11; // XBGR8888 with R and B exchanged
+        cmd[2] = validate_dma32_addr(self.src_dma, 16)?;
+        cmd[6] = src / 4;
+        cmd[7] = size;
+        cmd[14] = 0x0003_000a; // NV12, BT.709
+        cmd[15] = validate_dma32_addr(self.dst_y_dma, 16)?;
+        cmd[16] = validate_dma32_addr(self.dst_uv_dma, 16)?;
+        cmd[18] = dst / 4;
+        cmd[19] = size;
         Ok(cmd)
     }
 }

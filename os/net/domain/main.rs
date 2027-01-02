@@ -14,6 +14,8 @@
 //! driver sleeps in the device's receive call when nothing comes, at most until the next timer
 //! (100 ms when none is due sooner).
 
+extern crate alloc;
+
 pub mod aead_ext;
 pub mod crypto;
 pub mod dhcp;
@@ -32,7 +34,7 @@ pub mod wireguard;
 pub mod x509;
 
 use dhcp::{DhcpClient, DHCP_CLIENT_PORT, DHCP_SERVER_PORT};
-use dns::{DnsResolver, MDNS_ADDR, MDNS_PORT, QTYPE_A};
+use dns::{DnsResolver, MDNS_ADDR, MDNS_PORT};
 use std::io::Write;
 use std::sync::Mutex;
 use tcp::{NetConfig, NetStack, EAGAIN, EINVAL, OPT_ADD_MEMBERSHIP, OPT_BROADCAST};
@@ -41,6 +43,8 @@ extern "C" {
     fn mkp_net_rx_frame(out: *mut u8, cap: usize, timeout_ns: i64) -> i64;
     fn mkp_net_tx_frame(frame: *const u8, len: usize) -> i32;
     fn mkp_net_mac(out: *mut u8) -> i32;
+    /// The image's epolls hear of the sockets here; it calls nothing back.
+    fn mkp_net_notify_ready(id: u32, events: i16);
     fn mkp_net_register_ops(ops: *const NetSocketOps) -> i32;
     fn mkp_monotonic_ns() -> u64;
     fn mkp_getrandom(out: *mut u8, len: usize) -> usize;
@@ -269,7 +273,7 @@ extern "C" fn sock_resolve(
     }
 }
 
-/// Polls DHCPv4 client timers/responses and answers `.local` mDNS A queries for `makepad.local`.
+/// Polls DHCPv4 client timers/responses and answers mDNS queries for `makepad.local`.
 fn drive_dhcp_and_mdns(
     net: &NetDomain,
     dhcp: &mut DhcpClient,
@@ -331,12 +335,10 @@ fn drive_dhcp_and_mdns(
                 break;
             }
             if local_ip != [0; 4] {
-                if let Some((qname, qtype)) = dns::decode_mdns_query(&buf[..n as usize]) {
-                    if qname == MDNS_HOSTNAME && qtype == QTYPE_A {
-                        if let Ok(resp) = dns::encode_mdns_a_response(MDNS_HOSTNAME, local_ip, 120) {
-                            let _ = net.stack.send(sock, &resp, Some((u32::from_ne_bytes(MDNS_ADDR), MDNS_PORT)));
-                        }
-                    }
+                let query = &buf[..n as usize];
+                if let Some(resp) = dns::answer_mdns_host_query(MDNS_HOSTNAME, local_ip, 120, query) {
+                    let (ip, port) = dns::mdns_reply_to(query, (from.0.to_ne_bytes(), from.1));
+                    let _ = net.stack.send(sock, &resp, Some((u32::from_ne_bytes(ip), port)));
                 }
             }
         }
@@ -399,6 +401,8 @@ pub fn main() {
         sock_get_addr,
         sock_resolve,
     }));
+    // SAFETY: the image's function takes any id and events, and may be called under the stack's locks.
+    net.stack.set_ready_hook(|id, events| unsafe { mkp_net_notify_ready(id, events) });
     let registered = unsafe { mkp_net_register_ops(ops) };
     if registered != 0 {
         eprintln!("makepad-net: the image refused the socket table: {registered}");

@@ -1,7 +1,7 @@
 //! Pack the Stage-1 arm64 image, factory Stage-2 ramdisk, and Rockchip device tree.
 use crate::{bootimg, image, le32, lz4_pack, patch_dtb, rsce, Result};
 use makepad_os_core::{
-    arm64::{parse_ota_key, BootNetwork},
+    arm64::{canonicalize_ota_key_text, BootNetwork},
     dtb::DtbView,
     lz4_boot::{self, MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT, MKPLZ4_HEADER_LEN},
 };
@@ -34,7 +34,7 @@ pub fn extract_ramdisk_mkplz4(ramdisk: &[u8]) -> Result<&[u8]> {
     Ok(exact)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct NetworkOptions<'a> {
     pub ip: Option<&'a str>,
     pub gw: Option<&'a str>,
@@ -76,11 +76,9 @@ pub fn check_network(n: &NetworkOptions<'_>) -> Result<()> {
 
 fn clean_dtb(input: &[u8], network: NetworkOptions<'_>) -> Result<Vec<u8>> {
     let view = DtbView::parse(input).map_err(|_| "invalid stock FDT")?;
-    let overrides =
-        [("mkp_ip", network.ip), ("mkp_gw", network.gw), ("mkp_mac", network.mac), ("mkp_ota_key", network.ota_key)];
-    if network.ota_key.is_some_and(|key| parse_ota_key(key).is_none()) {
-        return Err("expected a 64-digit hexadecimal OTA key".into());
-    }
+    let ota_key = network.ota_key.map(|key| canonicalize_ota_key_text(key).ok_or_else(|| format!("the OTA key must be {}", crate::ota_key::EXPECTED))).transpose()?;
+    let overrides = [("mkp_ip", network.ip), ("mkp_gw", network.gw), ("mkp_mac", network.mac),
+        ("mkp_ota_key", ota_key.as_ref().map(|key| key.as_str()))];
     let args = view.chosen_bootargs().unwrap_or("");
     let mut tokens: Vec<String> = args
         .split_ascii_whitespace()
@@ -157,14 +155,11 @@ pub fn build(stage1: Vec<u8>, factory_stage2: Vec<u8>, dtb: &[u8], network: Netw
     Ok(bytes)
 }
 
-/// The same recovery image personalised for one scope: `mkp_ota_key` (required) and, when
-/// given, `mkp_ip`, `mkp_gw` and `mkp_mac` set in its device tree. The installed loader then
-/// accepts OTA frames signed with that key and answers at that address. Kernel, ramdisk, the
+/// The same recovery image personalised for one scope: `mkp_ota_key`, `mkp_ip`, `mkp_gw` and
+/// `mkp_mac`, where given, set in its device tree. The installed loader then accepts OTA frames
+/// signed with that key, unless the scope's store holds another, and answers at that address. Kernel, ramdisk, the
 /// other boot arguments and every other RSCE resource stay as they were.
 pub fn rekey(recovery: &[u8], network: NetworkOptions<'_>) -> Result<Vec<u8>> {
-    if network.ota_key.is_none() {
-        return Err("personalising a recovery image needs its OTA key".into());
-    }
     bootimg::verify(recovery)?;
     let parts = bootimg::unpack(recovery)?;
     let mut resources = rsce::parse(&parts.second)?;
@@ -266,7 +261,10 @@ mod tests {
         assert_eq!(args.matches("mkp_ota_key=").count(), 1, "the old key is replaced: {args}");
         assert!(args.contains("mkp_ip=192.0.2.20/24") && args.contains("mkp_gw=192.0.2.1") && args.contains("mkp_mac=02:00:00:00:00:20"), "{args}");
         assert!(rekey(&original, keyed("not-a-key")).unwrap_err().contains("OTA key"));
-        assert!(rekey(&original, NetworkOptions::default()).unwrap_err().contains("needs its OTA key"));
+        let phrase = recovery_bootargs(&rekey(&original, keyed("Abacus ability above absorb zoology ZUCCHINI")).unwrap()).unwrap();
+        assert!(phrase.ends_with(" mkp_ota_key=abacus-ability-above-absorb-zoology-zucchini"), "{phrase}");
+        let addressed = rekey(&original, NetworkOptions { ota_key: None, ..net }).unwrap();
+        assert!(!has_ota_key(&addressed).unwrap() && recovery_bootargs(&addressed).unwrap().contains("mkp_ip=192.0.2.20/24"));
         assert!(rekey(&original, NetworkOptions { ip: Some("not-an-ip"), ..keyed(&key) }).is_err());
         check_network(&net).unwrap();
         check_network(&NetworkOptions::default()).unwrap();

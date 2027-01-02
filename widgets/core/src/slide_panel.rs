@@ -88,23 +88,23 @@ impl Widget for SlidePanel {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(open) {
+        if method == id!(open) {
             vm.with_cx_mut(|cx| self.open(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(close) {
+        if method == id!(close) {
             vm.with_cx_mut(|cx| self.close(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(toggle) {
+        if method == id!(toggle) {
             vm.with_cx_mut(|cx| self.toggle(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(is_open) {
+        if method == id!(is_open) {
             let is_open = vm.with_cx(|cx| self.is_open(cx));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(is_open));
         }
-        if method == live_id!(is_animating) {
+        if method == id!(is_animating) {
             let is_animating = self.animator.is_track_animating(id!(active));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(is_animating));
         }

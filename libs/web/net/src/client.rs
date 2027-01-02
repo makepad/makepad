@@ -1,8 +1,9 @@
-//! The browser's client identity: the Safari-compatible profile, request
-//! destinations, referrer policy and the browser-managed request headers.
+//! The browser's client identity: the Safari-compatible, Chromium-compatible and Makepad
+//! profiles, request destinations, referrer policy and the browser-managed request headers.
 
 use crate::chromium_order::map_order;
 use crate::{http, H2Profile, Headers, Host, RawHttpRequest, RequestMode, Url};
+use makepad_compact_str::CompactStr;
 
 pub const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 pub const SAFARI_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
@@ -10,12 +11,72 @@ pub const SAFARI_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 pub const CHROMIUM_MAJOR_VERSION: u32 = 158;
 /// The release behind `Sec-CH-UA-Full-Version`; the user agent string stays reduced.
 const CHROMIUM_FULL_VERSION: &str = "158.0.8127.108";
-pub const CHROMIUM_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+/// A user agent per system, in the order of [`ClientPlatform`], with `$product` before the engine.
+macro_rules! user_agents {
+    ($product:literal) => {
+        [
+            user_agents!($product, "Macintosh; Intel Mac OS X 10_15_7"),
+            user_agents!($product, "Windows NT 10.0; Win64; x64"),
+            user_agents!($product, "X11; Linux x86_64"),
+        ]
+    };
+    ($product:literal, $system:literal) => {
+        concat!("Mozilla/5.0 (", $system, ")", $product, " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
+    };
+}
+const CHROMIUM_USER_AGENTS: [&str; 3] = user_agents!("");
+const BROWSER_USER_AGENTS: [&str; 3] = user_agents!(" Makepad/Browser");
+/// Chrome's own user agent on the system this browser runs on.
+pub const CHROMIUM_USER_AGENT: &str = CHROMIUM_USER_AGENTS[ClientPlatform::HOST as usize];
+/// The user agent this browser sends by default: its own name, and the Chrome release whose
+/// features sites may expect of it.
+pub const BROWSER_USER_AGENT: &str = BROWSER_USER_AGENTS[ClientPlatform::HOST as usize];
+
+/// The start of the browser's own product token.
+const MAKEPAD_PRODUCT: &str = " Makepad/";
+/// The start of the product token that claims compatibility with Chrome.
+const CHROME_PRODUCT: &str = " Chrome/";
+const MAKEPAD_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What the browser's own name alone says of an ARM Linux; Chrome calls every Linux x86_64.
+const LINUX_ARM_TOKEN: &str = "X11; Linux aarch64";
+
+/// The desktop system a client identity names. A user agent's system token, `navigator.platform`
+/// and the platform client hints all follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientPlatform { MacOs, Windows, Linux }
+
+impl ClientPlatform {
+    /// MakepadOS runs the Linux build, so its programs see the Linux ABI and name that.
+    const HOST: Self = if cfg!(target_vendor = "apple") { Self::MacOs } else if cfg!(windows) { Self::Windows } else { Self::Linux };
+
+    fn from_user_agent(user_agent: &str) -> Option<Self> {
+        let system = user_agent.split_once('(')?.1.split(')').next()?;
+        [("Macintosh", Self::MacOs), ("Windows", Self::Windows), ("Linux", Self::Linux)].into_iter()
+            .find_map(|(name, platform)| system.contains(name).then_some(platform))
+    }
+
+    /// The system token of a user agent, reduced as Chrome does.
+    fn token(self) -> &'static str {
+        match self {
+            Self::MacOs => "Macintosh; Intel Mac OS X 10_15_7",
+            Self::Windows => "Windows NT 10.0; Win64; x64",
+            Self::Linux => "X11; Linux x86_64",
+        }
+    }
+
+    /// Whether the identity's processor is an ARM one: this machine's on its own system. A Mac
+    /// named elsewhere has an Apple processor.
+    fn is_arm(self) -> bool {
+        if self == Self::HOST { cfg!(target_arch = "aarch64") } else { self == Self::MacOs }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WireProfile {
     #[default]
     SafariMacOs,
+    /// Chromium's requests and engine features. The user agent names the system and the
+    /// product, which need not be macOS or Chrome ([`ClientProfile::for_user_agent`]).
     ChromiumMacOs,
 }
 
@@ -34,7 +95,11 @@ const MAX_REFERRER_LEN: usize = 4096;
 /// Unquoted values shared by navigator.userAgentData and the HTTP serializers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UaClientHints {
+    /// The brand of the browser itself, beside its engine's.
+    pub ua_brand: &'static str,
     pub ua_full_version: String,
+    /// The full version of the Chromium release the browser is compatible with, if it names one.
+    pub ua_chromium_version: Option<String>,
     pub ua_arch: &'static str,
     pub ua_bitness: &'static str,
     pub ua_platform: &'static str,
@@ -52,22 +117,32 @@ impl UaClientHints {
     pub const DOWNLINK_MBPS: u8 = 10;
     pub const EFFECTIVE_TYPE: &'static str = "4g";
 
-    /// Ordered (brand, full version) pairs for the macOS Chrome profile.
-    pub fn ua_full_version_list(&self) -> [(&'static str, &str); 3] {
-        [
-            ("Chromium", &self.ua_full_version),
-            ("Not.A/Brand", "24.0.0.0"),
-            ("Google Chrome", &self.ua_full_version),
-        ]
+    fn desktop(platform: ClientPlatform, arm: bool, brand: &'static str, full_version: &str) -> Self {
+        // User-Agent Client Hints §3: the platform version is empty on Linux.
+        let (ua_platform, ua_platform_version) = match platform {
+            ClientPlatform::MacOs => ("macOS", "15.3.0"),
+            ClientPlatform::Windows => ("Windows", "10.0.0"),
+            ClientPlatform::Linux => ("Linux", ""),
+        };
+        Self {
+            ua_brand: brand, ua_full_version: full_version.into(), ua_chromium_version: None, ua_arch: if arm { "arm" } else { "x86" }, ua_bitness: "64",
+            ua_platform, ua_platform_version, ua_model: "", ua_wow64: false, ua_mobile: false, ua_form_factors: &["Desktop"],
+        }
     }
 
-    pub fn ua_brands(&self) -> [(&'static str, &str); 3] {
-        self.ua_full_version_list().map(|(brand, version)| {
+    /// Ordered (brand, full version) pairs.
+    pub fn ua_full_version_list(&self) -> Vec<(&'static str, &str)> {
+        let engine = self.ua_chromium_version.as_deref().map(|version| ("Chromium", version));
+        engine.into_iter().chain([("Not.A/Brand", "24.0.0.0"), (self.ua_brand, &self.ua_full_version)]).collect()
+    }
+
+    pub fn ua_brands(&self) -> Vec<(&'static str, &str)> {
+        self.ua_full_version_list().into_iter().map(|(brand, version)| {
             (brand, version.split_once('.').map_or(version, |(major, _)| major))
-        })
+        }).collect()
     }
 
-    fn brands_header(brands: [(&str, &str); 3]) -> String {
+    fn brands_header(brands: Vec<(&str, &str)>) -> String {
         use std::fmt::Write;
         let mut value = String::with_capacity(96);
         for (brand, version) in brands {
@@ -212,19 +287,96 @@ impl ClientProfile {
             ua_client_hints: None,
         }
     }
+    /// Chrome on a Mac with an Apple processor, wherever this runs.
     pub fn chromium_macos(major_version: u32) -> Self {
+        Self::chromium(ClientPlatform::MacOs, true, major_version)
+    }
+
+    fn chromium(platform: ClientPlatform, arm: bool, major_version: u32) -> Self {
         let reduced = format!("{major_version}.0.0.0");
         let full = if major_version == CHROMIUM_MAJOR_VERSION { CHROMIUM_FULL_VERSION } else { &reduced };
         Self {
             wire_profile: WireProfile::ChromiumMacOs,
-            user_agent: format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{reduced} Safari/537.36"),
+            user_agent: format!("Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{reduced} Safari/537.36", platform.token()),
             accept_language: SAFARI_ACCEPT_LANGUAGE.into(),
             send_fetch_metadata: true,
             ua_client_hints: Some(UaClientHints {
-                ua_full_version: full.into(), ua_arch: "arm", ua_bitness: "64", ua_platform: "macOS",
-                ua_platform_version: "15.3.0", ua_model: "", ua_wow64: false, ua_mobile: false,
-                ua_form_factors: &["Desktop"],
+                ua_chromium_version: Some(full.into()), ..UaClientHints::desktop(platform, arm, "Google Chrome", full)
             }),
+        }
+    }
+
+    /// This browser's default identity on the system it runs on: its own name beside the Chrome
+    /// release it is compatible with, and never the brand "Google Chrome".
+    pub fn browser() -> Self { Self::browser_on(ClientPlatform::HOST) }
+
+    fn browser_on(platform: ClientPlatform) -> Self {
+        let arm = platform.is_arm();
+        Self {
+            user_agent: BROWSER_USER_AGENTS[platform as usize].into(),
+            ua_client_hints: Some(UaClientHints {
+                ua_chromium_version: Some(CHROMIUM_FULL_VERSION.into()), ..UaClientHints::desktop(platform, arm, "Makepad", MAKEPAD_VERSION)
+            }),
+            ..Self::chromium(platform, arm, CHROMIUM_MAJOR_VERSION)
+        }
+    }
+
+    /// The browser under its own name alone, on the system it runs on. Requests keep the Chromium
+    /// profile's field order and features, and no field names Chrome or Chromium.
+    pub fn makepad() -> Self { Self::makepad_on(ClientPlatform::HOST) }
+
+    fn makepad_on(platform: ClientPlatform) -> Self {
+        let system = if platform == ClientPlatform::Linux && platform.is_arm() { LINUX_ARM_TOKEN } else { platform.token() };
+        Self {
+            user_agent: format!("Mozilla/5.0 ({system}){MAKEPAD_PRODUCT}{MAKEPAD_VERSION}"),
+            ua_client_hints: Some(UaClientHints::desktop(platform, platform.is_arm(), "Makepad", MAKEPAD_VERSION)),
+            ..Self::chromium(platform, platform.is_arm(), CHROMIUM_MAJOR_VERSION)
+        }
+    }
+
+    /// The Chromium-family profile `user_agent` names: its system, else this one, and Chrome,
+    /// this browser with its Chrome compatibility, or this browser alone.
+    pub fn for_user_agent(user_agent: &str) -> Self {
+        let platform = ClientPlatform::from_user_agent(user_agent).unwrap_or(ClientPlatform::HOST);
+        let profile = match (user_agent.contains(MAKEPAD_PRODUCT), user_agent.contains(CHROME_PRODUCT)) {
+            (true, true) => Self::browser_on(platform),
+            (true, false) => Self::makepad_on(platform),
+            (false, _) => Self::chromium(platform, platform.is_arm(), CHROMIUM_MAJOR_VERSION),
+        };
+        Self { user_agent: user_agent.into(), ..profile }
+    }
+
+    /// Whether `user_agent` is one a Chromium-family profile starts with on any system: Chrome's,
+    /// this browser's default or its own name alone.
+    pub fn is_stock_chromium(user_agent: &str) -> bool {
+        let own_name_on = user_agent.strip_prefix("Mozilla/5.0 (")
+            .and_then(|rest| rest.strip_suffix(MAKEPAD_VERSION)?.strip_suffix(MAKEPAD_PRODUCT)?.strip_suffix(')'));
+        CHROMIUM_USER_AGENTS.contains(&user_agent) || BROWSER_USER_AGENTS.contains(&user_agent)
+            || own_name_on.is_some_and(|system| system == LINUX_ARM_TOKEN
+                || [ClientPlatform::MacOs, ClientPlatform::Windows, ClientPlatform::Linux].iter().any(|p| p.token() == system))
+    }
+
+    /// Whether this client gives its name as Makepad and claims no compatibility with Chrome.
+    pub fn is_only_makepad(&self) -> bool {
+        self.user_agent.contains(MAKEPAD_PRODUCT) && !self.user_agent.contains(CHROME_PRODUCT)
+    }
+
+    /// `navigator.platform`.
+    pub fn navigator_platform(&self) -> &'static str {
+        match ClientPlatform::from_user_agent(&self.user_agent).unwrap_or(ClientPlatform::HOST) {
+            ClientPlatform::MacOs => "MacIntel",
+            ClientPlatform::Windows => "Win32",
+            ClientPlatform::Linux if ClientPlatform::Linux.is_arm() => "Linux aarch64",
+            ClientPlatform::Linux => "Linux x86_64",
+        }
+    }
+
+    /// `navigator.vendor`.
+    pub fn navigator_vendor(&self) -> &'static str {
+        match self.wire_profile {
+            WireProfile::SafariMacOs => "Apple Computer, Inc.",
+            WireProfile::ChromiumMacOs if self.is_only_makepad() => "",
+            WireProfile::ChromiumMacOs => "Google Inc.",
         }
     }
 }
@@ -478,7 +630,7 @@ impl ClientProfile {
         let secure = is_potentially_trustworthy(&wire.url);
         let metadata = secure && self.send_fetch_metadata;
         let mut ua = None;
-        let mut accept: Option<String> = None;
+        let mut accept: Option<CompactStr> = None;
         let mut language = None;
         let mut priority = None;
         let mut cookie = None;
@@ -528,7 +680,7 @@ impl ClientProfile {
         let site = metadata.then_some(h.sec_fetch_site);
         let mode = metadata.then_some(mode_token(h.mode));
         let user = (metadata && (safari || document) && h.mode == RequestMode::Navigate && h.user_activated).then_some("?1");
-        let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let field = |name: &str, value: &str| -> (CompactStr, CompactStr) { (name.into(), value.into()) };
 
         if safari {
             let mut push = |name: &str, value: Option<&str>| {
@@ -558,7 +710,7 @@ impl ClientProfile {
         let mut hints: Headers = self.ua_client_hints.as_ref().filter(|_| secure).map_or_else(Headers::new, |ua| {
             HINTS.iter().zip(h.accepted_hints.0)
                 .filter(|((name, opt_in, _), accepted)| (!opt_in || *accepted) && !has(&author, name))
-                .filter_map(|((name, _, value), _)| value(ua, h.display).map(|value| (name.to_string(), value)))
+                .filter_map(|((name, _, value), _)| value(ua, h.display).map(|value| (CompactStr::from_static(name), value.into())))
                 .collect()
         });
         let user_agent = ua.filter(|_| !has(&author, "User-Agent")).map(|value| field("User-Agent", value));
@@ -576,9 +728,9 @@ impl ClientProfile {
         } else {
             // An element's CORS request carries its origin in the map; fetch and XHR add it later.
             let mut map: Headers = origin.take_if(|_| h.destination != RequestDestination::Empty).into_iter().collect();
-            author.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
+            author.sort_by_cached_key(|(name, _)| crate::http::lowercase(name));
             map.append(&mut author);
-            hints.sort_by_key(|(name, _)| HINT_INSERTION.iter().position(|key| key == name));
+            hints.sort_by_key(|(name, _)| HINT_INSERTION.iter().position(|key| name == key));
             map.append(&mut hints);
             map.extend(user_agent);
             out = map_order(map);
@@ -616,7 +768,7 @@ mod tests {
         let assemble = |profile: ClientProfile| {
             let names = ["Accept", "Cookie", "Priority", "Range", "User-Agent"];
             let headers = names.iter().flat_map(|&name| {
-                [(name.into(), "first".into()), (name.to_ascii_lowercase(), "second".into())]
+                [(name.into(), "first".into()), (crate::http::lowercase(name), "second".into())]
             }).collect();
             let mut wire = RawHttpRequest {
                 method: "GET".into(), url: Url::parse("https://example.test/").unwrap(), headers, body: Vec::new(),
@@ -633,6 +785,70 @@ mod tests {
             ["first, second", "first", "first", "first|second", "first"]);
         assert_eq!(assemble(ClientProfile::chromium_macos(CHROMIUM_MAJOR_VERSION)),
             ["first, second", "first, second", "first, second", "first, second", "first|second"]);
+    }
+
+    #[test]
+    fn a_chromium_identity_names_one_system_throughout() {
+        let host = if cfg!(target_vendor = "apple") { "macOS" } else if cfg!(windows) { "Windows" } else { "Linux" };
+        for (system, platform, navigator) in [
+            ("Macintosh; Intel Mac OS X 10_15_7", "macOS", "MacIntel"), ("Windows NT 10.0; Win64; x64", "Windows", "Win32"),
+            ("X11; Linux x86_64", "Linux", if cfg!(all(target_arch = "aarch64", target_os = "linux")) { "Linux aarch64" } else { "Linux x86_64" }),
+        ] {
+            let agent = format!("Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36");
+            let profile = ClientProfile::for_user_agent(&agent);
+            assert_eq!((profile.user_agent.as_str(), profile.navigator_platform()), (agent.as_str(), navigator));
+            assert_eq!(profile.ua_client_hints.unwrap().ua_platform, platform);
+            assert!(ClientProfile::is_stock_chromium(&agent));
+            assert_eq!(CHROMIUM_USER_AGENT == agent, platform == host, "the stock agent is this system's");
+
+            let agent = format!("Mozilla/5.0 ({system}) Makepad/Browser AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36");
+            let profile = ClientProfile::for_user_agent(&agent);
+            assert_eq!((profile.user_agent.as_str(), profile.navigator_platform()), (agent.as_str(), navigator));
+            let ua = profile.ua_client_hints.as_ref().unwrap();
+            assert_eq!(ua.ua_platform, platform);
+            let version = env!("CARGO_PKG_VERSION");
+            assert_eq!(ua.ua_brands(), [("Chromium", "158"), ("Not.A/Brand", "24"), ("Makepad", version.split('.').next().unwrap())]);
+            assert_eq!(ua.ua_full_version_list(), [("Chromium", "158.0.8127.108"), ("Not.A/Brand", "24.0.0.0"), ("Makepad", version)]);
+            assert!(ClientProfile::is_stock_chromium(&agent) && !profile.is_only_makepad());
+            assert_eq!(BROWSER_USER_AGENT == agent, platform == host, "the default agent is this system's");
+            assert_eq!(ClientProfile::browser() == profile, platform == host, "the user agent alone carries the identity");
+
+            let agent = format!("Mozilla/5.0 ({system}) Makepad/{version}");
+            let profile = ClientProfile::for_user_agent(&agent);
+            assert_eq!((profile.user_agent.as_str(), profile.navigator_platform()), (agent.as_str(), navigator));
+            assert_eq!(profile.ua_client_hints.as_ref().unwrap().ua_platform, platform);
+            assert!(profile.is_only_makepad() && profile.wire_profile == WireProfile::ChromiumMacOs);
+            assert!(ClientProfile::is_stock_chromium(&agent) && !ClientProfile::is_stock_chromium(&format!("{agent} Extra/1")));
+        }
+        assert!(ClientProfile::is_stock_chromium(&ClientProfile::chromium_macos(CHROMIUM_MAJOR_VERSION).user_agent));
+        let unknown = ClientProfile::for_user_agent("Robot/1");
+        assert_eq!(unknown.ua_client_hints.unwrap().ua_platform, host);
+        assert_eq!(ClientProfile::safari_macos().navigator_platform(), "MacIntel");
+    }
+
+    #[test]
+    fn the_makepad_identity_never_names_another_browser() {
+        let profile = ClientProfile::makepad();
+        assert!(profile.is_only_makepad() && profile.navigator_vendor().is_empty());
+        assert!(ClientProfile::is_stock_chromium(&profile.user_agent));
+        assert_eq!(ClientProfile::for_user_agent(&profile.user_agent), profile, "the user agent alone carries the identity");
+        let mut wire = RawHttpRequest {
+            method: "GET".into(), url: Url::parse("https://example.test/").unwrap(), headers: vec![], body: vec![],
+        };
+        profile.assemble_headers(&mut wire, super::BrowserHeaders {
+            accepted_hints: super::AcceptedHints([true; super::HINTS.len()]), display: Default::default(),
+            destination: RequestDestination::Document, mode: RequestMode::Navigate, sec_fetch_site: "none", user_activated: true,
+            referer: None, origin: None, jar_cookie: None, redirected: false, storage_access: false,
+        });
+        let version = env!("CARGO_PKG_VERSION");
+        let major = version.split('.').next().unwrap();
+        let sent = |name| values(&wire.headers, name).next().unwrap();
+        assert!(sent("user-agent").ends_with(&format!(" Makepad/{version}")));
+        assert_eq!(sent("sec-ch-ua"), format!(r#""Not.A/Brand";v="24", "Makepad";v="{major}""#));
+        assert_eq!(sent("sec-ch-ua-full-version"), format!("{version:?}"));
+        for (name, value) in &wire.headers {
+            assert!(!["Chrom", "Safari", "AppleWebKit", "Google"].iter().any(|other| value.contains(other)), "{name}: {value}");
+        }
     }
 
     #[test]
@@ -675,7 +891,7 @@ mod tests {
         assert_eq!(send(&secure, RequestDestination::Image, 1., false), "light 1 1", "each subresource reads its own");
         assert_eq!(send(&secure, RequestDestination::Image, f32::NAN, true), "dark - -", "no ratio, no DPR");
         assert_eq!(send(&plain, document, 2., true), "- - -", "insecure request");
-        let names: Vec<String> = {
+        let names: Vec<_> = {
             send(&secure, document, 2., true);
             client.transport.requests().pop().unwrap().headers.into_iter().map(|(k, _)| k).collect()
         };

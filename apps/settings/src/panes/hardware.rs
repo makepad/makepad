@@ -139,7 +139,7 @@ pub fn cards(pane: Pane, model: &Model, state: &PageState) -> Vec<Card> {
         Pane::Network => network_bt::cards(status),
         Pane::Storage => storage_jit::cards(status),
         Pane::Privacy => ai_privacy::cards(status),
-        Pane::General => general_update::cards(status, model.settings.updates.check_automatically, state.confirm.as_ref(), state.crash),
+        Pane::General => general_update::cards(status, model.settings.updates.check_automatically, state.confirm.as_ref(), state.crash, state.now),
         _ => Vec::new(),
     }
 }
@@ -171,6 +171,7 @@ fn apply_locally(status: &mut HardwareStatus, action: &HardwareAction) {
     let display = status.display.as_mut();
     let audio = status.audio.as_mut();
     match *action {
+        HardwareAction::SetTimeZone(ref zone) => status.time_zone = Some(zone.clone()),
         HardwareAction::SetBrightness(v) => display.into_iter().for_each(|d| d.brightness_pct = Some(v)),
         HardwareAction::SetNightWarmth(v) => display.into_iter().for_each(|d| d.night_warmth_pct = Some(v)),
         HardwareAction::SetNightLight(on) => display.into_iter().for_each(|d| d.night_light = Some(on)),
@@ -203,6 +204,11 @@ pub fn switched(model: &mut Model, switch: Switch, on: bool) -> Out {
             }));
         }
     };
+    set(model, action)
+}
+
+/// Asks for `action` and shows what it changes at once.
+pub fn set(model: &mut Model, action: HardwareAction) -> Out {
     if let Some(status) = &mut model.hardware {
         apply_locally(status, &action);
     }
@@ -216,6 +222,8 @@ pub struct PageState {
     pub confirm: Option<HardwareAction>,
     /// The crash report shown in full.
     pub crash: Option<usize>,
+    /// When the page is drawn, in seconds since 1970: what its clocks show.
+    pub now: i64,
     /// The slider being dragged; snapshots leave it alone.
     sliding: Option<Knob>,
     /// The list as last drawn: an action is read against this.
@@ -245,6 +253,7 @@ const BUTTONS: [&[LiveId]; 4] = [ids!(b0), ids!(b1), ids!(b2), ids!(b3)];
 
 /// Fills the page's list.
 pub fn draw_list(cx: &mut Cx2d, scope: &mut Scope, list: &mut PortalList, pane: Pane, model: &Model, only: &[&str], state: &mut PageState) {
+    state.now = Cx::time_now() as i64;
     state.items = items(pane, model, state, only);
     list.set_item_range(cx, 0, state.items.len());
     while let Some(at) = list.next_visible_item(cx) {
@@ -272,10 +281,10 @@ pub fn draw_list(cx: &mut Cx2d, scope: &mut Scope, list: &mut PortalList, pane: 
                 };
                 let item = list.item(cx, at, template);
                 if let Some(mut slice) = item.widget(cx, ids!(slice)).borrow_mut::<View>() {
-                    slice.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(first), &[*first as u8 as f32]);
-                    slice.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(last), &[*last as u8 as f32]);
+                    slice.draw_bg.draw_vars.set_dyn_instance(cx, id!(first), &[*first as u8 as f32]);
+                    slice.draw_bg.draw_vars.set_dyn_instance(cx, id!(last), &[*last as u8 as f32]);
                     let joined = matches!(row.control, Control::Progress(_));
-                    slice.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(joined), &[joined as u8 as f32]);
+                    slice.draw_bg.draw_vars.set_dyn_instance(cx, id!(joined), &[joined as u8 as f32]);
                 }
                 item.label(cx, ids!(title)).set_text(cx, &row.title);
                 item.widget(cx, ids!(note)).set_visible(cx, !row.note.is_empty());
@@ -308,7 +317,7 @@ pub fn draw_list(cx: &mut Cx2d, scope: &mut Scope, list: &mut PortalList, pane: 
                     }
                     Control::Progress(fraction) => {
                         if let Some(mut bar) = item.widget(cx, ids!(bar)).borrow_mut::<View>() {
-                            bar.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(fraction), &[fraction.clamp(0.0, 1.0) as f32]);
+                            bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(fraction), &[fraction.clamp(0.0, 1.0) as f32]);
                         }
                     }
                     Control::Passphrase(verb) => item.button(cx, ids!(submit)).set_text(cx, verb),
@@ -339,16 +348,12 @@ pub fn actions(view: &View, cx: &mut Cx, actions: &Actions, model: &mut Model, s
                 }
                 if let Some(value) = slider.end_slide(actions) {
                     state.sliding = None;
-                    let action = knob.action(value.round().max(0.0) as u32);
-                    if let Some(status) = &mut model.hardware {
-                        apply_locally(status, &action);
-                    }
-                    out.push(Out::Hardware(action));
+                    out.push(set(model, knob.action(value.round().max(0.0) as u32)));
                 }
             }
             Control::Choice { actions: choices, .. } => {
                 if let Some(action) = item.drop_down(cx, ids!(choice)).changed(actions).and_then(|i| choices.get(i)) {
-                    out.push(Out::Hardware(action.clone()));
+                    out.push(set(model, action.clone()));
                 }
             }
             Control::Buttons(buttons) => {
@@ -463,7 +468,7 @@ script_mod! {
         }
         ChoiceRow := Item{
             slice := CardSlice{line := Line{
-                choice := DropDown{width: 200 labels: [""]}
+                choice := DropDown{width: 200 popup_menu +: {width: 200} labels: [""]}
             }}
         }
         ButtonsRow := Item{

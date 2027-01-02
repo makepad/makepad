@@ -57,7 +57,7 @@ impl TrackConfig {
         })
     }
 
-    fn opus(channels: u8, pre_skip_frames: u32, output_gain_q8: i16, extra_data: Vec<u8>) -> Self {
+    pub(crate) fn opus(channels: u8, pre_skip_frames: u32, output_gain_q8: i16, extra_data: Vec<u8>) -> Self {
         Self::Audio(AudioCodecConfig {
             codec: AudioCodecKind::Opus, sample_rate: 48_000, channels: channels.max(1),
             pre_skip_frames, output_gain_q8, extra_data,
@@ -309,7 +309,7 @@ impl TrackBuffer {
         }
         // A normal fragment is already in decode order. Build it in one
         // pass and copy a single spine of the previous persistent index.
-        if self.frames.last_dts().is_none_or(|dts| dts < frames[0].dts_ns)
+        if self.frames.splice_rank(&frames[0]) == self.frames.len()
             && frames.windows(2).all(|pair| pair[0].dts_ns < pair[1].dts_ns)
         {
             let count = frames.len();
@@ -317,7 +317,7 @@ impl TrackBuffer {
             self.frames = FrameIndex::join(self.frames.clone(), batch);
         } else {
             for f in frames {
-                let pos = self.frames.lower_bound(f.dts_ns);
+                let pos = self.frames.splice_rank(&f);
                 if pos < self.cursor.position() {
                     if f.pts_ns >= current_time_ns.saturating_sub(250_000_000) {
                         reseek = true;
@@ -427,17 +427,18 @@ impl TrackBuffer {
     fn resume_in(&self, frames: &FrameIndex, rank: usize) -> usize {
         if self.frames.ptr_eq(frames) { return rank; }
         let last = &self.frames[rank - 1];
-        let first = frames.lower_bound(last.dts_ns);
+        let same_time = |f: &CodedFrame| f.config_gen == last.config_gen && f.dts_ns == last.dts_ns;
+        let first = frames.splice_rank(last);
         let mut at = first;
-        while at < frames.len() && frames[at].dts_ns == last.dts_ns {
+        while at < frames.len() && same_time(&frames[at]) {
             if std::ptr::eq(&frames[at], last) { return at + 1; }
             at += 1;
         }
         // The last consumed packet was removed. Within its timestamp group,
         // resume at the first unread survivor, even after a cut across the cursor.
-        if at != first && rank < self.frames.len() && self.frames[rank].dts_ns == last.dts_ns {
+        if at != first && rank < self.frames.len() && same_time(&self.frames[rank]) {
             let unread: std::collections::HashSet<_> = (rank..self.frames.len()).map(|i| &self.frames[i])
-                .take_while(|f| f.dts_ns == last.dts_ns).map(std::ptr::from_ref).collect();
+                .take_while(|f| same_time(f)).map(std::ptr::from_ref).collect();
             if let Some(i) = (first..at).find(|&i| unread.contains(&std::ptr::from_ref(&frames[i]))) {
                 return i;
             }
@@ -610,15 +611,31 @@ fn mp3_unit(bytes: &[u8]) -> Result<MpegAudioUnit, MseError> {
     Ok(MpegAudioUnit::Frame { len, payload: 0, samples: header.samples_per_frame() as u32, config })
 }
 
-pub enum SbDemuxer { Fmp4(MseMp4Parser), Webm(WebmStreamParser), MpegAudio(MpegAudioParser) }
+#[derive(Clone)]
+pub(crate) enum BufferFormat {
+    Stream { container: ContainerKind, audio_only: bool },
+    Chunks(TrackConfig),
+}
+
+pub enum SbDemuxer {
+    Fmp4(MseMp4Parser), Webm(WebmStreamParser), MpegAudio(MpegAudioParser),
+    /// The decoder config supplies the first initialization segment.
+    Chunks(Option<TrackConfig>),
+}
 
 impl SbDemuxer {
-    pub fn new(kind: ContainerKind) -> Self {
-        match kind {
-            ContainerKind::Fmp4 => Self::Fmp4(MseMp4Parser::new()),
-            ContainerKind::Webm => Self::Webm(WebmStreamParser::new()),
-            ContainerKind::Adts => Self::MpegAudio(MpegAudioParser::new(true)),
-            ContainerKind::Mpeg => Self::MpegAudio(MpegAudioParser::new(false)),
+    fn new(format: BufferFormat) -> (Self, bool) {
+        match format {
+            BufferFormat::Stream { container, audio_only } => (match container {
+                ContainerKind::Fmp4 => Self::Fmp4(MseMp4Parser::new()),
+                ContainerKind::Webm => Self::Webm(WebmStreamParser::new()),
+                ContainerKind::Adts => Self::MpegAudio(MpegAudioParser::new(true)),
+                ContainerKind::Mpeg => Self::MpegAudio(MpegAudioParser::new(false)),
+            }, audio_only),
+            BufferFormat::Chunks(cfg) => {
+                let audio = matches!(cfg, TrackConfig::Audio(_));
+                (Self::Chunks(Some(cfg)), audio)
+            }
         }
     }
     pub fn reset_parser_state(&mut self) {
@@ -626,17 +643,21 @@ impl SbDemuxer {
             Self::Fmp4(p) => p.reset_parser_state(),
             Self::Webm(p) => p.reset_parser_state(),
             Self::MpegAudio(p) => p.input.clear(),
+            Self::Chunks(_) => {}
         }
     }
     /// MSE "PARSING_MEDIA_SEGMENT", which pins `mode` and `timestampOffset`. The WebM
     /// parser does not say where its clusters end.
     pub fn in_media_segment(&self) -> bool {
-        match self { Self::Fmp4(p) => p.in_media_segment(), Self::Webm(_) => false, Self::MpegAudio(p) => p.in_frame() }
+        match self { Self::Fmp4(p) => p.in_media_segment(), Self::Webm(_) | Self::Chunks(_) => false, Self::MpegAudio(p) => p.in_frame() }
     }
 }
 
 #[derive(Debug)]
-pub enum PendingSbOp { Append(Vec<u8>, Reservation), Remove { start_ns: i64, end_ns: i64 } }
+pub enum AppendInput { Bytes(Vec<u8>), Chunks(Vec<CodedFrame>) }
+
+#[derive(Debug)]
+pub enum PendingSbOp { Append(AppendInput, Reservation), Remove { start_ns: i64, end_ns: i64 } }
 
 pub(crate) struct TrackSnapshot {
     video: Option<(u64, TrackBuffer)>,
@@ -677,14 +698,19 @@ pub struct SourceBufferState {
 
 impl SourceBufferState {
     pub fn new(id: u64, mime_type: String, container: ContainerKind, max_video_bytes: usize, max_audio_bytes: usize) -> Self {
-        let demuxer = SbDemuxer::new(container);
+        let format = BufferFormat::Stream { container, audio_only: mime_type.starts_with("audio/") };
+        Self::from_format(id, format, max_video_bytes, max_audio_bytes)
+    }
+
+    pub(crate) fn from_format(id: u64, format: BufferFormat, max_video_bytes: usize, max_audio_bytes: usize) -> Self {
+        let (demuxer, audio_only) = SbDemuxer::new(format);
         let mode = if matches!(demuxer, SbDemuxer::MpegAudio(_)) { AppendMode::Sequence } else { AppendMode::Segments };
         Self {
             id, demuxer, mode, updating: false,
             timestamp_offset_ns: 0, group_start_ns: None, group_end_ns: 0, append_window_start_ns: 0, append_window_end_ns: i64::MAX,
             video_track: None, audio_track: None, init_received: false,
             audio_language: String::new(), video_language: String::new(), audio_enabled: true, video_selected: true, max_video_bytes, max_audio_bytes, pending_op: None, allocation: None,
-            audio_only: mime_type.starts_with("audio/"),
+            audio_only,
             webm_tracks: Vec::new(),
         }
     }
@@ -737,12 +763,11 @@ impl SourceBufferState {
     }
 
     /// MSE `changeType`: the next append must be an initialization segment of the new type.
-    pub fn change_type(&mut self, mime_type: &str, container: ContainerKind) {
+    pub(crate) fn change_type(&mut self, format: BufferFormat) {
         let window = (self.append_window_start_ns, self.append_window_end_ns);
         self.reset_parser_state();
         (self.append_window_start_ns, self.append_window_end_ns) = window;
-        self.demuxer = SbDemuxer::new(container);
-        self.audio_only = mime_type.starts_with("audio/");
+        (self.demuxer, self.audio_only) = SbDemuxer::new(format);
         if self.generates_timestamps() { self.set_mode(AppendMode::Sequence); }
     }
 
@@ -821,9 +846,36 @@ impl SourceBufferState {
         incoming <= self.untracked_quota()
     }
 
+    pub(crate) fn chunk_video(&self) -> Option<bool> {
+        matches!(self.demuxer, SbDemuxer::Chunks(_)).then_some(!self.audio_only)
+    }
+
+    pub(crate) fn append(&mut self, input: AppendInput, current_time_ns: i64) -> Result<(bool, Option<i64>, Option<i64>), MseError> {
+        let mut frames = match input {
+            AppendInput::Bytes(bytes) => return self.push_chunk(&bytes, current_time_ns),
+            AppendInput::Chunks(frames) => frames,
+        };
+        let SbDemuxer::Chunks(pending) = &mut self.demuxer else { return Err(invalid_media("expected a byte stream")) };
+        let init = pending.take();
+        let got_init = init.is_some();
+        if let Some(config) = init {
+            self.check_init_tracks(!self.audio_only, self.audio_only)?;
+            self.configure_track(1, config);
+            self.init_received = true;
+        }
+        let track = if self.audio_only { &self.audio_track } else { &self.video_track };
+        let Some((_, track)) = track else { return Err(invalid_media("no decoder configuration")) };
+        for frame in &mut frames { frame.config_gen = track.current_config_gen; }
+        let mut end = None;
+        let (mut video, mut audio) = if self.audio_only { (Vec::new(), frames) } else { (frames, Vec::new()) };
+        self.flush_track_batches(&mut video, &mut audio, current_time_ns, &mut end)?;
+        Ok((got_init, None, end))
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8], current_time_ns: i64) -> Result<(bool, Option<i64>, Option<i64>), MseError> {
         let (mut got_init, mut init_dur, mut max_end) = (false, None, None);
         match &mut self.demuxer {
+            SbDemuxer::Chunks(_) => return Err(invalid_media("expected encoded chunks")),
             SbDemuxer::Fmp4(parser) => {
                 let events = parser.push(chunk).map_err(map_mp4_err)?;
                 for ev in events {
@@ -862,7 +914,7 @@ impl SourceBufferState {
                             self.flush_track_batches(&mut vf, &mut af, current_time_ns, &mut max_end)?;
                             got_init = true;
                             self.check_init_tracks(
-                                init.tracks.iter().any(|t| matches!(t.codec, WebmCodec::Vp9 | WebmCodec::Av1)),
+                                init.tracks.iter().any(|t| matches!(t.codec, WebmCodec::Vp8 | WebmCodec::Vp9 | WebmCodec::Av1)),
                                 init.tracks.iter().any(|t| matches!(t.codec, WebmCodec::Opus | WebmCodec::Vorbis)),
                             )?;
                             self.init_received = true;
@@ -1029,12 +1081,17 @@ impl SourceBufferState {
         self.webm_tracks = init.tracks.iter().map(|t| t.track_number).collect();
         for tr in init.tracks {
             let cfg = match tr.codec {
-                WebmCodec::Vp9 | WebmCodec::Av1 => {
+                WebmCodec::Vp8 | WebmCodec::Vp9 | WebmCodec::Av1 => {
+                    let codec = match tr.codec {
+                        WebmCodec::Vp8 => VideoCodecKind::Vp8,
+                        WebmCodec::Vp9 => VideoCodecKind::Vp9,
+                        _ => VideoCodecKind::Av1,
+                    };
                     let (w, h) = (tr.pixel_width.max(2), tr.pixel_height.max(2));
                     let color = tr.color.map_or_else(|| VideoColorSpace::guess(w, h), |c| webm_color_space(c, w, h));
-                    let bit_depth = tr.color.map_or(8, |c| if c.bits_per_channel == 10 { 10 } else { 8 });
+                    let bit_depth = if codec != VideoCodecKind::Vp8 && tr.color.is_some_and(|c| c.bits_per_channel == 10) { 10 } else { 8 };
                     TrackConfig::Video(VideoCodecConfig {
-                        codec: if tr.codec == WebmCodec::Vp9 { VideoCodecKind::Vp9 } else { VideoCodecKind::Av1 },
+                        codec,
                         width: w, height: h, orientation: VideoOrientation::default(), bit_depth, color,
                         extra_data: if tr.codec == WebmCodec::Av1 {
                             makepad_mp4_index::parse_av1c(&tr.codec_private).map(|av1| av1.config_obus).unwrap_or_default()
@@ -1048,7 +1105,7 @@ impl SourceBufferState {
                 WebmCodec::Vorbis => TrackConfig::audio(
                     AudioCodecKind::Vorbis, tr.sampling_frequency.max(8_000), tr.channels.max(1), tr.codec_private,
                 ),
-                WebmCodec::Vp8 | WebmCodec::Other => continue,
+                WebmCodec::Other => continue,
             };
             self.configure_track(tr.track_number, cfg);
         }
@@ -1320,11 +1377,15 @@ pub fn coded_frame_to_video_packet(frame: &CodedFrame, cfg: Option<&VideoCodecCo
     }
 }
 
+pub(crate) fn opus_packet_duration_ns(bytes: &[u8]) -> Option<i64> {
+    makepad_opus::packet::duration(bytes).ok().map(|samples| i64::from(samples) * NS_PER_SEC / 48_000)
+}
+
 fn coded_frame_to_audio_packet(frame: &CodedFrame, cfg: Option<&TrackConfig>) -> EncodedAudioPacket {
     // WebM can omit both BlockDuration and DefaultDuration. Give the decoder
     // the Opus packet's duration for input credit without changing MSE ranges.
     let duration_ns = if frame.duration_ns == 0 && matches!(cfg, Some(TrackConfig::Audio(c)) if c.codec == AudioCodecKind::Opus) {
-        makepad_opus::packet::duration(&frame.bytes).map_or(0, |samples| i64::from(samples) * NS_PER_SEC / 48_000)
+        opus_packet_duration_ns(&frame.bytes).unwrap_or(0)
     } else { frame.duration_ns };
     EncodedAudioPacket {
         pts_ns: frame.pts_ns, duration_ns,
@@ -2076,7 +2137,7 @@ fn webm_color_space(c: WebmColor, width: u32, height: u32) -> VideoColorSpace {
     VideoColorSpace::from_h273(u16::from(c.primaries), u16::from(c.transfer), u16::from(c.matrix_coefficients), c.range == 2, width, height)
 }
 
-fn parse_opus_head_meta(codec_private: &[u8], codec_delay_ns: u64) -> (u32, i16) {
+pub(crate) fn parse_opus_head_meta(codec_private: &[u8], codec_delay_ns: u64) -> (u32, i16) {
     if codec_private.len() >= 18 && &codec_private[0..8] == b"OpusHead" {
         return (
             u32::from(u16::from_le_bytes([codec_private[10], codec_private[11]])),
@@ -2168,6 +2229,31 @@ mod tests {
         let (key, _, changed) = sb.video_track.as_mut().unwrap().1.pop_for_decode().unwrap();
         assert!(key.is_keyframe && changed);
         assert_eq!((key.config_gen, key.pts_ns), (2, 2 * NS_PER_SEC));
+    }
+
+    #[test]
+    fn configuration_splice_keeps_each_gop_in_its_own_decode_order() {
+        let frame = |config_gen, dts: i64, pts, is_keyframe| CodedFrame {
+            dts_ns: dts * NS_PER_SEC, config_gen, is_keyframe, ..audio_frame(pts)
+        };
+        let mut track = TrackBuffer::new(1000);
+        track.append_frames(vec![frame(1, 0, 0, true), frame(1, 1, 1, false),
+            frame(1, 2, 2, false), frame(1, 3, 3, false)], 0, 0, i64::MAX, 0).unwrap();
+        // The second group's key presents at 3 but decodes at 1. Its predicted
+        // pictures must stay together, after all retained pictures of group 1.
+        track.append_frames(vec![frame(2, 1, 3, true), frame(2, 2, 5, false)], 0, 0, i64::MAX, 0).unwrap();
+        let original = track.clone();
+        track.append_frames(vec![frame(2, 3, 4, false)], 0, 0, i64::MAX, 0).unwrap();
+        assert_eq!(original.resume_in(&track.frames, 3), 3);
+        assert_eq!(original.resume_in(&track.frames, 4), 4);
+        for expected in [(1, 0, 0), (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 5), (2, 3, 4)] {
+            let (packet, _, changed) = track.pop_for_decode().unwrap();
+            assert_eq!((packet.config_gen, packet.dts_ns / NS_PER_SEC, packet.pts_ns / NS_PER_SEC), expected);
+            assert_eq!(changed, packet.is_keyframe);
+        }
+        assert!(track.is_exhausted());
+        track.seek_to(4 * NS_PER_SEC);
+        assert_eq!(track.pop_for_decode().unwrap().0.pts_ns, 3 * NS_PER_SEC);
     }
 
     #[test]

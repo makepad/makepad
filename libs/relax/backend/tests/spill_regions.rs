@@ -30,8 +30,7 @@ const W: IntTy = IntTy { bits: 64, signed: false };
 const K: usize = 34;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(n, seed): acc[k] = seed + k; i = 0; while i < n { body } ; fold.
@@ -41,8 +40,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(diamond: bool, live_after: bool, step: i64) -> Func {
     let mut f = Func::new("spill_regions".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let b0 = f.block();
     let b1 = f.block();
     let b2 = f.block();
@@ -97,7 +96,7 @@ fn build(diamond: bool, live_after: bool, step: i64) -> Func {
     if live_after {
         push(&mut f, b3, Inst::IBin(IOp::Add, W, r, r, i));
     }
-    f.blocks[b3 as usize].term = Term::Ret(vec![r]);
+    f.blocks[b3 as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }
@@ -167,8 +166,8 @@ const T: usize = 40;
 fn build_burst(live_after: bool, step: i64) -> Func {
     let mut f = Func::new("spill_burst".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3, b4, b5) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let (acc, i, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::Mov(acc, seed));
@@ -202,7 +201,7 @@ fn build_burst(live_after: bool, step: i64) -> Func {
     if live_after {
         push(&mut f, b4, Inst::IBin(IOp::Add, W, acc, acc, i));
     }
-    f.blocks[b4 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b4 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }

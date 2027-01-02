@@ -132,12 +132,6 @@ fn install_performance(vm: &mut Vm, h: &mut WebHost) {
     let perf_proto = h.proto(vm, "Performance");
     let perf_val = h.alloc_with_proto(vm, HostClass::EventTargetObj, perf_proto, perf_id, Vec::new());
 
-    accessor(vm, perf_proto, "timeOrigin", Some(|cx, t, _| {
-        check_receiver(cx, t)?;
-        let (vm, h) = host_parts(cx)?;
-        let offset = h.sub.wiz.perf.origin_offset(receiver_realm(vm, h, t));
-        Ok(JsValue::number(h.clock.time_origin_ms() + offset))
-    }), None);
     method(vm, perf_proto, "now", 0, |cx, t, _| {
         check_receiver(cx, t)?;
         with_host(cx, |vm, h| Ok(JsValue::number(now_in(h, receiver_realm(vm, h, t)))))
@@ -156,11 +150,20 @@ fn leave_pip(h: &mut WebHost) {
 fn install_fullscreen_and_pip(vm: &mut Vm, h: &mut WebHost) {
     define_interface(vm, h, "PictureInPictureWindow", "EventTarget", illegal);
     let doc = h.proto(vm, "Document");
+    let lenient: makepad_js::NativeCallback = |cx, t, _| with_host(cx, |vm, h| {
+        h.document_receiver(vm, t).map(|_| JsValue::UNDEFINED)
+    });
+    accessor(vm, doc, "fullscreen", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
+        Ok(JsValue::from_bool(h.media.fullscreen_element.is_some_and(|n| h.owner_document(n) == doc)))
+    })), Some(lenient));
     for name in ["fullscreenElement", "webkitFullscreenElement", "webkitCurrentFullScreenElement"] {
         accessor(vm, doc, name, Some(|cx, t, _| with_host(cx, |vm, h| {
-            h.document_receiver(vm, t)?;
-            Ok(h.media.fullscreen_element.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)))
-        })), None);
+            let doc = h.document_receiver(vm, t)?;
+            let current = h.media.fullscreen_element.filter(|&n| h.owner_document(n) == doc)
+                .map(|n| h.page.dom.retarget(n, doc));
+            Ok(current.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)))
+        })), (name == "fullscreenElement").then_some(lenient));
     }
     for name in ["exitFullscreen", "webkitExitFullscreen", "webkitCancelFullScreen"] {
         method(vm, doc, name, 0, exit_fullscreen);
@@ -238,14 +241,21 @@ fn request_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult
     Capability::run(cx, |cx| {
         let (vm, h, n) = node_parts(cx, t)?;
         let doc = h.owner_document(n);
-        if !h.page.dom.is_connected(doc, n) || !h.is_active_doc(doc) { return Err(vm.type_error("Element is not connected")); }
-        if !h.policy_allows(doc, "fullscreen") { return Err(vm.type_error("Fullscreen blocked by permissions policy")); }
+        if !h.is_active_doc(doc) { return Err(vm.type_error("Document is not fully active")); }
+        if !h.page.dom.is_connected(doc, n) {
+            h.media_playback.pending_node_events.push_back((doc, "fullscreenerror"));
+            return Err(vm.type_error("Element is not connected"));
+        }
+        if !h.policy_allows(doc, "fullscreen") {
+            h.media_playback.pending_node_events.push_back((n, "fullscreenerror"));
+            return Err(vm.type_error("Fullscreen blocked by permissions policy"));
+        }
         if h.media.fullscreen_element.replace(n) != Some(n) {
             h.dirty.style = true;
             h.dirty.layout = true;
             h.dirty.paint = true;
         }
-        h.media_playback.pending_node_events.push_back((doc, "fullscreenchange"));
+        h.media_playback.pending_node_events.push_back((n, "fullscreenchange"));
         Ok(JsValue::UNDEFINED)
     })
 }
@@ -253,12 +263,13 @@ fn request_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult
 fn exit_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     Capability::run(cx, |cx| {
         let (vm, h) = host_parts(cx)?;
-        h.document_receiver(vm, t)?;
-        if h.media.fullscreen_element.take().is_some() {
+        let doc = h.document_receiver(vm, t)?;
+        if let Some(n) = h.media.fullscreen_element.filter(|&n| h.owner_document(n) == doc) {
+            h.media.fullscreen_element = None;
             h.dirty.style = true;
             h.dirty.layout = true;
             h.dirty.paint = true;
-            h.media_playback.pending_node_events.push_back((h.page.doc, "fullscreenchange"));
+            h.media_playback.pending_node_events.push_back((n, "fullscreenchange"));
         }
         Ok(JsValue::UNDEFINED)
     })

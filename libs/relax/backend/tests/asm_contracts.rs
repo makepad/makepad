@@ -11,12 +11,13 @@ const R0: PReg = PReg::int(0);
 const R1: PReg = PReg::int(1);
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn asm(f: &mut Func, b: u32, block: &AsmBlock, args: Vec<VReg>, rets: Vec<VReg>) {
-    push(f, b, Inst::Call(Callee::Asm(Box::new(block.clone())), args, rets));
+    let asm = f.ops.new_asm(block.clone());
+    let call = f.ops.call(Callee::Asm(asm), args, rets);
+    push(f, b, call);
 }
 
 /// A `pure, nomem` block: one input, one output, in the first register.
@@ -27,7 +28,7 @@ fn pure(code: &[u8]) -> AsmBlock {
 /// The (block, code) of every asm call.
 fn asm_calls(f: &Func) -> Vec<(usize, Vec<u8>)> {
     f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().filter_map(move |i| match i {
-        Inst::Call(Callee::Asm(a), ..) => Some((bi, a.code.clone())),
+        _ if let Some(CallRef { callee: Callee::Asm(a), .. }) = f.ops.as_call(i) => Some((bi, f.ops.asm(a).code.clone())),
         _ => None,
     })).collect()
 }
@@ -38,8 +39,8 @@ fn asm_calls(f: &Func) -> Vec<(usize, Vec<u8>)> {
 fn pure_blocks_are_values_and_the_barrier_stays() {
     let mut f = Func::new("pure_asm".into(), 0);
     let (a, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, n];
-    f.rets = vec![Cls::I];
+    f.set_params([a, n]);
+    f.set_rets([Cls::I]);
     f.used_features |= IrFeature::InlineAsm.bit();
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let (y, y2, dead, other, z, i, c, one, s1, s2, s3) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
@@ -63,7 +64,7 @@ fn pure_blocks_are_values_and_the_barrier_stays() {
     push(&mut f, b[3], Inst::IBin(IOp::Add, U64, s1, y, y2));
     push(&mut f, b[3], Inst::IBin(IOp::Add, U64, s2, s1, z));
     push(&mut f, b[3], Inst::IBin(IOp::Add, U64, s3, s2, other));
-    f.blocks[b[3] as usize].term = Term::Ret(vec![s3]);
+    f.blocks[b[3] as usize].term = Term::Ret1(s3);
     f.verify().unwrap();
     let options = relax_session::Options::default();
     passes::local_cse(&options, &mut f);
@@ -85,10 +86,10 @@ fn pure_blocks_are_values_and_the_barrier_stays() {
 fn leaf_loop(leaf: &AsmBlock, unknown: bool) -> (Func, VReg, VReg) {
     let mut f = Func::new("asm_leaf_loop".into(), 0);
     let (p, q, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, q, n];
-    f.rets = vec![Cls::I];
-    f.noalias = vec![p, q];
-    f.deref = vec![(p, 16), (q, 8)];
+    f.set_params([p, q, n]);
+    f.set_rets([Cls::I]);
+    for v in [p, q] { f.mark(v, NOALIAS); }
+    f.set_deref(p, 16); f.set_deref(q, 8);
     f.used_features |= IrFeature::InlineAsm.bit();
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let (i, acc, c, x, w, t, one) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -101,14 +102,15 @@ fn leaf_loop(leaf: &AsmBlock, unknown: bool) -> (Func, VReg, VReg) {
     push(&mut f, b[2], Inst::Load(Mem::Int(8, false), w, q, 0));
     asm(&mut f, b[2], leaf, vec![p, q], vec![]);
     if unknown {
-        push(&mut f, b[2], Inst::Call(Callee::Fn(0), vec![], vec![]));
+        let call = f.ops.call(Callee::Fn(0), [], []);
+        push(&mut f, b[2], call);
     }
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, t, x, w));
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, acc, acc, t));
     push(&mut f, b[2], Inst::Iconst(one, 1));
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, i, i, one));
     f.blocks[b[2] as usize].term = Term::Jump(b[1]);
-    f.blocks[b[3] as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b[3] as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     (f, x, w)
 }

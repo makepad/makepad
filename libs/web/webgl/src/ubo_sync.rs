@@ -238,7 +238,7 @@ pub(crate) fn gl_fence_sync(cx: &mut JsContext<'_>, this: JsValue, args: &[JsVal
         let fence_id = ctx.next_fence_id;
         ctx.next_fence_id += 1;
         let _ = ctx.device.submit(&[GpuCommand::SignalFence(fence_id)]);
-        let id = ctx.alloc_res_id();
+        let id = ctx.reserve(ResKind::Sync);
         let created_turn = ctx.turn_id;
         ctx.syncs.insert(id, GlSync { fence_id, gpu_signaled: false, condition, flags, created_turn, deleted: false });
         let obj = make_res_obj(vm, bindings, ResKind::Sync, ctx.id, id);

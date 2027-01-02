@@ -162,6 +162,21 @@ script_mod! {
         }
 
         get_color: fn() {
+            // One test sets every special read apart, so the ordinary picture
+            // goes straight from its framing to its one filtered read.
+            if max(max(self.slice_mode.x, self.image_dim_w), abs(self.sample_mode)) > 0.0 {
+                return self.special_color()
+            }
+            let framed = self.pos * self.fit_scale + self.fit_pan
+            let off = abs(framed - vec2(0.5))
+            if max(off.x, off.y) > 0.5001 {
+                return self.letterbox_color
+            }
+            return self.image_texture.sample(framed * self.image_scale + self.image_pan)
+        }
+
+        // The sliced, turned and whole-texel pictures.
+        special_color: fn() -> vec4 {
             // A sliced picture maps every pixel through its nine parts and is never
             // framed: the widget only turns this on with the framing at rest.
             if self.slice_mode.x > 0.0 {
@@ -639,7 +654,7 @@ impl Widget for Image {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_src) {
+        if method == id!(set_src) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -667,7 +682,7 @@ impl Widget for Image {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(load_image_from_data_async) {
+        if method == id!(load_image_from_data_async) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {

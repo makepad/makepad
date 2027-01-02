@@ -2,17 +2,17 @@
 //! (`/std/<path>` to the JIT) and driver sources as keys `/drivers/<path>`. It rides as the
 //! boot image's RAM disk; the kernel mounts it from the initrd range the loader reports.
 //!
-//! Also the warm JIT cache's way in and out of a store: `populate_store` seeds `/cache/*` from
-//! a `jit-cache.pack`, and `export_warm_cache` reads one back out of a store image.
+//! Also the warm JIT cache's way in and out of a store: `populate_store` installs an `MKPPOOL3`
+//! archive or a CodeDB bundle, and `export_pool` and `export_codedb` read them back out of a
+//! store image.
 
 use crate::Result;
 use dho900_pkg::entries::{PoolArchive, RIGOL_TARGET};
-use dho900_pkg::jit_cache::{export_v2, import_v2, is_warm_key, ImportMode, ImportOutcome, JitCache, TableWriter,
-    CODEDB_DIR, POOL_DIR, V2_DEFAULT_CHUNK, V2_MAGIC};
-use makepad_os_core::jit_manifest::{fits_store_put, PoolApp, PoolKey, ReleaseQualification, POOL_SELECTOR_KEY};
-use makepad_os_core::mkpos_img::{inspect_pool_store, PoolState};
-use makepad_os_core::pool_wire::{NeverCancel, PoolError, PoolFile, PoolLease, PoolReader, SelectorV2, SELECTOR_LEN};
-use std::cell::RefCell;
+use dho900_pkg::jit_cache::{export_archive, install, CodeDb, Install, InstallOutcome, SlabsBundle, ARCHIVE_MAGIC, CODEDB_DIR,
+    RELEASE_DIR, RELEASE_SELECTOR_KEY};
+use makepad_os_core::jit_manifest::{fits_store_put, PoolApp, ReleaseQualification};
+use makepad_os_core::mkpos_img::{inspect_pool_store, put_codedb, PoolState};
+use makepad_os_core::pool_wire::{NeverCancel, SELECTOR_LEN};
 use makepad_os_core::gpt::{GptEntry, GptHeader};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::store::{
@@ -25,94 +25,37 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// What fills a new store's `/cache`.
 pub enum CacheSeed {
-    Legacy(JitCache),
+    CodeDb(CodeDb),
     Pool(PoolArchive),
 }
 
 impl CacheSeed {
-    pub fn decode(bytes: Vec<u8>, strict: bool) -> Result<Self> {
-        if strict || bytes.starts_with(&V2_MAGIC) {
-            return PoolArchive::open(bytes, strict).map(Self::Pool);
-        }
-        let cache = JitCache::unpack(&bytes)?;
-        Self::check_table(&cache)?;
-        Ok(Self::Legacy(cache))
-    }
-
-    /// An MKPJCP01 table seeds sealed CodeDB generations only: the pool is MKPJCP02, and the
-    /// retired boot files and Relax stores are refused.
-    pub fn check_table(cache: &JitCache) -> Result<()> {
-        for (key, _) in cache.iter() {
-            if key.starts_with(POOL_DIR) { return Err("legacy cache cannot seed the v2 pool namespace".into()); }
-            if !is_warm_key(key) { return Err(format!("{key} is not a JIT cache key: only {CODEDB_DIR} is")); }
-        }
-        if cache.is_empty() { return Err(format!("the cache holds no {CODEDB_DIR} generation")); }
-        Ok(())
+    pub fn decode(bytes: Vec<u8>, receipts: &[ReleaseQualification], strict: bool) -> Result<Self> {
+        if strict || bytes.starts_with(&ARCHIVE_MAGIC) { return PoolArchive::open(bytes, receipts, strict).map(Self::Pool); }
+        if !receipts.is_empty() { return Err("a qualification belongs to an MKPPOOL3 archive".into()); }
+        CodeDb::open(bytes).map(Self::CodeDb)
     }
 
     pub fn summary(&self) -> String {
         match self {
-            Self::Legacy(c) => format!("{} /cache keys, {} bytes", c.len(), c.value_bytes()),
+            Self::CodeDb(db) => format!("{} /cache keys, {} bytes", db.len(), db.value_bytes()),
             Self::Pool(p) => p.summary(),
         }
     }
 }
 
-fn check_put(key: &str, len: u64) -> Result<()> {
-    if fits_store_put(key.as_bytes(), len) { Ok(()) } else { Err(format!("{key} ({len} bytes) exceeds one Store put")) }
+/// The store entries of a `slabs.bundle`, which must be of the archive in `cache`.
+pub fn slab_entries(slabs: Vec<u8>, cache: Option<&CacheSeed>) -> Result<Vec<(String, Vec<u8>)>> {
+    let Some(CacheSeed::Pool(pool)) = cache else { return Err("slabs need the MKPPOOL3 archive they were made from (--jit-cache)".into()) };
+    let slabs = SlabsBundle::open(slabs)?;
+    slabs.check_archive(pool.info())?;
+    Ok(slabs.files().into_iter().map(|(key, value)| (key, value.to_vec())).collect())
 }
 
-/// Bind a structurally verified archive to the same Merkle identity the
-/// receiver measures. A stored leaf table alone cannot establish that the
-/// supplied image actually contains all of the named bytes.
-pub fn check_pool_inputs(pool: &PoolArchive, jit: &[u8], std: &[u8], base: &[u8], commercial: Option<&[u8]>) -> Result<()> {
-    use dho900_pkg::entries::{check_elf_aarch64, unpack_jit};
-    use makepad_os_core::{
-        jit_manifest::{overlay_hasher, PackIdentity, SourcePacks, PoolSealInputs, POOL_PROFILE},
-        lz4_boot::{elf_merkle_sha256, is_mkplz4},
-        ota::{pool, Sha256},
-        store::GIT_EXTENT_FLAG_THIN_OVERLAY,
-    };
-
-    fn source(bytes: &[u8]) -> Result<PackIdentity> {
-        let h = GitPackExtentHeader::decode(bytes, bytes.len() as u64).map_err(|e| format!("git pack: {e:?}"))?;
-        if h.flags & GIT_EXTENT_FLAG_THIN_OVERLAY != 0 { return Err("pool requires a clean base pack".into()); }
-        let pack = &bytes[h.pack_offset as usize..][..h.pack_len as usize];
-        let idx = &bytes[h.idx_offset as usize..][..h.idx_len as usize];
-        let id = PackIdentity::from_header(&h, |off| bytes.get(off as usize..)?.first_chunk().copied())
-            .ok_or("missing git index trailer")?;
-        let (body, digest) = pack.split_last_chunk::<20>().ok_or("missing git pack trailer")?;
-        if crate::sha1::sha1(body) != *digest || digest[..] != id.idx_trailer[..20]
-            || crate::sha1::sha1(&idx[..idx.len() - 20]) != id.idx_trailer[20..] {
-            return Err("git pack or index checksum mismatch".into());
-        }
-        Ok(id)
-    }
-
-    let app = pool.primary(commercial.is_some())?;
-    check_put("/sys/makepad-jit.elf", jit.len() as u64)?;
-    let raw;
-    let elf = if is_mkplz4(jit) { raw = unpack_jit(jit)?; &raw[..] } else { jit };
-    check_elf_aarch64(elf)?;
-    let bundle = Bundle::parse(std).map_err(|e| format!("std bundle: {e:?}"))?;
-    let mut hash = Sha256::new();
-    hash.update(b"relax-std-tree-v1\0");
-    for i in 0..bundle.len() {
-        for field in [bundle.path(i), bundle.data(i)] {
-            hash.update(&(field.len() as u64).to_le_bytes());
-            hash.update(field);
-        }
-    }
-    let inputs = PoolSealInputs {
-        app: app.id(), target: RIGOL_TARGET, profile: POOL_PROFILE, cpu_features: 0,
-        packs: SourcePacks { base: source(base)?, commercial: commercial.map(source).transpose()?, apps: None },
-        overlay_diff_sha256: overlay_hasher().finalize(), std_digest: &dho900_pkg::hex(&hash.finalize()),
-        binary: elf_merkle_sha256(elf), cfgs: &[], codegen_id: [0; 16], front_id: [0; 16],
-        codegen_opts_hash: 0, host_abi: [0; 32],
-    };
-    pool::preflight_each(pool.bytes(), &mut vec![0; 64 << 10], |index| Ok(inputs.check_pristine_index(index)?))
-        .map(drop).map_err(|e| e.to_string())
+fn check_put(key: &str, len: u64) -> Result<()> {
+    if fits_store_put(key.as_bytes(), len) { Ok(()) } else { Err(format!("{key} ({len} bytes) exceeds one Store put")) }
 }
 
 /// A block device in a `Vec`.
@@ -264,7 +207,7 @@ pub fn build(blocks: u64, std: &[(String, Vec<u8>)], drivers: &[(String, Vec<u8>
 }
 
 /// Formats a store of `blocks` blocks and fills it with `/std` bundle, `/drivers/*`, and arbitrary
-/// `(key, data)` KV entries (e.g. `/sys/makepad-jit.elf`, `/apps/dso/...`).
+/// `(key, data)` KV entries (e.g. `/sys/makepad-relax.elf`, `/apps/dso/...`).
 pub fn build_with_kv(
     blocks: u64,
     std: &[(String, Vec<u8>)],
@@ -286,6 +229,11 @@ pub fn build_with_git_packs(
     build_seeded(blocks, std, drivers, extra_kv, git_pack, commercial_git_pack, None)
 }
 
+/// Whether a store with these files is for its owner's eyes only.
+pub fn holds_key(files: &[(String, Vec<u8>)]) -> bool {
+    files.iter().any(|(key, _)| matches!(key.as_str(), "/etc/ota.key" | "/secrets/ota.key" | "/sys/ota_key"))
+}
+
 /// Publish only after the new Store has been flushed and remounted. Keep the
 /// unallocated part of a large image sparse, as for the USB store partition.
 pub fn write_seeded(
@@ -299,7 +247,7 @@ pub fn write_seeded(
     cache: &CacheSeed,
 ) -> Result<StoreSummary> {
     let len = blocks.checked_mul(STORE_BLOCK_SIZE as u64).ok_or("store size overflow")?;
-    let private = extra_kv.iter().any(|(key, _)| key == "/sys/ota_key");
+    let private = holds_key(extra_kv);
     let bundle = (!std.is_empty()).then(|| encode_std_bundle(std)).transpose()?;
     crate::write_image(path, len, private, |file| {
         let disk = FileDisk { file, base: 0, blocks };
@@ -352,9 +300,9 @@ pub(crate) fn populate_store<D: BlockDevice>(
     let blocks = device.block_count();
     let pool_app = if let Some(CacheSeed::Pool(pool)) = jit_cache {
         if pool.payload_blocks() > blocks { return Err("pool exceeds store capacity".into()); }
-        check_put(POOL_SELECTOR_KEY, SELECTOR_LEN as u64)?;
+        check_put(RELEASE_SELECTOR_KEY, SELECTOR_LEN as u64)?;
         for (key, data) in extra_kv {
-            if key.starts_with("/cache/code/") { return Err(format!("{key} conflicts with the pool seed")); }
+            if key.starts_with(RELEASE_DIR) { return Err(format!("{key} conflicts with the archive")); }
             check_put(key, data.len() as u64)?;
         }
         for (path, data) in drivers { check_put(&format!("/drivers/{path}"), data.len() as u64)?; }
@@ -400,21 +348,20 @@ pub(crate) fn populate_store<D: BlockDevice>(
         }
         store.commit().map_err(|e| format!("commit git pack {id:#x}: {e:?}"))?;
     }
-    if let Some(CacheSeed::Legacy(cache)) = jit_cache {
-        cache.unpack_selector_last(|key, data| {
-            summary.cache_keys += 1;
-            store.put_kv(key.as_bytes(), data).map_err(|e| format!("{key} ({} bytes): {e:?}", data.len()))
-        })?;
+    if let Some(CacheSeed::CodeDb(db)) = jit_cache {
+        put_codedb(&mut store, db).map_err(|e| format!("put CodeDB: {e:?}"))?;
+        summary.cache_keys = db.len();
     }
     let mut published = None;
     if let Some(CacheSeed::Pool(pool)) = jit_cache {
         let before = store.kv_count();
         // The fresh Store already holds the boot inputs. Formatting it again
         // with seed_pool_cache_store would discard them.
-        let outcome = import_v2(&mut store, pool.bytes(), RIGOL_TARGET, ImportMode::Replace { expected: None },
-            &mut vec![0; 64 << 10], &NeverCancel).map_err(|e| format!("seed MKPJCP02: {e}"))?;
-        let ImportOutcome::Committed { selector, .. } = outcome else {
-            return Err("pool selector commit was not confirmed".into());
+        let how = Install { trusted: Some(pool.root()), len: Some(pool.bytes().len() as u64), ..Install::new(RIGOL_TARGET) };
+        let outcome = install(&mut store, pool.bytes(), how, &mut vec![0; 64 << 10], &NeverCancel)
+            .map_err(|e| format!("install MKPPOOL3: {e}"))?;
+        let InstallOutcome::Committed { selector, .. } = outcome else {
+            return Err("archive selector commit was not confirmed".into());
         };
         published = Some(selector.current);
         summary.cache_keys = (store.kv_count() - before) as usize;
@@ -464,25 +411,27 @@ fn store_region(file: &mut File) -> Result<(u64, u64)> {
 }
 
 /// The CodeDB generations of the store in `image` (a raw store image such as an internal
-/// `makepad_store.img`, or a stick image from `usb-make`), as a `jit-cache.pack` table. The pool
-/// leaves as MKPJCP02 (`export_pool`). Reads only.
-pub fn export_warm_cache(image: &Path) -> Result<Vec<u8>> {
-    export_cache(image, |_| Ok(()))
+/// `makepad_store.img`, or a stick image from `usb-make`). With `release`, the image must be a
+/// trusted reference boot of those exact inputs, including sparse packs at the same commit.
+/// Reads only.
+pub fn export_codedb(image: &Path, release: Option<&[dho900_pkg::pkg::Input]>) -> Result<CodeDb> {
+    with_image(image, false, |store| {
+        if let Some(inputs) = release { check_reference(store, |name| input(inputs, name))?; }
+        read_codedb(store)
+    })
 }
 
-/// Read the CodeDB generations of a trusted reference boot of this release. Compare the actual
-/// inputs, including sparse packs at the same commit, in bounded chunks.
-pub fn release_cache(image: &Path, inputs: &[dho900_pkg::pkg::Input]) -> Result<JitCache> {
-    let data = |name: &str| inputs.iter().find(|i| i.name == name).map(|i| i.data.as_slice());
-    JitCache::decode(export_cache(image, |store| check_reference(store, data))?)
+fn input<'a>(inputs: &'a [dho900_pkg::pkg::Input], name: &str) -> Option<&'a [u8]> {
+    inputs.iter().find(|i| i.name == name).map(|i| i.data.as_slice())
 }
 
 fn check_reference<'a>(store: &mut Store<'_, FileDisk<'_>>, data: impl Fn(&str) -> Option<&'a [u8]>) -> Result<()> {
     use dho900_pkg::pkg::names;
-    use makepad_os_core::store::KvChunk;
+    use makepad_os_core::{self_update::installed_resident_key, store::KvChunk};
     let mut buf = vec![0; 64 * STORE_BLOCK_SIZE];
     let jit = data(names::JIT_ELF).ok_or("missing JIT")?;
-    let mut cur = store.open_kv_read(b"/sys/makepad-jit.elf").map_err(|e| format!("open JIT: {e:?}"))?;
+    let key = installed_resident_key(store).map_err(|e| format!("find JIT: {e:?}"))?;
+    let mut cur = store.open_kv_read(key).map_err(|e| format!("open JIT: {e:?}"))?;
     if cur.len() != jit.len() { return Err("different JIT image".into()); }
     loop {
         match store.read_kv_chunk(&mut cur, &mut buf).map_err(|e| format!("read JIT: {e:?}"))? {
@@ -529,48 +478,13 @@ fn with_image<T>(image: &Path, pool: bool, read: impl FnOnce(&mut Store<'_, File
     read(&mut store).map_err(what)
 }
 
-/// The offline image stays locked and mounted read-only for the entire lease.
-/// No writer or collector can run on this mount, even for unopened cold packs.
-struct ImagePool<'a, 'b, 'c>(RefCell<&'a mut Store<'b, FileDisk<'c>>>);
-struct ImageLease(SelectorV2);
-
-impl PoolLease for ImageLease {
-    fn selector(&self) -> &SelectorV2 { &self.0 }
-}
-
-impl PoolReader for ImagePool<'_, '_, '_> {
-    type Lease = ImageLease;
-
-    fn pin_generation(&self) -> std::result::Result<Option<ImageLease>, PoolError> {
-        let mut bytes = [0; SELECTOR_LEN];
-        match self.0.borrow_mut().get_kv(POOL_SELECTOR_KEY.as_bytes(), &mut bytes) {
-            Err(HalError::NotFound) => Ok(None),
-            Ok(SELECTOR_LEN) => Ok(Some(ImageLease(SelectorV2::decode(&bytes)?))),
-            _ => Err(PoolError::Io),
-        }
-    }
-
-    fn file_len(&self, _: &ImageLease, file: PoolFile) -> std::result::Result<u64, PoolError> {
-        self.0.borrow_mut().snapshot_kv(PoolKey::of(file).as_bytes())
-            .map(|s| u64::from(s.byte_len)).map_err(|_| PoolError::Io)
-    }
-
-    fn read_at(&self, _: &ImageLease, file: PoolFile, off: u64, out: &mut [u8]) -> std::result::Result<(), PoolError> {
-        let mut store = self.0.borrow_mut();
-        let snapshot = store.snapshot_kv(PoolKey::of(file).as_bytes()).map_err(|_| PoolError::Io)?;
-        match store.read_snapshot(&snapshot, off, out) {
-            Ok(n) if n == out.len() => Ok(()),
-            _ => Err(PoolError::Io),
-        }
-    }
-}
-
-/// Export the selected closure only. Launch receipts come from the trusted
-/// reference boot, never from a guessed Store key or an inferred cache hit.
+/// The archive installed in a store image, as it was written there. What the device compiled and
+/// recorded itself stays behind. Launch receipts come from the trusted reference boot, never from
+/// a guessed Store key or an inferred cache hit.
 pub fn export_pool(image: &Path, receipts: &[ReleaseQualification], release: Option<&[dho900_pkg::pkg::Input]>) -> Result<PoolArchive> {
     with_image(image, true, |store| {
         if let Some(inputs) = release {
-            check_reference(store, |name| inputs.iter().find(|i| i.name == name).map(|i| i.data.as_slice()))?;
+            check_reference(store, |name| input(inputs, name))?;
             for prefix in ["/src/", "/overlay/src/", "/overlay/deleted/", "/git/packs/manifest.bin"] {
                 let mut dirty = false;
                 store.for_each_kv(prefix.as_bytes(), |r| dirty |= r.flags & KV_FLAG_TOMBSTONE == 0)
@@ -578,11 +492,9 @@ pub fn export_pool(image: &Path, receipts: &[ReleaseQualification], release: Opt
                 if dirty { return Err(format!("local edits or source deltas at {prefix}")); }
             }
         }
-        let reader = ImagePool(RefCell::new(store));
-        let lease = reader.pin_generation().map_err(|e| e.to_string())?.ok_or("no MKPJIT02 selector")?;
-        let bytes = export_v2(&reader, &lease, lease.selector().current, receipts, V2_DEFAULT_CHUNK, Vec::new(), &NeverCancel)
-            .map_err(|e| format!("export MKPJCP02: {e}"))?;
-        PoolArchive::open(bytes, release.is_some())
+        let (_, bytes) = export_archive(store, RIGOL_TARGET, &mut vec![0; 64 << 10], &NeverCancel)
+            .map_err(|e| format!("export MKPPOOL3: {e}"))?.ok_or("the store has no installed MKPPOOL3 archive")?;
+        PoolArchive::open(bytes, receipts, release.is_some())
     })
 }
 
@@ -613,34 +525,23 @@ pub fn export_cohorts(image: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     })
 }
 
-fn export_cache(image: &Path, check: impl FnOnce(&mut Store<'_, FileDisk<'_>>) -> Result<()>) -> Result<Vec<u8>> {
-    with_image(image, false, |store| {
-        check(store)?;
-        export_legacy(store)
-    })
-}
-
-fn export_legacy(store: &mut Store<'_, FileDisk<'_>>) -> Result<Vec<u8>> {
+fn read_codedb(store: &mut Store<'_, FileDisk<'_>>) -> Result<CodeDb> {
     let mut keys = Vec::new();
     store.for_each_kv(CODEDB_DIR.as_bytes(), |rec| {
-        let key = std::str::from_utf8(rec.key()).unwrap_or_default();
-        if rec.flags & KV_FLAG_TOMBSTONE == 0 && is_warm_key(key) {
-            keys.push((key.to_string(), rec.byte_len as usize));
+        if rec.flags & KV_FLAG_TOMBSTONE == 0 {
+            keys.push((String::from_utf8_lossy(rec.key()).into_owned(), rec.byte_len as usize));
         }
     }).map_err(|e| format!("list {CODEDB_DIR}: {e:?}"))?;
-    keys.sort_unstable();
-    if keys.is_empty() {
-        return Err(format!("the store holds no warm JIT cache (no {CODEDB_DIR} generation)"));
-    }
-    let mut table = TableWriter::default();
-    for (key, len) in &keys {
-        table.push_with(key, *len, |out| match store.get_kv(key.as_bytes(), out) {
-            Ok(n) if n == *len => Ok(()),
-            Ok(n) => Err(format!("read {n} of {len} bytes")),
-            Err(e) => Err(format!("{e:?}")),
-        })?;
-    }
-    table.finish()
+    if keys.is_empty() { return Err(format!("the store holds no warm JIT cache (no {CODEDB_DIR} generation)")); }
+    let files = keys.into_iter().map(|(key, len)| {
+        let mut value = vec![0; len];
+        match store.get_kv(key.as_bytes(), &mut value) {
+            Ok(n) if n == len => Ok((key, value)),
+            Ok(n) => Err(format!("{key}: read {n} of {len} bytes")),
+            Err(e) => Err(format!("{key}: {e:?}")),
+        }
+    }).collect::<Result<Vec<_>>>()?;
+    CodeDb::open(CodeDb::encode(&files)?)
 }
 
 /// Keep the store's flat driver namespace when packing the OS source tree.
@@ -713,7 +614,7 @@ mod tests {
 
     #[test]
     fn pool_put_counts_framing_and_key_bytes_without_wrapping() {
-        let key = "/cache/code/packs/11111111111111111111111111111111.pack";
+        let key = "/cache/release/11111111111111111111111111111111.v3";
         let limit = (128 << 20) - 4 - key.len() as u64;
         check_put(key, limit).unwrap();
         assert!(check_put(key, limit + 1).is_err());

@@ -23,7 +23,7 @@ fn network(status: &HardwareStatus) -> Vec<Row> {
             format!("IPv4 {}", link.ipv4)
         }));
     }
-    if let Some(on) = net.wifi_on {
+    if net.wifi_on.is_some() || net.ssid.is_some() {
         let mut note = match &net.ssid {
             Some(ssid) => format!("Joined {ssid}"),
             None => "Not joined to a network".to_string(),
@@ -31,7 +31,11 @@ fn network(status: &HardwareStatus) -> Vec<Row> {
         if let Some(signal) = net.signal_dbm {
             note.push_str(&format!(" \u{00b7} {signal} dBm"));
         }
-        rows.push(Row::new("Wi-Fi").note(note).control(Control::Switch(Switch::Wifi, on)));
+        let row = Row::new("Wi-Fi").note(note);
+        rows.push(match net.wifi_on {
+            Some(on) => row.control(Control::Switch(Switch::Wifi, on)),
+            None => row.pill("Connected", GREEN),
+        });
     }
     rows
 }

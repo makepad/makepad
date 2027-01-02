@@ -15,7 +15,7 @@
 //! versions, so calls pass through unchanged.
 
 use relax_backend::cabi::{self, ArgPlan, RetPlan};
-use relax_backend::rir::{Block, CArg, Callee, Cls, Cond, Conv, Func, IOp, Inst, Mem, Sym, SymClass, Term, VReg, U32, U64};
+use relax_backend::rir::{CallRef, any_ret, NOALIAS, BlockBuf, CArg, Callee, Cls, Cond, Conv, Func, IOp, Inst, InstSlab, Mem, Sym, SymClass, Term, VReg, U32, U64};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -52,7 +52,7 @@ pub fn cfg() -> Option<Cfg> {
 /// Rewrites `f` for W32 execution (see the module header). `sym_class`: the unit's class table.
 pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
     let n = f.blocks.len() as u32;
-    let pos0 = f.blocks.first().and_then(|b| b.pos.first().copied()).unwrap_or(0);
+    let pos0 = f.blocks.first().and_then(|b| b.pos().first()).unwrap_or(0);
     // Native C ABI lowering can make an aggregate's address on the native stack:
     // register pieces rebuilt by the prologue, incoming byval stack arguments,
     // and register-returned result buffers. Keep those addresses private to the
@@ -62,14 +62,14 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
     // (including register exhaustion), not an approximation based on size.
     let mut incoming = Vec::new();
     let mut outgoing = None;
-    if let Some(sig) = f.cabi.clone() {
+    if let Some(sig) = f.aux().cabi.clone() {
         let plan = cabi::plan(&sig, sig.conv.target());
         let first = usize::from(sig.ret.is_some());
         for (k, arg) in sig.args.iter().enumerate() {
             if let CArg::Agg(ag) = arg {
                 let p = f.params[first + k];
                 let native = f.vreg(Cls::I);
-                f.params[first + k] = native;
+                f.params[first + k] = native.into();
                 let slot = match &plan.args[k] {
                     ArgPlan::Parts(_) | ArgPlan::Stack(_, _) => Some(f.slot(ag.size, ag.align)),
                     ArgPlan::ByRef(_) => None,
@@ -81,7 +81,7 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
         if let Some(ag) = &sig.ret {
             let p = f.params[0];
             let native = f.vreg(Cls::I);
-            f.params[0] = native;
+            f.params[0] = native.into();
             if matches!(plan.ret, RetPlan::Parts(_)) {
                 let slot = f.slot(ag.size, ag.align);
                 outgoing = Some((native, slot, ag.size));
@@ -95,7 +95,7 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
     let mut offs = Vec::with_capacity(f.slots.len());
     let mut frame: u64 = 0;
     for s in &f.slots {
-        let a = s.align.max(1) as u64;
+        let a = s.align().max(1) as u64;
         frame = (frame + a - 1) / a * a;
         offs.push(frame);
         frame += s.size as u64;
@@ -103,7 +103,7 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
     let frame = (frame + 15) & !15;
     // a slot aligned above the stack pointer's 16: the frame's base is aligned down to the
     // largest such alignment, and the room that takes is reserved with it
-    let realign = f.slots.iter().map(|s| s.align as u64).max().filter(|&a| a > 16);
+    let realign = f.slots.iter().map(|s| s.align() as u64).max().filter(|&a| a > 16);
     let room = frame + realign.map_or(0, |a| a - 16);
     let has_frame = !f.slots.is_empty();
     let base = f.vreg(Cls::I);
@@ -111,16 +111,14 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
     let ssp0 = f.vreg(Cls::I);
     let nsp = f.vreg(Cls::I);
     // new block 0: the prologue; the old blocks shift by one
-    for b in f.blocks.iter_mut() {
-        b.term.map_succs(|t| t + 1);
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.term.map_succs(&mut f.ops, |t| t + 1);
     }
-    let mut b0 = Block { insts: Vec::new(), pos: Vec::new(), term: Term::Jump(1), term_pos: pos0, count: -1.0 };
-    let push0 = |b: &mut Block, i: Inst| {
-        b.insts.push(i);
-        b.pos.push(pos0);
-    };
+    let mut b0 = BlockBuf { insts: Vec::new(), pos: Vec::new(), term: Term::Jump(1), term_pos: pos0, count: -1.0 };
+    let push0 = |b: &mut BlockBuf, i: Inst| b.push(i, pos0);
     push0(&mut b0, Inst::Iconst(base, c.base as i64));
-    let mut extra: Vec<Block> = Vec::new();
+    let mut extra: Vec<BlockBuf> = Vec::new();
     if has_frame {
         let lim = f.vreg(Cls::I);
         let need = f.vreg(Cls::I);
@@ -143,15 +141,15 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
         let cont = n + 2;
         b0.term = Term::Branch(short, slow, cont);
         let got = f.vreg(Cls::I);
-        let mut insts = vec![Inst::Iconst(fr, room as i64), Inst::Call(Callee::Host(c.grow), vec![fr], vec![got])];
+        let mut insts = vec![Inst::Iconst(fr, room as i64), f.ops.call(Callee::Host(c.grow), [fr], [got])];
         if let Some(a) = realign {
             let up = f.vreg(Cls::I);
             insts.extend([Inst::IBinI(IOp::Add, U64, up, got, a as i64 - 1), Inst::IBinI(IOp::And, U64, nsp, up, -(a as i64))]);
         } else {
             insts.push(Inst::Mov(nsp, got));
         }
-        extra.push(Block { pos: vec![pos0; insts.len()], insts, term: Term::Jump(cont), term_pos: pos0, count: -1.0 });
-        extra.push(Block { insts: vec![Inst::Store(Mem::Int(8, false), t_ss, 0, nsp)], pos: vec![pos0], term: Term::Jump(1), term_pos: pos0, count: -1.0 });
+        extra.push(BlockBuf { pos: vec![pos0; insts.len()], insts, term: Term::Jump(cont), term_pos: pos0, count: -1.0 });
+        extra.push(BlockBuf { insts: vec![Inst::Store(Mem::Int(8, false), t_ss, 0, nsp)], pos: vec![pos0], term: Term::Jump(1), term_pos: pos0, count: -1.0 });
     }
     // These copies deliberately use full native addresses and are not passed
     // through the body-access masking below. No native-stack pointer reaches
@@ -168,20 +166,19 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
         } else {
             native
         };
-        push0(entry, Inst::Conv(Conv::IntToInt(U32), p, address));
+        push0(entry, Inst::Conv(Conv::IntToInt(U32), p.vreg, address));
     }
     let blocks = std::mem::take(&mut f.blocks);
-    let mut out: Vec<Block> = Vec::with_capacity(blocks.len() + 3);
+    let mut out = InstSlab::default();
     out.push(b0);
-    for b in blocks {
+    for b in &blocks {
         let mut insts = Vec::with_capacity(b.insts.len() * 2);
         let mut pos = Vec::with_capacity(b.insts.len() * 2);
         // masked bases of this block (until the vreg is written again)
         let mut cache: HashMap<u32, VReg> = HashMap::new();
-        for (k, inst) in b.insts.into_iter().enumerate() {
-            let p = b.pos.get(k).copied().unwrap_or(pos0);
+        for (&inst, p) in b.insts.iter().zip(b.pos()) {
             let mut defs: Vec<VReg> = Vec::new();
-            relax_backend::regalloc::for_defs(&inst, |d| defs.push(d));
+            relax_backend::regalloc::for_defs(&f.ops, &inst, |d| defs.push(d));
             let mut mask = |f: &mut Func, insts: &mut Vec<Inst>, pos: &mut Vec<u64>, v: VReg| -> VReg {
                 if let Some(&m) = cache.get(&v.0) {
                     return m;
@@ -307,11 +304,13 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
                     insts.push(Inst::Copy(dst, src, len));
                     pos.push(p);
                 }
-                Inst::Call(callee, mut args, rets) => {
+                _ if let Some(CallRef { callee, flags, args, rets }) = f.ops.as_call(&inst) => {
+                    let (mut args, rets) = (args.to_vec(), rets.to_vec());
                     // The backend reads/writes aggregate buffers while packing
                     // the native C ABI. Translate those implicit accesses too;
                     // scalar pointer arguments retain the web import offset ABI.
-                    if let Callee::CFn(_, sig) | Callee::CHost(_, sig) | Callee::CIndirect(_, sig) = &callee {
+                    if let Callee::CFn(_, sig) | Callee::CHost(_, sig) | Callee::CIndirect(_, sig) = callee {
+                        let sig = f.ops.csig(sig).clone();
                         let first = usize::from(sig.ret.is_some());
                         if first != 0 {
                             args[0] = mask(f, &mut insts, &mut pos, args[0]);
@@ -327,7 +326,7 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
                         Callee::CIndirect(v, sig) => Callee::CIndirect(mask(f, &mut insts, &mut pos, v), sig),
                         other => other,
                     };
-                    insts.push(Inst::Call(callee, args, rets));
+                    insts.push(f.ops.call_with(callee, flags, &args, &rets));
                     pos.push(p);
                 }
                 other => {
@@ -341,30 +340,30 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
         }
         // a return gives the shadow frame back
         if has_frame {
-            if let Term::Ret(_) = b.term {
+            if let any_ret!() = b.term {
                 if let Some((native, slot, size)) = outgoing {
                     let address = f.vreg(Cls::I);
                     insts.push(Inst::IBinI(IOp::Add, U64, address, nsp, offs[slot as usize] as i64));
-                    pos.push(b.term_pos);
+                    pos.push(b.term_pos());
                     insts.push(Inst::Copy(native, address, size));
-                    pos.push(b.term_pos);
+                    pos.push(b.term_pos());
                 }
                 insts.push(Inst::Store(Mem::Int(8, false), t_ss, 0, ssp0));
-                pos.push(b.term_pos);
+                pos.push(b.term_pos());
             }
         }
-        out.push(Block { insts, pos, term: b.term, term_pos: b.term_pos, count: -1.0 });
+        out.push(BlockBuf { insts, pos, term: b.term, term_pos: b.term_pos(), count: -1.0 });
     }
     out.extend(extra);
     f.blocks = out;
     f.slots.clear();
     // (the slots are gone into the shadow stack: no variable locations)
-    f.dbg.clear();
+    if let Some(a) = f.aux_if() { a.dbg.clear(); }
     // facts about the old (offset) values do not hold for native addresses
-    f.deref.clear();
-    f.noalias.clear();
-    f.withheld_noalias.clear();
-    f.verify().map_err(|e| format!("{}: web32 transform made invalid RIR: {}", f.name, e))
+    f.clear_derefs();
+    f.unmark_all(NOALIAS);
+    f.drop_withheld();
+    f.verify().map_err(|e| format!("{}: web32 transform made invalid RIR: {}", f.name(), e))
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.

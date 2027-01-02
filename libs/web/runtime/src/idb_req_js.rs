@@ -646,11 +646,11 @@ fn settled(cx: &mut JsContext, id: u64, task: u64, result: Result<Option<Request
     let Some(req) = request else { return Ok(()) };
     cx.root(req);
     in_window_of(cx, req, |cx| {
-        let value = with_host(cx, |vm, h| match result {
-            Ok(Some(value)) => idb_js::request_result(vm, h, req, value),
-            Err(e) => Err(error(vm, h, e)),
+        let value = match result {
+            Ok(Some(value)) => idb_js::request_result(cx, req, value),
+            Err(e) => with_host(cx, |vm, h| Err(error(vm, h, e))),
             Ok(None) => unreachable!("schema change with a request"),
-        });
+        };
         match value {
             Ok(v) => { done(cx.vm, req, v, JsValue::NULL); request_event(cx, id, req, None, None) }
             Err(JsException::Thrown(e)) => {
@@ -840,7 +840,8 @@ pub(crate) struct LiveCursor {
     current: Option<CursorRow>, indexed: bool, keys_only: bool, direction: CursorDirection, pending: bool,
 }
 
-pub(crate) fn cursor_result(vm: &mut Vm, h: &mut WebHost, req: JsValue, reply: CursorReply) -> JsResult<JsValue> {
+pub(crate) fn cursor_result(cx: &mut JsContext, req: JsValue, reply: CursorReply) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
     let CursorReply { id, opened, row, value } = reply;
     let obj = if let Some(CursorOptions { indexed, keys_only, direction }) = opened {
         if row.is_none() { return Ok(JsValue::NULL); }
@@ -861,7 +862,7 @@ pub(crate) fn cursor_result(vm: &mut Vm, h: &mut WebHost, req: JsValue, reply: C
     };
     let key = idb_js::key_to_js(vm, &row.key); slots(vm, obj)[3] = key;
     let pk = idb_js::key_to_js(vm, &row.primary_key); slots(vm, obj)[4] = pk;
-    if let Some(value) = value { let value = idb_js::value_to_js(vm, h, value)?; slots(vm, obj)[5] = value; }
+    if let Some(value) = value { let value = idb_js::value_to_js(cx, value)?; slots(cx.vm, obj)[5] = value; }
     Ok(obj)
 }
 /// The receiver check comes before any argument is converted.

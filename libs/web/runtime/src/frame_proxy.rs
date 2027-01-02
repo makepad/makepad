@@ -56,8 +56,54 @@ impl PristineObj {
 /// and global namespaces before any page script executes.
 pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
     let root_global = h.frames.root_global_or(vm);
+    let mut roots: Vec<ObjId> = h.bootstrap_root_protos().map(|(_, p)| p).chain(h.nav_slots.iter().filter_map(|v| v.as_obj())).collect();
+    let mut root_props = Vec::new();
+    for &key in &h.frames.intrinsic_keys {
+        if let Some((slot, flags)) = vm.get_own(root_global, key) {
+            root_props.push((key, slot, flags));
+            roots.extend(slot_objects(slot));
+        }
+    }
+    h.frames.pristine_root_props = root_props;
+    snapshot_from(vm, h, roots);
+}
+
+fn slot_objects(slot: SlotValue) -> impl Iterator<Item = ObjId> {
+    match slot {
+        SlotValue::Data(v) => [v.as_obj(), None],
+        SlotValue::Accessor { get, set } => [get, set],
+    }.into_iter().flatten()
+}
+
+/// Brings the snapshot up to date with the properties `late`, and what they lead to, once they
+/// are installed. Nothing of the page's may be in their place.
+pub(crate) fn snapshot_late(vm: &mut Vm, h: &mut WebHost, late: &[(ObjId, Atom)]) {
+    let root_global = h.frames.root_global_or(vm);
+    let mut roots: Vec<ObjId> = h.bootstrap_root_protos().map(|(_, p)| p).chain(h.nav_slots.iter().filter_map(|v| v.as_obj())).collect();
+    for &(holder, key) in late {
+        let props = if holder == root_global { &mut h.frames.pristine_root_props } else {
+            let Some(snapshot) = h.frames.pristine_objs.get_mut(&holder) else { continue };
+            &mut snapshot.props
+        };
+        let Some(at) = props.iter().position(|p| p.0 == key) else { continue };
+        match vm.get_own(holder, key) {
+            Some((slot, flags)) => {
+                props[at] = (key, slot, flags);
+                roots.extend(slot_objects(slot));
+            }
+            None => { props.remove(at); }
+        }
+    }
+    // Each installer named its globals again.
+    let (mut seen, props) = (HashSet::new(), &h.frames.pristine_root_props);
+    h.frames.intrinsic_keys.retain(|key| seen.insert(*key) && props.iter().any(|p| p.0 == *key));
+    snapshot_from(vm, h, roots);
+}
+
+/// Snapshots every object `roots` lead to that has none yet.
+fn snapshot_from(vm: &mut Vm, h: &mut WebHost, roots: Vec<ObjId>) {
     let stop: HashSet<ObjId> = [
-        root_global,
+        h.frames.root_global_or(vm),
         vm.realm.object_proto,
         vm.realm.function_proto,
         vm.realm.error_protos[0],
@@ -67,28 +113,8 @@ pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
     .into_iter()
     .chain(vm.object_proto(h.bootstrap_root_proto("Window")))
     .collect();
-
-    let mut objs: HashMap<ObjId, PristineObj> = HashMap::new();
-    let mut stack: Vec<(ObjId, usize)> = Vec::new();
-    stack.extend(h.bootstrap_root_protos().map(|(_, p)| (p, 0)));
-
-    stack.extend(h.nav_slots.iter().filter_map(|v| v.as_obj()).map(|o| (o, 0)));
-
-    let mut root_props = Vec::new();
-    for &key in &h.frames.intrinsic_keys {
-        if let Some((slot, flags)) = vm.get_own(root_global, key) {
-            root_props.push((key, slot, flags));
-            match slot {
-                SlotValue::Data(v) => {
-                    if let Some(o) = v.as_obj() { stack.push((o, 0)); }
-                }
-                SlotValue::Accessor { get, set } => {
-                    if let Some(g) = get { stack.push((g, 0)); }
-                    if let Some(s) = set { stack.push((s, 0)); }
-                }
-            }
-        }
-    }
+    let mut objs = std::mem::take(&mut h.frames.pristine_objs);
+    let mut stack: Vec<(ObjId, usize)> = roots.into_iter().map(|o| (o, 0)).collect();
 
     while let Some((src, depth)) = stack.pop() {
         if depth > 12 || stop.contains(&src) || objs.contains_key(&src) {
@@ -109,15 +135,7 @@ pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
         for key in vm.own_keys(src) {
             if let Some((slot, flags)) = vm.get_own(src, key) {
                 props.push((key, slot, flags));
-                match slot {
-                    SlotValue::Data(v) => {
-                        if let Some(o) = v.as_obj() { stack.push((o, depth + 1)); }
-                    }
-                    SlotValue::Accessor { get, set } => {
-                        if let Some(g) = get { stack.push((g, depth + 1)); }
-                        if let Some(s) = set { stack.push((s, depth + 1)); }
-                    }
-                }
+                stack.extend(slot_objects(slot).map(|o| (o, depth + 1)));
             }
         }
         let extensible = vm.heap.obj(src).extensible();
@@ -135,7 +153,6 @@ pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
         objs.insert(src, PristineObj { proto, props, extensible, host_internal });
     }
     h.frames.pristine_objs = objs;
-    h.frames.pristine_root_props = root_props;
 }
 
 /// Native functions use their own realm's document even when called from another window.
@@ -200,6 +217,15 @@ pub(crate) fn caller_context(vm: &Vm, h: &WebHost) -> Option<NodeId> {
     script_context(vm, h, false)
 }
 
+/// A callback that invokes a built-in directly has no new script frame.
+/// Its incumbent settings then come from the callback's registration.
+pub(crate) fn incumbent_document(vm: &Vm, h: &WebHost) -> Option<NodeId> {
+    if let Some((depth, Some(doc))) = h.events.callback_context {
+        if vm.frames.len() == depth { return h.page.dom.resolve(doc); }
+    }
+    context_doc(h, caller_context(vm, h))
+}
+
 /// The browsing context of the entry settings object: of the innermost running script, else of
 /// the function the host called.
 pub(crate) fn entry_context(vm: &Vm, h: &WebHost) -> Option<NodeId> {
@@ -208,7 +234,11 @@ pub(crate) fn entry_context(vm: &Vm, h: &WebHost) -> Option<NodeId> {
 
 fn script_context(vm: &Vm, h: &WebHost, entry: bool) -> Option<NodeId> {
     let running = if entry {
-        vm.frames.iter().rev().find(|f| vm.is_script_func(f.func)).or_else(|| vm.frames.first())
+        // Web IDL invokes a callback with a fresh entry settings object even
+        // when the dispatch itself was synchronous and script is on the stack.
+        let depth = h.events.callback_context.map_or(0, |(depth, _)| depth);
+        let frames = vm.frames.get(depth..).unwrap_or_default();
+        frames.iter().rev().find(|f| vm.is_script_func(f.func)).or_else(|| frames.first())
     } else {
         vm.frames.last()
     };
@@ -225,7 +255,7 @@ fn script_context(vm: &Vm, h: &WebHost, entry: bool) -> Option<NodeId> {
 /// The context that shows `doc`. Script of a document that another one replaced is in no context
 /// any more and keeps the origin it had: the document itself stands for it, which is the context
 /// of no window.
-fn doc_context(h: &WebHost, doc: NodeId) -> Option<NodeId> {
+pub(crate) fn doc_context(h: &WebHost, doc: NodeId) -> Option<NodeId> {
     if doc == h.page.doc { return None; }
     Some(h.frames.by_doc.get(&doc).copied().unwrap_or(doc))
 }
@@ -334,7 +364,9 @@ pub(crate) fn context_origin(h: &WebHost, ctx: Option<NodeId>) -> Option<Origin>
     match ctx {
         None => Some(h.page.origin.clone()),
         Some(iframe) => match h.frames.by_iframe.get(&iframe) {
-            Some(f) if !f.active => Some(f.origin.clone()),
+            // An ancestor may have navigated while a script still holds
+            // this child window. Its original origin stays authoritative.
+            Some(f) if !f.active || !h.is_active_doc(f.doc) => Some(f.origin.clone()),
             _ => latest_doc(h, ctx).map(|doc| h.document_origin(doc)),
         },
     }
@@ -1258,6 +1290,9 @@ pub(crate) fn get_ancestor_origins(cx: &mut JsContext<'_>, t: JsValue, _: &[JsVa
     if !contexts_same_origin_domain(h, caller, ctx) {
         return Err(security_error_in_caller(vm, h, "Blocked reading a cross-origin Location property"));
     }
+    // The list is an interface of IndexedDB's making.
+    crate::platform_subsystems::late::install(cx)?;
+    let (vm, h) = host_parts(cx)?;
     // One list per document, and another (empty) one once the frame is gone.
     let doc = context_doc(h, ctx).filter(|&d| h.is_active_doc(d));
     if let Some(&(_, list)) = h.frames.ancestor_lists.get(&ctx).filter(|(of, _)| *of == doc) {
@@ -1267,16 +1302,8 @@ pub(crate) fn get_ancestor_origins(cx: &mut JsContext<'_>, t: JsValue, _: &[JsVa
         .map_or_else(Vec::new, |f| f.ancestor_origins.iter()
             .map(|o| o.as_ref().map_or_else(|| "null".to_owned(), Origin::to_string)).collect());
     let values: Vec<JsValue> = origins.iter().map(|o| vm.new_string(o)).collect();
-    // `name_list` sorts, and this list is ordered nearest first: borrow only its class.
-    let class = crate::idb_js::name_list(vm, h, Vec::new()).as_obj().and_then(|o| vm.host_data(o))
-        .map(|(class, _)| class).ok_or_else(|| vm.type_error("DOMStringList is unavailable"))?;
     let proto = h.proto_for_realm(context_realm(h, ctx), "DOMStringList");
-    let list = vm.alloc_host_object(Some(proto), class, 0, values.clone());
-    vm.define_value(list, Atom::LENGTH, JsValue::number(values.len() as f64), PropFlags::NONE);
-    for (i, value) in values.into_iter().enumerate() {
-        let key = vm.atoms.intern(&i.to_string());
-        vm.define_value(list, key, value, PropFlags(PropFlags::ENUMERABLE));
-    }
+    let list = crate::idb_js::string_list(vm, h, proto, values);
     h.frames.ancestor_lists.insert(ctx, (doc, list));
     Ok(JsValue::from_obj(list))
 }
@@ -1339,18 +1366,24 @@ fn origin_of(cx: &mut JsContext<'_>, value: JsValue) -> JsResult<Option<Origin>>
     if let Some(text) = value.as_str_id() {
         return Ok(parse(cx.vm.str_of(text), None));
     }
-    let Some(obj) = value.as_obj() else { return Ok(None) };
-    let message = with_host(cx, |vm, h| {
-        if let Ok(origin) = this_origin(vm, h, value) { return Ok(Err(Some(origin))); }
+    if !value.is_object() { return Ok(None); }
+    with_host(cx, |vm, h| {
+        if let Ok(origin) = this_origin(vm, h, value) { return Ok(Some(origin)); }
         if let Some(ctx) = resolve_window_ctx(vm, h, value) {
             let caller = caller_context(vm, h);
-            return Ok(Err(context_origin(h, ctx).filter(|_| contexts_same_origin_domain(h, caller, ctx))));
+            return Ok(context_origin(h, ctx).filter(|_| contexts_same_origin_domain(h, caller, ctx)));
         }
         if let Some(id) = h.try_id(vm, value, HostClass::Url) {
-            return Ok(Err(h.host_urls.get(&id).map(Url::origin)));
+            return Ok(h.host_urls.get(&id).map(Url::origin));
         }
         if let Some(id) = h.try_id(vm, value, HostClass::Event) {
-            return Ok(Ok(h.live_events.get(&id).is_some_and(|e| e.trusted && e.event.event_type == "message")));
+            let origin = h.live_events.get(&id).filter(|e| e.trusted && e.event.event_type == "message")
+                .and_then(|e| e.message.as_ref()?.origin.as_str_id());
+            return Ok(match origin.map(|s| vm.str_of(s)) {
+                Some("null") => Some(Origin::opaque()),
+                Some(text) => parse(text, None),
+                None => None,
+            });
         }
         if let Ok(node) = h.node(vm, value, HostClass::Node) {
             let dom = &h.page.dom;
@@ -1360,23 +1393,10 @@ fn origin_of(cx: &mut JsContext<'_>, value: JsValue) -> JsResult<Option<Origin>>
             let href = link.then(|| crate::web_apis::svg_link(h, node)
                 .or_else(|| dom.get_attr(node, "xlink:href").map(str::to_owned))).flatten();
             let base = h.document_base(h.owner_document(node));
-            return Ok(Err(href.and_then(|href| parse(&href, Some(&base)))));
+            return Ok(href.and_then(|href| parse(&href, Some(&base))));
         }
-        Ok(Err(None))
-    })?;
-    match message {
-        Err(origin) => Ok(origin),
-        Ok(false) => Ok(None),
-        // A delivered `MessageEvent` carries its sender's serialized origin.
-        Ok(true) => {
-            let origin = own(cx.vm, obj, "origin");
-            Ok(match origin.as_str_id().map(|s| cx.vm.str_of(s)) {
-                Some("null") => Some(Origin::opaque()),
-                Some(text) => parse(text, None),
-                None => None,
-            })
-        }
-    }
+        Ok(None)
+    })
 }
 
 fn origin_from(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -1586,7 +1606,8 @@ pub(crate) fn ensure_isolated_realm(cx: &mut JsContext<'_>, origin: &Origin, ifr
             let realm0_win_props_proxy = vm.object_proto(h.bootstrap_root_proto("Window"));
             let r0_intrinsics = h.intrinsics.unwrap();
 
-            let time_origin = h.clock.coarsened_now();
+            let time_origin = h.frames.by_iframe.get(&iframe)
+                .map_or_else(|| h.clock.coarsened_now(), |frame| frame.timing.navigation_start_ms);
             let (realm_id, base_global) = vm.create_realm_id();
             vm.switch_realm(realm_id);
             let mark = vm.temp_roots.len();

@@ -67,6 +67,55 @@ fn styled_scrollbars_follow_scroll_offsets_in_both_lists() {
 }
 
 #[test]
+fn root_scrollbars_leave_the_ink_and_keep_compositor_scrolling() {
+    use makepad_web_css::{Direction, PropId};
+    use makepad_web_types::{DisplayItem, ScrollTrack};
+    let viewport = Size::new(60., 40.);
+    let page = |width: Option<&str>, color: Option<&str>, overflow, rtl| {
+        let mut html = ComputedStyle::default().anonymous_block();
+        html.box_style.overflow_y = overflow;
+        html.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::ScrollbarWidth, width.map(Into::into));
+        let inherited = std::sync::Arc::make_mut(&mut html.inherited);
+        if rtl { inherited.direction = Direction::Rtl; }
+        std::sync::Arc::make_mut(inherited.ext.get_or_insert_with(Default::default)).set_extra(PropId::ScrollbarColor, color.map(Into::into));
+        let mut content = ComputedStyle::default().anonymous_block();
+        content.box_style.height = LengthOrAuto::px(160.);
+        let root = LayoutInputNode::element(1, "html", html, vec![LayoutInputNode::element(2, "div", content, vec![])]);
+        compute_layout(&root, viewport, &mut FixedTextMeasurer)
+    };
+    for (width, color, overflow, rtl, thickness, track) in [
+        (None, None, Overflow::Visible, false, 0., ScrollTrack::Auto),
+        (Some("thin"), Some("red blue"), Overflow::Visible, false, 6., ScrollTrack::Auto),
+        (None, Some("red blue"), Overflow::Scroll, true, 12., ScrollTrack::Always),
+        (Some("none"), Some("red blue"), Overflow::Auto, false, 0., ScrollTrack::Never),
+        (Some("thin"), None, Overflow::Hidden, false, 6., ScrollTrack::Never),
+    ] {
+        let mut tree = page(width, color, overflow, rtl);
+        for y in [0., 30.] {
+            tree.viewport_scroll.y = y;
+            let full = build_display_list(&tree, viewport);
+            let window = build_display_list_windowed(&tree, &PaintIndex::build(&tree), viewport, Size::new(0., 100.));
+            assert!(window.can_compositor_shift() && window.can_shift_scroll(viewport, Point::new(0., y + 10.)), "{width:?} {color:?}");
+            for list in [&full, &window.list] {
+                assert!(!list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { .. })), "no bar among the page's ink");
+                let bars = list.scrollbars;
+                assert_eq!((bars.thickness, bars.tracks[1], bars.left, bars.colors.is_some()), (thickness, track, rtl, color.is_some()));
+                assert_eq!(bars.port(viewport), tree.viewport);
+                // A picture of the page still shows them, at the scroll of the list.
+                let x = if rtl { 2 } else { 58 };
+                let painted = thickness > 0. && track != ScrollTrack::Never;
+                let fb = rasterize_display_list(list, &Default::default());
+                let at = |y| fb.pixel(x, y);
+                if !painted { assert_eq!((at(1), at(38)), (Color::WHITE, Color::WHITE)); continue; }
+                let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+                assert_eq!((at(1), at(39)), (if y == 0. { red } else { blue }, blue));
+                assert_eq!(at(y as u32 / 4 + 5), red);
+            }
+        }
+    }
+}
+
+#[test]
 fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
     let mut children = Vec::new();
     let fixed_bs = BoxStyle { display: Display::Block, position: Position::Fixed, width: LengthOrAuto::px(200.0), height: LengthOrAuto::px(24.0), ..Default::default() }.with_pos(|g| g.z_index = Some(10)).with_paint(|g| g.background_color = Color::rgb(20, 40, 80));

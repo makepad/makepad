@@ -88,6 +88,9 @@ pub struct ParsedCert<'a> {
     pub san_ipv6: Vec<[u8; 16]>,
     pub permitted_dns: Vec<&'a str>,
     pub excluded_dns: Vec<&'a str>,
+    /// IP subtrees: an address and a mask, each of 4 or 16 bytes.
+    pub permitted_ips: Vec<&'a [u8]>,
+    pub excluded_ips: Vec<&'a [u8]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,7 +329,7 @@ fn parse_time(tag: u8, b: &[u8]) -> Result<u64, X509Error> {
     }
 }
 
-fn parse_extensions<'a>(ext_seq: &'a [u8], cert: &mut ParsedCert<'a>) -> Result<(), X509Error> {
+fn parse_extensions<'a>(ext_seq: &'a [u8], is_anchor: bool, cert: &mut ParsedCert<'a>) -> Result<(), X509Error> {
     let mut list = der_expect_exact(ext_seq, 0x30)?;
     while !list.is_empty() {
         let (_, ext, next) = der_expect(list, 0x30)?;
@@ -391,30 +394,43 @@ fn parse_extensions<'a>(ext_seq: &'a [u8], cert: &mut ParsedCert<'a>) -> Result<
                 }
             }
             OID_EXT_NAME_CONSTRAINTS => {
-                let mut seq = der_expect_exact(ext_val, 0x30)?;
-                while !seq.is_empty() {
-                    let (sub_tag, _, mut subtrees, next_sub) = der_read_strict(seq)?;
-                    seq = next_sub;
-                    let target = match sub_tag {
-                        0xA0 => &mut cert.permitted_dns,
-                        0xA1 => &mut cert.excluded_dns,
-                        _ => return Err(X509Error::MalformedDer),
-                    };
-                    while !subtrees.is_empty() {
-                        let (_, st, next_st) = der_expect(subtrees, 0x30)?;
-                        subtrees = next_st;
-                        let (base_tag, _, base_val, _) = der_read_strict(st)?;
-                        if base_tag == 0x82 {
-                            if let Ok(s) = core::str::from_utf8(base_val) {
-                                if s.is_ascii() { target.push(s); }
-                            }
-                        }
-                    }
-                }
+                // An anchor's own constraints are the root store's business.
+                parse_name_constraints(ext_val, critical && !is_anchor, cert)?;
             }
             OID_EXT_AKI | OID_EXT_SKI | OID_EXT_CERT_POLICIES => {}
             _ if critical => return Err(X509Error::UnrecognizedCriticalExtension),
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Constraints on DNS names and IP addresses are enforced. A `critical` one on any other kind of
+/// name must not pass unseen: it refuses the certificate.
+fn parse_name_constraints<'a>(ext_val: &'a [u8], critical: bool, cert: &mut ParsedCert<'a>) -> Result<(), X509Error> {
+    let mut seq = der_expect_exact(ext_val, 0x30)?;
+    while !seq.is_empty() {
+        let (sub_tag, _, mut subtrees, next_sub) = der_read_strict(seq)?;
+        seq = next_sub;
+        let (dns, ips) = match sub_tag {
+            0xA0 => (&mut cert.permitted_dns, &mut cert.permitted_ips),
+            0xA1 => (&mut cert.excluded_dns, &mut cert.excluded_ips),
+            _ => return Err(X509Error::MalformedDer),
+        };
+        while !subtrees.is_empty() {
+            let (_, st, next_st) = der_expect(subtrees, 0x30)?;
+            subtrees = next_st;
+            let (base_tag, _, base_val, _) = der_read_strict(st)?;
+            match base_tag {
+                0x82 => {
+                    let name = core::str::from_utf8(base_val).ok().filter(|s| s.is_ascii());
+                    dns.push(name.ok_or(X509Error::MalformedDer)?);
+                }
+                0x87 if matches!(base_val.len(), 8 | 32) => ips.push(base_val),
+                0x87 => return Err(X509Error::MalformedDer),
+                _ if critical => return Err(X509Error::UnrecognizedCriticalExtension),
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -467,14 +483,14 @@ fn parse_cert_inner(der: &[u8], is_anchor: bool) -> Result<ParsedCert<'_>, X509E
         not_before, not_after, spki_der, pub_key, is_ca: false,
         path_len_constraint: None, key_usage: 0, has_key_usage: false,
         eku_server_auth: None, san_dns: Vec::new(), san_ips: Vec::new(),
-        san_ipv6: Vec::new(), permitted_dns: Vec::new(), excluded_dns: Vec::new(),
+        san_ipv6: Vec::new(), permitted_dns: Vec::new(), excluded_dns: Vec::new(), permitted_ips: Vec::new(), excluded_ips: Vec::new(),
     };
     while !tbs_tail.is_empty() {
         let (tag, _, inner, next) = der_read_strict(tbs_tail)?;
         tbs_tail = next;
         match tag {
             0x81 | 0x82 if version >= 1 => {}
-            0xA3 if version == 2 => parse_extensions(inner, &mut cert)?,
+            0xA3 if version == 2 => parse_extensions(inner, is_anchor, &mut cert)?,
             0x81 | 0x82 | 0xA3 => return Err(X509Error::UnsupportedVersion),
             _ => return Err(X509Error::MalformedDer),
         }
@@ -552,6 +568,11 @@ fn dns_subtree_match(name: &str, constraint: &str) -> bool {
     }
 }
 
+fn ip_subtree_match(ip: &[u8], subtree: &[u8]) -> bool {
+    let (net, mask) = subtree.split_at(subtree.len() / 2);
+    net.len() == ip.len() && ip.iter().zip(net).zip(mask).all(|((ip, net), mask)| (ip ^ net) & mask == 0)
+}
+
 fn check_name_constraints(ca: &ParsedCert<'_>, leaf: &ParsedCert<'_>) -> Result<(), X509Error> {
     if !ca.excluded_dns.is_empty()
         && leaf.san_dns.iter().any(|&d| ca.excluded_dns.iter().any(|&ex| dns_subtree_match(d, ex)))
@@ -561,6 +582,11 @@ fn check_name_constraints(ca: &ParsedCert<'_>, leaf: &ParsedCert<'_>) -> Result<
     if !ca.permitted_dns.is_empty()
         && leaf.san_dns.iter().any(|&d| !ca.permitted_dns.iter().any(|&p| dns_subtree_match(d, p)))
     {
+        return Err(X509Error::NameConstraintViolated);
+    }
+    let within = |ip: &[u8], subtrees: &[&[u8]]| subtrees.iter().any(|s| ip_subtree_match(ip, s));
+    let ips = || leaf.san_ips.iter().map(|ip| &ip[..]).chain(leaf.san_ipv6.iter().map(|ip| &ip[..]));
+    if ips().any(|ip| within(ip, &ca.excluded_ips) || (!ca.permitted_ips.is_empty() && !within(ip, &ca.permitted_ips))) {
         return Err(X509Error::NameConstraintViolated);
     }
     Ok(())
@@ -814,6 +840,29 @@ mod tests {
         // NameConstraints excluded subtree rejected.
         let nc_inter = build_cert(&ca_spec(8, "Test Root CA", "Test Inter CA", spki_p256(&inter_pub), true, Some(0), &["example.com"]), &Signer::P384(&root_d));
         assert_eq!(verify_chain(&[&leaf_der, &nc_inter], "www.example.com", NOW_2026, &roots).unwrap_err(), X509Error::NameConstraintViolated);
+
+        // IP constraints hold for the leaf's 192.0.2.10; a kind nobody enforces refuses the CA.
+        let leaf = parse_cert(&leaf_der).unwrap();
+        let subtrees = |kind, bases: &[(u8, &[u8])]| {
+            let list: Vec<u8> = bases.iter().flat_map(|(tag, base)| crypto::der_tlv(0x30, &crypto::der_tlv(*tag, base))).collect();
+            crypto::der_tlv(0x30, &crypto::der_tlv(kind, &list))
+        };
+        let check = |ext: &[u8], critical| {
+            let mut ca = parse_cert(&inter_der)?;
+            parse_name_constraints(ext, critical, &mut ca)?;
+            check_name_constraints(&ca, &leaf)
+        };
+        let (inside, outside) = ([192, 0, 2, 0, 255, 255, 255, 0], [198, 51, 100, 0, 255, 255, 255, 0]);
+        let violated = Err(X509Error::NameConstraintViolated);
+        assert_eq!(check(&subtrees(0xA0, &[(0x87, &outside), (0x87, &inside)]), true), Ok(()));
+        assert_eq!(check(&subtrees(0xA0, &[(0x87, &outside)]), true), violated);
+        assert_eq!(check(&subtrees(0xA0, &[(0x87, &[0; 32])]), true), violated, "IPv6 permits no IPv4 address");
+        assert_eq!(check(&subtrees(0xA1, &[(0x87, &inside)]), true), violated);
+        assert_eq!(check(&subtrees(0xA1, &[(0x87, &outside)]), true), Ok(()));
+        assert_eq!(check(&subtrees(0xA0, &[(0x87, &inside[..4])]), true), Err(X509Error::MalformedDer));
+        let mail = subtrees(0xA0, &[(0x81, b"example.com")]);
+        assert_eq!(check(&mail, true), Err(X509Error::UnrecognizedCriticalExtension));
+        assert_eq!(check(&mail, false), Ok(()));
 
         // RSA-2048 signed chain verification.
         let (n, e, d) = crate::rsa::tests::test_rsa2048_key();

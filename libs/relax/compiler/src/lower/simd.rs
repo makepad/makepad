@@ -89,7 +89,7 @@ impl<'a> Lcx<'a> {
             let r = self.iconst(i64::from_le_bytes(x));
             self.emit(Inst::Store(Mem::Int(w as u8, false), out, (k * w) as i32, r));
         }
-        self.simd_consts.insert((out.0, 0), bytes);
+        self.rare_mut().simd_consts.insert((out.0, 0), bytes);
         Some(Val::M(out, 0))
     }
 
@@ -119,7 +119,7 @@ impl<'a> Lcx<'a> {
     /// A 16-byte-aligned slot of `chunks` * 16 bytes, its address.
     fn simd_scratch(&mut self, chunks: u32) -> VReg {
         let s = self.f.slot(16 * chunks, 16);
-        self.f.slots[s as usize].born = self.coro.is_none();
+        self.f.slots[s as usize].set_born(self.coro.is_none());
         let d = self.f.vreg(Cls::I);
         self.emit(Inst::SlotAddr(d, s));
         d
@@ -302,7 +302,7 @@ impl<'a> Lcx<'a> {
     /// per output chunk one VShuffle (pshufb / tbl) of the two source chunks its lanes come from.
     fn simd_shuffle_const(&mut self, idx: &Val, ops: &[(VReg, i32)], l: Lane, n: u32, m: u32, t: TyId) -> Option<Val> {
         let Val::M(ib, io) = *idx else { return None };
-        let bytes = self.simd_consts.get(&(ib.0, io))?.clone();
+        let bytes = self.rare.as_ref().and_then(|r| r.simd_consts.get(&(ib.0, io)))?.clone();
         let lb = l.w().bits() / 8;
         let (src, dst) = (n * lb, m * lb);
         if src % 16 != 0 || dst % 16 != 0 || bytes.len() < 4 * m as usize {
@@ -348,6 +348,7 @@ impl<'a> Lcx<'a> {
             let a = load(self, chunks[0]);
             let b = if chunks[1] == chunks[0] { a } else { load(self, chunks[1]) };
             let d = self.f.vreg(Cls::V128);
+            let idx = self.f.ops.new_shuffle(idx);
             self.emit(Inst::VShuffle(d, a, b, idx));
             self.emit(Inst::VStore(out, 16 * c as i32, d));
         }
@@ -599,7 +600,7 @@ impl<'a> Lcx<'a> {
                     return Some(v);
                 }
                 let both = self.f.slot(2 * size, 16);
-                self.f.slots[both as usize].born = self.coro.is_none();
+                self.f.slots[both as usize].set_born(self.coro.is_none());
                 let xy = self.f.vreg(Cls::I);
                 self.emit(Inst::SlotAddr(xy, both));
                 let (sx, sy) = (self.addr_add(ops[0].0, ops[0].1), self.addr_add(ops[1].0, ops[1].1));

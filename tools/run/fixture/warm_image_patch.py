@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A patch reaches O1 code the startup image linked: the code that inlined the patched body unguarded
-is built again.
+"""A patch reaches O1 code the startup image linked: the code that inlined the patched body is
+built again.
 
 usage: warm_image_patch.py [--makepad <makepad binary>]
   (run from the workspace root; the JIT runs through `cargo run --profile host` unless a binary is
@@ -9,8 +9,7 @@ usage: warm_image_patch.py [--makepad <makepad binary>]
 A program that never presents is written to a fresh dir (its own RELAX_HOME) and runs twice
 under `makepad run --verbose --ahead=minimal` with O3 and startup baseline code off (RELAX_O3=0,
 RELAX_O1=0), so the code it runs is O1:
-  - `leaf` is inlined into `host` with no call and no loop before the site, so the copy runs
-    unguarded (opt::unguard_prefix): a patch of `leaf` builds `host` again (reload: the slots that
+  - `leaf` is inlined into `host`: a patch of `leaf` builds `host` again (reload: the slots that
     inlined it, `inlined_into`);
   - the first run boots cold with `--check-first` (a body is checked before its first code, so
     none is built as unverified baseline code), ends on its own, and its exit writes the startup
@@ -31,7 +30,7 @@ WAIT = float(os.environ.get("WARM_IMAGE_WAIT", "300"))
 LEAF = ("fn leaf() -> u64 {\n    1\n}", "fn leaf() -> u64 {\n    2\n}")
 MAIN = """use std::time::{Duration, Instant};
 
-// inlined into `host` before any call or loop: an unguarded copy
+// inlined into `host`
 %s
 
 #[inline(never)]
@@ -78,7 +77,7 @@ class Run:
                 os.remove(f)
         env = dict(os.environ, RELAX_LIVE_READY=self.ready, RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"),
                    RELAX_TARGET_DIR=os.path.join(home, "target"), MAKEPAD_HIDE_WINDOWS="1", MAKEPAD_MUTE="1", RELAX_O3="0",
-                   RELAX_O1="0", WARM_IMAGE_SECS=str(secs), WARM_IMAGE_STOP=self.stop)
+                   RELAX_POOL_BACKEND="v1", RELAX_O1="0", WARM_IMAGE_SECS=str(secs), WARM_IMAGE_STOP=self.stop)
         env.setdefault("RELAX_STD", os.path.join(ROOT, "libs/relax/compiler/std"))
         self.p = subprocess.Popen(jit + ["run", "--quiet", "--verbose", "--ahead=minimal"] + args + ["relax-warm-image-patch"], cwd=pkg, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)

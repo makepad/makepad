@@ -837,26 +837,26 @@ impl FastGi {
     }
 
     fn cascade_uniforms(cx:&Cx,dv:&mut DrawVars,c:GiConfig,cascades:&[Cascade]) {
-        dv.set_uniform(cx,live_id!(gi_grid),&[c.grid[0]as f32,c.grid[1]as f32,c.grid[2]as f32,c.probe_count()as f32]);
-        for (k,name) in [live_id!(gi_c0),live_id!(gi_c1),live_id!(gi_c2)].into_iter().enumerate() {
+        dv.set_uniform(cx,id!(gi_grid),&[c.grid[0]as f32,c.grid[1]as f32,c.grid[2]as f32,c.probe_count()as f32]);
+        for (k,name) in [id!(gi_c0),id!(gi_c1),id!(gi_c2)].into_iter().enumerate() {
             let v=match cascades.get(k).and_then(|x|x.origin){Some(o)=>[o[0]as f32,o[1]as f32,o[2]as f32,c.cascade_spacing(k)],None=>[0.0;4]};
             dv.set_uniform(cx,name,&v);
         }
-        dv.set_uniform(cx,live_id!(gi_home),&[c.home[0],c.home[1],c.home[2],cascades.len()as f32]);
+        dv.set_uniform(cx,id!(gi_home),&[c.home[0],c.home[1],c.home[2],cascades.len()as f32]);
         let a=c.atlas();
-        dv.set_uniform(cx,live_id!(gi_atlas),&[a[0]as f32,a[1]as f32,a[2]as f32,a[3]as f32]);
+        dv.set_uniform(cx,id!(gi_atlas),&[a[0]as f32,a[1]as f32,a[2]as f32,a[3]as f32]);
     }
     fn voxel_uniforms(cx:&Cx,dv:&mut DrawVars,l:VoxelLayout,vox:&[Texture;3],committed:&[Option<[i32;3]>],bounds:SceneBounds) {
-        dv.set_uniform(cx,live_id!(gi_vox_dims),&[l.dims[0]as f32,l.dims[1]as f32,l.dims[2]as f32,l.levels as f32]);
-        dv.set_uniform(cx,live_id!(gi_vox_tex),&[l.width()as f32,l.height()as f32,l.level_height()as f32,voxels::TILE_COLUMNS as f32]);
+        dv.set_uniform(cx,id!(gi_vox_dims),&[l.dims[0]as f32,l.dims[1]as f32,l.dims[2]as f32,l.levels as f32]);
+        dv.set_uniform(cx,id!(gi_vox_tex),&[l.width()as f32,l.height()as f32,l.level_height()as f32,voxels::TILE_COLUMNS as f32]);
         let (lo,hi)=bounds;
-        dv.set_uniform(cx,live_id!(gi_scene_min),&[lo.x,lo.y,lo.z]);
-        dv.set_uniform(cx,live_id!(gi_scene_max),&[hi.x,hi.y,hi.z]);
-        for (k,name) in [live_id!(gi_vox0),live_id!(gi_vox1),live_id!(gi_vox2)].into_iter().enumerate() {
+        dv.set_uniform(cx,id!(gi_scene_min),&[lo.x,lo.y,lo.z]);
+        dv.set_uniform(cx,id!(gi_scene_max),&[hi.x,hi.y,hi.z]);
+        for (k,name) in [id!(gi_vox0),id!(gi_vox1),id!(gi_vox2)].into_iter().enumerate() {
             let v=match committed.get(k).copied().flatten(){Some(o)=>[o[0]as f32,o[1]as f32,o[2]as f32,l.voxel_size(k)],None=>[0.0;4]};
             dv.set_uniform(cx,name,&v);
         }
-        for (name,t) in [live_id!(gi_vox_a),live_id!(gi_vox_b),live_id!(gi_vox_c)].into_iter().zip(vox){bind_texture(cx,dv,name,t);}
+        for (name,t) in [id!(gi_vox_a),id!(gi_vox_b),id!(gi_vox_c)].into_iter().zip(vox){bind_texture(cx,dv,name,t);}
     }
 
     /// Compare the effective producer inputs even when the last batch drained.
@@ -1129,48 +1129,48 @@ impl FastGi {
             let (batch_tex,field,hits,radiance,vox)=(gpu.batch.clone(),gpu.field.clone(),gpu.hits.clone(),gpu.radiance.clone(),gpu.vox.clone());
             for dv in [&mut gpu.trace.quad.draw_vars,&mut gpu.relight.quad.draw_vars,&mut gather.quad.draw_vars] {
                 dv.ensure_compiled(cx.cx);
-                dv.set_uniform(cx.cx,live_id!(gi_pass),&pass_uniform);
-                dv.set_uniform(cx.cx,live_id!(gi_batch_height),&[cap as f32]);
-                bind_texture(cx.cx,dv,live_id!(gi_batch),&batch_tex);
+                dv.set_uniform(cx.cx,id!(gi_pass),&pass_uniform);
+                dv.set_uniform(cx.cx,id!(gi_batch_height),&[cap as f32]);
+                bind_texture(cx.cx,dv,id!(gi_batch),&batch_tex);
                 Self::cascade_uniforms(cx.cx,dv,c,cascades);
             }
             for dv in [&mut gpu.trace.quad.draw_vars,&mut gpu.relight.quad.draw_vars] {
                 Self::voxel_uniforms(cx.cx,dv,layout,&vox,committed,*scene_bounds);
             }
             let dv=&mut gpu.trace.quad.draw_vars;
-            bind_texture(cx.cx,dv,live_id!(gi_skyline),&gpu.skyline);
-            dv.set_uniform(cx.cx,live_id!(gi_skyline_rect),&gpu.skyline_rect);
-            dv.set_uniform(cx.cx,live_id!(gi_skyline_size),&gpu.skyline_size.map(|n|n as f32));
+            bind_texture(cx.cx,dv,id!(gi_skyline),&gpu.skyline);
+            dv.set_uniform(cx.cx,id!(gi_skyline_rect),&gpu.skyline_rect);
+            dv.set_uniform(cx.cx,id!(gi_skyline_size),&gpu.skyline_size.map(|n|n as f32));
             gpu.skyline_dirty=false;
             let dv=&mut gpu.relight.quad.draw_vars;
-            dv.set_uniform(cx.cx,live_id!(gi_fallback_floor),&[0.0]);
-            dv.set_uniform(cx.cx,live_id!(gi_back_cut),&[0.0]);
-            dv.set_uniform(cx.cx,live_id!(gi_screen_ctl),&[0.0,1.0,1.0,0.0]);
-            bind_texture(cx.cx,dv,live_id!(gi_screen),&field);
-            dv.set_uniform(cx.cx,live_id!(gi_debug),&[0.0]);
-            bind_texture(cx.cx,dv,live_id!(gi_hits),&hits);
+            dv.set_uniform(cx.cx,id!(gi_fallback_floor),&[0.0]);
+            dv.set_uniform(cx.cx,id!(gi_back_cut),&[0.0]);
+            dv.set_uniform(cx.cx,id!(gi_screen_ctl),&[0.0,1.0,1.0,0.0]);
+            bind_texture(cx.cx,dv,id!(gi_screen),&field);
+            dv.set_uniform(cx.cx,id!(gi_debug),&[0.0]);
+            bind_texture(cx.cx,dv,id!(gi_hits),&hits);
             // The last pass's field, rooms off: the bake sees through no wall it did not trace.
             RoomUniforms::default().bind(cx.cx,dv);
             match &read {
                 Some(previous)=>{
-                    dv.set_uniform(cx.cx,live_id!(gi_on),&[3.0]);
+                    dv.set_uniform(cx.cx,id!(gi_on),&[3.0]);
                     SettledGi::bind_field(cx.cx,dv,previous,&grid,true);
                 }
                 None=>{
-                    dv.set_uniform(cx.cx,live_id!(gi_on),&[0.0]);
-                    bind_texture(cx.cx,dv,live_id!(gi_field),&field);
+                    dv.set_uniform(cx.cx,id!(gi_on),&[0.0]);
+                    bind_texture(cx.cx,dv,id!(gi_field),&field);
                 }
             }
             clustered.bind_scene(cx.cx,dv,true);
-            for (name,v) in [(live_id!(gi_sun_dir),sun.dir),(live_id!(gi_sun_color),sun.color),(live_id!(gi_sky),sun.sky),(live_id!(gi_ground),sun.ground)] {dv.set_uniform(cx.cx,name,&[v.x,v.y,v.z]);}
+            for (name,v) in [(id!(gi_sun_dir),sun.dir),(id!(gi_sun_color),sun.color),(id!(gi_sky),sun.sky),(id!(gi_ground),sun.ground)] {dv.set_uniform(cx.cx,name,&[v.x,v.y,v.z]);}
             let feedback=if read.is_some(){1.0}else{0.0};
-            dv.set_uniform(cx.cx,live_id!(gi_relight),&[feedback,if *linear_albedo{1.0}else{0.0},*emission_gain,c.ray_distance]);
-            dv.set_uniform(cx.cx,live_id!(gi_bounce),&[c.bounce]);
-            dv.set_uniform(cx.cx,live_id!(gi_light_ids0),&light_ids[..4]);
-            dv.set_uniform(cx.cx,live_id!(gi_light_ids1),&light_ids[4..]);
+            dv.set_uniform(cx.cx,id!(gi_relight),&[feedback,if *linear_albedo{1.0}else{0.0},*emission_gain,c.ray_distance]);
+            dv.set_uniform(cx.cx,id!(gi_bounce),&[c.bounce]);
+            dv.set_uniform(cx.cx,id!(gi_light_ids0),&light_ids[..4]);
+            dv.set_uniform(cx.cx,id!(gi_light_ids1),&light_ids[4..]);
             let dv=&mut gather.quad.draw_vars;
-            bind_texture(cx.cx,dv,live_id!(gi_hits),&hits);
-            bind_texture(cx.cx,dv,live_id!(gi_radiance),&radiance);
+            bind_texture(cx.cx,dv,id!(gi_hits),&hits);
+            bind_texture(cx.cx,dv,id!(gi_radiance),&radiance);
         }
         // The cascades' uniforms were overwritten: their next frame binds all of them again.
         gpu.encode_key=None;gpu.light_key=None;
@@ -1256,44 +1256,44 @@ impl FastGi {
                 let gpu=gpu.as_mut().unwrap();
                 let (batch_tex,field,hits,radiance,update,vox,layout)=(gpu.batch.clone(),gpu.field.clone(),gpu.hits.clone(),gpu.radiance.clone(),gpu.update.clone(),gpu.vox.clone(),gpu.layout);
                 let dv=match i{0=>&mut gpu.trace.quad.draw_vars,1=>&mut gpu.relight.quad.draw_vars,2=>&mut gpu.gather.quad.draw_vars,_=>&mut gpu.scatter.quad.draw_vars};
-                dv.set_uniform(cx2.cx,live_id!(gi_pass),&pass_uniform);
+                dv.set_uniform(cx2.cx,id!(gi_pass),&pass_uniform);
                 if static_dirty {
-                    dv.set_uniform(cx2.cx,live_id!(gi_batch_height),&[cap as f32]);
-                    bind_texture(cx2.cx,dv,live_id!(gi_batch),&batch_tex);
+                    dv.set_uniform(cx2.cx,id!(gi_batch_height),&[cap as f32]);
+                    bind_texture(cx2.cx,dv,id!(gi_batch),&batch_tex);
                     if i<3 {Self::cascade_uniforms(cx2.cx,dv,c,cascades);}
                 }
                 if i<2&&static_dirty {Self::voxel_uniforms(cx2.cx,dv,layout,&vox,committed,*scene_bounds);}
                 if i == 0 && (static_dirty || gpu.skyline_dirty) {
-                    bind_texture(cx2.cx, dv, live_id!(gi_skyline), &gpu.skyline);
-                    dv.set_uniform(cx2.cx, live_id!(gi_skyline_rect), &gpu.skyline_rect);
-                    dv.set_uniform(cx2.cx, live_id!(gi_skyline_size), &gpu.skyline_size.map(|n| n as f32));
+                    bind_texture(cx2.cx, dv, id!(gi_skyline), &gpu.skyline);
+                    dv.set_uniform(cx2.cx, id!(gi_skyline_rect), &gpu.skyline_rect);
+                    dv.set_uniform(cx2.cx, id!(gi_skyline_size), &gpu.skyline_size.map(|n| n as f32));
                     gpu.skyline_dirty = false;
                 }
                 if (i==1||i==2)&&static_dirty {
                     // Producers read last frame's field: feedback, history.
-                    dv.set_uniform(cx2.cx,live_id!(gi_on),&[1.0]);
-                    dv.set_uniform(cx2.cx,live_id!(gi_fallback_floor),&[0.0]);
-                    dv.set_uniform(cx2.cx,live_id!(gi_back_cut),&[0.0]);
+                    dv.set_uniform(cx2.cx,id!(gi_on),&[1.0]);
+                    dv.set_uniform(cx2.cx,id!(gi_fallback_floor),&[0.0]);
+                    dv.set_uniform(cx2.cx,id!(gi_back_cut),&[0.0]);
                     // The probes' own bounce reads the field, never a screen.
-                    dv.set_uniform(cx2.cx,live_id!(gi_screen_ctl),&[0.0,1.0,1.0,0.0]);
-                    bind_texture(cx2.cx,dv,live_id!(gi_screen),&field);
-                    dv.set_uniform(cx2.cx,live_id!(gi_debug),&[0.0]);
-                    bind_texture(cx2.cx,dv,live_id!(gi_field),&field);
-                    bind_texture(cx2.cx,dv,live_id!(gi_hits),&hits);
+                    dv.set_uniform(cx2.cx,id!(gi_screen_ctl),&[0.0,1.0,1.0,0.0]);
+                    bind_texture(cx2.cx,dv,id!(gi_screen),&field);
+                    dv.set_uniform(cx2.cx,id!(gi_debug),&[0.0]);
+                    bind_texture(cx2.cx,dv,id!(gi_field),&field);
+                    bind_texture(cx2.cx,dv,id!(gi_hits),&hits);
                 }
                 if i==1 {
                     clustered.bind_scene(cx2.cx, dv, true);
-                    if light_dirty {for (name,v) in [(live_id!(gi_sun_dir),sun.dir),(live_id!(gi_sun_color),sun.color),(live_id!(gi_sky),sun.sky),(live_id!(gi_ground),sun.ground)]{dv.set_uniform(cx2.cx,name,&[v.x,v.y,v.z]);}}
-                    if light_dirty {dv.set_uniform(cx2.cx,live_id!(gi_relight),&[c.feedback,if linear{1.0}else{0.0},emission_gain,c.ray_distance]);
-                    dv.set_uniform(cx2.cx,live_id!(gi_bounce),&[c.bounce]);}
-                    dv.set_uniform(cx2.cx,live_id!(gi_light_ids0),&light_ids[..4]);
-                    dv.set_uniform(cx2.cx,live_id!(gi_light_ids1),&light_ids[4..]);
+                    if light_dirty {for (name,v) in [(id!(gi_sun_dir),sun.dir),(id!(gi_sun_color),sun.color),(id!(gi_sky),sun.sky),(id!(gi_ground),sun.ground)]{dv.set_uniform(cx2.cx,name,&[v.x,v.y,v.z]);}}
+                    if light_dirty {dv.set_uniform(cx2.cx,id!(gi_relight),&[c.feedback,if linear{1.0}else{0.0},emission_gain,c.ray_distance]);
+                    dv.set_uniform(cx2.cx,id!(gi_bounce),&[c.bounce]);}
+                    dv.set_uniform(cx2.cx,id!(gi_light_ids0),&light_ids[..4]);
+                    dv.set_uniform(cx2.cx,id!(gi_light_ids1),&light_ids[4..]);
                 }
-                if i==2&&static_dirty {bind_texture(cx2.cx,dv,live_id!(gi_radiance),&radiance);}
+                if i==2&&static_dirty {bind_texture(cx2.cx,dv,id!(gi_radiance),&radiance);}
                 if i==3&&static_dirty {
                     let a=c.atlas();
-                    dv.set_uniform(cx2.cx,live_id!(gi_atlas),&a.map(|v|v as f32));
-                    bind_texture(cx2.cx,dv,live_id!(gi_update),&update);
+                    dv.set_uniform(cx2.cx,id!(gi_atlas),&a.map(|v|v as f32));
+                    bind_texture(cx2.cx,dv,id!(gi_update),&update);
                 }
             }
             let gpu=self.gpu.as_mut().unwrap();
@@ -1376,12 +1376,15 @@ impl FastGi {
         self.ao.follow_camera(cx,&Mat4f::mul(&clip_from_world,&world_from_view));
     }
 
+    /// What moved by itself in the depth the next `run_screen_ao` reads.
+    pub(crate) fn set_screen_ao_movers(&mut self,movers:crate::cortao::CortaoMovers) { self.ao.set_movers(movers); }
+
     /// Run CORTAO over `depth` (the scene pass's hardware depth, holding the
     /// PREVIOUS frame) as child passes of `scene_pass`; returns visibility in
     /// red at the frame's size (the chain itself may run at half size). The scene pass's camera
     /// uniforms still hold the matrices that depth was drawn with; `set_scene_view` brings
     /// the result to this frame's.
-    pub fn run_screen_ao(&mut self,cx:&mut Cx2d,scene_pass:DrawPassId,depth:&Texture,size:DVec2,params:crate::renderer::ScreenAoParams,contact:crate::cortao::CortaoContact,near:Option<crate::cortao::CortaoNearLight>)->Option<Texture> {
+    pub fn run_screen_ao(&mut self,cx:&mut Cx2d,scene_pass:DrawPassId,depth:&Texture,size:DVec2,params:crate::renderer::ScreenAoParams,contact:crate::cortao::CortaoContact,near:Option<crate::cortao::CortaoNearLight>,clouds:Option<crate::cloud_dome::CloudSample>)->Option<Texture> {
         self.ao_world_from_view=None;
         let uniforms=&cx.passes[scene_pass].pass_uniforms;
         let p=uniforms.camera_projection;
@@ -1392,6 +1395,7 @@ impl FastGi {
         let rays=params.tier.rays();
         let table=self.ao_tables[usize::from(rays==32)].get_or_insert_with(||CortaoTable::new(cx.cx,rays));
         self.ao.set_near_light(near);
+        self.ao.set_clouds(clouds);
         self.ao.set_follow_camera(true);
         let output=self.ao.run(cx,&CortaoInput{
             size,depth,depth_frame:CortaoDepth::Previous,camera,tier:params.tier,
@@ -1449,13 +1453,13 @@ impl FastGi {
         let mut fill = self.screen_fill.take().unwrap();
         let dv = &mut fill.draw.quad.draw_vars;
         self.bind(cx, dv);
-        bind_texture(cx, dv, live_id!(depth_tex), depth);
-        dv.set_uniform(cx, live_id!(u_world_from_clip), &camera.general.world_from_clip);
-        dv.set_uniform(cx, live_id!(u_eye), &camera.eye);
-        dv.set_uniform(cx, live_id!(u_depth_map), &depth_map);
+        bind_texture(cx, dv, id!(depth_tex), depth);
+        dv.set_uniform(cx, id!(u_world_from_clip), &camera.general.world_from_clip);
+        dv.set_uniform(cx, id!(u_eye), &camera.eye);
+        dv.set_uniform(cx, id!(u_depth_map), &depth_map);
         // The normal's depth neighbours sit one cache texel apart: one full-size pixel apart, the
         // depth's steps printed horizontal bands into the cache on ground seen at a low angle.
-        dv.set_uniform(cx, live_id!(gi_fill_ctl), &[fill.texel_size.x as f32, fill.texel_size.y as f32]);
+        dv.set_uniform(cx, id!(gi_fill_ctl), &[fill.texel_size.x as f32, fill.texel_size.y as f32]);
 
         cx.make_child_pass(&fill.pass);
         fill.pass.set_pass_parent(cx, scene_pass);
@@ -1559,38 +1563,38 @@ impl FastGi {
     /// Whether the shader reads a screen cache (and took this one).
     fn bind_screen(cx: &Cx, dv: &mut DrawVars, texture: Option<&Texture>, ctl: [f32; 4], view: Option<&GiScreenView>) -> bool {
         let Some(id) = dv.draw_shader_id else { return false };
-        let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(gi_screen)) else { return false };
+        let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == id!(gi_screen)) else { return false };
         if let Some(texture) = texture { dv.set_texture(slot, texture); } else { dv.empty_texture(slot); }
-        dv.set_uniform(cx, live_id!(gi_screen_ctl), &ctl);
-        dv.set_uniform(cx, live_id!(gi_screen_clip), view.map_or(&[0.0; 16], |v| &v.clip.v));
-        dv.set_uniform(cx, live_id!(gi_screen_eye), view.map_or(&[0.0; 4], |v| &v.eye));
-        dv.set_uniform(cx, live_id!(gi_screen_ray0), view.map_or(&[0.0; 4], |v| &v.rays[0]));
-        dv.set_uniform(cx, live_id!(gi_screen_ray_u), view.map_or(&[0.0; 4], |v| &v.rays[1]));
-        dv.set_uniform(cx, live_id!(gi_screen_ray_v), view.map_or(&[0.0; 4], |v| &v.rays[2]));
+        dv.set_uniform(cx, id!(gi_screen_ctl), &ctl);
+        dv.set_uniform(cx, id!(gi_screen_clip), view.map_or(&[0.0; 16], |v| &v.clip.v));
+        dv.set_uniform(cx, id!(gi_screen_eye), view.map_or(&[0.0; 4], |v| &v.eye));
+        dv.set_uniform(cx, id!(gi_screen_ray0), view.map_or(&[0.0; 4], |v| &v.rays[0]));
+        dv.set_uniform(cx, id!(gi_screen_ray_u), view.map_or(&[0.0; 4], |v| &v.rays[1]));
+        dv.set_uniform(cx, id!(gi_screen_ray_v), view.map_or(&[0.0; 4], |v| &v.rays[2]));
         true
     }
 
     pub fn bind(&self,cx:&mut Cx,dv:&mut DrawVars){
         dv.ensure_compiled(cx);
         if self.settled.bind(cx,dv,self.config.strength) {
-            dv.set_uniform(cx,live_id!(gi_debug),&[0.0]);
-            dv.set_uniform(cx,live_id!(gi_fallback_floor),&[RECEIVER_FALLBACK_FLOOR]);
-            dv.set_uniform(cx,live_id!(gi_back_cut),&[0.0]);
+            dv.set_uniform(cx,id!(gi_debug),&[0.0]);
+            dv.set_uniform(cx,id!(gi_fallback_floor),&[RECEIVER_FALLBACK_FLOOR]);
+            dv.set_uniform(cx,id!(gi_back_cut),&[0.0]);
             Self::bind_screen(cx, dv, None, [0.0, 1.0, 1.0, 0.0], None);
             return;
         }
         let on=self.mode==GiMode::Fast&&self.gpu.is_some()&&!self.stats.rejected_scene&&self.cascades.iter().any(|c|c.origin.is_some());
-        dv.set_uniform(cx,live_id!(gi_on),&[if on{self.config.strength}else{0.0}]);
-        dv.set_uniform(cx,live_id!(gi_debug),&[self.debug as u8 as f32]);
-        dv.set_uniform(cx,live_id!(gi_fallback_floor),&[RECEIVER_FALLBACK_FLOOR]);
-        dv.set_uniform(cx,live_id!(gi_back_cut),&[if self.config.thin_walls{1.0}else{0.0}]);
+        dv.set_uniform(cx,id!(gi_on),&[if on{self.config.strength}else{0.0}]);
+        dv.set_uniform(cx,id!(gi_debug),&[self.debug as u8 as f32]);
+        dv.set_uniform(cx,id!(gi_fallback_floor),&[RECEIVER_FALLBACK_FLOOR]);
+        dv.set_uniform(cx,id!(gi_back_cut),&[if self.config.thin_walls{1.0}else{0.0}]);
         if !on {
-            if let Some(id)=dv.draw_shader_id {if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==live_id!(gi_field)){dv.empty_texture(slot);}}
+            if let Some(id)=dv.draw_shader_id {if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==id!(gi_field)){dv.empty_texture(slot);}}
             Self::bind_screen(cx, dv, None, [0.0, 1.0, 1.0, 0.0], None);
             return;
         }
         Self::cascade_uniforms(cx,dv,self.config,&self.cascades);
-        bind_texture(cx,dv,live_id!(gi_field),&self.gpu.as_ref().unwrap().field);
+        bind_texture(cx,dv,id!(gi_field),&self.gpu.as_ref().unwrap().field);
         // Off until a lane or a host asks for a cache (`bind_screen_cache`, `bind_host_screen`).
         Self::bind_screen(cx, dv, Some(&self.gpu.as_ref().unwrap().field), [0.0, 1.0, 1.0, 0.0], None);
     }

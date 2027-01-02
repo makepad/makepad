@@ -9,16 +9,17 @@
 //! Cost: `postMessage` is one serialization and one locked push. Each turn delivers up to
 //! [`MAX_WORKER_TASKS_PER_TURN`] replies, each with a microtask checkpoint; finding them is one
 //! locked look per live worker.
-use crate::events_js::LiveEvent;
-use crate::js_host::{arg, field, method, prop, host_parts, with_host, HostClass, WebHost};
-use crate::messaging_js::{define_interface, new_proto, take_ports, transfer_arg};
+use crate::events_js::MessageFields;
+use crate::js_host::{arg, method, prop, host_parts, with_host, HostClass, WebHost};
+use crate::messaging_js::{define_constructor, new_proto, take_ports, transfer_arg};
 use crate::session::{page_event, Events, PageSession};
 use crate::worker_wire::{deserialize, serialize, wake, Mailbox, MainToWorker, WorkerPayload, WorkerToMain};
 use crate::{BroadcastHub, PortHub, RuntimeConfig, WakeFn};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
-use makepad_web_net::{CredentialsMode, Url};
+use makepad_web_dom::NodeId;
+use makepad_web_net::{CredentialsMode, FetchMetadata, Origin, RequestDestination, Url};
 use makepad_web_types::PageEvent;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,6 +98,7 @@ struct SharedAgent {
     link: Arc<WorkerLink>,
     kind: WorkerType,
     credentials: CredentialsMode,
+    extended_lifetime: bool,
     isolated: bool,
 }
 
@@ -135,16 +137,19 @@ impl WorkerLink {
     /// From the worker thread: queues `msg` for the document, waiting while its queue is full.
     pub fn send_to_main(&self, msg: WorkerToMain) {
         if let Some(clients) = &self.clients {
-            if matches!(msg, WorkerToMain::Closed) { self.terminate.store(true, Ordering::Release); }
+            // Stop accepting clients before taking the snapshot for a terminal notification.
+            if matches!(msg, WorkerToMain::Closed | WorkerToMain::ConnectionFailed) { self.terminate.store(true, Ordering::Release); }
             let recipients: Vec<_> = clients.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
             for client in recipients {
                 match &msg {
-                    WorkerToMain::Error { message, filename, lineno, colno } => client.send_to_main(WorkerToMain::Error {
-                        message: message.clone(), filename: filename.clone(), lineno: *lineno, colno: *colno,
-                    }),
+                    WorkerToMain::ConnectionFailed => {
+                        client.send_to_main(WorkerToMain::ConnectionFailed);
+                        client.send_to_main(WorkerToMain::Closed);
+                    }
                     WorkerToMain::Closed => client.send_to_main(WorkerToMain::Closed),
                     WorkerToMain::Console { .. } => { client.send_to_main(msg); break; }
-                    WorkerToMain::Message(_) => unreachable!("a shared worker uses a port"),
+                    WorkerToMain::Error { .. } | WorkerToMain::PolicyViolation { .. } | WorkerToMain::Message(_) =>
+                        unreachable!("a shared worker uses a port"),
                 }
             }
             return;
@@ -163,6 +168,29 @@ impl WorkerLink {
     }
 }
 
+/// The outside settings used by the initial worker fetch and its static module graph.
+pub(crate) struct WorkerCreator {
+    pub origin: Origin,
+    pub partition: Option<makepad_web_net::origin::StorageKey>,
+    pub meta: FetchMetadata,
+    pub csp: Arc<crate::csp::Csp>,
+    owner: Weak<WorkerLink>,
+}
+
+impl WorkerCreator {
+    /// Only the settings object that started the fetch receives its policy reports.
+    pub(crate) fn allows_script(&self, url: &Url, redirected_to: Option<&Url>) -> bool {
+        use crate::csp::{Destination, Request};
+        self.csp.check_request(&Request { redirected_to, ..Request::new(url, Destination::Worker) }, |policy| {
+            if let Some(owner) = self.owner.upgrade() {
+                owner.send_to_main(WorkerToMain::PolicyViolation {
+                    policy: policy.clone(), url: Box::new(url.clone()), redirected_to: redirected_to.cloned().map(Box::new),
+                });
+            }
+        })
+    }
+}
+
 /// What a worker's realm knows about itself (`RuntimeConfig::worker_scope`); `None` in a document.
 pub struct WorkerScope {
     pub(crate) link: Arc<WorkerLink>,
@@ -171,6 +199,7 @@ pub struct WorkerScope {
     pub(crate) worker_type: WorkerType,
     pub(crate) script_url: Url,
     pub(crate) credentials: CredentialsMode,
+    pub(crate) creator: Option<WorkerCreator>,
     pub(crate) nesting: u8,
     /// True when this worker's agent cluster is cross-origin isolated (governs `SharedArrayBuffer`).
     pub(crate) cross_origin_isolated: bool,
@@ -182,6 +211,11 @@ pub struct WorkerScope {
 }
 
 impl WorkerScope {
+    pub(crate) fn fail_startup(&self) {
+        self.link.send_to_main(WorkerToMain::ConnectionFailed);
+        self.closing.store(true, Ordering::Release);
+    }
+
     /// Install worker-only bindings during bootstrap, including the worker
     /// navigator, storage and script cancellation hooks, before evaluating a SW.
     pub(crate) fn service(script_url: Url, terminate: Arc<AtomicBool>) -> Arc<Self> {
@@ -190,7 +224,7 @@ impl WorkerScope {
         });
         Arc::new(Self {
             link, name: String::new(), kind: WorkerKind::Service, worker_type: WorkerType::Classic,
-            script_url, credentials: CredentialsMode::SameOrigin, nesting: 0, cross_origin_isolated: false,
+            script_url, credentials: CredentialsMode::SameOrigin, creator: None, nesting: 0, cross_origin_isolated: false,
             secure_context: true, closing: AtomicBool::new(false),
         })
     }
@@ -203,6 +237,7 @@ pub(crate) struct WorkerSpawnSpec {
     pub timezone: Option<String>,
     pub id: u64,
     pub scope: Arc<WorkerScope>,
+    pub blob: Option<crate::blob_js::BlobUrl>,
     pub fetch_client: crate::fetch_worker::WorkerFetchClient,
     pub config: RuntimeConfig,
     pub quota_lease: WorkerQuotaLease,
@@ -278,70 +313,95 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let w = &mut h.sub.workers;
     w.quota = Some(h.config.worker_quota.clone().unwrap_or_else(|| h.config.shared_sw_registry.shared.worker_quota.clone()));
     w.wake = h.config.wake.clone();
-    let proto = define_interface(vm, h, "SharedWorker", "EventTarget", |cx, _, a| construct(cx, a, true));
-    crate::events_js::event_handlers!(vm, proto; "error");
-    let proto = define_interface(vm, h, "Worker", "EventTarget", |cx, _, a| construct(cx, a, false));
-    method(vm, proto, "postMessage", 1, worker_post);
-    method(vm, proto, "terminate", 0, |cx, t, _| with_host(cx, |vm, h| {
-        if let Some(tid) = worker_tid(vm, h, t) { h.sub.workers.entries.remove(&tid); }
-        Ok(JsValue::UNDEFINED)
-    }));
-    crate::events_js::event_handlers!(vm, proto; "message", "messageerror", "error");
+    if h.config.worker_scope.is_none() {
+        let proto = define_constructor(vm, h, "SharedWorker", "EventTarget", 1, |cx, _, a| construct(cx, a, true));
+        crate::js_host::accessor(vm, proto, "port", Some(|cx, t, _| with_host(cx, |vm, h| {
+            worker_tid(vm, h, t, "SharedWorker")?;
+            Ok(crate::js_host::internal(vm, t, 1))
+        })), None);
+        crate::events_js::event_handlers!(vm, proto; "error");
+    }
+    if !h.config.worker_scope.as_ref().is_some_and(|s| s.kind == WorkerKind::Service) {
+        let proto = define_constructor(vm, h, "Worker", "EventTarget", 1, |cx, _, a| construct(cx, a, false));
+        method(vm, proto, "postMessage", 1, worker_post);
+        method(vm, proto, "terminate", 0, |cx, t, _| with_host(cx, |vm, h| {
+            let tid = worker_tid(vm, h, t, "Worker")?;
+            h.sub.workers.entries.remove(&tid);
+            Ok(JsValue::UNDEFINED)
+        }));
+        crate::events_js::event_handlers!(vm, proto; "message", "messageerror", "error");
+    }
     if let Some(scope) = h.config.worker_scope.clone() { crate::worker_scope::install(vm, h, &scope); }
 }
 
-fn worker_tid(vm: &Vm, h: &WebHost, t: JsValue) -> Option<u64> {
-    h.try_id(vm, t, HostClass::EventTargetObj).filter(|tid| h.sub.workers.entries.get(tid).is_some_and(|e| e.shared.is_none()))
-}
-
-fn security_error<T>(cx: &mut JsContext, message: &str) -> JsResult<T> {
-    with_host(cx, |vm, h| Err(h.dom_exception(vm, "SecurityError", message)))
+// The wrapper retains its brand after termination, even if its JS prototype changes.
+fn worker_tid(vm: &mut Vm, h: &WebHost, t: JsValue, class: &str) -> JsResult<u64> {
+    let tid = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
+    if !crate::js_host::internal(vm, t, 0).as_obj().is_some_and(|p| h.is_proto_any_realm(class, p)) {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    Ok(tid)
 }
 
 /// `new Worker(scriptURL, { type, name, credentials })`.
 fn construct(cx: &mut JsContext, a: &[JsValue], shared: bool) -> JsResult<JsValue> {
     let proto = new_proto(cx, if shared { "SharedWorker" } else { "Worker" })?;
-    let raw = crate::trusted_types_js::verify_trusted_sink(cx, crate::trusted_types_js::TrustedKind::ScriptUrl, arg(a, 0), "Worker constructor")?;
+    crate::dom_bindings::require_args(cx, a, 1)?;
+    let sink = if shared { "SharedWorker constructor" } else { "Worker constructor" };
+    let raw = crate::trusted_types_js::verify_trusted_sink(cx, crate::trusted_types_js::TrustedKind::ScriptUrl, arg(a, 0), sink)?;
     let opts = arg(a, 1);
     let (mut worker_type, mut name, mut credentials) = (WorkerType::Classic, String::new(), CredentialsMode::SameOrigin);
+    let mut extended_lifetime = false;
     if opts.is_object() {
-        let (t, n, c) = (prop(cx, opts, "type")?, prop(cx, opts, "name")?, prop(cx, opts, "credentials")?);
-        if !t.is_undefined() {
-            worker_type = match &*cx.to_string(t)?.to_string() {
-                "classic" => WorkerType::Classic, "module" => WorkerType::Module,
-                other => return Err(cx.vm.type_error(&format!("Unknown worker type '{other}'"))),
-            };
-        }
-        if !n.is_undefined() { name = cx.to_string(n)?.to_string(); }
+        // Web IDL reads and converts dictionary members in lexicographic order.
+        let c = prop(cx, opts, "credentials")?;
         if !c.is_undefined() {
-            credentials = match &*cx.to_string(c)?.to_string() {
+            credentials = match &*cx.to_string(c)? {
                 "omit" => CredentialsMode::Omit, "same-origin" => CredentialsMode::SameOrigin, "include" => CredentialsMode::Include,
                 other => return Err(cx.vm.type_error(&format!("Unknown credentials mode '{other}'"))),
             };
         }
+        if shared {
+            let extended = prop(cx, opts, "extendedLifetime")?;
+            extended_lifetime = cx.vm.truthy(extended);
+        }
+        let n = prop(cx, opts, "name")?;
+        if !n.is_undefined() { name = cx.to_string(n)?.to_string(); }
+        let t = prop(cx, opts, "type")?;
+        if !t.is_undefined() {
+            worker_type = match &*cx.to_string(t)? {
+                "classic" => WorkerType::Classic, "module" => WorkerType::Module,
+                other => return Err(cx.vm.type_error(&format!("Unknown worker type '{other}'"))),
+            };
+        }
+    } else if !opts.is_nullish() {
+        if !shared { return Err(cx.vm.type_error("WorkerOptions must be a dictionary")); }
+        name = cx.to_string(opts)?.to_string();
     }
-    if shared && !opts.is_object() && !opts.is_undefined() { name = cx.to_string(opts)?.to_string(); }
-    // The script URL resolves against the calling document's base: a frame's own, not the page's.
-    let url = with_host(cx, |vm, h| {
-        let base = match crate::frames_nav::caller_doc(vm, h).filter(|&doc| doc != h.page.doc) {
-            Some(doc) => h.document_base(doc),
-            None => h.page.base.clone(),
-        };
-        Ok(Url::parse_with_base(&raw, &base).ok())
-    })?;
-    let Some(url) = url else {
-        return with_host(cx, |vm, h| Err(h.dom_exception(vm, "SyntaxError", &format!("Invalid worker URL '{raw}'"))));
-    };
-    // Scheme policy: same origin as the document that asks, a blob of that origin, data: in an
-    // opaque origin. Local files are of no origin, so no document has workers from them.
-    let origin = with_host(cx, |vm, h| Ok(crate::frames_nav::realm_origin(vm, h)))?;
-    let same = url.origin().same_origin(&origin);
-    let allow_shared = match url.scheme() {
-        "http" | "https" | "blob" if same => true,
-        "data" if !shared => false,
-        _ => return security_error(cx, &format!("A worker of this document cannot be loaded from '{url}'")),
-    };
+    // URL parsing uses the constructor's realm, even when called by a different frame.
     let (vm, h) = host_parts(cx)?;
+    let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
+    let base = if doc == h.page.doc { h.page.base.clone() } else { h.document_base(doc) };
+    let mut url = Url::parse_with_base(&raw, &base)
+        .map_err(|_| h.dom_exception(vm, "SyntaxError", &format!("Invalid worker URL '{raw}'")))?;
+    // A local document learns at once that no local file, itself included, can be its worker.
+    // Any other document gets the asynchronous error of a failed load, as for every refused URL.
+    if url.scheme() == "file" && h.document_url_ref(doc).is_some_and(|u| u.scheme() == "file") {
+        return Err(h.dom_exception(vm, "SecurityError", &format!("A worker of this document cannot be loaded from '{url}'")));
+    }
+    crate::charset::encode_url_query(&mut url, &raw, h.document_charset(doc));
+    h.settle_meta_policies(doc);
+    h.upgrade_insecure(doc, &mut url);
+    // Pin the script before the URL can be revoked, retaining even an opaque creator origin.
+    let blob = if url.scheme() == "blob" { h.blob_url(&url).cloned() } else { None };
+    if let Some(entry) = &blob {
+        let mut registered = entry.url.clone();
+        if let Some(f) = url.fragment() { registered.set_hash(&format!("#{f}")); }
+        url = registered;
+    }
+    // A parse error throws. A failed same-origin fetch reports an asynchronous error.
+    let origin = h.document_origin(doc);
+    let same = matches!(url.scheme(), "http" | "https" | "blob") && url.origin().same_origin(&origin);
     let nesting = h.config.worker_scope.as_ref().map_or(0, |s| s.nesting) + 1;
     if nesting > DEFAULT_MAX_WORKER_NESTING || h.sub.workers.entries.len() >= h.config.max_workers_per_document {
         return Err(h.dom_exception(vm, "QuotaExceededError", "Too many workers in this document"));
@@ -349,65 +409,80 @@ fn construct(cx: &mut JsContext, a: &[JsValue], shared: bool) -> JsResult<JsValu
     let quota = h.sub.workers.quota.get_or_insert_with(Default::default).clone();
     let secure_context = crate::window_attributes::value(vm, h, vm.global, "isSecureContext")
         .is_some_and(|v| vm.truthy(v));
-    let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
-    h.settle_meta_policies(doc);
-    let allowed = h.csp_allows_request(doc, &crate::csp::Request::new(&url, crate::csp::Destination::Worker), Some(vm));
+    let allowed = h.csp_allows_request(doc, &crate::csp::Request::new(&url, crate::csp::Destination::Worker), Some(vm))
+        && (same || url.scheme() == "data");
     let parent_isolated = h.config.worker_scope.as_ref()
         .map_or_else(|| h.page.cross_origin_isolated(), |s| s.cross_origin_isolated);
-    let cross_origin_isolated = allow_shared && parent_isolated;
+    let cross_origin_isolated = same && parent_isolated;
     let allow_shared = cross_origin_isolated;
     let client = WorkerLink::new(h.sub.workers.wake.clone(), false);
     let mut agent = None;
     if allowed {
+        let partition = h.context_storage_key(h.frames.frame_of_doc(doc), &origin);
         let start = |vm: &mut Vm, h: &mut WebHost, link: Arc<WorkerLink>| -> JsResult<()> {
             let Some(quota_lease) = quota.try_acquire(&origin.to_string()) else {
                 return Err(h.dom_exception(vm, "QuotaExceededError", "Too many workers for this origin"));
             };
             h.sub.workers.next_id += 1;
             let kind = if shared { WorkerKind::Shared } else { WorkerKind::Dedicated };
+            let meta = FetchMetadata {
+                destination: if shared { RequestDestination::SharedWorker } else { RequestDestination::Worker },
+                referrer: h.document_referrer_url(doc), referrer_policy: h.document_referrer_policy(doc),
+                top_level: h.fetch_top_level(doc),
+                embedder_policy: h.document_coep(doc), ..Default::default()
+            };
+            let creator = WorkerCreator { origin: origin.clone(), partition: partition.clone(), meta,
+                csp: h.doc_policy(doc).csp, owner: Arc::downgrade(&client) };
             let scope = Arc::new(WorkerScope { link, name: name.clone(), kind, worker_type, script_url: url.clone(),
-                credentials, nesting, cross_origin_isolated, secure_context, closing: AtomicBool::new(false) });
+                credentials, creator: Some(creator), nesting, cross_origin_isolated, secure_context, closing: AtomicBool::new(false) });
             let budget = h.config.script_ops_budget.max(u64::MAX / 4);
             let config = RuntimeConfig {
                 worker_scope: Some(scope.clone()), worker_quota: Some(quota.clone()), wake: None,
                 script_ops_budget: budget, turn_ops_budget: budget, turn_time_budget: None, ..h.config.clone()
             };
             crate::worker_thread::spawn(WorkerSpawnSpec { created_ms: h.clock.date_now(), timezone: h.timezone.clone(),
-                id: h.sub.workers.next_id, scope, fetch_client: h.worker.worker_client(), config, quota_lease })
+                id: h.sub.workers.next_id, scope, blob, fetch_client: h.worker.worker_client(), config, quota_lease })
                 .map_err(|e| vm.type_error(&format!("Could not start the worker: {e}")))
         };
         if shared {
-            let Some(partition) = h.storage_key(&origin) else {
+            let Some(partition) = partition.clone() else {
                 return Err(h.dom_exception(vm, "SecurityError", "SharedWorker storage access denied"));
             };
             let key = SharedKey { namespace: h.config.profile_id.0, partition, url: url.to_string(), name: name.clone() };
             let mut directory = quota.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let existing = directory.get(&key).and_then(Weak::upgrade);
-            agent = Some(match existing {
-                Some(agent) if agent.kind != worker_type || agent.credentials != credentials || agent.isolated != cross_origin_isolated =>
-                    return Err(h.dom_exception(vm, "SecurityError", "Incompatible shared worker options")),
-                Some(agent) if agent.link.attach(&client) => agent,
+            let existing = directory.get(&key).and_then(Weak::upgrade).filter(|agent| !agent.link.terminate.load(Ordering::Acquire));
+            agent = match existing {
+                Some(agent) if agent.kind != worker_type || agent.credentials != credentials
+                    || agent.extended_lifetime != extended_lifetime || agent.isolated != cross_origin_isolated => {
+                    // The client gets a port but never connects to the incompatible worker.
+                    drop(directory);
+                    client.send_to_main(WorkerToMain::ConnectionFailed);
+                    client.send_to_main(WorkerToMain::Closed);
+                    None
+                }
+                Some(agent) if agent.link.attach(&client) => Some(agent),
                 _ => {
                     let link = WorkerLink::new(None, true);
                     link.attach(&client);
                     start(vm, h, link.clone())?;
-                    let agent = Arc::new(SharedAgent { link, kind: worker_type, credentials, isolated: cross_origin_isolated });
+                    let agent = Arc::new(SharedAgent { link, kind: worker_type, credentials, extended_lifetime, isolated: cross_origin_isolated });
                     directory.retain(|_, a| a.strong_count() > 0);
                     directory.insert(key, Arc::downgrade(&agent));
-                    agent
+                    Some(agent)
                 }
-            });
+            };
         } else {
             start(vm, h, client.clone())?;
         }
     } else {
-        let message = "Content-Security-Policy refused the worker".to_owned();
-        client.send_to_main(WorkerToMain::Error { message, filename: String::new(), lineno: 0, colno: 0 });
+        client.send_to_main(WorkerToMain::ConnectionFailed);
         client.send_to_main(WorkerToMain::Closed);
     }
     let tid = h.fresh_id();
     h.host_event_targets.insert(tid, Vec::new());
-    let obj = h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, tid, vec![]);
+    if doc != h.page.doc { h.events.target_owner_frame.insert(tid, doc); }
+    let brand = h.proto(vm, if shared { "SharedWorker" } else { "Worker" });
+    let obj = h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, tid, vec![JsValue::from_obj(brand)]);
     if shared {
         vm.temp_roots.push(obj);
         let hub = h.config.port_hub.as_ref().expect("workers share the messaging hub");
@@ -416,8 +491,7 @@ fn construct(cx: &mut JsContext, a: &[JsValue], shared: bool) -> JsResult<JsValu
         crate::messaging_js::take_ports(h, &[local]);
         vm.temp_roots.push(port);
         track_connection(vm, h, port, Connection::Local(tid));
-        let key = vm.atoms.intern("port");
-        vm.define_value(obj.as_obj().unwrap(), key, port, makepad_js::PropFlags(makepad_js::PropFlags::ENUMERABLE));
+        vm.host_internal_mut(obj.as_obj().unwrap()).unwrap().push(port);
         crate::messaging_js::adopt_port(vm, h, remote);
         crate::messaging_js::take_ports(h, &[remote]);
         let endpoint = crate::messaging_js::neuter(h, remote);
@@ -460,14 +534,14 @@ fn close_connection(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<J
 
 /// `worker.postMessage(message, transfer)` / `(message, { transfer })`.
 fn worker_post(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let target = with_host(cx, |vm, h| Ok(worker_tid(vm, h, t).map(|tid| (tid, h.sub.workers.entries[&tid].allow_shared))))?;
-    let is_worker = with_host(cx, |vm, h| Ok(h.try_id(vm, t, HostClass::EventTargetObj).is_some()))?;
-    if target.is_none() && !is_worker { return Err(cx.vm.type_error("Illegal invocation")); }
+    let tid = with_host(cx, |vm, h| worker_tid(vm, h, t, "Worker"))?;
+    let shared = with_host(cx, |_, h| Ok(h.sub.workers.entries.get(&tid).is_some_and(|e| e.allow_shared)))?;
+    crate::dom_bindings::require_args(cx, a, 1)?;
     let transfer = transfer_arg(cx, arg(a, 1))?;
-    let payload = serialize(cx, arg(a, 0), transfer, target.is_some_and(|t| t.1))?;
+    let payload = serialize(cx, arg(a, 0), transfer, shared)?;
     let (_, h) = host_parts(cx)?;
     // A terminated worker takes nothing; the transfer still happened (HTML).
-    let Some(e) = target.and_then(|(tid, _)| h.sub.workers.entries.get(&tid)) else { return Ok(JsValue::UNDEFINED) };
+    let Some(e) = h.sub.workers.entries.get(&tid) else { return Ok(JsValue::UNDEFINED) };
     if e.link.to_worker.push(MainToWorker::Message(payload)) == MAX_WORKER_CHANNEL_DEPTH {
         h.console(2, format!("A worker has {MAX_WORKER_CHANNEL_DEPTH} messages waiting; it is not keeping up"));
     }
@@ -485,13 +559,25 @@ impl PageSession {
                 .find_map(|(&tid, e)| e.link.to_main.pop().map(|m| (tid, e.obj, m)));
             let Some((tid, obj, msg)) = next else { break };
             w.last_served = tid;
+            let owner = self.host.events.target_owner_frame.get(&tid).copied().unwrap_or(self.host.page.doc);
             match msg {
-                WorkerToMain::Message(payload) => self.deliver_worker_message(obj, payload, events),
-                WorkerToMain::Error { message, filename, lineno, colno } => self.worker_error(obj, message, filename, lineno, colno, events),
                 WorkerToMain::Console { level, message } => page_event(events, PageEvent::Console { level, message }),
                 WorkerToMain::Closed => {
                     w.connections.retain(|_, entry| !matches!(entry, Connection::Local(id) if *id == tid));
                     w.entries.remove(&tid);
+                }
+                _ if !self.host.is_active_doc(owner) => continue,
+                WorkerToMain::PolicyViolation { policy, url, redirected_to } => {
+                    use crate::csp::{Destination, Request};
+                    let request = Request { redirected_to: redirected_to.as_deref(), ..Request::new(&url, Destination::Worker) };
+                    self.host.note_request_violation(None, owner, &request, &policy);
+                }
+                WorkerToMain::Message(payload) => self.deliver_worker_message(owner, obj, payload, events),
+                WorkerToMain::Error { message, filename, lineno, colno } => {
+                    self.run_task_in(owner, events, |cx| worker_error(cx, obj, message, filename, lineno, colno));
+                }
+                WorkerToMain::ConnectionFailed => {
+                    self.run_task_in(owner, events, |cx| crate::events_js::fire_simple(cx, obj, "error"));
                 }
             }
             if self.document != doc { return; }
@@ -501,55 +587,36 @@ impl PageSession {
     /// One `message` task at `target` (a `Worker`, or a worker's global): the payload
     /// deserialized into this realm, a `MessageEvent` dispatched (`messageerror` when it cannot
     /// be), then a microtask checkpoint.
-    pub(crate) fn deliver_worker_message(&mut self, target: ObjId, payload: WorkerPayload, events: &mut Events) {
-        self.run_js_task(events, |cx| {
+    pub(crate) fn deliver_worker_message(&mut self, owner: NodeId, target: ObjId, payload: WorkerPayload, events: &mut Events) {
+        self.run_task_in(owner, events, |cx| {
             let ids = payload.wire.ports.clone();
             crate::structured_wire::message_event(deserialize(cx, payload)).and_then(|(kind, data)| {
                 cx.root(data);
                 let ev = with_host(cx, |vm, h| {
                     let ports = take_ports(h, &ids);
-                    let (_, ev) = h.new_event(vm, "MessageEvent", LiveEvent::new(kind, false, false, JsValue::NULL));
-                    let o = ev.as_obj().unwrap();
-                    vm.temp_roots.push(ev);
-                    field(vm, o, "data", data);
-                    for key in ["origin", "lastEventId"] { let empty = vm.new_string(""); field(vm, o, key, empty); }
-                    field(vm, o, "source", JsValue::NULL);
-                    let ports = vm.new_array(ports);
-                    field(vm, o, "ports", JsValue::from_obj(ports));
-                    vm.temp_roots.pop();
-                    Ok(ev)
+                    let fields = MessageFields::received(vm, data, "", JsValue::NULL, &ports);
+                    Ok(h.new_message_event(vm, kind, fields).1)
                 })?;
                 cx.root(ev);
                 crate::events_js::dispatch(cx, JsValue::from_obj(target), ev).map(|_| ())
             })
         });
     }
+}
 
-    /// An uncaught worker error: `error` at the `Worker`, then the console unless it was cancelled.
-    fn worker_error(&mut self, target: ObjId, message: String, filename: String, lineno: u32, colno: u32, events: &mut Events) {
-        let Some(result) = self.script_entry(|cx| {
-            let ev = with_host(cx, |vm, h| {
-                let mut live = LiveEvent::new("error", false, true, JsValue::NULL);
-                live.trusted = true;
-                let (_, ev) = h.new_event(vm, "ErrorEvent", live);
-                let o = ev.as_obj().unwrap();
-                vm.temp_roots.push(ev);
-                let (m, f) = (vm.new_string(&message), vm.new_string(&filename));
-                field(vm, o, "message", m);
-                field(vm, o, "filename", f);
-                field(vm, o, "lineno", JsValue::number(f64::from(lineno)));
-                field(vm, o, "colno", JsValue::number(f64::from(colno)));
-                field(vm, o, "error", JsValue::NULL);
-                vm.temp_roots.pop();
-                Ok(ev)
-            })?;
-            crate::events_js::dispatch(cx, JsValue::from_obj(target), ev)
-        }) else { return };
-        match result {
-            Ok(true) => page_event(events, PageEvent::Console { level: 3, message: format!("Uncaught (in worker) {message}") }),
-            Ok(false) => {}
-            Err(e) => self.report_error(e),
-        }
-        self.microtasks(events);
+/// Propagate an uncanceled dedicated worker error to its owning global.
+fn worker_error(cx: &mut JsContext, target: ObjId, message: String, filename: String, lineno: u32, colno: u32) -> JsResult<()> {
+    use crate::events_extra::dispatch_error;
+    if dispatch_error(cx, Some(target), &message, JsValue::NULL, &filename, lineno, colno)?
+        && dispatch_error(cx, None, &message, JsValue::NULL, &filename, lineno, colno)? {
+        with_host(cx, |_, h| {
+            if let Some(scope) = h.config.worker_scope.as_ref().filter(|s| s.kind == WorkerKind::Dedicated) {
+                scope.link.send_to_main(WorkerToMain::Error { message, filename, lineno, colno });
+            } else {
+                h.console(3, format!("Uncaught (in worker) {message}"));
+            }
+            Ok(())
+        })?;
     }
+    Ok(())
 }

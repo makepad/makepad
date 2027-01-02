@@ -525,3 +525,40 @@ fn draw_storage_buffers() {
         assert_eq!(source.wgsl.matches("var<storage, read> ").count(), 2, "{}", source.wgsl);
     }
 }
+
+/// A vertex stage has no derivatives, so WGSL takes no `textureSample` in it: what it samples
+/// directly or through a helper reads level 0, as on the other backends. The fragment stage
+/// keeps its own level, also in a helper that both stages run.
+#[test]
+fn vertex_samples_read_level_zero() {
+    let source = draw("{
+    geom: shader.vertex_buffer(vec2f, nil)
+    vertex_pos: shader.vertex_position(vec4f)
+    pixel: shader.fragment_output(0, vec4f)
+    history: shader.texture_2d(float)
+    data: shader.texture_2d(float)
+    v: shader.varying(vec4f)
+    shared: fn(at: vec2){ return self.history.sample(at) }
+    height: fn(at: vec2){ return self.shared(at).x + self.data.sample_nearest(at).x }
+    vertex: fn() {
+        self.v = self.history.sample(self.geom) + vec4(self.height(self.geom))
+        self.vertex_pos = vec4(self.geom, 0.0, 1.0)
+    }
+    fragment: fn() { self.pixel = self.v + self.shared(self.v.xy) + self.data.sample_nearest(self.v.xy) }
+}", false, WgslEmitOptions::webgpu(false));
+    let body = |head: &str| {
+        let at = source.wgsl.find(head).unwrap_or_else(|| panic!("no {head}:\n{}", source.wgsl));
+        source.wgsl[at..].split("\n}").next().unwrap()
+    };
+    let shared = body("fn io_shared(");
+    assert!(shared.contains("textureSample(") && !shared.contains("textureSampleLevel("), "{shared}");
+    assert!(body("fn io_shared_level0(").contains("textureSampleLevel("));
+    let height = body("fn io_height(");
+    assert!(height.contains("io_shared_level0(") && height.contains("textureSampleLevel(") && !height.contains("textureSample("), "{height}");
+    let vertex = body("fn io_vertex(");
+    assert!(vertex.contains("textureSampleLevel(") && !vertex.contains("textureSample("), "{vertex}");
+    let fragment = body("fn io_fragment(");
+    assert!(fragment.contains("io_shared(") && fragment.contains("textureSample("), "{fragment}");
+    let nearest = source.bindings.textures.iter().find(|t| t.name == name("data")).unwrap();
+    assert!(!nearest.filterable, "nearest sampling alone takes any float texture");
+}

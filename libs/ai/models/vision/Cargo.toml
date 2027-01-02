@@ -2,13 +2,18 @@
 name = "makepad-ai-vision"
 version = "0.1.0"
 edition = "2021"
-description = "SAM3 / BiRefNet / DA3 / Real-ESRGAN / Kandinsky ImageSR vision family. Split out of libs/diffusion (lane T6, /aiarch.md)."
+description = "SAM3 / BiRefNet / DA3 / Real-ESRGAN / Kandinsky ImageSR / FaceNet vision family. Split out of libs/diffusion (lane T6, /aiarch.md)."
 license = "MIT"
 
 [dependencies]
 makepad-ai-common = { path = "../common" }
 makepad-ai-loader = { path = "../../loader" }
 makepad-ai-flux = { path = "../flux" }
+# FaceNet runs on the CPU matrix unit.
+makepad-ai-cpu-matrix = { path = "../../cpu_matrix" }
+makepad-micro-serde = { path = "../../../micro_serde" }
+# The face memory's file: a repeated key or trailing text is damage.
+makepad-strict-json = { path = "../../../strict_json" }
 # The multi-view stereo behind scan-mvs.
 makepad-ai-geometry = { path = "../geometry", optional = true }
 # The CUDA kernels (makepad-ai-cuda `cuda`), for the validator bins run on a GPU box.

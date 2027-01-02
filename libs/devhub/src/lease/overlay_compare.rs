@@ -9,7 +9,7 @@ pub fn jit_error(text: &str) -> Option<String> {
     let verdict = text.lines().any(|line| line.starts_with("test result:"));
     text.lines().find(|line| {
         let s = line.to_ascii_lowercase();
-        ["internal compiler error", "rc0002", "patchrefused", "patchreverted", "patch refused", "refused patch", "jit panic", "jit error"].iter().any(|p| s.contains(p))
+        ["internal compiler error", "rc0002", "patchrefused", "patchreverted", "patch refused", "refused patch", "jit panic", "jit error", "relax panic", "relax error"].iter().any(|p| s.contains(p))
             || (s.contains("makepad run bug") && !s.contains("if `cargo test` builds it"))
             || (!verdict && s.contains("panicked at") && ["relax/", "relax_", "relax-", "jit.rs"].iter().any(|p| s.contains(p)))
             || s.trim_start().starts_with("ice:") || s.contains("error: ice") || s.contains("[ice]")

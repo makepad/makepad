@@ -53,6 +53,7 @@ mod output;
 pub mod pushbuf;
 pub mod qmd;
 pub mod qmd_gb202;
+pub mod recovery;
 pub mod regs;
 pub mod surface;
 pub mod tic;
@@ -2608,7 +2609,8 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         }
     }
 
-    /// The faulting GPU VA, once the domain's channel stopped on an MMU fault.
+    /// The faulting GPU VA, once the domain's channel stopped on an MMU fault. Where all domains
+    /// share one queue (`shared_graphics_queue`) this is that queue's fault, whoever caused it.
     pub fn domain_fault_va(&self, id: DomainChannelId) -> Option<u64> {
         match &self.backend {
             DeviceBackend::Gb202(rt) => rt.fault_va(),

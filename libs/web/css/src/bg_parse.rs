@@ -105,7 +105,7 @@ pub(crate) fn parse_image_inner(c: &[Token], ctx: &LengthCtx, cc: ColorCtx, allo
         if lower == "filter" {
             let (inner, _) = filter_image_parts(args, ctx, cc.current)?;
             let img = match inner {
-                [Token::String(url)] => BackgroundImage::Url(url.clone()),
+                [Token::String(url)] => BackgroundImage::Url(url.to_string()),
                 other => parse_image_inner(other, ctx, cc, false, allow_set)?,
             };
             return Some(if img == BackgroundImage::None { solid_image(Color::TRANSPARENT) } else { img });
@@ -164,7 +164,7 @@ fn parse_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<Back
         let comps = split_components(part);
         let Some((first, rest)) = comps.split_first() else { return None };
         let img = match *first {
-            [Token::String(s)] => BackgroundImage::Url(s.clone()),
+            [Token::String(s)] => BackgroundImage::Url(s.to_string()),
             other => parse_image_inner(other, ctx, cc, false, false)?,
         };
         let (mut res, mut mime_ok, mut saw_type) = (None::<f32>, true, false);
@@ -219,7 +219,7 @@ fn parse_image_fn(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_set: bool
             }
         }
         if let [Token::String(s)] = one {
-            selected.get_or_insert_with(|| BackgroundImage::Url(s.clone()));
+            selected.get_or_insert_with(|| BackgroundImage::Url(s.to_string()));
         } else {
             // Validate every alternative, even when the first one was usable.
             let image = parse_image_inner(one, ctx, cc, false, allow_set)?;
@@ -270,13 +270,15 @@ fn size_value(c: &[Token], ctx: &LengthCtx) -> Option<LengthOrAuto> {
 }
 
 fn background_size(c: &[&[Token]], ctx: &LengthCtx) -> Option<BackgroundSize> {
-    Some(match c {
-        [one] if ident_in(one, &["cover"]) => BackgroundSize::Cover,
-        [one] if ident_in(one, &["contain"]) => BackgroundSize::Contain,
-        [w] => BackgroundSize::Explicit(size_value(w, ctx)?, LengthOrAuto::Auto),
-        [w, h] => BackgroundSize::Explicit(size_value(w, ctx)?, size_value(h, ctx)?),
+    let (w, h) = match c {
+        [one] if ident_in(one, &["cover"]) => return Some(BackgroundSize::Cover),
+        [one] if ident_in(one, &["contain"]) => return Some(BackgroundSize::Contain),
+        [w] => (size_value(w, ctx)?, LengthOrAuto::Auto),
+        [w, h] => (size_value(w, ctx)?, size_value(h, ctx)?),
         _ => return None,
-    })
+    };
+    // One form for `auto`, the initial value, so that styles compare equal.
+    Some(if (&w, &h) == (&LengthOrAuto::Auto, &LengthOrAuto::Auto) { BackgroundSize::Auto } else { BackgroundSize::Explicit(w, h) })
 }
 
 pub(crate) fn parse_background_sizes(v: &[Token], ctx: &LengthCtx) -> Option<Vec<BackgroundSize>> {

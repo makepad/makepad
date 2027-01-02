@@ -40,35 +40,32 @@ impl<'a> Cache<'a> {
             // The context-byte profile bypasses this cache. Source offsets,
             // source files and compiler-only notes may all move after an edit.
             copy.file = 0;
-            copy.notes.clear();
-            copy.dbg.clear();
-            copy.inl.clear();
-            copy.inl_slots.clear();
-            copy.nocapture.clear();
-            for b in &mut copy.blocks {
-                b.pos.clear();
-                b.term_pos = 0;
-                for i in &mut b.insts {
-                    match i {
-                        Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s)
-                        | Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) => s.id = 0,
-                        _ => {}
-                    }
-                }
+            if let Some(a) = copy.aux_if() {
+                a.notes.clear();
+                a.dbg.clear();
+                a.inl.clear();
+                a.inl_slots.clear();
+                a.nocapture.clear();
             }
+            copy.blocks.clear_pos();
+            copy.blocks.for_each_inst_mut(|i| match i {
+                Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s) => s.id = 0,
+                any_call!() => copy.ops.edit_call(i, |c, _, _| if let Callee::Host(s) | Callee::CHost(s, _) = c { s.id = 0 }),
+                _ => {}
+            });
             copy.hash_body_mapped(&mut h, &mut |id| fn_ix.get(&id).copied().unwrap_or(u32::MAX));
-            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            for i in f.blocks.iter().flat_map(|b| b.insts) {
                 match i {
                     Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s) => link.sym(s.id).hash(&mut h),
-                    Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) => link.host(s.id).hash(&mut h),
-                    Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), ..) | Inst::FnAddr(_, id) => {
-                        if let Some(&v) = fn_ix.get(id) {
+                    _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(i) => link.host(s.id).hash(&mut h),
+                    _ if let Some(id) = f.ops.fn_slot(i) => {
+                        if let Some(&v) = fn_ix.get(&id) {
                             let callee = funcs[v as usize].1;
-                            (&sigs[v as usize], &callee.rets).hash(&mut h);
-                            for p in &callee.params { callee.vregs[p.0 as usize].hash(&mut h); }
+                            (&sigs[v as usize], &callee.rets()).hash(&mut h);
+                            for p in &callee.params { callee.cls(p.vreg).hash(&mut h); }
                         } else { return false; }
                     }
-                    Inst::Coverage { .. } => return false,
+                    Inst::Coverage(_) => return false,
                     _ => {}
                 }
             }
@@ -347,22 +344,21 @@ mod tests {
             for id in 0u32..65 {
                 let mut f = Func::new(format!("f{id}"), base);
                 let [a, p, r] = std::array::from_fn(|_| f.vreg(Cls::I));
-                f.rets.push(Cls::I);
+                f.push_ret(Cls::I);
                 f.block();
-                let b = &mut f.blocks[0];
-                b.insts = match id {
+                let mut b = f.blocks.at_mut(0);
+                b.set_insts(match id {
                     0 => vec![
                         Inst::Addr(a, Sym::new(1 + base)),
                         Inst::FnAddr(p, 1 + base),
-                        Inst::Call(Callee::Host(Sym::new(1)), vec![a, p], vec![]),
-                        Inst::Call(Callee::Host(Sym::new(0)), vec![], vec![r]),
+                        f.ops.call(Callee::Host(Sym::new(1)), [a, p], []),
+                        f.ops.call(Callee::Host(Sym::new(0)), [], [r]),
                     ],
-                    32 => vec![Inst::Call(Callee::Fn(64 + base), vec![], vec![r])],
+                    32 => vec![f.ops.call(Callee::Fn(64 + base), [], [r])],
                     64 => vec![Inst::Iconst(r, value)],
                     _ => vec![Inst::Iconst(r, id.into())],
-                };
-                b.pos = vec![u64::from(base); b.insts.len()];
-                b.term = Term::Ret(vec![r]);
+                }, u64::from(base));
+                b.term = Term::Ret1(r);
                 m.add_owned_func(id + base, f);
             }
             m.export_func(32 + base, "root");

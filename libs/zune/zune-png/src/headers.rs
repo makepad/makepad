@@ -5,4 +5,5 @@
  */
 
 mod readers;
+pub(crate) use readers::METADATA_INFLATE_LIMIT;
 pub(crate) mod writers;

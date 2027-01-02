@@ -19,6 +19,7 @@ use crate::cli::ask;
 use crate::lease::{ship, CostClass, Kind, Priority, Src};
 use crate::proto::{wall_ms, Record, Sev};
 use crate::state::{Job, JobPanic};
+use makepad_compact_str::CompactStr;
 use makepad_remote::json_str;
 use makepad_remote::link::{Client, Target};
 use makepad_strict_json::{obj, s, Value};
@@ -66,7 +67,7 @@ pub fn start(ctx: Arc<Ctx>) {
                     j.attempts = j.attempts.saturating_sub(1);
                 }
                 // A restart between finish and release resumes the handoff, not the run.
-                "ok" if j.kind == "timed" && (held(j) || pending.contains(&j.id)) => back.push(j.clone()),
+                "ok" if j.kind == "timed" && (held(j) || pending.contains(j.id.as_str())) => back.push(j.clone()),
                 "running" | "paused" if held(j) => back.push(j.clone()),
                 "running" | "paused" if j.exit.is_some() && !super::leg::lease_held(&ctx, &j.lease) => exited.push(j.clone()),
                 "running" | "paused" => {
@@ -75,7 +76,7 @@ pub fn start(ctx: Arc<Ctx>) {
                     }
                     // (a lease that outlived the restart but had nothing running yet ends here)
                     let what = if super::leg::lease_held(&ctx, &j.lease) {
-                        stray.push(j.lease.clone());
+                        stray.push(j.lease.to_string());
                         "the master restarted while it was setting up its lease, so that lease ended"
                     } else {
                         "its lease did not outlive the master's restart"
@@ -253,7 +254,7 @@ fn protected_artifact_leases(ctx: &Ctx, candidates: &[String]) -> Option<BTreeSe
     if candidates.is_empty() { return Some(BTreeSet::new()); }
     let mut protected: BTreeSet<_> = ctx.leases.view().into_iter()
         .filter(|l| !matches!(l.state, crate::lease::sched::State::Ended(_))).map(|l| l.id).collect();
-    protected.extend(ctx.store.read(|d| d.jobs.iter().map(|j| &j.lease).filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>()));
+    protected.extend(ctx.store.read(|d| d.jobs.iter().map(|j| &j.lease).filter(|l| !l.is_empty()).map(|l| l.to_string()).collect::<Vec<_>>()));
     read_guard(&ctx.home, "agent-notes.jsonl", |line| {
         match makepad_strict_json::parse(line.as_bytes()) {
             Ok(v) => row_leases(&v, &mut protected),
@@ -335,8 +336,8 @@ fn prune_snaps(dir: &Path, jobs: &HashSet<String>, upto: u64, live_trees: &HashS
 fn prune_logs(ctx: &Ctx) {
     prune_lease_artifacts_for(ctx, wall_ms(), LEASE_ARTIFACTS_AGE_MS);
     let (jobs, upto, live_trees) = ctx.store.read(|d| {
-        let jobs = d.jobs.iter().filter(|j| !j.snap.is_empty()).map(|j| j.snap.clone()).collect();
-        let trees = d.lives.iter().filter(|x| x.active()).map(|x| x.tree.clone()).collect();
+        let jobs = d.jobs.iter().filter(|j| !j.snap.is_empty()).map(|j| j.snap.to_string()).collect();
+        let trees = d.lives.iter().filter(|x| x.active()).map(|x| x.tree.to_string()).collect();
         (jobs, d.snaps_next, trees)
     });
     let (removed, kept) = prune_snaps(&ctx.logs("jobs").join("snap"), &jobs, upto, &live_trees, FIRST_SNAP.get().copied());
@@ -371,11 +372,11 @@ fn ready(d: &crate::state::Doc, now: u64) -> (Vec<String>, Vec<(String, String)>
     let state = |id: &str| d.jobs.iter().find(|j| j.id == id).map(|j| j.state.clone());
     let (mut go, mut skip) = (Vec::new(), Vec::new());
     for j in d.jobs.iter().filter(|j| j.state == "queued") {
-        let deps: Vec<(String, Option<String>)> = j.after.iter().map(|a| (a.clone(), state(a))).collect();
+        let deps: Vec<(String, Option<CompactStr>)> = j.after.iter().map(|a| (a.clone(), state(a))).collect();
         if let Some((a, s)) = deps.iter().find(|(_, s)| s.as_deref().is_none_or(|s| matches!(s, "failed" | "panicked" | "cancelled" | "skipped" | "lost" | "jit-error"))) {
-            skip.push((j.id.clone(), format!("{a} {}", s.as_deref().unwrap_or("is unknown"))));
+            skip.push((j.id.to_string(), format!("{a} {}", s.as_deref().unwrap_or("is unknown"))));
         } else if deps.iter().all(|(_, s)| s.as_deref() == Some("ok")) && j.again_ms <= now {
-            go.push(j.id.clone());
+            go.push(j.id.to_string());
         }
     }
     (go, skip)
@@ -425,8 +426,8 @@ fn chain_successors(ctx: &Ctx, id: &str) -> Vec<String> {
         let Some(j) = d.jobs.iter().find(|j| j.id == id && j.kind == "timed" && j.state == "ok") else { return Vec::new() };
         let (lane, asked) = (j.lane.clone(), j.asked_ms);
         let ready: Vec<String> = d.jobs.iter().filter(|j| j.state == "queued" && j.kind == "timed" && j.lane == lane && j.after.iter().any(|a| a == id)
-            && j.after.iter().all(|a| d.jobs.iter().any(|dep| dep.id == *a && dep.state == "ok"))).map(|j| j.id.clone()).collect();
-        for j in d.jobs.iter_mut().filter(|j| ready.contains(&j.id) && j.asked_ms == 0) { j.asked_ms = asked; }
+            && j.after.iter().all(|a| d.jobs.iter().any(|dep| dep.id == *a && dep.state == "ok"))).map(|j| j.id.to_string()).collect();
+        for j in d.jobs.iter_mut().filter(|j| ready.iter().any(|id| j.id == *id) && j.asked_ms == 0) { j.asked_ms = asked; }
         ready
     }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Vec::new() })
 }
@@ -616,7 +617,7 @@ fn run(ctx: &Arc<Ctx>, id: &str, notify: Option<mpsc::Sender<()>>) {
             j.asked_ms = wall_ms();
         }
     }).map_or(0, |j| j.asked_ms);
-    let spec = Spec { since_ms: (asked > 0).then_some(asked), lane: if j.shadow_of.is_empty() { j.lane.clone() } else { format!("shadow-{}", j.id) }, agent: j.agent.clone(), kind, needs: j.needs.clone(), prio: j.prio, rev: j.rev.clone(), repo_dir: j.repo_dir.clone(), node: (!j.node_pref.is_empty()).then(|| j.node_pref.clone()) };
+    let spec = Spec { since_ms: (asked > 0).then_some(asked), lane: if j.shadow_of.is_empty() { j.lane.to_string() } else { format!("shadow-{}", j.id) }, agent: j.agent.to_string(), kind, needs: j.needs.to_string(), prio: j.prio, rev: j.rev.to_string(), repo_dir: j.repo_dir.to_string(), node: (!j.node_pref.is_empty()).then(|| j.node_pref.to_string()) };
     let cancelled = || get(ctx, id).is_none_or(|j| j.state == "cancelled");
     let configure = |r: &mut crate::lease::sched::Req| configure_request(r, &j);
     // what it waits for shows in the job (a job waited 23 min on its lane's own lease, its queue
@@ -643,21 +644,21 @@ fn run(ctx: &Arc<Ctx>, id: &str, notify: Option<mpsc::Sender<()>>) {
         }
     };
     let class = j.shadow.then(|| ctx.leases.nodes().into_iter().find(|n| n.name == held.node)).flatten().and_then(|n| {
-        n.caps.as_ref().map(|c| [("arch".to_string(), c.arch.clone()), ("os".into(), c.os.clone()), ("role".into(), n.role().as_str().into())])
+        n.caps.as_ref().map(|c| [("arch".to_string(), c.arch.to_string()), ("os".into(), c.os.to_string()), ("role".into(), n.role().as_str().into())])
     });
     let j = set(ctx, id, |j| {
         if j.state == "leasing" {
             if j.note == *said.borrow() { j.note.clear(); }
             j.state = "running".into();
-            j.lease = held.id.clone();
-            j.node = held.node.clone();
+            j.lease = held.id.as_str().into();
+            j.node = held.node.as_str().into();
             j.granted_ms = wall_ms();
             j.started_ms = j.granted_ms;
             if let Some(class) = &class {
                 let mut needs = crate::lease::sched::parse_needs(&j.needs);
                 needs.retain(|(k, _)| !matches!(k.as_str(), "arch" | "os" | "role"));
                 needs.extend(class.iter().cloned());
-                j.needs = needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+                j.needs = needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",").into();
             }
         }
     });
@@ -679,7 +680,7 @@ fn run(ctx: &Arc<Ctx>, id: &str, notify: Option<mpsc::Sender<()>>) {
             }
         }
     }
-    let j = set(ctx, id, |j| { j.shipped_ms = wall_ms(); j.source = source.clone(); }).unwrap_or(j);
+    let j = set(ctx, id, |j| { j.shipped_ms = wall_ms(); j.source = source.as_str().into(); }).unwrap_or(j);
     event(ctx, Sev::Info, format!("job {id} running on {} ({}{}): {}", held.node, held.id, if j.snap.is_empty() { String::new() } else { format!(", {} {} file(s)", j.snap, j.snap_files) }, crate::proto::clean(&spec_cmd(&j), 160)), Some(&j));
     // (only now: an earlier placement's output stays until this one has its own)
     let file = match std::fs::File::create(&log) {
@@ -776,7 +777,7 @@ fn adopt(ctx: &Ctx, json: &str, take: &dyn Fn(&str, u32, &str) -> Result<(String
     let j = ctx.store.update(|d| {
         let log = ctx.logs("jobs").join(format!("{id}.log")).to_string_lossy().into_owned();
         // its wait was told this lease's verdict: the client said it
-        let j = Job { id, lane: text("lane"), agent: text("agent"), kind: text("kind"), cmd: cmd.clone(), cwd: text("cwd"), rev: text("rev"), repo_dir: text("repo_dir"), class: text("class"), priority: text("priority"), src: text("src"), state: "running".into(), submitted_ms: granted, asked_ms: granted, granted_ms: granted, shipped_ms: granted, started_ms: granted, lease: lease.clone(), node: node.clone(), run_n, log, attempts: 1, adopted: true, idle_told: lease.clone(), note: format!("{lease}'s client handed its run over at the idle verdict"), ..Default::default() };
+        let j = Job { id: id.into(), lane: text("lane").into(), agent: text("agent").into(), kind: text("kind").into(), cmd: cmd.clone(), cwd: text("cwd").into(), rev: text("rev").into(), repo_dir: text("repo_dir").into(), class: text("class").into(), priority: text("priority").into(), src: text("src").into(), state: "running".into(), submitted_ms: granted, asked_ms: granted, granted_ms: granted, shipped_ms: granted, started_ms: granted, lease: lease.as_str().into(), node: node.as_str().into(), run_n, log: log.into(), attempts: 1, adopted: true, idle_told: lease.as_str().into(), note: format!("{lease}'s client handed its run over at the idle verdict"), ..Default::default() };
         d.jobs.push(j.clone());
         j
     })?;
@@ -831,7 +832,7 @@ fn ended(ctx: &Arc<Ctx>, id: &str, held: Held, r: Result<i32, String>, log: &std
     // (a run the node refused is the job's result: another box refuses it too)
     if let Some(e) = r.as_ref().err().filter(|e| !e.starts_with(super::leg::REFUSED)) {
         if !ended_by_hand(ctx, id, e) && !e.contains(" ended (disk): ") && !e.contains(" ended (memory): ") {
-            let node = get(ctx, id).map_or(String::new(), |j| j.node);
+            let node = get(ctx, id).map_or(String::new(), |j| j.node.into());
             if again(ctx, id, &format!("box {node} lost ({})", crate::proto::clean(e, 160)), true) {
                 return;
             }
@@ -876,8 +877,8 @@ fn again(ctx: &Ctx, id: &str, why: &str, box_lost: bool) -> bool {
     let grew = std::cell::Cell::new(false);
     let j = set(ctx, id, |j| {
         if matches!(j.state.as_str(), "leasing" | "running") && !j.adopted && j.holder.is_none_or(crate::os::pid_alive) {
-            if box_lost && !j.node.is_empty() && !j.lost_on.contains(&j.node) {
-                j.lost_on.push(j.node.clone());
+            if box_lost && !j.node.is_empty() && !j.lost_on.iter().any(|n| *n == *j.node) {
+                j.lost_on.push(j.node.to_string());
                 grew.set(j.lost_on.len() >= 2);
             }
             let pause = again_after(j.attempts);
@@ -933,7 +934,7 @@ fn finish(ctx: &Ctx, id: &str, r: Result<i32, String>, log: &std::path::Path) {
     // Source discovery can read many files; do it before taking the state store's lock.
     let none = get(ctx, id).and_then(|j| {
         let mut why = matches!(r, Ok(0)).then(|| crate::testlog::Tally::of(&text).no_pass(&j.cmd)).flatten()?;
-        crate::testlog::no_pass_hint(&mut why, std::path::Path::new(&j.repo_dir), &j.rev, &j.cmd);
+        crate::testlog::no_pass_hint(&mut why, std::path::Path::new(j.repo_dir.as_str()), &j.rev, &j.cmd);
         Some(why)
     });
     let j = set(ctx, id, |j| {
@@ -943,10 +944,10 @@ fn finish(ctx: &Ctx, id: &str, r: Result<i32, String>, log: &std::path::Path) {
         if matches!(r, Ok(makepad_remote::hot::JIT_ERROR_EXIT)) {
             j.errors.clear();
             j.note = makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &text)
-                .map(|v| v.line()).unwrap_or_else(|| "JIT infrastructure error; its verdict record was not received".into());
+                .map(|v| v.line()).unwrap_or_else(|| "Relax infrastructure error; its verdict record was not received".into());
         }
         j.tail = tail;
-        j.log = log.to_string_lossy().into_owned();
+        j.log = log.to_string_lossy().into_owned().into();
         j.state = match (j.state.as_str(), &r) {
             ("cancelled", _) => "cancelled".into(),
             (_, Ok(makepad_remote::hot::JIT_ERROR_EXIT)) => "jit-error".into(),
@@ -1067,7 +1068,7 @@ pub fn on_record(ctx: &Arc<Ctx>, r: &Record) {
         }
         let d = makepad_strict_json::parse(r.detail.as_bytes()).ok();
         let f = |k: &str| d.as_ref().and_then(|d| d.get(k)).and_then(|x| x.as_str()).map(|s| crate::proto::clean(s, 300)).unwrap_or_default();
-        let p = JobPanic { id: f("id"), pid: r.pid, message: f("message"), thread: f("thread"), location: f("location"), at_ms: wall_ms() };
+        let p = JobPanic { id: f("id").into(), pid: r.pid, message: f("message"), thread: f("thread").into(), location: f("location").into(), at_ms: wall_ms() };
         // its process said its crash is expected (RELAX_EXPECTED_CRASH): the test's own, which the
         // test decides; the job runs on, and its result names it (a fixture's deliberate stale
         // access paused J13633 while its script went on, 11-13)
@@ -1083,7 +1084,7 @@ pub fn on_record(ctx: &Arc<Ctx>, r: &Record) {
             if j.state == "running" {
                 j.state = "paused".into();
                 j.panic = Some(p.clone());
-                j.jit_error = format!("JIT panic: {}", p.message);
+                j.jit_error = format!("Relax panic: {}", p.message);
                 j.touched_ms = wall_ms();
             }
         }) else { return };
@@ -1091,7 +1092,7 @@ pub fn on_record(ctx: &Arc<Ctx>, r: &Record) {
             return;
         }
         if !j.shadow_of.is_empty() { end_lease(&j.lease); return; }
-        let pid = if p.id.is_empty() { "P?".to_string() } else { p.id.clone() };
+        let pid = if p.id.is_empty() { "P?".to_string() } else { p.id.to_string() };
         event(
             &ctx,
             Sev::Err,
@@ -1109,7 +1110,7 @@ fn live(ctx: &Ctx, j: &Job) -> String {
         let log = ctx.logs("jobs").join(format!("{}.log", j.id));
         if let Some(text) = log_end(&log, LIVE_READ) {
             (j.errors, j.tail) = digest(&text);
-            j.log = log.to_string_lossy().into_owned();
+            j.log = log.to_string_lossy().into_owned().into();
         }
     }
     crate::state::job_value(&j).to_json()
@@ -1139,7 +1140,7 @@ fn told_idle(ctx: &Ctx, ids: &[String], word: &dyn Fn(&str) -> Option<String>, b
         // waiting for a box: what it waits behind, once per hung lease
         if j.lease.is_empty() {
             let Some((hung, word)) = behind(&j.lane).filter(|(hung, _)| j.idle_told != *hung) else { continue };
-            try_set(ctx, id, |j| j.idle_told = hung)?;
+            try_set(ctx, id, |j| j.idle_told = hung.into())?;
             told.push(format!("{{\"id\":{},\"queued\":true,\"word\":{}}}", json_str(id), json_str(&word)));
             continue;
         }
@@ -1288,7 +1289,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             let want = ids();
             let now = wall_ms();
             ctx.store.update(|d| {
-                for j in d.jobs.iter_mut().filter(|j| want.contains(&j.id) && !j.done() && j.waited_ms == 0) { j.waited_ms = now; }
+                for j in d.jobs.iter_mut().filter(|j| want.iter().any(|id| j.id == *id) && !j.done() && j.waited_ms == 0) { j.waited_ms = now; }
             })?;
             Ok("{}".into())
         }
@@ -1299,7 +1300,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             let (c, followed) = (own.clone(), j.clone());
             if let Err(e) = std::thread::Builder::new().name("devhub-job".into()).spawn(move || reattach(&c, &followed)) {
                 let why = format!("job adopt: no thread to follow it: {e}");
-                finish(&own, &j.id, Err(why.clone()), std::path::Path::new(&j.log));
+                finish(&own, &j.id, Err(why.clone()), std::path::Path::new(j.log.as_str()));
                 return Err(why);
             }
             Ok(format!("{{\"job\":{}}}", json_str(&j.id)))
@@ -1311,7 +1312,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             if verb == "wait" {
                 // an open wait is its jobs' agents talking to devhub (asked again at most every 30 s,
                 // and after a master restart): [`LeaseMaster::agent_heard`]
-                for agent in ctx.store.read(|d| d.jobs.iter().filter(|j| want.contains(&j.id)).map(|j| j.agent.clone()).collect::<Vec<_>>()) {
+                for agent in ctx.store.read(|d| d.jobs.iter().filter(|j| want.iter().any(|id| j.id == *id)).map(|j| j.agent.clone()).collect::<Vec<_>>()) {
                     ctx.leases.agent_heard(&agent);
                 }
                 let ids: Vec<&str> = want.iter().map(String::as_str).collect();
@@ -1678,7 +1679,7 @@ fn reads_jit_store(dir: &std::path::Path, cmd: &[String]) -> Option<String> {
     let by = cmd.iter().find(|w| named(w)).map(|_| "its command".to_string())
         .or_else(|| cmd.iter().find_map(|w| file(w)).map(|f| format!("its script {f}")))?;
     let key = cmd.iter().find(|w| w.len() == 24 && w.bytes().all(|b| b.is_ascii_hexdigit())).map_or("<id>", String::as_str);
-    Some(format!("{by} reads a box's JIT store by hand ({prefix}<id>), and a store evicts all but its newest JITs: ask with `--jit {key}`, which places the job where that JIT is and holds it for the run, and run it as $MAKEPAD_LOADER"))
+    Some(format!("{by} reads a box's Relax store by hand ({prefix}<id>), and a store evicts all but its newest Relax builds: ask with `--jit {key}`, which places the job where that Relax build is and holds it for the run, and run it as $MAKEPAD_LOADER"))
 }
 
 /// Keep submission's capability check and the later lease ask on the same command and cost.
@@ -1777,7 +1778,7 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
         if !note.is_empty() { notes.push(note); }
         let (windows, gap) = crate::lease::native::windows_verdict(&tree, &rev, &cmd);
         if !gap.is_empty() { notes.push(format!("job {}: {gap}", i + 1)); }
-        jobs.push(Job { cwd, holder, shadow, windows, priority: priority.as_str().into(), loader: s(r, "loader"), src: src.as_str().into(), cost: cost.as_str().into(), est_min, cores, ram_gb, whole, hand_in, class: s(r, "class"), kind, needs: s(r, "needs"), node_pref: s(r, "node"), series: s(r, "series"), prio, repo_dir: tree.to_string_lossy().into_owned(), lane, agent: s(r, "agent"), cmd, after: list(r, "after"), state: "queued".into(), ..Default::default() });
+        jobs.push(Job { cwd: cwd.into(), holder, shadow, windows, priority: priority.as_str().into(), loader: s(r, "loader").into(), src: src.as_str().into(), cost: cost.as_str().into(), est_min, cores, ram_gb, whole, hand_in, class: s(r, "class").into(), kind: kind.into(), needs: s(r, "needs").into(), node_pref: s(r, "node").into(), series: s(r, "series").into(), prio, repo_dir: tree.to_string_lossy().into_owned().into(), lane: lane.into(), agent: s(r, "agent").into(), cmd, after: list(r, "after"), state: "queued".into(), ..Default::default() });
     }
     // the base and the snapshot: one for the whole request
     let lane = jobs[0].lane.clone();
@@ -1839,7 +1840,7 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
             j.shadow = false;
             notes.push(format!("job {}: checkout=1 precludes an overlay shadow", i + 1));
         }
-        req.node = (!j.node_pref.is_empty()).then(|| j.node_pref.clone());
+        req.node = (!j.node_pref.is_empty()).then(|| j.node_pref.to_string());
         req.master = true;
         configure_request(&mut req, j);
         req.check_series().map_err(|e| format!("job {}: {e}", i + 1))?;
@@ -1867,10 +1868,10 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
         };
         let mut out = jobs.clone();
         for (i, j) in out.iter_mut().enumerate() {
-            j.id = format!("J{}", first + i as u64);
-            j.batch = batch_id.clone();
-            j.rev = rev.clone();
-            j.snap = snap.clone();
+            j.id = format!("J{}", first + i as u64).into();
+            j.batch = batch_id.as_str().into();
+            j.rev = rev.as_str().into();
+            j.snap = snap.as_str().into();
             j.snap_files = files;
             j.submitted_ms = wall_ms();
             j.asked_ms = 0;
@@ -1922,7 +1923,7 @@ fn rerun(ctx: &Ctx, id: &str) -> Result<String, String> {
     }
     let n = ctx.store.update(|d| {
         d.jobs_next += 1;
-        let n = Job { id: format!("J{}", d.jobs_next), cwd: j.cwd.clone(), priority: j.priority.clone(), loader: j.loader.clone(), src: j.src.clone(), cost: j.cost.clone(), est_min: j.est_min, cores: j.cores, ram_gb: j.ram_gb, whole: j.whole, hand_in: j.hand_in, class: j.class.clone(), kind: j.kind.clone(), needs: j.needs.clone(), node_pref: j.node_pref.clone(), series: j.series.clone(), prio: j.prio, rev: j.rev.clone(), repo_dir: j.repo_dir.clone(), snap: j.snap.clone(), snap_files: j.snap_files, lane: j.lane.clone(), agent: j.agent.clone(), cmd: j.cmd.clone(), state: "queued".into(), submitted_ms: wall_ms(), note: format!("rerun of {id}"), ..Default::default() };
+        let n = Job { id: format!("J{}", d.jobs_next).into(), cwd: j.cwd.clone(), priority: j.priority.clone(), loader: j.loader.clone(), src: j.src.clone(), cost: j.cost.clone(), est_min: j.est_min, cores: j.cores, ram_gb: j.ram_gb, whole: j.whole, hand_in: j.hand_in, class: j.class.clone(), kind: j.kind.clone(), needs: j.needs.clone(), node_pref: j.node_pref.clone(), series: j.series.clone(), prio: j.prio, rev: j.rev.clone(), repo_dir: j.repo_dir.clone(), snap: j.snap.clone(), snap_files: j.snap_files, lane: j.lane.clone(), agent: j.agent.clone(), cmd: j.cmd.clone(), state: "queued".into(), submitted_ms: wall_ms(), note: format!("rerun of {id}"), ..Default::default() };
         d.jobs.push(n.clone());
         n
     })?;
@@ -1974,7 +1975,7 @@ pub fn render(j: &Job, tail: bool) -> String {
         out.push_str(&format!("  whole log: {}\n", j.log));
     }
     // what its tests kept came back with it from its box (the job's log is `<home>/jobs/<id>.log`)
-    if let Some(dir) = std::path::Path::new(&j.log).parent().and_then(std::path::Path::parent).filter(|_| !j.lease.is_empty()).map(|home| crate::lease::master::artifacts_dir(home, &j.lease)) {
+    if let Some(dir) = std::path::Path::new(j.log.as_str()).parent().and_then(std::path::Path::parent).filter(|_| !j.lease.is_empty()).map(|home| crate::lease::master::artifacts_dir(home, &j.lease)) {
         if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) { out.push_str(&format!("  test artifacts: {}\n", dir.display())); }
     }
     out
@@ -1998,7 +1999,7 @@ mod tests {
         std::fs::write(c.repo.join("by_hand.sh"), "\"$HOME/devhub/dev/jit/makepad.jit-$1\" run app\n").unwrap();
         let script = req("bash", &[]).replace("\"cmd\":[\"bash\"]", "\"cmd\":[\"bash\",\"by_hand.sh\",\"0123456789abcdef01234567\"]");
         let e = submit_line(&c, "", false, std::slice::from_ref(&script)).unwrap_err();
-        assert!(e.starts_with("job 1: its script by_hand.sh reads a box's JIT store by hand"), "{e}");
+        assert!(e.starts_with("job 1: its script by_hand.sh reads a box's Relax store by hand"), "{e}");
         assert!(submit_line(&c, "", false, &[with("loader", script)]).is_ok(), "with --jit it runs that JIT");
         std::fs::remove_dir_all(&c.home).unwrap();
     }
@@ -2013,7 +2014,7 @@ mod tests {
         let cmd = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let key = "0123456789abcdef01234567";
         let why = reads_jit_store(&dir, &cmd(&["bash", "zz/by_hand.sh", key, "2"])).expect("refused");
-        assert!(why.starts_with("its script zz/by_hand.sh reads a box's JIT store by hand") && why.contains(&format!("`--jit {key}`")) && why.contains("$MAKEPAD_LOADER"), "{why}");
+        assert!(why.starts_with("its script zz/by_hand.sh reads a box's Relax store by hand") && why.contains(&format!("`--jit {key}`")) && why.contains("$MAKEPAD_LOADER"), "{why}");
         let why = reads_jit_store(&dir, &cmd(&["env", "A=1", "/home/x/devhub/dev/jit/makepad.jit-abc", "run"])).expect("refused");
         assert!(why.starts_with("its command reads") && why.contains("`--jit <id>`"), "{why}");
         assert_eq!(reads_jit_store(&dir, &cmd(&["bash", "zz/loader.sh", key])), None, "$MAKEPAD_LOADER is the JIT it asked for");
@@ -2170,11 +2171,11 @@ mod tests {
         let j = adopt(&c, body, &taken).unwrap();
         assert_eq!(j.id, "J2", "adoption uses the reserved id and skips the refused take's number");
         assert_eq!((j.state.as_str(), j.lease.as_str(), j.node.as_str(), j.run_n, j.started_ms, j.cmd.join(" ")), ("running", "L7", "node-a", 2, 5_000, "cargo test".to_string()));
-        assert_eq!(told_idle(&c, std::slice::from_ref(&j.id), &|lease| Some(format!("{lease} idle")), &|_| None).unwrap(), "[]", "its client said the verdict");
+        assert_eq!(told_idle(&c, &[j.id.to_string()], &|lease| Some(format!("{lease} idle")), &|_| None).unwrap(), "[]", "its client said the verdict");
         assert!(!again(&c, &j.id, "box node-a lost", true), "never placed again");
         std::fs::create_dir_all(c.logs("jobs")).unwrap();
         std::fs::create_dir_all(c.logs(LEASE_LOGS)).unwrap();
-        let log = std::path::PathBuf::from(&j.log);
+        let log = std::path::PathBuf::from(j.log.as_str());
         std::fs::write(&log, "running 1 test\ntest a ...\n").unwrap();
         std::fs::write(c.logs(LEASE_LOGS).join("L7.log"), "== node-a: its processes and last lines when it stalled (L7 test@node-a of lane1: every process idle for 10m00s)\npid 7: sleep 3600\n").unwrap();
         finish(&c, &j.id, Err("L7 ended (cancelled): cancelled by user".into()), &log);
@@ -2643,13 +2644,13 @@ mod tests {
         assert!(serve(&c, "job cancel J5").unwrap().contains("cancelled"));
         let r = serve(&c, "job rerun J1").unwrap();
         assert!(r.contains("\"J6\""), "{r}");
-        assert_eq!(c.store.read(|d| (d.jobs[5].snap.clone(), d.jobs[5].cmd.clone(), d.jobs[5].after.len())), ("S1".to_string(), vec!["check".to_string()], 0));
+        assert_eq!(c.store.read(|d| (d.jobs[5].snap.clone(), d.jobs[5].cmd.clone(), d.jobs[5].after.len())), ("S1".into(), vec!["check".to_string()], 0));
         c.store.update(|d| d.jobs[5].state = "cancelled".into()).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         assert!(serve(&c, "job get J5 J9").unwrap().contains("\"state\":\"unknown\""));
         assert!(serve(&c, "job resume J5 P1 retry").unwrap_err().contains("not paused"));
         // a lane named in upper case is the same lane: folded at submit
         submit_line(&c, "rc-t", false, &[req("x", &[]).replace("\"lane1\"", "\"LANE1\"")]).unwrap();
-        assert_eq!(c.store.read(|d| d.jobs.last().map(|j| j.lane.clone())), Some("lane1".to_string()));
+        assert_eq!(c.store.read(|d| d.jobs.last().map(|j| j.lane.clone())), Some("lane1".into()));
         // the master's lease ask names each followed nested repository a pin does not name, from
         // its tip, beside the pin's halves: a warm leg's pin of the pair alone built a tree without
         // makepad/apps once commercial read Fab there (#8321, 11-22). A side the pin names and the
@@ -2731,10 +2732,10 @@ mod tests {
         let reply = submit_line(&c, &rev, false, &jobs).unwrap();
         assert!(reply.contains("reads history"), "{reply}");
         assert_eq!(c.store.read(|d| d.jobs.iter().map(|j| (j.src.clone(), j.needs.clone())).collect::<Vec<_>>()),
-            vec![("tree".to_string(), "checkout=1".to_string()); 3]);
+            vec![("tree".into(), "checkout=1".into()); 3]);
         let pin = crate::lease::Pin::of_rev(&rev).unwrap();
         let live = |pin: &crate::lease::Pin| {
-            let mut session = crate::state::Live { test: true, app: "nested-demo".into(), tree: c.repo.to_string_lossy().into_owned(),
+            let mut session = crate::state::Live { test: true, app: "nested-demo".into(), tree: c.repo.to_string_lossy().into_owned().into(),
                 src: "overlay".into(), needs: "os=linux".into(), ..Default::default() };
             super::super::live::select_live_source(&mut session, pin).unwrap();
             (session.src, session.needs)
@@ -2827,7 +2828,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let dir = crate::lease::master::artifacts_dir(&home, "L5");
         std::fs::create_dir_all(&dir).unwrap();
-        let j = Job { id: "J5".into(), state: "ok".into(), lease: "L5".into(), log: home.join("jobs/J5.log").display().to_string(), ..Default::default() };
+        let j = Job { id: "J5".into(), state: "ok".into(), lease: "L5".into(), log: home.join("jobs/J5.log").display().to_string().into(), ..Default::default() };
         assert!(!render(&j, false).contains("test artifacts"), "an empty folder is no artifacts");
         std::fs::write(dir.join("grab.png"), b"PNG").unwrap();
         assert!(render(&j, false).contains(&format!("  test artifacts: {}\n", dir.display())), "{}", render(&j, false));
@@ -2843,7 +2844,7 @@ mod tests {
     fn a_pause_lasts_while_the_panic_is_parked_and_the_exit_decides() {
         let c = Arc::new(ctx("parks"));
         let p = JobPanic { id: "P1".into(), pid: 7, message: "expected".into(), ..Default::default() };
-        let paused = |id: &str| Job { id: id.into(), state: "paused".into(), panic: Some(p.clone()), jit_error: "JIT panic: expected".into(), ..Default::default() };
+        let paused = |id: &str| Job { id: id.into(), state: "paused".into(), panic: Some(p.clone()), jit_error: "Relax panic: expected".into(), ..Default::default() };
         c.store.update(|d| {
             d.jobs.extend(["J1", "J2", "J3", "J4"].map(paused));
             d.jobs.push(Job { id: "J5".into(), state: "running".into(), ..Default::default() });
@@ -2855,7 +2856,7 @@ mod tests {
         assert_eq!(state("J1"), "paused");
         // the park ended: the job runs on, the panic stays on its record
         super::runs_on(&c, &|j, _| (j.id == "J1").then_some(false).or(Some(true)));
-        assert_eq!((state("J1"), state("J2")), ("running".to_string(), "paused".to_string()));
+        assert_eq!((state("J1"), state("J2")), ("running".into(), "paused".into()));
         let j1 = super::get(&c, "J1").unwrap();
         assert!(j1.jit_error.is_empty() && j1.panic == Some(p.clone()) && j1.note.contains("P1 of pid 7"), "{j1:?}");
         assert!(render(&j1, false).contains("panic P1: expected") && !render(&j1, false).contains("job resume"));
@@ -2867,7 +2868,7 @@ mod tests {
         // a script that ended in the moment before the park's end is seen: its exit, too
         super::finish(&c, "J2", Ok(0), &log);
         super::finish(&c, "J3", Ok(101), &log);
-        assert_eq!((state("J2"), state("J3")), ("ok".to_string(), "failed".to_string()));
+        assert_eq!((state("J2"), state("J3")), ("ok".into(), "failed".into()));
         // the agent or the limit released the box with the panic parked: the process it kills is
         // no park that ended, and a job back to running would be placed again by its ended lease
         serve(&c, "job release J4").unwrap();

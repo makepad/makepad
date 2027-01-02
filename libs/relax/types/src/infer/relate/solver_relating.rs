@@ -4,7 +4,7 @@ use super::*;
 use crate::consts::{ConstKind, InferConst, IsRigid};
 use crate::next_solver::{PredicateKind, ClauseKind, AliasTerm, Goal, Predicate, ProjectionClause, SubtypePredicate, Term};
 use crate::next_solver::ParamEnvId;
-use crate::fxhash::HashSet;
+use crate::types::fold::SmallMap;
 
 pub struct SolverRelating<'a, 'tcx> {
     pub(crate) infcx: &'a InferCtxt<'tcx>,
@@ -12,13 +12,13 @@ pub struct SolverRelating<'a, 'tcx> {
     param_env: ParamEnvId,
     ambient_variance: V,
     pub goals: Vec<Goal>,
-    cache: HashSet<(V, TyId, TyId)>,
+    cache: SmallMap<(V, TyId, TyId), ()>,
 }
 
 impl<'a, 'tcx> SolverRelating<'a, 'tcx> {
     pub fn new(infcx: &'a InferCtxt<'tcx>,
     prog: &'a crate::program::Program, ambient_variance: V, param_env: ParamEnvId) -> Self {
-        Self { infcx, prog, param_env, ambient_variance, goals: Vec::new(), cache: HashSet::default() }
+        Self { infcx, prog, param_env, ambient_variance, goals: Vec::new(), cache: SmallMap::new() }
     }
     fn register_predicate(&mut self, predicate: Predicate) { self.goals.push(Goal { param_env: self.param_env, predicate }); }
 }
@@ -33,7 +33,7 @@ impl<'tcx> TypeRelation<'tcx> for SolverRelating<'_, 'tcx> {
         let infcx = self.infcx;
         let a = infcx.shallow_resolve(a);
         let b = infcx.shallow_resolve(b);
-        if a == b || self.cache.contains(&(self.ambient_variance, a, b)) { return Ok(a); }
+        if a == b || self.cache.get((self.ambient_variance, a, b)).is_some() { return Ok(a); }
         let variance = self.ambient_variance;
         match (infcx.tcx.tys.kind(a), infcx.tcx.tys.kind(b)) {
             (TyKind::Infer(av), TyKind::Infer(bv)) => match self.ambient_variance {
@@ -66,7 +66,7 @@ impl<'tcx> TypeRelation<'tcx> for SolverRelating<'_, 'tcx> {
             (TyKind::Error, _) | (_, TyKind::Error) => { infcx.set_tainted_by_errors(); return Ok(infcx.tcx.tys.error); }
             _ => { structurally_relate_tys(self, a, b)?; }
         }
-        self.cache.insert((self.ambient_variance, a, b));
+        self.cache.insert((self.ambient_variance, a, b), ());
         Ok(a)
     }
     fn regions(&mut self, a: RegionId, b: RegionId) -> Result<RegionId, TypeError> {
@@ -138,12 +138,12 @@ impl<'tcx> TypeRelation<'tcx> for SolverRelating<'_, 'tcx> {
         if matches!(self.ambient_variance, V::Co | V::Inv) {
             let bp = infcx.enter_forall_args_and_leak_universe(b);
             let ai = infcx.instantiate_binder_args_with_infer(a);
-            relate_args(self, &ai, &bp)?;
+            relate_args_for_constraints(self, &ai, &bp)?;
         }
         if matches!(self.ambient_variance, V::Contra | V::Inv) {
             let ap = infcx.enter_forall_args_and_leak_universe(a);
             let bi = infcx.instantiate_binder_args_with_infer(b);
-            relate_args(self, &ap, &bi)?;
+            relate_args_for_constraints(self, &ap, &bi)?;
         }
         Ok(a.to_vec())
     }

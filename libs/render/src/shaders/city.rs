@@ -15,8 +15,8 @@ script_mod! {
     //   * glass: a reflection of the sky and of a skyline of neighbouring
     //     towers (a hashed silhouette around the compass), Schlick Fresnel,
     //     per-pane flatness error so a curtain wall breaks into panes, and
-    //     behind it a ROOM (interior mapping: back wall, side walls, floor,
-    //     ceiling with a light, blinds) that lights up on its own hour;
+    //     behind it a ROOM (interior mapping: SceneInterior's analytic room)
+    //     that lights up on its own hour;
     //   * paint: a base lobe under a clear coat with its own reflection;
     //   * emissive: lamps, lenses and posters, brighter after dark;
     //   * plain: roughness and metal per texel (wet asphalt, steel).
@@ -28,6 +28,7 @@ script_mod! {
         // `vs_5_0` allows.
         city: uniform(vec4(0.0, 0.0, 0.0, 0.0))
 
+        mat_room_box: mod.draw.SceneInterior.mat_room_box
         c_hash: fn(p: vec2) -> float {
             return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
         }
@@ -80,7 +81,7 @@ script_mod! {
             if cut <= 0.0 { self.clip() }
             let kind = self.metallic
             let night = self.city.x
-            var orm = self.orm_map.sample_repeat(self.v_uv)
+            var orm = self.orm_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x)
             let pos = self.v_csm.xyz
             let to_eye = self.eye.xyz - pos
             let dist = length(to_eye)
@@ -99,8 +100,8 @@ script_mod! {
                 let into = max(dot(rd, ng * (0.0 - 1.0)), 0.08)
                 let k = 0.22 / 14.4 / into * (1.0 - smoothstep(90.0, 140.0, dist))
                 let uv2 = self.v_uv + vec2(dot(rd, tx) * k, (0.0 - rd.y) * k)
-                let orm2 = self.orm_map.sample_repeat(uv2)
-                let tex2 = self.tex.sample_repeat(uv2)
+                let orm2 = self.orm_map.sample_bias_repeat(uv2, self.lod_ctl.x)
+                let tex2 = self.tex.sample_bias_repeat(uv2, self.lod_ctl.x)
                 reveal = 1.0 - orm2.x
                 orm = vec4(orm2.x, mix(orm2.y, 0.8, reveal), mix(orm2.z, 0.0, reveal), orm2.w)
                 tex = vec4(tex2.xyz, mix(tex2.w, 1.0, reveal))
@@ -113,7 +114,7 @@ script_mod! {
             var albedo = self.to_scene(tex.xyz) * self.to_lin(self.v_tint.xyz) * tintc
             var n = ng
             if self.detail_st.x > 0.001 {
-                let det = self.detail_map.sample_repeat(self.v_uv * self.detail_st)
+                let det = self.detail_map.sample_bias_repeat(self.v_uv * self.detail_st, self.lod_ctl.x)
                 albedo = albedo * det.xyz * 2.0
                 // Bump from the grain (surface-gradient bump mapping on the
                 // screen derivatives): masonry reads as relief under a low
@@ -251,44 +252,15 @@ script_mod! {
                     if kind < 1.5 && dist < 220.0 {
                         // Interior mapping: a 3.6 x 3.6 x (3-6) m room behind
                         // each cell, entered where this pixel is.
-                        let cu = fract(self.v_uv.x * 4.0)
-                        let cv = 1.0 - fract(self.v_uv.y * 4.0)
-                        let rd = v * (0.0 - 1.0)
-                        let da = dot(rd, tax)
-                        let db = rd.y
-                        let dc = max(dot(rd, ng * (0.0 - 1.0)), 0.05)
+                        let uv = vec2(fract(self.v_uv.x * 4.0), 1.0 - fract(self.v_uv.y * 4.0))
                         let depth = 3.0 + pid * 3.0
-                        let pa = cu * 3.6
-                        let pb = cv * 3.6
-                        let sa = step(0.0, da)
-                        let sb = step(0.0, db)
-                        let ta = (sa * 3.6 - pa) / (da + mix(0.0 - 0.0001, 0.0001, sa))
-                        let tb = (sb * 3.6 - pb) / (db + mix(0.0 - 0.0001, 0.0001, sb))
-                        let tc = depth / dc
-                        let t = min(ta, min(tb, tc))
-                        let hp = vec3(pa + da * t, pb + db * t, dc * t)
-                        let wallc = mix(vec3(0.55, 0.52, 0.48), vec3(0.42, 0.46, 0.5), fract(pid * 3.7))
-                        var rc = wallc * 0.8
-                        // Back wall: a picture / shelf band.
-                        if t >= tc - 0.001 {
-                            let band = step(1.1, hp.y) * step(hp.y, 1.8) * step(0.6, hp.x) * step(hp.x, 3.0)
-                            rc = mix(wallc, wallc * 0.45, band * step(0.4, fract(pid * 5.3)))
-                        }
-                        if t >= tb - 0.001 && t < tc - 0.001 {
-                            // Floor dark, ceiling bright with a light panel.
-                            let panel = step(1.2, hp.x) * step(hp.x, 2.4) * step(1.0, hp.z) * step(hp.z, depth - 1.0)
-                            rc = mix(vec3(0.16, 0.13, 0.11), vec3(0.72, 0.72, 0.7) + vec3(1.2, 1.1, 0.95) * (panel * on), sb)
-                        }
-                        if t >= ta - 0.001 && t < tb - 0.001 && t < tc - 0.001 { rc = wallc * 0.62 }
-                        // Depth falloff, then blinds across the pane's top.
-                        rc = rc * (1.0 - 0.1 * min(hp.z, 5.0))
-                        let blind = step(0.55, fract(pid * 11.3)) * fract(pid * 17.9) * 0.7
-                        rc = mix(rc, vec3(0.78, 0.74, 0.66), step(1.0 - blind, cv))
-                        room = rc * (ambient * 0.35 + self.sun_color * 0.02)
+                        let ray = vec2(dot(v, tax), v.y) * (0.0 - depth / (3.6 * max(dot(v, ng), 0.05)))
+                        let pixel = max(length(dFdx(self.v_uv)), length(dFdy(self.v_uv))) * 4.0
+                        let seed = vec3(fract(pid * 5.3), mix(0.5 * fract(pid * 17.9), 0.75, on), fract(pid * 3.7))
+                        room = self.mat_room_box(uv, ray, seed, pixel, ambient, self.sun_color * 0.1) * vec3(0.72, 0.78, 0.78)
                         let fade = smoothstep(120.0, 220.0, dist)
                         roomed = 1.0 - fade
                         room = mix(room, albedo * (ambient * 0.6), fade)
-                        if on > 0.001 { room = room + rc * warm * (glow * 2.0) * roomed }
                     }
                     let cap = max(max(lit.x, max(lit.y, lit.z)) * 3.0, 0.12)
                     let gl = warm * glow

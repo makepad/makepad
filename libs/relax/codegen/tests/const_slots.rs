@@ -12,8 +12,7 @@ fn ro(_: usize, s: Sym, n: u32) -> passes::RoRead {
     }
 }
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(123);
+    f.blocks.at_mut(b as usize).push(i, 123);
 }
 // Entry initializes a table; a different block indexes it with a runtime parameter.
 fn table() -> Func {
@@ -21,8 +20,8 @@ fn table() -> Func {
     for _ in 0..6 {
         f.vreg(Cls::I);
     }
-    f.params.push(VReg(0));
-    f.rets.push(Cls::I);
+    f.params.push(VReg(0).into());
+    f.push_ret(Cls::I);
     f.slot(128, 8);
     f.block();
     f.block();
@@ -32,7 +31,7 @@ fn table() -> Func {
     f.blocks[0].term = Term::Jump(1);
     push(&mut f, 1, Inst::IBin(IOp::Add, U64, VReg(3), VReg(1), VReg(0)));
     push(&mut f, 1, Inst::Load(Mem::Int(8, false), VReg(4), VReg(3), 0));
-    f.blocks[1].term = Term::Ret(vec![VReg(4)]);
+    f.blocks[1].term = Term::Ret1(VReg(4));
     f
 }
 fn reject(mut f: Func) {
@@ -43,23 +42,23 @@ fn reject(mut f: Func) {
 #[test]
 fn indexed_reads_use_immutable_symbol() {
     let mut f = table();
-    // An unrelated call cannot modify the immutable source or the private destination.
-    push(&mut f, 0, Inst::Call(Callee::Fn(42), vec![], vec![]));
+    let call = f.ops.call(Callee::Fn(42), [], []);
+    push(&mut f, 0, call);
     assert!(opt::forward_const_slots(&mut f, Some(passes::RoReader::new(ro, 0))));
-    assert!(matches!(f.blocks[0].insts[0], Inst::Addr(VReg(1), Sym { id: 7, off: 0 })));
-    assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Copy(..))));
+    assert!(matches!(f.blocks.insts(0)[0], Inst::Addr(VReg(1), Sym { id: 7, off: 0 })));
+    assert!(!f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::Copy(..))));
     f.verify().unwrap();
 }
 #[test]
 fn reject_mutable_source_partial_copy_and_source_overrun() {
     let mut f = table();
-    f.blocks[0].insts[1] = Inst::Addr(VReg(2), Sym::new(8));
+    f.blocks.at_mut(0).set(1, Inst::Addr(VReg(2), Sym::new(8)));
     reject(f);
     let mut f = table();
-    f.blocks[0].insts[2] = Inst::Copy(VReg(1), VReg(2), 64);
+    f.blocks.at_mut(0).set(2, Inst::Copy(VReg(1), VReg(2), 64));
     reject(f);
     let mut f = table();
-    f.blocks[0].insts[1] = Inst::Addr(VReg(2), Sym::new(7).plus(8));
+    f.blocks.at_mut(0).set(1, Inst::Addr(VReg(2), Sym::new(7).plus(8)));
     reject(f);
 }
 #[test]
@@ -67,7 +66,7 @@ fn reject_writes_and_escapes_through_indexed_pointer() {
     for i in [
         Inst::Store(Mem::Int(8, false), VReg(3), 0, VReg(0)),
         Inst::Copy(VReg(3), VReg(2), 8),
-        Inst::Call(Callee::Fn(42), vec![VReg(3)], vec![]),
+        OpPool::default().call(Callee::Fn(42), [VReg(3)], []),
         Inst::Store(Mem::Int(8, false), VReg(0), 0, VReg(3)),
         Inst::ICmp(Cond::Eq, false, VReg(5), VReg(3), VReg(0)),
         Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Volatile, VReg(5), VReg(3)),
@@ -77,7 +76,7 @@ fn reject_writes_and_escapes_through_indexed_pointer() {
         reject(f);
     }
     let mut f = table();
-    f.blocks[1].term = Term::Ret(vec![VReg(3)]);
+    f.blocks[1].term = Term::Ret1(VReg(3));
     reject(f);
 }
 #[test]
@@ -96,18 +95,16 @@ fn reject_multiple_writes_and_pointer_redefinitions() {
 fn initializer_must_dominate_reads() {
     let mut f = table();
     // Move the copy after an early read (source remains an Addr, defined before the copy).
-    f.blocks[0].insts = vec![
+    f.blocks.at_mut(0).set_insts(vec![
         Inst::SlotAddr(VReg(1), 0),
         Inst::Addr(VReg(2), Sym::new(7)),
         Inst::Load(Mem::Int(8, false), VReg(5), VReg(1), 0),
         Inst::Copy(VReg(1), VReg(2), 128),
-    ];
-    f.blocks[0].pos = vec![123; 4];
+    ], 123);
     reject(f);
     let mut f = table();
     f.block();
-    let copy = f.blocks[0].insts.pop().unwrap();
-    f.blocks[0].pos.pop();
+    let copy = f.blocks.at_mut(0).pop().unwrap();
     push(&mut f, 2, copy);
     f.blocks[0].term = Term::Branch(VReg(0), 1, 2);
     f.blocks[2].term = Term::Jump(1);
@@ -118,7 +115,7 @@ fn loop_reads_and_copy_out_are_safe() {
     let mut f = table();
     f.blocks[1].term = Term::Branch(VReg(0), 1, 2);
     f.block();
-    f.blocks[2].term = Term::Ret(vec![VReg(4)]);
+    f.blocks[2].term = Term::Ret1(VReg(4));
     push(&mut f, 1, Inst::Copy(VReg(0), VReg(3), 8));
     assert!(opt::forward_const_slots(&mut f, Some(passes::RoReader::new(ro, 0))));
     f.verify().unwrap();

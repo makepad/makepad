@@ -46,6 +46,9 @@ makepad-os-apple-installer = { path = "../../os/platforms/apple/installer" }
 makepad-qr = { path = "../../libs/qr" }
 makepad-os-dho900-pkg = { path = "../../os/tools/dho900_img/pkg" }
 makepad-rpi5-img = { path = "../../os/tools/rpi5_img" }
+makepad-os-fs-common = { path = "../../os/drivers/fs/fs_common" }
+makepad-os-fs-exfat = { path = "../../os/drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-fs-mpfs = { path = "../../os/drivers/fs/fs_mpfs" }
 
 [lints.rust]
 # app_main! selects its MakepadOS entry with cfg(makepad_os).
@@ -53,7 +56,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_os)"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 makepad-os-kvm = { path = "../../os/kvm_run" }
-makepad-os-fs-exfat = { path = "../../os/drivers/fs/fs_exfat", features = ["mkpos-img"] }
-makepad-os-fs-mpfs = { path = "../../os/drivers/fs/fs_mpfs" }
 makepad-shared-bytes = { path = "../../libs/shared_bytes" }
 makepad-git-oid = { path = "../../libs/git_oid" }

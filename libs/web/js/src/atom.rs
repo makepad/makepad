@@ -186,6 +186,10 @@ enum AtomEntry {
     Private(Rc<str>),
 }
 
+// One entry per interned name: two words of text and a tag.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Atom>() == 4 && std::mem::size_of::<Option<AtomEntry>>() <= 24);
+
 #[derive(Clone)]
 struct Keyword {
     text: Rc<str>,

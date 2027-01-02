@@ -1,13 +1,12 @@
-//! The gate in front of a PoolV2-direct launch on MakepadOS. The resident (`makepad-jit`) and the
-//! image tools ask the same questions before code from a v2 generation may run: does this
+//! The gate in front of a launch from stored code on MakepadOS. The resident (`makepad-relax`) and the
+//! image tools ask the same questions before stored code may run: does this
 //! receiver speak the sealed PAL, does the stored app seal name this receiver's build, and does
 //! the boot manifest the image carries name the same build as its seal. Any refusal sends the
-//! launch to the legacy or cold path; mismatched code never runs.
+//! launch to the cold path; mismatched code never runs.
 
 use super::{domain_digest, pool_app_digest, seal_mismatch, JitBootManifest, SourcePacks, PoolApp, PoolSealInputs, PoolTarget, SealError,
     SealField};
-use crate::pool_wire::index::Index;
-use crate::pool_wire::recipe::{AppRecipe, AppSeal};
+use crate::pool_wire::recipe::AppSeal;
 use crate::pool_wire::record::ABI_A64_LSE;
 use crate::pool_wire::WireError;
 use core::fmt;
@@ -43,18 +42,8 @@ pub fn receiver_seal_inputs<'a>(manifest: &JitBootManifest, app: PoolApp, target
 }
 
 impl PoolSealInputs<'_> {
-    /// Validate the three fields measurable from install media for every
-    /// application. The resident checks the compiler and PAL at launch.
-    pub fn check_pristine_index(&self, index: &Index<'_>) -> Result<(), WireError> {
-        use crate::pool_wire::{index::{AppEntry, Section}, WireReader};
-        for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
-            let app = AppEntry::decode(&mut WireReader::new(row))?;
-            self.check_pristine_seal(&index.recipe(&app)?.seal)?;
-        }
-        Ok(())
-    }
-
-    /// The same three fields of one app seal.
+    /// Checks the three fields of an app's stated seal that install media can measure. The
+    /// resident checks the compiler and PAL at launch.
     pub fn check_pristine_seal(&self, seal: &AppSeal) -> Result<(), WireError> {
         let source = super::pristine_pool_source_seal(self).map_err(|_| WireError::Invalid { field: "source seal" })?;
         if seal.source_seal != source.digest || seal.build_env_digest != domain_digest(b"MKPBIN02", &[&self.binary])
@@ -174,19 +163,10 @@ pub fn check_seal_against_manifest(seal: &AppSeal, manifest: &JitBootManifest, a
     }
 }
 
-/// The recipe of the app `expected` names, when its stored seal is exactly `expected`.
-pub fn select_pool_app<'a>(index: &Index<'a>, expected: &AppSeal) -> Result<AppRecipe<'a>, PoolBootRefusal> {
-    let app = match index.app(expected.key) {
-        Ok(app) => app,
-        // The app table's lookup reports an absent key this way; every other error is damage.
-        Err(WireError::Invalid { field: "missing index key" }) => return Err(PoolBootRefusal::NoApp),
-        Err(e) => return Err(PoolBootRefusal::Wire(e)),
-    };
-    let recipe = index.recipe(&app).map_err(PoolBootRefusal::Wire)?;
-    match seal_mismatch(expected, &recipe.seal) {
-        Some(field) => Err(PoolBootRefusal::SealMismatch(field)),
-        None => Ok(recipe),
-    }
+/// Whether an archive's app, by the seal it states, is the one `expected` names.
+pub fn check_stored_seal(stored: Option<&AppSeal>, expected: &AppSeal) -> Result<(), PoolBootRefusal> {
+    let stored = stored.ok_or(PoolBootRefusal::NoApp)?;
+    seal_mismatch(expected, stored).map_or(Ok(()), |field| Err(PoolBootRefusal::SealMismatch(field)))
 }
 
 // The WM headset worker calls libasound only after finding a matching USB sound card under
@@ -209,10 +189,9 @@ pub const fn optional_imports(app: PoolApp) -> &'static [&'static str] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::pool_fixture::{inputs, pool, seal, AppSpec};
+    use super::super::pool_fixture::{inputs, seal};
     use super::super::{pool_app_seal, pristine_pool_source_seal, JIT_MANIFEST_MAGIC, JIT_MANIFEST_VERSION};
     use super::*;
-    use crate::pool_wire::NeverCancel;
 
     fn manifest_of(i: &PoolSealInputs<'_>) -> JitBootManifest {
         JitBootManifest {
@@ -221,12 +200,6 @@ mod tests {
             overlay_diff_sha256: i.overlay_diff_sha256, provided_host_abi_sha256: i.host_abi, codegen_opts_hash: i.codegen_opts_hash,
             startup_slot_count: 0, last_cold_compile_ms: 0, last_warm_load_ms: 0, crc32: 0,
         }
-    }
-
-    /// Runs `check` on the decoded current generation of `apps`.
-    fn with_index<T>(apps: &[AppSpec], check: impl FnOnce(&Index<'_>) -> T) -> T {
-        let generation = pool(7, apps, &[1, 2], 2);
-        check(&Index::decode(&generation.root, generation.tuple, &NeverCancel).unwrap())
     }
 
     #[test]
@@ -238,30 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn a_matching_seal_selects_its_recipe() {
-        let wm = seal(&inputs("wm", PoolTarget::X86_64Linux));
-        let recipe = with_index(&[AppSpec::new(wm, &[1, 2, 3], &[1])], |index| select_pool_app(index, &wm).map(|r| r.seal));
-        assert_eq!(recipe, Ok(wm));
-    }
-
-    #[test]
-    fn a_pal_or_host_abi_change_refuses_the_stored_app() {
+    fn a_stored_seal_must_be_the_receivers() {
         let stored = seal(&inputs("wm", PoolTarget::X86_64Linux));
+        assert_eq!(check_stored_seal(Some(&stored), &stored), Ok(()));
+        assert_eq!(check_stored_seal(None, &stored), Err(PoolBootRefusal::NoApp));
         // A PAL bump changes the host ABI digest the receiver measures.
         let receiver = seal(&PoolSealInputs { host_abi: [11; 32], ..inputs("wm", PoolTarget::X86_64Linux) });
-        let got = with_index(&[AppSpec::new(stored, &[1, 2], &[])], |index| select_pool_app(index, &receiver).map(|r| r.seal));
-        assert_eq!(got, Err(PoolBootRefusal::SealMismatch(SealField::HostAbi)));
+        assert_eq!(check_stored_seal(Some(&stored), &receiver), Err(PoolBootRefusal::SealMismatch(SealField::HostAbi)));
         let rebuilt = seal(&PoolSealInputs { binary: [12; 32], ..inputs("wm", PoolTarget::X86_64Linux) });
-        let got = with_index(&[AppSpec::new(stored, &[1, 2], &[])], |index| select_pool_app(index, &rebuilt).map(|r| r.seal));
-        assert_eq!(got, Err(PoolBootRefusal::SealMismatch(SealField::Binary)));
-    }
-
-    #[test]
-    fn an_absent_app_is_no_app_not_damage() {
-        let dso = seal(&inputs("dso", PoolTarget::Aarch64LinuxLlsc));
-        let wm = seal(&inputs("wm", PoolTarget::Aarch64LinuxLlsc));
-        let got = with_index(&[AppSpec::new(dso, &[1, 2], &[])], |index| select_pool_app(index, &wm).map(|r| r.seal));
-        assert_eq!(got, Err(PoolBootRefusal::NoApp));
+        assert_eq!(check_stored_seal(Some(&stored), &rebuilt), Err(PoolBootRefusal::SealMismatch(SealField::Binary)));
     }
 
     #[test]

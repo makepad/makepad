@@ -59,7 +59,7 @@ fn texture_key(channel: crate::SurfaceChannel, msdf: bool, limits: &crate::Limit
     word(&mut h, *max_texture_dimension as u64);
     word(&mut h, layers.len() as u64);
     for layer in layers {
-        let crate::SurfaceLayer { id, image: pixels, mask, opacity, blend, visible, pattern, derived, mips } = layer;
+        let crate::SurfaceLayer { id, image: pixels, mask, opacity, blend, visible, pattern, derived, mips, chunks } = layer;
         bytes(&mut h, id.as_bytes());
         image(&mut h, pixels);
         match mask {
@@ -93,6 +93,7 @@ fn texture_key(channel: crate::SurfaceChannel, msdf: bool, limits: &crate::Limit
         }
         word(&mut h, mips.len() as u64);
         for mip in mips { image(&mut h, mip); }
+        bytes(&mut h, chunks);
     }
     h.finalize()
 }
@@ -812,6 +813,16 @@ fn export_surface(
                         let Some(image) = source.flatten(channel, doc.limits(), ctx)? else {
                             return Ok(None);
                         };
+                        // A picture nothing was painted over keeps what its file said of
+                        // it. That goes for the whole picture, so it has no mips here.
+                        let chunks = match layers.iter().filter(|l| l.visible && l.opacity > 0.).collect::<Vec<_>>()[..] {
+                            [only] if only.opacity == 1. && only.blend == crate::SurfaceBlend::Over && only.mask.is_none() && only.derived.is_none() => &only.chunks[..],
+                            _ => &[],
+                        };
+                        if !chunks.is_empty() {
+                            let png = crate::texture::with_chunks(&image.to_png(doc.limits())?, chunks);
+                            return Ok(Some(GlbPbrTexture { png, mip_pngs: Vec::new() }));
+                        }
                         let png_before = crate::build_detail::png_time();
                         let mips = image.mip_chain(if msdf { crate::ImageEncoding::Linear } else { channel.encoding() }, doc.limits(), ctx)?;
                         let png = image.to_png(doc.limits())?;
@@ -1012,6 +1023,7 @@ mod tests {
             ("derivation wrap", Box::new(|i| i.3[0].derived.as_mut().unwrap().wrap = false)),
             ("no mips", Box::new(|i| i.3[0].mips.clear())),
             ("mip pixels", Box::new(|i| i.3[0].mips[0].pixels[0] ^= 1)),
+            ("private chunks", Box::new(|i| i.3[0].chunks = vec![1])),
             ("second layer", Box::new(|i| i.3[1].image.pixels[0] ^= 1)),
         ];
         let key = |i: &Input| texture_key(i.0, i.1, &i.2, &i.3);

@@ -618,9 +618,13 @@ fn burst_posts_one_tx_and_one_rx_mailbox_pair_and_ack() {
 fn partial_burst_keeps_wrapped_tag_pending_and_idle_flushes_tx() {
     let (chip, mut dma, clock) = rig();
     let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
-    nic.set_interrupts(true);
+    assert_eq!(chip.r32(MSGINT_MODE), 0, "no messages before the PCI capability is on");
+    chip.put(MSGINT_MODE, 1 << 5);
+    nic.enable_messages();
+    assert_eq!(chip.r32(MSGINT_MODE), 1 << 5 | ENABLE);
+    assert!(nic.set_interrupts(true));
     assert_eq!(chip.r32(MISC_HOST_CTRL), HOST_CTRL);
-    nic.set_interrupts(false);
+    assert!(nic.set_interrupts(false));
     assert_eq!(chip.r32(MISC_HOST_CTRL), HOST_CTRL | MASK_PCI_INT);
     {
         let mut batch = nic.batch();

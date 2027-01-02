@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! The browser's identity under the default Chrome profile (`navigator.userAgentData`,
+//! The browser's identity under its profiles (`navigator.userAgentData`,
 //! `window.chrome`, the engine's own `Intl`), WebSockets through a page's own dial, `CloseEvent`
 //! attributes, popup documents loading as top-level documents, and script-clicked `javascript:` links.
 
@@ -57,8 +57,9 @@ fn wait_for(page: &mut PageSession, source: &str, expected: &str) {
 }
 
 #[test]
-fn the_default_profile_is_chrome_with_its_client_hints() {
-    let mut page = page_at("https://page.test/", RuntimeConfig::default(), Server::default());
+fn the_mac_profile_is_chrome_with_its_client_hints() {
+    let arch = if cfg!(all(target_vendor = "apple", target_arch = "x86_64")) { "x86" } else { "arm" };
+    let mut page = page_at("https://page.test/", RuntimeConfig::chromium_macos(), Server::default());
     assert_eq!(eval(&mut page, "navigator.userAgent.includes(' Chrome/158.0.0.0 ') + ':' + navigator.vendor"), "true:Google Inc.");
     assert_eq!(eval(&mut page, "JSON.stringify(navigator.userAgentData)"),
         format!(r#"{{"brands":{BRANDS},"mobile":false,"platform":"macOS"}}"#));
@@ -67,7 +68,7 @@ fn the_default_profile_is_chrome_with_its_client_hints() {
     eval(&mut page, "navigator.userAgentData.getHighEntropyValues(['wow64', 'fullVersionList', 'architecture', 'nonsense'])\
         .then(v => globalThis.high = JSON.stringify(v))");
     wait_for(&mut page, "String(globalThis.high)", &format!(
-        r#"{{"architecture":"arm","brands":{BRANDS},"fullVersionList":[{{"brand":"Chromium","version":"158.0.8127.108"}},{{"brand":"Not.A/Brand","version":"24.0.0.0"}},{{"brand":"Google Chrome","version":"158.0.8127.108"}}],"mobile":false,"platform":"macOS","wow64":false}}"#));
+        r#"{{"architecture":"{arch}","brands":{BRANDS},"fullVersionList":[{{"brand":"Chromium","version":"158.0.8127.108"}},{{"brand":"Not.A/Brand","version":"24.0.0.0"}},{{"brand":"Google Chrome","version":"158.0.8127.108"}}],"mobile":false,"platform":"macOS","wow64":false}}"#));
     eval(&mut page, "navigator.userAgentData.getHighEntropyValues(5).catch(e => globalThis.bad = e.name)");
     wait_for(&mut page, "String(globalThis.bad)", "TypeError");
     let illegal = "try { Object.getOwnPropertyDescriptor(NavigatorUAData.prototype, 'platform').get.call({}); 'read' } catch (e) { e.name }";
@@ -77,6 +78,46 @@ fn the_default_profile_is_chrome_with_its_client_hints() {
         "loadTimes,csi,app:false:false");
     assert_eq!(eval(&mut page, "typeof chrome.loadTimes().requestTime + ':' + chrome.app.runningState() + ':' + typeof chrome.csi().startE"),
         "number:cannot_run:number");
+}
+
+const IDENTITY: &str = "[navigator.userAgent, navigator.appVersion === navigator.userAgent.slice(8), navigator.platform, \
+    navigator.vendor, navigator.userAgentData.platform, navigator.userAgentData.brands.map(b => b.brand).join('+'), typeof chrome].join('|')";
+
+/// The system this test runs on, as `navigator.platform` and the client hints name it.
+fn host() -> (&'static str, &'static str) {
+    if cfg!(target_vendor = "apple") { ("MacIntel", "macOS") } else if cfg!(windows) { ("Win32", "Windows") }
+    else if cfg!(target_arch = "aarch64") { ("Linux aarch64", "Linux") } else { ("Linux x86_64", "Linux") }
+}
+
+#[test]
+fn the_default_profile_names_the_system_it_runs_on() {
+    let (platform, hint) = host();
+    let mut page = page_at("https://page.test/", RuntimeConfig::default(), Server::default());
+    assert_eq!(eval(&mut page, IDENTITY), format!("{}|true|{platform}|Google Inc.|{hint}|Chromium+Not.A/Brand+Makepad|object",
+        makepad_web_net::BROWSER_USER_AGENT));
+    assert!(makepad_web_net::BROWSER_USER_AGENT.ends_with(") Makepad/Browser AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"));
+}
+
+#[test]
+fn the_makepad_profile_gives_its_own_name() {
+    let (platform, hint) = host();
+    let config = RuntimeConfig::makepad();
+    let agent = config.user_agent.clone();
+    assert!(agent.contains(" Makepad/") && !agent.contains("Chrome") && !agent.contains("Safari"), "{agent}");
+    let mut page = page_at("https://page.test/", config, Server::default());
+    assert_eq!(eval(&mut page, IDENTITY), format!("{agent}|true|{platform}||{hint}|Not.A/Brand+Makepad|undefined"));
+}
+
+/// This machine's processors, in the steps every page is told them in.
+#[test]
+fn hardware_concurrency_is_this_machines_in_common_steps() {
+    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut page = page_at("https://page.test/", RuntimeConfig::default(), Server::default());
+    let step = match processors { 0..=3 => "2", 4..=5 => "4", 6..=7 => "6", 8..=11 => "8", 12..=15 => "12", _ => "16" };
+    assert_eq!(eval(&mut page, "navigator.hardwareConcurrency"), step, "for {processors}");
+    let config = RuntimeConfig { deterministic_clock: true, ..RuntimeConfig::default() };
+    let mut page = page_at("https://page.test/", config, Server::default());
+    assert_eq!(eval(&mut page, "navigator.hardwareConcurrency"), "8", "the same on every machine");
 }
 
 #[test]
@@ -138,7 +179,7 @@ impl WsTransport for Dial {
 }
 
 #[test]
-fn websockets_dial_through_the_pages_transport_as_chrome() {
+fn websockets_dial_through_the_pages_transport_as_this_browser() {
     let dial = Dial::default();
     let config = RuntimeConfig { ws_transport: Some(Arc::new(dial.clone())), ..RuntimeConfig::default() };
     let mut page = page_at("https://page.test/", config, Server::default());
@@ -148,7 +189,22 @@ fn websockets_dial_through_the_pages_transport_as_chrome() {
     assert_eq!(*dial.urls.lock().unwrap(), ["wss://socket.test/echo"]);
     let handshake = String::from_utf8_lossy(&dial.written.lock().unwrap()).to_string();
     let user_agent = handshake.lines().find_map(|l| l.strip_prefix("User-Agent: ")).unwrap_or_default().to_string();
-    assert_eq!(user_agent, makepad_web_net::CHROMIUM_USER_AGENT, "{handshake}");
+    assert_eq!(user_agent, makepad_web_net::BROWSER_USER_AGENT, "{handshake}");
+}
+
+#[test]
+fn a_websocket_follows_the_wire_profile_under_any_name() {
+    for (config, compresses) in [(RuntimeConfig::makepad(), true), (RuntimeConfig::safari_macos(), false)] {
+        let dial = Dial::default();
+        let agent = config.user_agent.clone();
+        let config = RuntimeConfig { ws_transport: Some(Arc::new(dial.clone())), ..config };
+        let mut page = page_at("https://page.test/", config, Server::default());
+        eval(&mut page, "new WebSocket('wss://socket.test/echo').onclose = () => globalThis.ended = 1");
+        wait_for(&mut page, "String(globalThis.ended)", "1");
+        let handshake = String::from_utf8_lossy(&dial.written.lock().unwrap()).to_string();
+        assert!(handshake.contains(&format!("\r\nUser-Agent: {agent}\r\n")), "{handshake}");
+        assert_eq!(handshake.contains("\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"), compresses, "{handshake}");
+    }
 }
 
 fn thrown(page: &mut PageSession, source: &str) -> String {

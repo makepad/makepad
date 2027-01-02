@@ -1,40 +1,34 @@
 //! A QUIC connection over a UDP socket of its own.
 //!
-//! Whoever drives the connection waits on one channel. A watcher thread puts a word there when the
-//! socket has something to read, next to the requests of other threads, so an idle connection
-//! costs two sleeping threads and nothing polls.
+//! Whoever drives the connection waits on one channel. The process's socket reactor puts a word
+//! there when the socket has something to read, next to the requests of other threads, so an idle
+//! connection costs one sleeping thread and nothing polls.
 #![forbid(unsafe_code)]
 use super::session::Event;
 use crate::quic::{Connection, TlsClientConfig, TransportParams};
 use crate::CancelToken;
 use crate::tls_stream::IPV6;
+use makepad_core_util::reactor::{Interest, SocketReactor, Waker, Watch};
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long the watcher of a connection that is gone may go on waiting for its socket.
-const WATCH: Duration = Duration::from_secs(10);
 /// How many datagrams are read before the acknowledgments go out.
 const BATCH: usize = 64;
 /// Leave the other family a chance before a cold TCP fallback starts.
 const STAGGER: Duration = Duration::from_millis(150);
 
-enum Arm {
-    Dial(usize, mpsc::Sender<Option<usize>>),
-    Session,
-}
-
 pub(super) struct Path {
     pub conn: Connection,
     pub peer: SocketAddr,
+    /// Goes before the socket that it watches.
+    watch: Watch,
     /// Connected to `peer`: no other address is heard.
     socket: UdpSocket,
     events: mpsc::Receiver<Event>,
-    rearm: mpsc::Sender<Arm>,
+    /// The watch is armed, or its word is in `events`.
     watching: bool,
-    open: Arc<AtomicBool>,
     buf: Vec<u8>,
     start: Instant,
     /// The next recovery or pacing deadline, in milliseconds since `start`.
@@ -46,8 +40,9 @@ pub(super) struct Path {
 }
 
 impl Path {
-    /// A connection to `peer`, which the caller has admitted, and where to send its events.
-    fn open(peer: SocketAddr, tls: TlsClientConfig, params: TransportParams) -> io::Result<(Self, mpsc::Sender<Event>)> {
+    /// A connection to `peer`, which the caller has admitted, and where to send its events. What
+    /// arrives wakes `dial` until the handshake is done.
+    fn open(peer: SocketAddr, tls: TlsClientConfig, params: TransportParams, dial: Waker) -> io::Result<(Self, mpsc::Sender<Event>)> {
         let bound = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" });
         IPV6.observe(&peer, &bound);
         let socket = bound?;
@@ -67,16 +62,12 @@ impl Path {
         let connected = socket.connect(peer);
         IPV6.observe(&peer, &connected);
         connected?;
-        socket.set_read_timeout(Some(STAGGER))?;
         let conn = Connection::client(tls, params)?;
         let (sender, events) = mpsc::channel();
-        let (rearm, armed) = mpsc::channel();
-        let open = Arc::new(AtomicBool::new(true));
-        let (watched, notify, watch) = (socket.try_clone()?, sender.clone(), open.clone());
-        std::thread::Builder::new().name("http3-readiness".into()).spawn(move || watch_socket(&watched, armed, notify, &watch))?;
+        let watch = SocketReactor::shared()?.watch(&socket, dial);
         let start = Instant::now();
         let path = Self {
-            conn, peer, socket, events, rearm, watching: false, open, buf: vec![0; 65535], start, deadline: None, heard: start, wakes: 0,
+            conn, peer, watch, socket, events, watching: false, buf: vec![0; 65535], start, deadline: None, heard: start, wakes: 0,
         };
         Ok((path, sender))
     }
@@ -84,7 +75,7 @@ impl Path {
     fn now(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
 
     /// Race the candidates with one driver and one notification channel. The
-    /// same watcher and socket continue into the winning multiplexed session.
+    /// same watch and socket continue into the winning multiplexed session.
     pub fn connect<K>(
         candidates: impl IntoIterator<Item = (SocketAddr, TlsClientConfig, TransportParams, K)>,
         until: Instant, cancel: Option<&CancelToken>,
@@ -107,9 +98,10 @@ impl Path {
             let mut opened = None;
             if next.is_some_and(|at| at <= now) {
                 if let Some((addr, tls, params, key)) = candidates.next() {
-                    match Self::open(addr, tls, params) {
+                    let (index, notify) = (paths.len(), notify.clone());
+                    match Self::open(addr, tls, params, Waker::notify(move || { let _ = notify.send(Some(index)); })) {
                         Ok((path, events)) => {
-                            opened = Some(paths.len());
+                            opened = Some(index);
                             paths.push(Some((path, events, key)));
                             next = Some(now + stagger);
                         }
@@ -123,13 +115,13 @@ impl Path {
             let mut active = false;
             let mut wait = next.unwrap_or(until).min(until).saturating_duration_since(Instant::now());
             for (index, slot) in paths.iter_mut().enumerate() {
-                let Some((path, ..)) = slot else { continue };
+                let Some((path, events, _)) = slot else { continue };
                 let result = (|| -> io::Result<()> {
                     if readable == Some(index) { path.read()?; }
                     path.flush()?;
                     if path.conn.closed() { return Err(ErrorKind::ConnectionAborted.into()); }
                     if !path.conn.connected() && (readable == Some(index) || opened == Some(index)) {
-                        path.rearm.send(Arm::Dial(index, notify.clone())).map_err(|_| ErrorKind::BrokenPipe)?;
+                        path.watch.arm(Interest::Read)?;
                     }
                     Ok(())
                 })();
@@ -140,7 +132,8 @@ impl Path {
                     continue;
                 }
                 if path.conn.connected() {
-                    path.socket.set_read_timeout(Some(WATCH))?;
+                    let events = events.clone();
+                    path.watch.set_waker(Waker::notify(move || { let _ = events.send(Event::Readable); }));
                     return Ok(slot.take().unwrap());
                 }
                 active = true;
@@ -206,7 +199,7 @@ impl Path {
     /// Waits for the next event, until `until` or the connection's own timer.
     pub fn wait(&mut self, until: Option<Instant>) -> io::Result<Option<Event>> {
         if !std::mem::replace(&mut self.watching, true) {
-            self.rearm.send(Arm::Session).map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
+            self.watch.arm(Interest::Read)?;
         }
         let left = until.map(|until| until.saturating_duration_since(Instant::now()));
         let event = match left.into_iter().chain(self.timer()).min() {
@@ -235,25 +228,5 @@ impl Path {
                 event => return Some(event),
             }
         }
-    }
-}
-
-impl Drop for Path {
-    fn drop(&mut self) { self.open.store(false, Ordering::Release); }
-}
-
-/// Peeking leaves the datagram to the worker. One notice at a time is outstanding.
-fn watch_socket(socket: &UdpSocket, armed: mpsc::Receiver<Arm>, events: mpsc::Sender<Event>, open: &AtomicBool) {
-    while let Ok(arm) = armed.recv() {
-        while let Err(e) = socket.peek(&mut [0]) {
-            // Any other error is for the worker to read.
-            if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock) { break; }
-            if !open.load(Ordering::Acquire) { return; }
-        }
-        let sent = match arm {
-            Arm::Session => events.send(Event::Readable).is_ok(),
-            Arm::Dial(index, notify) => notify.send(Some(index)).is_ok(),
-        };
-        if !sent { return; }
     }
 }

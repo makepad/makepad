@@ -1,6 +1,6 @@
 //! Source spans and bounded, scope-local name suggestions shared by all checking phases.
 use crate::{diag::{Diagnostic, Suggestion}, program::Program};
-use crate::source::{SourceLocation, SourceRef, SourceSpan};
+use crate::source::{SourceLocation, SourceRef};
 
 /// The marker of an error rustc reports without a code (see `record_uncoded_error`).
 pub const UNCODED_PREFIX: &str = "error: ";
@@ -136,7 +136,8 @@ impl Program {
     }
 
     /// Convert an error returned by parse_token_stream before its file has been published.
-    pub fn parse_diagnostic(&self, path: &str, span: SourceSpan, msg: String) -> Result<Diagnostic, String> {
+    #[cfg(test)]
+    pub fn parse_diagnostic(&self, path: &str, span: crate::source::SourceSpan, msg: String) -> Result<Diagnostic, String> {
         let id = if span.file == 0 { self.source_id(path) } else { span.file };
         let source = SourceRef::Registered(self.sources.get(id)?);
         Ok(SourceLocation { source, span }.diagnostic("parse", msg))

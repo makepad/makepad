@@ -22,14 +22,15 @@ default = ["native-jit"]
 native-jit = ["dep:relax-backend", "dep:relax-session"]
 host-shims = []
 # `module::register_shared_std`: the shared stdlib registered in a Splash VM
-# (effect and Motion documents, runtime-compiled shaders). Off by default,
-# so the compiler itself stays dependency-free.
-vm = ["dep:makepad-script"]
+# (effect and Motion documents, runtime-compiled shaders). Off by default:
+# the compiler itself uses the parser alone.
+vm = []
 
 [dependencies]
 makepad-thread-local = { path = "../../../libs/thread_local", version = "1.0.0" }
 relax-api = { path = "../../../libs/relax_api", version = "1.0.0" }
-makepad-script = { path = "..", optional = true }
+# The parser (`syntax`): Splash has one, over the tokenizer scripts run on.
+makepad-script = { path = "..", version = "1.0.0" }
 
 # The shared back end (Relax's RIR with vectors, tier-0 passes, register allocation, x64/arm64
 # emitters, executable memory): native kernels and audio programs, on the hosts it emits for

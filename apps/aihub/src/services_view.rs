@@ -9,8 +9,11 @@ use makepad_widgets::*;
 const GAP: f64 = 12.0;
 const PILL_W: f64 = 148.0;
 const PILL_H: f64 = 26.0;
-const HEAD_H: f64 = 38.0;
-const LINE_H: f64 = 28.0;
+const HEAD_H: f64 = 30.0;
+const LINE_H: f64 = 24.0;
+const CHIP_H: f64 = 20.0;
+/// What a backend's row adds to its block, around the divider.
+const ROW_PAD: f64 = 4.0;
 
 fn idle_pill_inline(row_w: f64, label_w: f64, pill_w: f64) -> bool {
     label_w + GAP + pill_w + GAP + SWITCH_W <= row_w
@@ -18,7 +21,7 @@ fn idle_pill_inline(row_w: f64, label_w: f64, pill_w: f64) -> bool {
 
 /// The two text lines and their controls, inside the row's divider padding.
 fn backend_block_height(inline: bool) -> f64 {
-    46.0 + if inline { 0.0 } else { PILL_H + 4.0 }
+    38.0 + if inline { 0.0 } else { PILL_H + 4.0 }
 }
 
 impl HubAppView {
@@ -35,7 +38,7 @@ impl HubAppView {
         ];
         let name_w = services.iter().map(|(_, label)| self.d.measure(cx, true, 12.5, label)).fold(0.0, f64::max);
         let inline = idle_pill_inline(w, name_w, PILL_W);
-        let row_h = backend_block_height(inline) + 6.0;
+        let row_h = backend_block_height(inline) + ROW_PAD;
         let h = HEAD_H + services.len() as f64 * row_h + 4.0;
         style::card(cx, &mut self.d, tok, rect(body.pos.x, body.pos.y, body.size.x, h));
         let pill_x = x + w - SWITCH_W - GAP - PILL_W;
@@ -48,20 +51,20 @@ impl HubAppView {
             let svc = st.settings.service(backend);
             let block = rect(x, y, w, row_h);
             style::divider(cx, &mut self.d, tok, block);
-            let row = rect(x, y, w, backend_block_height(true) + 6.0);
+            let row = rect(x, y, w, backend_block_height(true) + ROW_PAD);
             let hit = Hit::Service(backend);
             let sw = style::switch(cx, &mut self.d, tok, row, svc.on, self.hot == Some(hit));
             self.hits.push((hit, inset(sw, -6.0)));
             let text_w = if inline { title_w } else { w - SWITCH_W - GAP };
-            let top = y + (row.size.y - 36.0) * 0.5;
-            self.d.label_elided(cx, rect(x, top, text_w, 18.0), true, 12.5, fg, HAlign::Left, label);
+            let top = y + (row.size.y - 33.0) * 0.5;
+            self.d.label_elided(cx, rect(x, top, text_w, 17.0), true, 12.5, fg, HAlign::Left, label);
             let problem = svc.on && st.published.notes.iter().any(|(b, _)| *b == backend);
             let ink = if problem { tok.status_text().err } else { muted };
-            self.d.label_elided(cx, rect(x, top + 19.0, text_w, 17.0), false, 11.0, ink, HAlign::Left, &state_line(st, backend));
+            self.d.label_elided(cx, rect(x, top + 17.0, text_w, 16.0), false, 11.0, ink, HAlign::Left, &state_line(st, backend));
             let pill = if inline {
                 rect(pill_x, y + (row.size.y - PILL_H) * 0.5, PILL_W, PILL_H)
             } else {
-                rect(x, y + row.size.y - 3.0, PILL_W.min(w), PILL_H)
+                rect(x, y + row.size.y - ROW_PAD * 0.5, PILL_W.min(w), PILL_H)
             };
             self.d.rounded(cx, pill, style::well_bg(tok), PILL_H as f32 * 0.5);
             let rail = inset(pill, 2.0);
@@ -77,7 +80,7 @@ impl HubAppView {
         let fleet = rect(body.pos.x, body.pos.y + h + CARD_GAP, body.size.x, body.size.y);
         y = fleet.pos.y + self.draw_fleet(cx, tok, fleet, st);
         if let Some(on) = st.login {
-            let card = rect(body.pos.x, y + CARD_GAP, body.size.x, 48.0);
+            let card = rect(body.pos.x, y + CARD_GAP, body.size.x, 40.0);
             style::card(cx, &mut self.d, tok, card);
             let row = rect(x, card.pos.y, w, card.size.y);
             self.d.label_elided(cx, rect(x, row.pos.y, w - SWITCH_W - GAP, row.size.y), true, 12.5, fg, HAlign::Left, "Open at login");
@@ -108,13 +111,13 @@ impl HubAppView {
                 y += LINE_H;
                 next = x;
             }
-            chips.push((host, rect(next, y + (LINE_H - 22.0) * 0.5, width, 22.0)));
+            chips.push((host, rect(next, y + (LINE_H - CHIP_H) * 0.5, width, CHIP_H)));
             next += width + 6.0;
         }
-        let clients_y = y + LINE_H + 10.0;
+        let clients_y = y + LINE_H + 6.0;
         let clients_end = clients_y + LINE_H * (1 + fleet.clients.len().max(1)) as f64;
         let errors_h = if fleet.failed.is_empty() { 0.0 } else { LINE_H * (1 + fleet.failed.len()) as f64 + 12.0 };
-        let h = clients_end - card.pos.y + errors_h + 10.0;
+        let h = clients_end - card.pos.y + errors_h + 6.0;
         style::card(cx, &mut self.d, tok, rect(card.pos.x, card.pos.y, card.size.x, h));
         style::heading(cx, &mut self.d, tok, rect(x, card.pos.y, w, HEAD_H), "Fleet & Clients");
         if chips.is_empty() {

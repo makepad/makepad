@@ -5,6 +5,7 @@
 //! kernel keeps running normally. A failed rendezvous releases the staged image. After APs
 //! commit to parking, a missing CR3 acknowledgement requires reset to keep both roots intact.
 
+use crate::arch::x86_64::context::fpu_quiesce;
 use crate::arch::x86_64::idt::VEC_HALT;
 use crate::arch::x86_64::percpu::{self, cpu};
 use crate::arch::x86_64::time::monotonic_ns;
@@ -111,8 +112,10 @@ pub fn on_halt_ipi() {
     apic::timer_mask();
     crate::arch::x86_64::vmm::quiesce_this_core();
     // SAFETY: the stub is identity-mapped in both roots. No access to this
-    // epoch's stack, code or data follows the switch inside the stub.
+    // epoch's stack, code or data follows the switch inside the stub, and no
+    // thread switch precedes it.
     unsafe {
+        fpu_quiesce();
         write_cr4(read_cr4() & !CR4_PGE);
         asm!(
             "jmp {entry}",
@@ -281,6 +284,17 @@ fn map_range(pt: &mut X64PageTable, pool: &mut PtPool, va: u64, pa: u64, len: u6
     Ok(())
 }
 
+/// One contiguous run of frames for the next epoch; a refusal says what did not fit.
+fn alloc_staged(what: &str, pages: usize) -> Result<PhysAddr, OtaStatus> {
+    with_buddy(|b, a| b.alloc_contiguous(a, pages)).ok_or_else(|| {
+        kprintln!(
+            "[kexec] out of memory: the {what} needs {pages} contiguous pages, {} are free, a block holds at most {}",
+            mm::free_frames(), 1usize << (mm::MAX_ORDER - 1)
+        );
+        OtaStatus::OutOfMemory
+    })
+}
+
 struct NextEpoch {
     pml4: u64,
     entry_va: u64,
@@ -330,13 +344,13 @@ fn stage(elf: &[u8], bi: &BootInfo, staged: &mut Staged) -> Result<NextEpoch, Ot
     }
 
     let image_pages = parsed.total_pages_4k;
-    let image_base = with_buddy(|b, a| b.alloc_contiguous(a, image_pages)).ok_or(OtaStatus::OutOfMemory)?;
+    let image_base = alloc_staged("image", image_pages)?;
     staged.image = Some((image_base, image_pages));
     let mut target = KexecTarget { pt: &mut pt, pool: &mut pool, image_base: image_base.0, image_pages, used_pages: 0 };
     let loaded = load_elf64(elf, EM_X86_64, &mut target).map_err(status_of)?;
 
     let copy_pages = elf.len().div_ceil(PAGE_SIZE as usize);
-    let copy_base = with_buddy(|b, a| b.alloc_contiguous(a, copy_pages)).ok_or(OtaStatus::OutOfMemory)?;
+    let copy_base = alloc_staged("ELF copy", copy_pages)?;
     staged.elf_copy = Some((copy_base, copy_pages));
     unsafe { core::ptr::copy_nonoverlapping(elf.as_ptr(), phys_to_virt(copy_base.0), elf.len()) };
 
@@ -373,14 +387,14 @@ pub fn execute_kexec(elf: &[u8], header: &OtaHeader, ack: &mut dyn FnMut(OtaStat
     jump(elf, None, &mut finish)
 }
 
-/// The self-update's trial jump: like `execute_kexec`, and the next epoch is told it is the
-/// trial boot of store slot `slot` (`BootInfo::boot_slot`, `BOOT_FLAG_TRIAL_BOOT`). Called on
-/// the boot core with the trial journaled and its watchdog armed; returns only on failure.
-pub fn execute_trial_kexec(elf: &[u8], slot: u32) -> OtaStatus {
-    jump(elf, Some(slot), &mut |_| {})
+/// The self-update's jump: like `execute_kexec`, and the next epoch is told which store slot it
+/// boots (`BootInfo::boot_slot`) and whether that is its trial (`BOOT_FLAG_TRIAL_BOOT`). Called on
+/// the boot core with the attempt journaled and the watchdog armed; returns only on failure.
+pub fn execute_slot_kexec(elf: &[u8], slot: u32, is_trial: bool) -> OtaStatus {
+    jump(elf, Some((slot, is_trial)), &mut |_| {})
 }
 
-fn jump(elf: &[u8], trial_slot: Option<u32>, finish: &mut dyn FnMut(OtaStatus)) -> OtaStatus {
+fn jump(elf: &[u8], to_slot: Option<(u32, bool)>, finish: &mut dyn FnMut(OtaStatus)) -> OtaStatus {
     let bi = crate::boot_info();
     // The trampoline runs from a fixed low page; on a machine whose firmware kept that page,
     // there is nowhere to switch kernels from.
@@ -471,10 +485,12 @@ fn jump(elf: &[u8], trial_slot: Option<u32>, finish: &mut dyn FnMut(OtaStatus)) 
     let bim = phys_to_virt(bi.boot_info_phys) as *mut BootInfo;
     unsafe {
         (*bim).boot_epoch += 1;
-        (*bim).boot_flags |= BOOT_FLAG_KEXEC;
-        if let Some(slot) = trial_slot {
+        // This boot's trial is not the next one's.
+        (*bim).boot_flags = ((*bim).boot_flags | BOOT_FLAG_KEXEC) & !BOOT_FLAG_TRIAL_BOOT;
+        if let Some((slot, is_trial)) = to_slot {
             (*bim).boot_slot = slot;
-            (*bim).boot_flags = ((*bim).boot_flags | BOOT_FLAG_AB_CONFIG | BOOT_FLAG_TRIAL_BOOT) & !BOOT_FLAG_ROLLED_BACK;
+            (*bim).boot_flags = ((*bim).boot_flags | BOOT_FLAG_AB_CONFIG) & !BOOT_FLAG_ROLLED_BACK;
+            if is_trial { (*bim).boot_flags |= BOOT_FLAG_TRIAL_BOOT; }
         }
         (*bim).pml4_phys = next.pml4;
         (*bim).kernel_phys_base = next.image.base;
@@ -490,6 +506,8 @@ fn jump(elf: &[u8], trial_slot: Option<u32>, finish: &mut dyn FnMut(OtaStatus)) 
                 pstore.set_baton((*bim).boot_epoch, mm::baseline_free_frames());
             }
         }
+        // The next kernel may be an older one that knows only FXSAVE.
+        fpu_quiesce();
         // Switching global pages off flushes the kernel's own (global) translations, which a
         // CR3 load alone would keep: the next kernel lives at the same addresses.
         write_cr4(read_cr4() & !CR4_PGE);

@@ -246,8 +246,43 @@ impl NativeThread {
     }
 }
 
+#[cfg(not(relax_standalone))]
 extern "C" {
     fn __relax_thread_spawn(out: *mut pthread_t, stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> i32;
+}
+
+/// `__relax_thread_spawn` of an image with no Relax runtime under it.
+#[cfg(relax_standalone)]
+unsafe fn __relax_thread_spawn(out: *mut pthread_t, stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> i32 {
+    struct Start(fn(*mut u8), *mut u8);
+    extern "C" fn run(start: *mut c_void) -> *mut c_void {
+        // SAFETY: the thread owns the allocation its creator leaked for it.
+        let Start(f, arg) = *unsafe { alloc::boxed::Box::from_raw(start as *mut Start) };
+        f(arg);
+        core::ptr::null_mut()
+    }
+    let mut attr = pthread_attr_t { storage: [0; 8] };
+    let r = pthread_attr_init(&mut attr);
+    if r != 0 {
+        return r;
+    }
+    // (the platform refuses less than its minimum, or part of a page)
+    let r = match stack_size.max(64 << 10).checked_next_multiple_of(64 << 10) {
+        Some(size) => pthread_attr_setstacksize(&mut attr, size),
+        None => super::os::ENOMEM,
+    };
+    let r = if r != 0 {
+        r
+    } else {
+        let start = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Start(f, arg)));
+        let r = pthread_create(out, &attr, run, start as *mut c_void);
+        if r != 0 {
+            drop(alloc::boxed::Box::from_raw(start));
+        }
+        r
+    };
+    pthread_attr_destroy(&mut attr);
+    r
 }
 
 /// Starts a thread running `f(arg)` with a stack of at least `stack_size` bytes; Err(os error).
@@ -287,8 +322,26 @@ impl Drop for NativeThread {
     }
 }
 
+/// Runs `run(value)` when the calling thread ends, before what it registered earlier. As in
+/// std, a value the platform has no room to register is never dropped.
+#[cfg(relax_standalone)]
+pub unsafe fn at_thread_exit(run: unsafe extern "C" fn(*mut c_void), value: *mut c_void) {
+    #[cfg(target_vendor = "apple")]
+    {
+        extern "C" { fn _tlv_atexit(run: unsafe extern "C" fn(*mut c_void), value: *mut c_void); }
+        _tlv_atexit(run, value);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        extern "C" { fn __cxa_thread_atexit_impl(run: unsafe extern "C" fn(*mut c_void), value: *mut c_void, dso: *mut c_void) -> c_int; }
+        __cxa_thread_atexit_impl(run, value, core::ptr::null_mut());
+    }
+}
+
 /// A thread-local storage key whose destructor runs with the thread's value at thread exit.
+#[cfg(not(relax_standalone))]
 pub type Key = u32;
+#[cfg(not(relax_standalone))]
 extern "C" {
     fn __relax_key_create(dtor: extern "C" fn(*mut c_void), late: u32) -> u32;
     fn __relax_key_delete(key: u32);
@@ -297,9 +350,13 @@ extern "C" {
 }
 /// `late`: the value type has no drop glue; its slot stays readable through every destructor
 /// round and is freed (by `dtor`) after them.
+#[cfg(not(relax_standalone))]
 pub fn key_create(dtor: extern "C" fn(*mut c_void), late: bool) -> Option<Key> { Some(unsafe { __relax_key_create(dtor, late as u32) }) }
+#[cfg(not(relax_standalone))]
 pub fn key_delete(key: Key) { unsafe { __relax_key_delete(key); } }
+#[cfg(not(relax_standalone))]
 pub fn key_get(key: Key) -> *mut c_void { unsafe { __relax_key_get(key) } }
+#[cfg(not(relax_standalone))]
 pub fn key_set(key: Key, value: *const c_void) { unsafe { __relax_key_set(key, value); } }
 
 /// Writes to standard stream `fd` (1 stdout, 2 stderr); a closed stream swallows the bytes, as

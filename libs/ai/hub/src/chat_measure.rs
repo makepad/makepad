@@ -50,8 +50,9 @@ pub(crate) fn measure(request: ChatRoomRequest) -> Result<ChatMeasure, String> {
 #[cfg(feature = "llm")]
 pub(super) mod resident {
     use super::*;
-    use crate::protocol::{render_chat, split_chat_images, think_prefill_for_effort, PromptPiece};
-    use makepad_ai_llm::{GgufFile, LlamaVocab, VisionConfig};
+    use crate::protocol::{render_chat, ChatFormat, split_chat_images, think_prefill_for_effort, PromptPiece};
+    use crate::vision_backend::PictureConfig;
+    use makepad_ai_llm::{GgufFile, LlamaVocab};
     use std::collections::{hash_map::RandomState, HashMap};
     use std::hash::{BuildHasher, Hash};
     use std::path::PathBuf;
@@ -59,7 +60,7 @@ pub(super) mod resident {
 
     pub(crate) struct Geometry {
         path: Option<PathBuf>,
-        config: OnceLock<VisionConfig>,
+        config: OnceLock<PictureConfig>,
         pub(crate) image_px: usize,
         lanes: usize,
     }
@@ -69,12 +70,11 @@ pub(super) mod resident {
             Self { path, config: OnceLock::new(), image_px, lanes }
         }
 
-        pub(crate) fn read(&self) -> Result<Option<&VisionConfig>, String> {
+        pub(crate) fn read(&self) -> Result<Option<&PictureConfig>, String> {
             if self.config.get().is_none() {
                 if let Some(path) = self.path.as_ref().filter(|p| p.is_file()) {
                     let header = GgufFile::open(path).map_err(|e| format!("load vision tower: {e:?}"))?;
-                    let config = VisionConfig::from_gguf(&header)
-                        .map_err(|e| format!("load vision tower: {e:?}"))?;
+                    let config = PictureConfig::from_gguf(&header)?;
                     let _ = self.config.set(config);
                 }
             }
@@ -82,15 +82,15 @@ pub(super) mod resident {
         }
 
         pub(crate) fn grid(&self, w: usize, h: usize) -> Result<Option<(usize, usize)>, String> {
-            Ok(self.read()?.filter(|_| self.lanes == 1).map(|config| self.fitted_grid(config, w, h)))
+            self.read()?.filter(|_| self.lanes == 1).map(|config| self.fitted_grid(config, w, h)).transpose()
         }
 
-        pub(crate) fn fitted_grid(&self, config: &VisionConfig, w: usize, h: usize) -> (usize, usize) {
-            let (w, h) = crate::control_image::fitted_size(w, h, self.image_px);
+        pub(crate) fn fitted_grid(&self, config: &PictureConfig, w: usize, h: usize) -> Result<(usize, usize), String> {
+            let (w, h) = config.fitted_size(w, h, self.image_px);
             config.token_grid(w, h)
         }
 
-        pub(crate) fn set(&self, config: VisionConfig) {
+        pub(crate) fn set(&self, config: PictureConfig) {
             let _ = self.config.set(config);
         }
 
@@ -178,11 +178,13 @@ pub(super) mod resident {
     }
 
     pub(crate) fn render_request(request: &mut ChatRoomRequest, row_end: impl FnMut(usize)) -> String {
-        super::super::apply_reasoning_control(
-            &mut request.chat_system,
-            request.thinking,
-            request.reasoning_effort,
-        );
+        if ChatFormat::for_model(&request.model) != ChatFormat::Gemma4 {
+            super::super::apply_reasoning_control(
+                &mut request.chat_system,
+                request.thinking,
+                request.reasoning_effort,
+            );
+        }
         render_chat(
             request.chat_system.as_deref().unwrap_or_default(),
             request.chat_messages.iter().flatten().map(|row| {
@@ -208,7 +210,13 @@ pub(super) mod resident {
             budget: u32,
         ) -> Result<ChatMeasure, String> {
             let mut ends = Vec::new();
-            let prompt = render_request(&mut request, |end| ends.push(end));
+            let mut format = ChatFormat::for_model(&request.model);
+            let mut prompt = render_request(&mut request, |end| ends.push(end));
+            if self.vocab.gemma4().is_some() {
+                format = ChatFormat::Gemma4;
+                prompt = super::super::gemma4_chat::prompt_text(&self.vocab, &prompt)?;
+                ends = super::super::gemma4_chat::turn_ends(&prompt);
+            }
             let rows = request.chat_messages.as_deref().unwrap_or_default();
             let raw = request.prompt.as_deref().unwrap_or_default();
             let tail = rows.last().map_or(raw, |r| r.text.as_str());
@@ -226,7 +234,7 @@ pub(super) mod resident {
                 }
             }
             let mut memo = self.memo.lock().unwrap();
-            // Tokenize at the ChatML control token which opens each rendered row.
+            // Tokenize at the control token which opens each rendered row.
             // Preserve the job's BOS/EOS treatment across a split text run:
             // Only the first text run receives automatic special tokens.
             // Its automatic EOS is stripped when it is also the final run.
@@ -234,10 +242,10 @@ pub(super) mod resident {
             let mut pictures = Vec::new();
             let mut start = 0;
             let has_picture = self.vocab.add_eos_token()
-                && split_chat_images(&prompt).iter().any(|piece| matches!(piece, PromptPiece::Image(_)));
+                && split_chat_images(format, &prompt).iter().any(|piece| matches!(piece, PromptPiece::Image(_)));
             for end in ends {
                 let row = &prompt[start..end];
-                let pieces = split_chat_images(row);
+                let pieces = split_chat_images(format, row);
                 let last_piece = pieces.len().saturating_sub(1);
                 // The hashed bytes contain the role, rendered text and ordered
                 // markers. Picture geometry is priced afresh, outside the memo.

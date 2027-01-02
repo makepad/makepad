@@ -3578,33 +3578,33 @@ impl MapUniformSlots {
                 .unwrap_or(UniformSlot::ABSENT)
         };
         Self {
-            tile_fade: find(live_id!(tile_fade)),
-            map_scale: find(live_id!(map_scale)),
-            map_offset: find(live_id!(map_offset)),
-            width_correction: find(live_id!(width_correction)),
-            face_correction: find(live_id!(face_correction)),
-            view_rot: find(live_id!(view_rot)),
-            rot_pivot: find(live_id!(rot_pivot)),
-            tilt_params: find(live_id!(tilt_params)),
-            icon_zoom: find(live_id!(icon_zoom)),
-            height_grow: find(live_id!(height_grow)),
-            terrain_org: find(live_id!(terrain_org)),
-            terrain_span: find(live_id!(terrain_span)),
-            terrain_uvfit: find(live_id!(terrain_uvfit)),
-            terrain_fill_lift: find(live_id!(terrain_fill_lift)),
-            shiny_gates: find(live_id!(shiny_gates)),
-            shiny_gates2: find(live_id!(shiny_gates2)),
-            sun_dir: find(live_id!(sun_dir)),
-            sun_color: find(live_id!(sun_color)),
-            sun_sky: find(live_id!(sun_sky)),
-            shadow_dir: find(live_id!(shadow_dir)),
-            shadow_cast: find(live_id!(shadow_cast)),
-            shadow_mask_on: find(live_id!(shadow_mask_on)),
-            shadow_mask_size: find(live_id!(shadow_mask_size)),
-            shadow_mask_flip: find(live_id!(shadow_mask_flip)),
-            space_warp: find(live_id!(space_warp)),
-            space_warp2: find(live_id!(space_warp2)),
-            pass_depth: find(live_id!(pass_depth)),
+            tile_fade: find(id!(tile_fade)),
+            map_scale: find(id!(map_scale)),
+            map_offset: find(id!(map_offset)),
+            width_correction: find(id!(width_correction)),
+            face_correction: find(id!(face_correction)),
+            view_rot: find(id!(view_rot)),
+            rot_pivot: find(id!(rot_pivot)),
+            tilt_params: find(id!(tilt_params)),
+            icon_zoom: find(id!(icon_zoom)),
+            height_grow: find(id!(height_grow)),
+            terrain_org: find(id!(terrain_org)),
+            terrain_span: find(id!(terrain_span)),
+            terrain_uvfit: find(id!(terrain_uvfit)),
+            terrain_fill_lift: find(id!(terrain_fill_lift)),
+            shiny_gates: find(id!(shiny_gates)),
+            shiny_gates2: find(id!(shiny_gates2)),
+            sun_dir: find(id!(sun_dir)),
+            sun_color: find(id!(sun_color)),
+            sun_sky: find(id!(sun_sky)),
+            shadow_dir: find(id!(shadow_dir)),
+            shadow_cast: find(id!(shadow_cast)),
+            shadow_mask_on: find(id!(shadow_mask_on)),
+            shadow_mask_size: find(id!(shadow_mask_size)),
+            shadow_mask_flip: find(id!(shadow_mask_flip)),
+            space_warp: find(id!(space_warp)),
+            space_warp2: find(id!(space_warp2)),
+            pass_depth: find(id!(pass_depth)),
         }
     }
 }
@@ -4676,8 +4676,11 @@ pub struct MapView {
     scratch_descendant_tiles: Vec<TileKey>,
     #[rust]
     scratch_candidates: Vec<LabelCandidate>,
+    /// How many of `scratch_candidates` this placement uses; the rest wait with their buffers.
     #[rust]
-    scratch_accepted_centers: HashMap<String, Vec<Vec2d>>,
+    scratch_candidates_len: usize,
+    #[rust]
+    scratch_accepted_centers: HashMap<CompactStr, Vec<Vec2d>>,
     #[rust]
     scratch_accepted_bounds: Vec<Rect>,
     /// The live placement's plans (glyph ranges into `path_glyphs`).
@@ -9746,21 +9749,18 @@ impl MapView {
         // zooms spends 5-6 ms collecting) charging them here left nothing
         // for the loop — a pass that placed zero labels and committed that.
         let place_start = cx.seconds_since_app_start();
-        if !self.scratch_candidates.is_empty() {
-            self.scratch_candidates
+        if self.scratch_candidates_len > 0 {
+            self.scratch_candidates[..self.scratch_candidates_len]
                 .sort_unstable_by(|a, b| {
                     b.score
                         .total_cmp(&a.score)
                         .then_with(|| a.name_key.cmp(&b.name_key))
                 });
-            let candidate_budget = label_candidate_budget(view_zoom);
-            if self.scratch_candidates.len() > candidate_budget {
-                self.scratch_candidates.truncate(candidate_budget);
-            }
-            label_perf.candidates_kept = self.scratch_candidates.len();
+            self.scratch_candidates_len = self.scratch_candidates_len.min(label_candidate_budget(view_zoom));
+            label_perf.candidates_kept = self.scratch_candidates_len;
             label_perf.shape_budget = label_shape_attempt_budget(view_zoom);
         }
-        for candidate_index in 0..self.scratch_candidates.len() {
+        for candidate_index in 0..self.scratch_candidates_len {
             if (cx.seconds_since_app_start() - place_start).max(0.0) * 1000.0 > place_budget_ms {
                 label_perf.rejected_budget +=
                     label_perf.candidates_kept.saturating_sub(candidate_index);
@@ -10276,14 +10276,7 @@ impl MapView {
         rect: Rect,
         label_perf: &mut LabelPerfStats,
     ) {
-        // Reuse scratch_candidates: clear but retain per-element heap allocations
-        // (String, Vec<Vec2d>) from previous frames so they don't re-allocate.
-        for c in self.scratch_candidates.iter_mut() {
-            c.text.clear();
-            c.name_key.clear();
-            c.road_kind.clear();
-            c.screen_path.clear();
-        }
+        // The candidates of earlier frames are written over, each path into its old buffer.
         let mut write_idx = 0usize;
 
         let rot = self.screen_rotation();
@@ -10614,9 +10607,9 @@ impl MapView {
                 // Reuse existing candidate slot or push a new one
                 if write_idx < self.scratch_candidates.len() {
                     let c = &mut self.scratch_candidates[write_idx];
-                    c.text.push_str(&label.text);
-                    c.name_key.push_str(name_key);
-                    c.road_kind.push_str(&label.road_kind);
+                    c.text = label.text.clone();
+                    c.name_key = name_key.clone();
+                    c.road_kind = label.road_kind.clone();
                     c.color_class = label.color_class;
                     c.source_rank = source_rank;
                     c.score = score;
@@ -10627,6 +10620,7 @@ impl MapView {
                     c.screen_point = is_screen_point;
                     c.lift_px = lift_px as f32;
                     c.baked_lift_px = baked_lift_px as f32;
+                    c.screen_path.clear();
                     c.screen_path.extend_from_slice(&self.scratch_screen_path);
                 } else {
                     self.scratch_candidates.push(LabelCandidate {
@@ -10650,7 +10644,7 @@ impl MapView {
                 label_perf.candidates += 1;
             }
         }
-        self.scratch_candidates.truncate(write_idx);
+        self.scratch_candidates_len = write_idx;
     }
 
     fn build_label_placement(
@@ -11691,12 +11685,12 @@ impl MapView {
         self.draw_terrain
             .draw_super
             .draw_vars
-            .set_uniform(cx.cx, live_id!(depth_on), &[if tilted { 1.0f32 } else { 0.0 }]);
+            .set_uniform(cx.cx, id!(depth_on), &[if tilted { 1.0f32 } else { 0.0 }]);
         // Regional 3D: the surface IS the ground (fills stay flat under it).
         let ground_mode = tilted && self.render_bucket() < 14;
         self.draw_terrain.draw_super.draw_vars.set_uniform(
             cx.cx,
-            live_id!(opacity_boost),
+            id!(opacity_boost),
             &[if ground_mode { 1.7f32 } else { 1.0 }],
         );
         let slope = self.tilt_depth_slope;
@@ -12686,17 +12680,17 @@ mod tests {
             prop_instances
                 .inputs
                 .iter()
-                .find(|input| input.id == live_id!(inst_color))
+                .find(|input| input.id == id!(inst_color))
                 .map(|input| input.attr_format),
             Some(DrawShaderAttrFormat::F32x1),
         );
         for (id, format) in [
-            (live_id!(inst_a), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_b), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_heights), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_ao), DrawShaderAttrFormat::F32x1),
-            (live_id!(inst_color), DrawShaderAttrFormat::F32x1),
-            (live_id!(inst_zbias), DrawShaderAttrFormat::F32x1),
+            (id!(inst_a), DrawShaderAttrFormat::F32x2),
+            (id!(inst_b), DrawShaderAttrFormat::F32x2),
+            (id!(inst_heights), DrawShaderAttrFormat::F32x2),
+            (id!(inst_ao), DrawShaderAttrFormat::F32x1),
+            (id!(inst_color), DrawShaderAttrFormat::F32x1),
+            (id!(inst_zbias), DrawShaderAttrFormat::F32x1),
         ] {
             assert_eq!(
                 wall_instances.inputs.iter().find(|input| input.id == id).map(|input| input.attr_format),
@@ -12704,10 +12698,10 @@ mod tests {
             );
         }
         for (id, format) in [
-            (live_id!(inst_a), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_b), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_heights), DrawShaderAttrFormat::F32x2),
-            (live_id!(inst_zbias), DrawShaderAttrFormat::F32x1),
+            (id!(inst_a), DrawShaderAttrFormat::F32x2),
+            (id!(inst_b), DrawShaderAttrFormat::F32x2),
+            (id!(inst_heights), DrawShaderAttrFormat::F32x2),
+            (id!(inst_zbias), DrawShaderAttrFormat::F32x1),
         ] {
             assert_eq!(
                 shadow_instances.inputs.iter().find(|input| input.id == id).map(|input| input.attr_format),

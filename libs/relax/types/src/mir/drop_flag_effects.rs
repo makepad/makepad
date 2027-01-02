@@ -39,7 +39,7 @@ pub fn on_all_children_bits(data: &MoveData, root: usize, callback: &mut dyn FnM
 
 pub fn drop_flag_effects_for_function_entry(body: &Body, data: &MoveData, callback: &mut dyn FnMut(usize, DropFlagState)) {
     for arg in 1..=body.arg_count {
-        on_lookup_result_bits(data, data.rev_lookup.find(&body.projs, &Place::local(Local(arg))), &mut |path| callback(path, DropFlagState::Present));
+        on_lookup_result_bits(data, data.rev_lookup.find(&body.arena.projs, &Place::local(Local(arg))), &mut |path| callback(path, DropFlagState::Present));
     }
 }
 
@@ -49,8 +49,8 @@ pub fn drop_flag_effects_for_location(body: &Body, data: &MoveData, loc: Locatio
     }
     let block = &body.basic_blocks[loc.block.0 as usize];
     if loc.statement_index == block.statements.len() {
-        if let TerminatorKind::Drop { place, .. } = &block.terminator.as_ref().unwrap().kind {
-            on_lookup_result_bits(data, data.rev_lookup.find(&body.projs, place), &mut |path| callback(path, DropFlagState::Absent));
+        if let TerminatorKind::Drop(id) = block.terminator.as_ref().unwrap().kind {
+            on_lookup_result_bits(data, data.rev_lookup.find(&body.arena.projs, &body.arena[id].place), &mut |path| callback(path, DropFlagState::Absent));
         }
     }
     for_location_inits(data, loc, &mut |path| callback(path, DropFlagState::Present));

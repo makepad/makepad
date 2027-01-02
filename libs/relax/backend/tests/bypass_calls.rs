@@ -11,20 +11,20 @@ use relax_backend::rir::*;
 fn caller(hot: f32) -> Func {
     let mut f = Func::new("caller".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params = vec![n];
-    f.rets = vec![Cls::I];
+    f.set_params([n]);
+    f.set_rets([Cls::I]);
     let (z, r, s, t) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let mut block = |insts: Vec<Inst>, term: Term, count: f32| {
         let b = f.block();
-        let blk = &mut f.blocks[b as usize];
-        blk.pos = vec![0; insts.len()];
-        blk.insts = insts;
+        let mut blk = f.blocks.at_mut(b as usize);
+        blk.set_insts(insts, 0);
         blk.term = term;
-        blk.count = count;
+        blk.set_count(count);
     };
     block(vec![Inst::ICmpI(Cond::Eq, false, z, n, 0)], Term::Branch(z, 1, 2), hot);
-    block(vec![Inst::Call(Callee::Fn(1), vec![n], vec![r]), Inst::Call(Callee::Fn(2), vec![r], vec![s])], Term::Ret(vec![s]), hot);
-    block(vec![Inst::Call(Callee::Fn(3), vec![n], vec![t])], Term::Ret(vec![t]), if hot < 0.0 { hot } else { 0.0 });
+    let call = OpPool::default().call(Callee::Fn(2), [r], [s]);
+    block(vec![OpPool::default().call(Callee::Fn(1), [n], [r]), call], Term::Ret1(s), hot);
+    block(vec![OpPool::default().call(Callee::Fn(3), [n], [t])], Term::Ret1(t), if hot < 0.0 { hot } else { 0.0 });
     f.verify().unwrap();
     f
 }
@@ -118,7 +118,7 @@ fn pool_slots_without_entry_wrappers_call_the_thunks() {
         (v, isb)
     };
     let mut full = caller(-1.0);
-    full.full = true;
+    full.set_full(true);
     for (f, what) in [(caller(10.0), "counted"), (full, "full")] {
         assert_eq!(calls(&pool, &f), (vec![(1, false), (2, false), (3, false)], false), "{what} code of an unwrapped pool calls the thunks");
     }

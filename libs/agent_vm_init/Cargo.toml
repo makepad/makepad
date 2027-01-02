@@ -35,8 +35,11 @@ path = "src/bin/softvm_accel_shim.rs"
 makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Extract DevHub inputs without a shell or a tar utility in the rootfs.
+# Extract DevHub inputs (tree bundles, and an older client's tar archives)
+# without a shell or a tar utility in the rootfs.
+makepad-tree-bundle = { path = "../tree_bundle" }
 relax-base = { path = "../relax/base" }
 
 [dev-dependencies]
 makepad-fast-inflate = { path = "../fast_inflate" }
+makepad-lz4 = { path = "../lz4", version = "0.1.0" }

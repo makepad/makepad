@@ -695,17 +695,26 @@ impl Encoder {
                 let Some(bytes) = cx.vm.array_buffer_bytes(o) else { return Err(clone_error(cx)) };
                 let len = bytes.len();
                 self.charge(cx, len)?;
-                N::ArrayBuffer(cx.vm.array_buffer_bytes(o).unwrap().to_vec())
+                let bytes = cx.vm.array_buffer_bytes(o).unwrap().to_vec();
+                match cx.vm.array_buffer_max_byte_length(o) {
+                    Some(max_byte_length) => N::ResizableArrayBuffer { bytes, max_byte_length },
+                    None => N::ArrayBuffer(bytes),
+                }
             }
+            ObjectClass::TypedArray | ObjectClass::DataView if !cx.vm.view_range_valid(o) => return Err(clone_error(cx)),
             ObjectClass::TypedArray => {
                 let view = cx.vm.typed_array_info(o).unwrap();
                 let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(view.buffer), next)? else { unreachable!() };
-                N::TypedArray { kind: view.kind as u8, buffer_node, byte_offset: view.byte_offset, len: view.len }
+                if cx.vm.view_tracks_length(view.buffer, o) {
+                    N::TrackingView { kind: Some(view.kind as u8), buffer_node, byte_offset: view.byte_offset }
+                } else { N::TypedArray { kind: view.kind as u8, buffer_node, byte_offset: view.byte_offset, len: view.len } }
             }
             ObjectClass::DataView => {
                 let view = cx.vm.data_view_info(o).unwrap();
                 let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(view.buffer), next)? else { unreachable!() };
-                N::DataView { buffer_node, byte_offset: view.byte_offset, byte_len: view.byte_len }
+                if cx.vm.view_tracks_length(view.buffer, o) {
+                    N::TrackingView { kind: None, buffer_node, byte_offset: view.byte_offset }
+                } else { N::DataView { buffer_node, byte_offset: view.byte_offset, byte_len: view.byte_len } }
             }
             ObjectClass::Date => N::Date(cx.vm.date_value(o).unwrap()),
             ObjectClass::RegExp => {
@@ -752,7 +761,7 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
     let types = [Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float32, Float64, BigInt64, BigUint64, Float16];
     for pass in [false, true] {
         for (i,n) in nodes.iter_mut().enumerate() {
-            if matches!(n,N::TypedArray { .. } | N::DataView { .. }) != pass { continue; }
+            if matches!(n,N::TypedArray { .. } | N::DataView { .. } | N::TrackingView { .. }) != pass { continue; }
             cx.vm.tick()?;
             let r = &cx.vm.realm;
             let obj = match n {
@@ -777,6 +786,11 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                 }
                 N::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
                 N::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
+                N::TrackingView { kind,buffer_node,byte_offset } => {
+                    let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx))?;
+                    let kind = kind.map(|k| types.get(k as usize).copied().ok_or_else(|| clone_error(cx))).transpose()?;
+                    cx.vm.try_alloc_tracking_view(kind, buffer, *byte_offset).ok_or_else(|| clone_error(cx))?
+                }
                 N::TypedArray { kind,buffer_node,byte_offset,len } => {
                     let kind = *types.get(*kind as usize).ok_or_else(|| clone_error(cx))?;
                     let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx))?;
@@ -813,7 +827,7 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                 }
                 N::Port(idx) => { objects[i] = *ports.get(*idx).ok_or_else(|| clone_error(cx))?; continue; }
                 // Geometry interfaces and CryptoKey are not exposed to AudioWorkletGlobalScope.
-                N::Blob { .. } | N::ImageBitmap { .. } | N::Geometry { .. } | N::CryptoKey(_) | N::Stream { .. } | N::VideoFrame { .. } | N::OffscreenCanvas { .. } | N::MediaSourceHandle(_) | N::WasmModule(_) | N::ImageData { .. } => return Err(clone_error(cx)),
+                N::FileList(_) | N::Blob { .. } | N::ImageBitmap { .. } | N::Geometry { .. } | N::CryptoKey(_) | N::Stream { .. } | N::VideoFrame { .. } | N::OffscreenCanvas { .. } | N::MediaSourceHandle(_) | N::WasmModule(_) | N::ImageData { .. } => return Err(clone_error(cx)),
             };
             objects[i] = cx.root(JsValue::from_obj(obj));
         }

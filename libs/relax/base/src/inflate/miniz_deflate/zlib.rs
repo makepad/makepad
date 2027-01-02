@@ -4,7 +4,6 @@ use super::core::deflate_flags::{
 
 const DEFAULT_CM: u8 = 8;
 const DEFAULT_CINFO: u8 = 7 << 4;
-const _DEFAULT_FDICT: u8 = 0;
 const DEFAULT_CMF: u8 = DEFAULT_CM | DEFAULT_CINFO;
 // CMF used for RLE (technically it uses a window size of 0 but the lowest that can
 // be specified in the header corresponds to a window size of 1 << (0 + 8) aka 256.

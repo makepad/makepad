@@ -1052,6 +1052,8 @@ pub(crate) struct ScrollTile {
     pub cell: (i32, i32),
     pub layer: LayerSpec,
     pub ops: Vec<PlanOp>,
+    /// The page's opaque background, painted first here so that the tile hides what is behind it.
+    pub ground: Option<wt::Color>,
     clip: Option<wt::Rect>,
 }
 
@@ -1066,13 +1068,81 @@ impl ScrollTile {
     }
 }
 
-/// Bin only the visible draws. Effects, live surfaces and opacity recordings
-/// keep their original pass graph. The tile grid consumes the same pass and
-/// texel budgets as isolated groups and never changes the ordinary plan.
-pub(crate) fn scroll_tiles(list: &wt::DisplayList, plan: &PaintPlanScratch, origin: wt::Point, dpi: f64,
-    stats: &mut PaintStats) -> Option<Vec<ScrollTile>> {
+/// Whether `draw` hides everything under `area`: an opaque fill with square corners over all of it.
+fn hides(list: &wt::DisplayList, draw: &DrawItem<usize>, area: wt::Rect) -> bool {
+    let wt::DisplayItem::FillRect { rect, color, radii } = &list.items[draw.item] else { return false };
+    if color.a != 255 || has_radii(*radii) || draw.opacity != 1. || draw.matrix.is_some() || draw.rounded_clip.is_some()
+        || !draw.on_grid
+    { return false; }
+    let r = draw.transform.map_bounds(*rect);
+    r.x <= area.x && r.y <= area.y && r.right() >= area.right() && r.bottom() >= area.bottom()
+}
+
+/// Whether the first draw of `plan` hides the page's own background: the opaque one of its root element.
+pub(crate) fn hides_background(list: &wt::DisplayList, plan: &PaintPlanScratch, view: wt::Rect) -> bool {
+    let mut ops = plan.ops.iter().skip_while(|op| matches!(op, PlanOp::PushClip(clip) if intersect(*clip, view) == view));
+    matches!(ops.next(), Some(PlanOp::Draw(draw)) if hides(list, draw, view))
+}
+
+/// Where a tile can paint `draw` as the page does, with room for what it may ink past its box.
+/// Live surfaces keep their own draw calls, and a repeated SVG opens a pass of its own.
+fn tile_ink(list: &wt::DisplayList, draw: &DrawItem<usize>, view: wt::Rect) -> Option<wt::Rect> {
     use wt::DisplayItem::*;
-    let PushScroll { id: wt::ScrollId(0), offset } = list.items.first()? else { return None };
+    if !draw.on_grid { return None; }
+    let item = &list.items[draw.item];
+    let mut local = item_bounds_in(list, item)?;
+    match item {
+        FillRect { .. } | FillGradient(_) | BoxShadow(_) | Border(_) | TextRun { .. } | DrawImage { .. } | DrawSvg { .. } => {}
+        FillImage(f) if matches!(f.picture, wt::PictureRef::Image(_)) || f.pitch == wt::Size::ZERO => {}
+        // The thumb of a low slider reaches past its box.
+        FormControl(_) => local = expand(local, wt::Size::new(6., 6.)),
+        _ => return None,
+    }
+    let mut bounds = draw.transform.map_bounds(local);
+    if !crate::draw_order::finite(bounds) { return None; }
+    // TextRun::max_width is a layout estimate, not a clip. Keep the
+    // complete row across columns for glyph overhang and spaced runs.
+    if matches!(item, TextRun { .. }) {
+        bounds.x = view.x;
+        bounds.width = view.width;
+    }
+    Some(bounds)
+}
+
+/// The end of the opacity group that `ops[start]` opens, and the device texels and passes that
+/// painting it once more takes. `None` when it holds more than ink and other such groups.
+fn tile_group(list: &wt::DisplayList, plan: &PaintPlanScratch, start: usize, view: wt::Rect, dpi: f64) -> Option<(usize, u64, u64)> {
+    let (mut texels, mut passes, mut open) = (0u64, 0, 0);
+    for (at, op) in plan.ops.iter().enumerate().skip(start) {
+        match op {
+            PlanOp::BeginLayer(id) => {
+                let spec = &plan.layers[*id as usize];
+                if spec.kind != LayerKind::Opacity || !spec.stages.is_empty() || spec.shape.is_some() || !spec.backdrops.is_empty() { return None; }
+                let (w, h) = snapped_px(spec.extent, dpi, (1., 1.));
+                texels = texels.saturating_add(w.saturating_mul(h));
+                passes += 1;
+                open += 1;
+            }
+            PlanOp::EndLayer(_) => {
+                open -= 1;
+                if open == 0 { return Some((at, texels, passes)); }
+            }
+            PlanOp::Draw(draw) => { tile_ink(list, draw, view)?; }
+            PlanOp::PushClip(_) | PlanOp::PopClip => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Bin only the visible draws. Effects and live surfaces keep their original pass
+/// graph. An opacity group is painted in every tile it touches, where `groups` says
+/// that a tile holding one is still found again after a scroll. The tile grid consumes
+/// the same pass and texel budgets as isolated groups and never changes the ordinary plan.
+/// The answer says whether the tiles leave no hole in the viewport.
+pub(crate) fn scroll_tiles(list: &wt::DisplayList, plan: &PaintPlanScratch, origin: wt::Point, dpi: f64, groups: bool,
+    stats: &mut PaintStats) -> Option<(Vec<ScrollTile>, bool)> {
+    let wt::DisplayItem::PushScroll { id: wt::ScrollId(0), offset } = list.items.first()? else { return None };
     let view = viewport_of(list);
     if is_empty(view) || !crate::draw_order::finite(view) || !dpi.is_finite() || dpi <= 0.
         || list.content_size.width <= view.width && list.content_size.height <= view.height
@@ -1107,58 +1177,59 @@ pub(crate) fn scroll_tiles(list: &wt::DisplayList, plan: &PaintPlanScratch, orig
             { return None; }
             let layer = LayerSpec { kind: LayerKind::Isolate, parent: None, extent, opacity: 1., stages: Vec::new(),
                 shape: None, luminance: false, content_splits: 0, backdrops: Vec::new(), outer_clip: None, layered: true };
-            tiles.push(ScrollTile { cell, layer, ops: Vec::new(), clip: None });
+            let ground = (list.background.a == 255).then_some(list.background);
+            tiles.push(ScrollTile { cell, layer, ops: Vec::new(), ground, clip: None });
         }
     }
     let mut clips = Vec::new();
-    for op in &plan.ops {
-        let draw = match op {
+    let (mut copies, mut copied) = (0u64, 0u64);
+    let mut at = 0;
+    while at < plan.ops.len() {
+        let start = at;
+        at += 1;
+        let (bounds, group) = match &plan.ops[start] {
             PlanOp::PushClip(rect) => { clips.push(*rect); continue; }
             PlanOp::PopClip => { clips.pop()?; continue; }
-            PlanOp::Draw(draw) if draw.on_grid && draw.opacity == 1. && draw.matrix.is_none() => draw,
+            PlanOp::Draw(draw) => (tile_ink(list, draw, view)?, None),
+            PlanOp::BeginLayer(id) if groups => {
+                let (end, texels, passes) = tile_group(list, plan, start, view, dpi)?;
+                at = end + 1;
+                (plan.layers[*id as usize].extent, Some((texels, passes)))
+            }
             _ => return None,
         };
-        let item = &list.items[draw.item];
-        // A rounded background also depends on the following border in the
-        // display list, which may be outside the tile's set of draws.
-        match item {
-            FillRect { radii, .. } if !has_radii(*radii) => {}
-            FillGradient(g) if !has_radii(g.radii) => {}
-            FillImage(f) if !has_radii(f.radii) && matches!(f.picture, wt::PictureRef::Image(_)) => {}
-            Border(_) | TextRun { .. } | DrawImage { .. } => {}
-            _ => return None,
-        }
-        let mut bounds = draw.transform.map_bounds(item_bounds_in(list, item)?);
-        if !crate::draw_order::finite(bounds) { return None; }
-        // TextRun::max_width is a layout estimate, not a clip. Keep the
-        // complete row across columns for glyph overhang and spaced runs.
-        if matches!(item, TextRun { .. }) {
-            bounds.x = view.x;
-            bounds.width = view.width;
-        }
         let clip = clips.last().copied().filter(|r| *r != view);
         let pad = (2. / dpi) as f32;
         let ink = clipped(expand(bounds, wt::Size::new(pad, pad)), clip);
         if is_empty(ink) { continue; }
         let column = |v: f32| (((f64::from(v) * dpi - left) / px).floor() as usize).min(cols as usize - 1);
         let line = |v: f32| (((f64::from(v) * dpi - top) / px).floor() as usize).min(rows as usize - 1);
-        for j in line(ink.y)..=line(ink.bottom()) {
-            for i in column(ink.x)..=column(ink.right()) {
+        let (across, down) = (column(ink.x)..=column(ink.right()), line(ink.y)..=line(ink.bottom()));
+        if let Some((texels, passes)) = group {
+            // The plan has paid for one painting of the group.
+            let more = (across.clone().count() * down.clone().count()) as u64 - 1;
+            copied = copied.saturating_add(texels.saturating_mul(more));
+            copies = copies.saturating_add(passes * more);
+        }
+        for j in down {
+            for i in across.clone() {
                 let tile = &mut tiles[j * cols as usize + i];
                 tile.set_clip(clip.map(|rect| intersect(rect, tile.layer.extent)));
-                tile.ops.push(op.clone());
+                tile.ops.extend_from_slice(&plan.ops[start..at]);
             }
         }
     }
+    if count.saturating_add(copies) > stats.passes_left || (count * texels).saturating_add(copied) > stats.texels_left { return None; }
+    let whole = tiles.iter().all(|t| !t.ops.is_empty());
     tiles.retain(|t| !t.ops.is_empty());
     for tile in &mut tiles { tile.set_clip(None); }
     let used = tiles.len() as u64;
     stats.layers += tiles.len();
-    stats.layer_passes += used;
-    stats.passes_left -= used;
-    stats.layer_texels += used * texels;
-    stats.texels_left -= used * texels;
-    Some(tiles)
+    stats.layer_passes += used + copies;
+    stats.passes_left -= used + copies;
+    stats.layer_texels += used * texels + copied;
+    stats.texels_left -= used * texels + copied;
+    Some((tiles, whole))
 }
 
 pub(crate) fn plan_full_into(list: &wt::DisplayList, viewport: wt::Rect, env: PlanEnv, scratch: &mut PaintPlanScratch,
@@ -1251,5 +1322,34 @@ mod hardware_env_tests {
         let env = PlanEnv::from_hardware(&software, wt::Rect::ZERO, f32::NAN);
         assert_eq!((env.dpi, env.texel_budget, env.pass_budget), (1., (128 << 20) / 4, 64), "an empty viewport or a broken dpi");
         assert_eq!(PlanEnv::default().texel_budget, PlanEnv::AUTO, "the default stays automatic");
+    }
+}
+
+#[cfg(test)]
+mod scroll_tile_tests {
+    use super::*;
+    use wt::{BorderRadii, Color, DisplayItem::*};
+
+    #[test]
+    fn cards_shadows_and_opacity_groups_ride_the_scroll_tiles() {
+        let mut list = wt::DisplayList::new(wt::Size::new(512., 768.), wt::Size::new(512., 2048.), Color::WHITE);
+        let fill = |rect, radius| FillRect { rect, color: Color::BLACK, radii: BorderRadii::all(radius) };
+        list.push(PushScroll { id: wt::ScrollId(0), offset: wt::Point::ZERO });
+        list.push(fill(wt::Rect::new(10., 10., 100., 100.), 8.));
+        // Its blur alone reaches the second tile.
+        list.push(wt::BoxShadowData { rect: wt::Rect::new(10., 470., 100., 36.), offset: wt::Point::ZERO, blur: 12., spread: 0.,
+            color: Color::BLACK, radii: BorderRadii::ZERO, inset: false });
+        list.items.extend([PushOpacity(0.5), fill(wt::Rect::new(200., 500., 60., 40.), 4.),
+            fill(wt::Rect::new(220., 500., 60., 40.), 0.), PopOpacity, PopScroll]);
+        let mut plan = PaintPlanScratch::default();
+        plan_full_into(&list, viewport_of(&list), Default::default(), &mut plan, None);
+        assert_eq!(plan.stats.layers, 1, "overlapping items take a group");
+        let mut stats = plan.stats;
+        assert!(scroll_tiles(&list, &plan, wt::Point::ZERO, 1., false, &mut stats).is_none());
+        let (tiles, whole) = scroll_tiles(&list, &plan, wt::Point::ZERO, 1., true, &mut stats).unwrap();
+        assert!(whole && tiles.iter().all(|tile| tile.ground == Some(Color::WHITE)));
+        let ink = |tile: &ScrollTile| tile.ops.iter().filter_map(|op| match op { PlanOp::Draw(d) => Some(d.item), _ => None }).collect::<Vec<_>>();
+        assert_eq!(tiles.iter().map(ink).collect::<Vec<_>>(), [vec![1, 2, 4, 5], vec![2, 4, 5]]);
+        assert_eq!(stats.layer_passes, plan.stats.layer_passes + 2 + 1, "a pass a tile, and the group's second painting");
     }
 }

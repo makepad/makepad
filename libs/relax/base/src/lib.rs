@@ -14,6 +14,21 @@ extern crate makepad_thread_local;
 #[path = "../../print_vfs.rs"]
 mod _print;
 
+/// `test_point!("name")`: a place where a test can hold the thread (test_points.rs). Which of the
+/// two is this crate's to say, not the caller's: outside tests it is no code at all.
+#[cfg(any(test, feature = "test-points"))]
+#[macro_export]
+macro_rules! test_point {
+    ($name:literal) => { $crate::test_points::reach($name) };
+}
+#[cfg(not(any(test, feature = "test-points")))]
+#[macro_export]
+macro_rules! test_point {
+    ($name:literal) => {};
+}
+#[cfg(any(test, feature = "test-points"))]
+pub mod test_points;
+
 pub mod fxhash;
 pub mod memstat;
 pub use relax_session::{memo_local, options, sip, Session};

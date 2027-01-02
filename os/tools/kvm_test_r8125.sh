@@ -62,15 +62,15 @@ test -x "$DRIVE" && test -x "$PROBE" || fail "viewer binaries missing after buil
 KERNEL_TARGET="$OS/kernel/target"
 PROD_TARGET="$OS/kernel/target/production"
 VMM_TARGET="$OS/kvm_run/target"
-JIT_TARGET="$OS/jit_host/target"
+JIT_TARGET="$OS/relax_host/target"
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --features selftest --target-dir "$KERNEL_TARGET")
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 ELF="$KERNEL_TARGET/x86_64-unknown-none/release/makepados"
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 # A caller that names a default build target gets the host binary one level down.
 if [ ! -x "$VMM" ]; then
@@ -78,7 +78,7 @@ if [ ! -x "$VMM" ]; then
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$ELF" -a -f "$KERNEL" || { echo "ERROR: the kernels were not built under $KERNEL_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 # What every run's log must show: the NIC found on the bus and started with its link, no
 # VirtIO network device, no frame dropped on send, and frames both ways through the mock with
@@ -164,7 +164,7 @@ for module in tcp crypto tls13; do
   "$VMM" disk put "$DISK" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
 done
 "$VMM" disk put "$DISK" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
-for module in h264_ipcm wire fleet_auth server; do
+for module in encoder wire fleet_auth server; do
   "$VMM" disk put "$DISK" "/apps/desklink_srv/src/$module.rs" "$DESK/src/$module.rs"
 done
 "$VMM" disk put "$DISK" /apps/desklink_srv/src/main.rs "$DESK/domain/main.rs"

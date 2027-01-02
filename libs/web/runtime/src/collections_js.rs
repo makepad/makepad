@@ -19,6 +19,73 @@ pub(crate) struct LiveCollection {
 pub(crate) struct CollectionLists {
     generation: u64,
     by_root: HashMap<NodeId, Vec<(LiveCollectionKind, Rc<[NodeId]>)>>,
+    documents: HashMap<NodeId, DocumentNames>,
+}
+
+/// Document named properties in tree order, with the id before the name of each element.
+#[derive(Default)]
+struct DocumentNames {
+    order: Vec<Rc<str>>,
+    items: HashMap<Rc<str>, Vec<NodeId>>,
+}
+
+impl DocumentNames {
+    fn new(dom: &makepad_web_dom::Dom, doc: NodeId) -> Self {
+        let mut names = Self::default();
+        for n in dom.descendants(doc) {
+            let Some(e) = dom.element_data(n) else { continue };
+            if e.ns != makepad_web_dom::Namespace::Html { continue; }
+            let name = e.attr("name").filter(|s| !s.is_empty());
+            let id = match e.tag.as_str() {
+                "object" => e.attr("id"),
+                "img" if name.is_some() => e.attr("id"),
+                "embed" | "form" | "iframe" | "img" => None,
+                _ => continue,
+            };
+            for key in id.filter(|s| !s.is_empty() && Some(*s) != name).into_iter().chain(name) {
+                if let Some(nodes) = names.items.get_mut(key) {
+                    nodes.push(n);
+                } else {
+                    let key = Rc::<str>::from(key);
+                    names.order.push(key.clone());
+                    names.items.insert(key, vec![n]);
+                }
+            }
+        }
+        names
+    }
+}
+
+impl CollectionLists {
+    fn refresh(&mut self, generation: u64) {
+        if self.generation == generation { return; }
+        self.generation = generation;
+        self.by_root.clear();
+        self.documents.clear();
+    }
+
+    fn document(&mut self, dom: &makepad_web_dom::Dom, doc: NodeId) -> &DocumentNames {
+        self.refresh(dom.generation());
+        self.documents.entry(doc).or_insert_with(|| DocumentNames::new(dom, doc))
+    }
+}
+
+pub(crate) fn document_names(h: &WebHost, doc: NodeId) -> Vec<Rc<str>> {
+    h.page.collection_lists.borrow_mut().document(&h.page.dom, doc).order.clone()
+}
+
+pub(crate) enum DocumentItem {
+    Single(NodeId),
+    Group(NodeId, Rc<str>),
+}
+
+pub(crate) fn document_item(h: &WebHost, doc: NodeId, key: Rc<str>) -> Option<DocumentItem> {
+    let mut lists = h.page.collection_lists.borrow_mut();
+    let nodes = lists.document(&h.page.dom, doc).items.get(&key)?;
+    Some(match nodes[..] {
+        [one] => DocumentItem::Single(one),
+        _ => DocumentItem::Group(doc, key),
+    })
 }
 
 #[derive(Clone, PartialEq)]
@@ -29,6 +96,7 @@ pub(crate) enum LiveCollectionKind {
     Forms,
     Scripts,
     Images,
+    Applets,
     Links,
     Embeds,
     Anchors,
@@ -41,6 +109,7 @@ pub(crate) enum LiveCollectionKind {
     ChildNodes,
     Options,
     WindowNamed(String),
+    DocumentNamed(String),
     Name(String),
     /// The controls (or else images) of a form that one `id` or `name` names.
     FormNamed(String),
@@ -51,7 +120,7 @@ pub(crate) enum LiveCollectionKind {
 }
 
 impl LiveCollectionKind {
-    pub(crate) const CACHE_SLOTS: u8 = 11;
+    pub(crate) const CACHE_SLOTS: u8 = 12;
 
     fn is_node_list(&self) -> bool {
         matches!(self, Self::ChildNodes | Self::Name(_) | Self::FormNamed(_))
@@ -70,6 +139,7 @@ impl LiveCollectionKind {
             Self::Embeds => Some(8),
             Self::Anchors => Some(9),
             Self::All => Some(10),
+            Self::Applets => Some(11),
             _ => None,
         }
     }
@@ -81,13 +151,10 @@ impl LiveCollectionKind {
 pub(crate) fn eval_collection(h: &WebHost, col: &LiveCollection) -> Rc<[NodeId]> {
     let generation = h.page.dom.generation();
     let mut lists = h.page.collection_lists.borrow_mut();
-    if lists.generation != generation {
-        lists.generation = generation;
-        lists.by_root.clear();
-    }
+    lists.refresh(generation);
     let known = lists.by_root.get(&col.root).and_then(|kinds| kinds.iter().find(|(kind, _)| *kind == col.kind));
     if let Some((_, nodes)) = known { return nodes.clone(); }
-    let nodes: Rc<[NodeId]> = read_collection(h, col).into();
+    let nodes: Rc<[NodeId]> = read_collection(h, col, &mut lists).into();
     lists.by_root.entry(col.root).or_default().push((col.kind.clone(), nodes.clone()));
     nodes
 }
@@ -103,7 +170,7 @@ fn collection_item(h: &WebHost, col: &LiveCollection, i: usize) -> Option<NodeId
     }
 }
 
-fn read_collection(h: &WebHost, col: &LiveCollection) -> Vec<NodeId> {
+fn read_collection(h: &WebHost, col: &LiveCollection, lists: &mut CollectionLists) -> Vec<NodeId> {
     let dom = &h.page.dom;
     if dom.node(col.root).is_none() { return Vec::new(); }
     let html = |tag: &str| dom.descendants(col.root)
@@ -149,6 +216,8 @@ fn read_collection(h: &WebHost, col: &LiveCollection) -> Vec<NodeId> {
         LiveCollectionKind::Forms => html("form"),
         LiveCollectionKind::Scripts => html("script"),
         LiveCollectionKind::Images => html("img"),
+        // HTML retains document.applets as an empty collection, even for obsolete markup.
+        LiveCollectionKind::Applets => Vec::new(),
         LiveCollectionKind::Embeds => html("embed"),
         LiveCollectionKind::Links => dom.descendants(col.root).filter(|&n| dom.element_data(n)
             .is_some_and(|e| (e.is_html("a") || e.is_html("area")) && e.attr("href").is_some())).collect(),
@@ -168,14 +237,15 @@ fn read_collection(h: &WebHost, col: &LiveCollection) -> Vec<NodeId> {
         LiveCollectionKind::FieldsetElements => dom.descendants(col.root)
             .filter(|&n| dom.element_data(n).is_some_and(crate::platform_js::is_listed)).collect(),
         LiveCollectionKind::WindowNamed(name) => window_named_elements(dom, col.root, name),
+        LiveCollectionKind::DocumentNamed(name) => lists.document(dom, col.root).items.get(name.as_str()).cloned().unwrap_or_default(),
         LiveCollectionKind::Name(name) => dom
             .descendants(col.root)
-            .filter(|&n| dom.element_data(n).is_some_and(|e| e.attr("name") == Some(name.as_str())))
+            .filter(|&n| dom.element_data(n).is_some_and(|e| e.ns == makepad_web_dom::Namespace::Html && e.attr("name") == Some(name.as_str())))
             .collect(),
         LiveCollectionKind::FormNamed(name) => {
             let named = |n: &NodeId| dom.element_data(*n).is_some_and(|e| e.attr("id") == Some(name) || e.attr("name") == Some(name));
             let elements = LiveCollection { root: col.root, kind: LiveCollectionKind::Elements };
-            let mut found: Vec<NodeId> = read_collection(h, &elements).into_iter().filter(named).collect();
+            let mut found: Vec<NodeId> = read_collection(h, &elements, lists).into_iter().filter(named).collect();
             if found.is_empty() {
                 found = dom.descendants(col.root).filter(|&n| dom.is_element(n, makepad_web_dom::Namespace::Html, "img") && named(&n)).collect();
             }

@@ -2,7 +2,7 @@ use crate::from_wasm::*;
 use crate::to_wasm::*;
 use crate::host::*;
 pub struct WasmDataU8(Vec<u8>);
-use crate::{live_id, LiveId};
+use crate::{id, LiveId};
 use makepad_derive_wasm_bridge::*;
 
 impl WasmDataU8 {

@@ -37,9 +37,12 @@ makepad-devhub-stores = { path = "stores" }
 makepad-agent-vm-proto = { path = "../agent_vm_proto", default-features = false }
 makepad-remote = { workspace = true }
 makepad-strict-json = { workspace = true }
+makepad-compact-str = { path = "../micro_serde/compact_str" }
 makepad-serial = { workspace = true }
 makepad-toml-parser = { path = "../toml_parser" }
 makepad-core-util = { path = "../core_util" }
+# job inputs travel as LZ4 tree bundles, packed and unpacked in process
+makepad-tree-bundle = { path = "../tree_bundle" }
 makepad-civil-time = { path = "../civil_time" }
 makepad-change-report = { path = "../change_report" }
 # sync: launches and prebuilds use the WM's own launch commands and environment
@@ -54,7 +57,7 @@ makepad-zip-file = { path = "../zip_file" }
 # the checkout applier (desktop nodes: git, prebuild, launches, the master CLI); a JIT host with no
 # checkout (tools/run/android_host) builds without it and installs its source store instead
 default = ["checkout"]
-# An embedded worker has no host tar process, even for an empty app home.
+# An embedded worker has no host tar process for an older client's tar inputs.
 embedded-archives = ["dep:relax-base"]
 checkout = ["dep:relax-base", "dep:makepad-app-registry", "dep:makepad-filesystem-watcher", "dep:makepad-ci-merge"]
 

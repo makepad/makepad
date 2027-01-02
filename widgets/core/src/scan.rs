@@ -124,10 +124,112 @@ impl ScanSpawned {
         }
     }
 
+    /// [`Self::spawn`] for the template map a widget keeps, in an order that doesn't change per run.
+    pub fn spawn_templates<'a>(
+        &mut self,
+        cx: &mut Cx,
+        scan: &ScanEvent,
+        scope: &mut Scope,
+        source: ScriptObject,
+        templates: impl Iterator<Item = (&'a LiveId, &'a ScriptObjectRef)>,
+    ) {
+        let mut templates: Vec<(LiveId, ScriptObject)> = templates.map(|(id, t)| (*id, t.as_object())).collect();
+        templates.sort_by_key(|(id, _)| id.0);
+        self.spawn(cx, scan, scope, source, &templates);
+    }
+
     /// Draws the spawned variants (collect runs only: the window is hidden).
     pub fn draw(&mut self, cx: &mut Cx2d, scope: &mut Scope) {
         for (_, widget) in &self.widgets {
             widget.draw_all(cx, scope);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::makepad_derive_widget::*;
+
+    script_mod! {
+        use mod.prelude.widgets_internal.*
+        use mod.widgets.*
+
+        mod.widgets.ScanProbe = #(ScanProbe::register_widget(vm)) {}
+    }
+
+    /// How many probes a run scanned, and how many it drew.
+    #[derive(Default)]
+    struct Reached {
+        scanned: usize,
+        drawn: usize,
+    }
+
+    #[derive(Script, ScriptHook, Widget)]
+    pub struct ScanProbe {
+        #[uid]
+        uid: WidgetUid,
+        #[source]
+        source: ScriptObjectRef,
+        #[redraw]
+        #[area]
+        area: Area,
+        #[walk]
+        walk: Walk,
+        #[layout]
+        layout: Layout,
+    }
+
+    impl Widget for ScanProbe {
+        fn scan(&mut self, cx: &mut Cx, _scan: &ScanEvent, _scope: &mut Scope) {
+            cx.global::<Reached>().scanned += 1;
+        }
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, _walk: Walk) -> DrawStep {
+            cx.global::<Reached>().drawn += 1;
+            DrawStep::done()
+        }
+    }
+
+    /// A widget that shows one of its templates at a time still has all of them collected.
+    #[test]
+    fn a_scan_reaches_the_templates_a_widget_does_not_show() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        cx.with_vm(script_mod);
+        let widgets = cx.with_vm(|vm| {
+            let pages = crate::script_eval!(vm, {use mod.widgets.* PageFlip{
+                lazy_init: true active_page: @one one := ScanProbe{} two := ScanProbe{}
+            }});
+            let variants = crate::script_eval!(vm, {use mod.widgets.* AdaptiveView{
+                Desktop := ScanProbe{} Mobile := ScanProbe{}
+            }});
+            let tabs = crate::script_eval!(vm, {use mod.widgets.* TabBar{
+                One := ScanProbe{} Two := ScanProbe{}
+            }});
+            // What each shows by itself: the page once it draws, the variant from the start, no tab.
+            [("PageFlip", pages, 0, 1), ("AdaptiveView", variants, 1, 1), ("TabBar", tabs, 0, 0)]
+                .map(|(name, value, scanned, drawn)| (name, WidgetRef::script_from_value(vm, value), scanned, drawn))
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        for (name, widget, shown_at_scan, shown_at_draw) in widgets {
+            *cx.global::<Reached>() = Reached::default();
+            widget.handle_event(&mut cx, &Event::Scan(ScanEvent::default()), &mut Scope::empty());
+            let event = DrawEvent::default();
+            {
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut frame = Cx2d::new(&mut draw);
+                frame.begin_pass(&pass, None);
+                list.begin_always(&mut frame);
+                frame.begin_root_turtle(dvec2(400.0, 300.0), Layout::flow_down());
+                widget.draw_all(&mut frame, &mut Scope::empty());
+                frame.end_pass_sized_turtle();
+                list.end(&mut frame);
+                frame.end_pass(&pass);
+            }
+            let reached = cx.global::<Reached>();
+            assert_eq!((reached.scanned, reached.drawn), (shown_at_scan + 2, shown_at_draw + 2), "{name}");
         }
     }
 }

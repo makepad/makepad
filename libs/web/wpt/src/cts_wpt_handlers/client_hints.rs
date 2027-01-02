@@ -204,7 +204,7 @@ fn stale_hints(py: &Py, r: &mut Reply) {
     let Some(token) = py.get("token") else { return r.fail(500, "missing token") };
     let query = py.has("query");
     let fields = HINTS.iter().copied().chain(["width", "sec-ch-width"])
-        .filter_map(|name| py.header(name).map(|value| (name.to_owned(), value))).collect::<Headers>();
+        .filter_map(|name| py.header(name).map(|value| (name.into(), value.into()))).collect::<Headers>();
     for (name, value) in &fields {
         // The WPT client looks for this spelling.
         r.set(&format!("{name}-recieved"), value);

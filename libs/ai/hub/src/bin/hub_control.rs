@@ -236,7 +236,7 @@ fn ask(t: &mut HttpFleetTransport, base: &str, rest: &[String]) -> Result<(), St
             Some("done") => {
                 let total = started.elapsed();
                 let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                println!("{text}");
+                println!("{}", makepad_ai_hub::local_llm::unescape_reply(&text));
                 let rate = first.map(|(at, g0)| (gen.saturating_sub(g0)) as f64 / (total - at).as_secs_f64().max(1e-3));
                 eprintln!(
                     "total={:.2}s first_token={} gen={gen} decode={} stages={}",

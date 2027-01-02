@@ -1,18 +1,20 @@
-//! One worker owns the TLS 1.3 session (`BrowserStream`) and both HPACK contexts. A socket watcher
-//! wakes it on incoming bytes, so it can also wake on a new multiplexed fetch.
+//! One worker owns the TLS 1.3 session (`BrowserStream`) and both HPACK contexts. The process's
+//! socket reactor wakes it on incoming bytes, so it can also wake on a new multiplexed fetch.
 //!
 //! Every stream has the time limits of its own request. One that stands still is cancelled on the
 //! wire (`RST_STREAM`), and its siblings go on.
 #![forbid(unsafe_code)]
 use crate::timing::micros;
 use crate::stream::{take_window, CancelToken, Frame, IncomingBody, StreamHead, StreamResponse};
-use crate::{Headers, HttpProtocol, NetError, NetLimits, RawHttpRequest, RawHttpResponse, ResponseMetadata};
+use crate::{Headers, Host, HttpProtocol, NetError, NetLimits, RawHttpRequest, RawHttpResponse, ResponseMetadata, Url};
 use crate::tls_stream::BrowserStream;
+use makepad_core_util::reactor::{Interest, SocketReactor, Waker, Watch};
+use makepad_os_net::x509;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,6 +65,8 @@ impl H2Profile {
 
 #[derive(Debug)]
 pub(crate) enum Failure {
+    /// The peer does not answer for the request's origin on a session it shares with another.
+    Misdirected,
     /// Either no HEADERS were written or the peer explicitly refused this ID.
     Unprocessed,
     Error(NetError),
@@ -221,33 +225,66 @@ fn mark(awaited: &mut [Awaited], kind: u8, flags: u8, id: u32, wire: usize) -> O
     }
     Some(i)
 }
-/// Ends the session, which is idle then, once its last client is gone.
-struct Session(Weak<TcpStream>);
+/// What the clients of a session share: the way to its worker.
+struct Session { events: mpsc::Sender<Event> }
 impl Drop for Session {
-    fn drop(&mut self) {
-        // The worker sees the end of its input, says goodbye and closes the rest.
-        if let Some(tcp) = self.0.upgrade() { let _ = tcp.shutdown(Shutdown::Read); }
-    }
+    fn drop(&mut self) { let _ = self.events.send(Event::Close); }
+}
+/// The worker's own hold on the socket, to wait for it.
+struct Readiness {
+    /// Goes before the socket that it watches.
+    watch: Watch,
+    tcp: TcpStream,
 }
 enum Event {
     Request(Request),
     Cancel(Arc<StreamMarks>),
     Taken { id: u32, bytes: u32 },
-    Readable(io::Result<usize>),
+    /// The socket has something to read, or has ended.
+    Readable,
+    /// The last client is gone, and the session is idle: the worker says goodbye.
+    Close,
 }
+
+/// Whom a session's peer proved to be in a full Web PKI handshake: the host it was dialed as, and
+/// the leaf certificate, whose other names it may answer for as well.
+struct Identity { host: String, leaf: Vec<u8> }
 
 #[derive(Clone)]
 pub(crate) struct Client {
+    identity: Option<Arc<Identity>>,
     conn_id: u64,
     peer_ip: IpAddr,
     tls_version: u16,
     tls_cipher: u16,
-    events: mpsc::Sender<Event>,
     accepting: Arc<AtomicBool>,
-    _session: Arc<Session>,
+    session: Arc<Session>,
 }
 impl Client {
     pub(crate) fn peer_ip(&self) -> IpAddr { self.peer_ip }
+
+    pub(crate) fn conn_id(&self) -> u64 { self.conn_id }
+
+    /// The session of a peer verified as `host` under the Web PKI by its certificate `leaf`.
+    pub(crate) fn verified(mut self, host: &str, leaf: Vec<u8>) -> Self {
+        self.identity = Some(Arc::new(Identity { host: host.into(), leaf }));
+        self
+    }
+
+    /// Whether the peer's verified certificate is also good for `host` at `now`.
+    pub(crate) fn vouches_for(&self, host: &str, now: u64) -> bool {
+        let Some(identity) = &self.identity else { return false };
+        x509::parse_cert(&identity.leaf).is_ok_and(|leaf| {
+            (leaf.not_before..=leaf.not_after).contains(&now) && x509::verify_hostname(&leaf, host).is_ok()
+        })
+    }
+
+    /// Whether `status` answers for a session dialed as another host than `url`'s: such a `421`
+    /// speaks of the session, not of the resource.
+    pub(crate) fn refuses(&self, url: &Url, status: u16) -> bool {
+        let (421, Some(Host::Domain(host)), Some(identity)) = (status, url.host(), &self.identity) else { return false };
+        !identity.host.eq_ignore_ascii_case(host)
+    }
 
     pub(crate) fn accepting(&self) -> bool {
         self.accepting.load(Ordering::Acquire)
@@ -264,35 +301,28 @@ impl Client {
     fn start_protocol(mut socket: BrowserStream, mut protocol: Protocol, max_head_bytes: usize) -> Result<Self, NetError> {
         let (tls_version, tls_cipher) = socket.tls_info();
         let peer_ip = socket.peer_ip()?;
-        let tcp = Arc::new(socket.try_clone_tcp()?);
-        let readiness = tcp.clone();
-        let session = Arc::new(Session(Arc::downgrade(&tcp)));
+        let tcp = socket.try_clone_tcp()?;
         let mut preface = Vec::new();
         protocol.preface(&mut preface, max_head_bytes)?;
         socket.write_all(&preface)?;
         socket.flush()?;
 
         let (events, incoming) = mpsc::channel();
-        let (rearm, armed) = mpsc::channel();
         let peer = events.clone();
+        let watch = SocketReactor::shared()?.watch(&tcp, Waker::notify(move || { let _ = peer.send(Event::Readable); }));
+        let readiness = Readiness { watch, tcp };
         let accepting = Arc::new(AtomicBool::new(true));
         let running = accepting.clone();
-        thread::Builder::new()
-            .name("http2-readiness".into())
-            .spawn(move || {
-                watch_socket(&readiness, armed, |ready| peer.send(Event::Readable(ready)).is_ok());
-            })?;
         thread::Builder::new()
             .name("http2-session".into())
             .spawn(move || {
                 let mut pending = VecDeque::new();
                 let result = run(
                     &mut socket,
-                    &tcp,
+                    readiness,
                     &mut protocol,
                     &mut pending,
                     incoming,
-                    rearm,
                     &running,
                 );
                 running.store(false, Ordering::Release);
@@ -306,7 +336,7 @@ impl Client {
                 }
                 socket.shutdown();
             })?;
-        Ok(Self { events, accepting, _session: session, conn_id: crate::diag::next_conn_id(), peer_ip, tls_version, tls_cipher })
+        Ok(Self { identity: None, accepting, session: Arc::new(Session { events }), conn_id: crate::diag::next_conn_id(), peer_ip, tls_version, tls_cipher })
     }
 
     /// One request on a new stream of this session. `metadata` takes what the worker measured:
@@ -330,7 +360,7 @@ impl Client {
         } else {
             (Reply::Complete(sender), None)
         };
-        self.events
+        self.session.events
             .send(Event::Request(Request {
                 deadline: Instant::now().checked_add(limits.header_timeout),
                 cancel: cancel.cloned(),
@@ -353,6 +383,8 @@ impl Client {
             }
         }
         let mut response = marks.receive(&result)?;
+        // An observer that saw the refusal's body cannot take another answer's.
+        if body.is_empty() && self.refuses(&request.url, response.status) { return Err(Failure::Misdirected); }
         if !body.is_empty() { response.body = body; }
         if let Some(meta) = metadata {
             meta.peer_ip = Some(self.peer_ip);
@@ -364,7 +396,7 @@ impl Client {
     // Tag the exchange even while it waits for a stream ID. Sending a
     // cancellation must never block the caller or close the TLS socket.
     fn interrupt(&self, cancel: &CancelToken, marks: &Arc<StreamMarks>) -> Arc<dyn Fn() + Send + Sync> {
-        let (events, tag) = (self.events.clone(), marks.clone());
+        let (events, tag) = (self.session.events.clone(), marks.clone());
         cancel.on_cancel(move || { let _ = events.send(Event::Cancel(tag.clone())); })
     }
 
@@ -387,7 +419,7 @@ impl Client {
         let (sender, result) = mpsc::channel();
         let (chunks, arriving) = mpsc::channel();
         let reply = Reply::Streaming { result: sender, chunks, received: 0, unread: Some(0), hints: hints.is_some() };
-        self.events.send(Event::Request(Request {
+        self.session.events.send(Event::Request(Request {
             deadline: Instant::now().checked_add(limits.header_timeout),
             cancel: Some(cancel.clone()),
             request: request.clone(), limits: limits.clone(), reply, marks: marks.clone(),
@@ -401,6 +433,11 @@ impl Client {
         };
         cancel.check().map_err(Failure::Error)?;
         let RawHttpResponse { status, status_text, headers, .. } = response?;
+        if self.refuses(&request.url, status) {
+            // Ends this stream alone: the request goes on elsewhere.
+            let _ = self.session.events.send(Event::Cancel(marks));
+            return Err(Failure::Misdirected);
+        }
         let head = StreamHead { status, status_text, headers, peer_ip: Some(self.peer_ip) };
         self.record(&marks, timing);
         // DATA may already be buffered by the time the caller sees the head.
@@ -416,7 +453,7 @@ impl Client {
             } else {
                 let arrived = arriving.try_recv().or_else(|_| {
                     if taken != 0 {
-                        let _ = client.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
+                        let _ = client.session.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
                     }
                     arriving.recv()
                 });
@@ -424,7 +461,7 @@ impl Client {
                     return match marks.receive(&result) {
                         Ok(end) => Ok(Frame::End(end.headers)),
                         Err(Failure::Error(error)) => Err(error),
-                        Err(Failure::Unprocessed) => Err(NetError::PrematureEof),
+                        Err(Failure::Unprocessed | Failure::Misdirected) => Err(NetError::PrematureEof),
                     };
                 };
                 (next, 0)
@@ -440,7 +477,7 @@ impl Client {
             };
             taken += bytes.len() as u32;
             if taken >= CREDIT_BATCH {
-                let _ = client.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
+                let _ = client.session.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
             }
             Ok(Frame::Data(bytes))
         });
@@ -449,33 +486,6 @@ impl Client {
 
     pub(crate) fn retire(&self) {
         self.accepting.store(false, Ordering::Release);
-    }
-}
-
-/// Calls `notify` once the socket has something to read or has ended, once for every `armed`,
-/// until it returns false or the socket has ended. Peeking never consumes ciphertext. Socket
-/// shutdown wakes the watcher even when the peer is silent.
-pub(crate) fn watch_socket(tcp: &TcpStream, armed: mpsc::Receiver<()>, mut notify: impl FnMut(io::Result<usize>) -> bool) {
-    while armed.recv().is_ok() {
-        let ready = loop {
-            match tcp.peek(&mut [0]) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue
-                }
-                result => break result,
-            }
-        };
-        let ended = !matches!(ready, Ok(1..));
-        if !notify(ready) || ended {
-            break;
-        }
     }
 }
 
@@ -558,11 +568,10 @@ fn expire(
 
 fn run(
     socket: &mut BrowserStream,
-    tcp: &TcpStream,
+    readiness: Readiness,
     protocol: &mut Protocol,
     pending: &mut VecDeque<Request>,
     incoming: mpsc::Receiver<Event>,
-    rearm: mpsc::Sender<()>,
     accepting: &AtomicBool,
 ) -> Result<(), NetError> {
     let mut input = [0; FRAME_SIZE];
@@ -570,7 +579,7 @@ fn run(
     let mut output = Vec::new();
     let mut awaited: Vec<Awaited> = Vec::new();
     // Once ready, drain to WouldBlock. The next turn can accept work and
-    // service deadlines between records without waking the socket watcher.
+    // service deadlines between records without arming the socket's watch.
     enum Input { Arm, Watching, Ready }
     let mut input_state = if socket.buffered() != 0 { Input::Ready } else { Input::Arm };
     let mut last_busy = Instant::now();
@@ -638,9 +647,7 @@ fn run(
         }
 
         if matches!(input_state, Input::Arm) {
-            rearm
-                .send(())
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            readiness.watch.arm(Interest::Read)?;
             input_state = Input::Watching;
         }
         let busy = protocol.active() || !pending.is_empty();
@@ -688,10 +695,8 @@ fn run(
                     t.moved = Instant::now();
                 }
             }
-            Some(Event::Readable(ready)) => {
-                ready?;
-                input_state = Input::Ready;
-            }
+            Some(Event::Readable) => input_state = Input::Ready,
+            Some(Event::Close) => return Ok(()),
             None => (),
         }
         if matches!(input_state, Input::Ready) {
@@ -700,9 +705,9 @@ fn run(
             let n = if socket.buffered() != 0 {
                 socket.read(&mut input)?
             } else {
-                tcp.set_nonblocking(true)?;
+                readiness.tcp.set_nonblocking(true)?;
                 let result = socket.read(&mut input);
-                tcp.set_nonblocking(false)?;
+                readiness.tcp.set_nonblocking(false)?;
                 match result {
                     Err(e)
                         if matches!(

@@ -66,6 +66,41 @@ fn a03_vecdeque() {
 }
 
 #[test]
+fn a03_vecdeque_prefix_drain() {
+    let mut drops = 0;
+    for removed in 0..=8 {
+        let mut d = VecDeque::with_capacity(8);
+        for i in 5..8 { d.push_back(i); }
+        for i in (0..5).rev() { d.push_front(i); }
+        let retained = d.get(removed).map(std::ptr::from_ref);
+        drop(d.drain(..removed));
+        assert_eq!(d.front().map(std::ptr::from_ref), retained);
+        assert!(d.iter().copied().eq(removed..8));
+        d.push_back(8);
+        drop(d.drain(1..1));
+        assert!(d.iter().copied().eq(removed..=8));
+    }
+
+    let items = (0..8).map(|_| Rc::new(())).collect::<Vec<_>>();
+    let mut d = items.iter().cloned().collect::<VecDeque<_>>();
+    {
+        let mut part = d.drain(..5);
+        assert!(Rc::ptr_eq(&part.next().unwrap(), &items[0]));
+        assert!(Rc::ptr_eq(&part.next_back().unwrap(), &items[4]));
+    }
+    for (i, rc) in items.iter().enumerate() {
+        let count = Rc::strong_count(rc);
+        assert_eq!(count, if i < 5 { 1 } else { 2 });
+        if count == 1 { drops += 1; }
+    }
+    let mut zero = VecDeque::from([(); 8]);
+    drop(zero.drain(..3));
+    drop(zero.drain(1..4));
+    assert_eq!(zero.len(), 2);
+    println!("| prefix drops {drops} retained {} zero {}", d.len(), zero.len());
+}
+
+#[test]
 fn a04_rc_refcell() {
     let shared = Rc::new(RefCell::new(Vec::new()));
     let other = shared.clone();

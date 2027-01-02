@@ -194,11 +194,11 @@ fn warm(a: &mut FuncAnalysis, f: &Func) {
 pub(crate) fn baseline(fx: &Fixture) -> Vec<EvalOutcome> {
     let f = &fx.func;
     if let Err(e) = f.verify() {
-        panic!("{}: the fixture does not verify: {}\n{}", f.name, e, f.dump());
+        panic!("{}: the fixture does not verify: {}\n{}", f.name(), e, f.dump());
     }
     let out: Vec<EvalOutcome> = fx.inputs.iter().map(|i| rir_eval::eval(f, i)).collect();
     for (input, o) in fx.inputs.iter().zip(&out) {
-        assert!(matches!(o, EvalOutcome::Return(..) | EvalOutcome::Trap(_)), "{}: input {:?} is not defined at O0: {:?}\n{}", f.name, input, o, f.dump());
+        assert!(matches!(o, EvalOutcome::Return(..) | EvalOutcome::Trap(_)), "{}: input {:?} is not defined at O0: {:?}\n{}", f.name(), input, o, f.dump());
     }
     out
 }
@@ -216,7 +216,7 @@ pub(crate) fn optimise(o: &Options, fx: &Fixture, expected: &[EvalOutcome]) -> (
             fired.push(pass);
         }
         if let Err(e) = f.verify() {
-            panic!("{}: {} broke the RIR: {}\nbefore:\n{}\nafter:\n{}", f.name, pass, e, before.dump(), f.dump());
+            panic!("{}: {} broke the RIR: {}\nbefore:\n{}\nafter:\n{}", f.name(), pass, e, before.dump(), f.dump());
         }
         if let Err(e) = a.verify_against(&f, pass) {
             panic!("{}\nbefore:\n{}\nafter:\n{}", e, before.dump(), f.dump());
@@ -224,7 +224,7 @@ pub(crate) fn optimise(o: &Options, fx: &Fixture, expected: &[EvalOutcome]) -> (
         for (input, want) in fx.inputs.iter().zip(expected) {
             let got = rir_eval::eval(&f, input);
             if got != *want {
-                panic!("{}: {} changed the outcome of {:?}\nO0: {:?}\nnow: {:?}\nbefore:\n{}\nafter:\n{}", f.name, pass, input, want, got, before.dump(), f.dump());
+                panic!("{}: {} changed the outcome of {:?}\nO0: {:?}\nnow: {:?}\nbefore:\n{}\nafter:\n{}", f.name(), pass, input, want, got, before.dump(), f.dump());
             }
         }
     }
@@ -233,7 +233,7 @@ pub(crate) fn optimise(o: &Options, fx: &Fixture, expected: &[EvalOutcome]) -> (
 
 /// `f` compiled for the host and mapped executable.
 pub(crate) fn native_code(o: &Options, f: &Func) -> relax_backend::standalone::Emitted {
-    relax_backend::standalone::emit(o, f, relax_backend::standalone::Alloc::Thorough, &|_| None).unwrap_or_else(|| panic!("{}: no native code\n{}", f.name, f.dump()))
+    relax_backend::standalone::emit(o, f, relax_backend::standalone::Alloc::Thorough, &|_| None).unwrap_or_else(|| panic!("{}: no native code\n{}", f.name(), f.dump()))
 }
 
 /// Little-endian words holding `b` (caller memory 8-byte aligned, as the evaluator's regions are).
@@ -254,7 +254,7 @@ fn bytes(w: &[u64], n: usize) -> Vec<u8> {
 /// Calls the code at `entry` (the host ABI: up to four integer arguments, no result or one
 /// integer or float result) as `f` on `input`, in fresh copies of its memory.
 pub(crate) fn run_entry(entry: *const u8, f: &Func, input: &EvalInput) -> EvalOutcome {
-    assert!(f.params.len() <= 4 && f.params.iter().all(|p| f.vregs[p.0 as usize] == Cls::I), "{}: not a native fixture signature", f.name);
+    assert!(f.params.len() <= 4 && f.params.iter().all(|p| f.cls(p.vreg) == Cls::I), "{}: not a native fixture signature", f.name());
     let mut bufs: Vec<Vec<u64>> = input.bufs.iter().map(|b| words(b)).collect();
     let ro: Vec<Vec<u64>> = input.ro.iter().map(|b| words(b)).collect();
     let mut args = [0u64; 4];
@@ -270,7 +270,7 @@ pub(crate) fn run_entry(entry: *const u8, f: &Func, input: &EvalInput) -> EvalOu
     // fixture reads only its own parameters); every pointer argument points into `bufs` / `ro`,
     // which outlive the call, and the fixtures access only bytes their inputs provide.
     let vals = unsafe {
-        match f.rets[..] {
+        match f.rets()[..] {
             [] => {
                 let run: relax_backend::host_fn_ptr!(fn(u64, u64, u64, u64)) = std::mem::transmute(entry);
                 run(x0, x1, x2, x3);
@@ -288,7 +288,7 @@ pub(crate) fn run_entry(entry: *const u8, f: &Func, input: &EvalInput) -> EvalOu
                 let run: relax_backend::host_fn_ptr!(fn(u64, u64, u64, u64) -> f64) = std::mem::transmute(entry);
                 vec![Val::F64(run(x0, x1, x2, x3).to_bits())]
             }
-            _ => panic!("{}: not a native fixture signature", f.name),
+            _ => panic!("{}: not a native fixture signature", f.name()),
         }
     };
     let bufs = bufs.iter().zip(&input.bufs).map(|(w, b)| bytes(w, b.len())).collect();
@@ -307,9 +307,9 @@ fn check(fx: &Fixture) {
             continue;
         }
         let got = run_entry(code0.code.ptr(), &fx.func, input);
-        assert_eq!(got, *want, "{}: native O0 and rir_eval disagree on {:?}\n{}", fx.func.name, input, fx.func.dump());
+        assert_eq!(got, *want, "{}: native O0 and rir_eval disagree on {:?}\n{}", fx.func.name(), input, fx.func.dump());
         let got = run_entry(code3.code.ptr(), &f3, input);
-        assert_eq!(got, *want, "{}: native O3 differs from O0 on {:?} (passes that changed it: {:?})\n{}", fx.func.name, input, fired, f3.dump());
+        assert_eq!(got, *want, "{}: native O3 differs from O0 on {:?} (passes that changed it: {:?})\n{}", fx.func.name(), input, fired, f3.dump());
     }
 }
 
@@ -318,15 +318,14 @@ fn check(fx: &Fixture) {
 fn func(name: &str, nparams: usize, rets: &[Cls]) -> (Func, Vec<VReg>) {
     let mut f = Func::new(format!("{}{}", PREFIX, name), 0);
     let ps: Vec<VReg> = (0..nparams).map(|_| f.vreg(Cls::I)).collect();
-    f.params = ps.clone();
-    f.rets = rets.to_vec();
+    f.set_params(ps.clone());
+    f.set_rets(rets.to_vec());
     (f, ps)
 }
 
 fn fill(f: &mut Func, b: u32, insts: Vec<Inst>, term: Term) {
-    let blk = &mut f.blocks[b as usize];
-    blk.pos = vec![1; insts.len()];
-    blk.insts = insts;
+    let mut blk = f.blocks.at_mut(b as usize);
+    blk.set_insts(insts, 1);
     blk.term = term;
 }
 
@@ -346,7 +345,7 @@ fn u32s(xs: &[u32]) -> Vec<u8> {
 
 /// Every hand-written fixture (families 1 to 6).
 pub(crate) fn all_fixtures() -> Vec<Fixture> {
-    vec![arith(), float(), slots(), licm(), bce(), bce_offset(), bce_base(), sum_u32(), sum_i64(), const_trip(), unswitch(), stream_map()]
+    vec![arith(), float(), slots(), licm(), bce(), bce_offset(), bce_base(), sum_u32(), sum_i64(), const_trip(), unswitch(), stream_map(), byte_zip()]
 }
 
 /// Family 1: division and remainder by constants and registers, narrowing and extension,
@@ -411,7 +410,7 @@ fn arith() -> Fixture {
         insts.push(Inst::IBin(IOp::Add, U64, h, h, k));
     }
     let b = f.block();
-    fill(&mut f, b, insts, Term::Ret(vec![h]));
+    fill(&mut f, b, insts, Term::Ret1(h));
     let pairs: [(u64, u64); 10] = [(0, 0), (1, 1), (7, 3), (u64::MAX, 1), (1 << 63, 63), (0x8000_0000, 5), (12_345_678_901_234_567, 0xdead_beef), ((-5i64) as u64, 200), (i64::MAX as u64, u64::MAX), (100, 64)];
     let inputs = pairs.iter().map(|&(x, y)| EvalInput { args: ints(&[x, y]), ..EvalInput::default() }).collect();
     Fixture { func: f, inputs }
@@ -513,7 +512,7 @@ fn float() -> Fixture {
         off += 8;
     }
     let blk = f.block();
-    fill(&mut f, blk, insts, Term::Ret(vec![]));
+    fill(&mut f, blk, insts, Term::Ret0);
     let vals = [0.0, -0.0, 1.5, -2.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 3e-310, 255.7, 300.2, -1.0, 4e9];
     let pairs = [(0, 1), (1, 0), (2, 3), (4, 11), (11, 4), (5, 6), (7, 7), (8, 1), (9, 10), (11, 12), (3, 5), (4, 4)];
     let inputs = pairs.iter().map(|&(i, j)| EvalInput {
@@ -569,7 +568,7 @@ fn slots() -> Fixture {
         tail.push(Inst::IBin(IOp::Add, U64, h, h, v));
     }
     tail.extend([Inst::Store(Mem::Int(8, false), out, 0, h), Inst::Store(Mem::Int(8, false), out, 8, l3)]);
-    fill(&mut f, join, tail, Term::Ret(vec![h]));
+    fill(&mut f, join, tail, Term::Ret1(h));
     let pairs: [(u64, u64); 5] = [(0x0102_0304_0506_0708, 0xa1a2_a3a4_b5b6_b7b8), (1, 2), (0, u64::MAX), (u64::MAX, 0x80), (0x1234_5678_9abc_def1, 0xffff_ffff_8000_0000)];
     let inputs = pairs.iter().map(|&(x, y)| EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::I(x), Arg::I(y)], bufs: vec![vec![0xee; 16]], ro: Vec::new() }).collect();
     Fixture { func: f, inputs }
@@ -582,8 +581,8 @@ fn slots() -> Fixture {
 fn licm() -> Fixture {
     let (mut f, p) = func("licm", 4, &[Cls::I]);
     let (buf, src, n, k) = (p[0], p[1], p[2], p[3]);
-    f.noalias = vec![src];
-    f.deref = vec![(src, 16)];
+    f.mark(src, NOALIAS);
+    f.set_deref(src, 16);
     let (st, sptr) = (f.slot(8, 8), f.slot(8, 8));
     let [nn, i, acc, t, zero, sp, kb, bp, ptr, c, m3, inv, sv, tv, b0v, x, x1, ia, ioff, addr] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [b0, b1, b2, b3, head, body, exit] = std::array::from_fn(|_| f.block());
@@ -620,7 +619,7 @@ fn licm() -> Fixture {
         Inst::IBin(IOp::Add, U64, acc, acc, x),
         Inst::IBinI(IOp::Add, U64, i, i, 1),
     ], Term::Jump(head));
-    fill(&mut f, exit, vec![Inst::Store(Mem::Int(8, false), buf, 48, acc)], Term::Ret(vec![acc]));
+    fill(&mut f, exit, vec![Inst::Store(Mem::Int(8, false), buf, 48, acc)], Term::Ret1(acc));
     let nks: [(u64, u64); 8] = [(0, 0), (0, 1), (1, 0), (1, 1), (5, 2), (5, 3), (15, 7), (16, 9)];
     let inputs = nks.iter().map(|&(n, k)| EvalInput {
         args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::I(n), Arg::I(k)],
@@ -653,7 +652,7 @@ fn bounds_loop(name: &str, extra: usize, index: impl Fn(&mut Func, VReg, &[VReg]
         Inst::Store(Mem::Int(4, false), a, 0, v2),
     ], Term::Jump(head));
     fill(&mut f, cold, vec![], Term::Unreachable);
-    fill(&mut f, exit, vec![], Term::Ret(vec![]));
+    fill(&mut f, exit, vec![], Term::Ret0);
     f
 }
 
@@ -711,7 +710,7 @@ fn sum_loop(name: &str, elem: u8, it: IntTy) -> Func {
         Inst::IBin(IOp::Add, it, s, s, v),
         Inst::IBinI(IOp::Add, U64, i, i, 1),
     ], Term::Jump(head));
-    fill(&mut f, exit, vec![], Term::Ret(vec![s]));
+    fill(&mut f, exit, vec![], Term::Ret1(s));
     f
 }
 
@@ -737,7 +736,7 @@ fn const_trip() -> Fixture {
     fill(&mut f, b0, vec![Inst::Iconst(i, 0), Inst::Mov(acc, p[0])], Term::Jump(head));
     fill(&mut f, head, vec![Inst::ICmpI(Cond::Lt, false, c, i, 4)], Term::Branch(c, body, exit));
     fill(&mut f, body, vec![Inst::IBinI(IOp::Mul, U64, acc, acc, 3), Inst::IBin(IOp::Add, U64, acc, acc, i), Inst::IBinI(IOp::Add, U64, i, i, 1)], Term::Jump(head));
-    fill(&mut f, exit, vec![], Term::Ret(vec![acc]));
+    fill(&mut f, exit, vec![], Term::Ret1(acc));
     let inputs = [0u64, 1, u64::MAX, 12345].iter().map(|&x| EvalInput { args: ints(&[x]), ..EvalInput::default() }).collect();
     Fixture { func: f, inputs }
 }
@@ -754,7 +753,7 @@ fn unswitch() -> Fixture {
     fill(&mut f, ta, vec![Inst::IBinI(IOp::Shl, U64, t, i, 1), Inst::IBin(IOp::Add, U64, acc, acc, t)], Term::Jump(latch));
     fill(&mut f, tb, vec![Inst::IBin(IOp::Xor, U64, acc, acc, i)], Term::Jump(latch));
     fill(&mut f, latch, vec![Inst::IBinI(IOp::Add, U64, i, i, 1)], Term::Jump(head));
-    fill(&mut f, exit, vec![], Term::Ret(vec![acc]));
+    fill(&mut f, exit, vec![], Term::Ret1(acc));
     let inputs = [(0u64, 0u64), (0, 1), (5, 0), (5, 1), (31, 1), (32, 0), (17, 2)].iter().map(|&(n, k)| EvalInput { args: ints(&[n, k]), ..EvalInput::default() }).collect();
     Fixture { func: f, inputs }
 }
@@ -778,13 +777,43 @@ fn stream_map() -> Fixture {
         Inst::Store(Mem::Int(4, false), da, 0, v3),
         Inst::IBinI(IOp::Add, U64, i, i, 1),
     ], Term::Jump(head));
-    fill(&mut f, exit, vec![], Term::Ret(vec![]));
+    fill(&mut f, exit, vec![], Term::Ret0);
     let mut inputs = Vec::new();
     for n in [0u64, 1, 5, 16] {
         inputs.push(EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::I(n)], bufs: vec![vec![0; 64], pattern(64, 5)], ro: Vec::new() });
     }
     for (d, s, n) in [(4u32, 0u32, 1u64), (4, 0, 5), (4, 0, 15), (0, 4, 15), (0, 0, 16)] {
         inputs.push(EvalInput { args: vec![Arg::Buf { buf: 0, off: d }, Arg::Buf { buf: 0, off: s }, Arg::I(n)], bufs: vec![pattern(64, 6)], ro: Vec::new() });
+    }
+    Fixture { func: f, inputs }
+}
+
+/// Family 6: `dst[i] = a[i + 1] + b[i]` over bytes, `i` a copy of the counter made before the
+/// counter moves on (an inlined `Zip::next`), on disjoint, overlapping and identical slices.
+pub(crate) fn byte_zip() -> Fixture {
+    let (mut f, p) = func("byte_zip", 4, &[]);
+    let (dst, a, b, n) = (p[0], p[1], p[2], p[3]);
+    let [k, i, c, pa, pb, pd, x, y, z] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [b0, head, body, exit] = std::array::from_fn(|_| f.block());
+    fill(&mut f, b0, vec![Inst::Iconst(k, 0)], Term::Jump(head));
+    fill(&mut f, head, vec![Inst::Mov(i, k), Inst::ICmp(Cond::Lt, false, c, k, n)], Term::Branch(c, body, exit));
+    fill(&mut f, body, vec![
+        Inst::IBinI(IOp::Add, U64, k, k, 1),
+        Inst::IBin(IOp::Add, U64, pa, a, i),
+        Inst::IBin(IOp::Add, U64, pb, i, b),
+        Inst::Load(Mem::Int(1, false), x, pa, 1),
+        Inst::Load(Mem::Int(1, false), y, pb, 0),
+        Inst::IBin(IOp::Add, U8, z, x, y),
+        Inst::IBin(IOp::Add, U64, pd, dst, i),
+        Inst::Store(Mem::Int(1, false), pd, 0, z),
+    ], Term::Jump(head));
+    fill(&mut f, exit, vec![], Term::Ret0);
+    let mut inputs = Vec::new();
+    for n in [0u64, 1, 15, 16, 33, 200] {
+        inputs.push(EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::Buf { buf: 2, off: 3 }, Arg::I(n)], bufs: vec![vec![0; 208], pattern(208, 7), pattern(208, 8)], ro: Vec::new() });
+    }
+    for (d, a, b) in [(1u32, 0u32, 0u32), (0, 0, 0), (5, 0, 40), (0, 7, 1), (40, 0, 39)] {
+        inputs.push(EvalInput { args: vec![Arg::Buf { buf: 0, off: d }, Arg::Buf { buf: 0, off: a }, Arg::Buf { buf: 0, off: b }, Arg::I(150)], bufs: vec![pattern(208, 9)], ro: Vec::new() });
     }
     Fixture { func: f, inputs }
 }
@@ -974,7 +1003,7 @@ pub(crate) fn random_fixture(seed: u64) -> Fixture {
                 let rv = f.vreg(Cls::I);
                 let (a, b) = (r.pick(&pool), r.pick(&pool));
                 code.extend([Inst::IBin(IOp::Xor, U64, rv, a, b), Inst::Store(Mem::Int(8, false), out, 0, rv)]);
-                seal(&mut f, rb, &mut code, Term::Ret(vec![rv]));
+                seal(&mut f, rb, &mut code, Term::Ret1(rv));
                 cur = cont;
             }
         }
@@ -987,7 +1016,7 @@ pub(crate) fn random_fixture(seed: u64) -> Fixture {
         code.push(Inst::IBin(IOp::Xor, U64, h, h, v));
     }
     code.extend([Inst::Store(Mem::Int(8, false), out, 0, h), Inst::Store(Mem::Int(4, false), out, 8, pool[1])]);
-    seal(&mut f, cur, &mut code, Term::Ret(vec![h]));
+    seal(&mut f, cur, &mut code, Term::Ret1(h));
     let edges = [0u64, 1, u64::MAX, 1 << 63, 0x7fff_ffff, 0x8000_0000, 7];
     let inputs = (0..5).map(|k| {
         let (x, y) = if k < 2 { (r.pick(&edges), r.pick(&edges)) } else { (r.next(), r.next()) };
@@ -1000,7 +1029,7 @@ pub(crate) fn random_fixture(seed: u64) -> Fixture {
 
 #[test]
 fn pass_oracle_fixture_names_select_only_fixtures() {
-    let names: Vec<String> = all_fixtures().into_iter().map(|fx| fx.func.name).collect();
+    let names: Vec<String> = all_fixtures().into_iter().map(|fx| fx.func.name().to_string()).collect();
     assert!(names.iter().all(|n| n.starts_with(PREFIX)));
     let mut sorted = names.clone();
     sorted.sort();
@@ -1032,7 +1061,7 @@ fn pass_oracle_licm_invariants_and_captures() {
 fn pass_oracle_bounds_checks_keep_their_traps() {
     for fx in [bce(), bce_offset(), bce_base()] {
         let traps = baseline(&fx).iter().filter(|o| matches!(o, EvalOutcome::Trap(_))).count();
-        assert!(traps > 0 && traps < fx.inputs.len(), "{}: the inputs must both trap and return", fx.func.name);
+        assert!(traps > 0 && traps < fx.inputs.len(), "{}: the inputs must both trap and return", fx.func.name());
         check(&fx);
     }
 }
@@ -1042,6 +1071,113 @@ fn pass_oracle_loop_transforms() {
     for fx in [sum_u32(), sum_i64(), const_trip(), unswitch(), stream_map()] {
         check(&fx);
     }
+}
+
+#[test]
+fn forwarding_indexed_reads_rebases_each_address_at_its_own_position() {
+    let (mut f, p) = func("rebase_indexed", 2, &[Cls::I]);
+    let (sa, sb) = (f.slot(24, 8), f.slot(16, 8));
+    let [a, src, b, alias, ptr, value] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let entry = f.block();
+    let m = Mem::Int(8, false);
+    fill(&mut f, entry, vec![
+        Inst::SlotAddr(a, sa), Inst::Store(m, a, 8, p[0]), Inst::Store(m, a, 16, p[1]),
+        Inst::IBinI(IOp::Add, U64, src, a, 8), Inst::SlotAddr(b, sb), Inst::Copy(b, src, 16),
+        Inst::SlotAddr(alias, sb), Inst::IBin(IOp::Add, U64, ptr, alias, p[0]), Inst::Load(m, value, ptr, 0),
+    ], Term::Ret1(value));
+    f.blocks.at_mut(0).set_all_pos(1..=9);
+    let inputs = [0, 8].map(|i| EvalInput { args: ints(&[i, 42]), ..EvalInput::default() }).into();
+    let mut fx = Fixture { func: f, inputs };
+    let expected = baseline(&fx);
+    assert!(crate::opt::forward_slot_copies(&mut fx.func));
+    assert_eq!(fx.func.blocks.pos(0), [1, 2, 3, 4, 5, 5, 7, 7, 8, 9]);
+    assert_eq!(baseline(&fx), expected);
+}
+
+#[test]
+fn unrolling_sees_counter_initializers_copied_by_an_earlier_loop() {
+    let (mut f, _) = func("copied_init", 0, &[Cls::I]);
+    let [i, j, acc, c, d] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [entry, first, head, body, done] = std::array::from_fn(|_| f.block());
+    fill(&mut f, entry, vec![Inst::Iconst(i, 0), Inst::Iconst(acc, 0)], Term::Jump(first));
+    fill(&mut f, first, vec![Inst::Iconst(j, 0), Inst::IBinI(IOp::Add, U64, i, i, 1),
+        Inst::ICmpI(Cond::Lt, false, c, i, 2)], Term::Branch(c, first, head));
+    fill(&mut f, head, vec![Inst::ICmpI(Cond::Lt, false, d, j, 2)], Term::Branch(d, body, done));
+    fill(&mut f, body, vec![Inst::IBin(IOp::Add, U64, acc, acc, j),
+        Inst::IBinI(IOp::Add, U64, j, j, 1)], Term::Jump(head));
+    fill(&mut f, done, vec![], Term::Ret1(acc));
+    let mut fx = Fixture { func: f, inputs: vec![EvalInput::default()] };
+    let expected = baseline(&fx);
+    let blocks = fx.func.blocks.len();
+    assert!(crate::loops::unroll_const_loops(&Options::default(), &mut fx.func));
+    // The second loop no longer has a single outside definition of j.
+    assert_eq!(fx.func.blocks.len(), blocks + 2);
+    assert_eq!(baseline(&fx), expected);
+}
+
+#[test]
+fn size_unroll_preserves_a_comparison_returned_after_one_trip() {
+    let (mut f, p) = func("returned_comparison", 1, &[Cls::I]);
+    let [i, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [entry, head, body, exit] = std::array::from_fn(|_| f.block());
+    fill(&mut f, entry, vec![Inst::Iconst(i, 0)], Term::Jump(head));
+    fill(&mut f, head, vec![Inst::ICmpI(Cond::Lt, false, c, i, 1)], Term::Branch(c, body, exit));
+    fill(&mut f, body, vec![Inst::IBinI(IOp::Add, U64, i, i, 1)], Term::Jump(head));
+    for live in [true, false] {
+        fill(&mut f, exit, vec![], Term::Ret1(if live { c } else { p[0] }));
+        let input = EvalInput { args: ints(&[7]), ..EvalInput::default() };
+        let mut fx = Fixture { func: f.clone(), inputs: vec![input] };
+        let expected = baseline(&fx);
+        let changed = crate::loops::unroll_const_loops_with_objective(&Options::default(), &mut fx.func, crate::OptObjective::SizeRaw);
+        assert_eq!(changed, !live);
+        assert_eq!(baseline(&fx), expected);
+    }
+}
+
+#[test]
+fn known_branches_revisit_join_without_changing_sibling_edges() {
+    let (mut f, p) = func("flag_join", 1, &[Cls::I]);
+    let flag = f.vreg(Cls::I);
+    let [entry, clear, join, yes, no, done, trap] = std::array::from_fn(|_| f.block());
+    fill(&mut f, entry, vec![Inst::Iconst(flag, 1)], Term::Branch(p[0], join, clear));
+    fill(&mut f, clear, vec![Inst::Iconst(flag, 0)], Term::Jump(join));
+    // The short path reaches the join first. Its constant must be lost
+    // when the longer path arrives, then refined separately on each edge.
+    fill(&mut f, join, vec![], Term::Branch(flag, yes, no));
+    fill(&mut f, yes, vec![], Term::Branch(flag, done, trap));
+    fill(&mut f, no, vec![], Term::Branch(flag, trap, done));
+    fill(&mut f, done, vec![], Term::Ret1(flag));
+    fill(&mut f, trap, vec![], Term::Unreachable);
+    let inputs = [0, 1].map(|x| EvalInput { args: ints(&[x]), ..EvalInput::default() });
+    let mut fx = Fixture { func: f, inputs: inputs.into() };
+    let expected = baseline(&fx);
+    assert!(crate::opt::fold_known_branches(&mut fx.func));
+    assert_eq!(fx.func.blocks[join as usize].term, Term::Branch(flag, yes, no));
+    for b in [yes, no] { assert_eq!(fx.func.blocks[b as usize].term, Term::Jump(done)); }
+    assert_eq!(baseline(&fx), expected);
+}
+
+#[test]
+fn known_branches_apply_definitions_in_order_across_groups() {
+    let (mut f, p) = func("flag_groups", 1, &[Cls::I]);
+    let mut b = f.block();
+    let trap = f.block();
+    let mut tests = Vec::new();
+    // More than one register group. A def chain lists the final write
+    // first, and the condition is discovered before its operand.
+    for _ in 0..70 {
+        let [v, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let next = f.block();
+        fill(&mut f, b, vec![Inst::Iconst(v, 0), Inst::Iconst(v, 1),
+            Inst::ICmpI(Cond::Eq, false, c, v, 1)], Term::Branch(c, next, trap));
+        tests.push((b, next));
+        b = next;
+    }
+    fill(&mut f, b, vec![], Term::Ret1(p[0]));
+    fill(&mut f, trap, vec![], Term::Unreachable);
+    assert!(crate::opt::fold_known_branches(&mut f));
+    f.verify().unwrap();
+    for (b, next) in tests { assert_eq!(f.blocks[b as usize].term, Term::Jump(next)); }
 }
 
 #[test]

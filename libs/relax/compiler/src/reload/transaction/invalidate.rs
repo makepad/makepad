@@ -14,6 +14,16 @@ pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_al
         let mut users: Vec<u32> = Handlers::new(u, fresh_held).slots(removed_all).into_iter().collect();
         users.sort_unstable();
         users.extend(u.slots_of_defs(body_defs.iter().copied()));
+        if u.unentered {
+            // The vtables made before the edit say the old size: their makers make new ones.
+            let h = Handlers::new(u, fresh_held);
+            let known = stored_vtables(u);
+            let old = |a: &u64| known.get(a).map_or_else(|| stored_vtable_holds(&h, *a), |&(src, _)| h.reaches(src));
+            let makers = u.vtable_makers.lock().unwrap_or_else(|e| e.into_inner());
+            users.extend(makers.iter().filter(|(a, _)| old(a)).flat_map(|(_, slots)| slots.iter().copied()));
+            drop(makers);
+            u.vtables.clear();
+        }
         // (the closures of a parent this patch rebuilds: only those its lowering makes now; the
         // others are superseded once it installs, I1)
         users.extend(u.closures_of_slots(users.clone()).into_iter().filter(|&c| lowered_now(u, c)));
@@ -99,7 +109,7 @@ pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &
         let closures = u.closures_of_slots(work.iter().copied());
         work.extend(closures.into_iter().filter(|&c| lowered_now(u, c)));
         let mut marked: crate::fxhash::HashSet<u32> = flagged.iter().copied().collect();
-        // Shim copies have no patch guard (Unit::patchable). Rebuild their hosts below.
+        // A shim is no session file's own body (Unit::patchable). Rebuild their hosts below.
         flagged.extend(work.iter().copied().filter(|&c| !matches!(*u.fns[c as usize].key(), FnKey::Shim(_)) && marked.insert(c)));
 
         // A swept inline copy still has hosts, even if it has no code or RIR of its own.
@@ -249,8 +259,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
     // a fresh run of this text resolves them. A slot whose instance now resolves to another fn
     // runs that fn's code from the install on, through a forwarder (jit::install_forward): the
     // code that reaches it without naming it -- a trait object's vtable, a fn pointer, generic
-    // and std code -- runs the new one. Inlining callers are rebuilt for reentry. With +guard,
-    // copies in active frames can also call the forwarder via the patch flag. A slot an
+    // and std code -- runs the new one. Inlining callers are rebuilt for reentry. A slot an
     // earlier edit forwarded whose instance is its own again (the override went) gets its own
     // code back.
     let mut retarget: Vec<(u32, u32)> = Vec::new();
@@ -291,7 +300,8 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
             }
         }
         let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
-        for s in 0..u.fns.len() as u32 {
+        // (`items` holds every added or gone override's: without one no slot resolves anew)
+        for s in 0..if items.is_empty() { 0 } else { u.fns.len() as u32 } {
             let (ti, targs): (DefId, Vec<TyId>) = match u.fns[s as usize].key() {
                 FnKey::Inst(d, args) if items.contains(d) => (*d, args.clone()),
                 FnKey::Inst(d, args) => {
@@ -476,7 +486,10 @@ pub(super) unsafe fn expand_aliases(up: *mut Unit, rebuild: &mut Rebuild, retarg
             continue;
         }
         for &l in aliases {
-            if !seen.contains(&l) && (replaced || !still_shares(u, l, p)) {
+            // (every installed slot that the edit reaches has its name by now: pool_bind_affected)
+            let named = |s: u32| !matches!(u.fns[s as usize].key(), FnKey::Glue(jit::GLUE_UNNAMED, _));
+            let apart = || named(l) && named(p) && !still_shares(u, l, p);
+            if !seen.contains(&l) && (replaced || apart()) {
                 broken.push(l);
             }
         }

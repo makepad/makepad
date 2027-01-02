@@ -939,6 +939,32 @@ impl IrFunction {
         (self.exprs.len() - 1) as ExprId
     }
 
+    /// Whether `e` is a zero that needs no run of the program: a literal, or one that bounds and
+    /// conversions leave so.
+    pub fn is_const_zero(&self, e: ExprId) -> bool {
+        self.const_number(e, 8) == Some(0.0)
+    }
+
+    fn const_number(&self, e: ExprId, depth: u32) -> Option<f64> {
+        let depth = depth.checked_sub(1)?;
+        match &self.exprs.get(e as usize)?.kind {
+            // The backends' `min` and `max` differ on a NaN.
+            ExprKind::Lit(lit) => Some(match *lit {
+                IrLit::F32(v) => v as f64,
+                IrLit::I32(v) => v as f64,
+                IrLit::U32(v) => v as f64,
+                IrLit::AbstractInt(v) => v as f64,
+                IrLit::AbstractFloat(v) => v,
+                _ => return None,
+            }).filter(|v| v.is_finite()),
+            // Zero converts to zero. Another value can change on the way.
+            ExprKind::Convert(a) => self.const_number(*a, depth).filter(|v| *v == 0.0),
+            ExprKind::Builtin(Builtin::Min, args) if args.len() == 2 => Some(self.const_number(args[0], depth)?.min(self.const_number(args[1], depth)?)),
+            ExprKind::Builtin(Builtin::Max, args) if args.len() == 2 => Some(self.const_number(args[0], depth)?.max(self.const_number(args[1], depth)?)),
+            _ => None,
+        }
+    }
+
     pub fn local(&mut self, name: LiveId, shadow: u32, ty: TyId, mutable: bool, kind: LocalKind) -> LocalId {
         let index = self.locals.len() as u32;
         self.locals.push(IrLocal { name, shadow, index, ty, mutable, kind });
@@ -1589,5 +1615,24 @@ pub fn ir_uniform_layout(ir: &IrModule, ty: TyId, backend: crate::shader_backend
             IrUniformLayout { size: round(size, align), align, lanes }
         }
         other => panic!("unsupported uniform IR type {other:?}"),
+    }
+}
+
+#[test]
+fn only_finite_literals_prove_a_zero() {
+    let mut f = IrFunction::new("main".into(), TY_VOID);
+    let mut lit = |v| f.expr(ExprKind::Lit(v), TY_F32);
+    let [zero, one] = [0.0, 1.0].map(|v| lit(IrLit::F32(v)));
+    let others = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].map(|v| lit(IrLit::F32(v)));
+    let wide = lit(IrLit::AbstractFloat(f64::NAN));
+    let mut bound = |op, a, b| {
+        let e = f.expr(ExprKind::Builtin(op, vec![a, b]), TY_F32);
+        f.is_const_zero(e)
+    };
+    assert!(bound(Builtin::Min, zero, one) && bound(Builtin::Max, zero, zero) && !bound(Builtin::Max, zero, one));
+    for other in others.into_iter().chain([wide]) {
+        for op in [Builtin::Min, Builtin::Max] {
+            assert!(!bound(op, other, zero) && !bound(op, zero, other));
+        }
     }
 }

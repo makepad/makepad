@@ -1,7 +1,7 @@
 //! Draw-call helpers for CSS boxes, gradients, shadows and textures.
 
 use crate::affine::Affine;
-use crate::draw_web_box::{DrawWebBox, DrawWebSvg, DrawWebTexture, RoundedClip};
+use crate::draw_web_box::{DrawWebBox, DrawWebSvg, DrawWebTexture, LightBox, RoundedClip};
 use crate::wt;
 use makepad_widgets::*;
 
@@ -217,14 +217,14 @@ impl DrawWebSvg {
     /// The SVG sample plane starts at the tile origin and uses scaled layout pixels. The tile is
     /// the document's viewport: geometry outside it is clipped, also when no background clips it.
     pub(crate) fn set_background_clip(&mut self, cx: &Cx, tile: wt::Rect, scale: f32, clip: Option<RoundedClip>) {
-        self.draw_vars.set_uniform(cx, live_id!(view_size), &[tile.width * scale, tile.height * scale]);
+        self.draw_vars.set_uniform(cx, id!(view_size), &[tile.width * scale, tile.height * scale]);
         let (mut rect, radii) = clip_vectors(clip);
         rect.x -= tile.x;
         rect.y -= tile.y;
         let rect = rect * scale;
         let radii = radii * scale;
-        self.draw_vars.set_uniform(cx, live_id!(bg_rect), &[rect.x, rect.y, rect.z, rect.w]);
-        self.draw_vars.set_uniform(cx, live_id!(bg_radii), &[radii.x, radii.y, radii.z, radii.w]);
+        self.draw_vars.set_uniform(cx, id!(bg_rect), &[rect.x, rect.y, rect.z, rect.w]);
+        self.draw_vars.set_uniform(cx, id!(bg_radii), &[radii.x, radii.y, radii.z, radii.w]);
     }
 }
 
@@ -255,7 +255,81 @@ impl DrawWebTexture {
     }
 }
 
+/// `rect` in the pass's layout pixels when the upright `xf` puts its edges on device pixels.
+pub(crate) fn on_pixels(xf: Affine, dpi: f32, rect: wt::Rect) -> Option<wt::Rect> {
+    if xf.b != 0.0 || xf.c != 0.0 || !(xf.a > 0.0 && xf.d > 0.0) { return None; }
+    let edge = |v: f32, scale: f32, offset: f32| {
+        let px = (f64::from(v) * f64::from(scale) + f64::from(offset)) * f64::from(dpi);
+        let whole = px.round();
+        // Written so that a NaN is off the grid.
+        ((px - whole).abs() < 1.0 / 256.0).then_some((whole / f64::from(dpi)) as f32)
+    };
+    let (x, y) = (edge(rect.x, xf.a, xf.tx)?, edge(rect.y, xf.d, xf.ty)?);
+    let (right, bottom) = (edge(rect.right(), xf.a, xf.tx)?, edge(rect.bottom(), xf.d, xf.ty)?);
+    (right > x && bottom > y).then(|| wt::Rect::new(x, y, right - x, bottom - y))
+}
+
+/// Whether no pixel of `rect` is one that `clip` antialiases or cuts.
+pub(crate) fn clip_misses(clip: Option<RoundedClip>, dpi: f32, rect: wt::Rect) -> bool {
+    let Some(RoundedClip { rect: c, radii }) = clip else { return true };
+    let r = fit_radii(radii, c.width, c.height);
+    let inset = r.tl.max(r.tr).max(r.br).max(r.bl) + 1.0 / dpi;
+    rect.x >= c.x + inset && rect.y >= c.y + inset && rect.right() <= c.right() - inset && rect.bottom() <= c.bottom() - inset
+}
+
+impl LightBox {
+    /// The fill of `rect`, if a light shader covers the same part of every pixel as `DrawWebBox`.
+    fn fill(xf: Affine, dpi: f32, rect: wt::Rect, radii: wt::BorderRadii, color: Vec4f, clip: Option<RoundedClip>) -> Option<Self> {
+        let r = fit_radii(radii, rect.width, rect.height);
+        let most = r.tl.max(r.tr).max(r.br).max(r.bl);
+        let placed = if most <= 0.0 {
+            on_pixels(xf, dpi, rect)?
+        } else {
+            let round = xf.b == 0.0 && xf.c == 0.0 && xf.a > 0.0 && (xf.a - xf.d).abs() <= 1e-4 * xf.a
+                && most <= rect.width.min(rect.height) * 0.5 + 1e-3;
+            let placed = xf.map_bounds(rect);
+            if !round || !crate::draw_order::finite(placed) { return None; }
+            placed
+        };
+        clip_misses(clip, dpi, placed).then(|| Self { rect: placed, radii: radii_vec(r) * (xf.a * dpi), color })
+    }
+
+    /// The sides of a solid border without radii, as strips that do not overlap. Two sides of
+    /// different colours meet in a mitre, which only `DrawWebBox` draws.
+    fn border(xf: Affine, dpi: f32, rect: wt::Rect, w: [f32; 4], colors: [Vec4f; 4], clip: Option<RoundedClip>) -> Option<[Option<Self>; 4]> {
+        let [top, right, bottom, left] = w;
+        if top + bottom > rect.height || left + right > rect.width { return None; }
+        if (0..4).any(|i| w[i] > 0.0 && w[(i + 1) % 4] > 0.0 && colors[i] != colors[(i + 1) % 4]) { return None; }
+        let (y, height) = (rect.y + top, rect.height - top - bottom);
+        let strips = [
+            wt::Rect { height: top, ..rect },
+            wt::Rect::new(rect.right() - right, y, right, height),
+            wt::Rect { y: rect.bottom() - bottom, height: bottom, ..rect },
+            wt::Rect::new(rect.x, y, left, height),
+        ];
+        let mut boxes = [None; 4];
+        for i in 0..4 {
+            if w[i] > 0.0 && strips[i].height > 0.0 {
+                boxes[i] = Some(Self::fill(xf, dpi, strips[i], wt::BorderRadii::ZERO, colors[i], clip)?);
+            }
+        }
+        Some(boxes)
+    }
+}
+
 impl DrawWebBox {
+    /// Notes `boxes` for the light shaders, when those are asked for and draw all of them.
+    fn note_light<const N: usize>(&mut self, boxes: impl FnOnce() -> Option<[Option<LightBox>; N]>) -> bool {
+        let Some(probe) = &mut self.probe else { return false };
+        let Some(light) = &mut probe.light else { return false };
+        let Some(boxes) = boxes() else { return false };
+        for b in boxes.into_iter().flatten() {
+            probe.ink = Some(probe.ink.map_or(b.rect, |seen| crate::draw_order::union(seen, b.rect)));
+            light.push(b);
+        }
+        true
+    }
+
     /// Draws the quad `quad` with the box `rect` inside it; both in absolute layout pixels.
     fn submit(&mut self, cx: &mut Cx2d, xf: Affine, quad: wt::Rect, rect: wt::Rect, radii: wt::BorderRadii, clip: Option<RoundedClip>) {
         // A wave's subpixel samples can reach the run even when the pixel centre is outside it.
@@ -263,7 +337,8 @@ impl DrawWebBox {
         if let Some(probe) = &mut self.probe {
             // The vertex shader places the quad through `xf` as it is.
             let ink = if xf.is_finite() && crate::draw_order::finite(quad) { xf.map_bounds(quad) } else { crate::draw_order::UNKNOWN };
-            *probe = Some(probe.map_or(ink, |seen| crate::draw_order::union(seen, ink)));
+            probe.ink = Some(probe.ink.map_or(ink, |seen| crate::draw_order::union(seen, ink)));
+            probe.light = None;
             return;
         }
         self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
@@ -281,6 +356,7 @@ impl DrawWebBox {
 
     /// A filled rounded rectangle. `color` is premultiplied.
     pub fn draw_fill(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, radii: wt::BorderRadii, color: Vec4f, clip: Option<RoundedClip>) {
+        if self.note_light(|| Some([Some(LightBox::fill(xf, cx.current_dpi_factor() as f32, rect, radii, color, clip)?)])) { return; }
         self.params = vec4(MODE_FILL, 0.0, 0.0, 0.0);
         self.color0 = color;
         self.submit(cx, xf, rect, rect, radii, clip);
@@ -383,6 +459,8 @@ impl DrawWebBox {
         if w.iter().all(|w| *w <= 0.0) {
             return;
         }
+        let plain = radii == wt::BorderRadii::ZERO && (0..4).all(|i| w[i] <= 0.0 || styles[i] == wt::BorderStyle::Solid);
+        if plain && self.note_light(|| LightBox::border(xf, cx.current_dpi_factor() as f32, rect, w, colors, clip)) { return; }
         self.params = vec4(MODE_BORDER, 0.0, 0.0, 0.0);
         self.vec_a = vec4(w[0], w[1], w[2], w[3]);
         self.vec_b = vec4(codes[0], codes[1], codes[2], codes[3]);

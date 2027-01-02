@@ -5,20 +5,23 @@
 //! into a flat token stream. Blocks and functions are not nested here: the
 //! parser matches their brackets itself.
 
+use makepad_compact_str::CompactStr;
+use std::fmt::Write;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
-    Ident(String),
+    Ident(CompactStr),
     /// A name directly followed by `(`. The matching [`Token::RightParen`] closes it.
-    Function(String),
-    AtKeyword(String),
+    Function(CompactStr),
+    AtKeyword(CompactStr),
     Hash {
-        value: String,
+        value: CompactStr,
         /// True when the value is a valid identifier (an ID selector).
         is_id: bool,
     },
-    String(String),
+    String(CompactStr),
     BadString,
-    Url(String),
+    Url(CompactStr),
     BadUrl,
     Delim(char),
     Number {
@@ -38,7 +41,7 @@ pub enum Token {
     Percentage(f32),
     Dimension {
         value: f32,
-        unit: String,
+        unit: CompactStr,
         is_integer: bool,
         has_sign: bool,
     },
@@ -55,6 +58,8 @@ pub enum Token {
     LeftBrace,
     RightBrace,
 }
+
+const _: () = assert!(std::mem::size_of::<Token>() <= 32);
 
 impl Token {
     /// Only a consuming integer property clamps an integer token to i32.
@@ -105,25 +110,9 @@ pub(crate) fn tokenize_spans(input: &str, ends: &mut Vec<u32>) -> (Vec<Token>, V
 }
 
 fn tokenize_impl<const OFFSETS: bool, const EACH_SPACE: bool>(input: &str, mut ends: Option<&mut Vec<u32>>) -> (Vec<Token>, Vec<u32>) {
-    let mut chars = Vec::with_capacity(input.len());
-    let mut byte_offsets = Vec::new();
-    let mut it = input.char_indices().peekable();
-    while let Some((byte, c)) = it.next() {
-        if OFFSETS { byte_offsets.push(byte as u32); }
-        match c {
-            '\r' => {
-                if matches!(it.peek(), Some((_, '\n'))) {
-                    it.next();
-                }
-                chars.push('\n');
-            }
-            '\x0C' => chars.push('\n'),
-            '\0' => chars.push('\u{FFFD}'),
-            c => chars.push(c),
-        }
-    }
-    let mut t = Tokenizer { chars, pos: 0, numeric: if EACH_SPACE { NumericSyntax::Exact } else { NumericSyntax::Default } };
-    let mut out = Vec::new();
+    let mut t = Tokenizer { input, pos: 0, numeric: if EACH_SPACE { NumericSyntax::Exact } else { NumericSyntax::Default } };
+    // CSS runs at about four bytes a token; the bound is for the odd sheet that is one data URL.
+    let mut out = Vec::with_capacity((input.len() / 4).min(1024) + 1);
     let mut property = None;
     let mut offsets = Vec::new();
     loop {
@@ -131,9 +120,9 @@ fn tokenize_impl<const OFFSETS: bool, const EACH_SPACE: bool>(input: &str, mut e
         let start = t.pos;
         let Some(tok) = t.next_token(EACH_SPACE) else { break };
         if OFFSETS {
-            offsets.push(byte_offsets[start]);
+            offsets.push(start as u32);
             if let Some(ends) = ends.as_mut() {
-                ends.push(byte_offsets.get(t.pos).copied().unwrap_or(input.len() as u32));
+                ends.push(t.pos as u32);
             }
         }
         match &tok {
@@ -295,7 +284,6 @@ fn needs_comment_sep(prev: &Token, next: &Token) -> bool {
 /// CSSOM §2.1. Escape controls so the string can be parsed again, including
 /// a newline that would otherwise end the token.
 pub(crate) fn push_string(css: &mut String, text: &str) {
-    use std::fmt::Write;
     css.push('"');
     for c in text.chars() {
         match c {
@@ -329,10 +317,20 @@ pub fn serialize(tokens: &[Token]) -> String {
     serialize_spelled(tokens, std::iter::empty())
 }
 
+/// [`serialize`], appended to `out`.
+pub fn serialize_into(out: &mut String, tokens: &[Token]) {
+    spell_into(out, tokens, std::iter::empty());
+}
+
 /// Keep the spelling inside a substituted variable. Its boundary tokens
 /// still decide whether the adjacent values need a separating comment.
-pub(crate) fn serialize_spelled<'a>(tokens: &[Token], mut spans: impl Iterator<Item = (std::ops::Range<usize>, &'a str)>) -> String {
-    let mut s = String::new();
+pub(crate) fn serialize_spelled<'a>(tokens: &[Token], spans: impl Iterator<Item = (std::ops::Range<usize>, &'a str)>) -> String {
+    let mut out = String::new();
+    spell_into(&mut out, tokens, spans);
+    out
+}
+
+fn spell_into<'a>(s: &mut String, tokens: &[Token], mut spans: impl Iterator<Item = (std::ops::Range<usize>, &'a str)>) {
     let mut prev: Option<&Token> = None;
     let mut next = spans.next();
     let mut i = 0;
@@ -368,7 +366,7 @@ pub(crate) fn serialize_spelled<'a>(tokens: &[Token], mut spans: impl Iterator<I
                 s.push('#');
                 s.push_str(value);
             }
-            Token::String(v) => push_string(&mut s, v),
+            Token::String(v) => push_string(s, v),
             Token::BadString => s.push_str("\"\""),
             Token::Url(v) => {
                 s.push_str("url(");
@@ -378,7 +376,6 @@ pub(crate) fn serialize_spelled<'a>(tokens: &[Token], mut spans: impl Iterator<I
                         s.push('\\');
                         s.push(c);
                     } else if code <= 0x1F || code == 0x7F {
-                        use std::fmt::Write;
                         let _ = write!(s, "\\{code:x} ");
                     } else {
                         s.push(c);
@@ -391,20 +388,19 @@ pub(crate) fn serialize_spelled<'a>(tokens: &[Token], mut spans: impl Iterator<I
             Token::Integer { value, has_sign, overflow } => {
                 if *has_sign && *value >= 0 { s.push('+'); }
                 if let Some(text) = overflow { s.push_str(text); }
-                else { s.push_str(&value.to_string()); }
+                else { let _ = write!(s, "{value}"); }
             }
-            Token::Number { value, has_sign, is_integer } => push_number(&mut s, *value, *has_sign, *is_integer),
+            Token::Number { value, has_sign, is_integer } => push_number(s, *value, *has_sign, *is_integer),
             Token::UnicodeRange(start, end) => {
-                use std::fmt::Write;
                 let _ = write!(s, "U+{start:X}");
                 if end != start { let _ = write!(s, "-{end:X}"); }
             }
             Token::Percentage(v) => {
-                push_number(&mut s, *v, false, false);
+                push_number(s, *v, false, false);
                 s.push('%');
             }
             Token::Dimension { value, unit, has_sign, is_integer } => {
-                push_number(&mut s, *value, *has_sign, *is_integer);
+                push_number(s, *value, *has_sign, *is_integer);
                 s.push_str(unit);
             }
             Token::Whitespace => s.push(' '),
@@ -421,7 +417,6 @@ pub(crate) fn serialize_spelled<'a>(tokens: &[Token], mut spans: impl Iterator<I
             Token::RightBrace => s.push('}'),
         }
     }
-    s
 }
 
 fn push_number(s: &mut String, value: f32, has_sign: bool, is_integer: bool) {
@@ -431,9 +426,9 @@ fn push_number(s: &mut String, value: f32, has_sign: bool, is_integer: bool) {
     }
     // Integers clamp to the `i32` range, whose top `f32` rounds up to 2147483648.
     if is_integer && value.abs() >= i32::MAX as f32 {
-        s.push_str(&(value as i32).to_string());
+        let _ = write!(s, "{}", value as i32);
     } else {
-        s.push_str(&value.to_string());
+        let _ = write!(s, "{value}");
     }
 }
 
@@ -481,36 +476,82 @@ enum NumericSyntax {
     Exact,
 }
 
-struct Tokenizer {
-    chars: Vec<char>,
+/// Scans the source in place. Its preprocessing (CSS Syntax 3 §3.3: CRLF, CR and FF are one
+/// newline, NUL is U+FFFD) happens as each code point is read, so positions stay source bytes.
+struct Tokenizer<'a> {
+    input: &'a str,
     numeric: NumericSyntax,
+    /// Byte position, always at a code point.
     pos: usize,
 }
 
-impl Tokenizer {
+/// A byte that is all of a name's code point, or part of a longer one: every code point
+/// from U+0080 up is a name's.
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | 0x80..)
+}
+
+impl<'a> Tokenizer<'a> {
+    /// The preprocessed code point at byte `pos` and its source length, or `('\0', 0)` at the
+    /// end of input.
+    #[inline]
+    fn decode(&self, pos: usize) -> (char, usize) {
+        let bytes = self.input.as_bytes();
+        match bytes.get(pos) {
+            None => ('\0', 0),
+            Some(b'\0') => ('\u{FFFD}', 1),
+            Some(b'\r') => ('\n', if bytes.get(pos + 1) == Some(&b'\n') { 2 } else { 1 }),
+            Some(b'\x0C') => ('\n', 1),
+            Some(&b) if b.is_ascii() => (b as char, 1),
+            Some(_) => self.input[pos..].chars().next().map_or(('\0', 0), |c| (c, c.len_utf8())),
+        }
+    }
+
     /// The code point `offset` places ahead, or NUL at the end of input
-    /// (a NUL in the source was replaced by U+FFFD before tokenizing).
+    /// (a NUL in the source reads as U+FFFD).
+    #[inline]
     fn at(&self, offset: usize) -> char {
-        self.chars.get(self.pos + offset).copied().unwrap_or('\0')
+        let mut pos = self.pos;
+        for _ in 0..offset {
+            pos += self.decode(pos).1;
+        }
+        self.decode(pos).0
+    }
+
+    /// Consumes one code point.
+    #[inline]
+    fn bump(&mut self) -> char {
+        let (c, len) = self.decode(self.pos);
+        self.pos += len;
+        c
     }
 
     fn eof(&self) -> bool {
-        self.pos >= self.chars.len()
+        self.pos >= self.input.len()
+    }
+
+    /// Consumes bytes while `keep` holds. It must take every byte from 0x80 up or none, so that
+    /// the run ends at a code point.
+    fn run(&mut self, keep: impl Fn(u8) -> bool) -> &'a str {
+        let input = self.input;
+        let start = self.pos;
+        let rest = &input.as_bytes()[start..];
+        self.pos += rest.iter().position(|&b| !keep(b)).unwrap_or(rest.len());
+        &input[start..self.pos]
+    }
+
+    fn skip_whitespace(&mut self) {
+        self.run(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'));
+    }
+
+    fn skip_digits(&mut self) {
+        self.run(|b| b.is_ascii_digit());
     }
 
     fn skip_comments(&mut self) {
-        while self.at(0) == '/' && self.at(1) == '*' {
-            self.pos += 2;
-            loop {
-                if self.eof() {
-                    return;
-                }
-                if self.at(0) == '*' && self.at(1) == '/' {
-                    self.pos += 2;
-                    break;
-                }
-                self.pos += 1;
-            }
+        while let Some(comment) = self.input.as_bytes()[self.pos..].strip_prefix(b"/*") {
+            let end = comment.windows(2).position(|w| w == b"*/");
+            self.pos = end.map_or(self.input.len(), |end| self.pos + end + 4);
         }
     }
 
@@ -519,12 +560,11 @@ impl Tokenizer {
             return None;
         }
         let c = self.at(0);
-        let (c1, c2, c3) = (self.at(1), self.at(2), self.at(3));
         let tok = match c {
             c if is_whitespace(c) => {
-                self.pos += 1;
-                while !each_space && is_whitespace(self.at(0)) {
-                    self.pos += 1;
+                self.bump();
+                if !each_space {
+                    self.skip_whitespace();
                 }
                 Token::Whitespace
             }
@@ -534,8 +574,9 @@ impl Tokenizer {
             }
             '#' => {
                 self.pos += 1;
-                if is_name(c1) || (valid_escape(c1, c2) && self.pos < self.chars.len()) {
-                    let is_id = would_start_ident(c1, c2, c3);
+                let (c1, c2) = (self.at(0), self.at(1));
+                if is_name(c1) || valid_escape(c1, c2) {
+                    let is_id = would_start_ident(c1, c2, self.at(2));
                     Token::Hash { value: self.consume_name(), is_id }
                 } else {
                     Token::Delim('#')
@@ -551,13 +592,14 @@ impl Tokenizer {
             ':' => self.single(Token::Colon),
             ';' => self.single(Token::Semicolon),
             '+' | '.' => {
-                if starts_number(c, c1, c2) {
+                if starts_number(c, self.at(1), self.at(2)) {
                     self.consume_numeric()
                 } else {
                     self.single(Token::Delim(c))
                 }
             }
             '-' => {
+                let (c1, c2) = (self.at(1), self.at(2));
                 if starts_number(c, c1, c2) {
                     self.consume_numeric()
                 } else if c1 == '-' && c2 == '>' {
@@ -570,7 +612,7 @@ impl Tokenizer {
                 }
             }
             '<' => {
-                if c1 == '!' && c2 == '-' && c3 == '-' {
+                if self.input.as_bytes()[self.pos..].starts_with(b"<!--") {
                     self.pos += 4;
                     Token::Cdo
                 } else {
@@ -579,14 +621,14 @@ impl Tokenizer {
             }
             '@' => {
                 self.pos += 1;
-                if would_start_ident(c1, c2, c3) {
+                if would_start_ident(self.at(0), self.at(1), self.at(2)) {
                     Token::AtKeyword(self.consume_name())
                 } else {
                     Token::Delim('@')
                 }
             }
             '\\' => {
-                if valid_escape(c, c1) {
+                if valid_escape(c, self.at(1)) {
                     self.consume_ident_like()
                 } else {
                     self.single(Token::Delim('\\'))
@@ -647,8 +689,9 @@ impl Tokenizer {
         Token::UnicodeRange(start, end)
     }
 
+    /// Consumes the one code point that is `tok`.
     fn single(&mut self, tok: Token) -> Token {
-        self.pos += 1;
+        self.bump();
         tok
     }
 
@@ -657,23 +700,18 @@ impl Tokenizer {
         if self.eof() {
             return '\u{FFFD}';
         }
-        let c = self.at(0);
-        self.pos += 1;
+        let c = self.bump();
         if let Some(first) = c.to_digit(16) {
             let mut v = first;
             let mut n = 1;
             while n < 6 {
-                match self.at(0).to_digit(16) {
-                    Some(d) if !self.eof() => {
-                        v = v * 16 + d;
-                        self.pos += 1;
-                        n += 1;
-                    }
-                    _ => break,
-                }
+                let Some(d) = self.at(0).to_digit(16) else { break };
+                v = v * 16 + d;
+                self.pos += 1;
+                n += 1;
             }
             if is_whitespace(self.at(0)) {
-                self.pos += 1;
+                self.bump();
             }
             if v == 0 {
                 '\u{FFFD}'
@@ -685,24 +723,25 @@ impl Tokenizer {
         }
     }
 
-    fn consume_name(&mut self) -> String {
-        let mut s = String::new();
-        loop {
+    fn consume_name(&mut self) -> CompactStr {
+        let start = self.pos;
+        let name = self.run(is_name_byte);
+        // Only an escape or a NUL makes a name differ from its source.
+        if !matches!(self.input.as_bytes().get(self.pos), Some(b'\\' | b'\0')) {
+            return name.into();
+        }
+        self.pos = start;
+        std::iter::from_fn(|| {
             let c = self.at(0);
-            if self.eof() {
-                break;
-            }
             if is_name(c) {
-                s.push(c);
-                self.pos += 1;
+                Some(self.bump())
             } else if valid_escape(c, self.at(1)) {
                 self.pos += 1;
-                s.push(self.consume_escape());
+                Some(self.consume_escape())
             } else {
-                break;
+                None
             }
-        }
-        s
+        }).collect()
     }
 
     fn consume_numeric(&mut self) -> Token {
@@ -711,30 +750,24 @@ impl Tokenizer {
         if has_sign {
             self.pos += 1;
         }
-        while self.at(0).is_ascii_digit() {
-            self.pos += 1;
-        }
+        self.skip_digits();
         let mut is_integer = true;
         if self.at(0) == '.' && self.at(1).is_ascii_digit() {
             self.pos += 2;
             is_integer = false;
-            while self.at(0).is_ascii_digit() {
-                self.pos += 1;
-            }
+            self.skip_digits();
         }
         if matches!(self.at(0), 'e' | 'E') {
             let signed = matches!(self.at(1), '+' | '-') && self.at(2).is_ascii_digit();
             if self.at(1).is_ascii_digit() || signed {
                 self.pos += if signed { 3 } else { 2 };
                 is_integer = false;
-                while self.at(0).is_ascii_digit() {
-                    self.pos += 1;
-                }
+                self.skip_digits();
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        let text = &self.input[start..self.pos];
         let value = text.parse::<f32>().unwrap_or(0.0);
-        if would_start_ident(self.at(0), self.at(1), self.at(2)) && !self.eof() {
+        if would_start_ident(self.at(0), self.at(1), self.at(2)) {
             Token::Dimension { value, unit: self.consume_name(), is_integer, has_sign }
         } else if self.at(0) == '%' {
             self.pos += 1;
@@ -769,11 +802,10 @@ impl Tokenizer {
         }
         // `url(` followed by a quote is a function holding a string;
         // anything else is an unquoted URL token.
-        let mut ahead = 0;
-        while is_whitespace(self.at(ahead)) {
-            ahead += 1;
-        }
-        if matches!(self.at(ahead), '"' | '\'') {
+        let start = self.pos;
+        self.skip_whitespace();
+        if matches!(self.at(0), '"' | '\'') {
+            self.pos = start;
             Token::Function(name)
         } else {
             self.consume_url()
@@ -782,84 +814,80 @@ impl Tokenizer {
 
     /// Consumes a string; the opening quote is already consumed.
     fn consume_string(&mut self, ending: char) -> Token {
-        let mut s = String::new();
-        loop {
-            if self.eof() {
-                return Token::String(s);
-            }
-            let c = self.at(0);
+        let start = self.pos;
+        let text = self.run(|b| b != ending as u8 && !matches!(b, b'\\' | b'\n' | b'\r' | b'\x0C' | b'\0'));
+        if self.eof() {
+            return Token::String(text.into());
+        }
+        if self.at(0) == ending {
             self.pos += 1;
-            if c == ending {
-                return Token::String(s);
+            return Token::String(text.into());
+        }
+        // An escape, a NUL or the newline that makes the string bad: read by code point.
+        self.pos = start;
+        let mut bad = false;
+        let text = std::iter::from_fn(|| loop {
+            if self.eof() {
+                return None;
             }
-            match c {
+            match self.at(0) {
                 '\n' => {
-                    self.pos -= 1;
-                    return Token::BadString;
+                    bad = true;
+                    return None;
                 }
                 '\\' => {
+                    self.pos += 1;
                     if self.eof() {
-                        continue;
+                        return None;
                     }
-                    if self.at(0) == '\n' {
-                        self.pos += 1;
-                    } else {
-                        s.push(self.consume_escape());
+                    if self.at(0) != '\n' {
+                        return Some(self.consume_escape());
                     }
+                    self.bump();
                 }
-                c => s.push(c),
+                c => {
+                    self.bump();
+                    return (c != ending).then_some(c);
+                }
             }
-        }
+        }).collect();
+        if bad { Token::BadString } else { Token::String(text) }
     }
 
+    /// Consumes an unquoted URL from its first code point after `url(` and any whitespace.
     fn consume_url(&mut self) -> Token {
-        let mut s = String::new();
-        while is_whitespace(self.at(0)) {
-            self.pos += 1;
+        let start = self.pos;
+        let plain = self.run(|b| !matches!(b, b')' | b'"' | b'\'' | b'(' | b'\\' | b'\0' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'));
+        let url = if matches!(self.input.as_bytes().get(self.pos), Some(b'\\' | b'\0')) {
+            self.pos = start;
+            std::iter::from_fn(|| {
+                let c = self.at(0);
+                if valid_escape(c, self.at(1)) {
+                    self.pos += 1;
+                    return Some(self.consume_escape());
+                }
+                let ends = self.eof() || is_whitespace(c) || matches!(c, ')' | '"' | '\'' | '(' | '\\');
+                (!ends).then(|| self.bump())
+            }).collect()
+        } else {
+            plain.into()
+        };
+        self.skip_whitespace();
+        if self.eof() {
+            return Token::Url(url);
         }
-        loop {
-            if self.eof() {
-                return Token::Url(s);
-            }
-            let c = self.at(0);
+        if self.at(0) == ')' {
             self.pos += 1;
-            match c {
-                ')' => return Token::Url(s),
-                c if is_whitespace(c) => {
-                    while is_whitespace(self.at(0)) {
-                        self.pos += 1;
-                    }
-                    if self.eof() {
-                        return Token::Url(s);
-                    }
-                    if self.at(0) == ')' {
-                        self.pos += 1;
-                        return Token::Url(s);
-                    }
-                    self.consume_bad_url();
-                    return Token::BadUrl;
-                }
-                '"' | '\'' | '(' => {
-                    self.consume_bad_url();
-                    return Token::BadUrl;
-                }
-                '\\' => {
-                    if valid_escape(c, self.at(0)) {
-                        s.push(self.consume_escape());
-                    } else {
-                        self.consume_bad_url();
-                        return Token::BadUrl;
-                    }
-                }
-                c => s.push(c),
-            }
+            return Token::Url(url);
         }
+        // A quote, `(`, a lone backslash, or more text after whitespace.
+        self.consume_bad_url();
+        Token::BadUrl
     }
 
     fn consume_bad_url(&mut self) {
         while !self.eof() {
-            let c = self.at(0);
-            self.pos += 1;
+            let c = self.bump();
             if c == ')' {
                 return;
             }
@@ -922,5 +950,20 @@ mod tests {
         assert_eq!(serialize(&tokenize("2n+1")), "2n+1");
         assert_eq!(tokenize("\\41 b"), vec![Token::Ident("Ab".into())]);
         assert_eq!(tokenize("\"a\nb")[0], Token::BadString);
+    }
+
+    #[test]
+    fn preprocessing_happens_in_place_and_keeps_source_offsets() {
+        let css = "a\r\n\x0C\rb\0é'x\\\r\ny\0'\"\\";
+        let (tokens, offsets) = tokenize_with_offsets(css);
+        assert_eq!(tokens, [
+            Token::Ident("a".into()), Token::Whitespace, Token::Ident("b\u{FFFD}é".into()),
+            Token::String("xy\u{FFFD}".into()), Token::String("".into()),
+        ]);
+        assert_eq!(offsets, [0, 1, 5, 9, 17, css.len() as u32]);
+        assert_eq!(tokenize_custom_value("\r\n\r"), [Token::Whitespace, Token::Whitespace]);
+        assert_eq!(tokenize("\\d800 \\110000 \\0\\"), [Token::Ident("\u{FFFD}".repeat(4).as_str().into())]);
+        assert_eq!(tokenize("url(a\\)b\0 )url(a\\\n)"), [Token::Url("a)b\u{FFFD}".into()), Token::BadUrl]);
+        assert_eq!(tokenize("'a\r\n'"), [Token::BadString, Token::Whitespace, Token::String("".into())]);
     }
 }

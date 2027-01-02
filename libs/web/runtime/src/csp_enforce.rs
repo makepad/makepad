@@ -21,8 +21,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Characters of a refused script or style that a report quotes.
-const SAMPLE_CHARS: usize = 40;
+/// UTF-16 code units of a refused script or style that a report quotes.
+const SAMPLE_UNITS: usize = 40;
 
 /// One refusal (§2.4).
 struct Violation {
@@ -34,8 +34,8 @@ struct Violation {
     /// `blockedURI`.
     resource: String,
     sample: String,
-    /// The script that ran, as its URL and line.
-    position: Option<(String, u32)>,
+    /// Location of the script that ran.
+    position: Option<(String, u32, u32)>,
 }
 
 /// The refusals of this page's documents that nobody has heard of yet, and the policies they took
@@ -148,16 +148,24 @@ fn violation_urls_keep_http_paths_queries_and_nondefault_ports() {
     }
 }
 
-/// The URL and line of the running script.
-fn script_position(vm: &Vm) -> Option<(String, u32)> {
+/// The source location of the running script.
+fn script_position(vm: &Vm) -> Option<(String, u32, u32)> {
     let location = vm.script_location()?;
     let (file, line) = location.rsplit_once(':')?;
     let mut url = Url::parse(file).ok()?;
     if matches!(url.scheme(), "http" | "https") { url.set_search(""); }
-    Some((report_url(&url), line.parse().ok()?))
+    Some((report_url(&url), line.parse().ok()?, vm.call_column().unwrap_or(1)))
 }
 
-fn sample_of(text: &str) -> String { text.chars().take(SAMPLE_CHARS).collect() }
+fn sample_of(text: &str) -> String {
+    // Include a trailing low surrogate when the cut falls inside a pair.
+    let mut units = 0;
+    for (i, c) in text.char_indices() {
+        if units >= SAMPLE_UNITS { return text[..i].to_owned(); }
+        units += c.len_utf16();
+    }
+    text.to_owned()
+}
 
 /// What a refused load asks for instead: it fails as a request does, in a turn of its own, since
 /// the handler that hears of it may ask again.
@@ -206,11 +214,13 @@ impl WebHost {
     /// Whether the policies of `doc` let it send `request`, or use what came back for it.
     pub(crate) fn csp_allows_request(&self, doc: NodeId, request: &Request, vm: Option<&Vm>) -> bool {
         let Some(csp) = self.csp(doc) else { return true };
-        csp.check_request(request, |policy| {
-            let mixed = policy.blocks_mixed(request.redirected_to.unwrap_or(request.url));
-            let directive = if mixed { "block-all-mixed-content" } else { request.destination.directive() };
-            self.note_violation(vm, doc, None, policy, directive, &report_url(request.url), "");
-        })
+        csp.check_request(request, |policy| self.note_request_violation(vm, doc, request, policy))
+    }
+
+    pub(crate) fn note_request_violation(&self, vm: Option<&Vm>, doc: NodeId, request: &Request, policy: &Arc<Policy>) {
+        let mixed = policy.blocks_mixed(request.redirected_to.unwrap_or(request.url));
+        let directive = if mixed { "block-all-mixed-content" } else { request.destination.directive() };
+        self.note_violation(vm, doc, None, policy, directive, &report_url(request.url), "");
     }
 
     /// Whether `url` is one the directive `name` (`base-uri` or `form-action`) of every policy of `doc` lists.
@@ -275,7 +285,8 @@ impl WebHost {
     /// already has one when `exists` (Trusted Types §4.4.3).
     pub(crate) fn csp_allows_trusted_policy(&self, vm: &Vm, doc: NodeId, name: &str, exists: bool) -> bool {
         let Some(csp) = self.csp(doc) else { return true };
-        csp.check(|p| p.allows_trusted_policy(name, exists),
+        // Trusted Types processes enforced policies before report-only policies.
+        csp.check_in_order([false, true], |p| p.allows_trusted_policy(name, exists),
             |policy| self.note_violation(Some(vm), doc, None, policy, "trusted-types", "trusted-types-policy", name))
     }
 
@@ -283,8 +294,11 @@ impl WebHost {
     /// (Trusted Types §4.4.2).
     pub(crate) fn csp_allows_untrusted(&self, vm: Option<&Vm>, doc: NodeId, sink: &str, source: &str) -> bool {
         let Some(csp) = self.csp(doc) else { return true };
+        // The Function sink reports the parameter list and body without the
+        // generated function name, including for async and generator functions.
+        let source = if sink == "Function" { source.find('(').map_or(source, |i| &source[i..]) } else { source };
         let sample = format!("{sink}|{}", sample_of(source));
-        csp.check(|p| !p.requires_trusted_types(), |policy| {
+        csp.check_in_order([false, true], |p| !p.requires_trusted_types(), |policy| {
             self.note_violation(vm, doc, None, policy, "require-trusted-types-for", "trusted-types-sink", "");
             self.frames.reporting.queue.borrow_mut().last_mut().unwrap().sample.clone_from(&sample);
         })
@@ -325,10 +339,10 @@ impl WebHost {
             ("effectiveDirective", v.directive), ("originalPolicy", &v.policy.text), ("sample", &v.sample), ("disposition", disposition)]);
         csp += &format!(",\"status-code\":{status}");
         body += &format!(",\"statusCode\":{status}");
-        if let Some((file, line)) = &v.position {
+        if let Some((file, line, column)) = &v.position {
             let file = js_str_lit(file);
-            csp += &format!(",\"source-file\":{file},\"line-number\":{line},\"column-number\":1");
-            body += &format!(",\"sourceFile\":{file},\"lineNumber\":{line},\"columnNumber\":1");
+            csp += &format!(",\"source-file\":{file},\"line-number\":{line},\"column-number\":{column}");
+            body += &format!(",\"sourceFile\":{file},\"lineNumber\":{line},\"columnNumber\":{column}");
         }
         let agent = js_str_lit(self.config.effective_user_agent());
         (format!("{{\"csp-report\":{{{csp}}}}}"),
@@ -374,16 +388,20 @@ impl PageSession {
             self.host.send_violation(&v);
             if self.document != page || !self.host.is_active_doc(v.doc) { continue; }
             let dom = &self.host.page.dom;
-            let target = v.element.filter(|&n| dom.node(n).is_some() && dom.composed_root(n) == v.doc).unwrap_or(v.doc);
+            let target = if self.config.worker_scope.is_some() {
+                FireTarget::Window
+            } else {
+                FireTarget::Node(v.element.filter(|&n| dom.node(n).is_some() && dom.composed_root(n) == v.doc).unwrap_or(v.doc))
+            };
             let url = report_url(&self.host.document_url(v.doc));
             let referrer = self.host.violation_referrer(v.doc);
-            let (file, line) = v.position.as_ref().map_or(("", 0), |(file, line)| (file, *line));
+            let (file, line, column) = v.position.as_ref().map_or(("", 0, 0), |(file, line, column)| (file, *line, *column));
             let strings = [("documentURI", &*url), ("referrer", &*referrer), ("blockedURI", &*v.resource),
                 ("violatedDirective", v.directive), ("effectiveDirective", v.directive), ("originalPolicy", &*v.policy.text),
                 ("sourceFile", file), ("sample", &*v.sample), ("disposition", if v.policy.report_only { "report" } else { "enforce" })];
-            let numbers = [("statusCode", f64::from(self.host.violation_status(v.doc))), ("lineNumber", f64::from(line)), ("columnNumber", 0.)];
+            let numbers = [("statusCode", f64::from(self.host.violation_status(v.doc))), ("lineNumber", f64::from(line)), ("columnNumber", f64::from(column))];
             let init = EventInit { strings: &strings, numbers: &numbers, composed: true, ..Default::default() };
-            self.fire_at(FireTarget::Node(target), "securitypolicyviolation", "SecurityPolicyViolationEvent", true, false, init, events);
+            self.fire_at(target, "securitypolicyviolation", "SecurityPolicyViolationEvent", true, false, init, events);
         }
     }
 }

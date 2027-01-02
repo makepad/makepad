@@ -10,6 +10,8 @@
 //! core's byte stream (sip.rs): their values are the same every run natively, so a program sees the
 //! same ones here (a hash written to disk, compared with a native build's).
 
+#![relax(hot)]
+
 use super::sip::SipHasher13;
 use super::{BuildHasher, Hasher};
 

@@ -138,6 +138,19 @@ fn subchunk_single_survivor_releases_15_of_16_subchunks() {
 /// the survivor go back at once, without a trim, and the thread's next jobs never carve there.
 #[test]
 fn burst_job_scope_quarantines_single_survivor_immediately() {
+    quarantines_single_survivor(|work| {
+        let _scope = zone_alloc::job("quarantine-test", true);
+        work();
+    });
+}
+
+/// The same for a transient job, which also returns its thread's warm units.
+#[test]
+fn transient_job_quarantines_single_survivor_immediately() {
+    quarantines_single_survivor(|work| zone_alloc::with_transient_job("quarantine-test", true, work));
+}
+
+fn quarantines_single_survivor(job: impl Fn(&mut dyn FnMut())) {
     let _serial = serial();
     if !burst_on() {
         return;
@@ -148,16 +161,15 @@ fn burst_job_scope_quarantines_single_survivor_immediately() {
     let jobs0 = zone_alloc::job_stats();
     let _phase = zone_alloc::compiler();
     // job 0: 100 KB of 64-byte blocks, one of them kept
-    let survivor: Box<[u64; 8]> = {
-        let _scope = zone_alloc::job("quarantine-test", true);
+    let mut survivor: Option<Box<[u64; 8]>> = None;
+    job(&mut || {
         let mut all: Vec<Box<[u64; 8]>> = Vec::with_capacity(1600);
         for i in 0..1600u64 {
             all.push(Box::new([i; 8]));
         }
-        let keep = all.swap_remove(0);
-        drop(all);
-        keep
-    };
+        survivor = Some(all.swap_remove(0));
+    });
+    let survivor = survivor.unwrap();
     assert_eq!(zone_alloc::job_stats().1, jobs0.1 + 1, "job 0 left a survivor");
     // no trim yet: the survivor's sub-chunk is nobody's current one, carved back to its granule
     let st = zone_alloc::arena_states().1;
@@ -168,12 +180,13 @@ fn burst_job_scope_quarantines_single_survivor_immediately() {
     }
     // jobs 1..20: 200 KB each, all freed in the job
     for round in 1..=20u64 {
-        let _scope = zone_alloc::job("quarantine-test", true);
-        let mut all: Vec<Box<[u64; 8]>> = Vec::with_capacity(3200);
-        for i in 0..3200u64 {
-            all.push(Box::new([i ^ round; 8]));
-        }
-        assert!(all.iter().enumerate().all(|(i, b)| b[7] == i as u64 ^ round));
+        job(&mut || {
+            let mut all: Vec<Box<[u64; 8]>> = Vec::with_capacity(3200);
+            for i in 0..3200u64 {
+                all.push(Box::new([i ^ round; 8]));
+            }
+            assert!(all.iter().enumerate().all(|(i, b)| b[7] == i as u64 ^ round));
+        });
     }
     assert_eq!(zone_alloc::job_stats().1, jobs0.1 + 1, "the clean jobs left nothing");
     let st = zone_alloc::arena_states().1;
@@ -182,6 +195,47 @@ fn burst_job_scope_quarantines_single_survivor_immediately() {
     assert_eq!(zone_alloc::burst_stats().0, before.0 + (128 << 10), "one survivor holds one sub-chunk, never a whole chunk");
     if RESIDENT_COUNTED {
         assert!(burst_resident() <= resident0 + (16 << 10));
+    }
+    assert!(survivor.iter().all(|&v| v == 0));
+    drop(survivor);
+    zone_alloc::burst_trim();
+    assert_eq!(zone_alloc::burst_stats(), before);
+}
+
+/// A job that frees as many bytes of another thread's as it leaves behind comes out even by its byte
+/// count: its survivor's pages still go back as it ends.
+#[test]
+fn a_survivor_offset_by_a_foreign_free_is_quarantined() {
+    let _serial = serial();
+    if !burst_on() {
+        return;
+    }
+    zone_alloc::burst_trim();
+    let before = zone_alloc::burst_stats();
+    let states0 = zone_alloc::arena_states().1;
+    let foreign = std::thread::spawn(|| {
+        let _phase = zone_alloc::compiler();
+        let _scope = zone_alloc::job("foreign", true);
+        Box::new([7u64; 8])
+    }).join().unwrap();
+    assert!(zone_alloc::burst_owns(foreign.as_ptr().cast()));
+    let jobs0 = zone_alloc::job_stats();
+    let _phase = zone_alloc::compiler();
+    let survivor = zone_alloc::with_transient_job("offset-survivor", true, || {
+        let mut all: Vec<Box<[u64; 8]>> = Vec::with_capacity(1600);
+        for i in 0..1600u64 {
+            all.push(Box::new([i; 8]));
+        }
+        drop(foreign);
+        all.swap_remove(0)
+    });
+    let jobs = zone_alloc::job_stats();
+    assert_eq!((jobs.1 - jobs0.1, jobs.2 - jobs0.2), (1, 0), "one job with a survivor, even by its bytes");
+    // no trim yet
+    let st = zone_alloc::arena_states().1;
+    assert_eq!((st[0], st[12], st[13]), (states0[0], states0[12] + 1, states0[13] + (16 << 10)), "the survivor's sub-chunk kept more than its granule");
+    if RESIDENT_COUNTED {
+        assert!(st[15] <= states0[15] + (16 << 10), "resident {} -> {}", states0[15], st[15]);
     }
     assert!(survivor.iter().all(|&v| v == 0));
     drop(survivor);

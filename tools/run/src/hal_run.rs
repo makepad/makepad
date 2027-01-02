@@ -247,7 +247,7 @@ impl Watch {
         }
         if self.trace && block != self.blocked {
             if block {
-                eprintln!("relax: jit ring: UI block (the UI waited {:.0} ms on the JIT)", stalled.as_secs_f64() * 1000.0);
+                eprintln!("relax: jit ring: UI block (the UI waited {:.0} ms on Relax)", stalled.as_secs_f64() * 1000.0);
             } else {
                 eprintln!("relax: jit ring: UI block over");
             }
@@ -262,7 +262,6 @@ impl Watch {
             done: cargo.map_or_else(|| a.queue_done().saturating_sub(self.done_from.unwrap_or(a.queue_done())), |c| c.0),
             pending: cargo.map_or_else(|| a.pending(), |c| c.1),
             ahead: a.ahead,
-            o2: a.o2,
             o3: a.o3 + a.o3_running,
             lazy,
             block,
@@ -748,8 +747,8 @@ fn ring_tip(alert: Option<RingAlert>, data: &State, diagnostics: &[Diagnostic], 
             let failure = relax_compiler::reload::host::failure();
             let error = failure.lines().map(str::trim).find(|l| l.starts_with("error")).map(|l| tip_line(l, 70));
             match error {
-                Some(error) => format!("Building the new JIT failed, the previous code runs: {error} · click for details"),
-                None => format!("Building the new JIT failed, the previous code runs: {} · click for details", tip_line(&failure, 70)),
+                Some(error) => format!("Building the new Relax Compiler failed, the previous code runs: {error} · click for details"),
+                None => format!("Building the new Relax Compiler failed, the previous code runs: {} · click for details", tip_line(&failure, 70)),
             }
         }
         RingAlert::Panic => match &data.parked {
@@ -767,11 +766,11 @@ fn click_says(route: relax_compiler::reload::host::Route, progress: &relax_compi
     use relax_compiler::reload::host::Route;
     match route {
         Route::Plain => format!("click to restart{keeps}"),
-        Route::BuildFirst => format!("the JIT changed too: click to build it, then restart{keeps}"),
-        Route::Building if progress.total > 0 => format!("the new JIT is building ({}/{}): click to restart when it's done{keeps}", progress.done, progress.total),
-        Route::Building => format!("the new JIT is building: click to restart when it's done{keeps}"),
-        Route::Built => format!("the new JIT is built: click to restart into it{keeps}"),
-        Route::CannotBuild => format!("the JIT changed too and can't rebuild while it runs here: click to restart on this JIT{keeps}; `cargo run` updates it"),
+        Route::BuildFirst => format!("Relax changed too: click to build it, then restart{keeps}"),
+        Route::Building if progress.total > 0 => format!("the new Relax Compiler is building ({}/{}): click to restart when it's done{keeps}", progress.done, progress.total),
+        Route::Building => format!("the new Relax Compiler is building: click to restart when it's done{keeps}"),
+        Route::Built => format!("the new Relax Compiler is built: click to restart into it{keeps}"),
+        Route::CannotBuild => format!("Relax changed too and can't rebuild while it runs here: click to restart on this Relax Compiler{keeps}; `cargo run` updates it"),
     }
 }
 
@@ -780,11 +779,11 @@ fn click_says(route: relax_compiler::reload::host::Route, progress: &relax_compi
 fn restart_says(phase: relax_compiler::reload::host::Phase, secs: u64, progress: &relax_compiler::reload::host::BuildProgress, pinned: bool, keeps: &str) -> String {
     use relax_compiler::reload::host::Phase;
     match phase {
-        Phase::Building if !progress.waiting.is_empty() => format!("Waiting for another JIT build · {secs} s · then it builds and restarts{keeps}"),
-        Phase::Building if progress.total > 0 => format!("Building the new JIT: {}/{} · {secs} s · then it restarts{keeps}", progress.done, progress.total),
-        Phase::Building => format!("Building the new JIT · {secs} s · then it restarts{keeps}"),
-        Phase::Restarting if pinned => "New JIT built · the restart waits until the app is unpinned".into(),
-        Phase::Restarting => format!("New JIT built · the app restarts{keeps} at its next safe point (unsaved work holds it)"),
+        Phase::Building if !progress.waiting.is_empty() => format!("Waiting for another Relax build · {secs} s · then it builds and restarts{keeps}"),
+        Phase::Building if progress.total > 0 => format!("Building the new Relax Compiler: {}/{} · {secs} s · then it restarts{keeps}", progress.done, progress.total),
+        Phase::Building => format!("Building the new Relax Compiler · {secs} s · then it restarts{keeps}"),
+        Phase::Restarting if pinned => "New Relax Compiler built · the restart waits until the app is unpinned".into(),
+        Phase::Restarting => format!("New Relax Compiler built · the app restarts{keeps} at its next safe point (unsaved work holds it)"),
         Phase::Idle | Phase::Failed if pinned => "The restart waits until the app is unpinned".into(),
         Phase::Idle | Phase::Failed => format!("The app restarts{keeps} at its next safe point (unsaved work holds it)"),
     }
@@ -1190,6 +1189,8 @@ pub fn run(mut compile: Box<dyn FnMut() -> i32 + Send>) -> i32 {
     }
     quit_trace("the main loop returned");
     end_run("the window system's main loop returned");
+    // (a window that never opened ran no pump to say so: a compile being prepared ends here too)
+    relax_compiler::run::quitting();
     RETRY.notify_all();
     Hal::global().wake_session(HOST);
     let mut code = None;
@@ -1342,8 +1343,10 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
     if cfg!(target_os = "android") {
         return Ok(());
     }
-    if !package.is_empty() && std::env::var_os("MAKEPAD_APP_PACKAGE").is_none() {
-        std::env::set_var("MAKEPAD_APP_PACKAGE", package);
+    // the program's value alone: a compile that read it (`option_env!`), here or in the precompile
+    // this run starts, would differ from one made before the window opened
+    if !package.is_empty() {
+        relax_compiler::zone_alloc::kept_with(|| relax_compiler::progenv::set_run_env(&[("MAKEPAD_APP_PACKAGE".into(), package.into())]));
     }
     if let Some(run) = state().as_mut() {
         if run.unnamed && !package_dir.is_empty() {
@@ -1657,9 +1660,9 @@ fn host_update_snapshot(clicked: bool) -> HostUpdate {
             let reason = host::cannot_build_reason();
             let by_hand = relax_compiler::srchash::rebuild_command(&relax_compiler::srchash::args_lossy());
             let detail = if reason.is_empty() {
-                format!("This JIT cannot rebuild itself · rebuild it by hand: {by_hand}")
+                format!("This Relax Compiler cannot rebuild itself · rebuild it by hand: {by_hand}")
             } else {
-                format!("This JIT cannot rebuild itself ({reason}) · rebuild it by hand: {by_hand}")
+                format!("This Relax Compiler cannot rebuild itself ({reason}) · rebuild it by hand: {by_hand}")
             };
             HostUpdate { phase: HostUpdatePhase::CannotBuild, detail, ..HostUpdate::default() }
         }
@@ -2258,7 +2261,7 @@ fn pump(
         };
         if (unseen || !has_window) && relax_compiler::hot_failure::has_error() {
             EXIT.store(makepad_remote::hot::JIT_ERROR_EXIT, Ordering::Release);
-            end_run("a JIT error that no window shows");
+            end_run("a Relax error that no window shows");
         }
         if let Some(probe) = &mut probe {
             probe.turn(active, &data);
@@ -2469,6 +2472,7 @@ fn pump(
                         item,
                     } if id.is_none() || id == Some(domain) => {
                         progress.phase(phase);
+                        progress.counts(phase, total);
                         data.phase = phase;
                         data.done = done;
                         data.total = total;
@@ -2655,7 +2659,7 @@ fn pump(
             Some(false) if ui_parked => {}
             Some(false) => {
                 overlay_dismissed = true;
-                if std::mem::take(&mut inspect_open) && data.domain.starts_with("JIT · ") {
+                if std::mem::take(&mut inspect_open) && data.domain.starts_with("Relax · ") {
                     data.domain = "Running".into();
                 }
                 dirty = true;
@@ -2681,7 +2685,7 @@ fn pump(
             } else if failed {
                 "the app stopped"
             } else if update_ready {
-                "the JIT itself changed"
+                "Relax itself changed"
             } else if action_failed {
                 "a run action failed"
             } else if !document_errors.is_empty() {
@@ -2908,7 +2912,7 @@ fn pump(
                 }
                 None => {
                     wait_at = Some(Instant::now());
-                    eprintln!("relax: the UI waits on the JIT ({:.0} ms): the load screen fades in", relax_compiler::postframe::ui_blocked_ns() as f64 / 1e6);
+                    eprintln!("relax: the UI waits on Relax ({:.0} ms): the load screen fades in", relax_compiler::postframe::ui_blocked_ns() as f64 / 1e6);
                 }
             }
         }
@@ -2941,7 +2945,7 @@ fn pump(
             }
             if inspect_open {
                 let summary = ring_detail.map(str::to_owned)
-                    .unwrap_or_else(|| format!("JIT · {}", relax_boot::ring_summary(want, alert)));
+                    .unwrap_or_else(|| format!("Relax · {}", relax_boot::ring_summary(want, alert)));
                 if data.domain != summary && data.parked.is_none() && data.diagnostics.is_empty() {
                     data.domain = summary;
                     dirty = true;
@@ -3272,7 +3276,7 @@ fn pump(
                 }
                 Some(Action::Dismiss) if overlay && !data.parked.as_ref().is_some_and(|p| p.thread == "main") => {
                     overlay_dismissed = true;
-                    if std::mem::take(&mut inspect_open) && data.domain.starts_with("JIT · ") {
+                    if std::mem::take(&mut inspect_open) && data.domain.starts_with("Relax · ") {
                         data.domain = "Running".into();
                     }
                     dirty = true;
@@ -3463,18 +3467,18 @@ mod ring_tip_tests {
         let none = BuildProgress::default();
         assert_eq!(click_says(Route::Plain, &none, ", the app keeps its state"), "click to restart, the app keeps its state");
         for route in [Route::BuildFirst, Route::Building, Route::Built, Route::CannotBuild] {
-            assert!(click_says(route, &none, "").contains("JIT"), "{route:?}");
+            assert!(click_says(route, &none, "").contains("Relax"), "{route:?}");
         }
-        assert!(click_says(Route::CannotBuild, &none, "").contains("this JIT"));
+        assert!(click_says(Route::CannotBuild, &none, "").contains("this Relax Compiler"));
     }
 
     #[test]
     fn from_the_click_the_tooltip_says_what_cargo_says() {
         let at = |done, total, building: &str, waiting: &str| BuildProgress { done, total, building: building.into(), waiting: waiting.into() };
         let says = |p: &BuildProgress| restart_says(Phase::Building, 12, p, false, " with its state");
-        assert_eq!(says(&BuildProgress::default()), "Building the new JIT · 12 s · then it restarts with its state");
-        assert_eq!(says(&at(301, 790, "relax-compiler", "")), "Building the new JIT: 301/790 · 12 s · then it restarts with its state");
-        assert!(says(&at(0, 0, "", "build directory")).starts_with("Waiting for another JIT build"));
+        assert_eq!(says(&BuildProgress::default()), "Building the new Relax Compiler · 12 s · then it restarts with its state");
+        assert_eq!(says(&at(301, 790, "relax-compiler", "")), "Building the new Relax Compiler: 301/790 · 12 s · then it restarts with its state");
+        assert!(says(&at(0, 0, "", "build directory")).starts_with("Waiting for another Relax build"));
         assert!(restart_says(Phase::Restarting, 0, &BuildProgress::default(), true, "").contains("unpinned"));
     }
 

@@ -123,7 +123,7 @@ impl Tab {
 }
 fn route(mock: &mut MockTransport, url: &str, status: u16, body: Vec<u8>, headers: &[(&str, &str)]) {
     let mut res = RawHttpResponse::new(status, body);
-    res.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    res.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
     mock.insert("GET", &Url::parse_with_base(url, &Url::parse(BASE).unwrap()).unwrap(), res);
 }
 // A single head table suffices for runtime resource tests; glyph reconstruction is tested in net.

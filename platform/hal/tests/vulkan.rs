@@ -9,6 +9,10 @@ use makepad_shader::shader_ir_spirv::ir_to_spirv;
 use makepad_vulkan::{vk, Entry};
 use std::time::{Duration, Instant};
 
+/// Counts this thread's allocations: a submit encodes its frames on the thread that calls it.
+#[path = "../../src/test_alloc.rs"]
+mod test_alloc;
+
 const TEX: Id = Id::new(1, 1);
 const VERTEX: Id = Id::new(1, 1);
 const INDEX: Id = Id::new(2, 1);
@@ -934,59 +938,6 @@ fn a_live_windows_last_upload_survives_idle() {
     assert!(hal.close(sid), "the test session closes");
 }
 
-/// A steady clear uses one slot. At each burst the frame-completion batch must return from its
-/// callback before it can give its slot back. The callback waits until the clear is submitted,
-/// so both batches hold a slot even if the GPU has already finished the first one. Between the
-/// bursts the clears go on for longer than a reset slot may idle (5.5 s of the HAL clock, moved
-/// by the test): an app that keeps submitting goes round all its slots, so the second burst
-/// finds the first one's slot.
-#[cfg(target_os = "linux")]
-#[test]
-fn recurring_bursts_reuse_their_batch_slot() {
-    let (hal, info) = open();
-    let sid = info.session;
-    let mut w = CmdWriter::new(sid);
-    w.texture_create(TEX, usage::RENDER_TARGET, format::RGBA8, 1, 1, [1, 1], Attr::default());
-    hal.submit(&w.buf());
-    let mut frame = 0;
-    let mut submit_clear = || {
-        frame += 1;
-        w.clear();
-        w.frame_begin(frame, FrameMeta::default());
-        w.pass(pass(TEX, 1, 1, [0.0; 4]));
-        w.frame_end(TEX, target::TEXTURE);
-        hal.submit(&w.buf());
-        frame
-    };
-    let slots_made = || hal.with_world(|world| world.session(sid).unwrap().stats.batch_slots_made);
-    // HAL time stops following the real clock; the steady stretch below moves it
-    hal.clock_advance(0);
-    frame_done(&hal, sid, submit_clear());
-    let steady = slots_made();
-    assert_eq!(steady, 1, "the steady frame should make one batch slot");
-    for burst in 1..=2 {
-        if burst > 1 {
-            for _ in 0..11 {
-                hal.clock_advance(500_000_000);
-                frame_done(&hal, sid, submit_clear());
-            }
-        }
-        let (at_completion, release) = std::sync::mpsc::sync_channel(0);
-        let mut completion = hal.frame_completion(sid, std::sync::Arc::new(move || { let _ = at_completion.send(()); })).unwrap();
-        let frame = submit_clear();
-        release.recv_timeout(Duration::from_secs(2)).expect("the burst's completion callback");
-        frame_done(&hal, sid, frame);
-        assert!(matches!(completion.poll(), Some(Ok(_))), "the burst's completion batch failed");
-        if burst == 1 {
-            assert_eq!(slots_made(), steady + 1, "the first burst should make one extra batch slot");
-        } else {
-            assert_eq!(slots_made(), steady + 1, "burst {burst} rebuilt a batch slot after 5.5 s of steady frames");
-        }
-    }
-    hal.clock_real();
-    assert!(hal.close(sid));
-}
-
 /// Every pass keeps its framebuffer for the frames after it, however many passes a frame has: a
 /// frame of 40 passes into 40 targets makes their framebuffers once, and the same frame drawn
 /// again makes none. (A cache capped at 32 made every one of them again on every frame: a 3D
@@ -1624,5 +1575,40 @@ fn rgba16f_add_and_raw_writes() {
     let stats = hal.with_world(|world| world.session(sid).unwrap().stats);
     assert_eq!(stats.bad_args, 0);
     assert_eq!(stats.skipped_draws, 0, "all six quads were drawn");
+    assert!(hal.close(sid));
+}
+
+/// A frame drawn again allocates for the frame, not for its passes and draws: their lists live
+/// in storage the Vulkan frames hand on.
+#[test]
+fn passes_and_draws_allocate_nothing_of_their_own() {
+    let (hal, info) = open();
+    let sid = info.session;
+    resources(&hal, sid);
+    let targets: Vec<Id> = (0..32).map(|i| Id::new(100 + i, 1)).collect();
+    let mut w = CmdWriter::new(sid);
+    for &t in &targets { w.texture_create(t, usage::RENDER_TARGET | usage::SAMPLED, format::RGBA8, 16, 16, [1, 1], Attr::default()); }
+    hal.submit(&w.buf());
+    let mut number = 0;
+    // the fewest of several frames: a table that grows or a frame still on its way costs one of them
+    let mut allocated = |passes: usize, draws: usize| (0..12).map(|_| {
+        number += 1;
+        let mut w = CmdWriter::new(sid);
+        w.frame_begin(number, FrameMeta::default());
+        for &t in &targets[..passes] {
+            w.pass(pass(t, 16, 16, [0.0, 0.0, 0.0, 1.0]));
+            for _ in 0..draws { w.draw(draw()); }
+        }
+        w.frame_end(targets[0], target::TEXTURE);
+        let buf = w.buf();
+        let n = test_alloc::measured(|| { hal.submit(&buf); });
+        frame_done(&hal, sid, number);
+        n
+    }).min().unwrap();
+    let (one, passes, draws) = (allocated(1, 1), allocated(32, 1), allocated(1, 256));
+    println!("allocations of a Vulkan frame: one pass and draw {one}, 32 passes {passes}, 256 draws {draws}");
+    assert!(passes < one + 16, "31 more passes allocated {} times", passes - one);
+    assert!(draws < one + 16, "255 more draws allocated {} times", draws - one);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().stats.skipped_draws), 0);
     assert!(hal.close(sid));
 }

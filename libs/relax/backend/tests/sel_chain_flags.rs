@@ -34,7 +34,7 @@ fn compile(f: &Func) -> Code {
 fn a_select_of_another_bool_ends_the_compare_chain() {
     let mut f = Func::new("sel_chain".into(), 0);
     let ps: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::I)).collect();
-    f.params = ps.clone();
+    f.set_params(ps.clone());
     let (v, a, b, c, e, out) = (ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]);
     f.block();
     let r: Vec<VReg> = (0..9).map(|_| f.vreg(Cls::I)).collect();
@@ -52,9 +52,8 @@ fn a_select_of_another_bool_ends_the_compare_chain() {
         Inst::Store(Mem::Int(8, false), out, 0, s3),
         Inst::Store(Mem::Int(8, false), out, 8, t3),
     ];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     let code = compile(&f);
     let run: Entry = unsafe { std::mem::transmute(code.ptr()) };
     let (a, b, c, e) = (10i64, 20, 30, 40);

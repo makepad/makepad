@@ -6,6 +6,8 @@
 pub mod image;
 mod runtime;
 // The body pipeline before layout is target-independent, and the same for both formats.
+#[path = "aot_macho/icf.rs"]
+mod icf;
 #[path = "aot_macho/size.rs"]
 mod size;
 pub mod validate;
@@ -17,7 +19,7 @@ use crate::program::Program;
 use crate::syms::SymKind;
 use image::{Contents, ElfArch, Import, Layout};
 use relax_backend::{arm64, asm, rir::{self, Reloc, RelocAt, RelocKind}, x64};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub struct Artifact {
@@ -103,6 +105,8 @@ enum Target {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Location {
+    /// The number of a body in `Linker::code`, until equal bodies are folded and laid out.
+    Code(usize),
     Text(usize),
     Rodata(usize),
     Relro(usize),
@@ -122,6 +126,7 @@ struct Linker {
     arch: ElfArch,
     main: u32,
     contents: Contents,
+    code: Vec<icf::Code>,
     imports: Vec<Import>,
     locations: BTreeMap<Target, Location>,
     pending: VecDeque<Target>,
@@ -134,7 +139,7 @@ struct Linker {
 impl Linker {
     fn new(arch: ElfArch, main: u32) -> Self {
         Linker {
-            arch, main, contents: Default::default(), imports: Vec::new(), locations: BTreeMap::new(),
+            arch, main, contents: Default::default(), code: Vec::new(), imports: Vec::new(), locations: BTreeMap::new(),
             pending: VecDeque::new(), fixes: Vec::new(), relatives: Vec::new(), functions: 0, statics: BTreeMap::new(),
         }
     }
@@ -178,20 +183,18 @@ impl Linker {
             sig.conv = conv;
             Ok(())
         };
-        if let Some(sig) = &mut f.cabi { native(sig)?; }
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-            use rir::Callee::{CHost, CIndirect, CFn};
-            match inst {
-                rir::Inst::Call(CHost(_, sig) | CIndirect(_, sig) | CFn(_, sig), _, _) => native(sig)?,
-                rir::Inst::Call(rir::Callee::Fn(id), args, _) if Self::abort_only(u, *id) => {
+        if f.aux().cabi.is_some() { native(f.aux_mut().cabi.as_mut().unwrap())?; }
+        for bi in 0..f.blocks.len() {
+            for inst in &mut *f.blocks.insts_mut(bi) {
+                f.ops.edit_csig(inst, native)?;
+                if matches!(f.ops.as_call(inst), Some(rir::CallRef { callee: rir::Callee::Fn(id), args: [_, ..], .. }) if Self::abort_only(u, id)) {
                     // Argument evaluation stays in RIR. DCE may discard pure computations.
-                    args.clear();
+                    f.ops.edit_call(inst, |_, args, _| args.clear());
                 }
-                _ => {}
             }
         }
-        f.baseline = false;
-        f.full = true;
+        f.set_baseline(false);
+        f.set_full(true);
         let options = &u.prog.session.options;
         f.verify()?;
         relax_backend::passes::simplify(options, &mut f, None, true, true);
@@ -203,7 +206,7 @@ impl Linker {
     fn emit(arch: ElfArch, options: &crate::options::Options, f: &rir::Func) -> Result<(Vec<u8>, Vec<RelocAt>, usize), String> {
         let (mut body, len, align) = match arch {
             ElfArch::Aarch64 => {
-                let body = arm64::compile_pic(options, f)?;
+                let body = arm64::compile_pic(options, f, None)?;
                 let len = rir::split_unwind_info(&body.code).code_len;
                 (body, len, 16)
             }
@@ -211,7 +214,7 @@ impl Linker {
                 // The encoder's hosted mode reads each address from an absolute word it places
                 // in the text. Its freestanding mode computes addresses with `lea [rip + disp32]`
                 // and emits instructions only, but it is for integer code.
-                let integer = f.vregs.iter().chain(&f.rets).all(|c| *c == rir::Cls::I);
+                let integer = f.vregs.iter().map(|v| v.cls()).chain(f.rets().iter().copied()).all(|c| c == rir::Cls::I);
                 let mut options = options.clone();
                 if integer { options.target = "x86_64-unknown-none".into(); }
                 let env = x64::Env { near: true, ..x64::Env::standalone(true) };
@@ -238,27 +241,44 @@ impl Linker {
             return Ok(Location::Import(i));
         }
         let f = inputs.funcs.remove(&id).ok_or_else(|| format!("missing function {id}"))?;
-        if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+        if f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i,
             rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage { .. })) {
             return Err("JIT TLS or profiling required".into());
         }
         let (code, relocs, align) = Self::emit(self.arch, &u.prog.session.options, &f)?;
-        let start = self.contents.text.push(&code, align);
-        self.functions += 1;
+        let mut fixes = Vec::with_capacity(relocs.len());
         for r in relocs {
             let (target, addend) = match r.target {
                 Reloc::Call(slot) | Reloc::Thunk(slot) => (Target::Function(slot), 0),
                 Reloc::Sym(s) => (self.symbol(u, s.id)?, s.off),
                 other => return Err(format!("unsupported JIT relocation {other:?}")),
             };
-            self.reference(Fixup { at: start + r.at as usize, kind: r.kind, target, addend });
+            let fix = Fixup { at: r.at as usize, kind: r.kind, target, addend };
+            if let (Target::Function(id), None) = (target, fix.callee()) { inputs.keep.insert(id); }
+            fixes.push(fix);
         }
-        Ok(Location::Text(start))
+        Ok(self.body(Target::Function(id), code, align, fixes))
     }
 
-    fn reference(&mut self, fix: Fixup) {
-        self.pending.push_back(fix.target);
-        self.fixes.push(fix);
+    fn body(&mut self, target: Target, bytes: Vec<u8>, align: usize, fixes: Vec<Fixup>) -> Location {
+        self.pending.extend(fixes.iter().map(|f| f.target));
+        self.code.push(icf::Code { target, bytes, align, fixes });
+        Location::Code(self.code.len() - 1)
+    }
+
+    /// Lay out the text in discovery order, with equal bodies placed once.
+    fn place_code(&mut self, keep: &HashSet<u32>) {
+        let stand_in = icf::representatives(&self.code, keep);
+        let mut starts = vec![0; self.code.len()];
+        for (i, body) in std::mem::take(&mut self.code).into_iter().enumerate() {
+            if stand_in[i] != i { continue; }
+            starts[i] = self.contents.text.push(&body.bytes, body.align);
+            self.functions += usize::from(matches!(body.target, Target::Function(_)));
+            self.fixes.extend(body.fixes.into_iter().map(|f| Fixup { at: starts[i] + f.at, ..f }));
+        }
+        for loc in self.locations.values_mut() {
+            if let Location::Code(i) = *loc { *loc = Location::Text(starts[stand_in[i]]); }
+        }
     }
 
     fn object(&mut self, u: &Unit, inputs: &mut size::Inputs, id: u32) -> Result<Location, String> {
@@ -329,11 +349,13 @@ impl Linker {
         // The entry point comes last: it keeps the initial stack only if the program reads it.
         self.pending.push_back(Target::Runtime("start"));
         self.place(u, &mut inputs)?;
+        self.place_code(&inputs.keep);
 
         let layout = Layout::new(self.arch, &self.contents, &self.imports, self.relatives.len())?;
         let locations = &self.locations;
         let imports = &self.imports;
         let offset = |loc| match loc {
+            Location::Code(_) => unreachable!("code is laid out"),
             Location::Text(n) => Ok(layout.text() + n),
             Location::Rodata(n) => Ok(layout.rodata() + n),
             Location::Relro(n) => Ok(layout.relro() + n),

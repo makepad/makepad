@@ -2,6 +2,7 @@
 #
 # <rule> <ERE>         a line the POSIX extended regex matches, case-insensitively, breaks <rule>
 # except <rule> <ERE>  a match of <rule> this regex matches in full is fine (placeholders)
+# only <rule> <ERE>    <rule> holds only in files whose path this regex matches
 # define <name> <ERE>  `@<name>@` in a rule stands for (<ERE>); a rule naming one no file defines is off
 #
 # Only the ERE subset grep, git grep and awk share: no \b \d \s \w, no {m,n}, no backreferences.
@@ -87,3 +88,14 @@ node-name (^|[^a-z0-9_])l[0-9]+ +@mac-name@:
 # Copyleft SPDX headers or full license notices: Makepad is MIT OR Apache-2.0.
 copyleft-license spdx-license-identifier:.*gpl
 copyleft-license gnu (lesser |affero )?general public license
+
+# A third-party source file, tree or driver named in the OS's Rust sources: a comment there cites our
+# own spec (docs/hw-specs, os/docs/hw) or the vendor's manual (docs/legal/PROVENANCE-AND-CLEAN-ROOM.md,
+# sections 4 and 6). `allow` names, file by file, what awaits its rewrite and what is used under a
+# permissive licence whose notice is in THIRD_PARTY_NOTICES.md.
+only third-party-source-cite ^os/.*\.rs$
+third-party-source-cite panfrost|src/asahi|src/gravity|arm_init_sptm\.c
+third-party-source-cite (^|[^a-z0-9_])(clk-[a-z0-9]*\.c|iwl-[a-z0-9-]*\.h|v5\.xml)([^a-z0-9_]|$)
+# a C, header or assembly file of the Linux driver tree (our own drivers are .rs), and Intel's firmware API headers
+third-party-source-cite (^|[^a-z0-9_])drivers/[a-z0-9_-]+/[a-z0-9_./-]*\.[chs]([^a-z0-9_]|$)
+third-party-source-cite (^|[^a-z0-9_])fw/(file|api/[a-z0-9_-]+)\.h([^a-z0-9_]|$)

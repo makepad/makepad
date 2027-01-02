@@ -311,6 +311,20 @@ impl Vm {
         self.new_error_with_proto(proto, kind.name(), message)
     }
 
+    /// One-based UTF-16 column immediately after the callee expression.
+    /// The compiler retains callee spans only for source-backed calls.
+    pub fn call_column(&self) -> Option<u32> {
+        let frame = self.frames.last()?;
+        let code = self.heap.func(frame.func);
+        let cold = code.cold.as_deref()?;
+        let pc = frame.pc.checked_sub(1)?;
+        let index = cold.callee_spans.binary_search_by_key(&pc, |span| span.0).ok()?;
+        let end = cold.callee_spans[index].2 as usize;
+        let prefix = self.heap.str(cold.callee_src?).get(..end)?;
+        let line = prefix.rsplit(['\n', '\r', '\u{2028}', '\u{2029}']).next()?;
+        Some((line.encode_utf16().count() as u32).saturating_add(1))
+    }
+
     /// The exception that throws a fresh error of `kind`.
     pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> JsException {
         JsException::Thrown(JsValue::from_obj(self.new_error(kind, message)))

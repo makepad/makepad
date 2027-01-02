@@ -1,8 +1,8 @@
 //! The `segment` / `segment-native` backend: SEGMENT domain —
-//! image + multiplex prompt -> mask PNG + optional RGBA cutout.
+//! image + multiplex prompt -> mask PNG + RGBA cutout + detections JSON.
 //!
 //! Production (`segment-native`) runs the pinned Comfy-Org SAM 3.1 multiplex
-//! checkpoint through libs/diffusion on the Makepad CUDA stack. There is no
+//! checkpoint on Metal (macOS) or CUDA (Linux, Windows). There is no
 //! Python, Torch, subprocess, or silent fallback. Facebook TOS weights are
 //! never fetched.
 //!
@@ -14,29 +14,83 @@
 //! redistributes them. See `libs/ai/models/vision/THIRD_PARTY_NOTICES.md`.
 //!
 //! Request: `{model: "sam3-1-multiplex", input_b64: <png>, prompt: "cat:1"}`
-//! -> TWO artifacts:
+//! -> THREE artifacts:
 //! 1. `image/png` grayscale soft mask at input resolution
 //! 2. `image/png` RGBA cutout (input RGB + predicted alpha)
+//! 3. `application/json` detections, best score first within each phrase:
+//!    `{"width":W,"height":H,"prompt":"cat:1","detections":[{"label":"cat",
+//!    "score":s,"bbox":[x0,y0,x1,y1],"centroid":[cx,cy],"area_px":n}]}`.
+//!    `score` is the detector's probability. The rest measures the
+//!    detection's own mask, not the union in the images: `bbox` holds pixel
+//!    edges (x1 and y1 exclusive), `centroid` is a fraction of width and
+//!    height. A detection without a mask pixel is left out.
 
 use crate::backend::{
     ArtifactData, BackendCtx, CancelToken, ContentBackend, GenerateParams, ProgressSink,
 };
 use crate::error::AssetAiError;
 use crate::subproc_img::png_header;
+use makepad_micro_serde::*;
 use makepad_zune_core::bit_depth::BitDepth;
 use makepad_zune_core::colorspace::ColorSpace;
 use makepad_zune_core::options::EncoderOptions;
 use makepad_zune_png::PngEncoder;
 #[cfg(feature = "segment-native")]
-use makepad_ai_vision::sam3::{Sam3, Sam3Image, Sam3Weights};
+use makepad_ai_vision::sam3::{Sam3, Sam3Image, Sam3Mask, Sam3Weights};
 #[cfg(feature = "segment-native")]
 use makepad_ai_common::DiffusionError;
 #[cfg(feature = "segment-native")]
 use std::path::PathBuf;
 
-/// Pluggable run for tests: input PNG + prompt -> (mask png, rgba png).
+/// One detection of the sidecar (see the module docs).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct DetectionJson {
+    pub label: String,
+    pub score: f32,
+    pub bbox: [usize; 4],
+    pub centroid: [f32; 2],
+    pub area_px: usize,
+}
+
+/// The detections sidecar (the third artifact).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct DetectionsJson {
+    pub width: usize,
+    pub height: usize,
+    pub prompt: String,
+    pub detections: Vec<DetectionJson>,
+}
+
+/// The sidecar's detections: each instance's own mask, measured by the model before it merged
+/// them. An instance without a mask pixel is left out.
+#[cfg(feature = "segment-native")]
+fn detections_of(mask: &Sam3Mask) -> Vec<DetectionJson> {
+    mask.phrases
+        .iter()
+        .zip(&mask.scores)
+        .zip(&mask.instances)
+        .filter_map(|((label, &logit), instance)| {
+            instance.map(|own| DetectionJson {
+                label: label.clone(),
+                score: 1.0 / (1.0 + (-logit).exp()),
+                bbox: own.bbox,
+                centroid: own.centroid,
+                area_px: own.area_px,
+            })
+        })
+        .collect()
+}
+
+/// What one run yields: the two images and the detections.
+pub struct SegmentOutput {
+    pub mask_png: Vec<u8>,
+    pub rgba_png: Vec<u8>,
+    pub detections: DetectionsJson,
+}
+
+/// Pluggable run for tests: input PNG + prompt -> output.
 pub type SegmentFn =
-    Box<dyn FnMut(&[u8], &str, ProgressSink) -> Result<(Vec<u8>, Vec<u8>), AssetAiError> + Send>;
+    Box<dyn FnMut(&[u8], &str, ProgressSink) -> Result<SegmentOutput, AssetAiError> + Send>;
 
 enum Gen {
     Stub(SegmentFn),
@@ -204,7 +258,7 @@ impl ContentBackend for SegmentBackend {
         cancel.check()?;
         progress("segment: sam3", 0.02);
 
-        let (mask_png, rgba_png) = match &mut self.gen {
+        let SegmentOutput { mask_png, rgba_png, detections } = match &mut self.gen {
             Gen::Stub(gen) => gen(&params.input_bytes, &params.prompt, progress)?,
             #[cfg(feature = "segment-native")]
             Gen::Native => {
@@ -236,7 +290,13 @@ impl ContentBackend for SegmentBackend {
                 }
                 let mask_png = encode_png_gray8(&alpha, width, height)?;
                 let rgba_png = crate::testpattern::encode_png_rgba(&rgba, width, height)?;
-                (mask_png, rgba_png)
+                let detections = DetectionsJson {
+                    width,
+                    height,
+                    prompt: params.prompt.clone(),
+                    detections: detections_of(&mask),
+                };
+                SegmentOutput { mask_png, rgba_png, detections }
             }
         };
         cancel.check()?;
@@ -252,6 +312,11 @@ impl ContentBackend for SegmentBackend {
                 content_type: "image/png",
                 ext: "png",
                 bytes: rgba_png,
+            },
+            ArtifactData {
+                content_type: "application/json",
+                ext: "json",
+                bytes: detections.serialize_json().into_bytes(),
             },
         ])
     }
@@ -281,18 +346,35 @@ mod tests {
     }
 
     #[test]
-    fn stub_segment_emits_mask_and_rgba() {
+    fn stub_segment_emits_mask_rgba_and_detections() {
         let mask = fake_png(8, 4, 8, 0);
         let rgba = fake_png(8, 4, 8, 6);
         let stub_mask = mask.clone();
         let stub_rgba = rgba.clone();
+        let detections = DetectionsJson {
+            width: 8,
+            height: 4,
+            prompt: "cat:1".to_string(),
+            detections: vec![DetectionJson {
+                label: "a \"cat\"".to_string(),
+                score: 0.75,
+                bbox: [0, 0, 8, 4],
+                centroid: [0.5, 0.5],
+                area_px: 32,
+            }],
+        };
+        let stub_detections = detections.clone();
         let mut backend = SegmentBackend::with_stub(
             "sam3-1-multiplex",
             Box::new(move |input: &[u8], prompt: &str, progress: ProgressSink| {
                 assert_eq!(&input[..8], b"\x89PNG\r\n\x1a\n");
                 assert_eq!(prompt, "cat:1");
                 progress("infer", 0.5);
-                Ok((stub_mask.clone(), stub_rgba.clone()))
+                Ok(SegmentOutput {
+                    mask_png: stub_mask.clone(),
+                    rgba_png: stub_rgba.clone(),
+                    detections: stub_detections.clone(),
+                })
             }),
         );
         let params = segment_params(GenerateRequestJson {
@@ -305,9 +387,33 @@ mod tests {
         let artifacts = backend
             .generate(&params, &mut sink, &CancelToken::new())
             .unwrap();
-        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts.len(), 3);
         assert_eq!(artifacts[0].bytes, mask);
         assert_eq!(artifacts[1].bytes, rgba);
+        assert_eq!((artifacts[2].content_type, artifacts[2].ext), ("application/json", "json"));
+        let json = std::str::from_utf8(&artifacts[2].bytes).unwrap();
+        assert_eq!(DetectionsJson::deserialize_json(json).unwrap(), detections);
+        assert!(json.contains(r#""bbox":[0,0,8,4]"#), "{json}");
+    }
+
+    #[cfg(feature = "segment-native")]
+    #[test]
+    fn detections_carry_each_instance_and_skip_empty_ones() {
+        use makepad_ai_vision::sam3::Sam3InstanceStats;
+        let ball = Sam3InstanceStats { area_px: 4, centroid: [0.5, 0.25], bbox: [3, 0, 5, 2] };
+        let chair = Sam3InstanceStats { area_px: 12, centroid: [0.4, 0.5], bbox: [1, 0, 5, 4] };
+        let phrases = ["ball", "ghost", "chair"].map(String::from).to_vec();
+        // Detector boxes that overlap and cover the empty instance too.
+        let boxes = vec![[0.0, 0.0, 8.0, 4.0]; 3];
+        let mask = Sam3Mask::with_raw(8, 4, vec![1.0; 32], boxes, vec![0.0, 1.0, 2.0], phrases,
+            vec![Some(ball), None, Some(chair)], Vec::new(), Vec::new()).unwrap();
+        let got = detections_of(&mask);
+        assert_eq!(got.len(), 2);
+        for (got, label, own) in [(&got[0], "ball", ball), (&got[1], "chair", chair)] {
+            assert_eq!((got.label.as_str(), got.bbox, got.centroid, got.area_px), (label, own.bbox, own.centroid, own.area_px));
+        }
+        assert_eq!(got[0].score, 0.5);
+        assert!((got[1].score - 0.880797).abs() < 1e-6);
     }
 
     #[test]

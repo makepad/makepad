@@ -485,13 +485,13 @@ impl Toolbar {
 
     /// The slot under one of the four names.
     fn slot(&self, name: LiveId) -> WidgetRef {
-        if name == live_id!(leading) {
+        if name == id!(leading) {
             return self.leading.clone();
         }
-        if name == live_id!(center) {
+        if name == id!(center) {
             return self.center.clone();
         }
-        if name == live_id!(trailing) {
+        if name == id!(trailing) {
             return self.trailing.clone();
         }
         self.floating.clone()
@@ -515,7 +515,7 @@ impl Toolbar {
         // The floating action and the actions before it are two separate
         // things, so there is a gap between them; nothing else in the row
         // pays for it.
-        if name == live_id!(floating) && shown(&self.trailing) {
+        if name == id!(floating) && shown(&self.trailing) {
             frame.margin.left = self.gap.max(0.0);
         }
         cx.begin_turtle(
@@ -531,7 +531,7 @@ impl Toolbar {
         // so room left under the floating action lifts it by half of that
         // room. It stays inside the bar; a host that wants it standing over
         // the edge gives the bar the height to do it in.
-        if name == live_id!(floating) && self.float_lift > 0.0 {
+        if name == id!(floating) && self.float_lift > 0.0 {
             slot_walk.margin.bottom += self.float_lift * 2.0;
         }
         let _ = slot.draw_walk(cx, scope, slot_walk);
@@ -563,7 +563,7 @@ impl Toolbar {
             // against, and a title quietly overrunning the search box beside
             // it is worse than a title that stands down.
             let slot = self.center.clone();
-            cx.widget_tree_insert_child(self.uid, live_id!(center), slot.clone());
+            cx.widget_tree_insert_child(self.uid, id!(center), slot.clone());
             let slot_walk = slot.walk(cx.cx.cx);
             let _ = slot.draw_walk(cx, scope, slot_walk);
         } else if !self.title.is_empty() {
@@ -613,7 +613,7 @@ impl Widget for Toolbar {
         layout.align = Align::default();
         self.draw_bg.begin(cx, walk, layout);
 
-        let lead = self.draw_end(cx, scope, live_id!(leading));
+        let lead = self.draw_end(cx, scope, id!(leading));
         let ends = shown(&self.trailing) || shown(&self.floating);
         let (before, after) = middle_gaps(lead, ends, self.gap);
         let mut middle = Walk::new(Size::fill(), Size::fill());
@@ -626,8 +626,8 @@ impl Widget for Toolbar {
         if deferred.is_none() {
             self.draw_middle(cx, scope, middle);
         }
-        self.draw_end(cx, scope, live_id!(trailing));
-        self.draw_end(cx, scope, live_id!(floating));
+        self.draw_end(cx, scope, id!(trailing));
+        self.draw_end(cx, scope, id!(floating));
         if let Some(deferred) = deferred.as_mut() {
             let resolved = deferred.resolve(cx);
             self.draw_middle(cx, scope, resolved);
@@ -837,7 +837,7 @@ impl Widget for PageHeader {
         layout.flow = Flow::Down;
         self.draw_bg.begin(cx, walk, layout);
 
-        draw_slot(cx, scope, self.uid, live_id!(breadcrumb), &self.breadcrumb);
+        draw_slot(cx, scope, self.uid, id!(breadcrumb), &self.breadcrumb);
 
         // The words and the actions are a row, and the words are the same
         // deferred fill the toolbar's middle is: taken in order they would
@@ -859,7 +859,7 @@ impl Widget for PageHeader {
         if deferred.is_none() {
             self.draw_words(cx, column);
         }
-        draw_slot(cx, scope, self.uid, live_id!(actions), &self.actions);
+        draw_slot(cx, scope, self.uid, id!(actions), &self.actions);
         if let Some(deferred) = deferred.as_mut() {
             let resolved = deferred.resolve(cx);
             self.draw_words(cx, resolved);

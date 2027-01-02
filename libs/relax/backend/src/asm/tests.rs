@@ -649,7 +649,8 @@ fn asm_all_real_kernel_arm64_blocks() {
                 let (tpl, tail) = rest.split_once("\"#").unwrap();
                 let mut depth = 0;
                 let mut operands = vec![String::new()];
-                for c in tail.chars() {
+                // (comments between the operands are none of them)
+                for c in tail.lines().flat_map(|l| l.split("//").next().unwrap().chars().chain(['\n'])) {
                     match c {
                         ')' if depth == 0 => break,
                         ',' if depth == 0 => {
@@ -765,7 +766,8 @@ mod self_host {
     // The inline and naked sites start with a comma-separated run of Rust string
     // literals. Stop at the operand list, leaving placeholders to parse_template.
     fn templates(path: &str, marker: &str) -> Vec<String> {
-        source(path).split(marker).skip(1).map(|mut rest| {
+        // (a site inside a string literal has escaped quotes: text of a generated source, not a site)
+        source(path).split(marker).skip(1).filter(|rest| !rest.starts_with("\\\"")).map(|mut rest| {
             let mut lines = Vec::new();
             while let Some(line) = rest.trim_start().strip_prefix('"') {
                 let (s, tail) = line.split_once('"').unwrap();
@@ -859,8 +861,7 @@ mod self_host {
                         one(&s);
                     }
                 }
-                let tier = inline("compiler/src/jit/tier_up.rs");
-                let a = run(arch, Format::MachO, Kind::Inline, &tier[0], &[("target", reg(9))]);
+                let a = run(arch, Format::MachO, Kind::Inline, "cbz {target}, 2f\nisb\n2:", &[("target", reg(9))]);
                 assert!(a.output.fixups.is_empty());
                 assert_eq!(a.output.sections[0].bytes.len(), 8);
             } else {
@@ -1025,10 +1026,10 @@ mod self_host {
     #[test]
     fn static_entry_glue() {
         let src = glue(&source("compiler/src/static_glue.rs"), 0, Format::MachO);
-        let args = ["table", "rt_compile", "rt_hot", "panic_site", "panic_bounds", "panic_impl", "resume"].map(|s| (s, sym(s)));
+        let args = ["table", "rt_compile", "panic_site", "panic_bounds", "panic_impl", "resume"].map(|s| (s, sym(s)));
         let a = run(TargetArch::Arm64, Format::MachO, Kind::Global, &src, &args);
         let offset = |name| a.output.defs.iter().find(|d| d.name == name).unwrap().offset;
         assert_eq!(offset("_relax_sg_lazy_entry") - offset("_relax_sg_stubs"), POOL_ENTRIES * 8);
-        assert_eq!(a.output.defs.iter().filter(|d| d.global).count(), 11);
+        assert_eq!(a.output.defs.iter().filter(|d| d.global).count(), 10);
     }
 }

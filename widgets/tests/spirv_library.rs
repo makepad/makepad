@@ -31,7 +31,7 @@ pub mod spirv_roundtrip;
 
 fn is_draw_shader(vm: &ScriptVm, obj: ScriptObject) -> bool {
     let has = |name: LiveId| vm.object_method(obj, name).as_object().is_some();
-    has(live_id!(vertex)) && has(live_id!(fragment))
+    has(id!(vertex)) && has(id!(fragment))
 }
 
 fn walk(vm: &ScriptVm, obj: ScriptObject, visited: &mut HashSet<ScriptObject>, found: &mut Vec<ScriptObject>) {
@@ -61,7 +61,7 @@ fn walk(vm: &ScriptVm, obj: ScriptObject, visited: &mut HashSet<ScriptObject>, f
 /// compile at all (an abstract base without its pixel function, ...).
 fn vulkan_compile(vm: &mut ScriptVm, io_self: ScriptObject) -> Option<ShaderOutput> {
     let has = |vm: &ScriptVm, n: LiveId| vm.object_method(io_self, n).as_object().is_some();
-    if !has(vm, live_id!(vertex)) || !has(vm, live_id!(fragment)) {
+    if !has(vm, id!(vertex)) || !has(vm, id!(fragment)) {
         return None;
     }
     let opts = IrCompileOptions { use_vulkan: true, backend: ShaderBackend::Glsl, ..Default::default() };

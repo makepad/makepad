@@ -27,7 +27,7 @@ fn url(s: &str) -> Url {
 fn headers(pairs: &[(&str, &str)]) -> Headers {
     pairs
         .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .map(|(k, v)| ((*k).into(), (*v).into()))
         .collect()
 }
 
@@ -225,7 +225,7 @@ fn wpt_content_types_and_script_content_types_extraction() {
     for &(vals, expected_mime, expected_essence) in cases {
         let hdrs: Headers = vals
             .iter()
-            .map(|&v| ("Content-Type".to_string(), v.to_string()))
+            .map(|&v| ("Content-Type".into(), v.into()))
             .collect();
         let got = MimeType::extract_from_headers(&hdrs)
             .unwrap_or_else(|| panic!("expected MIME for {vals:?}"));
@@ -273,7 +273,7 @@ fn wpt_content_types_and_script_content_types_extraction() {
     for &(vals, executes, charset) in script_cases {
         let hdrs: Headers = vals
             .iter()
-            .map(|&v| ("Content-Type".to_string(), v.to_string()))
+            .map(|&v| ("Content-Type".into(), v.into()))
             .collect();
         let extracted = MimeType::extract_from_headers(&hdrs);
         let is_js = extracted.as_ref().is_some_and(MimeType::is_javascript);
@@ -667,7 +667,7 @@ fn wpt_cors_preflight_validation_sorting_star_and_cache_rules() {
             req: &RawHttpRequest,
             _: &NetLimits,
         ) -> Result<RawHttpResponse, NetError> {
-            self.methods.lock().unwrap().push(req.method.clone());
+            self.methods.lock().unwrap().push(req.method.to_string());
             if req.method == "OPTIONS" {
                 Ok(RawHttpResponse {
                     status: 204,

@@ -27,27 +27,6 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
-    // The existing page overlay stays above the renderer and below menus.
-    mod.widgets.MpHoverLayer = MpHoverLayer{
-        flow: Overlay
-        caption_bar := View{
-            visible: false
-            width: Fill height: Fill
-            align: Align{x: 0.5 y: 1.0}
-            padding: Inset{left: 24 right: 24 bottom: 32}
-            RoundedView{
-                width: Fit height: Fit
-                align: Align{x: 0.5 y: 0.5}
-                padding: Inset{left: 14 right: 14 top: 8 bottom: 8}
-                draw_bg +: {color: #x101115ed border_radius: 7.0}
-                caption_text := Label{
-                    max_lines: 2 text_overflow: TextOverflow.Ellipsis
-                    draw_text +: {color: #fff text_style: theme.font_regular{font_size: 14}}
-                }
-            }
-        }
-    }
-
     // One switch: a checkbox row as wide as the card, in the browser theme's inks.
     let SettingsCheck = CheckBox{
         width: Fill
@@ -236,7 +215,7 @@ impl SavedSettings {
         Self { file, jit }
     }
 
-    fn set_jit(&mut self, on: bool) {
+    pub(crate) fn set_jit(&mut self, on: bool) {
         if self.jit == Some(on) {
             return;
         }
@@ -318,6 +297,7 @@ impl crate::App {
             return;
         }
         if open {
+            crate::lazy_panel::ensure(cx, &self.ui, id!(settings_layer));
             let prev = cx.next_key_focus();
             self.settings_prev_focus = (!prev.is_empty()).then_some(prev);
             self.set_menu_open(cx, false);
@@ -341,6 +321,7 @@ impl crate::App {
 
     /// Every box as its switch is now.
     pub(crate) fn sync_settings(&mut self, cx: &mut Cx) {
+        if self.ui.widget(cx, ids!(settings_layer)).is_empty() { return; }
         let native = self.with_webview(cx, |_, wv| wv.native.is_some()).unwrap_or(false);
         let title = match (native, self.profile.dir()) {
             (true, None) if crate::persist::incognito() => "Settings · Incognito",
@@ -541,9 +522,9 @@ pub(crate) mod tests {
         let shifted = KeyEvent { modifiers: KeyModifiers { shift: true, ..comma.modifiers }, ..comma.clone() };
         assert!(!crate::is_app_shortcut(&shifted), "Cmd+Shift+, stays the page's");
         assert!(app.handle_shortcut(&mut cx, &comma) && app.settings_open(&cx), "and opens it again");
-        app.handle_event(&mut cx, &Event::MacosMenuCommand(live_id!(settings)));
+        app.handle_event(&mut cx, &Event::MacosMenuCommand(id!(settings)));
         assert!(!app.settings_open(&cx), "macOS menu command closes Settings");
-        app.handle_event(&mut cx, &Event::MacosMenuCommand(live_id!(settings)));
+        app.handle_event(&mut cx, &Event::MacosMenuCommand(id!(settings)));
         assert!(app.settings_open(&cx), "macOS menu command opens Settings");
 
         // Every switch starts on, except the FPS graph; each box shows it, unlocked.

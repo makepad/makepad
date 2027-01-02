@@ -327,7 +327,7 @@ impl Secret {
         wipe_vec(unsafe { self.0.as_mut_vec() });
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(super) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
 }
@@ -362,6 +362,10 @@ pub enum Security {
     /// 802.1X — iwd's `8021x`; needs a provisioning file, no prompt here.
     Enterprise,
     Wep,
+    /// One this system's radio cannot join, whatever it is exactly.
+    Unsupported,
+    /// A saved network no scan has heard, so its protection is not known.
+    OutOfRange,
     Unknown,
 }
 
@@ -382,6 +386,8 @@ impl Security {
             Security::Psk => "WPA",
             Security::Enterprise => "802.1X",
             Security::Wep => "WEP",
+            Security::Unsupported => "Unsupported",
+            Security::OutOfRange => "Not in range",
             Security::Unknown => "?",
         }
     }
@@ -485,11 +491,32 @@ pub struct WifiSnapshot {
     pub addresses: Vec<IfAddr>,
     /// Our credential agent is registered: password prompts will work.
     pub agent: bool,
+    /// The desktop can switch the radio off and on.
+    pub can_power: bool,
+    /// Whether some network is up, where the Wi-Fi service knows it.
+    pub online: Option<bool>,
     /// The hotspot section (shell/hotspot_linux.rs).
     pub hotspot: HotspotView,
 }
 
+/// What `WifiSnapshot::unmanaged` says.
+const UNMANAGED: &str = "Not managed by the desktop";
+
 impl WifiSnapshot {
+    /// A system whose network the desktop does not manage: no worker asks for more.
+    pub fn unmanaged() -> Self {
+        WifiSnapshot { unavailable: Some(UNMANAGED.into()), ..Default::default() }
+    }
+
+    pub fn is_unmanaged(&self) -> bool {
+        self.unavailable.as_deref() == Some(UNMANAGED)
+    }
+
+    /// The radio, when it works: whether it is on, or `None`.
+    pub fn usable_radio(&self) -> Option<bool> {
+        (self.unavailable.is_none() && self.radio != RadioState::NoDevice).then_some(self.radio == RadioState::On)
+    }
+
     /// The gallery's fixture (`wm --gallery` shows every surface with fixture
     /// data, like `PanelData::fixture`): the hotspot running with two
     /// devices on it. Nothing here talks to iwd.
@@ -503,6 +530,7 @@ impl WifiSnapshot {
                 ipv4: hotspot::ADDRESS.into(),
             }],
             agent: true,
+            can_power: true,
             hotspot: HotspotView {
                 capability: hotspot::Capability::Available,
                 ap_mode: true,
@@ -613,7 +641,8 @@ pub struct WifiLink {
     stop: Arc<AtomicBool>,
     tx: Option<SyncSender<WorkerCommand>>,
     rx: Receiver<WifiEvent>,
-    wake_fd: c_int,
+    /// Gets a worker out of `poll()`; one that waits on its channel has none.
+    wake_fd: Option<c_int>,
     worker: Option<TaskHandle<()>>,
     /// Commands the full channel refused, in the order they were meant:
     /// nothing sent later overtakes them (a Cancel stays ahead of the
@@ -627,39 +656,49 @@ impl WifiLink {
         if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
             return Err("could not create the worker's wake pipe".into());
         }
+        let wake_read = fds[0];
+        Self::spawn(spawner, Some(fds[1]), move |rx, tx, stop| run_worker(rx, tx, wake_read, stop)).inspect_err(|_| {
+            // SAFETY: this function opened both, and no worker started that owns one.
+            unsafe {
+                close(fds[0]);
+                close(fds[1]);
+            }
+        })
+    }
+
+    /// The one long-lived worker of the session, whichever system it talks to.
+    pub(super) fn spawn(
+        spawner: &ThreadSpawner,
+        wake_fd: Option<c_int>,
+        run: impl FnOnce(Receiver<WorkerCommand>, Sender<WifiEvent>, Arc<AtomicBool>) + Send + 'static,
+    ) -> Result<Self, String> {
         let (tx, command_rx) = sync_channel::<WorkerCommand>(COMMAND_QUEUE);
         let (event_tx, rx) = channel::<WifiEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let wake_read = fds[0];
         let worker = spawner
             .spawn_worker(
                 ThreadOptions {
                     name: Some("wm-wifi".into()),
                     ..Default::default()
                 },
-                move || run_worker(command_rx, event_tx, wake_read, worker_stop),
+                move || run(command_rx, event_tx, worker_stop),
             )
-            .map_err(|e| {
-                unsafe {
-                    close(fds[0]);
-                    close(fds[1]);
-                }
-                e.to_string()
-            })?;
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             stop,
             tx: Some(tx),
             rx,
-            wake_fd: fds[1],
+            wake_fd,
             worker: Some(worker),
             waiting: VecDeque::new(),
         })
     }
 
     fn wake(&self) {
+        let Some(fd) = self.wake_fd else { return };
         let byte = 1u8;
-        unsafe { write(self.wake_fd, &byte as *const u8 as *const c_void, 1) };
+        unsafe { write(fd, &byte as *const u8 as *const c_void, 1) };
     }
 
     /// Non-blocking. While commands are waiting for room, a new one queues
@@ -756,7 +795,9 @@ impl Drop for WifiLink {
         self.waiting.clear();
         self.tx = None;
         self.wake();
-        unsafe { close(self.wake_fd) };
+        if let Some(fd) = self.wake_fd {
+            unsafe { close(fd) };
+        }
         // The worker unregisters its agent and closes the bus on the way
         // out; nobody waits for that here.
         self.worker.take();
@@ -827,7 +868,7 @@ struct InFlight {
     kind: AsyncKind,
 }
 
-fn notify(tx: &Sender<WifiEvent>, ev: WifiEvent) {
+pub(super) fn notify(tx: &Sender<WifiEvent>, ev: WifiEvent) {
     let _ = tx.send(ev);
     SignalToUI::set_ui_signal();
 }
@@ -1575,7 +1616,7 @@ impl Worker {
             .method(IWD_NAME, ROOT_PATH, IFACE_OBJECT_MANAGER, c"GetManagedObjects")
             .and_then(|m| self.call(m, CALL_TIMEOUT_US))?;
         let objects = reply.read_managed_objects()?;
-        let mut snap = WifiSnapshot::default();
+        let mut snap = WifiSnapshot { can_power: true, ..Default::default() };
 
         // The Wi-Fi device: the one with a Station interface if any, else
         // the first Device (powered off, or not in station mode).
@@ -2411,6 +2452,20 @@ impl WifiUi {
                 };
                 None
             }
+            Security::Unsupported => {
+                self.phase = WifiPhase::Notice {
+                    text: "WEP, WPA/TKIP and Enterprise networks are not supported".into(),
+                    error: true,
+                };
+                None
+            }
+            Security::OutOfRange => {
+                self.phase = WifiPhase::Notice {
+                    text: format!("{} is saved, but not in range", net.name),
+                    error: true,
+                };
+                None
+            }
             Security::Unknown => {
                 self.phase = WifiPhase::Notice {
                     text: "Unknown network security".into(),
@@ -2541,9 +2596,13 @@ impl WifiUi {
         }
     }
 
+    /// Making the radio an access point takes the same hold on it as its switch.
+    pub fn hotspot_shown(&self) -> bool {
+        self.have_snapshot && self.snapshot.unavailable.is_none() && self.snapshot.can_power
+    }
+
     pub fn hotspot_usable(&self) -> bool {
-        self.snapshot.unavailable.is_none()
-            && self.have_snapshot
+        self.hotspot_shown()
             && (self.snapshot.hotspot.capability == hotspot::Capability::Available
                 || self.snapshot.hotspot.ap_mode)
     }
@@ -2601,6 +2660,9 @@ impl WifiUi {
             s.device.as_deref().unwrap_or("-"),
             s.agent
         );
+        if !s.can_power {
+            out.push_str(" no_switch");
+        }
         if !self.have_snapshot {
             out.push_str(" waiting");
         }
@@ -2622,6 +2684,7 @@ impl WifiUi {
         }
         let h = &s.hotspot;
         match &h.capability {
+            _ if !self.hotspot_shown() => {}
             hotspot::Capability::Available => out.push_str(&format!(
                 " hotspot={} ssid=\"{}\" clients={}",
                 if h.started { "on" } else if h.ap_mode { "starting" } else { "off" },

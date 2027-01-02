@@ -49,6 +49,9 @@ fn documents_belong_to_the_realm_that_made_them() {
         "docs.every(d => d instanceof w.Document && !(d instanceof Document))",
         "made.xml instanceof w.XMLDocument",
         "made.html.body instanceof w.HTMLBodyElement",
+        "made.unsafe.URL === 'about:blank' && made.unsafe.baseURI === 'about:blank'",
+        "Document.parseHTMLUnsafe(source).documentURI === 'about:blank'",
+        "(() => { try { made.unsafe.open('', '', ''); } catch (e) { return e.name === 'InvalidAccessError'; } })()",
         "made.html.createElement('div') instanceof w.HTMLDivElement",
         "docs.every(d => d.createRange() instanceof w.Range)",
         "docs.every(d => d.implementation instanceof w.DOMImplementation)",
@@ -62,6 +65,113 @@ fn documents_belong_to_the_realm_that_made_them() {
         "new DOMParser().parseFromString(source, 'text/html') instanceof Document",
         "w.eval('parent.document.implementation.createHTMLDocument()') instanceof Document",
     ]);
+}
+
+#[test]
+fn fragment_context_keeps_mathml_integration_points_and_html_namespaces() {
+    let mut page = page();
+    eval(&mut page, r#"const math = 'http://www.w3.org/1998/Math/MathML', html = 'http://www.w3.org/1999/xhtml';
+        const el = document.createElementNS(math, 'annotation-xml');
+        el.innerHTML = '<style><img></style>'"#);
+    all_true(&mut page, &["el.childNodes.length === 2", "el.firstChild.namespaceURI === math", "el.lastChild.namespaceURI === html"]);
+    eval(&mut page, r#"el.setAttribute('encoding','TEXT/HTML'); el.innerHTML = '<style><img></style>';
+        const root = document.implementation.createDocument(null, 'root').documentElement;
+        root.setHTMLUnsafe('<div><br><span>child')"#);
+    all_true(&mut page, &[
+        "el.childNodes.length === 1 && el.firstChild.namespaceURI === html",
+        "el.firstChild.textContent === '<img>'",
+        "root.firstChild.namespaceURI === html",
+        r#"root.innerHTML === '<div xmlns="http://www.w3.org/1999/xhtml"><br /><span>child</span></div>'"#,
+    ]);
+}
+
+#[test]
+fn template_fragment_attributes_reflect_without_changing_inert_contents() {
+    let mut page = page();
+    eval(&mut page, "var t = document.createElement('template'); t.innerHTML = '<script>window.seen=1</script>'; \
+        t.htmlFor = 'marker'; t.setAttribute('sanitize', 'unsafe'); document.body.append(t)");
+    all_true(&mut page, &[
+        "t.getAttribute('for') === 'marker' && t.sanitize === 'unsafe'",
+        "t.content.firstChild.localName === 'script' && window.seen === undefined",
+    ]);
+}
+
+#[test]
+fn document_phase_promises_have_stable_identity_and_follow_readiness_events() {
+    let mut page = page();
+    eval(&mut page, r#"var d = w.document, original = d.loaded, steps = [];
+        d.open();
+        const parsed = d.parsed, content = d.contentLoaded, loaded = d.loaded;
+        d.addEventListener('readystatechange', () => steps.push(d.readyState));
+        d.addEventListener('DOMContentLoaded', () => steps.push('dcl'));
+        w.addEventListener('load', () => steps.push('load'));
+        parsed.then(() => steps.push('parsed'));
+        content.then(() => steps.push('content'));
+        loaded.then(() => steps.push('loaded'))"#);
+    page.collect_garbage();
+    all_true(&mut page, &["original !== loaded", "loaded instanceof w.Promise", "steps.length === 0"]);
+    eval(&mut page, "d.close()");
+    assert_eq!(eval(&mut page, "steps.join()"), "interactive,parsed,dcl,content,complete,loaded,load");
+    all_true(&mut page, &["d.parsed === parsed", "d.contentLoaded === content", "d.loaded === loaded"]);
+}
+
+#[test]
+fn reopening_during_dom_content_loaded_settles_only_the_original_content_promise() {
+    let mut page = page();
+    eval(&mut page, r#"var d = w.document, log = [];
+        d.open();
+        d.loaded.then(() => log.push('stale'));
+        d.contentLoaded.then(() => log.push('original'));
+        d.addEventListener('DOMContentLoaded', () => {
+            d.open();
+            d.parsed.then(() => log.push('parsed'));
+            d.contentLoaded.then(() => log.push('content'));
+            d.loaded.then(() => log.push('loaded'));
+        });
+        d.close()"#);
+    assert_eq!(eval(&mut page, "[d.readyState, ...log].join()"), "loading,original");
+    eval(&mut page, "d.close()");
+    assert_eq!(eval(&mut page, "log.join()"), "original,parsed,content,loaded");
+}
+
+#[test]
+fn opening_a_document_resets_its_mode_but_keeps_its_window() {
+    let mut page = page();
+    eval(&mut page, "var d = w.document, bar = w.locationbar, initial = d.compatMode; d.open()");
+    all_true(&mut page, &[
+        "initial === 'BackCompat' && d.compatMode === 'CSS1Compat'",
+        "bar === w.locationbar && bar instanceof w.BarProp && !(bar instanceof BarProp)",
+        "d.URL === document.URL",
+    ]);
+    eval(&mut page, "d.write('<p>new'); d.close()");
+    all_true(&mut page, &["d.compatMode === 'BackCompat'", "w.document === d && d.body.textContent === 'new'"]);
+}
+
+#[test]
+fn closing_a_written_frame_finishes_only_its_current_parser() {
+    let mut page = page();
+    eval(&mut page, "var d = w.document, order = [];
+        f.addEventListener('load', () => order.push('frame:' + d.body.textContent));
+        d.open(); d.write('discarded'); d.close();
+        d.open(); d.write('kept');
+        d.addEventListener('readystatechange', () => order.push(d.readyState));
+        d.addEventListener('DOMContentLoaded', () => order.push('parsed'));
+        w.addEventListener('load', () => order.push('window'));
+        d.close(); d.close()");
+    assert_eq!(eval(&mut page, "order.join()"), "interactive,parsed,complete,window,frame:kept");
+}
+
+#[test]
+fn reopening_a_frame_from_its_load_listener_does_not_repeat_the_event() {
+    let mut page = page();
+    eval(&mut page, "var d = w.document, calls = 0;
+        f.onload = () => {
+            if (++calls === 1) { d.open(); d.write('replacement'); d.close(); }
+        };
+        d.open(); d.write('original'); d.close()");
+    assert_eq!(eval(&mut page, "[calls, d.readyState, d.body.textContent].join()"), "1,complete,replacement");
+    eval(&mut page, "d.open(); d.write('later'); d.close()");
+    assert_eq!(eval(&mut page, "[calls, d.body.textContent].join()"), "2,later");
 }
 
 #[test]
@@ -120,8 +230,15 @@ fn static_node_list_length_comes_from_the_prototype() {
         "w.document.querySelectorAll('body') instanceof w.NodeList && w.document.querySelectorAll('body').length === 1",
         "(() => { const l = list(); Object.setPrototypeOf(l, { get length() { return 2 } }); return l.length === 2 && last(l) === -1 })()",
     ]);
-    eval(&mut page, "var held = list(); Object.defineProperty(NodeList.prototype, 'length', { get() { return 2 } })");
-    all_true(&mut page, &["held.length === 2 && last(held) === -1", "held[3].tagName === 'I'"]);
+    eval(&mut page, "var held = list(), read = o => o.length");
+    all_true(&mut page, &[
+        "Array.from({length: 100}, () => read(held)).every(x => x === 4)",
+        "(() => { const live = document.createElement('p').childNodes; return read(live) === 0 })()",
+        "(() => { const l = list(); read(l); Object.defineProperty(l, 'length', {get: () => 1}); return read(l) === 1 })()",
+        "(() => { const l = list(); read(l); Object.setPrototypeOf(l, {get length() { return 7 }}); return read(l) === 7 })()",
+    ]);
+    eval(&mut page, "Object.defineProperty(NodeList.prototype, 'length', { get() { return 2 } })");
+    all_true(&mut page, &["read(held) === 2", "held.length === 2 && last(held) === -1", "held[3].tagName === 'I'"]);
 }
 
 #[test]

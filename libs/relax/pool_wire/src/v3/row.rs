@@ -1,18 +1,26 @@
-//! FNS: per function columns, [`FN_ROWS`] rows to a block. A block starts with where its first
-//! row's edges and lines are (u64 each); the columns follow, each stored a byte plane at a time
-//! (every row's lowest byte, then every row's next), which compresses and still reads one row
-//! without the others. A row's own edge and line offsets are the base plus the lengths before it.
+//! FNS: per function columns, [`FN_ROWS`] rows to a block, each column stored a byte plane at a
+//! time (every row's lowest byte, then every row's next), which compresses and still reads one
+//! row without the others.
 
 use super::*;
 use super::model::{Limits, Verdict};
 
 /// Column widths: node, name, class, tier, mode, flags, log2 align, stamp, profile generation,
-/// frame size, entry, place, record length, code length, unwind length, edge length, line length.
-const COLUMNS: [usize; 17] = [4, 4, 1, 1, 1, 1, 1, 2, 8, 4, 4, 8, 4, 4, 4, 4, 4];
-const ROW_LEN: usize = 59;
-const BASES: usize = 16;
-const EDGE_LEN: usize = 15;
-const LINE_LEN: usize = 16;
+/// frame size, entry, place, record length, code length, unwind length, edge offset and length,
+/// line offset and length.
+const COLUMNS: [usize; 19] = [4, 4, 1, 1, 1, 1, 1, 2, 8, 4, 4, 8, 4, 4, 4, 8, 4, 8, 4];
+const ROW_LEN: usize = 75;
+/// Where each column starts in a block of one row.
+const STARTS: [usize; COLUMNS.len()] = {
+    let (mut starts, mut c) = ([0; COLUMNS.len()], 1);
+    while c < COLUMNS.len() {
+        starts[c] = starts[c - 1] + COLUMNS[c - 1];
+        c += 1;
+    }
+    starts
+};
+/// The first column after those of the place.
+const SPANS: usize = 15;
 
 const ABSENT: u64 = 0;
 const ALIAS: u64 = 1;
@@ -43,29 +51,27 @@ pub struct FnRow {
 }
 
 /// The decoded length of a block of `rows` rows.
-pub(super) const fn block_len(rows: usize) -> usize { BASES + rows * ROW_LEN }
+pub(super) const fn block_len(rows: usize) -> usize { rows * ROW_LEN }
 
 impl FnRow {
     fn columns(&self) -> Result<[u64; COLUMNS.len()], WireError> {
         let mut c = [0; COLUMNS.len()];
-        (c[0], c[1], c[EDGE_LEN], c[LINE_LEN]) = (self.node.into(), self.name.into(), self.edge_len.into(), self.line_len.into());
+        (c[0], c[1]) = (self.node.into(), self.name.into());
+        c[SPANS..].copy_from_slice(&[self.edge_off, self.edge_len.into(), self.line_off, self.line_len.into()]);
         match self.place {
             FnPlace::Absent => c[2] = ABSENT,
             FnPlace::Alias(target) => (c[2], c[11]) = (ALIAS, target.into()),
             FnPlace::Code { verdict: v, stamp, align, frame_size, entry, offset, record_len, code_len, unwind_len } => {
                 let stamp = u16::try_from(stamp).map_err(|_| WireError::Overflow { field: "stamp index" })?;
-                c[2..EDGE_LEN].copy_from_slice(&[CODE, v.tier as u64, v.mode as u64, v.flags().into(), align.trailing_zeros().into(), stamp.into(),
+                c[2..SPANS].copy_from_slice(&[CODE, v.tier as u64, v.mode as u64, v.flags().into(), align.trailing_zeros().into(), stamp.into(),
                     v.profile_gen, frame_size.into(), entry.into(), offset, record_len.into(), code_len.into(), unwind_len.into()]);
             }
         }
         Ok(c)
     }
 
-    /// Appends a block. The rows' edge and line spans follow each other.
+    /// Appends a block.
     pub(super) fn encode_block(rows: &[FnRow], w: &mut Vec<u8>) -> Result<(), WireError> {
-        let Some(first) = rows.first() else { return Err(WireError::Invalid { field: "function block" }) };
-        w.put_u64(first.edge_off)?;
-        w.put_u64(first.line_off)?;
         let columns = rows.iter().map(FnRow::columns).collect::<Result<Vec<_>, _>>()?;
         for (c, width) in COLUMNS.into_iter().enumerate() {
             for byte in 0..width {
@@ -78,21 +84,8 @@ impl FnRow {
     /// Row `i` of a decoded block of `rows` rows.
     pub(super) fn decode(block: &[u8], rows: usize, i: usize, limits: &Limits) -> Result<Self, WireError> {
         require(block.len() == block_len(rows) && i < rows, "function row")?;
-        let mut at = BASES;
-        let mut starts = [0; COLUMNS.len()];
-        for (start, width) in starts.iter_mut().zip(COLUMNS) {
-            *start = at;
-            at += width * rows;
-        }
-        let get = |c: usize, i: usize| (0..COLUMNS[c]).fold(0u64, |v, byte| v | u64::from(block[starts[c] + byte * rows + i]) << (8 * byte));
-        let mut bases = WireReader::new(block);
-        // The lengths before row `i`, a plane at a time: 1,023 of 32 bits never wrap 64.
-        let offset = |base: u64, c: usize| {
-            let sum = (0..COLUMNS[c]).map(|byte| block[starts[c] + byte * rows..][..i].iter().map(|&b| u64::from(b)).sum::<u64>() << (8 * byte)).sum::<u64>();
-            base.checked_add(sum).ok_or(WireError::Overflow { field: "function span" })
-        };
-        let (edge_off, line_off) = (offset(bases.u64()?, EDGE_LEN)?, offset(bases.u64()?, LINE_LEN)?);
-        let c: [u64; COLUMNS.len()] = core::array::from_fn(|c| get(c, i));
+        let get = |c: usize| (0..COLUMNS[c]).fold(0u64, |v, byte| v | u64::from(block[(STARTS[c] + byte) * rows + i]) << (8 * byte));
+        let c: [u64; COLUMNS.len()] = core::array::from_fn(get);
         let place = match c[2] {
             ABSENT => FnPlace::Absent,
             ALIAS => FnPlace::Alias(below(c[11], limits.fns, "alias target")?),
@@ -104,10 +97,10 @@ impl FnRow {
             }
             tag => return Err(WireError::UnknownTag { field: "function class", tag }),
         };
-        let row = FnRow { node: below(c[0], limits.nodes, "identity node")?, name: below(c[1], limits.strings, "function name")?, place, edge_off,
-            edge_len: c[EDGE_LEN] as u32, line_off, line_len: c[LINE_LEN] as u32 };
-        // The columns a class does not use are zero.
-        require(row.columns()? == c, "function row")?;
+        let row = FnRow { node: below(c[0], limits.nodes, "identity node")?, name: below(c[1], limits.strings, "function name")?, place,
+            edge_off: c[SPANS], edge_len: c[SPANS + 1] as u32, line_off: c[SPANS + 2], line_len: c[SPANS + 3] as u32 };
+        // The columns a class does not use are zero. Code uses them all.
+        require(c[2] == CODE || row.columns()? == c, "function row")?;
         Ok(row)
     }
 }

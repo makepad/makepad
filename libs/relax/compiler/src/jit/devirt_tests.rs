@@ -1,5 +1,5 @@
 use super::*;
-use relax_backend::rir::{Block, Callee, Cls, Func, Inst, Term};
+use relax_backend::rir::{BlockBuf, Callee, Cls, Func, Inst, Term};
 
 #[test]
 fn a_site_keeps_four_targets_and_the_frequent_ones_are_chosen() {
@@ -31,10 +31,10 @@ fn a_full_site_is_no_longer_recorded_into() {
     let keys: Vec<IcKey> = indirect_sites(&f).iter().map(|x| x.2).collect();
     ic_instrument(&mut f, &keys, sites, relax_backend::rir::Sym::new(1));
     f.verify().unwrap();
-    let calls = f.blocks.iter().filter(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Indirect(_), ..)))).count();
+    let calls = f.blocks.iter().filter(|b| matches!(b.insts.last().and_then(|i| f.ops.as_call(i)), Some(relax_backend::rir::CallRef { callee: Callee::Indirect(_), .. }))).count();
     assert_eq!((calls, indirect_sites(&f).len()), (1, 2), "the invoked call still ends its block: {}", f.dump());
-    assert!(f.blocks.iter().any(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Indirect(_), ..))) && matches!(b.term, Term::Invoke(1, 2))), "with its edges: {}", f.dump());
-    assert_eq!(f.blocks.iter().filter(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Host(_), ..)))).map(|b| b.count).collect::<Vec<_>>(), vec![0.0, 0.0], "the record blocks are cold");
+    assert!(f.blocks.iter().any(|b| matches!(b.insts.last().and_then(|i| f.ops.as_call(i)), Some(relax_backend::rir::CallRef { callee: Callee::Indirect(_), .. })) && matches!(b.term, Term::Invoke(1, 2))), "with its edges: {}", f.dump());
+    assert_eq!(f.blocks.iter().filter(|b| matches!(b.insts.last().and_then(|i| f.ops.as_call(i)), Some(relax_backend::rir::CallRef { callee: Callee::Host(_), .. }))).map(|b| b.count()).collect::<Vec<_>>(), vec![0.0, 0.0], "the record blocks are cold");
 }
 
 /// `f(p, x)`: block 0 calls `p(x)` twice (the second as an invoke), block 1 returns the second
@@ -42,21 +42,21 @@ fn a_full_site_is_no_longer_recorded_into() {
 fn caller() -> Func {
     let mut f = Func::new("caller".into(), 0);
     let (p, x, a, b) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, x];
-    f.rets = vec![Cls::I];
-    let insts = vec![Inst::Call(Callee::Indirect(p), vec![x], vec![a]), Inst::Mov(x, a), Inst::Call(Callee::Indirect(p), vec![x], vec![b])];
-    f.blocks.push(Block { pos: vec![7; 3], insts, term: Term::Invoke(1, 2), term_pos: 7, count: 100.0 });
-    f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Ret(vec![b]), term_pos: 8, count: 100.0 });
-    f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Resume, term_pos: 9, count: 0.0 });
+    f.params = vec![p.into(), x.into()];
+    f.set_rets([Cls::I]);
+    let insts = vec![f.ops.call(Callee::Indirect(p), [x], [a]), Inst::Mov(x, a), f.ops.call(Callee::Indirect(p), [x], [b])];
+    f.blocks.push(BlockBuf { pos: vec![7; 3], insts, term: Term::Invoke(1, 2), term_pos: 7, count: 100.0 });
+    f.blocks.push(BlockBuf { pos: vec![], insts: vec![], term: Term::Ret1(b), term_pos: 8, count: 100.0 });
+    f.blocks.push(BlockBuf { pos: vec![], insts: vec![], term: Term::Resume, term_pos: 9, count: 0.0 });
     f
 }
 
 fn callee(params: &[Cls], ret: Cls) -> Func {
     let mut f = Func::new("callee".into(), 0);
-    f.params = params.iter().map(|&c| f.vreg(c)).collect();
-    f.rets = vec![ret];
+    f.params = params.iter().map(|&c| f.vreg(c).into()).collect();
+    f.set_rets([ret]);
     let r = f.vreg(ret);
-    f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Ret(vec![r]), term_pos: 0, count: -1.0 });
+    f.blocks.push(BlockBuf { pos: vec![], insts: vec![], term: Term::Ret1(r), term_pos: 0, count: -1.0 });
     f
 }
 
@@ -68,7 +68,7 @@ fn a_guarded_site_keeps_the_original_call_and_its_edges() {
     let (good, other_class, large) = (callee(&[Cls::I], Cls::I), callee(&[Cls::F64], Cls::I), {
         let mut g = callee(&[Cls::I], Cls::I);
         let v = g.vreg(Cls::I);
-        g.blocks[0].insts = vec![Inst::Iconst(v, 0); DEVIRT_MAX_INSTS];
+        g.blocks.at_mut(0).set_insts(vec![Inst::Iconst(v, 0); DEVIRT_MAX_INSTS], 0);
         g
     });
     let body = |c: u32| match c { 1 | 2 => Some(&good), 3 => Some(&other_class), 4 => Some(&large), _ => None };
@@ -77,9 +77,9 @@ fn a_guarded_site_keeps_the_original_call_and_its_edges() {
     f.verify().unwrap();
     assert_eq!(guarded, vec![1, 2, 1, 2], "another class, too large, and no body: no arm");
     let calls: Vec<(Option<u32>, bool, f32)> = f.blocks.iter().filter_map(|b| match b.insts.last() {
-        Some(Inst::Call(c, args, _)) => {
+        _ if let Some(relax_backend::rir::CallRef { callee: c, args, .. }) = b.insts.last().and_then(|i| f.ops.as_call(i)) => {
             assert_eq!(args.len(), 1);
-            Some((match c { Callee::Fn(s) => Some(*s), _ => None }, matches!(b.term, Term::Invoke(1, 2)), b.count))
+            Some((match c { Callee::Fn(s) => Some(s), _ => None }, matches!(b.term, Term::Invoke(1, 2)), b.count()))
         }
         _ => None,
     }).collect();
@@ -90,9 +90,18 @@ fn a_guarded_site_keeps_the_original_call_and_its_edges() {
     assert_eq!(counts(Some(1)), vec![60.0, 60.0], "{calls:?}");
     // the same under the hint: the large body is admitted
     let mut f = caller();
-    f.hints = relax_base::hints::RelaxHints::DEVIRT;
+    f.aux_mut().hints = relax_base::hints::RelaxHints::DEVIRT;
     assert_eq!(devirt_rewrite(&mut f, &plan[..1], &body), vec![1, 4, 2]);
     f.verify().unwrap();
+    // a target another call passes a result buffer to gets one from its arm too, no other does
+    let mut f = caller();
+    let known = f.ops.call_with(Callee::Fn(2), relax_backend::rir::CALL_SRET, &[f.params[1].vreg], &[]);
+    f.blocks.at_mut(1).push(known, 8);
+    devirt_rewrite(&mut f, &plan, &body);
+    let mut flags: Vec<_> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| f.ops.as_call(i)).map(|c| (c.slot(), c.sret())).collect();
+    flags.sort_unstable();
+    flags.dedup();
+    assert_eq!(flags, [(None, false), (Some(1), false), (Some(2), true)]);
     let mut untouched = caller();
     assert!(devirt_rewrite(&mut untouched, &plan, &|_| None).is_empty());
     assert_eq!(untouched.blocks.len(), 3, "no target with a body: no change");

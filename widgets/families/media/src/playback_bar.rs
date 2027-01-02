@@ -867,10 +867,10 @@ impl Widget for PlaybackBar {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_position) || method == live_id!(set_duration) {
+        if method == id!(set_position) || method == id!(set_duration) {
             if let Some(args_obj) = args.as_object() {
                 if let Some(seconds) = vm.vec_value_trap(args_obj, 0).as_f64() {
-                    if method == live_id!(set_position) {
+                    if method == id!(set_position) {
                         vm.with_cx_mut(|cx| self.set_position(cx, seconds));
                     } else {
                         vm.with_cx_mut(|cx| self.set_duration(cx, seconds));
@@ -879,10 +879,10 @@ impl Widget for PlaybackBar {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(position) {
+        if method == id!(position) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.position));
         }
-        if method == live_id!(duration) {
+        if method == id!(duration) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.duration));
         }
         ScriptAsyncResult::MethodNotFound

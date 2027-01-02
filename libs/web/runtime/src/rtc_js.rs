@@ -19,7 +19,7 @@
 
 use crate::events_js::{dispatch, LiveEvent};
 use crate::fetch_js::Capability;
-use crate::js_host::{field, member, set_slot, host_parts, with_host, HostClass, WebHost};
+use crate::js_host::{member, set_slot, host_parts, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use crate::RuntimeEvent;
 use makepad_js::error::{JsException, JsResult};
@@ -358,10 +358,7 @@ pub(crate) fn fire(cx: &mut JsContext, target: ObjId, kind: &str, class: &str, f
         cx.root(ev);
         if let Some(o) = ev.as_obj() {
             with_host(cx, |vm, h| {
-                for (k, v) in fields {
-                    // `MessageEvent` is not of this module, and has its attributes as own properties.
-                    if class == "MessageEvent" { field(vm, o, k, *v); } else { set_slot(vm, h, o, k, *v); }
-                }
+                for (k, v) in fields { set_slot(vm, h, o, k, *v); }
                 Ok(())
             })?;
         }

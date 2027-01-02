@@ -306,7 +306,7 @@ fn round7_named_array_length_requires_ctfe_provider() {
     assert_eq!(prog.def(def_id).kind, DefKind::AnonConst);
     assert!(alias.args.is_empty());
     let result = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def_id, tcx.tys.list(alias.args));
-    assert_eq!(result.map(|v| v.try_to_leaf().unwrap().to_bits(8)), Ok(40));
+    assert_eq!(result.map(|v| v.try_to_leaf(&tcx.tys).unwrap().to_bits(8)), Ok(40));
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn round39_field_view_failed_instantiation_is_unknown() {
     assert!(concrete.errors.is_empty(), "{:?}", concrete.errors);
     let summary = crate::borrowck::field_views::summaries(&fenv, def, &[tcx.tys.u8_], 0);
     assert_eq!(summary.len(), 1);
-    assert!(matches!(&summary[0], crate::borrowck::field_views::Summary::Parts(parts) if parts.len() == 1 && parts[0].1));
+    assert!(matches!(&summary[0], crate::borrowck::field_views::Summary::Parts(parts) if parts.len() == 1 && parts.iter().all(|(_, m)| m)));
 }
 
 /// A lowering cycle is reported once, by the check of the declaration that answers for it,

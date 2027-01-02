@@ -613,7 +613,12 @@ impl JsContext<'_> {
     pub(crate) fn mop_get_own_prop(&mut self, obj: ObjId, key: Atom) -> JsResult<Option<PropDesc>> {
         if self.vm.is_module_ns(obj) { return crate::module::ns_get_own_prop(self, obj, key); }
         if self.vm.is_proxy(obj) { return proxy::proxy_get_own_prop(self, obj, key); }
-        Ok(self.vm.get_own(obj, key).map(|(slot, flags)| PropDesc::from_slot(slot, flags)))
+        let mut own = self.vm.get_own(obj, key);
+        if matches!(own, Some((SlotValue::Accessor { .. }, flags)) if flags.0 & crate::PropFlags::LAZY_DATA != 0) {
+            self.get_prop(obj, key, JsValue::from_obj(obj))?;
+            own = self.vm.get_own(obj, key);
+        }
+        Ok(own.map(|(slot, flags)| PropDesc::from_slot(slot, flags)))
     }
 
     pub(crate) fn mop_define_own_prop(&mut self, obj: ObjId, key: Atom, desc: PropDesc) -> JsResult<bool> {

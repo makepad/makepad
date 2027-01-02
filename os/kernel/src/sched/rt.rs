@@ -32,7 +32,7 @@ use crate::arch::x86_64::idt::VEC_RESCHEDULE;
 use crate::arch::x86_64::percpu::{self, cpu, cpu_local};
 use crate::arch::x86_64::smp;
 use crate::arch::x86_64::watchdog::X64Watchdog;
-use crate::arch::x86_64::{apic, cli, rdmsr, reload_cr3, sti, sti_hlt, wrmsr, RankedKLock, MSR_FS_BASE};
+use crate::arch::x86_64::{apic, cli, cpu_power, rdmsr, reload_cr3, sti, sti_hlt, wrmsr, RankedKLock, MSR_FS_BASE};
 use crate::arch::x86_64::time::monotonic_ns;
 use crate::dev::serial::RawWriter;
 use crate::kexec;
@@ -476,6 +476,7 @@ fn run_hard_rt(core: u32) {
         core::hint::spin_loop();
     }
     cli();
+    cpu_power::set_hard_rt(true);
     ctl.ipi_at_start.store(c.ipi_received.load(Ordering::Acquire), Ordering::Release);
     c.runtime_state.store(CpuRuntimeState::HardRt as u8, Ordering::Release);
     let start = poll_bounded(monotonic_ns, HANDOFF_NS, HANDOFF_ITERS, || {
@@ -504,6 +505,7 @@ fn run_hard_rt(core: u32) {
     c.role.store(CoreRole::OsJit as u8, Ordering::SeqCst);
     settle_shootdowns();
     reload_cr3();
+    cpu_power::set_hard_rt(false);
     c.rt_stop_requested.store(false, Ordering::Relaxed);
     c.rt_paired_sibling.store(RT_NO_CORE, Ordering::Relaxed);
     c.rt_owner_handle.store(0, Ordering::Relaxed);

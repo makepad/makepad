@@ -68,7 +68,7 @@ impl VarianceExtractor<'_> {
                 GenericArg::Lifetime(r) => self.region(r, xform(v, V::Inv)),
                 GenericArg::Const(c) => self.constant(c, xform(v, V::Inv)),
             } },
-            ConstKind::Value(value) => if let ValTreeKind::Branch(cs) = value.valtree.kind() {
+            ConstKind::Value(value) => if let ValTreeKind::Branch(cs) = value.valtree.kind(&self.tcx.tys) {
                 for &c in cs.iter() { self.constant(c, v); }
             },
             ConstKind::Param(_) | ConstKind::Infer(_) | ConstKind::Bound(..) | ConstKind::Placeholder(_) | ConstKind::Error => {}

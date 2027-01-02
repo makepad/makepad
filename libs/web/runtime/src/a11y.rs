@@ -224,11 +224,11 @@ impl A11yState {
         }
         self.network_log.push_back(AiNetworkEntry {
             id,
-            method,
+            method: method.into(),
             url,
-            resource_kind,
+            resource_kind: resource_kind.into(),
             status,
-            mime,
+            mime: mime.into(),
             bytes,
             duration_ms,
             error,
@@ -241,7 +241,7 @@ impl A11yState {
             .map(|p| AiSecurityNotice::PermissionPromptPending {
                 prompt_id: p.prompt_id,
                 kind: p.kind.clone(),
-                origin: sanitize_untrusted(&p.origin, 160),
+                origin: sanitize_untrusted(&p.origin, 160).into(),
             })
             .collect()
     }
@@ -657,7 +657,7 @@ impl PageSession {
             for n in dom.descendants(self.host.page.doc) {
                 if let Some(kind) = detect_captcha_node(dom, n) {
                     security_notices.push(AiSecurityNotice::CaptchaDetected {
-                        kind: kind.to_string(),
+                        kind: kind.into(),
                         container_ref: self.host.lookup_ref(n),
                         message: format!("CAPTCHA / anti-bot challenge ({kind}) detected; human interaction required"),
                     });

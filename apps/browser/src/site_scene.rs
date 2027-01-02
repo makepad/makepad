@@ -70,48 +70,12 @@ impl NativeTab {
 }
 
 impl NativeBackend {
-    pub(crate) fn wheel_coalescing(&self) -> wt::input::WheelCoalescing {
+    /// What wheels at `at` (surface points) can be summed. A child surface there has axes and a
+    /// placement of its own.
+    pub(crate) fn wheel_coalescing(&self, surface: &WebSurface, at: wt::Point) -> wt::input::WheelCoalescing {
         use wt::input::WheelCoalescing::Separate;
-        // Before hit testing we don't know the child's axes or placement.
-        self.active.and_then(|id| self.tabs.get(&id)).filter(|tab| tab.embedded.is_empty())
+        self.active.and_then(|id| self.tabs.get(&id)).filter(|tab| tab.embedded.is_empty() || surface.hit_surface(at).is_none())
             .map_or(Separate, NativeTab::wheel_coalescing)
-    }
-
-    /// The shown tab, with a wheel at `at` by `delta` (surface points) in its CSS px, when its
-    /// compositor may place the wheel by itself: no resize is pending, and no child surface,
-    /// listener transaction or wheel the site has not taken in yet is ahead of it.
-    fn own_wheel(&self, surface: &WebSurface, at: wt::Point, delta: wt::Point) -> Option<(&NativeTab, wt::Point, wt::Point)> {
-        let tab = self.tabs.get(&self.active?)?;
-        let waiting = tab.latest_frame.as_ref().is_some_and(|f| surface.compositor().pending_wheel_seq > f.ack_wheel_seq);
-        if waiting || tab.resize_pending() || surface.hit_surface(at).is_some() { return None; }
-        let (at, delta) = (wt::Point::new(at.x / tab.zoom, at.y / tab.zoom), wt::Point::new(delta.x / tab.zoom, delta.y / tab.zoom));
-        (!surface.compositor().in_wheel_transaction(at)).then_some((tab, at, delta))
-    }
-
-    /// Whether the shown page's compositor scrolls a wheel at `at` by `delta` (surface points)
-    /// by itself, so a smooth glide may carry it over frames: no listener may cancel it, and
-    /// with wheels kept separate only the root moves. Passive listeners hear its notch once.
-    pub(crate) fn may_glide(&self, surface: &WebSurface, at: wt::Point, delta: wt::Point) -> bool {
-        let separate = self.wheel_coalescing() == wt::input::WheelCoalescing::Separate;
-        let Some((tab, at, delta)) = self.own_wheel(surface, at, delta) else { return false };
-        let Some(view) = tab.scene.as_ref().filter(|view| view.shows()) else {
-            return !separate && surface.compositor().can_async_scroll(at.x, at.y, delta.x, delta.y).is_ok();
-        };
-        let plan = view.compositor().plan_wheel(at, delta);
-        !matches!(plan.site, SiteWheel::Decides { .. }) && !plan.moves.is_empty()
-            && (!separate || plan.moves.iter().all(|(port, _)| port.scroll_node == 0))
-    }
-
-    /// Whether a wheel by `delta` lands at `to` as at `from` (surface points): the shown page's
-    /// compositor places it by itself at both, moving the same containers alike, and no listener
-    /// may cancel it at either. Two plans; O(wheel regions + scroll chain) each.
-    pub(crate) fn wheel_lands_alike(&self, surface: &WebSurface, from: wt::Point, to: wt::Point, delta: wt::Point) -> bool {
-        let (Some((tab, from, delta)), Some((_, to, _))) = (self.own_wheel(surface, from, delta), self.own_wheel(surface, to, delta)) else { return false };
-        let Some(view) = tab.scene.as_ref().filter(|view| view.shows()) else {
-            return surface.compositor().wheel_lands_alike(from, to, delta);
-        };
-        let plan = |at| Some(view.compositor().plan_wheel(at, delta)).filter(|plan| !matches!(plan.site, SiteWheel::Decides { .. }));
-        plan(from).is_some_and(|plan_from| plan(to) == Some(plan_from))
     }
 
     /// Create a placement's view before its first scene can arrive.
@@ -179,7 +143,7 @@ impl NativeBackend {
     /// listeners hear `heard` (see [`Self::wheel_step`]). Whether the page draws from a scene.
     /// O(wheel regions + scroll chain), plus a flatten on a move.
     pub(super) fn scene_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, at: wt::Point, delta: wt::Point,
-        dispatch: WheelDispatch, heard: Option<wt::Point>) -> bool {
+        dispatch: WheelDispatch, heard: Option<wt::Point>, act: WheelAct) -> bool {
         let Some(view) = self.tabs.get_mut(&id).and_then(|tab| tab.scene.as_mut()).filter(|view| view.shows()) else { return false };
         let plan = view.compositor_mut().wheel(at, delta);
         let c = surface.compositor_mut();
@@ -187,11 +151,11 @@ impl NativeBackend {
         if matches!(plan.site, SiteWheel::Decides { .. }) { c.fallback_scroll_hits += 1; }
         else if !plan.moves.is_empty() { c.async_scroll_hits += 1; }
         if let Some(heard) = heard.filter(|_| matches!(plan.site, SiteWheel::Observes)) {
-            self.send_wheel(cx, surface, id, None, at, heard, dispatch, None);
+            self.send_wheel(cx, surface, id, None, at, heard, dispatch, None, act);
         }
         if !plan.moves.is_empty() { self.scene_moved(cx, surface, id); }
         if let SiteWheel::Decides { wheel_seq, .. } = plan.site {
-            self.send_wheel(cx, surface, id, Some(wheel_seq), at, delta, dispatch, None);
+            self.send_wheel(cx, surface, id, Some(wheel_seq), at, delta, dispatch, None, act);
         }
         true
     }
@@ -230,7 +194,7 @@ impl NativeBackend {
 
     /// The shown scene's compositor moved a container: the surface draws it there now, and the
     /// site hears where it went.
-    fn scene_moved(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
+    pub(super) fn scene_moved(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
         self.invalidate_parts(id);
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let Some(view) = tab.scene.as_mut() else { return };

@@ -403,19 +403,19 @@ impl MirrorSample {
     /// its textures by name.
     pub(crate) fn bind(&self, cx: &Cx, dv: &mut DrawVars, on: bool) {
         if on {
-            crate::fast_gi::bind_texture(cx, dv, live_id!(mirror_color), &self.colour);
-            crate::fast_gi::bind_texture(cx, dv, live_id!(mirror_depth), &self.depth);
+            crate::fast_gi::bind_texture(cx, dv, id!(mirror_color), &self.colour);
+            crate::fast_gi::bind_texture(cx, dv, id!(mirror_depth), &self.depth);
         }
-        dv.set_uniform(cx, live_id!(mirror_clip), &self.clip.v);
-        dv.set_uniform(cx, live_id!(mirror_unclip), &self.unclip.v);
+        dv.set_uniform(cx, id!(mirror_clip), &self.clip.v);
+        dv.set_uniform(cx, id!(mirror_unclip), &self.unclip.v);
         let on = if on { 1.0 } else { 0.0 };
-        dv.set_uniform(cx, live_id!(mirror_ctl), &[on, self.plane.y, MIRROR_RIPPLE, MIRROR_FLOOR_TOLERANCE]);
+        dv.set_uniform(cx, id!(mirror_ctl), &[on, self.plane.y, MIRROR_RIPPLE, MIRROR_FLOOR_TOLERANCE]);
     }
 }
 
 /// Turns the mixin off in a draw: nothing is sampled.
 pub(crate) fn unbind(cx: &Cx, dv: &mut DrawVars) {
-    dv.set_uniform(cx, live_id!(mirror_ctl), &[0.0, 0.0, MIRROR_RIPPLE, 0.0]);
+    dv.set_uniform(cx, id!(mirror_ctl), &[0.0, 0.0, MIRROR_RIPPLE, 0.0]);
 }
 
 /// The mirror's targets and the pass drawing into them.

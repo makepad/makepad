@@ -7,6 +7,7 @@ use crate::prop_id::PropId;
 use crate::shorthand::{ident_in, ident_tok, keyword_tokens, trim, Longhand};
 use crate::tokenizer::{quoted_string, tokenize, Token};
 use crate::values::{comp_ident, components, split_components, LengthCtx};
+use makepad_compact_str::CompactStr;
 
 #[path = "subgrid_cssom.rs"]
 mod subgrid_cssom;
@@ -73,7 +74,7 @@ fn push_names_tokens(names: &[String], out: &mut Vec<Token>) {
         if i > 0 {
             out.push(Token::Whitespace);
         }
-        out.push(Token::Ident(n.clone()));
+        out.push(Token::Ident(n.as_str().into()));
     }
     out.push(Token::RightBracket);
 }
@@ -371,7 +372,7 @@ pub(crate) fn expand_grid_lanes(value: &[Token], out: &mut Vec<Longhand>) -> boo
         return false;
     }
     let none = ident_tok("none");
-    let (mut areas, mut tracks, mut dir): (Option<String>, Vec<&[Token]>, Vec<&[Token]>) = (None, Vec::new(), Vec::new());
+    let (mut areas, mut tracks, mut dir): (Option<CompactStr>, Vec<&[Token]>, Vec<&[Token]>) = (None, Vec::new(), Vec::new());
     let (mut seen, mut last) = ([false; 3], usize::MAX);
     if !ident_in(v, &["none"]) {
         for c in &comps {
@@ -410,7 +411,7 @@ pub(crate) fn expand_grid_lanes(value: &[Token], out: &mut Vec<Longhand>) -> boo
     let areas = match areas {
         None => none.clone(),
         Some(s) if row => {
-            let strings: Vec<Vec<Token>> = area_cells(&s).into_iter().map(|c| vec![Token::String(c.to_owned())]).collect();
+            let strings: Vec<Vec<Token>> = area_cells(&s).into_iter().map(|c| vec![Token::String(c.into())]).collect();
             strings.join(&Token::Whitespace)
         }
         Some(s) => vec![Token::String(s)],
@@ -427,7 +428,7 @@ pub(crate) fn format_grid_lanes_shorthand(cols: &str, rows: &str, areas: &str, d
     let tracks = if row { rows } else { cols };
     let mut parts = Vec::new();
     if areas != "none" {
-        let strings: Vec<String> = tokenize(areas)
+        let strings: Vec<CompactStr> = tokenize(areas)
             .into_iter()
             .filter_map(|t| if let Token::String(s) = t { Some(s) } else { None })
             .collect();

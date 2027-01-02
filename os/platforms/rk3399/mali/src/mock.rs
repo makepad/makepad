@@ -4,9 +4,9 @@
 //! When a job chain is kicked via `JS_COMMAND_NEXT = START`, `MockMaliHw`:
 //! 1. Reads `AS_TRANSTAB` and walks the real 4-level LPAE page tables in simulated physical RAM.
 //! 2. Verifies `PTE_AP_READ` / `PTE_AP_WRITE` permissions (raising real `0xC0..0xCB` MMU faults).
-//! 3. Executes `JOB_TYPE_WRITE_VALUE` (`ZERO`) directly into simulated RAM.
-//! 4. Executes `JOB_TYPE_FRAGMENT` (validating MFBD tag + `MfbdColorTarget` clear writeback into RAM).
-//! 5. Validates `JOB_TYPE_VERTEX` -> `JOB_TYPE_TILER` dependency ordering and descriptor pointers.
+//! 3. Executes write-value jobs (`Zero`) directly into simulated RAM.
+//! 4. Executes fragment jobs (validating MFBD tag + `MfbdColorTarget` clear writeback into RAM).
+//! 5. Validates vertex -> tiler job dependency ordering and descriptor pointers.
 
 use alloc::collections::BTreeMap;
 extern crate std;
@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::desc::{
-    IndexType, JobHeader, JobType, WriteValueType, FBD_TAG_MFBD,
+    IndexType, JobHeader, JobType, MidgardTiler, WriteValueType, FBD_TAG_MFBD,
 };
 use crate::mmu::{
     va_indices, PAGE_MASK, PAGE_SIZE, PA_MASK, PTE_AP_READ, PTE_AP_WRITE, PTE_TYPE_PAGE,
@@ -202,6 +202,17 @@ impl MockState {
             return Err(0xCB); // L3 permission fault
         }
         Ok((leaf & PA_MASK) | (gpu_va & !PAGE_MASK))
+    }
+
+    /// The bins' headers fit before the polygon list body and their first blocks inside it.
+    fn polygon_list_holds_its_bins(&self, mfbd_pa: u64) -> bool {
+        let ram = self.ram.lock().unwrap();
+        let word = |at| ram.read_u32_pa(mfbd_pa + at).unwrap_or(0);
+        let long = |at| ram.read_u64_pa(mfbd_pa + at).unwrap_or(0);
+        let (size, mask, list, body) = (word(0x38), word(0x3C) as u16, long(0x40), long(0x48));
+        let (width, height) = ((word(0x20) & 0xFFFF) + 1, (word(0x20) >> 16) + 1);
+        let bins = u64::from(MidgardTiler::bins(width, height, mask));
+        body >= list + bins * 8 && list + u64::from(size) >= body + bins * 512
     }
 
     fn validate_tiler_indices(&self, as_nr: u32, job_va: u64, job_pa: u64) -> Result<(), (u32, u64)> {
@@ -426,8 +437,15 @@ impl MockState {
                             self.fail_slot(slot, as_nr, JsStatus::RAW_DATA_INVALID_FAULT, fbd_tagged, Some(job_pa));
                             return;
                         }
-                        if let Err(code) = self.walk_lpae(as_nr, mfbd_va, false) {
-                            self.fail_slot(slot, as_nr, code, mfbd_va, Some(job_pa));
+                        let mfbd_pa = match self.walk_lpae(as_nr, mfbd_va, false) {
+                            Ok(pa) => pa,
+                            Err(code) => {
+                                self.fail_slot(slot, as_nr, code, mfbd_va, Some(job_pa));
+                                return;
+                            }
+                        };
+                        if !self.polygon_list_holds_its_bins(mfbd_pa) {
+                            self.fail_slot(slot, as_nr, JsStatus::RAW_DATA_INVALID_FAULT, cur_va, Some(job_pa));
                             return;
                         }
                         if let Err((code, va)) = self.validate_tiler_indices(as_nr, cur_va, job_pa) {
@@ -739,10 +757,10 @@ mod tests {
         }
         for signal in [Signal::Timeout, Signal::Mmu, Signal::Job] {
             for (stops, soft_reset_works) in [(true, true), (false, true), (false, false)] {
-                let (hw, alloc) = MockMaliHw::new(4 * PAGE_SIZE);
+                let (hw, alloc) = MockMaliHw::new(16 * PAGE_SIZE);
                 let clock = FastClock(FakeClock::default());
                 let fault_hw = FaultHw { hw: hw.clone(), signal, stops, soft_reset_works };
-                let dev = MaliDevice::init(fault_hw, &clock, alloc).unwrap();
+                let mut dev = MaliDevice::init(fault_hw, &clock, alloc).unwrap();
                 let first = hw.writes().len();
                 let err = dev.submit_chain(&clock, JS_FRAGMENT, 0x1000, None).unwrap_err();
                 let fault = match (stops, err) {
@@ -756,6 +774,20 @@ mod tests {
                 assert!(recovery.contains(&(job::js_reg(JS_FRAGMENT, job::JS_COMMAND), job::CMD_HARD_STOP)));
                 assert_eq!(recovery.contains(&(gpu::GPU_COMMAND, gpu::CMD_SOFT_RESET)), !stops);
                 assert_eq!(recovery.contains(&(gpu::GPU_COMMAND, gpu::CMD_HARD_RESET)), !stops && !soft_reset_works);
+                if stops { continue; }
+
+                // A hung device takes no jobs, also after a reset that failed.
+                let status = mmu_reg::as_reg(0, mmu_reg::AS_STATUS);
+                hw.set_reg(status, mmu_reg::AS_STATUS_ACTIVE);
+                assert!(matches!(dev.reset(&clock), Err(MaliError::Timeout(_))));
+                assert!(matches!(dev.probe_write_value(&clock), Err(MaliError::GpuHung(_))));
+                assert!(hw.executed_jobs().is_empty());
+                hw.set_reg(status, 0);
+                dev.reset(&clock).unwrap();
+                assert_eq!(hw.executed_jobs().len(), 1, "the reset ran its probe");
+                assert_eq!(hw.get_reg(gpu::SHADER_CONFIG), gpu::SHADER_CONFIG_RELAX_TYPE_CHECK);
+                assert_eq!(hw.get_reg(job::JOB_IRQ_MASK), !0);
+                dev.probe_write_value(&clock).unwrap();
             }
         }
     }
@@ -832,7 +864,7 @@ mod tests {
         );
         assert_eq!(u64::from_le_bytes(fb[0x28..0x30].try_into().unwrap()), fbd_va | 1);
 
-        // MFBD + MfbdColorTarget layout (Midgard v5 verified).
+        // MFBD + MfbdColorTarget layout.
         let mfbd = Mfbd::new(1024, 600, MidgardTiler::disabled());
         let mb = mfbd.to_bytes();
         assert_eq!(u16::from_le_bytes([mb[0x20], mb[0x21]]), 1023);

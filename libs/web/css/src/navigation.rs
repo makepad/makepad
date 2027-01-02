@@ -16,7 +16,7 @@ impl Location {
     pub(crate) fn parse(tokens: &[Token]) -> Option<Self> {
         let tokens = trim_ws(tokens);
         match tokens {
-            [Token::Ident(name)] if name.starts_with("--") && name.len() > 2 => Some(Self::Named(name.clone())),
+            [Token::Ident(name)] if name.starts_with("--") && name.len() > 2 => Some(Self::Named(name.to_string())),
             [Token::Function(f), args @ .., Token::RightParen] if f.eq_ignore_ascii_case("url-pattern") => {
                 let [Token::String(text)] = trim_ws(args) else { return None };
                 Some(Self::Pattern(PathPattern::new(text)))

@@ -29,7 +29,10 @@ work = os.path.join(pkg, "src", "work.rs")
 base = open(work).read()
 # the park is this test's own: a devhub node does not release it, as it does a park in the run of a
 # lease nobody attends
-env = dict(os.environ, RELAX_CACHE="0", RELAX_STALE_PARK="1", RELAX_EXPECTED_CRASH="live_invalid parks a stale access and decides it")
+# (the verdict waits until this file is gone: the worker is inside the edit's code by then)
+hold = os.path.join(tmp, "verdict-hold")
+open(hold, "w").close()
+env = dict(os.environ, RELAX_SPECV_HOLD=hold, RELAX_CACHE="0", RELAX_STALE_PARK="1", RELAX_EXPECTED_CRASH="live_invalid parks a stale access and decides it")
 out, err = [], []
 def pump(f, acc):
     for line in f:
@@ -95,7 +98,9 @@ try:
     v.push(s.a);
     *r + 40""")
     save(rejected)
-    ok = wait(lambda: since(out, n_out, r"^out parked 1\d{6}$") and since(err, n_err, "REVERTED"), 60)
+    ok = wait(lambda: since(out, n_out, r"^out parked 1\d{6}$"), 60)
+    os.remove(hold)
+    ok = wait(lambda: since(err, n_err, "REVERTED"), 60) and ok
     step("the rejected edit ran (the worker inside it) and was REVERTED", ok, "\n".join(out[n_out:][-10:] + err[n_err:][-30:]))
     told = inspect("stale")
     step("stale: its code is invalidated (the borrow checker)", "rolled back: the borrow checker rejected it" in told and "work::step" in told, told)

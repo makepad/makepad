@@ -37,7 +37,7 @@
 //!
 //! A check without the flag starts no cargo either, but it reads a receipt the flag left behind:
 //! the same key, so the cfgs, rustc-env and OUT_DIR of that build are what its compile uses
-//! (`cached_scripts`). A tree whose C was built once type-checks whole from then on; only an
+//! (`cached_outputs`). A tree whose C was built once type-checks whole from then on; only an
 //! absent receipt (or one that does not cover every native package) leaves a check without them.
 //!
 //! A build script runs as a `run --units` child of its own, which resolves the native packages its
@@ -546,7 +546,7 @@ struct Plan {
 }
 
 /// The key a native build is stored under (module doc: the cargo flags, the resolved packages,
-/// the C compiler and the target). `build` writes under it and `cached_scripts` reads it, so a
+/// the C compiler and the target). `build` writes under it and `cached_outputs` reads it, so a
 /// check reads exactly what a `--allow-c` run of the same inputs wrote.
 fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     let pk = |bs: &BuildScript| g.pkg[bs.krate].clone();
@@ -775,12 +775,8 @@ pub fn build(g: &Graph, seeds: &[usize], req: &Request) -> Result<Built, String>
 /// cached, when the receipt does not cover every seed (a partial build is not a build), or when
 /// the directories it names are gone. `cached` rejects the receipt of a build that did not link
 /// or whose library the target no longer holds, so only a whole build is read back as one.
-pub fn cached_scripts(g: &Graph, seeds: &[usize], req: &Request) -> Option<Vec<ScriptOut>> {
-    cached_outputs(g, seeds, req).map(|(scripts, _)| scripts)
-}
-
-/// `cached_scripts` and the library the cached build linked (None when it linked nothing): what a
-/// build script's own child run calls into.
+/// With them, the library the cached build linked (None when it linked nothing): what a build
+/// script's own child run calls into.
 pub fn cached_outputs(g: &Graph, seeds: &[usize], req: &Request) -> Option<(Vec<ScriptOut>, Option<NativeLib>)> {
     let plan = plan(g, seeds, req);
     let messages = std::fs::read_to_string(&plan.messages_path).ok()?;

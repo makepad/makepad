@@ -63,6 +63,9 @@ pub enum IdbNode<B = Vec<u8>> {
     Boxed(IdbAtom),
     Error { name: String, message: String, cause: Option<IdbAtom> },
     Blob { mime: String, bytes: B, name: Option<String>, last_modified: i64 },
+    Geometry { kind: u8, values: Vec<f64> },
+    ImageData { width: u32, height: u32, space: String, pixels: u32 },
+    FileList(Vec<u32>),
 }
 
 impl From<IdbAtom> for IdbValue {
@@ -170,6 +173,17 @@ impl Writer {
                 self.u8(cause.is_some().into());
                 if let Some(v) = cause { self.atom(v)?; }
             }
+            IdbNode::Geometry { kind, values } => {
+                self.u8(12); self.u8(*kind); self.count(values.len())?;
+                for value in values { self.u64(value.to_bits()); }
+            }
+            IdbNode::ImageData { width, height, space, pixels } => {
+                self.u8(13); self.u32(*width); self.u32(*height); self.bytes(space.as_bytes())?; self.u32(*pixels);
+            }
+            IdbNode::FileList(files) => {
+                self.u8(14); self.count(files.len())?;
+                for &file in files { self.u32(file); }
+            }
             IdbNode::Blob { mime, bytes, name, last_modified } => {
                 let external_bytes = bytes.inline().filter(|b| b.len() > EXTERNAL_BLOB_THRESHOLD);
                 let id = external_bytes.map(&mut *external).transpose()?.flatten();
@@ -227,6 +241,9 @@ impl Reader<'_> {
             7 => IdbNode::RegExp { pattern: self.string()?, flags: self.string()? },
             8 => IdbNode::Boxed(self.atom()?),
             9 => IdbNode::Error { name: self.string()?, message: self.string()?, cause: self.bool()?.then(|| self.atom()).transpose()? },
+            12 => IdbNode::Geometry { kind: self.u8()?, values: self.list(|r| Ok(f64::from_bits(r.u64()?)))? },
+            13 => IdbNode::ImageData { width: self.u32()?, height: self.u32()?, space: self.string()?, pixels: self.u32()? },
+            14 => IdbNode::FileList(self.list(Self::u32)?),
             tag @ (10 | 11) => {
                 let mime = self.string()?;
                 let (bytes, len) = if tag == 10 {
@@ -437,6 +454,21 @@ impl<B> IdbValue<B> {
                 IdbNode::Set(values) => values.iter().all(&atom),
                 IdbNode::Boxed(value) => matches!(value, IdbAtom::Bool(_) | IdbAtom::Number(_) | IdbAtom::String(_) | IdbAtom::BigInt { .. }),
                 IdbNode::Error { cause, .. } => cause.as_ref().is_none_or(&atom),
+                IdbNode::Geometry { kind, values } => match kind {
+                    0..=3 => values.len() == 4,
+                    4 => values.len() == 16,
+                    5 | 6 => (values.len() == 7 && values[0] == 1.) || (values.len() == 17 && values[0] == 0.),
+                    _ => false,
+                },
+                IdbNode::ImageData { width, height, pixels, .. } => {
+                    let count = width.checked_mul(*height).and_then(|n| n.checked_mul(4));
+                    matches!(self.nodes.get(*pixels as usize), Some(IdbNode::View { kind: Some(2 | 11), len, .. })
+                        if *len != 0 && Some(*len) == count)
+                }
+                // During index maintenance external files can be represented by
+                // just their key-path properties. Recheck the File brand on restore.
+                IdbNode::FileList(files) => files.iter().all(|&id| matches!(self.nodes.get(id as usize),
+                    Some(IdbNode::Blob { name: Some(_), .. } | IdbNode::Object(_)))),
                 _ => true,
             };
             if !valid { return Err(IdbError::DataCloneError); }

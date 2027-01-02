@@ -150,17 +150,11 @@ pub fn rules_key(p: &crate::parser::Parser, def: &crate::macros::MacroDef, lo: u
     // Non-token fragments parse into the caller's AST while matching (match_frag).
     // Skipping that work changes arena IDs and can skip nested macro side effects. Only
     // token-only matchers can safely reuse transcription without replaying the match.
-    fn token_only(nodes: &[crate::macros::MNode]) -> bool {
-        use crate::macros::{MNode, Frag};
-        nodes.iter().all(|n| match n {
-            MNode::Var(_, f) => matches!(f, Frag::Ident | Frag::Lifetime | Frag::Literal | Frag::Tt | Frag::Block | Frag::Vis),
-            MNode::Rep(n, _, _) | MNode::Group(_, _, n) => token_only(n),
-            MNode::Tok(_) => true,
-        })
-    }
+    use crate::macros::Frag;
+    let token_only = |f| matches!(f, Frag::Ident | Frag::Lifetime | Frag::Literal | Frag::Tt | Frag::Block | Frag::Vis);
     // Token-input transcription keeps buffer-relative provenance (tok_origin/body_origin),
     // which differs between an outline expansion and the loader parse after any body macro.
-    if p.token_input || !def.arms.iter().all(|(m, _)| token_only(m)) { return None; }
+    if p.token_input || !def.rules.all_frags(token_only) { return None; }
     let mut k = key(p, "macro_rules", lo, hi, false)?;
     // Transcription observes byte origins, not line numbers or the caller's file name.
     // Nested file!/line! calls still expand afresh when the cached text is parsed.
@@ -169,7 +163,8 @@ pub fn rules_key(p: &crate::parser::Parser, def: &crate::macros::MacroDef, lo: u
     k.extend_from_slice(format!("{lo}:{:?}:{local}", p.krate).as_bytes());
     // Resolve the macro BEFORE looking up its expansion. Definition text AND definition
     // positions participate: an edit or a moved definition invalidates hygiene origins too.
-    k.extend_from_slice(format!("{:?}:{:?}:{:?}:{}:{:?}", def.name, def.krate, if local { "" } else { &def.def_file }, def.def_pos, def.arms).as_bytes());
+    k.extend_from_slice(format!("{:?}:{:?}:{:?}:{}:", def.name, def.krate, if local { "" } else { &def.def_file }, def.def_pos).as_bytes());
+    crate::crate_image::Codec::put(&def.rules, &mut k);
     Some(k)
 }
 pub fn get_rules(key: &Option<Vec<u8>>) -> Option<Rules> {

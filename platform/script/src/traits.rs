@@ -354,7 +354,7 @@ impl ScriptTypeCheck {
     #[relax_api(run)]
     pub unsafe fn build(props: &mut ScriptTypeProps, object: *const ScriptTypeObject, is_repr_u32_enum: bool) -> Self {
         let object = if object.is_null() { None } else { Some(std::ptr::read(object)) };
-        Self { props: std::mem::take(props), object, is_repr_u32_enum }
+        Self { props: std::mem::take(props), object, default_object: None, is_repr_u32_enum }
     }
     #[inline]
     pub fn from_props(props: &mut ScriptTypeProps) -> Self {
@@ -369,6 +369,8 @@ impl ScriptTypeCheck {
 pub struct ScriptTypeCheck {
     pub props: ScriptTypeProps,
     pub object: Option<ScriptTypeObject>,
+    /// The object a field of this type starts from (`ScriptHeap::set_type_default`).
+    pub(crate) default_object: Option<ScriptObject>,
     /// If true, this type is a `repr(u32)` enum and should be treated as `u32` in shaders.
     pub is_repr_u32_enum: bool,
 }

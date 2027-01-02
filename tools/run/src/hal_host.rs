@@ -206,7 +206,7 @@ pub fn register() {
     #[cfg(not(target_arch = "wasm32"))]
     relax_compiler::inspect::register_host_inspect("cap", makepad_hal::inspect::dispatch);
     Hal::global().set_domain_host(Arc::new(Host::default()));
-    // a callback an app registers (audio entry, fence notify, main-thread work) runs in that
+    // a callback an app registers (audio entry, main-thread work) runs in that
     // app's domain on whatever thread the HAL calls it: its statics, its heap
     relax_api::set_app_call(relax_compiler::jit::app_call);
     // an app's event loop waits in the HAL's pump

@@ -406,6 +406,12 @@ pub fn publish_work(mem: &mut impl UatMemory, mmio: &impl AgxMmio, uat: &UatTabl
 }
 
 impl SubmittedLane {
+    /// The firmware wrote the work's stamp: the GPU is done with it. The rest of
+    /// [`Self::retired`] follows.
+    pub fn stamped(&self, mem: &impl UatMemory, uat: &UatTableManager, target: u32) -> Result<bool, FwError> {
+        Ok(is_stamp_reached(mem.read_u32(uat.resolve(mem, None, self.pointers + 0x1040)?)?, target))
+    }
+
     pub fn retired(&self, mem: &impl UatMemory, mmio: &impl AgxMmio, uat: &UatTableManager,
         driver_stamp: u64, target: u32, notifier: u64, shared_notifier: u64, total: u32, render: bool) -> Result<bool, FwError>
     {

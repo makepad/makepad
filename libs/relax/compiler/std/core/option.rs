@@ -21,20 +21,18 @@ impl<T> Option<T> {
     pub const fn is_some(&self) -> bool {
         matches!(*self, Some(_))
     }
+    #[inline(always)]
     pub const fn is_some_and<F: FnOnce(T) -> bool>(self, f: F) -> bool {
-        match self {
-            Some(x) => f(x),
-            None => false,
-        }
+        let Some(x) = self else { return false };
+        f(x)
     }
     pub const fn is_none(&self) -> bool {
         !self.is_some()
     }
+    #[inline(always)]
     pub const fn is_none_or<F: FnOnce(T) -> bool>(self, f: F) -> bool {
-        match self {
-            Some(x) => f(x),
-            None => true,
-        }
+        let Some(x) = self else { return true };
+        f(x)
     }
     pub const fn as_ref(&self) -> Option<&T> {
         match *self {
@@ -148,17 +146,15 @@ impl<T> Option<T> {
             None => U::default(),
         }
     }
+    #[inline(always)]
     pub const fn ok_or<E>(self, err: E) -> Result<T, E> {
-        match self {
-            Some(v) => Ok(v),
-            None => Err(err),
-        }
+        let Some(v) = self else { return Err(err) };
+        Ok(v)
     }
+    #[inline(always)]
     pub const fn ok_or_else<E, F: FnOnce() -> E>(self, err: F) -> Result<T, E> {
-        match self {
-            Some(v) => Ok(v),
-            None => Err(err()),
-        }
+        let Some(v) = self else { return Err(err()) };
+        Ok(v)
     }
     pub const fn as_deref(&self) -> Option<&T::Target>
     where
@@ -295,38 +291,34 @@ impl<T, U> Option<(T, U)> {
 }
 
 impl<'a, T: Copy> Option<&'a T> {
+    #[inline(always)]
     pub const fn copied(self) -> Option<T> {
-        match self {
-            Some(&v) => Some(v),
-            None => None,
-        }
+        let Some(&v) = self else { return None };
+        Some(v)
     }
 }
 
 impl<'a, T: Clone> Option<&'a T> {
+    #[inline(always)]
     pub fn cloned(self) -> Option<T> {
-        match self {
-            Some(t) => Some(t.clone()),
-            None => None,
-        }
+        let Some(t) = self else { return None };
+        Some(t.clone())
     }
 }
 
 impl<'a, T: Copy> Option<&'a mut T> {
+    #[inline(always)]
     pub const fn copied(self) -> Option<T> {
-        match self {
-            Some(&mut t) => Some(t),
-            None => None,
-        }
+        let Some(&mut t) = self else { return None };
+        Some(t)
     }
 }
 
 impl<'a, T: Clone> Option<&'a mut T> {
+    #[inline(always)]
     pub fn cloned(self) -> Option<T> {
-        match self {
-            Some(t) => Some(t.clone()),
-            None => None,
-        }
+        let Some(t) = self else { return None };
+        Some(t.clone())
     }
 }
 

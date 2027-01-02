@@ -3,7 +3,7 @@ use {
         makepad_derive_widget::*, makepad_draw::*, view::EventOrder, widget::*,
         widget_tree::CxWidgetExt,
     },
-    std::collections::{HashMap, HashSet},
+    std::collections::HashSet,
 };
 
 script_mod! {
@@ -471,7 +471,7 @@ pub struct Grid {
     #[rust]
     live_update_order: SmallVec<[LiveId; 1]>,
     #[rust]
-    area_map: HashMap<LiveId, Placement>,
+    area_map: FastHashMap<LiveId, Placement>,
     #[rust]
     expanded_columns: Vec<ExpandedTrack>,
     #[rust]
@@ -497,7 +497,7 @@ pub struct Grid {
     #[rust]
     child_walks: Vec<Walk>,
     #[rust]
-    occupancy: HashSet<(usize, usize)>,
+    occupancy: Occupancy,
     #[rust]
     prior_columns: Vec<Track>,
     #[rust]
@@ -943,8 +943,8 @@ impl Grid {
     }
 
     /// Where every visible child goes: named and fully explicit items first,
-    /// then each other one at the first free cells in flow order. The
-    /// occupancy is sparse, so a grid of any size places every child.
+    /// then each other one at the first free cells in flow order. A grid of
+    /// any size places every child.
     fn prepare_placements(&mut self, cx: &mut Cx2d) {
         let count = self.children.len();
         self.occupancy.clear();
@@ -979,7 +979,7 @@ impl Grid {
             });
             if let Some(placement) = explicit {
                 self.ensure_implicit_tracks(placement);
-                occupy(&mut self.occupancy, placement);
+                self.occupancy.occupy(placement);
                 self.placements[index] = Some(placement);
             }
         }
@@ -1009,7 +1009,7 @@ impl Grid {
                 &mut cursor,
             );
             self.ensure_implicit_tracks(placement);
-            occupy(&mut self.occupancy, placement);
+            self.occupancy.occupy(placement);
             cursor.advance(&self.occupancy, self.auto_flow);
             self.placements[index] = Some(placement);
         }
@@ -1047,20 +1047,62 @@ fn normalized_span(span: u32) -> usize {
     span.max(1) as usize
 }
 
-/// Marks the cells `placement` covers, keyed by (row, col): sparse, so it
-/// holds a grid of any size, at one entry per covered cell.
-fn occupy(occupancy: &mut HashSet<(usize, usize)>, placement: Placement) {
-    for row in placement.row..placement.end_row() {
-        for col in placement.col..placement.end_col() {
-            occupancy.insert((row, col));
-        }
-    }
+/// The columns `Occupancy` holds as bits.
+const BIT_COLUMNS: usize = u64::BITS as usize;
+
+/// The cells taken so far: one word of bits per row for the first 64 columns, and a sparse
+/// set for the cells past those, so a grid of any size costs at most a word per row and an
+/// entry per covered far cell.
+#[derive(Default)]
+struct Occupancy {
+    rows: Vec<u64>,
+    far: FastHashSet<(usize, usize)>,
 }
 
-fn is_free(occupancy: &HashSet<(usize, usize)>, placement: Placement) -> bool {
-    (placement.row..placement.end_row()).all(|row| {
-        (placement.col..placement.end_col()).all(|col| !occupancy.contains(&(row, col)))
-    })
+impl Occupancy {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.far.clear();
+    }
+
+    /// The bits of the columns `placement` covers, and its columns past them.
+    fn split(placement: Placement) -> (u64, std::ops::Range<usize>) {
+        let below = |col: usize| if col < BIT_COLUMNS { (1u64 << col) - 1 } else { u64::MAX };
+        let end = placement.end_col();
+        (below(end) & !below(placement.col), placement.col.max(BIT_COLUMNS)..end)
+    }
+
+    /// Marks the cells `placement` covers.
+    fn occupy(&mut self, placement: Placement) {
+        let (bits, far) = Self::split(placement);
+        if bits != 0 {
+            if self.rows.len() < placement.end_row() {
+                self.rows.resize(placement.end_row(), 0);
+            }
+            for row in &mut self.rows[placement.row..placement.end_row()] {
+                *row |= bits;
+            }
+        }
+        for row in placement.row..placement.end_row() {
+            self.far.extend(far.clone().map(|col| (row, col)));
+        }
+    }
+
+    fn is_free(&self, placement: Placement) -> bool {
+        let (bits, far) = Self::split(placement);
+        (placement.row..placement.end_row()).all(|row| {
+            self.rows.get(row).is_none_or(|taken| taken & bits == 0)
+                && far.clone().all(|col| !self.far.contains(&(row, col)))
+        })
+    }
+
+    fn contains(&self, (row, col): (usize, usize)) -> bool {
+        if col < BIT_COLUMNS {
+            self.rows.get(row).is_some_and(|taken| taken >> col & 1 != 0)
+        } else {
+            self.far.contains(&(row, col))
+        }
+    }
 }
 
 /// An automatically placed item: its spans, and the line it is fixed to on
@@ -1088,11 +1130,11 @@ struct AutoCursor {
 
 impl AutoCursor {
     /// Past the occupied cells it stands on (after a placement).
-    fn advance(&mut self, occupancy: &HashSet<(usize, usize)>, flow: AutoFlow) {
+    fn advance(&mut self, occupancy: &Occupancy, flow: AutoFlow) {
         if self.across == 0 {
             return;
         }
-        while occupancy.contains(&flow_cell(flow, self.at)) {
+        while occupancy.contains(flow_cell(flow, self.at)) {
             self.at.1 += 1;
             if self.at.1 == self.across {
                 self.at = (self.at.0 + 1, 0);
@@ -1113,7 +1155,7 @@ fn flow_cell(flow: AutoFlow, (major, minor): (usize, usize)) -> (usize, usize) {
 /// filled). There always is one: the grid grows along its flow without bound,
 /// so the scan ends past the last occupied cell at the latest.
 fn find_auto_placement(
-    occupancy: &HashSet<(usize, usize)>,
+    occupancy: &Occupancy,
     (columns, rows): (usize, usize),
     item: AutoItem,
     flow: AutoFlow,
@@ -1122,7 +1164,7 @@ fn find_auto_placement(
     let AutoItem { col_span, row_span, .. } = item;
     let fits = |col: usize, row: usize| {
         let placement = Placement { col, row, col_span, row_span };
-        is_free(occupancy, placement).then_some(placement)
+        occupancy.is_free(placement).then_some(placement)
     };
     if let Some(col) = item.fixed_col {
         let mut row = 0;
@@ -1177,10 +1219,10 @@ fn append_implicit(tracks: &mut Vec<ExpandedTrack>, required: usize, size: f64) 
     }
 }
 
-fn parse_named_areas(rows: &[String]) -> (HashMap<LiveId, Placement>, Vec<String>) {
+fn parse_named_areas(rows: &[String]) -> (FastHashMap<LiveId, Placement>, Vec<String>) {
     let mut diagnostics = Vec::new();
     if rows.is_empty() {
-        return (HashMap::new(), diagnostics);
+        return (FastHashMap::default(), diagnostics);
     }
     let cells: Vec<Vec<&str>> = rows
         .iter()
@@ -1189,14 +1231,14 @@ fn parse_named_areas(rows: &[String]) -> (HashMap<LiveId, Placement>, Vec<String
     let width = cells[0].len();
     if width == 0 {
         diagnostics.push("Grid named area rows must not be empty".to_string());
-        return (HashMap::new(), diagnostics);
+        return (FastHashMap::default(), diagnostics);
     }
     if cells.iter().any(|row| row.len() != width) {
         diagnostics.push("Grid named area rows must not be ragged".to_string());
-        return (HashMap::new(), diagnostics);
+        return (FastHashMap::default(), diagnostics);
     }
 
-    let mut positions: HashMap<LiveId, Vec<(usize, usize)>> = HashMap::new();
+    let mut positions: FastHashMap<LiveId, Vec<(usize, usize)>> = FastHashMap::default();
     for (row, values) in cells.iter().enumerate() {
         for (col, value) in values.iter().enumerate() {
             if *value != "." {
@@ -1207,7 +1249,7 @@ fn parse_named_areas(rows: &[String]) -> (HashMap<LiveId, Placement>, Vec<String
             }
         }
     }
-    let mut areas = HashMap::new();
+    let mut areas = FastHashMap::default();
     for (id, positions) in positions {
         let min_col = positions.iter().map(|(col, _)| *col).min().unwrap();
         let max_col = positions.iter().map(|(col, _)| *col).max().unwrap();

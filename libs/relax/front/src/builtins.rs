@@ -398,16 +398,17 @@ pub fn override_rules(options: &crate::options::Options, d: crate::macros::Macro
     // Match the implementation the native expander replaces. Version 1 declares a named
     // `bits` field and supplies implicit derives; substituting the 2.x tuple breaks its API.
     // Parsed transcribers also survive images, unlike cold-parse input tokens or source paths.
-    let bitflags_v2 = || d.arms.iter().any(|(_, body)| body.windows(4).any(|nodes| {
+    let bitflags_v2 = || d.rules.arms().iter().any(|arm| d.rules.body(arm.body).windows(4).any(|nodes| {
         use crate::macros::TNode;
+        let text = |t: &u32| d.rules.tok_text(*t);
         matches!(nodes, [TNode::Crate, TNode::Tok(path), TNode::Tok(helper), TNode::Tok(bang)]
-            if path.text == "::" && helper.text == "__declare_public_bitflags" && bang.text == "!")
+            if text(path) == "::" && text(helper) == "__declare_public_bitflags" && text(bang) == "!")
     }));
     if d.name == "bitflags" && crate::crates::base_crate_name(&d.krate) == "bitflags" && options.native_bitflags && bitflags_v2() {
         crate::memo_local! {
             static BF: std::cell::OnceCell<crate::macros::MacroRef>;
         }
-        return BF.with(|b| b.get_or_init(|| std::sync::Arc::new(crate::macros::MacroDef { name: "bitflags".to_string(), krate: "bitflags".to_string(), exported: true, arms: Vec::new(), builtin: Builtin::Bitflags as u16, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None })).clone());
+        return BF.with(|b| b.get_or_init(|| std::sync::Arc::new(crate::macros::MacroDef { name: "bitflags".to_string(), krate: "bitflags".to_string(), exported: true, rules: Default::default(), builtin: Builtin::Bitflags as u16, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None })).clone());
     }
     d
 }
@@ -453,7 +454,7 @@ fn def_for_id(name: &str, id: u16) -> crate::macros::MacroRef {
             d.resize(i + 1, None);
         }
         if d[i].is_none() {
-            d[i] = Some(std::sync::Arc::new(crate::macros::MacroDef { name: name.to_string(), krate: String::new(), exported: true, arms: Vec::new(), builtin: id, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None }));
+            d[i] = Some(std::sync::Arc::new(crate::macros::MacroDef { name: name.to_string(), krate: String::new(), exported: true, rules: Default::default(), builtin: id, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None }));
         }
         d[i].clone().unwrap()
     })
@@ -819,12 +820,14 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
     if from_id(id) == Builtin::Include {
         let (path, data) = include_input(p, lo, hi, call_lo, false)?;
         let text = String::from_utf8(data).map_err(|_| format!("`{}` is not UTF-8", path))?;
+        let ctx = p.bctx.as_deref();
         let sources = p.sources.as_ref().ok_or("include! requires a source registry")?;
         let file = sources.register(&path, std::sync::Arc::from(text.as_bytes()))?;
         let mut toks = Vec::new();
         let lexed = if p.include_as_expr { crate::lexer::lex_keep_shebang(text.as_bytes(), p.edition, &mut toks) } else { crate::lexer::lex(text.as_bytes(), p.edition, &mut toks) };
         lexed.map_err(|e| format!("`{path}`: {}", e.msg))?;
         toks.retain(|t| t.kind != T::Eof);
+        if in_out_dir(ctx, &path) && (p.include_as_expr || can_hold_place(text.as_bytes(), &toks)) { note_out_dir_value(ctx, p.late_flags(false)); }
         let mut origins = Vec::new();
         let mut origin = |lo, hi| origins.push(TokenOrigin { lo, hi, source: SourceSpan { file, lo, hi } });
         for t in &toks {
@@ -945,11 +948,79 @@ pub fn include_literals<'a>(texts: &[&'a [u8]]) -> Vec<String> {
     out
 }
 
+thread_local! {
+    /// An include macro's path is being evaluated: what it reads names a file, and reaches no code.
+    static INCLUDE_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Evaluates (part of) an include macro's path.
+pub(crate) fn naming_a_file<R>(f: impl FnOnce() -> R) -> R {
+    struct Outer(bool); // put back on an unwind too: a caught one leaves the thread in use
+    impl Drop for Outer {
+        fn drop(&mut self) { INCLUDE_PATH.with(|c| c.set(self.0)); }
+    }
+    let _outer = Outer(INCLUDE_PATH.with(|c| c.replace(true)));
+    f()
+}
+
+fn note_out_dir_value(ctx: Option<&FileCtx>, flags: u8) {
+    crate::crates::note_out_dir_value(ctx.and_then(FileCtx::crate_env), ctx.map_or("", |c| c.krate.as_str()), flags);
+}
+
+/// Whether `path` lies in the `OUT_DIR` of the crate `ctx` is of.
+fn in_out_dir(ctx: Option<&FileCtx>, path: &str) -> bool {
+    env_value_inner(ctx, "OUT_DIR").is_some_and(|dir| crate::vfs::relative_path(path, &dir).is_some())
+}
+
+/// Whether code made from a source text can hold its file's path (`file!()`, the `Location` of a
+/// call or of a checked operator). Not when it only declares types, constants and statics whose
+/// values are literals, paths, references, arrays and struct literals: any other token says it can.
+/// A call says so whatever it names, since a crate can have its own `Some`; so do `<` and `>`,
+/// which compare as well as they enclose generics.
+fn can_hold_place(src: &[u8], toks: &[Tok]) -> bool {
+    let text = |t: &Tok| &src[t.lo as usize..t.hi as usize];
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        let before = i.checked_sub(1).map(|i| &toks[i]);
+        let next = toks.get(i + 1).map(|t| t.kind);
+        // what a call, an index or a binary operator follows
+        let operand = before.is_some_and(|b| matches!(b.kind, T::Ident | T::RawIdent | T::Int | T::Float | T::Str | T::ByteStr | T::CStr
+            | T::RawStr | T::Char | T::Byte | T::KwTrue | T::KwFalse | T::CloseParen | T::CloseBracket | T::CloseBrace));
+        match t.kind {
+            T::Ident | T::RawIdent | T::Lifetime | T::Int | T::Float | T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte
+            | T::KwConst | T::KwCrate | T::KwEnum | T::KwFalse | T::KwMut | T::KwPub | T::KwStatic | T::KwStruct | T::KwSuper
+            | T::KwTrue | T::KwType | T::KwUse | T::CloseParen | T::CloseBracket | T::OpenBrace | T::CloseBrace | T::Semi | T::Comma
+            | T::Colon | T::PathSep | T::Eq => {}
+            T::OpenParen | T::OpenBracket | T::And if !operand => {}
+            T::Minus if !operand && matches!(next, Some(T::Int | T::Float)) => {}
+            T::Star if !operand && matches!(next, Some(T::KwConst | T::KwMut)) => {}
+            T::Pound => {
+                i += 1 + (next == Some(T::Not)) as usize;
+                if toks.get(i).map(|t| t.kind) != Some(T::OpenBracket) || toks.get(i + 2).map(|t| t.kind) == Some(T::PathSep)
+                    || !toks.get(i + 1).is_some_and(|t| matches!(text(t), b"allow" | b"doc" | b"cfg" | b"repr" | b"non_exhaustive" | b"deprecated")) { return true; }
+                let mut depth = 0;
+                loop {
+                    match toks.get(i).map(|t| t.kind) {
+                        Some(T::OpenBracket) => depth += 1,
+                        Some(T::CloseBracket) => { depth -= 1; if depth == 0 { break; } }
+                        Some(_) => {}
+                        None => return true,
+                    }
+                    i += 1;
+                }
+            }
+            _ => return true,
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Resolve nested includes relative to the file that authored the invocation, recording the
 /// resolved path and its authored position for reloads (source_span follows token origins).
 /// `literal`: include_str! / include_bytes! (Parser::late_flags).
 fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32, literal: bool) -> Result<(String, Vec<u8>), String> {
-    let args = lit_args(p, lo, hi)?;
+    let args = naming_a_file(|| lit_args(p, lo, hi))?;
     let rel = args.first().ok_or("include! takes a path")?;
     let source = p.source_span(call_lo);
     let authored = if source.file != 0 {
@@ -966,7 +1037,10 @@ fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32, 
         } else { u32::MAX };
         note_include_site(current, at, &path);
     }
-    let data = crate::vfs::read(&path).map_err(|e| format!("couldn't read `{}`: {}", path, e))?;
+    let data = match p.sources.as_ref().map_or(Ok(None), |s| s.replayed(&path))? {
+        Some(pinned) => pinned.to_vec(),
+        None => crate::vfs::read(&path).map_err(|e| format!("couldn't read `{}`: {}", path, e))?,
+    };
     let ctx = p.bctx.as_deref();
     crate::crates::note_late_input_in(ctx.and_then(FileCtx::crate_env), ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_FILE | p.late_flags(literal), &path, Some(&data));
     Ok((path, data))
@@ -983,7 +1057,11 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
         Builtin::File => {
             let source = p.source_span(call_lo);
             if source.file != 0 {
-                if let Some(sources) = &p.sources { return Ok(one_str(&file_macro_path(&sources.get(source.file)?.path))); }
+                if let Some(sources) = &p.sources {
+                    let path = &sources.get(source.file)?.path;
+                    if in_out_dir(ctx, path) { note_out_dir_value(ctx, p.late_flags(true)); }
+                    return Ok(one_str(&file_macro_path(path)));
+                }
             }
             let f = match ctx {
                 Some(c) => c.file_macro.clone(),
@@ -1065,6 +1143,7 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
             }
             let name = args.first().cloned().ok_or_else(|| "env! takes a variable name -- env!(\"NAME\")".to_string())?;
             let v = env_value(ctx, &name, p.late_flags(true));
+            if name == "OUT_DIR" && v.is_some() && !INCLUDE_PATH.with(|c| c.get()) { note_out_dir_value(ctx, p.late_flags(true)); }
             return if b == Builtin::OptionEnv {
                 let mut g = TokBuf::new(p.edition);
                 match v {
@@ -1305,6 +1384,25 @@ fn verify_pm_spans(actual: &TokenStream, expected: &TokenStream) {
     }
 }
 
+/// RELAX_PARSE_VERIFY=1: what a parse reuses or streams is made again the plain way and must be
+/// identical. Read once, as the two below: each file and macro call asks, on every worker.
+pub(crate) fn parse_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RELAX_PARSE_VERIFY").as_deref() == Ok("1"))
+}
+
+/// RELAX_PARSE_INPUT_PROFILE=1: times the plain way of making a macro call's input.
+fn parse_input_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RELAX_PARSE_INPUT_PROFILE").as_deref() == Ok("1"))
+}
+
+/// RELAX_REUSE_VERIFY, set to anything: every reused derive or attribute expansion is recomputed.
+fn reuse_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELAX_REUSE_VERIFY").is_some())
+}
+
 /// A function-like proc macro's output tokens for the call `toks[lo..hi]` (`run`: the JIT
 /// host); `span_needed`: the input's spans carry line/column.
 fn expand_pm_ts(p: &crate::parser::Parser, span_needed: bool, lo: usize, hi: usize, call_lo: u32, call_hi: u32, run: impl FnOnce(TokenStream, Span) -> Result<TokenStream, String>) -> Result<TokenStream, String> {
@@ -1372,8 +1470,7 @@ fn expand_pm_ts(p: &crate::parser::Parser, span_needed: bool, lo: usize, hi: usi
     let call = span_of(call_lo, call_hi);
     drop(stream_timer);
     drop(input_timer);
-    let verify = std::env::var("RELAX_PARSE_VERIFY").as_deref() == Ok("1");
-    let profile = std::env::var("RELAX_PARSE_INPUT_PROFILE").as_deref() == Ok("1");
+    let (verify, profile) = (parse_verify(), parse_input_profile());
     if verify || profile {
         let (expected, expected_call) = legacy_pm_input(p, span_needed, lo, hi, call_lo, call_hi, profile);
         verify_pm_spans(&input, &expected);
@@ -2174,7 +2271,7 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
     let key = if reusable && !crate::macro_reg::declaring() { crate::parse_work::key_tokens(p, "hosted-derive", docs_lo, item_hi, lo..hi, item_location(p, item_lo)) } else { None };
     let reused = crate::parse_work::get(&key);
     // RELAX_REUSE_VERIFY=1: every reused derive expansion is recomputed and must be identical.
-    if reused.is_some() && std::env::var_os("RELAX_REUSE_VERIFY").is_none() { return Ok(reused); }
+    if reused.is_some() && !reuse_verify() { return Ok(reused); }
     crate::macro_reg::add_pre(false);
     // an item of expansion text has its tokens (as the source spelled them); an authored item's
     // tokens are the source's own (the parser's are the configured view: `#[cfg_attr]` expanded,
@@ -2230,7 +2327,9 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
             continue;
         }
         let first = text(lo);
-        if first == "derive" {
+        // `derive` resolves as any attribute does: an import may bind another macro to it. A parse
+        // ahead of its dependencies notes the question (MacroUse::asks_hold).
+        if first == "derive" && scoped_proc_macro_entry(p, lo, &first, crate::macro_reg::Kind::Attr).is_none() {
             for i in lo + 1..hi {
                 if toks.at(i).kind == T::Ident {
                     derives.push(text(i));
@@ -2256,7 +2355,7 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
             }
             i += 1;
         }
-        // `#[relax(O2)]` / `#[relax(O3)]` / `#[relax(O3, always)]` (relax-attr): read by Relax
+        // `#[relax(hot)]` / `#[relax(O2)]` / `#[relax(O3)]` / `#[relax(O3, always)]` (relax-attr): read by Relax
         // itself from the item's attributes (relax_level), never expanded; other arguments run
         // the macro, whose compile_error! reports them
         if last == "relax" && (relax_level_toks(&text, toks, i, hi).is_some() || relax_keep_toks(&text, toks, i, hi)) {
@@ -2379,14 +2478,14 @@ pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option
 }
 
 /// Optimisation level of a `relax(..)` attribute's arguments at tokens [i, hi) (i at the `(`):
-/// 2 = `(O2)`, 3 = `(O3)`, 4 = `(O3, always)`; None for anything else.
+/// 2 = `(hot)` or `(O2)`, 3 = `(O3)`, 4 = `(O3, always)`; None for anything else.
 pub fn relax_level_toks(text: &dyn Fn(usize) -> String, toks: &(impl TokSeq + ?Sized), i: usize, hi: usize) -> Option<u8> {
     if i >= hi || toks.at(i).kind != T::OpenParen {
         return None;
     }
     let args: Vec<String> = (i + 1..hi).map(|k| text(k)).collect();
     match args.iter().map(|a| a.as_str()).collect::<Vec<_>>().as_slice() {
-        ["O2", ")"] => Some(2),
+        ["hot" | "O2", ")"] => Some(2),
         ["O3", ")"] => Some(3),
         ["O3", ",", "always", ")"] => Some(4),
         _ => None,
@@ -2431,7 +2530,7 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
     } else { None };
     let reused = crate::parse_work::get(&key);
     // RELAX_REUSE_VERIFY=1: every reused expansion is recomputed and must be identical.
-    if reused.is_some() && std::env::var_os("RELAX_REUSE_VERIFY").is_none() { return Ok(reused.unwrap()); }
+    if reused.is_some() && !reuse_verify() { return Ok(reused.unwrap()); }
     let span_of = |a: u32, z: u32| p.input_span(a, z).unwrap_or(Span { file: 0, lo: a, hi: z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } });
     let stream = |text: &[u8], offset: u32| -> Result<TokenStream, (u32, String)> {
         let mut t = Vec::new();
@@ -3180,8 +3279,8 @@ fn prescan_rules(tb: &[u8], krate: &str, cfg: &CfgSet) -> Vec<crate::macros::Mac
                 continue;
             }
             let exported = attrs.iter().find(|a| a.toks.hi > a.toks.lo && tx(a.toks.lo as usize) == b"macro_export");
-            let mt: Vec<crate::macros::MTok> =
-                t2[open + 1..close.min(t2.len())].iter().map(|t| crate::macros::MTok { kind: t.kind, text: String::from_utf8_lossy(&tb[t.lo as usize..t.hi as usize]).into_owned(), pos: u32::MAX }).collect();
+            let mt: Vec<crate::macros::SrcTok> =
+                t2[open + 1..close.min(t2.len())].iter().map(|t| crate::macros::SrcTok { kind: t.kind, text: String::from_utf8_lossy(&tb[t.lo as usize..t.hi as usize]), pos: u32::MAX }).collect();
             if let Ok(mut def) = crate::macros::parse_def(&mname, krate, 2021, &mt) {
                 // (a proc macro's output: its spans are the call site's, so is the edition)
                 def.edition = 0;
@@ -3357,6 +3456,29 @@ mod pm_input_tests {
         p.expand_toks(text, &toks, call_lo)
     }
     use super::*;
+
+    /// The verify flags by environment: two want `1`, RELAX_REUSE_VERIFY any value. Each is read
+    /// once per process, so each environment has one of its own.
+    #[test]
+    fn verify_flags_follow_the_environment() {
+        const WANT: &str = "RELAX_TEST_VERIFY_FLAGS";
+        const NAMES: [&str; 3] = ["RELAX_PARSE_VERIFY", "RELAX_PARSE_INPUT_PROFILE", "RELAX_REUSE_VERIFY"];
+        let flags = || format!("{:?}", [parse_verify(), parse_input_profile(), reuse_verify()]);
+        if let Ok(want) = std::env::var(WANT) {
+            assert_eq!((flags(), flags()), (want.clone(), want));
+            return;
+        }
+        for (value, want) in [(None, [false; 3]), (Some("1"), [true; 3]), (Some("0"), [false, false, true])] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "builtins::pm_input_tests::verify_flags_follow_the_environment"]).env(WANT, format!("{want:?}"));
+            for name in NAMES {
+                match value { Some(v) => child.env(name, v), None => child.env_remove(name) };
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{value:?}: {text}{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
 
     #[test]
     fn workspace_manifests_in_every_spelling() {
@@ -3638,5 +3760,59 @@ mod crate_env_tests {
         };
         let (empty, unset) = (expanded(&a), expanded(&b));
         assert!(!empty.contains("not defined at compile time") && unset.contains("not defined at compile time"), "{empty:?} / {unset:?}");
+    }
+
+    /// Naming a file by `OUT_DIR` is no read of its value; every way the path can reach code is.
+    #[test]
+    fn only_code_that_can_hold_the_out_dir_path_notes_its_value() {
+        let out = std::env::temp_dir().join(format!("relax-out-dir-value-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let reads = |k: usize, generated: &str, src: &str| {
+            std::fs::write(out.join("gen.rs"), generated).unwrap();
+            let name = format!("out_dir_value_{k}");
+            let env = node(&name, &[("OUT_DIR", out.to_str().unwrap())]);
+            let ctx = FileCtx::new(&name, "/g/ctx/lib.rs", &name, &cfg).with_env(Some(env.clone()));
+            let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
+            crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), None, 2021, Some(scope), &name, Some(std::rc::Rc::new(ctx)), false).unwrap();
+            let reads = crate::sip::late_inputs_of_node(env.node());
+            assert!(reads.iter().any(|r| r.1 == "OUT_DIR"), "the read itself is always noted: {src}");
+            reads.iter().any(|r| r.1 == crate::crates::OUT_DIR_VALUE)
+        };
+        const INCLUDE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));";
+        let mut k = 0;
+        let mut case = |generated: &str, src: &str, value: bool| {
+            k += 1;
+            assert_eq!(reads(k, generated, src), value, "{src} of {generated}");
+        };
+        case("", "const T: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));", false);
+        case("", "const T: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));", false);
+        case("", "const D: &str = env!(\"OUT_DIR\");", true);
+        case("", "const D: Option<&str> = option_env!(\"OUT_DIR\");", true);
+        case("", "const D: &str = concat!(env!(\"OUT_DIR\"), \"/gen.rs\");", true);
+        for data in ["#[allow(dead_code)] pub static A: &'static [u8] = &[];", "/// a\npub const N: (i8, f32) = (-1, -1.5);", "pub const N: u8 = b'0'; pub const Y: bool = true;",
+            "pub struct P { x: *const u8 } pub enum E { A, B }", "pub const M: [[u8; 2]; 2] = [[1, 2], [3, 4]];"] {
+            case(data, INCLUDE, false);
+        }
+        for code in ["pub fn f() {}", "pub const F: &str = file!();", "pub const N: u32 = f(1);", "pub const N: u32 = 1 + 2;",
+            "pub const N: u8 = A[0];", "#[derive(Clone)] pub struct P;", "pub static F: G = G { f: || 1 };",
+            "pub const N: u8 = b'0' - b'1';", "pub const N: i8 = -X;", "pub const N: u8 = A & B;", "pub const N: u8 = true & X;", "pub const N: bool = A < B;",
+            "pub const N: u8 = A * const { 1 };", "#[track_caller] pub const fn Some(_: u8) -> &'static str { \"\" } pub const P: &str = Some(1);",
+            "pub const N: Option<u8> = Some(1);", "pub mod sub {}", "#[doc::made] pub struct P;"] {
+            case(code, INCLUDE, true);
+        }
+        // an expression is code of the call's own, whatever its tokens
+        for code in ["-x", "a & b", "a < b", "1"] {
+            case(code, "pub fn f(x: i32, a: i32, b: i32) { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\")); }", true);
+        }
+        // `#` with no attribute after it never parses as items: the tokens alone
+        for code in ["# allow ] ;", "# ! doc [ ]", "#[allow(x)", "#"] {
+            let mut toks = Vec::new();
+            crate::lexer::lex(code.as_bytes(), 2021, &mut toks).unwrap();
+            toks.retain(|t| t.kind != T::Eof);
+            assert!(can_hold_place(code.as_bytes(), &toks), "{code}");
+        }
+        std::fs::remove_dir_all(&out).unwrap();
     }
 }

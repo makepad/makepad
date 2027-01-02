@@ -801,15 +801,15 @@ impl Optics {
             [v[0], v[1], v[2], 0.0]
         };
         [
-            (live_id!(eye_params), [self.half_separation, 0.0, 0.0, 0.0]),
-            (live_id!(eye_lx), a(0, 0)),
-            (live_id!(eye_ly), a(0, 1)),
-            (live_id!(eye_lz), a(0, 2)),
-            (live_id!(eye_rx), a(1, 0)),
-            (live_id!(eye_ry), a(1, 1)),
-            (live_id!(eye_rz), a(1, 2)),
-            (live_id!(proj_l), self.projection[0]),
-            (live_id!(proj_r), self.projection[1]),
+            (id!(eye_params), [self.half_separation, 0.0, 0.0, 0.0]),
+            (id!(eye_lx), a(0, 0)),
+            (id!(eye_ly), a(0, 1)),
+            (id!(eye_lz), a(0, 2)),
+            (id!(eye_rx), a(1, 0)),
+            (id!(eye_ry), a(1, 1)),
+            (id!(eye_rz), a(1, 2)),
+            (id!(proj_l), self.projection[0]),
+            (id!(proj_r), self.projection[1]),
         ]
     }
 
@@ -821,21 +821,21 @@ impl Optics {
         let lens = if self.identity_lens { [0.0, 0.0, 0.0, aspect] } else { [params.k1, params.k2, params.lens_center, aspect] };
         let chroma = if self.identity_lens { [1.0, 1.0, 0.0, 0.0] } else { [params.chroma[0], params.chroma[1], 0.0, 0.0] };
         [
-            (live_id!(lens_mode), [if self.valve.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]),
-            (live_id!(lens), lens),
-            (live_id!(chroma), chroma),
-            (live_id!(vl_kr), v[0]),
-            (live_id!(vl_kg), v[1]),
-            (live_id!(vl_kb), v[2]),
-            (live_id!(vr_kr), v[3]),
-            (live_id!(vr_kg), v[4]),
-            (live_id!(vr_kb), v[5]),
-            (live_id!(vl_c0), v[6]),
-            (live_id!(vl_c1), v[7]),
-            (live_id!(vr_c0), v[8]),
-            (live_id!(vr_c1), v[9]),
-            (live_id!(vl_div), v[10]),
-            (live_id!(vr_div), v[11]),
+            (id!(lens_mode), [if self.valve.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]),
+            (id!(lens), lens),
+            (id!(chroma), chroma),
+            (id!(vl_kr), v[0]),
+            (id!(vl_kg), v[1]),
+            (id!(vl_kb), v[2]),
+            (id!(vr_kr), v[3]),
+            (id!(vr_kg), v[4]),
+            (id!(vr_kb), v[5]),
+            (id!(vl_c0), v[6]),
+            (id!(vl_c1), v[7]),
+            (id!(vr_c0), v[8]),
+            (id!(vr_c1), v[9]),
+            (id!(vl_div), v[10]),
+            (id!(vr_div), v[11]),
         ]
     }
 }
@@ -1025,10 +1025,10 @@ impl StereoView {
         let [r, u, b] = quat_columns(self.head_rotation());
         let p = self.pose.position;
         [
-            (live_id!(head_rx), [r[0], r[1], r[2], 0.0]),
-            (live_id!(head_ry), [u[0], u[1], u[2], 0.0]),
-            (live_id!(head_rz), [b[0], b[1], b[2], 0.0]),
-            (live_id!(head_pos), [p[0], p[1], p[2], 0.0]),
+            (id!(head_rx), [r[0], r[1], r[2], 0.0]),
+            (id!(head_ry), [u[0], u[1], u[2], 0.0]),
+            (id!(head_rz), [b[0], b[1], b[2], 0.0]),
+            (id!(head_pos), [p[0], p[1], p[2], 0.0]),
         ]
     }
 
@@ -1066,8 +1066,8 @@ impl StereoView {
         for (id, value) in optics.lens_uniforms(params, output.size) {
             draw.draw_vars.set_uniform(cx, id, &value);
         }
-        let names = [live_id!(tw_lx), live_id!(tw_ly), live_id!(tw_lz), live_id!(tw_rx), live_id!(tw_ry), live_id!(tw_rz),
-            live_id!(tw_src_l), live_id!(tw_src_r), live_id!(tw_dst_l), live_id!(tw_dst_r)];
+        let names = [id!(tw_lx), id!(tw_ly), id!(tw_lz), id!(tw_rx), id!(tw_ry), id!(tw_rz),
+            id!(tw_src_l), id!(tw_src_r), id!(tw_dst_l), id!(tw_dst_r)];
         for (id, value) in names.into_iter().zip(frame.warp(&frame)) {
             draw.draw_vars.set_uniform(cx, id, &value);
         }
@@ -1130,7 +1130,7 @@ impl StereoView {
         }
         let eye_w = (size.x * 0.5).max(1.0) as f32;
         let eye_h = size.y.max(1.0) as f32;
-        draw.draw_vars.set_uniform(cx, live_id!(eye_view), &[eye_w, eye_h, 0.0, 0.0]);
+        draw.draw_vars.set_uniform(cx, id!(eye_view), &[eye_w, eye_h, 0.0, 0.0]);
     }
 
     /// Draw `placement` for both eyes with `draw`'s texture (or marker
@@ -1190,7 +1190,7 @@ impl StereoView {
         for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
             draw.eye_side = side;
             draw.draw_vars.area = self.marker[i];
-            for id in [live_id!(center), live_id!(axis_r), live_id!(axis_u)] {
+            for id in [id!(center), id!(axis_r), id!(axis_u)] {
                 draw.draw_vars.update_instance_area_value(cx, &[id]);
             }
         }

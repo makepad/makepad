@@ -184,9 +184,34 @@ fn added_declarations_infer_against_the_converged_program() {
     let full = infer(&t);
     let added: Vec<DefId> = ["NewA", "NewB", "NewC", "NewC2", "Tup"].iter().map(|n| named(&p, n)).collect();
     let mut values = full.clone();
-    for d in &added { values.remove(d); }
+    for d in &added { values.spans.remove(d); }
     infer_added(&t, &mut values, &added);
-    assert_eq!(values, full);
+    assert_eq!(values.spans.len(), full.spans.len());
+    for &d in full.spans.keys() { assert_eq!(values.get(d), full.get(d), "{}", p.name(d)); }
+    // the whole program's variances are one list without gaps
+    assert_eq!(full.values.len(), full.spans.values().map(|s| s.1 as usize).sum::<usize>());
+}
+
+#[test]
+fn variances_past_the_inline_length_answer_alike() {
+    // struct S<T0, T1, ..>(T0, fn(T1), ..), on both sides of the length held in place and far past it
+    for n in [INLINE - 1, INLINE, INLINE + 1, 300] {
+        let params: Vec<String> = (0..n).map(|i| format!("T{i}")).collect();
+        let fields: Vec<String> = params.iter().enumerate().map(|(i, p)| if i % 2 == 0 { p.clone() } else { format!("fn({p})") }).collect();
+        let args = params.join(", ");
+        let (p, t) = collect(&format!("struct S<{args}>({}); struct User<{args}>(S<{args}>);", fields.join(", ")));
+        let expected: Vec<V> = (0..n).map(|i| if i % 2 == 0 { V::Co } else { V::Contra }).collect();
+        for name in ["S", "User"] { check(&p, &t, name, &expected); }
+        let vs = t.variances_of(&p, named(&p, "S"));
+        assert_eq!(matches!(vs.0, Repr::Shared(_)), n > INLINE);
+        assert_eq!(vs, vs.clone());
+        let hash = |v: &dyn Fn(&mut crate::fxhash::FxHasher)| { let mut h = Default::default(); v(&mut h); std::hash::Hasher::finish(&h) };
+        assert_eq!(hash(&|h| std::hash::Hash::hash(&vs, h)), hash(&|h| std::hash::Hash::hash(&expected, h)));
+        // the constructor `fn(T0, fn(T1), ..) -> S<..>` uses each parameter on both sides
+        let ctor = t.fn_def_variances(&p, named(&p, "S"));
+        assert!(ctor.len() == n && ctor.iter().all(|&v| v == V::Inv), "{ctor:?}");
+    }
+    assert!(Variances::EMPTY.is_empty() && Variances::EMPTY != Variances::from(&[V::Bi][..]));
 }
 
 #[test]
@@ -252,7 +277,7 @@ fn lazy_signature_lengths_use_native_const_queries() {
         let TyKind::Array(_, n) = t.tys.kind(ty) else { panic!("array") };
         let crate::consts::ConstKind::Alias(_, alias) = t.tys.const_kind(*n) else { panic!("unevaluated length") };
         let value = t.const_eval_resolve(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), alias.kind.def_id(), t.tys.list(alias.args)).unwrap();
-        assert_eq!(value.try_to_leaf().unwrap().to_bits(8), 4);
+        assert_eq!(value.try_to_leaf(&t.tys).unwrap().to_bits(8), 4);
     }
     assert_eq!(t.signature_count(), 1);
 }

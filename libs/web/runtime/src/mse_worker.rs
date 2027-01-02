@@ -9,8 +9,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::media_codecs::ContainerKind;
-use crate::mse_engine::{SourceBufferState, TrackSnapshot};
+use crate::mse_engine::{BufferFormat, SourceBufferState, TrackSnapshot};
 use crate::worker_js::WorkerLink;
 use crate::worker_wire::{wake, Mailbox};
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
@@ -35,11 +34,11 @@ enum ElementCmd { Attach(u32), Detach }
 
 /// What the worker did to its source.
 pub(crate) enum MirrorOp {
-    AddSourceBuffer { sb: u64, mime: String, container: ContainerKind, max: (usize, usize) },
+    AddSourceBuffer { sb: u64, format: BufferFormat, max: (usize, usize) },
     RemoveSourceBuffer(u64),
     Tracks { sb: u64, tracks: Box<TrackSnapshot>, got_init: bool, duration: Option<i64> },
     Abort(u64),
-    ChangeType { sb: u64, mime: String, container: ContainerKind },
+    ChangeType { sb: u64, format: BufferFormat },
     Duration(f64),
     LiveSeekableRange(Option<(f64, f64)>),
     /// `endOfStream()`, with the media error code of its argument.
@@ -167,13 +166,9 @@ pub(crate) fn attach(h: &mut WebHost, node: NodeId, index: u32) -> bool {
     bridge.to_element.clear();
     bridge.element_failed.store(false, Ordering::Relaxed);
     bridge.current_time_ns.store(0, Ordering::Relaxed);
-    let p = ensure_player(h, node);
-    let (handle, tap) = (p.video_handle, p.audio_tap.clone());
-    let session = create_decoder_session(h, handle, tap);
     let mut playback = MediaSourceState::new(bridge.id, h.config.max_video_buffer_bytes, h.config.max_audio_buffer_bytes);
     (playback.ready_state, playback.attached_media) = (MediaSourceReadyState::Open, Some(node));
     let p = ensure_player(h, node);
-    p.install_session(session);
     p.taint_flag.store(false, Ordering::Release);
     (p.progressive_ms, p.worker_source) = (Some(playback), Some(bridge.clone()));
     bridge.command(ElementCmd::Attach(attachment));
@@ -213,13 +208,13 @@ fn apply(h: &mut WebHost, node: NodeId, op: MirrorOp) {
     let Some(ms) = p.progressive_ms.as_mut() else { return };
     let find = |ms: &mut MediaSourceState, id: u64| ms.source_buffers.iter().position(|s| s.id == id);
     match op {
-        MirrorOp::AddSourceBuffer { sb, mime, container, max } => ms.source_buffers.push(SourceBufferState::new(sb, mime, container, max.0, max.1)),
+        MirrorOp::AddSourceBuffer { sb, format, max } => ms.source_buffers.push(SourceBufferState::from_format(sb, format, max.0, max.1)),
         MirrorOp::RemoveSourceBuffer(sb) => ms.source_buffers.retain(|s| s.id != sb),
         MirrorOp::Abort(sb) => {
             if let Some(i) = find(ms, sb) { ms.source_buffers[i].reset_parser_state(); }
         }
-        MirrorOp::ChangeType { sb, mime, container } => {
-            if let Some(i) = find(ms, sb) { ms.source_buffers[i].change_type(&mime, container); }
+        MirrorOp::ChangeType { sb, format } => {
+            if let Some(i) = find(ms, sb) { ms.source_buffers[i].change_type(format); }
         }
         MirrorOp::LiveSeekableRange(range) => ms.live_seekable_range = range,
         MirrorOp::Duration(seconds) => {

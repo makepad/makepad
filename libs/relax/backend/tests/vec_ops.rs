@@ -68,8 +68,8 @@ enum Body {
 fn func(body: &Body) -> Func {
     let mut f = Func::new("vec_op".into(), 0);
     let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd];
-    f.rets = vec![];
+    f.set_params([pa, pb, pd]);
+    f.set_rets([]);
     f.block();
     let (va, vb) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
     let mut insts = vec![Inst::VLoad(va, pa, 0), Inst::VLoad(vb, pb, 0)];
@@ -82,15 +82,15 @@ fn func(body: &Body) -> Func {
         }
         Body::Shuffle(idx) => {
             let d = f.vreg(Cls::V128);
+            let idx = f.ops.new_shuffle(idx);
             insts.push(Inst::VShuffle(d, va, vb, idx));
             insts.push(Inst::VStore(pd, 0, d));
         }
     }
     for i in insts {
-        f.blocks[0].insts.push(i);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(i, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -597,16 +597,15 @@ fn shifts_by_a_sum_with_a_constant_match_the_reference() {
         for (sub, c) in [(false, 4u32), (false, 0), (false, 31), (true, 5), (true, 31)] {
             let mut f = Func::new("shift_sum".into(), 0);
             let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-            f.params = vec![pa, pb, pd];
-            f.rets = vec![];
+            f.set_params([pa, pb, pd]);
+            f.set_rets([]);
             f.block();
             let (va, vb, k, t, d) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
             let amount = if sub { Inst::VX(VX::Sub(VW::S), t, vb, k) } else { Inst::VX(VX::Add(VW::S), t, vb, k) };
             for i in [Inst::VLoad(va, pa, 0), Inst::VLoad(vb, pb, 0), Inst::VConst(k, c), amount, Inst::VX(shr, d, va, t), Inst::VStore(pd, 0, d)] {
-                f.blocks[0].insts.push(i);
-                f.blocks[0].pos.push(0);
+                f.blocks.at_mut(0).push(i, 0);
             }
-            f.blocks[0].term = Term::Ret(vec![]);
+            f.blocks[0].term = Term::Ret0;
             f.verify().unwrap();
             let mut ins = inputs(VW::S, &mut rng, 200);
             // b in range: b + c (or b - c) in 0..32

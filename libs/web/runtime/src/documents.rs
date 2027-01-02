@@ -3,6 +3,8 @@
 use crate::doc_policy::has_token;
 use crate::dom_bindings::reserve;
 use crate::js_host::{accessor, arg, method, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost, WrapperKind};
+use crate::js_host::{CachedPromise, Capability};
+use crate::scripts::ReadyState;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, RealmId};
@@ -20,6 +22,11 @@ pub(crate) enum XmlStep {
     /// The script element is complete.
     Run(NodeId),
 }
+
+/// Why a former parser no longer accepts writes. Only an explicit open
+/// can start a new input stream after the document leaves its frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParserStop { Aborted, Detached }
 
 /// One `streamHTMLUnsafe` writable: a parser inserting into `target`.
 pub(crate) struct HtmlStream {
@@ -50,6 +57,10 @@ pub(crate) struct Documents {
     /// The creation realm of adopted nodes whose document no longer tells it.
     pub node_realms: FastMap<NodeId, RealmId>,
     pub open_parsers: HashMap<NodeId, makepad_web_dom::HtmlParser>,
+    pub(crate) ready_promises: HashMap<NodeId, [Option<CachedPromise>; 3]>,
+    /// Opening a document during DOMContentLoaded leaves that dispatch
+    /// responsible for resolving the previous contentLoaded promise.
+    pub(crate) firing_content_loaded: Vec<(Option<NodeId>, Option<Capability>)>,
     /// The `defer` scripts written into each open document: they run once it is closed.
     pub(crate) written_deferred: HashMap<NodeId, Vec<crate::scripts::ScriptOptions>>,
     /// The open `streamHTMLUnsafe` writables, by the id their sink holds.
@@ -70,10 +81,9 @@ pub(crate) struct Documents {
     pub(crate) agent_keys: HashMap<(Option<NodeId>, Origin), bool>,
     /// When the `Last-Modified` of each document's response says it changed, in epoch milliseconds.
     pub last_modified: HashMap<NodeId, f64>,
-    /// What the XML parser of the page has still to do, in document order.
-    pub parser_steps: VecDeque<XmlStep>,
-    /// The entries at the bottom of `pinned_nodes` that hold its open elements.
-    pub parser_pins: usize,
+    /// What each XML parser has still to do, in document order.
+    pub xml_steps: HashMap<NodeId, VecDeque<XmlStep>>,
+    pub stopped_parsers: HashMap<NodeId, ParserStop>,
 }
 /// The time a `Last-Modified` header names, in epoch milliseconds.
 pub(crate) fn last_modified(value: &str) -> Option<f64> {
@@ -139,6 +149,9 @@ impl Documents {
         self.about_bases.retain(|n, _| !freed.contains(n));
         self.cloned_bases.retain(|n, _| !freed.contains(n));
         self.open_parsers.retain(|n, _| !freed.contains(n));
+        self.xml_steps.retain(|n, _| !freed.contains(n));
+        self.stopped_parsers.retain(|n, _| !freed.contains(n));
+        self.ready_promises.retain(|n, _| !freed.contains(n));
         self.written_deferred.retain(|n, _| !freed.contains(n));
         self.html_streams.retain(|_, s| !freed.contains(&s.target));
         self.utf16_cdata.retain(|n, _| !freed.contains(n));
@@ -155,7 +168,96 @@ impl Documents {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DocumentPhase { Parsed, ContentLoaded, Loaded }
+
+impl Documents {
+    pub(crate) fn reset_readiness(&mut self, doc: NodeId) {
+        let mut old = self.ready_promises.remove(&doc).unwrap_or_default();
+        if let Some(entry) = self.firing_content_loaded.iter_mut().rev().find(|e| e.0 == Some(doc)) {
+            *entry = (None, old[DocumentPhase::ContentLoaded as usize].as_mut().and_then(CachedPromise::take_resolvers));
+        }
+    }
+
+    fn ready_resolver(&mut self, doc: NodeId, phase: DocumentPhase) -> Option<Capability> {
+        self.ready_promises.get_mut(&doc)?[phase as usize].as_mut()?.take_resolvers()
+    }
+}
+
+impl WebHost {
+    pub(crate) fn document_readiness(&self, doc: NodeId) -> ReadyState {
+        if self.documents.open_parsers.contains_key(&doc) { return ReadyState::Loading; }
+        if doc == self.page.doc { self.ready_state } else { self.frames.doc_ready_state(doc).unwrap_or(ReadyState::Complete) }
+    }
+
+    fn reached_phase(&self, doc: NodeId, phase: DocumentPhase) -> bool {
+        match self.document_readiness(doc) {
+            ReadyState::Complete => true,
+            ReadyState::Loading => false,
+            ReadyState::Interactive => match phase {
+                DocumentPhase::Parsed => true,
+                DocumentPhase::Loaded => false,
+                DocumentPhase::ContentLoaded => {
+                    let fired = if doc == self.page.doc { self.page.dom_content_loaded } else {
+                        self.frames.frame_of_doc(doc).is_some_and(|f| self.frames.by_iframe[&f].dcl_fired)
+                    };
+                    fired && !self.documents.firing_content_loaded.iter().any(|e| e.0 == Some(doc))
+                }
+            },
+        }
+    }
+}
+
+pub(crate) fn ready_promise(cx: &mut JsContext, t: JsValue, phase: DocumentPhase) -> JsResult<JsValue> {
+    let doc = match with_host(cx, |vm, h| h.document_receiver(vm, t)) {
+        Ok(doc) => doc,
+        Err(e) => return Capability::from_result(cx, Err(e)),
+    };
+    if let Some(p) = host_parts(cx)?.1.documents.ready_promises.get(&doc).and_then(|row| row[phase as usize]) {
+        return Ok(p.value());
+    }
+    crate::js_host::in_receiver_realm(cx, t, |cx| {
+        let promise = CachedPromise::new(cx)?;
+        let h = host_parts(cx)?.1;
+        h.documents.ready_promises.entry(doc).or_default()[phase as usize] = Some(promise);
+        if h.reached_phase(doc, phase) { resolve_ready(cx, doc, phase)?; }
+        Ok(promise.value())
+    })
+}
+
+pub(crate) fn resolve_ready(cx: &mut JsContext, doc: NodeId, phase: DocumentPhase) -> JsResult<()> {
+    if let Some(cap) = host_parts(cx)?.1.documents.ready_resolver(doc, phase) {
+        cap.root(cx);
+        cap.settle(cx, Ok(JsValue::UNDEFINED))?;
+    }
+    Ok(())
+}
+
 impl crate::PageSession {
+    /// Parsed and loaded resolve before readystatechange. Its checkpoint
+    /// runs the promise reactions after the event listeners.
+    pub(crate) fn fire_readiness_change(&mut self, doc: NodeId, phase: DocumentPhase, events: &mut crate::session::Events) {
+        if self.host.documents.ready_promises.contains_key(&doc) {
+            self.invoke_callback(|cx| resolve_ready(cx, doc, phase));
+        }
+        self.fire_node(doc, "readystatechange", "Event", false, false, Default::default(), events);
+    }
+
+    pub(crate) fn fire_content_loaded(&mut self, doc: NodeId, events: &mut crate::session::Events) {
+        let page = self.document;
+        self.host.documents.firing_content_loaded.push((Some(doc), None));
+        self.fire_node(doc, "DOMContentLoaded", "Event", true, false, Default::default(), events);
+        if self.document != page { return; }
+        let (current, previous) = self.host.documents.firing_content_loaded.pop().unwrap();
+        let resolver = previous.or_else(|| self.host.documents.ready_resolver(current?, DocumentPhase::ContentLoaded));
+        if let Some(cap) = resolver {
+            self.run_js_task(events, |cx| {
+                cap.root(cx);
+                cap.settle(cx, Ok(JsValue::UNDEFINED))
+            });
+        }
+    }
+
     /// Resolve a live document's origin for the browser. A stale handle
     /// must never observe the origin of the document that replaced it.
     pub fn document_origin(&self, document: NodeHandle) -> Option<Origin> {
@@ -209,6 +311,11 @@ impl WebHost {
             let blank = frame.url.scheme() == "about" && matches!(frame.url.path(), "blank" | "srcdoc");
             if !blank || doc != start && self.documents.given_origins.contains_key(&doc) {
                 source.get_or_insert(doc);
+            }
+            // A hosted popup is a top-level document. Its frame marker has no DOM
+            // parent, and its origin already accounts for the opener's sandbox.
+            if self.frames.popups.contains_key(&iframe) {
+                return source.filter(|_| frame.active && matches!(self.documents.given_origins.get(&doc), Some(Origin::Tuple { .. })));
             }
             doc = self.page.dom.composed_root(iframe);
         }
@@ -564,7 +671,8 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         Some(|cx, t, _| {
             let (vm, h) = host_parts(cx)?;
             let doc = h.document_receiver(vm, t)?;
-            let cached = crate::js_host::internal(vm, t, 0);
+            let target = h.unwrap_proxy_target(vm, t, HostClass::Node);
+            let cached = crate::js_host::internal(vm, target, 0);
             if cached.is_object() {
                 return Ok(cached);
             }
@@ -574,8 +682,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
                 u64::from(doc.0.get()),
                 vec![t],
             );
-            if let Some(internal) = vm.host_internal_mut(t.as_obj().unwrap())
-            {
+            if let Some(internal) = vm.host_internal_mut(target.as_obj().unwrap()) {
                 internal.push(value);
             }
             Ok(value)
@@ -639,6 +746,20 @@ fn doctype_field(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue>
         "publicId" => &d.public_id,
         _ => &d.system_id,
     }))
+}
+
+pub(crate) fn new_instruction(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error("ProcessingInstruction requires new")); }
+    crate::dom_bindings::require_args(cx, a, 1)?;
+    let (doc, fallback) = with_host(cx, |vm, h| {
+        let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
+        Ok((h.wrap_node(vm, doc), h.proto(vm, "ProcessingInstruction")))
+    })?;
+    let proto = cx.prototype_for_new(cx.vm.native_new_target, fallback)?;
+    let data = a.get(1).copied().filter(|v| !v.is_undefined()).unwrap_or_else(|| cx.vm.new_string(""));
+    let node = character(cx, doc, &[a[0], data], true)?;
+    cx.vm.set_object_proto(node.as_obj().unwrap(), Some(proto));
+    Ok(node)
 }
 
 fn character(cx: &mut JsContext, t: JsValue, a: &[JsValue], pi: bool) -> JsResult<JsValue> {

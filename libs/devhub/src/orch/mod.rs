@@ -109,7 +109,7 @@ pub fn start(ep: &makepad_remote::Endpoint, machine: &str, leases: Arc<LeaseMast
     }
     // a lane's lease comes from the worktree the lane registry holds for it
     let lanes = store.clone();
-    leases.set_lane_trees(Arc::new(move |lane: &str| lanes.read(|d| d.lanes.iter().rev().find(|l| l.name == lane && l.state == "live").map(|l| l.path.clone()))));
+    leases.set_lane_trees(Arc::new(move |lane: &str| lanes.read(|d| d.lanes.iter().rev().find(|l| l.name == lane && l.state == "live").map(|l| l.path.to_string()))));
     let ctx = Arc::new(Ctx { store, leases, machine: machine.to_string(), repo, home: crate::proto::home(), monitor });
     // a build a self-update exec'd into rolls back by itself should it panic in its first minutes
     roll::guard_fresh_build(&ctx);
@@ -188,7 +188,7 @@ pub fn leases() -> Option<Arc<LeaseMaster>> {
 /// an error.
 pub fn fleet_rustc(ctx: &Ctx, os: &str) -> Option<String> {
     let nodes = ctx.leases.nodes();
-    let versions: Vec<(String, String, String)> = nodes.iter().filter(|n| n.up).filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.os.to_ascii_lowercase(), c.rustc.clone()))).filter(|(_, _, v)| !v.is_empty()).collect();
+    let versions: Vec<(String, String, String)> = nodes.iter().filter(|n| n.up).filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.os.to_ascii_lowercase(), c.rustc.to_string()))).filter(|(_, _, v)| !v.is_empty()).collect();
     static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap();
     let mut say_once = |key: (String, String), sev: crate::proto::Sev, line: String| {
@@ -259,9 +259,10 @@ pub(crate) fn fits(needs: &[(String, String)], caps: Option<&crate::lease::Caps>
                 "arm64" | "aarch64" => "aarch64",
                 other => other,
             };
-            c.arch == want
+            want.eq_ignore_ascii_case("any") || c.arch == want
         }
-        "os" => c.os == *v,
+        // (a MakepadOS box runs Linux work in its guest)
+        "os" => c.os == *v || v == "linux" && c.os == "makepados" && crate::lease::sched::linux_vm(c),
         _ => true,
     })
 }
@@ -475,6 +476,11 @@ mod preempt_tests {
         assert!(!super::fits(&n("arch=arm64,os=macos"), Some(&caps)));
         assert!(super::fits(&n(""), Some(&caps)));
         assert!(!super::fits(&n(""), None));
+        let guest = crate::lease::Caps { arch: "aarch64".into(), os: "makepados".into(), vm: vec!["linux-arm64".into()], ..Default::default() };
+        for needs in ["os=linux,arch=any", "os=linux,arch=arm64", "os=makepados"] { assert!(super::fits(&n(needs), Some(&guest)), "{needs}"); }
+        assert!(super::fits(&n("os=linux,arch=any"), Some(&caps)));
+        assert!(!super::fits(&n("os=linux,arch=x64"), Some(&guest)));
+        assert!(!super::fits(&n("os=linux"), Some(&crate::lease::Caps { vm: vec![], ..guest })));
     }
 
     #[test]

@@ -1071,7 +1071,7 @@ fn is_unit(unit: &str) -> bool {
         // Windows box (the windows bucket); `wintest <pkg>/<target>`: its tests on a Windows box
         // (the windows-tests bucket); `boundary <app>`: its boundary audit (the fast bucket,
         // qboundary_one)
-        (Some("check" | "present" | "cargo" | "tests" | "test" | "guard" | "wasm" | "windows" | "wintest" | "boundary"), Some(_)) => true,
+        (Some("check" | "present" | "cargo" | "tests" | "test" | "guard" | "wasm" | "windows" | "wintest" | "boundary" | MAKEPADOS), Some(_)) => true,
         (Some("suite"), Some(_)) => words.next().is_none(),
         (Some("devhub"), Some("makepad-devhub")) => words.next().is_none(),
         _ => false,
@@ -1367,7 +1367,7 @@ fn resolve_jit_owner(repo: &Path, home: &Path, tip: &Pair, entries: &[Entry], hi
     let ids = changers.iter().map(|&i| entries[i].id).collect();
     let agents: Vec<_> = changers.iter().map(|&i| &entries[i].agent).filter(|a| valid(a)).cloned().collect::<BTreeSet<_>>().into_iter().collect();
     if !agents.is_empty() {
-        let why = format!("routed to {} (changed the JIT in this range)", agents.join(", "));
+        let why = format!("routed to {} (changed Relax in this range)", agents.join(", "));
         return JitOwner { agents, why, jit_changers: ids };
     }
     if let Ok(text) = std::fs::read_to_string(home.join(JIT_OWNER_FILE)) {
@@ -1380,11 +1380,11 @@ fn resolve_jit_owner(repo: &Path, home: &Path, tip: &Pair, entries: &[Entry], hi
         let packages: BTreeSet<_> = crate::orch::ci::workspace_crates(&tree).into_iter().filter(|k| dirs.contains(&k.dir)).map(|k| k.package).collect();
         if let Some(e) = history.iter().filter(|e| e.state == St::Landed && live_branches.contains(&e.branch) && valid(&e.agent))
             .filter(|e| e.touched.iter().any(|p| packages.contains(p))).max_by_key(|e| (e.changed_ms, e.id)) {
-            let why = format!("routed to {} (newest live JIT lane {}, landing #{})", e.agent, e.branch, e.id);
+            let why = format!("routed to {} (newest live Relax lane {}, landing #{})", e.agent, e.branch, e.id);
             return JitOwner { agents: vec![e.agent.clone()], why, jit_changers: ids };
         }
     }
-    JitOwner { agents: Vec::new(), why: "no live JIT lane in recent landings; routed to main".to_string(), jit_changers: ids }
+    JitOwner { agents: Vec::new(), why: "no live Relax lane in recent landings; routed to main".to_string(), jit_changers: ids }
 }
 
 /// Of the landings that moved a unit's key (index, and whether it moved the unit's own inputs and
@@ -1487,7 +1487,7 @@ fn unit_lines(text: &str) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
             built.clear();
         } else if let Some(build) = line.strip_prefix("error: could not compile ").filter(|b| b.starts_with('`')) {
             built.push(format!("{NOT_BUILT}{}", crate::proto::clean(build.split(" due to ").next().unwrap_or(build).trim_end(), 200)));
-        } else if line.starts_with("HUNG: ") {
+        } else if crate::testlog::watch_stopped(line) {
             if let Some((head, rest)) = line.split_once("; its stacks: ") {
                 let tok = rest.strip_suffix(" in the run's kept logs").unwrap_or(rest);
                 if !tok.contains(';') && (is_kept_abs_path(tok) || is_single_segment(tok) || tok.strip_prefix("devhub job result ").is_some_and(is_lease_id)) { own.push(line.to_owned()); }
@@ -1877,10 +1877,16 @@ pub fn repro_said(unit: &str, cmd: &str) -> String {
 }
 
 /// What a pure JIT error is laid to in the ledger and STILL FAILING.
-pub const JIT_ERROR: &str = "JIT error, not a landing's red: ";
+pub const JIT_ERROR: &str = "Relax error, not a landing's red: ";
+/// [`JIT_ERROR`] and [`NATIVE_LINT`] as ledger rows of older hubs hold them.
+const OLD_JIT_ERROR: &str = "JIT error, not a landing's red: ";
+const OLD_NATIVE_LINT: &str = "warnings only: native lint the JIT check doesn't run";
+
+fn laid_to_jit(who: &str) -> bool { who.starts_with(JIT_ERROR) || who.starts_with(OLD_JIT_ERROR) }
+fn laid_to_native_lint(who: &str) -> bool { who.starts_with(NATIVE_LINT) || who.starts_with(OLD_NATIVE_LINT) }
 
 fn row_pure_jit_error(row: &Value, key: &str) -> bool {
-    if row.get("broke").and_then(|b| b.get(key)).and_then(Value::as_str).is_some_and(|who| who.starts_with(JIT_ERROR)) { return true; }
+    if row.get("broke").and_then(|b| b.get(key)).and_then(Value::as_str).is_some_and(laid_to_jit) { return true; }
     let Some(Value::Obj(faults)) = row.get("jit_errors") else { return false };
     let pure = |f: &Value| f.get("mixed").and_then(Value::as_bool) == Some(false);
     faults.iter().any(|(u, f)| unit_key(u) == key && pure(f))
@@ -1994,7 +2000,7 @@ pub const COMPILE_RED: &str = "compile red: ";
 
 /// Note for a native host `cargo `/`tests ` check unit that failed on warnings only:
 /// `makepad check` under the JIT does not run every rustc late lint.
-pub const NATIVE_LINT: &str = "warnings only: native lint the JIT check doesn't run";
+pub const NATIVE_LINT: &str = "warnings only: native lint the Relax check doesn't run";
 
 /// How a build that could not compile starts among its unit's errors ([`unit_lines`]).
 const NOT_BUILT: &str = "could not compile ";
@@ -2258,7 +2264,7 @@ fn native_warning_only_units(text: &str) -> BTreeSet<String> {
             }
             has_warning = false;
             has_non_warning = false;
-        } else if ["error:", "error[", "HUNG: ", "EXIT: ", "FAILED ", "TESTCHECK-FAIL:", "DEPCHECK-FAIL:", "WASMCHECK-FAIL:", "panicked at "]
+        } else if ["error:", "error[", "HUNG: ", "MEMORY: ", "EXIT: ", "FAILED ", "TESTCHECK-FAIL:", "DEPCHECK-FAIL:", "WASMCHECK-FAIL:", "panicked at "]
             .iter().any(|prefix| line.starts_with(prefix)) || (line.starts_with("thread '") && line.contains(" panicked at ")) {
             has_non_warning = true;
         } else if let Some((_, said)) = location(line) {
@@ -2329,7 +2335,7 @@ fn jit_fault_units(text: &str) -> BTreeMap<String, JitFault> {
             pending_test = Some(false);
         } else if let Some((kind, record)) = jit_fault_line(line) {
             offer(kind, line, record);
-        } else if line.starts_with("HUNG: ") || line.starts_with("violation\tFAIL") || line.starts_with("option-entry\tFAIL") || line.contains("panic parked") {
+        } else if crate::testlog::watch_stopped(line) || line.starts_with("violation\tFAIL") || line.starts_with("option-entry\tFAIL") || line.contains("panic parked") {
             real_failure = true;
         } else if let Some((_, msg)) = panic_header(line) {
             real_failure |= !msg_is_ice(msg);
@@ -2575,7 +2581,7 @@ fn probe_says(key: &str, outcome: &Outcome, text: &str) -> Option<bool> {
 /// Record why this probe gave no verdict, retaining the JIT record when it supplied one.
 fn probe_unknown(key: &str, text: &str, why: &mut String, fields: &mut Vec<(&str, Value)>) {
     if let Some((_, f)) = jit_fault_units(last_run(text)).into_iter().find(|(unit, _)| unit_key(unit) == key) {
-        *why = format!("JIT error during probe (not a verdict on this landing): {} ({})", f.kind.label(), f.line);
+        *why = format!("Relax error during probe (not a verdict on this landing): {} ({})", f.kind.label(), f.line);
         if let Some(rec) = &f.record { fields.push(("jit_record", s(rec))); }
     }
     fields.push(("why", s(&*why)));
@@ -3120,7 +3126,7 @@ pub(crate) fn record_replay_flips(home: &Path, keys: &[String], attempt: &crate:
     let at = attempt.at.short();
     let passed = format!("{CI} {at}");
     let rows: Vec<_> = keys.iter().map(|key| intermittent_row(CI, key, key, &at, &passed, attempt.granted_ms,
-        Path::new(&attempt.log), red_log, attempt.granted_ms)).collect();
+        Path::new(attempt.log.as_str()), red_log, attempt.granted_ms)).collect();
     append_intermittent(home, &rows, attempt.step != 0 || attempt.run_n != 0)
 }
 
@@ -3387,7 +3393,7 @@ fn run_bisect(repo: &Path, home: &Path, store: &Store, emit: &dyn Fn(Sev, String
         let owner = test_owner(repo, &history, &job);
         let who = owner.as_ref().map_or_else(|| "its owner unknown: no landing found for its file".to_string(), |(e, file)| format!("its owner {}, which last changed {file}", who_of(e)));
         let note = jit_note(&std::fs::read_to_string(&job.log).unwrap_or_default(), &job.unit)
-            .map_or_else(|| "the red run's JIT said nothing of it".to_string(), |n| format!("the JIT at its failure: {n}"));
+            .map_or_else(|| "the red run's Relax said nothing of it".to_string(), |n| format!("Relax at its failure: {n}"));
         finish(Named::Owner(owner.map(|(e, _)| e)), probes, format!("{heading} of {}: flaky or not reproduced: {at}; {note}; {who}; red: {}{}; red log {}",
             what(), crate::proto::clean(&job.line, 200), red_output(Path::new(&job.log)), job.log))
     };
@@ -3557,7 +3563,7 @@ fn leg_at_tip(repo: &Path, home: &Path, emit: &dyn Fn(Sev, String, String), prob
         Some(false) => {
             let (failed, owner) = (leg_line(&job.log, &job.unit), leg_owner(repo, history, job));
             let note = failed.and_then(|(_, shard_log)| std::fs::read_to_string(shard_log).ok()).and_then(|text| text.lines().rev().find_map(jit_note_of))
-                .map_or_else(|| "the red run's JIT said nothing of it".to_string(), |n| format!("the JIT at its failure: {n}"));
+                .map_or_else(|| "the red run's Relax said nothing of it".to_string(), |n| format!("Relax at its failure: {n}"));
             let who = owner.as_ref().map_or_else(|| "its owner unknown: no landing found for its file".to_string(), |(e, file)| format!("its owner {}, which last changed {file}", who_of(e)));
             (Named::Owner(owner.map(|(e, _)| e)), format!("{heading}: flaky or not reproduced: green at its red tip (log {}); {note}; {who}; {red}", log.display()))
         }
@@ -3684,7 +3690,7 @@ fn file_blame(files: &[String], since: &[Entry], touched: &[Option<&[String]>], 
 
 /// `<unit> still failing since <who>`, for a `who` from [`origin`] or a row.
 pub fn still_since(who: &str) -> String {
-    if who.starts_with(BISECTED) || who.starts_with(ORIGIN_UNKNOWN) || who.starts_with(INTERMITTENT) || who.starts_with(BY_TEST) || who.starts_with(FIRST_RUN) || who.starts_with(COMPILE_RED) || who.starts_with(STOPPED_BY) || who.starts_with(JIT_ERROR) || who.starts_with(NATIVE_LINT) { who.to_string() } else { format!("since {who}") }
+    if who.starts_with(BISECTED) || who.starts_with(ORIGIN_UNKNOWN) || who.starts_with(INTERMITTENT) || who.starts_with(BY_TEST) || who.starts_with(FIRST_RUN) || who.starts_with(COMPILE_RED) || who.starts_with(STOPPED_BY) || laid_to_jit(who) || laid_to_native_lint(who) { who.to_string() } else { format!("since {who}") }
 }
 
 /// A unit stopped by hand ([`stop`]): its `HUNG: ` line's `stopped by <by>[: <why>], <s> s into
@@ -3713,7 +3719,7 @@ const SOURCE_STEPS: [&str; 3] = [STATICS_STEP, "private", "rustfmt"];
 /// The buckets whose next run looks again at what failed (land_gate.sh's GATE_RETRY). CI needs no
 /// telling: a shard with no proof at its inputs runs; prebuild lists its legs under each new JIT;
 /// the full bucket runs everything.
-const RERUNS: [&str; 6] = ["fast", "hot", "tests", "mac", WINDOWS, WINDOWS_TESTS];
+const RERUNS: [&str; 7] = ["fast", "hot", "tests", "mac", MAKEPADOS, WINDOWS, WINDOWS_TESTS];
 
 /// The full bucket's name ([`full`]).
 pub const FULL: &str = "full";
@@ -3722,7 +3728,7 @@ pub const FULL: &str = "full";
 const CI: &str = "ci";
 
 /// The buckets `devhub bucket run` starts ([`kick`]).
-const KICKED: [&str; 6] = ["fast", "tests", "hot", "mac", CI, FULL];
+const KICKED: [&str; 7] = ["fast", "tests", "hot", "mac", MAKEPADOS, CI, FULL];
 
 /// The file that starts a bucket's run at its next look ([`spawn`]).
 fn kick_file(home: &Path, name: &str) -> PathBuf {
@@ -3762,7 +3768,7 @@ const SHARDED: [&str; 2] = ["tests", FULL];
 pub const STOPPED_BY: &str = "stopped by ";
 
 const STOP_RECORD_ERR: &str = "could not read stop record for ";
-const STOPPABLE: [&str; 7] = ["fast", "tests", FULL, "hot", "mac", WINDOWS, WINDOWS_TESTS];
+const STOPPABLE: [&str; 8] = ["fast", "tests", FULL, "hot", "mac", MAKEPADOS, WINDOWS, WINDOWS_TESTS];
 
 fn devhub_home() -> PathBuf {
     crate::orch::ctx().map(|c| c.home.clone()).unwrap_or_else(crate::proto::home)
@@ -3804,10 +3810,17 @@ fn clean_stop_why(why: &str) -> String {
     }
 }
 
+/// The sidecars of a run's legs that count as the run's own: a leg may be running when the run's
+/// is not there.
+fn leg_sidecars(bucket: &str, log: &Path) -> Vec<PathBuf> {
+    let legs: &[usize] = match bucket { MAKEPADOS => &[1, 2], WINDOWS_TESTS => &[3], _ => &[] };
+    legs.iter().map(|i| shard_log(log, *i).with_extension("log.run")).collect()
+}
+
 fn has_run_sidecar(logs: &Path, bucket: &str, ms: u64) -> bool {
     let log = logs.join(format!("{bucket}-{ms}.log"));
     log.with_extension("log.run").exists()
-        || (bucket == WINDOWS_TESTS && shard_log(&log, 3).with_extension("log.run").exists())
+        || leg_sidecars(bucket, &log).iter().any(|sidecar| sidecar.exists())
 }
 
 fn stop_on(home: &Path, json: &str, ops: &StopOps<'_>) -> Result<String, String> {
@@ -3851,15 +3864,18 @@ fn stop_on(home: &Path, json: &str, ops: &StopOps<'_>) -> Result<String, String>
         let node = (ops.stop_lease)(lease, &by, &why)?;
         Ok(format!("{bucket} run {ms} {leg} ({lease} on {node}): {desc}; its stacks: devhub job result {lease}"))
     };
-    if matches!(bucket, WINDOWS | WINDOWS_TESTS) {
-        let legs = if bucket == WINDOWS { vec![(WINDOWS, log.clone())] } else {
-            vec![("corpus", shard_log(&log, 3)), (WINDOWS_TESTS, log.clone()), ("rerun", shard_log(&log, 1)), ("known", shard_log(&log, 2))]
+    if matches!(bucket, WINDOWS | WINDOWS_TESTS | MAKEPADOS) {
+        let legs = match bucket {
+            MAKEPADOS => [MakepadOsCheck::Domain, MakepadOsCheck::Venus].map(|check| (check.name(), check.log(&log))).into(),
+            WINDOWS => vec![(WINDOWS, log.clone())],
+            _ => vec![("corpus", shard_log(&log, 3)), (WINDOWS_TESTS, log.clone()), ("rerun", shard_log(&log, 1)), ("known", shard_log(&log, 2))],
         };
         for (leg, path) in legs {
             let text = std::fs::read_to_string(path).unwrap_or_default();
             let Some(lease) = text.lines().rev().find_map(granted).filter(|l| (ops.live_node)(l).is_some()) else { continue };
             let corpus_only = leg == WINDOWS_TESTS && !shard_log(&log, 3).exists() && text.lines().any(|l| l.starts_with("windows-tests: ") && l.contains("corpus file(s)"));
             if unit == leg || unit == format!("step {leg}") || matches!(unit.as_str(), "current" | "gate")
+                || (bucket == MAKEPADOS && unit == format!("{MAKEPADOS} {leg}"))
                 || (corpus_only && matches!(unit.as_str(), "corpus" | "step corpus")) {
                 return stop_lease(lease, if corpus_only { "corpus" } else { leg });
             }
@@ -4189,7 +4205,7 @@ pub fn status(home: &Path, landed: &[Entry]) -> Vec<String> {
     let bucket = |r: &Value| r.get("bucket").and_then(Value::as_str).unwrap_or("").to_string();
     let started = |r: &Value| r.get("started_ms").and_then(Value::as_u64).unwrap_or(0);
     let bisects = { let _lock = BISECTS.lock().unwrap(); bisect_rows(home).unwrap_or_default() };
-    for name in RERUNS.into_iter().chain([FULL, CI]) {
+    for name in RERUNS.into_iter().chain([FULL, CI, JITLEGS]) {
         // (a red a later run of another bucket passed is closed: [`open_reds`]; a leg a later
         // proof passed: [`ci_reds`])
         let mut still = reds(crate::orch::ctx().map(|c| c.repo.as_path()), &rows, name);
@@ -4197,7 +4213,18 @@ pub fn status(home: &Path, landed: &[Entry]) -> Vec<String> {
         // its bisect's answer, when one named a landing: ahead of the landings of its range
         for (key, (_, who, _)) in still.iter_mut() {
             if let Some(b) = bisected(&bisects, &rows, landed, name, key) {
-                *who = if who.starts_with(NATIVE_LINT) { format!("{NATIVE_LINT}; {b}") } else { b };
+                *who = if laid_to_native_lint(who) { format!("{NATIVE_LINT}; {b}") } else { b };
+            }
+        }
+        for (unit, who, log) in still.values_mut() {
+            let row = rows.iter().find(|r| bucket(r) == name && r.get("log").and_then(Value::as_str) == Some(log.as_str()));
+            if let Some(said) = row.and_then(|r| relax_bug(r, unit)) { who.push_str(&said); }
+        }
+        if name == JITLEGS {
+            let runs: Vec<Value> = rows.iter().filter(|r| bucket(r) == JITLEGS).cloned().collect();
+            for (unit, who, _) in still.values_mut() {
+                let n = jitleg_streak(&runs, unit).0;
+                if n > 1 { who.push_str(&format!("; red {n} runs in a row")); }
             }
         }
         // a red whose package changed after its run started: that run predates the change, and
@@ -4388,9 +4415,7 @@ fn next_base(row: &Value) -> Option<Pin> {
 fn finish_run(log: &Path, result: Result<(), JudgeError>) -> Result<(), JudgeError> {
     if matches!(&result, Err(JudgeError::NoVerdict(_))) {
         let mut sidecars = vec![log.with_extension("log.run")];
-        if bucket_of(log) == WINDOWS_TESTS {
-            sidecars.push(shard_log(log, 3).with_extension("log.run"));
-        }
+        sidecars.extend(leg_sidecars(&bucket_of(log), log));
         for sidecar in sidecars {
             match std::fs::remove_file(&sidecar) {
                 Ok(()) => {}
@@ -4466,8 +4491,13 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
     let base_pin = base.clone();
     let (base, tip_pin, tip) = (base.map(|b| b.pair()), tip, &tip.pair());
     if let Some(why) = &outcome.no_verdict {
+        // a wait for a box is said as it starts; `devhub bucket` shows it while it lasts
+        let waits_on = why == NO_MAKEPADOS_BOX && {
+            let judged = rows_of(home, name).first().and_then(|r| r.get("started_ms")?.as_u64()).unwrap_or(0);
+            no_verdict_since(home, name, judged).is_some_and(|(_, before)| before == *why)
+        };
         note_no_verdict(home, name, started, why, &outcome.log);
-        emit("bucket", Sev::Warn, format!("bucket {name} {}: no verdict: {why} ({}); it runs again at its next turn", tip_short(tip_pin), outcome.log), String::new());
+        if !waits_on { emit("bucket", Sev::Warn, format!("bucket {name} {}: no verdict: {why} ({}); it runs again at its next turn", tip_short(tip_pin), outcome.log), String::new()); }
         return Err(JudgeError::NoVerdict(format!("no verdict on {}: {why}", tip_short(tip_pin))));
     }
     let ended = wall_ms();
@@ -4678,7 +4708,7 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
             entries.iter().zip(&units).filter(|(_, us)| us.contains(unit)).map(|(e, _)| who_of(e)).collect::<Vec<_>>().join(", ")
         });
         let key = unit_key(unit);
-        if native_lint_keys.contains(&key) && !who.starts_with(NATIVE_LINT) {
+        if native_lint_keys.contains(&key) && !laid_to_native_lint(&who) {
             who = if who.is_empty() {
                 let log = Path::new(&outcome.log).file_name().map(|l| l.to_string_lossy().into_owned());
                 let unk = log.map_or_else(|| ORIGIN_UNKNOWN.to_string(), |l| format!("{ORIGIN_UNKNOWN}, first failed in {l}"));
@@ -4699,7 +4729,7 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
         let key = unit_key(unit);
         if !broke.contains_key(&key) { broke.insert(key.clone(), who.clone()); hand_keys.insert(key); }
     }
-    let live: BTreeSet<String> = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.branch.clone()).collect());
+    let live: BTreeSet<String> = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.branch.to_string()).collect());
     let jit_owner = (!jit_faults.is_empty()).then(|| resolve_jit_owner(repo, home, tip, &entries, &history, &live));
     let mut jit_keys = BTreeSet::new();
     let mut jit_errors = Vec::new();
@@ -4734,7 +4764,7 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
         .filter_map(|key| passed_after(&all, name, &key, started).map(|by| (key, by))).collect();
     tell.retain(|key, who| !who.is_empty() && !passed_since.contains_key(key));
     let before = reds(Some(repo), &all, name);
-    let before_real: BTreeMap<_, _> = before.iter().filter(|(_, (_, who, _))| !who.starts_with(JIT_ERROR)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let before_real: BTreeMap<_, _> = before.iter().filter(|(_, (_, who, _))| !laid_to_jit(who)).map(|(k, v)| (k.clone(), v.clone())).collect();
     // each new red's one bisect, where the bucket has a probe: a failing test's always (its red tip
     // first: a test can fail once and pass again, and one a later run passed is probed there
     // alone), a check's when its attribution names nobody or several landings. A red a bisect
@@ -4854,6 +4884,8 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
         ("unit_mb", Value::Obj(mb.iter().map(|(u, n)| (u.clone(), Value::Int(*n as i64))).collect())),
         // the threads each ran on, which its seconds and peak were measured at
         ("unit_jobs", Value::Obj(threads.iter().map(|(u, n)| (u.clone(), Value::Int(*n as i64))).collect())),
+        // its failed tests as they went natively, asked once while they stay red ([`native_env`])
+        ("native", Value::Obj(unit_native(last_run(&text)).into_iter().map(|(u, t)| (u, Value::Obj(t.into_iter().map(|(t, a)| (t, s(&a))).collect()))).collect())),
         ("unit_apps", Value::Obj(apps.iter().map(|(u, n)| (u.clone(), Value::Int(*n as i64))).collect())),
         // a part's slowest tests, `[name, s, MB]` slowest first, and the tests that ran at its
         // highest look (land_gate.sh test_times)
@@ -4868,10 +4900,10 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
     if let Some(owner) = &jit_owner {
         for (unit, f) in &jit_faults {
             let key = unit_key(unit);
-            if !f.mixed && before.get(&key).is_some_and(|(_, who, _)| who.starts_with(JIT_ERROR)) { continue; }
+            if !f.mixed && before.get(&key).is_some_and(|(_, who, _)| laid_to_jit(who)) { continue; }
             let output = kept_suffix(&[unit], &kept, &kept_tests);
             let reason = if f.mixed {
-                format!("JIT error beside real failure(s) in {unit} ({}: {}); {} (real failure still blamed/bisected)", f.kind.label(), f.line, owner.why)
+                format!("Relax error beside real failure(s) in {unit} ({}: {}); {} (real failure still blamed/bisected)", f.kind.label(), f.line, owner.why)
             } else {
                 format!("{JIT_ERROR}{unit} ({}: {}); {}, not bisected", f.kind.label(), f.line, owner.why)
             };
@@ -4925,7 +4957,7 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
             .chain(by_file.iter().filter(|(u, _)| !bisected(&unit_key(u))).map(|(u, (_, who))| format!("{u} broken by {who}")))
             .chain(first.iter().map(|(u, who)| format!("{u} {who}")))
             .chain(by_hand.iter().map(|(u, (_, who))| format!("{u} {who}")))
-            .chain(pure_jit.iter().map(|(u, f)| format!("{u}: JIT error ({}: {})", f.kind.label(), f.line)))
+            .chain(pure_jit.iter().map(|(u, f)| format!("{u}: Relax error ({}: {})", f.kind.label(), f.line)))
             .chain(by_test.iter().filter(|(key, _)| !bisected(key)).map(|(key, who)| format!("{key} failing {who} (log {})", outcome.log)))
             .chain(passed_since.iter().map(|(key, by)| format!("{key} passed since in a later run of the {by} bucket: closed, nobody told")))
             .chain(jobs.iter().map(|j| if j.closed { format!("{} runs once more at its red tip: its owner is told should it pass there", j.unit) }
@@ -4970,6 +5002,113 @@ fn judge(name: &str, home: &Path, repo: &Path, store: &Store, emit: &dyn Fn(&str
 pub fn prebuild(home: &Path, repo: &Path, store: &Store, started: u64, base: Option<Pair>, tip: &Pair, outcome: Outcome) -> Result<(), String> {
     let emit = |kind: &str, sev: Sev, line: String, detail: String| store.event(kind, sev, line, Some(detail));
     judge("prebuild", home, repo, store, &emit, started, base.as_ref().map(pin_of), &pin_of(tip), None, |_| Ok(outcome)).map_err(|e| e.to_string())
+}
+
+/// The JIT correctness legs' name in the ledger ([`jitlegs`]). No thread of its own: orch/jitlegs.rs
+/// runs them.
+pub const JITLEGS: &str = "jitlegs";
+
+/// A leg of a jitlegs run that ended with a verdict: its log's text, and whether it failed.
+pub struct JitLeg {
+    pub name: String,
+    pub failed: bool,
+    pub summary: String,
+    pub text: String,
+}
+
+/// What a leg said of its steps: the red ones as units (`jitleg:<leg>/<step>`), those the tree's
+/// `known_red` list holds back (why, or None when it passed), and whether it got past its build.
+fn jitleg_steps(leg: &JitLeg) -> (Vec<String>, Vec<(String, Option<String>)>, bool) {
+    let part = last_run(&leg.text);
+    let unit = |step: &str| format!("jitleg:{}/{step}", leg.name);
+    let mut red: Vec<&str> = part.lines().filter_map(|l| l.strip_prefix("GATESTEP fail ")).map(str::trim).filter(|s| !s.is_empty() && !s.contains(char::is_whitespace)).collect();
+    // (the arm64 and nocodegen legs name theirs on their verdict line alone)
+    if red.is_empty() && leg.failed {
+        red = leg.summary.split_once("-FAIL:").map_or("", |(_, said)| said.split(" [lease ").next().unwrap_or("")).split_whitespace()
+            .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))).collect();
+        if red.is_empty() { red.push("leg"); }
+    }
+    red.sort_unstable();
+    red.dedup();
+    let ended = !red.iter().any(|s| matches!(*s, "build" | "build-warnings" | "leg"));
+    let known = part.lines().filter_map(|l| l.strip_prefix("GATEKNOWN ")).filter_map(|l| {
+        let (said, why) = l.split_once(" :: ")?;
+        let (how, step) = said.split_once(' ')?;
+        Some((unit(step), (how == "fail").then(|| why.to_string())))
+    }).collect();
+    (red.into_iter().map(unit).collect(), known, ended)
+}
+
+/// How many of the legs' runs in a row left `unit` red, newest first in `rows`, the first of them,
+/// and the newest run before it that ran its leg to the end without it.
+fn jitleg_streak<'a>(rows: &'a [Value], unit: &str) -> (usize, Option<&'a Value>, Option<&'a Value>) {
+    let holds = |r: &Value, list: &str, what: &str| r.get(list).and_then(Value::as_arr).is_some_and(|l| l.iter().any(|u| u.as_str() == Some(what)));
+    let leg = unit.strip_prefix("jitleg:").and_then(|u| u.split_once('/')).map_or("", |(leg, _)| leg);
+    let (mut n, mut first) = (0, None);
+    for r in rows {
+        if holds(r, "failing", unit) {
+            n += 1;
+            first = Some(r);
+        } else if holds(r, "legs", leg) {
+            return (n, first, Some(r));
+        }
+    }
+    (n, first, None)
+}
+
+/// A jitlegs run in the ledger, as bucket `jitlegs`: each red step a unit, with the tip it was last
+/// green at and the landings since that changed the JIT; the open reds its ended legs no longer say,
+/// passed. A step red in a second run in a row is said once, to those landings' agents (else the
+/// JIT's owner) and main: one red alone may be the box's.
+pub fn jitlegs(home: &Path, repo: &Path, store: &Store, started: u64, tip: &Pair, legs: &[JitLeg]) -> Result<(), String> {
+    if legs.is_empty() { return Ok(()); }
+    let rows = rows_of(home, JITLEGS);
+    let at = pin_of(tip);
+    let (mut failing, mut known, mut ended) = (Vec::new(), Vec::new(), Vec::new());
+    for leg in legs {
+        let (red, held, whole) = jitleg_steps(leg);
+        failing.extend(red);
+        known.extend(held);
+        if whole { ended.push(leg.name.clone()); }
+    }
+    let of_ended = |unit: &str| ended.iter().any(|leg| unit.strip_prefix("jitleg:").and_then(|u| u.strip_prefix(leg.as_str())).is_some_and(|u| u.starts_with('/')));
+    let passed: Vec<String> = still_failing(&rows).into_keys().filter(|u| of_ended(u) && !failing.contains(u) && !known.iter().any(|(k, _)| k == u)).collect();
+    let mut history: Option<Vec<Entry>> = None;
+    let mut broke = Vec::new();
+    for unit in &failing {
+        let (n, first, green) = jitleg_streak(&rows, unit);
+        if n >= 2 { continue; }
+        let red_at = first.and_then(|r| r.get("tip")).and_then(read_tip).unwrap_or_else(|| at.clone());
+        let green_at = green.and_then(|r| r.get("tip")).and_then(read_tip);
+        let history = match &mut history {
+            Some(h) => h,
+            None => history.insert(store.history("land")?.iter().filter_map(|v| Entry::parse(&v.to_json())).filter(|e| e.state == St::Landed).collect()),
+        };
+        let range = green_at.as_ref().map_or(Ok(Vec::new()), |g| range_landings(repo, g, &red_at, history).map(|(r, _, _)| r)).unwrap_or_default();
+        let live = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.branch.to_string()).collect());
+        let owner = resolve_jit_owner(repo, home, &red_at.pair(), &range, history, &live);
+        let changers: Vec<String> = range.iter().filter(|e| owner.jit_changers.contains(&e.id)).map(who_of).collect();
+        let who = format!("{} ({}; {})", tip_short(&red_at), green_at.as_ref().map_or("not seen green before".to_string(), |g| format!("green at {}", tip_short(g))),
+            if changers.is_empty() { "no landing between changed Relax".to_string() } else { format!("Relax landings between: {}", few(&changers.join(", "), 6)) });
+        if n == 1 {
+            let line = format!("jitlegs {}: {unit} red in two runs in a row, since {who}; {}. Fix it, or name it with its reason in tools/run/fixture/known_red.allow", tip_short(&at), owner.why);
+            store.event("bucket", Sev::Err, line.clone(), None);
+            for agent in owner.agents.iter().map(String::as_str).chain(std::iter::once("main")) {
+                if let Err(e) = crate::notes::leave_red(home, agent, &line, started, std::slice::from_ref(unit)) { eprintln!("devhub {JITLEGS}: agent notes: {e}"); }
+            }
+        }
+        broke.push((unit.clone(), s(&who)));
+    }
+    let log = home.join("jitlegs").join(crate::orch::stamp(started));
+    let list = |l: &[String]| Value::Arr(l.iter().map(s).collect());
+    let held: Vec<String> = known.iter().map(|(u, why)| match why { Some(why) => format!("{u} known red: {why}"), None => format!("{u} is on the known-red list and passes: its line can go") }).collect();
+    append(home, obj(vec![
+        ("bucket", s(JITLEGS)), ("tip", tip_value(&at)), ("started_ms", Value::Int(started as i64)), ("ended_ms", Value::Int(wall_ms() as i64)),
+        ("ok", Value::Bool(failing.is_empty())), ("failing", list(&failing)), ("passed", list(&passed)), ("legs", list(&ended)),
+        // (a step put on the known-red list closes its open red)
+        ("retired", Value::Arr(known.iter().map(|(u, _)| s(u)).collect())),
+        ("broke", Value::Obj(broke)), ("landings", Value::Arr(Vec::new())), ("summary", s(&held.join("; "))), ("log", s(&*log.to_string_lossy())),
+    ])).map_err(|e| format!("bucket ledger: {e}"))
 }
 
 /// Bucket `name` at a stage of its run ([`Board::doing`]) until this drops.
@@ -5066,7 +5205,7 @@ pub fn spawn(name: &str, timing: Timing, repo: PathBuf, home: PathBuf, publish: 
                 None => Ok(Outcome { tip: None, ok: true, failing: Vec::new(), log: String::new(), summary: "baseline".into(), no_verdict: None }),
             });
             finish_run(&log, result)?;
-            BOARD.doing(&name, Some(("keeping its failed run's JITs", wall_ms(), format!("asks the boxes that ran them to hold them; log {}", log.display()))));
+            BOARD.doing(&name, Some(("keeping its failed run's Relax builds", wall_ms(), format!("asks the boxes that ran them to hold them; log {}", log.display()))));
             keep_failed_jits(&name, &home, &log, &ask_node, &away_nodes(), &|sev, line, detail| emit("bucket", sev, line, detail));
             // (its row's tip, or its base when its gate stopped short of its units)
             Ok(rows_of(&home, &name).first().and_then(next_base).unwrap_or(tip))
@@ -5239,8 +5378,9 @@ fn test_run(repo: PathBuf, home: PathBuf, proofs: Arc<crate::gateproof::Store>, 
         // starts on what the run before it proved. An adopted run's shards take theirs back as
         // their leases run on ([`Need::Running`]).
         let first = Mutex::new(if adopted.is_none() { BOARD.slot(&home, log, 1, Need::Lease, &|| true, &say) } else { None });
-        let QueueMade { why, proven, retry, times, peaks, jobs, apps, tests, floor } = queue_made(log, adopted.is_some(), || {
-            let (units, why) = if full { (Vec::new(), vec![format!("full: every package's tests at {}, no proof reused", tip_short(tip))]) } else { proofs.proven(&repo, &tip.pair()) };
+        let QueueMade { why, proven, retry, times, peaks, jobs, apps, tests, native, floor } = queue_made(log, adopted.is_some(), || {
+            let (units, mut why) = if full { (Vec::new(), vec![format!("full: every package's tests at {}, no proof reused", tip_short(tip))]) } else { proofs.proven(&repo, &tip.pair()) };
+            why.extend(crate::gateproof::stale(&repo, &tip.pair()));
             let rows = test_rows(&home);
             QueueMade {
                 why,
@@ -5251,11 +5391,12 @@ fn test_run(repo: PathBuf, home: PathBuf, proofs: Arc<crate::gateproof::Store>, 
                 jobs: jobs_env(&rows),
                 apps: apps_env(&rows),
                 tests: test_times_env(&rows),
+                native: native_env(&rows),
                 floor: ram_floor(&rows),
             }
         });
         // (made again from the saved queue by a master that adopts the run: the same bytes)
-        let input = match QueueInput::write(log, &[&proven, &times, &peaks, &jobs, &apps, &tests]) { Ok(i) => i, Err(e) => return verdict(Err(e), "", log) };
+        let input = match QueueInput::write(log, &[&proven, &times, &peaks, &jobs, &apps, &tests, &native]) { Ok(i) => i, Err(e) => return verdict(Err(e), "", log) };
         let reach = format!("GATE_FULL={}", if full { "1" } else { "" });
         let (bases, nested) = (base.pair(), nested_bases(base, tip));
         let (shards, cores) = match adopted {
@@ -5298,7 +5439,7 @@ fn test_run(repo: PathBuf, home: PathBuf, proofs: Arc<crate::gateproof::Store>, 
                     let mut lease = vec!["lease", "test", "--needs", needs.as_str(), "--cores", ask, "--cost", "large", "--class", class, "--priority", "background", "--lane", crate::lease::sched::TESTS_LANE, "--rev", rev, "--run-since", since, "--yields"];
                     if let Some(gb) = floor { lease.extend(["--ram-floor-gb", gb.as_str()]); }
                     lease.extend(["--input", input.arg.as_str()]);
-                    let gate = ["env", retry, sharded, reach, nested, "GATE_QUEUE=1", "bash", "tools/run/fixture/land_gate.sh", "testrun", &bases.work, &bases.main];
+                    let gate = ["env", retry, sharded, reach, nested, "GATE_QUEUE=1", "GATE_COMPARE=1", "bash", "tools/run/fixture/land_gate.sh", "testrun", &bases.work, &bases.main];
                     let needed = || dealer.lock().unwrap_or_else(|e| e.into_inner()).needed();
                     // its pool slot for as long as its lease (a lost one's second, too)
                     let mut held = if i == 1 { first.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
@@ -5343,7 +5484,7 @@ fn test_run(repo: PathBuf, home: PathBuf, proofs: Arc<crate::gateproof::Store>, 
                 lease.extend(["--input", input.arg.as_str()]);
                 // (one shard's: its units are what the shards left, and a long one takes its cores)
                 let sharded = format!("GATE_SHARDS=1 {cores}");
-                let gate = ["env", retry.as_str(), sharded.as_str(), reach.as_str(), nested.as_str(), only.as_str(), "bash", "tools/run/fixture/land_gate.sh", "testrun", bases.work.as_str(), bases.main.as_str()];
+                let gate = ["env", retry.as_str(), sharded.as_str(), reach.as_str(), nested.as_str(), only.as_str(), "GATE_COMPARE=1", "bash", "tools/run/fixture/land_gate.sh", "testrun", bases.work.as_str(), bases.main.as_str()];
                 let i = shards + 1;
                 let mut held = None;
                 let mut slot = |need: Need| {
@@ -5500,7 +5641,7 @@ fn run_jits(text: &str, failing: &BTreeSet<String>) -> Vec<(String, String, Opti
             }
         }
         let Some((_, keys, bins, failed)) = parts.last_mut() else { continue };
-        let key = line.strip_prefix("jit: kept ").or_else(|| line.strip_prefix("devhub: kept the JIT binary ")).map(str::trim).filter(|k| k.len() == 24 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+        let key = line.strip_prefix("jit: kept ").or_else(|| line.strip_prefix("devhub: kept the Relax binary ")).or_else(|| line.strip_prefix("devhub: kept the JIT binary ")).map(str::trim).filter(|k| k.len() == 24 && k.bytes().all(|b| b.is_ascii_hexdigit()));
         if let Some(k) = key.filter(|k| !keys.iter().any(|o| o == k)) { keys.push(k.to_string()); }
         bins.extend(line.split_whitespace().filter(|w| w.starts_with('/') && w.rsplit('/').next().is_some_and(|f| f.starts_with("makepad.jit-"))).map(str::to_string));
         *failed |= line.strip_prefix("GATEUNIT fail ").is_some_and(|u| failing.contains(&unit_key(u.trim())));
@@ -5552,10 +5693,10 @@ fn hold_run_jits(log: &Path, part: &str, ask: &dyn Fn(&str, &str) -> Result<(), 
                 // so two shards ending at once ran their lines together (two boxes' names as one, 11-14)
                 let line = format!("{node} {hold}\n");
                 if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(run_holds(log)).and_then(|mut f| f.write_all(line.as_bytes())) {
-                    eprintln!("bucket: {}: {e} (the hold of JIT {key} on {node} stays until released by hand)", run_holds(log).display());
+                    eprintln!("bucket: {}: {e} (the hold of Relax build {key} on {node} stays until released by hand)", run_holds(log).display());
                 }
             }
-            Err(e) => eprintln!("bucket: the JIT {key} a shard of {} ran on {node} is not held to its verdict: {e}", log.display()),
+            Err(e) => eprintln!("bucket: the Relax build {key} a shard of {} ran on {node} is not held to its verdict: {e}", log.display()),
         }
     }
 }
@@ -5565,7 +5706,7 @@ fn release_holds(name: &str, file: &Path, ask: &dyn Fn(&str, &str) -> Result<(),
     let Ok(held) = std::fs::read_to_string(file) else { return };
     for (node, hold) in held.lines().filter_map(|l| l.split_once(' ')) {
         if let Err(e) = ask(node, &format!("jit-unkeep {hold}")) {
-            emit(Sev::Warn, format!("bucket {name}: the hold {hold} on {node} of its run's JIT stays: {e}"), String::new());
+            emit(Sev::Warn, format!("bucket {name}: the hold {hold} on {node} of its run's Relax build stays: {e}"), String::new());
         }
     }
     let _ = std::fs::remove_file(file);
@@ -5599,7 +5740,7 @@ fn stale_holds(home: &Path, now_ms: u64) -> Vec<String> {
     let logs = home.join("bucket-logs");
     SHARDED.iter().flat_map(|name| unjudged_holds(&logs, name).into_iter().filter(|(ms, _)| now_ms.saturating_sub(*ms) > STALE_HOLDS_MS).map(move |(ms, file)| {
         let holds: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| l.split_once(' ')).map(|(node, hold)| format!("{hold} on {node}")).collect();
-        format!("bucket {name}: its run {name}-{ms} ({} h ago) got no verdict and still holds its shards' JITs: {}; its bucket's next verdict lets them go", now_ms.saturating_sub(ms) / 3_600_000, holds.join(", "))
+        format!("bucket {name}: its run {name}-{ms} ({} h ago) got no verdict and still holds its shards' Relax builds: {}; its bucket's next verdict lets them go", now_ms.saturating_sub(ms) / 3_600_000, holds.join(", "))
     })).collect()
 }
 
@@ -5641,7 +5782,7 @@ fn keep_failed_jits(name: &str, home: &Path, log: &Path, ask: &dyn Fn(&str, &str
             let hold = format!("{}-{}", stem.trim_end_matches(".log"), &key[..8]);
             match ask(&node, &format!("jit-keep {hold} {key}{}", bin.map_or(String::new(), |b| format!(" {b}")))) {
                 Ok(()) => keeps.push(obj(vec![("bucket", s(name)), ("log", s(&stem)), ("node", s(&node)), ("key", s(&key)), ("hold", s(&hold)), ("units", Value::Arr(failed.iter().map(s).collect()))])),
-                Err(e) => emit(Sev::Warn, format!("bucket {name}: the JIT {key} its failed run ran on {node} is not kept: {e}"), String::new()),
+                Err(e) => emit(Sev::Warn, format!("bucket {name}: the Relax build {key} its failed run ran on {node} is not kept: {e}"), String::new()),
             }
         }
     }
@@ -5663,7 +5804,7 @@ fn keep_failed_jits(name: &str, home: &Path, log: &Path, ask: &dyn Fn(&str, &str
         match ask(&field(k, "node"), &format!("jit-unkeep {}", field(k, "hold"))) {
             Ok(()) => false,
             Err(e) => {
-                emit(Sev::Warn, format!("bucket {name}: the JIT {} kept on {} for its failed run {} stays: {e}", field(k, "key"), field(k, "node"), field(k, "log")), String::new());
+                emit(Sev::Warn, format!("bucket {name}: the Relax build {} kept on {} for its failed run {} stays: {e}", field(k, "key"), field(k, "node"), field(k, "log")), String::new());
                 true
             }
         }
@@ -5694,24 +5835,24 @@ fn run_shape(log: &Path) -> Option<(usize, u32)> {
 const QUEUE_INPUT: &str = "GATE_QUEUE_DIR";
 
 /// A gate run's queue values (`GATE_PROVEN`, `GATE_TIMES`, `GATE_PEAKS`, `GATE_JOBS`, `GATE_APPS`,
-/// `GATE_TEST_TIMES`) as its lease's input archive beside its log ([`QUEUE_INPUT`]), never its
+/// `GATE_TEST_TIMES`, `GATE_NATIVE`) as its lease's input bundle beside its log ([`QUEUE_INPUT`]), never its
 /// environment: as `env` values of its command every process of its units inherited them, 88-140
 /// KB and growing with the queue, and a JIT that packed its run's environment into one string
 /// failed its exec past 128 KiB: one Fab target's part was red in every tests run on one box
-/// (11-19). A box takes the archive once by its hash; it goes from beside the log when the run
-/// ends (the saved queue makes the same bytes again, [`queue_tar`]).
+/// (11-19). A box takes the bundle once by its hash; it goes from beside the log when the run
+/// ends (the saved queue makes the same bytes again, [`queue_bundle`]).
 struct QueueInput {
     file: PathBuf,
-    /// `--input`'s `GATE_QUEUE_DIR=<archive>`
+    /// `--input`'s `GATE_QUEUE_DIR=<bundle>`
     arg: String,
 }
 
 impl QueueInput {
     fn write(log: &Path, vars: &[&str]) -> Result<QueueInput, String> {
-        let file = log.with_extension("log.queue.tar");
+        let file = log.with_extension("log.queue.bundle");
         // (whole or not at all: a restarted master's run writes it again under a holder it adopts)
-        let temp = log.with_extension("log.queue.tar.tmp");
-        std::fs::write(&temp, queue_tar(vars)).and_then(|_| std::fs::rename(&temp, &file)).map_err(|e| format!("bucket queue input {}: {e}", file.display()))?;
+        let temp = log.with_extension("log.queue.bundle.tmp");
+        queue_bundle(vars).and_then(|b| std::fs::write(&temp, b)).and_then(|_| std::fs::rename(&temp, &file)).map_err(|e| format!("bucket queue input {}: {e}", file.display()))?;
         Ok(QueueInput { arg: format!("{QUEUE_INPUT}={}", file.display()), file })
     }
 }
@@ -5722,35 +5863,16 @@ impl Drop for QueueInput {
     }
 }
 
-/// `vars` (`NAME=value` each) as a tar archive of one file per name holding its value: the same
-/// values make the same bytes (one time, no owner), so a box holds a queue once.
-fn queue_tar(vars: &[&str]) -> Vec<u8> {
-    // (a fixed time: one of 1970 reads as implausibly old to some tars)
-    const MTIME: u64 = 1_790_000_000;
-    let mut out = Vec::new();
-    for var in vars {
-        let (name, value) = var.split_once('=').unwrap_or((var, ""));
-        let mut h = [0u8; 512];
-        let n = name.len().min(100);
-        h[..n].copy_from_slice(&name.as_bytes()[..n]);
-        let mut octal = |at: usize, len: usize, v: u64| h[at..at + len].copy_from_slice(format!("{v:0w$o}\0", w = len - 1).as_bytes());
-        octal(100, 8, 0o644);
-        octal(108, 8, 0);
-        octal(116, 8, 0);
-        octal(124, 12, value.len() as u64);
-        octal(136, 12, MTIME);
-        h[148..156].fill(b' ');
-        h[156] = b'0';
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[263..265].copy_from_slice(b"00");
-        let sum: u32 = h.iter().map(|b| *b as u32).sum();
-        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        out.extend_from_slice(&h);
-        out.extend_from_slice(value.as_bytes());
-        out.resize(out.len().div_ceil(512) * 512, 0);
+/// `vars` (`NAME=value` each) as a tree bundle of one file per name holding its value: the same
+/// values make the same bytes, so a box holds a queue once.
+fn queue_bundle(vars: &[&str]) -> std::io::Result<Vec<u8>> {
+    let mut files: Vec<(&str, &str)> = vars.iter().map(|var| var.split_once('=').unwrap_or((var, ""))).collect();
+    files.sort_unstable();
+    let mut bundle = makepad_tree_bundle::Writer::new(Vec::new())?;
+    for (name, value) in files {
+        bundle.file(name, 0o644, value.len() as u64, value.as_bytes())?;
     }
-    out.resize(out.len() + 1024, 0);
-    out
+    bundle.finish()
 }
 
 /// What a tests run's one queue is made from, fixed at its start beside its log (`.log.queue`): its
@@ -5770,6 +5892,8 @@ struct QueueMade {
     jobs: String,
     apps: String,
     tests: String,
+    /// a red test's native answer, once asked ([`native_env`])
+    native: String,
     floor: Option<String>,
 }
 
@@ -5795,13 +5919,14 @@ impl QueueMade {
             apps: env("GATE_APPS").unwrap_or_else(|| "GATE_APPS=".into()),
             // (one before the tests' measures: its parts dealt by sorted name, as then)
             tests: env("GATE_TEST_TIMES").unwrap_or_else(|| "GATE_TEST_TIMES=".into()),
+            native: env("GATE_NATIVE").unwrap_or_else(|| "GATE_NATIVE=".into()),
             floor: text.lines().find_map(|l| l.strip_prefix(FLOOR)).map(str::to_string),
         })
     }
 
     fn write(&self, log: &Path) -> std::io::Result<()> {
         let mut text: String = self.why.iter().flat_map(|w| w.lines()).map(|w| format!("{WHY}{w}\n")).collect();
-        for env in [&self.proven, &self.retry, &self.times, &self.peaks, &self.jobs, &self.apps, &self.tests] { text.push_str(&format!("{env}\n")); }
+        for env in [&self.proven, &self.retry, &self.times, &self.peaks, &self.jobs, &self.apps, &self.tests, &self.native] { text.push_str(&format!("{env}\n")); }
         if let Some(gb) = &self.floor { text.push_str(&format!("{FLOOR}{gb}\n")); }
         let temp = Self::file(log).with_extension("queue.tmp");
         std::fs::write(&temp, text).and_then(|_| std::fs::rename(&temp, Self::file(log)))
@@ -6452,6 +6577,39 @@ fn jobs_env(rows: &[Value]) -> String {
     format!("GATE_JOBS={}", last_measures(rows, "unit_jobs").iter().map(|(u, n)| format!("{u}={n}")).collect::<Vec<_>>().join(";"))
 }
 
+/// A run's failed tests as they went natively (native_compare.py's `GATENATIVE <unit> ::
+/// <test>=<answer> ..`), by unit.
+fn unit_native(text: &str) -> BTreeMap<String, Vec<(String, String)>> {
+    text.lines().filter_map(|l| {
+        let (unit, tests) = l.strip_prefix("GATENATIVE ")?.split_once(" :: ")?;
+        Some((unit.to_string(), tests.split_whitespace().filter_map(|t| t.rsplit_once('=')).map(|(t, a)| (t.to_string(), a.to_string())).collect()))
+    }).collect()
+}
+
+/// The native answers of units still red, as land_gate.sh's GATE_NATIVE (`<unit> :: <test>=<answer>
+/// ..` joined by `;`): a test runs natively once while its unit stays red. `rows`: newest first.
+fn native_env(rows: &[Value]) -> String {
+    let (mut passed, mut known) = (BTreeSet::new(), BTreeMap::<&str, BTreeMap<&str, &str>>::new());
+    for row in rows.iter().take(TIMES_ROWS) {
+        if let Some(Value::Obj(units)) = row.get("native") {
+            for (unit, tests) in units.iter().filter(|(u, _)| !passed.contains(u.as_str())) {
+                let Value::Obj(tests) = tests else { continue };
+                let known = known.entry(unit).or_default();
+                for (test, answer) in tests { known.entry(test).or_insert(answer.as_str().unwrap_or("")); }
+            }
+        }
+        passed.extend(row.get("ran_ok").and_then(Value::as_arr).unwrap_or_default().iter().filter_map(Value::as_str));
+    }
+    format!("GATE_NATIVE={}", known.iter().map(|(u, tests)| format!("{u} :: {}", tests.iter().map(|(t, a)| format!("{t}={a}")).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(";"))
+}
+
+/// What a red unit's row adds to who broke it: its tests that pass natively and fail under the JIT.
+fn relax_bug(row: &Value, unit: &str) -> Option<String> {
+    let Value::Obj(tests) = row.get("native")?.get(unit)? else { return None };
+    let bugs: Vec<&str> = tests.iter().filter(|(_, a)| a.as_str() == Some("pass")).map(|(t, _)| t.as_str()).collect();
+    (!bugs.is_empty()).then(|| format!("; a RELAX BUG, passes natively: {}", few(&bugs.join(", "), 3)))
+}
+
 /// Each unit's newest app count for the shard's slot decision, including a measured zero.
 fn apps_env(rows: &[Value]) -> String {
     format!("GATE_APPS={}", last_measures(rows, "unit_apps").iter().map(|(u, n)| format!("{u}={n}")).collect::<Vec<_>>().join(";"))
@@ -6784,6 +6942,143 @@ const MAC_NEEDS: &str = "os=macos,gui=1";
 /// a Mac without the tip's JIT runs first (11-17).
 const MAC_CLASS: &str = "test bash mac_tests.sh @landq-mac";
 
+/// The MakepadOS bucket's name ([`makepados`]).
+pub const MAKEPADOS: &str = "makepados";
+const MAKEPADOS_LANE: &str = "landq-makepados";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MakepadOsCheck { Domain, Venus }
+
+impl MakepadOsCheck {
+    fn name(self) -> &'static str {
+        match self { Self::Domain => "domain", Self::Venus => "venus" }
+    }
+
+    fn needs(self) -> &'static str {
+        match self {
+            Self::Domain => "os=makepados,role=pool",
+            Self::Venus => "os=linux,arch=aarch64,vm-gpu=venus,role=pool",
+        }
+    }
+
+    fn command(self) -> &'static [&'static str] {
+        match self {
+            Self::Domain => &["makepad", "check", "-p", "makepad-strict-json", "--lib"],
+            Self::Venus => &["vulkaninfo", "--summary"],
+        }
+    }
+
+    fn ready(self, nodes: &[crate::lease::sched::NodeView]) -> bool {
+        use crate::lease::{sched, Kind};
+        let mut req = sched::Req::new(MAKEPADOS_LANE, Kind::Test);
+        req.needs = sched::parse_needs(self.needs());
+        let argv = self.command().iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        req.run_options(crate::lease::Src::Tree, None, None, "", &argv);
+        nodes.iter().filter(|n| n.up && n.dev && !n.draining).filter_map(|n| n.caps.as_ref()).any(|c| {
+            sched::slots(c, Kind::Test) > 0 && req.meets_needs(c)
+                && (self == Self::Domain || c.vm_pool.is_some_and(|p| p.ready(crate::lease::runner::VmGpu::Venus)))
+        })
+    }
+
+    fn passed(self, code: i32, out: &str) -> bool {
+        code == 0 && (self == Self::Domain || venus_gpu(out))
+    }
+
+    /// Its log beside the run's: the run's own sidecar must outlast each leg's.
+    fn log(self, run: &Path) -> PathBuf {
+        shard_log(run, match self { Self::Domain => 1, Self::Venus => 2 })
+    }
+}
+
+/// Whether one GPU in `vulkaninfo --summary` is the guest's Venus device. Vulkan 1.1 devices list
+/// no driver, so there the device's type and name say it. A software device is no evidence.
+fn venus_gpu(out: &str) -> bool {
+    let mut gpus: Vec<HashMap<&str, &str>> = Vec::new();
+    for line in out.lines().map(str::trim) {
+        if line.strip_prefix("GPU").and_then(|l| l.strip_suffix(':')).is_some_and(|n| n.parse::<u32>().is_ok()) {
+            gpus.push(HashMap::new());
+        } else if let (Some(gpu), Some((key, value))) = (gpus.last_mut(), line.split_once('=')) {
+            gpu.insert(key.trim(), value.trim());
+        }
+    }
+    gpus.iter().any(|gpu| {
+        let field = |key: &str| gpu.get(key).copied().unwrap_or("");
+        let software = field("deviceType") == "PHYSICAL_DEVICE_TYPE_CPU"
+            || ["deviceName", "driverName", "driverID"].iter().any(|key| field(key).to_ascii_lowercase().contains("llvmpipe"));
+        !software && (field("driverName").eq_ignore_ascii_case("venus") || field("driverID").contains("MESA_VENUS")
+            || field("deviceType") == "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" && field("deviceName").contains("Venus"))
+    })
+}
+
+/// Why a `makepados` run judged nothing: no box could take a check. [`judge`] says it once per wait.
+const NO_MAKEPADOS_BOX: &str = "waiting for a ready MakepadOS pool box";
+
+/// The platform smoke: a Relax domain check and the Venus GPU of an ARM64 guest, each on a small
+/// lease pinned to the tip.
+pub fn makepados(repo: PathBuf, home: PathBuf) -> Run {
+    Arc::new(move |base, tip, log| {
+        let Some(base) = base else { return no_verdict("no MakepadOS baseline".into()) };
+        let started = log_started(log).unwrap_or_else(wall_ms);
+        let within = || wall_ms().saturating_sub(started) < 120_000;
+        let ready = |check: MakepadOsCheck| within() && crate::orch::leases().is_some_and(|lm| check.ready(&lm.nodes()));
+        makepados_checks(base, tip, log, &ready, &mut |check, path| {
+            let rev = tip_rev(&repo, tip)?;
+            let lease = ["lease", "test", "--needs", check.needs(), "--cost", "small", "--priority", "background",
+                "--lane", MAKEPADOS_LANE, "--rev", &rev];
+            let (status, out, _) = lease_run(&home, &repo, &lease, check.command(), &[], path, (base, tip),
+                &within, &mut |_| true, &|| false, &|| false, None);
+            Ok((status, out))
+        })
+    })
+}
+
+/// Runs each check a box is `ready` for with `lease`. A skipped check writes no unit pass, so it
+/// clears no earlier failure; a run whose checks were all skipped has no verdict, and its base stays.
+fn makepados_checks(base: &Pin, tip: &Pin, log: &Path, ready: &dyn Fn(MakepadOsCheck) -> bool,
+    lease: &mut dyn FnMut(MakepadOsCheck, &Path) -> Result<(Result<Option<i32>, String>, String), String>) -> Outcome {
+    let mut text = String::new();
+    let mut ok = true;
+    let mut ran = 0usize;
+    let mut lost_lease = false;
+    for check in [MakepadOsCheck::Domain, MakepadOsCheck::Venus] {
+        let name = check.name();
+        let path = check.log(log);
+        // A running Venus guest owns the pool and clears venus_ready, so an adopted leg is not
+        // asked whether its box is ready.
+        if !path.with_extension("log.run").exists() && !ready(check) {
+            text.push_str(&format!("STEP makepados {name} skipped (no ready pool box within budget)\n"));
+            continue;
+        }
+        if !log.with_extension("log.run").exists() {
+            if let Some(Err(e)) = log_started(log).map(|started| save_run(log, std::process::id(), started, base, tip)) {
+                eprintln!("bucket {MAKEPADOS}: {}: {e} (a master restart before it ends loses it)", log.display());
+            }
+        }
+        let (status, out) = match lease(check, &path) { Ok(ran) => ran, Err(e) => return no_verdict(e) };
+        text.push_str(&format!("STEP makepados {name}\n{out}\n"));
+        let gone = lost(&status);
+        if gone || out.lines().any(|l| l == NOT_NEEDED) {
+            lost_lease |= gone;
+            text.push_str(&format!("STEP makepados {name} skipped ({})\n", if gone { "its lease was lost" } else { "no box within budget" }));
+            continue;
+        }
+        let pass = match status {
+            Ok(Some(code)) => check.passed(code, &out),
+            Ok(None) => return no_verdict(format!("makepados {name} ended without an exit status")),
+            Err(e) => return no_verdict(e),
+        };
+        ran += 1;
+        ok &= pass;
+        text.push_str(&format!("GATEUNIT {} makepados {name}\n", if pass { "ok" } else { "fail" }));
+    }
+    if ran == 0 {
+        return no_verdict(if lost_lease { "its lease was lost before a check ended".into() } else { NO_MAKEPADOS_BOX.into() });
+    }
+    text.push_str(if ok { "NODEGATE-OK\n" } else { "NODEGATE-FAIL: makepados\n" });
+    if let Err(e) = std::fs::write(log, &text) { return no_verdict(format!("{}: {e}", log.display())); }
+    verdict(Ok(Some(if ok { 0 } else { 1 })), &text, log)
+}
+
 /// The windows bucket's name ([`windows`]).
 pub const WINDOWS: &str = "windows";
 
@@ -7041,7 +7336,7 @@ pub fn windows_tests(repo: PathBuf, home: PathBuf) -> Run {
                 let lease = ["lease", "test", "--needs", "os=windows", "--cost", "medium", "--priority", "background", "--lane", "landq-windows-tests", "--class", WINDOWS_CORPUS_CLASS, "--rev", &rev];
                 let argv = corpus_argv(&runs);
                 let gate: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let why = [format!("{WINDOWS_TESTS}: {} corpus file(s) under the JIT, which the landings reach or still red there, a red one once more: {}", runs.len(), runs.iter().map(|u| format!("{} ({})", u.name(), u.why)).collect::<Vec<_>>().join(", "))];
+                let why = [format!("{WINDOWS_TESTS}: {} corpus file(s) under Relax, which the landings reach or still red there, a red one once more: {}", runs.len(), runs.iter().map(|u| format!("{} ({})", u.name(), u.why)).collect::<Vec<_>>().join(", "))];
                 let (status, out, _) = lease_run(&home, &repo, &lease, &gate, &why, &corpus_log, (base, tip), &|| true, &mut |_| true, &|| false, &|| false, None);
                 if stopped("corpus", &out) {
                     if cargo.is_empty() { return stopped_windows_tests(log, &gone, &out, &stopped_steps); }
@@ -7358,7 +7653,7 @@ fn corpus_runs(status: &Result<Option<i32>, String>, text: &str, units: &[WinUni
         }
     }
     if built == Some(false) {
-        return Some(units.iter().map(|_| (WinRun::Broke("the JIT did not build on Windows".into(), build.clone()), None)).collect());
+        return Some(units.iter().map(|_| (WinRun::Broke("Relax did not build on Windows".into(), build.clone()), None)).collect());
     }
     if !done { return None; }
     let of = |r: &Run| -> WinRun {
@@ -7371,8 +7666,8 @@ fn corpus_runs(status: &Result<Option<i32>, String>, text: &str, units: &[WinUni
         }
         let exit = r.exit.map_or("none".to_string(), |c| c.to_string());
         match r.result {
-            None if r.errors.iter().any(|e| e.contains("could not compile")) => WinRun::Broke("it did not compile under the JIT on Windows".into(), r.errors.clone()),
-            None => WinRun::Broke(format!("the JIT ended before its result (exit {exit})"), r.errors.clone()),
+            None if r.errors.iter().any(|e| e.contains("could not compile")) => WinRun::Broke("it did not compile under Relax on Windows".into(), r.errors.clone()),
+            None => WinRun::Broke(format!("Relax ended before its result (exit {exit})"), r.errors.clone()),
             Some(_) => WinRun::Broke(format!("its run failed (exit {exit}), and its output names no test"), r.errors.clone()),
         }
     };
@@ -8201,10 +8496,10 @@ fn resolve_kept_display(part: &str, keep: &Path, meta: Option<&PartManifestMeta>
         } else if let Some(prefix) = ["  unit log: ", "  full --list output: "].into_iter().find(|p| line.starts_with(p)) {
             let Some(path) = resolve(&line[prefix.len()..], true) else { continue };
             shown = Some(format!("{prefix}{path}"));
-        } else if let Some((head, token)) = line.strip_prefix("HUNG: ").and_then(|s| s.split_once("; its stacks: ")) {
+        } else if let Some((head, token)) = Some(line).filter(|l| crate::testlog::watch_stopped(l)).and_then(|l| l.split_once("; its stacks: ")) {
             let tok = token.strip_suffix(" in the run's kept logs").unwrap_or(token);
             shown = Some(match resolve(tok, true) {
-                Some(path) => format!("HUNG: {head}; its stacks: {path}"), None => format!("HUNG: {head}"),
+                Some(path) => format!("{head}; its stacks: {path}"), None => head.to_string(),
             });
         } else if let Some((left, right)) = line.split_once(" in the run's kept logs)") {
             if let Some(at) = left.rfind('(').map(|i| i+1).into_iter().chain(left.rfind("; ").map(|i| i+2)).max() {
@@ -8552,7 +8847,7 @@ fn verdict(status: Result<Option<i32>, String>, text: &str, log: &Path) -> Outco
     let flakes = flake_lines(last_run(text)).into_iter().map(|(unit, tests)| format!("{unit}: a flake, red{}, then green on its rerun at this tip",
         if tests.is_empty() { String::new() } else { format!(" ({})", tests.join(", ")) }));
     let faults = (!failing.is_empty()).then(|| jit_fault_units(last_run(text))).into_iter().flatten()
-        .filter(|(_, f)| !f.mixed).map(|(unit, f)| format!("{unit}: JIT error ({}: {})", f.kind.label(), f.line));
+        .filter(|(_, f)| !f.mixed).map(|(unit, f)| format!("{unit}: Relax error ({}: {})", f.kind.label(), f.line));
     let mut summary = text.lines().filter(|l| l.starts_with("STEP ")).map(str::to_string).chain(memory.into_iter().map(|(_, said)| said)).chain(flakes).chain(faults).collect::<Vec<_>>().join(", ");
     let no_verdict = if let Some((lease, desc)) = stopped {
         if !summary.is_empty() { summary.push_str(", "); }
@@ -9223,7 +9518,7 @@ mod tests {
         };
         let red_tip = [Some(false), Some(false), Some(true), Some(true)];
         let (line, landing, flaky, _, calls, _) = leg_run("leg-flaky", vec![10], [Some(false); 4], None);
-        assert!(flaky && landing.is_none() && calls == [3] && line.contains("flaky or not reproduced: green at its red tip") && line.contains("the JIT at its failure: main waited on lazy compiles 99% of the probe"), "{line}");
+        assert!(flaky && landing.is_none() && calls == [3] && line.contains("flaky or not reproduced: green at its red tip") && line.contains("Relax at its failure: main waited on lazy compiles 99% of the probe"), "{line}");
         let (line, landing, _, told, calls, _) = leg_run("leg-named", vec![10], red_tip, None);
         assert!(landing == Some(10) && told == [10] && calls == [3] && line.contains("turned it red: its error lines name a file it changed"), "{line} {told:?}");
         // ended by devhub on two boxes and red again at its tip: a hang its owner reads, no landing
@@ -9529,7 +9824,7 @@ mod tests {
             CORPUSAGAIN libs/jit/tests/tls.rs\ntest test_crate::keys ... FAILED (3.00 ms)\n  report: panic at libs/jit/tests/tls.rs:9:5: left == right\ntest result: 1 passed; 1 failed. compiled 9 fns\nCORPUSEXIT libs/jit/tests/tls.rs 101\nCORPUSDONE\n";
         let ran = corpus_runs(&Ok(Some(1)), out, &runs).unwrap();
         let keys = WinRun::Failed(vec!["test_crate::keys".into()], vec!["report: panic at libs/jit/tests/tls.rs:9:5: left == right".into()]);
-        assert_eq!(ran, [(WinRun::Broke("the JIT ended before its result (exit -1073741819)".into(), Vec::new()), Some(WinRun::Passed)), (keys.clone(), Some(keys))]);
+        assert_eq!(ran, [(WinRun::Broke("Relax ended before its result (exit -1073741819)".into(), Vec::new()), Some(WinRun::Passed)), (keys.clone(), Some(keys))]);
         let (first, rerun): (Vec<WinRun>, Vec<Option<WinRun>>) = ran.into_iter().unzip();
         let (said, ok) = windows_tests_said(&runs, &first, &rerun);
         assert!(!ok && said.contains("GATEFLAKE wintest jit/corpus:tests/name_cut.rs :: \nGATEUNIT ok wintest jit/corpus:tests/name_cut.rs\n"), "{said}");
@@ -9540,9 +9835,9 @@ mod tests {
         // a file that did not compile under the JIT; the JIT not built breaks them all; a script cut
         // short is no verdict (its lease's)
         let unbuilt = corpus_runs(&Ok(Some(1)), "CORPUSBUILD ok\nCORPUSRUN libs/jit/tests/tls.rs\nerror[E0425]: cannot find value `k` in this scope\nerror: could not compile `libs/jit/tests/tls.rs` (test) due to 1 previous error: no test ran\nCORPUSEXIT libs/jit/tests/tls.rs 1\nCORPUSDONE\n", &runs[1..]).unwrap();
-        assert!(matches!(&unbuilt[0].0, WinRun::Broke(why, lines) if why == "it did not compile under the JIT on Windows" && lines.len() == 2 && lines[0].starts_with("error[E0425]")), "{unbuilt:?}");
+        assert!(matches!(&unbuilt[0].0, WinRun::Broke(why, lines) if why == "it did not compile under Relax on Windows" && lines.len() == 2 && lines[0].starts_with("error[E0425]")), "{unbuilt:?}");
         let nojit = corpus_runs(&Ok(Some(1)), "libs\\relax\\x.rs:3:9: error[E0425]: cannot find value `x`\nCORPUSBUILD fail 101\n", &runs).unwrap();
-        assert!(nojit.iter().all(|(r, again)| again.is_none() && matches!(r, WinRun::Broke(why, l) if why == "the JIT did not build on Windows" && l[0].starts_with("libs/relax/x.rs:3:9: error[E0425]"))), "{nojit:?}");
+        assert!(nojit.iter().all(|(r, again)| again.is_none() && matches!(r, WinRun::Broke(why, l) if why == "Relax did not build on Windows" && l[0].starts_with("libs/relax/x.rs:3:9: error[E0425]"))), "{nojit:?}");
         assert_eq!((corpus_runs(&Ok(Some(1)), "CORPUSBUILD ok\nCORPUSRUN libs/jit/tests/tls.rs\n", &runs), corpus_runs(&Err("lost".into()), "", &runs)), (None, None));
         let (said, _) = windows_tests_said(&corpus[3..4], &[WinRun::Broke(corpus[3].fault.clone().unwrap(), Vec::new())], &[None]);
         assert!(said.contains("wintest jit/corpus:tests/skips.rs: a corpus file runs whole under `makepad test`: its skip list cannot apply\nGATEREPRO") && !said.contains("leaves out"), "an entry that cannot run, red unrun: {said}");
@@ -9687,7 +9982,7 @@ mod tests {
         entry.branch = "rc-l1".into();
         entry.agent = "L1".into();
         let store = Store::open_quiet(dir.path(), "").unwrap();
-        store.update(|doc| doc.land = vec![makepad_strict_json::parse(entry.to_json().as_bytes()).unwrap()]).unwrap();
+        store.update(|doc| doc.land = vec![makepad_strict_json::parse(entry.to_json().as_bytes()).unwrap()].into()).unwrap();
         let warning = "a.rs:1:1: warning: `malloc` redeclared with a different signature";
         let cargo = "cargo pkg-a";
         let cmd = "cargo check --release -p pkg-a";
@@ -9800,7 +10095,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!((jobs[0].unit.as_str(), jobs[0].line.as_str()), (unit, "test_a"));
         let (_, _, line, detail) = events.iter().find(|(k, sev, _, _)| k == "jit_error" && *sev == Sev::Err).unwrap();
-        assert!(line.contains("JIT error beside real failure(s) in test makepad-widgets") && line.contains("real failure still blamed/bisected"), "{line}");
+        assert!(line.contains("Relax error beside real failure(s) in test makepad-widgets") && line.contains("real failure still blamed/bisected"), "{line}");
         let detail = makepad_strict_json::parse(detail.as_bytes()).unwrap();
         assert_eq!(detail.get("mixed").and_then(Value::as_bool), Some(true));
         for agent in ["JITPERF", "main"] {
@@ -9874,7 +10169,7 @@ mod tests {
         let home = dir.path().join("home");
         let store = Store::open_quiet(&home, "").unwrap();
         store.update(|doc| {
-            doc.land = history;
+            doc.land = history.into();
             doc.lanes.push(crate::state::LaneRec { name: "jitperf".into(), branch: "rc-jitperf".into(), state: "live".into(), ..Default::default() });
         }).unwrap();
         let unit = "present makepad-app-synth";
@@ -9902,6 +10197,8 @@ mod tests {
         assert_eq!(fault.get("record"), Some(&Value::Null));
         assert_eq!(still_failing(&rows)[unit].1, format!("{JIT_ERROR}host fault: {host}; {owner}"));
         assert_eq!(retry_env(&rows), format!("GATE_RETRY={unit}"));
+        assert!([JIT_ERROR, OLD_JIT_ERROR, NATIVE_LINT, OLD_NATIVE_LINT].iter().all(|said| still_since(said) == *said), "an older hub's rows read alike");
+        assert!(laid_to_jit(OLD_JIT_ERROR) && laid_to_native_lint(OLD_NATIVE_LINT) && !laid_to_jit(OLD_NATIVE_LINT));
         assert!(matches!(proven_tip(&home, &|p| p.pair() == *base), Proven::Stay(why) if why.contains(JIT_ERROR)));
         let expected = format!("bucket fast {}: {JIT_ERROR}{unit} (host fault: {host}); {owner}, not bisected (its output: devhub job result J12); log {}", tip.short(), home.join("fast-2.log").display());
         let (_, _, _, detail) = events.iter().find(|(kind, sev, line, _)| kind == "jit_error" && *sev == Sev::Err && line == &expected).unwrap();
@@ -9922,9 +10219,9 @@ mod tests {
 
         store.update(|doc| doc.lanes[0].state = "removed".into()).unwrap();
         let history = landed(&store);
-        let live = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.branch.clone()).collect());
+        let live = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.branch.to_string()).collect());
         let owner = resolve_jit_owner(&repo, &home, tip, &[], &history, &live);
-        assert!(owner.agents.is_empty() && owner.why == "no live JIT lane in recent landings; routed to main");
+        assert!(owner.agents.is_empty() && owner.why == "no live Relax lane in recent landings; routed to main");
         std::fs::write(home.join(JIT_OWNER_FILE), "# JIT owner\n\n CUSTOMJIT \n").unwrap();
         assert_eq!(resolve_jit_owner(&repo, &home, tip, &[], &history, &live).agents, ["CUSTOMJIT"]);
         let ice = format!("apps/synth/src/main.rs:2:3: internal compiler error -- Relax bug, report it\nGATEUNIT fail {unit}");
@@ -9947,7 +10244,7 @@ mod tests {
         // The merge's side commit is part of landing #11. Only that landing was handed in
         // between these two tips (the bisect fixture also has synthetic off-chain records).
         let app_landing = entries.iter().find(|e| e.id == 11).unwrap();
-        store.update(|doc| doc.land = vec![makepad_strict_json::parse(app_landing.to_json().as_bytes()).unwrap()]).unwrap();
+        store.update(|doc| doc.land = vec![makepad_strict_json::parse(app_landing.to_json().as_bytes()).unwrap()].into()).unwrap();
         let unit = "present makepad-app-synth";
         let jit = format!("relax: fault outside JIT code, not contained: signal 11\nGATEUNIT fail {unit}");
         judge_jit_log(&home, &repo, &store, &pins[0], &pins[2], 1, &jit);
@@ -9972,7 +10269,7 @@ mod tests {
         let outcome = verdict(Ok(Some(1)), &log, Path::new("probe.log"));
         assert!(!outcome.ok);
         assert_eq!(outcome.failing, [key]);
-        assert!(outcome.summary.contains(&format!("{key}: JIT error (host fault: {host})")));
+        assert!(outcome.summary.contains(&format!("{key}: Relax error (host fault: {host})")));
         assert_eq!(probe_says(key, &outcome, &log), None);
 
         let log = format!("FAILED real_test\n{log}");
@@ -9986,7 +10283,7 @@ mod tests {
         let (mut fields, mut why) = (Vec::new(), String::new());
         probe_unknown("test pkg", log, &mut why, &mut fields);
         let row = obj(fields);
-        assert!(why.starts_with("JIT error during probe (not a verdict on this landing): jit-error verdict"));
+        assert!(why.starts_with("Relax error during probe (not a verdict on this landing): jit-error verdict"));
         assert_eq!(row.get("jit_record").and_then(Value::as_str), Some("hot.1.2"));
     }
 
@@ -10733,12 +11030,12 @@ mod tests {
             {{\"thread\":\"run-owner\",\"id\":\"T37\",\"state\":\"running\",\"cpu_pct\":61,\"frames\":[{{\"fn\":\"relax_compiler::jit::wait_inflight\",\"in\":\"makepad.jit-1\"}}]}}\n");
         let chain = |s: &str| blocked(&format!("domain-1-makepa (T47) waits: owner (program request) for {s} s; owner serves program for thread `run-jit-1` in jit 0x7f0e2340009d -> run-owner (T37) waits: build #292211 core::mem::drop held by run-owner (T37) for 609.2 s in syscall"));
         let (hung, _, busy, _, _) = watch("jit", &chain("608.8"), &|t| 100 * t, &[(0, "running 1 test\n")], &one);
-        assert_eq!(hung, format!("== its JIT held it (no test result, no I/O; pid {pid}: main blocked on its JIT for 608.8 s, on build #292211 core::mem::drop, whose recorded holder is run-owner (T37)) for 2 s while its tests ran, 2 s into the unit; the busiest thread: {pid}/task/{pid} python3 R 100% wchan 0; their state"), "jit: a deadlock its JIT reports is a hang, named by its build and holder");
+        assert_eq!(hung, format!("== its Relax Compiler held it (no test result, no I/O; pid {pid}: main blocked on its Relax Compiler for 608.8 s, on build #292211 core::mem::drop, whose recorded holder is run-owner (T37)) for 2 s while its tests ran, 2 s into the unit; the busiest thread: {pid}/task/{pid} python3 R 100% wchan 0; their state"), "jit: a deadlock its JIT reports is a hang, named by its build and holder");
         assert_eq!(busy, "", "jit: hung before its stall is said");
         let (hung, ..) = watch("compiling", &chain("1.5"), &|t| 100 * t, &[(0, "running 1 test\n")], &one);
         assert_eq!(hung, "", "compiling: main on its JIT for less than the quiet is work");
         let (hung, ..) = watch("parked", &blocked("makepad-fab (T1) waits: park 0x558aad18f268 for 613.5 s in std::sys::os::futex_wait"), &|t| 100 * t, &[(0, "running 1 test\n")], &one);
-        assert_eq!(hung, "", "parked: main waiting on its own program is the program's, not its JIT's");
+        assert_eq!(hung, "", "parked: main waiting on its own program is the program's, not its Relax Compiler's");
         // held to its measure: its tests run from the start and its processes do nothing. Measured 3 s, past
         // twice that (6 s) a quiet of its measure fails it, with its capture, long before the 30 s quiet;
         // measured 20 s it is still within twice its measure at 30 s; at work past twice its measure, it
@@ -10781,9 +11078,112 @@ mod tests {
         assert_eq!(shard_class(12, true), format!("test bash land_gate.sh testrun full 12 cores @{}", crate::lease::sched::TESTS_LANE), "the full bucket's measure apart");
         // the scheduler reads the full run's leases by their class: they wait their turn, where
         // the tests run's go ahead of lane background work ([`crate::lease::sched::Req::full_run`])
-        let lease = |class: String| { let mut r = crate::lease::sched::Req::new(crate::lease::sched::TESTS_LANE, crate::lease::Kind::Test); r.class = class; r.full_run() };
+        let lease = |class: String| { let mut r = crate::lease::sched::Req::new(crate::lease::sched::TESTS_LANE, crate::lease::Kind::Test); r.class = class.into(); r.full_run() };
         assert!(lease(shard_class(12, true)) && lease(libs_class(true)), "the full run's shards and libraries' sweep");
         assert!(!lease(shard_class(12, false)) && !lease(libs_class(false)), "the tests run's");
+    }
+
+    #[test]
+    fn makepados_smoke_needs_a_pool_domain_and_probed_arm_guest_for_venus() {
+        use crate::lease::{sched::NodeView, Caps, Role, VmPool};
+        use MakepadOsCheck::{Domain, Venus};
+        let host = Caps {
+            os: "makepados".into(), arch: "aarch64".into(), role: Some(Role::Pool),
+            features: vec!["domain-runs".into(), "vm-linux".into()], vm: vec!["linux-arm64".into()],
+            vm_cores: 2, vm_ram_gb: 6.0, vm_pool: Some(VmPool::new(1, 6.1, true, false)), ..Default::default()
+        };
+        let available = |c: Caps, up| {
+            let nodes = [NodeView { up, dev: true, caps: Some(c), ..Default::default() }];
+            [Domain, Venus].map(|check| check.ready(&nodes))
+        };
+        assert_eq!(available(host.clone(), false), [false, false]);
+        assert_eq!(available(Caps { role: Some(Role::Bench), ..host.clone() }, true), [false, false]);
+        assert_eq!(available(Caps { vm_pool: None, ..host.clone() }, true), [true, false]);
+        let mut busy = host.clone();
+        busy.vm_pool.as_mut().unwrap().venus_ready = false;
+        assert_eq!(available(busy, true), [true, false]);
+        assert_eq!(available(Caps { arch: "x86_64".into(), vm: vec!["linux-x64".into()], ..host.clone() }, true), [true, false]);
+        assert_eq!(available(host, true), [true, true]);
+        let argv = Domain.command().iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(crate::lease::domain::parse(&argv).is_ok());
+        for check in [Domain, Venus] {
+            let unit = format!("makepados {}", check.name());
+            assert!(is_unit(&unit));
+            assert_eq!(unit_key(&unit), unit);
+        }
+    }
+
+    #[test]
+    fn makepados_venus_needs_one_gpu_that_is_the_virtual_one() {
+        let passed = |code, gpus: &[&str]| {
+            let gpus: String = gpus.iter().enumerate().map(|(i, g)| format!("GPU{i}:\n{g}\n")).collect();
+            MakepadOsCheck::Venus.passed(code, &format!("Vulkan Instance Version: 1.3.296\n\nDevices:\n========\n{gpus}"))
+        };
+        let v13 = "\tapiVersion = 1.3.296\n\tdeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n\tdeviceName = Virtio-GPU Venus (host)\n\tdriverID = DRIVER_ID_MESA_VENUS\n\tdriverName = venus";
+        let v11 = "\tapiVersion = 1.1.0\n\tdeviceType = PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU\n\tdeviceName = Virtio-GPU Venus (Makepad Virtual GPU)";
+        let cpu = "\tapiVersion = 1.3.296\n\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName = llvmpipe (LLVM 19.1.7, 128 bits)\n\tdriverID = DRIVER_ID_MESA_LLVMPIPE\n\tdriverName = llvmpipe";
+        assert!(passed(0, &[v13]) && passed(0, &["\tdriverName = venus"]) && passed(0, &["\tdriverID = DRIVER_ID_MESA_VENUS"]));
+        assert!(passed(0, &[v11]) && passed(0, &[cpu, v11]) && passed(0, &[v11, cpu]));
+        assert!(!passed(1, &[v13]) && !passed(0, &[cpu]) && !passed(0, &[]));
+        assert!(!passed(0, &["\tdeviceType = PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU\n\tdeviceName = other", "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName = Venus"]), "type and name of two GPUs");
+        assert!(!passed(0, &["\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName = Virtio-GPU Venus (llvmpipe)\n\tdriverName = venus"]), "Venus over a software device");
+    }
+
+    #[test]
+    fn a_makepados_run_with_no_box_has_no_verdict_and_an_active_one_is_adoptable() {
+        use MakepadOsCheck::{Domain, Venus};
+        let home = std::env::temp_dir().join(format!("devhub-makepados-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let logs = home.join("bucket-logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let store = Store::open_quiet(&home, "").unwrap();
+        let pin = pin_of(&Pair::new(&"a".repeat(40), ""));
+        let said = std::cell::RefCell::new(Vec::new());
+        let judged = |ms: u64, outcome: Outcome| {
+            let log = logs.join(format!("{MAKEPADOS}-{ms}.log"));
+            finish_run(&log, judge(MAKEPADOS, &home, &home, &store, &|_, _, line, _| said.borrow_mut().push(line), ms, Some(pin.clone()), &pin, None, |_| Ok(outcome)))
+        };
+        for ms in [1, 2] {
+            let log = logs.join(format!("{MAKEPADOS}-{ms}.log"));
+            let outcome = makepados_checks(&pin, &pin, &log, &|_| false, &mut |_, _| panic!("no box, no lease"));
+            assert_eq!(outcome.no_verdict.as_deref(), Some(NO_MAKEPADOS_BOX));
+            assert!(!log.exists() && !has_run_sidecar(&logs, MAKEPADOS, ms));
+            assert!(matches!(judged(ms, outcome), Err(JudgeError::NoVerdict(_))));
+        }
+        assert_eq!(said.take().len(), 1, "a wait is said once");
+        assert!(rows_of(&home, MAKEPADOS).is_empty(), "the base stays");
+
+        // each leg leaves its own sidecar, as lease_run does; the run's is there before the first
+        let run = |ms: u64, ready: &dyn Fn(MakepadOsCheck) -> bool, end: &dyn Fn(MakepadOsCheck) -> (Option<i32>, &'static str)| {
+            let log = logs.join(format!("{MAKEPADOS}-{ms}.log"));
+            makepados_checks(&pin, &pin, &log, ready, &mut |check, path| {
+                assert_eq!(unfinished(&logs, MAKEPADOS, Some(ms - 1)).unwrap().0, ms, "a restarted master adopts it");
+                assert_eq!(path, shard_log(&log, if check == Domain { 1 } else { 2 }));
+                save_run(path, 1, ms, &pin, &pin).unwrap();
+                let (code, out) = end(check);
+                Ok((Ok(code), out.to_string()))
+            })
+        };
+        let outcome = run(3, &|_| true, &|_| (Some(0), NOT_NEEDED));
+        assert_eq!(outcome.no_verdict.as_deref(), Some(NO_MAKEPADOS_BOX));
+        assert!(matches!(judged(3, outcome), Err(JudgeError::NoVerdict(_))));
+        assert!(!has_run_sidecar(&logs, MAKEPADOS, 3), "no verdict retires the run's sidecar and both legs'");
+        assert!(said.take().is_empty());
+        let outcome = run(4, &|_| true, &|_| (Some(crate::lease::client::LOST_EXIT), ""));
+        assert!(outcome.no_verdict.as_deref().unwrap().contains("lost"));
+        assert!(judged(4, outcome).is_err() && said.take().len() == 1);
+
+        let outcome = run(5, &|check| check == Domain, &|_| (Some(0), ""));
+        assert!(outcome.ok && outcome.no_verdict.is_none(), "one check that ran is a verdict");
+        let text = std::fs::read_to_string(logs.join(format!("{MAKEPADOS}-5.log"))).unwrap();
+        assert!(text.contains("GATEUNIT ok makepados domain\n") && !text.contains("GATEUNIT ok makepados venus"), "{text}");
+        let outcome = run(6, &|_| true, &|check| (Some(if check == Venus { 1 } else { 0 }), ""));
+        assert_eq!((outcome.ok, outcome.failing), (false, vec!["makepados venus".to_string()]));
+        // a leg that runs on through a master restart needs no ready box
+        save_run(&shard_log(&logs.join(format!("{MAKEPADOS}-7.log")), 2), 1, 7, &pin, &pin).unwrap();
+        assert!(has_run_sidecar(&logs, MAKEPADOS, 7));
+        assert!(!run(7, &|_| false, &|_| (Some(1), "")).ok);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     /// The tests bucket takes a shard per SHARD_CORES of test cores on each up Linux x64 pool box
@@ -10807,6 +11207,8 @@ mod tests {
             node("down", "pool", false, true, false, "linux", "x86_64", 8, 0),
             node("off", "pool", true, false, false, "linux", "x86_64", 8, 0),
             node("leaving", "pool", true, true, true, "linux", "x86_64", 8, 0),
+            node("guest", "pool", true, true, false, "makepados", "aarch64", 4, 0),
+            node("arm", "pool", true, true, false, "linux", "aarch64", 4, 0),
         ];
         // boxa 1, boxb (pinned to 16 of 32) 1, boxc (32 cores, RAM for one) 1
         let unmeasured = |_: u32| None;
@@ -11002,19 +11404,19 @@ mod tests {
             proven: "GATE_PROVEN=".into(), retry: "GATE_RETRY=".into(),
             times: format!("GATE_TIMES=test a={a};test b=5"), peaks: "GATE_PEAKS=test a=900".into(), jobs: "GATE_JOBS=test a=4".into(),
             apps: "GATE_APPS=test a=1".into(),
-            tests: "GATE_TEST_TIMES=test a :: t::slow=300.0 t::quick=1.0".into(), floor: Some("0.9".into()),
+            tests: "GATE_TEST_TIMES=test a :: t::slow=300.0 t::quick=1.0".into(), native: "GATE_NATIVE=test a :: t::slow=fail".into(), floor: Some("0.9".into()),
         };
         let first = queue_made(&log, false, || measured(20));
         assert_eq!(first, measured(20), "a new run's queue is made from the measures now");
         // A queue saved before these measures were recorded can still be adopted.
         let saved = std::fs::read_to_string(QueueMade::file(&log)).unwrap();
         let older = saved.lines()
-            .filter(|l| !l.starts_with("GATE_JOBS=") && !l.starts_with("GATE_APPS=") && !l.starts_with("GATE_TEST_TIMES="))
+            .filter(|l| !l.starts_with("GATE_JOBS=") && !l.starts_with("GATE_APPS=") && !l.starts_with("GATE_TEST_TIMES=") && !l.starts_with("GATE_NATIVE="))
             .map(|l| format!("{l}\n")).collect::<String>();
         std::fs::write(QueueMade::file(&log), older).unwrap();
         assert_eq!(
-            QueueMade::read(&log).map(|q| (q.jobs, q.apps, q.tests)),
-            Some(("GATE_JOBS=".to_string(), "GATE_APPS=".to_string(), "GATE_TEST_TIMES=".to_string())),
+            QueueMade::read(&log).map(|q| (q.jobs, q.apps, q.tests, q.native)),
+            Some(("GATE_JOBS=".to_string(), "GATE_APPS=".to_string(), "GATE_TEST_TIMES=".to_string(), "GATE_NATIVE=".to_string())),
             "an older queue supplies empty values for its missing thread, app and test measures",
         );
         std::fs::write(QueueMade::file(&log), saved).unwrap();
@@ -11053,7 +11455,7 @@ mod tests {
 
     /// A gate's queue values ride as its lease's input, one file each by its variable's name, never
     /// in its command's environment, which every process of its units inherited ([`QueueInput`]):
-    /// `tar` reads the archive back without a word, the same values make the same bytes (an adopted
+    /// a box unpacks each as its file, the same values make the same bytes (an adopted
     /// run's shards find it held), and the run's end takes it from beside its log.
     #[test]
     fn a_gates_queue_values_ride_as_its_leases_input_files() {
@@ -11064,10 +11466,9 @@ mod tests {
         let times = format!("GATE_TIMES={}", (0..3000).map(|i| format!("test p{i}=12.5")).collect::<Vec<_>>().join(";"));
         let vars = ["GATE_PROVEN=test a;test b", times.as_str(), "GATE_PEAKS=", "GATE_TEST_TIMES=test a :: t::x=1.0"];
         let input = QueueInput::write(&log, &vars).unwrap();
-        assert_eq!(input.arg, format!("GATE_QUEUE_DIR={}", dir.join("tests-1.log.queue.tar").display()));
-        assert_eq!(std::fs::read(&input.file).unwrap(), queue_tar(&vars), "the same values, the same bytes");
-        let o = std::process::Command::new(crate::os::tool("tar")).arg("-xf").arg(&input.file).arg("-C").arg(dir.join("out")).output().unwrap();
-        assert!(o.status.success() && o.stderr.is_empty(), "tar reads it back without a word: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(input.arg, format!("GATE_QUEUE_DIR={}", dir.join("tests-1.log.queue.bundle").display()));
+        assert_eq!(std::fs::read(&input.file).unwrap(), queue_bundle(&vars).unwrap(), "the same values, the same bytes");
+        makepad_tree_bundle::unpack(std::fs::File::open(&input.file).unwrap(), &dir.join("out")).unwrap();
         for var in vars {
             let (name, value) = var.split_once('=').unwrap();
             assert_eq!(std::fs::read_to_string(dir.join("out").join(name)).unwrap(), value, "{name} is its file");
@@ -11206,7 +11607,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kick(&dir, FULL).starts_with(r#"{"said":"bucket full: its run starts"#), "{}", kick(&dir, FULL));
         assert!(kick_file(&dir, FULL).exists());
-        assert_eq!(kick(&dir, "nope"), r#"{"error":"no bucket `nope`: fast, tests, hot, mac, ci, full"}"#);
+        assert!(kick(&dir, MAKEPADOS).starts_with(r#"{"said":"bucket makepados: its run starts"#));
+        assert_eq!(kick(&dir, "nope"), r#"{"error":"no bucket `nope`: fast, tests, hot, mac, makepados, ci, full"}"#);
         assert!(!kick_file(&dir, "nope").exists());
         let row = |bucket: &str, units: &[(&str, i64)]| obj(vec![("bucket", s(bucket)), ("unit_s", Value::Obj(units.iter().map(|(u, n)| (u.to_string(), Value::Int(*n))).collect()))]);
         for r in [row("tests", &[("test a", 10)]), row(FULL, &[("test a", 20), ("test b", 5)]), row("fast", &[("test c", 1)])] {
@@ -11860,6 +12262,11 @@ mod tests {
                         std::fs::remove_file(path).unwrap();
                     }
                 }
+                MAKEPADOS => {
+                    std::fs::write(log.with_extension("log.run"), "{}").unwrap();
+                    check_leg("domain", &shard_log(&log, 1));
+                    check_leg("venus", &shard_log(&log, 2));
+                }
                 WINDOWS => {
                     std::fs::write(log.with_extension("log.run"), "{}").unwrap();
                     check_leg(WINDOWS, &log);
@@ -11888,7 +12295,7 @@ mod tests {
                     for (leg, path) in [(WINDOWS_TESTS, log.clone()), ("rerun", shard_log(&log, 1)), ("known", shard_log(&log, 2))] {
                         check_leg(leg, &path);
                     }
-                    std::fs::write(&log, format!("windows-tests: 2 corpus file(s) under the JIT\n{grant}")).unwrap();
+                    std::fs::write(&log, format!("windows-tests: 2 corpus file(s) under Relax\n{grant}")).unwrap();
                     for unit in ["corpus", "step corpus"] { ask(&run, unit).unwrap(); }
                     assert_eq!(calls.take(), ["L7 user wedged", "L7 user wedged"]);
                 }
@@ -12516,7 +12923,7 @@ exit "$code""#;
         assert!(named_changers(&[]).is_empty());
         // a red that is the JIT's own fault names the landings that changed the JIT, where any did
         // (an ICE named three devhub-only landings beside the JIT change that brought it, 11-27)
-        assert_eq!(fault_blame(true, &[0, 1, 2], &[2]), [2], "the JIT's fault: its change alone");
+        assert_eq!(fault_blame(true, &[0, 1, 2], &[2]), [2], "Relax's fault: its change alone");
         assert_eq!(fault_blame(true, &[], &[2]), [2], "even where no landing moved the unit's key");
         assert_eq!(fault_blame(true, &[0, 1], &[]), [0, 1], "no JIT change in range: its inputs' changers");
         assert_eq!(fault_blame(false, &[0, 1], &[1]), [0, 1], "a red of the unit's own: its inputs' changers");
@@ -12887,9 +13294,9 @@ exit "$code""#;
             let row = rows_of(&home, "mac").into_iter().next().unwrap();
             (next_base(&row).unwrap(), row)
         };
-        let unit = |end: &str| format!("mac gate: the JIT /j\nmac gate: 1 unit(s) the landings reach\nGATESTART test p 1\nGATEEND test p\n{end}");
+        let unit = |end: &str| format!("mac gate: the Relax build /j\nmac gate: 1 unit(s) the landings reach\nGATESTART test p 1\nGATEEND test p\n{end}");
         // its gate stopped at the JIT: red, and the base stays
-        let (next, row) = judged(1, &b0, &t1, "mac gate: this box named no JIT ($MAKEPAD_LOADER '')\nGATESTEP fail jit\nNODEGATE-FAIL: jit [lease L1]\n");
+        let (next, row) = judged(1, &b0, &t1, "mac gate: this box named no Relax Compiler ($MAKEPAD_LOADER '')\nGATESTEP fail jit\nNODEGATE-FAIL: jit [lease L1]\n");
         assert_eq!((next, row.get("stopped").and_then(Value::as_str), row.get("ok").and_then(Value::as_bool)), (b0.clone(), Some("jit"), Some(false)));
         // the next run covers the stopped run's landings, and moves the base to its tip
         let (next, row) = judged(2, &b0, &t2, &unit("test p: ok (1 passed, 0 failed, 3 s)\nGATEUNIT ok test p\nNODEGATE-OK mac 1 unit(s) [lease L2]\n"));
@@ -12923,6 +13330,69 @@ exit "$code""#;
         judged(6, &t5, &t6, &flake(6));
         assert!(main_heard().is_empty(), "once in the span");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The JIT legs' runs in the ledger: a step red once is on the STILL FAILING line with the tip it
+    /// was green at; red in a second run in a row, main hears it, once; a run that ends its leg
+    /// without it, or the known-red list, closes it, and a leg that stopped at its build closes none.
+    #[test]
+    fn a_jit_leg_red_twice_in_a_row_is_said_once_and_a_pass_closes_it() {
+        let home = std::env::temp_dir().join(format!("devhub-bucket-jitlegs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::open_quiet(&home, "").unwrap();
+        let tip = |n: u64| Pair::new(&format!("{n:040x}"), &"b".repeat(40));
+        let ran = |n: u64, name: &str, text: &str| {
+            let leg = JitLeg { name: name.into(), failed: text.contains("-FAIL"), summary: text.lines().last().unwrap_or("").into(), text: text.into() };
+            jitlegs(&home, &home, &store, n * 1_000, &tip(n), &[leg]).unwrap();
+        };
+        let still = || status(&home, &[]).iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).find(|v| v.get("still_failing").and_then(Value::as_str) == Some(JITLEGS))
+            .and_then(|v| v.get("units").map(Value::to_json)).unwrap_or_default();
+        let notes = || crate::notes::take(&home, "main").into_iter().map(|(_, line)| line).collect::<Vec<_>>();
+        let red = "GATESTEP fail corpus\nSTEP checks 9 s\nNODEGATE-FAIL: corpus [lease L1 lane x at y]";
+        ran(1, "full-a", "STEP checks 9 s\nNODEGATE-OK");
+        ran(2, "full-a", red);
+        let first = still();
+        assert!(first.contains("jitleg:full-a/corpus") && first.contains("green at 0000000000"), "{first}");
+        assert!(notes().is_empty(), "one red alone is not sent");
+        ran(3, "full-b", "NODEGATE-OK");
+        assert!(still().contains("jitleg:full-a/corpus"), "another leg says nothing of it");
+        ran(4, "full-a", red);
+        let said = notes();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("jitleg:full-a/corpus red in two runs in a row, since "), "{said:?}");
+        ran(5, "full-a", red);
+        assert!(notes().is_empty(), "it is said once");
+        assert!(still().contains("red 3 runs in a row"), "{}", still());
+        ran(6, "full-a", "GATESTEP fail build\nNODEGATE-FAIL: build");
+        assert!(still().contains("jitleg:full-a/corpus") && still().contains("jitleg:full-a/build"), "a leg that did not build ran no step: {}", still());
+        ran(7, "full-a", "GATESTEP fail zone\nNODEGATE-FAIL: zone");
+        assert!(!still().contains("corpus") && !still().contains("build") && still().contains("jitleg:full-a/zone"), "{}", still());
+        ran(8, "full-a", "GATEKNOWN fail zone :: waits on its port\nNODEGATE-OK");
+        assert_eq!(still(), "", "a step on the known-red list is no open red");
+        // the legs that name their steps on their verdict line alone, and one that names none
+        ran(9, "nocodegen", "NOCODEGEN-FAIL: diff_fast agree");
+        ran(10, "arm64", "ARM64-FAIL:");
+        let last = still();
+        assert!(["jitleg:nocodegen/diff_fast", "jitleg:nocodegen/agree", "jitleg:arm64/leg"].iter().all(|u| last.contains(u)), "{last}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A red test's native answer is kept with its run and handed to the next ones while its unit
+    /// stays red; one that passes natively is said a Relax bug. A unit over its memory ceiling is
+    /// named as a hung one is.
+    #[test]
+    fn a_test_red_under_the_jit_alone_is_a_relax_bug() {
+        let said = unit_native("GATENATIVE test a --lib :: m::t=pass m::u=fail\nRELAX-BUG test a --lib :: m::t\nGATENATIVE junk\n");
+        assert_eq!(said, BTreeMap::from([("test a --lib".to_string(), vec![("m::t".to_string(), "pass".to_string()), ("m::u".to_string(), "fail".to_string())])]));
+        let row = |unit: &str, tests: &[(&str, &str)], ok: &str| obj(vec![("native", Value::Obj(vec![(unit.to_string(), Value::Obj(tests.iter().map(|(t, a)| (t.to_string(), s(*a))).collect()))])), ("ran_ok", Value::Arr(vec![s(ok)]))]);
+        let newest = row("test a --lib", &[("m::t", "pass")], "test c");
+        assert_eq!(relax_bug(&newest, "test a --lib").as_deref(), Some("; a RELAX BUG, passes natively: m::t"));
+        assert_eq!(relax_bug(&row("test a", &[("m::u", "fail")], ""), "test a"), None, "red natively too");
+        let rows = [newest, row("test a --lib", &[("m::t", "fail"), ("m::u", "fail")], "test b"), row("test b", &[("n", "pass")], "")];
+        assert_eq!(native_env(&rows), "GATE_NATIVE=test a --lib :: m::t=pass m::u=fail", "the newest answer; none of a unit that passed since");
+        let (errors, _) = unit_lines("MEMORY: it held 33.0 GB, past its ceiling of 32.0 GB, 90 s into the unit; m::grows; its stacks: testrun-a.hung in the run's kept logs\nGATEUNIT fail test a\n");
+        assert!(errors["test a"][0].starts_with("MEMORY: it held 33.0 GB"), "{errors:?}");
     }
 
     /// A unit still failing names the log of its last look, in the bucket's FAILED line and in
@@ -13209,7 +13679,7 @@ exit "$code""#;
         let ask = Arc::new(move |name: &str, service: &str, line: &str| {
             if service == "caps" {
                 return Ok(vec![Caps { node: name.into(), os: std::env::consts::OS.into(), arch: std::env::consts::ARCH.into(),
-                    features: crate::lease::FEATURES.iter().map(|f| f.to_string()).collect(), cores: 8, ram_gb: 32.0,
+                    features: crate::lease::FEATURES.iter().map(|&f| f.into()).collect(), cores: 8, ram_gb: 32.0,
                     ram_avail_gb: 30.0, disk_free_gb: 100.0, disk_total_gb: 200.0, ..Default::default() }.to_json()]);
             }
             let answer = node.handle(service, line);
@@ -13512,7 +13982,7 @@ ready_and_hold
         let (pins, entries, _) = bisect_fixture(&repo);
         let entry = entries.iter().find(|e| e.id == 12).unwrap();
         let store = Store::open_quiet(home, "").unwrap();
-        store.update(|d| d.land = vec![makepad_strict_json::parse(entry.to_json().as_bytes()).unwrap()]).unwrap();
+        store.update(|d| d.land = vec![makepad_strict_json::parse(entry.to_json().as_bytes()).unwrap()].into()).unwrap();
         let log = home.join("tests-100.log");
         let targets = ["plates_panel", "test_print_cubes"];
         let units = targets.map(|t| format!("test makepad-fab --test {t}"));
@@ -13668,10 +14138,11 @@ ready_and_hold
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("bucket-logs")).unwrap();
         let (k1, k2) = ("c0da2f549bbc38d03e1c375b", "0123456789abcdef01234567");
-        let text = format!("L7 test: 1st in queue (box-c: budget cores 16)\nL7 box-a: sources at work@0123456789\njit: kept {k1}\njit: kept {k1}\nGATEPEAKBY test x :: 1.0 GB /t/host/makepad.jit-{k1} run --harness\nL8 box-b: sources at work@0123456789\nbuilt\ndevhub: kept the JIT binary {k2}\nGATEUNIT fail test makepad-fab --bin makepad-fab\n");
+        let text = format!("L7 test: 1st in queue (box-c: budget cores 16)\nL7 box-a: sources at work@0123456789\njit: kept {k1}\njit: kept {k1}\nGATEPEAKBY test x :: 1.0 GB /t/host/makepad.jit-{k1} run --harness\nL8 box-b: sources at work@0123456789\nbuilt\ndevhub: kept the Relax binary {k2}\nGATEUNIT fail test makepad-fab --bin makepad-fab\n");
         let units = |u: &[&str]| u.iter().map(|u| u.to_string()).collect::<BTreeSet<String>>();
-        assert_eq!(run_jits(&text, &units(&["test makepad-fab"])), vec![("box-b".to_string(), k2.to_string(), None)], "the failed lease's JIT alone, on the box it ran on");
-        assert_eq!(run_jits(&text, &units(&["suite makepad-csg-brep"])), vec![("box-a".to_string(), k1.to_string(), Some(format!("/t/host/makepad.jit-{k1}"))), ("box-b".to_string(), k2.to_string(), None)], "a log naming none of the failed units: every JIT, once, with its binary where named");
+        assert_eq!(run_jits(&text.replace("the Relax binary", "the JIT binary"), &units(&["test makepad-fab"])), run_jits(&text, &units(&["test makepad-fab"])), "the word nodes say");
+        assert_eq!(run_jits(&text, &units(&["test makepad-fab"])), vec![("box-b".to_string(), k2.to_string(), None)], "the failed lease's Relax alone, on the box it ran on");
+        assert_eq!(run_jits(&text, &units(&["suite makepad-csg-brep"])), vec![("box-a".to_string(), k1.to_string(), Some(format!("/t/host/makepad.jit-{k1}"))), ("box-b".to_string(), k2.to_string(), None)], "a log naming none of the failed units: every Relax Compiler, once, with its binary where named");
         let asked = std::cell::RefCell::new(Vec::<String>::new());
         let refuse = std::cell::Cell::new(false);
         let ask = |node: &str, line: &str| { asked.borrow_mut().push(format!("{node}: {line}")); if refuse.get() { Err("no link".to_string()) } else { Ok(()) } };
@@ -13686,10 +14157,10 @@ ready_and_hold
             keep_failed_jits("fast", &home, &log, &ask, &away.borrow(), &emit);
             asked.borrow().clone()
         };
-        assert_eq!(run(1, &["jit-suite:makepad-csg-brep"]), vec![format!("box-a: jit-keep fast-1-c0da2f54 {k1}")], "a failed run's JIT is kept");
+        assert_eq!(run(1, &["jit-suite:makepad-csg-brep"]), vec![format!("box-a: jit-keep fast-1-c0da2f54 {k1}")], "a failed run's Relax build is kept");
         assert!(run(2, &[]).is_empty(), "a green run keeps nothing");
-        assert_eq!(run(3, &["jit-suite:makepad-csg-brep"]), vec![format!("box-a: jit-keep fast-3-01234567 {k2}")], "it failed again: that run's JIT too");
-        for n in 4..=12 { assert!(run(n, &[]).is_empty(), "run {n}: the failure is among the newest {KEEP_RUNS} runs, so even the first run's JIT stays"); }
+        assert_eq!(run(3, &["jit-suite:makepad-csg-brep"]), vec![format!("box-a: jit-keep fast-3-01234567 {k2}")], "it failed again: that run's Relax build too");
+        for n in 4..=12 { assert!(run(n, &[]).is_empty(), "run {n}: the failure is among the newest {KEEP_RUNS} runs, so even the first run's Relax build stays"); }
         let both = vec!["box-a: jit-unkeep fast-1-c0da2f54".to_string(), "box-a: jit-unkeep fast-3-01234567".to_string()];
         // their box is down (or dev off): they wait for it without a word, and go once it is back
         let nodes = [r#"{"node":"box-a","up":false,"dev":true}"#, r#"{"node":"box-b","up":true,"dev":false}"#, r#"{"node":"box-c","up":true,"dev":true}"#].map(String::from);
@@ -13786,13 +14257,13 @@ ready_and_hold
         // unjudged: it is the run's failure, with its sample, and does not run once more; one the
         // watch said moved again, or one that ended, is unjudged as before
         let hung = "L8 box-d: sources at work@abc\nGATESTART test h 1794000000\nGATESTART test m 1794000001\nGATESTART test e 1794000002\n\
-                    GATEBUSY test h :: 1794000010 landgate.x/testrun-h.busy the JIT says: blocked: main waits\nGATEBUSY test m :: 1794000011 landgate.x/testrun-m.busy\n\
+                    GATEBUSY test h :: 1794000010 landgate.x/testrun-h.busy Relax says: blocked: main waits\nGATEBUSY test m :: 1794000011 landgate.x/testrun-m.busy\n\
                     GATEBUSY test e :: 1794000012 landgate.x/testrun-e.busy\nGATEBUSY test m :: 0\nGATEEND test e\n\
                     LEASE CANCELLED by user on box-d (L8): pick another node (devhub nodes) and retry. Exit code 3.\n";
         assert_eq!(unjudged(&Ok(Some(3)), hung).map(|u| u.units), Some(vec!["test m".to_string(), "test e".to_string()]), "the hung unit does not run once more");
         let ends = hung_ends(hung);
         assert_eq!(ends.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(), ["test h"], "{ends:?}");
-        assert!(ends[0].1.contains("test h hung: no new test result since") && ends[0].1.contains("cancelled (by user on box-d (L8))") && ends[0].1.ends_with("its watch's sample not kept: the JIT says: blocked: main waits"), "{}", ends[0].1);
+        assert!(ends[0].1.contains("test h hung: no new test result since") && ends[0].1.contains("cancelled (by user on box-d (L8))") && ends[0].1.ends_with("its watch's sample not kept: Relax says: blocked: main waits"), "{}", ends[0].1);
         let lost = hung.replace("LEASE CANCELLED by user on box-d (L8)", "LEASE LOST on box-d (L8)");
         assert!(hung_ends(&lost).is_empty() && unjudged(&Ok(Some(4)), &lost).is_some_and(|u| u.units.len() == 3), "a lost lease's busy unit runs once more");
         let text = merged(&[], (1, 8), &[(PathBuf::from("s1.log"), (Ok(Some(3)), hung.to_string()))]);

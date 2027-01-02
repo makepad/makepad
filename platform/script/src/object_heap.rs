@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::apply::Apply;
 use crate::heap::*;
@@ -152,10 +154,10 @@ impl ScriptHeap {
         if self.objects[ptr].map.contains_key(&key) {
             return true;
         }
-        // ValueMap is a compact Vec for small maps and spills to a HashMap.
+        // ValueMap is one compact allocation for small maps and adds an index to larger ones.
         // Charge one key/value pair plus one word each of table/index
         // overhead. This is deliberately conservative across both layouts.
-        let bytes = std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
+        let bytes = std::mem::size_of::<ScriptMapEntry>()
             .saturating_add(2 * std::mem::size_of::<usize>());
         // Then room for the key, so the insert that follows allocates nothing.
         self.charge_allocation(bytes, operation)
@@ -182,15 +184,15 @@ impl ScriptHeap {
         value: ScriptValue,
     ) {
         if self.charge_object_map_entry(object, key, "converting a Rust map to a script object") {
-            self.objects[object].map.insert(key, ScriptMapValue { tag: Default::default(), value });
+            self.objects[object].map.insert(key, value);
             if key.is_string_like() {
                 self.objects[object].tag.set_string_keys();
             }
         }
     }
 
-    /// `charge_object_map_entry` then `map_insert`, with one scan of the map
-    /// for an untracked object: an existing key is updated in place (no
+    /// `charge_object_map_entry` then `map_insert`, with one scan of the map:
+    /// an existing key is updated in place (no
     /// charge, order kept), an absent one is charged and appended.
     #[inline]
     pub(crate) fn bind_map_entry(
@@ -204,24 +206,17 @@ impl ScriptHeap {
             return;
         }
         let object = &mut self.objects[ptr];
-        if object.tag.is_tracked() {
-            if self.charge_object_map_entry(ptr, key, operation) {
-                self.objects[ptr].map_insert(key, value);
-            }
+        if object.map_set_if_exist(key, value) {
             return;
         }
-        if let Some(existing) = object.map.get_mut(&key) {
-            existing.value = value;
-            return;
-        }
-        let bytes = std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
+        let bytes = std::mem::size_of::<ScriptMapEntry>()
             .saturating_add(2 * std::mem::size_of::<usize>());
         if !self.charge_allocation(bytes, operation)
             || !self.reserve_for(ADDING_AN_OBJECT_PROPERTY, NoTrap, |heap| heap.objects[ptr].map.try_reserve_insert())
         {
             return;
         }
-        self.objects[ptr].map_insert_absent_untracked(key, value);
+        self.objects[ptr].map.insert_absent(key, value);
     }
 
     fn new_object_impl(&mut self) -> ScriptObject {
@@ -234,6 +229,7 @@ impl ScriptHeap {
             );
             object.tag.set_alloced();
             object.proto = id!(object).into();
+            self.set_collectable(obj.index, true);
             obj
         } else {
             if !self.charge_allocation(
@@ -250,6 +246,7 @@ impl ScriptHeap {
             object.tag.set_alloced();
             object.proto = id!(object).into();
             let (_, generation) = self.objects.push(object);
+            self.set_collectable(index, true);
             ScriptObject::new(index, generation)
         }
     }
@@ -300,7 +297,7 @@ impl ScriptHeap {
                 self.touch_obj(obj);
                 self.objects[obj].map.get(&key)
             } {
-                Some(v) => ObjGot { value: v.value, found: true },
+                Some(v) => ObjGot { value: *v, found: true },
                 None => ObjGot { value: NIL, found: false },
             },
             OBJ_GET_MODULE => ObjGot { value: self.value_impl(self.modules, key, NoTrap), found: true },
@@ -322,7 +319,7 @@ impl ScriptHeap {
                 obj, key, value, mode == OBJ_SET_INHERIT_SLOT && key.is_string_like(), trap,
             ),
             OBJ_SET_MAP_OWN => {
-                self.objects[obj].map.insert(key, ScriptMapValue { tag: Default::default(), value });
+                self.objects[obj].map.insert(key, value);
                 NIL
             }
             OBJ_SET_MAP_CONVERTED => {
@@ -354,7 +351,7 @@ impl ScriptHeap {
             return ObjIterAt { key: kv.key, value: kv.value, found: true, vec_len, map_len: object.map.len() };
         }
         match object.map.get_index(index - vec_len) {
-            Some((key, map_val)) => ObjIterAt { key: *key, value: map_val.value, found: true, vec_len, map_len: object.map.len() },
+            Some((key, value)) => ObjIterAt { key, value, found: true, vec_len, map_len: object.map.len() },
             None => ObjIterAt { key: NIL, value: NIL, found: false, vec_len, map_len: object.map.len() },
         }
     }
@@ -366,7 +363,7 @@ impl ScriptHeap {
         if let Some(kv) = object.vec.get(iteration) {
             return Some(*kv);
         }
-        object.map.cursor_next(cursor).map(|(key, v)| ScriptVecValue { key: *key, value: v.value })
+        object.map.cursor_next(cursor).map(|(key, value)| ScriptVecValue { key, value })
     }
 
     /// A new object by `mode` (OBJ_NEW*). `proto` is the prototype, or for OBJ_NEW_MODULE the
@@ -415,8 +412,7 @@ impl ScriptHeap {
             }
             OBJ_MODE_TYPE_DEFAULT => {
                 if let Some(ty_index) = object.tag.as_type_index() {
-                    // Add to type_defaults mapping (GC will scan this table)
-                    self.type_defaults.insert(ty_index, obj);
+                    self.type_check[ty_index.0 as usize].default_object = Some(obj);
                     return 1;
                 }
                 return 0;
@@ -601,6 +597,7 @@ impl ScriptHeap {
             if copy_vec_from_auto_proto && proto_object.tag.is_auto() {
                 object.vec.extend_from_slice(&proto_object.vec);
             }
+            self.set_collectable(index, true);
             obj
         } else {
             let index = self.objects.len() as u32;
@@ -613,6 +610,7 @@ impl ScriptHeap {
                 object.vec.extend_from_slice(&proto_object.vec);
             }
             let (_, generation) = self.objects.push(object);
+            self.set_collectable(index, true);
             ScriptObject::new(index, generation)
         }
     }
@@ -667,9 +665,9 @@ impl ScriptHeap {
     }
 
     #[inline]
-    pub fn set_first_applied_and_clean(&mut self, ptr: ScriptObject) {
+    pub fn set_first_applied(&mut self, ptr: ScriptObject) {
         if self.is_allocation_poison_object(ptr) { return; }
-        self.objects[ptr].tag.set_first_applied_and_clean()
+        self.objects[ptr].tag.set_first_applied()
     }
 
     #[inline]
@@ -1141,15 +1139,7 @@ impl ScriptHeap {
     /// object with no type checks) taken without set_value's dispatch.
     #[inline]
     pub(crate) fn set_loop_binding(&mut self, ptr: ScriptObject, key: ScriptValue, value: ScriptValue) {
-        let tag = &self.objects[ptr].tag;
-        if key.as_id().is_none()
-            || key.is_escaped_id()
-            || tag.is_deep()
-            || tag.needs_checking()
-            || tag.is_string_keys()
-            || tag.is_vec2()
-            || tag.is_immutable()
-        {
+        if !key.is_id() || key.is_escaped_id() || !self.objects[ptr].tag.takes_plain_id_key() {
             self.set_value_def(ptr, key, value);
             return;
         }
@@ -1266,7 +1256,7 @@ impl ScriptHeap {
                 if object.tag.is_immutable() {
                     return script_err_immutable!(trap, "cannot modify immutable object");
                 }
-                set.value = value;
+                *set = value;
                 return NIL;
             }
             // A declared parameter the call did not pass reads through to the fn's default; an
@@ -1299,7 +1289,7 @@ impl ScriptHeap {
         loop {
             let object = &mut self.objects[ptr];
             if let Some(set) = object.map.get_mut(&key) {
-                set.value = value;
+                *set = value;
                 return true;
             }
             match object.proto.as_object() {
@@ -1346,8 +1336,8 @@ impl ScriptHeap {
                 continue;
             }
             if let Some(set) = object.map.get_mut(&key) {
-                if set.value == was {
-                    set.value = value;
+                if *set == was {
+                    *set = value;
                     changed += 1;
                 }
                 continue;
@@ -1381,7 +1371,7 @@ impl ScriptHeap {
                 continue;
             }
             for (key, set) in object.map.iter() {
-                if set.value == was {
+                if *set == was {
                     out.push(&ScriptValuePlace::Field { object: i, made_at: object.made_at, key: *key });
                 }
             }
@@ -1425,8 +1415,8 @@ impl ScriptHeap {
                         continue;
                     }
                     if let Some(set) = o.map.get_mut(key) {
-                        if set.value == was {
-                            set.value = value;
+                        if *set == was {
+                            *set = value;
                             changed += 1;
                         }
                     }
@@ -1478,7 +1468,7 @@ impl ScriptHeap {
         loop {
             let object = &self.objects[ptr];
             if let Some(set) = object.map.get(&key_sv) {
-                return Some(set.value);
+                return Some(*set);
             }
             if object.tag.is_vec2() {
                 for kv in object.vec.iter().rev() {
@@ -1497,7 +1487,7 @@ impl ScriptHeap {
         loop {
             let object = &mut self.objects[ptr];
             if let Some(set) = object.map.get_mut(&key) {
-                set.value = value;
+                *set = value;
                 return true;
             }
             match object.proto.as_object() {
@@ -1515,7 +1505,7 @@ impl ScriptHeap {
             self.touch_obj(ptr);
             let object = &self.objects[ptr];
             if let Some(set) = object.map.get(&key_sv) {
-                return set.value;
+                return *set;
             }
             if object.tag.is_vec2() {
                 for kv in object.vec.iter().rev() {
@@ -1574,7 +1564,7 @@ impl ScriptHeap {
                             }
                         }
                         if let Some(entry) = source.map.get(&key) {
-                            return Some(entry.value);
+                            return Some(*entry);
                         }
                     }
                 }
@@ -1592,7 +1582,7 @@ impl ScriptHeap {
         let modules = &self.objects[self.modules];
         let mut found = Vec::new();
         for (name, entry) in modules.map.iter() {
-            let (Some(name), Some(module)) = (name.as_id(), entry.value.as_object()) else { continue };
+            let (Some(name), Some(module)) = (name.as_id(), entry.as_object()) else { continue };
             if !self.objects.is_valid(module) {
                 continue;
             }
@@ -1602,7 +1592,7 @@ impl ScriptHeap {
                 continue;
             }
             for (sub, sub_entry) in module_data.map.iter() {
-                let (Some(sub), Some(sub_obj)) = (sub.as_id(), sub_entry.value.as_object()) else { continue };
+                let (Some(sub), Some(sub_obj)) = (sub.as_id(), sub_entry.as_object()) else { continue };
                 if self.objects.is_valid(sub_obj) && self.objects[sub_obj].map_get(&key_value).is_some() {
                     found.push(format!("`use mod.{name}.{sub}.*`"));
                 }
@@ -1635,7 +1625,7 @@ impl ScriptHeap {
         loop {
             let object = &self.objects[ptr];
             if let Some(set) = object.map.get(&key) {
-                return Ok((ptr, set.value));
+                return Ok((ptr, *set));
             }
             if object.tag.is_vec2() {
                 for kv in object.vec.iter().rev() {
@@ -1669,7 +1659,7 @@ impl ScriptHeap {
             return script_err_immutable!(trap, "cannot modify immutable object");
         }
         if let Some(set) = object.map.get_mut(&key) {
-            set.value = value;
+            *set = value;
         }
         NIL
     }
@@ -1691,26 +1681,14 @@ impl ScriptHeap {
                 return None;
             }
             let object = &mut self.objects[new_scope];
-            object.map.insert(
-                key,
-                ScriptMapValue {
-                    tag: Default::default(),
-                    value,
-                },
-            );
+            object.map.insert(key, value);
             return Some(new_scope);
         } else {
             if !self.charge_object_map_entry(ptr, key, "defining a scope value") {
                 return None;
             }
             let object = &mut self.objects[ptr];
-            object.map.insert(
-                key,
-                ScriptMapValue {
-                    tag: Default::default(),
-                    value,
-                },
-            );
+            object.map.insert(key, value);
             return None;
         }
     }
@@ -2005,7 +1983,7 @@ impl ScriptHeap {
                     if let Ok(i) = fields.binary_search_by(|f| f.0.cmp(&id)) {
                         let slot = &mut out[fields[i].1 as usize];
                         if *slot == ScriptValue::NOT_FOUND && ScriptValue::from_id(id) == *key {
-                            *slot = entry.value;
+                            *slot = *entry;
                             open -= 1;
                         }
                     }
@@ -2071,7 +2049,7 @@ impl ScriptHeap {
     pub fn map_entries_into(&self, object: ScriptObject, _ordered: bool, out: &mut ScriptEntriesOut) {
         self.touch_obj(object);
         let entries: Vec<_> = self.objects[object].map.iter()
-            .map(|(k, v)| ScriptMapEntry { key: *k, value: v.value })
+            .map(|(k, v)| ScriptMapEntry { key: *k, value: *v })
             .collect();
         out.push(&entries);
     }
@@ -2351,7 +2329,7 @@ impl ScriptHeap {
                     .unwrap_or(usize::MAX);
                 let map_bytes = map_entries
                     .checked_mul(
-                        std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
+                        std::mem::size_of::<ScriptMapEntry>()
                             .saturating_add(2 * std::mem::size_of::<usize>()),
                     )
                     .unwrap_or(usize::MAX);
@@ -2427,7 +2405,7 @@ impl ScriptHeap {
             .unwrap_or(usize::MAX);
         let map_bytes = missing_map_entries
             .checked_mul(
-                std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
+                std::mem::size_of::<ScriptMapEntry>()
                     .saturating_add(2 * std::mem::size_of::<usize>()),
             )
             .unwrap_or(usize::MAX);
@@ -2452,7 +2430,7 @@ impl ScriptHeap {
             let v = self.objects[source].vec[i].value;
             self.escape_value(v);
         }
-        map_vals.extend(self.objects[source].map.iter().map(|(_, v)| v.value));
+        map_vals.extend(self.objects[source].map.iter().map(|(_, v)| *v));
         for v in map_vals {
             self.escape_value(v);
         }
@@ -2568,7 +2546,7 @@ mod tests {
     fn inherit_string_key_only_changes_receiver_on_success() {
         use crate::opcode::{Opcode, OpcodeArgs};
 
-        fn snapshot(object: &ScriptObjectData) -> (u64, Vec<(ScriptValue, ScriptMapValue)>, Vec<ScriptVecValue>) {
+        fn snapshot(object: &ScriptObjectData) -> (u64, Vec<(ScriptValue, ScriptValue)>, Vec<ScriptVecValue>) {
             // SAFETY: ScriptObjectTag consists of one initialized u64.
             let bits = unsafe { std::mem::transmute::<ScriptObjectTag, u64>(object.tag) };
             (bits, object.map.iter().map(|(k, v)| (*k, *v)).collect(), object.vec.clone())
@@ -2754,8 +2732,7 @@ impl ScriptHeap {
         for (n, (id, value)) in items.iter().enumerate() {
             self.escape_value(*value);
             let key: ScriptValue = (*id).into();
-            let entry = ScriptMapValue { tag: Default::default(), value: *value };
-            if let Some(had) = self.objects[ptr].map.insert(key, entry) {
+            if let Some(had) = self.objects[ptr].map.insert(key, *value) {
                 // the scope had the name: it keeps its value, the new one shadows it
                 self.objects[ptr].map.insert(key, had);
                 let scope = self.new_with_proto(ptr.into());
@@ -2764,7 +2741,7 @@ impl ScriptHeap {
                 {
                     return (items.len(), None);
                 }
-                self.objects[scope].map.insert(key, ScriptMapValue { tag: Default::default(), value: *value });
+                self.objects[scope].map.insert(key, *value);
                 return (n + 1, Some(scope));
             }
         }

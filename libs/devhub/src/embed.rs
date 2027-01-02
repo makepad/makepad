@@ -36,17 +36,48 @@ pub struct Hardware {
     pub gpus: Vec<(String, f64)>,
     pub shared_gpu: String,
     pub vm: Vec<String>,
+    /// Why `vm` is empty.
+    pub no_vm: String,
     pub vm_cores: u32,
     pub vm_ram_gb: f64,
+    /// Swap available to each guest, outside its host RAM reservation.
+    pub vm_swap_gb: f64,
+    /// The guest toolchain's release, empty when unknown.
+    pub rustc: String,
+    /// The targets the guest's toolchain holds a std for, empty when unknown.
+    pub rust_targets: Vec<String>,
     pub vm_pool: Option<crate::lease::VmPool>,
     pub vulkan: String,
 }
 
-static HARDWARE: OnceLock<Box<dyn Fn() -> Hardware + Send + Sync>> = OnceLock::new();
+/// The memory part of a [`Hardware`] reading, for the watch that looks every second.
+#[derive(Clone, Copy, Debug)]
+pub struct Memory {
+    pub ram_gb: f64,
+    pub ram_avail_gb: f64,
+}
+
+/// The disk part of a [`Hardware`] reading, for the disk guard.
+#[derive(Clone, Copy, Debug)]
+pub struct Disk {
+    pub free_gb: f64,
+    pub total_gb: f64,
+    pub floor_gb: f64,
+}
+
+/// How the host reads itself: all of it, and the parts watched often, which must cost it nothing
+/// more than those numbers.
+pub struct HardwareSource {
+    pub hardware: Box<dyn Fn() -> Hardware + Send + Sync>,
+    pub memory: Box<dyn Fn() -> Memory + Send + Sync>,
+    pub disk: Box<dyn Fn() -> Disk + Send + Sync>,
+}
+
+static HARDWARE: OnceLock<HardwareSource> = OnceLock::new();
 
 /// Install once, before starting the node. Each caps request takes a fresh reading.
-pub fn set_hardware_source(f: impl Fn() -> Hardware + Send + Sync + 'static) {
-    let _ = HARDWARE.set(Box::new(f));
+pub fn set_hardware_source(source: HardwareSource) {
+    let _ = HARDWARE.set(source);
 }
 
 pub(crate) fn has_hardware_source() -> bool {
@@ -58,7 +89,24 @@ pub(crate) fn has_hardware_source() -> bool {
 pub(crate) fn hardware() -> Option<Hardware> {
     #[cfg(test)]
     if let Some(h) = TEST_HARDWARE.with(|h| h.borrow().clone()) { return Some(h); }
-    HARDWARE.get().map(|read| read())
+    HARDWARE.get().map(|source| (source.hardware)())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn memory() -> Option<Memory> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HARDWARE.with(|h| h.borrow().clone()) {
+        return Some(Memory { ram_gb: h.ram_gb, ram_avail_gb: h.ram_avail_gb });
+    }
+    HARDWARE.get().map(|source| (source.memory)())
+}
+
+pub(crate) fn disk() -> Option<Disk> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HARDWARE.with(|h| h.borrow().clone()) {
+        return Some(Disk { free_gb: h.disk_free_gb, total_gb: h.disk_total_gb, floor_gb: h.disk_floor_gb });
+    }
+    HARDWARE.get().map(|source| (source.disk)())
 }
 
 // A test must not install a process-lifetime source in a parallel or warm test runner.
@@ -205,7 +253,7 @@ pub fn desk_service(line: &str) -> String {
 fn serve_desk(control: Option<&DeskLinkControl>, line: &str) -> String {
     let word = line.split_whitespace().find(|w| *w != "desk").unwrap_or("state");
     let Some(c) = control else {
-        return "{\"err\":\"this node has no Desk Link endpoint (only JIT hosts that embed one)\"}".to_string();
+        return "{\"err\":\"this node has no Desk Link endpoint (only Relax hosts that embed one)\"}".to_string();
     };
     let said = match word {
         "on" | "off" => match (c.set)(word == "on") {

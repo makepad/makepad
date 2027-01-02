@@ -448,6 +448,23 @@ pub fn faulted() -> bool {
     FATAL_OWNER.load(Ordering::Acquire) != u32::MAX
 }
 
+/// Names what a handoff could not stop, in the crash record: a reset follows, and nothing else
+/// tells the next boot why. Takes no lock.
+///
+/// # Safety
+/// As for [`handoff_after_quiesce`]: this core is the only one running and nothing else writes
+/// the record.
+pub unsafe fn note_unquiet(name: &str) {
+    let va = PSTORE_VA.load(Ordering::Acquire);
+    if va == 0 { return; }
+    // SAFETY: `init` opened the crash record at `va`; the caller is its sole writer.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, CRASH_RECORD_SIZE) };
+    let Some(mut p) = Pstore::open(bytes) else { return };
+    for part in ["[kexec] resetting instead: not stopped: ", name, "\n"] { p.append(part.as_bytes()); }
+    p.end_record();
+    mmu::dcache_clean_range(va, CRASH_RECORD_SIZE);
+}
+
 /// Hands the crash record to the next kernel: flushes the fault report's unflushed rest, bumps
 /// the baton and cleans the record out to DRAM. Takes no lock.
 ///

@@ -8,8 +8,8 @@ use relax_backend::{exec::Code, rir::*};
 fn func() -> Func {
     let mut f = Func::new("copy_loop".into(), 0);
     let (b, i, j, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![b, i, j, n];
-    f.rets = vec![];
+    f.set_params([b, i, j, n]);
+    f.set_rets([]);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
     let u = IntTy { bits: 64, signed: false };
     let (vi, vj) = (f.vreg(Cls::I), f.vreg(Cls::I));
@@ -21,13 +21,11 @@ fn func() -> Func {
     }
     let (ni, nj, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     ins.extend([Inst::IBinI(IOp::Add, u, ni, vi, 40), Inst::Mov(vi, ni), Inst::IBinI(IOp::Add, u, nj, vj, 40), Inst::Mov(vj, nj), Inst::ICmp(Cond::Lt, false, c, vj, n)]);
-    f.blocks[b0 as usize].insts = vec![Inst::Mov(vi, i), Inst::Mov(vj, j)];
-    f.blocks[b0 as usize].pos = vec![0; 2];
+    f.blocks.at_mut(b0 as usize).set_insts(vec![Inst::Mov(vi, i), Inst::Mov(vj, j)], 0);
     f.blocks[b0 as usize].term = Term::Jump(b1);
-    f.blocks[b1 as usize].pos = vec![0; ins.len()];
-    f.blocks[b1 as usize].insts = ins;
+    f.blocks.at_mut(b1 as usize).set_insts(ins, 0);
     f.blocks[b1 as usize].term = Term::Branch(c, b1, b2);
-    f.blocks[b2 as usize].term = Term::Ret(vec![]);
+    f.blocks[b2 as usize].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -38,7 +36,7 @@ fn interleaved_load_and_store_runs_each_share_one_address() {
     let mut g = std::borrow::Cow::Borrowed(&f);
     relax_backend::regalloc::share_index_bases_cow(&mut g);
     assert!(matches!(g, std::borrow::Cow::Owned(_)), "both runs share an address");
-    let indexed = g.blocks[1].insts.iter().filter(|i| matches!(i, Inst::LoadX(..) | Inst::StoreX(..))).count();
+    let indexed = g.blocks.insts(1).iter().filter(|i| matches!(i, Inst::LoadX(..) | Inst::StoreX(..))).count();
     assert_eq!(indexed, 0, "{}", g.dump());
     let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&relax_session::Options::default(), &f, &env).unwrap();

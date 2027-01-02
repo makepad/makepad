@@ -5,7 +5,6 @@
 use crate::types::{AliasTy};
 use super::*;
 use crate::consts::{Const, ConstKind, GenericArg, Value, ValTree};
-use std::collections::HashMap;
 
 /// rustc_type_ir/src/binder.rs:345-349,650-668: declaration values lose
 /// context-local rigidness before substitution into a consumer environment.
@@ -42,7 +41,7 @@ pub trait TypeFolder {
 
 /// Visit exactly once in order. Only a change needs storage, and most
 /// substitutions fit on the stack until the interner takes their slice.
-fn fold_elems<T: Copy + PartialEq, R>(old: &[T], mut each: impl FnMut(T) -> T, intern: impl FnOnce(&[T]) -> R) -> Option<R> {
+pub(crate) fn fold_elems<T: Copy + PartialEq, R>(old: &[T], mut each: impl FnMut(T) -> T, intern: impl FnOnce(&[T]) -> R) -> Option<R> {
     for (i, &e) in old.iter().enumerate() {
         let n = each(e);
         if n == e { continue; }
@@ -70,16 +69,17 @@ fn fold_ty_list<F: TypeFolder + ?Sized>(tys: &Types, v: TyList, f: &mut F, depth
 /// a type without them holds nothing the folder rewrites. A rebuilt type equal to `t` is `t`
 /// (interned): it is not interned again.
 pub fn super_fold_ty<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, f: &mut F, depth: DebruijnIndex) -> TyId {
+    let entry = tys.entry(t);
     if let Some(needs) = f.fold_flags() {
-        if tys.flags(t).bits() & needs.bits() == 0 { return t; }
+        if entry.meta & META_FLAGS & needs.bits() == 0 { return t; }
     }
     // a type nested 1000 deep folds 1000 levels down (rustc: ensure_sufficient_stack in the
     // folders that recurse structurally, e.g. the canonicalizer's super_fold_with)
-    crate::stack::ensure_sufficient_stack(|| super_fold_ty_kind(tys, t, f, depth))
+    crate::stack::ensure_sufficient_stack(|| super_fold_ty_kind(tys, t, &entry.kind, f, depth))
 }
 
-fn super_fold_ty_kind<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, f: &mut F, depth: DebruijnIndex) -> TyId {
-    let k = match tys.kind(t) {
+fn super_fold_ty_kind<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, old: &TyKind, f: &mut F, depth: DebruijnIndex) -> TyId {
+    let k = match old {
         TyKind::Tuple(v) => TyKind::Tuple(fold_ty_list(tys, *v, f, depth)),
         TyKind::Const(ct) => TyKind::Const(f.fold_const(tys, *ct, depth)),
         TyKind::Array(t, n) => TyKind::Array(f.fold_ty(tys, *t, depth), f.fold_const(tys, *n, depth)),
@@ -101,7 +101,7 @@ fn super_fold_ty_kind<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, f: &mut F, d
         TyKind::Never | TyKind::Param(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) |
         TyKind::Foreign(_) | TyKind::Error | TyKind::Bound(..) | TyKind::Placeholder(_) => return t,
     };
-    if k == *tys.kind(t) { return t; }
+    if k == *old { return t; }
     tys.intern(k)
 }
 
@@ -148,21 +148,59 @@ impl TypeFolder for Shifter {
     }
 }
 
+/// A map of a few small keys (a binder's variables, the types of one signature): the first
+/// `INLINE` entries sit in place and are found by a scan, the rest go to a hash map.
+pub(crate) struct SmallMap<K, V> {
+    inline: [Option<(K, V)>; INLINE],
+    spill: crate::fxhash::HashMap<K, V>,
+}
+const INLINE: usize = 4;
+
+impl<K: Copy + Eq + std::hash::Hash, V: Copy> SmallMap<K, V> {
+    pub(crate) fn new() -> Self { Self { inline: [None; INLINE], spill: Default::default() } }
+    pub(crate) fn get(&self, k: K) -> Option<V> {
+        for e in &self.inline {
+            match e { Some((key, v)) if *key == k => return Some(*v), Some(_) => {} None => return None }
+        }
+        self.spill.get(&k).copied()
+    }
+    /// Adds an entry; false: the key has one already, which stays.
+    pub(crate) fn insert(&mut self, k: K, v: V) -> bool {
+        for e in &mut self.inline {
+            match e {
+                Some((key, _)) if *key == k => return false,
+                Some(_) => {}
+                None => { *e = Some((k, v)); return true; }
+            }
+        }
+        match self.spill.entry(k) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(v); true }
+        }
+    }
+    pub(crate) fn get_or_insert_with(&mut self, k: K, make: impl FnOnce() -> V) -> V {
+        if let Some(v) = self.get(k) { return v; }
+        let v = make();
+        self.insert(k, v);
+        v
+    }
+}
+
 /// Replaces the variables of one removed binder. Callbacks return values in the
 /// scope *outside* that binder; escaping variables in them are shifted under any
 /// nested binders. Each distinct variable is passed to its callback once.
 pub struct BoundVarReplacer<R, T> {
     regions: R,
     types: T,
-    region_cache: HashMap<BoundVar, RegionId>,
-    type_cache: HashMap<BoundTy, TyId>,
-    folded: HashMap<(DebruijnIndex, TyId), TyId>,
+    region_cache: SmallMap<BoundVar, RegionId>,
+    type_cache: SmallMap<BoundTy, TyId>,
+    folded: SmallMap<(DebruijnIndex, TyId), TyId>,
 }
 
 impl<R, T> BoundVarReplacer<R, T>
 where R: FnMut(BoundVar) -> RegionId, T: FnMut(BoundTy) -> TyId {
     pub fn new(regions: R, types: T) -> Self {
-        Self { regions, types, region_cache: HashMap::new(), type_cache: HashMap::new(), folded: HashMap::new() }
+        Self { regions, types, region_cache: SmallMap::new(), type_cache: SmallMap::new(), folded: SmallMap::new() }
     }
 
     /// `value` is the binder's payload (the binder itself has been skipped).
@@ -180,12 +218,12 @@ where R: FnMut(BoundVar) -> RegionId, T: FnMut(BoundTy) -> TyId {
         if !tys.has_vars_bound_at_or_above(t, depth) { return t; }
         match tys.kind(t) {
             TyKind::Bound(d, b) if *d == depth => {
-                let replacement = *self.type_cache.entry(*b).or_insert_with(|| (self.types)(*b));
+                let replacement = self.type_cache.get_or_insert_with(*b, || (self.types)(*b));
                 tys.shift_in(replacement, depth)
             }
             TyKind::Bound(d, b) if *d > depth => tys.intern(TyKind::Bound(d - 1, *b)),
             _ => {
-                if let Some(t) = self.folded.get(&(depth, t)) { return *t; }
+                if let Some(t) = self.folded.get((depth, t)) { return t; }
                 let result = super_fold_ty(tys, t, self, depth);
                 self.folded.insert((depth, t), result);
                 result
@@ -195,7 +233,7 @@ where R: FnMut(BoundVar) -> RegionId, T: FnMut(BoundTy) -> TyId {
     fn fold_region(&mut self, tys: &Types, r: RegionId, depth: DebruijnIndex) -> RegionId {
         match tys.region_kind(r) {
             RegionKind::ReBound(d, v) if d == depth => {
-                let replacement = *self.region_cache.entry(v).or_insert_with(|| (self.regions)(v));
+                let replacement = self.region_cache.get_or_insert_with(v, || (self.regions)(v));
                 match tys.region_kind(replacement) {
                     RegionKind::ReBound(d, v) => tys.intern_region(RegionKind::ReBound(
                         d.checked_add(depth).expect("bound region index overflow"), v)),
@@ -263,11 +301,10 @@ pub fn super_fold_const<F: TypeFolder + ?Sized>(tys: &Types, ct: Const, f: &mut 
         }
         ConstKind::Value(value) => {
             let ty = f.fold_ty(tys, value.ty, depth);
-            let valtree = if let Some(branches) = value.valtree.try_to_branch() {
-                let mut result = Vec::with_capacity(branches.len());
-                for &ct in branches { result.push(f.fold_const(tys, ct, depth)); }
-                ValTree::from_branches(tys, &result)
-            } else { value.valtree };
+            let valtree = value.valtree.try_to_branch(tys)
+                .and_then(|b| fold_elems(b, |ct| f.fold_const(tys, ct, depth), |n| ValTree::from_branches(tys, n)))
+                .unwrap_or(value.valtree);
+            if ty == value.ty && valtree == value.valtree { return ct; }
             ConstKind::Value(Value { ty, valtree })
         }
         _ => return ct,
@@ -313,4 +350,39 @@ fn instance_fold_visits_each_element_once_and_only_interns_changes() {
             assert_eq!(folded, expected);
         }
     }
+}
+
+#[test]
+fn bound_var_replacer_asks_once_per_variable_inline_and_spilled() {
+    let tys = Types::new();
+    let bound = |var: u32| tys.intern(TyKind::Bound(0, BoundTy { var: BoundVar(var), kind: BoundTyKind::Anon }));
+    let region = |var: u32| tys.intern(TyKind::Ref(false, tys.u32_, tys.intern_region(RegionKind::ReBound(0, BoundVar(var)))));
+    let param = |var: u32| tys.intern(TyKind::Param(var));
+    let early = |var: u32| tys.intern_region(RegionKind::ReEarlyParam(var));
+    for n in [1, 4, 5, 40] {
+        // every variable twice, each time in a type of its own
+        let wrap = |t: TyId, outer: bool| if outer { tys.intern(TyKind::Slice(t)) } else { t };
+        let each = |ty: &dyn Fn(u32) -> TyId, reg: &dyn Fn(u32) -> TyId| {
+            let list: Vec<TyId> = [false, true].iter().flat_map(|&o| (0..n).flat_map(move |v| [(v, o, true), (v, o, false)]))
+                .map(|(v, o, t)| wrap(if t { ty(v) } else { reg(v) }, o)).collect();
+            tys.intern(TyKind::Tuple(tys.mk_list(&list)))
+        };
+        let (mut regions, mut types) = (Vec::new(), Vec::new());
+        let mut replacer = BoundVarReplacer::new(|v: BoundVar| { regions.push(v.0); early(v.0) }, |b: BoundTy| { types.push(b.var.0); param(b.var.0) });
+        let out = replacer.instantiate(&tys, each(&bound, &region));
+        assert_eq!(replacer.type_cache.spill.is_empty() && replacer.region_cache.spill.is_empty(), n <= 4);
+        assert_eq!(out, each(&param, &|v| tys.intern(TyKind::Ref(false, tys.u32_, early(v)))));
+        assert_eq!((regions, types), ((0..n).collect::<Vec<_>>(), (0..n).collect::<Vec<_>>()));
+    }
+}
+
+#[test]
+fn small_map_keeps_the_first_value_of_a_key() {
+    let mut m = SmallMap::new();
+    for k in 0..12u32 {
+        assert_eq!(m.get(k), None);
+        assert!(m.insert(k, k * 2));
+        assert_eq!(m.spill.capacity() == 0, k < 4, "the first four entries take no heap");
+    }
+    for k in 0..12 { assert!(!m.insert(k, 99)); assert_eq!(m.get(k), Some(k * 2)); }
 }

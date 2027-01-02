@@ -232,7 +232,7 @@ fn schedule(queue: &mut Vec<Part>, id: u64, proto: &'static str, path: &str, pag
     let now = Instant::now();
     log.lock().unwrap().requests.push((now, proto, path.to_string()));
     let mut fields = vec![("cache-control".into(), "no-store".into())];
-    if let Some(port) = page.alt { fields.push(("alt-svc".into(), format!("h3=\":{port}\"; ma=300"))); }
+    if let Some(port) = page.alt { fields.push(("alt-svc".into(), format!("h3=\":{port}\"; ma=300").into())); }
     let html = path == "/page";
     let (status, mime, body) = match path {
         "/start" | "/next" => {
@@ -254,7 +254,7 @@ fn schedule(queue: &mut Vec<Part>, id: u64, proto: &'static str, path: &str, pag
         _ => panic!("unexpected target {path}"),
     };
     fields.push(("content-type".into(), mime.into()));
-    fields.push(("content-length".into(), (body.len() + usize::from(html)).to_string()));
+    fields.push(("content-length".into(), (body.len() + usize::from(html)).to_string().into()));
     let at = now + RTT * if path == "/0.js" { 3 } else { 1 };
     queue.push(Part { id, at, head: Some((status, fields)), data: body, fin: !html });
     if html { queue.push(Part { id, at: at + RTT * 2, head: None, data: vec![b'!'], fin: true }); }
@@ -310,7 +310,7 @@ fn serve(tcp: TcpStream, tls: TlsServerConfig, page: Page, log: &Mutex<Log>) -> 
             };
             if let Some((status, fields)) = part.head {
                 let mut headers = vec![(b":status".to_vec(), status.to_string().into_bytes())];
-                headers.extend(fields.into_iter().map(|(n, v)| (n.into_bytes(), v.into_bytes())));
+                headers.extend(fields.into_iter().map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())));
                 frame(1, if part.data.is_empty() { 5 } else { 4 }, &write.encode(&headers))?;
             }
             for (index, chunk) in part.data.chunks(16384).enumerate() {

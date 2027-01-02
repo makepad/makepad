@@ -411,3 +411,28 @@ fn unchanged_children_refresh_the_sibling_position_of_their_pseudos() {
     assert_eq!(run(&mut p, "m.append(document.createElement('span')); d.offsetHeight"), "20");
     assert_eq!(run(&mut p, "m.lastChild.remove(); d.offsetHeight"), "10");
 }
+
+#[test]
+fn a_script_added_to_the_head_leaves_a_numbered_page_alone() {
+    let html = "<!doctype html><style>
+        body{counter-reset:note} p{counter-increment:note} p::before{content:counter(note)}
+        head:has(meta){display:block} meta{display:block;counter-increment:note 5}
+        </style><p>one</p><p>two</p>";
+    let add = |tag: &'static str| move |p: &mut PageSession| {
+        let dom = &mut p.host.page.dom;
+        let head = dom.first_child(dom.document_element(p.host.page.doc).unwrap()).unwrap();
+        let node = dom.create_element(Namespace::Html, tag);
+        dom.append_child(head, node).unwrap();
+    };
+    let p = check(html, add("script"));
+    assert_eq!(p.host.page.work.boxes_laid_out, page(html).host.page.work.boxes_laid_out, "nothing to lay out");
+    assert!(p.host.styles.has_named_counters_or_quotes);
+    // What a rule brings into view counts, ahead of the notes.
+    let (mut p, mut fresh) = (page(html), page(html));
+    fresh.invalidate_render_tree();
+    for tab in [&mut p, &mut fresh] {
+        add("meta")(tab);
+        tab.host.flush_layout(&mut FixedTextMeasurer);
+    }
+    assert_renders_as(&p, &fresh, false, "a counter in the head");
+}

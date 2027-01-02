@@ -18,6 +18,7 @@ pub(crate) enum ContainerKind {
 enum ParsedCodec {
     H264 { ten_bit: bool },
     Hevc { ten_bit: bool },
+    Vp8,
     Vp9 { ten_bit: bool },
     Av1 { ten_bit: bool },
     Aac,
@@ -39,15 +40,16 @@ impl CodecColour {
     /// What VP9 and AV1 strings mean when they end before the colour fields.
     const BT709: Self = Self { primaries: 1, transfer: 1 };
 
+    /// Unspecified (2) says nothing against the standard range.
     fn holds(self, gamut: Option<&str>, transfer: Option<&str>) -> bool {
         gamut.is_none_or(|g| match g {
             "p3" => matches!(self.primaries, 11 | 12),
             "rec2020" => self.primaries == 9,
-            _ => matches!(self.primaries, 1 | 5..=7),
+            _ => matches!(self.primaries, 1 | 2 | 5..=7),
         }) && transfer.is_none_or(|t| match t {
             "pq" => self.transfer == 16,
             "hlg" => self.transfer == 18,
-            _ => matches!(self.transfer, 1 | 6 | 13..=15),
+            _ => matches!(self.transfer, 1 | 2 | 6 | 13..=15),
         })
     }
 }
@@ -319,6 +321,7 @@ fn parse_codec(format: Format, video: bool, s: &str) -> Option<NamedCodec> {
     if video {
         let picture = match format {
             Format::Mp4 => parse_h264_codec(s).or_else(|| parse_hevc_codec(s)),
+            Format::Webm if matches!(s, "vp8" | "vp8.0") => Some(ParsedCodec::Vp8.into()),
             _ => matches!(s, "vp9" | "vp9.0")
                 .then_some(NamedCodec { colour: Some(CodecColour::BT709), ..ParsedCodec::Vp9 { ten_bit: false }.into() }),
         }.or_else(|| parse_vp9_codec(s)).or_else(|| parse_av1_codec(s));
@@ -346,6 +349,17 @@ fn check_video_cap(cap: &CodecCapability, ten_bit: bool, dims: Option<(u32, u32)
         return (false, false);
     }
     (true, cap.hardware)
+}
+
+/// Raw VP8 and VP9 pictures have the same packet format as WebM blocks.
+pub(crate) fn chunk_video_codec(codec: &str, support: &MediaCodecSupport, size: (u32, u32)) -> Option<(makepad_web_types::media::VideoCodecKind, u8)> {
+    use makepad_web_types::media::VideoCodecKind;
+    let (kind, cap, ten_bit) = match parse_codec(Format::Webm, true, codec)?.codec {
+        ParsedCodec::Vp8 => (VideoCodecKind::Vp8, &support.vp8, false),
+        ParsedCodec::Vp9 { ten_bit } => (VideoCodecKind::Vp9, &support.vp9, ten_bit),
+        _ => return None,
+    };
+    check_video_cap(cap, ten_bit, Some(size)).0.then_some((kind, if ten_bit { 10 } else { 8 }))
 }
 
 pub(crate) fn probe_mime(
@@ -384,7 +398,8 @@ pub(crate) fn probe_mime(
             Format::Flac => support.flac,
             Format::Wav => true,
         };
-        let video_ok = video && (vp9.supported || av1.supported || (format == Format::Mp4 && (h264.supported || hevc.supported)));
+        let video_ok = video && (vp9.supported || av1.supported || (format == Format::Webm && support.vp8.supported)
+            || (format == Format::Mp4 && (h264.supported || hevc.supported)));
         if !audio_ok && !video_ok {
             return TypeProbe::UNSUPPORTED;
         }
@@ -410,6 +425,7 @@ pub(crate) fn probe_mime(
         let (ok, hardware, is_video) = match named.codec {
             ParsedCodec::H264 { ten_bit } => { let (ok, hw) = check_video_cap(h264, ten_bit, dims); (ok, hw, true) }
             ParsedCodec::Hevc { ten_bit } => { let (ok, hw) = check_video_cap(hevc, ten_bit, dims); (ok, hw, true) }
+            ParsedCodec::Vp8 => { let (ok, hw) = check_video_cap(&support.vp8, false, dims); (ok, hw, true) }
             ParsedCodec::Vp9 { ten_bit } => { let (ok, hw) = check_video_cap(vp9, ten_bit, dims); (ok, hw, true) }
             ParsedCodec::Av1 { ten_bit } => { let (ok, hw) = check_video_cap(av1, ten_bit, dims); (ok, hw, true) }
             ParsedCodec::Aac => (support.aac, true, false),
@@ -433,6 +449,15 @@ pub(crate) fn probe_mime(
 #[cfg(test)]
 fn is_type_supported(mime: &str, support: &MediaCodecSupport) -> bool {
     probe_mime(mime, support, true, None).supported
+}
+
+/// Whether an `AudioConfiguration`'s `channels`, a count like `6` or `5.1`, asks for more than an
+/// Opus decoder of one stream gives.
+pub(crate) fn beyond_stereo_opus(content_type: &str, channels: &str) -> bool {
+    // A type of RTP names the codec itself, one of a container its `codecs`.
+    let opus = parse_mime_type(content_type).is_some_and(|(essence, codecs)| essence == "audio/opus"
+        || codecs.is_some_and(|codecs| codecs.iter().any(|c| matches!(c.as_str(), "opus" | "Opus"))));
+    opus && channels.trim().split('.').try_fold(0u32, |sum, n| Some(sum.saturating_add(n.parse().ok()?))).is_some_and(|n| n > 2)
 }
 
 pub(crate) fn can_play_type(mime: &str, support: &MediaCodecSupport) -> &'static str {
@@ -491,8 +516,23 @@ mod tests {
     fn every_codec() -> MediaCodecSupport {
         let cap = |ten_bit| CodecCapability { supported: true, hardware: true, max_width: 4096, max_height: 2160, ten_bit };
         MediaCodecSupport {
-            h264: cap(false), hevc: cap(true), vp9: cap(true), av1: cap(false),
+            h264: cap(false), hevc: cap(true), vp8: CodecCapability::default(), vp9: cap(true), av1: cap(false),
             aac: true, opus: true, vorbis: true, mp3: true, flac: true,
+        }
+    }
+
+    #[test]
+    fn webm_vp8_requires_its_own_video_decoder() {
+        let support = MediaCodecSupport {
+            vp8: CodecCapability { supported: true, hardware: false, max_width: 1920, max_height: 1080, ten_bit: false },
+            vorbis: true, ..Default::default()
+        };
+        for mime in ["video/webm; codecs=vp8", r#"video/webm; codecs="vp8.0,vorbis""#, r#"video/webm; codecs="vorbis, vp8""#] {
+            assert!(is_type_supported(mime, &support), "{mime}");
+            assert_eq!(can_play_type(mime, &support), "probably");
+        }
+        for mime in ["audio/webm; codecs=vp8", "video/webm; codecs=vp9", "video/mp4; codecs=vp8", "video/webm; codecs=vp8.1"] {
+            assert!(!is_type_supported(mime, &support), "{mime}");
         }
     }
 
@@ -585,6 +625,9 @@ mod tests {
         assert!(!ok(video(hdr, (800, 600), Some("srgb"), Some("pq"))));
         assert!(!ok(video(hdr, (800, 600), Some("rec2020"), Some("hlg"))));
         assert!(!ok(video("video/webm; codecs=\"vp09.00.10.08\"", (800, 600), Some("rec2020"), Some("pq"))));
+        let unspecified = "video/webm; codecs=\"vp09.00.10.08.01.02.02.02.00\"";
+        assert!(ok(video(unspecified, (800, 600), Some("srgb"), Some("srgb"))));
+        assert!(!ok(video(unspecified, (800, 600), Some("p3"), None)) && !ok(video(unspecified, (800, 600), None, Some("pq"))));
         assert!(ok(video("video/webm; codecs=\"vp9\"", (800, 600), Some("srgb"), Some("srgb"))));
         assert!(ok(video(avc, (800, 600), Some("rec2020"), Some("pq"))), "H.264 strings state no colour");
         assert!(!ok(VideoConfig { hdr_metadata: Some("smpteSt2094-40".into()), ..video(hdr, (800, 600), None, None) }));
@@ -592,5 +635,18 @@ mod tests {
         assert!(!ok(video("video/webm; codecs=\"opus\"", (800, 600), None, None)));
         assert_eq!(decoding_info(false, None, Some("audio/ogg; codecs=\"opus\""), &support), (true, true, true));
         assert!(!decoding_info(true, None, Some("audio/ogg; codecs=\"opus\""), &support).0);
+    }
+
+    #[test]
+    fn opus_beyond_stereo_is_told_from_what_plays() {
+        let (opus, aac) = ("audio/webm; codecs=\"opus\"", "audio/mp4; codecs=\"mp4a.40.2\"");
+        let rtp = ["audio/opus", "Audio/Opus; useinbandfec=1", "audio/opus; codecs=\"opus\""];
+        for channels in ["6", "5.1", "2.1", " 8 ", "4294967295.1"] {
+            for opus in rtp.into_iter().chain([opus]) { assert!(beyond_stereo_opus(opus, channels), "{opus} {channels}"); }
+            assert!(!beyond_stereo_opus(aac, channels), "{channels}");
+        }
+        for channels in ["1", "2", "2.0", "", "stereo"] {
+            for opus in rtp.into_iter().chain([opus]) { assert!(!beyond_stereo_opus(opus, channels), "{opus} {channels}"); }
+        }
     }
 }

@@ -12,10 +12,16 @@ path = "src/lib.rs"
 
 # Zero external crates, by rule: the same sources are shipped to the device as a source driver
 # (see driver.toml) and compiled there against the OS core and Apple protocol crates.
+[features]
+# The simulated SDIO card and Wi-Fi chip, for the host tests of other crates. It needs `std`.
+sim = []
+
 [dependencies]
 makepad-os-apple-core = { path = "../../../platforms/apple/core" }
 makepad-os-core = { path = "../../../core" }
 
-# The manifest test parses driver.toml with core's own parser and runs its safe-Rust gate.
+# The manifest test parses driver.toml with core's own parser and runs its safe-Rust gate. The network
+# stack runs its key handshake over the simulated Wi-Fi chip.
 [dev-dependencies]
 makepad-os-core = { path = "../../../core", features = ["alloc"] }
+makepad-os-net = { path = "../../../net" }

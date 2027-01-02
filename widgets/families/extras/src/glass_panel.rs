@@ -1414,18 +1414,18 @@ impl GlassRadio {
             }
             draw_knob.set_uniform(
                 cx,
-                live_id!(source_size),
+                id!(source_size),
                 &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
             );
-            draw_knob.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw_knob.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw_knob.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw_knob.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw_knob.empty_texture(slot);
             }
-            draw_knob.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-            draw_knob.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-            draw_knob.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw_knob.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+            draw_knob.set_uniform(cx, id!(source_y_flip), &[0.0]);
+            draw_knob.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 
@@ -1461,9 +1461,9 @@ impl GlassRadio {
 
     fn push_state(&mut self, cx: &mut Cx) {
         for draw in [&mut self.draw_slot, &mut self.draw_knob] {
-            draw.draw_vars.set_uniform(cx, live_id!(active), &[self.active]);
-            draw.draw_vars.set_uniform(cx, live_id!(hover), &[self.hover]);
-            draw.draw_vars.set_uniform(cx, live_id!(down), &[self.down]);
+            draw.draw_vars.set_uniform(cx, id!(active), &[self.active]);
+            draw.draw_vars.set_uniform(cx, id!(hover), &[self.hover]);
+            draw.draw_vars.set_uniform(cx, id!(down), &[self.down]);
         }
     }
 }
@@ -1735,18 +1735,18 @@ impl GlassButton {
             }
             draw.set_uniform(
                 cx,
-                live_id!(source_size),
+                id!(source_size),
                 &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
             );
-            draw.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw.empty_texture(slot);
             }
-            draw.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-            draw.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[0.0]);
+            draw.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 
@@ -1761,13 +1761,13 @@ impl GlassButton {
 
     fn push_state(&mut self, cx: &mut Cx) {
         let glass = &mut self.draw_glass.draw_vars;
-        glass.set_uniform(cx, live_id!(hover), &[self.hover]);
-        glass.set_uniform(cx, live_id!(press_flatten), &[self.response.flatten.clamp(-1.0, 1.0)]);
-        glass.set_uniform(cx, live_id!(ripple_age), &[self.response.ripple_age]);
-        glass.set_uniform(cx, live_id!(ripple_strength), &[self.response.ripple_strength.clamp(0.0, 1.0)]);
+        glass.set_uniform(cx, id!(hover), &[self.hover]);
+        glass.set_uniform(cx, id!(press_flatten), &[self.response.flatten.clamp(-1.0, 1.0)]);
+        glass.set_uniform(cx, id!(ripple_age), &[self.response.ripple_age]);
+        glass.set_uniform(cx, id!(ripple_strength), &[self.response.ripple_strength.clamp(0.0, 1.0)]);
         let ink = self.ink();
-        self.draw_text.draw_vars.set_uniform(cx, live_id!(ink), &[ink]);
-        self.draw_icon.draw_vars.set_uniform(cx, live_id!(ink), &[ink]);
+        self.draw_text.draw_vars.set_uniform(cx, id!(ink), &[ink]);
+        self.draw_icon.draw_vars.set_uniform(cx, id!(ink), &[ink]);
     }
 
     /// How much of their alpha the label and the icon show right now.
@@ -2044,11 +2044,11 @@ impl Widget for GlassButton {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(text) {
+        if method == id!(text) {
             let str_val = vm.new_string(self.text.as_ref());
             return ScriptAsyncResult::Return(str_val.into());
         }
-        if method == live_id!(set_text) {
+        if method == id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -2158,18 +2158,18 @@ impl GlassSlider {
             }
             draw.set_uniform(
                 cx,
-                live_id!(source_size),
+                id!(source_size),
                 &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
             );
-            draw.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw.empty_texture(slot);
             }
-            draw.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-            draw.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[0.0]);
+            draw.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 
@@ -2183,8 +2183,8 @@ impl GlassSlider {
 
     fn push_state(&mut self, cx: &mut Cx) {
         for draw in [&mut self.draw_track, &mut self.draw_knob] {
-            draw.draw_vars.set_uniform(cx, live_id!(value), &[self.value]);
-            draw.draw_vars.set_uniform(cx, live_id!(hover), &[self.hover]);
+            draw.draw_vars.set_uniform(cx, id!(value), &[self.value]);
+            draw.draw_vars.set_uniform(cx, id!(hover), &[self.hover]);
         }
     }
 
@@ -2453,18 +2453,18 @@ impl GlassSegmented {
             }
             draw.set_uniform(
                 cx,
-                live_id!(source_size),
+                id!(source_size),
                 &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
             );
-            draw.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw.empty_texture(slot);
             }
-            draw.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-            draw.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[0.0]);
+            draw.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 
@@ -2484,9 +2484,9 @@ impl GlassSegmented {
     fn push_state(&mut self, cx: &mut Cx) {
         let count = self.count();
         for draw in [&mut self.draw_bg, &mut self.draw_sel] {
-            draw.draw_vars.set_uniform(cx, live_id!(sel_pos), &[self.sel_pos]);
-            draw.draw_vars.set_uniform(cx, live_id!(count), &[count]);
-            draw.draw_vars.set_uniform(cx, live_id!(hover), &[self.hover]);
+            draw.draw_vars.set_uniform(cx, id!(sel_pos), &[self.sel_pos]);
+            draw.draw_vars.set_uniform(cx, id!(count), &[count]);
+            draw.draw_vars.set_uniform(cx, id!(hover), &[self.hover]);
         }
     }
 
@@ -2613,10 +2613,10 @@ impl Widget for GlassSegmented {
         let (pill_x, pill_w) = self.pill_geometry();
         self.draw_sel
             .draw_vars
-            .set_uniform(cx, live_id!(pill_x), &[pill_x as f32]);
+            .set_uniform(cx, id!(pill_x), &[pill_x as f32]);
         self.draw_sel
             .draw_vars
-            .set_uniform(cx, live_id!(pill_w), &[pill_w as f32]);
+            .set_uniform(cx, id!(pill_w), &[pill_w as f32]);
         self.draw_sel.draw_abs(cx, rect);
         // Place each label at the centre of ITS OWN segment. Segments are
         // sized to their labels, so the pill always surrounds a word with the
@@ -3079,10 +3079,7 @@ pub struct GlassFloatingSurface {
     /// so they can go back there. Empty means "nothing worth going back
     /// to", which is also what a caret already inside the surface counts as.
     #[rust]
-    focus_before: Area,
-    /// Whether the user gave `focus_before` its focus, so it gets it back the same way.
-    #[rust]
-    is_focus_before_from_user: bool,
+    focus_before: SavedKeyFocus,
     /// The corner mark's hover mix.
     #[rust]
     hot: f32,
@@ -3177,8 +3174,7 @@ impl GlassFloatingSurface {
     /// already inside it does not overwrite the answer.
     fn take_key_focus(&mut self, cx: &mut Cx, area: Area) {
         if !self.focus_is_inside(cx) {
-            self.focus_before = cx.key_focus();
-            self.is_focus_before_from_user = cx.has_key_focus_from_user(self.focus_before);
+            self.focus_before = cx.save_key_focus();
         }
         self.holds_key_focus = true;
         cx.set_key_focus_from_user(area);
@@ -3229,14 +3225,12 @@ impl GlassFloatingSurface {
     /// dropped. Nothing is a better answer than a widget that is not drawn.
     fn drop_key_focus(&mut self, cx: &mut Cx) {
         let took_it = self.holds_key_focus;
-        let back = self.focus_before;
-        let is_back_from_user = std::mem::take(&mut self.is_focus_before_from_user);
+        let (back, is_from_user) = std::mem::take(&mut self.focus_before).get(cx);
         self.holds_key_focus = false;
-        self.focus_before = Area::Empty;
         if !self.focus_is_inside(cx) {
             return;
         }
-        cx.restore_key_focus(if took_it { back } else { Area::Empty }, took_it && is_back_from_user);
+        cx.restore_key_focus(if took_it { back } else { Area::Empty }, took_it && is_from_user);
     }
 
     /// Come up, or arrive somewhere new, with the lens looking at where it
@@ -3707,7 +3701,7 @@ impl Widget for GlassFloatingSurface {
                 let grip_rect = self.grip_rect();
                 self.draw_grip
                     .draw_vars
-                    .set_uniform(cx, live_id!(hover), &[self.hot]);
+                    .set_uniform(cx, id!(hover), &[self.hot]);
                 self.draw_grip.draw_abs(cx, grip_rect);
             }
         }
@@ -3723,15 +3717,15 @@ impl Widget for GlassFloatingSurface {
         method: LiveId,
         _args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(open) {
+        if method == id!(open) {
             vm.with_cx_mut(|cx| self.open(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(close) {
+        if method == id!(close) {
             vm.with_cx_mut(|cx| self.close(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(toggle) {
+        if method == id!(toggle) {
             vm.with_cx_mut(|cx| self.toggle(cx));
             return ScriptAsyncResult::Return(NIL);
         }
@@ -3906,14 +3900,14 @@ mod tests {
         assert!(!button.reduced_motion);
         // And its glass is the water lens's draw, not a quad of its own: the
         // button's shader has the lens's inputs as well as its own.
-        for id in [live_id!(diffraction_strength), live_id!(ripple_age), live_id!(tint), live_id!(hover)] {
+        for id in [id!(diffraction_strength), id!(ripple_age), id!(tint), id!(hover)] {
             assert!(
                 button.draw_glass.draw_vars.uniform_range(&cx, id).is_some(),
                 "the button's glass has no {id} input"
             );
         }
         // The label and the icon take the ink the button pushes.
-        assert!(button.draw_text.draw_vars.uniform_range(&cx, live_id!(ink)).is_some(), "the label has no ink input");
+        assert!(button.draw_text.draw_vars.uniform_range(&cx, id!(ink)).is_some(), "the label has no ink input");
         assert_eq!((button.hover_ink, button.down_ink, button.disabled_ink), (0.65, 0.25, 0.4));
         assert_eq!(slider.walk.height.to_fixed(), Some(32.0));
         assert_eq!(segmented.walk.height.to_fixed(), Some(38.0));
@@ -3983,7 +3977,7 @@ mod tests {
         surface.shown = true;
         surface.drag = Some(Drag::Move { held_at: dvec2(150.0, 110.0), from: dvec2(100.0, 100.0) });
         let touch: crate::event::DigitId = live_id_num!(touch, 5).into();
-        let mouse: crate::event::DigitId = live_id!(mouse).into();
+        let mouse: crate::event::DigitId = id!(mouse).into();
         let other = finger_cancel(&mut cx, touch, crate::event::DigitDevice::Touch { uid: 5 }, true);
         surface.handle_event(&mut cx, &other, &mut Scope::empty());
         assert!(surface.drag.is_some(), "a touch's cancel ended the mouse move");

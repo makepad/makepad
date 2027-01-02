@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod fold;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KernelArch { Aarch64, X86_64 }
 
@@ -35,6 +37,8 @@ pub struct KernelDep {
     pub root: String,
     pub edition: u32,
     pub deps: Vec<String>,
+    /// This crate's own enabled features, by name.
+    pub features: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +50,9 @@ pub struct KernelBuildSpec {
     pub root_crate_name: String,
     pub root_path: String,
     pub edition: u32,
+    /// The root crate's enabled features, by name.
+    pub features: Vec<String>,
+    /// Configuration every crate of the image is built with, core and alloc too.
     pub extra_cfgs: Vec<String>,
     pub deps: Vec<KernelDep>,
     pub core_root: Option<String>,
@@ -73,6 +80,19 @@ struct KernelEdge {
 
 fn kernel_manifest_path(path: &Path) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Evaluate a whitespace-free `cfg` predicate of a target table. `None` is one the kernel does not support.
+fn kernel_condition(predicate: &str, arch: &str) -> Option<bool> {
+    if let Some(inner) = predicate.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+        return kernel_condition(inner, arch).map(|enabled| !enabled);
+    }
+    if predicate == "makepad_os" {
+        // the hosted std shim: a bare-metal kernel has no std to give it
+        return Some(false);
+    }
+    let name = predicate.strip_prefix("target_arch=\"")?.strip_suffix('"')?;
+    (!name.contains('"')).then_some(name == arch)
 }
 
 impl KernelPackage {
@@ -133,15 +153,10 @@ impl KernelPackage {
         if let Some(targets) = doc.root.get("target") {
             for (condition, values) in targets.as_table().ok_or("invalid target table")? {
                 let compact: String = condition.chars().filter(|c| !c.is_whitespace()).collect();
-                let enabled = if let Some(a) = compact.strip_prefix("cfg(target_arch=\"").and_then(|s| s.strip_suffix("\")")) {
-                    a == arch_name
-                } else if compact == "cfg(makepad_os)" {
-                    // the hosted std shim: a bare-metal kernel has no std to give it
-                    false
-                } else if condition.starts_with("cfg(") {
-                    return Err(format!("unsupported kernel dependency condition {condition}"));
-                } else {
-                    condition == arch.triple()
+                let enabled = match compact.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+                    Some(predicate) => kernel_condition(predicate, arch_name)
+                        .ok_or_else(|| format!("unsupported kernel dependency condition {condition}"))?,
+                    None => condition == arch.triple(),
                 };
                 scan(values.as_table().ok_or("invalid target dependencies")?, enabled)?;
             }
@@ -188,16 +203,28 @@ impl KernelPackage {
 }
 
 impl KernelBuildSpec {
-    /// Resolve the kernel binary, its package library and its local dependencies for `arch`.
+    /// [`Self::from_cargo_manifest_ex`] with the kernel's default features.
     pub fn from_cargo_manifest(
         manifest_path: &Path, arch: KernelArch, format: KernelFormat, link_base: u64,
         entry_symbol: &str, features: &[&str], std_root: &Path,
     ) -> Result<Self, String> {
+        Self::from_cargo_manifest_ex(manifest_path, arch, format, link_base, entry_symbol, features, true, std_root)
+    }
+
+    /// Resolve the kernel binary, its package library and its local dependencies for `arch`, each
+    /// with its own features as Cargo unifies them. `default_features: false` builds a board other
+    /// than the kernel's default one (`--no-default-features`). `std_root` holds `core` and `alloc`;
+    /// a device whose source tree has none keeps them at `/std`.
+    pub fn from_cargo_manifest_ex(
+        manifest_path: &Path, arch: KernelArch, format: KernelFormat, link_base: u64,
+        entry_symbol: &str, features: &[&str], default_features: bool, std_root: &Path,
+    ) -> Result<Self, String> {
+        let std_root = [std_root, Path::new("/std")].into_iter().find(|dir| dir.join("core/lib.rs").is_file()).unwrap_or(std_root);
         let root_path = kernel_manifest_path(manifest_path)?;
         let mut packages = BTreeMap::new();
         let mut requests = BTreeMap::<PathBuf, BTreeSet<String>>::new();
         let root_features = requests.entry(root_path.clone()).or_default();
-        root_features.insert("default".into());
+        if default_features { root_features.insert("default".into()); }
         root_features.extend(features.iter().map(|name| name.to_string()));
         let mut pending = vec![root_path.clone()];
         let mut resolved = BTreeMap::new();
@@ -221,19 +248,18 @@ impl KernelBuildSpec {
         let root = &packages[&root_path];
         let (bin_name, bin_path) = root.bin.as_ref().ok_or("missing kernel binary")?;
         let src_path = |p: &Path| p.to_str().map(str::to_owned).ok_or_else(|| format!("non-UTF-8 kernel source path: {}", p.display()));
-        let mut enabled = BTreeSet::new();
         let mut deps = Vec::new();
         for (path, pkg) in &packages {
             let (local, edges) = &resolved[path];
-            enabled.extend(local.iter().map(|feature| format!("feature=\"{feature}\"")));
             let names = edges.keys().map(|child| packages[child].lib_name.clone()).collect();
             if path == &root_path && !pkg.has_lib { continue; }
             if !pkg.has_lib { return Err(format!("{}: dependency has no library", path.display())); }
-            deps.push(KernelDep { name: pkg.lib_name.clone(), root: src_path(&pkg.lib_path)?, edition: pkg.edition, deps: names });
+            deps.push(KernelDep { name: pkg.lib_name.clone(), root: src_path(&pkg.lib_path)?, edition: pkg.edition, deps: names, features: local.iter().cloned().collect() });
         }
         Ok(Self {
             arch, format, link_base, entry_symbol: entry_symbol.into(), root_crate_name: bin_name.clone(),
-            root_path: src_path(bin_path)?, edition: root.edition, extra_cfgs: enabled.into_iter().collect(), deps,
+            root_path: src_path(bin_path)?, edition: root.edition,
+            features: resolved[&root_path].0.iter().cloned().collect(), extra_cfgs: Vec::new(), deps,
             core_root: Some(src_path(&std_root.join("core/lib.rs"))?), alloc_root: Some(src_path(&std_root.join("alloc/lib.rs"))?),
             linker_symbols: BTreeMap::new(),
         })
@@ -246,11 +272,23 @@ pub struct KernelArtifact {
     pub link_base: u64,
     pub image_size: u64,
     pub functions_compiled_o3: usize,
+    /// Those placed with an equal one (`fold`): each keeps its symbol, at the other's address.
+    pub functions_folded: usize,
     pub asm_blocks_assembled: usize,
     pub sections: Vec<SectionSummary>,
     pub symbols: BTreeMap<String, u64>,
     pub sha256: [u8; 32],
+    /// The largest stack frames, largest first, by function and bytes. Empty for x86_64.
+    pub largest_frames: Vec<(String, u32)>,
 }
+
+/// No ARM64 kernel function may take more stack: a kernel thread has 64 KiB for its whole call
+/// chain, and a frame of this size already belongs to a value that should be on the heap.
+const MAX_KERNEL_FRAME_BYTES: u32 = 48 << 10;
+const LARGEST_FRAMES: usize = 20;
+
+/// What the ARM64 frame record (fp, lr) takes above `AotObject::frame_size`.
+const ARM64_FRAME_RECORD: u32 = 16;
 
 /// Counts body instances only once. Parsed definitions include the dependency graph.
 #[derive(Debug, Default)]
@@ -267,9 +305,22 @@ pub struct KernelAuditReport {
     pub gaps: Vec<String>,
 }
 
-fn kernel_cfg(session: &Arc<crate::Session>, spec: &KernelBuildSpec) -> Result<CfgSet, String> {
+/// Whether the session's image unwinds and has thread-locals (`aot_resident`). A kernel has neither.
+fn hosted(session: &crate::Session) -> bool {
+    use crate::options::CheckTarget;
+    session.options.unwind && matches!(session.options.check_target, CheckTarget::LinuxX64 | CheckTarget::LinuxArm64)
+}
+
+/// The target's configuration with one crate's `features`. `relax_standalone`, as in every image
+/// that runs without a Relax runtime: source marks such as `relax(hot)` are written under it.
+fn kernel_cfg(session: &Arc<crate::Session>, spec: &KernelBuildSpec, features: &[String]) -> Result<CfgSet, String> {
+    if hosted(session) {
+        let mut cfg = CfgSet::host(session, features);
+        cfg.set.extend(spec.extra_cfgs.iter().cloned());
+        return Ok(cfg);
+    }
     let mut set: Vec<String> = ["target_os=none", "target_env=", "target_abi=", "target_vendor=unknown",
-        "target_pointer_width=64", "target_endian=little", "panic=abort"].iter().map(|s| s.to_string()).collect();
+        "target_pointer_width=64", "target_endian=little", "panic=abort", "relax_standalone"].iter().map(|s| s.to_string()).collect();
     let arch = match spec.arch {
         KernelArch::Aarch64 => ["target_arch=aarch64", "target_feature=neon"],
         KernelArch::X86_64 => ["target_arch=x86_64", "target_feature=fxsr"],
@@ -291,12 +342,13 @@ fn kernel_cfg(session: &Arc<crate::Session>, spec: &KernelBuildSpec) -> Result<C
         }
         if !cfg.is_empty() && !set.contains(&cfg) { set.push(cfg); }
     }
+    set.extend(features.iter().map(|feature| format!("feature={feature}")));
     Ok(CfgSet { session: session.clone(), set })
 }
 
 fn load_graph(session: &Arc<crate::Session>, spec: &KernelBuildSpec) -> Result<(Program, Option<u32>, Option<u32>, u32), String> {
     if matches!(spec.root_crate_name.as_str(), "" | "core" | "alloc") { return Err("the kernel needs a distinct root crate name".into()); }
-    let cfg = kernel_cfg(session, spec)?;
+    let cfg = kernel_cfg(session, spec, &[])?;
     let mut prog = Program::new(session);
     let mut libraries = Vec::new();
     let mut loaded = BTreeMap::new();
@@ -341,14 +393,14 @@ fn load_graph(session: &Arc<crate::Session>, spec: &KernelBuildSpec) -> Result<(
             if !deps.contains(&item) { deps.push(item); }
         }
         let ed = edition(&dep.name, dep.edition)?;
-        let id = prog.load_crate_deferred(&dep.name, &dep.root, ed, cfg.clone(), deps)?;
+        let id = prog.load_crate_deferred(&dep.name, &dep.root, ed, kernel_cfg(session, spec, &dep.features)?, deps)?;
         if dep.name == "compiler_builtins" {
             builtins = Some(id);
         }
         loaded.insert(dep.name.as_str(), id);
     }
     let deps = loaded.into_iter().map(|(n, id)| (prog.syms.intern(n), id)).collect();
-    let id = prog.load_crate_deferred(&spec.root_crate_name, &spec.root_path, edition(&spec.root_crate_name, spec.edition)?, cfg, deps)?;
+    let id = prog.load_crate_deferred(&spec.root_crate_name, &spec.root_path, edition(&spec.root_crate_name, spec.edition)?, kernel_cfg(session, spec, &spec.features)?, deps)?;
     prog.prelude_crate = core;
     prog.resolve_imports();
     Ok((prog, core, builtins, id))
@@ -437,18 +489,28 @@ pub enum DataRelocTarget {
     AnonRodata(u32),
 }
 
-mod linker {
+pub(crate) mod linker {
+    pub(crate) use super::fold::fold;
     use super::{KernelArch, KernelArtifact, KernelBuildSpec, KernelFormat, SectionSummary};
     use relax_backend::{asm, rir, standalone::AotObject};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Default)]
-    pub(super) struct Inputs {
+    pub(crate) struct Inputs {
         pub objects: Vec<asm::Output>,
         pub functions: Vec<(String, String, AotObject)>,
         pub slots: BTreeMap<u32, String>,
         pub rir_symbols: BTreeMap<u32, String>,
         pub asm_blocks: usize,
+        /// Hosted images: how to unwind the frames of each named symbol's code.
+        pub unwind: Vec<(String, crate::aot_unwind::Function)>,
+        /// Sections a `#[link_section]` names that hold a mutable static.
+        pub writable: BTreeSet<String>,
+        /// `KernelArtifact::largest_frames`
+        pub largest_frames: Vec<(String, u32)>,
+        /// The functions whose addresses nothing compares: a type's drop glue is only called,
+        /// through its vtable.
+        pub drop_glue: BTreeSet<String>,
     }
 
     fn named_object(name: String, section: String, bytes: Vec<u8>, align: u32, exec: bool) -> asm::Output {
@@ -471,6 +533,16 @@ mod linker {
     const BSS: usize = 6;
     const NAMES: [&str; 7] = [".head.text", ".text._start", ".text.vectors", ".text", ".rodata", ".data", ".bss"];
 
+    /// Whether section `name` is `stem` or one of its `stem.*` subsections.
+    pub(crate) fn family(name: &str, stem: &str) -> bool {
+        name.strip_prefix(stem).is_some_and(|s| s.is_empty() || s.starts_with('.'))
+    }
+
+    /// Whether `section` takes memory and no file bytes.
+    pub(crate) fn is_zero(section: &asm::Section) -> bool {
+        section.bss || [".bss", ".sbss", ".tbss"].iter().any(|stem| family(&section.name, stem))
+    }
+
     fn group(section: &asm::Section) -> Result<usize, String> {
         let name = &section.name;
         if section.exec {
@@ -481,8 +553,9 @@ mod linker {
                 _ => TEXT,
             });
         }
-        let family = |stem: &str| name == stem || name.strip_prefix(stem).is_some_and(|s| s.starts_with('.'));
-        if section.bss || family(".bss") || family(".sbss") {
+        let family = |stem: &str| family(name, stem);
+        // a kernel has no thread-local template
+        if is_zero(section) && !family(".tbss") {
             if section.bytes.iter().any(|b| *b != 0) {
                 return Err(format!("initialized bytes in zero-fill section {name}"));
             }
@@ -540,14 +613,37 @@ mod linker {
                 aligns[g] = aligns[g].max(u64::from(section.align));
             }
         }
+        // The most aligned first leaves no padding between them.
+        for g in [RODATA, DATA, BSS] { members[g].sort_by_key(|&(oi, si)| std::cmp::Reverse(objects[oi].sections[si].align)); }
+        // The data with the most zeros at its end goes last: from the next page on they are cleared
+        // with .bss, and take no room in the file.
+        let stored = |&(oi, si): &(usize, usize)| {
+            let fixed = objects[oi].fixups.iter().filter(|f| f.section as usize == si).map(|f| f.at as usize + 8).max().unwrap_or(0);
+            objects[oi].sections[si].bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1).max(fixed)
+        };
+        let tail = |m: &(usize, usize)| objects[m.0].sections[m.1].bytes.len().saturating_sub(stored(m)) as u64;
+        let last = members[DATA].iter().enumerate().map(|(i, m)| (tail(m), std::cmp::Reverse(i))).max().filter(|&(zeros, _)| zeros >= page_size);
+        let last = last.map(|(_, std::cmp::Reverse(i))| {
+            let m = members[DATA].remove(i);
+            members[DATA].push(m);
+            m
+        });
         let mut cursor = spec.link_base;
-        let mut groups = Vec::with_capacity(NAMES.len());
+        let mut groups: Vec<SectionSummary> = Vec::with_capacity(NAMES.len());
         for (g, list) in members.into_iter().enumerate() {
-            let start = align(cursor, aligns[g])?;
+            let start = match last {
+                Some((oi, si)) if g == BSS => {
+                    let data = &mut groups[DATA];
+                    let end = align(plus(addresses[oi][si], stored(&(oi, si)) as u64)?, page_size)?;
+                    data.size = end - data.address;
+                    end
+                }
+                _ => align(cursor, aligns[g])?,
+            };
             if g == HEAD && !list.is_empty() && start != spec.link_base {
                 return Err("link base does not satisfy .head.text alignment".into());
             }
-            let mut here = start;
+            let mut here = start.max(cursor);
             for (oi, si) in list {
                 let s = &objects[oi].sections[si];
                 here = align(here, s.align.into())?;
@@ -574,11 +670,11 @@ mod linker {
         groups.chain(inputs.iter().take(8).map(|(size, name)| format!("{name} {size:#x}"))).collect::<Vec<_>>().join(", ")
     }
 
-    fn symbol(table: &BTreeMap<String, u64>, name: &str) -> Result<u64, String> {
+    pub(crate) fn symbol(table: &BTreeMap<String, u64>, name: &str) -> Result<u64, String> {
         table.get(name).copied().ok_or_else(|| format!("undefined kernel symbol `{name}`"))
     }
 
-    fn insert(table: &mut BTreeMap<String, u64>, name: &str, value: u64) -> Result<(), String> {
+    pub(crate) fn insert(table: &mut BTreeMap<String, u64>, name: &str, value: u64) -> Result<(), String> {
         if table.insert(name.to_owned(), value).is_some() {
             return Err(format!("multiple definitions of kernel symbol `{name}`"));
         }
@@ -603,15 +699,15 @@ mod linker {
         Ok((asm::Output { sections, fixups, defs: Vec::new(), seh: Vec::new() }, offsets))
     }
 
-    struct Symbols<'a> {
-        globals: BTreeMap<String, u64>,
+    pub(crate) struct Symbols {
+        pub(crate) globals: BTreeMap<String, u64>,
         locals: Vec<BTreeMap<String, u64>>,
-        slots: &'a BTreeMap<u32, String>,
-        rir_symbols: &'a BTreeMap<u32, String>,
+        slots: BTreeMap<u32, String>,
+        rir_symbols: BTreeMap<u32, String>,
         cells: BTreeMap<u32, u64>,
     }
 
-    impl Symbols<'_> {
+    impl Symbols {
         fn rir(&self, reloc: rir::Reloc) -> Result<u64, String> {
             use rir::Reloc::*;
             match reloc {
@@ -624,13 +720,14 @@ mod linker {
                     let n = self.slots.get(&id).ok_or_else(|| format!("no kernel function for slot {id}"))?;
                     symbol(&self.globals, n)
                 }
+                Resume if self.globals.contains_key(crate::aot_unwind::trampoline::RESUME) => symbol(&self.globals, crate::aot_unwind::trampoline::RESUME),
                 // Bare-metal code cannot inherit a pointer, TLS model, or exception
                 // trampoline from the JIT process that is building the image.
                 Value(_) | TlsKey | TlsSlow | Resume => Err(format!("host runtime relocation {reloc:?} in kernel code")),
             }
         }
 
-        fn asm(&self, target: &asm::Value, oi: usize, layout: &Layout) -> Result<u64, String> {
+        fn asm(&self, target: &asm::Value, oi: usize, addresses: &[Vec<u64>]) -> Result<u64, String> {
             match target {
                 asm::Value::Const(n) if *n >= i64::MIN as i128 && *n <= u64::MAX as i128 => Ok(*n as u64),
                 asm::Value::Const(n) => Err(format!("assembly constant {n} exceeds an ELF64 word")),
@@ -638,7 +735,7 @@ mod linker {
                 asm::Value::Sym(asm::SymRef::Name(n), k) => offset(symbol(&self.globals, n)?, *k),
                 asm::Value::Label(asm::LabelId::Named(n), k) => offset(symbol(&self.locals[oi], n)?, *k),
                 asm::Value::Label(asm::LabelId::At(s, o), k) => {
-                    let section = layout.addresses[oi].get(*s as usize).ok_or("bad section reference")?;
+                    let section = addresses[oi].get(*s as usize).ok_or("bad section reference")?;
                     offset(plus(*section, u64::from(*o))?, *k)
                 }
                 asm::Value::Label(asm::LabelId::Local(n, _), _) => Err(format!("unresolved assembler local label {n}")),
@@ -659,12 +756,15 @@ mod linker {
     }
 
     fn copy_sections(objects: &[asm::Output], layout: &Layout, base: u64, image: &mut [u8]) -> Result<(), String> {
+        let data_end = layout.groups[DATA].address + layout.groups[DATA].size;
         for (oi, obj) in objects.iter().enumerate() {
             for (si, sec) in obj.sections.iter().enumerate() {
                 if sec.bytes.is_empty() || group(sec)? == BSS { continue; }
                 let at = usize::try_from(layout.addresses[oi][si] - base).map_err(|_| "section exceeds host address space")?;
-                let dest = image.get_mut(at..).and_then(|b| b.get_mut(..sec.bytes.len())).ok_or("section exceeds kernel file")?;
-                dest.copy_from_slice(&sec.bytes);
+                // (without what `layout` leaves to .bss)
+                let bytes = if group(sec)? == DATA { &sec.bytes[..sec.bytes.len().min((data_end - layout.addresses[oi][si]) as usize)] } else { &sec.bytes };
+                let dest = image.get_mut(at..).and_then(|b| b.get_mut(..bytes.len())).ok_or("section exceeds kernel file")?;
+                dest.copy_from_slice(bytes);
             }
         }
         Ok(())
@@ -723,50 +823,199 @@ mod linker {
         Ok(out)
     }
 
-    pub(super) fn link(spec: &KernelBuildSpec, inputs: Inputs) -> Result<KernelArtifact, String> {
-        let Inputs { mut objects, functions, slots, rir_symbols, asm_blocks } = inputs;
-        let count = functions.len();
-        let mut emitted = Vec::with_capacity(count);
-        let mut indirect = BTreeSet::new();
-        for (name, section, obj) in functions {
-            if obj.text_len == 0 || obj.text_len as usize > obj.code.len() {
-                return Err(format!("invalid emitted text length for {name}"));
+    /// Every input of an image as one list of objects, before any has an address.
+    pub(crate) struct Module {
+        pub(crate) objects: Vec<asm::Output>,
+        /// Compiled functions: the object of each, and its code's relocations.
+        emitted: Vec<(usize, Vec<rir::RelocAt>)>,
+        cell_object: usize,
+        cell_offsets: BTreeMap<u32, u32>,
+        slots: BTreeMap<u32, String>,
+        rir_symbols: BTreeMap<u32, String>,
+        /// ARM64 branches (object, section, offset) that go through a veneer (object, offset).
+        pub(crate) veneers: BTreeMap<(usize, usize, u32), (usize, u32)>,
+    }
+
+    /// An ARM64 `b` or `bl` to a named symbol, `target` an index into the names.
+    pub(crate) struct Branch {
+        pub(crate) object: usize,
+        pub(crate) section: usize,
+        pub(crate) at: u32,
+        pub(crate) target: usize,
+    }
+
+    impl Module {
+        pub(crate) fn new(mut objects: Vec<asm::Output>, functions: Vec<(String, String, AotObject)>, slots: BTreeMap<u32, String>, rir_symbols: BTreeMap<u32, String>) -> Result<Self, String> {
+            let mut emitted = Vec::with_capacity(functions.len());
+            let mut indirect = BTreeSet::new();
+            for (name, section, obj) in functions {
+                if obj.text_len == 0 || obj.text_len as usize > obj.code.len() {
+                    return Err(format!("invalid emitted text length for {name}"));
+                }
+                for r in &obj.relocs {
+                    if let rir::Reloc::Slot(id) | rir::Reloc::Body(id) = r.target {
+                        if r.kind != rir::RelocKind::Note { indirect.insert(id); }
+                    }
+                }
+                emitted.push((objects.len(), obj.relocs));
+                objects.push(named_object(name, section, obj.code, 16, true));
             }
-            for r in &obj.relocs {
-                if let rir::Reloc::Slot(id) | rir::Reloc::Body(id) = r.target {
-                    if r.kind != rir::RelocKind::Note { indirect.insert(id); }
+            let cell_object = objects.len();
+            let (table, cell_offsets) = make_cells(indirect, &slots)?;
+            if !cell_offsets.is_empty() { objects.push(table); }
+            Ok(Self { objects, emitted, cell_object, cell_offsets, slots, rir_symbols, veneers: BTreeMap::new() })
+        }
+
+        /// Names each function that `fold` took out at the one that stands for it.
+        pub(crate) fn alias(&mut self, folded: &BTreeMap<String, String>) {
+            let mut names: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+            for (name, to) in folded { names.entry(to).or_default().push(name); }
+            for o in &mut self.objects {
+                let Some(names) = o.defs.first().and_then(|d| names.get(d.name.as_str())) else { continue };
+                o.defs.extend(names.iter().map(|&name| asm::Def { name: name.clone(), section: 0, offset: 0, global: true }));
+            }
+        }
+
+        /// Names every definition at its address (`addresses`: per object, of its sections).
+        /// Takes `slots` and `rir_symbols` into the result: call `uses` first.
+        pub(crate) fn define(&mut self, addresses: &[Vec<u64>]) -> Result<Symbols, String> {
+            let mut symbols = Symbols {
+                globals: BTreeMap::new(), locals: Vec::new(), slots: std::mem::take(&mut self.slots),
+                rir_symbols: std::mem::take(&mut self.rir_symbols), cells: BTreeMap::new(),
+            };
+            for (&id, &o) in &self.cell_offsets {
+                symbols.cells.insert(id, plus(addresses[self.cell_object][0], o.into())?);
+            }
+            for (oi, object) in self.objects.iter().enumerate() {
+                let mut locals = BTreeMap::new();
+                for d in &object.defs {
+                    let sec = object.sections.get(d.section as usize).ok_or("invalid symbol section index")?;
+                    if d.offset as usize > sec.bytes.len() { return Err(format!("symbol {} outside {}", d.name, sec.name)); }
+                    let addr = plus(addresses[oi][d.section as usize], d.offset.into())?;
+                    insert(&mut locals, &d.name, addr)?;
+                    if d.global { insert(&mut symbols.globals, &d.name, addr)?; }
+                }
+                symbols.locals.push(locals);
+            }
+            Ok(symbols)
+        }
+
+        /// Whether `address` is an instruction address of the image, for its entry.
+        pub(crate) fn in_code(&self, addresses: &[Vec<u64>], address: u64) -> bool {
+            self.objects.iter().enumerate().any(|(oi, obj)| obj.sections.iter().enumerate().any(|(si, sec)| {
+                let start = addresses[oi][si];
+                sec.exec && address >= start && address - start < sec.bytes.len() as u64
+            }))
+        }
+
+        /// Per object, the names its fixups and code use.
+        pub(crate) fn uses(&self) -> Vec<BTreeSet<String>> {
+            let mut uses: Vec<BTreeSet<String>> = self.objects.iter().map(|o| o.fixups.iter().filter_map(|f| match &f.target {
+                asm::Value::Sym(asm::SymRef::Name(name), _) => Some(name.clone()),
+                _ => None,
+            }).collect()).collect();
+            for (oi, relocs) in &self.emitted {
+                uses[*oi].extend(relocs.iter().filter_map(|r| match r.target {
+                    rir::Reloc::Sym(s) => self.rir_symbols.get(&s.id).cloned(),
+                    _ => None,
+                }));
+            }
+            uses
+        }
+
+        /// Every ARM64 branch to a named symbol, and the symbols with their addends. Call before
+        /// `define`.
+        pub(crate) fn branches(&self) -> (Vec<Branch>, Vec<(String, i64)>) {
+            let mut names: BTreeMap<(&str, i64), usize> = BTreeMap::new();
+            let mut branches = Vec::new();
+            let mut add = |object, section, at, name, addend| {
+                let next = names.len();
+                branches.push(Branch { object, section, at, target: *names.entry((name, addend)).or_insert(next) });
+            };
+            for (oi, object) in self.objects.iter().enumerate() {
+                for f in object.fixups.iter().filter(|f| f.kind == asm::FixKind::A64Branch26) {
+                    if let asm::Value::Sym(asm::SymRef::Name(name), addend) = &f.target { add(oi, f.section as usize, f.at, name.as_str(), *addend); }
                 }
             }
-            emitted.push((objects.len(), obj.relocs));
-            objects.push(named_object(name, section, obj.code, 16, true));
-        }
-        let cell_object = objects.len();
-        let (table, cell_offsets) = make_cells(indirect, &slots)?;
-        if !cell_offsets.is_empty() { objects.push(table); }
-
-        let layout = layout(spec, &objects)?;
-        let mut symbols = Symbols { globals: BTreeMap::new(), locals: Vec::new(), slots: &slots, rir_symbols: &rir_symbols, cells: BTreeMap::new() };
-        for (id, o) in cell_offsets {
-            symbols.cells.insert(id, plus(layout.addresses[cell_object][0], o.into())?);
-        }
-        for (oi, object) in objects.iter().enumerate() {
-            let mut locals = BTreeMap::new();
-            for d in &object.defs {
-                let sec = object.sections.get(d.section as usize).ok_or("invalid symbol section index")?;
-                if d.offset as usize > sec.bytes.len() { return Err(format!("symbol {} outside {}", d.name, sec.name)); }
-                let addr = plus(layout.addresses[oi][d.section as usize], d.offset.into())?;
-                insert(&mut locals, &d.name, addr)?;
-                if d.global { insert(&mut symbols.globals, &d.name, addr)?; }
+            for (oi, relocs) in &self.emitted {
+                for r in relocs.iter().filter(|r| r.kind == rir::RelocKind::A64Branch26) {
+                    let (name, addend) = match r.target {
+                        rir::Reloc::Sym(s) => (self.rir_symbols.get(&s.id).map(String::as_str), s.off),
+                        rir::Reloc::Thunk(id) | rir::Reloc::Call(id) => (self.slots.get(&id).map(String::as_str), 0),
+                        rir::Reloc::Resume => (Some(crate::aot_unwind::trampoline::RESUME), 0),
+                        _ => (None, 0),
+                    };
+                    if let Some(name) = name { add(*oi, 0, r.at, name, addend); }
+                }
             }
-            symbols.locals.push(locals);
+            let mut targets = vec![(String::new(), 0); names.len()];
+            for ((name, addend), i) in names { targets[i] = (name.to_owned(), addend); }
+            (branches, targets)
         }
+
+        /// The names the objects and the code use that no definition of the image has.
+        pub(crate) fn undefined(&self, symbols: &Symbols) -> BTreeSet<String> {
+            let fixups = self.objects.iter().flat_map(|o| &o.fixups).filter_map(|f| match &f.target {
+                asm::Value::Sym(asm::SymRef::Name(name), _) => Some(name),
+                _ => None,
+            });
+            fixups.chain(symbols.rir_symbols.values()).filter(|n| !symbols.globals.contains_key(*n)).cloned().collect()
+        }
+
+        /// The objects with every field resolved.
+        pub(crate) fn relocate(self, addresses: &[Vec<u64>], symbols: &Symbols) -> Result<Vec<asm::Output>, String> {
+            let Self { mut objects, emitted, veneers, .. } = self;
+            let veneer = |at| veneers.get(&at).map(|&(island, offset)| addresses[island][0] + u64::from(offset));
+            for (oi, object) in objects.iter_mut().enumerate() {
+                for f in &object.fixups {
+                    let sec = object.sections.get_mut(f.section as usize).ok_or("invalid fixup section index")?;
+                    if is_zero(sec) { return Err(format!("relocation in BSS section {}", sec.name)); }
+                    let pc = plus(addresses[oi][f.section as usize], f.at.into())?;
+                    let target = match veneer((oi, f.section as usize, f.at)) {
+                        Some(veneer) => veneer,
+                        None => symbols.asm(&f.target, oi, addresses)?,
+                    };
+                    asm::patch(&mut sec.bytes, f.at as usize, f.kind, target as i64, pc as i64)
+                        .map_err(|e| format!("{}+{:#x} of {} ({pc:#x} to {target:#x}): {e}", sec.name, f.at, object.defs.first().map_or("an unnamed object", |d| &d.name)))?;
+                }
+            }
+            for (oi, relocs) in emitted {
+                let code = &mut objects[oi].sections[0].bytes;
+                let base = addresses[oi][0];
+                for r in relocs {
+                    if r.kind == rir::RelocKind::Note { continue; }
+                    let value = match veneer((oi, 0, r.at)) {
+                        Some(veneer) => veneer,
+                        None => symbols.rir(r.target)?,
+                    };
+                    if matches!(r.kind, rir::RelocKind::A64Branch26 | rir::RelocKind::X64Branch32) {
+                        let pc = base + u64::from(r.at) + if r.kind == rir::RelocKind::X64Branch32 { 4 } else { 0 };
+                        if !rir::branch_reaches(r.kind, pc, value) {
+                            return Err(format!("branch relocation {:?} target {value:#x} out of range from {pc:#x}", r.target));
+                        }
+                    }
+                    rir::link(code, base, std::slice::from_ref(&r), &|_| value)?;
+                }
+            }
+            Ok(objects)
+        }
+    }
+
+    pub(super) fn link(spec: &KernelBuildSpec, mut inputs: Inputs) -> Result<KernelArtifact, String> {
+        let count = inputs.functions.len();
+        let folded = fold(&mut inputs, &spec.entry_symbol);
+        let Inputs { objects, functions, slots, rir_symbols, asm_blocks, largest_frames, .. } = inputs;
+        let mut module = Module::new(objects, functions, slots, rir_symbols)?;
+        module.alias(&folded);
+        let layout = layout(spec, &module.objects)?;
+        let mut symbols = module.define(&layout.addresses)?;
         let groups = &layout.groups;
         let last_instruction = groups[..=TEXT].iter().filter(|s| s.size > 0).map(|s| s.address + s.size).max().unwrap_or(spec.link_base);
         let text_end = if spec.arch == KernelArch::Aarch64 { groups[RODATA].address } else { last_instruction };
         let rodata_end = if spec.arch == KernelArch::Aarch64 { groups[DATA].address } else { groups[RODATA].address + groups[RODATA].size };
         let image_size = layout.end - spec.link_base;
         if image_size > MAX_KERNEL_IMAGE_BYTES {
-            return Err(format!("kernel image size {image_size:#x} exceeds maximum {MAX_KERNEL_IMAGE_BYTES:#x} (16 MiB): {}", image_breakdown(&objects, &layout)));
+            return Err(format!("kernel image size {image_size:#x} exceeds maximum {MAX_KERNEL_IMAGE_BYTES:#x} (16 MiB): {}", image_breakdown(&module.objects, &layout)));
         }
         for (name, val) in [
             ("__kernel_start", spec.link_base), ("__text_start", spec.link_base), ("__text_end", text_end),
@@ -780,38 +1029,10 @@ mod linker {
         }
         symbols.globals.extend(spec.linker_symbols.clone());
         let entry_va = symbol(&symbols.globals, &spec.entry_symbol)?;
-        let in_code = objects.iter().enumerate().any(|(oi, obj)| obj.sections.iter().enumerate().any(|(si, sec)| {
-            let start = layout.addresses[oi][si];
-            sec.exec && entry_va >= start && entry_va - start < sec.bytes.len() as u64
-        }));
-        if !in_code || spec.arch == KernelArch::Aarch64 && entry_va % 4 != 0 {
+        if !module.in_code(&layout.addresses, entry_va) || spec.arch == KernelArch::Aarch64 && entry_va % 4 != 0 {
             return Err(format!("kernel entry {} is outside aligned executable code", spec.entry_symbol));
         }
-        for (oi, object) in objects.iter_mut().enumerate() {
-            for f in &object.fixups {
-                let sec = object.sections.get_mut(f.section as usize).ok_or("invalid fixup section index")?;
-                if group(sec)? == BSS { return Err(format!("relocation in BSS section {}", sec.name)); }
-                let pc = plus(layout.addresses[oi][f.section as usize], f.at.into())?;
-                let target = symbols.asm(&f.target, oi, &layout)?;
-                asm::patch(&mut sec.bytes, f.at as usize, f.kind, target as i64, pc as i64)
-                    .map_err(|e| format!("{}+{:#x}: {e}", sec.name, f.at))?;
-            }
-        }
-        for (oi, relocs) in emitted {
-            let code = &mut objects[oi].sections[0].bytes;
-            let base = layout.addresses[oi][0];
-            for r in relocs {
-                if r.kind == rir::RelocKind::Note { continue; }
-                let value = symbols.rir(r.target)?;
-                if matches!(r.kind, rir::RelocKind::A64Branch26 | rir::RelocKind::X64Branch32) {
-                    let pc = base + u64::from(r.at) + if r.kind == rir::RelocKind::X64Branch32 { 4 } else { 0 };
-                    if !rir::branch_reaches(r.kind, pc, value) {
-                        return Err(format!("branch relocation {:?} target {value:#x} out of range from {pc:#x}", r.target));
-                    }
-                }
-                rir::link(code, base, std::slice::from_ref(&r), &|_| value)?;
-            }
-        }
+        let objects = module.relocate(&layout.addresses, &symbols)?;
         let bytes = match spec.format {
             KernelFormat::Elf64 => elf(spec, &layout, entry_va, &objects)?,
             KernelFormat::Arm64LinuxImage => {
@@ -835,7 +1056,7 @@ mod linker {
         };
         let sha256 = relax_base::sha256::sha256(&bytes);
         Ok(KernelArtifact { bytes, link_base: spec.link_base, entry_va, image_size,
-            functions_compiled_o3: count, asm_blocks_assembled: asm_blocks, symbols: symbols.globals, sha256, sections: layout.groups })
+            functions_compiled_o3: count, functions_folded: folded.len(), asm_blocks_assembled: asm_blocks, symbols: symbols.globals, sha256, sections: layout.groups, largest_frames })
     }
 }
 
@@ -1287,17 +1508,32 @@ fn prepare_static(unit: &mut Unit, d: DefId) -> Result<u64, String> {
     Ok(address)
 }
 
+/// Prefixes a thread-local static's symbol: the name of its offset from the thread pointer.
+pub(crate) const TLS_OFFSET: &str = ".Ltls.";
+
+/// Whether the image can bind a symbol of `kind`: `symbol_name` names it.
+fn bindable(unit: &Unit, kind: &SymKind) -> bool {
+    match kind {
+        SymKind::Static(_) | SymKind::StaticAddr(_) | SymKind::Data(_) | SymKind::Rw(_) | SymKind::Thunk(_) | SymKind::Foreign(_) => true,
+        SymKind::ThreadLocal(_) => hosted(&unit.prog.session),
+        SymKind::Rt(name) => hosted(&unit.prog.session) || matches!(
+            *name,
+            "memcpy" | "memset" | "memmove" | "memcmp" | "bcmp" | "strlen"
+                | "__udivti3" | "__umodti3" | "__divti3" | "__modti3" | "__udivmodti4" | "__multi3"
+        ),
+        _ => false,
+    }
+}
+
 fn symbol_name(unit: &Unit, id: u32) -> Result<String, String> {
     Ok(match unit.syms.kind(id).ok_or_else(|| format!("unknown RIR symbol {id}"))? {
         SymKind::Static(d) | SymKind::StaticAddr(d) => def_symbol(&unit.prog, d),
         SymKind::Data(_) | SymKind::Rw(_) => format!(".Ldata.{id}"),
         SymKind::Thunk(slot) => slot_symbol(unit, slot),
         SymKind::Foreign(n) => n,
-        SymKind::Rt(name) if matches!(
-            name,
-            "memcpy" | "memset" | "memmove" | "memcmp" | "bcmp" | "strlen"
-                | "__udivti3" | "__umodti3" | "__divti3" | "__modti3" | "__udivmodti4" | "__multi3"
-        ) => name.into(),
+        SymKind::ThreadLocal(d) if hosted(&unit.prog.session) => format!("{TLS_OFFSET}{}", def_symbol(&unit.prog, d)),
+        SymKind::Rt(name) if hosted(&unit.prog.session) => crate::aot_unwind::trampoline::runtime_entry(name).unwrap_or(name).into(),
+        SymKind::Rt(name) if bindable(unit, &SymKind::Rt(name)) => name.into(),
         SymKind::Site(_) => return Err("kernel panic-site metadata requires a target panic runtime".into()),
         kind => return Err(format!("kernel cannot bind JIT runtime symbol {kind:?}")),
     })
@@ -1364,7 +1600,10 @@ pub(crate) fn materialize_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(
     Ok((MaterializedData { bytes, align, writable, relocs }, section, refs))
 }
 
-fn capture_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(asm::Output, Vec<u32>), String> {
+/// A data symbol's object, the symbols it points at, and the section it makes writable.
+type DataObject = (asm::Output, Vec<u32>, Option<String>);
+
+fn capture_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<DataObject, String> {
     let (data, section, refs) = materialize_data(unit, id, kind)?;
     let mut fixups = Vec::with_capacity(data.relocs.len());
     for r in &data.relocs {
@@ -1381,6 +1620,15 @@ fn capture_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(asm::Output, Ve
             target: asm::Value::Sym(asm::SymRef::Name(sym_name), r.addend),
         });
     }
+    let section = match *kind {
+        SymKind::Static(d) | SymKind::StaticAddr(d) if section.is_none() && attr(&unit.prog, d, "thread_local").is_some() => Some(".tdata".into()),
+        _ => section,
+    };
+    let writable = section.clone().filter(|_| data.writable);
+    let section = section.map(|name| {
+        let zero = name == ".tdata" && fixups.is_empty() && data.bytes.iter().all(|&b| b == 0);
+        if zero { ".tbss".into() } else { name }
+    });
     let name = section.unwrap_or_else(|| {
         if !data.writable {
             if fixups.is_empty() { ".rodata" } else { ".data.rel.ro" }
@@ -1390,12 +1638,12 @@ fn capture_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(asm::Output, Ve
             ".data"
         }.into()
     });
-    let bss = name == ".bss" || name.starts_with(".bss.");
+    let bss = name == ".bss" || name.starts_with(".bss.") || name == ".tbss";
     if bss && (!fixups.is_empty() || data.bytes.iter().any(|&v| v != 0)) {
         return Err("nonzero initializer in BSS".into());
     }
     let addr = asm::Def { name: symbol_name(unit, id)?, section: 0, offset: 0, global: true };
-    Ok((asm::Output { sections: vec![asm::Section { name, bytes: data.bytes, exec: false, bss, align: data.align }], defs: vec![addr], fixups, seh: vec![] }, refs))
+    Ok((asm::Output { sections: vec![asm::Section { name, bytes: data.bytes, exec: false, bss, align: data.align }], defs: vec![addr], fixups, seh: vec![] }, refs, writable))
 }
 
 fn audit_mir(unit: &Unit, body: &crate::typeck::Body, instance: &FnKey) -> Result<(), String> {
@@ -1446,7 +1694,7 @@ fn aot_ro_read(ctx: usize, s: rir::Sym, n: u32) -> relax_backend::passes::RoRead
     let r = crate::syms::ro_read(ctx, s, n);
     if let RoRead::Ptr(target) = r {
         let u = unsafe { &*(ctx as *const Unit) };
-        if symbol_name(u, target.id).is_err() {
+        if !u.syms.kind(target.id).is_some_and(|kind| bindable(u, &kind)) {
             return RoRead::No;
         }
     }
@@ -1471,15 +1719,15 @@ fn collect_rir_refs(func: &rir::Func) -> (Vec<u32>, Vec<u32>) {
     let mut syms = Vec::new();
     for (bi, b) in func.blocks.iter().enumerate() {
         if !reach[bi] { continue; }
-        for inst in &b.insts {
+        for inst in b.insts {
             match inst {
                 rir::Inst::FnAddr(_, id) => fns.push(*id),
-                rir::Inst::Addr(_, s) => syms.push(s.id),
-                rir::Inst::Call(callee, ..) => match callee {
-                    rir::Callee::Fn(id) | rir::Callee::CFn(id, _) => fns.push(*id),
+                rir::Inst::Addr(_, s) | rir::Inst::TlsStatic(_, s) => syms.push(s.id),
+                _ if let Some(rir::CallRef { callee, .. }) = func.ops.as_call(inst) => match callee {
+                    rir::Callee::Fn(id) | rir::Callee::CFn(id, _) => fns.push(id),
                     rir::Callee::Host(s) | rir::Callee::CHost(s, _) => syms.push(s.id),
                     rir::Callee::Asm(asm) => {
-                        for &(_, _, s) in &asm.fixups {
+                        for &(_, _, s) in &func.ops.asm(asm).fixups {
                             syms.push(s.id);
                         }
                     }
@@ -1580,16 +1828,25 @@ pub(crate) fn lower_instance(
         (func, section)
     };
 
+    // A panic must not leave a function C calls (rustc's AbortUnwindingCalls).
+    if let (true, FnKey::Inst(d, _)) = (hosted(&unit.prog.session) && !func.naked() && func.aux().cabi.is_some(), &plain) {
+        use crate::types::Abi;
+        if unit.tcx.fn_sig(&unit.prog, *d).is_some_and(|s| matches!(s.header.abi, Abi::C | Abi::System | Abi::SysV64 | Abi::Win64)) {
+            let end = unit.syms.intern(SymKind::Rt("cannot_unwind"), crate::lower::cannot_unwind_addr());
+            crate::lower::abort_unwinding_calls(&mut func, end);
+        }
+    }
+
     // Phase 1 pre-O3 simplification: fold dead cfg/type_id branches before discovering
     // callees so dead code is never lowered and callee sizes are clean for the O3 inliner.
     // Naked functions must stay untouched verbatim.
-    if !func.naked {
+    if !func.naked() {
         let options = unit.prog.session.options.clone();
         relax_backend::passes::simplify(&options, &mut func, ro, true, true);
         relax_backend::passes::dce(&mut func);
     }
 
-    let (inlinable, inline_attrs) = if func.naked || section != ".text" {
+    let (inlinable, inline_attrs) = if func.naked() || section != ".text" {
         (false, 0)
     } else {
         match crate::jit::aot_kernel_callee_attrs(unit, id) {
@@ -1618,9 +1875,10 @@ struct LoweredKernelState {
     root_symbols: BTreeSet<u32>,
     lowered: BTreeMap<u32, LoweredKernelFn>,
     rir_symbols: BTreeMap<u32, String>,
-    data_objects: BTreeMap<String, (u64, asm::Output, Vec<u32>)>,
+    data_objects: BTreeMap<String, (u64, DataObject)>,
     symbol_fn_targets: BTreeMap<u32, u32>,
     symbol_static_targets: BTreeMap<u32, u32>,
+    unwind: Vec<(String, crate::aot_unwind::Function)>,
     probe_sources: bool,
 }
 
@@ -1629,7 +1887,7 @@ fn resolve_kernel_symbol(
     id: u32,
     exports: &BTreeMap<String, Vec<DefId>>,
     rir_symbols: &mut BTreeMap<u32, String>,
-    data_objects: &mut BTreeMap<String, (u64, asm::Output, Vec<u32>)>,
+    data_objects: &mut BTreeMap<String, (u64, DataObject)>,
     symbol_fn_targets: &mut BTreeMap<u32, u32>,
     symbol_static_targets: &mut BTreeMap<u32, u32>,
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
@@ -1643,21 +1901,28 @@ fn resolve_kernel_symbol(
             let address = unit.syms.addr(rir::Sym::new(id));
             match data_objects.entry(name) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let (obj, refs) = capture_data(unit, id, &kind)?;
-                    new_syms.extend_from_slice(&refs);
-                    entry.insert((address, obj, refs));
+                    let object = capture_data(unit, id, &kind)?;
+                    new_syms.extend_from_slice(&object.1);
+                    entry.insert((address, object));
                 }
                 std::collections::btree_map::Entry::Occupied(entry) if entry.get().0 != address => {
                     return Err(format!("duplicate kernel data symbol `{}`", entry.key()));
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => {
-                    new_syms.extend_from_slice(&entry.get().2);
+                    new_syms.extend_from_slice(&entry.get().1.1);
                 }
             }
         }
         SymKind::Thunk(slot) => {
             symbol_fn_targets.insert(id, slot);
             new_fns.push(slot);
+        }
+        SymKind::ThreadLocal(d) => {
+            // the template's bytes are the static's
+            let address = prepare_static(unit, d)?;
+            let sym_id = unit.syms.intern(SymKind::Static(d), address).id;
+            symbol_static_targets.insert(id, sym_id);
+            new_syms.push(sym_id);
         }
         SymKind::Foreign(_) | SymKind::Rt(_) => {
             if let Some(defs) = exports.get(&name) {
@@ -1704,38 +1969,52 @@ fn prepare(session: &Arc<crate::Session>, spec: &KernelBuildSpec, audit: bool, r
     // A standalone image always uses the complete optimizing pipeline.
     options.opt.clear();
     let session = Arc::new(crate::Session { options, runtime: session.runtime.clone() });
-    let (mut prog, core, builtins, root) = load_graph(&session, spec)?;
+    let (unit, blocks) = load_unit(&session, spec, audit, report)?;
+    with_aot_unit(unit, |u| compile_unit(u, &blocks, spec, audit, report))
+}
+
+/// `global_asm!` blocks: file, item and module.
+pub(crate) type AsmBlocks = Vec<(u32, crate::ast::ItemId, u32)>;
+
+/// The unit of `spec`'s crate graph under `session`'s target, and its module assembly.
+pub(crate) fn load_unit(session: &Arc<crate::Session>, spec: &KernelBuildSpec, audit: bool, report: &mut KernelAuditReport) -> Result<(Box<Unit>, AsmBlocks), String> {
+    let (mut prog, core, builtins, root) = load_graph(session, spec)?;
     report.functions_parsed = prog.defs.iter().filter(|d| matches!(d.kind, DefKind::Fn | DefKind::AssocFn)).count();
     report.gaps.extend(prog.errors.iter().map(|e| format!("resolve: {e}")));
     let mut tcx = crate::tcx::Tcx::new();
     tcx.collect(&prog);
     report.gaps.extend(tcx.errors.iter().map(|e| format!("collect: {e}")));
     if !audit && !report.gaps.is_empty() { return Err(report.gaps.join("\n")); }
-    let mut panic_handler = None;
-    let mut alloc_error_handler = None;
-    for di in 0..prog.defs.len() {
-        let d = DefId(di as u32);
-        if matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) {
-            if panic_handler.is_none() && attr(&prog, d, "panic_handler").is_some() {
-                panic_handler = Some(d);
-            }
-            if alloc_error_handler.is_none() && attr(&prog, d, "alloc_error_handler").is_some() {
-                alloc_error_handler = Some(d);
-            }
-        }
-    }
     // Module assembly belongs to the target linker. The JIT unit must never
     // try to place these blocks in host executable memory during a lookup.
     let blocks = std::mem::take(&mut prog.global_asms);
     let mut unit = Unit::new(prog, tcx, core.unwrap_or(root));
     unit.aux = true;
+    bind_aot_unit(&mut unit, root, builtins);
+    Ok((unit, blocks))
+}
+
+/// Makes `unit` an AOT image's, whose program crate is `root`: its handlers and its builtins.
+pub(crate) fn bind_aot_unit(unit: &mut Unit, root: u32, builtins: Option<u32>) {
+    let mut panic_handler = None;
+    let mut alloc_error_handler = None;
+    for di in 0..unit.prog.defs.len() {
+        let d = DefId(di as u32);
+        if matches!(unit.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) {
+            if panic_handler.is_none() && attr(&unit.prog, d, "panic_handler").is_some() {
+                panic_handler = Some(d);
+            }
+            if alloc_error_handler.is_none() && attr(&unit.prog, d, "alloc_error_handler").is_some() {
+                alloc_error_handler = Some(d);
+            }
+        }
+    }
     unit.aot_target = true;
     unit.aot_root_crate = Some(root);
     unit.aot_builtins_crate = builtins;
     unit.aot_panic_handler = panic_handler;
     unit.aot_alloc_error_handler = alloc_error_handler;
     unit.tier1 = None;
-    with_aot_unit(unit, |u| compile_unit(u, &blocks, spec, audit, report))
 }
 
 pub(crate) fn with_aot_unit<T>(mut unit: Box<Unit>, compile: impl FnOnce(&mut Unit) -> Result<T, String>) -> Result<T, String> {
@@ -1809,6 +2088,18 @@ fn lower_reachable_kernel(
             }
         }
     }
+    let mut unwind = Vec::new();
+    let mut section_statics = BTreeSet::new();
+    if hosted(&unit.prog.session) {
+        match crate::aot_resident::trampolines(spec.arch) {
+            Ok((object, frames)) => { add_object(object); unwind = frames; }
+            Err(e) => report.gaps.push(e),
+        }
+        match crate::sections::aot::plan_aot_sections(unit, unit.aot_root_crate.unwrap_or(unit.core_crate), crate::sections::SectionFormat::Elf) {
+            Ok(plan) => section_statics.extend(plan.retained_roots()),
+            Err(errors) => report.gaps.extend(errors),
+        }
+    }
     let mut queue = VecDeque::new();
     let mut exports = BTreeMap::<String, Vec<DefId>>::new();
     let mut roots = BTreeSet::new();
@@ -1830,7 +2121,7 @@ fn lower_reachable_kernel(
                     && unit.tcx.fn_item_sig(&unit.prog, d).is_some_and(|s| s.n_generics == 0)
                     && unit.prog.fn_body(def.file, def.item).is_ok_and(|b| b.is_some())) ||
                 (audit && failed_asm_crates.contains(&def.krate) && (attr(&unit.prog, d, "no_mangle").is_some() || attr(&unit.prog, d, "export_name").is_some())),
-            _ => attr(&unit.prog, d, "global_allocator").is_some() || attr(&unit.prog, d, "used").is_some(),
+            _ => attr(&unit.prog, d, "global_allocator").is_some() || attr(&unit.prog, d, "used").is_some() || section_statics.contains(&d),
         };
         if !required.contains(&name) && !kept { continue; }
         // Don't eagerly pull in compiler_builtins functions unless explicitly required by a symbol reference.
@@ -1862,7 +2153,7 @@ fn lower_reachable_kernel(
             Needed::Function(id) => {
                 if !seen_fns.insert(id) { continue; }
                 lower_instance(unit, (spec.arch.asm(), asm::Format::Elf), id, audit, ro, report).map(|entry| {
-                    if is_exported_root_fn(unit, id, &entry.section, entry.func.naked) {
+                    if is_exported_root_fn(unit, id, &entry.section, entry.func.naked()) {
                         roots.insert(id);
                     }
                     let (fns, syms) = collect_rir_refs(&entry.func);
@@ -1903,23 +2194,9 @@ fn lower_reachable_kernel(
         data_objects,
         symbol_fn_targets,
         symbol_static_targets,
+        unwind,
         probe_sources,
     }
-}
-
-/// Phase 2: whole-kernel O3 optimization (`ip_summaries`, whole-kernel `snap`,
-/// bounded single-caller LTO absorption, full `relax_codegen` O3 pipeline driven
-/// demand-first from external roots in deterministic ascending `BTreeSet` order).
-struct KernelO3Context {
-    snap: Vec<(u32, Arc<rir::Func>, u8)>,
-    snap_ix: crate::fxhash::HashMap<u32, usize>,
-    small_single: BTreeSet<u32>,
-    caller_count: crate::fxhash::HashMap<u32, (u32, u32)>,
-    opt_cfg: relax_codegen::opt::OptCfg,
-    live_fns: BTreeSet<u32>,
-    live_syms: BTreeSet<u32>,
-    late_fns: BTreeSet<u32>,
-    late_syms: BTreeSet<u32>,
 }
 
 fn attach_direct_call_summaries(
@@ -1927,29 +2204,96 @@ fn attach_direct_call_summaries(
     ip_summaries: &crate::fxhash::HashMap<u32, rir::IpSummary>,
 ) {
     let mut callees = Vec::new();
-    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
-        if let rir::Inst::Call(rir::Callee::Fn(c), ..) = inst {
-            callees.push(*c);
+    for inst in func.blocks.iter().flat_map(|b| b.insts) {
+        if let Some(rir::CallRef { callee: rir::Callee::Fn(c), .. }) = func.ops.as_call(inst) {
+            callees.push(c);
         }
     }
     callees.sort_unstable();
     callees.dedup();
-    func.call_summaries.clear();
+    if let Some(a) = func.aux_if() { a.call_summaries.clear(); }
     for c in callees {
         if let Some(&sum) = ip_summaries.get(&c) {
-            func.call_summaries.push((c, sum));
+            func.aux_mut().call_summaries.push((c, sum));
         }
     }
 }
 
-fn optimize_kernel_o3(
-    unit: &Unit,
+/// What the image needs, as its functions are emitted and name others. Each function's result is
+/// its own (`crate::jit::AotO3`), so what ends up here does not depend on the order they end in.
+#[derive(Default)]
+struct Demand {
+    live_fns: BTreeSet<u32>,
+    live_syms: BTreeSet<u32>,
+    /// lowered, not emitted yet
+    ready: BTreeSet<u32>,
+    /// named by O3 alone: to be lowered, to be resolved
+    late_fns: BTreeSet<u32>,
+    late_syms: BTreeSet<u32>,
+    running: usize,
+    done: BTreeMap<u32, Emission>,
+    failed: bool,
+}
+
+/// An emitted function: its code, and how to unwind its frames.
+type Emission = Result<(standalone::AotObject, Vec<crate::aot_unwind::Function>), String>;
+
+impl Demand {
+    fn name(&mut self, state: &LoweredKernelState, fns: impl IntoIterator<Item = u32>, syms: impl IntoIterator<Item = u32>) {
+        for id in fns {
+            if self.live_fns.insert(id) {
+                if state.lowered.contains_key(&id) { self.ready.insert(id); } else { self.late_fns.insert(id); }
+            }
+        }
+        let mut pending: Vec<u32> = syms.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            if !self.live_syms.insert(id) { continue; }
+            let Some(name) = state.rir_symbols.get(&id) else {
+                self.late_syms.insert(id);
+                continue;
+            };
+            if let Some((_, (_, refs, _))) = state.data_objects.get(name) { pending.extend(refs); }
+            pending.extend(state.symbol_static_targets.get(&id));
+            if let Some(&slot) = state.symbol_fn_targets.get(&id) { self.name(state, [slot], []); }
+        }
+    }
+}
+
+/// Finds what every constant object points to (`syms::read_obj`) from symbol `from` on, on the
+/// owner: the finding makes symbols, whose numbers order the image. The O3 threads only read.
+fn settle_constants(unit: &Unit, from: &mut usize) {
+    while *from < unit.syms.len() {
+        if let Some(SymKind::Data(_)) = unit.syms.kind(*from as u32) { crate::syms::read_obj(unit, rir::Sym::new(*from as u32), 1); }
+        *from += 1;
+    }
+}
+
+fn aot_worker_count() -> usize {
+    std::env::var("RELAX_AOT_THREADS").ok().and_then(|s| s.parse::<i64>().ok())
+        .map_or_else(crate::unit_cache::frontend_workers,
+            |n| n.clamp(1, 16) as usize)
+}
+
+/// What the bottom-up preparations kept between functions may hold: enough for the working set of
+/// the largest images, and a small part of what such a build needs besides.
+fn aot_prep_bytes() -> u64 {
+    std::env::var("RELAX_AOT_PREP_MB").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(2048).saturating_mul(1 << 20)
+}
+
+/// Phase 2: whole-image O3 and emission, demand-driven from the external roots, so a helper every
+/// caller inlines is never built. A thread takes one function through O3 to its code and unwind
+/// records and drops the body: only the lowered bodies, which any later function may inline, and
+/// the emitted code stay. The image lists functions and data in ascending ID order.
+fn emit_image_o3(
+    unit: &mut Unit,
+    spec: &KernelBuildSpec,
     audit: bool,
-    state: &mut LoweredKernelState,
     ro: Option<relax_backend::passes::RoReader>,
-) -> (BTreeMap<u32, rir::Func>, KernelO3Context) {
+    mut state: LoweredKernelState,
+    report: &mut KernelAuditReport,
+) -> linker::Inputs {
     let options = unit.prog.session.options.clone();
-    let opt_cfg = relax_codegen::opt::OptCfg::from_options(&options);
+    let hosted = hosted(&unit.prog.session);
 
     // Compute whole-kernel interprocedural summaries once over all lowered functions.
     let ip_summaries = {
@@ -1958,46 +2302,37 @@ fn optimize_kernel_o3(
             .collect();
         crate::jit::aot_kernel_ip_summaries(unit, &lowered_funcs)
     };
+    // The functions no panic leaves. None: no panic leaves any (a kernel's end in its handler).
+    let nounwind = hosted.then(|| ip_summaries.iter().filter(|(_, s)| s.is_nounwind()).map(|(&id, _)| id).collect::<crate::fxhash::HashSet<_>>());
     if !ip_summaries.is_empty() {
         for entry in state.lowered.values_mut() {
-            if !entry.func.naked {
+            if !entry.func.naked() {
                 attach_direct_call_summaries(Arc::make_mut(&mut entry.func), &ip_summaries);
             }
         }
     }
+    drop(ip_summaries);
 
     // Build whole-kernel inline snapshot in deterministic ascending slot ID order.
     // Excludes naked fns, #[inline(never)], and special non-".text" sections.
-    let mut snap = Vec::new();
-    let mut snap_ix = crate::fxhash::HashMap::default();
-    for (&id, entry) in &state.lowered {
-        if entry.inlinable {
-            snap_ix.insert(id, snap.len());
-            snap.push((id, entry.func.clone(), entry.inline_attrs));
-        }
-    }
+    let snap: Vec<_> = state.lowered.iter().filter(|(_, e)| e.inlinable).map(|(&id, e)| (id, e.func.clone(), e.inline_attrs)).collect();
 
     // Build exact whole-kernel caller counts and address-taken / root set.
     let mut addr_taken: BTreeSet<u32> = state.roots.clone();
-    for &slot in state.symbol_fn_targets.values() {
-        addr_taken.insert(slot);
-    }
+    addr_taken.extend(state.symbol_fn_targets.values());
     let mut caller_count: crate::fxhash::HashMap<u32, (u32, u32)> = Default::default();
     for (&caller_id, entry) in &state.lowered {
         let reach = relax_backend::regalloc::reachable(&entry.func);
         for (bi, b) in entry.func.blocks.iter().enumerate() {
             if !reach[bi] { continue; }
-            for inst in &b.insts {
+            for inst in b.insts {
                 match inst {
-                    rir::Inst::FnAddr(_, c) | rir::Inst::Call(rir::Callee::CFn(c, _), ..) => {
-                        addr_taken.insert(*c);
-                    }
-                    rir::Inst::Call(rir::Callee::Fn(c), ..) => {
-                        caller_count.entry(*c)
+                    _ if let Some(rir::CallRef { callee: rir::Callee::Fn(c), .. }) = entry.func.ops.as_call(inst) => {
+                        caller_count.entry(c)
                             .and_modify(|e| e.0 = e.0.saturating_add(1))
                             .or_insert((1, caller_id));
                     }
-                    _ => {}
+                    _ => addr_taken.extend(entry.func.ops.fn_slot(inst)),
                 }
             }
         }
@@ -2018,368 +2353,198 @@ fn optimize_kernel_o3(
             && relax_codegen::opt::inst_count(f) <= SINGLE_MAX_INSTS)
             .then_some(id)
     }).collect();
+    drop(addr_taken);
 
-    // Demand-driven O3 optimization from external roots + root statics in deterministic
-    // ascending ID order: helpers 100%-inlined into their callers are never optimized standalone.
-    let work_fns = std::cell::RefCell::new(if audit && state.probe_sources {
-        state.lowered.keys().copied().collect::<BTreeSet<u32>>()
-    } else {
-        state.roots.clone()
-    });
-    let work_syms = std::cell::RefCell::new(state.root_symbols.clone());
-    let live_fns = std::cell::RefCell::new(BTreeSet::<u32>::new());
-    let live_syms = std::cell::RefCell::new(BTreeSet::<u32>::new());
-    let late_fns = std::cell::RefCell::new(BTreeSet::<u32>::new());
-    let late_syms = std::cell::RefCell::new(BTreeSet::<u32>::new());
-    let optimized = std::cell::RefCell::new(BTreeMap::<u32, rir::Func>::new());
+    let nounwind = |c: u32| nounwind.as_ref().is_none_or(|n| n.contains(&c));
+    let hot_fns = crate::aot_resident::hot_functions(unit, state.lowered.keys().copied(),
+        |id| state.lowered.get(&id).map_or_else(Vec::new, |e| collect_rir_refs(&e.func).0));
+    let o3 = crate::jit::AotO3::new(&options, &snap, ro, &nounwind, aot_prep_bytes());
+    let burst_arena = unit.prog.session.runtime.burst_arena;
+    let arch = spec.arch;
+    // One function's code, and the functions and symbols it names.
+    let build = |id: u32, entry: &LoweredKernelFn| -> (Emission, Vec<u32>, Vec<u32>) {
+        let _job = crate::zone_alloc::job("aot O3", burst_arena);
+        let mut func = (*entry.func).clone();
+        if !func.naked() {
+            let hot = relax_backend::passes::FuncFeatureMask::scan(&func).has(relax_backend::passes::FuncFeatureMask::HAS_LOOP);
+            let single = |owner: u32, c: u32| owner == id && owner != c && small_single.contains(&c) && caller_count.get(&c) == Some(&(1, owner));
+            let room = if hosted || hot { crate::jit::BOUNDED_ROOM } else { crate::jit::STRAIGHT_ROOM };
+            let policy = if hot_fns.contains(&id) { crate::jit::Tier1Opts::aot_kernel() } else { crate::jit::Tier1Opts::aot_bounded(room) };
+            o3.optimize(id, &entry.name, &mut func, &single, hot, policy);
+        }
+        let (fns, syms) = collect_rir_refs(&func);
+        let freqs = (!options.no_block_freq).then(|| crate::jit::aot_kernel_structural_freqs(&func));
+        let result = if hosted {
+            crate::aot_resident::emit_function(&options, &mut func, arch, freqs.as_deref())
+        } else {
+            standalone::emit_optimized_kernel_for(&options, &mut func, arch.emitter(), freqs.as_deref(), true).map(|o| (o, Vec::new()))
+        };
+        crate::zone_alloc::compiler_with(|| (match &result {
+            Ok((o, frames)) => Ok((standalone::AotObject { code: o.code.clone(), text_len: o.text_len, frame_size: o.frame_size, relocs: o.relocs.clone() }, frames.clone())),
+            Err(e) => Err(e.clone()),
+        }, fns.clone(), syms.clone()))
+    };
 
-    let drain_syms = || {
-        loop {
-            let Some(sym_id) = work_syms.borrow_mut().pop_first() else { break; };
-            if !live_syms.borrow_mut().insert(sym_id) { continue; }
-            if !state.rir_symbols.contains_key(&sym_id) {
-                late_syms.borrow_mut().insert(sym_id);
-                continue;
-            }
-            if let Some(name) = state.rir_symbols.get(&sym_id) {
-                if let Some((_, _, refs)) = state.data_objects.get(name) {
-                    let mut ws = work_syms.borrow_mut();
-                    let ls = live_syms.borrow();
-                    for &r in refs {
-                        if !ls.contains(&r) { ws.insert(r); }
-                    }
-                }
-            }
-            if let Some(&slot) = state.symbol_fn_targets.get(&sym_id) {
-                if !live_fns.borrow().contains(&slot) {
-                    work_fns.borrow_mut().insert(slot);
-                }
-            }
-            if let Some(&target_sym) = state.symbol_static_targets.get(&sym_id) {
-                if !live_syms.borrow().contains(&target_sym) {
-                    work_syms.borrow_mut().insert(target_sym);
-                }
+    let mut demand = Demand::default();
+    let roots: Vec<u32> = if audit && state.probe_sources { state.lowered.keys().copied().collect() } else { state.roots.iter().copied().collect() };
+    demand.name(&state, roots, state.root_symbols.iter().copied());
+    let mut settled = 0;
+    let workers = aot_worker_count();
+    loop {
+        settle_constants(unit, &mut settled);
+        demand = emit_ready(demand, &state, workers, audit, &build);
+        if unit.syms.len() != settled { report.gaps.push("O3 made symbols, whose order no build repeats".into()); }
+        if !audit && (demand.failed || !report.gaps.is_empty()) || demand.late_fns.is_empty() && demand.late_syms.is_empty() { break; }
+        // What O3 alone names (e.g. `memset` from `zero_fill_loops`, constants from `ro_read`).
+        while let Some(id) = demand.late_syms.pop_first() {
+            match resolve_kernel_symbol(
+                unit, id, &state.exports, &mut state.rir_symbols, &mut state.data_objects,
+                &mut state.symbol_fn_targets, &mut state.symbol_static_targets,
+            ) {
+                Ok((fns, syms)) => demand.name(&state, fns, syms),
+                Err(e) => report.gaps.push(e),
             }
         }
-    };
-
-    let get = |c: u32| snap_ix.get(&c).map(|&i| (Arc::as_ptr(&snap[i].1), snap[i].2));
-    let single = |root_id: u32, owner: u32, c: u32| {
-        owner == root_id && small_single.contains(&c) && owner != c && caller_count.get(&c) == Some(&(1, owner))
-    };
-
-    crate::jit::aot_kernel_optimize_demand(
-        &options,
-        &snap,
-        &get,
-        &single,
-        ro,
-        &opt_cfg,
-        &|_| true,
-        || {
-            loop {
-                drain_syms();
-                let Some(id) = work_fns.borrow_mut().pop_first() else {
-                    return None;
-                };
-                if !live_fns.borrow_mut().insert(id) {
-                    continue;
+        while let Some(id) = demand.late_fns.pop_first() {
+            match lower_instance(unit, (spec.arch.asm(), asm::Format::Elf), id, audit, ro, report) {
+                Ok(entry) => {
+                    state.lowered.insert(id, entry);
+                    demand.ready.insert(id);
                 }
-                let Some(entry) = state.lowered.get(&id) else {
-                    late_fns.borrow_mut().insert(id);
-                    continue;
-                };
-                let func = (*entry.func).clone();
-                let hot = !func.naked
-                    && relax_backend::passes::FuncFeatureMask::scan(&func).has(relax_backend::passes::FuncFeatureMask::HAS_LOOP);
-                return Some((id, entry.name.clone(), func, hot));
+                Err(e) => report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name())),
             }
-        },
-        |id, func| {
-            let (fns, syms) = collect_rir_refs(&func);
-            {
-                let mut wf = work_fns.borrow_mut();
-                let lf = live_fns.borrow();
-                for f in fns {
-                    if !lf.contains(&f) { wf.insert(f); }
-                }
-            }
-            {
-                let mut ws = work_syms.borrow_mut();
-                let ls = live_syms.borrow();
-                for s in syms {
-                    if !ls.contains(&s) { ws.insert(s); }
-                }
-            }
-            optimized.borrow_mut().insert(id, func);
-        },
-    );
-    drain_syms();
+        }
+        if !audit && !report.gaps.is_empty() { break; }
+    }
+    drop(o3);
+    drop(snap);
 
-    let ctx = KernelO3Context {
-        snap,
-        snap_ix,
-        small_single,
-        caller_count,
-        opt_cfg,
-        live_fns: live_fns.into_inner(),
-        live_syms: live_syms.into_inner(),
-        late_fns: late_fns.into_inner(),
-        late_syms: late_syms.into_inner(),
-    };
-    (optimized.into_inner(), ctx)
-}
-
-fn aot_worker_count() -> usize {
-    std::env::var("RELAX_AOT_THREADS").ok().and_then(|s| s.parse::<i64>().ok())
-        .map_or_else(crate::unit_cache::frontend_workers,
-            |n| n.clamp(1, 16) as usize)
-}
-
-/// Phase 3: resolve any late symbols/functions newly introduced by O3 passes (e.g., `memset`
-/// from `zero_fill_loops` or promoted constants from `ro_read`), emit live data objects, and
-/// emit all surviving live functions in deterministic ascending ID order with `near = true`.
-fn emit_kernel_o3(
-    unit: &mut Unit,
-    spec: &KernelBuildSpec,
-    audit: bool,
-    ro: Option<relax_backend::passes::RoReader>,
-    mut state: LoweredKernelState,
-    mut optimized: BTreeMap<u32, rir::Func>,
-    mut ctx: KernelO3Context,
-    report: &mut KernelAuditReport,
-) -> linker::Inputs {
-    let options = unit.prog.session.options.clone();
     let mut input = linker::Inputs {
         objects: std::mem::take(&mut state.asm_objects),
-        functions: Vec::new(),
+        functions: Vec::with_capacity(demand.done.len()),
         slots: BTreeMap::new(),
         rir_symbols: BTreeMap::new(),
         asm_blocks: state.asm_blocks,
+        unwind: std::mem::take(&mut state.unwind),
+        writable: BTreeSet::new(),
+        largest_frames: Vec::new(),
+        drop_glue: BTreeSet::new(),
     };
-
-    // Resolve any symbols or functions newly synthesized during Phase 2.
-    let mut fn_queue: VecDeque<u32> = ctx.late_fns.iter().copied().collect();
-    let mut sym_queue: VecDeque<u32> = ctx.late_syms.iter().copied().collect();
-    let get = |c: u32| ctx.snap_ix.get(&c).map(|&i| (Arc::as_ptr(&ctx.snap[i].1), ctx.snap[i].2));
-
-    while !fn_queue.is_empty() || !sym_queue.is_empty() {
-        while let Some(sym_id) = sym_queue.pop_front() {
-            ctx.live_syms.insert(sym_id);
-            if !state.rir_symbols.contains_key(&sym_id) {
-                match resolve_kernel_symbol(
-                    unit,
-                    sym_id,
-                    &state.exports,
-                    &mut state.rir_symbols,
-                    &mut state.data_objects,
-                    &mut state.symbol_fn_targets,
-                    &mut state.symbol_static_targets,
-                ) {
-                    Ok((new_fns, new_syms)) => {
-                        for f in new_fns {
-                            if ctx.live_fns.insert(f) || !optimized.contains_key(&f) {
-                                fn_queue.push_back(f);
-                            }
-                        }
-                        for s in new_syms {
-                            if ctx.live_syms.insert(s) {
-                                sym_queue.push_back(s);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        report.gaps.push(e);
-                        if !audit { break; }
-                    }
-                }
-            } else {
-                if let Some(name) = state.rir_symbols.get(&sym_id) {
-                    if let Some((_, _, refs)) = state.data_objects.get(name) {
-                        for &r in refs {
-                            if ctx.live_syms.insert(r) {
-                                sym_queue.push_back(r);
-                            }
-                        }
-                    }
-                }
-                if let Some(&slot) = state.symbol_fn_targets.get(&sym_id) {
-                    if ctx.live_fns.insert(slot) || !optimized.contains_key(&slot) {
-                        fn_queue.push_back(slot);
-                    }
-                }
-                if let Some(&target_sym) = state.symbol_static_targets.get(&sym_id) {
-                    if ctx.live_syms.insert(target_sym) {
-                        sym_queue.push_back(target_sym);
-                    }
-                }
-            }
-        }
-        while let Some(id) = fn_queue.pop_front() {
-            ctx.live_fns.insert(id);
-            if optimized.contains_key(&id) { continue; }
-            let entry = if let Some(e) = state.lowered.get(&id) {
-                e
-            } else {
-                match lower_instance(unit, (spec.arch.asm(), asm::Format::Elf), id, audit, ro, report) {
-                    Ok(e) => {
-                        state.lowered.insert(id, e);
-                        &state.lowered[&id]
-                    }
-                    Err(e) => {
-                        report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name()));
-                        if !audit { break; }
-                        continue;
-                    }
-                }
-            };
-            let mut func = (*entry.func).clone();
-            if !func.naked {
-                let hot = relax_backend::passes::FuncFeatureMask::scan(&func)
-                    .has(relax_backend::passes::FuncFeatureMask::HAS_LOOP);
-                let caller_single = |owner: u32, c: u32| {
-                    owner == id && ctx.small_single.contains(&c) && owner != c && ctx.caller_count.get(&c) == Some(&(1, owner))
-                };
-                crate::jit::aot_kernel_optimize_body(
-                    &options,
-                    &mut func,
-                    id,
-                    &entry.name,
-                    &ctx.snap,
-                    &get,
-                    &caller_single,
-                    ro,
-                    &ctx.opt_cfg,
-                    &|_| true,
-                    hot,
-                );
-            }
-            let (fns, syms) = collect_rir_refs(&func);
-            for f in fns {
-                if ctx.live_fns.insert(f) || !optimized.contains_key(&f) {
-                    fn_queue.push_back(f);
-                }
-            }
-            for s in syms {
-                if ctx.live_syms.insert(s) {
-                    sym_queue.push_back(s);
-                }
-            }
-            optimized.insert(id, func);
-        }
-        if !audit && !report.gaps.is_empty() {
-            break;
+    let in_asm: BTreeSet<String> = input.objects.iter().flat_map(|o| &o.defs).filter(|d| d.global).map(|d| d.name.clone()).collect();
+    for &sym_id in &demand.live_syms {
+        let Some(name) = state.rir_symbols.get(&sym_id) else { continue };
+        input.rir_symbols.insert(sym_id, name.clone());
+        if let Some((_, (obj, _, writable))) = state.data_objects.remove(name) {
+            input.writable.extend(writable);
+            input.objects.push(obj);
         }
     }
-
-    // Emit live data objects and register live RIR symbols in deterministic ascending symbol ID order.
-    let mut emitted_data_names = BTreeSet::new();
-    for &sym_id in &ctx.live_syms {
-        if let Some(name) = state.rir_symbols.get(&sym_id) {
-            input.rir_symbols.insert(sym_id, name.clone());
-            if emitted_data_names.insert(name.clone()) {
-                if let Some((_, obj, _)) = state.data_objects.remove(name) {
-                    input.objects.push(obj);
+    // A builtin that Rust code calls by its path, beside the program's own definition of its name:
+    // the name is the program's (`resolve_kernel_symbol`).
+    let builtin = |d: DefId| unit.aot_builtins_crate == Some(unit.prog.def(d).krate);
+    let weak = |id: u32, name: &str| matches!(unit.fns[id as usize].key(), FnKey::Inst(d, _) if builtin(*d))
+        && (in_asm.contains(name) || state.exports.get(name).is_some_and(|defs| defs.iter().any(|&d| !builtin(d))));
+    let Demand { live_fns, done, failed, .. } = demand;
+    if failed && !audit {
+        // (the rest of the image was not built: only what stopped it says something)
+        report.gaps.extend(done.into_iter().filter_map(|(id, r)| Some(format!("{}: {}", unit.fns[id as usize].name(), r.err()?))));
+        return linker::Inputs::default();
+    }
+    // The hot functions lie together, so that running them touches few pages.
+    let mut done: Vec<_> = done.into_iter().collect();
+    done.sort_by_key(|(id, _)| !hot_fns.contains(id));
+    for (id, result) in done {
+        // Every emitted relocation target must be registered in the linked symbol tables.
+        let checked = result.and_then(|(object, frames)| {
+            for r in object.relocs.iter().filter(|r| r.kind != rir::RelocKind::Note) {
+                match r.target {
+                    rir::Reloc::Sym(s) if !input.rir_symbols.contains_key(&s.id) => return Err(format!("unregistered kernel relocation symbol {}", s.id)),
+                    rir::Reloc::Call(c) | rir::Reloc::Thunk(c) | rir::Reloc::Slot(c) | rir::Reloc::Body(c)
+                        if !live_fns.contains(&c) => return Err(format!("unregistered kernel relocation function slot {c}")),
+                    _ => {}
                 }
             }
-        }
-    }
-
-    // Emit live functions in deterministic ascending slot ID order with `near = true` direct calls.
-    struct Emission {
-        id: u32,
-        name: String,
-        section: String,
-        body: Option<rir::Func>,
-        result: Option<Result<standalone::AotObject, String>>,
-    }
-    let mut items: Vec<_> = ctx.live_fns.iter().filter_map(|&id| {
-        let entry = state.lowered.get(&id)?;
-        Some(Emission { id, name: entry.name.clone(), section: entry.section.clone(), body: Some(optimized.remove(&id)?), result: None })
-    }).collect();
-    let burst_arena = unit.prog.session.runtime.burst_arena;
-    let arch = spec.arch.emitter();
-    let emit = |chunk: &mut [Emission]| {
-        for item in chunk {
-            let _job = crate::zone_alloc::job("aot-emit", burst_arena);
-            let mut func = item.body.take().expect("each kernel function is emitted once");
-            let freqs = (!options.no_block_freq).then(|| crate::jit::aot_kernel_structural_freqs(&func));
-            let result = standalone::emit_optimized_kernel_for(&options, &mut func, arch, freqs.as_deref(), true);
-            item.result = Some(if burst_arena {
-                crate::zone_alloc::copy_out(|| match &result {
-                    Ok(o) => Ok(standalone::AotObject { code: o.code.clone(), text_len: o.text_len, relocs: o.relocs.clone() }),
-                    Err(e) => Err(e.clone()),
-                })
-            } else {
-                result
-            });
-        }
-    };
-    let workers = aot_worker_count();
-    if workers <= 1 || items.len() < 8 {
-        emit(&mut items);
-    } else {
-        let chunk_size = items.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            for chunk in items.chunks_mut(chunk_size) {
-                let emit = &emit;
-                scope.spawn(move || {
-                    let _t = crate::zone_alloc::compiler_thread();
-                    emit(chunk);
-                });
-            }
+            Ok((object, frames))
         });
-    }
-    for Emission { id, name, section, result, .. } in items {
-        match result.expect("kernel emission completed before linking") {
-            Ok(object) => {
-                // Verify every emitted relocation target is registered in the linked symbol tables.
-                let mut missing_reloc = None;
-                for r in &object.relocs {
-                    if r.kind == rir::RelocKind::Note { continue; }
-                    match r.target {
-                        rir::Reloc::Sym(s) if !input.rir_symbols.contains_key(&s.id) => {
-                            missing_reloc = Some(format!("unregistered kernel relocation symbol {}", s.id));
-                            break;
-                        }
-                        rir::Reloc::Call(c) | rir::Reloc::Thunk(c) | rir::Reloc::Slot(c) | rir::Reloc::Body(c)
-                            if !ctx.live_fns.contains(&c) =>
-                        {
-                            missing_reloc = Some(format!("unregistered kernel relocation function slot {c}"));
-                            break;
-                        }
-                        _ => {}
+        match checked {
+            Ok((object, frames)) => {
+                let entry = state.lowered.remove(&id).expect("an emitted function was lowered");
+                if !hosted && spec.arch == KernelArch::Aarch64 && object.frame_size != 0 {
+                    let bytes = object.frame_size.saturating_add(ARM64_FRAME_RECORD);
+                    let name = unit.fns[id as usize].name();
+                    if bytes > MAX_KERNEL_FRAME_BYTES {
+                        report.gaps.push(format!("{name}: its stack frame of {bytes} bytes exceeds the {MAX_KERNEL_FRAME_BYTES} a kernel function may take"));
                     }
+                    input.largest_frames.push((name.to_string(), bytes));
                 }
-                if let Some(why) = missing_reloc {
-                    report.gaps.push(format!("{}: {why}", unit.fns[id as usize].name()));
-                    if !audit { break; }
-                    continue;
-                }
+                let name = if weak(id, &entry.name) { format!(".Lrust.fn.{id}") } else { entry.name };
+                input.unwind.extend(frames.into_iter().map(|f| (name.clone(), f)));
+                if matches!(unit.fns[id as usize].key(), FnKey::Glue(kind, _) if crate::jit::is_drop_glue(*kind)) { input.drop_glue.insert(name.clone()); }
                 input.slots.insert(id, name.clone());
-                input.functions.push((name, section, object));
+                input.functions.push((name, entry.section, object));
                 report.functions_emitted_o3 += 1;
             }
-            Err(e) => {
-                report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name()));
-                if !audit { break; }
-            }
+            Err(e) => report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name())),
         }
     }
-
+    input.largest_frames.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    input.largest_frames.truncate(LARGEST_FRAMES);
     input
 }
 
-fn compile_unit(unit: &mut Unit, blocks: &[(u32, crate::ast::ItemId, u32)], spec: &KernelBuildSpec, audit: bool, report: &mut KernelAuditReport) -> Result<linker::Inputs, String> {
+/// Builds what `demand` has ready, and what that names in turn, on `workers` threads.
+fn emit_ready(demand: Demand, state: &LoweredKernelState, workers: usize, audit: bool, build: &(dyn Fn(u32, &LoweredKernelFn) -> (Emission, Vec<u32>, Vec<u32>) + Sync)) -> Demand {
+    let demand = std::sync::Mutex::new(demand);
+    let changed = std::sync::Condvar::new();
+    let lock = || demand.lock().unwrap_or_else(|e| e.into_inner());
+    let work = || {
+        let mut d = lock();
+        loop {
+            if d.failed && !audit { return; }
+            let Some(id) = d.ready.pop_first() else {
+                if d.running == 0 { return; }
+                d = changed.wait(d).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            d.running += 1;
+            drop(d);
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(id, &state.lowered[&id])));
+            let (result, fns, syms) = built.unwrap_or_else(|p| {
+                let why = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("compiler query unwound");
+                (Err(format!("O3 failed: {why}")), Vec::new(), Vec::new())
+            });
+            d = lock();
+            d.running -= 1;
+            d.failed |= result.is_err();
+            d.name(state, fns, syms);
+            d.done.insert(id, result);
+            changed.notify_all();
+        }
+    };
+    if workers <= 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            for i in 0..workers {
+                std::thread::Builder::new().name(format!("aot-o3-{i}")).stack_size(256 << 20).spawn_scoped(scope, || {
+                    let _t = crate::zone_alloc::compiler_thread();
+                    work();
+                }).expect("cannot start an O3 thread");
+            }
+        });
+    }
+    demand.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn compile_unit(unit: &mut Unit, blocks: &[(u32, crate::ast::ItemId, u32)], spec: &KernelBuildSpec, audit: bool, report: &mut KernelAuditReport) -> Result<linker::Inputs, String> {
     let ro = aot_ro_reader(unit);
-    let mut state = lower_reachable_kernel(unit, blocks, spec, audit, ro, report);
+    let state = lower_reachable_kernel(unit, blocks, spec, audit, ro, report);
     if !audit && !report.gaps.is_empty() {
         unit.flush_query_errors(true);
         report.gaps.extend(unit.errors.iter().cloned());
         return Ok(linker::Inputs::default());
     }
-    let (optimized, ctx) = optimize_kernel_o3(unit, audit, &mut state, ro);
-    let input = emit_kernel_o3(unit, spec, audit, ro, state, optimized, ctx, report);
+    let input = emit_image_o3(unit, spec, audit, ro, state, report);
     unit.flush_query_errors(true);
     report.gaps.extend(unit.errors.iter().cloned());
     Ok(input)

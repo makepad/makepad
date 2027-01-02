@@ -228,7 +228,7 @@ fn descriptors<'a>(prelude: &'a [Token], block: &[Token]) -> Option<Descriptors<
             "syntax" => if let [Token::String(s)] = d.value.as_mut_slice() {
                 if let Some(valid) = parse_syntax(s) {
                     parts.syntax = valid;
-                    parts.spelling = Some(std::mem::take(s));
+                    parts.spelling = Some(s.to_string());
                 }
             },
             "inherits" => if let Some(word) = crate::shorthand::keyword_in(&d.value, &["true", "false"]) {

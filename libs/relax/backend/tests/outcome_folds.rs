@@ -24,15 +24,14 @@ fn compile(f: &Func) -> Code {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn func(name: &str, params: usize, blocks: usize) -> (Func, Vec<VReg>) {
     let mut f = Func::new(name.into(), 0);
     let p: Vec<VReg> = (0..params).map(|_| f.vreg(Cls::I)).collect();
-    f.params = p.clone();
-    f.rets = vec![Cls::I];
+    f.set_params(p.clone());
+    f.set_rets([Cls::I]);
     for _ in 0..blocks {
         f.block();
     }
@@ -51,7 +50,7 @@ fn simplified(mut f: Func) -> Func {
 
 fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     let reach = relax_backend::regalloc::reachable(f);
-    f.blocks.iter().enumerate().filter(move |(i, _)| reach[*i]).flat_map(|(_, b)| &b.insts)
+    f.blocks.iter().enumerate().filter(move |(i, _)| reach[*i]).flat_map(|(_, b)| b.insts)
 }
 
 fn holds(c: Cond, signed: bool, a: u64, b: u64) -> bool {
@@ -92,7 +91,7 @@ fn negations_and_selects_on_them_fold_to_the_compare() {
             push(&mut f, 0, Inst::IBin(IOp::Or, U64, r, r1, r2));
             let (r5, rr) = (r, f.vreg(Cls::I));
             push(&mut f, 0, Inst::IBin(IOp::Or, U64, rr, r5, t4));
-            f.blocks[0].term = Term::Ret(vec![rr]);
+            f.blocks[0].term = Term::Ret1(rr);
             let f = simplified(f);
             // no compare tests an outcome against 0 any more, and the select reads the compare
             assert!(!insts(&f).any(|i| matches!(i, Inst::ICmpI(Cond::Eq, _, _, x, 0) if *x != a && *x != b)), "{cc:?}: negation left\n{}", f.dump());
@@ -129,7 +128,7 @@ fn float_negations_keep_nan_unordered() {
         push(&mut f, 0, Inst::Sel(s, n, p[0], p[1]));
         let r = f.vreg(Cls::I);
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, s, n));
-        f.blocks[0].term = Term::Ret(vec![r]);
+        f.blocks[0].term = Term::Ret1(r);
         let f = simplified(f);
         if !matches!(cc, Cond::Eq | Cond::Ne) {
             assert!(!insts(&f).any(|i| matches!(i, Inst::FCmp(k, ..) if *k != cc)), "{cc:?}: float compare inverted\n{}", f.dump());
@@ -170,7 +169,7 @@ fn boolean_selects_of_two_compares_compute_the_same() {
                         push(&mut f, 0, Inst::Iconst(kv, k));
                         let (a, b) = if const_first { (kv, y) } else { (y, kv) };
                         push(&mut f, 0, Inst::Sel(d, x, a, b));
-                        f.blocks[0].term = Term::Ret(vec![d]);
+                        f.blocks[0].term = Term::Ret1(d);
                         let f = simplified(f);
                         folded += !insts(&f).any(|i| matches!(i, Inst::Sel(..))) as usize;
                         let code = compile(&f);
@@ -216,7 +215,7 @@ fn ordering_step(zero: i64) -> Func {
     push(&mut f, join, Inst::Conv(Conv::IntToInt(I8), w, o2));
     push(&mut f, join, Inst::ICmpI(Cond::Eq, true, g, w, 1));
     push(&mut f, join, Inst::Sel(r, g, a, b));
-    f.blocks[join as usize].term = Term::Ret(vec![r]);
+    f.blocks[join as usize].term = Term::Ret1(r);
     f.blocks[6].term = Term::Unreachable;
     f
 }
@@ -275,7 +274,7 @@ fn flag_join(second: Second) -> Func {
     push(&mut f, 2, Inst::Mov(flag, if second == Second::Parameter { v } else { zero }));
     f.blocks[2].term = Term::Jump(3);
     push(&mut f, 3, Inst::Sel(r, flag, a, b));
-    f.blocks[3].term = Term::Ret(vec![r]);
+    f.blocks[3].term = Term::Ret1(r);
     f
 }
 

@@ -845,6 +845,8 @@ mod pure_tls {
         random: &[u8; 96],
     ) -> Result<TlsStream<WatchedSocket>, Error> {
         config.alpn.push(b"http/1.1".to_vec());
+        config.aes128_gcm = crate::tls::aes128_gcm_backend();
+        config.aes256_gcm = crate::tls::aes256_gcm_backend();
         let socket = WatchedSocket {
             tcp,
             cancel: cancel.clone(),
@@ -858,9 +860,6 @@ mod pure_tls {
             return Err(Error::Connect);
         }
         tls.get_mut().handshake_deadline = None;
-        if let Some(backend) = crate::tls::aes128_gcm_backend() {
-            tls.set_aes128_gcm_backend(backend);
-        }
         Ok(tls)
     }
 

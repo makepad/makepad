@@ -25,7 +25,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         ($($key:literal),+) => { $(accessor(vm,el,$key,Some(|cx,t,_| property(cx,t,$key)),
             Some(|cx,t,a| assign(cx,t,$key,arg(a,0))));)+ };
     }
-    props!("id","className","value","checked","disabled","name","type","href","rel","src","placeholder","hidden",
+    props!("id","className","value","checked","disabled","type","href","rel","src","placeholder","hidden",
         "readOnly","selected","scrollTop","scrollLeft","min","max","step","valueAsNumber");
     macro_rules! getters {
         ($($key:literal),+) => { $(accessor(vm,el,$key,Some(|cx,t,_| property(cx,t,$key)),None);)+ };
@@ -71,7 +71,12 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             .find(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("body"))));
         Ok(active.map_or(JsValue::NULL,|n| h.wrap_node(vm,n)))
     })),None);
-    accessor(vm,el,"dataset",Some(dataset),None);
+    macro_rules! dataset_on {
+        ($($interface:literal),+) => { $(
+            accessor(vm,h.bootstrap_root_proto($interface),"dataset",Some(|cx,t,_| dataset(cx,t,$interface)),None);
+        )+ };
+    }
+    dataset_on!("HTMLElement","SVGElement","MathMLElement");
     let style = h.bootstrap_root_proto("CSSStyleDeclaration");
     method(vm,style,"setProperty",2,|cx,t,a| style_method(cx,t,a,"set"));
     method(vm,style,"getPropertyValue",1,|cx,t,a| style_method(cx,t,a,"get"));
@@ -303,6 +308,9 @@ fn write_dataset(cx: &mut JsContext,target: JsValue,attr: &str,value: JsValue) -
     let value = cx.to_string(value)?;
     with_host(cx,|vm,h| {
         let n = h.node(vm,target,HostClass::DomStringMap)?;
+        if !crate::attributes::valid_attr_name(attr) {
+            return Err(h.dom_exception(vm,"InvalidCharacterError","Invalid attribute name"));
+        }
         ce_attr(h,n,attr,Some(&value));
         changed(h,n,attr);
         Ok(())
@@ -310,8 +318,9 @@ fn write_dataset(cx: &mut JsContext,target: JsValue,attr: &str,value: JsValue) -
     mutated(cx,JsValue::TRUE)
 }
 
-fn dataset(cx: &mut JsContext,t: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
+fn dataset(cx: &mut JsContext,t: JsValue,interface: &str) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
+    if !crate::html_interfaces::implements(h,n,interface) { return Err(vm.type_error("Illegal invocation")); }
     if let Some(obj) = h.wrapper(n, WrapperKind::Dataset) { return Ok(JsValue::from_obj(obj)); }
     let target = h.alloc(vm,HostClass::DomStringMap,u64::from(n.0.get()),vec![]);
     let proxy = vm.alloc_platform_proxy(target.as_obj().unwrap(), h.realm_intrinsics(vm).dataset_handler);
@@ -427,15 +436,39 @@ pub(crate) fn each_fragment_of(tree: &PaintableTree, id: LayoutNodeId, holds: im
 /// A `<br>` has no paint node: its box is the zero-advance end of the line it breaks, in the
 /// block that holds it. Text and atomic boxes ahead of it place the line, and each further
 /// `<br>` since them is one line more.
-fn line_break_rect(tree: &PaintableTree, dom: &makepad_web_dom::Dom, br: NodeId) -> Option<(usize, Rect)> {
+pub(crate) fn line_break_rect(tree: &PaintableTree, dom: &makepad_web_dom::Dom, br: NodeId) -> Option<(usize, Rect)> {
     if !dom.element_data(br)?.is_html("br") { return None; }
     let (holder, block) = dom.ancestors(br).find_map(|a| {
         let i = tree.index_of(layout_id(a))?;
         (tree.nodes[i].content != PaintContent::Inline).then_some((a, i))
     })?;
+    // Inline runs separated by block children live in anonymous blocks.
+    // The run containing the break follows the last preceding block sibling.
+    let mut block = block;
+    let mut start = None;
+    if tree.nodes[block].lines.is_empty() {
+        let mut run = None;
+        for &i in &tree.nodes[block].children {
+            let child = &tree.nodes[i];
+            if let Some(id) = child.id {
+                if id.0 >= crate::tree_build::PSEUDO_ID_BASE { continue; }
+                let Some(n) = std::num::NonZeroU32::new(id.0).map(NodeId) else { continue };
+                if dom.compare_document_position(br, n) & makepad_web_dom::DOCUMENT_POSITION_FOLLOWING != 0 { break; }
+                if !child.style.is_out_of_flow() {
+                    start = Some(n);
+                    run = None;
+                }
+            } else if !child.lines.is_empty() { run = Some(i); }
+        }
+        block = run?;
+    }
     let lines = &tree.nodes[block].lines;
     let (mut last, mut breaks) = (None, 0);
     for d in dom.descendants(holder).take_while(|&d| d != br) {
+        if let Some(previous) = start {
+            if previous == d { start = None; }
+            continue;
+        }
         if dom.element_data(d).is_some_and(|e| e.is_html("br")) {
             breaks += 1;
             continue;
@@ -581,6 +614,16 @@ fn is_root_viewport_client(
         && tree.index_of(id).is_some_and(|i| tree.nodes[i].style.box_style.display != makepad_web_css::Display::Inline)
 }
 
+/// An absent URL attribute reflects as an empty string. A present empty
+/// attribute resolves against the owning document's base just like other URLs.
+pub(crate) fn reflected_url(h: &WebHost, n: NodeId, attr: &str) -> String {
+    let Some(raw) = h.page.dom.get_attr(n, attr) else { return String::new() };
+    let doc = h.owner_document(n);
+    let Ok(mut url) = Url::parse_with_base(raw, &h.document_base(doc)) else { return raw.to_owned() };
+    crate::charset::encode_url_query(&mut url, raw, h.document_charset(doc));
+    url.to_string()
+}
+
 fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
     let (vm, h, n) = element_parts(cx, t)?;
     let dom = &h.page.dom;
@@ -606,13 +649,7 @@ fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
             let out = match v.as_deref() { Some("high") => "high", Some("low") => "low", _ => "auto" };
             vm.new_string(out)
         }
-        "href"|"src"|"data" => vm.new_string(&dom.get_attr(n,k).map(|s| {
-            let doc = h.owner_document(n);
-            Url::parse_with_base(s,&h.document_base(doc)).map_or_else(|_| s.into(),|mut u| {
-                crate::charset::encode_url_query(&mut u, s, h.document_charset(doc));
-                u.to_string()
-            })
-        }).unwrap_or_default()),
+        "href"|"src"|"data" => vm.new_string(&reflected_url(h, n, k)),
         "clientWidth"|"clientHeight"|"scrollWidth"|"scrollHeight"|"scrollTop"|"scrollLeft"|"offsetWidth"|"offsetHeight" => {
             use crate::relayout_local::SizeQuery;
             // Only a conditional scrollbar on the requested axis needs

@@ -64,7 +64,7 @@ impl Tab {
     fn destination(&self, path: &str) -> Option<String> {
         let requests = self.requests.lock().unwrap();
         let request = requests.iter().find(|r| r.url.path() == path)?;
-        request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest")).map(|(_, v)| v.clone())
+        request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest")).map(|(_, v)| v.to_string())
     }
 }
 

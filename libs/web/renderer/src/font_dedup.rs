@@ -291,7 +291,7 @@ mod tests {
         });
 
         // Site threads share one copy of the bytes per file and hold none alive themselves.
-        let empty = FontFaceBytes { data: Arc::default(), face_index: 0, weight: 400, italic: false, family_lower: "none".into() };
+        let empty = FontFaceBytes::empty("none");
         let catalog = FontCatalog::new(std::array::from_fn(|_| empty.clone()));
         let file = fixture("sheets/resources/Caveat-Variable.ttf");
         let first = catalog.intern_web_font_bytes(&file);

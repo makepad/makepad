@@ -8,5 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 metadata.makepad-auto-version = "oD0L5c3G2VuWsqkFkpgKSat_PMo="
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [dependencies]
 makepad-live-id = { path = "../live_id", version = "1.0.0" }

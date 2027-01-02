@@ -1,14 +1,14 @@
-//! Host AVX2/FMA. Keep the activation in F32, including for packed weights.
+//! Host AVX2/FMA/F16C. Keep the activation in F32, including for packed weights.
 use crate::backend::{dense_vectors, Kernel, Product, Weights};
 use crate::scalar::Packing;
 use crate::StorageEncoding;
 use core::arch::x86_64::*;
 
 pub(crate) fn multiply(product: &mut Product<'_>) -> bool {
+    // Processors with AVX2 and FMA have F16C too.
     let caps = crate::detect::features();
-    if !caps.avx2 || !caps.fma { return false }
-    let (_, weights, ..) = product.operands();
-    if !caps.f16c && weights.raw().1 == StorageEncoding::F16 { return false }
+    // Every CPU with AVX2 and FMA has F16C.
+    if !caps.avx2 || !caps.fma || !caps.f16c { return false }
     product.run::<Avx2>();
     true
 }
@@ -25,7 +25,7 @@ impl Kernel for Avx2 {
 }
 
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 fn dot<const R: usize>(a: [&[f32]; R], b: Weights<'_>) -> [f32; R] {
     let k = a[0].len();
     let (ptr, encoding) = b.raw();
@@ -33,8 +33,7 @@ fn dot<const R: usize>(a: [&[f32]; R], b: Weights<'_>) -> [f32; R] {
     let mut acc = [[zero; 4]; R];
     let mut i = 0;
     // SAFETY: Each activation row has k floats. Dense weights have k words
-    // or halfwords. All loads accept unaligned addresses. Only the F16
-    // branch needs F16C, checked by multiply. Packed iteration only consumes
+    // or halfwords. All loads accept unaligned addresses. Packed iteration only consumes
     // whole 32-element groups. Each 8-byte load is within its 32 bytes
     // (16 for Split, where the second half reuses the first two loads).
     unsafe {
@@ -42,15 +41,7 @@ fn dot<const R: usize>(a: [&[f32]; R], b: Weights<'_>) -> [f32; R] {
             i = dense_vectors::<8>(k, |i, lane| {
                 let w = match encoding {
                     StorageEncoding::F32 => _mm256_loadu_ps(ptr.add(i * 4).cast()),
-                    StorageEncoding::F16 => {
-                        // Keep the optional conversion inline without making
-                        // F16C a prerequisite for the other AVX2 formats.
-                        let v: __m256;
-                        core::arch::asm!("vcvtph2ps {v}, xmmword ptr [{src}]",
-                            v = out(ymm_reg) v, src = in(reg) ptr.add(i * 2),
-                            options(nostack, readonly));
-                        v
-                    }
+                    StorageEncoding::F16 => _mm256_cvtph_ps(_mm_loadu_si128(ptr.add(i * 2).cast())),
                     StorageEncoding::Bf16 => {
                         let h = _mm_loadu_si128(ptr.add(i * 2).cast());
                         _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h)))

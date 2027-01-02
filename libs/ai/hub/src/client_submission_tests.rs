@@ -56,6 +56,68 @@ fn run(script: &mut Script, cancel: &AtomicBool, notes: &mut Vec<String>) -> Res
         &|| cancel.load(Ordering::Relaxed), &mut |note| notes.push(note.into()), script)
 }
 
+/// Named by the domain, the model or the route's domain alone, with or without a route, also as
+/// an install that brings a picture: nothing is posted.
+#[test]
+fn a_face_is_never_sent_to_another_machine() {
+    let face = GenerateRequestJson { model: "facenet-vggface2".into(), ..request(1) };
+    let pull = GenerateRequestJson { pull_only: Some(true), input_b64: None, ..face.clone() };
+    let picture = || Some(vec![crate::protocol::NamedInputJson { name: "face".into(), content_type: "image/png".into(), data_b64: "cGljdHVyZQ==".into() }]);
+    for (node, domain, request) in [
+        (NODE, Domain::Face, request(1)),
+        (NODE, Domain::Face, GenerateRequestJson { model: String::new(), ..request(1) }),
+        (NODE, Domain::Image, face.clone()),
+        (NODE, Domain::Image, GenerateRequestJson { route_domain: Some("face".into()), ..request(1) }),
+        (NODE, Domain::Face, GenerateRequestJson { pull_only: Some(true), ..face.clone() }),
+        (NODE, Domain::Face, GenerateRequestJson { inputs: picture(), ..pull.clone() }),
+        ("http://127.0.0.1.evil.test:8123", Domain::Face, face.clone()),
+        ("http://localhost.evil.test:8123", Domain::Face, face.clone()),
+        ("http://127.0.0.1:8123", Domain::Face, GenerateRequestJson { route: Some("fleet".into()), ..face.clone() }),
+        ("http://127.0.0.1:8123", Domain::Image, GenerateRequestJson { route: Some("fleet".into()), route_domain: Some("face".into()), ..request(1) }),
+    ] {
+        let mut script = Script::new([]);
+        let error = LocalService::new(node).request_pending_using(domain, &request, true, &|| false, &mut |_| {}, &mut script).unwrap_err();
+        assert!(matches!(&error, AssetAiError::Params(text) if text.contains("stay on this machine")), "{error}");
+        assert!(script.posts.is_empty());
+    }
+    let mut script = Script::new([accepted()]);
+    LocalService::new(NODE).request_pending_using(Domain::Face, &pull, true, &|| false, &mut |_| {}, &mut script).unwrap();
+}
+
+/// Transport-level IPv6 numeric loopback submission: `HttpTransport` connects directly using
+/// the validated `ParsedUrl::numeric_addr()` (`[::1]`) without DNS resolution.
+#[test]
+fn face_submission_connects_directly_to_ipv6_loopback() {
+    let Ok(listener) = std::net::TcpListener::bind(std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))) else {
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, peer) = listener.accept().unwrap();
+        assert!(peer.ip().to_canonical().is_loopback());
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"job_id":"ipv6-face-job"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let face = GenerateRequestJson { model: "facenet-vggface2".into(), ..request(1) };
+    let url = format!("http://[::1]:{port}");
+    assert!(crate::http_client::parse_url(&url).unwrap().is_loopback());
+    assert!(crate::http_client::parse_url("http://[::1]/generate").unwrap().is_loopback());
+    let mut transport = crate::client::submission::HttpTransport;
+    let job_id = LocalService::new(&url)
+        .request_pending_using(Domain::Face, &face, true, &|| false, &mut |_| {}, &mut transport)
+        .unwrap();
+    assert_eq!(job_id, "ipv6-face-job");
+    server.join().unwrap();
+}
+
 #[test]
 fn disk_refusal_returns_for_fleet_failover_without_reposting_to_full_disk() {
     let mut script = Script::new([response(409,

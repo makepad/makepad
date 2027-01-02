@@ -22,6 +22,28 @@
 //! VM decides by evaluation (a `{` after a name is an object only when it follows
 //! the name closely or the name is a type) the tree follows the same lexical
 //! rules the VM's parser uses.
+//!
+//! # What operators mean
+//!
+//! Scripts, kernels and audio programs (AIR) and shaders (shader IR) are read
+//! alike. They run on different numbers, so only a zero divisor and an index out
+//! of range differ (`compute/tests/semantics.rs` holds all three to this):
+//!
+//! | | script | kernel, audio | shader |
+//! |---|---|---|---|
+//! | `-a - b` | `(-a) - b` | `(-a) - b` | `(-a) - b` |
+//! | a line starting `-b` / `- b` | a new statement / continues the line above | the same | the same |
+//! | float `x / 0.0`, `x % 0.0` | IEEE: an infinity or NaN; NaN | the same | the same in the IR; see below |
+//! | integer `n / 0`, `n % 0` | numbers are floats: as above | `0`, `n` | constant: an error; computed: undefined |
+//! | index out of range | an error | an array wraps; a host buffer uses its last value | constant: an error; computed: clamps |
+//!
+//! Inside `( )` and `[ ]` a line break ends nothing, so `[1\n-2]` is one item.
+//!
+//! What a GPU leaves open stays open in a shader: integer division by zero has
+//! no defined result, fast math may assume no infinity or NaN, and a storage
+//! buffer or a compute kernel's array is indexed unchecked (it may have no length
+//! to clamp to). A shader that can meet such a value guards it. AIR run on the
+//! GPU (`compute/src/air_shader.rs`) writes its own rules out as shader ops.
 
 mod parse;
 pub mod edit;
@@ -269,7 +291,7 @@ impl Step {
 impl Node {
     /// Group a flat chain in linear time, leaving parentheses and other operands intact.
     ///
-    /// Equal orders associate left. As in the VM, a pending short-circuit
+    /// Equal orders associate left, `**` right. As in the VM, a pending short-circuit
     /// operator keeps a following range inside its right operand.
     /// A manually constructed chain with an unknown operator stays one operand.
     pub fn grouped(&self) -> Grouped<'_> {
@@ -282,11 +304,12 @@ impl Node {
             let Some((order, short_circuit)) = operator_info(&link.op) else {
                 return Grouped::Operand(self);
             };
+            let from_right = link.op == "**";
             // Ordinary EmitOps cannot pop past ShortCircuitEnd in the VM parser.
             while pending
                 .last()
                 .is_some_and(|(_, _, previous_order, previous_short)| {
-                    *previous_order <= order && (short_circuit || !*previous_short)
+                    (*previous_order < order || *previous_order == order && !from_right) && (short_circuit || !*previous_short)
                 })
             {
                 let (lhs, operator, _, _) = pending.pop().unwrap();

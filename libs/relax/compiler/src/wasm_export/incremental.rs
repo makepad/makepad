@@ -5,7 +5,7 @@
 use super::{graph, packed::{Wire, read_bytes, write_bytes}, *};
 use super::super::{Linked, Placement};
 use crate::sip::Sip128;
-use relax_backend::{passes::{RoRead, RoReader}, rir::Callee, wasm::{Builtin, HostBind}};
+use relax_backend::{passes::{RoRead, RoReader}, rir::{CallRef, Callee, OpPool}, wasm::{Builtin, HostBind}};
 use std::{collections::HashMap, fs, io::Write, hash::Hash, path::PathBuf, sync::Mutex};
 
 fn digest(bytes: &[u8]) -> u128 {
@@ -88,7 +88,7 @@ fn key(u: &Unit, opts: &StaticWasmOptions, roots: &BTreeMap<String, DefId>) -> u
         opts.no_location_detail, u.aot_root_crate).hash(&mut h);
     for (name, d) in roots { (name, d.0).hash(&mut h); }
     for c in &prog.crates {
-        (prog.syms.str(c.name), c.root_path(), c.edition, c.env().map(|e| e.node()), &c.cfg.set).hash(&mut h);
+        (prog.syms.str(c.name), c.root_path(), c.edition, c.env().map(|e| (e.node(), e.digest())), &c.cfg.set).hash(&mut h);
         for &(name, dep) in &c.deps { (prog.syms.str(name), dep).hash(&mut h); }
     }
     (&prog.file_paths, &prog.file_crate).hash(&mut h);
@@ -165,6 +165,17 @@ fn sites(u: &Unit, b: &crate::typeck::Body, compact: bool) -> Vec<u128> {
     })
 }
 
+/// The symbol `i` names: an address's or a host call's.
+fn named_sym(ops: &OpPool, i: &Inst) -> Option<Sym> {
+    match *i {
+        Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s) => Some(s),
+        _ => match ops.as_call(i)?.callee {
+            Callee::Host(s) | Callee::CHost(s, _) => Some(s),
+            _ => None,
+        },
+    }
+}
+
 fn references(u: &Unit, f: &mut Func) -> Vec<(u32, u128)> {
     let mut ids = Vec::new();
     f.fn_slots_mut(&mut |id| {
@@ -178,10 +189,9 @@ fn references(u: &Unit, f: &mut Func) -> Vec<(u32, u128)> {
         }
         ids.push((*id, h.finish128()));
     });
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s)
-            | Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) = i {
-            ids.push((s.id, digest(crate::syms::describe(u, *s).as_bytes())));
+    for i in f.blocks.iter().flat_map(|b| b.insts) {
+        if let Some(s) = named_sym(&f.ops, i) {
+            ids.push((s.id, digest(crate::syms::describe(u, s).as_bytes())));
         }
     }
     ids
@@ -192,10 +202,19 @@ fn remap(u: &Unit, f: &mut Func, ids: &[(u32, u128)]) -> Option<()> {
     if !now.iter().map(|x| x.1).eq(ids.iter().map(|x| x.1)) { return None; }
     let mut targets = ids.iter();
     f.fn_slots_mut(&mut |id| *id = targets.next().unwrap().0);
-    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let Inst::Addr(_, s) | Inst::TlsAddr(_, s) | Inst::TlsStatic(_, s)
-            | Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) = i {
-            s.id = targets.next()?.0;
+    for bi in 0..f.blocks.len() {
+        for i in &mut *f.blocks.insts_mut(bi) {
+            if let Some(mut s) = named_sym(&f.ops, i) {
+                s.id = targets.next()?.0;
+                match i {
+                    Inst::Addr(_, to) | Inst::TlsAddr(_, to) | Inst::TlsStatic(_, to) => *to = s,
+                    _ => match f.ops.as_call(i).unwrap().callee {
+                        Callee::CHost(old, sig) if old != s => f.ops.set_callee(i, Callee::CHost(s, sig)),
+                        Callee::Host(old) if old != s => f.ops.set_callee(i, Callee::Host(s)),
+                        _ => {}
+                    },
+                }
+            }
         }
     }
     Some(())
@@ -207,17 +226,17 @@ fn shape(id: u32, f: &Func) -> u128 {
     let mut h = Sip128::new();
     let (price, depth) = graph::classify(id, f);
     price.hash(&mut h);
-    for p in &f.params { f.vregs[p.0 as usize].hash(&mut h); }
-    (&f.rets, f.sret.is_some(), &f.cabi).hash(&mut h);
+    for p in &f.params { f.cls(p.vreg).hash(&mut h); }
+    (&f.rets(), f.sret().is_some(), &f.aux().cabi).hash(&mut h);
     for (bi, i) in f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().map(move |i| (bi, i))) {
         match i {
-            Inst::Call(Callee::Fn(t), ..) => (0u8, t, depth.get(bi).is_some_and(|d| *d != 0)).hash(&mut h),
-            Inst::Call(Callee::CFn(t, _), ..) => (1u8, t).hash(&mut h),
+            _ if let Some(CallRef { callee: Callee::Fn(t), .. }) = f.ops.as_call(i) => (0u8, t, depth.get(bi).is_some_and(|d| *d != 0)).hash(&mut h),
+            _ if let Some(CallRef { callee: Callee::CFn(t, _), .. }) = f.ops.as_call(i) => (1u8, t).hash(&mut h),
             Inst::FnAddr(_, t) => (2u8, t).hash(&mut h),
             Inst::Addr(_, s) => (3u8, s).hash(&mut h),
             Inst::TlsAddr(_, s) => (4u8, s).hash(&mut h),
             Inst::TlsStatic(_, s) => (5u8, s).hash(&mut h),
-            Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) => (6u8, s).hash(&mut h),
+            _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(i) => (6u8, s).hash(&mut h),
             _ => {}
         }
     }
@@ -416,12 +435,13 @@ fn replay_steps(p: &mut &[u8], options: &crate::options::Options, opts: &StaticW
 fn layout(order: &[u32], funcs: &BTreeMap<u32, Box<Func>>) -> u128 {
     let mut h = Sip128::new();
     for id in order {
-        for i in funcs[id].blocks.iter().flat_map(|b| &b.insts) {
+        let f = &funcs[id];
+        for i in f.blocks.iter().flat_map(|b| b.insts) {
             match i {
                 Inst::Addr(_, s) => (0u8, s.id).hash(&mut h),
                 Inst::TlsAddr(_, s) => (1u8, s.id).hash(&mut h),
                 Inst::TlsStatic(_, s) => (2u8, s.id).hash(&mut h),
-                Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) => (3u8, s.id).hash(&mut h),
+                _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(i) => (3u8, s.id).hash(&mut h),
                 _ => {}
             }
         }
@@ -448,7 +468,7 @@ impl Cache {
         let mut align = 8;
         if module.threaded() {
             for id in order {
-                for inst in funcs[id].blocks.iter().flat_map(|b| &b.insts) {
+                for inst in funcs[id].blocks.iter().flat_map(|b| b.insts) {
                     let Inst::TlsStatic(_, s) = inst else { continue };
                     let SymKind::ThreadLocal(d) = u.syms.kind(s.id)? else { return None };
                     let l = u.layout_of(u.tcx.const_ty(&u.prog, d)?);

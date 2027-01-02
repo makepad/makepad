@@ -8,6 +8,8 @@
 //! * [`gic`]: the emulated GICv3: distributor, redistributors and the `ICC_*_EL1` CPU interface.
 //! * [`esr`]: the `ESR_EL2` syndrome of a scalar MMIO access.
 //! * [`pci`]: optional single-bus ECAM, INTx and the host-visible GPU aperture.
+//! * [`vma2_boot`], [`vma2_adt`] and [`vma2_aic`]: a gated ARM64 Mach-O handoff,
+//!   in-place Apple device tree edits and a model of the legacy Apple interrupt controller.
 //!
 //! vCPU `n` has the affinity [`mpidr`]`(n)`: 16 cores per Aff1 cluster, so the 16-bit target
 //! list of `ICC_SGI1R_EL1` reaches every core.
@@ -18,6 +20,9 @@ pub mod gic;
 pub mod image;
 pub mod pci;
 pub mod psci;
+pub mod vma2_adt;
+pub mod vma2_aic;
+pub mod vma2_boot;
 
 pub use esr::Mmio;
 pub use fdt::Fdt;

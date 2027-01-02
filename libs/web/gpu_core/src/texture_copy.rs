@@ -35,7 +35,7 @@ pub fn check_readback(t: &TextureEntry, mip: u32, slice: u32, rect: [u32; 4]) ->
 /// Reads `rect` of subresource `(mip, slice)` of `t` back: the HAL reads mip 0 of slice 0, so
 /// another subresource is first copied into a temporary single-level texture (a 3D texture's
 /// slice is its depth, not an array layer). Returns the HAL readback status and the tightly
-/// packed rows.
+/// packed rows, whose texels are the texture's own whether that is `OK` or `NATIVE`.
 pub fn readback_subresource(
     session: &mut HalSession,
     t: &TextureEntry,
@@ -47,9 +47,10 @@ pub fn readback_subresource(
     // HAL reads back a 2D texture's first subresource; any other goes through a copy (a
     // volume's slices by their depth).
     let sub = t.hal_slice(mip, slice)?;
-    let (status, mut bytes) = if sub.mip == 0 && sub.slice == 0 && !sub.volume {
+    let (status, bytes) = if sub.mip == 0 && sub.slice == 0 && !sub.volume {
         session.readback_texture(sub.id, rect)?
     } else {
+        if session.is_agx() { return Err(crate::agx::no_levels()); }
         let (layer, z) = sub.layer_z();
         let usage = hal_usage::SAMPLED | if t.desc.format.is_depth_stencil() { hal_usage::RENDER_TARGET } else { 0 };
         let tmp = session.create_texture(usage, t.hal_format, rect[2], rect[3], 1, 1);
@@ -62,11 +63,21 @@ pub fn readback_subresource(
         session.destroy_texture(tmp);
         out?
     };
-    // HAL returns 8-bit colour as RGBA8; a BGRA texture's copy keeps its own texel order.
-    if status == readback::OK && matches!(t.hal_format, hal_fmt::BGRA8 | hal_fmt::BGRA8_SRGB) {
-        bytes.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+    Ok((status, own_texels(t.hal_format, status, bytes)))
+}
+
+/// A HAL readback's rows in the texels of `format`. `OK` rows are RGBA8, whatever 8-bit colour
+/// the texture holds: a BGRA texel takes its own order back, and R8 and RG8, which AGX alone
+/// widens, their one or two bytes. `NATIVE` rows are the texture's own already.
+fn own_texels(format: u32, status: u32, mut bytes: Vec<u8>) -> Vec<u8> {
+    if status != readback::OK { return bytes; }
+    match format {
+        hal_fmt::BGRA8 | hal_fmt::BGRA8_SRGB => bytes.chunks_exact_mut(4).for_each(|px| px.swap(0, 2)),
+        hal_fmt::R8 => extract_plane(&mut bytes, 4, 0, 1),
+        hal_fmt::RG8 => extract_plane(&mut bytes, 4, 0, 2),
+        _ => {}
     }
-    Ok((status, bytes))
+    bytes
 }
 
 /// The HAL can only generate mips within an image. For a volume stored as
@@ -92,7 +103,7 @@ pub(crate) fn generate_slice_mips(session: &mut HalSession, t: &TextureEntry) ->
             let slices = span(z, nd, depth);
             for src in slices.clone() {
                 let (status, data) = readback_subresource(session, t, mip - 1, src, [0, 0, w, h])?;
-                if status != readback::OK || data.len() != w as usize * h as usize * channels {
+                if !matches!(status, readback::OK | readback::NATIVE) || data.len() != w as usize * h as usize * channels {
                     return invalid("volume mipmap source read failed");
                 }
                 for y in 0..nh {
@@ -256,7 +267,7 @@ pub fn check_buffer_copy(t: &TextureEntry, mip: u32, origin: [u32; 3], extent: [
     Ok((block, block_bytes))
 }
 
-/// Compact a HAL depth/stencil readback to a single aspect in place.
+/// Compact a readback of `stride`-byte texels to the `bytes` at `at` of each, in place.
 pub(crate) fn extract_plane(data: &mut Vec<u8>, stride: usize, at: usize, bytes: usize) {
     let count = data.len() / stride;
     for i in 0..count {
@@ -279,6 +290,17 @@ fn depth_stencil_readback_preserves_the_selected_plane() {
         }
         extract_plane(&mut data, stride, at, 1);
         assert_eq!(data, [3, 0, 255]);
+    }
+}
+
+#[test]
+fn a_readback_comes_back_in_the_textures_own_texels() {
+    let rgba: Vec<u8> = (1..=8).collect();
+    for (format, own) in [(hal_fmt::R8, &[1, 5][..]), (hal_fmt::RG8, &[1, 2, 5, 6]), (hal_fmt::RGBA8, &rgba),
+        (hal_fmt::BGRA8, &[3, 2, 1, 4, 7, 6, 5, 8]), (hal_fmt::BGRA8_SRGB, &[3, 2, 1, 4, 7, 6, 5, 8])] {
+        assert_eq!(own_texels(format, readback::OK, rgba.clone()), own, "{}", hal_fmt::name(format));
+        // Eight bytes are also a whole number of narrow texels: the status alone tells them apart.
+        assert_eq!(own_texels(format, readback::NATIVE, rgba.clone()), rgba, "{}", hal_fmt::name(format));
     }
 }
 
@@ -412,6 +434,13 @@ impl HalGpuDevice {
 
     pub(crate) fn copy_texture_op(&mut self, op: GpuTextureCopyOp, allow_msaa_src: bool) -> Result<(), GpuError> {
         self.sync_lost()?;
+        let buffer = |end| matches!(end, GpuTextureCopyEndpoint::Buffer { .. });
+        if self.session.is_agx() && !buffer(op.src) && !buffer(op.dst) {
+            for end in [op.src, op.dst] {
+                let GpuTextureCopyEndpoint::Texture { texture, mip_level, .. } = end else { continue };
+                if let Some(t) = self.textures.get(&texture) { crate::agx::check_copied(&t.desc, mip_level)?; }
+            }
+        }
         let [ew, eh, ed] = op.extent;
         match (op.src, op.dst) {
             (

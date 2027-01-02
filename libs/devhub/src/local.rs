@@ -609,7 +609,7 @@ impl Local {
         let first = if let Some(host) = &self.embedded {
             host.call(pid, "cmd", &line)?.into_iter().next().unwrap_or_default()
         } else {
-            let jit = self.state.lock().unwrap().jits.get(&pid).cloned().ok_or_else(|| format!("no JIT with pid {pid} on {}", self.machine))?;
+            let jit = self.state.lock().unwrap().jits.get(&pid).cloned().ok_or_else(|| format!("no Relax app with pid {pid} on {}", self.machine))?;
             let JitEndpoint::Remote(client) = jit.endpoint else { return Err("domain host unavailable".into()) };
             client.cmd(&line).map_err(|e| format!("pid {pid} did not answer: {e}"))?.next().transpose().map_err(|e| format!("pid {pid} did not answer: {e}"))?.unwrap_or_default()
         };

@@ -103,7 +103,8 @@ impl Dom {
     /// [`Self::serialize_with_instructions`] as XML: an empty element closes
     /// itself (`<x/>`, or `<br />` for an HTML void element; other HTML
     /// elements keep both tags) and no text is raw. `is_html` says which
-    /// elements are in the HTML namespace. No namespace declarations are added.
+    /// elements are in the HTML namespace. A transition from a foreign
+    /// element into HTML declares the HTML default namespace.
     pub fn serialize_xml(
         &self,
         node: NodeId,
@@ -243,6 +244,14 @@ impl Dom {
                 NodeData::Element(e) => {
                     out.push('<');
                     out.push_str(&e.tag);
+                    if let Some(is_html) = xml {
+                        if is_html(id) && self.parent(id).is_some_and(|p| self.element_data(p).is_some() && !is_html(p))
+                            && !e.attrs.iter().any(|a| a.name == "xmlns") {
+                            out.push_str(" xmlns=\"");
+                            out.push_str(Namespace::Html.uri());
+                            out.push('"');
+                        }
+                    }
                     for attr in &e.attrs {
                         out.push(' ');
                         match attr.ns {

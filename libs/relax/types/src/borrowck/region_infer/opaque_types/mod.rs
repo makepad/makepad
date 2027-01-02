@@ -337,7 +337,7 @@ pub fn fold_captured_lifetime_args(tys: &crate::types::Types, variances: &[crate
     OpaqueTypeKey { def_id: key.def_id, args: tys.mk_list(&args) }
 }
 
-type AliasVariances = Option<(crate::types::variance::GenericIndices, Vec<crate::types::variance::V>)>;
+type AliasVariances = Option<(crate::types::variance::GenericIndices, crate::types::variance::Variances)>;
 fn bivariant(variance: &AliasVariances, region: bool, index: usize) -> bool {
     variance.as_ref().is_some_and(|(indices, vs)| {
         let indices = if region { &indices.lifetimes } else { &indices.types_consts };
@@ -436,7 +436,7 @@ impl ToArgRegionsFolder<'_, '_> {
                     }
                     ConstKind::Value(v) => {
                         let ty = self.fold_ty(v.ty)?;
-                        let valtree = if let Some(branches) = v.valtree.try_to_branch() {
+                        let valtree = if let Some(branches) = v.valtree.try_to_branch(tys) {
                             let mut folded = Vec::new();
                             for &c in branches { folded.push(tys.expect_const(self.fold_ty(tys.intern(TyKind::Const(c)))?)); }
                             ValTree::from_branches(tys,&folded)

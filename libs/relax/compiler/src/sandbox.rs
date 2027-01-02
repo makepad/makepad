@@ -37,7 +37,7 @@ mod broker;
 
 use crate::jit::{self, FnKey, Unit};
 use crate::program::DefKind;
-use relax_backend::rir::{Callee, Cls, Cond, Conv, Func, IOp, Inst, Sym, Term, VReg, U32, U64};
+use relax_backend::rir::{CallRef, any_ret, Callee, Cls, Cond, Conv, Func, IOp, Inst, Sym, Term, VReg, U32, U64};
 use crate::syms::SymKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
@@ -2307,16 +2307,15 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
     let options = &session.options;
     let u = &mut *up;
     if !u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(format!("{}: a twin of a unit with no sandbox", f.name));
+        return Err(format!("{}: a twin of a unit with no sandbox", f.name()));
     }
     let (tls_sym, sandboxed, allow) = with_sb(u, |s| (s.tls_sym, s.sandboxed.clone(), s.allow));
     // Count the canonical lowered RIR, before confinement and either tier's optimizer.
     // A terminator costs one; a trusted host/runtime call costs 32 instead of one.
     let mut costs: Vec<i64> = f.blocks.iter().map(|b| 1 + b.insts.iter().map(|i| {
         match i {
-            Inst::Call(Callee::Host(_) | Callee::CHost(..), ..) => 32,
-            Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), ..)
-                if matches!(u.fns[*id as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
+            _ if let Some(CallRef { callee: Callee::Host(_) | Callee::CHost(..), .. }) = f.ops.as_call(i) => 32,
+            _ if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), .. }) = f.ops.as_call(i) && matches!(u.fns[id as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
             _ => 1,
         }
     }).sum::<i64>()).collect();
@@ -2324,19 +2323,19 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
     // the old entry moves to the end: the new block 0 runs the prologue
     let n = f.blocks.len() as u32;
     costs.rotate_left(1);
-    let old_entry = f.blocks.remove(0);
-    f.blocks.push(old_entry);
+    f.blocks.reorder((1..n as usize).chain([0]));
     let remap = |b: u32| if b == 0 { n - 1 } else { b - 1 };
-    for b in f.blocks.iter_mut() {
-        b.term.map_succs(|t| remap(t));
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.term.map_succs(&mut f.ops, |t| remap(t));
     }
     let entry = n - 1;
-    let pos0 = f.blocks[entry as usize].pos.first().copied().unwrap_or(0);
+    let pos0 = f.blocks.pos(entry as usize).first().unwrap_or(0);
     // shadow frame
     let mut offs = Vec::with_capacity(f.slots.len());
     let mut frame: u64 = 0;
     for s in &f.slots {
-        let a = s.align.max(1) as u64;
+        let a = s.align().max(1) as u64;
         frame = (frame + a - 1) / a * a;
         offs.push(frame);
         frame += s.size as u64;
@@ -2348,11 +2347,8 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
     let t_ssp = f.vreg(Cls::I);
     let ssp0 = f.vreg(Cls::I);
     let nsp = f.vreg(Cls::I);
-    let mut b0 = relax_backend::rir::Block { insts: Vec::new(), pos: Vec::new(), term: Term::Jump(entry), term_pos: pos0, count: -1.0 };
-    let push0 = |b: &mut relax_backend::rir::Block, i: Inst| {
-        b.insts.push(i);
-        b.pos.push(pos0);
-    };
+    let mut b0 = relax_backend::rir::BlockBuf { insts: Vec::new(), pos: Vec::new(), term: Term::Jump(entry), term_pos: pos0, count: -1.0 };
+    let push0 = |b: &mut relax_backend::rir::BlockBuf, i: Inst| b.push(i, pos0);
     push0(&mut b0, Inst::TlsAddr(t_arena, tls_sym.plus(W_ARENA)));
     push0(&mut b0, Inst::Load(relax_backend::rir::Mem::Int(8, false), ar, t_arena, 0));
     // trap blocks (made on demand)
@@ -2361,11 +2357,11 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
     let site_abort = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: aborted (out of memory?)");
     let site_nounwind = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: a panic reached the edge of a function that cannot unwind (`extern \"C\"`)");
     let panic_site = u.rs.panic_site;
-    let mut new_blocks: Vec<relax_backend::rir::Block> = Vec::new();
+    let mut new_blocks: Vec<relax_backend::rir::BlockBuf> = Vec::new();
     let nb = f.blocks.len() as u32 + 1; // index of the first appended block (after block 0 is inserted)
-    let trap = |f: &mut Func, nbs: &mut Vec<relax_backend::rir::Block>, site: Sym| -> u32 {
+    let trap = |f: &mut Func, nbs: &mut Vec<relax_backend::rir::BlockBuf>, site: Sym| -> u32 {
         let v = f.vreg(Cls::I);
-        nbs.push(relax_backend::rir::Block { insts: vec![Inst::Addr(v, site), Inst::Call(Callee::Host(panic_site), vec![v], Vec::new())], pos: vec![pos0, pos0], term: Term::Unreachable, term_pos: pos0, count: -1.0 });
+        nbs.push(relax_backend::rir::BlockBuf { insts: vec![Inst::Addr(v, site), f.ops.call(Callee::Host(panic_site), [v], [])], pos: vec![pos0, pos0], term: Term::Unreachable, term_pos: pos0, count: -1.0 });
         nb + nbs.len() as u32 - 1
     };
     if has_frame {
@@ -2382,7 +2378,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         push0(&mut b0, Inst::ICmpI(Cond::Gt, false, c, rel, (SEG - STACK_LO) as i64));
         let t = trap(f, &mut new_blocks, site_stack);
         // the store of the new shadow sp happens in a continuation block
-        let cont = relax_backend::rir::Block { insts: vec![Inst::Store(relax_backend::rir::Mem::Int(8, false), t_ssp, 0, nsp)], pos: vec![pos0], term: Term::Jump(entry + 1), term_pos: pos0, count: -1.0 };
+        let cont = relax_backend::rir::BlockBuf { insts: vec![Inst::Store(relax_backend::rir::Mem::Int(8, false), t_ssp, 0, nsp)], pos: vec![pos0], term: Term::Jump(entry + 1), term_pos: pos0, count: -1.0 };
         new_blocks.push(cont);
         let cont_ix = nb + new_blocks.len() as u32 - 1;
         b0.term = Term::Branch(c, t, cont_ix);
@@ -2390,19 +2386,18 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         b0.term = Term::Jump(entry + 1);
     }
     // every block index shifts by one once block 0 is inserted
-    for b in f.blocks.iter_mut() {
-        b.term.map_succs(|t| t + 1);
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.term.map_succs(&mut f.ops, |t| t + 1);
     }
     // rewrite the blocks
-    let nblocks = f.blocks.len();
-    let mut out_blocks: Vec<relax_backend::rir::Block> = Vec::with_capacity(nblocks);
     let blocks = std::mem::take(&mut f.blocks);
-    for b in blocks {
+    f.blocks.push(b0);
+    for b in &blocks {
         let mut insts = Vec::with_capacity(b.insts.len() * 2);
         let mut pos = Vec::with_capacity(b.insts.len() * 2);
         let mut cache: HashMap<u32, VReg> = HashMap::new();
-        for (k, inst) in b.insts.into_iter().enumerate() {
-            let p = b.pos.get(k).copied().unwrap_or(pos0);
+        for (&inst, p) in b.insts.iter().zip(b.pos()) {
             let emit = |i: Inst, insts: &mut Vec<Inst>, pos: &mut Vec<u64>| {
                 insts.push(i);
                 pos.push(p);
@@ -2430,7 +2425,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                 (mv, off)
             };
             let mut defs: Vec<VReg> = Vec::new();
-            relax_backend::regalloc::for_defs(&inst, |d| defs.push(d));
+            relax_backend::regalloc::for_defs(&f.ops, &inst, |d| defs.push(d));
             match inst {
                 Inst::SlotAddr(d, s) => emit(Inst::IBinI(IOp::Add, U64, d, nsp, offs[s as usize] as i64), &mut insts, &mut pos),
                 Inst::Addr(d, sym) => {
@@ -2465,7 +2460,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                             emit(Inst::Load(relax_backend::rir::Mem::Int(8, false), lo, t_arena, (W_SSLO - W_ARENA) as i32), &mut insts, &mut pos);
                             emit(Inst::IBinI(IOp::Add, U64, d, lo, -(TLS_LEN as i64)), &mut insts, &mut pos);
                         }
-                        other => return Err(format!("{}: refers to {:?}, which a sandboxed module cannot reach", f.name, other)),
+                        other => return Err(format!("{}: refers to {:?}, which a sandboxed module cannot reach", f.name(), other)),
                     }
                 }
                 Inst::FnAddr(d, id) => {
@@ -2482,13 +2477,13 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                     } else {
                         let o = f.vreg(Cls::I);
                         let x = f.vreg(Cls::I);
-                        emit(Inst::Addr(o, tls_offset_sym(up, sym.id).map_err(|e| format!("{}: {}", f.name, e))?.plus(sym.off)), &mut insts, &mut pos);
+                        emit(Inst::Addr(o, tls_offset_sym(up, sym.id).map_err(|e| format!("{}: {}", f.name(), e))?.plus(sym.off)), &mut insts, &mut pos);
                         emit(Inst::IBin(IOp::Add, U64, x, lo, o), &mut insts, &mut pos);
                         emit(Inst::IBinI(IOp::Add, U64, d, x, -(TLS_LEN as i64)), &mut insts, &mut pos);
                     }
                 }
-                Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: vector gathers are not available to sandboxed code", f.name)),
-                Inst::VMaskLoad(..) | Inst::VMaskStore(..) => return Err(format!("{}: masked vector accesses are not available to sandboxed code", f.name)),
+                Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: vector gathers are not available to sandboxed code", f.name())),
+                Inst::VMaskLoad(..) | Inst::VMaskStore(..) => return Err(format!("{}: masked vector accesses are not available to sandboxed code", f.name())),
                 Inst::Load(mm, d, base, off) => {
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::Load(mm, d, b2, o2), &mut insts, &mut pos);
@@ -2505,7 +2500,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::VStore(b2, o2, src), &mut insts, &mut pos);
                 }
-                Inst::LoadX(..) | Inst::StoreX(..) | Inst::VLoadX(..) | Inst::VStoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name)),
+                Inst::LoadX(..) | Inst::StoreX(..) | Inst::VLoadX(..) | Inst::VStoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name())),
                 Inst::AtomicLoad(mm, o, d, a) => {
                     let (b2, _) = mask(f, &mut insts, &mut pos, &mut cache, a, 0);
                     emit(Inst::AtomicLoad(mm, o, d, b2), &mut insts, &mut pos);
@@ -2527,20 +2522,21 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                         let n = f.vreg(Cls::I);
                         let r = f.vreg(Cls::I);
                         emit(Inst::Iconst(n, len as i64), &mut insts, &mut pos);
-                        let s = host_sym(u, "rt:memcpy").ok_or_else(|| format!("{}: no sandboxed memcpy", f.name))?;
-                        emit(Inst::Call(Callee::Host(s), vec![dst, src, n], vec![r]), &mut insts, &mut pos);
+                        let s = host_sym(u, "rt:memcpy").ok_or_else(|| format!("{}: no sandboxed memcpy", f.name()))?;
+                        emit(f.ops.call(Callee::Host(s), [dst, src, n], [r]), &mut insts, &mut pos);
                     } else {
                         let (d2, _) = mask(f, &mut insts, &mut pos, &mut cache, dst, 0);
                         let (s2, _) = mask(f, &mut insts, &mut pos, &mut cache, src, 0);
                         emit(Inst::Copy(d2, s2, len), &mut insts, &mut pos);
                     }
                 }
-                Inst::Call(callee, mut args, rets) => {
+                _ if let Some(CallRef { callee, flags, args, rets }) = f.ops.as_call(&inst) => {
+                    let (from, mut args, rets) = (callee, args.to_vec(), rets.to_vec());
                     // the panic message and file name a twin hands the runtime (`panic_impl`:
                     // pointer, length, pointer, length, line, column) are module memory the host
                     // reads as text: each pointer masked into the window, each length cut to the
                     // bytes from there to the window's end and to PANIC_TEXT_MAX
-                    if let Callee::Host(s) = &callee {
+                    if let Callee::Host(s) = callee {
                         if matches!(u.syms.kind(s.id), Some(SymKind::Rt("panic_impl"))) && args.len() >= 4 {
                             for k in [0, 2] {
                                 let (text, len) = (args[k], args[k + 1]);
@@ -2561,9 +2557,9 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                     }
                     let callee = match callee {
                         // (black_box's block runs no instruction)
-                        Callee::Asm(b) if b.is_empty() => Callee::Asm(b),
-                        Callee::Asm(_) => return Err(format!("{}: inline assembly, which sandboxed code cannot run", f.name)),
-                        Callee::Part(_) => return Err(format!("{}: sandbox transform needs the body before outlining", f.name)),
+                        Callee::Asm(b) if f.ops.asm(b).is_empty() => Callee::Asm(b),
+                        Callee::Asm(_) => return Err(format!("{}: inline assembly, which sandboxed code cannot run", f.name())),
+                        Callee::Part(_) => return Err(format!("{}: sandbox transform needs the body before outlining", f.name())),
                         Callee::Fn(id) => Callee::Fn(call_target(up, id, &sandboxed, allow)?),
                         Callee::CFn(id, sig) => Callee::CFn(call_target(up, id, &sandboxed, allow)?, sig),
                         Callee::Indirect(v) => Callee::Indirect(mask_fn(&*up, f, &mut insts, &mut pos, p, v)),
@@ -2574,41 +2570,43 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                             Some(SymKind::Rt("cannot_unwind")) => {
                                 let v = f.vreg(Cls::I);
                                 emit(Inst::Addr(v, site_nounwind), &mut insts, &mut pos);
-                                emit(Inst::Call(Callee::Host(panic_site), vec![v], Vec::new()), &mut insts, &mut pos);
+                                emit(f.ops.call(Callee::Host(panic_site), [v], []), &mut insts, &mut pos);
                                 continue;
                             }
                             Some(SymKind::Rt(name)) => match rt_policy(name) {
                                 Some(None) => Callee::Host(s),
-                                Some(Some(_)) => Callee::Host(host_sym(u, &format!("rt:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name, name))?),
-                                None => return Err(format!("{}: calls the runtime's `{}`, which sandboxed code cannot use", f.name, name)),
+                                Some(Some(_)) => Callee::Host(host_sym(u, &format!("rt:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name(), name))?),
+                                None => return Err(format!("{}: calls the runtime's `{}`, which sandboxed code cannot use", f.name(), name)),
                             },
-                            other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name, other)),
+                            other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name(), other)),
                         },
                         Callee::CHost(s, sig) => {
                             let name = match u.syms.kind(s.id) {
                                 Some(SymKind::Foreign(n)) => n,
                                 Some(SymKind::Rt(n)) => n.to_string(),
-                                other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name, other)),
+                                other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name(), other)),
                             };
                             match c_policy(allow, &name) {
                                 Some(Some(("abort", _))) => {
                                     let v = f.vreg(Cls::I);
                                     emit(Inst::Addr(v, site_abort), &mut insts, &mut pos);
-                                    emit(Inst::Call(Callee::Host(panic_site), vec![v], Vec::new()), &mut insts, &mut pos);
+                                    emit(f.ops.call(Callee::Host(panic_site), [v], []), &mut insts, &mut pos);
                                     continue;
                                 }
-                                Some(Some(_)) => Callee::CHost(host_sym(u, &format!("c:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name, name))?, sig),
+                                Some(Some(_)) => Callee::CHost(host_sym(u, &format!("c:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name(), name))?, sig),
                                 Some(None) => Callee::CHost(s, sig),
-                                None => return Err(format!("{}: reaches the C function `{}`, which sandboxed code cannot call", f.name, name)),
+                                None => return Err(format!("{}: reaches the C function `{}`, which sandboxed code cannot call", f.name(), name)),
                             }
                         }
                     };
-                    emit(Inst::Call(callee, args, rets), &mut insts, &mut pos);
+                    // (`CALL_SRET` is a fact of the callee the lowering named)
+                    let flags = if matches!((from, callee), (Callee::Fn(a), Callee::Fn(b)) if a == b) { flags } else { 0 };
+                    emit(f.ops.call_with(callee, flags, &args, &rets), &mut insts, &mut pos);
                     cache.clear();
                 }
                 // the FP control register is the host thread's (rounding, flush-to-zero): a module
                 // may read it, not change it under the host
-                Inst::FpEnv(true, _) => return Err(format!("{}: writes the floating-point control register (_mm_setcsr / set_fpcr), which sandboxed code cannot", f.name)),
+                Inst::FpEnv(true, _) => return Err(format!("{}: writes the floating-point control register (_mm_setcsr / set_fpcr), which sandboxed code cannot", f.name())),
                 other => emit(other, &mut insts, &mut pos),
             }
             for d in defs {
@@ -2617,18 +2615,14 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         }
         // a return gives the shadow frame back
         if has_frame {
-            if let Term::Ret(_) = b.term {
+            if let any_ret!() = b.term {
                 insts.push(Inst::Store(relax_backend::rir::Mem::Int(8, false), t_ssp, 0, ssp0));
-                pos.push(b.term_pos);
+                pos.push(b.term_pos());
             }
         }
-        out_blocks.push(relax_backend::rir::Block { insts, pos, term: b.term, term_pos: b.term_pos, count: b.count });
+        f.blocks.push(relax_backend::rir::BlockBuf { insts, pos, term: b.term, term_pos: b.term_pos(), count: b.count() });
     }
-    let _ = nblocks;
-    // assemble: block 0, the rewritten blocks, then the made ones
-    f.blocks = Vec::with_capacity(out_blocks.len() + new_blocks.len() + 1);
-    f.blocks.push(b0);
-    f.blocks.extend(out_blocks);
+    // block 0, the rewritten blocks, then the made ones
     f.blocks.extend(new_blocks);
     f.slots.clear();
     // (a domain without fuel pays nothing per block: the meter's load and store of the thread's
@@ -2637,7 +2631,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         add_fuel(f, t_arena, site_fuel, panic_site, pos0, &costs);
     }
     with_sb(&*up, |s| s.refs.insert(twin_id, refs));
-    f.verify().map_err(|e| format!("{}: sandbox transform made invalid RIR: {}", f.name, e))?;
+    f.verify().map_err(|e| format!("{}: sandbox transform made invalid RIR: {}", f.name(), e))?;
     // the masks the transform added: common ones merged, loop-invariant ones hoisted. Under O1
     // alone (RELAX_O3=0, O2 pipeline), and always in a domain whose code never tiers up
     // (`Domain::clean_up`: the proc-macro world, whose macro calls of a warm start went 134 ->
@@ -2650,7 +2644,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         relax_backend::passes::simplify(options, f, None, true, true);
         relax_backend::passes::licm(options, f);
         relax_backend::passes::simplify(options, f, None, true, true);
-        f.verify().map_err(|e| format!("{}: sandbox clean-up made invalid RIR: {}", f.name, e))?;
+        f.verify().map_err(|e| format!("{}: sandbox clean-up made invalid RIR: {}", f.name(), e))?;
     }
     Ok(())
 }
@@ -2706,7 +2700,7 @@ fn mask_fn(u: &Unit, f: &mut Func, insts: &mut Vec<Inst>, pos: &mut Vec<u64>, p:
     }
     let target = f.vreg(Cls::I);
     let nc = host_sym(u, "rt:nc_fn").expect("rt_policy has nc_fn");
-    insts.push(Inst::Call(Callee::Host(nc), vec![t3], vec![target]));
+    insts.push(f.ops.call(Callee::Host(nc), [t3], [target]));
     pos.push(p);
     target
 }
@@ -2818,7 +2812,7 @@ unsafe fn fn_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>) -> Result<
 fn add_fuel(f: &mut Func, words: VReg, site: Sym, panic_site: Sym, pos0: u64, costs: &[i64]) {
     let trap_ix = f.blocks.len() as u32;
     let tv = f.vreg(Cls::I);
-    f.blocks.push(relax_backend::rir::Block { insts: vec![Inst::Addr(tv, site), Inst::Call(Callee::Host(panic_site), vec![tv], Vec::new())], pos: vec![pos0, pos0], term: Term::Unreachable, term_pos: pos0, count: -1.0 });
+    f.blocks.push(relax_backend::rir::BlockBuf { insts: vec![Inst::Addr(tv, site), f.ops.call(Callee::Host(panic_site), [tv], [])], pos: vec![pos0, pos0], term: Term::Unreachable, term_pos: pos0, count: -1.0 });
     for (k, &cost) in costs.iter().enumerate() {
         let b = k + 1; // block zero is the confinement prologue
         let t = f.vreg(Cls::I);
@@ -2833,9 +2827,9 @@ fn add_fuel(f: &mut Func, words: VReg, site: Sym, panic_site: Sym, pos0: u64, co
             Inst::Store(relax_backend::rir::Mem::Int(8, true), t, 0, v2),
             Inst::ICmpI(Cond::Lt, true, c, v2, 0),
         ];
-        let meter = relax_backend::rir::Block { pos: vec![pos0; insts.len()], insts, term: Term::Branch(c, trap_ix, cont_ix), term_pos: pos0, count: -1.0 };
-        let old = std::mem::replace(&mut f.blocks[b], meter);
-        f.blocks.push(old);
+        let meter = relax_backend::rir::BlockBuf { pos: vec![pos0; insts.len()], insts, term: Term::Branch(c, trap_ix, cont_ix), term_pos: pos0, count: -1.0 };
+        f.blocks.push(meter);
+        f.blocks.swap(b, cont_ix as usize);
     }
 }
 
@@ -2864,8 +2858,8 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
     transform(up, &mut f, id)?;
     // RELAX_SANDBOX_DUMP=<substring>: the transformed RIR of matching twins
     if let Some(pat) = sandbox_dump() {
-        if f.name.contains(pat) {
-            eprintln!("sandbox twin {} ({} insts):\n{}", f.name, relax_codegen::opt::inst_count(&f), f.dump());
+        if f.name().contains(pat) {
+            eprintln!("sandbox twin {} ({} insts):\n{}", f.name(), relax_codegen::opt::inst_count(&f), f.dump());
         }
     }
     Ok(f)
@@ -2874,12 +2868,15 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
 /// Rewrites a wrapper (host code)'s calls into sandboxed crates to their twins.
 pub unsafe fn redirect_wrapper(up: *mut Unit, f: &mut Func) -> bool {
     let mut changed = false;
-    for b in f.blocks.iter_mut() {
-        for i in b.insts.iter_mut() {
-            if let Inst::Call(Callee::Fn(id), _, _) = i {
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        for i in b.insts_mut().iter_mut() {
+            if let Some(CallRef { callee: Callee::Fn(id), .. }) = f.ops.as_call(i) {
                 let u = &*up;
-                if is_sandboxed_slot(u, *id) {
-                    *id = twin(up, *id);
+                if is_sandboxed_slot(u, id) {
+                    f.ops.set_callee(i, Callee::Fn(twin(up, id)));
+                    // (the twin writes its result where the wrapper's module lives, not as `CALL_SRET` tells the passes)
+                    f.ops.set_call_flags(i, 0);
                     changed = true;
                 }
             }

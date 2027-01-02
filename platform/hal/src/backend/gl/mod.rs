@@ -22,6 +22,7 @@ pub(crate) mod egl;
 mod frame;
 mod program;
 mod render;
+mod ring;
 pub mod surface;
 mod sys;
 mod timer;
@@ -29,7 +30,7 @@ mod timer;
 mod worker;
 
 use super::exec::{self, Gpu, PipeStatus};
-use super::{Backend, Pixels};
+use super::{Backend, WindowRead};
 use crate::buffers::{CmdView, PipelineBlob};
 use crate::glsl::GlslPipeline;
 use crate::ledger::{Charge, Kind, LedgerEntry, Pools};
@@ -37,6 +38,7 @@ use crate::session::*;
 use crate::table::SessionTable;
 use crate::types::*;
 use render::{Caps, Event, Mailbox, Queue, ReadFormat, Token};
+use makepad_lock_free::{ring, Consumer};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -195,6 +197,10 @@ pub struct GlBackend {
     badged: HashMap<u32, Option<Composed>>,
     /// the composed image the badge frame being encoded draws into
     compose: Option<Arc<TexObj>>,
+    /// The vectors of frames the render thread is done with, for the next frames.
+    frame_vecs: Consumer<frame::FrameVecs>,
+    /// The views of the pass last encoded, for the next one to fill.
+    pass_views: Vec<exec::PassView>,
     mailbox: Mailbox,
     /// video, audio, MIDI, camera, dialogs (`backend/linux/media`, `backend/android/media`)
     #[cfg(target_os = "linux")]
@@ -205,7 +211,7 @@ pub struct GlBackend {
 
 impl GlBackend {
     #[cfg(target_os = "linux")]
-    pub fn new(flags: u32, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+    pub fn new(flags: u32, wake: crate::doorbell::Doorbell, notify: crate::doorbell::Doorbell) -> Result<Self, String> {
         if flags & open_flags::OFFSCREEN_WINDOWS != 0 {
             return Self::with_source(wake, Box::new(surface::Offscreen), None);
         }
@@ -216,7 +222,7 @@ impl GlBackend {
 
     /// On a started X11/Wayland shell (the DRM/KMS direct shell presents through Vulkan only).
     #[cfg(target_os = "linux")]
-    pub fn on_shell(wake: Arc<dyn Fn() + Send + Sync>, shell: &'static super::linux::Shared) -> Result<Self, String> {
+    pub fn on_shell(wake: crate::doorbell::Doorbell, shell: &'static super::linux::Shared) -> Result<Self, String> {
         let mut backend = Self::with_source(wake, Box::new(super::linux::EglSurfaceSource(shell)), Some(shell))?;
         backend.info.flags |= info_flags::DISPLAY_CLOCK;
         if shell.client_chrome() { backend.info.flags |= info_flags::CLIENT_CHROME; }
@@ -226,13 +232,14 @@ impl GlBackend {
     }
 
     /// Windows of `shell` present through `source`; without a shell they're offscreen.
-    pub(crate) fn with_source(wake: Arc<dyn Fn() + Send + Sync>, source: Box<dyn surface::EglSurfaceSource>, shell: Option<ShellRef>) -> Result<Self, String> {
+    pub(crate) fn with_source(wake: crate::doorbell::Doorbell, source: Box<dyn surface::EglSurfaceSource>, shell: Option<ShellRef>) -> Result<Self, String> {
         let mailbox = Mailbox::new(wake);
         let pools = Arc::new(Pools::default());
         let (tex_keys, tex_recycled) = KeyPool::new();
         let (buf_keys, buf_recycled) = KeyPool::new();
         let (prog_keys, prog_recycled) = KeyPool::new();
-        let (queue, caps, thread) = render::start(source, mailbox.clone(), pools.clone(), tex_recycled, buf_recycled, prog_recycled)?;
+        let (spare_vecs, frame_vecs) = ring(frame::FRAME_VECS_KEPT);
+        let (queue, caps, thread) = render::start(source, mailbox.clone(), pools.clone(), tex_recycled, buf_recycled, prog_recycled, spare_vecs)?;
         // offscreen too: a badge layer is composed into the retained image's copy either way
         let mut info = HalInfo { backend: backend_id::GL, dialect: dialect::GLSL, formats: caps.formats, msaa: 1, dpi: 1.0,
             flags: info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS | info_flags::PARTIAL_REPAINT | info_flags::SHADER_CONST_TABLE
@@ -241,10 +248,16 @@ impl GlBackend {
             max_texture: caps.max_texture, max_window: [caps.max_texture; 2],
             device_kind: if caps.software { device_kind::SOFTWARE } else { device_kind::UNKNOWN }, ..Default::default() };
         info.set_device_name(&caps.renderer);
+        // GL doesn't say how much memory the device has. An Android GPU shares the RAM: half of it,
+        // as Vulkan's unified devices count theirs. A desktop's may have its own, so it stays unknown.
+        #[cfg(target_os = "android")]
+        if let Some(ram) = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| ram_bytes(&text)) {
+            crate::gpu_limits::set_gpu_working_set_bytes(ram / 2);
+        }
         if super::log_enabled() { eprintln!("[hal-gl] {} offscreen={} software={}", caps.renderer, shell.is_none(), caps.software); }
         Ok(Self { shell, info, caps, queue, thread: Some(thread), tex_keys, buf_keys, prog_keys, pools,
             tex: SessionTable::default(), buf: SessionTable::default(), pipe: SessionTable::default(), programs: HashMap::new(), win: SessionTable::default(), damage_base: HashMap::new(),
-            aliases: HashMap::new(), pick_pending: HashSet::new(), badged: HashMap::new(), compose: None,
+            aliases: HashMap::new(), pick_pending: HashSet::new(), badged: HashMap::new(), compose: None, frame_vecs, pass_views: Vec::new(),
             mailbox, media: Default::default() })
     }
 
@@ -264,6 +277,7 @@ impl GlBackend {
             queue.push_urgent(move |r| { r.ctx.close_all(); let _ = done.send(()); });
             // before the first frame there's no surface to let go of, while the render thread may be compiling
             if queue.surfaces.load(Ordering::SeqCst) == 0 { return; }
+            crate::may_wait();
             if released.recv_timeout(std::time::Duration::from_secs(1)).is_err() {
                 eprintln!("[hal-gl] the render thread didn't let go of the window within a second");
             }
@@ -399,16 +413,16 @@ impl GlBackend {
         }
     }
 
-    /// The host's synchronous read of a window's newest frame (automation); never on a shell thread.
-    fn host_window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
+    /// The host's read of a window's newest frame (automation), answered by the render thread.
+    fn begin_host_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
         let s = world.session_mut(sid)?;
         let id = window.or_else(|| s.windows.keys_of(sid).into_iter().next())?;
         let t = self.window_image(s, id)?;
         if !matches!(t.desc.format, format::BGRA8 | format::RGBA8) { return None; }
         let read = ReadFormat::of(&t).ok()?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        self.queue.push(move |r| { let _ = reply.send(r.read_now(t.key, read)); });
-        rx.recv().ok().flatten()
+        self.queue.push(move |r| r.read_host(t.key, read, reply));
+        Some(WindowRead::Pending(rx))
     }
 }
 
@@ -461,7 +475,7 @@ impl Backend for GlBackend {
         world.to_session(sid, |q| q.gl_share(display, config, context));
     }
     fn session_closed(&mut self, world: &mut World, sid: u32) {
-        self.media.session_closed(sid);
+        world.entry_changes.extend(self.media.session_closed(sid));
         self.queue.push(move |r| {
             r.take_upload_ns(sid);
             r.ctx.close_session(sid);
@@ -479,8 +493,9 @@ impl Backend for GlBackend {
         #[cfg(target_os = "linux")]
         if let Some(shell) = self.shell { shell.session_closed(sid); }
     }
-    fn window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
-        self.host_window_pixels(world, sid, window)
+    fn deliver(&mut self, world: &mut World) { self.drain(world); }
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
+        self.begin_host_read(world, sid, window)
     }
     /// The process ends next: the render thread (the one GL context) runs what was queued,
     /// finishes the GPU's work (`Renderer::drop`) and is joined.
@@ -491,6 +506,7 @@ impl GlBackend {
     fn stop(&mut self) {
         self.queue.push(|r| r.exit());
         if let Some(thread) = self.thread.take() {
+            crate::may_wait();
             if thread.join().is_err() { eprintln!("[hal-gl] the render thread panicked"); }
         }
     }
@@ -839,9 +855,23 @@ fn window_row(id: Id, desc: &TextureObj, now: u64, frame: u64) -> LedgerEntry {
 /// The window image is counted; the EGL surface it is drawn to has buffers GL gives no size for.
 const WINDOW_NOTE: &str = "the EGL surface's buffers: the API reports no size";
 
+/// The machine's memory in bytes, from the text of `/proc/meminfo`.
+#[cfg(any(test, target_os = "android"))]
+fn ram_bytes(meminfo: &str) -> Option<u64> {
+    let total = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    total.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()?.checked_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::KeyPool;
+    use super::{ram_bytes, KeyPool};
+
+    #[test]
+    fn ram_is_read_from_meminfo() {
+        assert_eq!(ram_bytes("MemTotal:        3906252 kB\nMemFree:          120000 kB\n"), Some(3_906_252 * 1024));
+        assert_eq!(ram_bytes("MemFree: 120000 kB\n"), None);
+        assert_eq!(ram_bytes("MemTotal: lots kB\n"), None);
+    }
 
     #[test]
     fn key_pool_recycles_bounded() {

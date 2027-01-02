@@ -1,5 +1,7 @@
 //! Pure-Rust DHCPv4 client state machine (RFC 2131 / RFC 2132, `#![forbid(unsafe_code)]`, sans-IO).
 
+use alloc::{vec, vec::Vec};
+
 pub const DHCP_SERVER_PORT: u16 = 67;
 pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const DHCP_MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
@@ -26,6 +28,10 @@ const OPT_CLIENT_ID: u8 = 61;
 const OPT_END: u8 = 255;
 
 const BROADCAST_IP: [u8; 4] = [255, 255, 255, 255];
+/// The soonest renewal: a server that names less would have the client ask without a pause.
+const MIN_T1_SECS: u32 = 30;
+/// How often a known address is asked for again before the client starts over.
+const REBOOT_TRIES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhcpState {
@@ -35,6 +41,8 @@ pub enum DhcpState {
     Bound,
     Renewing,
     Rebinding,
+    /// Asks whether the address of an earlier lease still holds on this link (INIT-REBOOT).
+    Rebooting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +110,20 @@ impl DhcpClient {
         self.retries = 0;
         self.retry_at_ms = now_ms;
         self.xid = self.xid.wrapping_add(1);
+    }
+
+    /// The link came back, perhaps on another network: asks for the leased address again. The
+    /// lease holds until a server refuses it or none answers.
+    pub fn reboot(&mut self, now_ms: u64, xid: u32) {
+        if self.lease.is_none() {
+            self.reset_to_init(now_ms);
+        } else {
+            self.state = DhcpState::Rebooting;
+            self.offered = None;
+            self.retries = 0;
+            self.retry_at_ms = now_ms;
+        }
+        self.xid = xid;
     }
 
     /// Advances DHCP timers (`DISCOVER` backoff 1..16s, `T1` unicast RENEW, `T2` broadcast REBIND).
@@ -185,6 +207,19 @@ impl DhcpClient {
                 self.retry_at_ms = now_ms.saturating_add(wait);
                 Some((BROADCAST_IP, self.build_request_renew(&lease, true)))
             }
+            DhcpState::Rebooting => {
+                if now_ms < self.retry_at_ms {
+                    return None;
+                }
+                let held = self.lease.filter(|l| now_ms < l.bound_at_ms.saturating_add(u64::from(l.lease_secs) * 1000));
+                let Some(lease) = held.filter(|_| self.retries < REBOOT_TRIES) else {
+                    self.reset_to_init(now_ms);
+                    return self.poll(now_ms);
+                };
+                self.retry_at_ms = now_ms.saturating_add(Self::backoff_ms(self.retries));
+                self.retries += 1;
+                Some((BROADCAST_IP, self.build_request_reboot(&lease)))
+            }
         }
     }
 
@@ -195,7 +230,7 @@ impl DhcpClient {
         let parsed = parse_dhcp_reply(payload, self.xid, &self.mac)?;
         match (self.state, parsed.msg_type) {
             (DhcpState::Selecting, DHCP_MSG_OFFER) => {
-                if parsed.yiaddr == [0; 4] || parsed.server_id == [0; 4] {
+                if !is_host_address(parsed.yiaddr) || parsed.server_id == [0; 4] {
                     return None;
                 }
                 self.offered = Some(parsed.into_lease(now_ms));
@@ -204,8 +239,8 @@ impl DhcpClient {
                 self.retry_at_ms = now_ms;
                 None
             }
-            (DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding, DHCP_MSG_ACK) => {
-                if parsed.yiaddr == [0; 4] {
+            (DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding | DhcpState::Rebooting, DHCP_MSG_ACK) => {
+                if !is_host_address(parsed.yiaddr) {
                     return None;
                 }
                 let mut lease = parsed.into_lease(now_ms);
@@ -221,7 +256,7 @@ impl DhcpClient {
                 self.retries = 0;
                 Some(lease)
             }
-            (DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding, DHCP_MSG_NAK) => {
+            (DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding | DhcpState::Rebooting, DHCP_MSG_NAK) => {
                 self.reset_to_init(now_ms);
                 None
             }
@@ -281,6 +316,15 @@ impl DhcpClient {
         Self::finish_packet(p)
     }
 
+    /// No server identifier: every server may answer (RFC 2131 4.3.2).
+    fn build_request_reboot(&self, lease: &DhcpLease) -> Vec<u8> {
+        let mut p = self.build_base([0; 4], true);
+        self.push_common_options(&mut p, DHCP_MSG_REQUEST);
+        p.extend_from_slice(&[OPT_REQUESTED_IP, 4]);
+        p.extend_from_slice(&lease.ip);
+        Self::finish_packet(p)
+    }
+
     fn build_request_renew(&self, lease: &DhcpLease, broadcast: bool) -> Vec<u8> {
         let mut p = self.build_base(lease.ip, broadcast);
         self.push_common_options(&mut p, DHCP_MSG_REQUEST);
@@ -306,7 +350,7 @@ struct ParsedReply {
 impl ParsedReply {
     fn into_lease(self, now_ms: u64) -> DhcpLease {
         let lease_secs = self.lease_secs.max(60);
-        let t1_secs = self.t1_secs.unwrap_or(lease_secs / 2).min(lease_secs);
+        let t1_secs = self.t1_secs.unwrap_or(lease_secs / 2).clamp(MIN_T1_SECS, lease_secs);
         let t2_secs = self.t2_secs.unwrap_or(lease_secs.saturating_mul(7) / 8).clamp(t1_secs, lease_secs);
         let subnet_mask = if self.subnet_mask == [0; 4] { [255, 255, 255, 0] } else { self.subnet_mask };
         DhcpLease {
@@ -323,6 +367,20 @@ impl ParsedReply {
             t2_secs,
             bound_at_ms: now_ms,
         }
+    }
+}
+
+/// Whether a machine can have `ip`: not this network, loopback, multicast, reserved or broadcast.
+fn is_host_address(ip: [u8; 4]) -> bool {
+    !matches!(ip[0], 0 | 127 | 224..)
+}
+
+/// Adds the addresses of one option to those of earlier ones, as many as there is room for.
+fn add_addresses(list: &mut [[u8; 4]; 2], count: &mut usize, val: &[u8]) {
+    let (addresses, _) = val.as_chunks::<4>();
+    for (slot, address) in list.iter_mut().skip(*count).zip(addresses) {
+        *slot = *address;
+        *count += 1;
     }
 }
 
@@ -377,18 +435,8 @@ fn parse_dhcp_reply(pkt: &[u8], expected_xid: u32, expected_mac: &[u8; 6]) -> Op
             OPT_LEASE_TIME if len == 4 => reply.lease_secs = u32::from_be_bytes(val.try_into().unwrap()),
             OPT_RENEWAL_T1 if len == 4 => reply.t1_secs = Some(u32::from_be_bytes(val.try_into().unwrap())),
             OPT_REBIND_T2 if len == 4 => reply.t2_secs = Some(u32::from_be_bytes(val.try_into().unwrap())),
-            OPT_DNS if len >= 4 && len % 4 == 0 => {
-                for chunk in val.chunks_exact(4).take(2) {
-                    reply.dns[reply.dns_count].copy_from_slice(chunk);
-                    reply.dns_count += 1;
-                }
-            }
-            OPT_NTP if len >= 4 && len % 4 == 0 => {
-                for chunk in val.chunks_exact(4).take(2) {
-                    reply.ntp[reply.ntp_count].copy_from_slice(chunk);
-                    reply.ntp_count += 1;
-                }
-            }
+            OPT_DNS if len % 4 == 0 => add_addresses(&mut reply.dns, &mut reply.dns_count, val),
+            OPT_NTP if len % 4 == 0 => add_addresses(&mut reply.ntp, &mut reply.ntp_count, val),
             _ => {}
         }
     }
@@ -495,5 +543,82 @@ mod tests {
         assert_eq!(redisc_dst, BROADCAST_IP);
         assert_eq!(redisc[242], DHCP_MSG_DISCOVER);
         assert_eq!(client.state(), DhcpState::Selecting);
+    }
+
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
+    const SERVER: [u8; 4] = [192, 0, 2, 1];
+
+    fn reply(client: &DhcpClient, ip: [u8; 4], kind: u8, t1: Option<u32>) -> Vec<u8> {
+        build_server_pkt(client.xid(), MAC, ip, kind, SERVER, 120, t1, None)
+    }
+
+    fn bound(ip: [u8; 4]) -> DhcpClient {
+        let mut client = DhcpClient::new(MAC, 5);
+        client.poll(0);
+        client.on_packet(&reply(&client, ip, DHCP_MSG_OFFER, None), 0);
+        client.on_packet(&reply(&client, ip, DHCP_MSG_ACK, None), 0).unwrap();
+        client
+    }
+
+    #[test]
+    fn repeated_address_options_fill_two_slots_and_no_more() {
+        let client = DhcpClient::new(MAC, 5);
+        let mut p = reply(&client, [192, 0, 2, 50], DHCP_MSG_ACK, None);
+        p.pop();
+        for i in 0..3 {
+            p.extend_from_slice(&[OPT_DNS, 8, 8, 8, 8, i, 8, 8, 4, i, OPT_NTP, 4, 10, 0, 0, i, OPT_DNS, 0]);
+        }
+        p.push(OPT_END);
+        let parsed = parse_dhcp_reply(&p, 5, &MAC).unwrap();
+        assert_eq!((parsed.dns_count, parsed.dns), (2, [[1, 1, 1, 1], [9, 9, 9, 9]]));
+        assert_eq!((parsed.ntp_count, parsed.ntp), (2, [[162, 159, 200, 1], [162, 159, 200, 123]]));
+        // One address each, over two options.
+        let (mut list, mut count) = ([[0; 4]; 2], 0);
+        add_addresses(&mut list, &mut count, &[1, 2, 3, 4]);
+        add_addresses(&mut list, &mut count, &[5, 6, 7, 8, 9, 9, 9, 9]);
+        assert_eq!((count, list), (2, [[1, 2, 3, 4], [5, 6, 7, 8]]));
+    }
+
+    #[test]
+    fn leases_need_a_host_address_and_a_pause_before_renewal() {
+        for ip in [[0; 4], [127, 0, 0, 1], [224, 0, 0, 1], [255; 4]] {
+            let mut client = DhcpClient::new(MAC, 5);
+            client.poll(0);
+            client.on_packet(&reply(&client, ip, DHCP_MSG_OFFER, None), 0);
+            assert_eq!(client.state(), DhcpState::Selecting, "{ip:?}");
+        }
+        let mut client = DhcpClient::new(MAC, 5);
+        client.poll(0);
+        client.on_packet(&reply(&client, [192, 0, 2, 50], DHCP_MSG_OFFER, Some(0)), 0);
+        let lease = client.on_packet(&reply(&client, [192, 0, 2, 50], DHCP_MSG_ACK, Some(0)), 0).unwrap();
+        assert_eq!(lease.t1_secs, MIN_T1_SECS);
+        // Nobody renews it: at its end the client has no address any more.
+        while client.lease().is_some() { client.poll(lease.bound_at_ms + 120_000); }
+        assert_eq!(client.state(), DhcpState::Selecting);
+    }
+
+    #[test]
+    fn a_link_that_returns_asks_for_the_same_address() {
+        let ip = [192, 0, 2, 50];
+        let mut client = bound(ip);
+        client.reboot(1000, 77);
+        let (dst, request) = client.poll(1000).unwrap();
+        assert_eq!((dst, &request[4..8], &request[12..16]), (BROADCAST_IP, &77u32.to_be_bytes()[..], &[0; 4][..]));
+        assert!(request.windows(6).any(|w| w == [OPT_REQUESTED_IP, 4, 192, 0, 2, 50]));
+        assert!(!request.windows(6).any(|w| w == [OPT_SERVER_ID, 4, 192, 0, 2, 1]));
+        assert!(client.lease().is_some(), "connections live on while the server is asked");
+        assert_eq!(client.on_packet(&reply(&client, ip, DHCP_MSG_ACK, None), 1100).unwrap().ip, ip);
+        assert_eq!(client.state(), DhcpState::Bound);
+
+        // Another network: its server refuses, or nobody answers.
+        client.reboot(2000, 78);
+        client.poll(2000);
+        client.on_packet(&reply(&client, [0; 4], DHCP_MSG_NAK, None), 2001);
+        assert_eq!((client.state(), client.lease()), (DhcpState::Init, None));
+        let mut client = bound(ip);
+        client.reboot(0, 79);
+        assert_eq!([0, 1000, 3000].map(|at| client.poll(at).unwrap().1[242]), [DHCP_MSG_REQUEST; 3]);
+        assert_eq!(client.poll(7000).unwrap().1[242], DHCP_MSG_DISCOVER);
+        assert!(client.lease().is_none());
     }
 }

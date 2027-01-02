@@ -382,7 +382,7 @@ impl ScriptHeap {
                 work.push(data.proto);
                 for (key, entry) in data.map.iter() {
                     work.push(*key);
-                    work.push(entry.value);
+                    work.push(*entry);
                 }
                 for kv in data.vec.iter() {
                     work.push(kv.key);

@@ -1554,10 +1554,14 @@ pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Op
 /// Deprecated items named in item signatures (rustc stability `visit_path` of the types and bounds).
 pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
-    for i in 0..prog.defs.len() {
+    let defs: Vec<usize> = (0..prog.defs.len()).filter(|&i| {
         let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
-        if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::AssocConst | DefKind::Static) { continue; }
+        own.get(d.krate as usize).copied().unwrap_or(false) && lint::in_files(files, d.file)
+            && matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::AssocConst | DefKind::Static)
+    }).collect();
+    let runs: Vec<&[usize]> = defs.chunks(256).collect();
+    lint::par_each(&runs, |run| for &i in *run {
+        let d = prog.defs[i];
         let ast = &prog.files[d.file as usize].ast;
         let item = *ast.item(d.item);
         let mut c = crate::lint_nonlocal::Paths { prog, tcx, file: d.file, module: d.scope, ast, params: Vec::new(), out: Vec::new() };
@@ -1582,7 +1586,7 @@ pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], fil
                 lint::emit(prog, DefId(i as u32), if future { &crate::lint_late::DEPRECATED_IN_FUTURE } else { &crate::lint_late::DEPRECATED }, d.file, pos, &msg);
             }
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------- invalid_value (rustc_lint builtin.rs InvalidValue)

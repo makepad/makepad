@@ -110,7 +110,7 @@ enum Event {
     Datagram(SocketAddr, Vec<u8>),
     Servers(Vec<SocketAddr>),
     Knock(WaitEnd),
-    Status(Vec<u8>, Option<Arc<LoadedBundle>>),
+    Status(Vec<u8>, [Option<Arc<LoadedBundle>>; 2]),
 }
 
 #[derive(Clone)]
@@ -156,9 +156,10 @@ impl RtcHost {
         let (ask_status, asked) = mpsc::sync_channel::<()>(1);
         let bundle_host = host;
         thread("web link bundle", Box::new(move || while asked.recv().is_ok() {
-            let status = bundle_host.status();
+            // The page is on HTTPS: it says nothing of threads, and picks from both.
+            let status = bundle_host.status(true);
             let json = status.to_value(&bundle_host).to_json().into_bytes();
-            if events.send(Event::Status(json, status.bundle)).is_err() { return }
+            if events.send(Event::Status(json, [status.bundle, status.threaded])).is_err() { return }
         }))?;
         let mut worker = Worker {
             identity: ServerIdentity::generate()?, key: Arc::new(DeviceKey::generate()?), socket, epoch: Instant::now(), config, app,
@@ -253,7 +254,7 @@ struct Linked {
     told: Vec<u8>,
     status_at: u64,
     gets: VecDeque<(u32, BundleEncoding, [u8; 32])>,
-    /// The archive last told of, and the one before: a download may still be of that.
+    /// The archives last told of, and those before: a download may still be of one.
     bundles: Vec<Arc<LoadedBundle>>,
     session: Option<(LinkOut, Box<dyn Session>)>,
     /// The send buffer's room with nothing in it, and the bytes of the last live message.
@@ -384,16 +385,16 @@ impl Worker {
                     }
                 }
             }
-            Event::Status(json, bundle) => {
+            Event::Status(json, bundles) => {
                 self.status_out = false;
                 let now = self.now();
                 for viewer in &mut self.viewers {
                     let Stage::Linked(linked) = &mut viewer.stage else { continue };
                     linked.status_at = now + if linked.session.is_some() { 5_000 } else { 400 };
-                    if let Some(bundle) = &bundle {
-                        if !linked.bundles.first().is_some_and(|told| told.manifest.sha256 == bundle.manifest.sha256) {
+                    for bundle in bundles.iter().flatten() {
+                        if !linked.bundles.iter().any(|told| told.manifest.sha256 == bundle.manifest.sha256) {
                             linked.bundles.insert(0, bundle.clone());
-                            linked.bundles.truncate(2);
+                            linked.bundles.truncate(4);
                         }
                     }
                     if linked.told != json { linked.status = Some(json.clone()); }

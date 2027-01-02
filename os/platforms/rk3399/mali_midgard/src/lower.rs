@@ -3,7 +3,8 @@
 //!
 //! Lowers vertex and fragment entries created by `makepad_shader::shader_ir_draw::build_sass_entries`
 //! into scalar virtual-register [`MirProg`] streams, then packs them via [`crate::pack::pack_program`]
-//! into 128-bit ARM Midgard VLIW machine code for Mali-T860 MP4.
+//! into 128-bit ARM Midgard VLIW machine code for Mali-T860 MP4. "The spec" in this file is
+//! `docs/hw-specs/rk3399-mali-t860-midgard.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use makepad_shader::shader_ir_draw::{
 use makepad_shader::shader_output::TextureType;
 
 use crate::isa::{f16_to_f32, f32_to_f16, AluOp, AluUnit, OutMod, SrcMod, TexOp, VaryInterp};
-use crate::pack::{pack_program, Label, MirOp, MirPrecision, MirProg, PackedStage, VReg};
+use crate::pack::{pack_program, Label, MirOp, MirPrecision, MirProg, PackedAttribute, PackedFormat, PackedStage, VReg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -28,6 +29,7 @@ pub struct CompiledMidgardDraw {
     pub vertex: PackedStage,
     pub fragment: PackedStage,
     pub varyings: Vec<(u16, u8, VaryInterp, bool)>,
+    pub packed_attributes: Vec<PackedAttribute>,
 }
 
 /// Compile both `vertex` and `fragment` stages of an IR module prepared by `build_sass_entries`.
@@ -39,7 +41,7 @@ pub fn compile_draw(ir: &IrModule, info: &SassDrawInfo) -> Result<CompiledMidgar
     let varyings = crate::opt::eliminate_dead_varyings(&mut vs, &mut fs);
     let vertex = pack_program(&vs).map_err(|e| format!("Midgard vertex stage: {e}"))?;
     let fragment = pack_program(&fs).map_err(|e| format!("Midgard fragment stage: {e}"))?;
-    Ok(CompiledMidgardDraw { vertex, fragment, varyings })
+    Ok(CompiledMidgardDraw { vertex, fragment, varyings, packed_attributes: vs.packed_attributes })
 }
 
 /// Compile one draw stage (`Vertex` or `Fragment`) into packed Midgard VLIW machine code.
@@ -77,8 +79,8 @@ enum Place {
     /// Lazy uniform view starting at byte offset `base_byte` inside `cbuf0`.
     /// Read on-demand so unread `DrawPassUniforms` / `DrawListUniforms` fields cost zero regs!
     Uniform { base_byte: u32, ty: TyId },
-    /// Swizzled / projected subset of another place.
-    Parts(Vec<Place>),
+    /// A non-contiguous set of uniform byte offsets.
+    UniformSwizzle(Vec<u32>),
     /// Dynamic runtime array/vector element selection.
     Indexed(Vec<VReg>, VReg),
 }
@@ -101,6 +103,39 @@ const IF_CONV_MAX_EXPRS: usize = 160;
 const IF_CONV_MAX_SELECT_LANES: usize = 64;
 const IF_CONV_MAX_EXPENSIVE_OPS: usize = 2;
 
+/// The globals with exactly one assignment, whole or in part, in the entry's body.
+fn globals_assigned_once(f: &IrFunction) -> Vec<u32> {
+    fn walk(f: &IrFunction, stmts: &[Stmt], count: &mut BTreeMap<u32, usize>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign(a, _) | Stmt::CompoundAssign(a, _, _) => {
+                    let mut id = *a;
+                    loop {
+                        id = match f.exprs[id as usize].kind {
+                            ExprKind::Global(g) => {
+                                *count.entry(g).or_default() += 1;
+                                break;
+                            }
+                            ExprKind::Deref(x) | ExprKind::AddrOf(x) | ExprKind::Field(x, _)
+                            | ExprKind::Swizzle(x, ..) | ExprKind::Index(x, _) => x,
+                            _ => break,
+                        }
+                    }
+                }
+                Stmt::If(_, t, e) => {
+                    walk(f, t, count);
+                    walk(f, e, count);
+                }
+                Stmt::For(_, _, _, body) | Stmt::Loop(body) => walk(f, body, count),
+                _ => {}
+            }
+        }
+    }
+    let mut count = BTreeMap::new();
+    walk(f, &f.body, &mut count);
+    count.into_iter().filter(|&(_, n)| n == 1).map(|(g, _)| g).collect()
+}
+
 fn local_root(f: &IrFunction, mut id: ExprId) -> Option<LocalId> {
     loop {
         id = match f.exprs[id as usize].kind {
@@ -120,6 +155,7 @@ struct Diamond<'a> {
     statements: usize,
     expressions: usize,
     expensive: usize,
+    variable_curves: usize,
 }
 
 impl Diamond<'_> {
@@ -153,9 +189,13 @@ impl Diamond<'_> {
                 ExprKind::Call(..) | ExprKind::Sample(_) | ExprKind::TexLoad(..)
                 | ExprKind::DepthClip(..) | ExprKind::Error | ExprKind::Range(..) => return None,
                 ExprKind::Binary(BinOp::Div | BinOp::Rem, _, b) if !self.safe_divisor(*b) => return None,
-                ExprKind::Builtin(b, _) => {
+                ExprKind::Builtin(b, args) => {
                     use Builtin::*;
                     if !b.speculatable() || matches!(b, Dpdx | Dpdy) { return None; }
+                    if *b == Smoothstep && args.iter().take(2)
+                        .any(|&a| !matches!(self.f.exprs[a as usize].kind, ExprKind::Lit(_))) {
+                        self.variable_curves += 1;
+                    }
                     if matches!(b, Sin | Cos | Tan | Sinh | Cosh | Tanh | Asin | Acos | Atan
                         | Atan2 | Exp | Exp2 | Log | Log2 | Pow | Sqrt | InverseSqrt | Length
                         | Distance | Normalize) {
@@ -173,6 +213,30 @@ impl Diamond<'_> {
     fn join_width(&self) -> usize {
         self.written.difference(&self.declared)
             .map(|&l| flat_len(self.m, self.f.locals[l as usize].ty)).sum()
+    }
+
+    fn arms(&mut self, then_b: &[Stmt], else_b: &[Stmt], depth: u32) -> Option<()> {
+        let (curves, lookups) = (self.variable_curves, self.expensive);
+        self.block(then_b, depth)?;
+        self.block(else_b, depth)?;
+        // Keep a direct exit around a pair of distance or angle lookups,
+        // or a band bounded by two variable-edge smoothsteps.
+        if self.variable_curves - curves < 2 && self.expensive - lookups < 2 {
+            return Some(());
+        }
+        if [then_b, else_b].into_iter().any(|arm| {
+            let [Stmt::Assign(_, rhs)] = arm else { return false };
+            let direct = |id: ExprId| matches!(self.f.exprs[id as usize].kind,
+                ExprKind::Lit(_) | ExprKind::Local(_) | ExprKind::Param(_)
+                | ExprKind::Global(_) | ExprKind::EntryIn(_));
+            match &self.f.exprs[*rhs as usize].kind {
+                ExprKind::Construct(args) => args.iter().copied().all(direct),
+                _ => direct(*rhs),
+            }
+        }) {
+            return None;
+        }
+        Some(())
     }
 
     fn block(&mut self, stmts: &[Stmt], depth: u32) -> Option<()> {
@@ -195,8 +259,7 @@ impl Diamond<'_> {
                     // in the outer arm still contributes lanes at the inner join.
                     let mut declared = core::mem::take(&mut self.declared);
                     let mut written = core::mem::take(&mut self.written);
-                    self.block(t, depth + 1)?;
-                    self.block(e, depth + 1)?;
+                    self.arms(t, e, depth + 1)?;
                     if self.join_width() > IF_CONV_MAX_SELECT_LANES { return None; }
                     declared.append(&mut self.declared);
                     written.append(&mut self.written);
@@ -214,9 +277,8 @@ fn can_if_convert_if(f: &IrFunction, m: &IrModule, then_b: &[Stmt], else_b: &[St
     -> Option<BTreeSet<LocalId>>
 {
     let mut d = Diamond { f, m, declared: BTreeSet::new(), written: BTreeSet::new(),
-        statements: 0, expressions: 0, expensive: 0 };
-    d.block(then_b, depth)?;
-    d.block(else_b, depth)?;
+        statements: 0, expressions: 0, expensive: 0, variable_curves: 0 };
+    d.arms(then_b, else_b, depth)?;
     if d.join_width() > IF_CONV_MAX_SELECT_LANES { return None; }
     d.written.retain(|l| !d.declared.contains(l));
     Some(d.written)
@@ -277,12 +339,14 @@ struct Lower<'a> {
     pinned_vregs: BTreeSet<VReg>,
     if_conv_depth: u32,
     globals: Vec<Option<Place>>,
+    /// Vertex stage: registers holding a whole record word, by `(stream, word)`.
+    attr_words: BTreeMap<VReg, (u8, u16)>,
+    /// Registers of globals with one assignment in the whole entry: a copy stays what it copied.
+    assigned_once: BTreeSet<VReg>,
     /// Vertex stage: `(addr, vreg, prec)` collected for `ST_VARY_32` / `ST_VARY_16` epilogue.
     vs_stores: Vec<(u32, VReg, MirPrecision)>,
     /// Fragment stage: `(addr, vreg)` collected for `FragWriteOut` (`r0.xyzw`) epilogue.
     fs_outputs: Vec<(u32, VReg)>,
-    /// Map from texture global ID -> `(texture_slot, sampler_slot)`.
-    tex_slots: BTreeMap<u32, (u16, u16)>,
     /// Map from texture global ID -> `cbuf0` byte offset of `(width, height)` f32 pair.
     tex_sizes: BTreeMap<u32, u32>,
     /// Active loop break/continue labels stack.
@@ -303,10 +367,6 @@ pub fn lower_stage(
         return Err("Midgard stage entry must be parameterless void".into());
     }
 
-    let mut tex_slots = BTreeMap::new();
-    for (idx, t) in info.textures.iter().enumerate() {
-        tex_slots.insert(t.global, (idx as u16, idx as u16));
-    }
     let mut tex_sizes = BTreeMap::new();
     for &(tex_idx, byte_off) in &info.tex_sizes {
         if let Some(t) = info.textures.get(tex_idx as usize) {
@@ -326,9 +386,10 @@ pub fn lower_stage(
         pinned_vregs: BTreeSet::new(),
         if_conv_depth: 0,
         globals: Vec::with_capacity(m.globals.len()),
+        attr_words: BTreeMap::new(),
+        assigned_once: BTreeSet::new(),
         vs_stores: Vec::new(),
         fs_outputs: Vec::new(),
-        tex_slots,
         tex_sizes,
         loops: Vec::new(),
         epilogue_lbl: None,
@@ -382,11 +443,15 @@ impl<'a> Lower<'a> {
     }
 
     fn mov(&mut self, dst: VReg, src: VReg) {
+        match self.attr_words.get(&src) {
+            Some(&word) if self.assigned_once.contains(&dst) => { self.attr_words.insert(dst, word); }
+            _ => { self.attr_words.remove(&dst); }
+        }
         self.prog.push(MirOp::Mov { dst, src });
     }
 
     fn un_p(&mut self, op: AluOp, src: VReg, mod1: SrcMod, outmod: OutMod, p: MirPrecision) -> VReg {
-        // Midgard v5 VLUT pipeline is 32-bit only (`dest_override != None` and `Bits16` forbidden).
+        // The lookup unit takes 32-bit lanes only and never narrows (spec sections 7.1 and 7.2).
         if p == MirPrecision::F16 && op.preferred_unit() == AluUnit::Vlut {
             let tmp = self.prog.vreg();
             self.prog.push(MirOp::Unary { op, dst: tmp, src, mod1, outmod });
@@ -591,7 +656,7 @@ impl<'a> Lower<'a> {
 
     /// Read `words` contiguous 32-bit uniform words starting at byte offset `base_byte` in `cbuf0`.
     /// Bytes `0..32` are reserved for Midgard's vertex viewport scale/offset transform, so shader
-    /// uniforms start at `cbuf0 + 32`. All reads use silicon-proven `LD_UBO_INT4` from UBO 0.
+    /// uniforms start at `cbuf0 + 32`. All reads load 16 bytes from uniform buffer 0.
     fn read_uniform_words(&mut self, base_byte: u32, words: usize) -> Vec<VReg> {
         let base_byte = base_byte + crate::binary::VIEWPORT_PREFIX_BYTES;
         let mut out = Vec::with_capacity(words);
@@ -700,7 +765,7 @@ impl<'a> Lower<'a> {
                 self.globals.push(Some(Place::Uniform { base_byte: u.offset, ty: g.ty }));
                 continue;
             }
-            if let Some(&(slot, _)) = self.tex_slots.get(&gi) {
+            if let Some(slot) = self.info.textures.iter().position(|t| t.global == gi) {
                 let r = self.c_u32(slot as u32);
                 self.globals.push(Some(Place::Regs(vec![r])));
                 continue;
@@ -708,6 +773,12 @@ impl<'a> Lower<'a> {
             let regs = self.fresh_regs_for_ty(g.ty);
             global_regs[i] = Some(regs.clone());
             self.globals.push(Some(Place::Regs(regs)));
+        }
+
+        if self.stage == Stage::Vertex {
+            for g in globals_assigned_once(self.f) {
+                self.assigned_once.extend(global_regs[g as usize].iter().flatten());
+            }
         }
 
         // Emit batched prologue loads into those VRegs.
@@ -718,6 +789,9 @@ impl<'a> Lower<'a> {
                     if let Some(regs) = &global_regs[gi as usize] {
                         if comp < regs.len() {
                             dsts[lane] = Some(regs[comp]);
+                            let geometry_attrs = self.info.geometry_words.div_ceil(4) as u16;
+                            let (stream, first) = if attr_idx < geometry_attrs { (0, 0) } else { (1, geometry_attrs) };
+                            self.attr_words.insert(regs[comp], (stream, (attr_idx - first) * 4 + lane as u16));
                         }
                     }
                 }
@@ -941,7 +1015,7 @@ impl<'a> Lower<'a> {
                 let start_v = self.eval(*start_e)?[0];
                 let end_v = self.eval(*end_e)?[0];
                 let var_place = self.locals[*var as usize].clone();
-                self.store_place(&var_place, &[start_v])?;
+                self.store_place(&var_place, &mut [start_v])?;
 
                 let head_lbl = self.prog.label();
                 let cont_lbl = self.prog.label();
@@ -960,7 +1034,7 @@ impl<'a> Lower<'a> {
                 let one = self.c_u32(1);
                 let cur2 = self.load_place(&var_place)?[0];
                 let next_i = self.bin(AluOp::Iadd, cur2, one);
-                self.store_place(&var_place, &[next_i])?;
+                self.store_place(&var_place, &mut [next_i])?;
                 self.prog.push(MirOp::Jump(head_lbl));
                 self.prog.push(MirOp::Label(end_lbl));
             }
@@ -1024,21 +1098,41 @@ impl<'a> Lower<'a> {
     }
 
     fn snapshot_if_pinned(&mut self, v: VReg) -> VReg {
-        if !self.pinned_vregs.contains(&v) { return v; }
+        if self.pinned_vregs.contains(&v) { self.snapshot(v) } else { v }
+    }
+
+    fn snapshot(&mut self, v: VReg) -> VReg {
         let fresh = self.prog.vreg_with_prec(self.prog.prec(v));
         self.mov(fresh, v);
+        if let Some(&word) = self.attr_words.get(&v) { self.attr_words.insert(fresh, word); }
         fresh
     }
 
-    fn bind_local(&mut self, l: usize, vals: Vec<VReg>) -> Result<(), String> {
+    // A vector assignment reads the whole RHS before writing any lane.
+    // Save just the inputs a preceding lane would overwrite, once each.
+    fn move_lanes(&mut self, dsts: &[VReg], vals: &mut [VReg]) {
+        debug_assert_eq!(dsts.len(), vals.len());
+        if dsts.len() > 1 {
+            let mut written = BTreeMap::new();
+            for (&dst, src) in dsts.iter().zip(vals.iter_mut()) {
+                if let Some(saved) = written.get_mut(src) {
+                    *src = *Option::get_or_insert_with(saved, || self.snapshot(*src));
+                }
+                if dst != *src { written.entry(dst).or_insert(None); }
+            }
+        }
+        for (&dst, &src) in dsts.iter().zip(vals.iter()) {
+            if dst != src { self.mov(dst, src); }
+        }
+    }
+
+    fn bind_local(&mut self, l: usize, mut vals: Vec<VReg>) -> Result<(), String> {
         if self.local_regs(l).len() != vals.len() { return Err("local assignment width mismatch".into()); }
         if self.if_conv_depth > 0 || !self.escaped_cf_write[l] {
             self.locals[l] = Place::Regs(vals.into_iter().map(|v| self.snapshot_if_pinned(v)).collect());
         } else {
             let pinned = self.pinned_locals[l].clone();
-            for (&dst, src) in pinned.iter().zip(vals) {
-                if dst != src { self.mov(dst, src); }
-            }
+            self.move_lanes(&pinned, &mut vals);
             self.locals[l] = Place::Regs(pinned);
         }
         Ok(())
@@ -1108,9 +1202,9 @@ impl<'a> Lower<'a> {
         Ok(Assignment::Local { local, lanes, index })
     }
 
-    fn assign(&mut self, target: Assignment, vals: Vec<VReg>) -> Result<(), String> {
+    fn assign(&mut self, target: Assignment, mut vals: Vec<VReg>) -> Result<(), String> {
         match target {
-            Assignment::Fixed(place) => self.store_place(&place, &vals),
+            Assignment::Fixed(place) => self.store_place(&place, &mut vals),
             Assignment::Local { local, lanes, index } => {
                 let mut regs = self.local_regs(local).to_vec();
                 if let Some(idx) = index {
@@ -1150,20 +1244,14 @@ impl<'a> Lower<'a> {
                 }
             }
             ExprKind::Swizzle(base, lanes, count) => {
-                let bp = self.place(*base)?;
-                let mut parts = Vec::with_capacity(*count as usize);
-                for &lane in &lanes[..*count as usize] {
-                    let l = lane as usize;
-                    match &bp {
-                        Place::Regs(r) => parts.push(Place::Regs(vec![r[l]])),
-                        Place::Uniform { base_byte, .. } => parts.push(Place::Uniform {
-                            base_byte: base_byte + (l as u32) * 4,
-                            ty: TY_F32,
-                        }),
-                        _ => return Err("nested swizzle place unsupported".into()),
-                    }
+                let sw = &lanes[..*count as usize];
+                match self.place(*base)? {
+                    Place::Regs(r) => Ok(Place::Regs(sw.iter().map(|&i| r[i as usize]).collect())),
+                    Place::Uniform { base_byte, .. } => Ok(Place::UniformSwizzle(
+                        sw.iter().map(|&i| base_byte + u32::from(i) * 4).collect(),
+                    )),
+                    _ => Err("nested swizzle place unsupported".into()),
                 }
-                Ok(Place::Parts(parts))
             }
             ExprKind::Index(base, idx_e) => {
                 let bp = self.place(*base)?;
@@ -1203,12 +1291,8 @@ impl<'a> Lower<'a> {
                 let words = self.flat_len(*ty);
                 Ok(self.read_uniform_words(*base_byte, words))
             }
-            Place::Parts(parts) => {
-                let mut out = Vec::with_capacity(parts.len());
-                for sub in parts {
-                    out.extend(self.load_place(sub)?);
-                }
-                Ok(out)
+            Place::UniformSwizzle(offsets) => {
+                Ok(offsets.iter().map(|&off| self.read_uniform_words(off, 1)[0]).collect())
             }
             Place::Indexed(regs, idx) => {
                 let mut acc = regs[0];
@@ -1222,7 +1306,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn store_place(&mut self, p: &Place, vals: &[VReg]) -> Result<(), String> {
+    fn store_place(&mut self, p: &Place, vals: &mut [VReg]) -> Result<(), String> {
         match p {
             Place::Regs(dsts) => {
                 if dsts.len() != vals.len() {
@@ -1232,34 +1316,21 @@ impl<'a> Lower<'a> {
                         vals.len()
                     ));
                 }
-                for (&d, &v) in dsts.iter().zip(vals.iter()) {
-                    self.mov(d, v);
-                }
-                Ok(())
-            }
-            Place::Parts(parts) => {
-                let mut off = 0;
-                for sub in parts {
-                    let w = match sub {
-                        Place::Regs(r) => r.len(),
-                        _ => 1,
-                    };
-                    self.store_place(sub, &vals[off..off + w])?;
-                    off += w;
-                }
+                self.move_lanes(dsts, vals);
                 Ok(())
             }
             Place::Indexed(regs, idx) => {
+                let idx = if regs.contains(idx) { self.snapshot(*idx) } else { *idx };
                 let v = vals[0];
                 for (i, &r) in regs.iter().enumerate() {
                     let ci = self.c_u32(i as u32);
-                    let eq = self.bin(AluOp::Ieq, *idx, ci);
+                    let eq = self.bin(AluOp::Ieq, idx, ci);
                     let next = self.select(eq, v, r);
                     self.mov(r, next);
                 }
                 Ok(())
             }
-            Place::Uniform { .. } => Err("cannot assign to a uniform".into()),
+            Place::Uniform { .. } | Place::UniformSwizzle(_) => Err("cannot assign to a uniform".into()),
         }
     }
 
@@ -1869,7 +1940,8 @@ impl<'a> Lower<'a> {
                 s.un_p(AluOp::Fexp2, prod, SrcMod::NONE, OutMod::None, p)
             }),
             Builtin::Sin => per_lane1(self, &vals[0], |s, x| {
-                // Midgard `fsin` takes radians / pi (`x * (1/pi)`).
+                // The operand is radians / pi. `[UNKNOWN]` in the spec (section 7.2) until a sweep
+                // confirms it.
                 let inv_pi = s.c_f32(core::f32::consts::FRAC_1_PI);
                 let arg = s.fmul(x, inv_pi);
                 s.un_p(AluOp::Fsin, arg, SrcMod::NONE, OutMod::None, p)
@@ -2016,6 +2088,9 @@ impl<'a> Lower<'a> {
             }),
             Builtin::Unpack4u8 | Builtin::Unpack4x8Unorm => {
                 let w = vals[0][0];
+                if let Some(v) = self.fetch_unpacked(w, PackedFormat::Rgba8Unorm) {
+                    return Ok(v);
+                }
                 let scale = self.c_f32(1.0 / 255.0);
                 let mask = self.c_u32(0xFF);
                 let mut out = Vec::with_capacity(4);
@@ -2041,6 +2116,9 @@ impl<'a> Lower<'a> {
             }
             Builtin::Unpack2f16 | Builtin::Unpack2x16Float => {
                 let w = vals[0][0];
+                if let Some(v) = self.fetch_unpacked(w, PackedFormat::Rg16F) {
+                    return Ok(v);
+                }
                 let mask16 = self.c_u32(0xFFFF);
                 let lo = self.bin(AluOp::Iand, w, mask16);
                 let sh16 = self.c_u32(16);
@@ -2051,6 +2129,28 @@ impl<'a> Lower<'a> {
             }
             other => return Err(format!("unsupported ShaderIr builtin for Midgard: {other:?}")),
         })
+    }
+
+    /// Has vertex fetch expand `w` when it is a word of the vertex or instance record.
+    fn fetch_unpacked(&mut self, w: VReg, format: PackedFormat) -> Option<Vec<VReg>> {
+        let &(stream, word) = self.attr_words.get(&w)?;
+        let attr = PackedAttribute { stream, word, format };
+        let packed = &mut self.prog.packed_attributes;
+        let at = packed.iter().position(|a| *a == attr).unwrap_or_else(|| {
+            packed.push(attr);
+            packed.len() - 1
+        });
+        let plain = self.info.geometry_words.div_ceil(4) + self.info.instance_words.div_ceil(4);
+        let mut dsts = [None; 4];
+        let lanes = match format {
+            PackedFormat::Rg16F => 2,
+            PackedFormat::Rgba8Unorm => 4,
+        };
+        for d in &mut dsts[..lanes] {
+            *d = Some(self.prog.vreg());
+        }
+        self.prog.push(MirOp::LoadAttrVec4 { dsts, attr_index: (plain + at) as u16 });
+        Some(dsts.into_iter().flatten().collect())
     }
 
     /// Branchless IEEE-754 binary16 (in low 16 bits of `h`) -> IEEE-754 binary32 (`f32`) unpack.
@@ -2134,10 +2234,11 @@ impl<'a> Lower<'a> {
         let ExprKind::Global(g) = self.f.exprs[s.tex as usize].kind else {
             return Err("sampled texture must be a texture global".into());
         };
-        let &(texture_idx, sampler_idx) = self
-            .tex_slots
-            .get(&g)
-            .ok_or_else(|| format!("texture global {g} not found in draw info"))?;
+        // Descriptors are paired. The same image can have different
+        // filtering or addressing at each sample site.
+        let pair = self.info.textures.iter().position(|t| t.global == g && t.sampler == Some(s.sampler))
+            .ok_or_else(|| format!("texture {g} with sampler {} missing from draw info", s.sampler))?;
+        let pair = u16::try_from(pair).map_err(|_| "texture descriptor index exceeds u16")?;
         let coord = self.eval(s.coord)?;
         if coord.len() < 2 {
             return Err(format!("2D sample expected 2 coords, got {}", coord.len()));
@@ -2146,13 +2247,14 @@ impl<'a> Lower<'a> {
             SampleKind::Implicit => (TexOp::Sample2dImplicit, None),
             SampleKind::Lod => {
                 let _ = self.eval(s.lod)?;
-                // All Midgard backend textures are single-mip (`min_lod = max_lod = 0`), and
-                // Midgard uses `midgard_tex_op_normal` (`0x11`, `lod_register = 0, bias = 0`)
-                // for LOD-0 samples in both vertex and fragment shaders (`op = 2` is gradient).
+                // Every texture has one level, and a level-0 sample is then a plain sample without
+                // a level operand, in either stage (`docs/hw-specs/rk3399-mali-t860-midgard.md`
+                // section 7.5).
                 (TexOp::Sample2dImplicit, None)
             }
             // `sample_video` reads level 0 without derivatives: the same single-mip sample.
             SampleKind::Video => (TexOp::Sample2dImplicit, None),
+            // [PROVISIONAL]: the operands of these two are unknown (section 7.5).
             SampleKind::Grad => (TexOp::Sample2dGrad, None),
             SampleKind::CompareLevel0 => (TexOp::Sample2dShadow, Some(self.eval(s.reference)?[0])),
             SampleKind::Bias => return Err("lod-bias samples are not supported on Midgard yet".into()),
@@ -2167,8 +2269,8 @@ impl<'a> Lower<'a> {
         self.prog.push(MirOp::TexSample {
             op,
             vertex_stage: self.stage == Stage::Vertex,
-            texture_idx,
-            sampler_idx,
+            texture_idx: pair,
+            sampler_idx: pair,
             coord_x: coord[0],
             coord_y: coord[1],
             extra,

@@ -12,6 +12,8 @@ pub(super) struct ResidentModels {
     /// Index in the model's publication, by original placement slot.
     rows: Vec<u32>,
     models: Vec<ModelRows>,
+    /// Scratch: the rows that show the cluster drawn next.
+    narrowed: Vec<Range<u32>>,
 }
 
 #[derive(Default)]
@@ -33,6 +35,8 @@ pub(super) struct Batch<'a> {
     copies: &'a [u32],
     streams: &'a mut Vec<Stream>,
     selection: &'a Selection,
+    /// The rows drawn; none for all of them.
+    ranges: &'a [Range<u32>],
 }
 
 #[derive(Default)]
@@ -47,7 +51,7 @@ struct Selection {
 fn shares_draws(m: &LoadedModel) -> bool {
     m.lm_source.is_none() && m.sky.is_none() && !m.has_moving_parts()
         && std::iter::once(&m.material).chain(m.extra_draws.iter().map(|l| &l.4)).all(|l| {
-            l.cluster_bounds.is_none() && l.traced_required.is_none() && !l.optics.transmits()
+            l.traced_required.is_none() && !l.optics.transmits()
                 && l.surface.as_ref().is_none_or(|s| {
                     s.definition.fur.is_none() && s.definition.alpha_mode != 2 && s.splat.is_none()
                 })
@@ -178,22 +182,49 @@ impl ResidentModels {
     }
 
     pub(super) fn batch(&mut self, at: usize, i: usize) -> Option<Batch<'_>> {
-        self.submission(at, i, false)
+        self.submission(at, i, false, false)
     }
 
-    pub(super) fn submission(&mut self, at: usize, i: usize, fixed_body: bool) -> Option<Batch<'_>> {
+    /// Keep, for one cluster's draw, the visible copies `shows` takes (by
+    /// placement slot). False when there are none.
+    pub(super) fn narrow(&mut self, at: usize, i: usize, mut shows: impl FnMut(usize) -> bool) -> bool {
+        self.narrowed.clear();
+        let Some(model) = self.models.get(at) else { return false };
+        let Some(selection) = model.levels.iter().flatten().find(|s| s.first == Some(i)) else { return false };
+        let mut add = |row: u32| {
+            if !shows(model.copies[row as usize] as usize) { return; }
+            match self.narrowed.last_mut().filter(|r| r.end == row) {
+                Some(run) => run.end += 1,
+                None => self.narrowed.push(row..row + 1),
+            }
+        };
+        // Whole publications keep no ranges, and their rows unsorted.
+        if selection.ranges.is_empty() {
+            (0..model.copies.len() as u32).for_each(&mut add);
+        } else {
+            selection.ranges.iter().cloned().flatten().for_each(&mut add);
+        }
+        !self.narrowed.is_empty()
+    }
+
+    /// `narrowed`: only the rows the last [`Self::narrow`] kept.
+    pub(super) fn submission(&mut self, at: usize, i: usize, fixed_body: bool, narrowed: bool) -> Option<Batch<'_>> {
         let model = self.models.get_mut(at)?;
         let selection = if fixed_body && model.copies.as_slice() == [i as u32] {
             &model.levels[0][0]
         } else {
             model.levels.iter().flatten().find(|s| s.first == Some(i))?
         };
-        Some(Batch { copies: &model.copies, streams: &mut model.streams, selection })
+        let ranges = if narrowed { &self.narrowed } else { &selection.ranges };
+        Some(Batch { copies: &model.copies, streams: &mut model.streams, selection, ranges })
     }
 }
 
 impl Batch<'_> {
     pub(super) fn count(&self) -> usize { self.selection.visible.len() }
+    pub(super) fn rows(&self) -> usize {
+        if self.ranges.is_empty() { self.copies.len() } else { self.ranges.iter().map(|r| r.len()).sum() }
+    }
     pub(super) fn clips(&self) -> bool { self.selection.cut }
     pub(super) fn fades(&self) -> bool { self.selection.fade }
 
@@ -218,7 +249,7 @@ impl Batch<'_> {
             self.streams.push((layout, ResidentRows::new(resource)));
             self.streams.len() - 1
         });
-        (&mut self.streams[at].1, &self.selection.ranges)
+        (&mut self.streams[at].1, self.ranges)
     }
 
     pub(super) fn draw(mut self, cx: &mut Cx3d, recordings: &mut RowRecordings, draw: &mut DrawSceneSkinned, instances: CopyView<'_>,
@@ -251,11 +282,11 @@ fn one_placement_keeps_layer_selection_and_reuses_each_material_layout() {
     rows.reset(1, 1);
     rows.place(0, 0);
     assert!(rows.batch(0, 0).is_none(), "individual layers still choose their own LOD and material");
-    assert!(rows.submission(0, 0, false).is_none(), "changing instance fields need immediate submission");
-    assert!(rows.submission(0, 1, true).is_none(), "a dynamic copy cannot borrow the static row");
+    assert!(rows.submission(0, 0, false, false).is_none(), "changing instance fields need immediate submission");
+    assert!(rows.submission(0, 1, true, false).is_none(), "a dynamic copy cannot borrow the static row");
     let mut paint = |nearest| {
         draw.tex_mag.x = nearest;
-        let mut batch = rows.submission(0, 0, true).unwrap();
+        let mut batch = rows.submission(0, 0, true, false).unwrap();
         let (stream, ranges) = batch.publication(&mut draw, copies.view());
         assert!(ranges.is_empty());
         assert_eq!(stream.rows.count(), 1);

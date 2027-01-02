@@ -204,7 +204,7 @@ impl CanonicalZeros for crate::SurfaceState {
             let GlbOptics { transmission, ior, thickness, attenuation_color, attenuation_distance, subsurface, subsurface_color, clearcoat_roughness } = optics;
             zeros!(transmission, ior, thickness, attenuation_color, attenuation_distance, subsurface, subsurface_color, clearcoat_roughness);
             zeros!(base_color, metallic, roughness, normal_scale, occlusion_strength, emissive, emissive_strength, alpha_cutoff);
-            for SurfaceLayer { id: _, image: _, mask: _, opacity, blend: _, visible: _, pattern, derived, mips: _ } in channels.values_mut().flatten() {
+            for SurfaceLayer { id: _, image: _, mask: _, opacity, blend: _, visible: _, pattern, derived, mips: _, chunks: _ } in channels.values_mut().flatten() {
                 zeros!(opacity);
                 if let Some(SurfacePattern { kind: _, color_a, color_b, scale, seed: _ }) = pattern { zeros!(color_a, color_b, scale); }
                 if let Some(SurfaceDerivation { source_channel: _, source_layer: _, strength, roughness_min, roughness_max, metallic, wrap: _ }) = derived {

@@ -407,7 +407,7 @@ impl Cookies {
     pub fn set_sun(&mut self, sun: Option<SunCookie>) {
         self.sun = sun.filter(|s| {
             let ok = s.valid();
-            if !ok && first_report(live_id!(cookie_sun_invalid).0) {
+            if !ok && first_report(id!(cookie_sun_invalid).0) {
                 log!("cookies: a sun cookie with no finite plane or size is left out");
             }
             ok
@@ -479,34 +479,34 @@ impl Cookies {
         let caustic = self.caustic.as_ref();
         let texture = caustic.map(|c| &c.target).or(self.atlas.texture.as_ref()).or(self.fallback.as_ref());
         let Some(texture) = texture else {
-            vars.set_uniform(cx, live_id!(cookie_sun_tile), &[0.0; 4]);
-            vars.set_uniform(cx, live_id!(caustic_ctl), &[0.0; 4]);
+            vars.set_uniform(cx, id!(cookie_sun_tile), &[0.0; 4]);
+            vars.set_uniform(cx, id!(caustic_ctl), &[0.0; 4]);
             return;
         };
-        crate::fast_gi::bind_texture(cx, vars, live_id!(cookie_atlas), texture);
+        crate::fast_gi::bind_texture(cx, vars, id!(cookie_atlas), texture);
         let atlas = self.atlas.texture.is_some();
         match self.sun.filter(|_| atlas) {
             Some(s) => {
                 let (u, v) = (s.right / s.size.x, s.up / s.size.y);
                 let r = s.cookie.rect();
-                vars.set_uniform(cx, live_id!(cookie_sun_o), &[s.origin.x, s.origin.y, s.origin.z, s.strength.clamp(0.0, 1.0)]);
-                vars.set_uniform(cx, live_id!(cookie_sun_u), &[u.x, u.y, u.z, if s.repeat { 1.0 } else { 0.0 }]);
-                vars.set_uniform(cx, live_id!(cookie_sun_v), &[v.x, v.y, v.z, 0.0]);
-                vars.set_uniform(cx, live_id!(cookie_sun_tile), &[r[0], r[1], r[2], 1.0]);
-                vars.set_uniform(cx, live_id!(cookie_eye), &[eye[0], eye[1], eye[2], s.texel()]);
+                vars.set_uniform(cx, id!(cookie_sun_o), &[s.origin.x, s.origin.y, s.origin.z, s.strength.clamp(0.0, 1.0)]);
+                vars.set_uniform(cx, id!(cookie_sun_u), &[u.x, u.y, u.z, if s.repeat { 1.0 } else { 0.0 }]);
+                vars.set_uniform(cx, id!(cookie_sun_v), &[v.x, v.y, v.z, 0.0]);
+                vars.set_uniform(cx, id!(cookie_sun_tile), &[r[0], r[1], r[2], 1.0]);
+                vars.set_uniform(cx, id!(cookie_eye), &[eye[0], eye[1], eye[2], s.texel()]);
             }
             None => {
-                vars.set_uniform(cx, live_id!(cookie_sun_tile), &[0.0; 4]);
-                vars.set_uniform(cx, live_id!(cookie_eye), &[eye[0], eye[1], eye[2], 1.0]);
+                vars.set_uniform(cx, id!(cookie_sun_tile), &[0.0; 4]);
+                vars.set_uniform(cx, id!(cookie_eye), &[eye[0], eye[1], eye[2], 1.0]);
             }
         }
         match caustic {
             Some(c) => {
-                vars.set_uniform(cx, live_id!(caustic_rect), &c.rect);
-                vars.set_uniform(cx, live_id!(caustic_ctl), &c.ctl);
-                vars.set_uniform(cx, live_id!(caustic_look), &c.look);
+                vars.set_uniform(cx, id!(caustic_rect), &c.rect);
+                vars.set_uniform(cx, id!(caustic_ctl), &c.ctl);
+                vars.set_uniform(cx, id!(caustic_look), &c.look);
             }
-            None => vars.set_uniform(cx, live_id!(caustic_ctl), &[0.0; 4]),
+            None => vars.set_uniform(cx, id!(caustic_ctl), &[0.0; 4]),
         }
     }
 }

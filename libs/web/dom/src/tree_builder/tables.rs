@@ -270,26 +270,28 @@ const QUIRKS_PUBLIC_PREFIXES: [&str; 55] = [
 
 /// The document mode a DOCTYPE token selects.
 pub(super) fn quirks_from_doctype(doctype: &Doctype) -> QuirksMode {
-    let public = doctype.public_id.as_deref().map(str::to_ascii_lowercase);
-    let system = doctype.system_id.as_deref().map(str::to_ascii_lowercase);
+    let (public, system) = (doctype.public_id.as_deref(), doctype.system_id.as_deref());
+    let starts = |id: &str, prefix: &str| {
+        id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
     let html4 = |p: &str| {
-        p.starts_with("-//w3c//dtd html 4.01 frameset//") || p.starts_with("-//w3c//dtd html 4.01 transitional//")
+        starts(p, "-//w3c//dtd html 4.01 frameset//") || starts(p, "-//w3c//dtd html 4.01 transitional//")
     };
     if doctype.force_quirks || doctype.name.as_deref() != Some("html") {
         return QuirksMode::Quirks;
     }
-    if system.as_deref() == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+    if system.is_some_and(|s| s.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) {
         return QuirksMode::Quirks;
     }
-    if let Some(p) = public.as_deref() {
-        if matches!(p, "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html")
-            || QUIRKS_PUBLIC_PREFIXES.iter().any(|prefix| p.starts_with(prefix))
+    if let Some(p) = public {
+        if ["-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"].iter().any(|id| p.eq_ignore_ascii_case(id))
+            || QUIRKS_PUBLIC_PREFIXES.iter().any(|prefix| starts(p, prefix))
             || (system.is_none() && html4(p))
         {
             return QuirksMode::Quirks;
         }
-        if p.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
-            || p.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+        if starts(p, "-//w3c//dtd xhtml 1.0 frameset//")
+            || starts(p, "-//w3c//dtd xhtml 1.0 transitional//")
             || (system.is_some() && html4(p))
         {
             return QuirksMode::LimitedQuirks;

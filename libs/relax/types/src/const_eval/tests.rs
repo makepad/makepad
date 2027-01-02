@@ -1,13 +1,17 @@
 use super::*;
 use crate::consts::ValTree;
 
-fn program(source: &[u8]) -> (Program, Tcx) {
+fn program(source: &[u8]) -> (Program, Tcx) { program_over(source, false) }
+fn program_over(source: &[u8], core: bool) -> (Program, Tcx) {
     let dir = std::env::temp_dir().join(format!("relax-const-query-{}-{}", std::process::id(), crate::unique_test_suffix()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("lib.rs");
     std::fs::write(&path, source).unwrap();
     let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
-    prog.load_crate("const_query", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&prog.session, &[]), Vec::new()).unwrap();
+    let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+    let deps = if core { let c = prog.load_crate("core", concat!(env!("CARGO_MANIFEST_DIR"), "/../compiler/std/core/lib.rs"), 2021, cfg.clone(), Vec::new()).unwrap(); vec![(prog.syms.intern("core"), c)] } else { Vec::new() };
+    prog.load_crate("const_query", path.to_str().unwrap(), 2021, cfg, deps).unwrap();
+    if core { prog.prelude_crate = Some(0); prog.resolve_imports(); assert!(prog.errors.is_empty(), "{:?}", prog.errors); }
     let mut tcx = Tcx::new();
     tcx.collect(&prog);
     std::fs::remove_file(path).unwrap();
@@ -16,11 +20,13 @@ fn program(source: &[u8]) -> (Program, Tcx) {
     (prog, tcx)
 }
 fn named(prog: &Program, name: &str) -> DefId {
-    for i in 0..prog.defs.len() { let d = DefId(i as u32); if prog.name(d) == name { return d; } }
+    // (the source's crate, loaded after core)
+    let krate = prog.crates.len() as u32 - 1;
+    for i in 0..prog.defs.len() { let d = DefId(i as u32); if prog.def(d).krate == krate && prog.name(d) == name { return d; } }
     panic!("missing {name}")
 }
-fn leaf(result: Result<ValTree, ErrorHandled>, size: u8) -> Result<u128, ErrorHandled> {
-    result.map(|value| value.try_to_leaf().expect("expected scalar valtree").to_bits(size))
+fn leaf(tcx: &Tcx, result: Result<ValTree, ErrorHandled>, size: u8) -> Result<u128, ErrorHandled> {
+    result.map(|value| value.try_to_leaf(&tcx.tys).expect("expected scalar valtree").to_bits(size))
 }
 
 #[test]
@@ -44,7 +50,7 @@ fn aliased_scalar_folds_and_unnormalized_aliases_do_not_report_e0080() {
     "#);
     let env = TypingEnv::fully_monomorphized(&prog);
     let ok = named(&prog, "OK_ALIAS");
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, ok, &[]), 1), Ok(1), "OK_ALIAS");
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, ok, &[]), 1), Ok(1), "OK_ALIAS");
     assert!(fold_without_execution(&tcx, &prog, env, ok).is_none(), "fold-only evaluation resolved the projection");
     for name in ["BAD_ALIAS", "RIGID_ALIAS"] {
         let result = tcx.const_eval_resolve(&prog, env, named(&prog, name), &[]);
@@ -142,7 +148,7 @@ fn aliased_const_normalization_respects_typing_mode() {
     for (mode, def) in [(typeck, alias.kind.def_id()), (post_typeck, named(&prog, "BAD_ALIAS"))] {
         let before = provider.hits.load(Ordering::Relaxed);
         let env = TypingEnv { mode, ..TypingEnv::fully_monomorphized(&prog) };
-        let result = leaf(tcx.const_eval_resolve(&prog, env, def, &[]), 1);
+        let result = leaf(&tcx, tcx.const_eval_resolve(&prog, env, def, &[]), 1);
         let calls = provider.hits.load(Ordering::Relaxed) - before;
         assert_eq!((result, calls), (Ok(1), 1), "{mode:?} fall-through");
     }
@@ -169,7 +175,7 @@ fn aliased_const_normalization_respects_typing_mode() {
     assert!(certainty.is_yes(), "ErasedNotCoherence rerun: {certainty:?}");
     let ConstKind::Value(value) = kind else { panic!("ErasedNotCoherence rerun: expected a value, got {kind:?}") };
     assert_eq!(value.ty, ty, "ErasedNotCoherence rerun: preserve the fed type");
-    assert_eq!(value.valtree.try_to_leaf().expect("ErasedNotCoherence rerun: scalar").to_bits(1), 1,
+    assert_eq!(value.valtree.try_to_leaf(&tcx.tys).expect("ErasedNotCoherence rerun: scalar").to_bits(1), 1,
         "ErasedNotCoherence rerun: fold the revealed bool");
 }
 
@@ -180,7 +186,7 @@ fn arch_n01_evaluator_wide_literal_control() {
         const WIDE: u128 = 170141183460469231731687303715884105728u128;
     "#);
     let value = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), named(&prog, "WIDE"), &[]);
-    assert_eq!(leaf(value, 16), Ok(1u128 << 127));
+    assert_eq!(leaf(&tcx, value, 16), Ok(1u128 << 127));
 }
 
 #[test]
@@ -189,7 +195,7 @@ fn arch_n01_evaluator_unsigned_division_preserves_value() {
         const HALF: u128 = 170141183460469231731687303715884105728u128 / 2u128;
     "#);
     let value = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), named(&prog, "HALF"), &[]);
-    assert_eq!(leaf(value, 16), Ok(1u128 << 126), "constant folding must preserve unsigned arithmetic");
+    assert_eq!(leaf(&tcx, value, 16), Ok(1u128 << 126), "constant folding must preserve unsigned arithmetic");
 }
 
 #[test]
@@ -233,10 +239,10 @@ fn round8_provider_reports_errors_and_evaluates_assoc_const() {
         const CHAR: char = 'a';
     "#);
     let env = TypingEnv::fully_monomorphized(&prog);
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "COUNT"), &[]), 8), Ok(40));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "COUNT"), &[]), 8), Ok(40));
     assert!(matches!(tcx.const_eval_resolve(&prog, env, named(&prog, "BAD"), &[]), Err(ErrorHandled::Reported(_))));
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "BOOLEAN"), &[]), 1), Ok(1));
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "CHAR"), &[]), 4), Ok(97));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "BOOLEAN"), &[]), 1), Ok(1));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "CHAR"), &[]), 4), Ok(97));
 }
 
 #[test]
@@ -249,7 +255,7 @@ fn round8_unused_generic_argument_does_not_make_value_ambiguous() {
     "#);
     let TyKind::Array(_, len) = tcx.tys.kind(tcx.adts[&named(&prog, "S")].variants[0].fields[0].ty) else { panic!() };
     let ConstKind::Alias(_, alias) = tcx.tys.const_kind(*len) else { panic!() };
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(8));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(8));
 }
 
 #[test]
@@ -261,7 +267,7 @@ fn round31_array_length_uses_const_query() {
     "#);
     let TyKind::Array(_, len) = tcx.tys.kind(tcx.adts[&named(&prog, "Big")].variants[0].fields[0].ty) else { panic!() };
     let ConstKind::Alias(_, alias) = tcx.tys.const_kind(*len) else { panic!() };
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(40));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(40));
 }
 
 #[test]
@@ -276,7 +282,7 @@ fn round15_anon_const_expected_type_reaches_evaluation_and_solver() {
     let ct = tcx.lower_const_arg(&prog,file,&env,expr,tcx.tys.bool_);
     let ConstKind::Alias(IsRigid::No,alias) = tcx.tys.const_kind(ct) else { panic!("anonymous body must remain unevaluated") };
     assert_eq!(tcx.type_of(&prog,alias.kind.def_id()).unwrap(),tcx.tys.bool_);
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog,TypingEnv::fully_monomorphized(&prog),alias.kind.def_id(),tcx.tys.list(alias.args)),1),Ok(1));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog,TypingEnv::fully_monomorphized(&prog),alias.kind.def_id(),tcx.tys.list(alias.args)),1),Ok(1));
     let infcx = crate::infer::InferCtxt::new(&tcx,crate::tcx::TypingMode::PostAnalysis, Default::default());
     let result = infcx.next_const_var();
     assert!(infcx.evaluate_root_goal(&prog,Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias),term: Term::Const(result) }))) },None).unwrap().certainty.is_yes());
@@ -301,9 +307,9 @@ fn round30_fold_checked_scalar_operations() {
     for name in ["ADD", "SUB", "MUL", "SHIFT", "REM", "BAD_WIDE"] {
         assert!(matches!(tcx.const_eval_resolve(&prog, env, named(&prog, name), &[]), Err(ErrorHandled::Reported(_))), "{name}");
     }
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "GOOD"), &[]), 1), Ok(128));
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "BOOL"), &[]), 1), Ok(0));
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, env, named(&prog, "WIDE"), &[]), 16), Ok(1u128 << 126));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "GOOD"), &[]), 1), Ok(128));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "BOOL"), &[]), 1), Ok(0));
+    assert_eq!(leaf(&tcx, tcx.const_eval_resolve(&prog, env, named(&prog, "WIDE"), &[]), 16), Ok(1u128 << 126));
 }
 
 #[test]
@@ -432,14 +438,184 @@ fn a_constant_whose_paths_carry_user_types_is_evaluated() {
 // one a pointer reached stays ended, so reading it through that pointer is still UB.
 #[test]
 fn loop_locals_reuse_storage_and_a_dead_one_stays_dangling() {
-    use crate::const_eval::interp::{check_item, integer_bytes, Outcome};
+    use crate::const_eval::interp::{check_item, Outcome};
     let (prog, tcx) = program(br#"#![no_std]
         pub const SUM: u32 = { let mut s = 0; let mut i = 0; while i < 50 { let t = i * 2; let u = t + 1; s += u; i += 1; } s };
         pub const REFS: u32 = { let mut s = 0; let mut i = 0; while i < 50 { let t = i; let r = &t; s += *r; i += 1; } s };
         pub const DEAD: u32 = { let first = 0u32; let mut p: *const u32 = &first; let mut i = 0; while i < 2 { let t = 7 + i; if i == 0 { p = &t; } i += 1; } unsafe { *p } };
     "#);
-    assert_eq!(integer_bytes(&prog, &tcx, named(&prog, "SUM")), Some(2500u32.to_le_bytes().to_vec()));
-    assert_eq!(integer_bytes(&prog, &tcx, named(&prog, "REFS")), Some(1225u32.to_le_bytes().to_vec()));
+    assert_eq!(exported(&prog, &tcx, "SUM").unwrap().allocs[0].bytes, 2500u32.to_le_bytes());
+    assert_eq!(exported(&prog, &tcx, "REFS").unwrap().allocs[0].bytes, 1225u32.to_le_bytes());
     let checked = check_item(&prog, &tcx, named(&prog, "DEAD"));
     assert!(matches!(&checked.outcome, Outcome::Error(_, m) if m.contains("E0080") && m.contains("dangling")), "{:?}", checked.outcome);
+}
+
+fn exported(prog: &Program, tcx: &Tcx, name: &str) -> Result<interp::ExportedValue, String> {
+    interp::export_item(prog, tcx, &crate::layout::Layouts::new(), named(prog, name), &[])
+}
+
+// An initializer that borrows a local mutably or by raw pointer: its final bytes, and each pointer
+// in them by what it points to.
+#[test]
+fn a_value_is_exported_with_its_pointers() {
+    use interp::ExportTarget::{Alloc, Function, Static};
+    let (prog, tcx) = program_over(br#"#![no_std]
+        use core::mem::{ManuallyDrop, MaybeUninit};
+        pub struct Sum(u32, u32);
+        impl Sum { const fn add(&mut self, x: u32) { self.0 += x; let n = &raw mut self.1; unsafe { *n += 1; } } }
+        pub const METHOD: Sum = { let mut s = Sum(0, 0); s.add(40); s.add(2); s };
+        pub const ZEROED: MaybeUninit<[u16; 2]> = MaybeUninit::zeroed();
+        pub const INNER: u32 = ManuallyDrop::into_inner(ManuallyDrop::new(7));
+        pub const RADIX: u64 = match u64::from_str_radix("fedcba9876543210", 16) { Ok(n) => n, Err(_) => panic!("not a number") };
+
+        const fn inline<T, const N: usize>() -> usize { const { core::mem::size_of::<T>() * 10 + N } }
+        pub const INLINE: usize = inline::<u16, 3>();
+
+        pub fn id<T>(t: T) -> T { t }
+        pub static N: u32 = 7;
+        #[repr(C)] pub struct Row { text: &'static str, run: fn(u8) -> u8, to: &'static u32, last: *const u8, next: Option<&'static Row> }
+        const fn row(next: Option<&'static Row>) -> Row {
+            let mut r = Row { text: "ab", run: id::<u8>, to: &N, last: core::ptr::null(), next: None };
+            let at = &mut r;
+            at.last = unsafe { at.text.as_ptr().add(1) };
+            at.next = next;
+            r
+        }
+        pub static ROW: Row = row(Some({ const END: Row = row(None); &END }));
+        pub struct Link(&'static Link);
+        pub static A: Link = Link(&B);
+        pub static B: Link = Link(&A);
+        pub static mut BUFFER: &mut [u8] = &mut [1, 2, 3];
+        pub const DEAD: *const u32 = { let p; { let x = 3; p = &raw const x; } p };
+    "#, true);
+    for (name, bytes) in [("METHOD", vec![42, 0, 0, 0, 2, 0, 0, 0]), ("ZEROED", vec![0; 4]), ("INNER", vec![7, 0, 0, 0]), ("RADIX", 0xfedc_ba98_7654_3210u64.to_le_bytes().to_vec()), ("INLINE", 23u64.to_le_bytes().to_vec())] {
+        let value = exported(&prog, &tcx, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((value.allocs.len(), &value.allocs[0].bytes, value.allocs[0].relocs.len()), (1, &bytes, 0), "{name}");
+    }
+    let value = exported(&prog, &tcx, "ROW").unwrap();
+    let relocs = |i: u32| value.allocs[i as usize].relocs.iter().map(|r| (r.offset, r.addend, r.target)).collect::<Vec<_>>();
+    let [(0, 0, Alloc(text)), (16, 0, Function(run)), (24, 0, Static(n)), (32, 1, Alloc(last)), (40, 0, Alloc(end))] = relocs(0)[..] else { panic!("{:?}", relocs(0)) };
+    assert_eq!((prog.name(n), last, &value.allocs[text as usize].bytes[..], value.allocs[0].bytes[8]), ("N", text, &b"ab"[..], 2));
+    assert!(matches!(*tcx.tys.kind(run), TyKind::FnDef(d, args, _) if prog.name(d) == "id" && tcx.tys.list(args) == [tcx.tys.u8_]));
+    assert_eq!((relocs(end).len(), value.allocs[end as usize].mutable), (4, false));
+    for name in ["row", "END", "ROW"] { assert!(value.bodies.iter().any(|(d, _)| prog.name(*d) == name), "{name}"); }
+
+    assert_eq!(exported(&prog, &tcx, "A").unwrap().allocs[0].relocs[0].target, Static(named(&prog, "B")));
+    let buffer = exported(&prog, &tcx, "BUFFER").unwrap();
+    assert_eq!((&buffer.allocs[1].bytes[..], buffer.allocs[1].mutable), (&[1, 2, 3][..], true));
+    assert!(exported(&prog, &tcx, "DEAD").unwrap_err().contains("dangling pointer"));
+}
+
+// A reference to a static whose declared array length is an expression: the static is as large as
+// that length says, and a slice past its end is still dangling.
+#[test]
+fn a_static_with_a_computed_length_is_borrowed_whole() {
+    use interp::{check_item, Outcome};
+    // evaluates the length, as the compiler's provider does
+    fn evaluate(context: usize, _: TypingEnv, def: DefId, _: &[GenericArg]) -> EvalToValTreeResult {
+        // SAFETY: the test's locals, which outlive every query on the Tcx.
+        let (prog, tcx) = unsafe { let (prog, tcx) = *(context as *const (*const Program, *const Tcx)); (&*prog, &*tcx) };
+        let value = interp::export_item(prog, tcx, &crate::layout::Layouts::new(), def, &[]).map_err(|_| evaluation_error())?;
+        let len = u64::from_le_bytes(value.allocs[0].bytes[..].try_into().unwrap());
+        Ok(ValTree::from_scalar_int(&tcx.tys, crate::consts::ScalarInt::try_from_uint(len.into(), 8).unwrap()))
+    }
+    let (prog, mut tcx) = program_over(br#"#![no_std]
+        #[repr(C)] pub struct Meta { name: &'static str, hash: u64 }
+        const NAMES: [&str; 2] = ["one", "two"];
+        pub static PROVIDED: [Meta; NAMES.len()] = [Meta { name: NAMES[0], hash: 1 }, Meta { name: NAMES[1], hash: 2 }];
+        #[repr(C)] pub struct Identity { version: u32, crates: &'static [Meta] }
+        pub static IDENTITY: Identity = Identity { version: 1, crates: &PROVIDED };
+        pub static HASH: u64 = PROVIDED[1].hash;
+        pub static PAST: &[Meta] = unsafe { core::slice::from_raw_parts(&raw const PROVIDED as *const Meta, 3) };
+        const fn tens<const N: usize>() -> usize { const { N * 10 } }
+        pub const ALIAS: usize = tens::<{ 1 + 2 }>();
+    "#, true);
+    let context: (*const Program, *const Tcx) = (&prog, &raw const tcx);
+    tcx.const_eval_provider = Some(ConstEvalProvider { context: &raw const context as usize, evaluate });
+    for name in ["PROVIDED", "IDENTITY", "HASH"] {
+        let checked = check_item(&prog, &tcx, named(&prog, name));
+        assert!(matches!(checked.outcome, Outcome::Ok), "{name}: {:?}", checked.outcome);
+    }
+    let value = exported(&prog, &tcx, "IDENTITY").unwrap();
+    assert_eq!(value.allocs.len(), 1);
+    assert_eq!(value.allocs[0].bytes, [1u64.to_le_bytes(), [0; 8], 2u64.to_le_bytes()].concat());
+    assert_eq!(value.allocs[0].relocs, [interp::ExportedReloc { offset: 8, addend: 0, target: interp::ExportTarget::Static(named(&prog, "PROVIDED")) }]);
+    assert_eq!(exported(&prog, &tcx, "HASH").unwrap().allocs[0].bytes, 2u64.to_le_bytes());
+    assert_eq!(exported(&prog, &tcx, "ALIAS").unwrap().allocs[0].bytes, 30u64.to_le_bytes());
+    let checked = check_item(&prog, &tcx, named(&prog, "PAST"));
+    assert!(matches!(&checked.outcome, Outcome::Error(_, m) if m.contains("going beyond the bounds of its allocation")), "{:?}", checked.outcome);
+    assert!(exported(&prog, &tcx, "PAST").unwrap_err().contains("going beyond the bounds of its allocation"));
+}
+
+// A value with a part the checks reject has no export, whatever stands before that part.
+#[test]
+fn every_part_of_an_exported_value_is_checked() {
+    use interp::{check_item, Outcome};
+    let (prog, tcx) = program_over(br#"#![no_std] #![feature(never_type)]
+        use core::mem::{transmute, zeroed, MaybeUninit};
+        use core::num::NonZeroU8;
+        use core::ptr::NonNull;
+        #[repr(C)] pub struct Pair { n: NonZeroU8, ok: bool }
+        pub const PAIR: Pair = unsafe { transmute([1u8, 1u8]) };
+        pub const ZERO: Pair = unsafe { transmute([0u8, 1u8]) };
+        pub const SIBLING: Pair = unsafe { transmute([1u8, 2u8]) };
+        pub const NONNULL: (NonNull<u8>, NonNull<[u8]>, bool) = (NonNull::dangling(), NonNull::slice_from_raw_parts(NonNull::dangling(), 2), true);
+        pub const POINTED: NonNull<u8> = unsafe { NonNull::new_unchecked(&raw const *&7u8 as *mut u8) };
+        pub const NULL: NonNull<u8> = unsafe { transmute(0usize) };
+        pub const MAYBE_NULL: NonNull<u8> = unsafe { transmute((&raw const *&7u8).wrapping_add(2)) };
+
+        // (a box is a part the interpreter has no check for)
+        #[repr(C)] pub struct Boxed { b: core::boxed::Box<u8>, ok: bool }
+        pub const BOXED: Boxed = unsafe { transmute([8usize, 1]) };
+        pub const AFTER_BOX: Boxed = unsafe { transmute([8usize, 2]) };
+
+        pub const HUGE: &[u16] = unsafe { transmute([&raw const *&7u16 as *const u8 as *const (), usize::MAX as *const ()]) };
+
+        pub static mut OWNER: &mut [u8] = &mut [1, 2, 3];
+        pub static SHARED: &[u8] = unsafe { &*(*&raw const OWNER) };
+        pub static mut STOLEN: &mut [u8] = unsafe { &mut *(*&raw mut OWNER) };
+
+        pub enum Void {}
+        pub const VOID: u8 = { let v: MaybeUninit<Void> = MaybeUninit::new(unsafe { zeroed::<Void>() }); let _ = &v; 0 };
+        pub const NEVER: u8 = { unsafe { zeroed::<!>() }; 0 };
+        pub const MAYBE: MaybeUninit<!> = MaybeUninit::zeroed();
+        pub const WORDS: [u16; 2] = unsafe { zeroed() };
+
+        #[repr(C)] pub struct Tail { n: u8, ok: [bool; 2] }
+        pub enum Part { Whole { tail: &'static Tail }, Nothing }
+        pub const DEEP: (u8, Part) = (0, Part::Whole { tail: unsafe { &*(&raw const *&[1u8, 1, 2] as *const Tail) } });
+        pub const FILLED: &[u16] = &[1, 2, 3];
+        const EMPTY: MaybeUninit<[u8; 2]> = MaybeUninit::uninit();
+        pub const HOLE: &[u8] = unsafe { transmute::<&'static MaybeUninit<[u8; 2]>, &'static [u8; 2]>(&EMPTY) };
+    "#, true);
+    for name in ["PAIR", "NONNULL", "POINTED", "BOXED", "MAYBE", "WORDS", "FILLED"] {
+        exported(&prog, &tcx, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for name in ["PAIR", "NONNULL", "POINTED", "MAYBE", "WORDS", "FILLED"] {
+        let checked = check_item(&prog, &tcx, named(&prog, name));
+        assert!(matches!(checked.outcome, Outcome::Ok), "{name}: {:?}", checked.outcome);
+    }
+    for (name, why) in [
+        ("ZERO", "at .n, encountered 0, but expected something greater or equal to 1"),
+        ("SIBLING", "at .ok, encountered 0x02, but expected a boolean"),
+        ("NULL", "encountered 0, but expected something greater or equal to 1"),
+        ("MAYBE_NULL", "encountered a maybe-null pointer"),
+        ("AFTER_BOX", "at .ok, encountered 0x02, but expected a boolean"),
+        ("HUGE", "going beyond the bounds of its allocation"),
+        ("VOID", "a value of uninhabited type `"),
+        ("NEVER", "a value of the never type `!`"),
+        ("DEEP", "at .1.<enum-variant(Whole)>.tail.<deref>.ok[1], encountered 0x02, but expected a boolean"),
+        ("HOLE", "at .<deref>[0], encountered uninitialized memory, but expected an integer"),
+    ] {
+        let error = exported(&prog, &tcx, name).unwrap_err();
+        assert!(error.contains("E0080: constructing invalid value") && error.contains(why), "{name}: {error}");
+        if name == "AFTER_BOX" { continue; }
+        let checked = check_item(&prog, &tcx, named(&prog, name));
+        assert!(matches!(&checked.outcome, Outcome::Error(_, m) if m.contains(why)), "{name}: {:?}", checked.outcome);
+    }
+    // the memory stays OWNER's: a copy of it would be another object
+    for name in ["SHARED", "STOLEN"] {
+        let error = exported(&prog, &tcx, name).unwrap_err();
+        assert!(error.contains("another static's mutable memory"), "{name}: {error}");
+    }
 }

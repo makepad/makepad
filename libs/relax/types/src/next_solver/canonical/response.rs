@@ -1,6 +1,6 @@
 // ported from N:rustc_next_trait_solver/src/canonical/mod.rs @8d1a764
 use super::*;
-use crate::infer::relate::{TypeRelation, TypeError, structurally_relate_tys, structurally_relate_consts, relate_fn_sig, relate_args};
+use crate::infer::relate::{TypeRelation, TypeError, structurally_relate_tys, structurally_relate_consts, relate_fn_sig, relate_args, relate_args_for_constraints};
 use crate::infer::unify_key::{ConstVariableValue, IntVarValue, FloatVarValue};
 use crate::infer::opaque_types::ProvisionalHiddenType;
 use crate::types::variance::V;
@@ -71,26 +71,34 @@ impl<'tcx> TypeRelation<'tcx> for ResponseRelating<'_, 'tcx> {
     fn binders_args(&mut self, a: &[GenericArg], b: &[GenericArg]) -> Result<Vec<GenericArg>, TypeError> { relate_args(self, a, b) }
 }
 
-pub fn canonicalize_query_response(infcx: &InferCtxt<'_>, max_input_universe: UniverseIndex, response: &Response) -> Canonical<Response> {
-    let mut resolved = fold_response(infcx.tcx, response, &mut DeepVariableResolver { infcx });
+pub fn canonicalize_query_response(infcx: &InferCtxt<'_>, max_input_universe: UniverseIndex, response: ResponseRef<'_>) -> Canonical<Response> {
+    if response.var_values.is_empty() && response.external_constraints.is_empty() {
+        return response_no_constraints_raw(&infcx.tcx.tys, UniverseIndex::ROOT, List::EMPTY, response.certainty);
+    }
+    let mut resolved = fold_response(infcx.tcx, response, &mut DeepVariableResolver::new(infcx));
     filter_irrelevant_region_constraints(infcx, &mut resolved);
     let mut c = Canonicalizer::new(infcx, CanonicalizeMode::Response { max_input_universe });
-    let value = fold_response(infcx.tcx, &resolved, &mut c);
+    let value = fold_response(infcx.tcx, resolved.view(), &mut c).intern(infcx.tcx);
     let (max_universe, _, var_kinds) = c.finalize();
     Canonical { value, max_universe, var_kinds }
 }
 
 fn compute_query_response_instantiation_values(infcx: &InferCtxt<'_>, original: &[GenericArg], response: &Canonical<Response>) -> Vec<GenericArg> {
     let previous = infcx.universe();
-    compute_query_response_instantiation_values_in_universe(infcx, original, response, previous)
+    compute_query_response_instantiation_values_in_universe(infcx, original, response.value.var_values(&infcx.tcx.tys), response.max_universe, response.var_kinds, previous)
 }
-pub(super) fn compute_query_response_instantiation_values_in_universe(infcx: &InferCtxt<'_>, original: &[GenericArg], response: &Canonical<Response>, previous: UniverseIndex) -> Vec<GenericArg> {
-    while infcx.universe().0 < previous.0 + response.max_universe.0 { infcx.create_next_universe(); }
-    assert_eq!(original.len(), response.value.var_values.len());
+pub(super) fn compute_query_response_instantiation_values_in_universe(infcx: &InferCtxt<'_>, original: &[GenericArg], var_values: &[GenericArg], max_universe: UniverseIndex, var_kinds: List<PackedCanonicalVarKind>, previous: UniverseIndex) -> Vec<GenericArg> {
+    while infcx.universe().0 < previous.0 + max_universe.0 { infcx.create_next_universe(); }
+    assert_eq!(original.len(), var_values.len());
     let tys = &infcx.tcx.tys;
-    let kinds = tys.list(response.var_kinds);
-    let mut guessed = vec![None; kinds.len()];
-    for (&orig, &value) in original.iter().zip(&response.value.var_values) {
+    let kinds = tys.list(var_kinds);
+    let mut inline = [None; 8];
+    let mut heap;
+    let guessed = if kinds.len() <= inline.len() { &mut inline[..kinds.len()] } else {
+        heap = vec![None; kinds.len()];
+        &mut heap[..]
+    };
+    for (&orig, &value) in original.iter().zip(var_values) {
         let index = match value {
             GenericArg::Type(ty) => match tys.kind(ty) {
                 TyKind::Bound(0, b) if !matches!(kinds[b.var.0 as usize].unpack(), CanonicalVarKind::Ty { .. }) => Some(b.var),
@@ -138,10 +146,14 @@ pub(super) fn compute_query_response_instantiation_values_in_universe(infcx: &In
 }
 
 pub fn instantiate_and_apply_query_response(infcx: &InferCtxt<'_>, prog: &crate::program::Program, original: &[GenericArg], response: &Canonical<Response>) -> (Vec<(GoalSource, Goal)>, Certainty) {
+    if original.is_empty() && response.max_universe == UniverseIndex::ROOT && response.var_kinds.is_empty()
+        && response.value.var_values.is_empty() && response.value.external_constraints.is_empty() {
+        return (Vec::new(), response.value.certainty);
+    }
     let values = compute_query_response_instantiation_values(infcx, original, response);
-    let response = fold_response(infcx.tcx, &response.value, &mut CanonicalInstantiator { values: &values });
+    let response = fold_response(infcx.tcx, response.value.view(infcx.tcx), &mut CanonicalInstantiator { values: &values });
     let mut relation = ResponseRelating { infcx, prog };
-    relate_args(&mut relation, original, &response.var_values).expect("invalid canonical response");
+    relate_args_for_constraints(&mut relation, original, &response.var_values).expect("invalid canonical response");
     for (constraint, _) in response.external_constraints.region_constraints {
         match constraint {
             RegionConstraint::RegionOutlives(a, b) => infcx.inner.borrow_mut().unwrap_region_constraints().make_subregion(&infcx.tcx.tys, crate::infer::region_constraints::SubregionOrigin::RelateRegionParamBound(infcx.origin_span.get()), b, a, false),
@@ -161,7 +173,7 @@ pub fn instantiate_and_apply_query_response(infcx: &InferCtxt<'_>, prog: &crate:
 
 /// eval_ctxt/mod.rs:1701-1712,1827-1902; solve/delegate.rs:386-401.
 /// Resolve first, combine leak-check visibility, then drop existential RHS-only vars.
-fn filter_irrelevant_region_constraints(infcx: &InferCtxt<'_>, response: &mut Response) {
+fn filter_irrelevant_region_constraints(infcx: &InferCtxt<'_>, response: &mut ResponseData) {
     use crate::next_solver::RegionConstraint;
     let tys = &infcx.tcx.tys;
     let mut unique = Vec::<(RegionConstraint, bool)>::new();
@@ -175,7 +187,11 @@ fn filter_irrelevant_region_constraints(infcx: &InferCtxt<'_>, response: &mut Re
         if let Some((_, prior)) = unique.iter_mut().find(|(c, _)| *c == constraint) { *prior |= visible; }
         else { unique.push((constraint, visible)); }
     }
-    response.external_constraints.region_constraints = unique;
+    // Only an existential on the right of an outlives edge can be dropped.
+    if !unique.iter().any(|&(c, _)| matches!(c, RegionConstraint::RegionOutlives(_, b) if matches!(tys.region_kind(b), RegionKind::ReVar(_)))) {
+        response.external_constraints.region_constraints = unique;
+        return;
+    }
     struct NonTrivialVars(crate::fxhash::HashSet<u32>);
     impl TypeFolder for NonTrivialVars {
         fn fold_flags(&self) -> Option<crate::types::TypeFlags> { Some(crate::types::TypeFlags::HAS_RE_INFER) }
@@ -184,17 +200,17 @@ fn filter_irrelevant_region_constraints(infcx: &InferCtxt<'_>, response: &mut Re
         }
     }
     let mut visitor = NonTrivialVars(Default::default());
-    let mut remaining = response.clone();
-    remaining.external_constraints.region_constraints.clear();
-    fold_response(infcx.tcx, &remaining, &mut visitor);
-    for &(constraint, _) in &response.external_constraints.region_constraints {
+    // (the rest of the response, without its region constraints)
+    response.external_constraints.region_constraints.clear();
+    fold_response(infcx.tcx, response.view(), &mut visitor);
+    for &(constraint, _) in &unique {
         match constraint {
             RegionConstraint::Eq(a, b) => { visitor.fold_region(tys, a, 0); visitor.fold_region(tys, b, 0); }
             RegionConstraint::RegionOutlives(a, _) => { visitor.fold_region(tys, a, 0); }
             RegionConstraint::TypeOutlives(t, _) => { visitor.fold_ty(tys, t, 0); }
         }
     }
-    response.external_constraints.region_constraints.retain(|&(constraint, _)| {
+    unique.retain(|&(constraint, _)| {
         if let RegionConstraint::RegionOutlives(a, b) = constraint {
             if let RegionKind::ReVar(vid) = tys.region_kind(b) {
                 let mut inner = infcx.inner.borrow_mut();
@@ -204,4 +220,5 @@ fn filter_irrelevant_region_constraints(infcx: &InferCtxt<'_>, response: &mut Re
         }
         true
     });
+    response.external_constraints.region_constraints = unique;
 }

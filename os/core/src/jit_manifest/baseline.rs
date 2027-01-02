@@ -91,12 +91,6 @@ pub fn baseline_rows<'a>(data: &'a [u8], m: &JitBootManifest, compiler: &str)
 
 // ------------------------------------------------------------ v2 pool: board/app matrix, O3 coverage
 
-// Mail is launchable from the WM but absent from the background O3 catalog.
-const MAIL: PrewarmAppSpec = PrewarmAppSpec {
-    app_id: "mail", package_name: "makepad-app-mail", manifest_path: "/src/apps/apps/mail/Cargo.toml",
-    aliases: &[], cargo_features: &["standalone"], is_primary_wm: false,
-};
-
 /// A MakepadOS boot target or a WM child domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolApp {
@@ -111,14 +105,13 @@ pub enum PoolApp {
 }
 
 impl PoolApp {
-    /// The catalog plus Sandbox and Mail. Keep the two restricted targets first
+    /// The catalog plus Sandbox. Keep the two restricted targets first
     /// so all WM receivers can share the same slice of child apps.
-    pub const ALL: [PoolApp; SHIPPED_PREWARM_APPS.len() + 2] = {
-        let mut apps = [Self::Sandbox; SHIPPED_PREWARM_APPS.len() + 2];
+    pub const ALL: [PoolApp; SHIPPED_PREWARM_APPS.len() + 1] = {
+        let mut apps = [Self::Sandbox; SHIPPED_PREWARM_APPS.len() + 1];
         apps[1] = Self::Dso;
         apps[2] = Self::Wm;
-        apps[3] = Self::Child(MAIL.app_id);
-        let (mut i, mut next) = (0, 4);
+        let (mut i, mut next) = (0, 3);
         while i < SHIPPED_PREWARM_APPS.len() {
             let app = &SHIPPED_PREWARM_APPS[i];
             if !app.is_primary_wm && !matches!(app.app_id.as_bytes(), b"makepad-dso") {
@@ -147,14 +140,12 @@ impl PoolApp {
     /// Resolve foreground launch names without accepting a boot target as a child.
     pub fn child(name: &str) -> Option<PoolApp> {
         let name = name.trim();
-        if name == MAIL.app_id || name == MAIL.package_name { return Some(Self::Child(MAIL.app_id)); }
         let spec = find_prewarm_app(if name == "calc" { "calculator" } else { name })?;
         Self::parse(spec.app_id).filter(|app| matches!(app, Self::Child(_)))
     }
 
     pub fn child_spec(self) -> Option<&'static PrewarmAppSpec> {
         let Self::Child(id) = self else { return None };
-        if id == MAIL.app_id { return Some(&MAIL); }
         find_prewarm_app(id).filter(|app| app.app_id == id && Self::parse(id) == Some(self))
     }
 

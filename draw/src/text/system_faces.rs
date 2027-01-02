@@ -7,7 +7,12 @@
 //! on the redraw the answer brings (the pool raises the UI signal, a signal
 //! hook redraws). The index of installed fonts is built in the background
 //! ([`super::system_fallback::SystemFallback::start_prewarm`]) only once a glyph
-//! needs it, so a text the families cover never pays for the scan.
+//! needs it, so a text the families cover never pays for the scan. Where the OS has no
+//! fonts ([`system_fonts::has_system_fonts`]) a face is missing at once, with no lookup.
+//!
+//! A bundled fallback file whose opening reads all of it
+//! ([`font_files::OPENING_READS_THE_FILE`]) opens the same way ([`open_file`]): its text draws
+//! without it until it is there.
 //!
 //! The lookups, the OS fallback's and the index build a glyph waits for are
 //! the `Cx`'s asynchronous loads of kind "font"
@@ -20,13 +25,13 @@ use {
         makepad_platform::{
             log,
             thread::{Class, TaskHandle, TaskPool},
-            Cx,
+            Cx, HostBuf,
         },
         text::fonts::Fonts,
     },
     fxhash::FxHashMap,
-    makepad_font_core::system_fonts::{self, SystemFont},
-    std::{cell::RefCell, rc::Rc},
+    makepad_font_core::{font_files, system_fonts::{self, SystemFont}},
+    std::{cell::RefCell, rc::Rc, task::Poll},
 };
 
 /// A system face as a font chain member asks for it.
@@ -60,10 +65,27 @@ enum Entry {
     Done(Option<SystemFont>),
 }
 
-/// A `Cx` global: [`lookup`], [`has_news`].
+/// A font file a worker opens, and what came of it until the family's definition takes it.
+enum FileOpen {
+    Pending(TaskHandle<Option<HostBuf>>),
+    Done(Option<HostBuf>),
+}
+
+impl FileOpen {
+    /// Takes the worker's answer in: true when it did.
+    fn land(&mut self) -> bool {
+        let Self::Pending(task) = self else { return false };
+        let Some(result) = task.try_take() else { return false };
+        *self = Self::Done(result.ok().flatten());
+        true
+    }
+}
+
+/// A `Cx` global: [`lookup`], [`open_file`], [`has_news`].
 #[derive(Default)]
 pub(crate) struct SystemFaces {
     entries: FxHashMap<SystemFaceKey, Entry>,
+    files: FxHashMap<String, FileOpen>,
     /// True when [`Self::state`] landed a lookup during a draw before [`Self::has_news`] ran.
     pending_redraw: bool,
 }
@@ -96,6 +118,31 @@ impl SystemFaces {
         }
     }
 
+    /// The file at `path`, opened on the task pool unless somebody holds it open. Ready with
+    /// None: it cannot be read. Never waits.
+    pub fn open_file(&mut self, pool: &TaskPool, path: &str) -> Poll<Option<HostBuf>> {
+        let mut open = match self.files.remove(path) {
+            Some(open) => open,
+            None => {
+                if let Some(data) = font_files::opened(path) { return Poll::Ready(Some(data)); }
+                let file = path.to_string();
+                match pool.submit(Class::Visible, move || font_files::open(&file).ok()) {
+                    Ok(task) => FileOpen::Pending(task),
+                    // No pool: nobody else can read it.
+                    Err(_) => FileOpen::Done(font_files::open(path).ok()),
+                }
+            }
+        };
+        self.pending_redraw |= open.land();
+        match open {
+            FileOpen::Done(data) => Poll::Ready(data),
+            FileOpen::Pending(_) => {
+                self.files.insert(path.to_string(), open);
+                Poll::Pending
+            }
+        }
+    }
+
     /// Whether a lookup finished since the last draw took it in: the signal
     /// hook redraws for it.
     /// A finished lookup is taken in here, where its redraw is asked: until
@@ -106,18 +153,23 @@ impl SystemFaces {
         for (key, entry) in &mut self.entries {
             lookup_done |= land(key, entry);
         }
+        for open in self.files.values_mut() {
+            lookup_done |= open.land();
+        }
         lookup_done
     }
 
-    /// The lookups no draw or signal has taken in yet: what will change the
+    /// The lookups and files no draw or signal has taken in yet: what will change the
     /// text once it lands.
     pub fn in_flight(&self) -> usize {
         self.entries.values().filter(|entry| matches!(entry, Entry::Pending(_))).count()
+            + self.files.values().filter(|open| matches!(open, FileOpen::Pending(_))).count()
     }
 }
 
 /// `key`'s lookup, submitted to the task pool.
 fn submit(pool: &TaskPool, key: &SystemFaceKey) -> Entry {
+    if !system_fonts::has_system_fonts() { return Entry::Done(None); }
     let name = key.name.clone();
     let (weight, italic) = (key.weight, key.italic);
     match pool.submit(Class::Visible, move || system_fonts::find_family(&name, weight, italic)) {
@@ -169,10 +221,22 @@ pub(crate) fn lookup(cx: &mut Cx, key: &SystemFaceKey) -> SystemFaceState {
     faces(cx).state(&pool, key)
 }
 
+/// [`SystemFaces::open_file`] on the `Cx`'s global.
+pub(crate) fn open_file(cx: &mut Cx, path: &str) -> Poll<Option<HostBuf>> {
+    let pool = cx.task_pool();
+    faces(cx).open_file(&pool, path)
+}
+
 /// [`SystemFaces::start`] on the `Cx`'s global.
 pub(crate) fn start_lookup(cx: &mut Cx, key: &SystemFaceKey) {
     let pool = cx.task_pool();
     faces(cx).start(&pool, key);
+}
+
+/// The faces looked up on this `Cx` so far.
+#[cfg(test)]
+pub(crate) fn lookups_started(cx: &mut Cx) -> usize {
+    faces(cx).entries.len()
 }
 
 /// [`SystemFaces::has_news`] on the `Cx`'s global (false before any lookup).
@@ -204,5 +268,33 @@ mod tests {
         assert_ne!(faces.state(&pool, &key), SystemFaceState::Pending);
         assert!(faces.has_news(), "landing via state() must retain news for the signal hook");
         assert!(!faces.has_news(), "news must clear once consumed");
+    }
+
+    /// A file opens on the pool while text draws without it, counts as a load until it is
+    /// taken in, asks for one redraw, and is at hand at once while somebody holds it.
+    #[test]
+    fn a_file_opens_beside_the_ui_and_asks_for_one_redraw() {
+        let mut faces = SystemFaces::default();
+        let cx = Cx::new(Box::new(|_, _| {}));
+        let pool = cx.task_pool();
+        let file = |name: &str| format!("{}/../widgets/resources/{name}", env!("CARGO_MANIFEST_DIR"));
+        let opens = |faces: &mut SystemFaces, path: &str| {
+            assert!(faces.open_file(&pool, path).is_pending());
+            assert_eq!(faces.in_flight(), 1);
+            let start = Instant::now();
+            while !faces.has_news() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!faces.has_news(), "one redraw");
+            assert_eq!(faces.in_flight(), 0);
+            match faces.open_file(&pool, path) {
+                Poll::Ready(data) => data,
+                Poll::Pending => panic!("{path} did not open"),
+            }
+        };
+        let path = file("jetbrains_mono_variable.ttf");
+        let data = opens(&mut faces, &path).expect("a bundled font");
+        assert!(matches!(faces.open_file(&pool, &path), Poll::Ready(Some(again)) if again.ptr_eq(&data)));
+        assert!(opens(&mut faces, &file("no-such-font.ttf")).is_none());
     }
 }

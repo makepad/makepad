@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 use crate::rir::*;
+use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
@@ -233,7 +234,7 @@ pub struct Options {
     pub remat: bool,
     /// single-use values move down to their reader (`sink_trees`): pushed there, not via a local
     pub sink: bool,
-    /// parameters of a declared narrow integer or pointer type (Func::param_ints) are i32
+    /// parameters of a declared narrow integer or pointer type (`Param::int`) are i32
     /// whatever their callers pass (else only when every direct call passes a narrow value)
     pub narrow_declared: bool,
     /// the same for frame addresses used mostly as memory bases (the frame offset folds into
@@ -370,7 +371,7 @@ struct Body {
 /// Resolve one-to-one call chains once. Leave recursive chains alone.
 pub fn resolve_forwarders(mut edges: HashMap<u32, u32>) -> HashMap<u32, u32> {
     let mut resolved = HashMap::new();
-    let mut recursive = std::collections::HashSet::new();
+    let mut recursive = FxHashSet::default();
     let mut path = Vec::new();
     for start in edges.keys().copied().collect::<Vec<_>>() {
         let mut dest = start;
@@ -421,14 +422,14 @@ struct DataSeg {
 #[derive(Default)]
 struct Shared {
     types: Vec<FnType>,
-    type_ix: HashMap<FnType, u32>,
+    type_ix: FxHashMap<FnType, u32>,
     imports: Vec<(String, String, u32)>,
-    import_ix: HashMap<(String, String), u32>,
+    import_ix: FxHashMap<(String, String), u32>,
     helpers: Vec<Helper>,
-    helper_ix: HashMap<Helper, u32>,
+    helper_ix: FxHashMap<Helper, u32>,
     helper_bodies: Vec<Option<Body>>,
     table: Vec<Option<FRef>>,
-    table_ix: HashMap<u32, u32>,
+    table_ix: FxHashMap<u32, u32>,
     untraced_entry: Option<u32>,
     untraced_targets: Vec<u32>,
     uses_tag: bool,
@@ -477,7 +478,7 @@ impl Shared {
 
     /// Intern each shard's symbols in module order. Only bodies that actually
     /// emitted a function address claim a table slot, in instruction order.
-    fn merge(&mut self, part: Shared, bodies: &mut [Result<Body, String>], fn_ix: &HashMap<u32, u32>) {
+    fn merge(&mut self, part: Shared, bodies: &mut [Result<Body, String>], fn_ix: &FnIx) {
         self.uses_tag |= part.uses_tag;
         self.uses_table |= part.uses_table;
         let types: Vec<_> = part.types.into_iter().map(|t| self.ty(t)).collect();
@@ -522,11 +523,57 @@ struct Shard {
     hit: bool,
 }
 
+/// Function id -> its index in the module. Ids are the unit's function slots, so a table by id;
+/// every call instruction looks its callee up. Sparse high ids spill to `overflow`.
+#[derive(Default)]
+struct FnIx {
+    /// `NONE`: not in the module
+    by_id: Vec<u32>,
+    overflow: FxHashMap<u32, u32>,
+    len: u32,
+}
+
+impl FnIx {
+    const NONE: u32 = u32::MAX;
+    const DENSE_LIMIT: usize = 1 << 20;
+
+    fn get(&self, id: u32) -> Option<u32> {
+        let at = id as usize;
+        if at < Self::DENSE_LIMIT {
+            self.by_id.get(at).copied().filter(|&i| i != Self::NONE)
+        } else if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&id).copied()
+        }
+    }
+    fn contains(&self, id: u32) -> bool { self.get(id).is_some() }
+    fn index(&self, id: u32) -> u32 { self.get(id).expect("a function of the module") }
+    fn len(&self) -> usize { self.len as usize }
+    /// Gives `id` the next index unless it has one.
+    fn reserve(&mut self, id: u32) {
+        let at = id as usize;
+        if at < Self::DENSE_LIMIT {
+            if at >= self.by_id.len() { self.by_id.resize(at + 1, Self::NONE); }
+            if self.by_id[at] == Self::NONE {
+                self.by_id[at] = self.len;
+                self.len += 1;
+            }
+        } else {
+            self.overflow.entry(id).or_insert_with(|| {
+                let ix = self.len;
+                self.len += 1;
+                ix
+            });
+        }
+    }
+}
+
 pub struct Module<'a> {
     opts: Options,
     cache_path: Option<std::path::PathBuf>,
     funcs: Vec<(u32, Option<Cow<'a, Func>>)>,
-    fn_ix: HashMap<u32, u32>,
+    fn_ix: FnIx,
     exports: Vec<(String, u32)>,
     data: Vec<DataSeg>,
     custom: BTreeMap<String, Vec<u8>>,
@@ -542,7 +589,7 @@ impl<'a> Module<'a> {
             opts,
             cache_path: None,
             funcs: Vec::new(),
-            fn_ix: HashMap::new(),
+            fn_ix: FnIx::default(),
             exports: Vec::new(),
             data: Vec::new(),
             custom: BTreeMap::new(),
@@ -579,13 +626,12 @@ impl<'a> Module<'a> {
 
     /// Reserve an index before data placement. Supply the body before finish.
     pub fn reserve_func(&mut self, id: u32) {
-        let next = self.fn_ix.len() as u32;
-        self.fn_ix.entry(id).or_insert(next);
+        self.fn_ix.reserve(id);
     }
 
     fn insert_func(&mut self, id: u32, f: Cow<'a, Func>) {
         self.reserve_func(id);
-        let i = self.fn_ix[&id] as usize;
+        let i = self.fn_ix.index(id) as usize;
         // The driver can reserve every id before draining its map. Commit
         // body storage as ownership transfers, without growing a second map.
         if i >= self.funcs.len() {
@@ -668,18 +714,18 @@ impl<'a> Module<'a> {
     /// which remaining single results have no caller demanding the high half.
     fn signatures(&self, funcs: &[(u32, &Func)], link: &dyn Link, workers: usize) -> Vec<Sig> {
         let n = funcs.len();
-        let mut sigs: Vec<Sig> = funcs.iter().map(|(_, f)| Sig { params: vec![0; f.params.len()], ret: vec![0; f.rets.len()] }).collect();
+        let mut sigs: Vec<Sig> = funcs.iter().map(|(_, f)| Sig { params: vec![0; f.params.len()], ret: vec![0; f.rets().len()] }).collect();
         if self.opts.memory64 {
             return sigs;
         }
         let mut fixed = vec![false; n];
         for (&id, _) in &self.sh.table_ix {
-            if let Some(&u) = self.fn_ix.get(&id) {
+            if let Some(u) = self.fn_ix.get(id) {
                 fixed[u as usize] = true;
             }
         }
         for (_, id) in &self.exports {
-            if let Some(&u) = self.fn_ix.get(id) {
+            if let Some(u) = self.fn_ix.get(*id) {
                 fixed[u as usize] = true;
             }
         }
@@ -687,20 +733,20 @@ impl<'a> Module<'a> {
         let mut calls = vec![Vec::new(); n];
         for u in 0..n {
             let f = funcs[u].1;
-            if funcs[u].1.cabi.is_some() {
+            if funcs[u].1.aux().cabi.is_some() {
                 fixed[u] = true;
             }
             for b in &f.blocks {
-                for i in &b.insts {
+                for i in b.insts {
                     if let Inst::FnAddr(_, t) = i {
-                        if let Some(&c) = self.fn_ix.get(t) {
+                        if let Some(c) = self.fn_ix.get(*t) {
                             fixed[c as usize] = true;
                         }
                     }
-                    if let Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), args, results) = i {
-                        if let Some(&v) = self.fn_ix.get(id) {
-                            callers[v as usize].push((u, args.as_slice()));
-                            calls[u].push((v as usize, args.as_slice(), results.as_slice()));
+                    if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), args, rets: results, .. }) = f.ops.as_call(i) {
+                        if let Some(v) = self.fn_ix.get(id) {
+                            callers[v as usize].push((u, args));
+                            calls[u].push((v as usize, args, results));
                         }
                     }
                 }
@@ -710,7 +756,7 @@ impl<'a> Module<'a> {
         // adapter. Indirect callers retain the original wide signature.
         let dual: Vec<_> = funcs.iter().enumerate().map(|(u, (id, f))| {
             self.opts.compressed_data && fixed[u] && !callers[u].is_empty()
-                && f.cabi.is_none() && f.rets.len() <= 1 && !self.exports.iter().any(|(_, t)| t == id)
+                && f.aux().cabi.is_none() && f.rets().len() <= 1 && !self.exports.iter().any(|(_, t)| t == id)
         }).collect();
         // A signature change can affect callers. A change to an actual argument can
         // affect the callee. Keep the previous wave's facts, including those from
@@ -719,17 +765,17 @@ impl<'a> Module<'a> {
         let mut active: Vec<_> = (0..n).collect();
         let mut queued = vec![false; n];
         while !active.is_empty() {
-            let csig = |id: u32| self.fn_ix.get(&id).map(|&u| &sigs[u as usize]);
+            let csig = |id: u32| self.fn_ix.get(id).map(|u| &sigs[u as usize]);
             let mut next = vec![Vec::new(); active.len()];
             parallel_mut(&mut next, workers, |index, result| {
                 let u = active[index];
                 let f = funcs[u].1;
                 let seeds: Vec<u8> = f.params.iter().enumerate().map(|(i, p)| {
-                    if fixed[u] && !dual[u] || f.vregs[p.0 as usize] != Cls::I {
+                    if fixed[u] && !dual[u] || f.cls(p.vreg) != Cls::I {
                         0
-                    } else if f.nonnull.contains(p) || f.deref.iter().any(|(d, _)| d == p) {
+                    } else if f.has(p.vreg, NONNULL | HAS_DEREF) {
                         KZ
-                    } else if let Some(&(_, _, signed)) = f.param_ints.iter().find(|x| x.0 == *p).filter(|x| x.1 <= 4 && self.opts.narrow_declared) {
+                    } else if let Some((_, signed)) = p.int().filter(|x| x.0 <= 4 && self.opts.narrow_declared) {
                         // a declared integer or pointer of at most 32 bits (a wasm32 usize, u32,
                         // i32, bool, pointer): an i32 as rustc's wasm32 ABI passes it, whatever the
                         // callers computed it from (a wide value is wrapped at the call)
@@ -765,10 +811,10 @@ impl<'a> Module<'a> {
                 }
                 if fixed[u] && !dual[u] { continue; }
                 let k = &facts[u];
-                let params: Vec<u8> = f.params.iter().map(|p| k[p.0 as usize]).collect();
-                let mut ret: Vec<u8> = f.rets.iter().map(|c| if *c == Cls::I { KZ | KS } else { 0 }).collect();
+                let params: Vec<u8> = f.params.iter().map(|p| k[p.vreg.0 as usize]).collect();
+                let mut ret: Vec<u8> = f.rets().iter().map(|c| if *c == Cls::I { KZ | KS } else { 0 }).collect();
                 for b in &f.blocks {
-                    if let Term::Ret(vs) = &b.term {
+                    if let Some(vs) = f.ops.as_ret(&b.term) {
                         for (r, v) in ret.iter_mut().zip(vs) {
                             *r &= k[v.0 as usize] & (KZ | KS);
                         }
@@ -791,8 +837,8 @@ impl<'a> Module<'a> {
         let mut work = Vec::new();
         for u in 0..n {
             let f = funcs[u].1;
-            if !fixed[u] && (self.opts.compressed_data || f.rets.len() == 1) {
-                for (kind, &cls) in sigs[u].ret.iter_mut().zip(&f.rets) {
+            if !fixed[u] && (self.opts.compressed_data || f.rets().len() == 1) {
+                for (kind, &cls) in sigs[u].ret.iter_mut().zip(f.rets()) {
                     if cls == Cls::I && *kind == 0 { *kind = KL; }
                 }
             }
@@ -804,7 +850,7 @@ impl<'a> Module<'a> {
         while let Some(u) = work.pop() {
             queued[u] = false;
             let f = funcs[u].1;
-            let csig = |id: u32| self.fn_ix.get(&id).map(|&v| &sigs[v as usize]);
+            let csig = |id: u32| self.fn_ix.get(id).map(|v| &sigs[v as usize]);
             let k = narrow_kinds(f, &self.opts, link, &sigs[u].params, &sigs[u].ret, &csig);
             for &(v, _, results) in &calls[u] {
                 let mut changed = false;
@@ -852,11 +898,12 @@ impl<'a> Module<'a> {
         const SHARD: usize = 32;
         let cache = self.cache_path.as_deref().filter(|_| !ctx_bytes_on())
             .map(|path| cache::Cache::open(path, &opts, self.sh.tls));
+        let cache_ix: HashMap<u32, u32> = if cache.is_some() { funcs.iter().enumerate().map(|(u, f)| (f.0, u as u32)).collect() } else { HashMap::new() };
         let mut parts: Vec<_> = funcs.chunks(SHARD).map(|_| Shard::default()).collect();
         parallel_mut(&mut parts, workers, |part, shard| {
             let start = part * SHARD;
             let range = start..(start + SHARD).min(funcs.len());
-            if cache.as_ref().is_some_and(|c| c.lookup(shard, range.clone(), &funcs, &self.fn_ix, &sigs, link)) { return; }
+            if cache.as_ref().is_some_and(|c| c.lookup(shard, range.clone(), &funcs, &cache_ix, &sigs, link)) { return; }
             let Shard { sh, results, unresolved, .. } = shard;
             sh.tls = self.sh.tls;
             results.reserve(range.len());
@@ -866,7 +913,7 @@ impl<'a> Module<'a> {
                 unresolved.extend(sh.untraced_targets.drain(..).map(|target| (id, target)));
             }
         });
-        let cached_functions = cache.map_or(0, |c| c.publish(&parts, &self.fn_ix));
+        let cached_functions = cache.map_or(0, |c| c.publish(&parts, &cache_ix));
         for Shard { sh, mut results, unresolved, .. } in parts {
             self.sh.merge(sh, &mut results, &self.fn_ix);
             untraced_calls.extend(unresolved);
@@ -887,7 +934,7 @@ impl<'a> Module<'a> {
         // uses i32. Only a proven extension may recreate the high half.
         for (u, (id, f)) in funcs.iter().enumerate() {
             let Some(&slot) = self.sh.table_ix.get(id) else { continue };
-            if f.cabi.is_some() { continue; }
+            if f.aux().cabi.is_some() { continue; }
             let Ok(t) = func_type(f) else { continue };
             if t == self.sh.types[bodies[u].ty as usize] { continue; }
             let mut bytes = vec![0];
@@ -908,9 +955,9 @@ impl<'a> Module<'a> {
         }
         // C exports and table entries share one ABI. FnAddr and data relocations
         // have reserved their slots by now. Direct calls still name the RIR body.
-        let mut export_ix: HashMap<_, _> = self.exports.iter().map(|(_, id)| (*id, self.fn_ix[id])).collect();
+        let mut export_ix: FxHashMap<_, _> = self.exports.iter().map(|(_, id)| (*id, self.fn_ix.index(*id))).collect();
         for (u, (id, f)) in funcs.iter().enumerate() {
-            let Some(sig) = &f.cabi else { continue };
+            let Some(sig) = &f.aux().cabi else { continue };
             let slot = self.sh.table_ix.get(id).copied();
             if slot.is_none() && !export_ix.contains_key(id) { continue; }
             let internal = &self.sh.types[bodies[u].ty as usize];
@@ -1013,7 +1060,7 @@ impl<'a> Module<'a> {
             // Only relocation targets change as aliases collapse. Compare the
             // immutable instruction bytes once and revisit just the collisions.
             let mut group = vec![usize::MAX; all_b.len()];
-            let mut first = HashMap::with_capacity(all_b.len());
+            let mut first = FxHashMap::with_capacity_and_hasher(all_b.len(), Default::default());
             for (k, b) in all_b.iter().enumerate() {
                 if canon[ni + k] != ni + k { continue; }
                 let leader = *first.entry((b.ty, &b.bytes[..])).or_insert(k);
@@ -1031,7 +1078,7 @@ impl<'a> Module<'a> {
                 g
             };
             loop {
-                let mut seen = HashMap::with_capacity(candidates.len());
+                let mut seen = FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
                 let mut changed = false;
                 for &(k, group) in &candidates {
                     let g = ni + k;
@@ -1115,7 +1162,7 @@ impl<'a> Module<'a> {
                 dord.sort_by(|a, b| body(*a).cmp(body(*b)).then(a.cmp(b)));
             }
         } else if opts.order_by_name {
-            let key = |g: usize| if g < ni + funcs.len() { funcs[g - ni].1.as_str() } else { "\u{10FFFF}" };
+            let key = |g: usize| if g < ni + funcs.len() { funcs[g - ni].1.as_deref().unwrap_or_default() } else { "\u{10FFFF}" };
             dord.sort_by(|a, b| key(*a).cmp(key(*b)).then(a.cmp(b)));
         } else {
             dord.sort_by(|a, b| fuse[*b].cmp(&fuse[*a]).then(a.cmp(b)));
@@ -1386,7 +1433,7 @@ impl<'a> Module<'a> {
         }
         if opts.names {
             let mut sub = Vec::new();
-            let mut named: Vec<(u32, &str)> = funcs.iter().enumerate().filter(|(u, _)| canon[ni + u] == ni + u).map(|(u, (_, name))| (fmap[ni + u], name.as_str())).collect();
+            let mut named: Vec<(u32, &str)> = funcs.iter().enumerate().filter(|(u, _)| canon[ni + u] == ni + u).map(|(u, (_, name))| (fmap[ni + u], name.as_deref().unwrap_or_default())).collect();
             named.extend(init_tls.map(|h| (fmap[gidx(FRef::Helper(h))], "__wasm_init_tls")));
             named.extend(init_memory.map(|h| (fmap[gidx(FRef::Helper(h))], "__wasm_init_memory")));
             named.sort();
@@ -1414,7 +1461,7 @@ impl<'a> Module<'a> {
         st.untraced_sites = untraced_calls.len();
         st.untraced_calls = untraced_calls;
         // a folded copy emits no body: 0 bytes
-        st.fn_sizes = funcs.iter_mut().zip(bodies.iter()).enumerate().map(|(k, ((id, name), b))| (*id, std::mem::take(name), if canon[ni + k] == ni + k { b.bytes.len() } else { 0 })).collect();
+        st.fn_sizes = funcs.iter_mut().zip(bodies.iter()).enumerate().map(|(k, ((id, name), b))| (*id, name.take().map_or_else(String::new, |n| n.to_string()), if canon[ni + k] == ni + k { b.bytes.len() } else { 0 })).collect();
         if ctx_bytes_on() {
             st.fn_ctx_bytes = funcs.iter().zip(bodies.iter_mut()).enumerate().filter(|(k, _)| canon[ni + k] == ni + k).map(|(_, ((id, _), b))| (*id, std::mem::take(&mut b.ctx))).collect();
         }
@@ -1442,12 +1489,12 @@ fn sort_by_leb_width<T: Ord>(items: &mut [T], start: usize, uses: impl Fn(&T) ->
     }
 }
 
-fn table_index(sh: &mut Shared, fn_ix: &HashMap<u32, u32>, id: u32) -> u32 {
+fn table_index(sh: &mut Shared, fn_ix: &FnIx, id: u32) -> u32 {
     if let Some(&t) = sh.table_ix.get(&id) {
         return t;
     }
-    let t = match fn_ix.get(&id) {
-        Some(&u) => {
+    let t = match fn_ix.get(id) {
+        Some(u) => {
             sh.table.push(Some(FRef::User(u)));
             sh.table.len() as u32 - 1
         }
@@ -1534,10 +1581,10 @@ fn compact_data(segs: Vec<DataSeg>, compressed: bool) -> Vec<DataSeg> {
 fn func_type(f: &Func) -> Result<FnType, String> {
     let mut params = Vec::with_capacity(f.params.len());
     for p in &f.params {
-        params.push(val_of(f.vregs[p.0 as usize])?);
+        params.push(val_of(f.cls(p.vreg))?);
     }
-    let mut results = Vec::with_capacity(f.rets.len());
-    for r in &f.rets {
+    let mut results = Vec::with_capacity(f.rets().len());
+    for r in f.rets() {
         results.push(val_of(*r)?);
     }
     Ok(FnType { params, results })
@@ -1613,14 +1660,14 @@ fn analyse(f: &Func) -> Cfg {
     let mut post = Vec::with_capacity(n);
     let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
     seen[0] = true;
-    stack.push((0, f.blocks[0].term.succs().collect(), 0));
+    stack.push((0, f.blocks[0].term.succs(&f.ops).collect(), 0));
     while let Some(top) = stack.last_mut() {
         if top.2 < top.1.len() {
             let s = top.1[top.2];
             top.2 += 1;
             if !seen[s as usize] {
                 seen[s as usize] = true;
-                let ss = f.blocks[s as usize].term.succs().collect();
+                let ss = f.blocks[s as usize].term.succs(&f.ops).collect();
                 stack.push((s, ss, 0));
             }
         } else {
@@ -1636,7 +1683,7 @@ fn analyse(f: &Func) -> Cfg {
     }
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
     for &b in &rpo {
-        for s in f.blocks[b as usize].term.succs() {
+        for s in f.blocks[b as usize].term.succs(&f.ops) {
             preds[s as usize].push(b);
         }
     }
@@ -1794,17 +1841,17 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
     let mut defs_ok = vec![true; nv];
     let mut put = |d: VReg, bits: u8| k[d.0 as usize] &= bits;
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in b.insts {
             // Only expression definitions can later be narrowed by demand.
-            if let Inst::Call(Callee::Fn(id), _, results) = i {
-                let sig = csig(*id);
+            if let Some(CallRef { callee: Callee::Fn(id), rets: results, .. }) = f.ops.as_call(i) {
+                let sig = csig(id);
                 for (j, d) in results.iter().enumerate() {
                     has_def[d.0 as usize] = true;
                     defs_ok[d.0 as usize] &= sig.is_some_and(|s| s.ret.get(j) == Some(&KL));
                 }
             } else {
-                let expr = !matches!(i, Inst::Call(..)) && tree_def(i).is_some();
-                i.defs(|d| {
+                let expr = !matches!(i, any_call!()) && tree_def(&f.ops, i).is_some();
+                i.defs(&f.ops, |d| {
                     has_def[d.0 as usize] = true;
                     defs_ok[d.0 as usize] &= expr;
                 });
@@ -1821,7 +1868,7 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
                 Inst::IBin(IOp::And | IOp::Or | IOp::Xor, ..)
                 | Inst::IBinI(IOp::And | IOp::Or | IOp::Xor, ..)
                 | Inst::Conv(Conv::IntToInt(_), ..) | Inst::Sel(..) | Inst::Mov(..) => {
-                    i.for_uses(|v| {
+                    i.for_uses(&f.ops, |v| {
                         let head = &mut heads[v.0 as usize];
                         edges.push((i, *head));
                         *head = edges.len() - 1;
@@ -1838,26 +1885,26 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
                 Inst::Conv(Conv::FToBits(false), d, _) | Inst::SlotAddr(d, _) | Inst::FnAddr(d, _) => put(d, KZ),
                 Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) if o.shared_max_pages.is_some() => put(d, KZ),
                 Inst::Addr(d, s) | Inst::TlsAddr(d, s) | Inst::TlsStatic(d, s) => put(d, const_kind(link.sym(s.id).wrapping_add(s.off as u64) as i64) & KZ),
-                Inst::VExtract(d, _, _) if f.vregs[d.0 as usize] == Cls::I => put(d, KS),
-                Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), _, ref rets) => {
+                Inst::VExtract(d, _, _) if f.cls(d) == Cls::I => put(d, KS),
+                _ if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), rets, .. }) = f.ops.as_call(i) => {
                     let sig = csig(id);
                     for (j, r) in rets.iter().enumerate() {
                         put(*r, sig.and_then(|s| s.ret.get(j)).copied().unwrap_or(0));
                     }
                 }
-                _ => i.defs(|d| put(d, 0)),
+                _ => i.defs(&f.ops, |d| put(d, 0)),
             }
         }
     }
     for (i, p) in f.params.iter().enumerate() {
-        let v = p.0 as usize;
+        let v = p.vreg.0 as usize;
         let seed = pk.get(i).copied().unwrap_or(0);
         k[v] &= seed & (KZ | KS);
         defs_ok[v] = !has_def[v] && seed == KL;
         has_def[v] = true;
     }
     for v in 0..nv {
-        if !has_def[v] || f.vregs[v] != Cls::I {
+        if !has_def[v] || f.vregs[v].cls() != Cls::I {
             k[v] = 0;
             defs_ok[v] = false;
         }
@@ -1895,9 +1942,9 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
     let mut low = Vec::new();
     let mut check_uses = |i: &Inst, k: &[u8], wide: &mut Vec<VReg>| {
         low.clear();
-        low_uses(i, k, &mut low);
-        if let Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), args, _) = i {
-            if let Some(s) = csig(*id) {
+        low_uses(&f.ops, i, k, &mut low);
+        if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), args, .. }) = f.ops.as_call(i) {
+            if let Some(s) = csig(id) {
                 for (a, p) in args.iter().zip(&s.params) {
                     if *p != 0 {
                         low.push(*a);
@@ -1905,7 +1952,7 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
                 }
             }
         }
-        i.for_uses(|u| {
+        i.for_uses(&f.ops, |u| {
             if k[u.0 as usize] == KL {
                 if let Some(p) = low.iter().position(|l| *l == u) {
                     low.swap_remove(p);
@@ -1916,8 +1963,8 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
         });
     };
     for b in &f.blocks {
-        for i in &b.insts {
-            if let Some(d) = tree_def(i) {
+        for i in b.insts {
+            if let Some(d) = tree_def(&f.ops, i) {
                 if k[d.0 as usize] == KL {
                     let head = &mut heads[d.0 as usize];
                     edges.push((i, *head));
@@ -1928,8 +1975,8 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
         }
         match &b.term {
             Term::Branch(c, ..) | Term::Switch(c, _) => wide.push(*c),
-            Term::BranchCmp(c, ..) => c.uses(|v| wide.push(v)),
-            Term::Ret(v) => for (j, &r) in v.iter().enumerate() {
+            Term::BranchCmp(c, ..) => f.ops.cmp(*c).uses(|v| wide.push(v)),
+            _ if let Some(v) = f.ops.as_ret(&b.term) => for (j, &r) in v.iter().enumerate() {
                 if ret.get(j) != Some(&KL) { wide.push(r); }
             },
             _ => {}
@@ -1951,7 +1998,7 @@ fn narrow_kinds<'s>(f: &Func, o: &Options, link: &dyn Link, pk: &[u8], ret: &[u8
 
 /// The operands instruction `i` reads as their low 32 bits (wasm32 addresses, narrow stores and
 /// vector lanes, and the operands `Fx::expr32` reads for a narrow result), given the narrow kinds.
-fn low_uses(i: &Inst, k: &[u8], out: &mut Vec<VReg>) {
+fn low_uses(ops: &OpPool, i: &Inst, k: &[u8], out: &mut Vec<VReg>) {
     let narrow = |d: VReg| k[d.0 as usize] != 0;
     let small = |m: Mem| matches!(m, Mem::Int(1 | 2 | 4, _));
     match *i {
@@ -1978,10 +2025,10 @@ fn low_uses(i: &Inst, k: &[u8], out: &mut Vec<VReg>) {
         Inst::VX(VX::Splat(w), _, x, _) if w != VW::D => out.push(x),
         Inst::VX(VX::Insert(w, _), _, _, y) if w != VW::D => out.push(y),
         Inst::Conv(Conv::BitsToF(false), _, x) => out.push(x),
-        Inst::Call(Callee::Indirect(x) | Callee::CIndirect(x, _), _, _) => out.push(x),
+        _ if let Some(CallRef { callee: Callee::Indirect(x) | Callee::CIndirect(x, _), .. }) = ops.as_call(i) => out.push(x),
         _ => {}
     }
-    let Some(d) = tree_def(i) else { return };
+    let Some(d) = tree_def(ops, i) else { return };
     if !narrow(d) {
         return;
     }
@@ -2001,7 +2048,7 @@ const DISPATCH: u32 = u32::MAX - 1;
 struct Fx<'a> {
     o: &'a Options,
     f: &'a Func,
-    fn_ix: &'a HashMap<u32, u32>,
+    fn_ix: &'a FnIx,
     funcs: &'a [(u32, &'a Func)],
     link: &'a dyn Link,
     sh: &'a mut Shared,
@@ -2051,7 +2098,7 @@ struct Fx<'a> {
     small5: Vec<bool>,
     /// RELAX_WASM_EXPORT_FNLIST: code bytes per inline context (rir::pos_ctx of the
     /// statement's position; a block's terminator counts with its last statement)
-    ctx_bytes: Option<HashMap<u64, i64>>,
+    ctx_bytes: Option<FxHashMap<u64, i64>>,
     /// bytes attributed so far (a terminator emits its nested blocks: they claim their own)
     ctx_claimed: i64,
 }
@@ -2064,9 +2111,9 @@ fn ctx_bytes_on() -> bool {
 
 /// Whether a call's arguments are pushed for the call itself (a direct call of a module
 /// function, a bound host symbol, an indirect call): only then may they be expression trees.
-fn direct_callee(c: &Callee, fn_ix: &HashMap<u32, u32>, link: &dyn Link) -> bool {
+fn direct_callee(c: Callee, fn_ix: &FnIx, link: &dyn Link) -> bool {
     match c {
-        Callee::Fn(id) | Callee::CFn(id, _) => fn_ix.contains_key(id),
+        Callee::Fn(id) | Callee::CFn(id, _) => fn_ix.contains(id),
         Callee::Host(s) | Callee::CHost(s, _) => !matches!(link.host(s.id), HostBind::Trap),
         Callee::Indirect(_) | Callee::CIndirect(..) => true,
         Callee::Part(_) | Callee::Asm(_) => false,
@@ -2080,7 +2127,23 @@ enum Operands {
     One([VReg; 1]),
     Two([VReg; 2]),
     Three([VReg; 3]),
-    List(Vec<VReg>),
+    // A thin pointer leaves room for three inline registers beside the discriminant.
+    List(Box<Vec<VReg>>),
+}
+
+const _: () = assert!(std::mem::size_of::<Operands>() <= 16);
+
+impl Operands {
+    /// `args`, then `last` (an indirect call's target): inline up to three.
+    fn list(args: &[VReg], last: Option<VReg>) -> Self {
+        match (args, last) {
+            (&[], None) => Self::Empty,
+            (&[a], None) | (&[], Some(a)) => Self::One([a]),
+            (&[a, b], None) | (&[a], Some(b)) => Self::Two([a, b]),
+            (&[a, b, c], None) | (&[a, b], Some(c)) => Self::Three([a, b, c]),
+            _ => Self::List(Box::new(args.iter().copied().chain(last).collect())),
+        }
+    }
 }
 
 impl std::ops::Deref for Operands {
@@ -2098,7 +2161,7 @@ impl std::ops::Deref for Operands {
 
 /// An instruction's operands in wasm push order, for the ones an expression tree may supply
 /// (`invoke_call`: the call an invoke block ends with, whose arguments are not trees).
-fn push_operands(i: &Inst, invoke_call: bool, direct: &dyn Fn(&Callee) -> bool) -> Operands {
+fn push_operands(ops: &OpPool, i: &Inst, invoke_call: bool, direct: &dyn Fn(Callee) -> bool) -> Operands {
     match i {
         Inst::Mov(_, a) | Inst::INeg(_, _, a) | Inst::INot(_, _, a) | Inst::IBit(_, _, a) | Inst::IBinI(_, _, _, a, _) | Inst::ICmpI(_, _, _, a, _) | Inst::FUnary(_, _, _, a) | Inst::Conv(_, _, a) | Inst::Load(_, _, a, _) | Inst::AtomicLoad(_, _, _, a) => Operands::One([*a]),
         Inst::IBin(_, _, _, a, b) | Inst::ICmp(_, _, _, a, b) | Inst::FBin(_, _, _, a, b) | Inst::FCmp(_, _, _, a, b) => Operands::Two([*a, *b]),
@@ -2124,25 +2187,25 @@ fn push_operands(i: &Inst, invoke_call: bool, direct: &dyn Fn(&Callee) -> bool) 
             _ if vx_native(*op) => Operands::Two([*a, *b]),
             _ => Operands::Empty,
         },
-        Inst::Call(c, args, _) if !invoke_call => {
+        _ if let Some(CallRef { callee: c, args, .. }) = ops.as_call(i) && !invoke_call => {
             if !direct(c) {
                 return Operands::Empty;
             }
-            let mut v = args.clone();
-            if let Callee::Indirect(x) | Callee::CIndirect(x, _) = c {
-                v.push(*x);
-            }
-            Operands::List(v)
+            let target = match c {
+                Callee::Indirect(x) | Callee::CIndirect(x, _) => Some(x),
+                _ => None,
+            };
+            Operands::list(args, target)
         }
         _ => Operands::Empty,
     }
 }
 
 /// The terminator operands an expression tree may supply.
-fn term_operands(t: &Term) -> Operands {
+fn term_operands(ops: &OpPool, t: &Term) -> Operands {
     match t {
         Term::Branch(c, ..) | Term::Switch(c, _) => Operands::One([*c]),
-        Term::Ret(v) => Operands::List(v.clone()),
+        _ if let Some(v) = ops.as_ret(t) => Operands::list(v, None),
         _ => Operands::Empty,
     }
 }
@@ -2158,22 +2221,22 @@ const SINK_WINDOW: usize = 256;
 /// reader). A definition moves past an instruction only when that one writes none of its
 /// operands. Only in-bounds loads from immutable data and private slots may pass unrelated
 /// stores. Calls, TLS addresses and memory effects never move.
-fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compact: bool, ro: Option<crate::passes::RoReader>) {
+fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(Callee) -> bool, compact: bool, ro: Option<crate::passes::RoReader>) {
     let f = body.as_ref();
     let nv = f.vregs.len();
     let mut defs = vec![0u32; nv];
     let mut uses = vec![0u32; nv];
     for p in &f.params {
-        defs[p.0 as usize] += 2;
+        defs[p.vreg.0 as usize] += 2;
     }
     for b in &f.blocks {
-        for i in &b.insts {
-            i.for_uses(|v| uses[v.0 as usize] += 1);
-            i.defs(|d| defs[d.0 as usize] += 1);
+        for i in b.insts {
+            i.for_uses(&f.ops, |v| uses[v.0 as usize] += 1);
+            i.defs(&f.ops, |d| defs[d.0 as usize] += 1);
         }
         match &b.term {
             Term::Branch(c, ..) | Term::Switch(c, _) => uses[c.0 as usize] += 1,
-            Term::Ret(v) => v.iter().for_each(|r| uses[r.0 as usize] += 1),
+            _ if let Some(v) = f.ops.as_ret(&b.term) => v.iter().for_each(|r| uses[r.0 as usize] += 1),
             _ => {}
         }
     }
@@ -2198,7 +2261,7 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
         let Some(ro) = ro else { return true };
         let sym = symbols.get_or_init(|| {
             let mut addrs = vec![None; nv];
-            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            for i in f.blocks.iter().flat_map(|b| b.insts) {
                 if let Inst::Addr(d, s) = *i {
                     if defs[d.0 as usize] == 1 { addrs[d.0 as usize] = Some(s); }
                 }
@@ -2212,7 +2275,7 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
     let movable = |i: &Inst| -> Option<bool> {
         // Some(barrier-sensitive): may move; true: not past a memory effect
         match i {
-            Inst::Call(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::AtomicLoad(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => None,
+            any_call!() | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::AtomicLoad(..) | Inst::Coverage(_) | Inst::StorageDead(..) => None,
             _ if crate::passes::is_mem_effect(i) => None,
             Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VGather(..) => Some(true),
             Inst::IBin(IOp::Div | IOp::Rem, ..) | Inst::IBinI(IOp::Div | IOp::Rem, ..) => Some(true),
@@ -2222,7 +2285,7 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
     let mut schedules = Vec::new();
     let mut order = Vec::new();
     for bi in 0..f.blocks.len() {
-        let blk = &f.blocks[bi];
+        let blk = f.blocks.at(bi);
         let n = blk.insts.len();
         if n < 2 {
             continue;
@@ -2232,6 +2295,7 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
         order.extend(0..n);
         let mut moved = false;
         struct S<'a> {
+            ops: &'a OpPool,
             insts: &'a [Inst],
             order: &'a mut [usize],
             defs: &'a [u32],
@@ -2244,13 +2308,13 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
         /// `first`: op is the first value the root statement pushes (the first operand of a
         /// chain of first operands): a value read again later moves right before the statement,
         /// so its `local.set` and this read become one `local.tee`
-        fn place(s: &mut S, op: VReg, first: bool, ip: &mut usize, direct: &dyn Fn(&Callee) -> bool, movable: &dyn Fn(&Inst) -> Option<bool>) {
+        fn place(s: &mut S, op: VReg, first: bool, ip: &mut usize, direct: &dyn Fn(Callee) -> bool, movable: &dyn Fn(&Inst) -> Option<bool>) {
             let multi = s.uses[op.0 as usize] > 1;
             if s.defs[op.0 as usize] != 1 || (multi && !first) || *ip == 0 {
                 return;
             }
             let lo = ip.saturating_sub(SINK_WINDOW);
-            let Some(j) = (lo..*ip).rev().find(|&k| tree_def(&s.insts[s.order[k]]) == Some(op)) else { return };
+            let Some(j) = (lo..*ip).rev().find(|&k| tree_def(s.ops, &s.insts[s.order[k]]) == Some(op)) else { return };
             if j + 1 != *ip {
                 let inst = &s.insts[s.order[j]];
                 let Some(barrier) = movable(inst) else { return };
@@ -2258,8 +2322,8 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
                     let x = &s.insts[k];
                     if barrier && (s.blocked)(inst, x) { return; }
                     let mut clash = false;
-                    x.defs(|d| inst.for_uses(|v| clash |= d == v));
-                    if multi { x.for_uses(|v| clash |= op == v); }
+                    x.defs(s.ops, |d| inst.for_uses(s.ops, |v| clash |= d == v));
+                    if multi { x.for_uses(s.ops, |v| clash |= op == v); }
                     if clash { return; }
                 }
                 s.order[j..*ip].rotate_left(1);
@@ -2269,23 +2333,23 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
             if multi { return; }
             *ip -= 1;
             let at = *ip;
-            let sub = push_operands(&s.insts[s.order[at]], s.invoke && at + 1 == s.n, direct);
+            let sub = push_operands(s.ops, &s.insts[s.order[at]], s.invoke && at + 1 == s.n, direct);
             let mut ip2 = at;
             for (k, o) in sub.iter().enumerate().rev() {
                 place(s, *o, first && k == 0, &mut ip2, direct, movable);
             }
             *ip = ip2;
         }
-        let mut s = S { insts: &blk.insts, order: &mut order, defs: &defs, uses: &uses, blocked: &blocked, n, invoke, moved: &mut moved };
+        let mut s = S { ops: &f.ops, insts: blk.insts, order: &mut order, defs: &defs, uses: &uses, blocked: &blocked, n, invoke, moved: &mut moved };
         let mut ip = n;
         if !invoke {
-            for (k, op) in term_operands(&blk.term).iter().enumerate().rev() {
+            for (k, op) in term_operands(&f.ops, &blk.term).iter().enumerate().rev() {
                 place(&mut s, *op, k == 0, &mut ip, direct, &movable);
             }
         }
         while ip > 0 {
             let c = ip - 1;
-            let ops = push_operands(&s.insts[s.order[c]], invoke && c + 1 == n, direct);
+            let ops = push_operands(&f.ops, &s.insts[s.order[c]], invoke && c + 1 == n, direct);
             let mut ip2 = c;
             for (k, op) in ops.iter().enumerate().rev() {
                 place(&mut s, *op, k == 0, &mut ip2, direct, &movable);
@@ -2297,14 +2361,12 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
     // The slot and symbol scans above see an immutable function. Apply each
     // permutation in place now, taking source positions along for every swap.
     for (bi, mut order) in schedules {
-        let block = &mut body.to_mut().blocks[bi];
-        let has_pos = block.pos.len() == order.len();
+        let mut block = body.to_mut().blocks.at_mut(bi);
         for start in 0..order.len() {
             let mut i = start;
             while order[i] != start {
                 let from = std::mem::replace(&mut order[i], i);
-                block.insts.swap(i, from);
-                if has_pos { block.pos.swap(i, from); }
+                block.swap(i, from);
                 i = from;
             }
             order[i] = i;
@@ -2314,10 +2376,10 @@ fn sink_trees(body: &mut Cow<'_, Func>, direct: &dyn Fn(&Callee) -> bool, compac
 
 /// The body a function is emitted from: untraced/trap calls end their blocks, vector ops wasm has
 /// no instruction for become per-lane scalar code, switches br_table forms.
-fn prepare(o: &Options, options: &relax_session::Options, f: &mut Cow<'_, Func>, fn_ix: &HashMap<u32, u32>, link: &dyn Link, ro: Option<crate::passes::RoReader>) {
+fn prepare(o: &Options, options: &relax_session::Options, f: &mut Cow<'_, Func>, fn_ix: &FnIx, link: &dyn Link, ro: Option<crate::passes::RoReader>) {
     let native = |op: VX| vx_native(op);
     if let Some(pruned) = prune(o, f, fn_ix, link) { *f = Cow::Owned(pruned); }
-    let wide = f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512));
+    let wide = f.vregs.iter().any(|c| matches!(c.cls(), Cls::V256 | Cls::V512));
     if wide || crate::legal::needed(f, &native, true) || crate::legal::lowers_vmask(f, &|_| false) {
         let g = f.to_mut();
         // the x64 vectoriser's 512-bit vectors as 256-bit halves, masked vector accesses (x64
@@ -2332,7 +2394,7 @@ fn prepare(o: &Options, options: &relax_session::Options, f: &mut Cow<'_, Func>,
     let switches = if o.compressed_data {
         crate::switch::lower_wasm(options, f)
     } else {
-        crate::switch::lower_switches_sized(options, f, crate::switch::MIN_TABLE_CLUSTERS, f.full)
+        crate::switch::lower_switches_sized(options, f, crate::switch::MIN_TABLE_CLUSTERS, f.full())
     };
     if let Some(s) = switches { *f = Cow::Owned(s.0); }
     if o.sink {
@@ -2365,7 +2427,7 @@ fn func_type_sig(f: &Func, sig: &Sig) -> Result<FnType, String> {
     Ok(t)
 }
 
-fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs: &[(u32, &Func)], sigs: &[Sig], link: &dyn Link, sh: &mut Shared) -> Result<Body, String> {
+fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &FnIx, funcs: &[(u32, &Func)], sigs: &[Sig], link: &dyn Link, sh: &mut Shared) -> Result<Body, String> {
     let ft = func_type_sig(f, &sigs[me])?;
     let ty = sh.ty(ft.clone());
     let cfg = analyse(f);
@@ -2401,10 +2463,10 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
         slot_addr: {
             let mut n = vec![0u32; f.vregs.len()];
             let mut sa = vec![None; f.vregs.len()];
-            for p in &f.params { n[p.0 as usize] += 1; }
+            for p in &f.params { n[p.vreg.0 as usize] += 1; }
             for b in &f.blocks {
-                for i in &b.insts {
-                    i.defs(|d| n[d.0 as usize] += 1);
+                for i in b.insts {
+                    i.defs(&f.ops, |d| n[d.0 as usize] += 1);
                     if let Inst::SlotAddr(d, sl) = i { sa[d.0 as usize] = Some(*sl); }
                 }
             }
@@ -2418,7 +2480,7 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
         sigs,
         me,
         small5: Vec::new(),
-        ctx_bytes: ctx_bytes_on().then(HashMap::new),
+        ctx_bytes: ctx_bytes_on().then(FxHashMap::default),
         ctx_claimed: 0,
     };
     fx.check()?;
@@ -2426,12 +2488,12 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
         let mut sm = vec![true; nv];
         let mut seen = vec![false; nv];
         for p in &f.params {
-            sm[p.0 as usize] = false;
+            sm[p.vreg.0 as usize] = false;
         }
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 let ok = matches!(i, Inst::IBinI(IOp::And, _, _, _, m) if (0..32).contains(m)) || matches!(i, Inst::Iconst(_, k) if (0..32).contains(k));
-                i.defs(|d| {
+                i.defs(&f.ops, |d| {
                     seen[d.0 as usize] = true;
                     sm[d.0 as usize] &= ok;
                 });
@@ -2440,12 +2502,12 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
         fx.small5 = (0..nv).map(|v| sm[v] && seen[v]).collect();
     }
     {
-        let csig = |id: u32| fn_ix.get(&id).map(|&u| &sigs[u as usize]);
+        let csig = |id: u32| fn_ix.get(id).map(|u| &sigs[u as usize]);
         fx.nk = narrow_kinds(f, o, link, &sigs[me].params, &sigs[me].ret, &csig);
     }
     for (k, p) in f.params.iter().enumerate() {
-        if fx.nk[p.0 as usize] != sigs[me].params[k] {
-            return Err(format!("parameter {} narrowed to {} in the body, {} in the signature", k, fx.nk[p.0 as usize], sigs[me].params[k]));
+        if fx.nk[p.vreg.0 as usize] != sigs[me].params[k] {
+            return Err(format!("parameter {} narrowed to {} in the body, {} in the signature", k, fx.nk[p.vreg.0 as usize], sigs[me].params[k]));
         }
     }
     // the frame first: rematerialising a slot address prices its offset (plan_remat)
@@ -2459,7 +2521,7 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
     // A slot at offset zero needs just local.get fp even as a call argument.
     // Slide the entire layout together to preserve sharing and relative offsets.
     if o.compact_frames && end < frame as i64 {
-        let align = f.slots.iter().map(|s| s.align).max().unwrap_or(1).max(1) as i64;
+        let align = f.slots.iter().map(|s| s.align()).max().unwrap_or(1).max(1) as i64;
         let shift = (frame as i64 - end) / align * align;
         for at in &mut slot_at { *at += shift; }
     }
@@ -2470,8 +2532,8 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
     // A leaf's shadow frame is private. Only a call (including an import)
     // can start another frame before this one returns.
     fx.publish_sp = frame > 0 && (!o.compact_frames || fx.cfg.rpo.iter().any(|&b|
-        f.blocks[b as usize].insts.iter().any(|i| matches!(i, Inst::Call(..)))));
-    let n_ret = fx.cfg.rpo.iter().filter(|b| matches!(f.blocks[**b as usize].term, Term::Ret(_))).count();
+        f.blocks.insts(b as usize).iter().any(|i| matches!(i, any_call!()))));
+    let n_ret = fx.cfg.rpo.iter().filter(|b| matches!(f.blocks[**b as usize].term, any_ret!())).count();
     let want_sp0 = fx.publish_sp && (o.compact_frames && n_ret == 1 || o.sp0 && n_ret >= 2 || realign > 0);
     let locals = fx.colour(frame > 0 || has_invoke, want_sp0)?;
     // locals declaration
@@ -2556,22 +2618,22 @@ fn lower_func(o: &Options, f: &Func, me: usize, fn_ix: &HashMap<u32, u32>, funcs
 
 /// A call that never returns here (untraced, or bound to a trap) ends its block; with
 /// `panic_abort` an invoke is a plain call and a resume traps. None: nothing to change.
-fn prune(o: &Options, f: &Func, fn_ix: &HashMap<u32, u32>, link: &dyn Link) -> Option<Func> {
+fn prune(o: &Options, f: &Func, fn_ix: &FnIx, link: &dyn Link) -> Option<Func> {
     let traps = |i: &Inst| match i {
-        Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), _, _) => !fn_ix.contains_key(id),
-        Inst::Call(Callee::Host(s) | Callee::CHost(s, _), _, _) => link.host(s.id) == HostBind::Trap,
+        _ if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), .. }) = f.ops.as_call(i) => !fn_ix.contains(id),
+        _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(i) => link.host(s.id) == HostBind::Trap,
         _ => false,
     };
-    let cut = |b: &Block| b.insts.iter().position(|i| traps(i)).map(|k| k + 1 < b.insts.len() || !matches!(b.term, Term::Unreachable)).unwrap_or(false);
-    let abort = |b: &Block| o.panic_abort && matches!(b.term, Term::Invoke(..) | Term::Resume);
+    let cut = |b: BlockRef| b.insts.iter().position(|i| traps(i)).map(|k| k + 1 < b.insts.len() || !matches!(b.term, Term::Unreachable)).unwrap_or(false);
+    let abort = |b: BlockRef| o.panic_abort && matches!(b.term, Term::Invoke(..) | Term::Resume);
     if !f.blocks.iter().any(|b| cut(b) || abort(b)) {
         return None;
     }
     let mut g = f.clone();
-    for b in &mut g.blocks {
-        if let Some(k) = b.insts.iter().position(|i| traps(i)) {
-            b.insts.truncate(k + 1);
-            b.pos.truncate(k + 1);
+    for bi in 0..g.blocks.len() {
+        let mut b = g.blocks.at_mut(bi);
+        if let Some(k) = b.insts().iter().position(|i| traps(i)) {
+            b.truncate(k + 1);
             b.term = Term::Unreachable;
         }
         if o.panic_abort {
@@ -2701,27 +2763,27 @@ fn fcmp_op(c: Cond, d64: bool) -> u8 {
 }
 
 /// The single vreg an instruction defines when it may be an expression-tree node.
-fn tree_def(i: &Inst) -> Option<VReg> {
+fn tree_def(ops: &OpPool, i: &Inst) -> Option<VReg> {
     match i {
         Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::Mov(d, _) | Inst::IBin(_, _, d, _, _) | Inst::IBinI(_, _, d, _, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::ICmp(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) => Some(*d),
         Inst::FBin(_, _, d, _, _) | Inst::FUnary(_, _, d, _) | Inst::FCmp(_, _, d, _, _) | Inst::Conv(_, d, _) | Inst::Load(_, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) => Some(*d),
         Inst::Sel(d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicLoad(_, _, d, _) => Some(*d),
         Inst::VConst(d, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VInsert(d, _, _, _) | Inst::VLoad(d, _, _) | Inst::VLoadX(d, _, _, _, _) | Inst::VAny(d, _) | Inst::VSel(d, _, _, _) | Inst::VShuffle(d, _, _, _) => Some(*d),
         Inst::VX(op, d, _, _) if vx_native(*op) => Some(*d),
-        Inst::Call(_, _, r) if r.len() == 1 => Some(r[0]),
+        _ if let Some(CallRef { rets: r, .. }) = ops.as_call(i) && r.len() == 1 => Some(r[0]),
         _ => None,
     }
 }
 
 fn pure(i: &Inst) -> bool {
-    !matches!(i, Inst::Call(..) | Inst::Load(..) | Inst::LoadX(..) | Inst::AtomicLoad(..) | Inst::VLoad(..) | Inst::VLoadX(..)
+    !matches!(i, any_call!() | Inst::Load(..) | Inst::LoadX(..) | Inst::AtomicLoad(..) | Inst::VLoad(..) | Inst::VLoadX(..)
         | Inst::IBin(IOp::Div | IOp::Rem, ..) | Inst::IBinI(IOp::Div | IOp::Rem, ..))
 }
 
 impl<'a> Fx<'a> {
     fn check(&self) -> Result<(), String> {
         for c in &self.f.vregs {
-            val_of(*c)?;
+            val_of(c.cls())?;
         }
         Ok(())
     }
@@ -2729,7 +2791,7 @@ impl<'a> Fx<'a> {
     /// Operands in wasm push order, for the ones an expression tree may supply.
     fn push_order(&self, b: u32, i: &Inst, last: bool) -> Operands {
         let invoke_call = last && matches!(self.f.blocks[b as usize].term, Term::Invoke(..));
-        push_operands(i, invoke_call, &|c| direct_callee(c, self.fn_ix, self.link))
+        push_operands(&self.f.ops, i, invoke_call, &|c| direct_callee(c, self.fn_ix, self.link))
     }
 
     fn plan_folds(&mut self) {
@@ -2737,23 +2799,23 @@ impl<'a> Fx<'a> {
         let nv = f.vregs.len();
         let mut defs = vec![0u32; nv];
         for p in &f.params {
-            defs[p.0 as usize] += 2;
+            defs[p.vreg.0 as usize] += 2;
         }
         for &b in &self.cfg.rpo {
-            let blk = &f.blocks[b as usize];
-            for i in &blk.insts {
-                i.defs(|d| defs[d.0 as usize] += 1);
-                i.for_uses(|v| self.uses[v.0 as usize] += 1);
+            let blk = f.blocks.at(b as usize);
+            for i in blk.insts {
+                i.defs(&f.ops, |d| defs[d.0 as usize] += 1);
+                i.for_uses(&f.ops, |v| self.uses[v.0 as usize] += 1);
             }
             match &blk.term {
                 Term::Branch(c, ..) | Term::Switch(c, _) => self.uses[c.0 as usize] += 1,
-                Term::Ret(v) => v.iter().for_each(|r| self.uses[r.0 as usize] += 1),
+                _ if let Some(v) = f.ops.as_ret(&blk.term) => v.iter().for_each(|r| self.uses[r.0 as usize] += 1),
                 _ => {}
             }
         }
         self.folded = f.blocks.iter().map(|b| vec![false; b.insts.len()]).collect();
-        for &(p, bytes) in &f.deref {
-            if defs[p.0 as usize] == 2 && f.params.contains(&p) {
+        for (p, bytes) in f.derefs() {
+            if defs[p.0 as usize] == 2 && f.params.iter().any(|x| x.vreg == p) {
                 self.deref[p.0 as usize] = bytes;
             }
         }
@@ -2764,7 +2826,7 @@ impl<'a> Fx<'a> {
             // A non-negative displacement within one allocation leaves a
             // contiguous suffix. Narrower arithmetic could wrap inside it.
             for &b in &self.cfg.rpo {
-                for i in &f.blocks[b as usize].insts {
+                for i in f.blocks.insts(b as usize) {
                     let (d, a, k) = match *i {
                         Inst::Mov(d, a) => (d, a, 0),
                         Inst::IBinI(IOp::Add, ty, d, a, k) if ty.bits == 64 || !self.o.memory64 && ty.bits == 32 => (d, a, k),
@@ -2780,7 +2842,7 @@ impl<'a> Fx<'a> {
         // Discard dead arithmetic before folding. A call or trapping load
         // feeding a discarded expression must still execute at its own site.
         for &b in self.cfg.rpo.iter().rev() {
-            for (i, inst) in f.blocks[b as usize].insts.iter().enumerate().rev() {
+            for (i, inst) in f.blocks.insts(b as usize).iter().enumerate().rev() {
                 let discard = match *inst {
                     // Colouring can place the last read of one slot and the
                     // first write of another at the same physical address.
@@ -2788,11 +2850,11 @@ impl<'a> Fx<'a> {
                         || self.slot_addr[dst.0 as usize].zip(self.slot_addr[src.0 as usize])
                             .is_some_and(|(d, s)| self.slot_off(d) == self.slot_off(s)
                                 && n <= f.slots[d as usize].size && n <= f.slots[s as usize].size),
-                    _ => tree_def(inst).is_some_and(|d| self.uses[d.0 as usize] == 0) && pure(inst),
+                    _ => tree_def(&f.ops, inst).is_some_and(|d| self.uses[d.0 as usize] == 0) && pure(inst),
                 };
                 if discard {
                     self.folded[b as usize][i] = true;
-                    inst.for_uses(|v| self.uses[v.0 as usize] -= 1);
+                    inst.for_uses(&f.ops, |v| self.uses[v.0 as usize] -= 1);
                 }
             }
         }
@@ -2803,11 +2865,11 @@ impl<'a> Fx<'a> {
         }
         for bi in 0..self.cfg.rpo.len() {
             let b = self.cfg.rpo[bi];
-            let blk = &f.blocks[b as usize];
+            let blk = f.blocks.at(b as usize);
             let n = blk.insts.len();
             let mut cur = n as isize - 1;
             // the terminator is the last root
-            let ops = term_operands(&blk.term);
+            let ops = term_operands(&f.ops, &blk.term);
             if !matches!(blk.term, Term::Invoke(..)) {
                 self.fold_ops(b, &ops, &mut cur, &defs);
             }
@@ -2827,7 +2889,7 @@ impl<'a> Fx<'a> {
         // uses as a memory base (an address operand folds the frame offset into the access)
         let mut base_uses = vec![0u32; f.vregs.len()];
         for &b in &self.cfg.rpo {
-            for i in &f.blocks[b as usize].insts {
+            for i in f.blocks.insts(b as usize) {
                 match i {
                     Inst::Load(_, _, a, _) | Inst::Store(_, a, _, _) | Inst::VLoad(_, a, _) | Inst::VStore(a, _, _) | Inst::LoadX(_, _, a, _, _, _) | Inst::StoreX(_, a, _, _, _, _) => base_uses[a.0 as usize] += 1,
                     _ => {}
@@ -2836,7 +2898,7 @@ impl<'a> Fx<'a> {
         }
         let cheap = |d: VReg, k: i64| self.uses[d.0 as usize] == 1 || (-8192..8192).contains(&k);
         for &b in &self.cfg.rpo {
-            for (i, x) in f.blocks[b as usize].insts.iter().enumerate() {
+            for (i, x) in f.blocks.insts(b as usize).iter().enumerate() {
                 if self.folded[b as usize][i] {
                     continue;
                 }
@@ -2873,7 +2935,7 @@ impl<'a> Fx<'a> {
     }
 
     fn fold_ops(&mut self, b: u32, ops: &[VReg], cur: &mut isize, defs: &[u32]) {
-        let blk = &self.f.blocks[b as usize];
+        let blk = self.f.blocks.at(b as usize);
         let n = blk.insts.len();
         for op in ops.iter().rev() {
             while *cur >= 0 && self.folded[b as usize][*cur as usize] { *cur -= 1; }
@@ -2882,7 +2944,7 @@ impl<'a> Fx<'a> {
             }
             let j = *cur as usize;
             let p = &blk.insts[j];
-            let ok = tree_def(p) == Some(*op) && self.uses[op.0 as usize] == 1 && defs[op.0 as usize] == 1 && !(j + 1 == n && matches!(blk.term, Term::Invoke(..)));
+            let ok = tree_def(&self.f.ops, p) == Some(*op) && self.uses[op.0 as usize] == 1 && defs[op.0 as usize] == 1 && !(j + 1 == n && matches!(blk.term, Term::Invoke(..)));
             if !ok {
                 // a later operand read from a local: earlier ones may still be trees
                 continue;
@@ -2917,7 +2979,7 @@ impl<'a> Fx<'a> {
         let term_uses = |b: u32| -> &[VReg] {
             match &f.blocks[b as usize].term {
                 Term::Branch(c, ..) | Term::Switch(c, _) => std::slice::from_ref(c),
-                Term::Ret(v) => v,
+                _ if let Some(v) = f.ops.as_ret(&f.blocks[b as usize].term) => v,
                 _ => &[],
             }
         };
@@ -2931,9 +2993,9 @@ impl<'a> Fx<'a> {
                     set(g, v);
                 }
             };
-            for i in &f.blocks[b as usize].insts {
-                i.for_uses(|u| read(u, k));
-                i.for_defs(|d| {
+            for i in f.blocks.insts(b as usize) {
+                i.for_uses(&f.ops, |u| read(u, k));
+                i.for_defs(&f.ops, |d| {
                     let v = bit[d.0 as usize];
                     if v != NONE { set(k, v); }
                 });
@@ -2944,7 +3006,7 @@ impl<'a> Fx<'a> {
         let mut live = vec![0u64; words];
         let live_out = |b: u32, live_in: &[u64], live: &mut [u64]| {
             live.fill(0);
-            for s in f.blocks[b as usize].term.succs() {
+            for s in f.blocks[b as usize].term.succs(&f.ops) {
                 for (word, &incoming) in live.iter_mut().zip(&live_in[row(s)]) {
                     *word |= incoming;
                 }
@@ -2969,9 +3031,9 @@ impl<'a> Fx<'a> {
         let mut pref: Vec<Vec<u32>> = vec![Vec::new(); nv];
         let mut ucount = vec![0u32; nv];
         let nk = &self.nk;
-        let vty = |v: usize| -> Result<Val, String> { if nk[v] != 0 { Ok(Val::I32) } else { val_of(f.vregs[v]) } };
+        let vty = |v: usize| -> Result<Val, String> { if nk[v] != 0 { Ok(Val::I32) } else { val_of(f.vregs[v].cls()) } };
         let add_edge = |adj: &mut Vec<Vec<u32>>, a: u32, b: u32| {
-            if a != b && f.vregs[a as usize] == f.vregs[b as usize] && (nk[a as usize] != 0) == (nk[b as usize] != 0) {
+            if a != b && f.vregs[a as usize].cls() == f.vregs[b as usize].cls() && (nk[a as usize] != 0) == (nk[b as usize] != 0) {
                 adj[a as usize].push(b);
                 adj[b as usize].push(a);
             }
@@ -2996,20 +3058,20 @@ impl<'a> Fx<'a> {
                 }
             };
             for &u in term_uses(b) { read(u, &mut live, &mut ucount); }
-            for i in f.blocks[b as usize].insts.iter().rev() {
+            for i in f.blocks.insts(b as usize).iter().rev() {
                 let mov_src = if let Inst::Mov(_, a) = i { Some(*a) } else { None };
-                i.for_defs(|d| {
+                i.for_defs(&f.ops, |d| {
                     if bit[d.0 as usize] == NONE { return; }
                     ucount[d.0 as usize] += 1;
                     interfere(&mut adj, d, &live, mov_src);
                     // Results defined together interfere.
-                    i.for_defs(|other| {
+                    i.for_defs(&f.ops, |other| {
                         if other.0 > d.0 && bit[other.0 as usize] != NONE {
                             add_edge(&mut adj, d.0, other.0);
                         }
                     });
                 });
-                i.for_defs(|d| {
+                i.for_defs(&f.ops, |d| {
                     let v = bit[d.0 as usize];
                     if v != NONE { live[v as usize / 64] &= !(1 << (v % 64)); }
                 });
@@ -3019,12 +3081,12 @@ impl<'a> Fx<'a> {
                         pref[s.0 as usize].push(d.0);
                     }
                 }
-                i.for_uses(|u| read(u, &mut live, &mut ucount));
+                i.for_uses(&f.ops, |u| read(u, &mut live, &mut ucount));
             }
         }
         // Parameters own distinct locals and interfere with everything live at entry.
         for &p in &f.params {
-            interfere(&mut adj, p, &live_in[row(0)], None);
+            interfere(&mut adj, p.vreg, &live_in[row(0)], None);
         }
         // colours: params are colours 0..np (their own types)
         let np = f.params.len();
@@ -3032,12 +3094,12 @@ impl<'a> Fx<'a> {
         let mut ctype: Vec<Val> = Vec::new();
         let mut cuse: Vec<u64> = Vec::new();
         for (k, p) in f.params.iter().enumerate() {
-            if colour[p.0 as usize] != NONE {
+            if colour[p.vreg.0 as usize] != NONE {
                 return Err("a vreg is two parameters".into());
             }
-            colour[p.0 as usize] = k as u32;
-            ctype.push(vty(p.0 as usize)?);
-            cuse.push(ucount[p.0 as usize] as u64);
+            colour[p.vreg.0 as usize] = k as u32;
+            ctype.push(vty(p.vreg.0 as usize)?);
+            cuse.push(ucount[p.vreg.0 as usize] as u64);
         }
         let mut order: Vec<u32> = regs.into_iter().filter(|v| ucount[*v as usize] != 0 && colour[*v as usize] == NONE
             && (!self.o.compact_locals || self.uses[*v as usize] != 0)).collect();
@@ -3082,9 +3144,12 @@ impl<'a> Fx<'a> {
         let fpc = if want_fp { extra(aty, 1 << 20, &mut ctype, &mut cuse) } else { NONE };
         let sp0c = if want_sp0 { extra(aty, 1 << 19, &mut ctype, &mut cuse) } else { NONE };
         let needs_tmp = self.cfg.rpo.iter().any(|&b| {
-            let block = &f.blocks[b as usize];
+            let block = f.blocks.at(b as usize);
             let switch = match &block.term {
-                Term::Switch(v, tab) => self.narrow_switch(*v, tab).is_none() && self.switch_temp(*v, tab),
+                Term::Switch(v, tab) => {
+                    let tab = f.ops.switch(*tab);
+                    self.narrow_switch(*v, tab).is_none() && self.switch_temp(*v, tab)
+                }
                 _ => false,
             };
             switch || block.insts.iter().any(|i| match i {
@@ -3363,7 +3428,7 @@ impl<'a> Fx<'a> {
         }
         if l == NONE {
             // never written: zero of its class
-            match self.f.vregs[v.0 as usize] {
+            match self.f.cls(v) {
                 Cls::I => self.i64c(0),
                 Cls::F32 => {
                     self.op(F32C);
@@ -3505,7 +3570,7 @@ impl<'a> Fx<'a> {
             loop {
                 let (block, i) = self.fold_def[src.0 as usize];
                 if block == NONE { break; }
-                match self.f.blocks[block as usize].insts[i as usize] {
+                match self.f.blocks.insts(block as usize)[i as usize] {
                     Inst::Conv(Conv::IntToInt(it), _, a) if it.bits >= n * 8 => src = a,
                     Inst::IBinI(IOp::And, _, _, a, mask) if mask.trailing_ones() >= u32::from(n * 8) => src = a,
                     Inst::Iconst(_, value) => {
@@ -3565,8 +3630,8 @@ impl<'a> Fx<'a> {
     /// Emits instruction (b, i) leaving its single result on the stack as `want`.
     fn expr(&mut self, b: u32, i: usize, want: Want) -> Result<u64, String> {
         let f = self.f;
-        let inst = &f.blocks[b as usize].insts[i];
-        if let Some(d) = tree_def(inst) {
+        let inst = &f.blocks.insts(b as usize)[i];
+        if let Some(d) = tree_def(&self.f.ops, inst) {
             let k = self.nk[d.0 as usize];
             if let Want::Addr(off) = want {
                 match *inst {
@@ -3638,7 +3703,7 @@ impl<'a> Fx<'a> {
         };
         let x = x.filter(|v| {
             let (block, i) = self.fold_def[v.0 as usize];
-            !self.o.compact_branches || block == NONE || !matches!(self.f.blocks[block as usize].insts[i as usize], Inst::Iconst(_, 0))
+            !self.o.compact_branches || block == NONE || !matches!(self.f.blocks.insts(block as usize)[i as usize], Inst::Iconst(_, 0))
         });
         if self.o.compact_branches && x.is_none() && imm == 0 && matches!(want, Want::Truthy | Want::Inverted) && matches!(c, Cond::Eq | Cond::Ne) {
             self.value(b, a, if c == Cond::Eq { Want::Inverted } else { Want::Truthy })?;
@@ -3689,7 +3754,7 @@ impl<'a> Fx<'a> {
 
     /// Emits instruction (b, i), whose result is a narrow vreg, leaving its low 32 bits (i32).
     fn expr32(&mut self, b: u32, i: usize) -> Result<(), String> {
-        let inst = &self.f.blocks[b as usize].insts[i];
+        let inst = &self.f.blocks.insts(b as usize)[i];
         let kz = |s: &Self, v: VReg| s.nk[v.0 as usize] & KZ != 0;
         let ks = |s: &Self, v: VReg| s.nk[v.0 as usize] & KS != 0;
         // add, sub, mul and the bitwise ops: the result's low half is the op of the low halves
@@ -3852,8 +3917,8 @@ impl<'a> Fx<'a> {
                 self.op(0xBC);
             }
             // a narrow call result is a callee's narrow return (call_inst leaves the i32)
-            Inst::Call(..) => {
-                let last = i + 1 == self.f.blocks[b as usize].insts.len();
+            any_call!() => {
+                let last = i + 1 == self.f.blocks.insts(b as usize).len();
                 self.call_inst(b, inst, last)?;
             }
             _ => { self.expr_wide(b, i, Want::Low)?; }
@@ -3864,9 +3929,9 @@ impl<'a> Fx<'a> {
     /// Emits instruction (b, i) leaving its single result on the stack as `want` (a wide result;
     /// narrow operands are extended where an op needs the whole value).
     fn expr_wide(&mut self, b: u32, i: usize, want: Want) -> Result<u64, String> {
-        let inst = &self.f.blocks[b as usize].insts[i];
-        let last = i + 1 == self.f.blocks[b as usize].insts.len();
-        let d64 = |f: &Self, v: VReg| f.f.vregs[v.0 as usize] == Cls::F64;
+        let inst = &self.f.blocks.insts(b as usize)[i];
+        let last = i + 1 == self.f.blocks.insts(b as usize).len();
+        let d64 = |f: &Self, v: VReg| f.f.cls(v) == Cls::F64;
         match inst {
             Inst::Iconst(_, v) => {
                 self.i64c(*v);
@@ -4146,12 +4211,12 @@ impl<'a> Fx<'a> {
                 self.value(b, *x, Want::Nat)?;
                 self.value(b, *c, Want::Inverted)?;
                 self.op(SELECT);
-                if self.f.vregs[x.0 as usize] == Cls::I { self.from_nat(want) } else { Ok(0) }
+                if self.f.cls(*x) == Cls::I { self.from_nat(want) } else { Ok(0) }
             }
-            Inst::Call(..) => {
+            any_call!() => {
                 self.call_inst(b, inst, last)?;
-                if let Inst::Call(_, _, r) = inst {
-                    if self.f.vregs[r[0].0 as usize] == Cls::I {
+                if let Some(CallRef { rets: r, .. }) = self.f.ops.as_call(inst) {
+                    if self.f.cls(r[0]) == Cls::I {
                         return self.from_nat(want);
                     }
                 }
@@ -4163,7 +4228,7 @@ impl<'a> Fx<'a> {
                 Ok(0)
             }
             Inst::VSplat(_, s) => {
-                let i = self.f.vregs[s.0 as usize] == Cls::I;
+                let i = self.f.cls(*s) == Cls::I;
                 self.value(b, *s, if i { Want::Low } else { Want::Nat })?;
                 if i {
                     self.simd(17);
@@ -4173,7 +4238,7 @@ impl<'a> Fx<'a> {
                 Ok(0)
             }
             Inst::VExtract(d, v, lane) => {
-                let i = self.f.vregs[d.0 as usize] == Cls::I;
+                let i = self.f.cls(*d) == Cls::I;
                 self.value(b, *v, Want::Nat)?;
                 if i {
                     self.simd(27);
@@ -4187,7 +4252,7 @@ impl<'a> Fx<'a> {
                 Ok(0)
             }
             Inst::VInsert(_, v, lane, s) => {
-                let i = self.f.vregs[s.0 as usize] == Cls::I;
+                let i = self.f.cls(*s) == Cls::I;
                 self.value(b, *v, Want::Nat)?;
                 self.value(b, *s, if i { Want::Low } else { Want::Nat })?;
                 if i {
@@ -4224,6 +4289,7 @@ impl<'a> Fx<'a> {
                 Ok(0)
             }
             Inst::VShuffle(_, x, y, idx) => {
+                let idx = self.f.ops.shuffle(*idx);
                 self.value(b, *x, Want::Nat)?;
                 self.value(b, *y, Want::Nat)?;
                 self.simd(13);
@@ -4252,7 +4318,7 @@ impl<'a> Fx<'a> {
                         let high = matches!(op, VX::ZipHi(_));
                         // Interleaving with zero is unsigned widening.
                         let (fb, fi) = self.fold_def[y.0 as usize];
-                        if *w != VW::D && fb != NONE && matches!(self.f.blocks[fb as usize].insts[fi as usize], Inst::VConst(_, 0)) {
+                        if *w != VW::D && fb != NONE && matches!(self.f.blocks.insts(fb as usize)[fi as usize], Inst::VConst(_, 0)) {
                             let widen = if high { VX::WidenHiU(*w) } else { VX::WidenLoU(*w) };
                             self.simd(simd_op(widen).unwrap());
                             return Ok(0);
@@ -4432,7 +4498,7 @@ impl<'a> Fx<'a> {
 
     /// A call instruction, leaving its results on the stack (`rets` order).
     fn call_inst(&mut self, b: u32, inst: &Inst, last: bool) -> Result<(), String> {
-        let Inst::Call(callee, args, rets) = inst else { unreachable!() };
+        let Some(CallRef { callee, args, rets, .. }) = self.f.ops.as_call(inst) else { unreachable!() };
         let invoke_call = last && matches!(self.f.blocks[b as usize].term, Term::Invoke(..));
         let _ = invoke_call;
         let push_args = |s: &mut Self, t: &FnType| -> Result<(), String> {
@@ -4444,11 +4510,11 @@ impl<'a> Fx<'a> {
         let sig = |s: &Self| -> Result<FnType, String> {
             let mut p = Vec::new();
             for a in args {
-                p.push(val_of(s.f.vregs[a.0 as usize])?);
+                p.push(val_of(s.f.cls(*a))?);
             }
             let mut r = Vec::new();
             for a in rets {
-                r.push(val_of(s.f.vregs[a.0 as usize])?);
+                r.push(val_of(s.f.cls(*a))?);
             }
             Ok(FnType { params: p, results: r })
         };
@@ -4457,29 +4523,29 @@ impl<'a> Fx<'a> {
         let boundary = |s: &Self| -> Result<FnType, String> {
             let internal = sig(s)?;
             match callee {
-                Callee::CHost(_, cs) | Callee::CIndirect(_, cs) => boundary_type(cs, &internal, s.o.memory64),
+                Callee::CHost(_, cs) | Callee::CIndirect(_, cs) => boundary_type(s.f.ops.csig(cs), &internal, s.o.memory64),
                 _ => Ok(internal),
             }
         };
         let mut result32 = false;
         let narrow = match callee {
-            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => s.ret_narrow,
+            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => self.f.ops.csig(s).ret_narrow,
             _ => None,
         };
         match callee {
             // black_box's block: no instruction to run (the passes kept what it stands for)
-            Callee::Asm(a) if a.is_empty() => return Ok(()),
+            Callee::Asm(a) if self.f.ops.asm(a).is_empty() => return Ok(()),
             Callee::Asm(_) => return Err("inline assembly (asm!) has no wasm form".to_string()),
             Callee::Part(_) => return Err("outlined calls are native only".to_string()),
             Callee::Fn(id) | Callee::CFn(id, _) => match self.fn_ix.get(id) {
-                Some(&u) => {
+                Some(u) => {
                     let callee = self.funcs[u as usize].1;
-                    let arg = |v: &VReg| self.f.vregs[v.0 as usize];
-                    if !args.iter().map(arg).eq(callee.params.iter().map(|p| callee.vregs[p.0 as usize]))
-                        || !rets.iter().map(arg).eq(callee.rets.iter().copied()) {
+                    let arg = |v: &VReg| self.f.cls(*v);
+                    if !args.iter().map(arg).eq(callee.params.iter().map(|p| callee.cls(p.vreg)))
+                        || !rets.iter().map(arg).eq(callee.rets().iter().copied()) {
                         let want = sig(self)?;
                         let have = func_type(callee)?;
-                        return Err(format!("call of slot {} ({}) with a signature unlike its body's: call {:?}, body {:?}", id, self.funcs[u as usize].1.name, want, have));
+                        return Err(format!("call of slot {} ({}) with a signature unlike its body's: call {:?}, body {:?}", id, self.funcs[u as usize].1.name(), want, have));
                     }
                     let cs = &self.sigs[u as usize];
                     for (k, a) in args.iter().enumerate() {
@@ -4494,7 +4560,7 @@ impl<'a> Fx<'a> {
                     }
                 }
                 None => {
-                    self.untraced(*id);
+                    self.untraced(id);
                     return Ok(());
                 }
             },
@@ -4544,7 +4610,7 @@ impl<'a> Fx<'a> {
                 result32 = t.results == [Val::I32];
                 push_args(self, &t)?;
                 let ty = self.sh.ty(t);
-                self.value(b, *v, Want::Low)?;
+                self.value(b, v, Want::Low)?;
                 self.op(CALL_INDIRECT);
                 self.fix.push((self.out.len() as u32, Fix::Type(ty)));
                 self.op(0);
@@ -4555,7 +4621,7 @@ impl<'a> Fx<'a> {
             if result32 {
                 self.ext32(it);
                 self.op(if it.signed { EXT_S } else { EXT_U });
-            } else if self.f.vregs[rets[0].0 as usize] == Cls::I {
+            } else if self.f.cls(rets[0]) == Cls::I {
                 self.ext(it);
             }
         }
@@ -4586,9 +4652,9 @@ impl<'a> Fx<'a> {
 
     /// A root instruction (not folded).
     fn stmt(&mut self, b: u32, i: usize) -> Result<(), String> {
-        let inst = &self.f.blocks[b as usize].insts[i];
-        let last = i + 1 == self.f.blocks[b as usize].insts.len();
-        if let Inst::Call(_, _, rets) = inst {
+        let inst = &self.f.blocks.insts(b as usize)[i];
+        let last = i + 1 == self.f.blocks.insts(b as usize).len();
+        if let Some(CallRef { rets, .. }) = self.f.ops.as_call(inst) {
             let before = self.last_transfer;
             self.call_inst(b, inst, last)?;
             if self.last_transfer != before && self.last_transfer == self.out.len() {
@@ -4597,8 +4663,8 @@ impl<'a> Fx<'a> {
             // a callee's narrow results into wide vregs: extended as each leaves the stack (a single
             // result was extended by call_inst)
             let rk: &[u8] = match inst {
-                Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), _, _) if rets.len() > 1 => {
-                    self.fn_ix.get(id).map_or(&[][..], |&u| self.sigs[u as usize].ret.as_slice())
+                _ if let Some(CallRef { callee: Callee::Fn(id) | Callee::CFn(id, _), .. }) = self.f.ops.as_call(inst) && rets.len() > 1 => {
+                    self.fn_ix.get(id).map_or(&[][..], |u| self.sigs[u as usize].ret.as_slice())
                 }
                 _ => &[],
             };
@@ -4611,14 +4677,14 @@ impl<'a> Fx<'a> {
             }
             return Ok(());
         }
-        if let Some(d) = tree_def(inst) {
+        if let Some(d) = tree_def(&self.f.ops, inst) {
             if let Inst::Mov(d, a) = inst {
                 // through folded moves: `d = a = x` with x in d's local is no code
                 let mut src = *a;
                 loop {
                     let (fb, fi) = self.fold_def[src.0 as usize];
                     if fb == NONE { break; }
-                    match self.f.blocks[fb as usize].insts[fi as usize] {
+                    match self.f.blocks.insts(fb as usize)[fi as usize] {
                         Inst::Mov(_, x) => src = x,
                         _ => break,
                     }
@@ -4897,7 +4963,7 @@ impl<'a> Fx<'a> {
                 self.lget(t);
                 self.set(*d);
             }
-            Inst::Coverage { .. } => return Err("native coverage probe in wasm output".into()),
+            Inst::Coverage(_) => return Err("native coverage probe in wasm output".into()),
             // (removed by the coroutine transform before any pass)
             Inst::StorageDead(..) => {}
             Inst::Fence(_, single) => {
@@ -4911,8 +4977,8 @@ impl<'a> Fx<'a> {
                 self.set(*d);
             }
             Inst::FpEnv(true, _) => {}
-            Inst::Cpuid(ds, _, _) => {
-                for d in ds {
+            Inst::Cpuid(ds, ..) => {
+                for d in self.f.ops.vregs(*ds) {
                     self.i64c(0);
                     self.set(*d);
                 }
@@ -4937,7 +5003,7 @@ impl<'a> Fx<'a> {
     }
 
     fn emit_block(&mut self, b: u32) -> Result<(), String> {
-        let n = self.f.blocks[b as usize].insts.len();
+        let n = self.f.blocks.insts(b as usize).len();
         let invoke = matches!(self.f.blocks[b as usize].term, Term::Invoke(..));
         for i in 0..n {
             if invoke && i + 1 == n {
@@ -4959,7 +5025,7 @@ impl<'a> Fx<'a> {
     /// nested blocks claimed meanwhile, to the inline context of statement `i` of block `b`.
     fn note_ctx(&mut self, b: u32, i: usize, at: (usize, i64)) {
         if let Some(m) = self.ctx_bytes.as_mut() {
-            let ctx = self.f.blocks[b as usize].pos.get(i).map_or(0, |p| crate::rir::pos_ctx(*p));
+            let ctx = self.f.blocks.pos(b as usize).get(i).map_or(0, |p| crate::rir::pos_ctx(p));
             let own = (self.out.len() as i64 - at.0 as i64) - (self.ctx_claimed - at.1);
             *m.entry(ctx).or_insert(0) += own;
             self.ctx_claimed += own;
@@ -4983,8 +5049,9 @@ impl<'a> Fx<'a> {
             Term::Jump(x) => self.do_branch(b, *x)?,
             Term::Branch(c, x, y) => self.branch(b, *c, *x, *y)?,
             // (made by the native back ends' compares_into_readers only)
-            Term::BranchCmp(..) => return Err(format!("{}: b{}: a compare-and-branch reaches the wasm back end", self.f.name, b)),
-            Term::Ret(vs) => {
+            Term::BranchCmp(..) => return Err(format!("{}: b{}: a compare-and-branch reaches the wasm back end", self.f.name(), b)),
+            t @ any_ret!() => {
+                let vs = self.f.ops.as_ret(t).unwrap();
                 for (k, v) in vs.iter().enumerate() {
                     let narrow = self.sigs[self.me].ret.get(k).is_some_and(|x| *x != 0);
                     self.value(b, *v, if narrow { Want::Low } else { Want::Nat })?;
@@ -5013,7 +5080,7 @@ impl<'a> Fx<'a> {
             }
             Term::Invoke(normal, unwind) => {
                 self.sh.uses_tag = true;
-                let i = self.f.blocks[b as usize].insts.len() - 1;
+                let i = self.f.blocks.insts(b as usize).len() - 1;
                 if !self.o.exnref {
                     // try { call } catch_all { sp back; unwind path } ; normal path
                     self.open(TRY, Ctx::Plain);
@@ -5047,7 +5114,7 @@ impl<'a> Fx<'a> {
                 }
                 self.do_branch(b, *unwind)?;
             }
-            Term::Switch(v, tab) => self.switch(b, *v, tab)?,
+            Term::Switch(v, tab) => self.switch(b, *v, self.f.ops.switch(*tab))?,
         }
         Ok(())
     }
@@ -5100,8 +5167,8 @@ impl<'a> Fx<'a> {
             // A conditional void return can target the implicit function
             // label, or the shared epilogue for a published frame.
             let empty_return = |x: u32| {
-                let block = &self.f.blocks[x as usize];
-                block.insts.is_empty() && matches!(&block.term, Term::Ret(v) if v.is_empty())
+                let block = self.f.blocks.at(x as usize);
+                block.insts.is_empty() && matches!(self.f.ops.as_ret(&block.term), Some(v) if v.is_empty())
             };
             let exit = if self.exit { self.depth(Ctx::Exit) } else { Some(self.ctx.len() as u32) };
             if empty_return(t) { bt = exit; } else if empty_return(e) { be = exit; }
@@ -5340,7 +5407,7 @@ fn addr_const(c: &mut Vec<u8>, o: &Options, v: u64) {
     }
 }
 
-fn helper_body(o: &Options, h: Helper, sh: &mut Shared, fn_ix: &HashMap<u32, u32>) -> Body {
+fn helper_body(o: &Options, h: Helper, sh: &mut Shared, fn_ix: &FnIx) -> Body {
     let _ = fn_ix;
     use Val::*;
     let fv = |d: bool| if d { F64 } else { F32 };
@@ -5927,16 +5994,16 @@ mod tests {
                 let p = f.vreg(Cls::I);
                 let r = f.vreg(Cls::I);
                 f.block();
-                f.rets.push(Cls::I);
+                f.push_ret(Cls::I);
                 let mut args = vec![p];
                 if conflict && id == 96 { args.push(p); }
-                f.blocks[0].insts = vec![
+                let call = f.ops.call(Callee::Host(Sym::new(0)), [], [r]);
+                f.blocks.at_mut(0).set_insts(vec![
                     Inst::FnAddr(p, id),
-                    Inst::Call(Callee::Host(Sym::new(1 + id % 3)), args, vec![]),
-                    Inst::Call(Callee::Host(Sym::new(0)), vec![], vec![r]),
-                ];
-                f.blocks[0].pos = vec![0; 3];
-                f.blocks[0].term = Term::Ret(vec![r]);
+                    f.ops.call(Callee::Host(Sym::new(1 + id % 3)), args, []),
+                    call,
+                ], 0);
+                f.blocks[0].term = Term::Ret1(r);
                 m.add_owned_func(id, f);
             }
             m.finish_jobs(&relax_session::Options::default(), &Symbols, None, workers)
@@ -5972,10 +6039,10 @@ mod tests {
             let mut f = Func::new(format!("f{id}"), 0);
             f.block();
             for &t in targets {
-                f.blocks[0].insts.push(Inst::Call(Callee::Fn(t), vec![], vec![]));
-                f.blocks[0].pos.push(0);
+                let call = f.ops.call(Callee::Fn(t), [], []);
+                f.blocks.at_mut(0).push(call, 0);
             }
-            f.blocks[0].term = if id == 5 { Term::Unreachable } else { Term::Ret(vec![]) };
+            f.blocks[0].term = if id == 5 { Term::Unreachable } else { Term::Ret0 };
             m.add_owned_func(id as u32, f);
         }
         let out = m.finish(&relax_session::Options::default(), &NoSymbols);
@@ -5990,24 +6057,22 @@ mod tests {
         let mut f = Func::new("copy".into(), 0);
         let [src, dst, input, result] = std::array::from_fn(|_| f.vreg(Cls::I));
         let (s, d) = (f.slot(16, 8), f.slot(16, 8));
-        f.params.push(input);
-        f.rets.push(Cls::I);
+        f.params.push(input.into());
+        f.push_ret(Cls::I);
         f.block();
         let word = Mem::Int(8, false);
-        f.blocks[0].insts = vec![Inst::SlotAddr(src, s), Inst::SlotAddr(dst, d),
+        f.blocks.at_mut(0).set_insts(vec![Inst::SlotAddr(src, s), Inst::SlotAddr(dst, d),
             Inst::Store(word, src, 0, input), Inst::Store(word, src, 8, input),
-            Inst::Copy(dst, src, 16), Inst::Load(word, result, dst, 0)];
-        f.blocks[0].pos = vec![0; 6];
-        f.blocks[0].term = Term::Ret(vec![result]);
+            Inst::Copy(dst, src, 16), Inst::Load(word, result, dst, 0)], 0);
+        f.blocks[0].term = Term::Ret1(result);
         let copies = |f: &Func| body(f, Options { compressed_data: true, ..Default::default() })
             .windows(4).any(|w| w == [0xfc, 10, 0, 0]);
         assert!(!copies(&f));
         // A later read keeps the source live across the copy.
         let extra = f.vreg(Cls::I);
-        f.blocks[0].insts.push(Inst::Load(word, extra, src, 8));
-        f.blocks[0].pos.push(0);
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![result, extra]);
+        f.blocks.at_mut(0).push(Inst::Load(word, extra, src, 8), 0);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret2([result, extra]);
         assert!(copies(&f));
     }
 
@@ -6022,25 +6087,27 @@ mod tests {
             let mut f = Func::new("order".into(), 0);
             let [a, b] = std::array::from_fn(|_| f.vreg(cls));
             f.block();
-            f.blocks[0].insts = vec![
-                Inst::Call(Callee::Host(Sym::new(1)), vec![], vec![a]),
-                Inst::Call(Callee::Host(Sym::new(2)), vec![], vec![b]),
-            ];
+            let call = f.ops.call(Callee::Host(Sym::new(2)), [], [b]);
+            f.blocks.at_mut(0).set_insts(vec![
+                f.ops.call(Callee::Host(Sym::new(1)), [], [a]),
+                call,
+            ], 0);
             if cls == Cls::I {
-                f.blocks[0].insts.push(Inst::Copy(a, b, 0));
-                f.blocks[0].term = Term::Ret(vec![]);
+                f.blocks.at_mut(0).push(Inst::Copy(a, b, 0), 0);
+                f.blocks[0].term = Term::Ret0;
             } else {
                 let [c, r] = std::array::from_fn(|_| f.vreg(cls));
-                f.params.push(c);
-                f.rets.push(cls);
-                f.blocks[0].insts.push(Inst::FMulAdd(false, false, cls == Cls::F64, r, a, b, c));
-                f.blocks[0].term = Term::Ret(vec![r]);
+                f.params.push(c.into());
+                f.push_ret(cls);
+                f.blocks.at_mut(0).push(Inst::FMulAdd(false, false, cls == Cls::F64, r, a, b, c), 0);
+                f.blocks[0].term = Term::Ret1(r);
             }
-            f.blocks[0].pos = vec![0; 3];
             f.verify().unwrap();
-            let sig = Sig { params: vec![0; f.params.len()], ret: vec![0; f.rets.len()] };
+            let sig = Sig { params: vec![0; f.params.len()], ret: vec![0; f.rets().len()] };
             let mut sh = Shared::default();
-            let emitted = lower_func(&Options::default(), &f, 0, &HashMap::from([(0, 0)]), &[(0, &f)], &[sig], &Symbols, &mut sh).unwrap();
+            let mut fn_ix = FnIx::default();
+            fn_ix.reserve(0);
+            let emitted = lower_func(&Options::default(), &f, 0, &fn_ix, &[(0, &f)], &[sig], &Symbols, &mut sh).unwrap();
             let calls: Vec<_> = emitted.fix.iter().filter_map(|&(_, fix)| match fix {
                 Fix::Func(FRef::Import(i)) => Some(sh.imports[i as usize].1.as_str()),
                 _ => None,
@@ -6053,14 +6120,13 @@ mod tests {
     fn rematerialized_constant_does_not_spill_the_load() {
         let mut f = Func::new("update".into(), 0);
         let [p, x, c, sum] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params.push(p);
-        f.rets.push(Cls::I);
+        f.params.push(p.into());
+        f.push_ret(Cls::I);
         f.block();
         let word = Mem::Int(8, false);
-        f.blocks[0].insts = vec![Inst::Load(word, x, p, 0), Inst::Iconst(c, 42),
-            Inst::IBin(IOp::Add, U64, sum, x, c), Inst::Store(word, p, 0, sum)];
-        f.blocks[0].pos = vec![0; 4];
-        f.blocks[0].term = Term::Ret(vec![c]);
+        f.blocks.at_mut(0).set_insts(vec![Inst::Load(word, x, p, 0), Inst::Iconst(c, 42),
+            Inst::IBin(IOp::Add, U64, sum, x, c), Inst::Store(word, p, 0, sum)], 0);
+        f.blocks[0].term = Term::Ret1(c);
         let emit = |remat| body(&f, Options { sink: false, remat, ..Default::default() });
         let compact = emit(true);
         assert!(!compact.contains(&LSET));
@@ -6072,13 +6138,12 @@ mod tests {
     fn void_branch_targets_implicit_function_label() {
         let mut f = Func::new("guard".into(), 0);
         let [p, c] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params = vec![p, c];
+        f.set_params([p, c]);
         for _ in 0..3 { f.block(); }
         f.blocks[0].term = Term::Branch(c, 1, 2);
-        f.blocks[1].term = Term::Ret(vec![]);
-        f.blocks[2].insts.push(Inst::Store(Mem::Int(8, false), p, 0, c));
-        f.blocks[2].pos.push(0);
-        f.blocks[2].term = Term::Ret(vec![]);
+        f.blocks[1].term = Term::Ret0;
+        f.blocks.at_mut(2).push(Inst::Store(Mem::Int(8, false), p, 0, c), 0);
+        f.blocks[2].term = Term::Ret0;
         let compact = body(&f, Options::default());
         assert!(compact.windows(2).any(|w| w == [BR_IF, 0]));
         assert!(compact.len() < body(&f, Options { compact_branches: false, ..Default::default() }).len());
@@ -6088,13 +6153,12 @@ mod tests {
     fn narrow_store_elides_only_bits_it_discards() {
         let mut f = Func::new("bytes".into(), 0);
         let [p, x, masked] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params = vec![p, x];
+        f.set_params([p, x]);
         f.block();
-        f.blocks[0].pos = vec![0; 2];
-        f.blocks[0].term = Term::Ret(vec![]);
+        f.blocks[0].term = Term::Ret0;
         for n in [1, 2] {
-            f.blocks[0].insts = vec![Inst::IBinI(IOp::And, U64, masked, x, 255),
-                Inst::Store(Mem::Int(n, false), p, 0, masked)];
+            f.blocks.at_mut(0).set_insts(vec![Inst::IBinI(IOp::And, U64, masked, x, 255),
+                Inst::Store(Mem::Int(n, false), p, 0, masked)], 0);
             let code = body(&f, Options::default());
             assert_eq!(code.windows(4).any(|w| w == [I32C, 0xff, 1, 0x71]), n == 2);
         }
@@ -6104,13 +6168,12 @@ mod tests {
     fn signed_compare_of_zero_extended_words_uses_unsigned_i32() {
         let mut f = Func::new("high_bit".into(), 0);
         let [p, word, result] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params.push(p);
-        f.rets.push(Cls::I);
+        f.params.push(p.into());
+        f.push_ret(Cls::I);
         f.block();
-        f.blocks[0].insts = vec![Inst::Load(Mem::Int(4, false), word, p, 0),
-            Inst::ICmpI(Cond::Lt, true, result, word, 1 << 31)];
-        f.blocks[0].pos = vec![0; 2];
-        f.blocks[0].term = Term::Ret(vec![result]);
+        f.blocks.at_mut(0).set_insts(vec![Inst::Load(Mem::Int(4, false), word, p, 0),
+            Inst::ICmpI(Cond::Lt, true, result, word, 1 << 31)], 0);
+        f.blocks[0].term = Term::Ret1(result);
         let code = body(&f, Options::default());
         assert!(code.ends_with(&[0x49, EXT_U, END]));
     }
@@ -6119,13 +6182,12 @@ mod tests {
     fn compare_can_tee_its_right_operand_without_reversing_the_test() {
         let mut f = Func::new("compare".into(), 0);
         let [p, x, word, result] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params = vec![p, x];
-        f.rets = vec![Cls::I, Cls::I];
+        f.set_params([p, x]);
+        f.set_rets([Cls::I, Cls::I]);
         f.block();
-        f.blocks[0].insts = vec![Inst::Load(Mem::Int(8, false), word, p, 0),
-            Inst::ICmp(Cond::Lt, true, result, x, word)];
-        f.blocks[0].pos = vec![0; 2];
-        f.blocks[0].term = Term::Ret(vec![result, word]);
+        f.blocks.at_mut(0).set_insts(vec![Inst::Load(Mem::Int(8, false), word, p, 0),
+            Inst::ICmp(Cond::Lt, true, result, x, word)], 0);
+        f.blocks[0].term = Term::Ret2([result, word]);
         let emit = |tee| body(&f, Options { tee, ..Default::default() });
         let code = emit(true);
         assert!(code.windows(5).any(|w| w[0] == LTEE && w[2..] == [LGET, 1, 0x55]));
@@ -6136,19 +6198,17 @@ mod tests {
     fn simd_zip_and_shift_preserve_lane_order_and_count_domain() {
         let mut f = Func::new("zip".into(), 0);
         let [a, b, zero, v, r] = std::array::from_fn(|_| f.vreg(Cls::V128));
-        f.params = vec![a, b];
-        f.rets.push(Cls::V128);
+        f.set_params([a, b]);
+        f.push_ret(Cls::V128);
         f.block();
-        f.blocks[0].term = Term::Ret(vec![r]);
-        f.blocks[0].insts = vec![Inst::VX(VX::ZipHi(VW::H), v, a, b), Inst::VX(VX::ShrUI(VW::H, 8), r, v, v)];
-        f.blocks[0].pos = vec![0; 2];
+        f.blocks[0].term = Term::Ret1(r);
+        f.blocks.at_mut(0).set_insts(vec![Inst::VX(VX::ZipHi(VW::H), v, a, b), Inst::VX(VX::ShrUI(VW::H, 8), r, v, v)], 0);
         let code = body(&f, Options::default());
         assert!(code.ends_with(&[LGET, 0, LGET, 1, 0xfd, 13,
             8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31,
             I32C, 8, 0xfd, 0x8d, 1, END]));
-        f.blocks[0].insts = vec![Inst::VConst(zero, 0), Inst::VX(VX::ZipLo(VW::B), v, a, zero),
-            Inst::VX(VX::ShlI(VW::S, 16), r, v, v)];
-        f.blocks[0].pos = vec![0; 3];
+        f.blocks.at_mut(0).set_insts(vec![Inst::VConst(zero, 0), Inst::VX(VX::ZipLo(VW::B), v, a, zero),
+            Inst::VX(VX::ShlI(VW::S, 16), r, v, v)], 0);
         let code = body(&f, Options::default());
         assert!(code.ends_with(&[LGET, 0, 0xfd, 0x89, 1, I32C, 16, 0xfd, 0xab, 1, END]));
         assert_eq!(simd_op(VX::ShrSI(VW::D, 63)), Some(204));
@@ -6162,14 +6222,13 @@ mod tests {
         let mut f = Func::new("mask".into(), 0);
         let [p, q, wide, mask] = std::array::from_fn(|_| f.vreg(Cls::V128));
         let [x, y, cond, result] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params = vec![p, q, x, y];
-        f.rets.push(Cls::I);
+        f.set_params([p, q, x, y]);
+        f.push_ret(Cls::I);
         f.block();
-        f.blocks[0].insts = vec![Inst::VX(VX::WidenLoU(VW::B), wide, p, p),
+        f.blocks.at_mut(0).set_insts(vec![Inst::VX(VX::WidenLoU(VW::B), wide, p, p),
             Inst::VX(VX::UCmp(Cond::Gt, VW::H), mask, wide, q),
-            Inst::VAny(cond, mask), Inst::Sel(result, cond, x, y)];
-        f.blocks[0].pos = vec![0; 4];
-        f.blocks[0].term = Term::Ret(vec![result]);
+            Inst::VAny(cond, mask), Inst::Sel(result, cond, x, y)], 0);
+        f.blocks[0].term = Term::Ret1(result);
         let code = body(&f, Options::default());
         assert!(code.windows(5).any(|w| w == [LGET, 0, 0xfd, 0x89, 1]));
         assert!(code.windows(6).any(|w| w == [0xfd, 50, 0xfd, 83, I32_EQZ, SELECT]));
@@ -6192,16 +6251,15 @@ mod tests {
     fn derived_memarg_requires_remaining_extent() {
         let mut f = Func::new("fields".into(), 0);
         let [p, q, r, value] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params.push(p);
-        f.rets.push(Cls::I);
+        f.params.push(p.into());
+        f.push_ret(Cls::I);
         f.block();
         let word = Mem::Int(4, false);
-        f.blocks[0].insts = vec![Inst::IBinI(IOp::Add, U32, q, p, 4), Inst::Mov(r, q),
-            Inst::Store(word, r, 0, p), Inst::Load(word, value, r, 8)];
-        f.blocks[0].pos = vec![0; 4];
-        f.blocks[0].term = Term::Ret(vec![value]);
+        f.blocks.at_mut(0).set_insts(vec![Inst::IBinI(IOp::Add, U32, q, p, 4), Inst::Mov(r, q),
+            Inst::Store(word, r, 0, p), Inst::Load(word, value, r, 8)], 0);
+        f.blocks[0].term = Term::Ret1(value);
         for (extent, compact, folded) in [(16, true, true), (12, true, false), (16, false, false)] {
-            f.deref = vec![(p, extent)];
+            f.set_deref(p, extent);
             let mut m = Module::new(Options { compressed_data: compact, ..Default::default() });
             m.add_func(0, &f);
             m.export_func(0, "fields");
@@ -6213,31 +6271,53 @@ mod tests {
     }
 
     #[test]
+    fn operand_lists_are_inline_up_to_three() {
+        assert!(std::mem::size_of::<Operands>() <= 16);
+        let v: Vec<VReg> = [7, 9, 1, 4, 0].map(VReg).to_vec();
+        for n in 0..=v.len() {
+            let mut pool = OpPool::default();
+            let ret = pool.ret(&v[..n]);
+            let ret = term_operands(&pool, &ret);
+            assert_eq!(&ret[..], &v[..n]);
+            assert_eq!(matches!(ret, Operands::List(_)), n > 3);
+            let call = pool.call(Callee::Fn(0), &v[..n], []);
+            let direct = push_operands(&pool, &call, false, &|_| true);
+            assert_eq!(&direct[..], &v[..n]);
+            // an indirect call pushes its target last
+            let call = pool.call(Callee::Indirect(VReg(5)), &v[..n], []);
+            let ops = push_operands(&pool, &call, false, &|_| true);
+            assert_eq!(&ops[..], &[&v[..n], &[VReg(5)]].concat()[..]);
+            assert_eq!(matches!(ops, Operands::List(_)), n > 2);
+            assert!(push_operands(&pool, &call, false, &|_| false).is_empty());
+            assert!(push_operands(&pool, &call, true, &|_| true).is_empty());
+        }
+    }
+
+    #[test]
     fn sink_load_only_past_independent_stores() {
         use crate::passes::{RoRead, RoReader};
         let ro = RoReader::new(|_, s, _| if s.id == 1 { RoRead::Range(4) } else { RoRead::No }, 0);
         let mut f = Func::new("load".into(), 0);
         let [a, b, x, value] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params.push(x);
-        f.rets.push(Cls::I);
+        f.params.push(x.into());
+        f.push_ret(Cls::I);
         let s = f.slot(4, 4);
         let t = f.slot(4, 4);
         f.block();
         let word = Mem::Int(4, false);
-        f.blocks[0].term = Term::Ret(vec![value]);
+        f.blocks[0].term = Term::Ret1(value);
         for (base, dst, can_sink) in [
             (Inst::SlotAddr(a, s), b, true), (Inst::SlotAddr(a, s), a, false),
             (Inst::Addr(a, Sym::new(1)), b, true), (Inst::Addr(a, Sym::new(2)), b, false),
         ] {
-            f.blocks[0].insts = vec![base, Inst::SlotAddr(b, t), Inst::Load(word, value, a, 0),
-                Inst::Store(word, dst, 0, x)];
-            f.blocks[0].pos = vec![1, 2, 3, 4];
+            f.blocks.at_mut(0).replace(&vec![base, Inst::SlotAddr(b, t), Inst::Load(word, value, a, 0),
+                Inst::Store(word, dst, 0, x)], &vec![1, 2, 3, 4]);
             let mut g = Cow::Borrowed(&f);
             sink_trees(&mut g, &|_| false, true, Some(ro));
-            let insts = &g.blocks[0].insts;
+            let insts = g.blocks.insts(0);
             assert_eq!(matches!(insts.last(), Some(Inst::Load(..))), can_sink);
-            for (i, &pos) in insts.iter().zip(&g.blocks[0].pos) {
-                assert_eq!(std::mem::discriminant(i), std::mem::discriminant(&f.blocks[0].insts[pos as usize - 1]));
+            for (i, pos) in insts.iter().zip(g.blocks.pos(0)) {
+                assert_eq!(std::mem::discriminant(i), std::mem::discriminant(&f.blocks.insts(0)[pos as usize - 1]));
             }
         }
     }
@@ -6246,24 +6326,24 @@ mod tests {
     fn multi_result_exit_uses_signed_block_type_and_one_restore() {
         let fillers: Vec<_> = (0..63).map(|n| {
             let mut f = Func::new(format!("f{n}"), 0);
-            f.params = (0..n).map(|_| f.vreg(Cls::I)).collect();
+            let params: Vec<_> = (0..n).map(|_| f.vreg(Cls::I)).collect();
+            f.set_params(params);
             f.block();
-            f.blocks[0].term = Term::Ret(vec![]);
+            f.blocks[0].term = Term::Ret0;
             f
         }).collect();
         let mut f = Func::new("pair".into(), 0);
         let c = f.vreg(Cls::I);
         let p = f.vreg(Cls::I);
         let slot = f.slot(8, 8);
-        f.params.push(c);
-        f.rets = vec![Cls::I, Cls::I];
+        f.params.push(c.into());
+        f.set_rets([Cls::I, Cls::I]);
         for _ in 0..3 { f.block(); }
-        f.blocks[0].insts = vec![Inst::SlotAddr(p, slot), Inst::Store(Mem::Int(8, false), p, 0, c),
-            Inst::Call(Callee::Fn(0), vec![], vec![])];
-        f.blocks[0].pos = vec![0; 3];
+        f.blocks.at_mut(0).set_insts(vec![Inst::SlotAddr(p, slot), Inst::Store(Mem::Int(8, false), p, 0, c),
+            f.ops.call(Callee::Fn(0), [], [])], 0);
         f.blocks[0].term = Term::Branch(c, 1, 2);
-        f.blocks[1].term = Term::Ret(vec![p, c]);
-        f.blocks[2].term = Term::Ret(vec![c, p]);
+        f.blocks[1].term = Term::Ret2([p, c]);
+        f.blocks[2].term = Term::Ret2([c, p]);
         let mut m = Module::new(Options { compressed_data: true, ..Default::default() });
         for (i, body) in fillers.iter().enumerate() { m.add_func(i as u32, body); }
         m.add_func(63, &f);
@@ -6285,24 +6365,23 @@ mod tests {
                 let mut f = Func::new(format!("f{id}"), 0);
                 let v = f.vreg(Cls::I);
                 f.block();
-                let def = if id == 12 { Inst::Iconst(v, constant) } else { Inst::Call(Callee::Fn(id + 1), vec![], vec![v]) };
-                f.blocks[0].insts.push(def);
+                let def = if id == 12 { Inst::Iconst(v, constant) } else { f.ops.call(Callee::Fn(id + 1), [], [v]) };
+                f.blocks.at_mut(0).push(def, 0);
                 if id != 0 {
-                    f.rets.push(Cls::I);
-                    f.blocks[0].term = Term::Ret(vec![v]);
+                    f.push_ret(Cls::I);
+                    f.blocks[0].term = Term::Ret1(v);
                 } else if branch {
                     f.block();
                     f.block();
                     f.blocks[0].term = Term::Branch(v, 1, 2);
-                    f.blocks[1].term = Term::Ret(vec![]);
+                    f.blocks[1].term = Term::Ret0;
                     f.blocks[2].term = Term::Unreachable;
                 } else {
                     let p = f.vreg(Cls::I);
-                    f.params.push(p);
-                    f.blocks[0].insts.push(Inst::Store(Mem::Int(4, false), p, 0, v));
-                    f.blocks[0].term = Term::Ret(vec![]);
+                    f.params.push(p.into());
+                    f.blocks.at_mut(0).push(Inst::Store(Mem::Int(4, false), p, 0, v), 0);
+                    f.blocks[0].term = Term::Ret0;
                 }
-                f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
                 f.verify().unwrap();
                 f
             }).collect();
@@ -6351,5 +6430,22 @@ mod tests {
             sleb(&mut bytes, n);
             assert_eq!(sleb_len(n), bytes.len() as i64);
         }
+    }
+
+    #[test]
+    fn fn_ix_handles_sparse_high_ids_without_oom() {
+        let mut ix = FnIx::default();
+        ix.reserve(0);
+        ix.reserve(10);
+        ix.reserve(u32::MAX - 1);
+        ix.reserve(u32::MAX);
+        ix.reserve(u32::MAX);
+        assert_eq!(ix.len(), 4);
+        assert_eq!(ix.get(0), Some(0));
+        assert_eq!(ix.get(10), Some(1));
+        assert_eq!(ix.get(u32::MAX - 1), Some(2));
+        assert_eq!(ix.get(u32::MAX), Some(3));
+        assert_eq!(ix.get(u32::MAX - 2), None);
+        assert!(ix.by_id.len() <= 11);
     }
 }

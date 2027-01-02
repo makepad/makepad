@@ -149,6 +149,7 @@ fn layer_read(r: &mut Reader<'_>, l: &Limits) -> Result<SurfaceLayer> {
         pattern,
         derived,
         mips,
+        chunks: Vec::new(),
     })
 }
 fn material_write(w: &mut Writer, m: &SurfaceMaterial) -> Result<()> {

@@ -8,11 +8,10 @@ use crate::rir::*;
 pub fn expand_bit_ops(f: &mut Func, keep: &dyn Fn(BitOp) -> bool) {
     let u = IntTy { bits: 64, signed: false };
     for bi in 0..f.blocks.len() {
-        if !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::IBit(o, _, _) if !keep(*o))) {
+        if !f.blocks.insts(bi).iter().any(|i| matches!(i, Inst::IBit(o, _, _) if !keep(*o))) {
             continue;
         }
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let old_pos = std::mem::take(&mut f.blocks[bi].pos);
+        let (old, old_pos) = f.blocks.at_mut(bi).take();
         let mut out: Vec<Inst> = Vec::with_capacity(old.len() + 32);
         let mut pos: Vec<u64> = Vec::with_capacity(old.len() + 32);
         for (k, i) in old.into_iter().enumerate() {
@@ -74,8 +73,7 @@ pub fn expand_bit_ops(f: &mut Func, keep: &dyn Fn(BitOp) -> bool) {
                 pos.push(p);
             }
         }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = pos;
+        f.blocks.at_mut(bi).replace(&out, &pos);
     }
 }
 
@@ -134,17 +132,17 @@ pub fn vector_byte_masks(f: &Func) -> Vec<bool> {
     // entirely zero or one. Require this of every definition, including params.
     let mut masks = vec![true; f.vregs.len()];
     for p in &f.params {
-        masks[p.0 as usize] = false;
+        masks[p.vreg.0 as usize] = false;
     }
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in b.insts {
             let mask = match i {
                 Inst::VX(VX::CmpEq(_) | VX::CmpGtS(_) | VX::ICmp(..) | VX::FCmp(..), ..) => true,
                 Inst::VConst(_, k) => k.to_le_bytes().iter().all(|b| *b == 0 || *b == 255),
                 _ => false,
             };
             if !mask {
-                for_defs(i, |d| masks[d.0 as usize] = false);
+                for_defs(&f.ops, i, |d| masks[d.0 as usize] = false);
             }
         }
     }

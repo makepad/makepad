@@ -571,7 +571,7 @@ Order list from highest prio to lowest
 2 Method calls
 3 Field expression
 4 Functioncall, array index
-5 ?
+5 ? ** (right associative)
 6 unary - ! * borrow
 7 as
 8 * /  %
@@ -593,6 +593,8 @@ impl State {
         match op {
             id!(.) => 3,
             id!(.?) => 3,
+            // Tighter than a unary on its left: `-x ** 2` is `-(x ** 2)`.
+            id!(**) => 5,
             id!(*) | id!(/) | id!(%) => 8,
             id!(+) | id!(-) => 9,
             id!(<<) | id!(>>) => 10,
@@ -606,7 +608,7 @@ impl State {
             id!(is) => 15,
             id!(&&) => 16,
             id!(||) | id!(|?) | id!(??) => 17,
-            id!(..) => 18,
+            id!(..) | id!(..=) => 18,
             id!(:)
             | id!(:=)
             | id!(=)
@@ -648,7 +650,8 @@ impl State {
 
     fn operator_supports_inline_number(op: LiveId) -> bool {
         match op {
-            id!(*)
+            id!(**)
+            | id!(*)
             | id!(/)
             | id!(%)
             | id!(+)
@@ -728,6 +731,7 @@ impl State {
 
     fn operator_to_opcode(op: LiveId) -> ScriptValue {
         match op {
+            id!(**) => Opcode::POW,
             id!(*) => Opcode::MUL,
             id!(/) => Opcode::DIV,
             id!(%) => Opcode::MOD,
@@ -771,6 +775,7 @@ impl State {
             id!(>>=) => Opcode::ASSIGN_SHR,
             id!(?=) => Opcode::ASSIGN_IFNIL,
             id!(..) => Opcode::RANGE,
+            id!(..=) => Opcode::RANGE_INCLUSIVE,
             id!(.) => Opcode::FIELD,
             id!(.?) => Opcode::FIELD_NIL,
             id!(me.) => Opcode::ME_FIELD,
@@ -780,17 +785,19 @@ impl State {
         .into()
     }
 
+    /// Whether the pending operator applies before `next`, which follows it.
+    /// Assignments and `**` group from the right: `a ** b ** c` is `a ** (b ** c)`.
+    fn binds_before(pending: LiveId, next: LiveId) -> bool {
+        if Self::is_assign_operator(pending) && Self::is_assign_operator(next) {
+            return false;
+        }
+        let (pending, order) = (Self::operator_order(pending), Self::operator_order(next));
+        pending < order || pending == order && next != id!(**)
+    }
+
     fn is_heq_prio(&self, other: State) -> bool {
-        match self {
-            Self::EmitOp { what_op: op1, .. } => match other {
-                Self::EmitOp { what_op: op2, .. } => {
-                    if Self::is_assign_operator(*op1) && Self::is_assign_operator(op2) {
-                        return false;
-                    }
-                    Self::operator_order(*op1) <= Self::operator_order(op2)
-                }
-                _ => false,
-            },
+        match (self, other) {
+            (Self::EmitOp { what_op: pending, .. }, Self::EmitOp { what_op: next, .. }) => Self::binds_before(*pending, next),
             _ => false,
         }
     }
@@ -2426,12 +2433,14 @@ impl ScriptParser {
     }
 
     /// A `for` source that is exactly a range literal (`for i in a..b`): its
-    /// code ends in RANGE and no branch in it can jump past that RANGE to the
+    /// code ends in RANGE (or RANGE_INCLUSIVE) and no branch in it can jump past that RANGE to the
     /// `for` with another value. Mark the RANGE, so the loop knows it holds
     /// the only reference to the range object.
     fn mark_range_for_source(&mut self, tokenizer: &ScriptTokenizer, expr_start: u32) {
         let end = self.opcodes.len();
-        if end == 0 || (expr_start as usize) >= end || self.opcodes[end - 1] != Opcode::RANGE.into() {
+        if end == 0 || (expr_start as usize) >= end
+            || ![Opcode::RANGE.into(), Opcode::RANGE_INCLUSIVE.into()].contains(&self.opcodes[end - 1])
+        {
             return;
         }
         for at in expr_start as usize..end - 1 {
@@ -4001,7 +4010,7 @@ impl ScriptParser {
                     if let Some(code) = self.code_last() {
                         if let Some(vf64) = code.as_f64() {
                             let num = vf64 as u64;
-                            if vf64.fract() == 0.0 && num <= OpcodeArgs::MAX_U32 as u64 {
+                            if vf64.is_sign_positive() && vf64.fract() == 0.0 && num <= OpcodeArgs::MAX_U32 as u64 {
                                 self.pop_code();
                                 self.emit_binary(tokenizer, what_op, Some(num as u32), index, None);
                                 return 0;
@@ -4996,13 +5005,17 @@ impl ScriptParser {
                 // cannot begin a statement, so a leading one is unambiguously a
                 // continuation -- and makepad's shader DSL relies on exactly that
                 // to break long math across lines (`let c = a * k\n + (b) * j`).
+                // `-` can do both, and its spacing says which: `- b` continues
+                // the line above, `-b` against its operand is a new statement
+                // (`w += 1\n -v`: a body's value).
                 // To continue an expression across lines, lead the new line with an
                 // operator (or trail the previous line with one).
                 //
                 // Suppressed inside `( )`/`[ ]`, where newlines are insignificant
                 // and even a `(`/`[` is part of the surrounding expression.
                 if tokenizer.token_preceded_by_newline(self.index)
-                    && (tok.is_open_round() || tok.is_open_square() || tok.is_open_curly())
+                    && (tok.is_open_round() || tok.is_open_square() || tok.is_open_curly()
+                        || op == id!(-) && tokenizer.token_glued_to_next(self.index))
                     && !self.inside_round_square_bracket()
                 {
                     return 0;
@@ -5289,17 +5302,10 @@ impl ScriptParser {
                             // Find the correct position to insert the new operator.
                             // It should be inserted below ALL EmitOp states that have higher or equal priority.
                             // This ensures correct operator precedence for expressions like t.x*t.y + t.z*t.w
-                            let op_order = State::operator_order(op);
-                            let is_assign = State::is_assign_operator(op);
                             let mut insert_pos = self.state.len();
                             for i in (0..self.state.len()).rev() {
                                 if let State::EmitOp { what_op, .. } = &self.state[i] {
-                                    // If both are assignment operators, don't treat as heq_prio (right-to-left associativity)
-                                    let pending_is_assign = State::is_assign_operator(*what_op);
-                                    if pending_is_assign && is_assign {
-                                        break;
-                                    }
-                                    if State::operator_order(*what_op) <= op_order {
+                                    if State::binds_before(*what_op, op) {
                                         insert_pos = i;
                                     } else {
                                         break;

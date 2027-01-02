@@ -53,6 +53,46 @@ fn x86_bzimage_round_trips_as_vmlinux_and_limits_initrd() {
 }
 
 #[test]
+fn raw_kernels_are_packed_and_plain_bundles_still_verify() {
+    let tmp = Scratch::new("packed");
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let base = tmp.0.join(arch.kernel());
+        fs::create_dir(&base).unwrap();
+        let mut inputs = fixture::inputs(&base, arch, false);
+        let mut raw = fs::read(&inputs.kernel).unwrap();
+        raw.resize(600 << 10, 0x90);
+        fs::write(&inputs.kernel, &raw).unwrap();
+        let dir = base.join("bundle");
+        build(&inputs, &dir).unwrap();
+        let path = dir.join(arch.kernel());
+        let packed = fs::read(&path).unwrap();
+        assert!(lz4_boot::is_mkplz4(&packed) && packed.len() < 4096);
+        assert_eq!(lz4_boot::unpack(packed.clone(), raw.len() as u64).unwrap(), raw);
+        // The manifest and the staging clients name the stored bytes.
+        let verified = verified_artifacts(&dir).unwrap();
+        assert!(verified.contains(&(arch.kernel().into(), Sha256::digest(&packed))));
+        // A packed input gives the same bundle.
+        inputs.kernel = path.clone();
+        build(&inputs, &base.join("again")).unwrap();
+        assert_eq!(fs::read(base.join("again").join(arch.kernel())).unwrap(), packed);
+
+        // Even with a matching manifest, damage and a foreign payload are refused.
+        let files = artifacts(arch, false);
+        let reseal = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            fs::write(dir.join(SUMS), manifest(&hashes(&dir, &files).unwrap())).unwrap();
+            verify(&dir)
+        };
+        let mut bad = packed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(reseal(&bad).unwrap_err().to_string().contains("damaged packed kernel"));
+        assert!(reseal(&packed[..packed.len() - 1]).unwrap_err().to_string().contains("damaged packed kernel"));
+        assert!(!reseal(&lz4_boot::pack(&[0x90; 4096]).unwrap()).unwrap_err().to_string().contains("damaged"));
+        assert_eq!(reseal(&raw).unwrap(), files);
+    }
+}
+
+#[test]
 fn x86_bzimage_rejects_bad_headers_missing_entry_and_overflow() {
     let tmp = Scratch::new("bzimage-reject");
     let kernel = tmp.0.join("vmlinux");

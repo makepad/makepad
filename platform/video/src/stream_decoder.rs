@@ -478,6 +478,19 @@ impl VideoStreamDecoder {
         }
     }
 
+    /// Whether the push of this packet settles every packet before it: a picture of theirs that is
+    /// not out when the push returns never comes. `false` where the decoder cannot promise that, as
+    /// one that works on its own threads.
+    pub fn settles_earlier(&self, annex_b: &[u8]) -> bool {
+        #[cfg(makepad_os)]
+        return self.os.settles_earlier(annex_b);
+        #[cfg(not(makepad_os))]
+        {
+            let _ = annex_b;
+            false
+        }
+    }
+
     /// Append any decoded pictures already ready in the decoder. This ordinarily
     /// returns without waiting. During Linux live startup, a stream refusal can
     /// reopen the decoder and replay pending units here.

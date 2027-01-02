@@ -243,6 +243,12 @@ impl<S: Transport> Conn<S> {
         self.stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false)
     }
 
+    /// The stream, for a connection that goes on as another protocol. Bytes of it that were
+    /// read ahead and not used are gone.
+    pub fn into_stream(self) -> S {
+        self.stream
+    }
+
     fn buffered(&self) -> &[u8] {
         &self.buf[self.pos..]
     }
@@ -707,6 +713,7 @@ pub fn reason(status: u16) -> &'static str {
         204 => "No Content",
         206 => "Partial Content",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

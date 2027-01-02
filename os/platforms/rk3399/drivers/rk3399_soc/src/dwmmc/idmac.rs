@@ -19,7 +19,7 @@ pub const IDMAC_DIC: u32 = 1 << 1;
 pub const IDMAC_MAX_BYTES: usize = 4096;
 
 /// A leased 32-bit bus window. Descriptors are non-cacheable. The implementation
-/// owns the cache maintenance and barriers for the separate read buffer.
+/// owns the cache maintenance and barriers for the separate data buffer.
 pub trait IdmacMemory {
     fn desc_bus(&self) -> u32;
     fn desc_capacity(&self) -> usize;
@@ -31,6 +31,8 @@ pub trait IdmacMemory {
     fn fill(&mut self, byte: u8);
     fn begin_device_write(&mut self, len: usize);
     fn finish_device_write(&mut self, out: &mut [u8]);
+    /// Copies `data` to the start of the buffer and makes it visible to the device.
+    fn begin_device_read(&mut self, data: &[u8]);
     fn retire(&mut self);
 }
 
@@ -90,6 +92,12 @@ pub fn idmac_chain(buf_bus: u32, len: usize, desc_bus: u32, out: &mut [IdmacDesc
         *d = idmac_desc(i, n, len, buf_bus, desc_bus);
     }
     Ok(n)
+}
+
+/// The caller's side of one transfer.
+enum Xfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
 }
 
 impl<M: MmioSpace> DwMmc<M> {
@@ -162,16 +170,46 @@ impl<M: MmioSpace> DwMmc<M> {
 
     pub(super) fn read_chunk_dma(&mut self, cmd: u8, lba: u64, buf: &mut [u8], off: &mut usize) -> Result<(), DmaFail> {
         let mut mem = self.dma.take().expect("DMA read requires a lease");
-        let result = self.transfer_dma(&mut *mem, cmd, lba, buf);
+        let len = buf.len();
+        let result = self.transfer_dma(&mut *mem, cmd, lba, Xfer::Read(buf));
         self.dma = Some(mem);
         let ri_missing = result?;
         if ri_missing { self.stats.ri_missing += 1; }
-        *off = buf.len();
+        *off = len;
         Ok(())
     }
 
-    fn transfer_dma(&self, mem: &mut dyn IdmacMemory, cmd: u8, lba: u64, buf: &mut [u8]) -> Result<bool, DmaFail> {
-        self.wait_not_busy(DATA_TIMEOUT_US).map_err(DmaFail::bus)?;
+    /// Writes one chunk and waits until the card has programmed it. The first one is read back
+    /// without the engine.
+    pub(super) fn write_chunk_dma(&mut self, cmd: u8, lba: u64, buf: &[u8], off: &mut usize) -> Result<(), DmaFail> {
+        let mut mem = self.dma.take().expect("DMA write requires a lease");
+        let result = self.transfer_dma(&mut *mem, cmd, lba, Xfer::Write(buf));
+        self.dma = Some(mem);
+        result?;
+        *off = buf.len();
+        if !self.dma_write_proven {
+            self.read_back(lba, buf).map_err(DmaFail::engine)?;
+            self.dma_write_proven = true;
+        }
+        Ok(())
+    }
+
+    fn read_back(&self, lba: u64, expected: &[u8]) -> SocResult<()> {
+        let mut sector = [0; SECTOR];
+        for (i, want) in expected.chunks(SECTOR).enumerate() {
+            self.read_chunk(17, lba + i as u64, &mut sector, &mut 0)?;
+            if sector != *want { return Err(SocError::Corrupt); }
+        }
+        Ok(())
+    }
+
+    /// True for a read that completed without its receive interrupt.
+    fn transfer_dma(&self, mem: &mut dyn IdmacMemory, cmd: u8, lba: u64, xfer: Xfer<'_>) -> Result<bool, DmaFail> {
+        let (len, dir, ended, busy_us, stall_us) = match &xfer {
+            Xfer::Read(buf) => (buf.len(), Data::Read, IDSTS_RI, DATA_TIMEOUT_US, DATA_STALL_US),
+            Xfer::Write(buf) => (buf.len(), Data::Write, IDSTS_TI, WRITE_BUSY_TIMEOUT_US, WRITE_BUSY_TIMEOUT_US),
+        };
+        self.wait_not_busy(busy_us).map_err(DmaFail::bus)?;
         let resets = CTRL_FIFO_RESET | CTRL_DMA_RESET;
         self.w(CTRL, (self.r(CTRL) & !(CTRL_USE_IDMAC | CTRL_DMA_ENABLE | CTRL_INT_ENABLE)) | resets);
         poll_until(&self.mmio, CMD_TIMEOUT_US, || self.r(CTRL) & resets == 0).map_err(DmaFail::engine)?;
@@ -180,19 +218,22 @@ impl<M: MmioSpace> DwMmc<M> {
         self.w(IDSTS, IDSTS_CLEAR);
         self.w(IDINTEN, IDINTEN_ALL);
 
-        let n = buf.len().div_ceil(IDMAC_MAX_BYTES);
+        let n = len.div_ceil(IDMAC_MAX_BYTES);
         for i in 0..n {
-            mem.write_desc(i, idmac_desc(i, n, buf.len(), mem.buf_bus(), mem.desc_bus()));
+            mem.write_desc(i, idmac_desc(i, n, len, mem.buf_bus(), mem.desc_bus()));
         }
-        mem.begin_device_write(buf.len());
+        match &xfer {
+            Xfer::Read(_) => mem.begin_device_write(len),
+            Xfer::Write(data) => mem.begin_device_read(data),
+        }
         self.w(DBADDR, mem.desc_bus());
         self.w(BLKSIZ, SECTOR as u32);
-        self.w(BYTCNT, buf.len() as u32);
+        self.w(BYTCNT, len as u32);
         self.w(CTRL, self.r(CTRL) | CTRL_USE_IDMAC | CTRL_DMA_ENABLE);
         self.w(BMOD, BMOD_DE | BMOD_FB);
         self.w(PLDMND, 1);
         let addr = self.card_addr(lba).map_err(DmaFail::bus)?;
-        self.send(cmd, addr, Resp::R1, Data::Read, buf.len() > SECTOR).map_err(DmaFail::bus)?;
+        self.send(cmd, addr, Resp::R1, dir, len > SECTOR).map_err(DmaFail::bus)?;
 
         let mut last_progress = self.mmio.now_us();
         let mut prev = (0, 0, self.r(TCBCNT));
@@ -205,8 +246,8 @@ impl<M: MmioSpace> DwMmc<M> {
             if st & (INT_HTO | INT_FRUN) != 0 || ids & IDSTS_FBE != 0 { return Err(DmaFail::engine(SocError::Io)); }
             if ids & IDSTS_CES != 0 { return Err(DmaFail::bus(SocError::Io)); }
             if st & INT_DTO != 0 {
-                if ids & IDSTS_RI != 0 { break false; }
-                if self.r(TBBCNT) as usize == buf.len() && mem.read_desc0(n - 1) & IDMAC_OWN == 0 {
+                if ids & ended != 0 { break false; }
+                if self.r(TBBCNT) as usize == len && mem.read_desc0(n - 1) & IDMAC_OWN == 0 {
                     break true;
                 }
             }
@@ -215,7 +256,7 @@ impl<M: MmioSpace> DwMmc<M> {
                 prev = cur;
                 last_progress = self.mmio.now_us();
             }
-            if self.mmio.now_us().wrapping_sub(last_progress) > DATA_STALL_US {
+            if self.mmio.now_us().wrapping_sub(last_progress) > stall_us {
                 return Err(DmaFail::engine(SocError::Timeout));
             }
             self.mmio.delay_us(DMA_POLL_US);
@@ -234,7 +275,10 @@ impl<M: MmioSpace> DwMmc<M> {
         }
         self.idmac_stop();
         self.w(RINTSTS, INT_DTO | INT_ACD);
-        mem.finish_device_write(buf);
+        match xfer {
+            Xfer::Read(buf) => mem.finish_device_write(buf),
+            Xfer::Write(_) => self.wait_not_busy(WRITE_BUSY_TIMEOUT_US).map_err(DmaFail::bus)?,
+        }
         Ok(ri_missing)
     }
 }
@@ -288,10 +332,53 @@ mod tests {
         assert_eq!(m.get(SDMMC_BASE + CTRL) & (CTRL_USE_IDMAC | CTRL_DMA_ENABLE), 0);
         assert_eq!(m.get(SDMMC_BASE + IDSTS), 0);
         m.clear_writes();
-        host.write_sectors(100, &data).unwrap();
-        assert!(m.writes_to(SDMMC_BASE + BMOD).is_empty());
         assert_eq!((host.stats().pio_chunks, host.stats().dma_chunks), (1, 1));
         assert_eq!(ram.lock().unwrap().copies, 1);
+    }
+
+    /// Writes go through the engine in 64 KiB chunks; only the first is read back.
+    #[test]
+    fn idmac_write_matches_pio_and_leaves_pio_mode() {
+        let m = stock_card();
+        let (mut host, _) = attached(&m);
+        let data: Vec<_> = (0..257 * SECTOR).map(|i| (i / SECTOR + 13 * i) as u8).collect();
+        m.clear_writes();
+        m.dev.borrow_mut().log.clear();
+        host.write_sectors(1000, &data).unwrap();
+        for (i, sector) in data.chunks(SECTOR).enumerate() {
+            assert_eq!(m.dev.borrow().sector(1000 + i as u64), *sector, "sector {i}");
+        }
+        let log = m.dev.borrow().log.clone();
+        assert_eq!((log[0], &log[1..129], &log[129..]), (25, &[17; 128][..], &[25, 24][..]));
+        assert_eq!((host.stats().dma_writes, host.stats().faults), (3, 0));
+        assert!(m.writes_to(SDMMC_BASE + DATA).is_empty(), "no word through the FIFO by hand");
+        assert_eq!(m.get(SDMMC_BASE + BMOD), 0);
+        assert_eq!(m.get(SDMMC_BASE + CTRL) & (CTRL_USE_IDMAC | CTRL_DMA_ENABLE), 0);
+        assert_eq!((m.get(SDMMC_BASE + IDSTS), m.get(SDMMC_BASE + IDINTEN)), (0, 0));
+        let mut back = vec![0; data.len()];
+        host.read_sectors(1000, &mut back).unwrap();
+        assert_eq!(back, data);
+    }
+
+    /// Whatever goes wrong in the engine, the data gets to the card: by hand once it is retired.
+    #[test]
+    fn idmac_write_faults_end_in_a_good_write() {
+        for (fault, retired) in [
+            (Fault::Fbe, true), (Fault::Own, true), (Fault::Corrupt, true),
+            (Fault::Dcrc, false), (Fault::NoRi, false),
+        ] {
+            let m = stock_card();
+            let (mut host, ram) = attached(&m);
+            ram.lock().unwrap().faults.push_back(fault);
+            let data: Vec<_> = (0..9 * SECTOR).map(|i| (7 * i + i / SECTOR) as u8).collect();
+            host.write_sectors(2000, &data).unwrap();
+            for (i, sector) in data.chunks(SECTOR).enumerate() {
+                assert_eq!(m.dev.borrow().sector(2000 + i as u64), *sector);
+            }
+            assert_eq!((ram.lock().unwrap().retired, host.dma_attached()), (retired, !retired));
+            assert_eq!(host.stats().dma_writes, u64::from(!retired));
+            assert_eq!(host.stats().faults, u64::from(fault != Fault::NoRi));
+        }
     }
 
     #[test]

@@ -633,7 +633,7 @@ pub(super) fn ime_command(cmd: OsCmd) -> bool {
                 // Default None Go Google Join Next Route Search Send Yahoo Done EmergencyCall Continue Previous,
                 // each as the closest RETURN_KEY_* Java has
                 let return_key = [0, 6, 1, 2, 1, 4, 1, 2, 3, 2, 5, 5, 4, 7].get(cfg::field(config, cfg::RETURN_KEY_SHIFT, 4) as usize).copied().unwrap_or(0);
-                let ok = void(env, activity, c"configureKeyboard", c"(IIIIZZ)V", &[jvalue { i: input_mode }, jvalue { i: autocapitalize }, jvalue { i: autocorrect }, jvalue { i: return_key }, jvalue { z: (config & cfg::MULTILINE != 0) as u8 }, jvalue { z: (config & cfg::SECURE != 0) as u8 }]);
+                let ok = void(env, activity, c"configureKeyboard", c"(IIIIZZZ)V", &[jvalue { i: input_mode }, jvalue { i: autocapitalize }, jvalue { i: autocorrect }, jvalue { i: return_key }, jvalue { z: (config & cfg::MULTILINE != 0) as u8 }, jvalue { z: (config & cfg::SECURE != 0) as u8 }, jvalue { z: (config & cfg::SUBMIT_ON_ENTER != 0) as u8 }]);
                 ok && void(env, activity, c"showKeyboard", c"(Z)V", &[jvalue { z: (config & cfg::READ_ONLY == 0) as u8 }])
             }
             OsCmd::ImeHide { .. } => void(env, activity, c"showKeyboard", c"(Z)V", &[jvalue { z: 0 }]),

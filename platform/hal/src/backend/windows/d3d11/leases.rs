@@ -14,7 +14,7 @@ struct Held { buffer: ID3D11Buffer, _charge: Charge }
 
 pub(super) struct Pool {
     dev: Arc<Device>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: crate::doorbell::Doorbell,
     /// free buffers by size, each with when it came back
     free: Mutex<BTreeMap<u32, Vec<(Held, u64)>>>,
 }
@@ -32,7 +32,7 @@ pub(super) fn drain() {
 }
 
 impl Pool {
-    pub fn new(dev: Arc<Device>, wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+    pub fn new(dev: Arc<Device>, wake: crate::doorbell::Doorbell) -> Arc<Self> {
         Arc::new(Self { dev, wake, free: Mutex::new(BTreeMap::new()) })
     }
     pub fn alloc(self: &Arc<Self>, len: u64) -> Result<Staging, String> {
@@ -77,6 +77,6 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         lock(&RETURNED).push(Returned { pool: self.pool.clone(), held: self.held.take().unwrap(), size: self.size, mapped: self.mapped });
-        (self.pool.wake)();
+        self.pool.wake.ring();
     }
 }

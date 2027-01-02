@@ -17,10 +17,10 @@ pub struct UpdateBoundary {
 }
 
 impl Default for UpdateBoundary {
-    /// Every `os/` crate that `os/kernel` or `os/jit_host` links, and the Relax std.
+    /// Every `os/` crate that `os/kernel` or `os/relax_host` links, and the Relax std.
     fn default() -> Self {
         let paths = [
-            "abi", "arm64_softvm", "core", "desklink", "drivers", "gpu_exec", "jit_host", "kernel",
+            "abi", "arm64_softvm", "core", "desklink", "drivers", "gpu_exec", "relax_host", "kernel",
             "net", "platforms", "std_shim", "video_codec", "vmm", "wm",
         ];
         Self {

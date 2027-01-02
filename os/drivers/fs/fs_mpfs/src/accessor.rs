@@ -779,8 +779,7 @@ impl MpfsSession {
         }
         let orphans = current.as_ref().and_then(|sb| {
             let mut fs = Mpfs::from_superblock(&mut *dev, sb.clone());
-            let prefix = key(0, ORPHAN, &[]);
-            fs.range(crate::format::FS, sb.fs_tree_root, &prefix, false, &prefix, usize::MAX, None).ok()
+            fs.rows(&key(0, ORPHAN, &[])).ok()
         });
         let text = (|| -> std::io::Result<()> {
             if pending { writeln!(out, "note: uncommitted changes are not checked (run sync first)")? }

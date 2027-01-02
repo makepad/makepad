@@ -38,7 +38,13 @@ pub struct WasmConfig {
     pub optimize_size: bool,
     pub wasm_opt: bool,
     pub production: bool,
-    pub lto: bool,
+    /// Whole-program optimisation at the link (`--lto=<off|thin|fat>`; `--production`: thin).
+    pub lto: Option<&'static str>,
+    /// The base optimisation level (`--opt-level=<z|s|2|3>`).
+    pub opt_level: &'static str,
+    /// Panics trap without a message, which goes to a symbol file (`--panic=trap`, a pass over the
+    /// linked module that optimises it for size too; what `--production` does).
+    pub panic_trap: Option<bool>,
     pub no_location_detail: bool,
     pub size_report: bool,
     pub keep_names: bool,
@@ -50,8 +56,8 @@ pub struct WasmConfig {
     /// Export the indirect function table, growable, so the page can link
     /// runtime-generated modules into it (platform `wasm_link`).
     pub link_table: bool,
-    /// Crates built at opt-level 3 (`--opt-speed=a,b`): the size-optimised
-    /// default (z) slows interpreter loops and math several times.
+    /// Crates built at another level, 3 unless named (`--opt-speed=a,b:s`): the
+    /// size-optimised default (z) slows interpreter loops and math several times.
     pub opt_speed: Option<&'static str>,
     /// `--pack=<preset>` (and `--strict`): collect, then pack from what
     /// the run saw (see `super::pack`).
@@ -817,6 +823,11 @@ fn require_rust_src(cwd: &PathBuf) -> Result<(), String> {
     ))
 }
 
+/// An optimisation level as Cargo's TOML writes it: `"z"`, `"s"` or a number.
+fn opt_level_toml(level: &str) -> String {
+    if level.bytes().all(|b| b.is_ascii_digit()) { level.to_string() } else { format!("\"{level}\"") }
+}
+
 fn build_rustc(
     config: WasmConfig, cwd: &PathBuf, profile: &str, args: &[String], cfgs: &[String],
     pack_env: &[(String, String)],
@@ -839,10 +850,15 @@ fn build_rustc(
     // Size-optimised by default, through the profile (not RUSTFLAGS) so a
     // crate can be built for speed (`--opt-speed`).
     args_out.push("--config".to_string());
-    args_out.push(format!("profile.{profile}.opt-level=\"z\""));
+    args_out.push(format!("profile.{profile}.opt-level={}", opt_level_toml(config.opt_level)));
+    if let Some(lto) = config.lto {
+        args_out.push("--config".to_string());
+        args_out.push(format!("profile.{profile}.lto=\"{lto}\""));
+    }
     for name in config.opt_speed.unwrap_or("").split(',').filter(|n| !n.is_empty()) {
         args_out.push("--config".to_string());
-        args_out.push(format!("profile.{profile}.package.\"{name}\".opt-level=3"));
+        let (name, level) = name.split_once(':').unwrap_or((name, "3"));
+        args_out.push(format!("profile.{profile}.package.\"{name}\".opt-level={}", opt_level_toml(level)));
     }
     let args_out_refs: Vec<&str> = args_out.iter().map(|arg| arg.as_str()).collect();
 
@@ -874,12 +890,6 @@ fn build_rustc(
     if profile == "small" && config.strip {
         env.push(("CARGO_PROFILE_SMALL_STRIP", "none"));
     }
-    // If a caller explicitly uses profile.small with `--no-threads`, disable LTO: it is known
-    // to miscompile the script VM in wasm.
-    if profile == "small" && !config.threads {
-        env.push(("CARGO_PROFILE_SMALL_LTO", "off"));
-    }
-
     shell_env(&env, cwd, "cargo", &args_out_refs)
 }
 
@@ -930,7 +940,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         let app_dir = if config.compare_compilers {
             output.join("compare").join(compiler.name())
         } else { output.clone() };
-        let sizes = package(config, build_crate, &build_bin, &profile, &cwd, &build_dir, &linked_wasm,
+        let sizes = package(config, build_crate, &build_bin, &profile, args, &cwd, &build_dir, &linked_wasm,
             &app_dir, collected.as_ref(), &mut report)?;
         Ok::<_, String>((WasmBuildResult { app_dir }, sizes))
     };
@@ -947,7 +957,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
 }
 
 fn package(
-    config: WasmConfig, build_crate: &str, build_bin: &str, profile: &str, cwd: &PathBuf,
+    config: WasmConfig, build_crate: &str, build_bin: &str, profile: &str, args: &[String], cwd: &PathBuf,
     build_dir: &PathBuf, linked_wasm: &Path, app_dir: &PathBuf, collected: Option<&Collected>,
     pack_report: &mut super::pack::PackReport,
 ) -> Result<Option<CompilerSizes>, String> {
@@ -1004,7 +1014,7 @@ fn package(
             )?;
         }
     }
-    let resources = get_crate_dep_dirs(build_crate, build_dir, WASM_TARGET_TRIPLE);
+    let resources = get_crate_dep_dirs(build_crate, build_dir, WASM_TARGET_TRIPLE, args);
     // The web runtime's sources and where they are packaged (`--pack`
     // strips their unused sections before minifying).
     let mut runtime_js: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1220,7 +1230,7 @@ fn package(
     // `--pack`: the registrations of the script modules the run never used
     // go, with what only they reached.
     if let Some(Collected { manifest, .. }) = collected {
-        if let Some(stripped) = super::pack::strip_modules(&data, manifest, pack_report)? {
+        if let Some(stripped) = super::pack::strip_modules(&data, manifest, config.strip, pack_report)? {
             data = stripped;
         }
     }
@@ -1237,25 +1247,56 @@ fn package(
     // in bounds where an engine misses another thread's growth: wasm_strip's
     // `waits` and `bulk`.
     let data = wasm_guard_shared_memory(&data).map_err(|e| format!("Cannot guard the shared memory of {:?}: {e}", wasm_source))?;
-    let mut output = if config.optimize_size || config.strip {
-        if config.optimize_size {
-            let report = wasm_size_report(&data)
-                .map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?;
-            print_wasm_size_report(&report);
-            wasm_optimize_size(&data).map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?
-        } else {
-            wasm_strip_custom_sections(&data)
-                .map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?
+    let mut symbols = None;
+    let panic_trap = config.panic_trap == Some(true);
+    let mut output = if config.optimize_size || panic_trap {
+        let report = wasm_size_report(&data)
+            .map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?;
+        print_wasm_size_report(&report);
+        let opts = OptimizeOptions {
+            panic_trap,
+            symbols: panic_trap,
+            // One copy of identical functions makes a script loop 10% slower in V8, but not in a
+            // production build's code (thin LTO, the script VM at `s`).
+            merge: config.production,
+            ..OptimizeOptions::default()
+        };
+        match wasm_optimize_checked(&data, &opts) {
+            Ok((bytes, report)) => {
+                print!("{}", report.to_text());
+                symbols = report.symbols;
+                bytes
+            }
+            Err(error) => {
+                println!("wasm optimize: only stripped ({error})");
+                wasm_strip_custom_sections(&data)
+                    .map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?
+            }
         }
+    } else if config.strip {
+        wasm_strip_custom_sections(&data)
+            .map_err(|_| format!("Cannot parse wasm {:?}", wasm_source))?
     } else {
         data
     };
 
+    // The symbol file's offsets are this module's: a later pass that rewrites it takes them away.
+    let symbols = symbols.map(|text| (content_hash_hex(&output), text));
+    let mut output_br = None;
     if config.wasm_opt {
-        output = try_wasm_opt(&output, cwd, &[]);
+        let mut optimized = try_wasm_opt(&output, cwd, &[]);
+        if optimized != output {
+            if config.production && config.brotli {
+                // Binaryen's module is smaller and often compresses worse: ship the smaller download.
+                let plain_br = makepad_web_pack::brotli(&output);
+                let br = optimize_brotli(&mut optimized, cwd);
+                println!("wasm-opt: {} bytes Brotli q11 without it, {} with", plain_br.len(), br.len());
+                output_br = Some(if br.len() < plain_br.len() { output = optimized; br } else { plain_br });
+            } else {
+                output = optimized;
+            }
+        }
     }
-    let mut output_br = (config.production && config.wasm_opt && config.brotli)
-        .then(|| optimize_brotli(&mut output, cwd));
     if config.size_report && config.brotli && (config.split || config.split_functions) {
         println!("Unsplit {} wasm: {} bytes, {} bytes Brotli q11", config.compiler.name(),
             output.len(), output_br.as_ref().map_or_else(|| makepad_web_pack::brotli(&output).len(), Vec::len));
@@ -1425,7 +1466,23 @@ fn package(
         None
     };
 
-    let wasm_name = format!("{}.{}", build_bin, content_hash_hex(&output));
+    let output_hash = content_hash_hex(&output);
+    let symbols_name = if config.compare_compilers { format!("{build_crate}.{}.symbols.txt", config.compiler.name()) }
+        else { format!("{build_crate}.symbols.txt") };
+    let symbols_path = cwd.join(format!("target/makepad-wasm-app/{profile}/{symbols_name}"));
+    match symbols {
+        Some((hash, text)) if hash == output_hash => {
+            fs::write(&symbols_path, text).map_err(|e| format!("Can't write {symbols_path:?}: {e}"))?;
+            println!("Panics trap without a message; what each said, by the trap's code offset: {}", symbols_path.display());
+        }
+        other => {
+            if other.is_some() {
+                println!("No symbol file: wasm-opt or a split rewrote the module after its panics became traps");
+            }
+            let _ = fs::remove_file(&symbols_path);
+        }
+    }
+    let wasm_name = format!("{build_bin}.{output_hash}");
     let wasm_dest = app_dir.join(format!("{wasm_name}.wasm"));
     fs::write(&wasm_dest, output)
         .map_err(|e| format!("Can't write file {:?} {:?} ", wasm_dest, e))?;
@@ -1513,7 +1570,7 @@ pub fn run(config: WasmConfig, args: &[String]) -> Result<(), String> {
     run_config.hot_reload = true;
 
     let result = build(run_config, args)?;
-    let hot_reload_plan = collect_wasm_hot_reload_watch_plan(&build_crate, &build_dir);
+    let hot_reload_plan = collect_wasm_hot_reload_watch_plan(&build_crate, &build_dir, args);
     let mut ownership_guard = WasmServerOwnershipGuard::prepare(
         &workspace_root,
         &build_crate,
@@ -1579,12 +1636,13 @@ fn decode_query_component(input: &str) -> String {
 fn collect_wasm_hot_reload_watch_plan(
     build_crate: &str,
     build_dir: &Path,
+    args: &[String],
 ) -> Option<WasmHotReloadPlan> {
     let mut crate_roots = BTreeMap::<String, PathBuf>::new();
     let build_crate_dir = get_crate_dir(build_crate).ok()?;
     crate_roots.insert(build_crate.to_string(), build_crate_dir);
 
-    for (name, path) in get_crate_dep_dirs(build_crate, build_dir, WASM_TARGET_TRIPLE) {
+    for (name, path) in get_crate_dep_dirs(build_crate, build_dir, WASM_TARGET_TRIPLE, args) {
         if should_watch_wasm_crate(build_crate, &name) {
             crate_roots.entry(name).or_insert(path);
         }
@@ -2549,7 +2607,9 @@ mod tests {
             optimize_size: false,
             wasm_opt: false,
             production: false,
-            lto: false,
+            lto: None,
+            opt_level: "z",
+            panic_trap: None,
             no_location_detail: false,
             size_report: false,
             keep_names: false,

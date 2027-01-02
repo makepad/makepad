@@ -302,10 +302,10 @@ impl TrampleField {
         self.cur ^= 1;
         let size = dvec2(n as f64, n as f64);
         let dv = &mut g.feedback.draw_vars;
-        dv.set_uniform(cx, live_id!(trample_scroll), &[scroll[0] as f32, scroll[1] as f32, if carried { 1.0 } else { 0.0 }, n as f32]);
-        dv.set_uniform(cx, live_id!(trample_decay), &[self.clock.fract() as f32, step as f32, origin[0].rem_euclid(4096) as f32, origin[1].rem_euclid(4096) as f32]);
+        dv.set_uniform(cx, id!(trample_scroll), &[scroll[0] as f32, scroll[1] as f32, if carried { 1.0 } else { 0.0 }, n as f32]);
+        dv.set_uniform(cx, id!(trample_decay), &[self.clock.fract() as f32, step as f32, origin[0].rem_euclid(4096) as f32, origin[1].rem_euclid(4096) as f32]);
         dv.set_texture(0, &g.targets[previous]);
-        g.stamp.draw_vars.set_uniform(cx, live_id!(trample_texels), &[n as f32]);
+        g.stamp.draw_vars.set_uniform(cx, id!(trample_texels), &[n as f32]);
         let mut cx2 = Cx2d::new(cx);
         cx2.make_child_pass(&g.pass);
         cx2.begin_pass(&g.pass, Some(1.0));

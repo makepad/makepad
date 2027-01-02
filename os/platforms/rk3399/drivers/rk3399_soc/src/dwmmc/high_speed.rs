@@ -50,7 +50,28 @@ impl<M: MmioSpace> DwMmc<M> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HsEntry { Unsupported(&'static str), Enabled { card_hz: u64 } }
 
+/// What a board does outside the controller to run a card at high speed.
+pub trait HighSpeedClock {
+    /// Sets the controller's input clock and its sample and drive phases, with the card clock
+    /// stopped. Returns the input clock's rate.
+    fn set_high_speed(&self) -> SocResult<u64>;
+}
+
+/// The RK3399's: its CRU and the clock setting to use.
+impl<C: MmioSpace> HighSpeedClock for (&Cru<C>, SdmmcClock) {
+    fn set_high_speed(&self) -> SocResult<u64> {
+        let (cru, hs) = self;
+        cru.set_sdmmc_clock(*hs)?;
+        cru.set_sdmmc_hs_phases();
+        Ok(hs.ciu_hz)
+    }
+}
+
 pub fn enter_high_speed<M: MmioSpace, C: MmioSpace>(host: &mut DwMmc<M>, cru: &Cru<C>, hs: SdmmcClock) -> SocResult<HsEntry> {
+    enter_high_speed_with(host, &(cru, hs))
+}
+
+pub fn enter_high_speed_with<M: MmioSpace>(host: &mut DwMmc<M>, clock: &impl HighSpeedClock) -> SocResult<HsEntry> {
     let card = host.card.ok_or(SocError::NoDevice)?;
     if !card.v2 || card.ccc & CCC_CLASS_SWITCH == 0 { return Ok(HsEntry::Unsupported("card has no CMD6")); }
     let c = host.switch_function(SWITCH_CHECK_HS)?;
@@ -60,10 +81,9 @@ pub fn enter_high_speed<M: MmioSpace, C: MmioSpace>(host: &mut DwMmc<M>, cru: &C
     let s = host.switch_function(SWITCH_SET_HS)?;
     if s.max_current_ma == 0 || !s.selected_high_speed() { return Err(SocError::Io); }
     host.disable_clock()?;
-    cru.set_sdmmc_clock(hs)?;
-    cru.set_sdmmc_hs_phases();
+    let ciu_hz = clock.set_high_speed()?;
     host.mmio.delay_us(CRU_SETTLE_US);
-    host.set_ciu_hz(hs.ciu_hz);
+    host.set_ciu_hz(ciu_hz);
     let card_hz = host.set_clock(SD_HS_HZ)?;
     Ok(HsEntry::Enabled { card_hz })
 }
@@ -92,6 +112,21 @@ mod tests {
         assert_eq!(host.ciu_hz(), hs_clock().ciu_hz);
         assert_eq!(clocks.writes_to(CRU_BASE + CRU_SDMMC_CON0), [0x0FFE_0004]);
         assert_eq!(clocks.writes_to(CRU_BASE + CRU_SDMMC_CON1), [0x0FFE_0000]);
+    }
+
+    #[test]
+    fn a_board_supplies_its_own_high_speed_clock() {
+        struct Fixed(SocResult<u64>);
+        impl HighSpeedClock for Fixed {
+            fn set_high_speed(&self) -> SocResult<u64> { self.0 }
+        }
+        let m = stock_card();
+        let mut host = stock_host(&m);
+        assert_eq!(enter_high_speed_with(&mut host, &Fixed(Err(SocError::Timeout))), Err(SocError::Timeout));
+        assert_eq!(host.card_hz(), 0, "the card clock stays stopped");
+        let mut host = stock_host(&m);
+        assert_eq!(enter_high_speed_with(&mut host, &Fixed(Ok(100_000_000))), Ok(HsEntry::Enabled { card_hz: SD_HS_HZ }));
+        assert_eq!(host.ciu_hz(), 100_000_000);
     }
 
     #[test]

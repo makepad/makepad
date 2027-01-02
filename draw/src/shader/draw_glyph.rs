@@ -601,13 +601,13 @@ impl DrawGlyph {
 
     pub fn set_aa_pad_px(&mut self, cx: &Cx, aa_pad_px: f32) {
         self.draw_vars
-            .set_uniform(cx, live_id!(aa_pad_px), &[aa_pad_px]);
+            .set_uniform(cx, id!(aa_pad_px), &[aa_pad_px]);
     }
 
     pub fn get_aa_pad_px(&self, cx: &mut Cx) -> f32 {
         let mut value = [0.0];
         self.draw_vars
-            .get_uniform(cx, live_id!(aa_pad_px), &mut value);
+            .get_uniform(cx, id!(aa_pad_px), &mut value);
         value[0]
     }
 
@@ -646,7 +646,7 @@ impl DrawGlyph {
         ];
 
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(slug_viewport_px), &viewport_px);
+            .set_uniform(cx.cx, id!(slug_viewport_px), &viewport_px);
         self.draw_vars.texture_slots[0] = self.curve_texture.clone();
         self.draw_vars.texture_slots[1] = self.band_texture.clone();
     }

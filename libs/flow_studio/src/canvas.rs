@@ -234,8 +234,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 pub const MODEL_ROWS: usize = 8;
 /// Setting rows a node shows at most.
 pub const PARAM_ROWS: usize = 6;
-const MODEL_IDS: [LiveId; MODEL_ROWS] = [live_id!(m0), live_id!(m1), live_id!(m2), live_id!(m3), live_id!(m4), live_id!(m5), live_id!(m6), live_id!(m7)];
-const PARAM_IDS: [LiveId; PARAM_ROWS] = [live_id!(p0), live_id!(p1), live_id!(p2), live_id!(p3), live_id!(p4), live_id!(p5)];
+const MODEL_IDS: [LiveId; MODEL_ROWS] = [id!(m0), id!(m1), id!(m2), id!(m3), id!(m4), id!(m5), id!(m6), id!(m7)];
+const PARAM_IDS: [LiveId; PARAM_ROWS] = [id!(p0), id!(p1), id!(p2), id!(p3), id!(p4), id!(p5)];
 
 /// The person is typing in the field at `area` (an undrawn field has an
 /// empty area, which equals "no focus" and is not being typed in).

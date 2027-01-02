@@ -46,7 +46,7 @@ struct Side {
     samples: Vec<u64>,
     /// per call instruction: samples whose return address is right after it (time in the callee)
     below: Vec<u64>,
-    /// per instruction: PGO executions of its line (ours, counted builds)
+    /// per instruction: block weight its O3 build used (ours)
     count: Vec<Option<u64>>,
     lines: Vec<Line>,
     /// per instruction: the check it guards when it is a conditional branch to a panic
@@ -280,16 +280,6 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                 }
                 continue;
             }
-            let pgo: Option<HashMap<(u32, u32), u64>> = crate::jit::pgo_counts(u, id).map(|v| {
-                let mut m = HashMap::new();
-                for (p, c) in v {
-                    if let Some(fl) = super::codever::pos_line(u, p) {
-                        let e = m.entry(fl).or_insert(0u64);
-                        *e = (*e).max(c);
-                    }
-                }
-                m
-            });
             let rem = super::remarks::inline_of(id);
             // the counts the O3 code was built from, by exact position (inlined code included)
             let pos_counts = super::remarks::counts_of(id);
@@ -310,7 +300,7 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                 s.data = data;
                 let entries: Vec<(u32, u64)> = b.map.entries().into_iter().filter(|e| e.0 < b.len).collect();
                 let mut idx = HashMap::new();
-                let mut pos_cache: HashMap<u64, (u32, (String, u8), Option<u64>)> = HashMap::new();
+                let mut pos_cache: HashMap<u64, (u32, (String, u8))> = HashMap::new();
                 let mut e = 0;
                 for k in 0..s.insns.len() {
                     let off = s.insns[k].off;
@@ -322,19 +312,18 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                         continue;
                     }
                     if !pos_cache.contains_key(&p) {
-                        let (li, cnt) = match super::codever::pos_line(u, p) {
+                        let li = match super::codever::pos_line(u, p) {
                             Some((file, line)) => {
                                 let path = u.prog.file_paths.get(file as usize).cloned().unwrap_or_default();
-                                let li = s.line_index(&mut idx, format!("{}:{}", path_key(&path), line), format!("{}:{}", file_name(&path), line));
-                                (li, pgo.as_ref().and_then(|m| m.get(&(file, line)).copied()))
+                                s.line_index(&mut idx, format!("{}:{}", path_key(&path), line), format!("{}:{}", file_name(&path), line))
                             }
-                            None => (u32::MAX, None),
+                            None => u32::MAX,
                         };
                         let inl = res.inline_stack(u, id, b.start, b.map, p).map_or((String::new(), 0), |i| (i.name, (i.stack.len().saturating_sub(1)).min(255) as u8));
-                        pos_cache.insert(p, (li, inl, cnt));
+                        pos_cache.insert(p, (li, inl));
                     }
-                    let (li, inl, cnt) = pos_cache[&p].clone();
-                    let cnt = pos_counts.binary_search_by_key(&p, |x| x.0).ok().map(|k| pos_counts[k].1).or(cnt);
+                    let (li, inl) = pos_cache[&p].clone();
+                    let cnt = pos_counts.binary_search_by_key(&p, |x| x.0).ok().map(|k| pos_counts[k].1);
                     if matches!(s.insns[k].class, Class::Call | Class::IndirectCall) {
                         s.why[k] = rem.iter().find(|r| r.pos == p).map(|r| r.describe());
                     }
@@ -350,7 +339,7 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                 let veneers: HashMap<u64, u64> = crate::jit::veneers(u).into_iter().collect();
                 // the unit's own runtime entries (trampolines in front of host fns)
                 let rt = &u.rt;
-                let entries: [(u64, &str); 13] = [
+                let entries: [(u64, &str); 12] = [
                     (rt.panic_bounds, "core::panicking::panic_bounds_check (via the panic trampoline)"),
                     (rt.panic_site, "core::panicking::panic (via the panic trampoline)"),
                     (rt.panic_impl, "core::panicking::panic_impl (via the panic trampoline)"),
@@ -362,7 +351,6 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                     (rt.str_eq, "str equality (runtime)"),
                     (rt.panicking, "std::thread::panicking"),
                     (crate::jit::lazy_entry(u), "relax run: lazy compile entry (first call of a slot)"),
-                    (crate::jit::hot_entry(u), "relax run: tier-up counter entry"),
                     (u.env.tls_slow, "relax run: thread-local slow path"),
                 ];
                 let (lo, hi) = (b.start, b.start + b.len as u64);
@@ -381,6 +369,8 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                             _ => match code_tab.entry_at(t) {
                                 Some((st, _, c)) if !(st == lo && !call) => Some(super::display_name(u, c, 0)),
                                 Some(_) => None,
+                                None if code_tab.entry_pad_at(t).is_some_and(|c| (c as usize) < u.fns.len()) =>
+                                    code_tab.entry_pad_at(t).map(|c| super::display_name(u, c, 0)),
                                 None => super::symbols::host_symbol(t).map(|x| x.0),
                             },
                         },

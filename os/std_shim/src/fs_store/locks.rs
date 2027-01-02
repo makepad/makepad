@@ -13,6 +13,7 @@ static EMPTY_STD: AtomicU64 = AtomicU64::new(0);
 pub(super) fn ram_for_lookup(path: &[u8]) -> Option<crate::sync::SignalMutexGuard<'static, Fs>> {
     use core::ops::Bound::{Included, Unbounded};
     let (empty, root, prefix) = if src_relative(path).is_some() {
+        if source_edits_hidden() { return None; }
         (&EMPTY_SRC, SRC_ROOT, b"/src/")
     } else if std_relative(path).is_some() {
         (&EMPTY_STD, STD_ROOT, b"/std/")
@@ -158,6 +159,7 @@ impl OpenFile {
 
     pub(super) fn close_descriptor(&self) {
         let last = self.descriptors.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last { self.end_watches(); }
         let owner = self as *const Self as usize;
         let _ = self.with_locks(false, |inode| {
             let mut held = inode.held.lock();
@@ -174,7 +176,7 @@ impl OpenFile {
     }
 
     fn advisory_lock(&self, request: ByteLock, query: bool, wait: bool) -> Result<Option<ByteLock>, i32> {
-        if matches!(self.node, Node::Socket(_) | Node::LocalStream(_) | Node::Stdin | Node::Console { .. }) {
+        if matches!(self.node, Node::Socket(_) | Node::LocalStream(_) | Node::EventFd(_) | Node::Epoll(_) | Node::Stdin | Node::Console { .. }) {
             return Err(EOPNOTSUPP);
         }
         self.with_locks(true, |inode| loop {

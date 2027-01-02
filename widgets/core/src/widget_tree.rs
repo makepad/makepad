@@ -884,6 +884,11 @@ impl WidgetTree {
         get_or_init_state(cx).tree.inner.borrow_mut().isolate_roots.insert(uid);
     }
 
+    /// Whether `uid` holds a live isolate's body: a lookup from there names the guest's widgets.
+    pub(crate) fn is_isolate_root(&self, uid: WidgetUid) -> bool {
+        self.inner.borrow().isolate_roots.contains(&uid)
+    }
+
     pub(crate) fn retire_isolate_root(&self, uid: WidgetUid) {
         let mut inner = self.inner.borrow_mut();
         inner.isolate_roots.remove(&uid);
@@ -2616,6 +2621,17 @@ impl WidgetTree {
     /// Find a widget within the subtree of `root_uid` by matching a path of LiveIds.
     /// Returns the first match in depth-first preorder, visiting children in order.
     pub fn find_within(&self, root_uid: WidgetUid, path: &[LiveId]) -> WidgetRef {
+        let widget = self.find_within_unchecked(root_uid, path);
+        let mut inner = self.inner.borrow_mut();
+        if inner.lookup_clashes.is_some() {
+            Self::report_lookup_clash(&mut inner, root_uid, path);
+        }
+        widget
+    }
+
+    /// [`Self::find_within`] for a caller that compares the widget found with the one it means,
+    /// so that other widgets of that name are no clash.
+    pub(crate) fn find_within_unchecked(&self, root_uid: WidgetUid, path: &[LiveId]) -> WidgetRef {
         let mut inner = self.inner.borrow_mut();
         if path.is_empty() || root_uid == WidgetUid(0) || !inner.graph.contains_key(&root_uid) {
             return WidgetRef::empty();
@@ -2623,17 +2639,13 @@ impl WidgetTree {
         if !inner.dirty.is_empty() {
             Self::flush_dirty(&mut inner, false);
         }
-        let widget = if let Some((widget, lookups)) = Self::cached_first_widget(&inner, root_uid, path) {
+        if let Some((widget, lookups)) = Self::cached_first_widget(&inner, root_uid, path) {
             inner.stats.lookups += lookups;
             widget.unwrap_or_else(WidgetRef::empty)
         } else {
             let results = Self::find_all_within_cached_graph(&mut inner, root_uid, path);
             results.into_iter().next().unwrap_or_else(WidgetRef::empty)
-        };
-        if inner.lookup_clashes.is_some() {
-            Self::report_lookup_clash(&mut inner, root_uid, path);
         }
-        widget
     }
 
     /// Find all widgets matching path within the subtree of `root_uid`.

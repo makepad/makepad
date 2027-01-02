@@ -3139,7 +3139,7 @@ impl Slider {
             // The body's layer never reads the window: it is part of the
             // scene the window captures, and the second layer reads that.
             bind_gauss_snapshot(&mut self.draw_bg.draw_vars, cx, None);
-            self.draw_bg.draw_vars.set_uniform(cx, live_id!(backdrop_layer), &[0.0]);
+            self.draw_bg.draw_vars.set_uniform(cx, id!(backdrop_layer), &[0.0]);
         }
         self.draw_bg.begin(cx, walk, self.layout);
 
@@ -3196,7 +3196,7 @@ impl Slider {
         let snapshot = request_window_gauss(cx);
         bind_gauss_snapshot(&mut self.draw_bg.draw_vars, cx, snapshot);
         let layer = if own_list { 1.0 } else { 2.0 };
-        self.draw_bg.draw_vars.set_uniform(cx, live_id!(backdrop_layer), &[layer]);
+        self.draw_bg.draw_vars.set_uniform(cx, id!(backdrop_layer), &[layer]);
         self.draw_bg.rect_pos = rect.pos.into();
         self.draw_bg.rect_size = rect.size.into();
         self.draw_bg.draw_vars.append_group_id = cx.draw_call_group_background().0;
@@ -3398,10 +3398,10 @@ impl Widget for Slider {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(value) {
+        if method == id!(value) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.value()));
         }
-        if method == live_id!(set_value) {
+        if method == id!(set_value) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if let Some(v) = value.as_f64() {
@@ -3717,7 +3717,8 @@ impl SliderRef {
     /// writes the value back every frame checks this before it does.
     pub fn has_text_focus(&self, cx: &Cx) -> bool {
         match self.borrow() {
-            Some(inner) => cx.has_key_focus(inner.text_input.area()),
+            // Not drawn yet it has no area, which is also what nothing focused looks like.
+            Some(inner) => !inner.text_input.area().is_empty() && cx.has_key_focus(inner.text_input.area()),
             None => false,
         }
     }

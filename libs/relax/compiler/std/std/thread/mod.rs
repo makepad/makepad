@@ -167,7 +167,7 @@ pub(crate) fn __relax_test_set_current(name: &str) {
     let cname = CString::new(name.as_bytes()).ok();
     if let Some(c) = &cname {
         sys::os::set_thread_name(c.as_ptr());
-        #[cfg(not(relax_web))]
+        #[cfg(not(any(relax_web, relax_standalone)))]
         {
             extern "C" { fn __relax_domain_name(name: *const u8); }
             unsafe { __relax_domain_name(c.as_ptr() as *const u8); }
@@ -314,10 +314,10 @@ impl Builder {
         }
         // The packet's erased scope lifetime is covered by the caller's safety contract.
         let their_packet: Arc<Packet<'static, T>> = core::mem::transmute(my_packet.clone());
-        #[cfg(not(relax_web))]
+        #[cfg(not(any(relax_web, relax_standalone)))]
         let test = unsafe { __relax_test_inherit() };
         let start = Box::new(ThreadStart {
-            #[cfg(not(relax_web))]
+            #[cfg(not(any(relax_web, relax_standalone)))]
             test,
             thread: my_thread.clone(), main: Some(f), packet: their_packet,
         });
@@ -336,7 +336,7 @@ impl Default for Builder {
     }
 }
 
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" {
     fn __relax_test_inherit() -> usize;
     fn __relax_test_adopt(token: usize);
@@ -349,7 +349,7 @@ extern "C" {
 /// closure's captures (R11), and a leaked packet reference would keep a scope waiting for this
 /// thread forever. Declaration order is drop order: the packet goes last.
 struct ThreadStart<F, T> {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     test: usize,
     thread: Thread,
     main: Option<F>,
@@ -358,7 +358,7 @@ struct ThreadStart<F, T> {
 
 impl<F, T> Drop for ThreadStart<F, T> {
     fn drop(&mut self) {
-        #[cfg(not(relax_web))]
+        #[cfg(not(any(relax_web, relax_standalone)))]
         unsafe { __relax_test_cancel(self.test); }
     }
 }
@@ -389,11 +389,11 @@ fn spawn_native<F: FnOnce() -> T + Send, T: Send>(stack_size: usize, start: Box<
 fn thread_start<F: FnOnce() -> T, T>(arg: *mut u8) {
     // SAFETY: spawn_native handed this thread its unique start allocation.
     let mut start = unsafe { Box::from_raw(arg as *mut ThreadStart<F, T>) };
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe { __relax_test_adopt(crate::mem::replace(&mut start.test, 0)); }
     if let Some(name) = &start.thread.inner.name {
         sys::os::set_thread_name(name.as_ptr());
-        #[cfg(not(relax_web))]
+        #[cfg(not(any(relax_web, relax_standalone)))]
         {
             extern "C" { fn __relax_domain_name(name: *const u8); }
             unsafe { __relax_domain_name(name.as_ptr() as *const u8); }

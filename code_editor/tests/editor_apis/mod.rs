@@ -548,7 +548,7 @@ fn recorded_content_opacity_and_folded_last_line_keep_metrics_stable() {
         &editor.draw_cursor_bg.draw_vars,
     ] {
         let mut opacity = [-1.0];
-        vars.get_instance(&mut cx, live_id!(content_opacity), &mut opacity);
+        vars.get_instance(&mut cx, id!(content_opacity), &mut opacity);
         assert_eq!(opacity, [0.25]);
     }
     record_editor(&mut cx, &mut editor, &mut session);
@@ -774,10 +774,10 @@ fn diff_blank_line_backgrounds_record_full_clipped_code_width() {
         let rect = editor.diff_row_rect(&session, row).unwrap();
         let mut size = [0.0; 2];
         let mut position = [0.0; 2];
-        assert!(vars.get_instance_on_area(&cx, live_id!(rect_size), &mut size));
-        assert!(vars.get_instance_on_area(&cx, live_id!(rect_pos), &mut position));
+        assert!(vars.get_instance_on_area(&cx, id!(rect_size), &mut size));
+        assert!(vars.get_instance_on_area(&cx, id!(rect_pos), &mut position));
         let mut color = [0.0; 4];
-        assert!(vars.get_instance_on_area(&cx, live_id!(color), &mut color));
+        assert!(vars.get_instance_on_area(&cx, id!(color), &mut color));
         assert!((color[3] - 0.14).abs() < 0.001);
         assert_eq!(size, [rect.size.x as f32, rect.size.y as f32]);
         assert_eq!(position, [rect.pos.x as f32, rect.pos.y as f32]);
@@ -786,7 +786,7 @@ fn diff_blank_line_backgrounds_record_full_clipped_code_width() {
     }
     assert!(editor.draw_cursor.draw_vars.area().is_valid(&cx));
     let mut blink = [-1.0];
-    assert!(editor.draw_cursor.draw_vars.get_instance_on_area(&cx, live_id!(blink), &mut blink));
+    assert!(editor.draw_cursor.draw_vars.get_instance_on_area(&cx, id!(blink), &mut blink));
     assert_eq!(blink, [0.0]);
     assert_eq!(editor.blink_timer.0, 0);
     editor.viewport_rect.pos.x -= 80.0;
@@ -1074,7 +1074,7 @@ fn a_mouse_drag_selects_and_claims_the_drag_from_the_scroll_bars() {
         time: 0.0,
     });
     editor.handle_event(&mut cx, &press, &mut Scope::empty(), &mut session);
-    assert!(cx.fingers.is_drag_claimed(live_id!(mouse).into()));
+    assert!(cx.fingers.is_drag_claimed(id!(mouse).into()));
     assert!(matches!(editor.keep_cursor_in_view, KeepCursorInView::Always(..)));
     let drag = Event::MouseMove(MouseMoveEvent {
         abs: dvec2(140.0, 20.0 + 2.0 * editor.cell_size.y),

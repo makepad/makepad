@@ -2,17 +2,17 @@
 //! The Relax JIT's launch identity (the `MKPJIT01` fields, kept in memory) and the v2 code
 //! pool's keys, seals and release qualification.
 //!
-//! Architecture-neutral, `no_std + alloc` core shared between the resident `makepad-jit` host
-//! (`os/jit_host/src/jit_cache.rs`), the installers and host unit tests.
+//! Architecture-neutral, `no_std + alloc` core shared between the resident `makepad-relax` host
+//! (`os/relax_host/src/jit_cache.rs`), the installers and host unit tests.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::abi::crc32_ieee;
 use crate::ota::{Sha256, STORE_PUT_MAX_BYTES};
-use crate::pool_wire::index::Index;
+use crate::jit_cache_pack::ArchiveInfo;
 use crate::pool_wire::recipe::{AppKey, AppSeal};
 use crate::pool_wire::record::{TargetArch, ABI_A64_LSE};
-use crate::pool_wire::{Cancel, Digest32, FileId16, FrontStatus, GenTuple, LaunchVerdict, PoolFile, PoolFileKind, SliceWriter, WireError,
+use crate::pool_wire::{Digest32, FileId16, FrontStatus, LaunchVerdict, PoolFile, PoolFileKind, SliceWriter, WireError,
     WireReader, WireWriter};
 use crate::store::GitPackExtentHeader;
 use core::fmt;
@@ -22,7 +22,7 @@ pub use baseline::{baseline_seed, baseline_rows, check_warm_pairing, decode_base
     warm_pairing_digest, O3Coverage, PoolApp, JIT_BASELINE_SEED_PATH};
 mod pool_boot;
 pub use pool_boot::{check_receiver_pal, check_seal_against_manifest, optional_imports, receiver_cpu_features, receiver_seal_inputs,
-    select_pool_app, PoolBootRefusal, POOL_BOOT_MIN_PAL, POOL_PROFILE};
+    check_stored_seal, PoolBootRefusal, POOL_BOOT_MIN_PAL, POOL_PROFILE};
 
 pub const JIT_MANIFEST_PATH: &str = "/cache/jit_boot_manifest.bin";
 pub const JIT_CACHE_DIR: &str = "/cache/relax";
@@ -680,27 +680,6 @@ pub fn fits_store_put(key: &[u8], value_len: u64) -> bool {
     4u64.checked_add(key.len() as u64).and_then(|n| n.checked_add(value_len)).is_some_and(|n| n <= STORE_PUT_MAX_BYTES as u64)
 }
 
-/// [`WireWriter`] over a growing byte vector, independent of the wire crate's `alloc` feature.
-pub(crate) struct VecWriter<'a>(pub &'a mut Vec<u8>);
-
-impl WireWriter for VecWriter<'_> {
-    fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
-        self.0.try_reserve(bytes.len()).map_err(|_| WireError::NoRoom { at: self.0.len(), need: bytes.len() })?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
-/// [`WireWriter`] that hashes what is written to it.
-struct HashWriter(Sha256);
-
-impl WireWriter for HashWriter {
-    fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
-        self.0.update(bytes);
-        Ok(())
-    }
-}
-
 fn domain_digest(domain: &[u8], parts: &[&[u8]]) -> Digest32 {
     let mut h = Sha256::new();
     hash_field(&mut h, domain);
@@ -967,69 +946,6 @@ pub fn seal_mismatch(expected: &AppSeal, stored: &AppSeal) -> Option<SealField> 
     checks.into_iter().find(|(_, same)| !same).map(|(field, _)| field)
 }
 
-/// The startup closure and object digest of the app `seal` names in a generation. It covers the
-/// seal, the recipe's slots and streams, every binding's logical selection (symbol, family,
-/// mode, certificate, object, tier verdict, dependency summary) and the recipe's data objects by
-/// identity. It never covers a pack, frame, offset, global data ordinal or the placement hint.
-/// So a physical repack, compaction or a merge with another app keeps it, and any change of
-/// selected code changes it.
-pub fn release_closure_digest(index: &Index<'_>, seal: &AppSeal, cancel: &dyn Cancel) -> Result<Digest32, WireError> {
-    let app = index.app(seal.key)?;
-    let recipe = index.recipe(&app)?;
-    if recipe.seal != *seal {
-        return Err(WireError::Invalid { field: "app seal" });
-    }
-    let mut h = HashWriter(Sha256::new());
-    h.put(b"MKPRQC02")?;
-    seal.encode(&mut h)?;
-    h.put_u64(recipe.entry)?;
-    h.put_u64(recipe.main)?;
-    match recipe.lang_item {
-        None => h.put_u8(0)?,
-        Some(slot) => {
-            h.put_u8(1)?;
-            h.put_u64(slot)?;
-        }
-    }
-    for stream in [recipe.startup, recipe.cold, recipe.ctors] {
-        h.put_u64(stream.iter().count() as u64)?;
-        for slot in stream.iter() { h.put_u64(slot)?; }
-    }
-    h.put_u64(app.binding_count)?;
-    for slot in 0..app.binding_count {
-        if slot % 1024 == 0 {
-            cancel.progress();
-            if cancel.cancelled() { return Err(WireError::Invalid { field: "cancelled" }); }
-        }
-        let b = index.binding(&app, slot)?;
-        h.put(&b.symbol.0)?;
-        h.put(&b.fn_code_key.0)?;
-        h.put_u8(b.mode as u8)?;
-        match b.selected {
-            None => h.put_u8(0)?,
-            Some(selection) => {
-                let f = index.lookup_function(b.fn_code_key, selection.cert_digest)?;
-                h.put_u8(1)?;
-                h.put(&f.cert_digest.0)?;
-                h.put(&f.object_id.0)?;
-                f.verdict.encode(&mut h)?;
-                h.put(&f.dep_summary_digest.0)?;
-            }
-        }
-    }
-    for stream in [recipe.data, recipe.statics, recipe.vtables] {
-        h.put_u64(stream.iter().count() as u64)?;
-        for ordinal in stream.iter() {
-            let d = index.data(ordinal)?;
-            h.put(&d.data_id.0)?;
-            h.put_u64(d.size)?;
-            h.put_u64(d.align)?;
-            h.put_u8(d.kind as u8)?;
-        }
-    }
-    Ok(Digest32(h.0.finalize()))
-}
-
 /// What a release must be built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleaseSpec<'a> {
@@ -1037,7 +953,7 @@ pub struct ReleaseSpec<'a> {
     pub app: &'a str,
 }
 
-/// Why a generation does not qualify for release.
+/// Why an archive does not qualify for release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseRefusal {
     WrongTarget,
@@ -1047,26 +963,19 @@ pub enum ReleaseRefusal {
     DirtyOverlay,
     /// Delta packs change the packaged sources.
     SourceDeltas,
-    /// The generation holds no binding page for the app.
+    /// The archive does not hold the app.
     NoApp,
-    /// The generation's app seal differs from the release's.
+    /// The archive's app seal differs from the release's.
     SealMismatch(SealField),
-    /// A selected body below baseline O3, or a compile-only required root.
-    NotO3Complete(O3Coverage),
-    /// The observed launch was not a warm hit of this generation that linked every root.
+    /// A body below O3 that is not a deliberate cold decision.
+    NotO3Complete,
+    /// The observed launch was not a warm hit that linked every root.
     Unwarmed,
     Compiled(u64),
     Demand(u64),
     Urgent(u64),
-    /// The app's selected closure changed since it was observed.
-    ClosureChanged,
-    Wire(WireError),
-}
-
-impl From<WireError> for ReleaseRefusal {
-    fn from(e: WireError) -> Self {
-        ReleaseRefusal::Wire(e)
-    }
+    /// Another archive than the one the launch ran.
+    OtherArchive,
 }
 
 impl From<SealError> for ReleaseRefusal {
@@ -1083,68 +992,62 @@ impl fmt::Display for ReleaseRefusal {
             ReleaseRefusal::Seal(e) => write!(f, "{e}"),
             ReleaseRefusal::DirtyOverlay => write!(f, "overlay edits or direct source keys are present"),
             ReleaseRefusal::SourceDeltas => write!(f, "delta packs change the packaged sources"),
-            ReleaseRefusal::NoApp => write!(f, "the generation holds no binding page for the app"),
-            ReleaseRefusal::SealMismatch(field) => write!(f, "the generation's app seal differs ({field:?})"),
-            ReleaseRefusal::NotO3Complete(c) => write!(f, "not O3 complete: {} of {} selected bodies at O3, {} compile-only required roots",
-                c.o3, c.selected, c.compile_only_required),
-            ReleaseRefusal::Unwarmed => write!(f, "the launch was not a strict warm hit of this generation"),
+            ReleaseRefusal::NoApp => write!(f, "the archive does not hold the app"),
+            ReleaseRefusal::SealMismatch(field) => write!(f, "the archive's app seal differs ({field:?})"),
+            ReleaseRefusal::NotO3Complete => write!(f, "the app is not complete at O3"),
+            ReleaseRefusal::Unwarmed => write!(f, "the launch was not a strict warm hit"),
             ReleaseRefusal::Compiled(n) => write!(f, "the launch compiled {n} bodies"),
             ReleaseRefusal::Demand(n) => write!(f, "the launch installed {n} bodies on demand"),
             ReleaseRefusal::Urgent(n) => write!(f, "the launch hydrated {n} bodies urgently"),
-            ReleaseRefusal::ClosureChanged => write!(f, "the app's selected closure changed since it was observed"),
-            ReleaseRefusal::Wire(e) => write!(f, "{e}"),
+            ReleaseRefusal::OtherArchive => write!(f, "the launch ran another archive"),
         }
     }
 }
 
-/// A release qualification: one exercised strict warm launch, bound to the app seal and to the
-/// [`release_closure_digest`] it ran. This predicate is separate from ordinary boot eligibility,
-/// which never requires it. It survives a physical repack and stops holding when the selected
-/// code, the seal or the sources change.
+/// A release qualification: one exercised strict warm launch of an app from the archive with this
+/// root. The root covers every byte of the archive, so other code never inherits it. This
+/// predicate is separate from ordinary boot eligibility, which never requires it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleaseQualification {
     pub seal: AppSeal,
-    pub closure: Digest32,
+    pub root: Digest32,
     pub verdict: LaunchVerdict,
 }
 
 /// The magic of an encoded [`ReleaseQualification`].
-pub const RELEASE_QUALIFICATION_MAGIC: [u8; 8] = *b"MKPREL02";
+pub const RELEASE_QUALIFICATION_MAGIC: [u8; 8] = *b"MKPREL03";
 
 impl ReleaseQualification {
-    /// Encoded length: magic, seal, closure, verdict, then an IEEE CRC-32 of the bytes before.
+    /// Encoded length: magic, seal, archive root, verdict, then an IEEE CRC-32 of the bytes before.
     pub const LEN: usize = 8 + AppSeal::LEN + Digest32::LEN + 4 + 7 * 8 + 1 + 1 + 8 + 8 + 4;
 
-    /// Builds the qualification of the app `spec` names in the generation `tuple` (its root
-    /// decoded as `index`), observed by `verdict`. The checks run in this order: target and app,
-    /// warm pairing and seal inputs, pristine sources, the generation's seal for the app,
-    /// O3 completion, then a strict warm launch of exactly this generation.
-    pub fn qualify(
-        spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, index: &Index<'_>, tuple: GenTuple,
-        verdict: &LaunchVerdict, cancel: &dyn Cancel,
-    ) -> Result<ReleaseQualification, ReleaseRefusal> {
-        let seal = release_seal(spec, inputs, source, index, cancel)?;
-        if verdict.generation != tuple.generation {
-            return Err(ReleaseRefusal::Unwarmed);
-        }
+    /// Builds the qualification of the app `spec` names in `archive`, observed by `verdict`. The
+    /// checks run in this order: target and app, warm pairing and seal inputs, pristine sources,
+    /// the archive's seal for the app, O3 completion, then a strict warm launch.
+    pub fn qualify(spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, archive: &ArchiveInfo, verdict: &LaunchVerdict)
+        -> Result<ReleaseQualification, ReleaseRefusal> {
+        let seal = release_seal(spec, inputs, source, archive)?;
         check_strict_warm(verdict)?;
-        Ok(ReleaseQualification { seal, closure: release_closure_digest(index, &seal, cancel)?, verdict: *verdict })
+        Ok(ReleaseQualification { seal, root: archive.root(), verdict: *verdict })
     }
 
-    /// Whether this qualification still holds for the app in a generation, e.g. one compaction
-    /// rewrote: the same release inputs and seal, still O3 complete, and the same selected closure.
-    pub fn holds(
-        &self, spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, index: &Index<'_>, cancel: &dyn Cancel,
-    ) -> Result<(), ReleaseRefusal> {
-        let seal = release_seal(spec, inputs, source, index, cancel)?;
+    /// Whether this qualification is one of `archive`, for the same release inputs and seal.
+    pub fn holds(&self, spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, archive: &ArchiveInfo)
+        -> Result<(), ReleaseRefusal> {
+        let seal = release_seal(spec, inputs, source, archive)?;
         if let Some(field) = seal_mismatch(&seal, &self.seal) {
             return Err(ReleaseRefusal::SealMismatch(field));
         }
+        self.covers(archive)
+    }
+
+    /// Whether the launch this records ran the code `archive` holds, whatever sources the
+    /// receiver has.
+    pub fn covers(&self, archive: &ArchiveInfo) -> Result<(), ReleaseRefusal> {
         check_strict_warm(&self.verdict)?;
-        if release_closure_digest(index, &seal, cancel)? != self.closure {
-            return Err(ReleaseRefusal::ClosureChanged);
-        }
-        Ok(())
+        if archive.root() != self.root { return Err(ReleaseRefusal::OtherArchive); }
+        let app = archive.app(&self.seal.key.app_id_digest).ok_or(ReleaseRefusal::NoApp)?;
+        seal_mismatch(&self.seal, &app.seal).map_or(Ok(()), |field| Err(ReleaseRefusal::SealMismatch(field)))
     }
 
     pub fn encode(&self, w: &mut impl WireWriter) -> Result<(), WireError> {
@@ -1153,7 +1056,7 @@ impl ReleaseQualification {
         let mut out = SliceWriter::new(&mut body);
         out.put(&RELEASE_QUALIFICATION_MAGIC)?;
         self.seal.encode(&mut out)?;
-        out.put(&self.closure.0)?;
+        out.put(&self.root.0)?;
         let v = &self.verdict;
         out.put_u32(v.version)?;
         for n in [v.generation, v.required, v.linked, v.missing, v.compiled, v.demand, v.urgent] { out.put_u64(n)?; }
@@ -1189,7 +1092,7 @@ impl ReleaseQualification {
             return Err(WireError::BadMagic { found: magic });
         }
         let seal = AppSeal::decode(&mut r)?;
-        let closure = Digest32(r.array()?);
+        let root = Digest32(r.array()?);
         let version = r.u32()?;
         let [generation, required, linked, missing, compiled, demand, urgent] =
             [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?];
@@ -1213,13 +1116,13 @@ impl ReleaseQualification {
             version, miss: None, generation, required, linked, missing, compiled, demand, urgent, front, first_present_us, elapsed_us,
         };
         check_strict_warm(&verdict).map_err(|_| WireError::Invalid { field: "release verdict" })?;
-        Ok(ReleaseQualification { seal, closure, verdict })
+        Ok(ReleaseQualification { seal, root, verdict })
     }
 }
 
 /// The checks both building and rechecking a qualification share. It returns the release's seal.
 fn release_seal(
-    spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, index: &Index<'_>, cancel: &dyn Cancel,
+    spec: &ReleaseSpec<'_>, inputs: &PoolSealInputs<'_>, source: &SourceSeal, archive: &ArchiveInfo,
 ) -> Result<AppSeal, ReleaseRefusal> {
     if inputs.target != spec.target {
         return Err(ReleaseRefusal::WrongTarget);
@@ -1234,14 +1137,11 @@ fn release_seal(
     if source.deltas != 0 {
         return Err(ReleaseRefusal::SourceDeltas);
     }
-    let app = index.app(seal.key).map_err(|_| ReleaseRefusal::NoApp)?;
-    if let Some(field) = seal_mismatch(&seal, &index.recipe(&app)?.seal) {
+    let app = archive.app(&seal.key.app_id_digest).ok_or(ReleaseRefusal::NoApp)?;
+    if let Some(field) = seal_mismatch(&seal, &app.seal) {
         return Err(ReleaseRefusal::SealMismatch(field));
     }
-    let coverage = pool_o3_coverage(index, &seal, cancel)?;
-    if !coverage.complete() {
-        return Err(ReleaseRefusal::NotO3Complete(coverage));
-    }
+    if !app.complete_o3 { return Err(ReleaseRefusal::NotO3Complete); }
     Ok(seal)
 }
 
@@ -1261,34 +1161,10 @@ fn check_strict_warm(v: &LaunchVerdict) -> Result<(), ReleaseRefusal> {
     Ok(())
 }
 
-/// Test generations for the v2 seal and transport tests: real packs of data records, their
-/// index roots, seal inputs and an in-memory pinned reader. A function's locator names a data
-/// record: these tests check spans, frames and digests, never record roles.
+/// Seal inputs and a launch for the tests of seals, archives and their transport.
 #[cfg(test)]
 pub(crate) mod pool_fixture {
     use super::*;
-    use crate::pool_wire::frame::{lz4_encode, FrameDirEntry, PackLayout, PackSection, RecordEntry};
-    use crate::pool_wire::index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity, PackEntry, Page, Section};
-    use crate::pool_wire::recipe::{AppRecipe, Ordinals};
-    use crate::pool_wire::record::{self, DataRecord, DiagTail, Record, Table};
-    use crate::pool_wire::{FileHeader, FrameLocator, LoweringMode, NeverCancel, PoolError, PoolFeatureFlags, PoolLease, PoolReader, SectionDirRow,
-        SectionEncoding, SelectorV2, TierRank, TierVerdict, MAGIC_PACK};
-
-    pub(crate) fn digest(tag: u8, n: u8) -> Digest32 {
-        let mut d = Digest32([tag; 32]);
-        d.0[31] = n;
-        d
-    }
-
-    pub(crate) fn sha(bytes: &[u8]) -> Digest32 {
-        Digest32(Sha256::digest(bytes))
-    }
-
-    pub(crate) fn verdict(rank: TierRank) -> TierVerdict {
-        let pgo = rank == TierRank::O3Pgo;
-        TierVerdict { rank, mode: LoweringMode::Normal, verified: true, provisional: false, counting_eligible: !pgo, capped: false,
-            profile_present: pgo, profile_gen: u64::from(pgo) }
-    }
 
     pub(crate) const CFGS: &[&str] = &["unix", "target_os=\"linux\""];
 
@@ -1316,259 +1192,6 @@ pub(crate) mod pool_fixture {
         LaunchVerdict { version: LaunchVerdict::VERSION, miss: None, generation, required: 3, linked: 3, missing: 0, compiled: 0, demand: 0,
             urgent: 0, front: FrontStatus::NotNeeded, first_present_us: Some(1_000), elapsed_us: 20_000 }
     }
-
-    /// One app of a test generation. Each slot is a function family (by id byte, unique in the
-    /// app) selected at a rank, or compile-only (None). Slots 0 and 1 are the startup roots and
-    /// the rest are cold. `data` names the recipe's data objects by id byte. The families in
-    /// `provisional` select a provisional body.
-    #[derive(Clone, Debug)]
-    pub(crate) struct AppSpec {
-        pub seal: AppSeal,
-        pub slots: Vec<(u8, Option<TierRank>)>,
-        pub data: Vec<u8>,
-        pub provisional: Vec<u8>,
-    }
-
-    impl AppSpec {
-        pub fn new(seal: AppSeal, families: &[u8], data: &[u8]) -> AppSpec {
-            AppSpec { seal, slots: families.iter().map(|&k| (k, Some(TierRank::O3Baseline))).collect(), data: data.to_vec(), provisional: Vec::new() }
-        }
-    }
-
-    fn object_id(family: u8, rank: TierRank) -> Digest32 {
-        digest(0x30 + rank as u8, family)
-    }
-
-    fn data_id(n: u8) -> Digest32 {
-        digest(0x50, n)
-    }
-
-    /// A 64-byte read-only data record.
-    pub(crate) fn data_record(id: Digest32) -> Vec<u8> {
-        let init = [id.0[0] ^ id.0[31]; 64];
-        let mut out = Vec::new();
-        Record::Data(DataRecord { data_id: id, kind: record::DataKind::Rodata, align: 8, size: 64, init: &init, syms: Table::new(&[]),
-            relocs: Table::new(&[]), diag: DiagTail::EMPTY }).encode(&mut VecWriter(&mut out)).unwrap();
-        out
-    }
-
-    /// A pack's bytes from its frames (encoding, stored bytes, decoded length) and records, with
-    /// every digest computed. No dictionary.
-    pub(crate) fn assemble_pack(frames: &[(SectionEncoding, Vec<u8>, u64)], records: &[RecordEntry]) -> Vec<u8> {
-        let data_off = PackLayout::HEAD_LEN + frames.len() * FrameDirEntry::LEN + records.len() * (RecordEntry::LEN + 4);
-        let (mut frame_table, mut data) = (Vec::new(), Vec::new());
-        for (i, (encoding, stored, raw_len)) in frames.iter().enumerate() {
-            FrameDirEntry {
-                frame_id: i as u64, encoding: *encoding, stored_off: (data_off + data.len()) as u64, stored_len: stored.len() as u64,
-                raw_len: *raw_len, sha256: sha(stored), dict_id: None,
-            }.encode(&mut VecWriter(&mut frame_table)).unwrap();
-            data.extend_from_slice(stored);
-        }
-        let mut record_table = Vec::new();
-        for r in records { r.encode(&mut VecWriter(&mut record_table)).unwrap(); }
-        let mut order: Vec<u32> = (0..records.len() as u32).collect();
-        order.sort_by_key(|&i| records[i as usize].id);
-        let mut ids = Vec::new();
-        for i in order { VecWriter(&mut ids).put_u32(i).unwrap(); }
-        let mut out = Vec::new();
-        FileHeader { magic: MAGIC_PACK, schema: 1, kind: 1, flags: 0, file_len: (data_off + data.len()) as u64, dir_off: FileHeader::LEN as u64, dir_count: 5 }
-            .encode(&mut VecWriter(&mut out)).unwrap();
-        let sections = [
-            (PackSection::FrameTable, &frame_table[..], frames.len()), (PackSection::DictPool, &[][..], 0),
-            (PackSection::Records, &record_table[..], records.len()), (PackSection::RecordIds, &ids[..], records.len()),
-            (PackSection::FrameData, &data[..], frames.len()),
-        ];
-        let mut at = PackLayout::HEAD_LEN as u64;
-        for (section, bytes, count) in sections {
-            SectionDirRow { section: section as u16, encoding: SectionEncoding::Raw as u16, flags: 0, offset: at, stored_len: bytes.len() as u64,
-                raw_len: bytes.len() as u64, count: count as u64, sha256: sha(bytes) }.encode(&mut VecWriter(&mut out)).unwrap();
-            at += bytes.len() as u64;
-        }
-        for (_, bytes, _) in sections { out.extend_from_slice(bytes); }
-        out
-    }
-
-    /// A pack of encoded `records` in this order, `per_frame` to a frame. Each frame is an LZ4
-    /// block when that is shorter, else raw. Returns the bytes and each record's locator.
-    pub(crate) fn pack(id: FileId16, records: &[Vec<u8>], per_frame: usize) -> (Vec<u8>, Vec<FrameLocator>) {
-        let (mut frames, mut entries, mut locators) = (Vec::new(), Vec::new(), Vec::new());
-        let mut stream_off = 0;
-        for (frame_id, run) in records.chunks(per_frame).enumerate() {
-            let mut raw = Vec::new();
-            for bytes in run {
-                let r = Record::decode(bytes).unwrap();
-                locators.push(FrameLocator { pack_id: id, frame_id: frame_id as u64, raw_offset: raw.len() as u64, raw_len: bytes.len() as u64 });
-                entries.push(RecordEntry { id: r.id(), kind: r.kind(), stream_off, len: bytes.len() as u64 });
-                stream_off += bytes.len() as u64;
-                raw.extend_from_slice(bytes);
-            }
-            let mut block = Vec::new();
-            lz4_encode(&raw, &[], &mut VecWriter(&mut block)).unwrap();
-            let raw_len = raw.len() as u64;
-            frames.push(if block.len() < raw.len() { (SectionEncoding::Lz4Block, block, raw_len) } else { (SectionEncoding::Raw, raw, raw_len) });
-        }
-        (assemble_pack(&frames, &entries), locators)
-    }
-
-    pub(crate) fn tuple_of(generation: u64, root: &[u8]) -> GenTuple {
-        let root_sha256 = sha(root);
-        let mut index_id = FileId16::ZERO;
-        index_id.0.copy_from_slice(&root_sha256.0[..FileId16::LEN]);
-        GenTuple { generation, index_id, root_len: root.len() as u64, root_sha256 }
-    }
-
-    /// A generation: its root and packs, sorted by id.
-    #[derive(Clone, Debug)]
-    pub(crate) struct TestPool {
-        pub root: Vec<u8>,
-        pub tuple: GenTuple,
-        pub packs: Vec<(FileId16, Vec<u8>)>,
-    }
-
-    /// The generation holding `apps`. Their objects are spread over the packs `pack_ids` (in
-    /// object id order, a contiguous run each), `per_frame` to a frame, so the same apps can be
-    /// laid out in other packs and frames.
-    pub(crate) fn pool(generation: u64, apps: &[AppSpec], pack_ids: &[u8], per_frame: usize) -> TestPool {
-        pool_with(generation, apps, pack_ids, per_frame, |_, bytes| bytes)
-    }
-
-    /// [`pool`], with each pack's bytes passed through `edit` before the root names them.
-    pub(crate) fn pool_with(
-        generation: u64, apps: &[AppSpec], pack_ids: &[u8], per_frame: usize, edit: impl Fn(FileId16, Vec<u8>) -> Vec<u8>,
-    ) -> TestPool {
-        let mut objects: Vec<Digest32> = Vec::new();
-        for app in apps {
-            objects.extend(app.slots.iter().filter_map(|&(k, rank)| Some(object_id(k, rank?))));
-            objects.extend(app.data.iter().map(|&d| data_id(d)));
-        }
-        objects.sort_unstable();
-        objects.dedup();
-        let (mut locators, mut packs) = (Vec::new(), Vec::new());
-        for (run, &p) in objects.chunks(objects.len().div_ceil(pack_ids.len())).zip(pack_ids) {
-            let id = FileId16([p; 16]);
-            let records: Vec<Vec<u8>> = run.iter().map(|&o| data_record(o)).collect();
-            let (bytes, locs) = pack(id, &records, per_frame);
-            locators.extend(run.iter().copied().zip(locs));
-            packs.push((id, edit(id, bytes)));
-        }
-        packs.sort_by_key(|(id, _)| *id);
-        let locate = |o: Digest32| locators.iter().find(|(id, _)| *id == o).unwrap().1;
-        let mut functions: Vec<FunctionEntry> = Vec::new();
-        for app in apps {
-            for &(k, rank) in &app.slots {
-                let Some(rank) = rank else { continue };
-                functions.push(FunctionEntry {
-                    fn_code_key: digest(0x10, k), cert_digest: digest(0x20 + rank as u8, k), object_id: object_id(k, rank),
-                    verdict: TierVerdict { provisional: app.provisional.contains(&k), ..verdict(rank) },
-                    locator: locate(object_id(k, rank)), cert_locator: None, dep_summary_digest: digest(0x40, k),
-                });
-            }
-        }
-        functions.sort_by_key(|f| (f.fn_code_key, f.cert_digest));
-        functions.dedup_by_key(|f| (f.fn_code_key, f.cert_digest));
-        let mut data: Vec<DataEntry> = apps.iter().flat_map(|a| a.data.iter())
-            .map(|&d| DataEntry { data_id: data_id(d), locator: locate(data_id(d)), size: 64, align: 8, kind: DataKind::Immutable }).collect();
-        data.sort_by_key(|d| d.data_id);
-        data.dedup_by_key(|d| d.data_id);
-        let mut sorted: Vec<&AppSpec> = apps.iter().collect();
-        sorted.sort_by_key(|a| a.seal.key);
-        let (mut bindings, mut symbols, mut identities, mut recipes, mut table) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for app in sorted {
-            let first_binding = (bindings.len() / Binding::LEN) as u64;
-            let mut rows = Vec::new();
-            for &(k, rank) in &app.slots {
-                let start = identities.len();
-                Identity { namespace: digest(0x60, k), tag: 1, payload: &[k] }.encode(&mut VecWriter(&mut identities)).unwrap();
-                let selected = rank.map(|rank| functions.iter().find(|f| f.object_id == object_id(k, rank)).unwrap().selection());
-                let b = Binding {
-                    symbol: sha(&identities[start..]), identity_off: start as u64, identity_len: (identities.len() - start) as u64,
-                    fn_code_key: digest(0x10, k), mode: LoweringMode::Normal, selected,
-                };
-                b.encode(&mut VecWriter(&mut bindings)).unwrap();
-                rows.push(b);
-            }
-            let mut order: Vec<usize> = (0..rows.len()).collect();
-            order.sort_by_key(|&i| rows[i].symbol);
-            for i in order { VecWriter(&mut symbols).put_u64(i as u64).unwrap(); }
-            let ordinals: Vec<u64> = app.data.iter().map(|&d| data.binary_search_by_key(&data_id(d), |e| e.data_id).unwrap() as u64).collect();
-            let startup: Vec<u64> = (0..rows.len().min(2) as u64).collect();
-            let cold: Vec<u64> = (2..rows.len() as u64).collect();
-            let recipe = AppRecipe {
-                seal: app.seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&startup), cold: Ordinals::new(&cold),
-                data: Ordinals::new(&ordinals), statics: Ordinals::new(&[]), vtables: Ordinals::new(&[]), ctors: Ordinals::new(&[]),
-                order: Ordinals::new(&[]),
-            };
-            let recipe_off = recipes.len() as u64;
-            recipe.encode(&mut VecWriter(&mut recipes)).unwrap();
-            AppEntry { key: app.seal.key, first_binding, binding_count: rows.len() as u64, recipe_off, recipe_len: recipes.len() as u64 - recipe_off }
-                .encode(&mut VecWriter(&mut table)).unwrap();
-        }
-        let mut pack_rows = Vec::new();
-        for (id, bytes) in &packs {
-            PackEntry { pack_id: *id, file_len: bytes.len() as u64, sha256: sha(bytes), pack_flags: 0 }.encode(&mut VecWriter(&mut pack_rows)).unwrap();
-        }
-        let mut function_rows = Vec::new();
-        for f in &functions { f.encode(&mut VecWriter(&mut function_rows)).unwrap(); }
-        let mut data_rows = Vec::new();
-        for d in &data { d.encode(&mut VecWriter(&mut data_rows)).unwrap(); }
-        let sections = [
-            (Section::Packs, &pack_rows[..]), (Section::Functions, &function_rows[..]), (Section::Data, &data_rows[..]),
-            (Section::Bindings, &bindings[..]), (Section::Symbols, &symbols[..]), (Section::Identities, &identities[..]),
-            (Section::Apps, &table[..]), (Section::Recipes, &recipes[..]), (Section::Diagnostics, &b"cold diagnostic"[..]),
-        ];
-        let pages: Vec<Page<'_>> = sections.iter().filter(|(_, bytes)| !bytes.is_empty()).map(|&(section, bytes)| Page { section, bytes }).collect();
-        let mut root = Vec::new();
-        encode_index(generation, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut VecWriter(&mut root), &NeverCancel).unwrap();
-        TestPool { tuple: tuple_of(generation, &root), root, packs }
-    }
-
-    /// One pinned in-memory generation.
-    pub(crate) struct MemPool {
-        pub selector: SelectorV2,
-        pub root: Vec<u8>,
-        pub packs: Vec<(FileId16, Vec<u8>)>,
-    }
-
-    pub(crate) struct MemLease(pub SelectorV2);
-
-    impl PoolLease for MemLease {
-        fn selector(&self) -> &SelectorV2 {
-            &self.0
-        }
-    }
-
-    impl MemPool {
-        pub fn new(pool: &TestPool) -> MemPool {
-            MemPool { selector: SelectorV2::new(pool.tuple, None).unwrap(), root: pool.root.clone(), packs: pool.packs.clone() }
-        }
-
-        fn file(&self, lease: &MemLease, file: PoolFile) -> Result<&[u8], PoolError> {
-            match file.kind {
-                PoolFileKind::Index if file.id == lease.0.current.index_id => Ok(&self.root),
-                PoolFileKind::Pack => self.packs.iter().find(|(id, _)| *id == file.id).map(|(_, b)| b.as_slice()).ok_or(PoolError::NotFound),
-                _ => Err(PoolError::NotFound),
-            }
-        }
-    }
-
-    impl PoolReader for MemPool {
-        type Lease = MemLease;
-
-        fn pin_generation(&self) -> Result<Option<MemLease>, PoolError> {
-            Ok(Some(MemLease(self.selector)))
-        }
-
-        fn file_len(&self, lease: &MemLease, file: PoolFile) -> Result<u64, PoolError> {
-            Ok(self.file(lease, file)?.len() as u64)
-        }
-
-        fn read_at(&self, lease: &MemLease, file: PoolFile, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
-            let bytes = self.file(lease, file)?;
-            let at = usize::try_from(offset).map_err(|_| PoolError::Io)?;
-            out.copy_from_slice(bytes.get(at..).and_then(|b| b.get(..out.len())).ok_or(PoolError::Io)?);
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1582,6 +1205,7 @@ mod tests {
 
     use super::*;
     use crate::abi::KERNEL_PAL_VERSION;
+    use crate::jit_cache_pack::{fixture, inspect_archive};
     use alloc::vec;
 
     fn sample_host_abi() -> HostAbiDescriptor {
@@ -1836,7 +1460,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), DHO900_WM_HOST_C_ABI_EXPORTS.len(), "no symbol is exported twice");
-        for name in ["__mkp_dho900_capture", "__mkp_dho900_panel_read", "mkp_net_register_ops", "mkp_net_rx_frame", "mkp_wall_clock_ns"] {
+        for name in ["__mkp_dho900_capture", "__mkp_dho900_panel_read", "__mkp_dho900_panel_wait", "mkp_net_register_ops", "mkp_net_rx_frame", "mkp_wall_clock_ns"] {
             assert!(names.contains(&name), "{name}");
         }
     }
@@ -1892,7 +1516,7 @@ mod tests {
     // ------------------------------------------------------------ v2 pool keys, seals and releases
 
     use super::pool_fixture::*;
-    use crate::pool_wire::{MissReason, NeverCancel, TierRank};
+    use crate::pool_wire::{MissReason, NeverCancel};
 
     #[test]
     fn pool_keys_are_strict_and_fit_one_store_put() {
@@ -2014,21 +1638,21 @@ mod tests {
         assert_eq!(pool_source_seal(&i, |_| None, |_| None), Err(SealError::SourceUnreadable));
     }
 
-    /// A one-app generation 7 for `app` on `target`: three O3 slots and two data objects.
-    fn release_pool(app: &'static str, target: PoolTarget) -> (PoolSealInputs<'static>, TestPool) {
+    /// The seal inputs of `app` and what an archive of it holds.
+    fn release(app: &'static str, target: PoolTarget, revision: u8, complete: bool) -> (PoolSealInputs<'static>, ArchiveInfo) {
         let i = inputs(app, target);
-        (i, pool(7, &[AppSpec::new(seal(&i), &[1, 2, 3], &[1, 2])], &[1], 2))
+        let bytes = fixture::archive_with(target.arch(), &[seal(&i)], revision, 3, complete);
+        (i, inspect_archive(&bytes[..], target, None, &mut [0; 4096], &NeverCancel).unwrap())
     }
 
     #[test]
     fn release_qualification_needs_exact_inputs_o3_and_a_strict_warm_launch() {
         use ReleaseRefusal::*;
         let spec = ReleaseSpec { target: PoolTarget::Aarch64LinuxLlsc, app: "dso" };
-        let (i, p) = release_pool("dso", spec.target);
-        let index = Index::decode(&p.root, p.tuple, &NeverCancel).unwrap();
+        let (i, archive) = release("dso", spec.target, 1, true);
         let source = pristine_pool_source_seal(&i).unwrap();
         let qualify = |spec: &ReleaseSpec<'_>, i: &PoolSealInputs<'_>, source: &SourceSeal, v: &LaunchVerdict| {
-            ReleaseQualification::qualify(spec, i, source, &index, p.tuple, v, &NeverCancel).map(|_| ())
+            ReleaseQualification::qualify(spec, i, source, &archive, v).map(|_| ())
         };
         assert_eq!(qualify(&spec, &i, &source, &hit(7)), Ok(()));
         assert_eq!(qualify(&ReleaseSpec { target: PoolTarget::Aarch64LinuxLse, ..spec }, &i, &source, &hit(7)), Err(WrongTarget));
@@ -2041,7 +1665,7 @@ mod tests {
         assert_eq!(qualify(&spec, &i, &SourceSeal { deltas: 1, ..source }, &hit(7)), Err(SourceDeltas));
         assert_eq!(qualify(&spec, &PoolSealInputs { std_digest: "std-2", ..i }, &source, &hit(7)), Err(SealMismatch(SealField::Std)));
         assert_eq!(qualify(&spec, &i, &SourceSeal { digest: Digest32([1; 32]), ..source }, &hit(7)), Err(SealMismatch(SealField::Source)));
-        assert_eq!(qualify(&spec, &PoolSealInputs { profile: "debug", ..i }, &source, &hit(7)), Err(NoApp));
+        assert_eq!(qualify(&spec, &PoolSealInputs { profile: "debug", ..i }, &source, &hit(7)), Err(SealMismatch(SealField::Profile)));
         for (v, want) in [
             (LaunchVerdict { compiled: 1, ..hit(7) }, Compiled(1)),
             (LaunchVerdict { demand: 2, ..hit(7) }, Demand(2)),
@@ -2050,69 +1674,38 @@ mod tests {
             (LaunchVerdict { linked: 2, missing: 1, ..hit(7) }, Unwarmed),
             (LaunchVerdict { front: FrontStatus::Failed, ..hit(7) }, Unwarmed),
             (LaunchVerdict { version: LaunchVerdict::VERSION + 1, ..hit(7) }, Unwarmed),
-            (hit(6), Unwarmed),
         ] {
             assert_eq!(qualify(&spec, &i, &source, &v), Err(want), "{v:?}");
         }
-        let mixed = |slots: Vec<(u8, Option<TierRank>)>| {
-            let p = pool(7, &[AppSpec { slots, ..AppSpec::new(seal(&i), &[], &[1]) }], &[1], 2);
-            let index = Index::decode(&p.root, p.tuple, &NeverCancel).unwrap();
-            ReleaseQualification::qualify(&spec, &i, &source, &index, p.tuple, &hit(7), &NeverCancel).map(|_| ())
-        };
-        let o1 = mixed(vec![(1, Some(TierRank::O3Baseline)), (2, Some(TierRank::O1)), (3, Some(TierRank::O3Pgo))]);
-        assert!(matches!(o1, Err(NotO3Complete(c)) if (c.slots, c.selected, c.o3) == (3, 3, 2)), "{o1:?}");
-        let compile_only_root = mixed(vec![(1, Some(TierRank::O3Baseline)), (2, None), (3, Some(TierRank::O3Baseline))]);
-        assert!(matches!(compile_only_root, Err(NotO3Complete(c)) if c.compile_only_required == 1), "{compile_only_root:?}");
-        assert_eq!(mixed(vec![(1, Some(TierRank::O3Baseline)), (2, Some(TierRank::O3Pgo)), (3, None)]), Ok(()), "a cold compile-only slot is a soft miss");
-        let provisional = AppSpec { provisional: vec![2], ..AppSpec::new(seal(&i), &[1, 2, 3], &[1]) };
-        let p = pool(7, &[provisional], &[1], 2);
-        assert!(Index::decode(&p.root, p.tuple, &NeverCancel).is_err(), "a provisional winner never decodes, so it never qualifies");
+        let (_, below) = release("dso", spec.target, 1, false);
+        assert_eq!(ReleaseQualification::qualify(&spec, &i, &source, &below, &hit(7)), Err(NotO3Complete));
+        let (_, wm) = release("wm", spec.target, 1, true);
+        assert_eq!(ReleaseQualification::qualify(&spec, &i, &source, &wm, &hit(7)), Err(NoApp));
     }
 
     #[test]
-    fn release_qualification_survives_a_repack_and_follows_the_closure() {
+    fn a_qualification_holds_for_its_archive_only() {
         use ReleaseRefusal::*;
         for (app, target) in [("dso", PoolTarget::Aarch64LinuxLlsc), ("wm", PoolTarget::Aarch64LinuxLse), ("wm", PoolTarget::X86_64Linux)] {
             let spec = ReleaseSpec { target, app };
-            let (i, p) = release_pool(app, target);
+            let (i, archive) = release(app, target, 1, true);
             let source = pristine_pool_source_seal(&i).unwrap();
-            let index = Index::decode(&p.root, p.tuple, &NeverCancel).unwrap();
-            let q = ReleaseQualification::qualify(&spec, &i, &source, &index, p.tuple, &hit(7), &NeverCancel).unwrap();
-            assert_eq!(q.holds(&spec, &i, &source, &index, &NeverCancel), Ok(()));
-            // Other packs and frames, other global data ordinals and another app in the root.
-            let other = AppSpec::new(seal(&inputs("other-app", PoolTarget::Aarch64MacosLse)), &[4, 5], &[0]);
-            let repacked = pool(9, &[AppSpec::new(seal(&i), &[1, 2, 3], &[1, 2]), other], &[5, 6, 7], 1);
-            assert_ne!(repacked.packs, p.packs);
-            let ri = Index::decode(&repacked.root, repacked.tuple, &NeverCancel).unwrap();
-            assert_eq!(q.holds(&spec, &i, &source, &ri, &NeverCancel), Ok(()), "{app} on {target:?}");
-            for changed in [
-                AppSpec { slots: vec![(1, Some(TierRank::O3Baseline)), (2, Some(TierRank::O3Pgo)), (3, Some(TierRank::O3Baseline))], ..AppSpec::new(seal(&i), &[], &[1, 2]) },
-                AppSpec::new(seal(&i), &[1, 2, 3, 4], &[1, 2]),
-                AppSpec::new(seal(&i), &[1, 2, 3], &[1]),
-            ] {
-                let c = pool(9, &[changed], &[1], 2);
-                let ci = Index::decode(&c.root, c.tuple, &NeverCancel).unwrap();
-                assert_eq!(q.holds(&spec, &i, &source, &ci, &NeverCancel), Err(ClosureChanged));
-            }
-            // The partitions never share a qualification.
-            for t in [PoolTarget::Aarch64LinuxLlsc, PoolTarget::Aarch64LinuxLse, PoolTarget::X86_64Linux].into_iter().filter(|&t| t != target) {
-                let other = inputs("wm", t);
-                let held = q.holds(&ReleaseSpec { target: t, app: "wm" }, &other, &pristine_pool_source_seal(&other).unwrap(), &index, &NeverCancel);
-                assert_eq!(held, Err(NoApp), "{target:?} qualification on {t:?}");
-            }
+            let q = ReleaseQualification::qualify(&spec, &i, &source, &archive, &hit(7)).unwrap();
+            assert_eq!(q.holds(&spec, &i, &source, &archive), Ok(()));
+            let (_, other) = release(app, target, 2, true);
+            assert_eq!(q.holds(&spec, &i, &source, &other), Err(OtherArchive), "the same seal over other code");
             let rebuilt = PoolSealInputs { binary: [1; 32], ..i };
-            assert_eq!(q.holds(&spec, &rebuilt, &source, &index, &NeverCancel), Err(SealMismatch(SealField::Binary)));
+            assert_eq!(q.holds(&spec, &rebuilt, &source, &archive), Err(SealMismatch(SealField::Binary)));
         }
     }
 
     #[test]
     fn release_qualification_round_trips_and_refuses_damage() {
         let spec = ReleaseSpec { target: PoolTarget::Aarch64LinuxLlsc, app: "wm" };
-        let (i, p) = release_pool("wm", spec.target);
-        let index = Index::decode(&p.root, p.tuple, &NeverCancel).unwrap();
-        let q = ReleaseQualification::qualify(&spec, &i, &pristine_pool_source_seal(&i).unwrap(), &index, p.tuple, &hit(7), &NeverCancel).unwrap();
+        let (i, archive) = release("wm", spec.target, 1, true);
+        let q = ReleaseQualification::qualify(&spec, &i, &pristine_pool_source_seal(&i).unwrap(), &archive, &hit(7)).unwrap();
         let mut bytes = Vec::new();
-        q.encode(&mut VecWriter(&mut bytes)).unwrap();
+        q.encode(&mut bytes).unwrap();
         assert_eq!(bytes.len(), ReleaseQualification::LEN);
         assert_eq!(ReleaseQualification::decode(&bytes), Ok(q));
         for at in (0..bytes.len()).step_by(7).chain([bytes.len() - 1]) {
@@ -2122,7 +1715,7 @@ mod tests {
         }
         assert!(ReleaseQualification::decode(&bytes[1..]).is_err());
         let lazy = ReleaseQualification { verdict: LaunchVerdict { demand: 1, ..q.verdict }, ..q };
-        assert!(lazy.encode(&mut VecWriter(&mut Vec::new())).is_err(), "only strict warm launches encode");
+        assert!(lazy.encode(&mut Vec::new()).is_err(), "only strict warm launches encode");
         // A demand count behind a valid checksum is refused as well.
         let demand = 8 + AppSeal::LEN + Digest32::LEN + 4 + 5 * 8;
         bytes[demand] = 1;

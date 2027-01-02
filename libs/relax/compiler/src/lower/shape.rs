@@ -26,7 +26,8 @@
 //! back, so a parameter with a trait bound stays nominal, and a live session erases only calls no
 //! edit reaches. Off in a session with a code cache (`stores_no_code`) or a pool: shape keys have no encoding there.
 //!
-//! `RELAX_NO_SPCS` turns sharing off. `RELAX_SHAPE_VERIFY=1` lowers both instances of every alias
+//! `RELAX_NO_SPCS` turns sharing off. `RELAX_SHAPE_VERIFY=1`, and every test run of this crate,
+//! lowers both instances of every alias
 //! and compares their bodies (`verify_shape_rir_eq`), panicking on a difference.
 //! `RELAX_SPCS_STATS=1` prints the counters at the end of the run (`stats_line`).
 
@@ -73,9 +74,16 @@ pub(crate) fn stats_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RELAX_SPCS_STATS").is_some_and(|v| v == "1"))
 }
 
-/// RELAX_SHAPE_VERIFY=1 (shared with drop plans): every alias is checked against a fresh lowering.
+/// RELAX_SHAPE_VERIFY=1 or this crate's tests (shared with drop plans): every alias the run makes
+/// is checked against a fresh lowering.
 pub(crate) fn verify_on() -> bool {
     super::drop_plan::verify_on()
+}
+
+/// Whether the disk cache's aliases are taken as stored. RELAX_SHAPE_VERIFY=1 takes none, so that
+/// the run makes and checks every one; the tests take them, each checked by the run that stored it.
+pub(crate) fn takes_stored_aliases() -> bool {
+    enabled() && !super::drop_plan::verify_asked()
 }
 
 /// (aliases attached, exemplars registered, aliases verified, verification mismatches).
@@ -1101,6 +1109,8 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
         return None;
     }
     let l = u.layout_of(ty);
+    // A shape says nothing of an enum's variants, which choose its result registers (ret_parts).
+    if super::ret::mem_parts(u, ty).is_some() { return None; }
     let mut leaves = [None; MAX_LEAVES];
     let leaves_len = match &l.leaves {
         None => 0xFF,
@@ -1142,7 +1152,7 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
                 continue;
             }
             let mut a = LeafPtrAttr { nonnull: lx.nonnull_at(ty, lf.off, 0), ..Default::default() };
-            if scalars.as_ref().is_some_and(|s| s.contains(&lf.off)) {
+            if scalars.is_some_and(|pair| lf.off == 0 || lf.off == pair) {
                 if let Some(mut p) = lx.pointee_at(ty, lf.off, 0) {
                     // Only retain sizes used for a dereferenceability guarantee.
                     if !direct_ref && (p.maybe_null || !matches!(p.kind, Some(PtrKind::Shared { frozen: true } | PtrKind::Mut { unpin: true }))) {
@@ -1158,7 +1168,7 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
     set(may_hold, SHAPE_MAY_HOLD_PTR);
     set(int128, SHAPE_INT128);
     set(scalars.is_some(), SHAPE_RUST_SCALARS);
-    set(scalars.as_ref().is_some_and(|s| s.len() == 2), SHAPE_RUST_PAIR);
+    set(scalars.is_some_and(|pair| pair != 0), SHAPE_RUST_PAIR);
     let canon_drop_slot = if usage == ParamUsage::LayoutWithDrop && glue {
         // (a watched type keeps its own glue key: the code that glue runs, its plan's)
         let k = match super::mono_fold::canonicalize_fn_key(u, FnKey::Glue(GLUE_DROP, ty)) {
@@ -1172,7 +1182,7 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
     } else {
         CanonDropSlot::None
     };
-    let pair_offset = scalars.and_then(|s| s.get(1).copied()).unwrap_or_default();
+    let pair_offset = scalars.unwrap_or_default();
     let abi = ShapeAbi { size: l.size, align: l.align, leaves_len, leaves, niche: l.niche, ptr_attrs: attrs, flags, pair_offset };
     Some(CanonicalShape { abi, canon_drop_slot })
 }
@@ -1260,7 +1270,7 @@ impl Lcx<'_> {
         // An erased slot cannot give its types back. When an edit makes the body, or one it
         // calls, name a parameter's identity, a frame from before the edit may still enter the
         // slot, compiled or not: a live session erases only what no edit reaches.
-        let watched = |d: DefId| crate::reload::own_source_file(&u.prog, u.prog.def(d).file);
+        let watched = |d: DefId| u.shape_pool.watches(&u.prog, u.prog.def(d).file);
         if live && (watched(def) || summary.dep_defs.iter().any(|&d| watched(d))) { return u.direct_slot(key); }
         let tys = &u.tcx.tys;
         let mut shaped = None;
@@ -1276,9 +1286,15 @@ impl Lcx<'_> {
             }
         }
         let Some(shaped) = shaped else { return u.direct_slot(key) };
+        // A type built from a shape and an argument that has none (a provided crate's, a coroutine)
+        // has none either: the body would call a slot of its own for it, not the nominal type's.
+        if nominal.iter().zip(&shaped).any(|(&a, &t)| a == t && !shape_safe_ty(u, a)) { return u.direct_slot(key); }
         let shaped = FnKey::Inst(def, shaped);
         if verify_on() {
-            let calls = self.shape_shadow.as_mut().map_or(&mut self.shape_calls, |s| &mut s.calls);
+            let calls = match &mut self.shape_shadow {
+                Some(s) => &mut s.calls,
+                None => &mut self.rare.get_or_insert_default().shape_calls,
+            };
             calls.push((shaped.clone(), key));
         }
         u.fn_id(shaped)
@@ -1290,7 +1306,7 @@ impl Lcx<'_> {
         if self.shape_shadow.is_some() || !verify_on() { return; }
         let u = self.u;
         let mut calls = std::mem::take(&mut *u.shape_pool.unverified.lock().unwrap_or_else(|e| e.into_inner()));
-        calls.append(&mut self.shape_calls);
+        if let Some(r) = &mut self.rare { calls.append(&mut r.shape_calls); }
         verify_direct(u, calls);
     }
 }
@@ -1454,6 +1470,7 @@ pub struct ShapePool {
     /// `stores_no_code`'s answer (0: not decided)
     stores: std::sync::atomic::AtomicU8,
     args: std::sync::OnceLock<crate::conc::MemoMap<(TyId, ParamUsage), TyId>>,
+    watched: std::sync::OnceLock<crate::conc::MemoMap<String, bool>>,
     verified: std::sync::OnceLock<crate::conc::MemoMap<FnKey, u32>>,
     /// Erased calls (the key at its shapes, the call's own) lowered before their slot existed.
     unverified: relax_session::sync::Mutex<Vec<(FnKey, FnKey)>>,
@@ -1478,6 +1495,17 @@ pub struct ShapePool {
 }
 
 impl ShapePool {
+    /// File numbers can be reused on reload. The watch rule depends only on
+    /// the path and the session's standard library directory.
+    pub(super) fn watches(&self, prog: &crate::program::Program, file: u32) -> bool {
+        let Some(path) = prog.file_paths.get(file as usize) else { return false };
+        let map = self.watched.get_or_init(|| crate::conc::MemoMap::new_kept(10));
+        if let Some(watched) = map.get(path) { return watched; }
+        let watched = crate::reload::own_source_file(prog, file);
+        let _keep = crate::zone_alloc::kept();
+        map.insert_first(path.clone(), watched)
+    }
+
     /// Called under front_write at the same epoch boundary as param_summaries.
     pub(crate) fn invalidate_types(&self, pure_body: bool) {
         if !pure_body {
@@ -1531,7 +1559,8 @@ pub enum CalleeEquiv {
     NestedClosure(u32, u32),
     DropPlan(DropPlanId),
     Shape(ShapeKey),
-    WithDrops(ShapeKey, Vec<(usize, CalleeEquiv)>),
+    /// The optional unwind flag distinguishes a destructor glue from a direct call.
+    WithDrops(ShapeKey, Option<bool>, Vec<(usize, CalleeEquiv)>),
     /// the drop glue of an ADT whose drop is its destructor alone (no field drops), kept as its
     /// own glue slot (drop_plan.rs: no 1-of-1 plan): the destructor's shape, and whether the
     /// drop may unwind
@@ -1598,53 +1627,50 @@ pub(crate) fn plan_equiv_with_deps(u: &Unit, id: DropPlanId, depth: u32, deps: &
     if depth > MAX_TYPE_DEPTH {
         return CalleeEquiv::DropPlan(id);
     }
-    let hole = FnKey::Glue(GLUE_DROP, u.tcx.tys.unit);
-    let mut plan = u.drop_plans.get(id);
+    let hole = || Box::new(FnKey::Glue(GLUE_DROP, u.tcx.tys.unit));
     let mut keys = Vec::new();
-    let user = |ud: &mut Option<UserDrop>, keys: &mut Vec<CalleeEquiv>, deps: &mut Vec<u32>| {
-        if let Some(ud) = ud {
+    let user = |ud: &Option<UserDrop>, keys: &mut Vec<CalleeEquiv>, deps: &mut Vec<u32>| {
+        ud.as_ref().map(|ud| {
             keys.push(key_equiv_with_deps(u, &ud.key, depth + 1, deps));
-            *ud.key = hole.clone();
-        }
+            UserDrop { key: hole(), may_unwind: ud.may_unwind }
+        })
     };
-    let steps = |v: &mut Vec<DropStep>, keys: &mut Vec<CalleeEquiv>, deps: &mut Vec<u32>| {
-        for st in v.iter_mut() {
-            match &mut st.callee {
-                DropCallee::Plan(p) => {
-                    keys.push(plan_equiv_with_deps(u, *p, depth + 1, deps));
-                    // (a watched type's own glue key compares by its plan too)
-                    st.callee = DropCallee::Key(Box::new(hole.clone()));
-                }
-                DropCallee::Key(k) => {
-                    keys.push(key_equiv_with_deps(u, k, depth + 1, deps));
-                    **k = hole.clone();
-                }
-            }
-        }
+    let steps = |v: &[DropStep], keys: &mut Vec<CalleeEquiv>, deps: &mut Vec<u32>| -> Vec<DropStep> {
+        v.iter().map(|st| {
+            keys.push(match &st.callee {
+                DropCallee::Plan(p) => plan_equiv_with_deps(u, *p, depth + 1, deps),
+                DropCallee::Key(k) => key_equiv_with_deps(u, k, depth + 1, deps),
+            });
+            // (a watched type's own glue key compares by its plan too)
+            DropStep { callee: DropCallee::Key(hole()), ..*st }
+        }).collect()
     };
-    match &mut plan {
+    let plan = match u.drop_plans.get_ref(id) {
         DropPlan::Flat { user_drop, steps: v } => {
-            user(user_drop, &mut keys, deps);
-            steps(v, &mut keys, deps);
+            let user_drop = user(user_drop, &mut keys, deps);
+            DropPlan::Flat { user_drop, steps: steps(v, &mut keys, deps) }
         }
         DropPlan::Enum { user_drop, kind } => {
-            user(user_drop, &mut keys, deps);
-            match kind {
-                EnumDropKind::Direct { variants, .. } => {
-                    for (_, v) in variants.iter_mut() {
-                        steps(v, &mut keys, deps);
+            let user_drop = user(user_drop, &mut keys, deps);
+            let kind = match kind {
+                &EnumDropKind::Direct { tag_off, tag_bytes, tag_signed, ref variants } => EnumDropKind::Direct {
+                    tag_off, tag_bytes, tag_signed,
+                    variants: variants.iter().map(|(t, v)| (*t, steps(v, &mut keys, deps))).collect(),
+                },
+                &EnumDropKind::NicheUntaggedOnly { tag_off, tag_bytes, tag_signed, start, span, steps: ref v } => EnumDropKind::NicheUntaggedOnly {
+                    tag_off, tag_bytes, tag_signed, start, span, steps: steps(v, &mut keys, deps),
+                },
+                &EnumDropKind::NicheGeneral { tag_off, tag_bytes, tag_signed, start, span, ref untagged_steps, ref niche_variants } => {
+                    let untagged_steps = steps(untagged_steps, &mut keys, deps);
+                    EnumDropKind::NicheGeneral {
+                        tag_off, tag_bytes, tag_signed, start, span, untagged_steps,
+                        niche_variants: niche_variants.iter().map(|(r, v)| (*r, steps(v, &mut keys, deps))).collect(),
                     }
                 }
-                EnumDropKind::NicheUntaggedOnly { steps: v, .. } => steps(v, &mut keys, deps),
-                EnumDropKind::NicheGeneral { untagged_steps, niche_variants, .. } => {
-                    steps(untagged_steps, &mut keys, deps);
-                    for (_, v) in niche_variants.iter_mut() {
-                        steps(v, &mut keys, deps);
-                    }
-                }
-            }
+            };
+            DropPlan::Enum { user_drop, kind }
         }
-    }
+    };
     CalleeEquiv::PlanShape(Box::new(plan), keys)
 }
 
@@ -1703,7 +1729,7 @@ fn dtor_glue(u: &Unit, ty: TyId, boxes: bool) -> Option<(ShapeKey, bool, Vec<u32
 /// top-level drop. Keep its exact ABI and argument position. Compare each
 /// plan by the same step offsets, strides, unwind edges and callee proofs
 /// used for a direct call of the plan.
-fn verified_shape(u: &Unit, mut key: ShapeKey) -> CalleeEquiv {
+fn verified_shape(u: &Unit, mut key: ShapeKey, dtor: Option<bool>) -> CalleeEquiv {
     let tys = &u.tcx.tys;
     let mut drops = Vec::new();
     for (i, arg) in key.args.iter_mut().enumerate() {
@@ -1717,10 +1743,45 @@ fn verified_shape(u: &Unit, mut key: ShapeKey) -> CalleeEquiv {
         drops.push((i, proof));
         *t = tys.intern_shape(&tys.shape_abi(id), ShapeDrop::None);
     }
-    if drops.is_empty() { CalleeEquiv::Shape(key) } else { CalleeEquiv::WithDrops(key, drops) }
+    if !drops.is_empty() { return CalleeEquiv::WithDrops(key, dtor, drops); }
+    match dtor {
+        Some(unwinds) => CalleeEquiv::DtorGlue(key, unwinds),
+        None => CalleeEquiv::Shape(key),
+    }
+}
+
+/// A watched type keeps its own slots where its shape folds further (mono_fold.rs): `Vec<Item>`'s
+/// drop is its own glue, `Vec<shape of Item>`'s a plan whose one destructor is keyed by plain
+/// bytes. Both sides compare by the fold, and a destructor alone in one form.
+fn folded_equiv(u: &Unit, e: CalleeEquiv) -> CalleeEquiv {
+    let all = |keys: Vec<CalleeEquiv>| keys.into_iter().map(|k| folded_equiv(u, k)).collect::<Vec<_>>();
+    match e {
+        CalleeEquiv::Shape(k) => CalleeEquiv::Shape(folded_shape(u, k)),
+        CalleeEquiv::DtorGlue(k, unwinds) => verified_shape(u, folded_shape(u, k), Some(unwinds)),
+        CalleeEquiv::WithDrops(k, dtor, drops) => CalleeEquiv::WithDrops(k, dtor, drops.into_iter().map(|(i, d)| (i, folded_equiv(u, d))).collect()),
+        CalleeEquiv::PlanShape(plan, keys) => match (&*plan, &keys[..]) {
+            (DropPlan::Flat { user_drop: Some(ud), steps }, [CalleeEquiv::Shape(k)]) if steps.is_empty() =>
+                verified_shape(u, folded_shape(u, k.clone()), Some(ud.may_unwind)),
+            _ => CalleeEquiv::PlanShape(plan, all(keys)),
+        },
+        e => e,
+    }
+}
+
+/// The key of the instance `mono_fold` runs for `k`'s, its shapes standing for the types.
+fn folded_shape(u: &Unit, k: ShapeKey) -> ShapeKey {
+    let args: Option<Vec<TyId>> = k.args.iter().map(|a| match a {
+        ShapeArg::Shape(t) | ShapeArg::Nominal(t) => Some(*t),
+        ShapeArg::Phantom => None,
+    }).collect();
+    args.and_then(|a| super::mono_fold::fold_inst_args(u, k.def, &a)).and_then(|a| shape_key_of(u, k.def, &a)).unwrap_or(k)
 }
 
 pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
+    folded_equiv(u, callee_equiv_as_keyed(u, me, s))
+}
+
+fn callee_equiv_as_keyed(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
     if s == me {
         return CalleeEquiv::Itself;
     }
@@ -1731,13 +1792,17 @@ pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
     match u.fns[s as usize].key() {
         FnKey::Closure(file, expr, parent) if *parent == me => CalleeEquiv::NestedClosure(*file, *expr),
         FnKey::Glue(g, _) if is_drop_plan_glue(*g) => plan_equiv(u, drop_plan_id(*g), 0),
+        // The loop in drop_unsized takes the length at runtime. As in direct_slice_drop,
+        // keep the element ABI (including stride and unwind) and its complete drop key.
+        FnKey::Glue(GLUE_DROP, ty) if matches!(u.tcx.tys.kind(*ty), TyKind::Slice(_)) =>
+            erased_arg(u, *ty, ParamUsage::LayoutWithDrop).map_or_else(exact, |t| CalleeEquiv::Key(FnKey::Glue(GLUE_DROP, t))),
         FnKey::Glue(GLUE_DROP, ty) => match super::drop_plan::live_glue_key(u, *ty) {
             // (a watched type's glue runs its plan's code, aliased or not yet)
             Some(lk) => key_equiv(u, &lk, 0),
             None => dtor_glue_equiv(u, *ty).unwrap_or_else(exact),
         },
         FnKey::Inst(d, args) => match shape_key_of(u, *d, args) {
-            Some(k) => verified_shape(u, k),
+            Some(k) => verified_shape(u, k, None),
             // (an intrinsic has no summary of its own: its callers' count it so)
             None if layout_intrinsic(u.prog.name(*d)) && u.tcx.fn_item_sig(&u.prog, *d).is_some_and(|s| s.rustc_intrinsic()) =>
                 CalleeEquiv::Shape(ShapeKey { def: *d, args: args.iter().map(|&a| erased_arg(u, a, ParamUsage::LayoutNoDrop).map_or(ShapeArg::Nominal(a), ShapeArg::Shape)).collect() }),
@@ -1763,7 +1828,7 @@ pub(crate) fn verify_shape_rir_eq(u: &Unit, phys: u32, raw_p: &Func, logical: u3
     let mut same_data = |a: Sym, b: Sym| same_const_data(u, a, b);
     // Equivalence of code reached by calls says nothing about pointer identity.
     fn addresses(f: &Func) -> impl Iterator<Item = u32> + '_ {
-        f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+        f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| match i {
             Inst::FnAddr(_, s) => Some(*s),
             _ => None,
         })
@@ -1773,7 +1838,11 @@ pub(crate) fn verify_shape_rir_eq(u: &Unit, phys: u32, raw_p: &Func, logical: u3
     let int128 = relax_backend::rir::IrFeature::Int128.bit();
     let marked;
     let raw_p = if (raw_p.used_features ^ raw_l.used_features) == int128 {
-        marked = Func { used_features: raw_l.used_features, ..raw_p.clone() };
+        marked = {
+            let mut f = raw_p.clone();
+            f.used_features = raw_l.used_features;
+            f
+        };
         &marked
     } else { raw_p };
     if addresses(raw_p).eq(addresses(raw_l)) && raw_p.same_body_mapped_syms(&mut ma, raw_l, &mut mb, &mut same_data) {
@@ -1801,14 +1870,14 @@ fn same_const_data(u: &Unit, a: Sym, b: Sym) -> bool {
 
 /// Where two bodies first differ, for the verifier's report.
 fn first_difference(u: &Unit, phys: u32, a: &Func, logical: u32, b: &Func) -> String {
-    let callee = |me: u32, c: &Callee| match c {
-        Callee::Fn(s) | Callee::CFn(s, _) => format!("{} {:?}", if (*s as usize) < u.fns.len() { u.fns[*s as usize].name().to_string() } else { String::new() }, callee_equiv(u, me, *s)),
-        c => format!("{c:?}"),
+    let callee = |me: u32, f: &Func, c: Callee| match c {
+        Callee::Fn(s) | Callee::CFn(s, _) => format!("{} {:?}", if (s as usize) < u.fns.len() { u.fns[s as usize].name().to_string() } else { String::new() }, callee_equiv(u, me, s)),
+        c => format!("{:?}", f.ops.callee(c)),
     };
-    let show = |me: u32, i: &Inst| match i {
-        Inst::Call(c, args, rets) => format!("Call({}, {args:?}, {rets:?})", callee(me, c)),
+    let show = |me: u32, f: &Func, i: &Inst| match i {
+        _ if let Some(CallRef { callee: c, flags, args, rets }) = f.ops.as_call(i) => format!("Call({}, {flags}, {args:?}, {rets:?})", callee(me, f, c)),
         Inst::FnAddr(v, s) => format!("FnAddr({v:?}, {s})"),
-        i => format!("{i:?}"),
+        i => format!("{:?}", f.ops.inst(i)),
     };
     if a.blocks.len() != b.blocks.len() {
         return format!("{} blocks vs {}", a.blocks.len(), b.blocks.len());
@@ -1817,38 +1886,41 @@ fn first_difference(u: &Unit, phys: u32, a: &Func, logical: u32, b: &Func) -> St
         if x.insts.len() != y.insts.len() {
             return format!("block {bi}: {} instructions vs {}", x.insts.len(), y.insts.len());
         }
-        for (ii, (p, q)) in x.insts.iter().zip(&y.insts).enumerate() {
-            let (sp, sq) = (show(phys, p), show(logical, q));
+        for (ii, (p, q)) in x.insts.iter().zip(y.insts).enumerate() {
+            let (sp, sq) = (show(phys, a, p), show(logical, b, q));
             if sp != sq {
                 return format!("block {bi} inst {ii}: {sp} vs {sq}");
             }
         }
-        if x.pos != y.pos || x.term_pos != y.term_pos {
-            return format!("block {bi} positions: {:?}/{} vs {:?}/{}", x.pos, x.term_pos, y.pos, y.term_pos);
+        if x.pos() != y.pos() || x.term_pos() != y.term_pos() {
+            return format!("block {bi} positions: {:?}/{} vs {:?}/{}", x.pos(), x.term_pos(), y.pos(), y.term_pos());
         }
-        if format!("{:?}", x.term) != format!("{:?}", y.term) {
-            return format!("block {bi} terminator: {:?} vs {:?}", x.term, y.term);
+        let (tp, tq) = (format!("{:?}", a.ops.term(&x.term)), format!("{:?}", b.ops.term(&y.term)));
+        if tp != tq {
+            return format!("block {bi} terminator: {tp} vs {tq}");
         }
     }
     macro_rules! field {
-        ($($f:ident),*) => {$(
-            if format!("{:?}", a.$f) != format!("{:?}", b.$f) {
-                return format!("{}: {:?} vs {:?}", stringify!($f), a.$f, b.$f);
+        ($x:ident; $($f:expr),*) => {$({
+            let p = { let $x = a; format!("{:?}", $f) };
+            let q = { let $x = b; format!("{:?}", $f) };
+            if p != q {
+                return format!("{}: {p} vs {q}", stringify!($f));
             }
-        )*};
+        })*};
     }
     if a.slots.len() != b.slots.len() {
         return format!("{} frame slots vs {}", a.slots.len(), b.slots.len());
     }
     for (i, (x, y)) in a.slots.iter().zip(&b.slots).enumerate() {
-        let p = (x.size, x.align, x.arg, x.born, x.ret);
-        let q = (y.size, y.align, y.arg, y.born, y.ret);
+        let p = (x.size, x.align(), x.arg(), x.born(), x.ret());
+        let q = (y.size, y.align(), y.arg(), y.born(), y.ret());
         if p != q { return format!("frame slot {i}: {p:?} vs {q:?}"); }
     }
-    field!(used_features, file, vregs, params, rets, noalias, withheld_noalias, plain_calls, deref, nonnull, param_ints, owned, sret,
-        cabi, ranged, notes, dbg, baseline, full, naked, inl, halves, guard_size, patched_path, keep_frames, hints);
-    field!(sret_callees, nocapture, nounwind_inputs, call_summaries, pending, guard_calls, inl_slots);
-    "a callee, fact or summary list (sret_callees, nocapture, nounwind_inputs, call_summaries, pending, guard_calls, inl_slots)".to_string()
+    field!(f; f.used_features, f.file, f.vregs, f.params, f.rets(), f.plain_calls(), f.derefs().collect::<Vec<_>>(), f.sret(),
+        f.aux().cabi, f.aux().ranged, f.aux().notes, f.aux().dbg, f.baseline(), f.full(), f.naked(), f.aux().inl, f.aux().halves, f.aux().guard_size, f.keep_frames(), f.aux().hints);
+    field!(f; f.aux().nocapture, f.aux().sret_callees, f.aux().nounwind_inputs, f.aux().call_summaries, f.aux().pending, f.aux().inl_slots);
+    "a callee, fact or summary list (nocapture, sret_callees, nounwind_inputs, call_summaries, pending, inl_slots)".to_string()
 }
 
 #[cfg(test)]
@@ -1898,6 +1970,8 @@ pub fn closure_named<T>() -> &'static str { let f = || std::any::type_name::<T>(
 pub fn closure_ptr<T>() -> fn() -> usize { || std::mem::size_of::<T>() }
 pub fn inline_layout<T>() -> usize { const { std::mem::size_of::<T>() } }
 pub fn borrowed<T>(v: &[T]) -> &T { &v[0] }
+pub fn size_only<T>() -> usize { std::mem::size_of::<T>() }
+pub fn pair_size<K, V>(_: &K, _: &V) -> usize { size_only::<(K, V)>() }
 pub fn deref_vec<T>(v: &Vec<T>) -> &[T] { std::ops::Deref::deref(v) }
 pub fn clone_handle<T>(x: &std::sync::Arc<T>) -> std::sync::Arc<T> { x.clone() }
 pub fn pass<T>(x: Option<T>) -> Option<T> { Some(x?) }
@@ -1968,6 +2042,8 @@ pub fn direct(out: &mut [usize; 8]) {
     drops(DropB { a: 30 });
     out[6] = DROPS.load(Ordering::SeqCst);
     out[7] = named::<PodA>().len() * 1000 + named::<PodB>().len();
+    let task = async {};
+    assert_eq!(pair_size(&task, &a), pair_size(&task, &b));
 }
 pub fn go(out: &mut [usize; 8]) {
     let mut va: Vec<PodA> = Vec::new();
@@ -2250,12 +2326,43 @@ pub fn go(out: &mut [usize; 8]) {
                 super::super::drop_plan::verify_ty(u, t).unwrap();
                 let attrs = |arg| with_type_lcx(u, |l| {
                     let _ = l.abi_param(arg);
-                    (l.f.params.clone(), l.f.param_ints.clone(), l.f.nonnull.clone(), l.f.noalias.clone(), l.f.deref.clone(), l.f.owned.clone())
+                    (l.f.params.iter().map(|p| p.key()).collect::<Vec<_>>(), l.f.vregs.iter().map(|v| v.bits()).collect::<Vec<_>>(), l.f.derefs().collect::<Vec<_>>())
                 }).unwrap();
                 assert_eq!(attrs(t), attrs(ty), "{}", crate::syms::stable_ty(u, ty));
             }
             assert_eq!(u.fns.len(), ct);
         });
+        std::mem::forget(x.u);
+    }
+
+    /// An array nested past the walk's depth limit still answers for its elements: `alias_prone`
+    /// counts on a pointer in it being seen.
+    #[test]
+    fn deep_arrays_may_hold_pointers() {
+        isolated_test!(deep_arrays_may_hold_pointers);
+        let x = Fixture::new("deep-arrays");
+        let u = &x.u;
+        let tys = &u.tcx.tys;
+        let r = |m| tys.intern(TyKind::Ref(m, tys.u64_, crate::types::RegionId::ERASED));
+        let one = tys.const_usize(1);
+        let pointers = [r(true), r(false), x.adt(x.def("R"), &[])];
+        // (what differs is asserted here: a panic on the owner thread loses its message)
+        let wrong = crate::owner::call(crate::owner::Class::Program, || {
+            let mut wrong = Vec::new();
+            for depth in 0..8 {
+                let arrays = |t| (0..depth).fold(t, |t, _| tys.intern(TyKind::Array(t, one)));
+                let tuples = |t| (0..depth).fold(t, |t, _| tys.intern(TyKind::Tuple(tys.mk_list(&[t]))));
+                for (t, want) in pointers.map(|p| (p, true)).into_iter().chain([(tys.u64_, false)]) {
+                    for t in [arrays(t), tuples(arrays(t))] {
+                        if with_type_lcx(u, |l| l.may_hold_pointer(t, 0)) != Some(want) {
+                            wrong.push(format!("{}: not {want}", crate::syms::stable_ty(u, t)));
+                        }
+                    }
+                }
+            }
+            wrong
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
         std::mem::forget(x.u);
     }
 
@@ -2282,7 +2389,6 @@ pub fn go(out: &mut [usize; 8]) {
     #[test]
     fn direct_shapes_precede_slot_creation() {
         isolated_test!(direct_shapes_precede_slot_creation);
-        std::env::set_var("RELAX_SHAPE_VERIFY", "1");
         let mut x = Fixture::new("direct");
         let out = run_fn(&mut x, "direct");
         assert_eq!(out, [32, 32, 32, 32, 14, 1, 33, "shape::PodA".len() * 1000 + "shape::PodB".len()]);
@@ -2302,6 +2408,10 @@ pub fn go(out: &mut [usize; 8]) {
         for name in ["PodA", "PodB"] { assert!(unused.contains(&x.ty(name))); }
         assert_eq!(keys("named").len(), 2);
         assert_eq!(keys("cast").len(), 2);
+        for name in ["pair_size", "size_only"] {
+            let ts = keys(name);
+            assert_eq!(ts.len(), 2, "beside a type with no shape, the other argument keeps its own: {ts:?}");
+        }
         assert!(stats().2 >= 8 && stats().3 == 0, "verified all direct edges: {:?}", stats());
         std::mem::forget(x.u);
     }
@@ -2331,7 +2441,6 @@ pub fn go(out: &mut [usize; 8]) {
     #[test]
     fn shape_pool_sharing_and_verify_oracle() {
         isolated_test!(shape_pool_sharing_and_verify_oracle);
-        std::env::set_var("RELAX_SHAPE_VERIFY", "1");
         let mut x = Fixture::new("pool");
         let out = run_go(&mut x);
         assert_eq!(out[0], 505, "both POD Vecs hold five elements");
@@ -2399,8 +2508,8 @@ pub fn go(out: &mut [usize; 8]) {
         });
         std::fs::remove_dir_all(&dir).unwrap();
         let word = |u: &Unit, id: u32| crate::jit::slot_word(u, id);
-        // its exemplar's code, or while the exemplar's word is something else (its count stub) the
-        // exemplar's thunk: never a copy of a count stub (Unit::alias_word)
+        // its exemplar's code, or while the exemplar's word is something else, the
+        // exemplar's thunk (Unit::alias_word)
         let follows = if word(&x.u, phys) == x.u.fns[phys as usize].code { word(&x.u, phys) } else { x.u.slots.thunk(phys) };
         assert_eq!(word(&x.u, logical), follows, "the alias's slot word follows the exemplar's");
         // the exemplar's code is replaced (as an O3 install does): the alias follows it
@@ -2450,7 +2559,6 @@ pub fn go(out: &mut [usize; 8]) {
     #[test]
     fn shape_ref_guard_and_phantom_drop_may_unwind() {
         isolated_test!(shape_ref_guard_and_phantom_drop_may_unwind);
-        std::env::set_var("RELAX_SHAPE_VERIFY", "1");
         let mut x = Fixture::new("guards");
         for path in [&["cell", "Ref"][..], &["cell", "RefMut"], &["rc", "Weak"], &["vec", "Vec"]] {
             assert!(x.drop_usage(path) >= ParamUsage::LayoutNoDrop, "{path:?}: a drop of it reads T's layout (its unwinding follows T)");
@@ -2459,6 +2567,9 @@ pub fn go(out: &mut [usize; 8]) {
         let flags = |t: TyId| x.shape(t, nd).unwrap().abi.flags;
         assert_eq!(flags(x.ty("PodA")) & SHAPE_DROP_MAY_UNWIND, 0, "PodA's drop cannot unwind");
         assert_ne!(flags(x.ty("DropA")) & SHAPE_DROP_MAY_UNWIND, 0, "DropA's drop may unwind");
+        let vec = |a: TyId| x.adt(x.u.core_path(&["vec", "Vec"]).unwrap(), &[x.ty("PodA"), a]);
+        assert_eq!(flags(vec(x.global())) & SHAPE_DROP_MAY_UNWIND, 0, "Global frees a Vec without a panic");
+        assert_ne!(flags(vec(x.ty("PodB"))) & SHAPE_DROP_MAY_UNWIND, 0, "another allocator's `deallocate` is not std's");
         let remove = x.vec_method("remove");
         let key = |t: &str| crate::owner::call(crate::owner::Class::Program, || shape_key_of(&x.u, remove, &[x.ty(t), x.global()]));
         assert!(key("PodA").is_some(), "Vec::remove is shared by shape");
@@ -2505,12 +2616,58 @@ pub fn go(out: &mut [usize; 8]) {
             assert_eq!(x.u.resolve_alias(a), x.u.resolve_alias(b), "Vec<PodA>::{m} and Vec<PodB>::{m} run one code, verified");
         }
         let proof = |name| crate::owner::call(crate::owner::Class::Program, || {
-            verified_shape(&x.u, shape_key_of(&x.u, x.def("drops"), &[x.ty(name)]).unwrap())
+            verified_shape(&x.u, shape_key_of(&x.u, x.def("drops"), &[x.ty(name)]).unwrap(), None)
         });
         assert_ne!(proof("DropA"), proof("DropB"), "same layout, different destructor");
         let (_, _, verified, mismatches) = stats();
         assert!(verified >= 1, "aliases were verified: {:?}", stats());
         assert_eq!(mismatches, 0, "the verifier found no difference");
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn nested_and_slice_glue_preserve_element_drop_and_layout() {
+        isolated_test!(nested_and_slice_glue_preserve_element_drop_and_layout);
+        let x = Fixture::new("nested-glue");
+        let u = &x.u;
+        crate::owner::call(crate::owner::Class::Program, || {
+            let map = u.core_path(&["collections", "btree_map", "BTreeMap"]).unwrap();
+            let set = u.core_path(&["collections", "btree_set", "BTreeSet"]).unwrap();
+            let proof = |t| callee_equiv(u, u32::MAX, u.fn_id(FnKey::Glue(GLUE_DROP, t)));
+            let nested = |name: &str| proof(x.adt(map, &[x.ty("PodA"), x.adt(set, &[x.ty(name)])]));
+            let slice = |name: &str| proof(u.tcx.tys.intern(TyKind::Slice(x.ty(name))));
+            for glue in [&nested as &dyn Fn(&str) -> CalleeEquiv, &slice] {
+                assert_eq!(glue("PodA"), glue("PodB"));
+                assert_ne!(glue("PodA"), glue("BigStruct64"));
+                assert_ne!(glue("DropA"), glue("DropB"));
+            }
+        });
+        std::mem::forget(x.u);
+    }
+
+    /// The drop of a watched type's `Vec` is its own glue, that of its shape's a plan: one code.
+    #[test]
+    fn shape_watched_vec_drop_compares_by_its_fold() {
+        isolated_test!(shape_watched_vec_drop_compares_by_its_fold);
+        let x = Fixture::new("watched-vec");
+        crate::layout::LIVE_SESSION.store(true, Ordering::Relaxed);
+        let u = &*x.u;
+        let drop_of = |t: TyId| {
+            let v = x.adt(u.core_path(&["vec", "Vec"]).unwrap(), &[t, x.global()]);
+            crate::owner::call(crate::owner::Class::Program, || {
+                let key = super::super::drop_plan::canonicalize_drop_glue(u, v);
+                (matches!(key, FnKey::Glue(GLUE_DROP, _)), callee_equiv(u, u32::MAX, u.fn_id(key)))
+            })
+        };
+        let shape = |t: TyId, usage| crate::owner::call(crate::owner::Class::Program, || erased_arg(u, t, usage).unwrap());
+        let (a, b) = (x.ty("PodA"), x.ty("BigStruct64"));
+        let (own, nominal) = drop_of(a);
+        let (own_shaped, shaped) = drop_of(shape(a, ParamUsage::LayoutNoDrop));
+        assert!(own && !own_shaped, "the watched type keeps its glue, its shape folds to a plan");
+        assert_eq!(nominal, shaped);
+        assert_ne!(nominal, drop_of(shape(b, ParamUsage::LayoutNoDrop)).1, "another size frees another block");
+        assert_ne!(nominal, drop_of(x.ty("DropA")).1, "elements that drop");
+        assert_ne!(drop_of(x.ty("DropA")).1, drop_of(x.ty("DropB")).1, "elements with other destructors");
         std::mem::forget(x.u);
     }
 
@@ -2540,7 +2697,7 @@ pub fn go(out: &mut [usize; 8]) {
         let with = |s: Sym| {
             let mut g = f.clone();
             let v = g.vreg(Cls::I);
-            g.blocks[0].insts.insert(0, Inst::Addr(v, s));
+            g.blocks.at_mut(0).insert(0, Inst::Addr(v, s), 0);
             g
         };
         assert!(verify_shape_rir_eq(u, a, &with(p1), a, &with(p2)).is_ok(), "promoted constants of equal bytes are one value");

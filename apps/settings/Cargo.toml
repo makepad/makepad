@@ -31,3 +31,6 @@ makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = 
 makepad-ai-services = { path = "../../libs/ai/services" }
 makepad-app-module = { path = "../../libs/app_module" }
 makepad-wm-api = { path = "../../libs/wm_api" }
+makepad-civil-time = { path = "../../libs/civil_time" }
+# The rules MakepadOS's time zones follow.
+makepad-os-abi = { path = "../../os/abi", features = ["alloc"] }

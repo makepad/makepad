@@ -1,19 +1,27 @@
 //! Physical memory: the buddy allocator over the boot memory map, reached through the direct
 //! map (HHDM).
 
+pub mod admission;
 pub mod dma;
 pub mod heap;
+mod vma;
 pub mod vmm;
 
 use crate::arch::x86_64::RankedKLock;
+pub use admission::FrameClass;
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
 use makepad_os_core::abi::{BootInfo, PhysMemKind, PhysMemRegion, VA_HHDM_BASE, VA_NULL_GUARD_END};
 use makepad_os_core::buddy::{BuddyAllocator, BuddyNode, PhysNodeAccess};
 use makepad_os_core::hal::{HalError, PhysAddr};
+use makepad_os_core::kernel_verify::KEXEC_MAX_BYTES;
 use makepad_os_core::lockdep::rank;
+use admission::Reserve;
 
 pub const PAGE_SIZE: u64 = 4096;
-pub const MAX_ORDER: usize = 12;
+/// Block sizes 4 KiB to 16 MiB. Kexec stages a kernel's image, and its ELF, as one block each.
+pub const MAX_ORDER: usize = 13;
+const _: () = assert!((PAGE_SIZE as usize) << (MAX_ORDER - 1) >= KEXEC_MAX_BYTES, "an accepted kernel must fit the largest block");
 const FOUR_GIB: u64 = 4 << 30;
 
 pub type Buddy = BuddyAllocator<'static, 4096, MAX_ORDER>;
@@ -166,8 +174,24 @@ pub fn with_buddy<R>(f: impl FnOnce(&mut Buddy, &HhdmAccess) -> R) -> R {
     f(guard.as_mut().expect("frame allocator used before mm::init"), &HhdmAccess)
 }
 
+/// Whether `class` may take `frames` more frames right now. For a caller that is about to
+/// allocate through the kernel's heap on somebody else's behalf.
+pub fn admits(class: FrameClass, frames: usize) -> bool {
+    with_buddy(|b, _| Reserve::of(b.total_usable_frames()).admits(class, b.free_frames(), frames))
+}
+
+/// A block for the kernel itself, from the reserve too.
 pub fn alloc_order(order: usize) -> Option<PhysAddr> {
-    with_buddy(|b, a| b.alloc_order(a, order))
+    alloc_order_for(FrameClass::Kernel, order)
+}
+
+/// A block of `1 << order` frames on behalf of `class`: refused where it would cut into what is
+/// kept for the classes above it.
+pub fn alloc_order_for(class: FrameClass, order: usize) -> Option<PhysAddr> {
+    with_buddy(|b, a| {
+        let admitted = Reserve::of(b.total_usable_frames()).admits(class, b.free_frames(), 1usize.checked_shl(order as u32)?);
+        if admitted { b.alloc_order(a, order) } else { None }
+    })
 }
 
 /// A block of `1 << order` frames that ends at or below `limit` (a device that can only
@@ -178,7 +202,11 @@ pub fn alloc_order_below(order: usize, limit: u64) -> Option<PhysAddr> {
 
 /// A zeroed block of `1 << order` frames.
 pub fn alloc_zeroed_order(order: usize) -> Option<PhysAddr> {
-    let pa = alloc_order(order)?;
+    alloc_zeroed_order_for(FrameClass::Kernel, order)
+}
+
+pub fn alloc_zeroed_order_for(class: FrameClass, order: usize) -> Option<PhysAddr> {
+    let pa = alloc_order_for(class, order)?;
     // SAFETY: the direct-mapped block is exclusively ours once alloc_order releases BUDDY.
     unsafe { core::ptr::write_bytes(phys_to_virt(pa.0), 0, (PAGE_SIZE as usize) << order) };
     Some(pa)
@@ -204,4 +232,18 @@ pub fn total_frames() -> usize {
 /// Free frames right after the allocator was seeded: what this epoch started with.
 pub fn baseline_free_frames() -> u64 {
     BASELINE_FREE_FRAMES.load(Ordering::Relaxed)
+}
+
+/// `Box::new` that gives the value back where the heap has no room for it.
+pub fn try_box<T>(value: T) -> Result<Box<T>, T> {
+    const { assert!(core::mem::size_of::<T>() != 0) };
+    // SAFETY: the layout is not empty, and the block is this function's until the box owns it.
+    unsafe {
+        let ptr = alloc::alloc::alloc(core::alloc::Layout::new::<T>()).cast::<T>();
+        if ptr.is_null() {
+            return Err(value);
+        }
+        ptr.write(value);
+        Ok(Box::from_raw(ptr))
+    }
 }

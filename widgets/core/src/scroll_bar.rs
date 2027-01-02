@@ -1152,7 +1152,7 @@ impl ScrollBar {
         let joins = self.scrollable()
             && match event {
                 Event::MouseDown(e) => {
-                    let digit_id = live_id!(mouse).into();
+                    let digit_id = id!(mouse).into();
                     e.button.is_primary()
                         && cx.fingers.can_mouse_drag_scroll()
                         && if pressed_inside.is_some() {

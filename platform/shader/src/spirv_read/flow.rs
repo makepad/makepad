@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+
+relax_api::option_layouts! {
+    (LocalId, ExprId, ExprId),
+}
+
 use super::*;
 
 struct Block<'a> {
@@ -309,8 +314,8 @@ impl<'a> Func<'_, 'a> {
                                 out.push(Stmt::Assign(selector, b.condition));
                                 let cases = i.rest(2)?.chunks_exact(2);
                                 let default = i.at(1)?;
-                                let mut arms = Vec::new();
-                                let mut by_label = HashMap::new();
+                                let mut arms: Vec<(u32, Vec<ExprId>)> = Vec::new();
+                                let mut by_label = HashMap::<u32, usize>::new();
                                 let mut literals = HashSet::new();
                                 for pair in cases {
                                     let &[x, label] = pair else { return Err(i.malformed("switch operand")) };
@@ -320,14 +325,22 @@ impl<'a> Func<'_, 'a> {
                                     let v = self.f.expr(ExprKind::Lit(lit), ty);
                                     let c = self.f.expr(ExprKind::Binary(BinOp::Eq, selector, v), TY_BOOL);
                                     if let Some(&n) = by_label.get(&label) {
-                                        let (_, prev) = arms.get_mut(n).ok_or(i.malformed("switch arm"))?;
-                                        *prev = self.f.expr(ExprKind::Binary(BinOp::LogicOr, *prev, c), TY_BOOL);
+                                        arms.get_mut(n).ok_or(i.malformed("switch arm"))?.1.push(c);
                                     } else {
                                         by_label.insert(label, arms.len());
-                                        arms.push((label, c));
+                                        arms.push((label, vec![c]));
                                     }
                                 }
-                                for &(_, c) in &arms { work.push(If(c)); }
+                                for (_, cases) in &mut arms {
+                                    // Pair neighbours, so many cases stay a shallow tree.
+                                    while cases.len() > 1 {
+                                        *cases = cases.chunks(2).map(|pair| match *pair {
+                                            [a, b] => self.f.expr(ExprKind::Binary(BinOp::LogicOr, a, b), TY_BOOL),
+                                            _ => pair[0],
+                                        }).collect();
+                                    }
+                                    work.extend(cases.iter().map(|&c| If(c)));
+                                }
                                 work.push(Go(target, default, arm));
                                 for (label, _) in arms.into_iter().rev() {
                                     work.extend([Open, Go(target, label, arm), Open]);

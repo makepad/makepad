@@ -227,7 +227,7 @@ pub struct Shared {
     ops: Mutex<Vec<Op>>,
     inbox: Mutex<HashMap<u32, EventQueue>>,
     natives: Mutex<HashMap<Key, Arc<Native>>>,
-    wake: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    wake: Mutex<Vec<crate::doorbell::Doorbell>>,
     run: Mutex<Run>,
     ready: Condvar,
     announced: AtomicBool,
@@ -273,10 +273,11 @@ impl Shared {
 
     /// A backend wants windows: the main loop makes its dispatch window. Fails at once when the
     /// host never announced a main loop.
-    pub fn start(&'static self, flags: u32, wake: Arc<dyn Fn() + Send + Sync>) -> Result<(), String> {
+    pub fn start(&'static self, flags: u32, wake: crate::doorbell::Doorbell) -> Result<(), String> {
         if !self.announced.load(Ordering::Acquire) {
             return Err("Windows windows require expect_main_loop/run_main_loop on the main thread".into());
         }
+        crate::may_wait();
         self.flags.fetch_or(flags, Ordering::Release);
         lock(&self.wake).push(wake);
         if !self.pacer.started.swap(true, Ordering::AcqRel) {
@@ -348,7 +349,7 @@ impl Shared {
     pub(crate) fn wake_all(&self) {
         let wakes = lock(&self.wake).clone();
         for wake in wakes {
-            wake();
+            wake.ring();
         }
     }
 
@@ -471,7 +472,7 @@ impl Shared {
         }
         let wakes = lock(&self.wake).clone();
         for wake in wakes {
-            wake();
+            wake.ring();
         }
     }
 

@@ -47,7 +47,7 @@ use crate::machine::Claim;
 use crate::machine::{self, ResidencyState};
 use crate::providers::provider::{validate_tool_images, ChatProvider, ProviderEvent, ToolImage, TurnInput};
 use crate::providers::qwen::{chat_offers_for, preferred_rank, probe_node_chat_offers, FleetQwenChatProvider, FleetTranscriptMark, FleetTransport, NodeChatProbe};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -134,7 +134,7 @@ impl TurnStops {
     }
 }
 
-const ORPHAN_TOOL_RESULTS: &str = "tool results arrived after the active turn ended or was abandoned";
+pub(crate) const ORPHAN_TOOL_RESULTS: &str = "tool results arrived after the active turn ended or was abandoned";
 
 enum WorkerMsg {
     UserTurn(String, Arc<AtomicBool>),
@@ -482,7 +482,7 @@ fn elect_and_run(
     let mut images = Vec::new();
     // The conversation outlives a route: a node that failed a turn is
     // re-elected (or replaced) with everything said so far.
-    let mut history: Vec<ChatMessage> = Vec::new();
+    let mut history = History::default();
     let mut tool_check = ToolCheck::default();
     let mut nothing_passed = false;
     loop {
@@ -1052,7 +1052,7 @@ fn pop_or_recv_timeout(
 
 fn apply_election_msg(
     msg: WorkerMsg, pending: &mut VecDeque<WorkerMsg>, images: &mut Vec<ToolImage>,
-    history: &mut Vec<ChatMessage>, generation: &AtomicU64,
+    history: &mut History, generation: &AtomicU64,
 ) {
     match msg {
         WorkerMsg::Reset(next) => {
@@ -1072,7 +1072,7 @@ fn apply_election_msg(
 
 fn drain_election_msgs(
     msg_rx: &Receiver<WorkerMsg>, pending: &mut VecDeque<WorkerMsg>, images: &mut Vec<ToolImage>,
-    history: &mut Vec<ChatMessage>, generation: &AtomicU64,
+    history: &mut History, generation: &AtomicU64,
 ) -> bool {
     loop {
         match msg_rx.try_recv() {
@@ -1085,7 +1085,7 @@ fn drain_election_msgs(
 
 fn election_wait(
     duration: Duration, msg_rx: &Receiver<WorkerMsg>, pending: &mut VecDeque<WorkerMsg>,
-    images: &mut Vec<ToolImage>, history: &mut Vec<ChatMessage>, generation: &AtomicU64,
+    images: &mut Vec<ToolImage>, history: &mut History, generation: &AtomicU64,
 ) -> bool {
     if duration.is_zero() { return drain_election_msgs(msg_rx, pending, images, history, generation); }
     let deadline = Instant::now() + duration;
@@ -1104,7 +1104,7 @@ fn election_wait(
 /// belongs to the failed election and must never be replayed on a new node.
 fn after_election_failure(
     initial_stop: &Arc<AtomicBool>, pending: &mut VecDeque<WorkerMsg>, msg_rx: &Receiver<WorkerMsg>,
-    images: &mut Vec<ToolImage>, history: &mut Vec<ChatMessage>, generation: &AtomicU64,
+    images: &mut Vec<ToolImage>, history: &mut History, generation: &AtomicU64,
     overflow: &Mutex<Option<ContextOverflow>>, send: &impl Fn(ChatEvent), reason: String,
 ) -> bool {
     let connected = drain_election_msgs(msg_rx, pending, images, history, generation);
@@ -1128,7 +1128,7 @@ fn after_election_failure(
 /// Wait for the next user line and report tool results left without a turn.
 fn wait_next_user(
     pending: &mut VecDeque<WorkerMsg>, msg_rx: &Receiver<WorkerMsg>, images: &mut Vec<ToolImage>,
-    history: &mut Vec<ChatMessage>, generation: &AtomicU64, overflow: &Mutex<Option<ContextOverflow>>,
+    history: &mut History, generation: &AtomicU64, overflow: &Mutex<Option<ContextOverflow>>,
     send: &impl Fn(ChatEvent),
 ) -> bool {
     loop {
@@ -1225,24 +1225,61 @@ fn local_commands(
     local_rx
 }
 
+/// The conversation a hub chat resends, and which of its tool outcomes answer
+/// no call it still has: the call was trimmed, or never read as one. The rows'
+/// own text cannot tell, since a model can write anything.
+#[derive(Clone, Default)]
+struct History {
+    rows: Vec<ChatMessage>,
+    uncalled: BTreeSet<usize>,
+}
+
+impl std::ops::Deref for History {
+    type Target = [ChatMessage];
+    fn deref(&self) -> &[ChatMessage] { &self.rows }
+}
+
+impl From<Vec<ChatMessage>> for History {
+    fn from(rows: Vec<ChatMessage>) -> Self { Self { rows, uncalled: BTreeSet::new() } }
+}
+
+impl History {
+    fn push(&mut self, row: ChatMessage) { self.rows.push(row); }
+
+    /// A tool outcome that answers no call.
+    fn push_uncalled(&mut self, text: String) {
+        self.uncalled.insert(self.rows.len());
+        self.push(ChatMessage::new(ChatRole::Tool, text));
+    }
+
+    /// Whether it holds a call with its result, which makes the next reply markup.
+    fn has_results(&self) -> bool {
+        self.rows.iter().enumerate().any(|(index, row)| row.role == ChatRole::Tool && !self.uncalled.contains(&index))
+    }
+
+    fn clear(&mut self) { *self = Self::default(); }
+}
+
 struct ProxyTurn {
     start: usize,
+    uncalled: BTreeSet<usize>,
     provider: FleetTranscriptMark,
     elided: Vec<(usize, String)>,
     stop: Arc<AtomicBool>,
 }
 
 impl ProxyTurn {
-    fn restore<T: FleetTransport>(self, provider: &mut FleetQwenChatProvider<T>, history: &mut Vec<ChatMessage>) {
+    fn restore<T: FleetTransport>(self, provider: &mut FleetQwenChatProvider<T>, history: &mut History) {
         provider.restore(self.provider);
-        history.truncate(self.start);
+        history.rows.truncate(self.start);
+        history.uncalled = self.uncalled;
         for (index, text) in self.elided.into_iter().rev() {
-            history[index].text = text;
+            history.rows[index].text = text;
         }
     }
 
-    fn shorten(&mut self, history: &mut [ChatMessage], need: usize, max: usize) -> bool {
-        crate::chat_shorten::shorten_history(history, need, max, |index, text| {
+    fn shorten(&mut self, history: &mut History, need: usize, max: usize) -> bool {
+        crate::chat_shorten::shorten_history(&mut history.rows, &mut history.uncalled, need, max, |index, text| {
             if index < self.start && !self.elided.iter().any(|(i, _)| *i == index) {
                 self.elided.push((index, text));
             }
@@ -1272,7 +1309,7 @@ fn run_proxy<T: FleetTransport>(
     pending: &mut VecDeque<WorkerMsg>,
     msg_rx: &Receiver<WorkerMsg>,
     images: &mut Vec<ToolImage>,
-    history: &mut Vec<ChatMessage>,
+    history: &mut History,
     generation: &AtomicU64,
     send: &impl Fn(ChatEvent),
     route: ChatRoute,
@@ -1281,6 +1318,7 @@ fn run_proxy<T: FleetTransport>(
 ) -> ProxyExit {
     let mut turn: Option<ProxyTurn> = None;
     let system = system_text(&config.system_prompt, &config.tools);
+    let has_tools = crate::local_llm::declares_tools(&system);
     send(ChatEvent::Ready {
         prefill_tokens: 0,
         secs: 0.0,
@@ -1322,7 +1360,7 @@ fn run_proxy<T: FleetTransport>(
                     mark.restore(&mut provider, history);
                 }
                 if stop.load(Ordering::Relaxed) { images.clear(); continue; }
-                turn = Some(ProxyTurn { start: history.len(), provider: provider.checkpoint(), elided: Vec::new(), stop: stop.clone() });
+                turn = Some(ProxyTurn { start: history.len(), uncalled: history.uncalled.clone(), provider: provider.checkpoint(), elided: Vec::new(), stop: stop.clone() });
                 provider = provider.with_cancel_signal(stop);
                 history.push(ChatMessage::new(ChatRole::User, text));
             }
@@ -1364,7 +1402,8 @@ fn run_proxy<T: FleetTransport>(
                 send(ChatEvent::Loading { phase: "shortening the conversation".into(), fraction: 0.0 });
             }
         }
-        let input = TurnInput::new(system.clone(), history.clone());
+        let input = TurnInput::new(system.clone(), history.rows.clone());
+        provider.set_uncalled(&history.uncalled);
         'attempt: {
             if cancel.load(Ordering::Relaxed) {
                 break 'attempt;
@@ -1381,7 +1420,10 @@ fn run_proxy<T: FleetTransport>(
                 } else { ProxyExit::Ended };
             }
             let started = Instant::now();
-            let mut splitter = MarkupSplitter::default();
+            let mut splitter = MarkupSplitter::for_turn_with_tools(
+                has_tools || history.has_results() || provider.may_think(),
+                config.tools.iter().filter(|_| provider.is_gemma4()).map(|tool| tool.name.as_str()),
+            );
             let mut gen_tokens = 0u32;
             let mut pending_visible = String::new();
             let mut has_visible_text = false;
@@ -1485,7 +1527,15 @@ fn run_proxy<T: FleetTransport>(
                         // The FULL reply is the history's: the provider's
                         // wire mirror is what the node's KV extends, and
                         // the session history only has to keep the roles
-                        // in step with it.
+                        // in step with it. A call the model left the markup
+                        // off gets it in both, or its result has no call.
+                        let text = match splitter.recovered_reply() {
+                            Some(reply) => {
+                                provider.correct_reply(&reply);
+                                reply
+                            }
+                            None => text,
+                        };
                         if !text.trim().is_empty() {
                             history.push(ChatMessage::new(ChatRole::Assistant, text));
                         }
@@ -1499,9 +1549,9 @@ fn run_proxy<T: FleetTransport>(
                         if tool_calls == 0 && !unreadable.is_empty() && rewrites < 2 {
                             rewrites += 1;
                             let (error, head) = &unreadable[0];
-                            history.push(ChatMessage::new(ChatRole::Tool, format!(
+                            history.push_uncalled(format!(
                                 "ERROR: your tool call could not be read ({error}); it began {head:?}. Nothing ran. Write the call again: one valid JSON object {{\"name\": \"TOOL\", \"arguments\": {{...}}}} inside <tool_call> tags (strings quoted, no comments, no trailing commas)."
-                            )));
+                            ));
                             send(ChatEvent::Loading { phase: "the model is rewriting a tool call".into(), fraction: 0.0 });
                             retry = true;
                             break 'attempt;
@@ -1665,14 +1715,14 @@ mod tests {
             history.push(ChatMessage::new(ChatRole::Assistant, "<tool_call>…</tool_call>"));
             history.push(ChatMessage::new(ChatRole::Tool, big.clone()));
         }
-        assert!(crate::chat_shorten::shorten_history(&mut history, 37934, 32768, |_, _| {}));
+        assert!(crate::chat_shorten::shorten_history(&mut history, &mut BTreeSet::new(), 37934, 32768, |_, _| {}));
         let elided: Vec<bool> = history.iter().filter(|m| m.role == ChatRole::Tool).map(|m| m.text.starts_with("[an earlier tool result")).collect();
         // 11 712 tokens to free: one 10 000-token result is not enough, two are.
         assert_eq!(elided, vec![true, true, false, false]);
         assert_eq!(history[0].text, "change it");
         // Only the newest two results left: nothing to elide.
         let mut short = vec![ChatMessage::new(ChatRole::Tool, big.clone()), ChatMessage::new(ChatRole::Tool, big)];
-        assert!(!crate::chat_shorten::shorten_history(&mut short, 40000, 32768, |_, _| {}));
+        assert!(!crate::chat_shorten::shorten_history(&mut short, &mut BTreeSet::new(), 40000, 32768, |_, _| {}));
     }
 
     #[test]
@@ -1927,6 +1977,52 @@ mod tests {
         panic!("proxy disconnected before a terminal event: {out:?}");
     }
 
+    /// An older node passes such a call on as text.
+    #[cfg(feature = "llm")]
+    #[test]
+    fn a_call_without_its_markers_runs_and_its_result_finds_it() {
+        let node = Scripted { models: Some(json::obj(vec![("models", Value::Arr(vec![json::obj(vec![
+            ("id", json::s("gemma-4-e4b-vision")), ("domain", json::s("chat")), ("available", Value::Bool(true)), ("state", json::s("loaded")),
+        ])]))])), ..Scripted::default() };
+        let bare = "os.launch{app:<|\"|>terminal<|\"|>}";
+        node.partials.lock().unwrap().extend([9, 20].map(|len| ("/job/j1".to_string(), format!("Sure. {bare}")[..len].to_string())));
+        node.replies.lock().unwrap().extend([format!("Sure. {bare}"), "Opened it.".into()]);
+        let config = HubChatConfig { thinking: Some(false), tools: tools(), ..scripted_config() };
+        let system = system_text(&config.system_prompt, &config.tools);
+        let run = scripted_proxy(node, config, Vec::new(), |chat| {
+            let mut events = scripted_line(chat, "open the terminal");
+            chat.send_tool_results(vec![("ok".into(), false)]);
+            events.extend(collect_until_turn_done(&chat.from_worker));
+            events
+        });
+        let said: String = run.events.iter().filter_map(|e| if let ChatEvent::Delta(s) = e { Some(s.as_str()) } else { None }).collect();
+        assert_eq!(said, "Sure. Opened it.");
+        assert!(run.events.iter().any(|e| matches!(e, ChatEvent::ToolCall { name, args }
+            if name == "os.launch" && *args == [("app".to_string(), "terminal".to_string())])), "{:?}", run.events);
+        // Both the history and the rows already sent have the call in its markup.
+        let markup = crate::local_llm::tool_call_markup(crate::protocol::ChatFormat::Gemma4, "os.launch", &[("app".into(), "terminal".into())]).unwrap();
+        assert_eq!(run.history[1].text, format!("Sure. {markup}"));
+        let rows = run.generates[1].get("chat_messages").and_then(Value::as_arr).unwrap().iter().map(|row| {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap().to_string();
+            crate::protocol::ChatRoomRow { role: text("role"), text: text("text"), images: None }
+        }).collect();
+        let prompt = crate::llm_backend::gemma4_chat::tests::rendered(&system, rows).unwrap();
+        assert!(prompt.contains(&format!("Sure.<|tool_call>call:{bare}<tool_call|><|tool_response>response:os.launch")), "{prompt}");
+    }
+
+    #[test]
+    fn another_models_prose_is_never_a_bare_call() {
+        let prose = "call:add{a:1,b:2}";
+        let node = Scripted::default();
+        node.replies.lock().unwrap().push_back(prose.into());
+        let config = HubChatConfig { thinking: Some(false), tools: vec![ToolSpec::new("add", "Add", r#"{"type":"object"}"#)], ..scripted_config() };
+        let run = scripted_proxy(node, config, Vec::new(), |chat| scripted_line(chat, "how do I write a call?"));
+        let said: String = run.events.iter().filter_map(|e| if let ChatEvent::Delta(s) = e { Some(s.as_str()) } else { None }).collect();
+        assert_eq!(said, prose);
+        assert!(!run.events.iter().any(|e| matches!(e, ChatEvent::ToolCall { .. })), "{:?}", run.events);
+        assert_eq!(run.history[1].text, prose);
+    }
+
     #[test]
     fn a_proxied_conversation_carries_the_tools_and_the_results() {
         let node = Scripted::default();
@@ -1955,7 +2051,7 @@ mod tests {
                 let _ = event_tx.send(TaggedChatEvent { generation: generation.load(Ordering::Relaxed), event });
             };
             let route = ChatRoute::Fleet { base: "http://192.0.2.76:8123".into(), model: "qwen3.8-27b".into() };
-            let mut history = Vec::new();
+            let mut history = History::default();
             let mut images = Vec::new();
             let mut pending = VecDeque::new();
             let ProxyExit::Reelect = run_proxy(provider, &config, &mut pending, &msg_rx, &mut images, &mut history, &generation, &send, route.clone(), &Mutex::default(), POLL)
@@ -2068,7 +2164,7 @@ mod tests {
                 if hold { let _ = gate.recv(); }
             };
             let route = ChatRoute::Fleet { base: base.into(), model: "qwen3.8-27b".into() };
-            run_proxy(provider, &config, &mut VecDeque::new(), &msg_rx, &mut Vec::new(), &mut Vec::new(), &generation, &send, route, &Mutex::default(), POLL)
+            run_proxy(provider, &config, &mut VecDeque::new(), &msg_rx, &mut Vec::new(), &mut History::default(), &generation, &send, route, &Mutex::default(), POLL)
         });
         let picture = |red: u8| {
             let png = crate::testpattern::encode_png_rgb8(&[red, 0, 0], 1, 1).unwrap();
@@ -2188,7 +2284,7 @@ mod tests {
     }
 
     fn scripted_proxy_with_poll(
-        node: Scripted, config: HubChatConfig, mut history: Vec<ChatMessage>, poll: Duration,
+        node: Scripted, config: HubChatConfig, history: Vec<ChatMessage>, poll: Duration,
         interact: impl FnOnce(&HubChatSession) -> Vec<ChatEvent>,
     ) -> ScriptedRun {
         let (provider, route) = scripted_provider(node.clone(), &config);
@@ -2198,8 +2294,9 @@ mod tests {
             let generation = AtomicU64::new(0);
             let send = |event| { let _ = event_tx.send(TaggedChatEvent { generation: generation.load(Ordering::Relaxed), event }); };
             let mut pending = VecDeque::new();
+            let mut history = History::from(history);
             let exit = run_proxy(provider, &config, &mut pending, &msg_rx, &mut Vec::new(), &mut history, &generation, &send, route, &overflow, poll);
-            (exit, history, pending)
+            (exit, history.rows, pending)
         });
         let events = interact(&chat);
         let overflow = chat.take_overflow();
@@ -2227,11 +2324,11 @@ mod tests {
                 let _ = event_tx.send(TaggedChatEvent { generation: generation.load(Ordering::Relaxed), event });
                 if held { let _ = gate.recv(); }
             };
-            let mut history = Vec::new();
+            let mut history = History::default();
             let mut pending = VecDeque::new();
             let exit = run_proxy(provider, &config, &mut pending, &msg_rx, &mut Vec::new(), &mut history,
                 &generation, &send, route, &overflow, POLL);
-            (exit, history, pending)
+            (exit, history.rows, pending)
         });
         let events = interact(&chat);
         let overflow = chat.take_overflow();
@@ -2280,7 +2377,7 @@ mod tests {
                 if partial { let _ = gate.recv(); }
                 if terminal { let _ = finished.send(()); }
             };
-            run_proxy(provider, &config, &mut VecDeque::new(), &input, &mut Vec::new(), &mut Vec::new(),
+            run_proxy(provider, &config, &mut VecDeque::new(), &input, &mut Vec::new(), &mut History::default(),
                 &generation, &send, route, &overflow, NEVER_POLL)
         });
         chat.send_user_turn("old prompt".into());
@@ -2427,7 +2524,7 @@ mod tests {
             }
             let generation = AtomicU64::new(0);
             let mut pending = VecDeque::new();
-            let mut history = vec![ChatMessage::new(ChatRole::User, "earlier")];
+            let mut history = History::from(vec![ChatMessage::new(ChatRole::User, "earlier")]);
             let diagnostics = std::cell::RefCell::new(Vec::new());
             let next = if queued_fresh { "C" } else { "B" };
             let send = |event| {
@@ -2448,7 +2545,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut pending = VecDeque::new();
             let mut images = Vec::new();
-            let mut history = Vec::new();
+            let mut history = History::default();
             let generation = AtomicU64::new(0);
             let mut waits = 0usize;
             let result = fleet_provider_with(ChatReach::Lan, &|_| {}, None, None, None, Vec::new(),
@@ -2478,7 +2575,7 @@ mod tests {
             let send = |event| { let _ = events.send(TaggedChatEvent { generation: generation.load(Ordering::Relaxed), event }); };
             let mut pending = VecDeque::new();
             let mut images = Vec::new();
-            let mut history = Vec::new();
+            let mut history = History::default();
             let exit = run_proxy(provider, &config, &mut pending, &input, &mut images, &mut history, &generation, &send, route, &overflow, POLL);
             assert!(matches!(exit, ProxyExit::Reelect));
             assert_eq!(generation.load(Ordering::Relaxed), 1);
@@ -2591,7 +2688,7 @@ mod tests {
                 &mut VecDeque::new(),
                 &msg_rx,
                 &mut Vec::new(),
-                &mut Vec::new(),
+                &mut History::default(),
                 &generation,
                 &send,
                 ChatRoute::Fleet {
@@ -2611,7 +2708,7 @@ mod tests {
     }
 
     fn proposal(slot: &str, body: &str) -> String {
-        crate::local_llm::tool_call_markup("doc.edit", &[("slot".into(), slot.into()), ("text".into(), body.into())])
+        crate::local_llm::tool_call_markup(crate::protocol::ChatFormat::ChatMl, "doc.edit", &[("slot".into(), slot.into()), ("text".into(), body.into())]).unwrap()
     }
 
     #[test]
@@ -2619,22 +2716,22 @@ mod tests {
         use ChatRole::{Assistant, User, Tool};
         let old = "old content ".repeat(256);
         let pair = format!("{} between {}", proposal("a", &old), proposal("b", &old));
-        let mut history = vec![
+        let mut history = History::from(vec![
             ChatMessage::new(Tool, &old), ChatMessage::new(Assistant, &pair),
             ChatMessage::new(Tool, "first ok"), ChatMessage::new(Tool, "second ok"),
             ChatMessage::new(Assistant, format!("{}{}", proposal("a", "updated"), proposal("b", "updated"))),
             ChatMessage::new(Tool, "ok"), ChatMessage::new(Tool, "ok"), ChatMessage::new(User, "finish"),
-        ];
+        ]);
         let node = Scripted::default();
         let mut provider = FleetQwenChatProvider::new(node.clone(), vec!["http://192.0.2.1:8123".into()]);
         // An actual raw reply distinguishes the warm wire prefix from cold-rendered history.
         let raw = "reasoning</think>ready";
         node.replies.lock().unwrap().push_back(raw.into());
-        provider.begin_turn(&TurnInput::new("instructions", history.clone())).unwrap();
+        provider.begin_turn(&TurnInput::new("instructions", history.rows.clone())).unwrap();
         let reply = provider.poll().into_iter().find_map(|e| match e { ProviderEvent::Done { text } => Some(text), _ => None }).unwrap();
         history.push(ChatMessage::new(Assistant, reply));
         let original = history.clone();
-        let mut mark = ProxyTurn { start: history.len(), provider: provider.checkpoint(), elided: Vec::new(), stop: Arc::default() };
+        let mut mark = ProxyTurn { start: history.len(), uncalled: BTreeSet::new(), provider: provider.checkpoint(), elided: Vec::new(), stop: Arc::default() };
         history.push(ChatMessage::new(User, "abandoned"));
         assert!(mark.shorten(&mut history, 101, 125));
         assert_eq!(history[1].text.matches("[trimmed superseded tool call:").count(), 1);
@@ -2642,11 +2739,13 @@ mod tests {
         assert!(mark.shorten(&mut history, 20_000, 125));
         assert_eq!(history[1].text.matches("[trimmed superseded tool call:").count(), 2);
         assert!(history[0].text.starts_with("[an earlier tool result"));
+        assert_eq!(history.uncalled, BTreeSet::from([2, 3]));
         provider.history_pruned(0);
         mark.restore(&mut provider, &mut history);
-        assert_eq!(history, original);
+        assert_eq!(history.rows, original.rows);
+        assert!(history.uncalled.is_empty());
         history.push(ChatMessage::new(User, "next"));
-        provider.begin_turn(&TurnInput::new("instructions", history)).unwrap();
+        provider.begin_turn(&TurnInput::new("instructions", history.rows)).unwrap();
         let requests = node.generates.lock().unwrap();
         let first = requests[0].get("chat_messages").unwrap().as_arr().unwrap();
         let next = requests[1].get("chat_messages").unwrap().as_arr().unwrap();
@@ -2665,7 +2764,7 @@ mod tests {
         let findings = r#"{"findings":["review these findings"]}"#;
         let history = vec![ChatMessage::new(Assistant, &old), ChatMessage::new(Tool, "ok"),
             ChatMessage::new(Assistant, &refused), ChatMessage::new(Tool, "ERROR: invalid change"),
-            ChatMessage::new(Assistant, crate::local_llm::tool_call_markup("check.list", &[])), ChatMessage::new(Tool, findings),
+            ChatMessage::new(Assistant, crate::local_llm::tool_call_markup(crate::protocol::ChatFormat::ChatMl, "check.list", &[]).unwrap()), ChatMessage::new(Tool, findings),
             ChatMessage::new(Assistant, &working), ChatMessage::new(Tool, "ok")];
         let node = Scripted::default();
         node.job_errors.lock().unwrap().push_back(crate::llm_backend::overflow_message(9500, crate::llm_backend::DECODE_RESERVE, 8192).unwrap());
@@ -2724,6 +2823,84 @@ mod tests {
                 assert!(run.generates[1].to_json().contains("[trimmed superseded tool call:"));
                 assert!(matches!(run.events.last(), Some(ChatEvent::TurnDone { context_max: 4096, .. })));
             }
+        }
+    }
+
+    fn serving(model: &str) -> Scripted {
+        let models = format!(r#"{{"models":[{{"id":"{model}","domain":"chat","state":"loaded","available":true}}]}}"#);
+        Scripted { models: Some(json::parse(models.as_bytes()).unwrap()), ..Default::default() }
+    }
+
+    /// Without tools and reasoning a reply can only quote a call; with either it is markup.
+    #[test]
+    fn a_plain_reply_that_quotes_a_call_runs_nothing() {
+        let quoted = "Write <tool_call><function=f></tool_call> or <think>, then </think> to end.";
+        for (model, thinking) in [("gemma-4-e4b", None), ("gemma-4-e4b", Some(false)), ("qwen3.8-27b", Some(false))] {
+            let node = serving(model);
+            node.partials.lock().unwrap().push_back(("/job/j1".into(), quoted[..20].into()));
+            node.replies.lock().unwrap().extend([quoted.into(), "ok".into()]);
+            let run = scripted_proxy(node, HubChatConfig { thinking, ..scripted_config() }, Vec::new(), |chat| {
+                let mut events = scripted_line(chat, "how?");
+                events.extend(scripted_line(chat, "and then?"));
+                events
+            });
+            let said: String = run.events.iter().filter_map(|e| match e { ChatEvent::Delta(t) => Some(t.as_str()), _ => None }).collect();
+            assert_eq!(said, format!("{quoted}ok"), "{model}");
+            assert!(!run.events.iter().any(|e| matches!(e, ChatEvent::ToolCall { .. } | ChatEvent::Working(_) | ChatEvent::Failed(_))));
+            assert_eq!(run.events.iter().filter(|e| matches!(e, ChatEvent::TurnDone { tool_calls: 0, .. })).count(), 2);
+            assert_eq!(run.generates.len(), 2, "nothing was sent back to be written again");
+            assert_eq!(run.history[1].text, quoted);
+        }
+        // Instructions that only mention the tag declare no tools.
+        let quoted = "<tool_call><function=f></tool_call>";
+        let config = || HubChatConfig { system_prompt: "Explain the literal <tool_call> syntax".into(), ..scripted_config() };
+        let past = |uncalled: &[usize]| History {
+            rows: vec![
+                ChatMessage::new(ChatRole::User, "go"), ChatMessage::new(ChatRole::Assistant, proposal("a", "b")),
+                ChatMessage::new(ChatRole::Tool, "done"),
+            ],
+            uncalled: uncalled.iter().copied().collect(),
+        };
+        assert!(past(&[]).has_results() && !past(&[2]).has_results());
+        for (history, calls) in [(Vec::new(), 0), (past(&[]).rows, 1)] {
+            let node = serving("gemma-4-e4b");
+            node.replies.lock().unwrap().push_back(quoted.into());
+            let run = scripted_proxy(node, config(), history, |chat| scripted_line(chat, "how?"));
+            assert_eq!(run.events.iter().filter(|e| matches!(e, ChatEvent::ToolCall { .. })).count(), calls);
+            let said: String = run.events.iter().filter_map(|e| match e { ChatEvent::Delta(t) => Some(t.as_str()), _ => None }).collect();
+            assert_eq!(said, if calls == 0 { quoted } else { "" });
+        }
+        let call = r#"<tool_call>{"name":"os.launch","arguments":{"app":"viewer"}}</tool_call>"#;
+        let node = serving("gemma-4-e4b");
+        node.replies.lock().unwrap().push_back(call.into());
+        let run = scripted_proxy(node, HubChatConfig { tools: tools(), ..scripted_config() }, Vec::new(), |chat| scripted_line(chat, "go"));
+        assert!(matches!(run.events.last(), Some(ChatEvent::TurnDone { tool_calls: 1, .. })), "{:?}", run.events);
+    }
+
+    /// After trimming, Gemma 4 still learns which results answer a call it can see.
+    #[test]
+    fn gemma4_gets_the_results_of_trimmed_calls_as_notes() {
+        use ChatRole::{Assistant, Tool, User};
+        let old = "old content ".repeat(256);
+        let mut history = History::from(vec![
+            ChatMessage::new(User, "go"), ChatMessage::new(Assistant, format!("{}{}", proposal("a", &old), proposal("b", "live"))),
+            ChatMessage::new(Tool, "first"), ChatMessage::new(Tool, "second"),
+            ChatMessage::new(Assistant, proposal("a", "updated")), ChatMessage::new(Tool, "third"),
+        ]);
+        let mut mark = ProxyTurn { start: 0, uncalled: BTreeSet::new(), provider: FleetQwenChatProvider::new(Scripted::default(), Vec::new()).checkpoint(), elided: Vec::new(), stop: Arc::default() };
+        assert!(mark.shorten(&mut history, 101, 125));
+        for (model, roles) in [
+            ("gemma-4-e4b", ["user", "assistant", "tool_note", "tool", "assistant", "tool"]),
+            ("qwen3.8-27b", ["user", "assistant", "user", "user", "assistant", "user"]),
+        ] {
+            let node = serving(model);
+            let mut provider = FleetQwenChatProvider::new(node.clone(), vec!["http://192.0.2.1:8123".into()]);
+            provider.set_uncalled(&history.uncalled);
+            provider.begin_turn(&TurnInput::new("", history.rows.clone())).unwrap();
+            let sent = node.generates.lock().unwrap();
+            let rows = sent[0].get("chat_messages").unwrap().as_arr().unwrap();
+            let sent: Vec<_> = rows.iter().map(|row| row.get("role").unwrap().as_str().unwrap()).collect();
+            assert_eq!(sent, roles, "{model}");
         }
     }
 
@@ -3059,7 +3236,7 @@ mod tests {
         let (queue, input) = channel();
         queue.send(WorkerMsg::UserTurn("refused before routing".into(), stops.for_line())).unwrap();
         let mut pending = VecDeque::new();
-        let retry = after_election_failure(&stops.current(), &mut pending, &input, &mut Vec::new(), &mut Vec::new(),
+        let retry = after_election_failure(&stops.current(), &mut pending, &input, &mut Vec::new(), &mut History::default(),
             &AtomicU64::new(0), &Mutex::default(), &|event| {
             assert!(matches!(event, ChatEvent::Failed(_)), "a failed election must report the refusal");
             queue.send(WorkerMsg::UserTurn("try again".into(), stops.for_line())).unwrap();

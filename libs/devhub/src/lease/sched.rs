@@ -50,6 +50,7 @@
 use super::runner::{RunLane, VmGpu};
 use super::{Caps, Cost, CostClass, Kind, Pin, Priority, Role, Src};
 use crate::proto::{hub_record, Record, Sev};
+use makepad_compact_str::CompactStr;
 use makepad_remote::json_str;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -419,7 +420,9 @@ const STICKY_BONUS: f64 = 0.5;
 /// warms for the lane. Warmth only breaks ties between boxes with room; it never makes a hotspot.
 const WARM_BUSY: f64 = 0.75;
 /// a lease's wait for a box that holds its dev JIT ([`Sched::jit_box`])
-pub(super) const JIT_WAIT: &str = "holds its dev JIT";
+pub(super) const JIT_WAIT: &str = "holds its dev Relax build";
+/// [`JIT_WAIT`] in the ledger rows of older hubs.
+pub(super) const OLD_JIT_WAIT: &str = "holds its dev JIT";
 /// Placement score bonus of a node whose tree already holds the lease's commits.
 const TREE_BONUS: f64 = 2.0;
 /// Running leases per lane and kind within the lane's cap. Past it a lease is work-conserving
@@ -530,7 +533,7 @@ fn buildish(kind: Kind) -> bool {
 
 /// A dropped ask's lane, agent, kind, box, class as asked (empty when it names no command),
 /// a tests shard's run revision, and the job that owns the ask, if any.
-type WorkKey = (String, Option<String>, Kind, Option<String>, String, Option<String>, Option<String>);
+type WorkKey = (CompactStr, Option<CompactStr>, Kind, Option<String>, CompactStr, Option<String>, Option<CompactStr>);
 
 /// A lease request (the `lease` service's JSON line). `cores` and `ram_gb` override the
 /// kind's default reservation; `whole` excludes other write leases and holds the node while
@@ -540,7 +543,7 @@ pub struct Req {
     /// Where the holder or the master copies this lease's $DEVHUB_KEEP before teardown.
     pub keep_dir: Option<String>,
     pub exec_profile: Option<super::argv::ExecProfile>,
-    pub lane: String,
+    pub lane: CompactStr,
     /// A warm lease uses this lane's native tree and target, but keeps its own accounting lane.
     pub warms: Option<String>,
     /// The lane that asked a lease that leases under a lane of its own: a live test session
@@ -602,9 +605,12 @@ pub struct Req {
     /// charge below it, and a box that could never give it that much never takes it.
     pub ram_floor_gb: Option<f64>,
     pub whole: bool,
-    pub class: String,
+    pub class: CompactStr,
     /// Full argv classification, when known; classes may omit timing-output flags.
     pub plain_test: Option<bool>,
+    /// Why its command runs only in a process of its own ([`Self::needs_process`]): MakepadOS
+    /// runs it in a Linux VM, never as a domain of its resident JIT.
+    pub process: Option<String>,
     /// A Windows box runs it: a plain cargo build, check, clippy or test of packages checked on
     /// Windows, selecting none of their gaps there ([`super::native::on_windows`]). Only such work,
     /// and work that names the box or asks for Windows, goes to one.
@@ -618,7 +624,7 @@ pub struct Req {
     /// `--series <name>`: why it names its box ([`Self::node`]): a series compared on that one box
     /// (AGENTS.md: a series compared across leases names its box). Its pinned wait is never asked
     /// to unpin ([`Sched::say_pinned`]); its queue line names the series.
-    pub series: Option<String>,
+    pub series: Option<CompactStr>,
     /// `--pin-why "<reason>"`: why the lease names its box, any other reason than a series (its
     /// files are in that box's home, say). Its pinned wait is never asked to unpin either
     /// ([`Sched::say_pinned`]): a lease reading files in one Mac's home was told every wait that the
@@ -641,12 +647,12 @@ pub struct Req {
     /// the lane's repo on the master (rev lookup, recovered work)
     pub repo_dir: Option<String>,
     /// Tree inspect leases: the existing JIT pid or app.
-    pub jit: Option<String>,
+    pub jit: Option<CompactStr>,
     /// Runnable leases: the explicit loader content id from --jit.
-    pub loader: Option<String>,
+    pub loader: Option<CompactStr>,
     /// `--for <node>`: the `-C target-cpu` that box reports ([`super::Caps::cpu_target`]); its
     /// builds take it in place of `native`, in a target dir of their own.
-    pub cpu_target: Option<String>,
+    pub cpu_target: Option<CompactStr>,
     /// Overlay leases: the dev JIT ids their pin selects (one per compiler the nodes report),
     /// set by their client (or the master at intake); placement only, never sent to a node.
     pub hint: Vec<String>,
@@ -695,9 +701,9 @@ pub struct Req {
     /// ([`Sched::timed_coming`])
     pub then_timed: Option<Vec<(String, String)>>,
     /// the agent behind the lane (`DEVHUB_AGENT`): what the panel shows and `evict` can name
-    pub agent: Option<String>,
+    pub agent: Option<CompactStr>,
     /// The job that asked for or adopted this lease. Its place passes only to that job.
-    pub job: Option<String>,
+    pub job: Option<CompactStr>,
 }
 
 /// A set's `<name>/<members>` ([`Req::set`]): its name and member count, or None when it is not one.
@@ -709,7 +715,7 @@ pub fn parse_set(set: &str) -> Option<(&str, usize)> {
 
 // A key is never removed while a persisted lease may carry it.
 pub(crate) const REQ_KEYS: &[&str] = &[
-    "exec_profile", "lane", "warms", "for_lane", "joins", "set", "series", "pin_why", "avoid", "lost_on", "plain_test", "windows", "targets", "kind", "gpu", "untimed",
+    "exec_profile", "lane", "warms", "for_lane", "joins", "set", "series", "pin_why", "avoid", "lost_on", "plain_test", "process", "windows", "targets", "kind", "gpu", "untimed",
     "src", "live", "cost", "cost_asked", "est_min", "rounds", "yields", "patched", "cores", "cores_default",
     "ram_gb", "ram_floor_gb", "whole", "class", "node", "needs",
     "prio", "priority", "rev", "repo_dir", "jit", "loader",
@@ -997,8 +1003,16 @@ impl Req {
         self.exec_profile = super::argv::ExecProfile::of(argv);
         if !self.class.starts_with("native:") && super::loaders::cargo_run_args(argv)
             .is_some_and(|args| Self::native_options(args.iter().map(String::as_str))) {
-            self.class = format!("native:{}", self.class);
+            self.class = format!("native:{}", self.class).into();
         }
+        // (an empty command is a lease whose holder runs its commands later)
+        if let Some(why) = (!argv.is_empty()).then(|| super::domain::refusal(argv)).flatten() { self.needs_process(why); }
+    }
+
+    /// Keeps the lease off a resident JIT's domains. Said only where its class reads as a domain's
+    /// ([`Self::run_lane`]): a master that predates the field refuses a request that names it.
+    pub fn needs_process(&mut self, why: impl Into<String>) {
+        if self.jit_class() { self.process.get_or_insert(why.into()); }
     }
 
     pub fn run_options(&mut self, src: Src, cost: Option<CostClass>, est_min: Option<f64>, class: &str, argv: &[String]) {
@@ -1010,7 +1024,7 @@ impl Req {
             Some(args) => plain_test(std::iter::once("makepad").chain(args.iter().map(String::as_str))),
             None => plain_test(super::loaders::command_of(argv).iter().map(String::as_str)),
         });
-        self.class = if class.is_empty() { super::run_class(&self.lane, self.kind, argv) } else { class.to_string() };
+        self.class = if class.is_empty() { super::run_class(&self.lane, self.kind, argv).into() } else { class.into() };
         self.command_profile(argv);
         // a run that changes its box's toolchain has the box to itself ([`super::argv::changes_toolchain`])
         self.whole |= super::argv::changes_toolchain(argv).is_some();
@@ -1025,7 +1039,7 @@ impl Req {
 
     fn work_key_with_class(&self, asked_class: &str) -> WorkKey {
         let run = if self.tests_shard() { self.rev.clone() } else { None };
-        (self.lane.clone(), self.agent.clone(), self.kind, self.node.clone(), asked_class.to_string(), run, self.job.clone())
+        (self.lane.clone(), self.agent.clone(), self.kind, self.node.clone(), asked_class.into(), run, self.job.clone())
     }
 
     /// What the run declared it takes (`--est-min`).
@@ -1068,9 +1082,16 @@ impl Req {
         if program == "makepad" { words.next() } else { None }
     }
 
-    /// Only known JIT commands run in the resident image. The class of an ordinary command
-    /// starts with its kind and program (`run_class`), while devhub tests and checks name the
-    /// package directly. A manual lease on MakepadOS can supply its command at lease-run.
+    /// Whether its class names a JIT command. The class of an ordinary command starts with its
+    /// kind and program (`run_class`), while devhub tests and checks name the package directly.
+    fn jit_class(&self) -> bool {
+        matches!(self.makepad_verb(), Some("check" | "test" | "run"))
+            || (self.live && !self.class.split_whitespace().any(|w| matches!(w, "cargo" | "rustc" | "sh" | "bash")))
+            || self.live_test_run() || self.test_run() || self.class.starts_with("check:") || self.class.starts_with("check-tests:")
+    }
+
+    /// Only known JIT commands run in the resident image, and of those the ones a domain can run
+    /// ([`Self::process`]). A manual lease on MakepadOS can supply its command at lease-run.
     fn run_lane(&self, c: &Caps) -> RunLane {
         if !is_makepados(c) || !self.set_up_on_node() { return RunLane::Process; }
         if self.needs.iter().any(|(k, v)| match k.as_str() {
@@ -1079,15 +1100,14 @@ impl Req {
             "os" => v.eq_ignore_ascii_case("linux"),
             "vm" | "vulkan" => !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false"),
             _ => false,
-        }) || self.class.starts_with("native:") || !self.own_jit.is_empty() || self.loader.as_deref().is_some_and(|id| !id.is_empty()) {
+        }) || self.process.is_some() || self.class.starts_with("native:") || !self.own_jit.is_empty() || self.loader.as_deref().is_some_and(|id| !id.is_empty()) {
             return RunLane::Vm;
         }
         if Self::native_options(self.class.split_whitespace()) {
             return RunLane::Vm;
         }
-        let jit = matches!(self.makepad_verb(), Some("check" | "test" | "run"));
         let manual = self.class.is_empty() && (self.kind == Kind::Gpu || self.node.is_some() || self.needs.iter().any(|(k, v)| k == "os" && v.eq_ignore_ascii_case("makepados")));
-        if jit || (self.live && !self.class.split_whitespace().any(|w| matches!(w, "cargo" | "rustc" | "sh" | "bash"))) || self.live_test_run() || self.test_run() || self.class.starts_with("check:") || manual {
+        if self.jit_class() || manual {
             RunLane::Domain
         } else {
             RunLane::Vm
@@ -1113,9 +1133,10 @@ impl Req {
                 Err("a Linux VM job without an arch runs on x86_64 (name this guest with --needs arch=aarch64)")
             }
             RunLane::Vm => {
+                guest_memory_gb(c)?;
                 if c.vm_pool.as_ref().is_some_and(|p| p.slots == 0 || c.vm_cores == 0
-                    || !c.vm_ram_gb.is_finite() || c.vm_ram_gb <= 0.0
-                    || !p.reserve_gb.is_finite() || p.reserve_gb < c.vm_ram_gb) {
+                    || c.vm_ram_gb <= 0.0
+                    || !p.reserve(self.vm_gpu()).is_finite() || p.reserve(self.vm_gpu()) < c.vm_ram_gb) {
                     return Err("no usable Linux VM capacity");
                 }
                 match self.vm_gpu() {
@@ -1140,7 +1161,7 @@ impl Req {
         }
     }
 
-    fn meets_needs(&self, c: &Caps) -> bool {
+    pub(crate) fn meets_needs(&self, c: &Caps) -> bool {
         self.check_platform(c).is_ok() && self.needs.iter().all(|(k, v)| self.meets_need(c, k, v))
     }
 
@@ -1165,7 +1186,7 @@ impl Req {
     }
 
     fn usable_ram(&self, c: &Caps, host: f64) -> f64 {
-        if c.vm_ram_gb > 0.0 && self.vm_on(c).is_some() { host.min(c.vm_ram_gb) } else { host }
+        if c.vm_ram_gb > 0.0 && self.vm_on(c).is_some() { guest_memory_gb(c).unwrap_or(0.0) } else { host }
     }
 
     fn meets_need(&self, c: &Caps, key: &str, value: &str) -> bool {
@@ -1314,7 +1335,7 @@ impl Req {
     }
 
     pub fn new(lane: &str, kind: Kind) -> Req {
-        Req { keep_dir: None, exec_profile: None, lane: makepad_devhub_conf::lane_name(lane), warms: None, for_lane: None, joins: None, set: None, kind, gpu: false, untimed: false, src: Src::Tree, live: false, cost: CostClass::default_for(kind), cost_asked: false, est_min: None, rounds: None, yields: false, patched: false, cores: None, cores_default: false, ram_gb: None, ram_floor_gb: None, whole: false, class: String::new(), plain_test: None, windows: false, targets: Vec::new(), node: None, series: None, pin_why: None, avoid: Vec::new(), lost_on: Vec::new(), needs: Vec::new(), since_ms: None, place_ms: None, run_ms: None, then_timed: None, prio: DEFAULT_PRIO, priority: Priority::Background, rev: None, repo_dir: None, jit: None, loader: None, cpu_target: None, hint: Vec::new(), tree_jit: Vec::new(), own_jit: Vec::new(), holder: None, master: false, hand_in: false, look: false, agent: None, job: None }
+        Req { keep_dir: None, exec_profile: None, lane: makepad_devhub_conf::lane_name(lane).into(), warms: None, for_lane: None, joins: None, set: None, kind, gpu: false, untimed: false, src: Src::Tree, live: false, cost: CostClass::default_for(kind), cost_asked: false, est_min: None, rounds: None, yields: false, patched: false, cores: None, cores_default: false, ram_gb: None, ram_floor_gb: None, whole: false, class: CompactStr::new(), plain_test: None, process: None, windows: false, targets: Vec::new(), node: None, series: None, pin_why: None, avoid: Vec::new(), lost_on: Vec::new(), needs: Vec::new(), since_ms: None, place_ms: None, run_ms: None, then_timed: None, prio: DEFAULT_PRIO, priority: Priority::Background, rev: None, repo_dir: None, jit: None, loader: None, cpu_target: None, hint: Vec::new(), tree_jit: Vec::new(), own_jit: Vec::new(), holder: None, master: false, hand_in: false, look: false, agent: None, job: None }
     }
 
     /// Where the lease may run, from a lease's placement flags as text (`--node`, `--needs`,
@@ -1325,7 +1346,7 @@ impl Req {
         self.node = given(node);
         self.needs = parse_needs(needs);
         self.avoid = avoid_list(avoid);
-        self.series = given(series);
+        self.series = given(series).map(Into::into);
         self.pin_why = given(pin_why);
     }
 
@@ -1341,7 +1362,7 @@ impl Req {
     }
 
     pub fn to_json(&self) -> String {
-        let opt = |o: &Option<String>| o.as_deref().map_or("null".to_string(), json_str);
+        fn opt(o: &Option<impl AsRef<str>>) -> String { o.as_ref().map_or("null".to_string(), |t| json_str(t.as_ref())) }
         let needs: Vec<String> = self.needs.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();
         let job = self.job.as_deref().map_or(String::new(), |id| format!(",\"job\":{}", json_str(id)));
         let keep = self.keep_dir.as_deref().map_or(String::new(), |p| format!(",\"keep_dir\":{}", json_str(p)));
@@ -1367,6 +1388,7 @@ impl Req {
         let own_jit = match self.place_ms { Some(t) => format!("{own_jit},\"place_ms\":{t}"), None => own_jit };
         let own_jit = match self.run_ms { Some(t) => format!("{own_jit},\"run_ms\":{t}"), None => own_jit };
         let own_jit = if self.look { format!("{own_jit},\"look\":true") } else { own_jit };
+        let own_jit = match &self.process { Some(why) => format!("{own_jit},\"process\":{}", json_str(why)), None => own_jit };
         let own_jit = match &self.then_timed {
             Some(needs) => format!("{own_jit},\"then_timed\":{}", json_str(&needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(","))),
             None => own_jit,
@@ -1410,9 +1432,9 @@ impl Req {
                 return Err(format!("this master predates the lease field `{k}`: it reads only the fields it knows (it restarts for its update within minutes; ask again then)"));
             }
         }
-        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_string);
-        let lane = s("lane").map(|l| makepad_devhub_conf::lane_name(&l)).filter(|l| makepad_devhub_conf::valid_name(l)).ok_or("a lease needs a lane (a-z 0-9 - _)")?;
-        let kind = s("kind").and_then(|k| Kind::parse(&k)).ok_or("unknown lease kind")?;
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty());
+        let lane = s("lane").map(makepad_devhub_conf::lane_name).filter(|l| makepad_devhub_conf::valid_name(l)).ok_or("a lease needs a lane (a-z 0-9 - _)")?;
+        let kind = s("kind").and_then(Kind::parse).ok_or("unknown lease kind")?;
         let mut r = Req::new(&lane, kind);
         if let Some(value) = v.get("keep_dir") {
             let p = value.as_str().ok_or("keep_dir must be a path string")?;
@@ -1427,9 +1449,9 @@ impl Req {
         r.for_lane = v.get("for_lane").filter(|v| !v.is_null()).map(|v| v.as_str().map(makepad_devhub_conf::lane_name).filter(|l| makepad_devhub_conf::valid_name(l)).ok_or("for_lane needs a lane (a-z 0-9 - _)")).transpose()?;
         r.joins = v.get("joins").filter(|v| !v.is_null()).map(|v| v.as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).map(str::to_string).ok_or("joins needs a lease id")).transpose()?;
         r.set = v.get("set").filter(|v| !v.is_null()).map(|v| v.as_str().filter(|set| parse_set(set).is_some()).map(str::to_string).ok_or("set needs <name>/<members>: a name (a-z 0-9 - _) and a count of 1 or more")).transpose()?;
-        r.src = s("src").map(|s| Src::parse(&s).ok_or("src is tree or overlay")).transpose()?.unwrap_or(Src::Tree);
+        r.src = s("src").map(|s| Src::parse(s).ok_or("src is tree or overlay")).transpose()?.unwrap_or(Src::Tree);
         r.live = v.get("live").and_then(|v| v.as_bool()).unwrap_or(false);
-        r.cost = s("cost").map(|s| CostClass::parse(&s).ok_or("cost is small, medium or large")).transpose()?.unwrap_or(r.cost);
+        r.cost = s("cost").map(|s| CostClass::parse(s).ok_or("cost is small, medium or large")).transpose()?.unwrap_or(r.cost);
         r.cost_asked = v.get("cost_asked").and_then(|v| v.as_bool()).unwrap_or_else(|| s("cost").is_some());
         r.est_min = v.get("est_min").filter(|v| !v.is_null()).map(|v| super::num(v).filter(|m| m.is_finite() && *m >= 0.0).ok_or("est_min is a nonnegative number")).transpose()?;
         r.rounds = v.get("rounds").filter(|v| !v.is_null()).map(|v| super::num(v).filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= u32::MAX as f64).map(|n| n as u32).ok_or("rounds is a positive whole number")).transpose()?;
@@ -1439,30 +1461,31 @@ impl Req {
         r.ram_gb = v.get("ram_gb").filter(|v| !v.is_null()).map(|v| super::num(v).filter(|n| n.is_finite() && *n > 0.0).ok_or("ram_gb is a positive number")).transpose()?;
         r.ram_floor_gb = v.get("ram_floor_gb").filter(|v| !v.is_null()).map(|v| super::num(v).filter(|n| n.is_finite() && *n > 0.0).ok_or("ram_floor_gb is a positive number")).transpose()?;
         r.whole = v.get("whole").and_then(|v| v.as_bool()).unwrap_or(false);
-        r.class = s("class").unwrap_or_default();
+        r.class = s("class").unwrap_or_default().into();
         r.plain_test = v.get("plain_test").and_then(|v| v.as_bool());
+        r.process = s("process").map(Into::into);
         r.windows = v.get("windows").and_then(|v| v.as_bool()).unwrap_or(false);
         r.targets = v.get("targets").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
-        r.priority = s("priority").map(|s| Priority::parse(&s).ok_or("priority is interactive or background")).transpose()?.unwrap_or_default();
-        r.node = s("node");
-        r.series = s("series");
-        r.pin_why = s("pin_why");
-        r.avoid = s("avoid").map(|a| avoid_list(&a)).unwrap_or_default();
-        r.lost_on = s("lost_on").map(|a| avoid_list(&a)).unwrap_or_default();
+        r.priority = s("priority").map(|s| Priority::parse(s).ok_or("priority is interactive or background")).transpose()?.unwrap_or_default();
+        r.node = s("node").map(Into::into);
+        r.series = s("series").map(Into::into);
+        r.pin_why = s("pin_why").map(Into::into);
+        r.avoid = s("avoid").map(avoid_list).unwrap_or_default();
+        r.lost_on = s("lost_on").map(avoid_list).unwrap_or_default();
         r.check_series()?;
         r.prio = v.get("prio").and_then(super::num).map_or(DEFAULT_PRIO, |p| p as i32);
-        r.rev = s("rev");
-        r.repo_dir = s("repo_dir");
-        r.jit = s("jit");
-        r.loader = s("loader");
-        r.cpu_target = s("cpu_target").map(|t| if super::valid_cpu_target(&t) { Ok(t) } else { Err(format!("cpu_target `{t}` is not a CPU name")) }).transpose()?;
+        r.rev = s("rev").map(Into::into);
+        r.repo_dir = s("repo_dir").map(Into::into);
+        r.jit = s("jit").map(Into::into);
+        r.loader = s("loader").map(Into::into);
+        r.cpu_target = s("cpu_target").map(|t| if super::valid_cpu_target(t) { Ok(t.into()) } else { Err(format!("cpu_target `{t}` is not a CPU name")) }).transpose()?;
         r.hint = v.get("hint").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str()).map(str::to_string).collect();
         r.tree_jit = v.get("tree_jit").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str()).map(str::to_string).collect();
         r.own_jit = v.get("own_jit").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str()).map(str::to_string).collect();
-        r.agent = s("agent").filter(|a| makepad_devhub_conf::valid_name(a));
+        r.agent = s("agent").filter(|a| makepad_devhub_conf::valid_name(a)).map(Into::into);
         if let Some(value) = v.get("job").filter(|v| !v.is_null()) {
             let id = value.as_str().filter(|id| id.strip_prefix('J').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
-            r.job = Some(id.ok_or("job needs a J-number")?.to_string());
+            r.job = Some(id.ok_or("job needs a J-number")?.into());
         }
         r.holder = v.get("holder").and_then(super::num).map(|p| p as u32).filter(|p| *p > 1);
         r.master = v.get("master").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1490,10 +1513,32 @@ impl Req {
         }
         if kind == Kind::Inspect && r.src == Src::Tree && (r.node.is_none() || r.jit.is_none()) {
             // `--jit` is a run's JIT loader key, not the app: lanes took it for one (11-07)
-            return Err("an inspect lease is taken by `makepad devhub inspect <node>/<pid|app> <cmd...>` (a grab too: `grab out=<file>` saves it here); `--jit` is a run's JIT loader key, not the app".into());
+            return Err("an inspect lease is taken by `makepad devhub inspect <node>/<pid|app> <cmd...>` (a grab too: `grab out=<file>` saves it here); `--jit` is a run's Relax build loader key, not the app".into());
         }
         Ok(r)
     }
+}
+
+/// What a MakepadOS node runs leases in, as `devhub nodes` and the panel say it: its JIT's domains,
+/// and its Linux VM with its room or why it has none. Empty on any other box.
+pub fn runners_said(c: &Caps) -> Vec<String> {
+    if !is_makepados(c) { return Vec::new(); }
+    let mut said = Vec::new();
+    if c.has("domain-runs") { said.push("MakepadOS Relax domains (check, test, run, live)".to_string()); }
+    if !linux_vm(c) {
+        said.push(format!("no Linux VM{}: native, cargo and shell work goes to another box", if c.no_vm.is_empty() { String::new() } else { format!(" ({})", c.no_vm) }));
+    } else if let Some(pool) = c.vm_pool {
+        let ready = |gpu| if pool.ready(gpu) { "ready" } else { "not ready" };
+        let memory = if c.vm_swap_gb > 0.0 {
+            format!("{:.2} GB RAM + {:.2} GB swap", c.vm_ram_gb, c.vm_swap_gb)
+        } else { format!("{:.2} GB each", c.vm_ram_gb) };
+        let mut vm = format!("Linux VM {} CPU slot{}, {} vCPU, {memory} ({:.2} GB reserved), CPU {}",
+            pool.slots, if pool.slots == 1 { "" } else { "s" }, c.vm_cores, pool.reserve_gb, ready(VmGpu::None));
+        if pool.venus { vm.push_str(&format!(", Venus {}", ready(VmGpu::Venus))); }
+        if pool.exclusive { vm.push_str(&format!(", exclusive PCI {}", ready(VmGpu::Exclusive))); }
+        said.push(vm);
+    }
+    said
 }
 
 /// A pass/fail test invocation with no requested timing output or benchmark mode.
@@ -1610,8 +1655,14 @@ fn own_session_line(h: &Lease) -> String {
 /// 21 others peaked at 2.2-4.6 GB, and waited 79 min for its box (L1215812, 11-16); a real
 /// spike meets the box's own measure at the grant ([`Sched::fits`]).
 fn ram_p90(peaks: &VecDeque<f64>) -> f64 {
-    let mut sorted: Vec<f64> = peaks.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
+    // (a kept list fits the stack: weighing a lease allocates nothing)
+    let (mut kept, mut longer) = ([0.0; RAM_PEAKS_KEPT], Vec::new());
+    let sorted = match kept.get_mut(..peaks.len()) {
+        Some(sorted) => sorted,
+        None => { longer.resize(peaks.len(), 0.0); &mut longer[..] }
+    };
+    for (at, peak) in sorted.iter_mut().zip(peaks) { *at = *peak; }
+    sorted.sort_unstable_by(f64::total_cmp);
     sorted.get((sorted.len() * 9).div_ceil(10).saturating_sub(1)).copied().unwrap_or(0.0)
 }
 
@@ -1647,7 +1698,7 @@ fn guess_ms(cost: CostClass) -> u64 {
 /// The evidence used at placement; retained with the grant. `Scaled`: a set check's class never
 /// measured itself, its run its packages' count times the per-package measure of set checks
 /// ([`Sched::set_estimate`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CostSource { Measured(u64), Scaled(u64), Asked, Kind }
 
 /// The label of [`CostSource::Scaled`], as a lease row says it and a restart reads it back.
@@ -1693,7 +1744,7 @@ pub struct Lease {
     pub req: Req,
     /// The class the ask named, for its kept place ([`Self::work_key`]). Its run can later
     /// update `req.class` to the class used for measurement ([`super::lease_class`]).
-    asked_class: String,
+    asked_class: CompactStr,
     pub state: State,
     pub node: Option<String>,
     /// Native tree presence before this grant; setup must not turn a cold estimate warm.
@@ -1763,6 +1814,8 @@ pub struct Lease {
     git_ship: Option<std::sync::Arc<std::sync::OnceLock<Result<(), String>>>>,
     /// what the node says it runs, its work dir and disk use (`lease-beat` info)
     pub info: String,
+    /// `info` names a command that runs
+    info_running: bool,
     /// the RAM its live runs hold now, as its node measures it (`lease-beat` info `held_mb`): a
     /// scoped run's anonymous and shared memory, on macOS the footprint
     ram_held_gb: Option<f64>,
@@ -1939,7 +1992,7 @@ impl Lease {
 
     /// The holder's view: one JSON line (the `lease` and `beat` answers).
     pub fn state_line(&self, now: u64, addr: &str) -> String {
-        let opt = |o: &Option<String>| o.as_deref().map_or("null".to_string(), json_str);
+        fn opt(o: &Option<impl AsRef<str>>) -> String { o.as_ref().map_or("null".to_string(), |t| json_str(t.as_ref())) }
         let how = match &self.state {
             State::Ended(h) => json_str(h),
             _ => "null".into(),
@@ -1984,9 +2037,13 @@ impl Lease {
         )
     }
 
+    /// (not ranked yet: the moments before its first tick go to the reason that tick gives it)
+    fn queue_sample_due(&self, now: u64) -> bool {
+        self.state == State::Queued && now > self.queue_sample_ms && !self.reason.is_empty()
+    }
+
     fn sample_queue(&mut self, now: u64) {
-        // (not ranked yet: the moments before its first tick go to the reason that tick gives it)
-        if self.state == State::Queued && now > self.queue_sample_ms && !self.reason.is_empty() {
+        if self.queue_sample_due(now) {
             let key = super::prof::blocker(&self.reason);
             let (same, on): (Vec<_>, Vec<_>) = self.queue_boxes.iter().cloned().partition(|(_, k)| *k == key);
             let same: Vec<String> = same.into_iter().map(|(b, _)| b).collect();
@@ -2060,7 +2117,7 @@ impl Lease {
         req.priority = self.priority;
         if req.class.is_empty() {
             if let Ok(v) = makepad_strict_json::parse(self.info.as_bytes()) {
-                req.class = v.get("class").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                req.class = v.get("class").and_then(|v| v.as_str()).unwrap_or("").into();
             }
         }
         let how = match &self.state {
@@ -2292,7 +2349,7 @@ impl Lat {
 #[derive(Clone, Debug, Default)]
 pub struct NodeView {
     pub name: String,
-    pub addr: String,
+    pub addr: CompactStr,
     pub up: bool,
     pub dev: bool,
     /// the user switched it (else the role's default)
@@ -2416,13 +2473,7 @@ impl NodeView {
         }
         if is_makepados(c) {
             if !c.shared_gpu.is_empty() { s.push_str(&format!(" \u{b7} shared GPU {}", c.shared_gpu)); }
-            if let Some(pool) = c.vm_pool.filter(|_| linux_vm(c)) {
-                let ready = |gpu| if pool.ready(gpu) { "ready" } else { "not ready" };
-                s.push_str(&format!(" \u{b7} Linux VM {} CPU slot{}, {} vCPU, {:.2} GB each ({:.2} GB reserved), CPU {}",
-                    pool.slots, if pool.slots == 1 { "" } else { "s" }, c.vm_cores, c.vm_ram_gb, pool.reserve_gb, ready(VmGpu::None)));
-                if pool.venus { s.push_str(&format!(", Venus {}", ready(VmGpu::Venus))); }
-                if pool.exclusive { s.push_str(&format!(", exclusive PCI {}", ready(VmGpu::Exclusive))); }
-            }
+            for part in runners_said(c) { s.push_str(&format!(" \u{b7} {part}")); }
         }
         if let Some((p, ch)) = c.battery {
             s.push_str(&format!(" \u{b7} battery {p}%{}", if ch { " charging" } else { "" }));
@@ -2442,7 +2493,7 @@ impl NodeView {
             s.push_str(&format!(" \u{b7} no display ({}): no screen or gui lease", c.wm_dark));
         }
         if let Some(store) = &c.jit_store {
-            s.push_str(&format!(" \u{b7} JIT ids [{}], {} hits, {} misses, {} builds today (UTC)", store.ids.join(", "), store.hits, store.misses, store.builds_today));
+            s.push_str(&format!(" \u{b7} Relax ids [{}], {} hits, {} misses, {} builds today (UTC)", store.ids.join(", "), store.hits, store.misses, store.builds_today));
         }
         if let Some(d) = c.desk_link.as_ref().filter(|d| d.on) {
             s.push_str(&if d.port > 0 { format!(" \u{b7} desk link :{}", d.port) } else { " \u{b7} desk link waiting".to_string() });
@@ -2546,7 +2597,7 @@ impl NodeView {
         let n = |k: &str| v.get(k).and_then(super::num).unwrap_or(0.0) as usize;
         Some(NodeView {
             name: s("node")?,
-            addr: s("addr").unwrap_or_default(),
+            addr: v.get("addr").and_then(Value::as_str).unwrap_or_default().into(),
             up: b("up"),
             dev: b("dev"),
             dev_set: b("dev_set"),
@@ -2604,6 +2655,137 @@ impl Place {
 #[derive(Clone, Debug)]
 struct Hold {
     id: String,
+    until: u64,
+}
+
+/// A measure's key as its map's lookups borrow it: a lookup builds no `String`. The maps own their
+/// keys as tuples of `String`s, which hash and compare as the views of them do.
+trait NameKey {
+    fn view(&self) -> KeyView<'_>;
+}
+
+#[derive(PartialEq, Eq)]
+struct KeyView<'a> {
+    /// the key's texts in order; the ones past its last are empty
+    names: [&'a str; 4],
+    len: usize,
+    rest: KeyRest,
+}
+
+#[derive(PartialEq, Eq)]
+enum KeyRest { None, Flag(bool), Flags(bool, bool), At(u64), Runner(RunLane) }
+
+impl std::hash::Hash for KeyView<'_> {
+    /// As the owned tuple's derived hash: each field in turn.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for name in &self.names[..self.len] { name.hash(state); }
+        match self.rest {
+            KeyRest::None => {}
+            KeyRest::Flag(a) => a.hash(state),
+            KeyRest::Flags(a, b) => { a.hash(state); b.hash(state); }
+            KeyRest::At(t) => t.hash(state),
+            KeyRest::Runner(r) => r.hash(state),
+        }
+    }
+}
+
+impl std::hash::Hash for dyn NameKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.view().hash(state); }
+}
+impl PartialEq for dyn NameKey + '_ {
+    fn eq(&self, other: &Self) -> bool { self.view() == other.view() }
+}
+impl Eq for dyn NameKey + '_ {}
+
+/// `key` for a lookup in a map keyed by its owned tuple.
+fn by<'a>(key: &'a (dyn NameKey + 'a)) -> &'a (dyn NameKey + 'a) { key }
+
+macro_rules! name_keys {
+    ($($owned:ty, $borrowed:ty: |$k:ident| [$($name:expr),*], $rest:expr;)*) => {$(
+        impl NameKey for $owned {
+            fn view(&self) -> KeyView<'_> { let $k = self; key_view(&[$(&$name),*], $rest) }
+        }
+        impl NameKey for $borrowed {
+            fn view(&self) -> KeyView<'_> { let $k = self; key_view(&[$(&$name),*], $rest) }
+        }
+        impl<'a> std::borrow::Borrow<dyn NameKey + 'a> for $owned {
+            fn borrow(&self) -> &(dyn NameKey + 'a) { self }
+        }
+    )*};
+}
+
+fn key_view<'a>(texts: &[&'a str], rest: KeyRest) -> KeyView<'a> {
+    let mut names = [""; 4];
+    names[..texts.len()].copy_from_slice(texts);
+    KeyView { names, len: texts.len(), rest }
+}
+
+name_keys! {
+    (String, String), (&str, &str): |k| [k.0, k.1], KeyRest::None;
+    (String, String, String), (&str, &str, &str): |k| [k.0, k.1, k.2], KeyRest::None;
+    (String, String, String, String), (&str, &str, &str, &str): |k| [k.0, k.1, k.2, k.3], KeyRest::None;
+    (String, bool), (&str, bool): |k| [k.0], KeyRest::Flag(k.1);
+    (String, String, bool), (&str, &str, bool): |k| [k.0, k.1], KeyRest::Flag(k.2);
+    (String, String, String, bool), (&str, &str, &str, bool): |k| [k.0, k.1, k.2], KeyRest::Flag(k.3);
+    (String, String, String, String, bool), (&str, &str, &str, &str, bool): |k| [k.0, k.1, k.2, k.3], KeyRest::Flag(k.4);
+    (String, bool, bool), (&str, bool, bool): |k| [k.0], KeyRest::Flags(k.1, k.2);
+    (String, u64), (&str, u64): |k| [k.0], KeyRest::At(k.1);
+    (String, RunLane), (&str, RunLane): |k| [k.0], KeyRest::Runner(k.1);
+}
+
+// (a cost class's word is static in its map's key)
+impl NameKey for (String, &'static str) {
+    fn view(&self) -> KeyView<'_> { key_view(&[&self.0, self.1], KeyRest::None) }
+}
+impl<'a> std::borrow::Borrow<dyn NameKey + 'a> for (String, &'static str) {
+    fn borrow(&self) -> &(dyn NameKey + 'a) { self }
+}
+
+/// A part of the live set ([`Sched::live_lines`]) that counts its writes: every mutable borrow is
+/// one, whatever it changes, but for [`Self::unsaved`]'s.
+#[derive(Default)]
+pub struct Saved<T> {
+    value: T,
+    writes: u64,
+}
+
+impl<T> Saved<T> {
+    /// To write only what the live set's lines leave out (a beat, an idle time), or what is
+    /// followed by [`Self::touch`] when they change.
+    fn unsaved(&mut self) -> &mut T { &mut self.value }
+
+    fn touch(&mut self) { self.writes += 1; }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for Saved<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.value.fmt(f) }
+}
+impl<T: PartialEq> PartialEq for Saved<T> {
+    fn eq(&self, other: &Self) -> bool { self.value == other.value }
+}
+impl<T> std::ops::Deref for Saved<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+impl<T> std::ops::DerefMut for Saved<T> {
+    fn deref_mut(&mut self) -> &mut T { self.touch(); &mut self.value }
+}
+impl<'a, T> IntoIterator for &'a Saved<T> where &'a T: IntoIterator {
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { (&self.value).into_iter() }
+}
+impl<'a, T> IntoIterator for &'a mut Saved<T> where &'a mut T: IntoIterator {
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { (&mut **self).into_iter() }
+}
+
+/// The live set as it stood ([`Sched::live_stamp`]): its scheduler, its parts' writes, and the
+/// clock's span in which no line leaves it with time alone.
+pub(super) struct LiveStamp {
+    sched: u64,
+    writes: u64,
+    from: u64,
     until: u64,
 }
 
@@ -2987,13 +3169,15 @@ pub struct Sched {
     /// until then a node not known yet may still be heard (a restarted master's links coming up):
     /// a lease waits for it instead of being denied
     pub nodes_settle_ms: u64,
+    /// this scheduler's own number in the process ([`LiveStamp`])
+    serial: u64,
     machine: String,
     nodes: BTreeMap<String, NodeSt>,
     /// queued and live
-    leases: Vec<Lease>,
+    leases: Saved<Vec<Lease>>,
     /// In-process guards for each lease. A restarted master has no such holders yet.
     local_holders: HashMap<String, usize>,
-    ended: VecDeque<Lease>,
+    ended: Saved<VecDeque<Lease>>,
     /// every lease that ended at or after this is in `ended`: the master's start, then just past
     /// the newest one dropped from it (older ones are in the ledger only)
     pub ended_from_ms: u64,
@@ -3010,9 +3194,9 @@ pub struct Sched {
     timed_turn: HashMap<String, u64>,
     /// (bench box, lane) -> when that lane's last timed lease there ended, for
     /// [`BENCH_SERIES_MS`]: a lane whose branch is held keeps the box unlent ([`Self::lend_refusal`])
-    bench_series: BTreeMap<(String, String), u64>,
+    bench_series: Saved<BTreeMap<(String, String), u64>>,
     /// per box: its link history ([`Self::shaky`])
-    links: BTreeMap<String, Link>,
+    links: Saved<BTreeMap<String, Link>>,
     /// The branches the merge bot holds (`devhub hold`), as the master knows them each tick.
     pub held_branches: HashSet<String>,
     sticky: HashMap<String, String>,
@@ -3023,6 +3207,9 @@ pub struct Sched {
     excluded: HashMap<(String, String), u64>,
     /// A native start refused stale placement: wait for fresh caps or a completed cleanup.
     native_wait: HashMap<String, String>,
+    /// box -> why it started no lease of a runner for now (`busy: ..`): the runner's leases wait
+    /// for the box's next caps, others go on
+    start_wait: HashMap<(String, RunLane), String>,
     /// lease id -> (box, why) of each box that refused its start for a cause devhub does not know
     /// to be passing ([`Self::refused_start`]): never that lease's box again
     start_refused: HashMap<String, Vec<(String, String)>>,
@@ -3033,7 +3220,7 @@ pub struct Sched {
     profile_seq: u64,
     warm: HashSet<(String, String)>,
     /// node -> one eligible queued request, revalidated on every placement pass
-    holds: Holds,
+    holds: Saved<Holds>,
     /// the holds as this round began: who held each box at the previous look
     held_before: Holds,
     /// A lane's pinned ask that says why and since when it held its box ([`Sched::pin_drained`]),
@@ -3046,7 +3233,7 @@ pub struct Sched {
     promised: HashMap<String, Promise>,
     /// Ended leases retain their conflicts and reservations until cleanup answers: box, ask,
     /// charge, and when it ended ([`Sched::cleanup_end`]).
-    restoring: HashMap<String, (String, Req, Cost, u64)>,
+    restoring: Saved<HashMap<String, (String, Req, Cost, u64)>>,
     pub(super) keep_pending: HashMap<String, String>,
     /// An end action can start after a burst has rolled its lease out of recent history.
     /// Retain that teardown record only while its keep worker still needs it.
@@ -3055,12 +3242,12 @@ pub struct Sched {
     /// after its box's teardown answer), kept in the live set: a master restarted in between
     /// writes it, marked cut ([`Self::take_unledgered`]). L1596652's end, cut by a master restart,
     /// left no line (11-23).
-    unledgered: BTreeMap<String, String>,
+    unledgered: Saved<BTreeMap<String, String>>,
     /// An ended lease's costs line likewise, as its end left it, until the master has written its
     /// own ([`super::master`]'s `ended_cost`, at its box's teardown answer): a master restarted
     /// before that writes this one, marked cut ([`Self::take_uncosted`]). A lease whose end a
     /// `master restart` cut left no costs line, and its class lost that run's measure (11-23).
-    uncosted: BTreeMap<String, String>,
+    uncosted: Saved<BTreeMap<String, String>>,
     /// Places kept for the same lane, agent, kind, box and work after a restart or a holder's
     /// drop ([`Self::keep_dropped_ask`]). Each holds the place (`asked_ms`), the time it was
     /// dropped, its first ask ([`Sched::first_ask`]) and the dropped lease's id.
@@ -3209,7 +3396,7 @@ pub struct Sched {
     capped: HashMap<String, (u64, bool)>,
     /// Live sessions one of whose calls (or edits) ended: what they held at most has a call's
     /// peak in it, and their next call weighs that ([`Sched::call_ram`]).
-    pub live_called: HashSet<String>,
+    pub live_called: Saved<HashSet<String>>,
     /// leases said to hold more RAM than their Mac has ([`Sched::say_over_mac_ram`])
     over_ram_said: HashSet<String>,
     /// classes said to run cut to a box's RAM budget ([`Sched::say_ram_cut`])
@@ -3243,7 +3430,7 @@ pub struct Sched {
     launch_quotas: HashMap<String, Option<(f64, f64, f64)>>,
     /// Running shared leases that are no live session, held to their grant's cores on their box
     /// while interactive work there wants them ([`Sched::sync_grant_caps`]): the cores.
-    grant_held: HashMap<String, f64>,
+    grant_held: Saved<HashMap<String, f64>>,
     /// Idle live sessions asked to park for the RAM a queued ask waits for
     /// ([`Sched::park_idle_live_for_ram`]): until they end, no other session parks for that RAM.
     parking_ram: HashSet<String>,
@@ -3272,7 +3459,7 @@ pub struct Sched {
     /// The leases each box's WM restart waits on: since when, and whether its lane was told it
     /// held it past [`WM_HOLD_TOLD_MS`]
     wm_held: HashMap<String, HashMap<String, (u64, bool)>>,
-    wm_wait: HashMap<String, WmWait>,
+    wm_wait: Saved<HashMap<String, WmWait>>,
     /// Idle live sessions already asked to park for their WM restart.
     wm_parking: HashSet<String>,
     /// The boxes already said to run older code past a landing, by since when they have
@@ -3298,7 +3485,7 @@ pub struct Sched {
     /// queued leases whose pinned wait was said ([`Self::say_pinned`])
     pin_said: HashSet<String>,
     /// Running timed leases told to yield their box ([`Sched::say_overruns`]): what they were told
-    yielded: HashMap<String, String>,
+    yielded: Saved<HashMap<String, String>>,
     /// When each was told (from a restart: when this master first saw it told), until its lane and
     /// main are told it still holds its box (None: told) ([`Sched::say_yield_unheard`]).
     yield_at: HashMap<String, Option<u64>>,
@@ -3425,8 +3612,18 @@ fn matches_arch(c: &Caps, arch: &str) -> bool {
     canonical(&c.arch).eq_ignore_ascii_case(canonical(arch))
 }
 
-fn linux_vm(c: &Caps) -> bool {
+pub(crate) fn linux_vm(c: &Caps) -> bool {
     c.vm.iter().any(|guest| guest.split_once('-').is_some_and(|(os, arch)| os.eq_ignore_ascii_case("linux") && matches_arch(c, arch)))
+}
+
+/// Leave a quarter of the swap device free for the guest. Zero RAM on
+/// older hubs means no advertised limit, never a swap-only guest.
+fn guest_memory_gb(c: &Caps) -> Result<f64, &'static str> {
+    let limit = c.vm_ram_gb + 0.75 * c.vm_swap_gb;
+    if !limit.is_finite() || c.vm_ram_gb < 0.0 || c.vm_swap_gb < 0.0 || c.vm_swap_gb > 0.0 && c.vm_ram_gb == 0.0 {
+        return Err("invalid Linux VM memory capacity");
+    }
+    Ok(limit)
 }
 
 fn venus(c: &Caps) -> bool {
@@ -3475,11 +3672,17 @@ impl Guests {
 /// Translate a candidate's guest-visible cost into shared physical costs.
 /// A GPU request in a VM reserves a guest provider, accounted in Guests.
 fn host_cost(c: &Caps, vm: Option<VmGpu>, mut cost: Cost) -> Cost {
-    if vm.is_some() {
+    if let Some(gpu) = vm {
         // The build guest starts every vCPU even for a serial command.
         cost.cores = cost.cores.max(f64::from(c.vm_cores));
         cost.gpus = 0;
-        cost.ram_gb = cost.ram_gb.max(c.vm_pool.as_ref().map_or(c.vm_ram_gb, |p| p.reserve_gb));
+        // The guest can swap beyond its fixed physical reservation. A legacy
+        // node without either size still needs the command's own charge.
+        cost.ram_gb = match c.vm_pool {
+            Some(pool) => pool.reserve(gpu),
+            None if c.vm_ram_gb > 0.0 => c.vm_ram_gb,
+            None => cost.ram_gb,
+        };
     }
     cost
 }
@@ -3487,8 +3690,8 @@ fn host_cost(c: &Caps, vm: Option<VmGpu>, mut cost: Cost) -> Cost {
 /// What a box has for a need's key, said beside a need it fails.
 fn has(c: &Caps, k: &str) -> Option<String> {
     match k {
-        "arch" => Some(c.arch.clone()),
-        "os" => Some(c.os.clone()),
+        "arch" => Some(c.arch.to_string()),
+        "os" => Some(c.os.to_string()),
         "vm" => Some(if c.vm.is_empty() { "none".into() } else { c.vm.join("+") }),
         "vm-gpu" if is_makepados(c) => Some(match (venus(c), exclusive_pci(c)) {
             (true, true) => "venus+exclusive",
@@ -3496,7 +3699,7 @@ fn has(c: &Caps, k: &str) -> Option<String> {
             (false, true) => "exclusive",
             _ => "none",
         }.into()),
-        "vulkan" => Some(if c.vulkan.is_empty() { "none".into() } else { c.vulkan.clone() }),
+        "vulkan" => Some(if c.vulkan.is_empty() { "none".into() } else { c.vulkan.to_string() }),
         "lan" => Some(if is_mac(c) { "no (macOS keeps devhub's children off the Local Network)" } else { "yes" }.into()),
         "role" => Some(c.role().as_str().to_string()),
         "cores" => Some(c.cores.to_string()),
@@ -3534,7 +3737,7 @@ fn gpu_count(c: &Caps) -> usize {
 fn meets(c: &Caps, k: &str, v: &str) -> bool {
     let lv = v.to_ascii_lowercase();
     match k {
-        "arch" => matches_arch(c, v),
+        "arch" => lv == "any" || matches_arch(c, v),
         "checkout" => v == "1" && !is_makepados(c),
         "os" => c.os.eq_ignore_ascii_case(v) || (lv == "linux" && is_makepados(c) && linux_vm(c)),
         "lane" => v == "vm" && is_makepados(c) && linux_vm(c),
@@ -3642,6 +3845,8 @@ macro_rules! cost_helpers {
     };
 }
 
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Sched {
     super::costs::cost_sections!(cost_helpers);
 
@@ -3650,11 +3855,12 @@ impl Sched {
         Sched {
             serving_ms: Some(0),
             nodes_settle_ms: 0,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             machine: machine.to_string(),
             nodes: BTreeMap::new(),
-            leases: Vec::new(),
+            leases: Saved::default(),
             local_holders: HashMap::new(),
-            ended: VecDeque::new(),
+            ended: Saved::default(),
             ended_from_ms: 0,
             restored_pressure: HashMap::new(),
             restored_resting: HashMap::new(),
@@ -3662,29 +3868,30 @@ impl Sched {
             seq: 0,
             last_grant: HashMap::new(),
             timed_turn: HashMap::new(),
-            bench_series: BTreeMap::new(),
-            links: BTreeMap::new(),
+            bench_series: Saved::default(),
+            links: Saved::default(),
             held_branches: HashSet::new(),
             sticky: HashMap::new(),
             settled_said: HashSet::new(),
             excluded: HashMap::new(),
             native_wait: HashMap::new(),
+            start_wait: HashMap::new(),
             start_refused: HashMap::new(),
             clock: 0,
             profile_at: None,
             profile_boxes: Vec::new(),
             profile_seq: 0,
             warm: HashSet::new(),
-            holds: Holds::new(),
+            holds: Saved::default(),
             held_before: Holds::new(),
             pin_held: HashMap::new(),
             prebuild_since: HashMap::new(),
             promised: HashMap::new(),
-            restoring: HashMap::new(),
+            restoring: Saved::default(),
             keep_pending: HashMap::new(),
             keep_overflow: HashMap::new(),
-            unledgered: BTreeMap::new(),
-            uncosted: BTreeMap::new(),
+            unledgered: Saved::default(),
+            uncosted: Saved::default(),
             dropped_asks: HashMap::new(),
             dropped_waits: HashMap::new(),
             cleanup_unknown: HashMap::new(),
@@ -3741,7 +3948,7 @@ impl Sched {
             live_joined: HashSet::new(),
             built: HashMap::new(),
             capped: HashMap::new(),
-            live_called: HashSet::new(),
+            live_called: Saved::default(),
             over_ram_said: HashSet::new(),
             ram_cut_said: HashSet::new(),
             mem_recorded: HashSet::new(),
@@ -3753,7 +3960,7 @@ impl Sched {
             live_overran: HashMap::new(),
             live_call_charge: HashMap::new(),
             launch_quotas: HashMap::new(),
-            grant_held: HashMap::new(),
+            grant_held: Saved::default(),
             parking_ram: HashSet::new(),
             park_room: HashMap::new(),
             stalled: HashMap::new(),
@@ -3763,7 +3970,7 @@ impl Sched {
             box_idle_since: HashMap::new(),
             deploy_moved_ms: HashMap::new(),
             wm_held: HashMap::new(),
-            wm_wait: HashMap::new(),
+            wm_wait: Saved::default(),
             wm_parking: HashSet::new(),
             stale_told: HashSet::new(),
             stale_seen: HashMap::new(),
@@ -3775,7 +3982,7 @@ impl Sched {
             output_said: HashSet::new(),
             timed_block_said: HashSet::new(),
             pin_said: HashSet::new(),
-            yielded: HashMap::new(),
+            yielded: Saved::default(),
             yield_at: HashMap::new(),
             overdue: HashMap::new(),
             out: Vec::new(),
@@ -3822,11 +4029,11 @@ impl Sched {
     /// of its recent peaks and a fifth more; None while it has none. What the tests bucket sizes its
     /// pool by (bucket.rs `pool_shape`).
     pub fn class_ram(&self, class: &str, kind: &str) -> Option<f64> {
-        self.peaks.get(&(class.to_string(), kind.to_string())).filter(|q| !q.is_empty()).map(|q| (ram_p90(q) * 1.2).max(0.5))
+        self.peaks.get(by(&(class, kind))).filter(|q| !q.is_empty()).map(|q| (ram_p90(q) * 1.2).max(0.5))
     }
 
     pub fn estimate(&self, class: &str, kind: &str) -> Option<CostSource> {
-        if let Some(ms) = self.walls.get(&(class.to_string(), kind.to_string())).filter(|w| w.len() >= 3).and_then(|w| wall_measure(w)) {
+        if let Some(ms) = self.walls.get(by(&(class, kind))).filter(|w| w.len() >= 3).and_then(|w| wall_measure(w)) {
             return Some(CostSource::Measured(ms));
         }
         self.scaled(class, kind).map(CostSource::Scaled)
@@ -3859,7 +4066,7 @@ impl Sched {
     /// asked large, counted 20 min apiece in their queue's expected starts and ran 5 s to 10 min
     /// (11-17).
     fn lane_ms(&self, l: &Lease) -> Option<u64> {
-        self.lane_walls.get(&(l.req.lane.clone(), l.req.kind.as_str().to_string())).and_then(wall_measure)
+        self.lane_walls.get(by(&(l.req.lane.as_str(), l.req.kind.as_str()))).and_then(wall_measure)
     }
 
     pub fn record_node_cost(&mut self, class: &str, kind: &str, node: &str, wall: u64) {
@@ -3914,15 +4121,15 @@ impl Sched {
     /// class measures.
     pub(super) fn measured_disk(&self, name: &str, l: &Lease, warm: bool) -> Option<f64> {
         let kind = l.req.kind.as_str();
-        let of = |class: &str| self.node_disks.get(&(class.to_string(), kind.to_string(), name.to_string(), warm)).filter(|q| !q.is_empty())
-            .or_else(|| self.disks.get(&(class.to_string(), kind.to_string(), warm)).filter(|q| !q.is_empty()));
+        let of = |class: &str| self.node_disks.get(by(&(class, kind, name, warm))).filter(|q| !q.is_empty())
+            .or_else(|| self.disks.get(by(&(class, kind, warm))).filter(|q| !q.is_empty()));
         let base = super::base_class(l.req.class());
         let need = |q: &VecDeque<f64>| (ram_p90(q) * 1.2).max(0.5);
         let class = of(l.req.class()).or_else(|| if base != l.req.class() { of(base) } else { None }).map(need);
         if class.is_some() || l.req.look { return class; }
         // (a record names a tree for a tree lease at a rev: [`Lease::cost_line`])
         let tree = l.req.src == Src::Tree && l.req.rev.is_some();
-        self.kind_disks.get(&(kind.to_string(), tree, warm)).filter(|q| !q.is_empty()).map(|q| need(q).min(Cost::default_for(l.req.kind, warm).disk_gb))
+        self.kind_disks.get(by(&(kind, tree, warm))).filter(|q| !q.is_empty()).map(|q| need(q).min(Cost::default_for(l.req.kind, warm).disk_gb))
     }
 
     /// A run told `told` cores ([`Self::start_cores`]) that used `cores` on average: whether it ran
@@ -3936,7 +4143,7 @@ impl Sched {
     /// Whether the last run of `req`'s class (its base class's while it has none) that was told
     /// its width ran far past it ([`Self::record_told`]).
     fn runs_past_told(&self, req: &Req) -> bool {
-        let of = |class: &str| self.past_told.get(&(class.to_string(), req.kind.as_str().to_string())).copied();
+        let of = |class: &str| self.past_told.get(by(&(class, req.kind.as_str()))).copied();
         let base = super::base_class(req.class());
         of(req.class()).or_else(|| if base != req.class() { of(base) } else { None }).unwrap_or(false)
     }
@@ -3973,7 +4180,7 @@ impl Sched {
     /// was measured: such a lease is charged its run's cores alone, as before.
     fn jit_build_cores(&self, name: &str, kind: Kind) -> Option<f64> {
         let c = self.nodes.get(name)?.caps.as_ref()?;
-        let q = self.jit_cores.get(&c.os).filter(|q| !q.is_empty())?;
+        let q = self.jit_cores.get(c.os.as_str()).filter(|q| !q.is_empty())?;
         let mut sorted: Vec<f64> = q.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
         Some(sorted[(sorted.len() * 9).div_ceil(10) - 1].ceil().min(c.cores_for(kind) as f64))
@@ -4042,7 +4249,7 @@ impl Sched {
         if l.node_phases.0.iter().any(|s| s.phase == "jit" || s.phase == "run") || !self.jit_class(l.req.class(), l.req.kind.as_str()) {
             return false;
         }
-        if self.tree_jits.get(&(lane.to_string(), name.to_string())).map(String::as_str) == Some(rev) { return false; }
+        if self.tree_jits.get(by(&(lane, name))).map(String::as_str) == Some(rev) { return false; }
         let stored = self.nodes.get(name).and_then(|n| n.caps.as_ref()).and_then(|c| {
             if l.req.tree_jit.is_empty() { return None; }
             let compiler = &c.jit_store.as_ref()?.compiler;
@@ -4067,7 +4274,15 @@ impl Sched {
         // (a box without checkouts builds no tree's JIT: the node's test is the checkout's too)
         #[cfg(feature = "checkout")]
         if super::native::calls_makepad(&[class.to_string()]) { return true; }
-        class.ends_with(super::JIT_BUILD_RUN) || self.walls.contains_key(&(format!("{class}{}", super::JIT_BUILD_RUN), kind.to_string()))
+        class.ends_with(super::JIT_BUILD_RUN) || {
+            thread_local!(static BUILT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+            BUILT.with_borrow_mut(|built| {
+                built.clear();
+                built.push_str(class);
+                built.push_str(super::JIT_BUILD_RUN);
+                self.walls.contains_key(by(&(built.as_str(), kind)))
+            })
+        }
     }
 
     /// A work tree's lease ended on `node` (its cost record): when its command is a JIT run, the
@@ -4233,7 +4448,7 @@ impl Sched {
             m.dropped_ms = m.dropped_ms.max(dropped.unwrap_or(0)).min(now);
             m.recent.retain(|(t, _)| *t <= now && t.saturating_add(MEASURE_WINDOW_MS) >= now);
             m.recent.push_back((now, cores));
-            if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) { l.peak_cores = Some(l.peak_cores.unwrap_or(0.0).max(cores)); }
+            if let Some(l) = self.leases.unsaved().iter_mut().find(|l| l.id == id) { l.peak_cores = Some(l.peak_cores.unwrap_or(0.0).max(cores)); }
         }
         let live: HashSet<String> = self.leases.iter().filter(|r| r.state.live()).map(|r| r.id.clone()).collect();
         self.measured.retain(|id, _| live.contains(id));
@@ -4309,8 +4524,8 @@ impl Sched {
     /// launches'), and how many it is of ([`Self::record_call`]); its class without its test
     /// filter's while the filtered one has none.
     pub fn call_p90(&self, req: &Req, launch: bool) -> Option<(f64, usize)> {
-        let kind = req.kind.as_str().to_string();
-        let of = |class: &str| self.calls.get(&(class.to_string(), kind.clone(), launch)).filter(|q| !q.is_empty());
+        let kind = req.kind.as_str();
+        let of = |class: &str| self.calls.get(by(&(class, kind, launch))).filter(|q| !q.is_empty());
         let base = super::base_class(req.class());
         let q = of(req.class()).or_else(|| if base != req.class() { of(base) } else { None })?;
         let mut sorted: Vec<f64> = q.iter().copied().collect();
@@ -4394,7 +4609,7 @@ impl Sched {
     /// Its class's median or p90 CPU use, falling back to the unfiltered class.
     fn measured_use(&self, req: &Req, median: bool) -> Option<f64> {
         let kind = req.kind.as_str();
-        let measure = |class: &str| self.cpu.get(&(class.to_string(), kind.to_string())).filter(|q| !q.is_empty()).map(|q| {
+        let measure = |class: &str| self.cpu.get(by(&(class, kind))).filter(|q| !q.is_empty()).map(|q| {
             let mut sorted: Vec<f64> = q.iter().copied().collect();
             sorted.sort_by(f64::total_cmp);
             if median { sorted[(sorted.len() - 1) / 2] } else { sorted[(sorted.len() * 9).div_ceil(10) - 1] }
@@ -4420,7 +4635,7 @@ impl Sched {
     /// Its class's measured peak cores at the index `at` gives of their sorted list.
     fn peak_cores_at(&self, req: &Req, at: impl Fn(usize) -> usize) -> Option<f64> {
         let kind = req.kind.as_str();
-        let measure = |class: &str| self.cpu_peaks.get(&(class.to_string(), kind.to_string())).filter(|q| !q.is_empty()).map(|q| {
+        let measure = |class: &str| self.cpu_peaks.get(by(&(class, kind))).filter(|q| !q.is_empty()).map(|q| {
             let mut sorted: Vec<f64> = q.iter().copied().collect();
             sorted.sort_by(f64::total_cmp);
             sorted[at(sorted.len())]
@@ -4489,11 +4704,11 @@ impl Sched {
         let (kind, os) = (req.kind.as_str(), on.and_then(|n| self.os_of(n)));
         let own = req.live || req.src == Src::Overlay;
         let some = |q: &&VecDeque<f64>| !q.is_empty();
-        let lane_as = |class: &str| os.zip(warm).filter(|_| own).and_then(|(os, w)| self.lane_state_peaks.get(&(os.to_string(), req.lane.clone(), class.to_string(), kind.to_string(), w))).filter(some);
-        let family_as = |class: &str| os.zip(warm).and_then(|(os, w)| self.family_state_peaks.get(&(os.to_string(), class.to_string(), kind.to_string(), w))).filter(some);
-        let lane = |class: &str| os.filter(|_| own).and_then(|os| self.lane_peaks.get(&(os.to_string(), req.lane.clone(), class.to_string(), kind.to_string()))).filter(some);
-        let family = |class: &str| os.and_then(|os| self.family_peaks.get(&(os.to_string(), class.to_string(), kind.to_string()))).filter(some);
-        let peaks = |class: &str| lane_as(class).or_else(|| family_as(class)).or_else(|| lane(class)).or_else(|| family(class)).or_else(|| self.peaks.get(&(class.to_string(), kind.to_string())).filter(some));
+        let lane_as = |class: &str| os.zip(warm).filter(|_| own).and_then(|(os, w)| self.lane_state_peaks.get(by(&(os, req.lane.as_str(), class, kind, w)))).filter(some);
+        let family_as = |class: &str| os.zip(warm).and_then(|(os, w)| self.family_state_peaks.get(by(&(os, class, kind, w)))).filter(some);
+        let lane = |class: &str| os.filter(|_| own).and_then(|os| self.lane_peaks.get(by(&(os, req.lane.as_str(), class, kind)))).filter(some);
+        let family = |class: &str| os.and_then(|os| self.family_peaks.get(by(&(os, class, kind)))).filter(some);
+        let peaks = |class: &str| lane_as(class).or_else(|| family_as(class)).or_else(|| lane(class)).or_else(|| family(class)).or_else(|| self.peaks.get(by(&(class, kind))).filter(some));
         let base = super::base_class(req.class());
         match peaks(req.class()) {
             Some(q) => Some(ram_p90(q)),
@@ -4521,7 +4736,7 @@ impl Sched {
     }
 
     fn node_median(&self, class: &str, kind: &str, node: &str) -> Option<u64> {
-        self.node_walls.get(&(class.to_string(), kind.to_string(), node.to_string())).and_then(Lat::median)
+        self.node_walls.get(by(&(class, kind, node))).and_then(Lat::median)
     }
 
     /// What a lease's class measures: the figure its row shows ([`CostSource::Measured`]), and
@@ -4529,7 +4744,7 @@ impl Sched {
     fn measured_ms(&self, l: &Lease) -> Option<u64> {
         match l.cost_source {
             CostSource::Measured(ms) | CostSource::Scaled(ms) => Some(ms),
-            _ => self.walls.get(&(l.req.class().to_string(), l.req.kind.as_str().to_string())).and_then(|w| wall_measure(w)),
+            _ => self.walls.get(by(&(l.req.class(), l.req.kind.as_str()))).and_then(|w| wall_measure(w)),
         }
     }
 
@@ -4570,7 +4785,7 @@ impl Sched {
 
     fn native_pkg<'a>(&'a self, l: &'a Lease) -> Option<&'a str> {
         if !Self::native_run(l) { return None; }
-        self.native_pkgs.get(&(l.req.class().into(), l.req.kind.as_str().into())).map(String::as_str).or_else(|| {
+        self.native_pkgs.get(by(&(l.req.class(), l.req.kind.as_str()))).map(String::as_str).or_else(|| {
             l.req.class().strip_prefix("native:test:")?.split([':', '?', ' ']).next().filter(|p| !p.is_empty())
         })
     }
@@ -4581,8 +4796,8 @@ impl Sched {
         if !Self::native_run(l) { return None; }
         let pkg = self.native_pkg(l).unwrap_or("");
         let warm = l.native_warm.filter(|_| name == l.node.as_deref()).unwrap_or_else(|| name.is_some_and(|n| self.nodes.contains_key(n) && self.warm_on(n, l)));
-        if let Some(ms) = name.and_then(|n| self.node_builds.get(&(pkg.into(), n.into(), warm))).and_then(Lat::median) { return Some((ms, warm, "box")); }
-        if let Some(ms) = self.builds.get(&(pkg.into(), warm)).and_then(Lat::median) { return Some((ms, warm, "fleet")); }
+        if let Some(ms) = name.and_then(|n| self.node_builds.get(by(&(pkg, n, warm)))).and_then(Lat::median) { return Some((ms, warm, "box")); }
+        if let Some(ms) = self.builds.get(by(&(pkg, warm))).and_then(Lat::median) { return Some((ms, warm, "fleet")); }
         Some((guess_ms(CostClass::default_for(l.req.kind)), warm, "guess"))
     }
 
@@ -4622,7 +4837,7 @@ impl Sched {
     /// The measure of a `+jit-build` run's warm class: the same command where the box keeps its JIT.
     fn warm_ms(&self, l: &Lease) -> Option<u64> {
         let warm = l.req.class().strip_suffix(super::JIT_BUILD_RUN)?;
-        self.walls.get(&(warm.to_string(), l.req.kind.as_str().to_string())).and_then(|w| wall_measure(w))
+        self.walls.get(by(&(warm, l.req.kind.as_str()))).and_then(|w| wall_measure(w))
     }
 
     /// What [`Self::run_ms`] holds a run to that is not its class's own measure, said: "its
@@ -4631,7 +4846,7 @@ impl Sched {
         if let Some(build) = self.native_build_said(l.node.as_deref().or(l.eta_box.as_deref()), l) { return format!("{base} and {build}"); }
         match self.runner_build_ms(l) {
             0 => base.to_string(),
-            built => format!("{base} and its box's JIT build {}", dur(built)),
+            built => format!("{base} and its box's Relax build {}", dur(built)),
         }
     }
 
@@ -4640,7 +4855,7 @@ impl Sched {
     /// it late only past that. Said, never refused: 184 of 505 timed runs (11-03..05) ran on that
     /// guess, and 7 of the 11 that ran past twice their estimate.
     fn guess_note(&self, req: &Req) -> String {
-        let measured = self.walls.get(&(req.class().to_string(), req.kind.as_str().to_string())).and_then(|w| wall_measure(w)).is_some();
+        let measured = self.walls.get(by(&(req.class(), req.kind.as_str()))).and_then(|w| wall_measure(w)).is_some();
         if req.kind != Kind::Timed || req.live || req.declared_ms().is_some() || measured { return String::new(); }
         let cost = req.asked_cost();
         format!("no --est-min and class {} not measured yet: the asks behind it count on {} (its cost {}'s guess); --est-min N tells them", req.class(), dur(guess_ms(cost)), cost.as_str())
@@ -4663,7 +4878,7 @@ impl Sched {
     /// The p90 of the last [`KIND_RUNS_KEPT`] measured runs of `l`'s kind at its cost class, once
     /// there are [`LEND_MIN_RUNS`] of them.
     fn kind_p90(&self, l: &Lease) -> Option<u64> {
-        let runs = self.kind_runs.get(&(l.req.kind.as_str().to_string(), l.cost_class.as_str())).filter(|r| r.len() >= LEND_MIN_RUNS)?;
+        let runs = self.kind_runs.get(by(&(l.req.kind.as_str(), l.cost_class.as_str()))).filter(|r| r.len() >= LEND_MIN_RUNS)?;
         let mut sorted: Vec<u64> = runs.iter().copied().collect();
         sorted.sort_unstable();
         Some(sorted[(sorted.len() * 9).div_ceil(10) - 1])
@@ -4691,7 +4906,7 @@ impl Sched {
 
     fn has_loader(&self, name: &str, l: &Lease) -> bool {
         l.req.set_up_on_node() && self.nodes[name].caps.as_ref().is_some_and(|c| {
-            l.req.run_lane(c) == RunLane::Domain || c.jit_store.as_ref().is_some_and(|s| s.ids.iter().any(|held| l.req.loader.as_ref() == Some(held) || l.req.jit_ids().contains(held)))
+            l.req.run_lane(c) == RunLane::Domain || c.jit_store.as_ref().is_some_and(|s| s.ids.iter().any(|held| l.req.loader.as_deref() == Some(held.as_str()) || l.req.jit_ids().contains(held)))
         })
     }
 
@@ -4780,7 +4995,7 @@ impl Sched {
     }
 
     fn median(&self, class: &str, kind: &str) -> Option<u64> {
-        self.walls.get(&(class.to_string(), kind.to_string())).and_then(Lat::median)
+        self.walls.get(by(&(class, kind))).and_then(Lat::median)
     }
 
     pub fn class_median(&self, class: &str, kind: &str) -> Option<u64> {
@@ -4789,18 +5004,18 @@ impl Sched {
 
     /// Run-phase median for routing only: no queue, sync, dev JIT build or report.
     pub fn class_run_median(&self, class: &str, kind: &str) -> Option<u64> {
-        self.runs.get(&(class.to_string(), kind.to_string())).and_then(Lat::median)
+        self.runs.get(by(&(class, kind))).and_then(Lat::median)
     }
 
     /// Routing can follow the latest runs without changing the retained scheduling history:
     /// fab-shell's lib tests went to cargo at 136 s while the JIT ran them in 40 s, its JIT
     /// measure frozen at the decision (11-15).
     pub fn class_run_median_last(&self, class: &str, kind: &str, n: usize) -> Option<u64> {
-        self.runs.get(&(class.to_string(), kind.to_string())).and_then(|runs| Lat::median(&runs.iter().rev().take(n).copied().collect()))
+        self.runs.get(by(&(class, kind))).and_then(|runs| Lat::median(&runs.iter().rev().take(n).copied().collect()))
     }
 
     fn classify(&self, req: &Req) -> (CostClass, CostSource) {
-        if let Some(ms) = self.walls.get(&(req.class().to_string(), req.kind.as_str().to_string())).filter(|w| w.len() >= 3).and_then(|w| wall_measure(w)) {
+        if let Some(ms) = self.walls.get(by(&(req.class(), req.kind.as_str()))).filter(|w| w.len() >= 3).and_then(|w| wall_measure(w)) {
             // An open-ended session's wall is how long its lane kept it open, not its work: it is
             // the class it asked (its kind's small), its wall still its ETA. Classed medium by its
             // 13 min, a fab session that used a core waited 10 of its 46 min at the head of the
@@ -4822,8 +5037,8 @@ impl Sched {
     /// [`Self::event`], and the same line left for `l`'s agent (main when it names none): its lane
     /// hears it on its next devhub call.
     fn tell_lane(&mut self, sev: Sev, line: String, l: &Lease) {
-        let agent = l.req.agent.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| "main".to_string());
-        self.out.push(Action::Note { agent, line: line.clone() });
+        let agent = l.req.agent.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| "main".into());
+        self.out.push(Action::Note { agent: agent.into(), line: line.clone() });
         self.event(sev, line, Some(l));
     }
 
@@ -4866,6 +5081,7 @@ impl Sched {
     /// Fresh caps from the node's hub; true when the node was down (push it its policy).
     pub fn set_caps(&mut self, name: &str, caps: Caps, now: u64) -> bool {
         self.native_wait.remove(name);
+        self.start_wait.retain(|(node, _), _| node != name);
         // A pre-pool master saved the selected runner but only the job's
         // cost. On restart the journal precedes the first node report.
         if is_makepados(&caps) && self.nodes.get(name).is_none_or(|n| n.caps.is_none()) {
@@ -4876,7 +5092,10 @@ impl Sched {
                 }
             }
             for (_, req, cost, _) in self.restoring.values_mut().filter(|(n, ..)| n == name) {
-                *cost = host_cost(&caps, req.granted_vm(), *cost);
+                // New journals already hold the original physical reservation.
+                // A smaller guest on the next boot cannot shrink that charge.
+                let charge = host_cost(&caps, req.granted_vm(), *cost);
+                *cost = Cost { ram_gb: charge.ram_gb.max(cost.ram_gb), ..charge };
             }
         }
         for (lease, _, what) in &caps.lease_builds {
@@ -4979,9 +5198,12 @@ impl Sched {
         n.caps = Some(caps);
         n.up = true;
         // (a run up starts: [`Self::shaky`]; an outage ends: [`Self::link_said`])
-        let link = self.links.entry(name.to_string()).or_default();
-        if let Some(since) = link.out_since.take() { Lat::push(&mut link.outs, now.saturating_sub(since)); }
-        link.back_ms.get_or_insert(now);
+        let up = self.links.get(name).is_some_and(|k| k.out_since.is_none() && k.back_ms.is_some());
+        if !up {
+            let link = self.links.entry(name.to_string()).or_default();
+            if let Some(since) = link.out_since.take() { Lat::push(&mut link.outs, now.saturating_sub(since)); }
+            link.back_ms.get_or_insert(now);
+        }
         n.unheard_ms = None;
         n.measure_from_ms = n.heard_ms;
         n.heard_ms = Some(now);
@@ -4991,7 +5213,7 @@ impl Sched {
         if let Some(line) = drain { self.event(Sev::Info, line, None); }
         for id in unkept {
             let Some(l) = self.leases.iter().find(|l| l.id == id && l.state.live()).cloned() else { continue };
-            self.tell_lane(Sev::Warn, format!("{name}'s WM update waits on {id}, a live session of {} there: its WM keeps no apps over a restart, so the restart waits for the session to end, and until then the box runs its replaced WM and JIT apps and takes no new screen or gui work. Release the session when it is done (`devhub live release`)", l.req.lane), &l);
+            self.tell_lane(Sev::Warn, format!("{name}'s WM update waits on {id}, a live session of {} there: its WM keeps no apps over a restart, so the restart waits for the session to end, and until then the box runs its replaced WM and Relax apps and takes no new screen or gui work. Release the session when it is done (`devhub live release`)", l.req.lane), &l);
         }
         // any other lease that holds it past [`WM_HOLD_TOLD_MS`]: its lane hears so once, with the
         // wait so far (from when this master first saw it hold), and the lease runs on
@@ -5017,7 +5239,7 @@ impl Sched {
                 WmWaitBound::Unmeasured => "there is no 2x capture without a measure (its class has no measure yet, is a script, or its build is estimated)".into(),
                 WmWaitBound::Exempt(_reason) => "end it sooner if its work allows".into(),
             };
-            self.tell_lane(Sev::Warn, format!("{name}'s WM update has waited {} on {part}: the restart waits for it to end, and until then the box runs its replaced WM and JIT apps and takes no new screen or gui work. Nothing ends it; {next}", dur(waited)), &l);
+            self.tell_lane(Sev::Warn, format!("{name}'s WM update has waited {} on {part}: the restart waits for it to end, and until then the box runs its replaced WM and Relax apps and takes no new screen or gui work. Nothing ends it; {next}", dur(waited)), &l);
         }
         if crossed {
             self.event(Sev::Warn, line, None);
@@ -5421,7 +5643,7 @@ impl Sched {
             if asked < first { req.place_ms = Some(req.place_ms.map_or(asked, |t| t.min(asked))); }
             Some(id)
         } else { None };
-        let waited = req.since_ms.filter(|_| req.master).and_then(|t| self.dropped_waits.remove(&(req.lane.clone(), t)));
+        let waited = req.since_ms.filter(|_| req.master).and_then(|t| self.dropped_waits.remove(by(&(req.lane.as_str(), t))));
         // (a job's is said at its submission, orch/job.rs)
         let narrow = (!req.master).then(|| self.narrow_places(&req)).flatten();
         let id = format!("L{}", self.next);
@@ -5463,13 +5685,13 @@ impl Sched {
     fn say_mixed_arms(&mut self, id: &str, now: u64) {
         let Some(l) = self.get(id).filter(|l| l.req.kind == Kind::Timed) else { return };
         let Some(node) = l.req.node.clone() else { return };
-        let key = (l.req.lane.clone(), node.clone());
+        let key = (l.req.lane.to_string(), node.clone());
         if self.arms_said.get(&key).is_some_and(|t| now.saturating_sub(*t) < ARMS_MS) { return; }
         let other = self.leases.iter().chain(self.ended.iter()).filter(|o| o.id != l.id && o.req.kind == Kind::Timed && o.req.lane == l.req.lane && o.req.patched != l.req.patched
             && o.req.node.as_deref() == Some(node.as_str()) && o.ended_ms.is_none_or(|e| now.saturating_sub(e) < ARMS_MS)).max_by_key(|o| o.asked_ms);
         let Some(o) = other else { return };
         let (patched, plain) = if l.req.patched { (l, o) } else { (o, l) };
-        let line = format!("{} and {} of {} are timed runs on {node}, {} with --patch and {} without: as arms of one A/B they do not run alike. The tree's JIT startup image is made from the unpatched sources, and every run of the patched arm starts the code that names a patched crate (generic code over its types too, in crates the patch never touched) from the store at a lower tier: 7-10 % slower in untouched code, run after run, was measured so. Patch both arms (a neutral comment in the same crate on the off side)", l.id, o.id, l.req.lane, patched.id, plain.id);
+        let line = format!("{} and {} of {} are timed runs on {node}, {} with --patch and {} without: as arms of one A/B they do not run alike. The tree's Relax startup image is made from the unpatched sources, and every run of the patched arm starts the code that names a patched crate (generic code over its types too, in crates the patch never touched) from the store at a lower tier: 7-10 % slower in untouched code, run after run, was measured so. Patch both arms (a neutral comment in the same crate on the off side)", l.id, o.id, l.req.lane, patched.id, plain.id);
         let l = l.clone();
         self.arms_said.insert(key, now);
         self.tell_lane(Sev::Warn, line, &l);
@@ -5581,6 +5803,7 @@ impl Sched {
             start: String::new(),
             git_ship: None,
             info: String::new(),
+            info_running: false,
             ram_held_gb: None,
             ram_peak_gb: None,
             call_peak_gb: None,
@@ -5714,7 +5937,7 @@ impl Sched {
         if *count == 0 {
             self.local_holders.remove(id);
             // Give the next holder a full heartbeat interval after the handoff.
-            if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) {
+            if let Some(l) = self.leases.unsaved().iter_mut().find(|l| l.id == id) {
                 l.beat_ms = l.beat_ms.max(now);
             }
         }
@@ -5726,7 +5949,7 @@ impl Sched {
 
     /// The holder's heartbeat; its state line (None: no such lease).
     pub fn beat(&mut self, id: &str, now: u64) -> Option<String> {
-        if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) {
+        if let Some(l) = self.leases.unsaved().iter_mut().find(|l| l.id == id) {
             l.beat_ms = l.beat_ms.max(now);
         }
         let l = self.get(id)?;
@@ -5750,9 +5973,9 @@ impl Sched {
         }
         let node = if l.state.live() { l.node.clone() } else { None };
         if l.req.kind == Kind::Timed && l.granted_ms.is_some() {
-            self.timed_turn.insert(l.req.lane.clone(), now);
+            self.timed_turn.insert(l.req.lane.to_string(), now);
             if let Some(n) = node.as_ref().filter(|n| self.nodes.get(n.as_str()).and_then(|s| s.caps.as_ref()).is_some_and(|c| c.role() == Role::Bench)) {
-                self.bench_series.insert((n.clone(), l.req.lane.clone()), now);
+                self.bench_series.insert((n.clone(), l.req.lane.to_string()), now);
             }
         }
         let held = l.granted_ms.map(|g| now.saturating_sub(g));
@@ -5828,7 +6051,7 @@ impl Sched {
         let req = &self.leases[i].req;
         let (lane, node) = (req.lane.clone(), if self.leases[i].state.live() && !req.landing_gate() && !req.tests_shard() { self.leases[i].node.clone() } else { None });
         if let (Some(n), "user") = (node, by) {
-            self.excluded.insert((lane, n), now + CANCEL_EXCLUDE_MS);
+            self.excluded.insert((lane.into(), n), now + CANCEL_EXCLUDE_MS);
         }
         // the user's cancel says the work is unwanted; a lane's own may be its resubmit
         if by != "user" { self.keep_dropped_ask(i, now); }
@@ -5851,7 +6074,7 @@ impl Sched {
     /// against its 3m46s with its hub's self-update waiting behind it (11-07). Whether it ended.
     pub fn end_parked(&mut self, id: &str, cause: &str, now: u64) -> bool {
         let Some(i) = self.leases.iter().position(|l| l.id == id && l.state == State::Granted && l.req.unattended()) else { return false };
-        self.end_at(i, "hung", Sev::Err, &format!("its JIT parked ({cause}): no one edits or resumes a leg devhub runs"), now);
+        self.end_at(i, "hung", Sev::Err, &format!("its Relax Compiler parked ({cause}): no one edits or resumes a leg devhub runs"), now);
         true
     }
 
@@ -5947,7 +6170,7 @@ impl Sched {
     }
 
     fn blocked_of(&self, r: &Req) -> Option<String> {
-        self.blocked.iter().find(|b| **b == r.lane || r.agent.as_deref() == Some(b.as_str())).cloned()
+        self.blocked.iter().find(|b| r.lane == **b || r.agent.as_deref() == Some(b.as_str())).cloned()
     }
 
     /// The master's own work under a live lease, outside its runs, says what it does now (a dock
@@ -5974,12 +6197,20 @@ impl Sched {
     pub fn set_info(&mut self, id: &str, info: &str, now: u64) {
         // (a live session between calls: what it holds now is its own, not a call's)
         let calling = !self.live_idle.contains(id);
-        if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) {
+        let mut saved = false;
+        if let Some(l) = self.leases.unsaved().iter_mut().find(|l| l.id == id) {
             // Master-side rooms and tree inspections receive no node beat, phases or class.
             if !l.req.set_up_on_node() { return; }
-            l.info = info.to_string();
+            l.info.clear();
+            l.info.push_str(info);
+            l.info_running = false;
             if let Ok(v) = makepad_strict_json::parse(info.as_bytes()) {
-                if v.get("phases").is_some() { l.node_phases = super::prof::Phases::parse(v.get("phases")); }
+                l.info_running = v.get("running").and_then(|r| r.as_str()).is_some_and(|r| !r.is_empty());
+                if v.get("phases").is_some() {
+                    let phases = super::prof::Phases::parse(v.get("phases"));
+                    saved = phases != l.node_phases;
+                    l.node_phases = phases;
+                }
                 if let Some(gb) = v.get("held_mb").and_then(super::num).map(|mb| mb / 1024.0) {
                     l.ram_held_gb = Some(gb);
                     let peak = v.get("held_peak_mb").and_then(super::num).map_or(gb, |mb| (mb / 1024.0).max(gb));
@@ -6001,13 +6232,14 @@ impl Sched {
                 l.slow_s = v.get("slow_s").and_then(super::num).map(|s| s as u64);
                 if let Some(b) = v.get("out_bytes").and_then(super::num).map(|b| b as u64).filter(|b| *b > l.out_bytes) {
                     (l.out_bytes, l.out_grew_ms) = (b, Some(now));
+                    saved = true;
                 }
                 // (a lease that asked its command's class learns here that cargo builds its JIT first)
                 let class = v.get("class").and_then(|c| c.as_str())
                     .map(|run| super::lease_class(&l.req.class, run))
-                    .filter(|c| !c.is_empty() && *c != l.req.class && !(l.req.master && c == HUB_BUILD));
+                    .filter(|c| !c.is_empty() && l.req.class != *c && !(l.req.master && c == HUB_BUILD));
                 if let Some(class) = class {
-                    l.req.class = class;
+                    l.req.class = class.into();
                     // its row and stall check read this class now, not every class-less lease of its kind
                     let req = l.req.clone();
                     let (cost_class, cost_source) = self.classify(&req);
@@ -6015,6 +6247,7 @@ impl Sched {
                 }
             }
         }
+        if saved { self.leases.touch(); }
     }
 
     /// The user evicts a lane or agent: every lease of it ends (`evicted`) and it is blocked.
@@ -6141,6 +6374,17 @@ impl Sched {
         if why.contains("native trees busy:") { self.native_wait.insert(node, why.to_string()); }
     }
 
+    /// The box holds no room for the lease this moment (`busy: ..`: its free RAM, its VM pool): it
+    /// is placed again, on another box or on this one after its next caps.
+    pub fn start_busy(&mut self, id: &str, why: &str) {
+        let Some(l) = self.leases.iter().find(|l| l.id == id && l.state == State::Starting) else { return };
+        let Some(node) = l.node.clone() else { return };
+        // (the grant took its runner's name into its needs, which a requeue drops)
+        let lane = self.nodes.get(&node).and_then(|n| n.caps.as_ref()).map_or(RunLane::Process, |c| l.req.run_lane(c));
+        self.tree_busy(id, why);
+        self.start_wait.insert((node, lane), why.to_string());
+    }
+
     /// A start its box sent back to the queue, said in the master's log with the box's answer:
     /// the scheduler's own events are not kept there, and a timed start that bounced at its hub
     /// left a 26-min wait with no word of why (L1629060, 11-23).
@@ -6155,7 +6399,7 @@ impl Sched {
         if matches!(service, "watch" | "stream") {
             return;
         }
-        for l in self.leases.iter_mut().filter(|l| l.req.kind == Kind::Screen && l.state.live() && l.node.as_deref() == Some(node)) {
+        for l in self.leases.unsaved().iter_mut().filter(|l| l.req.kind == Kind::Screen && l.state.live() && l.node.as_deref() == Some(node)) {
             let pid = makepad_strict_json::parse(l.info.as_bytes()).ok().and_then(|v| v.get("pid").and_then(super::num)).map(|p| p as u64);
             if app_run(&l.req.class) == Some(spec) || pid.is_some_and(|p| p.to_string() == spec) {
                 l.idle_since = Some(now);
@@ -6168,13 +6412,13 @@ impl Sched {
     /// (at its grant or while it lives), and no person was at its box (who may watch it through a viewer). A script's run (its own
     /// driver, a rig or sheet), devhub's own work and live jobs keep their own ends.
     fn end_forgotten_screens(&mut self, now: u64) {
-        let inspected: Vec<(String, String)> = self.leases.iter().filter(|l| l.req.kind == Kind::Inspect && l.state.live()).filter_map(|l| Some((l.node.clone()?, l.req.jit.clone()?))).collect();
+        let inspected: Vec<(String, String)> = self.leases.iter().filter(|l| l.req.kind == Kind::Inspect && l.state.live()).filter_map(|l| Some((l.node.clone()?, l.req.jit.as_ref()?.to_string()))).collect();
         for (node, jit) in inspected {
             self.app_touched(&node, &jit, "cmd", now);
         }
         let watched: HashSet<String> = self.nodes.keys().filter(|n| self.watched(n)).cloned().collect();
         let mut forgotten = Vec::new();
-        for l in self.leases.iter_mut().filter(|l| l.req.kind == Kind::Screen && l.state == State::Granted && !l.req.master && !l.req.live && !self.live_jobs.contains(&l.id)) {
+        for l in self.leases.unsaved().iter_mut().filter(|l| l.req.kind == Kind::Screen && l.state == State::Granted && !l.req.master && !l.req.live && !self.live_jobs.contains(&l.id)) {
             let (Some(node), Some(app)) = (l.node.as_deref(), app_run(&l.req.class)) else { continue };
             if watched.contains(node) {
                 l.idle_since = Some(now);
@@ -6217,14 +6461,48 @@ impl Sched {
     /// `req`, `start`): granted ones, ones the node is setting up, and the queue. What a
     /// restarted master takes back ([`Sched::restore`]).
     pub fn live_lines(&self) -> Vec<String> {
+        self.live_set().collect()
+    }
+
+    /// [`Self::live_lines`] as `leases.live` holds them, a line each.
+    pub(super) fn live_text(&self) -> String {
+        let mut text = String::new();
+        for line in self.live_set() {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text
+    }
+
+    /// What [`Self::live_lines`] is made of now: while [`Self::unchanged_since`] holds of it, the
+    /// lines are the same.
+    pub(super) fn live_stamp(&self) -> LiveStamp {
+        // the ends whose lines leave the live set with time alone
+        let ended = self.ended.iter().filter(|l| l.req.kind == Kind::Timed).filter_map(|l| l.ended_ms).map(|end| (end, TIMED_SERIES_MS));
+        let series = self.bench_series.values().map(|end| (*end, BENCH_SERIES_MS));
+        let until = ended.chain(series).map(|(end, kept)| end.saturating_add(kept)).filter(|t| *t > self.clock).min().unwrap_or(u64::MAX);
+        LiveStamp { sched: self.serial, writes: self.live_writes(), from: self.clock, until }
+    }
+
+    pub(super) fn unchanged_since(&self, stamp: &LiveStamp) -> bool {
+        stamp.sched == self.serial && stamp.writes == self.live_writes() && (stamp.from..stamp.until).contains(&self.clock)
+    }
+
+    /// Every part of the live set counts its own writes: no write leaves the sum as it was.
+    fn live_writes(&self) -> u64 {
+        let Self { leases, ended, bench_series, links, holds, restoring, unledgered, uncosted, live_called, grant_held, wm_wait, yielded, .. } = self;
+        leases.writes + ended.writes + bench_series.writes + links.writes + holds.writes + restoring.writes + unledgered.writes + uncosted.writes + live_called.writes + grant_held.writes + wm_wait.writes + yielded.writes
+    }
+
+    fn live_set(&self) -> impl Iterator<Item = String> + '_ {
         self.leases
             .iter()
             .filter(|l| matches!(l.state, State::Granted | State::Starting | State::Queued))
             .map(|l| {
-                let mut req = l.req.clone();
+                let mut req = std::borrow::Cow::Borrowed(&l.req);
                 // Preserve the canonical pinned revision in restart snapshots too.
-                if let Some((_, pin)) = req.needs.iter().find(|(k, _)| k == "git-pin") { req.rev = Some(pin.clone()); }
-                req.priority = l.priority;
+                if let Some((_, pin)) = l.req.needs.iter().find(|(k, _)| k == "git-pin") { req.to_mut().rev = Some(pin.clone()); }
+                if req.priority != l.priority { req.to_mut().priority = l.priority; }
                 let mut output = String::new();
                 if l.state.live() {
                     if let Some(vm) = l.vm {
@@ -6268,7 +6546,6 @@ impl Sched {
             .chain(self.unledgered.iter().map(|(id, line)| Self::unledgered_line(id, line)))
             // and its costs line ([`Self::uncosted`])
             .chain(self.uncosted.iter().map(|(id, line)| Self::uncosted_line(id, line)))
-            .collect()
     }
 
     /// The live set's line that keeps ended lease `id`'s costs `line` for a restart
@@ -6285,7 +6562,7 @@ impl Sched {
     /// The costs lines of ended leases a previous master did not write ([`Self::uncosted`]), by
     /// id: the restarted master writes them.
     pub fn take_uncosted(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.uncosted).into_iter().collect()
+        std::mem::take(&mut *self.uncosted).into_iter().collect()
     }
 
     /// The live set's line that keeps ended lease `id`'s ledger `line` for a restart
@@ -6302,7 +6579,7 @@ impl Sched {
     /// The ledger lines of ended leases a previous master did not write ([`Self::unledgered`]),
     /// by id: the restarted master writes them.
     pub fn take_unledgered(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.unledgered).into_iter().collect()
+        std::mem::take(&mut *self.unledgered).into_iter().collect()
     }
 
     /// The node of an ended lease whose cleanup is not confirmed yet, if `id` is one.
@@ -6399,7 +6676,7 @@ impl Sched {
             let end = v.get("ended_ms").and_then(super::num).map(|x| x as u64)?;
             if req.kind != Kind::Timed || now.saturating_sub(end) >= TIMED_SERIES_MS { return None; }
             let mut l = self.proposed(id, req, now);
-            l.asked_class = asked_class;
+            l.asked_class = asked_class.into();
             l.enqueued_ms = enqueued_ms;
             l.place_from = place_from;
             l.state = State::Ended(v.get("how").and_then(|x| x.as_str()).unwrap_or("released").to_string());
@@ -6424,7 +6701,7 @@ impl Sched {
             }
             if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) {
                 if let Some(a) = asked { l.asked_ms = l.asked_ms.min(a); }
-                l.asked_class = asked_class;
+                l.asked_class = asked_class.into();
                 l.beat_ms = now + RESTORE_GRACE_MS;
                 l.deploy_pin = v.get("deploy_pin").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_string);
                 // a pin from a master that kept no pin time counts from this restart: its 30 min
@@ -6484,7 +6761,7 @@ impl Sched {
             asked_ms: v.get("asked_ms").and_then(|v| v.as_u64()).or(req.since_ms).unwrap_or_else(|| v.get("granted_ms").and_then(|v| v.as_u64()).unwrap_or(now)),
             enqueued_ms,
             place_from,
-            asked_class,
+            asked_class: asked_class.into(),
             priority: req.priority,
             req,
             state: if state == "starting" { State::Starting } else { State::Granted },
@@ -6507,6 +6784,7 @@ impl Sched {
             start: v.get("start").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             git_ship: None,
             info: String::new(),
+            info_running: false,
             ram_held_gb: None,
             ram_peak_gb: None,
             call_peak_gb: None,
@@ -6584,8 +6862,8 @@ impl Sched {
     /// bot holds (`devhub hold`: a series with longer gaps). A series gone cold between its runs
     /// would time its next run's compile, and nobody would see it.
     pub fn series_lanes(&self, now: u64) -> Vec<String> {
-        let mut out: std::collections::BTreeSet<String> = self.leases.iter().filter(|l| l.req.kind == Kind::Timed).map(|l| l.req.lane.clone()).collect();
-        out.extend(self.ended.iter().filter(|l| l.req.kind == Kind::Timed && (l.req.series.is_some() || l.ended_ms.is_some_and(|e| now.saturating_sub(e) < TIMED_SERIES_MS))).map(|l| l.req.lane.clone()));
+        let mut out: std::collections::BTreeSet<String> = self.leases.iter().filter(|l| l.req.kind == Kind::Timed).map(|l| l.req.lane.to_string()).collect();
+        out.extend(self.ended.iter().filter(|l| l.req.kind == Kind::Timed && (l.req.series.is_some() || l.ended_ms.is_some_and(|e| now.saturating_sub(e) < TIMED_SERIES_MS))).map(|l| l.req.lane.to_string()));
         out.extend(self.held_branches.iter().map(|b| b.strip_prefix("rc-").unwrap_or(b).to_string()));
         out.into_iter().collect()
     }
@@ -6638,6 +6916,7 @@ impl Sched {
     pub fn cleaned(&mut self, node: &str, id: &str, teardown_ms: u64) {
         self.cleanup_unknown.remove(id);
         self.native_wait.remove(node);
+        self.start_wait.retain(|(n, _), _| n != node);
         if self.restoring.get(id).is_some_and(|(n, ..)| n == node) {
             self.restoring.remove(id);
         }
@@ -6757,7 +7036,7 @@ impl Sched {
     /// The lanes of the queued overlay asks: a reclaim keeps their own JIT trees (`dev/lane-jit/<lane>`,
     /// a cold JIT build each when taken), as the node keeps those of its running leases.
     pub fn queued_overlay_lanes(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.leases.iter().filter(|l| l.state == State::Queued && l.req.src == Src::Overlay).map(|l| l.req.lane.clone()).collect();
+        let mut v: Vec<String> = self.leases.iter().filter(|l| l.state == State::Queued && l.req.src == Src::Overlay).map(|l| l.req.lane.to_string()).collect();
         v.sort();
         v.dedup();
         v
@@ -6821,7 +7100,7 @@ impl Sched {
                 let dev = self.dev(name);
                 NodeView {
                     name: name.clone(),
-                    addr: n.addr.clone(),
+                    addr: n.addr.as_str().into(),
                     up: n.up,
                     dev,
                     dev_set: n.dev.is_some(),
@@ -6892,7 +7171,10 @@ impl Sched {
             return Err(format!("refused on {name}: {why}").into());
         }
         if let Some(over) = l.req.exec_profile.as_ref().and_then(|p| c.exec_limits.and_then(|limits| p.over(limits))) { return Err(over.into()); }
-        l.req.check_platform(c)?;
+        l.req.check_platform(c).map_err(|e| match &l.req.process {
+            Some(why) if is_makepados(c) => Never::from(format!("{e} (no domain runs it: {why})")),
+            _ => e.into(),
+        })?;
         if l.req.hub_build() { return Self::holds(c, l, cost).map_err(Never::from); }
         let k = l.req.kind;
         // A Mac takes any work, within its RAM and its timed work ([`Self::mac_refusal`]). An
@@ -7006,7 +7288,7 @@ impl Sched {
         if self.nodes.values().any(|n| n.caps.as_ref().is_some_and(|h| holds_jit(h, id) && same_platform(c, h))) { return Ok(()); }
         let held: Vec<&str> = self.nodes.iter().filter(|(_, n)| n.caps.as_ref().is_some_and(|h| holds_jit(h, id))).map(|(name, _)| name.as_str()).collect();
         let by = if held.is_empty() { "no box holds it".to_string() } else { format!("held by {}, none of its platform", held.join(" ")) };
-        Err(format!("holds no JIT {id} ({by}; a lease builds only its pin's own JIT, as an overlay; without --jit it runs that one)"))
+        Err(format!("holds no Relax build {id} ({by}; a lease builds only its pin's own Relax Compiler, as an overlay; without --jit it runs that one)"))
     }
 
     /// The JIT a lease asks for by id (`--jit`) on its box.
@@ -7040,9 +7322,9 @@ impl Sched {
         let id = Self::asked_jit(l)?;
         if holds_jit(c, id) || self.builds_own(c, l, id) || self.jit_source(name, l).is_some() { return None; }
         Some(if !c.has("jit-copy") {
-            format!("its hub lacks jit-copy (to copy JIT {id} in): waits for its update")
+            format!("its hub lacks jit-copy (to copy Relax build {id} in): waits for its update")
         } else {
-            format!("JIT {id}: no box that holds it is up (and updated) to copy it here")
+            format!("Relax build {id}: no box that holds it is up (and updated) to copy it here")
         })
     }
 
@@ -7059,8 +7341,9 @@ impl Sched {
             if c.vm_cores != 0 && required > f64::from(c.vm_cores) {
                 return Err(format!("needs {required} cores, a Linux VM has {}", c.vm_cores));
             }
-            if c.vm_ram_gb > 0.0 && cost.ram_gb > c.vm_ram_gb {
-                return Err(format!("needs {} GB RAM, a Linux VM has {:.2} GB", cost.ram_gb, c.vm_ram_gb));
+            let limit = guest_memory_gb(c)?;
+            if limit > 0.0 && cost.ram_gb > limit {
+                return Err(format!("needs {} GB RAM, a Linux VM has {limit:.2} GB usable", cost.ram_gb));
             }
         }
         let cost = host_cost(c, vm, *cost);
@@ -7522,6 +7805,8 @@ impl Sched {
     fn ram_most_on(&self, name: &str, l: &Lease) -> Option<f64> {
         let c = self.nodes.get(name)?.caps.as_ref()?;
         let budget = l.req.usable_ram(c, l.req.ram_budget(c));
+        // Host availability is checked against the reservation in fits().
+        if c.vm_ram_gb > 0.0 && l.req.vm_on(c).is_some() { return Some(budget); }
         if c.ram_gb <= 0.0 || c.ram_avail_gb <= 0.0 { return Some(budget); }
         let held: f64 = self.live_on_node(name, "").filter_map(|r| r.ram_held_gb).sum();
         Some(budget.min(c.ram_avail_gb + held + l.req.mac_swap_headroom(c)))
@@ -7732,7 +8017,7 @@ impl Sched {
 
     /// The p90 of a class's measured runs, once it has [`LEND_MIN_RUNS`] of them.
     fn wall_p90(&self, l: &Lease) -> Option<u64> {
-        let walls = self.walls.get(&(l.req.class().to_string(), l.req.kind.as_str().to_string())).filter(|w| w.len() >= LEND_MIN_RUNS)?;
+        let walls = self.walls.get(by(&(l.req.class(), l.req.kind.as_str()))).filter(|w| w.len() >= LEND_MIN_RUNS)?;
         let mut sorted: Vec<u64> = walls.iter().copied().collect();
         sorted.sort_unstable();
         Some(sorted[(sorted.len() * 9).div_ceil(10) - 1])
@@ -7931,7 +8216,7 @@ impl Sched {
     fn lacks_deployment(&self, name: &str, c: &Caps, l: &Lease) -> bool {
         !c.deploy.is_empty() && !self.deploy_stuck(name, c) && l.deploy_pin.as_deref().is_some_and(|pin| match (Pin::parse(pin), Pin::parse(&c.deploy)) {
             (Some(pin), Some(at)) => !at.fits(&pin),
-            _ => pin != c.deploy,
+            _ => c.deploy != pin,
         } && !self.landed_after(pin, &c.deploy))
     }
 
@@ -7947,7 +8232,7 @@ impl Sched {
     /// order is refused the same way until its tree changes, so nothing waits for its catch-up. It
     /// ends by itself as the box says another deployment.
     fn deploy_stuck(&self, name: &str, c: &Caps) -> bool {
-        self.deploy_refused.get(name).is_some_and(|at| *at == c.deploy)
+        self.deploy_refused.get(name).is_some_and(|at| c.deploy == *at)
     }
 
     /// Whether deployment `at` landed after `pin` (both pin keys) in [`Self::landed`]: each
@@ -8003,7 +8288,7 @@ impl Sched {
     pub fn update_pin(&self, node: &str) -> Option<(String, String)> {
         let q = self.first_timed(node)?;
         let c = self.nodes.get(node)?.caps.as_ref()?;
-        let at = q.deploy_pin.clone().filter(|_| !self.deploy_stuck(node, c)).or_else(|| Some(c.deploy.clone()).filter(|d| !d.is_empty()))?;
+        let at = q.deploy_pin.clone().filter(|_| !self.deploy_stuck(node, c)).or_else(|| Some(c.deploy.to_string()).filter(|d| !d.is_empty()))?;
         Some((q.id.clone(), at))
     }
 
@@ -8035,7 +8320,9 @@ impl Sched {
         let tips = Pin::parse(&self.tips);
         let fewer = |pin: &str| tips.as_ref().zip(Pin::parse(pin)).is_some_and(|(t, p)| t.nested.keys().any(|n| !p.nested.contains_key(n)));
         let firsts: HashSet<String> = self.nodes.keys().filter(|n| behind(n)).filter_map(|n| self.first_timed(n)).filter(|q| q.deploy_pin.as_deref().is_none_or(fewer)).map(|q| q.id.clone()).collect();
-        for l in self.leases.iter_mut().filter(|l| firsts.contains(&l.id)) {
+        for i in 0..self.leases.len() {
+            if !firsts.contains(&self.leases[i].id) { continue; }
+            let l = &mut self.leases[i];
             l.deploy_pin = Some(self.tips.clone());
             l.deploy_pin_ms = Some(now);
         }
@@ -8043,7 +8330,7 @@ impl Sched {
         let stale: Vec<(String, String)> = self.nodes.iter().filter_map(|(n, node)| {
             let c = node.caps.as_ref().filter(|c| !c.deploy.is_empty() && !self.deploy_stuck(n, c) && self.behind_ms(&c.deploy, now) > 0)?;
             let q = self.first_timed(n)?;
-            let was = q.deploy_pin.clone().unwrap_or_else(|| c.deploy.clone());
+            let was = q.deploy_pin.clone().unwrap_or_else(|| c.deploy.to_string());
             let since = q.deploy_pin_ms.unwrap_or(q.asked_ms);
             if was == self.tips || now.saturating_sub(since) < QUEUE_BEHIND_MS { return None; }
             Some((q.id.clone(), format!("{} timed of {}: first in line on {n} {} since its deployment pin {} without starting: pinned again to the tips {}. {n}'s deployment moves to them in its next gap and the run starts on them: its binary moved, so a timing against runs on {} compares across that move", q.id, q.req.lane, dur(now.saturating_sub(since)), short(&was), short(&self.tips), short(&was))))
@@ -8203,20 +8490,20 @@ impl Sched {
         let timed = l.req.kind == Kind::Timed;
         if self.is_live_job(l) {
             if !l.req.live_test_run() { return WmWaitBound::Exempt("live app session"); }
-            if jit.is_some_and(|s| s.end == 0) { return WmWaitBound::Exempt("building its JIT"); }
+            if jit.is_some_and(|s| s.end == 0) { return WmWaitBound::Exempt("building its Relax Compiler"); }
             if self.live_idle.contains(&l.id) { return WmWaitBound::Exempt("live test session between calls"); }
             let Some((ran_ms, measured, since)) = self.live_call_ran(l, now) else { return WmWaitBound::Unmeasured };
             return WmWaitBound::Measured { ran_ms, measure_ms: measured.max(60_000), against: format!("its measured {}", dur(measured)), timed, call_since: Some(since) };
         }
         if self.session(&l.req) && !l.req.unattended() { return WmWaitBound::Exempt("attended screen session"); }
-        if jit.is_some_and(|s| s.end == 0) { return WmWaitBound::Exempt("building its JIT"); }
+        if jit.is_some_and(|s| s.end == 0) { return WmWaitBound::Exempt("building its Relax Compiler"); }
         let build = if jit.is_some() { 0 } else { self.runner_build_ms(l) };
         let warm = jit.is_some() && l.req.class().ends_with(super::JIT_BUILD_RUN);
         let measured = if warm { self.warm_ms(l) } else { self.measured_ms(l) };
         let (mut measure_ms, mut against) = match (l.req.declared_ms(), measured.filter(|_| !super::lane_script(l.req.class()))) {
             (Some(d), _) => {
                 let mut base = format!("its declared {}", dur(d));
-                if build > 0 { base.push_str(&format!(" and its box's JIT build {}", dur(build))); }
+                if build > 0 { base.push_str(&format!(" and its box's Relax build {}", dur(build))); }
                 (d.max(60_000).saturating_add(build), base)
             }
             (_, Some(m)) => (m.max(60_000), format!("its {} {}", if warm { "warm run's measured" } else { "measured" }, dur(m))),
@@ -8272,7 +8559,7 @@ impl Sched {
     }
 
     fn wm_wait_line(node: &str, l: &Lease, ran_ms: u64, against: &str, waited_ms: u64, capture_detail: Option<&str>, end_cmd: &str) -> String {
-        let agent = l.req.agent.as_deref().filter(|a| !a.is_empty() && *a != l.req.lane).map_or(String::new(), |a| format!(" ({a})"));
+        let agent = l.req.agent.as_deref().filter(|a| !a.is_empty() && l.req.lane != *a).map_or(String::new(), |a| format!(" ({a})"));
         let waited = if waited_ms >= 60_000 { format!(", WM waited {}", dur(waited_ms)) } else { String::new() };
         let capture = capture_detail.map_or_else(|| "No capture taken (timed lease)".to_string(), |d| format!("Capture: {d}"));
         format!("{node}'s WM update waits on you ({} of {}{agent}, `{}`, running {} against {against}{waited}; {node} refuses new screen and gui leases until it ends). {capture}. Nothing ends it on time; if it hangs, {end_cmd}; that frees {node}", l.tag(), l.req.lane, l.req.class(), dur(ran_ms))
@@ -8448,7 +8735,7 @@ impl Sched {
             if jit.is_some_and(|s| s.end == 0) { continue; }
             // (built as its step: its command's run is what runs, without the build)
             let build = if jit.is_some() { 0 } else { self.runner_build_ms(l) };
-            let with_build = |base: String| if build == 0 { base } else { format!("{base} and its box's JIT build {}", dur(build)) };
+            let with_build = |base: String| if build == 0 { base } else { format!("{base} and its box's Relax build {}", dur(build)) };
             let warm = jit.is_some() && l.req.class().ends_with(super::JIT_BUILD_RUN);
             let script = super::lane_script(l.req.class());
             let measure = if warm { self.warm_ms(l) } else { self.measured_ms(l) };
@@ -8591,7 +8878,7 @@ impl Sched {
         let mut told = Vec::new();
         for (name, stale, since, applying) in spells {
             let seen = *self.stale_seen.entry((name.clone(), since)).or_insert(now);
-            if !applying && self.deploy_moved_ms.get(&name).is_some_and(|moved| *moved > seen) && !self.stale_told.contains(&(name.clone(), since)) {
+            if !applying && self.deploy_moved_ms.get(&name).is_some_and(|moved| *moved > seen) && !self.stale_told.contains(by(&(name.as_str(), since))) {
                 told.push((name, stale, since));
             }
         }
@@ -8957,7 +9244,7 @@ impl Sched {
             Some((i, looks.iter().any(Option::is_some), looks.iter().any(Option::is_none)))
         }).collect();
         for (i, noisy, quiet) in looks {
-            let l = &mut self.leases[i];
+            let l = &mut self.leases.unsaved()[i];
             if quiet { l.quiet_kept_ms = None; } else if noisy { l.quiet_kept_ms.get_or_insert(now); }
         }
     }
@@ -9066,7 +9353,7 @@ impl Sched {
                 let (text, since) = l.panic.as_ref()?;
                 let quiet = l.quiet_s.map(|s| s * 1000).filter(|ms| *ms >= PANIC_QUIET_MS)?;
                 (now.saturating_sub(*since) >= PANIC_QUIET_MS).then(|| {
-                    (l.id.clone(), format!("its run parked at a panic ({text}) for {} with no one to decide it (no inspector attached), every process of it idle (under {}% of a core, no I/O) for {}: nobody attends a {} lease, so devhub ends it. A JIT run of a script that must not park: `makepad run --unattended`; to inspect a parked panic, take the lease `--priority interactive`", dur(now.saturating_sub(*since)), super::exec::IDLE_CPU_PCT, dur(quiet), if l.req.kind == Kind::Timed { "timed" } else { "background" }))
+                    (l.id.clone(), format!("its run parked at a panic ({text}) for {} with no one to decide it (no inspector attached), every process of it idle (under {}% of a core, no I/O) for {}: nobody attends a {} lease, so devhub ends it. A Relax run of a script that must not park: `makepad run --unattended`; to inspect a parked panic, take the lease `--priority interactive`", dur(now.saturating_sub(*since)), super::exec::IDLE_CPU_PCT, dur(quiet), if l.req.kind == Kind::Timed { "timed" } else { "background" }))
                 })
             })
             .collect();
@@ -9135,7 +9422,7 @@ impl Sched {
             let charge = self.charged(r).cores;
             let measured = self.measured_cores_now(r).unwrap_or(0.0);
             if self.builds_jit_now(r) && charge >= r.cost.cores + 0.5 {
-                format!(" building its JIT, charged {charge} cores (granted {}, measured {measured:.1})", r.cost.cores)
+                format!(" building its Relax Compiler, charged {charge} cores (granted {}, measured {measured:.1})", r.cost.cores)
             } else {
                 let held = self.grant_held.get(&r.id).map_or(String::new(), |c| format!(", held to {c:.0}"));
                 ((charge - r.cost.cores).abs() >= 0.5 || !held.is_empty()).then(|| format!(" cores {charge} (granted {}, measured {measured:.1}{held})", r.cost.cores)).unwrap_or_default()
@@ -9275,7 +9562,7 @@ impl Sched {
         if let Some(vm) = r.vm {
             c.cores = c.cores.max(f64::from(vm.cores));
             c.gpus = 0;
-            c.ram_gb = c.ram_gb.max(vm.reserve_gb);
+            c.ram_gb = vm.reserve_gb;
         }
         c
     }
@@ -9323,9 +9610,8 @@ impl Sched {
     /// OS family, else on any, with the margin of any measured RAM ([`Self::measured_ram`]). None
     /// before a first one measured: its charge then follows what it holds, as any lease's does.
     pub(super) fn jit_build_ram(&self, node: &str) -> Option<f64> {
-        let key = |os: &str| (os.to_string(), "jit-build".to_string(), String::new());
-        let family = self.os_of(node).and_then(|os| self.family_peaks.get(&key(os))).filter(|q| !q.is_empty());
-        let peaks = family.or_else(|| self.peaks.get(&("jit-build".to_string(), String::new())).filter(|q| !q.is_empty()))?;
+        let family = self.os_of(node).and_then(|os| self.family_peaks.get(by(&(os, "jit-build", "")))).filter(|q| !q.is_empty());
+        let peaks = family.or_else(|| self.peaks.get(by(&("jit-build", ""))).filter(|q| !q.is_empty()))?;
         Some((ram_p90(peaks) * 1.2).max(0.5))
     }
 
@@ -9347,7 +9633,7 @@ impl Sched {
     /// with the app idle at 5.1 GB; their box's budget had become 17.6 GB, and the calls never got
     /// in, one waiting over 5 min (11-06).
     fn call_ram(&self, l: &Lease) -> f64 {
-        if let Some(vm) = l.vm { return vm.reserve_gb.max(l.ram_held_gb.unwrap_or(0.0)); }
+        if let Some(vm) = l.vm { return vm.reserve_gb; }
         let gb = self.own_call_peak(l).map_or(l.cost.ram_gb, |gb| (gb * 1.2).max(0.5));
         match l.node.as_deref().and_then(|n| self.nodes.get(n)).and_then(|n| n.caps.as_ref()) {
             Some(c) => gb.min(l.req.ram_budget(c)),
@@ -9626,7 +9912,7 @@ impl Sched {
     fn warm_on(&self, name: &str, l: &Lease) -> bool {
         if let Some(c) = self.nodes[name].caps.as_ref().filter(|c| l.req.native(c.role())) {
             c.native.iter().any(|lane| lane == l.req.tree_lane())
-        } else { self.warm.contains(&(l.req.lane.clone(), name.to_string())) }
+        } else { self.warm.contains(by(&(l.req.lane.as_str(), name))) }
     }
 
     #[cfg(feature = "checkout")]
@@ -9636,7 +9922,7 @@ impl Sched {
 
     #[cfg(feature = "checkout")]
     pub(crate) fn forget_warm(&mut self, lane: &str, node: &str) {
-        self.warm.remove(&(lane.to_string(), node.to_string()));
+        self.warm.remove(by(&(lane, node)));
     }
 
     /// What an ask past its lane's cap is told in its answer ([`Lease::class_note`]): how many of
@@ -9766,7 +10052,7 @@ impl Sched {
         let run = self.run_ms(l);
         for g in self.newest_gates().into_iter().filter(|g| g.state != State::Queued && could(g)) {
             let Some(landed) = self.landed.iter().map(|(_, ms)| *ms).filter(|ms| *ms > g.asked_ms).min() else { continue };
-            let shortest = self.walls.get(&(g.req.class().to_string(), g.req.kind.as_str().to_string())).and_then(|w| w.iter().min().copied()).unwrap_or(0);
+            let shortest = self.walls.get(by(&(g.req.class(), g.req.kind.as_str()))).and_then(|w| w.iter().min().copied()).unwrap_or(0);
             let (due, live) = match g.ended_ms {
                 Some(end) => (end.max(landed), false),
                 None => (g.granted_ms.unwrap_or(g.asked_ms).saturating_add(shortest).max(landed), true),
@@ -9862,6 +10148,9 @@ impl Sched {
         // its hub build went in above)
         if let Some(h) = c.hand_held.as_ref().filter(|_| l.req.node.as_deref() != Some(name) || l.req.upkeep()) {
             return Err(Block::new(format!("{}: only work that names the box goes beside it", h.line())));
+        }
+        if let Some(why) = self.start_wait.get(by(&(name, l.req.run_lane(c)))) {
+            return Err(Block::new(why.clone()));
         }
         if let Some(why) = self.native_wait.get(name).filter(|_| l.req.native(c.role())) {
             return Err(Block { reason: why.clone(), blockers: Vec::new(), disk: why.contains("disk below"), on: None });
@@ -10353,7 +10642,7 @@ impl Sched {
             // (a JIT build is charged the jobs it was admitted on beside its run's grant: no overrun,
             // though "8.0 on a grant of 4" read as one, 11-16)
             if r.building_jit() || self.jit_build_charge(name, r).is_some() {
-                return Some(format!("{id} builds its JIT on {charge:.0} (its run's grant: {:.0})", r.cost.cores));
+                return Some(format!("{id} builds its Relax Compiler on {charge:.0} (its run's grant: {:.0})", r.cost.cores));
             }
             Some(format!("{id} measured {charge:.1} on a grant of {:.0}", r.cost.cores))
         }).collect();
@@ -10423,7 +10712,7 @@ impl Sched {
                 let (_, m) = c.busy_leases.iter().find(|(l, m)| l == work.unwrap_or(id.as_str()) && *m >= over + 1.0)?;
                 let what = match work { Some(DEPLOY_BUILD) => " (its deployment's build)", Some(_) => " (its hub's build)", None => "" };
                 named.push(id.clone());
-                if building { return Some(format!("{id}{what} {m:.1} cores (building its JIT, charged {over:.0})")); }
+                if building { return Some(format!("{id}{what} {m:.1} cores (building its Relax Compiler, charged {over:.0})")); }
                 Some(format!("{id}{what} {m:.1} cores (granted {g:.0})"))
             }).collect();
             // what the box measured for a lease id none of the master's leases there has: charged
@@ -10610,7 +10899,7 @@ impl Sched {
         } else if self.leases.iter().any(|o| o.id != r.id && o.req.kind == Kind::Timed && o.req.lane == r.req.lane && o.state.live()) {
             u64::MAX
         } else {
-            self.timed_turn.get(&r.req.lane).map_or(r.asked_ms, |ended| r.asked_ms.max(*ended))
+            self.timed_turn.get(r.req.lane.as_str()).map_or(r.asked_ms, |ended| r.asked_ms.max(*ended))
         }
     }
 
@@ -10755,7 +11044,7 @@ impl Sched {
         self.starved(o)
             && !self.cpu_aged.contains(&o.id)
             && ((o.asked_ms, o.seq) < (l.asked_ms, l.seq) || l.req.upkeep() || l.req.hub_build())
-            && !(self.first_lanes.contains(&l.req.lane) && !self.first_lanes.contains(&o.req.lane))
+            && !(self.first_lanes.contains(l.req.lane.as_str()) && !self.first_lanes.contains(o.req.lane.as_str()))
             && !(o.req.tests_shard() && l.req.landing_gate())
     }
 
@@ -10857,7 +11146,7 @@ impl Sched {
         } else {
             "background"
         };
-        let first = if self.first_lanes.contains(&l.req.lane) { ", its lane put first" } else { "" };
+        let first = if self.first_lanes.contains(l.req.lane.as_str()) { ", its lane put first" } else { "" };
         let short = l.req.hub_build().then(|| self.hub_ram_short(name, l, cost.ram_gb)).flatten();
         let (floor, margin) = match short {
             Some((room, need)) => {
@@ -10990,9 +11279,9 @@ impl Sched {
     fn jit_said(&self, name: &str, l: &Lease, holds: &Holds) -> String {
         let loader = l.req.set_up_on_node() && (l.req.loader.as_deref().is_some_and(|id| !id.is_empty()) || !l.req.jit_ids().is_empty());
         if !loader || l.req.upkeep() { return String::new(); }
-        if self.has_loader(name, l) { return "; its JIT is there".into(); }
-        if let Some(r) = self.jit_building(name, l) { return format!("; its JIT builds there ({})", r.id); }
-        if self.jit_source(name, l).is_some() { return "; its JIT is copied there".into(); }
+        if self.has_loader(name, l) { return "; its Relax Compiler is there".into(); }
+        if let Some(r) = self.jit_building(name, l) { return format!("; its Relax Compiler builds there ({})", r.id); }
+        if self.jit_source(name, l).is_some() { return "; its Relax Compiler is copied there".into(); }
         let elsewhere: Vec<String> = self.nodes.iter().filter(|(n, st)| n.as_str() != name && st.up && (self.has_loader(n, l) || self.jit_building(n, l).is_some())).map(|(n, _)| {
             let cost = self.cost_on(n, l);
             let why = match self.now_fits_as(n, l, &cost, holds, false) {
@@ -11002,14 +11291,14 @@ impl Sched {
             format!("{n}: {why}")
         }).collect();
         let build = dur(self.build_ms(name, l));
-        if elsewhere.is_empty() { format!("; cold: builds its JIT (~{build}), no box holds it") } else { format!("; cold: builds its JIT (~{build}); held on {}", elsewhere.join("; ")) }
+        if elsewhere.is_empty() { format!("; cold: builds its Relax Compiler (~{build}), no box holds it") } else { format!("; cold: builds its Relax Compiler (~{build}); held on {}", elsewhere.join("; ")) }
     }
 
     /// A [`Pass`], said.
     fn pass_said(&self, p: Pass, l: &Lease) -> String {
         match p {
             Pass::NoHold => "no hold applies".into(),
-            Pass::Short => "a short run by its class's measure, its JIT on the box: it passes every hold but exclusive work's".into(),
+            Pass::Short => "a short run by its class's measure, its Relax Compiler on the box: it passes every hold but exclusive work's".into(),
             Pass::Look => "a look, which takes next to nothing: it passes every hold but exclusive work's".into(),
             Pass::Top => "the hot bucket goes first".into(),
             Pass::LiveLaunch => "a live launch goes ahead of background work; the holder keeps its place".into(),
@@ -11104,7 +11393,7 @@ impl Sched {
         // full box in the look before a landing's gate took that hold; the gate waited behind its
         // 267 s build, then moved boxes, and started 7.8 min after its ask (L989013, 11-13).
         if self.live_launch(l) && self.cold_on(name, l) {
-            return Err(Block::by(format!("held for {} (a live launch that builds its JIT cold here passes no hold: it waits its turn)", h.id), &h.id));
+            return Err(Block::by(format!("held for {} (a live launch that builds its Relax Compiler cold here passes no hold: it waits its turn)", h.id), &h.id));
         }
         // A holder passed for longer than its own run takes the box next ([`Self::overpassed`]):
         // nothing goes ahead of it, interactive or not, and the box drains for it; only what fits
@@ -11167,7 +11456,7 @@ impl Sched {
         // a lane the user put first takes a box another lane's lease holds (a box's hub build
         // still goes first on its box, and a landing's gate, which the first lanes' landings
         // wait on too)
-        if self.first_lanes.contains(&l.req.lane) && !self.first_lanes.contains(&owner.req.lane) && !owner.req.hub_build() && !owner.req.landing_gate() { return Ok(Pass::FirstLane); }
+        if self.first_lanes.contains(l.req.lane.as_str()) && !self.first_lanes.contains(owner.req.lane.as_str()) && !owner.req.hub_build() && !owner.req.landing_gate() { return Ok(Pass::FirstLane); }
         // A tests run's shards are one unit: a sibling's hold keeps none of them from holding a box
         // of its own (no reservation goes through another candidate box, [`Self::can_wait`]). With
         // one shard holding, its siblings held nothing, and lane leases granted on every other box
@@ -11528,9 +11817,9 @@ impl Sched {
             },
             None => {
                 let all: Vec<&String> = self.nodes.keys().collect();
-                let ok: Vec<&String> = all.iter().copied().filter(|n| self.excluded.get(&(l.req.lane.clone(), (*n).clone())).is_none_or(|until| *until <= self.clock)).collect();
+                let ok: Vec<&String> = all.iter().copied().filter(|n| self.excluded.get(by(&(l.req.lane.as_str(), n.as_str()))).is_none_or(|until| *until <= self.clock)).collect();
                 if ok.is_empty() && !all.is_empty() {
-                    let until = all.iter().map(|&node| self.excluded[&(l.req.lane.clone(), node.clone())]).min().unwrap();
+                    let until = all.iter().map(|&node| self.excluded[by(&(l.req.lane.as_str(), node.as_str()))]).min().unwrap();
                     return Err(Place::wait("every node is one you cancelled this lane on (name a node to override)".into(), None, None, all.into_iter().cloned().collect(), Waits::Until(until)));
                 }
                 ok
@@ -11639,7 +11928,7 @@ impl Sched {
             && owner.req.kind != Kind::Ci
             && !self.is_live_job(owner)
             && !self.live_launch(owner)
-            && !self.first_lanes.contains(&owner.req.lane)
+            && !self.first_lanes.contains(owner.req.lane.as_str())
             && !self.drains_box(owner)
             && !self.reserves(name, owner)
             && self.overpassed(owner).is_none()
@@ -12126,7 +12415,7 @@ impl Sched {
         }
         // (a lease that ended took its hold with it: no word to its box)
         let granted: HashSet<&str> = self.leases.iter().filter(|r| r.state == State::Granted).map(|r| r.id.as_str()).collect();
-        self.grant_held.retain(|id, _| granted.contains(id.as_str()));
+        if !self.grant_held.keys().all(|id| granted.contains(id.as_str())) { self.grant_held.retain(|id, _| granted.contains(id.as_str())); }
         changes.into_iter().map(|(id, node, cores)| {
             match cores { Some(c) => { self.grant_held.insert(id.clone(), c); } None => { self.grant_held.remove(&id); } }
             Action::HoldGrant { id, node, cores }
@@ -12283,7 +12572,7 @@ impl Sched {
     /// ([`Self::place`]); pinned, that box may (its lane's choice). A cut run can peak past what it
     /// got, into the OOM killer, where nothing else said it ran on less (11-25).
     fn say_ram_cut(&mut self, node: &str, l: &Lease) {
-        if l.req.tests_shard() || l.req.upkeep() || !self.ram_cut(node, l) || self.ram_cut_said.contains(&l.req.class) { return; }
+        if l.req.tests_shard() || l.req.upkeep() || !self.ram_cut(node, l) || self.ram_cut_said.contains(l.req.class.as_str()) { return; }
         let Some(need) = self.measured_ram_on(node, l) else { return };
         let biggest = self.nodes.iter().filter(|(o, _)| self.takes_new_work(o, l)).filter_map(|(o, n)| {
             let c = n.caps.as_ref()?;
@@ -12298,7 +12587,7 @@ impl Sched {
             None => "no other box up may take it".to_string(),
         };
         let line = format!("{} ({}, class {}), {how}, runs on {node} on {:.1} GB, {gives}, under its class's measured need of {need:.1} GB (its peak {:.1} GB and a fifth): it can peak past it, into the OOM killer. {then}. Said once for its class", l.tag(), l.req.lane, l.req.class, l.cost.ram_gb, need / 1.2);
-        self.ram_cut_said.insert(l.req.class.clone());
+        self.ram_cut_said.insert(l.req.class.to_string());
         self.tell_lane(Sev::Warn, line, l);
     }
 
@@ -12405,7 +12694,7 @@ impl Sched {
             let can_park = may_park && has_live && self.drain_now(name, l, &cost).is_some();
             // Sessions that can park this look add no wait ahead of the ask.
             let remaining = if can_park { self.remaining_after(name, l, &cost, false) } else { self.remaining_ms(name, l, &cost) };
-            let key = (has_live && !can_park, remaining, self.sticky.get(&l.req.lane) != Some(name));
+            let key = (has_live && !can_park, remaining, self.sticky.get(l.req.lane.as_str()) != Some(name));
             if self.held_before.get(name.as_str()).is_some_and(|h| h.id == l.id) { held = Some((name, key)); }
             (name, key)
         }).min_by_key(|&(_, key)| key)?;
@@ -12499,7 +12788,7 @@ impl Sched {
         self.live_overran.remove(id);
         self.wm_wait.remove(id);
         self.live_call_charge.remove(id);
-        if let Some(l) = self.leases.iter_mut().find(|l| l.id == id) { l.call_look_due = true; }
+        if let Some(l) = self.leases.unsaved().iter_mut().find(|l| l.id == id) { l.call_look_due = true; }
     }
 
     /// An interactive live call starts with `cores` ([`Self::call_start_cores`]): its charge
@@ -12667,7 +12956,7 @@ impl Sched {
         let node = l.node.clone().ok_or_else(|| format!("{id} has no box"))?;
         l.req.holder = None;
         l.req.master = true;
-        l.req.job = Some(job.to_string());
+        l.req.job = Some(job.into());
         Ok((node, l.granted_ms.unwrap_or(self.clock)))
     }
 
@@ -13209,7 +13498,7 @@ impl Sched {
                 (false, None) => Place::Deny(format!("{}; {} never reported in", said(), unknown.join(" "))),
             };
         }
-        let sticky = self.sticky.get(&l.req.lane);
+        let sticky = self.sticky.get(l.req.lane.as_str());
         let benches = if l.req.kind == Kind::Timed { self.bench_nodes() } else { Vec::new() };
         let pin = l.req.rev.as_deref().and_then(Pin::of_rev);
         // Work other than timed takes a bench box last among those with room: one held by a live
@@ -13476,7 +13765,7 @@ impl Sched {
             .filter(|r| r.state == State::Queued && r.id != l.id && r.req.node.as_deref() == Some(node) && (r.asked_ms, r.seq) < (l.asked_ms, l.seq))
             // (one that waits for its work to ask again after a master's restart starts nowhere yet)
             .filter(|r| r.reask_by.is_none() && !r.req.exclusive() && !r.req.upkeep() && !r.req.hub_build() && self.lane_block(r).is_none() && self.pinned_for(r, node).is_some())
-            .filter(|r| !self.first_lanes.contains(&l.req.lane) || self.first_lanes.contains(&r.req.lane))
+            .filter(|r| !self.first_lanes.contains(l.req.lane.as_str()) || self.first_lanes.contains(r.req.lane.as_str()))
             .collect();
         if older.is_empty() || !self.candidates(l).is_ok_and(|names| names.iter().any(|n| n.as_str() != node)) { return None; }
         // (as if `l` held nothing there: it gives up a hold it has, [`Self::tick`])
@@ -13513,7 +13802,7 @@ impl Sched {
             // past its lane cap: after every lease within one (it takes only what they leave)
             let over = self.capped_rank(l, capped_interactive);
             // the lanes the user put first come before every other lane's work and the land queue's
-            let later = !self.first_lanes.contains(&l.req.lane);
+            let later = !self.first_lanes.contains(l.req.lane.as_str());
             if l.req.exclusive() { let o = self.exclusive_order(l); return (!l.req.top(), over, later, l.req.ci(), false, false, false, false, if o.0 { 0 } else { -1 }, u64::from(o.1) << 32 | (o.2 as u64) << 1 | u64::from(o.3), o.4, o.5); }
             // a leg owed a box ranks with interactive work by age: newer interactive work never
             // takes the box it waits for first (a live session got a Mac the moment its hub came
@@ -13617,7 +13906,7 @@ impl Sched {
     /// reason's "could start it now"); empty: none, or the lane has no such lease.
     pub fn starts_elsewhere(&mut self, lane: &str, now: u64) -> Vec<String> {
         self.clock = now;
-        let held = self.holds.clone();
+        let held = Holds::clone(&self.holds);
         self.refresh_interactive(&held);
         let holds = self.valid_holds(held);
         self.leases.iter().find(|l| l.state == State::Queued && l.req.lane == lane && l.req.node.is_some()).map_or_else(Vec::new, |l| self.free_elsewhere(l, &holds))
@@ -13634,7 +13923,7 @@ impl Sched {
     /// gave up 142 times in a day (11-27).
     pub fn soonest_start(&mut self, id: &str, now: u64) -> Option<u64> {
         self.clock = now;
-        let held = self.holds.clone();
+        let held = Holds::clone(&self.holds);
         self.refresh_interactive(&held);
         let holds = self.valid_holds(held);
         let l = self.get(id).filter(|l| l.state == State::Queued)?;
@@ -13657,7 +13946,7 @@ impl Sched {
     /// Read-only scheduling explanation: one current failed condition and its blockers per box.
     pub fn why_queued(&mut self, id: &str, now: u64) -> Result<Vec<String>, String> {
         self.clock = now;
-        let held = self.holds.clone();
+        let held = Holds::clone(&self.holds);
         self.refresh_interactive(&held);
         let holds = self.valid_holds(held);
         let l = self.get(id).ok_or_else(|| format!("no lease {id}"))?;
@@ -13670,7 +13959,7 @@ impl Sched {
         // a box the user's cancel keeps the lane off is no candidate, said here: left out, a near
         // empty box read as one the queue head could not fit (L634019, 11-08)
         let kept_off: Vec<(&String, u64)> = if l.req.node.is_some() { Vec::new() } else {
-            self.nodes.keys().filter_map(|n| self.excluded.get(&(l.req.lane.clone(), n.clone())).filter(|until| **until > self.clock).map(|until| (n, *until))).collect()
+            self.nodes.keys().filter_map(|n| self.excluded.get(by(&(l.req.lane.as_str(), n.as_str()))).filter(|until| **until > self.clock).map(|until| (n, *until))).collect()
         };
         let line = |name: &str, reason: &str, blockers: &[String]| {
             let cost = self.cost_on(name, l);
@@ -13692,7 +13981,7 @@ impl Sched {
     /// need the box lacks, a reservation or a better box all say no.
     pub fn starts_without(&mut self, id: &str, node: &str, gone: &[String], now: u64) -> bool {
         self.clock = now;
-        let held = self.holds.clone();
+        let held = Holds::clone(&self.holds);
         self.refresh_interactive(&held);
         let holds = self.valid_holds(held);
         let Some(l) = self.get(id).filter(|l| l.state == State::Queued).cloned() else { return false };
@@ -13842,8 +14131,8 @@ impl Sched {
         // Source reads and link calls run off the queue lock. Only complete trees
         // may pass to the holder, even when it ships no working-tree edits.
         for i in (0..self.leases.len()).rev() {
+            let Some(result) = self.leases[i].git_ship.as_ref().and_then(|s| s.get()).cloned() else { continue };
             let l = &mut self.leases[i];
-            let Some(result) = l.git_ship.as_ref().and_then(|s| s.get()).cloned() else { continue };
             l.finish_git_start();
             match result {
                 Ok(()) => l.state = State::Granted,
@@ -13854,7 +14143,7 @@ impl Sched {
             self.queue_busy_ms = now;
         }
         self.live_joined = self.leases.iter().filter(|l| l.state == State::Queued || l.state.live()).filter_map(|l| l.req.joins.clone()).collect();
-        { let live: HashSet<&String> = self.leases.iter().filter(|l| l.state.live()).map(|l| &l.id).collect(); self.live_idle.retain(|id| live.contains(id)); self.live_called.retain(|id| live.contains(id)); self.live_waiting.retain(|id| live.contains(id)); self.live_call_ms.retain(|id, _| live.contains(id)); self.live_call_end_ms.retain(|id, _| live.contains(id)); self.live_used.retain(|id, _| live.contains(id)); self.live_overran.retain(|id, _| live.contains(id)); self.wm_wait.retain(|id, _| live.contains(id)); self.wm_parking.retain(|id| live.contains(id)); self.live_call_charge.retain(|id, _| live.contains(id)); self.launch_quotas.retain(|id, _| live.contains(id)); self.grant_held.retain(|id, _| live.contains(id)); self.idle_said.retain(|id| live.contains(id)); self.timed_block_said.retain(|id| live.contains(id)); self.yielded.retain(|id, _| live.contains(id)); self.yield_at.retain(|id, _| live.contains(id)); self.overdue.retain(|id, _| live.contains(id)); self.pin_said.retain(|id| self.leases.iter().any(|l| l.id == *id && l.state == State::Queued)); self.parking_ram.retain(|id| live.contains(id)); self.stalled.retain(|id, _| live.contains(id)); self.stall_runs.retain(|id, _| live.contains(id)); self.overran.retain(|id, _| live.contains(id)); self.captures.retain(|id, _| live.contains(id)); }
+        { let live: HashSet<&String> = self.leases.iter().filter(|l| l.state.live()).map(|l| &l.id).collect(); self.live_idle.retain(|id| live.contains(id)); if !self.live_called.iter().all(|id| live.contains(id)) { self.live_called.retain(|id| live.contains(id)); } self.live_waiting.retain(|id| live.contains(id)); self.live_call_ms.retain(|id, _| live.contains(id)); self.live_call_end_ms.retain(|id, _| live.contains(id)); self.live_used.retain(|id, _| live.contains(id)); self.live_overran.retain(|id, _| live.contains(id)); if !self.wm_wait.keys().all(|id| live.contains(id)) { self.wm_wait.retain(|id, _| live.contains(id)); } self.wm_parking.retain(|id| live.contains(id)); self.live_call_charge.retain(|id, _| live.contains(id)); self.launch_quotas.retain(|id, _| live.contains(id)); if !self.grant_held.keys().all(|id| live.contains(id)) { self.grant_held.retain(|id, _| live.contains(id)); } self.idle_said.retain(|id| live.contains(id)); self.timed_block_said.retain(|id| live.contains(id)); if !self.yielded.keys().all(|id| live.contains(id)) { self.yielded.retain(|id, _| live.contains(id)); } self.yield_at.retain(|id, _| live.contains(id)); self.overdue.retain(|id, _| live.contains(id)); self.pin_said.retain(|id| self.leases.iter().any(|l| l.id == *id && l.state == State::Queued)); self.parking_ram.retain(|id| live.contains(id)); self.stalled.retain(|id, _| live.contains(id)); self.stall_runs.retain(|id, _| live.contains(id)); self.overran.retain(|id, _| live.contains(id)); self.captures.retain(|id, _| live.contains(id)); }
         // (while the master hears no box, what it hears of their runs is old: [`Self::deaf`])
         let deaf = self.deaf_since.is_some();
         if !deaf {
@@ -13879,9 +14168,11 @@ impl Sched {
         self.yield_warm(now);
         self.say_yield_unheard(now);
         // Close the previous tick's wait interval once, before placement can grant or end it.
-        for l in &mut self.leases { l.sample_queue(now); }
+        for i in 0..self.leases.len() {
+            if self.leases[i].queue_sample_due(now) { self.leases[i].sample_queue(now); }
+        }
         self.clock = now;
-        self.held_before = self.holds.clone();
+        self.held_before.clone_from(&self.holds);
         self.age_heads(now);
         self.cpu_aged = self.holds.iter().filter_map(|(name, h)| {
             let l = self.get(&h.id).filter(|l| l.state == State::Queued)?;
@@ -13905,7 +14196,7 @@ impl Sched {
         for id in unasked {
             if let Some(i) = self.leases.iter().position(|l| l.id == id) {
                 let l = &self.leases[i];
-                self.dropped_waits.insert((l.req.lane.clone(), Self::first_ask(l)), (now, l.phases.clone()));
+                self.dropped_waits.insert((l.req.lane.to_string(), Self::first_ask(l)), (now, l.phases.clone()));
                 self.keep_dropped_ask(i, now);
                 self.end_at(i, "unasked", Sev::Info, &format!("its work did not ask again within {} s of the master's restart", RESTORE_GRACE_MS / 1000), now);
             }
@@ -13926,11 +14217,10 @@ impl Sched {
         }
         // a gate lease holds one of the few gate slots: one that runs nothing gives it back
         let mut idle = Vec::new();
-        for l in self.leases.iter_mut().filter(|l| !deaf && l.req.kind == Kind::Gate && l.state.live()) {
-            let running = makepad_strict_json::parse(l.info.as_bytes()).ok().and_then(|v| v.get("running").and_then(|r| r.as_str()).map(|r| !r.is_empty())).unwrap_or(false);
+        for l in self.leases.unsaved().iter_mut().filter(|l| !deaf && l.req.kind == Kind::Gate && l.state.live()) {
             // from the last tick it ran something: a 21 min run counted from its grant was "10 min
             // idle" the moment it ended, and its lease went before its holder could release it (11-05)
-            if running {
+            if l.info_running {
                 l.idle_since = Some(now);
                 continue;
             }
@@ -13948,16 +14238,22 @@ impl Sched {
         if !deaf {
             self.end_forgotten_screens(now);
         }
-        for l in self.leases.iter_mut().filter(|l| l.state == State::Queued) {
-            l.priority = if self.interactive_lanes.contains(&l.req.lane) || self.first_lanes.contains(&l.req.lane) { Priority::Interactive } else { l.req.priority };
+        for i in 0..self.leases.len() {
+            let l = &self.leases[i];
+            if l.state != State::Queued { continue; }
+            let priority = if self.interactive_lanes.contains(l.req.lane.as_str()) || self.first_lanes.contains(l.req.lane.as_str()) { Priority::Interactive } else { l.req.priority };
+            if l.priority != priority { self.leases[i].priority = priority; }
         }
         for i in 0..self.leases.len() {
             if self.leases[i].state != State::Queued { continue; }
             let (class, source) = self.classify(&self.leases[i].req);
-            self.leases[i].cost_class = class;
-            self.leases[i].cost_source = source;
+            let l = &self.leases[i];
+            if (l.cost_class, l.cost_source) != (class, source) {
+                let l = &mut self.leases[i];
+                (l.cost_class, l.cost_source) = (class, source);
+            }
         }
-        let mut holds = std::mem::take(&mut self.holds);
+        let mut holds = std::mem::take(self.holds.unsaved());
         let mut deny = Vec::new();
         let mut waits: Vec<(usize, String, Vec<(String, String)>, Vec<Alt>)> = Vec::new();
         self.denying.clear();
@@ -14063,7 +14359,7 @@ impl Sched {
                         l.native_warm = native_warm;
                         l.warm = Some(warm);
                         l.ram_warm = Some(ram_warm);
-                        l.deployment = self.nodes.get(&node).and_then(|n| n.caps.as_ref()).map_or(String::new(), |c| c.deploy.clone());
+                        l.deployment = self.nodes.get(&node).and_then(|n| n.caps.as_ref()).map_or(String::new(), |c| c.deploy.to_string());
                         l.cost = cost;
                         l.run = run;
                         l.jit_jobs = jit_jobs;
@@ -14092,8 +14388,8 @@ impl Sched {
                         if let Some(o) = passed.and_then(|o| self.leases.iter_mut().find(|r| r.id == o)) { o.passed(passer, now); }
                         self.last_grant.insert(self.leases[i].req.cap_lane().to_owned(), now);
                         if buildish(kind) {
-                            self.sticky.insert(lane.clone(), node.clone());
-                            self.warm.insert((lane, node.clone()));
+                            self.sticky.insert(lane.to_string(), node.clone());
+                            self.warm.insert((lane.into(), node.clone()));
                         }
                         let mut note = self.leases[i].take_class_note();
                         note.push_str(&self.past_budget_said(&self.leases[i].id));
@@ -14230,7 +14526,7 @@ impl Sched {
         let queued: HashSet<&str> = self.leases.iter().filter(|l| l.state == State::Queued).map(|l| l.id.as_str()).collect();
         self.pin_held.retain(|id, _| queued.contains(id.as_str()));
         self.park_room.retain(|_, id| queued.contains(id.as_str()));
-        self.holds = holds;
+        *self.holds.unsaved() = holds;
         self.pin_updates(now);
         let rooms = self.park_room.len();
         for i in self.queue_order() {
@@ -14242,9 +14538,11 @@ impl Sched {
         }
         self.park_idle_live_for_ram();
         if self.park_room.len() > rooms {
-            let holds = std::mem::take(&mut self.holds);
-            self.holds = self.valid_holds(holds);
+            let holds = std::mem::take(self.holds.unsaved());
+            *self.holds.unsaved() = self.valid_holds(holds);
         }
+        // (a hold's end moves on each look; the live set names its box and ask alone)
+        if !self.holds.iter().map(|(n, h)| (n, &h.id)).eq(self.held_before.iter().map(|(n, h)| (n, &h.id))) { self.holds.touch(); }
         // a box whose older hub restarts only between runs: its live sessions park once idle
         // ([`Self::idle_live`]; an idle one held a bench box 22 min after its verdict, 11-02)
         let mut drains: Vec<&String> = self.update_drain.iter().collect();
@@ -14314,7 +14612,7 @@ impl Sched {
             let line = if warn && l.req.lane_warm() {
                 format!("{} for {} waiting {}, a spare box's warm-up for its lane, which nobody waits for: it moves to a box it may warm once one has room, or is dropped once it has waited past what it saves: {} in queue ({})", l.tag(), l.req.lane, dur(l.waited_ms(now)), ordinal(l.pos), l.reason)
             } else if warn && upkeep {
-                format!("{} for {} waiting {}, the box's next JIT, a background build; a lease that needs it sooner builds it: {} in queue ({})", l.tag(), l.req.lane, dur(l.waited_ms(now)), ordinal(l.pos), l.reason)
+                format!("{} for {} waiting {}, the box's next Relax build, a background build; a lease that needs it sooner builds it: {} in queue ({})", l.tag(), l.req.lane, dur(l.waited_ms(now)), ordinal(l.pos), l.reason)
             } else if warn {
                 let late = if l.eta_late { format!("; no expected start: {}", l.eta_late_by) } else { String::new() };
                 format!("{} for {} waiting {}{}: {} in queue ({}){late}", l.tag(), l.req.lane, dur(l.waited_ms(now)), l.owed_age(now), ordinal(l.pos), l.reason)
@@ -14342,7 +14640,7 @@ impl Sched {
         self.out.push(Action::Profile { closed, live: sample(&boxes, at), seq: self.profile_seq });
         self.profile_boxes = boxes;
         let past: Vec<f64> = self.leases.iter().map(|l| self.past_budget(l)).collect();
-        for (l, past) in self.leases.iter_mut().zip(past) { l.past_budget = past; }
+        for (l, past) in self.leases.unsaved().iter_mut().zip(past) { l.past_budget = past; }
         self.say_wait_ring(now);
         #[cfg(test)]
         self.assert_waits_typed_and_ringless();
@@ -14500,9 +14798,9 @@ mod tests {
 
     fn caps(cores: u32, ram: f64, role: Role) -> Caps {
         Caps {
-            features: super::super::FEATURES.iter().map(|f| f.to_string()).collect(),
+            features: super::super::FEATURES.iter().map(|&f| f.into()).collect(),
             native_trees: super::super::caps::NATIVE_TREES,
-            node: String::new(),
+            node: CompactStr::new(),
             arch: "x86_64".into(),
             os: "linux".into(),
             cores,
@@ -15124,7 +15422,7 @@ mod tests {
             s.live_call_ended(&a, asked);
             s.sticky.insert("bench".into(), "a".into());
             let mut timed = req("bench", Kind::Timed, node);
-            timed.series = series.map(str::to_string);
+            timed.series = series.map(Into::into);
             let timed = s.request(timed, asked);
             for (waited, held) in [(0, "a"), (LIVE_PARK_MS - 1, "a"), (LIVE_PARK_MS + 10, expected)] {
                 beat_all(&mut s, asked + waited);
@@ -15268,7 +15566,7 @@ mod tests {
         let mut s = sched(&[("a", caps(16, 64.0, Role::Pool))]);
         let ask = |s: &mut Sched, lane: &str| {
             let mut r = req(lane, Kind::Build, Some("a"));
-            (r.agent, r.cores) = (Some(format!("{lane}-agent")), Some(2.0));
+            (r.agent, r.cores) = (Some(format!("{lane}-agent").into()), Some(2.0));
             s.request(r, 0)
         };
         let (idle, busy) = (ask(&mut s, "idle"), ask(&mut s, "busy"));
@@ -15328,7 +15626,7 @@ mod tests {
         let mut s = sched(&[("b1", caps(16, 64.0, Role::Bench))]);
         let ask = |s: &mut Sched, lane: &str, patched: bool, at: u64| {
             let mut r = req(lane, Kind::Timed, Some("b1"));
-            (r.patched, r.agent) = (patched, Some(format!("{lane}-agent")));
+            (r.patched, r.agent) = (patched, Some(format!("{lane}-agent").into()));
             let id = s.request(r, at);
             let acts = s.tick(at);
             let said: Vec<String> = acts.iter().filter_map(|a| match a { Action::Event(e) if e.line.contains("do not run alike") => Some(e.line.clone()), _ => None }).collect();
@@ -16740,7 +17038,7 @@ mod tests {
                 let mut s = sched(&[("box-a", caps(16, 64.0, Role::Bench))]);
                 let mut r = req("bench", Kind::Timed, Some("box-a"));
                 r.est_min = Some(1.0); // isolate this note from the estimate note
-                r.class = format!("timed {command}");
+                r.class = format!("timed {command}").into();
                 if argv {
                     let args: Vec<_> = command.split_whitespace().map(str::to_string).collect();
                     r.run_options(Src::Tree, None, Some(1.0), "custom", &args);
@@ -16868,7 +17166,7 @@ mod tests {
     fn a_long_timed_run_keeps_its_box_through_its_boxs_catch_up() {
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
         let mut c = caps(16, 64.0, Role::Bench);
-        c.deploy = at(0);
+        c.deploy = at(0).into();
         let mut s = sched(&[("node-c", c)]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         let timed = |lane: &str, min: f64| {
@@ -17040,7 +17338,7 @@ mod tests {
             r
         };
         let mut c = caps(16, 64.0, Role::Bench);
-        c.deploy = at(0);
+        c.deploy = at(0).into();
         let mut s = sched(&[("box-a", c)]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         let long = s.request(timed("long"), 0);
@@ -17156,7 +17454,7 @@ mod tests {
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
         let mut deploy = at(0);
         let mut c = caps(16, 64.0, Role::Bench);
-        c.deploy = deploy.clone();
+        c.deploy = deploy.as_str().into();
         let mut s = sched(&[("box-a", c)]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         let cmpops = s.request(timed("cmpops", 20.0), 0);
@@ -17204,7 +17502,7 @@ mod tests {
                 None => {}
             }
             let mut c = caps(16, 64.0, Role::Bench);
-            (c.deploy, c.applying) = (deploy.clone(), applying.is_some());
+            (c.deploy, c.applying) = (deploy.as_str().into(), applying.is_some());
             s.set_caps("box-a", c, now);
             beat_all(&mut s, now);
             let granted = grants(&s.tick(now));
@@ -18415,7 +18713,7 @@ mod tests {
         s.request(ask("a", 14.0), 0);
         assert_eq!(grants(&s.tick(0)).len(), 1);
         let mut deploy = hub_ask();
-        deploy.lane = format!("{DEPLOY_BUILD}-box-a");
+        deploy.lane = format!("{DEPLOY_BUILD}-box-a").into();
         let deploy = s.request(deploy, 1);
         beat_all(&mut s, 1);
         assert!(grants(&s.tick(1)).contains(&deploy), "{:?}", state(&s, &deploy));
@@ -18429,7 +18727,7 @@ mod tests {
             let busy = s.request(ask("a", 14.0), 0);
             assert_eq!(grants(&s.tick(0)), vec![busy.clone()]);
             let mut deploy = hub_ask();
-            deploy.lane = format!("{DEPLOY_BUILD}-box-a");
+            deploy.lane = format!("{DEPLOY_BUILD}-box-a").into();
             let deploy = s.request(deploy, 1);
             let mut later = ask("later", 1.0);
             later.priority = Priority::Background;
@@ -18627,7 +18925,7 @@ mod tests {
                 None => {}
             }
             let mut c = caps(16, 64.0, Role::Bench);
-            (c.deploy, c.applying) = (deploy.clone(), applying.is_some());
+            (c.deploy, c.applying) = (deploy.as_str().into(), applying.is_some());
             s.set_caps("b1", c, now);
             beat_all(&mut s, now);
             s.tick(now);
@@ -18685,7 +18983,7 @@ mod tests {
         // with nothing to hold, and the box went on to the tips before any run
         let mut deploy = at(0);
         let mut c0 = caps(16, 64.0, Role::Bench);
-        c0.deploy = deploy.clone();
+        c0.deploy = deploy.as_str().into();
         let mut s = sched(&[("b1", c0)]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         let mut applying: Option<(u64, String)> = None;
@@ -18734,7 +19032,7 @@ mod tests {
                 None => {}
             }
             let mut c = caps(16, 64.0, Role::Bench);
-            (c.deploy, c.applying) = (deploy.clone(), applying.is_some());
+            (c.deploy, c.applying) = (deploy.as_str().into(), applying.is_some());
             s.set_caps("b1", c, now);
             beat_all(&mut s, now);
             s.tick(now);
@@ -18760,7 +19058,7 @@ mod tests {
     fn a_box_past_a_timed_asks_pin_has_it() {
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
         let mut c0 = caps(16, 64.0, Role::Bench);
-        c0.deploy = at(2);
+        c0.deploy = at(2).into();
         let mut s = sched(&[("b1", c0)]);
         (s.tips, s.landed) = (at(3), vec![(at(1), 0), (at(2), 0), (at(3), 0)]);
         let a = s.request(req("a", Kind::Timed, Some("b1")), 0);
@@ -18796,7 +19094,7 @@ mod tests {
     #[test]
     fn a_timed_ask_a_larger_box_runs_waits_in_no_line_of_a_smaller_one() {
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
-        let bench = |ram: f64| { let mut c = caps(16, ram, Role::Bench); c.deploy = at(0); c };
+        let bench = |ram: f64| { let mut c = caps(16, ram, Role::Bench); c.deploy = at(0).into(); c };
         let mut s = sched(&[("big", bench(128.0)), ("small", bench(16.0))]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         s.record_resources("huge", "timed", Some(24.0), None);
@@ -18835,7 +19133,7 @@ mod tests {
     fn a_box_that_refuses_its_deployment_runs_timed_work_on_what_it_has() {
         const MIN: u64 = 60_000;
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
-        let bench = |n: u64| { let mut c = caps(16, 64.0, Role::Bench); c.deploy = at(n); c };
+        let bench = |n: u64| { let mut c = caps(16, 64.0, Role::Bench); c.deploy = at(n).into(); c };
         let mut s = sched(&[("box-a", bench(0))]);
         (s.tips, s.landed) = (at(3), vec![(at(1), 0), (at(2), 0), (at(3), 0)]);
         let now = 40 * MIN;
@@ -18884,7 +19182,7 @@ mod tests {
         // a behind box's first timed ask pins the tips; one pinned at the pair alone, from before
         // a repository was followed, is pinned again, and one that names them all keeps its pin
         let mut c = s.nodes["b1"].caps.clone().unwrap();
-        c.deploy = at(0);
+        c.deploy = at(0).into();
         s.set_caps("b1", c, 60 * MIN);
         let tips = format!("{},apps={:040}", at(3), 7);
         s.tips = tips.clone();
@@ -18962,11 +19260,11 @@ mod tests {
         let pin = format!("{},commercial={}", "a".repeat(40), "c".repeat(40));
         let other = format!("{},commercial={}", "b".repeat(40), "d".repeat(40));
         let mut a = caps(16, 64.0, Role::Pool);
-        a.tree = other.clone();
-        a.deploy = pin.clone();
+        a.tree = other.as_str().into();
+        a.deploy = pin.as_str().into();
         let mut b = a.clone();
-        b.tree = pin;
-        b.deploy = other;
+        b.tree = pin.into();
+        b.deploy = other.into();
         let mut s = sched(&[("node-b", a), ("node-a", b)]);
         let mut r = req("ci", Kind::Ci, None);
         r.rev = Some(format!("work@{},commercial=main@{}", "a".repeat(40), "c".repeat(40)));
@@ -19110,10 +19408,10 @@ mod tests {
         let (sha, other) = ("a".repeat(40), "b".repeat(40));
         let mut at = caps(16, 64.0, Role::Pool);
         at.load1 = 3.0;
-        at.tree = format!("{other},commercial={}", "c".repeat(40));
+        at.tree = format!("{other},commercial={}", "c".repeat(40)).into();
         at.native = vec!["x".into()];
         let mut off = caps(16, 64.0, Role::Pool);
-        off.tree = format!("{sha},commercial={}", "c".repeat(40));
+        off.tree = format!("{sha},commercial={}", "c".repeat(40)).into();
         let mut s = sched(&[("at", at), ("off", off)]);
         let mut r = req("x", Kind::Test, None);
         r.rev = Some(format!("rc-x@{sha},commercial=main@{}", "c".repeat(40)));
@@ -19594,7 +19892,7 @@ mod tests {
             assert_eq!(grants(&s.tick(0)), vec![busy], "the box is full");
             let ids: Vec<String> = (1..=gates).map(|at| {
                 let mut r = overlay("gates", None, 4.0);
-                (r.hand_in, r.class, r.priority) = (true, class.to_string(), Priority::Interactive);
+                (r.hand_in, r.class, r.priority) = (true, class.into(), Priority::Interactive);
                 s.request(r, at)
             }).collect();
             beat_all(&mut s, 10);
@@ -19615,7 +19913,7 @@ mod tests {
             let busy = s.request(overlay("busy", Some("a"), 16.0), 0);
             assert_eq!(grants(&s.tick(0)), vec![busy], "the box is full");
             let mut g = overlay("gates", None, 4.0);
-            (g.hand_in, g.class, g.priority) = (true, "check:quick".to_string(), Priority::Interactive);
+            (g.hand_in, g.class, g.priority) = (true, "check:quick".into(), Priority::Interactive);
             let gate = s.request(g, 1);
             beat_all(&mut s, 10);
             assert_eq!(grants(&s.tick(10)), vec![gate.clone()], "the short gate past the cores");
@@ -19644,17 +19942,17 @@ mod tests {
         let busy = s.request(overlay("busy", Some("a"), 15.5), 0);
         assert_eq!(grants(&s.tick(0)), vec![busy], "the box is all but full");
         let mut warm = overlay("warm", None, 1.0);
-        warm.class = "check:quick".to_string();
+        warm.class = "check:quick".into();
         let warm = s.request(warm, 1);
         let other = s.request(overlay("other", None, 1.0), 2);
         let mut cold = overlay("cold", None, 1.0);
-        (cold.class, cold.own_jit) = ("check:quick".to_string(), vec!["jit-cold".to_string()]);
+        (cold.class, cold.own_jit) = ("check:quick".into(), vec!["jit-cold".to_string()]);
         let cold = s.request(cold, 3);
         beat_all(&mut s, 10);
         assert_eq!(grants(&s.tick(10)), vec![warm.clone()], "the short test past the cores: {:?}", [state(&s, &cold), state(&s, &other)]);
         assert!(state(&s, &other).1.starts_with("budget cores 16, in use 16.5"), "an unmeasured ask is no short run: {:?}", state(&s, &other));
         let c = s.get(&cold).unwrap();
-        assert!(s.short_run(c) && !s.short_on("a", c), "a short class with its JIT cold on the box is no short run there: {:?}", state(&s, &cold));
+        assert!(s.short_run(c) && !s.short_on("a", c), "a short class with its Relax Compiler cold on the box is no short run there: {:?}", state(&s, &cold));
         release_clean(&mut s, &warm, 11);
         beat_all(&mut s, 12);
         s.tick(12);
@@ -19676,7 +19974,7 @@ mod tests {
         beat_all(&mut s, at);
         assert!(grants(&s.tick(at)).is_empty(), "the head does not fit: {:?}", state(&s, &head));
         let mut short = overlay("short", None, 1.0);
-        short.class = "check:quick".to_string();
+        short.class = "check:quick".into();
         let short = s.request(short, at + 1);
         let other = s.request(overlay("other", None, 1.0), at + 1);
         beat_all(&mut s, at + 2);
@@ -19707,7 +20005,7 @@ mod tests {
             let busy = s.request(overlay("busy", Some("a"), 14.0), 0);
             assert_eq!(grants(&s.tick(0)), vec![busy.clone()], "the box is busy");
             let mut r = overlay("lane", None, 4.0);
-            (r.cores, r.class) = (None, class.to_string());
+            (r.cores, r.class) = (None, class.into());
             let head = s.request(r, 1);
             beat_all(&mut s, later);
             let granted = grants(&s.tick(later));
@@ -19747,7 +20045,7 @@ mod tests {
         let busy = s.request(overlay("busy", Some("a"), 14.0), 0);
         assert_eq!(grants(&s.tick(0)), vec![busy], "the box is busy");
         let mut r = overlay("head", None, 4.0);
-        r.class = "check:minute".to_string();
+        r.class = "check:minute".into();
         let head = s.request(r, 1);
         beat_all(&mut s, 30_000);
         assert!(grants(&s.tick(30_000)).is_empty() && state(&s, &head).1.starts_with("budget cores"), "before its bound it waits: {:?}", state(&s, &head));
@@ -19773,7 +20071,7 @@ mod tests {
         beat_all(&mut s, 1);
         assert_eq!(grants(&s.tick(1)), vec![prebuild.clone()], "the box is full: {:?}", state(&s, &prebuild));
         let mut r = overlay("head", None, 4.0);
-        r.class = "check:minute".to_string();
+        r.class = "check:minute".into();
         let head = s.request(r, 1);
         beat_all(&mut s, 61_001);
         assert!(grants(&s.tick(61_001)).is_empty() && state(&s, &head).0 == "queued", "past its bound, beside the box's prebuild: {:?}", state(&s, &head));
@@ -19789,7 +20087,7 @@ mod tests {
         let busy = s.request(overlay("busy", Some("a"), 14.0), 0);
         assert_eq!(grants(&s.tick(0)), vec![busy.clone()]);
         let mut r = overlay("head", None, 4.0);
-        r.class = "check:minute".to_string();
+        r.class = "check:minute".into();
         let head = s.request(r, 1);
         let mut look = pool();
         (look.cpu_pct, look.cpu_wait, look.busy_leases) = (Some(100.0), Some(1.0), vec![(busy.clone(), 14.0)]);
@@ -20036,12 +20334,12 @@ mod tests {
         let jit = |end: u64| format!(r#"{{"phases":[{{"phase":"jit","blocker":"","boxes":[],"start_ms":0,"end_ms":{end}}}]}}"#);
         s.set_info(&built, &jit(0), 0);
         assert_eq!(ids(&s, 600_000), vec![], "5x its 2 min, not past it");
-        assert_eq!(ids(&s, 600_001), vec![("slow".to_string(), 600_001, 120_000, "its measured 2m00s".to_string()), ("declared".to_string(), 600_001, 120_000, "its declared 2m00s".to_string())]);
+        assert_eq!(ids(&s, 600_001), vec![("slow".into(), 600_001, 120_000, "its measured 2m00s".to_string()), ("declared".into(), 600_001, 120_000, "its declared 2m00s".to_string())]);
         s.set_info(&built, &jit(590_000), 590_000);
-        assert_eq!(s.run_ms(s.get(&built).unwrap()), 710_000, "its class's 2 min and its box's JIT build");
+        assert_eq!(s.run_ms(s.get(&built).unwrap()), 710_000, "its class's 2 min and its box's Relax build");
         let built_over = |at: u64| ids(&s, at).into_iter().filter(|(lane, ..)| lane == "built").collect::<Vec<_>>();
         assert_eq!(built_over(1_190_000), vec![], "5x its 2 min from its build's end, not past it");
-        assert_eq!(built_over(1_190_001), vec![("built".to_string(), 600_001, 120_000, "its measured 2m00s".to_string())]);
+        assert_eq!(built_over(1_190_001), vec![("built".into(), 600_001, 120_000, "its measured 2m00s".to_string())]);
     }
 
     /// A run whose box builds its JIT first (its first run says `+jit-build`) is held to its warm
@@ -20086,12 +20384,12 @@ mod tests {
         beat_all(&mut s, 28 * 60_000);
         let a = s.tick(28 * 60_000);
         assert_eq!((warned(&a, &tree), warned(&a, &declared)), (0, 1), "twice its 14 min is no stall yet; past twice its 6 min is: {a:?}");
-        assert!(captured(&a, &declared, "against its declared 5m00s and its box's JIT build 1m00s"), "{a:?}");
-        assert!(captured(&a, &quick, "against its kind's 5m00s and its box's JIT build 1m00s (its class has no measure yet)"), "its warm 2 min is under the floor: {a:?}");
+        assert!(captured(&a, &declared, "against its declared 5m00s and its box's Relax build 1m00s"), "{a:?}");
+        assert!(captured(&a, &quick, "against its kind's 5m00s and its box's Relax build 1m00s (its class has no measure yet)"), "its warm 2 min is under the floor: {a:?}");
         beat_all(&mut s, 28 * 60_000 + 1_000);
         let a = s.tick(28 * 60_000 + 1_000);
         assert_eq!(warned(&a, &tree), 1);
-        assert!(captured(&a, &tree, "against its warm run's 10m00s and its box's JIT build 4m00s (its class has no measure yet)"), "{a:?}");
+        assert!(captured(&a, &tree, "against its warm run's 10m00s and its box's Relax build 4m00s (its class has no measure yet)"), "{a:?}");
     }
 
     /// What a lease runs now is what its stall check judges. While its box builds its JIT (its
@@ -20165,14 +20463,14 @@ mod tests {
         s.set_info(&small, &info(0), 1_000);
         assert_eq!(s.charged_on("a").cores, 16.0, "from the beat, before any caps poll measures the build");
         let row = s.lease_view_line(s.get(&small).unwrap(), 1_000);
-        assert!(row.contains("building its JIT, charged 16 cores (granted 4, measured 0.0)"), "its row says the charge is its build's, not a run past its grant: {row}");
+        assert!(row.contains("building its Relax Compiler, charged 16 cores (granted 4, measured 0.0)"), "its row says the charge is its build's, not a run past its grant: {row}");
         let second = s.request(overlay("second"), 2_000);
         assert!(grants(&s.tick(2_000)).is_empty());
         assert_eq!(state(&s, &second), ("queued".to_string(), "budget cores 16, in use 16, asked 4".to_string()));
         // built
         s.set_info(&small, &info(60_000), 60_000);
         assert_eq!(s.charged_on("a").cores, 4.0);
-        assert!(!s.lease_view_line(s.get(&small).unwrap(), 60_000).contains("building its JIT"), "built, its row no longer says so");
+        assert!(!s.lease_view_line(s.get(&small).unwrap(), 60_000).contains("building its Relax Compiler"), "built, its row no longer says so");
         beat_all(&mut s, 60_000);
         assert_eq!(grants(&s.tick(60_000)), vec![second.clone()]);
         s.started(&second, "{}");
@@ -20360,7 +20658,7 @@ mod tests {
         beat_all(&mut s, WAIT_WARN_MS + 1);
         let acts = s.tick(WAIT_WARN_MS + 1);
         let said = |id: &str, sev: Sev| acts.iter().filter(|a| matches!(a, Action::Event(r) if r.sev == sev && r.line.starts_with(&format!("{id} ")) && r.line.contains(" waiting "))).map(|a| format!("{a:?}")).collect::<Vec<_>>();
-        for (id, what) in [(&prebuild, "the box's next JIT"), (&warm, "a spare box's warm-up for its lane")] {
+        for (id, what) in [(&prebuild, "the box's next Relax build"), (&warm, "a spare box's warm-up for its lane")] {
             assert_eq!(state(&s, id).0, "queued", "{what}");
             assert!(said(id, Sev::Info).len() == 1 && said(id, Sev::Info)[0].contains(what) && said(id, Sev::Warn).is_empty(), "{what}: {acts:?}");
         }
@@ -20377,7 +20675,7 @@ mod tests {
         // own screen run waits for its user (live:runner-windows sat 92 min idle, 11-21)
         let screen = |s: &mut Sched, lane: &str, node: &str| {
             let mut r = req(lane, Kind::Screen, Some(node));
-            r.class = format!("screen powershell -NoProfile -ExecutionPolicy @{lane}");
+            r.class = format!("screen powershell -NoProfile -ExecutionPolicy @{lane}").into();
             s.request(r, 0)
         };
         let (shard, own) = (screen(&mut s, CI_LANE, "d"), screen(&mut s, "lane", "e"));
@@ -20436,7 +20734,7 @@ mod tests {
         s.set_info(&gone, &info(60, false), 60_000);
         beat_all(&mut s, 60_000);
         s.tick(60_000);
-        assert_eq!(state(&s, &timed), ("ended panicked".to_string(), format!("its run parked at a panic ({said}) for 1m00s with no one to decide it (no inspector attached), every process of it idle (under 5% of a core, no I/O) for 1m00s: nobody attends a timed lease, so devhub ends it. A JIT run of a script that must not park: `makepad run --unattended`; to inspect a parked panic, take the lease `--priority interactive`")));
+        assert_eq!(state(&s, &timed), ("ended panicked".to_string(), format!("its run parked at a panic ({said}) for 1m00s with no one to decide it (no inspector attached), every process of it idle (under 5% of a core, no I/O) for 1m00s: nobody attends a timed lease, so devhub ends it. A Relax run of a script that must not park: `makepad run --unattended`; to inspect a parked panic, take the lease `--priority interactive`")));
         assert_eq!(state(&s, &agent).0, "granted", "its agent decides the park");
         assert_eq!(state(&s, &newer).0, "granted", "its panic is 10 s old");
         assert_eq!(state(&s, &gone).0, "granted", "its node no longer says a panic");
@@ -20455,7 +20753,7 @@ mod tests {
         let mut s = sched(&[("a", caps(16, 64.0, Role::Pool)), ("b", caps(16, 64.0, Role::Pool)), ("c", caps(16, 64.0, Role::Pool)), ("d", caps(16, 64.0, Role::Pool))]);
         let live = |s: &mut Sched, lane: &str, class: &str, node: &str| {
             let mut r = req(lane, Kind::Test, Some(node));
-            (r.live, r.class) = (true, class.to_string());
+            (r.live, r.class) = (true, class.into());
             s.request(r, 0)
         };
         let call = live(&mut s, "live-W1", "live:test:relax-compiler:lib", "a");
@@ -20629,7 +20927,7 @@ mod tests {
         for _ in 0..3 { s.record_node_cost(build, "build", "n0", 600_000); }
         let leg = |s: &mut Sched, lane: &str, agent: Option<&str>, node: &str| {
             let mut r = req(lane, Kind::Test, Some(node));
-            r.agent = agent.map(str::to_string);
+            r.agent = agent.map(Into::into);
             s.request(r, 0)
         };
         let jitlegs = leg(&mut s, "jitlegs-full-a", Some("devhub-jitlegs"), "n0");
@@ -21848,7 +22146,7 @@ mod tests {
         let mut s = sched(&[("a", caps(16, 64.0, Role::Pool)), ("b", caps(16, 64.0, Role::Pool)), ("c", caps(16, 64.0, Role::Pool))]);
         let screen = |s: &mut Sched, lane: &str, node: &str, class: &str, est_min: Option<f64>| {
             let mut r = req(lane, Kind::Screen, Some(node));
-            (r.class, r.est_min) = (class.to_string(), est_min);
+            (r.class, r.est_min) = (class.into(), est_min);
             let id = s.request(r, 0);
             s.tick(0);
             assert!(s.started(&id, "{}"), "{id} granted");
@@ -22128,6 +22426,7 @@ mod tests {
         r.keep_dir = Some(if cfg!(windows) { r"C:\devhub-keep" } else { "/devhub-keep" }.into());
         r.cores_default = true;
         r.lost_on = vec!["box-a".into(), "box-b".into()];
+        r.process = Some("harness = false".into());
         let jobless = r.to_json();
         assert_eq!(Req::parse(&jobless).unwrap(), r, "a jobless ask round-trips");
         assert!(makepad_strict_json::parse(jobless.as_bytes()).unwrap().get("job").is_none(), "a jobless ask omits the wire field");
@@ -22309,7 +22608,7 @@ mod tests {
         let mut s = sched(&[("mac", caps(10, 16.0, Role::Hot))]);
         let ask = |lane: &str, kind: Kind, ram: Option<f64>| {
             let mut r = overlay(lane, None, 1.0);
-            (r.kind, r.ram_gb, r.cost, r.cost_asked, r.class) = (kind, ram, CostClass::Small, true, lane.to_string());
+            (r.kind, r.ram_gb, r.cost, r.cost_asked, r.class) = (kind, ram, CostClass::Small, true, lane.into());
             r
         };
         let show = s.request(ask("show", Kind::Screen, None), 0);
@@ -22347,7 +22646,7 @@ mod tests {
         let on_mac = |lane: &str, kind: Kind, ram: Option<f64>| {
             let mut r = overlay(lane, None, 1.0);
             r.needs = vec![("os".into(), "macos".into())];
-            (r.kind, r.ram_gb, r.class) = (kind, ram, lane.to_string());
+            (r.kind, r.ram_gb, r.class) = (kind, ram, lane.into());
             r
         };
         for _ in 0..3 { s.record_resources("repro", "test", Some(12.5), None); }
@@ -23619,7 +23918,7 @@ mod tests {
         let host = Caps {
             os: "makepados".into(), apply: "store".into(), native_trees: 0,
             features: vec!["domain-runs".into(), "overlay-edits".into(), "ship-done".into()],
-            tree: "a".repeat(40), ..caps(16, 64.0, Role::Pool)
+            tree: "a".repeat(40).into(), ..caps(16, 64.0, Role::Pool)
         };
         let mut check = req("topic", Kind::Test, None);
         check.class = "test makepad check pkg".into();
@@ -23635,7 +23934,7 @@ mod tests {
         assert!(plain.never_places(&Req { own_jit: vec!["changed".into()], ..check.clone() }).is_some());
         assert!(plain.never_places(&Req { loader: Some("selected".into()), ..check.clone() }).is_some());
         let mut blobs = host.clone();
-        blobs.features.extend(["git-blobs", "nested", "tell", "detach"].map(String::from));
+        blobs.features.extend(["git-blobs", "nested", "tell", "detach"].map(CompactStr::from));
         let dirty = Req {
             rev: Some(format!("work@{},commercial=main@{},apps=main@{}", "b".repeat(40), "c".repeat(40), "d".repeat(40))),
             needs: parse_needs("os=makepados"), patched: true, src: Src::Overlay, ..check.clone()
@@ -23663,7 +23962,7 @@ mod tests {
         assert!(plain.get(&id).unwrap().req.needs.is_empty(), "a process retry loses the domain selection");
 
         let guest = Caps { vm: vec!["linux-x64".into()], shared_gpu: "GPU".into(), vulkan: "venus".into(), ..host };
-        let cpu = Caps { vulkan: String::new(), ..guest.clone() };
+        let cpu = Caps { vulkan: CompactStr::new(), ..guest.clone() };
         let mut gpu = Req { needs: parse_needs("os=linux,gpu=1"), ..check.clone() };
         assert!(!gpu.meets_needs(&cpu));
         gpu.needs = parse_needs("gpu=1");
@@ -23676,6 +23975,7 @@ mod tests {
             ("test:pkg", "os=linux,gpu=1", "vm"),
             ("test makepad run pkg", "vulkan=1", "vm"),
             ("native:test:pkg", "", "vm"),
+            ("check-tests:pkg", "", "domain"),
             ("build cargo build", "vm=linux", "vm"),
         ] {
             let mut s = sched(&[("host", guest.clone())]);
@@ -23699,7 +23999,7 @@ mod tests {
     fn a_domain_lease_charges_no_disk_on_a_full_store() {
         let scope = Caps {
             os: "makepados".into(), arch: "aarch64".into(), apply: "store".into(), native_trees: 0,
-            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(String::from).to_vec(),
+            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(CompactStr::from).to_vec(),
             disk_free_gb: 0.4, disk_total_gb: 2.0, disk_floor_gb: 0.0, ram_avail_gb: 2.4,
             ..caps(6, 4.0, Role::Pool)
         };
@@ -23723,7 +24023,7 @@ mod tests {
     fn vm_host() -> Caps {
         Caps {
             os: "makepados".into(), apply: "store".into(), native_trees: 0,
-            features: ["domain-runs", "overlay-edits", "git-blobs", "ship-done", "detach", "tell"].map(String::from).to_vec(),
+            features: ["domain-runs", "overlay-edits", "git-blobs", "ship-done", "detach", "tell"].map(CompactStr::from).to_vec(),
             vm: vec!["linux-x64".into()], vm_cores: 2, vm_ram_gb: 3.0,
             vm_pool: Some(super::super::VmPool::new(2, 5.0, true, true)),
             vulkan: "venus".into(), disk_free_gb: 25.0, ..caps(16, 32.0, Role::Pool)
@@ -23732,6 +24032,71 @@ mod tests {
 
     fn embedded(lane: &str, needs: &str) -> Req {
         Req { class: "test:pkg".into(), needs: parse_needs(needs), src: Src::Overlay, ..req(lane, Kind::Test, None) }
+    }
+
+    #[test]
+    fn a_guest_is_charged_for_a_gpu_only_when_it_has_one() {
+        let mut host = vm_host();
+        host.vm_pool.as_mut().unwrap().gpu_reserve_gb = 6.5;
+        for (needs, ram_gb) in [("lane=vm", 5.0), ("lane=vm,vm-gpu=venus", 6.5), ("lane=vm,vm-gpu=exclusive", 6.5)] {
+            let mut s = sched(&[("host", host.clone())]);
+            let id = s.request(embedded("topic", needs), 0);
+            assert_eq!(grants(&s.tick(0)), [id], "{needs}");
+            assert_eq!(s.charged_on("host").ram_gb, ram_gb, "{needs}");
+        }
+        // A reservation that cannot hold the guest rules out only the guests charged by it.
+        for bad in [f64::NAN, f64::INFINITY, host.vm_ram_gb / 2.0] {
+            host.vm_pool.as_mut().unwrap().gpu_reserve_gb = bad;
+            assert!(embedded("topic", "lane=vm").check_platform(&host).is_ok(), "{bad}");
+            assert!(embedded("topic", "lane=vm,vm-gpu=venus").check_platform(&host).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn guest_swap_extends_the_command_limit_but_never_the_physical_charge() {
+        let host = Caps {
+            ram_gb: 16.0, ram_avail_gb: 7.0, vm_ram_gb: 6.0, vm_swap_gb: 8.0,
+            vm_pool: Some(super::super::VmPool::new(1, 6.1, false, false)), ..vm_host()
+        };
+        assert!(runners_said(&host).iter().any(|s| s.contains("6.00 GB RAM + 8.00 GB swap (6.10 GB reserved)")));
+        let mut s = sched(&[("host", host.clone())]);
+        let ask = |ram| Req { ram_gb: Some(ram), rev: Some(format!("work@{}", "a".repeat(40))), ..embedded("build", "os=linux") };
+        assert!(s.never_places(&ask(12.0)).is_none());
+        assert!(s.never_places(&ask(14.0)).unwrap().contains("12.00 GB usable"));
+        assert!(embedded("build", "lane=vm,ram=12").meets_needs(&host));
+        assert!(!embedded("build", "lane=vm,ram=12.1").meets_needs(&host));
+        let id = s.request(ask(10.0), 0);
+        assert_eq!(grants(&s.tick(0)), [id.clone()], "{:?}", state(&s, &id));
+        assert_eq!(s.get(&id).unwrap().cost.ram_gb, 10.0);
+        assert_eq!(s.charged_on("host").ram_gb, 6.1);
+        let mut restored = sched(&[("host", host.clone())]);
+        assert!(s.live_lines().iter().any(|line| restored.restore(line, 1).as_ref() == Some(&id)));
+        assert_eq!(restored.charged_on("host").ram_gb, 6.1);
+        let plain = Caps { vm_swap_gb: 0.0, ..host.clone() };
+        assert!(sched(&[("host", plain)]).never_places(&ask(10.0)).is_some());
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let broken = Caps { vm_swap_gb: bad, ..host.clone() };
+            assert!(ask(1.0).check_platform(&broken).is_err());
+            assert!(embedded("domain", "os=makepados").meets_needs(&broken));
+        }
+    }
+
+    #[test]
+    fn any_arch_is_an_explicit_opt_in_and_the_vm_reports_its_own_toolchain() {
+        let arm = crate::os::makepados::hardware(crate::embed::Hardware {
+            os: "makepados".into(), arch: "aarch64".into(), vm: vec!["linux-arm64".into()],
+            vm_ram_gb: 6.0, vm_swap_gb: 8.0, rustc: "1.100.0".into(), ..Default::default()
+        });
+        let arm = Caps::parse(&arm.to_json()).unwrap();
+        assert_eq!(arm.vm_swap_gb, 8.0);
+        assert!(embedded("check", "os=linux,arch=any,rustc_eq=1.100.0").meets_needs(&arm));
+        assert!(!embedded("check", "os=linux,arch=any,rustc_eq=1.99.0").meets_needs(&arm));
+        assert!(!embedded("check", "os=linux").meets_needs(&arm));
+        assert!(!embedded("check", "arch=x64,os=linux").meets_needs(&arm));
+        for host in [arm, vm_host(), caps(8, 16.0, Role::Pool)] {
+            assert!(embedded("check", "os=linux,arch=any").meets_needs(&host));
+        }
+        assert!(!linux_vm(&Caps { vm: vec!["linux-any".into()], ..vm_host() }));
     }
 
     #[test]
@@ -23768,6 +24133,67 @@ mod tests {
         }
         // a native domain has no guest: its jobs need no arch
         assert!(sched(&[("arm", arm)]).never_places(&command("makepad test pkg", "")).is_none());
+    }
+
+    /// A command a domain cannot run never reaches one, and `check --tests`, the pre-land check's
+    /// other half, does.
+    #[test]
+    fn a_domain_takes_exactly_the_commands_it_can_run() {
+        let bare = Caps { vm: vec![], vm_pool: None, vulkan: CompactStr::new(), ..vm_host() };
+        let linux = caps(16, 64.0, Role::Pool);
+        let cargo = "cargo run --profile host -q -p makepad-run --bin makepad --";
+        let ask = |class: &str, command: String| {
+            let mut r = req("topic", Kind::Test, None);
+            r.rev = Some(format!("work@{}", "a".repeat(40)));
+            r.run_options(Src::Overlay, None, None, class, &command.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+            Req::parse(&r.to_json()).unwrap()
+        };
+        for (class, command) in [("check-tests:a +1", "check -p a -p b --tests"), ("check:a", "check -p a"),
+            ("test:a", "test a --profile release-checks"), ("test:a:t", "test a --profile release-checks --test t"), ("", "test a --tests")] {
+            let r = ask(class, format!("{cargo} {command}"));
+            assert_eq!((r.process.as_deref(), r.run_lane(&bare)), (None, RunLane::Domain), "{class} {command}");
+            assert!(sched(&[("host", bare.clone())]).never_places(&r).is_none(), "{class} {command}");
+        }
+        for (class, command, why) in [("test:a", "test a --example e", "--example"), ("", "test a --doc", "Linux VM"), ("test:a", "test a --profile dev", "release-checks")] {
+            let r = ask(class, format!("{cargo} {command}"));
+            let said = sched(&[("host", bare.clone())]).never_places(&r).unwrap();
+            assert!(said.contains(why), "{command}: {said}");
+            assert_eq!(r.run_lane(&vm_host()), RunLane::Vm, "{command}");
+            let mut s = sched(&[("host", bare.clone()), ("linux", linux.clone())]);
+            let id = s.request(r, 0);
+            assert_eq!(grants(&s.tick(0)), [id.clone()], "{command}: {:?}", state(&s, &id));
+            assert_eq!(node_of(&s, &id).as_deref(), Some("linux"), "{command}");
+        }
+        // its package's own needs, and a sandbox: said beside a command a domain would take
+        let mut offline = ask("live:test:a:lib", format!("{cargo} run a"));
+        assert_eq!(offline.run_lane(&bare), RunLane::Domain);
+        offline.needs_process("an offline run");
+        assert!(sched(&[("host", bare)]).never_places(&offline).unwrap().contains("an offline run"));
+        // a master that predates the field still reads what no domain would take anyway
+        assert!(!ask("", "cargo test -p a".into()).to_json().contains("process"));
+    }
+
+    /// `busy: ..` at a start is the node's state of a moment: the box stays the lease's, after its
+    /// next caps, and its other runner takes work meanwhile.
+    #[test]
+    fn a_busy_start_waits_for_the_box_and_bars_it_from_nothing() {
+        let host = vm_host();
+        let mut s = sched(&[("host", host.clone())]);
+        let test = s.request(embedded("a", "os=makepados"), 0);
+        assert_eq!(grants(&s.tick(0)), [test.clone()], "{:?}", state(&s, &test));
+        s.start_busy(&test, "host lease-start L1: busy: less than 2048 MiB available for a domain compile");
+        assert!(grants(&s.tick(1)).is_empty());
+        let (word, why) = state(&s, &test);
+        assert!(word.contains("queued") && why.contains("2048 MiB"), "{word}: {why}");
+        let vm = s.request(embedded("b", "lane=vm"), 1);
+        assert_eq!(grants(&s.tick(1)), [vm], "the VM has room of its own");
+        s.set_caps("host", host.clone(), 2);
+        assert_eq!(grants(&s.tick(2)), [test.clone()], "{:?}", state(&s, &test));
+        s.start_busy(&test, "host lease-start L1: busy: again");
+        s.set_caps("linux", caps(16, 32.0, Role::Pool), 3);
+        let free = s.request(embedded("c", ""), 3);
+        assert_eq!(grants(&s.tick(3)), [free.clone()]);
+        assert_eq!(node_of(&s, &free).as_deref(), Some("linux"), "a box that takes any goes on at once");
     }
 
     #[test]
@@ -23816,6 +24242,10 @@ mod tests {
         for expected in ["shared GPU GPU", "Linux VM 2 CPU slots", "2 vCPU", "3.00 GB each", "5.00 GB reserved", "CPU ready", "Venus not ready", "exclusive PCI ready"] {
             assert!(line.contains(expected), "{expected} in {line}");
         }
+        assert!(line.contains("MakepadOS Relax domains"), "{line}");
+        let bare = Caps { vm: vec![], vm_pool: None, no_vm: "no guest kernel".into(), ..host.clone() };
+        assert!(runners_said(&bare).iter().any(|s| s.contains("no Linux VM (no guest kernel)")), "{:?}", runners_said(&bare));
+        assert!(runners_said(&caps(16, 64.0, Role::Pool)).is_empty(), "a Linux box has no such lanes");
         host.vm_pool = None;
         let legacy = sched(&[("host", host)]);
         assert!(!legacy.node_view(0)[0].caps_line().contains("CPU slots"));
@@ -24041,7 +24471,7 @@ mod tests {
     fn embedded_sources_are_pinned_after_start_before_grant_and_survive_requeue() {
         let host = Caps {
             os: "makepados".into(), apply: "store".into(),
-            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(String::from).to_vec(),
+            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(CompactStr::from).to_vec(),
             ..caps(16, 64.0, Role::Pool)
         };
         let rev = format!("work@{},apps=main@{}", "b".repeat(40), "c".repeat(40));
@@ -24848,7 +25278,7 @@ mod tests {
         const MIN: u64 = 60_000;
         // the digit first: a reason names a deployment by its first 10 hex digits
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
-        let box_at = |d: &str| { let mut c = caps(16, 64.0, Role::Pool); c.deploy = d.to_string(); c };
+        let box_at = |d: &str| { let mut c = caps(16, 64.0, Role::Pool); c.deploy = d.into(); c };
         let mut s = sched(&[("a", box_at(&at(0)))]);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         // (the whole box: nothing starts beside it)
@@ -25450,7 +25880,7 @@ mod tests {
         // (in RAM: an ask short of only cores starts at its age bound, [`Sched::cpu_aged`])
         let ask = |s: &mut Sched, lane: &str, node: &str, series: Option<&str>, cores: f64, ram: f64, min: f64, at: u64| {
             let mut r = overlay(lane, Some(node), cores);
-            (r.est_min, r.series, r.ram_gb) = (Some(min), series.map(str::to_string), Some(ram));
+            (r.est_min, r.series, r.ram_gb) = (Some(min), series.map(Into::into), Some(ram));
             s.request(r, at)
         };
         let held = |s: &Sched, id: &str| s.holds.values().any(|h| h.id == id);
@@ -25583,7 +26013,7 @@ mod tests {
         let mut s = sched(&[("pool-a", caps(16, 64.0, Role::Pool)), ("pool-b", caps(16, 64.0, Role::Pool))]);
         let ask = |s: &mut Sched, lane: &str, node: &str, series: Option<&str>, cores: f64, at: u64| {
             let mut r = overlay(lane, Some(node), cores);
-            (r.est_min, r.series) = (Some(60.0), series.map(str::to_string));
+            (r.est_min, r.series) = (Some(60.0), series.map(Into::into));
             s.request(r, at)
         };
         let tick = |s: &mut Sched, at: u64| -> Vec<String> {
@@ -25621,7 +26051,7 @@ mod tests {
         let tick = |s: &mut Sched, at: u64| { beat_all(s, at); grants(&s.tick(at)) };
         let run = |lane: &str, node: Option<&str>, cores: f64, min: f64| {
             let mut r = overlay(lane, node, cores);
-            (r.est_min, r.series) = (Some(min), node.map(|_| lane.to_string()));
+            (r.est_min, r.series) = (Some(min), node.map(|_| lane.into()));
             r
         };
         let prebuild = |s: &mut Sched, at: u64| {
@@ -26235,7 +26665,7 @@ mod tests {
         measured.cpu_pct = Some(18.75);
         measured.busy_leases = vec![(first.clone(), 3.0)];
         s.set_caps("box-a", measured.clone(), 2);
-        assert_eq!(s.charged_on("box-a").cores, 12.5, "a dip is charged the most of the window: a run's steps and a JIT's compile bursts pause");
+        assert_eq!(s.charged_on("box-a").cores, 12.5, "a dip is charged the most of the window: a run's steps and a Relax Compiler's compile bursts pause");
         assert!(grants(&s.tick(2)).is_empty());
         let now = 1 + MEASURE_WINDOW_MS + 1;
         for id in [&first, &second] { s.beat(id, now); }
@@ -27315,7 +27745,7 @@ mod tests {
         let call = |s: &mut Sched, lane: &str, cores: f64, t: u64| {
             let mut live = overlay(lane, None, cores);
             (live.live, live.priority) = (true, Priority::Interactive);
-            live.class = format!("live:test:{}:lib", lane.to_ascii_lowercase());
+            live.class = format!("live:test:{}:lib", lane.to_ascii_lowercase()).into();
             s.sticky.insert(lane.to_ascii_lowercase(), "a".into());
             s.warm.insert((lane.to_ascii_lowercase(), "a".into()));
             let id = s.request(live, t);
@@ -27428,8 +27858,8 @@ mod tests {
         town.cores = None;
         town.class = "live:screen:town".into();
         s.record_call(&town.class, "screen", true, 12.0);
-        s.warm.insert((town.lane.clone(), "s1".into()));
-        s.sticky.insert(town.lane.clone(), "s1".into());
+        s.warm.insert((town.lane.to_string(), "s1".into()));
+        s.sticky.insert(town.lane.to_string(), "s1".into());
         let id = s.request(town, 2);
         assert_eq!(s.cost_on("s1", s.get(&id).unwrap()).cores, 6.0, "the warm box admits only six cores of the peak");
         assert_eq!(grants(&s.tick(2)), [id.clone()]);
@@ -27519,7 +27949,7 @@ mod tests {
         (gpu.kind, gpu.priority) = (Kind::Gpu, Priority::Background);
         waits(gpu, in_use_8);
         let mut leg = overlay("jitlegs-warm", Some("a"), 8.0);
-        (leg.priority, leg.prio, leg.agent) = (Priority::Background, DEFAULT_PRIO - 1, Some("devhub-jitlegs".to_string()));
+        (leg.priority, leg.prio, leg.agent) = (Priority::Background, DEFAULT_PRIO - 1, Some("devhub-jitlegs".into()));
         waits(leg, in_use_8);
         let mut timed = req("timed", Kind::Timed, Some("a"));
         timed.priority = Priority::Background;
@@ -28103,7 +28533,7 @@ mod tests {
         s.note_tree_run("app", "x", "rc-app@b", class, "test");
         let tree = |lane: &str, rev: &str| {
             let mut r = req(lane, Kind::Test, Some("x"));
-            (r.class, r.rev, r.cores) = (class.to_string(), Some(format!("rc-{lane}@{rev}")), Some(4.0));
+            (r.class, r.rev, r.cores) = (class.into(), Some(format!("rc-{lane}@{rev}")), Some(4.0));
             r
         };
         for (lane, rev, key, cores, build_ms, why) in [
@@ -28145,7 +28575,7 @@ mod tests {
         // a class that calls no `makepad` builds no JIT and is charged its run's cores alone
         let fresh = |lane: &str, class: &str| {
             let mut r = tree(lane, "a");
-            r.class = class.to_string();
+            r.class = class.into();
             r
         };
         for id in [&new, &next] { release_clean(&mut s, id, 5); }
@@ -28189,7 +28619,7 @@ mod tests {
             busy.cores = Some(8.0);
             s.request(busy, 0);
             let mut r = req("lane", Kind::Test, Some("x"));
-            (r.class, r.rev, r.cores) = (class.to_string(), Some("rc-lane@b".into()), Some(4.0));
+            (r.class, r.rev, r.cores) = (class.into(), Some("rc-lane@b".into()), Some(4.0));
             let new = s.request(r, 0);
             s.tick(0);
             assert_eq!(state(&s, &new).0, "queued", "its build's 11 beside 8 on 16");
@@ -28702,7 +29132,7 @@ mod tests {
         assert_eq!(s.charged_on("box-a").cores, 18.0);
         release_clean(&mut s, &tree, 5);
         release_clean(&mut s, &busy, 5);
-        let pre = s.request(Req { master: true, class: String::new(), ..prebuild_req("box-a", 4.0) }, 5);
+        let pre = s.request(Req { master: true, class: CompactStr::new(), ..prebuild_req("box-a", 4.0) }, 5);
         assert_eq!(grants(&s.tick(5)), [pre.clone()]);
         s.set_info(&pre, r#"{"class":"hub-build"}"#, 6);
         let l = s.get(&pre).unwrap();
@@ -28715,7 +29145,7 @@ mod tests {
         let room = s.request(Req { cores: Some(2.0), rev: Some(pin.clone()), warms: Some("prebuild-box-a".into()), ..d }, 1);
         assert_eq!(grants(&s.tick(1)), [room.clone()]);
         check_room_width(&s, &room, 2.0, Some(2));
-        let pre = s.request(Req { src: Src::Tree, rev: Some(pin), class: format!("build tree{}", super::super::JIT_BUILD_RUN), ..prebuild_req("box-a", 4.0) }, 2);
+        let pre = s.request(Req { src: Src::Tree, rev: Some(pin), class: format!("build tree{}", super::super::JIT_BUILD_RUN).into(), ..prebuild_req("box-a", 4.0) }, 2);
         let l = s.get(&pre).unwrap();
         assert!(s.tree_builds("box-a", l));
         assert_eq!(s.jit_build_charge("box-a", l), Some(11.0));
@@ -28828,6 +29258,104 @@ mod tests {
         assert_eq!(state(&s, &big).0, "queued", "the owner's box: {:?}", state(&s, &big));
     }
 
+    /// A lookup by borrowed texts finds what the owned tuple holds, tells the tuples apart, and
+    /// builds no `String`.
+    #[test]
+    fn measures_are_looked_up_without_an_allocation() {
+        let mut s = Sched::new("m", 1);
+        let class = "test:makepad-devhub?a_long_enough_filter_name";
+        s.record_state_peak("linux", "a-lane-with-a-long-name-0001", class, "test", true, Some(3.0));
+        s.record_state_peak("linux", "a-lane-with-a-long-name-0001", class, "test", false, Some(9.0));
+        s.record_family_peak("linux", class, "test", Some(4.0));
+        s.record_family_peak("macos", class, "test", Some(5.0));
+        s.record_lane_peak("linux", "a-lane-with-a-long-name-0001", class, "test", Some(6.0));
+        for ms in [60_000, 61_000, 62_000] { s.walls.entry((class.into(), "test".into())).or_default().push_back(ms); }
+        s.start_wait.insert(("a-box".into(), RunLane::Vm), "busy".into());
+        s.kind_disks.insert(("test".into(), true, false), VecDeque::from([2.0]));
+        s.kind_runs.insert(("test".into(), "medium"), VecDeque::from([7]));
+        let (found, used) = crate::heap::tests::measured(|| {
+            let peak = |q: Option<&VecDeque<f64>>| q.and_then(|q| q.front().copied());
+            let lane = "a-lane-with-a-long-name-0001";
+            [
+                peak(s.lane_state_peaks.get(by(&("linux", lane, class, "test", true)))) == Some(3.0),
+                peak(s.lane_state_peaks.get(by(&("linux", lane, class, "test", false)))) == Some(9.0),
+                peak(s.family_state_peaks.get(by(&("linux", class, "test", true)))) == Some(3.0),
+                peak(s.family_peaks.get(by(&("linux", class, "test")))) == Some(4.0),
+                peak(s.family_peaks.get(by(&("macos", class, "test")))) == Some(5.0),
+                s.family_peaks.get(by(&("linux", "test", class))).is_none(),
+                peak(s.lane_peaks.get(by(&("linux", lane, class, "test")))) == Some(6.0),
+                s.walls.get(by(&(class, "test"))).is_some_and(|w| w.len() == 3),
+                s.start_wait.get(by(&("a-box", RunLane::Vm))).is_some(),
+                s.start_wait.get(by(&("a-box", RunLane::Domain))).is_none(),
+                peak(s.kind_disks.get(by(&("test", true, false)))) == Some(2.0),
+                s.kind_disks.get(by(&("test", false, true))).is_none(),
+                s.kind_runs.get(by(&("test", "medium"))).is_some(),
+                s.median(class, "test") == Some(61_000),
+            ]
+        });
+        assert_eq!(found, [true; 14]);
+        // (a median sorts its runs in one list)
+        assert_eq!(used.allocs, 1, "{used:?}");
+        s.set_caps("a-box", caps(16, 64.0, Role::Pool), 1_000);
+        assert_eq!(s.os_of("a-box"), Some("linux"));
+        // the weight of a run no map knows: every map asked, by its class and by its base class
+        let mut r = overlay("another-lane-with-a-long-name", None, 1.0);
+        r.class = "test:makepad-unknown?a_long_enough_filter_name".into();
+        let (peak, used) = crate::heap::tests::measured(|| s.raw_peak(&r, Some("a-box"), Some(true)));
+        assert_eq!((peak, used.allocs), (None, 0));
+        // and of one with a full list of peaks: their p90
+        r.lane = "a-lane-with-a-long-name-0001".into();
+        r.class = class.into();
+        for gb in 1..RAM_PEAKS_KEPT { s.record_state_peak("linux", &r.lane, class, "test", true, Some(gb as f64)); }
+        let (peak, used) = crate::heap::tests::measured(|| s.raw_peak(&r, Some("a-box"), Some(true)));
+        assert_eq!((peak, used.allocs), (Some(17.0), 0));
+    }
+
+    /// The live set's stamp holds only while a full render gives the same lines, over a random
+    /// day of asks, ends, beats and ticks; and ticks that change nothing keep it.
+    #[test]
+    fn a_kept_stamp_means_the_same_live_lines() {
+        let mut s = Sched::new("m", 1);
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rand = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let (mut now, mut ids) = (1_000, Vec::new());
+        let (mut stamp, mut lines) = (s.live_stamp(), s.live_text());
+        for _ in 0..200 {
+            now += rand(40_000);
+            match rand(8) {
+                0 | 1 => ids.push(s.request(req(&format!("lane-{}", rand(9)), if rand(3) == 0 { Kind::Timed } else { Kind::Test }, None), now)),
+                2 if !ids.is_empty() => { let id = ids.swap_remove(rand(ids.len() as u64) as usize); s.release(&id, "released", now); }
+                3 if !ids.is_empty() => { let _ = s.bump(&ids[rand(ids.len() as u64) as usize]); }
+                4 => { s.set_caps("box-a", caps(16, 64.0, Role::Pool), now); }
+                5 if !ids.is_empty() => {
+                    let id = &ids[rand(ids.len() as u64) as usize];
+                    // (a start counts a write itself: a beat alone must count its own)
+                    if rand(2) == 0 { s.started(id, "{}"); }
+                    s.set_info(id, &format!(r#"{{"running":"x","out_bytes":{},"phases":[{{"phase":"run","start_ms":1,"end_ms":{}}}]}}"#, rand(9), rand(3)), now);
+                }
+                6 => for id in &ids { s.beat(id, now); },
+                _ => { s.tick(now); }
+            }
+            let text = s.live_text();
+            if s.unchanged_since(&stamp) { assert_eq!(text, lines, "at {now}"); }
+            (stamp, lines) = (s.live_stamp(), text);
+        }
+        for id in ids { s.release(&id, "released", now); }
+        s.tick(now + 1);
+        let stamp = s.live_stamp();
+        for k in 2..20 { s.tick(now + k); assert!(s.unchanged_since(&stamp), "an idle tick writes nothing"); }
+        // a node's beat counts as a write when what it says of the phases or the output is new
+        // (a running lease's line has its output)
+        let mut s = Sched::new("m", 1);
+        let id = s.request(req("beaten", Kind::Test, None), now);
+        s.leases[0].state = State::Granted;
+        for (info, new) in [(r#"{"out_bytes":5}"#, true), (r#"{"out_bytes":5}"#, false), (r#"{"phases":[{"phase":"jit","start_ms":1}]}"#, true), (r#"{"phases":[{"phase":"jit","start_ms":1}]}"#, false), (r#"{"phases":[{"phase":"jit","start_ms":1,"end_ms":2}]}"#, true)] {
+            let (stamp, lines) = (s.live_stamp(), s.live_text());
+            s.set_info(&id, info, now);
+            assert_eq!((!s.unchanged_since(&stamp), s.live_text() != lines), (new, new), "{info}");
+        }
+    }
+
     fn overlay(lane: &str, node: Option<&str>, cores: f64) -> Req {
         let mut r = req(lane, Kind::Test, node);
         r.src = Src::Overlay;
@@ -28838,7 +29366,7 @@ mod tests {
 
     fn master_held(mut r: Req, agent: Option<&str>) -> Req {
         r.master = true;
-        r.agent = agent.map(str::to_owned);
+        r.agent = agent.map(Into::into);
         r
     }
 
@@ -29110,7 +29638,7 @@ mod tests {
             assert_eq!(s.land_passable("a", s.get(&owner).unwrap()), agent == "agent-a", "only lane work may be passed by the bucket");
             let age_bound = s.age_bound("a", s.get(&owner).unwrap());
             let at = if full { noon + age_bound } else { noon + 2 };
-            let shard = Req { class: shard_class(12, full), run_ms: Some(noon), ..overlay(TESTS_LANE, None, 12.0) };
+            let shard = Req { class: shard_class(12, full).into(), run_ms: Some(noon), ..overlay(TESTS_LANE, None, 12.0) };
             let shard = s.request(master_held(shard, Some(BUCKET_AGENT)), at);
             tick_with_beats(&mut s, at);
             if full {
@@ -29279,7 +29807,7 @@ mod tests {
         assert_eq!(wm_captures(&wm_tick(&mut s, t), &id, "a"), 1);
         assert!(s.lease_view_line(s.get(&id).unwrap(), t).contains("past 2x, capturing"));
         assert!(!s.stalled.contains_key(&id) && !s.overran.contains_key(&id));
-        let detail = "JIT 42: blocked: main waits (capture a:/c/x.txt, flight a:/c/x.mkpf); stacks and processes: `devhub job result L1`";
+        let detail = "Relax app 42: blocked: main waits (capture a:/c/x.txt, flight a:/c/x.mkpf); stacks and processes: `devhub job result L1`";
         s.wm_captured(&id, detail, t);
         let acts = std::mem::take(&mut s.out);
         let line = wm_assert_notice(&s, &acts, &id, t, &["agent-a", "main"], "end your lease with `devhub release L1`");
@@ -29303,7 +29831,7 @@ mod tests {
         wm_granted(&mut s, "L2", "a", &r, Some(60_000));
         wm_drain(&mut s, "a", &["L2"], late + 3);
         assert_eq!(wm_captures(&wm_tick(&mut s, late + 3), "L2", "a"), 1);
-        s.wm_captured("L2", "JIT 42: blocked", late + 3);
+        s.wm_captured("L2", "Relax app 42: blocked", late + 3);
         wm_assert_notice(&s, &s.out, "L2", late + 3, &["agent-a", "main"], "end your job with `devhub job cancel J1`");
     }
 
@@ -29326,7 +29854,7 @@ mod tests {
             let mut acts = wm_tick(&mut s, t);
             assert_eq!(wm_captures(&acts, "L1", "a"), usize::from(kind != Kind::Timed), "{acts:?}");
             if kind != Kind::Timed {
-                s.wm_captured("L1", "JIT 42: blocked", t);
+                s.wm_captured("L1", "Relax app 42: blocked", t);
                 acts.append(&mut s.out);
             }
             let owed: &[&str] = if kind == Kind::Timed { &["agent-a", "main"] } else { &["main"] };
@@ -29393,7 +29921,7 @@ mod tests {
         wm_drain(&mut s, "a", &["L1"], 1);
         for t in [120_001, 240_003] {
             assert_eq!(wm_captures(&wm_tick(&mut s, t), "L1", "a"), 1);
-            s.wm_captured("L1", "JIT 42: blocked", t);
+            s.wm_captured("L1", "Relax app 42: blocked", t);
             wm_assert_notice(&s, &s.out, "L1", t, &["agent-a", "main"], "end your live session with `devhub live release W7 --lane lane-a`");
             s.live_call_ended("L1", t);
             assert!(!s.wm_wait.contains_key("L1"));
@@ -29436,7 +29964,7 @@ mod tests {
             if kind == Kind::Test {
                 assert_eq!(wm_captures(&acts, "L1", "a"), 1);
                 restart(&s, false); // capture outstanding
-                s.wm_captured("L1", "JIT 42: blocked", t);
+                s.wm_captured("L1", "Relax app 42: blocked", t);
             }
             let line = s.owner_word("L1").unwrap();
             s.out.clear();
@@ -29480,8 +30008,8 @@ mod tests {
         assert_eq!(wm_captures(&acts, "L2", "a"), 1);
         assert_eq!(wm_captures(&acts, "L3", "b"), 0);
         assert_eq!(acts.iter().filter(|a| matches!(a, Action::Note { .. })).count(), 2, "{acts:?}");
-        s.wm_captured("L1", "JIT 42: blocked", t);
-        s.wm_captured("L2", "JIT 43: blocked", t);
+        s.wm_captured("L1", "Relax app 42: blocked", t);
+        s.wm_captured("L2", "Relax app 43: blocked", t);
         acts.append(&mut s.out);
         for (id, cmd) in [
             ("L1", "end your live session with `devhub live release W7 --lane lane-a`"),
@@ -29508,9 +30036,9 @@ mod tests {
         let t = 120_001;
         let mut s = sched(&[("a", caps(16, 64.0, Role::Pool))]);
         let cases = [
-            ("L1", "live-W7", Some("lane-a"), "JIT 42: blocked", "end your live session with `devhub live release W7 --lane lane-a`"),
-            ("L2", "live-w7x", Some("lane-a"), "JIT 43: blocked", "find your live session with `devhub live list`, then end it with `devhub live release <W> --lane lane-a`"),
-            ("L3", "live-W7", None, "JIT 44: blocked", "find your live session with `devhub live list`, then end it with `devhub live release <W> --lane live-w7`"),
+            ("L1", "live-W7", Some("lane-a"), "Relax app 42: blocked", "end your live session with `devhub live release W7 --lane lane-a`"),
+            ("L2", "live-w7x", Some("lane-a"), "Relax app 43: blocked", "find your live session with `devhub live list`, then end it with `devhub live release <W> --lane lane-a`"),
+            ("L3", "live-W7", None, "Relax app 44: blocked", "find your live session with `devhub live list`, then end it with `devhub live release <W> --lane live-w7`"),
         ];
         for (id, lane, owner, _, _) in cases {
             let r = wm_live_test(lane, owner);
@@ -29758,7 +30286,7 @@ mod tests {
         s.tick(0);
         let built = node_of(&s, &first).expect("granted");
         let l = s.get(&first).unwrap();
-        assert!(l.grant_why.ends_with("; cold: builds its JIT (~1m30s), no box holds it"), "not its pin's: {}", l.grant_why);
+        assert!(l.grant_why.ends_with("; cold: builds its Relax Compiler (~1m30s), no box holds it"), "not its pin's: {}", l.grant_why);
         assert!(s.jit_build_charge(&built, l).is_some(), "charged its build");
         // built: that box holds it, and the next run of the same edits goes there
         s.set_info(&first, r#"{"phases":[{"phase":"jit","blocker":"","boxes":[],"start_ms":0,"end_ms":3},{"phase":"run","blocker":"","boxes":[],"start_ms":3,"end_ms":0}]}"#, 3);
@@ -29767,12 +30295,12 @@ mod tests {
         s.tick(4);
         assert_eq!(node_of(&s, &second).as_deref(), Some(built.as_str()), "{:?}", state(&s, &second));
         let l = s.get(&second).unwrap();
-        assert!(l.grant_why.ends_with("; its JIT is there"), "{}", l.grant_why);
+        assert!(l.grant_why.ends_with("; its Relax Compiler is there"), "{}", l.grant_why);
         assert!(s.jit_build_charge(&built, l).is_none());
         // a lease of the pin alone finds its JIT on either box
         let plain = s.request({ let mut r = overlay("plain", None, 2.0); r.hint = vec!["pinjit".into()]; r }, 5);
         s.tick(5);
-        assert!(s.get(&plain).unwrap().grant_why.ends_with("; its JIT is there"), "{}", s.get(&plain).unwrap().grant_why);
+        assert!(s.get(&plain).unwrap().grant_why.ends_with("; its Relax Compiler is there"), "{}", s.get(&plain).unwrap().grant_why);
         // (said only when set: a master that predates it refuses a field it does not know)
         let wire = edited("x").to_json();
         assert_eq!(Req::parse(&wire).unwrap().own_jit, vec!["ownjit".to_string()], "{wire}");
@@ -29815,7 +30343,7 @@ mod tests {
         let cold_said = |s: &Sched, id: &str, holder: &str| {
             let (st, why) = state(s, id);
             assert_eq!(st, "queued", "{why}");
-            assert!(why.contains(&format!("held for {holder} (a live launch that builds its JIT cold here passes no hold")), "{why}");
+            assert!(why.contains(&format!("held for {holder} (a live launch that builds its Relax Compiler cold here passes no hold")), "{why}");
         };
         // the box's prebuild holds it: the warm launch goes ahead of that background hold, the
         // cold one waits its turn
@@ -29825,7 +30353,7 @@ mod tests {
         let cold = launch(&mut s, "cold", "coldjit", 3);
         cold_said(&s, &cold, &pre);
         let warm = launch(&mut s, "warm", "warmjit", 4);
-        assert_eq!(node_of(&s, &warm).as_deref(), Some("x"), "its JIT is there: it goes ahead of the prebuild: {:?}", state(&s, &warm));
+        assert_eq!(node_of(&s, &warm).as_deref(), Some("x"), "its Relax Compiler is there: it goes ahead of the prebuild: {:?}", state(&s, &warm));
         cold_said(&s, &cold, &pre);
         invariants(&s);
         // a landing's gate holds it: the cold launch waits behind that too
@@ -29850,7 +30378,7 @@ mod tests {
         s.tick(0);
         let built = node_of(&s, &first).expect("granted");
         let why = s.get(&first).unwrap().grant_why.clone();
-        assert!(why.ends_with("; cold: builds its JIT (~1m30s), no box holds it"), "{why}");
+        assert!(why.ends_with("; cold: builds its Relax Compiler (~1m30s), no box holds it"), "{why}");
         // the other box is the idler one: the second still goes where its JIT builds
         let mut r = req("busy", Kind::Build, Some(built.as_str()));
         r.cores = Some(6.0);
@@ -29860,14 +30388,14 @@ mod tests {
         s.tick(2);
         assert_eq!(node_of(&s, &second).as_deref(), Some(built.as_str()), "{:?}", state(&s, &second));
         let why = s.get(&second).unwrap().grant_why.clone();
-        assert!(why.ends_with(&format!("; its JIT builds there ({first})")), "{why}");
+        assert!(why.ends_with(&format!("; its Relax Compiler builds there ({first})")), "{why}");
         // once that build is done and the box holds it, a third finds it there
         s.set_info(&first, r#"{"phases":[{"phase":"jit","blocker":"","boxes":[],"start_ms":0,"end_ms":3},{"phase":"run","blocker":"","boxes":[],"start_ms":3,"end_ms":0}]}"#, 3);
         s.nodes.get_mut(built.as_str()).unwrap().caps.as_mut().unwrap().jit_store = jit_store(&["lanejit"]);
         let third = s.request(pinned("third"), 4);
         s.tick(4);
         assert_eq!(node_of(&s, &third).as_deref(), Some(built.as_str()), "{:?}", state(&s, &third));
-        assert!(s.get(&third).unwrap().grant_why.ends_with("; its JIT is there"), "{}", s.get(&third).unwrap().grant_why);
+        assert!(s.get(&third).unwrap().grant_why.ends_with("; its Relax Compiler is there"), "{}", s.get(&third).unwrap().grant_why);
         // a box's own prebuild builds there by design: its grant says nothing of its JIT
         let other = if built == "a" { "b" } else { "a" };
         let mut r = overlay(&format!("{}{other}", super::super::PREBUILD_LANE_PREFIX), Some(other), 2.0);
@@ -29875,7 +30403,7 @@ mod tests {
         let pre = s.request(r, 5);
         s.tick(5);
         assert_eq!(node_of(&s, &pre).as_deref(), Some(other), "{:?}", state(&s, &pre));
-        assert!(!s.get(&pre).unwrap().grant_why.contains("JIT"), "{}", s.get(&pre).unwrap().grant_why);
+        assert!(!s.get(&pre).unwrap().grant_why.contains("Relax"), "{}", s.get(&pre).unwrap().grant_why);
         invariants(&s);
     }
 
@@ -29903,7 +30431,7 @@ mod tests {
         let mut r = req("jittier", Kind::Build, Some("mac"));
         (r.loader, r.needs) = (Some("tipjit".into()), parse_needs("os=macos"));
         let said = s.never_places(&r).expect("a named box of another platform never takes it");
-        assert_eq!(said, "holds no JIT tipjit (held by holder other, none of its platform; a lease builds only its pin's own JIT, as an overlay; without --jit it runs that one)");
+        assert_eq!(said, "holds no Relax build tipjit (held by holder other, none of its platform; a lease builds only its pin's own Relax Compiler, as an overlay; without --jit it runs that one)");
         let id = s.request(r.clone(), 0);
         s.tick(0);
         assert_eq!(state(&s, &id).0, "ended denied", "{:?}", state(&s, &id));
@@ -29923,7 +30451,7 @@ mod tests {
         assert_eq!(node_of(&s, &id).as_deref(), Some("holder"));
         // none holds it: refused at the ask
         r.loader = Some("gonejit".into());
-        assert!(s.never_places(&r).is_some_and(|w| w.contains("holds no JIT gonejit (no box holds it;")), "{:?}", s.never_places(&r));
+        assert!(s.never_places(&r).is_some_and(|w| w.contains("holds no Relax build gonejit (no box holds it;")), "{:?}", s.never_places(&r));
         // an overlay whose pin's own JIT it is builds it on a box that lacks it
         let mut o = overlay("lane", Some("idle"), 4.0);
         (o.loader, o.hint) = (Some("pinjit".into()), vec!["pinjit".into()]);
@@ -30026,7 +30554,7 @@ mod tests {
         s.set_down("bench");
         let test = s.request(ask(Kind::Test), 1);
         assert!(grants(&s.tick(1)).is_empty());
-        assert!(s.why_queued(&test, 1).unwrap().iter().any(|w| w.contains("JIT lanejit: no box that holds it is up (and updated) to copy it here")), "{:?}", s.why_queued(&test, 1));
+        assert!(s.why_queued(&test, 1).unwrap().iter().any(|w| w.contains("Relax build lanejit: no box that holds it is up (and updated) to copy it here")), "{:?}", s.why_queued(&test, 1));
         s.set_caps("bench", held(caps(16, 64.0, Role::Bench), &["lanejit"]), 2);
         assert_eq!(grants(&s.tick(2)), vec![test.clone()]);
         assert_eq!(node_of(&s, &test).as_deref(), Some("pool"));
@@ -30542,7 +31070,7 @@ mod tests {
         let mut s = sched(&[("a", caps(16, 64.0, Role::Pool))]);
         s.walls.entry((class.to_string(), "long".to_string())).or_default().extend([9_000, 9_000, 9_000]);
         let mut r = req("sweep", Kind::Long, Some("a"));
-        r.class = class.to_string();
+        r.class = class.into();
         let run = s.request(r, 0);
         assert_eq!(grants(&s.tick(0)), vec![run.clone()]);
         s.started(&run, "{}");
@@ -31177,7 +31705,7 @@ mod tests {
                 let mut r = req(lane, Kind::Test, Some("a"));
                 r.cores = Some(*cores);
                 match what {
-                    What::Live(class) => { (r.class, r.live, r.priority) = (class.to_string(), true, Priority::Interactive); r.src = Src::Overlay; }
+                    What::Live(class) => { (r.class, r.live, r.priority) = ((*class).into(), true, Priority::Interactive); r.src = Src::Overlay; }
                     What::Gate => { (r.class, r.kind, r.priority) = ("gate bash land_gate.sh fast".into(), Kind::Gate, Priority::Interactive); }
                     What::Prebuild => { (r.class, r.kind) = ("build jit warm".into(), Kind::Build); }
                     What::Shard => { r.class = shard_class.into(); r.node = None; }
@@ -31240,7 +31768,7 @@ mod tests {
         let mut s = sched(&[("bench", caps(16, 64.0, Role::Bench)), ("pool", caps(16, 64.0, Role::Pool))]);
         let ask = |s: &mut Sched, lane: &str, at: u64| {
             let mut r = overlay(lane, None, 2.0);
-            (r.class, r.ram_gb) = (format!("test {lane}"), Some(2.0));
+            (r.class, r.ram_gb) = (format!("test {lane}").into(), Some(2.0));
             s.request(r, at)
         };
         let at = |s: &mut Sched, t: u64| {
@@ -31262,7 +31790,7 @@ mod tests {
         // yields at its steps' ends (a tests shard), whatever its length
         let long_ask = |s: &mut Sched, lane: &str, yields: bool| {
             let mut r = overlay(lane, None, 2.0);
-            (r.class, r.ram_gb, r.est_min, r.yields) = (format!("test {lane}"), Some(2.0), Some(30.0), yields);
+            (r.class, r.ram_gb, r.est_min, r.yields) = (format!("test {lane}").into(), Some(2.0), Some(30.0), yields);
             s.request(r, 0)
         };
         let (slow, shard) = (long_ask(&mut s, "slow", false), long_ask(&mut s, "shard", true));
@@ -31344,7 +31872,7 @@ mod tests {
         s.leases.iter_mut().find(|r| r.id == long).unwrap().req.then_timed = Some(parse_needs("os=linux"));
         let lend = |s: &mut Sched, lane: &str, est: f64, live: bool, yields: bool| {
             let mut r = overlay(lane, None, 2.0);
-            (r.class, r.ram_gb, r.est_min, r.live, r.yields) = (format!("test {lane}"), Some(2.0), Some(est), live, yields);
+            (r.class, r.ram_gb, r.est_min, r.live, r.yields) = (format!("test {lane}").into(), Some(2.0), Some(est), live, yields);
             s.request(r, 115 * MIN)
         };
         let (session, short, shard) = (lend(&mut s, "session", 16.0, true, false), lend(&mut s, "short", 2.0, false, false), lend(&mut s, "shard2", 30.0, false, true));
@@ -32329,6 +32857,10 @@ mod tests {
         assert_eq!(node_of(&s, &next), None, "a box that frees before the build is done is waited for");
         assert!(s.get(&next).unwrap().reason.starts_with(&format!("a: {JIT_WAIT}: frees in")), "{}", s.get(&next).unwrap().reason);
         assert_eq!(super::super::prof::blocker(&s.get(&next).unwrap().reason), JIT_WAIT);
+        assert_eq!(super::super::prof::blocker(&format!("a: {OLD_JIT_WAIT}: frees in 9s")), JIT_WAIT, "an older hub's reason");
+        let rows = format!(r#"[{{"phase":"queued","blocker":"{OLD_JIT_WAIT}","on":[["a","{OLD_JIT_WAIT}"]],"start_ms":1,"end_ms":2}}]"#);
+        let old = super::super::prof::Phases::parse(makepad_strict_json::parse(rows.as_bytes()).ok().as_ref());
+        assert_eq!((old.0[0].blocker.as_str(), old.0[0].on[0].1.as_str()), (JIT_WAIT, JIT_WAIT), "an older hub's row ranks under the same key");
         let queued = s.get(&next).unwrap();
         assert_eq!(queued.queue_alts, [Alt { node: "a".into(), waits: Waits::Until(1 + s.build_ms("b", queued)) }],
             "waiting for the warm box ends by the cold box's build time");
@@ -32861,7 +33393,7 @@ mod tests {
         // shard could start
         let shard_of = |s: &mut Sched, node: Option<&str>, run: u64, at: u64, full: bool| {
             let mut r = overlay(TESTS_LANE, node, 12.0);
-            (r.priority, r.run_ms, r.class) = (Priority::Background, Some(run), super::shard_class(12, full));
+            (r.priority, r.run_ms, r.class) = (Priority::Background, Some(run), super::shard_class(12, full).into());
             s.request(r, at)
         };
         let shard = |s: &mut Sched, node: Option<&str>, run: u64, at: u64| shard_of(s, node, run, at, true);
@@ -32941,7 +33473,7 @@ mod tests {
         // takes a's hold or a, through the catch-up's wait and the run that ends there
         // (L1632227, L1631171, 11-23)
         let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
-        let box_at = |d: &str| { let mut c = caps(16, 64.0, Role::Pool); c.deploy = d.to_string(); c };
+        let box_at = |d: &str| { let mut c = caps(16, 64.0, Role::Pool); c.deploy = d.into(); c };
         let (mut s, works, [first, second], _, _) = setup(noon, noon - h, true);
         (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
         s.set_caps("a", box_at(&at(0)), noon + 3);
@@ -33039,7 +33571,7 @@ mod tests {
         let mut s = sched(&[("node-a", caps(16, 64.0, Role::Pool))]);
         let ask = |kind: Kind, live: bool| {
             let mut r = overlay("lane-a", None, 1.0);
-            (r.kind, r.live, r.cores, r.cost, r.class) = (kind, live, None, CostClass::default_for(kind), "fab".to_string());
+            (r.kind, r.live, r.cores, r.cost, r.class) = (kind, live, None, CostClass::default_for(kind), "fab".into());
             r
         };
         for kind in ["screen", "test"] {
@@ -33322,7 +33854,7 @@ mod tests {
         }
         let ask = |s: &mut Sched, lane: &str, agent: Option<&str>| {
             let mut r = req(lane, Kind::Test, None);
-            (r.class, r.agent) = (if agent.is_some() { format!("leg:{lane}") } else { lane.to_string() }, agent.map(str::to_string));
+            (r.class, r.agent) = (if agent.is_some() { format!("leg:{lane}").into() } else { lane.into() }, agent.map(Into::into));
             s.request(r, 10)
         };
         let (leg, lane) = (ask(&mut s, "jitlegs-x", Some("devhub-jitlegs")), ask(&mut s, "lane-x", None));
@@ -33344,7 +33876,7 @@ mod tests {
         }
         let ask = |s: &mut Sched, lane: &str, _: Option<&str>| {
             let mut r = overlay(lane, None, 0.0);
-            (r.class, r.agent, r.cores) = (format!("leg:{lane}"), Some("devhub-jitlegs".into()), None);
+            (r.class, r.agent, r.cores) = (format!("leg:{lane}").into(), Some("devhub-jitlegs".into()), None);
             s.request(r, 11)
         };
         let next = ask(&mut s, "jitlegs-x", Some("devhub-jitlegs"));
@@ -33399,7 +33931,7 @@ mod tests {
                     n.up = next(&mut seed, 5) != 0;
                     n.dev = Some(next(&mut seed, 5) != 0);
                     let c = n.caps.as_mut().unwrap();
-                    c.features = if next(&mut seed, 8) == 0 { Vec::new() } else { super::super::FEATURES.iter().map(|f| f.to_string()).collect() };
+                    c.features = if next(&mut seed, 8) == 0 { Vec::new() } else { super::super::FEATURES.iter().map(|&f| f.into()).collect() };
                     c.disk_free_gb = if next(&mut seed, 8) == 0 { 26.0 } else { 500.0 };
                     c.cpu_pct = Some(if next(&mut seed, 8) == 0 { 100.0 } else { 0.0 });
                     c.watched = next(&mut seed, 8) == 0;

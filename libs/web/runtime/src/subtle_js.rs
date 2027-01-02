@@ -4,7 +4,7 @@
 use crate::fetch_js::Capability;
 use crate::js_host::{accessor, arg, field, internal, method, own, prop, host_parts, with_host, WebHost};
 use crate::session::{Events, PageSession};
-use crate::web_apis::for_each_iterable;
+use crate::web_apis::{for_each_iterable, is_buffer_source};
 use crate::WakeFn;
 use crypto::{
     AesMode, Argon2Params, Argon2Variant, CryptoError, DeriveParams, DigestAlg, EcAlgKind, EncryptParams, ExportData,
@@ -374,21 +374,12 @@ fn failed<T>(cx: &mut JsContext, e: CryptoError) -> JsResult<T> {
 fn unsupported<T>(cx: &mut JsContext) -> JsResult<T> {
     failed(cx, CryptoError::NotSupported("Unsupported algorithm or operation"))
 }
-/// Whether `v` converts to a Web IDL `BufferSource`, attached or not.
-fn is_buffer_source(vm: &Vm, v: JsValue) -> bool {
-    v.as_obj().is_some_and(|o| vm.is_array_buffer(o) || vm.typed_array_info(o).is_some() || vm.data_view_info(o).is_some())
-}
 /// Snapshot before returning the promise. Keep one owned buffer across the
 /// worker boundary, reserving room for padding or a tag before the first copy.
 fn snapshot(cx: &mut JsContext, v: JsValue, spare: usize) -> JsResult<Vec<u8>> {
     let (vm, h) = host_parts(cx)?;
-    let Some(data) = vm.as_bytes_view(v) else {
-        return if is_buffer_source(vm, v) {
-            Ok(vec![])
-        } else {
-            Err(vm.type_error("Expected a BufferSource"))
-        };
-    };
+    if !is_buffer_source(vm, v) { return Err(vm.type_error("Expected a fixed, non-shared BufferSource")); }
+    let data = vm.as_bytes_view(v).unwrap_or_default();
     let size = data.len().saturating_add(spare);
     let crypto = &mut h.sub.crypto;
     let mut out = Vec::new();

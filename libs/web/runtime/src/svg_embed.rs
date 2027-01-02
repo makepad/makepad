@@ -24,6 +24,7 @@ use makepad_web_css::{
     CustomProperties, Declaration, Display, MediaQueryList, SelectorElement, SelectorList, Specificity, Stylesheet,
     SubjectKey, Token, ViewportCtx, Visibility,
 };
+use makepad_compact_str::CompactStr;
 use makepad_svg::xml::{parse_xml_arena, XmlArena, MAX_XML_NODES};
 use makepad_web_dom::{Dom, Namespace, NodeData, NodeId};
 use makepad_web_net::Url;
@@ -463,11 +464,11 @@ pub(crate) struct SvgRuleIndex {
     layer_order: Vec<String>,
     media_chains: Vec<Vec<MediaQueryList>>,
     anon_counter: usize,
-    by_id: HashMap<String, Vec<usize>>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_tag: HashMap<String, Vec<usize>>,
-    by_attr_tag: HashMap<String, Vec<(String, usize)>>,
-    by_attr_any_map: HashMap<String, Vec<usize>>,
+    by_id: HashMap<CompactStr, Vec<usize>>,
+    by_class: HashMap<CompactStr, Vec<usize>>,
+    by_tag: HashMap<CompactStr, Vec<usize>>,
+    by_attr_tag: HashMap<CompactStr, Vec<(CompactStr, usize)>>,
+    by_attr_any_map: HashMap<CompactStr, Vec<usize>>,
     root: Vec<usize>,
     universal: Vec<usize>,
 }
@@ -511,8 +512,8 @@ impl SvgRuleIndex {
             }
             for key in keys.drain(..) {
                 match key {
-                    SubjectKey::Id(id) => self.by_id.entry(id.to_ascii_lowercase()).or_default().push(idx),
-                    SubjectKey::Class(cls) => self.by_class.entry(cls.to_ascii_lowercase()).or_default().push(idx),
+                    SubjectKey::Id(id) => self.by_id.entry(id.to_ascii_lowercase().into()).or_default().push(idx),
+                    SubjectKey::Class(cls) => self.by_class.entry(cls.to_ascii_lowercase().into()).or_default().push(idx),
                     SubjectKey::Attr(attr, Some(tag)) => self.by_attr_tag.entry(tag).or_default().push((attr, idx)),
                     SubjectKey::Attr(attr, None) => self.by_attr_any_map.entry(attr).or_default().push(idx),
                     SubjectKey::Tag(tag) => self.by_tag.entry(tag).or_default().push(idx),
@@ -778,7 +779,7 @@ fn resolve_var_tokens(
                 while pos < inner.len() && inner[pos] == Token::Whitespace { pos += 1; }
                 if let Some(Token::Ident(var_name)) = inner.get(pos) {
                     if var_name.starts_with("--") {
-                        used_vars.insert(var_name.clone());
+                        used_vars.insert(var_name.to_string());
                         let fb = inner[pos + 1..].iter().position(|t| *t == Token::Comma).map(|c| &inner[pos + 2 + c..]);
                         if let Some(val) = props.get(var_name) { out.extend(resolve_var_tokens(val, props, used_vars, depth + 1)); }
                         else if let Some(fb) = fb { out.extend(resolve_var_tokens(fb, props, used_vars, depth + 1)); }
@@ -847,6 +848,9 @@ pub(crate) fn sync_inline_svgs_incremental(host: &mut WebHost, svgs: &[NodeId]) 
     if changed {
         host.dirty.paint = true;
         host.dirty.layout |= host.page.pictures.motion_shapes.get();
+        // An SVG descendant's bounds can move without changing its outer CSS box.
+        host.resize_pending |= !host.resize_observers.is_empty();
+        host.intersection_pending |= !host.intersection_observers.is_empty();
     }
 }
 
@@ -1164,7 +1168,7 @@ fn visit_svg_subtree(
                 matched.push(MatchedDecl {
                     important: d.important, layer_rank: rule.layer_rank, spec: rule.selector.specificity,
                     rule_order: rule.order, decl_order, after_svg,
-                    name: d.name.clone(), value: serialize(&resolved).trim().to_owned(),
+                    name: d.name.to_string(), value: serialize(&resolved).trim().to_owned(),
                 });
             }
         }

@@ -1,5 +1,6 @@
 //! VK_KHR_display connector/mode/plane policy from the native Vulkan direct backend.
 use super::{drm_sys, heads::{Head, KmsState}};
+use crate::fnv::{self, fnv1a};
 use makepad_vulkan::vk;
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,14 +44,6 @@ pub(super) fn connector_rank(name: &str) -> (u8, String) {
     (if builtin { 0 } else { 1 }, name.to_owned())
 }
 
-pub(super) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// EDID + mode list hash for one sysfs connector directory, and the monitor's EDID name. A
 /// monitor swap on the same connector changes the hash; an identical replug does not (that
 /// case is covered by connector-level kernel events and the acquire watchdog).
@@ -58,10 +51,9 @@ pub(super) fn connector_identity(dir: &Path) -> (u64, String) {
     // The EDID names the monitor. The mode list is derived by the driver and can
     // change for the same monitor (e.g. once a driver has validated modes after the
     // first modeset), so it only stands in when there is no EDID.
-    let hash = 0xcbf2_9ce4_8422_2325u64;
     match std::fs::read(dir.join("edid")) {
-        Ok(edid) if !edid.is_empty() => (fnv1a(hash, &edid), edid_monitor_name(&edid)),
-        _ => (std::fs::read(dir.join("modes")).map_or(hash, |modes| fnv1a(hash, &modes)), String::new()),
+        Ok(edid) if !edid.is_empty() => (fnv1a(fnv::OFFSET, &edid), edid_monitor_name(&edid)),
+        _ => (std::fs::read(dir.join("modes")).map_or(fnv::OFFSET, |modes| fnv1a(fnv::OFFSET, &modes)), String::new()),
     }
 }
 

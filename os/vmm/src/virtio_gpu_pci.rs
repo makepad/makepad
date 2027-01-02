@@ -464,7 +464,7 @@ impl VirtioGpuPci {
     }
 
     fn complete(&mut self) -> Result<(), QueueError> {
-        for (index, head, response) in self.gpu.service() {
+        for (index, head, response) in self.gpu.service(&mut self.mem) {
             let q = self.common.queues.get_mut(usize::from(index)).ok_or(QueueError::BadChain)?;
             q.complete(&mut self.mem, head, &response)?;
             if self.mem.read_u16(q.ring.avail)? & 1 == 0 {
@@ -500,7 +500,7 @@ pub(crate) mod tests {
         pub pci: VirtioGpuPci,
         mem: GuestMemory,
         queues: [TestQueue; 2],
-        wake: Arc<Notify>,
+        pub wake: Arc<Notify>,
     }
 
     impl Driver {
@@ -564,13 +564,47 @@ pub(crate) mod tests {
                 }
                 assert_eq!(self.pci.mmio_read(REG_BASE + 0x14, 1), 15);
                 let remaining = Duration::from_millis(900).checked_sub(start.elapsed()).expect("controlq did not retire");
-                self.wake.wait(remaining);
+                assert!(self.wake.wait(remaining), "the device was not woken");
                 self.pci.poll();
             };
             assert_eq!(used, head);
             let mut response = vec![0; written as usize];
             self.mem.read_bytes(RESPONSE, &mut response).unwrap();
             response
+        }
+
+        /// Up to six requests behind one doorbell write.
+        pub fn kick(&mut self, requests: &[Vec<u8>]) -> Vec<u16> {
+            let heads = requests.iter().zip(1u64..).map(|(data, i)| {
+                self.mem.write_bytes(REQUEST + i * 0x1000, data).unwrap();
+                self.queues[0].push(&mut self.mem, &[
+                    (REQUEST + i * 0x1000, data.len() as u32, false), (RESPONSE + 0x1000 + i * 64, 64, true),
+                ])
+            }).collect();
+            self.pci.mmio_write(REG_BASE + NOTIFY, 2, 0);
+            heads
+        }
+
+        /// Which requests of the last kick have completed since, and how.
+        pub fn completed(&mut self, heads: &[u16]) -> Vec<(usize, u32)> {
+            self.pci.poll();
+            std::iter::from_fn(|| self.queues[0].pop_used(&self.mem)).map(|(head, _)| {
+                let i = heads.iter().position(|&h| h == head).unwrap();
+                (i, self.mem.read_u32(RESPONSE + 0x1040 + i as u64 * 64).unwrap())
+            }).collect()
+        }
+
+        /// The completions of the whole kick, in their order.
+        pub fn wait(&mut self, heads: &[u16]) -> Vec<(usize, u32)> {
+            use std::time::{Duration, Instant};
+            let start = Instant::now();
+            let mut done = self.completed(heads);
+            while done.len() < heads.len() {
+                let remaining = Duration::from_secs(5).checked_sub(start.elapsed()).expect("controlq did not retire");
+                assert!(self.wake.wait(remaining), "the device was not woken");
+                done.extend(self.completed(heads));
+            }
+            done
         }
 
         pub fn shm_write(&mut self, offset: u64, bytes: &[u8]) {

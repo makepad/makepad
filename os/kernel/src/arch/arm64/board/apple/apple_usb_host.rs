@@ -1,22 +1,26 @@
 //! USB host controllers for the Apple bring-up: xHCI behind a DART, pumped from the boot loop.
 //!
 //! * [`XhciHost`] drives one `makepad_os_core::xhci` controller with the USB class drivers
-//!   (`makepad_os_usb_class`) on top, polled: no interrupt is routed, the boot loop calls
-//!   [`XhciHost::poll`] every tick. Input events (keyboards, mice) are queued for the live WM.
+//!   (`makepad_os_usb_class`) on top. The boot loop calls [`XhciHost::poll`] every tick. In the
+//!   resident system `apple-svc` calls it when the controller interrupts, or at the deadline
+//!   [`DeviceIrq`] names. Input events (keyboards, mice) are queued for the live WM.
 //! * [`AppleUsbHost`] is a USB-C port other than the DFU console's (`makepad,apple-usb-host`
 //!   in the FDT): its DWC3 is switched to host mode and its xHCI is started through its own
 //!   DART stream(s) (`dart` plus optional `dart-blk`, `apple,dart-sid-mask`, and
 //!   `apple,dart-vm-base` on M4/T8132). The DFU port (`makepad,apple-usb-drd`, `MAKEPAD1`) is
 //!   never touched here.
 //!
-//! Cost per tick per controller: one drain of the event ring plus the class drivers' polled
-//! endpoints (a few register reads when idle).
+//! Cost per pass per controller: one drain of the event ring plus the class drivers' polled
+//! endpoints (a few register reads when idle). A controller with a proven interrupt takes one
+//! pass a second while nothing happens and no class driver polls an endpoint.
 use super::apple_dma::AppleDma;
 use super::apple_hw::{self, pmgr_power_on, Regs, TimerClock};
-use super::apple_jit;
+use super::apple_aic::media::{self, Engine};
+use super::apple_jit::{self, house_policy::{IrqTrust, Verdict, DOUBT_LIMIT}};
 use super::apple_pcie_hw::dart_gen;
-use super::super::{apple_mmu, usb_platform::Arm64UsbPlatform, mmu::phys_to_virt, timer};
+use super::super::{apple_mmu, sched_arm64, usb_platform::Arm64UsbPlatform, mmu::phys_to_virt, timer};
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec::Vec};
+use core::fmt::Write;
 use apple_dart::{Dart, DartFault, IoProt};
 use apple_pcie::{ApplePciDmaAlloc, DartDomain, IovaPool};
 use makepad_os_core::abi::VirtioInputEvent;
@@ -32,9 +36,94 @@ use makepad_os_usb_class::{ControllerCaps, KernelUsbHost};
 /// What one pump may hand on as input at once.
 const INPUT_ROOM: usize = 256;
 const PAGE_16K: u64 = 16 * 1024;
+/// USB-C ports number their controllers from here.
+const FIRST_HOST_ID: u8 = 2;
+
+/// The interrupt of one device `apple-svc` owns, and when that device needs its next pass.
+/// Routed at the first pass under the scheduler. Until it proves itself, and after it
+/// contradicted the device, the device is polled.
+pub(super) struct DeviceIrq {
+    name: &'static str,
+    engine: Option<Engine>,
+    lines: Vec<u32>,
+    trust: IrqTrust,
+    routed: bool,
+    armed: bool,
+    seen: u32,
+}
+
+impl DeviceIrq {
+    /// Without an engine or without lines the device is polled for good.
+    pub fn new(name: &'static str, engine: Option<Engine>, lines: Vec<u32>) -> Self {
+        let engine = engine.filter(|_| !lines.is_empty());
+        Self { name, engine, lines, trust: IrqTrust::new(engine.is_some(), timer::monotonic_ns()), routed: false, armed: false, seen: 0 }
+    }
+
+    /// Call after reading the device's own pending bit, before draining it. True when the
+    /// interrupt fired since the last pass.
+    pub fn begin(&mut self) -> bool {
+        let Some(engine) = self.engine else { return false };
+        if !self.routed {
+            // External interrupts stay off until the scheduler runs and another engine has them on.
+            if sched_arm64::thread_current() == 0 || !media::ready() { return false; }
+            if !media::register_engine(engine, &self.lines, Some(apple_jit::svc_sleep_word())) {
+                self.poll_only("cannot be routed");
+                return false;
+            }
+            self.routed = true;
+        }
+        let hits = media::hits(engine);
+        core::mem::replace(&mut self.seen, hits) != hits
+    }
+
+    /// Call after draining the device. `work`: its pending bit was up, or it brought data.
+    /// `progress`: anything else moved. `attached`: input may come at any moment. `coasts`: so
+    /// may a pointer's motion after it.
+    pub fn finish(&mut self, woken: bool, work: bool, progress: bool, attached: bool, coasts: bool) {
+        // The interrupt of work found in this pass may have arrived during it.
+        let woken = woken || work && self.begin();
+        let now = timer::monotonic_ns();
+        if progress { self.trust.note_work(now); }
+        match self.trust.judge(woken, work, now) {
+            Verdict::Same => {}
+            Verdict::Live => { let _ = writeln!(apple_hw::LogWriter, "[irq] {} live on {:#x?}", self.name, self.lines); }
+            Verdict::Off => {
+                if let Some(engine) = self.engine { media::disarm(engine); }
+                self.poll_only(if work { "missed work" } else { "keeps firing for nothing" });
+            }
+        }
+        if let Some(engine) = self.engine.filter(|_| self.routed && (woken || !self.armed)) {
+            self.armed = media::arm_after(engine, work || !woken);
+            self.trust.set_armed(self.armed);
+            if !self.armed { self.poll_only("is masked as a fault"); }
+        }
+        apple_jit::note_deadline(now.saturating_add(self.trust.interval(attached, now)));
+        if let Some(at) = self.trust.coasting(now).filter(|_| coasts) { apple_jit::note_deadline(at); }
+    }
+
+    fn poll_only(&mut self, why: &str) {
+        let _ = writeln!(apple_hw::LogWriter, "[irq] {} {:#x?} {why} (doubt limit {DOUBT_LIMIT}); polling", self.name, self.lines);
+        self.engine = None;
+        self.armed = false;
+        self.trust.set_armed(false);
+    }
+
+    /// Masks the line before its device goes away.
+    pub fn stop(&mut self) {
+        if let Some(engine) = self.engine.take().filter(|_| self.routed) { media::disarm(engine); }
+    }
+}
+
+// Interrupter 0 of the xHCI runtime registers.
+const XHCI_RTSOFF: u32 = 0x18;
+const XHCI_IMAN0: u32 = 0x20;
+const XHCI_IMAN_PENDING: u32 = 1 << 0;
 
 pub struct XhciHost<M: Mmio, A: DmaAlloc> {
     ctl: Box<Controller<M, A>>,
+    mmio: M,
+    iman: u32,
+    irq: DeviceIrq,
     pub dma: A,
     host: KernelUsbHost<Arm64UsbPlatform>,
     pub input_events: u64,
@@ -43,11 +132,15 @@ pub struct XhciHost<M: Mmio, A: DmaAlloc> {
     input_dropped: u64,
 }
 
-impl<M: Mmio, A: DmaAlloc> XhciHost<M, A> {
-    pub fn start(mmio: M, mut dma: A, id: u8) -> Result<Self, HalError> {
-        let ctl = Box::new(Controller::start(mmio, &mut dma, &TimerClock)?);
+impl<M: Mmio + Clone, A: DmaAlloc> XhciHost<M, A> {
+    pub(super) fn start(mmio: M, mut dma: A, id: u8, irq: DeviceIrq) -> Result<Self, HalError> {
+        let ctl = Box::new(Controller::start(mmio.clone(), &mut dma, &TimerClock)?);
+        let iman = (mmio.r32(XHCI_RTSOFF) & !0x1f) + XHCI_IMAN0;
         Ok(Self {
             ctl,
+            mmio,
+            iman,
+            irq,
             dma,
             // Share `Arm64UsbPlatform` with `pal_arm64` so job completions, audio ring pumps,
             // and contended registry locks wake PAL waiters, and share `apple_svc_entry`'s sleep
@@ -66,6 +159,9 @@ impl<M: Mmio, A: DmaAlloc> XhciHost<M, A> {
         if !self.ctl.is_running() {
             return false;
         }
+        let pending = self.mmio.r32(self.iman) & XHCI_IMAN_PENDING != 0;
+        let woken = self.irq.begin();
+        let mut progress = false;
         let mut events = 0u64;
         let mut dropped = 0u64;
         let queue = &mut self.input_queue;
@@ -77,21 +173,33 @@ impl<M: Mmio, A: DmaAlloc> XhciHost<M, A> {
             }
             queue.push_back(ev);
         };
+        let mut taken = false;
+        let mut more = true;
         for _ in 0..16 {
             self.ctl.set_input_room(INPUT_ROOM);
-            if !self.ctl.pump_with(&mut self.dma, &TimerClock, &mut enqueue, &mut self.host) {
+            let moved = self.ctl.pump_with(&mut self.dma, &TimerClock, &mut enqueue, &mut self.host);
+            taken |= self.ctl.took_events();
+            more = moved;
+            if !moved {
                 break;
             }
+            progress = true;
         }
         self.service_events.clear();
         let service_events = &mut self.service_events;
         let mut caps = ControllerCaps { ctl: &mut self.ctl, dma: &mut self.dma, clock: &TimerClock, input: &mut enqueue };
-        self.host.service(&mut caps, &mut |ev| service_events.push(ev), INPUT_ROOM);
+        let polled = self.host.service(&mut caps, &mut |ev| service_events.push(ev), INPUT_ROOM);
         for ev in service_events.drain(..) {
             enqueue(ev);
         }
         self.input_events += events;
         self.input_dropped += dropped;
+        self.irq.finish(woken, pending || taken, progress || events != 0, self.ctl.summary().devices > 0, false);
+        // A class driver's polled endpoints and streams, or steps this pass left: no interrupt tells.
+        if polled || more {
+            let wait = if more { 0 } else { self.host.poll_ns() };
+            apple_jit::note_deadline(timer::monotonic_ns().saturating_add(wait));
+        }
         self.ctl.is_running()
     }
 
@@ -107,6 +215,7 @@ impl<M: Mmio, A: DmaAlloc> XhciHost<M, A> {
     /// Halts the controller (its DMA stops) and frees its buffers when the halt is confirmed.
     /// Returns the DMA allocator and whether the halt was confirmed.
     pub fn stop(mut self) -> (A, bool) {
+        self.irq.stop();
         let quiet = self.ctl.is_quiet() || self.ctl.halt_with(&TimerClock, &mut self.host);
         self.host.detach_all();
         let Self { ctl, mut dma, .. } = self;
@@ -273,6 +382,22 @@ fn adt_usb_host_pmgr_chains(reserved: &[DtbMemRegion], dwc_base: u64) -> Vec<u64
     regs
 }
 
+/// The interrupt lines the firmware's device tree gives the controller at `dwc_base`. Which of
+/// them is the xHCI's is not on record: all are routed, and those that only fire for nothing
+/// stay masked.
+pub(super) fn adt_usb_host_lines(reserved: &[DtbMemRegion], dwc_base: u64) -> Vec<u32> {
+    let mut lines = Vec::new();
+    let Some(adt) = super::apple_gpu::find_adt(reserved) else { return lines };
+    adt.walk(|n, p| {
+        if !n.name.starts_with("usb-drd") || adt.translate_reg_with_ancestors(n, p, 0).is_none_or(|r| r.base != dwc_base) {
+            return false;
+        }
+        lines = n.prop("interrupts").unwrap_or_default().chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        true
+    });
+    lines
+}
+
 /// A non-DFU USB-C port in host mode.
 pub struct AppleUsbHost {
     pub base: u64,
@@ -310,7 +435,7 @@ impl AppleUsbHost {
             let mask = node.sid_mask;
             let has_blk = node.dart_blk.is_some();
             let vm_base = node.vm_base;
-            match Self::probe(i as u8 + 2, &node, chip, reserved) {
+            match Self::probe(i as u8 + FIRST_HOST_ID, &node, chip, reserved) {
                 Ok(h) => {
                     let _ = writeln!(
                         log,
@@ -406,7 +531,10 @@ impl AppleUsbHost {
         };
         let dma = ApplePciDmaAlloc::new(dart, AppleDma, sid, pool);
         // xHCI's capability registers start at the DWC3 window's base.
-        let xhci = XhciHost::start(regs, dma, id).map_err(|e| {
+        let lines = adt_usb_host_lines(reserved, dwc_base);
+        let _ = writeln!(apple_hw::LogWriter, "[usb-host] {dwc_base:#x} interrupts {lines:#x?}");
+        let irq = DeviceIrq::new("USB-C xHCI", Engine::usb_host(usize::from(id - FIRST_HOST_ID)), lines);
+        let xhci = XhciHost::start(regs, dma, id, irq).map_err(|e| {
             let _ = regs.write(dwc3::GCTL, gctl);
             format!("xHCI: {e:?}")
         })?;

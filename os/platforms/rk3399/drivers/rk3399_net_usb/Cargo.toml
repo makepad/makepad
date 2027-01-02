@@ -13,4 +13,4 @@ path = "src/lib.rs"
 # Zero external crates, by rule: the same sources are shipped to the device as a source driver
 # (see driver.toml) and compiled there against MakepadOS's core only.
 [dependencies]
-makepad-os-core = { path = "../../../../core" }
+makepad-os-core = { path = "../../../../core", features = ["alloc"] }

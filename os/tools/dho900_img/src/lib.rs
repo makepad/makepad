@@ -13,6 +13,7 @@
 //!   under `/drivers/`) to ride as the boot image's RAM disk.
 //! - `ed25519`, `pkg` (from `makepad-os-dho900-pkg` in `pkg/`): the signed `.mkp-dho900` release
 //!   package; `pkg_cli`: its `keygen`, `pack`, `verify-pkg`, `inspect-pkg` and `install-pkg`.
+//! - `wifi_fw`: the RTL8822BU adapter's firmware and radio profile, from outside MakepadOS.
 
 /// The signed-package code lives in the dependency-free `pkg/` crate so the desktop installer
 /// can link it without this crate's RK3399 driver dependency.
@@ -26,6 +27,7 @@ pub mod install;
 pub mod install_backup;
 pub mod lz4_pack;
 pub mod ota;
+pub mod ota_key;
 pub mod patch_dtb;
 pub mod pkg_cli;
 pub mod recovery;
@@ -35,6 +37,7 @@ pub mod sha1;
 pub mod store_img;
 pub mod terminal_initramfs;
 pub mod usb_make;
+pub mod wifi_fw;
 
 /// What went wrong, in words for the command line.
 pub type Result<T> = core::result::Result<T, String>;
@@ -54,7 +57,7 @@ pub(crate) fn c_str(field: &[u8]) -> &[u8] {
 
 /// Build a sparse regular file beside the destination, then publish the verified image. A
 /// `private` image (one that carries a key) is created `0600` on Unix, before any byte is in it.
-pub(crate) fn write_image<T>(
+pub fn write_image<T>(
     path: &std::path::Path,
     len: u64,
     private: bool,

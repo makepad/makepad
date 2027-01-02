@@ -4,7 +4,7 @@ use crate::CachePadded;
 use std::hash::Hash;
 use std::sync::{OnceLock, RwLock};
 
-const SHARDS: usize = 32;
+const SHARDS: usize = 64;
 
 /// Values dropped by `retire` and recomputed by a later `get` (a green node whose value was retired).
 pub static RETIRED_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -255,8 +255,7 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
     pub fn compact_between_waves(&mut self, engine: &mut QueryEngine, keep: &dyn Fn(&K, &V) -> bool) -> usize {
         let n = self.retire_between_waves(engine, keep);
         if engine.incremental { return n; }
-        let state = engine.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        if !state.graph.errors.is_empty() { return n; }
+        if engine.jobs.has_errors() { return n; }
         let Some(shards) = self.shards.get_mut() else { return n };
         for shard in shards {
             let shard = shard.get_mut().unwrap_or_else(|e| e.into_inner());

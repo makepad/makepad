@@ -366,15 +366,15 @@ script_mod! {
                 Row{
                     vm_options := MintLink{text: "Boot files ▸"}
                     Spacer{}
-                    vm_prewarm := CheckBox{text: "Prewarm JIT cache"}
+                    vm_prewarm := CheckBox{text: "Prewarm Relax cache"}
                 }
                 vm_files := View{
                     visible: false width: Fill height: Fit flow: Down spacing: 8
-                    Row{VmKey{text: "JIT host"} vm_jit := VmField{empty_text: "makepad-jit.elf"}}
+                    Row{VmKey{text: "Relax host"} vm_jit := VmField{empty_text: "makepad-jit.elf"}}
                     Row{VmKey{text: "Standard library"} vm_std := VmField{empty_text: "std.bundle"}}
                     Row{VmKey{text: "Source pack"} vm_git := VmField{empty_text: "git.pack"}}
                     Row{VmKey{text: "Commercial"} vm_commercial := VmField{empty_text: "commercial.pack"}}
-                    Row{VmKey{text: "JIT cache"} vm_cache := VmField{empty_text: "Prebuilt jit-cache.pack"}}
+                    Row{VmKey{text: "Relax cache"} vm_cache := VmField{empty_text: "Prebuilt jit-cache.pack"}}
                     Row{VmKey{text: "UEFI loader"} vm_loader := VmField{empty_text: "BOOTX64.EFI or BOOTAA64.EFI for USB"}}
                     Row{VmKey{text: "Signature"} vm_sig := VmField{empty_text: "Detached kernel signature"}}
                 }

@@ -84,7 +84,7 @@ impl Board {
             l.insert(r.machine.clone(), (r.sev.as_str().to_string(), r.line.clone(), r.at_ms));
             l.iter().filter_map(|(n, (s, line, at))| makepad_strict_json::parse(Self::json(n, s, line, *at).as_bytes()).ok()).collect::<Vec<_>>()
         };
-        self.store.update(|d| d.prewarm = text).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+        self.store.update(|d| d.prewarm = text.into()).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     }
 
     fn json(node: &str, sev: &str, line: &str, at: u64) -> String {
@@ -401,7 +401,7 @@ mod node {
                 let ev = |sev: Sev, line: String| publish(hub_record(&machine, "", 0, "prewarm", sev, line, format!("{{\"log\":{}}}", makepad_remote::json_str(&log.display().to_string()))));
                 let steps = plan(&root, &scratch);
                 let t0 = Instant::now();
-                ev(Sev::Info, format!("prewarm: started at {at}: build the JIT, check + present {} apps", SMOKE.len()));
+                ev(Sev::Info, format!("prewarm: started at {at}: build Relax, check + present {} apps", SMOKE.len()));
                 let mut done = Vec::new();
                 let mut failed = Vec::new();
                 for s in &steps {

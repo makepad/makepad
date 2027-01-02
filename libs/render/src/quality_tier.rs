@@ -5,8 +5,8 @@
 //! where trees turn into impostors (a mesh tree costs far more than its
 //! stand-in), how thickly the grass grows on screen, the sun cascades'
 //! resolution and reach, screen-space occlusion and the render scale cap.
-//! The adaptive governor (thermometer.rs) still trims decoration on top of
-//! the tier when the frame time runs over; the tier is where it starts.
+//! The adaptive governor (thermometer.rs) thins the tier's effects when the
+//! frame time runs over (fx_budget.rs); the tier is where it starts.
 //!
 //! Auto picks the tier once from the GPU the backend reports
 //! ([`GraphicsTier::for_gpu`], in a browser [`GraphicsTier::web_profile`]);
@@ -29,6 +29,8 @@ pub enum GraphicsTier {
 /// The largest device-pixel ratio WebGL2 should render at: beyond it the
 /// pixel count grows faster than the picture improves.
 pub const WEB_MAX_DPR: f32 = 1.5;
+/// The render scale a tier above the GPU's own starts at ([`GraphicsTier::start_scale`]).
+pub const UPSCALE_START: f32 = 0.67;
 
 /// Below this texture side a web device cannot hold the Medium tier's targets.
 const WEB_MIN_TEXTURE_SIZE: usize = 4096;
@@ -133,6 +135,14 @@ pub struct TierBudget {
     /// the environment stand in.
     pub planar_mirror: bool,
     pub planar_mirror_scale: f32,
+    /// Trace the furnished rooms behind near glass (crate::portals); off, and
+    /// on WebGL2, panes show the rooms' pictures at every distance.
+    pub traced_rooms: bool,
+    /// Trace the static world's proxy boxes where a sharp reflection leaves
+    /// the screen (crate::proxy_city).
+    pub traced_city: bool,
+    /// Texels a side of the cloud dome (crate::cloud_dome).
+    pub cloud_texels: usize,
 }
 
 /// The roughest receivers mirror-sharp reflections reach: rougher ones need the
@@ -168,6 +178,9 @@ impl TierBudget {
         self.render_scale = self.render_scale.min(1.0);
         self.planar_mirror = false;
         self.planar_mirror_scale = 0.0;
+        self.traced_rooms = false;
+        self.traced_city = false;
+        self.cloud_texels = self.cloud_texels.min(256);
         self
     }
 }
@@ -192,30 +205,28 @@ impl GraphicsTier {
 
     pub fn auto(cx: &Cx) -> GraphicsTier {
         let is_phone = matches!(cx.os_type(), OsType::Web(params) if params.is_phone);
-        Self::auto_profile(cx.gpu_backend(), cx.gpu_info(), is_phone, cx.cpu_cores()).0
+        Self::auto_profile(cx.gpu_backend(), cx.gpu_info(), is_phone).0
     }
 
     /// The initial tier and render scale, before the frame-time governor takes over.
-    pub fn auto_profile(backend: GpuBackend, info: &GpuInfo, is_phone: bool, cpu_cores: usize) -> (GraphicsTier, f32) {
+    pub fn auto_profile(backend: GpuBackend, info: &GpuInfo, is_phone: bool) -> (GraphicsTier, f32) {
         match backend {
-            GpuBackend::WebGl | GpuBackend::WebGpu => Self::web_profile(info, is_phone, cpu_cores, backend),
+            GpuBackend::WebGl | GpuBackend::WebGpu => Self::web_profile(info, is_phone, backend),
             _ => (Self::for_gpu(&info.vendor, &info.renderer, info.discrete), 1.0),
         }
     }
 
-    /// A browser's starting tier and render scale (0.5..=1).
-    /// WebGPU starts desktop GPUs and masked desktops with at least four
-    /// cores at High, full scale. WebGL2 uses the more conservative defaults below.
+    /// A browser's starting tier and render scale (0.5..=1). A GPU that can hold the frame by
+    /// thinning effects starts at full scale: the governor lowers effects, never the resolution.
     /// - no blendable half-float targets, textures under 4096 texels or a software
     ///   rasteriser: Low at 0.5;
     /// - a phone, or a mobile or weak integrated GPU (Adreno, Mali, PowerVR, VideoCore,
-    ///   Intel HD/UHD/Iris, Apple A-series): Low at 0.67;
-    /// - a masked or ambiguous GPU name (privacy masking, Safari's bare "Apple GPU" on
-    ///   anything from a phone to a workstation): Medium at 0.85, 0.9 with eight cores or more,
-    ///   for the host's frame-time governor to adjust;
-    /// - an Apple M-series part or an AMD APU: Medium at 0.85; its Pro, Max or Ultra: High at 1;
-    /// - a discrete desktop card (NVIDIA, Radeon RX/Pro, Intel Arc): High at 1.
-    pub fn web_profile(info: &GpuInfo, is_phone: bool, cpu_cores: usize, backend: GpuBackend) -> (GraphicsTier, f32) {
+    ///   Intel HD/UHD/Iris, Apple A-series): Low at 0.67, as effects alone cannot carry it;
+    /// - a discrete desktop card (NVIDIA, Radeon RX/Pro, Intel Arc) or an Apple M-series Pro,
+    ///   Max or Ultra: High;
+    /// - anything else, a base Apple M-series, an AMD APU or a masked name (Safari's bare
+    ///   "Apple GPU" is anything from a phone to a workstation): Medium.
+    pub fn web_profile(info: &GpuInfo, is_phone: bool, backend: GpuBackend) -> (GraphicsTier, f32) {
         let webgpu = backend == GpuBackend::WebGpu;
         if !info.float16_blend_targets || info.max_texture_size < WEB_MIN_TEXTURE_SIZE || is_software_renderer(&info.vendor, &info.renderer)
             || webgpu && (info.device_kind == GpuDeviceKind::Software || info.renderer.to_ascii_lowercase().contains("lavapipe")) {
@@ -231,20 +242,11 @@ impl GraphicsTier {
         if is_phone || weak || mobile || apple_series(&name, 'a') {
             return (GraphicsTier::Low, 0.67);
         }
-        if webgpu && (apple_series(&name, 'm') || intel_arc || has(&["nvidia", "geforce", "radeon rx", "radeon pro"])
-            || info.discrete == Some(true) || cpu_cores >= 4) {
-            return (GraphicsTier::High, 1.0);
-        }
-        if !info.unmasked_gpu {
-            return (GraphicsTier::Medium, if cpu_cores >= 8 { 0.9 } else { 0.85 });
-        }
-        if apple_series(&name, 'm') {
-            return if has(&["pro", "max", "ultra"]) { (GraphicsTier::High, 1.0) } else { (GraphicsTier::Medium, 0.85) };
-        }
-        if intel_arc || has(&["nvidia", "geforce", "rtx", "gtx", "quadro", "radeon rx", "radeon pro"]) {
-            return (GraphicsTier::High, 1.0);
-        }
-        (GraphicsTier::Medium, 0.85)
+        let discrete = intel_arc || info.discrete == Some(true)
+            || has(&["nvidia", "geforce", "rtx", "gtx", "quadro", "radeon rx", "radeon pro"]);
+        let large_apple = apple_series(&name, 'm') && has(&["pro", "max", "ultra"]);
+        let named = webgpu || info.unmasked_gpu;
+        (if named && (discrete || large_apple) { GraphicsTier::High } else { GraphicsTier::Medium }, 1.0)
     }
 
     /// A browser hides the real GPU, so Auto cannot rank it: Low for a device that lacks float
@@ -273,11 +275,21 @@ impl GraphicsTier {
 
     fn native_budget(self) -> TierBudget {
         match self {
-            GraphicsTier::Low => TierBudget { impostor_scale: 0.8, grass_pixels: 6.0, csm_resolution: LOW_CSM_RESOLUTION, csm_range: 40.0, ao: None, ao_resolution: CortaoResolution::Auto, contact_shadows: false, contact_taps: 0, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 0.75, terrain_blend_reach: 150.0, max_anisotropy: 8, relief_steps: 0.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 82_944.0, gi_budget_ms: 1.0, trample: None, temporal_aa: false, planar_mirror: false, planar_mirror_scale: 0.0 },
-            GraphicsTier::Medium => TierBudget { impostor_scale: 1.25, grass_pixels: 4.0, csm_resolution: MEDIUM_CSM_RESOLUTION, csm_range: 60.0, ao: Some(CortaoTier::Medium), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 6, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 1.0, terrain_blend_reach: 450.0, max_anisotropy: 8, relief_steps: 12.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 112_896.0, gi_budget_ms: 1.0, trample: Some(crate::trample::TrampleBudget { extent: 64.0, texels: 512 }), temporal_aa: true, planar_mirror: false, planar_mirror_scale: 0.0 },
-            GraphicsTier::High => TierBudget { impostor_scale: 1.6, grass_pixels: 2.5, csm_resolution: 1536, csm_range: 80.0, ao: Some(CortaoTier::High), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 8, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 16.0, fog_march_pixels: 129_600.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.45 },
-            GraphicsTier::Ultra => TierBudget { impostor_scale: 2.4, grass_pixels: 1.6, csm_resolution: 2048, csm_range: 120.0, ao: Some(CortaoTier::Ultra), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 12, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: true, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 24.0, fog_march_pixels: 230_400.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.6 },
+            GraphicsTier::Low => TierBudget { impostor_scale: 0.8, grass_pixels: 6.0, csm_resolution: LOW_CSM_RESOLUTION, csm_range: 40.0, ao: None, ao_resolution: CortaoResolution::Auto, contact_shadows: false, contact_taps: 0, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 0.75, terrain_blend_reach: 150.0, max_anisotropy: 8, relief_steps: 0.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 82_944.0, gi_budget_ms: 1.0, trample: None, temporal_aa: false, planar_mirror: false, planar_mirror_scale: 0.0, traced_rooms: false, traced_city: false, cloud_texels: 256 },
+            GraphicsTier::Medium => TierBudget { impostor_scale: 1.25, grass_pixels: 4.0, csm_resolution: MEDIUM_CSM_RESOLUTION, csm_range: 60.0, ao: Some(CortaoTier::Medium), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 6, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 1.0, terrain_blend_reach: 450.0, max_anisotropy: 8, relief_steps: 12.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 112_896.0, gi_budget_ms: 1.0, trample: Some(crate::trample::TrampleBudget { extent: 64.0, texels: 512 }), temporal_aa: true, planar_mirror: false, planar_mirror_scale: 0.0, traced_rooms: true, traced_city: false, cloud_texels: 512 },
+            GraphicsTier::High => TierBudget { impostor_scale: 1.6, grass_pixels: 2.5, csm_resolution: 1536, csm_range: 80.0, ao: Some(CortaoTier::High), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 8, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 16.0, fog_march_pixels: 129_600.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.45, traced_rooms: true, traced_city: true, cloud_texels: 1024 },
+            GraphicsTier::Ultra => TierBudget { impostor_scale: 2.4, grass_pixels: 1.6, csm_resolution: 2048, csm_range: 120.0, ao: Some(CortaoTier::Ultra), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 12, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: true, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 24.0, fog_march_pixels: 230_400.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.6, traced_rooms: true, traced_city: true, cloud_texels: 1024 },
         }
+    }
+
+    /// The render scale a host starts this tier at on a GPU that
+    /// [`GraphicsTier::for_gpu`] ranks as `detected`: the budget's, or
+    /// [`UPSCALE_START`] for a tier asked of a lesser GPU, where the temporal
+    /// resolve rebuilds the full picture. A setting may still ask for 1.
+    pub fn start_scale(self, detected: GraphicsTier) -> f32 {
+        let budget = self.budget();
+        let rank = |tier| Self::ALL.iter().position(|t| *t == tier);
+        if budget.temporal_aa && rank(self) > rank(detected) { budget.render_scale.min(UPSCALE_START) } else { budget.render_scale }
     }
 
     /// The tier Auto starts at for a GPU, from what the backend reports:
@@ -342,6 +354,11 @@ mod tests {
         assert_eq!(GraphicsTier::for_gpu("amd", "AMD Radeon Graphics (RADV REMBRANDT)", Some(false)), GraphicsTier::Medium);
         assert_eq!(GraphicsTier::for_gpu("intel", "Intel(R) Arc(tm) A770 Graphics (DG2)", Some(true)), GraphicsTier::High);
         assert_eq!(GraphicsTier::for_gpu("intel", "Intel(R) Graphics (RPL-P)", Some(false)), GraphicsTier::Low);
+        // A tier above the GPU's own starts upscaled; its own, a lesser one
+        // and one without the temporal resolve start at their budget.
+        use GraphicsTier::{High, Low, Medium};
+        assert_eq!((High.start_scale(Medium), Medium.start_scale(Low)), (UPSCALE_START, UPSCALE_START));
+        assert_eq!((High.start_scale(High), Medium.start_scale(High), Low.start_scale(Medium)), (1.0, 1.0, Low.budget().render_scale));
     }
 
     #[test]
@@ -360,6 +377,8 @@ mod tests {
             assert!((!a.volumetric_clustered || b.volumetric_clustered) && (!a.volumetric_wisps || b.volumetric_wisps), "fog lights fell from {:?} to {:?}", w[0], w[1]);
             assert!(!a.temporal_aa || b.temporal_aa, "temporal anti-aliasing fell from {:?} to {:?}", w[0], w[1]);
             assert!(!a.planar_mirror || b.planar_mirror, "the planar mirror fell from {:?} to {:?}", w[0], w[1]);
+            assert!((!a.traced_city || b.traced_city) && a.cloud_texels <= b.cloud_texels, "the city or the clouds fell from {:?} to {:?}", w[0], w[1]);
+            assert!(!a.traced_rooms || b.traced_rooms, "traced rooms fell from {:?} to {:?}", w[0], w[1]);
             assert!(a.planar_mirror_scale <= b.planar_mirror_scale, "the mirror's resolution fell from {:?} to {:?}", w[0], w[1]);
         }
         for t in GraphicsTier::ALL {
@@ -394,6 +413,8 @@ mod tests {
             assert!(native.planar_mirror_scale <= 1.0, "{t:?}: never above the view's own resolution");
             let web = native.clamp_for_web();
             assert!(!web.planar_mirror && web.planar_mirror_scale == 0.0, "{t:?}: WebGL2 never mirrors");
+            assert!(!web.traced_city && web.cloud_texels == 256, "{t:?}");
+            assert!(native.traced_rooms == (t != GraphicsTier::Low) && !web.traced_rooms, "{t:?}");
         }
         assert_eq!(GraphicsTier::High.native_budget().planar_mirror_scale, 0.45);
         assert_eq!(GraphicsTier::Ultra.native_budget().planar_mirror_scale, 0.6);
@@ -468,56 +489,61 @@ mod tests {
             assert_eq!(tier.budget_for_backend(GpuBackend::WebGpu), tier.native_budget());
             assert_eq!(tier.budget_for_backend(GpuBackend::WebGl), tier.native_budget().clamp_for_web());
         }
-        let profile = |info: &GpuInfo, phone, cores| GraphicsTier::auto_profile(GpuBackend::WebGpu, info, phone, cores);
-        for (vendor, renderer, named) in [
-            ("Apple", "Apple M2", true), ("Apple", "Apple GPU", false), ("unknown", "unknown", false),
-            ("NVIDIA", "GeForce", true), ("AMD", "Radeon RX", true), ("Intel", "Arc(TM) Graphics", true),
+        let profile = |info: &GpuInfo, phone| GraphicsTier::auto_profile(GpuBackend::WebGpu, info, phone);
+        for (vendor, renderer, named, tier) in [
+            ("Apple", "Apple M1", true, GraphicsTier::Medium), ("Apple", "Apple M2", true, GraphicsTier::Medium),
+            ("Apple", "Apple GPU", false, GraphicsTier::Medium), ("Apple", "metal-3", false, GraphicsTier::Medium),
+            ("unknown", "unknown", false, GraphicsTier::Medium), ("AMD", "Radeon Graphics", true, GraphicsTier::Medium),
+            ("Apple", "Apple M1 Pro", true, GraphicsTier::High), ("Apple", "Apple M1 Max", true, GraphicsTier::High),
+            ("Apple", "Apple M2 Ultra", true, GraphicsTier::High), ("NVIDIA", "GeForce", true, GraphicsTier::High),
+            ("AMD", "Radeon RX", true, GraphicsTier::High), ("Intel", "Arc(TM) Graphics", true, GraphicsTier::High),
         ] {
             let info = gpu(vendor, renderer, named);
-            assert_eq!(profile(&info, false, 4), (GraphicsTier::High, 1.0));
-            assert_eq!(profile(&info, true, 8).0, GraphicsTier::Low);
+            assert_eq!(profile(&info, false), (tier, 1.0), "{renderer}: full resolution, whatever the tier");
+            assert_eq!(profile(&info, true).0, GraphicsTier::Low);
         }
-        assert_eq!(profile(&gpu("unknown", "unknown", false), false, 2).0, GraphicsTier::Medium);
+        assert_eq!(profile(&gpu("unknown", "unknown", false), false).0, GraphicsTier::Medium);
         for (vendor, renderer) in [
             ("Apple", "Apple A16 GPU"), ("ARM", "Mali"), ("Qualcomm", "Adreno"), ("Imagination", "PowerVR"),
             ("Intel", "Intel(R) UHD Graphics"), ("Intel", "Intel(R) UHD 620"), ("Intel", "HD Graphics"),
             ("Google", "SwiftShader"), ("Mesa", "lavapipe"),
         ] {
-            assert_eq!(profile(&gpu(vendor, renderer, false), false, 12).0, GraphicsTier::Low, "{renderer}");
+            assert_eq!(profile(&gpu(vendor, renderer, false), false).0, GraphicsTier::Low, "{renderer}");
         }
     }
 
     #[test]
     fn web_profile_ranks_browser_gpus_and_picks_a_render_scale() {
-        let profile = |info: &GpuInfo, phone: bool, cores: usize| GraphicsTier::web_profile(info, phone, cores, GpuBackend::WebGl);
+        let profile = |info: &GpuInfo, phone: bool| GraphicsTier::web_profile(info, phone, GpuBackend::WebGl);
         let low = (GraphicsTier::Low, 0.5);
-        assert_eq!(profile(&gpu("Google Inc. (Google)", "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)", true), false, 8), low);
-        assert_eq!(profile(&gpu("Mesa", "llvmpipe (LLVM 17.0.6, 256 bits)", true), false, 8), low);
-        assert_eq!(profile(&gpu("Google Inc. (Microsoft)", "ANGLE (Microsoft, Microsoft Basic Render Driver, D3D11)", true), false, 4), low);
+        assert_eq!(profile(&gpu("Google Inc. (Google)", "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)", true), false), low);
+        assert_eq!(profile(&gpu("Mesa", "llvmpipe (LLVM 17.0.6, 256 bits)", true), false), low);
+        assert_eq!(profile(&gpu("Google Inc. (Microsoft)", "ANGLE (Microsoft, Microsoft Basic Render Driver, D3D11)", true), false), low);
         let mut no_half = gpu("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", true);
         no_half.float16_blend_targets = false;
-        assert_eq!(profile(&no_half, false, 16), low, "no blendable half floats: no HDR targets");
+        assert_eq!(profile(&no_half, false), low, "no blendable half floats: no HDR targets");
         let mut small = gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", true);
         small.max_texture_size = 2048;
-        assert_eq!(profile(&small, false, 8), low);
+        assert_eq!(profile(&small, false), low);
 
         let weak = (GraphicsTier::Low, 0.67);
-        assert_eq!(profile(&gpu("Qualcomm", "Adreno (TM) 740", true), false, 8), weak);
-        assert_eq!(profile(&gpu("ARM", "Mali-G78", true), false, 8), weak);
-        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 4), weak);
-        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 8), weak);
-        assert_eq!(profile(&gpu("Apple Inc.", "Apple A15 GPU", true), false, 6), weak);
-        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), true, 6), weak, "a phone is a phone, masked or not");
+        assert_eq!(profile(&gpu("Qualcomm", "Adreno (TM) 740", true), false), weak);
+        assert_eq!(profile(&gpu("ARM", "Mali-G78", true), false), weak);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), weak);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), weak);
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple A15 GPU", true), false), weak);
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), true), weak, "a phone is a phone, masked or not");
 
-        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), false, 4), (GraphicsTier::Medium, 0.85), "Safari's bare name could be any Apple part");
-        assert_eq!(profile(&gpu("Mozilla", "Mozilla", false), false, 12), (GraphicsTier::Medium, 0.9));
+        let medium = (GraphicsTier::Medium, 1.0);
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), false), medium, "Safari's bare name could be any Apple part");
+        assert_eq!(profile(&gpu("Mozilla", "Mozilla", false), false), medium);
 
-        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", true), false, 10), (GraphicsTier::Medium, 0.85));
-        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 8), (GraphicsTier::Medium, 0.85));
+        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", true), false), medium);
+        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), medium);
         let high = (GraphicsTier::High, 1.0);
-        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Ultra, Unspecified Version)", true), false, 16), high);
-        assert_eq!(profile(&gpu("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
-        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
-        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
+        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Ultra, Unspecified Version)", true), false), high);
+        assert_eq!(profile(&gpu("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), high);
+        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), high);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false), high);
     }
 }

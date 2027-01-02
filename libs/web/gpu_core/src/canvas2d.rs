@@ -438,11 +438,13 @@ fn scissor_of(bounds: [f32; 4], [cx, cy, cw, ch]: [u32; 4]) -> Option<[u32; 4]> 
     (r > l && b > t).then(|| [l as u32, t as u32, (r - l) as u32, (b - t) as u32])
 }
 
-/// Whether a transform takes a rectangle onto whole device pixels.
-fn pixel_aligned(transform: [f32; 6], rect: [f32; 4]) -> bool {
-    if transform[1] != 0.0 || transform[2] != 0.0 { return false; }
+/// The device pixels, as `[left, top, right, bottom]`, that a rectangle covers exactly; `None`
+/// when it covers part of one.
+fn whole_pixels(transform: [f32; 6], rect: [f32; 4]) -> Option<[f32; 4]> {
+    if transform[1] != 0.0 || transform[2] != 0.0 { return None; }
     let b = device_bounds(transform, rect);
-    [b[0] + 0.5, b[1] + 0.5, b[2] - 0.5, b[3] - 0.5].iter().all(|v| (v - v.round()).abs() < 1e-4)
+    let edges = [b[0] + 0.5, b[1] + 0.5, b[2] - 0.5, b[3] - 0.5];
+    edges.iter().all(|v| (v - v.round()).abs() < 1e-4).then(|| edges.map(f32::round))
 }
 
 fn floats(values: &[f32]) -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() }
@@ -1111,13 +1113,16 @@ impl HalGpuDevice {
             })
     }
 
-    /// `clearRect` onto whole pixels: the same texels whichever way they are read.
-    fn canvas2d_erase(&mut self, target: GpuSurfaceId, rect: [f32; 4], draw: &GpuCanvas2dDraw, batch: &mut Batch) -> Result<bool, GpuError> {
-        if draw.composite != GpuCompositeOp::Clear || !draw.filters.is_empty() || draw.shadow.is_some() { return Ok(false); }
-        let Some(rect) = positive(rect) else { return Ok(true) };
-        if !pixel_aligned(draw.transform, rect) { return Ok(false); }
-        let Some(clip) = self.canvas2d_clip(target, draw.clip)? else { return Ok(true) };
-        let Some(area) = scissor_of(device_bounds(draw.transform, rect), clip) else { return Ok(true) };
+    /// `clearRect`, which no state but the transform and the clip applies to. Whole pixels become
+    /// zero, the same texels whichever way they are read. A pixel covered in part keeps the rest.
+    fn canvas2d_erase(&mut self, target: GpuSurfaceId, rect: [f32; 4], draw: &GpuCanvas2dDraw, batch: &mut Batch) -> Result<(), GpuError> {
+        let Some(rect) = positive(rect) else { return Ok(()) };
+        let Some(bounds) = whole_pixels(draw.transform, rect) else {
+            let cut = GpuCanvas2dDraw { transform: draw.transform, clip: draw.clip, composite: GpuCompositeOp::DestinationOut, ..Default::default() };
+            return self.canvas2d_draw(target, None, rect, rect, [0., 0., 0., 1.], false, &cut, batch);
+        };
+        let Some(clip) = self.canvas2d_clip(target, draw.clip)? else { return Ok(()) };
+        let Some(area) = scissor_of(bounds, clip) else { return Ok(()) };
         let backing = self.canvas2d.backings.get(&target).ok_or_else(|| GpuError::Validation("unknown canvas surface".into()))?;
         let (texture, format, opaque) = (backing.texture, backing.format, backing.opaque);
         if area == [0, 0, backing.width, backing.height] {
@@ -1125,13 +1130,12 @@ impl HalGpuDevice {
             batch.uniforms.clear();
             self.canvas2d_settle(batch);
             if let Some(backing) = self.canvas2d.backings.get_mut(&target) { backing.blank = true; }
-            self.canvas2d_clear(texture, opaque)?;
-            return Ok(true);
+            return self.canvas2d_clear(texture, opaque);
         }
         let blank = self.canvas2d.kit.as_ref().map(|k| k.blank).ok_or_else(|| GpuError::Unsupported("GPU canvas 2D".into()))?;
         let source = blank_source(blank);
         let slot = batch.uniforms.len() / SLOT;
-        let Some(record) = draw_record(draw.transform, rect, rect, &source, [0.; 4], false, false, 0.0, [0.; 4]) else { return Ok(true) };
+        let Some(record) = draw_record(draw.transform, rect, rect, &source, [0.; 4], false, false, 0.0, [0.; 4]) else { return Ok(()) };
         let pipeline = self.canvas2d_pipeline(PipeKey {
             entry: Entry::Draw, blend: Some((GpuBlendFactor::Zero, GpuBlendFactor::Zero)), format, alpha: !opaque,
         })?;
@@ -1145,14 +1149,14 @@ impl HalGpuDevice {
         ]);
         self.canvas2d.stats.draws += 1;
         if slot + 1 == SLOTS { self.canvas2d_flush(target, batch)?; }
-        Ok(true)
+        Ok(())
     }
 
     fn canvas2d_op(&mut self, target: GpuSurfaceId, op: &GpuCanvas2dOp, batch: &mut Batch) -> Result<(), GpuError> {
         match op {
             GpuCanvas2dOp::PutPixels { rect, rgba8 } => self.canvas2d_put(target, *rect, rgba8, batch),
             GpuCanvas2dOp::FillRect { rect, color, draw } => {
-                if self.canvas2d_erase(target, *rect, draw, batch)? { return Ok(()); }
+                if draw.composite == GpuCompositeOp::Clear { return self.canvas2d_erase(target, *rect, draw, batch); }
                 self.canvas2d_draw(target, None, *rect, *rect, *color, false, draw, batch)
             }
             GpuCanvas2dOp::DrawImage { source, source_rect, dest_rect, smoothing, origin_clean, draw } => {
@@ -1415,9 +1419,10 @@ mod tests {
         assert_eq!(device_bounds(scale, [1., 1., 3., 2.]), [11.5, 21.5, 18.5, 26.5]);
         assert_eq!(scissor_of(device_bounds(scale, [1., 1., 3., 2.]), [0, 0, 16, 64]), Some([11, 21, 5, 6]));
         assert_eq!(scissor_of([20., 0., 30., 10.], [0, 0, 16, 16]), None);
-        assert!(pixel_aligned(scale, [1., 1., 3., 2.]));
-        assert!(!pixel_aligned(scale, [0.25, 1., 3., 2.]));
-        assert!(!pixel_aligned([0., 1., -1., 0., 0., 0.], [1., 1., 3., 2.]));
+        assert_eq!(whole_pixels(scale, [1., 1., 3., 2.]), Some([12., 22., 18., 26.]));
+        assert_eq!(scissor_of(whole_pixels(IDENTITY, [1., 1., 2., 2.]).unwrap(), [0, 0, 4, 4]), Some([1, 1, 2, 2]), "no pixel around it");
+        assert_eq!(whole_pixels(scale, [0.25, 1., 3., 2.]), None);
+        assert_eq!(whole_pixels([0., 1., -1., 0., 0., 0.], [1., 1., 3., 2.]), None);
         let m = [2., 1., -1., 3., 5., 7.];
         let inv = inverse(m).unwrap();
         let (x, y) = map(m, 3., 4.);

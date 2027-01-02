@@ -189,25 +189,10 @@ pub struct SpecCode {
     pub(crate) digest: Option<std::sync::Arc<crate::gate::CodeDigest>>,
     /// built here from baseline RIR
     pub(crate) baseline: bool,
-    /// run-ahead O3's first code: its cache record, made as it was built and written only once a
+    /// a startup build's first code: its cache record, made as it was built and written only once a
     /// call installs it (code nobody ran gets no entry: a later launch would take it for code
     /// that ran)
     pub(crate) held: Option<std::sync::Arc<crate::cache::PendingRecord>>,
-    /// code run-ahead O3 linked from the disk cache: what its link has yet to do
-    pub(crate) deferred: Option<Box<LinkedAhead>>,
-}
-
-/// What a cache lookup says besides the code (cache.rs `last_*`), kept with code linked ahead of
-/// any call until its first call installs it: that install then does what a call's own lookup
-/// does. Done at the link, a slot nobody called took O3 code's part in the tiering (cached_tier1:
-/// the O3 code that kept calls to it was built again as if it were hot).
-#[derive(Clone)]
-pub(crate) struct LinkedAhead {
-    pub(super) callees: Vec<u32>,
-    /// O3 code: the slots it inlined and the callees its build kept as calls
-    pub(crate) tier1: Option<(Vec<Callee>, Vec<u32>)>,
-    pub(super) o2: bool,
-    pub(super) provisional: Option<u8>,
 }
 
 impl SpecCode {
@@ -216,12 +201,12 @@ impl SpecCode {
         let mut sc = Self::with_map(code, || SpecMap::Fresh {
             rows: map.to_vec(), used_features,
             inputs: SpecInputs {
-                inlined: rir.map_or(&[][..], |r| r.inl_slots.as_slice()).into(),
-                provisional: rir.is_some_and(|r| !r.pending.is_empty()),
+                inlined: rir.map_or(&[][..], |r| r.aux().inl_slots.as_slice()).into(),
+                provisional: rir.is_some_and(|r| !r.aux().pending.is_empty()),
                 unverified: slot.is_unverified(Ordering::Acquire),
             },
         }, relocs);
-        sc.baseline = rir.is_some_and(|r| r.baseline);
+        sc.baseline = rir.is_some_and(|r| r.baseline());
         if crate::gate::keeping() { sc.digest = rir.map(|r| crate::gate::of_func(r)); }
         sc
     }
@@ -235,7 +220,7 @@ impl SpecCode {
             let map = map();
             Box::new(Self {
                 code: code.to_vec(), record: matches!(map, SpecMap::Fresh { .. }), map, relocs: relocs.to_vec(),
-                digest: None, baseline: false, held: None, deferred: None,
+                digest: None, baseline: false, held: None,
             })
         })
     }
@@ -249,35 +234,21 @@ pub struct SlotHistory {
     /// code replaced by O3 code, an invalidation or a restore (frames may still run in it): for
     /// pc lookups, with the patch group that made it (the landing check's `made`)
     pub retired: Vec<(u64, u32, PcMap, u32)>,
-    // Mutable rows supersede both compact slices together, even after an edit
-    // removes the last host. Replacing code alone leaves those slices intact.
-    copies: Option<CopyLists>,
-}
-
-#[derive(Default)]
-pub(super) struct CopyLists {
-    inlined_into: Vec<u32>,
-    copy_hosts: Vec<u32>,
-}
-
-impl CopyLists {
-    pub(super) fn inlined_mut(&mut self) -> &mut Vec<u32> { &mut self.inlined_into }
-    pub(super) fn guards_mut(&mut self) -> &mut Vec<u32> { &mut self.copy_hosts }
+    // `inlined_into`: the slots whose code holds a copy of this one's body. A mutable row
+    // supersedes the compact slice, even after an edit removes the last host. Replacing code
+    // alone leaves the slice intact.
+    copies: Option<Vec<u32>>,
 }
 
 impl SlotHistory {
     pub(super) const EMPTY: Self = Self { prev: Vec::new(), retired: Vec::new(), copies: None };
 
-    pub(super) fn promote(&mut self, index: &CopyIndex, id: u32) -> &mut CopyLists {
-        self.copies.get_or_insert_with(|| CopyLists {
-            inlined_into: index.inlined.get(id).to_vec(),
-            copy_hosts: index.guarded.get(id).to_vec(),
-        })
+    pub(super) fn promote(&mut self, index: &CopyIndex, id: u32) -> &mut Vec<u32> {
+        self.copies.get_or_insert_with(|| index.inlined.get(id).to_vec())
     }
 
-    pub(crate) fn copy_storage(&self) -> [(*const u8, usize); 2] {
-        let Some(lists) = &self.copies else { return [(std::ptr::null(), 0); 2] };
-        [&lists.inlined_into, &lists.copy_hosts].map(|v| (v.as_ptr().cast(), v.capacity() * 4))
+    pub(crate) fn copy_storage(&self) -> (*const u8, usize) {
+        self.copies.as_ref().map_or((std::ptr::null(), 0), |v| (v.as_ptr().cast(), v.capacity() * 4))
     }
 }
 
@@ -326,7 +297,6 @@ impl Hosts {
 #[derive(Default)]
 pub(super) struct CopyIndex {
     inlined: Hosts,
-    guarded: Hosts,
     ident_inlined: crate::fxhash::HashMap<Callee, (usize, usize)>,
     ident_hosts: Vec<u32>,
     retired: usize,
@@ -433,7 +403,7 @@ impl Unit {
         slots
     }
 
-    pub(super) fn promote_copies(&mut self, id: u32) -> &mut CopyLists {
+    pub(super) fn promote_copies(&mut self, id: u32) -> &mut Vec<u32> {
         self.fns[id as usize].meta_mut().history.get_or_insert_with(Default::default).promote(&self.copy_index, id)
     }
 
@@ -441,83 +411,55 @@ impl Unit {
         self.fold_linked_copies();
         if !self.has_copies(id) { return Vec::new(); }
         self.has_copies[id as usize].store(false, Ordering::Relaxed);
-        crate::zone_alloc::slots_with(|| std::mem::take(self.promote_copies(id).inlined_mut()))
+        crate::zone_alloc::slots_with(|| std::mem::take(self.promote_copies(id)))
     }
 
     pub(crate) fn retain_copies(&mut self, id: u32, keep: impl FnMut(&u32) -> bool) {
         self.fold_linked_copies();
         if !self.has_copies(id) { return; }
         let _slots = crate::zone_alloc::slots();
-        let hosts = self.promote_copies(id).inlined_mut();
+        let hosts = self.promote_copies(id);
         hosts.retain(keep);
         if hosts.is_empty() { self.has_copies[id as usize].store(false, Ordering::Relaxed); }
     }
 
-    pub(crate) fn copy_index_bytes(&self) -> (usize, usize) {
-        (self.copy_index.inlined.bytes() + self.copy_index.ident_hosts.capacity() * 4
+    pub(crate) fn copy_index_bytes(&self) -> usize {
+        self.copy_index.inlined.bytes() + self.copy_index.ident_hosts.capacity() * 4
             + self.copy_index.ident_inlined.capacity() * (std::mem::size_of::<(Callee, (usize, usize))>() + 1)
             + self.has_copies.capacity() + self.linked_copies.capacity() * 8
-            + self.copy_index.pending_marks.get().map_or(0, Vec::capacity),
-            self.copy_index.guarded.bytes() + self.linked_guards.capacity() * 8)
+            + self.copy_index.pending_marks.get().map_or(0, Vec::capacity)
     }
 
     #[track_caller]
     pub fn copies_of(&self, id: u32) -> std::borrow::Cow<'_, [u32]> {
-        let lists = self.fns[id as usize].history().copies.as_ref();
-        let hosts = lists.map_or_else(|| self.copy_index.inlined.get(id), |l| l.inlined_into.as_slice());
+        let hosts = self.fns[id as usize].history().copies.as_deref().unwrap_or_else(|| self.copy_index.inlined.get(id));
         if self.linked_copies.is_empty() { return hosts.into(); }
-        self.pending_hosts(id, hosts, false)
-    }
-
-    #[track_caller]
-    pub fn copy_hosts_of(&self, id: u32) -> std::borrow::Cow<'_, [u32]> {
-        let lists = self.fns[id as usize].history().copies.as_ref();
-        let hosts = lists.map_or_else(|| self.copy_index.guarded.get(id), |l| l.copy_hosts.as_slice());
-        if self.linked_guards.is_empty() && self.linked_copies.is_empty() { return hosts.into(); }
-        self.pending_hosts(id, hosts, true)
+        self.pending_hosts(id, hosts)
     }
 
     #[cold]
     #[track_caller]
-    fn pending_hosts(&self, id: u32, hosts: &[u32], guards: bool) -> std::borrow::Cow<'_, [u32]> {
+    fn pending_hosts(&self, id: u32, hosts: &[u32]) -> std::borrow::Cow<'_, [u32]> {
         eprintln!("relax: reverse copies read before fold at {}", std::panic::Location::caller());
         let mut out = hosts.to_vec();
-        let options = &self.prog.session.options;
-        if !guards || live_inline_guards(options) && self.patchable(id) {
-            out.extend(self.linked_copies.iter().filter_map(|&(c, h)| (h != id && self.resolve_callee(c).as_slot() == Some(id)).then_some(h)));
-        }
-        if guards { out.extend(self.linked_guards.iter().filter_map(|&(c, h)| (c == id).then_some(h))); }
+        out.extend(self.linked_copies.iter().filter_map(|&(c, h)| (h != id && self.resolve_callee(c).as_slot() == Some(id)).then_some(h)));
         out.sort_unstable();
         out.dedup();
         std::borrow::Cow::Owned(out)
     }
 
     pub(crate) fn fold_linked_copies(&mut self) {
-        if self.linked_copies.is_empty() && self.linked_guards.is_empty() && self.linked_kept.is_empty() { return; }
+        if self.linked_copies.is_empty() && self.linked_kept.is_empty() { return; }
         let _slots = crate::zone_alloc::slots();
         let copies = std::mem::take(&mut self.linked_copies);
-        let mut guards = std::mem::take(&mut self.linked_guards);
         let mut copies = self.fold_idents(copies);
-        let options = &self.prog.session.options;
-        if !copies.is_empty() && live_inline_guards(options) {
-            let own = PrelinkCopyBatch::compute_own_files(self, true);
-            for group in copies.chunk_by(|a, b| a.0 == b.0) {
-                if self.patchable_with_files(group[0].0, &own) { guards.extend_from_slice(group); }
-            }
-        }
-        guards.sort_unstable();
-        guards.dedup();
-        for (edges, guarded) in [(&mut copies, false), (&mut guards, true)] {
-            // An eager row may already exist from a demand link or an earlier walk.
-            edges.retain(|&(c, h)| {
-                let Some(lists) = self.fns[c as usize].meta_mut().history.as_mut().and_then(|v| v.copies.as_mut()) else { return true };
-                let v = if guarded { &mut lists.copy_hosts } else { &mut lists.inlined_into };
-                if let Err(k) = v.binary_search(&h) { v.insert(k, h); }
-                false
-            });
-        }
+        // An eager row may already exist from a demand link or an earlier walk.
+        copies.retain(|&(c, h)| {
+            let Some(v) = self.fns[c as usize].meta_mut().history.as_mut().and_then(|v| v.copies.as_mut()) else { return true };
+            if let Err(k) = v.binary_search(&h) { v.insert(k, h); }
+            false
+        });
         self.copy_index.inlined.extend(&copies);
-        self.copy_index.guarded.extend(&guards);
         let _kept = crate::zone_alloc::kept();
         let mut kept = std::mem::take(&mut self.linked_kept);
         kept.sort_unstable();
@@ -614,7 +556,7 @@ pub struct RtSyms {
     pub land: relax_backend::rir::Sym,
     pub panicking: relax_backend::rir::Sym,
     pub rethrow: relax_backend::rir::Sym,
-    /// the counted build's record of an indirect call (relax_ic_record)
+    /// a recording build's record of an indirect call (relax_ic_record)
     pub ic_record: relax_backend::rir::Sym,
 }
 
@@ -648,6 +590,8 @@ pub(super) const STUB_SIZE: usize = x64::STUB_SIZE;
 #[derive(Default)]
 pub(crate) struct ClosureOwners {
     pub(super) by_file: HashMap<u32, std::collections::HashSet<DefId>>,
+    /// The closure types themselves, of this interner.
+    pub(super) types: HashMap<u32, Vec<TyId>>,
     pub(super) seen: usize,
 }
 
@@ -668,6 +612,7 @@ impl ClosureOwners {
             if d.0 as usize >= prog.defs.len() { continue; }
             while prog.def(d).kind == DefKind::Closure { d = prog.def(d).parent; }
             self.by_file.entry(*file).or_default().insert(d);
+            self.types.entry(*file).or_default().push(TyId(i as u32));
         }
         self.seen = end;
         files.iter().flat_map(|f| self.by_file.get(f).into_iter().flatten().copied()).collect()
@@ -676,6 +621,7 @@ impl ClosureOwners {
     /// The unit's type interner was replaced (settle rebuild): its types are looked at from the first.
     pub(crate) fn interner_replaced(&mut self) {
         self.seen = 0;
+        self.types.clear();
     }
 }
 

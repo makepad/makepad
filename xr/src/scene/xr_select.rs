@@ -78,7 +78,7 @@ impl XrSelect {
         let Some(child) = self.children.get(&child_id).cloned() else {
             return;
         };
-        let _ = child.script_call(vm, live_id!(render), NIL);
+        let _ = child.script_call(vm, id!(render), NIL);
     }
 
     pub fn set_active_child(&mut self, cx: &mut Cx, child_id: LiveId) -> Option<WidgetRef> {
@@ -238,13 +238,13 @@ impl Widget for XrSelect {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(render) {
+        if method == id!(render) {
             let active_child = self.active_child;
             self.render_child(vm, active_child);
             return ScriptAsyncResult::Return(NIL);
         }
 
-        if method == live_id!(select) {
+        if method == id!(select) {
             let Some(child_id) = args.as_id() else {
                 return ScriptAsyncResult::MethodNotFound;
             };
@@ -254,7 +254,7 @@ impl Widget for XrSelect {
             return ScriptAsyncResult::Return(NIL);
         }
 
-        if method == live_id!(active_child) {
+        if method == id!(active_child) {
             return ScriptAsyncResult::Return(ScriptValue::from_id(self.active_child));
         }
 

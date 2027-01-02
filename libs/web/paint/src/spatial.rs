@@ -2,7 +2,7 @@
 //! Spatial acceleration for `PaintableTree`: precomputed stacking order,
 //! conservative visual subtree bounds, and 1D Y-interval BVHs.
 
-use crate::effects::{filter_bounds, filter_ops, node_paint_transform};
+use crate::effects::{filtered_bounds, node_paint_transform};
 use crate::painter::overflow_clip;
 use crate::software::transform_3d::{plane_matrix, projected_bounds, role, Role3d};
 use crate::stacking::{
@@ -99,6 +99,152 @@ fn text_shadow_reach(style: &ComputedStyle) -> (f32, f32, f32, f32) {
         b = b.max(s.y + blur);
     }
     (l, t, r, b)
+}
+
+/// A box's clip-path or legacy clip in its local layout coordinates.
+pub fn clip_bounds(tree: &PaintableTree, i: usize) -> Option<Rect> {
+    use makepad_web_types::{ClipShape, DisplayItem};
+    let node = &tree.nodes[i];
+    if !crate::software::svg_defs_bridge::has_clip(&node.style.box_style) { return None; }
+    match crate::effects::node_clip_item(tree, i, node.border_box)? {
+        DisplayItem::PushClip { rect, .. } => Some(rect),
+        DisplayItem::PushClipShape(shape) => Some(match &*shape {
+            ClipShape::Ellipse { center, radii } =>
+                Rect::new(center.x - radii.width, center.y - radii.height, 2. * radii.width, 2. * radii.height),
+            ClipShape::Polygon { points, .. } => crate::corner_shape::bounds_of(points),
+        }),
+        _ => None,
+    }
+}
+
+/// Ink in viewport coordinates, in paint order. Built once per visibility
+/// update, with the same vertical interval index as a stacking context.
+pub struct OcclusionIndex {
+    start: Vec<Option<usize>>,
+    ink: Vec<(usize, Rect)>,
+    bvh: Option<IntervalBvh>,
+}
+
+impl OcclusionIndex {
+    pub fn new(tree: &PaintableTree, mut viewport: impl FnMut(usize, Rect) -> Option<Rect>,
+        svg: impl FnMut(usize) -> Vec<Rect>) -> Self {
+        let mut start = vec![None; tree.nodes.len()];
+        let mut ink = Vec::new();
+        visit_paint_fragments(tree, svg, |i, local| {
+            start[i].get_or_insert(ink.len());
+            if let Some(r) = local.and_then(|r| viewport(i, r)).filter(|r| r.width > 0. && r.height > 0.) {
+                ink.push((i, r));
+            }
+        });
+        let bvh = if ink.len() < BVH_THRESHOLD { None } else {
+            IntervalBvh::build(&ink.iter().map(|(_, r)| (r.y, r.bottom())).collect::<Vec<_>>())
+        };
+        Self { start, ink, bvh }
+    }
+
+    /// A target's own descendants cannot occlude it.
+    pub fn unoccluded(&self, tree: &PaintableTree, target: usize, rect: Rect,
+        viewport: impl Fn(usize) -> crate::Mat4) -> bool {
+        let Some(start) = self.start[target] else { return false };
+        let plane = |i: usize| {
+            let mut plane = None;
+            for k in std::iter::successors(Some(i), |&k| tree.nodes[k].parent) {
+                let kind = role(tree, k);
+                if kind.plane { plane.get_or_insert(k); }
+                if kind.scene_root { return Some((k, plane?)); }
+            }
+            None
+        };
+        let target_plane = plane(target);
+        let covers = |at: usize| {
+            let (i, r) = self.ink[at];
+            if !r.intersects(rect) || at < start && target_plane.is_none() { return false; }
+            if std::iter::successors(Some(i), |&k| tree.nodes[k].parent).any(|k| k == target) { return false; }
+            let Some((scene, a)) = target_plane else { return at >= start };
+            let Some((_, b)) = plane(i).filter(|&(s, p)| s == scene && p != a) else { return at >= start };
+            // Inside a shared 3D rendering context the foremost plane can
+            // change across the overlap. Equal depths keep paint order.
+            let depth = |k: usize| {
+                let m = plane_matrix(tree, k);
+                let v = viewport(k);
+                move |pt| {
+                    let (p, _) = crate::unproject(&v, pt)?;
+                    let row = |j: usize| m[j] * f64::from(p.x) + m[j + 4] * f64::from(p.y) + m[j + 12];
+                    (row(3) > 0.).then(|| row(2) / row(3))
+                }
+            };
+            let (own, other) = (depth(a), depth(b));
+            let (x, y) = (rect.x.max(r.x), rect.y.max(r.y));
+            let (right, bottom) = (rect.right().min(r.right()), rect.bottom().min(r.bottom()));
+            [(x,y), (x,bottom), (right,y), (right,bottom)].iter().any(|&(x,y)| {
+                let p = Point::new(x, y);
+                own(p).zip(other(p)).is_some_and(|(z,w)| w > z || w == z && at >= start)
+            })
+        };
+        let Some(bvh) = &self.bvh else { return !(0..self.ink.len()).any(covers) };
+        let mut clear = true;
+        bvh.visit_y(rect.y, rect.bottom(), |at| clear = clear && !covers(at));
+        clear
+    }
+}
+
+/// Even a transparent target needs a position in the order. Separate
+/// fragments keep the gaps between shadows and boxes visible.
+fn visit_paint_fragments(tree: &PaintableTree, mut svg: impl FnMut(usize) -> Vec<Rect>,
+    mut visit: impl FnMut(usize, Option<Rect>)) {
+    use crate::stacking::{build_ops, Op};
+    for op in build_ops(tree) {
+        let (i, rect) = match op {
+            Op::Decor(i) => (i, tree.nodes[i].border_box),
+            Op::InlineDecor { block, line, item } => {
+                let LineItem::InlineBox { node, rect } = &tree.nodes[block].lines[line].items[item] else { continue };
+                (*node, *rect)
+            }
+            Op::Text { block, line, item } => {
+                let LineItem::Text(t) = &tree.nodes[block].lines[line].items[item] else { continue };
+                let style = &tree.nodes[t.owner].style;
+                if style.inherited.visibility != Visibility::Visible { continue; }
+                if t.color.a != 0 { visit(t.owner, Some(t.rect)); }
+                for s in style.inherited.text_shadow.iter().filter(|s| s.color.unwrap_or(t.color).a != 0) {
+                    let mut r = crate::corner_shape::grow(t.rect, s.blur * 1.5);
+                    r.x += s.x;
+                    r.y += s.y;
+                    visit(t.owner, Some(r));
+                }
+                continue;
+            }
+            Op::Content(i) => {
+                let n = &tree.nodes[i];
+                // Inline SVG applies visibility to individual shapes. A visible
+                // descendant can still paint in a hidden SVG viewport.
+                if matches!(n.content, PaintContent::Svg(handle) if handle.0 & (1 << 63) != 0) {
+                    for r in svg(i) { visit(i, Some(r)); }
+                } else if n.style.inherited.visibility == Visibility::Visible {
+                    visit(i, Some(n.content_box));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let n = &tree.nodes[i];
+        if n.style.inherited.visibility != Visibility::Visible { continue; }
+        let bs = &n.style.box_style;
+        let painted = bs.paint.background_color.a != 0 || bs.has_background_image() || bs.has_border();
+        let border = crate::border_shape::Shaped::of(&n.style, rect, n.content_rect()).map_or(rect, |s| s.border_bounds());
+        visit(i, painted.then_some(border));
+        for s in bs.paint.box_shadow.iter().filter(|s| !s.inset && s.color.a != 0) {
+            let mut r = crate::corner_shape::grow(border, s.spread + s.blur * 1.5);
+            r.x += s.offset_x;
+            r.y += s.offset_y;
+            visit(i, Some(r));
+        }
+        for edge in n.column_rules().iter().chain(n.collapsed_edges()) {
+            visit(i, Some(edge.rect));
+        }
+        if let Some((_, rect)) = crate::painter::first_line_bg_rect(tree, i) {
+            visit(i, Some(rect));
+        }
+    }
 }
 
 fn text_run_bounds(tree: &PaintableTree, t: &makepad_web_layout::TextFragment) -> Bounds {
@@ -365,7 +511,7 @@ fn compute_subtree_bounds(tree: &PaintableTree, i: usize, own: &[Bounds], subtre
         // A user-space SVG filter region or flood can paint beyond even an empty box.
         b = Bounds::UNBOUNDED;
     } else if !bs.fx.filter.is_empty() && !b.is_empty() {
-        b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.fx.filter))).expand(1.0);
+        b = Bounds::from_rect(filtered_bounds(b.to_rect(), &bs.fx.filter)).expand(1.0);
     }
     if plane {
         // A scrolling parent's perspective origin can change between index builds.
@@ -984,7 +1130,7 @@ impl PaintIndex {
                 && !self.planes.contains_key(&p) && crate::software::svg_defs_bridge::svg_filter(bs).is_none();
             if placed {
                 if !bs.fx.filter.is_empty() && !b.is_empty() {
-                    b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.fx.filter))).expand(1.0);
+                    b = Bounds::from_rect(filtered_bounds(b.to_rect(), &bs.fx.filter)).expand(1.0);
                 }
                 if let Some(m) = node_paint_transform(pn) {
                     b = b.map_affine(m);

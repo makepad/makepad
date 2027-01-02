@@ -698,6 +698,21 @@ impl IrFnCompiler {
         self.push(ShaderType::Pod(ret), e);
     }
 
+    /// An operand read more than once: a plain read is repeated, anything else
+    /// is computed once into a temporary.
+    pub(crate) fn repeatable(&mut self, e: ExprId, name: LiveId) -> (ExprKind, TyId) {
+        let expr = &self.f.exprs[e as usize];
+        let (kind, ir_ty) = (expr.kind.clone(), expr.ty);
+        match kind {
+            ExprKind::Lit(_) | ExprKind::Local(_) | ExprKind::Param(_) | ExprKind::Global(_) => (kind, ir_ty),
+            _ => {
+                let tmp = self.f.local(name, 0, ir_ty, false, LocalKind::Temp);
+                self.emit(Stmt::Local(tmp, e));
+                (ExprKind::Local(tmp), ir_ty)
+            }
+        }
+    }
+
     /// `mod(x, y)`, the floored modulo of shading languages,
     /// `x - y * floor(x / y)` (the result takes y's sign), and `modf(x, y)`,
     /// the truncating remainder `x - y * trunc(x / y)` (x's sign), on floats
@@ -742,20 +757,10 @@ impl IrFnCompiler {
             let e = self.expr(ExprKind::Lit(IrLit::AbstractFloat((x - y * q) as f64)), TY_AFLOAT);
             return self.push(ShaderType::AbstractFloat, e);
         }
-        // Each operand is read twice: a plain read is repeated, anything
-        // else is computed once into a temporary.
+        // Each operand is read twice.
         let mut reads = Vec::new();
         for (ty, e) in args {
-            let expr = &self.f.exprs[e as usize];
-            let (kind, ir_ty) = (expr.kind.clone(), expr.ty);
-            let kind = match kind {
-                ExprKind::Lit(_) | ExprKind::Local(_) | ExprKind::Param(_) | ExprKind::Global(_) => kind,
-                _ => {
-                    let tmp = self.f.local(id!(_mp_mod), 0, ir_ty, false, LocalKind::Temp);
-                    self.emit(Stmt::Local(tmp, e));
-                    ExprKind::Local(tmp)
-                }
-            };
+            let (kind, ir_ty) = self.repeatable(e, id!(_mp_mod));
             reads.push((ty, kind, ir_ty));
         }
         let read = |this: &mut Self, i: usize| {
@@ -891,8 +896,10 @@ impl IrFnCompiler {
                 let e = self.expr(ExprKind::TexSize(tex), ty);
                 self.push(ShaderType::Pod(pod), e);
             }
-            id!(sample) | id!(sample_lod) | id!(sample_nearest) | id!(sample_repeat) | id!(sample_aniso_repeat) => {
-                let args_ok = if method_id == id!(sample_lod) {
+            // `sample_bias_repeat(coord, bias)`: `sample_repeat` with `bias` added to the
+            // mip level it picks (fragment stage only).
+            id!(sample) | id!(sample_lod) | id!(sample_nearest) | id!(sample_repeat) | id!(sample_bias_repeat) | id!(sample_aniso_repeat) => {
+                let args_ok = if method_id == id!(sample_lod) || method_id == id!(sample_bias_repeat) {
                     exprs.len() == 2
                 } else if method_id == id!(sample_nearest) {
                     exprs.len() == 1 || exprs.len() == 2
@@ -905,7 +912,7 @@ impl IrFnCompiler {
                 }
                 let sampler = if method_id == id!(sample_nearest) {
                     ShaderSampler { filter: SamplerFilter::Nearest, ..ShaderSampler::default() }
-                } else if method_id == id!(sample_repeat) {
+                } else if method_id == id!(sample_repeat) || method_id == id!(sample_bias_repeat) {
                     ShaderSampler { address: SamplerAddress::Repeat, ..ShaderSampler::default() }
                 } else if method_id == id!(sample_aniso_repeat) {
                     ShaderSampler { address: SamplerAddress::Repeat, anisotropy: output.request_anisotropy(16), ..ShaderSampler::default() }
@@ -916,7 +923,7 @@ impl IrFnCompiler {
                 let lanes = coord_lanes(tex_type);
                 let coord = self.settle_float(output, exprs[0], lanes);
                 let (kind, lod) = match exprs.get(1) {
-                    Some(l) => (SampleKind::Lod, self.settle_float(output, *l, 1)),
+                    Some(l) => (if method_id == id!(sample_bias_repeat) { SampleKind::Bias } else { SampleKind::Lod }, self.settle_float(output, *l, 1)),
                     None => (SampleKind::Implicit, NO_EXPR),
                 };
                 let s = IrSample {
@@ -997,7 +1004,7 @@ impl IrFnCompiler {
                     method_id,
                     suggest_from_live_ids(
                         method_id,
-                        &[id!(sample), id!(sample_nearest), id!(sample_repeat), id!(sample_aniso_repeat), id!(sample_lod), id!(sample_grad), id!(sample_grad_repeat), id!(sample_grad_aniso_repeat), id!(sample_video), id!(size)]
+                        &[id!(sample), id!(sample_nearest), id!(sample_repeat), id!(sample_bias_repeat), id!(sample_aniso_repeat), id!(sample_lod), id!(sample_grad), id!(sample_grad_repeat), id!(sample_grad_aniso_repeat), id!(sample_video), id!(size)]
                     )
                 );
             }
@@ -1354,7 +1361,9 @@ mod tests {
                     + self.tex.sample_grad_repeat(uv, dx, dy)
                     + self.tex.sample_aniso_repeat(uv)
                     + self.tex.sample_grad_aniso_repeat(uv, dx, dy)
+                    + self.tex.sample_bias_repeat(uv, -0.5)
                     + self.layers.sample_repeat(layer)
+                    + self.layers.sample_bias_repeat(layer, -0.5)
                     + self.layers.sample_grad_repeat(layer, dx, dy)
                     + self.layers.sample_aniso_repeat(layer)
                     + self.layers.sample_grad_aniso_repeat(layer, dx, dy)
@@ -1369,7 +1378,7 @@ mod tests {
             assert!(!output.has_errors, "{}", output.error_report());
             assert!(output.requests_anisotropy, "an anisotropic request counts even at cap {expected}");
             assert_eq!(output.samplers.len(), if expected == 1 { 1 } else { 2 }, "only anisotropy separates the samplers");
-            let mut counts = [0; 4];
+            let mut counts = [0; 5];
             for sample in output.ir.functions.iter().flat_map(|f| &f.exprs).filter_map(|e| {
                 if let ExprKind::Sample(s) = &e.kind { Some(s) } else { None }
             }) {
@@ -1378,6 +1387,7 @@ mod tests {
                     id!(sample_grad_repeat) => (1, 1, true),
                     id!(sample_aniso_repeat) => (2, expected, false),
                     id!(sample_grad_aniso_repeat) => (3, expected, true),
+                    id!(sample_bias_repeat) => (4, 1, false),
                     _ => panic!("unexpected texture method"),
                 };
                 counts[index] += 1;
@@ -1386,9 +1396,11 @@ mod tests {
                     coord: SamplerCoord::Normalized, is_video: false, compare: false, anisotropy,
                 }, "sampler for {:?}", sample.method);
                 assert_eq!(matches!(sample.kind, SampleKind::Grad), grad, "gradient sampling for {:?}", sample.method);
+                let bias = sample.method == id!(sample_bias_repeat);
+                assert_eq!((matches!(sample.kind, SampleKind::Bias), sample.lod != NO_EXPR), (bias, bias), "bias for {:?}", sample.method);
                 assert_eq!(sample.dx != NO_EXPR && sample.dy != NO_EXPR, grad, "gradient operands for {:?}", sample.method);
             }
-            assert_eq!(counts, [2; 4], "each method lowers on both 2D and array textures");
+            assert_eq!(counts, [2; 5], "each method lowers on both 2D and array textures");
         }
         assert_eq!(ShaderSampler::video().anisotropy, 1, "video sampling remains isotropic");
         let plain = source.replace("sample_aniso_repeat(", "sample(").replace("sample_grad_aniso_repeat(", "sample_grad(");

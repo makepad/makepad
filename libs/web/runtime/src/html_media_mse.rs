@@ -19,12 +19,12 @@ impl PageSession {
             let op = self.host.media_playback.media_sources.get_mut(&ms_id)
                 .and_then(|m| m.state.source_buffers.iter_mut().find(|s| s.id == sb_id)).and_then(|s| s.pending_op.take());
             match op {
-                Some(PendingSbOp::Append(bytes, reservation)) => {
+                Some(PendingSbOp::Append(input, reservation)) => {
                     drop(reservation);
                     let (res, activated) = {
                         let sb = self.host.media_playback.media_sources.get_mut(&ms_id).unwrap().state.source_buffers.iter_mut().find(|s| s.id == sb_id).unwrap();
                         let was_active = sb.is_active();
-                        let r = sb.push_chunk(&bytes, cur_ns);
+                        let r = sb.append(input, cur_ns);
                         sb.updating = false;
                         (r, !was_active && sb.is_active())
                     };
@@ -69,17 +69,18 @@ impl PageSession {
                                     media_metadata(&mut self.host, node, dims);
                                 }
                             }
-                            self.host.media_playback.pending_host_events.extend([(sb_obj, "update"), (sb_obj, "updateend")]);
+                            self.host.media_playback.finish_sb_update(sb_id, "update");
                         }
                         Err(MseError::QuotaExceeded) => {
                             mse_worker::publish(&self.host, ms_id, sb_id, false);
-                            self.host.media_playback.pending_host_events.extend([(sb_obj, "error"), (sb_obj, "updateend")]);
+                            self.host.media_playback.finish_sb_update(sb_id, "error");
                         }
                         Err(err) => {
                             let msg = match err { MseError::Encrypted => "Encrypted media stream is not supported".into(), MseError::Malformed(m) => m, _ => String::new() };
                             mse_worker::mirror(&self.host, ms_id, || mse_worker::MirrorOp::EndOfStream(Some(3)));
                             // The append error algorithm ends the stream with a decode error.
-                            self.host.media_playback.pending_host_events.extend([(sb_obj, "error"), (sb_obj, "updateend"), (ms_obj, "sourceended")]);
+                            self.host.media_playback.finish_sb_update(sb_id, "error");
+                            self.host.media_playback.pending_host_events.push_back((ms_obj, "sourceended"));
                             if let Some(ms) = self.host.media_playback.media_sources.get_mut(&ms_id) { ms.state.ready_state = MediaSourceReadyState::Ended; }
                             if let Some(node) = attached_node { media_source_failed(&mut self.host, node, 3, &msg); }
                         }
@@ -90,7 +91,7 @@ impl PageSession {
                         sb.remove_range(start_ns, end_ns); sb.updating = false;
                         mse_worker::publish(&self.host, ms_id, sb_id, false);
                     }
-                    self.host.media_playback.pending_host_events.extend([(sb_obj, "update"), (sb_obj, "updateend")]);
+                    self.host.media_playback.finish_sb_update(sb_id, "update");
                 }
                 None => {}
             }
@@ -162,23 +163,25 @@ impl MediaPlayerState {
             .filter(|snap| snap.generation == self.seek_generation)
     }
 
+    fn wall_time_ns(&self, now_ns: u64) -> i64 {
+        let delta = (now_ns.saturating_sub(self.anchor_wall_ns) as f64 * self.clock_rate()) as i64;
+        self.anchor_pts_ns.saturating_add(delta).max(self.current_time_ns)
+    }
+
     fn playback_time(&mut self, now_ns: u64, audio: Option<AudioClockSnapshot>) -> i64 {
-        let rate = self.clock_rate();
-        let advance = |elapsed: u64| (elapsed as f64 * rate) as i64;
         if let Some(snap) = audio.filter(|s| !s.drained_eos) {
             // The mixer reports media PTS at the selected rate. Scale only
             // the interpolation between callbacks, never the PTS itself.
             if self.last_audio_pts_ns != Some(snap.played_pts_ns) {
                 (self.last_audio_pts_ns, self.last_audio_wall_ns) = (Some(snap.played_pts_ns), now_ns);
             }
-            let delta = advance(now_ns.saturating_sub(self.last_audio_wall_ns)).min(AUDIO_INTERPOLATION_NS);
-            let pts = snap.played_pts_ns.saturating_add(delta).max(self.current_time_ns);
+            let delta = (now_ns.saturating_sub(self.last_audio_wall_ns) as f64 * self.clock_rate()) as i64;
+            let pts = snap.played_pts_ns.saturating_add(delta.min(AUDIO_INTERPOLATION_NS)).max(self.current_time_ns);
             (self.anchor_pts_ns, self.anchor_wall_ns) = (pts, now_ns);
             return pts;
         }
         // A shorter audio track must not freeze the remaining video at EOS.
-        let wall = self.anchor_pts_ns.saturating_add(advance(now_ns.saturating_sub(self.anchor_wall_ns)));
-        let pts = wall.max(audio.map_or(0, |s| s.played_pts_ns)).max(self.current_time_ns);
+        let pts = self.wall_time_ns(now_ns).max(audio.map_or(0, |s| s.played_pts_ns));
         if self.last_audio_pts_ns.take().is_some() {
             (self.anchor_pts_ns, self.anchor_wall_ns) = (pts, now_ns);
         }
@@ -219,7 +222,8 @@ fn presentation(stamp: VideoFrameStamp, frame: &VideoFrameSurface, now: u64) -> 
 
 /// Transfer the presenting end with the first picture. Thereafter the compositor owns the
 /// queue and only reports pictures it accepted, including those shown across a long page turn.
-fn step_surface(h: &mut WebHost, node: NodeId, player: &mut MediaPlayerState, events: &mut Events, render: bool) -> bool {
+fn step_surface(h: &mut WebHost, node: NodeId, player: &mut MediaPlayerState, events: &mut Events, render: bool, now_ns: u64) -> bool {
+    let page_position = player.wall_time_ns(now_ns);
     let Some(surface) = &mut player.surface else { return false };
     surface.resolve_offer();
     let handle = player.video_handle;
@@ -238,7 +242,11 @@ fn step_surface(h: &mut WebHost, node: NodeId, player: &mut MediaPlayerState, ev
     } else if let VideoPresenter::Page(source) = &mut surface.presenter {
         if render || player.seeking || player.video_eos_sent || (player.paused && surface.control.displayed_picture().is_none()) {
             let now = host_now_ns();
-            if let Some((stamp, frame)) = source.take_due(now, None) {
+            // A software presenter advances on document turns. Sample the queue at
+            // the element's position even when the document clock was suspended or
+            // advanced independently. Audio and presentation records stay on host time.
+            let due = surface.clock.host_time_ns(page_position, None).unwrap_or(now);
+            if let Some((stamp, frame)) = source.take_due(due, None) {
                 source.presented(presentation(stamp, &frame, now));
                 events.push(RuntimeEvent::Resource(ResourceOp::PutVideoFrame {
                     handle, frame: Arc::unwrap_or_clone(frame), schedule: VideoSourceHandoff::default(),
@@ -509,7 +517,7 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
     }
 
     if hidden { player.decoded_queue.clear(); }
-    let presented = !hidden && player.surface.is_some() && step_surface(h, node, &mut player, events, render_opportunity);
+    let presented = !hidden && player.surface.is_some() && step_surface(h, node, &mut player, events, render_opportunity, now_ns);
 
     // Coded frames can supply MSE's current position before video preroll
     // completes. Wait for a picture before canplay or starting the clock.
@@ -546,7 +554,7 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
             (player.anchor_pts_ns, player.anchor_wall_ns) = (player.current_time_ns, now_ns);
             sync_session_playback_state(&mut player);
             if !player.fired_playing { player.fired_playing = true; h.media_playback.pending_node_events.push_back((node, "playing")); }
-            for cap in player.play_promises.drain(..) { h.media_playback.pending_play_settles.push((cap, None)); }
+            for cap in player.play_promises.drain(..) { h.media_playback.pending_media_settles.push((cap, None)); }
         }
     }
     if player.ready_state == HAVE_FUTURE_DATA && enough_data {
@@ -573,7 +581,7 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
             h.media_playback.pending_node_events.push_back((node, "seeked"));
             if !player.paused && player.ready_state >= HAVE_FUTURE_DATA {
                 if !player.fired_playing { player.fired_playing = true; h.media_playback.pending_node_events.push_back((node, "playing")); }
-                for cap in player.play_promises.drain(..) { h.media_playback.pending_play_settles.push((cap, None)); }
+                for cap in player.play_promises.drain(..) { h.media_playback.pending_media_settles.push((cap, None)); }
             }
         }
         h.media_playback.players.insert(node, player);
@@ -588,7 +596,10 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
     if !player.paused && !player.ended && player.ready_state >= HAVE_FUTURE_DATA {
         if !player.stalled {
             let mut time = player.playback_time(now_ns, audio_snap);
-            if !is_ended && buf_end.is_none_or(|end| time > end) {
+            if is_ended {
+                // A slow decoder can still be draining when the clock reaches the end.
+                if let Some(end) = player.duration_ns { time = time.min(end); }
+            } else if buf_end.is_none_or(|end| time > end) {
                 time = buf_end.unwrap_or(player.current_time_ns);
                 (player.anchor_pts_ns, player.anchor_wall_ns) = (time, now_ns);
                 (player.stalled, player.fired_playing, player.ready_state) = (true, false, HAVE_CURRENT_DATA);
@@ -632,11 +643,6 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
             }
         }
 
-        if !player.stalled && now_ns.saturating_sub(player.last_timeupdate_wall_ns) >= TIMEUPDATE_INTERVAL_NS {
-            player.last_timeupdate_wall_ns = now_ns;
-            h.media_playback.pending_node_events.push_back((node, "timeupdate"));
-        }
-
         let dur_cap = player.duration_ns.filter(|&d| d > 0 && d != i64::MAX);
         // Pictures can still be coming out of a decoder that was told of the end.
         let drained = hidden || if let Some(surface) = &player.surface {
@@ -649,12 +655,18 @@ pub(super) fn step_one_player(h: &mut WebHost, node: NodeId, events: &mut Events
         let at_end = dur_cap.is_some_and(|d| player.current_time_ns >= d);
         let audio_eos = !has_audio || audio_snap.is_some_and(|s| s.drained_eos) || (player.audio_eos_sent && at_end);
         let audio_played = player.surface.is_none() || audio_snap.is_none_or(|s| s.drained_eos);
-        if is_ended && audio_played && ((at_end && video_done) || ((has_video || has_audio) && video_eos && audio_eos)) {
+        let finished = is_ended && audio_played && ((at_end && video_done) || ((has_video || has_audio) && video_eos && audio_eos));
+        // A periodic update and the final one can fall on the same playback step.
+        let periodic = !player.stalled && now_ns.saturating_sub(player.last_timeupdate_wall_ns) >= TIMEUPDATE_INTERVAL_NS;
+        if periodic || (finished && !is_loop) {
+            player.last_timeupdate_wall_ns = now_ns;
+            h.media_playback.pending_node_events.push_back((node, "timeupdate"));
+        }
+        if finished {
             if is_loop { h.media_playback.players.insert(node, player); seek_media(h, node, 0.0); return; }
             if let Some(d) = dur_cap { player.current_time_ns = d; }
             (player.ended, player.paused, player.fired_playing) = (true, true, false);
             sync_session_playback_state(&mut player);
-            h.media_playback.pending_node_events.push_back((node, "timeupdate"));
             h.media_playback.pending_node_events.push_back((node, "pause"));
             h.media_playback.pending_node_events.push_back((node, "ended"));
         }
@@ -720,6 +732,38 @@ mod tests {
     }
 
     #[test]
+    fn software_presentation_tracks_the_document_position_on_the_sink_clock() {
+        struct Source(Arc<std::sync::atomic::AtomicU64>);
+        impl VideoSurfaceSource for Source {
+            fn take_due(&mut self, now: u64, _: Option<AudioClockSnapshot>) -> Option<(VideoFrameStamp, Arc<VideoFrameSurface>)> {
+                self.0.store(now, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            fn presented(&mut self, _: VideoPresentedMeta) {}
+        }
+        struct Control;
+        impl VideoSurfaceControl for Control {
+            fn start(&mut self, _: VideoFrameStamp, _: SinkClockMode) {}
+            fn set_clock(&mut self, _: SinkClockMode) {}
+            fn presented_after(&mut self, _: u64) -> Option<VideoPresentedMeta> { None }
+        }
+
+        let mut page = PageSession::new(Size::new(640., 360.), RuntimeConfig::default());
+        let h = &mut page.host;
+        let node = h.page.dom.create_element(Namespace::Html, "video");
+        let mut player = MediaPlayerState::new(VideoHandle(1), false);
+        (player.paused, player.playback_rate, player.anchor_wall_ns, player.anchor_pts_ns) = (false, 1.5, 2_000_000_000, 7_000_000_000);
+        let sample = Arc::new(std::sync::atomic::AtomicU64::default());
+        player.surface = Some(SurfacePlayback {
+            presenter: VideoPresenter::Page(Box::new(Source(sample.clone()))), control: Box::new(Control),
+            clock: SinkClockMode::Host { media_ns: 7_000_000_000, host_ns: 500_000_000, rate: 1.5 },
+            has_audio: false, received: 0,
+        });
+        step_surface(h, node, &mut player, &mut Vec::new(), true, 2_400_000_000);
+        assert_eq!(sample.load(std::sync::atomic::Ordering::Relaxed), 900_000_000);
+    }
+
+    #[test]
     fn playback_does_not_end_while_the_decoder_holds_pictures() {
         let mut page = PageSession::new(Size::new(640., 360.), RuntimeConfig::default());
         let h = &mut page.host;
@@ -737,8 +781,15 @@ mod tests {
         // This session never reports the end of its pictures.
         p.session = Some(Box::new(FlushTarget(Arc::default())));
         p.video_eos_sent = true;
+        h.clock.advance(Duration::from_secs(1));
         step_one_player(h, node, &mut Vec::new(), false);
         assert!(!h.media_playback.players[&node].ended);
+        assert_eq!(h.media_playback.players[&node].current_time_ns, 1_000);
+        h.media_playback.pending_node_events.clear();
+        ensure_player(h, node).session = None;
+        h.clock.advance(Duration::from_secs(1));
+        step_one_player(h, node, &mut Vec::new(), false);
+        assert_eq!(h.media_playback.pending_node_events, [(node, "timeupdate"), (node, "pause"), (node, "ended")]);
     }
 
     #[test]

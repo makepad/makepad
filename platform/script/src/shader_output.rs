@@ -79,7 +79,7 @@ pub struct ScopeTextureSource {
 #[relax_api(handle, run)]
 #[derive(Default, Debug)]
 pub struct ShaderOutput {
-    function_ids: std::collections::HashMap<ScriptObject, makepad_shader::shader_ids::ShaderFnId>,
+    function_ids: FastHashMap<ScriptObject, makepad_shader::shader_ids::ShaderFnId>,
     function_objects: Vec<ScriptObject>,
     pub compiled: makepad_shader::shader_output::ShaderOutput,
     /// Functions lowered directly from source AST (inventory/diagnostics).
@@ -161,7 +161,7 @@ impl ShaderOutput {
             Ok(())
         }
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::<LiveId, foldhash::fast::FixedState>::default();
         let mut check = |id: LiveId| {
             if !seen.insert(id) { return Ok(()); }
             id.as_string(|name| match name {

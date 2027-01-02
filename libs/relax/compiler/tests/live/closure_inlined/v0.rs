@@ -1,8 +1,7 @@
 // M46: closure_on_stack with A built at O3 (RELAX_O3_CALLS=1 makes it hot at once; each run
-// sleeps so its O3 code installs before the thread parks in it): A's code inlined the closure, so
-// the parked frame's next call of it is the old copy inside old A.
+// sleeps so its O3 code installs before the thread parks in it): A's code inlined the closure. The
+// edit rebuilds A for its next call; the parked frame ends in the code it entered.
 //   A = keep(0) + keep(1);  v0: keep(i) = i + base;  v1: keep(i) = i + base * 2  (base = 10)
-//   stacked across v0 -> v1: keep(0) old (10) + keep(1) new (21): 31
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -56,7 +55,9 @@ fn run() {
         while !DONE.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        println!("out stacked {}", RESULT.load(Ordering::SeqCst));
+        // the parked frame's second call: the old copy, or the new code where A had no copy
+        let r = RESULT.load(Ordering::SeqCst);
+        assert!(r == 21 || r == 31, "the parked frame returned {r}");
     }
     println!("out fresh {}", a(false));
     std::thread::sleep(std::time::Duration::from_millis(300));

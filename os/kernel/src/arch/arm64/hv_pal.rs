@@ -18,6 +18,18 @@
 //! by the guest (a Stage-2 permission fault) or through `mem_write`, gives the clone its own
 //! copy. Each 16 KiB mapping pins its backing allocation independently, including
 //! through nested snapshots. A dropped template releases its handle immediately.
+//!
+//! Demand RAM (`VM_MEM_DEMAND`) starts as holes: no page and no Stage-2 leaf. The first access of
+//! the guest (a translation fault) or the first `mem_write` fills one, `mem_read` finds zeroes
+//! there, snapshots keep it a hole, and `discard` makes a page of the VM's own a hole again.
+//!
+//! One lock guards the [`Hypervisor`], and every VM's kicks and exits need it. The PAL therefore
+//! allocates and zeroes guest RAM without it ([`NewRam`], [`NewPages`]) and publishes it under it.
+//!
+//! A guest with its MMU or caches off reads past the caches, where the host's writes may still
+//! be. A vCPU the host gave its registers finds all RAM cleaned at its first such entry. After
+//! that the kernel cleans what `mem_write` writes, so the guest's own exits cost no cleaning. A
+//! host that writes through its view to a guest in that state has to use `mem_write` instead.
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
@@ -84,8 +96,11 @@ pub const fn kernel_thread_mode(spsr: u64, current_el: u64) -> bool {
     matches!(current_el, SPSR_EL1T | SPSR_EL2T) && spsr & 0x1f == current_el
 }
 
+#[derive(Clone, Copy)]
 #[repr(C, align(16384))]
 pub struct Table([u64; ENTRIES_PER_16K_TABLE]);
+
+static EMPTY_TABLE: Table = Table([0; ENTRIES_PER_16K_TABLE]);
 
 /// Physically contiguous, zeroed, `PAGE`-aligned guest RAM and its non-executable host view.
 #[derive(Clone, Copy)]
@@ -121,9 +136,10 @@ pub trait El2Port: Copy {
     fn ram_write(self, ram: &GuestRam, offset: u64, src: &[u8]);
     /// Copies `len` bytes of `src` from `src_offset` to `dst` at `dst_offset`.
     fn copy_ram(self, dst: &GuestRam, dst_offset: u64, src: &GuestRam, src_offset: u64, len: u64);
-    /// Writes back and invalidates `ram` to the point of coherency and invalidates the
-    /// instruction caches, so a guest running with its MMU or caches off sees what the host wrote.
-    fn clean_ram(self, ram: &GuestRam);
+    /// Writes back and invalidates `len` bytes of `ram` from `offset` to the point of coherency
+    /// and invalidates the instruction caches, so a guest running with its MMU or caches off
+    /// sees what the host wrote.
+    fn clean_ram(self, ram: &GuestRam, offset: u64, len: u64);
     /// The host's value of the ID register `key` (`op0` 3, `op1` 0, `CRn` 0).
     fn id_reg(self, key: u16) -> u64;
     /// Runs the guest until it traps to EL2 and returns `[vector offset, ESR_EL2, FAR_EL2,
@@ -134,6 +150,11 @@ pub trait El2Port: Copy {
     fn enter(self, regs: &mut VcpuRegsArm64, entry: &Entry) -> [u64; 4];
     /// Makes the current `enter` of this vCPU exit, or the next one return at once.
     fn kick(self, vm_id: u32, vcpu_id: u32);
+    /// Makes all stores so far, such as a new table's entries, visible to every core's table
+    /// walker before any later store.
+    fn fence_tables(self);
+    /// One whole store to an entry that other cores may be walking. It orders nothing.
+    fn write_desc(self, entry: &mut u64, desc: u64);
     /// Break before make. Retires all translations for this VMID on every
     /// core, including leaves cleared before this call, without losing kicks.
     fn replace_leaf(self, vmid: u32, leaf: &mut u64, desc: u64);
@@ -156,10 +177,12 @@ impl El2Port for NoEl2 {
     fn ram_read(self, _: &GuestRam, _: u64, _: &mut [u8]) { match self {} }
     fn ram_write(self, _: &GuestRam, _: u64, _: &[u8]) { match self {} }
     fn copy_ram(self, _: &GuestRam, _: u64, _: &GuestRam, _: u64, _: u64) { match self {} }
-    fn clean_ram(self, _: &GuestRam) { match self {} }
+    fn clean_ram(self, _: &GuestRam, _: u64, _: u64) { match self {} }
     fn id_reg(self, _: u16) -> u64 { match self {} }
     fn enter(self, _: &mut VcpuRegsArm64, _: &Entry) -> [u64; 4] { match self {} }
     fn kick(self, _: u32, _: u32) { match self {} }
+    fn fence_tables(self) { match self {} }
+    fn write_desc(self, _: &mut u64, _: u64) { match self {} }
     fn replace_leaf(self, _: u32, _: &mut u64, _: u64) { match self {} }
     fn flush_vmid(self, _: u32) { match self {} }
 }
@@ -313,7 +336,8 @@ impl<P: El2Port> Pool<P> {
         while self.pages.len() - self.used < spare {
             let mut page = Vec::new();
             page.try_reserve_exact(1).map_err(|_| ENOMEM)?;
-            page.push(Table([0; ENTRIES_PER_16K_TABLE]));
+            // Copied from static to heap: a table on the way there is a quarter of a kernel stack.
+            page.extend_from_slice(core::slice::from_ref(&EMPTY_TABLE));
             self.pages.try_reserve(1).map_err(|_| ENOMEM)?;
             self.pages.push(page);
         }
@@ -332,6 +356,10 @@ impl<P: El2Port> S2PagePool for Pool<P> {
     fn pa_to_idx(&self, pa: u64) -> Option<usize> { (0..self.used).find(|&i| self.table_pa(i) == pa) }
     fn table(&self, idx: usize) -> &[u64; ENTRIES_PER_16K_TABLE] { &self.pages[idx][0].0 }
     fn table_mut(&mut self, idx: usize) -> &mut [u64; ENTRIES_PER_16K_TABLE] { &mut self.pages[idx][0].0 }
+    fn publish(&mut self, idx: usize, slot: usize, desc: u64) {
+        self.port.fence_tables();
+        self.port.write_desc(&mut self.pages[idx][0].0[slot], desc);
+    }
 }
 
 /// A trapped access waiting for userspace's `data`.
@@ -355,7 +383,7 @@ enum Next {
     /// An exit for userspace.
     Exit(VcpuExitReason),
     /// The guest wrote a page its VM shares with a template, at this IPA: the VM copies it,
-    /// then the guest runs the write again.
+    /// then the guest runs the write again. Or it touched demand RAM without a page.
     Share(u64),
 }
 
@@ -365,6 +393,14 @@ struct RamRange {
     gpa: u64,
     len: u64,
     writable: bool,
+    demand: bool,
+}
+
+/// What a translation fault at `ipa` means if the VM has RAM there: a hole to fill, or a page
+/// between break and make.
+fn ram_fault(ram: &[Option<RamRange>], ipa: u64) -> Option<Next> {
+    let range = ram.iter().flatten().find(|r| ipa.wrapping_sub(r.gpa) < r.len)?;
+    Some(if range.demand { Next::Share(ipa) } else { Next::Guest })
 }
 
 impl Vcpu {
@@ -448,7 +484,11 @@ impl Vcpu {
             VECTOR_IRQ | VECTOR_FIQ => return Next::Exit(VcpuExitReason::Interrupted),
             _ => return Next::Exit(VcpuExitReason::InternalError),
         }
-        Next::Exit(match decode_esr_el2(esr) {
+        let trap = decode_esr_el2(esr);
+        if let EsrEl2::InstrAbortLowerEl { ifsc: 4..=7, .. } = trap {
+            if let Some(next) = ram_fault(ram, faulting_ipa(hpfar, far)) { return next; }
+        }
+        Next::Exit(match trap {
             EsrEl2::WfiWfe { is_wfe: true } => {
                 self.advance();
                 VcpuExitReason::Interrupted
@@ -488,9 +528,6 @@ impl Vcpu {
                 }
                 VcpuExitReason::SysRegTrap
             }
-            // A concurrent replacement can also interrupt an instruction fetch.
-            EsrEl2::InstrAbortLowerEl { ifsc, .. } if ifsc & 0x3c == 4 && ram.iter().flatten()
-                .any(|r| faulting_ipa(hpfar, far).wrapping_sub(r.gpa) < r.len) => return Next::Guest,
             EsrEl2::DataAbortLowerEl(abort) => return self.data_abort(abort, far, hpfar, ram, run),
             _ => {
                 run.raw_exit_info1 = far;
@@ -501,15 +538,15 @@ impl Vcpu {
     }
 
     /// A permission fault on writable RAM is a write to a shared page, and a translation fault
-    /// inside RAM meets a page between break and make: neither leaves the hypervisor. Outside
+    /// inside RAM meets a hole or a page between break and make: none leaves the hypervisor. Outside
     /// RAM, a translation fault on an access the syndrome describes is MMIO. Anything else stops
     /// at the instruction: without `ISV` there is no register or width.
     fn data_abort(&mut self, abort: DataAbortIss, far: u64, hpfar: u64, ram: &[Option<RamRange>], run: &mut VcpuRunState) -> Next {
         let ipa = faulting_ipa(hpfar, far);
-        let in_ram = |write: bool| ram.iter().flatten().any(|r| ipa.wrapping_sub(r.gpa) < r.len && (r.writable || !write));
+        let writable = || ram.iter().flatten().any(|r| ipa.wrapping_sub(r.gpa) < r.len && r.writable);
         match abort.dfsc & 0x3c {
-            0x0c if abort.is_write && !abort.cache_maint && hpfar != HPFAR_UNKNOWN && in_ram(true) => return Next::Share(ipa),
-            0x04 if in_ram(false) => return Next::Guest,
+            0x0c if abort.is_write && !abort.cache_maint && hpfar != HPFAR_UNKNOWN && writable() => return Next::Share(ipa),
+            0x04 => if let Some(next) = ram_fault(ram, ipa) { return next },
             _ => {}
         }
         let translation_fault = abort.dfsc & 0x3c == 0x04;
@@ -542,10 +579,14 @@ struct VcpuSlot {
     /// `None` while a `Run` holds it.
     vcpu: Option<Box<Vcpu>>,
     kicked: bool,
+    /// The host may have written RAM since this vCPU last saw all of it cleaned.
+    unclean: bool,
+    /// It last started with its MMU or caches off.
+    uncached: bool,
 }
 
 impl VcpuSlot {
-    const EMPTY: Self = Self { created: false, vcpu: None, kicked: false };
+    const EMPTY: Self = Self { created: false, vcpu: None, kicked: false, unclean: true, uncached: false };
 
     fn running(&self) -> bool {
         self.created && self.vcpu.is_none()
@@ -566,20 +607,78 @@ struct Allocation<P: El2Port> {
     ram: GuestRam,
 }
 
+impl<P: El2Port> Allocation<P> {
+    fn new(port: P, len: u64) -> Result<Arc<Self>, i32> {
+        port.alloc_ram(len).map(|ram| Arc::new(Self { port, ram })).ok_or(ENOMEM)
+    }
+}
+
 impl<P: El2Port> Drop for Allocation<P> {
     fn drop(&mut self) {
         self.port.free_ram(self.ram);
     }
 }
 
+/// A `map_mem` call whose arguments fit its VM.
+pub struct MapPlan<P: El2Port> {
+    port: P,
+    vm_id: u32,
+    range: RamRange,
+    exec: bool,
+}
+
+/// Zeroed RAM for a [`MapPlan`], not yet the guest's. Demand RAM has no backing yet.
+pub struct NewRam<P: El2Port> {
+    plan: MapPlan<P>,
+    backing: Option<Arc<Allocation<P>>>,
+    frames: Vec<Frame<P>>,
+}
+
+impl<P: El2Port> MapPlan<P> {
+    /// Allocates and zeroes. Takes as long as the RAM is large and needs no lock.
+    pub fn back(self) -> Result<NewRam<P>, i32> {
+        let count = (self.range.len / PAGE) as usize;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        let backing = if self.range.demand { None } else { Some(Allocation::new(self.port, self.range.len)?) };
+        frames.resize_with(count, || Frame { backing: backing.clone(), shared: false });
+        Ok(NewRam { plan: self, backing, frames })
+    }
+}
+
+/// Fresh, zeroed pages for holes and copies of shared ones.
+pub struct NewPages<P: El2Port>(Vec<Arc<Allocation<P>>>);
+
+impl<P: El2Port> NewPages<P> {
+    pub fn new(port: P, count: usize) -> Result<Self, i32> {
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        for _ in 0..count { pages.push(Allocation::new(port, PAGE)?); }
+        Ok(Self(pages))
+    }
+
+    /// More than were asked for are needed when the guest or its snapshots changed meanwhile.
+    fn take(&mut self, port: P) -> Result<Arc<Allocation<P>>, i32> {
+        self.0.pop().map_or_else(|| Allocation::new(port, PAGE), Ok)
+    }
+}
+
 struct Frame<P: El2Port> {
-    backing: Arc<Allocation<P>>,
+    /// `None` in demand RAM the VM has not touched.
+    backing: Option<Arc<Allocation<P>>>,
+    /// The backing is a template's.
     shared: bool,
 }
 
 impl<P: El2Port> Frame<P> {
-    fn offset(&self, slot_offset: u64) -> u64 {
-        if self.backing.ram.len == PAGE { slot_offset % PAGE } else { slot_offset }
+    const HOLE: Self = Self { backing: None, shared: false };
+
+    fn private(&self) -> bool { self.backing.is_some() && !self.shared }
+
+    /// The RAM behind this frame and where `slot_offset` is in it.
+    fn ram(&self, slot_offset: u64) -> Option<(&GuestRam, u64)> {
+        let ram = &self.backing.as_ref()?.ram;
+        Some((ram, if ram.len == PAGE { slot_offset % PAGE } else { slot_offset }))
     }
 }
 
@@ -593,7 +692,7 @@ impl<P: El2Port> MemSlot<P> {
     fn shared_copy(&self) -> Result<Self, i32> {
         let mut frames = Vec::new();
         frames.try_reserve_exact(self.frames.len()).map_err(|_| ENOMEM)?;
-        frames.extend(self.frames.iter().map(|f| Frame { backing: f.backing.clone(), shared: true }));
+        frames.extend(self.frames.iter().map(|f| Frame { backing: f.backing.clone(), shared: f.backing.is_some() }));
         Ok(Self { range: self.range, exec: self.exec, frames })
     }
 }
@@ -607,6 +706,8 @@ struct Vm<P: El2Port> {
     // reference, indexed by IPA with its stable L3 table index for revoke.
     pins: BTreeMap<u64, Arc<Allocation<P>>>,
     imports: BTreeMap<u64, (Arc<Allocation<P>>, usize)>,
+    /// Pages of guest RAM that go back to the host with this VM.
+    resident: u64,
     vcpus: [VcpuSlot; HV_MAX_VCPUS_PER_VM],
 }
 
@@ -622,6 +723,7 @@ impl<P: El2Port> Vm<P> {
             mem: [const { None }; HV_MAX_MEM_SLOTS],
             pins: BTreeMap::new(),
             imports: BTreeMap::new(),
+            resident: 0,
             vcpus: [const { VcpuSlot::EMPTY }; HV_MAX_VCPUS_PER_VM],
         }))
     }
@@ -635,8 +737,13 @@ impl<P: El2Port> Vm<P> {
             let Some(slot) = slot else { continue };
             let start = slot.range.gpa;
             let last = start + slot.range.len - 1;
-            let tables = (last >> 36) - (start >> 36) + last / BLOCK - start / BLOCK + 2;
-            next.pool.reserve(tables as usize)?;
+            // Blocks with nothing but holes need no table.
+            let (mut blocks, mut seen) = (0, u64::MAX);
+            for (i, _) in slot.frames.iter().enumerate().filter(|(_, f)| f.backing.is_some()) {
+                let block = (start + i as u64 * PAGE) / BLOCK;
+                blocks += u64::from(core::mem::replace(&mut seen, block) != block);
+            }
+            next.pool.reserve(((last >> 36) - (start >> 36) + 1 + blocks) as usize)?;
             next.mem[i] = Some(slot.shared_copy()?);
             next.share(i)?;
         }
@@ -650,6 +757,9 @@ impl<P: El2Port> Vm<P> {
         // Blocks need no table; only the two ends do when `gpa` and `pa` are congruent.
         let level3 = if gpa % BLOCK == ram.pa % BLOCK { 2 } else { (((end - 1) / BLOCK) - (gpa / BLOCK) + 1) as usize };
         self.pool.reserve(level2 + level3)?;
+        let port = self.pool.port;
+        // The zeroes of the RAM come before any leaf that maps it.
+        port.fence_tables();
         let mut at = 0;
         while at < ram.len {
             let (ipa, pa) = (gpa + at, ram.pa + at);
@@ -664,27 +774,53 @@ impl<P: El2Port> Vm<P> {
             let table = self.tables.split_block_to_pages(&mut self.pool, ipa).map_err(|_| EINVAL)?;
             let stop = ram.len.min(at + BLOCK - ipa % BLOCK);
             while at < stop {
-                self.pool.table_mut(table)[s2_l3_index(gpa + at)] = s2_l3_page_desc(ram.pa + at, S2MemAttr::NormalWb, perm, exec);
+                let leaf = &mut self.pool.table_mut(table)[s2_l3_index(gpa + at)];
+                port.write_desc(leaf, s2_l3_page_desc(ram.pa + at, S2MemAttr::NormalWb, perm, exec));
                 at += PAGE;
             }
         }
+        port.fence_tables();
         Ok(())
     }
 
     /// Map a shared slot as read-only 16 KiB leaves, even for aligned 32 MiB spans.
     fn share(&mut self, index: usize) -> Result<(), i32> {
         let slot = self.mem[index].as_ref().ok_or(ENOENT)?;
-        let mut table = 0;
+        let (mut table, mut block) = (0, u64::MAX);
         for (i, frame) in slot.frames.iter().enumerate() {
             let offset = i as u64 * PAGE;
             let ipa = slot.range.gpa + offset;
-            if i == 0 || ipa % BLOCK == 0 {
+            let Some((ram, at)) = frame.ram(offset) else { continue };
+            if core::mem::replace(&mut block, ipa / BLOCK) != ipa / BLOCK {
                 table = self.tables.split_block_to_pages(&mut self.pool, ipa).map_err(|_| EINVAL)?;
             }
-            let pa = frame.backing.ram.pa + frame.offset(offset);
+            let pa = ram.pa + at;
             self.pool.table_mut(table)[s2_l3_index(ipa)] = s2_l3_page_desc(pa, S2MemAttr::NormalWb, S2Perm::ReadOnly, slot.exec);
         }
         Ok(())
+    }
+
+    /// The memory slot a new mapping of `range` takes.
+    fn free_slot(&self, range: RamRange) -> Result<usize, i32> {
+        let end = range.gpa + range.len;
+        if self.imports.range(range.gpa..end).next().is_some()
+            || self.mem.iter().flatten().any(|s| range.gpa < s.range.gpa + s.range.len && s.range.gpa < end) {
+            return Err(EEXIST);
+        }
+        self.mem.iter().position(Option::is_none).ok_or(ENOSPC)
+    }
+
+    /// The pages of `[gpa, gpa + len)` that a write has to copy or fill first.
+    fn missing_pages(&self, gpa: u64, len: usize) -> Result<usize, i32> {
+        let (mut done, mut missing) = (0, 0);
+        while done < len as u64 {
+            let ipa = gpa.checked_add(done).ok_or(EINVAL)?;
+            let (index, offset) = self.locate(ipa)?;
+            let slot = self.mem[index].as_ref().ok_or(ENOENT)?;
+            missing += usize::from(!slot.frames[(offset / PAGE) as usize].private());
+            done += PAGE - ipa % PAGE;
+        }
+        Ok(missing)
     }
 
     fn locate(&self, ipa: u64) -> Result<(usize, u64), i32> {
@@ -705,29 +841,65 @@ impl<P: El2Port> Vm<P> {
 
     /// The lifecycle lock serializes writers, including two vCPUs faulting on
     /// the same leaf. The later one just retries the instruction.
-    fn make_private(&mut self, vm_id: u32, ipa: u64) -> Result<(), i32> {
+    fn make_private(&mut self, vm_id: u32, ipa: u64, pages: &mut NewPages<P>) -> Result<(), i32> {
         let (index, offset) = self.locate(ipa)?;
         let slot = self.mem[index].as_mut().ok_or(ENOENT)?;
         let frame = &mut slot.frames[(offset / PAGE) as usize];
-        if !frame.shared { return Ok(()); }
+        if frame.private() { return Ok(()); }
         let port = self.pool.port;
+        // A hole may lie where the VM has no table yet.
+        if frame.backing.is_none() { self.pool.reserve(2)?; }
         let table = self.tables.split_block_to_pages(&mut self.pool, ipa).map_err(|_| EINVAL)?;
-        let ram = port.alloc_ram(PAGE).ok_or(ENOMEM)?;
-        let backing = Arc::new(Allocation { port, ram });
-        port.copy_ram(&ram, 0, &frame.backing.ram, frame.offset(offset & !(PAGE - 1)), PAGE);
-        port.clean_ram(&ram);
+        let backing = pages.take(port)?;
+        let ram = backing.ram;
+        if let Some((old, at)) = frame.ram(offset & !(PAGE - 1)) { port.copy_ram(&ram, 0, old, at, PAGE); }
+        port.clean_ram(&ram, 0, PAGE);
         let perm = if slot.range.writable { S2Perm::ReadWrite } else { S2Perm::ReadOnly };
         let desc = s2_l3_page_desc(ram.pa, S2MemAttr::NormalWb, perm, slot.exec);
         // Break before make. All remote translations must retire before the
         // old allocation loses this page's reference.
         let leaf = &mut self.pool.table_mut(table)[s2_l3_index(ipa)];
         port.replace_leaf(vm_id, leaf, desc);
-        *frame = Frame { backing, shared: false };
+        *frame = Frame { backing: Some(backing), shared: false };
+        self.resident += 1;
         Ok(())
     }
 
-    /// Calls f once per 16 KiB span, with offsets in the backing and request.
-    fn walk_ram(&self, gpa: u64, len: usize, mut f: impl FnMut(&GuestRam, u64, usize, usize)) -> Result<(), i32> {
+    /// Calls `f` with each page in `ranges` the VM owns alone and the place of its leaf, a table
+    /// and an index. Such a page has a leaf, so blocks without an L3 table are passed over.
+    fn private_pages(&mut self, ranges: &[HvMemRange], mut f: impl FnMut(&mut Pool<P>, (usize, usize), &mut Frame<P>)) {
+        for range in ranges {
+            for slot in self.mem.iter_mut().flatten() {
+                let mut at = range.gpa.max(slot.range.gpa);
+                let end = (range.gpa + range.len).min(slot.range.gpa + slot.range.len);
+                while at < end {
+                    let stop = end.min((at / BLOCK + 1) * BLOCK);
+                    if let Some(table) = self.tables.l3_table(&self.pool, at) {
+                        let frames = &mut slot.frames[((at - slot.range.gpa) / PAGE) as usize..((stop - slot.range.gpa) / PAGE) as usize];
+                        for (i, frame) in frames.iter_mut().enumerate().filter(|(_, f)| f.private()) {
+                            f(&mut self.pool, (table, s2_l3_index(at) + i), frame);
+                        }
+                    }
+                    at = stop;
+                }
+            }
+        }
+    }
+
+    /// Whether demand slots cover all of `range`, which may cross from one into the next.
+    fn in_demand_ram(&self, range: HvMemRange) -> bool {
+        let Some(end) = range.gpa.checked_add(range.len) else { return false };
+        if range.len == 0 || (range.gpa | range.len) % PAGE != 0 { return false; }
+        let mut at = range.gpa;
+        while at < end {
+            let Some(slot) = self.mem.iter().flatten().map(|s| s.range).find(|r| r.demand && at.wrapping_sub(r.gpa) < r.len) else { return false };
+            at = slot.gpa + slot.len;
+        }
+        true
+    }
+
+    /// Calls f once per 16 KiB span, with offsets in the backing and request. A hole has no RAM.
+    fn walk_ram(&self, gpa: u64, len: usize, mut f: impl FnMut(Option<(&GuestRam, u64)>, usize, usize)) -> Result<(), i32> {
         let mut done = 0;
         while done < len {
             let at = gpa.checked_add(done as u64).ok_or(EINVAL)?;
@@ -735,7 +907,7 @@ impl<P: El2Port> Vm<P> {
             let slot = self.mem[index].as_ref().ok_or(ENOENT)?;
             let frame = &slot.frames[(offset / PAGE) as usize];
             let n = (PAGE - offset % PAGE).min((len - done) as u64) as usize;
-            f(&frame.backing.ram, frame.offset(offset), done, n);
+            f(frame.ram(offset), done, n);
             done += n;
         }
         Ok(())
@@ -752,15 +924,15 @@ pub struct Run<P: El2Port> {
     vttbr: u64,
     vtcr: u64,
     icc_trap: bool,
-    /// The VM's RAM, when the guest starts with its MMU or caches off.
+    /// The VM's RAM, when this entry has to clean it.
     clean: Vec<Arc<Allocation<P>>>,
     ram: [Option<RamRange>; HV_MAX_MEM_SLOTS],
 }
 
 impl<P: El2Port> Run<P> {
     /// Runs the guest until an exit for userspace. `run.request_irq_window` carries this
-    /// entry's `VCPU_ARM64_*` bits.
-    pub fn enter(&mut self, run: &mut VcpuRunState, mut cow: impl FnMut(u64) -> Result<(), i32>) -> Result<(), i32> {
+    /// entry's `VCPU_ARM64_*` bits. `cow` is [`Hypervisor::cow`], under its lock.
+    pub fn enter(&mut self, run: &mut VcpuRunState, mut cow: impl FnMut(u64, NewPages<P>) -> Result<(), i32>) -> Result<(), i32> {
         let flags = run.request_irq_window;
         let entry = Entry {
             vm_id: self.vm_id,
@@ -775,15 +947,15 @@ impl<P: El2Port> Run<P> {
             vcpu.begin_exit(run);
             VcpuExitReason::Interrupted
         } else {
-            for ram in &self.clean {
-                self.port.clean_ram(&ram.ram);
+            for ram in self.clean.drain(..) {
+                self.port.clean_ram(&ram.ram, 0, ram.ram.len);
             }
             loop {
                 let trap = self.port.enter(&mut vcpu.regs, &entry);
                 match vcpu.exit(self.port, self.icc_trap, trap, &self.ram, entry.vtimer_masked, run) {
                     Next::Guest => {}
                     Next::Exit(reason) => break reason,
-                    Next::Share(ipa) => cow(ipa)?,
+                    Next::Share(ipa) => cow(ipa, NewPages::new(self.port, 1)?)?,
                 }
             }
         };
@@ -836,7 +1008,7 @@ impl<P: El2Port> Hypervisor<P> {
         found.pfr0_gic = (port.id_reg(PFR0) >> PFR0_GIC_SHIFT) as u8 & 15;
         self.map_mem(vm_id, PROBE_GPA, PAGE, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
         for (i, word) in icc_probe_code().into_iter().enumerate() {
-            self.mem_write(vm_id, PROBE_GPA + 4 * i as u64, &word.to_le_bytes())?;
+            self.mem_write(vm_id, PROBE_GPA + 4 * i as u64, &word.to_le_bytes(), &mut NewPages(Vec::new()))?;
         }
         self.create_vcpu(vm_id, 0)?;
         let mut regs = self.get_regs_arm64(vm_id, 0)?;
@@ -848,7 +1020,7 @@ impl<P: El2Port> Hypervisor<P> {
         // One exit per access at most, and room for host interrupts in between.
         for _ in 0..1000 {
             let mut cpu = self.start_run(vm_id, 0, &mut run)?;
-            let entered = cpu.enter(&mut run, |_| Err(EINVAL));
+            let entered = cpu.enter(&mut run, |_, _| Err(EINVAL));
             self.finish_run(cpu);
             entered?;
             match VcpuExitReason::from_u32(run.exit_reason) {
@@ -887,7 +1059,7 @@ impl<P: El2Port> Hypervisor<P> {
             caps.backend = HvBackendKind::Arm64El2 as u32;
             caps.max_vcpus = HV_MAX_VCPUS_PER_VM as u32;
             caps.max_asid_or_vpid = HV_MAX_VMS as u32;
-            caps.features = HV_FEAT_NESTED_PAGING | HV_FEAT_VPID_OR_ASID_FLUSH | HV_FEAT_SHARED_FRAME;
+            caps.features = HV_FEAT_NESTED_PAGING | HV_FEAT_VPID_OR_ASID_FLUSH | HV_FEAT_SHARED_FRAME | HV_FEAT_DEMAND_RAM;
             caps.phys_addr_bits = u32::from(bits);
         }
         caps
@@ -952,8 +1124,9 @@ impl<P: El2Port> Hypervisor<P> {
         Ok(())
     }
 
-    pub fn cow(&mut self, vm_id: u32, ipa: u64) -> Result<(), i32> {
-        self.vm(vm_id)?.make_private(vm_id, ipa)
+    /// Gives the VM its own copy, in `page`, of the shared page at `ipa`, or `page` for a hole.
+    pub fn cow(&mut self, vm_id: u32, ipa: u64, mut page: NewPages<P>) -> Result<(), i32> {
+        self.vm(vm_id)?.make_private(vm_id, ipa, &mut page)
     }
 
     /// Only fresh buddy RAM is eligible. A host-supplied physical address
@@ -990,7 +1163,7 @@ impl<P: El2Port> Hypervisor<P> {
             port.replace_leaf(vm_id, leaf, desc);
         } else {
             // Entry publishes new mappings with DSB ISH.
-            *leaf = desc;
+            port.write_desc(leaf, desc);
         }
         Ok(())
     }
@@ -1010,7 +1183,7 @@ impl<P: El2Port> Hypervisor<P> {
                 // VMALLS12E1IS, DSB ISH, ISB under the target VTTBR.
                 port.replace_leaf(vm_id, leaf, 0);
             } else {
-                *leaf = 0;
+                port.write_desc(leaf, 0);
             }
         }
         for at in (ipa..end).step_by(PAGE as usize) { vm.imports.remove(&at); }
@@ -1024,9 +1197,45 @@ impl<P: El2Port> Hypervisor<P> {
         Ok(())
     }
 
-    /// Returns the host view. `gpa` is 16 KiB-aligned; a `len` of 4 KiB pages that ends inside
-    /// a 16 KiB page gives the guest the rest of that page as more zeroed RAM.
+    /// `VCPU_CTL_DISCARD_RAM`: checks every range, then turns the VM's own pages there into holes.
+    pub fn discard(&mut self, vm_id: u32, ranges: &[HvMemRange]) -> Result<(), i32> {
+        let vm = self.vm(vm_id)?;
+        if !ranges.iter().all(|&range| vm.in_demand_ram(range)) { return Err(EINVAL); }
+        let port = vm.pool.port;
+        let mut last: Option<(usize, usize)> = None;
+        vm.private_pages(ranges, |pool, leaf, _| {
+            // A page may be named twice.
+            if last == Some(leaf) || pool.table(leaf.0)[leaf.1] == 0 { return; }
+            // One broadcast at the last leaf retires those cleared before it.
+            if let Some((table, index)) = last.replace(leaf) { port.write_desc(&mut pool.table_mut(table)[index], 0); }
+        });
+        let Some((table, index)) = last else { return Ok(()) };
+        port.replace_leaf(vm_id, &mut vm.pool.table_mut(table)[index], 0);
+        // No translation is left: the pages can go.
+        let mut freed = 0;
+        vm.private_pages(ranges, |_, _, frame| {
+            *frame = Frame::HOLE;
+            freed += 1;
+        });
+        vm.resident -= freed;
+        Ok(())
+    }
+
+    /// `VCPU_CTL_RAM_STATS`.
+    pub fn ram_stats(&mut self, vm_id: u32) -> Result<HvRamStats, i32> {
+        let vm = self.vm(vm_id)?;
+        Ok(HvRamStats { configured_bytes: vm.mem.iter().flatten().map(|s| s.range.len).sum(), resident_bytes: vm.resident * PAGE })
+    }
+
+    /// `map_mem` in one step, for a caller nothing waits for.
     pub fn map_mem(&mut self, vm_id: u32, gpa: u64, len: u64, flags: u32) -> Result<u64, i32> {
+        let ram = self.plan_map(vm_id, gpa, len, flags)?.back()?;
+        self.map_new(ram)
+    }
+
+    /// Checks a `map_mem` call. `gpa` is 16 KiB-aligned; a `len` of 4 KiB pages that ends inside
+    /// a 16 KiB page gives the guest the rest of that page as more zeroed RAM.
+    pub fn plan_map(&mut self, vm_id: u32, gpa: u64, len: u64, flags: u32) -> Result<MapPlan<P>, i32> {
         let (port, bits) = self.available()?;
         let vm = self.vm(vm_id)?;
         if flags == 0 || flags & !VM_MEM_VALID_MASK != 0 {
@@ -1036,47 +1245,66 @@ impl<P: El2Port> Hypervisor<P> {
             return Err(EINVAL);
         }
         let len = len.checked_next_multiple_of(PAGE).ok_or(EINVAL)?;
-        let end = gpa.checked_add(len).filter(|&end| end <= 1 << bits).ok_or(EINVAL)?;
-        if vm.imports.range(gpa..end).next().is_some()
-            || vm.mem.iter().flatten().any(|s| gpa < s.range.gpa + s.range.len && s.range.gpa < end) {
-            return Err(EEXIST);
-        }
-        let index = vm.mem.iter().position(Option::is_none).ok_or(ENOSPC)?;
-        let mut frames = Vec::new();
-        let count = (len / PAGE) as usize;
-        frames.try_reserve_exact(count).map_err(|_| ENOMEM)?;
-        let ram = port.alloc_ram(len).ok_or(ENOMEM)?;
+        gpa.checked_add(len).filter(|&end| end <= 1 << bits).ok_or(EINVAL)?;
         let writable = flags & VM_MEM_WRITE != 0 && flags & VM_MEM_READONLY_ROM == 0;
-        let perm = if writable { S2Perm::ReadWrite } else { S2Perm::ReadOnly };
-        // A failure here is the table reservation, before the first descriptor.
-        if let Err(e) = vm.map(gpa, ram, perm, flags & VM_MEM_EXEC != 0) {
-            port.free_ram(ram);
-            return Err(e);
+        let demand = demand_ram(flags).map_err(|_| EINVAL)?;
+        let range = RamRange { gpa, len, writable, demand };
+        vm.free_slot(range)?;
+        Ok(MapPlan { port, vm_id, range, exec: flags & VM_MEM_EXEC != 0 })
+    }
+
+    /// Makes the RAM the guest's. Returns the host view, 0 for demand RAM, which has none. The
+    /// VM may have changed since the plan.
+    pub fn map_new(&mut self, new: NewRam<P>) -> Result<u64, i32> {
+        let NewRam { plan: MapPlan { vm_id, range, exec, .. }, backing, frames } = new;
+        let vm = self.vm(vm_id)?;
+        let index = vm.free_slot(range)?;
+        let mut host_va = 0;
+        if let Some(backing) = backing {
+            let perm = if range.writable { S2Perm::ReadWrite } else { S2Perm::ReadOnly };
+            // A failure here is the table reservation, before the first descriptor.
+            vm.map(range.gpa, backing.ram, perm, exec)?;
+            vm.resident += range.len / PAGE;
+            host_va = backing.ram.host_va;
         }
-        let backing = Arc::new(Allocation { port, ram });
-        frames.resize_with(count, || Frame { backing: backing.clone(), shared: false });
-        vm.mem[index] = Some(MemSlot { range: RamRange { gpa, len, writable }, exec: flags & VM_MEM_EXEC != 0, frames });
-        Ok(ram.host_va)
+        vm.mem[index] = Some(MemSlot { range, exec, frames });
+        // The zeroes may be in the caches still.
+        for slot in &mut vm.vcpus { slot.unclean = true; }
+        Ok(host_va)
     }
 
     pub fn mem_read(&mut self, vm_id: u32, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
         let (port, _) = self.available()?;
-        self.lookup(vm_id)?.walk_ram(gpa, dst.len(), |ram, offset, at, n| port.ram_read(ram, offset, &mut dst[at..at + n]))
+        self.lookup(vm_id)?.walk_ram(gpa, dst.len(), |ram, at, n| match ram {
+            Some((ram, offset)) => port.ram_read(ram, offset, &mut dst[at..at + n]),
+            None => dst[at..at + n].fill(0),
+        })
+    }
+
+    /// The port and how many new pages `mem_write` of `len` bytes needs for copies.
+    pub fn plan_write(&mut self, vm_id: u32, gpa: u64, len: usize) -> Result<(P, usize), i32> {
+        let (port, _) = self.available()?;
+        Ok((port, self.vm(vm_id)?.missing_pages(gpa, len)?))
     }
 
     /// Writes all of `src` or, if part of the range has no RAM, nothing.
-    pub fn mem_write(&mut self, vm_id: u32, gpa: u64, src: &[u8]) -> Result<(), i32> {
+    pub fn mem_write(&mut self, vm_id: u32, gpa: u64, src: &[u8], pages: &mut NewPages<P>) -> Result<(), i32> {
         let (port, _) = self.available()?;
         let vm = self.vm(vm_id)?;
-        vm.walk_ram(gpa, src.len(), |_, _, _, _| {})?;
+        vm.missing_pages(gpa, src.len())?;
         // Resolve every CoW before changing any bytes, even on allocation failure.
         let mut done = 0;
         while done < src.len() {
             let ipa = gpa + done as u64;
-            vm.make_private(vm_id, ipa)?;
+            vm.make_private(vm_id, ipa, pages)?;
             done += (PAGE - ipa % PAGE) as usize;
         }
-        vm.walk_ram(gpa, src.len(), |ram, offset, at, n| port.ram_write(ram, offset, &src[at..at + n]))
+        let uncached = vm.vcpus.iter().any(|slot| slot.uncached);
+        vm.walk_ram(gpa, src.len(), |ram, at, n| {
+            let Some((ram, offset)) = ram else { return };
+            port.ram_write(ram, offset, &src[at..at + n]);
+            if uncached { port.clean_ram(ram, offset, n as u64); }
+        })
     }
 
     /// The vCPU starts in EL1h at PC 0 with its MMU off and `MPIDR_EL1` [`vcpu_mpidr`]`(vcpu_id)`.
@@ -1100,7 +1328,8 @@ impl<P: El2Port> Hypervisor<P> {
     }
 
     pub fn set_regs(&mut self, vm_id: u32, vcpu_id: u32, regs: &VcpuRegs) -> Result<(), i32> {
-        let vcpu = self.vcpu(vm_id, vcpu_id)?.idle()?;
+        let slot = self.vcpu(vm_id, vcpu_id)?;
+        let vcpu = slot.idle()?;
         if !guest_pstate(regs.rflags) {
             return Err(EINVAL);
         }
@@ -1110,6 +1339,7 @@ impl<P: El2Port> Hypervisor<P> {
         vcpu.regs.pc = regs.rip;
         vcpu.regs.pstate = regs.rflags;
         vcpu.pending = None;
+        slot.unclean = true;
         Ok(())
     }
 
@@ -1119,13 +1349,15 @@ impl<P: El2Port> Hypervisor<P> {
 
     /// Replaces the whole vCPU state; an exit still waiting for its completion is dropped.
     pub fn set_regs_arm64(&mut self, vm_id: u32, vcpu_id: u32, regs: &VcpuRegsArm64) -> Result<(), i32> {
-        let vcpu = self.vcpu(vm_id, vcpu_id)?.idle()?;
+        let slot = self.vcpu(vm_id, vcpu_id)?;
+        let vcpu = slot.idle()?;
         // The FDT, PSCI and GIC all route by the affinity of this slot.
         if !guest_pstate(regs.pstate) || regs.mpidr_el1 != vcpu_mpidr(vcpu_id) {
             return Err(EINVAL);
         }
         vcpu.regs = *regs;
         vcpu.pending = None;
+        slot.unclean = true;
         Ok(())
     }
 
@@ -1154,21 +1386,23 @@ impl<P: El2Port> Hypervisor<P> {
         if slot.running() {
             return Err(EBUSY);
         }
-        let mmu_off = slot.vcpu.as_ref().ok_or(ENOENT)?.regs.sctlr_el1 & SCTLR_MMU_AND_CACHES != SCTLR_MMU_AND_CACHES;
-        if mmu_off {
+        let uncached = slot.vcpu.as_ref().ok_or(ENOENT)?.regs.sctlr_el1 & SCTLR_MMU_AND_CACHES != SCTLR_MMU_AND_CACHES;
+        if uncached && slot.unclean {
             for slot in vm.mem.iter().flatten() {
                 // A concurrent CoW may replace a page while this run cleans it.
                 let mut linear = false;
-                for frame in &slot.frames {
-                    if frame.backing.ram.len > PAGE && core::mem::replace(&mut linear, true) { continue; }
+                for backing in slot.frames.iter().filter_map(|f| f.backing.as_ref()) {
+                    if backing.ram.len > PAGE && core::mem::replace(&mut linear, true) { continue; }
                     clean.try_reserve(1).map_err(|_| ENOMEM)?;
-                    clean.push(frame.backing.clone());
+                    clean.push(backing.clone());
                 }
             }
         }
         let slot = &mut vm.vcpus[vcpu_id as usize];
         let mut vcpu = slot.vcpu.take().ok_or(ENOENT)?;
         vcpu.complete(run);
+        slot.uncached = uncached;
+        slot.unclean &= !uncached;
         Ok(Run {
             port,
             vm_id,
@@ -1187,6 +1421,8 @@ impl<P: El2Port> Hypervisor<P> {
         // `destroy` refuses while a vCPU is out, so the slot is still there.
         let Ok(slot) = self.vcpu(run.vm_id, run.vcpu_id) else { return };
         slot.vcpu = Some(run.vcpu);
+        // A kick kept it out of the guest.
+        slot.unclean |= !run.clean.is_empty();
     }
 
     /// Frees the VM. With a vCPU still in the guest, kicks it and returns `EBUSY`.
@@ -1234,6 +1470,9 @@ mod tests {
         kicks: Cell<usize>,
         flushed: Cell<u32>,
         events: RefCell<Vec<Event>>,
+        /// Entries that point to a table, each written right after a fence.
+        tables: Cell<usize>,
+        fenced: Cell<bool>,
         small_pa: bool,
         fail_alloc: Cell<bool>,
         /// Runs the guest's code instead of the scripted traps.
@@ -1309,6 +1548,16 @@ mod tests {
             self.ram_read(src, offset, &mut copy);
             self.ram_write(dst, at, &copy);
         }
+        fn fence_tables(self) { self.fenced.set(true); }
+        fn write_desc(self, entry: &mut u64, desc: u64) {
+            let fenced = self.fenced.take();
+            // Only a leaf has an access flag.
+            if desc & 1 != 0 && desc & 1 << 10 == 0 {
+                assert!(fenced && *entry == 0);
+                self.tables.set(self.tables.get() + 1);
+            }
+            *entry = desc;
+        }
         fn replace_leaf(self, vmid: u32, leaf: &mut u64, desc: u64) {
             if desc == 0 {
                 assert_eq!(S2Perm::from_bits((*leaf >> 6) as u8), S2Perm::ReadWrite);
@@ -1320,8 +1569,8 @@ mod tests {
             self.flushed.set(vmid);
             *leaf = desc;
         }
-        fn clean_ram(self, ram: &GuestRam) {
-            assert!(self.ram.borrow().contains_key(&ram.pa));
+        fn clean_ram(self, ram: &GuestRam, offset: u64, len: u64) {
+            assert!(offset + len <= self.ram.borrow()[&ram.pa].len() as u64);
             self.cleaned.set(self.cleaned.get() + 1);
         }
         /// Every field of every ID register reads as 0xf.
@@ -1360,9 +1609,15 @@ mod tests {
         [VECTOR_SYNC, (0x24 << 26) | iss, 0xffff_0000_0000_0004, (0x900_0000u64 >> 12) << 4]
     }
 
+    /// As the PAL does it.
+    fn write(hv: &mut Hypervisor<&Mock>, vm_id: u32, gpa: u64, src: &[u8]) -> Result<(), i32> {
+        let (port, pages) = hv.plan_write(vm_id, gpa, src.len())?;
+        hv.mem_write(vm_id, gpa, src, &mut NewPages::new(port, pages)?)
+    }
+
     fn step<'a>(hv: &mut Hypervisor<&'a Mock>, run: &mut VcpuRunState) -> u32 {
         let mut cpu = hv.start_run(1, 0, run).unwrap();
-        cpu.enter(run, |ipa| hv.cow(1, ipa)).unwrap();
+        cpu.enter(run, |ipa, page| hv.cow(1, ipa, page)).unwrap();
         hv.finish_run(cpu);
         run.exit_reason
     }
@@ -1402,7 +1657,7 @@ mod tests {
         assert_eq!(hv.freeze(1), Err(ENOENT));
         assert_eq!(hv.create_vcpu(1, 0), Err(ENOENT));
         assert_eq!(hv.map_mem(1, 0, PAGE, RWX), Err(ENOENT));
-        assert_eq!(hv.mem_write(1, 0, &[1]), Err(ENOENT));
+        assert_eq!(write(&mut hv, 1, 0, &[1]), Err(ENOENT));
         assert_eq!(hv.destroy(1), Err(ENOENT));
         let clone = hv.clone_vm(1).unwrap();
         assert_eq!(hv.get_regs(clone, 0), Err(ENOENT));
@@ -1422,7 +1677,7 @@ mod tests {
         let mut run = VcpuRunState::default();
         mock.traps.borrow_mut().push_back(abort(false, 2, 7, 0, 7));
         let mut cpu = hv.start_run(1, 17, &mut run).unwrap();
-        cpu.enter(&mut run, |_| panic!("unexpected CoW")).unwrap();
+        cpu.enter(&mut run, |_, _| panic!("unexpected CoW")).unwrap();
         hv.finish_run(cpu);
         assert_eq!(run.exit_reason, VcpuExitReason::MmioRead as u32);
         assert_eq!(hv.freeze(1), Err(EBUSY));
@@ -1431,7 +1686,7 @@ mod tests {
         run.complete_pending = 1;
         run.data = 0x1234_5678;
         let mut cpu = hv.start_run(1, 17, &mut run).unwrap();
-        cpu.enter(&mut run, |_| panic!("unexpected CoW")).unwrap();
+        cpu.enter(&mut run, |_, _| panic!("unexpected CoW")).unwrap();
         hv.finish_run(cpu);
         assert_eq!((run.complete_pending, run.exit_reason, mock.entries.get()), (0, VcpuExitReason::Interrupted as u32, 1));
         let saved = hv.get_regs_arm64(1, 17).unwrap();
@@ -1448,7 +1703,7 @@ mod tests {
         hv.create_vcpu(1, 17).unwrap();
         let base = 0x900_0000;
         hv.map_mem(1, base, 2 * PAGE, RWX).unwrap();
-        hv.mem_write(1, base + 4, b"old").unwrap();
+        write(&mut hv, 1, base + 4, b"old").unwrap();
         let ids = [0, 17];
         let saved = ids.map(|id| {
             let mut r = hv.get_regs_arm64(1, id).unwrap();
@@ -1482,10 +1737,10 @@ mod tests {
         let mut second = hv.start_run(a, 17, &mut run).unwrap();
         let fault = abort(true, 2, 0, 0, 0xf);
         mock.traps.borrow_mut().extend([fault, [VECTOR_IRQ, 0, 0, 0], fault, [VECTOR_FIQ, 0, 0, 0]]);
-        first.enter(&mut run, |ipa| hv.cow(a, ipa)).unwrap();
+        first.enter(&mut run, |ipa, page| hv.cow(a, ipa, page)).unwrap();
         assert_eq!(run.exit_reason, VcpuExitReason::Interrupted as u32);
-        hv.mem_write(a, base + 4, b"new").unwrap();
-        second.enter(&mut run, |ipa| hv.cow(a, ipa)).unwrap();
+        write(&mut hv, a, base + 4, b"new").unwrap();
+        second.enter(&mut run, |ipa, page| hv.cow(a, ipa, page)).unwrap();
         assert_eq!((run.exit_reason, run.data_hi), (VcpuExitReason::VtimerActivated as u32, saved[1].cntv_cval_el0));
         hv.finish_run(second);
         hv.finish_run(first);
@@ -1535,7 +1790,7 @@ mod tests {
         assert_eq!(hv.import_frame(1, HvSharedFrame { ipa: 2 * BLOCK, ..a }), Err(EBUSY));
         assert_eq!(hv.map_mem(1, BLOCK - PAGE, PAGE * 2, RWX), Err(EEXIST));
         assert_eq!(hv.free_frame(1, a), Err(EBUSY));
-        assert_eq!(hv.mem_write(1, BLOCK, &[0]), Err(ENOENT));
+        assert_eq!(write(&mut hv, 1, BLOCK, &[0]), Err(ENOENT));
         let vm = hv.vm(1).unwrap();
         let leaf = vm.tables.translate(&vm.pool, BLOCK + 7).unwrap();
         assert_eq!((leaf.pa, leaf.attr, leaf.perm, leaf.exec), (a.pa + 7, S2MemAttr::NormalWb, S2Perm::ReadWrite, false));
@@ -1591,7 +1846,7 @@ mod tests {
         let mut hv = booted(&mock);
         let pa = hv.map_mem(1, 0, BLOCK, RWX).unwrap() - VA_HHDM_BASE;
         hv.map_mem(1, BLOCK, PAGE, VM_MEM_READ | VM_MEM_READONLY_ROM).unwrap();
-        hv.mem_write(1, PAGE - 1, b"ab").unwrap();
+        write(&mut hv, 1, PAGE - 1, b"ab").unwrap();
         hv.freeze(1).unwrap();
         let a = hv.clone_vm(1).unwrap();
         let b = hv.clone_vm(1).unwrap();
@@ -1604,12 +1859,12 @@ mod tests {
             assert_eq!((page.pa, page.is_block_32m, page.perm, page.exec), (pa + PAGE, false, S2Perm::ReadOnly, true));
         }
         assert_eq!(mock.ram.borrow().len(), 2);
-        hv.mem_write(a, PAGE - 1, b"cd").unwrap();
+        write(&mut hv, a, PAGE - 1, b"cd").unwrap();
         assert_eq!(mock.ram.borrow().len(), 4);
         assert_eq!(leaf(&hv, a, 0).perm, S2Perm::ReadWrite);
         assert_ne!(leaf(&hv, a, PAGE).pa, pa + PAGE);
         assert_eq!(leaf(&hv, a, PAGE * 2).pa, pa + PAGE * 2);
-        hv.mem_write(a, BLOCK, &[55]).unwrap();
+        write(&mut hv, a, BLOCK, &[55]).unwrap();
         let rom = leaf(&hv, a, BLOCK);
         assert_eq!((rom.perm, rom.exec), (S2Perm::ReadOnly, false));
         assert_ne!(rom.pa, leaf(&hv, b, BLOCK).pa);
@@ -1626,9 +1881,145 @@ mod tests {
         assert_eq!(mock.ram.borrow().len(), 4);
         hv.mem_read(nested, PAGE - 1, &mut buf).unwrap();
         assert_eq!(&buf, b"cd");
-        hv.mem_write(nested, PAGE, b"x").unwrap();
+        write(&mut hv, nested, PAGE, b"x").unwrap();
         assert_eq!(mock.ram.borrow().len(), 4);
         hv.destroy(nested).unwrap();
+        assert!(mock.ram.borrow().is_empty());
+    }
+
+    #[test]
+    fn demand_ram_takes_a_page_per_write_and_none_per_host_read() {
+        const DEMAND: u32 = RWX | VM_MEM_DEMAND;
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        assert_ne!(hv.caps().features & HV_FEAT_DEMAND_RAM, 0);
+        for bad in [VM_MEM_READ, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_READONLY_ROM] {
+            assert_eq!(hv.map_mem(1, 0, PAGE, bad | VM_MEM_DEMAND), Err(EINVAL));
+        }
+        let base = 0x900_0000;
+        let len = 2 * BLOCK;
+        assert_eq!(hv.map_mem(1, base, len, DEMAND), Ok(0));
+        let mut buf = [9; 5];
+        hv.mem_read(1, base + PAGE - 2, &mut buf).unwrap();
+        assert_eq!((buf, mock.ram.borrow().len()), ([0; 5], 0));
+        assert_eq!(hv.ram_stats(1), Ok(HvRamStats { configured_bytes: len, resident_bytes: 0 }));
+
+        // A write over a page boundary takes two pages, or changes nothing.
+        mock.fail_alloc.set(true);
+        assert_eq!(write(&mut hv, 1, base + 3 * PAGE - 1, b"ab"), Err(ENOMEM));
+        mock.fail_alloc.set(false);
+        write(&mut hv, 1, base + 3 * PAGE - 1, b"ab").unwrap();
+        write(&mut hv, 1, base + 3 * PAGE, b"b").unwrap();
+        assert_eq!((mock.ram.borrow().len(), hv.ram_stats(1).unwrap().resident_bytes), (2, 2 * PAGE));
+
+        // The guest's load, store, table walk, cache maintenance and fetch each fill a hole and
+        // run again. Without memory the run fails and the guest stays on its instruction.
+        let mut run = VcpuRunState::default();
+        let at = |mut trap: [u64; 4], page: u64| { trap[3] = ((base + page * PAGE) >> 12) << 4; trap };
+        mock.fail_alloc.set(true);
+        mock.traps.borrow_mut().push_back(at(abort(true, 2, 0, 0, 7), 8));
+        let mut cpu = hv.start_run(1, 0, &mut run).unwrap();
+        assert_eq!(cpu.enter(&mut run, |ipa, page| hv.cow(1, ipa, page)), Err(ENOMEM));
+        hv.finish_run(cpu);
+        assert_eq!((hv.get_regs(1, 0).unwrap().rip, mock.ram.borrow().len()), (0, 2));
+        mock.fail_alloc.set(false);
+        let s1ptw = abort(false, 2, 0, 1 << 7, 6);
+        let cache = abort(true, 2, 0, 1 << 8, 7);
+        mock.traps.borrow_mut().extend([at(abort(false, 2, 0, 0, 7), 4), at(abort(true, 2, 0, 0, 7), 5), at(s1ptw, 6), at(cache, 7),
+            at(sync(0x20, 5), 2048), at(abort(true, 2, 0, 0, 7), 5), [VECTOR_IRQ, 0, 0, 0]]);
+        assert_eq!(step(&mut hv, &mut run), VcpuExitReason::Interrupted as u32);
+        assert_eq!((mock.ram.borrow().len(), hv.ram_stats(1).unwrap().resident_bytes), (7, 7 * PAGE));
+        let vm = hv.vm(1).unwrap();
+        let leaf = vm.tables.translate(&vm.pool, base + 5 * PAGE).unwrap();
+        assert_eq!((leaf.perm, leaf.exec), (S2Perm::ReadWrite, true));
+        assert!(vm.tables.translate(&vm.pool, base + 8 * PAGE).is_none());
+        hv.destroy(1).unwrap();
+        assert!(mock.ram.borrow().is_empty());
+    }
+
+    #[test]
+    fn tables_reach_a_running_guest_after_a_fence_and_discard_adds_none() {
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        let far = 1 << 36;
+        hv.map_mem(1, far - BLOCK, 3 * BLOCK, RWX | VM_MEM_DEMAND).unwrap();
+        let cpu = hv.start_run(1, 0, &mut VcpuRunState::default()).unwrap();
+        // The mock refuses a table that no fence precedes. Nothing else may write one.
+        let tables = |hv: &mut Hypervisor<_>| {
+            let vm = hv.vm(1).unwrap();
+            assert_eq!(vm.pool.used, 1 + mock.tables.get());
+            mock.tables.get()
+        };
+        let before = tables(&mut hv);
+        write(&mut hv, 1, far, b"a").unwrap();
+        assert_eq!(tables(&mut hv), before + 2);
+        write(&mut hv, 1, far + PAGE, b"b").unwrap();
+        assert_eq!(tables(&mut hv), before + 2);
+        write(&mut hv, 1, far - PAGE, b"c").unwrap();
+        let after = tables(&mut hv);
+        assert!(after > before + 2);
+        // The last block never had a table and gets none.
+        hv.discard(1, &[HvMemRange { gpa: far - BLOCK, len: 3 * BLOCK }]).unwrap();
+        assert_eq!((tables(&mut hv), hv.ram_stats(1).unwrap().resident_bytes), (after, 0));
+        hv.finish_run(cpu);
+        hv.destroy(1).unwrap();
+        assert!(mock.ram.borrow().is_empty());
+    }
+
+    #[test]
+    fn demand_holes_survive_snapshots_and_discard_spares_template_pages() {
+        const DEMAND: u32 = RWX | VM_MEM_DEMAND;
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        let range = |gpa, len| HvMemRange { gpa, len };
+        // Two demand slots side by side, eager RAM behind them.
+        hv.map_mem(1, 0, BLOCK, DEMAND).unwrap();
+        hv.map_mem(1, BLOCK, BLOCK, DEMAND).unwrap();
+        hv.map_mem(1, 2 * BLOCK, PAGE, RWX).unwrap();
+        write(&mut hv, 1, 0, b"old").unwrap();
+        hv.freeze(1).unwrap();
+        assert_eq!(hv.discard(1, &[range(0, PAGE)]), Err(ENOENT));
+        assert_eq!(hv.ram_stats(1), Err(ENOENT));
+        let id = hv.clone_vm(1).unwrap();
+        assert_eq!(hv.ram_stats(id), Ok(HvRamStats { configured_bytes: 2 * BLOCK + PAGE, resident_bytes: 0 }));
+        assert_eq!(mock.ram.borrow().len(), 2);
+        let mut buf = [9; 3];
+        hv.mem_read(id, BLOCK - 1, &mut buf).unwrap();
+        assert_eq!((buf, mock.ram.borrow().len()), ([0; 3], 2));
+
+        write(&mut hv, id, PAGE, b"new").unwrap();
+        write(&mut hv, id, BLOCK - 1, b"new").unwrap();
+        write(&mut hv, id, 2 * BLOCK, b"new").unwrap();
+        assert_eq!(hv.ram_stats(id).unwrap().resident_bytes, 4 * PAGE);
+        mock.events.borrow_mut().clear();
+        for bad in [range(0, 0), range(4096, PAGE), range(0, 4096), range(2 * BLOCK, PAGE), range(BLOCK, BLOCK + PAGE),
+            range(4 * BLOCK, PAGE), range(u64::MAX - PAGE + 1, PAGE), range(0, u64::MAX - PAGE + 1)] {
+            assert_eq!(hv.discard(id, &[range(0, BLOCK), bad]), Err(EINVAL));
+        }
+        // Nothing of the VM's own: no shootdown.
+        hv.discard(id, &[range(0, PAGE), range(2 * PAGE, PAGE)]).unwrap();
+        assert!(mock.events.borrow().is_empty());
+        let vcpu = hv.create_vcpu(id, 0).map(|()| hv.start_run(id, 0, &mut VcpuRunState::default()).unwrap()).unwrap();
+        hv.discard(id, &[range(0, 2 * BLOCK), range(PAGE, PAGE)]).unwrap();
+        // The entry cleaning RAM for an uncached guest still holds the pages it found.
+        assert!(matches!(mock.events.borrow()[..], [Event::Shootdown(vm)] if vm == id));
+        hv.finish_run(vcpu);
+        assert!(matches!(mock.events.borrow()[..], [_, Event::Free(_), Event::Free(_), Event::Free(_)]));
+        assert_eq!((hv.ram_stats(id).unwrap().resident_bytes, mock.ram.borrow().len()), (PAGE, 3));
+        for (gpa, want) in [(0, b"old"), (PAGE, &[0; 3]), (BLOCK - 1, &[0; 3]), (2 * BLOCK, b"new")] {
+            hv.mem_read(id, gpa, &mut buf).unwrap();
+            assert_eq!(&buf, want);
+        }
+        // A discarded page can be written again, and a second snapshot keeps the holes.
+        write(&mut hv, id, PAGE, b"x").unwrap();
+        hv.freeze(id).unwrap();
+        let next = hv.clone_vm(id).unwrap();
+        assert_eq!(mock.ram.borrow().len(), 4);
+        hv.template_drop(1).unwrap();
+        hv.template_drop(id).unwrap();
+        hv.mem_read(next, PAGE, &mut buf).unwrap();
+        assert_eq!(&buf, b"x\0\0");
+        hv.destroy(next).unwrap();
         assert!(mock.ram.borrow().is_empty());
     }
 
@@ -1638,7 +2029,7 @@ mod tests {
         let mut hv = booted(&mock);
         let base = 0x900_0000;
         hv.map_mem(1, base, 2 * PAGE, RWX).unwrap();
-        hv.mem_write(1, base + 4, b"old").unwrap();
+        write(&mut hv, 1, base + 4, b"old").unwrap();
         hv.freeze(1).unwrap();
         let id = hv.clone_vm(1).unwrap();
         hv.create_vcpu(id, 0).unwrap();
@@ -1650,22 +2041,22 @@ mod tests {
         for trap in [unknown, abort(false, 2, 0, 0, 0xf), abort(true, 2, 0, 1 << 8, 0xf)] {
             mock.traps.borrow_mut().push_back(trap);
             let mut cpu = hv.start_run(id, 0, &mut run).unwrap();
-            cpu.enter(&mut run, |_| panic!("unexpected CoW")).unwrap();
+            cpu.enter(&mut run, |_, _| panic!("unexpected CoW")).unwrap();
             hv.finish_run(cpu);
             assert_eq!(run.exit_reason, VcpuExitReason::InternalError as u32);
         }
         mock.fail_alloc.set(true);
-        assert_eq!(hv.mem_write(id, base, b"x"), Err(ENOMEM));
+        assert_eq!(write(&mut hv, id, base, b"x"), Err(ENOMEM));
         mock.traps.borrow_mut().push_back(fault);
         let mut cpu = hv.start_run(id, 0, &mut run).unwrap();
-        assert_eq!(cpu.enter(&mut run, |ipa| hv.cow(id, ipa)), Err(ENOMEM));
+        assert_eq!(cpu.enter(&mut run, |ipa, page| hv.cow(id, ipa, page)), Err(ENOMEM));
         hv.finish_run(cpu);
         mock.fail_alloc.set(false);
         assert_eq!(mock.ram.borrow().len(), 1);
         // A second vCPU may have seen the same stale leaf, or the break-before-make gap.
         mock.traps.borrow_mut().extend([fault, fault, abort(true, 2, 0, 0, 7), [VECTOR_IRQ, 0, 0, 0]]);
         let mut cpu = hv.start_run(id, 0, &mut run).unwrap();
-        cpu.enter(&mut run, |ipa| hv.cow(id, ipa)).unwrap();
+        cpu.enter(&mut run, |ipa, page| hv.cow(id, ipa, page)).unwrap();
         hv.finish_run(cpu);
         assert_eq!((run.exit_reason, hv.get_regs(id, 0).unwrap().rip), (VcpuExitReason::Interrupted as u32, 0));
         assert_eq!((mock.flushed.get(), mock.ram.borrow().len()), (id, 2));
@@ -1739,11 +2130,11 @@ mod tests {
         assert_eq!(hv.map_mem(1, 1 << 38, 2 << 30, RWX), Err(ENOMEM));
         assert_eq!(hv.map_mem(2, 0, PAGE, RWX), Err(ENOENT));
 
-        hv.mem_write(1, BLOCK + 4094, &[1, 2, 3, 4]).unwrap();
+        write(&mut hv, 1, BLOCK + 4094, &[1, 2, 3, 4]).unwrap();
         let mut got = [0; 4];
         hv.mem_read(1, BLOCK + 4094, &mut got).unwrap();
         assert_eq!(got, [1, 2, 3, 4]);
-        assert_eq!(hv.mem_write(1, BLOCK + len - 2, &[9; 4]), Err(ENOENT));
+        assert_eq!(write(&mut hv, 1, BLOCK + len - 2, &[9; 4]), Err(ENOENT));
         hv.mem_read(1, BLOCK + len - 2, &mut got[..2]).unwrap();
         assert_eq!(got[..2], [0, 0]);
 
@@ -1790,6 +2181,64 @@ mod tests {
         assert_eq!(mock.entries.get(), 0);
         assert_eq!(hv.destroy(1), Ok(()));
         assert_eq!(hv.create(0), Ok(1));
+    }
+
+    #[test]
+    fn a_guest_with_its_caches_off_pays_for_host_writes_only() {
+        let mock = Mock::default();
+        let mut hv = Hypervisor::new(Some(&mock));
+        let mut run = VcpuRunState::default();
+        hv.create(0).unwrap();
+        hv.create_vcpu(1, 0).unwrap();
+        hv.map_mem(1, 0, 4 * PAGE, RWX).unwrap();
+        write(&mut hv, 1, 0, &[1; 64]).unwrap();
+        assert_eq!(mock.cleaned.get(), 0, "no vCPU reads past the caches yet");
+        // A run that a kick ends before the guest leaves the cleaning to the next one.
+        hv.kick(1, 0).unwrap();
+        step(&mut hv, &mut run);
+        assert_eq!(mock.cleaned.get(), 0);
+        let mut exits = |hv: &mut Hypervisor<&Mock>, n: usize| for _ in 0..n {
+            mock.traps.borrow_mut().push_back([VECTOR_IRQ, 0, 0, 0]);
+            step(hv, &mut run);
+        };
+        exits(&mut hv, 100);
+        assert_eq!(mock.cleaned.get(), 1, "one slot, cleaned once");
+        write(&mut hv, 1, PAGE - 4, &[2; 8]).unwrap();
+        assert_eq!(mock.cleaned.get(), 3, "the two pieces the host wrote");
+        exits(&mut hv, 10);
+        assert_eq!(mock.cleaned.get(), 3);
+        // New RAM and new registers start over.
+        hv.map_mem(1, BLOCK, PAGE, RWX).unwrap();
+        exits(&mut hv, 10);
+        assert_eq!(mock.cleaned.get(), 5);
+        let mut regs = hv.get_regs_arm64(1, 0).unwrap();
+        hv.set_regs_arm64(1, 0, &regs).unwrap();
+        exits(&mut hv, 10);
+        assert_eq!(mock.cleaned.get(), 7);
+        // With its caches on it costs nothing, and nor do the host's writes.
+        regs.sctlr_el1 |= SCTLR_MMU_AND_CACHES;
+        hv.set_regs_arm64(1, 0, &regs).unwrap();
+        exits(&mut hv, 10);
+        write(&mut hv, 1, 0, &[3; 8]).unwrap();
+        assert_eq!(mock.cleaned.get(), 7);
+    }
+
+    #[test]
+    fn ram_made_without_the_lock_is_checked_again_when_it_is_mapped() {
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        let first = hv.plan_map(1, 0, PAGE, RWX).unwrap().back().unwrap();
+        let second = hv.plan_map(1, 0, 2 * PAGE, RWX).unwrap().back().unwrap();
+        let orphan = hv.plan_map(1, BLOCK, PAGE, RWX).unwrap().back().unwrap();
+        assert_eq!(mock.ram.borrow().len(), 3);
+        hv.map_new(first).unwrap();
+        assert_eq!(hv.map_new(second), Err(EEXIST));
+        hv.destroy(1).unwrap();
+        assert_eq!(hv.map_new(orphan), Err(ENOENT));
+        assert!(mock.ram.borrow().is_empty(), "refused RAM goes back");
+        // Pages for copies nobody needs any more go back too.
+        drop(NewPages::new(&mock, 3).unwrap());
+        assert!(mock.ram.borrow().is_empty());
     }
 
     #[test]
@@ -1883,7 +2332,7 @@ mod tests {
             let mut cpu = hv.start_run(1, 0, &mut run).unwrap();
             assert_eq!(run.complete_pending, 0);
             mock.traps.borrow_mut().push_back([VECTOR_FIQ, 0, 0, 0]);
-            cpu.enter(&mut run, |ipa| hv.cow(1, ipa)).unwrap();
+            cpu.enter(&mut run, |ipa, page| hv.cow(1, ipa, page)).unwrap();
             hv.finish_run(cpu);
             let done = hv.get_regs(1, 0).unwrap();
             assert_eq!((done.get_gpr(3), done.rip, run.exit_reason), (value, pc + 4, VcpuExitReason::Interrupted as u32));

@@ -204,19 +204,19 @@ impl SierraGpu {
     pub(in crate::renderer) fn bind(&self, cx: &Cx, dv: &mut DrawVars, index: usize, volume: &WaterSurface, fallback: &Texture) {
         let range = self.ranges.get(index).copied().unwrap_or([0, 0]);
         let u = sierra_uniforms(volume, if volume.sierra.is_some() { range } else { [0, 0] });
-        dv.set_uniform(cx, live_id!(sierra_ctl), &u.ctl);
-        dv.set_uniform(cx, live_id!(sierra_look), &u.look);
-        dv.set_uniform(cx, live_id!(sierra_grid), &u.grid);
-        dv.set_uniform(cx, live_id!(sierra_size), &u.size);
-        dv.set_uniform(cx, live_id!(sierra_pulse), &u.pulse);
-        dv.set_uniform(cx, live_id!(sierra_current), &u.current);
+        dv.set_uniform(cx, id!(sierra_ctl), &u.ctl);
+        dv.set_uniform(cx, id!(sierra_look), &u.look);
+        dv.set_uniform(cx, id!(sierra_grid), &u.grid);
+        dv.set_uniform(cx, id!(sierra_size), &u.size);
+        dv.set_uniform(cx, id!(sierra_pulse), &u.pulse);
+        dv.set_uniform(cx, id!(sierra_current), &u.current);
         let blank = self.blank.as_ref().unwrap_or(fallback);
         let field = self.field(volume).unwrap_or(blank);
-        crate::fast_gi::bind_texture(cx, dv, live_id!(sierra_field), field);
-        crate::fast_gi::bind_texture(cx, dv, live_id!(sierra_pulse_tex), self.pulses.as_ref().unwrap_or(blank));
+        crate::fast_gi::bind_texture(cx, dv, id!(sierra_field), field);
+        crate::fast_gi::bind_texture(cx, dv, id!(sierra_pulse_tex), self.pulses.as_ref().unwrap_or(blank));
         let key = map_key(&volume.look);
         let ripple = self.ripples.iter().find(|(k, _)| *k == key).map_or(fallback, |(_, t)| t);
-        crate::fast_gi::bind_texture(cx, dv, live_id!(sierra_ripple), ripple);
-        crate::fast_gi::bind_texture(cx, dv, live_id!(sierra_atlas), self.atlas.as_ref().unwrap_or(fallback));
+        crate::fast_gi::bind_texture(cx, dv, id!(sierra_ripple), ripple);
+        crate::fast_gi::bind_texture(cx, dv, id!(sierra_atlas), self.atlas.as_ref().unwrap_or(fallback));
     }
 }

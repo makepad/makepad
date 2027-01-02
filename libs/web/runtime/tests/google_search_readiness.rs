@@ -23,7 +23,7 @@ impl Site {
     fn route(&mut self, method: &str, address: &str, status: u16, headers: &[(&str, &str)], bytes: &[u8]) {
         let url = Url::parse_with_base(address, &Url::parse(HOME).unwrap()).unwrap();
         let mut res = RawHttpResponse::new(status, bytes);
-        res.headers.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        res.headers.extend(headers.iter().map(|(k, v)| ((*k).into(), (*v).into())));
         self.0.insert(method, &url, res);
     }
 

@@ -32,10 +32,20 @@ const MAX_STYLE_THREADS: usize = 16;
 /// waiting, and runs on as many threads as it got (on its own thread alone with none).
 pub(crate) static ACTIVE_STYLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-/// The most style threads all passes together run: the cores, at most [`MAX_STYLE_THREADS`].
+/// The declarations a style thread takes at a time: few enough that one slow core holds up no
+/// others, enough that taking them costs nothing beside parsing them.
+const STYLE_CHUNK: usize = 8;
+
+/// The most style threads all passes together run: see [`style_threads_for`].
 fn style_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_STYLE_THREADS))
+    *CAP.get_or_init(|| style_threads_for(std::thread::available_parallelism().map_or(1, |n| n.get())))
+}
+
+/// The cores, at most [`MAX_STYLE_THREADS`]. With six or fewer, half of them: the interface, the
+/// network and the picture decoders run beside the pass, and there some of the cores are slow ones.
+fn style_threads_for(cores: usize) -> usize {
+    if cores <= 6 { cores.div_ceil(2) } else { cores.min(MAX_STYLE_THREADS) }
 }
 
 /// The process's user-agent engine, for shadow trees without sheets of their own: parsed and
@@ -297,7 +307,7 @@ impl<'a> ShadowTrees<'a> {
                         (Some(Token::Colon), Some(Token::Ident(outer)), None) => outer,
                         _ => continue,
                     };
-                    if names.contains(inner) && !forwarded.contains(outer) { forwarded.push(outer.clone()); }
+                    if names.iter().any(|name| inner == name) && !forwarded.iter().any(|name| outer == name) { forwarded.push(outer.to_string()); }
                 }
             }
             levels.push(PartLevel { engine, host: self.element(host), names, slotted: false, own: None });
@@ -402,26 +412,42 @@ impl<'a> Siblings<'a> {
 
 /// Only immutable CSS text crosses the thread boundary. The weak destination
 /// also protects a subsequent navigation from results of a previous document.
+/// Every worker of a batch takes its next chunk as it finishes one.
 struct Prepare {
     cache: Weak<Mutex<makepad_web_css::InlineStyleCache>>,
     texts: Vec<Arc<str>>,
+    taken: AtomicUsize,
 }
 
 impl Prepare {
-    fn run(self) {
-        for text in self.texts {
-            let Some(cache) = self.cache.upgrade() else { break };
-            let block = StyleEngine::prepare_inline_block(&crate::paint_worklet_css::spell(&text));
-            let (_, evicted) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(&text, block);
-            drop(evicted);
-            #[cfg(test)]
-            WORKER_BLOCKS.fetch_add(1, Relaxed);
+    fn run(&self) {
+        while let Some(chunk) = self.texts.chunks(STYLE_CHUNK).nth(self.taken.fetch_add(1, Relaxed)) {
+            for text in chunk {
+                let Some(cache) = self.cache.upgrade() else { return };
+                let block = StyleEngine::prepare_inline_block(&crate::paint_worklet_css::spell(text));
+                let (_, evicted) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(text, block);
+                drop(evicted);
+                #[cfg(test)]
+                WORKER_BLOCKS.fetch_add(1, Relaxed);
+            }
         }
     }
 }
 
+#[test]
+fn a_batch_is_prepared_once_however_many_threads_share_it() {
+    assert_eq!([1, 2, 4, 6, 8, 64].map(style_threads_for), [1, 1, 2, 3, 8, 16]);
+    let engine = StyleEngine::new();
+    let texts: Vec<Arc<str>> = (0..STYLE_CHUNK * 5 + 3).map(|n| format!("width: {n}px").into()).collect();
+    let batch = Prepare { cache: Arc::downgrade(engine.inline_cache()), texts: texts.clone(), taken: AtomicUsize::new(0) };
+    std::thread::scope(|s| for _ in 0..3 { s.spawn(|| batch.run()); });
+    assert_eq!(batch.taken.load(Acquire), 6 + 3, "six chunks, and each thread found the end");
+    let cache = engine.inline_cache().lock().unwrap();
+    assert!(texts.iter().all(|text| cache.contains(text)));
+}
+
 struct StylePool {
-    senders: Vec<mpsc::SyncSender<Prepare>>,
+    senders: Vec<mpsc::SyncSender<Arc<Prepare>>>,
     next: AtomicUsize,
 }
 
@@ -438,7 +464,7 @@ impl StylePool {
             for _ in 1..style_worker_cap() {
                 // Buffer one batch while the previous batch is being processed.
                 // Overflow is already covered by the caller's synchronous cascade.
-                let (tx, rx) = mpsc::sync_channel::<Prepare>(1);
+                let (tx, rx) = mpsc::sync_channel::<Arc<Prepare>>(1);
                 match std::thread::Builder::new().name("web-style".into()).spawn(move || {
                     while let Ok(batch) = rx.recv() { batch.run(); }
                 }) {
@@ -469,13 +495,15 @@ impl StylePool {
             if !entries.contains(text) { texts.push(Arc::from(text)); }
         }
         if texts.is_empty() { return; }
-        let batch = texts.len().div_ceil(self.senders.len());
-        let mut remaining = texts.into_iter().rev();
-        while remaining.len() > 0 {
-            let texts = remaining.by_ref().take(batch).collect();
+        // The walk starts at the other end.
+        texts.reverse();
+        let mut wanted = texts.len().div_ceil(STYLE_CHUNK).min(self.senders.len());
+        let batch = Arc::new(Prepare { cache: Arc::downgrade(cache), texts, taken: AtomicUsize::new(0) });
+        // The walk computes any miss, including work no worker had room for.
+        for _ in 0..self.senders.len() {
+            if wanted == 0 { break; }
             let index = self.next.fetch_add(1, Relaxed) % self.senders.len();
-            // The walk computes any miss, including work rejected by a busy worker.
-            if self.senders[index].try_send(Prepare { cache: Arc::downgrade(cache), texts }).is_err() { break; }
+            if self.senders[index].try_send(batch.clone()).is_ok() { wanted -= 1; }
         }
     }
 }

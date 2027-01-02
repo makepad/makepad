@@ -14,7 +14,7 @@ fn url(s: &str) -> Url { Url::parse(s).unwrap() }
 fn route(mock: &mut MockTransport, address: &str, status: u16, mime: &str, body: &str, headers: &[(&str, &str)]) {
     let mut res = RawHttpResponse::new(status, body.as_bytes());
     res.headers.push(("Content-Type".into(), mime.into()));
-    res.headers.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    res.headers.extend(headers.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     mock.insert("GET", &url(address), res);
 }
 

@@ -1088,7 +1088,7 @@ impl Widget for Carousel {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_page) {
+        if method == id!(set_page) {
             if let Some(args_obj) = args.as_object() {
                 if let Some(page) = vm.vec_value_trap(args_obj, 0).as_f64() {
                     vm.with_cx_mut(|cx| self.set_page(cx, page.max(0.0) as usize));
@@ -1096,7 +1096,7 @@ impl Widget for Carousel {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(go_to) {
+        if method == id!(go_to) {
             if let Some(args_obj) = args.as_object() {
                 if let Some(page) = vm.vec_value_trap(args_obj, 0).as_f64() {
                     vm.with_cx_mut(|cx| self.go_to(cx, page.max(0.0) as usize));
@@ -1104,15 +1104,15 @@ impl Widget for Carousel {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(next) {
+        if method == id!(next) {
             vm.with_cx_mut(|cx| self.advance(cx, 1));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(prev) {
+        if method == id!(prev) {
             vm.with_cx_mut(|cx| self.advance(cx, -1));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(page) {
+        if method == id!(page) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.page() as f64));
         }
         ScriptAsyncResult::MethodNotFound

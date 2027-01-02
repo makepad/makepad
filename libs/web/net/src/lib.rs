@@ -49,9 +49,10 @@ pub use ws::{WsLimits, WsError, WsHandshakeRequest, WsHandshakeResponse, WsMessa
 
 pub use client::{
     ClientDisplay, compute_referrer, is_potentially_trustworthy, ClientProfile, ReferrerPolicy, RequestDestination,
-    UaClientHints, WireProfile, CHROMIUM_MAJOR_VERSION, CHROMIUM_USER_AGENT, SAFARI_ACCEPT_LANGUAGE, SAFARI_USER_AGENT,
+    UaClientHints, WireProfile, BROWSER_USER_AGENT, CHROMIUM_MAJOR_VERSION, CHROMIUM_USER_AGENT, SAFARI_ACCEPT_LANGUAGE, SAFARI_USER_AGENT,
 };
 pub use timing::{HttpProtocol, NetTiming, ResponseMetadata};
+pub use orb::blocks_script_mime;
 pub use cookies::{CookieInfo, CookieJar, CookieLimits, CookieRejectReason, CookieSetOutcome, HstsStore, SameSite, SharedCookieJar};
 pub use cors::{
     is_cors_safelisted_request_header, is_cors_safelisted_response_header,
@@ -66,7 +67,7 @@ pub use form_data::{
     extract_multipart_boundary, parse_form_data, serialize_multipart, FormDataEntry, FormDataValue,
 };
 pub use http::{
-    has_nosniff, is_valid_header_name, is_valid_header_value, normalize_header_value,
+    has_nosniff, is_valid_header_name, is_valid_header_value, lowercase, normalize_header_value,
     parse_content_length, split_header_values, ConnectionHint, Headers, MockTransport, NetTransport,
     NetworkContext, PreconnectOutcome, ProfiledSocketTransport, RawHttpRequest, RawHttpResponse, SocketTransport, TcpTransport,
 };

@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 # Boot one freshly built unified image. Run on a Linux x86_64 KVM host or
 # Apple Silicon macOS with the Rust bare-metal target already available.
-# --prewarm-6s also needs the Linux target and static unwinder for jit_host.
+# --prewarm-6s also needs the Linux target and static unwinder for relax_host. It builds an
+# image with prelinked slabs, whose every boot, the first one too, must link nothing on demand
+# and present in time. --expect-packs (or EXPECT_SLABS=0) builds one without slabs, which boots
+# from packs. A boot from the other kind of code fails either way.
 set -euo pipefail
 
 fail() { echo "kvm_test_prewarm_6s: $*" >&2; exit 1; }
+code=slabs
+case "${EXPECT_SLABS:-1}" in
+    0) code=packs ;;
+    1) ;;
+    *) fail "EXPECT_SLABS is 0 or 1" ;;
+esac
 case "$*" in
     --kernel-smoke|--prewarm-6s) mode=$1 ;;
-    *) echo "usage: $0 --kernel-smoke | --prewarm-6s" >&2; exit 2 ;;
+    "--prewarm-6s --expect-slabs") mode=$1; code=slabs ;;
+    "--prewarm-6s --expect-packs") mode=$1; code=packs ;;
+    *) echo "usage: $0 --kernel-smoke | --prewarm-6s [--expect-slabs | --expect-packs]" >&2; exit 2 ;;
 esac
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
@@ -21,6 +32,8 @@ esac
 cd "$(dirname "$0")/../.."
 export CARGO_NET_OFFLINE=true
 unset CARGO_BUILD_TARGET
+# Either would replace the flags each image's .cargo/config.toml builds with (`--cfg makepad_os`, its CPU).
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 [[ $target == /* ]] || target="$PWD/$target"
 export CARGO_TARGET_DIR="$target"
@@ -76,27 +89,69 @@ else
     help=$("$MAKEPAD_JIT_PREWARM" --help)
     [[ $help == *--jit-elf* && $help == *--std-bundle* ]] ||
         fail "jit-prewarm needs sealed snapshot support (--jit-elf and --std-bundle). Use --kernel-smoke until available."
+    [[ $code == packs || $help == *--out-slabs* ]] || fail "jit-prewarm cannot write slabs (--out-slabs)"
 
     jit_target="$arch-unknown-linux-gnu"
     (
-        cd os/jit_host
+        cd os/relax_host
         if [[ $arch == aarch64 ]]; then
             host=$(rustc -vV | awk '/^host:/ {print $2}')
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-flavor=ld.lld"
         fi
-        cargo build --release --target "$jit_target" --bin makepad-jit
+        cargo build --release --target "$jit_target" --bin makepad-relax
     )
     cargo build --release --manifest-path os/kvm_run/Cargo.toml --bin makepad-kvm
     "$target/release/makepad-kvm" disk pack-std --out-extent "$work/std.bundle" libs/relax/compiler/std
     "$target/release/makepad-kvm" disk pack-git --profile jit-wm-apps --repo . --out-extent "$work/git.pack"
-    build+=(--prewarm --jit-elf "$target/$jit_target/release/makepad-jit"
-            --std-bundle "$work/std.bundle" --git-pack "$work/git.pack")
-    run+=(--cpus 4 --mem-mb 2048 --expect-boot-secs 6 --expect-zero-misses)
+    sources=(--jit-elf "$target/$jit_target/release/makepad-relax"
+             --std-bundle "$work/std.bundle" --git-pack "$work/git.pack")
+    build+=("${sources[@]}")
+    if [[ $code == slabs ]]; then
+        build+=(--prewarm)
+    else
+        # make-image --prewarm ships slabs, so this archive is made without them.
+        pool_target=x86_64-linux
+        [[ $arch == x86_64 ]] || pool_target=aarch64-linux-lse
+        "$MAKEPAD_JIT_PREWARM" --target "$pool_target" --app wm --strict "${sources[@]}" \
+            --out "$work/pool.v3" --out-codedb "$work/codedb.bundle"
+        build+=(--jit-cache "$work/pool.v3" --jit-codedb "$work/codedb.bundle")
+    fi
+    # Either has the runner stay until the guest's verdict, not just its first frame. From packs,
+    # calls may link what the startup set lacks; a compile or a failed front is a fault all the same.
+    expect=--expect-zero-misses
+    [[ $code == slabs ]] || expect=--expect-warm
+    boot_secs=6
+    run+=(--cpus 4 --mem-mb 2048 --expect-boot-secs "$boot_secs" "$expect")
 fi
+
+# A boot that linked every root from stored code of the expected kind, compiled nothing and left
+# the front unloaded.
+require_stored_boot() {
+    local demand=0 # slabs hold every body
+    [[ $code == slabs ]] || demand="[0-9]+"
+    grep -aEq "relax-pool-launch v[0-9]+ hit .* missing=0 compiled=0 demand=$demand urgent=0 front=(not-needed|pending|ready) " "$1" || fail "$(basename "$1"): the boot did not launch from stored code"
+    grep -aFq "PoolV2 launch ready from $code " "$1" ||
+        fail "$(basename "$1"): expected a launch from $code, got: $(grep -aFm1 "PoolV2 launch ready from " "$1" || echo none)"
+    if grep -aEq "the launch by slabs failed|compiling it ahead|cold boot " "$1"; then
+        fail "$(basename "$1"): the boot fell back from its stored code"
+    fi
+}
 
 "$installer" "${build[@]}"
 "$installer" inspect-image "$image"
+if [[ $mode == --prewarm-6s ]]; then
+    # The first boot of a new image runs from its stored code alone.
+    first="$work/first.log"
+    first_run=(run-image "$image" --arch "$arch" --headless --timeout 45 --serial-log "$first" --cpus 4 --mem-mb 2048 "$expect")
+    # From slabs it is held to the deadline of the timed boot below, too.
+    [[ $code == packs ]] || first_run+=(--expect-boot-secs "$boot_secs")
+    first_ok=1
+    "$installer" "${first_run[@]}" > /dev/null || first_ok=0
+    [[ -z ${DEVHUB_KEEP:-} ]] || { mkdir -p "$DEVHUB_KEEP"; cp "$first" "$DEVHUB_KEEP/$arch-first.log"; }
+    [[ $first_ok == 1 ]] || fail "the first boot failed"
+    require_stored_boot "$first"
+fi
 "$installer" "${run[@]}"
 "$installer" inspect-image "$image"
 
@@ -104,14 +159,14 @@ require_line() {
     grep -Fq -- "$1" "$log" || fail "missing serial marker '$1'"
 }
 if [[ $mode == --prewarm-6s ]]; then
-    # run-image above exits nonzero on any invalid record, non-strict launch
-    # or missed first-present deadline. Keep the wire grammar in VmSession.
-    # Only legacy guests need separate WM and hydration confirmations.
-    if ! grep -Fq -- "relax-pool-launch" "$log"; then
-        require_line "[jit-boot] warm code-snap ready"
-        require_line "[jit-boot] makepad-wm first frame"
-        require_line "[jit-boot] makepad-wm: background hydration complete"
-    fi
+    # run-image above exits nonzero on any invalid record, a launch that is not as expected or a
+    # missed first-present deadline. It names such a launch before a late one.
+    require_stored_boot "$log"
+    first_us=$(LC_ALL=C sed -nE '/relax-pool-launch v[0-9]+ hit .* first_present_us=[0-9]/{s/.* first_present_us=([0-9]+).*/\1/p;q;}' "$log")
+    [[ -n $first_us ]] || fail "no first present in the launch verdict"
+    (( first_us <= boot_secs * 1000000 )) || fail "first present took $first_us us, limit $boot_secs s"
+    require_line "makepad-wm: linked from archive"
+    require_line " fallback_mmap_from=lazy:0/0B" # the archive is mapped, never copied whole
     if grep -Fq "front requested by missing snapshot slot" "$log"; then
         fail "a missing snapshot slot triggered front restoration"
     fi
@@ -128,4 +183,4 @@ else
     require_line "[boot] epoch 0 self-tests passed"
     require_line "MAKEPADOS_SLICE0_PASS: cpus=4"
 fi
-echo "kvm_test_prewarm_6s: $arch $mode passed"
+echo "kvm_test_prewarm_6s: $arch $mode passed${first_us:+, launched from $code}"

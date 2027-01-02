@@ -194,10 +194,9 @@ fn emphasis_mark(style: &str) -> Option<Cow<'static, str>> {
         "sesame" => "\u{fe45}",
         "open sesame" => "\u{fe46}",
         _ => {
-            let Token::String(mut s) = tokenize(style).into_iter().next()? else { return None };
+            let Token::String(s) = tokenize(style).into_iter().next()? else { return None };
             let len = TextFragment::emphasis_units(&s).next()?.0.len();
-            s.truncate(len);
-            return Some(Cow::Owned(s));
+            return Some(Cow::Owned(s[..len].into()));
         }
     }))
 }

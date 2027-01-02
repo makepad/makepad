@@ -23,7 +23,7 @@ use makepad_os_core::hal::{CoreRole, HalError, IrqController};
 use makepad_os_core::store::{workspace_len, Store, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
 use makepad_os_core::lockdep::rank;
 use super::sched_arm64::{KMutex, KMutexGuard};
-use makepad_os_rk3399_soc::cru_grf::{hiword, Cru, CruUnit, GateBit, Grf, PinFunc, ResetCause, PMUGRF_BASE, PMUGRF_SOC_CON0};
+use makepad_os_rk3399_soc::cru_grf::{hiword, Cru, CruUnit, GateBit, Grf, PinFunc, PllId, ResetCause, PMUGRF_BASE, PMUGRF_SOC_CON0};
 use makepad_os_rk3399_soc::dwmmc::{DwMmc, FastPathOptions, ParmTable};
 use makepad_os_rk3399_soc::mmio::{poll_until, MmioSpace};
 use makepad_os_rk3399_soc::{boot_control, SocError, SocResult};
@@ -117,6 +117,7 @@ impl MmioSpace for PhysMmio {
     #[inline]
     fn read32(&self, addr: u64) -> u32 {
         rk3399_sd::fence_sd_access(addr);
+        rk3399_sd::await_sd_status(addr);
         // SAFETY: `new`'s contract: the register is mapped as device memory.
         unsafe { ((addr + self.va_offset) as *const u32).read_volatile() }
     }
@@ -145,6 +146,9 @@ impl MmioSpace for PhysMmio {
         while self.ticks().wrapping_sub(start) < wait.max(1) {
             core::hint::spin_loop();
         }
+    }
+    fn pause_us(&self, us: u64) {
+        super::dho900_hw::sleep_us(us);
     }
     fn now_us(&self) -> u64 {
         let hz = self.timer_hz.max(1);
@@ -257,6 +261,25 @@ pub(super) fn chirp(ms: u64) {
         gpio.write(BEEPER, false);
         timer::delay_us(250);
     }
+}
+
+/// The rate the interconnect runs at on GPLL: where the OPP step parks it too (`reprogram_npll_600`),
+/// whatever `vdd_center` is. Its 600 MHz on NPLL needs 900 mV.
+const INTERCONNECT_HZ: u64 = 400_000_000;
+
+/// Speeds up `aclk_cci`, which both CPU clusters reach memory through. The loader leaves it on
+/// GPLL at a fraction of its rate. Only the divider changes, one step up from a slower clock, so
+/// neither the PLL nor its other users see anything. Before the other cores start.
+fn raise_interconnect_clock() {
+    let cru = Cru::new(soc_mmio());
+    let cci = || cru.clock_sources().into_iter().find(|c| c.name == "cci");
+    let Some(c) = cci().filter(|c| c.parent == "GPLL" && c.hz != 0 && c.hz < INTERCONNECT_HZ) else { return };
+    let pll = cru.pll_status(PllId::Gpll).live_hz();
+    let old_div = c.clksel & 0x1f;
+    let Some(new_div) = pll.div_ceil(INTERCONNECT_HZ).checked_sub(1).filter(|&d| d < u64::from(old_div) && d <= 0x1f) else { return };
+    if cru.clksel_write_hiword(CruUnit::Cru, 5, 0x1f, new_div as u16).is_err() { return; }
+    cru.mmio().delay_us(2);
+    kprintln!("[clk] cci raised from {} to {} kHz", c.hz / 1_000, cci().map_or(0, |c| c.hz) / 1_000);
 }
 
 /// Measure the live watchdog clock against the architectural counter. PCLK_WDT follows
@@ -556,6 +579,13 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
         }
     }
 
+    raise_interconnect_clock();
+
+    // What the CPUs, memory, interconnect and GPU run from after the step above. Reads only.
+    for c in Cru::new(soc_mmio()).clock_sources() {
+        kprintln!("[clk] {} {} {} kHz (clksel={:#x})", c.name, c.parent, c.hz / 1_000, c.clksel);
+    }
+
     if rk808_ok {
         let mut i2c = I2c::new(soc_mmio(), I2C0_BASE);
         let secs = rk808_rtc::read_utc_secs(&mut i2c).ok();
@@ -623,7 +653,7 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
             // Without a carve-out the heap backs it, capped to one allocation it can make.
             let size = heap_ram_store_bytes(banks.total_bytes()) as usize;
             let kib = if cuts[10].size != 0 { cuts[10].size >> 10 } else { size as u64 >> 10 };
-            match mount_fallback(cuts[10], size, epoch, kernel_pa, network.ota_key.as_ref()) {
+            match mount_fallback(cuts[10], size, epoch, kernel_pa, network.ota_key.map(|text| super::update::derived_ota_key(&text)).as_ref()) {
                 Ok(()) => kprintln!("[store] {}. Using a {} KiB RAM store", why, kib),
                 Err(e) => kprintln!("[store] {}. Could not create RAM store: {:?}", why, e),
             }
@@ -642,6 +672,7 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
     kprintln!("[rk3399] hw_trng: smccc={} mmio={:?} hw_csprng={}",
         psci::smccc_trng_probe(), trng, pal_arm64::hw_csprng_ready());
     if policy.safe_mode { pal_arm64::or_boot_flags(BOOT_FLAG_SAFE_MODE); }
+    super::vepu::start(&dtb, policy.safe_mode);
     BOOT_ALIASES_READY.store(started.iter().flatten().all(|b| b.result.is_err() || b.online), core::sync::atomic::Ordering::Release);
     let args = mm_heap::try_box(OtaBoot { network, policy, epoch, slots: [cuts[7], cuts[8], cuts[9]],
         dtb: DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog, boot_ms, cpu_mc });
@@ -740,10 +771,13 @@ impl usb_store::UsbBlkIo for RegistryUsbBlkIo {
     }
 }
 
-// Only the OTA responder owns the watchdog. Yield between attempts so a writer can finish.
+pub(super) const STORE_RETRY_US: u64 = 1_000;
+
+// Only the OTA responder owns the watchdog. Sleeps between attempts so a writer can finish: the
+// lock itself waits without the deadline that turns a holder which never lets go into a report.
 fn lock_store_kicking() -> SocResult<KMutexGuard<'static, StoreSlot, { rank::KMUTEX_STORAGE }>> {
     let result = Watchdog::new(soc_mmio()).wait_for_store(
-        || STORE.try_lock(), super::pstore_console::faulted, || super::sched_arm64::yield_now());
+        || STORE.try_lock(), super::pstore_console::faulted, || super::dho900_hw::sleep_us(STORE_RETRY_US));
     if matches!(result, Err(SocError::Timeout)) {
         // A stalled holder, not a fault: the crash slot names it a watchdog stop.
         crash_harvest::stage_detail(&CrashDetail::new(CrashArch::Aarch64, CrashReason::Watchdog,
@@ -889,7 +923,10 @@ fn mount_usb_store(usb: Vec<UsbBlkDeviceInfo>) -> Option<alloc::string::String> 
         let device = usb_store::UsbMscBlockDevice::open_partition(RegistryUsbBlkIo(info.dev_id), info.blocks,
             boot_control::DHO900_USB_STORE_TYPE_GUID, info.flags & USB_BLK_WRITE_PROTECTED == 0);
         match device.and_then(|dev| mount_boot_device(StoreDev::UsbMsc(dev))) {
-            Ok(msg) => return Some(msg),
+            Ok(msg) => {
+                registry::mark_store_device::<dwc3_usb::Arm64UsbPlatform>(info.dev_id);
+                return Some(msg);
+            }
             Err(e) => kprintln!("[store] USB device {}: {:?}", info.dev_id, e),
         }
     }

@@ -49,7 +49,7 @@ impl<'a> Lcx<'a> {
         let InstanceKind::Item(d) = instance.def else { return None };
         let def = u.prog.def(d);
         if def.krate != u.core_crate || u.prog.prelude_crate != Some(u.core_crate)
-            || def.kind != DefKind::AssocFn || self.const_init || self.coro.is_some() || self.defer_moves.is_some() { return None; }
+            || def.kind != DefKind::AssocFn || self.const_init || self.coro.is_some() || self.rare.as_ref().is_some_and(|r| r.defer_moves.is_some()) { return None; }
         let TyKind::Closure(file, ce, ca) = self.kind(expected) else { return None };
         let expr = strip_paren(self.ast(), arg);
         if file != self.b.file || ce != expr.0 || self.body_ty(expr) != expected
@@ -176,16 +176,16 @@ impl<'a> Lcx<'a> {
     /// Branch to a value-producing scope (try block or inlined closure)
     /// after saving the result outside the scopes being left.
     fn exit_value_scope(&mut self, i: usize, value: Val) {
-        let (place, ty) = self.loops[i].result.clone().unwrap();
+        let (place, ty) = self.scratch.loops[i].result.clone().unwrap();
         self.write_place(&place, ty, value);
-        let scope = &self.loops[i];
+        let scope = &self.scratch.loops[i];
         let (depth, temps, brk) = (scope.scope_depth, scope.temps_depth, scope.brk);
         self.exit_scopes(depth, temps);
         self.goto(brk);
     }
 
     pub(super) fn return_from_body(&mut self, v: Val, ty: TyId) {
-        if let Some(i) = self.loops.iter().rposition(|l| l.label == Some(CLOSURE_RETURN)) {
+        if let Some(i) = self.scratch.loops.iter().rposition(|l| l.label == Some(CLOSURE_RETURN)) {
             self.exit_value_scope(i, v);
         } else {
             self.ret_val_early(v, ty);
@@ -202,8 +202,8 @@ impl<'a> Lcx<'a> {
         let ret = literal.ret;
         let result = self.result_place(ret);
         let end = self.f.block();
-        let mark = self.stmt_temps.len();
-        let depth = self.scope_marks.len();
+        let mark = self.scratch.stmt_temps.len();
+        let depth = self.scratch.scope_marks.len();
         let saved = (self.ret_ty, self.pos, self.overflow_checks, self.caller_loc.take(),
             self.closure_of.replace(literal.expr.0), self.cond_rescope.take(), self.decl_follow.take());
         self.ret_ty = ret;
@@ -211,7 +211,7 @@ impl<'a> Lcx<'a> {
             self.u.prog.file_crate.get(self.b.file as usize).and_then(|&k| self.u.prog.crates.get(k as usize))
                 .is_some_and(|c| c.cfg.holds("overflow_checks"))
         };
-        self.loops.push(LoopCx { label: Some(CLOSURE_RETURN), brk: end, cont: end,
+        self.push_loop(LoopCx { label: Some(CLOSURE_RETURN), brk: end, cont: end,
             result: Some((result.clone(), ret)), scope_depth: depth, temps_depth: mark });
         self.push_scope();
         for (p, (v, t)) in ast.list(row.params).iter().zip(values) {
@@ -227,7 +227,7 @@ impl<'a> Lcx<'a> {
         self.drop_stmt_temps_from(mark);
         if !self.cur_unreachable() { self.write_place(&result, ret, v); }
         self.pop_scope();
-        self.loops.pop();
+        self.scratch.loops.pop();
         self.goto(end);
         self.switch(end);
         (self.ret_ty, self.pos, self.overflow_checks, self.caller_loc,
@@ -326,7 +326,7 @@ impl<'a> Lcx<'a> {
             }
         }
         let self_t = self.u.tcx.tys.intern(TyKind::Ref(true, iter, crate::types::RegionId::ERASED));
-        let r = self.emit_instance(instance.clone(), vec![(Val::L(SmallVRegs::single(addr)), self_t)], option);
+        let r = self.emit_instance(*instance, vec![(Val::L(SmallVRegs::single(addr)), self_t)], option);
         let rpl = self.val_to_place(r);
         let opl = Place::Mem(self.place_addr(&rpl, option), 0);
         let some = self.variant_index(option, LangItem::OptionSome);
@@ -355,11 +355,7 @@ impl<'a> Lcx<'a> {
                 && u.tcx.tys.list(params).iter().all(|t| super::mono_fold::covered_by_caller(u, &self.b.args, *t)) => {
                 let p = self.to_leaves(value.clone(), ty)[0];
                 let fields = &self.layout(src).fields;
-                let data = self.f.vreg(Cls::I);
-                let len = self.f.vreg(Cls::I);
-                self.emit(Inst::Load(self.pmem(), data, p, fields[0] as i32));
-                self.emit(Inst::Load(self.pmem(), len, p, fields[2] as i32));
-                (data, len)
+                (self.load_vec_word(p, fields, 0), self.load_vec_word(p, fields, 2))
             }
             _ => return None,
         };
@@ -500,23 +496,23 @@ impl<'a> Lcx<'a> {
 
     /// `for p in it` over an Iterator: `loop { match it.next() { Some(p) => body, None => break } }`.
     pub(super) fn lower_for_iterator(&mut self, p: PatId, it: ExprId, b: BlockId, l: Option<(u32, u32)>) {
-        let (next, nargs) = self.b.for_next.get(&it.0).cloned().unwrap();
-        let nargs = self.mono_list(nargs);
-        let (into, iargs, iter_t) = self.b.for_into[&it.0].clone();
-        let iargs = self.mono_list(iargs);
+        let (next, nargs) = self.b.for_next[&it.0];
+        let nargs = self.mono_args(nargs);
+        let (into, iargs, iter_t) = self.b.for_into[&it.0];
+        let iargs = self.mono_args(iargs);
         let iter_t = self.monomorphize(iter_t);
         let head_t = self.body_ty(it);
         let head_v = self.lower_expr(it);
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), into, &iargs);
+        let instance = self.resolve_instance_list(into, iargs);
 
         let iter_v = self.borrowed_iter(&instance, &head_v, head_t, iter_t)
             .unwrap_or_else(|| self.emit_instance(instance, vec![(head_v, head_t)], iter_t));
         // the iterator lives in memory for the loop (next takes &mut self)
         let pl = self.val_to_place(iter_v);
         let iter_addr = self.place_addr(&pl, iter_t);
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), next, &nargs);
+        let instance = self.resolve_instance_list(next, nargs);
 
-        let opt_t = self.iterator_option(next, &nargs);
+        let opt_t = self.iterator_option(next, self.u.tcx.tys.list(nargs));
         let head = self.f.block();
         let exit = self.f.block();
         self.goto(head);
@@ -525,21 +521,21 @@ impl<'a> Lcx<'a> {
         // the iterator is a temporary of the loop: an early exit out of the loop (return, `?`,
         // a break to an outer loop) drops it too (Reference destructors.scope: the `for`
         // iterator lives for the whole loop)
-        let iter_temp = self.stmt_temps.len();
-        self.stmt_temps.push((iter_addr, iter_t, None));
+        let iter_temp = self.scratch.stmt_temps.len();
+        self.scratch.stmt_temps.push((iter_addr, iter_t, None));
         self.push_scope();
         if !matches!(self.ast().pat(p), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.needs_drop_glue(ft) {
             // `for _ in ..` / `for (a, _) in ..`: the item lives to the end of the iteration
-            let top = self.scope_marks.len() - 1;
+            let top = self.scratch.scope_marks.len() - 1;
             self.bind_pat_owned(p, v, ft, top);
         } else {
             self.bind_pat(p, v, ft);
         }
-        self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: self.scope_marks.len() - 1, temps_depth: self.stmt_temps.len() });
+        self.push_loop(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: self.scratch.scope_marks.len() - 1, temps_depth: self.scratch.stmt_temps.len() });
         self.lower_block_tscope(b);
-        self.loops.pop();
+        self.scratch.loops.pop();
         self.pop_scope();
-        self.stmt_temps.truncate(iter_temp);
+        self.scratch.stmt_temps.truncate(iter_temp);
         self.back_edge(head);
         self.switch(exit);
         // the iterator itself is dropped after the loop
@@ -577,15 +573,12 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_try(&mut self, e: ExprId, x: ExprId, t: TyId) -> Val {
         let xt = self.body_ty(x);
         let v = self.lower_expr(x);
-        let (branch, args, flow) = self.b.try_branch[&e.0].clone();
-        let args = self.mono_list(args);
-        let env = crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog);
-        let branch = Instance::expect_resolve(&self.u.tcx, &self.u.prog, env.clone(), branch, &args);
-        let (fd, args) = self.b.try_from_residual[&e.0].clone();
-        let args = self.mono_list(args);
-        let residual = Instance::expect_resolve(&self.u.tcx, &self.u.prog, env, fd, &args);
-        let scope = self.loops.iter().rposition(|l| l.label.is_some_and(|x| x.0 == TRY_SCOPE));
-        let target = scope.map_or(self.ret_ty, |i| self.loops[i].result.as_ref().unwrap().1);
+        let (branch, args, flow) = self.b.try_branch[&e.0];
+        let branch = self.resolve_instance_list(branch, self.mono_args(args));
+        let (fd, args) = self.b.try_from_residual[&e.0];
+        let residual = self.resolve_instance_list(fd, self.mono_args(args));
+        let scope = self.scratch.loops.iter().rposition(|l| l.label.is_some_and(|x| x.0 == TRY_SCOPE));
+        let target = scope.map_or(self.ret_ty, |i| self.scratch.loops[i].result.as_ref().unwrap().1);
         let direct = self.core_try(&branch, &residual, xt, target);
         let (v, flow, success, failure) = if let Some((ok, err, _)) = &direct {
             (v, xt, *ok, *err)
@@ -632,15 +625,14 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_try_block(&mut self, e: ExprId, b: BlockId, t: TyId) -> Val {
         let brk = self.f.block();
         let res = self.result_place(t);
-        self.loops.push(LoopCx { label: Some((TRY_SCOPE, 0)), brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
+        self.push_loop(LoopCx { label: Some((TRY_SCOPE, 0)), brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scratch.scope_marks.len(), temps_depth: self.scratch.stmt_temps.len() });
         let v = self.lower_block(b);
-        self.loops.pop();
+        self.scratch.loops.pop();
         if self.dead_blk != Some(self.cur) && !self.cur_unreachable() {
-            let (fd, args, output) = self.b.try_branch[&e.0].clone();
-            let args = self.mono_list(args);
+            let (fd, args, output) = self.b.try_branch[&e.0];
+            let args = self.mono_args(args);
             let output = self.monomorphize(output);
-            let env = crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog);
-            let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, env, fd, &args);
+            let instance = self.resolve_instance_list(fd, args);
             let r = self.emit_instance(instance, vec![(v, output)], t);
             self.write_place(&res, t, r);
         }
@@ -725,7 +717,7 @@ impl<'a> Lcx<'a> {
     /// only equal lengths beyond that, or unknown ones, call `rt_str_eq`.
     pub(super) fn bytes_eq(&mut self, pa: VReg, la: VReg, pb: VReg, lb: VReg) -> VReg {
         let (ka, kb) = {
-            let insts = &self.f.blocks[self.cur as usize].insts;
+            let insts = self.f.blocks.insts(self.cur as usize);
             (const_of(insts, insts.len(), la), const_of(insts, insts.len(), lb))
         };
         let n = match (ka, kb) {
@@ -767,7 +759,8 @@ impl<'a> Lcx<'a> {
             _ => {
                 let rt = self.u.rs.str_eq;
                 let c = self.f.vreg(Cls::I);
-                self.emit(Inst::Call(Callee::Host(rt), vec![pa, la, pb, lb], vec![c]));
+                let call = self.f.ops.call(Callee::Host(rt), [pa, la, pb, lb], [c]);
+                self.emit(call);
                 c
             }
         };
@@ -823,10 +816,10 @@ impl<'a> Lcx<'a> {
                 let mut acc: Option<VReg> = None;
                 for i in 0..a.len().min(b.len()) {
                     let c = self.f.vreg(Cls::I);
-                    if self.f.vregs[a[i].0 as usize] == Cls::I {
+                    if self.f.cls(a[i]) == Cls::I {
                         self.emit(Inst::ICmp(Cond::Eq, false, c, a[i], b[i]));
                     } else {
-                        let f64_ = self.f.vregs[a[i].0 as usize] == Cls::F64;
+                        let f64_ = self.f.cls(a[i]) == Cls::F64;
                         self.emit(Inst::FCmp(Cond::Eq, f64_, c, a[i], b[i]));
                     }
                     acc = Some(match acc {
@@ -854,26 +847,27 @@ impl<'a> Lcx<'a> {
         match &ast.expr(c).kind() {
             ExprKind::Let(p, x) => {
                 self.want_mut = self.pat_binds_mut_ref(*p);
-                let m0 = self.stmt_temps.len();
+                let m0 = self.scratch.stmt_temps.len();
                 let rescope = self.cond_rescope.take();
                 let (place, pt, root, temp) = self.scrutinee(*x);
                 self.cond_rescope = rescope;
                 self.want_mut = false;
                 // the scrutinee's temporaries exist only on paths through this `let` (a chain
                 // `a && let x = f()` may skip it): they get drop flags
-                for k in m0..self.stmt_temps.len() {
-                    if self.stmt_temps[k].2.is_none() {
-                        let fl = self.f.vreg(Cls::I);
-                        self.entry_inits.push(Inst::Iconst(fl, 0));
+                for k in m0..self.scratch.stmt_temps.len() {
+                    if self.scratch.stmt_temps[k].2.is_none() {
+                        let (ta, tt, _) = self.scratch.stmt_temps[k];
+                        let fl = self.new_drop_flag(|| FlagOf::Temp(ta, tt));
                         self.emit(Inst::Iconst(fl, 1));
-                        self.stmt_temps[k].2 = Some(fl);
+                        self.scratch.stmt_temps[k].2 = Some(fl);
                     }
                 }
                 // edition 2024: they belong to the `if let`'s scope, declared before this let's
                 // bindings (dropped after them, before the earlier lets' bindings)
                 let bind_pos = rescope.map(|d| self.scope_local_range(d).len());
                 if let Some(d) = rescope {
-                    let ts = self.stmt_temps.split_off(m0.min(self.stmt_temps.len()));
+                    let temps = &mut self.scratch.stmt_temps;
+                    let ts = temps.split_off(m0.min(temps.len()));
                     for x in ts {
                         self.push_scope_temp(d, x);
                     }
@@ -893,7 +887,7 @@ impl<'a> Lcx<'a> {
                     let (a, tt) = (tp.addr, tp.ty);
                     match (rescope, bind_pos) {
                         (Some(d), Some(pos)) => self.push_scope_temp_at(d, (a, tt, Some(fl)), pos),
-                        _ => self.stmt_temps.push((a, tt, Some(fl))),
+                        _ => self.scratch.stmt_temps.push((a, tt, Some(fl))),
                     }
                 }
                 self.goto(t);
@@ -918,7 +912,7 @@ impl<'a> Lcx<'a> {
             _ => {
                 // a condition is a terminating scope: its temporaries (`c.borrow().len() == 0`)
                 // are dropped before either branch runs
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 let ct = self.body_ty(c);
                 let rescope = self.cond_rescope.take();
                 let v = self.lower_expr(c);
@@ -995,15 +989,14 @@ impl<'a> Lcx<'a> {
                 self.rvalue_rooted(*x)
             }
             ExprKind::Paren(x) => self.rvalue_rooted(*x),
-            // `*tmp` of a temporary Box whose contents need drop is lowered as the owned contents
-            // (the allocation freed at once, see lower_expr): a value like any rvalue
-            ExprKind::Unary(UnOp::Deref, x) => self.temp_box_deref(*x),
+            // a Box's contents are owned by the value holding it
+            ExprKind::Unary(UnOp::Deref, x) => self.box_inner(self.body_ty(*x)).is_some() && self.rvalue_rooted(*x),
             _ => !self.is_place_expr(e),
         }
     }
 
-    /// A field projection of a value expression (`mk().0`, `three().1.0`, `(*tmp_box).a`; no
-    /// autoderef): the value expression and the field path into it. rustc expr_as_place
+    /// A projection of a value expression through fields and Boxes (`mk().0`, `three().1.0`,
+    /// `*pair().0`, `mk_box().a`): the value expression and the path into it. rustc expr_as_place
     /// (rustc_mir_build/src/builder/expr/as_place.rs): the projection's base is not a place, so
     /// it becomes one temporary (as_temp, with its temporary scope) and the projection is a
     /// place inside it -- moves out of it are move paths of that temporary.
@@ -1011,20 +1004,30 @@ impl<'a> Lcx<'a> {
         match &self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.rvalue_proj(*x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
-                let x = *x;
-                let (0, fi) = *self.b.field_idx.get(&e.0)? else { return None };
-                let (root, mut path) = match self.rvalue_proj(x) {
-                    Some(v) => v,
-                    // the base is the value expression (a call, a literal, `*tmp_box`; or a
-                    // projection through an autoderef, lowered as a value of its own)
-                    None if self.rvalue_rooted(x) => (x, Vec::new()),
-                    None => return None,
-                };
+                let (derefs, fi) = *self.b.field_idx.get(&e.0)?;
+                let (root, mut path) = self.rvalue_proj_base(*x, derefs as usize)?;
                 path.push((0, fi));
                 Some((root, path))
             }
+            ExprKind::Unary(UnOp::Deref, x) => self.rvalue_proj_base(*x, 1),
             _ => None,
         }
+    }
+
+    /// The rvalue_proj of `x` (itself, when it is the value expression) through `boxes` Boxes of
+    /// sized contents: a deref of anything else is a place the expression does not own.
+    fn rvalue_proj_base(&mut self, x: ExprId, boxes: usize) -> Option<(ExprId, Vec<(u32, u32)>)> {
+        let mut t = self.body_ty(x);
+        for _ in 0..boxes {
+            t = self.box_inner(t).filter(|&inner| !self.unsized_ty(inner))?;
+        }
+        let (root, mut path) = match self.rvalue_proj(x) {
+            Some(v) => v,
+            None if !self.is_place_expr(x) => (x, Vec::new()),
+            None => return None,
+        };
+        path.extend((0..boxes).map(|_| (BOX_STEP, 0)));
+        Some((root, path))
     }
 
     /// Lowers the value expression `root` of an rvalue_proj into a temporary with a drop flag
@@ -1041,11 +1044,16 @@ impl<'a> Lcx<'a> {
         self.want_mut = saved;
         let pl = self.val_to_place(v);
         let a = self.place_addr(&pl, rt);
-        let f = self.f.vreg(Cls::I);
-        self.entry_inits.push(Inst::Iconst(f, 0));
+        let f = self.new_drop_flag(|| FlagOf::Temp(a, rt));
         self.emit(Inst::Iconst(f, 1));
         let (mut pl, mut pt) = (Place::Mem(a, 0), rt);
-        for &(_, fi) in path {
+        for &(step, fi) in path {
+            if step == BOX_STEP {
+                let inner = self.box_inner(pt).expect("a Box step of a Box");
+                let v = self.read_place(&pl, pt);
+                (pl, pt) = (Place::Mem(self.pointer_leaves(v, pt, inner)[0], 0), inner);
+                continue;
+            }
             crate::boundary::note_field(self.u, self.b.def, &self.b.args, pt, fi);
             if !self.u.provided.is_empty() {
                 self.check_provided_field(pt);
@@ -1053,6 +1061,19 @@ impl<'a> Lcx<'a> {
             (pl, pt) = self.project(&pl, pt, 0, fi);
         }
         (a, rt, f, pl, pt)
+    }
+
+    /// Moves the value of `e`, a projection of a value expression, out of its temporary, which the
+    /// statement owns: the rest of it drops at the statement's end (rustc: a move path for the
+    /// projection, the temporary's drop elaborated around it; `three().1.0` is one temporary,
+    /// `three()`, and one move path in it). None when `e` is no such projection.
+    pub(super) fn move_out_of_temp(&mut self, e: ExprId) -> Option<Val> {
+        let (root, path) = self.rvalue_proj(e)?;
+        let (a, rt, f, pl, pt) = self.lower_rvalue_proj(root, &path);
+        let v = self.read_place(&pl, pt);
+        self.moved_temp_part(f, &path);
+        self.scratch.stmt_temps.push((a, rt, Some(f)));
+        Some(v)
     }
 
     /// `*x` moves the contents out of a temporary Box (x a value expression of type Box<T>, T
@@ -1064,27 +1085,6 @@ impl<'a> Lcx<'a> {
         match self.box_inner(self.body_ty(x)) {
             Some(inner) => self.needs_drop_glue(inner),
             None => false,
-        }
-    }
-
-    /// A struct update base that names memory the update does not own: a place reached through a
-    /// reference or raw pointer (`..*self`, `..self.layout`, `..v[i]`) or a static. Its remaining
-    /// fields are copied out (typeck requires them Copy: moving out of a borrow is E0507) and nothing
-    /// of it is dropped; only a value expression's temporary owns what the update leaves behind.
-    pub(super) fn base_is_borrowed_place(&self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind() {
-            ExprKind::Paren(x) => self.base_is_borrowed_place(*x),
-            ExprKind::Path(_) => self.is_place_expr(e),
-            ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
-                // auto-deref through a reference makes the projection a borrowed place
-                let derefs = self.b.field_idx.get(&e.0).map_or(0, |&(d, _)| d);
-                (derefs > 0 && self.box_inner(self.body_ty(*x)).is_none()) || self.base_is_borrowed_place(*x)
-            }
-            // `v[i]` through the Index trait is `*v.index(i)`: borrowed; an array's element is part of the array
-            ExprKind::Index(x, _) => self.base_is_borrowed_place(*x) || !matches!(self.kind_ref(self.body_ty(*x)), TyKind::Array(..)),
-            // `*r` of a reference or pointer: borrowed; `*b` of a Box temporary owns its contents
-            ExprKind::Unary(UnOp::Deref, x) => self.box_inner(self.body_ty(*x)).is_none() || self.base_is_borrowed_place(*x),
-            _ => false,
         }
     }
 
@@ -1114,7 +1114,7 @@ impl<'a> Lcx<'a> {
         // Ordinary lowering only follows reaching definitions within this
         // block, stopping at the first write even when it cannot fold it.
         // The check walk can additionally use single-write entry values.
-        fn value(insts: &[Inst], entry: &[Inst], writes: Option<&dyn Fn(VReg) -> u32>, used: &mut Vec<VReg>, v: VReg, depth: u32) -> Option<i128> {
+        fn value(ops: &OpPool, insts: &[Inst], entry: &[Inst], writes: Option<&dyn Fn(VReg) -> u32>, used: &mut Vec<VReg>, v: VReg, depth: u32) -> Option<i128> {
             if depth > 8 { return None; }
             if let Some(writes) = writes {
                 if writes(v) != 1 { return None; }
@@ -1122,14 +1122,14 @@ impl<'a> Lcx<'a> {
             }
             let at = insts.iter().rposition(|i| {
                 let mut found = false;
-                i.defs(|d| found |= d == v);
+                i.defs(ops, |d| found |= d == v);
                 found
             });
             let Some(at) = at else {
                 if entry.is_empty() { return None; }
-                return value(entry, &[], writes, used, v, depth);
+                return value(ops, entry, &[], writes, used, v, depth);
             };
-            let mut operand = |r| value(&insts[..at], entry, writes, used, r, depth + 1);
+            let mut operand = |r| value(ops, &insts[..at], entry, writes, used, r, depth + 1);
             match &insts[at] {
                 Inst::Iconst(_, k) => Some(*k as i128),
                 Inst::Mov(_, a) => operand(*a),
@@ -1144,10 +1144,10 @@ impl<'a> Lcx<'a> {
         }
         let mut used = Vec::new();
         let k = if self.fold {
-            let writes = |v| rir_writes(&self.f, &self.entry_inits, v);
-            value(&blk.insts, &self.entry_inits, Some(&writes), &mut used, c, 0)
+            let writes = |v| rir_writes(&self.f, &self.scratch.entry_inits, v);
+            value(&self.f.ops, &blk.insts, &self.scratch.entry_inits, Some(&writes), &mut used, c, 0)
         } else {
-            value(&blk.insts, &[], None, &mut used, c, 0)
+            value(&self.f.ops, &blk.insts, &[], None, &mut used, c, 0)
         };
         let known = k.map(|k| (k != 0) != swapped);
         if let Some(taken) = known {
@@ -1155,7 +1155,7 @@ impl<'a> Lcx<'a> {
             // last operand does not rule out an earlier short-circuit edge to
             // the arm we would discard (`runtime && true`, for example).
             let discarded = if taken { eb } else { tb };
-            if self.f.blocks.iter().enumerate().any(|(i, block)| i != b as usize && block.term.succs().any(|s| s == discarded)) {
+            if self.f.blocks.iter().enumerate().any(|(i, block)| i != b as usize && block.term.succs(&self.f.ops).any(|s| s == discarded)) {
                 return None;
             }
         }
@@ -1172,7 +1172,7 @@ impl<'a> Lcx<'a> {
         // destructors.md: the bindings of an if-let condition are dropped after the block;
         // `if let Some(g) = cell.try_borrow().ok() { .. }` releases g there)
         let let_scope = self.cond_has_let(c);
-        let depth = self.scope_marks.len();
+        let depth = self.scratch.scope_marks.len();
         if let_scope {
             self.push_scope();
         }
@@ -1195,7 +1195,7 @@ impl<'a> Lcx<'a> {
         self.switch(tb);
         // the body of an `if` and its `else` block are temporary scopes (Reference
         // destructors.scope.temporary: "The body of an if ... expression", "The else block")
-        let mark = self.stmt_temps.len();
+        let mark = self.scratch.stmt_temps.len();
         if known == Some(false) {
             self.term(Term::Unreachable);
             self.dead();
@@ -1223,7 +1223,7 @@ impl<'a> Lcx<'a> {
             self.term(Term::Unreachable);
             self.dead();
         } else if let Some(x) = els {
-            let mark = self.stmt_temps.len();
+            let mark = self.scratch.stmt_temps.len();
             let v = self.lower_expr_coerced(x, t);
             if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                 self.write_place(&res, t, v);
@@ -1255,12 +1255,12 @@ impl<'a> Lcx<'a> {
         let (place, pt, root, temp) = self.scrutinee(x);
         self.want_mut = false;
         if let (Some(MatchRoot::Temp(fl)), Some(tp)) = (root, &temp) {
-            self.stmt_temps.push((tp.addr, tp.ty, Some(fl)));
+            self.scratch.stmt_temps.push((tp.addr, tp.ty, Some(fl)));
         }
         let ok = self.f.block();
         let fail = self.f.block();
         if let Some(p) = pat {
-            let gmark = self.stmt_temps.len();
+            let gmark = self.scratch.stmt_temps.len();
             let combos = if guard.is_some() { self.or_combos(p, 1024) } else { None };
             self.enter_arm(x, p, guard, combos, true, &place, pt, root, &temp, fail, gmark);
             self.drop_stmt_temps_from(gmark);
@@ -1300,10 +1300,9 @@ impl<'a> Lcx<'a> {
                 // dropped after the match
                 let a = self.place_addr(&place, xt);
                 place = Place::Mem(a, 0);
-                let f = self.f.vreg(Cls::I);
+                let f = self.new_drop_flag(|| FlagOf::Temp(a, xt));
                 // clear on every path: a guard lowered once per or-candidate registers one
                 // such temporary per candidate, and only the paths that ran it set its flag
-                self.entry_inits.push(Inst::Iconst(f, 0));
                 self.emit(Inst::Iconst(f, 1));
                 root = Some(MatchRoot::Temp(f));
                 return (place, xt, root, Some(ScrutTemp { addr: a, ty: xt, path: Vec::new() }));
@@ -1326,7 +1325,7 @@ impl<'a> Lcx<'a> {
             // failing guard tries the next alternative, then the next arm, with the
             // scrutinee untouched
             let body = self.f.block();
-            let arm_depth = self.scope_marks.len();
+            let arm_depth = self.scratch.scope_marks.len();
             self.push_scope();
             let mut lis = Vec::new();
             self.pat_binding_locals(pat, &mut lis);
@@ -1354,23 +1353,23 @@ impl<'a> Lcx<'a> {
             let n = combos.len();
             for (ci, combo) in combos.into_iter().enumerate() {
                 let alt_fail = if ci + 1 == n { next } else { self.f.block() };
-                self.or_force = combo.into_iter().collect();
+                self.rare_mut().or_force = combo.into_iter().collect();
                 self.test_pat(pat, place, pt, alt_fail);
                 let saved = (self.match_root, self.pat_path.take(), self.match_scrut.replace(x));
                 self.match_root = root;
                 self.pat_path = self.root_path(x, root, temp);
-                self.defer_moves = Some(Vec::new());
+                self.rare_mut().defer_moves = Some(Vec::new());
                 self.bind_pat_place(pat, place, pt);
-                let pend = self.defer_moves.take().unwrap_or_default();
+                let pend = self.rare_mut().defer_moves.take().unwrap_or_default();
                 self.match_root = saved.0;
                 self.pat_path = saved.1;
                 self.match_scrut = saved.2;
-                self.or_force.clear();
+                self.rare_mut().or_force.clear();
                 let gok = self.f.block();
                 let gfail = self.f.block();
                 // a guard is a temporary scope: its `let` scrutinee temporaries drop with its
                 // bindings, in creation order
-                let saved_rescope = self.cond_rescope.replace(self.scope_marks.len() - 1);
+                let saved_rescope = self.cond_rescope.replace(self.scratch.scope_marks.len() - 1);
                 self.lower_cond(g, gok, gfail);
                 self.cond_rescope = saved_rescope;
                 // (an if-let guard's temporaries: dropped when it fails, else at the
@@ -1401,7 +1400,7 @@ impl<'a> Lcx<'a> {
             if test {
                 self.test_pat(pat, place, pt, next);
             }
-            let arm_depth = self.scope_marks.len();
+            let arm_depth = self.scratch.scope_marks.len();
             self.push_scope();
             let saved = (self.match_root, self.pat_path.take(), self.match_scrut.replace(x));
             self.match_root = root;
@@ -1418,7 +1417,7 @@ impl<'a> Lcx<'a> {
             if let Some(g) = guard {
                 let body = self.f.block();
                 let gfail = self.f.block();
-                let saved_rescope = self.cond_rescope.replace(self.scope_marks.len() - 1);
+                let saved_rescope = self.cond_rescope.replace(self.scratch.scope_marks.len() - 1);
                 self.lower_cond(g, body, gfail);
                 self.cond_rescope = saved_rescope;
                 self.switch(gfail);
@@ -1504,7 +1503,7 @@ impl<'a> Lcx<'a> {
         // locals for a pre-2024 tail `match` -- and when a panic unwinds out of an arm; parts
         // moved out clear its flag
         if let (Some(MatchRoot::Temp(fl)), Some(tp)) = (root, &temp) {
-            self.stmt_temps.push((tp.addr, tp.ty, Some(fl)));
+            self.scratch.stmt_temps.push((tp.addr, tp.ty, Some(fl)));
         }
         let join = self.f.block();
         let res = self.result_place(t);
@@ -1562,9 +1561,9 @@ impl<'a> Lcx<'a> {
                 }
             }
             // the guard's temporaries (if-let guards) belong to the arm
-            let gmark = self.stmt_temps.len();
+            let gmark = self.scratch.stmt_temps.len();
             self.enter_arm(x, arm.pat, arm.guard.get(), combos[k].clone(), !tree_mode, &place, pt, root, &temp, next, gmark);
-            let mark = self.stmt_temps.len();
+            let mark = self.scratch.stmt_temps.len();
             let v = self.lower_expr_coerced(arm.body, t);
             // (an arm that diverged, `return` or a `!` call, leaves no value to store)
             if !self.is_never(t) && self.dead_blk != Some(self.cur) {
@@ -1614,13 +1613,15 @@ impl<'a> Lcx<'a> {
     pub(super) fn promoted_steps(&mut self, begin: bool) {
         let (name, addr) = if begin { ("const_fuel_promoted", const_fuel_promoted_addr()) } else { ("const_fuel_promoted_end", const_fuel_promoted_end_addr()) };
         let rt = self.u.syms.intern(crate::syms::SymKind::Rt(name), addr);
-        self.emit(Inst::Call(Callee::Host(rt), Vec::new(), Vec::new()));
+        let call = self.f.ops.call(Callee::Host(rt), [], []);
+        self.emit(call);
     }
 
     pub(super) fn back_edge(&mut self, head: u32) {
         if self.ctfe_steps {
             let rt = self.u.syms.intern(crate::syms::SymKind::Rt("const_fuel"), const_fuel_addr());
-            self.emit(Inst::Call(Callee::Host(rt), Vec::new(), Vec::new()));
+            let call = self.f.ops.call(Callee::Host(rt), [], []);
+            self.emit(call);
         }
         self.goto(head);
     }

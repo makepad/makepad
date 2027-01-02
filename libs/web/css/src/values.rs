@@ -248,7 +248,8 @@ impl RelativeUnit {
     }
 }
 
-pub(crate) fn absolute_px(value: f64, unit: &str) -> Option<f64> {
+/// Convert an absolute length in a canonical lowercase unit to CSS pixels.
+pub fn absolute_px(value: f64, unit: &str) -> Option<f64> {
     Some(match unit {
         "px" => value,
         "in" => value * 96.0,
@@ -261,7 +262,8 @@ pub(crate) fn absolute_px(value: f64, unit: &str) -> Option<f64> {
     })
 }
 
-pub(crate) fn unit_to_px(v: f32, unit: &str, ctx: &LengthCtx) -> Option<f32> {
+/// Resolve one CSS length dimension in the supplied element and viewport context.
+pub fn unit_to_px(v: f32, unit: &str, ctx: &LengthCtx) -> Option<f32> {
     unit_to_px_f64(f64::from(v), unit, ctx).map(|px| px as f32)
 }
 
@@ -391,7 +393,7 @@ pub(crate) fn env_value(name: &str) -> Option<Token> {
     let known = name.strip_prefix("safe-area-inset-").is_some_and(side)
         || name.strip_prefix("safe-area-max-inset-").is_some_and(side)
         || name.strip_prefix("keyboard-inset-").is_some_and(|rest| side(rest) || matches!(rest, "width" | "height"));
-    known.then(|| Token::Dimension { value: 0.0, unit: "px".to_string(), is_integer: true, has_sign: false })
+    known.then(|| Token::Dimension { value: 0.0, unit: "px".into(), is_integer: true, has_sign: false })
 }
 
 /// The longest value a substitution may produce. Each level of `--b: var(--a) var(--a)`

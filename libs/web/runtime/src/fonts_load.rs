@@ -11,7 +11,7 @@ enum FontScope<'a> {
 
 /// A `src` list in authored order. Each URL resolves against `base` with its request modifiers (CSS
 /// Values 5 §4.5.4) and, when an external sheet names it, that sheet as its referrer.
-pub(super) fn candidates(requests: &[css::FontSrcRequest], base: &Url, referrers: &HashMap<String, Url>) -> FontFaceSource {
+pub(super) fn candidates(requests: &[css::FontSrcRequest], base: &Url, referrers: &crate::page::UrlReferrers) -> FontFaceSource {
     let candidates = requests
         .iter()
         .filter_map(|r| {
@@ -235,7 +235,10 @@ impl WebHost {
             let base_key = format!("{}\u{0}{}\u{0}{}", key.1, mods.join("\u{1}"), extra.key());
             let css_key = (key.0, base_key);
             let mut face = if let Some(pos) = by_key.get_mut(&css_key).and_then(VecDeque::pop_front) {
-                existing[pos].take().unwrap()
+                let mut f = existing[pos].take().unwrap();
+                // The sheet that names it now is the referrer of a load still to come.
+                if f.status == Unloaded && !f.fetch_active { f.source = candidates(&requests, &key.1, &self.page.sheet_url_referrers); }
+                f
             } else {
                 let source = candidates(&requests, &key.1, &self.page.sheet_url_referrers);
                 let mut f = FontFaceRecord::new(self.fresh_id(), &css_key.0, source);
@@ -725,4 +728,39 @@ fn incremental_font_selection_uses_the_slot_for_assigned_text() {
     run(&mut p, "document.getElementById('host').firstChild.data='A'; document.body.offsetHeight");
     assert!(started(&p, "inner"));
     assert!(!started(&p, "outer"));
+}
+
+/// A face that has not loaded asks with the sheet that names it now as its referrer.
+#[test]
+fn an_unloaded_face_follows_the_shadow_sheet_that_names_it() {
+    use crate::{PageSession, RuntimeConfig};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, Size};
+    let mut transport = makepad_web_net::MockTransport::default();
+    for name in ["a", "b"] {
+        let mut response = makepad_web_net::RawHttpResponse::new(200, b"@font-face{font-family:g;src:url(/g.woff)}".to_vec());
+        response.headers.push(("Content-Type".into(), "text/css".into()));
+        transport.insert("GET", &Url::parse(&format!("https://example.test/{name}.css")).unwrap(), response);
+    }
+    let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), transport);
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(), html: "<!doctype html><div id=host></div>".into() }, &mut FixedTextMeasurer);
+    let mut ids = Vec::new();
+    for (name, script) in [("a", "host.attachShadow({mode:'open'}).innerHTML = '<link rel=stylesheet href=/a.css>'"),
+        ("b", "host.shadowRoot.innerHTML = '<link rel=stylesheet href=/b.css>'")] {
+        page.handle_command(PageCommand::EvalJs { id: 1, source: script.into() }, &mut FixedTextMeasurer);
+        page.poll_until_idle(&mut FixedTextMeasurer, std::time::Duration::from_secs(2));
+        page.host.sync_css_faces();
+        let face = page.host.fonts.faces.iter().find(|f| f.css_connected).unwrap();
+        let (_, request) = face.candidate_request().unwrap();
+        assert!(face.status == Unloaded);
+        assert_eq!(request.referrer_url.as_ref().map(ToString::to_string), Some(format!("https://example.test/{name}.css")));
+        ids.push(face.id);
+    }
+    // Swapped within one turn, with both sheets there, the face is the same one.
+    page.host.page.sheet_url_referrers = Default::default();
+    page.host.page.sheet_url_referrers.document.insert("https://example.test/g.woff".into(), Url::parse("https://example.test/c.css").unwrap());
+    page.host.fonts.css_viewport = None;
+    page.host.sync_css_faces();
+    let face = page.host.fonts.faces.iter().find(|f| f.css_connected).unwrap();
+    assert_eq!(face.id, ids[1]);
+    assert_eq!(face.candidate_request().unwrap().1.referrer_url.as_ref().unwrap().to_string(), "https://example.test/c.css");
 }

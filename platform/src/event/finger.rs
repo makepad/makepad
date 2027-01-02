@@ -7,7 +7,7 @@ use {
         script::HostGrants,
         event::event::{Event, Hit},
         event::xr::XrHand,
-        makepad_live_id::{live_id, live_id_num, FromLiveId},
+        makepad_live_id::{id, live_id_num, FromLiveId},
         makepad_math::*,
         makepad_micro_serde::*,
         makepad_script::*,
@@ -1004,7 +1004,7 @@ impl CxFingers {
         if self.pending_cancels.iter().any(|e| e.digit_id == digit_id) {
             return;
         }
-        let device = if digit_id == live_id!(mouse).into() {
+        let device = if digit_id == id!(mouse).into() {
             DigitDevice::Mouse { button: MouseButton::PRIMARY }
         } else {
             DigitDevice::Touch { uid: 0 }
@@ -1100,7 +1100,7 @@ impl CxFingers {
     /// container may co-capture a press a child already took, so one press
     /// can have more than one owner.
     fn mouse_captures(&self) -> impl Iterator<Item = &CxDigitCapture> {
-        let digit_id: DigitId = live_id!(mouse).into();
+        let digit_id: DigitId = id!(mouse).into();
         self.captures.iter().filter(move |c| c.digit_id == digit_id)
     }
 
@@ -1157,7 +1157,7 @@ impl CxFingers {
     /// Like [`Self::is_mouse_held_outside`], for a drag scroller: another drag scroller holding
     /// the press doesn't count, since nested scrollers split a drag by axis.
     pub fn is_mouse_held_outside_scrollers(&self, mine: &[Area]) -> bool {
-        let digit_id: DigitId = live_id!(mouse).into();
+        let digit_id: DigitId = id!(mouse).into();
         self.mouse_captures().any(|c| {
             !mine.iter().any(|m| same_owner(*m, c.area)) && !self.is_scroll_drag_holder(digit_id, c.area)
         })
@@ -1167,7 +1167,7 @@ impl CxFingers {
     /// widgets inside it (see [`Self::can_take_over_press`]): those took the press before `area` did, so their
     /// captures, ahead of its own, are inside it. A capture taken after `area`'s still counts.
     pub fn is_mouse_held_outside_drag_scroller(&self, area: Area) -> bool {
-        let digit_id: DigitId = live_id!(mouse).into();
+        let digit_id: DigitId = id!(mouse).into();
         let own = self.captures.iter().position(|c| c.digit_id == digit_id && same_owner(area, c.area));
         self.captures.iter().enumerate().any(|(i, c)| {
             c.digit_id == digit_id
@@ -1303,7 +1303,7 @@ impl CxFingers {
     /// Whether any non-mouse (touch) digit currently holds a capture, including during the
     /// `TouchState::Stop` dispatch before `process_touch_update_end` releases it.
     pub(crate) fn has_touch_capture(&self) -> bool {
-        let mouse: DigitId = live_id!(mouse).into();
+        let mouse: DigitId = id!(mouse).into();
         self.captures.iter().any(|c| c.digit_id != mouse)
     }
 
@@ -1440,7 +1440,7 @@ impl CxFingers {
         match self.first_mouse_button {
             Some((fmb, _)) if fmb == button => {
                 self.first_mouse_button = None;
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
                 self.release_digit(digit_id);
             }
             _ => {}
@@ -1456,7 +1456,7 @@ impl CxFingers {
     /// Mark the current mouse capture pinned. Returns false when there is
     /// no mouse capture to pin (the press was already released).
     pub(crate) fn pin_mouse_capture(&mut self) -> bool {
-        let digit_id = live_id!(mouse).into();
+        let digit_id = id!(mouse).into();
         if let Some(c) = self.captures.iter_mut().find(|c| c.digit_id == digit_id) {
             c.pinned = true;
             true
@@ -1985,8 +1985,8 @@ impl Event {
                 cx.fingers.cancelled.iter().any(|c| c.digit_id == digit && c.area == area).then_some(())?;
                 return Some(Hit::Nothing);
             }
-            Event::MouseMove(e) => (live_id!(mouse).into(), DigitDevice::Mouse { button: MouseButton::PRIMARY }, e.abs, e.time, e.window_id, e.modifiers),
-            Event::MouseUp(e) => (live_id!(mouse).into(), DigitDevice::Mouse { button: e.button }, e.abs, e.time, e.window_id, e.modifiers),
+            Event::MouseMove(e) => (id!(mouse).into(), DigitDevice::Mouse { button: MouseButton::PRIMARY }, e.abs, e.time, e.window_id, e.modifiers),
+            Event::MouseUp(e) => (id!(mouse).into(), DigitDevice::Mouse { button: e.button }, e.abs, e.time, e.window_id, e.modifiers),
             _ => return None,
         };
         let (terminal, capture) = cx.fingers.cancelled_capture(digit_id, area, time, is_cancel_touch)?;
@@ -2430,7 +2430,7 @@ impl Event {
                 if !cx.is_scrolling_allowed_within(&area) {
                     return Hit::Nothing;
                 }
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
 
                 let rect = area.clipped_rect(&cx);
                 if hit_test(e.abs, &rect, &options.margin) {
@@ -2483,7 +2483,7 @@ impl Event {
                     return Hit::Nothing;
                 }
 
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
 
                 let tap_count = cx.fingers.tap_count();
                 let hover_last = cx.fingers.find_hover_area(digit_id);
@@ -2631,7 +2631,7 @@ impl Event {
                 if cx.fingers.has_pinned_capture() {
                     return Hit::Nothing;
                 }
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
 
                 let device = DigitDevice::Mouse { button: e.button };
 
@@ -2699,7 +2699,7 @@ impl Event {
                     return Hit::Nothing;
                 }
 
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
 
                 let device = DigitDevice::Mouse { button: e.button };
                 let tap_count = cx.fingers.tap_count();
@@ -2738,7 +2738,7 @@ impl Event {
                 let device = DigitDevice::Mouse {
                     button: MouseButton::empty(),
                 };
-                let digit_id = live_id!(mouse).into();
+                let digit_id = id!(mouse).into();
                 let rect = area.clipped_rect(&cx);
                 let hover_last = cx.fingers.find_hover_area(digit_id);
                 let handled_area = e.handled.get();
@@ -3699,7 +3699,7 @@ mod lock_nest_tests {
         let mut nest = Nest::new();
         let (inner, outer) = (nest.area(INNER), nest.area(OUTER));
         let cx = &mut nest.cx;
-        let mouse: DigitId = live_id!(mouse).into();
+        let mouse: DigitId = id!(mouse).into();
         cx.fingers.mouse_down(MouseButton::PRIMARY, WindowId(0, 0));
         let down = Event::MouseDown(MouseDownEvent {
             abs: OVER_INNER,

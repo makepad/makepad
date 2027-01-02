@@ -129,12 +129,8 @@ fn fuse_items(nodes: &[FuseNode], outputs: &[Port], imports: &mut crate::AudioIm
             return Err(gerr(format!("two nodes are named `{}`", node.name)));
         }
         let node_err = |error: ShaderError| FuseFailure::Diagnostic(FuseError { node: Some(k), error });
-        let mut toks = lex(node.code).map_err(node_err)?;
-        for t in &mut toks {
-            t.start += base;
-            t.end += base;
-        }
-        let mut items = Parser::new(&toks).items().and_then(|items| imports.resolve(items, bindings.modules)).map_err(|mut e| {
+        let items = parse_at(node.code, Place::At(base)).map_err(node_err)?;
+        let mut items = imports.resolve(items, bindings.modules).map_err(|mut e| {
             e.start -= base.min(e.start);
             e.end -= base.min(e.end);
             node_err(e)
@@ -410,7 +406,7 @@ impl Renamer<'_> {
 
 /// Prefixes every top-level name of a node (and every reference to one
 /// that no local shadows).
-fn rename(mut items: Vec<Item>, prefix: &str) -> Vec<Item> {
+pub(super) fn rename(mut items: Vec<Item>, prefix: &str) -> Vec<Item> {
     let map = items.iter().filter(|i| !matches!(i, Item::Decl { .. })).map(|i| (i.name().to_owned(), format!("{prefix}{}", i.name()))).collect();
     let mut r = Renamer { prefix, map, scopes: vec![] };
     for i in &mut items {
@@ -449,8 +445,7 @@ mod tests {
         let control = std::sync::atomic::AtomicU32::new(0);
         let bindings = crate::AudioBindings { control: Some(&control), ..Default::default() };
         let mut imports = crate::AudioImports::new(code.len());
-        let tokens = lex(code).unwrap();
-        let items = imports.resolve(Parser::new(&tokens).items().unwrap(), &[]).unwrap();
+        let items = imports.resolve(parse(code).unwrap(), &[]).unwrap();
         let nodes = [FuseNode { name: "a", code, inputs: vec![Port::Input] }];
         // Enter after the public preflight checks so both callers receive the
         // cancellation from the rate's constant lowerer.

@@ -1,7 +1,7 @@
 //! The `depth` / `depth-native` backend: DEPTH domain — image -> metric depthmap.
 //!
-//! Production (`depth-native`) runs pinned DA3METRIC-LARGE through
-//! libs/diffusion on the Makepad CUDA stack. There is no Python, Torch,
+//! Production (`depth-native`) runs pinned DA3METRIC-LARGE on Metal (macOS)
+//! or CUDA (Linux, Windows). There is no Python, Torch,
 //! subprocess, or silent fallback. Metric scale uses the processed network
 //! width (`focal_px * net / 300`); the old box script used the pre-resize
 //! width and is retained only as an explicit `python-backends` oracle.

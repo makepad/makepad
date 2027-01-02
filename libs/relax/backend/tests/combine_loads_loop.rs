@@ -23,18 +23,17 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn ndefs(f: &Func) -> Vec<u32> {
     let mut nd = vec![0u32; f.vregs.len()];
     for p in &f.params {
-        nd[p.0 as usize] += 1;
+        nd[p.vreg.0 as usize] += 1;
     }
     for b in &f.blocks {
-        for i in &b.insts {
-            regalloc::for_defs(i, |d| nd[d.0 as usize] += 1);
+        for i in b.insts {
+            regalloc::for_defs(&f.ops, i, |d| nd[d.0 as usize] += 1);
         }
     }
     nd
@@ -45,8 +44,8 @@ fn ndefs(f: &Func) -> Vec<u32> {
 fn build_sroa_loop_le32() -> Func {
     let mut f = Func::new("sroa_loop_le32".into(), 0);
     let (ptr0, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ptr0, n];
-    f.rets = vec![Cls::I];
+    f.set_params([ptr0, n]);
+    f.set_rets([Cls::I]);
     let sl = f.slot(4, 4);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let (p, i, acc, saddr, cond) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -75,7 +74,7 @@ fn build_sroa_loop_le32() -> Func {
     push(&mut f, b2, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[b2 as usize].term = Term::Jump(b1);
 
-    f.blocks[b3 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b3 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -86,12 +85,12 @@ fn sroa_full_sub_write_pack_eliminates_rmw_masks() {
     let mut g = orig.clone();
     assert!(passes::sroa(&mut g), "sroa should promote the 4-byte sub cell");
     g.verify().unwrap();
-    let has_and = g.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBin(IOp::And, ..)));
+    let has_and = g.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::IBin(IOp::And, ..)));
     assert!(!has_and, "sroa sub-write pack must emit zero IBin(And) masks:\n{}", g.dump());
 
     let nd = ndefs(&g);
     // `p` is loop-carried (`ndef == 2`).
-    let p_reg = g.blocks[2].insts.iter().find_map(|i| match *i {
+    let p_reg = g.blocks.insts(2).iter().find_map(|i| match *i {
         Inst::Load(Mem::Int(1, false), _, base, 0) => Some(base),
         _ => None,
     }).expect("loop byte load");
@@ -100,9 +99,9 @@ fn sroa_full_sub_write_pack_eliminates_rmw_masks() {
     assert!(passes::combine_loads(&mut g, &nd), "combine_loads should collapse packed sub-writes:\n{}", g.dump());
     passes::dce(&mut g);
     g.verify().unwrap();
-    let has_wide4 = g.blocks[2].insts.iter().any(|i| matches!(*i, Inst::Load(Mem::Int(4, false), _, base, 0) if base == p_reg));
+    let has_wide4 = g.blocks.insts(2).iter().any(|i| matches!(*i, Inst::Load(Mem::Int(4, false), _, base, 0) if base == p_reg));
     assert!(has_wide4, "expected single Load(Mem::Int(4, false), _, p, 0):\n{}", g.dump());
-    let byte_loads = g.blocks[2].insts.iter().filter(|i| matches!(i, Inst::Load(Mem::Int(1, false), ..))).count();
+    let byte_loads = g.blocks.insts(2).iter().filter(|i| matches!(i, Inst::Load(Mem::Int(1, false), ..))).count();
     assert_eq!(byte_loads, 0, "all 4 byte loads should be dead:\n{}", g.dump());
 
     let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
@@ -128,8 +127,8 @@ fn sroa_full_sub_write_pack_eliminates_rmw_masks() {
 fn build_loop_multi_width() -> Func {
     let mut f = Func::new("loop_multi_width".into(), 0);
     let (ptr0, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ptr0, n];
-    f.rets = vec![Cls::I];
+    f.set_params([ptr0, n]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let (p, i, acc, cond) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
 
@@ -202,7 +201,7 @@ fn build_loop_multi_width() -> Func {
     push(&mut f, b2, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[b2 as usize].term = Term::Jump(b1);
 
-    f.blocks[b3 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b3 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -216,7 +215,7 @@ fn combine_loads_loop_carried_base_le32_be32_le64() {
     passes::dce(&mut g);
     g.verify().unwrap();
 
-    let insts = &g.blocks[2].insts;
+    let insts = g.blocks.insts(2);
     assert!(insts.iter().any(|i| matches!(i, Inst::Load(Mem::Int(2, false), _, _, 0))), "missing u16 LE load:\n{}", g.dump());
     assert!(insts.iter().any(|i| matches!(i, Inst::Load(Mem::Int(8, false), _, _, 0))), "missing two-stage u64 LE load:\n{}", g.dump());
     let has_be32 = insts.windows(3).any(|w| {
@@ -249,8 +248,8 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
     {
         let mut f = Func::new("reject_store".into(), 0);
         let (p, dst, val) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![p, dst, val];
-        f.rets = vec![Cls::I];
+        f.set_params([p, dst, val]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
         let (x0, x1, x2, x3) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         let (s1, s2, s3, o1, o2, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -265,7 +264,7 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
         push(&mut f, b0, Inst::IBin(IOp::Or, U32, o2, o1, s2));
         push(&mut f, b0, Inst::IBinI(IOp::Shl, U32, s3, x3, 24));
         push(&mut f, b0, Inst::IBin(IOp::Or, U32, d, o2, s3));
-        f.blocks[b0 as usize].term = Term::Ret(vec![d]);
+        f.blocks[b0 as usize].term = Term::Ret1(d);
         f.verify().unwrap();
         let nd = ndefs(&f);
         assert!(!passes::combine_loads(&mut f, &nd), "must reject store between loads:\n{}", f.dump());
@@ -275,8 +274,8 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
     {
         let mut f = Func::new("reject_base_redef".into(), 0);
         let p0 = f.vreg(Cls::I);
-        f.params = vec![p0];
-        f.rets = vec![Cls::I];
+        f.set_params([p0]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
         let p = f.vreg(Cls::I);
         let (x0, x1, x2, x3) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -293,7 +292,7 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
         push(&mut f, b0, Inst::IBin(IOp::Or, U32, o2, o1, s2));
         push(&mut f, b0, Inst::IBinI(IOp::Shl, U32, s3, x3, 24));
         push(&mut f, b0, Inst::IBin(IOp::Or, U32, d, o2, s3));
-        f.blocks[b0 as usize].term = Term::Ret(vec![d]);
+        f.blocks[b0 as usize].term = Term::Ret1(d);
         f.verify().unwrap();
         let nd = ndefs(&f);
         assert!(!passes::combine_loads(&mut f, &nd), "must reject base redef between loads:\n{}", f.dump());
@@ -303,8 +302,8 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
     {
         let mut f = Func::new("reject_sroa_pack_on_read".into(), 0);
         let (a, b, c, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![a, b, c, d];
-        f.rets = vec![Cls::I];
+        f.set_params([a, b, c, d]);
+        f.set_rets([Cls::I]);
         let sl = f.slot(4, 4);
         let b0 = f.block();
         let (sa, mid, full, out) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -316,13 +315,13 @@ fn combine_loads_rejects_intervening_store_or_base_redef() {
         push(&mut f, b0, Inst::Store(Mem::Int(1, false), sa, 3, d));
         push(&mut f, b0, Inst::Load(Mem::Int(4, false), full, sa, 0));
         push(&mut f, b0, Inst::IBin(IOp::Add, U64, out, mid, full));
-        f.blocks[b0 as usize].term = Term::Ret(vec![out]);
+        f.blocks[b0 as usize].term = Term::Ret1(out);
         f.verify().unwrap();
         let orig = f.clone();
         assert!(passes::sroa(&mut f));
         f.verify().unwrap();
         // Because of the intervening Load(2, sa, 0), sub-packing must fall back to masked RMW.
-        let has_and = f.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(IOp::And, ..)));
+        let has_and = f.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(IOp::And, ..)));
         assert!(has_and, "intervening read must prevent whole-cell sub-pack:\n{}", f.dump());
         let c_orig = Code::new(&compile(&orig)).unwrap();
         let c_opt = Code::new(&compile(&f)).unwrap();

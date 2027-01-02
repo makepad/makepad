@@ -44,8 +44,7 @@ pub(crate) fn ext_clip_at(bs: &BoxStyle, i: usize) -> ExtBgClip {
             };
         }
     }
-    let len = bs.paint.background_clips.len().max(1);
-    ExtBgClip::Box(bs.paint.background_clips.get(i % len).copied().unwrap_or_default())
+    ExtBgClip::Box(*bs.paint.background_clips.at(i))
 }
 
 /// CSS Backgrounds 3 §4.4. Resolve the two components against their respective

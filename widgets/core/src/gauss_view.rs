@@ -204,11 +204,18 @@ impl GaussWindowGlobal {
 /// missed the frame it is being painted in and shows an uncorrected face until the next
 /// one. Cheap to call often: a page of thirty glass surfaces still costs one capture.
 pub fn arm_gauss_capture(cx: &mut Cx) {
+    if gauss_disabled_for(cx) {
+        return;
+    }
     cx.global::<GaussWindowGlobal>().arm();
 }
 
+fn gauss_disabled_for(cx: &Cx) -> bool {
+    gauss_disabled() || !cx.supports_backdrop_blur()
+}
+
 pub(crate) fn window_wants_gauss_capture(cx: &mut Cx, window_id: WindowId) -> bool {
-    let capture_possible = !gauss_disabled();
+    let capture_possible = !gauss_disabled_for(cx);
     cx.global::<GaussWindowGlobal>()
         .wants_capture(window_id, capture_possible)
 }
@@ -230,7 +237,7 @@ pub(crate) fn begin_window_gauss_frame(
 /// armed (it was already built and merely became visible), so it costs one extra draw
 /// in that case and nothing in the ordinary one.
 pub(crate) fn finish_window_gauss_frame(cx: &mut Cx, window_id: WindowId) -> bool {
-    let capture_possible = !gauss_disabled();
+    let capture_possible = !gauss_disabled_for(cx);
     let end = cx
         .global::<GaussWindowGlobal>()
         .finish_frame(window_id, capture_possible);
@@ -241,7 +248,7 @@ pub(crate) fn finish_window_gauss_frame(cx: &mut Cx, window_id: WindowId) -> boo
 }
 
 pub fn request_window_gauss(cx: &mut Cx2d) -> Option<GaussBlurSnapshot> {
-    if !cx.is_drawing_overlay() {
+    if !cx.is_drawing_overlay() || gauss_disabled_for(cx) {
         return None;
     }
     // Inside a capture the "window" is the app's own texture: the pyramid
@@ -264,7 +271,7 @@ pub fn request_window_gauss(cx: &mut Cx2d) -> Option<GaussBlurSnapshot> {
 /// A surface showing its held scene asks for nothing, so typing or hovering in
 /// front of it repaints only what changed instead of capturing the whole window.
 pub fn request_window_gauss_held(cx: &mut Cx2d, held: &mut Option<GaussBlurSnapshot>) -> Option<GaussBlurSnapshot> {
-    if !cx.is_drawing_overlay() {
+    if !cx.is_drawing_overlay() || gauss_disabled_for(cx) {
         return None;
     }
     let redraw_id = cx.redraw_id;
@@ -295,7 +302,7 @@ pub fn request_window_gauss_held(cx: &mut Cx2d, held: &mut Option<GaussBlurSnaps
 /// unnoticed; a sharp one would show a picture that is no longer there. It
 /// asks for a capture all the same, so the next frame has one.
 pub fn request_window_scene(cx: &mut Cx2d) -> Option<GaussBlurSnapshot> {
-    if !cx.is_drawing_overlay() {
+    if !cx.is_drawing_overlay() || gauss_disabled_for(cx) {
         return None;
     }
     let redraw_id = cx.redraw_id;
@@ -337,18 +344,18 @@ pub fn bind_gauss_snapshot(vars: &mut DrawVars, cx: &mut Cx2d, snapshot: Option<
         }
         vars.set_uniform(
             cx,
-            live_id!(source_size),
+            id!(source_size),
             &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
         );
-        vars.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-        vars.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+        vars.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+        vars.set_uniform(cx, id!(has_gauss), &[1.0]);
     } else {
         for slot in 0..=GAUSS_VIEW_LEVELS {
             vars.empty_texture(slot);
         }
-        vars.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-        vars.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-        vars.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+        vars.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+        vars.set_uniform(cx, id!(source_y_flip), &[0.0]);
+        vars.set_uniform(cx, id!(has_gauss), &[0.0]);
     }
 }
 
@@ -390,7 +397,7 @@ impl CaptureGauss {
     pub fn begin(&mut self, cx: &mut Cx2d, pass: DrawPassId, shift: Vec2d, size: Vec2d, root_size: Vec2d) {
         let source_y_flip = 0.0;
         let dpi_factor = cx.current_dpi_factor();
-        let wants = std::env::var_os("MAKEPAD_NO_GAUSS").is_none() && {
+        let wants = !gauss_disabled_for(cx) && {
             let global = cx.global::<GaussWindowGlobal>();
             global.captures.entry(pass).or_default().requested_last_frame
         };
@@ -486,6 +493,164 @@ impl CaptureGauss {
 // top of a glass surface (badges, resize grips, selection outlines) must be a
 // CHILD of the glass view - quads drawn by the parent after the child will be
 // covered by the lens overlay even though they were drawn "later".
+
+/// What the active GPU changes in the glass shaders. A GPU without backdrop blur never has a
+/// snapshot behind a surface, so its shaders leave out all that samples one, which is most of the
+/// program, and draw the flat face with a few instructions a pixel. A `..` leaves a key that is
+/// already there alone, so the presets name none of these themselves.
+pub(crate) mod device_override {
+    use crate::makepad_draw::*;
+
+    mod sampled {
+        use crate::makepad_draw::*;
+        script_mod! {
+            use mod.pod.*
+
+            mod.widgets._GlassDevice = {
+                set_flat: fn() {}
+                sample_level: fn(level: float, uv: vec2) -> vec4 { return self.sample_pyramid(level, uv) }
+                pixel: fn() { return self.glass_pixel() }
+            }
+            mod.widgets._RippleGlassDevice = {
+                pixel: fn() { return self.water_pixel() }
+            }
+            mod.widgets._GradientGlassDevice = {
+                pixel: fn() { return self.gradient_pixel() }
+            }
+        }
+    }
+
+    mod flat {
+        use crate::makepad_draw::*;
+        script_mod! {
+            use mod.prelude.widgets_internal.*
+
+            // The water lens without water: a control's own face and glow under the sheen,
+            // which dims while the surface is pressed.
+            mod.widgets._RippleGlassDevice = {
+                pixel: fn() {
+                    let sheen = self.specular_strength * (0.22 + 0.30 * (1.0 - self.pos.y)) * (1.0 - 0.28 * clamp(self.press_flatten, 0.0, 1.0))
+                    let light = (sheen + self.glow()) * (1.0 - self.opaque_surface)
+                    return self.flat_glass(self.face(self.flat_material()) + light, self.shadow_room(self.rect_pos2 + self.pos * self.rect_size3))
+                }
+            }
+
+            mod.widgets._GradientGlassDevice = {
+                pixel: fn() {
+                    let sheen = self.specular_strength * (0.55 + 0.22 * (1.0 - self.pos.y))
+                    return self.flat_glass(self.flat_material() + sheen, 1.0)
+                }
+            }
+
+            mod.widgets._GlassDevice = {
+                // For the presets and hosts with a `pixel` of their own.
+                sample_level: fn(level: float, uv: vec2) -> vec4 {
+                    return vec4(self.fallback_color.rgb, 1.0)
+                }
+
+                // What every pixel of the surface shares is worked out at its corners.
+                // The pixel from the surface's centre, and from its shadow's.
+                from: varying(vec4f)
+                // Half the surface within its corners, how far past that a pixel is still plain,
+                // and the corner.
+                sides: varying(vec4f)
+                // A plain pixel: past the rim, the inner shadow, the seal and the shadow's falloff.
+                plain: varying(vec4f)
+                // The rim, the inner shadow, the antialiased edge and the shadow as ramps of the
+                // distance from the edge: their slopes, and where they stand on it.
+                slopes: varying(vec4f)
+                levels: varying(vec4f)
+                // How strong the rim, the inner shadow, the seal and the face are.
+                lights: varying(vec4f)
+                // Where the seal's ramp stands on the edge and its slope, one over half the height,
+                // upwards, and how much of the shadow the face hides.
+                marks: varying(vec4f)
+                // The colours of the face and of the seal, and the shadow at its darkest. Each is
+                // read once, at the end, so they take no registers before that.
+                ground: varying(vec3f)
+                seal: varying(vec3f)
+                halo: varying(vec4f)
+
+                set_flat: fn() {
+                    let half = self.sdf_rect_size * 0.5
+                    let p = self.pos * self.rect_size3 - self.sdf_rect_pos - half
+                    let k = min(2.0 * max(1.0, self.corner_radius), min(half.x, half.y))
+                    let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+                    let live = 1.0 - self.opaque_surface
+                    let solid = mix(self.surface_alpha, 1.0, self.opaque_surface)
+                    let sigma = max(mix(self.shadow_radius * 0.5, self.shadow_sigma, step(0.001, self.shadow_sigma)), 0.5)
+                    let face = self.fallback_color.rgb.mix(self.tint_color.rgb, self.tint_alpha)
+                    let shadow = self.shadow_color.a * self.shadow_alpha * self.layer_opacity
+                    let halo = vec4(self.shadow_color.rgb * shadow, shadow)
+                    // The shadow shows through a face that is not solid, up to its full depth.
+                    let under = if solid < 1.0 {length(self.shadow_offset) + 2.0 * sigma} else {0.0}
+                    let band = max(max(self.rim_width, self.inner_shadow_band), max(self.border_width + 0.5 / dpi, under))
+                    self.from = vec4(p, p - self.shadow_offset)
+                    self.sides = vec4(half - vec2(k), k - band, k)
+                    self.plain = vec4(face * solid, solid) * self.layer_opacity + halo * (1.0 - solid)
+                    self.slopes = vec4(1.0 / max(self.rim_width, 0.01), 1.0 / max(self.inner_shadow_band, 0.01), -dpi, -0.25 / sigma)
+                    self.levels = vec4(1.0, 1.0, 0.5, 0.5)
+                    self.lights = vec4(self.rim_alpha * live, self.inner_shadow_alpha * live,
+                        mix(self.border_alpha, max(self.border_alpha, 0.14), self.opaque_surface) * step(0.001, self.border_width),
+                        solid * self.layer_opacity)
+                    self.marks = vec4(self.border_width * dpi + 0.5, -dpi, -1.0 / max(half.y, 1.0), solid)
+                    self.ground = face
+                    self.seal = self.border_color.rgb
+                    self.halo = halo
+                }
+
+                // The face, seal, lit rim and shadow of the glass, without its lens, its
+                // inner shadow's falloff to the sides, its glint and its dither. `q` is how far the
+                // pixel is past the straight sides of the surface and of its shadow, `material`
+                // the face's colour and `room` how much of the shadow there is space for.
+                flat_shape: fn(q: vec4, material: vec3, room: float) -> vec4 {
+                    let c = max(q, vec4(0.0))
+                    let square = c * c
+                    let sum = square.xz + square.yw
+                    // The distance to the surface's edge and to its shadow's.
+                    let d = vec2(sqrt(sum.x), sqrt(sum.y)) + (min(max(q.xz, q.yw), vec2(0.0)) - self.sides.ww)
+                    let r = clamp(d.xxxy * self.slopes + self.levels, vec4(0.0), vec4(1.0))
+                    // How much the rim, the inner shadow and the face are of the pixel.
+                    let part = r.xyz * self.lights.xyw
+                    let seal = clamp(self.marks.x + abs(d.x) * self.marks.y, 0.0, 1.0) * self.lights.z
+                    let up = clamp(self.from.y * self.marks.z, 0.0, 1.0)
+                    // The shadow is a smooth falloff from the shifted edge, a Gaussian's to the eye.
+                    let under = r.w * r.w * (3.0 - 2.0 * r.w) * room * (1.0 - r.z * self.marks.w)
+
+                    // What is left of the face under the seal and the rim, and their own shares.
+                    let line = part.z * seal
+                    let clear = part.z - line
+                    let white = clear * part.x * (up * up)
+                    let face = (clear - white) * (1.0 - part.y * (1.0 - up))
+                    return vec4(material * face + vec3(white) + self.seal * line, part.z) + self.halo * under
+                }
+
+                flat_glass: fn(material: vec3, room: float) -> vec4 {
+                    return self.flat_shape(abs(self.from) - self.sides.xyxy, material, room)
+                }
+
+                flat_material: fn() -> vec3 {
+                    return self.ground
+                }
+
+                pixel: fn() {
+                    let q = abs(self.from) - self.sides.xyxy
+                    // Beside a corner the nearer side alone says how deep a pixel lies.
+                    if max(max(q.x, q.y) - self.sides.z, min(q.x, q.y)) < 0.0 { return self.plain }
+                    return self.flat_shape(q, self.ground, 1.0)
+                }
+            }
+        }
+    }
+
+    pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
+        if vm.cx().supports_backdrop_blur() {
+            sampled::script_mod(vm)
+        } else {
+            flat::script_mod(vm)
+        }
+    }
+}
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -620,7 +785,9 @@ script_mod! {
                 self.sdf_rect_size = self.rect_size2 - vec2(self.shadow_radius * 2.0 + self.border_width * 2.0)
                 self.sdf_rect_pos = -min_offset + vec2(self.border_width + self.shadow_radius)
                 self.rect_shift = -min_offset
-                return self.clip_and_transform_vertex(self.rect_pos2, self.rect_size3)
+                let at = self.clip_and_transform_vertex(self.rect_pos2, self.rect_size3)
+                self.set_flat()
+                return at
             }
 
             // Bicubic B-spline reconstruction, 4 bilinear taps. Bilinear alone is C0 — its
@@ -649,7 +816,7 @@ script_mod! {
                 return omf * omf * omf / 6.0 + (f2 * f * 3.0 - f2 * 6.0 + 4.0) / 6.0
             }
 
-            sample_level: fn(level: float, uv: vec2) -> vec4 {
+            sample_pyramid: fn(level: float, uv: vec2) -> vec4 {
                 let source_uv = vec2(uv.x, mix(uv.y, 1.0 - uv.y, self.source_y_flip))
                 let safe_uv = clamp(source_uv, vec2(0.0, 0.0), vec2(1.0, 1.0))
                 if level < 0.5 {
@@ -790,7 +957,7 @@ script_mod! {
                 return clamp(uv + offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
             }
 
-            pixel: fn() {
+            glass_pixel: fn() -> vec4 {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size3)
                 sdf.box(
                     self.sdf_rect_pos.x
@@ -822,20 +989,23 @@ script_mod! {
 
                 // The lens: read the scene a little OUTSIDE the slab near its
                 // rim, sharper there than in the interior.
-                let src = max(self.source_size, vec2(1.0, 1.0))
-                let screen_pos = self.rect_pos2 + self.pos * self.rect_size3
-                let displaced = screen_pos + normal * (edge * strength) + self.ripple_offset(depth)
-                let q = clamp(displaced / src, vec2(0.0, 0.0), vec2(1.0, 1.0))
-                let level = mix(self.blur_level, self.edge_blur_level, edge)
-                var sampled = self.sample_blur(level, q)
-                if self.diffraction_strength > 0.001 && edge != 0.0 {
-                    let chroma = normal * (min(self.diffraction_strength, 0.25) * edge) / src
-                    let sr = self.sample_blur(level, clamp(q + chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
-                    let sb = self.sample_blur(level, clamp(q - chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
-                    sampled = vec4(sr.r, sampled.g, sb.b, sampled.a)
-                }
                 let fallback = vec4(self.fallback_color.rgb, 1.0)
-                let transmitted = fallback.mix(sampled, self.has_gauss * (1.0 - self.opaque_surface))
+                let screen_pos = self.rect_pos2 + self.pos * self.rect_size3
+                var transmitted = fallback
+                if self.has_gauss > 0.5 && self.opaque_surface < 0.5 {
+                    let src = max(self.source_size, vec2(1.0, 1.0))
+                    let displaced = screen_pos + normal * (edge * strength) + self.ripple_offset(depth)
+                    let q = clamp(displaced / src, vec2(0.0, 0.0), vec2(1.0, 1.0))
+                    let level = mix(self.blur_level, self.edge_blur_level, edge)
+                    var sampled = self.sample_blur(level, q)
+                    if self.diffraction_strength > 0.001 && edge != 0.0 {
+                        let chroma = normal * (min(self.diffraction_strength, 0.25) * edge) / src
+                        let sr = self.sample_blur(level, clamp(q + chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+                        let sb = self.sample_blur(level, clamp(q - chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+                        sampled = vec4(sr.r, sampled.g, sb.b, sampled.a)
+                    }
+                    transmitted = fallback.mix(sampled, self.has_gauss * (1.0 - self.opaque_surface))
+                }
                 let material = transmitted.rgb.mix(self.tint_color.rgb, self.tint_alpha)
 
                 // Thickness: the inner shadow hugs the lower edges, the rim
@@ -864,6 +1034,8 @@ script_mod! {
                 }
                 return sdf.result * self.layer_opacity
             }
+
+            ..mod.widgets._GlassDevice
         }
     }
 
@@ -995,7 +1167,7 @@ script_mod! {
                 return pow(edge, 1.45) * live * (1.0 - self.opaque_surface)
             }
 
-            pixel: fn() {
+            water_pixel: fn() -> vec4 {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size3)
                 sdf.box(
                     self.sdf_rect_pos.x
@@ -1059,15 +1231,18 @@ script_mod! {
                 let base_offset = normal * (lens * self.lensing_strength * self.water_scale()) / src + water_offset
                 let color_offset = normal * (lens * self.diffraction_strength * diffraction_depth) / src
                     + ripple_dir * ((ripple_surface + ripple_wave * 0.65) * self.diffraction_strength * 4.5) / src
-                let uv_g = clamp(uv + base_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
-                let uv_r = clamp(uv_g + color_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
-                let uv_b = clamp(uv_g - color_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
-                let sample_r = self.sample_gauss(uv_r)
-                let sample_g = self.sample_gauss(uv_g)
-                let sample_b = self.sample_gauss(uv_b)
-                let refracted = vec4(sample_r.r, sample_g.g, sample_b.b, (sample_r.a + sample_g.a + sample_b.a) * 0.3333333)
                 let fallback = vec4(self.fallback_color.rgb, 1.0)
-                let base = fallback.mix(refracted, self.has_gauss * clear)
+                var base = fallback
+                if self.has_gauss > 0.5 && clear > 0.001 {
+                    let uv_g = clamp(uv + base_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
+                    let uv_r = clamp(uv_g + color_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
+                    let uv_b = clamp(uv_g - color_offset, vec2(0.0, 0.0), vec2(1.0, 1.0))
+                    let sample_r = self.sample_gauss(uv_r)
+                    let sample_g = self.sample_gauss(uv_g)
+                    let sample_b = self.sample_gauss(uv_b)
+                    let refracted = vec4(sample_r.r, sample_g.g, sample_b.b, (sample_r.a + sample_g.a + sample_b.a) * 0.3333333)
+                    base = fallback.mix(refracted, self.has_gauss * clear)
+                }
                 let material = self.face(base.rgb.mix(self.tint_color.rgb, self.tint_alpha))
 
                 // The sheen: brighter toward the ends, at the rim and at the
@@ -1087,6 +1262,7 @@ script_mod! {
                 }
                 return sdf.result * self.layer_opacity
             }
+            ..mod.widgets._RippleGlassDevice
         }
     }
 
@@ -1101,7 +1277,7 @@ script_mod! {
             specular_strength: 0.08
             lensing_effect: 0.0
 
-            pixel: fn() {
+            gradient_pixel: fn() -> vec4 {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size3)
                 sdf.box(
                     self.sdf_rect_pos.x
@@ -1141,9 +1317,12 @@ script_mod! {
                 )
                 let center = pow(edge_fill, max(self.gradient_blur_power, 0.01))
                 let blur_level = mix(self.gradient_blur_edge, self.blur_level, center)
-                let blurred = self.sample_blur(blur_level, self.lensed_uv(uv, sdf.shape))
                 let fallback = vec4(self.fallback_color.rgb, 1.0)
-                let base = fallback.mix(blurred, self.has_gauss)
+                var base = fallback
+                if self.has_gauss > 0.5 {
+                    let blurred = self.sample_blur(blur_level, self.lensed_uv(uv, sdf.shape))
+                    base = fallback.mix(blurred, self.has_gauss)
+                }
 
                 let material = base.rgb.mix(self.tint_color.rgb, self.tint_alpha)
                 let edge_uv = abs(self.pos * 2.0 - 1.0)
@@ -1160,6 +1339,7 @@ script_mod! {
                 }
                 return sdf.result * self.layer_opacity
             }
+            ..mod.widgets._GradientGlassDevice
         }
     }
 }
@@ -1206,7 +1386,7 @@ impl GaussRoundedView {
     /// Draw only this material against an explicit compositor checkpoint. No
     /// overlay capture or widget walk: a compositor can stamp it for each layer.
     pub fn draw_surface_with_backdrop(&mut self, cx: &mut Cx2d, rect: Rect, snapshot: Option<GaussBlurSnapshot>, opacity: f32) {
-        self.view.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(layer_opacity), &[opacity.clamp(0.0, 1.0)]);
+        self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(layer_opacity), &[opacity.clamp(0.0, 1.0)]);
         self.bind_snapshot(cx, snapshot);
         self.view.draw_bg.draw_abs(cx, rect);
     }
@@ -1228,18 +1408,18 @@ impl GaussRoundedView {
             }
             draw_bg.set_uniform(
                 cx,
-                live_id!(source_size),
+                id!(source_size),
                 &[snapshot.source_size.x as f32, snapshot.source_size.y as f32],
             );
-            draw_bg.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw_bg.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw_bg.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw_bg.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw_bg.empty_texture(slot);
             }
-            draw_bg.set_uniform(cx, live_id!(source_size), &[1.0, 1.0]);
-            draw_bg.set_uniform(cx, live_id!(source_y_flip), &[0.0]);
-            draw_bg.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw_bg.set_uniform(cx, id!(source_size), &[1.0, 1.0]);
+            draw_bg.set_uniform(cx, id!(source_y_flip), &[0.0]);
+            draw_bg.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 
@@ -1249,35 +1429,35 @@ impl GaussRoundedView {
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(surface_alpha), &[surface_alpha]);
+            .set_uniform(cx, id!(surface_alpha), &[surface_alpha]);
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(tint_alpha), &[tint_alpha]);
+            .set_uniform(cx, id!(tint_alpha), &[tint_alpha]);
         self.view.draw_bg.draw_vars.set_uniform_on_area(
             cx,
-            live_id!(surface_alpha),
+            id!(surface_alpha),
             &[surface_alpha],
         );
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform_on_area(cx, live_id!(tint_alpha), &[tint_alpha]);
+            .set_uniform_on_area(cx, id!(tint_alpha), &[tint_alpha]);
         self.redraw(cx);
     }
 
     pub fn set_blurriness(&mut self, cx: &mut Cx, blurriness: f32) {
-        self.set_shader_uniform(cx, live_id!(blur_level), blurriness.clamp(0.0, 6.0));
+        self.set_shader_uniform(cx, id!(blur_level), blurriness.clamp(0.0, 6.0));
     }
 
     pub fn set_lensing_effect(&mut self, cx: &mut Cx, lensing_effect: f32) {
-        self.set_shader_uniform(cx, live_id!(lensing_effect), lensing_effect.clamp(0.0, 1.0));
+        self.set_shader_uniform(cx, id!(lensing_effect), lensing_effect.clamp(0.0, 1.0));
     }
 
     /// Present/dismiss: the lens follows the host's geometry, 0 (flat) → 1
     /// (full), instead of popping in with the surface.
     pub fn set_lens_amplitude(&mut self, cx: &mut Cx, amplitude: f32) {
-        self.set_shader_uniform(cx, live_id!(lens_amplitude), amplitude.clamp(0.0, 1.0));
+        self.set_shader_uniform(cx, id!(lens_amplitude), amplitude.clamp(0.0, 1.0));
     }
 
     /// One profile of the material family, in full: every per-surface and
@@ -1287,29 +1467,29 @@ impl GaussRoundedView {
     pub fn apply_profile(&mut self, cx: &mut Cx, profile: &GlassProfile) {
         let vars = &mut self.view.draw_bg.draw_vars;
         let rgb = |c: Vec4| [c.x, c.y, c.z, c.w];
-        vars.set_dyn_instance(cx, live_id!(corner_radius), &[profile.corner_radius]);
-        vars.set_dyn_instance(cx, live_id!(tint_color), &rgb(profile.tint));
-        vars.set_dyn_instance(cx, live_id!(rim_alpha), &[profile.rim_alpha]);
-        vars.set_dyn_instance(cx, live_id!(inner_shadow_alpha), &[profile.inner_shadow_alpha]);
-        vars.set_dyn_instance(cx, live_id!(border_alpha), &[profile.seal_alpha]);
-        vars.set_dyn_instance(cx, live_id!(border_width), &[profile.seal_width]);
-        vars.set_dyn_instance(cx, live_id!(shadow_color), &rgb(profile.shadow));
+        vars.set_dyn_instance(cx, id!(corner_radius), &[profile.corner_radius]);
+        vars.set_dyn_instance(cx, id!(tint_color), &rgb(profile.tint));
+        vars.set_dyn_instance(cx, id!(rim_alpha), &[profile.rim_alpha]);
+        vars.set_dyn_instance(cx, id!(inner_shadow_alpha), &[profile.inner_shadow_alpha]);
+        vars.set_dyn_instance(cx, id!(border_alpha), &[profile.seal_alpha]);
+        vars.set_dyn_instance(cx, id!(border_width), &[profile.seal_width]);
+        vars.set_dyn_instance(cx, id!(shadow_color), &rgb(profile.shadow));
         for (id, value) in [
-            (live_id!(blur_level), profile.interior_level),
-            (live_id!(edge_blur_level), profile.edge_level),
-            (live_id!(lensing_strength), profile.displacement),
-            (live_id!(lensing_width), profile.band),
-            (live_id!(tint_alpha), profile.tint_alpha),
-            (live_id!(rim_width), profile.rim_width),
-            (live_id!(shadow_radius), profile.shadow_support),
-            (live_id!(shadow_sigma), profile.shadow_sigma),
-            (live_id!(opaque_surface), if profile.opaque { 1.0 } else { 0.0 }),
+            (id!(blur_level), profile.interior_level),
+            (id!(edge_blur_level), profile.edge_level),
+            (id!(lensing_strength), profile.displacement),
+            (id!(lensing_width), profile.band),
+            (id!(tint_alpha), profile.tint_alpha),
+            (id!(rim_width), profile.rim_width),
+            (id!(shadow_radius), profile.shadow_support),
+            (id!(shadow_sigma), profile.shadow_sigma),
+            (id!(opaque_surface), if profile.opaque { 1.0 } else { 0.0 }),
         ] {
             vars.set_uniform(cx, id, &[value]);
             vars.set_uniform_on_area(cx, id, &[value]);
         }
-        vars.set_uniform(cx, live_id!(shadow_offset), &[0.0, profile.shadow_y]);
-        vars.set_uniform_on_area(cx, live_id!(shadow_offset), &[0.0, profile.shadow_y]);
+        vars.set_uniform(cx, id!(shadow_offset), &[0.0, profile.shadow_y]);
+        vars.set_uniform_on_area(cx, id!(shadow_offset), &[0.0, profile.shadow_y]);
     }
 
     /// Drive the press/ripple response. `ripple_age` is elapsed seconds since the
@@ -1334,30 +1514,30 @@ impl GaussRoundedView {
     ) {
         self.view.draw_bg.draw_vars.set_uniform(
             cx,
-            live_id!(press_flatten),
+            id!(press_flatten),
             &[flatten.clamp(-1.0, 1.0)],
         );
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(ripple_age), &[ripple_age]);
+            .set_uniform(cx, id!(ripple_age), &[ripple_age]);
         self.view.draw_bg.draw_vars.set_uniform(
             cx,
-            live_id!(ripple_strength),
+            id!(ripple_strength),
             &[ripple_strength.clamp(0.0, 1.0)],
         );
         self.view.draw_bg.draw_vars.set_uniform_on_area(
             cx,
-            live_id!(press_flatten),
+            id!(press_flatten),
             &[flatten.clamp(-1.0, 1.0)],
         );
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform_on_area(cx, live_id!(ripple_age), &[ripple_age]);
+            .set_uniform_on_area(cx, id!(ripple_age), &[ripple_age]);
         self.view.draw_bg.draw_vars.set_uniform_on_area(
             cx,
-            live_id!(ripple_strength),
+            id!(ripple_strength),
             &[ripple_strength.clamp(0.0, 1.0)],
         );
         self.redraw(cx);
@@ -2184,12 +2364,27 @@ mod press_tests {
     /// and reading the shader-error slot back turns that into a failure.
     #[test]
     fn the_water_lens_preset_builds_and_its_shader_compiles() {
+        glass_presets_compile(Cx::new(Box::new(|_, _| {})), true);
+    }
+
+    /// The same for a GPU without backdrop blur, whose shaders are its own.
+    #[test]
+    fn the_glass_presets_compile_without_a_backdrop() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.hal_attach_session(makepad_platform::makepad_hal::HalInfo {
+            backend: makepad_platform::makepad_hal::backend_id::MALI,
+            ..Default::default()
+        });
+        assert!(!cx.supports_backdrop_blur());
+        glass_presets_compile(cx, false);
+    }
+
+    fn glass_presets_compile(mut cx: Cx, samples_backdrop: bool) {
         let built = cx.with_vm(|vm| {
             crate::script_mod(vm);
             let _ = crate::makepad_draw::makepad_platform::shader_error::take();
             let widgets = vm.module(id!(widgets));
-            ["RippleLensRoundedView", "LensedRoundedView", "GaussRoundedView"]
+            ["RippleLensRoundedView", "LensedRoundedView", "GaussRoundedView", "GaussGradientRoundedView"]
                 .iter()
                 .map(|name| {
                     let value = vm.value(widgets, LiveId::from_str(name));
@@ -2201,7 +2396,27 @@ mod press_tests {
         for view in &built {
             let mut view = view.borrow_mut::<GaussRoundedView>().expect("every preset is the one Rust widget");
             view.view.draw_bg.draw_vars.ensure_compiled(&mut cx);
+            let shader = view.view.draw_bg.draw_vars.draw_shader_id.expect("the preset's shader");
+            cx.with_vm(|vm| {
+                let program = vm.cx().draw_shaders[shader.index].mapping.source.as_object();
+                for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                    let source = crate::script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend.to_string()), false)});
+                    let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                    assert!(!source.starts_with("ERRORS"), "{backend}: {source}");
+                    assert_eq!(source.contains("sample_pyramid"), samples_backdrop, "{backend}: {source}");
+                }
+            });
         }
+        // Text and pictures, in the form this device gives them.
+        cx.with_vm(|vm| for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+            for source in [
+                crate::script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawText, #(backend.to_string()), false)}),
+                crate::script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.Image.draw_bg, #(backend.to_string()), false)}),
+            ] {
+                let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                assert!(!source.starts_with("ERRORS"), "{backend}: {source}");
+            }
+        });
         assert_eq!(
             crate::makepad_draw::makepad_platform::shader_error::take(),
             None,
@@ -2210,11 +2425,29 @@ mod press_tests {
         // And the water lens compiled a draw of its own: the press inputs, the
         // colour split and the base's Reduce Transparency switch are all in it.
         let lens = built[0].borrow::<GaussRoundedView>().unwrap();
-        for id in [live_id!(ripple_age), live_id!(press_flatten), live_id!(diffraction_strength), live_id!(opaque_surface)] {
+        for id in [id!(ripple_age), id!(press_flatten), id!(diffraction_strength), id!(opaque_surface)] {
             assert!(
                 lens.view.draw_bg.draw_vars.uniform_range(&cx, id).is_some(),
                 "the water lens has no {id} input"
             );
         }
+    }
+
+    #[test]
+    fn mali_backend_disables_gauss_capture() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let win = WindowId(0, 0);
+        assert!(cx.supports_backdrop_blur());
+        arm_gauss_capture(&mut cx);
+        assert!(window_wants_gauss_capture(&mut cx, win));
+
+        cx.hal_attach_session(makepad_platform::makepad_hal::HalInfo {
+            backend: makepad_platform::makepad_hal::backend_id::MALI,
+            ..Default::default()
+        });
+        assert!(!cx.supports_backdrop_blur());
+        arm_gauss_capture(&mut cx);
+        assert!(!window_wants_gauss_capture(&mut cx, win));
+        assert!(!finish_window_gauss_frame(&mut cx, win));
     }
 }

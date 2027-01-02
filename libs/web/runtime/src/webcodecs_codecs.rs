@@ -69,12 +69,12 @@ impl VideoConfig {
             _ => return Ok(None),
         };
         let acceleration = option(cx, init, "hardwareAcceleration")?;
-        let preference = if acceleration.is_undefined() { String::from("no-preference") }
-            else { cx.to_string(acceleration)?.to_string() };
-        if !matches!(preference.as_str(), "no-preference" | "prefer-software" | "prefer-hardware") {
+        let preference = if acceleration.is_undefined() { None } else { Some(cx.to_string(acceleration)?) };
+        let preference = preference.as_deref().unwrap_or("no-preference");
+        if !matches!(preference, "no-preference" | "prefer-software" | "prefer-hardware") {
             return Err(cx.vm.type_error("Invalid hardwareAcceleration"));
         }
-        let value = cx.vm.new_string(&preference);
+        let value = cx.vm.new_string(preference);
         crate::js_host::field(cx.vm, out, "hardwareAcceleration", value);
         // The preference is a hint: every video codec here is the platform's.
         let mut support = with_host(cx, |_, h| Ok(h.media_playback.codec_support.clone()))?;
@@ -106,9 +106,9 @@ impl VideoConfig {
             if !format.is_undefined() {
                 let f = option(cx, format, "format")?;
                 if !f.is_undefined() {
-                    let f = cx.to_string(f)?.to_string();
-                    if f != "annexb" && f != name { return Err(cx.vm.type_error("Invalid video bitstream format")); }
-                    config.annex_b = f == "annexb";
+                    let f = cx.to_string(f)?;
+                    if &*f != "annexb" && &*f != name { return Err(cx.vm.type_error("Invalid video bitstream format")); }
+                    config.annex_b = &*f == "annexb";
                     let dict = cx.vm.new_object();
                     let text = cx.vm.new_string(&f);
                     crate::js_host::field(cx.vm, dict, "format", text);
@@ -140,7 +140,9 @@ impl VideoConfig {
 
     fn access_unit<'a>(&self, chunk: &'a Chunk) -> Result<std::borrow::Cow<'a, [u8]>, String> {
         if self.nal_size > 0 {
-            let mut out = if chunk.key { self.headers.clone() } else { Vec::new() };
+            let headers = if chunk.key { &self.headers[..] } else { &[] };
+            let mut out = Vec::with_capacity(headers.len() + chunk.bytes.len());
+            out.extend_from_slice(headers);
             makepad_mp4_index::sample_to_annex_b(&chunk.bytes, self.nal_size, &mut out).map_err(|e| e.to_string())?;
             return Ok(out.into());
         }
@@ -292,8 +294,13 @@ impl Config {
             #[cfg(feature = "rtc")]
             "mp4a.40.2" if self.kind.encode() => (1..=2).contains(&self.channels),
             #[cfg(feature = "rtc")]
-            "mp4a.40.2" => self.aac && (1..=8).contains(&self.channels)
-                && (self.description.is_empty() || self.description.len() >= 2 && self.description[0] >> 3 == 2),
+            // A description tells what the stream is, whatever `numberOfChannels` says.
+            "mp4a.40.2" => self.aac && if self.description.is_empty() {
+                (1..=usize::from(video::AudioStreamDecoder::MAX_AAC_CHANNELS)).contains(&self.channels)
+            } else {
+                self.description.len() >= 2 && self.description[0] >> 3 == 2
+                    && video::AudioStreamDecoder::supports_aac_config(&self.description)
+            },
             "opus" => {
                 self.rate == 48000
                     && matches!(self.channels, 1 | 2)
@@ -309,6 +316,19 @@ impl Config {
             "mp3" | "vorbis" | "flac" => !self.kind.encode(),
             _ => false,
         }
+    }
+}
+
+/// The channels of an AAC-LC AudioSpecificConfig, unless a program config element lists them.
+#[cfg(feature = "rtc")]
+fn asc_channels(asc: &[u8]) -> Option<u8> {
+    // Rate index 15 has 24 bits of rate after it.
+    let explicit_rate = asc.first()? & 7 == 7 && asc.get(1)? & 0x80 != 0;
+    match asc.get(if explicit_rate { 4 } else { 1 })? >> 3 & 15 {
+        layout @ 1..=6 => Some(layout),
+        7 | 12 | 14 => Some(8),
+        11 => Some(7),
+        _ => None,
     }
 }
 
@@ -705,11 +725,18 @@ impl Engine {
     fn aac(&mut self, input: Option<&Chunk>) -> Result<Vec<Media>, String> {
         let mut pcm = Vec::new();
         if let Some(c) = input {
-            let (asc, data) = if self.cfg.description.is_empty() {
-                crate::mse_engine::aac_access_unit(&c.bytes)?
-            } else { (self.cfg.description.as_ref().clone(), c.bytes.as_slice()) };
+            let declared = self.cfg.channels as u8;
+            use std::borrow::Cow;
+            let (asc, data, channels) = if self.cfg.description.is_empty() {
+                let (asc, data) = crate::mse_engine::aac_access_unit(&c.bytes)?;
+                (Cow::Owned(asc), data, declared)
+            } else {
+                let asc = &self.cfg.description[..];
+                let channels = asc_channels(asc).unwrap_or(declared);
+                (Cow::Borrowed(asc), c.bytes.as_slice(), channels)
+            };
             if self.aac.is_none() {
-                self.aac = Some(video::AudioStreamDecoder::new_aac(&asc, self.cfg.rate, self.cfg.channels as u8,
+                self.aac = Some(video::AudioStreamDecoder::new_aac(&asc, self.cfg.rate, channels,
                     video::CloseRequest::default()).map_err(|e| e.to_string())?);
             }
             self.audio_times.push_back(c.timestamp);
@@ -1051,13 +1078,17 @@ impl VorbisPackets {
         if c.bytes.first().is_none_or(|b| b & 1 != 0) {
             return Err("Expected Vorbis audio packet".into());
         }
-        let Some(previous) = self.previous.replace(c.bytes.clone()) else {
+        let Some(mut previous) = self.previous.take() else {
+            self.previous = Some(c.bytes.clone());
             return Ok(None);
         };
-        let mut stream = self.headers.clone();
+        let mut stream = Vec::with_capacity(self.headers.len() + previous.len() + c.bytes.len() + 128);
+        stream.extend_from_slice(&self.headers);
         let mut seq = self.sequence;
         ogg_packet(&mut stream, &mut seq, &previous);
         ogg_packet(&mut stream, &mut seq, &c.bytes);
+        previous.clone_from(&c.bytes);
+        self.previous = Some(previous);
         let mut dec = makepad_audio_decode::vorbis::VorbisDecoder::new(&stream).map_err(|e| e.to_string())?;
         let (rate, channels) = (dec.rate(), dec.channels() as usize);
         let pcm = dec.next_block().map_err(|e| e.to_string())?.ok_or("Missing Vorbis audio")?;

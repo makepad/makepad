@@ -381,8 +381,8 @@ pub fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, pr
         Some(l) => {
             let mut at = None;
             'f: for b in 0..f.blocks.len() {
-                for k in 0..f.blocks[b].insts.len() {
-                    if super::instrument::on_line(u, f.blocks[b].pos[k], l) {
+                for k in 0..f.blocks.insts(b).len() {
+                    if super::instrument::on_line(u, f.blocks.pos(b).at(k), l) {
                         at = Some((b, k));
                         break 'f;
                     }
@@ -394,7 +394,7 @@ pub fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, pr
             }
         }
     };
-    let args: Vec<relax_backend::rir::VReg> = f.params.iter().copied().filter(|v| Some(*v) != f.sret).collect();
+    let args: Vec<relax_backend::rir::VReg> = f.param_vregs().filter(|v| Some(*v) != f.sret()).collect();
     place_call(f, u, idx, probe_slot, b, k, args);
     true
 }
@@ -402,18 +402,18 @@ pub fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, pr
 /// A by-name probe's calls, lowered into the body already (lower.rs ProbePoint): each becomes the
 /// guarded invoke.
 pub fn wrap_calls(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32) -> bool {
-    use relax_backend::rir::{Callee, Inst, Term};
+    use relax_backend::rir::{CallRef, Callee, Term};
     let mut found = false;
     let mut b = 0;
     while b < f.blocks.len() {
-        let at = f.blocks[b].insts.iter().position(|i| matches!(i, Inst::Call(Callee::Fn(s), _, r) if *s == probe_slot && r.is_empty()));
+        let at = f.blocks.insts(b).iter().position(|i| matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::Fn(s), rets: r, .. }) if s == probe_slot && r.is_empty()));
         if let Some(k) = at {
             // a call already made an invoke by an earlier wrap is the last instruction of a block
             // ending in Invoke: skip it
-            let last = k + 1 == f.blocks[b].insts.len();
+            let last = k + 1 == f.blocks.insts(b).len();
             if !(last && matches!(f.blocks[b].term, Term::Invoke(..))) {
-                let Inst::Call(_, args, _) = f.blocks[b].insts.remove(k) else { unreachable!() };
-                f.blocks[b].pos.remove(k);
+                let call = f.blocks.at_mut(b).remove(k);
+                let args = f.ops.as_call(&call).unwrap().args.to_vec();
                 place_call(f, u, idx, probe_slot, b, k, args);
                 found = true;
                 continue;
@@ -428,7 +428,7 @@ pub fn wrap_calls(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u
 /// on the normal path, `failed` on the unwind path; both go on with the rest of the block.
 fn place_call(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32, b: usize, k: usize, args: Vec<relax_backend::rir::VReg>) {
     use relax_backend::rir::{Callee, Cls, Inst, Term};
-    let pos = f.blocks[b].pos.get(k).copied().unwrap_or(f.blocks[b].term_pos);
+    let pos = f.blocks.pos(b).get(k).unwrap_or(f.blocks.term_pos(b));
     let sym = |name: &'static str, a: u64| u.syms.intern(crate::syms::SymKind::Rt(name), a);
     let (enter, leave, failed) = (
         sym("probe_enter", rt_probe_enter as *const () as u64),
@@ -436,32 +436,26 @@ fn place_call(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, 
         sym("probe_failed", rt_probe_failed as *const () as u64),
     );
     // the rest of block b moves to `rest`
-    let rest = f.block();
-    let ri = f.blocks[b].insts.split_off(k);
-    let rp = f.blocks[b].pos.split_off(k);
-    let rt = std::mem::replace(&mut f.blocks[b].term, Term::Unreachable);
-    f.blocks[rest as usize].insts = ri;
-    f.blocks[rest as usize].pos = rp;
-    f.blocks[rest as usize].term = rt;
-    f.blocks[rest as usize].term_pos = f.blocks[b].term_pos;
+    let rest = f.blocks.split_block(b, k) as u32;
+    f.blocks.set_count(rest as usize, -1.0);
     let call = f.block();
     let after = f.block();
     let pad = f.block();
     let (iv, d) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.blocks[b].insts.push(Inst::Iconst(iv, idx as i64));
-    f.blocks[b].insts.push(Inst::Call(Callee::Host(enter), vec![iv], vec![d]));
-    f.blocks[b].pos.extend([pos, pos]);
+    f.blocks.at_mut(b).push(Inst::Iconst(iv, idx as i64), pos);
+    let call1 = f.ops.call(Callee::Host(enter), [iv], [d]);
+    f.blocks.at_mut(b).push(call1, pos);
     f.blocks[b].term = Term::Branch(d, call, rest);
-    f.blocks[call as usize].insts.push(Inst::Call(Callee::Fn(probe_slot), args, Vec::new()));
-    f.blocks[call as usize].pos.push(pos);
+    let call2 = f.ops.call(Callee::Fn(probe_slot), args, []);
+    f.blocks.at_mut(call as usize).push(call2, pos);
     f.blocks[call as usize].term = Term::Invoke(after, pad);
-    f.blocks[after as usize].insts.push(Inst::Call(Callee::Host(leave), Vec::new(), Vec::new()));
-    f.blocks[after as usize].pos.push(pos);
+    let call3 = f.ops.call(Callee::Host(leave), [], []);
+    f.blocks.at_mut(after as usize).push(call3, pos);
     f.blocks[after as usize].term = Term::Jump(rest);
     let iv2 = f.vreg(Cls::I);
-    f.blocks[pad as usize].insts.push(Inst::Iconst(iv2, idx as i64));
-    f.blocks[pad as usize].insts.push(Inst::Call(Callee::Host(failed), vec![iv2], Vec::new()));
-    f.blocks[pad as usize].pos.extend([pos, pos]);
+    f.blocks.at_mut(pad as usize).push(Inst::Iconst(iv2, idx as i64), pos);
+    let call4 = f.ops.call(Callee::Host(failed), [iv2], []);
+    f.blocks.at_mut(pad as usize).push(call4, pos);
     f.blocks[pad as usize].term = Term::Jump(rest);
 }
 

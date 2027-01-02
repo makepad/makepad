@@ -8,8 +8,7 @@ use relax_codegen::opt;
 
 const U64: IntTy = IntTy { bits: 64, signed: false };
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(1);
+    f.blocks.at_mut(b as usize).push(i, 1);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -38,8 +37,8 @@ enum Between { Nothing, StoreSrc, LoadDst, Call }
 fn build(between: Between) -> Func {
     let mut f = Func::new("copy_runs".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params.push(p);
-    f.rets.push(Cls::I);
+    f.params.push(p.into());
+    f.push_ret(Cls::I);
     let s = f.slot(24, 8);
     f.block();
     let v = |f: &mut Func, c: Cls| f.vreg(c);
@@ -53,7 +52,10 @@ fn build(between: Between) -> Func {
         Between::Nothing => {}
         Between::StoreSrc => { let k = v(&mut f, Cls::I); push(&mut f, 0, Inst::Iconst(k, 5)); push(&mut f, 0, Inst::Store(Mem::Int(4, false), p, 12, k)); }
         Between::LoadDst => { let k = v(&mut f, Cls::I); push(&mut f, 0, Inst::Load(Mem::Int(8, false), k, ps, 0)); push(&mut f, 0, Inst::Store(Mem::Int(8, false), p, 32, k)); }
-        Between::Call => push(&mut f, 0, Inst::Call(Callee::Fn(9), vec![], vec![])),
+        Between::Call => {
+            let call = f.ops.call(Callee::Fn(9), [], []);
+            push(&mut f, 0, call)
+        }
     }
     push(&mut f, 0, Inst::Store(Mem::F32, ps, 8, b));
     push(&mut f, 0, Inst::Load(Mem::Int(4, true), c, p, 12));
@@ -68,7 +70,7 @@ fn build(between: Between) -> Func {
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, x, x, w1));
     push(&mut f, 0, Inst::IBinI(IOp::Mul, U64, y, x, 5));
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, y, y, w2));
-    f.blocks[0].term = Term::Ret(vec![y]);
+    f.blocks[0].term = Term::Ret1(y);
     f
 }
 
@@ -104,7 +106,7 @@ fn vector_snapshots_read_every_byte_before_writing() {
     for (bytes, width) in [(16, 1), (32, 2), (48, 4), (64, 8)] {
         let mut f = Func::new("snapshot".into(), 0);
         let (p, idx, base, dst) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params.extend([p, idx, dst]);
+        f.set_params([p, idx, dst]);
         f.block();
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, base, p, idx));
         let mut words = Vec::new();
@@ -119,12 +121,11 @@ fn vector_snapshots_read_every_byte_before_writing() {
         }
         let mut barrier = f.clone();
         let middle = 1 + (bytes / i32::from(width)) as usize;
-        barrier.blocks[0].insts.insert(middle, Inst::Fence(AtomOrd::SeqCst, true));
-        barrier.blocks[0].pos.insert(middle, 1);
+        barrier.blocks.at_mut(0).insert(middle, Inst::Fence(AtomOrd::SeqCst, true), 1);
         assert!(!opt::fold_offset_bases(&options, &mut barrier));
         assert!(opt::fold_offset_bases(&options, &mut f));
         let chunks = bytes as usize / 16;
-        let accesses = &f.blocks[0].insts[1..];
+        let accesses = &f.blocks.insts(0)[1..];
         assert_eq!(accesses.len(), 2 * chunks);
         for k in 0..chunks {
             let Inst::VLoad(v, b, o) = accesses[k] else {
@@ -133,7 +134,7 @@ fn vector_snapshots_read_every_byte_before_writing() {
             assert_eq!((b, o), (base, 16 * k as i32));
             assert!(matches!(accesses[chunks+k],Inst::VStore(d,off,r) if (d,off,r) == (dst,o,v)));
         }
-        assert_eq!(f.blocks[0].pos.len(), f.blocks[0].insts.len());
+        assert_eq!(f.blocks.pos(0).len(), f.blocks.insts(0).len());
     }
 }
 
@@ -150,8 +151,8 @@ enum Mixed { Whole, Escaped, Partial, Narrow }
 fn build_mixed(kind: Mixed) -> Func {
     let mut f = Func::new("mixed_copy".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params.push(p);
-    f.rets.push(Cls::I);
+    f.params.push(p.into());
+    f.push_ret(Cls::I);
     let (src, dst) = (f.slot(104, 8), f.slot(104, 8));
     f.block();
     let [sa, da, a, b, c] = std::array::from_fn(|_| f.vreg(Cls::I));
@@ -185,12 +186,12 @@ fn build_mixed(kind: Mixed) -> Func {
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, y, x, w));
         sum = y;
     }
-    f.blocks[0].term = Term::Ret(vec![sum]);
+    f.blocks[0].term = Term::Ret1(sum);
     f
 }
 
 fn copy_lengths(f: &Func) -> Vec<u32> {
-    let mut lens: Vec<u32> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| if let Inst::Copy(_, _, n) = i { Some(*n) } else { None }).collect();
+    let mut lens: Vec<u32> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| if let Inst::Copy(_, _, n) = i { Some(*n) } else { None }).collect();
     lens.sort_unstable();
     lens
 }
@@ -203,8 +204,8 @@ fn merge_copy_runs_combines_whole_slot_mixed_scalar_and_copy_fields() {
     g.verify().unwrap();
     // the fill and the clone, each one copy of the whole struct; the fields' stores are gone
     assert_eq!(copy_lengths(&g), [104, 104], "{}", g.dump());
-    assert!(g.blocks[0].insts.iter().any(|i| matches!(i, Inst::Copy(d, s, 104) if d != s && g.blocks[0].insts.contains(&Inst::SlotAddr(*d, 1)) && g.blocks[0].insts.contains(&Inst::SlotAddr(*s, 0)))), "slot to slot:\n{}", g.dump());
-    assert!(!g.blocks[0].insts.iter().any(|i| matches!(i, Inst::Store(..))), "{}", g.dump());
+    assert!(g.blocks.insts(0).iter().any(|i| matches!(i, Inst::Copy(d, s, 104) if d != s && g.blocks.insts(0).contains(&Inst::SlotAddr(*d, 1)) && g.blocks.insts(0).contains(&Inst::SlotAddr(*s, 0)))), "slot to slot:\n{}", g.dump());
+    assert!(!g.blocks.insts(0).iter().any(|i| matches!(i, Inst::Store(..))), "{}", g.dump());
     let mut mem: [u64; 14] = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(k as u64 + 1));
     let p = mem.as_mut_ptr() as u64;
     assert_eq!(run(&f, p), run(&g, p));
@@ -243,9 +244,11 @@ fn mixed_copy_rejects_overflowing_field_offsets_and_deltas() {
     // overflows; at MIN its distance from the source offset (80) underflows.
     for (source, delta) in [(false, i64::MAX), (false, i64::MIN), (true, i64::MAX)] {
         let mut f = build_mixed(Mixed::Whole);
-        let mut adds = f.blocks[0].insts.iter_mut().filter(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, _, 80)));
+        let mut insts = f.blocks.insts_mut(0);
+        let mut adds = insts.iter_mut().filter(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, _, 80)));
         let Inst::IBinI(_, _, _, _, k) = adds.nth(usize::from(!source)).unwrap() else { unreachable!() };
         *k = delta;
+        drop(insts);
         let before = f.dump();
         assert!(!opt::merge_copy_runs(&mut f));
         assert_eq!(f.dump(), before);
@@ -253,7 +256,7 @@ fn mixed_copy_rejects_overflowing_field_offsets_and_deltas() {
     let mut f = build_mixed(Mixed::Whole);
     let x = f.vreg(Cls::I);
     let p = f.params[0];
-    push(&mut f, 0, Inst::IBinI(IOp::Add, U64, x, p, i64::MAX));
+    push(&mut f, 0, Inst::IBinI(IOp::Add, U64, x, p.vreg, i64::MAX));
     assert!(opt::merge_copy_runs(&mut f), "an unrelated extreme offset preserves the slot copy");
     assert_eq!(copy_lengths(&f), [104, 104]);
 }

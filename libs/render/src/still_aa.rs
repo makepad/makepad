@@ -226,7 +226,7 @@ impl StillAa {
             let dv = &mut draw.draw_super.draw_vars;
             dv.set_texture(0, src);
             dv.set_texture(1, &read);
-            dv.set_uniform(cx.cx, live_id!(u_blend), &[weight, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_blend), &[weight, 0.0, 0.0, 0.0]);
         }
         let (pass, list) = self.pass.as_mut().unwrap();
         pass.set_size(cx, size);

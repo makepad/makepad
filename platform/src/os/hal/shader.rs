@@ -68,7 +68,7 @@ impl DrawVars {
         let entry = FnCachedShader { shader: shader_id, reached: Some(reached) };
         let cx = vm.host.cx_mut();
         mapping.scope_uniforms_gen = cx.next_uniform_gen();
-        cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: None, mapping });
+        cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: None, mapping, options: Default::default() });
         cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
         cx.draw_shaders.cache_functions_to_shader.insert(fnhash, entry);
         cx.draw_shaders.cache_code_to_shader.insert((code, pipe), shader_id);

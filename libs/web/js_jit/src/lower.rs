@@ -233,9 +233,11 @@ fn arithmetic_constant(code: &FunctionBytecode, op: Opcode, c: u32) -> Option<(O
 
 impl Builder<'_> {
     fn emit(&mut self, inst: Inst) {
-        let block = &mut self.f.blocks[self.bb as usize];
-        block.insts.push(inst);
-        block.pos.push(0);
+        self.f.blocks.at_mut(self.bb as usize).push(inst, 0);
+    }
+    fn emit_call(&mut self, callee: Callee, args: impl AsRef<[VReg]>, rets: impl AsRef<[VReg]>) {
+        let call = self.f.ops.call(callee, args, rets);
+        self.emit(call);
     }
     fn term(&mut self, t: Term) {
         self.f.blocks[self.bb as usize].term = t;
@@ -526,7 +528,7 @@ impl Builder<'_> {
 
     /// runtime::helper returns the new window only when this frame may continue.
     fn step(&mut self, sym: Sym, args: Vec<VReg>) {
-        self.emit(Inst::Call(Callee::Host(sym), args, vec![self.stack]));
+        self.emit_call(Callee::Host(sym), args, [self.stack]);
         self.guard(self.stack, self.exit);
     }
 
@@ -622,7 +624,7 @@ impl Builder<'_> {
         let mut call_args = Vec::with_capacity(1 + args.len());
         call_args.push(self.ctx);
         call_args.extend(args);
-        self.emit(Inst::Call(Callee::Host(kind.sym()), call_args, vec![ret]));
+        self.emit_call(Callee::Host(kind.sym()), call_args, [ret]);
         self.check_panic();
         ret
     }
@@ -659,7 +661,7 @@ impl Builder<'_> {
 
     fn slot_call(&mut self, kind: FastHost, args: Vec<VReg>, fail: u32) -> (VReg, VReg) {
         let (ptr, extra) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
-        self.emit(Inst::Call(Callee::Host(kind.sym()), args, vec![ptr, extra]));
+        self.emit_call(Callee::Host(kind.sym()), args, [ptr, extra]);
         if cfg!(any(panic = "unwind", relax)) {
             let live = self.f.block();
             let miss = self.f.block();
@@ -1025,7 +1027,7 @@ impl Builder<'_> {
         let chained = self.int(pair.chain.into());
         let args = vec![self.ctx, bits, func, indices, chained];
         let value = self.f.vreg(Cls::I);
-        self.emit(Inst::Call(Callee::Host(FastHost::FieldChain.sym()), args, vec![value, saved]));
+        self.emit_call(Callee::Host(FastHost::FieldChain.sym()), args, [value, saved]);
         self.check_panic();
         let hit = self.cmpi(Cond::Ne, value, JsValue::HOLE.bits());
         self.guard(hit, miss);
@@ -1767,7 +1769,7 @@ impl Builder<'_> {
         }
         self.bb = floats;
         if site.insn.op == Add && site.insn.a == site.insn.b
-            && !self.f.baseline && !self.loop_fallback.contains(&site.pc)
+            && !self.f.baseline() && !self.loop_fallback.contains(&site.pc)
         {
             // A running total can exceed the word range early in a loop.
             // Non-numbers still take the original coercion path.
@@ -2083,7 +2085,7 @@ impl Builder<'_> {
 
     fn leave(&mut self, v: VReg, status: u32) {
         let status = self.int(status.into());
-        self.term(Term::Ret(vec![v, status]));
+        self.term(Term::Ret2([v, status]));
     }
 
     // A panic can leave every stack and heap pointer stale. Return directly
@@ -2107,8 +2109,8 @@ impl Builder<'_> {
 
     /// A host call without a result.
     fn host(&mut self, kind: FastHost, args: Vec<VReg>) {
-        let args = std::iter::once(self.ctx).chain(args).collect();
-        self.emit(Inst::Call(Callee::Host(kind.sym()), args, vec![]));
+        let args: Vec<_> = std::iter::once(self.ctx).chain(args).collect();
+        self.emit_call(Callee::Host(kind.sym()), args, []);
         self.check_panic();
     }
 
@@ -2410,9 +2412,9 @@ impl Builder<'_> {
         let zero = self.int(0);
         self.store(frame, offset_of!(CallFrame, pc), 4, zero);
         let entry = self.load(target, offset_of!(NativeTarget, entry), 8);
-        let result = vec![self.f.vreg(Cls::I), self.f.vreg(Cls::I)];
-        self.emit(Inst::Call(Callee::Indirect(entry), vec![self.ctx, zero, self.stack, target], result.clone()));
-        self.term(Term::Ret(result));
+        let result = [self.f.vreg(Cls::I), self.f.vreg(Cls::I)];
+        self.emit_call(Callee::Indirect(entry), [self.ctx, zero, self.stack, target], result);
+        self.term(Term::Ret2(result));
         self.bb = other;
     }
 
@@ -2822,7 +2824,7 @@ impl Builder<'_> {
         let how = self.imm(IOp::Or, argc, runtime::DIRECT | if construct { runtime::CONSTRUCT } else { 0 });
         let registers = self.imm(IOp::Add, self.stack, window as u64 + 16);
         let value = self.f.vreg(Cls::I);
-        self.emit(Inst::Call(Callee::Indirect(entry), vec![self.ctx, how, registers, target], vec![value, left]));
+        self.emit_call(Callee::Indirect(entry), [self.ctx, how, registers, target], [value, left]);
         self.check_panic();
         self.guard_cmpi(Cond::Eq, left, runtime::RETURN.into(), slow);
         // Pop the callee. Its helpers may have moved both stacks.
@@ -2897,7 +2899,7 @@ impl Builder<'_> {
         }
         let a = self.int(site.insn.b.into());
         let b = self.int(next.insn.b.into());
-        self.emit(Inst::Call(Callee::Host(FastHost::UpvaluePair.sym()), vec![self.ctx, self.closure, a, b], vec![x, y]));
+        self.emit_call(Callee::Host(FastHost::UpvaluePair.sym()), [self.ctx, self.closure, a, b], [x, y]);
         self.check_panic();
         self.jump(ready);
         self.bb = ready;
@@ -2948,7 +2950,7 @@ impl Builder<'_> {
         let index = self.int(site.insn.b.into());
         let ic = self.int(c.into());
         let host = Callee::Host(FastHost::UpvalueField.sym());
-        self.emit(Inst::Call(host, vec![self.ctx, self.closure, index, ic], vec![receiver, field]));
+        self.emit_call(host, [self.ctx, self.closure, index, ic], [receiver, field]);
         self.check_panic();
         self.jump(ready);
         self.bb = ready;
@@ -3205,7 +3207,7 @@ impl Builder<'_> {
                     (FastHost::IteratorNext, vec![self.ctx, obj, self.local(b + 1)])
                 };
                 let (first, second) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
-                self.emit(Inst::Call(Callee::Host(host.sym()), args, vec![first, second]));
+                self.emit_call(Callee::Host(host.sym()), args, [first, second]);
                 self.check_panic();
                 let slow = self.f.block();
                 self.guard_present(first, slow);
@@ -3320,11 +3322,11 @@ fn builder<'a>(code: &'a FunctionBytecode, layout: &'a Layout, flow: &'a Flow, p
     -> (Builder<'a>, VReg, VReg)
 {
     let mut f = Func::new("web_js".into(), 0);
-    f.keep_frames = true;
+    f.set_keep_frames(true);
     let bb = f.block();
     let [ctx, start, registers, target] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params.extend([ctx, start, registers, target]);
-    f.rets.extend([Cls::I, Cls::I]);
+    f.set_params([ctx, start, registers, target]);
+    f.set_rets([Cls::I, Cls::I]);
     let [stack, ics, closure, consts] = std::array::from_fn(|_| f.vreg(Cls::I));
     let exit = f.block();
     let mut blocks = vec![exit; layout.ops.len()];
@@ -3426,7 +3428,7 @@ fn dispatch(b: &mut Builder<'_>, start: VReg) {
     if flow.arguments != 0 {
         b.materialize_arguments(start, status);
     }
-    b.term(Term::Ret(vec![result, status]));
+    b.term(Term::Ret2([result, status]));
 }
 
 /// Generate a linked image only if its unwind metadata describes a frame
@@ -3448,9 +3450,9 @@ pub(crate) fn compile(
     let generate = |f: &Func| finish_code(target::compile(opts, f, &env).ok()?);
     // Stream straight-line bodies. Keep the register allocator for loops
     // and as a fallback if streaming needed too much spill space.
-    if f.baseline {
+    if f.baseline() {
         if let Some(image) = generate(&f) { return Some(image); }
-        f.baseline = false;
+        f.set_baseline(false);
     }
     generate(&f)
 }
@@ -3467,11 +3469,11 @@ fn finish_code(mut emitted: target::Compiled) -> Option<(Box<[u8]>, u32)> {
 
 fn baseline(code: &FunctionBytecode, layout: &Layout, flow: &Flow, cells: bool, profile: Option<JitProfile<'_>>) -> Option<Func> {
     let (mut b, start, target) = builder(code, layout, flow, profile);
-    b.f.baseline = !flow.loops();
+    b.f.set_baseline(!flow.loops());
     let elements = flow.sites.iter().filter(|site| {
         matches!(site.insn.op, Opcode::GetElem | Opcode::SetElem) && !flow.reads_arguments(site.insn)
     }).count();
-    if elements > MAX_DIRECT_ELEMENTS || elements > 0 && !b.f.baseline {
+    if elements > MAX_DIRECT_ELEMENTS || elements > 0 && !b.f.baseline() {
         let slot = b.f.slot((DENSE_VIEWS * size_of::<DenseView>()) as u32, 8);
         let views = b.f.vreg(Cls::I);
         b.emit(Inst::SlotAddr(views, slot));
@@ -3535,13 +3537,13 @@ fn baseline(code: &FunctionBytecode, layout: &Layout, flow: &Flow, cells: bool, 
     }
     b.f.verify().ok()?;
     passes::merge_blocks(&mut b.f);
-    if b.f.baseline {
+    if b.f.baseline() {
         passes::dce(&mut b.f);
     } else {
         passes::simplify_fold_dce(&mut b.f, None, true);
     }
     passes::relayout(&mut b.f);
-    if !b.f.baseline { passes::addr_modes(&mut b.f); }
+    if !b.f.baseline() { passes::addr_modes(&mut b.f); }
     b.f.verify().ok()?;
     Some(b.f)
 }
@@ -3654,8 +3656,8 @@ fn consecutive_captures_share_a_host_lookup() {
         let code = cx.vm.heap.func(cx.vm.closure_func(pair).unwrap());
         let (layout, flow) = Layout::verify(code).unwrap();
         let ir = baseline(code, &layout, &flow, true, None).unwrap();
-        let pair = Callee::Host(FastHost::UpvaluePair.sym());
-        assert!(ir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(c, ..) if c == &pair)));
+        let pair = FastHost::UpvaluePair.sym();
+        assert!(ir.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(ir.ops.as_call(i), Some(CallRef { callee: Callee::Host(c), .. }) if c == pair)));
         Ok(())
     }).unwrap();
 }
@@ -3692,8 +3694,8 @@ fn wide_closures_copy_ids_once_and_reload_their_values_after_reentry() {
         let code = cx.vm.heap.func(func);
         let (layout, flow) = Layout::verify(code).unwrap();
         let ir = baseline(code, &layout, &flow, true, None).unwrap();
-        let fetch = Callee::Host(FastHost::CaptureIds.sym());
-        let reads = ir.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(c, ..) if c == &fetch));
+        let fetch = FastHost::CaptureIds.sym();
+        let reads = ir.blocks.iter().flat_map(|b| b.insts).filter(|i| matches!(ir.ops.as_call(i), Some(CallRef { callee: Callee::Host(c), .. }) if c == fetch));
         assert_eq!(reads.count(), 1);
         Ok(())
     }).unwrap();
@@ -3715,8 +3717,8 @@ fn captured_field_uses_live_cells_and_retries_accessors() {
         let code = cx.vm.heap.func(cx.vm.closure_func(read).unwrap());
         let (layout, flow) = Layout::verify(code).unwrap();
         let ir = baseline(code, &layout, &flow, true, None).unwrap();
-        let pair = Callee::Host(FastHost::UpvalueField.sym());
-        assert!(ir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(c, ..) if c == &pair)));
+        let pair = FastHost::UpvalueField.sym();
+        assert!(ir.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(ir.ops.as_call(i), Some(CallRef { callee: Callee::Host(c), .. }) if c == pair)));
         Ok(())
     }).unwrap();
     let jit = std::sync::Arc::new(crate::RelaxJsJit::with_threshold(1));
@@ -3745,7 +3747,7 @@ fn optimized_index_is_masked_and_script_literals_are_blinded() {
         let code = cx.vm.heap.func(cx.vm.closure_func(f).unwrap());
         let (layout, flow) = Layout::verify(code).unwrap();
         let ir = baseline(code, &layout, &flow, true, None).unwrap();
-        let insts = || ir.blocks.iter().flat_map(|b| &b.insts);
+        let insts = || ir.blocks.iter().flat_map(|b| b.insts);
         let immediates = insts().filter_map(|inst| match inst {
             Inst::Iconst(_, k) | Inst::IBinI(_, _, _, _, k) => Some(*k as u64),
             _ => None,

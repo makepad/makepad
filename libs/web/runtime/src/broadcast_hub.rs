@@ -5,7 +5,7 @@
 //! subscriptions change the directory and copy the topic's subscriber list.
 use crate::frames::FrameTask;
 use crate::js_host::{accessor, method, host_parts, with_host, WebHost};
-use crate::messaging_js::{define_interface, new_proto, new_target, Inbox, Owner, MAX_PORT_TASKS_PER_TURN};
+use crate::messaging_js::{new_proto, new_target, Inbox, Owner, MAX_PORT_TASKS_PER_TURN};
 use crate::session::{Events, PageSession};
 use crate::structured_wire::{serialize_with_transfer, WirePayload};
 use crate::WakeFn;
@@ -175,7 +175,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let s = &mut h.sub.wiz.bc;
     s.hub = Some(h.config.broadcast_hub.clone().unwrap_or_else(BroadcastHub::new));
     s.wake = h.config.wake.clone();
-    let proto = define_interface(vm, h, "BroadcastChannel", "EventTarget", construct);
+    let proto = crate::messaging_js::define_constructor(vm, h, "BroadcastChannel", "EventTarget", 1, construct);
     accessor(vm, proto, "name", Some(|cx, t, _| with_host(cx, |vm, h| {
         let tid = channel_tid(vm, h, t)?;
         Ok(vm.new_string(&h.sub.wiz.bc.channels[&tid].name))
@@ -187,7 +187,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         if let (Some(sub), Some(hub)) = (s.channels.get_mut(&tid).and_then(|c| c.sub.take()), &s.hub) { hub.unsubscribe(sub.receiver.id); }
         Ok(JsValue::UNDEFINED)
     }));
-    crate::events_js::event_handlers!(vm, proto; "messageerror");
+    crate::events_js::event_handlers!(vm, proto; "message", "messageerror");
 }
 
 fn construct(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -257,7 +257,7 @@ impl PageSession {
             if !self.host.frame_task_live(channel.owner) { continue; }
             self.deliver_in_realm(channel.obj, channel.owner, &message.origin, events,
                 |cx| crate::structured_wire::deserialize_broadcast(cx, &message.payload));
-            if self.document != doc { return; }
+            if self.document != doc || self.task_slice_spent() { return; }
         }
     }
 }

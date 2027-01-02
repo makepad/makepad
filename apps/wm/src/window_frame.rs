@@ -1,3 +1,4 @@
+use crate::desk::{visible_parts, whole_pixels};
 use makepad_widgets::gauss_view::CaptureGauss;
 use makepad_widgets::makepad_draw::overlay::{Overlay, OverlayScope};
 use makepad_widgets::*;
@@ -15,19 +16,29 @@ script_mod! {
     }
     mod.draw.window_sd = window_sd
 
+    // How the edge of a `size` window takes its surface at `p` (points): the premultiplied light
+    // and opacity of the 1-px rim just inside its rounded edge (`rim` = luminance, opacity),
+    // and what is left of the surface under it (in y). Square and rimless: all of it.
+    let window_cut = fn(p: vec2, size: vec2, radius: float, rim: vec2) -> vec2 {
+        if radius < 0.001 && rim.y < 0.001 { return vec2(0.0, 1.0) }
+        let step = length(dFdx(p))
+        let aa = 1.0 / max(length(vec2(step, length(dFdy(p)))), 0.00001)
+        let d = window_sd(p, size, radius)
+        // Inside the rim: nearly all of the window.
+        if d < -1.0 - 2.0 / aa { return vec2(0.0, 1.0) }
+        let h = 0.5 * step
+        let line = (smoothstep(-1.0 - h, -1.0 + h, d) - smoothstep(-h, h, d)) * rim.y
+        return vec2(line, clamp(0.5 - d * aa, 0.0, 1.0) * (1.0 - line))
+    }
+    mod.draw.window_cut = window_cut
+
     // A window's surface as the desk shows it: the premultiplied `color` at `p` (points) in a
     // `size` window, cut at its rounded edge, under the 1-px rim just inside that edge
     // (`rim` = luminance, opacity). The rim rides on the surface quad: no pass of its own
     // over the whole window. Square and rimless, `color` is shown as it is.
     mod.draw.window_edge = fn(color: vec4, p: vec2, size: vec2, radius: float, rim: vec2) -> vec4 {
-        if radius < 0.001 && rim.y < 0.001 { return color }
-        let d = window_sd(p, size, radius)
-        let step = length(dFdx(p))
-        let aa = 1.0 / max(length(vec2(step, length(dFdy(p)))), 0.00001)
-        let cover = clamp(0.5 - d * aa, 0.0, 1.0)
-        let h = 0.5 * step
-        let line = (smoothstep(-1.0 - h, -1.0 + h, d) - smoothstep(-h, h, d)) * rim.y
-        return vec4(vec3(rim.x * line), line) + color * (cover * (1.0 - line))
+        let cut = window_cut(p, size, radius, rim)
+        return vec4(vec3(rim.x * cut.x), cut.x) + color * cut.y
     }
 
     // A window's drop shadow in the strips around it (the desk's `shadow_strips`): a key light over an
@@ -35,15 +46,16 @@ script_mod! {
     // blur of the sharp box: at the key's sigma the corner it leaves out moves it by under
     // 0.03. The narrow ambient layer is one erf (Abramowitz-Stegun 7.1.27) over the rounded
     // box's distance, its corner widened to 1.63 sigma, where a blurred corner falls off like
-    // a circle of about that radius.
+    // a circle of about that radius. Which GPU draws it so is `device_shaders`' to say.
     mod.draw.DrawWindowShadow = set_type_default() do #(DrawWindowShadow::script_shader(vm)) {
+        ..mod.draw._WindowShadowDevice,
         ..mod.draw.DrawQuad
         window_box: vec4(0.0, 0.0, 0.0, 0.0)
         key: vec4(0.0, 0.0, 0.0, 0.0)
         ambient: vec4(0.0, 0.0, 0.0, 0.0)
         shape: vec4(0.0, 0.0, 0.0, 0.0)
         window_sd: window_sd
-        pixel: fn() {
+        exact_pixel: fn() -> vec4 {
             let p = self.pos * self.rect_size - self.window_box.xy
             let size = self.window_box.zw
             let radius = self.shape.x
@@ -64,6 +76,44 @@ script_mod! {
             return vec4(0.0, 0.0, 0.0, mix(shadow, 1.0, edge * self.shape.y) * outside * self.shape.z)
         }
     }
+
+    // A window's surface well inside its edge, where nothing cuts it: nearly all of the window.
+    // Everything but the sample is the same or linear across the quad, so the vertices do it.
+    mod.draw.DrawWindowInside = set_type_default() do #(DrawWindowInside::script_shader(vm)) {
+        ..mod.draw.DrawQuad
+        image: texture_2d(float)
+        crop: vec4(0.0, 0.0, 1.0, 1.0)
+        stretch: vec2(1.0, 1.0)
+        last: vec2(1.0, 1.0)
+        tint: vec4(1.0, 1.0, 1.0, 1.0)
+        // Where the surface is read, and the last place it may be.
+        place: varying(vec4(0.0))
+        light: varying(vec4(0.0))
+        vertex: fn() {
+            let at = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
+            let uv = (self.crop.xy + self.pos * self.crop.zw) * self.stretch
+            self.place = vec4(uv.x, uv.y, self.last.x, self.last.y)
+            self.light = self.tint
+            return at
+        }
+        pixel: fn() {
+            return self.image.sample(min(self.place.xy, self.place.zw)) * self.light
+        }
+    }
+}
+
+/// A window's surface inside its edge (`mod.draw.DrawWindowInside`).
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWindowInside {
+    #[deref] draw_super: DrawQuad,
+    /// The part of the surface the quad shows: origin and size, of 1.
+    #[live] pub crop: Vec4f,
+    /// What that is scaled by, and where the surface's last texel is read.
+    #[live] pub stretch: Vec2f,
+    #[live] pub last: Vec2f,
+    /// Multiplies the premultiplied colour.
+    #[live] pub tint: Vec4f,
 }
 
 /// How the desk shows a window's surface: its visible corner radius and its rim
@@ -73,6 +123,34 @@ pub struct WindowEdge {
     pub radius: f32,
     /// Luminance and opacity of the 1-px line just inside the edge.
     pub rim: Vec2f,
+}
+
+impl WindowEdge {
+    /// The part of a window at `r` that its edge leaves as it is, on whole device pixels: past
+    /// the rim and its antialiasing, at the corners too.
+    pub fn inside(&self, r: Rect, dpi: f64) -> Option<Rect> {
+        if self.radius < 0.001 && self.rim.y < 0.001 { return Some(r); }
+        let inset = self.radius as f64 * 0.3 + 3.0;
+        whole_pixels(Rect { pos: r.pos + dvec2(inset, inset), size: r.size - dvec2(2.0 * inset, 2.0 * inset) }, dpi)
+    }
+
+    /// What of a surface at `r` is drawn without its edge, and what with it, where `parts` of the
+    /// surface show (None: all of it). The edge's shading covers no more than a thin frame.
+    pub fn split(&self, r: Rect, parts: Option<Vec<Rect>>, dpi: f64) -> (Option<Vec<Rect>>, Vec<Rect>) {
+        let Some(inside) = self.inside(r, dpi) else { return (Some(Vec::new()), parts.unwrap_or_else(|| vec![r])) };
+        if inside == r { return (parts, Vec::new()); }
+        let parts = parts.unwrap_or_else(|| vec![r]);
+        let frame = parts.iter().flat_map(|part| visible_parts(*part, [inside], 0.0)).collect();
+        (Some(parts.iter().filter_map(|part| overlap(*part, inside)).collect()), frame)
+    }
+}
+
+/// What `a` and `b` share, if anything.
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (ae, be) = (a.pos + a.size, b.pos + b.size);
+    let pos = dvec2(a.pos.x.max(b.pos.x), a.pos.y.max(b.pos.y));
+    let size = dvec2(ae.x.min(be.x), ae.y.min(be.y)) - pos;
+    (size.x > 0.0 && size.y > 0.0).then_some(Rect { pos, size })
 }
 
 /// A window's drop shadow (`mod.draw.DrawWindowShadow`). Every value is an instance: the
@@ -199,6 +277,18 @@ impl WindowFrame {
         self.overlay_scope = Some(self.overlay.begin_nested_for_pass(cx, pass));
         self.gauss.begin(cx, pass, rect.pos, rect.size, root_size);
     }
+    /// Shows the last recording again, unless something in it asked to be drawn: then this
+    /// answers `false`, and the frame wants a `begin`. Its pass stays in the tree of passes, so
+    /// what animates in its shaders alone goes on.
+    pub fn keep(&mut self, cx: &mut Cx2d) -> bool {
+        let list = self.list.id();
+        if self.frozen || cx.draw_lists[list].codeflow_parent_id != cx.draw_list_stack.last().copied()
+            || cx.draw_event.draw_list_will_redraw(cx, list) {
+            return false;
+        }
+        cx.make_child_pass(&self.pass);
+        true
+    }
     pub fn end(&mut self, cx: &mut Cx2d) {
         let pass = self.pass.draw_pass_id();
         // The scene (when a pyramid was built) goes under the overlays,
@@ -277,22 +367,36 @@ mod tests {
         }
     }
 
-    /// The window's shadow compiles on every backend (with it `mod.draw.window_sd`, which the
-    /// surfaces' `window_edge` measures with).
+    /// What the desk draws over every window compiles on every backend: the shadow and the
+    /// surface (with them `mod.draw.window_sd` and `window_cut`), the chrome and its glyphs.
     #[test]
-    fn the_window_shadow_compiles_on_every_backend() {
+    fn the_window_shaders_compile_on_every_backend() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
+            crate::device_shaders::script_mod(vm);
             super::script_mod(vm);
-            for (backend, value) in [
-                ("metal", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowShadow, "metal", false)})),
-                ("hlsl", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowShadow, "hlsl", false)})),
-                ("glsl", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowShadow, "glsl", false)})),
-                ("wgsl", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowShadow, "wgsl", false)})),
-            ] {
-                let text = vm.heap().string_with(value, |_heap, text| text.to_string()).expect("the compiler answers with source");
-                assert!(!text.starts_with("ERRORS"), "the shadow on {backend}: {text}");
+            crate::domain_view::script_mod(vm);
+            crate::desktop::script_mod(vm);
+            crate::scene::script_mod(vm);
+            let chrome = crate::desktop::DrawDesktopChrome::script_shader(vm);
+            let caption = crate::desktop::DrawMacCaption::script_shader(vm);
+            script_eval!(vm, {
+                mod.draw.TestChrome = #(chrome){}
+                mod.draw.TestCaption = #(caption){}
+            });
+            for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                for (name, value) in [
+                    ("shadow", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowShadow, #(backend.to_string()), false)})),
+                    ("inside", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowInside, #(backend.to_string()), false)})),
+                    ("surface", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DrawDomain, #(backend.to_string()), false)})),
+                    ("chrome", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.TestChrome, #(backend.to_string()), false)})),
+                    ("caption", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.TestCaption, #(backend.to_string()), false)})),
+                    ("wallpaper", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.WmWallpaperView.draw_bg, #(backend.to_string()), false)})),
+                ] {
+                    let text = vm.heap().string_with(value, |_heap, text| text.to_string()).expect("the compiler answers with source");
+                    assert!(!text.starts_with("ERRORS"), "the {name} on {backend}: {text}");
+                }
             }
         });
     }

@@ -47,9 +47,9 @@ pub fn hub_rows(local_only: bool) -> Vec<ProviderRow> {
 
 /// The shared Claude model list: the hub owns it, since its Claude refuses any model not on it.
 pub use makepad_ai_hub::claude_cli::CLAUDE_MODELS;
-pub const DEFAULT_CLAUDE_MODEL: &str = CLAUDE_MODELS[2].0;
+pub use makepad_ai_hub::providers::claude_api::DEFAULT_CLAUDE_MODEL;
 /// A chat turn's output room: these models always think, and the thinking
-/// counts against it. All three stream up to 128K.
+/// counts against it. All four stream up to 128K.
 const CHAT_MAX_TOKENS: u32 = 64_000;
 
 pub(super) fn claude_model_label(model: &str) -> &str {
@@ -367,7 +367,8 @@ mod tests {
         let cli: Vec<_> = rows.iter().filter(|r| r.choice.slug().starts_with("claude-cli")).collect();
         assert_eq!(cli.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), [
             "Claude Code (this machine)", "Claude Code (this machine) · Fable 5.2",
-            "Claude Code (this machine) · Opus 5.5", "Claude Code (this machine) · Sonnet 5.5",
+            "Claude Code (this machine) · Opus 5.6", "Claude Code (this machine) · Opus 5.5",
+            "Claude Code (this machine) · Sonnet 5.5",
         ]);
         assert!(cli.iter().all(|r| r.unavailable.as_deref() == Some("local AI only")));
         for &(id, label) in CLAUDE_MODELS {

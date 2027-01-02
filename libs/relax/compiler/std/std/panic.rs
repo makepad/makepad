@@ -193,14 +193,9 @@ thread_local! {
     static PAYLOAD: core::cell::Cell<Option<core::ptr::NonNull<dyn Any + Send>>> = const { core::cell::Cell::new(None) };
 }
 
-thread_local! {
-    /// This thread's panic nesting (real std's LOCAL_PANIC_COUNT role), for core::panicking.
-    static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-}
-
 /// core::panicking's per-thread depth counter: +1 on entry (returns the new depth), -1 on exit.
 pub(crate) fn panic_depth_step(delta: i32) -> u32 {
-    match DEPTH.try_with(|d| {
+    match sys::rt::HOOK_DEPTH.try_with(|d| {
         let n = (d.get() as i32 + delta) as u32;
         d.set(n);
         n
@@ -249,7 +244,7 @@ pub(crate) fn take_payload() -> Box<dyn Any + Send> {
     }
 }
 
-/// Clears any stale payload and makes sure panics record theirs (thread start does the same).
+/// Clears any stale payload and makes sure panics record theirs (thread start).
 pub(crate) fn prepare_payload() {
     sys::rt::install_core_hook();
     clear_payload();
@@ -269,15 +264,23 @@ pub(crate) fn catch_boundary<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R
 
 fn catch_inner<F: FnOnce() -> R + UnwindSafe, R>(f: F, caught: bool) -> Result<R, Box<dyn Any + Send + 'static>> {
     let mut slot: (Option<F>, Option<R>) = (Some(f), None);
+    match (catch_slot(run_slot::<F, R>, &mut slot as *mut (Option<F>, Option<R>) as *mut u8, caught), slot.1) {
+        (None, Some(r)) => Ok(r),
+        (payload, _) => Err(payload.unwrap_or_else(take_payload)),
+    }
+}
+
+/// Runs `run(slot)`: the payload if it panicked. What a catch does whatever it runs, once.
+#[inline(never)]
+fn catch_slot(run: fn(*mut u8), slot: *mut u8, caught: bool) -> Option<Box<dyn Any + Send + 'static>> {
+    // a destructor may catch while a panic unwinds through it: that panic keeps its payload
+    let outer = if sys::rt::panicking() { PAYLOAD.try_with(|c| c.take()).unwrap_or(None) } else { None };
     prepare_payload();
-    let panicked = sys::rt::catch_panic(run_slot::<F, R>, &mut slot as *mut (Option<F>, Option<R>) as *mut u8, caught);
-    if panicked {
-        return Err(take_payload());
+    let payload = if sys::rt::catch_panic(run, slot, caught) { Some(take_payload()) } else { None };
+    if let Some(p) = outer {
+        store_payload(unsafe { Box::from_raw(p.as_ptr()) });
     }
-    match slot.1 {
-        Some(r) => Ok(r),
-        None => Err(take_payload()),
-    }
+    payload
 }
 
 fn run_slot<F: FnOnce() -> R, R>(p: *mut u8) {

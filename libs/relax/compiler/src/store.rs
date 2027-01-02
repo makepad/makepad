@@ -558,24 +558,27 @@ fn epoch(dir: &Path) -> u64 {
     if let Some(&e) = map.get(dir) {
         return e;
     }
-    static BOOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    let Some(boot) = BOOT.get_or_init(|| {
-        let _k = crate::zone_alloc::kept();
-        EPOCH_READS.fetch_add(1, Ordering::Relaxed);
-        boot_identity()
-    }) else {
-        return 0;
-    };
+    let Some(boot) = boot() else { return 0 };
     EPOCH_READS.fetch_add(1, Ordering::Relaxed);
     // a folder not there yet: no epoch this time (its commits are checked as an earlier epoch's)
     let Some(mount) = mount_identity(dir) else { return 0 };
-    let mut b = boot.clone();
+    let mut b = boot.to_vec();
     b.push(0);
     b.extend_from_slice(&mount);
     let e = sum64(&b) | 1;
     let _k = crate::zone_alloc::kept();
     map.insert(dir.to_path_buf(), e);
     e
+}
+
+/// The machine's boot (`boot_identity`), read once a process.
+pub(crate) fn boot() -> Option<&'static [u8]> {
+    static BOOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        let _k = crate::zone_alloc::kept();
+        EPOCH_READS.fetch_add(1, Ordering::Relaxed);
+        boot_identity()
+    }).as_deref()
 }
 
 /// The epochs this process found, by folder.
@@ -636,6 +639,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     }
     let mut b = [0u8; 64];
     let mut n = b.len();
+    // SAFETY: the kernel writes at most `n` bytes into `b`, and nothing is set.
     let r = unsafe { sysctlbyname(c"kern.bootsessionuuid".as_ptr(), b.as_mut_ptr().cast(), &mut n, std::ptr::null_mut(), 0) };
     (r == 0 && n >= 32).then(|| b[..n].to_vec())
 }
@@ -652,6 +656,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     }
     let mut b = [0u64; 6];
     let mut ret = 0u32;
+    // SAFETY: the call writes at most the 48 bytes of `b`.
     let r = unsafe { NtQuerySystemInformation(3, b.as_mut_ptr().cast(), 48, &mut ret) };
     (r >= 0 && b[0] != 0).then(|| b[0].to_le_bytes().to_vec())
 }
@@ -668,7 +673,7 @@ fn mount_identity(dir: &Path) -> Option<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(dir).ok()?.dev().to_le_bytes();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if let Some(id) = unique_mount_id(dir) {
+    if let Some(id) = mount_id(dir, STATX_MNT_ID_UNIQUE) {
         return Some([&dev[..], &id.to_le_bytes()].concat());
     }
     Some(dev.to_vec())
@@ -679,20 +684,71 @@ fn mount_identity(dir: &Path) -> Option<Vec<u8>> {
     std::fs::metadata(dir).ok().map(|_| Vec::new())
 }
 
-/// The unique id of the mount `dir` is on (statx STATX_MNT_ID_UNIQUE, Linux 6.8+).
+/// The mount of `dir`'s filesystem, where no other mount of this boot can be taken for it: by its
+/// unique id (Linux 6.8+, glibc), or as the volume the machine runs from, which stays mounted until
+/// the machine stops. None: the device may be one that went away and came back (`mount_identity`
+/// accepts that), as for any other volume of a Mac and any of Windows.
+pub(crate) fn mount_instance(dir: &Path) -> Option<Vec<u8>> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(id) = mount_id(dir, STATX_MNT_ID_UNIQUE) {
+        return Some([&b"mount"[..], &id.to_le_bytes()].concat());
+    }
+    on_system_volume(dir).then(|| b"system".to_vec())
+}
+
+/// By the id of the mount (Linux 5.8+), which no other has while the booted one is there. The device is
+/// not enough: a bind mount of the same one can go and come back.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn unique_mount_id(dir: &Path) -> Option<u64> {
+fn on_system_volume(dir: &Path) -> bool {
+    static BOOTED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let booted = *BOOTED.get_or_init(|| booted_root(&std::fs::read_to_string("/proc/self/mountinfo").ok()?));
+    booted.is_some() && mount_id(dir, STATX_MNT_ID) == booted
+}
+
+/// By the kernel's own record of the mount, which no chroot changes: the filesystem it booted, or the
+/// data volume beside it. Both are in use until the machine stops.
+#[cfg(target_vendor = "apple")]
+fn on_system_volume(dir: &Path) -> bool {
+    crate::dirs::mounted_on(dir).is_some_and(|(at, booted)| booted || at == b"/System/Volumes/Data")
+}
+
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+fn on_system_volume(_: &Path) -> bool {
+    false
+}
+
+/// The id of the mount at `/` if it is the filesystem the machine booted, by the mounts this process
+/// sees: the one mount there, on the kernel's own first mount (1). A container's or a chroot's is on
+/// another, or no mount.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn booted_root(mountinfo: &str) -> Option<u64> {
+    // (mount id, parent id, device, root, mount point, ..)
+    let mut roots = mountinfo.lines().map(|l| l.split(' ').collect::<Vec<_>>()).filter(|f| f.get(4) == Some(&"/"));
+    let root = roots.next().filter(|f| f[1] == "1" && roots.next().is_none())?;
+    root[0].parse().ok()
+}
+
+/// The id of a mount among those there now (Linux 5.8+). One made later can have it again.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const STATX_MNT_ID: u32 = 0x1000;
+/// The id no other mount of this boot ever has (Linux 6.8+).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+
+/// The id, of this kind, of the mount `dir` is on. None: the kernel does not give it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mount_id(dir: &Path, kind: u32) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
         fn statx(dirfd: i32, path: *const std::ffi::c_char, flags: i32, mask: u32, buf: *mut u64) -> i32;
     }
     const AT_FDCWD: i32 = -100;
-    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // struct statx: 256 bytes; stx_mask is its first u32, stx_mnt_id the u64 at byte 144
     let mut buf = [0u64; 32];
-    let r = unsafe { statx(AT_FDCWD, path.as_ptr(), 0, STATX_MNT_ID_UNIQUE, buf.as_mut_ptr()) };
-    (r == 0 && (buf[0] as u32) & STATX_MNT_ID_UNIQUE != 0).then_some(buf[18])
+    // SAFETY: the path ends in a zero and `buf` is a whole struct statx.
+    let r = unsafe { statx(AT_FDCWD, path.as_ptr(), 0, kind, buf.as_mut_ptr()) };
+    (r == 0 && (buf[0] as u32) & kind != 0).then_some(buf[18])
 }
 
 /// The first-read checks of an earlier epoch's payloads (Store::get_at) this process made: what a
@@ -3286,6 +3342,33 @@ pub(crate) fn set_epoch(e: u64) {
 pub(crate) mod tests {
     use super::*;
 
+    /// Only a mount that no other of this boot can be taken for has an identity.
+    #[test]
+    fn a_mount_instance_is_unique_in_its_boot() {
+        let booted = "22 29 0:20 / /proc rw - proc proc rw\n29 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n";
+        assert_eq!(booted_root(booted), Some(29));
+        assert_eq!(booted_root(&format!("{booted}40 29 8:2 /srv /cache/slabs rw - ext4 /dev/sda2 rw\n")), Some(29), "not the id of a bind mount of its device");
+        assert_eq!(booted_root("812 700 0:52 / / rw - overlay overlay rw\n"), None, "a container's");
+        assert_eq!(booted_root("22 29 0:20 / /proc rw - proc proc rw\n"), None, "a chroot's: no mount at its root");
+        assert_eq!(booted_root(&format!("{booted}40 29 8:3 / / rw - ext4 /dev/sda3 rw\n")), None, "another over it");
+        assert_eq!(mount_instance(Path::new("/no/such/folder")), None);
+        #[cfg(target_os = "macos")]
+        assert!(mount_instance(Path::new("/")).is_some());
+        #[cfg(target_os = "macos")]
+        assert_eq!(mount_instance(Path::new("/dev")), None, "a device folder is no system volume");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let id = |dir: &str, kind| mount_id(Path::new(dir), kind);
+            assert_eq!(mount_instance(Path::new("/proc")).is_some(), id("/proc", STATX_MNT_ID_UNIQUE).is_some(), "/proc is no system volume");
+            assert!(!on_system_volume(Path::new("/proc")));
+            for kind in [STATX_MNT_ID, STATX_MNT_ID_UNIQUE] {
+                if let Some(root) = id("/", kind) { assert_ne!(id("/proc", kind), Some(root)); }
+            }
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            if let (Some(root), Some(at)) = (booted_root(&mounts), id("/", STATX_MNT_ID)) { assert_eq!(root, at); }
+        }
+    }
+
     pub(crate) static COMMITS_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Simulate a whole-file store in an isolated test, including its pool workers.
@@ -4674,6 +4757,7 @@ pub fn detach_pack<B: crate::cache::pool_runtime::LiveBackend>(
 
 /// Open the writable authority. Read-only and verify readers use DesktopPool directly.
 pub fn desktop_pool(root: &Path) -> Result<Arc<PoolPublisher<DesktopPool>>, String> {
+    // (this settles the root for a publisher that is found below too)
     let backend = DesktopPool::open(root, crate::cache::Mode::On)?;
     let path = root.canonicalize().map_err(|e| e.to_string())?;
     let mut pools = DESKTOP_POOLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4915,6 +4999,7 @@ pub mod pool_pal {
     use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Weak};
 
     const POOL: &[u8] = b"/cache/code/selector.bin";
@@ -4981,13 +5066,20 @@ pub mod pool_pal {
         Ok(Some(SelectorV2::decode(bytes)?))
     }
 
-    struct Hold(u64);
+    struct Hold { handle: u64, lease: bool }
+
+    static LEASES_ENDED: AtomicU64 = AtomicU64::new(0);
+
+    /// How many leases of a generation ended. Files that a sweep left because a lease reads them
+    /// can go only once this has changed.
+    pub fn leases_ended() -> u64 { LEASES_ENDED.load(Ordering::Acquire) }
 
     impl Drop for Hold {
         fn drop(&mut self) {
             // SAFETY: this is the unique owner of the handle returned by store_hold.
-            let status = unsafe { __mkp_store_release(self.0) };
+            let status = unsafe { __mkp_store_release(self.handle) };
             if status != 0 { eprintln!("pool hold release failed ({status})"); }
+            if self.lease { LEASES_ENDED.fetch_add(1, Ordering::Release); }
         }
     }
 
@@ -4996,7 +5088,7 @@ pub mod pool_pal {
         // SAFETY: both slices and the full output object live across the synchronous call.
         let status = unsafe { __mkp_store_hold(kind, POOL.as_ptr(), POOL.len(), key.as_ptr(), key.len(), &mut out) };
         if status != 0 { return Err(error(status)) }
-        let guard = Hold(out.handle);
+        let guard = Hold { handle: out.handle, lease: kind == LEASE };
         Ok((guard, selector(out.len, &out.selector)?))
     }
 
@@ -5345,7 +5437,7 @@ pub mod pool_pal {
             let path = self.layout.file(file);
             let key = path.as_os_str().as_encoded_bytes();
             // SAFETY: the session owns the collector and the key lives until return.
-            match unsafe { __mkp_store_collect_delete(self.guard.0, key.as_ptr(), key.len()) } {
+            match unsafe { __mkp_store_collect_delete(self.guard.handle, key.as_ptr(), key.len()) } {
                 0 => { self.files.invalidate(file); Ok(()) }
                 -11 | -16 => Err(PoolError::Exists), // EAGAIN or EBUSY: new lease or claim
                 status => Err(error(status)),

@@ -1,5 +1,5 @@
-//! Native code against the RIR it replaces, loops included: the symbolic gate of the superoptimiser
-//! (Gate 2.5). Three tiers, each fail-closed (what it does not model is
+//! Native code against the RIR it replaces, loops included: a symbolic
+//! gate. Three tiers, each fail-closed (what it does not model is
 //! [`NativeVerifyResult::Unknown`], never a proof):
 //! - a body without slice parameters: both sides lifted whole over the same inputs and proved
 //!   equal for every input;
@@ -25,7 +25,7 @@ use std::time::Instant;
 use super::dag::{mask, BvId, BvNode, Dag, MemId, MemNode, SymPtr};
 use super::lift_rir::{func_obligation, liveness, BufVars, Layout, ParamVars, RirLimits};
 use super::{check_unsat, lift_arm64, lift_x64, LiftErr, ProofBudget, ProofOutcome, StepFn, StepOutcome, SymState, UnknownReason, Val, VAR_FREE, VAR_GPR, VAR_VEC};
-use crate::rir::{Block, Cls, Func, IOp, Inst, Mem, Term, VReg, I64};
+use crate::rir::{any_ret, NOALIAS, BlockBuf, Cls, Func, IOp, Inst, Mem, Term, VReg, I64};
 
 /// The machine a candidate runs on
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,7 +211,7 @@ impl<'a> Shape<'a> {
         let mut locs = Vec::new();
         let (mut bufs, mut lens) = (Vec::new(), Vec::new());
         for (k, (p, &v)) in abi.params.iter().zip(&f.params).enumerate() {
-            let cls = f.vregs.get(v.0 as usize).copied();
+            let cls = f.vregs.get(v.vreg.0 as usize).map(|i| i.cls());
             let (want, float) = match p.class {
                 NativeClass::Int { bits, .. } if (1..=64).contains(&bits) => (Cls::I, false),
                 NativeClass::Int { .. } => return Err("an integer parameter wider than 64 bits"),
@@ -251,7 +251,7 @@ impl<'a> Shape<'a> {
             Some(NativeClass::F64) => &[Cls::F64],
             Some(_) => return Err("a result of an unmodelled class"),
         };
-        if f.rets != want_ret {
+        if f.rets() != want_ret {
             return Err("the contract's result is not the baseline's");
         }
         let buf = match (bufs.as_slice(), lens.as_slice()) {
@@ -406,8 +406,7 @@ struct Carver<'a> {
 }
 
 fn new_block(g: &mut Func, insts: Vec<Inst>, term: Term) -> u32 {
-    let n = insts.len();
-    g.blocks.push(Block { insts, pos: vec![0; n], term, term_pos: 0, count: -1.0 });
+    g.blocks.push(BlockBuf::at(insts, term, 0));
     (g.blocks.len() - 1) as u32
 }
 
@@ -452,7 +451,8 @@ impl Carver<'_> {
         } else {
             let mut insts = Vec::new();
             let vals = self.tail(&mut insts, marker as i64, None);
-            new_block(&mut self.g, insts, Term::Ret(vals))
+            let term = self.g.ops.ret(vals);
+            new_block(&mut self.g, insts, term)
         };
         self.exits[marker] = Some(id);
         id
@@ -500,8 +500,8 @@ impl Carver<'_> {
         match rets {
             Some(r) => out.extend_from_slice(r),
             None => {
-                for k in 0..self.f.rets.len() {
-                    let c = self.f.rets[k];
+                for k in 0..self.f.rets().len() {
+                    let c = self.f.rets()[k];
                     out.push(self.dummy(insts, c));
                 }
             }
@@ -520,32 +520,32 @@ impl Carver<'_> {
     fn fill(&mut self) -> Result<(), &'static str> {
         while let Some((b, a, id)) = self.work.pop() {
             let f = self.f;
-            let src = &f.blocks[b as usize];
-            let mut insts = src.insts.clone();
+            let src = f.blocks.at(b as usize);
+            let mut insts = src.insts.to_vec();
             let term = match &src.term {
-                Term::Ret(_) if self.s.only_stop => Term::Unreachable,
-                Term::Ret(vals) => {
-                    let vals = vals.clone();
-                    Term::Ret(self.tail(&mut insts, 0, Some(&vals)))
+                any_ret!() if self.s.only_stop => Term::Unreachable,
+                _ if let Some(vals) = f.ops.as_ret(&src.term) => {
+                    let vals = self.tail(&mut insts, 0, Some(vals));
+                    self.g.ops.ret(vals)
                 }
                 Term::Unreachable => Term::Unreachable,
                 Term::Invoke(..) | Term::Resume => return Err("the baseline calls"),
                 t => {
                     let mut t = t.clone();
                     let mut map: HashMap<u32, u32> = HashMap::new();
-                    for x in t.succs().collect::<Vec<u32>>() {
+                    for x in t.succs(&f.ops).collect::<Vec<u32>>() {
                         if !map.contains_key(&x) {
                             let d = self.dest(x, a)?;
                             map.insert(x, d);
                         }
                     }
-                    t.map_succs(|x| map[&x]);
+                    // (`g` began as a copy of `f`: its pools hold the ids of `f`)
+                    t.map_succs(&mut self.g.ops, |x| map[&x]);
                     t
                 }
             };
-            let blk = &mut self.g.blocks[id as usize];
-            blk.pos = vec![0; insts.len()];
-            blk.insts = insts;
+            let mut blk = self.g.blocks.at_mut(id as usize);
+            blk.set_insts(insts, 0);
             blk.term = term;
         }
         Ok(())
@@ -553,26 +553,31 @@ impl Carver<'_> {
 }
 
 fn carve(f: &Func, s: &Spec) -> Result<Func, &'static str> {
-    if f.rets.contains(&Cls::V256) || f.rets.contains(&Cls::V512) {
+    if f.rets().contains(&Cls::V256) || f.rets().contains(&Cls::V512) {
         return Err("a 256- or 512-bit result");
     }
     let mut g = f.clone();
-    g.blocks = Vec::new();
-    g.params = s.params.clone();
-    g.deref.clear();
+    g.blocks.clear();
+    let ints: Vec<_> = f.params.iter().filter_map(|p| Some((p.vreg, p.int()?))).collect();
+    g.set_params(&s.params);
+    g.clear_derefs();
     if s.start.is_some() {
-        g.noalias.clear();
-        g.param_ints.clear();
-        g.sret = None;
-    }
-    for &v in &s.noalias {
-        if !g.noalias.contains(&v) {
-            g.noalias.push(v);
+        g.unmark_all(NOALIAS);
+        g.set_sret(None);
+    } else {
+        for (v, (bytes, signed)) in ints {
+            g.set_param_int(v, bytes, signed);
         }
     }
-    g.rets = vec![Cls::I];
-    g.rets.extend_from_slice(&f.rets);
-    g.rets.extend(std::iter::repeat_n(Cls::I, s.at_stop.len() + s.at_ret.len()));
+    for &v in &s.noalias {
+        if !g.has(v, NOALIAS) {
+            g.mark(v, NOALIAS);
+        }
+    }
+    let mut rets = vec![Cls::I];
+    rets.extend_from_slice(f.rets());
+    rets.extend(std::iter::repeat_n(Cls::I, s.at_stop.len() + s.at_ret.len()));
+    g.set_rets(rets);
     let entry = new_block(&mut g, s.prologue.clone(), Term::Unreachable);
     let mut c = Carver { f, s, g, ids: HashMap::new(), work: Vec::new(), exits: [None; 3] };
     let first = match s.start {
@@ -602,7 +607,7 @@ fn back_edges(f: &Func) -> Vec<(u32, u32)> {
     }
     let mut state = vec![0u8; nb];
     state[0] = 1;
-    let mut stack: Vec<(u32, Vec<u32>, usize)> = vec![(0, f.blocks[0].term.succs().collect(), 0)];
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = vec![(0, f.blocks[0].term.succs(&f.ops).collect(), 0)];
     while let Some(top) = stack.last_mut() {
         let b = top.0;
         let Some(&t) = top.1.get(top.2) else {
@@ -614,7 +619,7 @@ fn back_edges(f: &Func) -> Vec<(u32, u32)> {
         match state.get(t as usize) {
             Some(0) => {
                 state[t as usize] = 1;
-                stack.push((t, f.blocks[t as usize].term.succs().collect(), 0));
+                stack.push((t, f.blocks[t as usize].term.succs(&f.ops).collect(), 0));
             }
             Some(1) => out.push((b, t)),
             _ => {}
@@ -667,7 +672,7 @@ fn lift_carve(g: &Func, cap: u32) -> Result<Lifted, &'static str> {
     if lay.var_count() >= RIR_SHIFT as u32 {
         return Err("the baseline's lift has too many variables");
     }
-    if ob.outputs.len() < g.rets.len() {
+    if ob.outputs.len() < g.rets().len() {
         return Err("the baseline's lift lost a result");
     }
     let outs = ob.outputs.iter().map(|o| o.1).collect();
@@ -946,7 +951,7 @@ fn enter(s: &Shape, f: &Func, dag: &mut Dag, lifted: &Lifted, imp: &mut Import, 
                 let low = dag.mk_extract(x, 0, bits as u16);
                 let x = if signed { dag.mk_sext(low, 64) } else { dag.mk_zext(low, 64) };
                 st.gpr[g] = Val::Bits(x);
-                imp.vars.insert(lifted.var(reg)?, x);
+                imp.vars.insert(lifted.var(reg.vreg)?, x);
                 if let Some((lo, hi)) = p.range {
                     let (l, h) = (dag.mk_const(64, lo as u64 as u128), dag.mk_const(64, hi as u64 as u128));
                     let (a, b) = if signed { (dag.mk_sle(l, x), dag.mk_sle(x, h)) } else { (dag.mk_ule(l, x), dag.mk_ule(x, h)) };
@@ -957,7 +962,7 @@ fn enter(s: &Shape, f: &Func, dag: &mut Dag, lifted: &Lifted, imp: &mut Import, 
             (NativeClass::Len { .. }, Loc::Gpr(g)) => {
                 let (native, n) = n.ok_or("a slice length without a slice")?;
                 st.gpr[g] = Val::Bits(native);
-                imp.vars.insert(lifted.var(reg)?, n);
+                imp.vars.insert(lifted.var(reg.vreg)?, n);
             }
             (NativeClass::Buf { elem_size, mutable }, Loc::Gpr(g)) => {
                 let (_, n) = n.ok_or("a slice without a length")?;
@@ -974,7 +979,7 @@ fn enter(s: &Shape, f: &Func, dag: &mut Dag, lifted: &Lifted, imp: &mut Import, 
             (NativeClass::F32 | NativeClass::F64, Loc::Vec(v)) => {
                 let w = if p.class == NativeClass::F32 { 32 } else { 64 };
                 let x = dag.mk_extract(st.vec[v], 0, w);
-                imp.vars.insert(lifted.var(reg)?, x);
+                imp.vars.insert(lifted.var(reg.vreg)?, x);
             }
             _ => return Err("a parameter in the wrong register file"),
         }
@@ -1071,10 +1076,10 @@ fn flat(s: &Shape, f: &Func, code: &[u8], n: Option<u64>, clock: &Clock) -> Resu
     let mut words = Vec::new();
     let mut g0 = f.clone();
     if let (Some(b), Some(n)) = (s.buf, n) {
-        let p = f.params[b.param];
+        let p = f.params[b.param].vreg;
         let saved = g0.vreg(Cls::I);
         prologue.push(Inst::Mov(saved, p));
-        prologue.push(Inst::Iconst(f.params[b.len], n as i64));
+        prologue.push(Inst::Iconst(f.params[b.len].vreg, n as i64));
         roots.push(p);
         roots.push(saved);
         if b.mutable {
@@ -1092,7 +1097,7 @@ fn flat(s: &Shape, f: &Func, code: &[u8], n: Option<u64>, clock: &Clock) -> Resu
         return Err("a loop over no slice");
     }
     let budget = n.map_or(0, |n| n as u32 + 3);
-    let spec = Spec { start: None, headers: &headers, stop_at: None, budget, only_stop: false, params: f.params.clone(), prologue, roots, at_stop: Vec::new(), at_ret, noalias };
+    let spec = Spec { start: None, headers: &headers, stop_at: None, budget, only_stop: false, params: f.param_vregs().collect(), prologue, roots, at_stop: Vec::new(), at_ret, noalias };
     let g = carve(&g0, &spec)?;
     let cap = match (s.buf, n) {
         (Some(b), Some(n)) => (n * b.esize as u64).max(16) as u32,
@@ -1155,7 +1160,7 @@ fn flat(s: &Shape, f: &Func, code: &[u8], n: Option<u64>, clock: &Clock) -> Resu
         cmp.push(("the result".to_string(), want, acc));
     }
     if let Some(b) = s.buf {
-        let first = 1 + f.rets.len();
+        let first = 1 + f.rets().len();
         for (k, &(off, w)) in words.iter().enumerate() {
             let want = dag.mk_extract(outs[first + k], 0, 8 * w as u16);
             let mut acc: Option<BvId> = None;
@@ -1327,8 +1332,8 @@ fn join(a: Prov, b: Prov) -> Prov {
 fn provenance(f: &Func, slice: VReg) -> Vec<Prov> {
     let mut p = vec![Prov::None; f.vregs.len()];
     for &v in &f.params {
-        if let Some(x) = p.get_mut(v.0 as usize) {
-            *x = if v == slice { Prov::Slice } else { Prov::Int };
+        if let Some(x) = p.get_mut(v.vreg.0 as usize) {
+            *x = if v.vreg == slice { Prov::Slice } else { Prov::Int };
         }
     }
     let get = |p: &[Prov], v: VReg| p.get(v.0 as usize).copied().unwrap_or(Prov::Mixed);
@@ -1336,7 +1341,7 @@ fn provenance(f: &Func, slice: VReg) -> Vec<Prov> {
     loop {
         let mut grew = false;
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 let made = match *i {
                     Inst::Mov(d, s) => Some((d, get(&p, s))),
                     Inst::IBin(op @ (IOp::Add | IOp::Sub), it, d, a, b) if wide(it.bits) => {
@@ -1362,7 +1367,7 @@ fn provenance(f: &Func, slice: VReg) -> Vec<Prov> {
                 };
                 match made {
                     Some((d, x)) => set(d, x),
-                    None => i.for_defs(|d| set(d, Prov::Int)),
+                    None => i.for_defs(&f.ops, |d| set(d, Prov::Int)),
                 }
             }
         }
@@ -1376,7 +1381,7 @@ fn provenance(f: &Func, slice: VReg) -> Vec<Prov> {
 fn access_bases(f: &Func) -> Vec<VReg> {
     let mut out = Vec::new();
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in b.insts {
             match *i {
                 Inst::Load(_, _, b, _) | Inst::Store(_, b, _, _) | Inst::LoadX(_, _, b, ..) | Inst::StoreX(_, b, ..) | Inst::VLoad(_, b, _) | Inst::VStore(b, ..) | Inst::VLoadX(_, b, ..) | Inst::VStoreX(b, ..) => out.push(b),
                 _ => {}
@@ -1391,11 +1396,11 @@ fn baseline_shape(f: &Func, buf: BufParam) -> Result<BShape, &'static str> {
     let &[(_, h)] = be.as_slice() else { return Err("the baseline has no loop, or more than one back edge") };
     let live = liveness(f);
     let Some(ins) = live.live_in.get(h as usize) else { return Err("the baseline's loop header has no liveness") };
-    let prov = provenance(f, f.params[buf.param]);
+    let prov = provenance(f, f.params[buf.param].vreg);
     let bases = access_bases(f);
     let (mut ptrs, mut ints) = (Vec::new(), Vec::new());
     for &v in ins {
-        if f.vregs.get(v.0 as usize) != Some(&Cls::I) {
+        if f.vregs.get(v.0 as usize) .map(|i| i.cls()) != Some(Cls::I) {
             return Err("the baseline's loop carries a value other than an integer");
         }
         match prov.get(v.0 as usize) {
@@ -1422,7 +1427,7 @@ fn baseline_shape(f: &Func, buf: BufParam) -> Result<BShape, &'static str> {
 /// a window's start lifts (an access anywhere else refuses) and moves one element
 fn find_index(f: &Func, sh: &BShape, esize: u8) -> Result<Option<(VReg, u8)>, &'static str> {
     let shift = esize.trailing_zeros() as u8;
-    let first = 1 + f.rets.len();
+    let first = 1 + f.rets().len();
     for index in std::iter::once(None).chain(sh.ints.iter().map(|&i| Some((i, shift)))) {
         let probe = BShape { index, ..sh.clone() };
         let Ok(one) = header_fn(f, &probe).lift(&probe, Some(2), 2, true, BUF_CAP) else { continue };
@@ -1457,9 +1462,9 @@ fn lift_prefix(f: &Func, buf: BufParam, sh: &BShape) -> Result<Lifted, &'static 
         stop_at: Some(1),
         budget: 1,
         only_stop: false,
-        params: f.params.clone(),
-        prologue: vec![Inst::Mov(saved, f.params[buf.param])],
-        roots: vec![f.params[buf.param], saved],
+        params: f.param_vregs().collect(),
+        prologue: vec![Inst::Mov(saved, f.params[buf.param].vreg)],
+        roots: vec![f.params[buf.param].vreg, saved],
         at_stop: header_obs(sh, saved),
         at_ret: Vec::new(),
         noalias: Vec::new(),
@@ -1539,7 +1544,7 @@ fn lift_header(f: &Func, sh: &BShape, cl: &CLoop) -> Result<HeaderCarves, &'stat
     if suffix.buf(0)?.base_var != window_base || steps.buf(0)?.base_var != window_base {
         return Err("the baseline's header carves lay out their window differently");
     }
-    let first = 1 + f.rets.len();
+    let first = 1 + f.rets().len();
     let dparams = hf.dparams;
     let ptr_vars = dparams.iter().map(|&p| steps.var(p)).collect::<Result<Vec<u16>, _>>()?;
     let int_vars = sh.ints.iter().map(|&r| steps.var(r)).collect::<Result<Vec<u16>, _>>()?;
@@ -1876,7 +1881,7 @@ fn induction(s: &Shape, f: &Func, code: &[u8], k: u64, clock: &Clock) -> Result<
     }
     let hc = lift_header(f, &sh, &cl)?;
     clock.left()?;
-    let first = 1 + f.rets.len();
+    let first = 1 + f.rets().len();
     let acc_k = hc.int_step.iter().position(|x| x.is_none()).ok_or("no accumulator")?;
     let w_base = hc.window_base.checked_add(2 * RIR_SHIFT).ok_or("too many variables")?;
     let cap = (2 * cl.stride) as u32;
@@ -2103,9 +2108,8 @@ mod tests {
     }
 
     fn put(f: &mut Func, b: u32, insts: Vec<Inst>, term: Term) {
-        let blk = &mut f.blocks[b as usize];
-        blk.pos = vec![0; insts.len()];
-        blk.insts = insts;
+        let mut blk = f.blocks.at_mut(b as usize);
+        blk.set_insts(insts, 0);
         blk.term = term;
     }
 
@@ -2117,14 +2121,15 @@ mod tests {
     fn sum_u32_rir() -> Func {
         let mut f = Func::new("sum_u32".to_string(), 0);
         let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![p, n];
-        f.rets = vec![Cls::I];
+        f.set_params([p, n]);
+        f.set_rets([Cls::I]);
         let (acc, bytes, end, x) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
         put(&mut f, b0, vec![Inst::Iconst(acc, 0), Inst::IBinI(IOp::Shl, I64, bytes, n, 2), Inst::IBin(IOp::Add, I64, end, p, bytes)], Term::Jump(b1));
-        put(&mut f, b1, Vec::new(), Term::BranchCmp(Cmp::R(Cond::Eq, false, p, end), b3, b2));
+        let cmp = f.ops.new_cmp(Cmp::R(Cond::Eq, false, p, end));
+        put(&mut f, b1, Vec::new(), Term::BranchCmp(cmp, b3, b2));
         put(&mut f, b2, vec![Inst::Load(Mem::Int(4, false), x, p, 0), Inst::IBin(IOp::Add, I64, acc, acc, x), Inst::IBinI(IOp::Add, I64, p, p, 4)], Term::Jump(b1));
-        put(&mut f, b3, Vec::new(), Term::Ret(vec![acc]));
+        put(&mut f, b3, Vec::new(), Term::Ret1(acc));
         f
     }
 
@@ -2133,16 +2138,17 @@ mod tests {
     fn sum_u32_indexed_rir(load_x: bool) -> Func {
         let mut f = Func::new("sum_u32_indexed".to_string(), 0);
         let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![p, n];
-        f.rets = vec![Cls::I];
+        f.set_params([p, n]);
+        f.set_rets([Cls::I]);
         let (acc, i, t, a, x) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
         put(&mut f, b0, vec![Inst::Iconst(acc, 0), Inst::Iconst(i, 0)], Term::Jump(b1));
-        put(&mut f, b1, Vec::new(), Term::BranchCmp(Cmp::R(Cond::Eq, false, i, n), b3, b2));
+        let cmp = f.ops.new_cmp(Cmp::R(Cond::Eq, false, i, n));
+        put(&mut f, b1, Vec::new(), Term::BranchCmp(cmp, b3, b2));
         let mut body = if load_x { vec![Inst::LoadX(Mem::Int(4, false), x, p, i, 2, 0)] } else { vec![Inst::IBinI(IOp::Shl, I64, t, i, 2), Inst::IBin(IOp::Add, I64, a, p, t), Inst::Load(Mem::Int(4, false), x, a, 0)] };
         body.extend([Inst::IBin(IOp::Add, I64, acc, acc, x), Inst::IBinI(IOp::Add, I64, i, i, 1)]);
         put(&mut f, b2, body, Term::Jump(b1));
-        put(&mut f, b3, Vec::new(), Term::Ret(vec![acc]));
+        put(&mut f, b3, Vec::new(), Term::Ret1(acc));
         f
     }
 
@@ -2215,10 +2221,10 @@ mod tests {
     fn add_rir() -> Func {
         let mut f = Func::new("add".to_string(), 0);
         let (a, b, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![a, b];
-        f.rets = vec![Cls::I];
+        f.set_params([a, b]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
-        put(&mut f, b0, vec![Inst::IBin(IOp::Add, I64, d, a, b)], Term::Ret(vec![d]));
+        put(&mut f, b0, vec![Inst::IBin(IOp::Add, I64, d, a, b)], Term::Ret1(d));
         f
     }
 
@@ -2244,10 +2250,10 @@ mod tests {
     fn a_narrow_parameter_arrives_extended() {
         let mut f = Func::new("id".to_string(), 0);
         let a = f.vreg(Cls::I);
-        f.params = vec![a];
-        f.rets = vec![Cls::I];
+        f.set_params([a]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
-        put(&mut f, b0, Vec::new(), Term::Ret(vec![a]));
+        put(&mut f, b0, Vec::new(), Term::Ret1(a));
         let low_byte = if cfg!(target_arch = "aarch64") { "and x0, x0, #0xff\nret\n" } else { "movzx eax, dil\nret\n" };
         let abi = |signed| NativeAbi { params: vec![NativeParam { class: NativeClass::Int { bits: 8, signed }, ..int("a") }], ret: Some(NativeClass::Int { bits: 64, signed }) };
         assert_eq!(check(&f, low_byte, &abi(false), budget()), NativeVerifyResult::ProvedFull, "{}", notes());
@@ -2258,10 +2264,10 @@ mod tests {
     fn a_range_every_caller_keeps_is_a_precondition() {
         let mut f = Func::new("id".to_string(), 0);
         let a = f.vreg(Cls::I);
-        f.params = vec![a];
-        f.rets = vec![Cls::I];
+        f.set_params([a]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
-        put(&mut f, b0, Vec::new(), Term::Ret(vec![a]));
+        put(&mut f, b0, Vec::new(), Term::Ret1(a));
         let low_byte = if cfg!(target_arch = "aarch64") { "and x0, x0, #0xff\nret\n" } else { "movzx eax, dil\nret\n" };
         let ret = Some(NativeClass::Int { bits: 64, signed: false });
         let ranged = NativeAbi { params: vec![NativeParam { range: Some((0, 255)), ..int("a") }], ret };

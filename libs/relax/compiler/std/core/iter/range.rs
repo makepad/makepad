@@ -250,9 +250,21 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
 }
 
 impl<A: Step> ExactSizeIterator for Range<A> {}
-// real core: TrustedLen for Range<A: TrustedStep> (Step here is only the integers and char: TrustedStep's set)
-unsafe impl<A: Step> super::TrustedLen for Range<A> {}
+unsafe impl<A: TrustedStep> super::TrustedLen for Range<A> {}
 impl<A: Step> FusedIterator for Range<A> {}
+
+/// A [`Step`] type that upholds all of the trait's invariants, so its ranges are `TrustedLen`.
+///
+/// # Safety
+/// `Step::steps_between` is exact and `forward`/`backward` agree with it.
+pub unsafe trait TrustedStep: Step + Copy {}
+macro_rules! trusted_step {
+    ($($t:ty)*) => ($(
+        // SAFETY: a built-in type's Step impl counts exactly.
+        unsafe impl TrustedStep for $t {}
+    )*)
+}
+trusted_step! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize char }
 
 // real core: the integer ranges whose length fits in usize are TrustedRandomAccess
 macro_rules! range_trusted_random_access {
@@ -518,5 +530,5 @@ impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
 }
 
 impl<A: Step> ExactSizeIterator for RangeInclusive<A> {}
-unsafe impl<A: Step> super::TrustedLen for RangeInclusive<A> {}
+unsafe impl<A: TrustedStep> super::TrustedLen for RangeInclusive<A> {}
 impl<A: Step> FusedIterator for RangeInclusive<A> {}

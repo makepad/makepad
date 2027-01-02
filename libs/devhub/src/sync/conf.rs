@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(c.jobs, 4);
         assert_eq!(c.wm_service, None);
         assert_eq!(c.repo_dir("commercial"), Some(PathBuf::from("/x/makepad/apps/commercial")));
-        assert_eq!(c.jit_app().as_deref(), Some("foo"), "the prebuild builds the JIT for its first JIT app");
+        assert_eq!(c.jit_app().as_deref(), Some("foo"), "the prebuild builds Relax for its first Relax app");
         assert_eq!(SyncConf::parse("build = off\nprebuild = foo\nwm_flags = --jit foo\n").jit_app(), None);
         assert_eq!(SyncConf::parse("prebuild = hub terminal\nwm_flags = --jit foo\n").jit_app(), None, "no JIT app in the prebuild");
     }

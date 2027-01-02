@@ -194,6 +194,8 @@ std::arch::global_asm!(
     "  cbnz x0, 5f",
     "  ldp x0, x1, [sp, #0]",
     "  ldp q0, q1, [sp, #64]",
+    // (q2, q3: a C result of three or four floats)
+    "  ldp q2, q3, [sp, #96]",
     "  mov sp, x29",
     "  ldp x29, x30, [sp], #16",
     "  ret",
@@ -253,6 +255,7 @@ std::arch::global_asm!(
     concat!(gsym!("relax_interp_call_ret"), ":"),
     "  stp x0, x1, [x20, #0]",
     "  stp q0, q1, [x20, #64]",
+    "  stp q2, q3, [x20, #96]",
     "  mov x0, #0",
     "6:",
     "  sub sp, x29, #16",
@@ -560,7 +563,7 @@ pub fn selected(name: &str) -> bool {
 /// The backends' hook: `Some(code)` when `f` runs in the interpreter -- the slot's code is then
 /// a jump to the function's entry thunk.
 pub fn maybe_compile(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64, sym_class: u64, tls_slow: u64, resume: u64) -> Option<(Vec<u8>, Vec<RelocAt>)> {
-    if !selected(&f.name) { return None; }
+    if !selected(f.name()) { return None; }
     let t0 = std::time::Instant::now();
     let lowered = lower(options, f, slots, syms, sym_class);
     LOWER_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -568,9 +571,9 @@ pub fn maybe_compile(options: &relax_session::Options, f: &Func, slots: SlotsPtr
         Ok(x) => x,
         Err(why) => {
             if no_codegen() {
-                panic!("relax run: no-codegen mode: `{}` cannot run in the interpreter ({})", f.name, why);
+                panic!("relax run: no-codegen mode: `{}` cannot run in the interpreter ({})", f.name(), why);
             }
-            refuse(why, &f.name);
+            refuse(why, f.name());
             return None;
         }
     };
@@ -2846,7 +2849,7 @@ impl<'a> Lw<'a> {
         self.code.push(0);
     }
     fn cls(&self, v: VReg) -> Cls {
-        self.f.vregs[v.0 as usize]
+        self.f.cls(v)
     }
 }
 
@@ -2866,22 +2869,22 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
     }
     let (mut defs, mut uses) = (vec![0u32; n], vec![0u32; n]);
     for p in &f.params {
-        defs[p.0 as usize] += 1;
-        uses[p.0 as usize] += 1; // a parameter is live in: never rename it away
+        defs[p.vreg.0 as usize] += 1;
+        uses[p.vreg.0 as usize] += 1; // a parameter is live in: never rename it away
     }
     let mut tu = Vec::new();
     for b in &f.blocks {
-        for i in &b.insts {
-            relax_backend::regalloc::for_defs(i, |v| defs[v.0 as usize] += 1);
-            relax_backend::regalloc::for_uses(i, |v| uses[v.0 as usize] += 1);
+        for i in b.insts {
+            relax_backend::regalloc::for_defs(&f.ops, i, |v| defs[v.0 as usize] += 1);
+            relax_backend::regalloc::for_uses(&f.ops, i, |v| uses[v.0 as usize] += 1);
         }
         tu.clear();
-        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        relax_backend::regalloc::term_uses(&f.ops, &b.term, &mut tu);
         for v in &tu {
             uses[v.0 as usize] += 1;
         }
     }
-    let scalar = |v: VReg| f.vregs[v.0 as usize] != Cls::V128;
+    let scalar = |v: VReg| f.cls(v) != Cls::V128;
     // the cell a vreg uses now (aliases resolved): reads and writes compare cells, not vregs
     fn root(alias: &[u32], v: u32) -> u32 {
         let mut r = v;
@@ -2893,26 +2896,26 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
     let reads = |alias: &[u32], i: &Inst, v: VReg| {
         let rv = root(alias, v.0);
         let mut r = false;
-        relax_backend::regalloc::for_uses(i, |u| r |= root(alias, u.0) == rv);
+        relax_backend::regalloc::for_uses(&f.ops, i, |u| r |= root(alias, u.0) == rv);
         r
     };
     let writes = |alias: &[u32], i: &Inst, v: VReg| {
         let rv = root(alias, v.0);
         let mut r = false;
-        relax_backend::regalloc::for_defs(i, |u| r |= root(alias, u.0) == rv);
+        relax_backend::regalloc::for_defs(&f.ops, i, |u| r |= root(alias, u.0) == rv);
         r
     };
     let single_def = |i: &Inst| {
         let mut k = 0;
-        relax_backend::regalloc::for_defs(i, |_| k += 1);
-        k == 1 && !matches!(i, Inst::Call(..) | Inst::Cpuid(..))
+        relax_backend::regalloc::for_defs(&f.ops, i, |_| k += 1);
+        k == 1 && !matches!(i, any_call!() | Inst::Cpuid(..))
     };
     for (bi, b) in f.blocks.iter().enumerate() {
         tu.clear();
-        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        relax_backend::regalloc::term_uses(&f.ops, &b.term, &mut tu);
         for (j, ins) in b.insts.iter().enumerate() {
             let Inst::Mov(d, s) = *ins else { continue };
-            if d == s || !scalar(d) || f.vregs[d.0 as usize] != f.vregs[s.0 as usize] {
+            if d == s || !scalar(d) || f.cls(d) != f.cls(s) {
                 continue;
             }
             // forwarding: s defined once, used once (here), by an earlier inst of this block
@@ -2929,7 +2932,7 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
             }
             // copy propagation: d defined only here; all its uses after j in this block; s not
             // written from j to the last use
-            if defs[d.0 as usize] == 1 && alias[d.0 as usize] == d.0 && alias[s.0 as usize] == s.0 && !f.params.contains(&d) {
+            if defs[d.0 as usize] == 1 && alias[d.0 as usize] == d.0 && alias[s.0 as usize] == s.0 && !f.is_param(d) {
                 let mut seen = 0u32;
                 let mut last = None;
                 for k in j + 1..b.insts.len() {
@@ -2980,12 +2983,12 @@ fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
     let mut home = vec![NONE; n];
     let mut last = vec![0u32; n];
     for p in &f.params {
-        home[alias[p.0 as usize] as usize] = CROSSES;
+        home[alias[p.vreg.0 as usize] as usize] = CROSSES;
     }
     let mut tu = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let bi = bi as u32;
-        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        relax_backend::regalloc::term_uses(&f.ops, &b.term, &mut tu);
         let read = |home: &mut [u32], last: &mut [u32], v: VReg, at: usize| {
             let r = alias[v.0 as usize] as usize;
             // read before any write in this block: its value came from another
@@ -2993,8 +2996,8 @@ fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
             last[r] = at as u32;
         };
         for (at, i) in b.insts.iter().enumerate() {
-            i.for_uses(|v| read(&mut home, &mut last, v, at));
-            i.for_defs(|v| {
+            i.for_uses(&f.ops, |v| read(&mut home, &mut last, v, at));
+            i.for_defs(&f.ops, |v| {
                 let r = alias[v.0 as usize] as usize;
                 match home[r] {
                     NONE => home[r] = bi,
@@ -3006,7 +3009,7 @@ fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
         }
         for &v in &tu { read(&mut home, &mut last, v, b.insts.len()); }
     }
-    let width = |r: usize| if f.vregs[r] == Cls::V128 { 2 } else { 1 };
+    let width = |r: usize| if f.vregs[r].cls() == Cls::V128 { 2 } else { 1 };
     let mut cell = vec![NONE; n];
     let mut cells = 0;
     for r in 0..n {
@@ -3024,7 +3027,7 @@ fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
                 held.pop();
                 free[width(r) as usize - 1].push(cell[r]);
             }
-            i.for_defs(|v| {
+            i.for_defs(&f.ops, |v| {
                 let r = alias[v.0 as usize] as usize;
                 if cell[r] != NONE { return; }
                 cell[r] = free[width(r) as usize - 1].pop().unwrap_or_else(|| {
@@ -3041,14 +3044,14 @@ fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
 
 fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64, sym_class: u64) -> Result<(IFunc, Persist), &'static str> {
     // a naked fn is its asm block alone: machine code only
-    if f.naked {
+    if f.naked() {
         return Err("inline assembly");
     }
     let covered = relax_backend::passes::lower_coverage(f);
     let f = covered.as_ref().unwrap_or(f);
     // the x64 vectoriser's masked accesses (AVX-512) run as per-lane code, its 512-bit and
     // 256-bit vectors as their 128-bit quarters / halves; a byte shuffle moves its bytes one by one
-    let wide = f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512));
+    let wide = f.vregs.iter().any(|c| matches!(c.cls(), Cls::V256 | Cls::V512));
     let halves = (wide || relax_backend::legal::lowers_vmask(f, &|_| false) || relax_backend::legal::needed(f, &|_| true, false)).then(|| {
         let mut g = f.clone();
         relax_backend::legal::split_v512(&mut g);
@@ -3070,7 +3073,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     for (v, c) in f.vregs.iter().enumerate() {
         if alias[v] as usize == v {
             cell[v] = n;
-            n += if *c == Cls::V128 { 2 } else { 1 };
+            n += if c.cls() == Cls::V128 { 2 } else { 1 };
         }
     }
     for v in 0..f.vregs.len() {
@@ -3088,18 +3091,18 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     let mut align = 64usize;
     let mut slot_off = Vec::with_capacity(f.slots.len());
     for s in &f.slots {
-        if s.align > 1 << 16 {
+        if s.align() > 1 << 16 {
             return Err("stack slot aligned beyond 64 KB");
         }
-        align = align.max(s.align as usize);
-        let a = s.align.max(1) as u64;
+        align = align.max(s.align() as usize);
+        let a = s.align().max(1) as u64;
         bytes = (bytes + a - 1) / a * a;
         slot_off.push(bytes as u32);
         bytes += s.size as u64;
     }
     // C ABI body: aggregates arriving in registers are rebuilt in the frame
     let mut cplan = None;
-    if let Some(sig) = &f.cabi {
+    if let Some(sig) = &f.aux().cabi {
         let plan = cabi::plan(sig, sig.conv.target());
         let mut bufs = vec![0u32; plan.args.len()];
         for (j, ap) in plan.args.iter().enumerate() {
@@ -3128,9 +3131,9 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     }
     let frame_words = (((bytes + 63) & !63) / 8) as usize;
     // Relax ABI: vectors past the eighth float register are not passed on the stack here
-    if f.cabi.is_none() {
-        let nf = f.params.iter().filter(|p| f.vregs[p.0 as usize] != Cls::I).count();
-        if nf > 8 && f.params.iter().any(|p| f.vregs[p.0 as usize] == Cls::V128) {
+    if f.aux().cabi.is_none() {
+        let nf = f.params.iter().filter(|p| f.cls(p.vreg) != Cls::I).count();
+        if nf > 8 && f.params.iter().any(|p| f.cls(p.vreg) == Cls::V128) {
             return Err("vector parameter on the stack");
         }
     }
@@ -3141,10 +3144,10 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     let mut kprov: Vec<Option<Prov>> = vec![None; f.vregs.len()];
     if fold_on() {
         for p in &f.params {
-            konst[p.0 as usize] = Some(None);
+            konst[p.vreg.0 as usize] = Some(None);
         }
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 let mut defs: Vec<VReg> = Vec::new();
                 let (k, prov) = match i {
                     Inst::Iconst(d, v) => {
@@ -3164,7 +3167,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                         (Some(slots.callable(*id) as i64), Some(Prov::Thunk(*id)))
                     }
                     _ => {
-                        defs_of(i, &mut defs);
+                        defs_of(&f.ops, i, &mut defs);
                         (None, None)
                     }
                 };
@@ -3189,7 +3192,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     // call). Loops in layout order: a back edge b -> t (t <= b) marks blocks t..=b.
     let mut in_loop = vec![false; f.blocks.len()];
     for (bi, b) in f.blocks.iter().enumerate() {
-        for t in b.term.succs() {
+        for t in b.term.succs(&f.ops) {
             if (t as usize) <= bi {
                 for x in in_loop.iter_mut().take(bi + 1).skip(t as usize) {
                     *x = true;
@@ -3204,7 +3207,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
             if !in_loop[bi] {
                 continue;
             }
-            for i in &b.insts {
+            for i in b.insts {
                 if let Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) = i {
                     if konst[d.0 as usize].flatten().is_some() {
                         hoist[d.0 as usize] = true;
@@ -3220,14 +3223,14 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     if frame_fold_on() {
         let mut defs = vec![0u32; f.vregs.len()];
         for b in &f.blocks {
-            for i in &b.insts {
-                relax_backend::regalloc::for_defs(i, |v| defs[v.0 as usize] += 1);
+            for i in b.insts {
+                relax_backend::regalloc::for_defs(&f.ops, i, |v| defs[v.0 as usize] += 1);
             }
         }
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 if let Inst::SlotAddr(d, s) = i {
-                    if defs[d.0 as usize] == 1 && !f.params.contains(d) {
+                    if defs[d.0 as usize] == 1 && !f.is_param(*d) {
                         frame_of[d.0 as usize] = Some(slot_off[*s as usize]);
                     }
                 }
@@ -3243,30 +3246,30 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         // uses other than a memory base or a call argument need the value in its cell
         let mut tu = Vec::new();
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 let mut foldable: Vec<VReg> = Vec::new();
                 match i {
                     Inst::Load(_, _, base, _) => foldable.push(*base),
                     Inst::LoadX(_, _, base, idx, _, _) if base != idx => foldable.push(*base),
                     Inst::Store(_, base, _, src) if base != src => foldable.push(*base),
                     Inst::StoreX(_, base, idx, _, _, src) if base != src && base != idx => foldable.push(*base),
-                    Inst::Call(c, args, _) => {
+                    _ if let Some(CallRef { callee: c, args, .. }) = f.ops.as_call(i) => {
                         for a in args {
-                            if f.vregs[a.0 as usize] == Cls::I && !matches!(c, Callee::Indirect(v) | Callee::CIndirect(v, _) if v == a) {
+                            if f.cls(*a) == Cls::I && !matches!(c, Callee::Indirect(v) | Callee::CIndirect(v, _) if v == *a) {
                                 foldable.push(*a);
                             }
                         }
                     }
                     _ => {}
                 }
-                relax_backend::regalloc::for_uses(i, |u| {
+                relax_backend::regalloc::for_uses(&f.ops, i, |u| {
                     if !foldable.contains(&u) {
                         needs_cell[u.0 as usize] = true;
                     }
                 });
             }
             tu.clear();
-            relax_backend::regalloc::term_uses(&b.term, &mut tu);
+            relax_backend::regalloc::term_uses(&f.ops, &b.term, &mut tu);
             for u in &tu {
                 needs_cell[u.0 as usize] = true;
             }
@@ -3334,7 +3337,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                 _ => None,
             };
             l.tail_call = tail.get(bi).copied().flatten() == Some(k);
-            lower_inst(&mut l, i, slots, sym_class, &sym_val)?;
+            lower_inst(&f.ops, &mut l, i, slots, sym_class, &sym_val)?;
             if l.tail_call {
                 break;
             }
@@ -3384,7 +3387,8 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                 l.target(*t);
                 l.target(*e);
             }
-            Term::Ret(vs) => {
+            any_ret!() => {
+                let vs = f.ops.as_ret(&b.term).unwrap();
                 if vs.is_empty() {
                     l.emit(h_ret0, &[]);
                 } else if vs.len() == 1 && l.cls(vs[0]) == Cls::I {
@@ -3435,11 +3439,11 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         code[at] = base + 8 * block_at[b as usize] as u64;
         persist.targets.push(at);
     }
-    let params = f.params.iter().map(|p| (l.cell[p.0 as usize], f.vregs[p.0 as usize])).collect();
-    Ok((IFunc { code, frame_words, params, cplan, name: f.name.clone(), align, entry_mark: AtomicU64::new(0) }, persist))
+    let params = f.params.iter().map(|p| (l.cell[p.vreg.0 as usize], f.cls(p.vreg))).collect();
+    Ok((IFunc { code, frame_words, params, cplan, name: f.name().to_string(), align, entry_mark: AtomicU64::new(0) }, persist))
 }
 
-fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &dyn Fn(Sym) -> u64) -> Result<(), &'static str> {
+fn lower_inst(ops: &OpPool, l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &dyn Fn(Sym) -> u64) -> Result<(), &'static str> {
     match i {
         Inst::Iconst(d, v) => {
             let w = l.r(*d);
@@ -3611,25 +3615,27 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
         Inst::SelCmp(..) => unreachable!("SelCmp is made by the native back ends only"),
         // black_box's block (rir AsmBlock::is_empty): no instruction to run, the passes kept
         // what it stands for (as wasm and sandboxed code take it)
-        Inst::Call(Callee::Asm(a), _, _) if a.is_empty() => {}
-        Inst::Call(callee, args, rets) => {
+        _ if let Some(CallRef { callee: Callee::Asm(a), .. }) = ops.as_call(i) && ops.asm(a).is_empty() => {}
+        any_call!() => {
+            let CallRef { callee, args, rets, .. } = ops.as_call(i).unwrap();
             let target = match callee {
                 // an asm! block runs only as machine code: its function stays native
                 Callee::Asm(_) => return Err("inline assembly"),
                 Callee::Part(_) => return Err("outlined calls are native only"),
-                Callee::Fn(id) | Callee::CFn(id, _) => Target::Table(slots.table(*id)),
+                Callee::Fn(id) | Callee::CFn(id, _) => Target::Table(slots.table(id)),
                 Callee::Indirect(v) | Callee::CIndirect(v, _) => Target::Cell(l.cell[v.0 as usize]),
-                Callee::Host(s) | Callee::CHost(s, _) => Target::Addr(sym_val(*s)),
+                Callee::Host(s) | Callee::CHost(s, _) => Target::Addr(sym_val(s)),
             };
             let src = match callee {
-                Callee::Fn(id) | Callee::CFn(id, _) => Some(Prov::Slot(*id)),
-                Callee::Host(s) | Callee::CHost(s, _) => Some(Prov::Sym(*s)),
+                Callee::Fn(id) | Callee::CFn(id, _) => Some(Prov::Slot(id)),
+                Callee::Host(s) | Callee::CHost(s, _) => Some(Prov::Sym(s)),
                 _ => None,
             };
             let csig = match callee {
                 Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => {
+                    let s = ops.csig(s);
                     let plan = cabi::plan(s, s.conv.target());
-                    Some((s.clone(), plan))
+                    Some((Box::new(s.clone()), plan))
                 }
                 _ => None,
             };
@@ -3801,7 +3807,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
 }
 
 /// The vregs an instruction defines (its results).
-fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
+fn defs_of(ops: &OpPool, i: &Inst, out: &mut Vec<VReg>) {
     match i {
         Inst::Store(..) | Inst::StoreX(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::VMaskStore(..) | Inst::AtomicStore(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
         Inst::FpEnv(w, v) => {
@@ -3809,8 +3815,8 @@ fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
                 out.push(*v)
             }
         }
-        Inst::Call(_, _, rets) => out.extend_from_slice(rets),
-        Inst::Cpuid(ds, _, _) => out.extend_from_slice(ds),
+        any_call!() => out.extend_from_slice(ops.as_call(i).unwrap().rets),
+        Inst::Cpuid(s) => out.extend_from_slice(&ops.vregs(*s)[..4]),
         Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => out.push(*d),
         Inst::Mov(d, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::FUnary(_, _, d, _) | Inst::Conv(_, d, _) | Inst::IBinI(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::Load(_, d, _, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VLoad(d, _, _) | Inst::VAny(d, _) | Inst::AtomicLoad(_, _, d, _) | Inst::Xgetbv(d, _) => out.push(*d),
         Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VMaskLoad(d, _, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => out.push(*d),
@@ -3855,8 +3861,8 @@ mod frame_tests {
         let mut f = Func::new("interp_wide".into(), 0);
         let [p, out, n, sum, count, more] = std::array::from_fn(|_| f.vreg(Cls::I));
         let kept = f.vreg(Cls::V128);
-        f.params.extend([p, out, n]);
-        f.rets = vec![Cls::I];
+        f.set_params([p, out, n]);
+        f.set_rets([Cls::I]);
         let entry = vec![Inst::VLoad(kept, p, 0), Inst::Iconst(sum, 1), Inst::Mov(count, n)];
         let mut body = Vec::new();
         for k in 0..STEPS {
@@ -3875,10 +3881,9 @@ mod frame_tests {
         body.push(Inst::IBinI(IOp::Sub, U64, count, count, 1));
         body.push(Inst::ICmpI(Cond::Ne, false, more, count, 0));
         let exit = vec![Inst::VStore(out, 0, kept)];
-        for (insts, term) in [(entry, Term::Jump(1)), (body, Term::Branch(more, 1, 2)), (exit, Term::Ret(vec![sum]))] {
+        for (insts, term) in [(entry, Term::Jump(1)), (body, Term::Branch(more, 1, 2)), (exit, Term::Ret1(sum))] {
             let at = f.block() as usize;
-            f.blocks[at].pos = vec![0; insts.len()];
-            f.blocks[at].insts = insts;
+            f.blocks.at_mut(at).set_insts(insts, 0);
             f.blocks[at].term = term;
         }
         f.verify().unwrap();
@@ -3908,19 +3913,18 @@ mod vector_tests {
     use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
 
     /// The interpreter runs `op` as rir_eval does; it gets three loaded vectors and the result's vreg.
-    fn agrees(op: impl Fn([VReg; 4]) -> Inst, what: &str) {
+    fn agrees(op: impl Fn(&mut OpPool, [VReg; 4]) -> Inst, what: &str) {
         let first: Vec<u8> = [7i32, -9, i32::MAX, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
         let bytes: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
         let data = [&first[..], &bytes[..]].concat();
         let mut f = Func::new("interp_vector".into(), 0);
         let [p, out] = std::array::from_fn(|_| f.vreg(Cls::I));
         let [c, a, b, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
-        f.params.extend([p, out]);
-        let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), op([c, a, b, d]), Inst::VStore(out, 0, d)];
+        f.set_params([p, out]);
+        let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), op(&mut f.ops, [c, a, b, d]), Inst::VStore(out, 0, d)];
         f.block();
-        f.blocks[0].pos = vec![0; insts.len()];
-        f.blocks[0].insts = insts;
-        f.blocks[0].term = Term::Ret(vec![]);
+        f.blocks.at_mut(0).set_insts(insts, 0);
+        f.blocks[0].term = Term::Ret0;
         f.verify().unwrap();
         let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }], bufs: vec![data, vec![0; 16]], ro: vec![] };
         let want = eval(&f, &input);
@@ -3938,7 +3942,7 @@ mod vector_tests {
     #[test]
     fn sdot_udot_handler_matches_rir_eval() {
         for op in [VX::SDot, VX::UDot] {
-            agrees(|[c, a, b, d]| Inst::VX3(op, d, c, a, b), &format!("{op:?}"));
+            agrees(|_, [c, a, b, d]| Inst::VX3(op, d, c, a, b), &format!("{op:?}"));
         }
     }
 
@@ -3946,6 +3950,6 @@ mod vector_tests {
     #[test]
     fn a_byte_shuffle_matches_rir_eval() {
         let idx = [31, 0, 16, 15, 255, 7, 7, 24, 1, 30, 32, 2, 17, 8, 3, 23];
-        agrees(|[_, a, b, d]| Inst::VShuffle(d, a, b, idx), "two operands");
+        agrees(|ops, [_, a, b, d]| Inst::VShuffle(d, a, b, ops.new_shuffle(idx)), "two operands");
     }
 }

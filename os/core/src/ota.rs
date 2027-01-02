@@ -222,6 +222,12 @@ pub enum PushKind {
     /// Authenticated empty request. Flush removal of the `/src` edits and deletion marks under
     /// `store::OVERLAY_SOURCE_PREFIXES`; caches, user files, secrets and system records stay.
     ClearOverlaySrc = 13,
+    /// Asks the resident image's edit service about its app (`ota_patch::AppControl`), over the
+    /// source patches' queue and with their answer.
+    AppControl = 14,
+    /// Reads a recorded startup cohort, or their listing (`split_store_read`), and no other store
+    /// key. Answered like `ReadPstore`: the ack's `detail` is the length of the bytes after it.
+    StoreRead = 15,
     /// Synchronous binary RPC for bare-metal probes and EL2 hypervisor watchpoint/trace control.
     ProbeRpc = 0x20,
     /// Single-stream SHA-256-verified bulk upload into EL2's guest DRAM arena.
@@ -259,6 +265,8 @@ impl PushKind {
             11 => Self::RebootStock,
             12 => Self::CacheClear,
             13 => Self::ClearOverlaySrc,
+            14 => Self::AppControl,
+            15 => Self::StoreRead,
             0x20 => Self::ProbeRpc,
             0x21 => Self::GuestBlob,
             0x22 => Self::FlashStore,
@@ -479,13 +487,16 @@ pub fn verify_frame(frame: &[u8]) -> Result<(OtaHeader, &[u8]), OtaStatus> {
 }
 
 /// The payload of a `PushKind::JitSourcePatch`: `path_len: u16`, the path, then the source.
+/// A `PushKind::AppControl` has the same form: the control's name, then its arguments.
 pub fn split_patch_payload(payload: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = payload.split_first_chunk::<2>()?;
     let path_len = usize::from(u16::from_le_bytes(*len));
     (path_len != 0 && path_len <= rest.len()).then(|| rest.split_at(path_len))
 }
 
-pub const DEFAULT_JIT_KEY: &str = "/sys/makepad-jit.elf";
+/// The shared resident's key in a request: the one every kernel takes. The device puts the
+/// resident where its store keeps it (`self_update::installed_resident_key`).
+pub const RESIDENT_WIRE_KEY: &str = "/sys/makepad-jit.elf";
 /// Decoded JIT image limit. The stored container and key must still fit a StorePut.
 pub const MAX_JIT_IMAGE_BYTES: u64 = 256 << 20;
 pub const STORE_PUT_MAX_BYTES: usize = 128 << 20;
@@ -501,6 +512,39 @@ pub fn split_store_put(payload: &[u8]) -> Option<(&str, &[u8])> {
     let (length, rest) = payload.split_first_chunk::<4>()?;
     let (key, data) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
     Some((store_key(key)?, data))
+}
+
+/// Where the device keeps its startup cohorts. As a `StoreRead` key it asks for their listing, a
+/// `<name> <byte length>` line each.
+pub const STARTUP_COHORT_DIR: &str = "/cache/startup/";
+/// The most of a value one `StoreRead` answers.
+pub const STORE_READ_MAX_BYTES: usize = 64 << 10;
+pub const STORE_READ_MAX_PAYLOAD: usize = 8 + crate::store::STORE_MAX_KEY_LEN;
+
+/// The keys a `StoreRead` may name: the cohort folder, and the files in it. The device names each
+/// cohort by a hex digest of its app key.
+pub fn is_allowed_store_read_key(key: &str) -> bool {
+    let Some(name) = key.strip_prefix(STARTUP_COHORT_DIR) else { return false };
+    name.is_empty() || name.strip_suffix(".order").is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A `StoreRead`'s payload: the offset and the most bytes wanted (`u32` LE each), then the key. A
+/// listing takes no offset.
+pub fn store_read_payload<'a>(out: &'a mut [u8; STORE_READ_MAX_PAYLOAD], key: &str, offset: u32, max_len: u32) -> Option<&'a [u8]> {
+    store_key(key.as_bytes())?;
+    let out = &mut out[..8 + key.len()];
+    out[..4].copy_from_slice(&offset.to_le_bytes());
+    out[4..8].copy_from_slice(&max_len.to_le_bytes());
+    out[8..].copy_from_slice(key.as_bytes());
+    Some(out)
+}
+
+/// The key, offset and length of a `StoreRead`. The caller checks the key with
+/// `is_allowed_store_read_key`.
+pub fn split_store_read(payload: &[u8]) -> Option<(&str, u32, u32)> {
+    let (offset, rest) = payload.split_first_chunk::<4>()?;
+    let (max_len, key) = rest.split_first_chunk::<4>()?;
+    Some((store_key(key)?, u32::from_le_bytes(*offset), u32::from_le_bytes(*max_len)))
 }
 
 pub use makepad_os_abi::ota::*;
@@ -676,12 +720,10 @@ pub mod pool {
     use crate::{
         arm64::hmac_sha256,
         hal::HalError,
-        jit_cache_pack::{import_open, plan_import, Imported, Transfer, ArchiveError, ArchiveSource,
-            ImportMode, ImportOutcome, ImportStep, PackCheck, Receiver, V2Kind, V2Reader,
-            V2_HEAD_LEN, V2_ENTRY_LEN, V2_TRAILER_LEN},
-        jit_manifest::{warm_pairing_digest, PoolTarget, POOL_SELECTOR_KEY},
+        jit_cache_pack::{install, installed, ArchiveError, ArchiveSource, Install, InstallOutcome},
+        jit_manifest::PoolTarget,
         net_proto::CHUNK_MAX_DATA,
-        pool_wire::{index::{AppEntry, Index, Section}, recipe::AppSeal, Cancel, NeverCancel, SelectorV2, WireError, WireReader, SELECTOR_LEN},
+        pool_wire::{v3::HEAD_LEN, Cancel, SelectorV2, WireError},
         store::{BlockDevice, Store, STORE_BLOCK_SIZE},
     };
     use alloc::vec::Vec;
@@ -735,77 +777,6 @@ pub mod pool {
     }
 
     const TARGET: PoolTarget = PoolTarget::Aarch64LinuxLlsc;
-
-    fn admit_seal(seal: &AppSeal) -> Result<(), ArchiveError> {
-        let refused = ArchiveError::AppRefused(seal.key);
-        if !warm_pairing_digest(TARGET, &seal.key) { return Err(refused); }
-        let cpu = u32::try_from(seal.feature_flags).map_err(|_| refused)?;
-        TARGET.check_cpu_features(cpu).map_err(|_| refused)
-    }
-
-    /// Shared admission for sender preflight, fresh uploads and retries.
-    fn admit(imported: &Imported<'_, '_>) -> Result<(), ArchiveError> {
-        let index = match imported {
-            Imported::Image(report, _) => {
-                // verify_image checked all ordinals and bound the seal to the catalog.
-                return admit_seal(&report.launch.seal);
-            }
-            Imported::Tables(index) => index,
-        };
-        for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
-            let app = AppEntry::decode(&mut WireReader::new(row))?;
-            let recipe = index.recipe(&app)?;
-            let roots = [Some(recipe.entry), Some(recipe.main), recipe.lang_item];
-            if roots.into_iter().flatten().any(|i| i >= app.binding_count)
-                || [recipe.startup, recipe.ctors, recipe.order, recipe.cold].iter().any(|s| s.iter().any(|i| i >= app.binding_count)) {
-                return Err(ArchiveError::Conflict("slot ordinal"));
-            }
-            admit_seal(&recipe.seal)?;
-        }
-        Ok(())
-    }
-
-    /// Verify a cold import and return its Store payload in blocks, before metadata.
-    pub fn preflight(src: impl ArchiveSource, buf: &mut [u8]) -> Result<u64, ArchiveError> {
-        preflight_with(src, buf, |_| Ok(()))
-    }
-
-    /// Apply package policy to each app seal and every referenced function.
-    /// Schema 2 delivers the original tables. Schema 3 delivers the app seal
-    /// once, then the physical function rows in bounded batches. It has no
-    /// legacy bindings from which to qualify a strict schema-2 release.
-    pub fn preflight_each(src: impl ArchiveSource, buf: &mut [u8], mut each: impl FnMut(&Index<'_>) -> Result<(), ArchiveError>)
-        -> Result<u64, ArchiveError> {
-        preflight_with(src, buf, |imported| match imported {
-            Imported::Tables(index) => each(index),
-            Imported::Image(report, inspect) => inspect.visit(report, &mut each),
-        })
-    }
-
-    fn preflight_with(src: impl ArchiveSource, buf: &mut [u8], mut each: impl FnMut(Imported<'_, '_>) -> Result<(), ArchiveError>)
-        -> Result<u64, ArchiveError> {
-        let mut reader = V2Reader::open(src)?;
-        let root = reader.read_vec()?;
-        let imported = Transfer::decode(&root, reader.head().root, &NeverCancel)?;
-        let cold = Receiver { selector: None, root: Vec::new(), source_sequence: 0 };
-        let blocks = match plan_import(&cold, reader.head(), reader.entries(), imported, TARGET, ImportMode::Merge, &NeverCancel)? {
-            ImportStep::Publish(plan) => plan.payload_blocks(reader.entries())?,
-            ImportStep::AlreadySelected(_) => return Err(ArchiveError::Stale),
-        };
-        let mut frames = Vec::new();
-        while let Some(entry) = reader.current().copied().filter(|e| e.kind == V2Kind::Pack) {
-            let mut check = PackCheck::new_with_mode(entry.len, imported.pack_mode(entry.id)?)?;
-            reader.read_with(buf, |bytes| check.feed(bytes).map_err(ArchiveError::from))?;
-            reader.end_entry()?;
-            frames.try_reserve(1).map_err(|_| HalError::OutOfMemory)?;
-            frames.push((entry.id, check.finish()?));
-        }
-        imported.finish(reader, &frames, buf, |verified| {
-            admit(&verified)?;
-            each(verified)
-        })?;
-        Ok(blocks)
-    }
 
     /// The single maintenance responder supplies a peer-bound channel.
     /// Receive must time out on stalled transfers, including duplicate traffic.
@@ -866,20 +837,10 @@ pub mod pool {
             ArchiveError::Stale => OtaStatus::Stale,
             ArchiveError::Cancelled => OtaStatus::BadPayload,
             ArchiveError::Store(HalError::AlreadyMapped) => OtaStatus::Protected,
-            ArchiveError::TooLarge { .. } => OtaStatus::PayloadTooLarge,
             ArchiveError::Store(HalError::OutOfMemory | HalError::NoSpace) | ArchiveError::Wire(WireError::NoRoom { .. }) => OtaStatus::OutOfMemory,
-            ArchiveError::Store(_) | ArchiveError::Pool(_) | ArchiveError::Io => OtaStatus::InternalError,
+            ArchiveError::Store(_) | ArchiveError::Io => OtaStatus::InternalError,
             _ => OtaStatus::BadDigest,
         }
-    }
-
-    fn selector<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<SelectorV2>, ArchiveError> {
-        let key = POOL_SELECTOR_KEY.as_bytes();
-        let Some(record) = store.stat_kv(key)? else { return Ok(None) };
-        let mut bytes = [0; SELECTOR_LEN];
-        if record.byte_len as usize != bytes.len() { return Err(ArchiveError::Digest("selector")); }
-        store.get_kv(key, &mut bytes)?;
-        Ok(Some(SelectorV2::decode(&bytes)?))
     }
 
     impl Session {
@@ -906,7 +867,7 @@ pub mod pool {
             }
             if packet.op == Op::Hello && packet.body.len() == 32 && (1..=u64::MAX / 8).contains(&packet.value) {
                 if self.offer.as_ref().is_none_or(|o| o.hello != packet.tag) {
-                    let expected = match selector(store) {
+                    let expected = match installed(store) {
                         Ok(s) => s,
                         Err(e) => return reply(port, key, &packet.tag, Err(status(e)), &[]),
                     };
@@ -926,12 +887,11 @@ pub mod pool {
                 return reply(port, key, &packet.tag, Err(OtaStatus::BadPayload), &[]);
             }
             let Some(offer) = self.offer.take() else { return };
-            let mut stream = Stream { port, key, offer, length_checked: &core::cell::Cell::new(false), offset: 0, sha: Sha256::new(), tag: packet.tag,
+            let mut stream = Stream { port, key, offer, offset: 0, sha: Sha256::new(), tag: packet.tag,
                 data: [0; DATA], at: 0, end: 0, reset: false, commit: false };
             let result = match stream.import(store, packet, mount, cancel) {
-                Ok(ImportOutcome::Committed { selector, .. } | ImportOutcome::AlreadySelected { selector }) => Ok(selector.current.generation),
-                Ok(ImportOutcome::Unchanged { .. }) => Err(OtaStatus::Stale),
-                Ok(ImportOutcome::Unknown) => Err(OtaStatus::Indeterminate),
+                Ok(InstallOutcome::Committed { selector, .. } | InstallOutcome::AlreadySelected { selector, .. }) => Ok(selector.current.generation),
+                Ok(InstallOutcome::Unknown) => Err(OtaStatus::Indeterminate),
                 Err(e) => {
                     self.refusal = (!stream.reset).then_some(Refusal { at: stream.offset, of: stream.offer.len, error: e });
                     Err(status(e))
@@ -954,7 +914,6 @@ pub mod pool {
         port: &'a mut P,
         key: &'a [u8; 32],
         offer: Offer,
-        length_checked: &'a core::cell::Cell<bool>,
         offset: u64,
         sha: Sha256,
         tag: [u8; TAG],
@@ -966,8 +925,8 @@ pub mod pool {
     }
 
     impl<P: Port> Stream<'_, P> {
-        fn import<D: BlockDevice>(&mut self, store: &mut Store<'_, D>, first: Packet<'_>, mount: u64, cancel: &dyn Cancel) -> Result<ImportOutcome, ArchiveError> {
-            if mount != self.offer.mount || store.source_generation() != self.offer.source || selector(store)? != self.offer.expected {
+        fn import<D: BlockDevice>(&mut self, store: &mut Store<'_, D>, first: Packet<'_>, mount: u64, cancel: &dyn Cancel) -> Result<InstallOutcome, ArchiveError> {
+            if mount != self.offer.mount || store.source_generation() != self.offer.source || installed(store)? != self.offer.expected {
                 return Err(ArchiveError::Stale);
             }
             self.push(first)?;
@@ -975,17 +934,10 @@ pub mod pool {
             let size = 16 * STORE_BLOCK_SIZE;
             buf.try_reserve_exact(size).map_err(|_| HalError::OutOfMemory)?;
             buf.resize(size, 0);
-            let (len, checked) = (self.offer.len, self.length_checked);
-            let reader = V2Reader::open(&mut *self)?;
-            // Each body chunk has a u32 length and a u32 CRC. Count in
-            // u128 to catch overflow of the signed u64 transport length.
-            let mut wire = (V2_HEAD_LEN + 4 + V2_TRAILER_LEN) as u128 + u128::from(reader.head().total_len);
-            for row in reader.entries() {
-                wire += V2_ENTRY_LEN as u128 + 8 * u128::from(row.len.div_ceil(reader.head().chunk_len));
-            }
-            if wire != u128::from(len) { return Err(ArchiveError::Digest("upload length")); }
-            checked.set(true);
-            import_open(store, reader, TARGET, ImportMode::Merge, &mut buf, cancel, |verified| admit(&verified))
+            // The archive states its own length, so a Commit comes after all of it.
+            if self.offer.len < HEAD_LEN as u64 { return Err(ArchiveError::Truncated); }
+            let how = Install { len: Some(self.offer.len), ..Install::new(TARGET) };
+            install(store, &mut *self, how, &mut buf, cancel)
         }
 
         fn push(&mut self, packet: Packet<'_>) -> Result<(), ArchiveError> {
@@ -1013,10 +965,10 @@ pub mod pool {
         }
     }
 
-    impl<P: Port> ArchiveSource for &mut Stream<'_, P> {
+    impl<P: Port> ArchiveSource for Stream<'_, P> {
         fn read(&mut self, out: &mut [u8]) -> Result<usize, ArchiveError> {
-            // Withhold the final verdict. V2Reader::finish must see EOF
-            // only after the authenticated Commit and the full upload hash.
+            // The installer sees the end, and commits, only after the authenticated Commit and
+            // the full upload hash.
             // The host's silence counts from here: the importer's own work
             // since the last packet is no stall, but repeated packets are.
             if self.at == self.end && !self.commit { self.port.progress(); }
@@ -1029,7 +981,6 @@ pub mod pool {
                 self.push(packet)?;
             }
             if self.commit {
-                if !self.length_checked.get() { return Err(ArchiveError::Truncated); }
                 self.port.protect()?;
                 return Ok(0);
             }
@@ -1131,6 +1082,41 @@ mod tests {
             assert_eq!(crate::arm64::authorize_ota_header(Some(&[0; 32]), &decoded), Err(OtaStatus::BadSignature));
             assert_eq!(crate::arm64::authorize_ota_header(None, &decoded), Err(OtaStatus::BadSignature));
         }
+    }
+
+    #[test]
+    fn store_reads_are_signed_and_reach_startup_cohorts_only() {
+        for key in ["/cache/startup/", "/cache/startup/0123456789abcdef.order", "/cache/startup/F.order"] {
+            assert!(is_allowed_store_read_key(key), "{key}");
+        }
+        for key in ["", "/", "/cache/startup", "/cache/", "/secrets/ota.key", "/etc/bt/paired.bin", "/etc/ota.key",
+            "/cache/startup/../secrets/ota.key", "/cache/startup/../../secrets/ab.order", "/cache/startup/foo/bar.order",
+            "/cache/startup/ab/cd.order", "/cache/startup//ab.order", "/cache/startup/ab\\cd.order", "/cache/startup/ab\0.order",
+            "/cache/startup/..order", "/cache/startup/.order", "/cache/startup/notes.order", "/cache/startup/ab.order.tmp",
+            "/cache/startup/ab", "/cache/startup/ab.ORDER", " /cache/startup/ab.order", "cache/startup/ab.order"] {
+            assert!(!is_allowed_store_read_key(key), "{key:?}");
+        }
+
+        let mut buf = [0; STORE_READ_MAX_PAYLOAD];
+        let key = "/cache/startup/0123456789abcdef.order";
+        let payload = store_read_payload(&mut buf, key, 0x0001_0000, 0xffff_fffe).unwrap();
+        assert_eq!(payload[..8], [0, 0, 1, 0, 0xfe, 0xff, 0xff, 0xff]);
+        assert_eq!(split_store_read(payload), Some((key, 0x0001_0000, 0xffff_fffe)));
+        for short in [0, 4, 7, 8] { assert_eq!(split_store_read(&payload[..short]), None); }
+        assert_eq!(split_store_read(b"\0\0\0\0\0\0\0\0\xff"), None);
+        let longest = [b'a'; crate::store::STORE_MAX_KEY_LEN + 1];
+        let longest = core::str::from_utf8(&longest).unwrap();
+        assert!(store_read_payload(&mut [0; STORE_READ_MAX_PAYLOAD], longest, 0, 0).is_none());
+        assert!(store_read_payload(&mut [0; STORE_READ_MAX_PAYLOAD], &longest[1..], 0, 0).is_some());
+
+        let secret = [0x42; 32];
+        let mut header = OtaHeader::for_payload(PushKind::StoreRead, OTA_FLAG_EXPECT_ACK, 23, payload);
+        for key in [None, Some(&secret)] {
+            assert_eq!(crate::arm64::authorize_ota_header(key, &header), Err(OtaStatus::BadSignature));
+        }
+        crate::arm64::sign_ota_header(&secret, &mut header);
+        assert_eq!(crate::arm64::authorize_ota_header(Some(&secret), &header), Ok(()));
+        assert_eq!(crate::arm64::authorize_ota_header(Some(&[0; 32]), &header), Err(OtaStatus::BadSignature));
     }
 
     #[test]
@@ -1275,7 +1261,9 @@ mod tests {
         assert_eq!(PushKind::from_u16(11), Some(PushKind::RebootStock));
         assert_eq!(PushKind::from_u16(12), Some(PushKind::CacheClear));
         assert_eq!(PushKind::from_u16(13), Some(PushKind::ClearOverlaySrc));
-        assert_eq!(PushKind::from_u16(14), None);
+        assert_eq!(PushKind::from_u16(14), Some(PushKind::AppControl));
+        assert_eq!(PushKind::from_u16(15), Some(PushKind::StoreRead));
+        assert_eq!(PushKind::from_u16(16), None);
         assert_eq!(split_store_put(b"\x02\0\0\0/k\xff"), Some(("/k", &b"\xff"[..])));
         assert_eq!(split_store_put(b"\x02\0\0\0/k"), Some(("/k", &[][..])));
         for invalid in [&b"\x01\0"[..], b"\0\0\0\0x", b"\x03\0\0\0/x", b"\x01\0\0\0\xff"] {
@@ -1352,17 +1340,13 @@ mod tests {
     }
 
     #[test]
-    fn pool_schema3_preflight_and_authenticated_upload_require_both_passes_before_commit() {
-        use crate::jit_cache_pack::{ota_archives, read_receiver, ArchiveError, ArchiveSource};
-        use crate::pool_wire::NeverCancel;
+    fn an_uploaded_archive_commits_only_when_all_of_it_checks_out() {
+        use crate::jit_cache_pack::{fixture, inspect_archive, installed, ArchiveError};
+        use crate::jit_manifest::{pool_fixture::{inputs, seal}, PoolTarget};
+        use crate::pool_wire::{NeverCancel, WireError};
         use crate::store::{workspace_len, Store, STORE_BLOCK_SIZE};
         use pool::{decode, encode, Op, Port, Session, DATA, MAX_PACKET};
-
-        // The sender hashes a forward-only stream before transmitting it.
-        struct Forward<'a>(&'a [u8]);
-        impl ArchiveSource for Forward<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> Result<usize, ArchiveError> { self.0.read(buf) }
-        }
+        use crate::pool_wire::v3::HEAD_LEN;
 
         const KEY: [u8; 32] = [9; 32];
         struct Wire<'a> {
@@ -1391,13 +1375,22 @@ mod tests {
         let mut disk = vec![0; 1024 * STORE_BLOCK_SIZE];
         let mut work = vec![0; workspace_len(1024)];
         let mut store = Store::format(&mut disk[..], &mut work).unwrap();
-        let (valid, bad) = ota_archives();
-        let mut buf = [0; 4096];
+        let archive = |target: PoolTarget, revision| fixture::archive(target.arch(), &[seal(&inputs("wm", target))], revision);
+        let valid = archive(PoolTarget::Aarch64LinuxLlsc, 1);
+        let changed = |at: usize| {
+            let mut bytes = valid.clone();
+            bytes[at] ^= 1;
+            bytes
+        };
+        let corrupt = ArchiveError::Wire(WireError::CorruptBlock);
+        // A changed block, stored hash and root; another CPU's code; a length the archive does not have.
+        let bad = [(changed(valid.len() / 2), corrupt), (changed(valid.len() - 1), corrupt), (changed(HEAD_LEN - 1), corrupt),
+            (archive(PoolTarget::Aarch64LinuxLse, 1), ArchiveError::AppRefused(seal(&inputs("wm", PoolTarget::Aarch64LinuxLse)).key)),
+            (archive(PoolTarget::X86_64Linux, 1), ArchiveError::WrongTarget),
+            (valid[..valid.len() - 1].to_vec(), ArchiveError::Digest("announced length")),
+            ([&valid[..], &[0]].concat(), ArchiveError::Digest("announced length")), (valid[..HEAD_LEN - 1].to_vec(), ArchiveError::Truncated)];
         let mut upload = |archive: &[u8], refusal: Option<ArchiveError>| {
-            let before = read_receiver(&mut store).unwrap();
-            let check = pool::preflight(Forward(archive), &mut buf);
-            assert_eq!(check, pool::preflight(archive, &mut buf));
-            assert_eq!(check.err(), refusal);
+            let before = installed(&mut store).unwrap();
             let mut session = Session::default();
             let mut wire = Wire { archive, token: [0; 32], offset: 0, last: Vec::new(), protected: false };
             let mut packet = [0; MAX_PACKET];
@@ -1412,15 +1405,15 @@ mod tests {
             assert_eq!(wire.protected, refusal.is_none());
             assert!(!store.in_transaction());
             let result = decode(&KEY, &wire.last).unwrap();
-            let after = read_receiver(&mut store).unwrap();
+            let after = installed(&mut store).unwrap();
             if refusal.is_some() {
                 assert_eq!(result.op, Op::Refused);
                 assert_eq!(before, after);
             } else {
                 assert_eq!((result.op, result.value), (Op::Ack, 1));
-                assert_eq!(after.selector.unwrap().current.generation, 1);
-                assert!(!after.root.is_empty());
-                if before.selector.is_some() { assert_eq!(before, after); }
+                let info = inspect_archive(archive, PoolTarget::Aarch64LinuxLlsc, None, &mut [0; 4096], &NeverCancel).unwrap();
+                assert_eq!((after.unwrap().current.generation, after.unwrap().current.root_sha256), (1, info.root()));
+                if before.is_some() { assert_eq!(before, after); }
             }
         };
         for (archive, error) in bad { upload(&archive, Some(error)); }
@@ -1451,14 +1444,14 @@ mod tests {
         assert_eq!(ack.op, Op::Ack);
         assert_eq!(session.take_refusal(), None, "an offer is no refusal");
         let token: [u8; 32] = ack.body.try_into().unwrap();
-        let data = encode(&mut buf, &key, Op::Data, &token, 0, &[0xa5; 128]).unwrap().to_vec();
+        let data = encode(&mut buf, &key, Op::Data, &token, 0, &[0xa5; 512]).unwrap().to_vec();
         session.handle(&mut store, &mut wire, &key, decode(&key, &data).unwrap(), 1, [4; 32], Ok(()), &crate::pool_wire::NeverCancel);
         let refused = decode(&key, wire.0.last().unwrap()).unwrap();
         assert_eq!((refused.op, refused.value), (Op::Refused, OtaStatus::BadDigest as u64));
         let refusal = session.take_refusal().unwrap();
-        assert_eq!((refusal.at, refusal.of), (128, 4096));
+        assert_eq!((refusal.at, refusal.of), (512, 4096));
         assert!(matches!(refusal.error, ArchiveError::Wire(_)), "{refusal}");
-        assert!(std::format!("{refusal}").starts_with("refused at byte 128 of 4096: Wire(BadMagic"), "{refusal}");
+        assert!(std::format!("{refusal}").starts_with("refused at byte 512 of 4096: Wire(BadMagic"), "{refusal}");
         assert_eq!(session.take_refusal(), None, "each refusal is reported once");
     }
 }

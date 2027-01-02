@@ -1,5 +1,4 @@
-use crate::{makepad_derive_widget::*, makepad_draw::*, widget::*, widget_tree::{next_frame_branch, CxWidgetExt, NextFrameBranch}, held_events::{self, HeldEvents}, view::View};
-use std::collections::HashMap;
+use crate::{makepad_derive_widget::*, makepad_draw::*, scan::ScanSpawned, widget::*, widget_tree::{next_frame_branch, CxWidgetExt, NextFrameBranch}, held_events::{self, HeldEvents}, view::View};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -39,10 +38,13 @@ pub struct PageFlip {
     /// Frames a page out of sight isn't waiting on, kept until it's shown
     /// (see `held_events`), unless its root view sets `background_events: true`.
     #[rust]
-    held: HashMap<LiveId, HeldEvents>,
+    held: FastHashMap<LiveId, HeldEvents>,
     /// The page that was shown at the last event every page got.
     #[rust]
     shown_page: LiveId,
+    /// A collect run's copy of every page, drawn with the shown one (see `crate::scan`).
+    #[rust]
+    scan_spawned: ScanSpawned,
 }
 
 impl ScriptHook for PageFlip {
@@ -170,6 +172,11 @@ impl Widget for PageFlip {
         node.role = a11y_tree::Role::Generic;
     }
 
+    /// Spawns every page: the shown one alone is drawn, and with `lazy_init` alone exists.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if !self.visible && event.requires_visibility() { return; }
         let uid = self.widget_uid();
@@ -231,6 +238,7 @@ impl Widget for PageFlip {
             self.begin(cx, walk);
             self.end(cx);
         }
+        self.scan_spawned.draw(cx, scope);
         DrawStep::done()
     }
 }
@@ -311,10 +319,10 @@ mod tests {
                 two := View{}
             }});
             let mut pages=PageFlip::script_from_value(vm,value);
-            pages.set_active_page(vm.cx_mut(),live_id!(two)).unwrap();
+            pages.set_active_page(vm.cx_mut(),id!(two)).unwrap();
             pages.set_visible(vm.cx_mut(),false);
             pages.script_apply(vm,&Apply::ScriptReapply,&mut Scope::empty(),value);
-            assert_eq!(pages.active_page,live_id!(two));
+            assert_eq!(pages.active_page,id!(two));
             assert!(!pages.visible);
             assert_eq!(pages.pages.len(),2);
         });

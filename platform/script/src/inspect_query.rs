@@ -669,7 +669,7 @@ fn roots_job(top: usize) -> Job {
             rows.push(format!("{{\"root\":{},\"reaches\":{}}}", json_str(name), n));
         };
         kind("type protos", heap.type_check.iter().filter_map(|t| t.object.as_ref().map(|o| o.proto)).collect(), &mut objects, &mut arrays);
-        kind("type defaults", heap.type_defaults.values().map(|&o| o.into()).collect(), &mut objects, &mut arrays);
+        kind("type defaults", heap.type_defaults().map(ScriptValue::from).collect(), &mut objects, &mut arrays);
         let mut stacks = Vec::new();
         let mut labels = std::collections::HashMap::new();
         for i in 0..base.threads.len() {

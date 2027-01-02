@@ -30,12 +30,15 @@ pub mod fast;
 pub mod frame;
 pub mod image;
 pub mod index;
+#[cfg(any(test, feature = "alloc"))]
+pub mod lines;
 pub mod page;
 #[cfg(any(test, feature = "alloc"))]
 pub mod proofs;
 pub mod recipe;
 pub mod record;
 pub mod selector;
+pub mod slab;
 pub mod types;
 #[cfg(any(test, feature = "alloc"))]
 pub mod v3;
@@ -54,6 +57,9 @@ impl PoolFeatureFlags {
     pub const FAST_LINK: Self = Self(1 << 0);
     /// Complete desktop images derive cold columns from their launch projection.
     pub const PROJECTED: Self = Self(1 << 1);
+    /// Offered by a FAST_LINK page whose O1 bodies are all cold decisions of the precompile's
+    /// walk: a streamed install states it, and a live delta that adds no body below O3 keeps it.
+    pub const SETTLED: Self = Self(1 << 2);
 }
 
 // ------------------------------------------------------------ storage contract
@@ -185,7 +191,10 @@ pub trait PoolLease {
 }
 
 /// A read-only mapping whose bytes stay immutable for the lifetime of the owner.
-pub trait MappedBytes: AsRef<[u8]> + Send + Sync {}
+pub trait MappedBytes: AsRef<[u8]> + Send + Sync {
+    /// Every launch reads `range` again: its pages stay when the process drops the others.
+    fn keep_resident(&self, _range: core::ops::Range<usize>) {}
+}
 
 /// Reads a pool through pinned generations.
 pub trait PoolReader {
@@ -194,6 +203,10 @@ pub trait PoolReader {
     /// Reads the selector and pins what it names. Ok(None): no selector, a cold store. A selector
     /// that fails to decode is an error, never a cold store: it authorizes no collection.
     fn pin_generation(&self) -> Result<Option<Self::Lease>, PoolError>;
+
+    /// `pin_generation` for a caller that holds a lock of the store which a repair would take: an
+    /// error where the store has to be checked first.
+    fn pin_unrepaired(&self) -> Result<Option<Self::Lease>, PoolError> { self.pin_generation() }
 
     /// The length of `file`, which the lease's generations must reach.
     fn file_len(&self, lease: &Self::Lease, file: PoolFile) -> Result<u64, PoolError>;

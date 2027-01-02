@@ -272,6 +272,9 @@ pub mod open_flags {
     /// notification's action button on macOS, COM activation on Windows): [`crate::hal_launch`]
     /// tells such a launch, and macOS keeps the Dock icon away until the app's first window.
     pub const BACKGROUND_LAUNCH: u32 = 64;
+    /// Nothing reads the log to tell why a window closed: a window's close request and close
+    /// are not said there (macOS; `MAKEPAD_HAL_LOG` says it all the same).
+    pub const QUIET_CLOSE: u32 = 128;
 }
 
 /// `HalInfo::flags` bits.
@@ -315,8 +318,9 @@ pub mod info_flags {
     /// The backend replaces a lost device: `DeviceReset` follows `DeviceLost`. Without it a lost
     /// device stays lost for the rest of the session.
     pub const DEVICE_RESET: u32 = 16384;
-    /// The backend keeps compiled pipelines across launches, and this one started with none it can
-    /// use (a fresh install, and on Vulkan an update too), so its first frame compiles them all.
+    /// The backend keeps compiled pipelines across launches, and this one started with none of this
+    /// app build (a fresh install or an update), so its first frame compiles them (on GLES after an
+    /// update, only those that changed).
     pub const PIPELINE_CACHE_COLD: u32 = 32768;
     /// The backend can repaint just a window pass's `Pass::damage` rects, so it's worth working them out.
     pub const PARTIAL_REPAINT: u32 = 65536;
@@ -950,6 +954,9 @@ pub mod usage {
     /// Row-major linear texels, never tiled or compressed (a texture another device or the CPU
     /// maps as rows). Without it the backend picks the GPU's native layout.
     pub const LINEAR: u16 = 1024;
+    /// Filled by uploads alone, a few rows at a time, that never change a texel a frame in flight
+    /// reads (a glyph store). A backend whose driver can't tell that may keep several copies.
+    pub const APPEND_ONLY: u16 = 2048;
 }
 
 /// What each entry of [`Draw::uniforms`] holds.

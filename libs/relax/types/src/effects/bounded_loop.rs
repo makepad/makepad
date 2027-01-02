@@ -24,12 +24,15 @@ fn may_cycle(body: &Body) -> bool {
         let back = |target: BasicBlock| target.0 as usize <= i;
         let Some(term) = &data.terminator else { return false };
         if matches!(term.kind, TerminatorKind::InlineAsm(_)) { return false; }
-        match TerminatorEdges::for_terminator(term) {
+        match TerminatorEdges::for_terminator(&body.arena, term) {
             TerminatorEdges::None => false,
             TerminatorEdges::Single(a) => back(a),
             TerminatorEdges::Double(a, b) => back(a) || back(b),
             TerminatorEdges::AssignOnReturn { return_, cleanup, .. } => return_.is_some_and(back) || cleanup.is_some_and(back),
-            TerminatorEdges::SwitchInt { targets, .. } => back(targets.otherwise) || targets.targets.iter().copied().any(back),
+            TerminatorEdges::SwitchInt { targets, .. } => {
+                let targets = &body.arena[targets];
+                back(targets.otherwise) || body.arena[targets.targets].iter().copied().any(back)
+            }
         }
     })
 }
@@ -76,8 +79,9 @@ pub(super) fn unproven(prog: &Program, tcx: &Tcx, body: &Body) -> (Option<Span>,
             let test = BasicBlock(b as u32);
             let block = &body.basic_blocks[b];
             let TerminatorKind::SwitchInt { discr, targets } = &block.terminator.as_ref().unwrap().kind else { return false };
+            let targets = body.arena[*targets];
             if !tails.iter().all(|&p| dom.dominates(test, p)) { return false; }
-            let target = |value| targets.values.iter().position(|&x| x == value).map_or(targets.otherwise, |i| targets.targets[i]);
+            let target = |value| body.arena[targets.values].iter().position(|&x| x == value).map_or(targets.otherwise, |i| body.arena[targets.targets][i]);
             let (on_false, on_true) = (natural.contains(target(0)), natural.contains(target(1)));
             if on_false == on_true { return false; }
             let Some(tmp) = local(discr) else { return false };
@@ -118,7 +122,7 @@ impl Accesses {
         let locals = (0..body.local_decls.len()).map(|_| Access::default()).collect();
         let mut accesses = Self { locals, writes: Vec::with_capacity(body.local_decls.len()) };
         for (i, block) in body.basic_blocks.iter().enumerate() {
-            accesses.visit_basic_block_data(&body.projs, BasicBlock(i as u32), block);
+            accesses.visit_basic_block_data(&body.arena, BasicBlock(i as u32), block);
         }
         accesses
     }
@@ -142,7 +146,7 @@ impl Accesses {
             let at = self.single_write(tmp)?;
             if at.block != block || at.statement_index >= before { return None; }
             let Rvalue::Ref(_, BorrowKind::Mut { .. }, p) = assignment(body, tmp, at)? else { return None };
-            match p.elems(&body.projs) {
+            match p.elems(&body.arena.projs) {
                 [] => break p.local,
                 [PlaceElem::Deref] => tmp = p.local,
                 _ => return None,
@@ -156,14 +160,15 @@ impl Accesses {
 fn assignment(body: &Body, local: Local, at: Location) -> Option<&Rvalue> {
     let stmt = body.basic_blocks[at.block.0 as usize].statements.get(at.statement_index)?;
     let StatementKind::Assign(dst, rv) = &stmt.kind else { return None };
-    (*dst == Place::local(local)).then_some(rv)
+    (*dst == Place::local(local)).then(|| &body.arena[*rv])
 }
 
-fn iterator_arg<'a>(tcx: &Tcx, block: &'a BasicBlockData) -> Option<&'a Operand> {
-    let TerminatorKind::Call { func: Operand::Constant(c), args, .. } = &block.terminator.as_ref()?.kind else { return None };
-    let TyKind::FnDef(method, _, _) = tcx.tys.kind(c.const_.ty(&tcx.tys)) else { return None };
+fn iterator_arg<'a>(tcx: &Tcx, arena: &'a MirArena, block: &BasicBlockData) -> Option<&'a Operand> {
+    let TerminatorKind::Call(id) = block.terminator.as_ref()?.kind else { return None };
+    let CallTerm { func: Operand::Constant(c), args, .. } = arena[id] else { return None };
+    let TyKind::FnDef(method, _, _) = tcx.tys.kind(arena[c].const_.ty(&tcx.tys)) else { return None };
     if tcx.lang_items.get(LangItem::IteratorNext) != Some(*method) { return None; }
-    args.first()
+    arena[args].first()
 }
 
 /// The field `next` leaves alone in an integer `Range` (its end) or a `ChunksExact` (its chunk size).
@@ -181,7 +186,7 @@ pub(crate) fn stable_iterators(prog: &Program, tcx: &Tcx, body: &Body) -> HashSe
     let mut stable = HashSet::default();
     let mut accesses = None;
     for (i, block) in body.basic_blocks.iter().enumerate() {
-        let Some(arg) = iterator_arg(tcx, block) else { continue };
+        let Some(arg) = iterator_arg(tcx, &body.arena, block) else { continue };
         let access = accesses.get_or_insert_with(|| Accesses::new(body));
         let Some(iter) = access.iterator_local(body, BasicBlock(i as u32), arg) else { continue };
         if stepped_iterator(prog, tcx, body.local_decls.ty(iter)).is_none() { continue; }
@@ -191,7 +196,7 @@ pub(crate) fn stable_iterators(prog: &Program, tcx: &Tcx, body: &Body) -> HashSe
             let Some(at) = access.single_write(iter) else { continue };
             let init = &body.basic_blocks[at.block.0 as usize];
             if assignment(body, iter, at).is_none() && !(at.statement_index == init.statements.len()
-                && matches!(init.terminator.as_ref().map(|t| &t.kind), Some(TerminatorKind::Call { destination, .. }) if *destination == Place::local(iter))) {
+                && matches!(init.terminator.as_ref().map(|t| &t.kind), Some(TerminatorKind::Call(id)) if body.arena[*id].destination == Place::local(iter))) {
                 continue;
             }
         }
@@ -264,7 +269,7 @@ impl NaturalLoop<'_> {
     fn operand<'a>(&'a self, mut op: &'a Operand, mut at: Location) -> Value {
         loop {
             if let Operand::Constant(c) = op {
-                if let Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) = c.const_ { return Value::Constant(bits); }
+                if let Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) = self.body.arena[*c].const_ { return Value::Constant(int.bits()); }
             }
             let Some(x) = local(op) else { return Value::Unknown };
             let Some((def, Rvalue::Use(src))) = self.definition(x) else { return Value::Local(x) };
@@ -281,9 +286,10 @@ impl NaturalLoop<'_> {
         let call = self.accesses.single_write(result)?;
         if self.access(result).borrows != 0 || !self.contains(call.block) || !self.dom.dominates(call.block, test) { return None; }
         let block = &self.body.basic_blocks[call.block.0 as usize];
-        let TerminatorKind::Call { destination, target, .. } = &block.terminator.as_ref()?.kind else { return None };
+        let TerminatorKind::Call(id) = block.terminator.as_ref()?.kind else { return None };
+        let CallTerm { destination, target, .. } = &self.body.arena[id];
         if *destination != Place::local(result) || *target != Some(test) { return None; }
-        let arg = iterator_arg(tcx, block)?;
+        let arg = iterator_arg(tcx, &self.body.arena, block)?;
         let iter = self.accesses.iterator_local(self.body, call.block, arg)?;
         if self.assigned_in_loop(iter) { return None; }
         let TyKind::Adt(d, args, _) = tcx.tys.kind(self.body.local_decls.ty(iter)) else { return None };
@@ -357,13 +363,14 @@ impl NaturalLoop<'_> {
         if let Rvalue::Use(Operand::Move(p) | Operand::Copy(p)) = rhs {
             // Checked arithmetic stores (value, overflow), asserts !overflow,
             // then moves field zero into the counter on the success edge.
-            let [PlaceElem::Field(FieldIdx(0), _)] = p.elems(&self.body.projs) else { return None };
+            let [PlaceElem::Field(FieldIdx(0), _)] = p.elems(&self.body.arena.projs) else { return None };
             (source, rhs) = self.definition(p.local)?;
             let [pred] = self.dom.predecessors[at.block.0 as usize][..] else { return None };
             if pred != source.block || !self.contains(pred) { return None; }
             let term = self.body.basic_blocks[pred.0 as usize].terminator.as_ref()?;
-            let TerminatorKind::Assert { cond: Operand::Move(flag), expected: false, target, msg: AssertKind::Overflow(..), .. } = &term.kind else { return None };
-            if *target != at.block || flag.local != p.local || !matches!(flag.elems(&self.body.projs), [PlaceElem::Field(FieldIdx(1), _)]) { return None; }
+            let TerminatorKind::Assert(id) = term.kind else { return None };
+            let AssertTerm { cond: Operand::Move(flag), expected: false, target, msg: AssertKind::Overflow(..), .. } = &self.body.arena[id] else { return None };
+            if *target != at.block || flag.local != p.local || !matches!(flag.elems(&self.body.arena.projs), [PlaceElem::Field(FieldIdx(1), _)]) { return None; }
             assertions.push(pred.0 as usize);
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };

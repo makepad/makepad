@@ -6,11 +6,11 @@ use super::fulfill::ObligationCtxt;
 use crate::infer::InferCtxt;
 use crate::program::Program;
 use crate::tcx::{Tcx, TypingEnv, TypingMode};
-use crate::types::{RegionId, TyKind};
+use crate::types::{List, RegionId, TyKind};
 use crate::instance::{Instance, InstanceKind, ShimKind};
 use crate::program::DefKind;
 use crate::lang_items::LangItem;
-use crate::infer::relate::{relate_args, solver_relating::SolverRelating};
+use crate::infer::relate::{relate_args_for_constraints, solver_relating::SolverRelating};
 use crate::types::variance::V;
 use crate::program::DefId;
 use super::typing_mode::NoSolutionOrRerunNonErased;
@@ -22,8 +22,7 @@ impl Tcx {
     /// query: Tcx::resolve_instance_raw, type_queries.rs). All callers retain the instance kind.
     pub(crate) fn resolve_instance_raw_uncached(&self, prog: &Program, typing_env: TypingEnv, def: crate::program::DefId, compact: &[TyId]) -> Result<Instance, CodegenObligationError> {
         let indices = self.generic_indices_of(prog, def);
-        let regions = self.tys.intern_region_args(&vec![RegionId::ERASED; indices.lifetimes.len()]);
-        let mut args = self.complete_args(prog, def, compact, regions);
+        let mut args = indices.args_with_erased_regions(&self.tys, compact);
         for arg in &mut args {
             *arg = match *arg {
                 GenericArg::Type(t) => GenericArg::Type(self.try_normalize_after_erasing_regions(prog, typing_env, t).map_err(|_| CodegenObligationError::Unimplemented)?),
@@ -31,6 +30,10 @@ impl Tcx {
                 GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
             };
         }
+        self.resolve_instance_with_normalized_args(prog, typing_env, def, self.tys.mk_list(&args))
+    }
+
+    pub(crate) fn resolve_instance_with_normalized_args(&self, prog: &Program, typing_env: TypingEnv, def: DefId, args: List<GenericArg>) -> Result<Instance, CodegenObligationError> {
         let parent = prog.def(def).parent;
         if parent != crate::program::NO_DEF && prog.def(parent).kind == DefKind::Trait {
             return self.resolve_associated_item(prog, typing_env, def, parent, args);
@@ -38,7 +41,7 @@ impl Tcx {
         let kind = if self.fn_item_sig(prog, def).is_some_and(|s| s.header.abi == crate::types::Abi::RelaxIntrinsic) {
             InstanceKind::Intrinsic(def)
         } else if self.lang_items.get(LangItem::DropGlue) == Some(def) {
-            let GenericArg::Type(ty) = args[0] else { unreachable!() };
+            let GenericArg::Type(ty) = self.tys.list(args)[0] else { unreachable!() };
             let ty = if self.needs_drop(prog, typing_env, ty) {
                 match self.tys.kind(ty) {
                     TyKind::Shape(_) | TyKind::Closure(..) | TyKind::Tuple(..) | TyKind::Adt(..) | TyKind::Dyn(..) | TyKind::Array(..) | TyKind::Slice(..) => Some(ty),
@@ -54,15 +57,16 @@ impl Tcx {
         Ok(Instance { def: kind, args })
     }
 
-    fn resolve_associated_item(&self, prog: &Program, typing_env: TypingEnv, def: DefId, parent: DefId, rcvr_args: Vec<GenericArg>) -> Result<Instance, CodegenObligationError> {
+    fn resolve_associated_item(&self, prog: &Program, typing_env: TypingEnv, def: DefId, parent: DefId, rcvr_list: List<GenericArg>) -> Result<Instance, CodegenObligationError> {
         use super::assembly::BuiltinImplSource;
         let indices = self.generic_indices_of(prog, parent);
         let parent_count = indices.types_consts.len() + indices.lifetimes.len();
+        let rcvr_args = self.tys.list(rcvr_list);
         let tr = TraitRef::new(&self.tys, parent, &rcvr_args[..parent_count]);
         let selected = self.codegen_select_candidate(prog, typing_env, tr.clone())?;
         let GenericArg::Type(self_ty) = self.tys.list(tr.args)[0] else { unreachable!() };
         match selected {
-            ImplSource::UserDefined { impl_def_id, mut args, .. } => {
+            ImplSource::UserDefined { impl_def_id, args: impl_args, .. } => {
                 // DEBLOAT(round9): specialization is rejected at collection. Every
                 // impl is a final leaf, including its inherited trait defaults.
                 let leaf = self.fetch_eligible_assoc_item(prog, def, impl_def_id);
@@ -70,7 +74,7 @@ impl Tcx {
                 if !rigid {
                     let mut sized = false;
                     for p in self.clauses_of(prog, impl_def_id) {
-                        let p = self.instantiate_predicate(prog, impl_def_id, &args, &p);
+                        let p = self.instantiate_predicate(prog, impl_def_id, self.tys.list(impl_args), &p);
                         if let PredicateKind::Clause(ClauseKind::Trait(t)) = p.kind {
                             sized |= self.lang_items.get(LangItem::Sized) == Some(t.trait_ref.def_id) && self.tys.list(t.trait_ref.args)[0] == GenericArg::Type(self_ty);
                         }
@@ -81,10 +85,16 @@ impl Tcx {
                 // specialize/mod.rs:109-159, translate_args: a trait default
                 // uses the selected impl's trait args; method args are rebased
                 // unchanged. With specialization cut, there is no other impl node.
-                if leaf == def { args = self.tys.list(self.impl_trait_ref(prog, impl_def_id, &args).args).to_vec(); }
-                args.extend_from_slice(&rcvr_args[parent_count..]);
-                let identity = self.generic_indices_of(prog, leaf).identity_args(&self.tys);
-                if args.len() != identity.len() || args.iter().zip(&identity).any(|(a,b)| std::mem::discriminant(a) != std::mem::discriminant(b)) { return Err(CodegenObligationError::UnconstrainedParam); }
+                let parent_args = if leaf == def { self.impl_trait_ref(prog, impl_def_id, self.tys.list(impl_args)).args } else { impl_args };
+                let own = &rcvr_args[parent_count..];
+                let args = if own.is_empty() { parent_args } else {
+                    let parent = self.tys.list(parent_args);
+                    super::delegate::intern_args(&self.tys, parent.len() + own.len(), |args| {
+                        args[..parent.len()].copy_from_slice(parent);
+                        args[parent.len()..].copy_from_slice(own);
+                    })
+                };
+                if !self.generic_indices_of(prog, leaf).matches_args(self.tys.list(args)) { return Err(CodegenObligationError::UnconstrainedParam); }
                 if leaf != def { self.compare_impl_item(prog, leaf).map_err(|_| CodegenObligationError::Unimplemented)?; }
                 Ok(Instance::new_raw(leaf, args))
             }
@@ -94,7 +104,7 @@ impl Tcx {
                 let base = self.first_method_vtable_slot(prog, &tr);
                 let entries = self.own_existential_vtable_entries(prog, parent);
                 let offset = entries.iter().position(|&d| d == def).ok_or(CodegenObligationError::Unimplemented)?;
-                Ok(Instance { def: InstanceKind::Virtual(def, base + offset), args: rcvr_args })
+                Ok(Instance { def: InstanceKind::Virtual(def, u32::try_from(base + offset).expect("vtable word")), args: rcvr_list })
             }
             ImplSource::Builtin(BuiltinImplSource::Misc | BuiltinImplSource::Trivial, _) => {
                 let lang = self.lang_items.by_def.get(&parent).copied();
@@ -136,7 +146,7 @@ impl Tcx {
                     // and async-drop mechanisms are feature-gated and not represented.
                     _ => return Err(CodegenObligationError::Unimplemented),
                 };
-                Ok(Instance { def: kind, args: rcvr_args })
+                Ok(Instance { def: kind, args: rcvr_list })
             }
             ImplSource::Param(_) | ImplSource::Builtin(BuiltinImplSource::TraitUpcasting(_), _) => Err(CodegenObligationError::Ambiguity),
         }
@@ -217,15 +227,15 @@ impl Tcx {
                 let args = infcx.fresh_args_for_item(prog, imp);
                 let impl_ref = self.impl_trait_ref(prog, imp, &args);
                 let mut relate = SolverRelating::new(&infcx, prog, V::Inv, ParamEnvId::EMPTY);
-                if relate_args(&mut relate, tys.list(goal_args), tys.list(impl_ref.args)).is_err() { return Some(None); }
-                let clauses = self.clauses_of(prog, imp);
+                if relate_args_for_constraints(&mut relate, tys.list(goal_args), tys.list(impl_ref.args)).is_err() { return Some(None); }
+                let clauses = self.own_clauses_of(prog, imp);
                 let super_outlives = self.impl_super_outlives(prog, imp);
                 if !(relate.goals.is_empty() && clauses.is_empty() && super_outlives.is_empty()) {
                     let goals = std::mem::take(&mut relate.goals);
                     let evaluated = infcx.enter_root_with_depth(prog, typing_env.limit.0 - 1, |ecx| {
                         let result = (|| {
                             ecx.add_relate_goals(goals)?;
-                            ecx.add_item_clauses(&ParamEnvId::EMPTY, imp, &args, GoalSource::UserImplWhereBound, false)?;
+                            ecx.add_item_clauses(&ParamEnvId::EMPTY, imp, &args, GoalSource::UserImplWhereBound, true)?;
                             for p in super_outlives {
                                 ecx.add_goal(GoalSource::Misc, Goal { param_env: ParamEnvId::EMPTY, predicate: self.instantiate_predicate(prog, imp, &args, p) })?;
                             }
@@ -252,7 +262,7 @@ impl Tcx {
         Some(match winner {
             None => Err(CodegenObligationError::Unimplemented),
             Some((_, _, true)) => Err(CodegenObligationError::UnconstrainedParam),
-            Some((impl_def_id, args, false)) => Ok(ImplSource::UserDefined { impl_def_id, args, nested: Vec::new() }),
+            Some((impl_def_id, args, false)) => Ok(ImplSource::UserDefined { impl_def_id, args: self.tys.mk_list(&args), nested: Vec::new() }),
         })
     }
 
@@ -293,9 +303,9 @@ impl Tcx {
         ocx.register_obligations(nested);
         ocx.evaluate_obligations_error_on_ambiguity().map_err(|_| CodegenObligationError::Unimplemented)?;
         if let ImplSource::UserDefined { args, .. } = &mut selected {
-            let (resolved, unconstrained) = self.resolved_impl_args(&infcx, std::mem::take(args));
+            let (resolved, unconstrained) = self.resolved_impl_args(&infcx, self.tys.list(*args).to_vec());
             if unconstrained { return Err(CodegenObligationError::UnconstrainedParam); }
-            *args = resolved;
+            *args = self.tys.mk_list(&resolved);
         }
         Ok(selected)
     }

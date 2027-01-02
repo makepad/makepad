@@ -29,6 +29,34 @@ fn eval(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn lazy_interfaces_reflect_as_data_properties_without_running_user_accessors() {
+    let mut p = page();
+    assert_eq!(eval(&mut p, r#"
+        const bad = () => { throw Error('not an initializer') };
+        Object.defineProperty(window, 'testProperty', {get: bad});
+        ['Subscriber', 'XPathExpression', 'Path2D'].every(key => {
+            const d = Reflect.getOwnPropertyDescriptor(window, key);
+            return !('get' in d) && !d.enumerable && d.configurable && d.writable &&
+                typeof d.value === 'function' && d.value === window[key];
+        }) && Object.getOwnPropertyDescriptor(window, 'testProperty').get === bad
+    "#), "true");
+}
+
+#[test]
+fn event_target_when_captures_the_window_realm_before_options() {
+    let mut p = page();
+    assert_eq!(eval(&mut p, r#"
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        const w = frame.contentWindow, proto = w.Observable.prototype;
+        w.Observable = undefined;
+        const value = EventTarget.prototype.when.call(w, 'change', {
+            get capture() { frame.remove(); return true }
+        });
+        Object.getPrototypeOf(value) === proto && proto !== Observable.prototype
+    "#), "true");
+}
+
+#[test]
 fn xpath_selects_nodes_in_document_order() {
     let mut p = page();
     let got = eval(&mut p, r#"

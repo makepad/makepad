@@ -18,7 +18,9 @@
 //! field multiplications); X25519 255 ladder steps; AES-128 about 15k integer operations
 //! per block.
 
+#[cfg(feature = "std")]
 use crate::tls13::TlsError;
+use alloc::{format, vec::Vec};
 
 // =============================================================================================
 // SHA-256, HMAC, HKDF
@@ -218,7 +220,7 @@ fn rotl_lanes(x: u128, n: u32) -> u128 {
 }
 
 /// The S-box on every lane: the inverse x^254 (0 for 0), then the affine map.
-fn sub_bytes(x: u128) -> u128 {
+pub(crate) fn sub_bytes(x: u128) -> u128 {
     let x2 = gf_mul(x, x);
     let x3 = gf_mul(x2, x);
     let x6 = gf_mul(x3, x3);
@@ -234,7 +236,7 @@ fn sub_bytes(x: u128) -> u128 {
 }
 
 /// The state's byte `i` is lane `i` (column `i / 4`, row `i % 4`).
-fn shift_rows(x: u128) -> u128 {
+pub(crate) fn shift_rows(x: u128) -> u128 {
     let b = x.to_le_bytes();
     let mut out = [0u8; 16];
     for c in 0..4 {
@@ -259,7 +261,7 @@ fn rotr_columns(v: u128, s: u32) -> u128 {
 
 /// Each column (a 32-bit lane, row r in byte r) times the MixColumns matrix:
 /// 2 a_r + 3 a_{r+1} + a_{r+2} + a_{r+3} = 2 (a_r + a_{r+1}) + a_{r+1} + a_{r+2} + a_{r+3}.
-fn mix_columns(x: u128) -> u128 {
+pub(crate) fn mix_columns(x: u128) -> u128 {
     let r1 = rotr_columns(x, 8);
     let r2 = rotr_columns(x, 16);
     let r3 = rotr_columns(x, 24);
@@ -337,10 +339,10 @@ impl Aes128 {
 
 /// Shoup's four-bit GHASH window. The high bit represents x^0 (SP 800-38D).
 #[derive(Clone)]
-struct Ghash([u128; 16]);
+pub(crate) struct Ghash([u128; 16]);
 
 impl Ghash {
-    fn new(h: u128) -> Self {
+    pub(crate) fn new(h: u128) -> Self {
         let mut table = [0; 16];
         let mut power = h;
         for bit in [8, 4, 2, 1] {
@@ -368,6 +370,20 @@ impl Ghash {
             }
         }
         z
+    }
+
+    /// GHASH of the padded AAD, the padded ciphertext and their bit lengths.
+    pub(crate) fn digest(&self, aad: &[u8], ciphertext: &[u8]) -> u128 {
+        let mut hash = 0u128;
+        for input in [aad, ciphertext] {
+            for chunk in input.chunks(16) {
+                let mut block = [0u8; 16];
+                block[..chunk.len()].copy_from_slice(chunk);
+                hash = self.mul(hash ^ u128::from_be_bytes(block));
+            }
+        }
+        let lengths = (u128::from(aad.len() as u64 * 8) << 64) | u128::from(ciphertext.len() as u64 * 8);
+        self.mul(hash ^ lengths)
     }
 }
 
@@ -429,16 +445,7 @@ impl Aes128Gcm {
     }
 
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-        let mut hash = 0u128;
-        for input in [aad, ciphertext] {
-            for chunk in input.chunks(16) {
-                let mut block = [0u8; 16];
-                block[..chunk.len()].copy_from_slice(chunk);
-                hash = self.hash.mul(hash ^ u128::from_be_bytes(block));
-            }
-        }
-        let lengths = (u128::from(aad.len() as u64 * 8) << 64) | u128::from(ciphertext.len() as u64 * 8);
-        hash = self.hash.mul(hash ^ lengths);
+        let hash = self.hash.digest(aad, ciphertext);
         let mask = self.aes.encrypt_block(&Self::counter(nonce, 1));
         (hash ^ u128::from_be_bytes(mask)).to_be_bytes()
     }
@@ -1107,6 +1114,7 @@ const OID_BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x0F];
 const OID_EXT_KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x25];
 const OID_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
 /// The fleet identity extension (non-critical, private OID 2.25.<uuid>): an OCTET STRING with
 /// the machine's fleet credential. The same OID as `platform/network/src/tls.rs`.
 pub const OID_FLEET_IDENTITY: &[u8] = &[0x06, 0x14, 0x69, 0x81, 0xDA, 0xEB, 0xB4, 0xD9, 0x85, 0xD6, 0xB3, 0xB1, 0xCA, 0xE5, 0xBA, 0x8B, 0xAD, 0x96, 0xA3, 0x95, 0xDC, 0x74];
@@ -1206,28 +1214,62 @@ pub fn ecdsa_raw_from_der(der: &[u8]) -> Option<[u8; 64]> {
 /// subject and issuer `CN=cn`, valid 2025 to 2099, an end-entity TLS server key, with the
 /// fleet identity extension when `fleet_cred` is given; ECDSA-SHA256, RFC 6979 nonce.
 pub fn build_p256_x509_cert(key_x963: &[u8; 97], cn: &str, fleet_cred: Option<&[u8]>) -> Vec<u8> {
+    let validity = der_seq(&[&der_tlv(0x17, b"250101000000Z"), &der_tlv(0x18, b"20991231235959Z")]);
+    let fleet = fleet_cred.map(|cred| der_seq(&[OID_FLEET_IDENTITY, &der_tlv(0x04, cred)]));
+    p256_server_cert(key_x963, cn, &sha256(&key_x963[..65]), &validity, fleet.as_deref())
+}
+
+/// A self-signed X.509 v3 certificate for the P-256 key `key_x963` that a browser takes for a
+/// server reached by any of `dns_names` and `ips`, valid from `not_before` to `not_after` (Unix
+/// seconds). Apple's clients refuse one valid for more than 398 days, or without the names.
+pub fn build_p256_x509_cert_with_san(key_x963: &[u8; 97], cn: &str, dns_names: &[&str], ips: &[[u8; 4]], not_before: u64, not_after: u64) -> Vec<u8> {
+    let mut names = Vec::new();
+    for name in dns_names { names.extend(der_tlv(0x82, name.as_bytes())); }
+    for ip in ips { names.extend(der_tlv(0x87, ip)); }
+    let san = der_seq(&[OID_SUBJECT_ALT_NAME, &der_tlv(0x04, &der_tlv(0x30, &names))]);
+    let validity = der_seq(&[&der_time(not_before), &der_time(not_after)]);
+    // One issuer gives each certificate a serial number of its own (RFC 5280, 4.1.2.2): this
+    // key's others have another validity or other names.
+    let serial = sha256(&[&key_x963[..65], &validity, &san].concat());
+    p256_server_cert(key_x963, cn, &serial, &validity, Some(&san))
+}
+
+/// An end-entity TLS server certificate, self-signed, with `extra` as its last extension.
+fn p256_server_cert(key_x963: &[u8; 97], cn: &str, serial: &[u8; 32], validity: &[u8], extra: Option<&[u8]>) -> Vec<u8> {
     let point = &key_x963[..65];
     let d: &[u8; 32] = key_x963[65..].try_into().unwrap();
-    let mut serial = sha256(point);
+    let mut serial = *serial;
     serial[0] = (serial[0] & 0x7F) | 0x01; // positive, never zero-led
     let name = der_seq(&[&der_tlv(0x31, &der_seq(&[OID_COMMON_NAME, &der_tlv(0x0C, cn.as_bytes())]))]);
-    let validity = der_seq(&[&der_tlv(0x17, b"250101000000Z"), &der_tlv(0x18, b"20991231235959Z")]);
     let spki = der_seq(&[&der_seq(&[OID_EC_PUBLIC_KEY, OID_PRIME256V1]), &der_bit_string(point)]);
     let critical = [0x01, 0x01, 0xFF];
     let basic = der_seq(&[OID_BASIC_CONSTRAINTS, &critical, &der_tlv(0x04, &der_seq(&[]))]);
     let key_usage = der_seq(&[OID_KEY_USAGE, &critical, &der_tlv(0x04, &[0x03, 0x02, 0x07, 0x80])]);
     let eku = der_seq(&[OID_EXT_KEY_USAGE, &der_tlv(0x04, &der_seq(&[OID_SERVER_AUTH]))]);
-    let fleet = fleet_cred.map(|cred| der_seq(&[OID_FLEET_IDENTITY, &der_tlv(0x04, cred)]));
-    let mut exts: Vec<&[u8]> = vec![&basic, &key_usage, &eku];
-    if let Some(fleet) = &fleet {
-        exts.push(fleet);
-    }
-    let tbs = der_seq(&[&der_tlv(0xA0, &der_tlv(0x02, &[2])), &der_uint(&serial[..16]), &der_seq(&[OID_ECDSA_SHA256]), &name, &validity, &name, &spki, &der_tlv(0xA3, &der_seq(&exts))]);
+    let exts = der_seq(&[&basic, &key_usage, &eku, extra.unwrap_or_default()]);
+    let tbs = der_seq(&[&der_tlv(0xA0, &der_tlv(0x02, &[2])), &der_uint(&serial[..16]), &der_seq(&[OID_ECDSA_SHA256]), &name, validity, &name, &spki, &der_tlv(0xA3, &exts)]);
     let sig = p256_sign_rfc6979(d, &tbs).expect("the key's secret is a valid scalar");
     der_seq(&[&tbs, &der_seq(&[OID_ECDSA_SHA256]), &der_bit_string(&ecdsa_der_from_raw(&sig))])
 }
 
+/// A certificate's time (RFC 5280, 4.1.2.5): UTCTime through 2049, GeneralizedTime from 2050.
+fn der_time(unix: u64) -> Vec<u8> {
+    let (days, secs) = (unix / 86_400, unix % 86_400);
+    // The civil date, in years that begin on 1 March of the 400-year era.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let rest = format!("{month:02}{day:02}{:02}{:02}{:02}Z", secs / 3600, secs / 60 % 60, secs % 60);
+    if (1950..2050).contains(&year) { der_tlv(0x17, format!("{:02}{rest}", year % 100).as_bytes()) } else { der_tlv(0x18, format!("{year:04}{rest}").as_bytes()) }
+}
+
 /// What TLS takes from a leaf certificate.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLeaf<'a> {
     /// The uncompressed P-256 public point of its SubjectPublicKeyInfo.
@@ -1241,6 +1283,7 @@ pub struct ParsedLeaf<'a> {
 
 /// Parses a leaf certificate by position (never by search): its P-256 key, fleet identity and
 /// signature. A key of another type is `TlsError::UnsupportedCertificate`.
+#[cfg(feature = "std")]
 pub fn parse_x509_leaf(der: &[u8]) -> Result<ParsedLeaf<'_>, TlsError> {
     let bad = TlsError::BadCertificate;
     let (0x30, cert, _) = der_read(der).ok_or(bad)? else { return Err(bad) };
@@ -1398,8 +1441,13 @@ mod tests {
         let other_public = p256_public_from_secret(&other).unwrap();
         assert_eq!(p256_ecdh(&d, &other_public), p256_ecdh(&other, &public), "P-256 ECDH is symmetric");
         assert!(p256_public_from_secret(&[0; 32]).is_none(), "0 is no secret");
+    }
 
-        // X.509 with the fleet identity: built, parsed back, its signature verified.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_certificate_with_the_fleet_identity_parses_back() {
+        let d = hex::<32>("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+        let public = p256_public_from_secret(&d).unwrap();
         let key = p256_key_from_secret(&d).unwrap();
         let cert = build_p256_x509_cert(&key, "makepados", Some(b"fleet-cred-test"));
         let leaf = parse_x509_leaf(&cert).unwrap();
@@ -1408,5 +1456,39 @@ mod tests {
         assert!(p256_verify(&public, leaf.tbs, &leaf.signature_raw.unwrap()), "the self-signature verifies");
         assert_eq!(parse_x509_leaf(&build_p256_x509_cert(&key, "plain", None)).unwrap().fleet_identity, None, "no fleet identity when none is given");
         assert!(parse_x509_leaf(&cert[..cert.len() - 10]).is_err(), "a cut certificate is refused");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_certificate_with_names_is_taken_for_them_and_no_others() {
+        use crate::x509::{parse_cert, verify_cert_signature, verify_hostname, X509Error, KEY_USAGE_DIGITAL_SIGNATURE};
+        let key = p256_key_from_secret(&hex::<32>("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")).unwrap();
+        let build = |ips: &[[u8; 4]], from, to| build_p256_x509_cert_with_san(&key, "Scope", &["scope.local", "localhost"], ips, from, to);
+        // 2026-12-26T09:30:15Z, and 391 days.
+        let (from, to) = (1_798_277_415, 1_798_277_415 + 391 * 86_400);
+        let der = build(&[[192, 0, 2, 7], [127, 0, 0, 1]], from, to);
+        let cert = parse_cert(&der).unwrap();
+        assert_eq!((cert.not_before, cert.not_after), (from, to));
+        assert!(!cert.is_ca && cert.key_usage == KEY_USAGE_DIGITAL_SIGNATURE && cert.eku_server_auth == Some(true));
+        assert!(cert.issuer_der == cert.subject_der && verify_cert_signature(&cert, &cert.pub_key));
+        for name in ["scope.local", "SCOPE.local", "localhost", "192.0.2.7", "127.0.0.1"] { assert_eq!(verify_hostname(&cert, name), Ok(()), "{name}"); }
+        for name in ["other.local", "a.scope.local", "192.0.2.8", "Scope", "::1"] { assert_eq!(verify_hostname(&cert, name), Err(X509Error::HostnameMismatch), "{name}"); }
+        assert_eq!(&parse_x509_leaf(&der).unwrap().point[..], &key[..65]);
+
+        // Leap days, the ends of years and centuries, and the switch of forms at 2050.
+        for (unix, text) in [
+            (0, &b"\x17\x0d700101000000Z"[..]), (1_709_164_800, b"\x17\x0d240229000000Z"), (1_767_225_599, b"\x17\x0d251231235959Z"),
+            (2_524_607_999, b"\x17\x0d491231235959Z"), (2_524_608_000, b"\x18\x0f20500101000000Z"), (4_107_542_400, b"\x18\x0f21000301000000Z"),
+        ] {
+            assert_eq!(der_time(unix), text, "{unix}");
+            let der = build(&[], unix, unix + 86_399);
+            let cert = parse_cert(&der).unwrap();
+            assert_eq!((cert.not_before, cert.not_after), (unix, unix + 86_399));
+        }
+
+        // Another certificate of the same key has another serial number.
+        let serial = |der: &[u8]| { let (_, cert, _) = der_read(der).unwrap(); let (_, tbs, _) = der_read(cert).unwrap(); let (_, _, rest) = der_read(tbs).unwrap(); der_read(rest).unwrap().1.to_vec() };
+        assert_ne!(serial(&der), serial(&build(&[[192, 0, 2, 7], [127, 0, 0, 1]], from + 1, to)));
+        assert_ne!(serial(&der), serial(&build(&[[192, 0, 2, 8], [127, 0, 0, 1]], from, to)));
     }
 }

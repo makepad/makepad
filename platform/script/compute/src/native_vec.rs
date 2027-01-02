@@ -193,10 +193,10 @@ fn rir_with_offset_limit(p: &Program, lanes: u32, offset_limit: i32) -> Option<F
     let mut regions = [VReg(0); 4];
     for r in regions.iter_mut() {
         *r = f.vreg(Cls::I);
-        f.params.push(*r);
+        f.params.push((*r).into());
     }
     let n_raw = f.vreg(Cls::I);
-    f.params.push(n_raw);
+    f.params.push(n_raw.into());
     let vnew = |f: &mut Func| -> V {
         let mut v = [VReg(0); 2];
         for x in v.iter_mut().take(np) {
@@ -297,8 +297,8 @@ fn rir_with_offset_limit(p: &Program, lanes: u32, offset_limit: i32) -> Option<F
         }
         lx.emit(Inst::Store(if hi.is_some() { Mem::Int(8, false) } else { W32 }, lx.regions[0], 4 * word as i32, sum));
     }
-    lx.term(Term::Ret(Vec::new()));
-    lx.f.halves = lx.halves;
+    lx.term(Term::Ret0);
+    if !lx.halves.is_empty() { lx.f.aux_mut().halves = lx.halves; }
     Some(lx.f)
 }
 
@@ -353,9 +353,7 @@ impl<'a> Vx<'a> {
     }
 
     fn emit(&mut self, i: Inst) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        b.insts.push(i);
-        b.pos.push(0);
+        self.f.blocks.at_mut(self.cur as usize).push(i, 0);
     }
 
     fn term(&mut self, t: Term) {
@@ -407,7 +405,7 @@ impl<'a> Vx<'a> {
     }
 
     fn sel(&mut self, c: VReg, a: VReg, b: VReg) -> VReg {
-        let d = self.f.vreg(self.f.vregs[a.0 as usize]);
+        let d = self.f.vreg(self.f.cls(a));
         self.emit(Inst::Sel(d, c, a, b));
         d
     }

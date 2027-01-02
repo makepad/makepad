@@ -24,8 +24,8 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
                                           or local/, and a main checkout's only with --with-uncommitted. The box
                                           ends exactly at the shared commits: whatever a job leaves outside ignored
                                           paths goes; results that outlive it belong under target/.
-                                          JIT commands of kinds test, screen, gpu, long and build use overlays by default;
-                                          --tree opts out. CI, gates, timed and non-JIT commands always use trees.
+                                          Relax commands of kinds test, screen, gpu, long and build use overlays by default;
+                                          --tree opts out. CI, gates, timed and non-Relax commands always use trees.
   job submit [common flags] --batch <file|->   one job per line (`[flags] -- cmd`, --after @1 = line 1's job):
                                           a whole plan in one call
   job wait <id..> [--any] | job result <id|L<lease>> [--tail] | job list [--all]
@@ -42,9 +42,9 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
                                           process ended with it (10 min with no action release it; a job no longer
                                           paused is refused: `job cancel` ends it)
   live start <app> [--node N|--needs k=v,..] [--avoid N,..] [--visible] [--timed] [--lane L] [--tree] [--cores N] [--ram-gb N] [--env K=V ..] [--bin B] [-- args...]
-        [--cost small|medium|large] [--est-min N] [--class name] [--priority interactive|background] [--jit key] [--home <archive>|box]
+        [--cost small|medium|large] [--est-min N] [--class name] [--priority interactive|background] [--jit key] [--home <path>|box]
         [--set <name>/<n>] [--joins <W id>]
-                                          the app under the JIT on a box (headless, or visible on a screen box), held
+                                          the app under Relax on a box (headless, or visible on a screen box), held
                                           for this lane: every file saved in this worktree ships to it as it comes and
                                           hot-patches in; overlay by default (--tree opts out), small cost on a hot box. Returns its id at once.
                                           --env MAKEPAD_LAN=1 asks lan=1 by itself: a box that is not a Mac (macOS keeps devhub's children off the Local Network)
@@ -52,7 +52,7 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
                                           live look <id>: the edit patched, a frame drawn, a grab in
                                           local/screencap/<lane>/<id>-<n>.png (a look, not a playtest)
                                           a save during an app's start applies once it is up
-                                          --home: a tar archive of files the app finds in a home of its own on
+                                          --home: a folder (or a file) whose files the app finds in a home of its own on
                                           its box (MAKEPAD_TEST_HOME, where an app keeps its per-user state), gone with the session;
                                           without it an app session's home is a fresh, empty one, gone the same way;
                                           --home box: the box's own home, its real app data (a demo copy kept there)
@@ -70,7 +70,7 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
   live look <id> [timeout_s]              that one look (before any edit: the app up and drawing); default 300 s, counted
                                           from the first ask through restarts
   live start <pkg> --test [--env K=V ..] [--lib|--bin B|--test T] [-- args...]
-                                          warm JIT tests: rerun after each saved edit, including restarts
+                                          warm Relax tests: rerun after each saved edit, including restarts
                                           (--bin without --test runs that bin, not its unit tests)
   live act <id> <inspect cmd..>           any inspect command in the app (ui, key, click, grab, test hooks, stacks); a
                                           master or hub restart that cuts one goes round again if it reads, and a cut
@@ -84,7 +84,7 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
                                           names both pids. A cut one is not sent again.
                                           A grab's, gq's or gseq's frames come here, named as a look's:
                                           local/screencap/<lane>/<id>-<n>-f<frame>-p<patch>.png (it says where)
-  live wait <id> patched|verdict|settled|frame [timeout_s]   the newest edit's patch or test verdict, the JIT idle,
+  live wait <id> patched|verdict|settled|frame [timeout_s]   the newest edit's patch or test verdict, Relax idle,
                                           or a frame drawn; verdict gives save → shipped → patched → tests times; the
                                           timeout (default 120 s) counts from the first ask through restarts
   live sync <id> | live release <id> | live list [--all] | live <id>
@@ -165,13 +165,13 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
   verify skip                             give up the pair being verified (its CI stops asking for boxes);
                                           the newest landed pair is next
   verify pair <work> <main> [--dry] [--full]   verify that pair (--dry: no ledger, no bisect)
-  jitlegs [status] [--json]                the newest background JIT correctness run, its legs and wall time
-  jitlegs run                             run the newest landed pair now; otherwise runs after JIT input changes,
+  jitlegs [status] [--json]                the newest background Relax correctness run, its legs and wall time
+  jitlegs run                             run the newest landed pair now; otherwise runs after Relax input changes,
                                           one leg at a time at the lowest priority, outside verify and CI
   jitlegs wait [<run>] [--leg <name>]     wait for a run's end (its log folder's stamp or its pair; default the
                                           newest) or one leg's verdict, and print it; exit 0 nothing failed,
                                           1 a leg failed or was incomplete, 2 no such run or leg
-  warm [status] [--json]                  the dev JIT/cache box plan and each active lane's spare
+  warm [status] [--json]                  the dev Relax build/cache box plan and each active lane's spare
   after <condition> -- <devhub words>     run the words once: landed <branch> | free <node> | verified [<commit>];
                                           words: any devhub command (verify kick, job submit ...); an app on the
                                           user's display: show <app> --after landed <branch>
@@ -788,7 +788,7 @@ fn job(c: &Client, words: &[&str], json: bool) -> i32 {
                 };
                 // what each one's lease waits for, as it changes (the wait answers each change)
                 for j in &list {
-                    let said = told.entry(j.id.clone()).or_default();
+                    let said = told.entry(j.id.to_string()).or_default();
                     if crate::lease::client::waits_said(j, said) { eprintln!("{}: {said}", j.id); }
                 }
                 if let Some(u) = list.iter().find(|j| j.state == "unknown") {
@@ -1241,7 +1241,7 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
                         i += 1;
                     }
                     ("--home", Some(a)) => {
-                        let Some(a) = std::fs::canonicalize(a).ok().filter(|a| a.is_file()) else { eprintln!("makepad devhub live start: --home {a} is not a file (a tar archive of the files the app's home starts with)"); return 2 };
+                        let Some(a) = std::fs::canonicalize(a).ok() else { eprintln!("makepad devhub live start: --home {a} is not here (a folder of the files the app's home starts with)"); return 2 };
                         home = a.to_string_lossy().into_owned();
                         i += 1;
                     }
@@ -1323,7 +1323,7 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
                     }
                     ("--", _) => { test_args.extend_from_slice(&rest[i..]); break; }
                     (w, _) => {
-                        eprintln!("makepad devhub live start <app> [--node N|--needs k=v,..] [--avoid N,..] [--visible] [--timed] [--lane L] [--tree] [--cores N] [--ram-gb N] [--env K=V ..] [--home <archive>|box] [--set <name>/<n>] [--joins W<n>] [--bin B] [--test [--lib|--bin B|--test T]] [-- args...]: invalid `{w}`");
+                        eprintln!("makepad devhub live start <app> [--node N|--needs k=v,..] [--avoid N,..] [--visible] [--timed] [--lane L] [--tree] [--cores N] [--ram-gb N] [--env K=V ..] [--home <path>|box] [--set <name>/<n>] [--joins W<n>] [--bin B] [--test [--lib|--bin B|--test T]] [-- args...]: invalid `{w}`");
                         return 2;
                     }
                 }

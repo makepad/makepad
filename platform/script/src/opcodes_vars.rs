@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode variable and field operations
 //!
 //! This module contains handle functions for variable declarations (let, var),
@@ -297,7 +299,7 @@ impl<'a> ScriptVm<'a> {
                 }
                 let obj_data = &self.bx.heap.objects[obj];
                 let mut items: Vec<(LiveId, ScriptValue)> = Vec::with_capacity(obj_data.map.len() + obj_data.vec.len());
-                let named = obj_data.map.iter().map(|(k, v)| (*k, v.value)).chain(obj_data.vec.iter().map(|item| (item.key, item.value)));
+                let named = obj_data.map.iter().map(|(k, v)| (*k, *v)).chain(obj_data.vec.iter().map(|item| (item.key, item.value)));
                 items.extend(named.filter_map(|(k, v)| Some((k.as_id()?, v))));
                 // A module's private keys (`__forms`, `__tag`) are its own: a glob never brings
                 // them into a file's scope.

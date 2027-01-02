@@ -303,7 +303,7 @@ pub(crate) fn arm(package: &str) {
         let started = watch_app();
         if gone() { return; }
         let (secs, basis) = deadline(&package, state);
-        if !crate::run::silent() { eprintln!("relax: first-frame timeout {secs} s ({basis})"); }
+        crate::tui::startup_line(format_args!("relax: first-frame timeout {secs} s ({basis})"));
         watch(&package, state, started, secs, &basis);
     }) {
         eprintln!("relax: cannot arm first-frame timeout: {e}");

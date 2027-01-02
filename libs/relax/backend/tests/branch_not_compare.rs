@@ -9,8 +9,7 @@ use relax_backend::passes;
 const CONDS: [Cond; 6] = [Cond::Lt, Cond::Le, Cond::Gt, Cond::Ge, Cond::Eq, Cond::Ne];
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(a, b) = if NOT(a cc b) { 11 } else { 22 }, the NOT spelt `form`: 0 `== 0`, 1 `^ 1`, 2 none
@@ -19,8 +18,8 @@ fn build(w: bool, cc: Cond, form: u8, order: bool) -> Func {
     let cls = if w { Cls::F64 } else { Cls::F32 };
     let mut f = Func::new("branch_not".into(), 0);
     let (a, b) = (f.vreg(cls), f.vreg(cls));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
     let (c, d, k) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::FCmp(cc, w, c, a, b));
@@ -42,10 +41,10 @@ fn build(w: bool, cc: Cond, form: u8, order: bool) -> Func {
     // block order decides which successor falls through
     f.blocks[b0 as usize].term = if order { Term::Branch(cond, b1, b2) } else { Term::Branch(cond, b2, b1) };
     push(&mut f, b1, Inst::Iconst(k, 11));
-    f.blocks[b1 as usize].term = Term::Ret(vec![k]);
+    f.blocks[b1 as usize].term = Term::Ret1(k);
     let k2 = f.vreg(Cls::I);
     push(&mut f, b2, Inst::Iconst(k2, 22));
-    f.blocks[b2 as usize].term = Term::Ret(vec![k2]);
+    f.blocks[b2 as usize].term = Term::Ret1(k2);
     f.verify().unwrap();
     f
 }
@@ -74,7 +73,7 @@ fn negated_compare_branches_on_the_flags() {
                     if form != 2 {
                         // the negation is gone: the compare is the block's last instruction and
                         // the branch reads it
-                        let b0 = &f.blocks[0];
+                        let b0 = f.blocks.at(0);
                         assert!(matches!(b0.insts.last(), Some(Inst::FCmp(..))), "{w} {cc:?} {form}: {:?}", b0.insts);
                         assert!(b0.insts.iter().all(|i| !matches!(i, Inst::ICmpI(..) | Inst::IBinI(..))));
                     }

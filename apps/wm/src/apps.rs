@@ -303,7 +303,7 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
         assert_eq!(registry.hosting("sandbox"), Hosting::Jit);
         assert_eq!(registry.runner("sandbox"), makepad_app_registry::Runner::Jit);
-        assert_eq!(registry.runner("terminal"), makepad_app_registry::Runner::Jit, "the desktop default is the JIT");
+        assert_eq!(registry.runner("terminal"), makepad_app_registry::Runner::Jit, "the desktop default is Relax");
     }
 
     #[test]
@@ -339,7 +339,7 @@ mod tests {
         assert!(registry.linked_ids().contains(&"sheets"));
         assert!(!registry.pane_in_process(), "no assistant linked");
         let plain = AppRegistry::load(Path::new("/nonexistent/apps.splash"), &[], &build(false, true), true);
-        assert_eq!(plain.hosting("sheets"), Hosting::Jit, "desktop default is a process under the JIT");
+        assert_eq!(plain.hosting("sheets"), Hosting::Jit, "desktop default is a process under Relax");
         assert!(!plain.pane_in_process(), "the desktop's assistant is the child process unless switched");
         assert_eq!(plain.launchable(), Launchable { linked: vec!["sheets", "settings"], processes: true, mobile: false, packed: plain.packed.clone() });
     }

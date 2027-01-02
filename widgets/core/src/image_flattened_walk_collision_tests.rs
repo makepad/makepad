@@ -17,13 +17,13 @@
                 .props
                 .props;
             for field in [
-                live_id!(min_width),
-                live_id!(max_width),
-                live_id!(min_height),
-                live_id!(max_height),
-                live_id!(aspect),
-                live_id!(placeholder_width),
-                live_id!(placeholder_height),
+                id!(min_width),
+                id!(max_width),
+                id!(min_height),
+                id!(max_height),
+                id!(aspect),
+                id!(placeholder_width),
+                id!(placeholder_height),
             ] {
                 assert!(props.contains_key(&field), "missing flattened/reflected field {field:?}");
             }

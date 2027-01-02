@@ -3,8 +3,7 @@
 use relax_backend::{exec::Code, rir::*, x64};
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 fn compile(w: bool, cond: Option<Cond>, swap_cmp: bool, swap_select: bool, shared: u8, alias: u8, generic: u8, regs: bool) -> Code {
@@ -13,8 +12,8 @@ fn compile(w: bool, cond: Option<Cond>, swap_cmp: bool, swap_select: bool, share
     let a = f.vreg(cls);
     let b = f.vreg(cls);
     let flag = f.vreg(Cls::I);
-    f.params = vec![a, b, flag];
-    f.rets = vec![cls];
+    f.set_params([a, b, flag]);
+    f.set_rets([cls]);
     f.block();
     let c = f.vreg(Cls::I);
     let (x, y) = if swap_cmp { (b, a) } else { (a, b) };
@@ -42,10 +41,10 @@ fn compile(w: bool, cond: Option<Cond>, swap_cmp: bool, swap_select: bool, share
         // A second use keeps the materialized compare alive.
         let extra = f.vreg(Cls::I);
         push(&mut f, Inst::Sel(extra, c, flag, c));
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![d, extra]);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret2([d, extra]);
     } else {
-        f.blocks[0].term = Term::Ret(vec![d]);
+        f.blocks[0].term = Term::Ret1(d);
     }
     f.verify().unwrap();
     let env = x64::Env::standalone(regs);
@@ -144,15 +143,15 @@ fn unrelated_float_compare_and_redefined_input() {
             let y = f.vreg(Cls::F64);
             let c = f.vreg(Cls::I);
             let d = f.vreg(Cls::F64);
-            f.params = vec![a, b, x, y];
-            f.rets = vec![Cls::F64];
+            f.set_params([a, b, x, y]);
+            f.set_rets([Cls::F64]);
             f.block();
             push(&mut f, Inst::FCmp(cc, true, c, if redefine { a } else { x }, if redefine { b } else { y }));
             if redefine {
                 push(&mut f, Inst::Fconst(a, 0, true));
             }
             push(&mut f, Inst::Sel(d, c, a, b));
-            f.blocks[0].term = Term::Ret(vec![d]);
+            f.blocks[0].term = Term::Ret1(d);
             f.verify().unwrap();
             let env = x64::Env::standalone(true);
             let compiled = x64::compile(&relax_session::Options::default(), &f, &env).unwrap();
@@ -187,12 +186,12 @@ fn f64_compare_selects_f32() {
     let y = f.vreg(Cls::F64);
     let c = f.vreg(Cls::I);
     let d = f.vreg(Cls::F32);
-    f.params = vec![a, b, x, y];
-    f.rets = vec![Cls::F32];
+    f.set_params([a, b, x, y]);
+    f.set_rets([Cls::F32]);
     f.block();
     push(&mut f, Inst::FCmp(Cond::Gt, true, c, x, y));
     push(&mut f, Inst::Sel(d, c, a, b));
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     let env = x64::Env::standalone(true);
     let compiled = x64::compile(&relax_session::Options::default(), &f, &env).unwrap();

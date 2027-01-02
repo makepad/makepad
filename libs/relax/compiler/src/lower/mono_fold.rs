@@ -60,7 +60,7 @@ fn is_live(u: &Unit) -> bool {
 
 fn fold_safe_walk(u: &Unit, t: TyId, live: bool) -> bool {
     let tys = &u.tcx.tys;
-    let watched_file = |file: u32| live && crate::reload::own_source_file(&u.prog, file);
+    let watched_file = |file: u32| live && u.shape_pool.watches(&u.prog, file);
     let watched = |d: DefId| watched_file(u.prog.def(d).file);
     let all = |v: &[TyId]| v.iter().all(|x| fold_safe_walk(u, *x, live));
     match tys.kind(t) {
@@ -186,7 +186,7 @@ pub(super) fn impl_covered_by_caller(u: &Unit, owner: &[TyId], t: TyId) -> bool 
 /// Whether a watched file may hold an impl of a core trait for `t` itself: only the file's own
 /// types can have one there, also behind a reference, a `Box` or a `Pin` (`#[fundamental]`).
 fn has_watched_impls(u: &Unit, t: TyId) -> bool {
-    let watched = |d: DefId| crate::reload::own_source_file(&u.prog, u.prog.def(d).file);
+    let watched = |d: DefId| u.shape_pool.watches(&u.prog, u.prog.def(d).file);
     match *u.tcx.tys.kind(t) {
         TyKind::Ref(_, t, _) | TyKind::Ptr(_, t) => has_watched_impls(u, t),
         TyKind::Adt(d, args, _) => watched(d) || [LangItem::OwnedBox, LangItem::Pin].iter().any(|&l| u.tcx.lang_items.get(l) == Some(d))
@@ -668,15 +668,15 @@ pub fn go(out: &mut [usize; 4]) {
         }
 
         fn body_calls(&mut self, key: FnKey) -> Vec<u32> {
-            use relax_backend::rir::{Callee, Inst};
+            use relax_backend::rir::Callee;
             let id = self.id(key);
             let raw = crate::owner::call(crate::owner::Class::Program, || {
                 // SAFETY: the owner exclusively holds the uninstalled test unit.
                 unsafe { crate::jit::source_rir(&mut *self.u, id) }
             }).unwrap();
             raw.verify().unwrap();
-            raw.blocks.iter().flat_map(|b| &b.insts).filter_map(|inst| match inst {
-                Inst::Call(Callee::Fn(id), ..) => Some(*id),
+            raw.blocks.iter().flat_map(|b| b.insts).filter_map(|inst| match inst {
+                _ if let Some(relax_backend::rir::CallRef { callee: Callee::Fn(id), .. }) = raw.ops.as_call(inst) => Some(id),
                 _ => None,
             }).collect::<Vec<_>>()
         }
@@ -800,6 +800,47 @@ pub fn go(out: &mut [usize; 4]) {
             }
         }
         assert!(!x.calls("pointers", vec![]).is_empty());
+        std::mem::forget(x.u);
+    }
+
+    /// Types of one size and alignment still differ in identity, drop, register class and niche.
+    #[test]
+    fn identity_drop_and_value_abi_keep_their_own_slots() {
+        isolated_test!(identity_drop_and_value_abi_keep_their_own_slots);
+        let x = Fixture::new("identity", false);
+        let u = &x.u;
+        let tys = &u.tcx.tys;
+        let (a, d) = (x.ty("PodA"), x.ty("HasDrop"));
+        let pairs = [(a, x.ty("PodB")), (a, d), (tys.u64_, tys.prim(Prim::F64)), (tys.u8_, tys.bool_), (tys.u32_, tys.char_)];
+        let type_id = u.core_path(&["any", "TypeId"]).unwrap();
+        let of = (0..u.prog.defs.len()).map(|i| DefId(i as u32)).find(|&m| {
+            let def = u.prog.def(m);
+            def.krate == u.core_crate && def.kind == DefKind::AssocFn && u.prog.name(m) == "of"
+                && u.tcx.impl_self(&u.prog, def.parent).is_some_and(|s| matches!(tys.kind(s), TyKind::Adt(ad, ..) if *ad == type_id))
+        }).expect("TypeId::of");
+        let by_type = [of, u.core_path(&["any", "type_name"]).unwrap(), u.core_path(&["mem", "needs_drop"]).unwrap()];
+        let vec = u.core_path(&["vec", "Vec"]).unwrap();
+        let [option, manual] = [LangItem::Option, LangItem::ManuallyDrop].map(|l| u.tcx.lang_items.get(l).unwrap());
+        for (s, t) in pairs {
+            let (ls, lt) = (u.layout_of(s), u.layout_of(t));
+            assert_eq!((ls.size, ls.align), (lt.size, lt.align));
+            for def in by_type {
+                assert_ne!(x.id(FnKey::Inst(def, vec![s])), x.id(FnKey::Inst(def, vec![t])), "{}", u.prog.name(def));
+            }
+            // The value itself is passed, returned or tested for its niche.
+            for t in [s, t] {
+                for (adt, name, args) in [(vec, "push", vec![t, x.global()]), (vec, "pop", vec![t, x.global()]), (option, "unwrap", vec![t]),
+                    (option, "take", vec![t]), (option, "is_some", vec![t]), (manual, "take", vec![t])] {
+                    let receiver = x.adt(adt, &args);
+                    assert_eq!(buffer_args(u, &[], tys.kind(receiver), name, &args), None, "{name}");
+                }
+            }
+        }
+        // Code that can drop an element stays the type's own.
+        for name in ["with_capacity", "from_raw_parts"] {
+            assert_eq!(buffer_args(u, &[], tys.kind(x.adt(vec, &[d, x.global()])), name, &[d]), None, "{name}");
+        }
+        assert!(x.glue(d) != x.glue(a) && x.vec_drop(d) != x.vec_drop(a) && x.box_drop(d) != x.box_drop(a));
         std::mem::forget(x.u);
     }
 

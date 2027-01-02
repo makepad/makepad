@@ -74,7 +74,7 @@ impl FnKey {
     /// body it holds a copy of. A frame keeps no fact read from such a body across a call it
     /// kept: the call reaches the replacement while the frame runs.
     pub(super) fn replaceable(&self, f: &relax_backend::rir::Func, prog: &Program, tcx: &Tcx, fns: &crate::conc::AppendVec<FnEntry>) -> bool {
-        self.patchable(prog, tcx, fns) || f.inl_slots.iter().any(|&c| fns[c as usize].key().patchable(prog, tcx, fns))
+        self.patchable(prog, tcx, fns) || f.aux().inl_slots.iter().any(|&c| fns[c as usize].key().patchable(prog, tcx, fns))
     }
 }
 
@@ -188,7 +188,7 @@ pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv,
     // race: 200 O2 builds per session dropped on their own front at this request)
     if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
         if let Some(addr) = u.front.consts.get(&(def, compact.clone())) {
-            LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((def, compact.clone(), addr)));
+            LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((def, compact.clone(), addr, false)));
             return crate::valtrees::const_to_valtree(u, addr, ty);
         }
         if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
@@ -202,6 +202,9 @@ pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv,
         let refusal = RefusalFrame::enter();
         let stand_ins = relax_types::cycle::stand_ins();
         let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // (the answer is kept for every later asker: a type's reads belong to no build)
+            let _unread = Unread::enter();
+            let _certs = CertsAside::enter();
             let addr = match unsafe { (&mut *u.self_ptr.0).const_addr(def, compact) } {
                 Some(addr) => addr,
                 // evaluated across a cycle: its E0391 is the report (no E0080 beside it)
@@ -470,6 +473,9 @@ impl Unit {
     ) -> Result<(), String> {
         let gate = stage.unit.hydrate.clone();
         let bridge = gate.pool_bridge().ok_or("missing pool bridge")?;
+        pool_demand::end_restore_link(bridge);
+        // SAFETY: the host pins the unit. A launch without slabs has nothing to adopt.
+        unsafe { slab_load::adopt(up) }.inspect_err(|e| gate.mark_failed(e.clone()))?;
         owner::call(owner::Class::Program, || {
             let _front = front_write();
             // SAFETY: the owner holds exclusive front access and the host pins the unit.
@@ -497,12 +503,12 @@ impl Unit {
                 u.restore_pool_bodies(bridge, bridge.bodies());
                 if let Some(cache) = cache.take() { u.set_cache(cache); }
                 publish_registry(u);
-                set_shared_front(u, u.core_crate);
+                set_shared_front(u);
                 Ok(())
             })?;
             drop(current);
             std::sync::atomic::fence(Ordering::SeqCst);
-            if first_present_seen() { o2_release_later(); }
+            if first_present_seen() { queue::wake(); }
             startup_wake();
             Ok(())
         }).inspect_err(|e| gate.mark_failed(e.clone()))
@@ -702,6 +708,7 @@ impl Unit {
             bridge.set_rebound(plan.rebound);
         }
         self.shape_pool.alias_deps.extend(ids.alias_deps.drain());
+        self.pool_frames.extend(ids.frames.drain());
         self.bind_pool_rows(&mut ids.rows);
         if !ids.files.is_empty() {
             let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
@@ -766,31 +773,43 @@ impl Unit {
             let verdict = hit.object.verdict();
             match verdict.rank {
                 TierRank::InternalBase => f.set_base_code(true, Ordering::Relaxed),
-                TierRank::O1 => {}
-                TierRank::O2 => {
-                    // SAFETY: the owner holds the live unit and validated this slot.
-                    unsafe { o2_cached(self, id); }
-                }
-                TierRank::O3Baseline => o3_baseline::note_linked(f),
+                TierRank::O1 | TierRank::O2 => {}
+                TierRank::O3Baseline | TierRank::O3Full => note_linked(f),
                 TierRank::O3Pgo => f.set_o3(true, Ordering::Relaxed),
             }
-            if verdict.provisional { note_linked_provisional(self, id, verdict.rank as u8); }
         }
         for (id, hit) in bodies {
             let obj = &hit.object;
             let links = &obj.links;
-            let mut refs = RefList::default();
-            refs.slots.extend_from_slice(&obj.references);
-            for &slot in &links.taken { refs.slot(slot, true); }
-            for &old in &links.symbols { refs.sym_ref(bridge.bound_symbol(old).unwrap_or(old), &self.syms); }
-            self.code.write().unwrap_or_else(|e| e.into_inner()).attach_snapshot_deps(
-                hit.code, refs, Some(&links.inlined));
+            let refs = (!obj.slab_only).then(|| self.pool_refs(bridge, obj));
+            {
+                let mut code = self.code.write().unwrap_or_else(|e| e.into_inner());
+                // (without what its code names, a slab's body has no reference record: real-time code
+                // takes one as whole)
+                match refs {
+                    Some(refs) => code.attach_snapshot_deps(hit.code, refs, Some(&links.inlined)),
+                    None => code.note_inlined(hit.code, &links.inlined),
+                }
+                // (an alias in a slab runs a copy of its own)
+                for &alias in self.aliased_by.get(&id).into_iter().flatten() {
+                    let at = self.fns[alias as usize].code;
+                    if at != self.slots.stub(alias) && at != hit.code { code.note_inlined(at, &links.inlined); }
+                }
+            }
             self.attach_snapshot_inlines(id, &links.inlined, &links.kept);
             if !self.aux && !links.body_calls.is_empty() { crate::harness::reach::note(id, links.body_calls.iter().copied()); }
-            note_guard_reads(self, links.guards.iter().copied());
             self.restore_linked_summary_deps(id, &links.nounwind, &links.nocapture, &links.summary_files);
             self.note_vtable_makers(&links.makes, id);
         }
+    }
+
+    /// What the code of `object` names, by the Unit's symbols.
+    pub(super) fn pool_refs(&self, bridge: &Bridge, object: &crate::cache::pool_bind::Object) -> RefList {
+        let mut refs = RefList::default();
+        refs.slots.extend_from_slice(&object.references);
+        for &slot in &object.links.taken { refs.slot(slot, true); }
+        for &old in &object.links.symbols { refs.sym_ref(bridge.bound_symbol(old).unwrap_or(old), &self.syms); }
+        refs
     }
 
     fn bind_pool_rows(&self, rows: &mut Vec<(u32, FnKey)>) {
@@ -962,8 +981,6 @@ impl Unit {
         if no_codegen {
             let g = static_glue::glue();
             relax_codegen::interp::set_static_thunks(g.thunks, NC_STRIDE as u64, static_glue::SLOTS as u64, g.table);
-            // tier-up: the interpreter's count stubs call the hot path directly
-            relax_codegen::interp::set_hot(rt_hot);
             relax_codegen::interp::set_tls_fn(static_glue::tls_block_c);
         }
         let fns = crate::conc::AppendVec::new_slots(u32::MAX as usize + 1);
@@ -984,6 +1001,8 @@ impl Unit {
     /// `new`'s last step: the unit of program `prog` (bound by `prepare_provided`) and the tables
     /// `alloc_tables` made of it. `aux`: an auxiliary unit (new_aux).
     pub(crate) fn assemble(prog: Program, tcx: Tcx, core_crate: u32, provided: Vec<(u32, crate::provided::ProvidedCrate)>, tables: UnitTables, aux: bool) -> Box<Unit> {
+        #[cfg(all(test, feature = "verify"))]
+        relax_backend::verify_sem::strict();
         let query_errors = tcx.dcx.clone();
         let sess = prog.session.clone();
         let options = &sess.options;
@@ -1051,6 +1070,7 @@ impl Unit {
             sites: crate::zone_alloc::kept_with(Default::default),
             site_ix: Default::default(),
             panic_hook: std::sync::atomic::AtomicUsize::new(0),
+            unwind_seen: std::sync::atomic::AtomicBool::new(false),
             payload_end: std::sync::atomic::AtomicUsize::new(0),
             std_default_hook: std::sync::atomic::AtomicUsize::new(0),
             rs: RtSyms { tls_base: relax_backend::rir::Sym::new(0), coverage_disabled: relax_backend::rir::Sym::new(0), fmt_str: relax_backend::rir::Sym::new(0), fmt_int: relax_backend::rir::Sym::new(0), fmt_float: relax_backend::rir::Sym::new(0), fmt_print: relax_backend::rir::Sym::new(0), panic_site: relax_backend::rir::Sym::new(0), panic_bounds: relax_backend::rir::Sym::new(0), str_eq: relax_backend::rir::Sym::new(0), fmod: relax_backend::rir::Sym::new(0), fmodf: relax_backend::rir::Sym::new(0), panic_impl: relax_backend::rir::Sym::new(0), thread_run: relax_backend::rir::Sym::new(0), catch_panic: relax_backend::rir::Sym::new(0), args: relax_backend::rir::Sym::new(0), memcpy: relax_backend::rir::Sym::new(0), memmove: relax_backend::rir::Sym::new(0), memset: relax_backend::rir::Sym::new(0), fmt_push: relax_backend::rir::Sym::new(0), fmt_pop: relax_backend::rir::Sym::new(0), resume: relax_backend::rir::Sym::new(0), land: relax_backend::rir::Sym::new(0), panicking: relax_backend::rir::Sym::new(0), rethrow: relax_backend::rir::Sym::new(0), ic_record: relax_backend::rir::Sym::new(0) },
@@ -1071,6 +1091,7 @@ impl Unit {
             coro_rir: Default::default(),
             coro_busy: Default::default(),
             coro_waiting: Default::default(),
+            pool_frames: Default::default(),
             spec_cached: Default::default(),
             unwind_drop_cache: Default::default(),
             rt_note_names: crate::conc::MemoMap::new_kept(16),
@@ -1137,6 +1158,7 @@ impl Unit {
             closure_owners: Default::default(),
             // slot 0 of the block: the thread's domain static block (domain.rs)
             tls_next: TLS_FIRST_FREE,
+            tls_layout: None,
             sandbox: Default::default(),
             missing_stubs: Default::default(),
             global_asm: std::sync::OnceLock::new(),
@@ -1148,13 +1170,13 @@ impl Unit {
             retired: false,
             keep_compile_state: false,
             aux,
+            unentered: false,
             global_allocator_cache: std::sync::Mutex::new(None),
             nc_window: std::sync::OnceLock::new(),
             code: crate::zone_alloc::kept_with(Default::default),
             linked_copies: Vec::new(),
             ident_lineages: Default::default(),
             ident_def_index: None,
-            linked_guards: Vec::new(),
             linked_kept: Vec::new(),
             has_copies: Vec::new(),
             copy_index: CopyIndex::default(),
@@ -1162,18 +1184,10 @@ impl Unit {
             patched_slots: 0,
             kept_users: HashMap::new(),
             retiers: HashMap::new(),
-            frequency_profiles: HashMap::new(),
             devirt_unverified: HashMap::new(),
-            hot_entry: 0,
             front: std::sync::Arc::new(FrontShared::new(&sess)),
             wasm_export_id: if staging || aux { 0 } else { crate::wasm_export::new_unit() },
             ctfe_fn_bodies: Default::default(),
-            tier_regular_active: Default::default(),
-            ahead_rss_cached: AtomicU64::new(0),
-            ahead_rss_ns: AtomicU64::new(0),
-            ahead_fg_checked_ns: AtomicU64::new(0),
-            #[cfg(test)]
-            ahead_code_write_locks: Default::default(),
             self_ptr: UnitPtr(std::ptr::null_mut()),
         };
         let mut u = crate::zone_alloc::kept_with(|| Box::new(unit));
@@ -1192,7 +1206,6 @@ impl Unit {
             {
                 let g = static_glue::glue();
                 u.lazy_entry = g.lazy_entry;
-                u.hot_entry = g.hot_entry;
                 u.enter = g.enter;
                 u.leave = g.leave;
                 ENDED_LEAVE.store(g.leave, Ordering::Release);
@@ -1204,8 +1217,6 @@ impl Unit {
             let this = &*u as *const Unit as u64;
             let lazy = x64::lazy_entry(rt_compile as *const () as usize as u64, Some(this));
             u.lazy_entry = u.emit_glue(&lazy, "relax::lazy_entry", x64::LAZY_ENTRY_FRAME);
-            let hot = x64::lazy_entry(rt_hot as *const () as usize as u64, None);
-            u.hot_entry = u.emit_glue(&hot, "relax::hot_entry", x64::LAZY_ENTRY_FRAME);
             let (el, leave_off) = x64::enter_leave();
             u.enter = u.emit_glue(&el, "relax::enter_leave", x64::ENTER_FRAME);
             u.leave = u.enter + leave_off as u64;
@@ -1350,7 +1361,7 @@ impl Unit {
         #[cfg(target_os = "android")]
         u.slots.set_callable_hook(c_callable_hook, u.self_ptr.0 as usize);
         u.initialize_type_context();
-        set_shared_front(&mut u, core_crate);
+        set_shared_front(&mut u);
         install_ice_hook();
         ensure_altstack();
         os::fault::install();
@@ -1476,7 +1487,7 @@ impl Unit {
     /// first use), bytes no other unit's variable has (TLS_NEXT); returns the offset for
     /// `Inst::TlsAddr`.
     pub fn tls_alloc(&mut self, size: u32, align: u32) -> u32 {
-        let at = tls_block_alloc(size, align);
+        let at = self.tls_layout.as_ref().map_or_else(|| tls_block_alloc(size, align), |l| l.alloc(size, align));
         self.tls_next = self.tls_next.max(at + size);
         at
     }
@@ -1497,6 +1508,7 @@ impl Unit {
             if self.front.tls.get(&d) != Some(p) {
                 crate::zone_alloc::kept_with(|| self.front.tls.insert(d, p));
             }
+            if let Some(r) = building_slot(self) { note_static_value(self, d, r); }
             return Some(p);
         }
         if self.hydrate.pool_bridge().is_some() {
@@ -1615,18 +1627,16 @@ impl Unit {
     }
 
     pub(crate) fn attach_snapshot_inlines(&mut self, id:u32, inlined:&[u32], kept:&[u32]) {
-        let options = &self.prog.session.options;
-        let guards = live_inline_guards(options);
         let _slots = crate::zone_alloc::slots();
         if self.fns[id as usize].is_o3(Ordering::Relaxed) {
-            unsafe { cached_tier1_with_copy(self,id,inlined,kept,true,|u,c,h| note_inlined_copy_fast(u,c,h,guards)); }
+            unsafe { cached_tier1_with_copy(self,id,inlined,kept,true,note_inlined_copy_fast); }
         } else {
             if matches!(*self.fns[id as usize].key(), FnKey::Plain(_))
                 && self.cache.as_ref().is_some_and(|c| c.is_standin_o3(id))
             {
                 self.restore_twin_inputs(id, inlined);
             }
-            for &c in inlined { if c!=id { note_inlined_copy_fast(self,c,id,guards); } }
+            for &c in inlined { if c!=id { note_inlined_copy_fast(self,c,id); } }
         }
     }
 
@@ -1642,6 +1652,7 @@ impl Unit {
     fn site_index_raw(&self, file: u32, path: &str, pos: u32, line: u32, col: u32, msg: &str) -> u64 {
         let _keep = crate::zone_alloc::kept();
         let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = ix.get(msg).and_then(|sites| sites.get(&(file, pos))) { return id; }
         *ix.entry(msg.into()).or_default().entry((file,pos)).or_insert_with(|| {
             let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
             let id = sites.len() as u64;
@@ -2029,6 +2040,12 @@ impl Unit {
                 return;
             }
         };
+        // the code the pool holds for it runs: its frame is that code's
+        if let Some(f) = self.pool_frames.get(&id) {
+            self.tcx.coro_frames.insert(ct, (f.size, f.align));
+            self.coro_wake();
+            return;
+        }
         // the owner's checked body (the poll function is lowered from it)
         if let FnKey::Closure(cfile, _, parent) = self.fns[id as usize].key().clone() {
             if !self.has_body(parent, cfile) {
@@ -2041,12 +2058,17 @@ impl Unit {
                 }
             }
         }
+        // the lowering that finds the frame is kept as the poll function's code (coro_result), and a
+        // precompile has no later promotion to replace one made before the verdict
+        if self.cache_target_only { self.certify_owner(id); }
         self.coro_busy.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
         let up = self as *mut Unit;
         let scope = CoroScope::enter(up, ct);
         let partial0 = partial_layouts();
         let r = {
             let _ct = CoroTrace::enter(self, id);
+            // (its code whoever asked for the frame: the poll function reads the consts)
+            let _reads = SourceReads::enter(up, id);
             unsafe { build_rir_lowered(up, id) }
         };
         let partial = partial_layouts() != partial0;
@@ -2107,6 +2129,27 @@ impl Unit {
         }
     }
 
+    /// Every later lowering of poll function `id` has to give the frame and the state it has now. (One
+    /// whose state has no name could never give it: unnamed_state_in_use says what its caller does.)
+    pub(crate) fn keep_coro_frame(&mut self, id: u32) {
+        let Some(ty) = self.tcx.coro_slot_ty.get(&id) else { return };
+        let (Some((size, align)), Some(shape)) = (self.tcx.coro_frames.get(&ty), self.tcx.coro_shapes.get(&ty).filter(|s| *s != crate::lower::UNNAMED_STATE)) else { return };
+        self.pool_frames.entry(id).or_insert(crate::cache::pool_symbols::CoroFrame { size, align, shape: relax_pool_wire::Digest32(shape), ty: Default::default() });
+    }
+
+    /// Whether poll function `id` has code, itself or its unverified twin, and saves a state without a
+    /// name: what it suspended can go on in no lowering but the one that code is from.
+    pub(crate) fn unnamed_state_in_use(&self, id: u32) -> bool {
+        self.tcx.coro_slot_ty.get(&id).and_then(|t| self.tcx.coro_shapes.get(&t)) == Some(crate::lower::UNNAMED_STATE)
+            && std::iter::once(id).chain(self.plain_twin_of(id)).any(|s| self.fns[s as usize].is_compiled())
+    }
+
+    /// The frame the pool recorded for coroutine `ct`'s poll function.
+    pub(crate) fn pool_frame(&self, ct: TyId) -> Option<&crate::cache::pool_symbols::CoroFrame> {
+        if self.pool_frames.is_empty() { return None; }
+        self.pool_frames.get(&self.closure_fn_id(ct)?)
+    }
+
     /// The coroutines whose frames waited (coro_waiting) for one of `failed` (bodies that did not
     /// lower: a stand-in frame), and those that waited for them: each gets `e` and the stand-in, as
     /// its build error, not a frame.
@@ -2157,6 +2200,7 @@ impl Unit {
             let partial0 = partial_layouts();
             let r = {
                 let _ct = CoroTrace::enter(self, id);
+                let _reads = SourceReads::enter(up, id);
                 unsafe { build_rir_lowered(up, id) }
             };
             let u = unsafe { &mut *up };
@@ -2227,17 +2271,25 @@ impl Unit {
     }
 
     /// Whether dropping a `t` can unwind: some Drop impl in it outside Relax's std (core /
-    /// alloc / std), or a trait object (its vtable's drop is unknown). std's Drop impls are
-    /// approximated as freeing memory and dropping their type arguments: a Vec<String> drop
+    /// alloc / std), or a trait object (its vtable's drop is unknown). std's Drop impls that call
+    /// no code of their user's (std_drop_calls_out) are approximated as freeing memory and
+    /// dropping their type arguments: a Vec<String> drop
     /// cannot unwind, a Vec<UserType> drop can if UserType's Drop is user code. A drop that
     /// cannot unwind is a plain call (no cleanup pad behind it).
     pub fn drop_may_unwind(&self, t: TyId) -> bool {
         self.drop_may_unwind_inner(t, &mut TypeCycle::default())
     }
 
-    pub(super) fn owns_code(&self, pc: u64) -> bool {
+    pub(crate) fn owns_code(&self, pc: u64) -> bool {
         (pc >= self.exec_base && pc - self.exec_base < self.exec_size)
             || self.slots.find(0, pc).is_some()
+    }
+
+    /// Whether a thread of the domain at `domain` that starts at `entry` runs in this unit. Code that
+    /// units share (slab_load.rs) tells nothing of whose thread it is: its domain does, which is this
+    /// unit's own or one that `owner` (`domain::unit_of`) says runs in it.
+    pub(super) fn runs_entry(&self, entry: u64, domain: u64, owner: Option<*const Unit>) -> bool {
+        self.owns_code(entry) || slab_load::in_resident_code(entry) && (self.syms.dom0() == domain || owner.is_some_and(|u| std::ptr::eq(u, self)))
     }
 
     pub(super) fn drop_may_unwind_inner(&self, t: TyId, cycle: &mut TypeCycle) -> bool {
@@ -2267,10 +2319,10 @@ impl Unit {
                         true
                     } else {
                         let mut any = false;
-                        if imp.is_some() {
-                            // Approximate std Drop through owned type arguments. This misses
-                            // callbacks: library/alloc/src/io/buffered/bufwriter.rs,
-                            // BufWriter::drop / flush_buf can unwind in Write::write.
+                        if let Some(imp) = imp {
+                            if self.std_drop_calls_out(imp, d, self.tcx.tys.list(args)) {
+                                return true;
+                            }
                             for a in self.tcx.tys.list(args.clone()).iter().copied() {
                                 if self.drop_may_unwind_inner(a, cycle) {
                                     any = true;
@@ -2305,6 +2357,30 @@ impl Unit {
                 TyKind::Closure(_, _, crate::types::ClosureArgs { tupled_upvars_ty: up, .. }) => self.drop_may_unwind_inner(up, cycle),
                 _ => true,
             }
+        })
+    }
+
+    /// Whether the `core`/`alloc`/`std` destructor `imp` of `adt` can run code its caller chose,
+    /// other than the drops of its type arguments and fields: a trait it is bounded by
+    /// (`BufWriter<W: Write>` flushes, `Splice<I: Iterator>` pulls, `PeekMut<T: Ord>` compares),
+    /// or what `Waker` (its vtable) and `io::Error`'s `Repr` (a tagged `Box<dyn Error>`) hide.
+    /// A bound that `args` fill with `Global` is std's own code; any other allocator is not.
+    fn std_drop_calls_out(&self, imp: crate::program::DefId, adt: crate::program::DefId, args: &[TyId]) -> bool {
+        use crate::next_solver::{ClauseKind, PredicateKind};
+        if matches!(self.prog.name(adt), "Waker" | "Repr") { return true; }
+        let tys = &self.tcx.tys;
+        // the impl's own parameters, in the order of `args`
+        let params = match self.tcx.impl_self(&self.prog, imp).map(|t| tys.kind(t)) {
+            Some(TyKind::Adt(_, params, _)) => tys.list(*params),
+            _ => &[],
+        };
+        self.tcx.param_env(&self.prog, imp).clauses.iter().any(|p| match &p.kind {
+            PredicateKind::Clause(ClauseKind::Trait(t)) => {
+                let of = t.trait_ref.self_ty(tys);
+                !matches!(self.prog.name(t.trait_ref.def_id), "Sized" | "MetaSized" | "PointeeSized")
+                    && !params.iter().zip(args).any(|(&p, &a)| p == of && crate::provided::is_global_alloc(&self.tcx, a))
+            }
+            _ => false,
         })
     }
 
@@ -2502,14 +2578,14 @@ impl Unit {
                 if self.tcx.instantiate_and_check_impossible_clauses(&self.prog, method, &args) {
                     words.push(0); wsyms.push(None); continue;
                 }
-                let args = Instance::new_raw(method, args).compact_args(&self.tcx);
+                let args = Instance::new_raw(method, self.tcx.tys.mk_list(&args)).compact_args(&self.tcx);
                 let instance = Instance::expect_resolve_for_vtable(&self.tcx, &self.prog, method, &args);
                 let id = self.addressable_slot(self.instance_fn_id_for(instance, src));
                 let address = self.entry(id);
                 words.push(address);
                 wsyms.push(Some(self.syms.intern(crate::syms::SymKind::Thunk(id), address)));
             }
-            let args = Instance::new_raw(trait_ref.def_id, self.tcx.tys.list(trait_ref.args).to_vec()).compact_args(&self.tcx);
+            let args = Instance::new_raw(trait_ref.def_id, trait_ref.args).compact_args(&self.tcx);
             if emit_vptr {
                 let super_dyn = self.tcx.tys.intern(TyKind::Dyn(trait_ref.def_id, self.tcx.tys.mk_list(&args[1..]), crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY, crate::types::RegionId::ERASED, 0, crate::types::List::EMPTY));
                 let address = self.vtable(src, super_dyn)?;
@@ -2735,8 +2811,7 @@ impl Unit {
 
     pub(super) fn create_named_slot(&self, key: FnKey, source: SlotSource<'_>) -> u32 {
         // fn_create is a leaf lock: nothing under it waits for a query, the owner or a pump
-        // (owner::Leaf). The slot's name is made before it, its ahead work queued after it
-        // (is_cold_def reads the signature: a query).
+        // (owner::Leaf). The slot's name is made before it, not under it.
         let name = match (source, &key) {
             (SlotSource::Stored(Some(name)), FnKey::Glue(g, _)) if is_drop_plan_glue(*g)
                 && !self.staging && !self.prog.has_edit_versions() => {
@@ -2746,18 +2821,12 @@ impl Unit {
             }
             _ => self.slot_name(&key),
         };
-        let id = {
-            let mut create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
-            let _leaf = crate::owner::Leaf::enter();
-            if let Some(id) = self.fn_map.get(&key) {
-                return id;
-            }
-            self.fn_create_locked(key, name, &mut create)
-        };
-        if !self.staging && matches!(source, SlotSource::Demand) {
-            self.slot_ahead(id, self.fns[id as usize].key());
+        let mut create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        let _leaf = crate::owner::Leaf::enter();
+        if let Some(id) = self.fn_map.get(&key) {
+            return id;
         }
-        id
+        self.fn_create_locked(key, name, &mut create)
     }
 
     /// The call table names a loader entry in a live session; replacements update its body
@@ -2921,11 +2990,6 @@ impl Unit {
         !self.session.options.live || !self.fns[id as usize].key().replaceable(f, &self.prog, &self.tcx, &self.fns)
     }
 
-    pub(super) fn patchable_with_files(&self, id: u32, own_files: &[bool]) -> bool {
-        self.fns[id as usize].key().patch_file(&self.prog, &self.tcx, &self.fns)
-            .is_some_and(|file| own_files.get(file as usize).copied().unwrap_or(false))
-    }
-
     /// A diagnostic can borrow a checked name directly from the pinned page.
     /// Fault writers use only the resident name through `FnEntry::name`.
     pub fn display_name(&self, id: u32) -> std::borrow::Cow<'_, str> {
@@ -2998,37 +3062,6 @@ impl Unit {
                 let cause = self.prog.why_def(*d, "fn-demand");
                 crate::why::event("fn-demand", &cause.file, cause.line, &cause.symbol, None);
             }
-        }
-    }
-
-    /// Slot `id` (named `key`, pushed) goes to the lowering-ahead helpers' queue. Not under
-    /// fn_create: is_cold_def reads the signature (a query, which may wait).
-    pub(super) fn slot_ahead(&self, id: u32, key: &FnKey) {
-        // The installer assigns its own front work and joins it before
-        // reclaiming each wave. There is no live demand to speculate on.
-        if self.cache_target_only { return; }
-        // Slot jobs can only front source instances. Closures are fronted when
-        // demanded or reached through a direct call with a checked parent.
-        let FnKey::Inst(d, _) = key else { return };
-        // after the first present only the slots the program's own builds make (their callees),
-        // not a speculative or tier-up build's, and no cold callee (panics, formatting): what
-        // the UI thread's next calls most likely meet
-        // (a start that links cached code checks nothing ahead: ahead_helper's rule; nor does a
-        // program that never presents once its startup is over: ahead_phase)
-        if self.front.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty() { return; }
-        if !self.front.ahead_enabled { return; }
-        if cold_start_front(&self.front) {
-            if !matches!(self.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn)
-                || is_cold_name(&self.fns[id as usize].name()) { return; }
-            // These inputs can be taken as soon as the caller is prepared.
-            if base_inline_source(self, *d, &self.session.options) {
-                queue::ahead_found(&self.front, vec![AheadWork::Leaf(id)]);
-                return;
-            }
-        }
-        if startup_phase() || ahead_phase() && ahead_policy().ahead_after_present && ahead_foreground()
-            && !is_cold_def(&self.prog, &self.tcx, *d) && !is_cold_name(&self.prog.def_path(*d)) {
-            queue::ahead(self.front.clone(), id);
         }
     }
 
@@ -3167,7 +3200,7 @@ impl Unit {
             let stubs = (slots.stub(first), run * STUB_SIZE);
             let thunks = (slots.thunk(first), run * THUNK_SIZE);
             // Instantiate the backend template once per segment. The +12
-            // branch and +24 literal are write_receiver_thunk's two fields.
+            // `b` and +24 literal are write_receiver_thunk's two fields.
             // Checking both ends proves reach for every aligned thunk.
             #[cfg(target_arch = "aarch64")]
             let shared = receiver.as_ref().and_then(|r| {
@@ -3196,9 +3229,9 @@ impl Unit {
                             #[cfg(target_arch = "aarch64")]
                             if let Some((bytes, target)) = &shared {
                                 dst.copy_from_slice(bytes);
-                                linked = rir::patch_resolved(dst, at, &[(12, rir::RelocKind::A64Branch26, *target),
-                                    (24, rir::RelocKind::Pool64, body)]);
-                                if linked.is_err() { return; }
+                                let branch = 0x1400_0000 | (target.wrapping_sub(at + 12) >> 2) as u32 & 0x03FF_FFFF;
+                                dst[12..16].copy_from_slice(&branch.to_le_bytes());
+                                dst[24..32].copy_from_slice(&body.to_le_bytes());
                                 continue;
                             }
                             dst.copy_from_slice(&thunk);
@@ -3226,7 +3259,7 @@ impl Unit {
         }
         // SAFETY: all writers have joined. Each complete committed code
         // region is readable and still private to this unit.
-        unsafe { os::mem::try_sync_icache_all(&spans, cancel) }.map_err(|e| e.to_string())?;
+        unsafe { os::mem::try_sync_icache_all(&code_mem::joined_spans(&spans), cancel) }.map_err(|e| e.to_string())?;
         if cancel.cancelled() { return Err(os::mem::CodeMemError::Cancelled.to_string()); }
         #[cfg(target_arch = "aarch64")]
         if let Some(r) = receiver {
@@ -3527,9 +3560,6 @@ impl Unit {
                 dup
             }
         };
-        if self.hydrate.is_ready() && !(self.front.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty()) {
-            for s in slots { self.slot_ahead(s.id, self.fns[s.id as usize].key()); }
-        }
         (duplicates, parallel)
     }
 
@@ -3559,51 +3589,73 @@ impl Unit {
     /// SPCS: slot `logical` runs exemplar `phys`'s code from now on, through its own slot word
     /// (its thunk and entry stay its own). It owns no code: `code_len` 0, no pc map, no code
     /// tables entry, and its `code` is its own lazy stub (never the exemplar's address, which goes
-    /// stale as the exemplar tiers up or retires code). Owner thread.
+    /// stale as the exemplar tiers up or retires code), or the copy a slab has for it
+    /// (`adopt_slab_alias`). Owner thread.
     pub(crate) fn attach_alias(&mut self, logical: u32, phys: u32) {
         flush_link_code();
         self.name_pool_slots([logical]).expect("validated pool alias name");
-        debug_assert!(logical != phys && self.fns[phys as usize].alias_of().is_none() && self.fns[phys as usize].is_compiled());
-        debug_assert!(!self.fns[logical as usize].is_compiled());
         let word = self.alias_word(phys, SlotWord::of(&self.slots, phys).load(Ordering::SeqCst));
-        let stub = self.slots.stub(logical);
-        let f = &mut self.fns[logical as usize];
-        f.set_alias_of(Some(phys));
-        f.code = stub;
-        f.code_len = 0;
-        f.set_compiled(true);
-        f.version += 1;
-        crate::zone_alloc::slots_with(|| self.aliased_by.entry(phys).or_default().push(logical));
-        self.note_first_code(logical);
+        self.note_alias(logical, phys, self.slots.stub(logical));
         // the session's install order (the manifest and its startup image), as a first install
         // of code is: a warm launch prelinks the alias with its exemplar (cache/image.rs)
         if !self.aux && self.fns[logical as usize].patch_gen() == 0 && !matches!(*self.fns[logical as usize].key(), FnKey::Ctfe(_)) {
             order_install(self, logical);
         }
-        if !self.aux { crate::harness::reach::note(logical, std::iter::once(phys)); }
         SlotWord::of(&self.slots, logical).store(word, Ordering::SeqCst);
+    }
+
+    fn note_alias(&mut self, logical: u32, phys: u32, code: u64) {
+        debug_assert!(logical != phys && self.fns[phys as usize].alias_of().is_none() && self.fns[phys as usize].is_compiled());
+        debug_assert!(!self.fns[logical as usize].is_compiled());
+        let f = &mut self.fns[logical as usize];
+        f.set_alias_of(Some(phys));
+        f.code = code;
+        f.code_len = 0;
+        f.set_compiled(true);
+        f.version += 1;
+        crate::zone_alloc::slots_with(|| self.aliased_by.entry(phys).or_default().push(logical));
+        self.note_first_code(logical);
+        if !self.aux { crate::harness::reach::note(logical, std::iter::once(phys)); }
         crate::lower::shape::note_aliased();
     }
 
-    /// Exercises both publication paths while the physical slot actually contains a count stub.
-    #[cfg(test)]
-    pub(crate) fn check_counting_alias(&mut self, logical: u32, phys: u32, settle: bool) {
-        let code = self.fns[phys as usize].code;
-        let rec = tier_rec(&self.slots, phys);
-        self.arm_counter_as(phys, code, true);
-        let stub = unsafe { (*rec.add(2)).load(Ordering::Acquire) };
-        assert_eq!(unsafe { (*rec.add(3)).load(Ordering::Acquire) }, T_COUNTING);
-        assert_ne!(stub, code);
-        assert_eq!(slot_word(self, phys), stub);
-        self.propagate_aliases(phys, stub);
-        assert_eq!(slot_word(self, logical), code, "propagating a count stub must publish the body");
-        assert_eq!(self.detach_alias(logical), Some(phys));
-        self.attach_alias(logical, phys);
-        assert_eq!(slot_word(self, logical), code, "attaching to a counting slot must publish the body");
-        if settle {
-            assert!(unsafe { settle_final(self, phys) });
-            assert_eq!(slot_word(self, logical), code);
-        }
+    /// Whether lazy slot `id` runs the code at `at`, of which no table has a record.
+    pub(crate) fn runs_unlogged(&self, id: u32, at: u64) -> bool {
+        let f = &self.fns[id as usize];
+        !f.is_compiled() && f.version == 0 && f.alias_of().is_none() && SlotWord::of(&self.slots, id).load(Ordering::Acquire) == at
+    }
+
+    /// Slot `id` goes on running its slab body, which is its first code from now on. Owner thread.
+    pub(crate) fn adopt_slab_body(&mut self, id: u32, code: u64, len: u32, verdict: relax_pool_wire::TierVerdict, stamp: u64) {
+        crate::zone_alloc::kept_with(|| self.code_groups.lock().unwrap_or_else(|e| e.into_inner()).pool_tiers.insert(code, verdict));
+        let f = &mut self.fns[id as usize];
+        f.code = code;
+        f.code_len = len;
+        f.version = 1;
+        f.set_compiled(true);
+        pool_link::linked_tier(f, verdict.rank, self.aux);
+        self.note_first_code_at(id, stamp);
+        if self.pool_loop_idle(verdict) { self.reset_pool_loop(id, true); }
+    }
+
+    /// `attach_alias` for a slot that runs the copy a slab has for it, at `code`: its word stays, and
+    /// follows the exemplar's from here on. Owner thread.
+    pub(crate) fn adopt_slab_alias(&mut self, logical: u32, phys: u32, code: u64) { self.note_alias(logical, phys, code); }
+
+    /// SPCS: slot `logical`, which an edit took from `phys`, is its alias again, by the copy a slab has
+    /// for it where `phys` is back in its slab body too. Owner thread.
+    pub(crate) fn restore_alias(&mut self, logical: u32, phys: u32) {
+        let Some(at) = slab_load::alias_body(self, logical, phys) else { return self.attach_alias(logical, phys) };
+        self.adopt_slab_alias(logical, phys, at);
+        SlotWord::of(&self.slots, logical).store(at, Ordering::SeqCst);
+    }
+
+    /// SPCS: whether `logical` was an alias of `phys` as the program started, by the pool's record or
+    /// by a slab's copy.
+    pub(crate) fn is_boot_alias(&self, logical: u32, phys: u32) -> bool {
+        let f = &self.fns[logical as usize];
+        f.alias_of() == Some(phys) && f.patch_gen() == 0
+            && (f.code != self.slots.stub(logical) || self.hydrate.pool_bridge().is_some_and(|b| (logical as usize) < b.slot_count() && b.physical(logical) == phys))
     }
 
     /// SPCS: alias `logical` goes back to its lazy stub (its next call builds its own code, or
@@ -3741,9 +3793,8 @@ impl Unit {
         if matches!(*self.fns[id as usize].key(), FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
             crate::lower::rt_check_notes(self, id, &func);
         }
-        func.patch_flag = patch_flag(self, id);
+        let lowering = func.aux_if().and_then(|a| a.lowering.take());
         shrink_rir(&mut func);
-        let lowering = func.lowering.take();
         // a normal body built while the RIR is an O2 build's full body (for callers below O2): kept
         // beside it, once; the full body stays the RIR
         if beside_full(self.fns[id as usize].meta().rir.as_deref(), &func) {
@@ -3755,16 +3806,16 @@ impl Unit {
         }
         // the normal RIR a full body replaces is kept beside it; any other RIR drops what was kept
         let keep = match self.fns[id as usize].meta().rir.as_ref() {
-            Some(r) if func.full && r.full => self.fns[id as usize].meta_mut().normal_rir.take(),
-            Some(r) if func.full && !upgradable(r) => Some(r.clone()),
+            Some(r) if func.full() && r.full() => self.fns[id as usize].meta_mut().normal_rir.take(),
+            Some(r) if func.full() && !upgradable(r) => Some(r.clone()),
             _ => None,
         };
-        if !self.aux { crate::harness::reach::note(id, func.inl_slots.iter().copied()); }
-        if func.cabi.is_some() {
+        if !self.aux { crate::harness::reach::note(id, func.aux().inl_slots.iter().copied()); }
+        if func.aux().cabi.is_some() {
             self.fns[id as usize].set_entry_ref(true, Ordering::Relaxed);
         }
         let mut fn_addrs: HashMap<relax_backend::rir::VReg, Vec<u32>> = HashMap::new();
-        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        for i in func.blocks.iter().flat_map(|b| b.insts) {
             if let relax_backend::rir::Inst::FnAddr(v, c) = i { fn_addrs.entry(*v).or_default().push(*c); }
         }
         if !fn_addrs.is_empty() {
@@ -3775,24 +3826,24 @@ impl Unit {
             };
             let mut term_uses = Vec::new();
             for b in &func.blocks {
-                for i in &b.insts {
+                for i in b.insts {
                     // A local indirect call only uses the existing FnAddr site.
                     // Passing/storing/returning its value escapes; untracked aliases
                     // (including moves) conservatively escape too.
                     let local_call = match i {
-                        relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Indirect(v), args, _) if !args.contains(v) => Some(*v),
+                        _ if let Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Indirect(v), args, .. }) = func.ops.as_call(i) && !args.contains(&v) => Some(v),
                         _ => None,
                     };
-                    relax_backend::regalloc::for_uses(i, |v| {
+                    relax_backend::regalloc::for_uses(&func.ops, i, |v| {
                         if Some(v) != local_call { escape(v); }
                     });
                 }
                 term_uses.clear();
-                relax_backend::regalloc::term_uses(&b.term, &mut term_uses);
+                relax_backend::regalloc::term_uses(&func.ops, &b.term, &mut term_uses);
                 for v in &term_uses { escape(*v); }
             }
         }
-        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        for i in func.blocks.iter().flat_map(|b| b.insts) {
             let escaped = match i {
                 relax_backend::rir::Inst::Addr(_, s) => match self.syms.kind(s.id) {
                     Some(crate::syms::SymKind::Thunk(c)) => Some(c),
@@ -3800,7 +3851,7 @@ impl Unit {
                 },
                 // C ABI references cannot be represented by the direct-Rust-call
                 // oracle; conservatively give their slots an extra reference.
-                relax_backend::rir::Inst::Call(relax_backend::rir::Callee::CFn(c, _), _, _) => Some(*c),
+                _ if let Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::CFn(c, _), .. }) = func.ops.as_call(i) => Some(c),
                 _ => None,
             };
             if let Some(c) = escaped {
@@ -3808,13 +3859,10 @@ impl Unit {
                 self.sync_entry_ref(c);
             }
         }
-        let refs = crate::zone_alloc::slots_with(|| func.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-            relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), _, _) | relax_backend::rir::Inst::FnAddr(_, c) => Some(*c),
-            _ => None,
-        }).collect::<Vec<_>>().into_boxed_slice());
+        let refs = crate::zone_alloc::slots_with(|| func.blocks.iter().flat_map(|b| b.insts).filter_map(|i| func.ops.relax_slot(i)).collect::<Vec<_>>().into_boxed_slice());
         // SPEC-V: calls to twins its lowering did not make (in bodies it inlined) are recorded as
         // the lowering's are, so a twin's install finds every caller in TWIN_USERS (twin_callers)
-        if func.plain_calls {
+        if func.plain_calls() {
             for &c in refs.iter() {
                 if c != id && matches!(*self.fns[c as usize].key(), FnKey::Plain(_)) {
                     note_twin_user(self, id, c);
@@ -3901,9 +3949,18 @@ fn pool_image_slot_code_waits_for_sync_and_reuses_ready_prefix() {
     assert_eq!(u.fn_create.lock().unwrap().end, N);
     assert_eq!(u.fns.len(), 0);
     assert!(!SlotWord::of(&u.slots, (N - 1) as u32).initialized());
+    let stopped = std::sync::atomic::AtomicBool::new(true);
+    assert!(u.publish_pool_slots(0, N, &stopped).is_err(), "a cancelled launch publishes no further");
     let repeated = inject::fail(Op::Sync, Some(stubs), CodeMemError::SyncFailed);
     assert_eq!(u.new_pool_slots_with(N, |_| None, true, &NeverCancel).unwrap().0, 0);
     assert_eq!(repeated.hits(), 0);
+    // Every slot, whichever worker's range it was in.
+    for id in 0..N as u32 {
+        assert!(SlotWord::of(&u.slots, id).initialized(), "slot {id}");
+        assert_eq!(slot_word(&u, id), u.slots.stub(id));
+        // SAFETY: the published table word is readable for the unit's lifetime.
+        assert_eq!(unsafe { (u.slots.table(id) as *const u64).read() }, u.slots.thunk(id), "slot {id}'s entry");
+    }
     for id in [0, 1, (N / 2) as u32, (N - 1) as u32] {
         assert!(SlotWord::of(&u.slots, id).initialized());
         assert_eq!(slot_word(&u, id), u.slots.stub(id));

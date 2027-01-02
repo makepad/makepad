@@ -103,7 +103,7 @@ impl StoreSync {
                     .collect();
                 out.push(format!("{{\"machine\":{},\"apply\":\"store\",\"busy\":{},\"repos\":{{{}}}}}", json_str(&self.ctx.machine), self.busy.try_lock().is_err(), repos.join(",")));
             }
-            _ => out.push(err_line("sync status (this node applies pushed files to its JIT's source store: `sync push` sends them)")),
+            _ => out.push(err_line("sync status (this node applies pushed files to its Relax source store: `sync push` sends them)")),
         }
     }
 
@@ -133,7 +133,7 @@ impl StoreSync {
         self.store.write(repo, to, &changes)?;
         let paths: Vec<String> = changes.iter().map(|c| c.0.clone()).collect();
         let patched = self.store.patch(repo, &paths).unwrap_or_else(|e| format!("patch failed: {e}"));
-        self.event(Sev::Info, format!("sync: {repo} {} -> {} ({} files) into the JIT store by {}: {patched}", from.map_or("(new)", |f| &f[..10]), &to[..10], paths.len(), o.signer));
+        self.event(Sev::Info, format!("sync: {repo} {} -> {} ({} files) into the Relax store by {}: {patched}", from.map_or("(new)", |f| &f[..10]), &to[..10], paths.len(), o.signer));
         Ok(format!("{{\"stored\":{},\"repo\":{},\"files\":{},\"patch\":{}}}", json_str(to), json_str(repo), paths.len(), json_str(&patched)))
     }
 }
@@ -306,7 +306,7 @@ pub mod tests {
         assert!(a.contains("may not sign"), "{a}");
         assert_eq!(host.rev("makepad").as_deref(), Some(r2));
         assert_eq!(host.patched.lock().unwrap().len(), 4);
-        assert!(events.lock().unwrap().iter().any(|l| l.contains("into the JIT store")));
+        assert!(events.lock().unwrap().iter().any(|l| l.contains("into the Relax store")));
         let _ = std::fs::remove_file(&sock);
     }
 }

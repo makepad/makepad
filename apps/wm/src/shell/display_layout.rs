@@ -337,6 +337,15 @@ pub fn viewer_desktop(saved: Option<SavedVirtual>, viewer_up: bool, snap: &Linux
     }
 }
 
+/// The pixels the virtual desktop is drawn with for each it was asked to have: under 1 where the
+/// renderer draws a smaller desktop and leaves the scaling to the viewer. `None` while no virtual
+/// display is up.
+pub fn virtual_fit(snap: &LinuxDisplaySnapshot) -> Option<f64> {
+    let asked = snap.virtual_display.filter(|v| v.width > 0)?;
+    let drawn = snap.screen_of(VIRTUAL_OUTPUT).filter(|s| s.width > 0)?;
+    Some(f64::from(drawn.width) / f64::from(asked.width))
+}
+
 /// The desktop the WM starts by itself where no output shows one, none is saved and none is up
 /// (every monitor off or unplugged, no Desk Link viewer yet): the last real output's mode this
 /// session (`last`, [`shown_mode`]), else 1920x1080 at 60 Hz, following a viewer once one
@@ -643,6 +652,11 @@ mod tests {
         assert_eq!(no_output_desktop(None, &LinuxDisplaySnapshot::default(), None), None, "before the renderer's first scan");
         assert_eq!(no_output_desktop(Some(saved_virtual()), &dark, None), None, "a saved one decides");
         assert_eq!(no_output_desktop(None, &up, None), None, "one is up");
+        // Drawn as asked, or smaller where the renderer has a limit.
+        let mut limited = makepad_hal::direct::single_screen_snapshot(Vec::new(), Some(SavedVirtual::first_pick().mode));
+        assert_eq!((virtual_fit(&dark), virtual_fit(&limited)), (None, Some(1.0)));
+        for screen in &mut limited.screens { screen.width /= 2; }
+        assert_eq!(virtual_fit(&limited), Some(0.5));
         let mut main = users();
         for o in &mut main.outputs { (o.width, o.height, o.refresh_hz, o.active) = (2561, 1440, 143.856, true); }
         assert_eq!(shown_mode(&main), Some((2560, 1440, 143_856)), "the main screen's output, even-sized");

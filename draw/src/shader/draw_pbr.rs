@@ -1312,7 +1312,7 @@ impl DrawPbr {
     fn apply_draw_uniforms(&mut self, cx: &mut CxDraw) {
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_base_color_factor),
+            id!(u_base_color_factor),
             &[
                 self.base_color_factor.x,
                 self.base_color_factor.y,
@@ -1321,15 +1321,15 @@ impl DrawPbr {
             ],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_metallic_factor), &[self.metallic_factor]);
+            .set_uniform(cx.cx, id!(u_metallic_factor), &[self.metallic_factor]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_roughness_factor),
+            id!(u_roughness_factor),
             &[self.roughness_factor],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_emissive_factor),
+            id!(u_emissive_factor),
             &[
                 self.emissive_factor.x,
                 self.emissive_factor.y,
@@ -1337,47 +1337,47 @@ impl DrawPbr {
             ],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_normal_scale), &[self.normal_scale]);
+            .set_uniform(cx.cx, id!(u_normal_scale), &[self.normal_scale]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_occlusion_strength),
+            id!(u_occlusion_strength),
             &[self.occlusion_strength],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_base_color_texture),
+            id!(u_has_base_color_texture),
             &[self.has_base_color_texture],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_metal_roughness_texture),
+            id!(u_has_metal_roughness_texture),
             &[self.has_metal_roughness_texture],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_normal_texture),
+            id!(u_has_normal_texture),
             &[self.has_normal_texture],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_occlusion_texture),
+            id!(u_has_occlusion_texture),
             &[self.has_occlusion_texture],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_emissive_texture),
+            id!(u_has_emissive_texture),
             &[self.has_emissive_texture],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_has_env_texture), &[self.has_env_texture]);
+            .set_uniform(cx.cx, id!(u_has_env_texture), &[self.has_env_texture]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_env_atlas_texture),
+            id!(u_has_env_atlas_texture),
             &[self.has_env_atlas_texture],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_has_env_face_textures),
+            id!(u_has_env_face_textures),
             &[self.has_env_face_textures],
         );
         let enable_occlusion = self.occlusion_enabled();
@@ -1388,26 +1388,26 @@ impl DrawPbr {
         let enable_direct_specular = self.direct_specular_enabled(enable_direct_light);
         let enable_env_specular = self.env_specular_enabled(enable_ibl);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_enable_occlusion), &[enable_occlusion]);
+            .set_uniform(cx.cx, id!(u_enable_occlusion), &[enable_occlusion]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_enable_emissive), &[enable_emissive]);
+            .set_uniform(cx.cx, id!(u_enable_emissive), &[enable_emissive]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_enable_direct_light),
+            id!(u_enable_direct_light),
             &[enable_direct_light],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_enable_brdf), &[enable_brdf]);
+            .set_uniform(cx.cx, id!(u_enable_brdf), &[enable_brdf]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_enable_direct_specular),
+            id!(u_enable_direct_specular),
             &[enable_direct_specular],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_enable_ibl), &[enable_ibl]);
+            .set_uniform(cx.cx, id!(u_enable_ibl), &[enable_ibl]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_enable_env_specular),
+            id!(u_enable_env_specular),
             &[enable_env_specular],
         );
         let light_dir = if self.light_dir.length() > 0.000_01 {
@@ -1417,22 +1417,22 @@ impl DrawPbr {
         };
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_light_dir),
+            id!(u_light_dir),
             &[light_dir.x, light_dir.y, light_dir.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_light_color),
+            id!(u_light_color),
             &[self.light_color.x, self.light_color.y, self.light_color.z],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_ambient), &[self.ambient]);
+            .set_uniform(cx.cx, id!(u_ambient), &[self.ambient]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_spec_strength), &[self.spec_strength]);
+            .set_uniform(cx.cx, id!(u_spec_strength), &[self.spec_strength]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_env_intensity), &[self.env_intensity]);
+            .set_uniform(cx.cx, id!(u_env_intensity), &[self.env_intensity]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_view_mode), &[self.view_mode]);
+            .set_uniform(cx.cx, id!(u_view_mode), &[self.view_mode]);
     }
 
     pub fn add_decoded_primitive(&mut self, primitive: &DecodedPrimitive) -> Result<(), String> {

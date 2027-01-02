@@ -1,11 +1,11 @@
 # MakepadOS JIT install
 
 `jit-prewarm` lets a build machine prepare an initial MakepadOS boot. From
-the resident JIT itself and the trusted source packs, it publishes each app's
-canonical build into a code pool and records its CodeDB. A device keeps only
-those two under `/cache/code/` and `/cache/codedb/`. The resident JIT checks
-the seal against its own sources, compiler and host ABI before any pooled code
-runs, and boots cold on a refusal.
+the resident JIT itself and the trusted source packs, it builds each app and
+writes one `MKPPOOL3` archive of the code and one bundle of the CodeDBs. A
+device keeps them under `/cache/release/` and `/cache/codedb/`. The resident
+JIT checks the archive's root and the app's seal against its own sources,
+compiler and host ABI before any of the code runs, and boots cold on a refusal.
 
 Use the trusted, clean checkout and build configuration that produced the Git
 packs and resident JIT. The tool reads the pack identities from their headers.
@@ -20,15 +20,17 @@ Run it from the workspace root with the bundled Relax standard library available
 ```sh
 jit-prewarm --jit-elf makepad-jit --app wm --target x86_64-linux \
     --git-pack git.pack --std-bundle std.bundle \
-    --cache-dir target/jit-prewarm --out jit-cache.pack
+    --cache-dir target/jit-prewarm --out pool.v3 --out-codedb codedb.bundle
 ```
 
-The pool is the resident's own: one generation, the apps' builds under the
-keys the resident looks them up by. Everything it later compiles joins them
-there. A WM install also publishes the child apps whose sources the packs
-carry. Each app's CodeDB goes with it, so the resident hydrates its front on
-demand without rebuilding it. The pack's selector comes last, so an interrupted
-installation leaves the previous generation selected.
+The archive is the file the device maps: an install copies it and never
+rewrites it. Its root, which the tool prints, covers every byte. A signed
+release carries the archive under its signature. The device then holds that
+root and refuses any other byte. What a device compiles itself goes to its own
+pool under `/cache/code/`. A WM archive also holds the child apps whose sources
+the packs carry. Each app's CodeDB goes in the bundle, so the resident hydrates
+its front on demand without rebuilding it. An install selects the archive only
+once all of it checked out, and keeps the one it replaces for a rollback.
 
 `--strict` refuses unportable slots and any app without a pool build. Without
 it, a child app that cannot be published boots cold on the device. The primary

@@ -5,6 +5,7 @@
 
 use super::Ctx;
 use crate::state::{Job, Live, LiveTests};
+use makepad_compact_str::CompactStr;
 use makepad_remote::json_str;
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,7 +19,7 @@ const MAX_OPEN: usize = 3;
 
 static COUNT: AtomicU64 = AtomicU64::new(0);
 /// The newest verdict group seen per live job: a verdict is counted once however often it is saved.
-static SEEN: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
+static SEEN: Mutex<Option<HashMap<CompactStr, (u64, CompactStr)>>> = Mutex::new(None);
 
 /// Called with the live job after a verdict was saved. Samples it, or not; never fails the lane.
 pub fn sample(ctx: &Ctx, x: &Live) {
@@ -28,7 +29,7 @@ pub fn sample(ctx: &Ctx, x: &Live) {
         let mut seen = SEEN.lock().unwrap();
         let seen = seen.get_or_insert_with(HashMap::new);
         let key = (t.group, t.edit.clone());
-        if seen.get(&x.id) == Some(&key) { return; }
+        if seen.get(x.id.as_str()) == Some(&key) { return; }
         seen.insert(x.id.clone(), key);
     }
     if COUNT.fetch_add(1, Ordering::Relaxed) % EVERY != 0 { return; }
@@ -39,7 +40,7 @@ pub fn sample(ctx: &Ctx, x: &Live) {
 }
 
 fn submit(ctx: &Ctx, x: &Live, t: &LiveTests) -> Result<(), String> {
-    let tree = Path::new(&x.tree);
+    let tree = Path::new(x.tree.as_str());
     let (rev, snap, files) = super::job::snapshot(ctx, tree, &x.lane)?;
     // the lane may have saved again since the verdict: only the exact bytes it saw are an oracle
     if !snapshot_matches(ctx, &snap, &x.sources) {
@@ -48,15 +49,15 @@ fn submit(ctx: &Ctx, x: &Live, t: &LiveTests) -> Result<(), String> {
     let cmd: Vec<String> = ["cargo", "test", "--release", "-p", &x.app].iter().map(|s| s.to_string()).chain(x.test_args.iter().cloned()).collect();
     let sample = format!("{{\"live\":{},\"group\":{},\"ran\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"ignored\":{},\"selected\":{},\"failures\":[{}]}}",
         json_str(&x.id), t.group, t.ran, t.passed, t.failed, t.skipped, t.ignored, json_str(&t.selected), t.failures.iter().map(|f| json_str(f)).collect::<Vec<_>>().join(","));
-    let mut needs = ctx.leases.nodes().into_iter().find(|n| n.name == x.node).and_then(|n| n.caps.map(|c| format!("arch={},os={}", c.arch, c.os))).unwrap_or_default();
+    let mut needs: CompactStr = ctx.leases.nodes().into_iter().find(|n| x.node == n.name).and_then(|n| n.caps.map(|c| format!("arch={},os={}", c.arch, c.os).into())).unwrap_or_default();
     let checkout = crate::lease::sched::needs_checkout(&crate::lease::sched::parse_needs(&x.needs));
     let src = crate::lease::Src::Tree.with_checkout(&mut needs, checkout)?;
     ctx.store.update(|d| {
         d.jobs_next += 1;
         d.jobs.push(Job {
-            id: format!("J{}", d.jobs_next), lane: x.lane.clone(), src: src.as_str().into(), priority: "background".into(), prio: super::leg::BACKGROUND_PRIO,
-            agent: "devhub-shadow".into(), kind: "test".into(), cost: "medium".into(), class: format!("shadow-live:{}", x.app), needs,
-            rev, snap, snap_files: files, repo_dir: x.tree.clone(), cmd, live_sample: sample, state: "queued".into(), submitted_ms: crate::proto::wall_ms(), ..Default::default()
+            id: format!("J{}", d.jobs_next).into(), lane: x.lane.clone(), src: src.as_str().into(), priority: "background".into(), prio: super::leg::BACKGROUND_PRIO,
+            agent: "devhub-shadow".into(), kind: "test".into(), cost: "medium".into(), class: format!("shadow-live:{}", x.app).into(), needs,
+            rev: rev.into(), snap: snap.into(), snap_files: files, repo_dir: x.tree.clone(), cmd, live_sample: sample, state: "queued".into(), submitted_ms: crate::proto::wall_ms(), ..Default::default()
         });
     })?;
     Ok(())

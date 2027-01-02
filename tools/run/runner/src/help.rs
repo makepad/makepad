@@ -125,7 +125,7 @@ fn title(p: &mut Page, what: &str) {
 /// `relax`'s main page: the commands of the bare runner, which runs any Rust package.
 fn relax_main_page(st: &Style) -> String {
     let mut p = Page::new(st, 29);
-    title(&mut p, "run a Rust crate from source through the Relax JIT");
+    title(&mut p, "run a Rust crate from source through the Relax Compiler");
     p.blank();
     p.usage(&format!("{} <command> [options]", command()));
     p.section("Commands:");
@@ -165,7 +165,7 @@ fn main_page(st: &Style) -> String {
         return relax_main_page(st);
     }
     let mut p = Page::new(st, 29);
-    title(&mut p, "fast JIT loader for makepad Rust apps");
+    title(&mut p, "fast Relax loader for makepad Rust apps");
     p.blank();
     p.usage("makepad <command> [options]");
     p.section("Commands:");
@@ -217,6 +217,10 @@ fn precompile_page(st: &Style) -> String {
     p.text("closed. Build scripts and procedural macros run as for a normal build.");
     p.text("Native libraries built with --allow-c require a normal run.");
     p.text("A complete O3 cache is verified and reused when its inputs match.");
+    p.text("Calls in loops are inlined; elsewhere only tiny ones are, except in code");
+    p.text("marked #[relax(hot)] (a function, impl, module or crate; `makepad profile`");
+    p.text("finds what to mark).");
+    p.row("-p, --package <package>", "The package, as cargo names it");
     p.row("--app <id>", "Use a Runner launch record for a local checkout");
     p.row("--force", "Rebuild even when an O3 cache is up to date");
     p.row("MAKEPAD_FORCE_PRECOMPILE=1", "Force a rebuild, including in --app mode");
@@ -225,6 +229,7 @@ fn precompile_page(st: &Style) -> String {
     p.row("--quiet", "Show errors only");
     p.row("--verbose", "Show build phases, timings and memory use");
     p.row("RELAX_JOBS", "Limit workers within the process CPU budget");
+    p.row("RELAX_AOT_CLASS=full", "Inline everywhere as in marked code, for comparisons\n(such code has a cache of its own)");
     p.out
 }
 
@@ -238,13 +243,12 @@ fn run_page(st: &Style) -> String {
     p.blank();
     p.text("Runs the package of the workspace in the current folder, or of a git");
     p.text("repository (smart HTTP). Nothing is checked out. Program arguments");
-    p.text("go after `--`.");
+    p.text("go after `--`. An app whose O3 cache is stale opens its window at once,");
+    p.text("which shows the compile; closing it ends the compile.");
     p.section("Options:");
+    p.row("-p, --package <package>", "The package, as cargo names it: anywhere before `--`");
     p.row("--verbose", "Phase timings and info (also RELAX_VERBOSE=1)");
     p.row("--quiet", "Hide the compile-error stream");
-    p.row("--ahead", "An app's run: a stale O3 cache is precompiled first,\nthen the run is O3-only and links all of it before\nmain. Live edits still compile. RELAX_O3_ONLY=0 keeps\nthe tiers, spare cores compiling ahead while the\nprogram is idle. Also RELAX_AHEAD_O3=1;\nRELAX_AHEAD_THREADS=n");
-    p.row("--ahead=<level>", "Compile ahead of the calls: minimal (only what runs,\nfor editing), balanced (default: what the UI is\nabout to need), aot-max (a background pass over\neverything reachable, all workers) or aot-min (the\nsame pass slowly, in the OS background class); also\nRELAX_AHEAD");
-    p.row("--o3-only", "Start at O3 on first calls and live edits. Statically\ncold functions can use fast emission unless marked\nfor O3. Also RELAX_O3_ONLY=1");
     p.row("--prelink=all", "A launch from precompiled code links all of it before\nmain, under the startup progress, so nothing links\nlater. Live edits still compile. Also\nRELAX_PRELINK_ALL=1");
     p.row("--check-first", "Borrow-check each function before it first runs (the\ndefault checks in the background and never waits)");
     p.row("--units <json>", "Use a saved unit graph instead of cargo");
@@ -334,6 +338,7 @@ fn check_page(st: &Style) -> String {
     p.text("Type- and borrow-checks every function of the package's workspace crates,");
     p.text("like `cargo check`; compiles and runs nothing. Errors go to stderr.");
     p.section("Options:");
+    p.row("-p <package>", "The package, as cargo names it (or --package); several\nare checked side by side");
     p.row("--json", "One JSON object per diagnostic, then a summary");
     p.row("--workspace", "Check every workspace crate the package reaches, not only its own");
     p.row("--also=<pkg,..>", "Also check these packages' crates as this package's build compiles them (its features)");
@@ -358,6 +363,7 @@ fn selftest_page(st: &Style) -> String {
     p.text("pipeline to machine code, runs nothing, and lists every failure, one line");
     p.text("each; `internal:` marks a Relax bug. Slow: minutes for a large app.");
     p.section("Options:");
+    p.row("-p <package>", "The package, as cargo names it (or --package)");
     p.row("--root-only", "Start from the root crate's functions only");
     p.out
 }
@@ -378,6 +384,7 @@ fn test_page(st: &Style) -> String {
     p.text("A file's tests build as rustc -O --test.");
     p.text("No rustc runs, so the target holds no rustc-format .rlib or .rmeta of the crate: a test that");
     p.text("hands the crate's .rlib to an external rustc needs `cargo build --lib` first.");
+    p.row("-p <package>", "The package, as cargo names it (or --package)");
     p.row("-- --precompile", "Build the selected tests and all they call before the first one starts (no compile inside a test's deadlines)");
     p.usage(&format!("{tool} test --live <package> [--lib | --test <name>] [-- <test args>]", tool = command()));
     p.text("Keeps one target warm (default --lib); body edits rerun tests that entered the changed functions, including inlinees.");
@@ -385,7 +392,7 @@ fn test_page(st: &Style) -> String {
     p.text(&format!("Each run prints testverdict; {tool} inspect <pid> watch on=testverdict follows its JSON verdicts.", tool = command()));
     p.text(&format!("Each test's outcome, and whether it ran for that edit: {tool} inspect <pid> test-results group=<verdict group> --json.", tool = command()));
     p.text("Hot-load failures restart the test process; only the replacement tests give a verdict.");
-    p.text("A run whose patched code faulted says faulted=[groups]: no pass of the edit. The JIT undoes those patches and runs again;");
+    p.text("A run whose patched code faulted says faulted=[groups]: no pass of the edit. Relax undoes those patches and runs again;");
     p.text("that run says reverted=[groups]: it tested the code from before the edit, not the saved source.");
     p.out
 }

@@ -7,7 +7,7 @@
 //! encodes the cone of an AIG literal; [`sweep`] (FRAIG-lite) first merges the cone's
 //! simulation-equivalent nodes that small SAT checks prove equal.
 
-use std::collections::HashMap;
+use relax_base::fxhash::HashMap;
 use std::time::Instant;
 
 use super::aig::{Aig, AigNode, Lit};
@@ -789,7 +789,7 @@ pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, max_no
     }
     // classes by signature, normalized so the first pattern is 0: the representative and the
     // candidates refuted against it
-    let mut classes: HashMap<Vec<u64>, (Lit, u32)> = HashMap::new();
+    let mut classes: HashMap<Vec<u64>, (Lit, u32)> = HashMap::default();
     classes.insert(vec![0; sims.len()], (Lit::FALSE, 0));
     let (mut merged, mut used, mut encoded) = (0, 0u64, 0usize);
     let mut t = Tseitin::new();

@@ -64,6 +64,8 @@ pub trait SmpBus: Sized + Send + Sync + 'static {
     fn take_console(&self) -> Vec<u8>;
     fn notifier(&self) -> &Arc<Notify>;
     fn vsock(&self) -> MutexGuard<'_, Port<VirtioVsockDevice>>;
+    fn ram_stats(&self) -> Option<HvRamStats>;
+    fn set_balloon(&self, bytes: u64) -> bool;
 
     fn id(cpu: &Self::Cpu) -> usize;
     fn run(cpu: &mut Self::Cpu, now: impl FnOnce() -> u64) -> Result<Option<VcpuStep>, VmmError>;
@@ -91,6 +93,8 @@ macro_rules! smp_bus {
         fn take_console(&self) -> Vec<u8> { self.take_console() }
         fn notifier(&self) -> &Arc<Notify> { self.notifier() }
         fn vsock(&self) -> MutexGuard<'_, Port<VirtioVsockDevice>> { self.vsock() }
+        fn ram_stats(&self) -> Option<HvRamStats> { self.ram_stats() }
+        fn set_balloon(&self, bytes: u64) -> bool { self.set_balloon(bytes) }
         fn id(cpu: &Self::Cpu) -> usize { cpu.id }
         fn run(cpu: &mut Self::Cpu, now: impl FnOnce() -> u64) -> Result<Option<VcpuStep>, VmmError> { cpu.run_active(now) }
         fn wait(cpu: &Self::Cpu) { cpu.wait() }

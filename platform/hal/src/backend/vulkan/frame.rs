@@ -17,14 +17,30 @@ use crate::session::{LentRef, Session, TextureObj, HOST};
 use crate::types::*;
 use makepad_gpu_trace::kind as pass_kind;
 use makepad_vulkan::vk;
+use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 
 relax_api::option_layouts! {
     (Id, u32),
 }
 
-/// A cached framebuffer's key: the render pass, the attachment views in order, the size.
-pub(super) type FbKey = (vk::RenderPass, Vec<vk::ImageView>, u32, u32);
+/// The most views a framebuffer names: every colour attachment and the depth, each with its
+/// multisampled image, and a density map.
+const MAX_FB_VIEWS: usize = 2 * (MAX_COLOR_ATTACHMENTS + 1) + 1;
+
+/// A cached framebuffer's key: the render pass, the attachment views in order (null past the
+/// last), the size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct FbKey { pass: vk::RenderPass, views: [vk::ImageView; MAX_FB_VIEWS], size: [u32; 2] }
+
+impl FbKey {
+    fn new(pass: vk::RenderPass, attachments: &[vk::ImageView], size: [u32; 2]) -> Self {
+        let mut views = [vk::ImageView::null(); MAX_FB_VIEWS];
+        views[..attachments.len()].copy_from_slice(attachments);
+        Self { pass, views, size }
+    }
+}
+
 /// A framebuffer kept across frames, with the images whose views it names and when it was last
 /// used. The cache never keeps an image alive: a pool's free image (a badge layer's, a scanout
 /// copy) is one nothing else holds, and a dropped target's memory goes back at once.
@@ -53,7 +69,7 @@ pub(super) struct Badged {
 /// What the pass's earlier draws resolved (`prepare_with`), for the next: consecutive draws of
 /// one shader (a part's mesh chunks, a page's text) name the same pipeline, vertex and index
 /// buffers and textures, and one that does takes them from here instead of looking each up (and
-/// checking its lent state, sampling layout and ledger row) again. New at every pass
+/// checking its lent state, sampling layout and ledger row) again. Reset at every pass
 /// (`encode_pass`): the attachments and the views are the pass's.
 #[derive(Default)]
 pub(super) struct DrawMemo {
@@ -62,9 +78,43 @@ pub(super) struct DrawMemo {
     ib: Option<(Id, Arc<Buffer>)>,
     /// the instance buffer: a run of draws from one slab looks it up, holds it and touches it once
     inst: Option<(Id, Arc<Buffer>)>,
-    images: Option<ImageMemo>,
+    images: ImageMemo,
     /// the images the pass's draws store to, in the GENERAL layout until the pass ends
     stored: Vec<Arc<Image>>,
+}
+
+impl DrawMemo {
+    /// Forgets what the last pass resolved and keeps the vectors' storage.
+    fn reset(&mut self) {
+        let Self { pipeline, vb, ib, inst, images, stored } = self;
+        (*pipeline, *vb, *ib, *inst) = (None, None, None, None);
+        images.held = false;
+        stored.clear();
+    }
+}
+
+/// Vectors one pass fills and the next takes over (`Vulkan::encode_pass`), so a frame allocates
+/// none of them again.
+#[derive(Default)]
+pub(super) struct FrameScratch {
+    /// the pass's views (`exec::pass_views_into`) and each one's pass block in the arena
+    views: Vec<exec::PassView>,
+    view_at: Vec<u32>,
+    /// the draws to encode, by their place in the pass
+    prepared: Vec<(usize, Prepared)>,
+    /// a partial repaint's rects, and those of them to clear
+    damage: Vec<vk::Rect2D>,
+    clears: Vec<vk::ClearRect>,
+    /// one draw's scissors, by view, and its push constants
+    scissors: Vec<(usize, vk::Rect2D)>,
+    push: Vec<u8>,
+}
+
+impl FrameScratch {
+    fn clear(&mut self) {
+        let Self { views, view_at, prepared, damage, clears, scissors, push } = self;
+        views.clear(); view_at.clear(); prepared.clear(); damage.clear(); clears.clear(); scissors.clear(); push.clear();
+    }
 }
 
 /// A draw's pipeline id, flags and render pass, and the pipeline variant they named.
@@ -74,6 +124,8 @@ struct PipelineMemo { key: (Id, u32, vk::RenderPass), pipeline: Arc<Pipeline> }
 /// image descriptors they gave: the textures', the depth fallback's and the samplers'.
 #[derive(Default)]
 struct ImageMemo {
+    /// a draw of this pass filled it
+    held: bool,
     program: usize,
     pick: bool,
     pick_mask: u32,
@@ -202,6 +254,38 @@ fn trim_spares<T>(pool: &mut Vec<Arc<T>>, chosen: &Arc<T>, spares: usize) {
         free += 1;
         free <= spares
     });
+}
+
+#[cfg(test)]
+mod pass_memory_tests {
+    use super::*;
+
+    /// A framebuffer is found again by its views, their order and its size.
+    #[test]
+    fn a_framebuffer_key_tells_views_and_sizes_apart() {
+        let views = |ids: &[u64]| ids.iter().map(|id| vk::ImageView::from_raw(*id)).collect::<Vec<_>>();
+        let key = |ids: &[u64], size| FbKey::new(vk::RenderPass::from_raw(1), &views(ids), size);
+        assert!(key(&[1, 2], [8, 8]) == key(&[1, 2], [8, 8]));
+        for other in [key(&[2, 1], [8, 8]), key(&[1], [8, 8]), key(&[1, 2, 3], [8, 8]), key(&[1, 2], [8, 9])] {
+            assert!(other != key(&[1, 2], [8, 8]));
+        }
+        key(&[7; MAX_FB_VIEWS], [1, 1]);
+    }
+
+    /// The next pass takes over the memo's storage and nothing of what it held.
+    #[test]
+    fn a_reset_memo_keeps_its_storage_and_holds_nothing() {
+        let mut memo = DrawMemo::default();
+        memo.images = ImageMemo { held: true, tex: vec![1; 64], levels: vec![2; 64], pick_tex: vec![3; 64], images: Vec::with_capacity(8), ..Default::default() };
+        memo.stored.reserve(4);
+        let storage = |m: &DrawMemo| [m.images.tex.as_ptr() as usize, m.images.levels.as_ptr() as usize, m.images.pick_tex.as_ptr() as usize,
+            m.images.images.as_ptr() as usize, m.stored.as_ptr() as usize];
+        let before = storage(&memo);
+        memo.reset();
+        assert_eq!(storage(&memo), before);
+        assert!(!memo.images.held && memo.stored.is_empty());
+        assert!(memo.pipeline.is_none() && memo.vb.is_none() && memo.ib.is_none() && memo.inst.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -843,8 +927,21 @@ impl Vulkan {
         Ok(ms)
     }
 
-    fn encode_pass(&mut self, s: &mut Session, target: Id, is_window: bool, mut pick_draws: Option<&mut PickDraws>, pass: &Pass, frame_size: [u32; 2], draws: &[Draw], view: &CmdView, uniforms: PacketUniforms<'_>,
+    #[allow(clippy::too_many_arguments)]
+    fn encode_pass(&mut self, s: &mut Session, target: Id, is_window: bool, pick_draws: Option<&mut PickDraws>, pass: &Pass, frame_size: [u32; 2], draws: &[Draw], view: &CmdView, uniforms: PacketUniforms<'_>,
         batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>, segment: Option<(&Arc<Image>, [i32; 2])>) -> Result<Option<Arc<Image>>, String> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let encoded = self.encode_pass_with(s, target, is_window, pick_draws, pass, frame_size, draws, view, uniforms, batch, now, deps, segment, &mut scratch);
+        // (a pass that failed leaves what it prepared)
+        scratch.clear();
+        self.scratch = scratch;
+        encoded
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_pass_with(&mut self, s: &mut Session, target: Id, is_window: bool, mut pick_draws: Option<&mut PickDraws>, pass: &Pass, frame_size: [u32; 2], draws: &[Draw], view: &CmdView, uniforms: PacketUniforms<'_>,
+        batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>, segment: Option<(&Arc<Image>, [i32; 2])>, scratch: &mut FrameScratch) -> Result<Option<Arc<Image>>, String> {
+        let FrameScratch { views: pviews, view_at, prepared, damage: damage_rects, clears, scissors, push } = scratch;
         let pick = pick_draws.is_some();
         let v = pass.viewport;
         let offset = segment.map_or([0, 0], |(_, offset)| offset);
@@ -852,7 +949,7 @@ impl Vulkan {
         let views = pass_views(pass);
         if views > 1 && (!self.dev.multiview || pick) { return Err("a multiview pass on a device without multiview (or a pick pass)".into()); }
         // the views side by side (`Pass::view_rects`): each draw runs once per view in this render pass
-        let pviews = exec::pass_views(pass, view.arena, uniforms.stream, uniforms.align).map_err(|e| format!("pass not drawn: {e}"))?;
+        exec::pass_views_into(pass, view.arena, uniforms.stream, uniforms.align, pviews).map_err(|e| format!("pass not drawn: {e}"))?;
         let viewed = pass.view_rects.len != 0;
         let mut size = [(v[0] + v[2]).ceil() as u32, (v[1] + v[3]).ceil() as u32];
         // A pass into the window image (no colour target of its own) is the frame's size: that image
@@ -862,7 +959,7 @@ impl Vulkan {
         if is_window && pass.color.iter().all(|c| c.is_none()) { size = [size[0].max(frame_size[0]), size[1].max(frame_size[1])]; }
         // a badge layer is drawn into its composed image (the frame's size)
         if let Some(c) = self.compose.as_ref().filter(|_| is_window) { size = [size[0].min(c.desc.w), size[1].min(c.desc.h)]; }
-        let mut colors: Vec<(usize, Arc<Image>)> = Vec::new();
+        let mut colors: SmallVec<[(usize, Arc<Image>); MAX_COLOR_ATTACHMENTS]> = SmallVec::new();
         let mut window = None;
         // whether the window renders into the image we keep for it from frame to frame
         let mut retained = false;
@@ -952,12 +1049,11 @@ impl Vulkan {
         let render_pass = if let Some(pass) = self.passes.get(&key) { pass.clone() } else {
             let pass = RenderPass::new(self.dev.clone(), key)?; self.passes.insert(key, pass.clone()); pass
         };
-        let mut prepared = Vec::new();
-        let attachments: Vec<_> = colors.iter().map(|(_, c)| c.clone()).chain(depth.iter().cloned()).collect();
-        // each attachment at its level's size
-        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
-            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip)))).collect();
-        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
+        let attachments: SmallVec<[Arc<Image>; MAX_COLOR_ATTACHMENTS + 1]> = colors.iter().map(|(_, c)| c.clone()).chain(depth.iter().cloned()).collect();
+        // the smallest of the attachments, each at its level's size
+        let target_size = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
+            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip))))
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])]).unwrap();
         if segment.is_none() && (size[0] > target_size[0] || size[1] > target_size[1]) {
             let id = slots.iter().map(|c| c.id).find(|id| !id.is_none()).unwrap_or(pass.depth);
             exec::clamped_pass(s, if id.is_none() { target } else { id }, size, target_size, pass.dpi);
@@ -965,20 +1061,20 @@ impl Vulkan {
         let prof_key = batch.prof.as_ref().map(|p| p.key);
         // an ablation frame of the GPU profiler leaves out one shader's draws
         let ablate = prof_key.filter(|k| k.ablate && !pick).and_then(|_| gpu_prof::ablate_target());
-        self.draw_memo = DrawMemo::default();
-        let view_at = pviews.iter().map(|v| {
-            if v.uniforms.is_empty() { Ok(0) } else { u32::try_from(uniforms.placed.at + u64::from(v.uniforms.off)) }
-        }).collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "arena offset exceeds 32 bits")?;
+        self.draw_memo.reset();
+        for v in pviews.iter() {
+            view_at.push(if v.uniforms.is_empty() { 0 } else { u32::try_from(uniforms.placed.at + u64::from(v.uniforms.off)).map_err(|_| "arena offset exceeds 32 bits")? });
+        }
         // the damaged rects inside the target, an empty one kept in its place since the draws' masks count them
-        let damage: Option<Vec<vk::Rect2D>> = partial.then(|| read_rects(view.arena, pass.damage).map(|[x, y, w, h]| {
+        if partial { damage_rects.extend(read_rects(view.arena, pass.damage).map(|[x, y, w, h]| {
             let x0 = x.max(0.0).min(target_size[0] as f32) as u32;
             let y0 = y.max(0.0).min(target_size[1] as f32) as u32;
             let x1 = (x + w).max(x0 as f32).min(target_size[0] as f32) as u32;
             let y1 = (y + h).max(y0 as f32).min(target_size[1] as f32) as u32;
             vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 } }
-        }).collect());
-        let damage_mask = damage.as_ref().map(|rects| rects.iter().enumerate()
+        })); }
+        let damage = partial.then_some(&*damage_rects);
+        let damage_mask = damage.map(|rects| rects.iter().enumerate()
             .filter(|(_, r)| r.extent.width > 0 && r.extent.height > 0).fold(0u32, |mask, (i, _)| mask | 1 << i));
         for (draw_idx, d) in draws.iter().enumerate() {
             let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
@@ -1023,7 +1119,7 @@ impl Vulkan {
             let stale_before = s.stats.stale_ids;
             let levels = pair_at(view.arena, pass.texture_mip_ranges, draw_idx).map_or(Range::default(), |[off, len]| Range { off, len });
             match self.prepare(s, pass, d, levels, ext, view.arena, pick, &render_pass, &attachments, uniforms, batch, now, deps) {
-                Ok(Some(p)) => prepared.push((d, p)),
+                Ok(Some(p)) => prepared.push((draw_idx, p)),
                 Ok(None) => {
                     s.stats.skipped_draws += 1;
                     // A live draw is held back here only while its pipeline is unavailable.
@@ -1037,9 +1133,10 @@ impl Vulkan {
                 }
             }
         }
-        let mut attachment_views = Vec::new();
-        let mut clear = Vec::new();
-        let mut named: Vec<Weak<Image>> = attachments.iter().map(Arc::downgrade).collect();
+        let mut attachment_views: SmallVec<[vk::ImageView; MAX_FB_VIEWS]> = SmallVec::new();
+        let mut clear: SmallVec<[vk::ClearValue; MAX_FB_VIEWS]> = SmallVec::new();
+        // the batch holds the images the framebuffer names, from here on
+        let named = batch.images.len();
         batch.images.extend(attachments);
         // an MSAA pass: the multisampled images first (the render pass's order: colours, their
         // resolve targets, depth, its resolve target)
@@ -1051,7 +1148,6 @@ impl Vulkan {
                 ms.transition(batch.cb, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                 attachment_views.push(view_of(&ms, slots[*i].layer));
                 clear.push(vk::ClearValue { color: clear_color(color.desc.format, slots[*i].clear) });
-                named.push(Arc::downgrade(&ms));
                 batch.images.push(ms);
             }
             if let Some(depth) = &depth {
@@ -1069,7 +1165,6 @@ impl Vulkan {
         if let Some(ms) = msaa_depth {
             attachment_views.push(view_of(&ms, 0));
             clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: pass.clear_stencil as u32 } });
-            named.push(Arc::downgrade(&ms));
             batch.images.push(ms);
         }
         if let Some(depth) = &depth {
@@ -1082,7 +1177,7 @@ impl Vulkan {
         // The framebuffer, kept across frames (`Vulkan::fbs`) while every image it names lives; one
         // the cache drops goes with this batch, destroyed after the GPU is done with everything
         // submitted before it.
-        let fb_key: FbKey = (render_pass.raw, attachment_views.clone(), target_size[0], target_size[1]);
+        let fb_key = FbKey::new(render_pass.raw, &attachment_views, target_size);
         if let Some(fb) = self.fbs.get(&fb_key).filter(|fb| fb.stale()) {
             batch.framebuffers.push(fb.raw);
             self.fbs.remove(&fb_key);
@@ -1094,11 +1189,11 @@ impl Vulkan {
                     .attachments(&attachment_views).width(target_size[0]).height(target_size[1]).layers(1), None) }.map_err(error)?;
                 crate::profile::count("vk framebuffer made");
                 s.stats.framebuffers_made += 1;
-                let idle: Vec<FbKey> = self.fbs.iter().filter(|(_, f)| f.idle(now) || f.stale()).map(|(k, _)| k.clone()).collect();
+                let idle: Vec<FbKey> = self.fbs.iter().filter(|(_, f)| f.idle(now) || f.stale()).map(|(k, _)| *k).collect();
                 for k in idle { if let Some(f) = self.fbs.remove(&k) { batch.framebuffers.push(f.raw); } }
                 // what the sweep let go waits no longer than this batch
                 batch.framebuffers.append(&mut self.dead_fbs);
-                self.fbs.insert(fb_key, Fb { raw, images: named, used: now });
+                self.fbs.insert(fb_key, Fb { raw, images: batch.images[named..].iter().map(Arc::downgrade).collect(), used: now });
                 raw
             }
         };
@@ -1115,7 +1210,7 @@ impl Vulkan {
             (x1 > x0 && y1 > y0).then(|| vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } })
         };
         // a partial repaint loads and stores only around the damage, and one pixel when nothing changed
-        let area = match &damage {
+        let area = match damage {
             Some(rects) => rects.iter().filter(|r| r.extent.width > 0 && r.extent.height > 0).copied()
                 .reduce(|a, b| {
                     let (x0, y0) = (a.offset.x.min(b.offset.x), a.offset.y.min(b.offset.y));
@@ -1143,7 +1238,7 @@ impl Vulkan {
             _ => None,
         };
         // a query lies within one render pass: a pass that counts is timed whole
-        let runs = if occlusion.is_some() { Vec::new() } else { gpu_prof::split_runs(prof_key, pick, &prepared, |(d, _)| d.pipeline) };
+        let runs = if occlusion.is_some() { Vec::new() } else { gpu_prof::split_runs(prof_key, pick, prepared, |(d, _)| draws[*d].pipeline) };
         let split_q = if runs.is_empty() { None } else { batch.prof.as_mut().and_then(|p| p.reserve(runs.len() as u32 + 1)) };
         let runs = if split_q.is_some() { runs } else { Vec::new() };
         let whole_q = if prof_key.is_some() && split_q.is_none() { batch.prof.as_mut().and_then(|p| p.reserve(1)) } else { None };
@@ -1174,7 +1269,7 @@ impl Vulkan {
                 split_runs.baseline = Some(q);
             }
             if let (Some(q), Some((d, _))) = (split_q, prepared.first()) {
-                split_runs.run(run_shader(s, *d), q + 2, 0);
+                split_runs.run(run_shader(s, &draws[*d]), q + 2, 0);
                 batch.stamp(q + 2);
             }
             if let Some(q) = whole_q { batch.stamp(q); }
@@ -1183,20 +1278,20 @@ impl Vulkan {
             // The existing SPIR-V emitter already maps Vulkan's coordinate conventions.
             self.dev.raw.cmd_set_viewport(batch.cb, 0, &[viewport]);
             // the damage starts out as the clear colour, the way a whole repaint's clear leaves it
-            if let Some(rects) = &damage {
-                let rects: Vec<vk::ClearRect> = rects.iter().filter(|r| r.extent.width > 0 && r.extent.height > 0)
-                    .map(|r| vk::ClearRect { rect: *r, base_array_layer: 0, layer_count: 1 }).collect();
-                if !rects.is_empty() {
+            if let Some(rects) = damage {
+                clears.extend(rects.iter().filter(|r| r.extent.width > 0 && r.extent.height > 0)
+                    .map(|r| vk::ClearRect { rect: *r, base_array_layer: 0, layer_count: 1 }));
+                if !clears.is_empty() {
                     let color = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: clear[0] };
-                    self.dev.raw.cmd_clear_attachments(batch.cb, &[color], &rects);
+                    self.dev.raw.cmd_clear_attachments(batch.cb, &[color], clears);
                 }
             }
             // The state the last draw bound in this render pass: a draw binds only what changed
             // (a run of one model's copies or layers shares the pipeline and often the buffers).
             let mut bound = Bound::default();
             let mut writes_storage = false;
-            let mut scissors: Vec<(usize, vk::Rect2D)> = Vec::new();
-            for (di, (d, p)) in prepared.into_iter().enumerate() {
+            for (di, (d, p)) in prepared.drain(..).enumerate() {
+                let d = &draws[d];
                 if let (Some(q), Some(lp), Some(g)) = (split_q, &load_pass, runs.iter().position(|r| *r == di).filter(|g| *g > 0)) {
                     // the next run of a split pass: a render pass of its own, continuing the attachments
                     self.dev.raw.cmd_end_render_pass(batch.cb);
@@ -1243,7 +1338,7 @@ impl Vulkan {
                     };
                     if scissor.extent.width == 0 || scissor.extent.height == 0 { continue; }
                     // a partial repaint draws once into each damaged rect the draw touches
-                    match (&damage, damage_mask) {
+                    match (damage, damage_mask) {
                         (Some(rects), Some(mask)) => scissors.extend(rects.iter().enumerate()
                             .filter(|(i, _)| d.damage & mask & 1 << i != 0).filter_map(|(_, rect)| intersect(&scissor, rect).map(|r| (0, r)))),
                         _ => scissors.push((0, scissor)),
@@ -1302,7 +1397,8 @@ impl Vulkan {
                 let storage = &p.pipeline.program.storage;
                 writes_storage |= storage.iter().any(|b| b.writable != 0);
                 if d.storage_buffers.len as usize != storage.len() { s.bad(); s.stats.skipped_draws += 1; continue; }
-                let mut push = vec![0u8; p.pipeline.program.desc.storage_push_size as usize];
+                push.clear();
+                push.resize(p.pipeline.program.desc.storage_push_size as usize, 0);
                 let mut valid = true;
                 for (i, binding) in storage.iter().enumerate() {
                     let id = id_at(view.arena, d.storage_buffers, i);
@@ -1314,7 +1410,7 @@ impl Vulkan {
                 }
                 if !valid { s.bad(); s.stats.skipped_draws += 1; continue; }
                 if !push.is_empty() {
-                    self.dev.raw.cmd_push_constants(batch.cb, p.pipeline.program.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &push);
+                    self.dev.raw.cmd_push_constants(batch.cb, p.pipeline.program.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, push);
                     s.stats.binds += 1;
                 }
                 if d.inst_ranges.len != 0 && read_pairs(view.arena, d.inst_ranges).count() != d.inst_ranges.len as usize { s.bad(); s.stats.skipped_draws += 1; continue; }
@@ -1323,7 +1419,7 @@ impl Vulkan {
                 }
                 let bad_before = s.stats.bad_args;
                 let mut drew = false;
-                for (vi, scissor) in &scissors {
+                for (vi, scissor) in scissors.iter() {
                     if viewed {
                         // the view's rect is its viewport, its block of the pass uniforms is bound
                         if bound.view != Some(*vi) {
@@ -1369,7 +1465,7 @@ impl Vulkan {
             if let Some(o) = occlusion { o.store(batch); }
             // whatever reads those buffers next (a draw, a dispatch, a copy) sees the writes
             if writes_storage { super::compute::barrier(batch); }
-            for image in std::mem::take(&mut self.draw_memo.stored) { image.transition(batch.cb, image.sampled_layout()); }
+            for image in self.draw_memo.stored.drain(..) { image.transition(batch.cb, image.sampled_layout()); }
             if let Some(q) = split_q { batch.stamp(q + 2 + 2 * runs.len() as u32 - 1); }
             if let Some(q) = whole_q { batch.stamp(q + 1); }
         }
@@ -1512,7 +1608,8 @@ impl Vulkan {
         let (tex_ids, tex_levels, pick_ids) = (id_bytes(arena, d.tex), id_bytes(arena, levels), id_bytes(arena, d.pick_tex));
         // an earlier draw of the pass named the same textures: their lent state is known and
         // their parents' frames are among the deps
-        let same_textures = self.draw_memo.images.as_ref().is_some_and(|m| m.tex == tex_ids && m.levels == tex_levels && m.pick_tex == pick_ids);
+        let memo = &self.draw_memo.images;
+        let same_textures = memo.held && memo.tex == tex_ids && memo.levels == tex_levels && memo.pick_tex == pick_ids;
         if !same_textures {
             for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
                 match exec::lent_state(s, s.id, id) {
@@ -1635,11 +1732,12 @@ impl Vulkan {
         // for sampling and kept by the batch then
         let program = Arc::as_ptr(p) as usize;
         let mut pick_mask = 0u32;
-        let same_images = match self.draw_memo.images.as_ref().filter(|m| keep && same_textures && m.program == program && m.pick == pick) {
-            Some(m) => { images.extend_from_slice(&m.images); pick_mask = m.pick_mask; true }
-            None => false,
-        };
-        if !same_images {
+        let memo = &self.draw_memo.images;
+        let same_images = keep && same_textures && memo.program == program && memo.pick == pick;
+        if same_images {
+            images.extend_from_slice(&memo.images);
+            pick_mask = memo.pick_mask;
+        } else {
             let mut video_slot = 0usize;
             // the bound textures whose format the device cannot filter (bit i: texture i; `high`:
             // one past bit 31): the samplers that read them read through their blend-free twins
@@ -1731,8 +1829,8 @@ impl Vulkan {
         if keep {
             if !same_pipeline { memo.pipeline = Some(PipelineMemo { key: pipe_key, pipeline: pipeline.clone() }); }
             if !same_images {
-                let m = memo.images.get_or_insert_with(ImageMemo::default);
-                (m.program, m.pick, m.pick_mask) = (program, pick, pick_mask);
+                let m = &mut memo.images;
+                (m.held, m.program, m.pick, m.pick_mask) = (true, program, pick, pick_mask);
                 m.tex.clear(); m.tex.extend_from_slice(tex_ids);
                 m.levels.clear(); m.levels.extend_from_slice(tex_levels);
                 m.pick_tex.clear(); m.pick_tex.extend_from_slice(pick_ids);

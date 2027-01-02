@@ -33,7 +33,7 @@ use format::{check, valid, Meta, BLOCK};
 use makepad_core_util::sha256::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 use wal::WalSegment;
 
 pub type Page = [u8; PAGE_SIZE];
@@ -89,9 +89,23 @@ pub struct Config {
     pub cache_bytes: usize,
     pub tx_dirty_budget: usize,
 }
+
+static DEFAULT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(32 << 20);
+static DEFAULT_DIRTY_BYTES: AtomicUsize = AtomicUsize::new(16 << 20);
+
+impl Config {
+    /// Makes this the default of the profiles and databases opened from now on, for a machine
+    /// with little memory. Smaller ceilings cost reads and spills, never a failed transaction.
+    pub fn set_default(self) {
+        DEFAULT_CACHE_BYTES.store(self.cache_bytes, Ordering::Relaxed);
+        DEFAULT_DIRTY_BYTES.store(self.tx_dirty_budget, Ordering::Relaxed);
+    }
+}
+
 impl Default for Config {
+    /// 32 MiB of pages and 16 MiB of them dirty, unless [`Config::set_default`] said otherwise.
     fn default() -> Self {
-        Self { cache_bytes: 32 << 20, tx_dirty_budget: 16 << 20 }
+        Self { cache_bytes: DEFAULT_CACHE_BYTES.load(Ordering::Relaxed), tx_dirty_budget: DEFAULT_DIRTY_BYTES.load(Ordering::Relaxed) }
     }
 }
 

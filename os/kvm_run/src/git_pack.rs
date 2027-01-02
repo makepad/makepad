@@ -2673,7 +2673,7 @@ mod tests {
 
     /// Each JIT profile holds the files of every path package its apps' normal and build
     /// dependencies reach, as Cargo resolves them for both Linux targets the JIT runs as, with
-    /// MakepadOS's `--cfg makepad_os` (the device's unit graph: jit_host's `boot_session`): the
+    /// MakepadOS's `--cfg makepad_os` (the device's unit graph: relax_host's `boot_session`): the
     /// WM's, the DSO's, the launchable apps in this repository and the nested shell.
     #[test]
     fn sparse_manifest_closure_complete_for_dso_wm_and_launchable_apps() {
@@ -2747,6 +2747,9 @@ mod tests {
                     check_file(&apps, &apps.join(path), &dso, &mut missing);
                 }
                 check_files_under(&apps, &apps.join("dso/src"), &dso, false, &mut missing);
+                if apps.join("dso/resources/icons").is_dir() {
+                    check_files_under(&apps, &apps.join("dso/resources/icons"), &dso, false, &mut missing);
+                }
             }
             if app == "makepad-app-msh" {
                 for path in ["Cargo.toml", "src/lib.rs", "msh/src/providers/devhub.rs"] {

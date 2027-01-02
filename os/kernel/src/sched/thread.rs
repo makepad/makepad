@@ -107,7 +107,7 @@ pub struct JitThread {
 }
 
 pub struct Thread {
-    /// FPU/SSE state while the thread is off its CPU; `switch_context` saves and loads it.
+    /// FPU state while the thread is off its CPU; `switch_context` saves and loads it.
     pub fpu: UnsafeCell<FpuState>,
     pub tid: u64,
     /// Saved stack pointer; valid while the thread is off its CPU.
@@ -139,6 +139,10 @@ pub struct Thread {
     stack_top: u64,
     stack_size: usize,
 }
+
+// A thread takes one page, with or without its AVX state: the largest slab class has one slot per
+// page too.
+const _: () = assert!(core::mem::size_of::<Thread>() <= 4096);
 
 // The cells are guarded by the scheduler's rules above; a JIT thread's entry argument is the
 // image's own pointer and only that thread's entry reads it.
@@ -192,7 +196,7 @@ impl Thread {
         t.stack_top = stack_top;
         t.stack_size = THREAD_STACK_SIZE;
         t.sp = UnsafeCell::new(unsafe { context::init_stack(stack_top) });
-        Some(Box::new(t))
+        crate::mm::try_box(t).ok()
     }
 
     /// A new thread of the resident JIT image, ready for its first switch.
@@ -250,7 +254,7 @@ impl Thread {
             name: RankedKLock::new(([0; THREAD_NAME_MAX], 0)),
             samples: SampleRing::new(),
         });
-        Some(Box::new(t))
+        crate::mm::try_box(t).ok()
     }
 
     /// The thread's own stack, `None` for one on its core's boot stack.

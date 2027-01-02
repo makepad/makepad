@@ -7,6 +7,8 @@ pub mod clipboard;
 pub mod coverage;
 pub mod display_list;
 pub mod domain_ipc;
+mod fast_hash;
+mod handle_slab;
 mod ipc_items;
 pub mod g711;
 pub mod geom;
@@ -19,6 +21,7 @@ pub mod media;
 pub mod media_store;
 pub mod rtc;
 pub mod scene;
+mod scrollbars;
 pub mod text;
 pub mod webmcp;
 
@@ -31,6 +34,8 @@ pub use display_list::{
     GradientStop, ImageHandle, PictureRef, Plane3DData, PushFilterData, ScrollId, SurfaceId, SvgClipPathData, SvgFilterData, SvgHandle,
     SvgMaskData, TextDecoration, TextRunRef, TextSpan, Transform3DData, MASK_LUMINANCE, MAX_FILTER_REACH_PX,
 };
+pub use fast_hash::{FastHasher, FastMap, FastSet};
+pub use handle_slab::HandleSlab;
 pub use geom::{radius_overlap_factor, BorderRadii, BorderStyle, Color, EdgeSizes, Point, Rect, Size};
 pub use gpu::{
     GpuBackend, GpuCanvas2dClip, GpuCanvas2dDraw, GpuCanvas2dOp, GpuCanvas2dShadow, GpuCanvas2dSource, GpuCompositeOp, GpuDevice,
@@ -83,4 +88,5 @@ pub use scene::{
     StickyConstraint, StickyInsets, SyncScrolls, TransformNode, TransformNodeId, TransformOp, TransformValue, WheelAxis, WheelHandling,
     WheelRegion,
 };
+pub use scrollbars::{ScrollTrack, Scrollbars};
 pub use text::{spacing_clusters, FixedTextMeasurer, FontMetrics, FontSpec, TextMeasurer};

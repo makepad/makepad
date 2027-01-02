@@ -52,7 +52,7 @@ const _: () = assert!(GICD_BASE + GICD_V2_SIZE <= GICC_BASE && GICC_BASE + GICC_
 const _: () = assert!(GICR_BASE + GICR_STRIDE * HV_MAX_VCPUS_PER_VM as u64 <= UART_BASE);
 const _: () = assert!(UART_BASE + UART_SIZE <= VIRTIO_BASE);
 const _: () = assert!(VIRTIO_BASE + VIRTIO_MMIO_SLOTS * VIRTIO_MMIO_STRIDE <= ECAM_BASE);
-const _: () = assert!(virtio_intid(DeviceSlot::Net) < INTX && INTX < virtio_intid(DeviceSlot::LeaseFs) && virtio_intid(DeviceSlot::LeaseFs) < 64);
+const _: () = assert!(virtio_intid(DeviceSlot::Net) < INTX && INTX < virtio_intid(DeviceSlot::LeaseFs) && virtio_intid(DeviceSlot::BlkSwap) < 64);
 
 pub const fn virtio_gpa(slot: DeviceSlot) -> u64 {
     VIRTIO_BASE + slot as u64 * VIRTIO_MMIO_STRIDE

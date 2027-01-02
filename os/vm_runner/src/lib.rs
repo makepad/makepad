@@ -18,7 +18,7 @@ pub mod hvf_macos;
 mod tests;
 
 pub use makepad_os_core::abi::VirtioInputEvent;
-pub use metrics::{BootMetrics, SerialSink};
+pub use metrics::{BootMetrics, ExpectLaunch, SerialSink};
 use devices::DeviceBus;
 
 pub const FB_PHYS: u64 = 0xe000_0000;
@@ -47,7 +47,7 @@ pub struct VmRunConfig {
     /// Zero disables the deadline for interactive sessions.
     pub timeout_secs: u64,
     pub expect_boot_secs: Option<u64>,
-    pub expect_zero_misses: bool,
+    pub expect_launch: ExpectLaunch,
 }
 
 impl Default for VmRunConfig {
@@ -56,7 +56,7 @@ impl Default for VmRunConfig {
             image_path: PathBuf::new(),
             arch: if cfg!(target_arch = "aarch64") { VmArch::Aarch64 } else { VmArch::X86_64 },
             cpus: 1, mem_mb: 2048, app_override: None, headless: false, timeout_secs: 0,
-            expect_boot_secs: None, expect_zero_misses: false,
+            expect_boot_secs: None, expect_launch: ExpectLaunch::Any,
         }
     }
 }
@@ -191,6 +191,34 @@ mod metrics {
     use makepad_os_core::pool_wire::{LaunchVerdict, WireError};
     use std::sync::{Arc, Mutex};
 
+    /// What a run must see of the guest's launch. Each admits less than the one before it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum ExpectLaunch {
+        #[default]
+        Any,
+        /// All of it from stored code: nothing missing, compiled or hydrated, and no failed front.
+        /// Calls may link what the startup set lacks.
+        Stored,
+        /// A [`LaunchVerdict::strict_warm`] launch, which links nothing on demand either.
+        Strict,
+    }
+
+    impl ExpectLaunch {
+        fn admits(self, v: &LaunchVerdict) -> bool {
+            match self {
+                Self::Any => true,
+                Self::Stored => LaunchVerdict { demand: 0, ..*v }.strict_warm(),
+                Self::Strict => v.strict_warm(),
+            }
+        }
+
+        /// The most `launch` lives up to.
+        fn met_by(launch: &Result<LaunchVerdict, WireError>) -> Self {
+            let Ok(v) = launch else { return Self::Any };
+            [Self::Strict, Self::Stored].into_iter().find(|e| e.admits(v)).unwrap_or_default()
+        }
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct BootMetrics {
         /// A rejected record must never look absent.
@@ -217,13 +245,17 @@ mod metrics {
         pub fn observe(&mut self, line: &str) {
             if let Some((_, fields)) = line.split_once(LaunchVerdict::LOG_TAG) {
                 // A later front update can report failure. Never let a subsequent
-                // hit erase a rejected verdict from the same boot.
+                // hit erase a rejected or a lesser verdict from the same boot.
                 let launch = if fields.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
                     LaunchVerdict::parse(line)
                 } else {
                     Err(WireError::Invalid { field: "launch tag" })
                 };
-                if launch.is_err() || self.launch.is_none_or(|old| old.is_ok_and(|v| v.strict_warm())) {
+                let met = ExpectLaunch::met_by(&launch);
+                if launch.is_err() || self.launch.is_none_or(|old| {
+                    let old = ExpectLaunch::met_by(&old);
+                    old != ExpectLaunch::Any && met <= old
+                }) {
                     self.launch = Some(launch);
                 }
             } else {
@@ -279,16 +311,27 @@ mod metrics {
             None
         }
 
-        pub(super) fn ready(&self, zero_misses: bool) -> bool {
-            self.launch.is_some() || (self.frame1_ms.is_some() && (!zero_misses || self.legacy_failure().is_some()))
+        /// What of the boot profile rules out `expect`. Demand counts the calls that waited for
+        /// their code, linked or compiled; `compiled` tells of the latter.
+        fn profile_failure(&self, expect: ExpectLaunch) -> Option<&'static str> {
+            match expect {
+                ExpectLaunch::Any => None,
+                ExpectLaunch::Stored => Self { demand_compiles: None, ..*self }.legacy_failure(),
+                ExpectLaunch::Strict => self.legacy_failure(),
+            }
         }
 
-        pub fn check(&self, seconds: Option<u64>, zero_misses: bool) -> Result<(), String> {
-            if !zero_misses && seconds.is_none() { return Ok(()); }
+        pub(super) fn ready(&self, expect: ExpectLaunch) -> bool {
+            self.launch.is_some() || (self.frame1_ms.is_some() && (expect == ExpectLaunch::Any || self.profile_failure(expect).is_some()))
+        }
+
+        pub fn check(&self, seconds: Option<u64>, expect: ExpectLaunch) -> Result<(), String> {
+            if expect == ExpectLaunch::Any && seconds.is_none() { return Ok(()); }
             if let Some(launch) = self.launch {
                 let v = launch.map_err(|e| format!("invalid launch verdict: {e}"))?;
-                if zero_misses && !v.strict_warm() {
-                    return Err(format!("expected a strict warm launch, observed {v}"));
+                if !expect.admits(&v) {
+                    let what = if expect == ExpectLaunch::Strict { "a strict warm launch" } else { "a launch from stored code" };
+                    return Err(format!("expected {what}, observed {v}"));
                 }
                 if let Some(seconds) = seconds {
                     let us = v.first_present_us.ok_or("no first present in launch verdict")?;
@@ -302,8 +345,8 @@ mod metrics {
                     return Err(format!("first frame took {ms} ms, limit {seconds} s"));
                 }
             }
-            if zero_misses {
-                if let Some(reason) = self.legacy_failure() { return Err(reason.into()); }
+            if expect != ExpectLaunch::Any {
+                if let Some(reason) = self.profile_failure(expect) { return Err(reason.into()); }
                 if self.launch.is_none() { return Err("missing PoolV2 launch verdict".into()); }
             }
             Ok(())
@@ -645,8 +688,8 @@ fn run(config: &VmRunConfig, backend: &dyn VmBackend, boot: BootState, bus: &Mut
             }
             let refresh = now >= next_frame;
             if refresh { next_frame = now + frame; }
-            if refresh && config.headless && (config.expect_boot_secs.is_some() || config.expect_zero_misses) {
-                if serial.metrics().ready(config.expect_zero_misses) { break; }
+            if refresh && config.headless && (config.expect_boot_secs.is_some() || config.expect_launch != ExpectLaunch::Any) {
+                if serial.metrics().ready(config.expect_launch) { break; }
             }
             // A device panic must not leave the scope waiting for a CPU that
             // can only exit after the supervisor stops the backend.
@@ -681,6 +724,6 @@ fn run(config: &VmRunConfig, backend: &dyn VmBackend, boot: BootState, bus: &Mut
     result?;
     flush?;
     let metrics = serial.finish();
-    metrics.check(config.expect_boot_secs, config.expect_zero_misses)?;
+    metrics.check(config.expect_boot_secs, config.expect_launch)?;
     Ok(metrics)
 }

@@ -10,6 +10,18 @@ use crate::window_frame::WindowEdge;
 use makepad_app_host::ClientId;
 use makepad_widgets::*;
 
+/// Calls `draw` once for each part to show, clipped to it, or once unclipped for None. The clip is
+/// data of each quad: the same quad drawn for several parts is one draw call, and shades what it
+/// would have shaded there drawn whole.
+pub fn draw_parts(cx: &mut Cx2d, parts: Option<&[Rect]>, mut draw: impl FnMut(&mut Cx2d)) {
+    let Some(parts) = parts else { return draw(cx) };
+    for part in parts {
+        cx.push_clip_rect(*part);
+        draw(cx);
+        cx.pop_clip_rect();
+    }
+}
+
 pub trait TileHost {
     /// The client this tile shows, once it has one.
     fn client(&self) -> Option<ClientId>;
@@ -43,6 +55,14 @@ pub trait TileHost {
     /// The desk shows the tile's surface as the window itself, with no capture between:
     /// the surface draws the window's rounded edge and rim. None inside a capture.
     fn set_window_edge(&mut self, _edge: Option<WindowEdge>) {}
+    /// Whether every pixel of the tile's rect is opaque in its next draw, so that nothing under it
+    /// shows. False while it cannot say.
+    fn opaque(&self) -> bool {
+        false
+    }
+    /// The parts of the tile that show in its next draw, where opaque windows above it cover the
+    /// rest (None: all of it). A host may draw the whole tile all the same.
+    fn set_visible_parts(&mut self, _parts: Option<Vec<Rect>>) {}
     /// While closing: the quad's place inside the original tile rect.
     fn set_close_crop(&mut self, crop: Option<(Vec2d, Vec2d)>);
     /// The popin fade the desk drives during open/close (1 = solid).

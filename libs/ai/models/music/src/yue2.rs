@@ -319,8 +319,10 @@ pub fn yue2_score_timing(abc: &str) -> Option<Yue2ScoreTiming> {
         }
         if let Some(rest) = line.strip_prefix("Q:") {
             if tempo.is_none() {
-                if let Some((u, bpm)) = rest.split_once('=') {
-                    if let (Some(u), Ok(b)) = (frac(u), bpm.trim().parse::<f64>()) {
+                // A bare rate counts quarter notes, as ACE Music V1 Flash reads it.
+                let (u, bpm) = rest.split_once('=').unwrap_or(("1/4", rest));
+                if let (Some(u), Ok(b)) = (frac(u), bpm.trim().parse::<f64>()) {
+                    if [u, b].iter().all(|v| v.is_finite() && *v > 0.0) {
                         tempo = Some((u, b));
                     }
                 }
@@ -521,6 +523,20 @@ mod tests {
         // Vocal: Z (1) + 2 bars + Z2 (2) = 5 bars of 4/4 at 120 bpm = 10 s.
         assert_eq!(yue2_score_timing(abc).map(|t| t.seconds), Some(10.0));
         assert_eq!(yue2_score_timing("no bars here"), None);
+    }
+
+    #[test]
+    fn a_tempo_may_name_its_beat_or_not() {
+        let seconds = |tempo: &str| yue2_score_timing(&format!("X:1\nM:4/4\nL:1/8\n{tempo}K:C\nC2D2E2F2|\n")).unwrap().seconds;
+        // Without a beat it counts quarter notes, whatever the unit length is.
+        for (tempo, bar) in [("Q:60\n", 4.0), ("Q: 90 \n", 60.0 / 90.0 * 4.0), ("Q:1/4=60\n", 4.0), ("Q:1/2=60\n", 2.0), ("Q:Slow\nQ:60\n", 4.0), ("", 2.0)] {
+            assert!((seconds(tempo) - bar).abs() < 1e-9, "{tempo:?}: {}", seconds(tempo));
+        }
+        // One that is no positive number is skipped: the next one counts, or 120.
+        for bad in ["NaN", "inf", "0", "-60", "1/4=NaN", "1/4=inf", "1/4=0", "0/0=60", "1/0=60"] {
+            assert_eq!(seconds(&format!("Q:{bad}\n")), 2.0, "{bad}");
+            assert_eq!(seconds(&format!("Q:{bad}\nQ:60\n")), 4.0, "{bad}");
+        }
     }
 
     #[test]

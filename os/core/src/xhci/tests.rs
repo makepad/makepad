@@ -5,7 +5,9 @@ use super::trb::{
     EP_ISOCH_IN, EP_ISOCH_OUT, EXT_CAP_LEGACY, EXT_CAP_PROTOCOL, IMAN_IE, IMAN_IP, LEGACY_BIOS_OWNED, LEGACY_OS_OWNED, LEGACY_SMI_ENABLES, LEGACY_SMI_EVENTS, PAGE, PORT_CCS, PORT_CHANGES, PORT_CSC, PORT_PED,
     PORT_PP, PORT_PR, PORT_PRC, PORT_WPR, PORT_WRC, RT_MFINDEX, STS_EINT, STS_HCH, STS_HSE, STS_PCD, TRB_CHAIN, TRB_DIR_IN, TRB_IDT, TRB_IOC, TRB_ISP, TRB_SIA, TRB_TOGGLE,
 };
-use super::{legacy_handoff, protocol_ports, Controller, Fault, Note, Step, Summary, MS, RETRY_NS};
+use super::note_log::NoteLog;
+use super::transfer::Pipe;
+use super::{legacy_handoff, protocol_ports, Controller, Device, Fault, IntIn, Note, Step, Summary, MAX_CLIENT_PIPES, MAX_INT_ENDPOINTS, MAX_SLOTS, MS, RETRY_NS};
 use crate::drv::{Clock, DmaAlloc, DmaMem, Mmio};
 use crate::hal::HalError;
 use crate::safe_hw::{IsochStatus, IsochStreamConfig, UsbDeviceCap, UsbError};
@@ -14,11 +16,12 @@ use crate::usb::{
     PORT_FEAT_RESET, REL_X, REL_Y,
 };
 use crate::virtio::{VirtioInputEvent, EV_KEY, EV_REL, EV_SYN};
+use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::format;
 use std::rc::Rc;
-use std::string::String;
+use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
@@ -163,6 +166,39 @@ impl DmaAlloc for MockDma {
         m.live.swap_remove(at);
         m.bytes[buf.off..buf.off + buf.len].fill(0xEE);
     }
+}
+
+/// The system heap, which refuses a thread the blocks its `REFUSED` names.
+#[allow(unsafe_code)]
+mod heap {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::Cell;
+    use std::alloc::System;
+
+    std::thread_local! {
+        pub static REFUSED: Cell<Option<Layout>> = const { Cell::new(None) };
+    }
+
+    struct Heap;
+
+    // SAFETY: every block is `System`'s; a refused one is a null pointer, as the contract allows.
+    unsafe impl GlobalAlloc for Heap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if REFUSED.try_with(Cell::get).ok().flatten() == Some(layout) {
+                return core::ptr::null_mut();
+            }
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: Heap = Heap;
 }
 
 /// Time passes only in `wait`.
@@ -359,6 +395,8 @@ struct Hc {
     hc_resets: u32,
     mute: bool,
     stuck_reset: bool,
+    /// Run/stop alone does not halt it.
+    stuck_run: bool,
     faults: Vec<String>,
     log: Vec<String>,
     /// Recorded Configure Endpoint Drop/Add/Entries tuples for verification.
@@ -387,7 +425,7 @@ impl Hc {
         match off {
             0x00 => 0x0100_0000 | M_OP,
             0x04 => M_SLOTS | 1 << 8 | (self.ports.len() as u32) << 24,
-            0x08 => self.pads << 27,
+            0x08 => (self.pads & 0x1F) << 27 | (self.pads >> 5) << 21,
             0x10 => 1 | u32::from(self.csz) << 2 | (M_XECP / 4) << 16,
             0x14 => M_DB,
             0x18 => M_RT,
@@ -436,7 +474,7 @@ impl Hc {
                 self.usbcmd = v | self.usbcmd & CMD_HCRST;
                 if v & CMD_RUN != 0 {
                     self.usbsts &= !STS_HCH;
-                } else {
+                } else if !self.stuck_run {
                     self.usbsts |= STS_HCH;
                 }
             }
@@ -1403,6 +1441,7 @@ impl Rig {
             hc_resets: 0,
             mute: false,
             stuck_reset: false,
+            stuck_run: false,
             faults: Vec::new(),
             log: Vec::new(),
             cfg_history: Vec::new(),
@@ -1708,6 +1747,66 @@ fn xhci_ring_link_toggle_and_event_ring_wrap() {
         assert_eq!(consumed, produced);
     }
     assert!(consumed > 3 * 256);
+}
+
+/// A buffer whose controller writes one event after `wait` more reads of the driver.
+struct LateEvent {
+    buf: MockBuf,
+    event: Trb,
+    wait: Cell<u32>,
+}
+
+impl LateEvent {
+    fn count(&self) {
+        let left = self.wait.get();
+        self.wait.set(left.wrapping_sub(1));
+        if left == 0 {
+            self.buf.mem.borrow_mut().put_trb(self.buf.bus(), self.event);
+        }
+    }
+}
+
+impl DmaMem for LateEvent {
+    fn bus(&self) -> u64 {
+        self.buf.bus()
+    }
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) {
+        self.count();
+        self.buf.read(off, dst)
+    }
+    fn write(&self, off: usize, src: &[u8]) {
+        self.buf.write(off, src)
+    }
+    fn r32(&self, off: usize) -> u32 {
+        self.count();
+        self.buf.r32(off)
+    }
+    fn w32(&self, off: usize, v: u32) {
+        self.buf.w32(off, v)
+    }
+    fn r64(&self, off: usize) -> u64 {
+        self.count();
+        self.buf.r64(off)
+    }
+    fn w64(&self, off: usize, v: u64) {
+        self.buf.w64(off, v)
+    }
+}
+
+#[test]
+fn an_event_written_during_a_look_at_the_ring_is_read_whole() {
+    for wait in 0..4 {
+        let mut dma = MockDma(new_mem());
+        let mut late = || LateEvent { buf: dma.alloc(PAGE, false).unwrap(), event: Trb { param: 0x1234_5670, status: 1 << 24, control: 1 << 24 | trb::EV_COMMAND << 10 | 1 }, wait: Cell::new(wait) };
+        let (seg, erst) = (late(), late());
+        let event = seg.event;
+        let mut events = EventRing::new(seg, erst);
+        let seen = (0..5).find_map(|_| events.pop());
+        assert_eq!(seen, Some(event), "written after {} reads", wait);
+    }
 }
 
 #[test]
@@ -2127,7 +2226,9 @@ fn xhci_stall_and_disconnect_recover_without_leak() {
     rig.plug(3, broken);
     assert_eq!(rig.run(&mut ctl), []);
     assert_eq!((rig.live(), rig.slots_in_use(), rig.hc.borrow().ports[2].resets), (idle, 0, 2));
-    assert_eq!(notes(&mut ctl), [Note::Failed { route: Route::root(3), step: Step::DeviceDescriptor, fault: Fault::Stall }]);
+    let mut lines = Vec::new();
+    assert!(!NoteLog::default().write(0, &mut ctl, &mut |line| lines.push(line.to_string())));
+    assert_eq!(lines, ["[xhci] 0: root port 3 route 0x0: no device brought up, DeviceDescriptor failed: Stall"]);
     rig.unplug(3);
     assert_eq!(rig.run(&mut ctl), []);
 
@@ -2149,7 +2250,7 @@ fn xhci_stall_and_disconnect_recover_without_leak() {
     rig.hc.borrow_mut().mute = true;
     rig.unplug(4);
     assert_eq!(rig.run(&mut ctl), []);
-    assert!(!ctl.is_running());
+    assert!(!ctl.running && ctl.is_running(), "stopped, with a restart to come");
     assert_eq!((rig.hc.borrow().hc_resets, rig.hc.borrow().usbcmd & CMD_RUN, rig.live()), (2, 0, idle));
     assert!(notes(&mut ctl).iter().any(|n| matches!(n, Note::Stopped { .. })));
     assert!(!ctl.pump(&mut rig.dma, &rig.clock, &mut |_| panic!("a stopped controller has no events")));
@@ -2181,7 +2282,7 @@ fn xhci_stop_releases_held_keys() {
     rig.hc.borrow_mut().usbsts |= STS_HSE;
     ctl.set_input_room(2);
     assert_eq!(rig.run(&mut ctl), [key(29, 0), SYN]);
-    assert!(!ctl.is_running() && ctl.is_quiet());
+    assert!(!ctl.running && ctl.is_quiet());
     assert!(ctl.owes_releases() && ctl.input_starved());
     assert!(notes(&mut ctl).iter().any(|n| matches!(n, Note::Stopped { status } if status & STS_HSE != 0)));
     assert_eq!(rig.run(&mut ctl), []);
@@ -2200,6 +2301,92 @@ fn xhci_stop_releases_held_keys() {
     let (mut rig, mut ctl, _, _) = rig_with_held_keys();
     assert!(ctl.halt(&rig.clock));
     assert_eq!(rig.run(&mut ctl), [key(29, 0), key(30, 0), key(0x110, 0), SYN]);
+    ctl.free(&mut rig.dma, true);
+    assert_eq!(rig.live(), 0);
+}
+
+#[test]
+fn xhci_stopped_controller_restarts_with_backoff_and_brings_its_devices_back() {
+    #[derive(Default)]
+    struct Seen(Vec<u8>, Vec<u8>);
+    impl UsbHostClient for Seen {
+        fn on_device_detached(&mut self, slot: u8) {
+            self.1.push(slot);
+        }
+        fn on_device_attached(&mut self, dev: AttachedDevice<'_>, _: &mut dyn UsbDeviceCap) -> bool {
+            self.0.push(dev.slot);
+            false
+        }
+    }
+    for status in [STS_HSE, STS_HCH] {
+        let mut rig = Rig::new(4, 2, false, 2);
+        let mut ctl = rig.start();
+        let kbd = rig.dev(Kind::Keyboard, UsbSpeed::Low);
+        let hub = rig.hub(UsbSpeed::High, 4);
+        let mouse = rig.dev(Kind::Mouse, UsbSpeed::Full);
+        rig.plug(1, kbd);
+        rig.plug(2, hub);
+        rig.plug_hub(hub, 1, mouse);
+        let mut seen = Seen::default();
+        assert_eq!(rig.run_with(&mut ctl, &mut seen), []);
+        let (full, attached) = (rig.live(), seen.0.clone());
+        rig.report(kbd, &A_DOWN);
+        assert_eq!(rig.run_with(&mut ctl, &mut seen), [key(30, 1), SYN]);
+        for round in 1..=3u32 {
+            rig.hc.borrow_mut().usbsts |= status;
+            let released = rig.run_with(&mut ctl, &mut seen);
+            assert_eq!(released, if round == 1 { vec![key(30, 0), SYN] } else { vec![] });
+            assert_eq!(seen.1.len(), attached.len() * round as usize, "every class driver hears of it once");
+            // The hub loses its power with its port; its children connect again after.
+            for port in rig.hc.borrow_mut().devs[hub].ports.iter_mut() {
+                (port.powered, port.connected, port.enabled, port.change) = (false, false, false, 0);
+            }
+            rig.pass((super::RESTART_NS << (round - 1)) / 2);
+            assert_eq!(rig.run_with(&mut ctl, &mut seen), []);
+            assert!(!ctl.running && ctl.is_running(), "restart {round} waits its time");
+            rig.pass(super::RESTART_NS << (round - 1));
+            assert_eq!(rig.run_with(&mut ctl, &mut seen), []);
+            assert!(ctl.running);
+            assert_eq!((rig.live(), ctl.summary().keyboards, ctl.summary().mice, ctl.summary().hubs), (full, 1, 1, 1));
+        }
+        rig.report(kbd, &A_DOWN);
+        rig.report(kbd, &ALL_UP);
+        assert_eq!(rig.run_with(&mut ctl, &mut seen), [key(30, 1), SYN, key(30, 0), SYN]);
+        assert_eq!(ctl.restarts.tries(), 3);
+        rig.pass(super::STABLE_NS);
+        rig.hc.borrow_mut().usbsts |= status;
+        rig.run(&mut ctl);
+        assert_eq!(ctl.restarts.tries(), 0, "a stable run is forgiven its earlier restarts");
+        rig.no_faults();
+        assert!(ctl.halt(&rig.clock) && !ctl.is_running(), "a halt that was asked for is final");
+        ctl.free(&mut rig.dma, true);
+        assert_eq!(rig.live(), 0);
+    }
+}
+
+#[test]
+fn xhci_gives_up_on_a_controller_that_keeps_failing() {
+    let mut rig = Rig::new(4, 2, false, 0);
+    let kbd = rig.dev(Kind::Keyboard, UsbSpeed::Low);
+    rig.plug(1, kbd);
+    let mut ctl = rig.start();
+    rig.hc.borrow_mut().mute = true;
+    // Only its reset halts it, which is no reason to give up sooner.
+    rig.hc.borrow_mut().stuck_run = true;
+    let mut turns = 0;
+    while ctl.is_running() {
+        rig.run(&mut ctl);
+        rig.pass(100 * MS);
+        turns += 1;
+        assert!(turns < 1000);
+    }
+    // One reset at the start, one for each stop and one for each restart.
+    let resets = 2 + 2 * super::MAX_RESTARTS;
+    assert_eq!(rig.hc.borrow().hc_resets, resets);
+    rig.pass(super::STABLE_NS);
+    assert_eq!(rig.run(&mut ctl), []);
+    assert_eq!(rig.hc.borrow().hc_resets, resets);
+    assert!(ctl.is_quiet());
     ctl.free(&mut rig.dma, true);
     assert_eq!(rig.live(), 0);
 }
@@ -2466,6 +2653,67 @@ fn xhci_interrupt_poll_discards_stale_events_and_preserves_stall() {
     ctl.free(&mut rig.dma, quiet);
     assert_eq!(rig.live(), 0);
     rig.no_faults();
+}
+
+#[test]
+fn xhci_polled_bulk_pipes_move_one_packet_and_dropped_endpoints_come_back() {
+    #[rustfmt::skip]
+    let cfg: Vec<u8> = vec![
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 2, 0xff, 0, 0, 0,
+        7, 5, 0x81, 2, 0, 2, 0,
+        7, 5, 0x02, 2, 0, 2, 0,
+    ];
+    let mut rig = Rig::new(2, 0, false, 0);
+    let dev = rig.custom_dev(UsbSpeed::High, cfg.clone());
+    rig.plug(1, dev);
+    let mut ctl = rig.start();
+    assert_eq!(rig.run(&mut ctl), []);
+    let slot = rig.slot_of(dev);
+    let idle = rig.live();
+    let eps = [0x81, 0x02].map(|address| (EndpointDesc { address, attributes: 2, max_packet: 512, interval: 0 }, None));
+    let mut data = [0; 512];
+    for round in 1..3 {
+        ctl.slot_cap(slot, &cfg, &mut rig.dma, &rig.clock, &mut |_| {}).unwrap().configure_endpoints(&eps).unwrap();
+        let packets = [&[round; 512][..], &[round; 9], &[]];
+        rig.hc.borrow_mut().devs[dev].bulk_in_queue.extend(packets.map(<[u8]>::to_vec));
+        assert_eq!(ctl.poll_interrupt_in(slot, 0x81, &mut data), Ok(None), "armed");
+        for packet in packets {
+            assert_eq!(ctl.poll_out(slot, 2, packet), Ok(None), "queued");
+            rig.run(&mut ctl);
+            assert_eq!(ctl.poll_out(slot, 2, packet), Ok(Some(packet.len())), "taken once");
+            assert_eq!(ctl.poll_interrupt_in(slot, 0x81, &mut data), Ok(Some(packet.len())));
+            assert_eq!(&data[..packet.len()], packet);
+        }
+        assert_eq!(rig.hc.borrow_mut().devs[dev].bulk_out_rx.drain(..).collect::<Vec<_>>(), packets[..2], "each packet reached the device once");
+        assert_eq!(ctl.poll_out(slot, 2, &[0; 513]), Err(Fault::InvalidArg));
+        assert_eq!(ctl.poll_out(slot, 0x81, &[]), Err(Fault::InvalidArg));
+        ctl.slot_cap(slot, &cfg, &mut rig.dma, &rig.clock, &mut |_| {}).unwrap().drop_endpoints().unwrap();
+        assert_eq!(ctl.poll_out(slot, 2, &[]), Err(Fault::InvalidArg), "no pipe is left");
+        assert_eq!(rig.live(), idle, "nor its memory");
+    }
+    assert_eq!(rig.hc.borrow().devs[dev].zlp_out_count, 2);
+    rig.no_faults();
+    let quiet = ctl.halt(&rig.clock);
+    ctl.free(&mut rig.dma, quiet);
+    assert_eq!(rig.live(), 0);
+}
+
+#[test]
+fn xhci_dropped_boot_keyboard_releases_its_keys_and_leaves_the_mouse() {
+    let (mut rig, mut ctl, kbd, mouse) = rig_with_held_keys();
+    let slot = rig.slot_of(kbd);
+    let mut out = Vec::new();
+    ctl.slot_cap(slot, &[], &mut rig.dma, &rig.clock, &mut |e| out.push(e)).unwrap().drop_endpoints().unwrap();
+    assert_eq!(out, [key(29, 0), key(30, 0), SYN]);
+    rig.report(mouse, &[0, 0, 0, 0]);
+    assert_eq!(rig.run(&mut ctl), [key(0x110, 0), SYN]);
+    let ep = EndpointDesc { address: 0x81, attributes: 3, max_packet: 8, interval: 10 };
+    ctl.slot_cap(slot, &[], &mut rig.dma, &rig.clock, &mut |_| {}).unwrap().configure_endpoints(&[(ep, None)]).expect("a client may take the endpoint");
+    rig.no_faults();
+    let quiet = ctl.halt(&rig.clock);
+    ctl.free(&mut rig.dma, quiet);
+    assert_eq!(rig.live(), 0);
 }
 
 #[test]
@@ -2785,7 +3033,40 @@ fn xhci_isoch_in_out_stream_underrun_missed_service_and_unplug() {
 }
 
 #[test]
-fn xhci_controller_size_under_16k_and_legacy_tests_unchanged() {
+fn xhci_start_without_memory_is_an_error_and_keeps_nothing() {
+    // Three chunks of scratchpads, their array, and the six buffers every controller has.
+    const PADS: u32 = 130;
+    const BUFFERS: usize = 3 + 1 + 6;
+    let mut rig = Rig::new(2, 1, true, PADS);
+    let tables = [
+        Layout::array::<Option<Device<MockBuf>>>(MAX_SLOTS),
+        Layout::array::<Option<IntIn<MockBuf>>>(MAX_INT_ENDPOINTS),
+        Layout::array::<Option<Pipe<MockBuf>>>(MAX_CLIENT_PIPES),
+        Layout::array::<MockBuf>(3),
+    ];
+    for table in tables.map(Result::unwrap) {
+        heap::REFUSED.set(Some(table));
+        let started = Controller::start(rig.mmio(), &mut rig.dma, &rig.clock);
+        heap::REFUSED.set(None);
+        assert_eq!(started.err(), Some(HalError::OutOfMemory), "without room for {table:?}");
+        assert!(rig.mem.borrow().bytes.is_empty(), "a DMA buffer was taken before {table:?}");
+    }
+    for budget in 0..BUFFERS {
+        rig.mem.borrow_mut().budget = Some(budget);
+        let started = Controller::start(rig.mmio(), &mut rig.dma, &rig.clock);
+        assert_eq!((started.err(), rig.live()), (Some(HalError::OutOfMemory), 0), "with {budget} DMA buffers");
+    }
+    rig.mem.borrow_mut().budget = Some(BUFFERS);
+    let mut ctl = rig.start();
+    assert_eq!(rig.live(), BUFFERS);
+    let quiet = ctl.halt(&rig.clock);
+    ctl.free(&mut rig.dma, quiet);
+    assert_eq!((quiet, rig.live()), (true, 0));
+    rig.no_faults();
+}
+
+#[test]
+fn xhci_controller_is_small_enough_to_move_on_a_kernel_stack() {
     // Mirror exact sizes of kernel's `Bar` (16B) and `KDmaBuf` (24B) from `kernel/src/dev/{xhci,mmio}.rs`.
     #[allow(dead_code)]
     struct KernelBar {
@@ -2824,16 +3105,8 @@ fn xhci_controller_size_under_16k_and_legacy_tests_unchanged() {
         fn free(&mut self, _: KernelDmaBuf) {}
     }
 
-    const KERNEL_CTL_SIZE: usize = core::mem::size_of::<Controller<KernelBar, KernelDma>>();
-    const _: () = assert!(KERNEL_CTL_SIZE <= 16 << 10);
-    assert!(
-        KERNEL_CTL_SIZE <= 13_824,
-        "Controller<KernelBar, KernelDma> size {} bytes exceeds 13.5 KiB target (16 KiB hard limit)",
-        KERNEL_CTL_SIZE
-    );
-    assert!(
-        core::mem::size_of::<Ctl>() <= 16 << 10,
-        "Controller<MockXhci, MockDma> size {} bytes exceeds 16 KiB",
-        core::mem::size_of::<Ctl>()
-    );
+    // Drivers move a controller by value on 64 KiB kernel stacks, where a compiler may keep a copy
+    // in each frame it passes.
+    let sizes = [core::mem::size_of::<Controller<KernelBar, KernelDma>>(), core::mem::size_of::<Ctl>()];
+    assert!(sizes.iter().all(|&size| size <= 2 << 10), "Controller sizes {sizes:?} exceed 2 KiB");
 }

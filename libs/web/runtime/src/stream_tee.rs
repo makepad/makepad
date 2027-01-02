@@ -103,7 +103,7 @@ fn forward_error(cx: &mut JsContext, holder: ObjId, reader: JsValue) -> JsResult
         let (current, branches, canceled, cancel) = with_tee(cx, holder, |t| (t.reader, t.branches, t.canceled, t.cancel))?;
         if current != arg(a, 1) { return Ok(JsValue::UNDEFINED); }
         for (sid, _) in branches { error_stream(cx, sid, arg(a, 2))?; }
-        if canceled != [true; 2] { cancel.settle(cx, Ok(JsValue::UNDEFINED))?; }
+        if canceled != [true; 2] { cancel.settle_stream(cx, Ok(JsValue::UNDEFINED))?; }
         Ok(JsValue::UNDEFINED)
     }, &[JsValue::from_obj(holder), reader]);
     transform::then(cx, closed, JsValue::UNDEFINED, failed)?;
@@ -186,7 +186,7 @@ fn deliver(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
             let e = thrown(e)?;
             for (sid, _) in branches { error_stream(cx, sid, e)?; }
             let result = cancel_stream(cx, source, e)?;
-            cancel.settle(cx, Ok(result))?;
+            cancel.settle_stream(cx, Ok(result))?;
             return Ok(JsValue::UNDEFINED);
         }
         let data = cx.vm.as_bytes_view(chunk).unwrap().to_vec();
@@ -252,7 +252,7 @@ pub(super) fn close_steps(cx: &mut JsContext, holder: ObjId, view: JsValue) -> J
             }
         }
     }
-    if canceled != [true; 2] { cancel.settle(cx, Ok(JsValue::UNDEFINED))?; }
+    if canceled != [true; 2] { cancel.settle_stream(cx, Ok(JsValue::UNDEFINED))?; }
     Ok(())
 }
 
@@ -278,7 +278,7 @@ fn cancel_branch(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVa
         let reasons = JsValue::from_obj(cx.vm.new_array(reasons.to_vec()));
         cx.root(reasons);
         let result = cancel_stream(cx, source, reasons)?;
-        cancel.settle(cx, Ok(result))?;
+        cancel.settle_stream(cx, Ok(result))?;
     }
     Ok(cancel.value())
 }

@@ -8,11 +8,11 @@
 mod queue;
 
 pub mod cache_target;
+mod cold_classify;
 
 include!("rt_abi.rs");
 
 use relax_backend::rir::{SplitUnwindInfo, UnwindInfo};
-use relax_codegen::patched::{OutlineBody, OutlinedPart};
 use relax_types::next_solver::TraitRef;
 use relax_types::instance::{Instance, InstanceKind, ShimKind};
 use relax_types::consts::GenericArg;
@@ -276,16 +276,14 @@ fn_atomic_flags! {
     F_ENTRY_REF = 1, is_entry_ref, set_entry_ref;
     /// a pipelined build is optimising / generating this slot off the unit (compile_split)
     F_INFLIGHT = 2, is_inflight, set_inflight;
-    /// Explicit trace/hint seed (spec_seed): use baseline even if its build starts after present;
+    /// Explicit trace/hint seed (PoolSeed::reserve): use baseline even if its build starts after present;
     /// its result built ahead never expires (note_spec_built).
     F_BASELINE_HINT = 3, is_baseline_hint, set_baseline_hint;
     /// a Relax core fn called by `// relax: hot` code: compiled like it (marked_hot)
     F_HOT_HINT = 4, is_hot_hint, set_hot_hint;
-    /// Cache tier for installs in a fork child, where no O2 queue is consulted.
-    F_CACHED_O2 = 5, is_cached_o2, set_cached_o2;
-    /// O3 code is installed (built or linked): O2 builds must not replace it
+    /// O3 code is installed (built or linked)
     F_O3 = 6, is_o3, set_o3;
-    /// An installed non-profiled O3 body that may still graduate through PGO.
+    /// its installed code is an on-request upgrade's O3 body (aot_opt.rs) or a pool's
     F_O3_BASELINE = 7, is_o3_baseline, set_o3_baseline, swap_o3_baseline;
     /// its installed code is baseline code (note_base) that has not kept running yet (base_running)
     F_BASE_CODE = 8, is_base_code, set_base_code, swap_base_code;
@@ -301,14 +299,15 @@ fn_atomic_flags! {
     F_RAN_BEFORE = 11, is_ran_before, set_ran_before;
     /// SPEC-V: its unverified-mode twin got code (a body whose callers ran unverified code)
     F_TWIN_RAN = 12, is_twin_ran, set_twin_ran, swap_twin_ran;
-    /// A live patch replaced its body (`set_patched`): its patch flag is set, so the copies inlined
-    /// before call the slot, and it is never inlined again (callee_attrs).
+    /// A live patch replaced its body (`mark_patched`): it is never inlined again (callee_attrs).
     F_PATCHED = 13, is_patched, set_patched, swap_patched;
     /// A mapped pool slot whose name stays in the page until the slot installs code
     /// (`Unit::name_pool_slots`). Cleared once, after the name is written.
     F_NAME_PENDING = 14, is_name_pending, set_name_pending;
     /// Inspect holds this slot at a particular tier or has installed edits.
     F_INSTRUMENTED = 15, is_instrumented, set_instrumented;
+    /// This run's samples found it hot: it is built in full (hot_promote.rs)
+    F_PROMOTED = 16, is_promoted, set_promoted;
 }
 
 fn_plain_flags! {
@@ -811,6 +810,8 @@ pub struct Unit {
     /// An auxiliary unit (the proc-macro world): never the runtime's unit while a program's is
     /// (`adopt_runtime_unit`).
     pub aux: bool,
+    /// Nothing has run in this unit yet, while an edit applies to it (`reload::apply_staged`).
+    pub(crate) unentered: bool,
     /// Cached `global_allocator_static_of(&self.prog, self.aux)` keyed by `(root_crate, defs_len)`.
     /// Bypassed whenever `crate::reload::program_edits() != 0`.
     global_allocator_cache: std::sync::Mutex<Option<(u32, usize, Option<DefId>)>>,
@@ -867,11 +868,8 @@ pub struct Unit {
     /// first query (a reload), kept current from then on; a run without a reload never builds it
     reload_slots: relax_session::sync::Mutex<Option<ReloadSlots>>,
     pub(crate) reload_rir: Option<std::collections::HashSet<u32>>,
-    /// A patch's builds (live sessions, gate.rs): per slot, the digest of the RIR its new code was
-    /// built from, noted at that code's install. The slot's own RIR may be gone by then (the RIR
-    /// sweep drops a compiled slot's between the build and the install), and a digest read from it
-    /// would name another build's anyway.
-    pub(crate) built_digests: std::collections::HashMap<u32, std::sync::Arc<crate::gate::CodeDigest>>,
+    /// A patch's builds, per slot, until their code installs.
+    pub(crate) built_digests: std::collections::HashMap<u32, PatchBuild>,
     pub(crate) reload_errors: std::collections::HashSet<u32>,
     pub(crate) reload_specs: std::collections::HashSet<u32>,
     /// the slots in flight (Fn::inflight)
@@ -882,7 +880,7 @@ pub struct Unit {
     pub consts: crate::fxhash::HashMap<(DefId, Vec<TyId>), u64>,
     /// hot reload: const -> the slots whose build read its value (folded into their code), so an
     /// edit of the const recompiles them (reload.rs)
-    pub const_readers: relax_session::sync::Mutex<crate::fxhash::HashMap<DefId, Vec<u32>>>,
+    pub const_readers: relax_session::sync::Mutex<ConstReaders>,
     /// per slot: the slots whose optimised RIR its RIR took in this run -- inlined bodies and
     /// callees answering nounwind true (a false answer assumes nothing of the body). Grows
     /// over rebuilds, never shrinks: code made from an earlier RIR names them too. The disk
@@ -925,6 +923,8 @@ pub struct Unit {
     site_ix: relax_session::sync::Mutex<crate::fxhash::HashMap<String, crate::fxhash::HashMap<(u32, u32), u64>>>,
     /// std's runtime-panic entry, scoped to this unit's program.
     panic_hook: std::sync::atomic::AtomicUsize,
+    /// a panic of this unit's program has begun to unwind (host_calls::unwind_hook)
+    pub(crate) unwind_seen: std::sync::atomic::AtomicBool,
     /// std's end of a panic of its program that a catch_unwind of rustc's ended (caller_panic_ended)
     payload_end: std::sync::atomic::AtomicUsize,
     /// std's default panic hook for this unit's program (relax_std_default_hook), 0 until asked
@@ -976,6 +976,9 @@ pub struct Unit {
     /// framed (coro_wake); empty outside coro_frame. Shared, as coro_busy: a lowering ahead on a
     /// helper thread stops at one (frame_missing).
     pub coro_waiting: relax_session::sync::Mutex<Vec<(TyId, Vec<TyId>)>>,
+    /// the frames running code has given coroutines, by their poll function's slot: a pool's code,
+    /// or a patch's that was rolled back (keep_coro_frame)
+    pub(crate) pool_frames: crate::fxhash::HashMap<u32, crate::cache::pool_symbols::CoroFrame>,
     /// slots queued for speculation whose code the disk cache has: their worker links it and
     /// skips the type check ahead (a warm run checked ~11k bodies ahead it never used)
     pub spec_cached: crate::conc::MemoMap<u32, ()>,
@@ -1109,6 +1112,8 @@ pub struct Unit {
     pub(crate) closure_owners: ClosureOwners,
     /// the end of this unit's last variable in the per-thread block (`tls_alloc`)
     pub tls_next: u32,
+    /// this unit's own thread-local layout (runtime.rs `TlsDomain`). None: it shares the process's
+    pub(crate) tls_layout: Option<TlsLayout>,
     /// the sandbox of the code this unit runs confined (sandbox.rs): its twins, thunk table,
     /// data image and arenas
     pub sandbox: crate::sandbox::State,
@@ -1123,7 +1128,6 @@ pub struct Unit {
     linked_copies: Vec<(Callee, u32)>,
     pub(crate) ident_lineages: crate::cache::IdentLineageRegistry,
     pub(crate) ident_def_index: Option<crate::cache::IdentDefIndex>,
-    linked_guards: Vec<(u32, u32)>,
     linked_kept: Vec<(u32, u32)>,
     has_copies: Vec<AtomicBool>,
     copy_index: CopyIndex,
@@ -1137,30 +1141,15 @@ pub struct Unit {
     kept_users: HashMap<u32, Vec<u32>>,
     /// O3 rebuilds per slot for that reason (bounded)
     retiers: HashMap<u32, u8>,
-    frequency_profiles: HashMap<u32, FrequencyProfile>,
     /// what the indirect calls of a slot's O3 build of unverified code were seen to call
     /// (devirt_record_unverified): for its verified rebuild
     devirt_unverified: HashMap<u32, (Vec<IcKey>, &'static [IndirectSiteIc])>,
-    pub(crate) hot_entry: u64,
     /// state the type checks ahead share with this unit (no owner thread call needed to reach it)
     pub front: std::sync::Arc<FrontShared>,
     /// Unique export namespace; unit addresses and function slots can be reused.
     pub wasm_export_id: usize,
     /// Instantiated const-fn bodies retained by the data evaluator at their declaration epoch.
     pub ctfe_fn_bodies: relax_session::sync::Mutex<crate::fxhash::HashMap<(DefId, Vec<TyId>), (u64, std::sync::Arc<Body>)>>,
-    /// tier-up builds in progress that are not run-ahead O3's stand-ins: run-ahead O3 gives way
-    /// to them, read without a lock (ahead_o3_busy_now)
-    pub(crate) tier_regular_active: std::sync::atomic::AtomicUsize,
-    /// the resident set run-ahead O3's threads last read, and when (wall ns): one read per
-    /// AHEAD_RSS_SAMPLE_NS for all of them (ahead_o3_resident)
-    pub(crate) ahead_rss_cached: AtomicU64,
-    pub(crate) ahead_rss_ns: AtomicU64,
-    /// when (wall ns) run-ahead O3 last looked at the foreground's processor time
-    /// (ahead_o3_foreground_busy)
-    pub(crate) ahead_fg_checked_ns: AtomicU64,
-    /// (tests) times a batch of stand-ins took the code tables' write lock (ahead_o3_keep_batch)
-    #[cfg(test)]
-    pub(crate) ahead_code_write_locks: std::sync::atomic::AtomicUsize,
 
     /// this unit's own address (boxed): shared lowering reaches the unit-changing paths
     /// (constant evaluation) through it on the owner thread, as the runtime does through UNIT
@@ -1223,8 +1212,8 @@ pub(crate) fn cached_domain_base() -> u64 {
     if b == 0 { 0 } else { unsafe { *(b as *const u64) } }
 }
 
-/// The OS key holding each thread's block (one per process).
-fn tls_key() -> u64 {
+/// The OS key holding each thread's block (one per process; `claim_tls_key` makes it early).
+pub(crate) fn tls_key() -> u64 {
     let k = TLS_KEY.load(Ordering::Acquire);
     if k != u64::MAX {
         return k;
@@ -1322,7 +1311,7 @@ pub static ORDER_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 pub static ORDER_PRESENT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The position in that order of the first install after the first present: from there on, an
-/// install no call reached (first_by_call: a seeded or speculative install, a worker's link
+/// install no call reached (first_by_call: a speculative install, a worker's link
 /// ahead) is not a startup slot (startup_set_called), however long the window stays open.
 static ORDER_AT_PRESENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
@@ -1333,12 +1322,6 @@ static PRELINKED_ORDER: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic
 /// The counted slots this run's startup image installed ahead of any call (prelink_startup).
 static PRELINKED_AHEAD: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
 
-/// The slots the seed walk installed ahead from the manifest's startup part (spec_seed_manifest):
-/// judged by their calls as the image's slots are (take_not_called, prelinked_not_called), but
-/// not kept in the next image by the union of recent startups (prelinked_ahead): a slot seeded
-/// that no call reached is no startup slot, and never joins an image.
-static SEEDED: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
-
 /// The slots a walk of the whole program found without code (note_walked) and those the running code
 /// snapshot linked as its margin (note_margin): that they have code says nothing of what runs
 /// (prelinked_not_called).
@@ -1347,40 +1330,6 @@ static WALKED: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex
 /// How many slots the next image of an embedded run takes at most only because its code calls them
 /// (add_called): an image is built in memory, and a call to a slot left out waits for the front.
 pub static MARGIN_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-
-/// Those of them and of the seeded ones no call had reached when the startup image's window
-/// closed (taken by the next tick, or by the manifest's first write when no tick took it):
-/// startup_set_called.
-static NOT_CALLED_AT_PRESENT: relax_session::sync::Mutex<Option<Vec<u32>>> = relax_session::sync::Mutex::new(None);
-
-/// How many of NOT_CALLED_AT_PRESENT are the image's own (the first ones): not_called_at_present.
-static NOT_CALLED_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-static NOT_CALLED_TAKEN: AtomicBool = AtomicBool::new(false);
-
-// The installer's own counters: the verbose [installahead] line at the run's end.
-static INSTALL_AHEAD_ENABLED: AtomicBool = AtomicBool::new(false);
-
-static INSTALL_AHEAD_INSTALLED: AtomicU64 = AtomicU64::new(0);
-
-/// of them, from the manifest's startup part before the window closed (SEEDED)
-static INSTALL_AHEAD_STARTUP: AtomicU64 = AtomicU64::new(0);
-
-static INSTALL_AHEAD_SKIPPED: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_BAILS: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_LAZY: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_BATCHES: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_MAIN_YIELDS: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_INDEX: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_FIRST_MAIN: AtomicU64 = AtomicU64::new(u64::MAX);
-static INSTALL_AHEAD_OWNER_NS: AtomicU64 = AtomicU64::new(0);
-static INSTALL_AHEAD_CPU_NS: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    /// Explicit scope of a manifest install, including links reached recursively from it. The
-    /// tail already names the callees; this scope must not seed a second speculation walk.
-    static INSTALLING_MANIFEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 /// O3 jobs that panicked outside their build's recovery (slot left at O1)
 pub static TIER1_PANICS: AtomicU64 = AtomicU64::new(0);
@@ -1882,15 +1831,16 @@ fn rt_names() -> &'static [String] {
     NAMES.get_or_init(|| crate::zone_alloc::kept_with(|| std::env::var("RELAX_RT_THREADS").map(|v| v.split(',').filter(|n| !n.is_empty()).map(|n| n.to_string()).collect()).unwrap_or_default()))
 }
 
-/// RELAX_TEST_COMPILE_PANIC=<name part>: the owner panics while it finishes the lazy compile
-/// of a fn whose name contains it (tools/run/fixture/compile_panic.sh: a native panic in the
-/// compile a JIT call started reaches rt_compile, which must not unwind into JIT frames).
+/// RELAX_TEST_COMPILE_PANIC=<name part>: the owner panics while it finishes the lazy or the
+/// speculative compile of a fn whose name contains it, and its first O3 build panics as it starts
+/// (tools/run/fixture/compile_panic.sh: a native panic in the compile a JIT call started reaches
+/// rt_compile, which must not unwind into JIT frames).
 /// RELAX_TEST_HOT_BUILD_ERROR=<name part>: in a process a live edit ran in, the build of a fn
 /// whose name contains it fails with an internal compiler error, as a closure whose owner's body
 /// is gone does (tools/run/fixture/hot_fail.py).
-/// RELAX_TEST_REPLACEMENT_BUILD_ERROR=<name part>: in a restarted run (no edit in it), the
-/// build of such a fn fails the same way: the JIT's error in the restart's own run
-/// (tools/run/fixture/hot_fail.py).
+/// RELAX_TEST_REPLACEMENT_BUILD_ERROR=<name part>: in a restarted run (no edit in it) and the
+/// precompile pass before it, the build of such a fn fails the same way: the JIT's error in the
+/// restart's own run (tools/run/fixture/hot_fail.py).
 unsafe fn test_hot_build_error(up: *mut Unit, id: u32) -> Result<(), String> {
     static WANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static WANT_REPLACEMENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1900,7 +1850,8 @@ unsafe fn test_hot_build_error(up: *mut Unit, id: u32) -> Result<(), String> {
         }
     }
     if let Some(w) = WANT_REPLACEMENT.get_or_init(|| std::env::var("RELAX_TEST_REPLACEMENT_BUILD_ERROR").ok().filter(|w| !w.is_empty())) {
-        if (&*up).fns[id as usize].name().contains(w.as_str()) && !crate::hot_failure::edit_ran() && crate::hot_failure::replacement() {
+        if (&*up).fns[id as usize].name().contains(w.as_str()) && !crate::hot_failure::edit_ran()
+            && (crate::hot_failure::replacement() || crate::run_end::run_input("RELAX_JIT_RECOVERY").is_some()) {
             return Err(format!("internal compiler error: RELAX_TEST_REPLACEMENT_BUILD_ERROR: forced for `{w}`"));
         }
     }
@@ -2103,8 +2054,8 @@ fn code_sig(id: u32, f: &relax_backend::rir::Func, code: &[u8], alloc: u64, o3: 
             None => d,
         };
         if let Some(w) = dump_canon() {
-            if f.name.ends_with(w) {
-                eprintln!("== CANON {}\n{}", f.name, d);
+            if f.name().ends_with(w) {
+                eprintln!("== CANON {}\n{}", f.name(), d);
             }
         }
         let b = d.as_bytes();
@@ -2128,11 +2079,11 @@ fn code_sig(id: u32, f: &relax_backend::rir::Func, code: &[u8], alloc: u64, o3: 
         }
         let mut name = match crate::syms::unit() {
             Some(u) => sig_name(u, id),
-            None => f.name.clone(),
+            None => f.name().to_string(),
         };
         if o3 {
             name.push_str(" [O3]");
-        } else if f.baseline {
+        } else if f.baseline() {
             name.push_str(" [baseline]");
         }
         // RELAX_CODE_SIG_DIR=<dir>: each signed RIR too, as <dir>/<name hash>-<RIR hash>.rir (first line
@@ -2171,16 +2122,6 @@ thread_local! {
 }
 
 thread_local! {
-    /// this thread builds O2 code (o2_thread)
-    static O2_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// ... before the first present: from RIR that exists, no front ends under the lock
-    static O2_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// O2 slots built from snapshots (or skipped) before the first present: built in full after it
-static O2_LATER: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
-
-thread_local! {
     /// a wasm export's shipping build on this thread (export_rir): normal RIR is built as O1 builds
     /// without O3 (`Func::full`: the whole O1 pipeline, Relax core's helpers inlined everywhere),
     /// its inline candidates too -- an AOT build, not a tier below a JIT's O3
@@ -2205,116 +2146,7 @@ fn o1_inline_limits(options: &crate::options::Options, caller: &str) -> relax_co
     crate::wasm_export::o1_inline_limits(lim, "RELAX_O1_INLINE", None)
 }
 
-/// slots ever queued (each is built once; live patches rebuild through the usual paths)
-static O2_SEEN: relax_session::sync::Mutex<Option<std::collections::HashSet<(usize, u32)>>> = relax_session::sync::Mutex::new(None);
-
-/// O2 builds installed, their worker CPU ns (front + back end), dropped builds, the main
-/// thread's unit-lock wait ns while the O2 worker held it, and the number of such waits
-pub static O2_STATS: [AtomicU64; 5] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-pub static O2_DROPS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-static O2_NOOPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// O2 builds begun: the O2 worker's jobs (one requeued while a lazy compile of its slot runs counts
-/// again) and prebuild_callees' builds
-static O2_TAKEN: AtomicU64 = AtomicU64::new(0);
-
-/// O2 takes dropped by take_prefronted, by cause (TD_*), and for failed fronts by AF_* reason
-/// (own slot, a candidate's)
-static O2_TAKE_DROPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-static O2_FRONT_FAILS: [[AtomicU64; 15]; 2] = [[const { AtomicU64::new(0) }; 15], [const { AtomicU64::new(0) }; 15]];
-
-fn o2_trace() -> bool {
-    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("RELAX_O2_TRACE").is_some())
-}
-
-/// O2 builds cancelled or not started because the slot went on to its counted or O3 build
-static O2_SUPERSEDED: AtomicU64 = AtomicU64::new(0);
-
-static OFFERED: std::sync::OnceLock<relax_session::sync::Mutex<std::collections::HashSet<(usize, u32)>>> = std::sync::OnceLock::new();
-static BASE: relax_session::sync::Mutex<BaseSlots> = relax_session::sync::Mutex::new(BaseSlots { released: false, hit: Vec::new(), twins: Vec::new() });
-
-/// baseline slots whose cost check found them running but under the threshold (rt_hot, no unit lock): their
-/// O2 builds, queued by the first O3 worker (drain_slow_base)
-static SLOW_BASE: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
-/// Hot loops request stub materialization from the owner without blocking the program thread.
-static PENDING_STUB_ARMS: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
-
-
-// (counted code goes only with an install, a patch or a reclaim: none since the last look, no
-// owner request)
-static FORGET_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// The first O3 worker's poll (no lock held): SLOW_BASE's O2 builds, and (at most once a second)
-/// the parked counting entries whose counted code is gone.
-fn drain_slow_base() {
-    static LAST_FORGET: AtomicU64 = AtomicU64::new(0);
-    let ids = std::mem::take(&mut *SLOW_BASE.lock().unwrap_or_else(|e| e.into_inner()));
-    let now = wall_ns();
-    let code = COMPILED_FNS.load(Ordering::Relaxed) + TIER1_INSTALLS.load(Ordering::Relaxed) + PATCH_EPOCH.load(Ordering::Relaxed) + reclaim_generation();
-    let forget = now.saturating_sub(LAST_FORGET.load(Ordering::Relaxed)) >= PGO_WORK_NS
-        && FORGET_SEEN.load(Ordering::Relaxed) != code
-        && COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.parked);
-    if forget {
-        FORGET_SEEN.store(code, Ordering::Relaxed);
-    }
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    let twins = !TWIN_PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    if ids.is_empty() && !forget && !twins || up.is_null() {
-        return;
-    }
-    if forget {
-        LAST_FORGET.store(now, Ordering::Relaxed);
-    }
-    owner::publish(|| unsafe {
-        for id in ids {
-            if (id as usize) < (&*up).fns.len() {
-                base_running(up, id);
-            }
-        }
-        if forget {
-            pgo_forget(&*up);
-        }
-        if twins {
-            drain_twin_pending(up);
-        }
-    });
-}
-
-fn settle_div() -> u64 {
-    static D: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *D.get_or_init(|| std::env::var("RELAX_SETTLE_DIV").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n > 0).unwrap_or(128))
-}
-
-fn settle_trace() -> bool {
-    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("RELAX_SETTLE_TRACE").is_some()) || crate::run::VERBOSE.load(Ordering::Relaxed)
-}
-
-/// slots whose tier decision is final (T_FINAL) now
-static FINAL_SLOTS: AtomicU64 = AtomicU64::new(0);
-
-/// (trace) the settle's O2 builds by the slot's stored entry: no key, no entry, baseline, O1, O2, O3
-static SETTLE_ENTRY_RANKS: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-static SETTLE_TIER: relax_session::sync::Mutex<SettleTier> = relax_session::sync::Mutex::new(SettleTier { seen: [u64::MAX; 2], at_final: [0; 2], quiet_since: 0, window_at: 0, final_at: 0, rounds: 0, epoch: 0 });
-
-/// Verified O1 rebuilds (o1v): slots whose cache entry is to become verified O1 code, served by
-/// the O2 worker after its O2 work and only after the first present: (unit, slot)
-/// slots ever queued for a verified O1 rebuild (each once)
-static O1V_SEEN: relax_session::sync::Mutex<Option<std::collections::HashSet<(usize, u32)>>> = relax_session::sync::Mutex::new(None);
-
-/// The cache keeps the session's final verified code: slot `id` gets a verified O1 build in the
-/// background whose code replaces its entry when that is below O1 (record_o1_verified) --
-/// `inlined` false: its SPEC-V verdict came clean after its code was built (that code is the
-/// unverified lowering: baseline, calls to twins; cached callers kept calling the twins on every
-/// warm launch); true: O3 inlined it and it has no standalone code (warm launches whose lower-tier
-/// callers call it compiled it). Once per slot; owner thread (a unit call).
-/// Slots queued for a standalone entry (o1v_enqueue `inlined`): they have no code of their own, so
-/// any entry (a stored one, or one recorded since) is all they need
-static O1V_STANDALONE: relax_session::sync::Mutex<Option<std::collections::HashSet<(usize, u32)>>> = relax_session::sync::Mutex::new(None);
+static BASE: relax_session::sync::Mutex<BaseSlots> = relax_session::sync::Mutex::new(BaseSlots { released: false, twins: Vec::new() });
 
 crate::memo_local! {
     /// CPU time of the builds nested in each running build of this thread (innermost last):
@@ -2323,6 +2155,11 @@ crate::memo_local! {
     /// slots this thread is building (begin_build .. end_build), innermost last, with their unit
     /// (its address: an auxiliary unit's slot numbers are its own)
     static BUILD_STACK: std::cell::RefCell<Vec<(usize, u32)>>;
+}
+
+thread_local! {
+    /// The builds open when an Unread scope began: none of them reads what it evaluates.
+    static UNREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -2383,45 +2220,6 @@ thread_local! {
     static BUILD_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-static AHEAD_O3_ON: AtomicBool = AtomicBool::new(false);
-
-/// queued, stand-ins built, linked from the disk cache for a first call, pauses for memory, times
-/// it gave way, first calls that ran a stand-in
-static AHEAD_O3_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-static AHEAD_O3: relax_session::sync::Mutex<Option<AheadO3>> = relax_session::sync::Mutex::new(None);
-
-/// The one load monitor of all run-ahead O3 threads, and what it last said.
-static AHEAD_O3_LOAD: relax_session::sync::Mutex<Option<AheadLoad>> = relax_session::sync::Mutex::new(None);
-
-static AHEAD_O3_FG_BUSY: AtomicBool = AtomicBool::new(true);
-
-/// The OS ids of run-ahead O3's threads.
-static AHEAD_O3_TIDS: relax_session::sync::Mutex<Vec<u64>> = relax_session::sync::Mutex::new(Vec::new());
-
-thread_local! {
-    /// compile_tier1 on this thread builds a stand-in (ahead_o3_item)
-    static STANDIN_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Builds of run-ahead O3 in progress (counted among the tier-ups being built).
-static AHEAD_O3_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Items run-ahead O3's threads are on.
-static AHEAD_O3_WORKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// One thread scans for candidates at a time.
-static AHEAD_O3_SCANNING: AtomicBool = AtomicBool::new(false);
-
-/// Before this (wall_ns) there is no scan: a whole pass over the slots found nothing to queue.
-static AHEAD_O3_NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
-
-/// The threads are giving way (one stretch of it counts once).
-static AHEAD_O3_GAVE_WAY: AtomicBool = AtomicBool::new(false);
-
-/// When the threads started (wall_ns).
-static AHEAD_O3_SINCE: AtomicU64 = AtomicU64::new(0);
-
 /// Over the O3 builds: sites with a record, sites rewritten, guarded arms, targets dropped (no
 /// thunk, or no inlinable body of the call's signature), sites too spread over targets to guard.
 static DEVIRT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -2449,11 +2247,11 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
     let _census_opt = relax_codegen::exec_census::phase(4);
     let Prep { func, cfg, callees, ro, relayout, name, deferred, facts } = prep;
     debug_assert!(deferred.is_empty());
-    if func.baseline {
+    if func.baseline() {
         let mut func = func;
         if !facts.is_empty() {
             relax_codegen::opt::demote_invokes(&mut func, &|c| facts.iter().any(|x| x.0 == c && x.1));
-            func.nounwind_inputs = facts;
+            func.aux_mut().nounwind_inputs = facts;
         }
         let mut inlined = Vec::new();
         if cfg.inline && !callees.is_empty() {
@@ -2487,7 +2285,7 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
         if cfg.inline {
             let get = |c: u32| -> Option<(*const relax_backend::rir::Func, u8)> { callees.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const relax_backend::rir::Func, x.2)) };
             let ti = relax_backend::stats::pass_clock();
-            inlined = relax_codegen::opt::inline_calls(options, func, id, &get, nounwind, &o1_inline_limits(options, &func.name));
+            inlined = relax_codegen::opt::inline_calls(options, func, id, &get, nounwind, &o1_inline_limits(options, &func.name()));
             relax_backend::stats::pass_time(5, ti);
         }
         static HIST_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2495,7 +2293,7 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
             capture = Some(func.clone());
         }
         let t_dbg = if *HIST_ON.get_or_init(|| std::env::var_os("RELAX_OPT_HIST").is_some()) { cpu_ns() } else { 0 };
-        let full = !TIER1_ENABLED.load(Ordering::Relaxed) || func.full;
+        let full = !TIER1_ENABLED.load(Ordering::Relaxed) || func.full();
         opt_pipeline(options, func, ro, &cfg, relayout, full, nounwind);
         if t_dbg != 0 {
             let n: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
@@ -2519,16 +2317,17 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
     let mut result = result;
     if let Ok((optimized, _)) = &mut result {
         for &(c, v) in &facts {
-            match optimized.nounwind_inputs.iter_mut().find(|x| x.0 == c) {
+            match optimized.aux_mut().nounwind_inputs.iter_mut().find(|x| x.0 == c) {
                 Some(x) => x.1 |= v,
-                None => optimized.nounwind_inputs.push((c, v)),
+                None => optimized.aux_mut().nounwind_inputs.push((c, v)),
             }
         }
-        optimized.nounwind_inputs.sort_unstable();
+        if let Some(a) = optimized.aux_if() { a.nounwind_inputs.sort_unstable(); }
         note_provisional_candidates(optimized, &callees);
     }
     if let (Some(mut input), Ok((optimized, _))) = (capture, &result) {
-        input.nounwind_inputs = optimized.nounwind_inputs.clone();
+        let facts = &optimized.aux().nounwind_inputs;
+        if let Some(a) = input.aux_for(!facts.is_empty()) { a.nounwind_inputs = facts.clone(); }
         BENCH_CAPTURE.lock().unwrap().push((input, cfg, ro, relayout));
     }
     result
@@ -2745,23 +2544,16 @@ static INLINE_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The O3 optimisation of a function (backend lane): `func` is a copy of its O1
 /// RIR, `get` gives the callees' RIR (snapshot). Returns the inlined callees.
-fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::rir::Func, id: u32, name: &str, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)], get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, nounwind: &dyn Fn(u32) -> bool, frequencies: &mut dyn FnMut(usize, &relax_backend::rir::Func) -> Option<Vec<f32>>, hot: bool, outline: OutlineRequest<'_>, rule_tally: &mut [u32; relax_codegen::opt::RULE_NAMES.len()]) -> Vec<(u32, usize)> {
-    tier1_optimize_body(options, func, id, name, snap, get, single, ro, cfg, nounwind, frequencies, hot, outline, rule_tally, &INLINE_STATS)
+fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::rir::Func, id: u32, name: &str, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)], get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, nounwind: &dyn Fn(u32) -> bool, frequencies: &mut dyn FnMut(usize, &relax_backend::rir::Func) -> Option<Vec<f32>>, hot: bool, rule_tally: &mut [u32; relax_codegen::opt::RULE_NAMES.len()]) -> Vec<(u32, usize)> {
+    tier1_optimize_body(options, func, id, name, snap, get, single, ro, cfg, nounwind, frequencies, hot, rule_tally, &INLINE_STATS)
 }
 
-/// The stamps of the last two bodies seen per slot (its body and its counted copy), by address:
+/// The stamps of the last two bodies seen per slot (its body and a copy), by address:
 /// the `Weak` keeps the address from naming another body, and a body with a `Weak` is never
 /// changed in place.
 static BODY_STAMPS: std::sync::LazyLock<relax_session::sync::Mutex<StampMemo>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
 
-/// Each snapshot callee's last counted copy: (the body it was made from, the body with the
-/// profile's counts on its blocks).
-static COUNTED_COPIES: std::sync::LazyLock<relax_session::sync::Mutex<CountedCopies>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
-
 static PREP_SHARED: PrepSharedCache = PrepSharedCache::new();
-
-#[cfg(test)]
-mod ahead_o3_tests;
 
 #[cfg(test)]
 mod devirt_tests;
@@ -2771,9 +2563,6 @@ mod flat_nocapture_tests;
 
 #[cfg(test)]
 mod inline_bodies_tests;
-
-#[cfg(test)]
-mod pgo_xcrate_tests;
 
 #[cfg(test)]
 mod ip_summary_tests;
@@ -2787,7 +2576,7 @@ pub(crate) fn sample_periods() -> &'static [u64] {
         std::env::var("RELAX_SAMPLE_MS").ok().and_then(|s| {
             s.split(',').map(|v| v.trim().parse::<u64>().ok()
                 .filter(|v| (1..=1000).contains(v))).collect::<Option<Vec<_>>>()
-        }).filter(|v| !v.is_empty()).unwrap_or_else(|| vec![SAMPLE_MS])
+        }).filter(|v| !v.is_empty()).unwrap_or_else(|| vec![if samples_wanted() { SAMPLE_MS } else { hot_promote::LOOK_MS }])
     })
 }
 
@@ -2799,23 +2588,19 @@ static SAMPLED: relax_session::sync::Mutex<Vec<(u64, u32, os::sample::Handle)>> 
 
 static SAMPLER: std::sync::Once = std::sync::Once::new();
 
-/// The CPU sampler runs for a profile (RELAX_PROFILE) and for a wasm export's run (its
-/// samples pick the shipping O3 set: wasm_export::sampled_hot).
-/// Both settings are read once per process, so concurrent first readers cache the same answer.
+/// Somebody reads the samples: a profile or a wasm export's run. The environment says so, once per
+/// process.
+fn samples_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| profile_path().is_some() || crate::wasm_export::enabled())
+}
+
+/// The CPU sampler runs for a profile (RELAX_PROFILE), for a wasm export's run (its
+/// samples pick the shipping O3 set: wasm_export::sampled_hot) and, seldom, for a live run's
+/// promotions (hot_promote.rs), which each run of the process decides for itself.
 #[inline]
 fn sampling_on() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    const OFF: u8 = 1;
-    const ON: u8 = 2;
-    match STATE.load(Ordering::Relaxed) {
-        OFF => false,
-        ON => true,
-        _ => {
-            let on = profile_path().is_some() || crate::wasm_export::enabled();
-            STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
-            on
-        }
-    }
+    samples_wanted() || hot_promote::on()
 }
 
 fn sample_trace() -> bool {
@@ -2896,9 +2681,7 @@ fn o3_progress_write(last: &mut std::time::Instant) -> bool {
         return false;
     }
     *last = std::time::Instant::now();
-    // (PGO: slots in their counting window are O3 builds to come)
-    let pending = queue::counts()[2] + TIER_ACTIVE.lock().map_or(0, |a| a.len()) + usize::from(startup_holds_tier1())
-        + COUNTING.lock().map_or(0, |c| c.iter().filter(|e| !e.parked).count());
+    let pending = queue::counts()[queue::O3] + TIER_ACTIVE.lock().map_or(0, |a| a.len()) + usize::from(startup_holds_tier1());
     let line = format!("{} {}\n", pending, TIER1_INSTALLS.load(Ordering::Relaxed));
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if *written == line {
@@ -2931,14 +2714,6 @@ static TRACE_BUILDS: relax_session::sync::Mutex<std::collections::BTreeMap<u32, 
 pub(crate) static TIER1_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static TIER_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TRAMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-
-/// RELAX_LOOP_COUNTERS=0: no back-edge counters (loops in rarely entered functions stay at
-/// their first tier; A/B)
-fn loops_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RELAX_LOOP_COUNTERS").map_or(true, |v| v != "0"))
-}
 
 #[cfg(test)]
 mod tier_cost_tests;
@@ -2964,23 +2739,8 @@ pub(crate) unsafe fn clear_runtime_unit_for_test(expected: *mut Unit) {
 // used as the settle pin. The unit lock alone does not cover off-lock O3 work.
 static TIER_ACTIVE: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
 
-/// queued O3 builds: (slot, why: Q_*, queued at wall_ns, rate at enqueue: cost units per second, or a
-/// counted window's RIR instructions per second for Q_PROFILED). The workers' ordered
-/// set (OWNERARCH.DESIGN.md §5.3): program threads never take it -- a count stub (rt_hot) pushes
-/// onto TIER_INBOX, which the common queue drains before selecting work.
-/// rt_hot's queue (rule I-CALL: atomics only): a Treiber stack of slots through their tier records'
-/// link words; the T_COUNTING -> T_QUEUED CAS puts a slot in it at most once.
-static TIER_INBOX: crate::lockfree::IdStack = crate::lockfree::IdStack::new();
-/// Monotonic even generator (`>= T_TRANSIENT_MIN`) for unique off-owner transient tokens in
-/// `tier_rec[3]` (even: queue/recount, odd `| 1`: unfinal). Eliminates ABA across live patches.
-static TIER_TOK: AtomicU64 = AtomicU64::new(T_TRANSIENT_MIN);
-
 /// Queue activity generation, sampled by periodic housekeeping to detect idle work.
 static TIER_GEN: AtomicU64 = AtomicU64::new(0);
-
-/// SPEC-V: slots just queued hot (drain_tier_inbox) whose code is unverified or a twin's; a pool
-/// worker asks for their verdicts (prioritize_hot_verdicts).
-static HOT_VERDICTS: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
 
 fn prep_verify() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3002,7 +2762,23 @@ fn tier1_trace() -> bool {
     *T.get_or_init(|| std::env::var_os("RELAX_O3_TRACE").is_some())
 }
 
-static AWAIT_VERDICT: relax_session::sync::Mutex<Vec<(u32, Await)>> = relax_session::sync::Mutex::new(Vec::new());
+/// The settle sweeps running (LiveJitSnapshot::settle_active)
+pub(crate) static SETTLE_SWEEP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct SettleSweepGuard;
+
+impl SettleSweepGuard {
+    pub(crate) fn enter() -> Self {
+        SETTLE_SWEEP_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SettleSweepGuard {
+    fn drop(&mut self) { SETTLE_SWEEP_ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+}
+
+static AWAIT_VERDICT: relax_session::sync::Mutex<Vec<(u32, u8)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// the verdict/patch state the last sweep saw (a new waiting promotion resets it)
 static SWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3017,50 +2793,19 @@ thread_local! {
 /// SPEC-V repro hook: every fn body's verdict reads as pending while held (no stored verdict
 /// either), so the code built meanwhile is unverified code calling twins; the release is one verdict
 /// change for all of them at once (the next sweep looks at every flagged slot). 0 off, 1 held
-/// (tests), 2 `RELAX_SPECV_HOLD=<ms>`: held until <ms> after the first present.
+/// (tests), 2 `RELAX_SPECV_HOLD=<ms>`: held until <ms> after the first present, or `RELAX_SPECV_HOLD=<file>`:
+/// until the file is gone.
 pub(crate) static SPECV_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// releases of SPECV_HOLD so far (part of the sweep's state: a release makes a full sweep)
 pub(crate) static SPECV_RELEASES: AtomicU64 = AtomicU64::new(0);
 
-fn specv_hold_ms() -> Option<u64> {
-    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("RELAX_SPECV_HOLD").ok().and_then(|v| v.parse().ok()))
+enum SpecvHold { Ms(u64), File(String) }
+
+fn specv_hold() -> Option<&'static SpecvHold> {
+    static HOLD: std::sync::OnceLock<Option<SpecvHold>> = std::sync::OnceLock::new();
+    HOLD.get_or_init(|| std::env::var("RELAX_SPECV_HOLD").ok().map(|v| v.parse().map_or_else(|_| SpecvHold::File(v), SpecvHold::Ms))).as_ref()
 }
-
-/// verified O1 rebuilds that met held verdicts (o1v_begin): queued again at the release
-static O1V_HELD: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
-
-/// Provisional bodies (Func::pending) waiting for their completion build: (unit, slot, its pending
-/// slots) -- kept here, as the slot's RIR may be dropped meanwhile (its code and entry stay
-/// provisional). Only bodies this session built: a provisional entry linked from the cache is
-/// valid code for its recorded inputs and starts nothing.
-static PROVISIONAL: relax_session::sync::Mutex<Vec<(usize, u32, Vec<u32>)>> = relax_session::sync::Mutex::new(Vec::new());
-
-/// (verbose run summary) provisional bodies stored, their completion builds queued, the
-/// provisional bodies replaced by a complete one, preparations that left out slots whose fronts a
-/// take could not make, fact answers from a body not complete, and completion builds discarded
-/// (they came out provisional again)
-pub static PROVISIONAL_COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// (verbose run summary) the pending slots of the discarded completion builds, by the slot's
-/// state then (pend_why): PEND_WHY_NAMES
-static PEND_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// Completion builds queued and not finished: (unit, slot). o2_finish discards one that comes
-/// out provisional again.
-static COMPLETING: relax_session::sync::Mutex<Option<std::collections::HashSet<(usize, u32)>>> = relax_session::sync::Mutex::new(None);
-
-/// Slots whose code was linked from a provisional entry (cache.rs TIER_PROVISIONAL): (unit,
-/// slot) -> its level (baseline 0, O1 1, O2 2).
-static LINKED_PROVISIONAL: relax_session::sync::Mutex<Option<HashMap<(usize, u32), u8>>> = relax_session::sync::Mutex::new(None);
-
-/// (verbose run summary) builds started for slots linked from a provisional entry: verified O1
-/// rebuilds (other than the completion of a body this session built) of baseline code (an
-/// unverified lowering's: SPEC-V's rebuild once its verdict is in) and of code at O1 or above,
-/// O2 builds over O2 code, and O2 builds over lower code (tier-ups of a hot slot, as complete
-/// code gets them). The second and third are builds the provisional flag would start: none.
-static LINKED_PROVISIONAL_BUILDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// SPEC-V: the verdicts moved (or a patch landed): flagged slots whose verdict is clean become
 /// verified, and the promotions that waited for them run. A no-op until `lazy::RECORDED` or the patch
@@ -3100,9 +2845,6 @@ pub(crate) static TWIN_BASE_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) static TWIN_BASE_STORED: AtomicU64 = AtomicU64::new(0);
 
-/// SPEC-V: bases of O3 twins waiting for their O2 install, then queued for O3 (twin_base_build)
-static TWIN_O3_BASES: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
-
 /// RELAX_SPECV_TRACE=1: SPEC-V verdict sweeps (slots turning verified) and twins tiering up,
 /// with the callers whose lowering still calls them.
 pub(crate) fn specv_trace() -> bool {
@@ -3130,20 +2872,6 @@ static UNVERIFIED_IN: relax_session::sync::Mutex<Vec<(usize, u32, u32)>> = relax
 /// SPEC-V: unverified callers of hot twins: lowered again once their verdict is clean (sweep_verdicts)
 static TWIN_AWAIT: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
 
-/// SPEC-V: callers of hot twins seen at run time (rt_loop_hot's frame walk), for the first O3 worker's
-/// poll (drain_slow_base)
-static TWIN_PENDING: relax_session::sync::Mutex<Vec<(usize, u32)>> = relax_session::sync::Mutex::new(Vec::new());
-
-/// Stored decisions the periodic look recounted, reopened (queued for O3) and made final again
-static RECOUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// O3 queue entries that left at their pick: their code no longer ran at the threshold's rate
-/// (o3_pick_cold)
-pub static TIER_LEFT: AtomicU64 = AtomicU64::new(0);
-
-/// TIER_LEFT by what left: [0] to be counted again, [1] a loop gone cold, [2] counted code gone cold
-static TIER_LEFT_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
 /// (unit, slot) -> the bail_stamp of its last O3 take that gave way, whether it waits for that to
 /// move (rearm_bailed), and whether that was said (once a run)
 static BAILED: relax_session::sync::Mutex<Option<HashMap<(usize, u32), ([u64; 3], bool, bool)>>> = relax_session::sync::Mutex::new(None);
@@ -3155,6 +2883,10 @@ static BAILED_WAITING: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TAKE_GIVES_WAY: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// (tests) the slot whose O3 build records its indirect calls' targets, as an unverified build does
+#[cfg(test)]
+pub(crate) static DEVIRT_RECORDS: AtomicU32 = AtomicU32::new(u32::MAX);
+
 /// (tests) the slot whose O3 take meets a patch: the patch epoch moves once its code is built
 #[cfg(test)]
 pub(crate) static TAKE_MEETS_PATCH: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -3165,15 +2897,6 @@ pub(crate) static TAKE_MEETS_FLIGHT: relax_session::sync::Mutex<Option<(u32, u32
 
 /// O3 queue pushes so far (any reason)
 static TIER_PUSHES: AtomicU64 = AtomicU64::new(0);
-
-/// O3 pushes by their rate in cost units per second (rate_units), by decade: [0] a rate of 0, [d]
-/// from 10^(d-1) to under 10^d (makepad inspect `jit queue`)
-static TIER_RATE_DECADES: [AtomicU32; 21] = [const { AtomicU32::new(0) }; 21];
-
-/// the highest of those rates, and its slot
-static TIER_RATE_TOP: AtomicU64 = AtomicU64::new(0);
-
-static TIER_RATE_TOP_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The sampler is settled: sources sample every SETTLED_MS (os::sample::set_period)
 static SAMPLER_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3250,21 +2973,6 @@ static STARTUP_COMPILES: AtomicU64 = AtomicU64::new(0);
 // A speculative tail can keep COMPILE_LAST fresh long after the hot loop starts: no O3 build,
 // missing-RIR reconstruction included, waits for it.
 pub(crate) static DEMAND_TOTAL: AtomicU64 = AtomicU64::new(0);
-pub(crate) static SETTLE_SWEEP_ACTIVE: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) struct SettleSweepGuard;
-
-impl SettleSweepGuard {
-    pub(crate) fn enter() -> Self {
-        SETTLE_SWEEP_ACTIVE.fetch_add(1, Ordering::Relaxed);
-        Self
-    }
-}
-
-impl Drop for SettleSweepGuard {
-    fn drop(&mut self) { SETTLE_SWEEP_ACTIVE.fetch_sub(1, Ordering::Relaxed); }
-}
-
 static DEMAND_COMPILES: AtomicU64 = AtomicU64::new(0);
 
 static DEMAND_LAST: AtomicU64 = AtomicU64::new(0);
@@ -3279,79 +2987,8 @@ static DEMAND_SINCE: AtomicU64 = AtomicU64::new(0);
 /// per entry: its 50 ms polls take the entries in batches).
 static W0_IDLING: AtomicBool = AtomicBool::new(false);
 
-/// slots queued hot (rt_hot runs without the lock; Stats reads it)
+/// slots queued for O3 (Stats reads it)
 pub static TIER_QUEUED: AtomicU64 = AtomicU64::new(0);
-
-/// RELAX_PGO_HOLD=1: counted code stays installed (no counting window ends): with
-/// RELAX_O3=1 a program runs in counted code (diff_fast's counted tier)
-fn pgo_hold() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RELAX_PGO_HOLD").is_ok_and(|v| v == "1"))
-}
-
-/// slots running counted code
-static COUNTING: relax_session::sync::Mutex<Vec<Counting>> = relax_session::sync::Mutex::new(Vec::new());
-
-/// PGO decides O3 in this process (pgo_on of the tiering unit's options, set as it starts tiering):
-/// a final slot's loop is measured against PGO_MIN_WORK too (final_loop_chunk)
-static PGO_DECIDES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// counted windows that ended with too little work (parked instead of an O3 build)
-pub(crate) static PGO_PARKED: AtomicU64 = AtomicU64::new(0);
-
-/// counted builds installed, their build CPU ns, dropped (not built or not installed), not counted
-/// (their normal RIR could not be built off the owner)
-pub static PGO_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// of the counted builds installed, those of O3-origin slots (counted at O3, never O1)
-pub static PGO_O3_COUNTED: AtomicU64 = AtomicU64::new(0);
-
-/// final slots (a stored verdict, or settled this run) whose loop turned hot: they count again
-static PGO_LOOP_UNFINALS: AtomicU64 = AtomicU64::new(0);
-
-/// The counts each counted body's window ended with, by its counters' address (leaked words:
-/// never another body's).
-static SETTLED_COUNTS: std::sync::LazyLock<relax_session::sync::Mutex<HashMap<usize, std::sync::Arc<[u64]>>>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
-
-static PROFILED_HEAT: relax_session::sync::Mutex<Vec<ProfiledHeat>> = relax_session::sync::Mutex::new(Vec::new());
-
-/// Charges each Q_PROFILED slot's counted work since the last look to its tier record (in cost
-/// units): counted code has block counters but no loop counters, and this keeps its heat live
-/// while it waits for its build. Slots neither queued nor being built (an O3 job's pick reads the
-/// record, and may park the window again: pgo_park_profiled) leave the list. O3 workers only
-/// (pgo_poll); at most every PROFILED_HEAT_NS.
-fn profiled_heat() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = wall_ns();
-    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < PROFILED_HEAT_NS {
-        return;
-    }
-    LAST.store(now, Ordering::Relaxed);
-    let Some((u, _)) = heat_unit() else { return };
-    if PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        return;
-    }
-    let mut queued: std::collections::HashSet<u32> = queue::tiers().iter().filter(|e| e.1 == Q_PROFILED).map(|e| e.0).collect();
-    queued.extend(TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
-    let mut g = PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner());
-    g.retain_mut(|e| unsafe {
-        if e.id as usize >= u.fns.len() || !queued.contains(&e.id) {
-            return false;
-        }
-        let rec = tier_rec(&u.slots, e.id);
-        if (*rec.add(3)).load(Ordering::Acquire) != T_QUEUED {
-            return false;
-        }
-        let work = e.counters.iter().zip(e.weights).map(|(c, w)| c.load(Ordering::Relaxed).saturating_mul(*w as u64)).fold(0, u64::saturating_add);
-        tier_charge(rec, work.saturating_sub(e.work) / WORK_PER_UNIT);
-        e.work = work;
-        true
-    });
-}
-
-/// Profiled entries that left at their pick: (leaves, per slot its leaves). A slot that leaves
-/// again and again is queued by its windows and refused by its picks (`jit`: PGO line).
-static PROFILED_LEFT: relax_session::sync::Mutex<(u64, Option<HashMap<u32, u32>>)> = relax_session::sync::Mutex::new((0, None));
 
 /// Retiers that joined one already waiting in the queue (Unit::retier_as, queue::Queue::push)
 pub(crate) static RETIERS_MERGED: AtomicU64 = AtomicU64::new(0);
@@ -3384,13 +3021,6 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
 /// it never takes the unit lock or starts compiler work on the UI thread.
 static STARTUP_PHASE: AtomicU64 = AtomicU64::new(0);
 
-// Retain roots (not bodies) so code built during startup can seed its ordinary
-// speculation after the signal even when the app makes no more lazy calls.
-static STARTUP_ROOTS: relax_session::sync::Mutex<Vec<(usize, u32, u8)>> = relax_session::sync::Mutex::new(Vec::new());
-
-static STARTUP_CACHED: relax_session::sync::Mutex<Vec<(usize, Vec<u32>, u8)>> =
-    relax_session::sync::Mutex::new(Vec::new());
-
 pub static FIRST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FIRST_PRESENT: AtomicBool = AtomicBool::new(false);
 static STARTUP_AWAITS_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -3412,8 +3042,8 @@ static LIVE_NEEDS_PRESENT: AtomicBool = AtomicBool::new(false);
 static PRELINKED_START: AtomicBool = AtomicBool::new(false);
 
 /// When a program that never presents went quiet at its start (headless_started; wall_ns): what
-/// its first present is to an app for the run monitor's settle, its mid-run startup manifest and
-/// its teardown built ahead (run.rs); 0 before, and in an app.
+/// its first present is to an app for the run monitor's settle and its mid-run startup manifest
+/// (run.rs); 0 before, and in an app.
 pub(crate) static QUIET_START_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The run is a live test session (run.rs): its startup manifest waits for its first pass.
@@ -3445,16 +3075,12 @@ pub(crate) static PATCH_OPEN: AtomicBool = AtomicBool::new(false);
 
 // ------------------------------------------------------------ compile-ahead policy
 //
-// One knob, `makepad run --ahead=<level>` / RELAX_AHEAD (RuntimeOptions::ahead), sets how much
+// One knob, RELAX_AHEAD (RuntimeOptions::ahead), sets how much
 // is compiled for code that has not run yet. Every level compiles what runs on its first call, links
 // the previous run's startup image, and builds O3 for what is measurably hot. The levels are budgets
 // of the one set of mechanisms below, not separate paths:
-// - speculation: the callees of what was built (spec_enqueue_calls), the cached callees of what was
-//   linked (spec_enqueue_cached), the previous run's post-present manifest (spec_seed_manifest);
-// - the ahead helpers after the first present (they check and lower the callees the UI's builds
-//   make, slot_named);
-// - teardown built ahead (prepare_teardown), Gandalf's whole-app discovery (note_program), the
-//   previous run's fns compiled on a worker (run.rs start_ahead);
+// - speculation: the slots the pool's startup names (PoolSeed);
+// - Gandalf's whole-app discovery (note_program);
 // - the O3 queue: an entry queued long ago for code that has gone cold is counted again
 //   (the common queue), so a backlog of once-busy startup code never builds unless it runs hot again.
 // A large app's cold start on the old default (aot without these bounds): 27k teardown builds (85% never
@@ -3463,21 +3089,18 @@ pub(crate) static PATCH_OPEN: AtomicBool = AtomicBool::new(false);
 
 static AHEAD_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
-/// O3-only (`--o3-only`, RELAX_O3_ONLY: RuntimeOptions::o3_only): every slot's first code is its
+/// O3-only (RuntimeOptions::o3_only): every slot's first code is its
 /// O3 build (optimize.rs `o3_always`).
 static O3_ONLY: AtomicBool = AtomicBool::new(false);
 
-static SPEC_UNIT: std::sync::atomic::AtomicPtr<Unit> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// A live desktop run builds the bounded functions its samples find hot in full (hot_promote.rs).
+static PROMOTES: AtomicBool = AtomicBool::new(false);
 
-/// calls not speculated because they sit on a cold path
-pub static SPEC_COLD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SPEC_UNIT: std::sync::atomic::AtomicPtr<Unit> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// wall ns of split compiles on non-worker threads: [front (locked), back (unlocked),
 /// relock wait, waits for in-flight builds]; and the same front/back cpu on workers
 pub static SPLIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// aot: slots (unit, slot, depth) built in a UI burst whose callees are speculated after it
-static AOT_DEFERRED: relax_session::sync::Mutex<Vec<(usize, u32, u8)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// Initializers must enter through const_addr/static_addr: those reserve storage
 /// and establish evaluation state before compiling. Seeding their function slot
@@ -3487,18 +3110,10 @@ pub static SEED_INITIALIZERS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 pub static SEED_RECURSIVE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// spec_seed: thread CPU of the disk-cache probes of the queued slots, slots queued
-pub static SEED_PROBE_NS: AtomicU64 = AtomicU64::new(0);
-
+/// slots PoolSeed queued
 pub static SEED_QUEUED: AtomicU64 = AtomicU64::new(0);
 
-/// Teardown preparation: (slots built ahead, thread cpu ns)
-pub static TEARDOWN_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-
-/// The teardown-ahead thread runs (prepare_teardown)
-static TEARDOWN_RUNNING: AtomicBool = AtomicBool::new(false);
-
-/// The aot levels' ahead set is built: no speculation, O3, teardown or Gandalf work queued or
+/// The aot levels' ahead set is built: no speculation, O3 or Gandalf work queued or
 /// running, and nothing new compiled or checked for AHEAD_QUIET_NS.
 static AHEAD_COMPLETE: AtomicBool = AtomicBool::new(false);
 
@@ -3872,8 +3487,6 @@ pub struct FrontShared {
     /// the unit's program and type context: read only through a front read (`FrontRead::of`)
     ptrs: front_ptrs::FrontPtrs,
     unit: std::sync::atomic::AtomicPtr<Unit>,
-    core_crate: std::sync::atomic::AtomicU32,
-    src_toks: std::sync::atomic::AtomicU32,
     /// set once the unit sits at its final address; cleared when it is dropped
     alive: AtomicBool,
     /// the startup links cached code (run.rs, at the cache open): the helpers check no bodies
@@ -3909,11 +3522,11 @@ pub struct FrontShared {
     consts: std::sync::Arc<crate::conc::MemoMap<(DefId, Vec<TyId>), u64>>,
     /// `#[thread_local]` statics the owner placed (Unit::thread_local_place), read by lowering
     /// ahead as `consts` (checked at the take against Unit::tls_places)
-    tls: std::sync::Arc<crate::conc::MemoMap<DefId, TlsPlace>>,
+    pub(crate) tls: std::sync::Arc<crate::conc::MemoMap<DefId, TlsPlace>>,
     /// What the owner evaluated once for a body (BodyConst::key: its promoted constants' data, its
     /// inline const blocks' bytes): any thread's lowering reads it here, the tiers of one instance
     /// share one value. A source change bumps the epoch in the key, so nothing stale is read.
-    body_consts: std::sync::Arc<crate::conc::MemoMap<(u64, u32, u32, bool), (u64, u32)>>,
+    body_consts: std::sync::Arc<crate::conc::MemoMap<(u64, u32, u32, bool), BodyValue>>,
     /// Values a background build's lowering ahead needed and nobody had evaluated in this run (with
     /// the collect epoch they were named under): a warm run links its code from the disk cache, so
     /// the owner's lowerings that evaluate them in a cold run never happen, and every O3 build whose
@@ -3944,8 +3557,6 @@ impl FrontShared {
             session: sess.clone(),
             ptrs: front_ptrs::FrontPtrs::default(),
             unit: Default::default(),
-            core_crate: Default::default(),
-            src_toks: Default::default(),
             alive: AtomicBool::new(false),
             linked_start: AtomicBool::new(false),
             owner_verdicts: Default::default(),
@@ -4073,8 +3684,6 @@ thread_local! {
     static PREFRONT_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(AF_OK) };
 }
 
-pub(crate) static LOOK_QUEUED: AtomicU64 = AtomicU64::new(0);
-
 /// bodies checked ahead, taken by a build, checked with errors (dropped); cpu ns of the
 /// checks ahead on callers' threads and on the speculative workers; bodies lowered ahead,
 /// lowered bodies a build took (the other builds lowered their own or never ran), cpu ns lowering
@@ -4179,6 +3788,10 @@ static STORED_OWNER_VERDICT_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(
 #[cfg(test)]
 #[path = "cache_race_tests.rs"]
 mod cache_race_tests;
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 #[cfg(test)]
 #[path = "code_window_tests.rs"]
@@ -4314,7 +3927,7 @@ static RT_DONE_WAKE: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mu
 
 thread_local! {
     /// this thread builds for the real-time walk: what it compiles is never baseline code, keeps
-    /// its RIR (the set's O2 builds start from it), and its installs are the walk's own (it reads
+    /// its RIR, and its installs are the walk's own (it reads
     /// their references next)
     static RT_KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4385,6 +3998,9 @@ static RT_HOLES: AtomicU64 = AtomicU64::new(0);
 
 /// Armed real-time roots (std::relax::Realtime::arm guards alive).
 static RT_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Those of them whose whole reach in a pool's program is resident (arm_pool): a real-time thread
+/// there then fails a lazy call instead of compiling.
+static RT_PINNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// How long a real-time callback waits for its code at most (RELAX_RT_WAIT_MS, default 300).
 fn rt_wait_ns() -> u64 {
@@ -4396,9 +4012,6 @@ fn rt_wait_ns() -> u64 {
 #[cfg(test)]
 static REACH_HELD: std::sync::Mutex<Option<Vec<(usize, u32)>>> = std::sync::Mutex::new(None);
 
-/// (unit tests) The sleeps of an O2 job polling for a slot in flight (run_o2).
-#[cfg(test)]
-pub(crate) static FLIGHT_SLEEPS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// (a build's own front) a constant its lowering ahead finds unevaluated
@@ -4418,7 +4031,7 @@ fn static_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("RELAX_STATIC_TRACE").is_some())
 }
 
-static TICK_STATE: relax_session::sync::Mutex<([u64; 8], u32)> = relax_session::sync::Mutex::new(([0; 8], 0));
+static TICK_STATE: relax_session::sync::Mutex<([u64; 7], u32)> = relax_session::sync::Mutex::new(([0; 7], 0));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
@@ -4433,6 +4046,8 @@ pub(crate) unsafe fn reset_statics() {
     #[cfg(unix)]
     fork_locks::reset_statics();
     settle_rebuild::reset_statics();
+    slab_load::reset_statics();
+    runtime::reset_statics();
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     static_glue::reset_statics();
     UNIT = std::ptr::null_mut();
@@ -4449,17 +4064,8 @@ pub(crate) unsafe fn reset_statics() {
         p.store(0, Ordering::Relaxed);
     }
     reset(&PRELINKED_AHEAD, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&SEEDED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&WALKED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&MARGIN_SLOTS, std::sync::atomic::AtomicUsize::new(usize::MAX));
-    reset(&NOT_CALLED_AT_PRESENT, relax_session::sync::Mutex::new(None));
-    reset(&NOT_CALLED_IMAGE, std::sync::atomic::AtomicUsize::new(0));
-    reset(&NOT_CALLED_TAKEN, AtomicBool::new(false));
-    reset(&INSTALL_AHEAD_ENABLED, AtomicBool::new(false));
-    for c in [&INSTALL_AHEAD_INSTALLED, &INSTALL_AHEAD_STARTUP, &INSTALL_AHEAD_SKIPPED, &INSTALL_AHEAD_BAILS, &INSTALL_AHEAD_LAZY, &INSTALL_AHEAD_BATCHES, &INSTALL_AHEAD_MAIN_YIELDS, &INSTALL_AHEAD_INDEX, &INSTALL_AHEAD_OWNER_NS, &INSTALL_AHEAD_CPU_NS] {
-        c.store(0, Ordering::Relaxed);
-    }
-    reset(&INSTALL_AHEAD_FIRST_MAIN, AtomicU64::new(u64::MAX));
     reset(&TIER1_PANICS, AtomicU64::new(0));
     reset(&BAILED, relax_session::sync::Mutex::new(None));
     reset(&BAILED_WAITING, AtomicU64::new(0));
@@ -4498,32 +4104,13 @@ pub(crate) unsafe fn reset_statics() {
     reset(&UNBOUND_OPS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAMES, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAME_SLOTS, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&O2_LATER, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&O2_SEEN, relax_session::sync::Mutex::new(None));
-    reset(&O2_STATS, [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
-    reset(&O2_DROPS, [const { AtomicU64::new(0) }; 9]);
-    reset(&O2_NOOPS, [const { AtomicU64::new(0) }; 3]);
-    reset(&O2_TAKEN, AtomicU64::new(0));
-    reset(&O2_TAKE_DROPS, [const { AtomicU64::new(0) }; 8]);
-    reset(&O2_FRONT_FAILS, [[const { AtomicU64::new(0) }; 15], [const { AtomicU64::new(0) }; 15]]);
-    reset(&OFFERED, std::sync::OnceLock::new());
-    reset(&BASE, relax_session::sync::Mutex::new(BaseSlots { released: false, hit: Vec::new(), twins: Vec::new() }));
-    reset(&PENDING_STUB_ARMS, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&SLOW_BASE, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&FORGET_SEEN, AtomicU64::new(u64::MAX));
-    reset(&FINAL_SLOTS, AtomicU64::new(0));
-    reset(&SETTLE_ENTRY_RANKS, [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
-    reset(&RECOUNTS, [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
-    reset(&SETTLE_TIER, relax_session::sync::Mutex::new(SettleTier { seen: [u64::MAX; 2], at_final: [0; 2], quiet_since: 0, window_at: 0, final_at: 0, rounds: 0, epoch: 0 }));
-    reset(&O1V_SEEN, relax_session::sync::Mutex::new(None));
-    reset(&O1V_STANDALONE, relax_session::sync::Mutex::new(None));
+    reset(&BASE, relax_session::sync::Mutex::new(BaseSlots { released: false, twins: Vec::new() }));
     reset(&DONE_RIR_FNS, AtomicU64::new(0));
     reset(&DONE_RIR_BYTES, AtomicU64::new(0));
     reset(&DONE_BODY_BYTES, AtomicU64::new(0));
     reset(&PUB_OPT, relax_session::sync::Mutex::new(None));
     reset(&BENCH_CAPTURE, relax_session::sync::Mutex::new(Vec::new()));
     reset(&WATCH, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&HOT_VERDICTS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&LEFT_OUTS, relax_session::sync::Mutex::new(LeftOuts { waits: Vec::new(), due: Vec::new(), made: None, failed: None, owner_built: None }));
     reset(&LOAD_WANTED, std::sync::Mutex::new(Vec::new()));
     reset(&DEFERRED_MISSING, relax_session::sync::Mutex::new(Vec::new()));
@@ -4536,20 +4123,6 @@ pub(crate) unsafe fn reset_statics() {
     reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&FLAT_STATS, [const { AtomicU64::new(0) }; 4]);
     reset(&DEVIRT_STATS, [const { AtomicU64::new(0) }; 5]);
-    reset(&AHEAD_O3_ON, AtomicBool::new(false));
-    reset(&AHEAD_O3_STATS, [const { AtomicU64::new(0) }; 6]);
-    reset(&AHEAD_O3_ACTIVE, std::sync::atomic::AtomicUsize::new(0));
-    reset(&AHEAD_O3_WORKING, std::sync::atomic::AtomicUsize::new(0));
-    reset(&AHEAD_O3_SCANNING, AtomicBool::new(false));
-    reset(&AHEAD_O3_NEXT_SCAN, AtomicU64::new(0));
-    reset(&AHEAD_O3_GAVE_WAY, AtomicBool::new(false));
-    reset(&AHEAD_O3_SINCE, AtomicU64::new(0));
-    reset(&AHEAD_O3_LOAD, relax_session::sync::Mutex::new(None));
-    reset(&AHEAD_O3_FG_BUSY, AtomicBool::new(true));
-    reset(&AHEAD_O3_TIDS, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&AHEAD_O3, relax_session::sync::Mutex::new(None));
-    reset(&COUNTED_COPIES, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
-    reset(&SETTLED_COUNTS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&EXEC_LO, AtomicU64::new(0));
     reset(&EXEC_HI, AtomicU64::new(0));
     reset(&SAMPLED, relax_session::sync::Mutex::new(Vec::new()));
@@ -4566,22 +4139,13 @@ pub(crate) unsafe fn reset_statics() {
     reset(&TRACE_BUILDS, relax_session::sync::Mutex::new(std::collections::BTreeMap::new()));
     reset(&TIER1_ENABLED, std::sync::atomic::AtomicBool::new(false));
     reset(&TIER_STOP, std::sync::atomic::AtomicBool::new(false));
-    reset(&TRAMP, std::sync::OnceLock::new());
     reset(&TIER_UNIT, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
     reset(&TIER_ACTIVE, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&TIER_INBOX, crate::lockfree::IdStack::new());
-    reset(&TIER_TOK, AtomicU64::new(T_TRANSIENT_MIN));
+    reset(&SETTLE_SWEEP_ACTIVE, AtomicU32::new(0));
     reset(&AWAIT_VERDICT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SWEPT, AtomicU64::new(u64::MAX));
     reset(&SWEEP_STATE, relax_session::sync::Mutex::new(SweepState { unit: 0, patches: 0, epoch: 0, flagged: Vec::new(), cleared: Vec::new() }));
     reset(&SPECV_HOLD, std::sync::atomic::AtomicU8::new(u8::MAX));
-    reset(&O1V_HELD, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&PROVISIONAL, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&PROVISIONAL_COUNT, [const { AtomicU64::new(0) }; 6]);
-    reset(&PEND_WHY, [const { AtomicU64::new(0) }; 6]);
-    reset(&COMPLETING, relax_session::sync::Mutex::new(None));
-    reset(&LINKED_PROVISIONAL, relax_session::sync::Mutex::new(None));
-    reset(&LINKED_PROVISIONAL_BUILDS, [const { AtomicU64::new(0) }; 4]);
     reset(&SPECV_BORROWS, AtomicU64::new(0));
     reset(&SPECV_BORROWS_OWN, AtomicU64::new(0));
     reset(&TWINS_RAN, AtomicU64::new(0));
@@ -4592,44 +4156,25 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SPECV_PREBUILT, AtomicU64::new(0));
     reset(&TWIN_BASE_BUILDS, AtomicU64::new(0));
     reset(&TWIN_BASE_STORED, AtomicU64::new(0));
-    reset(&TWIN_O3_BASES, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TWIN_USERS, std::sync::LazyLock::new(Default::default));
     reset(&O3_BUILD_NOTES, std::sync::LazyLock::new(Default::default));
     reset(&UNVERIFIED_LEFT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&UNVERIFIED_IN, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TWIN_AWAIT, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&TWIN_PENDING, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&TIER_LEFT, AtomicU64::new(0));
-    reset(&TIER_LEFT_BY, [const { AtomicU64::new(0) }; 3]);
     reset(&RETIERS_MERGED, AtomicU64::new(0));
-    reset(&O2_SUPERSEDED, AtomicU64::new(0));
     reset(&TIER_PUSHES, AtomicU64::new(0));
-    reset(&TIER_RATE_DECADES, [const { AtomicU32::new(0) }; 21]);
-    reset(&TIER_RATE_TOP, AtomicU64::new(0));
-    reset(&TIER_RATE_TOP_ID, AtomicU32::new(u32::MAX));
     reset(&SAMPLER_SETTLED, std::sync::atomic::AtomicBool::new(false));
     reset(&SAMPLER_ACTIVITY, std::sync::Mutex::new(None));
     reset(&TIER1_STATS, relax_session::sync::Mutex::new(None));
     reset(&STARTUP_COMPILES, AtomicU64::new(0));
-    reset(&SETTLE_SWEEP_ACTIVE, AtomicU32::new(0));
     reset(&DEMAND_TOTAL, AtomicU64::new(0));
-    o3_baseline::reset_statics();
+    aot_opt::reset_statics();
     reset(&DEMAND_COMPILES, AtomicU64::new(0));
     reset(&W0_IDLING, AtomicBool::new(false));
     reset(&TIER_QUEUED, AtomicU64::new(0));
-    reset(&COUNTING, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&PGO_DECIDES, std::sync::atomic::AtomicBool::new(false));
-    reset(&PGO_PARKED, AtomicU64::new(0));
-    reset(&PROFILED_LEFT, relax_session::sync::Mutex::new((0, None)));
-    reset(&PGO_STATS, [const { AtomicU64::new(0) }; 4]);
-    reset(&PGO_O3_COUNTED, AtomicU64::new(0));
-    reset(&PGO_LOOP_UNFINALS, AtomicU64::new(0));
-    reset(&PROFILED_HEAT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&CHURN, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(Churn { per: std::collections::HashMap::new(), period_builds: 0, period_ns: 0, period_installed: 0, period_dropped: 0, last: None, start: None })));
     reset(&CHURN_QUEUED_AT, relax_session::sync::Mutex::new(None));
     reset(&STARTUP_PHASE, AtomicU64::new(0));
-    reset(&STARTUP_ROOTS, relax_session::sync::Mutex::new(Vec::new()));
-    reset(&STARTUP_CACHED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FIRST_PRESENT_NS, AtomicU64::new(0));
     reset(&QUIET_START_NS, AtomicU64::new(0));
     reset(&FIRST_PRESENT, AtomicBool::new(false));
@@ -4645,16 +4190,12 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PATCH_OPEN, AtomicBool::new(false));
     reset(&AHEAD_LEVEL, std::sync::atomic::AtomicU8::new(1));
     reset(&O3_ONLY, AtomicBool::new(false));
+    reset(&PROMOTES, AtomicBool::new(false));
     reset(&SPEC_UNIT, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
-    reset(&SPEC_COLD_SKIPPED, AtomicU64::new(0));
     reset(&SPLIT_NS, [const { AtomicU64::new(0) }; 6]);
-    reset(&AOT_DEFERRED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SEED_INITIALIZERS_SKIPPED, AtomicU64::new(0));
     reset(&SEED_RECURSIVE_SKIPPED, AtomicU64::new(0));
-    reset(&SEED_PROBE_NS, AtomicU64::new(0));
     reset(&SEED_QUEUED, AtomicU64::new(0));
-    reset(&TEARDOWN_STATS, [AtomicU64::new(0), AtomicU64::new(0)]);
-    reset(&TEARDOWN_RUNNING, AtomicBool::new(false));
     reset(&AHEAD_COMPLETE, AtomicBool::new(false));
     reset(&AHEAD_SEEN, relax_session::sync::Mutex::new((u64::MAX, 0)));
     reset(&TIER1_RIR_REBUILT, [AtomicU64::new(0), AtomicU64::new(0)]);
@@ -4684,7 +4225,6 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PREFRONTED, std::sync::Mutex::new(None));
     reset(&LAST_FRONT, relax_session::sync::Mutex::new(std::sync::Weak::new()));
     reset(&PREFRONT_FAIL, [const { AtomicU64::new(0) }; 15]);
-    reset(&LOOK_QUEUED, AtomicU64::new(0));
     reset(&AHEAD_STATS, [const { AtomicU64::new(0) }; 8]);
     reset(&AHEAD_DROPPED, AtomicU64::new(0));
     reset(&AHEAD_LATE, AtomicU64::new(0));
@@ -4710,6 +4250,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&RT_TICKET, AtomicU64::new(0));
     reset(&RT_DONE, AtomicU64::new(0));
     reset(&RT_ARMED, std::sync::atomic::AtomicU32::new(0));
+    reset(&RT_PINNED, std::sync::atomic::AtomicU32::new(0));
     reset(&RT_HOLES, AtomicU64::new(0));
     reset(&RT_OFF, [const { AtomicU64::new(0) }; 4]);
     reset(&RT_SPLIT, [const { AtomicU64::new(0) }; 4]);
@@ -4727,34 +4268,46 @@ pub(crate) unsafe fn reset_statics() {
     reset(&RT_PH_SUM, [const { AtomicU64::new(0) }; 8]);
     *RT_PUB_TOP.lock().unwrap_or_else(|e| e.into_inner()) = RtPubTop { wall: 0, cpu: 0, kind: 0, id: u32::MAX, round: 0, bailed: false, ph: [0; 8] };
     reset(&RT_WAITERS, AtomicU32::new(0));
-    reset(&TICK_STATE, relax_session::sync::Mutex::new(([0; 8], 0)));
+    reset(&TICK_STATE, relax_session::sync::Mutex::new(([0; 7], 0)));
 }
 
 // The implementation, by concern. After the macros above, which these modules use. Statics stay
 // here, at the paths tools/run/fixture/process_statics.tsv names and `reset_statics` restores.
-mod ahead;
-pub mod o3_baseline;
-pub use o3_baseline::{O3BaselineConfig, o3_baseline_counts, set_o3_baseline_config, set_o3_baseline_probes};
+mod aot_class;
+mod aot_opt;
+mod hot_promote;
+pub(crate) use aot_class::{is_full, is_marked};
+pub use hot_promote::set_promotes;
+#[cfg(all(test, not(feature = "makepados")))]
+pub(crate) use hot_promote::promote_at;
+#[cfg(test)]
+pub(crate) use hot_promote::promote_queued;
+pub(crate) use cache_target::PatchFronts;
+pub use aot_opt::{UpgradeLimits, export_o3_rir, needs_o3_precompile, o3_baseline_counts, prewarm_skipped_slots, set_cold_tail_scan, set_upgrade_limits, set_upgrade_probes, trace_o3};
+pub(crate) use aot_opt::{LeaseUpgrade, available_ram, enabled as upgrades_enabled, note_linked, patch_workers, upgrade_lease};
+// (the pool linker's name for the counts of static O3)
+use aot_opt as o3_baseline;
+use aot_opt::{O3FirstIn, SizeFirstBuild, compile_first_o3, compile_o3_always, export_full, export_o3_mode, o3_first};
 
-pub(crate) fn live_tier_queues() -> ([usize; 2], [usize; 2]) {
-    let queued = queue::counts();
-    let active = queue::running();
-    ([queued[1], queued[2]], [active[1], active[2]])
+/// The O3 builds queued and running.
+pub(crate) fn live_tier_queues() -> (usize, usize) {
+    (queue::counts()[queue::O3], queue::running()[queue::O3])
 }
 
-/// The first settle sweep can issue O2 builds long after startup O3
-/// drained. A desktop checkpoint waits for both, including any open PGO
-/// windows. This is a scheduling hint. Later installs remain dirty.
+/// No O3 build is queued or running: a desktop checkpoint waits for this. A scheduling hint:
+/// later installs remain dirty.
 pub(crate) fn desktop_tiers_drained() -> bool {
-    if TIER_UNIT.load(Ordering::Acquire).is_null() { return true; }
-    if !TIER_INBOX.is_empty() || queue_tier_busy() || pgo_counting() { return false; }
-    let st = SETTLE_TIER.lock().unwrap_or_else(|e| e.into_inner());
-    st.epoch != 0 || st.rounds != 0
+    TIER_UNIT.load(Ordering::Acquire).is_null() || !queue_tier_busy()
+}
+
+/// An O3 build is queued or running.
+pub(crate) fn queue_tier_busy() -> bool {
+    live_tier_queues() != (0, 0)
 }
 
 /// An observed startup caller's alternative. The cold recorder
 /// drains these on a background worker while the shared queue is serving
-/// hot O2/O3 jobs. Reserve each slot on its owner at the same depth as a
+/// O3 jobs. Reserve each slot on its owner at the same depth as a
 /// manifest seed. An already queued build or an in-flight call wins.
 pub(crate) struct PoolSeed {
     unit: usize,
@@ -4810,7 +4363,6 @@ impl PoolSeed {
     }
 }
 
-pub use ahead::*;
 mod code_mem;
 pub use code_mem::*;
 pub mod pool_demand;
@@ -4818,6 +4370,8 @@ pub mod pool_layout;
 pub mod pool_link;
 mod compile;
 pub use compile::*;
+mod copies;
+pub(crate) use copies::*;
 mod devirt;
 pub use devirt::*;
 mod heat;
@@ -4851,8 +4405,9 @@ pub struct HydrateGate {
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pub(crate) pool: std::sync::OnceLock<std::sync::Arc<crate::cache::pool_bind::Bridge>>,
     runtime: RestoreCycle,
-    hot: AtomicBool,
     watch_parked: AtomicBool,
+    /// The sources the program runs are snapshotted: a save can hydrate against them.
+    sources_pinned: AtomicBool,
     resume: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>>,
     projection: std::sync::Mutex<split_front::ProjectionReplay>,
 }
@@ -4860,7 +4415,7 @@ pub struct HydrateGate {
 impl HydrateGate {
     fn new(gate: hydrate::HydrateGate) -> Self {
         Self { state: gate.state.clone(), pool: Default::default(), runtime: RestoreCycle(std::sync::RwLock::new(std::sync::Arc::new(gate))),
-            hot: AtomicBool::new(false), watch_parked: AtomicBool::new(false),
+            watch_parked: AtomicBool::new(false), sources_pinned: AtomicBool::new(false),
             resume: Default::default(), projection: Default::default() }
     }
 
@@ -4886,6 +4441,11 @@ impl HydrateGate {
     pub fn first_demand(&self) -> Option<HydrateDemand> { self.cycle().first_demand() }
     pub fn is_urgent(&self) -> bool { self.cycle().is_urgent() }
     pub fn request(&self, reason: HydrateDemand) { self.cycle().request(reason); }
+    pub(crate) fn sources_pinned(&self) -> bool { self.sources_pinned.load(Ordering::Acquire) }
+    pub(crate) fn set_sources_pinned(&self) {
+        self.sources_pinned.store(true, Ordering::Release);
+        crate::reload::watch_events::kick();
+    }
     // Synchronize the watcher's return to its file indices with the
     // cycle write, including a wake concurrent with retirement.
     pub(crate) fn park_watch(&self, parked: bool) -> bool {
@@ -4907,14 +4467,6 @@ impl HydrateGate {
     fn named_slots(&self) -> u32 { self.cycle().named_slots() }
     fn count_restored(&self) { self.cycle().count_restored(); }
     fn counts_restored(&self) -> bool { self.cycle().counts_restored() }
-    // The counting stub only touches this atomic. The monitor owns the request.
-    fn note_hot(&self) { self.hot.store(true, Ordering::Relaxed); }
-    pub fn request_if_hot(&self) -> bool {
-        if !self.hot.load(Ordering::Relaxed) || !self.hot.swap(false, Ordering::Relaxed) { return false; }
-        let cycle = self.cycle();
-        cycle.note_hot();
-        cycle.request_if_hot()
-    }
     pub fn mark_ready(&self) { self.restoring().mark_ready(); }
     pub fn mark_failed(&self, message: String) { self.cycle().mark_failed(message); }
     fn fail(&self, message: String) -> bool {
@@ -4935,8 +4487,8 @@ impl HydrateGate {
         self.cycle().wait_for_demand(demand, main, shutdown)
     }
 }
-mod o2;
-pub use o2::*;
+#[cfg(relax_unwind)]
+mod image_unwind;
 mod optimize;
 pub use optimize::*;
 mod realtime;
@@ -4944,10 +4496,14 @@ pub use realtime::*;
 mod runtime;
 pub use runtime::*;
 mod sampler;
+
+pub(crate) mod slab_load;
+pub use slab_load::Offer as SlabOffer;
 pub use sampler::*;
 mod split_front;
 pub use split_front::*;
 mod startup;
+mod template_reuse;
 pub use startup::*;
 #[cfg(test)]
 mod test_hooks;
@@ -4971,12 +4527,10 @@ pub(crate) mod tests {
         unit_of_opt(tag, source, fns, live, &[])
     }
 
-    /// `unit_of` with RELAX_OPT tokens `opt` in its session's options. The tier-up tests drive the
-    /// counted tier: PGO on (RELAX_PGO=1), as a run that opts in.
+    /// `unit_of` with RELAX_OPT tokens `opt` in its session's options.
     pub(crate) fn unit_of_opt(tag: &str, source: &str, fns: &[&str], live: bool, opt: &[&str]) -> (Box<Unit>, Vec<u32>) {
         let mut session = crate::Session::default();
         session.options.ctfe = crate::options::Ctfe::Off;
-        session.options.pgo = true;
         session.options.live = live;
         session.options.opt.extend(opt.iter().map(|o| o.to_string()));
         unit_of_session(tag, source, fns, session)
@@ -5100,11 +4654,9 @@ pub(crate) mod tests {
             assert_eq!(u.fn_id(key.clone()), id);
             let expected = fn_name(&u, &key);
             assert_eq!(&*u.fns[id as usize].name(), expected);
-            queue::retain(|_| true);
-            assert_eq!(queue::counts()[0], 0);
             let other = u.fn_id(FnKey::Inst(echo, vec![tys.u32_]));
             queue::retain(|_| true);
-            assert_eq!(queue::counts()[0], 1, "an ordinary startup slot queues ahead");
+            assert!(queue::counts().iter().all(|&n| n == 0), "naming a slot queues nothing");
             assert!(std::sync::Arc::ptr_eq(u.fns[id as usize].name.as_ref().unwrap(), u.fns[other as usize].name.as_ref().unwrap()));
             let (code, pc, relocs) = unsafe { compile_fn(&mut *u, id) }.unwrap();
             u.install(id, &code, &relocs, pc, 0).unwrap();
@@ -5135,6 +4687,39 @@ pub(crate) mod tests {
             u.restore_before(b, 1);
             assert!(!u.fns[b as usize].is_compiled());
             assert_eq!(slot_ready_fast(&u, b), None, "restoring an unbuilt slot publishes its stub");
+        });
+    }
+
+    #[test]
+    fn rollback_to_o3_retires_the_counter_only_for_a_body_that_runs() {
+        isolated_test!(rollback_to_o3_retires_the_counter_only_for_a_body_that_runs);
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.live = true;
+        session.options.tier1 = true;
+        let (mut u, ids) = unit_of_session("rollback_o3", "#![no_std]\npub fn a() {} pub fn b() {}", &["a", "b"], session);
+        let up = &mut *u as *mut Unit;
+        owner::call(owner::Class::Program, || unsafe {
+            assert!(u.tier1.is_some());
+            for (&id, invalid) in ids.iter().zip([false, true]) {
+                let (code, pc, relocs) = compile_fn(up, id).unwrap();
+                let (first, last) = if invalid { (3, 4) } else { (1, 2) };
+                let o3 = {
+                    let _kind = code_as(CodeKind::new(tier::O3, origin::FRESH));
+                    u.install(id, &code, &relocs, pc.clone(), first).unwrap()
+                };
+                u.install(id, &code, &relocs, pc, last).unwrap();
+                if invalid {
+                    crate::invalid::invalidate(&mut u, |g| g.gen() == first, last, "invalidated code", None, "a test's layout patch");
+                }
+                assert_eq!(crate::stale::lookup(o3).is_some(), invalid);
+                assert_eq!(u.rollback_gen(last), vec![id]);
+                assert_eq!(u.fns[id as usize].is_o3(Ordering::Relaxed), !invalid);
+                let state = (*tier_rec(&u.slots, id).add(3)).load(Ordering::SeqCst);
+                assert_eq!(state == T_QUEUED, !invalid, "a stub's next body counts");
+                assert_eq!(slot_ready_fast(&u, id), (!invalid).then_some(o3));
+            }
         });
     }
 
@@ -5263,7 +4848,7 @@ pub(crate) mod tests {
             assert_eq!(f.digest.as_ref(), Some(&expected));
             let d = crate::gate::of_func(f);
             assert!(matches!(d.own, crate::gate::Dg::Taken(_)));
-            assert!(d.ctx.iter().all(|(_, d, _)| !matches!(d, crate::gate::Dg::Unknown)));
+            assert!(d.ctx.iter().all(|(_, d)| !matches!(d, crate::gate::Dg::Unknown)));
         };
         crate::coverage::enable();
         assert!(prefront_slot(&front, covered));
@@ -5275,7 +4860,7 @@ pub(crate) mod tests {
                 l.func.clone()
             };
             crate::coverage::instrument(up, covered, &mut reference);
-            assert!(reference.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Coverage { .. })));
+            assert!(reference.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Coverage { .. })));
             let (prep, _) = prepare_rir_from(up, covered, false, None, RirMode::Baseline).unwrap();
             check(&prep.func, crate::gate::take(&reference));
 
@@ -5309,7 +4894,7 @@ pub(crate) mod tests {
             let (code, pc, relocs) = compile_fn(up, id).unwrap();
             let at = u.install(id, &code, &relocs, pc, 0).unwrap();
             let f = &u.fns[id as usize];
-            assert!(f.meta().rir.as_ref().unwrap().baseline);
+            assert!(f.meta().rir.as_ref().unwrap().baseline());
             assert!(f.meta().lowering.is_none(), "cold baseline retained its lowering");
             at
         });
@@ -5368,11 +4953,11 @@ pub(crate) mod tests {
             owner::call(owner::Class::Program, || unsafe {
                 assert!(base_leaf_wanted(&u, callee));
                 build_rir_mode(up, caller, RirMode::Baseline).unwrap();
-                assert!(u.fns[caller as usize].meta().rir.as_ref().unwrap().baseline);
+                assert!(u.fns[caller as usize].meta().rir.as_ref().unwrap().baseline());
                 assert_eq!(u.direct_inlined_deps(caller), [callee]);
                 let e = &u.fns[callee as usize];
                 if normal {
-                    assert!(e.meta().rir.as_ref().is_some_and(|r| !r.baseline), "legacy baseline uses normal RIR");
+                    assert!(e.meta().rir.as_ref().is_some_and(|r| !r.baseline()), "legacy baseline uses normal RIR");
                 } else {
                     assert!(e.meta().rir.is_none() && e.meta().lowering.is_none(), "a raw leaf must not publish a slot build");
                     let prepare = || prepare_rir_from(up, caller, false, None, RirMode::Baseline).unwrap().0.callees.remove(0).1;
@@ -5417,33 +5002,30 @@ pub(crate) mod tests {
                 let id = u.fn_id(FnKey::Inst(def, Vec::new()));
                 let raw = source_rir(up, id).unwrap();
                 raw.verify().unwrap();
-                assert!(!raw.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Call(..))), "{caller}: {}", raw.dump());
+                assert!(!raw.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, relax_backend::rir::any_call!())), "{caller}: {}", raw.dump());
                 build_rir_mode(up, id, RirMode::Baseline).unwrap();
                 let f = u.fns[id as usize].meta().rir.as_ref().unwrap();
-                assert!(f.inl_slots.is_empty(), "{caller}: accessor needed inline slots {:?}", f.inl_slots);
-                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Call(..))), "{caller}: {}", f.dump());
+                assert!(f.aux().inl_slots.is_empty(), "{caller}: accessor needed inline slots {:?}", f.aux().inl_slots);
+                assert!(!f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, relax_backend::rir::any_call!())), "{caller}: {}", f.dump());
             }
         });
     }
 
     #[test]
-    fn baseline_leaf_cache_order_independent_across_o2_and_o3() {
-        isolated_test!(baseline_leaf_cache_order_independent_across_o2_and_o3);
+    fn baseline_leaf_cache_order_independent_across_tiers() {
+        isolated_test!(baseline_leaf_cache_order_independent_across_tiers);
         crate::borrowck::lazy::disable_gandalf();
         let mut reference = None;
-        for tier in ["cold", "baseline", "O1", "O2", "O3"] {
+        for tier in ["cold", "baseline", "O1", "O3"] {
             let (mut u, ids) = unit_of("leaf_order", BASE_INLINE_SRC, &["caller", "len"], false);
             let (caller, callee) = (ids[0], ids[1]);
             let up = &mut *u as *mut Unit;
             unsafe { UNIT = up };
             if tier != "cold" {
                 owner::call(owner::Class::Program, || unsafe {
-                    let _o2 = O2Scope::set(tier == "O2");
-                    u.fns[callee as usize].set_hot_hint(tier == "O2", Ordering::Relaxed);
                     build_rir_mode(up, callee, if tier == "baseline" { RirMode::Baseline } else { RirMode::Normal }).unwrap();
                     let rir = u.fns[callee as usize].meta().rir.as_ref().unwrap();
-                    assert_eq!(rir.baseline, tier == "baseline");
-                    assert_eq!(rir.full, tier == "O2");
+                    assert_eq!(rir.baseline(), tier == "baseline");
                     let (code, pc, relocs) = compile_fn(up, callee).unwrap();
                     u.install(callee, &code, &relocs, pc, 0).unwrap();
                 });
@@ -5461,26 +5043,6 @@ pub(crate) mod tests {
             });
             assert_eq!(reference.get_or_insert_with(|| result.clone()), &result, "caller -> len changed at {tier}");
         }
-    }
-
-    #[test]
-    fn hot_hint_does_not_propagate_transitively_from_non_marked_o2() {
-        isolated_test!(hot_hint_does_not_propagate_transitively_from_non_marked_o2);
-        crate::borrowck::lazy::disable_gandalf();
-        let source = "#![no_std] #[relax(O2)] pub fn root(x: u32) -> u32 { if x == 0 { cold(x) } else { mid(x) } }
-            #[cold] fn cold(x: u32) -> u32 { x } fn mid(x: u32) -> u32 { leaf(x) } fn leaf(x: u32) -> u32 { x }";
-        let (mut u, ids) = unit_of("hint", source, &["root", "cold", "mid", "leaf"], false);
-        let up = &mut *u as *mut Unit;
-        unsafe { UNIT = up };
-        owner::call(owner::Class::Program, || unsafe {
-            let _o2 = O2Scope::set(true);
-            let hinted = |i: usize| (&*up).fns[ids[i] as usize].is_hot_hint(Ordering::Relaxed);
-            let (root, _) = prepare_rir_from(up, ids[0], false, None, RirMode::Normal).unwrap();
-            assert!(root.func.full && hinted(2), "the explicit mark hints its warm callee");
-            assert!(!hinted(1), "the cold branch must not receive a hint");
-            let (mid, _) = prepare_rir_from(up, ids[2], false, None, RirMode::Normal).unwrap();
-            assert!(mid.func.full && !hinted(3), "an inherited hint must stop after one hop");
-        });
     }
 
     #[test]
@@ -5516,10 +5078,10 @@ pub(crate) mod tests {
         let codes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
         let installed = u.fns[id as usize].code;
         let published = unsafe { slot_ready_fast(&u, id) }.expect("the claim must publish an entry");
-        // install_compiled returns the body to its builder. With tier counters
-        // enabled the published slot points at its counting stub for later calls.
+        // install_compiled returns the body to its builder.
         assert!(codes.contains(&installed), "the builder received the installed body");
-        assert_eq!(codes.iter().filter(|&&a| a == published).count(), if published == installed { 16 } else { 15 }, "all waiters received the published slot");
+        assert_eq!(published, installed);
+        assert_eq!(codes.iter().filter(|&&a| a == published).count(), 16, "all waiters received the published slot");
         assert!((1..=2).contains(&LAZY_FRONT_REQUESTS.load(Ordering::Relaxed)));
     }
 
@@ -5537,17 +5099,17 @@ pub(crate) mod tests {
             let out = owner::call(owner::Class::Program, || unsafe {
                 if callee_first {
                     build_rir_mode(up, callee, RirMode::Normal).unwrap();
-                    assert!((&*up).fns[callee as usize].meta().rir.as_ref().is_some_and(|r| !r.baseline), "the callee must have normal RIR first");
+                    assert!((&*up).fns[callee as usize].meta().rir.as_ref().is_some_and(|r| !r.baseline()), "the callee must have normal RIR first");
                 } else {
                     assert!((&*up).fns[callee as usize].meta().rir.is_none());
                 }
                 let (prep, _) = prepare_rir_from(up, caller, false, None, RirMode::Baseline).unwrap();
-                assert!(prep.func.baseline && !prep.cfg.inline, "callee_first={callee_first}: a baseline preparation with inlining on");
+                assert!(prep.func.baseline() && !prep.cfg.inline, "callee_first={callee_first}: a baseline preparation with inlining on");
                 assert!(prep.callees.is_empty() && prep.deferred.is_empty(), "callee_first={callee_first}: a baseline preparation took inline candidates");
                 build_rir_mode(up, caller, RirMode::Baseline).unwrap();
                 let u = &*up;
                 let rir = u.fns[caller as usize].meta().rir.as_ref().unwrap();
-                assert!(rir.baseline);
+                assert!(rir.baseline());
                 assert!(u.direct_inlined_deps(caller).is_empty(), "callee_first={callee_first}: a baseline build inlined a callee");
                 let rir = rir.dump();
                 let (code, _, _) = compile_fn(up, caller).unwrap();
@@ -5574,7 +5136,7 @@ pub(crate) mod tests {
         let up = &mut *u as *mut Unit;
         crate::owner::call(crate::owner::Class::Program, || unsafe {
             let mut func = relax_backend::rir::Func::new("a".into(), 0);
-            func.nounwind_inputs = vec![(c, true), (e, false)];
+            func.aux_mut().nounwind_inputs = vec![(c, true), (e, false)];
             store_rir(up, a, func, vec![(b, 0)], 0, RIR_OWN);
             note_fact_reads(&mut *up, a, vec![d]);
         });
@@ -5622,7 +5184,7 @@ pub(crate) mod tests {
         assert_eq!(u.direct_summary_deps_callees(a).collect::<Vec<_>>(), [c, d].map(Callee::from_slot));
         assert_eq!(u.copies_of(b).as_ref(), [a], "the inlined body's copy record names its host");
         for (x, what) in [(c, "a nounwind callee"), (d, "a nocapture callee"), (e, "a callee that may unwind")] {
-            assert!(!u.copies_of(x).contains(&a) && !u.copy_hosts_of(x).contains(&a), "{what} holds no copy record of its caller");
+            assert!(!u.copies_of(x).contains(&a), "{what} holds no copy record of its caller");
         }
         // (the disk cache's certificate still reads every kind from body_deps)
         let deps = u.body_deps.get(&a).cloned().unwrap_or_default();

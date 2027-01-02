@@ -286,7 +286,7 @@ impl H3Connection {
         if !c.is_server() || self.requests.get(&id).is_none_or(|s| s.final_headers) {
             return Err(invalid("unknown request stream"));
         }
-        let mut section = vec![(":status".into(), status.to_string())];
+        let mut section: Headers = vec![(":status".into(), format_args!("{status}").into())];
         section.extend(fields.iter().cloned());
         let desc = validate(&section, false, false).map_err(invalid)?;
         if status < 200 && fin {

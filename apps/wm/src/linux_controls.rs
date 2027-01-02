@@ -32,7 +32,7 @@ use makepad_widgets::makepad_platform::linux_input::{
 };
 use makepad_widgets::makepad_platform::linux_display::display_profiles::ProfileSettings;
 use makepad_widgets::makepad_platform::linux_display::{DisplayPacing, LinuxDisplayCommand, LinuxDisplaySnapshot, VirtualPanels};
-use shell::display_layout::{no_output_desktop, shown_mode, viewer_desktop, viewer_desktop_gives_way, virtual_env_pinned, virtual_restore, DisplayLayout, SavedVirtual, VirtualSize};
+use shell::display_layout::{no_output_desktop, shown_mode, viewer_desktop, viewer_desktop_gives_way, virtual_env_pinned, virtual_fit, virtual_restore, DisplayLayout, SavedVirtual, VirtualSize};
 use shell::display_menu::{DisplayConfig, DisplayTrials, TrialOut};
 use shell::panels::{PanelKind, ShellPanel};
 use shell::system_linux::{
@@ -152,6 +152,8 @@ pub struct LinuxControls {
     /// The mode of the output that last showed the main screen this session
     /// (`display_layout::shown_mode`).
     last_shown: Option<(u32, u32, u32)>,
+    /// What the virtual display is drawn with (`display_layout::virtual_fit`).
+    virtual_fit: Option<f64>,
     /// Why the renderer refused the desktop `no_output_desktop` asked for,
     /// as last said.
     no_output_refused: Option<String>,
@@ -166,6 +168,9 @@ pub struct LinuxControls {
     /// Armed by a main-window geometry change: the frame after it, the open
     /// flyout re-reads its bar module's rect, which the bar has re-laid out.
     reanchor_frame: NextFrame,
+    /// The newest scale of a slider drag, and the frame that applies it.
+    scale_live: Option<u32>,
+    scale_frame: NextFrame,
     /// "Restart desktop now" was confirmed (the saved render-on GPU was
     /// present at the time): `poll_linux_controls` calls `cx.quit()` once
     /// the pending or last `SaveDisplayLayout`'s outcome has landed, and
@@ -245,11 +250,30 @@ impl LinuxControls {
         take_layout_save(self.layout_loaded, &mut self.layout_save)
     }
 
+    /// The followed viewer's scale once one has reported, for the pixels
+    /// the desktop is drawn with: a renderer that draws fewer than the
+    /// viewer's window has keeps the desktop's size in points.
+    fn viewer_scale(&self) -> Option<u32> {
+        let (_, _, _, scale) = self.viewer.filter(|(_, _, _, scale)| *scale > 0)?;
+        Some((f64::from(scale) * self.virtual_fit.unwrap_or(1.0)).round() as u32)
+    }
+
     /// The virtual desktop's scale: the followed viewer's while one has
     /// reported, else the saved one.
     fn virtual_scale(&self, saved: &SavedVirtual) -> u32 {
-        let viewer = self.viewer.map(|(_, _, _, scale)| scale).filter(|scale| *scale > 0);
-        viewer.filter(|_| saved.follow).unwrap_or(saved.scale).clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX)
+        self.viewer_scale().filter(|_| saved.follow).unwrap_or(saved.scale).clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX)
+    }
+
+    /// The new inventory's fit (`display_layout::virtual_fit`). Answers the
+    /// scale to apply when that changes a followed viewer's.
+    fn take_virtual_fit(&mut self, fit: Option<f64>) -> Option<u32> {
+        let was = std::mem::replace(&mut self.virtual_fit, fit).unwrap_or(1.0);
+        if fit.is_none_or(|fit| fit == was) {
+            return None;
+        }
+        self.viewer_scale()?;
+        let saved = self.virtual_saved().or(self.viewer_desktop.then(SavedVirtual::first_pick)).filter(|saved| saved.follow)?;
+        Some(self.virtual_scale(&saved))
     }
 
     /// The saved virtual desktop, as this session holds it.
@@ -305,6 +329,7 @@ impl App {
             log!("wm: display scale {hundredths} not applied: no main window");
             return false;
         };
+        self.linux_controls.scale_live = None;
         cx.set_window_dpi_override(window_id, Some(hundredths as f64 / 100.0));
         self.linux_controls.reanchor_frame = cx.new_next_frame();
         true
@@ -396,6 +421,10 @@ impl App {
             Ok(()) => {
                 self.linux_controls.viewer_desktop = true;
                 self.linux_controls.no_output_refused = None;
+                if self.linux_controls.viewer.is_some_and(|(_, _, _, scale)| scale > 0) {
+                    let scale = self.linux_controls.virtual_scale(&saved);
+                    self.apply_dpi_scale(cx, scale);
+                }
                 log!("wm: no output shows the desktop: a virtual display of {} is the desktop until a monitor shows one (not saved)", saved.target(viewer).mode_string());
             }
             // (asked again at the next poll; said once per refusal)
@@ -477,10 +506,19 @@ impl App {
         if self.linux_controls.reanchor_frame.is_event(event).is_some() {
             self.reanchor_shell_panel(cx);
         }
+        if self.linux_controls.scale_frame.is_event(event).is_some() {
+            if let Some(value) = self.linux_controls.scale_live.take() {
+                self.apply_dpi_scale(cx, value);
+                self.redraw_all(cx);
+            }
+        }
         if let Event::LinuxDisplayResult(ev) = event {
             self.display_result(cx, &ev.command, &ev.result);
         }
         if let Event::LinuxDisplays = event {
+            if let Some(scale) = self.linux_controls.take_virtual_fit(virtual_fit(&cx.linux_display_snapshot())) {
+                self.apply_dpi_scale(cx, scale);
+            }
             // The open Display menu and Settings show it now, not at the next tick: modes read
             // late (EDID) or a mode that took.
             self.poll_linux_controls(cx);
@@ -506,6 +544,15 @@ impl App {
     }
 
     pub(crate) fn linux_control(&mut self, cx: &mut Cx, action: ControlAction) {
+        // A drag's steps come as fast as the pointer reports, and each lays the whole desktop out
+        // again: the newest one applies with the next frame.
+        if let ControlAction::DpiScaleLive(value) = action {
+            self.linux_controls.dpi_user_set = true;
+            self.linux_controls.dpi_loaded_applied = true;
+            self.linux_controls.scale_live = Some(value.clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX));
+            self.linux_controls.scale_frame = cx.new_next_frame();
+            return;
+        }
         self.poll_linux_controls(cx);
         let action = match action {
             // While the desktop is virtual the scale slider is the virtual
@@ -513,14 +560,6 @@ impl App {
             // normal one.
             ControlAction::DpiScale(value) if self.linux_controls.virtual_saved().is_some() => {
                 self.linux_control(cx, ControlAction::VirtualScale(value));
-                return;
-            }
-            ControlAction::DpiScaleLive(value) => {
-                let value = value.clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX);
-                self.linux_controls.dpi_user_set = true;
-                self.linux_controls.dpi_loaded_applied = true;
-                self.apply_dpi_scale(cx, value);
-                self.redraw_all(cx);
                 return;
             }
             ControlAction::DpiScale(value) => {
@@ -741,21 +780,30 @@ impl App {
 
     pub(crate) fn poll_linux_controls(&mut self, cx: &mut Cx) {
         if self.gallery || self.test_desk { return; }
+        let state = &mut self.linux_controls;
+        // MakepadOS has none of the services the worker talks to (D-Bus, PipeWire, sysfs),
+        // so mark the display layout read as settled once and let `no_output_desktop` give
+        // headless / scope-HDMI sessions a full-size virtual desktop instead of the fallback.
+        if !state.attempted {
+            state.attempted = true;
+            if cfg!(makepad_os) {
+                state.layout_loaded = true;
+                state.virtual_restore_done = true;
+            } else {
+                match SystemController::start(&cx.thread_spawner()) {
+                    Ok(controller) => state.controller = Some(controller),
+                    Err(error) => {
+                        state.notice = format!("System controls could not start: {error}");
+                        log!("wm: {}", state.notice);
+                    }
+                }
+            }
+        }
         if self.linux_controls.viewer_desktop && self.linux_controls.virtual_saved().is_none() && viewer_desktop_gives_way(&cx.linux_display_snapshot()) {
             self.viewer_desktop_give_way(cx);
         }
         self.no_output_desktop(cx);
         let state = &mut self.linux_controls;
-        if !state.attempted {
-            state.attempted = true;
-            match SystemController::start(&cx.thread_spawner()) {
-                Ok(controller) => state.controller = Some(controller),
-                Err(error) => {
-                    state.notice = format!("System controls could not start: {error}");
-                    log!("wm: {}", state.notice);
-                }
-            }
-        }
         let mut changed = false;
         let mut headset_pending = None;
         let snapshot = if let Some(controller) = state.controller.as_mut() {
@@ -1212,6 +1260,25 @@ mod tests {
         assert_eq!(queued.render_on, Some("0000:01:00.0 1234:5678".to_string()));
         assert_eq!(queued.virtual_display, saved.virtual_display);
         assert_eq!(controls.take_layout_save(), None);
+    }
+
+    #[test]
+    fn a_viewers_scale_follows_the_pixels_its_desktop_is_drawn_with() {
+        let mut controls = LinuxControls { viewer_desktop: true, ..Default::default() };
+        let pick = SavedVirtual::first_pick();
+        assert_eq!(controls.take_virtual_fit(Some(0.5)), None, "no viewer has said its scale");
+        assert_eq!(controls.virtual_scale(&pick), pick.scale, "the saved scale is for the drawn pixels");
+        controls.viewer = Some((2236, 1570, 120_000, 200));
+        assert_eq!(controls.take_virtual_fit(Some(0.5)), None, "nothing changed");
+        assert_eq!(controls.virtual_scale(&pick), 100);
+        assert_eq!(controls.take_virtual_fit(Some(1.0)), Some(200), "drawn whole");
+        assert_eq!(controls.take_virtual_fit(Some(0.75)), Some(150));
+        assert_eq!(controls.take_virtual_fit(Some(0.25)), Some(DISPLAY_SCALE_MIN), "never below the smallest");
+        assert_eq!(controls.take_virtual_fit(None), None, "the panels are the desktop again");
+        controls.viewer_desktop = false;
+        assert_eq!(controls.take_virtual_fit(Some(0.5)), None, "no desktop of the viewer's");
+        controls.layout = Some(layout("virtual 1920x1080@60 scale=150 follow=off\n"));
+        assert_eq!(controls.take_virtual_fit(Some(1.0)), None, "a desktop that follows nobody keeps its own");
     }
 
     #[test]

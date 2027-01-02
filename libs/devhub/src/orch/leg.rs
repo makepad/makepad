@@ -326,7 +326,7 @@ impl Held {
     /// its asks looked under the bare kind, so a leg never got its measured RAM (a jitlegs leg
     /// asked 6 GB for a 4.3 GB peak, 11-03).
     pub fn acquire(spec: &Spec, on_wait: &mut dyn FnMut(&str), stop: &dyn Fn() -> bool) -> Result<Held, String> {
-        Self::acquire_with(spec, &|r| r.class = format!("leg:{}", spec.lane), on_wait, stop)
+        Self::acquire_with(spec, &|r| r.class = format!("leg:{}", spec.lane).into(), on_wait, stop)
     }
 
     /// Applies run-specific source and cost wishes before the request enters the queue.
@@ -355,7 +355,7 @@ impl Held {
         // the master's own ask (no holder pid): a restart keeps it once granted, and asks again
         // for it while queued (Sched::restore drops the dead ask)
         req.master = true;
-        req.agent = Some(spec.agent.clone());
+        req.agent = Some(spec.agent.as_str().into());
         req.since_ms = Some(spec.since_ms.unwrap_or_else(crate::proto::wall_ms));
         if spec.agent == "devhub-show" { req.priority = crate::lease::Priority::Interactive; }
         configure(&mut req);

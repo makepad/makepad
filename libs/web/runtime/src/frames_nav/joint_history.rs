@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// What the next document of a frame is made of, where its URL alone does not tell.
 #[derive(Default)]
 pub(crate) struct NextDocument {
+    /// Start of the network navigation, on the top-level document clock.
+    pub started_ms: Option<f64>,
     pub seed: Option<DocSeed>,
     /// `history.state` of the entry it belongs to.
     pub state: Option<String>,
@@ -318,7 +320,7 @@ impl PageSession {
         let mut job = self.host.doc_nav(doc, place.url);
         (job.referrer, job.referrer_policy) = place.referrer;
         self.host.frames.by_iframe.get_mut(&iframe).unwrap().next =
-            NextDocument { seed: place.seed, state: place.state, document: Some(place.document) };
+            NextDocument { seed: place.seed, state: place.state, document: Some(place.document), ..Default::default() };
         self.host.frames.joint.abandon(iframe);
         self.host.frames.joint.traversing.insert(iframe);
         navigate_iframe_job(self, iframe, job, events)

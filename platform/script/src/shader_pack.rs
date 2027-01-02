@@ -2289,7 +2289,7 @@ fn write_value_to_f32_slots(
         // left the widget in the state before.
         if let Some(obj) = value.as_object() {
             if heap.has_apply_transform(value) {
-                let carried = heap.value(obj, live_id!(value).into(), NoTrap);
+                let carried = heap.value(obj, id!(value).into(), NoTrap);
                 if !carried.is_nil() && !carried.is_err() && carried.as_object() != Some(obj) {
                     write_value_to_f32_slots(heap, carried, output, offset, slots);
                     return;
@@ -2300,7 +2300,7 @@ fn write_value_to_f32_slots(
         // Try repr(u32) enum variant objects used by script APIs.
         // These carry the numeric payload in `_repr_u32_enum_value`.
         if let Some(obj) = value.as_object() {
-            let enum_value = heap.value(obj, live_id!(_repr_u32_enum_value).into(), NoTrap);
+            let enum_value = heap.value(obj, id!(_repr_u32_enum_value).into(), NoTrap);
             if let Some(v) = enum_value.as_f64() {
                 let v = v as f32;
                 for i in 0..slots {

@@ -169,6 +169,9 @@ impl std::fmt::Display for EffectViolation {
     }
 }
 
+/// Makes the summaries of the fns it is given, in their order.
+type Summarize<'a> = &'a mut dyn FnMut(&[DefId], &(dyn Fn(DefId) -> Arc<BodyEffectSummary> + Sync)) -> Vec<Arc<BodyEffectSummary>>;
+
 /// Verify all roots, including unmodified callers of changed bodies. The check
 /// supplies fresh and replayed records. Reload enters with candidate type checks.
 /// The diagnostics: `verify_structured`'s violations in words.
@@ -178,29 +181,32 @@ pub fn verify(prog: &Program, tcx: &Tcx, crates: &[bool], summaries: Summaries) 
 
 /// The violations `verify` reports, sorted and deduplicated by their diagnostic.
 pub fn verify_structured(prog: &Program, tcx: &Tcx, crates: &[bool], summaries: Summaries) -> Vec<EffectViolation> {
-    let mut ranked = false;
-    let mut roots = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
-        let def = prog.def(d);
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn) || !prog.is_live_def(d) { continue; }
-        let c = contract(prog, d);
-        ranked |= c.lock_rank.is_some();
-        if crates.get(def.krate as usize) == Some(&true) && !c.forbid.is_empty() && CheckedBody::item(prog, d).is_some() {
-            roots.push(d);
-        }
+    verify_with(prog, tcx, crates, summaries, &Demand::of(prog), &mut |defs, make| defs.iter().map(|&d| make(d)).collect())
+}
+
+/// `verify_structured` for a caller that knows the program's `demand` and has workers for the
+/// summaries `summaries` lacks (`summarize`).
+pub fn verify_with(prog: &Program, tcx: &Tcx, crates: &[bool], mut summaries: Summaries, demand: &Demand, summarize: Summarize) -> Vec<EffectViolation> {
+    let own = |d: DefId| crates.get(prog.def(d).krate as usize) == Some(&true) && CheckedBody::item(prog, d).is_some();
+    let mut roots: Vec<DefId> = demand.roots.iter().copied().filter(|&d| own(d)).collect();
+    // A caller need not carry a directive to invert two ranked acquisitions, but it holds the
+    // first across a call of its own: only those bodies' callees are searched.
+    if !demand.ranked.is_empty() {
+        // (where every body is asked, one without a summary was replayed from before that)
+        let unknown: Vec<DefId> = demand.rank_callers(prog).iter().copied()
+            .filter(|d| summaries.get(d).is_none_or(|s| demand.every && s.is_unasked()) && own(*d)).collect();
+        let made = summarize(&unknown, &|d| Arc::new(demand::own_summary(prog, tcx, demand, d)));
+        summaries.extend(unknown.into_iter().zip(made));
+        // Visibility only filters missing summaries. A supplied summary can hold a rank
+        // acquired indirectly. Keep all such roots in the original definition order.
+        let start = roots.len();
+        roots.extend(summaries.iter().filter_map(|(&d, s)| {
+            (s.holds_rank() && (d.0 as usize) < prog.defs.len() && matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn)
+                && prog.is_live_def(d) && own(d)).then_some(d)
+        }));
+        roots[start..].sort_unstable();
     }
-    // A caller need not carry a directive to invert two ranked acquisitions.
-    if ranked {
-        for owner in crate::borrowck::body::owners(prog) {
-            let d = owner.owner;
-            if owner.kind == crate::borrowck::body::BodyKind::Function && prog.is_live_def(d)
-                && crates.get(prog.def(d).krate as usize) == Some(&true) {
-                roots.push(d);
-            }
-        }
-    }
-    verify_from(prog, tcx, crates, roots, summaries)
+    verify_from(prog, tcx, crates, roots, summaries, summarize)
 }
 
 /// The violations of fn `d`'s own contract (makepad inspect `remarks`): `verify_structured`'s
@@ -212,53 +218,55 @@ pub fn verify_fn(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<EffectViolation> {
     }
     let mut crates = vec![false; prog.crates.len()];
     crates[prog.def(d).krate as usize] = true;
-    let mut v = verify_from(prog, tcx, &crates, vec![d], Summaries::default());
+    let mut v = verify_from(prog, tcx, &crates, vec![d], Summaries::default(), &mut |defs, make| defs.iter().map(|&d| make(d)).collect());
     v.retain(|x| x.owner == d);
     v
 }
 
 /// The violations reachable from `roots` (reported for fns of `crates`).
-fn verify_from(prog: &Program, tcx: &Tcx, crates: &[bool], roots: Vec<DefId>, mut summaries: Summaries) -> Vec<EffectViolation> {
+fn verify_from(prog: &Program, tcx: &Tcx, crates: &[bool], roots: Vec<DefId>, mut summaries: Summaries, summarize: Summarize) -> Vec<EffectViolation> {
     let mut ids = HashMap::default();
     let mut frames = Vec::new();
-    let mut todo = VecDeque::from(roots);
-    while let Some(d) = todo.pop_front() {
-        if ids.contains_key(&d) { continue; }
-        let c = contract(prog, d);
-        let summary = summaries.entry(d).or_insert_with(|| {
-            if CheckedBody::item(prog, d).is_none() {
-                return Arc::new(BodyEffectSummary(vec![Node::default()]));
-            }
-            let _silent = crate::lint::Suppress::new();
-            let body = tcx.typeck_unstored(prog, d);
-            Arc::new(summarize(prog, tcx, &body))
-        });
-        ids.insert(d, frames.len());
-        for (index, node) in summary.0.iter().enumerate() {
-            let own = if index == 0 { c.clone() } else { EffectContract::default() };
-            let rank = own.lock_rank;
-            let mut local = Effects { min: rank, max: rank, ..Default::default() };
-            if rank.is_some() { local.bits |= E::LOCK; }
-            for site in &node.sites {
-                local.bits |= site.bits;
-                local.open |= site.open;
-                local.unranked |= site.bits.contains(E::LOCK) && rank.is_none();
-            }
-            for call in &node.calls {
-                for target in std::iter::once(call.target).chain(call.args.iter().map(|x| x.1)) {
-                    if let Target::Item(to) = target {
-                        if CheckedBody::item(prog, to).is_some() || contract(prog, to).lock_rank.is_some() {
-                            todo.push_back(to);
+    // Breadth first, a level at a time: the level's missing summaries are made together, and
+    // its frames are numbered in the order one queue would reach them.
+    let mut level = roots;
+    while !level.is_empty() {
+        let mut met = HashSet::default();
+        level.retain(|d| !ids.contains_key(d) && met.insert(*d));
+        let missing: Vec<DefId> = level.iter().copied().filter(|d| summaries.get(d).is_none_or(|s| s.is_unasked())).collect();
+        let made = summarize(&missing, &|d| Arc::new(demand::summary_of(prog, tcx, d)));
+        summaries.extend(missing.into_iter().zip(made));
+        let mut next = Vec::new();
+        for d in level {
+            let c = contract(prog, d);
+            ids.insert(d, frames.len());
+            for (index, node) in summaries[&d].0.iter().enumerate() {
+                let own = if index == 0 { c.clone() } else { EffectContract::default() };
+                let rank = own.lock_rank;
+                let mut local = Effects { min: rank, max: rank, ..Default::default() };
+                if rank.is_some() { local.bits |= E::LOCK; }
+                for site in &node.sites {
+                    local.bits |= site.bits;
+                    local.open |= site.open;
+                    local.unranked |= site.bits.contains(E::LOCK) && rank.is_none();
+                }
+                for call in &node.calls {
+                    for target in std::iter::once(call.target).chain(call.args.iter().map(|x| x.1)) {
+                        if let Target::Item(to) = target {
+                            if !ids.contains_key(&to) && (CheckedBody::item(prog, to).is_some() || contract(prog, to).lock_rank.is_some()) {
+                                next.push(to);
+                            }
                         }
                     }
                 }
+                let name = if node.drop_glue { "{drop glue}".into() }
+                    else if index != 0 { "{closure}".into() }
+                    else if let Some(ty) = summary::receiver(prog, tcx, d) { format!("{ty}::{}", prog.name(d)) }
+                    else { prog.name(d).to_string() };
+                frames.push(Frame { owner: d, name, index, contract: own, local, unresolved: None, edges: Vec::new() });
             }
-            let name = if node.drop_glue { "{drop glue}".into() }
-                else if index != 0 { "{closure}".into() }
-                else if let Some(ty) = summary::receiver(prog, tcx, d) { format!("{ty}::{}", prog.name(d)) }
-                else { prog.name(d).to_string() };
-            frames.push(Frame { owner: d, name, index, contract: own, local, unresolved: None, edges: Vec::new() });
         }
+        level = next;
     }
     if frames.is_empty() { return Vec::new(); }
     let node = |i: usize| &summaries[&frames[i].owner].0[frames[i].index];
@@ -636,6 +644,92 @@ mod tests {
         assert!(violations.iter().any(|v| v.fn_name == "generic" && v.kind == ViolationKind::IndirectOpen), "{errors:#?}");
         assert!(violations.iter().any(|v| v.fn_name == "custom" && v.forbidden.contains("alloc")), "{errors:#?}");
         assert!(!violations.iter().any(|v| matches!(v.fn_name.as_str(), "plain" | "moved" | "unstable" | "mapped")), "{errors:#?}");
+    }
+
+    /// A body no directive asks about has no summary of its own, and a check that supplies those
+    /// reports what a search that makes every summary reports.
+    #[test]
+    fn unasked_bodies_change_no_violation() {
+        let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source(r#"
+            pub struct Guard;
+            impl Drop for Guard { fn drop(&mut self) {} }
+            pub struct Table;
+            impl Table {
+                #[relax::lock_rank(1)] fn low(&self) -> Guard { Guard }
+                #[relax::lock_rank(8)] fn high(&self) -> Guard { Guard }
+            }
+            fn middle(t: &Table) { inner(t); }
+            fn inner(t: &Table) { let _g = t.low(); }
+            pub fn inverted(t: &Table) { let _g = t.high(); middle(t); }
+            pub fn by_path(t: &Table) { let _g = Table::high(t); middle(t); }
+            pub fn in_closure(t: &Table) { let f = || { let _g = t.high(); middle(t); }; f(); }
+            pub fn by_value(t: &Table) { let f = Table::high; let _g = f(t); middle(t); }
+            pub fn plain(t: &Table) { middle(t); }
+            pub fn alone(x: u32) -> u32 { x + 1 }
+            #[relax::no_panic] pub fn proves(x: u32) -> u32 { alone(x) }
+            mod other { pub fn far(xs: &[u32]) -> u32 { xs[0] } }
+        "#, 2021, "unasked");
+        let mut crates = vec![false; prog.crates.len()];
+        crates[user as usize] = true;
+        let demand = Demand::of(&prog);
+        assert!(demand.stands(&prog));
+        let (mut all, mut asked, mut unasked) = (Summaries::default(), Summaries::default(), Vec::new());
+        for owner in crate::borrowck::body::owners(&prog).filter(|o| prog.def(o.owner).krate == user) {
+            let d = owner.owner;
+            let body = tcx.typeck_unstored(&prog, d);
+            assert!(body.errors.is_empty(), "{:?}", body.errors);
+            let full = summarize(&prog, &tcx, &body);
+            assert!(demand.asks(&body) || !full.holds_rank(), "an unasked body holds no rank: {}", prog.name(d));
+            if !demand.asks(&body) { unasked.push(prog.name(d)); }
+            asked.insert(d, Arc::new(if demand.asks(&body) { full.clone() } else { BodyEffectSummary::unasked() }));
+            all.insert(d, Arc::new(full));
+        }
+        unasked.sort();
+        assert_eq!(unasked, ["alone", "drop", "far", "middle", "plain"]);
+        let whole = verify_structured(&prog, &tcx, &crates, all);
+        let mut names: Vec<_> = whole.iter().map(|v| v.fn_name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["by_path", "by_value", "in_closure", "inverted", "proves"], "{whole:#?}");
+        assert_eq!(verify_structured(&prog, &tcx, &crates, asked.clone()), whole, "the check's summaries");
+        assert_eq!(verify_structured(&prog, &tcx, &crates, Summaries::default()), whole, "no summaries");
+        // the summaries made on workers change nothing either
+        let made = verify_with(&prog, &tcx, &crates, asked, &demand, &mut |defs, make| crate::lint::par_each(defs, |&d| make(d)));
+        assert_eq!(made, whole, "summaries made in parallel");
+    }
+
+    #[test]
+    fn replayed_rank_holders_are_roots_even_outside_the_acquisition_scope() {
+        let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source(r#"
+            mod locks {
+                #[relax::lock_rank(1)] fn low() {}
+                pub fn helper() { low(); }
+            }
+            pub fn caller() { locks::helper(); }
+        "#, 2021, "rank_scopes");
+        let mut crates = vec![false; prog.crates.len()];
+        crates[user as usize] = true;
+        let demand = Demand::of(&prog);
+        let callers: Vec<_> = demand.rank_callers(&prog).iter().copied()
+            .filter(|&d| prog.def(d).krate == user).map(|d| prog.name(d)).collect();
+        assert_eq!(callers, ["low", "helper"]);
+        let caller = crate::borrowck::body::owners(&prog).find(|o| prog.def(o.owner).krate == user && prog.name(o.owner) == "caller").unwrap().owner;
+        let mut summary = summarize(&prog, &tcx, &tcx.typeck_unstored(&prog, caller));
+        summary.0[0].calls[0].held = Some(8);
+        let mut replay = Summaries::default();
+        replay.insert(caller, Arc::new(summary));
+        let errors = verify_with(&prog, &tcx, &crates, replay.clone(), &demand, &mut |defs, make| {
+            defs.iter().map(|&d| {
+                let summary = make(d);
+                replay.insert(d, summary.clone());
+                summary
+            }).collect()
+        });
+        assert_eq!(errors.len(), 1);
+        assert_eq!((errors[0].owner, errors[0].kind, errors[0].site_rank), (caller, ViolationKind::LockOrder, Some(1)));
+        assert_eq!(verify_with(&prog, &tcx, &crates, replay, &demand, &mut |defs, _| {
+            assert!(defs.is_empty());
+            Vec::new()
+        }), errors);
     }
 
     /// `verify`'s diagnostics are the structured violations in words, one for one, and each

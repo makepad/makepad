@@ -62,7 +62,6 @@ use crate::{
     widget_async::CxSplashVmExt,
     widget_tree::CxWidgetExt,
 };
-use std::collections::HashMap;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -348,7 +347,7 @@ pub struct TileList {
     /// caller writes `Tile := …` on. Without a way in, such an owner has
     /// to send its callers through it to reach the layout inside.
     #[rust]
-    pub templates: HashMap<LiveId, ScriptObjectRef>,
+    pub templates: FastHashMap<LiveId, ScriptObjectRef>,
     #[rust]
     draw_state: DrawStateWrap<()>,
     /// How many items the host says there are.
@@ -464,7 +463,7 @@ impl Widget for TileList {
             }
             // Without this the design overlay cannot reach the list, and
             // through it the rows: nothing else puts the slot in the tree.
-            cx.widget_tree_insert_child(self.uid, live_id!(list), self.list.clone());
+            cx.widget_tree_insert_child(self.uid, id!(list), self.list.clone());
             if self.list.draw_walk(cx, scope, walk).is_step() {
                 // The list has opened its turtle, so there is finally a
                 // width to divide.
@@ -585,7 +584,7 @@ impl TileList {
             let Some(base) = self.grid.index(row, 0) else {
                 continue;
             };
-            let widget = list.item(cx, row, live_id!(Row));
+            let widget = list.item(cx, row, id!(Row));
             // What the row can actually back, not what the arithmetic asked
             // for: a slot with no tile behind it would be handed to the host
             // as a placement it can fill and never see.
@@ -648,14 +647,14 @@ impl TileList {
     /// template of its own puts it in `templates` and lets the next draw
     /// build from it.
     fn new_tile(&mut self, cx: &mut Cx) -> Option<WidgetRef> {
-        if !self.templates.contains_key(&live_id!(Tile)) {
+        if !self.templates.contains_key(&id!(Tile)) {
             if !self.warned {
                 self.warned = true;
                 warning!("TileList has no Tile template: add `Tile := ...` to the instance");
             }
             return None;
         }
-        let template = self.templates.get(&live_id!(Tile))?;
+        let template = self.templates.get(&id!(Tile))?;
         let value: ScriptValue = template.as_object().into();
         // Built in the VM whose heap minted the template, not in the main
         // one: a list living in an isolate would otherwise dereference an
@@ -1215,7 +1214,7 @@ mod tests {
         });
         assert_eq!(tiles.columns, 3, "the instance was not applied at all");
         assert!(
-            tiles.templates.contains_key(&live_id!(Tile)),
+            tiles.templates.contains_key(&id!(Tile)),
             "the face a caller wrote never reached the map"
         );
         assert!(

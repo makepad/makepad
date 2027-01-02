@@ -173,6 +173,11 @@ pub unsafe extern "C" fn readdir64(stream: *mut DirStream) -> *mut Dirent64 {
 }
 
 #[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn readdir(stream: *mut DirStream) -> *mut Dirent64 {
+    readdir64(stream)
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn rewinddir(stream: *mut DirStream) {
     match &mut (*stream).source {
         DirSource::Memory { next, .. } => *next = 0,

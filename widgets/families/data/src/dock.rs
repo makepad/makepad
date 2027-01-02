@@ -4,6 +4,7 @@ use crate::{
     makepad_draw::*,
     makepad_micro_serde::*,
     next_frame_gate::NextFrameGates,
+    scan::{scan_spawn, ScanSpawned},
     splitter::{Splitter, SplitterAction, SplitterAlign, SplitterAxis},
     tab::Tab,
     tab_bar::{TabBar, TabBarAction},
@@ -202,15 +203,19 @@ pub struct Dock {
     #[rust]
     splitters: ComponentMap<LiveId, Splitter>,
     #[rust]
-    unclamped_splitters: std::collections::HashSet<LiveId>,
+    unclamped_splitters: FastHashSet<LiveId>,
 
     #[rust]
-    dock_items: HashMap<LiveId, DockItem>,
+    dock_items: FastHashMap<LiveId, DockItem>,
     /// The tab most recently selected across all of the tab bars, if any.
     #[rust]
     current_tab: Option<LiveId>,
     #[rust]
-    templates: HashMap<LiveId, ScriptObjectRef>,
+    templates: FastHashMap<LiveId, ScriptObjectRef>,
+    /// A collect run's body per template, tab bar and splitter, drawn with the dock (see
+    /// `makepad_widgets_core::scan`).
+    #[rust]
+    scan_spawned: ScanSpawned,
     #[rust]
     items: ComponentMap<LiveId, (LiveId, WidgetRef)>,
     #[rust]
@@ -446,7 +451,7 @@ impl WidgetNode for Dock {
 
 pub struct DockVisibleItemIterator<'a> {
     stack: &'a mut Vec<(LiveId, usize)>,
-    dock_items: &'a HashMap<LiveId, DockItem>,
+    dock_items: &'a FastHashMap<LiveId, DockItem>,
     items: &'a ComponentMap<LiveId, (LiveId, WidgetRef)>,
 }
 
@@ -710,7 +715,7 @@ impl DockItem {
 }
 
 fn preserve_item_for_layout(
-    dock_items: &HashMap<LiveId, DockItem>,
+    dock_items: &FastHashMap<LiveId, DockItem>,
     id: LiveId,
     old_kind: LiveId,
 ) -> bool {
@@ -1266,7 +1271,7 @@ impl Dock {
     }
 
     fn set_parent_split_in_items(
-        dock_items: &mut HashMap<LiveId, DockItem>,
+        dock_items: &mut FastHashMap<LiveId, DockItem>,
         what_item: LiveId,
         replace_item: LiveId,
     ) -> bool {
@@ -1288,7 +1293,7 @@ impl Dock {
     }
 
     fn remove_tabs_container_from_tree(
-        dock_items: &mut HashMap<LiveId, DockItem>,
+        dock_items: &mut FastHashMap<LiveId, DockItem>,
         tabs_id: LiveId,
     ) -> Option<LiveId> {
         let mut found: Option<(LiveId, LiveId)> = None;
@@ -1331,7 +1336,7 @@ impl Dock {
     /// splitter of the other axis counts as one, because along this one
     /// it is a single band.
     fn axis_leaves(
-        dock_items: &HashMap<LiveId, DockItem>,
+        dock_items: &FastHashMap<LiveId, DockItem>,
         id: LiveId,
         axis: SplitterAxis,
         ) -> usize {
@@ -1339,7 +1344,7 @@ impl Dock {
     }
 
     fn axis_leaves_within(
-        dock_items: &HashMap<LiveId, DockItem>,
+        dock_items: &FastHashMap<LiveId, DockItem>,
         id: LiveId,
         axis: SplitterAxis,
         depth: usize,
@@ -1364,7 +1369,7 @@ impl Dock {
     /// id and its near child keeps its slot; the far side is pushed
     /// down into a new splitter that holds the newcomer beside it.
     fn insert_between_split_children_in_items(
-        dock_items: &mut HashMap<LiveId, DockItem>,
+        dock_items: &mut FastHashMap<LiveId, DockItem>,
         split_id: LiveId,
         new_tabs_id: LiveId,
         new_split_id: LiveId,
@@ -1407,7 +1412,7 @@ impl Dock {
     }
 
     fn split_tabs_container_in_items(
-        dock_items: &mut HashMap<LiveId, DockItem>,
+        dock_items: &mut FastHashMap<LiveId, DockItem>,
         target_tabs_id: LiveId,
         new_tabs_id: LiveId,
         new_split_id: LiveId,
@@ -1518,7 +1523,7 @@ impl Dock {
     }
 
     fn remap_drop_tabs_after_move_in_items(
-        dock_items: &HashMap<LiveId, DockItem>,
+        dock_items: &FastHashMap<LiveId, DockItem>,
         tabs_id: LiveId,
     ) -> Option<LiveId> {
         // Splitters count as well as tab containers: an outer drop aims
@@ -1555,7 +1560,7 @@ impl Dock {
     }
 
     fn insert_tab_before_tab_in_items(
-        dock_items: &mut HashMap<LiveId, DockItem>,
+        dock_items: &mut FastHashMap<LiveId, DockItem>,
         target_tab_id: LiveId,
         tab_id: LiveId,
     ) -> Option<(LiveId, usize)> {
@@ -2296,7 +2301,7 @@ impl Dock {
     }
 
     pub fn load_state(&mut self, cx: &mut Cx, dock_items: HashMap<LiveId, DockItem>) {
-        self.dock_items = dock_items;
+        self.dock_items = dock_items.into_iter().collect();
         self.current_tab = None;
         self.items.clear();
         self.tab_bars.clear();
@@ -2319,6 +2324,7 @@ impl Dock {
         cx: &mut Cx,
         dock_items: HashMap<LiveId, DockItem>,
     ) {
+        let dock_items: FastHashMap<LiveId, DockItem> = dock_items.into_iter().collect();
         self.items
             .retain(|id, (old_kind, _)| preserve_item_for_layout(&dock_items, *id, *old_kind));
         self.dock_items = dock_items;
@@ -2673,6 +2679,18 @@ impl Widget for Dock {
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
     }
 
+    /// Spawns every body it can open, whatever its layout shows now, and one tab bar and
+    /// splitter: the dock owns its own by value, so the scan does not reach those.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
+        for (name, template) in [(id!(tab_bar), &self.tab_bar), (id!(splitter), &self.splitter)] {
+            if !template.is_zero() {
+                let widget = scan_spawn(cx, scan, scope, name, template.as_object());
+                self.scan_spawned.widgets.push((name, widget));
+            }
+        }
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.handle_event_with_bodies(cx, event, scope, BodyDispatch::Existing)
     }
@@ -2837,6 +2855,7 @@ impl Widget for Dock {
             }
         }
 
+        self.scan_spawned.draw(cx, scope);
         self.end(cx);
         self.draw_state.end();
 
@@ -3129,7 +3148,7 @@ impl DockRef {
 
     pub fn clone_state(&self) -> Option<HashMap<LiveId, DockItem>> {
         if let Some(dock) = self.borrow() {
-            return Some(dock.dock_items.clone());
+            return Some(dock.dock_items.iter().map(|(id, item)| (*id, item.clone())).collect());
         }
         None
     }
@@ -3194,9 +3213,9 @@ mod tests {
     }
 
     /// A splitter of two tab containers, sharing the axis evenly.
-    fn two_panels(axis: SplitterAxis) -> (HashMap<LiveId, DockItem>, LiveId, LiveId, LiveId) {
+    fn two_panels(axis: SplitterAxis) -> (FastHashMap<LiveId, DockItem>, LiveId, LiveId, LiveId) {
         let (near, far, root) = (LiveId(1), LiveId(2), id!(root));
-        let mut items = HashMap::new();
+        let mut items = FastHashMap::default();
         items.insert(near, DockItem::tabs(vec![LiveId(10)], 0, false));
         items.insert(far, DockItem::tabs(vec![LiveId(11)], 0, false));
         items.insert(root, DockItem::Splitter {
@@ -3424,7 +3443,7 @@ mod tests {
     #[test]
     fn a_stack_is_counted_along_its_own_axis_only() {
         let (top, bottom, root) = (LiveId(1), LiveId(2), id!(root));
-        let mut items = HashMap::new();
+        let mut items = FastHashMap::default();
         items.insert(top, DockItem::tabs(vec![LiveId(10)], 0, false));
         items.insert(bottom, DockItem::tabs(vec![LiveId(11)], 0, false));
         items.insert(root, DockItem::Splitter {
@@ -3445,7 +3464,7 @@ mod tests {
         // A over B, and a newcomer dropped down the left of everything.
         let (top, bottom, root) = (LiveId(1), LiveId(2), id!(root));
         let (newcomer, moved_root, new_split) = (LiveId(3), LiveId(4), LiveId(5));
-        let mut items = HashMap::new();
+        let mut items = FastHashMap::default();
         items.insert(top, DockItem::tabs(vec![LiveId(10)], 0, false));
         items.insert(bottom, DockItem::tabs(vec![LiveId(11)], 0, false));
         items.insert(newcomer, DockItem::tabs(vec![LiveId(12)], 0, false));
@@ -3478,7 +3497,7 @@ mod tests {
     fn a_panel_dropped_under_a_stack_joins_it_as_an_equal() {
         let (top, bottom, root) = (LiveId(1), LiveId(2), id!(root));
         let (newcomer, moved_root, new_split) = (LiveId(3), LiveId(4), LiveId(5));
-        let mut items = HashMap::new();
+        let mut items = FastHashMap::default();
         items.insert(top, DockItem::tabs(vec![LiveId(10)], 0, false));
         items.insert(bottom, DockItem::tabs(vec![LiveId(11)], 0, false));
         items.insert(newcomer, DockItem::tabs(vec![LiveId(12)], 0, false));
@@ -3505,7 +3524,7 @@ mod tests {
         // than at the dock, only that panel is divided.
         let (top, bottom, root) = (LiveId(1), LiveId(2), id!(root));
         let (newcomer, new_split) = (LiveId(3), LiveId(5));
-        let mut items = HashMap::new();
+        let mut items = FastHashMap::default();
         items.insert(top, DockItem::tabs(vec![LiveId(10)], 0, false));
         items.insert(bottom, DockItem::tabs(vec![LiveId(11)], 0, false));
         items.insert(newcomer, DockItem::tabs(vec![LiveId(12)], 0, false));
@@ -3953,7 +3972,7 @@ mod tests {
         let present = LiveId(1);
         let absent = LiveId(2);
         let kind = LiveId(3);
-        let mut layout = HashMap::new();
+        let mut layout = FastHashMap::default();
         layout.insert(present, DockItem::tab("present".into(), kind, LiveId(4)));
 
         assert!(preserve_item_for_layout(&layout, present, kind));
@@ -3964,7 +3983,7 @@ mod tests {
     #[test]
     fn preserving_layout_drops_a_tab_when_its_id_becomes_a_container() {
         let reused = LiveId(1);
-        let mut layout = HashMap::new();
+        let mut layout = FastHashMap::default();
         layout.insert(reused, DockItem::tabs(Vec::new(), 0, false));
 
         assert!(!preserve_item_for_layout(&layout, reused, LiveId(2)));
@@ -4020,5 +4039,55 @@ mod tests {
         );
         assert!(created.is_some_and(|created| created == body));
         assert_eq!(dock.item(id!(second)).text(), "preserved content");
+    }
+
+    /// A collect run spawns the bodies no open tab shows, and draws them with a tab bar and a
+    /// splitter whatever the layout holds.
+    #[test]
+    fn a_scan_spawns_every_body_a_tab_bar_and_a_splitter() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                Dock{
+                    root := DockTabs{tabs: [@first] selected: 0}
+                    first := DockTab{name: "first" template: @PermanentTab kind: @Shown}
+                    Shown := Label{text: "shown"}
+                    Later := Label{text: "later"}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        root.handle_event(&mut cx, &Event::Scan(ScanEvent::default()), &mut Scope::empty());
+        let dock = root.as_dock();
+        let mut spawned: Vec<LiveId> = dock.borrow().unwrap().scan_spawned.widgets.iter().map(|(id, _)| *id).collect();
+        spawned.sort();
+        let mut wanted = [id!(Shown), id!(Later), id!(tab_bar), id!(splitter)];
+        wanted.sort();
+        assert_eq!(spawned, wanted);
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        {
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, None);
+            list.begin_always(&mut frame);
+            frame.begin_root_turtle(dvec2(800.0, 600.0), Layout::flow_down());
+            root.draw_all(&mut frame, &mut Scope::empty());
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+        }
+        let dock = dock.borrow().unwrap();
+        for (id, widget) in &dock.scan_spawned.widgets {
+            if *id != id!(tab_bar) {
+                assert!(widget.area().is_valid(&cx), "{id} was drawn");
+            }
+        }
+        assert_eq!(dock.dock_items.len(), 2, "the layout is untouched");
     }
 }

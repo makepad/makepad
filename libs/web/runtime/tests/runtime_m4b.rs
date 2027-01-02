@@ -92,7 +92,7 @@ impl Tab {
 
 fn route(mock: &mut MockTransport, method: &str, url: &str, body: &[u8], headers: &[(&str, &str)]) {
     let mut res = RawHttpResponse::new(200, body.to_vec());
-    res.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    res.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
     mock.insert(method, &Url::parse(url).unwrap(), res);
 }
 fn header<'a>(req: &'a RawHttpRequest, name: &str) -> &'a str {

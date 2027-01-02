@@ -69,7 +69,7 @@ fn concurrent_demand_preserves_generation_bytes() {
             step.send(()).unwrap();
             let recipe = snapshot.recipe(p, &GraphFacts { root: 1, ..Default::default() }).unwrap();
             let first = AtomicBool::new(true);
-            let generation = snapshot.encode(&*store, p, t, &recipe, false, || {
+            let generation = snapshot.encode(&*store, p, t, &recipe, false, None, || {
                 if first.swap(false, SeqCst) { step.send(()).unwrap(); }
                 true
             }).unwrap();
@@ -328,6 +328,55 @@ fn demand_follows_local_module_identity_and_adds_members_on_later_demands() {
     types.refused_impls.remove(&retired);
     runtime.refresh(&program, &types);
     assert_eq!(types.impl_candidates(&program, query).unwrap(), candidates);
+}
+
+/// The generation holds no row of a body opened after it was written: a closure of such a body
+/// stays a local definition when an edit replaces its version, so its signature and the instance a
+/// fn pointer or a vtable names answer from the program.
+#[test]
+fn a_replaced_lazy_closure_is_no_unavailable_definition() {
+    isolated_test!(a_replaced_lazy_closure_is_no_unavailable_definition);
+    crate::parser::LAZY_AUTO.store(true, SeqCst);
+    let dir = Dir::new("replaced-closure");
+    let source = r#"#![no_std]
+        #[lang = "fn_once"] pub trait FnOnce<Args> { #[lang = "fn_once_output"] type Output; extern "rust-call" fn call_once(self, args: Args) -> Self::Output; }
+        #[lang = "fn_mut"] pub trait FnMut<Args>: FnOnce<Args> { extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output; }
+        #[lang = "fn"] pub trait Fn<Args>: FnMut<Args> { extern "rust-call" fn call(&self, args: Args) -> Self::Output; }
+        pub fn run() -> u32 { let _f = |x: u32| x ^ 1; 17 }
+    "#;
+    let load = || demand_fixture(&dir, &[("demo", source, &[])]);
+    let (p, t) = load();
+    let store = memory();
+    write_generation(&*store, &p, &t, make_recipe(&p, &t)).unwrap();
+    let front = DemandFront::open(store, &p.session, Arc::default()).unwrap();
+    let (mut prog, mut tcx) = load();
+    let run = named(&prog, "demo", "run");
+    assert!(prog.fn_is_lazy(run) && prog.body_defs.get(run).is_none());
+    let projection = Projection::new(front.reader().clone(), &prog, &[0], &[0]).unwrap();
+    assert_eq!(projection.generation_id(DefId::body_local(run, 0)), None, "the generation has no row of the closure");
+    projection.attach(&mut prog, &mut tcx);
+    let file = prog.def(run).file;
+    let expr = crate::program::closure_exprs(&prog, run)[0];
+    let body = tcx.typeck(&prog, run);
+    assert!(body.errors.is_empty(), "{:?}", body.errors);
+    let ty = body.ty(crate::ast::ExprId(expr));
+    let path = prog.file_paths[file as usize].clone();
+    let version = prog.parse_version(file, &path, source.replace("let _f", "let _first = || 7u32; let _f").into_bytes()).unwrap();
+    let pairs: Vec<_> = (0..version.pf.ast.items.len() as u32).map(|i| (i, i)).collect();
+    let new = prog.commit_body_version(version, &pairs).unwrap();
+    prog.lower_body_declarations(&[run], &[new]);
+    tcx.clear_body_owner_declarations(&[run]);
+    tcx.publish_file_bodies(&[file, new]);
+    tcx.grow_to(&prog);
+    use relax_types::instance::Instance;
+    let closure = Instance::resolve_closure(&tcx, &prog, ty, relax_types::upvar::ClosureKind::Fn).def.def_id();
+    assert_eq!((prog.def(closure).kind, prog.def(closure).file, prog.is_live_def(closure)), (DefKind::Closure, file, false));
+    assert!(tcx.fn_sig(&prog, closure).is_none(), "a closure's signature is its type's");
+    // `Fn::call` over the closure, as a vtable's word and a fn pointer name it
+    let call = named(&prog, "demo", "call");
+    let args = [ty, tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tcx.tys.u32_])))];
+    assert_eq!(Instance::expect_resolve_for_vtable(&tcx, &prog, call, &args).def.def_id(), closure);
+    assert_eq!(Instance::resolve_for_fn_ptr(&tcx, &prog, call, &args).unwrap().def.def_id(), closure);
 }
 
 fn collect_skipped_module(prog: &mut Program, tcx: &mut Tcx, name: &str) {
@@ -606,6 +655,41 @@ fn demand_reuses_verified_declarations_across_owners_and_turns() {
     assert_eq!(front.scan_counts(), (4, 3));
 }
 
+/// A save of an included file before the front is restored: the load replays the generation's
+/// text, in an item's expansion and a body's, and a file without a pin is still refused.
+#[test]
+fn demand_replays_pinned_includes_after_a_save() {
+    isolated_test!(demand_replays_pinned_includes_after_a_save);
+    let dir = Dir::new("pinned-includes");
+    let note = dir.write("note.txt", "old");
+    for i in 0..6 {
+        dir.write(&format!("m{i}.rs"), r#"pub const NOTE: &str = include_str!("note.txt"); pub fn note() -> &'static str { NOTE }"#);
+    }
+    let (p, t) = demand_fixture(&dir, &[
+        ("lib", r#"#![no_std] pub mod m0; pub mod m1; pub mod m2; pub mod m3; pub mod m4; pub mod m5; pub const NOTE: &str = include_str!("note.txt"); pub fn note() -> usize { NOTE.len() }"#, &[]),
+        ("demo", r#"#![no_std] pub fn first() -> u8 { include_bytes!("note.txt")[0] } pub fn next() -> usize { lib::note() + lib::m0::note().len() + lib::m1::note().len() + lib::m2::note().len() + lib::m3::note().len() + lib::m4::note().len() + lib::m5::note().len() }"#, &[0]),
+    ]);
+    let store = memory();
+    write_generation(&*store, &p, &t, make_recipe(&p, &t)).unwrap();
+    dir.write("note.txt", "new");
+    let cancel = AtomicBool::new(false);
+    let roots = |name| PoolRoots { owner: Some(named(&p, "demo", name)), ..Default::default() };
+    let open = || DemandFront::open(store.clone(), &p.session, Arc::default()).unwrap();
+    assert!(open().prepare_pool(None, roots("first"), &cancel).is_err());
+    let mut pins = PinnedSources::default();
+    pins.pin(&note, b"old");
+    let front = open().with_pinned(Arc::new(pins)).unwrap();
+    let (mut program, mut types, runtime) = front.prepare_pool(None, roots("first"), &cancel).unwrap();
+    assert!(program.sources.overridden_paths().is_empty());
+    let selection = runtime.selection(None, roots("next"), &cancel).unwrap();
+    runtime.extend(&mut program, &mut types, selection, &cancel).unwrap();
+    for suffix in ["lib.rs", "m0.rs", "m1.rs", "m2.rs", "m3.rs", "m4.rs", "m5.rs"] {
+        let f = program.files.iter().zip(program.file_paths.iter()).find(|(_, path)| path.ends_with(suffix)).unwrap().0;
+        let text = f.bytes(f.src_len, f.src.len() as u32);
+        assert!(text.windows(3).any(|w| w == b"old") && !text.windows(3).any(|w| w == b"new"), "{suffix}");
+    }
+}
+
 #[test]
 fn demand_selects_qualified_and_grouped_dependency_modules() {
     isolated_test!(demand_selects_qualified_and_grouped_dependency_modules);
@@ -825,7 +909,7 @@ fn demand_evaluates_impl_header_consts_like_a_full_build() {
         let tr = types.impl_trait_ref(prog, im.def, &types.generic_indices_of(prog, im.def).identity_args(&types.tys));
         let GenericArg::Const(len) = tr.args(&types.tys)[1] else { panic!("const argument") };
         let crate::consts::ConstKind::Alias(_, alias) = types.tys.const_kind(len) else { panic!("unevaluated header constant") };
-        types.const_eval_resolve(prog, env, alias.kind.def_id(), &[]).unwrap().try_to_leaf().unwrap().to_bits(8)
+        types.const_eval_resolve(prog, env, alias.kind.def_id(), &[]).unwrap().try_to_leaf(&types.tys).unwrap().to_bits(8)
     }).collect();
     lens.sort();
     assert_eq!(lens, [2, 8, 8]);
@@ -846,6 +930,56 @@ fn demand_evaluates_impl_header_consts_like_a_full_build() {
     let width = named(&p, "demo", "width");
     let (code, _unit) = demand_test_code(d.program, d.types, d.def, vec![], false);
     assert_eq!(code, demand_test_code(p, t, width, vec![], false).0);
+}
+
+#[test]
+fn demand_reads_the_constants_of_defaults_and_aliases() {
+    isolated_test!(demand_reads_the_constants_of_defaults_and_aliases);
+    let dir = Dir::new("default-consts");
+    let (p, t) = demand_fixture(&dir, &[
+        ("api", "#![no_std] #![feature(associated_type_defaults)]
+            pub type Buf<T = u8> = [T; { 1 + 1 }];
+            pub trait Tr<const N: usize = { 1 + 1 }> { type Out = [u8; { 2 + 1 }]; }
+            pub struct Made; impl Tr for Made {}
+            pub struct Held<const N: usize = { 3 + 1 }> { pub a: [u8; N] } pub type DefaultHeld = Held;
+            pub fn need<T: Tr<2>>(_: &T) -> u32 { 5 }", &[]),
+        ("demo", "#![no_std] pub fn run(_: &api::Buf, _: &api::DefaultHeld) -> u32 { api::need(&api::Made) }", &[0]),
+    ]);
+    let store = memory();
+    write_generation(&*store, &p, &t, make_recipe(&p, &t)).unwrap();
+    let front = DemandFront::open(store, &p.session, Arc::default()).unwrap();
+    let meta = front.reader().crate_meta(0).unwrap();
+    let source = |d: DefId| {
+        let Some((file, crate::def_collector::NodeId::AnonConst(e))) = p.def_node(d) else { panic!("constant") };
+        let (lo, hi) = p.files[file as usize].ast.expr_span(e);
+        String::from_utf8(p.files[file as usize].bytes(lo, hi).to_vec()).unwrap()
+    };
+    // The length `N` is the parameter itself, which no constant stands for.
+    for d in ids(&p).filter(|&d| p.def(d).krate == 0 && p.def(d).kind == DefKind::AnonConst) {
+        assert_eq!(meta.unstated.contains(&d.0), source(d) == "N", "{}", source(d));
+    }
+    let d = front.prepare(named(&p, "demo", "run"), None, &AtomicBool::new(false)).unwrap();
+    let (prog, types) = (&d.program, &d.types);
+    crate::typeck::check_demand_body(prog, types, d.def).unwrap();
+    let env = crate::tcx::TypingEnv::fully_monomorphized(prog);
+    let value = |c: crate::consts::Const| {
+        let crate::consts::ConstKind::Alias(_, alias) = types.tys.const_kind(c) else { panic!("unevaluated constant") };
+        types.const_eval_resolve(prog, env, alias.kind.def_id(), &[]).unwrap().try_to_leaf(&types.tys).unwrap().to_bits(8)
+    };
+    for (name, expected) in [("Buf", 2), ("Out", 3)] {
+        let TyKind::Array(_, len) = *types.tys.kind(types.type_of(prog, named(prog, "api", name)).unwrap()) else { panic!("array") };
+        assert_eq!(value(len), expected, "{name}");
+    }
+    let TyKind::Adt(_, args, _) = *types.tys.kind(types.type_of(prog, named(prog, "api", "DefaultHeld")).unwrap()) else { panic!("struct") };
+    let TyKind::Const(len) = *types.tys.kind(types.tys.list(args)[0]) else { panic!("const argument") };
+    assert_eq!(value(len), 4);
+    let made = types.tys.intern(TyKind::Adt(named(prog, "api", "Made"), types.tys.mk_list(&[]), RegionArgsId::EMPTY));
+    let proves = |n: u128| {
+        let n = crate::consts::ValTree::from_scalar_int(&types.tys, crate::consts::ScalarInt::try_from_uint(n, 8).unwrap());
+        let n = crate::consts::Const::new_value(&types.tys, n, types.tys.usize_);
+        holds(types, prog, TraitRef::new(&types.tys, named(prog, "api", "Tr"), &[GenericArg::Type(made), GenericArg::Const(n)]))
+    };
+    assert_eq!([proves(2), proves(3)], [true, false]);
 }
 
 #[test]

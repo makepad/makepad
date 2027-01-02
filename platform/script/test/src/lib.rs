@@ -61,7 +61,7 @@ pub fn write_shader_inventory(vm: &mut ScriptVm, label: &str, directory: &Path) 
     let paths = object_paths(vm);
     let mut manifest = std::fs::File::create(directory.join(format!("{label}.objects.tsv")))?;
     let objects: Vec<_> = vm.heap().alloced_object_ids().into_iter().filter(|obj| {
-        [live_id!(vertex), live_id!(fragment)].into_iter()
+        [id!(vertex), id!(fragment)].into_iter()
             .all(|name| vm.object_method(*obj, name).as_object().is_some())
     }).collect();
     vm.capture_errors();

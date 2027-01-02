@@ -1,7 +1,7 @@
 //! The closure is much larger than the emitted module. Keep call and address
 //! edges in memory and unpack instructions only for an inline or final emission.
 use super::{incremental, address_taken, packed::Wire, optimize_static_body, OptObjective, StaticWasmOptions, Ticker, Unit};
-use relax_backend::{passes, regalloc, rir::{Callee, Cond, Func, IOp, Inst, Term}, wasm};
+use relax_backend::{any_call, any_ret, passes, regalloc, rir::{CallRef, Callee, Cond, Func, IOp, Inst, Term}, wasm};
 use relax_codegen::opt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -11,16 +11,18 @@ pub(super) fn limits() -> opt::InlineLimits {
         budget: usize::MAX / 4, leaf_insts: 8, leaf_blocks: 2, hint_insts: 0,
         chain_insts: 0, chain_single_insts: 0, always_insts: 800, free_any: false,
         ordered: false, hot_insts: 0, growth_limit: None, bounds: None, cold_tiny: false,
-        lto: true, xcrate: opt::XCratePolicy::disabled(),
+        lto: true,
     }
 }
 
 fn forward(f: &Func) -> Option<u32> {
-    let [b] = &f.blocks[..] else { return None };
-    let [Inst::Call(Callee::Fn(next), args, results)] = &b.insts[..] else { return None };
-    let Term::Ret(ret) = &b.term else { return None };
-    (!f.naked && f.cabi.is_none() && f.slots.is_empty() && args == &f.params
-        && results == ret && !f.guard_call(0, 0)).then_some(*next)
+    if f.blocks.len() != 1 { return None; }
+    let b = f.blocks.at(0);
+    let [i] = &b.insts[..] else { return None };
+    let Some(CallRef { callee: Callee::Fn(next), args, rets: results, .. }) = f.ops.as_call(i) else { return None };
+    let Some(ret) = f.ops.as_ret(&b.term) else { return None };
+    (!f.naked() && f.aux().cabi.is_none() && f.slots.is_empty() && args.iter().copied().eq(f.param_vregs())
+        && results == ret).then_some(next)
 }
 
 // Both prices matter: a caller may disappear in a later round.
@@ -50,7 +52,7 @@ impl CallKind {
 
 pub(super) fn classify(id: u32, f: &Func) -> (Prices, Vec<u32>) {
     let lim = limits();
-    let eligible = |attr| opt::inline_rule(f, id, f.params.len(), f.rets.len(), attr, &lim).is_some();
+    let eligible = |attr| opt::inline_rule(f, id, f.params.len(), f.rets().len(), attr, &lim).is_some();
     let size = opt::inst_count(f);
     let regular = eligible(0);
     let always = regular || eligible(opt::ATTR_ALWAYS);
@@ -68,11 +70,11 @@ pub(super) fn classify(id: u32, f: &Func) -> (Prices, Vec<u32>) {
     let mut numeric = false;
     for (b, &d) in f.blocks.iter().zip(&depth) {
         if d == 0 { continue; }
-        for inst in &b.insts {
+        for inst in b.insts {
             match inst {
                 Inst::FBin(..) | Inst::FCmp(..) | Inst::FUnary(..) | Inst::VX(..) => numeric = true,
                 Inst::Load(..) | Inst::Store(..) | Inst::Copy(..) => mem += 1,
-                Inst::Call(..) => calls += 1,
+                any_call!() => calls += 1,
                 _ => {}
             }
         }
@@ -85,12 +87,12 @@ pub(super) fn classify(id: u32, f: &Func) -> (Prices, Vec<u32>) {
     let compact = size <= 64;
     let calls = if compact {
         f.blocks.iter().filter(|b| !matches!(b.term, Term::Unreachable))
-            .flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(..))).count()
+            .flat_map(|b| b.insts).filter(|i| matches!(i, any_call!())).count()
     } else { 0 };
     // A literal argument can reduce an entire call to its first return.
     let fast_return = small && f.blocks.first().is_some_and(|b| matches!(b.term, Term::Branch(c, t, _)
-        if matches!(f.blocks[t as usize].term, Term::Ret(_)) && f.blocks[t as usize].insts.len() <= lim.leaf_insts
-        && matches!(b.insts.as_slice(), [Inst::ICmpI(Cond::Eq, _, flag, x, _)] if c == *flag && f.params.contains(x))));
+        if matches!(f.blocks[t as usize].term, any_ret!()) && f.blocks.insts(t as usize).len() <= lim.leaf_insts
+        && matches!(b.insts, [Inst::ICmpI(Cond::Eq, _, flag, x, _)] if c == *flag && f.is_param(*x))));
     let loop_call = fast_return || compact && loop_free && (calls == 0 || size <= 24 && calls == 1);
     let nested_call = compact && loop_free && calls <= 2;
     let leaf_loop = compact && has_loop && calls == 0;
@@ -103,7 +105,7 @@ pub(super) fn classify(id: u32, f: &Func) -> (Prices, Vec<u32>) {
         let mut loads = 0;
         let mut test = false;
         let mut pure = true;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for i in f.blocks.iter().flat_map(|b| b.insts) {
             pure &= passes::is_pure(i);
             match i {
                 Inst::IBin(IOp::Shl, ..) => left = true,
@@ -126,7 +128,7 @@ pub(super) struct Node {
     calls: Vec<(u32, CallKind)>,
     taken: Vec<u32>,
     price: Prices,
-    has_sret_calls: bool,
+    has_sret_callees: bool,
 }
 
 impl Node {
@@ -137,16 +139,16 @@ impl Node {
         let mut calls = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             let kind = if depth.get(bi).is_some_and(|d| *d != 0) { CallKind::InLoop } else { CallKind::Direct };
-            for i in &b.insts {
+            for i in b.insts {
                 match i {
-                    Inst::Call(Callee::Fn(c), ..) => calls.push((*c, kind)),
-                    Inst::Call(Callee::CFn(c, _), ..) => calls.push((*c, CallKind::Foreign)),
+                    _ if let Some(CallRef { callee: Callee::Fn(c), .. }) = f.ops.as_call(i) => calls.push((c, kind)),
+                    _ if let Some(CallRef { callee: Callee::CFn(c, _), .. }) = f.ops.as_call(i) => calls.push((c, CallKind::Foreign)),
                     _ => {}
                 }
             }
         }
         Self { bytes: bytes.into_boxed_slice(), open: OnceLock::new(), calls, taken: Vec::new(),
-            price, has_sret_calls: !f.sret_callees.is_empty() }
+            price, has_sret_callees: !f.aux().sret_callees.is_empty() }
     }
 
     pub(super) fn body(&self) -> &Func {
@@ -245,8 +247,8 @@ impl Graph {
             if id == next { continue; }
             let f = node.body();
             let g = self.nodes[next as usize].as_ref().unwrap().body();
-            if g.cabi.is_none() && f.rets == g.rets && f.sret.is_some() == g.sret.is_some()
-                && f.params.iter().map(|p| f.vregs[p.0 as usize]).eq(g.params.iter().map(|p| g.vregs[p.0 as usize])) {
+            if g.aux().cabi.is_none() && f.rets() == g.rets() && f.sret().is_some() == g.sret().is_some()
+                && f.params.iter().map(|p| f.cls(p.vreg)).eq(g.params.iter().map(|p| g.cls(p.vreg))) {
                 edges.insert(id, next);
             }
         }
@@ -259,9 +261,9 @@ impl Graph {
                 if !kind.direct() { continue; }
                 if let Some(&next) = dest.get(to) { *to = next; changed = true; }
             }
-            if !changed && !node.has_sret_calls { continue; }
+            if !changed && !node.has_sret_callees { continue; }
             let mut f = node.open.take().unwrap_or_else(|| Box::new(Func::get(&mut &*node.bytes).unwrap()));
-            if !changed && !f.sret_callees.iter().any(|c| dest.contains_key(c)) { continue; }
+            if !changed && !f.aux().sret_callees.iter().any(|c| dest.contains_key(c)) { continue; }
             redirect(&mut f, &dest);
             let mut bytes = Vec::new();
             f.put(&mut bytes);
@@ -427,12 +429,14 @@ impl Graph {
 }
 
 pub(super) fn redirect(f: &mut Func, dest: &HashMap<u32, u32>) {
-    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let Inst::Call(Callee::Fn(id), ..) = i {
-            if let Some(&next) = dest.get(id) { *id = next; }
+    for bi in 0..f.blocks.len() {
+        for i in &mut *f.blocks.insts_mut(bi) {
+            if let Some(CallRef { callee: Callee::Fn(id), .. }) = f.ops.as_call(i) {
+                if let Some(&next) = dest.get(&id) { f.ops.set_callee(i, Callee::Fn(next)); }
+            }
         }
     }
-    for id in &mut f.sret_callees {
+    for id in f.aux_if().into_iter().flat_map(|a| &mut a.sret_callees) {
         if let Some(&next) = dest.get(id) { *id = next; }
     }
 }

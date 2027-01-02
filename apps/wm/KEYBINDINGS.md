@@ -43,11 +43,15 @@ thirds and portrait layouts offer top/bottom halves.
 | ⌘ **K**            | Keybindings cheat sheet                                          |
 | ⌘⇧⌃ **Space**      | Theme menu                                                       |
 | ⌘⌃ **Space**       | Next wallpaper                                                   |
-| ⌘⇧ **Space**       | Show / hide the top bar                                          |
+| ⌘⇧ **Space**       | Show / hide the top bar (macOS style: the corner overlay)        |
 
 With the mouse: the Omarchy button at the far left of the bar opens the menu
 (right-click it for a new terminal); the focused window's title in the bar
 focuses it on left-click and **closes it on middle- or right-click**.
+
+The macOS style has no bar. Status icons and the clock sit in the top right
+corner, over the windows; right-click Control Center there for the desktop's
+menu. The dock hides itself: push the pointer against the bottom edge.
 
 Inside a menu: type to filter, **Enter** or **Right** activates, **Backspace**
 or **Left** goes back a level (so does clicking the header), **Esc** clears

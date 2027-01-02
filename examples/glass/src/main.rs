@@ -181,8 +181,8 @@ impl AppMain for App {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         if self.init_frame.is_event(event).is_some() {
-            self.set_glass_radio_active(cx, live_id!(radio_air), true, Animate::No);
-            self.set_glass_radio_active(cx, live_id!(radio_light), true, Animate::No);
+            self.set_glass_radio_active(cx, id!(radio_air), true, Animate::No);
+            self.set_glass_radio_active(cx, id!(radio_light), true, Animate::No);
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());

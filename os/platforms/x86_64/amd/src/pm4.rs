@@ -7,7 +7,7 @@ use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::mmu::AmdVmSpace;
 use crate::regs::{cp, pm4_reg, RegBases};
-use crate::{poll, AmdError, GpuAlloc, GpuBuf};
+use crate::{wait_done, AmdError, GpuAlloc, GpuBuf};
 
 const RELEASE_MEM_DWORDS: usize = 8;
 
@@ -322,6 +322,13 @@ impl GfxRing {
         mmio.r32(db) & cp::DOORBELL_EN == 0 && reset != u32::MAX && mmio.r32(ctl) == reset
     }
 
+    /// Empty again, for a CP that was reset: what it had not finished counts as retired.
+    pub(crate) fn rewind(&mut self, alloc: &mut impl GpuAlloc) {
+        self.wptr_dwords = 0;
+        alloc.write_u64(&self.wb, 0, 0);
+        alloc.write_u64(&self.wb, 64, self.next_fence.wrapping_sub(1));
+    }
+
     /// GPU VA of the 64-bit GFX completion fence inside `wb`.
     #[inline]
     pub const fn fence_va(&self) -> u64 {
@@ -386,7 +393,7 @@ impl GfxRing {
         seq: u64,
         timeout_ns: u64,
     ) -> Result<(), AmdError> {
-        let ok = poll(clock, timeout_ns, 1_000, || {
+        let ok = wait_done(clock, timeout_ns, || {
             self.completed_fence(alloc).wrapping_sub(seq) < (1u64 << 63)
         });
         if !ok {

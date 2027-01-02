@@ -11,7 +11,7 @@ name = "usb_audio"
 path = "src/lib.rs"
 
 [features]
-# `f32` <-> S16LE / S24_3LE / S32LE converters for hosts with an FPU (std shim, jit_host). The
+# `f32` <-> S16LE / S24_3LE / S32LE converters for hosts with an FPU (std shim, relax_host). The
 # kernel builds without it: its streaming path is integer-only.
 float-pcm = []
 

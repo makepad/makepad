@@ -105,10 +105,35 @@ pub(super) fn fast_search(
     method: Search,
     remaining: &mut std::ops::Range<usize>,
 ) -> JsResult<Option<usize>> {
-    if cx.vm.has_proxy_in_chain(o) || !cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len) {
-        return Ok(None);
-    }
     let back = method == Search::LastIndexOf;
+    if !cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len) {
+        // An ordinary array-like can have a run of own indexed data properties
+        // in slot order. Leave the first gap, accessor or reordered slot for
+        // the general HasProperty / Get loop. The length was read by the caller.
+        let obj = cx.vm.heap.obj(o);
+        if obj.is_exotic() { return Ok(None); }
+        let props = &cx.vm.heap.shapes.get(obj.shape()).props;
+        let mut scanned = 0;
+        let mut hit = None;
+        while remaining.start < remaining.end {
+            let i = if back { remaining.end - 1 } else { remaining.start };
+            let Some(p) = props.get(i) else { break };
+            if p.atom.as_index() != Some(i as u32) || p.flags.accessor() { break; }
+            let v = obj.get_slot_raw(i);
+            if v.is_hole() { break; }
+            if back { remaining.end -= 1; } else { remaining.start += 1; }
+            scanned += 1;
+            let equal = if method == Search::Includes { cx.vm.same_value_zero(v, target) } else { cx.vm.strict_equals(v, target) };
+            if equal {
+                hit = Some(i);
+                break;
+            }
+            if scanned == SCAN_CHUNK { break; }
+        }
+        if scanned != 0 { cx.vm.charge_fuel((scanned / 64 + 1) as u64)?; }
+        return Ok(hit);
+    }
+    if cx.vm.has_proxy_in_chain(o) { return Ok(None); }
     while remaining.start < remaining.end {
         let (lo, hi) = if back {
             (remaining.end.saturating_sub(SCAN_CHUNK).max(remaining.start), remaining.end)

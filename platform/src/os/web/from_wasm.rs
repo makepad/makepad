@@ -1,5 +1,5 @@
 use crate::{
-    cursor::MouseCursor, draw_shader::{CxDrawShaderMapping, DrawShaderAttrFormat, DrawShaderColorFormat, DrawShaderGlslTextureBinding}, draw_vars::DRAW_CALL_TEXTURE_SLOTS,
+    cursor::MouseCursor, draw_shader::{CxDrawShaderMapping, CxDrawShaderOptions, DrawShaderAttrFormat, DrawShaderBlendOp, DrawShaderColorFormat, DrawShaderGlslTextureBinding}, draw_vars::DRAW_CALL_TEXTURE_SLOTS,
     makepad_math::Vec4f, makepad_script::shader::{SamplerAddress, SamplerFilter, ShaderSampler, TextureType}, makepad_wasm_bridge::*,
     makepad_script::shader_ir_wgsl::{WgslBindingTable, WgslTextureDim, WgslUniformKind},
 };
@@ -397,7 +397,7 @@ pub struct FromWasmCompileWebGLShader {
 }
 
 /// The colour-target code both shader messages carry (the codes of `WColorTarget::format`, plus
-/// 4 R16F and 5 R8).
+/// 4 R16F, 5 R8 and 6 RG16F).
 pub fn web_color_format_code(format: DrawShaderColorFormat) -> u32 {
     match format {
         DrawShaderColorFormat::Rf32 => 1,
@@ -405,6 +405,7 @@ pub fn web_color_format_code(format: DrawShaderColorFormat) -> u32 {
         DrawShaderColorFormat::Rgba16F => 3,
         DrawShaderColorFormat::Rf16 => 4,
         DrawShaderColorFormat::Ru8 => 5,
+        DrawShaderColorFormat::Rgf16 => 6,
         DrawShaderColorFormat::Bgra8Unorm | DrawShaderColorFormat::Bgra8NoBlend => 0,
     }
 }
@@ -424,11 +425,31 @@ pub struct FromWasmCompileWebGpuShader {
     /// 0 over (premultiplied source-over), 1 max, 2 add (`DrawShaderBlendOp`).
     pub blend_op: u32,
     pub outputs: u32,
+    /// The state of its draws (`web_draw_state_bits`), for the pipelines made before one.
+    pub draw_state: u32,
+    /// No draw needs it yet: built in the background, and unanswered until
+    /// `FromWasmUseWebGpuShader`.
+    pub prewarm: bool,
     pub geometry_slots: usize,
     pub instance_slots: usize,
     /// The vertex buffer's `packed_geometry_<i>` inputs (`wgsl_geometry_attribs`).
     pub geom_attribs: Vec<WVertexAttrib>,
     pub bindings: WWgslBindingTable,
+}
+
+/// The first draw of a shader sent with `prewarm` comes: the page answers for it once
+/// (`ToWasmWebGLShadersDone`) as for any other compile, at once when it is built.
+#[derive(FromWasm)]
+pub struct FromWasmUseWebGpuShader {
+    pub shader_id: usize,
+}
+
+/// A draw's pipeline state as the page's WebGPU driver keys it (web_gpu.js FromWasmDrawCall).
+pub fn web_draw_state_bits(options: &CxDrawShaderOptions, color_format: DrawShaderColorFormat, blend_op: DrawShaderBlendOp) -> u32 {
+    let add = blend_op == DrawShaderBlendOp::Add;
+    options.depth_write as u32 | (options.depth_test_greater as u32) << 1
+        | ((options.alpha_blend && (color_format.blends() || add)) as u32) << 2
+        | ((blend_op == DrawShaderBlendOp::Max) as u32) << 3 | (add as u32) << 4 | (options.cull_mode as u32) << 5
 }
 
 /// `WgslBindingTable`: each list in binding order.
@@ -602,6 +623,27 @@ pub struct FromWasmAllocArrayBuffer {
     pub byte_data: WasmPtrU8,
 }
 
+/// The bytes `start..end` of the vertices changed. The data is all of them, for a buffer that
+/// does not hold the rest.
+#[derive(FromWasm)]
+pub struct FromWasmUpdateArrayBuffer {
+    pub buffer_id: usize,
+    pub start: usize,
+    pub end: usize,
+    pub data: WasmPtrF32,
+    pub byte_data: WasmPtrU8,
+}
+
+/// The bytes `start..end` of the u32 indices changed. The data is all of them, as in
+/// `FromWasmUpdateArrayBuffer`.
+#[derive(FromWasm)]
+pub struct FromWasmUpdateIndexBuffer {
+    pub buffer_id: usize,
+    pub start: usize,
+    pub end: usize,
+    pub data: WasmPtrU32,
+}
+
 #[derive(FromWasm)]
 pub struct FromWasmCreateInstanceSlab {
     pub slab_slot: u32,
@@ -728,6 +770,21 @@ pub struct FromWasmUpdateTextureRect_BGRAu8_32 {
     pub width: usize,
     pub height: usize,
     pub data: WasmPtrU32,
+}
+
+/// The changed rect of an image with one (R32F) or four (RGBA32F) `channels` a texel.
+#[allow(non_camel_case_types)]
+#[derive(FromWasm)]
+pub struct FromWasmUpdateTextureRect_f32 {
+    pub texture_id: usize,
+    pub image_width: usize,
+    pub image_height: usize,
+    pub channels: usize,
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub data: WasmPtrF32,
 }
 
 #[allow(non_camel_case_types)]
@@ -1093,6 +1150,7 @@ pub struct FromWasmReleaseExternalVideoSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw_shader::CullMode;
     use crate::makepad_script::shader::SamplerCoord;
     use crate::makepad_script::shader_ir_wgsl::{WgslSamplerBinding, WgslStorageBinding, WgslTextureBinding, WgslUniformBinding};
 
@@ -1230,6 +1288,18 @@ mod tests {
     }
 
     #[test]
+    fn draw_state_bits_are_the_pages() {
+        let over = DrawShaderBlendOp::Over;
+        let bits = |options: &CxDrawShaderOptions, format, blend| web_draw_state_bits(options, format, blend);
+        let plain = CxDrawShaderOptions::default();
+        assert_eq!(bits(&plain, DrawShaderColorFormat::Bgra8Unorm, over), 0b101);
+        assert_eq!(bits(&plain, DrawShaderColorFormat::Rgba16F, over), 0b001, "a raw target takes no blending");
+        assert_eq!(bits(&plain, DrawShaderColorFormat::Rgba16F, DrawShaderBlendOp::Add), 0b10101);
+        let culled = CxDrawShaderOptions { depth_write: false, depth_test_greater: true, alpha_blend: false, cull_mode: CullMode::Front, ..plain };
+        assert_eq!(bits(&culled, DrawShaderColorFormat::Bgra8Unorm, DrawShaderBlendOp::Max), 0b1001010);
+    }
+
+    #[test]
     fn compile_webgpu_shader_round_trips_to_the_page() {
         let samplers = [
             sampler(SamplerFilter::Linear, SamplerAddress::Repeat, false, 4),
@@ -1243,6 +1313,8 @@ mod tests {
             color_format: web_color_format_code(DrawShaderColorFormat::Rgba16F),
             blend_op: 2,
             outputs: 1,
+            draw_state: 21,
+            prewarm: true,
             geometry_slots: 6,
             instance_slots: 11,
             geom_attribs: wgsl_geometry_attribs(6, 24),

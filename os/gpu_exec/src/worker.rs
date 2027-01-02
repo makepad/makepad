@@ -123,6 +123,8 @@ impl<C: GpuContext, K: Fn() -> u64 + Send> GpuContext for QosContext<C, K> {
         result
     }
 
+    fn stop_with(&mut self, stop: Arc<AtomicBool>) { self.inner.stop_with(stop) }
+
     fn poll(&mut self) -> Progress {
         let progress = self.inner.poll();
         self.credits.retire(progress.done);
@@ -225,7 +227,8 @@ pub enum RecordCmd {
     UpdateBuffer { dst: Handle, offset: u64, data: Arc<[u8]> },
     BufferToImage { src: Handle, offset: u64, row_pitch: u32, dst: Handle, rect: [u32; 4] },
     ImageToBuffer { src: Handle, rect: [u32; 4], dst: Handle, offset: u64, row_pitch: u32 },
-    BeginRenderPass { color: Handle, depth: Option<Handle>, clear: Clear },
+    ImageToImage { src: Handle, dst: Handle, op: ImageOp, region: ImageRegion },
+    BeginRenderPass { color: Handle, depth: Option<Handle>, clear: Clear, resolve: Option<Resolve<Handle>> },
     EndRenderPass,
     SetViewport([f32; 6]),
     SetScissor([u32; 4]),
@@ -248,7 +251,8 @@ impl RecordCmd {
             Self::UpdateBuffer { dst, offset, ref data } => vm.record_update(cmd, dst, offset, data.clone()),
             Self::BufferToImage { src, offset, row_pitch, dst, rect } => vm.copy_buffer_to_image(cmd, src, offset, row_pitch, dst, rect),
             Self::ImageToBuffer { src, rect, dst, offset, row_pitch } => vm.copy_image_to_buffer(cmd, src, rect, dst, offset, row_pitch),
-            Self::BeginRenderPass { color, depth, clear } => vm.begin_render_pass(cmd, color, depth, clear),
+            Self::ImageToImage { src, dst, op, region } => vm.image_to_image(cmd, src, dst, op, region),
+            Self::BeginRenderPass { color, depth, clear, resolve } => vm.begin_resolve_pass(cmd, color, depth, clear, resolve),
             Self::EndRenderPass => vm.end_render_pass(cmd),
             Self::SetViewport(v) => vm.set_viewport(cmd, v),
             Self::SetScissor(s) => vm.set_scissor(cmd, s),
@@ -301,7 +305,6 @@ impl GpuRequest {
                 GpuReply::Bytes(data.into())
             }
             Submit { commands, fence } => {
-                let submitted_at = Instant::now();
                 match vm.submit(&commands, fence)? {
                     SubmitOutcome::RingFull => {
                         // Ring space can depend on a poll even before our first submit.
@@ -309,6 +312,9 @@ impl GpuRequest {
                         GpuReply::Submit(SubmitOutcome::RingFull)
                     }
                     SubmitOutcome::Submitted(seq) => {
+                        // A software queue has already run the work here, under
+                        // its own watchdog, and lost the context if it was late.
+                        let submitted_at = Instant::now();
                         pending.push_back(Submission { seq, submitted_at, id: self.id, waits: Vec::new() });
                         return Ok(Completion::Pending)
                     }
@@ -370,6 +376,7 @@ impl Queue {
     fn run(mut self, mut vm: VkExec<impl GpuContext>) -> Teardown {
         const POLL_INTERVAL: Duration = Duration::from_micros(250);
         vm.set_shader_pool(self.config.shader_pool.take());
+        vm.stop_with(self.closing.clone());
         let mut pending = VecDeque::<Submission>::new();
         let mut deferred = None;
         let mut last_id = None;
@@ -645,6 +652,25 @@ mod tests {
         for id in 5..=7 { assert_eq!(d.response(id), lost); }
         assert_eq!(d.worker.shutdown().unwrap(), Teardown { reclaimed_bytes: 64, quarantined_bytes: 0 });
         assert_eq!(d.wakes.load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
+    fn closing_the_worker_ends_a_long_software_submission() {
+        const HALF: u64 = 32 << 20;
+        let mut d = Device::new(SoftContext::new(2 * HALF), 1, Duration::from_secs(60));
+        let memory = d.handle(GpuOp::AllocateMemory { len: 2 * HALF, align: 16, place: Placement::Device });
+        let buffer = d.handle(GpuOp::CreateBuffer { size: 2 * HALF, usage: BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST });
+        d.send(1, GpuOp::BindBufferMemory { buffer, memory, offset: 0 });
+        assert_eq!(d.response(1), Ok(GpuReply::Done));
+        let cmd = d.handle(GpuOp::CreateCommandBuffer);
+        // Half a terabyte, which the software watchdog would end after ten seconds.
+        let commands = (0..16384).map(|_| RecordCmd::CopyBuffer { src: buffer, src_off: 0, dst: buffer, dst_off: HALF, len: HALF }).collect();
+        d.send(2, GpuOp::Record { cmd, commands });
+        assert_eq!(d.response(2), Ok(GpuReply::Done));
+        d.send(3, GpuOp::Submit { commands: Arc::from([cmd]), fence: None });
+        let start = Instant::now();
+        d.worker.shutdown().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]

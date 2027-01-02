@@ -9,7 +9,7 @@
 //! Skippable frames and concatenated frames are read through.
 
 use crate::{compress_bound, compress_fast_into, decompress_safe};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// The frame magic, little-endian on the wire: `04 22 4D 18`.
 pub const MAGIC: u32 = 0x184D_2204;
@@ -136,7 +136,9 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// frame dropped before it is truncated and the decoder says so.
 pub struct FrameEncoder<W: Write> {
     sink: W,
+    /// one block's content, `filled` bytes of it so far
     block: Vec<u8>,
+    filled: usize,
     out: Vec<u8>,
     block_size: usize,
     hash: Xxh32,
@@ -160,7 +162,8 @@ impl<W: Write> FrameEncoder<W> {
         assert!(BLOCK_SIZES.contains(&block_size), "lz4 frame block size must be 64K/256K/1M/4M");
         Self {
             sink,
-            block: Vec::with_capacity(block_size),
+            block: vec![0u8; block_size],
+            filled: 0,
             out: vec![0u8; compress_bound(block_size)],
             block_size,
             hash: Xxh32::new(0),
@@ -195,20 +198,47 @@ impl<W: Write> FrameEncoder<W> {
         if !self.started {
             self.write_header()?;
         }
-        if self.block.is_empty() {
+        if self.filled == 0 {
             return Ok(());
         }
-        let written = compress_fast_into(&self.block, &mut self.out, 1).map_err(|e| invalid(e.to_string()))?;
-        if written < self.block.len() {
+        let block = &self.block[..self.filled];
+        let written = compress_fast_into(block, &mut self.out, 1).map_err(|e| invalid(e.to_string()))?;
+        if written < block.len() {
             self.sink.write_all(&(written as u32).to_le_bytes())?;
             self.sink.write_all(&self.out[..written])?;
         } else {
             // Incompressible: stored, the size with its high bit set.
-            self.sink.write_all(&(self.block.len() as u32 | UNCOMPRESSED_BIT).to_le_bytes())?;
-            self.sink.write_all(&self.block)?;
+            self.sink.write_all(&(block.len() as u32 | UNCOMPRESSED_BIT).to_le_bytes())?;
+            self.sink.write_all(block)?;
         }
-        self.block.clear();
+        self.filled = 0;
         Ok(())
+    }
+
+    /// `n` more bytes are in the block.
+    fn filled_by(&mut self, n: usize) -> io::Result<()> {
+        self.hash.update(&self.block[self.filled..self.filled + n]);
+        self.filled += n;
+        if self.filled == self.block_size {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    /// All of `source`, read straight into the blocks: how many bytes it had.
+    pub fn read_from(&mut self, source: &mut impl Read) -> io::Result<u64> {
+        let mut total = 0;
+        loop {
+            match source.read(&mut self.block[self.filled..]) {
+                Ok(0) => return Ok(total),
+                Ok(n) => {
+                    total += n as u64;
+                    self.filled_by(n)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The last block, the end mark and the content checksum; the sink is
@@ -232,16 +262,9 @@ impl<W: Write> FrameEncoder<W> {
 
 impl<W: Write> Write for FrameEncoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if !self.started {
-            self.write_header()?;
-        }
-        let room = self.block_size - self.block.len();
-        let n = buf.len().min(room);
-        self.block.extend_from_slice(&buf[..n]);
-        self.hash.update(&buf[..n]);
-        if self.block.len() == self.block_size {
-            self.flush_block()?;
-        }
+        let n = buf.len().min(self.block_size - self.filled);
+        self.block[self.filled..self.filled + n].copy_from_slice(&buf[..n]);
+        self.filled_by(n)?;
         Ok(n)
     }
 
@@ -290,11 +313,23 @@ pub struct FrameDecoder<R: Read> {
     hash: Xxh32,
     /// No frame is open: the next bytes are a magic number or EOF.
     between_frames: bool,
+    /// The source is one frame and nothing else.
+    single: bool,
     done: bool,
 }
 
 impl<R: Read> FrameDecoder<R> {
     pub fn new(source: R) -> io::Result<Self> {
+        Self::open(source, false)
+    }
+
+    /// A source that must be exactly one frame: a skippable frame, a second
+    /// frame or any other byte after its end is an error.
+    pub fn single(source: R) -> io::Result<Self> {
+        Self::open(source, true)
+    }
+
+    fn open(source: R, single: bool) -> io::Result<Self> {
         let mut d = Self {
             source,
             input: Vec::new(),
@@ -307,6 +342,7 @@ impl<R: Read> FrameDecoder<R> {
             content_size: None,
             hash: Xxh32::new(0),
             between_frames: true,
+            single,
             done: false,
         };
         if !d.open_frame()? {
@@ -329,7 +365,7 @@ impl<R: Read> FrameDecoder<R> {
     fn open_frame(&mut self) -> io::Result<bool> {
         loop {
             let Some(magic) = read_u32(&mut self.source)? else { return Ok(false) };
-            if magic & SKIPPABLE_MASK == SKIPPABLE_MAGIC {
+            if !self.single && magic & SKIPPABLE_MASK == SKIPPABLE_MAGIC {
                 let Some(size) = read_u32(&mut self.source)? else { return Err(invalid("lz4 frame: truncated")) };
                 if size > MAX_SKIPPABLE {
                     return Err(invalid("lz4 frame: skippable frame too large"));
@@ -407,6 +443,13 @@ impl<R: Read> FrameDecoder<R> {
                         return Err(invalid("lz4 frame: content checksum mismatch"));
                     }
                 }
+                if self.single {
+                    return match self.source.read_exact(&mut [0u8; 1]) {
+                        Ok(()) => Err(invalid("lz4 frame: data after its end")),
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+                        Err(e) => Err(e),
+                    };
+                }
                 self.between_frames = true;
                 continue;
             }
@@ -454,19 +497,26 @@ impl<R: Read> Read for FrameDecoder<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        while self.pos == self.len {
-            if self.done {
-                return Ok(0);
-            }
-            if !self.next_block()? {
-                self.done = true;
-                return Ok(0);
-            }
-        }
-        let n = buf.len().min(self.len - self.pos);
-        buf[..n].copy_from_slice(&self.output[self.pos..self.pos + n]);
-        self.pos += n;
+        let data = self.fill_buf()?;
+        let n = buf.len().min(data.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        self.consume(n);
         Ok(n)
+    }
+}
+
+/// The buffer is the decoded block itself, so a reader that takes it from
+/// here has no copy of its own.
+impl<R: Read> BufRead for FrameDecoder<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.pos == self.len && !self.done {
+            self.done = !self.next_block()?;
+        }
+        Ok(&self.output[self.pos..self.len])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.len);
     }
 }
 
@@ -575,6 +625,27 @@ mod tests {
         joined.extend_from_slice(&a);
         joined.extend_from_slice(&b);
         assert_eq!(frame_decompress(&joined).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn a_single_frame_is_its_whole_source() {
+        let data = sample(700_000);
+        let mut enc = FrameEncoder::with_block_size(Vec::new(), 256 << 10, None);
+        enc.write_all(&data[..5]).unwrap();
+        assert_eq!(enc.read_from(&mut &data[5..]).unwrap(), data.len() as u64 - 5);
+        let frame = enc.finish().unwrap();
+        let read = |bytes: &[u8]| -> io::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            FrameDecoder::single(bytes)?.read_to_end(&mut out)?;
+            Ok(out)
+        };
+        assert!(read(&frame).unwrap() == data);
+        for tail in [&b"x"[..], &frame, &(SKIPPABLE_MAGIC | 3).to_le_bytes()] {
+            assert!(read(&[&frame[..], tail].concat()).is_err());
+        }
+        let skippable = [&(SKIPPABLE_MAGIC | 3).to_le_bytes()[..], &0u32.to_le_bytes(), &frame].concat();
+        assert!(read(&skippable).is_err());
+        assert!(frame_decompress(&skippable).unwrap() == data);
     }
 
     #[test]

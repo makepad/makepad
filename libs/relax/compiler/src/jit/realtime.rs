@@ -42,6 +42,8 @@ pub(super) struct RealTime {
     pool_prefetch: Option<PoolPrefetch>,
     pool_guards: usize,
     pool_pins: usize,
+    /// The guards whose arm found a reach that is not whole, or not resident: they pin nothing.
+    pub(super) pool_unpinned: usize,
     /// These reached slots had code installed or restored since the top tier last ran.
     pub(super) dirty: Vec<u32>,
     /// Call-site symbols read from installed code.
@@ -60,6 +62,9 @@ pub(super) struct RealTime {
     pub(super) audited: crate::fxhash::HashMap<u32, u64>,
     /// slots of the set whose compile failed: a call still compiles them (Realtime::lazy counts them)
     pub(super) failed: crate::fxhash::HashSet<u32>,
+    /// Queued slots that installed code of a real-time slot (the value) names, whose signatures
+    /// its publish could not read: each is a hole unless the walk stops there.
+    unsure: crate::fxhash::HashMap<u32, u32>,
     /// Slots to walk and unread call-site symbols.
     pub(super) todo: Vec<u32>,
     pub(super) new_notes: Vec<u32>,
@@ -92,8 +97,8 @@ pub(super) struct RealTime {
     pub(super) sig_buckets: crate::fxhash::HashMap<(u16, bool), Vec<u32>>,
     pub(super) hash_backlog: Vec<u32>,
     pub(super) sym_cursor: usize,
-    /// The index's catch-up (realtime_sig_open): the slots installed code had taken when the index
-    /// started, still to index (Next::Taken, a budget at a time).
+    /// Slots whose addresses installed code takes, still to index (Next::Taken, a budget at a
+    /// time): those taken when the index started (realtime_sig_open), then each install's.
     pub(super) taken_backlog: Vec<u32>,
     /// Back ends of given-back slots whose fronts the owner made (realtime_split): the slot's
     /// reach build runs it (reach_build), or the owner's step when the whole reach runs there
@@ -123,6 +128,9 @@ pub(super) struct RealTime {
     /// joined whose concrete type is still to walk, the vtables queued so, the types walked, and
     /// the walk's time.
     pub(super) x_todo: Vec<(u32, u32)>,
+    /// Roots an install's publish found, whose parameters are sources too: a step reads their
+    /// signatures, which the publish may not wait for.
+    x_roots: Vec<u32>,
     pub(super) x_vts: Vec<(u64, u32)>,
     pub(super) x_vt_seen: crate::fxhash::HashSet<u64>,
     pub(super) x_seen: crate::fxhash::HashSet<TyId>,
@@ -564,7 +572,7 @@ pub(super) fn realtime_resume_urgent() {
 enum Resume { Startup, Deadline(u64), Strict }
 
 fn pool_deadline(u: &Unit) -> bool {
-    u.hydrate.state() == HydrateState::Deferred && !u.hydrate.is_urgent() && !pgo_on(&u.session.options)
+    u.hydrate.state() == HydrateState::Deferred && !u.hydrate.is_urgent()
         && u.hydrate.pool_bridge().is_some_and(|b| b.complete_o3 && !b.staged())
 }
 
@@ -715,18 +723,19 @@ pub(super) fn arm_pool(slots: &std::collections::HashSet<u32>) -> bool {
         if slots.iter().any(|id| rt.building.contains_key(id) || rt.out.contains_key(id)
             || rt.failed.contains(id) || rt.held.contains(id)) { return false; }
         rt.pool_held.extend(slots);
+        RT_PINNED.fetch_add(1, Ordering::AcqRel);
         RT_ARMED.fetch_add(1, Ordering::AcqRel);
         true
     })
 }
 
 pub(super) fn disarm_pool() {
-    let last = with_rt(|rt| {
-        if RT_ARMED.fetch_sub(1, Ordering::AcqRel) != 1 { return false; }
-        rt.pool_held.clear();
-        true
-    });
-    if last { crate::reload::realtime_disarmed(); }
+    with_rt(|rt| if RT_PINNED.fetch_sub(1, Ordering::AcqRel) == 1 { rt.pool_held.clear(); });
+    disarm();
+}
+
+fn disarm() {
+    if RT_ARMED.fetch_sub(1, Ordering::AcqRel) == 1 { crate::reload::realtime_disarmed(); }
 }
 
 /// std::relax::Realtime::arm (on) and the drop of its guard (off): while any root is armed, a live
@@ -738,20 +747,30 @@ pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
             // The std ABI returns no token for a refused arm. Guards can
             // drop out of order, so preserve every successful pin until
             // the last matching drop, including across a refused request.
+            // A refused arm holds edits all the same (realtime_frozen), from before its walk.
             if on {
+                with_rt(|rt| {
+                    rt.pool_guards += 1;
+                    rt.pool_unpinned += 1;
+                });
+                RT_ARMED.fetch_add(1, Ordering::AcqRel);
                 resume_realtime(Resume::Strict);
                 let pinned = realtime_pending() == 0 && RT_DONE.load(Ordering::Acquire) >= RT_TICKET.load(Ordering::Acquire)
                     && unsafe { pool_demand::realtime_pool_ready(up, true) };
-                with_rt(|rt| {
-                    rt.pool_guards += 1;
-                    rt.pool_pins += usize::from(pinned);
-                });
+                if pinned {
+                    with_rt(|rt| {
+                        rt.pool_unpinned -= 1;
+                        rt.pool_pins += 1;
+                    });
+                    disarm();
+                }
             } else {
-                let pins = with_rt(|rt| {
+                let (pins, unpinned) = with_rt(|rt| {
                     rt.pool_guards -= 1;
-                    if rt.pool_guards == 0 { std::mem::take(&mut rt.pool_pins) } else { 0 }
+                    if rt.pool_guards == 0 { (std::mem::take(&mut rt.pool_pins), std::mem::take(&mut rt.pool_unpinned)) } else { (0, 0) }
                 });
                 for _ in 0..pins { disarm_pool(); }
+                for _ in 0..unpinned { disarm(); }
             }
             return;
         }
@@ -768,8 +787,8 @@ pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
                     }
                 });
             }
-        } else if RT_ARMED.fetch_sub(1, Ordering::AcqRel) == 1 {
-            crate::reload::realtime_disarmed();
+        } else {
+            disarm();
         }
     })
 }
@@ -787,7 +806,7 @@ pub(super) fn realtime_pending() -> u64 {
     queued + with_rt(|rt| {
         // (the thunk scan runs once a signature is both called and crossing: RT_SIGS)
         let symbols = RT_SIGS.load(Ordering::Acquire) && unsafe { cur_unit().as_ref() }.is_some_and(|u| rt.thunks_scanned < u.syms.thunk_count());
-        (rt.pool_open.len() + rt.todo.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
+        (rt.pool_open.len() + rt.todo.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_roots.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
             + rt.scheduled as u64 + rt.deferred_startup as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64
             + !rt.hash_backlog.is_empty() as u64
     })
@@ -799,19 +818,30 @@ pub(crate) fn realtime_frozen(u: &Unit, slots: &[u32]) -> Option<String> {
     if RT_ARMED.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let hit = with_rt(|rt| slots.iter().copied().find(|s| rt.seen.contains(s) || rt.pool_held.contains(s)))?;
-    Some(format!("frozen: `{}` is real-time code and a real-time root is armed (std::relax::Realtime::arm): the edit applies when it is disarmed", short_name(&u.fns[hit as usize].name())))
+    let hit = with_rt(|rt| slots.iter().copied().find(|s| rt.seen.contains(s) || rt.pool_held.contains(s)));
+    let (id, is) = match hit {
+        Some(id) => (id, "is"),
+        None => (*slots.first().filter(|_| realtime_unread(u))?, "may be"),
+    };
+    Some(format!("frozen: `{}` {is} real-time code and a real-time root is armed (std::relax::Realtime::arm): the edit applies when it is disarmed", short_name(&u.display_name(id))))
+}
+
+/// Whether an armed root of a pool's program may reach code that the walk does not know of: the
+/// pool's own walk has not pinned it, the typed walk is not done, or a slot it reached has no code
+/// yet or no reference record.
+fn realtime_unread(u: &Unit) -> bool {
+    let Some((open, set)) = with_rt(|rt| (rt.pool_unpinned != 0).then(|| (!rt.pool_open.is_empty(), rt.set.clone()))) else { return false };
+    if open || !u.hydrate.is_ready() || u.hydrate.pool_bridge().is_some_and(|b| pool_demand::lookup(b).is_some())
+        || realtime_pending() != 0 || RT_DONE.load(Ordering::Acquire) < RT_TICKET.load(Ordering::Acquire) { return true; }
+    let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+    set.into_iter().map(|id| &u.fns[u.resolve_alias(id) as usize]).any(|f| !f.is_compiled() || code.refs_at(f.code).is_none())
 }
 
 /// A sparse front names the marker's root before its owner turn: CodeDB
 /// selection never runs on the owner. A failure leaves the mark code-only.
 unsafe fn name_realtime_root(up: *mut Unit, root: u64) {
-    let gate = &(*up).hydrate;
-    let Some(bridge) = gate.pool_bridge() else { return };
-    if owner::is_owner() || !gate.is_ready() { return; }
-    let Some(id) = (&*up).thunk_slot(root).filter(|&id| (id as usize) < bridge.slot_count()) else { return };
-    if (&*up).published_slot_key(id).is_some() { return; }
-    if let Err(e) = Unit::materialize_pool_slots(up, owner::Class::Program, &[id], &|| Ok::<_, String>(())) {
+    let Some(id) = (&*up).thunk_slot(root) else { return };
+    if let Err(e) = Unit::name_bound_slot(up, id) {
         if rt_trace() { eprintln!("relax rt: root #{id} stays unnamed: {e}"); }
     }
 }
@@ -1027,7 +1057,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             if !rt.hash_backlog.is_empty() { return Next::HashBacklog(pop_slot_batch(&mut rt.hash_backlog, &mut batch)); }
             if let Some(d) = rt.new_statics.pop() { return Next::Static(d); }
             if !rt.new_named.is_empty() { return Next::Named(std::mem::take(&mut rt.new_named)); }
-            if !rt.x_todo.is_empty() || !rt.x_vts.is_empty() { return Next::Cross; }
+            if !rt.x_todo.is_empty() || !rt.x_roots.is_empty() || !rt.x_vts.is_empty() { return Next::Cross; }
             if !rt.taken_backlog.is_empty() { return Next::Taken(pop_slot_batch(&mut rt.taken_backlog, &mut batch)); }
             if RT_SIGS.load(Ordering::Acquire) && rt.thunks_scanned < syms.thunk_count() { return Next::Symbols(rt.sym_cursor); }
             // Stop in the same turn that found the queues empty. A pool worker
@@ -1051,8 +1081,14 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             Next::Walk(id, probed) => {
                 // a diverging fn (a panic, an abort) ends the callback's normal path: it stays lazy
                 if (id as usize) >= (&*up).fns.len() || realtime_cut(&*up, id) {
-                    with_rt(|rt| rt.queued.remove(&id));
+                    with_rt(|rt| { rt.unsure.remove(&id); rt.queued.remove(&id) });
                     continue;
+                }
+                if let Some(from) = with_rt(|rt| rt.unsure.remove(&id)) {
+                    RT_HOLES.fetch_add(1, Ordering::Relaxed);
+                    let u = &*up;
+                    eprintln!("relax rt: hole: new code of real-time `{}` was installed before the walk of `{}`, which it references",
+                        short_name(&u.fns[from as usize].name()), short_name(&u.fns[id as usize].name()));
                 }
                 // Every source of slots (including installed references and vtable words)
                 // comes through here. A hit can be walked without ever decoding its key.
@@ -1598,6 +1634,8 @@ pub(super) fn realtime_cross_sources(u: &Unit, roots: &[u32], value: &[TyId]) {
 /// words of its vtables, a new crossing signature that is called takes its slots.
 pub(super) fn realtime_cross_step(u: &Unit) {
     let t0 = wall_ns();
+    let roots = with_rt(|rt| std::mem::take(&mut rt.x_roots));
+    if !roots.is_empty() { realtime_cross_sources(u, &roots, &[]); }
     let (mut todo, vts, mut seen) = with_rt(|rt| (std::mem::take(&mut rt.x_todo), std::mem::take(&mut rt.x_vts), std::mem::take(&mut rt.x_seen)));
     for (addr, o) in vts {
         todo.extend(realtime_vtable_self_types(u, addr).into_iter().map(|t| (t.0, o)));
@@ -1665,7 +1703,7 @@ pub(super) fn rt_value_calls(u: &Unit, types: &[TyId], boundary: RtBoundary) -> 
                     continue;
                 }
                 let adt = &u.tcx.adts[d];
-                if foreign && (!adt.repr_c || adt.is_enum) { continue; }
+                if foreign && !adt.repr_transparent && (!adt.repr_c || adt.is_enum) { continue; }
                 for (vi, v) in adt.variants.iter().enumerate() {
                     for fi in 0..v.fields.len() {
                         todo.push(u.tcx.field_ty(&u.prog, env, *d, vi as u32, fi as u32, args));
@@ -1985,11 +2023,6 @@ pub(super) fn realtime_index_candidates(u: &Unit, slots: &[u32]) -> usize {
     added
 }
 
-/// Callable addresses taken by newly installed code join the same index as data thunks.
-pub(super) fn realtime_sig_hits(u: &Unit, taken: &[u32]) -> usize {
-    realtime_index_candidates(u, taken)
-}
-
 /// A signature both called and crossing: its slots taken so far join. The first such signature
 /// starts the index (installed code's taken addresses, then the thunk scan and each install's):
 /// most programs never have one, and their cold start never builds it. The installed code's
@@ -2158,10 +2191,19 @@ pub(super) fn realtime_partner(u: &Unit, id: u32) -> Option<u32> {
 /// A diverging slot (a fn returning `!`: a panic, an abort, an exit) or a thread's entry (it runs
 /// on the new thread, not the taking one): the walk stops there.
 pub(super) fn realtime_cut(u: &Unit, id: u32) -> bool {
-    match u.fns[id as usize].key() {
-        FnKey::Inst(d, _) => u.tcx.fn_sig(&u.prog, *d).is_some_and(|s| s.ret == u.tcx.tys.never) || rt_thread_entry(u, *d),
-        _ => false,
-    }
+    try_realtime_cut(u, id).unwrap_or_else(|| {
+        #[cfg(any(test, debug_assertions))]
+        owner::forbid_in_strict_publish("a signature", id);
+        matches!(*u.fns[id as usize].key(), FnKey::Inst(d, _) if u.tcx.fn_sig(&u.prog, d).is_some_and(|s| s.ret == u.tcx.tys.never))
+    })
+}
+
+/// `realtime_cut` in a publish, which may not wait for a query (rule I-PUB): None when the
+/// answer needs a signature nobody computed yet.
+fn try_realtime_cut(u: &Unit, id: u32) -> Option<bool> {
+    let FnKey::Inst(d, _) = *u.fns[id as usize].key() else { return Some(false) };
+    if rt_thread_entry(u, d) { return Some(true); }
+    Some(u.tcx.fn_sig_ready(&u.prog, d)?.is_some_and(|s| s.ret == u.tcx.tys.never))
 }
 
 /// std's thread entry (relax std's std::thread::thread_start, by name): what a spawn runs.
@@ -2300,7 +2342,9 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
         if (&*up).fns[id as usize].is_compiled() {
             return Take::Walked(realtime_walk_out(up, id));
         }
-        o3 = o3_always(&*up, id) && (&*up).tier1.is_some();
+        // (a publish waits for no signature: the owner's own step reads it)
+        let Some(always) = try_o3_always(&*up, id) else { return Take::Owner };
+        o3 = always && (&*up).tier1.is_some();
         if free(up) { Take::Build } else { Take::Owner }
     });
     let post = match first {
@@ -2310,7 +2354,7 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
             let front = (&*up).front.clone();
             prefront_slot(&front, id);
             let mut round = 0;
-            let b = take_prefronted(&front, None, || {
+            let b = take_prefronted(&front, || {
                 round += 1;
                 let _pub = RtPub::start(1, id, round);
                 let _keep = RtKeepOn::on();
@@ -2641,18 +2685,23 @@ pub(super) fn realtime_seen(id: u32, dirty: bool) -> bool {
 
 /// The slots new code of slot `id` references (`refs`, realtime_ref_slots) that the reach has not
 /// walked; none when `id` is not real-time code. A diverging slot stays out (the walk stops
-/// there). An O2/O3 build or a verdict's rebuild can call slots the code it replaces did not
-/// (SPEC-V twins and their verified bodies are separate slots).
-pub(super) fn realtime_new_refs(u: &Unit, id: u32, refs: CodeRefsRef<'_>, held_covered: bool, dirty: bool) -> Vec<u32> {
+/// there). One whose signature nobody read yet, and `known` (slot, realtime_cut) does not have, is
+/// in the second list: this runs in publishes.
+/// An O2/O3 build or a verdict's rebuild can call slots the code it replaces did not (SPEC-V twins and their verified bodies are separate slots).
+pub(super) fn realtime_new_refs(u: &Unit, id: u32, refs: CodeRefsRef<'_>, held_covered: bool, dirty: bool, known: &[(u32, bool)]) -> (Vec<u32>, Vec<u32>) {
+    let mut unread = Vec::new();
     if !realtime_seen(id, dirty) {
-        return Vec::new();
+        return (Vec::new(), unread);
     }
     let mut refs = realtime_ref_slots(u, refs);
     refs.sort_unstable();
     refs.dedup();
-    let g = REALTIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rt) = g.as_ref() else { return Vec::new() };
-    refs.into_iter().filter(|c| !rt.seen.contains(c) && !(held_covered && rt.held.contains(c)) && (*c as usize) < u.fns.len() && !realtime_cut(u, *c)).collect()
+    with_rt(|rt| refs.retain(|c| !rt.seen.contains(c) && !(held_covered && rt.held.contains(c)) && (*c as usize) < u.fns.len()));
+    refs.retain(|&c| match try_realtime_cut(u, c).or_else(|| known.iter().find(|k| k.0 == c).map(|k| k.1)) {
+        Some(cut) => !cut,
+        None => { unread.push(c); false }
+    });
+    (refs, unread)
 }
 
 /// Initial values referenced by a replacement whose fn pointers still need indexing.
@@ -2710,25 +2759,29 @@ pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRe
         if !roots.is_empty() {
             with_rt(|rt| roots.retain(|i| !rt.seen.contains(i) && !rt.queued.contains_key(i)));
             if !roots.is_empty() {
-                realtime_cross_sources(u, &roots, &[]);
+                with_rt(|rt| rt.x_roots.extend_from_slice(&roots));
                 realtime_reach_queued(up, roots, "effect entry");
             }
         }
     }
     if !RT_ANY.load(Ordering::Acquire) { return; }
-    // Keep the candidate index current even for code compiled by the walk.
+    // Keep the candidate index current even for code compiled by the walk. Its steps read the
+    // signatures: this runs in publishes, which may not wait for one (rule I-PUB).
     if RT_SIGS.load(Ordering::Acquire) && !refs.taken().is_empty() {
-        let hit = realtime_sig_hits(u, refs.taken());
-        if hit != 0 {
-            if rt_trace() {
-                eprintln!("relax rt: code of `{}` takes the address of {} slots under a real-time fn-pointer signature", short_name(&u.fns[id as usize].name()), hit);
-            }
-            realtime_reach_queued(up, Vec::new(), "fn pointer");
-        }
+        let new = with_rt(|rt| {
+            let before = rt.taken_backlog.len();
+            rt.taken_backlog.extend(refs.taken().iter().copied().filter(|c| !rt.sig_indexed.contains(c)));
+            rt.taken_backlog.len() != before
+        });
+        if new { realtime_reach_queued(up, Vec::new(), "fn pointer"); }
     }
     if RT_KEEP.with(|k| k.get()) { return; }
     // The reach already covers held slots and queued statics and notes.
-    let new = realtime_new_refs(u, id, refs, true, true);
+    let (new, unread) = realtime_new_refs(u, id, refs, true, true, &[]);
+    if !unread.is_empty() {
+        if u.fns[id as usize].is_compiled() { with_rt(|rt| rt.unsure.extend(unread.iter().map(|&c| (c, id)))); }
+        realtime_reach_queued(up, unread, "new code");
+    }
     let statics = realtime_new_statics(id, refs, true);
     let notes = realtime_new_notes(id, refs, true);
     let named = realtime_new_named(u, id, refs);
@@ -2756,7 +2809,7 @@ pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRe
     realtime_reach_queued(up, new, "new code");
 }
 
-/// A tier-up build of slot `id` (O2, a verified O1 rebuild, a counted build, O3), or a live
+/// A tier-up build of slot `id` (O3), or a live
 /// patch's new code of it (reload.rs, on the owner), is built and about to replace its code: when
 /// `id` is real-time code, its new direct references, static initializers and call-site notes
 /// enter the reach before the install. The install waits for their targets to compile. The old code runs until then, so a real-time thread
@@ -2786,15 +2839,16 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
         (seen, RtBuild { slot, cut: false })
     });
     if !in_set { return build; }
-    let ticket = owner::publish(|| {
+    let queue = |known: &[(u32, bool)]| {
         let u = &*up;
         // (a slot held for its own build in flight is not walked yet: this install waits for it)
         let refs = CodeRefs::of_relocs(u, relocs);
-        let new = realtime_new_refs(u, id, refs.as_ref(), false, false);
+        let (new, unread) = realtime_new_refs(u, id, refs.as_ref(), false, false, known);
+        if !unread.is_empty() { return Err(unread); }
         let statics = realtime_new_statics(id, refs.as_ref(), false);
         let notes = realtime_new_notes(id, refs.as_ref(), false);
         if new.is_empty() && statics.is_empty() && notes.is_empty() {
-            return 0;
+            return Ok(0);
         }
         if rt_trace() {
             eprintln!("relax rt: new code of {} needs {} slots, {} statics and {} notes walked before install", short_name(&u.fns[id as usize].name()), new.len(), statics.len(), notes.len());
@@ -2803,8 +2857,16 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
         let t = RT_TICKET.fetch_add(1, Ordering::AcqRel) + 1;
         realtime_reach_queued(up, new, "new code");
         with_rt(|rt| rt.added = rt.added.max(t));
-        t
-    });
+        Ok(t)
+    };
+    // (kept: a signature CodeDB does not have stays unread)
+    let mut known = Vec::new();
+    let ticket = loop {
+        match owner::publish(|| queue(&known)) {
+            Ok(ticket) => break ticket,
+            Err(unread) => known.extend(owner::call(owner::Class::Background, || unread.into_iter().map(|c| (c, realtime_cut(&*up, c))).collect::<Vec<_>>())),
+        }
+    };
     if ticket == 0 {
         return build;
     }
@@ -2889,14 +2951,12 @@ impl Drop for RtBuild {
     }
 }
 
-/// Real-time slots `ids` get their O2 build (once; o2_hot / o2_base) unless their code is O2 or
-/// O3 already. RELAX_RT_TRACE: the tiers they run at now.
+/// Real-time slots `ids` below O3 are queued for it. RELAX_RT_TRACE: the tiers they run at now.
 pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
     if !queue::takes_jobs() { return; }
-    let (mut base, mut o3, mut o2, mut o1) = (Vec::new(), 0, 0, Vec::new());
-    let o2_seen = O2_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let u = &*up;
+    let (mut o3, mut below) = (0, 0);
     for &id in ids {
-        let u = &*up;
         if (id as usize) >= u.fns.len() || !u.fns[id as usize].is_compiled() || matches!(*u.fns[id as usize].key(), FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
             continue;
         }
@@ -2904,20 +2964,11 @@ pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
             o3 += 1;
             continue;
         }
-        let seen = o2_seen.as_ref().is_some_and(|m| m.contains(&(up as usize, id)));
-        if u.fns[id as usize].is_base_code(Ordering::Relaxed) {
-            base.push(id);
-        } else if seen {
-            o2 += 1;
-        } else {
-            o1.push(id);
-        }
+        below += 1;
+        if u.tier1.is_some() { queue_now(u, id, Q_MARKED); }
     }
-    drop(o2_seen);
-    for &id in &base { o2_base(up, id); }
-    for &id in &o1 { o2_hot(up, id); }
     if rt_trace() {
-        eprintln!("relax rt: tiers of {} real-time slots: {} baseline, {} O1 (both queued for O2), {} O2, {} O3", ids.len(), base.len(), o1.len(), o2, o3);
+        eprintln!("relax rt: tiers of {} real-time slots: {} below O3 (queued for it), {} O3", ids.len(), below, o3);
     }
 }
 
@@ -2929,6 +2980,11 @@ pub(super) unsafe fn realtime_refs(up: *mut Unit, id: u32) -> (Vec<u32>, Vec<u32
         if !(&*up).fns[id as usize].is_compiled() {
             let _ = compile_slot_locked(up, id, false);
         }
+        // (every install records its code's references, and a slab's body gets its record here: code
+        // without one is a hole the audit names when the reach is done)
+        if let Err(e) = pool_demand::read_slab_refs(up, id) {
+            if rt_trace() { eprintln!("relax rt: slab body of slot #{id} stays unread: {e}"); }
+        }
         let u = &*up;
         let f = &u.fns[id as usize];
         if !f.is_compiled() {
@@ -2937,8 +2993,6 @@ pub(super) unsafe fn realtime_refs(up: *mut Unit, id: u32) -> (Vec<u32>, Vec<u32
         if let Some(p) = f.alias_of() {
             return (vec![p], Vec::new(), Vec::new(), Vec::new());
         }
-        // (every install records its code's references: code without a record is a hole the
-        // audit names when the reach is done)
         let code = u.code.read().unwrap_or_else(|e| e.into_inner());
         code.refs_at(f.code).map(|refs| (realtime_ref_slots(u, refs), refs.statics().to_vec(), refs.notes().to_vec(), realtime_named_vtables(u, refs))).unwrap_or_default()
     }));
@@ -2997,6 +3051,8 @@ mod startup_tests {
         aux.aux = true;
         aux.keep_compile_state = true;
         aux.tier1 = None;
+        // (no O3 build changes the reach meanwhile)
+        app.tier1 = None;
         // SAFETY: both units stay boxed through the owner requests and retirement.
         let ticket = owner::call(owner::Class::Program, || unsafe {
             adopt_runtime_unit(&mut *app);
@@ -3031,6 +3087,90 @@ mod startup_tests {
         assert_eq!(after, before);
         assert_eq!(owner::call(owner::Class::Program, reach), before);
         assert!(!app.fns[helper as usize].is_compiled());
+    }
+
+    /// New code of a real-time slot can name functions whose signatures nobody read yet. The
+    /// publishes before and in its install leave those to the owner's own turns (rule I-PUB).
+    #[test]
+    fn new_realtime_code_reads_no_signature_in_a_publish() {
+        isolated_test!(new_realtime_code_reads_no_signature_in_a_publish);
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.tyck_ahead = false;
+        let names = ["entry", "quick", "stuck", "late", "late_stuck"];
+        let (mut u, ids) = crate::jit::tests::unit_of_session("rt_unread", "#![no_std] pub fn entry() {} pub fn quick() {}
+            pub fn stuck() -> ! { loop {} } pub fn late() {} pub fn late_stuck() -> ! { loop {} }", &names, session);
+        u.tier1 = None;
+        let up = &mut *u as *mut Unit;
+        let calls = |to: &[u32]| to.iter().map(|&c| relax_backend::rir::RelocAt { at: 0, kind: relax_backend::rir::RelocKind::Note,
+            target: relax_backend::rir::Reloc::Call(c) }).collect::<Vec<_>>();
+        let ready = |id: u32| {
+            // SAFETY: only this test's owner turns use the unit, which outlives them.
+            let u = unsafe { &*up };
+            let FnKey::Inst(d, _) = *u.fns[id as usize].key() else { panic!("no instance") };
+            u.tcx.fn_sig_ready(&u.prog, d).is_some()
+        };
+        let in_reach = |id: u32| with_rt(|rt| rt.set.contains(&id));
+        // SAFETY: as above.
+        owner::call(owner::Class::Program, || unsafe {
+            adopt_runtime_unit(up);
+            realtime_mark_slots(up, vec![ids[0]]);
+            realtime_step_for(up, u64::MAX);
+            assert!(in_reach(ids[0]) && ids[1..].iter().all(|&id| !ready(id)));
+            let build = realtime_before_install(up, ids[0], &calls(&ids[1..3]));
+            assert!(!build.cut && in_reach(ids[1]) && !in_reach(ids[2]));
+            drop(build);
+            // Code installed without that walk: the step tells the hole from the cut.
+            let (holes, refs) = (__relax_realtime_holes(), CodeRefs::of_relocs(&*up, &calls(&ids[3..])));
+            owner::publish(|| realtime_installed(up, ids[0], refs.as_ref(), std::panic::Location::caller()));
+            assert!(ids[3..].iter().all(|&id| !ready(id)), "a publish must not compute a signature");
+            realtime_step_for(up, u64::MAX);
+            assert!(in_reach(ids[3]) && !in_reach(ids[4]));
+            assert_eq!(__relax_realtime_holes(), holes + 1);
+            if owner::program_waiting() { owner::void_posts(); }
+            clear_runtime_unit_for_test(up);
+        });
+    }
+
+    /// An effect root and a function whose address new code takes, both found in the publish of an
+    /// install: the walk reads their signatures, and they still join.
+    #[test]
+    fn installed_roots_and_taken_slots_leave_their_signatures_to_the_walk() {
+        isolated_test!(installed_roots_and_taken_slots_leave_their_signatures_to_the_walk);
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.tyck_ahead = false;
+        let names = ["host", "audio", "hook", "other"];
+        let (mut u, ids) = crate::jit::tests::unit_of_session("rt_unread_roots", "#![no_std] pub fn host() {}
+            #[makepad::rt_audio] pub fn audio(_: fn(u8, u8)) {} pub fn hook(_: u8, _: u8) {} pub fn other(_: u8) {}", &names, session);
+        u.tier1 = None;
+        let up = &mut *u as *mut Unit;
+        let [host, audio, hook, other] = ids[..] else { panic!("four functions") };
+        // SAFETY: only this test's owner turns use the unit, which outlives them.
+        owner::call(owner::Class::Program, || unsafe {
+            let ready = |id: u32| {
+                let FnKey::Inst(d, _) = *(&*up).fns[id as usize].key() else { panic!("no instance") };
+                (&*up).tcx.fn_sig_ready(&(*up).prog, d).is_some()
+            };
+            let in_reach = |id: u32| with_rt(|rt| rt.set.contains(&id));
+            let install = |target: fn(u32) -> relax_backend::rir::Reloc, to: &[u32]| {
+                let relocs: Vec<_> = to.iter().map(|&c| relax_backend::rir::RelocAt { at: 0, kind: relax_backend::rir::RelocKind::Note, target: target(c) }).collect();
+                let refs = CodeRefs::of_relocs(&*up, &relocs);
+                owner::publish(|| realtime_installed(up, host, refs.as_ref(), std::panic::Location::caller()));
+                assert!(to.iter().all(|&id| !ready(id)), "a publish must not compute a signature");
+                realtime_step_for(up, u64::MAX);
+            };
+            adopt_runtime_unit(up);
+            let a = (*up).tcx.tys.u8_;
+            let call = rt_sig_note(&*up, &[a, a], (*up).tcx.tys.unit, false, false);
+            realtime_note(&*up, (*up).syms.note(call).id);
+            install(relax_backend::rir::Reloc::Call, &[audio]);
+            assert!(in_reach(audio) && RT_SIGS.load(Ordering::Acquire), "the root's parameter makes its signature cross");
+            install(relax_backend::rir::Reloc::Thunk, &[hook, other]);
+            assert!(in_reach(hook) && !in_reach(other) && !in_reach(host));
+            if owner::program_waiting() { owner::void_posts(); }
+            clear_runtime_unit_for_test(up);
+        });
     }
 
     #[test]
@@ -3430,7 +3570,6 @@ mod startup_tests {
             let (marker, callback, leaf) = (slot("marker"), slot("callback"), slot("leaf"));
             assert!(b.fn_ptr_arg(marker) && !b.fn_ptr_arg(callback));
             assert!(b.installed(callback).is_none() && b.installed(leaf).is_none());
-            assert!(out.unit.ahead_o3_never(callback), "a lazy mapped winner already has O3 code");
             let root = out.unit.entry(marker) as usize;
             let deadline = out.unit.entry(slot("deadline")) as usize;
             let entry = out.unit.entry(callback);
@@ -3467,7 +3606,7 @@ mod startup_tests {
             let budget = unsafe { (*tier_rec(&out.unit.slots, leaf).add(8)).load(Ordering::Relaxed) };
             assert_eq!(budget, 0, "a precompiled loop must carry no loop counter ({budget})");
             let c = jit_obs().snapshot().counters;
-            assert_eq!((c.frontend_starts, c.genuine_misses, c.tier_stubs_emitted), (0, 0, 0));
+            assert_eq!((c.frontend_starts, c.genuine_misses), (0, 0));
             assert_eq!(TIER1_INSTALLS.load(Ordering::Relaxed), before);
             assert_eq!(TIER_QUEUED.load(Ordering::Relaxed), 0);
         });

@@ -16,21 +16,20 @@ use relax_backend::rir::*;
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(1);
+    f.blocks.at_mut(b as usize).push(i, 1);
 }
 
 /// Integer evaluator: a Host call appends its first argument to the trace. Returns (result, trace).
 fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
     let mut r = vec![0u64; f.vregs.len()];
     for (p, a) in f.params.iter().zip(args) {
-        r[p.0 as usize] = *a;
+        r[p.vreg.0 as usize] = *a;
     }
     let mut trace = Vec::new();
     let mut mem: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     let mut b = 0usize;
     for _ in 0..100_000 {
-        for i in &f.blocks[b].insts {
+        for i in f.blocks.insts(b) {
             match *i {
                 Inst::Iconst(d, k) => r[d.0 as usize] = k as u64,
                 Inst::SlotAddr(d, s) => r[d.0 as usize] = 0x1000 + 0x100 * s as u64,
@@ -39,6 +38,7 @@ fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
                 }
                 Inst::Load(_, d, base, off) => r[d.0 as usize] = mem.get(&r[base.0 as usize].wrapping_add(off as i64 as u64)).copied().unwrap_or(0),
                 Inst::Mov(d, s) => r[d.0 as usize] = r[s.0 as usize],
+                Inst::Sel(d, c, a, z) => r[d.0 as usize] = r[if r[c.0 as usize] != 0 { a } else { z }.0 as usize],
                 Inst::IBin(IOp::Add, _, d, a, c) => r[d.0 as usize] = r[a.0 as usize].wrapping_add(r[c.0 as usize]),
                 Inst::IBinI(IOp::Add, _, d, a, k) => r[d.0 as usize] = r[a.0 as usize].wrapping_add(k as u64),
                 Inst::IBinI(IOp::And, _, d, a, k) => r[d.0 as usize] = r[a.0 as usize] & k as u64,
@@ -53,7 +53,7 @@ fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
                 Inst::ICmpI(Cond::Eq, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] == k as u64) as u64,
                 Inst::ICmpI(Cond::Ne, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] != k as u64) as u64,
                 Inst::ICmpI(Cond::Lt, false, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] < k as u64) as u64,
-                Inst::Call(Callee::Host(_), ref a, _) => trace.push(r[a[0].0 as usize]),
+                _ if let Some(CallRef { callee: Callee::Host(_), args: a, .. }) = f.ops.as_call(i) => trace.push(r[a[0].0 as usize]),
                 ref other => panic!("evaluator: {:?}", other),
             }
         }
@@ -61,7 +61,7 @@ fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
             Term::Jump(t) => b = t as usize,
             Term::Branch(c, t, e) => b = if r[c.0 as usize] != 0 { t as usize } else { e as usize },
             Term::Invoke(t, _) => b = t as usize,
-            Term::Ret(ref v) => return (v.iter().map(|x| r[x.0 as usize]).collect(), trace),
+            _ if let Some(v) = f.ops.as_ret(&f.blocks[b].term) => return (v.iter().map(|x| r[x.0 as usize]).collect(), trace),
             ref t => panic!("evaluator: {:?}", t),
         }
     }
@@ -90,12 +90,12 @@ enum Base {
 fn array_loop(kind: Base) -> Func {
     let mut f = Func::new("arr".into(), 0);
     let seed = f.vreg(Cls::I);
-    f.params.push(seed);
+    f.params.push(seed.into());
     let p = f.vreg(Cls::I);
-    f.params.push(p);
+    f.params.push(p.into());
     let base = f.vreg(Cls::I);
     let (sc, ad) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.rets.push(Cls::I);
+    f.push_ret(Cls::I);
     for _ in 0..9 {
         f.block();
     }
@@ -136,15 +136,17 @@ fn array_loop(kind: Base) -> Func {
     push(&mut f, 4, Inst::IBinI(IOp::Mul, U64, sc, k, 8));
     push(&mut f, 4, Inst::IBin(IOp::Add, U64, ad, base, sc));
     push(&mut f, 4, Inst::IBin(IOp::Add, U64, arg, arg, ad));
-    push(&mut f, 4, Inst::Call(Callee::Host(Sym::new(7)), vec![arg], vec![]));
+    let call = f.ops.call(Callee::Host(Sym::new(7)), [arg], []);
+    push(&mut f, 4, call);
     f.blocks[4].term = Term::Invoke(5, 8);
     push(&mut f, 5, Inst::IBin(IOp::Add, U64, acc, acc, k));
     f.blocks[5].term = Term::Jump(1);
     f.blocks[6].term = Term::Unreachable;
-    f.blocks[7].term = Term::Ret(vec![acc]);
-    f.blocks[8].term = Term::Ret(vec![acc]);
-    for b in &mut f.blocks {
-        b.pos = vec![1; b.insts.len()];
+    f.blocks[7].term = Term::Ret1(acc);
+    f.blocks[8].term = Term::Ret1(acc);
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.set_all_pos(vec![1; b.insts().len()]);
     }
     f
 }
@@ -166,7 +168,7 @@ fn a_loop_with_calls_two_latches_and_a_split_exit_test_unrolls() {
     let reach = reachable(&g);
     let preds = relax_backend::regalloc::preds_of(&g, &reach);
     assert!(relax_backend::regalloc::natural_loops(&g, &reach, &preds, false).is_empty(), "a loop is left:\n{}", g.dump());
-    let calls = g.blocks.iter().enumerate().filter(|(bi, b)| reach[*bi] && b.insts.iter().any(|i| matches!(i, Inst::Call(..)))).count();
+    let calls = g.blocks.iter().enumerate().filter(|(bi, b)| reach[*bi] && b.insts.iter().any(|i| matches!(i, any_call!()))).count();
     assert_eq!(calls, 3, "one call per trip:\n{}", g.dump());
     for seed in 0..8u64 {
         assert_eq!(eval(&f, &[seed, 0x5000]), eval(&g, &[seed, 0x5000]), "seed {} after simplify", seed);
@@ -223,8 +225,8 @@ fn the_gain_check_after_an_earlier_unrolled_loop_in_the_same_pass() {
 fn slab_loop() -> Func {
     let mut f = Func::new("slab".into(), 0);
     let seed = f.vreg(Cls::I);
-    f.params.push(seed);
-    f.rets.push(Cls::I);
+    f.params.push(seed.into());
+    f.push_ret(Cls::I);
     for _ in 0..7 {
         f.block();
     }
@@ -256,10 +258,11 @@ fn slab_loop() -> Func {
     push(&mut f, 6, Inst::ICmpI(Cond::Eq, false, stop2, acc, 5));
     f.blocks[6].term = Term::Branch(stop2, 4, 1);
     push(&mut f, 4, Inst::IBinI(IOp::Add, U64, r4, acc, 1000));
-    f.blocks[4].term = Term::Ret(vec![r4]);
-    f.blocks[5].term = Term::Ret(vec![acc]);
-    for b in &mut f.blocks {
-        b.pos = vec![1; b.insts.len()];
+    f.blocks[4].term = Term::Ret1(r4);
+    f.blocks[5].term = Term::Ret1(acc);
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.set_all_pos(vec![1; b.insts().len()]);
     }
     f
 }
@@ -306,11 +309,11 @@ fn a_short_loop_over_a_local_array_of_values_whose_latches_leave_unrolls() {
 fn cursor_loops(over_slot: bool) -> Func {
     let mut f = Func::new("cursor".into(), 0);
     let seed = f.vreg(Cls::I);
-    f.params.push(seed);
+    f.params.push(seed.into());
     let p = f.vreg(Cls::I);
-    f.params.push(p);
-    f.rets.push(Cls::I);
-    f.rets.push(Cls::I);
+    f.params.push(p.into());
+    f.push_ret(Cls::I);
+    f.push_ret(Cls::I);
     for _ in 0..8 {
         f.block();
     }
@@ -366,9 +369,10 @@ fn cursor_loops(over_slot: bool) -> Func {
     push(&mut f, 6, Inst::IBin(IOp::Or, U64, acc2, acc, z));
     push(&mut f, 6, Inst::Mov(acc, acc2));
     f.blocks[6].term = Term::Jump(5);
-    f.blocks[7].term = Term::Ret(vec![n, acc]);
-    for b in &mut f.blocks {
-        b.pos = vec![1; b.insts.len()];
+    f.blocks[7].term = Term::Ret2([n, acc]);
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.set_all_pos(vec![1; b.insts().len()]);
     }
     f
 }
@@ -433,8 +437,8 @@ fn two_iteration_conditional_keeps_arm_and_tail() {
     for early_exit in [false, true] {
         let mut f = Func::new("conditional".into(), 0);
         let [iv, mask, acc, bit, cond, tmp] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params.extend([iv, mask, acc]);
-        f.rets.extend([Cls::I, Cls::I]);
+        f.set_params([iv, mask, acc]);
+        f.set_rets([Cls::I, Cls::I]);
         for _ in 0..5 { f.block(); }
         f.blocks[0].term = Term::Jump(1);
         push(&mut f, 1, Inst::IBin(IOp::Add, U64, bit, iv, mask));
@@ -447,7 +451,7 @@ fn two_iteration_conditional_keeps_arm_and_tail() {
         push(&mut f, 3, Inst::Mov(iv, tmp));
         push(&mut f, 3, Inst::ICmpI(Cond::Lt, false, cond, iv, 11));
         f.blocks[3].term = Term::Branch(cond, 1, 4);
-        f.blocks[4].term = Term::Ret(vec![iv, acc]);
+        f.blocks[4].term = Term::Ret2([iv, acc]);
         let original = f.clone();
         assert!(relax_codegen::loops::unroll_loops(&Default::default(), &mut f));
         f.verify().unwrap();
@@ -466,8 +470,8 @@ fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
     let [state, seed, words, end, cursor, index, done, other_done, old, scale, addr, word,
          sum, value, next_index] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [wrapped, byte, next_wrapped] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params.extend([state, seed]);
-    f.rets.push(Cls::I);
+    f.set_params([state, seed]);
+    f.push_ret(Cls::I);
     let slot = f.slot(88, 8);
     for _ in 0..6 { f.block(); }
     push(&mut f, 0, Inst::SlotAddr(words, slot));
@@ -501,8 +505,8 @@ fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
     push(&mut f, 3, Inst::Mov(wrapped, next_wrapped));
     push(&mut f, 3, Inst::IBin(IOp::Add, U64, sum, sum, wrapped));
     f.blocks[3].term = Term::Jump(1);
-    f.blocks[4].term = Term::Ret(vec![sum]);
-    f.blocks[5].term = Term::Ret(vec![seed]);
+    f.blocks[4].term = Term::Ret1(sum);
+    f.blocks[5].term = Term::Ret1(seed);
     f.verify().unwrap();
     let o = relax_session::Options::default();
     let mut g = f.clone();
@@ -513,7 +517,7 @@ fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
     relax_backend::passes::sroa(&mut g);
     relax_backend::passes::simplify(&o, &mut g, None, true, true);
     g.verify().unwrap();
-    assert!(g.blocks.iter().zip(reachable(&g)).filter(|(_, r)| *r).flat_map(|(b, _)| &b.insts)
+    assert!(g.blocks.iter().zip(reachable(&g)).filter(|(_, r)| *r).flat_map(|(b, _)| b.insts)
         .all(|i| !matches!(i, Inst::SlotAddr(..) | Inst::LoadX(..) | Inst::Load(..))), "{}", g.dump());
     relax_codegen::opt::compact_slots(&mut g);
     assert!(g.slots.is_empty(), "the 88-byte iterator slot occupies no frame space");
@@ -550,8 +554,8 @@ fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
 fn nested_loops(c_before_outer: bool, j_before_outer: bool, via: bool) -> Func {
     let mut f = Func::new("nested".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     for _ in 0..6 + via as usize {
         f.block();
     }
@@ -576,7 +580,7 @@ fn nested_loops(c_before_outer: bool, j_before_outer: bool, via: bool) -> Func {
     push(&mut f, 4, Inst::IBinI(IOp::Add, U64, o, o, 1));
     push(&mut f, 4, Inst::ICmp(Cond::Lt, false, more, o, n));
     f.blocks[4].term = Term::Branch(more, 1, 5);
-    f.blocks[5].term = Term::Ret(vec![acc]);
+    f.blocks[5].term = Term::Ret1(acc);
     f
 }
 

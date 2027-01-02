@@ -22,6 +22,7 @@ use crate::tree_build::Sheets;
 use makepad_web_css::selector::{AttrCase, AttrOp, Combinator, Compound, NsPrefix, PseudoClass, RelativeSelector, SimpleSelector};
 use makepad_web_css::{ComplexSelector, CssRule, SelectorList, StyleEngine, Stylesheet};
 use makepad_web_dom::{Dom, ElementData, NodeId};
+use makepad_compact_str::CompactStr;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -34,15 +35,15 @@ use snapshot_diff::{is_style_inert_attr, Reach};
 /// the value and whether it compares case-sensitively.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AttrKey {
-    pub name: String,
-    pub eq: Option<(String, bool)>,
+    pub name: CompactStr,
+    pub eq: Option<(CompactStr, bool)>,
 }
 
 impl AttrKey {
     fn matches(&self, name: &str, value: &str) -> bool {
         name.eq_ignore_ascii_case(&self.name) && match &self.eq {
             None => true,
-            Some((v, true)) => value == v,
+            Some((v, true)) => v == value,
             Some((v, false)) => value.eq_ignore_ascii_case(v),
         }
     }
@@ -53,19 +54,19 @@ impl AttrKey {
 #[derive(Default, Debug)]
 pub(crate) struct KeySet {
     pub match_all: bool,
-    pub tags: HashSet<String>,
-    pub classes: HashSet<String>,
-    pub ids: HashSet<String>,
+    pub tags: HashSet<CompactStr>,
+    pub classes: HashSet<CompactStr>,
+    pub ids: HashSet<CompactStr>,
     pub attrs: Vec<AttrKey>,
     attr_dedup: HashSet<AttrKey>,
 }
 
 /// The most specific key of one compound.
 enum Key {
-    Id(String),
-    Class(String),
+    Id(CompactStr),
+    Class(CompactStr),
     Attr(AttrKey),
-    Tag(String),
+    Tag(CompactStr),
 }
 
 fn plain_key(simples: &[SimpleSelector]) -> Option<Key> {
@@ -76,13 +77,13 @@ fn plain_key(simples: &[SimpleSelector]) -> Option<Key> {
             // A qualified selector can read a different spelling via a namespace binding.
             SimpleSelector::Attr { ns: NsPrefix::None, name, op, value, case, .. } => {
                 let sensitive = matches!(case, AttrCase::Sensitive);
-                let value = if sensitive { value.clone() } else { value.to_ascii_lowercase() };
+                let value = if sensitive { value.clone() } else { value.to_ascii_lowercase().into() };
                 let eq = matches!(op, AttrOp::Equals).then_some((value, sensitive));
-                Some(Key::Attr(AttrKey { name: name.to_ascii_lowercase(), eq }))
+                Some(Key::Attr(AttrKey { name: name.to_ascii_lowercase().into(), eq }))
             }
             _ => None,
         }))
-        .or_else(|| find(|s| if let SimpleSelector::Type(_, t) = s { Some(Key::Tag(t.to_ascii_lowercase())) } else { None }))
+        .or_else(|| find(|s| if let SimpleSelector::Type(_, t) = s { Some(Key::Tag(t.to_ascii_lowercase().into())) } else { None }))
 }
 
 /// The keys of a compound: its own most specific one, else the union over the
@@ -133,7 +134,7 @@ impl KeySet {
 
     /// Keys elements that have the attribute `name`, whatever its value.
     pub(crate) fn insert_attr_presence(&mut self, name: &str) {
-        let key = AttrKey { name: name.to_string(), eq: None };
+        let key = AttrKey { name: name.into(), eq: None };
         if self.attr_dedup.insert(key.clone()) { self.attrs.push(key); }
     }
 
@@ -145,14 +146,14 @@ impl KeySet {
         if !self.tags.is_empty()
             && (self.tags.contains(e.tag.as_str())
                 || (e.tag.bytes().any(|b| b.is_ascii_uppercase())
-                    && self.tags.contains(&e.tag.to_ascii_lowercase())))
+                    && self.tags.contains(e.tag.to_ascii_lowercase().as_str())))
         {
             return true;
         }
         if !self.ids.is_empty() && e.id().is_some_and(|id| self.ids.contains(id)) {
             return true;
         }
-        if !self.classes.is_empty() && e.classes.iter().any(|c| self.classes.contains(c)) {
+        if !self.classes.is_empty() && e.classes.iter().any(|c| self.classes.contains(c.as_str())) {
             return true;
         }
         self.attrs.iter().any(|k| e.attrs.iter().any(|a| k.matches(&a.name, &a.value)))
@@ -424,7 +425,7 @@ impl PseudoFilters {
         // The built-in UA stylesheet's focus ring (`:focus-visible` on controls, links, `[tabindex]`
         // and `[contenteditable]`) is not among `sheets`: key every element it can reach.
         for tag in ["input", "select", "textarea", "button", "a", "area", "summary"] {
-            filters.own_tree[TrackedPseudo::Focus as usize].self_keys.tags.insert(tag.to_string());
+            filters.own_tree[TrackedPseudo::Focus as usize].self_keys.tags.insert(tag.into());
         }
         for name in ["tabindex", "contenteditable"] {
             filters.own_tree[TrackedPseudo::Focus as usize].self_keys.insert_attr_presence(name);

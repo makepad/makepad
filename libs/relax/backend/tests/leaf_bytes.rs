@@ -55,7 +55,7 @@ fn compile(arch: NativeArch, o: &Options, f: &Func) -> Compiled {
         _ => unreachable!("not an emitter of this build"),
     }
     .unwrap();
-    assert!(c.relocs.is_empty() && c.part_calls.is_empty(), "{}: a leaf names no symbol", f.name);
+    assert!(c.relocs.is_empty() && c.part_calls.is_empty(), "{}: a leaf names no symbol", f.name());
     c
 }
 
@@ -79,7 +79,7 @@ fn proved(f: &Func, abi: &NativeAbi) {
             let g = optimize(&o, f);
             let code = emit(arch, &o, &g);
             let r = check(arch, f, &code, abi);
-            assert_eq!(r, NativeVerifyResult::ProvedFull, "{} on {:?}, avx2 {}\n{}", f.name, arch, o.cpu.avx2, show(&g, &code));
+            assert_eq!(r, NativeVerifyResult::ProvedFull, "{} on {:?}, avx2 {}\n{}", f.name(), arch, o.cpu.avx2, show(&g, &code));
         }
     }
 }
@@ -93,14 +93,13 @@ fn proved_to(f: &Func, abi: &NativeAbi, min: u16) {
             let code = emit(arch, &o, &g);
             let r = check(arch, f, &code, abi);
             let ok = matches!(r, NativeVerifyResult::ProvedFull) || matches!(r, NativeVerifyResult::ProvedBounded { max_len } if max_len >= min);
-            assert!(ok, "{} on {:?}, avx2 {}: {:?}\n{}", f.name, arch, o.cpu.avx2, r, show(&g, &code));
+            assert!(ok, "{} on {:?}, avx2 {}: {:?}\n{}", f.name(), arch, o.cpu.avx2, r, show(&g, &code));
         }
     }
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// An instruction into a new integer register
@@ -114,8 +113,8 @@ fn op(f: &mut Func, b: u32, i: impl FnOnce(VReg) -> Inst) -> VReg {
 fn leaf(name: &str, tys: &[IntTy], ret: IntTy, body: impl FnOnce(&mut Func, &[VReg])) -> (Func, NativeAbi) {
     let mut f = Func::new(name.into(), 0);
     let p: Vec<VReg> = tys.iter().map(|_| f.vreg(Cls::I)).collect();
-    f.params = p.clone();
-    f.rets = vec![Cls::I];
+    f.set_params(p.clone());
+    f.set_rets([Cls::I]);
     f.block();
     body(&mut f, &p);
     f.verify().unwrap();
@@ -128,7 +127,7 @@ fn leaf(name: &str, tys: &[IntTy], ret: IntTy, body: impl FnOnce(&mut Func, &[VR
 fn line(name: &str, tys: &[IntTy], ret: IntTy, body: impl FnOnce(&mut Func, &[VReg]) -> VReg) -> (Func, NativeAbi) {
     leaf(name, tys, ret, |f, p| {
         let r = body(f, p);
-        f.blocks[0].term = Term::Ret(vec![r]);
+        f.blocks[0].term = Term::Ret1(r);
     })
 }
 
@@ -217,9 +216,9 @@ fn branches_and_selects() {
                 let b = op(f, 0, |d| Inst::ICmpI(c, t.signed, d, p[0], 7));
                 f.blocks[0].term = Term::Branch(b, b1, b2);
                 let x = op(f, b1, |d| Inst::IBin(IOp::Mul, t, d, p[0], p[1]));
-                f.blocks[b1 as usize].term = Term::Ret(vec![x]);
+                f.blocks[b1 as usize].term = Term::Ret1(x);
                 let y = op(f, b2, |d| Inst::IBin(IOp::Xor, t, d, p[0], p[1]));
-                f.blocks[b2 as usize].term = Term::Ret(vec![y]);
+                f.blocks[b2 as usize].term = Term::Ret1(y);
             });
             proved(&f, &abi);
         }
@@ -264,13 +263,13 @@ fn slice_loop(name: &str, o: IOp, elem: IntTy, store: bool) -> Func {
     let mem = Mem::Int(size, elem.signed);
     let mut f = Func::new(name.into(), 0);
     let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, n];
+    f.set_params([p, n]);
     let k = f.vreg(Cls::I);
     if store {
-        f.params.push(k);
-        f.noalias = vec![p];
+        f.params.push(k.into());
+        f.mark(p, NOALIAS);
     } else {
-        f.rets = vec![Cls::I];
+        f.set_rets([Cls::I]);
     }
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let acc = f.vreg(Cls::I);
@@ -278,7 +277,7 @@ fn slice_loop(name: &str, o: IOp, elem: IntTy, store: bool) -> Func {
     let bytes = op(&mut f, b0, |d| Inst::IBinI(IOp::Shl, U64, d, n, size.trailing_zeros() as i64));
     let end = op(&mut f, b0, |d| Inst::IBin(IOp::Add, U64, d, p, bytes));
     f.blocks[b0 as usize].term = Term::Jump(b1);
-    f.blocks[b1 as usize].term = Term::BranchCmp(Cmp::R(Cond::Eq, false, p, end), b3, b2);
+    f.blocks[b1 as usize].term = Term::BranchCmp(f.ops.new_cmp(Cmp::R(Cond::Eq, false, p, end)), b3, b2);
     let x = op(&mut f, b2, |d| Inst::Load(mem, d, p, 0));
     if store {
         let y = op(&mut f, b2, |d| Inst::IBin(o, elem, d, x, k));
@@ -288,7 +287,7 @@ fn slice_loop(name: &str, o: IOp, elem: IntTy, store: bool) -> Func {
     }
     push(&mut f, b2, Inst::IBinI(IOp::Add, U64, p, p, size as i64));
     f.blocks[b2 as usize].term = Term::Jump(b1);
-    f.blocks[b3 as usize].term = Term::Ret(if store { vec![] } else { vec![acc] });
+    f.blocks[b3 as usize].term = f.ops.ret(if store { vec![] } else { vec![acc] });
     f.verify().unwrap();
     f
 }
@@ -317,18 +316,18 @@ fn guarded_loads() {
         let size = elem.bits / 8;
         let mut f = Func::new(format!("loads_{:?}", elem), 0);
         let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![p, n];
-        f.rets = vec![Cls::I];
+        f.set_params([p, n]);
+        f.set_rets([Cls::I]);
         let (b0, b1, b2) = (f.block(), f.block(), f.block());
-        f.blocks[b0 as usize].term = Term::BranchCmp(Cmp::K(Cond::Gt, false, n, 3), b1, b2);
+        f.blocks[b0 as usize].term = Term::BranchCmp(f.ops.new_cmp(Cmp::K(Cond::Gt, false, n, 3)), b1, b2);
         let mem = Mem::Int(size, elem.signed);
         let x = op(&mut f, b1, |d| Inst::Load(mem, d, p, size as i32));
         let i = op(&mut f, b1, |d| Inst::Iconst(d, 3));
         let y = op(&mut f, b1, |d| Inst::LoadX(mem, d, p, i, size.trailing_zeros() as u8, 0));
         let r = op(&mut f, b1, |d| Inst::IBin(IOp::Sub, I64, d, x, y));
-        f.blocks[b1 as usize].term = Term::Ret(vec![r]);
+        f.blocks[b1 as usize].term = Term::Ret1(r);
         let z = op(&mut f, b2, |d| Inst::Iconst(d, 0));
-        f.blocks[b2 as usize].term = Term::Ret(vec![z]);
+        f.blocks[b2 as usize].term = Term::Ret1(z);
         f.verify().unwrap();
         proved_to(&f, &slice_abi(size, false, &[], Some(I64)), 16);
     }
@@ -344,7 +343,7 @@ fn refuted(arch: NativeArch, f: &Func, code: &[u8], abi: &NativeAbi) {
         NativeVerifyResult::Counterexample(ce) => {
             assert!(ce.input_desc.contains("p0 = ") && ce.expected_hex != ce.actual_hex, "{:?}", ce);
         }
-        other => panic!("{} on {:?}: expected a counterexample, got {:?}\n{}", f.name, arch, other, show(f, code)),
+        other => panic!("{} on {:?}: expected a counterexample, got {:?}\n{}", f.name(), arch, other, show(f, code)),
     }
 }
 

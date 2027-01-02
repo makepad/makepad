@@ -173,6 +173,8 @@ pub struct ClkSelField {
 pub enum PllId {
     Aplll,
     Apllb,
+    /// The memory controller's. Firmware owns it: only ever read.
+    Dpll,
     Cpll,
     Gpll,
     Npll,
@@ -240,6 +242,27 @@ pub struct PllStatus {
     pub hz: u64,
 }
 
+impl PllStatus {
+    /// The output rate, in fractional mode too, where `hz` is 0: FRACDIV adds 24 bits below FBDIV.
+    pub fn live_hz(&self) -> u64 {
+        let post = u64::from(self.params.refdiv) * u64::from(self.params.postdiv1) * u64::from(self.params.postdiv2);
+        if self.work_mode != 1 || self.pwrdown || self.dsmpd || post == 0 { return self.hz; }
+        ((XIN24M_HZ * ((u64::from(self.params.fbdiv) << 24) | u64::from(self.frac))) >> 24) / post
+    }
+}
+
+/// Where a bus or core clock comes from, read from its live clock select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSource {
+    pub name: &'static str,
+    /// The PLL it runs from, `"?"` for an input this decoder does not know.
+    pub parent: &'static str,
+    /// 0 when the parent's rate is unknown.
+    pub hz: u64,
+    /// The clock select as read, to check the decoding against.
+    pub clksel: u32,
+}
+
 /// The CRU and PMUCRU of one SoC.
 pub struct Cru<M: MmioSpace> {
     mmio: M,
@@ -260,6 +283,7 @@ impl<M: MmioSpace> Cru<M> {
         match pll {
             PllId::Aplll => self.cru + 0x000,
             PllId::Apllb => self.cru + 0x020,
+            PllId::Dpll => self.cru + 0x040,
             PllId::Cpll => self.cru + 0x060,
             PllId::Gpll => self.cru + 0x080,
             PllId::Npll => self.cru + 0x0A0,
@@ -302,13 +326,31 @@ impl<M: MmioSpace> Cru<M> {
         PllStatus { params, locked, work_mode, dsmpd, pwrdown, frac, con3_raw: con3, con3_aux, hz }
     }
 
+    /// The clocks of both CPU clusters, the memory controller, the cache-coherent interconnect
+    /// and the GPU, decoded from `CLKSEL_CON0`, `CON2`, `CON6`, `CON5` and `CON13`. Reads only.
+    pub fn clock_sources(&self) -> [ClockSource; 5] {
+        use PllId::*;
+        const CORE: &[(&str, PllId)] = &[("APLLL", Aplll), ("APLLB", Apllb), ("DPLL", Dpll), ("GPLL", Gpll)];
+        const CCI: &[(&str, PllId)] = &[("CPLL", Cpll), ("GPLL", Gpll), ("NPLL", Npll)];
+        const GPU: &[(&str, PllId)] = &[("PPLL", Ppll), ("CPLL", Cpll), ("GPLL", Gpll), ("NPLL", Npll)];
+        // (name, select register, mux shift, mux mask, divider mask, mux inputs)
+        [("a53", 0, 6, 3, 0x1f, CORE), ("a72", 2, 6, 3, 0x1f, CORE), ("ddr", 6, 4, 3, 7, CORE),
+            ("cci", 5, 6, 3, 0x1f, CCI), ("gpu", 13, 5, 7, 0x1f, GPU)]
+            .map(|(name, con, shift, mux, div, inputs): (_, u16, u32, u32, u32, &[(&'static str, PllId)])| {
+                let clksel = self.clksel(con).unwrap_or(0);
+                let (parent, hz) = inputs.get(((clksel >> shift) & mux) as usize)
+                    .map_or(("?", 0), |&(parent, pll)| (parent, self.pll_status(pll).live_hz()));
+                ClockSource { name, parent, hz: hz / u64::from((clksel & div) + 1), clksel }
+            })
+    }
+
     /// Reprograms `APLLL`, `APLLB`, or `NPLL` in integer mode while callers are parked safely.
     ///
     /// Never writes any auxiliary `PLL_CON3` bit in `PLL_CON3_AUX_MASK` (`0x00F6`).
     pub fn set_pll_integer(&self, pll: PllId, target: PllParams, lock_timeout_us: u64) -> SocResult<u64> {
         match pll {
             PllId::Aplll | PllId::Apllb | PllId::Npll => {}
-            PllId::Cpll | PllId::Gpll | PllId::Ppll => return Err(SocError::InvalidArg),
+            PllId::Dpll | PllId::Cpll | PllId::Gpll | PllId::Ppll => return Err(SocError::InvalidArg),
         }
         target.validate()?;
 
@@ -723,6 +765,36 @@ mod tests {
         assert_eq!(m.writes_to(CRU_BASE + 0x100 + 20 * 4), [hiword(0x1F00, 6 << 8), hiword(0xC000, 1 << 14)], "divider before mux");
         assert_eq!(cru.set_mux_div(mux, 1, div, 1_000_000_000, 1_000_000), Err(SocError::InvalidArg), "a divide of 1000 does not fit 5 bits");
         assert_eq!(cru.clksel_write(div, 32), Err(SocError::InvalidArg), "value wider than the field");
+    }
+
+    #[test]
+    fn clock_sources_decode_live_selects_without_writing() {
+        let m = mock();
+        // CON0..CON3: FBDIV, POSTDIV2/POSTDIV1/REFDIV, FRACDIV, mode.
+        for (pll, regs) in [
+            (0x000, [118, 0x1201, 0, 0x108]), // APLLL 1416 MHz
+            (0x020, [75, 0x1101, 0, 0x108]),  // APLLB 1800 MHz
+            (0x040, [66, 0x1201, 0x80_0000, 0x100]), // DPLL 66.5 * 24 / 2 = 798 MHz, fractional
+            (0x080, [100, 0x1301, 0, 0x108]), // GPLL 800 MHz
+            (0x0a0, [100, 0x1401, 0, 0x108]), // NPLL 600 MHz
+        ] {
+            for (i, v) in regs.into_iter().enumerate() { m.set(CRU_BASE + pll + 4 * i as u64, v); }
+        }
+        let con = |n: u64| CRU_BASE + CRU_CLKSEL_CON0 + 4 * n;
+        for (n, v) in [(0, 0x0100), (2, 0x0040), (6, 0x0020), (5, 0x0041), (13, 0x8360)] { m.set(con(n), v); }
+        let cru = Cru::new(&m);
+        assert_eq!(cru.clock_sources().map(|c| (c.name, c.parent, c.hz, c.clksel)), [
+            ("a53", "APLLL", 1_416_000_000, 0x0100), ("a72", "APLLB", 1_800_000_000, 0x0040),
+            ("ddr", "DPLL", 798_000_000, 0x0020), ("cci", "GPLL", 400_000_000, 0x0041),
+            ("gpu", "NPLL", 600_000_000, 0x8360),
+        ]);
+        assert_eq!(cru.pll_status(PllId::Dpll).hz, 0, "the integer-mode rate stays unknown");
+        m.set(con(13), 0x00a0);
+        m.set(con(5), 0x00c0);
+        let [.., cci, gpu] = cru.clock_sources();
+        assert_eq!([(cci.parent, cci.hz), (gpu.parent, gpu.hz)], [("?", 0); 2]);
+        assert_eq!(cru.set_pll_integer(PllId::Dpll, PllParams::NPLL_600M, 100), Err(SocError::InvalidArg));
+        assert!(m.writes().is_empty());
     }
 
     #[test]

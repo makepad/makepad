@@ -59,7 +59,7 @@ use crate::{
     gauss_view::{arm_gauss_capture, bind_gauss_snapshot, request_window_gauss, GaussBlurSnapshot},
     makepad_derive_widget::*,
     makepad_draw::*,
-    family_api::{area_after_redraws, orphan_sweep_locks},
+    family_api::orphan_sweep_locks,
     overlay_place::claim_escape,
     widget::*,
 };
@@ -1475,10 +1475,7 @@ pub struct RadialMenu {
     /// menu takes it for its digits, and a context menu over a text field
     /// must not leave the field without it.
     #[rust]
-    restore_focus: Area,
-    /// Whether the user gave `restore_focus` its focus, so it gets it back the same way.
-    #[rust]
-    is_restore_focus_from_user: bool,
+    restore_focus: SavedKeyFocus,
     /// Opened before the field had an area to give the keyboard to; the
     /// first draw that gives it one does.
     #[rust]
@@ -1664,8 +1661,7 @@ impl RadialMenu {
         if self.open.is_none() {
             cx.a11y.retire_parts(self.uid.0);
             if !in_field {
-                self.restore_focus = cx.key_focus();
-                self.is_restore_focus_from_user = cx.has_key_focus_from_user(self.restore_focus);
+                self.restore_focus = cx.save_key_focus();
             }
         }
         self.stop_dwell(cx);
@@ -1771,21 +1767,15 @@ impl RadialMenu {
     /// the menu keeps the place it moved to. Still where it was means the
     /// menu opened and closed within one event, its move to the field not
     /// made yet, and asking again is what cancels that move.
-    ///
-    /// The place is followed to the handle it has now: the page under the
-    /// rings is usually drawn again while they are up, and the handle kept
-    /// at open then names nothing, so the keyboard given to it would reach
-    /// no widget at all.
     fn give_back_focus(&mut self, cx: &mut Cx) {
         self.focus_owed = false;
         // Rings in the field never took the keyboard from anywhere: it is on
         // the field because a press or a Tab put it there, and it stays.
         if self.in_field() {
-            self.restore_focus = Area::Empty;
+            self.restore_focus = SavedKeyFocus::default();
             return;
         }
-        let restore = area_after_redraws(cx, std::mem::take(&mut self.restore_focus));
-        let is_restore_from_user = std::mem::take(&mut self.is_restore_focus_from_user);
+        let (restore, is_restore_from_user) = std::mem::take(&mut self.restore_focus).get(cx);
         let focus = cx.key_focus();
         let ours = !self.field_area.is_empty() && focus == self.field_area;
         if ours || focus == restore {
@@ -2455,10 +2445,10 @@ impl RadialMenu {
         // and textures from here when it is made.
         self.draw_wedge
             .draw_vars
-            .set_uniform(cx, live_id!(frost_level), &[self.frost_level as f32]);
+            .set_uniform(cx, id!(frost_level), &[self.frost_level as f32]);
         self.draw_wedge
             .draw_vars
-            .set_uniform(cx, live_id!(frost_tint), &[self.frost_tint as f32]);
+            .set_uniform(cx, id!(frost_tint), &[self.frost_tint as f32]);
         bind_gauss_snapshot(&mut self.draw_wedge.draw_vars, cx, snapshot);
 
         let grows = self.grows(&open, rings.len(), now);
@@ -2521,7 +2511,7 @@ impl RadialMenu {
         let mut disabled_alpha = [0.38f32];
         self.draw_wedge
             .draw_vars
-            .get_uniform(cx, live_id!(disabled_alpha), &mut disabled_alpha);
+            .get_uniform(cx, id!(disabled_alpha), &mut disabled_alpha);
         let disabled_alpha = disabled_alpha[0].clamp(0.0, 1.0);
         let focus = rings.len() - 1;
         // Every word and glyph drawn, as boxes measured from the centre, for
@@ -2672,14 +2662,8 @@ impl Widget for RadialMenu {
         self.draw_field.draw_walk(cx, walk);
         // Carried across redraws: the lock and the key focus were given the
         // old area, and a fresh one that nobody told them about would leave
-        // the menu holding a grab on nothing. The place the keyboard goes
-        // back to on close is carried too when it is the field, which it is
-        // for a menu opened from its own tab stop.
-        let drawn = self.draw_field.area();
-        if !self.field_area.is_empty() && self.restore_focus == self.field_area {
-            self.restore_focus = drawn;
-        }
-        self.field_area = cx.update_area_refs(self.field_area, drawn);
+        // the menu holding a grab on nothing.
+        self.field_area = cx.update_area_refs(self.field_area, self.draw_field.area());
         // One stop for the whole menu, so Tab reaches it and Enter or Space
         // opens it without the pointer anywhere near. None for a menu only
         // Rust opens, which no key could open and a Fit field would make an

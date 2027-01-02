@@ -33,7 +33,7 @@ pub(crate) fn visit_suspend_points(body: &Body, movable: bool, mut visit: impl F
     let mut live_locals_at_any_suspension_point = BitSet::new_empty(n);
     for (b, data) in body.basic_blocks.iter().enumerate() {
         let block = BasicBlock(b as u32);
-        let Some(Terminator { kind: TerminatorKind::Yield { .. }, source_info }) = &data.terminator else { continue };
+        let Some(Terminator { kind: TerminatorKind::Yield(_), source_info }) = &data.terminator else { continue };
         // (an unreachable suspension point has the bottom state: nothing is live there)
         if !liveness.is_reachable(block) { continue; }
         let loc = Location { block, statement_index: data.statements.len() };

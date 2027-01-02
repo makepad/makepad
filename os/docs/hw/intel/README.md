@@ -34,7 +34,7 @@ Start with PCIe enumeration (`vendor_id = 0x8086`, class `0x03`), map BAR0 (`GTT
 
 1. **`os/platforms/x86_64/intel/` (`makepad-os-intel`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`)** implements Intel PCI `0x8086` GPU identification (45+ IDs), `GMD_ID` probing, RAII Forcewake GT/Render/Media domain guards, BAR0 64-bit GGTT management, 4-level 48-bit PPGTT (`PML4 -> PDP -> PD -> PT`) with strict GPU W^X validation and `GFX_TLB_INV`, `RCS0`/`BCS0`/`CCS0` ring + Execlist submission and GuC CTB H2G/G2H packet framing, 3D/Blit/Compute state emission (`RENDER_SURFACE_STATE`, `3DSTATE_*`, `3DPRIMITIVE`, `XY_FAST_COLOR_BLT`, `COMPUTE_WALKER`), and Intel Display Pipe A..D UEFI GOP handoff + atomic `PLANE_SURF` VSync flips.
 2. **`os/platforms/x86_64/intel_isa/` (`makepad-os-intel-isa`, `#![forbid(unsafe_code)]`)** compiles `makepad_shader::shader_ir` draw shaders and compute kernels straight to Intel Gen12 / Xe-HPG / Xe2 128-bit EU/XVE machine code with SWSB software scoreboard scheduling, packed into the fail-closed `MKPINT1` binary container.
-3. **`os/jit_host/src/hal_intel.rs`** bridges `makepad-hal` (`backend_id::INTEL = 8`, `dialect::INTEL_XE = 8`) directly to `IntelDevice` over `KernelPalTable` PCIe BAR0/BAR2 + coherent DMA with zero software rasterizer fallback.
+3. **`os/relax_host/src/hal_intel.rs`** bridges `makepad-hal` (`backend_id::INTEL = 8`, `dialect::INTEL_XE = 8`) directly to `IntelDevice` over `KernelPalTable` PCIe BAR0/BAR2 + coherent DMA with zero software rasterizer fallback.
 
 ## Catalog semantics
 

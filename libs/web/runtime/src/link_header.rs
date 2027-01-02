@@ -2,6 +2,7 @@
 //! whether a document's own response, an iframe's, or an interim 103 Early Hints one (RFC 8297).
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
 use std::borrow::Cow;
 
 /// One link-value: its target as written, and its parameters with lowercase names.
@@ -106,7 +107,7 @@ fn link(s: &str) -> Option<(Link<'_>, &str)> {
 
 /// Every link-value of every `Link` field of `headers`, in order. A malformed one is skipped up
 /// to the next comma outside quoted strings and brackets.
-pub(crate) fn links(headers: &[(String, String)]) -> Vec<Link<'_>> {
+pub(crate) fn links(headers: &[(CompactStr, CompactStr)]) -> Vec<Link<'_>> {
     let mut out = Vec::new();
     for (_, value) in headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("link")) {
         let mut rest = value.as_str();
@@ -129,7 +130,7 @@ pub(crate) fn links(headers: &[(String, String)]) -> Vec<Link<'_>> {
 mod tests {
     use super::*;
 
-    fn field(value: &str) -> Vec<(String, String)> { vec![("Link".into(), value.into())] }
+    fn field(value: &str) -> makepad_web_net::Headers { vec![("Link".into(), value.into())] }
 
     #[test]
     fn links_keep_quoted_commas_escapes_and_the_first_rel() {

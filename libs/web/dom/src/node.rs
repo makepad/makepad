@@ -1,6 +1,7 @@
 //! Node types of the arena DOM.
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -123,9 +124,11 @@ impl AttrNamespace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
     pub ns: AttrNamespace,
-    pub name: String,
-    pub value: String,
+    pub name: CompactStr,
+    pub value: CompactStr,
 }
+
+const _: () = assert!(std::mem::size_of::<Attr>() <= 56);
 
 /// Error of a tree mutation, after the DOM standard's exception names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,10 +214,10 @@ pub struct FormControlState {
 pub struct ElementData {
     pub ns: Namespace,
     /// Local name: lowercase for HTML, case-adjusted for SVG (`linearGradient`).
-    pub tag: String,
+    pub tag: CompactStr,
     pub attrs: Vec<Attr>,
     /// The `class` attribute split on ASCII whitespace, without duplicates.
-    pub classes: Vec<String>,
+    pub classes: Vec<CompactStr>,
     pub pseudo: PseudoState,
     /// Present on form-associated HTML elements.
     pub form: Option<FormControlState>,
@@ -222,6 +225,8 @@ pub struct ElementData {
     pub template_content: Option<NodeId>,
     /// A `script` element the HTML parser inserted.
     pub parser_inserted: bool,
+    /// One-based line of the start of an inline script's text.
+    pub script_line: u32,
     /// A `script` element that has started or must never run.
     pub already_started: bool,
     /// A `textarea` or `select` the document's end closed: it may have taken in markup that
@@ -234,6 +239,8 @@ pub struct ElementData {
     /// A custom element that takes part in forms as a control (`formAssociated`).
     pub form_associated: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<ElementData>() <= 128);
 
 impl ElementData {
     /// The attribute whose qualified name is `name`. A plain name (`class`,
@@ -282,9 +289,9 @@ impl ElementData {
 /// Data of a doctype node.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DoctypeData {
-    pub name: String,
-    pub public_id: String,
-    pub system_id: String,
+    pub name: CompactStr,
+    pub public_id: CompactStr,
+    pub system_id: CompactStr,
 }
 
 /// What a node is.
@@ -319,6 +326,8 @@ pub struct Node {
     pub next_sibling: Option<NodeId>,
     pub data: NodeData,
 }
+
+const _: () = assert!(std::mem::size_of::<Node>() <= 152);
 
 impl Node {
     pub(crate) fn new(data: NodeData) -> Node {

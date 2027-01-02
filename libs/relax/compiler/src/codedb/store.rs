@@ -184,6 +184,39 @@ impl Publisher for &MemoryStore {
     }
 }
 
+pub(super) fn hex(digest: Digest32) -> String {
+    use std::fmt::Write;
+    let mut name = String::with_capacity(69);
+    for b in digest.0 { write!(name, "{b:02x}").unwrap(); }
+    name
+}
+
+fn segment_path(dir: &Path, segment: Segment) -> PathBuf { dir.join(hex(segment.digest) + ".meta") }
+
+fn read_segment(dir: &Path, segment: Segment) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(segment_path(dir, segment))?.take(segment.len.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Whether a segment is stored whole. A damaged one is removed, since it serves
+/// no root and its name would refuse the bytes a cold write stages again.
+pub(super) fn verified(dir: &Path, segment: Segment) -> bool {
+    // Neither read, lock nor remove anything through a redirected folder.
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { return false; }
+    let damaged = || read_segment(dir, segment).is_ok_and(|bytes| Segment::of(&bytes) != segment);
+    match read_segment(dir, segment) {
+        Ok(bytes) if Segment::of(&bytes) == segment => return true,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    // Another writer can have replaced it by now.
+    if let Ok(_lock) = DirectoryStore::writer_lock(dir) {
+        if damaged() { let _ = fs::remove_file(segment_path(dir, segment)); }
+    }
+    false
+}
+
 /// Each root selects immutable `<sha256>.meta` segments. Exclusive temporary
 /// names tolerate concurrent writers and leftovers from interrupted writes.
 pub struct DirectoryStore {
@@ -210,21 +243,12 @@ impl DirectoryStore {
     /// Partition shared by the cross-prewarmer and the resident. Include the
     /// whole app seal so two apps from the same source tree cannot collide.
     pub fn partition(cache: &Path, seal: &AppSeal) -> Result<PathBuf, Error> {
-        use std::fmt::Write;
-        let mut name = String::with_capacity(64);
-        for b in crate::cache::pool_index::seal_id(seal)?.0 { write!(name, "{b:02x}").unwrap(); }
-        Ok(cache.join("codedb").join(name))
+        Ok(cache.join("codedb").join(hex(crate::cache::pool_index::seal_id(seal)?)))
     }
 
-    pub fn segment_path(&self, segment: Segment) -> PathBuf {
-        use std::fmt::Write;
-        let mut name = String::with_capacity(69);
-        for b in segment.digest.0 { write!(name, "{b:02x}").unwrap(); }
-        name.push_str(".meta");
-        self.segments.join(name)
-    }
+    pub fn segment_path(&self, segment: Segment) -> PathBuf { segment_path(&self.segments, segment) }
 
-    fn temporary(dir: &Path, bytes: &[u8]) -> Result<Temporary, Error> {
+    pub(super) fn temporary(dir: &Path, bytes: &[u8]) -> Result<Temporary, Error> {
         loop {
             let path = dir.join(format!(".{}-{}.tmp", std::process::id(), crate::pack::nonce()));
             let mut file = match crate::os::proc::create_private(&path) {
@@ -273,13 +297,13 @@ impl DirectoryStore {
     }
 }
 
-struct Temporary {
+pub(super) struct Temporary {
     path: PathBuf,
     renamed: bool,
 }
 
 impl Temporary {
-    fn publish(mut self, path: &Path) -> Result<(), Error> {
+    pub(super) fn publish(mut self, path: &Path) -> Result<(), Error> {
         fs::rename(&self.path, path).map_err(|_| Error::Storage)?;
         self.renamed = true;
         Ok(())
@@ -298,10 +322,7 @@ impl SegmentStore for DirectoryStore {
     }
 
     fn read_segment(&self, segment: Segment) -> Result<Arc<Vec<u8>>, Error> {
-        let file = File::open(self.segment_path(segment)).map_err(|_| Error::Storage)?;
-        let mut bytes = Vec::new();
-        file.take(segment.len.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| Error::Storage)?;
-        Ok(Arc::new(bytes))
+        read_segment(&self.segments, segment).map(Arc::new).map_err(|_| Error::Storage)
     }
 }
 
@@ -320,7 +341,7 @@ impl Publisher for &DirectoryStore {
                     if r.take(sum.len())? != sum { return Err(Error::BadChecksum); }
                     r.finish()?;
                     generation
-                } else if let Some(magic) = [b"MKPCDBR3", b"MKPCDBR4"].into_iter().find(|m| raw.starts_with(*m)) {
+                } else if let Some(magic) = [b"MKPCDBR3", b"MKPCDBR4", b"MKPCDBR5", b"MKPCDBR6"].into_iter().find(|m| raw.starts_with(*m)) {
                     codec::read_frame(magic, &raw, |mut r, _| Ok(r.u64()?))?
                 } else {
                     codec::decode::<CodeDbRoot>(ROOT_MAGIC, &raw)?.generation
@@ -415,16 +436,18 @@ pub(super) mod tests {
         let root = super::super::schema::test_root("app/main.rs", b"fn main() {}");
         let fence = SourceFence { sequence: root.source_sequence, seal: root.seal.source_seal };
         let store = DirectoryStore::new(&scratch.0, Arc::new(RwLock::new(fence)));
-        // The v4 payload has no confined inputs. The v3 payload ends
-        // before the empty macro host vector.
+        // Only the generation of an older payload is read. The v3 payload
+        // ends before the empty macro host vector.
         let mut payload = codec::payload(&root).unwrap();
+        let v6 = codec::frame(b"MKPCDBR6", &payload);
+        let v5 = codec::frame(b"MKPCDBR5", &payload);
         let v4 = codec::frame(b"MKPCDBR4", &payload);
         let atoms = u64::from_le_bytes(*payload.last_chunk::<8>().unwrap()) as usize;
         let end = payload.len() - 8 - atoms;
         payload.drain(end - 8..end);
         let v3 = codec::frame(b"MKPCDBR3", &payload);
         let path = scratch.0.join("root");
-        for mut old in [v3, v4] {
+        for mut old in [v3, v4, v5, v6] {
             fs::write(&path, &old).unwrap();
             assert_eq!((&store).selected().unwrap(), Some(RootId { generation: root.generation, digest: Digest32(sha256(&old)) }));
             assert_eq!(CodeDbRoot::decode(&old, &root.seal, fence), Err(Error::BadMagic));

@@ -2,15 +2,15 @@
 use crate::infer::opaque_types::OpaqueTypeKey;
 use crate::program::DefId;
 use crate::tcx::{Tcx, TypingMode};
-use crate::types::{TyId, TyKind};
+use crate::types::{List, TyId, TyKind, Types};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RerunCondition {
     Never,
     Always,
-    OpaqueInStorage(Vec<DefId>),
+    OpaqueInStorage(List<DefId>),
     AnyOpaqueHasInferAsHidden,
-    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(Vec<DefId>),
+    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(List<DefId>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RerunDecision { Yes, No, EagerlyPropagateToParent }
@@ -26,24 +26,29 @@ impl NoSolutionOrRerunNonErased {
     }
 }
 pub type QueryResultOrRerunNonErased = Result<super::canonical::Canonical<super::Response>, NoSolutionOrRerunNonErased>;
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AccessedOpaques { pub rerun: RerunCondition }
 impl Default for AccessedOpaques { fn default() -> Self { Self { rerun: RerunCondition::Never } } }
+/// `a` with the items of `b` it lacks, in order.
+fn union(tys: &Types, a: List<DefId>, b: List<DefId>) -> List<DefId> {
+    if a == b { return a; }
+    let mut all = tys.list(a).to_vec();
+    for d in tys.list(b) { if !all.contains(d) { all.push(*d); } }
+    tys.mk_list(&all)
+}
 impl AccessedOpaques {
-    pub fn update(&mut self, other: Self) -> Result<(), NoSolutionOrRerunNonErased> {
+    pub fn update(&mut self, tys: &Types, other: Self) -> Result<(), NoSolutionOrRerunNonErased> {
         use RerunCondition::*;
-        self.rerun = match (std::mem::replace(&mut self.rerun, Never), other.rerun) {
+        self.rerun = match (self.rerun, other.rerun) {
             (Never, b) | (b, Never) => b,
             (Always, _) | (_, Always) => Always,
             (AnyOpaqueHasInferAsHidden, AnyOpaqueHasInferAsHidden) => AnyOpaqueHasInferAsHidden,
             (OpaqueInStorage(a), AnyOpaqueHasInferAsHidden) | (AnyOpaqueHasInferAsHidden, OpaqueInStorage(a)) => OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
-            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a), AnyOpaqueHasInferAsHidden) | (AnyOpaqueHasInferAsHidden, OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)) => OpaqueInStorage(a),
-            (OpaqueInStorage(mut a), OpaqueInStorage(b)) => { for d in b { if !a.contains(&d) { a.push(d); } } OpaqueInStorage(a) }
-            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(mut a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) |
-            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(mut a), OpaqueInStorage(b)) |
-            (OpaqueInStorage(mut a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) => {
-                for d in b { if !a.contains(&d) { a.push(d); } } OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)
-            }
+            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a), AnyOpaqueHasInferAsHidden) | (AnyOpaqueHasInferAsHidden, OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)) => OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
+            (OpaqueInStorage(a), OpaqueInStorage(b)) => OpaqueInStorage(union(tys, a, b)),
+            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) |
+            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a), OpaqueInStorage(b)) |
+            (OpaqueInStorage(a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) => OpaqueInStorageOrAnyOpaqueHasInferAsHidden(union(tys, a, b)),
         };
         self.should_bail()
     }
@@ -71,7 +76,7 @@ pub fn should_rerun_after_erased_canonicalization(tcx: &Tcx, rerun: &RerunCondit
     let def_ids = match rerun {
         Never => return No,
         Always => return Yes,
-        OpaqueInStorage(def_ids) | OpaqueInStorageOrAnyOpaqueHasInferAsHidden(def_ids) => Some(def_ids),
+        OpaqueInStorage(def_ids) | OpaqueInStorageOrAnyOpaqueHasInferAsHidden(def_ids) => Some(tcx.tys.list(*def_ids)),
         AnyOpaqueHasInferAsHidden => None,
     };
     if let Some(def_ids) = def_ids {
@@ -103,12 +108,48 @@ mod tests {
         let mode = TypingMode::Typeck { defining_opaque_types_and_generators: tcx.intern_defining_opaques(vec![owner]) };
         let infcx = InferCtxt::new(&tcx, mode, Default::default());
         let parent = vec![(OpaqueTypeKey { def_id: DefId(2), args: crate::types::List::EMPTY }, infcx.next_ty_var())];
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![owner]), mode, &[]), RerunDecision::Yes);
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(2)]), mode, &parent), RerunDecision::Yes);
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(3)]), mode, &parent), RerunDecision::No);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(tcx.tys.mk_list(&[owner])), mode, &[]), RerunDecision::Yes);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(tcx.tys.mk_list(&[DefId(2)])), mode, &parent), RerunDecision::Yes);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(tcx.tys.mk_list(&[DefId(3)])), mode, &parent), RerunDecision::No);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::AnyOpaqueHasInferAsHidden, mode, &parent), RerunDecision::Yes);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::AnyOpaqueHasInferAsHidden, TypingMode::PostAnalysis, &parent), RerunDecision::No);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::Always, TypingMode::ErasedNotCoherence, &[]), RerunDecision::EagerlyPropagateToParent);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::Never, TypingMode::Coherence, &[]), RerunDecision::No);
+    }
+    #[test]
+    fn accesses_merge_their_opaque_lists_in_order_without_repeats() {
+        use RerunCondition::*;
+        let tys = Types::new();
+        let list = |ids: &[u32]| tys.mk_list(&ids.iter().map(|&d| DefId(d)).collect::<Vec<_>>());
+        let merge = |a, b| { let mut x = AccessedOpaques { rerun: a }; let bail = x.update(&tys, AccessedOpaques { rerun: b }).is_err(); (x.rerun, bail) };
+        assert_eq!(merge(Never, OpaqueInStorage(list(&[2]))), (OpaqueInStorage(list(&[2])), false));
+        assert_eq!(merge(OpaqueInStorage(list(&[2, 1])), OpaqueInStorage(list(&[1, 3]))), (OpaqueInStorage(list(&[2, 1, 3])), false));
+        assert_eq!(merge(OpaqueInStorage(list(&[1])), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(list(&[3, 1]))),
+            (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(list(&[1, 3])), false));
+        assert_eq!(merge(OpaqueInStorage(list(&[1])), Always), (Always, true));
+    }
+    /// A merge keeps what either side depends on, whichever side comes first.
+    #[test]
+    fn merged_accesses_keep_both_conditions_in_either_order() {
+        use RerunCondition::*;
+        let tys = Types::new();
+        let l = tys.mk_list(&[DefId(1)]);
+        // (always, any hidden inference variable, the opaque in storage)
+        let parts = |c| match c {
+            Never => (false, false, false),
+            Always => (true, false, false),
+            OpaqueInStorage(d) => { assert_eq!(d, l); (false, false, true) }
+            AnyOpaqueHasInferAsHidden => (false, true, false),
+            OpaqueInStorageOrAnyOpaqueHasInferAsHidden(d) => { assert_eq!(d, l); (false, true, true) }
+        };
+        let all = [Never, Always, OpaqueInStorage(l), AnyOpaqueHasInferAsHidden, OpaqueInStorageOrAnyOpaqueHasInferAsHidden(l)];
+        for a in all { for b in all {
+            let mut merged = AccessedOpaques { rerun: a };
+            let bail = merged.update(&tys, AccessedOpaques { rerun: b }).is_err();
+            let (x, y) = (parts(a), parts(b));
+            let always = x.0 || y.0;
+            let expected = if always { (true, false, false) } else { (false, x.1 || y.1, x.2 || y.2) };
+            assert_eq!((parts(merged.rerun), bail), (expected, always), "{a:?} with {b:?}");
+        } }
     }
 }

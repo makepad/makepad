@@ -3,8 +3,10 @@
 //! Sized obligations, ADT projections, and needs_drop require later semantic consumers.
 use super::visit::{NonUseContext, PlaceContext, Visitor};
 use super::*;
+use super::dataflow::BitSet;
 use crate::tcx::Tcx;
-use crate::types::TyKind;
+use crate::consts::GenericArg;
+use crate::types::{List, TyKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationError {
@@ -26,7 +28,7 @@ pub fn validate(body: &Body, tcx: &Tcx) -> Vec<ValidationError> {
 /// promoted body has none of its own and shares its root's (rustc_borrowck type_check:
 /// `user_type_annotations`).
 fn validate_with_annotations(body: &Body, tcx: &Tcx, annotations: Option<usize>) -> Vec<ValidationError> {
-    let mut checker = Checker { body, tcx, errors: Vec::new(), at: None, next_promoted: 0, annotations };
+    let mut checker = Checker { body, tcx, errors: Vec::new(), at: None, next_promoted: 0, annotations, owned: Default::default() };
     checker.check_body();
     checker.errors
 }
@@ -37,6 +39,8 @@ struct Checker<'a> {
     at: Option<Location>,
     next_promoted: u32,
     annotations: Option<usize>,
+    /// The entries of each pool seen with an owner.
+    owned: [Option<BitSet>; POOLS],
 }
 impl Checker<'_> {
     fn fail(&mut self, message: &str) {
@@ -46,6 +50,25 @@ impl Checker<'_> {
             statement_index: self.at.map(|at| at.statement_index),
             message: message.into(),
         });
+    }
+    /// An entry that is edited in place has one owner (see `arena`).
+    fn own<I: NodeId>(&mut self, arena: &MirArena, id: I) {
+        if !self.owned[I::POOL].get_or_insert_with(|| BitSet::new_empty(I::pool_len(arena))).insert(id.index()) {
+            self.fail("MIR node has two owners");
+        }
+    }
+    fn own_run<T: PoolElem>(&mut self, arena: &MirArena, run: Run<T>) {
+        let owned = self.owned[T::POOL].get_or_insert_with(|| BitSet::new_empty(T::pool_len(arena)));
+        if !run.range().fold(true, |fresh, i| owned.insert(i) && fresh) {
+            self.fail("MIR run has two owners");
+        }
+    }
+    fn check_args(&mut self, arena: &MirArena, args: Run<Operand>, arg_spans: Run<Span>) {
+        self.own_run(arena, args);
+        self.own_run(arena, arg_spans);
+        if !arg_spans.is_empty() && args.len() != arg_spans.len() {
+            self.fail("call argument span count mismatch");
+        }
     }
     fn runtime(&self) -> bool {
         matches!(self.body.phase, MirPhase::Runtime(_))
@@ -133,7 +156,7 @@ impl Checker<'_> {
     fn operand_ty(&self, op: &Operand) -> Option<TyId> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => self.place_ty(place),
-            Operand::Constant(c) => Some(c.const_.ty(&self.tcx.tys)),
+            Operand::Constant(c) => Some(self.body.arena[*c].const_.ty(&self.tcx.tys)),
             Operand::RuntimeChecks(_) => Some(self.tcx.tys.bool_),
         }
     }
@@ -165,14 +188,14 @@ impl Visitor for Checker<'_> {
             self.errors.push(error);
         }
     }
-    fn visit_basic_block_data(&mut self, projs: &ProjTable, bb: BasicBlock, data: &BasicBlockData) {
+    fn visit_basic_block_data(&mut self, arena: &MirArena, bb: BasicBlock, data: &BasicBlockData) {
         for (i, stmt) in data.statements.iter().enumerate() {
-            self.visit_statement(projs, stmt, Location { block: bb, statement_index: i });
+            self.visit_statement(arena, stmt, Location { block: bb, statement_index: i });
         }
         let at = Location { block: bb, statement_index: data.statements.len() };
         self.at = Some(at);
         match &data.terminator {
-            Some(term) => self.visit_terminator(projs, term, at),
+            Some(term) => self.visit_terminator(arena, term, at),
             None => self.fail("block has no terminator"),
         }
         self.at = None;
@@ -190,6 +213,11 @@ impl Visitor for Checker<'_> {
     fn visit_ty(&mut self, ty: &TyId) {
         if !self.tcx.tys.contains(*ty) {
             self.fail("type is out of range");
+        }
+    }
+    fn visit_args(&mut self, args: &List<GenericArg>) {
+        for arg in self.tcx.tys.list(*args) {
+            if let GenericArg::Type(ty) = arg { self.visit_ty(ty); }
         }
     }
     fn visit_source_scope(&mut self, scope: &SourceScope) {
@@ -230,15 +258,18 @@ impl Visitor for Checker<'_> {
             _ => {}
         }
     }
-    fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
+    fn visit_statement(&mut self, arena: &MirArena, stmt: &Statement, at: Location) {
         self.at = Some(at);
         match &stmt.kind {
             // PlaceMention remains legal at runtime (rustc_mir_transform/src/validate.rs:333).
             StatementKind::FakeRead(..) | StatementKind::AscribeUserType(..) if self.runtime() => {
                 self.fail("analysis statement in runtime MIR")
             }
+            StatementKind::FakeRead(id) => self.own(arena, *id),
+            StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(id)) => self.own(arena, *id),
             StatementKind::Assign(place, rv) => {
-                if let (Some(left), Some(right)) = (self.place_ty(place), self.rvalue_ty(rv)) {
+                self.own(arena, *rv);
+                if let (Some(left), Some(right)) = (self.place_ty(place), self.rvalue_ty(&arena[*rv])) {
                     if self.primitive(left) && self.primitive(right) && left != right {
                         self.fail("assignment has incompatible primitive types");
                     }
@@ -246,24 +277,32 @@ impl Visitor for Checker<'_> {
             }
             _ => {}
         }
-        self.super_statement(projs, stmt, at);
+        self.super_statement(arena, stmt, at);
     }
-    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
+    fn visit_rvalue(&mut self, arena: &MirArena, rv: &Rvalue, at: Location) {
         if self.runtime() && matches!(rv, Rvalue::Ref(_, BorrowKind::Fake(_), _)) {
             self.fail("fake borrow in runtime MIR");
         }
-        self.super_rvalue(projs, rv, at);
+        if let Rvalue::Aggregate(kind, ops) = *rv {
+            self.own(arena, kind);
+            self.own_run(arena, ops);
+        }
+        self.super_rvalue(arena, rv, at);
     }
-    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
+    fn visit_terminator(&mut self, arena: &MirArena, term: &Terminator, at: Location) {
         self.at = Some(at);
         let cleanup = self.body.basic_blocks[at.block.0 as usize].is_cleanup;
         match &term.kind {
             TerminatorKind::SwitchInt { targets, .. } => {
+                self.own(arena, *targets);
+                let targets = arena[*targets];
+                self.own_run(arena, targets.values);
+                self.own_run(arena, targets.targets);
                 if targets.values.len() != targets.targets.len() {
                     self.fail("switch value/target count mismatch");
                 }
                 let mut values = std::collections::HashSet::new();
-                for value in &targets.values {
+                for value in &arena[targets.values] {
                     if !values.insert(*value) {
                         self.fail("duplicate switch value");
                     }
@@ -272,7 +311,8 @@ impl Visitor for Checker<'_> {
             TerminatorKind::FalseEdge { .. } | TerminatorKind::FalseUnwind { .. } if self.runtime() => {
                 self.fail("false edge in runtime MIR")
             }
-            TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => {
+            TerminatorKind::Yield(_) | TerminatorKind::CoroutineDrop => {
+                if let TerminatorKind::Yield(id) = term.kind { self.own(arena, id); }
                 if self.runtime() {
                     self.fail("coroutine terminator after coroutine lowering");
                 }
@@ -285,15 +325,20 @@ impl Visitor for Checker<'_> {
             }
             TerminatorKind::Return if cleanup => self.fail("return from cleanup block"),
             TerminatorKind::InlineAsm(_) => self.fail("inline assembly is unsupported"),
-            TerminatorKind::Call { args, arg_spans, .. } | TerminatorKind::TailCall { args, arg_spans, .. } => {
-                if !arg_spans.is_empty() && args.len() != arg_spans.len() {
-                    self.fail("call argument span count mismatch");
-                }
+            TerminatorKind::Call(id) => {
+                self.own(arena, *id);
+                self.check_args(arena, arena[*id].args, arena[*id].arg_spans);
             }
+            TerminatorKind::TailCall(id) => {
+                self.own(arena, *id);
+                self.check_args(arena, arena[*id].args, arena[*id].arg_spans);
+            }
+            TerminatorKind::Drop(id) => self.own(arena, *id),
+            TerminatorKind::Assert(id) => self.own(arena, *id),
             // Drop remains legal in every phase: rustc_middle/src/mir/syntax.rs:743.
             // Post-elaboration it executes unconditional glue (or is a nop for no-glue types).
             _ => {}
         }
-        self.super_terminator(projs, term, at);
+        self.super_terminator(arena, term, at);
     }
 }

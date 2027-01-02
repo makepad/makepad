@@ -174,6 +174,28 @@ fn a_refused_enum_edit_keeps_the_older_body_a_closure_needs() {
     });
 }
 
+/// Code first built after an edit calls the closures of the version it came from, also when that
+/// version's bodies were parsed lazily: the stored closure first runs after an edit of another fn,
+/// and the callees it hands its own closures to are built then.
+#[test]
+fn a_kept_closure_calls_the_closures_of_its_lazily_parsed_version() {
+    in_child("reload_items_tests::a_kept_closure_calls_the_closures_of_its_lazily_parsed_version", &["only"], |_| {
+        crate::parser::LAZY_AUTO.store(true, std::sync::atomic::Ordering::Relaxed);
+        let lib = HOLDER.replace("let closure: Box<dyn Fn() -> u64> = Box::new(move || k + 1);",
+            "let closure: Box<dyn Fn() -> u64> = Box::new(move || { let add = |x: u64| x + k; twice(&add, 1) + once(add, 100) });")
+            + "fn twice<F: Fn(u64) -> u64>(f: &F, x: u64) -> u64 { f(f(x)) }\nfn once<F: FnOnce(u64) -> u64>(f: F, x: u64) -> u64 { f(x) }\n";
+        live_app("kept-lazy-closures", &[("lib.rs", &lib)], &["store", "run_stored", "other"], |call, edit| {
+            let up = LIVE_UNIT.load(std::sync::atomic::Ordering::Relaxed) as *mut crate::jit::Unit;
+            assert!(unsafe { (*up).prog.opened_body_defs().next().is_none() && (*up).prog.has_lazy_files }, "the app's bodies are parsed lazily");
+            assert_eq!(call("store"), 1, "the closure is made, not called");
+            let applied = edit("lib.rs", &[("Note::Thickness(5)", "Note::Thickness(6)")]);
+            assert_eq!(applied.rung, Rung::Patch, "{:?}", applied.lines);
+            assert_eq!(call("run_stored"), 110, "1 + 3 + 3, and 100 + 3");
+            assert_eq!(call("other"), 6);
+        });
+    });
+}
+
 /// A closure of a replaced version whose body is gone is no error of the program, so no edit of
 /// it can resume the call: it is an internal compiler error, a failed hot load (jit.rs compile_ice,
 /// tools/run/fixture/hot_fail.py), which never parks. Its one line carries what the report needs
@@ -562,6 +584,210 @@ fn a_live_edit_of_a_file_declared_as_two_modules_reaches_both() {
             let applied = edit("shared.rs", &[("* 10 + 1", "* 10 + 2")]);
             assert_eq!(applied.rung, Rung::Patch, "{:?}", applied.lines);
             assert_eq!((call("first_value"), call("second_value")), (152, 162), "each module runs the edit, as its own module");
+        });
+    });
+}
+
+const HOT_LIB: &str = r#"mod leaf; mod mid;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+pub static DROPS: AtomicU64 = AtomicU64::new(0);
+pub struct Held;
+impl Drop for Held {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::Relaxed); }
+}
+#[makepad::bounded_loop]
+pub fn run(out: &mut u64) { *out = mid::through(3); }
+pub fn guarded(out: &mut u64) {
+    *out = catch_unwind(AssertUnwindSafe(|| { let _h = Held; mid::through(3) })).unwrap_or(77);
+}
+pub fn drops(out: &mut u64) { *out = DROPS.load(Ordering::Relaxed); }
+"#;
+const HOT_MID: &str = "pub fn through(n: u64) -> u64 { crate::leaf::step(n) + 1 }\n";
+const HOT_LEAF: &str = "pub fn step(n: u64) -> u64 {\n    n * 2\n}\n";
+const HOT_LONGER: &str = "    let mut v = [0u64; 24];\n    v[(n % 24) as usize] = std::hint::black_box(n);\n    let w = [v[0] + v[3], v[1] + v[2]];\n    w[0] * 5 + w[1]\n}";
+
+const HOT_INNER: &str = r#"mod kept;
+#[makepad::bounded_loop]
+pub fn run(out: &mut u64) { *out = kept::seven(); }
+fn helper(n: u64) -> u64 { n * 2 }
+pub fn outer(out: &mut u64) {
+    #[makepad::bounded_loop]
+    fn inner(n: u64) -> u64 { helper(n) }
+    *out = inner(3) + 1;
+}
+"#;
+
+/// A session of one body's edits keeps what no edit of it moves, and still refuses what an
+/// unchanged caller forbids, checks the callers of a changed signature, rolls back and unwinds.
+/// It starts over where a module loads during an edit or a fn inside a body goes.
+#[test]
+fn body_edits_keep_the_other_bodies_and_reach_every_dependent() {
+    in_child("reload_items_tests::body_edits_keep_the_other_bodies_and_reach_every_dependent", &["effects", "signature", "rollback", "unwind", "load", "inner", "wide", "wide-load"], |case| {
+        if case == "wide" {
+            // More bodies than one thread makes, each with a constant its type check evaluates.
+            const FNS: usize = 40;
+            let mut wide = String::from("const fn len(n: usize) -> usize { n + 1 }\n");
+            for i in 0..FNS { wide += &format!("pub fn f{i}(n: u64) -> u64 {{ let a = [n; len({i})]; a[0] + a.len() as u64 }}\n"); }
+            let sum: Vec<String> = (0..FNS).map(|i| format!("wide::f{i}(1)")).collect();
+            let lib = format!("mod wide; mod leaf;\n#[makepad::bounded_loop]\npub fn run(out: &mut u64) {{ *out = leaf::step(0) + {}; }}\n", sum.join(" + "));
+            live_app("hot-wide", &[("lib.rs", &lib), ("wide.rs", &wide), ("leaf.rs", HOT_LEAF)], &["run"], |call, edit| {
+                let first = edit("leaf.rs", &[("n * 2", "n + 5")]);
+                assert_eq!((first.rung, call("run")), (Rung::Patch, 865), "{:?}", first.lines);
+                assert!(crate::reload::effect_bodies_made() >= FNS, "the search reads every body the directive reaches");
+                let endless = edit("wide.rs", &[("let a = [n; len(33)];", "let a = [n; len(33)]; loop { std::hint::black_box(n); }")]);
+                assert_eq!(endless.rung, Rung::Refuse, "{:?}", endless.lines);
+                assert!(endless.lines.join("\n").contains("f33"), "{:?}", endless.lines);
+            });
+            return;
+        }
+        if case == "wide-load" {
+            // As above, but the constants need a file no body has looked into yet: whoever asks
+            // first, the load waits until no other thread reads the program.
+            const FNS: usize = 40;
+            let mut wide = String::from("const fn len(n: usize) -> usize { crate::late::more(n) }\n");
+            for i in 0..FNS { wide += &format!("pub fn f{i}(n: u64) -> u64 {{ let a = [n; len({i})]; a[0] + a.len() as u64 }}\n"); }
+            let sum: Vec<String> = (0..FNS).map(|i| format!("wide::f{i}(1)")).collect();
+            let lib = format!("mod wide; mod leaf; mod late;\npub fn run(out: &mut u64) {{ *out = leaf::step(0); }}\n#[makepad::bounded_loop]\npub fn wide_sum(out: &mut u64) {{ *out = {}; }}\n", sum.join(" + "));
+            let late = "pub const fn more(n: usize) -> usize { n + 1 }\n";
+            live_app("hot-wide-load", &[("lib.rs", &lib), ("wide.rs", &wide), ("leaf.rs", HOT_LEAF), ("late.rs", ""), ("late_text.rs", late)], &["run"], |call, edit| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let up = LIVE_UNIT.load(Relaxed);
+                // SAFETY: the test's own unit outlives the edits and is idle between them.
+                let skipped = move || unsafe { &*(up as *const crate::jit::Unit) }.prog.skipped_files.len();
+                // `late` as the lazy file selection leaves a module: declared, its text not loaded
+                crate::owner::call(crate::owner::Class::Program, || {
+                    let _front = crate::jit::front_write();
+                    // SAFETY: the test's own unit, idle between calls, on the owner under the front's write lock.
+                    let prog = unsafe { &mut (*(up as *mut crate::jit::Unit)).prog };
+                    let late = (0..prog.mods.len() as u32).find(|&m| prog.def_path(prog.mods[m as usize].def).ends_with("::late")).unwrap();
+                    let (krate, declared_in) = (prog.mods[late as usize].krate as usize, prog.def(prog.mods[late as usize].def).file);
+                    prog.set_mod_file(late, declared_in);
+                    let dir = std::path::Path::new(prog.crates[krate].root_path()).parent().unwrap();
+                    prog.skipped_files.insert(late, (dir.join("late_text.rs").to_string_lossy().into_owned(), dir.join("late").to_string_lossy().into_owned(), false));
+                    prog.resolve_imports_from(prog.imports.len());
+                });
+                assert_eq!(skipped(), 1);
+                // (from here the search itself asserts that nothing writes the front beside its workers)
+                relax_base::test_points::begin();
+                let first = edit("leaf.rs", &[("n * 2", "n + 5")]);
+                assert_eq!((first.rung, call("run")), (Rung::Patch, 5), "{:?}", first.lines);
+                assert_eq!(skipped(), 0, "a body's constant loads the file");
+                assert!(crate::reload::effect_bodies_made() >= FNS, "the search reads every body the directive reaches");
+                // the bodies made again are the program's own: what they say is still exact
+                let endless = edit("wide.rs", &[("let a = [n; len(33)];", "let a = [n; len(33)]; loop { std::hint::black_box(n); }")]);
+                assert_eq!(endless.rung, Rung::Refuse, "{:?}", endless.lines);
+                let text = endless.lines.join("\n");
+                assert!(text.contains("unproven loop") && text.contains("f33") && !text.contains("E0"), "{text}");
+            });
+            return;
+        }
+        if case == "inner" {
+            live_app("hot-inner", &[("lib.rs", HOT_INNER), ("kept.rs", "pub fn seven() -> u64 { 7 }\n")], &["run", "outer"], |call, edit| {
+                use crate::reload::effect_bodies_made as made;
+                let mut patched = |subs: &[(&str, &str)], outer: u64| {
+                    let outcome = edit("lib.rs", subs);
+                    assert_eq!(outcome.rung, Rung::Patch, "{subs:?}: {:?}", outcome.lines);
+                    assert_eq!((call("run"), call("outer")), (7, outer), "{subs:?}");
+                };
+                patched(&[("inner(3) + 1", "inner(3) + 2")], 8);
+                let all = made();
+                patched(&[("inner(3) + 2", "inner(3) + 3")], 9);
+                assert!(made() - all < all, "the session stands while `inner` does");
+                // the loop is the removed `inner`'s to refuse, and no other fn's
+                patched(&[
+                    ("    #[makepad::bounded_loop]\n    fn inner(n: u64) -> u64 { helper(n) }\n    *out = inner(3) + 3;", "    *out = 5;"),
+                    ("{ n * 2 }", "{ loop { std::hint::black_box(n); } }"),
+                ], 5);
+                patched(&[("*out = 5;", "*out = 6;")], 6);
+                patched(&[("black_box(n)", "black_box(n + 1)")], 6);
+            });
+            return;
+        }
+        live_app("hot-bodies", &[("lib.rs", HOT_LIB), ("mid.rs", HOT_MID), ("leaf.rs", HOT_LEAF)], &["run", "guarded", "drops"], |call, edit| {
+            use crate::reload::effect_bodies_made as made;
+            assert_eq!((call("run"), call("guarded")), (7, 7));
+            let first = edit("leaf.rs", &[("    n * 2\n}", HOT_LONGER)]);
+            assert_eq!(first.rung, Rung::Patch, "{:?}", first.lines);
+            assert_eq!((call("run"), call("guarded")), (16, 16), "the longer body");
+            let all = made();
+            match case {
+                "effects" => {
+                    assert!(all > 0, "the first edit's search reads the bodies the directive reaches");
+                    let back = edit("leaf.rs", &[(HOT_LONGER, "    n * 2\n}")]);
+                    assert_eq!((back.rung, call("run")), (Rung::Patch, 7), "{:?}", back.lines);
+                    assert_eq!(made(), all, "no other body is read again");
+                    let endless = edit("leaf.rs", &[("    n * 2\n", "    loop { std::hint::black_box(n); }\n")]);
+                    assert_eq!(endless.rung, Rung::Refuse, "{:?}", endless.lines);
+                    assert!(endless.lines.join("\n").contains("unproven loop"), "{:?}", endless.lines);
+                    assert_eq!(call("run"), 7, "the refused body never runs");
+                    let fixed = edit("leaf.rs", &[("    loop { std::hint::black_box(n); }\n", "    n * 4\n")]);
+                    assert_eq!((fixed.rung, call("run")), (Rung::Patch, 13), "{:?}", fixed.lines);
+                }
+                "signature" => {
+                    let refused = edit("leaf.rs", &[("step(n: u64)", "step(n: u64, k: u64)"), ("w[0] * 5", "w[0] * k")]);
+                    assert_ne!(refused.rung, Rung::Patch, "mid.rs calls it with one argument: {:?}", refused.lines);
+                    assert_eq!(call("run"), 16, "the running code stays");
+                    let widened = edit("leaf.rs", &[("step(n: u64, k: u64)", "step<T: Copy>(n: T)"), (&HOT_LONGER.replace("w[0] * 5", "w[0] * k"), "    let _n = n;\n    21\n}")]);
+                    assert_eq!(widened.rung, Rung::Patch, "{:?}", widened.lines);
+                    assert_eq!((call("run"), call("guarded")), (22, 22), "the unchanged caller runs the new signature's code");
+                }
+                "rollback" => {
+                    let up = LIVE_UNIT.load(std::sync::atomic::Ordering::Relaxed) as *mut crate::jit::Unit;
+                    let undo = first.undo.expect("an undo record");
+                    // SAFETY: the test's own unit, idle between calls.
+                    unsafe { crate::reload::rollback(up, undo, "test") }.unwrap();
+                    assert_eq!((call("run"), call("guarded")), (7, 7), "the body before the edit");
+                    // (the test's text is still the longer body's)
+                    let after = edit("leaf.rs", &[("w[0] * 5", "w[0] * 6")]);
+                    assert_eq!((after.rung, call("run"), call("guarded")), (Rung::Patch, 19, 19), "{:?}", after.lines);
+                    assert!(made() > all, "the rolled-back patch's session is not gone on from");
+                    let all = made();
+                    let next = edit("leaf.rs", &[("w[0] * 6", "w[0] * 7")]);
+                    assert_eq!((next.rung, call("run")), (Rung::Patch, 22), "{:?}", next.lines);
+                    assert_eq!(made(), all, "the edit after it keeps the other bodies again");
+                }
+                "load" => {
+                    use crate::jit::Unit;
+                    let up = LIVE_UNIT.load(std::sync::atomic::Ordering::Relaxed);
+                    // What a load moves for every reader of the program: its collection.
+                    // SAFETY: the test's own unit outlives the edits, and the epoch is atomic.
+                    let load = move || { unsafe { &*(up as *const Unit) }.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst); };
+                    // one served while the commit waits for the front
+                    let (held, is_held) = std::sync::mpsc::channel();
+                    let reader = std::thread::spawn(move || {
+                        let read = crate::jit::front_read("test load");
+                        held.send(()).unwrap();
+                        while !crate::preempt::writer_waiting() { std::thread::yield_now(); }
+                        // (a job's request: the owner's wait serves no program thread's)
+                        crate::owner::call(crate::owner::Class::Job, load);
+                        drop(read);
+                    });
+                    is_held.recv().unwrap();
+                    let during = edit("leaf.rs", &[("w[0] * 5", "w[0] * 6")]);
+                    reader.join().unwrap();
+                    assert_eq!((during.rung, call("run")), (Rung::Patch, 19), "{:?}", during.lines);
+                    assert!(made() > all, "a load before the commit: the bodies are read again");
+                    // one after the search, before the patch is in
+                    relax_base::test_points::begin();
+                    let built = relax_base::test_points::hold("patch-built", None);
+                    let loader = std::thread::spawn(move || { built.wait(); load(); built.release(); });
+                    let behind = edit("leaf.rs", &[("w[0] * 6", "w[0] * 7")]);
+                    loader.join().unwrap();
+                    assert_eq!((behind.rung, call("run")), (Rung::Patch, 22), "{:?}", behind.lines);
+                    let all = made();
+                    let next = edit("leaf.rs", &[("w[0] * 7", "w[0] * 8")]);
+                    assert_eq!((next.rung, call("run")), (Rung::Patch, 25), "{:?}", next.lines);
+                    assert!(made() > all, "a load behind the search: the next edit reads the bodies again");
+                }
+                "unwind" => {
+                    let panics = edit("leaf.rs", &[("    w[0] * 5 + w[1]\n", "    let _h = crate::Held;\n    if w[0] == 3 { panic!(\"patched\") }\n    w[1]\n")]);
+                    // (the panic breaks no directive: `bounded_loop` alone)
+                    assert_eq!(panics.rung, Rung::Patch, "{:?}", panics.lines);
+                    assert_eq!((call("guarded"), call("drops")), (77, 2 + 2), "both frames' values drop on the way out");
+                }
+                _ => unreachable!(),
+            }
         });
     });
 }

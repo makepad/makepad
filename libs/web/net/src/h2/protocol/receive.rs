@@ -251,7 +251,7 @@ impl Protocol {
         }
         let mut response = RawHttpResponse {
             status,
-            status_text: Some(String::new()),
+            status_text: Some(Default::default()),
             headers: section.headers,
             body: vec![],
         };

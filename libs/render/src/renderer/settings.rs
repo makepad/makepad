@@ -106,7 +106,7 @@ impl Renderer {
                 ctl[2] = 1.0;
             }
         }
-        draw.set_uniform(cx.cx, live_id!(output_dither_ctl), &ctl);
+        draw.set_uniform(cx.cx, id!(output_dither_ctl), &ctl);
     }
 
     /// FXAA in the SDR or HDR composite (on by default). With HDR a tier
@@ -145,6 +145,11 @@ impl Renderer {
         self.bloom
     }
 
+    /// The share the composite mixes at the effects quality in force.
+    pub(super) fn bloom_share(&self) -> f32 {
+        self.bloom * self.fx.budget.bloom_strength
+    }
+
     /// Adapt exposure to the rendered scene (HDR output; on by default),
     /// within a band around the metered exposure.
     pub fn set_auto_exposure(&mut self, on: bool) {
@@ -168,6 +173,8 @@ impl Renderer {
         self.trample.set_scene_time(cx, time);
         if let Some((pass, _)) = &self.vfx.pass { pass.set_own_time(cx, time); }
         self.ssr.pass.set_scene_time(cx, time);
+        self.ibl.clouds.set_scene_time(cx, time);
+        self.glass.portals.set_scene_time(cx, time);
         self.radiance.set_scene_time(cx, time);
         self.volume_fog.pass.set_scene_time(cx, time);
         self.taa.set_scene_time(cx, time);
@@ -183,8 +190,8 @@ impl Renderer {
         let post_done = !self.hdr_output || (
             // Reflections a glass view suppresses never apply.
             (self.glass.no_reflections || self.ssr.settled())
-            && (!self.volume_fog.params.active() || self.volume_fog.unsupported || self.volume_fog.pass.applied().is_some())
-            && ((self.bloom <= 0.0 && !self.auto_exposure) || self.post.draws_ready())
+            && (!self.volume_fog.shown().active() || self.volume_fog.unsupported || self.volume_fog.pass.applied().is_some())
+            && ((self.bloom_share() <= 0.0 && !self.auto_exposure && self.local_tone() <= 0.0) || self.post.draws_ready())
             && self.taa.settled()
         );
         bake_done && post_done && !self.drew_fallback()
@@ -212,12 +219,18 @@ impl Renderer {
             else { "camera" })
     }
 
-    /// Record the HDR post chain (reflections, volume fog, the temporal resolve, bloom +
+    /// Record the HDR post chain (rooms behind glass, reflections, volume fog, the temporal resolve, bloom +
     /// auto-exposure) for this frame.
     /// `scene` is the host's RGBA16F scene target of logical `size`,
     /// `parent` the pass that composites it. Returns the pass the host must
     /// parent its scene pass under, so the scene renders before the chain.
     pub fn run_post(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
+        let first = self.run_post_passes(cx, size, scene, parent);
+        // The rooms join the scene before anything reads it.
+        self.record_portals(cx, first.unwrap_or(parent)).or(first)
+    }
+
+    fn run_post_passes(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
         let first = self.run_post_chain(cx, size, scene, parent);
         // The radiance pyramid reads the finished scene before the chain runs: the
         // scene goes under it, it under the chain (or the composite).
@@ -235,10 +248,12 @@ impl Renderer {
     /// frame's pyramid. A host may request reflections without the attachments.
     fn radiance_wanted(&self, ssr_applied: bool) -> bool {
         self.hdr_output && ((self.ssao.is_some() && self.screen_bounce_wanted())
-            || (ssr_applied && self.graphics_tier.budget().ssr_rough_cone))
+            || (ssr_applied && self.fx.budget.tier.ssr_rough_cone))
     }
 
     fn run_post_chain(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
+        // Reflections and the resolve follow what moves by itself: its motion is drawn first.
+        let (motion, movers) = self.record_object_motion(cx, parent);
         let ssr = self.record_ssr(cx, scene, parent);
         let fog = self.record_volume_fog(cx, scene, parent);
         let ssr_first = ssr.as_ref().map(|s| s.first);
@@ -251,7 +266,7 @@ impl Renderer {
             self.post_apply_counts.merged += 1;
         } else {
             if let Some(reason) = mismatch {
-                if self.post_apply_counts.apart == 0 && first_report(live_id!(post_apply_mismatch).0) {
+                if self.post_apply_counts.apart == 0 && first_report(id!(post_apply_mismatch).0) {
                     log!("reflections and fog ran apart because the {reason} differs");
                 }
                 self.post_apply_counts.apart += 1;
@@ -268,11 +283,19 @@ impl Renderer {
         // last apply goes under it.
         let producers = ssr_first.or(fog_first);
         let applied = self.volume_fog.pass.applied().or_else(|| self.ssr.pass.applied()).unwrap_or(scene).clone();
-        let taa = self.taa.record(cx, &applied, parent);
+        let taa = self.taa.record(cx, &applied, [movers[0].as_ref(), movers[1].as_ref()], self.glass.portals.depth(), parent);
+        if let Some((motion, next)) = motion.zip(producers.or(taa)) { cx.cx.set_pass_parent(motion, next); }
         if let Some(taa) = taa { self.parent_post_apply(cx.cx, fog_first.is_some(), ssr_first.is_some(), taa); }
-        if !self.hdr_output || (self.bloom <= 0.0 && !self.auto_exposure) {
-            return producers.or(taa);
+        let first = motion.or(producers).or(taa);
+        let local_tone = self.local_tone() > 0.0;
+        if !self.hdr_output || (self.bloom_share() <= 0.0 && !self.auto_exposure && !local_tone) {
+            return first;
         }
+        // Everything after an upscaling resolve runs at the output's size.
+        let size = match self.taa.output_size().filter(|_| self.taa.upscale() > 1.0) {
+            Some((w, h)) => dvec2(w as f64, h as f64) / cx.current_dpi_factor(),
+            None => size,
+        };
         let source = self.taa.output().unwrap_or(&applied).clone();
         let dt = match self.scene_time {
             Some(now) => self.last_post_time.map_or(0.0, |last| (now - last).max(0.0)),
@@ -281,17 +304,24 @@ impl Renderer {
         let spill = self.bloom_spill();
         self.post.selection = (spill.x > 0.0).then_some((spill.x, spill.y));
         Self::meter_chain(self.grade.meter, &mut self.post);
+        self.post.local_tone = local_tone;
         if self.post.run(cx, size, &source, parent, dt) {
             self.last_post_time = self.scene_time;
         }
         let post_first = self.post.first_pass_id();
         if let Some(first) = post_first {
-            match taa {
-                Some(taa) => cx.cx.set_pass_parent(taa, first),
+            match taa.or(motion.filter(|_| producers.is_none())) {
+                Some(last) => cx.cx.set_pass_parent(last, first),
                 None => self.parent_post_apply(cx.cx, fog_first.is_some(), ssr_first.is_some(), first),
             }
         }
-        producers.or(taa).or(post_first)
+        first.or(post_first)
+    }
+
+    /// The grade's local tone mapping, which needs the HDR chain.
+    fn local_tone(&self) -> f32 {
+        let v = self.grade.local_tone;
+        if self.hdr_output && v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
     }
 
     /// Put the last of this frame's reflection and fog applies under `parent`.
@@ -307,13 +337,15 @@ impl Renderer {
     /// in points. `dt` drives the exposure adaptation; a very large one meters
     /// instantly. False when the chain could not be recorded this draw.
     pub fn run_linear_post(&self, cx: &mut Cx2d, chain: &mut makepad_render_graph::BloomPass, linear: &Texture, size: DVec2, parent: DrawPassId, dt: f32) -> bool {
-        if !self.hdr_output || (self.bloom <= 0.0 && !self.auto_exposure) {
+        let local_tone = self.local_tone() > 0.0;
+        if !self.hdr_output || (self.bloom_share() <= 0.0 && !self.auto_exposure && !local_tone) {
             return true;
         }
+        chain.local_tone = local_tone;
         let spill = self.bloom_spill();
         chain.selection = (spill.x > 0.0).then_some((spill.x, spill.y));
         Self::meter_chain(self.grade.meter, chain);
-        chain.max_levels = Some(self.graphics_tier.budget().bloom_levels);
+        chain.max_levels = Some(self.fx.budget.tier.bloom_levels);
         chain.run(cx, size, linear, parent, dt)
     }
 
@@ -327,8 +359,8 @@ impl Renderer {
         draw.draw_vars.set_texture(0, linear);
         draw.shutter = Vec4f::default();
         draw.dof = Vec4f::default();
-        draw.draw_vars.set_uniform(cx, live_id!(shockwave), &[0.0; 4]);
-        self.bind_composite_chain(draw, chain, texels);
+        draw.draw_vars.set_uniform(cx, id!(shockwave), &[0.0; 4]);
+        self.bind_composite_chain(cx, draw, chain, texels);
         self.bind_lens(cx, draw);
     }
 
@@ -336,7 +368,7 @@ impl Renderer {
     // on exactly the same curve, including when a native host supplied it.
     fn bloom_spill(&self) -> Vec4f {
         let g = self.grade;
-        if self.bloom <= 0.0 || g.bloom <= 0.0 { return Vec4f::default(); }
+        if self.bloom_share() <= 0.0 || g.bloom <= 0.0 { return Vec4f::default(); }
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
         vec4(finite(g.bloom_threshold, 0.0).clamp(0.0, 65504.0),
             finite(g.bloom_knee, 0.5).clamp(0.0, 1.0), finite(g.halation, 0.0).clamp(0.0, 1.0), 0.0)
@@ -344,30 +376,35 @@ impl Renderer {
 
     /// GPU ms of the post chain (a frame or two behind).
     pub fn post_gpu_ms(&self) -> f64 {
-        self.post.gpu_ms + if self.taa.resolving() { self.taa.gpu_ms } else { 0.0 }
+        self.post.gpu_ms + self.glass.portals.gpu_ms + if self.taa.resolving() { self.taa.gpu_ms + self.taa.objects.gpu_ms } else { 0.0 }
     }
 
     /// Bind after the host sets scene texture slot 0: reflections and fog, or
     /// the temporal resolve over them, replace it with their HDR scene. Also
     /// binds post controls, texel, the bloom and exposure textures, the lens,
     /// and the strongest blast pressure wave the latest scene draw saw.
-    /// `texels` is the scene target in pixels.
+    /// `texels` is the scene target in pixels; an upscaling resolve replaces
+    /// them with its own.
     pub fn bind_composite(&self, cx: &Cx, draw: &mut makepad_render_graph::DrawSceneTexture, texels: Vec2f) {
         draw.shutter.x = 0.0;
         draw.dof = Vec4f::default();
         let shock = if self.hdr_output { self.vfx.shockwave } else { Vec4f::default() };
-        draw.draw_vars.set_uniform(cx, live_id!(shockwave), &[shock.x, shock.y, shock.z, shock.w]);
+        draw.draw_vars.set_uniform(cx, id!(shockwave), &[shock.x, shock.y, shock.z, shock.w]);
         draw.draw_vars.empty_texture(3);
         if self.hdr_output {
             if let Some(fogged) = self.volume_fog.pass.applied().or_else(|| self.ssr.pass.applied()) {
                 draw.draw_vars.set_texture(0, fogged);
             }
         }
+        let texels = match self.taa.output_size().filter(|_| self.hdr_output && self.taa.upscale() > 1.0) {
+            Some((w, h)) => vec2(w as f32, h as f32),
+            None => texels,
+        };
         // The HDR composite writes alpha 1 everywhere (tone-mapped colour,
         // dithered): premultiplied-over then IS a plain write. Drawn without
         // blending it is an opaque draw, so a tile GPU's hidden-surface
         // removal skips whatever the window drew under it (its ground).
-        self.bind_composite_chain(draw, &self.post, texels);
+        self.bind_composite_chain(cx, draw, &self.post, texels);
         if let Some(resolved) = self.taa.output().filter(|_| self.hdr_output) {
             draw.draw_vars.set_texture(0, resolved);
             // FXAA only where the resolve's history is young.
@@ -376,16 +413,22 @@ impl Renderer {
         self.bind_lens(cx, draw);
     }
 
-    fn bind_composite_chain(&self, draw: &mut makepad_render_graph::DrawSceneTexture, chain: &makepad_render_graph::BloomPass, texels: Vec2f) {
+    fn bind_composite_chain(&self, cx: &Cx, draw: &mut makepad_render_graph::DrawSceneTexture, chain: &makepad_render_graph::BloomPass, texels: Vec2f) {
         draw.post = self.composite_post_metered(chain);
         draw.draw_vars.options.alpha_blend = !self.hdr_output;
         draw.texel = vec2(1.0 / texels.x.max(1.0), 1.0 / texels.y.max(1.0));
-        let bloom = chain.bloom().filter(|_| self.hdr_output && self.bloom > 0.0);
+        let bloom = chain.bloom().filter(|_| self.hdr_output && self.bloom_share() > 0.0);
         draw.post2 = vec4(
-            if bloom.is_some() { self.bloom } else { 0.0 },
+            if bloom.is_some() { self.bloom_share() } else { 0.0 },
             0.0, 0.0, 1.0 / chain.levels().max(1) as f32,
         );
         if let Some(bloom) = bloom { draw.draw_vars.set_texture(1, bloom); }
+        let tone = chain.tone().filter(|_| self.local_tone() > 0.0);
+        match tone {
+            Some(tone) => draw.draw_vars.set_texture(4, tone),
+            None => draw.draw_vars.empty_texture(4),
+        }
+        draw.draw_vars.set_uniform(cx, id!(tone_ctl), &[if tone.is_some() { self.local_tone() } else { 0.0 }, 0.0, 0.0, 0.0]);
         self.bind_exposure_of(draw, chain);
         self.bind_grade_look(draw);
     }
@@ -455,11 +498,11 @@ impl Renderer {
         };
         vec![
             (Subsystem::AutoExposure, exposure),
-            (Subsystem::RenderScale, if self.thermometer.level() == 0 { Usage::Analytic } else { Usage::History }),
+            (Subsystem::RenderScale, if self.fx.budget.quality >= 1.0 { Usage::Analytic } else { Usage::History }),
             (Subsystem::LightmapBake, bake),
             // Even without CORTAO's temporal resolve, screen AO reads previous-frame depth.
             (Subsystem::Ssao, if self.ssao.is_some() { Usage::History } else { Usage::Off }),
-            (Subsystem::PassHistory, if self.hdr_output && (self.volume_fog.params.active() || self.ssr.active() || self.ssr.pass.applied().is_some() || self.grade.motion_blur > 0.0) { Usage::History } else { Usage::Off }),
+            (Subsystem::PassHistory, if self.hdr_output && (self.volume_fog.shown().active() || self.ssr.active() || self.ssr.pass.applied().is_some() || self.grade.motion_blur > 0.0) { Usage::History } else { Usage::Off }),
             (Subsystem::FastGi, if self.gi.mode() == crate::fast_gi::GiMode::Off { Usage::Off } else { Usage::History }),
             (Subsystem::VfxParticles, if self.vfx.records.is_empty() { Usage::Off } else { Usage::History }),
             (Subsystem::OccluderDither, Usage::Stateless),
@@ -508,8 +551,20 @@ impl Renderer {
     /// Live GPU-lightmap scheduling policy switch (OnChange <-> Realtime).
     /// Takes effect immediately: Realtime -> OnChange re-dirties every
     /// region so mover shadows stamped into the tiles are baked away.
+    /// A low effects quality renders Realtime as OnChange ([`FxBudget::realtime_sun`]): the
+    /// static cascades then stay until the view crosses a cell or the sun turns, and movers cast
+    /// silhouettes. A settled world keeps Realtime, whose static tile is drawn once already and
+    /// whose OnChange would bake a lightmap.
     pub fn set_gpu_lightmap_mode(&mut self, mode: crate::gpu_lightmap::GpuLightmapMode) {
-        let mode = self.gpu_baker.runnable_mode(mode);
+        self.fx.sun_asked = Some(mode);
+        self.sync_sun_mode();
+    }
+
+    pub(super) fn sync_sun_mode(&mut self) {
+        use crate::gpu_lightmap::GpuLightmapMode::{OnChange, Realtime};
+        let Some(asked) = self.fx.sun_asked else { return };
+        let lean = asked == Realtime && !self.fx.budget.realtime_sun && !self.lighting.settled();
+        let mode = self.gpu_baker.runnable_mode(if lean { OnChange } else { asked });
         if self.gpu_baker.mode() == mode { return; }
         self.shadow_gate = ShadowRebuildGate::default();
         self.lm_kick_sun = None;
@@ -535,7 +590,7 @@ impl Renderer {
     pub fn gi_debug(&self)->crate::GiDebug{self.gi.debug()}
     pub fn set_gi_debug(&mut self,debug:crate::GiDebug){self.gi.set_debug(debug);}
     pub fn gi_config(&self)->crate::GiConfig{self.gi.config()}
-    pub fn set_gi_mode(&mut self,mode:crate::GiMode){self.gi.set_mode(mode);}
+    pub fn set_gi_mode(&mut self,mode:crate::GiMode){self.fx.gi_asked=None;self.gi.set_mode(mode);}
     pub fn set_gi_config(&mut self,config:crate::GiConfig){self.gi.set_config(config);}
     pub fn gi_stats(&self)->crate::GiStats{self.gi.stats}
     /// What the light field still owes this view before its light is in place (see the fast GI field's `owes`).
@@ -677,16 +732,45 @@ impl Renderer {
 
     /// Spend what `tier` allows (quality_tier.rs): impostor distances,
     /// the grass's screen density, the trampled-grass field, the sun cascades. Screen-space occlusion and
-    /// the render scale are the host's passes: it reads them from the same
-    /// [`crate::quality_tier::TierBudget`].
+    /// the render scale are the host's passes: it reads them from
+    /// [`Self::fx_budget`]. The effects quality stays.
     pub fn set_graphics_tier(&mut self, tier: crate::quality_tier::GraphicsTier) {
         let b = tier.budget();
         self.graphics_tier = tier;
         self.pending_max_anisotropy = Some(b.max_anisotropy as u8);
+        self.gi.set_receivers(b.gi_receivers);
+        self.fx.budget = self.fx.budget.at(b, self.fx.budget.quality);
+        self.apply_fx();
+        self.set_csm_config(self.fx.budget.tier.csm_resolution, self.fx.budget.tier.csm_range);
+    }
+
+    /// Thin the tier's effects to `quality`, 1 (as authored) to 0 (the least that still draws the
+    /// whole world), at the resolution the host renders at ([`crate::fx_budget`]). A host hands in
+    /// its governor's quality every frame ([`Thermometer::fx_quality`]); an unchanged one costs
+    /// nothing, and none makes the scene's colour or depth target anew.
+    pub fn set_fx_quality(&mut self, quality: f32) {
+        let next = self.fx.budget.at(self.graphics_tier.budget(), quality);
+        if next == self.fx.budget { return; }
+        let before = std::mem::replace(&mut self.fx.budget, next);
+        self.apply_fx();
+        // A host's own cascades stand until the quality moves their reach.
+        if next.tier.csm_range != before.tier.csm_range { self.set_csm_config(next.tier.csm_resolution, next.tier.csm_range); }
+        if next.realtime_sun != before.realtime_sun { self.sync_sun_mode(); }
+    }
+
+    /// What the effects quality in force spends.
+    pub fn fx_budget(&self) -> &FxBudget {
+        &self.fx.budget
+    }
+
+    /// Hand the budget in force to what keeps its own copy.
+    fn apply_fx(&mut self) {
+        let b = self.fx.budget.tier;
         self.gpu_baker.set_impostor_scale(b.impostor_scale);
         self.grass_pixels = b.grass_pixels;
-        self.gi.set_receivers(b.gi_receivers);
         self.ssr.gloss_floor = b.reflection_gloss_floor;
+        self.ssr.share = self.fx.budget.reflection_strength;
+        self.volume_fog.share = self.fx.budget.fog_strength;
         self.terrain_blend_reach = b.terrain_blend_reach;
         self.relief_steps = b.relief_steps;
         self.gpu_baker.set_pcss_allowed(b.pcss_shadows);
@@ -696,8 +780,8 @@ impl Renderer {
         self.gi_budget_ms = b.gi_budget_ms;
         let gi = self.gi_config();
         if gi.gpu_budget_ms != b.gi_budget_ms { self.set_gi_config(crate::GiConfig { gpu_budget_ms: b.gi_budget_ms, ..gi }); }
+        if self.fx.gi_asked.is_some() { self.set_gi_settings(self.fx.gi_asked); }
         self.trample.set_budget(b.trample);
-        self.set_csm_config(b.csm_resolution, b.csm_range);
     }
 
     pub(super) fn apply_pending_sampler_clamp(&mut self, cx: &mut Cx) -> usize {
@@ -804,7 +888,7 @@ impl Renderer {
     /// may have no discard).
     pub fn move_clip_plane(&mut self, cx: &mut Cx, list: DrawListId, plane: [f32; 4]) {
         self.clip_plane = Some(plane);
-        cx.set_uniform_in_draw_lists(list, live_id!(host_clip), &plane);
+        cx.set_uniform_in_draw_lists(list, id!(host_clip), &plane);
     }
 
     /// World bounds the lookup's moved elements reach past their model's own bounds, so a
@@ -820,7 +904,7 @@ impl Renderer {
     /// declares `csm_map` (a surface the renderer does not draw, receiving its shadows). Valid
     /// after this frame's `draw_scene_full`.
     pub fn bind_sun_cascades(&self, cx: &mut Cx, vars: &mut DrawVars) {
-        let slot = vars.texture_slot(cx, live_id!(csm_map));
+        let slot = vars.texture_slot(cx, id!(csm_map));
         let binding = self.gpu_baker.csm_binding();
         if let (Some(slot), Some(fallback)) = (slot, binding.as_ref().map(|b| b.1.clone())) {
             Self::write_csm_uniforms(cx, vars, &binding, &fallback, slot, false);

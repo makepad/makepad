@@ -691,6 +691,13 @@ pub struct CaptureConfig {
     pub timeout_ns: u64,
     /// Force a trigger after this long (auto mode without an edge).
     pub force_after_ns: Option<u64>,
+    /// Time between two looks at the hardware: how exact `Capture::trigger_ns` is.
+    pub poll_ns: u64,
+}
+
+impl CaptureConfig {
+    /// Easy on a core that only waits for a frame.
+    pub const POLL_NS: u64 = 1_000_000;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,41 +706,89 @@ pub enum CaptureError {
     Frame,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerSource {
+    /// The condition the TPU is set to.
+    Condition,
+    /// None came in `force_after_ns`.
+    Auto,
+    /// The caller's `force`.
+    External,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capture {
     pub count: u32,
-    pub forced: bool,
+    pub source: TriggerSource,
+    /// The clock when the trigger was first seen, or forced: before the record was complete
+    /// where the status showed it, and always before the read-out.
+    pub trigger_ns: u64,
     pub ratio: u32,
     pub frame: Vec<u8>,
 }
 
 /// Arm, wait for the record, read it out and fetch the frame.
 pub fn capture<B: FpgaBus, C: Clock, S: FrameSource>(f: &mut Fpga<B>, clock: &C, src: &mut S, cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
+    capture_with_force(f, clock, src, cfg, |ns| {
+        clock.wait(ns);
+        false
+    })
+}
+
+/// `capture`, with a trigger from outside: until something triggered, `outside` waits the
+/// nanoseconds between two looks, and returns `true` as soon as the scope is to trigger.
+pub fn capture_with_force<B: FpgaBus, C: Clock, S: FrameSource>(
+    f: &mut Fpga<B>,
+    clock: &C,
+    src: &mut S,
+    cfg: &CaptureConfig,
+    mut outside: impl FnMut(u64) -> bool,
+) -> Result<Capture, CaptureError> {
     passthrough(f);
     arm(f, clock, cfg.first, cfg.points, cfg.ch_mask);
     let t0 = clock.now_ns();
-    let mut forced = false;
+    let mut trigger = None;
+    // The status may still tell of the record before this one until it was seen waiting.
+    let mut waited = false;
     loop {
-        if f.rd(scu::INFO) & scu::INFO_DONE != 0 {
+        let done = f.rd(scu::INFO) & scu::INFO_DONE != 0;
+        let now = clock.now_ns();
+        if trigger.is_none() {
+            match decode_status(f.rd(scu::STATUS)) {
+                RunState::Td | RunState::Auto if waited => trigger = Some((TriggerSource::Condition, now)),
+                RunState::Wait | RunState::Run => waited = true,
+                _ => {}
+            }
+        }
+        if done {
+            trigger = trigger.or(Some((TriggerSource::Condition, now)));
             break;
         }
-        let dt = clock.now_ns() - t0;
-        if dt >= cfg.timeout_ns {
+        // A triggered record gets the whole limit to complete.
+        if now - trigger.map_or(t0, |(_, at)| at) >= cfg.timeout_ns {
             return Err(CaptureError::NoTrigger);
         }
-        if !forced && cfg.force_after_ns.is_some_and(|t| dt >= t) {
+        if trigger.is_none() {
+            let source = if cfg.force_after_ns.is_some_and(|t| now - t0 >= t) {
+                TriggerSource::Auto
+            } else if outside(cfg.poll_ns) {
+                TriggerSource::External
+            } else {
+                continue;
+            };
             Tpu::new(f).force();
-            forced = true;
+            trigger = Some((source, clock.now_ns()));
         }
-        clock.wait(1_000_000);
+        clock.wait(cfg.poll_ns);
     }
+    let (source, trigger_ns) = trigger.ok_or(CaptureError::NoTrigger)?;
     let count = f.rd(scu::FIRST).wrapping_sub(f.rd(scu::READ)).wrapping_add(1);
     readout(f, clock, cfg.first, count, cfg.points, cfg.ch_mask);
     let ratio = ratio_for_mask(cfg.ch_mask);
     let mut frame = alloc::vec![0u8; (2 * ratio * roundup8(cfg.points)) as usize];
     src.read_frame(&mut frame).map_err(|_| CaptureError::Frame)?;
     f.clear_bits(areg::FRAME_CTRL, 1 << 31);
-    Ok(Capture { count, forced, ratio, frame })
+    Ok(Capture { count, source, trigger_ns, ratio, frame })
 }
 
 /// Splits a frame into per-channel sample words (index = channel 0..4, empty if not enabled).
@@ -935,10 +990,51 @@ mod tests {
         let clock = SimClock::default();
         let mut f = Fpga::new(sim.fpga());
         let mut src = sim.c2h();
-        let cfg = CaptureConfig { ch_mask: 1, first: 0, points: 64, timeout_ns: 50_000_000, force_after_ns: None };
+        let cfg = CaptureConfig { ch_mask: 1, first: 0, points: 64, timeout_ns: 50_000_000, force_after_ns: None, poll_ns: CaptureConfig::POLL_NS };
         assert_eq!(capture(&mut f, &clock, &mut src, &cfg), Err(CaptureError::NoTrigger));
         let cfg = CaptureConfig { force_after_ns: Some(10_000_000), ..cfg };
+        let t0 = clock.now_ns();
         let c = capture(&mut f, &clock, &mut src, &cfg).unwrap();
-        assert!(c.forced && c.count == 64 && c.frame.len() == 128);
+        assert_eq!((c.source, c.count, c.frame.len()), (TriggerSource::Auto, 64, 128));
+        assert!((t0 + 10_000_000..t0 + 12_000_000).contains(&c.trigger_ns), "when it was forced");
+    }
+
+    #[test]
+    fn external_force_pulses_the_trigger_once_and_dates_the_frame() {
+        let sim = Sim::new();
+        sim.st().trigger_after_polls = u32::MAX;
+        let clock = SimClock::default();
+        let mut f = Fpga::new(sim.fpga());
+        let mut src = sim.c2h();
+        let cfg = CaptureConfig { ch_mask: 1, first: 0, points: 64, timeout_ns: 50_000_000, force_after_ns: Some(30_000_000), poll_ns: CaptureConfig::POLL_NS };
+        let pulses = |sim: &Sim| sim.st().writes.iter().filter(|w| w.0 == tpu::MODE).map(|w| w.1 & tpu::MODE_FORCE).collect::<Vec<_>>();
+        let (mut looks, mut fired) = (0, 0);
+        let c = capture_with_force(&mut f, &clock, &mut src, &cfg, |ns| {
+            clock.wait(ns);
+            looks += 1;
+            fired = clock.now_ns();
+            looks == 20
+        }).unwrap();
+        assert_eq!((c.source, c.trigger_ns, looks), (TriggerSource::External, fired, 20), "asked no more once it fired");
+        assert_eq!(pulses(&sim), [tpu::MODE_FORCE, 0]);
+        assert!(clock.now_ns() - fired <= 2 * cfg.poll_ns, "the record followed at once");
+
+        // Late in the wait the record still gets its time, and an edge of its own comes first.
+        let end = clock.now_ns() + cfg.timeout_ns;
+        let late = CaptureConfig { force_after_ns: None, ..cfg };
+        let c = capture_with_force(&mut f, &clock, &mut src, &late, |ns| {
+            clock.wait(ns);
+            clock.now_ns() + cfg.poll_ns >= end
+        }).unwrap();
+        assert_eq!(c.source, TriggerSource::External);
+        sim.st().trigger_after_polls = 3;
+        sim.st().writes.clear();
+        let t0 = clock.now_ns();
+        let c = capture_with_force(&mut f, &clock, &mut src, &cfg, |ns| {
+            clock.wait(ns);
+            false
+        }).unwrap();
+        assert_eq!((c.source, pulses(&sim).len()), (TriggerSource::Condition, 0));
+        assert_eq!((c.trigger_ns - t0) / cfg.poll_ns, 3, "dated at the look that saw it");
     }
 }

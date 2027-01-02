@@ -113,37 +113,42 @@ fn own_doc(vm: &Vm, h: &WebHost) -> NodeId { crate::frames_nav::realm_doc(vm, h)
 /// What `eval`, `Function` and their like compile (CSP3 "EnsureCSPDoesNotBlockStringCompilation"):
 /// `None` for an `eval` argument that is no code.
 pub(crate) fn compile_strings_hook(
-    cx: &mut JsContext<'_>, value: JsValue, sink: &'static str, is_eval: bool,
+    cx: &mut JsContext<'_>, compilation: makepad_js::vm::StringCompilation<'_>,
 ) -> JsResult<Option<makepad_js::StrId>> {
-    let trusted = with_host(cx, |vm, h| {
+    use makepad_js::vm::StringCompilation;
+    if let StringCompilation::FunctionArgument(value) = compilation {
+        return with_host(cx, |vm, h| Ok(h.sub.wiz.tt.unwrap(vm, value, TrustedKind::Script)
+            .and_then(|code| vm.new_string(&code).as_str_id())));
+    }
+    let (code, sink, trusted) = with_host(cx, |vm, h| {
         if !crate::frame_proxy::may_compile_strings(vm, h) {
             return Err(crate::frame_proxy::security_error_in_caller(vm, h, "Blocked compiling code in a window of another origin"));
         }
-        Ok(h.sub.wiz.tt.unwrap(vm, value, TrustedKind::Script))
+        let script = |v| h.sub.wiz.tt.unwrap(vm, v, TrustedKind::Script);
+        Ok(match compilation {
+            StringCompilation::Eval(value) => match script(value) {
+                Some(code) => (Some(code), "eval", true),
+                None => (value.as_str_id().map(|id| vm.heap.str(id).to_string()), "eval", false),
+            },
+            StringCompilation::Function { trusted, source } => (Some(source.to_owned()), "Function", trusted),
+            StringCompilation::FunctionArgument(_) => unreachable!(),
+        })
     })?;
-    if trusted.is_none() && is_eval && value.as_str_id().is_none() { return Ok(None); }
-    let code = match trusted {
-        Some(code) => code,
-        None => {
-            let code = cx.to_string(value)?.to_string();
-            let checked = if required(cx)? {
-                let text = cx.vm.new_string(&code);
-                verify_trusted_sink(cx, TrustedKind::Script, text, sink).ok()
-            } else { Some(code.clone()) };
-            // A policy may let the code through, not change it.
-            if checked.as_ref() != Some(&code) {
-                return Err(cx.vm.throw_error(ErrorKind::EvalError, &format!("{sink} requires 'TrustedScript' assignment")));
-            }
-            code
+    let Some(code) = code else { return Ok(None) };
+    if !trusted && required(cx)? {
+        let text = cx.vm.new_string(&code);
+        // The default policy must approve the complete source unchanged.
+        if verify_trusted_sink(cx, TrustedKind::Script, text, sink).ok().as_ref() != Some(&code) {
+            return Err(cx.vm.throw_error(ErrorKind::EvalError, &format!("{sink} requires 'TrustedScript' assignment")));
         }
-    };
+    }
     let allowed = with_host(cx, |vm, h| {
         let doc = own_doc(vm, h);
         let typed = enforced(h, doc);
         Ok(h.csp_allows_compile(vm, doc, Compile::JavaScript { typed }, &code))
     })?;
     if !allowed { return Err(cx.vm.throw_error(ErrorKind::EvalError, "Content-Security-Policy refused to compile a string as JavaScript")); }
-    Ok(cx.vm.new_string(&code).as_str_id())
+    Ok(if sink == "eval" { cx.vm.new_string(&code).as_str_id() } else { None })
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
@@ -151,6 +156,12 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     for kind in [TrustedKind::Html, TrustedKind::Script, TrustedKind::ScriptUrl] {
         let proto = define_interface(vm, h, kind.name(), "", illegal);
         for name in ["toString", "toJSON"] { method(vm, proto, name, 0, value_string); }
+        let ctor = crate::js_host::own(vm, proto, "constructor").as_obj().unwrap();
+        method(vm, ctor, "fromLiteral", 1, match kind {
+            TrustedKind::Html => |cx, _, a| from_literal(cx, a, TrustedKind::Html),
+            TrustedKind::Script => |cx, _, a| from_literal(cx, a, TrustedKind::Script),
+            TrustedKind::ScriptUrl => |cx, _, a| from_literal(cx, a, TrustedKind::ScriptUrl),
+        });
     }
     let policy = define_interface(vm, h, "TrustedTypePolicy", "", illegal);
     accessor(vm, policy, "name", Some(|cx, t, _| with_host(cx, |vm, h| {
@@ -171,7 +182,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let (tag, attr) = (cx.to_string(a[0])?.to_ascii_lowercase(), cx.to_string(a[1])?.to_ascii_lowercase());
         let (ns, attr_ns) = (namespace_arg(cx, arg(a, 2))?, namespace_arg(cx, arg(a, 3))?);
         let ns = if ns.is_empty() { HTML_NS } else { &ns };
-        let kind = with_host(cx, |vm, h| Ok(attribute_sink(vm, h, ns, &tag, &attr_ns, &attr)))?;
+        let kind = attribute_sink(ns, &tag, &attr_ns, &attr);
         Ok(kind.map_or(JsValue::NULL, |(k, _)| cx.vm.new_string(k.name())))
     });
     method(vm, factory, "getPropertyType", 2, |cx, t, a| {
@@ -228,15 +239,36 @@ fn namespace_arg(cx: &mut JsContext, v: JsValue) -> JsResult<String> {
 
 /// What attribute `attr` takes on element `tag` of namespace `ns`, and the name of that sink
 /// (Trusted Types §3.7 "Get Trusted Type data for attribute").
-fn attribute_sink(vm: &Vm, h: &WebHost, ns: &str, tag: &str, attr_ns: &str, attr: &str) -> Option<(TrustedKind, String)> {
+fn attribute_sink(ns: &str, tag: &str, attr_ns: &str, attr: &str) -> Option<(TrustedKind, String)> {
     let (kind, sink) = match (ns, tag, attr_ns, attr) {
         (HTML_NS, "iframe", "", "srcdoc") => (TrustedKind::Html, "HTMLIFrameElement srcdoc"),
         (HTML_NS, "script", "", "src") => (TrustedKind::ScriptUrl, "HTMLScriptElement src"),
         (SVG_NS, "script", "" | XLINK_NS, "href") => (TrustedKind::ScriptUrl, "SVGScriptElement href"),
-        (HTML_NS | SVG_NS | MATHML_NS, _, "", attr) if is_handler_name(vm, h, attr) => return Some((TrustedKind::Script, format!("Element {attr}"))),
+        (HTML_NS | SVG_NS | MATHML_NS, _, "", attr) if attr.strip_prefix("on").is_some_and(crate::events_js::handler_content_name) => return Some((TrustedKind::Script, format!("Element {attr}"))),
         _ => return None,
     };
     Some((kind, sink.to_owned()))
+}
+
+fn from_literal(cx: &mut JsContext, a: &[JsValue], kind: TrustedKind) -> JsResult<JsValue> {
+    let literal = arg(a, 0);
+    // Only the engine's own frozen template objects carry literal provenance.
+    if !cx.vm.template_cache.values().any(|&obj| Some(obj) == literal.as_obj())
+        || prop(cx, literal, "length")?.as_number() != Some(1.) {
+        return Err(cx.vm.type_error("Expected a template literal without substitutions"));
+    }
+    let cooked = cx.get_index(literal, 0)?;
+    let Some(value) = cooked.as_str_id() else { return Err(cx.vm.type_error("Invalid template escape")); };
+    let (vm, h) = host_parts(cx)?;
+    let mut text = vm.heap.str(value).to_string();
+    if kind == TrustedKind::Html {
+        let (mut dom, _) = makepad_web_dom::Dom::new_document();
+        let fragment = makepad_web_dom::HtmlParser::parse_fragment_bounded(
+            &mut dom, "template", Namespace::Html, &text, h.config.max_dom_nodes,
+        ).ok_or_else(|| vm.range_error("DOM node limit exceeded"))?;
+        text = dom.serialize_children(fragment);
+    }
+    Ok(new_trusted(vm, h, kind, text))
 }
 
 fn value_string(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -405,52 +437,50 @@ fn known_element<'h>(vm: &Vm, h: &'h WebHost, t: JsValue) -> Option<(Namespace, 
     h.known_namespace(n, e.ns).then_some((e.ns, e.tag.as_str()))
 }
 
-/// Whether `t` is an HTML element: any (`None`), or the one named `tag`.
-fn is_html(cx: &mut JsContext, t: JsValue, tag: Option<&str>) -> JsResult<bool> {
-    with_host(cx, |vm, h| Ok(known_element(vm, h, t).is_some_and(|(ns, name)| ns == Namespace::Html && tag.is_none_or(|tag| name == tag))))
-}
-
 fn is_shadow_root(cx: &mut JsContext, t: JsValue) -> JsResult<bool> {
     with_host(cx, |vm, h| Ok(node_of(vm, h, t).and_then(|n| h.page.dom.node(n)).is_some_and(|n| n.is_shadow_root())))
 }
 
-fn is_script(cx: &mut JsContext, t: JsValue) -> JsResult<bool> { is_html(cx, t, Some("script")) }
-
-/// The handlers of media elements (Encrypted Media) and SVG animation elements: content
-/// attributes even where those interfaces do not carry them.
-const SPEC_HANDLERS: [&str; 5] = ["onencrypted", "onwaitingforkey", "onbegin", "onend", "onrepeat"];
-
-/// Whether `name` is an event handler content attribute: a handler IDL attribute of HTML
-/// elements, `<body>`, media elements or SVG animation elements.
-fn is_handler_name(vm: &Vm, h: &WebHost, name: &str) -> bool {
-    if SPEC_HANDLERS.contains(&name) { return true; }
-    let Some(key) = vm.atoms.lookup(name).filter(|_| name.len() > 2 && name.starts_with("on")) else { return false };
-    ["HTMLElement", "HTMLBodyElement", "HTMLMediaElement", "SVGAnimationElement"].into_iter()
-        .filter_map(|class| h.try_proto(vm, class))
-        .any(|proto| vm.has_property(proto, key))
+pub(crate) fn verify_script_text(cx: &mut JsContext, t: JsValue, n: NodeId, name: &str, value: JsValue) -> JsResult<JsValue> {
+    let doc = with_host(cx, |vm, h| Ok(sink_doc(vm, h, t)))?;
+    let sink = match name {
+        "innerText" => "HTMLScriptElement innerText",
+        "textContent" => "HTMLScriptElement textContent",
+        _ => "HTMLScriptElement text",
+    };
+    let text = verify_for(cx, doc, TrustedKind::Script, value, sink)?;
+    with_host(cx, |vm, h| {
+        let checked = vm.new_string(&text);
+        if requires(h, doc) || dyn_id(vm, value, h.sub.wiz.tt.classes.script).is_some() {
+            h.frames.reporting.script_texts.insert(n, text);
+        } else {
+            // A plain string set before adoption must still face the target's policy.
+            h.frames.reporting.script_texts.remove(&n);
+        }
+        Ok(checked)
+    })
 }
 
 /// The value a DOM binding setter `key` of `t` takes: unchanged unless the CSP enforces Trusted
 /// Types for that sink, else the compliant string.
 pub(crate) fn verify_sink(cx: &mut JsContext<'_>, t: JsValue, key: &str, v: JsValue) -> JsResult<JsValue> {
+    if matches!(key, "nodeValue" | "textContent")
+        && with_host(cx, |vm, h| Ok(node_of(vm, h, t).is_some_and(|n| h.attrs.nodes.contains_key(&n))))? {
+        let v = if v.is_nullish() { cx.vm.new_string("") } else { v };
+        return verify_attr_node(cx, t, v);
+    }
+    if !matches!(key, "innerHTML" | "outerHTML" | "setHTMLUnsafe") { return Ok(v); }
     let Some(doc) = with_host(cx, |vm, h| { let doc = sink_doc(vm, h, t); Ok(requires(h, doc).then_some(doc)) })? else { return Ok(v) };
     let (kind, sink) = match key {
-        "nodeValue" | "textContent" if with_host(cx, |vm, h| Ok(node_of(vm, h, t).is_some_and(|n| h.attrs.nodes.contains_key(&n))))? => return verify_attr_node(cx, t, v),
         "innerHTML" if is_shadow_root(cx, t)? => (TrustedKind::Html, "ShadowRoot innerHTML"),
         "innerHTML" => (TrustedKind::Html, "Element innerHTML"),
         "outerHTML" => (TrustedKind::Html, "Element outerHTML"),
         "setHTMLUnsafe" if is_shadow_root(cx, t)? => (TrustedKind::Html, "ShadowRoot setHTMLUnsafe"),
         "setHTMLUnsafe" => (TrustedKind::Html, "Element setHTMLUnsafe"),
-        "scriptText" => (TrustedKind::Script, "HTMLScriptElement text"),
-        "textContent" if is_script(cx, t)? => (TrustedKind::Script, "HTMLScriptElement textContent"),
-        "innerText" if is_script(cx, t)? => (TrustedKind::Script, "HTMLScriptElement innerText"),
         _ => return Ok(v),
     };
-    let v = if v.is_null() && kind == TrustedKind::Html { cx.vm.new_string("") } else { v };
+    let v = if v.is_null() && matches!(key, "innerHTML" | "outerHTML") { cx.vm.new_string("") } else { v };
     let s = verify_for(cx, doc, kind, v, sink)?;
-    if kind == TrustedKind::Script {
-        with_host(cx, |vm, h| { if let Some(n) = node_of(vm, h, t) { h.frames.reporting.script_texts.insert(n, s.clone()); } Ok(()) })?;
-    }
     Ok(cx.vm.new_string(&s))
 }
 
@@ -461,9 +491,10 @@ pub(crate) fn connected_script_code(cx: &mut JsContext<'_>, n: NodeId, code: Str
     let doc = with_host(cx, |_, h| {
         let doc = h.owner_document(n);
         let sink = if h.page.dom.element_data(n).is_some_and(|e| e.ns == Namespace::Svg) { "SVGScriptElement text" } else { "HTMLScriptElement text" };
-        Ok((requires(h, doc) && h.frames.reporting.script_texts.remove(&n).as_ref() != Some(&code)).then_some((doc, sink)))
+        let known = h.frames.reporting.script_texts.get(&n).map_or("", String::as_str);
+        Ok((known != code && requires(h, doc)).then_some((doc, sink)))
     });
-    let Ok(Some((doc, sink))) = doc else { return Some(code) };
+    let Some((doc, sink)) = doc.ok()? else { return Some(code) };
     let text = cx.vm.new_string(&code);
     verify_for(cx, doc, TrustedKind::Script, text, sink).ok()
 }
@@ -476,7 +507,13 @@ pub(crate) fn verify_attr(cx: &mut JsContext<'_>, t: JsValue, attr: &str, v: JsV
 }
 
 /// The value a write to attribute node `t` gives its element.
-fn verify_attr_node(cx: &mut JsContext<'_>, t: JsValue, v: JsValue) -> JsResult<JsValue> {
+pub(crate) fn verify_attr_node(cx: &mut JsContext<'_>, t: JsValue, v: JsValue) -> JsResult<JsValue> {
+    // Attr.value and Node's nullable strings perform IDL conversion before
+    // checking the attribute's current owner, even for a Trusted Type.
+    let v = if v.is_object() {
+        let s = cx.to_string(v)?;
+        cx.vm.new_string(&s)
+    } else { v };
     let held = with_host(cx, |vm, h| {
         let attr = node_of(vm, h, t).and_then(|n| h.attrs.nodes.get(&n));
         Ok(attr.and_then(|a| Some((a.element?, a.ns.clone().unwrap_or_default(), a.local_name.clone()))).map(|(element, ns, name)| (h.wrap_node(vm, element), ns, name)))
@@ -492,9 +529,9 @@ pub(crate) fn verify_attr_of(cx: &mut JsContext<'_>, t: JsValue, ns: Option<&str
         let Some((element, tag)) = known_element(vm, h, t) else { return Ok(None) };
         let sink = match element {
             // `setAttribute` stores the names of HTML elements in lower case.
-            Namespace::Html if ns.is_none() => attribute_sink(vm, h, HTML_NS, tag, "", &attr.to_ascii_lowercase()),
-            Namespace::Html => attribute_sink(vm, h, HTML_NS, tag, ns.unwrap_or_default(), attr),
-            element => attribute_sink(vm, h, element.uri(), tag, ns.unwrap_or_default(), attr.strip_prefix("xlink:").unwrap_or(attr)),
+            Namespace::Html if ns.is_none() => attribute_sink(HTML_NS, tag, "", &attr.to_ascii_lowercase()),
+            Namespace::Html => attribute_sink(HTML_NS, tag, ns.unwrap_or_default(), attr),
+            element => attribute_sink(element.uri(), tag, ns.unwrap_or_default(), attr.strip_prefix("xlink:").unwrap_or(attr)),
         };
         Ok(sink.map(|(kind, name)| (doc, kind, name)))
     })?;
@@ -523,7 +560,7 @@ impl crate::PageSession {
             let made = js.with_context(Some(&mut self.host), |cx| crate::frames::with_frame(cx, frame, |cx| ask_default_policy(cx, doc, TrustedKind::Script, &code, SINK)));
             self.record_ops();
             match made {
-                Ok(Some(made)) => code = made,
+                Ok(Some(made)) if makepad_web_net::Url::parse(&format!("javascript:{made}")).is_ok() => code = made,
                 // An exception of the policy counts as a refusal.
                 _ => if !self.host.csp_allows_untrusted(None, doc, SINK, &code) { return None; }
             }

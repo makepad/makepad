@@ -199,7 +199,8 @@ struct MemState {
     /// what instruction fetch sees
     code_icache: [CodeWord; CODES],
     perm: [Perm; CODES],
-    /// thunk word 0: patched and made fetchable in one step (`patch_code_u32` synchronises it)
+    /// thunk word 0: patched and made fetchable in one step (arm64's `patch_code_u32` synchronises
+    /// it, x86-64 fetch is coherent)
     head: ThunkHead,
 }
 
@@ -301,6 +302,9 @@ enum Op {
     Gate(Receiver),
     /// run thunk word 0: a direct branch sets the target, the fallback goes to `table`
     ExecHead { table: u8 },
+    /// run a call whose first bytes are word 0 and whose other bytes are the code word it names, as
+    /// one instruction: `TableFallback` is a jump to itself
+    ExecSplitCall,
     /// branch to the target and run its first instruction; `fresh`: the protocol promised the
     /// current bytes here (a stale older body is a violation, not only a torn or unwritten one)
     Exec { fresh: bool },
@@ -373,7 +377,7 @@ impl<'a> Model<'a> {
                         Op::WriteCode(c, _) => c.bit(),
                         Op::SyncIcache(m) => m.0,
                         Op::PatchHead(_) => PATCHES,
-                        Op::Exec { .. } | Op::ExecHead { .. } => FETCHES,
+                        Op::Exec { .. } | Op::ExecHead { .. } | Op::ExecSplitCall => FETCHES,
                         _ => 0,
                     };
                     let next = match ops[pc] {
@@ -672,6 +676,21 @@ impl<'a> Model<'a> {
             Op::ExecHead { table } => match s.pe[p].head_prefetch.unwrap_or(s.mem.head) {
                 ThunkHead::Direct(c) => n.pe[p].regs[R_TARGET] = c as u8,
                 ThunkHead::TableFallback => next = table as usize,
+            },
+            Op::ExecSplitCall => match s.pe[p].head_prefetch.unwrap_or(s.mem.head) {
+                // Round the jump to itself, which fetches word 0 again (and may keep the rest).
+                ThunkHead::TableFallback => {
+                    s.pe[p].head_prefetch?;
+                    n.pe[p].head_prefetch = None;
+                    next = pc;
+                }
+                ThunkHead::Direct(c) => {
+                    let w = s.pe[p].prefetch[c.ix()].unwrap_or(s.mem.code_icache[c.ix()]);
+                    if w == CodeWord::Torn {
+                        return Some(Outcome::Violation(ViolationKind::Torn, format!("{name} runs a call half changed at {c:?}")));
+                    }
+                    ran = Some(w);
+                }
             },
             Op::Exec { fresh } => {
                 let c = CodeAddr::of(s.pe[p].regs[R_TARGET]);
@@ -1151,6 +1170,64 @@ fn x64_trap_fill(bug: Option<Bug>) -> Litmus {
     Litmus { isa, pes: vec![("writer", writer), ("reader", reader)], init: machine(), transit: page, heads: None }
 }
 
+/// Linux x86-64 `Seal::Cores`: BodyA written into executable pages, every core synchronised
+/// (`membarrier`, when `barrier`), committed behind a direct head, and replaced by BodyB or
+/// retired to the stub and trap-filled. A reader calls through the head all the while and, after
+/// a fill, through a stale pointer to BodyA. A linked call is the same litmus: its entry pad is the
+/// head (open: `Direct`, turned: on to the thunk), patched under the same claim.
+fn x64_sealed_cores(barrier: bool, second: Option<Second>) -> Litmus {
+    let isa = Isa::X86_64Tso;
+    let mut init = machine();
+    for c in [CodeAddr::BodyA, CodeAddr::BodyB] {
+        init.mem.perm[c.ix()] = Perm::ProtRx;
+    }
+    let install = |c, w| {
+        let mut ops = vec![Op::WriteCode(c, w)];
+        ops.extend(barrier.then_some(Op::MembarrierSyncCore));
+        ops.push(Op::BumpEpoch);
+        ops.extend(commit(c, Some(ThunkHead::Direct(c)), None));
+        ops
+    };
+    let mut writer = install(CodeAddr::BodyA, CodeWord::ValidBodyA);
+    let mut reader = Vec::new();
+    for _ in 0..2 {
+        let table = reader.len() as u8 + 3;
+        reader.extend([Op::ExecHead { table }, Op::Exec { fresh: false }, Op::Jump(table + 2),
+            Op::Load { reg: R_TARGET, addr: DataAddr::BodyWord, acquire: true }, Op::Exec { fresh: false }]);
+    }
+    let mut transit = Mask(0);
+    match second {
+        Some(Second::PublishB) => writer.extend(install(CodeAddr::BodyB, CodeWord::ValidBodyB)),
+        Some(Second::RedirectToStub) => {
+            transit = Mask::of(&[CodeAddr::BodyA, CodeAddr::BodyB]);
+            writer.extend(commit(CodeAddr::Stub, Some(ThunkHead::TableFallback), None));
+            writer.extend(trap_fill(isa, None));
+            reader.extend([Op::AwaitAtLeast(DataAddr::TransitSeq, 2), Op::Target(CodeAddr::BodyA), Op::Exec { fresh: true }]);
+        }
+        None => {}
+    }
+    Litmus { isa, pes: vec![("writer", writer), ("reader", reader)], init, transit, heads: Some(Mask::of(&[CodeAddr::BodyA, CodeAddr::BodyB])) }
+}
+
+/// x86-64 `SplitCall::link`: a call across two quadwords, its opcode and first displacement byte in
+/// word 0 and the rest in BodyA's word (`ValidBodyA` the old target, `ValidBodyB` the new one). A
+/// jump to itself holds the callers while the rest changes, with every core synchronised before
+/// and after (when `barriers`); `wait: false` writes the rest under the running call.
+fn x64_split_call(wait: bool, barriers: bool) -> Litmus {
+    let mut init = machine();
+    publish(&mut init, CodeAddr::BodyA, CodeWord::ValidBodyA);
+    init.mem.head = ThunkHead::Direct(CodeAddr::BodyA);
+    let sync = barriers.then_some(Op::MembarrierSyncCore);
+    let mut linker = Vec::new();
+    linker.extend(wait.then_some(Op::PatchHead(ThunkHead::TableFallback)));
+    linker.extend(sync);
+    linker.push(Op::WriteCode(CodeAddr::BodyA, CodeWord::ValidBodyB));
+    linker.extend(sync);
+    linker.extend(wait.then_some(Op::PatchHead(ThunkHead::Direct(CodeAddr::BodyA))));
+    let caller = vec![Op::ExecSplitCall; 2];
+    Litmus { isa: Isa::X86_64Tso, pes: vec![("linker", linker), ("caller", caller.clone()), ("caller 2", caller)], init, transit: Mask(0), heads: None }
+}
+
 const ARM64S: [Isa; 2] = [GENERIC_ARM64, APPLE_ARM64];
 
 /// A body published through the unsealed window and found through the epoch receiver: a reader
@@ -1213,6 +1290,25 @@ fn prove_arm64_fork_preserves_rx_frontier() {
 #[test]
 fn prove_x64_sealed_immutable_and_trap_fill() {
     check("x86-64 seal + trap fill", &x64_trap_fill(None), &[], &[CodeWord::ValidBodyA, CodeWord::ValidBodyB, CodeWord::Trap]);
+}
+
+/// x86-64 on Linux: once every core synchronised after a body was written, a stale head, a new one
+/// or the table word all lead to whole code, across an edit and across a trap fill. Without the
+/// barrier a core may run what it fetched before the body was written.
+#[test]
+fn prove_x64_sealed_cores_direct_heads_and_entry_pads() {
+    check("publish, edit", &x64_sealed_cores(true, Some(Second::PublishB)), &[], &[CodeWord::ValidBodyA, CodeWord::ValidBodyB]);
+    check("publish, retire", &x64_sealed_cores(true, Some(Second::RedirectToStub)), &[], &[CodeWord::ValidStub, CodeWord::ValidBodyA, CodeWord::Trap]);
+    check("no membarrier", &x64_sealed_cores(false, None), &[ViolationKind::ZeroUninit, ViolationKind::Torn], &[]);
+}
+
+/// A call across two quadwords is linked under running callers only behind the jump to itself and
+/// both barriers: they run the old or the new call, and none waits for good.
+#[test]
+fn prove_x64_split_call_link() {
+    check("wait and barriers", &x64_split_call(true, true), &[], &[CodeWord::ValidBodyA, CodeWord::ValidBodyB]);
+    check("no wait", &x64_split_call(false, true), &[ViolationKind::Torn], &[]);
+    check("no barriers", &x64_split_call(true, false), &[ViolationKind::Torn], &[]);
 }
 
 /// Executable before the instruction cache was told: a core fetches the unwritten page and later

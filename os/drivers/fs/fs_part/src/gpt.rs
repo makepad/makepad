@@ -179,7 +179,7 @@ fn parse_gpt_at<B: BlockReader>(
 }
 
 /// Attempts to parse a GPT from LBA 1, falling back to the backup GPT at `total_sectors - 1`
-/// if the primary header or entry array is corrupted.
+/// if the primary header or entry array is corrupted or cannot be read.
 pub fn try_parse_gpt<B: BlockReader>(
     dev: &mut B,
     _lba0: &[u8],
@@ -192,18 +192,26 @@ pub fn try_parse_gpt<B: BlockReader>(
     }
 
     let mut lba1 = vec![0u8; ss];
-    dev.read_sectors(1, &mut lba1)?;
+    let primary = match dev.read_sectors(1, &mut lba1) {
+        Err(FsError::DeviceGone) => return Err(FsError::DeviceGone),
+        read => read,
+    };
 
     // Without a protective/hybrid `0xEE` MBR entry, require `"EFI PART"` at LBA 1 before
     // trying GPT (avoids extra I/O on non-GPT disks).
-    if !has_ee && (lba1.len() < 8 || &lba1[0..8] != GPT_SIGNATURE) {
+    if !has_ee && (primary.is_err() || &lba1[0..8] != GPT_SIGNATURE) {
         return Ok(None);
     }
 
-    if let Some(parts) = parse_gpt_at(dev, 1, Some(&lba1))? {
-        return Ok(Some(parts));
+    let primary = primary.and_then(|()| parse_gpt_at(dev, 1, Some(&lba1)));
+    if matches!(primary, Ok(Some(_)) | Err(FsError::DeviceGone)) {
+        return primary;
     }
 
     // Primary GPT failed (e.g. damaged LBA 1 or entry array): try backup GPT at last LBA.
-    parse_gpt_at(dev, total_sectors - 1, None)
+    // Without either copy, an unreadable primary is an error and not an empty disk.
+    match parse_gpt_at(dev, total_sectors - 1, None)? {
+        Some(parts) => Ok(Some(parts)),
+        None => primary,
+    }
 }

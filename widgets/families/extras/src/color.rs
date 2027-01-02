@@ -2382,18 +2382,18 @@ impl ColorPicker {
         }
         let rgba = hsva.to_rgba();
         for (row, id, value) in [
-            (live_id!(row_rgb), live_id!(num_r), rgba[0] * 255.0),
-            (live_id!(row_rgb), live_id!(num_g), rgba[1] * 255.0),
-            (live_id!(row_rgb), live_id!(num_b), rgba[2] * 255.0),
-            (live_id!(row_hsv), live_id!(num_h), hsva.h * 360.0),
-            (live_id!(row_hsv), live_id!(num_s), hsva.s * 100.0),
-            (live_id!(row_hsv), live_id!(num_v), hsva.v * 100.0),
+            (id!(row_rgb), id!(num_r), rgba[0] * 255.0),
+            (id!(row_rgb), id!(num_g), rgba[1] * 255.0),
+            (id!(row_rgb), id!(num_b), rgba[2] * 255.0),
+            (id!(row_hsv), id!(num_h), hsva.h * 360.0),
+            (id!(row_hsv), id!(num_s), hsva.s * 100.0),
+            (id!(row_hsv), id!(num_v), hsva.v * 100.0),
         ] {
             if let Some(mut field) = self.field(row, id).borrow_mut::<ValueInput>() {
                 field.set_value(cx, value.round() as f64);
             }
         }
-        let hex = self.field(live_id!(row_hex), live_id!(hex));
+        let hex = self.field(id!(row_hex), id!(hex));
         if !hex.is_empty() {
             // Never while the person is typing in it: rewriting the text
             // under a caret moves the caret.
@@ -2519,11 +2519,11 @@ impl ColorPicker {
 
         self.draw_bg.begin(cx, walk, layout);
         for (name, slot) in [
-            (live_id!(wheel), &self.wheel),
-            (live_id!(square), &self.square),
-            (live_id!(alpha), &self.alpha),
-            (live_id!(rows), &self.rows),
-            (live_id!(recent), &self.recent),
+            (id!(wheel), &self.wheel),
+            (id!(square), &self.square),
+            (id!(alpha), &self.alpha),
+            (id!(rows), &self.rows),
+            (id!(recent), &self.recent),
         ] {
             // Inserted here rather than by a container: nothing else draws
             // these, so without this a host could not reach ids!(picker.rows)
@@ -2588,17 +2588,17 @@ impl WidgetNode for ColorPicker {
     /// popover mode the panel's pieces only exist while it is open.
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if self.popover {
-            visit(live_id!(swatch), self.swatch.clone());
+            visit(id!(swatch), self.swatch.clone());
             if !self.open {
                 return;
             }
         }
         for (id, slot) in [
-            (live_id!(wheel), &self.wheel),
-            (live_id!(square), &self.square),
-            (live_id!(alpha), &self.alpha),
-            (live_id!(rows), &self.rows),
-            (live_id!(recent), &self.recent),
+            (id!(wheel), &self.wheel),
+            (id!(square), &self.square),
+            (id!(alpha), &self.alpha),
+            (id!(rows), &self.rows),
+            (id!(recent), &self.recent),
         ] {
             if !slot.is_empty() {
                 visit(id, slot.clone());
@@ -2671,7 +2671,7 @@ impl Widget for ColorPicker {
         // the panel, and spending them around the swatch would leave a hole
         // the size of a popover in the row the swatch sits in.
         cx.begin_turtle(walk, Layout::flow_right());
-        cx.widget_tree_insert_child(self.uid, live_id!(swatch), self.swatch.clone());
+        cx.widget_tree_insert_child(self.uid, id!(swatch), self.swatch.clone());
         let swatch_walk = self.swatch.walk(cx.cx.cx);
         let _ = self.swatch.draw_walk(cx, scope, swatch_walk);
         cx.end_turtle_with_area(&mut self.whole);
@@ -2761,19 +2761,19 @@ impl Widget for ColorPicker {
             let square_uid = self.square.widget_uid();
             let alpha_uid = self.alpha.widget_uid();
             let recent_uid = self.recent.widget_uid();
-            let hex = self.field(live_id!(row_hex), live_id!(hex));
+            let hex = self.field(id!(row_hex), id!(hex));
             let hex_uid = hex.widget_uid();
             // Read before the event is dispatched: by the time a blur is
             // reported the field has already let the keyboard go, and the
             // action that says so carries nothing.
             let hex_text = hex.text();
             let numbers = [
-                (self.field(live_id!(row_rgb), live_id!(num_r)).widget_uid(), 0),
-                (self.field(live_id!(row_rgb), live_id!(num_g)).widget_uid(), 1),
-                (self.field(live_id!(row_rgb), live_id!(num_b)).widget_uid(), 2),
-                (self.field(live_id!(row_hsv), live_id!(num_h)).widget_uid(), 3),
-                (self.field(live_id!(row_hsv), live_id!(num_s)).widget_uid(), 4),
-                (self.field(live_id!(row_hsv), live_id!(num_v)).widget_uid(), 5),
+                (self.field(id!(row_rgb), id!(num_r)).widget_uid(), 0),
+                (self.field(id!(row_rgb), id!(num_g)).widget_uid(), 1),
+                (self.field(id!(row_rgb), id!(num_b)).widget_uid(), 2),
+                (self.field(id!(row_hsv), id!(num_h)).widget_uid(), 3),
+                (self.field(id!(row_hsv), id!(num_s)).widget_uid(), 4),
+                (self.field(id!(row_hsv), id!(num_v)).widget_uid(), 5),
             ];
             // The square is offered the event before the ring: it is drawn
             // inside the ring's rect, and the ring's own hit test lets a
@@ -3121,8 +3121,8 @@ impl WidgetNode for ColorField {
 
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         for (id, slot) in [
-            (live_id!(swatch), &self.swatch),
-            (live_id!(input), &self.input),
+            (id!(swatch), &self.swatch),
+            (id!(input), &self.input),
         ] {
             if !slot.is_empty() {
                 visit(id, slot.clone());
@@ -3191,8 +3191,8 @@ impl Widget for ColorField {
 
         cx.begin_turtle(walk, layout);
         for (name, slot) in [
-            (live_id!(swatch), &self.swatch),
-            (live_id!(input), &self.input),
+            (id!(swatch), &self.swatch),
+            (id!(input), &self.input),
         ] {
             cx.widget_tree_insert_child(self.uid, name, slot.clone());
         }
@@ -3747,10 +3747,10 @@ mod channel_rows {
     }
 
     fn num(pick: &WidgetRef, id: LiveId) -> WidgetRef {
-        let row = if id == live_id!(num_r) || id == live_id!(num_g) || id == live_id!(num_b) {
-            live_id!(row_rgb)
+        let row = if id == id!(num_r) || id == id!(num_g) || id == id!(num_b) {
+            id!(row_rgb)
         } else {
-            live_id!(row_hsv)
+            id!(row_hsv)
         };
         field(pick, row, id)
     }
@@ -3800,7 +3800,7 @@ mod channel_rows {
     }
 
     fn hex_text(pick: &WidgetRef) -> String {
-        field(pick, live_id!(row_hex), live_id!(hex)).text()
+        field(pick, id!(row_hex), id!(hex)).text()
     }
 
     fn said(actions: &ActionsBuf, pick: &WidgetRef) -> Vec<ColorAction> {
@@ -3816,19 +3816,19 @@ mod channel_rows {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (_root, pick) = start(&mut cx);
         for id in [
-            live_id!(num_r),
-            live_id!(num_g),
-            live_id!(num_b),
-            live_id!(num_h),
-            live_id!(num_s),
-            live_id!(num_v),
+            id!(num_r),
+            id!(num_g),
+            id!(num_b),
+            id!(num_h),
+            id!(num_s),
+            id!(num_v),
         ] {
             assert!(
                 num(&pick, id).borrow::<ValueInput>().expect("the panel has that row").track,
                 "a number row of the panel is not a track"
             );
         }
-        let hex = field(&pick, live_id!(row_hex), live_id!(hex));
+        let hex = field(&pick, id!(row_hex), id!(hex));
         assert!(hex.borrow::<TextInput>().is_some(), "the hex row stopped being a text field");
     }
 
@@ -3838,13 +3838,13 @@ mod channel_rows {
     fn moving_the_hue_row_carries_the_bytes_the_hex_and_the_wheel_with_it() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, pick) = start(&mut cx);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 0.0, "the panel opened on red");
+        assert_eq!(row_value(&pick, id!(num_h)), 0.0, "the panel opened on red");
         // A third of the way along 0..360 is green.
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 1.0 / 3.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 120.0);
-        assert_eq!(row_value(&pick, live_id!(num_r)), 0.0, "R never heard the hue move");
-        assert_eq!(row_value(&pick, live_id!(num_g)), 255.0);
-        assert_eq!(row_value(&pick, live_id!(num_b)), 0.0);
+        drag_row(&mut cx, &root, &pick, id!(num_h), 1.0 / 3.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 120.0);
+        assert_eq!(row_value(&pick, id!(num_r)), 0.0, "R never heard the hue move");
+        assert_eq!(row_value(&pick, id!(num_g)), 255.0);
+        assert_eq!(row_value(&pick, id!(num_b)), 0.0);
         assert_eq!(hex_text(&pick), "#00ff00ff", "the hex field never heard it");
         assert!((wheel_hue(&pick) - 1.0 / 3.0).abs() < 1e-4, "the wheel never heard it");
     }
@@ -3856,11 +3856,11 @@ mod channel_rows {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, pick) = start(&mut cx);
         // Half way along G: 128 of 255, which is orange at 30 degrees.
-        drag_row(&mut cx, &root, &pick, live_id!(num_g), 0.5);
-        assert_eq!(row_value(&pick, live_id!(num_g)), 128.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 30.0, "H never heard the byte move");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 100.0);
+        drag_row(&mut cx, &root, &pick, id!(num_g), 0.5);
+        assert_eq!(row_value(&pick, id!(num_g)), 128.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 30.0, "H never heard the byte move");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 100.0);
         assert_eq!(hex_text(&pick), "#ff8000ff", "the hex field never heard it");
         let hue = wheel_hue(&pick);
         assert!((hue - 30.0 / 360.0).abs() < 1e-3, "the wheel never heard it: {hue}");
@@ -3876,18 +3876,18 @@ mod channel_rows {
     fn saturation_to_zero_and_back_keeps_the_hue() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, pick) = start(&mut cx);
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 200.0 / 360.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0);
-        drag_row(&mut cx, &root, &pick, live_id!(num_s), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_s)), 0.0);
+        drag_row(&mut cx, &root, &pick, id!(num_h), 200.0 / 360.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0);
+        drag_row(&mut cx, &root, &pick, id!(num_s), 0.0);
+        assert_eq!(row_value(&pick, id!(num_s)), 0.0);
         assert_eq!(
-            row_value(&pick, live_id!(num_h)),
+            row_value(&pick, id!(num_h)),
             200.0,
             "the hue jumped when the colour went grey"
         );
-        drag_row(&mut cx, &root, &pick, live_id!(num_s), 1.0);
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "the hue did not come back");
+        drag_row(&mut cx, &root, &pick, id!(num_s), 1.0);
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "the hue did not come back");
     }
 
     /// And value down to black and back up again keeps both.
@@ -3895,15 +3895,15 @@ mod channel_rows {
     fn value_to_zero_and_back_keeps_the_hue_and_the_saturation() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (root, pick) = start(&mut cx);
-        drag_row(&mut cx, &root, &pick, live_id!(num_h), 200.0 / 360.0);
-        drag_row(&mut cx, &root, &pick, live_id!(num_v), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 0.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "black lost the hue");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0, "black lost the saturation");
-        drag_row(&mut cx, &root, &pick, live_id!(num_v), 1.0);
-        assert_eq!(row_value(&pick, live_id!(num_v)), 100.0);
-        assert_eq!(row_value(&pick, live_id!(num_h)), 200.0, "the hue did not come back");
-        assert_eq!(row_value(&pick, live_id!(num_s)), 100.0, "the saturation did not come back");
+        drag_row(&mut cx, &root, &pick, id!(num_h), 200.0 / 360.0);
+        drag_row(&mut cx, &root, &pick, id!(num_v), 0.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 0.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "black lost the hue");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0, "black lost the saturation");
+        drag_row(&mut cx, &root, &pick, id!(num_v), 1.0);
+        assert_eq!(row_value(&pick, id!(num_v)), 100.0);
+        assert_eq!(row_value(&pick, id!(num_h)), 200.0, "the hue did not come back");
+        assert_eq!(row_value(&pick, id!(num_s)), 100.0, "the saturation did not come back");
     }
 
     /// A colour that went in as a hex comes back out of the hex field
@@ -3936,17 +3936,17 @@ mod channel_rows {
         };
 
         cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
-        let at = along(&cx, &pick, live_id!(num_h), 0.25);
+        let at = along(&cx, &pick, id!(num_h), 0.25);
         let down = press(at);
         let actions = send(&mut cx, &root, &down);
         assert_eq!(changes(&actions), 1, "the press said its colour more than once");
         assert_eq!(ends(&actions), 0, "the press committed a gesture it had just begun");
 
-        let to = along(&cx, &pick, live_id!(num_h), 0.5);
+        let to = along(&cx, &pick, id!(num_h), 0.5);
         let actions = send(&mut cx, &root, &moved(to));
         assert_eq!(changes(&actions), 1, "the move said its colour more than once");
         assert_eq!(ends(&actions), 0, "the move committed mid-drag");
-        assert_eq!(row_value(&pick, live_id!(num_h)), 180.0, "the drag did not follow");
+        assert_eq!(row_value(&pick, id!(num_h)), 180.0, "the drag did not follow");
 
         let actions = send(&mut cx, &root, &release(to));
         assert_eq!(ends(&actions), 1, "the release did not commit, or committed twice");

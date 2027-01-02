@@ -120,17 +120,24 @@ impl Vm {
         self.alloc_object(Some(self.realm.typed_protos[Uint8 as usize]), ObjectKind::new_typed_array(Uint8, buffer, 0, len))
     }
 
-    /// The byte range of an attached ArrayBuffer, TypedArray, or DataView.
-    pub fn as_bytes_view(&self, v: JsValue) -> Option<&[u8]> {
-        let kind = &self.heap.obj(v.as_obj()?).kind;
+    pub(super) fn byte_view_range(&self, obj: ObjId) -> Option<(ObjId, std::ops::Range<usize>)> {
+        let kind = &self.heap.obj(obj).kind;
         let (buffer, offset, length) = if let Some(view) = kind.typed_array() {
             (view.buffer, view.byte_offset, view.len.checked_mul(view.kind.elem_size())?)
-        } else if let Some(view) = kind.data_view() {
-            (view.buffer, view.byte_offset, view.byte_len)
         } else {
-            return kind.attached_bytes().map(Vec::as_slice);
+            let view = kind.data_view()?;
+            (view.buffer, view.byte_offset, view.byte_len)
         };
-        self.heap.obj(buffer).kind.attached_bytes()?.get(offset..offset.checked_add(length)?)
+        Some((buffer, offset..offset.checked_add(length)?))
+    }
+
+    /// The byte range of an attached ArrayBuffer, TypedArray, or DataView.
+    pub fn as_bytes_view(&self, v: JsValue) -> Option<&[u8]> {
+        let obj = v.as_obj()?;
+        let Some((buffer, range)) = self.byte_view_range(obj) else {
+            return self.heap.obj(obj).kind.attached_bytes().map(Vec::as_slice);
+        };
+        self.heap.obj(buffer).kind.attached_bytes()?.get(range)
     }
 
     pub(crate) fn buffer_len(&self, b: ObjId) -> Option<usize> {

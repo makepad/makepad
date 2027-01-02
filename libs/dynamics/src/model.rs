@@ -632,6 +632,50 @@ macro_rules! columns {
 }
 pub(crate) use columns;
 
+/// The columns of an array as `ArrayLayout` holds them: (size index, factor).
+macro_rules! column_layout {
+    ($n:tt * $factor:literal) => {{ let (size, factor) = column_layout!($n); (size, factor * $factor) }};
+    (nuser_body) => { (SIZE_INDEX.nuser_body, 1) };
+    (nuser_jnt) => { (SIZE_INDEX.nuser_jnt, 1) };
+    (nuser_geom) => { (SIZE_INDEX.nuser_geom, 1) };
+    (nuser_site) => { (SIZE_INDEX.nuser_site, 1) };
+    (nuser_cam) => { (SIZE_INDEX.nuser_cam, 1) };
+    (nuser_tendon) => { (SIZE_INDEX.nuser_tendon, 1) };
+    (nuser_actuator) => { (SIZE_INDEX.nuser_actuator, 1) };
+    (nuser_sensor) => { (SIZE_INDEX.nuser_sensor, 1) };
+    (nq) => { (SIZE_INDEX.nq, 1) };
+    (nv) => { (SIZE_INDEX.nv, 1) };
+    (na) => { (SIZE_INDEX.na, 1) };
+    (nu) => { (SIZE_INDEX.nu, 1) };
+    (nmocap) => { (SIZE_INDEX.nmocap, 1) };
+    (nplastic) => { (SIZE_INDEX.nplastic, 1) };
+    ($n:expr) => { (FIXED_COLUMNS, $n as usize) };
+}
+
+/// `ArrayLayout::column_size` of an array whose column count depends on no model size.
+const FIXED_COLUMNS: u8 = u8::MAX;
+const _: () = assert!(MODEL_SIZES.len() < FIXED_COLUMNS as usize);
+
+/// The shape of one Model array: `rows` and `column_size` index `MODEL_SIZES`.
+struct ArrayLayout {
+    name: &'static str,
+    rows: u8,
+    column_size: u8,
+    column_factor: usize,
+    type_size: usize,
+}
+
+impl ArrayLayout {
+    fn columns(&self, sizes: &[i64; MODEL_SIZES.len()]) -> usize {
+        match self.column_size {
+            FIXED_COLUMNS => self.column_factor,
+            size => sizes[size as usize] as usize * self.column_factor,
+        }
+    }
+}
+
+struct OutOfMemory;
+
 /// Length-range options from mjLROpt (mjmodel.h).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LROpt {
@@ -976,6 +1020,23 @@ macro_rules! define_model {
         /// The first 84 MJMODEL_SIZES are the arguments to mj_makeModel.
         pub const CONSTRUCTION_SIZES: usize = 84;
 
+        /// The index of each size in MODEL_SIZES, by field name.
+        pub struct SizeIndex {
+            $(pub $size: u8,)*
+        }
+        pub const SIZE_INDEX: SizeIndex = {
+            let mut next = 0;
+            SizeIndex { $($size: { next += 1; next - 1 },)* }
+        };
+
+        const MODEL_ARRAYS: [ArrayLayout; MODEL_POINTERS] = [$({
+            let (column_size, column_factor) = column_layout!($($nc)+);
+            ArrayLayout {
+                name: stringify!($name), rows: SIZE_INDEX.$nr, column_size, column_factor,
+                type_size: std::mem::size_of::<$ty>(),
+            }
+        },)*];
+
         #[derive(Clone, Debug, PartialEq)]
         pub struct Model {
             $(pub $size: usize,)*
@@ -999,6 +1060,13 @@ macro_rules! define_model {
 
             pub(crate) fn sizes(&self) -> [i64; MODEL_SIZES.len()] {
                 [$(self.$size as i64,)*]
+            }
+
+            /// Gives every array its zeroed elements; `counts` is in MODEL_ARRAYS order.
+            fn allocate_arrays(&mut self, counts: &[usize; MODEL_POINTERS]) -> Result<(), OutOfMemory> {
+                let mut counts = counts.iter();
+                $(allocate_zeroed(&mut self.$name, &mut counts)?;)*
+                Ok(())
             }
         }
 
@@ -1052,11 +1120,14 @@ macro_rules! define_model {
             // alignment padding (63); each later array includes SKIP(offset).
             let mut offset = 0_usize;
             m.nbuffer = 63;
-            $(safe_add_to_buffer_size(
-                &mut offset, &mut m.nbuffer, std::mem::size_of::<$ty>(),
-                m.$nr, columns!(m; $($nc)+), stringify!($name),
-            )?;)*
-            $(m.$name = zeroed(m.$nr * columns!(m; $($nc)+))?;)*
+            let sizes = m.sizes();
+            let mut counts = [0_usize; MODEL_POINTERS];
+            for (array, count) in MODEL_ARRAYS.iter().zip(&mut counts) {
+                let (rows, columns) = (sizes[array.rows as usize] as usize, array.columns(&sizes));
+                safe_add_to_buffer_size(&mut offset, &mut m.nbuffer, array.type_size, rows, columns, array.name)?;
+                *count = rows * columns;
+            }
+            m.allocate_arrays(&counts).map_err(|OutOfMemory| "could not allocate the model buffer".to_string())?;
             Ok(m)
         }
     };
@@ -1080,11 +1151,12 @@ fn safe_add_to_buffer_size(
     Ok(())
 }
 
-fn zeroed<T: Default + Clone>(len: usize) -> Result<Vec<T>, String> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|_| "could not allocate the model buffer".to_string())?;
+#[inline(never)]
+fn allocate_zeroed<T: Default + Clone>(values: &mut Vec<T>, counts: &mut std::slice::Iter<'_, usize>) -> Result<(), OutOfMemory> {
+    let len = *counts.next().expect("a count for every array");
+    values.try_reserve_exact(len).map_err(|_| OutOfMemory)?;
     values.resize(len, T::default());
-    Ok(values)
+    Ok(())
 }
 
 pub fn enabled(m: &Model, flag: i32) -> bool {
@@ -1130,4 +1202,35 @@ pub fn check_supported(m: &Model) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! check_layout {
+        (($m:ident) sizes { $($size:ident,)* } arrays { $($name:ident: $ty:ident [$nr:ident, $($nc:tt)+],)* }) => {
+            assert_eq!(MODEL_SIZES[SIZE_INDEX.nnames_map as usize], "nnames_map");
+            $(assert_eq!(MODEL_SIZES[SIZE_INDEX.$size as usize], stringify!($size));)*
+            let mut nbuffer = 63;
+            $(let count = $m.$nr * columns!($m; $($nc)+);
+            assert_eq!($m.$name.len(), count, stringify!($name));
+            nbuffer += count * std::mem::size_of::<$ty>() + (64 - (nbuffer - 63) % 64) % 64;)*
+            assert_eq!($m.nbuffer, nbuffer);
+        };
+    }
+
+    #[test]
+    fn every_array_has_its_own_rows_and_columns() {
+        let sizes: Vec<i64> = (0..MODEL_SIZES.len() as i64).map(|i| i % 11 + 1).collect();
+        let m = make_model(&sizes).unwrap();
+        model_fields!(check_layout(m));
+    }
+
+    #[test]
+    fn an_oversized_array_is_refused_by_name() {
+        let mut sizes = vec![1_i64; MODEL_SIZES.len()];
+        sizes[SIZE_INDEX.ntexdata as usize] = i64::MAX;
+        assert_eq!(make_model(&sizes).unwrap_err(), "Invalid model: tex_data too large.");
+    }
 }

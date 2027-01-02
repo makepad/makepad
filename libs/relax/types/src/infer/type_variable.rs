@@ -111,20 +111,27 @@ impl TypeVariableTable<'_> {
         root
     }
 
-    pub fn probe(&mut self, vid: u32) -> TypeVariableValue {
+    #[inline]
+    pub(super) fn probe_root(&mut self, vid: u32) -> (u32, TypeVariableValue) {
+        let entry = self.storage.eq_relations[vid as usize];
+        if entry.parent == vid { return (vid, entry.value); }
         let root = self.root_var(vid);
-        self.storage.eq_relations[root as usize].value
+        (root, self.storage.eq_relations[root as usize].value)
+    }
+
+    pub fn probe(&mut self, vid: u32) -> TypeVariableValue {
+        self.probe_root(vid).1
     }
 
     /// type_variable.rs:184,357: equality roots prefer the smaller TyVid;
     /// equality also joins the independent subtype component.
     pub fn equate(&mut self, a: u32, b: u32) {
         self.storage.mutations += 1;
-        let a = self.root_var(a);
-        let b = self.root_var(b);
+        let (a, av) = self.probe_root(a);
+        let (b, bv) = self.probe_root(b);
         if a == b { return; }
-        assert!(self.probe(a).known().is_none() && self.probe(b).known().is_none());
-        let value = self.probe(a).unify_values(self.probe(b));
+        assert!(av.known().is_none() && bv.known().is_none());
+        let value = av.unify_values(bv);
         let root = a.min(b);
         let child = a.max(b);
         self.log(UndoLog::EqRelation(root, self.storage.eq_relations[root as usize]));
@@ -153,8 +160,8 @@ impl TypeVariableTable<'_> {
 
     pub fn instantiate(&mut self, vid: u32, ty: TyId) {
         self.storage.mutations += 1;
-        let root = self.root_var(vid);
-        assert!(self.probe(root).known().is_none());
+        let (root, value) = self.probe_root(vid);
+        assert!(value.known().is_none());
         self.log(UndoLog::EqRelation(root, self.storage.eq_relations[root as usize]));
         self.storage.eq_relations[root as usize].value = TypeVariableValue::Known { value: ty };
     }

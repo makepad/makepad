@@ -1,18 +1,17 @@
 //! Midgard AArch64-48-bit LPAE (4-level, 4 KiB pages) GPU MMU for `AS0..AS7`.
 //!
-//! ## Mali LPAE vs CPU ARMv8 Stage-1 PTE Format
+//! ## Page table entries (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 2.4)
 //!
-//! Mali Midgard GPUs (`ARM_MALI_LPAE`) walk 4-level 4 KiB page tables (9 bits per level:
+//! The GPU walks 4-level 4 KiB page tables (9 bits per level:
 //! L0 `[47:39]`, L1 `[38:30]`, L2 `[29:21]`, L3 `[20:12]`, offset `[11:0]`):
 //!
 //! - **Level 0..2 table entry:** `(next_table_pa & 0x0000_FFFF_FFFF_F000) | 0x3`
 //! - **Level 3 page entry (Mali LPAE):**
 //!   - `[1:0]`   = `0b01` (valid L3 page entry)
 //!   - `[4:2]`   = `attr_idx` (`0..=7`, selects byte `attr_idx` of `AS_MEMATTR`)
-//!   - `[6]`     = `READ_ENABLE` (`1 << 6`) — **NOTE:** Mali LPAE uses Stage-2-like independent
-//!                 Read (bit 6) and Write (bit 7) enable bits (`0b11 << 6 = 0xC0` for R/W,
-//!                 `0b01 << 6 = 0x40` for R/O), unlike CPU Stage-1 where `0b11 << 6` is R/O!
-//!   - `[7]`     = `WRITE_ENABLE` (`1 << 7`)
+//!   - `[6]`     = read enable. Read and write have a bit each, unlike CPU stage 1, where
+//!                 `0b11 << 6` means read-only.
+//!   - `[7]`     = write enable
 //!   - `[9:8]`   = shareability (`0b00` None, `0b10` Outer, `0b11` Inner)
 //!   - `[10]`    = `AF` (Access Flag = `1 << 10`, set for ARM LPAE compatibility)
 //!   - `[47:12]` = physical page address (`pa & !0xFFF`, 40-bit PA on Mali-T860)
@@ -92,10 +91,9 @@ impl PagePool {
     }
 }
 
-/// Valid L0..L2 table descriptor tag bits (`ENTRY_IS_PTE = 0b11`).
+/// Entry type of levels 0 to 2: next table.
 pub const PTE_TYPE_TABLE: u64 = 0x3;
-/// Valid L3 leaf ATE descriptor tag bits (`ENTRY_IS_ATE = 0b01` on ARM Mali Midgard LPAE;
-/// unlike CPU Stage-1 where L3 is `0b11`, putting `0b11` at L3 triggers `0xC3` L3 translation fault).
+/// Entry type of a level-3 page. Type 3, which a CPU uses there, gives fault `0xC3`.
 pub const PTE_TYPE_PAGE: u64 = 0x1;
 /// Mali LPAE Read permission bit (`bit 6`).
 pub const PTE_AP_READ: u64 = 1 << 6;
@@ -121,13 +119,13 @@ pub struct MapFlags {
     pub read: bool,
     pub write: bool,
     pub exec: bool,
-    /// Index `0..=7` into `AS_MEMATTR` (`0` = Normal-NC `0x48`, `1` = Normal-WB `0x88`).
+    /// Index `0..=7` into `AS_MEMATTR` (`0` = non-cacheable `0x44`, `1` = Normal-WB `0x88`).
     pub attr_idx: u8,
     pub shareability: Shareability,
 }
 
 impl MapFlags {
-    /// Read/Write, Execute-Never, Normal-NC (`AS_MEMATTR[0] = 0x48`, CPU-coherent DMA32).
+    /// Read/Write, Execute-Never, non-cacheable (`AS_MEMATTR[0] = 0x44`, CPU-coherent DMA32).
     pub const DMA_RW: Self = Self {
         read: true,
         write: true,
@@ -136,7 +134,7 @@ impl MapFlags {
         shareability: Shareability::Inner,
     };
 
-    /// Read-Only, Execute-Never, Normal-NC (`AS_MEMATTR[0] = 0x48`).
+    /// Read-Only, Execute-Never, non-cacheable (`AS_MEMATTR[0] = 0x44`).
     pub const DMA_RO: Self = Self {
         read: true,
         write: false,

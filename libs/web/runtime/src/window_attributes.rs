@@ -249,8 +249,10 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
     let get = each!(get_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
     let set = each!(set_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
     let worker = h.config.worker_scope.is_some();
+    let target = if worker { h.bootstrap_root_proto("WorkerGlobalScope") } else { window };
     for (i, (name, kind)) in VALUES.into_iter().enumerate() {
-        if worker && name != "performance" { continue; }
+        if worker && !matches!(name, "self" | "origin" | "navigator" | "isSecureContext" | "crossOriginIsolated" | "performance") { continue; }
+        let kind = if worker && name == "self" { Kind::Readonly } else { kind };
         let key = vm.atoms.intern(name);
         let held = match vm.get_own(window, key) {
             Some((SlotValue::Data(v), _)) => v,
@@ -261,8 +263,9 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
         };
         vm.define_value(window, h.window_slots.0[i], held, PropFlags::DEFAULT);
         let setter = matches!(kind, Kind::Replaceable | Kind::Text).then_some(set[i]);
-        define(vm, window, name, kind, get[i], setter);
-        if name == "navigator" {
+        if worker { vm.delete_own(window, key); }
+        define(vm, target, name, kind, get[i], setter);
+        if !worker && name == "navigator" {
             // The legacy alias reads the same Navigator, but only the alias is replaceable.
             define(vm, window, "clientInformation", Kind::Replaceable, get[i], Some(|cx, t, a| {
                 let window = receiver(cx, t, true)?;
@@ -270,6 +273,20 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
             }));
         }
     }
+    // Keep the engine's microtask queue and validate the WebIDL receiver first.
+    let key = vm.atoms.intern("queueMicrotask");
+    vm.delete_own(window, key);
+    crate::js_host::method(vm, target, "queueMicrotask", 1, |cx, t, a| {
+        receiver(cx, t, true)?;
+        let callback = arg(a, 0);
+        if !cx.vm.is_callable(callback) { return Err(cx.vm.type_error("Expected a microtask callback")); }
+        let (enqueue, job) = with_host(cx, |vm, h| {
+            let i = h.realm_intrinsics(vm);
+            let job = vm.alloc_bound_fn(Some(vm.realm.function_proto), i.run_microtask, callback, Vec::new());
+            Ok((i.queue_microtask, job))
+        })?;
+        cx.call(JsValue::from_obj(enqueue), JsValue::UNDEFINED, &[JsValue::from_obj(job)])
+    });
     if worker { return; }
     let get = each!(get_metric, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
     let set = each!(set_metric, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
@@ -278,14 +295,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
     }
     define(vm, window, "length", Kind::Replaceable, get_length, Some(set_length));
     define(vm, window, "name", Kind::Text, get_name, Some(set_name));
-    // Keep the engine's microtask queue and validate the WebIDL receiver first.
-    let key = vm.atoms.intern("queueMicrotask");
-    vm.delete_own(window, key);
-    crate::js_host::method(vm, window, "queueMicrotask", 1, |cx, t, a| {
-        receiver(cx, t, true)?;
-        let enqueue = with_host(cx, |vm, h| Ok(h.realm_intrinsics(vm).queue_microtask))?;
-        cx.call(JsValue::from_obj(enqueue), JsValue::UNDEFINED, a)
-    });
     // A window `window.open` made has a `closed` of its own.
     let closed = vm.atoms.intern("closed");
     if vm.get_own(window, closed).is_none() {

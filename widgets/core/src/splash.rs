@@ -888,7 +888,7 @@ impl Widget for Splash {
             return;
         }
         let mark = SplashDispatchMark::new(cx);
-        // A panicking child's capture_actions can drop the buffer it swapped out.
+        // Set apart, so that a child that panics loses its own actions alone.
         let pending = (!cx.new_actions.is_empty()).then(|| std::mem::take(&mut cx.new_actions));
         let mut stopped = None;
         let ok = crate::widget_async::contain_isolate_panic("widget event", || {

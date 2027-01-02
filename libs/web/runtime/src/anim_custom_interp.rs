@@ -81,8 +81,8 @@ pub(crate) fn apply_kf_custom_props(
             match substitute_keyframe_custom(&d.value, props, &tainted, &attr) {
                 Some((val, t)) => {
                     set_custom_layered(props, &d.name, Some(Arc::new(val.clone())));
-                    if t && !tainted.contains(&d.name) { tainted.push(d.name.clone()); }
-                    resolved.push((d.name.clone(), val, t));
+                    if t && !tainted.iter().any(|name| d.name == *name) { tainted.push(d.name.to_string()); }
+                    resolved.push((d.name.to_string(), val, t));
                 }
                 None => set_custom_layered(props, &d.name, None),
             }
@@ -364,7 +364,7 @@ pub(crate) fn recompute_animated_custom_vars_tainted(
         let mut tainted = Vec::new();
         for (name, value, t) in changed.remove(&node).unwrap_or_default() {
             if t { tainted.push(name.clone()); }
-            inline.push(Declaration { name, value, raw: None, important: false });
+            inline.push(Declaration { name: name.into(), value, raw: None, important: false });
         }
         let parent = dom.parent(node).and_then(|p| out.elements.get(&p));
         let mut fresh = engine.compute_style_with_custom_taint(DomElement::new(dom, node), parent, &inline, vp, &tainted);
@@ -583,7 +583,7 @@ pub(crate) fn resolve_keyframe_revert(dom: &Dom, node: NodeId, engine: &StyleEng
             for name in makepad_web_css::cssom::listed_longhands("all").unwrap() {
                 let value = ua_value(name);
                 if !value.is_empty() {
-                    decls.push(Declaration { raw: None, value: tokenize(&value), name: name.to_owned(), important });
+                    decls.push(Declaration { raw: None, value: tokenize(&value), name: name.into(), important });
                 }
             }
         } else {

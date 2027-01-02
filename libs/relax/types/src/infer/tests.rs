@@ -288,6 +288,8 @@ fn generalization_rejects_unnameable_type_and_const_placeholders() {
     let p = tcx.tys.intern(TyKind::Placeholder(PlaceholderType { universe, bound: BoundVar(0) }));
     assert!(infcx.at(&prog, Default::default()).eq(ty, p).is_err());
     let p = tcx.tys.intern_const(ConstKind::Placeholder(PlaceholderConst { universe, bound: BoundConst { var: BoundVar(0) } }));
+    let array = tcx.tys.mk_array(tcx.tys.u8_, p);
+    assert!(infcx.at(&prog, Default::default()).eq(ty, array).is_err());
     infcx.probe(|_| {
         let mut relation = SolverRelating::new(&infcx, &prog, V::Inv, Default::default());
         assert!(relation.consts(ct, p).is_err());

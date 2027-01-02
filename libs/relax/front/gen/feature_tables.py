@@ -3,7 +3,7 @@
 
     python3 feature_tables.py <rust-src>/compiler/rustc_feature/src > ../src/feature_tables.rs
 
-Sources: unstable.rs (ACTIVE lang features), accepted.rs, removed.rs, builtin_attrs.rs
+Sources: unstable.rs (ACTIVE lang features), removed.rs, builtin_attrs.rs
 (BUILTIN_ATTRIBUTES: the gated entries and GATED_CFGS).
 """
 import re, sys
@@ -70,7 +70,6 @@ def lit(s):
 
 
 unstable = feats(read("unstable.rs"), "unstable") + feats(read("unstable.rs"), "incomplete") + feats(read("unstable.rs"), "internal")
-accepted = feats(read("accepted.rs"), "accepted")
 removed = feats(read("removed.rs"), "removed")
 
 battr = read("builtin_attrs.rs")
@@ -108,10 +107,6 @@ o.append("")
 o.append("/// ACTIVE lang features (unstable.rs), by name.")
 o.append("pub static UNSTABLE: &[&str] = &[")
 for n, _ in unstable: o.append("    %s," % rs(n))
-o.append("];\n")
-o.append("/// ACCEPTED lang features (accepted.rs): name, stable since.")
-o.append("pub static ACCEPTED: &[(&str, &str)] = &[")
-for n, v in accepted: o.append("    (%s, %s)," % (rs(n), rs(v)))
 o.append("];\n")
 o.append("/// REMOVED lang features (removed.rs): name.")
 o.append("pub static REMOVED: &[&str] = &[")

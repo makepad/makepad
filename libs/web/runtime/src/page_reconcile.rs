@@ -13,7 +13,7 @@ use super::Page;
 use crate::fetch_worker::{ResourceFetchOverride, ResourceKind, ResourceOverrideKey};
 use crate::js_host::{HostAction, WebHost};
 use crate::shadow_js::{ShadowSheet, ShadowSheetSource};
-use crate::tree_build::{CssTraits, SheetSlot, Sheets};
+use crate::tree_build::{CssTraits, SheetSlot};
 use crate::RuntimeEvent;
 use makepad_web_css::{parse_media_query_list, tokenizer::tokenize, CssRule, MediaRule, ScopeRule, SelectorList, Stylesheet};
 use makepad_web_dom::{Dom, DomDirtyDelta, DomDirtyFlags, Namespace, NodeId};
@@ -82,13 +82,19 @@ pub(crate) struct ExternalSheet {
 }
 
 impl ExternalSheet {
+    pub(crate) fn new(text: String, base: Url) -> Arc<Self> {
+        let parsed = ParsedSheet::new(&text, Some(&base));
+        Arc::new(Self { text, base, parsed })
+    }
+
     pub(super) fn custom_urls(&self) -> &HashSet<String> { &self.parsed.custom_urls }
 }
 
 impl Page {
     pub(crate) fn cache_stylesheet(&mut self, key: String, text: String, base: Url) {
-        let parsed = ParsedSheet::new(&text, Some(&base));
-        self.sheet_cache.insert(key, ExternalSheet { text, base, parsed });
+        if !self.sheet_cache.get(&key).is_some_and(|s| s.text == text && s.base == base) {
+            self.sheet_cache.insert(key, ExternalSheet::new(text, base));
+        }
         self.sheets_changed = true;
     }
 }
@@ -156,6 +162,50 @@ fn owner_scope_selector(path: &[i32]) -> makepad_web_css::SelectorList {
 
 fn rel_has(e: &makepad_web_dom::ElementData, token: &str) -> bool {
     e.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(token)))
+}
+
+impl WebHost {
+    pub(crate) fn requests_render_block(&self, n: NodeId) -> bool {
+        self.page.dom.get_attr(n, "blocking").is_some_and(|tokens| tokens.split_ascii_whitespace().any(|t| t == "render"))
+    }
+
+    pub(crate) fn block_render_for_script(&mut self, n: NodeId, doc: NodeId) {
+        if doc == self.page.doc && self.requests_render_block(n) && !crate::frames::body_exists(&self.page.dom, doc) {
+            self.page.render_scripts.insert(n);
+        }
+    }
+
+    fn expected_fragment(&self, link: NodeId) -> Option<String> {
+        let el = self.page.dom.element_data(link)?;
+        if !el.is_html("link") || !rel_has(el, "expect") || !self.requests_render_block(link)
+            || !crate::media_js::sheet_media_matches(self, link) { return None; }
+        let url = Url::parse_with_base(el.attr("href")?, &self.page.base).ok()?;
+        if !url.eq_excluding_fragment(&self.page.url) { return None; }
+        Some(url.fragment()?.to_owned())
+    }
+
+    /// Snapshot the internal resource links before running the first body
+    /// script. ID changes after a target has been parsed cannot re-block it.
+    pub(crate) fn update_render_expectations(&mut self) {
+        let page = &self.page;
+        if page.expected_elements.is_none() {
+            if !crate::frames::body_exists(&page.dom, page.doc) { return; }
+            let head = page.dom.document_element(page.doc).and_then(|html| page.dom.children(html)
+                .find(|&n| page.dom.is_element(n, Namespace::Html, "head")));
+            let links = head.into_iter().flat_map(|head| page.dom.descendants(head))
+                .filter_map(|n| Some((n, self.expected_fragment(n)?))).collect();
+            self.page.expected_elements = Some(links);
+        }
+        let Some(mut links) = self.page.expected_elements.take() else { return };
+        links.retain(|(n, fragment)| {
+            if !self.page.dom.is_connected(self.page.doc, *n)
+                || self.expected_fragment(*n).as_ref() != Some(fragment) { return false; }
+            self.fragment_target(self.page.doc, fragment).is_none_or(|target| {
+                self.page.parser.as_ref().is_some_and(|p| p.is_open_element(target))
+            })
+        });
+        self.page.expected_elements = Some(links);
+    }
 }
 
 /// A style sheet source in document order; a `<link>` keeps its raw `href`
@@ -314,6 +364,27 @@ fn touched_shadow_trees(dom: &Dom, delta: &DomDirtyDelta) -> Option<Vec<NodeId>>
     Some(trees)
 }
 
+/// Whether the engine that indexed one of two sheets holds the other's rules. A sheet loaded again
+/// is the parsed one it was; one with imports or implicit scopes was expanded anew.
+fn same_sheet(a: &Arc<Stylesheet>, b: &Arc<Stylesheet>) -> bool { Arc::ptr_eq(a, b) || a == b }
+
+fn same_slot(a: &SheetSlot, b: &SheetSlot) -> bool {
+    a.origin == b.origin && a.media == b.media && a.base == b.base && match (&a.sheet, &b.sheet) {
+        (Some(a), Some(b)) => same_sheet(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// What a reconciliation found out about the sheets besides the document's own list.
+#[derive(Default)]
+struct SheetChanges {
+    /// The document's engine is stale whatever its sheets are: it is a new one, or on another base.
+    engine: bool,
+    /// The shadow trees that came, went or changed with sheets to load.
+    trees: HashSet<NodeId>,
+}
+
 impl WebHost {
     /// Marks the DOM reconciled after a change the caller restyles or patches itself
     /// (a pseudo-state or a form value), draining its dirty flags and elements so they
@@ -339,8 +410,10 @@ impl WebHost {
         let flipped = self.styles.sync_auto_contents(&self.page.pictures.remembered, self.dirty.layout_pending());
         let generation = self.page.dom.generation();
         let shadow_sheets_changed = std::mem::take(&mut self.shadow.shadow_sheets_changed);
+        let mut changes = SheetChanges::default();
         if self.page.generation != Some(generation) || shadow_sheets_changed {
             let initial = self.page.generation.replace(generation).is_none();
+            changes.engine = initial;
             // With no restyle queued, every element snapshot of an earlier cycle was restyled
             // in full since (its queue dropped): they are stale.
             if !self.attr_restyle_queued() {
@@ -370,18 +443,24 @@ impl WebHost {
                 for node in styled {
                     if let Some(css) = page.dom.get_attr(node, "style") { page.traits.scan(css); }
                 }
-                self.reconcile_shadow_hosts(hosts, delta.shadow_detached, &mut pictures);
+                changes.trees = self.reconcile_shadow_hosts(hosts, delta.shadow_detached, &mut pictures);
                 self.reconcile_pictures(pictures);
                 if flags.contains(DomDirtyFlags::TREE) && self.scope_paths_moved() {
                     self.page.sheets_changed = true;
                 }
             } else {
-                self.reconcile_walk(initial, flags);
+                self.reconcile_walk(initial, flags, &mut changes);
             }
             if !had_font_units && self.page.traits.font_units {
                 self.sync_font_unit_table();
             }
             self.queue_changes(flags, delta);
+            // A script can satisfy a pending expectation and write another
+            // blocking script in one turn, before the parser steps again.
+            if !self.page.parser_sheet_turn && self.page.parser.is_some()
+                && self.page.expected_elements.as_ref().is_some_and(|links| !links.is_empty()) {
+                self.update_render_expectations();
+            }
         }
         // With the DOM's own changes queued, only the contents that show or skip are restyled.
         if !flipped.is_empty() && !self.dirty.style && !self.dirty.engine && !self.page.sheets_changed
@@ -392,16 +471,38 @@ impl WebHost {
         self.check_meta_refresh();
         let reload = std::mem::take(&mut self.page.sheets_changed);
         if reload {
-            self.fonts.css_viewport = None;
-            self.page.sheets = Sheets::default();
+            // Load every sheet again, from its parsed rules, and compare what the engine has
+            // indexed. A change past that, or in a shadow tree, leaves the engine as it is.
+            let before = std::mem::take(&mut self.page.sheets);
             self.page.scope_roots.clear();
-            self.page.sheet_url_referrers.clear();
-            self.drop_element_snapshots();
-            self.dirty.engine = true;
+            self.page.sheet_url_referrers = Default::default();
+            let engine_dirty = std::mem::take(&mut self.dirty.engine);
+            let (indexed, specs) = (self.page.indexed_roots.min(before.roots.len()), self.page.sheet_specs.len());
+            self.load_document_sheets(indexed.min(specs));
+            let now = &self.page.sheets;
+            // Adopted rules follow the document's: nothing can be appended in front of them.
+            let kept = !changes.engine && now.roots.len() == indexed
+                && (specs == indexed || self.shadow.document_adopted.is_empty())
+                && now.roots.iter().zip(&before.roots).all(|(&a, &b)| same_slot(&now.slots[a], &before.slots[b]));
+            if !kept || before.roots.len() > indexed { self.fonts.css_viewport = None; }
+            if !kept { self.drop_element_snapshots(); }
+            self.dirty.engine = engine_dirty || !kept;
         }
         // The retained slots are an exact prefix. Reconciliation may run several
         // times before the next style update indexes the accumulated tail.
-        for i in self.page.sheets.roots.len()..self.page.sheet_specs.len() {
+        self.load_document_sheets(self.page.sheet_specs.len());
+        if reload {
+            self.load_shadow_sheets(None);
+            // A new engine has the style update do this.
+            if !self.dirty.engine && self.sync_registered_urls() { self.reconcile_dom(); }
+        } else if !changes.trees.is_empty() {
+            self.load_shadow_sheets(Some(changes.trees));
+        }
+    }
+
+    /// Fills the document's roots up to `count` from its sheet specs.
+    fn load_document_sheets(&mut self, count: usize) {
+        for i in self.page.sheets.roots.len()..count {
             let spec = self.page.sheet_specs[i].clone();
             let media = spec.media.map(|m| parse_media_query_list(&tokenize(&m)));
             let slot = self.page.sheets.add(None, media, self.page.base.clone(), spec.origin);
@@ -411,7 +512,6 @@ impl WebHost {
                 self.page.sheets.slots[slot].base = base;
             }
         }
-        if reload { self.load_shadow_sheets(); }
     }
 
     /// Queues the changes of the document in view for an incremental restyle, or asks for a full
@@ -585,11 +685,20 @@ impl WebHost {
     }
 
     /// The sheets of the shadow trees that load any: `<link>`s and `@import`s, expanded as the
-    /// document's are. Each takes a slot that is no root of the document's.
-    fn load_shadow_sheets(&mut self) {
-        let mut loaded = HashMap::new();
-        for (root, specs) in self.shadow.linked_specs.clone() {
+    /// document's are. Each takes a slot that is no root of the document's. Looks at `trees`
+    /// (`None`: at all); those whose sheets come out as they were keep their engines.
+    fn load_shadow_sheets(&mut self, trees: Option<HashSet<NodeId>>) {
+        let mut loaded: HashMap<NodeId, Vec<Arc<Stylesheet>>> = HashMap::new();
+        let looks_at = |root: &NodeId| trees.as_ref().is_none_or(|trees| trees.contains(root));
+        // The faces of a tree are its own: they change nothing in the document's engine.
+        let engine_dirty = self.dirty.engine;
+        let specs: Vec<_> = self.shadow.linked_specs.iter().filter(|(root, _)| looks_at(root))
+            .map(|(&root, specs)| (root, specs.clone())).collect();
+        if let Some(trees) = &trees { self.page.sheet_url_referrers.drop_trees(trees.iter()); }
+        for (root, specs) in specs {
             let mut sheets = Vec::new();
+            // The sheets name their URLs in an empty table, which is then the tree's.
+            let document_referrers = std::mem::take(&mut self.page.sheet_url_referrers.document);
             for spec in specs {
                 if self.sheet_off(spec.owner) { continue; }
                 let source = match spec.source {
@@ -599,10 +708,13 @@ impl WebHost {
                     }
                     ShadowSheetSource::Link(url) => match Url::parse(&url) { Ok(url) => Source::Link(url), Err(_) => continue },
                 };
-                let slot = self.page.sheets.slots.len();
+                let (slot, requested) = (self.page.sheets.slots.len(), self.page.requested_css.len());
                 self.page.sheets.slots.push(SheetSlot { base: self.page.base.clone(), sheet: None, media: None,
                     imports: Vec::new(), origin: Some(spec.owner) });
-                let Some((mut sheet, _)) = self.load_sheet(slot, 0, source, None, &mut HashSet::new()) else { continue };
+                let sheet = self.load_sheet(slot, 0, source, None, &mut HashSet::new());
+                // Only a request that is on its way still needs the slot.
+                if self.page.requested_css.len() == requested { self.page.sheets.slots.pop(); }
+                let Some((mut sheet, _)) = sheet else { continue };
                 if let Some(media) = spec.media {
                     self.page.traits.viewport = true;
                     let rules = &mut Arc::make_mut(&mut sheet).rules;
@@ -612,8 +724,16 @@ impl WebHost {
                 sheets.push(sheet);
             }
             loaded.insert(root, sheets);
+            let own = std::mem::replace(&mut self.page.sheet_url_referrers.document, document_referrers);
+            self.page.sheet_url_referrers.add_tree(root, own);
         }
-        self.shadow.set_linked_sheets(loaded);
+        self.dirty.engine = engine_dirty;
+        let linked = &mut self.shadow.linked_sheets;
+        let kept: HashMap<_, _> = linked.extract_if(|root, old| !looks_at(root) || loaded.get(root)
+            .is_some_and(|new| new.len() == old.len() && new.iter().zip(&*old).all(|(a, b)| same_sheet(a, b)))).collect();
+        loaded.retain(|root, _| !kept.contains_key(root));
+        if !loaded.is_empty() || !linked.is_empty() { self.shadow.set_linked_sheets(loaded); }
+        self.shadow.linked_sheets.extend(kept);
     }
 
     /// Once parsing finishes, scans `<meta http-equiv=refresh>` once without forcing
@@ -640,7 +760,7 @@ impl WebHost {
         page.scope_roots.iter().any(|(node, path)| owner_scope_path(&page.dom, *node) != *path)
     }
 
-    fn reconcile_walk(&mut self, initial: bool, flags: DomDirtyFlags) {
+    fn reconcile_walk(&mut self, initial: bool, flags: DomDirtyFlags, changes: &mut SheetChanges) {
         let has_shadows = self.shadow.shadow_style_sources.get(&self.page.doc).is_some_and(|trees| !trees.is_empty());
         let want_meta = initial || flags.contains(DomDirtyFlags::META_HEAD);
         let want_sheets = initial || flags.intersects(DomDirtyFlags::STYLE_SHEET | DomDirtyFlags::META_HEAD);
@@ -675,6 +795,7 @@ impl WebHost {
             let page = &mut self.page;
             if base != page.base {
                 page.sheets_changed = true;
+                changes.engine = true;
                 page.inline_sheets.clear();
                 page.pictures.background_urls.clear();
             }
@@ -747,11 +868,9 @@ impl WebHost {
             let update_sheets = initial || want_sheets || flags.contains(DomDirtyFlags::SHADOW);
             let found = self.scan_shadow_trees(scan.shadow_roots, update_sheets, want_pics);
             if update_sheets {
-                if found.linked != self.shadow.linked_specs {
-                    self.shadow.linked_specs = found.linked;
-                    // Their slots go with the document's, so both load again.
-                    self.page.sheets_changed = true;
-                }
+                let old = std::mem::replace(&mut self.shadow.linked_specs, found.linked);
+                let linked = &self.shadow.linked_specs;
+                changes.trees.extend(old.keys().chain(linked.keys()).filter(|root| old.get(root) != linked.get(root)));
                 self.shadow.set_style_sources(self.page.doc, found.sources);
             }
             for node in found.pics { self.register_picture(node, &mut images, &mut svg_nodes); }
@@ -966,27 +1085,29 @@ impl WebHost {
     /// Brings the tables up to date with the shadow trees that `hosts` have or had (see
     /// [`DomDirtyDelta::shadow_hosts`]) and those in them, as the walk would, and adds the pictures
     /// to look at again. Costs the trees that came or took other sheets. One that went costs a look
-    /// at each tree and picture in the tables, as it may have changed since.
-    fn reconcile_shadow_hosts(&mut self, hosts: Vec<NodeId>, shadow_detached: bool, pictures: &mut Vec<NodeId>) {
-        if hosts.is_empty() { return; }
+    /// at each tree and picture in the tables, as it may have changed since. Gives the trees whose
+    /// sheets are to load again.
+    fn reconcile_shadow_hosts(&mut self, hosts: Vec<NodeId>, shadow_detached: bool, pictures: &mut Vec<NodeId>) -> HashSet<NodeId> {
+        let mut reload = HashSet::new();
+        if hosts.is_empty() { return reload; }
         let (dom, doc) = (&self.page.dom, self.page.doc);
         let shown: Vec<NodeId> = hosts.iter().filter(|&&host| dom.composed_root(host) == doc)
             .filter_map(|&host| dom.shadow_root(host)).collect();
         let mut sources = self.shadow.shadow_style_sources.remove(&doc).unwrap_or_default();
-        let (trees, specs) = (sources.len(), self.shadow.linked_specs.len());
+        let trees = sources.len();
         if shown.len() < hosts.len() || shadow_detached {
             let gone = |n: NodeId| dom.composed_root(n) != doc;
             sources.retain(|&root, _| !gone(root));
-            self.shadow.linked_specs.retain(|&root, _| !gone(root));
+            reload.extend(self.shadow.linked_specs.extract_if(|&root, _| gone(root)).map(|(root, _)| root));
             let (images, svgs) = (&self.page.pictures.images, &self.page.inline_svg_nodes);
             pictures.extend(images.keys().chain(svgs).copied().filter(|&n| gone(n)));
         }
-        let (mut changed, mut reload) = (sources.len() != trees, self.shadow.linked_specs.len() != specs);
+        let mut changed = sources.len() != trees;
         let mut found = self.scan_shadow_trees(shown, true, true);
         for (root, texts) in found.sources {
             let linked = found.linked.remove(&root);
             if linked.as_ref() != self.shadow.linked_specs.get(&root) {
-                reload = true;
+                reload.insert(root);
                 match linked {
                     Some(specs) => self.shadow.linked_specs.insert(root, specs),
                     None => self.shadow.linked_specs.remove(&root),
@@ -996,10 +1117,20 @@ impl WebHost {
         }
         self.shadow.shadow_style_sources.insert(doc, sources);
         self.shadow.engines_dirty |= changed;
-        self.page.sheets_changed |= reload;
         pictures.extend(found.pics);
         for frame in found.frames {
             if self.frames.discovered.insert(frame) { self.actions.push(HostAction::FrameNavigate(frame)); }
+        }
+        reload
+    }
+
+    /// Links keep their own response even when a later fetch of their URL returns
+    /// different bytes. Imports and shadow trees use the document's shared table.
+    pub(crate) fn external_sheet(&self, owner: Option<NodeId>, key: &str) -> Option<&Arc<ExternalSheet>> {
+        if let Some(node) = owner.filter(|n| self.media.notified.get(n).is_some_and(|k| k == key)) {
+            self.media.linked_sheets.get(&node)
+        } else {
+            self.page.sheet_cache.get(key)
         }
     }
 
@@ -1008,6 +1139,7 @@ impl WebHost {
     fn load_sheet(&mut self, slot: usize, depth: u8, source: Source, fetch: Option<ResourceFetchOverride>,
         path: &mut HashSet<String>) -> Option<(Arc<Stylesheet>, Url)> {
         let mut path_entry = None;
+        let linked;
         let (cached, base) = match source {
             Source::Inline(css) => (&self.page.inline_sheets[&css], self.page.base.clone()),
             Source::Link(url) => {
@@ -1018,7 +1150,8 @@ impl WebHost {
                 // Referrers and request modifiers distinguish fetches, not import cycles.
                 let entry = url.to_string();
                 if !path.insert(entry.clone()) { return None; }
-                let Some(cached) = self.page.sheet_cache.get(&key) else {
+                let owner = self.page.sheets.slots[slot].origin.filter(|_| depth == 0);
+                let Some(cached) = self.external_sheet(owner, &key) else {
                     if self.page.requested_css.insert(key.clone()) {
                         self.request_sheet(SheetLoad { url, key: key.clone(), fetch, slot, depth });
                     }
@@ -1026,7 +1159,8 @@ impl WebHost {
                     return None;
                 };
                 path_entry = Some(entry);
-                (&cached.parsed, cached.base.clone())
+                linked = cached.clone();
+                (&linked.parsed, linked.base.clone())
             }
         };
         // Disabled sheets can still have outstanding import loads. Their URLs
@@ -1036,12 +1170,12 @@ impl WebHost {
         if active {
             self.page.traits.include(cached.traits);
             for (url, referrer) in &cached.referrers {
-                self.page.sheet_url_referrers.entry(url.clone()).or_insert_with(|| referrer.clone());
+                self.page.sheet_url_referrers.document.entry(url.clone()).or_insert_with(|| referrer.clone());
             }
         }
         let mut sheet = cached.sheet.clone();
         if cached.custom_urls.iter().any(|name| self.page.registered_urls.contains(name)) {
-            super::css_urls::rebase_sheet_urls(&mut Arc::make_mut(&mut sheet).rules, &base, &self.page.registered_urls, &mut self.page.sheet_url_referrers);
+            super::css_urls::rebase_sheet_urls(&mut Arc::make_mut(&mut sheet).rules, &base, &self.page.registered_urls, &mut self.page.sheet_url_referrers.document);
         }
         let bind = active && depth == 0 && (cached.scopes || cached.imports);
         // A new face can change the winning faces appended after the author rules.
@@ -1150,6 +1284,20 @@ impl WebHost {
         if let Some(next) = next { self.request_sheet(next); }
         key
     }
+
+    /// The load of `url` never became a request, so no answer will end it.
+    pub(crate) fn sheet_not_sent(&mut self, url: &str) {
+        self.finish_sheet_load(url);
+        self.release_loaded_slots();
+    }
+
+    /// Takes back the slots shadow trees made requests in, whether these failed or not. Slots go by
+    /// their place, so only once no request names one, and only those behind the document's.
+    pub(crate) fn release_loaded_slots(&mut self) {
+        if !self.page.sheet_inflight.is_empty() { return; }
+        let sheets = &mut self.page.sheets;
+        sheets.slots.truncate(sheets.roots.last().map_or(0, |&last| last + 1));
+    }
 }
 
 /// `@import url(...) scope(<start>) to (<end>)` (Cascade 6 §2.5): the imported style rules
@@ -1177,6 +1325,21 @@ mod tests {
             RuntimeEvent::Page(PageEvent::EvalResult { value, .. }) => Some(value),
             _ => None,
         }).unwrap_or_default()
+    }
+
+    /// Without a fetch worker no request is sent, so no answer ever ends the load.
+    #[test]
+    fn a_sheet_that_could_not_be_requested_is_not_in_flight() {
+        let config = RuntimeConfig { max_inflight_fetches: 0, ..Default::default() };
+        let mut page = PageSession::with_transport(Size::new(300., 200.), config, MockTransport::default());
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://page.test/".into(),
+            html: "<!doctype html><style>p{color:red}</style><link rel=stylesheet href=a.css><div id=host></div>".into() }, &mut FixedTextMeasurer);
+        let slots = page.host.page.sheets.slots.len();
+        eval(&mut page, "const root = host.attachShadow({mode: 'open'}); root.innerHTML = '<link rel=stylesheet href=b.css><link rel=stylesheet href=c.css>'; 0");
+        page.poll(&mut FixedTextMeasurer);
+        assert!(page.host.page.requested_css.iter().any(|url| url.ends_with("b.css")), "it was asked for");
+        assert!(page.host.page.sheet_inflight.is_empty() && page.host.page.sheet_queue.is_empty());
+        assert_eq!(page.host.page.sheets.slots.len(), slots);
     }
 
     #[test]
@@ -1413,7 +1576,7 @@ mod tests {
         "#), "25px,7px,25px");
         let p = &page.host.page;
         assert!(Arc::ptr_eq(&sheet, p.sheets.slots[1].sheet.as_ref().unwrap()));
-        assert_eq!(p.sheet_url_referrers["https://example.test/css/a.png"].to_string(), url.to_string());
+        assert_eq!(p.sheet_url_referrers.document["https://example.test/css/a.png"].to_string(), url.to_string());
     }
 
     #[test]
@@ -1585,5 +1748,135 @@ mod tests {
         }
         let (p, shadow) = (&page.host.page, &page.host.shadow);
         assert!(p.pictures.images.is_empty() && p.inline_svg_nodes.is_empty() && shadow.shadow_style_sources[&p.doc].is_empty());
+    }
+
+    /// A component's style put before the others, or beside an adopted sheet, changes the order of
+    /// the rules alone: every other sheet keeps the rules parsed for it.
+    #[test]
+    fn styles_put_in_front_reuse_every_parsed_sheet_and_keep_the_cascade() {
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), MockTransport::default());
+        let styles: String = (0..60).map(|i| format!("<style>p{{width:{}px}} .c{i}{{color:red}}</style>", 100 + i)).collect();
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
+            html: format!("<!doctype html><head>{styles}</head><p id=target></p>") }, &mut FixedTextMeasurer);
+        let parsed = |page: &PageSession| page.host.page.sheets.roots.iter()
+            .map(|&root| page.host.page.sheets.slots[root].sheet.clone().unwrap()).collect::<Vec<_>>();
+        let before = parsed(&page);
+        assert_eq!(eval(&mut page, "const width = () => getComputedStyle(target).width, add = (css, at) => { const s = document.createElement('style');
+            s.textContent = css; document.head.insertBefore(s, at); return width() }; width()"), "159px");
+        // First, in the middle and last, each against what the order says.
+        assert_eq!(eval(&mut page, "add('p{width:1px;height:9px}', document.head.firstChild) + getComputedStyle(target).height"), "159px9px");
+        assert_eq!(eval(&mut page, "add('p{width:2px;height:8px}', document.head.children[30]) + getComputedStyle(target).height"), "159px8px");
+        assert_eq!(eval(&mut page, "add('p{width:3px}', null)"), "3px");
+        let after = parsed(&page);
+        assert_eq!(after.len(), 63);
+        assert!(before.iter().all(|sheet| after.iter().any(|kept| Arc::ptr_eq(sheet, kept))), "no sheet is parsed again");
+        // Adopted sheets stay behind whatever the document adds.
+        assert_eq!(eval(&mut page, "const adopted = new CSSStyleSheet; adopted.replaceSync('p{width:4px}');
+            document.adoptedStyleSheets = [adopted]; [width(), add('p{width:5px}', null), add('p{width:6px}', document.head.firstChild)].join()"),
+            "4px,4px,4px");
+        assert_eq!(eval(&mut page, "document.adoptedStyleSheets = []; width()"), "5px");
+        let last = parsed(&page);
+        assert!(after.iter().all(|sheet| last.iter().any(|kept| Arc::ptr_eq(sheet, kept))));
+    }
+
+    /// Shadow trees that load sheets: one that comes, changes or goes leaves the engines of the
+    /// document and of the other trees alone.
+    #[test]
+    fn a_loading_shadow_tree_rebuilds_its_own_engine_only() {
+        let mut transport = MockTransport::default();
+        for (name, css) in [("a", "p{width:11px}"), ("b", "p{width:22px}"), ("late", "p{width:33px}")] {
+            let mut response = makepad_web_net::RawHttpResponse::new(200, css.as_bytes().to_vec());
+            response.headers.push(("Content-Type".into(), "text/css".into()));
+            transport.insert("GET", &makepad_web_net::Url::parse(&format!("https://example.test/{name}.css")).unwrap(), response);
+        }
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), transport);
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
+            html: "<!doctype html><style>p{width:7px} @font-face{font-family:f;src:local(f)}</style><p id=target></p><div id=one></div><div id=two></div>".into() },
+            &mut FixedTextMeasurer);
+        let idle = |page: &mut PageSession| { page.poll_until_idle(&mut FixedTextMeasurer, std::time::Duration::from_secs(2)); };
+        eval(&mut page, "const width = n => getComputedStyle(n.shadowRoot ? n.shadowRoot.querySelector('p') : n).width,
+            load = (host, name) => { (host.shadowRoot ?? host.attachShadow({mode:'open'})).innerHTML = `<link rel=stylesheet href=${name}.css><p></p>` };
+            load(one, 'a'); document.body.offsetHeight");
+        idle(&mut page);
+        assert_eq!(eval(&mut page, "[target, one].map(width).join()"), "7px,11px");
+        let builds = page.host.page.engine_builds;
+        let one = page.host.page.dom.get_element_by_id(page.host.page.doc, "one").and_then(|n| page.host.page.dom.shadow_root(n)).unwrap();
+        let sheet = page.host.shadow.linked_sheets[&one][0].clone();
+        let build = page.host.shadow.shadow_engines.build_of(&one);
+        eval(&mut page, "load(two, 'b'); document.body.offsetHeight");
+        idle(&mut page);
+        assert_eq!(eval(&mut page, "[target, one, two].map(width).join()"), "7px,11px,22px");
+        eval(&mut page, "load(two, 'late'); document.body.offsetHeight");
+        idle(&mut page);
+        assert_eq!(eval(&mut page, "[target, one, two].map(width).join()"), "7px,11px,33px");
+        assert_eq!(eval(&mut page, "two.shadowRoot.querySelector('link').remove(); two.style.width = '44px'; [target, one, two].map(width).join()"), "7px,11px,44px");
+        assert_eq!(page.host.page.engine_builds, builds, "the document's rules are what they were");
+        assert!(Arc::ptr_eq(&sheet, &page.host.shadow.linked_sheets[&one][0]));
+        assert!(Arc::ptr_eq(&build, &page.host.shadow.shadow_engines.build_of(&one)), "the other tree keeps its engine");
+        // The document's own changes still reach it.
+        assert_eq!(eval(&mut page, "document.querySelector('style').textContent = 'p{width:8px}'; [target, one].map(width).join()"), "8px,11px");
+        assert!(page.host.page.engine_builds > builds);
+    }
+
+    /// What a shadow tree's sheet gave the document goes with it: its faces, the referrer of its
+    /// URLs and its slot.
+    #[test]
+    fn a_shadow_sheet_that_goes_takes_its_faces_and_referrers_along() {
+        let mut transport = MockTransport::default();
+        let css = makepad_web_net::Url::parse("https://example.test/css/s.css").unwrap();
+        let mut response = makepad_web_net::RawHttpResponse::new(200,
+            b"@font-face{font-family:g;src:local(none)} p{width:11px} .unused{background:url(/i.png)}".to_vec());
+        response.headers.push(("Content-Type".into(), "text/css".into()));
+        transport.insert("GET", &css, response);
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), transport);
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
+            html: "<!doctype html><p id=target></p><div id=one></div><div id=two></div>".into() }, &mut FixedTextMeasurer);
+        let idle = |page: &mut PageSession| { page.poll_until_idle(&mut FixedTextMeasurer, std::time::Duration::from_secs(2)); };
+        eval(&mut page, "var faces = [], link = host => host.shadowRoot.querySelector('link'), width = host => getComputedStyle(host.shadowRoot.querySelector('p')).width,
+            load = host => { (host.shadowRoot ?? host.attachShadow({mode:'open'})).innerHTML = '<link rel=stylesheet href=/css/s.css><p></p>' },
+            left = () => document.fonts.size + ':' + faces.filter(f => document.fonts.has(f)).length;
+            load(one); load(two); document.body.offsetHeight");
+        idle(&mut page);
+        assert_eq!(eval(&mut page, "faces = [...document.fonts]; [width(one), width(two), left()].join()"), "11px,11px,2:2");
+        let referrer = |page: &PageSession| page.host.page.sheet_url_referrers.get("https://example.test/i.png").cloned();
+        assert_eq!(referrer(&page), Some(css.clone()));
+
+        // Its media changes over and over: each time the sheet loads again, in a slot it gives back.
+        let slots = page.host.page.sheets.slots.len();
+        for i in 0..50 {
+            let (media, width) = [("print", "284px"), ("all", "11px")][i % 2];
+            assert_eq!(eval(&mut page, &format!("link(one).media = '{media}'; width(one)")), width);
+        }
+        assert_eq!(page.host.page.sheets.slots.len(), slots);
+
+        // Nor do requests that fail keep theirs.
+        for i in 0..5 {
+            eval(&mut page, &format!("link(one).href = '/css/none{i}.css'; width(one)"));
+            idle(&mut page);
+        }
+        eval(&mut page, "link(one).href = '/css/s.css'; width(one)");
+        idle(&mut page);
+        assert!(page.host.page.sheets.slots.len() <= slots);
+
+        // Elements that go without a shadow tree cost no look at the referrers.
+        let (scans, walks) = (page.host.page.sheet_url_referrers.scans, page.host.reap_full_walks);
+        eval(&mut page, "document.body.insertAdjacentHTML('beforeend', '<i></i><i></i>'); document.querySelectorAll('i').length");
+        let nodes = page.host.page.dom.node_count();
+        eval(&mut page, "document.body.lastChild.remove(); document.body.lastChild.remove(); 0");
+        page.collect_garbage();
+        page.host.reap_detached_dom_force();
+        assert!(page.host.reap_full_walks > walks && page.host.page.dom.node_count() < nodes, "they were freed");
+        assert_eq!(page.host.page.sheet_url_referrers.scans, scans);
+
+        // The link goes, then the host of the other tree.
+        assert_eq!(eval(&mut page, "faces = [...document.fonts]; link(one).remove(); left()"), "1:1");
+        assert_eq!(referrer(&page), Some(css), "the other tree still names it");
+        assert_eq!(eval(&mut page, "two.remove(); left()"), "0:0");
+        assert_eq!(referrer(&page), None);
+        // The document asks for the same picture on its own account.
+        eval(&mut page, "target.style.background = 'url(/i.png)'; target.offsetWidth");
+        idle(&mut page);
+        let asked: Vec<_> = page.host.page.image_keys.keys().filter(|key| key.1 == "https://example.test/i.png").collect();
+        assert!(asked.len() == 1 && asked[0].3.is_empty(), "{asked:?}");
     }
 }

@@ -9,7 +9,7 @@ description = "BCM2712 PCIe and RP1 I/O drivers for MakepadOS"
 publish = false
 
 [dependencies]
-makepad-os-core = { path = "../../../core" }
+makepad-os-core = { path = "../../../core", features = ["alloc"] }
 
 [features]
 default = []

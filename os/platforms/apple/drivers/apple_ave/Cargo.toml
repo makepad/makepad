@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "MakepadOS source driver: Apple Silicon AVE hardware H.264/H.265 video encoder (ADT/PMGR/DART/ASC RTKit foundation)"
 publish = false
 
-# The `apple_hwenc` test builds jit_host's encoder bridge, whose PCI GPU paths `gpu-pci` gates.
+# The `apple_hwenc` test builds relax_host's encoder bridge, whose PCI GPU paths `gpu-pci` gates.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("gpu-pci"))'] }
 
@@ -22,4 +22,4 @@ makepad-os-core = { path = "../../../../core" }
 
 [[test]]
 name = "apple_hwenc"
-path = "../../../../jit_host/tests/apple_hwenc.rs"
+path = "../../../../relax_host/tests/apple_hwenc.rs"

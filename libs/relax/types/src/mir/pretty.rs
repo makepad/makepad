@@ -6,13 +6,13 @@ use crate::tcx::Tcx;
 use std::fmt::Write;
 
 pub fn print_body(prog: &Program, tcx: &Tcx, name: &str, body: &Body) -> String {
-    Printer { prog, tcx, projs: &body.projs }.body(name, body)
+    Printer { prog, tcx, arena: &body.arena }.body(name, body)
 }
 struct Printer<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
-    /// The printed body's projections.
-    projs: &'a ProjTable,
+    /// The printed body's arena.
+    arena: &'a MirArena,
 }
 impl Printer<'_> {
     fn ty(&self, ty: TyId) -> String {
@@ -71,21 +71,22 @@ impl Printer<'_> {
         s.push_str("}\n");
         for (i, promoted) in body.promoted.iter().enumerate() {
             s.push('\n');
-            s.push_str(&Printer { prog: self.prog, tcx: self.tcx, projs: &promoted.projs }.body(&format!("{name}::promoted[{i}]"), promoted));
+            s.push_str(&Printer { prog: self.prog, tcx: self.tcx, arena: &promoted.arena }.body(&format!("{name}::promoted[{i}]"), promoted));
         }
         s
     }
     fn place(&self, place: &Place) -> String {
         let mut s = format!("_{}", place.local.0);
-        for elem in self.projs.elems(place.proj) {
+        for elem in self.arena.projs.elems(place.proj) {
             s = match elem {
                 PlaceElem::Deref => format!("(*{s})"),
                 PlaceElem::Field(field, ty) => format!("({s}.{}: {})", field.0, self.ty(*ty)),
                 PlaceElem::Index(local) => format!("{s}[_{}]", local.0),
                 PlaceElem::ConstantIndex { offset, min_length, from_end } => {
+                    let offset = offset.get(*min_length);
                     format!("{s}[{}{offset} of {min_length}]", if *from_end { "-" } else { "" })
                 }
-                PlaceElem::Subslice { from, to, from_end } => format!("{s}[{from}..{}{to}]", if *from_end { "-" } else { "" }),
+                PlaceElem::Subslice { from, to, from_end } => format!("{s}[{}..{}{to}]", from.get(*to), if *from_end { "-" } else { "" }),
                 PlaceElem::Downcast(name, variant) => format!(
                     "({s} as {})",
                     match name {
@@ -103,7 +104,7 @@ impl Printer<'_> {
         match c {
             Const::Ty(ty, ct) => format!("{}: {}", self.ty(self.tcx.tys.intern(crate::types::TyKind::Const(*ct))), self.ty(*ty)),
             Const::Unevaluated { def, args, promoted, ty } => {
-                let mut s = format!("def#{}::<{}>", def.0, self.generic_args(args));
+                let mut s = format!("def#{}::<{}>", def.0, self.generic_args(self.tcx.tys.list(*args)));
                 if let Some(id) = promoted {
                     write!(s, "::promoted[{}]", id.0).unwrap();
                 }
@@ -112,7 +113,7 @@ impl Printer<'_> {
             }
             Const::Val(value, ty) => {
                 let value = match value {
-                    ConstValue::Scalar(Scalar::Int { bits, size }) => format!("0x{bits:x}:{size}B"),
+                    ConstValue::Scalar(Scalar::Int(int)) => format!("0x{:x}:{}B", int.bits(), int.size),
                     ConstValue::Scalar(Scalar::Ptr { provenance, offset }) => {
                         let flags = if provenance.immutable() { "<immutable>" } else if provenance.shared_ref() { "<shared>" } else { "" };
                         format!("alloc{}+{offset}{flags}", provenance.alloc.0)
@@ -130,12 +131,12 @@ impl Printer<'_> {
             Operand::Copy(place) => format!("copy {}", self.place(place)),
             Operand::Move(place) => format!("move {}", self.place(place)),
             Operand::RuntimeChecks(checks) => format!("{checks:?}"),
-            Operand::Constant(c) => format!("const {}", self.constant(&c.const_)),
+            Operand::Constant(c) => format!("const {}", self.constant(&self.arena[*c].const_)),
         }
     }
-    fn operands(&self, ops: &[Operand]) -> String {
+    fn operands(&self, ops: Run<Operand>) -> String {
         let mut s = String::new();
-        for (i, op) in ops.iter().enumerate() {
+        for (i, op) in self.arena[ops].iter().enumerate() {
             if i != 0 {
                 s.push_str(", ");
             }
@@ -148,18 +149,18 @@ impl Printer<'_> {
             AggregateKind::Array(ty) => format!("Array<{}>", self.ty(*ty)),
             AggregateKind::Tuple => "Tuple".into(),
             AggregateKind::Adt(def, variant, args, user, field) => {
-                format!("Adt(def#{}, variant#{}, <{}>, user={user:?}, field={field:?})", def.0, variant.0, self.generic_args(args))
+                format!("Adt(def#{}, variant#{}, <{}>, user={user:?}, field={field:?})", def.0, variant.0, self.generic_args(self.tcx.tys.list(*args)))
             }
-            AggregateKind::Closure(id, args) => format!("Closure({}:{}, <{}>)", id.file, id.expr, self.generic_args(args)),
-            AggregateKind::Coroutine(id, args) => format!("Coroutine({}:{}, <{}>)", id.file, id.expr, self.generic_args(args)),
-            AggregateKind::CoroutineClosure(id, args) => format!("CoroutineClosure({}:{}, <{}>)", id.file, id.expr, self.generic_args(args)),
+            AggregateKind::Closure(id, args) => format!("Closure({}:{}, <{}>)", id.file, id.expr, self.generic_args(self.tcx.tys.list(*args))),
+            AggregateKind::Coroutine(id, args) => format!("Coroutine({}:{}, <{}>)", id.file, id.expr, self.generic_args(self.tcx.tys.list(*args))),
+            AggregateKind::CoroutineClosure(id, args) => format!("CoroutineClosure({}:{}, <{}>)", id.file, id.expr, self.generic_args(self.tcx.tys.list(*args))),
             AggregateKind::RawPtr(ty, mutable) => format!("RawPtr({}, {mutable:?})", self.ty(*ty)),
         }
     }
     fn rvalue(&self, rv: &Rvalue) -> String {
         match rv {
             Rvalue::Use(op) => self.operand(op),
-            Rvalue::Repeat(op, len) => format!("[{}; {}]", self.operand(op), self.constant(len)),
+            Rvalue::Repeat(op, len) => format!("[{}; {}]", self.operand(op), self.constant(&self.arena[*len])),
             Rvalue::Ref(region, kind, place) => format!("&{:?} {kind:?} {}", region, self.place(place)),
             Rvalue::ThreadLocalRef(def) => format!("ThreadLocalRef(def#{})", def.0),
             Rvalue::RawPtr(kind, place) => format!("&raw {kind:?} {}", self.place(place)),
@@ -167,7 +168,7 @@ impl Printer<'_> {
             Rvalue::BinaryOp(op, args) => format!("{op:?}({}, {})", self.operand(&args.0), self.operand(&args.1)),
             Rvalue::UnaryOp(op, arg) => format!("{op:?}({})", self.operand(arg)),
             Rvalue::Discriminant(place) => format!("discriminant({})", self.place(place)),
-            Rvalue::Aggregate(kind, ops) => format!("{}({})", self.aggregate(kind), self.operands(ops)),
+            Rvalue::Aggregate(kind, ops) => format!("{}({})", self.aggregate(&self.arena[*kind]), self.operands(*ops)),
             Rvalue::CopyForDeref(place) => format!("CopyForDeref({})", self.place(place)),
         }
     }
@@ -194,17 +195,21 @@ impl Printer<'_> {
     }
     fn statement(&self, stmt: &StatementKind) -> String {
         match stmt {
-            StatementKind::Assign(place, rv) => format!("{} = {}", self.place(place), self.rvalue(rv)),
-            StatementKind::FakeRead(cause, place) => format!("FakeRead({cause:?}, {})", self.place(place)),
+            StatementKind::Assign(place, rv) => format!("{} = {}", self.place(place), self.rvalue(&self.arena[*rv])),
+            StatementKind::FakeRead(id) => {
+                let FakeRead { cause, place } = &self.arena[*id];
+                format!("FakeRead({cause:?}, {})", self.place(place))
+            }
             StatementKind::SetDiscriminant { place, variant_index } => format!("discriminant({}) = {}", self.place(place), variant_index.0),
             StatementKind::StorageLive(local) => format!("StorageLive(_{})", local.0),
             StatementKind::StorageDead(local) => format!("StorageDead(_{})", local.0),
             StatementKind::PlaceMention(place) => format!("PlaceMention({})", self.place(place)),
             StatementKind::AscribeUserType(place, user, variance) => {
-                format!("AscribeUserType({}, {}, {variance:?})", self.place(place), self.user_projection(user))
+                format!("AscribeUserType({}, {}, {variance:?})", self.place(place), self.user_projection(&self.arena[*user]))
             }
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => format!("assume({})", self.operand(op)),
-            StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping { src, dst, count }) => {
+            StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(id)) => {
+                let CopyNonOverlapping { src, dst, count } = &self.arena[*id];
                 format!("copy_nonoverlapping({}, {}, {})", self.operand(src), self.operand(dst), self.operand(count))
             }
             StatementKind::ConstEvalCounter => "ConstEvalCounter".into(),
@@ -240,8 +245,9 @@ impl Printer<'_> {
             TerminatorKind::Goto { target } => format!("goto -> bb{}", target.0),
             TerminatorKind::SwitchInt { discr, targets } => {
                 let mut s = format!("switchInt({}) -> [", self.operand(discr));
-                for (i, target) in targets.targets.iter().enumerate() {
-                    match targets.values.get(i) {
+                let targets = self.arena[*targets];
+                for (i, target) in self.arena[targets.targets].iter().enumerate() {
+                    match self.arena[targets.values].get(i) {
                         Some(value) => write!(s, "{value}: bb{}, ", target.0).unwrap(),
                         None => write!(s, "<missing value>: bb{}, ", target.0).unwrap(),
                     }
@@ -253,43 +259,58 @@ impl Printer<'_> {
             TerminatorKind::UnwindTerminate(reason) => format!("terminate({reason:?})"),
             TerminatorKind::Return => "return".into(),
             TerminatorKind::Unreachable => "unreachable".into(),
-            TerminatorKind::Drop { place, target, unwind, replace } => format!(
-                "drop({}) -> [return: bb{}, {}]{}",
-                self.place(place),
-                target.0,
-                self.unwind(*unwind),
-                if *replace { " // replace" } else { "" }
-            ),
-            TerminatorKind::Call { func, args, destination, target, unwind, .. } => format!(
-                "{} = {}({}) -> [return: {}, {}]",
-                self.place(destination),
-                self.operand(func),
-                self.operands(args),
-                match target {
-                    Some(bb) => format!("bb{}", bb.0),
-                    None => "unreachable".into(),
-                },
-                self.unwind(*unwind)
-            ),
-            TerminatorKind::TailCall { func, args, .. } => format!("tailcall {}({})", self.operand(func), self.operands(args)),
-            TerminatorKind::Assert { cond, expected, msg, target, unwind } => format!(
-                "assert({}{}, {}) -> [success: bb{}, {}]",
-                if *expected { "" } else { "!" },
-                self.operand(cond),
-                self.assert_msg(msg),
-                target.0,
-                self.unwind(*unwind)
-            ),
-            TerminatorKind::Yield { value, resume, resume_arg, drop } => format!(
-                "yield({}) -> [resume: bb{}, {}{}]",
-                self.operand(value),
-                resume.0,
-                self.place(resume_arg),
-                match drop {
-                    Some(bb) => format!(", drop: bb{}", bb.0),
-                    None => String::new(),
-                }
-            ),
+            TerminatorKind::Drop(id) => {
+                let DropTerm { place, target, unwind, replace } = &self.arena[*id];
+                format!(
+                    "drop({}) -> [return: bb{}, {}]{}",
+                    self.place(place),
+                    target.0,
+                    self.unwind(*unwind),
+                    if *replace { " // replace" } else { "" }
+                )
+            }
+            TerminatorKind::Call(id) => {
+                let CallTerm { func, args, destination, target, unwind, .. } = &self.arena[*id];
+                format!(
+                    "{} = {}({}) -> [return: {}, {}]",
+                    self.place(destination),
+                    self.operand(func),
+                    self.operands(*args),
+                    match target {
+                        Some(bb) => format!("bb{}", bb.0),
+                        None => "unreachable".into(),
+                    },
+                    self.unwind(*unwind)
+                )
+            }
+            TerminatorKind::TailCall(id) => {
+                let TailCallTerm { func, args, .. } = &self.arena[*id];
+                format!("tailcall {}({})", self.operand(func), self.operands(*args))
+            }
+            TerminatorKind::Assert(id) => {
+                let AssertTerm { cond, expected, msg, target, unwind } = &self.arena[*id];
+                format!(
+                    "assert({}{}, {}) -> [success: bb{}, {}]",
+                    if *expected { "" } else { "!" },
+                    self.operand(cond),
+                    self.assert_msg(msg),
+                    target.0,
+                    self.unwind(*unwind)
+                )
+            }
+            TerminatorKind::Yield(id) => {
+                let YieldTerm { value, resume, resume_arg, drop } = &self.arena[*id];
+                format!(
+                    "yield({}) -> [resume: bb{}, {}{}]",
+                    self.operand(value),
+                    resume.0,
+                    self.place(resume_arg),
+                    match drop {
+                        Some(bb) => format!(", drop: bb{}", bb.0),
+                        None => String::new(),
+                    }
+                )
+            }
             TerminatorKind::CoroutineDrop => "coroutine_drop".into(),
             TerminatorKind::FalseEdge { real_target, imaginary_target } => {
                 format!("falseEdge -> [real: bb{}, imaginary: bb{}]", real_target.0, imaginary_target.0)

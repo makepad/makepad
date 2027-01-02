@@ -201,10 +201,11 @@ impl ScreenCaptureSurface {
     /// thread. On Apple and Linux the surface is CPU-visible memory (the GPU
     /// finished writing it before it was delivered); on Windows this is a
     /// staging copy on the device and waits for it, so keep it off the UI
-    /// thread and out of the per-frame path.
+    /// thread and out of the per-frame path. On `false` the contents of `out`
+    /// are unspecified.
     pub fn read_rgba(&self, out: &mut Vec<u8>) -> bool {
         let (width, height) = (self.width as usize, self.height as usize);
-        out.clear();
+        // Every byte is written below, so a buffer kept between frames is not zeroed again.
         out.resize(width * height * 4, 0);
         #[cfg(target_vendor = "apple")]
         unsafe {

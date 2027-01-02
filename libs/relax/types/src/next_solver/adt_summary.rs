@@ -22,7 +22,7 @@ pub enum ParamRule {
     Fallback,
 }
 
-pub(super) type CachedSummary = (ParamRule, Arc<Vec<(u32, String)>>, crate::query::DepNodeIndex);
+pub(super) type CachedSummary = (ParamRule, crate::type_queries::Misses, crate::query::DepNodeIndex);
 
 thread_local! {
     static IN_SOLVER_VERIFY: Cell<bool> = const { Cell::new(false) };
@@ -352,7 +352,7 @@ impl Context<'_> {
     fn cached(self, key: (DefId, DefId)) -> Option<ParamRule> {
         let (rule, misses, node) = self.tcx.queries.solver.adt_trait_summaries.get(&key)?;
         if self.record {
-            crate::program::note_misses(&misses);
+            if let Some(misses) = &misses { crate::program::note_misses(misses); }
             self.tcx.queries.engine.read_index(node);
         }
         Some(rule)

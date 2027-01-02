@@ -5,9 +5,9 @@
 
 use crate::background::{backdrop_with_color, content_radii_of, inner_radii, radii};
 use crate::painter::visible;
-use makepad_web_css::{ObjectFit, ObjectPosition};
+use makepad_web_css::{ComputedStyle, Direction, ObjectFit, ObjectPosition, Overflow, PropId};
 use makepad_web_layout::{PaintContent, PaintNode};
-use makepad_web_types::{BorderRadii, Color, DisplayItem, FormControlData, FormControlKind, Point, Rect, Size};
+use makepad_web_types::{BorderRadii, Color, DisplayItem, FormControlData, FormControlKind, Point, Rect, ScrollTrack, Scrollbars, Size};
 
 pub(crate) fn fit_object(content: Rect, intrinsic: Option<Size>, fit: ObjectFit, position: &ObjectPosition) -> Rect {
     let available = Size::new(content.width, content.height);
@@ -288,51 +288,51 @@ pub(crate) fn styled_scrollbar(n: &PaintNode) -> bool {
     n.style.box_style.scrollbar_thickness(&n.style.inherited) > 0.
 }
 
-pub(crate) fn scrollbars(tree: &makepad_web_layout::PaintableTree, i: usize, viewport: Size, items: &mut Vec<DisplayItem>) {
-    use makepad_web_css::{Direction, Overflow};
-    use makepad_web_types::Color;
-    let Some(n) = tree.nodes.get(i) else { return };
-    let thickness = n.style.box_style.scrollbar_thickness(&n.style.inherited);
-    if thickness == 0. || !visible(&n.style) { return; }
-    let bs = &n.style.box_style;
-    let axes = (bs.overflow_x, bs.overflow_y);
-    let (outer, port, size, offset, (ox, oy)) = if i == 0 {
-        (Rect::new(0., 0., viewport.width, viewport.height), tree.viewport, tree.content_size, tree.viewport_scroll, tree.body_overflow.unwrap_or(axes))
-    } else {
-        let (r, b) = (n.border_box, bs.border_width);
-        let outer = Rect::new(r.x + b.left, r.y + b.top, r.width - b.horizontal(), r.height - b.vertical());
-        (outer, Size::new(n.padding_box.width, n.padding_box.height), n.scroll_size(), effective_scroll_offset(n), axes)
+/// The bars of a scrollport in a box of size `outer`, with the overflow its axes use.
+fn scrollbars_of(style: &ComputedStyle, (x, y): (Overflow, Overflow), outer: Size, port: Size) -> Scrollbars {
+    let bs = &style.box_style;
+    let hidden = bs.ext.as_ref().and_then(|e| e.extra(PropId::ScrollbarWidth)) == Some("none");
+    let track = |overflow| match overflow {
+        Overflow::Scroll if !hidden => ScrollTrack::Always,
+        Overflow::Auto if !hidden => ScrollTrack::Auto,
+        _ => ScrollTrack::Never,
     };
-    let show = |o, delta| o == Overflow::Scroll || (o == Overflow::Auto || (i == 0 && o == Overflow::Visible)) && delta > 0.;
-    let dx = (size.width - port.width).max(0.);
-    let dy = (size.height - port.height).max(0.);
-    let (x, y) = (show(ox, dx), show(oy, dy));
-    if !(x || y) || outer.width <= 0. || outer.height <= 0. { return; }
-    let thickness = outer.width.min(outer.height).min(thickness);
-    let left = !n.style.inherited.writing_mode().is_vertical() && n.style.inherited.direction == Direction::Rtl;
-    let [thumb, track] = n.style.inherited.scrollbar_colors().unwrap_or([Color::rgb(120, 120, 120), Color::rgb(240, 240, 240)]);
-    let (min, _) = crate::scroll_bounds(&n.style, Point::new(dx, dy));
-    if i != 0 {
-        items.push(crate::corner_shape::box_clip(n, outer, overflow_clip(n).1));
+    let thickness = if visible(style) { bs.scrollbar_thickness(&style.inherited) } else { 0. };
+    let (min, _) = crate::scroll_bounds(style, Point::new(1., 1.));
+    Scrollbars {
+        tracks: [track(x), track(y)],
+        thickness,
+        colors: style.inherited.scrollbar_colors(),
+        // Overlay bars have no gutter to be mirrored with.
+        left: thickness > 0. && !style.inherited.writing_mode().is_vertical() && style.inherited.direction == Direction::Rtl,
+        gutters: Size::new((outer.width - port.width).max(0.), (outer.height - port.height).max(0.)),
+        reversed: [min.x < 0., min.y < 0.],
     }
-    let mut bar = |horizontal: bool, length: f32, extent: f32, delta: f32, pos: f32| {
-        if length <= 0. { return; }
-        let rect = |start, len| if horizontal {
-            let x = outer.x + if y && left { thickness } else { 0. };
-            Rect::new(x + start, outer.bottom() - thickness, len, thickness)
-        } else {
-            Rect::new(if left { outer.x } else { outer.right() - thickness }, outer.y + start, thickness, len)
-        };
-        items.push(DisplayItem::FillRect { rect: rect(0., length), color: track, radii: BorderRadii::ZERO });
-        if delta > 0. {
-            let len = (length * extent / (extent + delta)).max(thickness).min(length);
-            let start = (length - len) * (pos / delta).clamp(0., 1.);
-            items.push(DisplayItem::FillRect { rect: rect(start, len), color: thumb, radii: BorderRadii::ZERO });
-        }
-    };
-    if x { bar(true, outer.width - if y { thickness } else { 0. }, port.width, dx, offset.x - min.x); }
-    if y { bar(false, outer.height - if x { thickness } else { 0. }, port.height, dy, offset.y - min.y); }
-    if i != 0 { items.push(DisplayItem::PopClip); }
+}
+
+/// The scrollbars of the viewport, for whoever shows the page at `viewport` to draw.
+pub fn root_scrollbars(tree: &makepad_web_layout::PaintableTree, viewport: Size) -> Scrollbars {
+    let Some(root) = tree.nodes.first() else { return Scrollbars::default() };
+    let bs = &root.style.box_style;
+    let (x, y) = tree.body_overflow.unwrap_or((bs.overflow_x, bs.overflow_y));
+    // CSS Overflow 3 §3.3: `visible` on the viewport is `auto`.
+    let of_viewport = |o| if o == Overflow::Visible { Overflow::Auto } else { o };
+    scrollbars_of(&root.style, (of_viewport(x), of_viewport(y)), viewport, tree.viewport)
+}
+
+/// Paints the styled scrollbars of the inner scroll container `i` into its own box.
+pub(crate) fn scrollbars(tree: &makepad_web_layout::PaintableTree, i: usize, items: &mut Vec<DisplayItem>) {
+    let n = &tree.nodes[i];
+    if !styled_scrollbar(n) || !visible(&n.style) { return; }
+    let bs = &n.style.box_style;
+    let (r, b) = (n.border_box, bs.border_width);
+    let outer = Rect::new(r.x + b.left, r.y + b.top, r.width - b.horizontal(), r.height - b.vertical());
+    let port = Size::new(n.padding_box.width, n.padding_box.height);
+    let bars = scrollbars_of(&n.style, (bs.overflow_x, bs.overflow_y), Size::new(outer.width, outer.height), port);
+    let at = items.len();
+    items.push(crate::corner_shape::box_clip(n, outer, overflow_clip(n).1));
+    bars.paint(outer, n.scroll_size(), effective_scroll_offset(n), items);
+    if items.len() == at + 1 { items.truncate(at); } else { items.push(DisplayItem::PopClip); }
 }
 
 pub(crate) fn effective_scroll_offset(n: &PaintNode) -> Point {

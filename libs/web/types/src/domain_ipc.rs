@@ -22,7 +22,7 @@ use std::fmt;
 /// First byte of every frame.
 pub const MAGIC: u8 = 0xD7;
 /// Wire version. A change to the frozen `makepad-web-types` contract bumps it.
-pub const VERSION: u8 = 9;
+pub const VERSION: u8 = 10;
 
 const KIND_COMMAND: u8 = 0;
 const KIND_EVENT: u8 = 1;
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn font_spec_round_trips_v5() {
-        assert_eq!(VERSION, 9, "wire version 9 adds compositor slots and timelines");
+        assert_eq!(VERSION, 10, "wire version 10 adds the viewport's scrollbars");
         let font = FontSpec { families: FontSpec::families_from_strs(&["Serif One", "serif"]), size_px: 13.5, weight: 650, italic: true,
             letter_spacing: -0.75, word_spacing: 4.25 };
         let mut bytes = Vec::new();
@@ -873,8 +873,9 @@ mod tests {
         bad[at + 1] = 0xFF;
         assert_eq!(decode_event(&bad), Err(IpcError::InvalidUtf8), "a non-UTF-8 arena is refused");
         let mut bad = frame.clone();
-        // The font count follows the 3-byte header, the event tag and 20 bytes of geometry.
-        bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        // The font count follows the 3-byte header, the event tag, 20 bytes of geometry and
+        // 18 of scrollbars without colors.
+        bad[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_event(&bad), Err(IpcError::LengthOverflow { what: "fonts", count: u32::MAX as u64 }));
     }
     #[test]
@@ -897,6 +898,14 @@ mod tests {
             decode_display_list(&bytes)
         };
         assert_eq!(round_trip(&list), Ok(list.clone()));
+        list.scrollbars = crate::Scrollbars { tracks: [crate::ScrollTrack::Never, crate::ScrollTrack::Always], thickness: 6.,
+            colors: Some([Color::WHITE, Color::TRANSPARENT]), left: true, gutters: Size::new(6., 0.), reversed: [true, false] };
+        assert_eq!(round_trip(&list), Ok(list.clone()));
+        for bad in [f32::NAN, f32::INFINITY, -1.] {
+            let mut list = list.clone();
+            list.scrollbars.thickness = bad;
+            assert!(round_trip(&list).is_err(), "a bar {bad} px broad");
+        }
         list.layer_slots[0].item = 2;
         assert!(round_trip(&list).is_err());
         list.layer_slots[0].item = 0;

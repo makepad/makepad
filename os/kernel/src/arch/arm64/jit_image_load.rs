@@ -12,7 +12,7 @@ use makepad_os_core::{
     abi::{BOOT_NOTIFY_APP_FIRST_FRAME, CORE_PREF_PREFER_BIG, JIT_STACK_MAX, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE, SCHED_CLASS_NORMAL, VA_JIT_HOST_BASE, VA_JIT_HOST_END},
     elf::{ElfSegment, ParsedElf64, EM_AARCH64, PF_W, PF_X}, hal::HalError,
     crc32::Crc32, lz4_boot::{self, BlockEntry, ElfHotPrefix, Lz4BootHeader, ELF_MERKLE_BLOCK_SIZE as BLOCK, MKPLZ4_FLAG_BLOCK_SHA256},
-    ota::{store_key, Sha256, MAX_JIT_IMAGE_BYTES}, store::STORE_BLOCK_SIZE,
+    ota::{store_key, Sha256, MAX_JIT_IMAGE_BYTES}, self_update::KernelInterfaces, store::STORE_BLOCK_SIZE,
 };
 
 // Different CPUs can publish disjoint runs concurrently. Reserve consecutive
@@ -432,7 +432,7 @@ fn load_elf_from_store(key: &[u8], cancel: &'static AtomicBool, splash: Splash) 
                 splash.draw(UNPACKED, LOADING_JIT);
                 return Ok(elf);
             }
-            Err(LoadError::Store(HalError::Corrupt)) if !recovered &&
+            Err(LoadError::Store(HalError::Corrupt | HalError::Io)) if !recovered &&
                 with_store(super::boot_store::recover_store_corrupt).map_err(|_| "cannot recover JIT store")? => {
                 recovered = true;
             }
@@ -457,6 +457,13 @@ extern "C" fn preload_entry(arg: *mut u8) {
     *state.result.lock() = Some(result);
     signal(&state.done);
     PRELOAD_RUNNING.store(false, Release);
+}
+
+/// The stored resident of a board whose slots name none of their own.
+#[cfg(any(feature = "board-rpi5", feature = "board-rk3566"))]
+pub(super) fn stored_resident() -> &'static [u8] {
+    use makepad_os_core::self_update::{shared_resident_key, RESIDENT_KEY};
+    with_store(shared_resident_key).ok().flatten().unwrap_or(RESIDENT_KEY)
 }
 
 #[cfg(not(feature = "board-apple"))]
@@ -491,6 +498,24 @@ impl Preload {
         if ABORT_PRELOAD.load(Acquire) { return Err(CANCELLED); }
         self.0.result.lock().take().unwrap()
     }
+}
+
+/// Whether a resident on trial is, whole, the image its slot's record names. Later boots rely on
+/// that check and on the store's and the container's own checksums.
+#[cfg(any(feature = "board-rk3399", feature = "board-apple"))]
+pub(super) fn verify_resident(resident: &super::update::BootResident) -> Result<(), &'static str> {
+    let Some(pair) = resident.pair.filter(|_| resident.trial) else { return Ok(()) };
+    let snap = with_store(|s| s.snapshot_kv(resident.key)).map_err(|_| "cannot read JIT image")?;
+    let len = snap.byte_len as usize;
+    let mut chunk = staging(EXT_IO_CHUNK.min(len)).map_err(|_| "no memory for JIT image")?;
+    let mut sha = Sha256::new();
+    for off in (0..len).step_by(EXT_IO_CHUNK) {
+        let n = (len - off).min(EXT_IO_CHUNK);
+        let part = &mut chunk[..n];
+        if with_store(|s| s.read_snapshot(&snap, off as u64, part)) != Ok(n) { return Err("cannot read JIT image"); }
+        sha.update(part);
+    }
+    if len as u64 == pair.size && sha.finalize() == pair.sha256 { Ok(()) } else { Err("the slot's JIT image is not the one staged") }
 }
 
 pub fn start_jit_host_from_store(key: &[u8], splash: Splash) -> Result<u64, &'static str> {
@@ -944,6 +969,31 @@ pub fn start_jit_host_from_bytes(elf: &[u8], sha256: [u8; 32], source: &str, spl
     launch(elf, None, source, splash)
 }
 
+/// Whether the interfaces the image names are this kernel's. `elf` is all of it, or what was read
+/// ahead of a paged one.
+fn admit(elf: &[u8], image: Option<&DemandImage>, source: &str) -> Result<(), &'static str> {
+    let len = image.map_or(elf.len(), |i| i.blocks.last().map_or(0, |b| b.entry.raw_off + b.entry.raw_len));
+    // the section table and its names end the file, mostly in one block
+    let mut tail: Option<(usize, Vec<u8>)> = None;
+    let mut read = |off: usize, out: &mut [u8]| {
+        if out.is_empty() { return off <= len; }
+        let Some(end) = off.checked_add(out.len()) else { return false };
+        if let Some(b) = elf.get(off..end) { out.copy_from_slice(b); return true; }
+        let Some(image) = image else { return false };
+        let blocks = off / BLOCK..end.div_ceil(BLOCK);
+        let at = blocks.start * BLOCK;
+        if tail.as_ref().is_none_or(|(base, raw)| off < *base || end > base + raw.len()) {
+            tail = image.read(blocks).ok().map(|raw| (at, raw));
+        }
+        let Some((base, raw)) = &tail else { return false };
+        raw.get(off - base..end - base).map(|b| out.copy_from_slice(b)).is_some()
+    };
+    KernelInterfaces::OWN.admit_image(len, &mut read).map_err(|why| {
+        kprintln!("[jit] the JIT image from {} is not for this kernel: {:?}", source, why);
+        "the JIT image is not for this kernel"
+    })
+}
+
 fn launch(elf: &[u8], image: Option<Box<DemandImage>>, source: &str, splash: Splash) -> Result<u64, &'static str> {
     if HOST_TID_STATE
         .compare_exchange(HOST_TID_NONE, HOST_TID_STARTING, AcqRel, Acquire)
@@ -963,6 +1013,7 @@ fn launch(elf: &[u8], image: Option<Box<DemandImage>>, source: &str, splash: Spl
     }
     let mut launch_guard = HostLaunchGuard(true);
     prefer_big();
+    admit(elf, image.as_deref(), source)?;
     let (parsed, sha256) = match &image {
         Some(i) => (i.parsed, i.root),
         None => (parse_jit_elf(elf)?, lz4_boot::elf_merkle_sha256(elf)),

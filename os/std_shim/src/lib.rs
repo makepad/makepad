@@ -13,7 +13,7 @@
 //! - `unwind`: what libgcc's unwinder and `dlsym` users ask of a dynamic loader.
 //!
 //! Every exported C name is also in `unwind::HOST_SYMBOLS`, which is what `dlsym` serves to
-//! code the JIT compiles.
+//! code the JIT compiles; what only the std of an image that Relax compiles calls is not.
 #![cfg_attr(not(test), no_std)]
 #![no_builtins]
 #![allow(clippy::missing_safety_doc)]
@@ -23,11 +23,13 @@ extern crate alloc;
 mod fs_store;
 #[cfg(not(test))]
 mod fs_store_lazy;
-pub use fs_store::{ensure_git_mount, git_mount_has_std, source_overlay_gen, SOURCE_ROOTS, with_source_fence, end_boot_io_prof, format_boot_io_prof, set_boot_io_main, set_git_cache_scope, vault_fs};
+pub use fs_store::{__mkp_store_hold, ensure_git_mount, git_mount_has_std, source_overlay_gen, hide_source_edits, source_edits_hidden, stored_source_edits, stored_source_edit, store_source_edit, drop_source_edit, clear_source_edits, SourceEdits, SOURCE_ROOTS, with_source_fence, end_boot_io_prof, format_boot_io_prof, set_boot_io_main, set_git_cache_scope, vault_fs};
+#[cfg(not(test))]
+pub(crate) mod lru;
 #[cfg(not(test))]
 pub(crate) mod sync;
 #[cfg(test)]
-pub(crate) use fs_store::{sync, heap};
+pub(crate) use fs_store::{lru, sync, heap};
 pub(crate) use sync::SignalMutex as Lock;
 // The allocator's engine builds for host tests too; only its C entry points are resident.
 #[cfg(not(test))]
@@ -66,6 +68,7 @@ unsafe fn pal_header(table: *const KernelPalTable) -> PalHeader {
     }
 }
 
+#[cfg(feature = "self-tests")]
 #[test]
 fn pal_entry_checks_only_the_common_header() {
     // SAFETY: a wrong magic needs just one word. Valid magic adds the version.
@@ -86,8 +89,8 @@ fn pal_entry_checks_only_the_common_header() {
 }
 
 #[cfg(test)]
-fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
-    std::env::var("TZ").ok().and_then(|spec| makepad_os_core::wall_clock::PosixTz::parse(spec.as_bytes()))
+fn env_tz() -> Option<makepad_os_core::abi::time_zone::PosixTz> {
+    std::env::var("TZ").ok().and_then(|spec| makepad_os_core::abi::time_zone::PosixTz::from_spec(spec.as_bytes()))
 }
 
 #[cfg(test)]
@@ -129,11 +132,11 @@ pub use fs_store::{
     makepad_os_reload_git_mount, overlay_diff_sha256, store_free_bytes,
 };
 pub use mnt::{
-    list_mounts, mount_info, mount_rw_vfs, mount_vfs, unmount_vfs, DirectoryPage, MountInfo, MountedFsOps, Volume, VfsStat, VfsStatVfs, VFS_KIND_DIR,
-    VFS_KIND_OTHER, VFS_KIND_REGULAR, VFS_KIND_SYMLINK,
+    list_mounts, mount_info, mount_rw_vfs, mount_unavailable, mount_vfs, unmount_vfs, DirectoryPage, MountInfo, MountedFsOps, Volume, VfsStat, VfsStatVfs,
+    UNAVAILABLE_NOTE, VFS_KIND_DIR, VFS_KIND_OTHER, VFS_KIND_REGULAR, VFS_KIND_SYMLINK,
 };
 pub use net_sock::{register_net_ops, unregister_net_ops, NetSocketOps};
-pub use pthread::{current_domain_fs_cap, set_console_sink, set_domain_fs_cap};
+pub use pthread::{current_domain_fs_cap, set_console_sink, set_domain_fs_cap, JIT_TCB_TLS_BLOCK};
 pub use unwind::register_host_symbol;
 
 // errno values (Linux x86-64).
@@ -341,19 +344,20 @@ static ENV: Lock<Env> = Lock::new(Env { vars: Vec::new() });
 #[no_mangle]
 pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 
-pub(crate) fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
+pub(crate) fn env_tz() -> Option<makepad_os_core::abi::time_zone::PosixTz> {
     let env = ENV.lock();
     unsafe {
         let entry = env.vars[env.find(b"TZ")?];
         let spec = &cstr(entry)[3..];
-        if spec.is_empty() { Some(makepad_os_core::wall_clock::PosixTz::UTC) }
-        else { makepad_os_core::wall_clock::PosixTz::parse(spec) }
+        if spec.is_empty() { Some(makepad_os_core::abi::time_zone::PosixTz::UTC) }
+        else { makepad_os_core::abi::time_zone::PosixTz::from_spec(spec) }
     }
 }
 
-/// What the image starts with: a persistent home, a temp folder in RAM, and the word to the
-/// compiler that code it emits stays within SSE: the kernel saves the FXSAVE state only.
-const INITIAL_ENV: [&[u8]; 6] = [b"HOME=/home", b"PATH=/", b"TMPDIR=/tmp", b"USER=makepad", b"RELAX_NO_AVX=1", b"RELAX_NO_AVX512=1"];
+/// What the image starts with: a persistent home, a temp folder in RAM, and the word to a compiler
+/// that takes its options from here to stay off AVX-512, which no kernel enables. AVX needs no
+/// word: such a compiler asks std, which reads `CR4.OSXSAVE` (through CPUID) and `XCR0`.
+const INITIAL_ENV: [&[u8]; 5] = [b"HOME=/home", b"PATH=/", b"TMPDIR=/tmp", b"USER=makepad", b"RELAX_NO_AVX512=1"];
 
 static ARGV: Racy<[*const u8; 2]> = Racy::new([b"makepad-jit\0".as_ptr(), core::ptr::null()]);
 
@@ -502,6 +506,17 @@ pub extern "C" fn abort() -> ! {
     pthread::raise_fatal(pthread::SIGABRT)
 }
 
+/// The end of a Relax-compiled image whose panic cannot be unwound.
+#[no_mangle]
+pub unsafe extern "C" fn __mkp_unwind_abort(why: *const u8, len: usize) -> ! {
+    console(b"makepad-jit: ");
+    if !why.is_null() && len != 0 {
+        console(core::slice::from_raw_parts(why, len));
+    }
+    console(b"\n");
+    abort()
+}
+
 /// With no trusted callback even the console is off limits. Both kernels print
 /// these registers on a fatal trap: "BAD PAL!", table address, observed magic.
 #[cold]
@@ -589,6 +604,18 @@ pub unsafe fn init(table: *const KernelPalTable) {
 /// `argv` for the image's constructors: the program's name, then a null.
 pub fn argv() -> *const *const u8 {
     ARGV.get() as *const *const u8
+}
+
+#[repr(C)]
+pub struct Args {
+    argc: usize,
+    argv: *const *const u8,
+}
+
+/// `argc` and `argv`, for the std of an image that Relax compiles.
+#[no_mangle]
+pub extern "C" fn __mkp_args() -> Args {
+    Args { argc: 1, argv: argv() }
 }
 
 /// `envp` for the image's constructors.

@@ -138,13 +138,13 @@ impl FoldButton {
         let values = [color.x, color.y, color.z, color.w];
         self.draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(color), &values);
+            .set_uniform(cx, id!(color), &values);
         self.draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(color_hover), &values);
+            .set_uniform(cx, id!(color_hover), &values);
         self.draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(color_active), &values);
+            .set_uniform(cx, id!(color_active), &values);
     }
 
     pub fn draw_walk_fold_button(&mut self, cx: &mut Cx2d, walk: Walk) {

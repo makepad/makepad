@@ -13,10 +13,15 @@ const WDOG: u32 = 0x24;
 const RESET_MODE: u32 = 0x30;
 const FULL_RESET: u32 = 0x20;
 
-/// Periodic reloads need a successful resident notification. Until then
-/// only completed boot milestones can extend the watchdog window.
-pub fn reload_due(now: u64, last: u64, first_frame: bool, verified: bool, failed: bool) -> bool {
-    !failed && (first_frame || verified) && now.wrapping_sub(last) >= 3_000_000_000
+/// How long a launch may take to its first frame: with a cold code cache the image compiles
+/// everything it runs.
+pub const LAUNCH_NS: u64 = 180_000_000_000;
+
+/// Periodic reloads need a successful resident notification, or a launch (begun at `launched`)
+/// that still has time for one.
+pub fn reload_due(now: u64, last: u64, launched: u64, first_frame: bool, verified: bool, failed: bool) -> bool {
+    let launching = now.wrapping_sub(launched) < LAUNCH_NS;
+    !failed && (first_frame || verified || launching) && now.wrapping_sub(last) >= 3_000_000_000
 }
 
 pub struct Watchdog<M>(M);
@@ -57,11 +62,16 @@ mod tests {
     fn timer_cannot_keep_a_stalled_trial_or_exited_app_alive() {
         let last = u64::MAX - 1_000_000_000;
         let due = last.wrapping_add(3_000_000_000);
-        assert!(!reload_due(due, last, false, false, false));
-        assert!(!reload_due(due - 1, last, true, true, false));
-        assert!(reload_due(due, last, true, false, false));
-        assert!(reload_due(due, last, false, true, false));
-        assert!(!reload_due(due, last, true, true, true));
+        let over = due.wrapping_sub(LAUNCH_NS);
+        assert!(!reload_due(due, last, over, false, false, false));
+        assert!(!reload_due(due - 1, last, over, true, true, false));
+        assert!(reload_due(due, last, over, true, false, false));
+        assert!(reload_due(due, last, over, false, true, false));
+        assert!(!reload_due(due, last, over, true, true, true));
+        // A cold launch lives until its own deadline, unless the image gave up.
+        assert!(reload_due(due, last, over.wrapping_add(1), false, false, false));
+        assert!(!reload_due(due - 1, last, over.wrapping_add(1), false, false, false));
+        assert!(!reload_due(due, last, due, false, false, true));
     }
 
     #[test]

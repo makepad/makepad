@@ -1,8 +1,8 @@
 ---
 doc_id: apple.index
 platform: apple
-last_verified: 2026-12-12
-revision: 2
+last_verified: 2026-12-24
+revision: 3
 confidence: COMMUNITY-RE
 upstream_baseline: "Aurora hardware facts and public DT snapshot, 2026-12-06"
 applies_to: "Apple Silicon Mac, select by SoC and board"
@@ -32,6 +32,7 @@ Identify the board and SoC before selecting a driver. The catalogs include the d
 | Block store | [ANS2 queues and partition safety](ans2-nvme.md) |
 | Window system, scanout and rendering | [Framebuffer, DCP and AGX](display-dcp-and-agx.md) |
 | Console, input, audio, external ports and accelerators | [I/O buses and peripherals](io-buses-and-peripherals.md) |
+| Coverage and open interfaces, M1 to M6 | [Hardware paper](../../../../docs/hw-specs/apple-m1-m6-hardware-paper.md) |
 | Board matching | [SoC and board matrix](soc-matrix.md) · [MMIO address maps](mmio-bases.md) |
 
 ## Catalog semantics
@@ -49,4 +50,5 @@ The [frontier tracker](open-gaps.md) lists the evidence needed for new firmware,
 ## Revision Log
 
 - 2026-12-06 · r1 · Indexed all Apple driver contracts and machine-readable catalogs.
+- 2026-12-24 · r3 · Linked the M1 to M6 hardware paper.
 - 2026-12-12 · r2 · Linked the verified T8132 Stage-1 and USB-C recovery path.

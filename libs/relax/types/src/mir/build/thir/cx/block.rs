@@ -1,6 +1,7 @@
 //! rustc_mir_build/src/thir/cx/block.rs: blocks and their statements.
 use super::{Cx, Block, BlockId, BlockSafety, Stmt, StmtId, StmtKind};
 use crate::ast;
+use crate::mir::build::thir::LetStmt;
 use crate::mir::build::BuildResult;
 use crate::region_scope::{Node, ScopeData};
 
@@ -24,17 +25,18 @@ impl Cx<'_> {
         let spine = stmts.len() - usize::from(tail.is_some());
         // We have to eagerly lower the "spine" of the statements in order to get the lexical scoping
         // correctly.
-        let mut out: Vec<StmtId> = Vec::new();
+        let out = self.thir.open_list::<StmtId>();
         for (index, stmt) in stmts[..spine].iter().enumerate() {
             if let Some(id) = self.mirror_stmt(b, blk.stmts().lo, index, stmt)? {
-                out.push(id);
+                self.thir.push_elem(&out, id);
             }
         }
+        let stmts = self.thir.close_list(out);
         let expr = match tail {
             Some(e) => Some(self.mirror_expr(e)?),
             None => None,
         };
-        let block = Block { targeted_by_break, region_scope, span, stmts: out.into_boxed_slice(), expr, safety_mode: safety };
+        let block = Block { targeted_by_break, region_scope, span, stmts, expr, safety_mode: safety };
         Ok(self.thir.alloc_block(block))
     }
 
@@ -72,8 +74,8 @@ impl Cx<'_> {
                     Some(init) => Some(self.mirror_expr(init)?),
                     None => None,
                 };
-                let kind = StmtKind::Let { remainder_scope, init_scope, pattern: Box::new(pattern), initializer, else_block, node, span, super_ };
-                Ok(Some(self.thir.alloc_stmt(Stmt { kind })))
+                let row = self.thir.alloc_let(LetStmt { remainder_scope, init_scope, pattern, initializer, else_block, node, span, super_ });
+                Ok(Some(self.thir.alloc_stmt(Stmt { kind: StmtKind::Let(row) })))
             }
         }
     }

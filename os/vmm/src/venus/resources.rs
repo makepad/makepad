@@ -16,8 +16,9 @@ struct Memory {
 
 struct Pool {
     max_sets: u32,
-    remaining: HashMap<u32, u32>,
-    sets: HashSet<u64>,
+    /// Descriptors left of each type that `descriptor` knows.
+    remaining: [u32; 10],
+    sets: FastSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -27,11 +28,22 @@ struct LayoutBinding {
     immutable: Option<Handle>,
 }
 
-type Layout = BTreeMap<u32, LayoutBinding>;
+type Bindings = BTreeMap<u32, LayoutBinding>;
+
+struct Layout {
+    bindings: Bindings,
+    /// Bindings that take an offset from each bind command.
+    dynamic: usize,
+}
+
+impl Layout {
+    /// What a set of this layout is charged.
+    fn bytes(&self) -> u64 { self.bindings.len() as u64 * std::mem::size_of::<Option<DescriptorWrite>>() as u64 }
+}
 
 // A write may roll over consecutive bindings of the same kind. The
 // executor has one slot per binding, in increasing binding order.
-fn descriptor_span(layout: &Layout, first: u32, count: usize, ty: u32)
+fn descriptor_span(layout: &Bindings, first: u32, count: usize, ty: u32)
     -> Result<impl Iterator<Item = (u32, LayoutBinding)> + '_> {
     let start = layout.get(&first).ok_or(Fatal)?;
     ensure(count > 0 && count <= layout.len())?;
@@ -48,29 +60,28 @@ fn descriptor_span(layout: &Layout, first: u32, count: usize, ty: u32)
 
 struct Set {
     layout: Arc<Layout>,
-    entries: HashMap<u32, DescriptorWrite>,
+    entries: FastMap<u32, DescriptorWrite>,
 }
 
 #[derive(Default)]
 pub(super) struct Resources {
-    memory: HashMap<u64, Memory>,
-    sizes: HashMap<u64, u64>,
-    images: HashMap<u64, ImageCreateInfo>,
-    pub shaders: HashMap<u64, Arc<[u32]>>,
+    memory: FastMap<u64, Memory>,
+    memory_bytes: u64,
+    sizes: FastMap<u64, u64>,
+    pub(super) images: FastMap<u64, ImageCreateInfo>,
+    pub shaders: FastMap<u64, Arc<[u32]>>,
     shader_bytes: u64,
-    layouts: HashMap<u64, Arc<Layout>>,
-    pushes: HashMap<u64, Vec<(u32, Range<u32>)>>,
-    pools: HashMap<u64, Pool>,
-    sets: HashMap<u64, Set>,
+    layouts: FastMap<u64, Arc<Layout>>,
+    pushes: FastMap<u64, Vec<(u32, Range<u32>)>>,
+    pools: FastMap<u64, Pool>,
+    sets: FastMap<u64, Set>,
     descriptor_bytes: u64,
 }
 
 impl Resources {
     // Report live VkDeviceMemory allocations on this context's one heap.
     // No other VM or native app contributes to the visible usage.
-    pub(super) fn heap_usage(&self) -> u64 {
-        self.memory.values().fold(0, |used, m| used.saturating_add(m.size))
-    }
+    pub(super) fn heap_usage(&self) -> u64 { self.memory_bytes }
 }
 
 fn usage<T: Copy + std::ops::BitOr<Output = T>>(flags: u32, table: &[(u32, T)]) -> Result<T> {
@@ -90,7 +101,16 @@ pub(super) fn format(n: u32) -> Result<ImageFormat> {
     match n {
         37 => Ok(ImageFormat::Rgba8),
         44 => Ok(ImageFormat::Bgra8),
+        97 => Ok(ImageFormat::Rgba16F),
         126 => Ok(ImageFormat::D32F),
+        _ => Err(Fatal),
+    }
+}
+
+pub(super) fn samples(n: u32) -> Result<Samples> {
+    match n {
+        1 => Ok(Samples::One),
+        4 => Ok(Samples::Four),
         _ => Err(Fatal),
     }
 }
@@ -128,7 +148,7 @@ fn sharing(r: &mut Reader<'_>) -> Result<()> {
 impl Vulkan {
     pub(super) fn dynamic_offsets(&self, id: u64) -> Result<usize> {
         let set = self.resources.sets.get(&id).ok_or(Fatal)?;
-        Ok(set.layout.values().filter(|b| matches!(b.ty, 8 | 9)).count())
+        Ok(set.layout.dynamic)
     }
 
     pub(super) fn check_push(&self, layout_id: u64, stages: u32, offset: u32, size: u32) -> Result<()> {
@@ -180,8 +200,37 @@ impl Vulkan {
             _ => return Err(Fatal),
         };
         let id = r.output()?;
-        ensure(size != 0 && size <= self.budget)?;
-        let align = self.caps.allocation_alignment();
+        ensure(size != 0)?;
+        // Until this call exports it, no registry entry may name the new ID.
+        self.vacant(id)?;
+        let backed = self.back_memory(id, size, place, import);
+        if let (Some(resource), Err(_) | Ok(None)) = (import, &backed) {
+            // The device thread may have closed the resource and reused its ID.
+            let mut registry = self.shared.registry.lock().map_err(|_| Fatal)?;
+            if registry.owners.get(&resource) == Some(&id) { registry.owners.remove(&resource); }
+        }
+        let Some((handle, host)) = backed? else {
+            w.u32((-2i32) as u32); // VK_ERROR_OUT_OF_DEVICE_MEMORY
+            w.u64(1);
+            w.u64(0);
+            return Ok(());
+        };
+        if let Some(blob) = &host {
+            self.shared.registry.lock().map_err(|_| Fatal)?.exports.insert(id, blob.clone());
+        }
+        let next_bytes = self.resources.memory_bytes.checked_add(size).ok_or(Fatal)?;
+        self.insert(id, Kind::Memory, Some(handle))?;
+        self.resources.memory.insert(id, Memory { handle, size, host });
+        self.resources.memory_bytes = next_bytes;
+        w.created(id);
+        Ok(())
+    }
+
+    /// None when the pins or the GPU mapping do not fit. An import is claimed
+    /// for `id` before the GPU call; on failure the caller drops that claim.
+    fn back_memory(&mut self, id: u64, size: u64, place: Placement, import: Option<u32>)
+        -> Result<Option<(Handle, Option<SharedBlob>)>> {
+        if size > self.budget { return Ok(None) }
         let host = if place == Placement::HostVisible {
             let rounded = size.checked_next_multiple_of(self.shared.granule()).ok_or(Fatal)?;
             let blob = if let Some(resource) = import {
@@ -191,24 +240,24 @@ impl Vulkan {
                 registry.owners.insert(resource, id);
                 blob
             } else {
-                self.shared.allocate(rounded)?
+                match self.shared.allocate(rounded) {
+                    Ok(blob) => blob,
+                    Err(DeviceError::OutOfMemory) => return Ok(None),
+                    Err(_) => return Err(Fatal),
+                }
             };
             if let Some(slot) = &self.allocation {
                 *slot.0.lock().map_err(|_| Fatal)? = Some((size, blob.clone()));
             }
             Some(blob)
         } else { None };
-        let handle = self.create(GpuOp::AllocateMemory { len: size, align, place })?;
-        if let Some(blob) = &host {
-            if let Some(slot) = &self.allocation {
-                ensure(slot.0.lock().map_err(|_| Fatal)?.is_none())?;
-            }
-            self.shared.registry.lock().map_err(|_| Fatal)?.exports.insert(id, blob.clone());
+        let handle = self.allocate_memory(size, place)?;
+        if let Some(slot) = self.allocation.as_ref().filter(|_| host.is_some()) {
+            // A refused allocation may leave its backing untaken.
+            let untaken = slot.0.lock().map_err(|_| Fatal)?.take();
+            ensure(handle.is_none() || untaken.is_none())?;
         }
-        self.insert(id, Kind::Memory, Some(handle))?;
-        self.resources.memory.insert(id, Memory { handle, size, host });
-        w.created(id);
-        Ok(())
+        Ok(handle.map(|handle| (handle, host)))
     }
 
     // Contexts without direct shared backing stage coherent memory at queue boundaries.
@@ -266,19 +315,22 @@ impl Vulkan {
         let format = format(r.u32()?)?;
         let (width, height) = (r.u32()?, r.u32()?);
         ensure((1..=DIMENSION).contains(&width) && (1..=DIMENSION).contains(&height))?;
-        for _ in 0..4 { ensure(r.u32()? == 1)?; } // depth, mip, layers, samples
-        ensure(r.u32()? <= 1)?;
+        for _ in 0..3 { ensure(r.u32()? == 1)?; } // depth, mip, layers
+        let bits = r.u32()?;
+        let samples = samples(bits)?;
+        let tiling = r.u32()?;
         let flags = r.u32()?;
-        ensure(flags & !discovery::image_support(format, self.caps.family).1 == 0)?;
-        let usage = usage(flags, &[
+        ensure(discovery::sample_counts(format, tiling, flags, &self.caps.images) & bits != 0)?;
+        // Transient memory is an optimization that a linear image cannot use.
+        let usage = usage(flags & !discovery::TRANSIENT, &[
             (1, ImageUsage::TRANSFER_SRC), (2, ImageUsage::TRANSFER_DST), (4, ImageUsage::SAMPLED),
             (16, ImageUsage::COLOR_ATTACHMENT), (32, ImageUsage::DEPTH_ATTACHMENT),
         ])?;
         sharing(r)?;
         r.u32()?;
         let id = r.output()?;
-        let pitch = u64::from(self.caps.image_pitch(width).ok_or(Fatal)?);
-        let info = ImageCreateInfo { width, height, format, row_pitch: None, usage };
+        let pitch = u64::from(self.caps.image_pitch(width, format, samples).ok_or(Fatal)?);
+        let info = ImageCreateInfo { width, height, format, row_pitch: None, usage, samples };
         let image = self.create(GpuOp::CreateImage(info))?;
         self.insert(id, Kind::Image, Some(image))?;
         self.resources.images.insert(image.0, info);
@@ -300,7 +352,7 @@ impl Vulkan {
             let v = r.u32()?;
             ensure(v == 0 || v == component)?;
         }
-        ensure(r.u32()? == if info.format == ImageFormat::D32F { 2 } else { 1 })?;
+        ensure(r.u32()? == if info.format.is_depth() { 2 } else { 1 })?;
         for _ in 0..2 {
             ensure(r.u32()? == 0 && matches!(r.u32()?, 1 | u32::MAX))?;
         }
@@ -346,9 +398,12 @@ impl Vulkan {
         let release = match kind {
             Kind::Memory => {
                 let mut registry = self.shared.registry.lock().map_err(|_| Fatal)?;
-                ensure(!registry.owners.values().any(|&v| v == id))?;
+                // A blob resource keeps its frames past the memory object. Closing
+                // it and vkFreeMemory travel on channels without a common order.
+                registry.owners.retain(|_, owner| *owner != id);
                 registry.exports.remove(&id);
-                self.resources.memory.remove(&id);
+                let memory = self.resources.memory.remove(&id).ok_or(Fatal)?;
+                self.resources.memory_bytes = self.resources.memory_bytes.checked_sub(memory.size).ok_or(Fatal)?;
                 GpuOp::FreeMemory(handle)
             }
             Kind::Buffer => GpuOp::DestroyBuffer(handle),
@@ -364,6 +419,7 @@ impl Vulkan {
             }
             Kind::PipelineLayout => {
                 self.resources.pushes.remove(&id);
+                self.retire_pipelines(handle)?;
                 GpuOp::DestroyPipelineLayout(handle)
             }
             Kind::Sampler => GpuOp::DestroySampler(handle),
@@ -380,7 +436,8 @@ impl Vulkan {
         r.ptr()?;
         r.header(32)?;
         ensure(r.u32()? == 0)?;
-        let mut types = Layout::new();
+        let mut types = Bindings::new();
+        let mut dynamic = 0;
         let mut bindings = Vec::new();
         let mut available = SET_LIMITS;
         for _ in 0..r.count()? {
@@ -406,13 +463,14 @@ impl Vulkan {
                 DescriptorType::StorageBuffer => 3,
                 DescriptorType::StorageBufferDynamic => 4,
             };
+            dynamic += usize::from(matches!(ty, DescriptorType::UniformBufferDynamic | DescriptorType::StorageBufferDynamic));
             available[slot] = available[slot].checked_sub(1).ok_or(Fatal)?;
             bindings.push(DescriptorBinding { binding, ty });
         }
         let id = r.output()?;
         let layout = self.create(GpuOp::CreateDescriptorSetLayout(bindings.into()))?;
         self.insert(id, Kind::SetLayout, Some(layout))?;
-        self.resources.layouts.insert(id, Arc::new(types));
+        self.resources.layouts.insert(id, Arc::new(Layout { bindings: types, dynamic }));
         w.created(id);
         Ok(())
     }
@@ -422,16 +480,16 @@ impl Vulkan {
         r.header(33)?;
         ensure(r.u32()? <= 1)?;
         let max_sets = r.u32()?;
-        let mut remaining = HashMap::<u32, u32>::new();
+        let mut remaining = [0u32; 10];
         for _ in 0..r.count()? {
             let ty = r.u32()?;
             descriptor(ty)?;
-            let count = remaining.entry(ty).or_default();
+            let count = remaining.get_mut(ty as usize).ok_or(Fatal)?;
             *count = count.checked_add(r.u32()?).ok_or(Fatal)?;
         }
         let id = r.output()?;
         self.insert(id, Kind::Pool, None)?;
-        self.resources.pools.insert(id, Pool { max_sets, remaining, sets: HashSet::new() });
+        self.resources.pools.insert(id, Pool { max_sets, remaining, sets: FastSet::default() });
         w.created(id);
         Ok(())
     }
@@ -455,17 +513,17 @@ impl Vulkan {
             let id = r.u64()?;
             let pool = self.resources.pools.get_mut(&pool).ok_or(Fatal)?;
             ensure(pool.sets.len() < pool.max_sets as usize && pool.sets.insert(id))?;
-            let bytes = layout.len() as u64 * std::mem::size_of::<Option<DescriptorWrite>>() as u64;
+            let bytes = layout.bytes();
             ensure(bytes <= self.budget - self.resources.descriptor_bytes)?;
             self.resources.descriptor_bytes += bytes;
-            for binding in layout.values() {
-                let left = pool.remaining.get_mut(&binding.ty).ok_or(Fatal)?;
+            for binding in layout.bindings.values() {
+                let left = pool.remaining.get_mut(binding.ty as usize).ok_or(Fatal)?;
                 *left = left.checked_sub(1).ok_or(Fatal)?;
             }
             let set = self.create(GpuOp::AllocateDescriptorSet(handle))?;
             self.insert(id, Kind::Set, Some(set))?;
-            let mut entries = HashMap::new();
-            for (&binding, slot) in layout.iter() {
+            let mut entries = FastMap::default();
+            for (&binding, slot) in layout.bindings.iter() {
                 if let (0, Some(sampler)) = (slot.ty, slot.immutable) {
                     let write = DescriptorWrite::Sampler { binding, sampler };
                     self.done(GpuOp::UpdateDescriptor { set, write })?;
@@ -492,9 +550,9 @@ impl Vulkan {
             let pool = self.resources.pools.get_mut(&id).ok_or(Fatal)?;
             ensure(pool.sets.remove(&set))?;
             let data = self.resources.sets.remove(&set).ok_or(Fatal)?;
-            self.resources.descriptor_bytes -= data.layout.len() as u64 * std::mem::size_of::<Option<DescriptorWrite>>() as u64;
-            for binding in data.layout.values() {
-                let left = pool.remaining.get_mut(&binding.ty).ok_or(Fatal)?;
+            self.resources.descriptor_bytes -= data.layout.bytes();
+            for binding in data.layout.bindings.values() {
+                let left = pool.remaining.get_mut(binding.ty as usize).ok_or(Fatal)?;
                 *left = left.checked_add(1).ok_or(Fatal)?;
             }
             let handle = self.remove(set, Kind::Set)?.ok_or(Fatal)?;
@@ -526,7 +584,7 @@ impl Vulkan {
                 | DescriptorType::CombinedImageSampler);
             if !image { r.null()?; }
             r.array(count)?;
-            for (binding, slot) in descriptor_span(&layout, binding, count, ty)? {
+            for (binding, slot) in descriptor_span(&layout.bindings, binding, count, ty)? {
                 let write = if image {
                     // VkDescriptorImageInfo carries both handles. Only the
                     // fields selected by descriptorType are initialized.
@@ -566,12 +624,12 @@ impl Vulkan {
             let count = r.u32()? as usize;
             let source = self.resources.sets.get(&src).ok_or(Fatal)?.layout.clone();
             let target = self.resources.sets.get(&dst).ok_or(Fatal)?.layout.clone();
-            let ty = source.get(&from).ok_or(Fatal)?.ty;
-            let reads = descriptor_span(&source, from, count, ty)?;
-            let writes = descriptor_span(&target, binding, count, ty)?;
+            let ty = source.bindings.get(&from).ok_or(Fatal)?.ty;
+            let reads = descriptor_span(&source.bindings, from, count, ty)?;
+            let writes = descriptor_span(&target.bindings, binding, count, ty)?;
             if src == dst {
                 let (lo, hi) = (from.min(binding), from.max(binding));
-                ensure(source.range(lo..hi).count() >= count)?;
+                ensure(source.bindings.range(lo..hi).count() >= count)?;
             }
             for ((from, _), (binding, slot)) in reads.zip(writes) {
                 let mut write = *self.resources.sets.get(&src).and_then(|s| s.entries.get(&from)).ok_or(Fatal)?;
@@ -704,7 +762,7 @@ impl Vulkan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio_gpu::PinnedFrames;
+    use crate::venus::tests::Frame;
     use makepad_os_core::hv::HvSharedFrame;
     use std::sync::atomic::AtomicU32;
 
@@ -742,7 +800,7 @@ mod tests {
     #[test]
     fn descriptor_rollover_stops_at_incompatible_slots() {
         let binding = LayoutBinding { ty: 7, stages: 32, immutable: None };
-        let mut layout = Layout::from([(1, binding), (2, binding)]);
+        let mut layout = Bindings::from([(1, binding), (2, binding)]);
         assert_eq!(descriptor_span(&layout, 1, 2, 7).unwrap().map(|(i, _)| i).collect::<Vec<_>>(), [1, 2]);
         assert!(descriptor_span(&layout, 1, 0, 7).is_err());
         assert!(descriptor_span(&layout, 2, 2, 7).is_err());
@@ -791,14 +849,100 @@ mod tests {
         assert_eq!(vk.check_push(2, 32, 24, 4), Err(Fatal));
     }
 
-    struct Frame(HvSharedFrame, [AtomicU32; 4096]);
+    #[test]
+    fn sets_count_dynamic_bindings_and_draw_on_their_pool_by_type() {
+        let mut vk = Vulkan::soft().unwrap();
+        vk.insert(1, Kind::Device, None).unwrap();
+        let send = |vk: &mut Vulkan, op, ty, body: &dyn Fn(&mut Writer)| {
+            let mut input = Writer::default();
+            input.u64(1);
+            if ty != 0 {
+                input.u64(1);
+                input.chain(ty, &[]);
+            }
+            body(&mut input);
+            vk.resource(op, &mut Reader::new(&input.0), &mut Writer::default())
+        };
+        let list = |w: &mut Writer, n: usize| { w.u32(n as u32); w.u64(n as u64); };
+        let output = |w: &mut Writer, id| for n in [0, 1, id] { w.u64(n); };
+        let layout = |vk: &mut Vulkan, id, types: &[u32]| send(vk, 72, 32, &|w| {
+            w.u32(0);
+            list(w, types.len());
+            for (i, &ty) in types.iter().enumerate() {
+                w.words(&[i as u32, ty, 1, 32]);
+                w.u64(0);
+            }
+            output(w, id);
+        });
+        layout(&mut vk, 10, &[8, 7, 9, 6, 8]).unwrap();
+        layout(&mut vk, 11, &[7]).unwrap();
+        layout(&mut vk, 12, &[2]).unwrap();
+        assert_eq!(layout(&mut vk, 13, &[10]), Err(Fatal));
+        let pool = |vk: &mut Vulkan, id, sizes: &[[u32; 2]]| send(vk, 74, 33, &|w| {
+            w.words(&[1, 8]);
+            list(w, sizes.len());
+            for size in sizes { w.words(size); }
+            output(w, id);
+        });
+        // Sizes of one type add up. A type the renderer does not know is refused.
+        pool(&mut vk, 20, &[[8, 1], [8, 1], [9, 1], [7, 2], [6, 1]]).unwrap();
+        for ty in [3, 10, u32::MAX] { assert_eq!(pool(&mut vk, 21, &[[ty, 1]]), Err(Fatal)); }
+        let allocate = |vk: &mut Vulkan, layout, id| send(vk, 77, 34, &|w| {
+            w.u64(20);
+            list(w, 1);
+            w.u64(layout);
+            w.u64(1);
+            w.u64(id);
+        });
+        allocate(&mut vk, 10, 30).unwrap();
+        allocate(&mut vk, 11, 31).unwrap();
+        assert_eq!((vk.dynamic_offsets(30), vk.dynamic_offsets(31), vk.dynamic_offsets(32)), (Ok(3), Ok(0), Err(Fatal)));
+        // Freeing returns the descriptors.
+        send(&mut vk, 78, 0, &|w| { w.u64(20); list(w, 1); w.u64(30); }).unwrap();
+        assert_eq!(vk.dynamic_offsets(30), Err(Fatal));
+        allocate(&mut vk, 10, 33).unwrap();
+        assert_eq!(vk.dynamic_offsets(33), Ok(3));
+        assert_eq!(allocate(&mut vk, 11, 34), Err(Fatal), "no storage buffer is left");
+        assert_eq!(allocate(&mut vk, 12, 35), Err(Fatal), "the pool never had a sampled image");
+    }
 
-    impl PinnedFrames for Frame {
-        fn count(&self) -> usize { 1 }
-        fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32]) {
-            assert_eq!(index, 0);
-            (&self.0, &self.1[..(self.0.len / 4) as usize])
+    #[test]
+    fn heap_usage_follows_live_memory() {
+        let mut vk = Vulkan::soft().unwrap();
+        let allocate = |vk: &mut Vulkan, id, size| {
+            let mut input = Writer::default();
+            input.u64(1);
+            input.chain(5, &[]);
+            input.u64(size);
+            input.u32(1);
+            for n in [0, 1, id] { input.u64(n); }
+            let mut reply = Writer::default();
+            vk.allocate(&mut Reader::new(&input.0), &mut reply).map(|()| reply.0)
+        };
+        let free = |vk: &mut Vulkan, id| {
+            let mut input = Writer::default();
+            for n in [id, 0] { input.u64(n); }
+            vk.destroy_resource(22, &mut Reader::new(&input.0))
+        };
+        allocate(&mut vk, 2, 4096).unwrap();
+        allocate(&mut vk, 3, 100).unwrap();
+        assert_eq!(vk.resources.heap_usage(), 4196);
+        // Over the heap, then over what the live allocations leave of it.
+        let mut refused = Writer::default();
+        refused.u32((-2i32) as u32);
+        refused.u64(1);
+        refused.u64(0);
+        for size in [vk.budget + 1, vk.budget] {
+            assert_eq!(allocate(&mut vk, 4, size), Ok(refused.0.clone()));
+            assert_eq!((free(&mut vk, 4), vk.resources.heap_usage()), (Err(Fatal), 4196));
+            // A bad ID is an error in the stream even when nothing fits.
+            for id in [0, 2] { assert_eq!(allocate(&mut vk, id, size), Err(Fatal)); }
         }
+        assert_eq!(allocate(&mut vk, 5, 0), Err(Fatal));
+        free(&mut vk, 2).unwrap();
+        assert_eq!((free(&mut vk, 2), vk.resources.heap_usage()), (Err(Fatal), 100));
+        free(&mut vk, 3).unwrap();
+        assert_eq!(vk.resources.heap_usage(), 0);
     }
 
     struct Worker {
@@ -885,6 +1029,139 @@ mod tests {
             assert_eq!(outcome, GpuReply::Submit(SubmitOutcome::Submitted(1)));
             vk.download().unwrap();
             assert_eq!(exported.word(offset).unwrap().load(Ordering::Acquire), 42);
+        }
+    }
+
+    /// A heap which asks its test whether each allocation fits.
+    struct Heap<F> {
+        caps: GpuCaps,
+        slot: SharedAllocation,
+        fits: F,
+        count: u32,
+    }
+
+    impl<F: FnMut() -> bool + Send> GpuContext for Heap<F> {
+        fn caps(&self) -> &GpuCaps { &self.caps }
+        fn budget(&self) -> Budget { Budget { cap: 8 * FRAME_SIZE, used: 0 } }
+        fn alloc(&mut self, len: u64, _: u64, _: Placement) -> Exec<GpuMem> {
+            if !(self.fits)() { return Err(GpuError::OutOfMemory) }
+            self.slot.take(len).unwrap();
+            self.count += 1;
+            Ok(GpuMem { id: MemId(self.count), va: u64::from(self.count) * FRAME_SIZE, len, host: None })
+        }
+        fn host_len(&self, mem: GpuMem) -> Option<u64> { Some(mem.len) }
+        fn free(&mut self, _: MemId, _: u64) {}
+        fn read_host(&self, _: MemId, _: u64, _: &mut [u8]) -> Exec<()> { Err(GpuError::Unsupported) }
+        fn write_host(&mut self, _: MemId, _: u64, _: &[u8]) -> Exec<()> { Err(GpuError::Unsupported) }
+        fn load_kernel(&mut self, _: &NativeKernel) -> Exec<KernelId> { Err(GpuError::Unsupported) }
+        fn load_draw(&mut self, _: &NativeDraw) -> Exec<DrawProgId> { Err(GpuError::Unsupported) }
+        fn try_submit(&mut self, _: &[Cmd<'_>]) -> Exec<Option<u64>> { Err(GpuError::Unsupported) }
+        fn poll(&mut self) -> Progress { Progress { fault: None, done: 0 } }
+        fn destroy(self: Box<Self>) -> Teardown { Teardown::default() }
+    }
+
+    /// Context 1, whose decoder is the test itself.
+    fn heap(fits: impl FnMut() -> bool + Send + 'static) -> (VenusBackend, Vulkan) {
+        let mut fits = Some(fits);
+        let mut venus = VenusBackend::new_shared_with_granule(PAGE, move |_, slot| {
+            let isa: Arc<dyn IsaBackend> = Arc::new(soft::MockIsaBackend);
+            let allocate: BlobAllocator = Arc::new(|size| {
+                assert_eq!(size, PAGE);
+                SharedBlob::pinned(Frame(HvSharedFrame { len: size, ..Default::default() },
+                    [const { AtomicU32::new(0) }; 4096]))
+            });
+            Ok((Heap { caps: GpuCaps::default(), slot, fits: fits.take().unwrap(), count: 0 }, isa, allocate))
+        });
+        let vk = (venus.factory)(1).unwrap();
+        venus.contexts.insert(1, Context { shared: vk.shared.clone(), decoder: None, waits: Vec::new(), barrier: None, reported: false });
+        (venus, vk)
+    }
+
+    /// The VkResult of one page of host-visible memory.
+    fn allocate_page(vk: &mut Vulkan, id: u64, import: Option<u32>) -> Result<i32> {
+        let mut request = Writer::default();
+        request.u64(1);
+        if let Some(resource) = import {
+            request.chain(5, &[1000384002]);
+            request.u32(resource);
+        } else {
+            request.chain(5, &[]);
+        }
+        request.u64(PAGE);
+        request.u32(0);
+        for n in [0, 1, id] { request.u64(n); }
+        let mut reply = Writer::default();
+        vk.allocate(&mut Reader::new(&request.0), &mut reply)?;
+        Ok(Reader::new(&reply.0).u32()? as i32)
+    }
+
+    fn free_page(vk: &mut Vulkan, id: u64) {
+        let mut request = Writer::default();
+        for n in [id, 0] { request.u64(n); }
+        vk.destroy_resource(22, &mut Reader::new(&request.0)).unwrap();
+    }
+
+    #[test]
+    fn a_refused_allocation_leaves_its_import_and_backing_free() {
+        let (mut venus, mut vk) = heap(|| false);
+        venus.create_blob(1, 3, 0, PAGE).unwrap();
+        for _ in 0..2 {
+            assert_eq!(allocate_page(&mut vk, 7, Some(3)), Ok(-2));
+            let registry = vk.shared.registry.lock().unwrap();
+            assert!(registry.exports.is_empty() && registry.owners.is_empty());
+            assert!(vk.allocation.as_ref().unwrap().0.lock().unwrap().is_none());
+        }
+        assert!(!vk.shared.stopped() && vk.objects.is_empty());
+    }
+
+    /// RESOURCE_UNREF and RESOURCE_CREATE_BLOB run on the device thread, so
+    /// both may complete while the decoder waits for the GPU to map an import.
+    #[test]
+    fn a_resource_id_reused_during_its_import_stays_importable() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        // The ID stays closed, gets a fresh blob, or gets the export of memory 9.
+        for (fits, reuse) in [true, false].into_iter().flat_map(|fits| [None, Some(0), Some(9)].map(|blob| (fits, blob))) {
+            let (entered, mapping) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let (mut venus, mut vk) = heap(move || {
+                entered.send(()).unwrap();
+                paused.recv_timeout(TIMEOUT).unwrap()
+            });
+            resume.send(true).unwrap();
+            assert_eq!(allocate_page(&mut vk, 9, None), Ok(0));
+            mapping.recv_timeout(TIMEOUT).unwrap();
+
+            venus.create_blob(1, 3, 0, PAGE).unwrap();
+            let mut vk = thread::scope(|scope| {
+                let import = scope.spawn(move || {
+                    let result = allocate_page(&mut vk, 7, Some(3));
+                    (vk, result)
+                });
+                mapping.recv_timeout(TIMEOUT).unwrap();
+                assert_eq!(venus.contexts[&1].shared.registry.lock().unwrap().owners.get(&3), Some(&7));
+                venus.unref(1, 3);
+                if let Some(blob) = reuse { venus.create_blob(1, 3, blob, PAGE).unwrap(); }
+                resume.send(fits).unwrap();
+                let (vk, result) = import.join().unwrap();
+                assert_eq!(result, Ok(if fits { 0 } else { -2 }));
+                vk
+            });
+            {
+                let registry = vk.shared.registry.lock().unwrap();
+                assert_eq!(registry.owners.get(&3).copied(), reuse.filter(|&blob| blob != 0));
+                assert_eq!(registry.exports.contains_key(&7), fits);
+            }
+
+            // Memory 9 owns its export until it is freed. The resource remains.
+            if reuse == Some(9) { free_page(&mut vk, 9); }
+            if reuse.is_none() { venus.create_blob(1, 3, 0, PAGE).unwrap(); }
+            resume.send(true).unwrap();
+            assert_eq!(allocate_page(&mut vk, 8, Some(3)), Ok(0));
+            if fits { free_page(&mut vk, 7); }
+            vk.shared.blob(3).unwrap().word(0).unwrap().store(41, Ordering::Release);
+            let registry = vk.shared.registry.lock().unwrap();
+            assert_eq!(registry.owners.get(&3), Some(&8));
+            assert_eq!(registry.exports[&8].word(0).unwrap().load(Ordering::Acquire), 41);
         }
     }
 }

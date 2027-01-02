@@ -4,7 +4,8 @@
 #[allow(dead_code)]
 mod platform_gen;
 
-use relax_compiler::unitgraph::{ScriptAnswer, ScriptEnv};
+use relax_compiler::unitgraph::{self_stamp, write_answer_file, ScriptAnswer, ScriptEnv};
+use std::path::Path;
 
 /// For this checkout's makepad-platform: a package whose build.rs and build_gen.rs read as these (an
 /// app on a registry release, another checkout's edit) runs its own script.
@@ -41,7 +42,7 @@ pub static AI_LLM: ScriptAnswer = ScriptAnswer {
 };
 
 pub static AI_MODELS_COMMON: ScriptAnswer = ScriptAnswer {
-    package: "makepad-ai-models-common",
+    package: "makepad-ai-common",
     sources: &[("build.rs", "sha256:a62b4a726ad20b696cfe66c515349504befcc3e0fad83f9a1447549e22397e93")],
     answer: models_common,
 };
@@ -52,6 +53,37 @@ pub static RUN_RUNNER: ScriptAnswer = ScriptAnswer {
     answer: run_runner,
 };
 
+/// The native macro sets' scripts: the linked set gives the rows and the generator, so both the
+/// script and the generator's sources must read as the ones it was built with. self_stamp.rs writes
+/// the stamp these answers make themselves.
+pub static NATIVE_MACROS: ScriptAnswer = ScriptAnswer {
+    package: "relax-native-macros",
+    sources: &[
+        ("build.rs", include_str!("../../../libs/relax/native_macros/build.rs")),
+        ("gen.rs", include_str!("../../../libs/relax/native_macros/gen.rs")),
+        ("src/native_cfg.rs", include_str!("../../../libs/relax/native_macros/src/native_cfg.rs")),
+        ("../build_sources.rs", include_str!("../../../libs/relax/build_sources.rs")),
+        ("../base/src/toml/parser.rs", include_str!("../../../libs/relax/base/src/toml/parser.rs")),
+        ("../self_stamp.rs", SELF_STAMP),
+    ],
+    answer: |e| native_macros(e, "relax-native-macros", &relax_native_macros::BASE),
+};
+
+pub static RUN_NATIVE_MACROS: ScriptAnswer = ScriptAnswer {
+    package: "makepad-run-native-macros",
+    sources: &[
+        ("build.rs", include_str!("../native_macros/build.rs")),
+        ("../../../libs/relax/native_macros/gen.rs", include_str!("../../../libs/relax/native_macros/gen.rs")),
+        ("../../../libs/relax/native_macros/src/native_cfg.rs", include_str!("../../../libs/relax/native_macros/src/native_cfg.rs")),
+        ("../../../libs/relax/build_sources.rs", include_str!("../../../libs/relax/build_sources.rs")),
+        ("../../../libs/relax/base/src/toml/parser.rs", include_str!("../../../libs/relax/base/src/toml/parser.rs")),
+        ("../../../libs/relax/self_stamp.rs", SELF_STAMP),
+    ],
+    answer: |e| native_macros(e, "makepad-run-native-macros", &makepad_run_native_macros::SET),
+};
+
+const SELF_STAMP: &str = "sha256:2abdccf7bef2ad9cf1eec48ad9909110ea60a9cb2692444e8449220f01e57016";
+
 pub static ALL: &[&ScriptAnswer] = &[
     &PLATFORM,
     &AI_CUDA,
@@ -60,6 +92,8 @@ pub static ALL: &[&ScriptAnswer] = &[
     &AI_LLM,
     &AI_MODELS_COMMON,
     &RUN_RUNNER,
+    &NATIVE_MACROS,
+    &RUN_NATIVE_MACROS,
 ];
 
 fn var<'a>(e: &ScriptEnv<'a>, name: &str) -> Option<&'a str> {
@@ -172,6 +206,21 @@ fn run_runner(e: &ScriptEnv) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// The script's files, from the set's own generator. The stamp alone differs from the script's: it
+/// holds the macro sources and the generator, as the codegen identity needs, and no compiler,
+/// flags or paths, so a device and a host that build one tree agree on it.
+fn native_macros(e: &ScriptEnv, package: &str, set: &relax_native_macros::Set) -> Result<Vec<String>, String> {
+    let manifest = var(e, "CARGO_MANIFEST_DIR").ok_or("missing native macros manifest directory")?;
+    let relax_native_macros::Generated { files, stamped, mut lines } = set.generate(Path::new(manifest))?;
+    let features = e.env.iter().filter(|(k, _)| k.starts_with("CARGO_FEATURE_")).map(|(k, _)| k.clone()).collect();
+    let stamp = self_stamp(package, features, &stamped);
+    let out = (e.source_out_dir)(stamp as u64);
+    for (name, text) in &files { write_answer_file(&out.join(name), text)?; }
+    write_answer_file(&out.join("src_stamp.rs"), &format!("/// This crate's source stamp (libs/relax/self_stamp.rs).\npub const SRC_STAMP: u128 = 0x{stamp:032x};\n"))?;
+    lines.push(format!("cargo:rustc-env=RELAX_SRC_STAMP={stamp:032x}"));
+    Ok(lines)
+}
+
 /// What makepad-platform's build.rs (platform/build.rs) gives the build, from the code build.rs
 /// includes (platform/build_gen.rs), without running the script: its cfgs (`apple_sim` from the
 /// target, the `lines` / `apple_bundle` words of the MAKEPAD_BUILD variable) and its two OUT_DIR
@@ -200,7 +249,7 @@ fn platform(e: &ScriptEnv) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use relax_compiler::unitgraph::{self, GraphUnit, Units};
     use std::process::Command;
 
     #[test]
@@ -208,7 +257,7 @@ mod tests {
         let run = |a: &ScriptAnswer, os: &str, extra: &[(&str, &str)]| {
             let mut env = vec![("CARGO_CFG_TARGET_OS".into(), os.to_string()), ("CARGO_MANIFEST_DIR".into(), "package".into())];
             env.extend(extra.iter().map(|&(k, v)| (k.into(), v.into())));
-            (a.answer)(&ScriptEnv { env: &env, target: "", out_dir: Path::new(".") }).unwrap()
+            (a.answer)(&ScriptEnv { env: &env, target: "", out_dir: Path::new("."), source_out_dir: &|_| ".".into() }).unwrap()
         };
         let feature = ("CARGO_FEATURE_CUDA", "1");
         let disabled = ("MAKEPAD_GGML_NO_CUDA", " Yes ");
@@ -244,7 +293,7 @@ mod tests {
             let env = [("CARGO_CFG_TARGET_OS", "macos"), ("CARGO_MANIFEST_DIR", "package"),
                 ("CARGO_FEATURE_METAL_PRECOMPILE", "1"), ("MAKEPAD_GGML_METAL_PRECOMPILE", "yes"),
                 ("RELAX_BUILD_SCRIPT", "1")].map(|(k, v)| (k.to_string(), v.to_string()));
-            let e = ScriptEnv { env: &env, target: "aarch64-apple-darwin", out_dir: &out };
+            let e = ScriptEnv { env: &env, target: "aarch64-apple-darwin", out_dir: &out, source_out_dir: &|_| out.clone() };
             let lines = (answer.answer)(&e).unwrap();
             assert!(std::fs::read(&library).unwrap().is_empty());
             let stamp = std::fs::metadata(&library).unwrap().modified().unwrap();
@@ -307,5 +356,150 @@ mod tests {
         assert!(platform_gen::app_meta_gen(&out).contains("\"Some app\""));
         assert!(platform_gen::app_icon_gen(&out).source.contains("icon_64.png"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Both sets' build scripts, compiled and run for real in a copy of the tree, write the files
+    /// their answers write and watch the same packages. The stamps differ in value alone, and the
+    /// answer's follows the macro sources. A changed script or generator is not answered.
+    #[test]
+    fn native_macro_answers_are_byte_identical_to_the_build_scripts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let tmp = std::env::temp_dir().join(format!("relax-native-macro-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = tmp.canonicalize().unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(tmp.clone());
+        let copy = |rel: &Path| {
+            let to = tmp.join(rel);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(&to, std::fs::read(root.join(rel)).unwrap_or_else(|e| panic!("{}: {e}", rel.display()))).unwrap();
+        };
+        let sets = [(&NATIVE_MACROS, "libs/relax/native_macros", &relax_native_macros::BASE), (&RUN_NATIVE_MACROS, "tools/run/native_macros", &makepad_run_native_macros::SET)];
+        for (answer, dir, set) in sets {
+            for file in answer.sources.iter().map(|(f, _)| *f).chain(["Cargo.toml", "src/lib.rs"]) { copy(&Path::new(dir).join(file)); }
+            for (package, file) in set.packages.iter().flat_map(|p| p.files.iter().map(move |(f, _)| (p, f))) { copy(&Path::new(dir).join(package.dir).join(file)); }
+        }
+        for file in ["libs/relax/base/src/sha256.rs", "libs/relax/base/src/srchash.rs", "libs/relax/print_direct.rs"] { copy(Path::new(file)); }
+        for entry in std::fs::read_dir(root.join("libs/relax/lex/src")).unwrap() { copy(&Path::new("libs/relax/lex/src").join(entry.unwrap().file_name())); }
+
+        let rustc = |args: &[&str], source: &str| {
+            let built = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into())).current_dir(&tmp).env("RELAX_SRC_STAMP", "0".repeat(32))
+                .args(["--edition", "2021", "--cap-lints", "allow", "-C", "debuginfo=0", "-L", "."]).args(args).arg(source).output().expect("rustc");
+            assert!(built.status.success(), "{source}: {}", String::from_utf8_lossy(&built.stderr));
+        };
+        rustc(&["--crate-type", "rlib", "--crate-name", "makepad_thread_local"], "libs/thread_local/src/lib.rs");
+        rustc(&["--crate-type", "rlib", "--crate-name", "relax_lex", "--extern", "makepad_thread_local"], "libs/relax/lex/src/lib.rs");
+        for (answer, dir, _) in sets {
+            let manifest = tmp.join(dir);
+            let [script_out, answer_out] = ["script", "answer"].map(|n| tmp.join(n).join(answer.package));
+            std::fs::create_dir_all(&script_out).unwrap();
+            let exe = tmp.join(format!("run-{}", answer.package));
+            rustc(&["--crate-name", "build_script_build", "--extern", "relax_lex", "-o", exe.to_str().unwrap()], manifest.join("build.rs").to_str().unwrap());
+            let ran = Command::new(&exe).current_dir(&manifest).env("OUT_DIR", &script_out).env("CARGO_MANIFEST_DIR", &manifest).env("CARGO_PKG_NAME", answer.package).output().expect("build script");
+            assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+            let env = [("CARGO_MANIFEST_DIR".to_string(), manifest.display().to_string())];
+            let run = || (answer.answer)(&ScriptEnv { env: &env, target: "", out_dir: Path::new("unused"), source_out_dir: &|_| answer_out.clone() }).unwrap();
+            let mut lines = run();
+            for file in ["sources.rs", "bindings.rs"] {
+                assert!(std::fs::read(script_out.join(file)).unwrap() == std::fs::read(answer_out.join(file)).unwrap(), "{}: {file} differs", answer.package);
+            }
+            let stamp = |out: &Path| {
+                let text = std::fs::read_to_string(out.join("src_stamp.rs")).unwrap();
+                let (head, value) = text.split_once("0x").unwrap();
+                let (value, tail) = value.split_at(32);
+                assert!(value.bytes().all(|b| b.is_ascii_hexdigit()), "{text}");
+                (format!("{head}{tail}"), value.to_string())
+            };
+            let (shape, value) = stamp(&answer_out);
+            assert_eq!(shape, stamp(&script_out).0);
+            assert_eq!(lines.pop().unwrap(), format!("cargo:rustc-env=RELAX_SRC_STAMP={value}"));
+            let said = String::from_utf8(ran.stdout).unwrap();
+            assert!(!lines.is_empty() && said.ends_with(&format!("{}\n", lines.join("\n"))), "{said}");
+            let written = std::fs::metadata(answer_out.join("sources.rs")).unwrap().modified().unwrap();
+            run();
+            assert_eq!(stamp(&answer_out).1, value, "one tree, one stamp");
+            assert_eq!(std::fs::metadata(answer_out.join("sources.rs")).unwrap().modified().unwrap(), written);
+        }
+
+        // a tree on no disk, as MakepadOS's /src: its own paths, the same files and stamp
+        let mount = "/relax-native-macro-scripts";
+        relax_compiler::vfs::mount_folder(mount, &tmp);
+        for (_, dir, set) in sets {
+            let (disk, mounted) = (set.generate(&tmp.join(dir)).unwrap(), set.generate(&Path::new(mount).join(dir)).unwrap());
+            assert!(disk.stamped == mounted.stamped);
+            if cfg!(unix) {
+                let at_mount = |text: &str| text.replace(tmp.to_str().unwrap(), mount);
+                assert_eq!(disk.files.map(|(name, text)| (name, at_mount(&text))), mounted.files);
+                assert_eq!(disk.lines.iter().map(|l| at_mount(l)).collect::<Vec<_>>(), mounted.lines);
+            }
+        }
+
+        // both scripts are answered in a graph, each until it or its generator changes
+        let units = sets.iter().enumerate().flat_map(|(i, (answer, dir, _))| {
+            let dir = relax_compiler::vfs::normalize_path(&tmp.join(dir).to_string_lossy());
+            let unit = |kind: &str, mode: &str, file: &str, deps: Vec<usize>| GraphUnit {
+                pkg_id: format!("path+file://{dir}#{}@0.1.0", answer.package), src_path: format!("{dir}/{file}"), name: answer.package.replace('-', "_"),
+                kind: vec![kind.into()], mode: mode.into(), edition: "2021".into(), deps: deps.into_iter().map(|d| (d, String::new())).collect(), ..Default::default() };
+            [unit("lib", "build", "src/lib.rs", vec![3 * i + 1]), unit("custom-build", "run-custom-build", "build.rs", vec![3 * i + 2]), unit("custom-build", "build", "build.rs", vec![])]
+        }).collect();
+        unitgraph::register_script_answer(&NATIVE_MACROS);
+        unitgraph::register_script_answer(&RUN_NATIVE_MACROS);
+        let g = unitgraph::load(&Units { units, roots: vec![0, 3], ..Default::default() }, true, false).unwrap();
+        let answered = || g.build_scripts.iter().map(|bs| (g.pkg[bs.krate].1.as_str(), g.answered(bs))).collect::<Vec<_>>();
+        let (base, run) = (NATIVE_MACROS.package, RUN_NATIVE_MACROS.package);
+        assert_eq!(answered(), [(base, true), (run, true)]);
+        let edited = |file: &str, expected: [bool; 2]| {
+            let (path, text) = (tmp.join(file), std::fs::read_to_string(tmp.join(file)).unwrap());
+            std::fs::write(&path, format!("{text}\n// edited")).unwrap();
+            assert_eq!(answered(), [(base, expected[0]), (run, expected[1])], "{file}");
+            std::fs::write(&path, text).unwrap();
+        };
+        edited("libs/relax/native_macros/build.rs", [false, true]);
+        edited("tools/run/native_macros/build.rs", [true, false]);
+        for shared in ["libs/relax/native_macros/gen.rs", "libs/relax/self_stamp.rs"] { edited(shared, [false, false]); }
+
+        // the codegen identity holds Makepad's stamp: an edited derive gives another
+        let derive = tmp.join("platform/script/derive_impl/src/lib.rs");
+        let generated = |set: &relax_native_macros::Set, dir: &str| self_stamp("p", vec![], &set.generate(&tmp.join(dir)).unwrap().stamped);
+        let before = sets.map(|(_, dir, set)| generated(set, dir));
+        std::fs::write(&derive, format!("{}\n// edited", std::fs::read_to_string(&derive).unwrap())).unwrap();
+        let after = sets.map(|(_, dir, set)| generated(set, dir));
+        assert!(after[0] == before[0] && after[1] != before[1]);
+    }
+
+    #[test]
+    fn every_script_answer_matches_its_workspace_package_and_sources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let dirs = [
+            ("makepad-platform", "platform"),
+            ("makepad-ai-cuda", "libs/ai/cuda"),
+            ("makepad-ai-metal", "libs/ai/metal"),
+            ("makepad-ai-speech", "libs/ai/models/speech"),
+            ("makepad-ai-llm", "libs/ai/llm"),
+            ("makepad-ai-common", "libs/ai/models/common"),
+            ("relax-runner", "tools/run/runner"),
+            ("relax-native-macros", "libs/relax/native_macros"),
+            ("makepad-run-native-macros", "tools/run/native_macros"),
+        ];
+        assert_eq!(ALL.len(), dirs.len());
+        for (answer, (expected_pkg, rel)) in ALL.iter().zip(dirs) {
+            assert_eq!(answer.package, expected_pkg);
+            let dir = root.join(rel);
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+            let declared = format!("name = \"{expected_pkg}\"");
+            let in_package = manifest.lines().map(str::trim).skip_while(|&l| l != "[package]").skip(1)
+                .take_while(|l| !l.starts_with('[')).any(|l| l == declared);
+            assert!(in_package, "{rel}/Cargo.toml [package] missing {declared}");
+            for (file, expected) in answer.sources {
+                let bytes = std::fs::read(dir.join(file)).unwrap();
+                if let Some(digest) = expected.strip_prefix("sha256:") {
+                    assert_eq!(relax_compiler::sha256::sha256_hex(&bytes), digest, "{rel}/{file}");
+                } else {
+                    assert_eq!(bytes, expected.as_bytes(), "{rel}/{file}");
+                }
+            }
+        }
     }
 }

@@ -8,6 +8,7 @@ use crate::parser::{block_items, items, trim_ws, Declaration, List};
 use crate::registered::{PropertyRule, Syntax};
 use crate::tokenizer::{block_end, Token};
 use crate::values::comp_ident;
+use makepad_compact_str::CompactStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,15 +73,15 @@ fn new_scope() -> u64 {
 
 #[derive(Clone)]
 enum Binding {
-    Private(String),
-    Argument(String),
+    Private(CompactStr),
+    Argument(CompactStr),
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Bindings(HashMap<String, Binding>);
+pub(super) struct Bindings(HashMap<CompactStr, Binding>);
 
 impl Bindings {
-    fn key(&self, name: &str) -> Option<&String> {
+    fn key(&self, name: &str) -> Option<&CompactStr> {
         match self.0.get(name)? {
             Binding::Private(key) | Binding::Argument(key) => Some(key),
         }
@@ -209,7 +210,7 @@ impl<'a> Frame<'a> {
         if !def.params.is_empty() {
             let scope = new_scope();
             for p in &def.params {
-                frame.vars.0.insert(p.name.clone(), Binding::Argument(format!("{PRIVATE}{scope}{}", p.name)));
+                frame.vars.0.insert(p.name.as_str().into(), Binding::Argument(format_args!("{PRIVATE}{scope}{}", p.name).into()));
             }
         }
         for (i, p) in def.params.iter().enumerate() {
@@ -221,8 +222,8 @@ impl<'a> Frame<'a> {
                 value
             } else if let Some(default) = &p.default {
                 if comp_ident(default).is_some_and(|w| w.eq_ignore_ascii_case("inherit") || w.eq_ignore_ascii_case("unset")) {
-                    let name = self.vars.key(&p.name).unwrap_or(&p.name);
-                    vec![Token::Function("var".into()), Token::Ident(name.clone()), Token::RightParen]
+                    let name = self.vars.key(&p.name).map_or(p.name.as_str(), |key| key);
+                    vec![Token::Function("var".into()), Token::Ident(name.into()), Token::RightParen]
                 } else {
                     let mut value = default.clone();
                     frame.vars.rewrite(&mut value, Some(&self.vars));
@@ -237,7 +238,7 @@ impl<'a> Frame<'a> {
             // value is inherited by a nested selector. Untyped ones keep tokens.
             if p.syntax != Syntax::Universal {
                 frame.parameter_types.push(PropertyRule {
-                    name: name.clone(), syntax: p.syntax.clone(), inherits: true, initial: None,
+                    name: name.to_string(), syntax: p.syntax.clone(), inherits: true, initial: None,
                 });
             }
             frame.parameters.push(Declaration { name, value, important: false, raw: None });
@@ -282,7 +283,7 @@ impl<'a> Frame<'a> {
                     name: key.clone(), syntax, inherits: true, initial: None,
                 });
             }
-            self.vars.0.insert(name, Binding::Private(key));
+            self.vars.0.insert(name.into(), Binding::Private(key.into()));
         }
         Some(saved)
     }
@@ -291,7 +292,7 @@ impl<'a> Frame<'a> {
         for (field, _) in private_declarations(body) {
             if matches!(self.vars.0.get(field.name), Some(Binding::Private(_))) {
                 let value = field.default.unwrap_or_default().to_vec();
-                let mut d = Declaration { name: field.name.to_owned(), value, important: false, raw: None };
+                let mut d = Declaration { name: field.name.into(), value, important: false, raw: None };
                 self.bind(&mut d);
                 decls.push(d);
             }
@@ -300,7 +301,7 @@ impl<'a> Frame<'a> {
 
     pub(super) fn bind(&self, d: &mut Declaration) {
         if self.vars.0.is_empty() { return }
-        if let Some(Binding::Private(name)) = self.vars.0.get(&d.name) { d.name.clone_from(name); }
+        if let Some(Binding::Private(name)) = self.vars.0.get(d.name.as_str()) { d.name.clone_from(name); }
         if !crate::attr::contains_subst(&d.value) { return }
         self.vars.rewrite(&mut d.value, None);
         d.raw = None;

@@ -266,11 +266,12 @@ mod tests {
         let full: &[u8] = b"\x0aScope A4F2\x0e_makepad-scope\x04_tcp\x05local\0";
         let host: &[u8] = b"\x12makepad-scope-a4f2\x05local\0";
         [
-            &[0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0][..],
+            &[0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 1][..],
             service, &[0, 12, 0, 1, 0, 0, 0, ttl, 0, 38], full,
             full, &[0, 33, 0x80, 1, 0, 0, 0, ttl, 0, 32, 0, 0, 0, 0, 0x15, 0xB8], host,
             full, &[0, 16, 0x80, 1, 0, 0, 0, ttl, 0, 4], b"\x03v=1",
             host, &[0, 1, 0x80, 1, 0, 0, 0, ttl, 0, 4, 192, 0, 2, 77],
+            host, &[0, 47, 0x80, 1, 0, 0, 0, ttl, 0, 29], host, &[0, 1, 0x40],
         ]
         .concat()
     }

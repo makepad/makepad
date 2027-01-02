@@ -113,6 +113,8 @@ impl MenuItem {
         // App ids can themselves contain dots (foreign desktop entries).
         if self.id.starts_with("window-menu.") { return "window-menu"; }
         if self.id.starts_with("dock.") { return "dock"; }
+        // The settings window leads the menu of the desktop's settings.
+        if self.id == "system.settings" { return "style"; }
         match self.id.rfind('.') {
             Some(i) => &self.id[..i],
             None => "",
@@ -138,8 +140,10 @@ impl MenuItem {
 /// The omarchy menu tree (`default/omarchy/omarchy-menu.jsonc`), root order
 /// and children as declared. Entries with nothing behind them in nested
 /// mode are listed and DISABLED rather than dropped, so the menu keeps its
-/// real shape and tells the truth about what it can do.
-pub fn omarchy_tree() -> Vec<MenuItem> {
+/// real shape and tells the truth about what it can do. `style` is the
+/// exception: it is the desktop's Settings menu too, so it holds what works
+/// here (`bare_metal`: a desktop on no other OS, without a headset).
+pub fn omarchy_tree(bare_metal: bool) -> Vec<MenuItem> {
     let mut v: Vec<MenuItem> = Vec::new();
     let mut menu = |id: &str, label: &str, ico: Ico| {
         v.push(MenuItem::new(id, label, MenuKind::Menu).icon(ico));
@@ -194,18 +198,15 @@ pub fn omarchy_tree() -> Vec<MenuItem> {
     ] {
         child("trigger", leaf, label, MenuKind::Action);
     }
+    child("system", "settings", "System Settings…", MenuKind::Action);
     for (leaf, label) in [
         ("theme", "Theme"),
         ("background", "Background"),
-        ("unlock", "Unlock"),
-        ("font", "Font"),
         ("bar", "Bar"),
-        ("hyprland", "Hyprland"),
-        ("screensaver", "Screensaver"),
-        ("about", "About"),
         ("vr", "VR Mode"),
         ("vr-recenter", "VR Recenter"),
     ] {
+        if bare_metal && leaf.starts_with("vr") { continue; }
         child("style", leaf, label, MenuKind::Action);
     }
     for (leaf, label) in [
@@ -293,11 +294,18 @@ pub fn omarchy_tree() -> Vec<MenuItem> {
             "Every binding this desktop answers to",
         ),
         (
+            "system.settings",
+            MenuKind::Action,
+            Some(Ico::Monitor),
+            &["settings", "preferences"],
+            "Displays, sound, network and the rest",
+        ),
+        (
             "style.theme",
             MenuKind::Menu,
             Some(Ico::Moon),
             &["theme", "themes"],
-            "Switch or import a theme",
+            if bare_metal { "Switch theme" } else { "Switch or import a theme" },
         ),
         (
             "style.background",
@@ -348,6 +356,7 @@ pub fn omarchy_tree() -> Vec<MenuItem> {
         "learn",
         "learn.keybindings",
         "style",
+        "system.settings",
         "style.theme",
         "style.background",
         "style.bar",
@@ -363,8 +372,9 @@ pub fn omarchy_tree() -> Vec<MenuItem> {
     v
 }
 
-/// The `style.theme` submenu: every installed theme, then the import list.
-fn theme_items() -> Vec<MenuItem> {
+/// The `style.theme` submenu: every installed theme, then the import list
+/// where there is an omarchy to import from.
+fn theme_items(bare_metal: bool) -> Vec<MenuItem> {
     let current = std::fs::read_to_string(theme::themes_dir().join("../current-theme"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| theme::DEFAULT_THEME.to_string());
@@ -382,6 +392,7 @@ fn theme_items() -> Vec<MenuItem> {
             item
         })
         .collect();
+    if bare_metal { return v; }
     v.push(
         MenuItem::new("style.theme.import", "Import from omarchy…", MenuKind::Menu)
             .icon(Ico::Refresh)
@@ -513,7 +524,7 @@ impl Default for MenuModel {
     }
 }
 
-/// The path of the menu bar's menus. The caller brings their rows: there is no tree to list.
+/// The path of the desktop's own menu. The caller brings its rows: there is no tree to list.
 const MENU_BAR: &str = "menubar";
 
 impl MenuModel {
@@ -525,7 +536,7 @@ impl MenuModel {
     /// "vj" at the root has to find Apps > VJ. Which rows are LISTED is
     /// still the path's business — the search filter does that.
     fn all_items(path: &str, launchable: &crate::apps::Launchable) -> Vec<MenuItem> {
-        let mut items = omarchy_tree();
+        let mut items = omarchy_tree(cfg!(makepad_os));
         if path.starts_with("start") {
             for (id,label,kind,icon) in [
                 ("start.programs","Programs",MenuKind::Menu,Ico::Menu),
@@ -543,7 +554,7 @@ impl MenuModel {
             items.push(MenuItem::new(&format!("desktop.{}",entry.id),entry.label,MenuKind::Action));
         }
         if path.starts_with("style.theme") {
-            items.extend(theme_items());
+            items.extend(theme_items(cfg!(makepad_os)));
         }
         if path.starts_with("learn.keybindings") {
             items.extend(key_items());
@@ -775,7 +786,7 @@ impl MenuModel {
                 if item.id.is_empty() || item.id == path || item.disabled {
                     continue;
                 }
-                if !prefix.is_empty() && !item.id.starts_with(&prefix) {
+                if !prefix.is_empty() && !item.id.starts_with(&prefix) && item.parent() != scope {
                     continue;
                 }
                 let Some(score) = search_score(item, &needle, item.depth(), order) else {
@@ -784,16 +795,10 @@ impl MenuModel {
                 scored.push((score, &item.id, order));
             }
             scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
-            let same_parent = |id: &str| -> bool {
-                match id.rfind('.') {
-                    Some(i) => id[..i] == path,
-                    None => path.is_empty(),
-                }
-            };
             let mut seen_deep = false;
             for (_, _, order) in scored {
                 let item = &items[order];
-                let deep = !start && !same_parent(&item.id);
+                let deep = !start && item.parent() != path;
                 let divider = deep && !seen_deep && !rows.is_empty();
                 if deep {
                     seen_deep = true;
@@ -1035,6 +1040,13 @@ script_mod! {
         d +: {}
         desktop_d +: {text.text_style: theme.font_regular text_bold.text_style: theme.font_bold}
     }
+}
+
+/// Where the scrim is drawn. One that shows nothing (a menu under the bar or at the dock) covers
+/// no pixels: blending it is a whole screen of GPU work. It is still drawn, for the area a redraw
+/// of the menu goes by.
+fn scrim_rect(skin: &MenuTokens, screen: Rect) -> Rect {
+    if skin.scrim_color().w > 0.0 { screen } else { Rect { pos: screen.pos, size: dvec2(0.0, 0.0) } }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1410,7 +1422,7 @@ impl ShellMenu {
 
         // Full-screen scrim, then the card.
         self.draw_bg.color = skin.scrim_color();
-        self.draw_bg.draw_abs(cx, screen);
+        self.draw_bg.draw_abs(cx, scrim_rect(&skin, screen));
 
         let (card, visible) = self.layout_card(screen);
         self.card = card;
@@ -1422,10 +1434,10 @@ impl ShellMenu {
                 let radius = if self.desktop_style == DesktopStyle::Macos { 5.0 } else { 4.0 };
                 let tint = skin.surface.background;
                 let edge = if self.dark { 1.0 } else { 0.0 };
-                vars.set_dyn_instance(cx, live_id!(corner_radius), &[radius]);
-                vars.set_dyn_instance(cx, live_id!(border_color), &[edge, edge, edge, 1.0]);
-                vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
-                vars.set_dyn_instance(cx, live_id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
+                vars.set_dyn_instance(cx, id!(corner_radius), &[radius]);
+                vars.set_dyn_instance(cx, id!(border_color), &[edge, edge, edge, 1.0]);
+                vars.set_dyn_instance(cx, id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+                vars.set_dyn_instance(cx, id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
                 glass.draw_surface_with_backdrop(cx, card, snapshot, 1.0);
             }
         } else {
@@ -1997,6 +2009,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scrim_that_shows_nothing_covers_no_pixels() {
+        let screen = rect(0.0, 0.0, 1536.0, 1080.0);
+        let mut skin = MenuTokens::default();
+        assert!(skin.scrim_color().w > 0.0);
+        assert_eq!(scrim_rect(&skin, screen), screen);
+        skin.scrim_alpha = 0.0;
+        assert_eq!(scrim_rect(&skin, screen).size, dvec2(0.0, 0.0));
+    }
+
+    #[test]
     fn a_docked_launcher_keeps_its_top_while_the_filter_shrinks_the_list() {
         let screen = rect(0.0, 0.0, 1920.0, 1200.0);
         static NO_DIVIDERS: [bool; 30] = [false; 30];
@@ -2062,7 +2084,7 @@ mod tests {
 
     #[test]
     fn the_tree_has_the_omarchy_root_in_order() {
-        let tree = omarchy_tree();
+        let tree = omarchy_tree(false);
         let roots: Vec<&str> = tree
             .iter()
             .filter(|i| i.parent().is_empty())
@@ -2082,6 +2104,28 @@ mod tests {
         // What we cannot do is listed and disabled, never hidden.
         assert!(tree.iter().find(|i| i.id == "system.reboot").unwrap().disabled);
         assert!(!tree.iter().find(|i| i.id == "style.theme").unwrap().disabled);
+    }
+
+    /// The Settings menu starts with the settings window and lists nothing dead: no headset
+    /// or omarchy rows on a desktop that has neither.
+    #[test]
+    fn settings_lists_the_settings_window_first_and_only_what_works() {
+        for bare_metal in [false, true] {
+            let tree = omarchy_tree(bare_metal);
+            let rows: Vec<_> = tree.iter().filter(|i| i.parent() == "style").collect();
+            assert_eq!((rows[0].id.as_str(), rows[0].label.as_str()), ("system.settings", "System Settings…"));
+            assert!(rows.iter().all(|i| !i.disabled), "{rows:?}");
+            assert_eq!(rows.iter().any(|i| i.id.starts_with("style.vr")), !bare_metal);
+            assert_eq!(theme_items(bare_metal).iter().any(|i| i.id.starts_with("style.theme.import")), !bare_metal);
+        }
+        let mut m = MenuModel::default();
+        m.open_at("style", MenuSkin::Menu);
+        assert_eq!(m.rows[m.sel].target, "system.settings");
+        assert_eq!(m.activate().as_deref(), Some("system.settings"));
+        m.open_at("style", MenuSkin::Menu);
+        m.filter = "settings".into();
+        m.rebuild();
+        assert_eq!(m.rows[0].target, "system.settings");
     }
 
     #[test]

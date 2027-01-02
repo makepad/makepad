@@ -860,10 +860,11 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     let env = tcx.item_env_for_body(prog, def);
     // Initializers, including anonymous array lengths, have a declared
     // type but no function signature to fetch from CodeDB.
+    let empty = FnSigT::empty(tcx.tys.unit);
     let sig = match d.kind {
         DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst => None,
         _ => tcx.fn_sig(prog, def),
-    }.cloned().unwrap_or_else(|| FnSigT::empty(tcx.tys.unit));
+    }.unwrap_or(&empty);
     let n_expr1 = ranges[1] - ranges[0];
     let n_pat1 = ranges[3] - ranges[2];
     let n_expr = (n_expr1 + ranges2.map_or(0, |r| r[1] - r[0])) as usize;
@@ -1000,7 +1001,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     if penv != crate::tcx::ParamEnvId::EMPTY {
         fcx.b.param_env = Some(penv);
     }
-    let (params, ret) = fcx.body_signature(&sig, args);
+    let (params, ret) = fcx.body_signature(sig, args);
     if params.iter().any(|p| fcx.tcx.tys.has_error(*p)) || fcx.tcx.tys.has_error(ret) {
         // the signature's own error is the root cause; checking the body would only cascade
         let lo = prog.files[file as usize].ast.item(d.item).lo;
@@ -1118,7 +1119,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         // The declared output is under the signature's binder: liberate its late-bound
         // regions as the inputs are (closure.rs:201-231 liberated_sig), then normalize.
         let out = match fcx.tcx.async_fns.get(&def) {
-            Some(o) => fcx.liberated_signature_output(&sig, o, args),
+            Some(o) => fcx.liberated_signature_output(sig, o, args),
             None => error,
         };
         // `async fn f() -> impl Tr`: the output's own opaque types are defined by this body too
@@ -1498,7 +1499,7 @@ impl<'a> Fcx<'a> {
         match self.tcx.tys.kind(t).clone() {
             TyKind::FnPtr(..) => Some(t),
             TyKind::FnDef(d, args, regions) => {
-                let sig = self.tcx.fn_item_sig(self.prog, d).cloned()?;
+                let sig = self.tcx.fn_item_sig(self.prog, d)?;
                 // coercion.rs:1259-1264: intrinsics have no addressable body.
                 if sig.header.abi == Abi::RelaxIntrinsic || sig.rustc_intrinsic() { return None; }
                 // coercion.rs:1270-1282 sig_for_fn_def_coercion: a safe #[target_feature] fn is a safe
@@ -2132,8 +2133,8 @@ impl<'a> Fcx<'a> {
             let method = self.prog.traits[self.prog.def(td).sub as usize].iter().copied()
                 .find(|d| self.prog.def(*d).kind == DefKind::AssocFn).expect("call trait method");
             let full = self.infer_item_args(method, &[callee, tuple]);
-            let sig = self.tcx.fn_sig(self.prog, method).expect("call trait signature").clone();
-            let (params, ret) = self.instantiate_call_signature(method, &full, &sig);
+            let sig = self.tcx.fn_sig(self.prog, method).expect("call trait signature");
+            let (params, ret) = self.instantiate_call_signature(method, &full, sig);
             let params: Vec<_> = params.into_iter().map(|t| self.normalize_body_type(t)).collect();
             let ret = self.normalize_body_type(ret);
             self.apply_fn_bounds(method, &full, self.last_lo);
@@ -2734,7 +2735,7 @@ impl<'a> Fcx<'a> {
                         return self.is_tuple_ctor_def(d);
                     }
                     return n == 2 && !path.global()
-                        && crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1));
+                        && prog.primitive(segs[0].1).is_some();
                 }
                 DefKind::Enum => {
                     // shape 0 (unit variant) -> ValueNS resolved -> ordinary call (E0618 + E0070).
@@ -2762,7 +2763,7 @@ impl<'a> Fcx<'a> {
             return true;
         }
         if n == 2 && !path.global() {
-            if crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1)) {
+            if prog.primitive(segs[0].1).is_some() {
                 return true;
             }
             if prog.relaxed_import(self.module, segs[0].1, true, self.file, path.lo).is_some() {
@@ -4111,8 +4112,8 @@ impl<'a> Fcx<'a> {
                 } else if let Some(sa) = self.dyn_super_args(td, self.tcx.tys.list(targs), st, parent) {
                     args.extend(sa);
                 }
-                let sig = self.tcx.fn_sig(self.prog, item).cloned();
-                let np = sig.as_ref().map_or(1, |s| s.n_parent_generics) as usize;
+                let sig = self.tcx.fn_sig(self.prog, item);
+                let np = sig.map_or(1, |s| s.n_parent_generics) as usize;
                 while args.len() < np {
                     args.push(self.fresh_arg(item, args.len()));
                 }
@@ -4628,7 +4629,7 @@ impl<'a> Fcx<'a> {
                 // `str::to_owned` with a module `str` in scope (a glob of std): a first segment
                 // naming a primitive type falls back to the type when the module lacks the item
                 // (rustc_resolve late.rs resolve_qpath, "required for backward compatibility")
-                let prim_first = n == 2 && !path.global() && crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1));
+                let prim_first = n == 2 && !path.global() && prog.primitive(segs[0].1).is_some();
                 if pk != DefKind::Enum && pk != DefKind::Trait && !prim_first {
                     if is_pat {
                         if let Some(d) = prog.lookup_in_container(pd, segs[n - 1].1, true) {
@@ -4703,9 +4704,9 @@ impl<'a> Fcx<'a> {
             if let Some((item, td_args)) = self.trait_item_for(self_ty, name) {
                 let mut args = vec![self_ty];
                 args.extend(td_args);
-                let offset = self.tcx.fn_sig(self.prog, item).map_or(0, |s| s.n_parent_generics) as usize;
+                let sig = self.tcx.fn_sig(self.prog, item);
+                let offset = sig.map_or(0, |s| s.n_parent_generics) as usize;
                 let la = self.explicit_args(path, item, offset).unwrap_or_default();
-                let sig = self.tcx.fn_sig(self.prog, item).cloned();
                 let own = sig.map_or(0, |s| s.n_generics - s.n_parent_generics);
                 for i in 0..own as usize {
                     args.push(if i < la.len() { la[i] } else { self.fresh_arg(item, args.len()) });
@@ -4759,9 +4760,9 @@ impl<'a> Fcx<'a> {
                 if let Some((item, td_args)) = self.trait_item_for(self_ty, name) {
                     let mut args = vec![self_ty];
                     args.extend(td_args);
-                    let offset = self.tcx.fn_sig(self.prog, item).map_or(0, |s| s.n_parent_generics) as usize;
-                let la = self.explicit_args(path, item, offset).unwrap_or_default();
-                    let sig = self.tcx.fn_sig(self.prog, item).cloned();
+                    let sig = self.tcx.fn_sig(self.prog, item);
+                    let offset = sig.map_or(0, |s| s.n_parent_generics) as usize;
+                    let la = self.explicit_args(path, item, offset).unwrap_or_default();
                     let own = sig.map_or(0, |s| s.n_generics - s.n_parent_generics);
                     for i in 0..own as usize {
                         args.push(if i < la.len() { la[i] } else { self.fresh_arg(item, args.len()) });
@@ -4829,8 +4830,8 @@ impl<'a> Fcx<'a> {
         // then Iterator::next(&mut iter); read both results from their signatures.
         let into = self.tcx.lang_items.get(crate::lang_items::LangItem::IntoIterIntoIter)?;
         let full = self.infer_item_args(into, &[s]);
-        let sig = self.tcx.fn_sig(self.prog, into)?.clone();
-        let (_, iter_t) = self.instantiate_call_signature(into, &full, &sig);
+        let sig = self.tcx.fn_sig(self.prog, into)?;
+        let (_, iter_t) = self.instantiate_call_signature(into, &full, sig);
         self.register_method_obligation(into, &full);
         self.apply_fn_bounds(into, &full, self.last_lo);
         let iter_t = self.normalize_signature(iter_t);
@@ -4986,8 +4987,8 @@ impl<'a> Fcx<'a> {
                     args.extend(sa);
                 }
             }
-            let sig = self.tcx.fn_sig(self.prog, item).cloned();
-            let np = sig.as_ref().map_or(1, |s| s.n_parent_generics) as usize;
+            let sig = self.tcx.fn_sig(self.prog, item);
+            let np = sig.map_or(1, |s| s.n_parent_generics) as usize;
             while args.len() < np {
                 args.push(self.fresh_arg(item, args.len()));
             }
@@ -5245,9 +5246,12 @@ impl<'a> Fcx<'a> {
 
     /// Normalizes associated-type projections whose Self is known.
     fn norm(&mut self, t: TyId) -> TyId {
-        let d = self.infcx.deeply_resolve_ignoring_regions(t);
-        let n = self.normalize_body_type(d);
-        n
+        if !self.tcx.tys.flags(t).intersects(crate::types::TypeFlags::HAS_ERROR) {
+            if let Some(ty) = self.infcx.try_normalize_without_aliases(t) { return ty; }
+        }
+        // Failed projections must see the resolved input for error tainting.
+        let t = self.infcx.deeply_resolve_ignoring_regions(t);
+        self.normalize_body_type(t)
     }
 
     fn normalize_body_type(&mut self, ty: TyId) -> TyId {
@@ -5518,8 +5522,8 @@ impl<'a> Fcx<'a> {
         // (rustc_resolve late.rs resolve_qpath fallback)
         if n == 1 && !path.global() && d.map_or(true, |d| prog.def(d).kind == DefKind::Mod) {
             let s = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
-            if let Some((_, p)) = crate::program::PRIMS.iter().find(|(nm, _)| prog.syms.get(nm) == Some(s)) {
-                return Some(self.tcx.tys.prim(*p));
+            if let Some((_, p)) = prog.primitive(s) {
+                return Some(self.tcx.tys.prim(p));
             }
         }
         // relaxed imports: `HashMap::new()` with `HashMap` unique in the program
@@ -6768,9 +6772,9 @@ impl<'a> Fcx<'a> {
                                     // the input type of the selected impl)
                                     let wild = self.fresh(0);
                                     if let Ok(Some(selected)) = self.select_trait(td, dc, &[wild]) {
-                                        let (imp, iargs) = match selected { ImplSource::UserDefined { impl_def_id, args, .. } => (impl_def_id, args), _ => (NO_DEF, Vec::new()) };
+                                        let (imp, iargs) = match selected { ImplSource::UserDefined { impl_def_id, args, .. } => (impl_def_id, args), _ => (NO_DEF, crate::types::List::EMPTY) };
                                         if let Some(&ia) = self.tcx.impl_trait_args(self.prog, imp).first() {
-                                            let want = self.tcx.instantiate_ty(self.prog, imp, &iargs, ia);
+                                            let want = self.tcx.instantiate_ty(self.prog, imp, self.tcx.tys.list(iargs), ia);
                                             let snap = self.start_snapshot();
                                             if !self.tcx.has_param(want) && self.try_coerce(ti, want, Some(*i)) {
                                                 self.commit_from(snap);
@@ -7143,8 +7147,8 @@ impl<'a> Fcx<'a> {
             self.err(lo, "missing `from_residual` lang item".into()); return self.tcx.tys.error;
         };
         let full = self.infer_item_args(branch, &[t]);
-        let sig = self.tcx.fn_sig(self.prog, branch).unwrap().clone();
-        let (ps, flow) = self.instantiate_call_signature(branch, &full, &sig);
+        let sig = self.tcx.fn_sig(self.prog, branch).unwrap();
+        let (ps, flow) = self.instantiate_call_signature(branch, &full, sig);
         self.coerce_or_unify(t, ps[0], Some(x), lo);
         self.desugared_spans.extend([lo, self.last_lo]);
         self.register_method_obligation(branch, &full);
@@ -7218,8 +7222,8 @@ impl<'a> Fcx<'a> {
             self.err(lo, "missing `into_try_type` lang item".into()); return;
         };
         let full = self.infer_item_args(into, &[residual, block_output]);
-        let sig = self.tcx.fn_sig(self.prog, into).unwrap().clone();
-        let (_, try_type) = self.instantiate_call_signature(into, &full, &sig);
+        let sig = self.tcx.fn_sig(self.prog, into).unwrap();
+        let (_, try_type) = self.instantiate_call_signature(into, &full, sig);
         self.apply_fn_bounds(into, &full, lo);
         let try_type = self.normalize_signature(try_type);
         self.coerce_or_unify(try_type, block, None, lo);
@@ -7242,8 +7246,8 @@ impl<'a> Fcx<'a> {
             None => self.fresh(0),
         };
         let full = self.infer_item_args(from_output, &[t]);
-        let sig = self.tcx.fn_sig(self.prog, from_output).unwrap().clone();
-        let (ps, _) = self.instantiate_call_signature(from_output, &full, &sig);
+        let sig = self.tcx.fn_sig(self.prog, from_output).unwrap();
+        let (ps, _) = self.instantiate_call_signature(from_output, &full, sig);
         let output = self.normalize_signature(ps[0]);
         self.register_method_obligation(from_output, &full);
         self.apply_fn_bounds(from_output, &full, lo);
@@ -7445,7 +7449,10 @@ impl<'a> Fcx<'a> {
                 // included, whatever its hidden type: a built-in comparison of an aggregate hidden
                 // type found two different values equal (an app's `structure(&a) != structure(&b)`
                 // over a tuple of maps, relax PR 152)
-                if !prim_ref && matches!(self.tcx.tys.kind(sa), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Tuple(..) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..) | TyKind::Param(_) | TyKind::Infer(_) | TyKind::Alias(..)) {
+                if !prim_ref && matches!(self.tcx.tys.kind(sa), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Tuple(..) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..) | TyKind::Param(_) | TyKind::Infer(_) | TyKind::Alias(..))
+                    // a place of type `!` (a derived `PartialEq` reaches an `Infallible` field) is
+                    // no scalar; a diverging expression of type `!` takes the right operand's type
+                    || matches!(self.tcx.tys.kind(sa), TyKind::Never) && self.is_named_place(a) {
                     if let Some(r) = self.check_cmp_trait(e, op, sa, b, lo, None) {
                         return r;
                     }
@@ -7618,8 +7625,8 @@ impl<'a> Fcx<'a> {
         use crate::lang_items::LangItem;
         let next = self.tcx.lang_items.get(LangItem::IteratorNext)?;
         let full = self.infer_item_args(next, &[t]);
-        let sig = self.tcx.fn_sig(self.prog, next)?.clone();
-        let (_, option) = self.instantiate_call_signature(next, &full, &sig);
+        let sig = self.tcx.fn_sig(self.prog, next)?;
+        let (_, option) = self.instantiate_call_signature(next, &full, sig);
         self.register_method_obligation(next, &full);
         self.apply_fn_bounds(next, &full, self.last_lo);
         let option = self.normalize_signature(option);
@@ -7827,7 +7834,7 @@ impl<'a> Fcx<'a> {
         let error = self.tcx.tys.error;
         let mut variadic = false;
         let (params, ret) = match self.tcx.tys.kind(fs).clone() {
-            TyKind::FnDef(d, gargs, regions) => match self.tcx.fn_item_sig(self.prog, d).cloned() {
+            TyKind::FnDef(d, gargs, regions) => match self.tcx.fn_item_sig(self.prog, d) {
                 Some(sig) if sig.params(&self.tcx.tys).iter().any(|p| self.tcx.tys.has_error(*p)) || self.tcx.tys.has_error(sig.ret) => {
                     let n = self.prog.def_path(d);
                     self.err(lo, format!("`{}` has unresolved types in its signature -- fix its signature errors first", n));
@@ -7838,7 +7845,7 @@ impl<'a> Fcx<'a> {
                 }
                 Some(sig) => {
                     let full = self.tcx.complete_args(self.prog, d, self.tcx.tys.list(gargs), regions);
-                    let (ps, r) = self.instantiate_call_signature(d, &full, &sig);
+                    let (ps, r) = self.instantiate_call_signature(d, &full, sig);
                     variadic = sig.header.c_variadic;
                     (ps, r)
                 }
@@ -8260,11 +8267,11 @@ impl<'a> Fcx<'a> {
             self.known_method_args = Some(pick.args);
             return self.check_trait_method_call(e, item, imp, self_ty, derefs, turbofish, args, lo, method_expected);
         }
-        let sig = self.tcx.fn_sig(self.prog, item).cloned().unwrap();
+        let sig = self.tcx.fn_sig(self.prog, item).unwrap();
         let indices = self.tcx.generic_indices_of(self.prog, imp);
-        let impl_full = pick.args[..indices.types_consts.len() + indices.lifetimes.len()].to_vec();
-        let mut gargs = Vec::new();
-        for arg in &impl_full { match *arg { crate::consts::GenericArg::Type(t) => gargs.push(t), crate::consts::GenericArg::Const(c) => gargs.push(self.tcx.tys.intern(TyKind::Const(c))), _ => {} } }
+        let impl_full = &pick.args[..indices.types_consts.len() + indices.lifetimes.len()];
+        let mut gargs = Vec::with_capacity(sig.n_generics as usize);
+        for arg in impl_full { match *arg { crate::consts::GenericArg::Type(t) => gargs.push(t), crate::consts::GenericArg::Const(c) => gargs.push(self.tcx.tys.intern(TyKind::Const(c))), _ => {} } }
         let own = sig.n_generics - sig.n_parent_generics;
         let mut tf = Vec::new();
         let turbofish_ok = self.check_seg_arg_count(turbofish, item, lo, true);
@@ -8293,9 +8300,9 @@ impl<'a> Fcx<'a> {
         // ones its self type was related with, lifetimes included; the method's own
         // lifetimes are fresh.
         let mut full = self.infer_item_args(item, &gargs);
-        full[..impl_full.len()].copy_from_slice(&impl_full);
+        full[..impl_full.len()].copy_from_slice(impl_full);
         self.write_method_user_type(e.0, item, &full, &tf);
-        let (ps, ret) = self.instantiate_call_signature(item, &full, &sig);
+        let (ps, ret) = self.instantiate_call_signature(item, &full, sig);
         // method/confirm.rs:150-160 (add_obligations): registered once with the
         // instantiated args, before the arguments are checked.
         self.apply_fn_bounds(item, &full, lo);
@@ -8422,7 +8429,7 @@ impl<'a> Fcx<'a> {
         let item = self.prog.traits[self.prog.def(td).sub as usize].iter().copied().find(|&it| self.prog.def(it).name == ms)?;
         let args = vec![t];
         self.b.binops.insert(e.0, MethodRes { def: item, derefs: 0, autoref: 0, args: self.tcx.tys.mk_list(&args) });
-        let sig = self.tcx.fn_sig(self.prog, item).cloned()?;
+        let sig = self.tcx.fn_sig(self.prog, item)?;
         let r = self.tcx.tys.subst(sig.ret, &args);
         Some(self.norm(r))
     }
@@ -8496,7 +8503,7 @@ impl<'a> Fcx<'a> {
         }
         let args = vec![ta, tb];
         self.b.binops.insert(me, MethodRes { def: item, derefs: 0, autoref: 0, args: self.tcx.tys.mk_list(&args) });
-        let sig = self.tcx.fn_sig(self.prog, item).cloned().unwrap();
+        let sig = self.tcx.fn_sig(self.prog, item).unwrap();
         let r = self.tcx.tys.subst(sig.ret, &args);
         self.norm(r)
     }
@@ -8639,7 +8646,7 @@ impl<'a> Fcx<'a> {
                 self.eq(gargs[i], t);
             }
         }
-        let sig = self.tcx.fn_sig(self.prog, item).cloned().unwrap();
+        let sig = self.tcx.fn_sig(self.prog, item).unwrap();
         let autoref = match self.forced_autoref.take() {
             Some(a) => a,
             None => match sig.self_kind() {
@@ -8657,7 +8664,7 @@ impl<'a> Fcx<'a> {
             }
         }
         self.write_method_user_type(e.0, item, &full, &tf);
-        let (ps, r) = self.instantiate_call_signature(item, &full, &sig);
+        let (ps, r) = self.instantiate_call_signature(item, &full, sig);
         // A probe only establishes that the trait may hold, even when it found
         // one impl. Confirm the pick by retaining its trait obligation (nightly
         // rustc_hir_typeck/src/method/probe.rs:2142-2144, confirm.rs:632-647),
@@ -8748,8 +8755,8 @@ impl<'a> Fcx<'a> {
     }
 
     fn infer_item_args(&self, def: DefId, compact: &[TyId]) -> Vec<crate::consts::GenericArg> {
-        let mut args = self.infcx.fresh_args_for_item(self.prog, def);
         let indices = self.tcx.generic_indices_of(self.prog, def);
+        let mut args = self.infcx.fresh_args_for_indices(indices);
         for (i, ty) in compact.iter().enumerate() {
             args[indices.types_consts[i] as usize] = match self.tcx.tys.kind(*ty) {
                 TyKind::Const(ct) => crate::consts::GenericArg::Const(*ct),
@@ -8850,6 +8857,7 @@ impl<'a> Fcx<'a> {
         use crate::next_solver::fulfill::NextSolverError;
         let mut errors = if final_ { self.fulfillment_cx.evaluate_obligations_error_on_ambiguity(&self.infcx, self.prog) }
             else { self.fulfillment_cx.try_evaluate_obligations(&self.infcx, self.prog) };
+        if errors.is_empty() { return; }
         // rustc_trait_selection error_reporting/traits/mod.rs report_fulfillment_errors: `T: Sized`,
         // `T: MetaSized`, `T: PointeeSized`, coercion and `WF` errors come last, so the first error
         // reported carries the most type information (an ambiguity only the first); and the errors
@@ -9517,13 +9525,7 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
                 format!("{}{}fn({}) -> {}", safety, abi, params, type_name(prog, tcx, *r))
             }
         }
-        TyKind::FnDef(d, args, _) => {
-            let mut s = type_path(prog, tcx, *d);
-            if !args.is_empty() {
-                s.push_str(&format!("<{}>", list(tcx.tys.list(*args))));
-            }
-            s
-        }
+        TyKind::FnDef(d, args, regions) => fn_item_name(prog, tcx, *d, *args, *regions),
         TyKind::Closure(file, e, crate::types::ClosureArgs { parent_args: owner, .. }) => {
             // the enclosing fn's path, then one `{{closure}}` per closure / async block around
             // this one and itself (rustc: `krate::main::{{closure}}::{{closure}}` for an async
@@ -9597,6 +9599,72 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
         }
         _ => ty_to_string(false, prog, tcx, t),
     }
+}
+
+/// A fn item's type as rustc's `type_name` prints it (rustc_middle ty/print/mod.rs
+/// `default_print_def_path`): `path::f<A>`, a trait's method `<T as path::Trait<A>>::f<B>`, an
+/// inherent one `path::T<A>::f<B>` (`path::<impl T>::f` where the impl is not in its type's
+/// module), a constructor `path::T<A>::{{constructor}}`. `#[relax_api]` keys its ops by it, so
+/// the loader's rustc and Relax must agree. Lifetime arguments are left out, as in every type here.
+fn fn_item_name(prog: &Program, tcx: &Tcx, d: DefId, args: crate::types::TyList, regions: crate::types::RegionArgsId) -> String {
+    let angled = |v: &[TyId]| if v.is_empty() { String::new() } else {
+        format!("<{}>", v.iter().map(|x| type_name(prog, tcx, *x)).collect::<Vec<_>>().join(", "))
+    };
+    let def = prog.def(d);
+    let ctor_of = |adt: DefId| type_name(prog, tcx, tcx.tys.intern(TyKind::Adt(adt, args, regions)));
+    let all = tcx.tys.list(args);
+    let parent = def.parent;
+    match (def.kind, (parent != NO_DEF).then(|| prog.def(parent).kind)) {
+        (DefKind::Struct, _) => format!("{}::{{{{constructor}}}}", ctor_of(d)),
+        (DefKind::Variant, _) => format!("{}::{}::{{{{constructor}}}}", ctor_of(parent), prog.name(d)),
+        (DefKind::ForeignFn, _) => {
+            let path = type_path(prog, tcx, d);
+            let (module, name) = path.rsplit_once("::").unwrap_or(("", &path));
+            format!("{module}::{{{{extern}}}}::{name}{}", angled(all))
+        }
+        (_, Some(DefKind::Trait)) => {
+            let (of, own) = all.split_at(all.len().min(1 + tcx.trait_generic_count(prog, parent)));
+            let Some((&this, of)) = of.split_first() else { return type_path(prog, tcx, d) };
+            let of = &of[..shown_trait_args(prog, tcx, parent, this, of)];
+            format!("<{} as {}{}>::{}{}", type_name(prog, tcx, this), type_path(prog, tcx, parent), angled(of), prog.name(d), angled(own))
+        }
+        (_, Some(DefKind::Impl)) if let Some(this) = tcx.impl_self(prog, parent) => {
+            let counts = tcx.own_generic_counts(prog, parent, None);
+            let (of, own) = all.split_at(all.len().min(counts.types + counts.consts));
+            let this = tcx.tys.subst(this, of);
+            let name = type_name(prog, tcx, this);
+            let owner = if let Some(td) = tcx.impl_trait(prog, parent) {
+                let of: Vec<TyId> = tcx.impl_trait_args(prog, parent).iter().map(|&a| tcx.tys.subst(a, of)).collect();
+                format!("<{name} as {}{}>", type_path(prog, tcx, td), angled(&of[..shown_trait_args(prog, tcx, td, this, &of)]))
+            } else {
+                // the fn whose body holds an item, else its module
+                let home = |d: DefId| prog.block_owner.get(&prog.def(d).scope).copied().unwrap_or(prog.def(d).parent);
+                let at = home(parent);
+                match tcx.tys.kind(this) {
+                    TyKind::Adt(adt, ..) if home(*adt) == at => name,
+                    _ => format!("{}::<impl {name}>", type_path(prog, tcx, at)),
+                }
+            };
+            format!("{owner}::{}{}", prog.name(d), angled(own))
+        }
+        _ => format!("{}{}", type_path(prog, tcx, d), angled(all)),
+    }
+}
+
+/// How many of trait `td`'s arguments after `Self` rustc's printer shows: `Tcx::shown_args` for a
+/// trait, whose defaults may name `Self` (`PartialEq` for `PartialEq<Self>`).
+fn shown_trait_args(prog: &Program, tcx: &Tcx, td: DefId, this: TyId, args: &[TyId]) -> usize {
+    let state = crate::tcx::EvalState::new();
+    // (a default that does not lower is no default here: nothing is reported)
+    state.errors.replace(Some(Vec::new()));
+    let cx = crate::tcx::EvalCx::new(prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &state);
+    let mut n = args.len();
+    while n > 0 {
+        let filled = tcx.fill_trait_defaults(&cx, prog, td, this, args[..n - 1].to_vec(), crate::types::RegionArgsId::EMPTY);
+        if !filled.get(n - 1).is_some_and(|&t| tcx.tys.eq_mod_regions(t, args[n - 1])) { break; }
+        n -= 1;
+    }
+    n
 }
 
 /// A trait object's trait names as rustc prints them (pretty_print_dyn_existential): the

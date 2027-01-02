@@ -80,7 +80,7 @@ fn sibling_combinator_scoped_to_trigger_key() {
         <a id=a href=#>link</a><div id=cb class=cb></div><div class=lbl></div><div id=t class=t></div><div id=c class=chain></div>");
     let f = hover_filter(&p);
     assert!(!f.next_sibling_keys.match_all && !f.self_keys.match_all);
-    assert_eq!(f.next_sibling_keys.classes.iter().map(String::as_str).collect::<Vec<_>>(), ["cb"], "only the `+` trigger");
+    assert_eq!(f.next_sibling_keys.classes.iter().map(|c| c.as_str()).collect::<Vec<_>>(), ["cb"], "only the `+` trigger");
     assert!(f.next_sibling_keys.tags.is_empty(), "`a:hover` has no sibling combinator");
     let dom = &p.host.page.dom;
     assert_eq!(f.impact_of(dom, by_id(&p, "a")), HoverImpact::Subtree);

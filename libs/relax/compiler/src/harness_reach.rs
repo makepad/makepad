@@ -2,6 +2,7 @@
 
 use crate::jit::{FnKey, Unit};
 use crate::program::{DefId, DefKind};
+use crate::fxhash::{HashMap as FxMap, HashSet as FxSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
@@ -162,7 +163,7 @@ pub(crate) fn exit(block: u64) {
 pub(super) extern "C" fn test(index: usize, done: u32) {
     crate::jit::host_boundary("test reach", || {
         let _k = crate::zone_alloc::kept();
-        let block = crate::jit::tls_block();
+        let block = crate::jit::first_block(crate::jit::tls_block());
         let mut s = state().lock().unwrap();
         if done == 0 {
             let thread = s.threads.remove(&block).unwrap();
@@ -186,7 +187,7 @@ pub(super) extern "C" fn test(index: usize, done: u32) {
 
 /// Faulting children invalidate their parent's reach even if the test catches the join error.
 pub(crate) fn fault() {
-    let block = crate::jit::tls_block_if_any();
+    let block = crate::jit::first_block(crate::jit::tls_block_if_any());
     if let Some(t) = state().lock().unwrap().threads.get(&block).and_then(|t| t.test.as_ref()) {
         t.invalid.store(true, Release);
     }
@@ -197,7 +198,7 @@ pub(crate) extern "C" fn inherit() -> usize {
     if !super::live::enabled() { return 0; }
     crate::jit::host_boundary("test inherit", || {
         let s = state().lock().unwrap();
-        let t = s.threads.get(&crate::jit::tls_block_if_any()).and_then(|t| t.test.clone());
+        let t = s.threads.get(&crate::jit::first_block(crate::jit::tls_block_if_any())).and_then(|t| t.test.clone());
         match t {
             Some(t) => { t.active.fetch_add(1, Relaxed); Arc::into_raw(t) as usize }
             None => 0,
@@ -209,7 +210,7 @@ pub(crate) extern "C" fn adopt(token: usize) {
     if token == 0 { return; }
     crate::jit::host_boundary("test adopt", || {
         let _k = crate::zone_alloc::kept();
-        let block = crate::jit::tls_block();
+        let block = crate::jit::first_block(crate::jit::tls_block());
         let mut s = state().lock().unwrap();
         let mut thread = s.threads.remove(&block).unwrap();
         collect(&mut s, &thread, true);
@@ -225,24 +226,44 @@ pub(crate) extern "C" fn cancel(token: usize) {
     t.active.fetch_sub(1, Release);
 }
 
+/// What the tests reached, as their captures say when it is read.
 pub(super) struct Reach {
-    defs: HashSet<DefId>,
-    pub unknown: bool,
-    /// it started a process (an app it drives): what that process runs is reach no capture here sees
-    pub spawned: bool,
+    /// per test: the slots it entered
+    tests: Vec<HashSet<u32>>,
+    /// per test: its capture did not complete, or it started a process (an app it drives): what
+    /// that process runs is reach no capture here sees
+    pub open: Vec<bool>,
+    unattributed: HashSet<u32>,
+    /// the slots of each definition reached
+    slots: FxMap<DefId, Vec<u32>>,
+    /// the slots whose code holds or passes on to a slot
+    hosts: FxMap<u32, Vec<u32>>,
+}
+
+/// Where a definition runs.
+pub(super) struct Runs {
+    /// per test
+    pub tests: Vec<bool>,
+    /// outside every test's capture
+    pub unattributed: bool,
 }
 
 impl Reach {
-    pub(super) fn affected(&self, changed: &[DefId]) -> bool { changed.iter().any(|d| self.defs.contains(d)) }
-    pub(super) fn reaches(&self, d: DefId) -> bool { self.defs.contains(&d) }
+    pub(super) fn of(&self, defs: &[DefId]) -> Runs {
+        let mut seen: FxSet<u32> = Default::default();
+        let mut todo: Vec<u32> = defs.iter().filter_map(|d| self.slots.get(d)).flatten().copied().collect();
+        while let Some(id) = todo.pop() {
+            if seen.insert(id) { todo.extend(self.hosts.get(&id).into_iter().flatten()); }
+        }
+        let meets = |slots: &HashSet<u32>| if slots.len() < seen.len() { slots.iter().any(|id| seen.contains(id)) } else { seen.iter().any(|id| slots.contains(id)) };
+        Runs { tests: self.tests.iter().map(meets).collect(), unattributed: meets(&self.unattributed) }
+    }
 }
 
-/// std's process spawn ran (every `Command` spawn ends in its `spawn_now`).
-fn spawned(u: &Unit, defs: &HashSet<DefId>) -> bool {
-    defs.iter().any(|&d| {
-        let def = u.prog.def(d);
-        u.prog.syms.str(def.name) == "spawn_now" && u.prog.syms.str(u.prog.crates[def.krate as usize].name) == "std"
-    })
+/// std's process spawn (every `Command` spawn ends in its `spawn_now`).
+fn spawns(u: &Unit, d: DefId) -> bool {
+    let def = u.prog.def(d);
+    u.prog.syms.str(def.name) == "spawn_now" && u.prog.syms.str(u.prog.crates[def.krate as usize].name) == "std"
 }
 
 /// Generic instances and closure bodies belong to the edited definition, not the instance.
@@ -263,14 +284,27 @@ fn definition(u: &Unit, mut id: u32) -> Option<DefId> {
     }
 }
 
-fn expand(u: &Unit, s: &State, slots: &HashSet<u32>) -> HashSet<DefId> {
-    let mut seen = HashSet::new();
-    let mut defs = HashSet::new();
-    let mut todo: Vec<u32> = slots.iter().copied().collect();
+/// Read live worker marks atomically; unfinished roots or children keep reach open.
+pub(super) fn snapshot(u: &Unit) -> Reach {
+    let _k = crate::zone_alloc::kept();
+    let mut s = state().lock().unwrap();
+    let threads = std::mem::take(&mut s.threads);
+    for thread in threads.values() { collect(&mut s, thread, false); }
+    s.threads = threads;
+    let mut open = Vec::with_capacity(s.tests.len());
+    let tests: Vec<HashSet<u32>> = s.tests.iter().map(|t| {
+        open.push(t.as_ref().is_none_or(|t| !t.complete.load(Acquire) || t.invalid.load(Acquire) || t.active.load(Acquire) != 0));
+        t.as_ref().map(|t| t.slots.lock().unwrap().clone()).unwrap_or_default()
+    }).collect();
+    let mut r = Reach { tests, open, unattributed: s.unattributed.clone(), slots: Default::default(), hosts: Default::default() };
+    // every reached slot once, whatever the number of tests that reach it
+    let mut seen: FxSet<u32> = Default::default();
+    let mut todo: Vec<u32> = r.tests.iter().flatten().chain(&r.unattributed).copied().collect();
     let bridge = u.hydrate.pool_bridge();
     while let Some(id) = todo.pop() {
         if !seen.insert(id) { continue; }
-        if let Some(d) = definition(u, id) { defs.insert(d); }
+        if let Some(d) = definition(u, id) { r.slots.entry(d).or_default().push(id); }
+        let from = todo.len();
         if let Some(deps) = s.inlined.get(&id) { todo.extend(deps); }
         // The private linker installs before the harness records any calls. Keep its
         // original copies and forwards in the union even after an edit detaches an
@@ -285,25 +319,12 @@ fn expand(u: &Unit, s: &State, slots: &HashSet<u32>) -> HashSet<DefId> {
                 }
             }
         }
+        for &dep in &todo[from..] { r.hosts.entry(dep).or_default().push(id); }
     }
-    defs
-}
-
-/// Read live worker marks atomically; unfinished roots or children keep reach unknown.
-pub(super) fn snapshot(u: &Unit) -> (Vec<Reach>, HashSet<DefId>) {
-    let _k = crate::zone_alloc::kept();
-    let mut s = state().lock().unwrap();
-    let threads = std::mem::take(&mut s.threads);
-    for thread in threads.values() { collect(&mut s, thread, false); }
-    s.threads = threads;
-    let tests = s.tests.iter().map(|t| match t {
-        Some(t) => {
-            let defs = expand(u, &s, &t.slots.lock().unwrap());
-            Reach { spawned: spawned(u, &defs), defs, unknown: !t.complete.load(Acquire) || t.invalid.load(Acquire) || t.active.load(Acquire) != 0 }
-        }
-        None => Reach { defs: HashSet::new(), unknown: true, spawned: false },
-    }).collect();
-    (tests, expand(u, &s, &s.unattributed))
+    let spawns: Vec<DefId> = r.slots.keys().copied().filter(|&d| spawns(u, d)).collect();
+    let spawned = r.of(&spawns).tests;
+    for (open, spawned) in r.open.iter_mut().zip(spawned) { *open |= spawned; }
+    r
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
@@ -372,7 +393,7 @@ mod tests {
             let mut proof = cert::CertBuilder::new();
             proof.read(cert::ReadKind::OwnLowering, cert::Subject::SelfRef, d(def.0), cert::Fact::Digest(d(def.0)));
             if def == host_def {
-                let cx = cert::inline_context(false);
+                let cx = cert::inline_context();
                 proof.read(cert::ReadKind::InlineCopy, cert::Subject::Code(leaf), cx, cert::Fact::Digest(cx));
             }
             let proof = proof.seal(None).unwrap();
@@ -397,7 +418,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(true));
         let request = PoolLinkRequest { session: &session, seal: seal(1), source, current: Arc::new(std::sync::RwLock::new(source)),
             dispatch_abi: d(3), routes_allocator: false, host: &PoolHost::default(),
-            facts: &Facts, callbacks: &[host], workers: 1, cancel: &*stop };
+            facts: &Facts, callbacks: &[host], workers: 1, cancel: &*stop, slabs: None };
         let link = || jit::pool_startup(PoolBackendMode::selected(), &*pool, &request);
         assert!(matches!(link(), Err(PoolLinkError::Cancelled)));
         stop.store(false, Release);
@@ -441,7 +462,7 @@ mod tests {
         assert_eq!(linked.callbacks, [linked.main]);
         let mut u = linked.unit;
         jit::pool_demand::enable(&mut u, pool.clone(), Arc::new(Facts), 0, Default::default(), stop.clone()).unwrap();
-        let ids = pool_bind::FrontIds { launch, crates: vec![root], defs, anchors, files: Default::default(), frames: Default::default() };
+        let ids = pool_bind::FrontIds { launch, crates: vec![root], defs, anchors, files: Default::default() };
         let entry = u.entry(linked.main);
         use jit::settle_rebuild::{run, Outcome};
         // A pool session only trims idle memory, even before frontend attach.
@@ -466,9 +487,12 @@ mod tests {
             assert_eq!(unsafe { callback() }, 42);
             test(0, 1);
         }).join().unwrap();
-        let (reach, unattributed) = snapshot(&u);
-        assert!(unattributed.is_empty());
-        assert!(!reach[0].unknown && reach[0].reaches(host_def) && reach[0].reaches(leaf_def));
+        let reach = snapshot(&u);
+        assert_eq!(reach.open, [false]);
+        for (defs, reached) in [(&[host_def][..], true), (&[leaf_def], true), (&[], false)] {
+            let runs = reach.of(defs);
+            assert!(runs.tests == [reached] && !runs.unattributed);
+        }
         let edit = crate::reload::Edit { file, path: u.prog.file_paths[file as usize].clone(), src: src.replace("42", "43").into_bytes() };
         // SAFETY: the only worker has finished and the runtime is still pinned.
         let out = unsafe { crate::reload::apply(up, vec![edit]) };

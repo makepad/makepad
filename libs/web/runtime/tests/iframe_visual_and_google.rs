@@ -40,7 +40,7 @@ fn tab(routes: &[(&str, u16, &[(&str, &str)], &str)], html: &str) -> Tab {
     for &(path, status, headers, body) in routes {
         let url = Url::parse_with_base(path, &Url::parse(BASE).unwrap()).unwrap();
         let mut response = RawHttpResponse::new(status, body.as_bytes());
-        response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         mock.insert("GET", &url, response);
     }
     let mock = Arc::new(mock);

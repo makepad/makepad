@@ -391,6 +391,8 @@ impl DrawSvg {
             }
         };
 
+        // The uniforms below are written by position, which the compile would fill over.
+        self.draw_super.draw_vars.ensure_shader_ready(cx.cx.cx);
         let (bmin_x, bmin_y, bmax_x, bmax_y) = self.content_bounds;
         let bw = bmax_x - bmin_x;
         let bh = bmax_y - bmin_y;

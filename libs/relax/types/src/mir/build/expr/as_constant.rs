@@ -2,7 +2,7 @@
 use crate::ast::{ExprKind as AstExprKind, LitKind};
 use crate::consts::ConstKind;
 use crate::mir::build::builder::Builder;
-use crate::mir::build::thir::{ExprId, ExprKind};
+use crate::mir::build::thir::{ExprId, ExprKind, OptUserTy};
 use crate::mir::build::{BuildResult, UnsupportedReason};
 use crate::mir::{
     AllocId, Allocation, CanonicalUserTypeAnnotation, Const, ConstOperand, ConstValue, CtfeProvenance, Mutability, Scalar, Span,
@@ -23,9 +23,9 @@ impl Builder<'_> {
     }
 
     /// A user type written on a constant becomes a body annotation (rustc `push_cuta`).
-    fn push_cuta(&mut self, user_ty: &Option<Box<crate::types::user_type::CanonicalUserType>>, span: Span, inferred_ty: TyId) -> Option<UserTypeAnnotationIndex> {
-        let user_ty = user_ty.as_ref()?;
-        self.canonical_user_type_annotations.push(CanonicalUserTypeAnnotation { span, user_ty: user_ty.clone(), inferred_ty });
+    fn push_cuta(&mut self, user_ty: OptUserTy, span: Span, inferred_ty: TyId) -> Option<UserTypeAnnotationIndex> {
+        let user_ty = self.thir.thir.user_ty(user_ty)?;
+        self.canonical_user_type_annotations.push(CanonicalUserTypeAnnotation { span, user_ty, inferred_ty });
         Some(UserTypeAnnotationIndex(self.canonical_user_type_annotations.len() as u32 - 1))
     }
 
@@ -33,27 +33,28 @@ impl Builder<'_> {
     fn as_constant_inner(&mut self, expr: ExprId) -> BuildResult<ConstOperand> {
         let e = &self.thir.thir[expr];
         let (ty, span) = (e.ty, e.span);
-        let kind = e.kind.clone();
-        match kind {
+        let tys = &self.root.cx.tcx.tys;
+        match e.kind {
             ExprKind::Literal { expr: lit, neg } => {
                 let const_ = self.lit_to_mir_constant(lit, ty, neg, span)?;
                 Ok(ConstOperand { span, user_ty: None, const_ })
             }
             ExprKind::NonHirLiteral { lit, user_ty } => {
-                let user_ty = self.push_cuta(&user_ty, span, ty);
-                let const_ = Const::Val(ConstValue::Scalar(Scalar::Int { bits: lit.to_bits(lit.size()), size: lit.size() }), ty);
+                let user_ty = self.push_cuta(user_ty, span, ty);
+                let lit = self.thir.thir[lit];
+                let const_ = Const::Val(ConstValue::Scalar(Scalar::int(lit.to_bits(lit.size()), lit.size())), ty);
                 Ok(ConstOperand { span, user_ty, const_ })
             }
             ExprKind::ZstLiteral { user_ty } => {
-                let user_ty = self.push_cuta(&user_ty, span, ty);
+                let user_ty = self.push_cuta(user_ty, span, ty);
                 Ok(ConstOperand { span, user_ty, const_: Const::Val(ConstValue::ZeroSized, ty) })
             }
             ExprKind::NamedConst { def, args, user_ty } => {
-                let user_ty = self.push_cuta(&user_ty, span, ty);
+                let user_ty = self.push_cuta(user_ty, span, ty);
                 Ok(ConstOperand { span, user_ty, const_: Const::Unevaluated { def, args, promoted: None, ty } })
             }
             ExprKind::ConstParam { param, def: _ } => {
-                let ct = self.root.cx.tcx.tys.intern_const(ConstKind::Param(param));
+                let ct = tys.intern_const(ConstKind::Param(param));
                 Ok(ConstOperand { span, user_ty: None, const_: Const::Ty(ty, ct) })
             }
             ExprKind::ConstBlock { def, args } => {
@@ -88,7 +89,7 @@ impl Builder<'_> {
         let text = String::from_utf8_lossy(pf.bytes(ex.lo, pf.ast.expr_hi(lit))).into_owned();
         let bad = |this: &Self| this.error(span, UnsupportedReason::UnresolvedFact("invalid literal/type combination"));
         let ty_kind = tys.kind(ty).clone();
-        let int_scalar = |bits: u128, size: u8| ConstValue::Scalar(Scalar::Int { bits, size });
+        let int_scalar = |bits: u128, size: u8| ConstValue::Scalar(Scalar::int(bits, size));
         let trunc = |n: u128, size: u8| {
             let bits = if size == 16 { n } else { n & ((1u128 << (size as u32 * 8)) - 1) };
             int_scalar(bits, size)

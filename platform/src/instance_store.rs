@@ -7,7 +7,8 @@ use crate::{
     retained_instances::RetainedInstances,
     shared_instances::SharedInstances,
 };
-use std::{collections::HashMap, ops::Range};
+use crate::component_map::FastHashMap;
+use std::ops::Range;
 
 const MIN_SLAB: u64 = 64 * 1024;
 const GROW_TO: u64 = 4 * 1024 * 1024;
@@ -308,11 +309,11 @@ pub(crate) enum RegionUse {
 #[derive(Default)]
 pub(crate) struct InstanceRegions {
     pub(crate) store: InstanceStore,
-    pub(crate) inst: HashMap<InstKey, InstRec>,
+    pub(crate) inst: FastHashMap<InstKey, InstRec>,
     /// Physical draw slot -> (list generation, publication prefix).
-    pub(crate) inst_items: HashMap<ItemSlot, (u64, InstKey)>,
-    /// One past each list's highest slot with a publication binding.
-    pub(crate) inst_top: HashMap<usize, usize>,
+    pub(crate) inst_items: FastHashMap<ItemSlot, (u64, InstKey)>,
+    /// One past the highest slot with a publication binding, by draw list slot (0: none).
+    pub(crate) inst_top: Vec<usize>,
 }
 
 impl InstanceRegions {
@@ -340,7 +341,10 @@ impl InstanceRegions {
         if new_user {
             if binding.is_some() { self.release_publication(item); }
             self.inst_items.insert(item, (list_gen, want));
-            let top = self.inst_top.entry(item.0).or_default();
+            if item.0 >= self.inst_top.len() {
+                self.inst_top.resize(item.0 + 1, 0);
+            }
+            let top = &mut self.inst_top[item.0];
             *top = (*top).max(item.1 + 1);
         }
         let mut moving = false;
@@ -394,7 +398,10 @@ impl InstanceRegions {
     }
 
     /// Drop this slot's reference. The last user releases the region.
+    #[inline]
     pub(crate) fn release_publication(&mut self, item: ItemSlot) {
+        // Every plain draw comes through here, and most lists never bound a publication.
+        if self.inst_top.get(item.0).is_none_or(|&top| item.1 >= top) { return; }
         let Some((_, key)) = self.inst_items.remove(&item) else { return };
         let Some(rec) = self.inst.get_mut(&key) else { return };
         rec.users -= 1;
@@ -415,12 +422,12 @@ impl InstanceRegions {
             self.release_plain(item);
         }
         let len = items.len();
-        let Some(top) = self.inst_top.get_mut(&list) else { return };
-        if *top > len {
-            let top = std::mem::replace(top, len);
+        let Some(&top) = self.inst_top.get(list) else { return };
+        if top > len {
             for item in len..top {
                 self.release_publication((list, item));
             }
+            self.inst_top[list] = len;
         }
     }
 

@@ -11,7 +11,7 @@ use fs_exfat::ExFatFs;
 use makepad_os_core::{
     abi::BootArch, boot_picker::Image, extent_blk::ExtentBlockDevice,
     gpt::{self, LbaRead, NsGeometry}, hal::HalError,
-    jit_manifest::BOOT_APP_KEY, store::{self, BlockDevice, Store, STORE_BLOCK_SIZE as B},
+    jit_manifest::BOOT_APP_KEY, self_update::installed_resident_key, store::{self, BlockDevice, Store, STORE_BLOCK_SIZE as B},
 };
 
 type Result<T> = core::result::Result<T, HalError>;
@@ -246,7 +246,7 @@ pub fn prepare_ram_store(cache: &mut Vec<u8>, assets: [Option<&[u8]>; 3], app: &
         let mut ws = buffer(store::workspace_len(blocks) as u64)?;
         let (mut store, _) = Store::mount_growing(cache.as_mut_slice(), &mut ws, blocks)?;
         let publish = install_assets(&mut store, assets, app).and_then(|()| match jit {
-            Some(data) => store.put_kv(b"/sys/makepad-jit.elf", data),
+            Some(data) => installed_resident_key(&mut store).and_then(|key| store.put_kv(key, data)),
             None => Ok(()),
         });
         match publish {
@@ -340,21 +340,16 @@ mod tests {
     use super::*;
     use fs_exfat::image::{MakepadVolume, MpfsDevice};
     use makepad_os_core::{
-        abi::crc32_ieee, jit_cache_pack::{JitCache, TableWriter, V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
+        abi::crc32_ieee, jit_cache_pack::{fixture, Install},
         jit_manifest::{hash_target_tag, overlay_hasher, pool_app_seal, pristine_pool_source_seal, JitBootManifest, PackIdentity, SourcePacks,
             PoolSealInputs, PoolTarget, JIT_MANIFEST_BYTES, JIT_MANIFEST_MAGIC, JIT_MANIFEST_PATH, JIT_MANIFEST_VERSION},
-        mkpos_img::{build_mkpos_image, inspect_cache_store, seed_cache_store, seed_cold_cache_store, seed_pool_cache_store, BootConfig,
+        mkpos_img::{build_mkpos_image, inspect_cache_store, seed_cold_cache_store, seed_pool_cache_store, BootConfig,
             CacheState, Kernel, MkposImage, PoolState, Slot},
-        ota::Sha256,
-        pool_wire::{frame::PackBuilder, index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity, PackEntry,
-            Page, Section}, recipe::{AppRecipe, AppSeal, Ordinals}, record::{self, DataRecord, DiagTail, Record, Table},
-            Digest32, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolFeatureFlags, TierRank, TierVerdict, WireWriter},
+        pool_wire::recipe::AppSeal,
     };
 
-    /// A one-generation `MKPJCP02` archive of `app` on x86-64: one pack holding one record, which
-    /// the app's startup root (an O3 body) and its data object both name.
+    /// An archive of `app` for x86-64, and the seal it states.
     fn pool_archive(app: &str) -> (Vec<u8>, AppSeal) {
-        let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
         let inputs = PoolSealInputs {
             app, target: PoolTarget::X86_64Linux, profile: "release", cpu_features: 0,
             packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
@@ -362,45 +357,7 @@ mod tests {
             overlay_diff_sha256: overlay_hasher().finalize(),
         };
         let seal = pool_app_seal(&inputs, &pristine_pool_source_seal(&inputs).unwrap()).unwrap();
-        let (data_id, init) = (Digest32([8; 32]), [9; 64]);
-        let mut builder = PackBuilder::new(64 << 10).unwrap();
-        let entry = builder.push(&Record::Data(DataRecord { data_id, kind: record::DataKind::Rodata, align: 8, size: 64, init: &init,
-            syms: Table::new(&[]), relocs: Table::new(&[]), diag: DiagTail::EMPTY })).unwrap();
-        let pack = builder.finish(&sha).unwrap();
-        let pack_id = FileId16([10; 16]);
-        let locator = FrameLocator { pack_id, frame_id: 0, raw_offset: entry.stream_off, raw_len: entry.len };
-        let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
-            counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
-        let function = FunctionEntry { fn_code_key: Digest32([11; 32]), cert_digest: Digest32([12; 32]), object_id: data_id, verdict,
-            locator, cert_locator: None, dep_summary_digest: Digest32([13; 32]) };
-        let mut rows: [Vec<u8>; 8] = Default::default();
-        PackEntry { pack_id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut rows[0]).unwrap();
-        function.encode(&mut rows[1]).unwrap();
-        DataEntry { data_id, locator, size: 64, align: 8, kind: DataKind::Immutable }.encode(&mut rows[2]).unwrap();
-        Identity { namespace: Digest32([14; 32]), tag: 1, payload: b"main" }.encode(&mut rows[5]).unwrap();
-        Binding { symbol: sha(&rows[5]), identity_off: 0, identity_len: rows[5].len() as u64, fn_code_key: function.fn_code_key,
-            mode: LoweringMode::Normal, selected: Some(function.selection()) }.encode(&mut rows[3]).unwrap();
-        rows[4].put_u64(0).unwrap();
-        let none = Ordinals::new(&[]);
-        AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]), cold: none, data: Ordinals::new(&[0]),
-            statics: none, vtables: none, ctors: none, order: none }.encode(&mut rows[7]).unwrap();
-        AppEntry { key: seal.key, first_binding: 0, binding_count: 1, recipe_off: 0, recipe_len: rows[7].len() as u64 }
-            .encode(&mut rows[6]).unwrap();
-        let sections = [Section::Packs, Section::Functions, Section::Data, Section::Bindings, Section::Symbols, Section::Identities,
-            Section::Apps, Section::Recipes];
-        let pages: Vec<Page<'_>> = sections.iter().zip(&rows).map(|(&section, bytes)| Page { section, bytes }).collect();
-        let mut root = Vec::new();
-        encode_index(1, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
-        let tuple = GenTuple { generation: 1, index_id: FileId16([15; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
-        let mut w = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, vec![
-            V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
-            V2Entry { kind: V2Kind::Pack, id: pack_id, len: pack.len() as u64, sha256: sha(&pack) },
-        ]).unwrap();
-        for bytes in [&root, &pack] {
-            w.write(bytes).unwrap();
-            w.end_entry().unwrap();
-        }
-        (w.finish().unwrap(), seal)
+        (fixture::archive(PoolTarget::X86_64Linux.arch(), &[seal], 1), seal)
     }
 
     fn build(image: &MkposImage<'_>) -> Vec<u8> {
@@ -429,13 +386,9 @@ mod tests {
         manifest[24..32].copy_from_slice(&hash_target_tag(tag).to_le_bytes());
         let crc = crc32_ieee(&manifest[..JIT_MANIFEST_BYTES-4]);
         manifest[JIT_MANIFEST_BYTES-4..].copy_from_slice(&crc.to_le_bytes());
-        let mut files = TableWriter::default();
-        files.push(JIT_MANIFEST_PATH, &manifest).unwrap();
         let mut cache = vec![0; 64 * B];
-        // The current installer rejects legacy manifests. An existing Store
-        // can still contain one and must keep it when boot assets are installed.
-        let legacy = JitCache::decode(files.finish().unwrap()).unwrap();
-        assert_eq!(seed_cache_store(&mut cache, &legacy), Err(HalError::InvalidArg));
+        // An existing Store can still contain a legacy manifest and must keep it when boot
+        // assets are installed.
         {
             let mut work = vec![0; store::workspace_len(64)];
             let mut store = Store::format(&mut cache[..], &mut work).unwrap();
@@ -509,7 +462,7 @@ mod tests {
         seed_cold_cache_store(&mut cold).unwrap();
         let (archive, seal) = pool_archive("wm");
         let mut warm = vec![0; 64 * B];
-        seed_pool_cache_store(&mut warm, &archive[..], PoolTarget::X86_64Linux).unwrap();
+        seed_pool_cache_store(&mut warm, &archive[..], Install::new(PoolTarget::X86_64Linux)).unwrap();
         // More than either store holds: the RAM copy has to grow to take the JIT.
         let jit = vec![0x5a; 512 << 10];
         for cache in [&cold, &warm] {

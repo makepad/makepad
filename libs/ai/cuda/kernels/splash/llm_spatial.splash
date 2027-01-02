@@ -1,0 +1,105 @@
+// 2-D im2col and nearest upscale, CUDA-only (PTX): the spatial ops of a
+// convolution graph, with the layouts and index arithmetic of ggml's
+// kernel_im2col and kernel_upscale_nearest_f32.
+
+// dst[n][oh][ow][(c * kh + ky) * kw + kx] = src[n][c][y][x] with
+// x = ow * s0 + kx * d0 - p0 and y = oh * s1 + ky * d1 - p1, zero outside.
+// Workgroup x walks (output column, 256-value chunk) pairs, y the output
+// rows and z the batch. Source rows are packed; sc and sn are the channel
+// and batch strides in floats.
+let Im2col2d = {
+    workgroup_size: 256
+    // 1: f16 output, rounded to nearest even; 0: f32.
+    to_f16: 0
+    src: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    dst16: shader.buffer_rw(u16)
+    iw: shader.uniform(i32)
+    ih: shader.uniform(i32)
+    kw: shader.uniform(u32)
+    kh: shader.uniform(u32)
+    ow: shader.uniform(u32)
+    oh: shader.uniform(u32)
+    s0: shader.uniform(i32)
+    s1: shader.uniform(i32)
+    p0: shader.uniform(i32)
+    p1: shader.uniform(i32)
+    d0: shader.uniform(i32)
+    d1: shader.uniform(i32)
+    sc: shader.uniform(u64)
+    sn: shader.uniform(u64)
+    cols: shader.uniform(u32)
+    cb: shader.uniform(u32)
+    main: fn() {
+        let bx = group_id().x
+        let ox = bx / self.cb
+        let col = (bx - ox * self.cb) * 256u + local_id().x
+        if col >= self.cols {
+            return
+        }
+        let oy = group_id().y
+        let nn = group_id().z
+        let row = col / self.kw
+        let kx = col - row * self.kw
+        let c = row / self.kh
+        let ky = row - c * self.kh
+        let x = i32(ox) * self.s0 + i32(kx) * self.d0 - self.p0
+        let y = i32(oy) * self.s1 + i32(ky) * self.d1 - self.p1
+        var v = 0.0
+        if x >= 0 && x < self.iw && y >= 0 && y < self.ih {
+            v = self.src[u64(nn) * self.sn + u64(c) * self.sc + u64(u32(y)) * u64(u32(self.iw)) + u64(u32(x))]
+        }
+        let out = ((u64(nn) * u64(self.oh) + u64(oy)) * u64(self.ow) + u64(ox)) * u64(self.cols) + u64(col)
+        if self.to_f16 == 1 {
+            self.dst16[out] = u16(pack_half2(vec2f(v, 0.0)) & 65535u)
+        } else {
+            self.dst[out] = v
+        }
+    }
+}
+
+// dst[i3][i2][i1][i0] = src[i3 / sf3][i2 / sf2][i1 / sf1][i0 / sf0], each
+// quotient truncated. Strides in floats, dst rows packed. The clamp only
+// acts where f32 rounding would carry a quotient past the last source value.
+let UpscaleNearest = {
+    workgroup_size: 64
+    src: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    last0: shader.uniform(u32)
+    last1: shader.uniform(u32)
+    last2: shader.uniform(u32)
+    last3: shader.uniform(u32)
+    ne0: shader.uniform(u32)
+    sf0: shader.uniform(f32)
+    sf1: shader.uniform(f32)
+    sf2: shader.uniform(f32)
+    sf3: shader.uniform(f32)
+    s00: shader.uniform(u64)
+    s01: shader.uniform(u64)
+    s02: shader.uniform(u64)
+    s03: shader.uniform(u64)
+    d1: shader.uniform(u64)
+    d2: shader.uniform(u64)
+    d3: shader.uniform(u64)
+    main: fn() {
+        let i1 = group_id().x
+        let i2 = group_id().y
+        let i3 = group_id().z
+        let i01 = min(u32(float(i1) / self.sf1), self.last1)
+        let i02 = min(u32(float(i2) / self.sf2), self.last2)
+        let i03 = min(u32(float(i3) / self.sf3), self.last3)
+        let sp = u64(i03) * self.s03 + u64(i02) * self.s02 + u64(i01) * self.s01
+        let dp = u64(i3) * self.d3 + u64(i2) * self.d2 + u64(i1) * self.d1
+        var i0 = local_id().x
+        while i0 < self.ne0 {
+            let i00 = min(u32(float(i0) / self.sf0), self.last0)
+            self.dst[dp + u64(i0)] = self.src[sp + u64(i00) * self.s00]
+            i0 += 64u
+        }
+    }
+}
+
+{
+    im2col_2d_f32: Im2col2d{}
+    upscale_nearest: UpscaleNearest{}
+}

@@ -267,7 +267,7 @@ impl SvgGradient {
         Self { kind: GradientKind::Radial, ..Self::new_linear() }
     }
 
-    pub fn resolve_href(&mut self, gradients: &HashMap<String, SvgGradient>) {
+    pub fn resolve_href(&mut self, gradients: &SvgIdMap<SvgGradient>) {
         let mut visited = HashSet::new();
         let mut cur = self.href.take();
         while let Some(href) = cur {

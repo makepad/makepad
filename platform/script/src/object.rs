@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::function::*;
 use crate::heap::*;
@@ -15,7 +17,7 @@ use ::std::fmt;
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptObjectTag(u64);
 
-pub type ScriptObjectMap = ValueMap<ScriptValue, ScriptMapValue>;
+pub type ScriptObjectMap = ValueMap;
 
 /// One `key: value` of an object's map as it crosses out of the VM (C-shaped: the VM is the
 /// rustc-built part of the makepad loader, loader-core.md section 8).
@@ -176,15 +178,10 @@ impl ScriptObjectTag {
     pub const ALLOCED: u64 = 0x2 << 40;
     // object is 'deep' aka writes to protochain
     pub const DEEP: u64 = 0x4 << 40;
-    // make the map tracked
-    pub const TRACKED: u64 = 0x8 << 40;
     // used to quick-free objects if not set
     pub const REFFED: u64 = 0x10 << 40;
     // object is skipped in gc passes
     pub const STATIC: u64 = 0x20 << 40;
-    // object dirty
-    pub const DIRTY: u64 = 0x40 << 40;
-
     // set when the object has been first applied
     pub const FIRST_APPLIED: u64 = 0x80 << 40;
     // marks object readonly
@@ -215,7 +212,6 @@ impl ScriptObjectTag {
         | Self::VALIDATED
         | Self::MAP_ADD
         | Self::VEC_FROZEN
-        | Self::TRACKED
         | Self::REF_KIND_MASK
         | Self::REF_DATA_MASK
         | Self::TYPE_CHECKED;
@@ -287,39 +283,13 @@ impl ScriptObjectTag {
     // FLAGS
 
     #[inline]
-    pub fn set_first_applied_and_clean(&mut self) {
-        self.0 &= !Self::DIRTY;
+    pub fn set_first_applied(&mut self) {
         self.0 |= Self::FIRST_APPLIED;
     }
 
     #[inline]
     pub fn is_first_applied(&self) -> bool {
         self.0 & Self::FIRST_APPLIED != 0
-    }
-
-    #[inline]
-    pub fn set_tracked(&mut self) {
-        self.0 |= Self::TRACKED
-    }
-
-    #[inline]
-    pub fn is_tracked(&self) -> bool {
-        self.0 & Self::TRACKED != 0
-    }
-
-    #[inline]
-    pub fn set_dirty(&mut self) {
-        self.0 |= Self::DIRTY
-    }
-
-    #[inline]
-    pub fn check_and_clear_dirty(&mut self) -> bool {
-        if self.0 & Self::DIRTY != 0 {
-            self.0 &= !Self::DIRTY;
-            true
-        } else {
-            false
-        }
     }
 
     #[inline]
@@ -482,6 +452,17 @@ impl ScriptObjectTag {
     pub fn freeze_ext(&mut self) {
         self.0 &= !(Self::FREEZE_MASK);
         self.0 |= Self::FROZEN | Self::VALIDATED | Self::MAP_ADD
+    }
+
+    /// A map that takes a plain id key as it is: nothing to check, track or convert.
+    #[inline]
+    pub(crate) fn takes_plain_id_key(&self) -> bool {
+        const NO: u64 = ScriptObjectTag::DEEP
+            | ScriptObjectTag::NEED_CHECK_MASK
+            | ScriptObjectTag::STRING_KEYS
+            | ScriptObjectTag::STATIC;
+        // FROZEN is one of NEED_CHECK_MASK's.
+        self.0 & NO == 0 && !self.is_vec2()
     }
 
     #[inline]
@@ -687,34 +668,6 @@ impl fmt::Display for ScriptObjectTag {
 
         write!(f, ")")
     }
-}
-
-#[relax_api(plain, run)]
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash, Ord, PartialOrd)]
-pub struct ScriptMapTag(bool);
-
-impl ScriptMapTag {
-    #[inline]
-    fn dirty() -> Self {
-        Self(true)
-    }
-
-    #[inline]
-    fn get_and_clear_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.0)
-    }
-
-    #[inline]
-    fn set_dirty(&mut self) {
-        self.0 = true;
-    }
-}
-
-#[relax_api(plain, run)]
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash, Ord, PartialOrd)]
-pub struct ScriptMapValue {
-    pub tag: ScriptMapTag,
-    pub value: ScriptValue,
 }
 
 #[relax_api(plain, run)]
@@ -1064,61 +1017,23 @@ impl ScriptObjectData {
     pub fn vec_values(&self) -> &[ScriptVecValue] { &self.vec }
 
     pub fn map_insert(&mut self, key: ScriptValue, value: ScriptValue) {
-        if !self.map_set_if_exist(key, value) {
-            self.map.insert_absent(key, ScriptMapValue { value, tag: ScriptMapTag::dirty() });
-        }
-    }
-
-    /// `map_insert` for an untracked object whose map is known not to hold
-    /// `key` (the caller just looked): no second scan.
-    #[inline]
-    pub(crate) fn map_insert_absent_untracked(&mut self, key: ScriptValue, value: ScriptValue) {
-        self.map.insert_absent(key, ScriptMapValue { value, tag: ScriptMapTag::dirty() });
+        self.map.insert(key, value);
     }
 
     pub fn map_set_if_exist(&mut self, key: ScriptValue, value: ScriptValue) -> bool {
-        let tracked = self.tag.is_tracked();
-        if let Some(old) = self.map.get_mut(&key) {
-            if tracked {
-                if old.value != value {
-                    old.tag.set_dirty();
-                    old.value = value;
-                    self.tag.set_dirty();
-                }
-            } else {
-                old.value = value;
-            }
-            true
-        } else {
-            false
-        }
+        let Some(old) = self.map.get_mut(&key) else { return false };
+        *old = value;
+        true
     }
 
     #[inline]
     pub fn map_get(&self, key: &ScriptValue) -> Option<ScriptValue> {
-        if let Some(val) = self.map.get(key) {
-            Some(val.value)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn map_get_if_dirty(&mut self, key: &ScriptValue) -> Option<ScriptValue> {
-        if self.tag.is_tracked() {
-            if let Some(val) = self.map.get_mut(key) {
-                if val.tag.get_and_clear_dirty() {
-                    return Some(val.value);
-                }
-            }
-            return None;
-        }
-        self.map_get(key)
+        self.map.get(key).copied()
     }
 
     #[inline]
     pub fn map_delete(&mut self, key: &ScriptValue) -> Option<ScriptValue> {
-        self.map.remove(key).map(|v| v.value)
+        self.map.remove(key)
     }
 
     #[inline]
@@ -1155,7 +1070,7 @@ impl ScriptObjectData {
     /// `ctx` must remain valid for `visit` throughout this call.
     pub unsafe fn map_iter_with(&self, ctx: *mut u8, visit: unsafe extern "C-unwind" fn(*mut u8, ScriptValue, ScriptValue) -> bool) {
         for (key, val) in self.map.iter() {
-            if !unsafe { visit(ctx, *key, val.value) } {
+            if !unsafe { visit(ctx, *key, *val) } {
                 return;
             }
         }
@@ -1174,7 +1089,7 @@ impl ScriptObjectData {
     /// `ctx` must remain valid for `visit` throughout this call.
     pub unsafe fn map_iter_ordered_with(&self, ctx: *mut u8, visit: unsafe extern "C-unwind" fn(*mut u8, ScriptValue, ScriptValue)) {
         for (key, val) in &self.map {
-            unsafe { visit(ctx, *key, val.value); }
+            unsafe { visit(ctx, *key, *val); }
         }
     }
 

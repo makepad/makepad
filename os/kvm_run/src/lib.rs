@@ -6,9 +6,9 @@ pub mod cache;
 pub use makepad_os_vm_runner as vm_runner;
 
 use std::{fs::File, io::Write, path::PathBuf};
-use vm_runner::{image_loader::BootImage, BootMetrics, VmArch, VmRunConfig, VmSession};
+use vm_runner::{image_loader::BootImage, BootMetrics, ExpectLaunch, VmArch, VmRunConfig, VmSession};
 
-pub const RUN_USAGE: &str = "run-image <file.mkpos.img> [--arch x86_64|aarch64] [--cpus N] [--mem-mb N] [--headless] [--timeout SECS] [--expect-boot-secs SECS] [--expect-zero-misses] [--serial-log FILE]";
+pub const RUN_USAGE: &str = "run-image <file.mkpos.img> [--arch x86_64|aarch64] [--cpus N] [--mem-mb N] [--headless] [--timeout SECS] [--expect-boot-secs SECS] [--expect-warm | --expect-zero-misses] [--serial-log FILE]";
 
 pub fn parse_arch(s: &str) -> Result<VmArch, String> {
     match s {
@@ -41,7 +41,9 @@ impl ImageRun {
                 "--headless" => config.headless = true,
                 "--timeout" => config.timeout_secs = value()?.parse().map_err(invalid)?,
                 "--expect-boot-secs" => config.expect_boot_secs = Some(value()?.parse().map_err(invalid)?),
-                "--expect-zero-misses" => config.expect_zero_misses = true,
+                // (the stricter one holds if both are given)
+                "--expect-warm" => config.expect_launch = config.expect_launch.max(ExpectLaunch::Stored),
+                "--expect-zero-misses" => config.expect_launch = ExpectLaunch::Strict,
                 "--serial-log" => serial_log = Some(PathBuf::from(value()?)),
                 _ => return Err(format!("unknown option {flag}\n{RUN_USAGE}")),
             }
@@ -50,7 +52,7 @@ impl ImageRun {
             return Err("use --cpus 1..=64 and a positive --mem-mb".into());
         }
         // Assertions must always produce a process verdict.
-        config.headless |= config.expect_boot_secs.is_some() || config.expect_zero_misses;
+        config.headless |= config.expect_boot_secs.is_some() || config.expect_launch != ExpectLaunch::Any;
         Ok(Self { config, serial_log })
     }
 

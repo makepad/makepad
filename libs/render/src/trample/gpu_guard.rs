@@ -201,7 +201,9 @@ fn gpu_guard_trample_lands_recovers_and_scrolls() {
         warm += 1;
         assert!(warm < 64, "the trample pipelines never came in ({} pending)", session.cx.pipelines_pending());
         frame(&mut session, &rig, Input { focus: away, dt: 0.0, stamps: vec![stamp(away.x, away.z, (0.5, 0.5), 0.0, (0.0, 0.0), 0.0)], read: false });
-        if session.cx.pipelines_pending() > 0 {
+        // Any thread's signal wakes every session: only an answered pipeline is worth a frame.
+        let pending = session.cx.pipelines_pending();
+        while pending > 0 && session.cx.pipelines_pending() >= pending {
             assert!(session.cx.hal_session_turn(u64::MAX, false), "HAL ended awaiting the pipelines");
         }
     }

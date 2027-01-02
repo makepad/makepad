@@ -3,8 +3,8 @@
 //! PCIe bus, gives the logic its registers, memory and interrupt, then transfers it to the
 //! NIC service thread.
 //!
-//! The interrupt is the function's MSI-X message 0 on the boot core: the generic handler
-//! counts and wakes, and the thread that receives acknowledges the chip in `recv`.
+//! The interrupt is the function's MSI-X message 0 on a worker core (the boot core on a machine
+//! with one): the generic handler counts and wakes, and the thread that receives acknowledges the chip in `recv`.
 //!
 //! Cost per frame: one copy (at most 1514 bytes) and, for a send, one register write; no
 //! allocation and no sleep in `send` or `recv`. The owner retains a frame on backpressure.
@@ -101,7 +101,7 @@ pub fn init() -> Result<[u8; 6], HalError> {
     pci::enable_device(index, true, true).inspect_err(stage("bus mastering"))?;
     // From here the chip may run: a kexec stops it through `BASE`.
     BASE.store(base, Ordering::Release);
-    let started = pci::enable_irq(index, 0).inspect_err(stage("MSI")).and_then(|handle| {
+    let started = pci::enable_irq_on(index, 0, pci::Affinity::Worker).inspect_err(stage("MSI")).and_then(|handle| {
         let word = pci::irq_seq_word(handle).ok_or(HalError::Io)?;
         let nic = Nic::start(mmio, &mut KDma, &KClock::new(word)).inspect_err(|&e| {
             kprintln!("[r8125] chip XID {:#05x} startup failed: {:?}", xid(&mmio), e);

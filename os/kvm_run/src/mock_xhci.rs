@@ -1917,15 +1917,19 @@ mod tests {
         assert_eq!(split(&events), (vec![(KEY_H, 1), (KEY_H, 0)], vec![]), "key H from the keyboard that was plugged in again");
         assert_eq!(((&bench).r32(REG_SLOTS_IN_USE), bench.dma_live.get()), (4, full), "four slots again, and exactly the buffers of the first time");
 
-        // Phase 3: the controller fails with Ctrl+C held.
+        // Phase 3: the controller fails with Ctrl+C held, then restarts and re-enumerates its devices.
         (&bench).w32(REG_SCRIPT, PHASE_HOST_ERROR);
-        let events = bench.run(&mut ctl, |ctl, _| !ctl.is_running() && !ctl.owes_releases());
-        assert_eq!(split(&events).0, [(KEY_LEFTCTRL, 1), (KEY_C, 1), (KEY_LEFTCTRL, 0), (KEY_C, 0)], "Ctrl+C, released by the driver when the controller stopped");
-        assert!(ctl.is_quiet(), "the stopped controller confirmed its halt and reset");
+        let events = bench.run(&mut ctl, |ctl, _| {
+            bench.usb.borrow().stats.addressed == 12 && Bench::shape(ctl) == SHAPE && !ctl.owes_releases()
+        });
+        assert_eq!(split(&events).0, [(KEY_LEFTCTRL, 1), (KEY_C, 1), (KEY_LEFTCTRL, 0), (KEY_C, 0)], "Ctrl+C, released by the driver when the controller faulted");
+        assert!(ctl.is_running(), "the driver restarted the controller after the host error");
+        assert_eq!(((&bench).r32(REG_SLOTS_IN_USE), bench.dma_live.get()), (4, full), "four slots restored after restart, with the exact same DMA buffer count");
+        assert!(halt_controller(&&bench, &&bench), "stopping the restarted controller confirms halt and reset");
         ctl.free(&mut Dma(&bench), true);
         assert_eq!(bench.dma_live.get(), 0, "every buffer went back");
         let stats = bench.usb.borrow().stats;
-        assert_eq!((stats.reports, stats.host_errors, stats.addressed, stats.slots_disabled, bench.left()), (13, 1, 8, 4, 0), "13 reports, one error, two enumerations of four devices, four slots given back at the unplug");
+        assert_eq!((stats.reports, stats.host_errors, stats.addressed, stats.slots_disabled, bench.left()), (13, 1, 12, 4, 0), "13 reports, one error, three enumerations of four devices, four slots given back at the unplug");
         bench.clean();
     }
 

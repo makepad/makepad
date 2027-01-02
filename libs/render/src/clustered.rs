@@ -109,7 +109,7 @@ fn valid_area(area: AreaEmitter, dir: Vec3f) -> bool {
         AreaEmitter::Rect(a) => axis(a.tangent) && axis(dir) && span(a.half_width) && span(a.half_height) && -5.0 - a.half_height < -5.0,
         AreaEmitter::Tube { axis: a, half_length, radius } => axis(a) && span(half_length) && span(radius) && -5.0 - radius < -5.0,
     };
-    if !valid && first_report(live_id!(clustered_area_size).0) {
+    if !valid && first_report(id!(clustered_area_size).0) {
         log!("clustered lighting: an area light with no representable size or axis is omitted");
     }
     valid
@@ -235,6 +235,8 @@ pub struct ClusteredLights {
     /// The lighting convention every lit lane reads (`lin_ctl`; see
     /// `Renderer::lin_ctl`), bound together with the cluster uniforms.
     pub(crate) lin_ctl: [f32; 4],
+    /// The surfaces' texture detail (`lod_ctl`), bound with it.
+    pub(crate) lod_ctl: [f32; 2],
     /// This frame's keyed atlas levels and last level (zero without a Map key).
     pub(crate) key_spec: [f32; 2],
     /// The bound atlas's key colour and fit (`Renderer::ibl_key_tint`).
@@ -299,6 +301,7 @@ impl Default for ClusteredLights {
             bound: None,
             drawing: None,
             lin_ctl: [0.0, 1.0, 1.0, 1.0],
+            lod_ctl: [0.0, 1.0],
             key_spec: [0.0; 2],
             key_tint: [0.0; 4],
             fog_ctl: [0.0; 4],
@@ -402,7 +405,7 @@ impl ClusteredLights {
                 rejected += 1;
             }
         }
-        if rejected > 0 && first_report(live_id!(clustered_invalid_lights).0) {
+        if rejected > 0 && first_report(id!(clustered_invalid_lights).0) {
             log!("clustered lighting: {} invalid lights omitted", rejected);
         }
         // Below the GPU bound no ranking or reordering is needed. Only an
@@ -415,7 +418,7 @@ impl ClusteredLights {
             });
             self.lights.truncate(max_lights);
             rejected += omitted;
-            if first_report(live_id!(clustered_frame_light_budget).0) {
+            if first_report(id!(clustered_frame_light_budget).0) {
                 log!("{omitted} lights over the {}-light frame budget: the {} that count most for this view are drawn", max_lights, max_lights);
             }
         }
@@ -581,7 +584,7 @@ impl ClusteredLights {
         grid.bind(cx, vars, table.unwrap_or(colour));
         self.cookies.bind(cx, vars, self.fog_eye);
         if table.is_none() || !self.shadows.has_map() {
-            vars.set_uniform(cx, live_id!(local_shadow_on), &[0.0]);
+            vars.set_uniform(cx, id!(local_shadow_on), &[0.0]);
         }
     }
 
@@ -591,20 +594,21 @@ impl ClusteredLights {
 
     fn bind_grid(&self, cx: &Cx, vars: &mut DrawVars, enabled: bool, grid: &ClusterGrid) {
         let texture = grid.texture.as_ref().filter(|_| enabled);
-        vars.set_uniform(cx, live_id!(lin_ctl), &self.lin_ctl);
-        vars.set_uniform(cx, live_id!(key_spec), &self.key_spec);
-        vars.set_uniform(cx, live_id!(key_tint), &self.key_tint);
-        vars.set_uniform(cx, live_id!(fog_ctl), &self.fog_ctl);
-        vars.set_uniform(cx, live_id!(fog_eye), &self.fog_eye);
-        vars.set_uniform(cx, live_id!(fog_sun), &self.fog_sun);
-        vars.set_uniform(cx, live_id!(fog_glow), &self.fog_glow);
-        vars.set_uniform(cx, live_id!(uw_ctl), &self.uw[0]);
-        vars.set_uniform(cx, live_id!(uw_rect), &self.uw[1]);
-        vars.set_uniform(cx, live_id!(uw_color), &self.uw[2]);
-        vars.set_uniform(cx, live_id!(weather), &self.weather[0]);
-        vars.set_uniform(cx, live_id!(weather_ctl), &self.weather[1]);
+        vars.set_uniform(cx, id!(lin_ctl), &self.lin_ctl);
+        vars.set_uniform(cx, id!(lod_ctl), &self.lod_ctl);
+        vars.set_uniform(cx, id!(key_spec), &self.key_spec);
+        vars.set_uniform(cx, id!(key_tint), &self.key_tint);
+        vars.set_uniform(cx, id!(fog_ctl), &self.fog_ctl);
+        vars.set_uniform(cx, id!(fog_eye), &self.fog_eye);
+        vars.set_uniform(cx, id!(fog_sun), &self.fog_sun);
+        vars.set_uniform(cx, id!(fog_glow), &self.fog_glow);
+        vars.set_uniform(cx, id!(uw_ctl), &self.uw[0]);
+        vars.set_uniform(cx, id!(uw_rect), &self.uw[1]);
+        vars.set_uniform(cx, id!(uw_color), &self.uw[2]);
+        vars.set_uniform(cx, id!(weather), &self.weather[0]);
+        vars.set_uniform(cx, id!(weather_ctl), &self.weather[1]);
         self.cookies.bind(cx, vars, self.fog_eye);
-        vars.set_uniform(cx, live_id!(cluster_on), &[if texture.is_some() { 1.0 } else { 0.0 }]);
+        vars.set_uniform(cx, id!(cluster_on), &[if texture.is_some() { 1.0 } else { 0.0 }]);
         let Some(texture) = texture else { return };
         self.shadows.bind(cx, vars, texture, grid.shadow_texel);
         grid.bind(cx, vars, texture);
@@ -899,7 +903,7 @@ impl ClusterGrid {
                 }
             }
         }
-        if self.stats.overflow_references > 0 && first_report(live_id!(clustered_cell_light_budget).0) {
+        if self.stats.overflow_references > 0 && first_report(id!(clustered_cell_light_budget).0) {
             log!("clustered lighting: {} light references over the {}-light cluster budget; the strongest contributions in each cluster are drawn", self.stats.overflow_references, c.lights_per_cluster);
         }
         self.stats.occupied_clusters = self.counts.iter().filter(|&&n| n > 0).count();
@@ -1006,14 +1010,14 @@ impl ClusterGrid {
                 .mapping
                 .textures
                 .iter()
-                .position(|t| t.id == live_id!(cluster_data))
+                .position(|t| t.id == id!(cluster_data))
             {
                 vars.set_texture(slot, texture);
             }
         }
         vars.set_uniform(
             cx,
-            live_id!(cluster_tex),
+            id!(cluster_tex),
             &[
                 1.0 / TEXTURE_WIDTH as f32,
                 1.0 / self.texture_height as f32,
@@ -1027,17 +1031,17 @@ impl ClusterGrid {
     fn bind(&self, cx: &Cx, vars: &mut DrawVars, texture: &Texture) {
         self.bind_table(cx, vars, texture);
         for (id, r) in [
-            (live_id!(cluster_x), self.rows[0]),
-            (live_id!(cluster_y), self.rows[1]),
-            (live_id!(cluster_w), self.rows[3]),
-            (live_id!(cluster_d), self.depth_row),
+            (id!(cluster_x), self.rows[0]),
+            (id!(cluster_y), self.rows[1]),
+            (id!(cluster_w), self.rows[3]),
+            (id!(cluster_d), self.depth_row),
         ] {
             vars.set_uniform(cx, id, &[r.x, r.y, r.z, r.w]);
         }
         let c = self.config;
         vars.set_uniform(
             cx,
-            live_id!(cluster_grid),
+            id!(cluster_grid),
             &[
                 c.tiles_x as f32,
                 c.tiles_y as f32,
@@ -1047,7 +1051,7 @@ impl ClusterGrid {
         );
         vars.set_uniform(
             cx,
-            live_id!(cluster_z),
+            id!(cluster_z),
             &[self.near, self.far, self.log_scale, self.light_texel as f32],
         );
     }
@@ -1163,6 +1167,10 @@ script_mod! {
         // linear HDR lane (sRGB texels/colours decoded, no in-lane tone map),
         // y = exposure, z = 1/exposure, w = emission gain.
         lin_ctl: uniform(vec4(0.0, 1.0, 1.0, 1.0))
+        // Texture detail of a view the temporal resolve rebuilds at a higher
+        // resolution (taa.rs): x = the mip bias, log2(scale), and y = the scale
+        // itself, for reads that spell their gradients out. 0 and 1 are none.
+        lod_ctl: uniform(vec2(0.0, 1.0))
         // sRGB -> linear for the HDR lane (a close cubic fit of the exact
         // piecewise curve); the identity for the legacy display-space lane.
         to_lin: fn(c: vec3) -> vec3 {
@@ -1907,7 +1915,7 @@ mod tests {
         vars.ensure_compiled(draw.cx);
         let shader = vars.draw_shader_id.expect("the cube has its lighting shader");
         let slot = draw.draw_shaders[shader.index].mapping.textures.iter()
-            .position(|input| input.id == live_id!(cluster_data)).expect("the cube samples a cluster table");
+            .position(|input| input.id == id!(cluster_data)).expect("the cube samples a cluster table");
         for (scene_bind, expected) in [(false, grid), (true, &c.scene)] {
             if scene_bind {
                 c.bind_scene(draw.cx, vars, true);
@@ -1917,7 +1925,7 @@ mod tests {
             assert_eq!(vars.texture_slots[slot].as_ref().map(Texture::texture_id),
                 expected.texture.as_ref().map(Texture::texture_id), "scene bind {scene_bind} selects the matching texture");
             let mut base = [f32::NAN];
-            vars.get_uniform(draw.cx, live_id!(local_shadow_tex), &mut base);
+            vars.get_uniform(draw.cx, id!(local_shadow_tex), &mut base);
             assert_eq!(base[0], expected.shadow_texel as f32, "scene bind {scene_bind} selects that texture's shadow rows");
         }
         assert_eq!(stats.shadows.offscreen_lights, 1, "the view reports the frame's offscreen allocation");

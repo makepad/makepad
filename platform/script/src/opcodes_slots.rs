@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Frame-slot opcode handlers.
 //!
 //! Slot-compiled fn bodies keep lexically resolved locals in the thread's
@@ -48,7 +50,7 @@ impl<'a> ScriptVm<'a> {
                     val = self.bx.heap.objects[scope]
                         .map
                         .get(&name)
-                        .map(|v| v.value)
+                        .copied()
                         .unwrap_or(default);
                 }
             }
@@ -65,32 +67,47 @@ impl<'a> ScriptVm<'a> {
     }
 
     pub(crate) fn handle_let_slot(&mut self, opargs: OpcodeArgs) {
-        let value = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        let id = self.bx.threads.cur().pop_stack_value();
+        let thread = self.bx.threads.cur();
+        let value = thread.pop_stack_resolved(&self.bx.heap);
+        let id = thread.pop_stack_value();
         self.bx.notify_let_hook(id.as_id().unwrap_or_default(), value);
         // parity with def_scope_value: stored values pass the escape barrier
         self.bx.heap.escape_value(value);
-        self.bx.threads.cur().set_slot(opargs.to_u32(), value);
-        self.bx.threads.cur().trap.goto_next();
+        let thread = self.bx.threads.cur();
+        thread.set_slot(opargs.to_u32(), value);
+        thread.trap.goto_next();
     }
 
     pub(crate) fn handle_store_slot(&mut self, opargs: OpcodeArgs) {
-        let value = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        let _id = self.bx.threads.cur().pop_stack_value();
+        let thread = self.bx.threads.cur();
+        let value = thread.pop_stack_resolved(&self.bx.heap);
+        let _id = thread.pop_stack_value();
         // parity with set_scope_value: escape barrier, NIL result pushed
         self.bx.heap.escape_value(value);
-        self.bx.threads.cur().set_slot(opargs.to_u32(), value);
-        self.bx.threads.cur().push_stack_unchecked(NIL);
-        self.bx.threads.cur().trap.goto_next();
+        thread.set_slot(opargs.to_u32(), value);
+        thread.push_stack_unchecked(NIL);
+        thread.trap.goto_next();
     }
 
     /// `+=` on a slot: mirrors handle_assign_add including the string-concat
     /// branch and the stored-error passthrough.
     pub(crate) fn handle_assign_slot_add(&mut self, opargs: OpcodeArgs) {
-        let value = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        let _id = self.bx.threads.cur().pop_stack_value();
+        let thread = self.bx.threads.cur();
+        let value = thread.pop_stack_resolved(&self.bx.heap);
+        let _id = thread.pop_stack_value();
         let slot = opargs.to_u32();
-        let old = self.bx.threads.cur().slot(slot);
+        let old = thread.slot(slot);
+        if let (Some(fa), Some(fb)) = (old.as_f64(), value.as_f64()) {
+            thread.set_slot(slot, ScriptValue::from_f64_traced_nan(fa + fb, thread.trap.ip));
+            thread.push_stack_unchecked(NIL);
+            thread.trap.goto_next();
+            return;
+        }
+        self.assign_slot_add_other(slot, old, value);
+    }
+
+    #[inline(never)]
+    fn assign_slot_add_other(&mut self, slot: u32, old: ScriptValue, value: ScriptValue) {
         if old.is_err() {
             self.bx.threads.cur().push_stack_unchecked(old);
         } else if old.is_string_like() || value.is_string_like() {

@@ -9,7 +9,8 @@
 //! [`Store::update`] and says so with [`Store::event`].
 
 use crate::proto::{hub_record, Record, Sev};
-use makepad_strict_json::{obj, s, Value};
+use makepad_compact_str::CompactStr;
+use makepad_strict_json::{obj, Value};
 use std::path::{Path, PathBuf};
 use std::io::{Read, Seek, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,32 +18,48 @@ use std::time::Duration;
 
 pub(crate) mod journal;
 
-/// Copy-on-write history: taking a transaction snapshot shares the immutable completed
-/// runs. Only a mutation of that history clones it; ordinary job updates never do.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SharedVec<T: Clone>(Arc<Vec<T>>);
-impl<T: Clone> std::ops::Deref for SharedVec<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Vec<T> { &self.0 }
+/// A copy-on-write part of the document: taking a transaction snapshot shares it, and only a
+/// mutation of that part clones it, so an update costs the parts it changes.
+#[derive(Clone, Debug, Default)]
+pub struct Shared<T>(Arc<T>);
+pub type SharedVec<T> = Shared<Vec<T>>;
+impl<T> Shared<T> {
+    /// The two are one snapshot's: equal without a look at them.
+    fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
-impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> { Arc::make_mut(&mut self.0) }
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool { self.same(other) || *self.0 == *other.0 }
 }
-impl<T: Clone> From<Vec<T>> for SharedVec<T> {
+impl<T: PartialEq> PartialEq<Vec<T>> for SharedVec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool { *self.0 == *other }
+}
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T { Arc::make_mut(&mut self.0) }
+}
+impl<T> From<Vec<T>> for SharedVec<T> {
     fn from(v: Vec<T>) -> Self { Self(Arc::new(v)) }
 }
-impl<T: Clone> FromIterator<T> for SharedVec<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self { Self::from(Vec::from_iter(iter)) }
+impl<A, T: FromIterator<A>> FromIterator<A> for Shared<T> {
+    fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self { Self(Arc::new(T::from_iter(iter))) }
 }
-impl<T: Clone> IntoIterator for SharedVec<T> {
-    type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
+impl<T: Clone + IntoIterator> IntoIterator for Shared<T> {
+    type Item = T::Item;
+    type IntoIter = T::IntoIter;
     fn into_iter(self) -> Self::IntoIter { Arc::unwrap_or_clone(self.0).into_iter() }
 }
-impl<'a, T: Clone> IntoIterator for &'a SharedVec<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter { self.iter() }
+impl<'a, T> IntoIterator for &'a Shared<T> where &'a T: IntoIterator {
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { (&*self.0).into_iter() }
+}
+impl<'a, T: Clone> IntoIterator for &'a mut Shared<T> where &'a mut T: IntoIterator {
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { (&mut **self).into_iter() }
 }
 
 pub type Publish = Arc<dyn Fn(Record) -> u64 + Send + Sync>;
@@ -118,9 +135,9 @@ pub struct Verify {
     /// the master verifies new tips (`devhub verify on|off`)
     pub on: bool,
     /// verified pairs, oldest first
-    pub verified: Vec<Tip>,
+    pub verified: SharedVec<Tip>,
     /// pairs that failed, oldest first (a failed pair is not tried again; newer tips are)
-    pub failures: Vec<Failure>,
+    pub failures: SharedVec<Failure>,
     /// the run in progress
     pub run: Option<Run>,
     /// when a full sweep was last attempted (also updated on success)
@@ -145,7 +162,7 @@ pub struct Failing {
 
 impl Default for Verify {
     fn default() -> Verify {
-        Verify { on: true, verified: Vec::new(), failures: Vec::new(), run: None, last_full_ms: 0, asked: Vec::new(), failing: None }
+        Verify { on: true, verified: Default::default(), failures: Default::default(), run: None, last_full_ms: 0, asked: Vec::new(), failing: None }
     }
 }
 
@@ -172,8 +189,8 @@ pub struct Failure {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Blame {
     /// `work` or `commercial`
-    pub repo: String,
-    pub sha: String,
+    pub repo: CompactStr,
+    pub sha: CompactStr,
     pub subject: String,
     pub good: Pair,
     pub bad: Pair,
@@ -181,7 +198,7 @@ pub struct Blame {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Run {
-    pub id: String,
+    pub id: CompactStr,
     pub pair: Pair,
     pub started_ms: u64,
     pub diff: String,
@@ -203,17 +220,17 @@ pub const NO_VERDICT: &str = "no verdict";
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Leg {
-    pub name: String,
+    pub name: CompactStr,
     /// `wait` (queued), `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
-    pub state: String,
-    pub lease: String,
-    pub node: String,
+    pub state: CompactStr,
+    pub lease: CompactStr,
+    pub node: CompactStr,
     /// the leg's verdict line (or why there is none)
     pub summary: String,
     /// the first error lines of its log
     pub errors: Vec<String>,
     /// its log on the master
-    pub log: String,
+    pub log: CompactStr,
     /// the run on its lease: a restarted master follows it from there
     pub run_n: u64,
 }
@@ -232,7 +249,7 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct JitLegs {
     /// oldest first, including the run in progress
-    pub runs: Vec<JitLegsRun>,
+    pub runs: SharedVec<JitLegsRun>,
     /// `devhub jitlegs run`: run the newest landed pair even if its inputs are unchanged
     pub asked: bool,
 }
@@ -270,18 +287,18 @@ pub struct AllappsRun {
     pub at_ms: u64,
     pub secs: u64,
     /// `running`, `ok`, `errors`, `build-failed`, `incomplete`
-    pub verdict: String,
+    pub verdict: CompactStr,
     pub errors: Vec<PkgErrors>,
-    pub lease: String,
-    pub node: String,
-    pub log: String,
+    pub lease: CompactStr,
+    pub node: CompactStr,
+    pub log: CompactStr,
     /// the run on its lease: a restarted master follows it from there
     pub run_n: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PkgErrors {
-    pub pkg: String,
+    pub pkg: CompactStr,
     /// 0: the check printed no summary line
     pub errors: u32,
     pub first: Vec<String>,
@@ -362,20 +379,20 @@ impl Default for Upstream {
 /// `devhub after <cond> -- <cmd>`: a command the master runs once a condition holds.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Waiter {
-    pub id: String,
+    pub id: CompactStr,
     pub cond: Cond,
     /// devhub words (`launch mac makepad-foo`, `verify kick`, ...)
     pub cmd: Vec<String>,
     /// the agent or lane that asked
-    pub by: String,
+    pub by: CompactStr,
     pub added_ms: u64,
     /// `waiting`, `running`, `done`, `failed`, `cancelled`
-    pub state: String,
+    pub state: CompactStr,
     pub fired_ms: u64,
     pub exit: Option<i32>,
     /// what met the condition, or why it failed
     pub note: String,
-    pub log: String,
+    pub log: CompactStr,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -416,7 +433,7 @@ impl Cond {
     }
 
     pub fn from_value(v: Option<&Value>) -> Cond {
-        match text(v, "on").as_str() {
+        match text::<String>(v, "on").as_str() {
             "landed" => Cond::Landed { branch: text(v, "branch"), repo: text(v, "repo"), sha: text(v, "sha") },
             "free" => Cond::Free { node: text(v, "node") },
             "shown" => Cond::Shown { app: text(v, "app"), device: text(v, "device") },
@@ -447,7 +464,7 @@ pub struct Pushed {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Ci {
     /// seconds per shard id (a moving average of its finished runs), for balancing
-    pub timings: Vec<(String, f64)>,
+    pub timings: SharedVec<(String, f64)>,
     pub run: Option<CiRun>,
     /// the background sweep, independent of the gate
     pub sweep_run: Option<CiRun>,
@@ -490,18 +507,18 @@ impl Ci {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CiRun {
     /// The lock of an in-flight run, for restart identity only.
-    pub lock_digest: String,
+    pub lock_digest: CompactStr,
     /// A calling checkout; empty for the rolling verifier.
-    pub checkout: String,
-    pub id: String,
+    pub checkout: CompactStr,
+    pub id: CompactStr,
     pub pair: Pair,
     /// a CLI run: no verify ledger is written
     pub dry: bool,
     pub started_ms: u64,
     pub ended_ms: u64,
     /// `running`, `ok`, `fail`, `incomplete`
-    pub verdict: String,
-    pub shards: Vec<CiShard>,
+    pub verdict: CompactStr,
+    pub shards: SharedVec<CiShard>,
     /// the box that finished last and its shards in order: the run's critical path
     pub critical: String,
     /// where the wall went: time on the boxes, queued for a lease, nothing running at all
@@ -513,7 +530,7 @@ pub struct CiRun {
     /// the plan's rotation (a run that goes on keeps its plan)
     pub rotation: u64,
     /// the timings and marks its plan was made with (a run that goes on keeps its batches)
-    pub plan_timings: Vec<(String, f64)>,
+    pub plan_timings: SharedVec<(String, f64)>,
     /// the sweep (every crate's tests, `devhub ci sweep`), not the gate's app checks
     pub sweep: bool,
     /// in the sweep's slot, the tests of the crates whose own files changed only: what goes after
@@ -526,20 +543,20 @@ pub struct CiRun {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CiShard {
     /// `check:<target>`, `jit:<group>`, `test:<pkg>:<target>`, `slice:<app>`, `smoke:<script dir>`
-    pub id: String,
+    pub id: CompactStr,
     /// `wait`, `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
-    pub state: String,
-    pub node: String,
-    pub lease: String,
+    pub state: CompactStr,
+    pub node: CompactStr,
+    pub lease: CompactStr,
     pub secs: f64,
     /// what decided it (its failing step and why, or the steps' count)
     pub summary: String,
     /// its first error lines
     pub errors: Vec<String>,
     /// its log on the master
-    pub log: String,
+    pub log: CompactStr,
     /// what it runs (a hash of its steps): a result stands only for the same steps
-    pub sig: String,
+    pub sig: CompactStr,
     /// the step it is at, and that step's run on its lease
     pub step: u64,
     pub run_n: u64,
@@ -548,11 +565,11 @@ pub struct CiShard {
     /// why the steps before failed
     pub failed: Vec<String>,
     /// the pair a kept result is from
-    pub kept: String,
+    pub kept: CompactStr,
     /// the box it failed on and that box's OS: a second box of that OS decides. A pass there is a
     /// pass, with this box, its summary and `errors` kept and reported.
-    pub failed_on: String,
-    pub failed_os: String,
+    pub failed_on: CompactStr,
+    pub failed_os: CompactStr,
     pub failed_why: String,
     /// the attempt in progress: when its lease was asked for and granted (ms)
     pub asked_ms: u64,
@@ -570,7 +587,7 @@ pub struct CiShard {
 /// ended, all in wall ms.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CiSpan {
-    pub node: String,
+    pub node: CompactStr,
     pub asked_ms: u64,
     pub granted_ms: u64,
     pub ended_ms: u64,
@@ -647,7 +664,13 @@ fn ci_shard_from(v: &Value) -> CiShard {
     }
 }
 
-pub(crate) fn ci_run_value(r: &CiRun) -> Value {
+pub(crate) fn ci_run_value(r: &CiRun) -> Value { ci_run_value_of(r, &r.shards, &r.boxes, &r.plan_timings) }
+
+fn timings_value(timings: &[(String, f64)]) -> Value {
+    Value::Obj(timings.iter().map(|(k, v)| (k.clone(), Value::F64(*v))).collect())
+}
+
+fn ci_run_value_of(r: &CiRun, shards: &[CiShard], boxes: &[String], plan_timings: &[(String, f64)]) -> Value {
     obj(vec![
         ("checkout", s(&r.checkout)),
         ("lock_digest", s(&r.lock_digest)),
@@ -657,13 +680,13 @@ pub(crate) fn ci_run_value(r: &CiRun) -> Value {
         ("started_ms", int(r.started_ms)),
         ("ended_ms", int(r.ended_ms)),
         ("verdict", s(&r.verdict)),
-        ("shards", Value::Arr(r.shards.iter().map(ci_shard_value).collect())),
+        ("shards", Value::Arr(shards.iter().map(ci_shard_value).collect())),
         ("critical", s(&r.critical)),
         ("fleet", s(&r.fleet)),
-        ("boxes", strs(&r.boxes)),
+        ("boxes", strs(boxes)),
         ("slow", strs(&r.slow)),
         ("rotation", int(r.rotation)),
-        ("plan_timings", Value::Obj(r.plan_timings.iter().map(|(k, v)| (k.clone(), Value::F64(*v))).collect())),
+        ("plan_timings", timings_value(plan_timings)),
         ("sweep", Value::Bool(r.sweep)),
         ("own_tests", Value::Bool(r.own_tests)),
         ("stopping", Value::Bool(r.stopping)),
@@ -692,25 +715,15 @@ fn ci_run_from(v: &Value) -> CiRun {
         stopping: flag(o, "stopping", false),
         plan_timings: match v.get("plan_timings") {
             Some(Value::Obj(f)) => f.iter().filter_map(|(k, x)| f64_of(x).map(|s| (k.clone(), s))).collect(),
-            _ => Vec::new(),
+            _ => Default::default(),
         },
     }
-}
-
-fn ci_value(c: &Ci) -> Value {
-    obj(vec![
-        ("timings", Value::Obj(c.timings.iter().map(|(k, v)| (k.clone(), Value::F64(*v))).collect())),
-        ("run", c.run.as_ref().map_or(Value::Null, ci_run_value)),
-        ("sweep_run", c.sweep_run.as_ref().map_or(Value::Null, ci_run_value)),
-        ("runs", Value::Arr(c.runs.iter().map(ci_run_value).collect())),
-        ("rotation", int(c.rotation)),
-    ])
 }
 
 fn ci_from(v: Option<&Value>) -> Ci {
     let timings = match v.and_then(|v| v.get("timings")) {
         Some(Value::Obj(f)) => f.iter().filter_map(|(k, x)| f64_of(x).map(|s| (k.clone(), s))).collect(),
-        _ => Vec::new(),
+        _ => Default::default(),
     };
     Ci {
         timings,
@@ -734,18 +747,18 @@ fn f64_of(v: &Value) -> Option<f64> {
 /// A lane worktree the master controls (`devhub lane new`, or adopted).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LaneRec {
-    pub name: String,
-    pub path: String,
+    pub name: CompactStr,
+    pub path: CompactStr,
     /// `rc-<name>`
-    pub branch: String,
+    pub branch: CompactStr,
     /// the nested commercial worktree's branch (empty: none, or detached)
-    pub cbranch: String,
+    pub cbranch: CompactStr,
     pub created_ms: u64,
     /// registered from an existing worktree
     pub adopted: bool,
     /// `live`, `removed` (landed and cleaned up), `dropped`, `retired` (its worktree went, its
     /// branches stay)
-    pub state: String,
+    pub state: CompactStr,
     /// when cleanup first saw both halves landed, advanced by later landings (11-15)
     pub landed_ms: u64,
     /// newest file activity heard in either half, kept across master restarts (11-15)
@@ -778,14 +791,14 @@ pub struct LaneRec {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Show {
     /// `V<n>`
-    pub id: String,
+    pub id: CompactStr,
     /// the package (`makepad-foo`)
-    pub app: String,
+    pub app: CompactStr,
     /// `mac`, a WM node, or `quest`
-    pub device: String,
+    pub device: CompactStr,
     /// `waiting` (its --after), `starting`, `running`, `paused` (a parked panic), then `closed`
     /// (the user closed it), `crashed`, `stopped`, `failed`, `replaced`, `cancelled`
-    pub state: String,
+    pub state: CompactStr,
     /// waiting for this
     pub cond: Cond,
     pub pid: u32,
@@ -804,8 +817,8 @@ pub struct Show {
     pub ended_ms: u64,
     pub exit: Option<i32>,
     pub panic: Option<JobPanic>,
-    pub by: String,
-    pub log: String,
+    pub by: CompactStr,
+    pub log: CompactStr,
     pub note: String,
     /// `devhub show pin`: an operation runs on it: no landing or edit reaches it, it does not restart
     pub pinned: bool,
@@ -858,8 +871,8 @@ pub fn ago(ms: u64) -> String {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Live {
     /// `W<n>`
-    pub id: String,
-    pub app: String,
+    pub id: CompactStr,
+    pub app: CompactStr,
     pub test: bool,
     pub offline: bool,
     /// target selection and libtest arguments, including `--`
@@ -867,52 +880,52 @@ pub struct Live {
     pub env: Vec<(String, String)>,
     /// paths the run names in `DEVHUB_ALSO`: they ship with every patch, `local/` included
     pub also: Vec<String>,
-    /// `--home`: a tar archive on the master's machine whose files seed the app's own home on its
+    /// `--home`: a folder (or a file) on the master's machine whose files seed the app's own home on its
     /// box; `box` (`orch::live::BOX_HOME`): the box user's home; empty: a fresh home for an app
     /// session, the harness's own for a test session
-    pub home: String,
+    pub home: CompactStr,
     /// that home on its box, once placed: the app's `MAKEPAD_TEST_HOME`
-    pub home_dir: String,
+    pub home_dir: CompactStr,
     /// its lease's work dir on its box (where its app runs), and the box's home there (`HOME`), once
     /// placed: a helper's look at a session's files cost it a lease's queue for each probe (11-26)
-    pub work_dir: String,
-    pub box_home: String,
-    pub lane: String,
-    pub src: String,
-    pub cost: String,
+    pub work_dir: CompactStr,
+    pub box_home: CompactStr,
+    pub lane: CompactStr,
+    pub src: CompactStr,
+    pub cost: CompactStr,
     pub est_min: Option<f64>,
     /// `--cores`: what its run sees, charged its class's measure
     pub cores: Option<f64>,
     /// `--ram-gb`: what it asks, past its class's measure
     pub ram_gb: Option<f64>,
-    pub class: String,
-    pub priority: String,
-    pub loader: String,
-    pub agent: String,
+    pub class: CompactStr,
+    pub priority: CompactStr,
+    pub loader: CompactStr,
+    pub agent: CompactStr,
     /// the worktree whose edits stream in
-    pub tree: String,
-    pub rev: String,
-    pub needs: String,
+    pub tree: CompactStr,
+    pub rev: CompactStr,
+    pub needs: CompactStr,
     /// `--node`: the box it runs on, or waits for (empty: any that fits); with `joins`, that
     /// session's box
-    pub pin: String,
+    pub pin: CompactStr,
     /// `--avoid`: the boxes it never takes, comma-separated (empty: none)
-    pub avoid: String,
+    pub avoid: CompactStr,
     /// `--series` and `--pin-why`: why it names its box (`pin`), as a lease's
-    pub series: String,
-    pub pin_why: String,
+    pub series: CompactStr,
+    pub pin_why: CompactStr,
     /// `--joins W<n>`: the session of its lane whose app this one's app joins (a hidden test WM a
     /// visible app joins through `MAKEPAD_WM_SOCKET`): it runs on that session's box, and that
     /// session is never parked or ended idle while this one is active
-    pub joins: String,
+    pub joins: CompactStr,
     /// `--set <name>/<n>`: the lane's n sessions placed and parked together, or empty for none.
-    pub set: String,
+    pub set: CompactStr,
     pub visible: bool,
     /// `--timed`: its lease is a timed one ([`crate::orch::live::lease_kind`]): a drained box,
     /// held while it lives
     pub timed: bool,
-    pub lease: String,
-    pub node: String,
+    pub lease: CompactStr,
+    pub node: CompactStr,
     /// the app's JIT on the box: its newest announce's pid, which a process restart behind a
     /// restart parent changes
     pub pid: u32,
@@ -927,7 +940,7 @@ pub struct Live {
     pub jit_restart: Option<(String, String)>,
     /// the name of the run it asked for last: a new master that finds no run of it asks again
     /// under it (`Held::run_asked` in orch::leg)
-    pub ask: String,
+    pub ask: CompactStr,
     /// The run `ask` comes after: `run_n` when it was asked. A new master whose `run_n` is still
     /// this one follows the next run or asks again under `ask` (a relaunch's new run asked, not
     /// yet noted: it followed the old run and started a second ask beside the first, 11-17).
@@ -935,14 +948,14 @@ pub struct Live {
     /// Content last shipped, including whiteouts (`-`).
     pub sources: std::collections::BTreeMap<String, String>,
     /// `starting`, `running`, `paused` (a parked panic), then `ended`, `failed`
-    pub state: String,
+    pub state: CompactStr,
     pub started_ms: u64,
     /// the last edit or action (the idle timeout counts from it)
     pub touched_ms: u64,
     /// what its lane last did with it (`live act W1 activity`, a look, a wait, a sync, a routed
     /// inspect, its lane's wait on another session) and when: the work a park interrupts, said by
     /// a park for timed work while it is in use ([`crate::orch::live::park`])
-    pub last_act: String,
+    pub last_act: CompactStr,
     pub last_act_ms: u64,
     /// when the client of its last call went before that call's answer (0: its last call's client
     /// stayed): its starter has gone, and the session ends after [`crate::orch::live::LEFT_MS`]
@@ -950,14 +963,14 @@ pub struct Live {
     pub left_ms: u64,
     /// what its app's builds built when they last kept it past its idle end, and when
     /// (`orch::live::kept_by_build`): `live list` says "kept by a build" while no call came since
-    pub kept_by: String,
+    pub kept_by: CompactStr,
     pub kept_ms: u64,
     pub ended_ms: u64,
     /// The timed lease it was parked for while in use: once that lease ends it starts again by
     /// itself, under its id ([`crate::lease::sched::Sched::park_live`]); empty: none.
-    pub resume_after: String,
+    pub resume_after: CompactStr,
     /// The timed lease an idle park waits for on its next relevant save; empty otherwise.
-    pub resume_on_save: String,
+    pub resume_on_save: CompactStr,
     /// First compile diagnostic of the current refusal confirmed by cargo.
     pub held: String,
     /// the last edit: files, when saved, shipped, patched (or refused), the first frame after
@@ -969,7 +982,7 @@ pub struct Live {
     pub restart_saves: u64,
     pub restart_why: String,
     pub panic: Option<JobPanic>,
-    pub log: String,
+    pub log: CompactStr,
     pub note: String,
 }
 
@@ -1015,7 +1028,7 @@ impl Live {
         if x.state != "running" && !p.reason.is_empty() { out.push_str(&format!("{}\n", p.reason)); }
         // an edit that reached no compiled code: a pass says little about it
         if let Some((items, 0)) = t.patch.filter(|p| p.0 > 0) {
-            out.push_str(&format!("the JIT took {items} changed item(s) and replaced no code: nothing compiled so far used them\n"));
+            out.push_str(&format!("Relax took {items} changed item(s) and replaced no code: nothing compiled so far used them\n"));
         }
         for name in t.fresh_failures() { out.push_str(&format!("  {name}\n")); }
         if !t.stale.is_empty() { out.push_str(&format!("  {} earlier failure(s), not rerun for this edit (its changes reach none of them): {}\n", t.stale.len(), t.stale.join(", "))); }
@@ -1030,7 +1043,7 @@ impl Live {
         if t.ran == 0 && t.skipped == 0 {
             out.push_str("no test ran");
             if let Some(hint) = crate::testlog::bin_hint(&x.app, &x.test_args) { out.push_str(&format!(": {hint}")); }
-            out.push_str(&crate::testlog::elsewhere_hint(Path::new(&x.tree), &x.rev, &x.app, &x.test_args));
+            out.push_str(&crate::testlog::elsewhere_hint(Path::new(x.tree.as_str()), &x.rev, &x.app, &x.test_args));
             out.push('\n');
         }
         out.push_str(&p.output);
@@ -1051,19 +1064,19 @@ pub fn jit_error_verdict(p: &LivePatch) -> String {
     if let Some(verdict) = makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &p.reason) { return format!("{}{}\n", p.jit_notice, verdict.line()); }
     // what the JIT failed at, when the notice above does not say it already
     let why = if p.reason.is_empty() || p.jit_notice.contains(p.reason.as_str()) { p.jit_error.to_string() } else { format!("{} (event {})", p.reason, p.jit_error) };
-    format!("{}JIT error, not your change: {why}\n", p.jit_notice)
+    format!("{}Relax error, not your change: {why}\n", p.jit_notice)
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LivePatch {
     pub files: Vec<String>,
     /// the JIT's display text for the patch awaiting tests
-    pub edit: String,
+    pub edit: CompactStr,
     /// the shared identity of patchverified and its testverdict
     pub group: Option<u64>,
     /// last event; an exec can reuse its sequence number with different contents
     pub seq: u64,
-    pub cursor: String,
+    pub cursor: CompactStr,
     pub edit_ms: u64,
     /// when the call that shipped it came (a test session ships on its call: a save the agent
     /// made minutes before it is no ship time)
@@ -1083,7 +1096,7 @@ pub struct LivePatch {
     /// more after it is this edit installed, whether or not its verdict event came.
     pub patches_at_ship: Option<u64>,
     /// Patch state, including `recovering` and terminal `jit_error`.
-    pub outcome: String,
+    pub outcome: CompactStr,
     pub outcome_ms: u64,
     pub frame_ms: u64,
     pub tests: Option<LiveTests>,
@@ -1100,7 +1113,7 @@ pub struct LivePatch {
     pub jit_notice: String,
     /// The pending outcome a run's missing startup line failed ([`crate::orch::live`]'s
     /// `no_startup_said`): the line read late brings it back, and its run's verdict with it.
-    pub startup_outcome: Option<String>,
+    pub startup_outcome: Option<CompactStr>,
     /// why a restart or a refusal
     pub reason: String,
 }
@@ -1108,7 +1121,7 @@ pub struct LivePatch {
 /// A master-owned append-only log slice, never embedded in the state document.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TextRef {
-    pub path: String,
+    pub path: CompactStr,
     pub offset: u64,
     pub len: u64,
 }
@@ -1117,7 +1130,7 @@ impl TextRef {
     fn from_value(v: Option<&Value>) -> Self { Self { path: text(v, "path"), offset: uint(v, "offset"), len: uint(v, "len") } }
     pub fn read(&self) -> Result<String, String> {
         if self.len == 0 { return Ok(String::new()); }
-        let mut file = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::open(self.path.as_str()).map_err(|e| e.to_string())?;
         file.seek(std::io::SeekFrom::Start(self.offset)).map_err(|e| e.to_string())?;
         let mut text = String::new();
         file.take(self.len).read_to_string(&mut text).map_err(|e| e.to_string())?;
@@ -1134,7 +1147,7 @@ impl TextRef {
         file.sync_all().map_err(|e| e.to_string())?;
         #[cfg(unix)]
         std::fs::File::open(path.parent().unwrap()).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())?;
-        *self = Self { path: path.to_string_lossy().into_owned(), offset, len: text.len() as u64 };
+        *self = Self { path: path.to_string_lossy().into_owned().into(), offset, len: text.len() as u64 };
         text.clear();
         Ok(())
     }
@@ -1150,6 +1163,8 @@ impl Live {
 }
 impl Doc {
     fn spill(&mut self, home: &Path) -> Result<(), String> {
+        let full = |live: &Live| live.patch.as_ref().is_some_and(|p| !p.output.is_empty() || !p.reason.is_empty());
+        if !self.lives.iter().any(full) { return Ok(()); }
         for live in &mut self.lives {
             if let Some(patch) = &mut live.patch {
                 // IDs are generated by the master; encode before using one as a file name.
@@ -1165,65 +1180,266 @@ impl Doc {
 // Finished records retain their existing in-memory representation for callers. Their durable
 // representation is an immutable file slice, so a job event never serializes CI history or
 // another job's output. This is the document's storage layout, not a second mutable cache.
-impl Doc {
-    fn disk_value(&self, old: &Doc, previous: &std::collections::BTreeMap<String, TextRef>, home: &Path) -> Result<(Value, std::collections::BTreeMap<String, TextRef>), String> {
-        let mut compact = self.clone();
-        let mut records = std::collections::BTreeMap::new();
-        let mut order = Vec::new();
-        let mut save = |key: String, unchanged: bool, value: &dyn Fn() -> Value| -> Result<(), String> {
-            let reference = if unchanged { previous.get(&key).cloned() } else { None };
-            let reference = match reference {
-                Some(r) => r,
-                None => {
-                    let mut r = TextRef::default();
-                    r.spill(&home.join("records.jsonl"), &mut format!("{}\n", value().to_json()))?;
-                    r
-                }
+
+/// A finished record's place in `records.jsonl`, by its key (`jobs/J12`).
+#[derive(Debug, PartialEq)]
+struct Filed {
+    key: String,
+    slice: TextRef,
+}
+/// The document's finished records in its order.
+type Records = SharedVec<Arc<Filed>>;
+
+fn filed_value(r: &Arc<Filed>) -> Value {
+    obj(vec![("key", s(&r.key)), ("slice", r.slice.to_value())])
+}
+
+/// The first of `items` that `hit`s, looked for from `at` on and then from the start: lists that
+/// kept their order are matched in one pass. `at` goes past it.
+fn near<T>(items: &[T], at: &mut usize, hit: impl Fn(&T) -> bool) -> Option<usize> {
+    let from = (*at).min(items.len());
+    let i = items[from..].iter().position(&hit).map(|i| from + i).or_else(|| items[..from].iter().position(&hit))?;
+    *at = i + 1;
+    Some(i)
+}
+
+/// Files the finished records of a commit: one that stands as it was filed keeps its slice.
+struct Filing<'a> {
+    home: &'a Path,
+    previous: &'a [Arc<Filed>],
+    at: usize,
+    key: String,
+    records: Vec<Arc<Filed>>,
+}
+impl Filing<'_> {
+    /// The finished records of one section, keyed by their id, or by their place in it with none.
+    fn list<T: PartialEq>(&mut self, section: &str, old: &SharedVec<T>, new: &SharedVec<T>, finished: fn(&T) -> bool, id: Option<fn(&T) -> &str>, value: fn(&T) -> Value) -> Result<(), String> {
+        use std::fmt::Write;
+        let mut was = 0;
+        for (i, item) in new.iter().enumerate().filter(|(_, item)| finished(item)) {
+            self.key.clear();
+            let _ = match id { Some(id) => write!(self.key, "{section}/{}", id(item)), None => write!(self.key, "{section}/{i}") };
+            let unchanged = old.same(new) || match id {
+                Some(id) => near(old, &mut was, |o| id(o) == id(item)).is_some_and(|k| old[k] == *item),
+                None => old.get(i) == Some(item),
             };
-            order.push(key.clone());
-            records.insert(key, reference);
-            Ok(())
-        };
-        for run in &self.ci.runs {
-            save(format!("ci/{}", run.id), old.ci.runs.iter().find(|r| r.id == run.id).is_some_and(|r| std::ptr::eq(r, run) || r == run), &|| ci_run_value(run))?;
-        }
-        compact.ci.runs = self.ci.runs.iter().map(|r| CiRun {
-            id: r.id.clone(), pair: r.pair.clone(), dry: r.dry, checkout: r.checkout.clone(), lock_digest: r.lock_digest.clone(),
-            started_ms: r.started_ms, ended_ms: r.ended_ms, verdict: r.verdict.clone(), critical: r.critical.clone(), fleet: r.fleet.clone(), slow: r.slow.clone(),
-            rotation: r.rotation, sweep: r.sweep, own_tests: r.own_tests, stopping: r.stopping, ..Default::default()
-        }).collect();
-        for job in self.jobs.iter().filter(|j| j.done()) {
-            save(format!("jobs/{}", job.id), old.jobs.iter().find(|j| j.id == job.id) == Some(job), &|| job_value(job))?;
-        }
-        for job in compact.jobs.iter_mut().filter(|j| j.done()) { job.errors.clear(); job.tail.clear(); }
-        for live in self.lives.iter().filter(|x| !x.active()) {
-            save(format!("lives/{}", live.id), old.lives.iter().find(|x| x.id == live.id) == Some(live), &|| live_state_value(live))?;
-        }
-        for live in compact.lives.iter_mut().filter(|x| !x.active()) { live.sources.clear(); }
-        for (i, failure) in self.verify.failures.iter().enumerate() {
-            save(format!("failures/{i}"), old.verify.failures.get(i) == Some(failure), &|| failure_value(failure))?;
-        }
-        for failure in &mut compact.verify.failures { failure.legs.clear(); }
-        for (i, run) in self.jitlegs.runs.iter().enumerate().filter(|(_, r)| r.ended_ms > 0) {
-            save(format!("jitlegs/{i}"), old.jitlegs.runs.get(i) == Some(run), &|| jitlegs_run_value(run))?;
-        }
-        for run in compact.jitlegs.runs.iter_mut().filter(|r| r.ended_ms > 0) { run.legs.clear(); }
-        let mut value = compact.to_value();
-        if let Value::Obj(fields) = &mut value {
-            for (key, value) in fields.iter_mut() {
-                if key == "jobs" {
-                    *value = Value::Arr(self.jobs.iter().map(|j| if j.done() { obj(vec![("id", s(&j.id)), ("state", s(&j.state)), ("lane", s(&j.lane)), ("submitted_ms", int(j.submitted_ms)), ("ended_ms", int(j.ended_ms))]) } else { job_value(j) }).collect());
+            let filed = if unchanged { near(self.previous, &mut self.at, |r| r.key == self.key) } else { None };
+            self.records.push(match filed {
+                Some(k) => self.previous[k].clone(),
+                None => {
+                    let mut text = value(item).to_json();
+                    let _ = writeln!(text);
+                    let mut slice = TextRef::default();
+                    slice.spill(&self.home.join("records.jsonl"), &mut text)?;
+                    Arc::new(Filed { key: self.key.clone(), slice })
                 }
-                if key == "lives" {
-                    *value = Value::Arr(self.lives.iter().map(|x| if !x.active() { obj(vec![("id", s(&x.id)), ("state", s(&x.state)), ("app", s(&x.app)), ("lane", s(&x.lane)), ("started_ms", int(x.started_ms))]) } else { live_state_value(x) }).collect());
-                }
-            }
-            fields.push(("records".into(), Value::Arr(order.iter().map(|key| obj(vec![("key", s(key)), ("slice", records[key].to_value())])).collect())));
+            });
         }
-        Ok((value, records))
+        Ok(())
+    }
+}
+
+/// One field of the document as JSON: the one table [`Doc::to_value`], the state file and the
+/// journal's edits are made from, in the document's order.
+struct Field {
+    /// its section, and its name there (empty: the section itself)
+    path: (&'static str, &'static str),
+    value: fn(&Doc) -> Value,
+    /// as `state.json` holds it: a finished record's payload is in its file slice
+    disk: fn(&Doc) -> Value,
+    /// the journal's edits of its disk value from one document to the next
+    edits: fn(&Field, &Doc, &Doc, &Value, &mut Vec<journal::Op>),
+}
+
+impl Field {
+    fn op_path(&self) -> Vec<String> {
+        [self.path.0, self.path.1].into_iter().filter(|p| !p.is_empty()).map(str::to_string).collect()
     }
 
-    fn from_disk(mut value: Value, records: &mut std::collections::BTreeMap<String, TextRef>) -> Result<Doc, String> {
+    /// Its value in the document's `at`.
+    fn of<'a>(&self, at: &'a Value) -> &'a Value {
+        let section = at.get(self.path.0).unwrap_or(&Value::Null);
+        if self.path.1.is_empty() { section } else { section.get(self.path.1).unwrap_or(&Value::Null) }
+    }
+
+    fn whole(&self, new: &Doc, disk: &Value, ops: &mut Vec<journal::Op>) {
+        for op in journal::diff(disk, &(self.disk)(new)) {
+            let under = |path: Vec<String>| { let mut at = self.op_path(); at.extend(path); at };
+            ops.push(match op {
+                journal::Op::Set(path, v) => journal::Op::Set(under(path), v),
+                journal::Op::Splice(path, start, remove, v) => journal::Op::Splice(under(path), start, remove, v),
+            });
+        }
+    }
+}
+
+/// The edits of a list whose `disk` value holds `old`'s items: only a changed item is rendered.
+/// [`journal::diff`] finds them between the items' numbers, one number for items that read the
+/// same on disk, so the edits are those between the whole values.
+fn list_edits<T: PartialEq>(path: Vec<String>, disk: &Value, old: &[T], new: &[T], same: fn(&T, &T) -> bool, value: fn(&T) -> Value, ops: &mut Vec<journal::Op>) {
+    let items = disk.as_arr().unwrap_or(&[]);
+    let mut fresh = std::collections::BTreeMap::new();
+    let mut at = 0;
+    let numbers = new.iter().enumerate().map(|(j, item)| {
+        let was = near(old, &mut at, |o| same(o, item));
+        if let Some(i) = was.filter(|i| old[*i] == *item) { return Value::Int(i as i64); }
+        let v = value(item);
+        if let Some(i) = was.filter(|i| items.get(*i) == Some(&v)) { return Value::Int(i as i64); }
+        fresh.insert(old.len() + j, v);
+        Value::Int((old.len() + j) as i64)
+    }).collect();
+    let was = Value::Arr((0..old.len()).map(|i| Value::Int(i as i64)).collect());
+    let mut read = |numbers: Vec<Value>| -> Vec<Value> {
+        numbers.iter().filter_map(Value::as_u64).map(|n| n as usize).map(|n| fresh.remove(&n).or_else(|| items.get(n).cloned()).unwrap_or_else(|| value(&old[n]))).collect()
+    };
+    for op in journal::diff(&was, &Value::Arr(numbers)) {
+        ops.push(match op {
+            journal::Op::Splice(_, start, remove, numbers) => journal::Op::Splice(path.clone(), start, remove, read(numbers)),
+            journal::Op::Set(_, Value::Arr(numbers)) => journal::Op::Set(path.clone(), Value::Arr(read(numbers))),
+            journal::Op::Set(_, v) => journal::Op::Set(path.clone(), v),
+        });
+    }
+}
+
+/// A [`Field`] whose value is rendered whole when it changed.
+macro_rules! whole {
+    ($section:literal $name:literal, |$d:ident| $field:expr, |$x:ident| $value:expr) => { whole!($section $name, |$d| $field, |$x| $value, |$x| $value) };
+    ($section:literal $name:literal, |$d:ident| $field:expr, |$x:ident| $value:expr, |$y:ident| $disk:expr) => {
+        Field {
+            path: ($section, $name),
+            value: |$d| { let $x = &$field; $value },
+            disk: |$d| { let $y = &$field; $disk },
+            edits: |f, old, new, disk, ops| {
+                let same = { let was = { let $d = old; &$field }; let is = { let $d = new; &$field }; was == is };
+                if !same { f.whole(new, f.of(disk), ops); }
+            },
+        }
+    };
+}
+/// A [`Field`] that is a list, edited item by item; `same` finds an item's earlier version.
+macro_rules! list {
+    ($section:literal $name:literal, |$d:ident| $field:expr, $value:expr) => { list!($section $name, |$d| $field, $value, $value, |a, b| a == b) };
+    ($section:literal $name:literal, |$d:ident| $field:expr, $value:expr, $disk:expr, $same:expr) => {
+        Field {
+            path: ($section, $name),
+            value: |$d| Value::Arr($field.iter().map($value).collect()),
+            disk: |$d| Value::Arr($field.iter().map($disk).collect()),
+            edits: |f, old, new, disk, ops| {
+                let (was, is) = ({ let $d = old; &$field }, { let $d = new; &$field });
+                if !was.same(is) { list_edits(f.op_path(), f.of(disk), was, is, $same, $disk, ops); }
+            },
+        }
+    };
+}
+
+static FIELDS: &[Field] = &[
+    whole!("DEVHUB_SHADOW" "", |d| d.devhub_shadow, |x| Value::Bool(*x)),
+    whole!("verify" "on", |d| d.verify.on, |x| Value::Bool(*x)),
+    list!("verify" "verified", |d| d.verify.verified, tip_value),
+    list!("verify" "failures", |d| d.verify.failures, failure_value, |f| failure_value_of(f, &[]), |a, b| a.pair == b.pair && a.at_ms == b.at_ms),
+    whole!("verify" "run", |d| d.verify.run, |x| x.as_ref().map_or(Value::Null, run_value)),
+    whole!("verify" "last_full_ms", |d| d.verify.last_full_ms, |x| int(*x)),
+    whole!("verify" "asked", |d| d.verify.asked, |x| Value::Arr(x.iter().map(|q| obj(vec![("pair", q.pair.as_ref().map_or(Value::Null, Pair::to_value)), ("dry", Value::Bool(q.dry)), ("full", Value::Bool(q.full))])).collect())),
+    whole!("verify" "failing", |d| d.verify.failing, |x| x.as_ref().map_or(Value::Null, failing_value)),
+    list!("jitlegs" "runs", |d| d.jitlegs.runs, jitlegs_run_value, |r| jitlegs_run_value_of(r, if r.ended_ms > 0 { &[] } else { &r.legs }), |a, b| a.pair == b.pair && a.started_ms == b.started_ms),
+    whole!("jitlegs" "asked", |d| d.jitlegs.asked, |x| Value::Bool(*x)),
+    whole!("upstream" "", |d| d.upstream, |x| Value::Obj(x.iter().map(|(name, u)| (name.clone(), upstream_value(u))).collect())),
+    whole!("allapps" "on", |d| d.allapps.on, |x| Value::Bool(*x)),
+    whole!("allapps" "last", |d| d.allapps.last, |x| x.as_ref().map_or(Value::Null, allapps_value)),
+    whole!("allapps" "running", |d| d.allapps.running, |x| x.as_ref().map_or(Value::Null, allapps_value)),
+    whole!("allapps" "asked", |d| d.allapps.asked, |x| Value::Bool(*x)),
+    list!("after" "", |d| d.after, waiter_value),
+    whole!("after_next" "", |d| d.after_next, |x| int(*x)),
+    list!("pushes" "", |d| d.pushes, pushed_value),
+    whole!("ci" "timings", |d| d.ci.timings, |x| timings_value(x)),
+    whole!("ci" "run", |d| d.ci.run, |x| x.as_ref().map_or(Value::Null, ci_run_value)),
+    whole!("ci" "sweep_run", |d| d.ci.sweep_run, |x| x.as_ref().map_or(Value::Null, ci_run_value)),
+    list!("ci" "runs", |d| d.ci.runs, ci_run_value, |r| ci_run_value_of(r, &[], &[], &[]), |a, b| a.id == b.id),
+    whole!("ci" "rotation", |d| d.ci.rotation, |x| int(*x)),
+    list!("lanes" "", |d| d.lanes, lane_value),
+    list!("shows" "", |d| d.shows, show_value),
+    whole!("shows_next" "", |d| d.shows_next, |x| int(*x)),
+    list!("lives" "", |d| d.lives, live_state_value, live_disk_value, |a, b| a.id == b.id),
+    whole!("lives_next" "", |d| d.lives_next, |x| int(*x)),
+    whole!("land_next" "", |d| d.land_next, |x| int(*x)),
+    list!("jobs" "", |d| d.jobs, job_value, job_disk_value, |a, b| a.id == b.id),
+    whole!("submissions" "", |d| d.submissions, |x| Value::Arr(x.iter().map(|(id, result)| obj(vec![("id", s(id)), ("result", s(result))])).collect())),
+    whole!("jobs_next" "", |d| d.jobs_next, |x| int(*x)),
+    whole!("batches_next" "", |d| d.batches_next, |x| int(*x)),
+    whole!("snaps_next" "", |d| d.snaps_next, |x| int(*x)),
+    list!("land" "", |d| d.land, Value::clone),
+    whole!("land_paused" "", |d| d.land_paused, |x| s(x)),
+    whole!("land_rule_off" "", |d| d.land_rule_off, |x| s(x)),
+    whole!("land_witness" "", |d| d.land_witness, |x| s(x)),
+    list!("merges" "", |d| d.merges, Value::clone),
+    whole!("held" "", |d| d.held, |x| Value::Arr(x.iter().map(|(b, w)| obj(vec![("branch", s(b)), ("why", s(w))])).collect())),
+    list!("prewarm" "", |d| d.prewarm, Value::clone),
+    list!("dockbuild" "", |d| d.dockbuild, Value::clone),
+    whole!("warm" "", |d| d.warm, |x| x.clone().unwrap_or(Value::Null)),
+];
+
+/// The object of `fields`' values, a section's fields under its name.
+fn object(fields: impl Iterator<Item = &'static Field>, value: impl Fn(&Field) -> Value) -> Value {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for field in fields {
+        let (section, name) = field.path;
+        let v = value(field);
+        if name.is_empty() { out.push((section.to_string(), v)); continue; }
+        match out.last_mut() {
+            Some((key, Value::Obj(inside))) if key == section => inside.push((name.to_string(), v)),
+            _ => out.push((section.to_string(), Value::Obj(vec![(name.to_string(), v)]))),
+        }
+    }
+    Value::Obj(out)
+}
+
+fn job_disk_value(j: &Job) -> Value {
+    if !j.done() { return job_value(j); }
+    obj(vec![("id", s(&j.id)), ("state", s(&j.state)), ("lane", s(&j.lane)), ("submitted_ms", int(j.submitted_ms)), ("ended_ms", int(j.ended_ms))])
+}
+
+fn live_disk_value(x: &Live) -> Value {
+    if x.active() { return live_state_value(x); }
+    obj(vec![("id", s(&x.id)), ("state", s(&x.state)), ("app", s(&x.app)), ("lane", s(&x.lane)), ("started_ms", int(x.started_ms))])
+}
+
+impl Doc {
+    /// No section that files records changed since `old`.
+    fn same_records(&self, old: &Doc) -> bool {
+        self.ci.runs.same(&old.ci.runs) && self.jobs.same(&old.jobs) && self.lives.same(&old.lives)
+            && self.verify.failures.same(&old.verify.failures) && self.jitlegs.runs.same(&old.jitlegs.runs)
+    }
+
+    /// This document's finished records, filing those that `old` had not in `previous`.
+    fn file_records(&self, old: &Doc, previous: &[Arc<Filed>], home: &Path) -> Result<Records, String> {
+        let mut filing = Filing { home, previous, at: 0, key: String::new(), records: Vec::with_capacity(previous.len() + 1) };
+        filing.list("ci", &old.ci.runs, &self.ci.runs, |_| true, Some(|r| &r.id), ci_run_value)?;
+        filing.list("jobs", &old.jobs, &self.jobs, Job::done, Some(|j| &j.id), job_value)?;
+        filing.list("lives", &old.lives, &self.lives, |x| !x.active(), Some(|x| &x.id), live_state_value)?;
+        filing.list("failures", &old.verify.failures, &self.verify.failures, |_| true, None, failure_value)?;
+        filing.list("jitlegs", &old.jitlegs.runs, &self.jitlegs.runs, |r| r.ended_ms > 0, None, jitlegs_run_value)?;
+        Ok(filing.records.into())
+    }
+
+    /// The document as `state.json` holds it.
+    fn disk_value(&self, records: &Records) -> Value {
+        let mut value = object(FIELDS.iter(), |f| (f.disk)(self));
+        if let Value::Obj(fields) = &mut value { fields.push(("records".into(), Value::Arr(records.iter().map(filed_value).collect()))); }
+        value
+    }
+
+    /// The journal's edits from `old`, whose disk value is `disk`, to this document: what
+    /// [`journal::diff`] finds between the two whole disk values, with only what changed rendered.
+    fn disk_edits(&self, old: &Doc, disk: &Value, was: &Records, records: &Records) -> Vec<journal::Op> {
+        let mut ops = Vec::new();
+        for field in FIELDS { (field.edits)(field, old, self, disk, &mut ops); }
+        if !was.same(records) {
+            list_edits(vec!["records".into()], disk.get("records").unwrap_or(&Value::Null), was, records, |a, b| a.key == b.key, filed_value, &mut ops);
+        }
+        ops
+    }
+
+    fn from_disk(mut value: Value, records: &mut Vec<Arc<Filed>>) -> Result<Doc, String> {
         // Metadata keeps the same schema. Embedded diagnostic/history payload fields
         // are not read; file slices supply them. No old payload is migrated or imported.
         fn remove(v: &mut Value, key: &str) {
@@ -1250,7 +1466,7 @@ impl Doc {
         if let Some(Value::Obj(entries)) = value.get("upstream") {
             for (name, cfg) in entries {
                 if let Some(run) = cfg.get("running").filter(|r| !r.is_null()) {
-                    let step = text(Some(run), "step");
+                    let step: String = text(Some(run), "step");
                     if Step::parse(&step).is_none() {
                         return Err(format!("upstream {name}: invalid saved step {step:?}; state kept"));
                     }
@@ -1259,7 +1475,7 @@ impl Doc {
         }
         let mut doc = Doc::from_value(&value);
         for record in arr(Some(&value), "records") {
-            let key = text(Some(record), "key");
+            let key: String = text(Some(record), "key");
             let reference = TextRef::from_value(record.get("slice"));
             let text = reference.read().map_err(|e| format!("read workflow record {key}: {e}; state kept"))?;
             let v = makepad_strict_json::parse_depth(text.as_bytes(), 16).map_err(|e| format!("invalid workflow record {key}: {e:?}; state kept"))?;
@@ -1271,7 +1487,7 @@ impl Doc {
                 "jitlegs" => { let run = jitlegs_run_from(&v); if let Some(old) = doc.jitlegs.runs.iter_mut().find(|x| x.pair == run.pair && x.started_ms == run.started_ms) { *old = run; } else { doc.jitlegs.runs.push(run); } },
                 _ => return Err(format!("unknown workflow record {key}; state kept")),
             }
-            records.insert(key, reference);
+            records.push(Arc::new(Filed { key, slice: reference }));
         }
         doc.jobs.sort_by_key(|j| j.id.strip_prefix('J').and_then(|id| id.parse::<u64>().ok()).unwrap_or(0));
         doc.lives.sort_by_key(|x| x.id.strip_prefix('W').and_then(|id| id.parse::<u64>().ok()).unwrap_or(0));
@@ -1280,8 +1496,8 @@ impl Doc {
 }
 
 fn archive_history(doc: &mut Doc) -> Vec<(&'static str, Value)> {
-    fn cut<T>(
-        entries: &mut Vec<T>, keep: usize, eligible: impl Fn(&T) -> bool, section: &'static str,
+    fn cut<T: Clone>(
+        entries: &mut SharedVec<T>, keep: usize, eligible: impl Fn(&T) -> bool, section: &'static str,
         value: impl Fn(&T) -> Value, archive: &mut Vec<(&'static str, Value)>,
     ) {
         if entries.len() <= keep { return; }
@@ -1312,7 +1528,7 @@ fn archive_history(doc: &mut Doc) -> Vec<(&'static str, Value)> {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LiveTests {
-    pub edit: String,
+    pub edit: CompactStr,
     pub group: u64,
     pub ran: u64,
     pub passed: u64,
@@ -1350,17 +1566,17 @@ impl LiveTests {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Job {
     /// `J<n>`
-    pub id: String,
+    pub id: CompactStr,
     /// its run on its lease: a restarted master follows it from there
     pub run_n: u64,
     /// its log's bytes before that run's output (the node's waits it noted: `L1 node-a: selecting`),
     /// so a restarted master follows the run from where the log stands
     pub log_base: u64,
     /// the batch it came in (`B<n>`), or empty
-    pub batch: String,
-    pub lane: String,
-    pub src: String,
-    pub cost: String,
+    pub batch: CompactStr,
+    pub lane: CompactStr,
+    pub src: CompactStr,
+    pub cost: CompactStr,
     pub est_min: Option<f64>,
     pub cores: Option<f64>,
     pub ram_gb: Option<f64>,
@@ -1369,30 +1585,30 @@ pub struct Job {
     pub hand_in: bool,
     /// a Windows box runs it ([`crate::lease::sched::Req::windows`])
     pub windows: bool,
-    pub class: String,
-    pub priority: String,
-    pub loader: String,
-    pub agent: String,
+    pub class: CompactStr,
+    pub priority: CompactStr,
+    pub loader: CompactStr,
+    pub agent: CompactStr,
     /// the lease kind (`test`, `build`, `gpu`, ...)
-    pub kind: String,
+    pub kind: CompactStr,
     /// `arch=x64,os=linux`, or empty
-    pub needs: String,
+    pub needs: CompactStr,
     /// the node it runs on (`--node`; it waits for it), or empty
-    pub node_pref: String,
+    pub node_pref: CompactStr,
     /// `--series`: why it names that node, a series compared on that one box, or empty
     /// ([`crate::lease::sched::Req::series`])
-    pub series: String,
+    pub series: CompactStr,
     pub prio: i32,
     /// the pinned `--rev` (`branch@sha[,branch@sha]`): the snapshot's base commits
-    pub rev: String,
-    pub repo_dir: String,
+    pub rev: CompactStr,
+    pub repo_dir: CompactStr,
     /// the snapshot of the worktree's uncommitted files (`S<n>`, its files and manifest in
     /// `~/.makepad/devhub/jobs/snap/S<n>`), shipped on top of `rev`; empty: the commits alone
-    pub snap: String,
+    pub snap: CompactStr,
     /// files shipped and deleted on top of `rev`
     pub snap_files: u32,
     /// which source its box took (`lease::ship::source_id`): what it ran
-    pub source: String,
+    pub source: CompactStr,
     /// placements so far (a box lost under it places it again)
     pub attempts: u32,
     /// wall ms before which a placed-again job stays queued (`orch::job::again_after`); 0: none
@@ -1403,12 +1619,12 @@ pub struct Job {
     /// the boxes lost under it, oldest first: its next placement shuns them (`Req::lost_on`)
     pub lost_on: Vec<String>,
     pub cmd: Vec<String>,
-    pub cwd: String,
+    pub cwd: CompactStr,
     pub holder: Option<u32>,
     /// A JIT test's opposite-source shadow pair; retained until its evidence reaches shadow.jsonl.
     pub shadow: bool,
-    pub shadow_job: String,
-    pub shadow_of: String,
+    pub shadow_job: CompactStr,
+    pub shadow_of: CompactStr,
     pub shadow_recorded: bool,
     /// a sampled live verdict this native run checks (JSON: live id, group, counts, failures)
     pub live_sample: String,
@@ -1418,7 +1634,7 @@ pub struct Job {
     /// `queued` (deps), `leasing` (waiting for a box), `running`, `paused` (a parked panic; the box
     /// stays held), then `ok`, `failed`, `panicked`, `cancelled`, `skipped` (a dep did not end ok),
     /// `lost` (the master restarted under it)
-    pub state: String,
+    pub state: CompactStr,
     pub submitted_ms: u64,
     /// when it first asked for a box (its place in the queue)
     pub asked_ms: u64,
@@ -1428,10 +1644,10 @@ pub struct Job {
     pub first_out_ms: u64,
     pub started_ms: u64,
     pub ended_ms: u64,
-    pub lease: String,
-    pub node: String,
+    pub lease: CompactStr,
+    pub node: CompactStr,
     pub exit: Option<i32>,
-    pub log: String,
+    pub log: CompactStr,
     /// the first error lines of its output
     pub errors: Vec<String>,
     /// its output's last lines
@@ -1445,7 +1661,7 @@ pub struct Job {
     /// wait went to the agent-wait ledger
     pub waited_ms: u64,
     /// the lease whose idle verdict a `job wait` told its owner: told once a lease
-    pub idle_told: String,
+    pub idle_told: CompactStr,
     /// a timed run's box was not quiet: its box and why ([`crate::lease::master::unquiet`])
     pub unquiet: String,
     pub note: String,
@@ -1461,11 +1677,11 @@ impl Job {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct JobPanic {
     /// the JIT's panic id (`P1`), for `resume`
-    pub id: String,
+    pub id: CompactStr,
     pub pid: u32,
     pub message: String,
-    pub thread: String,
-    pub location: String,
+    pub thread: CompactStr,
+    pub location: CompactStr,
     pub at_ms: u64,
 }
 
@@ -1478,28 +1694,28 @@ pub struct Doc {
     pub jitlegs: JitLegs,
     pub allapps: Allapps,
     pub upstream: std::collections::BTreeMap<String, Upstream>,
-    pub after: Vec<Waiter>,
+    pub after: SharedVec<Waiter>,
     /// the id number of the next waiter (`A<n>`)
     pub after_next: u64,
-    pub pushes: Vec<Pushed>,
+    pub pushes: SharedVec<Pushed>,
     pub ci: Ci,
-    pub lanes: Vec<LaneRec>,
-    pub shows: Vec<Show>,
+    pub lanes: SharedVec<LaneRec>,
+    pub shows: SharedVec<Show>,
     pub shows_next: u64,
-    pub lives: Vec<Live>,
+    pub lives: SharedVec<Live>,
     pub lives_next: u64,
     /// the next landing queue number: never reused, even after landed entries are trimmed
     pub land_next: u64,
-    pub jobs: Vec<Job>,
+    pub jobs: SharedVec<Job>,
     /// Durable submission receipts, independent of trimmed job display history.
-    pub submissions: std::collections::BTreeMap<String, String>,
+    pub submissions: Shared<std::collections::BTreeMap<String, String>>,
     /// the id numbers of the next job (`J<n>`) and batch (`B<n>`)
     pub jobs_next: u64,
     pub batches_next: u64,
     /// the id number of the next job snapshot (`S<n>`)
     pub snaps_next: u64,
     /// the landing train's hand-ins (`land.rs`'s entries, as their JSON), oldest first
-    pub land: Vec<Value>,
+    pub land: SharedVec<Value>,
     /// why the landing train is paused (empty: it runs)
     pub land_paused: String,
     /// why the land rule is switched off (empty: it runs; `devhub land rule on|off`): off, no
@@ -1510,73 +1726,20 @@ pub struct Doc {
     /// landing after `on` starts a fresh one
     pub land_witness: String,
     /// the merge bot's last result per lane half (`sync/lanes.rs`'s lanes, as their JSON)
-    pub merges: Vec<Value>,
+    pub merges: SharedVec<Value>,
     /// the branches the merge bot keeps off (`devhub hold`): (branch, why)
     pub held: Vec<(String, String)>,
     /// the last pre-warm record per node (`sync/prewarm.rs`)
-    pub prewarm: Vec<Value>,
+    pub prewarm: SharedVec<Value>,
     /// each Mac node's dock build: on or off, asked, its last run (`orch/dockbuild.rs`'s JSON)
-    pub dockbuild: Vec<Value>,
+    pub dockbuild: SharedVec<Value>,
     /// the JIT warm plan, spares and running legs (`orch/warm.rs`'s, as its JSON): a master
     /// restart takes each leg back on its lease
     pub warm: Option<Value>,
 }
 
 impl Doc {
-    pub fn to_value(&self) -> Value {
-        let v = &self.verify;
-        let a = &self.allapps;
-        obj(vec![
-            ("DEVHUB_SHADOW", Value::Bool(self.devhub_shadow)),
-            (
-                "verify",
-                obj(vec![
-                    ("on", Value::Bool(v.on)),
-                    ("verified", Value::Arr(v.verified.iter().map(tip_value).collect())),
-                    ("failures", Value::Arr(v.failures.iter().map(failure_value).collect())),
-                    ("run", v.run.as_ref().map_or(Value::Null, run_value)),
-                    ("last_full_ms", int(v.last_full_ms)),
-                    ("asked", Value::Arr(v.asked.iter().map(|q| obj(vec![("pair", q.pair.as_ref().map_or(Value::Null, Pair::to_value)), ("dry", Value::Bool(q.dry)), ("full", Value::Bool(q.full))])).collect())),
-                    ("failing", v.failing.as_ref().map_or(Value::Null, failing_value)),
-                ]),
-            ),
-            ("jitlegs", jitlegs_value(&self.jitlegs)),
-            ("upstream", Value::Obj(self.upstream.iter().map(|(name, u)| (name.clone(), upstream_value(u))).collect())),
-            (
-                "allapps",
-                obj(vec![
-                    ("on", Value::Bool(a.on)),
-                    ("last", a.last.as_ref().map_or(Value::Null, allapps_value)),
-                    ("running", a.running.as_ref().map_or(Value::Null, allapps_value)),
-                    ("asked", Value::Bool(a.asked)),
-                ]),
-            ),
-            ("after", Value::Arr(self.after.iter().map(waiter_value).collect())),
-            ("after_next", int(self.after_next)),
-            ("pushes", Value::Arr(self.pushes.iter().map(pushed_value).collect())),
-            ("ci", ci_value(&self.ci)),
-            ("lanes", Value::Arr(self.lanes.iter().map(lane_value).collect())),
-            ("shows", Value::Arr(self.shows.iter().map(show_value).collect())),
-            ("shows_next", int(self.shows_next)),
-            ("lives", Value::Arr(self.lives.iter().map(live_state_value).collect())),
-            ("lives_next", int(self.lives_next)),
-            ("land_next", int(self.land_next)),
-            ("jobs", Value::Arr(self.jobs.iter().map(job_value).collect())),
-            ("submissions", Value::Arr(self.submissions.iter().map(|(id, result)| obj(vec![("id", s(id)), ("result", s(result))])).collect())),
-            ("jobs_next", int(self.jobs_next)),
-            ("batches_next", int(self.batches_next)),
-            ("snaps_next", int(self.snaps_next)),
-            ("land", Value::Arr(self.land.clone())),
-            ("land_paused", s(&self.land_paused)),
-            ("land_rule_off", s(&self.land_rule_off)),
-            ("land_witness", s(&self.land_witness)),
-            ("merges", Value::Arr(self.merges.clone())),
-            ("held", Value::Arr(self.held.iter().map(|(b, w)| obj(vec![("branch", s(b)), ("why", s(w))])).collect())),
-            ("prewarm", Value::Arr(self.prewarm.clone())),
-            ("dockbuild", Value::Arr(self.dockbuild.clone())),
-            ("warm", self.warm.clone().unwrap_or(Value::Null)),
-        ])
-    }
+    pub fn to_value(&self) -> Value { object(FIELDS.iter(), |f| (f.value)(self)) }
 
     pub fn from_value(v: &Value) -> Doc {
         let ve = v.get("verify");
@@ -1621,14 +1784,14 @@ impl Doc {
             jobs_next: uint(Some(v), "jobs_next"),
             batches_next: uint(Some(v), "batches_next"),
             snaps_next: uint(Some(v), "snaps_next"),
-            land: arr(Some(v), "land").to_vec(),
+            land: arr(Some(v), "land").to_vec().into(),
             land_paused: text(Some(v), "land_paused"),
             land_rule_off: text(Some(v), "land_rule_off"),
             land_witness: text(Some(v), "land_witness"),
-            merges: arr(Some(v), "merges").to_vec(),
-            held: arr(Some(v), "held").iter().map(|h| (text(Some(h), "branch"), text(Some(h), "why"))).filter(|(b, _)| !b.is_empty()).collect(),
-            prewarm: arr(Some(v), "prewarm").to_vec(),
-            dockbuild: arr(Some(v), "dockbuild").to_vec(),
+            merges: arr(Some(v), "merges").to_vec().into(),
+            held: arr(Some(v), "held").iter().map(|h| (text(Some(h), "branch"), text(Some(h), "why"))).filter(|(b, _): &(String, String)| !b.is_empty()).collect(),
+            prewarm: arr(Some(v), "prewarm").to_vec().into(),
+            dockbuild: arr(Some(v), "dockbuild").to_vec().into(),
             warm: v.get("warm").filter(|w| !matches!(w, Value::Null)).cloned(),
         }
     }
@@ -1639,11 +1802,8 @@ impl Doc {
 
     /// One section's JSON (`verify`, `jitlegs`, `allapps`, `after`, `pushes`, `lanes`, `shows`, `lives`, `jobs`), or the whole document.
     pub fn section(&self, name: Option<&str>) -> Option<String> {
-        let all = self.to_value();
-        match name {
-            None => Some(all.to_json()),
-            Some(n) => all.get(n).map(|v| v.to_json()),
-        }
+        let Some(name) = name else { return Some(self.to_value().to_json()) };
+        object(FIELDS.iter().filter(|f| f.path.0 == name), |f| (f.value)(self)).get(name).map(|v| v.to_json())
     }
 
     /// Keeps the lists bounded (finished entries go first).
@@ -1673,9 +1833,9 @@ impl Doc {
         let jobs_done = self.jobs.iter().filter(|j| j.done()).count();
         if jobs_done > JOBS_KEEP {
             let mut drop = jobs_done - JOBS_KEEP;
-            let pending: std::collections::HashSet<String> = self.jobs.iter().filter(|j| (j.shadow || !j.live_sample.is_empty()) && !j.shadow_recorded).flat_map(|j| [j.id.clone(), j.shadow_job.clone()]).collect();
+            let pending: std::collections::HashSet<CompactStr> = self.jobs.iter().filter(|j| (j.shadow || !j.live_sample.is_empty()) && !j.shadow_recorded).flat_map(|j| [j.id.clone(), j.shadow_job.clone()]).collect();
             self.jobs.retain(|j| {
-                let old = drop > 0 && j.done() && !pending.contains(&j.id);
+                let old = drop > 0 && j.done() && !pending.contains(j.id.as_str());
                 if old {
                     drop -= 1;
                 }
@@ -1700,8 +1860,13 @@ fn int(n: u64) -> Value {
     Value::Int(n.min(i64::MAX as u64) as i64)
 }
 
-fn text(v: Option<&Value>, k: &str) -> String {
-    v.and_then(|v| v.get(k)).and_then(|x| x.as_str()).unwrap_or("").to_string()
+fn s(v: impl AsRef<str>) -> Value {
+    Value::Str(v.as_ref().into())
+}
+
+/// The text at `k` (empty: none), as the field that takes it holds it.
+fn text<T: for<'a> From<&'a str>>(v: Option<&Value>, k: &str) -> T {
+    v.and_then(|v| v.get(k)).and_then(|x| x.as_str()).unwrap_or("").into()
 }
 
 fn uint(v: Option<&Value>, k: &str) -> u64 {
@@ -1737,9 +1902,11 @@ fn leg_from(v: &Value) -> Leg {
     Leg { name: text(v, "name"), state: text(v, "state"), lease: text(v, "lease"), node: text(v, "node"), summary: text(v, "summary"), errors: strs_from(v, "errors"), log: text(v, "log"), run_n: uint(v, "run_n") }
 }
 
-fn failure_value(f: &Failure) -> Value {
+fn failure_value(f: &Failure) -> Value { failure_value_of(f, &f.legs) }
+
+fn failure_value_of(f: &Failure, legs: &[Leg]) -> Value {
     let blame = f.blame.as_ref().map_or(Value::Null, |b| obj(vec![("repo", s(&b.repo)), ("sha", s(&b.sha)), ("subject", s(&b.subject)), ("good", b.good.to_value()), ("bad", b.bad.to_value())]));
-    obj(vec![("pair", f.pair.to_value()), ("at_ms", int(f.at_ms)), ("blame", blame), ("unresolved", s(&f.unresolved)), ("legs", Value::Arr(f.legs.iter().map(leg_value).collect()))])
+    obj(vec![("pair", f.pair.to_value()), ("at_ms", int(f.at_ms)), ("blame", blame), ("unresolved", s(&f.unresolved)), ("legs", Value::Arr(legs.iter().map(leg_value).collect()))])
 }
 
 fn failure_from(v: &Value) -> Failure {
@@ -1786,17 +1953,15 @@ fn run_from(v: &Value) -> Run {
     Run { id: text(o, "id"), pair: Pair::from_value(v.get("pair")), started_ms: uint(o, "started_ms"), diff: text(o, "diff"), dry: flag(o, "dry", false), purpose: text(o, "purpose"), legs: arr(o, "legs").iter().map(leg_from).collect(), asked: flag(o, "asked", false), tries: uint(o, "tries") as u32 }
 }
 
-pub(crate) fn jitlegs_run_value(r: &JitLegsRun) -> Value {
-    obj(vec![("pair", r.pair.to_value()), ("started_ms", int(r.started_ms)), ("ended_ms", int(r.ended_ms)), ("legs", Value::Arr(r.legs.iter().map(leg_value).collect()))])
+pub(crate) fn jitlegs_run_value(r: &JitLegsRun) -> Value { jitlegs_run_value_of(r, &r.legs) }
+
+fn jitlegs_run_value_of(r: &JitLegsRun, legs: &[Leg]) -> Value {
+    obj(vec![("pair", r.pair.to_value()), ("started_ms", int(r.started_ms)), ("ended_ms", int(r.ended_ms)), ("legs", Value::Arr(legs.iter().map(leg_value).collect()))])
 }
 
 fn jitlegs_run_from(v: &Value) -> JitLegsRun {
     let o = Some(v);
     JitLegsRun { pair: Pair::from_value(v.get("pair")), started_ms: uint(o, "started_ms"), ended_ms: uint(o, "ended_ms"), legs: arr(o, "legs").iter().map(leg_from).collect() }
-}
-
-fn jitlegs_value(j: &JitLegs) -> Value {
-    obj(vec![("runs", Value::Arr(j.runs.iter().map(jitlegs_run_value).collect())), ("asked", Value::Bool(j.asked))])
 }
 
 fn jitlegs_from(v: Option<&Value>) -> JitLegs {
@@ -1850,7 +2015,7 @@ pub(crate) fn upstream_value(u: &Upstream) -> Value {
 
 pub(crate) fn upstream_from(v: &Value) -> Upstream {
     let running = v.get("running").filter(|r| !r.is_null()).map(|r| {
-        let word = text(Some(r), "step");
+        let word: String = text(Some(r), "step");
         // Store::open rejects an unknown step. A read-only view of damaged state stays parked.
         let step = Step::parse(&word).unwrap_or(Step::Parked);
         UpstreamRun {
@@ -1940,7 +2105,7 @@ pub fn live_tests_from(v: &Value) -> Option<LiveTests> {
     let edit = v.get("edit").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_json())).unwrap_or_default();
     // Initial runs and some restarts have no patch compile time.
     let compile_ms = match v.get("compile_ms") { None | Some(Value::Null) => 0.0, Some(v) => f64_of(v)? };
-    Some(LiveTests { edit, group: v.get("group")?.as_u64()?, ran: v.get("ran")?.as_u64()?, passed: v.get("passed")?.as_u64()?, failed: v.get("failed")?.as_u64()?, ignored: uint(Some(v), "ignored"), skipped: uint(Some(v), "skipped"), selected: text(Some(v), "selected"), failures: strs_from(Some(v), "failures"), stale: strs_from(Some(v), "stale"), ms: v.get("ms").and_then(f64_of)?, compile_ms, restarted: flag(Some(v), "restarted", false), patch: v.get("items_changed").and_then(Value::as_u64).zip(v.get("fns_installed").and_then(Value::as_u64)), warnings: v.get("warnings").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|w| match w.as_arr()? { [line, mine] => Some((line.as_str()?.to_string(), mine.as_bool()?)), _ => None }).collect() })
+    Some(LiveTests { edit: edit.into(), group: v.get("group")?.as_u64()?, ran: v.get("ran")?.as_u64()?, passed: v.get("passed")?.as_u64()?, failed: v.get("failed")?.as_u64()?, ignored: uint(Some(v), "ignored"), skipped: uint(Some(v), "skipped"), selected: text(Some(v), "selected"), failures: strs_from(Some(v), "failures"), stale: strs_from(Some(v), "stale"), ms: v.get("ms").and_then(f64_of)?, compile_ms, restarted: flag(Some(v), "restarted", false), patch: v.get("items_changed").and_then(Value::as_u64).zip(v.get("fns_installed").and_then(Value::as_u64)), warnings: v.get("warnings").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|w| match w.as_arr()? { [line, mine] => Some((line.as_str()?.to_string(), mine.as_bool()?)), _ => None }).collect() })
 }
 
 pub fn live_value(x: &Live) -> Value {
@@ -2095,7 +2260,7 @@ fn live_state_from(v: &Value) -> Live {
         kept_by: text(o, "kept_by"),
         kept_ms: uint(o, "kept_ms"),
         ended_ms: uint(o, "ended_ms"),
-        patch: p.map(|p| LivePatch { files: strs_from(Some(p), "files"), edit: text(Some(p), "edit"), group: p.get("group").and_then(Value::as_u64), seq: uint(Some(p), "seq"), cursor: text(Some(p), "cursor"), edit_ms: uint(Some(p), "edit_ms"), called_ms: uint(Some(p), "called_ms"), answered_ms: uint(Some(p), "answered_ms"), queued_ms: uint(Some(p), "queued_ms"), behind: text(Some(p), "behind"), shipped_ms: uint(Some(p), "shipped_ms"), patches_at_ship: p.get("patches_at_ship").and_then(Value::as_u64), outcome: text(Some(p), "outcome"), outcome_ms: uint(Some(p), "outcome_ms"), frame_ms: uint(Some(p), "frame_ms"), tests: p.get("tests").and_then(live_tests_from), verdict_ms: uint(Some(p), "verdict_ms"), log_start: uint(Some(p), "log_start"), log_end: uint(Some(p), "log_end"), output: String::new(), output_ref: TextRef::from_value(p.get("output_ref")), reason_ref: TextRef::from_value(p.get("reason_ref")), retried: flag(Some(p), "retried", false), jit_error: uint(Some(p), "jit_error"), jit_notice: text(Some(p), "jit_notice"), startup_outcome: p.get("startup_outcome").and_then(Value::as_str).map(str::to_string), reason: String::new() }),
+        patch: p.map(|p| LivePatch { files: strs_from(Some(p), "files"), edit: text(Some(p), "edit"), group: p.get("group").and_then(Value::as_u64), seq: uint(Some(p), "seq"), cursor: text(Some(p), "cursor"), edit_ms: uint(Some(p), "edit_ms"), called_ms: uint(Some(p), "called_ms"), answered_ms: uint(Some(p), "answered_ms"), queued_ms: uint(Some(p), "queued_ms"), behind: text(Some(p), "behind"), shipped_ms: uint(Some(p), "shipped_ms"), patches_at_ship: p.get("patches_at_ship").and_then(Value::as_u64), outcome: text(Some(p), "outcome"), outcome_ms: uint(Some(p), "outcome_ms"), frame_ms: uint(Some(p), "frame_ms"), tests: p.get("tests").and_then(live_tests_from), verdict_ms: uint(Some(p), "verdict_ms"), log_start: uint(Some(p), "log_start"), log_end: uint(Some(p), "log_end"), output: String::new(), output_ref: TextRef::from_value(p.get("output_ref")), reason_ref: TextRef::from_value(p.get("reason_ref")), retried: flag(Some(p), "retried", false), jit_error: uint(Some(p), "jit_error"), jit_notice: text(Some(p), "jit_notice"), startup_outcome: p.get("startup_outcome").and_then(Value::as_str).map(Into::into), reason: String::new() }),
         restart_since_ms: uint(o, "restart_since_ms"),
         restart_saves: uint(o, "restart_saves"),
         restart_why: text(o, "restart_why"),
@@ -2333,13 +2498,16 @@ pub struct Store {
 }
 
 struct Versioned {
-    doc: Doc,
+    /// the committed document, the readers' too
+    doc: Arc<Doc>,
     revision: u64,
-    records: std::collections::BTreeMap<String, TextRef>,
+    records: Records,
     history_len: u64,
     /// the committed document as written (without `revision` and `history_len`): what the next
     /// journal line is the edit of; Null before the first checkpoint
     disk: Value,
+    /// `disk` is `doc` as this build renders it, not a file's text an earlier one may have written
+    rendered: bool,
     /// the journal's committed bytes
     journal_len: u64,
 }
@@ -2434,7 +2602,7 @@ impl Store {
             }
             return Ok(s);
         }
-        let mut records = std::collections::BTreeMap::new();
+        let mut records = Vec::new();
         let (doc, disk, revision, history_len, journal_len) = match journal::load(&path)? {
             Some((value, revision, history_len, journal_len)) => (Doc::from_disk(value.clone(), &mut records)?, value, revision, history_len, journal_len),
             None => (Doc::default(), Value::Null, 0, 0, 0),
@@ -2443,11 +2611,12 @@ impl Store {
             let len = std::fs::metadata(home.join("history.jsonl")).map_err(|e| format!("workflow history: {e}; state kept"))?.len();
             if len < history_len { return Err("truncated workflow history; state kept".into()); }
         }
+        let doc = Arc::new(doc);
         let store = Arc::new(Store {
             path: path.clone(),
             machine: Mutex::new(machine.to_string()),
-            published: Mutex::new(Arc::new(doc.clone())),
-            doc: Mutex::new(Versioned { doc, revision, records, history_len, disk, journal_len }),
+            published: Mutex::new(doc.clone()),
+            doc: Mutex::new(Versioned { doc, revision, records: records.into(), history_len, disk, rendered: false, journal_len }),
             #[cfg(test)]
             before_persist: Mutex::new(None),
             signals: Mutex::new(Default::default()),
@@ -2471,7 +2640,7 @@ impl Store {
         self.update(|d| {
             if let Some(t) = &land {
                 if d.land.is_empty() {
-                    d.land = lines(t);
+                    d.land = lines(t).into();
                 }
             }
             if let Some(t) = &paused {
@@ -2481,7 +2650,7 @@ impl Store {
             }
             if let Some(t) = &merges {
                 if d.merges.is_empty() {
-                    d.merges = lines(t);
+                    d.merges = lines(t).into();
                 }
             }
             if let Some(t) = &held {
@@ -2495,7 +2664,7 @@ impl Store {
             }
             if let Some(t) = &prewarm {
                 if d.prewarm.is_empty() {
-                    d.prewarm = lines(t);
+                    d.prewarm = lines(t).into();
                 }
             }
         })?;
@@ -2514,6 +2683,15 @@ impl Store {
         f(&doc)
     }
 
+    /// `f` of the committed document, unless it is the one `seen` last read.
+    #[cfg(feature = "checkout")]
+    pub(crate) fn read_new<T>(&self, seen: &mut std::sync::Weak<Doc>, f: impl FnOnce(&Doc) -> T) -> Option<T> {
+        let doc = Arc::clone(&*self.published.lock().unwrap());
+        if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(&doc)) { return None; }
+        *seen = Arc::downgrade(&doc);
+        Some(f(&doc))
+    }
+
     /// The candidate is published only after persistence succeeds. Equality detects actual
     /// mutations without JSON serialization; only committed mutations advance the revision.
     pub fn update<T>(&self, f: impl FnOnce(&mut Doc) -> T) -> Result<T, String> {
@@ -2522,13 +2700,14 @@ impl Store {
 
     pub fn try_update<T>(&self, f: impl FnOnce(&mut Doc) -> Result<T, String>) -> Result<T, String> {
         let mut state = self.doc.lock().unwrap();
-        let mut next = state.doc.clone();
+        // (shares every part `f` leaves alone)
+        let mut next = Doc::clone(&state.doc);
         let out = f(&mut next)?;
-        if next == state.doc { return Ok(out); }
+        if next == *state.doc { return Ok(out); }
         next.spill(self.path.parent().unwrap())?;
-        if next == state.doc { return Ok(out); }
+        if next == *state.doc { return Ok(out); }
         next.trim(|live| {
-            state.records.contains_key(&format!("lives/{}", live.id))
+            state.records.iter().any(|r| r.key.strip_prefix("lives/") == Some(live.id.as_str()))
                 && state.doc.lives.iter().find(|old| old.id == live.id) == Some(live)
         });
         let revision = state.revision + 1;
@@ -2549,34 +2728,56 @@ impl Store {
             file.sync_all().map_err(|e| e.to_string())?;
             history_len = file.metadata().map_err(|e| e.to_string())?.len();
         }
-        let (value, records) = next.disk_value(&state.doc, &state.records, self.path.parent().unwrap())?;
+        let records = if state.rendered && next.same_records(&state.doc) { state.records.clone() } else { next.file_records(&state.doc, &state.records, self.path.parent().unwrap())? };
         // the edit as one journal line; the whole document only as a checkpoint: the first
         // write, and once the journal would pass its bound
-        let line = (state.disk != Value::Null).then(|| journal::line(revision, history_len, &journal::diff(&state.disk, &value)));
+        let whole = (!state.rendered).then(|| next.disk_value(&records));
+        let edits = match &whole {
+            Some(value) => (state.disk != Value::Null).then(|| journal::diff(&state.disk, value)),
+            None => Some(next.disk_edits(&state.doc, &state.disk, &state.records, &records)),
+        };
+        let line = edits.as_ref().map(|ops| journal::line(revision, history_len, ops));
         #[cfg(test)]
         {
             let hook = self.before_persist.lock().unwrap().clone();
             if let Some(hook) = hook { hook(); }
         }
-        let journal_len = match line {
-            Some(line) if state.journal_len + line.len() as u64 <= journal::CHECKPOINT_BYTES => {
-                journal::append(&self.path, state.journal_len, &line)?;
-                state.journal_len + line.len() as u64
-            }
-            _ => {
-                let mut full = value.clone();
-                if let Value::Obj(fields) = &mut full { fields.push(("revision".into(), int(revision))); fields.push(("history_len".into(), int(history_len))); }
-                durable_write(&self.path, full.to_json().as_bytes())?;
+        // The kept disk value takes the edits before their line is written: one it rejects leaves
+        // no line, and this commit is a checkpoint of the document itself.
+        let applied = match whole {
+            Some(value) => { state.disk = value; Ok(()) }
+            None => edits.iter().flatten().try_for_each(|op| journal::apply(&mut state.disk, op)),
+        };
+        let line = line.filter(|line| applied.is_ok() && state.journal_len + line.len() as u64 <= journal::CHECKPOINT_BYTES);
+        if let Err(e) = applied {
+            eprintln!("devhub: revision {revision} is written whole: {e}");
+            state.disk = next.disk_value(&records);
+        }
+        let written = match line {
+            Some(line) => journal::append(&self.path, state.journal_len, &line).map(|()| state.journal_len + line.len() as u64),
+            None => {
+                if let Value::Obj(fields) = &mut state.disk { fields.push(("revision".into(), int(revision))); fields.push(("history_len".into(), int(history_len))); }
+                let full = state.disk.to_json();
+                if let Value::Obj(fields) = &mut state.disk { fields.truncate(fields.len() - 2); }
                 // the checkpoint holds every line: a journal not emptied keeps only lines at or
                 // below its revision, which a load skips
-                match journal::clear(&self.path) {
+                durable_write(&self.path, full.as_bytes()).map(|()| match journal::clear(&self.path) {
                     Ok(()) => 0,
                     Err(_) => std::fs::metadata(self.path.with_extension("journal")).map_or(0, |m| m.len()),
-                }
+                })
+            }
+        };
+        let journal_len = match written {
+            Ok(len) => len,
+            Err(e) => {
+                // not committed: the next update writes a checkpoint
+                (state.disk, state.rendered) = (Value::Null, false);
+                return Err(e);
             }
         };
         // A waiter woken below must be able to read this commit.
-        *self.published.lock().unwrap() = Arc::new(next.clone());
+        let next = Arc::new(next);
+        *self.published.lock().unwrap() = next.clone();
         let mut signals = self.signals.lock().unwrap();
         signals.retain(|_, subscribers| { subscribers.retain(|w| w.strong_count() > 0); !subscribers.is_empty() });
         for (key, subscribers) in signals.iter() {
@@ -2594,7 +2795,7 @@ impl Store {
         state.revision = revision;
         state.records = records;
         state.history_len = history_len;
-        state.disk = value;
+        state.rendered = true;
         state.journal_len = journal_len;
         drop(signals);
         drop(state);
@@ -2610,7 +2811,7 @@ impl Store {
             (state.history_len, if section == "land" { state.doc.land.clone() } else { state.doc.merges.clone() })
         };
         let mut entries = std::collections::BTreeMap::new();
-        let key = |v: &Value| if section == "land" { uint(Some(v), "id").to_string() } else { format!("{}/{}", text(Some(v), "repo"), text(Some(v), "branch")) };
+        let key = |v: &Value| if section == "land" { uint(Some(v), "id").to_string() } else { format!("{}/{}", text::<String>(Some(v), "repo"), text::<String>(Some(v), "branch")) };
         // a line names its section before its record ([`Self::update`]): only the section's lines
         // are parsed (the land queue's 2.6k of 232k lines, 1.3 of 82 MB: parsing every line took
         // 1.1 s of the master's CPU at each bucket verdict, 11-06)
@@ -2802,7 +3003,7 @@ mod tests {
         assert!(x.test_result(1.0).starts_with("devhub test: a 1/1 ran"), "{}", x.test_result(1.0));
         // an edit that reached no compiled code says so beside the pass
         x.patch.as_mut().unwrap().tests.as_mut().unwrap().patch = Some((1, 0));
-        assert!(x.test_result(1.0).contains("the JIT took 1 changed item(s) and replaced no code"), "{}", x.test_result(1.0));
+        assert!(x.test_result(1.0).contains("Relax took 1 changed item(s) and replaced no code"), "{}", x.test_result(1.0));
         x.patch.as_mut().unwrap().tests.as_mut().unwrap().patch = Some((1, 2));
         assert!(!x.test_result(1.0).contains("replaced no code"), "{}", x.test_result(1.0));
         x.state = "ended".into();
@@ -2844,7 +3045,7 @@ mod tests {
         store.update(|d| {
             d.lives.push(Live { id: "W1".into(), state: "running".into(), patch: Some(LivePatch { output: output.clone(), reason: "compile failed".into(), ..Default::default() }), ..Default::default() });
             d.jobs.push(Job { id: "J1".into(), state: "failed".into(), tail: vec![output.clone()], ..Default::default() });
-            d.ci.runs.push(CiRun { id: "C1".into(), shards: vec![CiShard { errors: vec![output.clone()], ..Default::default() }], ..Default::default() });
+            d.ci.runs.push(CiRun { id: "C1".into(), shards: vec![CiShard { errors: vec![output.clone()], ..Default::default() }].into(), ..Default::default() });
         }).unwrap();
         let text = std::fs::read_to_string(dir.0.join("state.json")).unwrap();
         assert!(text.len() < 10_000, "large diagnostics never enter state.json: {}", text.len());
@@ -2854,7 +3055,7 @@ mod tests {
         assert!(patch.output.is_empty() && patch.reason.is_empty());
         assert_eq!(patch.output_ref.read().unwrap(), output);
         assert_eq!(patch.reason_ref.read().unwrap(), "compile failed");
-        assert!(Path::new(&patch.output_ref.path).starts_with(dir.0.join("live-logs")));
+        assert!(Path::new(patch.output_ref.path.as_str()).starts_with(dir.0.join("live-logs")));
         assert!(live_value(&live).to_json().contains("failure output"), "wire response retains output");
         drop(store);
         let reopened = dir.store();
@@ -2886,7 +3087,7 @@ mod tests {
     fn a_step_is_a_journal_line_and_reopens_the_same() {
         let dir = Scratch::new("journal");
         let store = dir.store();
-        store.update(|d| for i in 0..600 { d.jobs.push(Job { id: format!("J{i}"), state: "queued".into(), lane: "lane".into(), cmd: vec!["cargo".into(), "test".into()], ..Default::default() }); }).unwrap();
+        store.update(|d| for i in 0..600 { d.jobs.push(Job { id: format!("J{i}").into(), state: "queued".into(), lane: "lane".into(), cmd: vec!["cargo".into(), "test".into()], ..Default::default() }); }).unwrap();
         let checkpoint = std::fs::read(dir.0.join("state.json")).unwrap();
         assert!(checkpoint.len() > 50_000, "{}", checkpoint.len());
         store.update(|d| { d.jobs[300].state = "running".into(); d.jobs[300].run_n = 1; }).unwrap();
@@ -2944,6 +3145,171 @@ mod tests {
         assert_eq!(store.history("land").unwrap()[0].get("pre").and_then(Value::as_str), Some("parent"));
         std::fs::remove_file(dir.0.join("history.jsonl")).unwrap();
         assert!(store.history("land").is_err(), "missing committed history is reported");
+    }
+
+    /// The document as the state file held it when each commit rendered all of it: the full
+    /// value with the finished records' payloads out, and their slices.
+    fn whole_disk(d: &Doc, records: &Records) -> Value {
+        fn clear(v: &mut Value, keys: &[&str]) {
+            let Value::Obj(fields) = v else { panic!("an object") };
+            for (key, v) in fields {
+                if keys.contains(&key.as_str()) { *v = if matches!(v, Value::Obj(_)) { Value::Obj(Vec::new()) } else { Value::Arr(Vec::new()) }; }
+            }
+        }
+        fn keep(v: &mut Value, keys: &[&str]) {
+            let Value::Obj(fields) = v else { panic!("an object") };
+            *fields = keys.iter().map(|k| fields.iter().find(|(key, _)| key == k).unwrap().clone()).collect();
+        }
+        let mut c = d.clone();
+        for f in &mut c.verify.failures { f.legs.clear(); }
+        for r in c.jitlegs.runs.iter_mut().filter(|r| r.ended_ms > 0) { r.legs.clear(); }
+        let mut value = c.to_value();
+        let Value::Obj(fields) = &mut value else { panic!("an object") };
+        for (key, v) in fields.iter_mut() {
+            match (key.as_str(), v) {
+                ("ci", Value::Obj(ci)) => for (_, runs) in ci.iter_mut().filter(|(k, _)| k == "runs") {
+                    let Value::Arr(runs) = runs else { panic!("a list") };
+                    for run in runs { clear(run, &["shards", "boxes", "plan_timings"]); }
+                },
+                ("jobs", Value::Arr(jobs)) => for (v, j) in jobs.iter_mut().zip(&d.jobs) { if j.done() { keep(v, &["id", "state", "lane", "submitted_ms", "ended_ms"]); } },
+                ("lives", Value::Arr(lives)) => for (v, x) in lives.iter_mut().zip(&d.lives) { if !x.active() { keep(v, &["id", "state", "app", "lane", "started_ms"]); } },
+                _ => {}
+            }
+        }
+        fields.push(("records".into(), Value::Arr(records.iter().map(|r| obj(vec![("key", s(&r.key)), ("slice", r.slice.to_value())])).collect())));
+        value
+    }
+
+    fn test_job(n: u64, state: &str) -> Job {
+        Job { id: format!("J{n}").into(), lane: "a-lane-with-a-long-enough-name".into(), state: state.into(), cmd: vec!["cargo".into(), "test".into()], class: "test:makepad-devhub?some_filter".into(), errors: vec!["error: one".into()], tail: vec!["line".into(); 8], submitted_ms: n, ..Default::default() }
+    }
+
+    fn test_run(n: u64) -> CiRun {
+        CiRun { id: format!("ci{n}").into(), pair: pair('a'), verdict: "ok".into(), shards: vec![CiShard { id: "check:linux".into(), ..Default::default() }; 3].into(), boxes: vec!["node-a 5 s".into()], plan_timings: vec![("a".into(), 1.5)].into(), ..Default::default() }
+    }
+
+    /// Every commit's journal line is, byte for byte, the edit between the two whole documents,
+    /// the kept disk value is the whole one, and the state reopens as it was: over random
+    /// changes of every kind of list.
+    #[test]
+    fn edits_are_those_between_the_whole_documents() {
+        let dir = Scratch::new("edits");
+        let store = dir.store();
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rand = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        store.update(|d| for n in 0..JOBS_KEEP as u64 + 3 { d.jobs.push(test_job(n, "ok")); }).unwrap();
+        let states = ["queued", "running", "ok", "failed"];
+        let (mut lines, mut n) = (0, 1_000u64);
+        for _ in 0..60 {
+            let (was, was_len) = { let v = store.doc.lock().unwrap(); (v.disk.clone(), v.journal_len) };
+            store.update(|d| for _ in 0..rand(3) + 1 {
+                n += 1;
+                let at = |len: usize, r: u64| (r as usize) % len.max(1);
+                match rand(13) {
+                    0 => d.jobs.push(test_job(n, "queued")),
+                    1 | 2 => { let i = at(d.jobs.len(), rand(9_999)); d.jobs[i].state = states[rand(4) as usize].into(); }
+                    3 => { let i = at(d.jobs.len(), rand(9_999)); d.jobs[i].note = format!("n{n}"); }
+                    4 => { d.lives.push(Live { id: format!("W{n}").into(), app: "fab".into(), state: "running".into(), ..Default::default() }); }
+                    5 => if let Some(x) = d.lives.last_mut() { x.state = "ended".into(); x.note = format!("r{n}").into(); }
+                    6 => d.verify.failures.push(Failure { pair: pair('b'), at_ms: n, blame: None, unresolved: "".into(), legs: vec![Leg { name: "l".into(), ..Default::default() }] }),
+                    7 => { d.verify.on = !d.verify.on; d.held.push((format!("b{n}"), "why".into())); }
+                    8 => d.ci.runs.push(test_run(n)),
+                    9 => { d.ci.measured(&format!("t{}", rand(5)), n as f64); d.submissions.insert(format!("s{n}"), "J1".into()); }
+                    10 => { d.jitlegs.runs.push(JitLegsRun { pair: pair('c'), started_ms: n, ended_ms: rand(2) * n, legs: vec![Leg { name: "l".into(), ..Default::default() }] }); }
+                    11 => { d.land = (0..rand(80)).map(|i| obj(vec![("id", int(i + n)), ("state", s("queued"))])).collect(); }
+                    _ => { d.lanes.push(LaneRec { name: format!("l{n}").into(), state: "live".into(), ..Default::default() }); d.jobs.reverse(); }
+                }
+            }).unwrap();
+            let v = store.doc.lock().unwrap();
+            let whole = whole_disk(&v.doc, &v.records);
+            assert_eq!(v.disk, whole, "revision {}", v.revision);
+            assert_eq!(v.doc.disk_value(&v.records), whole);
+            if v.journal_len > was_len {
+                let journal = std::fs::read(dir.0.join("state.journal")).unwrap();
+                let line = journal::line(v.revision, v.history_len, &journal::diff(&was, &whole));
+                assert_eq!(std::str::from_utf8(&journal[was_len as usize..]).unwrap(), line);
+                lines += 1;
+            }
+        }
+        assert!(lines > 40, "{lines} journal lines");
+        store.update(|d| d.jobs.sort_by_key(|j| j.id[1..].parse::<u64>().unwrap())).unwrap();
+        let (doc, committed_disk) = { let v = store.doc.lock().unwrap(); (v.doc.clone(), v.disk.clone()) };
+        drop(store);
+        assert_eq!(committed(&dir.0).unwrap().unwrap(), committed_disk);
+        dir.store().read(|d| {
+            // (a load takes a job's errors and tail from its finished record alone)
+            let mut jobs = doc.jobs.clone();
+            for j in jobs.iter_mut().filter(|j| !j.done()) { j.errors.clear(); j.tail.clear(); }
+            assert_eq!(d.jobs, jobs);
+            assert_eq!((&d.verify, &d.ci, &d.jitlegs, &d.land, &d.submissions, &d.held), (&doc.verify, &doc.ci, &doc.jitlegs, &doc.land, &doc.submissions, &doc.held));
+        });
+    }
+
+    /// An edit the kept disk value rejects leaves no journal line: its commit is a checkpoint, and
+    /// the next is a line again.
+    #[test]
+    fn a_rejected_edit_is_written_whole() {
+        let dir = Scratch::new("rejected");
+        let store = dir.store();
+        store.update(|d| d.jobs = (0..3).map(|n| test_job(n, "running")).collect()).unwrap();
+        store.update(|d| d.jobs_next = 3).unwrap();
+        let journal = || std::fs::metadata(dir.0.join("state.journal")).map_or(0, |m| m.len());
+        assert!(journal() > 0);
+        if let Value::Obj(fields) = &mut store.doc.lock().unwrap().disk { fields.retain(|(k, _)| k != "jobs"); }
+        store.update(|d| d.jobs[1].note = "stepped".into()).unwrap();
+        assert_eq!(journal(), 0);
+        let same = || {
+            let v = store.doc.lock().unwrap();
+            assert_eq!(v.disk, v.doc.disk_value(&v.records));
+            assert_eq!(committed(&dir.0).unwrap().unwrap(), v.disk);
+        };
+        same();
+        store.update(|d| d.jobs[2].note = "stepped too".into()).unwrap();
+        assert!(journal() > 0);
+        same();
+    }
+
+    /// One job's step costs a copy of the jobs alone, not three copies of the document and a
+    /// render of it: under a fifth of those allocations, and of their peak.
+    #[test]
+    fn a_jobs_step_allocates_for_the_jobs_alone() {
+        use crate::heap::tests::measured;
+        let dir = Scratch::new("allocations");
+        let store = dir.store();
+        store.update(|d| {
+            d.jobs = (0..JOBS_KEEP as u64 / 4).map(|n| test_job(n, "ok")).collect();
+            d.jobs.push(test_job(900, "running"));
+            d.lives = (0..KEEP as u64 / 4).map(|n| Live { id: format!("W{n}").into(), app: "fab".into(), state: "ended".into(), sources: [("src/main.rs".into(), "fn main() {}".repeat(20))].into(), ..Default::default() }).collect();
+            d.ci.runs = (0..15).map(test_run).collect();
+            d.ci.timings = (0..225).map(|n| (format!("test:makepad-package-{n}:lib"), n as f64)).collect();
+            d.land = (0..KEEP as u64 / 4).map(|n| obj(vec![("id", int(n)), ("branch", s("rc-a-lane")), ("state", s("landed"))])).collect();
+            for n in 0..JOBS_KEEP / 4 { d.submissions.insert(format!("{n:020}"), "J1".into()); }
+        }).unwrap();
+        // what a commit did before its parts were shared: the candidate, the compact copy and the
+        // published one, each deep but for the CI runs (shared already; the compact copy made
+        // each anew without its payload), and the whole disk value (it rendered part of it twice)
+        let ((), before) = measured(|| {
+            let v = store.doc.lock().unwrap();
+            let deep = |d: &Doc| {
+                let mut c = d.clone();
+                c.jobs.reserve(0); c.lives.reserve(0); c.ci.timings.reserve(0); c.land.reserve(0);
+                let _ = c.submissions.first_entry();
+                c
+            };
+            let mut copies = [deep(&v.doc), deep(&v.doc), deep(&v.doc)];
+            copies[1].ci.runs = v.doc.ci.runs.iter().map(|r| CiRun {
+                id: r.id.clone(), pair: r.pair.clone(), dry: r.dry, checkout: r.checkout.clone(), lock_digest: r.lock_digest.clone(),
+                started_ms: r.started_ms, ended_ms: r.ended_ms, verdict: r.verdict.clone(), critical: r.critical.clone(), fleet: r.fleet.clone(), slow: r.slow.clone(),
+                rotation: r.rotation, sweep: r.sweep, own_tests: r.own_tests, stopping: r.stopping, ..Default::default()
+            }).collect();
+            drop((v.doc.disk_value(&v.records), copies));
+        });
+        let ((), step) = measured(|| store.update(|d| d.jobs.last_mut().unwrap().state = "ok".into()).unwrap());
+        let ((), other) = measured(|| store.update(|d| d.jobs_next += 1).unwrap());
+        println!("store commit: {before:?} before, a job's end {step:?}, a counter {other:?}");
+        assert!(step.allocs * 5 <= before.allocs, "{step:?} against {before:?}");
+        assert!(step.peak * 5 <= before.peak, "{step:?} against {before:?}");
+        assert!(other.allocs <= 64, "{other:?}");
     }
 
     fn pair(c: char) -> Pair {
@@ -3005,14 +3371,14 @@ mod tests {
     #[test]
     fn cut_history_lanes() {
         check_cut_history("lanes", KEEP, |d| &mut d.lanes,
-            |i| LaneRec { name: format!("lane-{i}"), state: "retired".into(), ended_ms: i, note: "branch kept".into(), ..Default::default() },
+            |i| LaneRec { name: format!("lane-{i}").into(), state: "retired".into(), ended_ms: i, note: "branch kept".into(), ..Default::default() },
             Some(LaneRec { name: "working".into(), state: "live".into(), ..Default::default() }), lane_value);
     }
 
     #[test]
     fn cut_history_shows() {
         check_cut_history("shows", KEEP, |d| &mut d.shows,
-            |i| Show { id: format!("V{i}"), state: "replaced".into(), args: vec!["example".into()], exit: Some(0), ..Default::default() },
+            |i| Show { id: format!("V{i}").into(), state: "replaced".into(), args: vec!["example".into()], exit: Some(0), ..Default::default() },
             Some(Show { id: "V999".into(), state: "paused".into(), ..Default::default() }), show_value);
     }
 
@@ -3029,14 +3395,14 @@ mod tests {
         let doc = Doc {
             devhub_shadow: false,
             ci: Default::default(),
-            jitlegs: JitLegs { runs: vec![JitLegsRun { pair: pair('b'), started_ms: 3, ended_ms: 6, legs: vec![leg.clone()] }], asked: true },
+            jitlegs: JitLegs { runs: vec![JitLegsRun { pair: pair('b'), started_ms: 3, ended_ms: 6, legs: vec![leg.clone()] }].into(), asked: true },
             verify: Verify {
                 on: false,
-                verified: vec![Tip { pair: pair('a'), at_ms: 5, diff: "all".into() }],
+                verified: vec![Tip { pair: pair('a'), at_ms: 5, diff: "all".into() }].into(),
                 failures: vec![
-                    Failure { pair: pair('b'), at_ms: 6, blame: Some(Blame { repo: "work".into(), sha: "d".repeat(40), subject: "x \"y\"".into(), good: pair('a'), bad: pair('b') }), unresolved: String::new(), legs: vec![leg.clone()] },
+                    Failure { pair: pair('b'), at_ms: 6, blame: Some(Blame { repo: "work".into(), sha: "d".repeat(40).into(), subject: "x \"y\"".into(), good: pair('a'), bad: pair('b') }), unresolved: String::new(), legs: vec![leg.clone()] },
                     Failure { pair: pair('e'), at_ms: 7, blame: None, unresolved: "no-verified-first-parent-baseline".into(), legs: vec![] },
-                ],
+                ].into(),
                 run: Some(Run { id: "V3".into(), pair: pair('f'), started_ms: 8, diff: "affected".into(), dry: true, purpose: "bisect 1/3".into(), legs: vec![leg], asked: true, tries: 1 }),
                 last_full_ms: 9,
                 asked: vec![Asked { pair: None, dry: false, full: true }, Asked { pair: Some(pair('a')), dry: true, full: false }],
@@ -3050,41 +3416,41 @@ mod tests {
             },
             upstream: Default::default(),
             after: vec![
-                Waiter { id: "A1".into(), cond: Cond::Landed { branch: "rc-foo".into(), repo: "makepad".into(), sha: "a".repeat(40) }, cmd: vec!["launch".into(), "mac".into(), "makepad-foo".into()], by: "lane".into(), added_ms: 3, state: "waiting".into(), fired_ms: 0, exit: None, note: String::new(), log: String::new() },
-                Waiter { id: "A2".into(), cond: Cond::Verified { contains: Some("abc".into()) }, cmd: vec!["verify".into()], by: String::new(), added_ms: 3, state: "done".into(), fired_ms: 4, exit: Some(0), note: "n".into(), log: "l".into() },
-                Waiter { id: "A3".into(), cond: Cond::Free { node: "node-c".into() }, cmd: vec![], by: String::new(), added_ms: 0, state: "cancelled".into(), fired_ms: 0, exit: Some(-1), note: String::new(), log: String::new() },
+                Waiter { id: "A1".into(), cond: Cond::Landed { branch: "rc-foo".into(), repo: "makepad".into(), sha: "a".repeat(40) }, cmd: vec!["launch".into(), "mac".into(), "makepad-foo".into()], by: "lane".into(), added_ms: 3, state: "waiting".into(), fired_ms: 0, exit: None, note: String::new(), log: CompactStr::new() },
+                Waiter { id: "A2".into(), cond: Cond::Verified { contains: Some("abc".into()) }, cmd: vec!["verify".into()], by: CompactStr::new(), added_ms: 3, state: "done".into(), fired_ms: 4, exit: Some(0), note: "n".into(), log: "l".into() },
+                Waiter { id: "A3".into(), cond: Cond::Free { node: "node-c".into() }, cmd: vec![], by: CompactStr::new(), added_ms: 0, state: "cancelled".into(), fired_ms: 0, exit: Some(-1), note: String::new(), log: CompactStr::new() },
                 Waiter { id: "A4".into(), cond: Cond::Verified { contains: None }, ..Default::default() },
-            ],
+            ].into(),
             after_next: 5,
-            pushes: vec![Pushed { pair: pair('a'), commit: "1".repeat(40), origin_was: "2".repeat(40), at_ms: 4, files: 12 }],
+            pushes: vec![Pushed { pair: pair('a'), commit: "1".repeat(40), origin_was: "2".repeat(40), at_ms: 4, files: 12 }].into(),
             jobs: vec![
                 Job { id: "J1".into(), batch: "B1".into(), lane: "l".into(), kind: "test".into(), prio: 5, cmd: vec!["cargo".into(), "test".into()], after: vec!["J0".into()], state: "paused".into(), snap: "S2".into(), snap_files: 3, attempts: 1, granted_ms: 5, shipped_ms: 6, first_out_ms: 7, exit: None, panic: Some(JobPanic { id: "P1".into(), pid: 9, message: "index".into(), thread: "main".into(), location: "a.rs:1".into(), at_ms: 3 }), ..Default::default() },
                 Job { id: "J2".into(), state: "failed".into(), exit: Some(101), errors: vec!["error[E1]".into()], tail: vec!["x".into()], prio: 9, again_ms: 7, adopted: true, lost_on: vec!["box-a".into(), "box-b".into()], ..Default::default() },
-            ],
-            lanes: vec![LaneRec { name: "x".into(), path: "/w/x".into(), branch: "rc-x".into(), cbranch: "rc-x".into(), created_ms: 1, adopted: true, state: "live".into(), landed_ms: 4, active_ms: 6, dirs_ms: 7, agent_ms: 8, keep: true, waited: true, first: true, parked: "waits".into(), ended_ms: 0, note: "n".into() }],
-            shows: vec![Show { id: "V1".into(), app: "makepad-foo".into(), args: vec!["--plate".into(), "a b.foo".into()], device: "mac".into(), state: "paused".into(), cond: Cond::Landed { branch: "rc-x".into(), repo: "makepad".into(), sha: String::new() }, pid: 4, sha: "s".into(), main: "m".into(), held: "held at s: tip t waits".into(), restart: "restart pending since s: 1 landed edit not running".into(), restart_since: "s".into(), ran_before: "r".into(), took_red: vec!["check a".into()], exit: Some(0), panic: Some(JobPanic { id: "P2".into(), ..Default::default() }), ..Default::default() }],
+            ].into(),
+            lanes: vec![LaneRec { name: "x".into(), path: "/w/x".into(), branch: "rc-x".into(), cbranch: "rc-x".into(), created_ms: 1, adopted: true, state: "live".into(), landed_ms: 4, active_ms: 6, dirs_ms: 7, agent_ms: 8, keep: true, waited: true, first: true, parked: "waits".into(), ended_ms: 0, note: "n".into() }].into(),
+            shows: vec![Show { id: "V1".into(), app: "makepad-foo".into(), args: vec!["--plate".into(), "a b.foo".into()], device: "mac".into(), state: "paused".into(), cond: Cond::Landed { branch: "rc-x".into(), repo: "makepad".into(), sha: String::new() }, pid: 4, sha: "s".into(), main: "m".into(), held: "held at s: tip t waits".into(), restart: "restart pending since s: 1 landed edit not running".into(), restart_since: "s".into(), ran_before: "r".into(), took_red: vec!["check a".into()], exit: Some(0), panic: Some(JobPanic { id: "P2".into(), ..Default::default() }), ..Default::default() }].into(),
             shows_next: 1,
-            lives: vec![Live { id: "W1".into(), app: "makepad-app-calculator".into(), state: "running".into(), visible: true, pid: 7, ask: "18a-7-1".into(), patch: Some(LivePatch { files: vec!["a.rs".into()], edit_ms: 1, shipped_ms: 2, outcome: "patched".into(), outcome_ms: 3, frame_ms: 4, reason: String::new(), ..Default::default() }), ..Default::default() }],
+            lives: vec![Live { id: "W1".into(), app: "makepad-app-calculator".into(), state: "running".into(), visible: true, pid: 7, ask: "18a-7-1".into(), patch: Some(LivePatch { files: vec!["a.rs".into()], edit_ms: 1, shipped_ms: 2, outcome: "patched".into(), outcome_ms: 3, frame_ms: 4, reason: String::new(), ..Default::default() }), ..Default::default() }].into(),
             lives_next: 1,
             land_next: 1,
-            submissions: std::collections::BTreeMap::from([("request-one".into(), "{\"jobs\":[\"J1\"]}".into())]),
+            submissions: [("request-one".into(), "{\"jobs\":[\"J1\"]}".into())].into_iter().collect(),
             jobs_next: 2,
             batches_next: 1,
             snaps_next: 3,
-            land: vec![makepad_strict_json::parse(br#"{"id":4,"branch":"rc-x","state":"queued"}"#).unwrap()],
+            land: vec![makepad_strict_json::parse(br#"{"id":4,"branch":"rc-x","state":"queued"}"#).unwrap()].into(),
             land_paused: "user review".into(),
             land_rule_off: "user review".into(),
             land_witness: "ports.jsonl=1:aa".into(),
-            merges: vec![makepad_strict_json::parse(br#"{"branch":"rc-x","repo":"makepad","result":"merged"}"#).unwrap()],
+            merges: vec![makepad_strict_json::parse(br#"{"branch":"rc-x","repo":"makepad","result":"merged"}"#).unwrap()].into(),
             held: vec![("rc-h".into(), "a viewer rebuild".into())],
-            prewarm: vec![makepad_strict_json::parse(br#"{"node":"node-a","sev":"info","line":"prewarm: done","at_ms":5}"#).unwrap()],
-            dockbuild: vec![makepad_strict_json::parse(br#"{"node":"node-m","on":true,"apps":[{"app":"clock","build":"current"}]}"#).unwrap()],
+            prewarm: vec![makepad_strict_json::parse(br#"{"node":"node-a","sev":"info","line":"prewarm: done","at_ms":5}"#).unwrap()].into(),
+            dockbuild: vec![makepad_strict_json::parse(br#"{"node":"node-m","on":true,"apps":[{"app":"clock","build":"current"}]}"#).unwrap()].into(),
             warm: Some(makepad_strict_json::parse(br#"{"plan":null,"spares":{"generation":2},"legs":[]}"#).unwrap()),
         };
         let text = doc.to_value().to_json();
         assert_eq!(Doc::parse(&text), Some(doc.clone()));
         assert!(doc.section(Some("verify")).unwrap().starts_with("{\"on\":false"));
-        assert_eq!(makepad_strict_json::parse(doc.section(Some("jitlegs")).unwrap().as_bytes()).unwrap(), jitlegs_value(&doc.jitlegs));
+        assert_eq!(makepad_strict_json::parse(doc.section(Some("jitlegs")).unwrap().as_bytes()).unwrap(), *doc.to_value().get("jitlegs").unwrap());
         assert_eq!(Doc::parse("{}"), Some(Doc::default()));
         assert!(Doc::default().verify.on && Doc::default().allapps.on);
     }
@@ -3122,8 +3488,8 @@ mod tests {
     #[test]
     fn ci_round_trip_and_timings_average() {
         let shard = CiShard { id: "smoke:apps/calc".into(), state: "fail".into(), node: "node-b".into(), lease: "L2".into(), secs: 12.5, summary: "exit 1".into(), errors: vec!["error: x".into()], log: "/l".into(), sig: "ab".into(), step: 1, run_n: 2, steps_ok: vec![0], failed: vec!["x".into()], kept: "k".into(), failed_on: "node-a".into(), failed_os: "linux".into(), failed_why: "exit 1".into(), asked_ms: 5, granted_ms: 6, at: pair('b'), spans: vec![CiSpan { node: "node-b".into(), asked_ms: 1, granted_ms: 2, ended_ms: 3 }], lost: vec![("node-d".into(), 1)] };
-        let run = CiRun { own_tests: true, lock_digest: "lock".into(), checkout: String::new(), id: "R1".into(), pair: pair('a'), dry: true, started_ms: 1, ended_ms: 2, verdict: "fail".into(), shards: vec![shard], critical: "node-b ends at 12 s".into(), fleet: "wall 12 s".into(), boxes: vec!["node-b 12 s busy, 1 shards".into()], slow: vec!["test:x 12 s on node-b: no step times in its log".into()], rotation: 2, plan_timings: vec![("test:x".into(), 7.0)], sweep: true, stopping: true };
-        let mut ci = Ci { timings: vec![("jit:01".into(), 40.0)], run: None, sweep_run: Some(run.clone()), runs: vec![run].into(), rotation: 3 };
+        let run = CiRun { own_tests: true, lock_digest: "lock".into(), checkout: CompactStr::new(), id: "R1".into(), pair: pair('a'), dry: true, started_ms: 1, ended_ms: 2, verdict: "fail".into(), shards: vec![shard].into(), critical: "node-b ends at 12 s".into(), fleet: "wall 12 s".into(), boxes: vec!["node-b 12 s busy, 1 shards".into()], slow: vec!["test:x 12 s on node-b: no step times in its log".into()], rotation: 2, plan_timings: vec![("test:x".into(), 7.0)].into(), sweep: true, stopping: true };
+        let mut ci = Ci { timings: vec![("jit:01".into(), 40.0)].into(), run: None, sweep_run: Some(run.clone()), runs: vec![run].into(), rotation: 3 };
         ci.measured("jit:01", 20.0);
         ci.measured("test:x:lib", 5.0);
         assert_eq!((ci.timing("jit:01"), ci.timing("test:x:lib"), ci.timing("nope")), (Some(30.0), Some(5.0), None));
@@ -3159,7 +3525,7 @@ mod tests {
         let mut doc = Doc::default();
         doc.lives.push(Live { id: "W1".into(), state: "running".into(), ..Default::default() });
         for id in 2..=KEEP + 1 {
-            doc.lives.push(Live { id: format!("W{id}"), state: "ended".into(), ..Default::default() });
+            doc.lives.push(Live { id: format!("W{id}").into(), state: "ended".into(), ..Default::default() });
         }
         // An inline checkpoint has the newer sessions' ended records but no archive references.
         std::fs::write(dir.0.join("state.json"), doc.to_value().to_json()).unwrap();

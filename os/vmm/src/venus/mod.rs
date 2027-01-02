@@ -4,6 +4,7 @@
 //! Wire reference: os/docs/hw/vmm/venus-wire.md (v1.1.3).
 mod discovery;
 mod graphics;
+mod programs;
 mod record;
 mod resources;
 mod ring;
@@ -12,11 +13,12 @@ mod submit;
 mod wire;
 
 pub(crate) use discovery::extension_mask;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::virtio_gpu::{GpuError as DeviceError, SharedBlob, VirtioGpuBackend, FRAME_SIZE, PAGE};
 use makepad_os_gpu_exec::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use wire::{Reader, Writer};
@@ -34,12 +36,16 @@ impl From<DeviceError> for Fatal {
 
 const MAX_OBJECTS: usize = 65536;
 const MAX_STREAM: usize = 4 << 20;
+/// Contexts of one VM, counting those still closing behind a shader compile.
+const MAX_CONTEXTS: usize = 256;
+/// Shader compilers recurse along the nesting that `spirv_read` accepts.
+const WORKER_STACK: usize = 16 << 20;
 const API: u32 = 0x0040_1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Instance, Physical, Device, Queue, Memory, Buffer, Image, View, Sampler, Shader,
-    SetLayout, Pool, Set, PipelineLayout, Pipeline, RenderPass, Framebuffer,
+    SetLayout, Pool, Set, PipelineLayout, PipelineCache, Pipeline, RenderPass, Framebuffer,
     CommandPool, Command, Fence, Semaphore,
 }
 
@@ -50,10 +56,10 @@ struct Object {
 
 #[derive(Default)]
 struct Registry {
-    blobs: HashMap<u32, SharedBlob>,
+    blobs: FastMap<u32, SharedBlob>,
     // Published before advancing the allocation command's ring head.
-    exports: HashMap<u64, SharedBlob>,
-    owners: HashMap<u32, u64>,
+    exports: FastMap<u64, SharedBlob>,
+    owners: FastMap<u32, u64>,
 }
 
 pub type BlobAllocator = Arc<dyn Fn(u64) -> DeviceResult<SharedBlob> + Send + Sync>;
@@ -74,9 +80,12 @@ impl SharedAllocation {
 struct Shared {
     registry: Mutex<Registry>,
     allocator: Option<(u64, BlobAllocator)>,
-    rings: Mutex<HashMap<u64, Arc<ring::Ring>>>,
+    rings: Mutex<FastMap<u64, Arc<ring::Ring>>>,
     fatal: AtomicBool,
     stop: AtomicBool,
+    /// A shader compile runs, which nothing can interrupt. The decoder sets this
+    /// before it checks `stop`, and teardown sets `stop` before it checks this.
+    compiling: AtomicBool,
 }
 
 impl Shared {
@@ -118,13 +127,14 @@ struct Vulkan {
     caps: GpuCaps,
     budget: u64,
     shared: Arc<Shared>,
-    objects: HashMap<u64, Object>,
+    objects: FastMap<u64, Object>,
     physical: Option<u64>,
-    queues: HashMap<u64, u8>,
+    queues: FastMap<u64, u8>,
     resources: resources::Resources,
     recording: record::Recording,
-    signaled: HashSet<u64>,
-    semaphores: HashMap<u64, submit::Semaphore>,
+    programs: programs::Programs,
+    signaled: FastSet<u64>,
+    semaphores: FastMap<u64, submit::Semaphore>,
 }
 
 #[derive(Default)]
@@ -153,13 +163,13 @@ impl Vulkan {
                 }
             }),
         };
-        let worker = GpuWorker::spawn(thread::Builder::new(), ctx, isa, config).map_err(|_| Fatal)?;
+        let worker = GpuWorker::spawn(thread::Builder::new().stack_size(WORKER_STACK), ctx, isa, config).map_err(|_| Fatal)?;
         Ok(Self {
             worker, completion, submit_wake, in_flight: None, software: None, caps, budget, allocation: None,
             shared: Arc::default(), wake: Arc::new(|| {}),
-            objects: HashMap::new(), physical: None, queues: HashMap::new(),
-            resources: Default::default(), recording: Default::default(),
-            signaled: HashSet::new(), semaphores: HashMap::new(),
+            objects: FastMap::default(), physical: None, queues: FastMap::default(),
+            resources: Default::default(), recording: Default::default(), programs: Default::default(),
+            signaled: FastSet::default(), semaphores: FastMap::default(),
         })
     }
 
@@ -169,19 +179,43 @@ impl Vulkan {
             let code = self.resources.shaders.get(&shader.0).ok_or(Fatal)?;
             tx.try_send(code.clone()).map_err(|_| Fatal)?;
         }
+        let compile = matches!(op, GpuOp::CreateShaderModule(_) | GpuOp::CreateComputePipeline { .. }
+            | GpuOp::CreateGraphicsPipeline(_));
+        if compile {
+            self.shared.compiling.store(true, Ordering::SeqCst);
+            ensure(!self.shared.stop.load(Ordering::SeqCst))?;
+        }
         self.worker.try_enqueue(GpuRequest { id: 0, op }).map_err(|_| Fatal)?;
         self.completion.recv().map_err(|_| Fatal)?;
+        if compile {
+            self.shared.compiling.store(false, Ordering::SeqCst);
+            // The context may have been destroyed meanwhile. Publish nothing more.
+            ensure(!self.shared.stopped())?;
+        }
         self.response()
     }
 
-    fn response(&mut self) -> Result<GpuReply> {
-        match self.worker.try_recv().map_err(|_| Fatal)?.result {
-            Ok(reply) => Ok(reply),
-            Err(GpuError::ContextLost(_)) => {
-                self.shared.fail();
-                Err(Fatal)
-            }
-            Err(_) => Err(Fatal),
+    fn response(&mut self) -> Result<GpuReply> { self.outcome()?.map_err(|_| Fatal) }
+
+    fn outcome(&mut self) -> Result<std::result::Result<GpuReply, GpuError>> {
+        let result = self.worker.try_recv().map_err(|_| Fatal)?.result;
+        if matches!(result, Err(GpuError::ContextLost(_))) {
+            self.shared.fail();
+            return Err(Fatal)
+        }
+        Ok(result)
+    }
+
+    /// None when the context has no room, which its guest may recover from.
+    fn allocate_memory(&mut self, len: u64, place: Placement) -> Result<Option<Handle>> {
+        ensure(self.in_flight.is_none())?;
+        let op = GpuOp::AllocateMemory { len, align: self.caps.allocation_alignment(), place };
+        self.worker.try_enqueue(GpuRequest { id: 0, op }).map_err(|_| Fatal)?;
+        self.completion.recv().map_err(|_| Fatal)?;
+        match self.outcome()? {
+            Ok(GpuReply::Handle(h)) => Ok(Some(h)),
+            Err(GpuError::OutOfMemory | GpuError::BudgetExceeded) => Ok(None),
+            _ => Err(Fatal),
         }
     }
 
@@ -200,8 +234,12 @@ impl Vulkan {
         self.objects.get(&id).filter(|o| o.kind == kind).and_then(|o| o.handle).ok_or(Fatal)
     }
 
+    fn vacant(&self, id: u64) -> Result<()> {
+        ensure(id != 0 && self.objects.len() < MAX_OBJECTS && !self.objects.contains_key(&id))
+    }
+
     fn insert(&mut self, id: u64, kind: Kind, handle: Option<Handle>) -> Result<()> {
-        ensure(id != 0 && self.objects.len() < MAX_OBJECTS && !self.objects.contains_key(&id))?;
+        self.vacant(id)?;
         self.objects.insert(id, Object { kind, handle });
         Ok(())
     }
@@ -219,7 +257,8 @@ impl Vulkan {
             19 | 20 | 35..=38 | 40 | 41 | 172 | 174 | 244 | 246 => self.sync(op, r, w),
             21 | 22 | 28..=31 | 50 | 51 | 54 | 55 | 57..=60 | 68..=79 | 138 | 139 | 144 | 145 | 192 =>
                 self.resource(op, r, w),
-            65..=67 | 80..=83 | 85..=95 | 103..=107 | 110 | 112 | 115..=118 | 126 |
+            61..=64 => self.pipeline_cache(op, r, w),
+            65..=67 | 80..=83 | 85..=95 | 103..=107 | 110 | 112..=118 | 122 | 126 |
             132 | 133 | 135 | 167 | 168 | 170 | 204 => self.record(op, r, w),
             _ => Err(Fatal),
         }
@@ -233,6 +272,8 @@ struct Context {
     shared: Arc<Shared>,
     decoder: Option<thread::JoinHandle<()>>,
     waits: Vec<ring::Wait>,
+    /// The unfenced submission which holds back the rest of the control stream.
+    barrier: Option<ring::Wait>,
     reported: bool,
 }
 
@@ -242,14 +283,22 @@ impl Context {
     }
 }
 
-impl Drop for Context {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+impl Context {
+    /// Stop the decoder and wait for it, which frees everything it owns. If a
+    /// compile runs the device thread must not wait: the decoder is returned
+    /// and frees the worker, GPU context and frames itself once that ends.
+    fn close(&mut self) -> Option<thread::JoinHandle<()>> {
+        self.shared.stop.store(true, Ordering::SeqCst);
         self.wake();
-        if let Some(decoder) = self.decoder.take() {
-            if decoder.join().is_err() { self.shared.fail(); }
-        }
+        let decoder = self.decoder.take()?;
+        if self.shared.compiling.load(Ordering::SeqCst) { return Some(decoder) }
+        if decoder.join().is_err() { self.shared.fail(); }
+        None
     }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) { self.close(); }
 }
 
 /// Create one backend per VM. The factory must return an independent GPU
@@ -257,7 +306,10 @@ impl Drop for Context {
 pub struct VenusBackend {
     wake: Arc<dyn Fn() + Send + Sync>,
     factory: Box<dyn FnMut(u32) -> Result<Vulkan> + Send>,
-    contexts: HashMap<u32, Context>,
+    /// Bytes charged for the programs of every context.
+    programs: Arc<AtomicU64>,
+    contexts: FastMap<u32, Context>,
+    closing: Vec<thread::JoinHandle<()>>,
 }
 
 impl VenusBackend {
@@ -287,7 +339,7 @@ impl VenusBackend {
                 vk.allocation = Some(slot);
                 Ok(vk)
             }),
-            contexts: HashMap::new(), wake: Arc::new(|| {}),
+            contexts: FastMap::default(), closing: Vec::new(), programs: Arc::default(), wake: Arc::new(|| {}),
         }
     }
 
@@ -299,15 +351,15 @@ impl VenusBackend {
                 let (ctx, isa) = factory(id).map_err(|_| Fatal)?;
                 Vulkan::start(ctx, isa)
             }),
-            contexts: HashMap::new(), wake: Arc::new(|| {}),
+            contexts: FastMap::default(), closing: Vec::new(), programs: Arc::default(), wake: Arc::new(|| {}),
         }
     }
 
-    /// Software bring-up profile. Executes straight-line scalar integer
-    /// compute on SoftContext, whose draw backend records the native ABI.
+    /// Software bring-up profile. SoftContext draws, and straight-line
+    /// scalar integer compute executes here.
     pub fn soft(bytes_per_context: u64) -> Self {
         Self { factory: Box::new(move |_| software::renderer(bytes_per_context)),
-            contexts: HashMap::new(), wake: Arc::new(|| {}) }
+            contexts: FastMap::default(), closing: Vec::new(), programs: Arc::default(), wake: Arc::new(|| {}) }
     }
 
     pub fn with_wake(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -325,8 +377,11 @@ impl VenusBackend {
 impl VirtioGpuBackend for VenusBackend {
     fn create_context(&mut self, ctx: u32) -> DeviceResult<()> {
         if ctx == 0 || self.contexts.contains_key(&ctx) { return Err(DeviceError::InvalidContext) }
+        self.closing.retain(|decoder| !decoder.is_finished());
+        if self.contexts.len() + self.closing.len() >= MAX_CONTEXTS { return Err(DeviceError::OutOfMemory) }
         let mut vk = (self.factory)(ctx).map_err(|_| DeviceError::OutOfMemory)?;
         vk.wake = self.wake.clone();
+        vk.programs.total = self.programs.clone();
         let shared = vk.shared.clone();
         let decoder = thread::Builder::new().spawn(move || {
             if vk.consume().is_err() {
@@ -334,11 +389,14 @@ impl VirtioGpuBackend for VenusBackend {
                 (vk.wake)();
             }
         }).map_err(|_| DeviceError::OutOfMemory)?;
-        self.contexts.insert(ctx, Context { shared, decoder: Some(decoder), waits: Vec::new(), reported: false });
+        self.contexts.insert(ctx, Context { shared, decoder: Some(decoder), waits: Vec::new(), barrier: None, reported: false });
         Ok(())
     }
 
-    fn destroy_context(&mut self, ctx: u32) { self.contexts.remove(&ctx); }
+    fn destroy_context(&mut self, ctx: u32) {
+        let Some(mut ctx) = self.contexts.remove(&ctx) else { return };
+        self.closing.extend(ctx.close());
+    }
 
     fn create_blob(&mut self, ctx: u32, resource: u32, blob: u64, size: u64) -> DeviceResult<SharedBlob> {
         let ctx = self.context(ctx)?;
@@ -370,15 +428,22 @@ impl VirtioGpuBackend for VenusBackend {
 
     fn submit_3d(&mut self, ctx: u32, ring: u8, fence: Option<u64>, cs: &[u8]) -> DeviceResult<bool> {
         if ring >= 64 { return Err(DeviceError::InvalidParameter) }
-        let ctx = self.context(ctx)?;
-        match ctx.control(ring, fence, cs) {
-            Ok(done) => Ok(done),
-            Err(_) => {
-                ctx.shared.fail();
-                ctx.wake();
-                Err(DeviceError::ContextLost)
-            }
+        let done = self.context(ctx)?.control(ring, fence, cs);
+        done.map_err(|_| {
+            self.fail_context(ctx);
+            DeviceError::ContextLost
+        })
+    }
+
+    fn barrier_passed(&mut self, ctx: u32) -> bool {
+        let Some(ctx) = self.contexts.get_mut(&ctx) else { return true };
+        if ctx.barrier.as_ref().is_some_and(|wait| !wait.ready()) {
+            // The device may hold a vkNotifyRingMESA behind this barrier.
+            ctx.wake();
+            return false
         }
+        ctx.barrier = None;
+        true
     }
 
     fn service(&mut self) -> Vec<(u32, u8, u64)> {
@@ -411,6 +476,13 @@ impl VirtioGpuBackend for VenusBackend {
             }
         }
         lost
+    }
+
+    fn fail_context(&mut self, ctx: u32) {
+        let Some(ctx) = self.contexts.get_mut(&ctx) else { return };
+        ctx.shared.fail();
+        ctx.barrier = None;
+        ctx.wake();
     }
 }
 

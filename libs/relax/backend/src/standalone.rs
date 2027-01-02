@@ -88,6 +88,8 @@ pub enum AotArch {
 pub struct AotObject {
     pub code: Vec<u8>,
     pub text_len: u32,
+    /// `rir::Compiled::frame_size`: 0 also for a naked function, whose stack is its own affair.
+    pub frame_size: u32,
     pub relocs: Vec<rir::RelocAt>,
 }
 
@@ -114,7 +116,7 @@ fn prepare_aot_kernel_func(
             o.target
         ));
     }
-    f.verify().map_err(|why| format!("{} before O3: {why}", f.name))?;
+    f.verify().map_err(|why| format!("{} before O3: {why}", f.name()))?;
     let mut options = o.clone();
     options.opt.clear();
     options.cpu = Default::default();
@@ -144,16 +146,16 @@ fn prepare_aot_kernel_func(
         }
         Ok(())
     };
-    if let Some(sig) = &mut f.cabi {
+    if let Some(sig) = f.aux_if().and_then(|a| a.cabi.as_mut()) {
         set_conv(sig)?;
     }
-    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let rir::Inst::Call(rir::Callee::CHost(_, sig) | rir::Callee::CIndirect(_, sig) | rir::Callee::CFn(_, sig), _, _) = inst {
-            set_conv(sig)?;
+    for bi in 0..f.blocks.len() {
+        for inst in &mut *f.blocks.insts_mut(bi) {
+            f.ops.edit_csig(inst, set_conv)?;
         }
     }
-    f.baseline = false;
-    f.full = true;
+    f.set_baseline(false);
+    f.set_full(true);
     Ok(options)
 }
 
@@ -170,27 +172,30 @@ pub fn emit_optimized_kernel_for(
     near: bool,
 ) -> Result<AotObject, String> {
     let options = prepare_aot_kernel_func(o, f, arch)?;
-    f.verify().map_err(|why| format!("{} after O3: {why}", f.name))?;
-    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-        if matches!(inst, rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage { .. }) {
-            return Err(format!("{} requires JIT thread-local storage or profiling", f.name));
+    f.verify().map_err(|why| format!("{} after O3: {why}", f.name()))?;
+    for inst in f.blocks.iter().flat_map(|b| b.insts) {
+        if matches!(inst, rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage(_)) {
+            return Err(format!("{} requires JIT thread-local storage or profiling", f.name()));
         }
     }
-    if arch == AotArch::X86_64 && (f.vregs.iter().chain(&f.rets).any(|c| *c != rir::Cls::I)
-        || f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, rir::Inst::FpEnv(..)))) {
-        return Err(format!("{} requires soft-float lowering on the integer-only x86_64 kernel target", f.name));
+    if arch == AotArch::X86_64 && (f.vregs.iter().map(|i| i.cls()).chain(f.rets().iter().copied()).any(|c| c != rir::Cls::I)
+        || f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, rir::Inst::FpEnv(..)))) {
+        return Err(format!("{} requires soft-float lowering on the integer-only x86_64 kernel target", f.name()));
     }
     let mut compiled = match arch {
-        AotArch::Aarch64 => crate::arm64::compile_freq(&options, f, &crate::arm64::Env { near, ..crate::arm64::Env::standalone(true) }, freqs)?,
+        // An address is an instruction pair, smaller than a load with its own word in the pool.
+        AotArch::Aarch64 if near => crate::arm64::compile_pic(&options, f, freqs)?,
+        AotArch::Aarch64 => crate::arm64::compile_freq(&options, f, &crate::arm64::Env::standalone(true), freqs)?,
         AotArch::X86_64 => crate::x64::compile_freq(&options, f, &crate::x64::Env { near, ..crate::x64::Env::standalone(true) }, freqs)?,
     };
     if !compiled.part_calls.is_empty() {
-        return Err(format!("{} has an unresolved outlined call", f.name));
+        return Err(format!("{} has an unresolved outlined call", f.name()));
     }
     // The JIT appends stack-walking metadata after the constant pool.
     let len = rir::split_unwind_info(&compiled.code).code_len;
     compiled.code.truncate(len);
-    Ok(AotObject { code: compiled.code, text_len: compiled.text_len, relocs: compiled.relocs })
+    let frame_size = if f.naked() { 0 } else { compiled.frame_size };
+    Ok(AotObject { code: compiled.code, text_len: compiled.text_len, frame_size, relocs: compiled.relocs })
 }
 
 /// Emits O3 code into ordinary memory. The caller owns placement and symbol resolution.
@@ -209,7 +214,7 @@ pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotAr
 #[cfg(all(test, feature = "cross-backends"))]
 #[test]
 fn freestanding_calls_use_target_abi_and_target_relocations() {
-    use rir::{CArg, CConv, CSig, Callee, Cls, Func, Inst, Mem, Reloc, Term};
+    use rir::{CallRef, CArg, CConv, CSig, Callee, Cls, Func, Mem, Reloc, Term};
     // Nine integer arguments put a different number of arguments on each target's stack.
     let signature = CSig { conv: CConv::Host, args: vec![CArg::Scalar(Mem::Int(8, false)); 9],
         ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
@@ -217,22 +222,54 @@ fn freestanding_calls_use_target_abi_and_target_relocations() {
     caller.block();
     for _ in 0..9 {
         let arg = caller.vreg(Cls::I);
-        caller.params.push(arg);
+        caller.params.push(arg.into());
     }
     let result = caller.vreg(Cls::I);
-    caller.cabi = Some(Box::new(signature.clone()));
-    caller.rets.push(Cls::I);
-    caller.blocks[0].insts.push(Inst::Call(Callee::CFn(7, Box::new(signature)), caller.params.clone(), vec![result]));
-    caller.blocks[0].pos.push(0);
-    caller.blocks[0].term = Term::Ret(vec![result]);
+    caller.aux_mut().cabi = Some(Box::new(signature.clone()));
+    caller.push_ret(Cls::I);
+    let sig = caller.ops.new_csig(signature);
+    let args: Vec<_> = caller.params.iter().map(|p| p.vreg).collect();
+    let call = caller.ops.call(Callee::CFn(7, sig), args, [result]);
+    caller.blocks.at_mut(0).push(call, 0);
+    caller.blocks[0].term = Term::Ret1(result);
     for (arch, conv, kind) in [(AotArch::X86_64, CConv::SysV64, rir::RelocKind::X64Branch32),
                                (AotArch::Aarch64, CConv::Aapcs64, rir::RelocKind::A64Branch26)] {
         let mut f = caller.clone();
         let obj = compile_o3_for(&Default::default(), &mut f, arch).unwrap();
-        assert_eq!(f.cabi.unwrap().conv, conv);
-        assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
-            Inst::Call(Callee::CFn(7, sig), ..) if sig.conv == conv)));
+        assert_eq!(f.aux().cabi.as_ref().unwrap().conv, conv);
+        assert!(f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::CFn(7, sig), .. }) if f.ops.csig(sig).conv == conv)));
         assert!(obj.relocs.iter().any(|r| r.target == Reloc::Call(7) && r.kind == kind && r.at < obj.text_len));
+    }
+}
+
+/// The frame of a function that needs none on its early return, also where it is too large for an
+/// immediate.
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn a_kernel_object_tells_its_frame_size() {
+    use rir::{Cls, Cond, Func, Inst, Mem, Term};
+    const RECORD: u32 = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+    for slot_bytes in [0, 48 << 10, 16 << 20, 40 << 20] {
+        let mut f = Func::new("frame".into(), 0);
+        for _ in 0..3 { f.block(); }
+        let [n, at, call_at] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.set_params([n]);
+        let early = f.ops.new_cmp(rir::Cmp::K(Cond::Eq, false, n, 0));
+        f.blocks[0].term = Term::BranchCmp(early, 1, 2);
+        f.blocks[1].term = Term::Ret0;
+        if slot_bytes != 0 {
+            let slot = f.slot(slot_bytes, 16);
+            f.blocks.at_mut(2).push(Inst::SlotAddr(at, slot), 0);
+            f.blocks.at_mut(2).push(Inst::IBin(rir::IOp::Add, rir::I64, call_at, at, n), 0);
+            f.blocks.at_mut(2).push(Inst::Store(Mem::Int(8, false), call_at, 0, n), 0);
+            let call = f.ops.call(rir::Callee::Fn(7), [call_at], []);
+            f.blocks.at_mut(2).push(call, 0);
+        }
+        f.blocks[2].term = Term::Ret0;
+        let object = compile_o3_for(&Default::default(), &mut f, AotArch::Aarch64).unwrap();
+        let words: Vec<u32> = object.code[..object.text_len as usize].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert!(words[0] != RECORD && words.contains(&RECORD) == (slot_bytes != 0), "{slot_bytes}: {words:08x?}");
+        assert!((slot_bytes..slot_bytes + 64).contains(&object.frame_size), "{slot_bytes}: {}", object.frame_size);
     }
 }
 
@@ -244,10 +281,9 @@ fn freestanding_atomics_and_copies_use_baseline_instructions() {
     f.block();
     let dst = f.vreg(Cls::I);
     let src = f.vreg(Cls::I);
-    f.params.extend([dst, src]);
-    f.blocks[0].insts.push(Inst::Copy(dst, src, 160));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(Vec::new());
+    f.set_params([dst, src]);
+    f.blocks.at_mut(0).push(Inst::Copy(dst, src, 160), 0);
+    f.blocks[0].term = Term::Ret0;
     let object = compile_o3_for(&Default::default(), &mut f, AotArch::X86_64).unwrap();
     assert!(object.code[..object.text_len as usize].windows(2).any(|w| w == [0xf3, 0xa4]),
         "integer-only kernel copies must use REP MOVSB for this size");
@@ -257,11 +293,10 @@ fn freestanding_atomics_and_copies_use_baseline_instructions() {
     let address = f.vreg(Cls::I);
     let increment = f.vreg(Cls::I);
     let old = f.vreg(Cls::I);
-    f.params.extend([address, increment]);
-    f.rets.push(Cls::I);
-    f.blocks[0].insts.push(Inst::AtomicRmw(RmwOp::Add, Mem::Int(8, false), AtomOrd::AcqRel, old, address, increment));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(vec![old]);
+    f.set_params([address, increment]);
+    f.push_ret(Cls::I);
+    f.blocks.at_mut(0).push(Inst::AtomicRmw(RmwOp::Add, Mem::Int(8, false), AtomOrd::AcqRel, old, address, increment), 0);
+    f.blocks[0].term = Term::Ret1(old);
     let object = compile_o3_for(&Default::default(), &mut f, AotArch::Aarch64).unwrap();
     assert!(object.code[..object.text_len as usize].chunks_exact(4).any(|word|
         u32::from_le_bytes(word.try_into().unwrap()) & 0xffff_fc00 == 0xc85f_fc00),
@@ -278,11 +313,10 @@ fn x64_none_clz_no_lzcnt_and_inline_stack_probe() {
     f.block();
     let x = f.vreg(Cls::I);
     let r = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
-    f.blocks[0].insts.push(Inst::IBit(BitOp::Clz, r, x));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(vec![r]);
+    f.params.push(x.into());
+    f.push_ret(Cls::I);
+    f.blocks.at_mut(0).push(Inst::IBit(BitOp::Clz, r, x), 0);
+    f.blocks[0].term = Term::Ret1(r);
     let obj = compile_o3_for(&Default::default(), &mut f, AotArch::X86_64).unwrap();
     let text = &obj.code[..obj.text_len as usize];
     assert!(!text.windows(4).any(|w| w[0] == 0xf3 && (w[1] & 0xf0) == 0x40 && w[2] == 0x0f && w[3] == 0xbd),
@@ -299,11 +333,10 @@ fn x64_none_clz_no_lzcnt_and_inline_stack_probe() {
     fc.block();
     let x = fc.vreg(Cls::I);
     let r = fc.vreg(Cls::I);
-    fc.params.push(x);
-    fc.rets.push(Cls::I);
-    fc.blocks[0].insts.push(Inst::IBit(BitOp::Ctz, r, x));
-    fc.blocks[0].pos.push(0);
-    fc.blocks[0].term = Term::Ret(vec![r]);
+    fc.params.push(x.into());
+    fc.push_ret(Cls::I);
+    fc.blocks.at_mut(0).push(Inst::IBit(BitOp::Ctz, r, x), 0);
+    fc.blocks[0].term = Term::Ret1(r);
     let objc = compile_o3_for(&Default::default(), &mut fc, AotArch::X86_64).unwrap();
     let textc = &objc.code[..objc.text_len as usize];
     assert!(!textc.windows(4).any(|w| w[0] == 0xf3 && (w[1] & 0xf0) == 0x40 && w[2] == 0x0f && w[3] == 0xbc),
@@ -320,17 +353,13 @@ fn x64_none_clz_no_lzcnt_and_inline_stack_probe() {
     let ptr = fp.vreg(Cls::I);
     let val = fp.vreg(Cls::I);
     let out = fp.vreg(Cls::I);
-    fp.params.extend([idx, val]);
-    fp.rets.push(Cls::I);
-    fp.blocks[0].insts.push(Inst::SlotAddr(addr, slot));
-    fp.blocks[0].pos.push(0);
-    fp.blocks[0].insts.push(Inst::IBin(rir::IOp::Add, rir::I64, ptr, addr, idx));
-    fp.blocks[0].pos.push(0);
-    fp.blocks[0].insts.push(Inst::Store(Mem::Int(8, false), ptr, 0, val));
-    fp.blocks[0].pos.push(0);
-    fp.blocks[0].insts.push(Inst::Load(Mem::Int(8, false), out, addr, 0));
-    fp.blocks[0].pos.push(0);
-    fp.blocks[0].term = Term::Ret(vec![out]);
+    fp.set_params([idx, val]);
+    fp.push_ret(Cls::I);
+    fp.blocks.at_mut(0).push(Inst::SlotAddr(addr, slot), 0);
+    fp.blocks.at_mut(0).push(Inst::IBin(rir::IOp::Add, rir::I64, ptr, addr, idx), 0);
+    fp.blocks.at_mut(0).push(Inst::Store(Mem::Int(8, false), ptr, 0, val), 0);
+    fp.blocks.at_mut(0).push(Inst::Load(Mem::Int(8, false), out, addr, 0), 0);
+    fp.blocks[0].term = Term::Ret1(out);
     let objp = compile_o3_for(&Default::default(), &mut fp, AotArch::X86_64).unwrap();
     let textp = &objp.code[..objp.text_len as usize];
     assert!(objp.relocs.iter().all(|r| r.kind == rir::RelocKind::Note),
@@ -344,7 +373,7 @@ fn x64_none_clz_no_lzcnt_and_inline_stack_probe() {
 #[cfg(all(test, feature = "cross-backends"))]
 #[test]
 fn emit_optimized_kernel_near_emits_direct_branch_relocs() {
-    use rir::{CArg, CConv, CSig, Callee, Cls, Func, Inst, Mem, Reloc, RelocKind, Sym, Term};
+    use rir::{CArg, CConv, CSig, Callee, Cls, Func, Mem, Reloc, RelocKind, Sym, Term};
 
     let sym_host = Sym::new(42);
     let sym_chost = Sym::new(43);
@@ -363,13 +392,14 @@ fn emit_optimized_kernel_near_emits_direct_branch_relocs() {
         let p = f.vreg(Cls::I);
         let r1 = f.vreg(Cls::I);
         let r2 = f.vreg(Cls::I);
-        f.params.push(p);
-        f.rets.push(Cls::I);
-        f.blocks[0].insts.push(Inst::Call(Callee::Host(sym_host), vec![p], vec![r1]));
-        f.blocks[0].pos.push(0);
-        f.blocks[0].insts.push(Inst::Call(Callee::CHost(sym_chost, Box::new(sig)), vec![r1], vec![r2]));
-        f.blocks[0].pos.push(0);
-        f.blocks[0].term = Term::Ret(vec![r2]);
+        f.params.push(p.into());
+        f.push_ret(Cls::I);
+        let call = f.ops.call(Callee::Host(sym_host), [p], [r1]);
+        f.blocks.at_mut(0).push(call, 0);
+        let sig = f.ops.new_csig(sig);
+        let call1 = f.ops.call(Callee::CHost(sym_chost, sig), [r1], [r2]);
+        f.blocks.at_mut(0).push(call1, 0);
+        f.blocks[0].term = Term::Ret1(r2);
         f
     };
 
@@ -423,9 +453,8 @@ fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
     let mut f_vec = Func::new("vec_fn".into(), 0);
     f_vec.block();
     let v = f_vec.vreg(Cls::V128);
-    f_vec.blocks[0].insts.push(Inst::VConst(v, 0));
-    f_vec.blocks[0].pos.push(0);
-    f_vec.blocks[0].term = Term::Ret(vec![]);
+    f_vec.blocks.at_mut(0).push(Inst::VConst(v, 0), 0);
+    f_vec.blocks[0].term = Term::Ret0;
     let err = emit_optimized_kernel_for(&x64_opts, &mut f_vec, AotArch::X86_64, None, true).err()
         .expect("x86_64 kernel must reject Cls::V128");
     assert!(err.contains("integer-only"), "{err}");
@@ -434,10 +463,9 @@ fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
     let mut f_flt = Func::new("flt_fn".into(), 0);
     f_flt.block();
     let d = f_flt.vreg(Cls::F64);
-    f_flt.rets.push(Cls::F64);
-    f_flt.blocks[0].insts.push(Inst::Fconst(d, 0, true));
-    f_flt.blocks[0].pos.push(0);
-    f_flt.blocks[0].term = Term::Ret(vec![d]);
+    f_flt.push_ret(Cls::F64);
+    f_flt.blocks.at_mut(0).push(Inst::Fconst(d, 0, true), 0);
+    f_flt.blocks[0].term = Term::Ret1(d);
     let err = emit_optimized_kernel_for(&x64_opts, &mut f_flt, AotArch::X86_64, None, true).err()
         .expect("x86_64 kernel must reject Cls::F64");
     assert!(err.contains("integer-only"), "{err}");
@@ -446,10 +474,9 @@ fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
     let mut f_fpenv = Func::new("fpenv_fn".into(), 0);
     f_fpenv.block();
     let r = f_fpenv.vreg(Cls::I);
-    f_fpenv.rets.push(Cls::I);
-    f_fpenv.blocks[0].insts.push(Inst::FpEnv(false, r));
-    f_fpenv.blocks[0].pos.push(0);
-    f_fpenv.blocks[0].term = Term::Ret(vec![r]);
+    f_fpenv.push_ret(Cls::I);
+    f_fpenv.blocks.at_mut(0).push(Inst::FpEnv(false, r), 0);
+    f_fpenv.blocks[0].term = Term::Ret1(r);
     let err = emit_optimized_kernel_for(&x64_opts, &mut f_fpenv, AotArch::X86_64, None, true).err()
         .expect("x86_64 kernel must reject Inst::FpEnv");
     assert!(err.contains("integer-only"), "{err}");
@@ -460,19 +487,17 @@ fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
             let mut f_tls = Func::new("tls_fn".into(), 0);
             f_tls.block();
             let r = f_tls.vreg(Cls::I);
-            f_tls.rets.push(Cls::I);
+            f_tls.push_ret(Cls::I);
             let inst = match inst_kind {
                 0 => Inst::TlsAddr(r, Sym::new(1)),
                 1 => Inst::TlsStatic(r, Sym::new(1)),
                 _ => {
-                    f_tls.blocks[0].insts.push(Inst::Coverage { word: 0, mask: 1, disabled: Sym::new(1) });
-                    f_tls.blocks[0].pos.push(0);
+                    f_tls.blocks.at_mut(0).push(Inst::Coverage(f_tls.ops.new_coverage(0, 1, Sym::new(1))), 0);
                     Inst::Iconst(r, 0)
                 }
             };
-            f_tls.blocks[0].insts.push(inst);
-            f_tls.blocks[0].pos.push(0);
-            f_tls.blocks[0].term = Term::Ret(vec![r]);
+            f_tls.blocks.at_mut(0).push(inst, 0);
+            f_tls.blocks[0].term = Term::Ret1(r);
             let err = emit_optimized_kernel_for(opts, &mut f_tls, arch, None, true).err()
                 .expect("kernel emitter must reject TLS / coverage");
             assert!(err.contains("thread-local storage") || err.contains("profiling"), "{err}");
@@ -495,10 +520,9 @@ fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
         let mut f_ok = Func::new("ret_zero".into(), 0);
         f_ok.block();
         let r = f_ok.vreg(Cls::I);
-        f_ok.rets.push(Cls::I);
-        f_ok.blocks[0].insts.push(Inst::Iconst(r, 0));
-        f_ok.blocks[0].pos.push(0);
-        f_ok.blocks[0].term = Term::Ret(vec![r]);
+        f_ok.push_ret(Cls::I);
+        f_ok.blocks.at_mut(0).push(Inst::Iconst(r, 0), 0);
+        f_ok.blocks[0].term = Term::Ret1(r);
         let err = emit_optimized_kernel_for(&bad_opts, &mut f_ok, arch, None, true).err()
             .unwrap_or_else(|| panic!("must refuse non-bare-metal/mismatched target `{bad_target}` for {arch:?}"));
         assert!(err.contains("bare-metal target"), "{err}");

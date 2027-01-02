@@ -41,9 +41,11 @@ impl LinuxMachineArm64 {
                 console: self.console,
                 blk_root: self.blk_root,
                 blk_data: self.blk_data,
+                blk_swap: self.blk_swap,
                 fs: self.fs,
                 lease_fs: self.lease_fs,
                 net: self.net,
+                balloon: self.balloon,
             }, &mut mem),
             wake: handles.iter().map(|h| Wake {
                 state: AtomicU8::new(Wake::PENDING),
@@ -82,6 +84,18 @@ impl ArmDeviceBus {
 
     pub fn vsock(&self) -> std::sync::MutexGuard<'_, Port<VirtioVsockDevice>> {
         lock(&self.ports.vsock)
+    }
+
+    /// Asks the guest to do without `bytes` of its RAM. False without a balloon.
+    pub fn set_balloon(&self, bytes: u64) -> bool {
+        let set = self.ports.set_balloon(bytes);
+        self.notify.notify();
+        set
+    }
+
+    /// The RAM the VM holds of what it was given. `None` if all of it is there from the start.
+    pub fn ram_stats(&self) -> Option<HvRamStats> {
+        self.ports.ram_stats()
     }
 
     pub fn stop(&self) {
@@ -188,8 +202,8 @@ impl ArmDeviceBus {
 
     fn io(&self, io: ArmIo) -> ArmReply {
         let notify = io.write.is_some() && io.offset == reg::QUEUE_NOTIFY && io.size == 4;
-        if notify && matches!(io.slot, DeviceSlot::BlkRoot | DeviceSlot::BlkData | DeviceSlot::Fs | DeviceSlot::LeaseFs) {
-            // The event thread owns potentially large file and block requests.
+        if notify && matches!(io.slot, DeviceSlot::BlkRoot | DeviceSlot::BlkData | DeviceSlot::BlkSwap | DeviceSlot::Fs | DeviceSlot::LeaseFs | DeviceSlot::Balloon) {
+            // The event thread owns potentially large file, block and discard requests.
             self.notify.notify();
             return ArmReply::default();
         }
@@ -333,7 +347,10 @@ impl ArmDeviceBus {
         for cpu in cpus {
             let mut state = lock(&self.control).vcpus[cpu.id];
             if state.run.complete_pending != 0 {
-                drain_completion(&mut state.run, &mut *cpu.handle)?;
+                // No arm64 instruction takes two exits.
+                if drain_completion(&mut state.run, &mut *cpu.handle)? {
+                    return Err(SnapError::Busy.into());
+                }
                 lock(&self.control).vcpus[cpu.id].run = state.run;
             }
             // An off CPU starts at CPU_ON's fresh register set, never at the
@@ -374,8 +391,9 @@ impl LinuxMachineArm64 {
             enable_console: header.slots & (1 << DeviceSlot::Console as u32) != 0,
             ..LinuxVmConfig::default()
         };
+        let ram_control = backend.ram_control();
         if caps.backend != HvBackendKind::Arm64El2 as u32 || caps.max_vcpus < header.vcpus
-            || counter_hz != header.counter_hz || slot_bitmap(&cfg.device_slots(&devices)) != header.slots & !PCIE_HOST {
+            || counter_hz != header.counter_hz || slot_bitmap(&cfg.all_slots(&devices, &ram_control)) != header.slots & !PCIE_HOST {
             return Err(SnapError::Layout.into());
         }
         let pci = if header.slots & PCIE_HOST != 0 {
@@ -387,7 +405,7 @@ impl LinuxMachineArm64 {
         } else {
             None
         };
-        let mut machine = Self::with_devices(header, &cfg, devices, notify)?;
+        let mut machine = Self::with_devices(header, &cfg, devices, ram_control, notify)?;
         machine.pci = pci;
         let mut regs = Vec::with_capacity(header.vcpus as usize);
         for id in 0..header.vcpus as usize {
@@ -401,7 +419,7 @@ impl LinuxMachineArm64 {
         machine.unhandled_sysregs.load(&mut r)?;
         machine.serial.load(&mut r)?;
         restore_virtio(&mut r, &mut machine.vsock, &mut machine.console,
-            [&mut machine.blk_root, &mut machine.blk_data], [&mut machine.fs, &mut machine.lease_fs])?;
+            [&mut machine.blk_root, &mut machine.blk_data, &mut machine.blk_swap], [&mut machine.fs, &mut machine.lease_fs], &mut machine.balloon)?;
         r.finish()?;
 
         // All device identities, CPU affinities and lengths have been checked.
@@ -455,6 +473,34 @@ mod tests {
     }
 
     const HZ: u64 = 24_000_000;
+
+    #[test]
+    fn demand_ram_puts_a_balloon_in_the_device_tree_and_the_snapshot() {
+        use crate::MockRamControl;
+        let control = Arc::new(MockRamControl::new(16 << 10));
+        let mut hv = MockHypervisor::new(1);
+        hv.caps.backend = HvBackendKind::Arm64El2 as u32;
+        hv.ram_control = Some(control.clone());
+        let cfg = LinuxVmConfig { ram_bytes: 256 << 20, ..LinuxVmConfig::default() };
+        let image = ImageHeader { code0: 0, text_offset: 0, image_size: 3 << 20, flags: IMAGE_FLAGS_4K_ANYWHERE }.encode();
+        let m = LinuxMachineArm64::new(&mut hv, &cfg, &image, None, LinuxDevices::default(), HZ).unwrap();
+        assert_eq!(hv.mapped, [(RAM_BASE, 256 << 20, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC | VM_MEM_DEMAND)]);
+        assert_ne!(m.header.slots & 1 << DeviceSlot::Balloon as u32, 0);
+        let (bus, mut cpus) = m.into_smp(&mut hv).unwrap();
+        assert!(bus.set_balloon(1 << 20) && bus.ram_stats().is_some());
+        // The guest hears of the new target only once its driver runs.
+        assert_eq!(bus.ports.device(DeviceSlot::Balloon, |d, mem| (d.poll(mem), d.mmio_read(reg::CONFIG, 4))), Some((false, 256)));
+        bus.quiesce();
+        let saved = bus.save_state(&mut cpus, 0).unwrap();
+        drop(cpus);
+        drop(bus);
+        let mut clone = hv.freeze_mock().spawn_mock();
+        assert!(matches!(LinuxMachineArm64::restore(&mut clone, &saved, LinuxDevices::default(), HZ), Err(VmmError::Snapshot(SnapError::Layout))));
+        clone.ram_control = Some(control);
+        let (bus, mut cpus) = LinuxMachineArm64::restore(&mut clone, &saved, LinuxDevices::default(), HZ).unwrap().into_smp(&mut clone).unwrap();
+        bus.quiesce();
+        assert_eq!(bus.save_state(&mut cpus, 0).unwrap(), saved);
+    }
 
     fn machine() -> (LinuxMachineArm64, MockHypervisor) {
         machine_with(Version::V3)

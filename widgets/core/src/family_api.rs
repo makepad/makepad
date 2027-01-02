@@ -108,12 +108,6 @@ pub fn is_modal_dismissal(event: &Event) -> bool {
     crate::modal::ModalAction::is_dismissal(event)
 }
 
-/// `modal`: the handle a kept area has now, followed across the redraws
-/// of its list the way the platform follows a lock's owner.
-pub fn area_after_redraws(cx: &Cx, area: Area) -> Area {
-    crate::modal::area_after_redraws(cx, area)
-}
-
 // The tour's lookups, which the line menu shares.
 
 /// A widget's area, or nothing when the widget cannot be asked for one.

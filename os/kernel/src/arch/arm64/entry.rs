@@ -22,8 +22,8 @@ use core::arch::global_asm;
 use makepad_os_core::arm64::{PteFlags, MAIR_EL1_VALUE, SCTLR_EL1_MMU_OFF, SCTLR_EL1_MMU_ON};
 
 pub const STACK_SIZE: usize = 64 << 10;
-/// Boot CPU stack size: sized generously for early bring-up (`apple_boot` + `XhciHost::start` +
-/// `xhci::Controller::start` + `DisplayBringup` + `AppleVideoPipeline::open` > 100 KiB combined).
+/// Boot CPU stack size: sized generously for early bring-up, one deep call chain through the board's
+/// boot, its drivers' probes and `AppleVideoPipeline::open`.
 pub const BOOT_STACK_SIZE: usize = 256 << 10;
 
 // Apple builds guards in its own 16 KiB bootstrap tables.
@@ -36,10 +36,13 @@ pub struct Stacks<const N: usize>(pub [[u8; STACK_STRIDE]; N]);
 #[repr(C, align(4096))]
 pub struct BootStack(pub [u8; BOOT_STACK_SIZE + GUARD]);
 
+// Apple M4 starts secondary cores on frame-allocated stacks (`apple_smp.rs`), so it needs no static PSCI slots.
+const SECONDARY_STACK_SLOTS: usize = if cfg!(feature = "board-apple") { 0 } else { MAX_CPUS };
+
 /// The boot core's stack.
 pub static BOOT_STACK: RacyCell<BootStack> = RacyCell::new(BootStack([0; BOOT_STACK_SIZE + GUARD]));
 /// One stack per core slot; slot `i` runs on `SECONDARY_STACKS[i]`.
-pub static SECONDARY_STACKS: RacyCell<Stacks<MAX_CPUS>> = RacyCell::new(Stacks([[0; STACK_STRIDE]; MAX_CPUS]));
+pub static SECONDARY_STACKS: RacyCell<Stacks<SECONDARY_STACK_SLOTS>> = RacyCell::new(Stacks([[0; STACK_STRIDE]; SECONDARY_STACK_SLOTS]));
 
 const _: () = assert!(core::mem::size_of::<BootTables>() == OFF_L3_KERNEL + 8 * 4096);
 
@@ -55,7 +58,7 @@ global_asm!(
     // x1 says which: set, the core stays.
     .macro MKP_DROP_TO_EL1 boot=0
         mrs x0, CurrentEL
-        .if {board_apple} && \boot
+        .if ({board_apple} || {board_rk3566}) && \boot
         // Keep the incoming level across the register setup and MMU switch.
         ubfx x23, x0, #2, #2
         .endif
@@ -242,10 +245,10 @@ global_asm!(
 _head:
     b _start                    // code0: the loader jumps to offset 0
     .long 0                     // code1
-    .quad 0                     // text_offset
+    .quad {text_offset}         // text_offset
     .quad __image_size          // image_size, BSS included
     .quad {image_flags}         // little-endian, image granule, anywhere
-    .quad 0                     // res2
+    .quad {image_pal}           // res2: the PAL version, for an update to check
     .quad 0                     // res3
     .quad 0                     // res4
     .long 0x644d5241            // magic "ARM\x64"
@@ -432,7 +435,7 @@ mkp_boot_high:
     isb
     mov x0, x19
     mov x1, x20
-    .if {board_apple}
+    .if {board_apple} || {board_rk3566}
     mov x2, x23
     .endif
     .if {board_virt}
@@ -475,6 +478,11 @@ _secondary_start:
 "#,
     board_virt = const cfg!(feature = "board-virt") as u8,
     board_apple = const cfg!(feature = "board-apple") as u8,
+    board_rk3566 = const cfg!(feature = "board-rk3566") as u8,
+    image_pal = const makepad_os_core::arm64::image_pal_word(makepad_os_core::abi::KERNEL_PAL_VERSION),
+    // The RK3566 loader's own load address: one that ignores "anywhere" and moves the Image to the
+    // DRAM base plus this still clears the secure firmware's mailbox and `ramoops` below 2 MiB.
+    text_offset = const if cfg!(feature = "board-rk3566") { 0x28_0000 } else { 0 },
     image_flags = const if cfg!(feature = "board-apple") { 0xc } else { 0xa },
     sctlr_off = const SCTLR_EL1_MMU_OFF,
     sctlr_on = const SCTLR_EL1_MMU_ON,
@@ -513,11 +521,13 @@ pub fn kernel_link_base() -> u64 {
     core::ptr::addr_of!(_head) as u64
 }
 
-extern "C" fn arm64_main(dtb_pa: u64, kernel_pa: u64, #[cfg(feature = "board-apple")] entry_el: u64) -> ! {
+extern "C" fn arm64_main(dtb_pa: u64, kernel_pa: u64, #[cfg(any(feature = "board-apple", feature = "board-rk3566"))] entry_el: u64) -> ! {
     #[cfg(feature = "board-apple")]
     { super::apple_boot::boot(dtb_pa, kernel_pa, entry_el) }
     #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
     { super::board::rpi5::boot(dtb_pa, kernel_pa) }
     #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
     { super::rk3399_boot::boot(dtb_pa, kernel_pa) }
+    #[cfg(feature = "board-rk3566")]
+    { super::board::rk3566::boot(dtb_pa, kernel_pa, entry_el) }
 }

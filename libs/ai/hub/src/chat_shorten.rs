@@ -2,7 +2,7 @@
 use crate::chat_wire::{ChatMessage, ChatRole};
 use crate::local_llm::{contract_calls, parse_tool_call};
 use makepad_strict_json::{parse_depth, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 const REFUSED: &str = "[trimmed refused tool call";
@@ -182,7 +182,7 @@ struct ToolResult {
     recent: bool,
 }
 
-fn collect_calls(history: &[ChatMessage], results: &mut [ToolResult]) -> Vec<CallRecord> {
+fn collect_calls(history: &[ChatMessage], uncalled: &BTreeSet<usize>, results: &mut [ToolResult]) -> Vec<CallRecord> {
     let mut records = Vec::new();
     for (a, msg) in history.iter().enumerate().filter(|(_, m)| m.role == ChatRole::Assistant) {
         let first = a + 1;
@@ -206,7 +206,8 @@ fn collect_calls(history: &[ChatMessage], results: &mut [ToolResult]) -> Vec<Cal
         for (item, calls) in items {
             let span = match item {
                 TurnItem::Trimmed { consumed_results, superseded } => {
-                    let count = consumed_results.min(m - cursor);
+                    // Text of the model can look like a note: only results known to have lost their call go with one.
+                    let count = (cursor..m).take(consumed_results).take_while(|i| uncalled.contains(&(first + i))).count();
                     if superseded {
                         for i in first + cursor..first + cursor + count {
                             results[i].direct_stale = !history[i].text.starts_with("ERROR: ");
@@ -366,11 +367,13 @@ fn protect_results(history: &[ChatMessage], results: &mut [ToolResult]) {
 struct Budget {
     remaining: usize,
     edits: Vec<(usize, Range<usize>, String)>,
+    /// The results of the calls the edits take out.
+    uncalled: Vec<usize>,
 }
 
 impl Budget {
     fn trim_calls(&mut self, records: &[CallRecord], deferred: bool) {
-        for r in records {
+        for (n, r) in records.iter().enumerate() {
             if self.remaining == 0 { break; }
             let Some(span) = &r.span else { continue };
             if r.supersession == CallSupersession::Live || r.deferred_refusal != deferred { continue; }
@@ -378,6 +381,7 @@ impl Budget {
             if span.len() > note.len() * 2 {
                 self.remaining = self.remaining.saturating_sub((span.len() - note.len()) / 3);
                 self.edits.push((r.assistant_idx, span.clone(), note));
+                self.uncalled.extend(records[n..n + r.block_call_count.max(1)].iter().filter_map(|r| r.result_idx));
             }
         }
     }
@@ -387,14 +391,16 @@ impl Budget {
 enum ResultTier { Direct, Broad, General }
 
 /// Replace the oldest eligible payloads in priority order, reporting each original message once.
-pub(crate) fn shorten_history(history: &mut [ChatMessage], need: usize, max: usize, mut replaced: impl FnMut(usize, String)) -> bool {
+/// `uncalled` has the results whose call the history does not hold, and gets those of the calls
+/// trimmed here.
+pub(crate) fn shorten_history(history: &mut [ChatMessage], uncalled: &mut BTreeSet<usize>, need: usize, max: usize, mut replaced: impl FnMut(usize, String)) -> bool {
     let target = need.saturating_sub(max / 5 * 4 + max % 5 * 4 / 5);
     if target == 0 { return false; }
     let mut results: Vec<_> = (0..history.len()).map(|_| ToolResult::default()).collect();
-    let mut records = collect_calls(history, &mut results);
+    let mut records = collect_calls(history, uncalled, &mut results);
     classify_calls(&mut records, &mut results, history.iter().rposition(|m| m.role == ChatRole::Assistant));
     protect_results(history, &mut results);
-    let mut budget = Budget { remaining: target, edits: Vec::new() };
+    let mut budget = Budget { remaining: target, edits: Vec::new(), uncalled: Vec::new() };
     budget.trim_calls(&records, false);
     for tier in [ResultTier::Direct, ResultTier::Broad, ResultTier::General] {
         for (i, (msg, result)) in history.iter_mut().zip(&results).enumerate() {
@@ -425,6 +431,7 @@ pub(crate) fn shorten_history(history: &mut [ChatMessage], need: usize, max: usi
         }
     }
     budget.trim_calls(&records, true);
+    uncalled.extend(budget.uncalled);
     // Work backwards from the original offsets, copying even a many-call turn only once.
     budget.edits.sort_unstable_by_key(|(i, span, _)| (*i, std::cmp::Reverse(span.start)));
     for group in budget.edits.chunk_by(|a, b| a.0 == b.0) {
@@ -453,7 +460,7 @@ mod tests {
     use ChatRole::{Assistant, System, Tool, User};
 
     fn call(tool: &str, args: &[(&str, &str)]) -> String {
-        tool_call_markup(tool, &args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>())
+        tool_call_markup(crate::protocol::ChatFormat::ChatMl, tool, &args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap()
     }
 
     fn edit(slot: &str, text: &str) -> String {
@@ -466,7 +473,12 @@ mod tests {
     }
 
     fn shorten(history: &mut [ChatMessage], target: usize) -> bool {
-        shorten_history(history, 4_000 + target, 5_000, |_, _| {})
+        shorten_again(history, &mut BTreeSet::new(), target)
+    }
+
+    /// A pass over a history that earlier passes can have trimmed.
+    fn shorten_again(history: &mut [ChatMessage], uncalled: &mut BTreeSet<usize>, target: usize) -> bool {
+        shorten_history(history, uncalled, 4_000 + target, 5_000, |_, _| {})
     }
 
     #[test]
@@ -658,17 +670,27 @@ mod tests {
             let mut h = vec![ChatMessage::new(Assistant, format!("{refused}{live}")), ChatMessage::new(Tool, "ERROR: bad a")];
             if extra { h.push(ChatMessage::new(Tool, "ERROR: bad b")); }
             h.extend([ChatMessage::new(Tool, "ok"), ChatMessage::new(Assistant, "later")]);
-            assert!(shorten(&mut h, 50));
+            let mut uncalled = BTreeSet::new();
+            assert!(shorten_again(&mut h, &mut uncalled, 50));
             let expected = format!("{REFUSED}{count}: doc.edit (slot \"a\"){REFUSED_END}{live}");
             assert_eq!(h[0].text, expected);
-            assert!(!shorten(&mut h, 2000)); assert_eq!(h[0].text, expected);
+            assert_eq!(uncalled, if extra { BTreeSet::from([1, 2]) } else { BTreeSet::from([1]) });
+            assert!(!shorten_again(&mut h, &mut uncalled, 2000)); assert_eq!(h[0].text, expected);
         }
         let other = edit("b", &data);
         let mut h = vec![ChatMessage::new(Assistant, format!("{}{other}", edit("a", &data))), ChatMessage::new(Tool, &data),
             ChatMessage::new(Tool, "small"), ChatMessage::new(Assistant, edit("a", "replacement"))];
-        assert!(shorten(&mut h, 50)); assert_eq!(h[1].text, data);
-        assert!(shorten(&mut h, 50));
+        let mut uncalled = BTreeSet::new();
+        assert!(shorten_again(&mut h, &mut uncalled, 50)); assert_eq!(h[1].text, data);
+        assert!(shorten_again(&mut h, &mut uncalled, 50));
         assert!(h[1].text.starts_with("[an earlier tool result, elided because a later call superseded it"));
         assert!(h[0].text.ends_with(&other)); assert_eq!(h[2].text, "small");
+        // Prose that looks like a note takes no result from the call after it.
+        let quoted = format!("{REPLACED}: f{REPLACED_END}");
+        let mut h = vec![ChatMessage::new(Assistant, format!("{quoted}{}", edit("a", &data))), ChatMessage::new(Tool, "ok"),
+            ChatMessage::new(Assistant, edit("a", "replacement"))];
+        let mut uncalled = BTreeSet::new();
+        assert!(shorten_again(&mut h, &mut uncalled, 50));
+        assert_eq!(uncalled, BTreeSet::from([1]));
     }
 }

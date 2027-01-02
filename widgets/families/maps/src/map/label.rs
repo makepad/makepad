@@ -33,6 +33,9 @@ pub const POI_LABEL_MIN_ZOOM: f64 = 16.0;
 
 // --- Types ---
 
+/// A label's tile-local path. A point label has two points; most ways that carry a name are longer.
+pub type LabelPath = SmallVec<[(f32, f32); 4]>;
+
 /// Label draw-color classes (carto-style): 0 default text, 1 food/drink
 /// amenity (orange), 2 shop (purple), 3 culture/tourism (brown), 4 muted
 /// (house numbers).
@@ -58,27 +61,37 @@ pub const LABEL_CLASS_ADMIN: u8 = 12;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileLabel {
-    pub text: String,
+    pub text: CompactStr,
     pub priority: u8,
-    pub source_layer: String,
-    pub road_kind: String,
+    pub source_layer: CompactStr,
+    pub road_kind: CompactStr,
     pub color_class: u8,
-    pub path_points: Vec<(f32, f32)>,
+    pub path_points: LabelPath,
     /// Precomputed at tile build (compact_tile_labels): normalized text key
     /// and tile-local path bbox, so the per-frame scan over thousands of
     /// labels does no allocation and can reject offscreen labels with two
     /// point transforms.
-    pub name_key: String,
+    pub name_key: CompactStr,
     pub bbox: (f32, f32, f32, f32),
     /// 3D marker lift in meters (flying pins); labels ride the same stalk.
     pub lift_m: f32,
 }
 
+impl TileLabel {
+    /// Bytes held outside the value: texts too long to sit in it, and a long path.
+    pub fn heap_bytes(&self) -> usize {
+        let texts = [&self.text, &self.source_layer, &self.road_kind, &self.name_key];
+        let path = if self.path_points.spilled() { self.path_points.capacity() } else { 0 };
+        texts.iter().filter(|text| !text.is_inline()).map(|text| text.len()).sum::<usize>()
+            + path * std::mem::size_of::<(f32, f32)>()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LabelCandidate {
-    pub text: String,
-    pub name_key: String,
-    pub road_kind: String,
+    pub text: CompactStr,
+    pub name_key: CompactStr,
+    pub road_kind: CompactStr,
     pub color_class: u8,
     pub source_rank: u8,
     pub score: f64,
@@ -128,35 +141,35 @@ pub fn extract_way_label(
     if points.len() < 2 {
         return None;
     }
-    let source_layer = tags.get("layer").unwrap_or_default().to_string();
+    let source_layer: CompactStr = tags.get("layer").unwrap_or_default().into();
     // Transit route lines label with their line ref ("5", "52", "A") along
     // the way, like street names.
     if source_layer == "routes" {
         let line_ref = tags
             .get("ref")
-            .map(|value| value.trim().to_string())
+            .map(|value| value.trim())
             .filter(|value| !value.is_empty() && value.len() <= 6)?;
         let path_points = simplify_label_path(points);
         if path_points.len() < 2 {
             return None;
         }
-        let mode = tags.get("mode").unwrap_or_default().to_string();
+        let mode = tags.get("mode").unwrap_or_default();
         // "Tram 7" / "Metro 52" — the mode makes the number meaningful.
-        let text = match mode.as_str() {
-            "tram" => format!("Tram {line_ref}"),
-            "metro" => format!("Metro {line_ref}"),
-            "ferry" => format!("Ferry {line_ref}"),
-            "rail" => format!("Rail {line_ref}"),
-            _ => line_ref.clone(),
+        let text: CompactStr = match mode {
+            "tram" => format_args!("Tram {line_ref}").into(),
+            "metro" => format_args!("Metro {line_ref}").into(),
+            "ferry" => format_args!("Ferry {line_ref}").into(),
+            "rail" => format_args!("Rail {line_ref}").into(),
+            _ => line_ref.into(),
         };
         return Some(TileLabel {
             text,
             priority: 2,
             source_layer,
-            road_kind: format!("transit:{}:{}", mode, line_ref),
+            road_kind: format_args!("transit:{}:{}", mode, line_ref).into(),
             color_class: LABEL_CLASS_TRANSPORT,
             path_points,
-            name_key: String::new(),
+            name_key: CompactStr::new(),
             bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
         });
@@ -172,10 +185,10 @@ pub fn extract_way_label(
             text: name,
             priority: 3,
             source_layer,
-            road_kind: "waterway".to_string(),
+            road_kind: "waterway".into(),
             color_class: LABEL_CLASS_WATER,
             path_points,
-            name_key: String::new(),
+            name_key: CompactStr::new(),
             bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
         });
@@ -190,10 +203,10 @@ pub fn extract_way_label(
         return None;
     }
     let name = select_label_text(tags)?;
-    let road_kind = tags
+    let road_kind: CompactStr = tags
         .get("highway")
         .unwrap_or("residential")
-        .to_string();
+        .into();
     let priority = road_label_priority(&road_kind);
     let path_points = simplify_label_path(points);
     if path_points.len() < 2 {
@@ -206,7 +219,7 @@ pub fn extract_way_label(
         road_kind,
         color_class: LABEL_CLASS_DEFAULT,
         path_points,
-        name_key: String::new(),
+        name_key: CompactStr::new(),
         bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
     })
@@ -270,21 +283,21 @@ pub fn extract_area_label(
             };
             let name = tags
                 .get(name_field)
-                .map(|value| value.trim().to_string())
+                .map(|value| CompactStr::from(value.trim()))
                 .filter(|value| !value.is_empty())?;
             return Some(TileLabel {
                 text: name,
                 priority: 2,
-                source_layer: layer.to_string(),
-                road_kind: format!(
+                source_layer: layer.into(),
+                road_kind: format_args!(
                     "adm{}{:.0}x{:.0}",
                     tier,
                     centroid.0 * 4.0,
                     centroid.1 * 4.0
-                ),
+                ).into(),
                 color_class: LABEL_CLASS_ADMIN,
                 path_points: point_label_path(centroid),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -296,16 +309,16 @@ pub fn extract_area_label(
             let name = tags
                 .get("naam_n2k")
                 .or_else(|| tags.get("naam"))
-                .map(|value| value.trim().to_string())
+                .map(|value| CompactStr::from(value.trim()))
                 .filter(|value| !value.is_empty())?;
             return Some(TileLabel {
                 text: name,
                 priority: 2,
-                source_layer: "green_area".to_string(),
-                road_kind: format!("area{:.0}x{:.0}", centroid.0 * 4.0, centroid.1 * 4.0),
+                source_layer: "green_area".into(),
+                road_kind: format_args!("area{:.0}x{:.0}", centroid.0 * 4.0, centroid.1 * 4.0).into(),
                 color_class: LABEL_CLASS_GREEN,
                 path_points: point_label_path(centroid),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -334,8 +347,8 @@ pub fn extract_area_label(
     Some(TileLabel {
         text: name,
         priority: 3,
-        source_layer: "green_area".to_string(),
-        road_kind: format!("area{:.0}x{:.0}", centroid.0 * 4.0, centroid.1 * 4.0),
+        source_layer: "green_area".into(),
+        road_kind: format_args!("area{:.0}x{:.0}", centroid.0 * 4.0, centroid.1 * 4.0).into(),
         color_class: if is_green {
             LABEL_CLASS_GREEN
         } else if is_attraction {
@@ -344,30 +357,30 @@ pub fn extract_area_label(
             LABEL_CLASS_DEFAULT
         },
         path_points: point_label_path(centroid),
-        name_key: String::new(),
+        name_key: CompactStr::new(),
         bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
     })
 }
 
 pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<TileLabel> {
-    let source_layer = tags.get("layer").unwrap_or_default().to_string();
+    let source_layer: CompactStr = tags.get("layer").unwrap_or_default().into();
     match source_layer.as_str() {
         "addresses" => {
             let number = tags
                 .get("housenumber")
                 .or_else(|| tags.get("housename"))
-                .map(|value| value.trim().to_string())
+                .map(|value| CompactStr::from(value.trim()))
                 .filter(|value| !value.is_empty() && value.len() <= 8)?;
             return Some(TileLabel {
                 text: number,
                 priority: 4,
                 source_layer,
                 // unique per point so per-tile compaction keeps every number
-                road_kind: format!("addr{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0),
+                road_kind: format_args!("addr{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0).into(),
                 color_class: LABEL_CLASS_MUTED,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -389,7 +402,7 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 text: name,
                 priority: 3,
                 source_layer,
-                road_kind: format!("office{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0),
+                road_kind: format_args!("office{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0).into(),
                 color_class: if is_named_parking {
                     LABEL_CLASS_TRANSPORT
                 } else if is_attraction {
@@ -398,7 +411,7 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                     LABEL_CLASS_MUTED
                 },
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -414,15 +427,15 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 text: name,
                 priority: if is_station { 2 } else { 3 },
                 source_layer,
-                road_kind: format!(
+                road_kind: format_args!(
                     "{}{:.0}x{:.0}",
                     if is_station { "stS" } else { "stp" },
                     point.0 * 4.0,
                     point.1 * 4.0
-                ),
+                ).into(),
                 color_class: LABEL_CLASS_TRANSPORT,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -470,10 +483,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 priority,
                 source_layer,
                 // kind + population ride along for zoom gating and sizing.
-                road_kind: format!("place:{}:{}", kind, population),
+                road_kind: format_args!("place:{}:{}", kind, population).into(),
                 color_class: LABEL_CLASS_DEFAULT,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -486,10 +499,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 text: name,
                 priority: 2,
                 source_layer,
-                road_kind: format!("water{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0),
+                road_kind: format_args!("water{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0).into(),
                 color_class: LABEL_CLASS_WATER,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -501,10 +514,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 text: name,
                 priority: 3,
                 source_layer,
-                road_kind: format!("poi{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0),
+                road_kind: format_args!("poi{:.0}x{:.0}", point.0 * 4.0, point.1 * 4.0).into(),
                 color_class,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -515,10 +528,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
             let name = select_label_text(tags);
             let exit_ref = tags
                 .get("ref")
-                .map(|value| value.trim().to_string())
+                .map(|value| CompactStr::from(value.trim()))
                 .filter(|value| !value.is_empty() && value.len() <= 6);
-            let text = match (&name, &exit_ref) {
-                (Some(name), Some(exit_ref)) => format!("{name} {exit_ref}"),
+            let text: CompactStr = match (&name, &exit_ref) {
+                (Some(name), Some(exit_ref)) => format_args!("{name} {exit_ref}").into(),
                 (Some(name), None) => name.clone(),
                 (None, Some(exit_ref)) => exit_ref.clone(),
                 (None, None) => return None,
@@ -527,10 +540,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
                 text,
                 priority: 1,
                 source_layer,
-                road_kind: "exit".to_string(),
+                road_kind: "exit".into(),
                 color_class: LABEL_CLASS_EXIT,
                 path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
             });
@@ -550,10 +563,10 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
         return None;
     }
     let name = select_label_text(tags)?;
-    let road_kind = tags
+    let road_kind: CompactStr = tags
         .get("highway")
         .unwrap_or("residential")
-        .to_string();
+        .into();
     let priority = road_label_priority(&road_kind);
     Some(TileLabel {
         text: name,
@@ -562,14 +575,14 @@ pub fn extract_point_label(tags: &impl TagLookup, point: (f32, f32)) -> Option<T
         road_kind,
         color_class: LABEL_CLASS_DEFAULT,
         path_points: point_label_path(point),
-                name_key: String::new(),
+                name_key: CompactStr::new(),
                 bbox: (0.0, 0.0, 0.0, 0.0),
         lift_m: 0.0,
     })
 }
 
 pub fn compact_tile_labels(labels: &mut Vec<TileLabel>) {
-    let mut by_street = HashMap::<(String, String), (f32, TileLabel)>::new();
+    let mut by_street = HashMap::<(CompactStr, CompactStr), (f32, TileLabel)>::new();
     for mut label in labels.drain(..) {
         if label.path_points.len() < 2 {
             continue;
@@ -638,19 +651,23 @@ pub fn compact_tile_labels(labels: &mut Vec<TileLabel>) {
 
 // --- Label placement algorithms ---
 
-pub fn normalize_label_key(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+pub fn normalize_label_key(text: &str) -> CompactStr {
     let mut prev_space = true;
-    for ch in text.chars() {
+    let key: CompactStr = text.chars().filter_map(|ch| {
         if ch.is_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
             prev_space = false;
+            Some(ch.to_ascii_lowercase())
         } else if ch.is_whitespace() && !prev_space {
-            out.push(' ');
             prev_space = true;
+            Some(' ')
+        } else {
+            None
         }
+    }).collect();
+    match key.strip_suffix(' ') {
+        Some(trimmed) => trimmed.into(),
+        None => key,
     }
-    out.trim().to_string()
 }
 
 pub fn label_source_rank(layer: &str) -> Option<u8> {
@@ -755,15 +772,15 @@ pub fn is_road_point_label_layer(layer: &str) -> bool {
     )
 }
 
-pub fn point_label_path_pub(point: (f32, f32)) -> Vec<(f32, f32)> {
+pub fn point_label_path_pub(point: (f32, f32)) -> LabelPath {
     point_label_path(point)
 }
 
-fn point_label_path(point: (f32, f32)) -> Vec<(f32, f32)> {
-    vec![
+fn point_label_path(point: (f32, f32)) -> LabelPath {
+    SmallVec::from_slice(&[
         (point.0 - POINT_LABEL_HALF_SPAN_PIXELS, point.1),
         (point.0 + POINT_LABEL_HALF_SPAN_PIXELS, point.1),
-    ]
+    ])
 }
 
 // --- Curve smoothing ---
@@ -971,4 +988,46 @@ pub fn nearest_equivalent_angle(reference: f32, angle: f32) -> f32 {
         out += std::f32::consts::TAU;
     }
     out
+}
+
+#[cfg(test)]
+#[path = "../../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tags<'a>(&'a [(&'a str, &'a str)]);
+    impl TagLookup for Tags<'_> {
+        fn get(&self, key: &str) -> Option<&str> {
+            self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        }
+    }
+
+    #[test]
+    fn a_short_label_does_not_allocate() {
+        let house = Tags(&[("layer", "addresses"), ("housenumber", " 12b ")]);
+        let street = Tags(&[("layer", "street_labels"), ("highway", "residential"), ("name", "Prinsengracht")]);
+        let mut labels = Vec::with_capacity(2);
+        assert_eq!(test_alloc::measured(|| {
+            labels.push(extract_point_label(&house, (100.0, 50.0)).unwrap());
+            labels.push(extract_way_label(&street, &[(0.0, 0.0), (90.0, 0.0), (90.0, 40.0)]).unwrap());
+        }), 0);
+        assert_eq!((&*labels[0].text, &*labels[0].road_kind), ("12b", "addr400x200"));
+        compact_tile_labels(&mut labels);
+        assert_eq!(labels.iter().map(|label| (&*label.text, &*label.name_key, label.bbox)).collect::<Vec<_>>(), [
+            ("Prinsengracht", "prinsengracht", (0.0, 0.0, 90.0, 40.0)),
+            ("12b", "12b", (4.0, 50.0, 196.0, 50.0)),
+        ]);
+        assert_eq!(labels.iter().map(TileLabel::heap_bytes).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn a_label_key_is_the_lowercase_words() {
+        for (text, key) in [("", ""), (" - ", ""), ("A1", "a1"), ("  Nieuwe   Kerk (oud) ", "nieuwe kerk oud"),
+            ("Burgemeester de Vlugtlaan-Noord / West", "burgemeester de vlugtlaannoord west")] {
+            assert_eq!(normalize_label_key(text), key);
+        }
+    }
 }

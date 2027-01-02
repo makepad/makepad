@@ -357,7 +357,7 @@ pub fn item_lock(dev: &Path, i: &Item) -> Result<Option<std::fs::File>, String> 
     let lane_jit = dev.join("lane-jit");
     let (path, why) = if i.path.parent() == Some(lane_jit.as_path()) {
         let lane = name(&i.path);
-        (lane_jit_lock(dev, &lane), format!("a lease of lane {lane} builds its JIT in it"))
+        (lane_jit_lock(dev, &lane), format!("a lease of lane {lane} builds its Relax Compiler in it"))
     } else if i.path.starts_with(dev.join("target")) || i.path.starts_with(dev.join("run-home")) || i.path.starts_with(&lane_jit) {
         (dev.join("cache.lock"), "dev cache in use (a running overlay lease holds its lock)".to_string())
     } else {
@@ -423,7 +423,7 @@ pub fn list(r: &Roots, live: &Live) -> Vec<Item> {
         let mtime = usage.mtime;
         let (step, note) = match (step, live.user_of(&path)) {
             (Some(_), Some(u)) => (None, format!("in use: {u}")),
-            (Some(_), _) if usage.pool.is_some() => (None, "contains a JIT pool".into()),
+            (Some(_), _) if usage.pool.is_some() => (None, "contains a Relax pool".into()),
             (s, _) => (s, note.to_string()),
         };
         out.push(Item { cat, path, bytes, mtime, step, user_data, note, build: None, units: None });
@@ -436,7 +436,7 @@ pub fn list(r: &Roots, live: &Live) -> Vec<Item> {
     }
     let dev = r.work.join("dev");
     add(Cat::Targets, dev.join("target"), Some(1), false, "dev Cargo target");
-    for p in children(&dev.join("lane-jit")) { add(Cat::Targets, p, Some(1), false, "a lane's own JIT build tree and target"); }
+    for p in children(&dev.join("lane-jit")) { add(Cat::Targets, p, Some(1), false, "a lane's own Relax build tree and target"); }
     // (its run dirs, `target/*` and `code`, by build: jit_items)
     for p in children(&dev.join("run-home")).into_iter().filter(|p| !matches!(name(p).as_str(), "target" | "code")) {
         add(Cat::JitCache, p, Some(2), false, "dev run home");
@@ -516,7 +516,7 @@ pub fn list(r: &Roots, live: &Live) -> Vec<Item> {
             usage.add(&target);
             let bytes = usage.split_pool(&mut out, &target);
             let used = live.user_of(&path).or_else(|| live.user_of(&target)).or_else(|| super::tree::held(&path).then(|| "tree hold".into()))
-                .or_else(|| usage.pool.map(|_| "contains a JIT pool".into()))
+                .or_else(|| usage.pool.map(|_| "contains a Relax pool".into()))
                 .or_else(|| kept.contains(&lane).then(|| "its lane is kept (`devhub lane keep`)".into()));
             out.push(Item { cat: Cat::Native, path, bytes, mtime: mtime / 1000, step: used.is_none().then_some(1), user_data: false, note: used.map_or_else(|| "native tree and target".into(), |u| format!("in use: {u}")), build: None, units: None });
         }
@@ -612,13 +612,13 @@ fn jit_items(out: &mut Vec<Item>, home: &Path, live: &Live) {
         if usage.pool.is_none() && !held && current.as_ref() != Some(&p) && p != home.join("code") {
             let (step, note) = match live.user_of(&p) {
                 Some(u) => (None, format!("in use: {u}")),
-                None => (Some(2), "a JIT run dir no run uses".to_string()),
+                None => (Some(2), "a Relax run dir no run uses".to_string()),
             };
             out.push(Item { cat: Cat::JitCache, path: p, bytes, mtime, step, user_data: false, note, build: None, units: None });
             continue;
         }
         let stores = build_items(out, &p);
-        out.push(Item { cat: Cat::JitCache, path: p, bytes: bytes.saturating_sub(stores), mtime, step: None, user_data: false, note: "the run dir's other files: the JIT keeps them by use".into(), build: None, units: None });
+        out.push(Item { cat: Cat::JitCache, path: p, bytes: bytes.saturating_sub(stores), mtime, step: None, user_data: false, note: "the run dir's other files: Relax keeps them by use".into(), build: None, units: None });
     }
 }
 
@@ -809,7 +809,7 @@ fn trash(work: &Path) -> PathBuf {
 /// breaks unopened cold reads just as surely as unlinking it. Check before
 /// either operation, even when no v1 build lock or Devhub lease is held.
 fn check_disposable(path: &Path) -> std::io::Result<()> {
-    let protected = || std::io::Error::other("JIT pool requires retirement by its publisher");
+    let protected = || std::io::Error::other("Relax pool requires retirement by its publisher");
     if path.ancestors().any(crate::jitcache::pool_dir) { return Err(protected()); }
     if !std::fs::symlink_metadata(path)?.is_dir() { return Ok(()); }
     let mut stack = vec![path.to_path_buf()];
@@ -830,22 +830,119 @@ fn check_disposable(path: &Path) -> std::io::Result<()> {
 
 /// Moves `p` to the trash (a missing one is gone already).
 pub fn to_trash(work: &Path, p: &Path) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     match check_disposable(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.try_exists()? => return Ok(()),
         result => result?,
     }
+    move_to_trash(work, p)
+}
+
+fn move_to_trash(work: &Path, p: &Path) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(trash(work))?;
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::fs::rename(p, trash(work).join(format!("{}-{}-{}-{n}", name(p), crate::proto::wall_ms(), std::process::id())))
 }
 
-/// Deletes what is in the trash: what it freed (what could not go stays for the next time).
+/// Moves lane `lane`'s native tree and target to the trash, the JIT pools in them too once
+/// [`idle_pools`] proves them idle: both dirs or neither. The caller holds the lane's tree alone,
+/// so no lease starts in it. Only these two dirs may take a pool along: a pool is bound to its
+/// checkout, and no other checkout runs on a lane's. Every other path goes by [`to_trash`].
+#[cfg(feature = "checkout")]
+pub(super) fn native_to_trash(work: &Path, lane: &str) -> Result<(), String> {
+    if !super::exec::valid_name(lane) { return Err("invalid native lane".into()); }
+    let said = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let (mut dirs, mut locks) = (Vec::new(), Vec::new());
+    for p in [super::tree::native_root(work, lane), super::tree::native_target(work, lane)] {
+        match std::fs::symlink_metadata(&p) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(said(&p, e)),
+        }
+        locks.extend(idle_pools(&p).map_err(|e| said(&p, e))?);
+        dirs.push(p);
+    }
+    #[cfg(not(unix))]
+    drop(locks);
+    for p in &dirs { move_to_trash(work, p).map_err(|e| said(p, e))?; }
+    // held over the moves on Unix: a run that waited on one finds no selector at its path, a cold store
+    #[cfg(unix)]
+    drop(locks);
+    Ok(())
+}
+
+/// The selector locks of every JIT pool under `path`, held exclusively, once no process uses one;
+/// an error when one may be in use. It is a collector's proof (relax cache/pool_io.rs, pool_gc.rs):
+/// a reader or a stage registers under the shared selector lock and keeps its own file (`leases/*`,
+/// `staging/*/owner`) locked while it lives, so with the selector lock held and none of those
+/// locked there is none, and none can come. A read-only reader has no such file; it opens all it
+/// reads before it lets the selector lock go, and an open file outlives its name.
+#[cfg(feature = "checkout")]
+fn idle_pools(path: &Path) -> std::io::Result<Vec<std::fs::File>> {
+    let in_use = |p: &Path| std::io::Error::other(format!("Relax pool in use: {} is locked", p.display()));
+    let lock = |p: &Path, f: std::fs::File| match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(in_use(p)),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    };
+    if path.ancestors().any(crate::jitcache::pool_dir) { return Err(std::io::Error::other("inside a Relax pool")); }
+    let mut held = Vec::new();
+    if !std::fs::symlink_metadata(path)?.is_dir() { return Ok(held); }
+    let mut stack = vec![(path.to_path_buf(), false)];
+    while let Some((d, in_pool)) = stack.pop() {
+        // the lock first, what it guards after: a pool no run pinned yet has none, and gets one.
+        // Never follow symlinks when checking or opening selector.lock.
+        let meta = |n: &str| d.join(n).symlink_metadata().ok();
+        let lock_meta = meta("selector.lock");
+        if lock_meta.as_ref().is_some_and(|m| !m.is_file()) {
+            return Err(std::io::Error::other(format!("Relax pool lock is not a regular file: {}", d.join("selector.lock").display())));
+        }
+        let pool_here = lock_meta.as_ref().is_some_and(|m| m.is_file())
+            || (in_pool && (meta("selector.bin").is_some_and(|m| m.is_file())
+                || ["packs", "indices", "leases", "staging"].into_iter().any(|n| meta(n).is_some_and(|m| m.is_dir()))));
+        if pool_here {
+            let p = d.join("selector.lock");
+            let mut opts = std::fs::File::options();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            held.push(lock(&p, opts.open(&p)?)?);
+        }
+        let in_pool = in_pool || pool_here;
+        // the locks of live processes: a pool's readers, stages and slab writers, and a build's runs
+        let (leases, live) = (d.ends_with("leases"), d.ends_with("cache/live"));
+        let stage = d.parent().is_some_and(|p| p.ends_with("staging"));
+        for entry in std::fs::read_dir(&d)? {
+            let (entry, p) = entry.map(|e| { let p = e.path(); (e, p) })?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let in_pool = in_pool || crate::jitcache::pool_dir(&p);
+                stack.push((p, in_pool));
+            } else if kind.is_file() {
+                let slab_lock = in_pool && entry.file_name() == "slabs.lock";
+                if live || slab_lock || (in_pool && (leases || (stage && entry.file_name() == "owner"))) {
+                    match std::fs::File::open(&p) {
+                        Ok(f) => {
+                            let f = lock(&p, f)?;
+                            if live || slab_lock { held.push(f); }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// Deletes what is in the trash: what it freed (what could not go stays for the next time). What
+/// is there was checked as it was moved in, and no run finds a pool by its path there.
 pub fn empty_trash(work: &Path) -> u64 {
     let mut freed = 0;
     for p in children(&trash(work)) {
         let bytes = dir_size(&p).0;
-        match remove(&p) {
+        match delete(&p) {
             Ok(()) => freed += bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("devhub disk: {}: {e}", p.display()),
@@ -866,6 +963,10 @@ pub fn empty_trash_soon(work: &Path) {
 /// Deletes exactly `p` (a directory tree or one file); never follows a symlink out.
 pub fn remove(p: &Path) -> std::io::Result<()> {
     check_disposable(p)?;
+    delete(p)
+}
+
+fn delete(p: &Path) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(p)?;
     if m.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
 }
@@ -989,7 +1090,7 @@ impl Guard {
             (f, w)
         };
         if warn_cross && !floor_cross {
-            self.emit(Sev::Warn, format!("disk_warn: {} has {:.0} GB free, {:.0} GB under the {:.0} GB its JIT keeps free (1/{JIT_FREE_SHARE} of the disk, at most {JIT_FREE_MAX_GB} GB): the JIT cannot hold its floor, or something else fills the disk",
+            self.emit(Sev::Warn, format!("disk_warn: {} has {:.0} GB free, {:.0} GB under the {:.0} GB its Relax Compiler keeps free (1/{JIT_FREE_SHARE} of the disk, at most {JIT_FREE_MAX_GB} GB): Relax cannot hold its floor, or something else fills the disk",
                 self.machine, gb(free), gb(warn) + WARN_MARGIN_GB - gb(free), gb(warn) + WARN_MARGIN_GB));
         }
         if free < self.floor() {
@@ -1195,6 +1296,76 @@ mod tests {
         fs::remove_dir_all(work).unwrap();
     }
 
+    /// A native lane's idle pool goes with its dirs, both or neither; one with a live reader,
+    /// stage, publisher or run stays, and so does a shared cache's pool, idle or not.
+    #[cfg(all(unix, feature = "checkout"))]
+    #[test]
+    fn a_native_lanes_pool_goes_only_once_no_process_uses_it() {
+        use std::fs;
+        let work = std::env::temp_dir().join(format!("devhub-pool-lane-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let (root, target) = (work.join("native/a"), work.join("native-target/a"));
+        let pool_at = |target: &Path| target.join("relax/cache/code").join("a".repeat(64)).join("open");
+        let pool = pool_at(&target);
+        let locks = [pool.join("selector.lock"), pool.join("leases/1-1.lease"), pool.join("staging/1-1/owner"), pool.join("slabs/slabs.lock"), target.join("relax/cache/live/0000000000000001")];
+        fs::create_dir_all(pool_at(&root.join("target")).join("packs")).unwrap();
+        fs::create_dir_all(pool.join("packs")).unwrap();
+        fs::write(pool.join("packs/00000000000000000000000000000001.pack"), b"cold").unwrap();
+        for p in &locks {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"").unwrap();
+        }
+        for p in &locks {
+            let user = fs::File::open(p).unwrap();
+            user.lock_shared().unwrap();
+            let why = native_to_trash(&work, "a").unwrap_err();
+            assert!(why.contains("in use") && why.contains(&*p.to_string_lossy()), "{why}");
+            assert!(root.exists() && pool.exists(), "refused for {}, neither dir moves", p.display());
+        }
+        assert!(to_trash(&work, &target).is_err() && remove(&target).is_err(), "the general path never takes a pool, idle or not");
+        assert!(native_to_trash(&work, "../a").is_err());
+        native_to_trash(&work, "a").unwrap();
+        assert!(!root.exists() && !target.exists());
+        assert!(empty_trash(&work) > 0);
+        assert_eq!(fs::read_dir(trash(&work)).unwrap().count(), 0, "a retired pool leaves the trash too");
+        native_to_trash(&work, "a").unwrap();
+        for shared in ["ci-target", "dev/run-home/target/0a1b2c3d", "target/x"] {
+            let shared = work.join(shared);
+            fs::create_dir_all(pool_at(&shared).join("packs")).unwrap();
+            assert!(to_trash(&work, &shared).is_err() && shared.exists());
+        }
+        // Standalone pool outside cache/code (detected solely via selector.lock) still checks leases.
+        let standalone = work.join("native/b/custom-pool");
+        fs::create_dir_all(standalone.join("leases")).unwrap();
+        fs::write(standalone.join("selector.lock"), b"").unwrap();
+        let lease = standalone.join("leases/1-1.lease");
+        fs::write(&lease, b"").unwrap();
+        {
+            let user = fs::File::open(&lease).unwrap();
+            user.lock_shared().unwrap();
+            let why = native_to_trash(&work, "b").unwrap_err();
+            assert!(why.contains("in use") && why.contains(&*lease.to_string_lossy()), "{why}");
+            assert!(standalone.exists());
+        }
+        native_to_trash(&work, "b").unwrap();
+        assert!(!work.join("native/b").exists());
+        // Symlinked selector.lock (dangling or targeting an outside file) is refused without creating or locking outside.
+        let outside_missing = work.join("outside-missing.lock");
+        let sym_dangling = work.join("native/c/custom-pool");
+        fs::create_dir_all(&sym_dangling).unwrap();
+        std::os::unix::fs::symlink(&outside_missing, sym_dangling.join("selector.lock")).unwrap();
+        assert!(native_to_trash(&work, "c").is_err());
+        assert!(!outside_missing.exists(), "dangling selector.lock symlink must never create outside file");
+        let outside_real = work.join("outside-real.lock");
+        fs::write(&outside_real, b"").unwrap();
+        let sym_real = work.join("native/d/custom-pool");
+        fs::create_dir_all(&sym_real).unwrap();
+        std::os::unix::fs::symlink(&outside_real, sym_real.join("selector.lock")).unwrap();
+        assert!(native_to_trash(&work, "d").is_err());
+        assert!(sym_real.exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
     fn item(cat: Cat, path: &str, gbs: u64, mtime: u64, step: Option<u8>) -> Item {
         Item { cat, path: PathBuf::from(path), bytes: gbs << 30, mtime, step, user_data: false, note: String::new(), build: None, units: None }
     }
@@ -1295,7 +1466,7 @@ mod tests {
         assert!(!dev.join("lane-jit/gone").exists());
         // a lane whose build holds its lock keeps its tree
         let build = lane_jit_hold(&dev, "building", &ok, &|| {}).unwrap();
-        assert_eq!(item_lock(&dev, &at("lane-jit/building")).unwrap_err(), "a lease of lane building builds its JIT in it");
+        assert_eq!(item_lock(&dev, &at("lane-jit/building")).unwrap_err(), "a lease of lane building builds its Relax Compiler in it");
         drop(build);
         // a build that starts mid-reclaim waits behind it and finds the tree gone: a cold start
         let reclaim = item_lock(&dev, &at("lane-jit/starts")).unwrap().unwrap();

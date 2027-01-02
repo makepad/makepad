@@ -7,6 +7,8 @@
 //! back by `view_shift`, relative to the original glyph rectangle; clipping
 //! crops glyphs without moving or stretching their atlas/curve coordinates.
 
+#![cfg_attr(relax, relax(hot))]
+
 use {
     crate::{
         cx_2d::Cx2d,
@@ -37,12 +39,14 @@ use {
         turtle::*,
         turtle::{Align, Walk},
     },
+    makepad_font_core::font_files,
     unicode_segmentation::UnicodeSegmentation,
     std::{
         cell::{Cell, RefCell},
         collections::hash_map::DefaultHasher,
         hash::{Hash, Hasher},
         rc::Rc,
+        task::Poll,
     },
 };
 
@@ -148,6 +152,7 @@ script_mod! {
             self.t_min = (self.atlas_min + offset) / atlas_size
             self.t_max = (self.atlas_max + offset) / atlas_size
             self.t = mix(self.t_min, self.t_max, p)
+            self.set_device_uvs()
         }
 
         // Snap after layout, scrolling and translation. A scaled stand-in or
@@ -239,33 +244,6 @@ script_mod! {
             return self.field_coverage(scale, p, color, 3.0, self.t_min + half_texel, self.t_max - half_texel)
         }
 
-        sample_text_pixel: fn() {
-            if self.texture_index < -1.5 {
-                let c = self.get_color()
-                return self.native_coverage(self.t.xy, c) * vec4(c.rgb * c.a, c.a)
-            }
-            if self.texture_index < -0.5 {
-                return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
-            }
-            if self.texture_index > 2.5 {
-                return self.sample_slug_pixel()
-            }
-            if self.texture_index > 0.5 && self.texture_index < 1.5 {
-                let tex_size = self.color_texture.size()
-                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
-                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
-                let c = self.color_texture.sample(p)
-                return vec4(c.rgb * c.a, c.a)
-            }
-            let size = self.grayscale_texture.size()
-            let scale = (length(dFdx(self.t) * size) + length(dFdy(self.t) * size)) * 0.5
-            let half_texel = vec2(0.5) / size
-            let plane = if self.texture_index < 0.5 {self.atlas_plane} else {3.0}
-            let c = self.get_color()
-            let s = self.field_coverage(scale, self.t, c, plane, self.t_min + half_texel, self.t_max - half_texel)
-            return s * vec4(c.rgb * c.a, c.a)
-        }
-
         pixel: fn() {
             return self.sample_text_pixel()
         }
@@ -312,6 +290,103 @@ pub(crate) mod platform_text_override {
 
                 sample_slug_pixel: fn() {
                     return vec4(0.0, 0.0, 0.0, 0.0)
+                }
+
+                // What every pixel of the glyph shares, worked out at its corners. The UVs its
+                // samples stay within, as (min, max).
+                sample_box: varying(vec4f)
+                // The weight of each atlas channel.
+                channel: varying(vec4f)
+                // The same bounds for the averaged samples. A copy that only one block reads takes no
+                // register in the others.
+                wide_box: varying(vec4f)
+                wide_channel: varying(vec4f)
+                // `t`, then the field and the coverage at the edge.
+                sample_at: varying(vec4f)
+                // The contrast curve: the slope of `r`, then `r * (y + r * (z + r * w))`.
+                curve: varying(vec4f)
+                // The weights of the luma and of the coverage in the contrast, and whether the
+                // glyph is a color bitmap.
+                weights: varying(vec4f)
+                // Field units to coverage at one atlas texel per pixel, zero for a bitmap.
+                gain: varying(float)
+
+                set_device_uvs: fn() {
+                    let kind = self.texture_index
+                    let native = if kind < -1.5 {1.0} else {0.0}
+                    let bitmap = if abs(kind - 1.0) < 0.5 {1.0} else {0.0}
+                    let field = if abs(kind - 1.0) < 1.5 {1.0 - bitmap} else {0.0}
+                    let half_texel = vec2(0.5) / self.grayscale_texture.size()
+                    let bounds = vec4(self.t_min + half_texel, self.t_max - half_texel)
+                    // A multi-channel glyph keeps its plain distance field in alpha.
+                    let plane = if kind > 0.5 {3.0} else {self.atlas_plane}
+                    let edge = 1.0 - self.cutoff
+                    self.sample_box = bounds
+                    // A color bitmap covers its texel whole. An outline or a glyph still to come
+                    // has no coverage at all.
+                    self.channel = max(vec4(1.0) - abs(vec4(plane) - vec4(0.0, 1.0, 2.0, 3.0)), vec4(0.0)) * (field + native)
+                    self.wide_box = bounds
+                    self.wide_channel = self.channel
+                    self.sample_at = vec4(self.t, field * edge, field * 0.5 + bitmap)
+                    // Smoothstep over the faintest coverage of a field, `r * (1 - r)` of a bitmap.
+                    self.curve = vec4(12.5, 0.0, 3.0, -2.0) + vec4(-11.5, 1.0, -4.0, 2.0) * native
+                    self.weights = vec4(self.sdf_luma_bias * (field + native * 12.0), native * 1.25, bitmap, edge)
+                    self.gain = field * self.radius * self.sdf_sharpness
+                }
+
+                // One channel of the atlas for the averaged samples, as two halves still to add.
+                halves: fn(p: vec2) -> vec2 {
+                    let one = self.grayscale_texture.sample(p) * self.wide_channel
+                    return one.xy + one.zw
+                }
+
+                // The same pixel as the general version, in few and wide instructions. The texture
+                // slots all hold the one atlas, so every kind of glyph samples the first.
+                sample_text_pixel: fn() {
+                    // Texels become coverage as `texel * k + bias`; a bitmap stays as it is.
+                    var k = 1.0
+                    // The offset of the sample every glyph takes, the coverage of the others, and
+                    // the share of each.
+                    var u = vec2(0.0)
+                    var a = 0.0
+                    var share = 1.0
+                    if self.gain > 0.0 {
+                        let d = vec4(dFdx(self.t), dFdy(self.t))
+                        let texels = d * self.grayscale_texture.size().xyxy
+                        let square = texels * texels
+                        let sum = square.xz + square.yw
+                        let scale = (sqrt(sum.x) + sqrt(sum.y)) * 0.5
+                        k = self.gain / max(scale, 0.0001)
+                        if scale > 1.25 {
+                            // Four rotated grid samples, each integrated over half a pixel.
+                            k = k * 2.0
+                            share = 0.25
+                            u = d.xy * 0.375 + d.zw * 0.125
+                            let v = d.zw * 0.375 - d.xy * 0.125
+                            let p = clamp(self.t + v, self.wide_box.xy, self.wide_box.zw)
+                            let q = clamp(self.t.xyxy - vec4(u, v), self.wide_box.xyxy, self.wide_box.zwzw)
+                            let f0 = self.halves(p)
+                            let f1 = self.halves(q.xy)
+                            let f2 = self.halves(q.zw)
+                            let field = vec3(f0.x, f1.x, f2.x) + vec3(f0.y, f1.y, f2.y)
+                            let cover = clamp(field * k + vec3(0.5 - self.weights.w * k), vec3(0.0), vec3(1.0))
+                            a = cover.x + cover.y + cover.z
+                        }
+                    }
+                    let p = clamp(self.sample_at.xy + u, self.sample_box.xy, self.sample_box.zw)
+                    let s = self.grayscale_texture.sample(p)
+                    let one = s * self.channel
+                    let pair = one.xy + one.zw
+                    a = (a + clamp((pair.x + pair.y) * k + (self.sample_at.w - self.sample_at.z * k), 0.0, 1.0)) * share
+
+                    let c = if self.weights.z > 0.0 {s} else {self.get_color()}
+                    let weighed = c.rgb * vec3(0.299, 0.587, 0.114)
+                    let sums = vec2(weighed.x, weighed.z) + vec2(weighed.y, -0.5)
+                    let luma = (sums.x + sums.y) * self.weights.x
+                    let r = clamp(a * self.curve.x, 0.0, 1.0)
+                    let bend = r * (self.curve.y + r * (self.curve.z + r * self.curve.w))
+                    a = clamp(a + bend * (luma + (a - 0.5) * self.weights.y), 0.0, 1.0)
+                    return vec4(c.rgb * c.a, c.a) * a
                 }
             }
         }
@@ -377,6 +452,36 @@ pub(crate) mod platform_text_override {
                         1.
                     )
                     self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+                }
+
+                // The general version needs nothing beyond `t`, `t_min` and `t_max`.
+                set_device_uvs: fn() {}
+
+                sample_text_pixel: fn() {
+                    if self.texture_index < -1.5 {
+                        let c = self.get_color()
+                        return self.native_coverage(self.t.xy, c) * vec4(c.rgb * c.a, c.a)
+                    }
+                    if self.texture_index < -0.5 {
+                        return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
+                    }
+                    if self.texture_index > 2.5 {
+                        return self.sample_slug_pixel()
+                    }
+                    if self.texture_index > 0.5 && self.texture_index < 1.5 {
+                        let tex_size = self.color_texture.size()
+                        let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
+                        let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
+                        let c = self.color_texture.sample(p)
+                        return vec4(c.rgb * c.a, c.a)
+                    }
+                    let size = self.grayscale_texture.size()
+                    let scale = (length(dFdx(self.t) * size) + length(dFdy(self.t) * size)) * 0.5
+                    let half_texel = vec2(0.5) / size
+                    let plane = if self.texture_index < 0.5 {self.atlas_plane} else {3.0}
+                    let c = self.get_color()
+                    let s = self.field_coverage(scale, self.t, c, plane, self.t_min + half_texel, self.t_max - half_texel)
+                    return s * vec4(c.rgb * c.a, c.a)
                 }
 
                 sample_slug_pixel: fn() {
@@ -1429,6 +1534,7 @@ impl DrawText {
             cx.turtle_mut().move_to(dvec2(end_x, end_y));
             self.extend_area = saved_extend_area;
             self.flush_slug_textures_if_allowed(cx);
+            note_glyph_uses(cx);
         } else {
             // ── SINGLE-WALK path (single-row text, reuse mode, or Linux/Win) ──
             // A wrapped run's rows share one batch, so the whole run drops to center its first
@@ -1916,6 +2022,8 @@ impl DrawText {
     }
 
     pub(crate) fn update_draw_vars(&mut self, cx: &mut Cx2d) {
+        // The uniforms below are written by position, which the compile would fill over.
+        self.draw_vars.ensure_shader_ready(cx.cx.cx);
         self.draw_vars.append_group_id = cx.draw_call_group_content().0;
         let fonts = cx.fonts.borrow();
         let rasterizer = fonts.rasterizer().borrow();
@@ -1940,7 +2048,7 @@ impl DrawText {
             ];
 
             self.draw_vars
-                .set_uniform(cx.cx, live_id!(slug_viewport_px), &viewport_px);
+                .set_uniform(cx.cx, id!(slug_viewport_px), &viewport_px);
         }
         drop(rasterizer);
         drop(fonts);
@@ -2254,7 +2362,7 @@ impl DrawText {
     /// for fade-in animation effects.
     pub fn set_total_chars(&mut self, cx: &mut Cx, total: f32) {
         self.draw_vars
-            .set_instance_on_area(cx, live_id!(total_chars), &[total]);
+            .set_instance_on_area(cx, id!(total_chars), &[total]);
     }
 
     /// What this text drew (hit-tests and widget queries read it).
@@ -2284,7 +2392,7 @@ impl DrawText {
     pub fn get_aa_pad_px(&self, cx: &mut Cx) -> f32 {
         let mut value = [0.0];
         self.draw_vars
-            .get_uniform(cx, live_id!(aa_pad_px), &mut value);
+            .get_uniform(cx, id!(aa_pad_px), &mut value);
         value[0]
     }
 }
@@ -2333,6 +2441,10 @@ pub struct FontMember {
     pub system: String,
     #[live]
     pub italic: bool,
+    /// Look the `system` font up when text of this family is first drawn, instead of as soon as
+    /// the family is applied: for a style most text never uses.
+    #[live]
+    pub on_demand: bool,
 }
 
 #[derive(Debug, Clone, Script)]
@@ -2533,7 +2645,18 @@ impl FontFamily {
             }
 
             if !fonts.is_font_known(font_id) {
-                let font_data = cx.get_resource_font_bytes_by_path(&member.resource_path);
+                let font_data = if member.lazy.is_some() && font_files::OPENING_READS_THE_FILE {
+                    match system_faces::open_file(cx, &member.resource_path) {
+                        Poll::Ready(data) => data,
+                        // Counted: the family is defined again on the redraw the file brings.
+                        Poll::Pending => {
+                            expected_member_count += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    font_files::open(&member.resource_path).ok()
+                }.or_else(|| cx.get_resource_font_bytes_by_path(&member.resource_path));
                 crate::trace!(
                     "font",
                     "family={:?} member={} path={:?} bytes={:?}",
@@ -2565,7 +2688,7 @@ impl FontFamily {
                         .find(|res| res.abs_path == member.resource_path)
                         .and_then(|res| res.dependency_path.as_deref())
                     {
-                        makepad_font_core::font_files::provide(logical_path, data.clone());
+                        font_files::provide(logical_path, data.clone());
                     }
                     if let Some(family) = member.lazy {
                         log!("lazy font family loaded: {:?} ({}, {} bytes)", family, member.id, data.len());
@@ -2713,6 +2836,7 @@ impl FontFamily {
         // Every emoji-presentation range and U+FE0F sit at U+231A or above, the keycap mark U+20E3
         // aside: other text (Latin with accents, say) skips the grapheme scan, which runs on each
         // layout until the emoji face has been asked for; under a `System` set on each, the OS asked first.
+        self.request_text_face_for_symbols(cx, &fonts, id, requested, text);
         let settled = requested && !cx.font_set().prefers_system_fonts() && !fonts.borrow().is_font_family_loading(id);
         if settled || !text.chars().any(|c| c >= '\u{231A}' || c == '\u{20E3}') {
             return (fonts, false);
@@ -2733,6 +2857,30 @@ impl FontFamily {
         let font_id = font_member_font_id(member);
         let pending = os_pending || (!fonts.borrow().is_font_known(font_id) && !fonts.borrow().is_font_unavailable(font_id));
         (fonts, pending)
+    }
+
+    /// Asks for the CJK face when `text` has a plain symbol (U+261D) that only it and the emoji face
+    /// draw, and the emoji face is in the family or about to be: the symbol then misses no glyph,
+    /// so nothing else asks, and it would draw in colour until some other text opened the CJK face.
+    fn request_text_face_for_symbols(&self, cx: &mut Cx, fonts: &Rc<RefCell<Fonts>>, id: FontFamilyId, emoji_requested: bool, text: &str) {
+        let in_both = |ch: char| ch >= '\u{203C}' && LazyFontFamily::Cjk.contains(ch) && LazyFontFamily::Emoji.contains(ch);
+        if !text.chars().any(in_both) || fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Cjk) {
+            return;
+        }
+        if !emoji_requested && !text.graphemes(true).any(needs_emoji_presentation) {
+            return;
+        }
+        let emoji = self.members.iter().find(|m| m.lazy == Some(LazyFontFamily::Emoji)).map(font_member_font_id);
+        let family = fonts.borrow_mut().get_or_load_font_family(id);
+        let symbols: String = text.graphemes(true)
+            .filter(|cluster| !needs_emoji_presentation(cluster))
+            .flat_map(str::chars)
+            .filter(|&ch| in_both(ch) && !family.fonts().iter().any(|font| Some(font.id()) != emoji
+                && font.with_ttf_parser_face(|face| face.glyph_index(ch).is_some())))
+            .collect();
+        if !symbols.is_empty() && fonts.borrow_mut().take_lazy_font_request(id, LazyFontFamily::Cjk, &symbols) {
+            self.ensure_fonts_loaded(cx);
+        }
     }
 
     /// Whether a lazy face was asked for (and, where the bytes are at hand,
@@ -2963,7 +3111,9 @@ impl ScriptHook for FontFamily {
                 let key = SystemFaceKey::new(&member.system, member.weight, member.italic);
                 // Looked up from now on, in the background: by the first
                 // frame the answer is usually in (and taken in there).
-                system_faces::start_lookup(vm.cx_mut(), &key);
+                if !member.on_demand {
+                    system_faces::start_lookup(vm.cx_mut(), &key);
+                }
                 members.push(FontMemberDef {
                     preloaded: None,
                     handle: None,
@@ -3037,7 +3187,7 @@ mod tests {
         turtle::{FitBound, Layout, Size, Walk},
     };
     use std::rc::Rc;
-    use crate::makepad_platform::{live_id, vec4, LiveId, ScriptVmCx};
+    use crate::makepad_platform::{id, vec4, LiveId, ScriptVmCx};
 
     #[test]
     fn draw_text_size_stays_16_byte_aligned() {
@@ -3345,6 +3495,48 @@ mod tests {
         assert_eq!((after_pad, before_pad), (1.0, 1.0), "the default aa_pad_px pads both");
     }
 
+    /// The glyphs of a wrapped run go to the list that drew it, not to the next run's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wrapped_run_leaves_its_glyphs_with_its_own_list() {
+        use crate::{draw_list_2d::{DrawList2d, DrawListExt}, makepad_platform::DrawPass};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            DrawText::script_new_with_default(vm)
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources/IBMPlexSans-Text.ttf");
+        draw.text_style.font_family = FontFamily {
+            id: LiveId(0xD7A2),
+            members: Rc::from([FontMemberDef {
+                resource_path: path.to_string_lossy().into_owned(),
+                id: "IBMPlexSans-Text.ttf".into(),
+                ..Default::default()
+            }]),
+            diagnostic_role: "regular".into(),
+            diagnostic_set: "test".into(),
+            loaded_fonts_generation: Default::default(),
+        };
+        draw.text_style.font_size = 12.0;
+        let size = dvec2(60.0, 200.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut cx_draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut cx_draw);
+        cx.begin_pass(&pass, None);
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout { flow: crate::turtle::Flow::right_wrap(), ..Default::default() });
+        let mut rows = 0;
+        draw.draw_walk_resumable_with(&mut cx, "wrapped over several rows", |_, _, _| rows += 1);
+        assert!(rows > 1, "the run wraps");
+        assert!(!cx.draw_lists[list.id()].glyph_uses.is_empty(), "the list does not know its glyphs");
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    }
+
     #[test]
     fn draw_text_color_is_visible_through_instance_slice() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -3354,7 +3546,7 @@ mod tests {
             draw_text.color = vec4(0.11, 0.22, 0.33, 0.44);
 
             let packed =
-                vm.with_cx_mut(|cx| read_instance(&draw_text.draw_vars, cx, live_id!(color)));
+                vm.with_cx_mut(|cx| read_instance(&draw_text.draw_vars, cx, id!(color)));
 
             assert_eq!(packed, [0.11, 0.22, 0.33, 0.44]);
         });
@@ -3550,6 +3742,53 @@ mod lazy_policy_tests {
             let second = layout(&mut cx, &draw, text);
             assert_eq!(faces(&second), expected, "{text:?}");
             assert_eq!(state(&fonts.borrow()), after_first, "{text:?}: the second layout asks for nothing more");
+        }
+    }
+
+    /// A plain symbol both lazy faces draw keeps the text face when the emoji face came first, and
+    /// one the eager face covers opens no CJK face.
+    #[test]
+    fn a_plain_symbol_draws_from_the_text_face_after_an_emoji() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        for symbol in ["\u{261D}", "\u{24C2}"] {
+            // A family of its own: nothing asked for yet.
+            let mut members = international(FontRole::Regular, false).members.to_vec();
+            members[0].asc += symbol.chars().next().unwrap() as u32 as f32 * 1e-6;
+            draw.text_style.font_family = family(members);
+            let id = draw.text_style.font_family_id();
+            let [lxgw, emoji] = [1, 2].map(|i| font_member_font_id(&draw.text_style.font_family.members[i]));
+            let face = |laidout: &LaidoutText| laidout.rows[0].glyphs[0].font.id();
+            assert_eq!(face(&layout(&mut cx, &draw, "\u{1F600}")), emoji);
+            layout(&mut cx, &draw, "\u{2122} \u{2192}");
+            assert!(!fonts(&mut cx).borrow().lazy_font_is_requested(id, LazyFontFamily::Cjk), "the text face has these");
+            for _ in 0..2 {
+                assert_eq!(face(&layout(&mut cx, &draw, symbol)), lxgw, "{symbol:?}");
+            }
+        }
+    }
+
+    /// A system font marked `on_demand` is looked up by the first text of its family, not by the apply.
+    #[test]
+    fn an_on_demand_system_font_is_looked_up_when_its_family_draws() {
+        use crate::{makepad_platform::{makepad_script::script_eval, *}, text::system_faces::lookups_started};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            DrawText::script_new(vm)
+        });
+        for on_demand in [false, true] {
+            let before = lookups_started(&mut cx);
+            draw.text_style.font_family = cx.with_vm(|vm| {
+                let value = script_eval!(vm, {
+                    use mod.text.*
+                    FontFamily{face := FontMember{system: "MakepadNoSuchFace" italic: #(on_demand) on_demand: #(on_demand)}}
+                });
+                FontFamily::script_from_value(vm, value)
+            });
+            assert_eq!(lookups_started(&mut cx) - before, usize::from(!on_demand), "on_demand: {on_demand}");
+            layout(&mut cx, &draw, "a");
+            assert_eq!(lookups_started(&mut cx) - before, 1, "on_demand: {on_demand}");
         }
     }
 

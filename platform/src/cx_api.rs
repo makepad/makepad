@@ -1388,6 +1388,11 @@ impl Cx {
         self.gpu_info.prefer_sdf_text
     }
 
+    /// Whether multi-pass backdrop blur pyramids should run on the active GPU.
+    pub fn supports_backdrop_blur(&self) -> bool {
+        self.gpu_info.backdrop_blur
+    }
+
     /// The device's answer for sampled 3D textures, or None when there is no native graphics session.
     pub fn sampled_volume_support(&self) -> Option<Result<(), &'static str>> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1794,14 +1799,26 @@ impl Cx {
         self.platform_ops.push_back(CxOsOp::XrDiscoverAnchor(id));
     }
 
+    /// Whether the log says why the app ended: always where something reads it to tell (a run for
+    /// a test or an agent, a `devhub show`, a window manager's client), else with the trace topic
+    /// `hal` on. A person who just quit an app needs no line about it.
+    pub(crate) fn log_says_ends() -> bool {
+        crate::makepad_error_log::trace_enabled("hal")
+            || crate::remote::requested()
+            || crate::app_open::shown_for_person()
+            || std::env::var_os("MAKEPAD_WM_SOCKET").is_some()
+    }
+
     /// Ends the app; the log names the caller (an end the person did not ask for is then the
-    /// app's, 11-06).
+    /// app's, 11-06) where it says ends ([`Self::log_says_ends`]).
     #[track_caller]
     pub fn quit(&mut self) {
         if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
             return;
         }
-        crate::log!("the app quits: Cx::quit at {}", std::panic::Location::caller());
+        if Self::log_says_ends() {
+            crate::log!("the app quits: Cx::quit at {}", std::panic::Location::caller());
+        }
         crate::cx::relax_quit_started();
         self.platform_ops.push_back(CxOsOp::Quit);
     }
@@ -1835,7 +1852,9 @@ impl Cx {
             _ => false,
         };
         if !was_handled {
-            crate::log!("the app quits: asked ({reason:?}) at {}, and nothing kept it", std::panic::Location::caller());
+            if Self::log_says_ends() {
+                crate::log!("the app quits: asked ({reason:?}) at {}, and nothing kept it", std::panic::Location::caller());
+            }
             crate::cx::relax_quit_started();
             self.platform_ops.push_back(CxOsOp::Quit);
         }
@@ -2054,9 +2073,10 @@ impl Cx {
     /// Locks the screen to portrait or landscape, or with
     /// [`ScreenOrientation::Auto`] releases the lock. Honored on Android and
     /// iOS (on iOS 16+ the screen turns at once, before that at the next
-    /// device rotation); nothing elsewhere. A lock the app's manifest or
-    /// Info.plist does not allow is the app's own error. The latest request
-    /// of a frame wins.
+    /// device rotation); nothing elsewhere. Android 16 and later ignore it on
+    /// large screens (600 dp and wider: tablets, unfolded foldables). A lock
+    /// the app's manifest or Info.plist does not allow is the app's own error.
+    /// The latest request of a frame wins.
     pub fn set_screen_orientation(&mut self, orientation: ScreenOrientation) {
         if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
             return;
@@ -2904,53 +2924,39 @@ impl Cx {
     /// What a pass draws for: the XR pass or a pass under it, a window's, or none.
     pub fn pass_class(&self, draw_pass_id: DrawPassId) -> crate::pass_load::PassClass {
         use crate::pass_load::PassClass;
+        match self.pass_root(draw_pass_id) {
+            CxDrawPassParent::Xr => PassClass::Eyes,
+            CxDrawPassParent::Window(_) => PassClass::Desktop,
+            _ => PassClass::Offscreen,
+        }
+    }
+
+    /// What the end of a pass's parent chain belongs to: a window, a headset
+    /// or nothing. A post chain is as long as the host makes it; only a cycle,
+    /// longer than there are passes, reads as nothing.
+    fn pass_root(&self, draw_pass_id: DrawPassId) -> CxDrawPassParent {
         let mut id = draw_pass_id;
-        for _ in 0..64 {
-            match self.passes[id].parent {
-                CxDrawPassParent::Xr => return PassClass::Eyes,
-                CxDrawPassParent::Window(_) => return PassClass::Desktop,
-                CxDrawPassParent::DrawPass(next) => id = next,
-                CxDrawPassParent::None => break,
+        for _ in self.passes.id_iter() {
+            match &self.passes[id].parent {
+                CxDrawPassParent::DrawPass(next) => id = *next,
+                root => return root.clone(),
             }
         }
-        PassClass::Offscreen
+        CxDrawPassParent::None
     }
 
     pub fn get_pass_window_id(&self, draw_pass_id: DrawPassId) -> Option<WindowId> {
-        let mut pass_id_walk = draw_pass_id;
-        for _ in 0..25 {
-            match self.passes[pass_id_walk].parent {
-                CxDrawPassParent::Window(window_id) => return Some(window_id),
-                CxDrawPassParent::DrawPass(next_pass_id) => {
-                    pass_id_walk = next_pass_id;
-                }
-                _ => {
-                    break;
-                }
-            }
+        match self.pass_root(draw_pass_id) {
+            CxDrawPassParent::Window(window_id) => Some(window_id),
+            _ => None,
         }
-        None
     }
 
     pub fn get_delegated_dpi_factor(&mut self, draw_pass_id: DrawPassId) -> f64 {
-        let mut pass_id_walk = draw_pass_id;
-        for _ in 0..25 {
-            match self.passes[pass_id_walk].parent {
-                CxDrawPassParent::Window(window_id) => {
-                    if !self.windows[window_id].is_created {
-                        return 1.0;
-                    }
-                    return self.windows[window_id].window_geom.dpi_factor;
-                }
-                CxDrawPassParent::DrawPass(next_pass_id) => {
-                    pass_id_walk = next_pass_id;
-                }
-                _ => {
-                    break;
-                }
-            }
+        match self.get_pass_window_id(draw_pass_id) {
+            Some(window_id) if self.windows[window_id].is_created => self.windows[window_id].window_geom.dpi_factor,
+            _ => 1.0,
         }
-        1.0
     }
 
     /// A pass's rect in whole pixels. An area's rect comes from f32 instance data: 1080 px at
@@ -3378,6 +3384,12 @@ impl Cx {
                 connected: false,
             }));
         }
+    }
+
+    /// Remembers what has the key focus now, e.g., before a popup takes it. An `Area` kept instead
+    /// goes stale the next time its widget draws.
+    pub fn save_key_focus(&mut self) -> crate::event::SavedKeyFocus {
+        self.keyboard.save_key_focus()
     }
 
     /// Gives `focus_area` the key focus back, as the user's if `is_from_user`,

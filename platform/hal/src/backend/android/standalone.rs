@@ -5,6 +5,7 @@
 //! thread once the Activity exists (the APK's assets come from it).
 use super::jni::{end_process, when_activity, ACTIVITIES_DESTROYED, ACTIVITY_READY, PROCESS_START};
 use makepad_jni_sys::*;
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::Ordering;
 
@@ -22,6 +23,13 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn fflush(stream: *mut c_void) -> c_int;
+    /// bionic, since API 21: copies `message` for the crash report of an abort that follows
+    fn android_set_abort_message(message: *const c_char);
+}
+
+thread_local! {
+    /// This thread's last panic as the hook saw it, message and place: a caught payload has no place.
+    static LAST_PANIC: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
 const TAG: &std::ffi::CStr = c"makepad";
@@ -98,6 +106,8 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
     std::panic::set_hook(Box::new(|info| {
         log(&format!("panic: {info}"));
         log(&format!("{}", std::backtrace::Backtrace::force_capture()));
+        // `try_with`: a thread may panic while its thread-locals are being dropped
+        let _ = LAST_PANIC.try_with(|last| last.replace(CString::new(info.to_string().replace('\0', " ")).ok()));
     }));
     let class = ((**env).FindClass.unwrap())(env, c"dev/makepad/android/MakepadNative".as_ptr());
     if class.is_null() {
@@ -130,11 +140,19 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
                 Some(Err(error)) => log(&format!("APK assets: {error}")),
                 None => log("APK assets: no JNI environment for the app thread"),
             }
-            app();
+            // Without its app thread the Activity would stay up, frozen: end as a crash, which
+            // Android shows and reports with the panic's message.
+            if std::panic::catch_unwind(app).is_err() {
+                if let Some(message) = LAST_PANIC.take() {
+                    // SAFETY: `message` is NUL-terminated and outlives the call, which copies it
+                    unsafe { android_set_abort_message(message.as_ptr()) };
+                }
+                std::process::abort();
+            }
         });
         match run.map(|thread| thread.join()) {
             Ok(Ok(())) => {}
-            // the panic hook logged it
+            // a panic before the app started, which the panic hook logged
             Ok(Err(_)) => return,
             Err(error) => {
                 log(&format!("cannot start the app thread: {error}"));

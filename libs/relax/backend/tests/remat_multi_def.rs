@@ -19,8 +19,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(a, b, c): 24 values a+1..a+24 stay live across a branch on c that sets k = 3 on both paths;
@@ -28,8 +27,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> Func {
     let mut f = Func::new("remat_multi".into(), 0);
     let (a, b, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b, c];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b, c]);
+    f.set_rets([Cls::I]);
     let bl: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let ts: Vec<VReg> = (1..=24).map(|_| f.vreg(Cls::I)).collect();
     for (i, t) in ts.iter().enumerate() {
@@ -51,7 +50,7 @@ fn build() -> Func {
         push(&mut f, bl[3], Inst::IBin(IOp::Xor, u, n, acc, *t));
         acc = n;
     }
-    f.blocks[bl[3] as usize].term = Term::Ret(vec![acc]);
+    f.blocks[bl[3] as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }

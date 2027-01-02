@@ -49,7 +49,7 @@ pub(crate) fn gl_create_shader(cx: &mut JsContext<'_>, this: JsValue, args: &[Js
         if !matches!(shader_type, gl::VERTEX_SHADER | gl::FRAGMENT_SHADER) {
             ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::NULL);
         }
-        let id = ctx.alloc_res_id();
+        let id = ctx.reserve(ResKind::Shader);
         let obj = make_res_obj(vm, bindings, ResKind::Shader, ctx.id, id);
         ctx.shaders.insert(id, GlShader {
             shader_type, source: String::new(), compiled_source: String::new(), compiled_exts: 0,
@@ -60,11 +60,11 @@ pub(crate) fn gl_create_shader(cx: &mut JsContext<'_>, this: JsValue, args: &[Js
 }
 
 fn missing_shader_err(ctx: &crate::state::WebGlContext, id: u64) -> u32 {
-    if ctx.deleted_shaders.contains(&id) { gl::INVALID_VALUE } else { gl::INVALID_OPERATION }
+    if ctx.shaders.was_removed(&id) { gl::INVALID_VALUE } else { gl::INVALID_OPERATION }
 }
 
 fn missing_program_err(ctx: &crate::state::WebGlContext, id: u64) -> u32 {
-    if ctx.deleted_programs.contains(&id) { gl::INVALID_VALUE } else { gl::INVALID_OPERATION }
+    if ctx.programs.was_removed(&id) { gl::INVALID_VALUE } else { gl::INVALID_OPERATION }
 }
 
 fn is_shader_attached(ctx: &crate::state::WebGlContext, sid: u64) -> bool {
@@ -74,7 +74,6 @@ fn is_shader_attached(ctx: &crate::state::WebGlContext, sid: u64) -> bool {
 fn gc_shader_if_unattached(ctx: &mut crate::state::WebGlContext, sid: u64) {
     if ctx.shaders.get(&sid).is_some_and(|s| s.deleted) && !is_shader_attached(ctx, sid) {
         if let Some(pending) = ctx.shaders.remove(&sid).and_then(|s| s.pending) { ctx.device.cancel_webgl_compile(pending); }
-        ctx.deleted_shaders.insert(sid);
     }
 }
 
@@ -100,7 +99,6 @@ fn destroy_program(ctx: &mut crate::state::WebGlContext, pid: u64) {
     retire_executable(ctx, pid);
     if let Some(mut p) = ctx.programs.remove(&pid) {
         if let Some(pending) = p.pending.take() { ctx.device.cancel_webgl_compile(pending.compile); }
-        ctx.deleted_programs.insert(pid);
         if let Some(s) = p.vert_shader { gc_shader_if_unattached(ctx, s); }
         if let Some(s) = p.frag_shader { gc_shader_if_unattached(ctx, s); }
     }
@@ -595,7 +593,7 @@ pub(crate) fn gl_get_uniform_location(cx: &mut JsContext<'_>, this: JsValue, arg
             find_uniform_in_program(p, &name).map(|(idx, elem)| (p.link_gen, idx, elem))
         };
         let Some((link_gen, uniform_index, array_element)) = matched else { return Ok(JsValue::NULL); };
-        let loc_id = ctx.alloc_res_id();
+        let loc_id = ctx.reserve(ResKind::UniformLocation);
         ctx.uniform_locations.insert(loc_id, UniformLocMeta { program_id: pid, link_gen, uniform_index, array_element });
         Ok(JsValue::from_obj(make_res_obj(vm, bindings, ResKind::UniformLocation, ctx.id, loc_id)))
     })

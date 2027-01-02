@@ -4,6 +4,7 @@
 use super::*;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use super::index::Index;
+use crate::CachePadded;
 
 /// An interned list of `T` (u32-sized ids: TyId, DefId, or a trait object's (item, term,
 /// bound regions) triples): the arena position of its first word and, below 7, its word count
@@ -79,6 +80,13 @@ const _: () = {
     assert!(std::mem::offset_of!((DefId, TyId, u32), 2) == 8);
 };
 
+/// Whether two lists hold the same words. Most hold one to three: a loop costs less than the
+/// call a slice comparison makes.
+#[inline]
+pub(super) fn same_words(a: &[u32], b: &[u32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b)
+}
+
 /// Words per arena chunk; a list never crosses a chunk (chunks never move: `list` hands out
 /// slices into them), so a list holds at most LIST_CHUNK - 1 words.
 const LIST_CHUNK_BITS: u32 = 16;
@@ -97,8 +105,8 @@ const LONG: u32 = (1 << LEN_BITS) - 1;
 pub(super) struct Lists {
     pub(super) mapped: &'static [u32],
     chunks: Box<[AtomicPtr<u32>]>,
-    /// the next free position
-    end: AtomicU32,
+    /// the next free position, on a line of its own: every list read reads the fields above
+    end: CachePadded<AtomicU32>,
     /// the intern table: a slot is `hash << 32 | id`, so a probe reads a list's words only when
     /// the hash matches and a doubling reads no list at all. Its lock serialises position
     /// assignment and slot claims (slots are claimed in position order).
@@ -254,7 +262,7 @@ impl Lists {
             mapped: &[],
             chunks: (0..LIST_MAX_CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             // position 0 is never a list's (id 0 is the empty list)
-            end: AtomicU32::new(1),
+            end: CachePadded::new(AtomicU32::new(1)),
             index: Index::new(),
         }
     }
@@ -307,18 +315,26 @@ impl Lists {
         n > 0 && n <= self.mapped.len() - p
     }
 
+    /// The high half of the words' Fx hash as a slice (their count, then eight bytes at a time).
     #[inline]
     pub(super) fn hash_words(w: &[u32]) -> u32 {
         use std::hash::{Hash, Hasher};
         let mut hasher = crate::fxhash::FxHasher::default();
-        w.hash(&mut hasher);
+        let pair = |a: u32, b: u32| a.to_le() as u64 | (b.to_le() as u64) << 32;
+        // most lists hold one to three words: the slice's own steps, without its loop
+        match *w {
+            [a] => { hasher.write_usize(1); hasher.write_u32(a.to_le()); }
+            [a, b] => { hasher.write_usize(2); hasher.write_u64(pair(a, b)); }
+            [a, b, c] => { hasher.write_usize(3); hasher.write_u64(pair(a, b)); hasher.write_u32(c.to_le()); }
+            _ => w.hash(&mut hasher),
+        }
         // the high half: the high bits of the multiplicative hash mix best
         (hasher.finish() >> 32) as u32
     }
 
     #[inline]
     pub(super) fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
-        let s = self.index.find(h, |s| (s >> 32) as u32 == h && self.words(s as u32) == w)?;
+        let s = self.index.find(h, |s| (s >> 32) as u32 == h, |s| same_words(self.words(s as u32), w))?;
         Some(s as u32)
     }
 
@@ -328,7 +344,11 @@ impl Lists {
         if w.is_empty() {
             return 0;
         }
-        let h = Self::hash_words(w);
+        self.intern_hashed(Self::hash_words(w), w)
+    }
+
+    /// `intern` of words that are not empty, with their hash.
+    fn intern_hashed(&self, h: u32, w: &[u32]) -> u32 {
         if let Some(id) = self.find(h, w) {
             return id;
         }
@@ -477,6 +497,28 @@ impl Types {
             }
             return List(super::scratch::intern_list_hashed(self.instance_id, h, w), std::marker::PhantomData);
         }
-        List(self.lists.intern(w), std::marker::PhantomData)
+        List(self.intern_permanent_words(w), std::marker::PhantomData)
+    }
+
+    /// `Lists::intern` of words that name no scratch id, one or two of them asked in the
+    /// thread's `INTERNED` first.
+    #[inline]
+    fn intern_permanent_words(&self, w: &[u32]) -> u32 {
+        let words = match *w {
+            [a] => [a, 0],
+            [a, b] => [a, b],
+            _ => return self.lists.intern(w),
+        };
+        let (h, len) = (Lists::hash_words(w), w.len() as u32);
+        INTERNED.with(|c| {
+            let slot = &c.lists[(h >> (32 - INTERNED_BITS)) as usize];
+            let hit = slot.get();
+            if hit.types == self.instance_id && hit.words == words && hit.len == len {
+                return hit.id;
+            }
+            let id = self.lists.intern_hashed(h, w);
+            slot.set(InternedList { types: self.instance_id, words, len, id });
+            id
+        })
     }
 }

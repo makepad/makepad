@@ -3016,10 +3016,10 @@ impl Drop for PillNav {
 /// The folded pill's id, in the test tree and in `Opened`. Interned, so the
 /// tree prints the word a test looks the pill up by rather than a hash.
 fn menu_id() -> LiveId {
-    LiveId::from_str_with_lut("menu").unwrap_or(live_id!(menu))
+    LiveId::from_str_with_lut("menu").unwrap_or(id!(menu))
 }
 
-const MENU_PART_KEY: u64 = live_id!(menu).0 ^ LiveId::from_str("PillNavMenu").0.rotate_left(1);
+const MENU_PART_KEY: u64 = id!(menu).0 ^ LiveId::from_str("PillNavMenu").0.rotate_left(1);
 const PANEL_PART_TAG: u64 = LiveId::from_str("PillNavPanel").0.rotate_left(1);
 
 fn part_actions(enabled: bool) -> a11y_tree::Actions {
@@ -5024,12 +5024,12 @@ mod lock_tests {
         nav.set_items(
             &mut cx,
             vec![
-                PillNavItem::place(live_id!(overview), "Overview"),
-                PillNavItem::group(live_id!(build), "Build", vec![PillNavLink::new(live_id!(editor), "Editor")]),
+                PillNavItem::place(id!(overview), "Overview"),
+                PillNavItem::group(id!(build), "Build", vec![PillNavLink::new(id!(editor), "Editor")]),
             ],
         );
         target.draw(&mut cx, &old);
-        nav.open(&mut cx, live_id!(build));
+        nav.open(&mut cx, id!(build));
         target.draw(&mut cx, &old);
         assert!(nav.is_open());
         assert!(cx.sweep_lock_area().is_some(), "the open panel holds the pointer");

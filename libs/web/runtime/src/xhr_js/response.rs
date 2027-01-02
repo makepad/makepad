@@ -6,7 +6,7 @@ use crate::charset::{decode_text_with_fallback, from_label, meta_prescan, Charse
 use crate::js_host::{arg, internal, host_parts, with_host};
 use makepad_js::error::JsResult;
 use makepad_js::{JsContext, JsException, JsValue};
-use makepad_web_net::{MimeType, Url};
+use makepad_web_net::{Headers, MimeType, Url};
 use std::collections::BTreeMap;
 
 pub(super) struct Response {
@@ -26,7 +26,7 @@ pub(super) struct Response {
 }
 
 impl Response {
-    pub fn new(bytes: Vec<u8>, headers: Vec<(String, String)>, url: Url, status: u16, reason: Option<String>) -> Self {
+    pub fn new(bytes: Vec<u8>, headers: Headers, url: Url, status: u16, reason: Option<String>) -> Self {
         let mime = MimeType::extract_from_headers(&headers)
             .or_else(|| MimeType::parse("text/xml"))
             .expect("valid MIME type");
@@ -301,7 +301,7 @@ pub(super) fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue
                 h.documents.xml.insert(doc);
                 h.documents.xml_documents.insert(doc);
                 h.documents.types.insert(doc, essence);
-                if crate::dom_extra_js::parse_xml(&mut h.page.dom, &mut h.documents, doc, &text, max).is_err() {
+                if crate::dom_extra_js::parse_xml(&mut h.page.dom, &mut h.documents, &mut h.attrs, doc, &text, max).is_err() {
                     let freed = h.page.dom.descendants(doc).collect();
                     h.documents.prune(&freed);
                     h.detached_roots.remove(&doc);

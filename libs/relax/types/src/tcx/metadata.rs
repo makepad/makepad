@@ -9,7 +9,7 @@ use crate::codedb_types::{CandidateQuery, CandidateSet, CandidateUniverse, Gener
 use crate::conc::AppendVec;
 use crate::instance::Instance;
 use crate::next_solver::{dispatch::TraitDispatchEntry, ClausePolarity, Predicate, TraitRef};
-use crate::types::{scratch, ListElem};
+use crate::types::scratch;
 use relax_session::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 
@@ -178,6 +178,20 @@ impl Tcx {
         })
     }
 
+    /// The signature of `id`, which this program does not declare, if it was read before. A
+    /// publish asks: it waits for no lock and leaves an index of another epoch alone.
+    pub(super) fn stored_sig_ready(&self, prog: &Program, id: DefId) -> Option<Option<&FnSigT>> {
+        let Some(db) = &self.codedb else { return Some(None) };
+        let epoch = db.program_epoch(prog).ok()?;
+        let slot = {
+            let index = db.index.try_lock().ok()?;
+            if index.universe != Some(epoch) { return None; }
+            *index.signatures.get(&id)?
+        };
+        if db.universe() != epoch { return None; }
+        Some(Some(&db.signatures[slot]))
+    }
+
     pub fn try_type_of(&self, prog: &Program, id: DefId) -> Result<Option<TyId>, ReadError> {
         if let Some(db) = &self.codedb {
             if let Some(ty) = self.const_tys.fed_type(&id) { return Ok(Some(ty)); }
@@ -220,10 +234,10 @@ impl Tcx {
     }
 
     pub fn generic_provenance(&self, instance: &Instance) -> Result<Option<Arc<GenericProvenance>>, ReadError> {
-        if instance.args.iter().any(|a| a.is_scratch()) { return Err(ReadError::Corrupt); }
+        if instance.args.is_scratch() { return Err(ReadError::Corrupt); }
         let value = self.codedb.as_ref().ok_or(ReadError::Unavailable)?.read(|r| r.generic_provenance(&self.tys, instance))?;
         if let Some(p) = &value {
-            if p.canonical.args.iter().any(|a| a.is_scratch()) || p.selections.iter().any(|(tr, _)| tr.args.is_scratch())
+            if p.canonical.args.is_scratch() || p.selections.iter().any(|(tr, _)| tr.args.is_scratch())
                 || p.normalizations.iter().any(|n| Predicate::dummy(crate::next_solver::PredicateKind::NormalizesTo(*n)).has_scratch()) {
                 return Err(ReadError::Corrupt);
             }
@@ -233,7 +247,51 @@ impl Tcx {
 
     pub fn dependent_instances(&self, changed: DefId) -> Result<Arc<[Instance]>, ReadError> {
         let uses = self.codedb.as_ref().ok_or(ReadError::Unavailable)?.read(|r| r.dependent_instances(&self.tys, changed))?;
-        if uses.iter().any(|instance| instance.args.iter().any(|a| a.is_scratch())) { return Err(ReadError::Corrupt); }
+        if uses.iter().any(|instance| instance.args.is_scratch()) { return Err(ReadError::Corrupt); }
         Ok(uses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::variance::GenericIndices;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    struct Signatures(AtomicU64);
+
+    impl TypesCodeDbReader for Signatures {
+        type Definition = FrontDefinition;
+
+        fn universe(&self) -> CandidateUniverse { CandidateUniverse { root: [0; 32], declarations: self.0.load(SeqCst) } }
+        fn trait_header(&self, _: DefId) -> Result<(bool, GenericIndices), ReadError> { Err(ReadError::Unavailable) }
+        fn definition(&self, _: DefId) -> Result<Option<FrontDefinition>, ReadError> { Ok(None) }
+        fn type_of(&self, _: &Types, _: DefId) -> Result<Option<TyId>, ReadError> { Ok(None) }
+        fn fn_sig(&self, tys: &Types, _: DefId) -> Result<Option<Arc<FnSigT>>, ReadError> { Ok(Some(Arc::new(FnSigT::empty(tys.never)))) }
+        fn generic_provenance(&self, _: &Types, _: &Instance) -> Result<Option<Arc<GenericProvenance>>, ReadError> { Ok(None) }
+        fn dependent_instances(&self, _: &Types, _: DefId) -> Result<Arc<[Instance]>, ReadError> { Ok(Arc::from([])) }
+        fn candidates(&self, _: &Types, _: CandidateQuery) -> Result<Arc<[ImplCandidate]>, ReadError> { Ok(Arc::from([])) }
+    }
+
+    /// A probe that waited would hang here: this thread holds the lock.
+    #[test]
+    fn a_stored_signature_probe_neither_waits_nor_replaces_the_index() {
+        let prog = Program::new(&Arc::new(crate::Session::default()));
+        let mut tcx = Tcx::new();
+        let reader = Arc::new(Signatures(AtomicU64::new(1)));
+        tcx.attach_codedb(reader.clone());
+        let id = DefId(95);
+        let ready = || tcx.fn_sig_ready(&prog, id).map(|sig| sig.unwrap().ret);
+        assert_eq!(ready(), None, "nobody read it yet");
+        assert_eq!(tcx.fn_sig(&prog, id).unwrap().ret, tcx.tys.never);
+        assert_eq!(ready(), Some(tcx.tys.never));
+        let db = tcx.codedb.as_ref().unwrap();
+        let held = db.index.lock().unwrap();
+        assert_eq!(ready(), None, "the index is busy");
+        drop(held);
+        assert_eq!(ready(), Some(tcx.tys.never));
+        reader.0.store(2, SeqCst);
+        assert_eq!(ready(), None, "the index is of an older epoch");
+        assert_eq!(db.index.lock().unwrap().universe.unwrap().declarations, 1, "a probe must not replace the index");
     }
 }

@@ -4,12 +4,12 @@
 
 use crate::color::parse_color_with_current;
 use crate::css::{collect_element_props, CssRule};
-use crate::document::{GradientKind, GradientUnits, SvgGradient};
+use crate::document::{GradientKind, GradientUnits, SvgGradient, SvgIdMap};
 use crate::paint::GradientStop;
 use crate::transform::parse_transform;
 use crate::values::{parse_alpha, parse_len, parse_spread_method, SvgLen};
 use crate::xml::XmlArena;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn parse_grad_units(s: &str) -> Option<GradientUnits> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -135,7 +135,7 @@ pub fn sync_gradient_scalars(g: &mut SvgGradient) {
 }
 
 /// Multi-hop, cycle-safe resolution of `href` inheritance across all gradient attributes.
-pub fn resolve_all_gradient_hrefs(gradients: &mut HashMap<String, SvgGradient>) {
+pub fn resolve_all_gradient_hrefs(gradients: &mut SvgIdMap<SvgGradient>) {
     let snapshot = gradients.clone();
     for (self_id, g) in gradients.iter_mut() {
         let mut visited = HashSet::new();

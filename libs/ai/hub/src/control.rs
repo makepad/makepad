@@ -326,7 +326,7 @@ pub fn model_kind(domain: &str) -> &'static str {
         "speech" => "tts",
         "music" | "audio" | "beats" | "stems" | "notes" | "sections" => "music",
         "image" | "edit" | "inpaint" | "control" | "upscale" | "matte" | "depth" | "segment"
-        | "enhance" | "paint" | "garment" => "image",
+        | "enhance" | "paint" | "garment" | "face" => "image",
         "video" => "video",
         "mesh" | "splat" | "rig" | "motion" | "world" | "body" | "multiview" => "mesh",
         _ => "other",

@@ -13,6 +13,7 @@
 //! measures that once per boot, and guests get a GICv2 where the accesses are undefined at EL1.
 
 use super::hv_pal::{El2Port, Entry, GuestRam, Table, VECTOR_IRQ, VECTOR_SYNC};
+use super::pal_arm64::PageOwner;
 use super::{apple_aic, core_index, irq, mm_heap, mmu};
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
@@ -206,16 +207,19 @@ impl El2Port for AppleEl2Port {
 
     fn alloc_ram(self, len: u64) -> Option<GuestRam> {
         let bytes = usize::try_from(len).ok()?;
-        let pa = mm_heap::alloc_frames(mm_heap::order_for(bytes, mm_heap::PAGE))?;
+        let order = mm_heap::order_for(bytes, mm_heap::PAGE);
+        let pa = mm_heap::alloc_frames(order)?;
+        PageOwner::GuestVm.mapped(1 << order);
         let host_va = mmu::phys_to_virt(pa);
-        // SAFETY: the buddy allocator just handed out these frames, at least `len` bytes, and
-        // the direct map covers them.
-        unsafe { core::ptr::write_bytes(host_va as *mut u8, 0, bytes) };
+        // SAFETY: the buddy allocator just handed out these frames, at least `len` bytes.
+        unsafe { mm_heap::zero_frames(pa, bytes) };
         Some(GuestRam { pa, host_va, len })
     }
 
     fn free_ram(self, ram: GuestRam) {
-        mm_heap::free_frames(ram.pa, mm_heap::order_for(ram.len as usize, mm_heap::PAGE));
+        let order = mm_heap::order_for(ram.len as usize, mm_heap::PAGE);
+        mm_heap::free_frames(ram.pa, order);
+        PageOwner::GuestVm.freed(1 << order);
     }
 
     fn ram_read(self, ram: &GuestRam, offset: u64, dst: &mut [u8]) {
@@ -235,8 +239,8 @@ impl El2Port for AppleEl2Port {
         }
     }
 
-    fn clean_ram(self, ram: &GuestRam) {
-        mmu::dcache_clean_range(ram.host_va, ram.len as usize);
+    fn clean_ram(self, ram: &GuestRam, offset: u64, len: u64) {
+        mmu::dcache_clean_range(ram.host_va + offset, len as usize);
         mmu::icache_invalidate_all();
     }
 
@@ -312,6 +316,18 @@ impl El2Port for AppleEl2Port {
         if let Some(core) = kick.core.load(Ordering::SeqCst).checked_sub(1) {
             apple_aic::send_ipi_slot(core, irq::SGI_KICK);
         }
+    }
+
+    fn fence_tables(self) {
+        // SAFETY: a barrier. Table walkers of the inner shareable domain observe all stores
+        // before it ahead of any store after it.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    }
+
+    fn write_desc(self, entry: &mut u64, desc: u64) {
+        // SAFETY: an aligned entry, borrowed exclusively. Walkers can read it throughout, so the
+        // store may be neither split nor elided.
+        unsafe { core::ptr::write_volatile(entry, desc) };
     }
 
     fn replace_leaf(self, vmid: u32, leaf: &mut u64, desc: u64) {

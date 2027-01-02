@@ -616,7 +616,7 @@ pub fn pool_partition(cache: &Path, checkout: &Path, policy: crate::compile_time
             }
         }
         check(&root, false)?;
-        for dir in ["indices", "packs", "leases", "staging"] {
+        for dir in ["indices", "packs", "leases", "staging", "slabs"] {
             if let Err(e) = check(&root.join(dir), false) {
                 if e.kind() != ErrorKind::NotFound { return Err(e); }
             }
@@ -664,6 +664,13 @@ pub fn confine_roots() -> Vec<(u8, PathBuf)> {
 /// where the system does not say. (The calls as platform/src/storage.rs makes them.)
 pub fn volume_space(path: &Path) -> Option<(u64, u64)> {
     volume::space(path)
+}
+
+/// Where the kernel mounted the volume holding `path`, whatever root this process sees, and whether
+/// it is the one the machine booted.
+#[cfg(target_vendor = "apple")]
+pub fn mounted_on(path: &Path) -> Option<(Vec<u8>, bool)> {
+    volume::mounted_on(path)
 }
 
 #[cfg(all(unix, target_pointer_width = "64", not(target_vendor = "apple")))]
@@ -730,13 +737,20 @@ mod volume {
         #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
         fn statfs(path: *const std::ffi::c_char, out: *mut StatFs) -> std::ffi::c_int;
     }
-    pub(super) fn space(path: &std::path::Path) -> Option<(u64, u64)> {
+    fn stat(path: &std::path::Path) -> Option<StatFs> {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
         // SAFETY: plain data, filled by the call
         let mut s: StatFs = unsafe { std::mem::zeroed() };
-        if unsafe { statfs(path.as_ptr(), &mut s) } != 0 {
-            return None;
-        }
+        (unsafe { statfs(path.as_ptr(), &mut s) } == 0).then_some(s)
+    }
+    pub(super) fn mounted_on(path: &std::path::Path) -> Option<(Vec<u8>, bool)> {
+        const MNT_ROOTFS: u32 = 0x4000;
+        let s = stat(path)?;
+        let end = s.mount_on_name.iter().position(|&b| b == 0)?;
+        Some((s.mount_on_name[..end].to_vec(), s.flags & MNT_ROOTFS != 0))
+    }
+    pub(super) fn space(path: &std::path::Path) -> Option<(u64, u64)> {
+        let s = stat(path)?;
         let unit = s.block_size as u64;
         Some((unit.saturating_mul(s.blocks_available), unit.saturating_mul(s.blocks)))
     }

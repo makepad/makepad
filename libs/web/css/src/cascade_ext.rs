@@ -3,7 +3,7 @@
 //! The cascade desugars selectors, so its flattened style rules cannot supply selectorText.
 
 use super::{FunctionParameter, FunctionSignature, block_items, layer_name, parse_declaration, scope_prelude_in, scope_bounds, trim_ws, Source};
-use crate::tokenizer::{block_end, serialize, Token};
+use crate::tokenizer::{block_end, serialize, serialize_into, Token};
 use crate::values::comma_items;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,7 +279,7 @@ fn supports_text(condition: &[Token]) -> String {
         if matches!(&condition[i], Token::Function(f) if f.eq_ignore_ascii_case("at-rule")) {
             let end = block_end(condition, i).min(condition.len());
             if let [Token::AtKeyword(name)] = trim_ws(&condition[i + 1..end]) {
-                out.push_str(&serialize(&condition[from..=i]));
+                serialize_into(&mut out, &condition[from..=i]);
                 out.push_str(&format!("@{})", crate::cssom::css_escape(name)));
                 from = (end + 1).min(condition.len());
                 i = from;
@@ -288,7 +288,7 @@ fn supports_text(condition: &[Token]) -> String {
         }
         i += 1;
     }
-    out.push_str(&serialize(&condition[from..]));
+    serialize_into(&mut out, &condition[from..]);
     out
 }
 
@@ -312,7 +312,7 @@ fn import_rule(p: &[Token]) -> Option<(RuleKind, String)> {
         rest = trim_ws(&rest[(block_end(rest, 0) + 1).min(rest.len())..]);
     }
     let modifiers = trim_ws(&modifiers[..modifiers.len() - rest.len()]);
-    if !modifiers.is_empty() { text.push(' '); text.push_str(&serialize(modifiers)); }
+    if !modifiers.is_empty() { text.push(' '); serialize_into(&mut text, modifiers); }
     // Serialize invalid queries individually, preserving adjacent valid queries.
     let mut media = Vec::new();
     if !rest.is_empty() {
@@ -348,7 +348,7 @@ fn location_descriptors(tokens: &[Token]) -> String {
     let mut values: [Option<String>; NAMES.len()] = Default::default();
     for d in super::parse_declaration_list(tokens) {
         if d.important { continue; }
-        let Some(i) = NAMES.iter().position(|&n| n == d.name) else { continue };
+        let Some(i) = NAMES.iter().position(|&n| d.name == n) else { continue };
         let t = trim_ws(&d.value);
         if d.name == "pattern" {
             if let Some(loc @ crate::navigation::Location::Pattern(_)) = crate::navigation::Location::parse(t) {
@@ -920,7 +920,7 @@ fn palette_values(tokens: &[Token]) -> String {
     let mut values = [None, None, None];
     for d in super::parse_declaration_list(tokens) {
         if d.important { continue; }
-        let Some(i) = NAMES.iter().position(|&n| n == d.name) else { continue };
+        let Some(i) = NAMES.iter().position(|&n| d.name == n) else { continue };
         let t = trim_ws(&d.value);
         let value = match i {
             0 => descriptor_families(t),
@@ -1047,7 +1047,7 @@ fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool
                 }
                 // A block the end of input closed (CSS Syntax 3 §5.4.9) would swallow a `;`.
                 let sep = if ends_open(tokens) { "" } else { ";" };
-                let name = if d.name.starts_with("--") { crate::cssom::css_escape(&d.name) } else { d.name };
+                let name = if d.name.starts_with("--") { crate::cssom::css_escape(&d.name).into() } else { d.name };
                 declarations.push(format!("{name}: {}{}{sep}", value, if d.important { " !important" } else { "" }));
                 continue;
             }

@@ -122,10 +122,15 @@ extern "C" fn print_summary() {
 static FORCE: AtomicBool = AtomicBool::new(false);
 
 /// RELAX_VERIFY_SEM=1 or =trace (read once per process; the counts are then printed as it ends),
-/// or `force_verify_sem`
+/// `force_verify_sem`, or this crate's tests
 pub fn verify_sem_on() -> bool {
+    cfg!(test) || FORCE.load(Ordering::Relaxed) || asked()
+}
+
+/// The environment asks for the checks, and so for their coverage
+fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    FORCE.load(Ordering::Relaxed) || *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         let on = std::env::var_os("RELAX_VERIFY_SEM").is_some_and(|v| v == "1" || v == "trace");
         if on {
             // (the exit list outlives the compile job that may be the first to ask)
@@ -147,6 +152,13 @@ fn trace_on() -> bool {
 /// process, and test targets may share one)
 pub fn force_verify_sem() {
     FORCE.store(true, Ordering::Relaxed);
+}
+
+/// Every check of the optimiser's own work, on for the rest of the process: what a crate above
+/// this one calls where its tests compile (its `cfg(test)` does not reach this crate).
+pub fn strict() {
+    crate::rir::force_verify_passes();
+    force_verify_sem();
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -194,18 +206,13 @@ pub fn explain_rir_equiv(before: &Func, after: &Func, budget: ProofBudget) -> (S
     if unchanged(before, after) {
         return (SemVerdict::Proved, String::new());
     }
-    let limits = RirLimits::default();
-    let mut dag = new_dag();
-    let (whole, why) = match lift_rir::func_obligation(&mut dag, before, after, limits) {
-        Ok((ob, lay)) => match judge(&mut dag, &ob, &lay, before, after, &budget) {
-            (SemVerdict::Unknown(why), detail) => (why, detail),
-            done => return done,
-        },
-        Err(e) => (LIFT_REFUSED, format!("whole: {}", lift_detail(&e))),
+    let (whole, why) = match explain_whole(before, after, &budget) {
+        (SemVerdict::Unknown(why), detail) => (why, detail),
+        done => return done,
     };
     // block by block when the whole function is out of reach; its verdict then stands, else
     // the whole function's
-    match by_blocks(before, after, limits, &budget, start) {
+    match by_blocks(before, after, RirLimits::default(), &budget, start) {
         Some((SemVerdict::Proved, _)) => (SemVerdict::Proved, String::new()),
         Some((v, detail)) if whole == LIFT_REFUSED => (v, format!("{}; by blocks: {}", why, detail)),
         Some((_, detail)) => (SemVerdict::Unknown(whole), format!("{}; by blocks: {}", why, detail)),
@@ -214,15 +221,28 @@ pub fn explain_rir_equiv(before: &Func, after: &Func, budget: ProofBudget) -> (S
     }
 }
 
+/// The function as a whole: the only check that finds a counterexample ([`by_blocks`] proves more
+/// functions, and refutes none)
+fn explain_whole(before: &Func, after: &Func, budget: &ProofBudget) -> (SemVerdict, String) {
+    let mut dag = new_dag();
+    match lift_rir::func_obligation(&mut dag, before, after, RirLimits::default()) {
+        Ok((ob, lay)) => judge(&mut dag, &ob, &lay, before, after, budget),
+        Err(e) => (SemVerdict::Unknown(LIFT_REFUSED), format!("whole: {}", lift_detail(&e))),
+    }
+}
+
 /// After pass `pass` turned `before` into `after`: nothing unless the checks are on and the pass
 /// changed the code. Panics when it changed what the function computes; counts every verdict.
+/// Checks a test run turned on look for counterexamples alone, so that they stay cheap: a function
+/// not decided whole is Unknown there.
 pub fn verify_sem_pass(pass: &str, before: &Func, after: &Func) {
     if !verify_sem_on() || unchanged(before, after) {
         return;
     }
-    let (verdict, why) = explain_rir_equiv(before, after, ProofBudget::deterministic());
+    let budget = ProofBudget::deterministic();
+    let (verdict, why) = if asked() { explain_rir_equiv(before, after, budget) } else { explain_whole(before, after, &budget) };
     if trace_on() {
-        eprintln!("relax: RELAX_VERIFY_SEM: {} on {}: {:?} {}", pass, after.name, verdict, why);
+        eprintln!("relax: RELAX_VERIFY_SEM: {} on {}: {:?} {}", pass, after.name(), verdict, why);
     }
     let t = tally(pass);
     match verdict {
@@ -236,7 +256,7 @@ pub fn verify_sem_pass(pass: &str, before: &Func, after: &Func) {
         SemVerdict::Counterexample(cex) => {
             t.counterexample.fetch_add(1, Ordering::Relaxed);
             // (the count is what a gate reads: an idle O3 build that panics is only parked)
-            panic!("relax: RELAX_VERIFY_SEM: pass `{}` changed what `{}` computes: {}\nbefore:\n{}after:\n{}", pass, after.name, cex, before.dump(), after.dump())
+            panic!("relax: RELAX_VERIFY_SEM: pass `{}` changed what `{}` computes: {}\nbefore:\n{}after:\n{}", pass, after.name(), cex, before.dump(), after.dump())
         }
     }
 }
@@ -262,23 +282,23 @@ fn unchanged(before: &Func, after: &Func) -> bool {
 
 /// The same parameters, results and stack slots, and as many blocks
 fn same_shape(before: &Func, after: &Func) -> bool {
-    before.blocks.len() == after.blocks.len() && before.params == after.params && before.rets == after.rets && before.slots.len() == after.slots.len() && before.slots.iter().zip(&after.slots).all(|(x, y)| x.size == y.size)
+    before.blocks.len() == after.blocks.len() && before.param_vregs().eq(after.param_vregs()) && before.rets() == after.rets() && before.slots.len() == after.slots.len() && before.slots.iter().zip(&after.slots).all(|(x, y)| x.size == y.size)
 }
 
 /// Block `b` holds the same instructions and terminator in both, its registers of one class
 fn same_block(before: &Func, after: &Func, b: usize) -> bool {
-    let (x, y) = (&before.blocks[b], &after.blocks[b]);
-    if x.insts != y.insts || x.term != y.term {
+    let (x, y) = (before.blocks.at(b), after.blocks.at(b));
+    if x.insts.len() != y.insts.len() || x.insts.iter().zip(y.insts).any(|(i, j)| before.ops.inst(i) != after.ops.inst(j)) || before.ops.term(&x.term) != after.ops.term(&y.term) {
         return false;
     }
     let mut same = true;
-    let mut check = |v: VReg| same &= before.vregs.get(v.0 as usize).is_some_and(|c| after.vregs.get(v.0 as usize) == Some(c));
-    for i in &x.insts {
-        i.for_uses(&mut check);
-        i.for_defs(&mut check);
+    let mut check = |v: VReg| same &= before.vregs.get(v.0 as usize).is_some_and(|c| after.vregs.get(v.0 as usize).map(|d| d.cls()) == Some(c.cls()));
+    for i in x.insts {
+        i.for_uses(&before.ops, &mut check);
+        i.for_defs(&before.ops, &mut check);
     }
     let mut tu = Vec::new();
-    crate::regalloc::term_uses(&x.term, &mut tu);
+    crate::regalloc::term_uses(&before.ops, &x.term, &mut tu);
     tu.into_iter().for_each(check);
     same
 }
@@ -346,7 +366,7 @@ fn by_blocks(before: &Func, after: &Func, limits: RirLimits, budget: &ProofBudge
         return None;
     }
     // a register live into the entry would be poison there, not an input both share
-    if lb.live_in[0].iter().chain(&la.live_in[0]).any(|v| !after.params.contains(v)) {
+    if lb.live_in[0].iter().chain(&la.live_in[0]).any(|v| !after.is_param(*v)) {
         return Some((SemVerdict::Unknown(ENTRY_LIVE_IN), String::new()));
     }
     for b in 0..before.blocks.len() {

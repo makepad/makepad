@@ -74,7 +74,6 @@ impl BodyEffectSummary {
 
     pub(crate) fn decode(bytes: &mut &[u8], d: &mut dyn FactDecodec) -> Option<Self> {
         let n = read_u32(bytes)?;
-        if n == 0 { return None; }
         let mut nodes = Vec::new();
         for _ in 0..n {
             let drop_glue = match read_u8(bytes)? { 0 => false, 1 => true, _ => return None };

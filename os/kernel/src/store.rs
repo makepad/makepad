@@ -8,9 +8,13 @@
 //!
 //! Lookups come from RAM: the directory is indexed by its first use after a mount and follows
 //! every commit, and on the SSD blocks read or written in transfers of up to 64 KiB stay in a
-//! write-through cache. Larger reads go to the device outside the mutex, which they take only
-//! to find their blocks (`kv_extent`, `read_blocks`), so readers on many cores keep the
-//! device's queues busy instead of waiting for each other and for transactions.
+//! write-through cache.
+//!
+//! Reads by block number (`kv_extent`, `read_blocks`) do not take the mutex. They go through
+//! `Shared`, which the mount publishes once: a cache in shards, each locked only to copy a
+//! block, and a log of the writes in progress (`WriteLog`), which tells a reader whether a
+//! transaction wrote any of its blocks meanwhile. No lock is held while the device works, so
+//! readers wait neither for each other nor for a transaction.
 
 #[path = "../../platforms/x86_64/boot/src/guest.rs"]
 mod guest;
@@ -20,16 +24,18 @@ use crate::dev::nvme::{self, PartitionBlk};
 use crate::dev::virtio_blk::{self, VirtioBlk};
 use crate::mm;
 use crate::sched::mutex::KMutex;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use makepad_os_core::abi::{BootArch, BOOT_FLAG_EXTERNAL_MEDIA, BOOT_FLAG_UNSIGNED_BOOT, BOOT_FLAG_KVM,
     BOOT_FLAG_KEXEC, VIRTIO_ID_BLK, VIRTIO_MMIO_SLOT_LEN};
 use makepad_os_core::block_cache::{CachedBlockDevice, CACHE_INSERT_MAX_BYTES};
 use makepad_os_core::lockdep::{rank, LOCK_FLAG_NONE};
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::abi::{BootInfo, PhysSpan, StoreHoldRecord, StoreHolds};
 use makepad_os_core::hal::HalError;
+use makepad_os_core::ota::Sha256;
+use makepad_os_core::store_update::{self, RunningKernel};
 use makepad_os_usb_class::telemetry::STORE_IO;
-use makepad_os_core::store::{workspace_len, BlockDevice, KvChunk, KvExtent, KvSnapshot, PinTable, Store, StoreSuperblock, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
+use makepad_os_core::store::{workspace_len, BlockDevice, KvChunk, KvSnapshot, PinTable, Store, StoreSuperblock, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
 
 /// A store image in RAM, reached through the direct map.
 #[derive(Clone, Copy)]
@@ -42,6 +48,8 @@ pub struct RamBlk {
 // out and nothing else maps writable. It is used under `STORE`, except for reads of pinned
 // blocks, which nobody writes.
 unsafe impl Send for RamBlk {}
+// SAFETY: as above; a shared reference gives no access to the bytes, only copies of the handle.
+unsafe impl Sync for RamBlk {}
 
 impl RamBlk {
     /// The byte range of `len` bytes at block `start`, if it lies inside the disk and is whole
@@ -76,10 +84,6 @@ impl BlockDevice for RamBlk {
         Ok(())
     }
 }
-
-/// The store's device: the disk behind its block cache. Only `RawDev` goes around the cache,
-/// for blocks the store never writes meanwhile: Home, the boot slots and pinned values.
-pub type StoreDev = CachedBlockDevice<RawDev>;
 
 /// A disk the store or Home lives on.
 #[derive(Clone)]
@@ -129,6 +133,261 @@ impl BlockDevice for RawDev {
     }
 }
 
+/// Writes a reader can look back on. More of them during one read count as a conflict.
+const WRITE_LOG: usize = 256;
+
+/// The block ranges the store's latest writes cover. One writer at a time (`StoreDev`'s methods
+/// take it by `&mut`, under `STORE`) and any number of readers, none of which waits.
+///
+/// A write is entered before it touches the cache or the device and leaves after both, so a
+/// read that saw any of its bytes finds it in the log.
+pub(crate) struct WriteLog {
+    begun: AtomicU64,
+    ended: AtomicU64,
+    /// Counts the times the whole cache was dropped.
+    drops: AtomicU64,
+    /// Write `n` is entry `n % WRITE_LOG`: the first block and the one after the last.
+    ranges: [[AtomicU64; 2]; WRITE_LOG],
+}
+
+/// A moment in a `WriteLog`: before a read.
+#[derive(Clone, Copy)]
+pub(crate) struct LogMark {
+    ended: u64,
+    drops: u64,
+}
+
+impl WriteLog {
+    pub(crate) const fn new() -> Self {
+        Self { begun: AtomicU64::new(0), ended: AtomicU64::new(0), drops: AtomicU64::new(0),
+            ranges: [const { [const { AtomicU64::new(0) }; 2] }; WRITE_LOG] }
+    }
+
+    pub(crate) fn mark(&self) -> LogMark {
+        LogMark { ended: self.ended.load(Ordering::SeqCst), drops: self.drops.load(Ordering::SeqCst) }
+    }
+
+    pub(crate) fn begin(&self, start: u64, count: u64) {
+        let n = self.begun.load(Ordering::SeqCst) + 1;
+        let range = &self.ranges[n as usize % WRITE_LOG];
+        range[0].store(start, Ordering::SeqCst);
+        range[1].store(start + count, Ordering::SeqCst);
+        self.begun.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn end(&self) {
+        self.ended.store(self.begun.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// No write that was in progress at `mark` or began since covers any of the `count` blocks
+    /// at `start`. False also when the log no longer holds all of those writes.
+    pub(crate) fn unchanged(&self, mark: LogMark, start: u64, count: u64) -> bool {
+        let last = self.begun.load(Ordering::SeqCst);
+        if last - mark.ended >= WRITE_LOG as u64 {
+            return false;
+        }
+        let clear = (mark.ended + 1..=last).all(|n| {
+            let [from, to] = &self.ranges[n as usize % WRITE_LOG];
+            to.load(Ordering::SeqCst) <= start || from.load(Ordering::SeqCst) >= start + count
+        });
+        // An entry is used again only once `WRITE_LOG - 1` later writes have begun: with fewer
+        // of them now, every entry above was still its own.
+        clear && self.drops.load(Ordering::SeqCst) == mark.drops && self.begun.load(Ordering::SeqCst) - mark.ended < WRITE_LOG as u64
+    }
+}
+
+/// The device of a cache shard, which holds blocks and reads none: a block it does not have is
+/// `NotFound`, and the shard's lock is never held for longer than a copy.
+struct Absent {
+    /// Writes fail, which makes the cache forget their blocks.
+    forget: bool,
+}
+
+impl BlockDevice for Absent {
+    fn block_count(&self) -> u64 {
+        u64::MAX
+    }
+    fn read_blocks(&mut self, _start_block: u64, _buf: &mut [u8]) -> Result<(), HalError> {
+        Err(HalError::NotFound)
+    }
+    fn write_blocks(&mut self, _start_block: u64, _buf: &[u8]) -> Result<(), HalError> {
+        if self.forget { Err(HalError::NotFound) } else { Ok(()) }
+    }
+    fn flush(&mut self) -> Result<(), HalError> {
+        Ok(())
+    }
+}
+
+/// Neighbouring blocks lie in different shards.
+const SHARDS: usize = 16;
+type Shard = KMutex<CachedBlockDevice<Absent>, { rank::KMUTEX_BLK_DEV }>;
+
+/// What the store and the readers outside its mutex share: the disk, the cache and the log.
+struct Shared {
+    dev: RawDev,
+    /// Block `b` is block `b / SHARDS` of shard `b % SHARDS`. Empty without a cache.
+    shards: Vec<Shard>,
+    log: WriteLog,
+}
+
+impl Shared {
+    fn check(&self, start: u64, len: usize) -> Result<u64, HalError> {
+        let count = (len / STORE_BLOCK_SIZE) as u64;
+        if len % STORE_BLOCK_SIZE != 0 || start.checked_add(count).is_none_or(|end| end > self.dev.block_count()) {
+            return Err(HalError::InvalidArg);
+        }
+        Ok(count)
+    }
+
+    fn shard(&self, block: u64) -> Option<(&Shard, u64)> {
+        Some((self.shards.get((block % SHARDS as u64) as usize)?, block / SHARDS as u64))
+    }
+
+    fn cached(&self, block: u64, out: &mut [u8]) -> bool {
+        self.shard(block).is_some_and(|(shard, at)| shard.lock().read_blocks(at, out).is_ok())
+    }
+
+    /// Reads whole blocks, through the cache up to `CACHE_INSERT_MAX_BYTES`. True: no write
+    /// touched them meanwhile, so the bytes are those of one moment.
+    fn read(&self, start: u64, buf: &mut [u8]) -> Result<bool, HalError> {
+        let count = self.check(start, buf.len())?;
+        let mark = self.log.mark();
+        if self.shards.is_empty() || buf.len() > CACHE_INSERT_MAX_BYTES {
+            self.read_device(start, buf)?;
+            return Ok(self.log.unchanged(mark, start, count));
+        }
+        let mut block = start;
+        let end = start + count;
+        let bytes = |from: u64, to: u64| (from - start) as usize * STORE_BLOCK_SIZE..(to - start) as usize * STORE_BLOCK_SIZE;
+        while block < end {
+            let first = block;
+            while block < end && !self.cached(block, &mut buf[bytes(block, block + 1)]) {
+                block += 1;
+            }
+            if block > first {
+                let run = &mut buf[bytes(first, block)];
+                self.read_device(first, run)?;
+                for (data, n) in run.chunks_exact(STORE_BLOCK_SIZE).zip(first..) {
+                    self.keep(mark, n, data);
+                }
+            }
+            block += 1; // the hit that ended the run
+        }
+        Ok(self.log.unchanged(mark, start, count))
+    }
+
+    fn read_device(&self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+        self.dev.clone().read_blocks(start, buf).inspect_err(|_| self.drop_all())
+    }
+
+    /// Keeps a block read since `mark`. A write enters the log before it makes this shard forget
+    /// the block, so under the shard's lock either the log shows it here or it is still to come
+    /// and removes what is kept now.
+    fn keep(&self, mark: LogMark, block: u64, data: &[u8]) {
+        if let Some((shard, at)) = self.shard(block) {
+            let mut shard = shard.lock();
+            if self.log.unchanged(mark, block, 1) {
+                let _ = shard.write_blocks(at, data);
+            }
+        }
+    }
+
+    /// Forgets `data`'s blocks: each shard is locked once.
+    fn forget(&self, start: u64, data: &[u8]) {
+        for (first, _) in (start..).zip(data.chunks_exact(STORE_BLOCK_SIZE)).take(self.shards.len()) {
+            let Some((shard, at)) = self.shard(first) else { return };
+            let mut shard = shard.lock();
+            shard.inner_mut().forget = true;
+            let blocks = data[(first - start) as usize * STORE_BLOCK_SIZE..].chunks(STORE_BLOCK_SIZE).step_by(SHARDS);
+            for (block, at) in blocks.zip(at..) {
+                let _ = shard.write_blocks(at, block);
+            }
+            shard.inner_mut().forget = false;
+        }
+    }
+
+    /// Empties the cache. A read in progress keeps none of its blocks.
+    fn drop_all(&self) {
+        self.log.drops.fetch_add(1, Ordering::SeqCst);
+        for shard in &self.shards {
+            shard.lock().invalidate_all();
+        }
+    }
+}
+
+/// The store's own handle on its device, the only one that writes the store's blocks. Only
+/// `RawDev` goes around the cache, for blocks the store never writes meanwhile: Home and the
+/// boot slots.
+pub struct StoreDev {
+    shared: Arc<Shared>,
+}
+
+impl StoreDev {
+    fn new(dev: RawDev, cache_bytes: usize) -> Self {
+        let mut shards = Vec::new();
+        if cache_bytes != 0 && shards.try_reserve_exact(SHARDS).is_ok() {
+            shards.resize_with(SHARDS, || KMutex::new(CachedBlockDevice::new(Absent { forget: false }, cache_bytes / SHARDS, false)));
+        }
+        Self { shared: Arc::new(Shared { dev, shards, log: WriteLog::new() }) }
+    }
+
+    pub fn inner(&self) -> &RawDev {
+        &self.shared.dev
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn invalidate_all(&mut self) {
+        self.shared.drop_all();
+    }
+}
+
+impl BlockDevice for StoreDev {
+    fn block_count(&self) -> u64 {
+        self.shared.dev.block_count()
+    }
+    fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
+        // Nothing writes meanwhile: the writer is `self`.
+        self.shared.read(start_block, buf).map(|_| ())
+    }
+    fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
+        let shared = &*self.shared;
+        let count = shared.check(start_block, buf.len())?;
+        shared.log.begin(start_block, count);
+        shared.forget(start_block, buf);
+        let result = shared.dev.clone().write_blocks(start_block, buf);
+        match result {
+            Ok(()) if buf.len() <= CACHE_INSERT_MAX_BYTES => {
+                for (data, block) in buf.chunks_exact(STORE_BLOCK_SIZE).zip(start_block..) {
+                    if let Some((shard, at)) = shared.shard(block) {
+                        let _ = shard.lock().write_blocks(at, data);
+                    }
+                }
+            }
+            Ok(()) => {}
+            Err(_) => shared.drop_all(),
+        }
+        shared.log.end();
+        result
+    }
+    fn flush(&mut self) -> Result<(), HalError> {
+        self.shared.dev.clone().flush().inspect_err(|_| self.shared.drop_all())
+    }
+}
+
+/// The mounted store for readers outside its mutex: set once, after everything the mount
+/// commits, and never taken back.
+struct Mounted {
+    shared: Arc<Shared>,
+    total_blocks: u64,
+}
+
+static MOUNTED: AtomicPtr<Mounted> = AtomicPtr::new(core::ptr::null_mut());
+
+fn mounted() -> Result<&'static Mounted, HalError> {
+    // SAFETY: null, or the leaked box `open` stored: nothing frees or changes it.
+    unsafe { MOUNTED.load(Ordering::Acquire).as_ref() }.ok_or(HalError::NotFound)
+}
+
 static STORE: KMutex<Option<Store<'static, StoreDev>>, { makepad_os_core::lockdep::rank::KMUTEX_STORAGE }> = KMutex::new(None);
 
 /// Above every lock the allocator takes: both tables grow under their lock. They are never
@@ -145,42 +404,59 @@ pub fn kv_stat(key: &[u8]) -> Result<(u64, u64), HalError> {
     with(|s| s.snapshot_kv(key).map(|snap| (u64::from(snap.byte_len), snap.ident())))
 }
 
-/// The blocks of `snap`, which was pinned during mount `mount`, for reads outside `with`: one
-/// lookup however long the read. `Io` after another mount. A pinned block is never handed out
-/// again while the pin lasts, so nothing writes what these reads see.
-pub fn kv_extent(snap: &KvSnapshot, mount: u64) -> Result<KvExtent<RawDev>, HalError> {
-    with(|s| {
-        if mount_seq() != mount { return Err(HalError::Io); }
-        let dev = s.device().inner().clone();
-        s.kv_extent(snap, dev)
-    })
+/// The blocks of a pinned version of a key, read without the store's mutex.
+pub struct PinnedExtent {
+    shared: &'static Shared,
+    snap: KvSnapshot,
 }
 
-/// The largest read that stays under the mutex: the block cache keeps transfers up to this
-/// size, so a hit costs a copy. Anything larger goes to the device either way.
-pub const LOCKED_READ_MAX: usize = CACHE_INSERT_MAX_BYTES;
-
-/// Reads whole blocks at `start` of the store's device into `buf`. Up to `LOCKED_READ_MAX`, and
-/// from a RAM disk (a copy, which a transaction may be writing meanwhile), under the mutex and
-/// through the cache. A larger read takes the mutex only to check its range and clone the
-/// device, then waits for the device outside it; the cache is write-through, so the device
-/// holds every committed block. `Io` if another mount came meanwhile.
-pub fn read_blocks(start: u64, buf: &mut [u8]) -> Result<(), HalError> {
-    let raw = with(|s| {
-        let dev = s.device();
-        if buf.len() <= LOCKED_READ_MAX || matches!(dev.inner(), RawDev::RamDisk(_)) {
-            return dev.read_blocks(start, buf).map(|()| None);
+impl PinnedExtent {
+    /// Reads whole blocks into `buf`, from the one that holds byte `off` on, with one device
+    /// read at most when none is cached. Returns where in `buf` the value's bytes from `off`
+    /// lie: nowhere past its end. The caller checks `payload_crc32` of a whole value.
+    pub fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<core::ops::Range<usize>, HalError> {
+        let block = STORE_BLOCK_SIZE as u64;
+        let (first, skip) = (off / block, (off % block) as usize);
+        let len = u64::from(self.snap.byte_len);
+        if off >= len {
+            return Ok(0..0);
         }
-        let blocks = (buf.len() / STORE_BLOCK_SIZE) as u64;
-        if buf.len() % STORE_BLOCK_SIZE != 0 || start.checked_add(blocks).is_none_or(|end| end > dev.block_count()) {
+        let blocks = ((buf.len() / STORE_BLOCK_SIZE) as u64).min(u64::from(self.snap.block_count) - first);
+        if blocks == 0 {
             return Err(HalError::InvalidArg);
         }
-        Ok(Some((dev.inner().clone(), mount_seq())))
-    })?;
-    let Some((mut dev, mount)) = raw else { return Ok(()) };
-    dev.read_blocks(start, buf)?;
+        let bytes = blocks as usize * STORE_BLOCK_SIZE;
+        // No transaction writes a pinned block, whatever else it writes meanwhile.
+        self.shared.read(self.snap.start_block + first, &mut buf[..bytes])?;
+        Ok(skip..bytes.min((len - first * block) as usize))
+    }
+}
+
+/// The blocks of `snap`, which was pinned during mount `mount`: taken and read without the
+/// store's mutex. `Io` after another mount. A pinned block is never handed out again while the
+/// pin lasts, so nothing writes what these reads see.
+pub fn kv_extent(snap: &KvSnapshot, mount: u64) -> Result<PinnedExtent, HalError> {
+    let store = mounted()?;
     if mount_seq() != mount { return Err(HalError::Io); }
-    Ok(())
+    // An empty read checks that the snapshot's blocks are this store's.
+    snap.read(&mut store.shared.dev.clone(), store.total_blocks, &mut [], 0, &mut [])?;
+    Ok(PinnedExtent { shared: &store.shared, snap: *snap })
+}
+
+/// The largest read of a pinned value that has to go through `with`: none does.
+pub const LOCKED_READ_MAX: usize = 0;
+
+/// Reads whole blocks at `start` of the store's device into `buf`, without the store's mutex.
+/// Up to `CACHE_INSERT_MAX_BYTES` the bytes are those of one moment between two writes: when a
+/// transaction wrote some of these blocks meanwhile, they are read again under the mutex. A
+/// larger read that overlaps a write may see part of it. A RAM disk is always read under the
+/// mutex: a transaction writes it with plain copies.
+pub fn read_blocks(start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+    let shared = &mounted()?.shared;
+    if !matches!(shared.dev, RawDev::RamDisk(_)) && (shared.read(start, buf)? || buf.len() > CACHE_INSERT_MAX_BYTES) {
+        return Ok(());
+    }
+    with(|s| s.device().read_blocks(start, buf))
 }
 
 pub fn pins() -> &'static RankedKLock<PinTable, PINS_RANK, LOCK_FLAG_NONE> { &PINS }
@@ -361,20 +637,15 @@ fn open(make: fn(StoreDev, &'static mut [u8]) -> Result<Store<'static, StoreDev>
     let ptr = ws.as_mut_ptr();
     let len = ws.len();
     let budget = cache_budget(&dev);
-    match make(CachedBlockDevice::new(dev, budget, true), ws) {
+    match make(StoreDev::new(dev, budget), ws) {
         Ok(mut store) => {
             STORE_MOUNT_SEQ.fetch_add(1, Ordering::AcqRel);
             store.set_block_pins(Some(pin_oracle));
             store.enable_index();
-            // Before anyone else may use the store, the OTA service's staged update commits,
-            // with the watchdog fed across it. A RAM disk does not outlive a boot, so no update
-            // can be waiting on one.
-            if !matches!(store.device().inner(), RawDev::RamDisk(_)) {
-                use crate::arch::x86_64::{time, watchdog};
-                makepad_os_core::store_update::apply_pending(&mut store, time::monotonic_ns, watchdog::system_feed,
-                    |line| kprintln!("{}", line));
-            }
+            if store.bitmap_rebuilt() { kprintln!("[store] the block bitmap was damaged: rebuilt from the tables"); }
+            let mounted = Mounted { shared: store.device().shared.clone(), total_blocks: store.superblock().total_blocks };
             *slot = Some(store);
+            MOUNTED.store(Box::into_raw(Box::new(mounted)), Ordering::Release);
             STORE_SEQ.fetch_add(1, Ordering::Release);
             STORE_SOURCE_SEQ.fetch_add(1, Ordering::Release);
             BACKEND.store(backend, Ordering::Release);
@@ -386,6 +657,24 @@ fn open(make: fn(StoreDev, &'static mut [u8]) -> Result<Store<'static, StoreDev>
             Err(e)
         }
     }
+}
+
+/// Commits the OTA service's staged update, with the watchdog fed across it, then imports the
+/// loader's seed. `self_update::on_boot` calls this once this kernel is the one that stays, before
+/// anyone else uses the store: a kernel that goes on into another slot must not take, or drop, an
+/// update that waits for that one.
+pub fn bring_up_to_date(bi: &BootInfo) {
+    use crate::arch::x86_64::{time, watchdog};
+    let _ = with(|store| {
+        // A RAM disk does not outlive a boot, so no update can be waiting on one.
+        if matches!(store.device().inner(), RawDev::RamDisk(_)) { return Ok(()); }
+        // SAFETY: the loader's copy of the running ELF stays reserved for the whole boot.
+        let elf = unsafe { core::slice::from_raw_parts(mm::phys_to_virt(bi.kernel_elf_phys), bi.kernel_elf_len as usize) };
+        let running = RunningKernel { sha256: Sha256::digest(elf), len: elf.len() as u64, images: &[], hands_over: false };
+        store_update::apply_pending(store, &running, time::monotonic_ns, watchdog::system_feed, |line| kprintln!("{}", line));
+        Ok(())
+    });
+    import_ram_seed(bi);
 }
 
 /// Mounts the store on the block device, or on the loader's RAM disk. `NotFound` when there is
@@ -424,7 +713,7 @@ pub fn harvest_crashes() {
 /// If the NVMe partition is mounted and the UEFI loader also passed a RAM store containing
 /// `/sys/seed_nvme`, import every other key and extent from that RAM store into the NVMe store
 /// on-device (skipping entries already matching on disk).
-pub fn import_ram_seed(bi: &BootInfo) {
+fn import_ram_seed(bi: &BootInfo) {
     if BACKEND.load(Ordering::Acquire) != BACKEND_NVME {
         return;
     }
@@ -471,8 +760,9 @@ pub fn import_ram_seed(bi: &BootInfo) {
     let res = with(|nvme| {
         for (key, len, crc) in &keys {
             crate::arch::x86_64::watchdog::system_feed();
-            if let Ok(Some(cur)) = nvme.stat_kv(key) {
-                if cur.byte_len == *len && cur.payload_crc32 == *crc {
+            if let Some(cur) = nvme.stat_kv(key)? {
+                // What this machine or its user stored stays: the seed only fills in what is missing.
+                if store_update::is_preserved_device_or_user_key(key) || (cur.byte_len == *len && cur.payload_crc32 == *crc) {
                     skipped_k += 1;
                     continue;
                 }

@@ -72,6 +72,39 @@ pub enum MathNode {
     Style(StyleSwitch),
 }
 
+/// Constructors for trees built directly, without TeX source. Scripts attach to
+/// the node before them, so these group them with their base, as the parser does.
+/// A number or a word that is one part is one node: `MathNode::Text("12.5".into())`.
+impl MathNode {
+    /// `base^{sup}`.
+    pub fn sup(base: Vec<MathNode>, sup: Vec<MathNode>) -> MathNode {
+        Self::scripted(base, MathNode::Superscript(sup))
+    }
+
+    /// `base_{sub}`.
+    pub fn sub(base: Vec<MathNode>, sub: Vec<MathNode>) -> MathNode {
+        Self::scripted(base, MathNode::Subscript(sub))
+    }
+
+    /// `base_{sub}^{sup}`: also a big operator with its limits.
+    pub fn sub_sup(base: Vec<MathNode>, sub: Vec<MathNode>, sup: Vec<MathNode>) -> MathNode {
+        Self::scripted(base, MathNode::SubSuperscript(sub, sup))
+    }
+
+    /// `\id{name}{content}`: `content` as a part addressed by `name`.
+    pub fn id(name: impl Into<String>, content: Vec<MathNode>) -> MathNode {
+        MathNode::Id(name.into(), content)
+    }
+
+    fn scripted(mut base: Vec<MathNode>, script: MathNode) -> MathNode {
+        if base.len() != 1 {
+            base = vec![MathNode::Group(base)];
+        }
+        base.push(script);
+        MathNode::Group(base)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StyleSwitch {
     Display,
@@ -1083,7 +1116,8 @@ fn operator_name(name: &str) -> Option<&str> {
     }
 }
 
-fn symbol_from_name(name: &str) -> Option<Symbol> {
+/// The symbol of a TeX command, by its name without the backslash (`alpha`).
+pub fn symbol_from_name(name: &str) -> Option<Symbol> {
     Some(match name {
         // Greek lowercase
         "alpha" => Symbol::Alpha,

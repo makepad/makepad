@@ -239,19 +239,19 @@ impl MatchEvent for App {
         if self.ui.button(cx, ids!(pageflipbutton_a)).clicked(&actions) {
             self.ui
                 .page_flip(cx, ids!(page_flip))
-                .set_active_page(cx, live_id!(page_a));
+                .set_active_page(cx, id!(page_a));
         }
 
         if self.ui.button(cx, ids!(pageflipbutton_b)).clicked(&actions) {
             self.ui
                 .page_flip(cx, ids!(page_flip))
-                .set_active_page(cx, live_id!(page_b));
+                .set_active_page(cx, id!(page_b));
         }
 
         if self.ui.button(cx, ids!(pageflipbutton_c)).clicked(&actions) {
             self.ui
                 .page_flip(cx, ids!(page_flip))
-                .set_active_page(cx, live_id!(page_c));
+                .set_active_page(cx, id!(page_c));
         }
 
         if self.ui.button(cx, ids!(iconbutton)).clicked(&actions) {
@@ -272,27 +272,27 @@ impl MatchEvent for App {
         let stack_nav = self.ui.stack_navigation(cx, ids!(stack_nav_demo));
 
         if self.ui.button(cx, ids!(push_view_a)).clicked(&actions) {
-            stack_nav.push(cx, live_id!(stack_view_a));
+            stack_nav.push(cx, id!(stack_view_a));
         }
         if self.ui.button(cx, ids!(push_view_b)).clicked(&actions) {
-            stack_nav.push(cx, live_id!(stack_view_b));
+            stack_nav.push(cx, id!(stack_view_b));
         }
         if self.ui.button(cx, ids!(push_view_c)).clicked(&actions) {
-            stack_nav.push(cx, live_id!(stack_view_c));
+            stack_nav.push(cx, id!(stack_view_c));
         }
         if self
             .ui
             .button(cx, ids!(push_nested_from_a))
             .clicked(&actions)
         {
-            stack_nav.push(cx, live_id!(stack_view_b));
+            stack_nav.push(cx, id!(stack_view_b));
         }
         if self
             .ui
             .button(cx, ids!(push_nested_from_b))
             .clicked(&actions)
         {
-            stack_nav.push(cx, live_id!(stack_view_c));
+            stack_nav.push(cx, id!(stack_view_c));
         }
         if self.ui.button(cx, ids!(pop_to_root_btn)).clicked(&actions) {
             stack_nav.pop_to_root(cx);
@@ -326,7 +326,7 @@ impl MatchEvent for App {
         ];
         for (item_id, title) in mobile_items {
             if let Some(_) = self.ui.view(cx, item_id).finger_down(actions) {
-                mobile_nav.set_title(cx, live_id!(mobile_detail_view), title);
+                mobile_nav.set_title(cx, id!(mobile_detail_view), title);
                 self.ui
                     .label(cx, ids!(mobile_detail_title))
                     .set_text(cx, title);
@@ -334,7 +334,7 @@ impl MatchEvent for App {
                     cx,
                     &format!("{} detail content.\n\nOn Mobile, this was pushed onto the navigation stack.", title),
                 );
-                mobile_nav.push(cx, live_id!(mobile_detail_view));
+                mobile_nav.push(cx, id!(mobile_detail_view));
             }
         }
     }

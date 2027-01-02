@@ -11,6 +11,20 @@ fn enable_strip_pipeline(config: &mut WasmConfig) {
     config.optimize_size = true;
 }
 
+/// The crates a production build compiles for speed as well as size: at `z` a script loop takes
+/// about 1.4 times as long, reading JSON 1.3 times.
+const PRODUCTION_OPT_SPEED: &str = "makepad-script:s,makepad-micro-serde:s";
+
+/// What `--production` picks where the command line leaves it open, in whatever order it came.
+fn fill_production_defaults(config: &mut WasmConfig) {
+    if config.production {
+        // Fat LTO links a smaller module that compresses worse, and takes longer.
+        config.lto.get_or_insert("thin");
+        config.panic_trap.get_or_insert(true);
+        config.opt_speed.get_or_insert(PRODUCTION_OPT_SPEED);
+    }
+}
+
 fn enable_production_pipeline(config: &mut WasmConfig) {
     config.production = true;
     enable_strip_pipeline(config);
@@ -40,7 +54,40 @@ fn parse_wasm_option(config: &mut WasmConfig, v: &str) -> bool {
         enable_production_pipeline(config);
         true
     } else if v == "--lto" {
-        config.lto = true;
+        config.lto = Some("fat");
+        true
+    } else if let Some(lto) = v.strip_prefix("--lto=") {
+        config.lto = Some(match lto {
+            "off" => "off",
+            "thin" => "thin",
+            "fat" => "fat",
+            _ => {
+                eprintln!("error: --lto={lto}: off, thin or fat");
+                std::process::exit(1);
+            }
+        });
+        true
+    } else if let Some(panic) = v.strip_prefix("--panic=") {
+        config.panic_trap = Some(match panic {
+            "abort" => false,
+            "trap" => true,
+            _ => {
+                eprintln!("error: --panic={panic}: abort or trap");
+                std::process::exit(1);
+            }
+        });
+        true
+    } else if let Some(level) = v.strip_prefix("--opt-level=") {
+        config.opt_level = match level {
+            "z" => "z",
+            "s" => "s",
+            "2" => "2",
+            "3" => "3",
+            _ => {
+                eprintln!("error: --opt-level={level}: z, s, 2 or 3");
+                std::process::exit(1);
+            }
+        };
         true
     } else if v == "--wasm-opt" {
         config.wasm_opt = true;
@@ -133,11 +180,7 @@ fn apply_production_profile(config: &WasmConfig, args: Vec<String>) -> Vec<Strin
         out.push(arg.clone());
         index += 1;
     }
-    if config.lto && config.threads {
-        out.push("--profile=small".to_string());
-    } else {
-        out.push("--release".to_string());
-    }
+    out.push("--release".to_string());
     out
 }
 
@@ -164,7 +207,9 @@ pub fn handle_wasm(args: &[String]) -> Result<(), String> {
         optimize_size: false,
         wasm_opt: false,
         production: false,
-        lto: false,
+        lto: None,
+        opt_level: "z",
+        panic_trap: None,
         no_location_detail: false,
         size_report: false,
         keep_names: false,
@@ -200,12 +245,14 @@ pub fn handle_wasm(args: &[String]) -> Result<(), String> {
         "install-toolchain" => sdk::rustup_toolchain_install(),
         "build" => {
             let build_args = strip_wasm_options(&mut config, &args[1..]);
+            fill_production_defaults(&mut config);
             let build_args = apply_production_profile(&config, build_args);
             compile::build(config, &build_args)?;
             Ok(())
         }
         "run" => {
             let run_args = strip_wasm_options(&mut config, &args[1..]);
+            fill_production_defaults(&mut config);
             let run_args = apply_production_profile(&config, run_args);
             compile::run(config, &run_args)?;
             Ok(())
@@ -235,7 +282,9 @@ mod tests {
             optimize_size: false,
             wasm_opt: false,
             production: false,
-            lto: false,
+            lto: None,
+            opt_level: "z",
+            panic_trap: None,
             no_location_detail: false,
             size_report: false,
             keep_names: false,
@@ -309,45 +358,28 @@ mod tests {
         assert!(config.no_location_detail);
         assert!(config.size_report);
         assert!(config.keep_names);
-        assert!(!config.lto);
         assert_eq!(cargo_args, vec!["-p", "app", "--release"]);
     }
 
     #[test]
-    fn production_lto_opts_into_small_profile() {
+    fn production_fills_only_what_the_command_line_leaves_open() {
         let mut config = default_config();
-        let cargo_args = strip_wasm_options(
-            &mut config,
-            &args(&["--production", "--lto", "--release", "-p", "app"]),
-        );
+        let cargo_args = strip_wasm_options(&mut config, &args(&["--production", "--profile=small", "-p", "app"]));
+        fill_production_defaults(&mut config);
+        assert_eq!(apply_production_profile(&config, cargo_args), vec!["-p", "app", "--release"]);
+        assert_eq!(config.lto, Some("thin"));
+        assert_eq!(config.panic_trap, Some(true));
+        assert_eq!(config.opt_speed, Some(PRODUCTION_OPT_SPEED));
 
-        assert_eq!(
-            apply_production_profile(&config, cargo_args),
-            vec!["-p", "app", "--profile=small"]
-        );
-        assert!(config.lto);
-    }
+        for order in [["--production", "--lto=fat", "--panic=abort", "--opt-speed="], ["--opt-speed=", "--panic=abort", "--lto=fat", "--production"]] {
+            let mut config = default_config();
+            strip_wasm_options(&mut config, &args(&order));
+            fill_production_defaults(&mut config);
+            assert_eq!((config.lto, config.panic_trap, config.opt_speed), (Some("fat"), Some(false), Some("")));
+        }
 
-    #[test]
-    fn production_lto_does_not_force_small_profile_without_threads() {
         let mut config = default_config();
-        let cargo_args = strip_wasm_options(
-            &mut config,
-            &args(&[
-                "--production",
-                "--lto",
-                "--no-threads",
-                "--profile=small",
-                "-p",
-                "app",
-            ]),
-        );
-
-        assert_eq!(
-            apply_production_profile(&config, cargo_args),
-            vec!["-p", "app", "--release"]
-        );
-        assert!(!config.threads);
-        assert!(config.lto);
+        fill_production_defaults(&mut config);
+        assert_eq!((config.lto, config.panic_trap, config.opt_speed), (None, None, None), "a development build keeps its messages and its speed of building");
     }
 }

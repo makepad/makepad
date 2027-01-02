@@ -1509,13 +1509,7 @@ impl TileBuffers {
             + self
                 .labels
                 .iter()
-                .map(|label| {
-                    label.text.capacity()
-                        + label.source_layer.capacity()
-                        + label.road_kind.capacity()
-                        + label.name_key.capacity()
-                        + label.path_points.capacity() * std::mem::size_of::<(f32, f32)>()
-                })
+                .map(TileLabel::heap_bytes)
                 .sum::<usize>();
         let pins = self.pin_hits.capacity() * std::mem::size_of::<PinHit>()
             + self
@@ -1708,11 +1702,7 @@ impl TileBuffers {
             group.data.shrink_to_fit();
         }
         for label in &mut self.labels {
-            label.text.shrink_to_fit();
-            label.source_layer.shrink_to_fit();
-            label.road_kind.shrink_to_fit();
             label.path_points.shrink_to_fit();
-            label.name_key.shrink_to_fit();
         }
         for pin in &mut self.pin_hits {
             pin.info.shrink_to_fit();
@@ -5422,28 +5412,28 @@ fn build_tile_buffers_from_features_profiled(
                             .or_else(|| tags.get("brand"))
                             .is_some_and(|v| v.to_lowercase().contains("tesla"));
                         let pin_text = if is_tesla && charger_stalls >= 1.0 {
-                            format!("{:.0}", charger_stalls.min(99.0))
+                            CompactStr::from(format_args!("{:.0}", charger_stalls.min(99.0)))
                         } else if charger_kw >= 1.0 {
-                            format!("{:.0}", charger_kw.min(999.0))
+                            format_args!("{:.0}", charger_kw.min(999.0)).into()
                         } else {
-                            String::new()
+                            CompactStr::new()
                         };
                         if !pin_text.is_empty() {
                             labels.push(TileLabel {
                                 text: pin_text,
                                 priority: 1,
-                                source_layer: "chargers".to_string(),
-                                road_kind: format!(
+                                source_layer: "chargers".into(),
+                                road_kind: format_args!(
                                     "chp{}_{:.0}x{:.0}",
                                     icon_zoom_floor,
                                     point.0 * 4.0,
                                     point.1 * 4.0
-                                ),
+                                ).into(),
                                 color_class: crate::map::label::LABEL_CLASS_PIN,
                                 path_points: crate::map::label::point_label_path_pub((
                                     point.0, point.1,
                                 )),
-                                name_key: String::new(),
+                                name_key: CompactStr::new(),
                                 bbox: (0.0, 0.0, 0.0, 0.0),
                                         lift_m: 0.0,
                             });
@@ -5455,18 +5445,17 @@ fn build_tile_buffers_from_features_profiled(
                                 let brand = operator
                                     .split([' ', '/'])
                                     .next()
-                                    .unwrap_or("")
-                                    .to_string();
+                                    .unwrap_or("");
                                 if brand.len() >= 2 {
                                     labels.push(TileLabel {
-                                        text: brand,
+                                        text: brand.into(),
                                         priority: 3,
-                                        source_layer: "charger_brand".to_string(),
-                                        road_kind: format!(
+                                        source_layer: "charger_brand".into(),
+                                        road_kind: format_args!(
                                             "chb{:.0}x{:.0}",
                                             point.0 * 4.0,
                                             point.1 * 4.0
-                                        ),
+                                        ).into(),
                                         color_class: if operator.to_lowercase().contains("tesla")
                                         {
                                             crate::map::label::LABEL_CLASS_HEALTH
@@ -5481,7 +5470,7 @@ fn build_tile_buffers_from_features_profiled(
                                         path_points: crate::map::label::point_label_path_pub((
                                             point.0, point.1,
                                         )),
-                                        name_key: String::new(),
+                                        name_key: CompactStr::new(),
                                         bbox: (0.0, 0.0, 0.0, 0.0),
                                         lift_m: 0.0,
                                     });
@@ -12141,13 +12130,13 @@ mod bridge_probe_tests {
         let principal_limit = buffers.allocated_byte_size();
         let expected = principal_record_counts(&buffers);
         buffers.labels.push(TileLabel {
-            text: "label".repeat(2_048),
+            text: "label".repeat(2_048).into(),
             priority: 0,
-            source_layer: "synthetic".repeat(512),
-            road_kind: "residential".repeat(512),
+            source_layer: "synthetic".repeat(512).into(),
+            road_kind: "residential".repeat(512).into(),
             color_class: 0,
-            path_points: vec![(0.0, 0.0); 1_024],
-            name_key: "name".repeat(2_048),
+            path_points: vec![(0.0, 0.0); 1_024].into(),
+            name_key: "name".repeat(2_048).into(),
             bbox: (0.0, 0.0, 1.0, 1.0),
             lift_m: 0.0,
         });
@@ -12209,13 +12198,13 @@ mod bridge_probe_tests {
         buffers.fill_3d = dense_stream(3_000, ROOF_TYPED_VERTEX_BYTES);
         buffers.labels = (0..2_000)
             .map(|index| TileLabel {
-                text: format!("dense label {index}"),
+                text: format!("dense label {index}").into(),
                 priority: 0,
-                source_layer: "synthetic".to_string(),
-                road_kind: "residential".to_string(),
+                source_layer: "synthetic".into(),
+                road_kind: "residential".into(),
                 color_class: 0,
-                path_points: vec![(0.0, 0.0); 8],
-                name_key: format!("dense label {index}"),
+                path_points: vec![(0.0, 0.0); 8].into(),
+                name_key: format!("dense label {index}").into(),
                 bbox: (0.0, 0.0, 1.0, 1.0),
                 lift_m: 0.0,
             })

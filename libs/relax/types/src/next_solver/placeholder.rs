@@ -1,18 +1,19 @@
 // ported from N:rustc_next_trait_solver/src/placeholder.rs @8d1a764
 use crate::infer::InferCtxt;
 use crate::types::{Types, TyId, TyKind, RegionId, RegionKind, UniverseIndex, BoundVar, BoundTy, PlaceholderType};
-use crate::types::fold::{TypeFolder, super_fold_ty, super_fold_const};
+use crate::types::fold::{SmallMap, TypeFolder, super_fold_ty, super_fold_const};
 use crate::consts::{Const, ConstKind, BoundConst, PlaceholderConst};
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 
 pub struct BoundVarReplacer<'a, 'tcx> {
     pub infcx: &'a InferCtxt<'tcx>, pub universe_indices: &'a mut Vec<Option<UniverseIndex>>,
-    pub mapped_regions: HashMap<(UniverseIndex, BoundVar), BoundVar>,
-    pub mapped_types: HashMap<PlaceholderType, BoundTy>, pub mapped_consts: HashMap<PlaceholderConst, BoundConst>,
+    mapped_regions: SmallMap<(UniverseIndex, BoundVar), BoundVar>,
+    /// (the last kind a variable is met under is the one it gets back: no `SmallMap`, which keeps the first)
+    mapped_types: HashMap<PlaceholderType, BoundTy>, mapped_consts: SmallMap<PlaceholderConst, BoundConst>,
 }
 impl<'a, 'tcx> BoundVarReplacer<'a, 'tcx> {
     pub fn new(infcx: &'a InferCtxt<'tcx>, universe_indices: &'a mut Vec<Option<UniverseIndex>>) -> Self {
-        Self { infcx, universe_indices, mapped_regions: HashMap::new(), mapped_types: HashMap::new(), mapped_consts: HashMap::new() }
+        Self { infcx, universe_indices, mapped_regions: SmallMap::new(), mapped_types: HashMap::default(), mapped_consts: SmallMap::new() }
     }
     fn universe_for(&mut self, debruijn: u32, depth: u32) -> UniverseIndex {
         let index = (self.universe_indices.len() + depth as usize).checked_sub(debruijn as usize + 1).expect("escaping bound variable beyond normalization binders");
@@ -51,7 +52,7 @@ impl TypeFolder for PlaceholderReplacer<'_, '_> {
     fn fold_region(&mut self, tys: &Types, r: RegionId, depth: u32) -> RegionId {
         let r = if let RegionKind::ReVar(vid) = tys.region_kind(r) { self.replacer.infcx.inner.borrow_mut().unwrap_region_constraints().shallow_resolve_region_var(tys, vid) } else { r };
         if let RegionKind::RePlaceholder { universe, var } = tys.region_kind(r) {
-            if let Some(&bound) = self.replacer.mapped_regions.get(&(universe, var)) { return tys.intern_region(RegionKind::ReBound(self.index(universe, depth), bound)); }
+            if let Some(bound) = self.replacer.mapped_regions.get((universe, var)) { return tys.intern_region(RegionKind::ReBound(self.index(universe, depth), bound)); }
         }
         r
     }
@@ -65,7 +66,7 @@ impl TypeFolder for PlaceholderReplacer<'_, '_> {
     fn fold_const(&mut self, tys: &Types, ct: Const, depth: u32) -> Const {
         let ct = self.replacer.infcx.shallow_resolve_const(ct);
         if let ConstKind::Placeholder(p) = tys.const_kind(ct) {
-            if let Some(&bound) = self.replacer.mapped_consts.get(&p) { return tys.intern_const(ConstKind::Bound(self.index(p.universe, depth), bound)); }
+            if let Some(bound) = self.replacer.mapped_consts.get(p) { return tys.intern_const(ConstKind::Bound(self.index(p.universe, depth), bound)); }
         }
         super_fold_const(tys, ct, self, depth)
     }

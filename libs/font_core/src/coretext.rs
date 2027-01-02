@@ -1,8 +1,8 @@
-//! CoreText outline fallback (macOS only).
+//! CoreText outline fallback (Apple platforms).
 //!
 //! Apple has started shipping system fonts whose only outline table is the
 //! proprietary `hvgl` ("hierarchical variable glyphs") format — e.g.
-//! PingFangUI.ttc on macOS 26+ carries no `glyf`/`CFF`/`CFF2` at all, so
+//! PingFang on macOS 26+ and on iOS carries no `glyf`/`CFF`/`CFF2` at all, so
 //! `ttf_parser::Face::outline_glyph` returns `None` for every glyph and the
 //! text stack renders nothing. Everything else in such fonts (`cmap`,
 //! `hmtx`/`HVAR`, `GSUB`) is standard and keeps working through ttf_parser /
@@ -26,9 +26,11 @@
 //! 2. by scanning the system UI font's default cascade lists for CJK
 //!    languages — hidden system fonts like `.PingFangUITextSC-Default` are
 //!    reachable there — then
-//! 3. by writing the face out as a standalone sfnt and loading it via
-//!    `CTFontManagerCreateFontDescriptorsFromURL` (for any future
-//!    ttf_parser-unreadable font that CoreText *can* load from disk).
+//! 3. on macOS, by writing the face out as a standalone sfnt and loading it
+//!    via `CTFontManagerCreateFontDescriptorsFromURL` (for any future
+//!    ttf_parser-unreadable font that CoreText *can* load from disk). The
+//!    faces that get here today are the ones it refuses, so the other
+//!    platforms skip a write of many megabytes into the app's container.
 //!
 //! Every candidate is validated against the ttf_parser view of the face —
 //! glyph count plus a handful of cmap probes — so a substituted or merely
@@ -42,8 +44,9 @@ use {
     ttf_parser,
     ttf_parser::OutlineBuilder,
     std::ffi::c_void,
-    std::path::PathBuf,
 };
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 // ─── Minimal CoreFoundation / CoreGraphics / CoreText FFI ───
 
@@ -99,6 +102,7 @@ extern "C" {
         encoding: u32,
         is_external_representation: bool,
     ) -> *const c_void;
+    #[cfg(target_os = "macos")]
     fn CFURLCreateFromFileSystemRepresentation(
         allocator: *const c_void,
         buffer: *const u8,
@@ -146,6 +150,7 @@ extern "C" {
         attributes: *const c_void,
     ) -> *const c_void;
     fn CTFontDescriptorCreateWithAttributes(attributes: *const c_void) -> *const c_void;
+    #[cfg(target_os = "macos")]
     fn CTFontManagerCreateFontDescriptorsFromURL(file_url: *const c_void) -> *const c_void;
     fn CTFontCreateUIFontForLanguage(
         ui_type: u32,
@@ -187,6 +192,7 @@ unsafe fn cf_string(s: &str) -> *const c_void {
 /// sfnt (header + table directory with rewritten offsets + table data).
 /// Table checksums are copied verbatim; CoreText does not verify them.
 /// Non-collection data is passed through (copied) as-is.
+#[cfg(target_os = "macos")]
 fn extract_single_face_sfnt(data: &[u8], index: u32) -> Option<Vec<u8>> {
     fn be32(data: &[u8], offset: usize) -> Option<u32> {
         data.get(offset..offset + 4)
@@ -311,6 +317,7 @@ pub(super) struct CoreTextFace {
     ct_font: *const c_void,
     /// Standalone sfnt written to the temp dir when the font could only be
     /// loaded by URL; kept for the CTFont's lifetime, removed on drop.
+    #[cfg(target_os = "macos")]
     temp_sfnt_path: Option<PathBuf>,
 }
 
@@ -321,6 +328,7 @@ impl Drop for CoreTextFace {
                 CFRelease(self.ct_font);
             }
         }
+        #[cfg(target_os = "macos")]
         if let Some(path) = self.temp_sfnt_path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -343,6 +351,7 @@ impl CoreTextFace {
         let reference = FaceReference::from_face(&face);
 
         let mut ct_font = std::ptr::null();
+        #[cfg(target_os = "macos")]
         let mut temp_sfnt_path = None;
 
         // Route 1: resolve by PostScript name (non-hidden fonts).
@@ -368,6 +377,7 @@ impl CoreTextFace {
 
         // Route 3: write the face out as a standalone sfnt and load it by
         // URL through the font manager.
+        #[cfg(target_os = "macos")]
         if ct_font.is_null() {
             unsafe {
                 if let Some((candidate, path)) =
@@ -410,6 +420,7 @@ impl CoreTextFace {
 
         Some(Self {
             ct_font,
+            #[cfg(target_os = "macos")]
             temp_sfnt_path,
         })
     }
@@ -532,6 +543,7 @@ unsafe fn create_ct_font_via_system_cascade(
     std::ptr::null()
 }
 
+#[cfg(target_os = "macos")]
 unsafe fn create_ct_font_from_temp_sfnt(
     data: &[u8],
     index: u32,
@@ -680,6 +692,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn single_face_font_passes_through() {
         let path = concat!(

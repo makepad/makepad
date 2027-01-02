@@ -10,10 +10,11 @@
 //! Attached through it: the VirtIO block and input devices of x86_64 and the VirtIO input
 //! device of the arm64 virtual board (`dma`, `irq`, `recovery`, device power leases), the arm64
 //! boards' package thermal sensor (`power`) and the Apple PMP firmware mailbox (`mailbox`).
+//! The RK3399 board's interrupt lines go through `irq` too; none of its drivers has attached one.
 
 #[cfg(any(target_arch = "x86_64", feature = "board-virt"))]
 pub mod dma;
-#[cfg(any(target_arch = "x86_64", feature = "board-virt"))]
+#[cfg(any(target_arch = "x86_64", all(feature = "board-rk3399", not(feature = "board-apple"))))]
 pub mod irq;
 #[cfg(feature = "board-apple")]
 pub mod mailbox;
@@ -46,6 +47,12 @@ pub fn record(flight: DriverFlight) {
     let _ = FLIGHT.push(flight.event(FLIGHT_SOURCE, now_ns()));
 }
 
+/// Writes a record another kernel source tagged itself (the executive's timers).
+#[cfg(any(target_arch = "x86_64", all(feature = "board-rk3399", not(feature = "board-apple"))))]
+pub fn record_event(event: makepad_os_core::flight_ring::FlightEvent) {
+    let _ = FLIGHT.push(event);
+}
+
 #[cfg(any(target_arch = "x86_64", feature = "board-virt"))]
 mod attach {
     use super::{record, FLIGHT};
@@ -55,11 +62,6 @@ mod attach {
     use makepad_os_core::flight_format::split_event_tag;
     use makepad_os_core::flight_ring::FlightEvent;
     use makepad_os_core::hal::HalError;
-
-    /// Writes a record another kernel source tagged itself (the executive's timers).
-    pub fn record_event(event: FlightEvent) {
-        let _ = FLIGHT.push(event);
-    }
 
     /// The newest records about `device`, oldest first, as many as `out` holds.
     pub fn recent(device: DeviceId, out: &mut [FlightEvent]) -> usize {

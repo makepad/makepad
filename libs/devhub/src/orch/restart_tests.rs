@@ -662,7 +662,7 @@ fn a_master_restart_ends_nothing() {
     assert!(!quick_lease.is_empty() && !live.lines().any(|l| l.contains(&format!("\"id\":\"{quick_lease}\"")) && !l.contains("\"state\":\"cleaning\"")), "released: {}\n{live}", quick.to_json());
     crate::state::Store::open_quiet(&home.join("devhub"), "").unwrap().update(|d| {
         let j = d.jobs.iter_mut().find(|j| j.lane == "exited").unwrap();
-        (j.state, j.ended_ms, j.log) = ("running".into(), 0, String::new());
+        (j.state, j.ended_ms, j.log) = ("running".into(), 0, Default::default());
         (j.errors, j.tail) = (Vec::new(), Vec::new());
     }).unwrap();
     // and its lease's end as a master leaves it that dies before its ledger line: the line kept

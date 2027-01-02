@@ -219,7 +219,7 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
         };
         // rustc_borrowck: `MoveData::gather_moves(body, tcx, |_| true)`.
         let moves = MoveData::gather_moves(&mut mir, prog, tcx, env, &|_| true);
-        let has_loans = mir.basic_blocks.iter().flat_map(|b| &b.statements).any(|s| matches!(&s.kind, crate::mir::StatementKind::Assign(_, crate::mir::Rvalue::Ref(..))));
+        let has_loans = mir.basic_blocks.iter().flat_map(|b| &b.statements).any(|s| matches!(s.kind, crate::mir::StatementKind::Assign(_, rv) if matches!(mir.arena[rv], crate::mir::Rvalue::Ref(..))));
         let mut infcx = BorrowckInferCtxt::with_group_env(tcx, prog, tb.def, &group_env);
         infcx.root_typeck = Some(tb);
         let item_lo = prog.files[tb.file as usize].ast.item(prog.def(tb.def).item).lo;

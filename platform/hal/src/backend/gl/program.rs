@@ -206,7 +206,7 @@ impl Renderer {
         });
         let _ = state.linked.set(result);
         state.epoch.fetch_add(1, Ordering::Release);
-        (self.mailbox.wake)();
+        self.mailbox.wake.ring();
     }
 
     pub fn poll_links(&mut self) {

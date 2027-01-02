@@ -404,6 +404,7 @@ pub(super) unsafe fn stale_how_in(u: &Unit, pc: u64, sp_top: u64, sp_below: u64,
         CallKind::Direct(t) => match u.slots.find(0, t) {
             Some((slot, _)) if slot_word(u, slot) == pc => format!("CALLED through slot `{}`'s thunk by {}: the slot still names this code (a fn pointer the program kept is the slot's thunk; its code was invalidated and nothing replaced it)", short_name(&u.display_name(slot)), caller),
             Some((slot, _)) => format!("CALLED through slot `{}`'s thunk by {}: the thunk head still jumped to this version (a call racing the slot word's update; the word is now {:#x})", short_name(&u.display_name(slot)), caller, slot_word(u, slot)),
+            None if u.code.read().unwrap_or_else(|e| e.into_inner()).entry_pad_at(t).is_some() => format!("CALLED through this version's entry pad by {}: a call racing the slot word's update", caller),
             None if u.veneers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, &v)| v == t) => format!("CALLED through a veneer at {:#x} by {}: the veneer was placed for this version's address", t, caller),
             None => format!("CALLED by {} through {:#x}", caller, t),
         },
@@ -502,8 +503,9 @@ pub(crate) fn frames_from_raw_in(up: *mut Unit, pc: u64, pc_is_ret: bool, raw: &
 }
 
 /// Reports a panic and leaves to the recovery point; with the register block of a panic
-/// trampoline (`regs`), the frames' cleanup pads run on the way (unwind_walk).
-pub(super) fn raise_with(kind: &str, message: String, site: u64, fault: u64, rbp: u64, ret: u64, regs: *const u64) -> ! {
+/// trampoline (`regs`) and its frame's sp, the frames' cleanup pads run on the way (unwind_walk).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn raise_with(kind: &str, message: String, site: u64, fault: u64, rbp: u64, ret: u64, regs: *const u64, sp: u64) -> ! {
     let frames = collect_frames(rbp, ret, true);
     let location = PANIC_LOC.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let info = PanicInfo { kind: kind.to_string(), message, site, frames, fault_addr: fault, location };
@@ -554,7 +556,7 @@ pub(super) fn raise_with(kind: &str, message: String, site: u64, fault: u64, rbp
         v.push(String::new());
     });
     if !regs.is_null() {
-        unsafe { unwind_walk(regs) }
+        unsafe { unwind_walk(regs, sp) }
     }
     CLEANING.with(|c| c.set(0));
     UNWINDING.with(|c| c.set(false));
@@ -638,7 +640,7 @@ pub(crate) fn rt_boundary_panic(entry: &str, p: Box<dyn std::any::Any + Send>) -
     drop(p);
     let fp = own_frame_pointer!();
     let ret = if fp == 0 { 0 } else { unsafe { *((fp + 8) as *const u64) } };
-    raise_with("panic", message, 0, 0, fp, ret, std::ptr::null())
+    raise_with("panic", message, 0, 0, fp, ret, std::ptr::null(), 0)
 }
 
 pub(crate) const LONG_RUNNING_CONST_EVAL: &str = "constant evaluation is taking a long time";
@@ -734,6 +736,9 @@ pub(crate) fn leave_pending_panic() -> ! {
 /// point (`run_thread_body`). A thread with neither (native code called into JIT code) cannot
 /// leave: it parks for good.
 pub(crate) fn leave_thread(kind: &str, message: String) -> ! {
+    // The host reads the record after the program's heap is gone. No guard on the way out drops: the
+    // recovery point is in this phase too.
+    let _kept = crate::zone_alloc::kept();
     let mut ctx = ctx_ptr();
     if unsafe { *ctx } == 0 {
         ctx = END_CTX.with(|c| c.get() as *mut u64);
@@ -822,8 +827,31 @@ pub(super) fn rt_panic_bounds(idx: u64, len: u64, site: u64, _a3: u64, _a4: u64,
 
 pub(super) type RuntimePanicHook = extern "C" fn(*const u8, usize, *const u8, usize, u32, u32, bool);
 
-pub(super) extern "C" fn relax_set_panic_hook(hook: RuntimePanicHook) {
-    unsafe { (*cur_unit()).panic_hook.store(hook as usize, Ordering::Release) };
+/// Sets std's hook. 1 if a panic may have begun to unwind without it (`unwind_hook`), else 0.
+/// (A std that declares no result ignores it.)
+pub(super) extern "C" fn relax_set_panic_hook(hook: RuntimePanicHook) -> u8 {
+    let u = unsafe { &*cur_unit() };
+    u.panic_hook.store(hook as usize, Ordering::SeqCst);
+    u.unwind_seen.load(Ordering::SeqCst) as u8
+}
+
+/// std's hook for a panic that is about to unwind. Every runtime entry that starts an unwind asks
+/// here first: it marks the unit and then reads the hook, as `relax_set_panic_hook` sets the hook
+/// and then reads the mark. So either the panic finds the hook, or std hears of the panic.
+fn unwind_hook() -> Option<RuntimePanicHook> {
+    let u = unsafe { &*cur_unit() };
+    u.unwind_seen.store(true, Ordering::SeqCst);
+    let hook = u.panic_hook.load(Ordering::SeqCst);
+    (hook != 0 && !in_const_eval()).then(|| unsafe { std::mem::transmute(hook) })
+}
+
+/// `unwind_hook` for a panic with no report left to make: a null file asks std only to mark its
+/// UNWINDS and keep the message as the payload, if it has none. A loaded module's panic is another
+/// std's, and the host's has asked the runtime since it loaded one (std::relax::Module).
+pub(super) fn note_unwind(message: &str) {
+    if let Some(hook) = unwind_hook().filter(|_| !crate::sandbox::in_loaded_module()) {
+        hook(message.as_ptr(), message.len(), std::ptr::null(), 0, 0, 0, false);
+    }
 }
 
 /// std's default panic hook (std::panic::trampoline) for the calling program, which std's
@@ -853,6 +881,8 @@ pub(super) extern "C" fn relax_std_default_hook() -> usize {
 
 /// Runtime checks keep their host calls; std records their payload and runs the hook here.
 pub(super) fn raise_runtime_panic(mut message: String, site: u64, use_site_message: bool, regs: *const u64) -> ! {
+    // Reclaim any announced wait before allocating or running the program's panic hook.
+    crate::inspect::wait_abandoned();
     let (constant, file, line, col) = {
         let _kept = crate::zone_alloc::kept();
         let u = unsafe { &*cur_unit() };
@@ -872,10 +902,8 @@ pub(super) fn raise_runtime_panic(mut message: String, site: u64, use_site_messa
     if let Some(msg) = constant {
         message = msg.to_string();
     }
-    let hook = unsafe { (*cur_unit()).panic_hook.load(Ordering::Acquire) };
-    if hook != 0 && !in_const_eval() {
+    if let Some(hook) = unwind_hook() {
         let msg = constant.unwrap_or(&message);
-        let hook: RuntimePanicHook = unsafe { std::mem::transmute(hook) };
         hook(msg.as_ptr(), msg.len(), file.as_ptr(), file.len(), line, col, constant.is_some());
     }
     raise_unwinding("panic", message, site, regs)
@@ -884,6 +912,7 @@ pub(super) fn raise_runtime_panic(mut message: String, site: u64, use_site_messa
 rt_fn! {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rt_panic_impl(msg: *const u8, len: u64, file: *const u8, file_len: u64, line: u64, col: u64, regs: *const u64, _a7: u64) {
+    crate::inspect::wait_abandoned();
     // a module's text (its twin's call: the pointers masked into its window, the lengths cut to
     // 4096 bytes and the window's end) is read first as fault-safe code, so an unmapped page
     // ends the module's call as its own read would, not the process in the decoding below
@@ -891,6 +920,7 @@ pub(crate) fn rt_panic_impl(msg: *const u8, len: u64, file: *const u8, file_len:
     crate::sandbox::touch_module_text(file as u64, file_len);
     let m = unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(msg, len as usize)).into_owned() };
     let f = unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(file, file_len as usize)).into_owned() };
+    note_unwind(&m);
     PANIC_LOC.with(|l| *l.borrow_mut() = format!("{}:{}:{}", f, line as u32, col as u32));
     raise_unwinding("panic", m, u64::MAX, regs)
 }

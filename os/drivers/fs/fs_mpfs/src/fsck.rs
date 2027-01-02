@@ -1,6 +1,6 @@
 //! Recovery shares the on-disk decoders with the mount, but derives
 //! ownership from forward edges independently of both allocation indexes.
-use crate::{btree::{compare, Node, Row, MAX_LEVEL}, format::*, fs::*, space::Space,
+use crate::{btree::{compare, Node, Rec, Row, MAX_LEVEL}, format::*, fs::*, space::Space,
     Error, Mpfs, MpfsBlockDevice, Result};
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::String, vec, vec::Vec};
 
@@ -78,7 +78,7 @@ impl Inventory {
 
     fn tree<D: MpfsBlockDevice>(&mut self, fs: &mut Mpfs<D>, id: u8, root: u64) -> Result<Vec<Row>> {
         let mut seen = BTreeSet::new();
-        let mut work = vec![(root, None, None::<Vec<u8>>)];
+        let mut work = vec![(root, None, None::<Row>)];
         let mut rows: Vec<Row> = Vec::new();
         while let Some((b, level, first)) = work.pop() {
             self.unique(seen.insert(b) && !self.data.contains_key(&b))?;
@@ -87,9 +87,9 @@ impl Inventory {
                 self.unique(fresh && !self.counts.contains_key(&b))?;
             }
             let node = fs.node(id, b)?;
-            if let Some(expected) = level { ensure(node.level == expected)? }
-            if let Some(key) = first {
-                ensure(node.rows.first().is_some_and(|r| r.key == key))?;
+            if let Some(expected) = level { ensure(node.level() == expected)? }
+            if let Some(link) = first {
+                ensure(node.recs().next().is_some_and(|r| r.key == link.rec().key))?;
             }
             if let Some(prev) = self.nodes.insert(b, id) {
                 self.unique(prev == id && id == FS)?;
@@ -101,14 +101,14 @@ impl Inventory {
                     self.link(p)?;
                 }
             }
-            if node.level == 0 {
-                if let (Some(a), Some(z)) = (rows.last(), node.rows.first()) {
-                    ensure(compare(&a.key, &z.key).is_lt())?;
+            if node.level() == 0 {
+                if let (Some(a), Some(z)) = (rows.last(), node.recs().next()) {
+                    ensure(compare(a.rec().key, z.key).is_lt())?;
                 }
-                rows.extend(node.rows.iter().cloned());
+                rows.extend(node.rows());
             } else {
-                for row in node.rows.iter().rev() {
-                    work.push((row.ptr()?, Some(node.level - 1), Some(row.key.clone())));
+                for row in node.rows().rev() {
+                    work.push((row.rec().ptr()?, Some(node.level() - 1), Some(row)));
                 }
             }
         }
@@ -119,10 +119,11 @@ impl Inventory {
         let sb = fs.sb.clone();
         let refs = self.tree(fs, REFS, sb.refcount_tree_root)?;
         let mut expected = self.counts.iter().filter(|(_, n)| **n > 1);
-        for row in refs {
-            let start = int(&row.key, 0)?;
-            let len = int32(&row.value, 0)? as u64;
-            let count = int32(&row.value, 4)?;
+        for row in &refs {
+            let row = row.rec();
+            let start = int(row.key, 0)?;
+            let len = int32(row.value, 0)? as u64;
+            let count = int32(row.value, 4)?;
             ensure(len > 0 && row.value.len() == 8 && count > 1 && len <= sb.total_blocks.saturating_sub(start))?;
             for b in start..start + len {
                 ensure(expected.next() == Some((&b, &count)))?;
@@ -133,8 +134,9 @@ impl Inventory {
         let used = SLOTS + self.counts.len() as u64 + self.index.len() as u64;
         let mut free = 0;
         let mut end = SLOTS - 1;
-        for row in rows {
-            let start = int(&row.key, 0)?;
+        for row in &rows {
+            let row = row.rec();
+            let start = int(row.key, 0)?;
             let n = row.ptr()?;
             self.unique(start >= end)?;
             ensure(start > end && n != 0 && n <= sb.total_blocks.saturating_sub(start))?;
@@ -176,17 +178,17 @@ struct Namespace {
 }
 
 impl Namespace {
-    fn record(&mut self, row: &Row) -> Result<()> {
-        let ino = int(&row.key, 0)?;
+    fn record(&mut self, row: Rec<'_>) -> Result<()> {
+        let ino = int(row.key, 0)?;
         match row.key[8] {
             INODE => {
                 ensure(ino != 0 && row.key.len() == 9)?;
-                self.inodes.insert(ino, Inode::decode(ino, &row.value)?);
+                self.inodes.insert(ino, Inode::decode(ino, row.value)?);
             }
             DIRENT => self.dirs.entry(ino).or_default().push(DirEntry::decode(row)?),
             ORPHAN => {
                 ensure(ino == 0 && row.key.len() == 17 && row.value.is_empty())?;
-                self.orphans.insert(int(&row.key, 9)?);
+                self.orphans.insert(int(row.key, 9)?);
             }
             XATTR => {
                 ensure(valid(&string(&row.key[9..])?))?;
@@ -279,7 +281,7 @@ fn audit_root<D: MpfsBlockDevice>(fs: &mut Mpfs<D>, inv: &mut Inventory, root: u
     snapshot: Option<Snapshot>, scrub: bool) -> Result<Audit> {
     let mut ns = Namespace::default();
     let mut audit = Audit { snapshot, ..Audit::default() };
-    for row in inv.tree(fs, FS, root)? { ns.record(&row)? }
+    for row in inv.tree(fs, FS, root)? { ns.record(row.rec())? }
     ns.links(&mut audit)?;
     for (&ino, inode) in &ns.inodes {
         ensure(ino < fs.sb.next_ino && inode.owner != 0 && inode.owner < fs.sb.next_ino)?;
@@ -293,8 +295,8 @@ fn audit_root<D: MpfsBlockDevice>(fs: &mut Mpfs<D>, inv: &mut Inventory, root: u
         let mut end = 0;
         let mut blocks = 0;
         for row in inv.tree(fs, FS, inode.extent_root)? {
-            ensure(row.key.starts_with(&key(inode.owner, EXTENT, &[])))?;
-            let e = Extent::decode(&row)?;
+            ensure(row.rec().key.starts_with(&key(inode.owner, EXTENT, &[])))?;
+            let e = Extent::decode(row.rec())?;
             ensure(e.page >= end && e.end() <= inode.size.div_ceil(BS))?;
             end = e.end();
             blocks += e.crc.len() as u64;
@@ -333,7 +335,7 @@ fn audit_all<D: MpfsBlockDevice>(fs: &mut Mpfs<D>, inv: &mut Inventory, scrub: b
     let table = inv.tree(fs, SNAPS, sb.snap_tree_root)?;
     let mut audits = vec![audit_root(fs, inv, sb.fs_tree_root, None, scrub)?];
     for row in table {
-        let snap = Snapshot::decode(&row)?;
+        let snap = Snapshot::decode(row.rec())?;
         ensure(snap.id != 0 && snap.id < sb.next_snap && snap.txg > 0 && snap.txg <= sb.txg)?;
         audits.push(audit_root(fs, inv, snap.fs_tree_root, Some(snap), scrub)?);
     }
@@ -474,7 +476,7 @@ pub fn repair(dev: &mut impl MpfsBlockDevice, dry_run: bool) -> Result<RepairRep
                 fix_namespace(fs, audit)?;
                 snap.fs_tree_root = fs.sb.fs_tree_root;
                 fs.sb.snap_tree_root = fs.update(SNAPS, fs.sb.snap_tree_root,
-                    snap.id.to_le_bytes().to_vec(), Some(snap.encode()))?;
+                    &snap.id.to_le_bytes(), Some(&snap.encode()))?;
                 fs.sb.fs_tree_root = current;
             } else {
                 fix_namespace(fs, audit)?;
@@ -506,7 +508,7 @@ fn restore_snapshot<D: MpfsBlockDevice>(dev: &mut D, sb: &Superblock,
     let mut space = inv.rebuild(sb.total_blocks)?;
     // Protect the departing transaction, even if its namespace is unreadable.
     for b in old.free.occupied(sb.total_blocks) {
-        if !inv.counts.contains_key(&b) { space.deferred_free.insert(b); }
+        if !inv.counts.contains_key(&b) { space.deferred_free.insert(b, 1)? }
     }
     space.free = old.free;
     fs.space = Some(space);
@@ -516,9 +518,8 @@ fn restore_snapshot<D: MpfsBlockDevice>(dev: &mut D, sb: &Superblock,
     if !intact {
         fs.sb.snap_tree_root = 0;
         fs.atomic(|fs| {
-            let mut table = Node::empty(SNAPS);
-            table.rows.push(Row::new(snap.id.to_le_bytes().to_vec(), snap.encode()));
-            fs.sb.snap_tree_root = fs.stage(table)?;
+            let row = Rec { key: &snap.id.to_le_bytes(), value: &snap.encode() };
+            fs.sb.snap_tree_root = fs.stage(Node::new(SNAPS, 0, [row])?)?;
             Ok(())
         })?;
     }
@@ -569,22 +570,22 @@ pub fn rollback_to_last_valid(dev: &mut impl MpfsBlockDevice) -> Result<Rollback
 // newest independently checksummed copy of each surviving key. As with
 // older ring slots, this emergency pass can include previously deleted files.
 fn scan_leaves(dev: &mut impl MpfsBlockDevice, sb: &Superblock) -> Namespace {
-    let mut records: BTreeMap<Vec<u8>, (u64, Row)> = BTreeMap::new();
-    let mut page = [0; BLOCK_SIZE];
+    let mut records: BTreeMap<Vec<u8>, (u64, Vec<u8>)> = BTreeMap::new();
+    let mut node = Node([0; BLOCK_SIZE]);
     for b in SLOTS..sb.total_blocks {
-        if dev.read_block(b, &mut page).is_err() || &page[..4] != b"MPBT"
-            || page[4] != 0 || page[5] != FS || verify(&mut page, 24).is_err() { continue }
-        let Ok(node) = Node::decode(&page, sb, FS, b) else { continue };
-        let Ok(txg) = int(&page, 8) else { continue };
-        for row in node.rows {
+        if dev.read_block(b, &mut node.0).is_err() || &node.0[..4] != b"MPBT"
+            || node.level() != 0 || node.id() != FS || verify(&mut node.0, 24).is_err()
+            || node.check(sb, FS, b).is_err() { continue }
+        let Ok(txg) = int(&node.0, 8) else { continue };
+        for row in node.recs() {
             if matches!(row.key[8], INODE | DIRENT)
-                && records.get(&row.key).is_none_or(|(t, _)| *t < txg) {
-                records.insert(row.key.clone(), (txg, row));
+                && records.get(row.key).is_none_or(|(t, _)| *t < txg) {
+                records.insert(row.key.to_vec(), (txg, row.value.to_vec()));
             }
         }
     }
     let mut ns = Namespace::default();
-    for (_, row) in records.values() { let _ = ns.record(row); }
+    for (key, (_, value)) in &records { let _ = ns.record(Rec { key, value }); }
     ns
 }
 
@@ -607,14 +608,14 @@ pub fn salvage(dev: &mut impl MpfsBlockDevice, emit: &mut dyn FnMut(&str, &[u8])
         while let Some((b, parent)) = work.pop() {
             if !seen.insert(b) { continue }
             match Node::read(dev, &sb, FS, b) {
-                Ok(node) if node.level < parent && node.level == 0 => {
-                    for row in &node.rows {
+                Ok(node) if node.level() < parent && node.level() == 0 => {
+                    for row in node.recs() {
                         if ns.record(row).is_err() { report.skipped += 1 }
                     }
                 }
-                Ok(node) if node.level < parent => {
-                    for row in node.rows {
-                        if let Ok(child) = row.ptr() { work.push((child, node.level)) }
+                Ok(node) if node.level() < parent => {
+                    for row in node.recs() {
+                        if let Ok(child) = row.ptr() { work.push((child, node.level())) }
                     }
                 }
                 _ => {

@@ -1097,12 +1097,12 @@ impl DrawTreeBranches {
         let light_dir = TREE_BRANCH_LIGHT_DIR.normalize();
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_light_dir),
+            id!(u_tree_light_dir),
             &[light_dir.x, light_dir.y, light_dir.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_light_color),
+            id!(u_tree_light_color),
             &[
                 TREE_BRANCH_LIGHT_COLOR.x,
                 TREE_BRANCH_LIGHT_COLOR.y,
@@ -1111,7 +1111,7 @@ impl DrawTreeBranches {
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_bark_dark),
+            id!(u_tree_bark_dark),
             &[
                 TREE_BRANCH_BARK_DARK.x,
                 TREE_BRANCH_BARK_DARK.y,
@@ -1120,7 +1120,7 @@ impl DrawTreeBranches {
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_bark_light),
+            id!(u_tree_bark_light),
             &[
                 TREE_BRANCH_BARK_LIGHT.x,
                 TREE_BRANCH_BARK_LIGHT.y,
@@ -1128,10 +1128,10 @@ impl DrawTreeBranches {
             ],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_tree_ambient), &[0.34]);
+            .set_uniform(cx.cx, id!(u_tree_ambient), &[0.34]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_camera_pos),
+            id!(u_tree_camera_pos),
             &[camera_pos.x, camera_pos.y, camera_pos.z],
         );
     }
@@ -1196,12 +1196,12 @@ impl DrawTreeLeaves {
         let light_dir = TREE_LEAF_LIGHT_DIR.normalize();
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_light_dir),
+            id!(u_tree_light_dir),
             &[light_dir.x, light_dir.y, light_dir.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_light_color),
+            id!(u_tree_light_color),
             &[
                 TREE_LEAF_LIGHT_COLOR.x,
                 TREE_LEAF_LIGHT_COLOR.y,
@@ -1210,24 +1210,24 @@ impl DrawTreeLeaves {
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_leaf_dark),
+            id!(u_tree_leaf_dark),
             &[TREE_LEAF_DARK.x, TREE_LEAF_DARK.y, TREE_LEAF_DARK.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_leaf_light),
+            id!(u_tree_leaf_light),
             &[TREE_LEAF_LIGHT.x, TREE_LEAF_LIGHT.y, TREE_LEAF_LIGHT.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_leaf_glow),
+            id!(u_tree_leaf_glow),
             &[TREE_LEAF_GLOW.x, TREE_LEAF_GLOW.y, TREE_LEAF_GLOW.z],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_tree_ambient), &[0.18]);
+            .set_uniform(cx.cx, id!(u_tree_ambient), &[0.18]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_tree_camera_pos),
+            id!(u_tree_camera_pos),
             &[camera_pos.x, camera_pos.y, camera_pos.z],
         );
     }

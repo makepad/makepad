@@ -5,7 +5,8 @@
 //! packages, verified in-process and installed through `dho900-img`.
 //! x86-64 PCs (AMD, Intel and NVIDIA GPUs; standard UEFI): a bootable USB
 //! stick built in-process (`x86_esp_image`, `usb_stick`) and an in-place dual
-//! boot beside Windows or Linux (`pc_dualboot`). Raspberry Pi 5: SD media and
+//! boot beside Windows or Linux (`pc_dualboot`, with partitions of its own from
+//! `pc_partitions` and a headless command line, `pc_cli`). Raspberry Pi 5: SD media and
 //! one-shot SSH kits built with `rpi5_img` on the same device worker.
 pub use makepad_widgets;
 
@@ -13,7 +14,11 @@ pub mod apfs_bar;
 pub mod app_view;
 pub mod owner_prompt;
 pub mod panels;
+pub mod pc_cli;
 pub mod pc_dualboot;
+pub mod pc_partitions;
+pub mod pc_store_seed;
+pub mod pc_switch;
 pub mod qr_view;
 pub mod rigol_panels;
 pub mod rigol_view;

@@ -71,15 +71,14 @@ fn reference(arms: &[Vec<Vec<T>>], x: u64) -> u64 {
 fn build(arms: &[Vec<Vec<T>>]) -> Func {
     let mut f = Func::new("sw".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params = vec![x];
-    f.rets = vec![Cls::I];
+    f.set_params([x]);
+    f.set_rets([Cls::I]);
     let entry = f.block();
     let ret_block = |f: &mut Func, v: i64| -> u32 {
         let b = f.block();
         let r = f.vreg(Cls::I);
-        f.blocks[b as usize].insts.push(Inst::Iconst(r, v));
-        f.blocks[b as usize].pos.push(0);
-        f.blocks[b as usize].term = Term::Ret(vec![r]);
+        f.blocks.at_mut(b as usize).push(Inst::Iconst(r, v), 0);
+        f.blocks[b as usize].term = Term::Ret1(r);
         b
     };
     let default = ret_block(&mut f, 7);
@@ -119,8 +118,7 @@ fn build(arms: &[Vec<Vec<T>>]) -> Func {
         let on_false = if j + 1 < arms[i].len() { blocks[firsts[i][j + 1]] } else { next_arm(i) };
         let d = f.vreg(Cls::I);
         let b = blocks[n] as usize;
-        f.blocks[b].insts.push(Inst::ICmpI(t.cond, t.signed, d, x, t.k));
-        f.blocks[b].pos.push(0);
+        f.blocks.at_mut(b).push(Inst::ICmpI(t.cond, t.signed, d, x, t.k), 0);
         f.blocks[b].term = Term::Branch(d, on_true, on_false);
     }
     f.verify().unwrap();
@@ -225,15 +223,14 @@ fn switch_lowering_takes_tests_against_register_constants() {
         let ks: Vec<i64> = (0..n).map(|_| r.next() as i64).collect();
         let mut f = Func::new("swk".into(), 0);
         let x = f.vreg(Cls::I);
-        f.params = vec![x];
-        f.rets = vec![Cls::I];
+        f.set_params([x]);
+        f.set_rets([Cls::I]);
         let entry = f.block();
         let ret_block = |f: &mut Func, v: i64| -> u32 {
             let b = f.block();
             let r = f.vreg(Cls::I);
-            f.blocks[b as usize].insts.push(Inst::Iconst(r, v));
-            f.blocks[b as usize].pos.push(0);
-            f.blocks[b as usize].term = Term::Ret(vec![r]);
+            f.blocks.at_mut(b as usize).push(Inst::Iconst(r, v), 0);
+            f.blocks[b as usize].term = Term::Ret1(r);
             b
         };
         let default = ret_block(&mut f, 7);
@@ -244,8 +241,7 @@ fn switch_lowering_takes_tests_against_register_constants() {
             let b = blocks[i] as usize;
             // the constant on either side of the compare
             let cmp = if case % 2 == 0 { Inst::ICmp(Cond::Eq, false, d, x, k) } else { Inst::ICmp(Cond::Eq, false, d, k, x) };
-            f.blocks[b].insts.extend([Inst::Iconst(k, ks[i]), cmp]);
-            f.blocks[b].pos.extend([0, 0]);
+            f.blocks.at_mut(b).extend([Inst::Iconst(k, ks[i]), cmp], 0);
             f.blocks[b].term = Term::Branch(d, targets[i], if i + 1 < n { blocks[i + 1] } else { default });
         }
         f.verify().unwrap();
@@ -273,16 +269,15 @@ fn switch_lowering_takes_tests_against_register_constants() {
 fn build_loop(arms: &[Vec<Vec<T>>], live: usize) -> Func {
     let mut f = Func::new("swloop".into(), 0);
     let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, n];
-    f.rets = vec![Cls::I];
+    f.set_params([p, n]);
+    f.set_rets([Cls::I]);
     let entry = f.block();
     let head = f.block();
     let body = f.block();
     let latch = f.block();
     let exit = f.block();
     let push = |f: &mut Func, b: u32, i: Inst| {
-        f.blocks[b as usize].insts.push(i);
-        f.blocks[b as usize].pos.push(0);
+        f.blocks.at_mut(b as usize).push(i, 0);
     };
     let i = f.vreg(Cls::I);
     let acc = f.vreg(Cls::I);
@@ -347,8 +342,7 @@ fn build_loop(arms: &[Vec<Vec<T>>], live: usize) -> Func {
             let on_false = if j + 1 < arms[ai].len() { blocks[firsts[ai][j + 1]] } else { next_arm(ai) };
             let d = f.vreg(Cls::I);
             let b = blocks[nn] as usize;
-            f.blocks[b].insts.push(Inst::ICmpI(t.cond, t.signed, d, x, t.k));
-            f.blocks[b].pos.push(0);
+            f.blocks.at_mut(b).push(Inst::ICmpI(t.cond, t.signed, d, x, t.k), 0);
             f.blocks[b].term = Term::Branch(d, on_true, on_false);
         }
     }
@@ -367,7 +361,7 @@ fn build_loop(arms: &[Vec<Vec<T>>], live: usize) -> Func {
         push(&mut f, exit, Inst::IBin(IOp::Xor, U64, t, sum, *w));
         sum = t;
     }
-    f.blocks[exit as usize].term = Term::Ret(vec![sum]);
+    f.blocks[exit as usize].term = Term::Ret1(sum);
     f.verify().unwrap();
     f
 }
@@ -409,14 +403,14 @@ fn switch_lowering_in_loops_under_register_pressure() {
 fn dominators_see_every_switch_target() {
     let mut f = Func::new("dom".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params = vec![x];
-    f.rets = vec![Cls::I];
+    f.set_params([x]);
+    f.set_rets([Cls::I]);
     let head = f.block();
     let leaves: Vec<u32> = (0..5).map(|_| f.block()).collect();
     for &l in &leaves {
-        f.blocks[l as usize].term = Term::Ret(vec![x]);
+        f.blocks[l as usize].term = Term::Ret1(x);
     }
-    f.blocks[head as usize].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(0, leaves[..4].to_vec(), leaves[4])));
+    f.blocks[head as usize].term = Term::Switch(x, f.ops.new_switch(SwitchTable::new(0, leaves[..4].to_vec(), leaves[4])));
     f.verify().unwrap();
     let idom = relax_backend::dom::idoms(&f);
     for &l in &leaves {

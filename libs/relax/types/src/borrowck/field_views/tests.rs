@@ -2,6 +2,7 @@
 //! fv_accept.rs, fv_reject.rs) in MIR shape: summaries (direct, transitive, recursive, opaque),
 //! narrowing of a borrow fed to a call, extended two-phase borrows, relaxed vs strict reporting.
 
+use crate::mir::transform::fixtures::{assign_kind, call_to, konst};
 use super::*;
 use crate::borrowck::borrow_set::BorrowSet;
 use crate::borrowck::check::mir_borrowck_fv;
@@ -40,7 +41,7 @@ impl Fx {
     }
     fn fn_op(&self, name: &str) -> Operand {
         let ty = self.tcx.tys.intern(TyKind::FnDef(self.def(name), self.tcx.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
-        Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) }))
+        konst(Const::Val(ConstValue::ZeroSized, ty))
     }
 }
 struct Bodies(std::collections::HashMap<DefId, Body>);
@@ -56,19 +57,18 @@ fn fld(l: u32, f: u32, t: TyId) -> Place { crate::mir::place_table::fixture::pla
 fn deref(l: u32) -> Place { crate::mir::place_table::fixture::place(Local(l), &[PlaceElem::Deref]) }
 fn at(b: u32, s: usize) -> Location { Location { block: BasicBlock(b), statement_index: s } }
 fn st(kind: StatementKind, lo: u32) -> Statement { Statement { kind, source_info: SourceInfo { span: Span { file: 0, lo, hi: lo + 1 }, ..SourceInfo::default() } } }
-fn val(ty: TyId) -> Operand { Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) })) }
-fn assign(dst: Place, op: Operand) -> StatementKind { StatementKind::Assign(dst, Rvalue::Use(op)) }
-fn borrow(dst: u32, src: Place, region: u32, kind: BorrowKind) -> StatementKind { StatementKind::Assign(p(dst), Rvalue::Ref(Region(region), kind, src)) }
+fn val(ty: TyId) -> Operand { konst(Const::Val(ConstValue::ZeroSized, ty)) }
+fn assign(dst: Place, op: Operand) -> StatementKind { assign_kind(dst, Rvalue::Use(op)) }
+fn borrow(dst: u32, src: Place, region: u32, kind: BorrowKind) -> StatementKind { assign_kind(p(dst), Rvalue::Ref(Region(region), kind, src)) }
 fn call(f: &Fx, name: &str, args: Vec<Operand>, dest: u32, target: u32, span_lo: u32) -> Terminator {
-    Terminator { kind: TerminatorKind::Call { func: f.fn_op(name), args, destination: p(dest), target: Some(BasicBlock(target)), unwind: UnwindAction::Continue,
-        call_source: CallSource::Normal, fn_span: Span { file: 0, lo: span_lo, hi: span_lo + 1 }, arg_spans: vec![] }, source_info: SourceInfo { span: Span { file: 0, lo: span_lo, hi: span_lo + 1 }, ..SourceInfo::default() } }
+    Terminator { kind: call_to(f.fn_op(name), args, p(dest), Some(BasicBlock(target)), UnwindAction::Continue, CallSource::Normal, Span { file: 0, lo: span_lo, hi: span_lo + 1 }, vec![]), source_info: SourceInfo { span: Span { file: 0, lo: span_lo, hi: span_lo + 1 }, ..SourceInfo::default() } }
 }
 fn ret() -> Terminator { Terminator { kind: TerminatorKind::Return, source_info: SourceInfo::default() } }
 fn body(f: &Fx, owner: &str, tys: &[(TyId, LocalKind)], arg_count: u32, blocks: Vec<BasicBlockData>) -> Body {
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: f.def(owner), kind: BodyKind::Fn }, basic_blocks: blocks,
         local_decls: tys.iter().map(|&(ty, kind)| LocalDecl { ty, mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring, kind }).collect(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info: vec![],
-        arg_count, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        arg_count, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn blk(stmts: Vec<Statement>, term: Terminator) -> BasicBlockData { BasicBlockData { statements: stmts, terminator: Some(term), is_cleanup: false } }
 
@@ -81,6 +81,42 @@ fn writer(f: &Fx, name: &str, fields: &[u32]) -> Body {
 fn env<'a>(f: &'a Fx, cx: &'a EvalCx<'a>, cache: &'a SummaryCx, bodies: &'a Bodies) -> FvEnv<'a> { FvEnv { prog: &f.prog, tcx: &f.tcx, cx, cache, bodies } }
 fn eval<'a>(f: &'a Fx, state: &'a crate::tcx::EvalState) -> EvalCx<'a> { EvalCx::new(&f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), state) }
 fn field(f: &Fx, k: u32) -> PlaceElem { PlaceElem::Field(FieldIdx(k), f.tcx.tys.i32_) }
+
+fn part(path: &[PlaceElem], m: bool) -> Summary {
+    let mut parts = Parts::default();
+    parts.add(path, m);
+    Summary::Parts(parts)
+}
+
+/// `Parts::add` against the rule itself: a set of paths of which none is a prefix of another.
+#[test]
+fn parts_absorb_prefixes_and_extensions() {
+    let t = TyId(1);
+    let e = |i: u32| if i == 3 { PlaceElem::Downcast(None, VariantIdx(1)) } else { PlaceElem::Field(FieldIdx(i), t) };
+    let path = |p: &[u32]| p.iter().map(|&i| e(i)).collect::<Vec<_>>();
+    let list = |p: &Parts| p.iter().map(|(q, m)| (q.to_vec(), m)).collect::<Vec<_>>();
+    let mut parts = Parts::default();
+    assert!(parts.is_empty() && list(&parts).is_empty());
+    for (p, m) in [(&[0, 1][..], false), (&[1], false), (&[0, 2, 3], true), (&[2, 0], false), (&[1, 2], true)] { parts.add(&path(p), m); }
+    // `1` took the mutability of its extension `1.2`
+    assert_eq!(list(&parts), [(path(&[0, 1]), false), (path(&[1]), true), (path(&[0, 2, 3]), true), (path(&[2, 0]), false)]);
+    // `0` replaces both of its extensions, the others keep their order
+    parts.add(&path(&[0]), false);
+    assert_eq!(list(&parts), [(path(&[1]), true), (path(&[2, 0]), false), (path(&[0]), true)]);
+    assert_eq!(parts.len(), 3);
+    // the empty path is everything, and stays the only one
+    parts.add(&[], false);
+    parts.add(&path(&[2]), false);
+    assert_eq!(list(&parts), [(vec![], true)]);
+    // equality is by path, however the list came to be
+    let mut other = Parts::default();
+    for p in [&[1, 1][..], &[]] { other.add(&path(p), true); }
+    assert_eq!(other, parts);
+    // thousands of paths
+    let mut many = Parts::default();
+    for i in 0..3000 { many.add(&[e(4 + i), e(0)], i % 2 == 0); }
+    assert!(many.len() == 3000 && many.iter().enumerate().all(|(i, (p, m))| p == [e(4 + i as u32), e(0)] && m == (i % 2 == 0)));
+}
 
 #[test]
 fn direct_transitive_recursive_and_opaque_summaries() {
@@ -101,7 +137,7 @@ fn direct_transitive_recursive_and_opaque_summaries() {
     // raw: a raw pointer from the pointee
     let ptr = f.tcx.tys.intern(TyKind::Ptr(true, s));
     m.insert(f.def("raw"), body(&f, "raw", &[(f.tcx.tys.unit, LocalKind::Return), (sref, LocalKind::Arg), (ptr, LocalKind::Temp)], 1, vec![
-        blk(vec![st(StatementKind::Assign(p(2), Rvalue::RawPtr(RawPtrKind::Mut, deref(1))), 1)], ret())]));
+        blk(vec![st(assign_kind(p(2), Rvalue::RawPtr(RawPtrKind::Mut, deref(1))), 1)], ret())]));
     // a raw-pointer field: any use is the whole value
     let pty = f.tcx.tys.intern(TyKind::Ptr(true, i));
     m.insert(f.def("clear"), body(&f, "clear", &[(f.tcx.tys.unit, LocalKind::Return), (sref, LocalKind::Arg), (pty, LocalKind::Temp)], 1, vec![
@@ -111,7 +147,7 @@ fn direct_transitive_recursive_and_opaque_summaries() {
     let cx = eval(&f, &state);
     let e = env(&f, &cx, &cache, &bodies);
     let parts = |d: &str| summaries(&e, f.def(d), &[], 0).as_ref().clone();
-    assert_eq!(parts("bump"), vec![Summary::Parts(vec![(vec![field(&f, 1)], true)])]);
+    assert_eq!(parts("bump"), vec![part(&[field(&f, 1)], true)]);
     assert_eq!(parts("bump_twice"), parts("bump"));
     // the recursive call has no summary yet: the reference passed on is opaque
     assert_eq!(parts("rec"), vec![Summary::Whole]);
@@ -140,7 +176,7 @@ fn closure_captures_summarize_what_the_closure_does_through_a_reference() {
     let (cache, state) = (SummaryCx::default(), crate::tcx::EvalState::new());
     let cx = eval(&f, &state);
     let e = env(&f, &cx, &cache, &bodies);
-    assert_eq!(closure_captures(&e, &b), vec![Summary::Parts(vec![(vec![field(&f, 0)], true)]), Summary::Whole]);
+    assert_eq!(closure_captures(&e, &b), vec![part(&[field(&f, 0)], true), Summary::Whole]);
 }
 
 /// Region input with `n` existential regions live at the given points (region 0 is 'static).
@@ -230,10 +266,13 @@ fn without_field_views_the_conflict_is_reported_as_before() {
 fn two_phase_body(f: &Fx, second_live: bool) -> Body {
     let (i, s) = (f.tcx.tys.i32_, f.s());
     let two_phase = BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow };
-    let mut t = call(f, "count", vec![Operand::Move(p(3))], 4, 1, 30);
-    if let TerminatorKind::Call { arg_spans, .. } = &mut t.kind { *arg_spans = vec![Span { file: 0, lo: 28, hi: 33 }]; }
-    let mut add = call(f, "add", vec![Operand::Move(p(2)), Operand::Move(p(4))], 5, 2, 50);
-    if let TerminatorKind::Call { arg_spans, .. } = &mut add.kind { *arg_spans = vec![Span { file: 0, lo: 12, hi: 14 }, Span { file: 0, lo: 16, hi: 40 }]; }
+    let with_spans = |term: Terminator, spans: &[Span]| crate::mir::place_table::fixture::with(|a| {
+        let TerminatorKind::Call(call) = term.kind else { unreachable!() };
+        a[call].arg_spans = a.spans(spans.iter().copied());
+        term
+    });
+    let t = with_spans(call(f, "count", vec![Operand::Move(p(3))], 4, 1, 30), &[Span { file: 0, lo: 28, hi: 33 }]);
+    let add = with_spans(call(f, "add", vec![Operand::Move(p(2)), Operand::Move(p(4))], 5, 2, 50), &[Span { file: 0, lo: 12, hi: 14 }, Span { file: 0, lo: 16, hi: 40 }]);
     let _ = second_live;
     body(f, "f", &[(f.tcx.tys.unit, LocalKind::Return), (f.rf(true, s, None), LocalKind::Arg), (f.rf(true, s, Some(1)), LocalKind::Temp), (f.rf(true, s, Some(2)), LocalKind::Temp),
         (i, LocalKind::Temp), (f.tcx.tys.unit, LocalKind::Temp)], 1, vec![

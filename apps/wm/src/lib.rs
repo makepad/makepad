@@ -20,7 +20,7 @@ use makepad_widgets::makepad_platform::clipboard_read::ClipboardWrite;
 use makepad_widgets::tween::{ClockPolicy, LagSmoothing, TweenClock};
 use makepad_widgets::*;
 use makepad_wm_api::os_settings::{
-    AboutStatus, AiHubStatus, AudioStatus, BluetoothStatus, DeskLinkStatus, DisplayRow, DisplayStatus, HardwareAction, HardwareStatus,
+    AboutStatus, AiHubStatus, AudioStatus, BluetoothStatus, CacheClear, DeskLinkStatus, DisplayRow, DisplayStatus, HardwareAction, HardwareStatus,
     JitStatus, NetworkStatus, OsSettings, OsSettingsCommand, OsSettingsPatch, PowerStatus, PrewarmControl, PrintAction, ViewerRow,
     WallpaperFit, WallpaperSource,
 };
@@ -45,6 +45,7 @@ mod own_chrome;
 mod desktop_layout;
 mod desktop;
 mod desktop_app;
+mod device_shaders;
 mod snap;
 mod mobile;
 mod launcher_motion;
@@ -178,7 +179,7 @@ use mobile::{phone_size, PhoneHit};
 use makepad_ai_services::engine::ServiceRegistry;
 use makepad_ai_services::wire::{ServiceCall, ServiceDown, ToolResult};
 use makepad_app_module::{AppModule, ExecOutcome, ModuleUpstream};
-use module_host::ModuleHost;
+use module_host::{ModuleHost, ModuleRequest};
 use pane_links::{PaneCall, PaneLinks};
 use makepad_widgets::ai_slot::AiSlotRequests;
 use shell::ai_pane::ShellAiPane;
@@ -204,12 +205,14 @@ script_mod! {
                     // The bar is drawn over the column, after the scene:
                     // a strip above the desk (`bar_space` holds its place)
                     // on one screen, floating over the top of every screen
-                    // on a multi-screen desktop (`shell::bar::bar_placement`).
+                    // on a multi-screen desktop (`shell::bar::bar_placement`), or the
+                    // macOS corner overlay, over the windows.
                     flow: Overlay
                     // The wallpaper layer: the theme's image (crop-to-fill)
                     // over the theme's deep background.
                     scene := WmScene{
-                    wallpaper := CachedView{width: Fill height: Fill flow: Overlay align: Align{x: 0.5 y: 0.5}
+                    wallpaper_layer := WallpaperLayer{
+                    wallpaper := WmWallpaperView{width: Fill height: Fill flow: Overlay align: Align{x: 0.5 y: 0.5}
                     bg_fill := RectView{
                         width: Fill
                         height: Fill
@@ -237,6 +240,7 @@ script_mod! {
                     }
                     // "Dim in Dark Mode"
                     wallpaper_dim := SolidView{width: Fill height: Fill visible: false draw_bg.color: #x00000066}
+                    }
                     }
                     body_column := View{
                     width: Fill
@@ -278,6 +282,7 @@ script_mod! {
                     }
                     }
                     }
+                    wallpaper_show := WallpaperShow{}
                     }
                     // `wm --gallery`: every ported omarchy surface with
                     // fixture data, over the desktop (see shell/gallery.rs).
@@ -297,8 +302,10 @@ script_mod! {
                         width: Fill
                         height: 26
                         flow: Overlay
+                        // the corner overlay's shadow falls below it
+                        clip_y: false
                         desktop_controls := View{
-                            width: Fill height: Fill
+                            width: Fill height: Fill clip_y: false
                             shell_bar := ShellBar{a11y: {label: "Desktop bar"} width: Fill height: Fill}
                         }
                         phone_controls := PhoneSurface{visible: false}
@@ -519,13 +526,25 @@ impl App {
         if self.wifi.is_some() {
             return true;
         }
-        match WifiLink::start(&cx.thread_spawner()) {
+        let started = match shell::wifi_makepados::calls() {
+            Some(calls) => shell::wifi_makepados::start(&cx.thread_spawner(), calls),
+            // An image from before the system had Wi-Fi, which has no iwd either.
+            None if cfg!(makepad_os) => {
+                let panel = self.ui.widget(cx, ids!(shell_panel));
+                if let Some(mut p) = panel.borrow_mut::<shell::panels::ShellPanel>() {
+                    p.wifi.apply(WifiEvent::Snapshot(WifiSnapshot::unmanaged()));
+                }
+                return false;
+            }
+            None => WifiLink::start(&cx.thread_spawner()),
+        };
+        match started {
             Ok(link) => {
                 self.wifi = Some(link);
                 true
             }
             Err(error) => {
-                log!("wm: wifi: could not start the iwd worker: {error}");
+                log!("wm: wifi: could not start the worker: {error}");
                 let panel = self.ui.widget(cx, ids!(shell_panel));
                 if let Some(mut p) = panel.borrow_mut::<shell::panels::ShellPanel>() {
                     p.wifi.apply(WifiEvent::Snapshot(WifiSnapshot {
@@ -634,7 +653,8 @@ impl App {
                 for ev in events {
                     p.wifi.apply(ev);
                 }
-                if p.open == Some(shell::panels::PanelKind::Network) {
+                use shell::panels::PanelKind::{ControlCenter, Network, QuickSettings};
+                if matches!(p.open, Some(Network | ControlCenter | QuickSettings)) {
                     p.redraw(cx);
                 }
             }
@@ -676,6 +696,14 @@ impl App {
         if changed {
             self.redraw_all(cx);
         }
+    }
+
+    /// Whether some network is up, where the Wi-Fi service knows it (MakepadOS has no routing
+    /// table to read).
+    fn wifi_online(&mut self, cx: &mut Cx) -> Option<bool> {
+        let panel = self.ui.widget(cx, ids!(shell_panel));
+        let panel = panel.borrow::<shell::panels::ShellPanel>()?;
+        panel.wifi.snapshot.online
     }
 
     fn wifi_shutdown(&mut self) {
@@ -784,9 +812,13 @@ impl App {
         // only Linux has a mount table to read
         let mounts = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/mounts").unwrap_or_default() } else { String::new() };
         status.volumes = Some(model::mounted_volumes(&mounts));
-        let prewarm = jit_cache::prewarm_o3_status().ok().and_then(|json| model::prewarm_status(&json));
+        let report = jit_cache::prewarm_o3_status().ok();
+        let prewarm = report.as_deref().and_then(model::prewarm_status);
         if jit_cache::available() || prewarm.is_some() {
-            status.jit = Some(JitStatus { cache_size: jit_cache::size_text(), prewarm });
+            let clear = report.as_deref().and_then(model::cache_clear);
+            // (no report: the host was busy, and the clear may still run)
+            if report.is_some() && clear != Some(CacheClear::Running) { jit_cache::measure_after_clear(clear.as_ref()); }
+            status.jit = Some(JitStatus { cache_size: jit_cache::size_text(), prewarm, clear });
         }
         let ai = &self.ai_wallpaper.status;
         status.ai_hub = (ai.state != AiState::Unknown).then(|| AiHubStatus {
@@ -797,6 +829,7 @@ impl App {
         status.vault = self.hardware.vault.get_or_insert_with(model::vault::SystemVault::system).status(now_ms);
         // the kernel harvests MakepadOS's crashes; other systems keep their own
         status.crashes = cfg!(makepad_os).then(|| model::crashes::CrashReports::system().pending());
+        status.time_zone = model::time_zone::TimeZoneFile::system().map(|file| file.current());
         self.hardware.status = Some(status);
     }
 
@@ -874,14 +907,18 @@ impl App {
     #[cfg(target_os = "linux")]
     fn with_wifi(&mut self, cx: &mut Cx, mut status: NetworkStatus) -> NetworkStatus {
         use makepad_wm_api::os_settings::InterfaceRow;
-        use shell::wifi_linux::RadioState;
         if let Some(panel) = self.ui.widget(cx, ids!(shell_panel)).borrow::<shell::panels::ShellPanel>() {
                 let wifi = &panel.wifi.snapshot;
                 status.interfaces = wifi.addresses.iter()
                     .map(|a| InterfaceRow { name: a.name.clone(), wireless: a.wireless, ipv4: a.ipv4.clone() })
                     .collect();
-                if wifi.unavailable.is_none() && wifi.radio != RadioState::NoDevice {
-                    status.wifi_on = Some(wifi.radio == RadioState::On);
+                if let Some(on) = wifi.usable_radio() {
+                    status.wifi_on = wifi.can_power.then_some(on);
+                    // Without a switch to show, the radio has a row of its own before it has an address.
+                    if !wifi.can_power && !status.interfaces.iter().any(|i| i.wireless) {
+                        let name = wifi.device.clone().unwrap_or_default();
+                        status.interfaces.push(InterfaceRow { name, wireless: true, ipv4: String::new() });
+                    }
                     status.ssid = wifi.connected_name().map(str::to_string);
                     status.signal_dbm = wifi.networks.iter().find(|n| n.connected).and_then(|n| n.signal_dbm).map(i32::from);
                 }
@@ -940,6 +977,9 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             SetWifi(on) => {
+                let panel = self.ui.widget(cx, ids!(shell_panel));
+                let fixed = panel.borrow::<shell::panels::ShellPanel>().is_some_and(|p| p.wifi.have_snapshot && !p.wifi.snapshot.can_power);
+                if fixed { return cannot("switch Wi-Fi"); }
                 self.wifi_command(cx, shell::wifi_linux::WifiCommand::SetPowered(on));
                 Ok(())
             }
@@ -989,6 +1029,7 @@ impl App {
                     PrewarmControl::Cancel => jit_cache::prewarm_o3_control(PREWARM_OP_CANCEL),
                 }
             }
+            ClearCache => jit_cache::clear_cache(),
             LockVault => {
                 self.hardware.vault.get_or_insert_with(shell::settings::vault::SystemVault::system).lock();
                 Ok(())
@@ -1011,6 +1052,11 @@ impl App {
             SetDeskLink(_) => cannot("switch Desk Link while it runs"),
             Eject(_) => cannot("eject drives"),
             RevokeOrigin(_) => cannot("revoke permissions"),
+            // The bar's clock follows with its next tick: local time reads the file anew.
+            SetTimeZone(zone) => match shell::settings::time_zone::TimeZoneFile::system() {
+                Some(file) => file.set(&zone),
+                None => cannot("set the time zone"),
+            },
             CheckForUpdate => cannot("check for updates"),
             Restart | ShutDown => cannot("restart or shut down the machine"),
         }
@@ -1033,6 +1079,10 @@ impl App {
                 self.refresh_hardware(cx);
                 self.push_os_settings();
             }
+            return;
+        }
+        if !self.module_host.may_ask(client, &action) {
+            log!("wm: client {client} may not ask for {action:?}");
             return;
         }
         let typed = if action == HardwareAction::UnlockVault { self.settings_passphrase(client) } else { None };
@@ -1149,6 +1199,7 @@ impl App {
     fn wifi_panel_opened(&mut self, _cx: &mut Cx) {}
     fn drain_wifi(&mut self, _cx: &mut Cx) {}
     fn wifi_tick(&mut self, _cx: &mut Cx) {}
+    fn wifi_online(&mut self, _cx: &mut Cx) -> Option<bool> { None }
     fn wifi_shutdown(&mut self) {}
     fn shell_panel_secret_input(&mut self, _cx: &mut Cx, _event: &Event) -> bool {
         false
@@ -1308,9 +1359,9 @@ pub struct App {
     /// `session relaunch` (toast id, its pid).
     #[rust]
     toast_relaunch: Vec<(u64, u32)>,
-    /// The Wi-Fi dropdown's iwd link (Linux, shell/wifi_linux.rs): started
-    /// when the dropdown first opens, alive for the session, dropped at
-    /// shutdown.
+    /// The Wi-Fi dropdown's link to its worker: iwd's (shell/wifi_linux.rs), started when the
+    /// dropdown first opens, or on MakepadOS the system's (shell/wifi_makepados.rs), started with
+    /// the desktop. Alive for the session, dropped at shutdown.
     #[cfg(target_os = "linux")]
     #[rust]
     wifi: Option<shell::wifi_linux::WifiLink>,
@@ -1363,6 +1414,9 @@ pub struct App {
     /// tiles moves that split (see `DividerDrag`).
     #[rust]
     div_drag: Option<DividerDrag>,
+    /// Which presses and touches are the macOS corner overlay's.
+    #[rust]
+    corner: desktop_app::CornerGrab,
     /// The axis of the divider band the pointer is hovering, so the resize
     /// cursor is set once on the way in and cleared once on the way out.
     #[rust]
@@ -3283,7 +3337,7 @@ impl App {
         for (app, note) in notes {
             log!("wm: {note}");
             if self.jit_noted.insert(app) {
-                self.notify(cx, "Running under the JIT", &note);
+                self.notify(cx, "Running under Relax", &note);
             }
         }
     }
@@ -3492,7 +3546,9 @@ impl App {
             pos: dvec2(rect.pos.x, rect.pos.y + top),
             size: dvec2(rect.size.x, (rect.size.y - top).max(0.0)),
         };
-        let gap = self.state_mut().gaps_out;
+        let state = self.state_mut();
+        // The macOS desk has no outer gap; the pane's card keeps its margin.
+        let gap = if state.style.target == DesktopStyle::Macos { desk::GAPS_OUT } else { state.gaps_out };
         let sliding = self
             .with_ai_pane(cx, |_, p| {
                 p.set_geometry(rect, gap);
@@ -5235,6 +5291,7 @@ impl App {
             backdrop::Choice::Image(path) => Some(path),
             _ => None,
         });
+        self.redraw_wallpaper(cx);
         self.redraw_all(cx);
     }
 
@@ -5294,7 +5351,7 @@ impl App {
             self.wallpaper_fade = Some(fade);
             self.wallpaper_frame = cx.new_next_frame();
         }
-        self.redraw_all(cx);
+        self.redraw_wallpaper(cx);
     }
 
     fn end_wallpaper_fade(&mut self, cx: &mut Cx) {
@@ -5409,7 +5466,8 @@ impl App {
                 }
             }
         }
-        if consumed {
+        // The menu redraws itself where a move changes its highlight, and a move changes nothing else.
+        if consumed && !matches!(event, Event::MouseMove(_)) {
             self.redraw_all(cx);
         }
         consumed
@@ -5461,7 +5519,8 @@ impl App {
             return false;
         }
         panel.handle_event(cx, event, &mut Scope::empty());
-        self.redraw_all(cx);
+        // A move changes the panel alone.
+        if matches!(event, Event::MouseMove(_)) { panel.redraw(cx) } else { self.redraw_all(cx) }
         true
     }
 
@@ -5635,7 +5694,7 @@ impl App {
             return true;
         }
         // Hidden (ToggleBar): its last segments are stale.
-        if self.bar_placed.is_some_and(|placed| placed.reserved_top <= 0.0) {
+        if self.bar_placed.is_some_and(|placed| placed.height <= 0.0) {
             return false;
         }
         let bar = self.ui.widget(cx, ids!(shell_bar));
@@ -5766,7 +5825,7 @@ impl App {
             }
         }
         self.ui.widget(cx, ids!(wallpaper_dim)).set_visible(cx, look.1);
-        self.redraw_scene_content(cx);
+        self.redraw_wallpaper(cx);
     }
 
     fn bar_module_rect(&self, cx: &mut Cx, seg: usize, module: BarModule) -> Option<Rect> {
@@ -6025,7 +6084,7 @@ impl App {
                         Err(e) => log!("wm: restart of pid {pid}: {e}"),
                     }
                 }
-                Err(e) => log!("wm: restart of pid {pid}: cannot reach its JIT: {e}"),
+                Err(e) => log!("wm: restart of pid {pid}: cannot reach its Relax Compiler: {e}"),
             }
         });
     }
@@ -6225,7 +6284,7 @@ impl App {
     /// desk, exactly as before; with per-screen segments it floats over
     /// the top of the scene, the desk starts at the window's top edge and
     /// every screen a span does not cover reserves the bar's height
-    /// (`ScreenSet::bar_top`). The bar is drawn outside the texture-cached
+    /// (`ScreenSet::bar_top`). The macOS corner overlay reserves nothing. The bar is drawn outside the texture-cached
     /// scene, so its redraws never invalidate it. Cheap when nothing moved.
     fn sync_bar_placement(&mut self, cx: &mut Cx) {
         let Some(state) = self.state.as_ref() else { return };
@@ -6253,8 +6312,11 @@ impl App {
             });
         }
         if visible {
-            let height = placed.strip.unwrap_or(placed.reserved_top);
-            script_apply_eval!(cx, bar, { height: #(height) });
+            script_apply_eval!(cx, bar, { height: #(placed.height) });
+        }
+        // Toasts start under the corner overlay.
+        if let Some(mut notes) = self.ui.widget(cx, ids!(shell_notes)).borrow_mut::<shell::notifications::ShellNotifications>() {
+            notes.bar_clearance = if style == DesktopStyle::Macos && placed.height > 0.0 { placed.height + 8.0 } else { 0.0 };
         }
         self.redraw_all(cx);
     }
@@ -6493,7 +6555,7 @@ impl App {
         // the viewers' "connected for" in an open Desk Link panel
         self.sync_desk_link(cx, false);
         self.bar_sample.gamepads = cx.game_input_infos().len();
-        self.bar_sample.network = s.network;
+        self.bar_sample.network = self.wifi_online(cx).or(s.network);
         self.bar_sample.bluetooth = s.bluetooth;
         // Keep the flyout's own copy in step with the bar's.
         let panel = self.ui.widget(cx, ids!(shell_panel));
@@ -6581,11 +6643,21 @@ impl App {
         }
     }
 
+    /// Records the desktop again over its wallpaper, whose cached picture and held blur stay:
+    /// they are most of a full redraw's GPU work, and nothing above them shows in them. What
+    /// changes the wallpaper calls `redraw_wallpaper` too.
     #[track_caller]
     fn redraw_all(&mut self, cx: &mut Cx) {
         use makepad_platform::frame_sources::{self, Kind};
         frame_sources::note(Kind::Redraw, std::panic::Location::caller());
-        self.ui.redraw(cx);
+        scene::redraw_over_wallpaper(cx, &self.ui);
+    }
+
+    /// The wallpaper layer changed (its picture, colours, fit or dimming): paint it again, and
+    /// with it the blur the glass takes from it.
+    fn redraw_wallpaper(&mut self, cx: &mut Cx) {
+        self.ui.widget(cx, ids!(wallpaper)).redraw(cx);
+        self.redraw_scene_content(cx);
     }
 
     /// Hosted clients render into capture passes below the desktop scene.
@@ -7214,6 +7286,16 @@ impl App {
                 LRect::new(x, y, w, h)
             } else {
                 LRect::new(start_rect.x + d.x, start_rect.y + d.y, start_rect.w, start_rect.h)
+            };
+            let state = self.state_mut();
+            let pulls = state.style.target == DesktopStyle::Macos && state.layout_at(screen).desktop.enabled;
+            let rect = if pulls {
+                let on = state.screens.pulling_screen(screen, rect, resize);
+                let area = self.screen_area(cx, on);
+                let edge = |moves: bool, low: bool| if !moves { 0 } else if low { -1 } else { 1 };
+                desktop_layout::pull_to_edges(rect, area, resize.then(|| (edge(resize_x, grab_left), edge(resize_y, grab_top))))
+            } else {
+                rect
             };
             self.state_mut().layout_at_mut(screen).set_float_rect(client, rect);
         } else if resize {
@@ -7925,7 +8007,9 @@ impl MatchEvent for App {
 
         let theme_name = Self::theme_name_from_env();
         let wallpaper = self.ui.widget(cx, ids!(wallpaper));
-        if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { desk.wallpaper = wallpaper; }
+        let layer = self.ui.widget(cx, ids!(wallpaper_layer));
+        if let Some(mut show) = self.ui.widget(cx, ids!(wallpaper_show)).borrow_mut::<scene::WallpaperShow>() { show.layer = layer.clone(); }
+        if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { (desk.wallpaper, desk.wallpaper_layer) = (wallpaper, layer); }
         let look = self.build.startup_look(cx);
         // The sheet `script_mod` loaded for this look and installed before the widgets
         // registered: the desktop wears that one (below), not a second load of it.
@@ -8003,7 +8087,7 @@ impl MatchEvent for App {
                 LRect::new(0.0, 0.0, 1400.0, 860.0),
             ),
             screen_source: Default::default(),
-            dock_autohide: { let mut d = dock_autohide::DockAutohide::default(); d.set_enabled(host::load_dock_autohide(), host::now()); d },
+            dock_autohide: { let mut d = dock_autohide::DockAutohide::default(); d.set_enabled(self.os_settings.settings.desktop_dock.dock_auto_hide, host::now()); d },
             behind: Default::default(),
             history: history::History::load(),
             spaces: spaces::Ui::default(),
@@ -8067,6 +8151,9 @@ impl MatchEvent for App {
         self.open_settings_link(cx);
         self.tick_at = cx.seconds_since_app_start();
         self.tick = cx.start_interval(1.0);
+        // The menu bar, the Control Center and System Settings show the system's Wi-Fi from the start.
+        #[cfg(target_os = "linux")]
+        if shell::wifi_makepados::calls().is_some() { self.wifi_link(cx); }
         // The warm pool's pump runs only while a warm instance is owed a
         // Tick (`arm_warm_pump`): an idle WM with no standby instances
         // wakes for none.
@@ -8178,7 +8265,7 @@ impl MatchEvent for App {
             items: vec![MacosMenu::Sub {
                 name: "wm".to_string(),
                 items: vec![MacosMenu::Item {
-                    command: live_id!(quit),
+                    command: id!(quit),
                     key: KeyCode::KeyQ,
                     shift: true,
                     enabled: true,
@@ -8211,12 +8298,14 @@ impl MatchEvent for App {
                 continue;
             }
             // A module in this process asks as a hosted app does over its socket.
-            if let Some(request) = action.downcast_ref::<WmRequest>() {
-                if self.state.is_some() {
-                    if let Some(client) = self.running_client(SETTINGS_APP) {
-                        self.on_wm_request(cx, client, request.clone());
-                    }
+            if let Some(ModuleRequest { client, request }) = action.downcast_ref::<ModuleRequest>() {
+                if self.state.is_some() && self.module_host.is_module(*client) {
+                    self.on_wm_request(cx, *client, request.clone());
                 }
+                continue;
+            }
+            if let Some(request) = action.downcast_ref::<WmRequest>() {
+                log!("wm: a request without a sender is not answered: {request:?}");
                 continue;
             }
             let Some(wa) = action.as_widget_action() else {
@@ -8241,9 +8330,6 @@ impl MatchEvent for App {
                     BarModule::Style => {
                         self.bar_press_segment = seg;
                         self.open_style_menu(cx)
-                    }
-                    BarModule::Menu | BarModule::AppMenu(_) if self.state_mut().style.target == DesktopStyle::Macos => {
-                        self.open_menu_bar_menu(cx, seg, module)
                     }
                     BarModule::Menu => self.toggle_launcher(cx),
                     BarModule::Space(i) => self.bar_workspace(cx, seg, i),
@@ -8271,6 +8357,7 @@ impl MatchEvent for App {
                         self.open_style_menu(cx)
                     }
                     BarModule::Menu => self.do_action(cx, WmAction::LaunchTerminal),
+                    BarModule::ControlCenter if self.state_mut().style.target == DesktopStyle::Macos => self.open_desktop_menu(cx, seg),
                     BarModule::ActiveWindow => {
                         if let Some(focus) = self.bar_focused_client(seg) {
                             self.request_close(cx, focus);
@@ -8545,6 +8632,7 @@ impl AppMain for App {
             eval_theme(vm, "wm_theme_shell", &block);
         }
 
+        device_shaders::script_mod(vm);
         window_frame::script_mod(vm);
         run_view::script_mod(vm);
         domain_view::script_mod(vm);
@@ -8630,6 +8718,8 @@ impl AppMain for App {
         if let Event::GpuPressure(e) = event {
             self.gpu_pressure(e);
         }
+        // Ahead of all that can take a release for itself: a press is over whoever takes its end.
+        let on_corner = self.corner_owns(cx, event);
         if self.history_event(cx, event) { return; }
         self.dock_autohide_event(cx, event);
         if self.state.is_some() && self.dock_grab_event(cx, event) { return; }
@@ -8769,12 +8859,6 @@ impl AppMain for App {
         if let Event::MouseDown(e) = event {
             if self.shell_bar_visible(cx) {
                 let hit=self.ui.widget(cx,ids!(shell_bar)).borrow::<shell::bar::ShellBar>().and_then(|b|b.hit_at(e.abs));
-                if let Some((seg, module @ (BarModule::Menu | BarModule::AppMenu(_)))) = hit {
-                    if self.state_mut().style.target == DesktopStyle::Macos && e.button.contains(MouseButton::PRIMARY) {
-                        self.open_menu_bar_menu(cx, seg, module);
-                        return;
-                    }
-                }
                 if let Some((seg,BarModule::Style))=hit {
                     self.bar_press_segment=seg;
                     self.open_style_menu(cx);
@@ -8809,6 +8893,7 @@ impl AppMain for App {
             Event::Scroll(e) => Some(e.abs),
             _ => None,
         };
+        let screen_event = event;
         let vr_mapped = self.vr_pointer_event(cx, event);
         let event = match &vr_mapped {
             Some(Err(())) => return,
@@ -8832,6 +8917,7 @@ impl AppMain for App {
         if self.state.is_some() && self.file_carry_event(cx, event) {return;}
         if self.state.is_some() && self.shot_event(cx, event) {return;}
         if self.state.is_some() && self.spaces_pointer(cx, event) {return;}
+        if on_corner && self.corner_pointer(cx, screen_event) {return;}
         if self.state.is_some() && self.snap_event(cx,event) {return;}
         if self.state.is_some() && self.desktop_pointer(cx,event,physical_pointer) {return;}
         // The AI pane owns the pointer inside its rect while it is open:

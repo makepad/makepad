@@ -1098,6 +1098,7 @@ impl ScriptHook for TextInput {
 
 impl TextInput {
     fn emit_change(&mut self, cx: &mut Cx, uid: WidgetUid) {
+        self.push_ime_context(cx);
         cx.widget_action(uid, TextInputAction::Changed(self.text.clone()));
         if let Some(handler) = self.on_change.as_object() {
             let text = self.text.clone();
@@ -1344,6 +1345,7 @@ impl TextInput {
     pub fn set_selection(&mut self, cx: &mut Cx, selection: Selection) {
         self.place_selection(selection);
         self.draw_bg.redraw(cx);
+        self.push_ime_context(cx);
     }
 
     /// All of setting a selection but the redraw. True when a draw would show
@@ -2465,13 +2467,21 @@ impl TextInput {
         }
     }
 
+    /// Sends the platform the text and selection of the focused field as soon as they change. The
+    /// IME edits its own copy of them: with the next draw would be too late for a key it types
+    /// before that.
+    fn push_ime_context(&mut self, cx: &mut Cx) {
+        let area = self.draw_bg.area();
+        // the area of a field that is no longer drawn can compare equal to another widget's
+        if !self.is_read_only && !area.is_empty() && area.is_valid(cx) && cx.has_key_focus(area) {
+            self.update_ime_context(cx);
+        }
+    }
+
     fn update_ime_context(&mut self, cx: &mut Cx) {
         if self.has_composition() {
             return;
         }
-
-        let sel_start_chars = self.text[..self.selection.start().index].chars().count();
-        let sel_end_chars = self.text[..self.selection.end().index].chars().count();
 
         if self.text != self.last_sent_ime_text
             || self.selection.start().index != self.last_sent_ime_sel_start
@@ -2481,6 +2491,8 @@ impl TextInput {
             self.last_sent_ime_sel_start = self.selection.start().index;
             self.last_sent_ime_sel_end = self.selection.end().index;
 
+            let sel_start_chars = self.text[..self.selection.start().index].chars().count();
+            let sel_end_chars = self.text[..self.selection.end().index].chars().count();
             cx.sync_ime_state(
                 self.text.clone(),
                 CharOffset(sel_start_chars)..CharOffset(sel_end_chars),
@@ -2861,6 +2873,24 @@ impl TextInput {
         }
     }
 
+    /// The field already holds `text`, with no mark, edit or composition a set would clear and no
+    /// filter that could change it.
+    fn shows_settled(&self, text: &str) -> bool {
+        let on_boundary = |cursor: Cursor| floor_grapheme_boundary(&self.text, cursor.index) == cursor.index;
+        self.text == text
+            && self.marks.is_empty()
+            && self.history.is_empty()
+            && self.composition_start == 0
+            && self.composition_end == 0
+            && matches!(
+                self.effective_input_mode(),
+                InputMode::None | InputMode::Text | InputMode::Url | InputMode::Email | InputMode::Search
+            )
+            && !(text.len() == 1 && text.as_bytes()[0].is_ascii_control())
+            && on_boundary(self.selection.anchor)
+            && on_boundary(self.selection.cursor)
+    }
+
     fn check_text_is_empty(&mut self, cx: &mut Cx, animate: Animate) {
         self.animator_toggle(cx, self.text.is_empty(), animate, ids!(empty.on), ids!(empty.off));
     }
@@ -3104,11 +3134,11 @@ impl Widget for TextInput {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(text) {
+        if method == id!(text) {
             let str_val = vm.new_string(&self.text);
             return ScriptAsyncResult::Return(str_val.into());
         }
-        if method == live_id!(set_text) {
+        if method == id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -3132,6 +3162,9 @@ impl Widget for TextInput {
 
 
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        if self.shows_settled(text) {
+            return;
+        }
         let text = self.filter_input(text, true);
         let text_changed = text != self.text;
         self.text = text;
@@ -3156,6 +3189,7 @@ impl Widget for TextInput {
             self.draw_bg.redraw(cx);
         }
         self.check_text_is_empty(cx, Animate::Yes);
+        self.push_ime_context(cx);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -3299,7 +3333,7 @@ impl Widget for TextInput {
                 // Handle desktop mouse clicks
                 Event::MouseUp(mu) => {
                     !rect.contains(mu.abs)
-                        && !cx.fingers.is_press_keeping_key_focus(live_id!(mouse).into())
+                        && !cx.fingers.is_press_keeping_key_focus(id!(mouse).into())
                 }
                 // Handle mobile touch events
                 Event::TouchUpdate(tu) => {
@@ -3971,9 +4005,10 @@ impl Widget for TextInput {
                         cx.sync_ime_state(self.text.clone(), sel, Some(comp));
                     } else if rejected {
                         // The view still holds the rejected chars; force update_ime_context
-                        // to re-push the cleaned text back to it (sentinel selection).
+                        // to push the cleaned text back to it (sentinel selection).
                         self.last_sent_ime_sel_start = usize::MAX;
                         self.last_sent_ime_sel_end = usize::MAX;
+                        self.update_ime_context(cx);
                     } else {
                         self.last_sent_ime_text = self.text.clone();
                         self.last_sent_ime_sel_start = sel_start_byte;
@@ -4042,6 +4077,7 @@ impl Widget for TextInput {
                         self.emit_change(cx, uid);
                     }
                     self.composition_end = self.composition_start;
+                    self.push_ime_context(cx);
                     return;
                 }
 
@@ -4212,6 +4248,11 @@ impl Widget for TextInput {
                 cx.widget_action(uid, TextInputAction::KeyDownUnhandled(event));
             }
             _ => {}
+        }
+
+        // The hits above edit through many paths; whatever this event changed goes out now.
+        if let Event::KeyDown(_) | Event::TextInput(_) | Event::TextCut(_) = event {
+            self.push_ime_context(cx);
         }
     }
 }
@@ -4719,9 +4760,13 @@ impl History {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.undo_stack.edit_groups.is_empty() && self.redo_stack.edit_groups.is_empty()
+    }
+
     /// Forgets every edit; true when there were any.
     fn clear(&mut self) -> bool {
-        let had_edits = !self.undo_stack.edit_groups.is_empty() || !self.redo_stack.edit_groups.is_empty();
+        let had_edits = !self.is_empty();
         self.current_edit_kind = None;
         self.undo_stack.clear();
         self.redo_stack.clear();

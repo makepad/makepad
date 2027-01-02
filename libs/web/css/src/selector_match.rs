@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Element matching for CSS selectors and relative selectors.
 
+use makepad_compact_str::CompactStr;
 use crate::nth_cache::{sibling_index, NthIndexCache, NthKind};
 use crate::selector::{
     heading_level, lang_range_matches, AttrCase, AttrOp, Combinator, ComplexSelector, Compound, NsPrefix, PseudoClass, RelativeSelector,
@@ -243,7 +244,7 @@ impl ComplexSelector {
     pub(crate) fn matches_part_in_scope_cached<E: SelectorElement>(&self, host: E, names: &[String], part_el: E,
         scope: Option<&ElementPath>, mut nth: Option<&mut NthIndexCache>) -> bool {
         let Some(p) = self.part.as_ref() else { return false };
-        p.names.iter().all(|n| names.contains(n))
+        p.names.iter().all(|n| names.iter().any(|name| n == name))
             && p.state.iter().all(|s| matches_simple(s, part_el, Cx::new(None, nth.as_deref_mut())))
             && self.match_from(host, Cx::new(scope, nth))
     }
@@ -428,7 +429,7 @@ fn matches_simple<E: SelectorElement>(s: &SimpleSelector, el: E, cx: Cx<'_>) -> 
     if el.shadow_host_argument().is_some() { return host_answer(s, el, cx) == Some(true); }
     match s {
         SimpleSelector::Universal(ns) => matches_ns(ns, el),
-        SimpleSelector::Type(ns, name) => (el.local_name() == name
+        SimpleSelector::Type(ns, name) => (*name == el.local_name()
             || (el.namespace_uri() == Some("http://www.w3.org/1999/xhtml") && el.local_name().eq_ignore_ascii_case(name)))
             && matches_ns(ns, el),
         SimpleSelector::Id(id) => el.id() == Some(id.as_str()),
@@ -867,11 +868,11 @@ fn directionality<E: SelectorElement>(el: E) -> crate::style::Direction {
     Direction::Ltr
 }
 
-fn matches_lang<E: SelectorElement>(el: E, ranges: &[String]) -> bool {
+fn matches_lang<E: SelectorElement>(el: E, ranges: &[CompactStr]) -> bool {
     let mut cur = Some(el);
     let mut doc_lower: Option<String> = None;
     while let Some(e) = cur {
-        if let Some(v) = e.lang().or_else(|| e.attr("xml:lang")).or_else(|| e.attr("lang")) {
+        if let Some(v) = e.lang() {
             doc_lower = Some(v.to_ascii_lowercase());
             break;
         }

@@ -112,6 +112,60 @@ pub fn gpu_vit_backbone_resident(
     Err("gpu_vit_backbone_resident: CUDA runs the per-op path".to_string())
 }
 
+/// The power of two to divide `values` by before Metal's matmul stages them in f16 (max 65504):
+/// exact in f32, and undone on the product. 1 when they fit, and when one is not finite, so
+/// that it stays visible in the result.
+pub fn f16_staging_factor<'a>(values: impl IntoIterator<Item = &'a f32> + Clone) -> f32 {
+    const STAGED_MAX: f32 = 32768.0;
+    if values.clone().into_iter().any(|value| !value.is_finite()) {
+        return 1.0;
+    }
+    let peak = values.into_iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+    if peak <= STAGED_MAX { 1.0 } else { (peak / STAGED_MAX).log2().ceil().exp2() }
+}
+
+/// `row = softmax(row * scale + bias)`. A row masked out entirely (all `-inf`) attends to
+/// nothing and becomes zeros; a NaN score makes the whole row NaN.
+#[cfg(target_os = "macos")]
+fn softmax_biased(row: &mut [f32], scale: f32, bias: &[f32]) {
+    /// Folds eight interleaved lanes, which the compiler turns into vector code.
+    fn fold(row: &[f32], start: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+        let (chunks, rest) = row.as_chunks::<8>();
+        let mut lanes = [start; 8];
+        for chunk in chunks {
+            for (lane, value) in lanes.iter_mut().zip(chunk) {
+                *lane = f(*lane, *value);
+            }
+        }
+        lanes.iter().chain(rest).fold(start, |total, value| f(total, *value))
+    }
+    /// e^x for x <= 0 to about 2e-7 relative, 0 where the result is below f32's normal range.
+    /// Free of branches and calls: a decoder pass takes 50 million of these.
+    #[inline(always)]
+    fn exp(x: f32) -> f32 {
+        const LN2_HIGH: f32 = 0.693_359_4;
+        const LN2_LOW: f32 = -2.121_944_4e-4;
+        const LOWEST: f32 = -87.0;
+        let clamped = if x < LOWEST { LOWEST } else { x };
+        let power = (clamped * std::f32::consts::LOG2_E).round_ties_even();
+        let r = clamped - power * LN2_HIGH - power * LN2_LOW;
+        // The Taylor series; |r| <= ln(2) / 2 leaves its next term under 6e-9.
+        let series = 1.0 + r * (1.0 + r * (1.0 / 2.0 + r * (1.0 / 6.0 + r * (1.0 / 24.0
+            + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
+        let value = series * f32::from_bits(((power as i32 + 127) << 23) as u32);
+        if x < LOWEST { 0.0 } else { value }
+    }
+    row.iter_mut().zip(bias).for_each(|(score, bias)| *score = *score * scale + bias);
+    let max = fold(row, f32::NEG_INFINITY, f32::max);
+    if max == f32::NEG_INFINITY && !row.iter().any(|score| score.is_nan()) {
+        row.fill(0.0);
+        return;
+    }
+    row.iter_mut().for_each(|score| *score = exp(*score - max));
+    let sum = fold(row, 0.0, |sum, value| sum + value);
+    row.iter_mut().for_each(|score| *score /= sum);
+}
+
 #[cfg(not(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels)))]
 mod imp {
     use makepad_ai_loader::{WeightKey, WeightOwner};
@@ -2116,7 +2170,10 @@ mod imp {
     pub fn gpu_device_available() -> bool {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::available();
+            // The tensor runtime starts lazily and only knows a failed start: ask for the device.
+            static DEVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            return *DEVICE.get_or_init(makepad_ai_metal::MetalRuntime::is_available)
+                && makepad_ai_metal::gpu_tensor::available();
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2878,9 +2935,7 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::attention_packed(
-                _q, _k, _v, _head_count, _scale,
-            );
+            return attention_packed_any_head(_q, _k, _v, _head_count, _scale);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2902,7 +2957,21 @@ mod imp {
     pub fn gpu_sam3_sine_embed(_ref_points: &GpuTensor, _half: usize) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::sam3_sine_embed(_ref_points, _half);
+            if _ref_points.cols() != 4 || _half == 0 || _half % 2 != 0 {
+                return Err("metal sam3_sine_embed shape mismatch".into());
+            }
+            let boxes = gpu_download(_ref_points)?;
+            let freqs: Vec<f32> = (0.._half / 2)
+                .map(|pair| 10000f32.powf((2 * pair) as f32 / _half as f32))
+                .collect();
+            let mut out = Vec::with_capacity(boxes.len() * _half);
+            for value in boxes {
+                for freq in &freqs {
+                    let (sin, cos) = (value * std::f32::consts::TAU / freq).sin_cos();
+                    out.extend([sin, cos]);
+                }
+            }
+            return gpu_upload(&out, _ref_points.rows(), 4 * _half);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2917,7 +2986,24 @@ mod imp {
     ) -> Result<(GpuTensor, GpuTensor), String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::sam3_rpb_axial(_ref_points, _width, _height);
+            if _ref_points.cols() != 4 || _width == 0 || _height == 0 {
+                return Err("metal sam3_rpb_axial shape mismatch".into());
+            }
+            let boxes = gpu_download(_ref_points)?;
+            let log_scale = |d: f32| 1f32.copysign(d) * (d.abs() * 8.0 + 1.0).log2() / 3.0;
+            // Per box and step: the distances to the box's near and far edge on that axis.
+            let axis = |steps: usize, coord: usize| {
+                let mut out = Vec::with_capacity(_ref_points.rows() * steps * 2);
+                for b in boxes.chunks_exact(4) {
+                    let (centre, half) = (b[coord], 0.5 * b[coord + 2]);
+                    for step in 0..steps {
+                        let at = step as f32 / steps as f32;
+                        out.extend([log_scale(at - (centre - half)), log_scale(at - (centre + half))]);
+                    }
+                }
+                gpu_upload(&out, _ref_points.rows() * steps, 2)
+            };
+            return Ok((axis(_width, 0)?, axis(_height, 1)?));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2931,7 +3017,17 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::sam3_refine_boxes(_ref_points, _delta);
+            if _ref_points.rows() != _delta.rows() || _ref_points.cols() != _delta.cols() {
+                return Err("metal sam3_refine_boxes shape mismatch".into());
+            }
+            const EPS: f32 = 1e-6;
+            let mut boxes = gpu_download(_ref_points)?;
+            for (value, delta) in boxes.iter_mut().zip(gpu_download(_delta)?) {
+                let x = value.clamp(EPS, 1.0 - EPS);
+                let logit = (x / ((1.0 - x) + EPS) + EPS).ln() + delta;
+                *value = 1.0 / (1.0 + (-logit).exp());
+            }
+            return gpu_upload(&boxes, _ref_points.rows(), _ref_points.cols());
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2978,6 +3074,91 @@ mod imp {
         }
     }
 
+    /// Packed attention for heads narrower than the Metal kernel's smallest (32): zero lanes
+    /// widen each head, which adds nothing to a score, and drop out of the result.
+    #[cfg(target_os = "macos")]
+    fn attention_packed_any_head(
+        q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, heads: usize, scale: f32,
+    ) -> Result<GpuTensor, String> {
+        use makepad_ai_metal::gpu_tensor;
+        const MIN_HEAD: usize = 32;
+        if heads == 0 || q.cols() == 0 || q.cols() % heads != 0 || q.cols() / heads >= MIN_HEAD {
+            return gpu_tensor::attention_packed(q, k, v, heads, scale);
+        }
+        let head_dim = q.cols() / heads;
+        let widen = |x: &GpuTensor| {
+            if x.cols() != heads * head_dim {
+                return Err("metal attention head/shape mismatch".to_string());
+            }
+            let rows = x.rows() * heads;
+            let pad = MIN_HEAD - head_dim;
+            let zeros = gpu_tensor::upload(&vec![0.0; rows * pad], rows, pad)?;
+            let wide = gpu_tensor::concat_cols(&[&gpu_tensor::reshape(x, rows, head_dim)?, &zeros])?;
+            gpu_tensor::reshape(&wide, x.rows(), heads * MIN_HEAD)
+        };
+        let out = gpu_tensor::attention_packed(&widen(q)?, &widen(k)?, &widen(v)?, heads, scale)?;
+        let out = gpu_tensor::reshape(&out, q.rows() * heads, MIN_HEAD)?;
+        gpu_tensor::reshape(&gpu_tensor::slice_cols(&out, 0, head_dim)?, q.rows(), q.cols())
+    }
+
+    /// Packed cross attention with an additive score bias `[head][q][kv]`: both products of a
+    /// head run on the device, the softmax between them on the calling thread.
+    #[cfg(target_os = "macos")]
+    fn attention_packed_biased(
+        q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, heads: usize, scale: f32, bias: &GpuTensor,
+    ) -> Result<GpuTensor, String> {
+        use makepad_ai_metal::gpu_tensor;
+        let (rows, keys) = (q.rows(), k.rows());
+        if heads == 0 || q.cols() == 0 || q.cols() % heads != 0 || k.cols() != q.cols() || v.cols() != q.cols()
+            || v.rows() != keys || rows == 0 || keys == 0
+            || bias.rows() * bias.cols() != heads * rows * keys {
+            return Err("metal biased attention shape mismatch".into());
+        }
+        let head_dim = q.cols() / heads;
+        let head = |x: &GpuTensor, h: usize| gpu_tensor::slice_cols(x, h * head_dim, head_dim);
+        let scores = (0..heads)
+            .map(|h| gpu_tensor::linear_f32_resident(&head(q, h)?, &head(k, h)?, None))
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut scores = scores.iter().map(gpu_tensor::download).collect::<Result<Vec<_>, String>>()?;
+        let bias = gpu_tensor::download(bias)?;
+        for (scores, bias) in scores.iter_mut().zip(bias.chunks_exact(rows * keys)) {
+            for (row, bias) in scores.chunks_exact_mut(keys).zip(bias.chunks_exact(keys)) {
+                super::softmax_biased(row, scale, bias);
+            }
+        }
+        // A row of probabilities sums to 1, so the product stays in the range of the values.
+        // Each head has its own factor: one head's large values must not flush another's to zero.
+        let mut values = gpu_tensor::download(v)?;
+        let factors: Vec<f32> = (0..heads).map(|h| {
+            super::f16_staging_factor(values.chunks_exact(v.cols()).flat_map(|row| &row[h * head_dim..(h + 1) * head_dim]))
+        }).collect();
+        let fits = factors.iter().all(|&factor| factor == 1.0);
+        let per_head = |values: &mut [f32], f: fn(&mut f32, f32)| {
+            for row in values.chunks_exact_mut(heads * head_dim) {
+                for (lanes, &factor) in row.chunks_exact_mut(head_dim).zip(&factors) {
+                    lanes.iter_mut().for_each(|value| f(value, factor));
+                }
+            }
+        };
+        let scaled;
+        let v = if fits { v } else {
+            per_head(&mut values, |value, factor| *value /= factor);
+            scaled = gpu_tensor::upload(&values, keys, v.cols())?;
+            &scaled
+        };
+        let out = scores.iter().enumerate().map(|(h, probs)| {
+            let values = gpu_tensor::tokens_to_planar(&head(v, h)?)?;
+            gpu_tensor::linear_f32_resident(&gpu_tensor::upload(probs, rows, keys)?, &values, None)
+        }).collect::<Result<Vec<_>, String>>()?;
+        let out = gpu_tensor::concat_cols(&out.iter().collect::<Vec<_>>())?;
+        if fits {
+            return Ok(out);
+        }
+        let mut values = gpu_tensor::download(&out)?;
+        per_head(&mut values, |value, factor| *value *= factor);
+        gpu_tensor::upload(&values, rows, out.cols())
+    }
+
     pub fn gpu_attention_packed_cross_bias(
         _q: &GpuTensor,
         _k: &GpuTensor,
@@ -2988,9 +3169,7 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::attention_packed_cross_bias(
-                _q, _k, _v, _head_count, _scale, _bias,
-            );
+            return attention_packed_biased(_q, _k, _v, _head_count, _scale, _bias);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3191,7 +3370,14 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::swiglu_gate_first(_x, _gate_offset, _n);
+            use makepad_ai_metal::gpu_tensor;
+            if _n == 0 || _gate_offset.checked_add(_n.saturating_mul(2)).is_none_or(|end| end > _x.cols()) {
+                return Err(format!(
+                    "gpu_swiglu_gate_first slab {_gate_offset}+2*{_n} outside {} cols", _x.cols()
+                ));
+            }
+            let gate = gpu_tensor::silu(&gpu_tensor::slice_cols(_x, _gate_offset, _n)?)?;
+            return gpu_tensor::mul(&gate, &gpu_tensor::slice_cols(_x, _gate_offset + _n, _n)?);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3739,9 +3925,7 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::attention_packed(
-                _q, _k, _v, _head_count, _scale,
-            );
+            return attention_packed_any_head(_q, _k, _v, _head_count, _scale);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -4057,7 +4241,14 @@ mod imp {
     }
 
     pub fn gpu_concat_rows(_a: &GpuTensor, _b: &GpuTensor) -> Result<GpuTensor, String> {
-        Err(GPU_UNAVAILABLE.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            return makepad_ai_metal::gpu_tensor::concat_rows(_a, _b);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(GPU_UNAVAILABLE.to_string())
+        }
     }
 
     pub fn gpu_concat_rows_many(_parts: &[&GpuTensor]) -> Result<GpuTensor, String> {
@@ -4871,10 +5062,22 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
+            use makepad_ai_metal::gpu_tensor;
             let _ = (_owner, _cache_key);
-            return makepad_ai_metal::gpu_tensor::group_norm_planar(
-                _x, _width, _height, _groups, _gamma, _beta, _eps,
-            );
+            let channels = _x.rows();
+            if _groups == 0 || channels % _groups != 0 || _width.checked_mul(_height) != Some(_x.cols())
+                || _x.cols() == 0 || _gamma.len() != channels || _beta.len() != channels {
+                return Err("metal group_norm shape mismatch".into());
+            }
+            // One row per group: the layer norm normalises it, then each channel gets its affine.
+            let per_group = channels / _groups * _x.cols();
+            let grouped = gpu_tensor::reshape(_x, _groups, per_group)?;
+            let normed = gpu_tensor::layer_norm_mul_add(
+                &grouped, &vec![1.0; per_group], &vec![0.0; per_group], _eps,
+            )?;
+            let planar = gpu_tensor::reshape(&normed, channels, _x.cols())?;
+            let scaled = gpu_tensor::mul(&planar, &gpu_tensor::upload(_gamma, channels, 1)?)?;
+            return gpu_tensor::add(&scaled, &gpu_tensor::upload(_beta, channels, 1)?);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -4889,7 +5092,16 @@ mod imp {
     ) -> Result<GpuTensor, String> {
         #[cfg(target_os = "macos")]
         {
-            return makepad_ai_metal::gpu_tensor::upsample_nearest2x(_x, _width, _height);
+            if _width == 0 || _width.checked_mul(_height) != Some(_x.cols()) {
+                return Err("metal upsample_nearest2x shape mismatch".into());
+            }
+            let mut out = Vec::with_capacity(_x.rows() * _x.cols() * 4);
+            for row in gpu_download(_x)?.chunks_exact(_width) {
+                let start = out.len();
+                out.extend(row.iter().flat_map(|&v| [v, v]));
+                out.extend_from_within(start..);
+            }
+            return gpu_upload(&out, _x.rows(), _x.cols() * 4);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -4943,3 +5155,176 @@ mod imp {
 
 #[cfg(not(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels)))]
 pub use imp::*;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_concat_rows_and_group_norm_match_the_scalar_definition() {
+        makepad_ai_metal::run_model_worker("group-norm-test", || {
+            // The pixel decoder's group size at a quarter of its side, plus an odd one.
+            for (channels, groups, width, height) in [(256usize, 8usize, 72usize, 72usize), (6, 3, 5, 7)] {
+                let plane = width * height;
+                let value = |i: usize| ((i * 7919) % 1013) as f32 / 300.0 - 1.0 + (i / plane) as f32 * 0.05;
+                let x: Vec<f32> = (0..channels * plane).map(value).collect();
+                let gamma: Vec<f32> = (0..channels).map(|c| 0.5 + c as f32 * 0.01).collect();
+                let beta: Vec<f32> = (0..channels).map(|c| c as f32 * 0.02 - 1.0).collect();
+                let split = channels / 3 * plane;
+                let top = gpu_upload(&x[..split], channels / 3, plane).unwrap();
+                let rest = gpu_upload(&x[split..], channels - channels / 3, plane).unwrap();
+                let whole = gpu_concat_rows(&top, &rest).unwrap();
+                assert_eq!(gpu_download(&whole).unwrap(), x);
+
+                let owner = makepad_ai_loader::WeightOwner::new("group-norm-test");
+                let out = gpu_group_norm_planar(&whole, width, height, groups, &owner, "gn", &gamma, &beta, 1e-5).unwrap();
+                let out = gpu_download(&out).unwrap();
+                let size = channels / groups * plane;
+                for (g, group) in x.chunks_exact(size).enumerate() {
+                    let mean = group.iter().map(|&v| f64::from(v)).sum::<f64>() / size as f64;
+                    let var = group.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / size as f64;
+                    let inv = 1.0 / (var + 1e-5).sqrt();
+                    for (i, &v) in group.iter().enumerate() {
+                        let c = (g * size + i) / plane;
+                        let want = (f64::from(v) - mean) * inv * f64::from(gamma[c]) + f64::from(beta[c]);
+                        let got = f64::from(out[g * size + i]);
+                        assert!((got - want).abs() < 1e-4, "channel {c}: {got} vs {want}");
+                    }
+                }
+                assert!(gpu_group_norm_planar(&whole, width, height, groups, &owner, "gn", &gamma[1..], &beta, 1e-5).is_err());
+            }
+        });
+    }
+
+    /// The definitions the CUDA kernels are tested against (`parity_5f2_sam3_rpb_softmax`).
+    #[test]
+    fn metal_sam3_box_ops_and_nearest_upsample_match_cuda() {
+        fn close(name: &str, got: &GpuTensor, shape: (usize, usize), want: impl Fn(usize) -> f64) {
+            assert_eq!((got.rows(), got.cols()), shape, "{name}");
+            for (i, got) in gpu_download(got).unwrap().into_iter().enumerate() {
+                assert!((f64::from(got) - want(i)).abs() < 3e-6, "{name}[{i}]: {got} vs {}", want(i));
+            }
+        }
+        makepad_ai_metal::run_model_worker("sam3-box-ops-test", || {
+            let boxes = [0.5f32, 0.25, 0.3, 0.1, 0.0, 1.0, 0.9, 0.05, 0.7, 0.6, 0.01, 0.8];
+            let b = |i: usize| f64::from(boxes[i]);
+            let refs = gpu_upload(&boxes, 3, 4).unwrap();
+            let half = 64;
+            close("sine", &gpu_sam3_sine_embed(&refs, half).unwrap(), (3, 4 * half), |i| {
+                let j = i % half;
+                let raw = b(i / half) * std::f64::consts::TAU / 10000f64.powf((j / 2 * 2) as f64 / half as f64);
+                if j % 2 == 0 { raw.sin() } else { raw.cos() }
+            });
+            let (dx, dy) = gpu_sam3_rpb_axial(&refs, 9, 6).unwrap();
+            let axial = |steps: usize, coord: usize| move |i: usize| {
+                let (q, step, edge) = (i / (steps * 2), i / 2 % steps, i % 2);
+                let side = if edge == 0 { -0.5 } else { 0.5 } * b(q * 4 + coord + 2);
+                let d = f64::from(step as f32 / steps as f32) - (b(q * 4 + coord) + side);
+                d.signum() * (d.abs() * 8.0 + 1.0).log2() / 3.0
+            };
+            close("dx", &dx, (27, 2), axial(9, 0));
+            close("dy", &dy, (18, 2), axial(6, 1));
+            let delta: Vec<f32> = (0..12).map(|i| i as f32 * 0.3 - 1.5).collect();
+            let refined = gpu_sam3_refine_boxes(&refs, &gpu_upload(&delta, 3, 4).unwrap()).unwrap();
+            close("refine", &refined, (3, 4), |i| {
+                let x = b(i).clamp(1e-6, 1.0 - 1e-6);
+                let z = (x / ((1.0 - x) + 1e-6) + 1e-6).ln() + f64::from(delta[i]);
+                1.0 / (1.0 + (-z).exp())
+            });
+            close("nearest", &gpu_upsample_nearest2x(&refs, 2, 2).unwrap(), (3, 16), |i| {
+                b(i / 16 * 4 + i % 16 / 8 * 2 + i % 4 / 2)
+            });
+        });
+    }
+
+    #[test]
+    fn biased_softmax_matches_f64_and_masks_whole_rows() {
+        let (scale, keys) = (0.5f32, 1003usize);
+        let scores: Vec<f32> = (0..keys).map(|i| ((i * 7919) % 2003) as f32 / 10.0 - 100.0).collect();
+        let mut bias: Vec<f32> = (0..keys).map(|i| (i % 7) as f32 * 0.3).collect();
+        bias[5] = f32::NEG_INFINITY;
+        let mut row = scores.clone();
+        softmax_biased(&mut row, scale, &bias);
+        let raw: Vec<f64> = scores.iter().zip(&bias).map(|(&s, &b)| (f64::from(s) * 0.5 + f64::from(b)).exp()).collect();
+        let sum: f64 = raw.iter().sum();
+        for (i, (&got, raw)) in row.iter().zip(&raw).enumerate() {
+            let want = raw / sum;
+            assert!((f64::from(got) - want).abs() <= want * 5e-6 + 1e-37, "{i}: {got} vs {want}");
+        }
+        assert_eq!(row[5], 0.0);
+
+        let mut masked = vec![1.0f32; 20];
+        softmax_biased(&mut masked, scale, &[f32::NEG_INFINITY; 20]);
+        assert_eq!(masked, [0.0; 20]);
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut row = vec![1.0f32; 20];
+            row[17] = bad;
+            softmax_biased(&mut row, scale, &[0.0; 20]);
+            assert!(row[17].is_nan(), "{bad} must stay visible");
+        }
+    }
+
+    #[test]
+    fn metal_biased_attention_holds_values_past_f16_and_masked_rows() {
+        makepad_ai_metal::run_model_worker("wide-attention-test", || {
+            let (rows, keys, heads, cols) = (12usize, 64usize, 2usize, 64usize);
+            let zeros = |rows: usize| gpu_upload(&vec![0.0; rows * cols], rows, cols).unwrap();
+            // Scaling head 0 down must leave head 1 alone.
+            let want = [2f32.powi(41), 1.0];
+            let values: Vec<f32> = (0..keys * cols).map(|i| want[i % cols / (cols / heads)]).collect();
+            let values = gpu_upload(&values, keys, cols).unwrap();
+            let mut bias = vec![0.0f32; heads * rows * keys];
+            // Query 3 of head 1 may attend to nothing.
+            bias[(rows + 3) * keys..(rows + 4) * keys].fill(f32::NEG_INFINITY);
+            let bias = gpu_upload(&bias, heads * rows, keys).unwrap();
+            let out = gpu_attention_packed_cross_bias(&zeros(rows), &zeros(keys), &values, heads, 1.0, &bias).unwrap();
+            for (i, got) in gpu_download(&out).unwrap().into_iter().enumerate() {
+                let head = i % cols / (cols / heads);
+                let masked = i / cols == 3 && head == 1;
+                assert_eq!(got, if masked { 0.0 } else { want[head] }, "row {} column {}", i / cols, i % cols);
+            }
+        });
+    }
+
+    #[test]
+    fn metal_narrow_head_and_biased_attention_match_the_scalar_definition() {
+        makepad_ai_metal::run_model_worker("attention-test", || {
+            for (rows, keys, heads, head_dim) in [(8usize, 30usize, 4usize, 16usize), (25, 40, 2, 32), (30, 8, 3, 16), (12, 1300, 2, 32)] {
+                let cols = heads * head_dim;
+                let fill = |n: usize, seed: usize| -> Vec<f32> {
+                    (0..n).map(|i| ((i * 7919 + seed * 104729) % 2003) as f32 / 1000.0 - 1.0).collect()
+                };
+                let (q, k, v) = (fill(rows * cols, 1), fill(keys * cols, 2), fill(keys * cols, 3));
+                let bias = fill(heads * rows * keys, 4);
+                let scale = 1.0 / (head_dim as f32).sqrt();
+                let up = |x: &[f32], rows: usize| gpu_upload(x, rows, cols).unwrap();
+                let (qg, kg, vg) = (up(&q, rows), up(&k, keys), up(&v, keys));
+                let bg = gpu_upload(&bias, heads * rows, keys).unwrap();
+                let plain = gpu_attention_packed_cross(&qg, &kg, &vg, heads, scale).unwrap();
+                let biased = gpu_attention_packed_cross_bias(&qg, &kg, &vg, heads, scale, &bg).unwrap();
+                for (out, weight) in [(plain, 0.0), (biased, 1.0)] {
+                    assert_eq!((out.rows(), out.cols()), (rows, cols));
+                    let out = gpu_download(&out).unwrap();
+                    // The flash kernel is good to ~5e-5 here at its native 32-wide heads too; from
+                    // 64 keys on the biased path's product stages its operands in f16.
+                    let tolerance = if weight == 0.0 || keys >= 64 { 1e-4 } else { 1e-6 };
+                    for (h, r) in (0..heads).flat_map(|h| (0..rows).map(move |r| (h, r))) {
+                        let probs: Vec<f64> = (0..keys).map(|key| {
+                            let dot: f64 = (0..head_dim).map(|d| {
+                                f64::from(q[r * cols + h * head_dim + d]) * f64::from(k[key * cols + h * head_dim + d])
+                            }).sum();
+                            (dot * f64::from(scale) + weight * f64::from(bias[(h * rows + r) * keys + key])).exp()
+                        }).collect();
+                        let sum: f64 = probs.iter().sum();
+                        for d in 0..head_dim {
+                            let want: f64 = probs.iter().enumerate()
+                                .map(|(key, p)| p / sum * f64::from(v[key * cols + h * head_dim + d])).sum();
+                            let got = f64::from(out[r * cols + h * head_dim + d]);
+                            assert!((got - want).abs() < tolerance, "head {h} row {r} dim {d}: {got} vs {want}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

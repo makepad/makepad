@@ -47,7 +47,11 @@ fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree, depth: u8,
         return;
     }
     let mut child_isolate = Vec::new();
-    let items = build_items_at_depth(child_tree, Size::new(viewport.width, viewport.height), depth + 1, &mut child_isolate, texts);
+    let size = Size::new(viewport.width, viewport.height);
+    let mut items = build_items_at_depth(child_tree, size, depth + 1, &mut child_isolate, texts);
+    // Only the page's own viewport has a surface to draw its bars.
+    crate::painter_box::root_scrollbars(child_tree, size).paint(Rect::new(0.0, 0.0, size.width, size.height),
+        child_tree.content_size, child_tree.viewport_scroll, &mut items);
     let (items, remapped) = isolate_cross_origin_mapped(items, &child_isolate);
     let content_radii = content_radii_of(radii(&parent_node.style, parent_node.border_box), parent_node.border_box, cb);
     // The iframe's own `overflow: clip` at its content box is already open around this slot.

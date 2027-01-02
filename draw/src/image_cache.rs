@@ -3,10 +3,10 @@ use crate::makepad_platform::*;
 // through too; this file makes textures of what it decodes.
 use makepad_image_decode::{self as decode, checked_pixel_count, checked_pixel_count_with_limit, checked_rgba_byte_len, Decoded, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_FRAMES};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 pub use makepad_image_decode::{image_size_by_data, is_animated_image, BmpDecoderErrors, GifDecodeErrors, ImageError, JpgDecodeErrors, PngDecodeErrors, QoiErrors, WebpDecodeErrors};
 
@@ -584,34 +584,204 @@ pub struct AsyncSvgLoad {
     pub path: PathBuf,
 }
 
+/// A path the cache knows, as an index into [`ImageMap::slots`]. It's good until its slot is
+/// released, and may name another path after that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ImageKey(u32);
+
+/// Everything the cache holds about one path.
+struct ImageSlot {
+    path: Arc<Path>,
+    entry: Option<ImageCacheEntry>,
+    /// What a `Loaded` entry was measured at; `None` until the budget check after its insert.
+    bytes: Option<usize>,
+    /// The event `entry` was last loaded in (see `ImageCache::evict_loaded_if_oversized`).
+    loaded_in: Option<u64>,
+    /// The decode that's on its way,
+    /// so a request it has enough pixels for just waits for it.
+    pending_decode: Option<PendingDecode>,
+    /// HTTP requests on their way for it.
+    fetches: u32,
+    /// The path's SVG read: unset until a worker has answered. The worker holds it weakly, so a
+    /// read whose path was evicted has nowhere to answer to.
+    svg: Option<Arc<OnceLock<SvgFile>>>,
+}
+
+/// The cached images by path. The path is stored once, here: all else the cache keeps about an
+/// image is in its slot or names the slot by its key.
+#[derive(Default)]
+pub struct ImageMap {
+    // std's hasher, as paths can be URLs a page or a peer chose
+    by_path: HashMap<Arc<Path>, ImageKey>,
+    slots: Vec<Option<ImageSlot>>,
+    free: Vec<ImageKey>,
+    /// Slots that have an `entry`.
+    len: usize,
+    /// The sum of the slots' `bytes`, so the budget check after each insert costs O(1).
+    bytes: usize,
+    /// Images evicted while a decode of them was on its way. That decode still gets cached when
+    /// it lands (for anything waiting on it), and then evicted when the next decode lands.
+    evicted_while_decoding: Vec<ImageKey>,
+}
+
+impl ImageMap {
+    pub fn get(&self, path: &Path) -> Option<&ImageCacheEntry> {
+        self.slot(path)?.entry.as_ref()
+    }
+
+    pub fn contains_key(&self, path: &Path) -> bool {
+        self.get(path).is_some()
+    }
+
+    /// The paths that have an entry, in no particular order.
+    pub fn keys(&self) -> impl Iterator<Item = &Path> {
+        self.entries().map(|(_, slot, _)| &*slot.path)
+    }
+
+    /// How many paths have an entry.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (ImageKey, &ImageSlot, &ImageCacheEntry)> {
+        self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            let slot = slot.as_ref()?;
+            Some((ImageKey(i as u32), slot, slot.entry.as_ref()?))
+        })
+    }
+
+    fn slot(&self, path: &Path) -> Option<&ImageSlot> {
+        self.at(*self.by_path.get(path)?)
+    }
+
+    fn at(&self, key: ImageKey) -> Option<&ImageSlot> {
+        self.slots.get(key.0 as usize)?.as_ref()
+    }
+
+    fn at_mut(&mut self, key: ImageKey) -> Option<&mut ImageSlot> {
+        self.slots.get_mut(key.0 as usize)?.as_mut()
+    }
+
+    /// The path's slot, made if the cache doesn't know the path. A slot left with nothing in it
+    /// has to be released.
+    fn intern(&mut self, path: &Path) -> (ImageKey, &mut ImageSlot) {
+        let key = match self.by_path.get(path) {
+            Some(key) => *key,
+            None => {
+                let path: Arc<Path> = path.into();
+                let slot = ImageSlot {
+                    path: path.clone(), entry: None, bytes: None, loaded_in: None, pending_decode: None, fetches: 0, svg: None,
+                };
+                let key = match self.free.pop() {
+                    Some(key) => {
+                        self.slots[key.0 as usize] = Some(slot);
+                        key
+                    }
+                    None => {
+                        self.slots.push(Some(slot));
+                        ImageKey(self.slots.len() as u32 - 1)
+                    }
+                };
+                self.by_path.insert(path, key);
+                key
+            }
+        };
+        let slot = self.slots[key.0 as usize].as_mut().expect("a known path has a slot");
+        (key, slot)
+    }
+
+    /// Forgets the path once nothing is held about it.
+    fn release(&mut self, key: ImageKey) {
+        let unused = self.at(key).is_some_and(|slot| {
+            slot.entry.is_none() && slot.pending_decode.is_none() && slot.fetches == 0 && slot.svg.is_none()
+        });
+        if unused && !self.evicted_while_decoding.contains(&key) {
+            if let Some(slot) = self.slots[key.0 as usize].take() {
+                self.by_path.remove(&slot.path);
+                self.free.push(key);
+            }
+        }
+    }
+
+    fn insert(&mut self, path: &Path, entry: ImageCacheEntry) -> ImageKey {
+        let (key, slot) = self.intern(path);
+        let (replaced, bytes) = (slot.entry.replace(entry).is_some(), slot.bytes.take());
+        self.len += usize::from(!replaced);
+        self.bytes -= bytes.unwrap_or(0);
+        key
+    }
+
+    fn remove(&mut self, key: ImageKey) -> Option<ImageCacheEntry> {
+        let slot = self.at_mut(key)?;
+        let (entry, bytes) = (slot.entry.take()?, slot.bytes.take());
+        self.len -= 1;
+        self.bytes -= bytes.unwrap_or(0);
+        self.release(key);
+        Some(entry)
+    }
+
+    fn remove_path(&mut self, path: &Path) -> Option<ImageCacheEntry> {
+        self.remove(*self.by_path.get(path)?)
+    }
+
+    /// Counts a `Loaded` entry as `bytes` big from now on.
+    fn measured(&mut self, key: ImageKey, bytes: usize) {
+        if let Some(slot) = self.at_mut(key) {
+            let before = slot.bytes.replace(bytes).unwrap_or(0);
+            self.bytes = self.bytes - before + bytes;
+        }
+    }
+
+    fn pending_decode(&self, path: &Path) -> Option<PendingDecode> {
+        self.slot(path)?.pending_decode
+    }
+
+    /// Notes that a decode is on its way. An image that's cached with fewer pixels stays cached
+    /// until it lands.
+    fn start_decode(&mut self, path: &Path, pending_decode: PendingDecode) {
+        let (_, slot) = self.intern(path);
+        slot.pending_decode = Some(pending_decode);
+        if slot.entry.is_none() {
+            let (w, h) = pending_decode.natural_size;
+            slot.entry = Some(ImageCacheEntry::Loading(w, h));
+            self.len += 1;
+        }
+    }
+
+    fn end_decode(&mut self, path: &Path) {
+        let Some(&key) = self.by_path.get(path) else { return };
+        if let Some(slot) = self.at_mut(key) {
+            slot.pending_decode = None;
+        }
+        self.release(key);
+    }
+
+    /// The path is wanted again, so it stays cached once its decode lands.
+    fn want(&mut self, path: &Path) {
+        if self.evicted_while_decoding.is_empty() {
+            return;
+        }
+        let Some(&key) = self.by_path.get(path) else { return };
+        self.evicted_while_decoding.retain(|evicted| *evicted != key);
+        self.release(key);
+    }
+}
+
 pub struct ImageCache {
-    pub map: HashMap<PathBuf, ImageCacheEntry>,
+    /// Read-only outside the cache, which counts what goes in and out.
+    pub map: ImageMap,
     /// Decodes staged newest-first in front of the runtime pool's light
     /// lane; a re-request of the same path replaces the staged decode.
     pub decode_queue: TaskQueue<PathBuf>,
-    svg_files: Arc<Mutex<HashMap<PathBuf, SvgFile>>>,
-    // Eviction invalidates the worker's weak ticket before another read of the same path.
-    svg_read_tickets: HashMap<PathBuf, Arc<()>>,
-    pub pending_http_requests: HashMap<LiveId, PathBuf>,
-    /// Paths inserted during event `fresh_event`. Eviction spares them: the
-    /// widget waiting on a decode picks its texture up from the cache later
-    /// in the same event, and would find nothing if a later insert in that
-    /// event had pushed it out.
-    fresh: Vec<PathBuf>,
-    fresh_event: u64,
-    /// The decode that's on its way for each image being decoded,
-    /// so a request it has enough pixels for just waits for it.
-    pending_decodes: HashMap<PathBuf, PendingDecode>,
-    /// Images evicted while a decode of them was on its way. That decode still gets cached when
-    /// it lands (for anything waiting on it), and then evicted when the next decode lands.
-    evicted_while_decoding: HashSet<PathBuf>,
-    /// The bytes each `Loaded` entry was measured at, and their sum, so the budget check after
-    /// each insert costs O(1) instead of measuring every texture. A count of `map`, not a
-    /// second truth: whenever it says the cache is over budget it is rebuilt from `map`.
-    loaded_bytes: HashMap<PathBuf, usize>,
-    loaded_bytes_total: usize,
-    /// `Loaded` entries inserted since the last budget check, which measures them.
-    unmeasured: Vec<PathBuf>,
+    /// The image each HTTP request on its way is for.
+    pending_http_requests: HashMap<LiveId, ImageKey>,
+    /// `Loaded` entries inserted since the last budget check, which measures them. One evicted
+    /// since is in here still: its key names no `Loaded` entry, or one that can be measured too.
+    unmeasured: Vec<ImageKey>,
 }
 
 impl Default for ImageCache {
@@ -652,17 +822,9 @@ impl ImageCache {
 
     pub fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: ImageMap::default(),
             decode_queue: TaskQueue::new(Class::Visible, available_parallelism().get().saturating_sub(1).max(1), 1024),
-            svg_files: Default::default(),
-            svg_read_tickets: HashMap::new(),
             pending_http_requests: HashMap::new(),
-            fresh: Vec::new(),
-            fresh_event: 0,
-            pending_decodes: HashMap::new(),
-            evicted_while_decoding: HashSet::new(),
-            loaded_bytes: HashMap::new(),
-            loaded_bytes_total: 0,
             unmeasured: Vec::new(),
         }
     }
@@ -671,9 +833,8 @@ impl ImageCache {
     /// size after each insert; measuring the textures needs `Cx`, so the next
     /// budget check measures this one.
     pub fn insert_loaded(&mut self, image_path: PathBuf, texture: Texture) {
-        self.remove_entry(&image_path);
-        self.unmeasured.push(image_path.clone());
-        self.map.insert(image_path, ImageCacheEntry::Loaded(texture));
+        let key = self.map.insert(&image_path, ImageCacheEntry::Loaded(texture));
+        self.unmeasured.push(key);
     }
 
     /// Forget one path, returning the entry it held (`None` if it held none).
@@ -683,27 +844,39 @@ impl ImageCache {
     /// budget to push it out. Prefer [`evict_image_from_cache`], which also
     /// releases the pixels behind the entry.
     pub fn evict(&mut self, image_path: &Path) -> Option<ImageCacheEntry> {
-        if self.pending_decodes.contains_key(image_path) {
-            self.evicted_while_decoding.insert(image_path.into());
+        let key = *self.map.by_path.get(image_path)?;
+        let is_decoding = self.map.at(key).is_some_and(|slot| slot.pending_decode.is_some());
+        if is_decoding && !self.map.evicted_while_decoding.contains(&key) {
+            self.map.evicted_while_decoding.push(key);
         }
-        self.remove_entry(image_path)
+        self.map.remove(key)
     }
 
-    fn remove_entry(&mut self, image_path: &Path) -> Option<ImageCacheEntry> {
-        if let Some(bytes) = self.loaded_bytes.remove(image_path) {
-            self.loaded_bytes_total -= bytes;
+    /// Takes an HTTP request that was answered off the image it was for, whose entry goes too.
+    /// Returns the image's path, or `None` for a request that isn't the cache's.
+    fn end_fetch(&mut self, request_id: &LiveId) -> Option<Arc<Path>> {
+        let key = self.pending_http_requests.remove(request_id)?;
+        let slot = self.map.at_mut(key)?;
+        slot.fetches -= 1;
+        let path = slot.path.clone();
+        if self.map.remove(key).is_none() {
+            self.map.release(key);
         }
-        self.map.remove(image_path)
+        Some(path)
     }
 
     fn is_oversized(&self) -> bool {
-        self.loaded_bytes_total > Self::MAX_BYTES || self.map.len() > Self::MAX_ENTRIES
+        self.map.bytes > Self::MAX_BYTES || self.map.len() > Self::MAX_ENTRIES
     }
 
     /// Drop `Loaded` entries, biggest first, once the cache is over its byte
     /// budget or entry ceiling, until it is back under three quarters of
-    /// both. Sizes are those `loaded_bytes` holds; the entries inserted
-    /// during the current event are never evicted.
+    /// both. Sizes are those the entries were measured at.
+    ///
+    /// The entries loaded during `event_id`, the current event, are never
+    /// evicted: the widget waiting on a decode picks its texture up from the
+    /// cache later in the same event, and would find nothing if a later
+    /// insert in that event had pushed it out.
     ///
     /// This is safe because widgets keep their own clone of any texture they
     /// are displaying (via `set_texture`), so eviction never affects a
@@ -711,20 +884,20 @@ impl ImageCache {
     /// In-flight `Loading` entries are kept so decode work is not orphaned.
     /// Biggest first because when memory is the problem, dropping a hundred
     /// icons does not help while one 96 MB photo is over the budget.
-    fn evict_loaded_if_oversized(&mut self) {
+    fn evict_loaded_if_oversized(&mut self, event_id: u64) {
         if !self.is_oversized() {
             return;
         }
-        let mut loaded: Vec<(PathBuf, usize)> = self.loaded_bytes.iter().map(|(path, bytes)| (path.clone(), *bytes)).collect();
-        loaded.sort_by(|a, b| b.1.cmp(&a.1));
-        for (path, _) in loaded {
-            if self.fresh.contains(&path) {
-                continue;
-            }
-            if self.loaded_bytes_total <= Self::MAX_BYTES * 3 / 4 && self.map.len() <= Self::MAX_ENTRIES * 3 / 4 {
+        let mut loaded: Vec<(usize, ImageKey)> = self.map.entries()
+            .filter(|(_, slot, _)| slot.loaded_in != Some(event_id))
+            .filter_map(|(key, slot, _)| Some((slot.bytes?, key)))
+            .collect();
+        loaded.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, key) in loaded {
+            if self.map.bytes <= Self::MAX_BYTES * 3 / 4 && self.map.len() <= Self::MAX_ENTRIES * 3 / 4 {
                 break;
             }
-            self.remove_entry(&path);
+            self.map.remove(key);
         }
     }
 }
@@ -735,47 +908,31 @@ impl ImageCache {
 /// already borrows.
 fn evict_image_cache_if_oversized(cx: &mut Cx, inserted: &Path) {
     let event_id = cx.event_id();
-    let cache = cx.get_global::<ImageCache>();
-    if cache.fresh_event != event_id {
-        cache.fresh.clear();
-        cache.fresh_event = event_id;
+    let map = &mut cx.get_global::<ImageCache>().map;
+    if let Some(slot) = map.by_path.get(inserted).copied().and_then(|key| map.at_mut(key)) {
+        slot.loaded_in = Some(event_id);
     }
-    cache.fresh.push(inserted.to_path_buf());
-    for path in std::mem::take(&mut cache.unmeasured) {
-        let Some(ImageCacheEntry::Loaded(texture)) = cx.get_global::<ImageCache>().map.get(&path) else {
-            continue;
-        };
+    let measure = |cx: &mut Cx, key: ImageKey| {
+        let slot = cx.get_global::<ImageCache>().map.at(key);
+        let Some(ImageCacheEntry::Loaded(texture)) = slot.and_then(|slot| slot.entry.as_ref()) else { return };
         let texture = texture.clone();
         let bytes = ImageCache::format_bytes(texture.get_format(cx));
-        let cache = cx.get_global::<ImageCache>();
-        let replaced = cache.loaded_bytes.insert(path, bytes).unwrap_or(0);
-        cache.loaded_bytes_total = cache.loaded_bytes_total - replaced + bytes;
+        cx.get_global::<ImageCache>().map.measured(key, bytes);
+    };
+    let mut unmeasured = std::mem::take(&mut cx.get_global::<ImageCache>().unmeasured);
+    for key in unmeasured.drain(..) {
+        measure(cx, key);
     }
+    cx.get_global::<ImageCache>().unmeasured = unmeasured;
     if !cx.get_global::<ImageCache>().is_oversized() {
         return;
     }
-    // Over budget by the count: measure what `map` holds now, so an entry changed behind the
+    // Over budget by the count: measure the textures as they are now, so one changed behind the
     // cache's back neither shields nor costs anything.
-    let textures: Vec<(PathBuf, Texture)> = cx
-        .get_global::<ImageCache>()
-        .map
-        .iter()
-        .filter_map(|(path, entry)| match entry {
-            ImageCacheEntry::Loaded(texture) => Some((path.clone(), texture.clone())),
-            ImageCacheEntry::Loading(..) => None,
-        })
-        .collect();
-    let loaded_bytes: HashMap<PathBuf, usize> = textures
-        .into_iter()
-        .map(|(path, texture)| {
-            let bytes = ImageCache::format_bytes(texture.get_format(cx));
-            (path, bytes)
-        })
-        .collect();
-    let cache = cx.get_global::<ImageCache>();
-    cache.loaded_bytes_total = loaded_bytes.values().sum();
-    cache.loaded_bytes = loaded_bytes;
-    cache.evict_loaded_if_oversized();
+    for i in 0..cx.get_global::<ImageCache>().map.slots.len() {
+        measure(cx, ImageKey(i as u32));
+    }
+    cx.get_global::<ImageCache>().evict_loaded_if_oversized(event_id);
 }
 
 pub enum AsyncLoadResult {
@@ -868,8 +1025,8 @@ fn pending_image_loads(cx: &Cx) -> usize {
     cx.get_global_ref::<ImageCache>().map_or(0, |cache| {
         let loading = cache
             .map
-            .values()
-            .filter(|entry| matches!(entry, ImageCacheEntry::Loading(..)))
+            .entries()
+            .filter(|(_, _, entry)| matches!(entry, ImageCacheEntry::Loading(..)))
             .count();
         loading.max(cache.pending_http_requests.len())
     })
@@ -1191,9 +1348,7 @@ mod tests {
         // operation either way.
         let mut cache = ImageCache::new();
         for name in ["a.png", "b.png", "c.png"] {
-            cache
-                .map
-                .insert(PathBuf::from(name), ImageCacheEntry::Loading(4, 4));
+            cache.map.insert(Path::new(name), ImageCacheEntry::Loading(4, 4));
         }
         assert!(cache.evict(Path::new("b.png")).is_some());
         assert_eq!(cache.map.len(), 2);
@@ -1212,18 +1367,14 @@ mod tests {
         // `Loaded` entries.
         let mut cache = ImageCache::new();
         for i in 0..ImageCache::MAX_ENTRIES {
-            cache
-                .map
-                .insert(PathBuf::from(format!("{i}.png")), ImageCacheEntry::Loading(1, 1));
+            cache.map.insert(Path::new(&format!("{i}.png")), ImageCacheEntry::Loading(1, 1));
         }
-        cache.evict_loaded_if_oversized();
+        cache.evict_loaded_if_oversized(0);
         assert_eq!(cache.map.len(), ImageCache::MAX_ENTRIES);
         // Over the cap, but every entry is an in-flight decode: dropping
         // those would orphan the work, so the map is left alone.
-        cache
-            .map
-            .insert(PathBuf::from("one-too-many.png"), ImageCacheEntry::Loading(1, 1));
-        cache.evict_loaded_if_oversized();
+        cache.map.insert(Path::new("one-too-many.png"), ImageCacheEntry::Loading(1, 1));
+        cache.evict_loaded_if_oversized(0);
         assert_eq!(cache.map.len(), ImageCache::MAX_ENTRIES + 1);
     }
 
@@ -1243,7 +1394,7 @@ mod tests {
     fn the_byte_count_follows_inserts_replacements_and_evictions() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         ensure_image_cache(&mut cx);
-        let total = |cx: &mut Cx| cx.get_global::<ImageCache>().loaded_bytes_total;
+        let total = |cx: &mut Cx| cx.get_global::<ImageCache>().map.bytes;
         cache_texture(&mut cx, "flat.png", flat(8));
         cache_texture(&mut cx, "mip.png", TextureFormat::VecMipBGRAu8_32 {
             width: 8, height: 8, data: None, max_level: None, wrap: TextureWrap::ClampToEdge, updated: TextureUpdated::Empty,
@@ -1265,26 +1416,91 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         ensure_image_cache(&mut cx);
         // Each insert lands in an event of its own, so only the newest one is spared.
-        let next_event = |cx: &mut Cx| cx.get_global::<ImageCache>().fresh.clear();
+        let next_event = |cx: &mut Cx| {
+            for slot in cx.get_global::<ImageCache>().map.slots.iter_mut().flatten() {
+                slot.loaded_in = None;
+            }
+        };
         let cached = |cx: &mut Cx| {
             let cache = cx.get_global::<ImageCache>();
-            let mut paths: Vec<PathBuf> = cache.map.keys().cloned().collect();
+            let mut paths: Vec<PathBuf> = cache.map.keys().map(PathBuf::from).collect();
             paths.sort();
-            (paths, cache.loaded_bytes_total)
+            (paths, cache.map.bytes)
         };
         cache_texture(&mut cx, "a.png", flat(6000));
         next_event(&mut cx);
         cache_texture(&mut cx, "b.png", flat(4000));
         next_event(&mut cx);
-        // Removed behind the cache's back: its stale count puts the next insert over budget, and
-        // measuring the map finds room for everything that is left.
-        cx.get_global::<ImageCache>().map.remove(Path::new("a.png"));
+        // Shrunk behind the cache's back: its stale count puts the next insert over budget, and
+        // measuring the textures finds room for all of them.
+        let shrunk = load_image_from_cache(&mut cx, Path::new("a.png")).unwrap();
+        *shrunk.get_format(&mut cx) = flat(10);
         cache_texture(&mut cx, "c.png", flat(5000));
         next_event(&mut cx);
-        assert_eq!(cached(&mut cx), (vec![PathBuf::from("b.png"), PathBuf::from("c.png")], 64_000_000 + 100_000_000));
+        assert_eq!(cached(&mut cx), (vec![PathBuf::from("a.png"), PathBuf::from("b.png"), PathBuf::from("c.png")], 400 + 64_000_000 + 100_000_000));
         // Over budget for real: the biggest older entry goes until three quarters of the budget is left.
         cache_texture(&mut cx, "d.png", flat(5500));
-        assert_eq!(cached(&mut cx), (vec![PathBuf::from("b.png"), PathBuf::from("d.png")], 64_000_000 + 121_000_000));
+        assert_eq!(cached(&mut cx), (vec![PathBuf::from("a.png"), PathBuf::from("b.png"), PathBuf::from("d.png")], 400 + 64_000_000 + 121_000_000));
+    }
+
+    /// Each path is stored once, whatever the cache knows about it, and its slot goes to another
+    /// path only when nothing is known about it any more.
+    #[test]
+    fn a_path_is_stored_once_and_its_slot_is_reused_only_when_free() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let (path, other) = (Path::new("a.png"), Path::new("b.png"));
+        let slots = |cx: &mut Cx| {
+            let map = &cx.get_global::<ImageCache>().map;
+            (map.by_path.len(), map.slots.len(), map.free.len())
+        };
+        let mut read = None;
+        request_svg_file(&mut cx, path, None, |job| read = Some(job));
+        cache_texture(&mut cx, "a.png", flat(8));
+        cx.get_global::<ImageCache>().map.start_decode(path, PendingDecode { natural_size: (8, 8), drawn_size: None });
+        let map = &cx.get_global::<ImageCache>().map;
+        assert_eq!(Arc::strong_count(&map.slot(path).unwrap().path), 1 + 1, "the index and the slot share one path");
+        assert_eq!(slots(&mut cx), (1, 1, 0));
+
+        // evicted while it decodes: the decode still holds the slot
+        assert!(evict_image_from_cache(&mut cx, path));
+        assert_eq!((cx.get_global::<ImageCache>().map.len(), cx.get_global::<ImageCache>().map.bytes), (0, 0));
+        cache_texture(&mut cx, "b.png", flat(4));
+        assert_eq!(slots(&mut cx), (2, 2, 0));
+        process_async_image_load(&mut cx, path, Err(ImageError::EmptyData));
+        assert_eq!(slots(&mut cx), (2, 2, 0), "the eviction still to be done holds it");
+        process_async_image_load(&mut cx, other, Err(ImageError::EmptyData));
+        assert_eq!(slots(&mut cx), (1, 2, 1), "nothing is known about it any more");
+
+        // the slot's next path sees nothing of the one before, its late SVG read included
+        let next = Path::new("c.svg");
+        assert!(matches!(request_svg_file(&mut cx, next, None, |_| ()), SvgFile::Reading));
+        assert_eq!(slots(&mut cx), (2, 2, 0));
+        read.expect("the read was scheduled")();
+        assert!(matches!(svg_file_from_cache(&mut cx, next), Some(SvgFile::Reading)));
+        assert!(svg_file_from_cache(&mut cx, path).is_none());
+        assert!(load_image_from_cache(&mut cx, other).is_some(), "the other image was never touched");
+        assert!(evict_image_from_cache(&mut cx, next) && evict_image_from_cache(&mut cx, other));
+        assert_eq!(slots(&mut cx), (0, 2, 2));
+    }
+
+    #[test]
+    fn a_fetch_that_ends_leaves_nothing_behind() {
+        let mut cache = ImageCache::new();
+        let url = Path::new("https://example.com/a.png");
+        let ids = [LiveId(1), LiveId(2)];
+        for id in ids {
+            let key = cache.map.insert(url, ImageCacheEntry::Loading(1, 1));
+            cache.map.intern(url).1.fetches += 1;
+            cache.pending_http_requests.insert(id, key);
+            // evicted and asked for again while the first request is on its way
+            assert!(cache.evict(url).is_some());
+            assert!(cache.map.slot(url).is_some(), "a request on its way holds the slot");
+        }
+        assert_eq!(cache.end_fetch(&ids[0]).as_deref(), Some(url));
+        assert!(cache.end_fetch(&ids[0]).is_none(), "a request is answered once");
+        assert_eq!(cache.end_fetch(&ids[1]).as_deref(), Some(url));
+        assert!(cache.map.by_path.is_empty() && cache.map.is_empty());
     }
 
     #[test]
@@ -1604,7 +1820,7 @@ mod tests {
 
         // An image that's still being fetched gets all of its pixels.
         let fetched = Path::new("https://example.com/photo.png");
-        cx.get_global::<ImageCache>().map.insert(fetched.into(), ImageCacheEntry::Loading(1, 1));
+        cx.get_global::<ImageCache>().map.insert(fetched, ImageCacheEntry::Loading(1, 1));
         assert_eq!(loading_size(get_cached_load_result(&mut cx, fetched, None)), Some((1, 1)));
 
         let path = Path::new("photo.png");
@@ -1618,8 +1834,8 @@ mod tests {
 
         // A request that a decode on its way covers waits for it.
         cx.get_global::<ImageCache>()
-            .pending_decodes
-            .insert(path.into(), PendingDecode { natural_size: (8, 8), drawn_size: Some((4, 4)) });
+            .map
+            .start_decode(path, PendingDecode { natural_size: (8, 8), drawn_size: Some((4, 4)) });
         assert_eq!(loading_size(get_cached_load_result(&mut cx, path, Some((3, 3)))), Some((8, 8)));
         assert!(get_cached_load_result(&mut cx, path, Some((5, 5))).is_none());
     }
@@ -1738,9 +1954,7 @@ mod tests {
         let (path, other_path) = (Path::new("photo.png"), Path::new("other.png"));
         let decoded = || ImageBuffer::new(&[0; 2 * 2 * 4], 2, 2).unwrap();
         for path in [path, other_path] {
-            let cache = cx.get_global::<ImageCache>();
-            cache.map.insert(path.into(), ImageCacheEntry::Loading(2, 2));
-            cache.pending_decodes.insert(path.into(), PendingDecode { natural_size: (2, 2), drawn_size: None });
+            cx.get_global::<ImageCache>().map.start_decode(path, PendingDecode { natural_size: (2, 2), drawn_size: None });
         }
         assert!(evict_image_from_cache(&mut cx, path));
         // Its decode still lands in the cache, for anything that's waiting on it.
@@ -1765,8 +1979,8 @@ mod tests {
             load_image_from_cache(cx, path).and_then(|texture| texture.get_format(cx).vec_width_height())
         };
         cx.get_global::<ImageCache>()
-            .pending_decodes
-            .insert(path.into(), PendingDecode { natural_size: (8, 8), drawn_size: Some((4, 4)) });
+            .map
+            .start_decode(path, PendingDecode { natural_size: (8, 8), drawn_size: Some((4, 4)) });
         process_async_image_load(&mut cx, path, Ok(shrunk(2)));
         assert_eq!(cached_size(&mut cx), Some((2, 2)));
         // A bigger decode is still on its way.
@@ -1890,13 +2104,18 @@ pub fn process_async_image_load(
     cx.get_global::<ImageCache>().decode_queue.pump(&pool);
     // Images that were evicted while they were decoding go now if their decode has landed.
     let cache = cx.get_global::<ImageCache>();
-    let landed_paths: Vec<PathBuf> = cache.evicted_while_decoding.iter()
-        .filter(|path| !cache.pending_decodes.contains_key(path.as_path()))
-        .cloned()
-        .collect();
-    for path in landed_paths {
-        cx.get_global::<ImageCache>().evicted_while_decoding.remove(&path);
+    let ImageMap { evicted_while_decoding, slots, .. } = &mut cache.map;
+    let mut landed_paths = Vec::new();
+    evicted_while_decoding.retain(|key| {
+        let Some(slot) = &slots[key.0 as usize] else { return false };
+        if slot.pending_decode.is_none() {
+            landed_paths.push((*key, slot.path.clone()));
+        }
+        slot.pending_decode.is_some()
+    });
+    for (key, path) in landed_paths {
         evict_image_from_cache(cx, &path);
+        cx.get_global::<ImageCache>().map.release(key);
     }
     if let Ok(data) = result {
         let width = data.width;
@@ -1933,9 +2152,9 @@ pub fn process_async_image_load(
             }
         };
         // It's done decoding, unless a decode with more pixels is still on its way.
-        let pending_decode = cx.get_global::<ImageCache>().pending_decodes.get(image_path).copied();
+        let pending_decode = cx.get_global::<ImageCache>().map.pending_decode(image_path);
         if pending_decode.is_some_and(|pending_decode| has_enough_pixels(cx, &texture, pending_decode.drawn_size)) {
-            cx.get_global::<ImageCache>().pending_decodes.remove(image_path);
+            cx.get_global::<ImageCache>().map.end_decode(image_path);
         }
         evict_image_cache_if_oversized(cx, image_path);
     } else {
@@ -1946,10 +2165,10 @@ pub fn process_async_image_load(
             );
         }
         let cache = cx.get_global::<ImageCache>();
-        cache.pending_decodes.remove(image_path);
+        cache.map.end_decode(image_path);
         // An image that's already decoded (with fewer pixels) stays cached.
         if matches!(cache.map.get(image_path), Some(ImageCacheEntry::Loading(..))) {
-            cache.map.remove(image_path);
+            cache.map.remove_path(image_path);
         }
     }
 }
@@ -1983,9 +2202,10 @@ pub fn evict_image_from_cache(cx: &mut Cx, image_path: &Path) -> bool {
         return false;
     }
     let cache = cx.get_global::<ImageCache>();
-    cache.svg_read_tickets.remove(image_path);
-    let had_svg = cache.svg_files.lock().unwrap().remove(image_path).is_some();
+    let Some(&key) = cache.map.by_path.get(image_path) else { return false };
+    let had_svg = cache.map.at_mut(key).is_some_and(|slot| slot.svg.take().is_some());
     let Some(entry) = cache.evict(image_path) else {
+        cache.map.release(key);
         return had_svg;
     };
     if let ImageCacheEntry::Loaded(texture) = entry {
@@ -2024,7 +2244,11 @@ pub fn load_image_from_cache(cx: &mut Cx, image_path: &Path) -> Option<Texture> 
 /// read and changes nothing: `None` for a path that was never requested or was evicted.
 pub fn svg_file_from_cache(cx: &mut Cx, path: &Path) -> Option<SvgFile> {
     ensure_image_cache_inner(cx);
-    cx.get_global::<ImageCache>().svg_files.lock().unwrap().get(path).cloned()
+    cx.get_global::<ImageCache>().map.slot(path)?.svg.as_deref().map(svg_read_state)
+}
+
+fn svg_read_state(read: &OnceLock<SvgFile>) -> SvgFile {
+    read.get().cloned().unwrap_or(SvgFile::Reading)
 }
 
 /// Reads a regular image file up to the encoded image byte limit.
@@ -2154,16 +2378,15 @@ where
     D: AsRef<[u8]> + Send + Sync + ?Sized + 'static,
 {
     ensure_image_cache_inner(cx);
-    // It's wanted again, so it stays cached once its decode lands.
-    cx.get_global::<ImageCache>().evicted_while_decoding.remove(image_path);
+    cx.get_global::<ImageCache>().map.want(image_path);
     if let Some(result) = get_cached_load_result(cx, image_path, drawn_size) {
         return Ok(result);
     }
     let bytes: &[u8] = (*data).as_ref();
     // Decode it once with enough pixels for both this and the decode that's on its way.
     let pending_drawn_size = cx.get_global::<ImageCache>()
-        .pending_decodes
-        .get(image_path)
+        .map
+        .pending_decode(image_path)
         .and_then(|pending_decode| pending_decode.drawn_size);
     let drawn_size = match (pending_drawn_size, drawn_size) {
         (Some(pending_drawn_size), Some(drawn_size)) => Some((
@@ -2201,10 +2424,7 @@ where
             h
         );
     }
-    let cache = cx.get_global::<ImageCache>();
-    cache.pending_decodes.insert(image_path.into(), PendingDecode { natural_size: (w, h), drawn_size });
-    // An image that's cached with fewer pixels stays cached until this decode lands.
-    cache.map.entry(image_path.into()).or_insert(ImageCacheEntry::Loading(w, h));
+    cx.get_global::<ImageCache>().map.start_decode(image_path, PendingDecode { natural_size: (w, h), drawn_size });
     spawn_decode_job(cx, image_path.to_path_buf(), move || Ok(data), drawn_size);
     Ok(AsyncLoadResult::Loading(w, h))
 }
@@ -2213,7 +2433,7 @@ where
 /// (or with all of them if `None`) goes if the cache already has it or is getting it.
 fn get_cached_load_result(cx: &mut Cx, image_path: &Path, drawn_size: Option<(usize, usize)>) -> Option<AsyncLoadResult> {
     let cache = cx.get_global::<ImageCache>();
-    let pending_decode = cache.pending_decodes.get(image_path).copied();
+    let pending_decode = cache.map.pending_decode(image_path);
     let cached_texture = match cache.map.get(image_path) {
         Some(ImageCacheEntry::Loaded(texture)) => Some(texture.clone()),
         // It's still being fetched, so it'll be decoded with all of its pixels.
@@ -2236,7 +2456,7 @@ fn get_cached_load_result(cx: &mut Cx, image_path: &Path, drawn_size: Option<(us
 /// to be drawn `drawn_size` pixels big, or with all of them if that's `None`.
 pub fn is_decoding_image(cx: &mut Cx, image_path: &Path, drawn_size: Option<(usize, usize)>) -> bool {
     cx.has_global::<ImageCache>()
-        && cx.get_global::<ImageCache>().pending_decodes.get(image_path)
+        && cx.get_global::<ImageCache>().map.pending_decode(image_path)
             .is_some_and(|pending_decode| pending_decode.is_big_enough_for(drawn_size))
 }
 
@@ -2254,7 +2474,7 @@ pub fn load_image_file_in_background_within(cx: &mut Cx, image_path: &Path, root
 
 fn load_image_file_in_background_root(cx: &mut Cx, image_path: &Path, root: Option<&Path>) -> Result<AsyncLoadResult, ImageError> {
     ensure_image_cache_inner(cx);
-    cx.get_global::<ImageCache>().evicted_while_decoding.remove(image_path);
+    cx.get_global::<ImageCache>().map.want(image_path);
     if let Some(result) = get_cached_load_result(cx, image_path, None) {
         return Ok(result);
     }
@@ -2262,9 +2482,7 @@ fn load_image_file_in_background_root(cx: &mut Cx, image_path: &Path, root: Opti
         return load_image_from_data_async(
             cx, image_path, Arc::new(read_image_file_with_limit(image_path, MAX_IMAGE_DECODED_BYTES, root)?));
     }
-    let cache = cx.get_global::<ImageCache>();
-    cache.pending_decodes.insert(image_path.into(), PendingDecode { natural_size: (1, 1), drawn_size: None });
-    cache.map.entry(image_path.into()).or_insert(ImageCacheEntry::Loading(1, 1));
+    cx.get_global::<ImageCache>().map.start_decode(image_path, PendingDecode { natural_size: (1, 1), drawn_size: None });
     let path = image_path.to_owned();
     let root = root.map(Path::to_owned);
     spawn_decode_job(cx, image_path.into(), move || {
@@ -2296,7 +2514,9 @@ fn load_svg_file_in_background_root(cx: &mut Cx, path: &Path, root: Option<&Path
         Err(_) => closed = true,
     });
     if closed {
-        cx.get_global::<ImageCache>().svg_files.lock().unwrap().insert(path.into(), SvgFile::Failed);
+        if let Some(read) = cx.get_global::<ImageCache>().map.slot(path).and_then(|slot| slot.svg.as_ref()) {
+            let _ = read.set(SvgFile::Failed);
+        }
         return SvgFile::Failed;
     }
     state
@@ -2304,19 +2524,13 @@ fn load_svg_file_in_background_root(cx: &mut Cx, path: &Path, root: Option<&Path
 
 fn request_svg_file(cx: &mut Cx, path: &Path, root: Option<&Path>, schedule: impl FnOnce(Box<dyn FnOnce() + Send>)) -> SvgFile {
     ensure_image_cache_inner(cx);
-    let cache = cx.get_global::<ImageCache>();
-    let files = cache.svg_files.clone();
-    {
-        let mut files = files.lock().unwrap();
-        if let Some(state) = files.get(path) {
-            return state.clone();
-        }
-        files.insert(path.into(), SvgFile::Reading);
+    let (_, slot) = cx.get_global::<ImageCache>().map.intern(path);
+    if let Some(read) = &slot.svg {
+        return svg_read_state(read);
     }
-    let ticket = Arc::new(());
-    let current = Arc::downgrade(&ticket);
-    cache.svg_read_tickets.insert(path.into(), ticket);
-    let worker_files = files.clone();
+    let read = Arc::new(OnceLock::new());
+    let answer = Arc::downgrade(&read);
+    slot.svg = Some(read.clone());
     let worker_path = path.to_owned();
     let worker_root = root.map(Path::to_owned);
     schedule(Box::new(move || {
@@ -2324,17 +2538,12 @@ fn request_svg_file(cx: &mut Cx, path: &Path, root: Option<&Path>, schedule: imp
             Ok(bytes) => SvgFile::Ready(Arc::new(bytes)),
             Err(_) => SvgFile::Failed,
         };
-        {
-            let mut files = worker_files.lock().unwrap();
-            if current.upgrade().is_none() {
-                return;
-            }
-            files.insert(worker_path.clone(), state);
-        }
+        // evicted meanwhile: nobody waits for this read, and another may be on its way
+        let Some(read) = answer.upgrade() else { return };
+        let _ = read.set(state);
         Cx::post_action(AsyncSvgLoad { path: worker_path });
     }));
-    let state = files.lock().unwrap()[path].clone();
-    state
+    svg_read_state(&read)
 }
 
 pub fn load_image_file_by_path_async(
@@ -2342,8 +2551,7 @@ pub fn load_image_file_by_path_async(
     image_path: &Path,
 ) -> Result<AsyncLoadResult, ImageError> {
     ensure_image_cache_inner(cx);
-    // It's wanted again, so it stays cached once its decode lands.
-    cx.get_global::<ImageCache>().evicted_while_decoding.remove(image_path);
+    cx.get_global::<ImageCache>().map.want(image_path);
     if let Some(result) = get_cached_load_result(cx, image_path, None) {
         return Ok(result);
     }
@@ -2354,19 +2562,18 @@ pub fn load_image_file_by_path_async(
 pub fn load_image_http_by_url_async(cx: &mut Cx, url: &str) -> Result<AsyncLoadResult, ImageError> {
     ensure_image_cache_inner(cx);
     let image_path = PathBuf::from(url);
-    // It's wanted again, so it stays cached once its decode lands.
-    cx.get_global::<ImageCache>().evicted_while_decoding.remove(&image_path);
+    cx.get_global::<ImageCache>().map.want(&image_path);
     if let Some(result) = get_cached_load_result(cx, &image_path, None) {
         return Ok(result);
     }
 
     let request_id = LiveId::unique();
-    cx.get_global::<ImageCache>()
-        .map
-        .insert(image_path.clone(), ImageCacheEntry::Loading(1, 1));
-    cx.get_global::<ImageCache>()
-        .pending_http_requests
-        .insert(request_id, image_path);
+    let cache = cx.get_global::<ImageCache>();
+    let key = cache.map.insert(&image_path, ImageCacheEntry::Loading(1, 1));
+    if let Some(slot) = cache.map.at_mut(key) {
+        slot.fetches += 1;
+    }
+    cache.pending_http_requests.insert(request_id, key);
     cx.http_request(
         request_id,
         HttpRequest::new(url.to_string(), HttpMethod::GET),
@@ -2379,21 +2586,20 @@ pub fn handle_image_cache_network_responses(cx: &mut Cx, e: &NetworkResponsesEve
         return;
     }
 
-    let mut decode_queue = Vec::<(PathBuf, Arc<Vec<u8>>)>::with_capacity(e.len());
+    let mut decode_queue = Vec::<(Arc<Path>, Arc<Vec<u8>>)>::with_capacity(e.len());
 
     {
         let cache = cx.get_global::<ImageCache>();
         for response in e {
             match response {
                 NetworkResponse::HttpError { request_id, error } => {
-                    let Some(image_path) = cache.pending_http_requests.remove(request_id) else {
+                    let Some(image_path) = cache.end_fetch(request_id) else {
                         continue;
                     };
                     error!(
                         "image http request failed for {:?}: {}",
                         image_path, error.message
                     );
-                    cache.map.remove(&image_path);
                 }
                 NetworkResponse::HttpResponse {
                     request_id,
@@ -2403,11 +2609,10 @@ pub fn handle_image_cache_network_responses(cx: &mut Cx, e: &NetworkResponsesEve
                     request_id,
                     response,
                 } => {
-                    let Some(image_path) = cache.pending_http_requests.remove(request_id) else {
+                    let Some(image_path) = cache.end_fetch(request_id) else {
                         continue;
                     };
                     if !(200..300).contains(&response.status_code) {
-                        cache.map.remove(&image_path);
                         continue;
                     }
                     if let Some(body) = &response.body {
@@ -2417,13 +2622,9 @@ pub fn handle_image_cache_network_responses(cx: &mut Cx, e: &NetworkResponsesEve
                                 image_path,
                                 body.len()
                             );
-                            cache.map.remove(&image_path);
                             continue;
                         }
-                        cache.map.remove(&image_path);
                         decode_queue.push((image_path, Arc::new(body.to_vec())));
-                    } else {
-                        cache.map.remove(&image_path);
                     }
                 }
                 NetworkResponse::HttpProgress { .. }

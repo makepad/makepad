@@ -10,16 +10,16 @@ use makepad_os_core::abi::{BootArch, BootSlotConfig, SLOT_A, SLOT_B, SLOT_FLAG_C
 use makepad_os_core::ed25519::{boot_message, verify_boot_signature, SigningKey};
 use makepad_os_core::extent_blk::ExtentBlockDevice;
 use makepad_os_core::hal::HalError;
-use makepad_os_core::jit_cache_pack::JitCache;
+use makepad_os_core::jit_cache_pack::{CodeDb, SlabsBundle};
 use makepad_os_core::jit_manifest::PoolApp;
-use makepad_os_core::mkpos_img::{inspect_mkpos_image, inspect_pool_store, BootConfig, ImageInfo, ImageVolume, PoolState, Slot};
+use makepad_os_core::mkpos_img::{inspect_mkpos_image, inspect_pool_store, put_codedb, BootConfig, ImageInfo, ImageVolume, PoolState, Slot};
 use makepad_os_core::ota::Sha256;
 use makepad_os_core::store::{
     bundle_encode, bundle_len, read_boot_slot, workspace_len, write_boot_slot, BlockDevice, Bundle, Store, EXTENT_KIND_STD_BUNDLE, STORE_BLOCK_SIZE, STORE_EXTENT_ID_STD_BUNDLE,
     EXTENT_KIND_VM_DISK, STORE_MIN_BLOCKS, VM_ROOTFS_EXTENT_ID, VM_TARGET_EXTENT_ID,
 };
 use makepad_os_core::virtio::SectorBackend;
-use makepad_os_kvm::cache::{stage_vm_pool, vm_target, VmCache};
+use makepad_os_kvm::cache::{read_cache, read_slabs, stage_vm_pool, vm_target, VmCache};
 use makepad_os_vm_img as vm_img;
 use makepad_os_vm_runner::{VmArch, VmRunConfig};
 use makepad_shared_bytes::HostBuf;
@@ -240,18 +240,16 @@ fn put_vm(disk: &mut DiskFile, dir: &Path) -> Result<(), String> {
     install_vm(store, dir, &verified)
 }
 
-/// Stage all CodeDB roots and segments in one transaction, independent of pool selection.
-fn install_cache<D: BlockDevice>(store: &mut Store<'_, D>, cache: &JitCache) -> Result<(), String> {
-    let failure = |e| format!("--jit-cache: store: {e:?}");
-    for (key, bytes) in cache.iter() { store.stage_put_kv(key.as_bytes(), bytes).map_err(failure)?; }
-    store.commit().map_err(failure)
+/// The CodeDB in one transaction, independent of the pool selection.
+fn install_cache<D: BlockDevice>(store: &mut Store<'_, D>, cache: &CodeDb) -> Result<(), String> {
+    put_codedb(store, cache).map_err(|e| format!("--jit-cache: store: {e:?}"))
 }
 
 pub const MAKE_USAGE: &str = "makepad-kvm owner-pk --owner-key FILE
 makepad-kvm make-image --arch x86_64|aarch64 --kernel FILE --out FILE.mkpos.img
     [--owner-key FILE | --kernel-sig FILE] [--uefi-loader FILE] [--app wm|dso]
     [--jit-elf FILE] [--std-bundle FILE] [--git-pack FILE] [--commercial-pack FILE]
-    [--pool-v2] [--jit-cache PACK [--jit-codedb FILE] | --prewarm [--qualification FILE]] [--home-mib N]
+    [--pool] [--jit-cache FILE [--jit-codedb FILE] [--jit-slabs FILE] | --prewarm] [--qualification FILE] [--home-mib N]
 The owner seed file must be private (0600), 32 raw bytes or 64 hex digits.
 Set MAKEPAD_OS_INSTALLER to the makepad-app-makepados-installer executable.";
 
@@ -272,10 +270,10 @@ impl<'a> ImageBuild<'a> {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--prewarm" | "--pool-v2" => "",
+                "--prewarm" | "--pool" => "",
                 "--arch" | "--kernel" | "--owner-key" | "--kernel-sig" | "--uefi-loader" | "--app"
                 | "--jit-elf" | "--std-bundle" | "--git-pack" | "--commercial-pack" | "--jit-cache"
-                | "--jit-codedb" | "--qualification" | "--home-mib" | "--out" => args.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                | "--jit-codedb" | "--jit-slabs" | "--qualification" | "--home-mib" | "--out" => args.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
                     .ok_or_else(|| format!("{flag} needs a value"))?,
                 _ => return Err(format!("unknown option {flag}\n{MAKE_USAGE}")),
             };
@@ -289,11 +287,13 @@ impl<'a> ImageBuild<'a> {
         let owner_key = get("--owner-key");
         if owner_key.is_some() && get("--kernel-sig").is_some() { return Err("choose --owner-key or --kernel-sig".into()); }
         if get("--jit-cache").is_some() && get("--prewarm").is_some() { return Err("choose --jit-cache or --prewarm".into()); }
-        if get("--jit-codedb").is_some() && get("--jit-cache").is_none() { return Err("--jit-codedb requires --jit-cache POOL".into()); }
+        for flag in ["--jit-codedb", "--jit-slabs"] {
+            if get(flag).is_some() && get("--jit-cache").is_none() { return Err(format!("{flag} requires --jit-cache POOL")); }
+        }
         let vm = makepad_os_kvm::parse_arch(get("--arch").ok_or(MAKE_USAGE)?)?;
         let arch = match vm { VmArch::Aarch64 => BootArch::Aarch64, VmArch::X86_64 => BootArch::X86_64 };
         let target_tag = vm_target(vm).tag();
-        if get("--pool-v2").is_some() && get("--app").is_some_and(|app| app != PoolApp::Wm.id()) {
+        if get("--pool").is_some() && get("--app").is_some_and(|app| app != PoolApp::Wm.id()) {
             return Err("VM pools require --app wm".into());
         }
         let config = BootConfig {
@@ -487,13 +487,13 @@ impl<D: BlockDevice> BlockDevice for Staged<D> {
     }
 }
 
-fn update_pool<D: BlockDevice>(dev: D, archive: &[u8], arch: VmArch, format: bool, codedb: Option<&JitCache>) -> Result<(), String> {
+fn update_pool<D: BlockDevice>(dev: D, archive: &[u8], arch: VmArch, format: bool, codedb: Option<&CodeDb>, slabs: Option<&SlabsBundle>) -> Result<(), String> {
     let mut work = vec![0; workspace_len(dev.block_count())];
     let staged = Staged::new(dev);
     let mut store = if format { Store::format(staged, &mut work) } else { Store::mount(staged, &mut work) }
         .map_err(|e| format!("cache store: {e:?}"))?;
     if let Some(db) = codedb { install_cache(&mut store, db)?; }
-    let selector = stage_vm_pool(&mut store, archive, arch, None).map_err(|e| format!("--jit-cache: {e}"))?;
+    let selector = stage_vm_pool(&mut store, archive, arch, slabs, None).map_err(|e| format!("--jit-cache: {e}"))?;
     let dev = store.into_device().publish().map_err(|e| format!("cache publication uncertain, remount before retry: {e:?}"))?;
     let mut store = Store::mount(dev, &mut work).map_err(|e| format!("remount cache: {e:?}"))?;
     let state = inspect_pool_store(&mut store, vm_target(arch).tag(), PoolApp::Wm.id()).map_err(|e| e.to_string())?;
@@ -552,7 +552,7 @@ pub fn inject_image_cache(config: &VmRunConfig, pack: &str) -> Result<(), String
     let runs = [(info.cache.start as u64, info.cache.len() as u64)];
     let dev = ExtentBlockDevice::new(disk, &runs).map_err(|e| format!("cache extent: {e:?}"))?;
     let cache = match cache {
-        VmCache::Pool(archive) => return update_pool(dev, &archive, arch, false, None),
+        VmCache::Pool(archive) => return update_pool(dev, &archive, arch, false, None, None),
         VmCache::CodeDb(cache) => cache,
     };
     let mut work = vec![0; workspace_len(dev.block_count())];
@@ -628,7 +628,7 @@ fn stage(disk: &mut DiskFile, slot: &str, tries: &str) -> Result<(), String> {
 }
 
 pub const USAGE: &str = "makepad-kvm disk create <image> <megabytes>
-makepad-kvm disk format <image> [--jit-cache <pack> [--jit-codedb <pack>]]
+makepad-kvm disk format <image> [--jit-cache <pack> [--jit-codedb <pack>] [--jit-slabs <slabs.bundle>]]
 makepad-kvm disk show <image>
 makepad-kvm disk get <image> <key>
 makepad-kvm disk put <image> <key> <file>
@@ -719,6 +719,17 @@ fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// The files of `disk format`'s `--jit-cache`, `--jit-codedb` and `--jit-slabs`.
+fn format_options<'a>(args: &[&'a str]) -> Result<[Option<&'a str>; 3], String> {
+    let mut files = [None; 3];
+    for pair in args.chunks(2) {
+        let &[flag, file] = pair else { return Err(format!("usage:\n{USAGE}")); };
+        let Some(at) = ["--jit-cache", "--jit-codedb", "--jit-slabs"].iter().position(|f| *f == flag) else { return Err(format!("usage:\n{USAGE}")); };
+        if files[at].replace(file).is_some() { return Err(format!("duplicate {flag}")); }
+    }
+    Ok(files)
+}
+
 /// `makepad-kvm disk ...`. `gpt` and `esp` have their own subcommands (`gpt_image`, `esp_image`).
 pub fn command(args: &[String]) -> Result<i32, String> {
     match args.first().map(String::as_str) {
@@ -733,10 +744,15 @@ pub fn command(args: &[String]) -> Result<i32, String> {
             let disk = DiskFile::create(path, megabytes)?;
             println!("{path}: {} blocks of 4 KiB", disk.block_count());
         }
-        ["format", path] | ["format", path, "--jit-cache", _] | ["format", path, "--jit-cache", _, "--jit-codedb", _] => {
-            let cache = args.get(3).map(|p| VmCache::read(Path::new(p), VmRunConfig::default().arch)).transpose()?;
-            let db = args.get(5).map(|p| makepad_os_kvm::cache::read_cache(Path::new(p), VmRunConfig::default().arch)).transpose()?;
-            if db.is_some() && !matches!(cache, Some(VmCache::Pool(_))) { return Err("--jit-codedb requires --jit-cache POOL".into()); }
+        ["format", path, ref rest @ ..] => {
+            let [cache, db, slabs] = format_options(rest)?;
+            let arch = VmRunConfig::default().arch;
+            let cache = cache.map(|p| VmCache::read(Path::new(p), arch)).transpose()?;
+            for (flag, file) in [("--jit-codedb", db), ("--jit-slabs", slabs)] {
+                if file.is_some() && !matches!(cache, Some(VmCache::Pool(_))) { return Err(format!("{flag} requires --jit-cache POOL")); }
+            }
+            let db = db.map(|p| read_cache(Path::new(p), arch)).transpose()?;
+            let slabs = slabs.map(|p| read_slabs(Path::new(p))).transpose()?;
             let mut disk = DiskFile::open(path)?;
             disk.file.try_lock().map_err(|e| format!("lock {path}: {e}"))?;
             let mut first = [0; STORE_BLOCK_SIZE];
@@ -745,7 +761,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
                 return Err("refusing to format a GPT image as a raw Store".into());
             }
             if let Some(VmCache::Pool(archive)) = cache {
-                update_pool(&mut disk, &archive, VmRunConfig::default().arch, true, db.as_ref())?;
+                update_pool(&mut disk, &archive, arch, true, db.as_ref(), slabs.as_ref())?;
             } else {
                 let mut workspace = vec![0u8; workspace_len(disk.block_count())];
                 let mut store = Store::format(&mut disk, &mut workspace).map_err(|e| format!("format: {e:?}"))?;
@@ -773,9 +789,7 @@ mod vm_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_os_core::jit_cache_pack::TableWriter;
-    use makepad_os_kvm::cache::read_cache;
-    use makepad_os_core::{jit_cache_pack::CODEDB_DIR, jit_manifest::POOL_SELECTOR_KEY};
+    use makepad_os_core::{jit_cache_pack::{CODEDB_DIR, RELEASE_SELECTOR_KEY}};
     use std::fs;
 
     struct Temp(std::path::PathBuf);
@@ -882,6 +896,7 @@ mod tests {
             let mut out = vec![0; bytes.len()];
             assert_eq!(store.get_kv(key.as_bytes(), &mut out).unwrap(), bytes.len());
             assert_eq!(out, bytes);
+            assert_eq!(makepad_os_core::lz4_boot::is_mkplz4(&out), name != vm_img::INITRD);
         }
         for (name, id) in [(vm_img::ROOT, VM_ROOTFS_EXTENT_ID), (vm_img::TARGET, VM_TARGET_EXTENT_ID)] {
             let bytes = fs::read(dir.join(name)).unwrap();
@@ -940,12 +955,6 @@ mod tests {
         assert_eq!(Store::mount(&mut small[..], &mut work).unwrap().mounted_generation(), generation);
     }
 
-    fn cache_table(files: &[(String, Vec<u8>)]) -> Vec<u8> {
-        let mut table = TableWriter::default();
-        for (key, value) in files { table.push(key, value).unwrap(); }
-        crate::esp_image::encode_mkplz4(&table.finish().unwrap(), 0, 1)
-    }
-
     #[test]
     fn signed_image_options_bind_the_exact_config_and_seed_both_caches() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -953,7 +962,7 @@ mod tests {
         let dir = &temp.0;
         let kernel_path = dir.join("kernel");
         let key_path = dir.join("owner");
-        let pack_path = dir.join("jit-cache.pack");
+        let pack_path = dir.join("pool.v3");
         let mut kernel = [0; 128];
         kernel[..4].copy_from_slice(&0x1400_0010u32.to_le_bytes());
         kernel[16..24].copy_from_slice(&16384u64.to_le_bytes());
@@ -962,14 +971,19 @@ mod tests {
         let mut key_file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&key_path).unwrap();
         key_file.write_all(&[7; 32]).unwrap();
         let seal = "ab".repeat(32);
-        let db_path = dir.join("codedb.pack");
-        let archive = pool_archive(vm_target(VmArch::Aarch64), "wm", 1, false).0;
+        let db_path = dir.join("codedb.bundle");
+        let archive = pool_archive(vm_target(VmArch::Aarch64), "wm", 1).0;
+        let slabs_path = dir.join("slabs.bundle");
+        fs::write(&slabs_path, slabs_of(&archive, VmArch::Aarch64).bytes()).unwrap();
         fs::write(&pack_path, archive).unwrap();
-        fs::write(&db_path, cache_table(&[(format!("{CODEDB_DIR}{seal}/root"), b"root".to_vec())])).unwrap();
+        fs::write(&db_path, CodeDb::encode(&[(format!("{CODEDB_DIR}{seal}/root"), b"root".to_vec())]).unwrap()).unwrap();
         let args = ["--arch", "aarch64", "--kernel", kernel_path.to_str().unwrap(), "--jit-elf", "jit",
             "--jit-cache", pack_path.to_str().unwrap(), "--jit-codedb", db_path.to_str().unwrap(),
-            "--owner-key", key_path.to_str().unwrap(),
+            "--jit-slabs", slabs_path.to_str().unwrap(), "--owner-key", key_path.to_str().unwrap(),
             "--out", "disk.mkpos.img"].map(String::from);
+        for flag in ["--jit-codedb", "--jit-slabs"] {
+            assert_eq!(ImageBuild::parse(&[flag, "file"].map(String::from)).err(), Some(format!("{flag} requires --jit-cache POOL")));
+        }
         let build = ImageBuild::parse(&args).unwrap();
         assert!(!build.installer_args.contains(&"--owner-key"));
         assert!(!build.installer_args.contains(&key_path.to_str().unwrap()));
@@ -987,8 +1001,9 @@ mod tests {
         let arg = |key| Path::new(build.installer_args.windows(2).find(|arg| arg[0] == key).unwrap()[1]);
         let VmCache::Pool(archive) = VmCache::read(arg("--jit-cache"), VmArch::Aarch64).unwrap() else { panic!() };
         let pack = read_cache(arg("--jit-codedb"), VmArch::Aarch64).unwrap();
+        let slabs = read_slabs(arg("--jit-slabs")).unwrap();
         let mut image = vec![0; 64 * STORE_BLOCK_SIZE];
-        update_pool(&mut image[..], &archive, VmArch::Aarch64, true, Some(&pack)).unwrap();
+        update_pool(&mut image[..], &archive, VmArch::Aarch64, true, Some(&pack), Some(&slabs)).unwrap();
         let files = [
             ("/boot/kernel-aarch64", &kernel[..]), ("/boot/kernel-aarch64.sig", &sig[..]),
             ("/boot/makepados.toml", config.as_bytes()), ("/images/cache-aarch64-linux-lse.mkpcache", &image[..]),
@@ -1008,29 +1023,25 @@ mod tests {
         let mut store = Store::mount(dev, &mut work).unwrap();
         assert_eq!(pack.len(), 1);
         assert!(matches!(inspect_pool_store(&mut store, vm_target(VmArch::Aarch64).tag(), "wm").unwrap(), PoolState::Warm { .. }));
-        for (key, value) in pack.iter() {
+        for (key, value) in pack.files().into_iter().chain(slabs.files()) {
             let mut out = vec![0; value.len()];
             let len = store.get_kv(key.as_bytes(), &mut out).unwrap();
             assert_eq!(&out[..len], value);
         }
-        assert!(store.stat_kv(POOL_SELECTOR_KEY.as_bytes()).unwrap().is_some());
+        assert!(store.stat_kv(RELEASE_SELECTOR_KEY.as_bytes()).unwrap().is_some());
     }
 
     use makepad_os_core::{
-        jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
-        jit_manifest::{overlay_hasher, pool_app_digest, pool_app_seal, pristine_pool_source_seal, release_closure_digest,
-            PackIdentity, SourcePacks, PoolSealInputs, PoolTarget, ReleaseQualification},
-        mkpos_img::seed_cold_cache_store, ota::Sha256,
-        pool_wire::{frame::PackBuilder, index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity,
-            Index, PackEntry, Page, Section}, recipe::{AppRecipe, Ordinals},
-            record::{self, DataRecord, DiagTail, Record, Table, ABI_A64_LSE}, Digest32, FileId16, FrameLocator,
-            GenTuple, LaunchVerdict, LoweringMode, NeverCancel, PoolFeatureFlags, TierRank, TierVerdict, WireWriter},
+        jit_cache_pack::{fixture, inspect_archive, ArchiveError, SLABS_DIR},
+        jit_manifest::{overlay_hasher, pool_app_digest, pool_app_seal, pristine_pool_source_seal, PackIdentity, SourcePacks, PoolSealInputs,
+            PoolTarget, ReleaseQualification},
+        mkpos_img::seed_cold_cache_store,
+        store::KV_FLAG_TOMBSTONE,
+        pool_wire::{record::ABI_A64_LSE, slab::SlabKind, LaunchVerdict, NeverCancel},
     };
 
-    // As in the volume tests, one record supplies both locators. The transport
-    // verifies frames and spans without executing any target instructions.
-    fn pool_archive(target: PoolTarget, app: &str, revision: u8, qualify: bool) -> (Vec<u8>, ReleaseQualification) {
-        let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
+    /// An archive of `app` for `target`, and the receipt of a launch from it.
+    fn pool_archive(target: PoolTarget, app: &str, revision: u8) -> (Vec<u8>, ReleaseQualification) {
         let inputs = PoolSealInputs {
             app: "wm", target, profile: "release", cpu_features: if target == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 },
             packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
@@ -1039,58 +1050,115 @@ mod tests {
         };
         let mut seal = pool_app_seal(&inputs, &pristine_pool_source_seal(&inputs).unwrap()).unwrap();
         seal.key.app_id_digest = pool_app_digest(app);
-        let (data_id, init) = (Digest32([revision; 32]), [revision; 64]);
-        let mut builder = PackBuilder::new(64 << 10).unwrap();
-        let entry = builder.push(&Record::Data(DataRecord { data_id, kind: record::DataKind::Rodata, align: 8, size: 64, init: &init,
-            syms: Table::new(&[]), relocs: Table::new(&[]), diag: DiagTail::EMPTY })).unwrap();
-        let pack = builder.finish(&sha).unwrap();
-        let pack_id = FileId16([revision; 16]);
-        let locator = FrameLocator { pack_id, frame_id: 0, raw_offset: entry.stream_off, raw_len: entry.len };
-        let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
-            counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
-        let function = FunctionEntry { fn_code_key: Digest32([11; 32]), cert_digest: Digest32([12; 32]), object_id: data_id, verdict,
-            locator, cert_locator: None, dep_summary_digest: Digest32([13; 32]) };
-        let mut rows: [Vec<u8>; 8] = Default::default();
-        PackEntry { pack_id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut rows[0]).unwrap();
-        function.encode(&mut rows[1]).unwrap();
-        DataEntry { data_id, locator, size: 64, align: 8, kind: DataKind::Immutable }.encode(&mut rows[2]).unwrap();
-        Identity { namespace: Digest32([14; 32]), tag: 1, payload: b"main" }.encode(&mut rows[5]).unwrap();
-        Binding { symbol: sha(&rows[5]), identity_off: 0, identity_len: rows[5].len() as u64, fn_code_key: function.fn_code_key,
-            mode: LoweringMode::Normal, selected: Some(function.selection()) }.encode(&mut rows[3]).unwrap();
-        rows[4].put_u64(0).unwrap();
-        let none = Ordinals::new(&[]);
-        AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]), cold: none, data: Ordinals::new(&[0]),
-            statics: none, vtables: none, ctors: none, order: none }.encode(&mut rows[7]).unwrap();
-        AppEntry { key: seal.key, first_binding: 0, binding_count: 1, recipe_off: 0, recipe_len: rows[7].len() as u64 }
-            .encode(&mut rows[6]).unwrap();
-        let sections = [Section::Packs, Section::Functions, Section::Data, Section::Bindings, Section::Symbols, Section::Identities,
-            Section::Apps, Section::Recipes];
-        let pages: Vec<Page<'_>> = sections.iter().zip(&rows).map(|(&section, bytes)| Page { section, bytes }).collect();
-        let mut root = Vec::new();
-        encode_index(1, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
-        let tuple = GenTuple { generation: 1, index_id: FileId16([15; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
-        let index = Index::decode(&root, tuple, &NeverCancel).unwrap();
-        let receipt = ReleaseQualification {
-            seal, closure: release_closure_digest(&index, &seal, &NeverCancel).unwrap(),
-            verdict: LaunchVerdict::parse("relax-pool-launch v1 hit gen=1 required=1 linked=1 missing=0 compiled=0 demand=0 urgent=0 front=ready first_present_us=0 elapsed_us=0").unwrap(),
-        };
-        let mut meta = Vec::new();
-        receipt.encode(&mut meta).unwrap();
-        let mut entries = vec![
-            V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
-            V2Entry { kind: V2Kind::Pack, id: pack_id, len: pack.len() as u64, sha256: sha(&pack) },
-        ];
-        let mut bodies = vec![root, pack];
-        if qualify {
-            entries.push(V2Entry { kind: V2Kind::Meta, id: FileId16::ZERO, len: meta.len() as u64, sha256: sha(&meta) });
-            bodies.push(meta);
+        let archive = fixture::archive(target.arch(), &[seal], revision);
+        // The root is the header's last field.
+        let root = makepad_os_core::pool_wire::v3::Header::decode(&archive).unwrap().root;
+        let verdict = LaunchVerdict::parse("relax-pool-launch v1 hit gen=1 required=1 linked=1 missing=0 compiled=0 demand=0 urgent=0 front=ready first_present_us=0 elapsed_us=0").unwrap();
+        (archive, ReleaseQualification { seal, root, verdict })
+    }
+
+    /// The slabs of `archive`'s apps.
+    fn slabs_of(archive: &[u8], arch: VmArch) -> SlabsBundle {
+        let info = inspect_archive(archive, vm_target(arch), None, &mut [0; STORE_BLOCK_SIZE], &NeverCancel).unwrap();
+        SlabsBundle::open(fixture::slabs(&info)).unwrap()
+    }
+
+    #[test]
+    fn slabs_of_another_archive_are_refused_before_any_write() {
+        for arch in [VmArch::X86_64, VmArch::Aarch64] {
+            let archives = [1, 2].map(|revision| pool_archive(vm_target(arch), "wm", revision).0);
+            let slabs = archives.each_ref().map(|archive| slabs_of(archive, arch));
+            let mut disk = vec![0; 64 * STORE_BLOCK_SIZE];
+            seed_cold_cache_store(&mut disk).unwrap();
+            let before = disk.clone();
+            let mut work = vec![0; workspace_len(64)];
+            let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+            // (on the store itself: no staged device hides a write)
+            let error = stage_vm_pool(&mut store, &archives[0], arch, Some(&slabs[1]), None).unwrap_err();
+            assert_eq!(error.to_string(), "prelinked slabs and pool archive mismatch");
+            drop(store);
+            assert!(disk == before);
+            for format in [false, true] {
+                assert!(update_pool(&mut disk[..], &archives[0], arch, format, None, Some(&slabs[1])).is_err());
+                assert!(disk == before);
+            }
+            // Each archive's slabs stay with it, and with it as the previous one.
+            for (archive, own) in archives.iter().zip(&slabs) {
+                update_pool(&mut disk[..], archive, arch, false, None, Some(own)).unwrap();
+                let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+                for (key, value) in own.files() {
+                    let mut got = vec![0; value.len()];
+                    assert_eq!(store.get_kv(key.as_bytes(), &mut got), Ok(value.len()), "{key}");
+                    assert_eq!(got, value, "{key}");
+                }
+            }
         }
-        let mut w = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, entries).unwrap();
-        for bytes in bodies {
-            w.write(&bytes).unwrap();
-            w.end_entry().unwrap();
+    }
+
+    #[test]
+    fn new_slabs_of_the_selected_archive_replace_its_old_ones() {
+        let arch = VmArch::X86_64;
+        let archive = pool_archive(vm_target(arch), "wm", 1).0;
+        let info = inspect_archive(&archive[..], vm_target(arch), None, &mut [0; STORE_BLOCK_SIZE], &NeverCancel).unwrap();
+        let bundles = [[1, 2], [3, 4]].map(|keys| SlabsBundle::open(SlabsBundle::encode(&[fixture::slab(SlabKind::Base, keys[0], 0),
+            fixture::slab(SlabKind::App, keys[1], keys[0]), fixture::slab_launch(&info.apps[0], info.root(), keys)]).unwrap()).unwrap());
+        let mut disk = vec![0; 64 * STORE_BLOCK_SIZE];
+        seed_cold_cache_store(&mut disk).unwrap();
+        let mut work = vec![0; workspace_len(64)];
+        let mut selected = None;
+        // (none given: the archive keeps the ones it has)
+        for (given, held) in [(Some(0), 0), (Some(1), 1), (None, 1), (Some(0), 0)] {
+            let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+            let selector = stage_vm_pool(&mut store, &archive, arch, given.map(|i: usize| &bundles[i]), None).unwrap();
+            assert_eq!(*selected.get_or_insert(selector), selector);
+            drop(store);
+            let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+            let mut keys = Vec::new();
+            store.for_each_kv(SLABS_DIR.as_bytes(), |rec| {
+                if rec.flags & KV_FLAG_TOMBSTONE == 0 { keys.push(String::from_utf8(rec.key().to_vec()).unwrap()); }
+            }).unwrap();
+            keys.sort();
+            let files = bundles[held].files();
+            assert!(keys.iter().eq(files.iter().map(|(key, _)| key)), "{keys:?}");
+            for (key, value) in files {
+                let mut got = vec![0; value.len()];
+                assert_eq!(store.get_kv(key.as_bytes(), &mut got), Ok(value.len()), "{key}");
+                assert_eq!(got, value, "{key}");
+            }
         }
-        (w.finish().unwrap(), receipt)
+    }
+
+    #[test]
+    fn a_pool_is_not_staged_into_an_open_transaction() {
+        let arch = VmArch::X86_64;
+        let archive = pool_archive(vm_target(arch), "wm", 1).0;
+        let slabs = slabs_of(&archive, arch);
+        let mut disk = vec![0; 64 * STORE_BLOCK_SIZE];
+        seed_cold_cache_store(&mut disk).unwrap();
+        let mut work = vec![0; workspace_len(64)];
+        let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+        store.stage_put_kv(b"/etc/pending", b"edit").unwrap();
+        for slabs in [Some(&slabs), None] {
+            assert_eq!(stage_vm_pool(&mut store, &archive, arch, slabs, None), Err(ArchiveError::Store(HalError::InvalidArg)));
+            assert!(store.in_transaction());
+            let mut got = [0; 4];
+            assert_eq!((store.get_kv(b"/etc/pending", &mut got), &got), (Ok(4), b"edit"));
+        }
+        drop(store);
+        let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+        assert_eq!(store.stat_kv(b"/etc/pending"), Ok(None), "it was never committed");
+        store.for_each_kv(SLABS_DIR.as_bytes(), |rec| panic!("{:?}", rec.key())).unwrap();
+    }
+
+    #[test]
+    fn disk_format_takes_slabs_only_with_a_pool_archive() {
+        assert_eq!(format_options(&[]), Ok([None; 3]));
+        assert_eq!(format_options(&["--jit-cache", "pool"]), Ok([Some("pool"), None, None]));
+        assert_eq!(format_options(&["--jit-cache", "pool", "--jit-slabs", "slabs", "--jit-codedb", "db"]), Ok([Some("pool"), Some("db"), Some("slabs")]));
+        for bad in [&["--jit-slabs"][..], &["--jit-cache", "a", "--jit-cache", "b"], &["--slabs", "slabs"]] { assert!(format_options(bad).is_err(), "{bad:?}"); }
+        // Refused before the disk is opened.
+        let alone = ["format", "/no/such/disk", "--jit-slabs", "slabs"].map(String::from);
+        assert_eq!(command(&alone).unwrap_err(), "--jit-slabs requires --jit-cache POOL");
     }
 
     // KVM has no MPFS dependency. Use a known home payload and require every
@@ -1141,8 +1209,8 @@ mod tests {
             let runs = [(info.cache.start as u64, info.cache.len() as u64)];
             let before = disk.clone();
             for revision in 1..=2 {
-                let (archive, _) = pool_archive(target, "wm", revision, false);
-                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None).unwrap();
+                let (archive, _) = pool_archive(target, "wm", revision);
+                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None, None).unwrap();
                 assert!(disk[..info.cache.start] == before[..info.cache.start]);
                 assert!(disk[info.cache.end..] == before[info.cache.end..]);
                 let remount = inspect_mkpos_image::<TestVolume>(&disk).unwrap();
@@ -1150,7 +1218,7 @@ mod tests {
                 assert_eq!(current.tuple.generation, revision as u64);
                 assert_eq!(previous.map(|p| p.tuple.generation), (revision == 2).then_some(1));
                 let installed = disk[info.cache.clone()].to_vec();
-                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None).unwrap();
+                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None, None).unwrap();
                 assert!(disk[info.cache.clone()] == installed);
             }
         }
@@ -1163,14 +1231,14 @@ mod tests {
             let other = if arch == VmArch::X86_64 { PoolTarget::Aarch64LinuxLse } else { PoolTarget::X86_64Linux };
             let mut disk = vec![0; 32 * STORE_BLOCK_SIZE];
             seed_cold_cache_store(&mut disk).unwrap();
-            let mut damaged = pool_archive(target, "wm", 1, false).0;
+            let mut damaged = pool_archive(target, "wm", 1).0;
             *damaged.last_mut().unwrap() ^= 1;
-            let bad = [pool_archive(other, "wm", 1, false).0, pool_archive(PoolTarget::Aarch64LinuxLlsc, "wm", 1, false).0,
-                pool_archive(target, "dso", 1, false).0, damaged];
+            let bad = [pool_archive(other, "wm", 1).0, pool_archive(PoolTarget::Aarch64LinuxLlsc, "wm", 1).0,
+                pool_archive(target, "dso", 1).0, damaged];
             for format in [false, true] {
                 for archive in &bad {
                     let before = disk.clone();
-                    assert!(update_pool(&mut disk[..], archive, arch, format, None).is_err());
+                    assert!(update_pool(&mut disk[..], archive, arch, format, None, None).is_err());
                     assert_eq!(disk, before);
                 }
             }
@@ -1178,26 +1246,28 @@ mod tests {
             let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
             store.put_kv(b"/keep", &vec![7; 22 * STORE_BLOCK_SIZE]).unwrap();
             let before = disk.clone();
-            let archive = pool_archive(target, "wm", 1, false).0;
-            let error = update_pool(&mut disk[..], &archive, arch, false, None).unwrap_err();
+            let archive = pool_archive(target, "wm", 1).0;
+            let error = update_pool(&mut disk[..], &archive, arch, false, None, None).unwrap_err();
             assert!(error.contains("NoSpace") || error.contains("space"), "{error}");
             assert_eq!(disk, before);
         }
     }
 
     #[test]
-    fn strict_pool_requires_the_requested_observed_closure() {
+    fn strict_pool_requires_the_observed_launch_of_this_archive() {
         let arch = VmArch::Aarch64;
-        let (archive, receipt) = pool_archive(vm_target(arch), "wm", 1, true);
-        let (plain, _) = pool_archive(vm_target(arch), "wm", 1, false);
-        let (_, other) = pool_archive(vm_target(arch), "wm", 2, true);
+        let (archive, receipt) = pool_archive(vm_target(arch), "wm", 1);
+        let (_, other) = pool_archive(vm_target(arch), "wm", 2);
+        let partial = fixture::archive_with(vm_target(arch).arch(), &[receipt.seal], 1, 16, false);
+        let root = inspect_archive(&partial[..], vm_target(arch), None, &mut [0; STORE_BLOCK_SIZE], &NeverCancel).unwrap().root();
         let seed = |bytes: &[u8], q| {
             let mut disk = vec![0; 32 * STORE_BLOCK_SIZE];
             let mut work = vec![0; workspace_len(32)];
             let mut store = Store::format(&mut disk[..], &mut work).unwrap();
-            stage_vm_pool(&mut store, bytes, arch, Some(q))
+            stage_vm_pool(&mut store, bytes, arch, None, Some(q))
         };
-        assert!(seed(&plain, &receipt).is_err());
+        let of_partial = ReleaseQualification { root, ..receipt };
+        assert!(seed(&partial, &of_partial).is_err(), "a body is left to build at O3");
         assert!(seed(&archive, &other).is_err());
         assert_eq!(seed(&archive, &receipt).unwrap().current.generation, 1);
     }
@@ -1211,10 +1281,9 @@ mod tests {
         let seal = "ab".repeat(32);
         let (root, meta) = (format!("{CODEDB_DIR}{seal}/root"), format!("{CODEDB_DIR}{seal}/{seal}.meta"));
         let pack = |root_bytes: &[u8], extra: &[u8]| {
-            let mut table = TableWriter::default();
-            if !extra.is_empty() { table.push(&meta, extra).unwrap(); }
-            table.push(&root, root_bytes).unwrap();
-            JitCache::decode(table.finish().unwrap()).unwrap()
+            let mut files = vec![(root.clone(), root_bytes.to_vec())];
+            if !extra.is_empty() { files.push((meta.clone(), extra.to_vec())); }
+            CodeDb::open(CodeDb::encode(&files).unwrap()).unwrap()
         };
         install_cache(&mut store, &pack(b"old", &[])).unwrap();
         let generation = store.superblock().generation;

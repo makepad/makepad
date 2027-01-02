@@ -1,6 +1,7 @@
 //! rustc_mir_build/src/builder/cfg.rs: the control-flow graph under construction.
+use super::thir::Thir;
 use crate::mir::{
-    BasicBlock, BasicBlockData, FakeReadCause, Local, Operand, Place, Rvalue, SourceInfo, Span, Statement, StatementKind,
+    BasicBlock, BasicBlockData, FakeReadCause, Local, MirArena, Place, Rvalue, SourceInfo, Span, Statement, StatementKind,
     Terminator, TerminatorKind,
 };
 
@@ -23,8 +24,15 @@ impl BlockAndExtension for BasicBlock {
 #[derive(Default)]
 pub struct Cfg {
     pub basic_blocks: Vec<BasicBlockData>,
+    /// The nodes of every block built so far; moved into the finished `Body`.
+    pub arena: MirArena,
 }
 impl Cfg {
+    /// An empty graph with room for the body of `thir`; see `MirArena::for_thir`.
+    pub fn for_thir(thir: &Thir) -> Self {
+        let (exprs, calls) = (thir.exprs.len(), thir.num_calls());
+        Self { basic_blocks: Vec::with_capacity(exprs / 8 + calls + 2), arena: MirArena::for_thir(exprs, calls) }
+    }
     pub fn block_data(&self, block: BasicBlock) -> &BasicBlockData {
         &self.basic_blocks[block.0 as usize]
     }
@@ -47,19 +55,21 @@ impl Cfg {
         self.block_data_mut(block).statements.push(statement);
     }
     pub fn push_assign(&mut self, block: BasicBlock, source_info: SourceInfo, place: Place, rvalue: Rvalue) {
-        self.push(block, Statement { source_info, kind: StatementKind::Assign(place, rvalue) });
+        let kind = self.arena.assign(place, rvalue);
+        self.push(block, Statement { source_info, kind });
     }
     /// cfg.rs:83 push_assign_unit: `place = ()`.
     pub fn push_assign_unit(&mut self, block: BasicBlock, source_info: SourceInfo, place: Place, unit_ty: crate::types::TyId) {
-        let unit = Operand::Constant(Box::new(crate::mir::ConstOperand {
+        let unit = self.arena.constant(crate::mir::ConstOperand {
             span: Span::default(),
             user_ty: None,
             const_: crate::mir::Const::Val(crate::mir::ConstValue::ZeroSized, unit_ty),
-        }));
+        });
         self.push_assign(block, source_info, place, Rvalue::Use(unit));
     }
     pub fn push_fake_read(&mut self, block: BasicBlock, source_info: SourceInfo, cause: FakeReadCause, place: Place) {
-        self.push(block, Statement { source_info, kind: StatementKind::FakeRead(cause, place) });
+        let kind = self.arena.fake_read(cause, place);
+        self.push(block, Statement { source_info, kind });
     }
     pub fn push_place_mention(&mut self, block: BasicBlock, source_info: SourceInfo, place: Place) {
         self.push(block, Statement { source_info, kind: StatementKind::PlaceMention(place) });

@@ -507,7 +507,7 @@ pub(crate) fn parse_media_range(inner: &[Token], in_container: bool) -> Option<C
     let t = trim_ws(inner);
     if let [Token::Ident(raw), tail @ ..] = t {
         if tail.is_empty() {
-            let name = if raw.starts_with("--") { raw.clone() } else { raw.to_ascii_lowercase() };
+            let name = if raw.starts_with("--") { raw.to_string() } else { raw.to_ascii_lowercase() };
             return Some(Condition::Leaf(MediaFeature { name, cmp: MediaCmp::Bool, value: MediaValue::None }));
         }
         let lower = raw.to_ascii_lowercase();

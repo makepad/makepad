@@ -45,6 +45,8 @@ pub const OTA_KEY_ENV: &str = "MAKEPAD_OTA_KEY";
 /// Where the installer finds `dho900-img` first.
 pub const TOOL_ENV: &str = "MAKEPAD_DHO900_IMG";
 const TOOL: &str = "dho900-img";
+const FETCH_WIFI_FW: &str = "--fetch-wifi-fw";
+const WIFI_FW_STEP: &str = "Download the RTL8822BU Wi-Fi firmware and radio tables from git.kernel.org, check them and add them at /firmware/rtw88/";
 const QUEUE: usize = 16;
 const BACKUP_MANIFEST: &str = "manifest.sha256";
 
@@ -103,12 +105,15 @@ pub enum UsbDest {
 pub enum RigolCmd {
     Verify { pkg: PathBuf, pubkey: String },
     /// `stick`: the image goes to a scratch file and then onto this stick (`out` is unused).
-    UsbMake { release: Release, out: PathBuf, ota_key: Option<String>, stick: Option<UsbDrive>, dry_run: bool },
+    /// `wifi_fw`: the tool downloads the RTL8822BU adapter's files and adds them to the store.
+    UsbMake { release: Release, out: PathBuf, ota_key: Option<String>, stick: Option<UsbDrive>, wifi_fw: bool, dry_run: bool },
     Backup { scope: Scope, dir: PathBuf, dry_run: bool },
     /// `net_ip`: the address MakepadOS answers at after the install (`A.B.C.D/prefix`).
-    Install { release: Release, scope: Scope, backup_dir: PathBuf, ota_key: String, net_ip: Option<String>, dry_run: bool },
+    Install { release: Release, scope: Scope, backup_dir: PathBuf, ota_key: Option<String>, net_ip: Option<String>, wifi_fw: bool, dry_run: bool },
     Restore { scope: Scope, backup_dir: Option<PathBuf>, dry_run: bool },
     Ping { scope: Scope, ota_key: Option<String>, dry_run: bool },
+    /// Downloads the RTL8822BU adapter's files and puts them on a scope that runs MakepadOS.
+    PutWifiFw { scope: Scope, ota_key: Option<String>, dry_run: bool },
     PushOverlay { scope: Scope, ota_key: Option<String>, file: PathBuf, store_key: String, dry_run: bool },
     /// Switches an installed scope's next boot. `from_makepados`: the scope runs MakepadOS and
     /// is asked over the signed OTA link (`target` is then `Stock`); otherwise its stock
@@ -141,6 +146,7 @@ pub enum RigolJob {
     Install,
     Restore,
     Ping,
+    PutWifiFw,
     PushOverlay,
     BootSelect,
     PcScan,
@@ -163,6 +169,7 @@ impl RigolCmd {
             RigolCmd::Install { .. } => RigolJob::Install,
             RigolCmd::Restore { .. } => RigolJob::Restore,
             RigolCmd::Ping { .. } => RigolJob::Ping,
+            RigolCmd::PutWifiFw { .. } => RigolJob::PutWifiFw,
             RigolCmd::PushOverlay { .. } => RigolJob::PushOverlay,
             RigolCmd::BootSelect { .. } => RigolJob::BootSelect,
             RigolCmd::PcScan { .. } => RigolJob::PcScan,
@@ -187,6 +194,7 @@ impl RigolCmd {
             | RigolCmd::Install { dry_run, .. }
             | RigolCmd::Restore { dry_run, .. }
             | RigolCmd::Ping { dry_run, .. }
+            | RigolCmd::PutWifiFw { dry_run, .. }
             | RigolCmd::PushOverlay { dry_run, .. }
             | RigolCmd::BootSelect { dry_run, .. }
             | RigolCmd::PcScan { dry_run }
@@ -264,7 +272,7 @@ impl PkgSummary {
         if let Some(pool) = &self.pool {
             lines.push(format!("Store pool seed · {pool}"));
         } else if self.has(names::JIT_CACHE) {
-            lines.push("Store CodeDB · MKPJCP01".into());
+            lines.push("Store CodeDB · no compiled code".into());
         }
         if self.has(names::WEB_CLIENTS) {
             lines.push("Web clients · built in, a browser opens them without a compile on the scope".into());
@@ -311,11 +319,7 @@ pub fn check_release(release: &Release, need: &[&str]) -> Result<VerifiedFile, S
     for name in [names::COMMERCIAL_PACK, names::KERNEL, names::JIT_CACHE, names::WEB_CLIENTS] {
         if pool.is_some() && matches!(name, names::COMMERCIAL_PACK | names::JIT_CACHE) { continue; }
         if let Some(bytes) = v.read_entry(name)? {
-            if name == names::JIT_CACHE {
-                dho900_pkg::jit_cache::JitCache::unpack_codedb(&bytes).map_err(|why| format!("{name}: {why}"))?;
-            } else {
-                entries::check_entry(name, &bytes)?;
-            }
+            entries::check_entry(name, &bytes)?;
         }
     }
     Ok(v)
@@ -437,15 +441,16 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
         | RigolCmd::UsbScan { .. }
         | RigolCmd::DualPreflight { .. }
         | RigolCmd::DualRun { .. } => vec![],
-        RigolCmd::UsbMake { release, out, ota_key, .. } => {
+        RigolCmd::UsbMake { release, out, ota_key, wifi_fw, .. } => {
             let mut args = bound(release);
             args.extend(["--usb-out".into(), s(out)]);
+            args.extend(wifi_fw.then(|| FETCH_WIFI_FW.to_string()));
             vec![Invocation { args, env: key_env(ota_key.as_deref()) }]
         }
         RigolCmd::Backup { scope, dir, .. } => {
             vec![invocation(&["backup", "--ip", &scope.ip.to_string(), "--port", &scope.adb_port.to_string(), "--dir", &s(dir)], None)]
         }
-        RigolCmd::Install { release, scope, backup_dir, ota_key, net_ip, .. } => {
+        RigolCmd::Install { release, scope, backup_dir, ota_key, net_ip, wifi_fw, .. } => {
             let mut args = bound(release);
             args.extend([
                 "--ip".into(), scope.ip.to_string(), "--port".into(), scope.adb_port.to_string(), "--backup-dir".into(),
@@ -454,7 +459,8 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
             if let Some(net) = net_ip {
                 args.extend(["--net-ip".into(), net.clone()]);
             }
-            vec![Invocation { args, env: key_env(Some(ota_key.as_str())) }]
+            args.extend(wifi_fw.then(|| FETCH_WIFI_FW.to_string()));
+            vec![Invocation { args, env: key_env(ota_key.as_deref()) }]
         }
         RigolCmd::Restore { scope, backup_dir, .. } => {
             let mut args = vec![
@@ -467,6 +473,9 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
             vec![Invocation { args, env: vec![] }]
         }
         RigolCmd::Ping { scope, ota_key, .. } => vec![invocation(&["ota", "ping", &scope.ip.to_string()], ota_key.as_deref())],
+        RigolCmd::PutWifiFw { scope, ota_key, .. } => {
+            vec![invocation(&["ota", "put-wifi-fw", &scope.ip.to_string(), "--fetch"], ota_key.as_deref())]
+        }
         // A warm reboot (about 4 s) brings MakepadOS back with the overlay in the store;
         // `ota start-jit` only starts a JIT host that is not running (Safe Mode).
         RigolCmd::PushOverlay { scope, ota_key, file, store_key, .. } => vec![
@@ -524,7 +533,7 @@ pub fn find_tool() -> Result<PathBuf, String> {
 
 /// The simulated steps of a Dry Run, with what each would do.
 fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
-    match cmd {
+    let mut steps = match cmd {
         RigolCmd::Verify { .. } | RigolCmd::PcScan { .. } | RigolCmd::X86Check { .. } | RigolCmd::X86Usb { .. }
         | RigolCmd::RaspberryPi5 { .. } | RigolCmd::UsbScan { .. } | RigolCmd::DualPreflight { .. } => vec![],
         RigolCmd::DualRun { plan, .. } => plan.steps.clone(),
@@ -535,8 +544,8 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
             "Partition the stick: GPT, FAT32 boot files + makepad-store".into(),
             "Store makepad-jit.elf, std-bundle, git packs and any verified cache seed".into(),
             match ota_key {
-                Some(_) => "OTA key on the stick: set (the image file is written readable by you only)".into(),
-                None => "OTA key on the stick: not set".into(),
+                Some(_) => "Security phrase on the stick: set (the image file is written readable by you only)".into(),
+                None => "Security phrase on the stick: none, so the scope makes its own at its first start".into(),
             },
             match stick {
                 Some(d) => format!("Write the image (a scratch file, removed after) to {}, read it back and compare SHA-256", d.label()),
@@ -548,9 +557,12 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
             "Read parameter, idb, uboot, trust, boot, recovery, backup, misc (temporary files in /data/local/tmp, removed after)".into(),
             format!("Write them, then manifest.sha256, into {} (never over an existing backup)", dir.display()),
         ],
-        RigolCmd::Install { scope, backup_dir, net_ip, .. } => vec![
-            "Personalise stage1-recovery.img for this scope (its OTA key) and check it as the loader would".into(),
-            "Lay out the internal store: makepad-jit.elf, std-bundle, source packs, the warm JIT cache and the OTA key (2048 MiB, or what the package needs)".into(),
+        RigolCmd::Install { scope, backup_dir, ota_key, net_ip, .. } => vec![
+            match ota_key {
+                Some(_) => "Personalise stage1-recovery.img for this scope (its security phrase or key) and check it as the loader would".into(),
+                None => "Check stage1-recovery.img as the loader would. The scope makes its own six-word phrase at its first start".into(),
+            },
+            "Lay out the internal store: makepad-jit.elf, std-bundle, source packs, the warm Relax cache and any given phrase (2048 MiB, or what the package needs)".into(),
             format!("Connect to ADB at {}:{}, check root and the PARM table", scope.ip, scope.adb_port),
             format!("Back up the stock partitions into {} (an existing stock backup there is kept and checked against the scope)", backup_dir.display()),
             "Safety interlock: the backup partition must hold the stock KRNL kernel".into(),
@@ -576,6 +588,11 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
             "Clean temp files, sync, and trigger a clean Android reboot".into(),
         ],
         RigolCmd::Ping { scope, .. } => vec![format!("Ping MakepadOS at {} over the OTA UDP port", scope.ip)],
+        RigolCmd::PutWifiFw { scope, .. } => vec![
+            "Download the RTL8822BU firmware and radio tables from git.kernel.org and check them".into(),
+            format!("Put both files in /firmware/rtw88/ on {} over the signed OTA link", scope.ip),
+            "An adapter that waits for them starts within about 10 seconds; one that already works needs a replug or a reboot".into(),
+        ],
         RigolCmd::PushOverlay { scope, file, store_key, .. } => vec![
             format!("Put {} at {store_key} on {}", file.display(), scope.ip),
             "Warm reboot (about 4 s): makepad-dso recompiles with the overlay".into(),
@@ -602,7 +619,12 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
             steps.push(format!("Clean temp files, sync, and trigger a clean Android reboot into {}", target.label()));
             steps
         }
+    };
+    // The tool gets them before it lays out a store or connects.
+    if matches!(cmd, RigolCmd::UsbMake { wifi_fw: true, .. } | RigolCmd::Install { wifi_fw: true, .. }) {
+        steps.insert(0, WIFI_FW_STEP.into());
     }
+    steps
 }
 
 /// The exact `dho900-img` command a Boot OS switch runs, and what it does.
@@ -621,10 +643,10 @@ const STORE_ENTRIES: [&str; 3] = [names::JIT_ELF, names::STD_BUNDLE, names::GIT_
 
 /// The warm JIT cache a store is seeded with, already checked by `check_release`.
 fn cache_seed(v: &VerifiedFile) -> &'static str {
-    match v.manifest().entry(names::JIT_CACHE).map(|e| e.compression) {
-        Some(pkg::Compression::None) => "MKPJCP02 LL/SC pool checked",
-        Some(pkg::Compression::Lz4) => "MKPJCP01 CodeDB checked",
-        None => "no cache seed",
+    match v.read_entry(names::JIT_CACHE) {
+        Ok(Some(bytes)) if bytes.starts_with(&dho900_pkg::jit_cache::ARCHIVE_MAGIC) => "MKPPOOL3 LL/SC pool checked",
+        Ok(Some(_)) => "CodeDB checked",
+        _ => "no cache seed",
     }
 }
 
@@ -638,7 +660,7 @@ fn dry_check(cmd: &RigolCmd) -> Result<String, String> {
         }
         RigolCmd::Install { release, .. } => {
             let v = check_release(release, &[&[names::RECOVERY][..], &STORE_ENTRIES].concat())?;
-            Ok(format!("package {} verified · recovery, JIT, std and source packs · {} for the internal store", v.manifest().version, cache_seed(&v)))
+            Ok(format!("package {} verified · recovery, Relax, std and source packs · {} for the internal store", v.manifest().version, cache_seed(&v)))
         }
         _ => local_check(cmd),
     }
@@ -818,6 +840,9 @@ impl Runner {
             }
             self.send(RigolEvent::Log(format!("[dry run] {} staged files match their SHA-256; {}", staged.files.len(), pc_dualboot::loader_note())));
         }
+        if let RigolCmd::DualRun { plan: DualPlan { partitions: Some((_, seed)), .. }, .. } = cmd {
+            self.send(RigolEvent::Log(format!("[dry run] the store gets {}", seed.inspect()?)));
+        }
         let checked = dry_check(cmd)?;
         if !checked.is_empty() {
             self.send(RigolEvent::Log(format!("[dry run] {checked}")));
@@ -835,10 +860,7 @@ impl Runner {
         match cmd {
             RigolCmd::PcSwitch { boot, os, action, .. } => return uefi_boot::switch_this_pc(boot, *os, *action),
             RigolCmd::DualRun { plan, made_from, .. } => {
-                let report = pc_dualboot::report_path();
-                let result = pc_dualboot::run_live(plan, made_from, &report);
-                let _ = std::fs::remove_file(report);
-                return result;
+                return pc_dualboot::run_live(plan, made_from, &pc_dualboot::report_path());
             }
             RigolCmd::UsbMake { stick: Some(drive), .. } => return self.rigol_stick(cmd, drive),
             _ => {}
@@ -854,6 +876,7 @@ impl Runner {
             let text = match cmd {
                 RigolCmd::UsbMake { .. } => "Verifying the signed release and building the USB store".to_string(),
                 RigolCmd::Install { .. } => "Installing over Ethernet: recovery, the internal store and the boot switch".to_string(),
+                RigolCmd::PutWifiFw { .. } => "Downloading the Wi-Fi firmware and sending it to the scope".to_string(),
                 _ => format!("{TOOL} {}", inv.args.iter().take(2).cloned().collect::<Vec<_>>().join(" ")),
             };
             self.send(RigolEvent::Progress { job: cmd.job(), percent: (i * 100 / runs.len()) as u8, text });
@@ -865,10 +888,10 @@ impl Runner {
 
     /// The Rigol image into a scratch file through `dho900-img`, then onto the stick.
     fn rigol_stick(&self, cmd: &RigolCmd, drive: &UsbDrive) -> Result<String, String> {
-        let RigolCmd::UsbMake { release, ota_key, dry_run, .. } = cmd else { return Err("not a USB stick job".into()) };
+        let RigolCmd::UsbMake { release, ota_key, wifi_fw, dry_run, .. } = cmd else { return Err("not a USB stick job".into()) };
         let dir = scratch_dir("rigol-usb")?;
         let out = dir.join("makepados-dho900-usb.img");
-        let build = RigolCmd::UsbMake { release: release.clone(), out: out.clone(), ota_key: ota_key.clone(), stick: None, dry_run: *dry_run };
+        let build = RigolCmd::UsbMake { release: release.clone(), out: out.clone(), ota_key: ota_key.clone(), stick: None, wifi_fw: *wifi_fw, dry_run: *dry_run };
         let result = self.live(&build).and_then(|_| {
             let bytes = std::fs::metadata(&out).map_err(|e| format!("{}: {e}", out.display()))?.len();
             let sha256 = x86_esp_image::sha256_file(&out, &mut |_, _| {})?;
@@ -945,10 +968,8 @@ pub(crate) mod tests {
         ];
         if with_commercial {
             inputs.push(Input { name: names::COMMERCIAL_PACK.into(), data: git, compression: Compression::None });
-            let mut cache = dho900_pkg::jit_cache::TableWriter::default();
-            cache.push(&format!("/cache/codedb/{}/root", "ab".repeat(32)), &[7; 192]).unwrap();
-            let cache = entries::test_mkplz4(&cache.finish().unwrap());
-            inputs.push(Input { name: names::JIT_CACHE.into(), data: cache, compression: Compression::Lz4 });
+            let cache = dho900_pkg::jit_cache::CodeDb::encode(&[(format!("/cache/codedb/{}/root", "ab".repeat(32)), vec![7; 192])]).unwrap();
+            inputs.push(Input { name: names::JIT_CACHE.into(), data: cache, compression: Compression::None });
         }
         if with_recovery {
             let mut rec = b"ANDROID!".to_vec();
@@ -996,17 +1017,16 @@ pub(crate) mod tests {
         check_release(&dso_summary.release(), &[]).unwrap();
         // Signed but with bad content: the Dry Run refuses what the live run would.
         let mut bad = valid_entries(true, true);
-        bad[5].data = entries::test_mkplz4(b"MKPJCP01 not a table");
+        bad[5].data = b"MKPJCP01 a retired table".to_vec();
         std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
         let s = verify_package(&path, &public).unwrap();
         assert!(check_release(&s.release(), &[]).err().expect("a bad warm cache is refused").contains(names::JIT_CACHE));
-        let mut mixed = dho900_pkg::jit_cache::TableWriter::default();
-        mixed.push(makepad_os_core::jit_manifest::POOL_SELECTOR_KEY, b"selector").unwrap();
-        mixed.push(&format!("/cache/codedb/{}/root", "ab".repeat(32)), b"root").unwrap();
-        bad[5].data = entries::test_mkplz4(&mixed.finish().unwrap());
+        let files = [(&b"selector.bin"[..], &b"selector"[..])];
+        bad[5].data = vec![0; bundle_len(files.iter().map(|(p, d)| (p.len(), d.len())))];
+        bundle_encode(&files, &mut bad[5].data).unwrap();
         std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
         let s = verify_package(&path, &public).unwrap();
-        assert!(check_release(&s.release(), &[]).err().expect("a mixed table is refused").contains(names::JIT_CACHE));
+        assert!(check_release(&s.release(), &[]).err().expect("a bundle of other files is refused").contains(names::JIT_CACHE));
         let client = |file: &[u8]| {
             let files = [(file, &b"{}"[..])];
             let mut bytes = vec![0; bundle_len(files.iter().map(|(p, d)| (p.len(), d.len())))];
@@ -1041,11 +1061,11 @@ pub(crate) mod tests {
     fn signed_malformed_pool_is_refused_before_usb_simulation() {
         let (path, public) = test_package("bad-pool", false);
         let mut inputs = valid_entries(false, false);
-        inputs.push(Input { name: names::JIT_CACHE.into(), data: b"MKPJCP02".to_vec(), compression: Compression::None });
+        inputs.push(Input { name: names::JIT_CACHE.into(), data: b"MKPPOOL3".to_vec(), compression: Compression::None });
         let release = PkgRelease { version: "1".into(), created_unix: 1, min_recovery_version: "1".into(), release_notes: String::new() };
         let bytes = pkg::pack(&release, &inputs, &SigningKey::from_seed(&[0x5c; 32])).unwrap();
         std::fs::write(&path, bytes).unwrap();
-        assert!(verify_package(&path, &public).unwrap_err().contains("MKPJCP02"));
+        assert!(verify_package(&path, &public).unwrap_err().contains("MKPPOOL3"));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1057,10 +1077,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&backup).unwrap();
         let release = Release { pkg: "r.mkp-dho900".into(), signer: "5".repeat(64), manifest_sha256: "6".repeat(64) };
         let cmds = [
-            RigolCmd::UsbMake { release: release.clone(), out: "stick.img".into(), ota_key: key.clone(), stick: None, dry_run: false },
-            RigolCmd::Install { release: release.clone(), scope: scope(), backup_dir: backup.clone(), ota_key: OTA_KEY.into(), net_ip: Some("192.0.2.20/24".into()), dry_run: false },
+            RigolCmd::UsbMake { release: release.clone(), out: "stick.img".into(), ota_key: key.clone(), stick: None, wifi_fw: false, dry_run: false },
+            RigolCmd::Install { release: release.clone(), scope: scope(), backup_dir: backup.clone(), ota_key: key.clone(), net_ip: Some("192.0.2.20/24".into()), wifi_fw: true, dry_run: false },
             RigolCmd::PushOverlay { scope: scope(), ota_key: key.clone(), file: "app.rs".into(), store_key: "/overlay/src/a.rs".into(), dry_run: false },
             RigolCmd::Ping { scope: scope(), ota_key: key.clone(), dry_run: false },
+            RigolCmd::PutWifiFw { scope: scope(), ota_key: key.clone(), dry_run: false },
+            RigolCmd::UsbMake { release: release.clone(), out: "stick.img".into(), ota_key: key.clone(), stick: None, wifi_fw: true, dry_run: false },
         ];
         for cmd in &cmds {
             for inv in invocations(cmd).unwrap() {
@@ -1072,8 +1094,12 @@ pub(crate) mod tests {
         assert_eq!(invocations(&cmds[0]).unwrap()[0].args.join(" "), format!("{bound} --usb-out stick.img"));
         assert_eq!(
             invocations(&cmds[1]).unwrap()[0].args.join(" "),
-            format!("{bound} --ip 192.0.2.10 --port 55555 --backup-dir {} --max-strikes 3 --internal-store-mib auto --net-ip 192.0.2.20/24", backup.display())
+            format!("{bound} --ip 192.0.2.10 --port 55555 --backup-dir {} --max-strikes 3 --internal-store-mib auto --net-ip 192.0.2.20/24 --fetch-wifi-fw", backup.display())
         );
+        assert_eq!(invocations(&cmds[4]).unwrap()[0].args.join(" "), "ota put-wifi-fw 192.0.2.10 --fetch");
+        assert_eq!(invocations(&cmds[5]).unwrap()[0].args.join(" "), format!("{bound} --usb-out stick.img --fetch-wifi-fw"));
+        let names_wifi = |cmd| dry_steps(cmd).iter().any(|s| s.contains("RTL8822BU"));
+        assert!(!names_wifi(&cmds[0]) && [1, 4, 5].iter().all(|&i| names_wifi(&cmds[i])), "the download shows in the plan");
         let push: Vec<String> = invocations(&cmds[2]).unwrap().iter().map(|i| i.args.join(" ")).collect();
         assert_eq!(push, ["ota put 192.0.2.10 /overlay/src/a.rs app.rs", "ota reboot 192.0.2.10"], "a warm reboot, never start-jit");
         // Restore flashes recovery.bin only from a stock backup that matches its manifest.

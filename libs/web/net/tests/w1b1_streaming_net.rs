@@ -647,7 +647,7 @@ impl H3Server {
     fn transport(&self, trust: impl Fn(&str) -> TlsClientConfig + Send + Sync + 'static) -> AltSvcTransport<MockTransport> {
         let mut mock = MockTransport::default();
         let mut hint = RawHttpResponse::new(200, b"over tcp".to_vec());
-        hint.headers = vec![("alt-svc".into(), format!("h3=\"h3.test:{}\"; ma=60", self.port))];
+        hint.headers = vec![("alt-svc".into(), format!("h3=\"h3.test:{}\"; ma=60", self.port).into())];
         mock.insert("GET", &url("https://h3.test/hint"), hint);
         let transport = AltSvcTransport::with_tls(mock, trust)
             .with_resolver(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
@@ -935,7 +935,7 @@ fn ws_server(serve: impl FnOnce(&mut BufReader<TcpStream>) + Send + 'static) -> 
 fn ws_client(target: Url, limits: WsLimits) -> (WsConnection, impl Fn(&WsConnection) -> WsEvent) {
     let (wake, ready) = mpsc::channel();
     let req = WsHandshakeRequest {
-        url: target, origin: None, protocols: vec![], cookie: None, user_agent: "loopback".into(),
+        url: target, origin: None, protocols: vec![], cookie: None, user_agent: "loopback".into(), wire_profile: WireProfile::SafariMacOs,
         random_bytes: |bytes| { bytes.fill(3); Ok(()) },
     };
     let limits = WsLimits { io_poll_interval: Duration::from_secs(3600), ..limits };
@@ -1067,7 +1067,7 @@ fn early_hints_reach_the_reader_before_the_final_head_over_http1_and_http2() {
     req.on_early_hints = Some(hints);
     let mut res = TcpTransport::with_tls(trust).round_trip_stream(req, CancelToken::new()).unwrap();
     assert_eq!((res.head.status, res.body.collect_bounded(2).unwrap()), (200, b"ok".to_vec()));
-    assert_eq!(*seen.lock().unwrap(), [vec![("Link".to_string(), LINK.to_string())]]);
+    assert_eq!(*seen.lock().unwrap(), [vec![("Link".into(), LINK.into())]]);
     server.join().unwrap();
 
     // HTTP/2: the session's worker queues the 103 for the waiting reader.
@@ -1093,7 +1093,7 @@ fn early_hints_reach_the_reader_before_the_final_head_over_http1_and_http2() {
     req.on_early_hints = Some(hints);
     let mut res = TcpTransport::with_tls(trust).round_trip_stream(req, CancelToken::new()).unwrap();
     assert_eq!((res.head.status, res.body.collect_bounded(2).unwrap()), (200, b"h2".to_vec()));
-    assert_eq!(*seen.lock().unwrap(), [vec![("link".to_string(), LINK.to_string())]]);
+    assert_eq!(*seen.lock().unwrap(), [vec![("link".into(), LINK.into())]]);
     server.join().unwrap();
 }
 

@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode assignment operations
 //!
 //! This module contains handle functions for assignment operations:

@@ -368,7 +368,7 @@ impl Accumulator {
             let dv = &mut d.draw_super.draw_vars;
             dv.set_texture(0, sub);
             dv.set_texture(1, &read);
-            dv.set_uniform(cx.cx, live_id!(u_acc), &[if had { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_acc), &[if had { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
         }
         record(cx, &mut self.slots[0], dsize, &write, &mut self.draws.as_mut().unwrap().accum.draw_super);
         // ---- what comes next ------------------------------------------------
@@ -429,14 +429,14 @@ impl Accumulator {
             let dv = &mut d.error.draw_super.draw_vars;
             dv.set_texture(0, &a);
             dv.set_texture(1, &b);
-            dv.set_uniform(cx.cx, live_id!(u_err), &[1.0 / n as f32, 1.0 / (2 * n) as f32, block as f32, exposure]);
-            dv.set_uniform(cx.cx, live_id!(u_src), &[size.0 as f32, size.1 as f32, 1.0 / size.0 as f32, 1.0 / size.1 as f32]);
+            dv.set_uniform(cx.cx, id!(u_err), &[1.0 / n as f32, 1.0 / (2 * n) as f32, block as f32, exposure]);
+            dv.set_uniform(cx.cx, id!(u_src), &[size.0 as f32, size.1 as f32, 1.0 / size.0 as f32, 1.0 / size.1 as f32]);
         }
         record(cx, &mut self.slots[1], dvec2(esize.0 as f64, esize.1 as f64), &err, &mut d.error.draw_super);
         {
             let dv = &mut d.max.draw_super.draw_vars;
             dv.set_texture(0, &err);
-            dv.set_uniform(cx.cx, live_id!(u_max), &[esize.0 as f32, esize.1 as f32, 1.0 / esize.0 as f32, 1.0 / esize.1 as f32]);
+            dv.set_uniform(cx.cx, id!(u_max), &[esize.0 as f32, esize.1 as f32, 1.0 / esize.0 as f32, 1.0 / esize.1 as f32]);
         }
         record(cx, &mut self.slots[2], dvec2(msize.0 as f64, msize.1 as f64), &max, &mut d.max.draw_super);
         // Merge: Base += New.
@@ -464,7 +464,7 @@ impl Accumulator {
         {
             let dv = &mut self.draws.as_mut().unwrap().average.draw_super.draw_vars;
             dv.set_texture(0, &sum);
-            dv.set_uniform(cx.cx, live_id!(u_avg), &[1.0 / n.max(1) as f32, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_avg), &[1.0 / n.max(1) as f32, 0.0, 0.0, 0.0]);
         }
         record(cx, &mut self.slots[4], dvec2(size.0 as f64, size.1 as f64), &avg, &mut self.draws.as_mut().unwrap().average.draw_super);
         let id = self.slots[4].pass.draw_pass_id();

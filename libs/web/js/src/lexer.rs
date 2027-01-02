@@ -3,9 +3,13 @@
 use crate::atom::AtomTable;
 use crate::token::{Kw, ParseError, Tok, Token, P};
 use crate::value::is_js_whitespace;
+use crate::wtf16::{LiteralStr, Utf16Builder};
 use std::rc::Rc;
 
-#[derive(Clone)]
+// Every token moves through the parser's lookahead by value.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Tok>() <= 48 && std::mem::size_of::<Token>() <= 96);
+
 pub struct Lexer<'a> {
     src: &'a str,
     surrogates: &'a [(usize, u16)],
@@ -15,6 +19,16 @@ pub struct Lexer<'a> {
     allow_html_comments: bool,
     /// No token has been produced yet: a `-->` here starts a comment.
     at_line_start: bool,
+    /// The text of a literal that its source does not spell out: separators
+    /// dropped, escapes decoded. Its capacity serves the whole source.
+    scratch: Utf16Builder,
+}
+
+/// A lookahead lexes on from here with a scratch buffer of its own.
+impl Clone for Lexer<'_> {
+    fn clone(&self) -> Self {
+        Lexer { scratch: Utf16Builder::new(), ..*self }
+    }
 }
 
 /// A string literal that reaches a line break or the end of the source: V8's message, with what was wrong.
@@ -50,7 +64,7 @@ impl<'a> Lexer<'a> {
         allow_hashbang: bool,
         allow_html_comments: bool,
     ) -> Self {
-        let mut lx = Lexer { src, surrogates, pos: 0, line: 1, allow_html_comments, at_line_start: true };
+        let mut lx = Lexer { src, surrogates, pos: 0, line: 1, allow_html_comments, at_line_start: true, scratch: Utf16Builder::new() };
         if allow_hashbang && src.starts_with("#!") {
             lx.pos = 2;
             lx.skip_to_line_end();
@@ -68,6 +82,22 @@ impl<'a> Lexer<'a> {
         self.pos = pos;
         self.line = line;
         self.at_line_start = false;
+    }
+
+    /// The scratch buffer, emptied.
+    fn clear_scratch(&mut self) -> &mut String {
+        if let Utf16Builder::Utf16(_) = self.scratch { self.scratch = Utf16Builder::new(); }
+        let Utf16Builder::Utf8(text) = &mut self.scratch else { unreachable!() };
+        text.clear();
+        text
+    }
+
+    /// The scratch buffer's text as a literal.
+    fn scratch_literal(&mut self) -> LiteralStr {
+        match &self.scratch {
+            Utf16Builder::Utf8(text) => LiteralStr::Utf8(Rc::from(text.as_str())),
+            Utf16Builder::Utf16(_) => std::mem::replace(&mut self.scratch, Utf16Builder::new()).finish(),
+        }
     }
 
     fn surrogate_at(&self, byte_pos: usize) -> Option<u16> {
@@ -157,7 +187,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(super) fn regex_literal(&mut self, starts_with_eq: bool) -> Result<(crate::wtf16::LiteralStr, Rc<str>), ParseError> {
+    pub(super) fn regex_literal(&mut self, starts_with_eq: bool) -> Result<(LiteralStr, Rc<str>), ParseError> {
         let start = self.pos - usize::from(starts_with_eq);
         let mut in_class = false;
         let mut escaped = false;
@@ -202,8 +232,8 @@ impl<'a> Lexer<'a> {
                 tok
             }
             Some(q) if q == '"' || q == '\'' => match self.string(q, &mut strict_error)? {
-                crate::wtf16::LiteralStr::Utf8(s) => Tok::Str(s),
-                crate::wtf16::LiteralStr::Utf16(u) => Tok::StrUtf16(u),
+                LiteralStr::Utf8(s) => Tok::Str(s),
+                LiteralStr::Utf16(u) => Tok::StrUtf16(u),
             },
             Some('`') => { self.bump(); self.template_chunk()? },
             Some('#') => {
@@ -211,8 +241,16 @@ impl<'a> Lexer<'a> {
                 if !self.peek().is_some_and(|c| is_id_start(c) || c == '\\') {
                     return self.err("Expected a private identifier");
                 }
-                let name = match self.identifier(atoms)?.0 { Tok::Ident(a) | Tok::Keyword(_, a) => a, _ => unreachable!() };
-                Tok::PrivateIdent(atoms.intern(&format!("#{}", atoms.to_rc(name))))
+                let (tok, name_escaped) = self.identifier(atoms)?;
+                let (Tok::Ident(name) | Tok::Keyword(_, name)) = tok else { unreachable!() };
+                if name_escaped {
+                    let text = self.clear_scratch();
+                    text.push('#');
+                    text.push_str(&atoms.to_rc(name));
+                    Tok::PrivateIdent(atoms.intern(text))
+                } else {
+                    Tok::PrivateIdent(atoms.intern_identifier(&self.src[start..self.pos]))
+                }
             },
             Some(_) => Tok::Punct(self.punct()?),
         };
@@ -307,25 +345,25 @@ impl<'a> Lexer<'a> {
         Ok(v)
     }
 
-    /// Digits of `radix` with `_` separators (only between two digits, when
-    /// `allow_sep`), appended to `out` without the separators; the count.
-    fn scan_digits(&mut self, radix: u32, allow_sep: bool, out: &mut String) -> Result<usize, ParseError> {
+    /// Skips digits of `radix` with `_` separators (only between two
+    /// digits); the count of digits.
+    fn scan_digits(&mut self, radix: u32) -> Result<usize, ParseError> {
         let mut count = 0;
         let mut prev_sep = false;
-        while let Some(c) = self.peek() {
-            if c == '_' {
-                if !allow_sep || count == 0 || prev_sep {
+        loop {
+            let b = self.peek_byte(0);
+            if b == b'_' {
+                if count == 0 || prev_sep {
                     return self.err("Numeric separators are only allowed between two digits");
                 }
                 prev_sep = true;
-            } else if c.is_digit(radix) {
-                out.push(c);
+            } else if (b as char).is_digit(radix) {
                 count += 1;
                 prev_sep = false;
             } else {
                 break;
             }
-            self.bump();
+            self.pos += 1;
         }
         if prev_sep {
             return self.err("Numeric separators are only allowed between two digits");
@@ -335,63 +373,59 @@ impl<'a> Lexer<'a> {
 
     /// A numeric literal and the early error it is in strict code.
     fn number(&mut self) -> Result<(Tok, Option<&'static str>), ParseError> {
+        let src = self.src;
+        let start = self.pos;
         let next = self.peek_byte(1);
         let mut strict_error = None;
-        // The text of an integer literal that ends in a BigInt's `n`.
-        let mut integer = None;
+        // An integer literal that a BigInt's `n` may end.
+        let mut integer = false;
         let value = if self.peek_byte(0) == b'0' && matches!(next | 0x20, b'x' | b'o' | b'b') {
             let radix = match next | 0x20 { b'x' => 16, b'o' => 8, _ => 2 };
             self.pos += 2;
-            let mut digits = String::new();
-            if self.scan_digits(radix, true, &mut digits)? == 0 {
+            if self.scan_digits(radix)? == 0 {
                 return self.err("Missing digits after the radix prefix");
             }
-            if self.peek() == Some('n') {
-                integer = Some(format!("0{}{digits}", (next | 0x20) as char));
-                0.0
-            } else {
-                digits.chars().fold(0.0f64, |v, c| v * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64)
-            }
+            integer = true;
+            let digits = src[start + 2..self.pos].chars().filter_map(|c| c.to_digit(radix));
+            digits.fold(0.0f64, |v, d| v * radix as f64 + d as f64)
         } else if self.peek_byte(0) == b'0' && next == b'_' {
             return self.err("Numeric separator cannot follow a leading zero");
         } else if self.peek_byte(0) == b'0' && next.is_ascii_digit() {
-            let mut text = String::new();
-            while let Some(c) = self.peek() {
-                if c == '_' {
-                    return self.err("Numeric separator is not allowed in legacy octal or leading-zero literal");
-                }
-                if !c.is_ascii_digit() {
-                    break;
-                }
-                text.push(c);
-                self.bump();
+            while self.peek_byte(0).is_ascii_digit() { self.pos += 1; }
+            if self.peek_byte(0) == b'_' {
+                return self.err("Numeric separator is not allowed in legacy octal or leading-zero literal");
             }
-            if text.bytes().all(|b| b <= b'7') {
+            let digits = &src.as_bytes()[start..self.pos];
+            if digits.iter().all(|&b| b <= b'7') {
                 strict_error = Some("Octal literals are not allowed in strict mode.");
-                text.bytes().fold(0.0f64, |v, b| v * 8.0 + (b - b'0') as f64)
+                digits.iter().fold(0.0f64, |v, b| v * 8.0 + (b - b'0') as f64)
             } else {
                 strict_error = Some("Decimals with leading zeros are not allowed in strict mode.");
-                self.decimal_tail(&mut text)?
+                self.decimal_tail(start)?
             }
         } else {
-            let mut text = String::new();
-            if self.peek_byte(0) != b'.' {
-                self.scan_digits(10, true, &mut text)?;
-            }
-            if self.peek() == Some('n') {
-                integer = Some(text);
-                0.0
-            } else {
-                self.decimal_tail(&mut text)?
+            let digits = if self.peek_byte(0) == b'.' { 0 } else { self.scan_digits(10)? };
+            match self.peek_byte(0) {
+                b'n' => {
+                    integer = true;
+                    0.0
+                }
+                // 19 digits fit a u64, whose conversion rounds as parsing does.
+                b if !matches!(b, b'.' | b'e' | b'E') && digits <= 19 => {
+                    let digits = src.as_bytes()[start..self.pos].iter().filter(|&&b| b != b'_');
+                    digits.fold(0u64, |v, b| v * 10 + (b - b'0') as u64) as f64
+                }
+                _ => self.decimal_tail(start)?,
             }
         };
-        let tok = match (self.peek(), integer) {
-            (Some('n'), Some(text)) => {
-                self.bump();
-                Tok::BigInt(Rc::from(text))
-            }
-            (Some('n'), None) => return self.err("Invalid BigInt syntax"),
-            _ => Tok::Num(value),
+        let tok = if self.peek_byte(0) != b'n' {
+            Tok::Num(value)
+        } else if integer {
+            let text = self.bigint_text(start);
+            self.pos += 1;
+            Tok::BigInt(text)
+        } else {
+            return self.err("Invalid BigInt syntax");
         };
         match self.peek() {
             Some(c) if is_id_start(c) || c.is_ascii_digit() => self.err("Invalid or unexpected token after a number"),
@@ -399,77 +433,108 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The optional fraction and exponent of a decimal literal whose integer
-    /// digits are in `text`; the literal's value.
-    fn decimal_tail(&mut self, text: &mut String) -> Result<f64, ParseError> {
-        if self.peek() == Some('.') {
-            self.bump();
-            if self.peek() == Some('_') {
+    /// The BigInt literal from `start` to here without its separators, its
+    /// radix prefix in lower case.
+    fn bigint_text(&mut self, start: usize) -> Rc<str> {
+        let text = &self.src[start..self.pos];
+        if !text.contains('_') && !matches!(text.as_bytes().get(1), Some(b'X' | b'O' | b'B')) {
+            return Rc::from(text);
+        }
+        let digits = self.clear_scratch();
+        for (i, c) in text.char_indices().filter(|&(_, c)| c != '_') {
+            digits.push(if i == 1 { c.to_ascii_lowercase() } else { c });
+        }
+        Rc::from(digits.as_str())
+    }
+
+    /// The optional fraction and exponent of the decimal literal whose
+    /// integer digits lie from `start` to here; the literal's value.
+    fn decimal_tail(&mut self, start: usize) -> Result<f64, ParseError> {
+        if self.peek_byte(0) == b'.' {
+            self.pos += 1;
+            if self.peek_byte(0) == b'_' {
                 return self.err("Numeric separators are only allowed between two digits");
             }
-            text.push('.');
-            self.scan_digits(10, true, text)?;
+            self.scan_digits(10)?;
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            self.bump();
-            text.push('e');
-            if let Some(sign @ ('+' | '-')) = self.peek() {
-                self.bump();
-                text.push(sign);
-            }
-            if self.scan_digits(10, true, text)? == 0 {
+        if matches!(self.peek_byte(0), b'e' | b'E') {
+            self.pos += 1;
+            if matches!(self.peek_byte(0), b'+' | b'-') { self.pos += 1; }
+            if self.scan_digits(10)? == 0 {
                 return self.err("Invalid or unexpected token after a number");
             }
         }
-        if text.starts_with('.') {
-            text.insert(0, '0');
-        }
-        if text.ends_with('.') {
-            text.push('0');
-        }
-        text.replace(".e", ".0e").parse::<f64>().or_else(|_| self.err("Invalid number"))
+        // Rust's grammar has every form left here, `1.`, `.5` and `1.e5` too.
+        let text = &self.src[start..self.pos];
+        let value = if text.contains('_') {
+            let digits = self.clear_scratch();
+            digits.extend(text.chars().filter(|&c| c != '_'));
+            digits.parse()
+        } else {
+            text.parse()
+        };
+        value.or_else(|_| self.err("Invalid number"))
     }
 
-    fn string(&mut self, quote: char, strict_error: &mut Option<&'static str>) -> Result<crate::wtf16::LiteralStr, ParseError> {
-        self.bump();
-        let mut out = crate::wtf16::Utf16Builder::new();
-        loop {
-            let pos = self.pos;
-            let Some(c) = self.bump() else { return self.err(UNTERMINATED_STRING) };
-            match c {
-                c if c == quote => break,
-                '\n' | '\r' => return self.err(UNTERMINATED_STRING),
-                '\\' => {
-                    self.escape(&mut out, false, strict_error)?;
-                }
-                '\u{FFFD}' => {
-                    if let Some(u) = self.surrogate_at(pos) {
-                        out.push_code_unit(u);
-                    } else {
-                        out.push_char(c);
-                    }
-                }
-                c => out.push_char(c),
+    /// Skips the characters of a string that stand for themselves.
+    fn skip_plain(&mut self, quote: u8) {
+        while let Some(&b) = self.src.as_bytes().get(self.pos) {
+            match b {
+                b'\\' | b'\n' | b'\r' => break,
+                _ if b == quote => break,
+                // Any lead byte E2 may start U+2028 or U+2029, which end a line.
+                0xe2 => { self.bump(); }
+                0xef if self.surrogate_at(self.pos).is_some() => break,
+                _ => self.pos += 1,
             }
         }
-        Ok(out.finish())
     }
 
-    fn escape(&mut self, out: &mut crate::wtf16::Utf16Builder, template: bool, strict_error: &mut Option<&'static str>) -> Result<(), ParseError> {
+    fn string(&mut self, quote: char, strict_error: &mut Option<&'static str>) -> Result<LiteralStr, ParseError> {
+        let src = self.src;
+        self.bump();
+        let mut run = self.pos;
+        self.skip_plain(quote as u8);
+        if self.peek_byte(0) == quote as u8 {
+            self.pos += 1;
+            return Ok(LiteralStr::Utf8(Rc::from(&src[run..self.pos - 1])));
+        }
+        self.clear_scratch();
+        loop {
+            let at = self.pos;
+            self.scratch.push_str(&src[run..at]);
+            match self.bump() {
+                Some(c) if c == quote => return Ok(self.scratch_literal()),
+                Some('\\') => self.escape(false, strict_error)?,
+                Some('\u{FFFD}') => {
+                    if let Some(unit) = self.surrogate_at(at) { self.scratch.push_code_unit(unit); }
+                }
+                _ => return self.err(UNTERMINATED_STRING),
+            }
+            run = self.pos;
+            self.skip_plain(quote as u8);
+        }
+    }
+
+    /// Decodes the escape after a `\` into the scratch buffer.
+    fn escape(&mut self, template: bool, strict_error: &mut Option<&'static str>) -> Result<(), ParseError> {
         let Some(e) = self.bump() else { return self.err(UNTERMINATED_STRING) };
         match e {
-            'n' => out.push_char('\n'),
-            't' => out.push_char('\t'),
-            'r' => out.push_char('\r'),
-            'b' => out.push_char('\u{8}'),
-            'f' => out.push_char('\u{C}'),
-            'v' => out.push_char('\u{B}'),
-            '0' if !self.peek_byte(0).is_ascii_digit() => out.push_char('\0'),
+            'n' => self.scratch.push_char('\n'),
+            't' => self.scratch.push_char('\t'),
+            'r' => self.scratch.push_char('\r'),
+            'b' => self.scratch.push_char('\u{8}'),
+            'f' => self.scratch.push_char('\u{C}'),
+            'v' => self.scratch.push_char('\u{B}'),
+            '0' if !self.peek_byte(0).is_ascii_digit() => self.scratch.push_char('\0'),
             'x' => {
                 let v = self.hex_digits(2)?;
-                out.push_code_point(v);
+                self.scratch.push_code_point(v);
             }
-            'u' => out.push_code_point(self.unicode_escape_unit()?),
+            'u' => {
+                let v = self.unicode_escape_unit()?;
+                self.scratch.push_code_point(v);
+            }
             '\r' => {
                 if self.peek() == Some('\n') {
                     self.bump();
@@ -492,43 +557,77 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push_code_point(val);
+                self.scratch.push_code_point(val);
             }
             '8' | '9' => {
                 if template {
                     return self.err("Invalid escape in template literal");
                 }
                 *strict_error = Some("Decimal escape sequences are not allowed in strict mode.");
-                out.push_char(e);
+                self.scratch.push_char(e);
             }
-            other => out.push_char(other),
+            other => self.scratch.push_char(other),
         }
         Ok(())
     }
 
     pub(super) fn template_chunk(&mut self) -> Result<Tok, ParseError> {
+        let src = self.src;
         let start = self.pos;
+        let line = self.line;
+        let mut escapes = false;
         let (end, tail) = loop {
             let at = self.pos;
             match self.bump() {
                 Some('`') => break (at, true),
                 Some('$') if self.peek() == Some('{') => { self.bump(); break (at, false); }
-                Some('\\') => { self.bump(); }
+                Some('\\') => { escapes = true; self.bump(); }
                 None => return self.err("Unterminated template literal"),
                 _ => {}
             }
         };
-        let raw: Rc<str> = Rc::from(self.src[start..end].replace("\r\n", "\n").replace('\r', "\n"));
-        let mut chunk = Lexer::new_with_mode(&raw, false, false);
-        let mut out = crate::wtf16::Utf16Builder::new();
-        let mut valid = true;
-        let mut unused = None;
-        while let Some(c) = chunk.bump() {
-            if c == '\\' {
-                if chunk.escape(&mut out, true, &mut unused).is_err() { valid = false; break; }
-            } else { out.push_char(c); }
+        let text = &src[start..end];
+        // A line break in a template is `\n`, however the source spells it.
+        let raw: Rc<str> = if text.contains('\r') {
+            let mut lines = text.split('\r');
+            let out = self.clear_scratch();
+            out.extend(lines.next());
+            for line in lines {
+                out.push('\n');
+                out.push_str(line.strip_prefix('\n').unwrap_or(line));
+            }
+            Rc::from(out.as_str())
+        } else {
+            Rc::from(text)
+        };
+        let cooked = if escapes {
+            let after = (self.pos, self.line);
+            (self.pos, self.line) = (start, line);
+            let cooked = self.cook_template(end);
+            (self.pos, self.line) = after;
+            cooked
+        } else {
+            Some(LiteralStr::Utf8(raw.clone()))
+        };
+        Ok(Tok::Template { cooked, raw, tail })
+    }
+
+    /// The template characters from here to `end`, escapes decoded; None
+    /// when one is invalid. No escape reads past the delimiter at `end`:
+    /// that is no digit, and `\` never precedes it.
+    fn cook_template(&mut self, end: usize) -> Option<LiteralStr> {
+        self.clear_scratch();
+        while self.pos < end {
+            match self.bump()? {
+                '\\' => self.escape(true, &mut None).ok()?,
+                '\r' => {
+                    if self.peek_byte(0) == b'\n' { self.pos += 1; }
+                    self.scratch.push_char('\n');
+                }
+                c => self.scratch.push_char(c),
+            }
         }
-        Ok(Tok::Template { cooked: valid.then(|| out.finish()), raw, tail })
+        Some(self.scratch_literal())
     }
 
     fn punct(&mut self) -> Result<P, ParseError> {

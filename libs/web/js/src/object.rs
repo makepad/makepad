@@ -109,8 +109,8 @@ pub enum ObjectKind {
     Set(Box<SetData>),
     /// Keys are objects, held weakly, or unregistered symbols, which live
     /// as long as the collection.
-    WeakMap(Box<std::collections::HashMap<JsValue, JsValue>>),
-    WeakSet(Box<std::collections::HashSet<JsValue>>),
+    WeakMap(Box<crate::fast_hash::FastHashMap<JsValue, JsValue>>),
+    WeakSet(Box<crate::fast_hash::FastHashSet<JsValue>>),
     /// `target` is `UNDEFINED` once the collector cleared it.
     WeakRef { target: JsValue },
     FinalizationRegistry(Box<RegistryData>),

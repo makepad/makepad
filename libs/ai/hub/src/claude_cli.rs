@@ -84,6 +84,7 @@ pub const BACKEND: &str = "claude-cli";
 /// form). The hub runs exactly the model a request names and refuses any other.
 pub const CLAUDE_MODELS: &[(&str, &str)] = &[
     ("claude-fable-5-2", "Fable 5.2"),
+    ("claude-opus-5-6", "Opus 5.6"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
 ];
@@ -211,12 +212,21 @@ pub enum Sandbox {
 
 #[derive(Clone, Debug)]
 pub struct ClaudeCliConfig {
-    /// Canonical path of the claude executable.
+    /// Path of the claude executable (kept un-canonicalized so symlink updates, such as
+    /// Claude Code's auto-updater rotating `~/.local/bin/claude`, are picked up per turn).
     pub exe: PathBuf,
     /// Where each turn's access token comes from: [`keychain_login`] when
     /// serving; a fake in unit tests.
     pub login: fn() -> Result<Secret, String>,
     pub sandbox: Sandbox,
+}
+
+impl ClaudeCliConfig {
+    /// Resolve `self.exe` to its current canonical target on disk (required by `claude_cli.sb`,
+    /// which matches real paths without symlinks).
+    pub fn resolve_exe(&self) -> Result<PathBuf, String> {
+        std::fs::canonicalize(&self.exe).map_err(|e| format!("claude executable {}: {e}", self.exe.display()))
+    }
 }
 
 static CONFIG: OnceLock<ClaudeCliConfig> = OnceLock::new();
@@ -333,7 +343,12 @@ pub fn enable(bind: SocketAddr) -> Result<ModelSpec, String> {
     }
     let exe = crate::providers::claude::find_cli()
         .ok_or("Claude Code CLI not found (set CLAUDE_CODE_PATH or put claude on PATH)")?;
-    let exe = std::fs::canonicalize(&exe).map_err(|e| format!("claude executable {}: {e}", exe.display()))?;
+    let exe = if exe.is_relative() {
+        std::env::current_dir().map_err(|e| format!("claude executable {}: {e}", exe.display()))?.join(exe)
+    } else {
+        exe
+    };
+    let _ = std::fs::canonicalize(&exe).map_err(|e| format!("claude executable {}: {e}", exe.display()))?;
     keychain_login()?;
     let config = ClaudeCliConfig { exe, login: keychain_login, sandbox: Sandbox::MacProfile };
     CONFIG.set(config).map_err(|_| "the claude-cli backend is already enabled".to_string())?;
@@ -362,7 +377,8 @@ pub fn enable_stub(bind: SocketAddr, exe: PathBuf) -> Result<ModelSpec, String> 
 pub fn describe() -> Option<String> {
     CONFIG.get().map(|c| {
         let models = CLAUDE_MODELS.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ");
-        format!("claude-cli: {} (the request's model of {models}, {:?} sandbox)", c.exe.display(), c.sandbox)
+        let shown = c.resolve_exe().unwrap_or_else(|_| c.exe.clone());
+        format!("claude-cli: {} (the request's model of {models}, {:?} sandbox)", shown.display(), c.sandbox)
     })
 }
 
@@ -756,9 +772,11 @@ fn run_attempt(
 ) -> Result<String, Attempt> {
     cancel.check()?;
     let token = (config.login)().map_err(AssetAiError::Unavailable)?;
+    let resolved = config.resolve_exe().map_err(AssetAiError::Unavailable)?;
+    let resolved_cfg = ClaudeCliConfig { exe: resolved, login: config.login, sandbox: config.sandbox };
     let dir = make_turn_dir(BACKEND).map_err(AssetAiError::Io)?;
     let work = dir.join("work");
-    let spec = turn_command(config, prompt.model, &dir, system, &token);
+    let spec = turn_command(&resolved_cfg, prompt.model, &dir, system, &token);
     progress("claude: starting", 0.02);
     let mut turn = CliTurn::spawn(command_of(&spec), Some(prompt.stdin.clone()), "Claude Code", Some(dir))
         .map_err(|e| AssetAiError::Backend(token.redact(&e)))?;
@@ -1011,8 +1029,10 @@ fn sandbox_read_probe(config: &ClaudeCliConfig, model: &str, outside: &Path, sec
         return Ok("skipped (no sandbox in this config)".to_string());
     }
     let token = (config.login)()?;
+    let resolved = config.resolve_exe()?;
+    let resolved_cfg = ClaudeCliConfig { exe: resolved, login: config.login, sandbox: config.sandbox };
     let dir = make_turn_dir(BACKEND)?;
-    let mut spec = turn_command(config, model, &dir, "", &token);
+    let mut spec = turn_command(&resolved_cfg, model, &dir, "", &token);
     let at = spec.args.iter().position(|a| a == "--system-prompt").ok_or("no --system-prompt in the turn command")?;
     spec.args[at] = "--system-prompt-file".into();
     spec.args[at + 1] = outside.into();
@@ -1151,6 +1171,44 @@ mod tests {
         std::fs::write(&script, body).unwrap();
         let err = run_intake_turn_with(&config(script), "claude-opus-5-5", "SYS-INTAKE", user, &CancelToken::default()).unwrap_err();
         assert!(err.to_string().contains("wrote into its working directory"), "refused: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rotated_symlink_target_is_resolved_fresh_each_turn() {
+        let dir = scratch("symlink-rotate");
+        let record = dir.join("record");
+        let v1 = dir.join("v1");
+        let v2 = dir.join("v2");
+        let bin = dir.join("bin");
+        for d in [&record, &v1, &v2, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe1 = fake_cli(&v1, &record, "from-v1");
+        let exe2 = fake_cli(&v2, &record, "from-v2");
+        let link = bin.join("claude");
+        std::os::unix::fs::symlink(&exe1, &link).unwrap();
+
+        let cfg = config(link.clone());
+        let (t1, _) = run_intake_turn_with(&cfg, "claude-opus-5-5", "SYS", "hi", &CancelToken::default()).unwrap();
+        assert_eq!(t1, "from-v1");
+        assert_eq!(cfg.resolve_exe().unwrap(), std::fs::canonicalize(&exe1).unwrap());
+
+        // Simulate auto-updater: repoint symlink to v2 and delete v1.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&exe2, &link).unwrap();
+        std::fs::remove_dir_all(&v1).unwrap();
+
+        let resolved2 = cfg.resolve_exe().unwrap();
+        assert_eq!(resolved2, std::fs::canonicalize(&exe2).unwrap());
+        let (t2, _) = run_intake_turn_with(&cfg, "claude-opus-5-5", "SYS", "hi", &CancelToken::default()).unwrap();
+        assert_eq!(t2, "from-v2");
+
+        let mac_cfg = ClaudeCliConfig { exe: resolved2.clone(), login: test_login, sandbox: Sandbox::MacProfile };
+        let turn = turn_command(&mac_cfg, "claude-opus-5-5", Path::new("/private/var/t"), "", &test_login().unwrap());
+        let args: Vec<String> = turn.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[5], format!("CLAUDE_BIN={}", resolved2.display()));
+        assert_eq!(args[6], resolved2.display().to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

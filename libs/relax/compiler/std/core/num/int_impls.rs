@@ -156,7 +156,8 @@ impl u8 {
     }
     pub const fn from_be_bytes(bytes: [u8; 1]) -> u8 { u8::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 1]) -> u8 { u8::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<u8, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u8::MAX as u64) { Ok(v) => Ok(v as u8), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<u8, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u8::MAX as u64) { Ok(v) => Ok(v as u8), Err(e) => Err(e) } }
 }
 
 impl u16 {
@@ -309,7 +310,8 @@ impl u16 {
     }
     pub const fn from_be_bytes(bytes: [u8; 2]) -> u16 { u16::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 2]) -> u16 { u16::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<u16, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u16::MAX as u64) { Ok(v) => Ok(v as u16), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<u16, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u16::MAX as u64) { Ok(v) => Ok(v as u16), Err(e) => Err(e) } }
 }
 
 impl u32 {
@@ -462,7 +464,8 @@ impl u32 {
     }
     pub const fn from_be_bytes(bytes: [u8; 4]) -> u32 { u32::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 4]) -> u32 { u32::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<u32, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u32::MAX as u64) { Ok(v) => Ok(v as u32), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<u32, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u32::MAX as u64) { Ok(v) => Ok(v as u32), Err(e) => Err(e) } }
 }
 
 impl u64 {
@@ -615,7 +618,8 @@ impl u64 {
     }
     pub const fn from_be_bytes(bytes: [u8; 8]) -> u64 { u64::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 8]) -> u64 { u64::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<u64, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u64::MAX as u64) { Ok(v) => Ok(v as u64), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<u64, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, u64::MAX as u64) { Ok(v) => Ok(v as u64), Err(e) => Err(e) } }
 }
 
 impl u128 {
@@ -782,7 +786,8 @@ impl u128 {
     }
     pub const fn from_be_bytes(bytes: [u8; 16]) -> u128 { u128::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 16]) -> u128 { u128::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<u128, ParseIntError> { parse::parse_u128(src.as_bytes(), radix) }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<u128, ParseIntError> { parse::parse_u128(src.as_bytes(), radix) }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -936,7 +941,8 @@ impl usize {
     }
     pub const fn from_be_bytes(bytes: [u8; 8]) -> usize { usize::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 8]) -> usize { usize::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<usize, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, usize::MAX as u64) { Ok(v) => Ok(v as usize), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<usize, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, usize::MAX as u64) { Ok(v) => Ok(v as usize), Err(e) => Err(e) } }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -1090,7 +1096,8 @@ impl usize {
     }
     pub const fn from_be_bytes(bytes: [u8; 4]) -> usize { usize::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 4]) -> usize { usize::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<usize, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, usize::MAX as u64) { Ok(v) => Ok(v as usize), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<usize, ParseIntError> { match parse::parse_unsigned(src.as_bytes(), radix, usize::MAX as u64) { Ok(v) => Ok(v as usize), Err(e) => Err(e) } }
 }
 
 impl i8 {
@@ -1237,7 +1244,8 @@ impl i8 {
     }
     pub const fn from_be_bytes(bytes: [u8; 1]) -> i8 { i8::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 1]) -> i8 { i8::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<i8, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i8::MIN as i64, i8::MAX as i64) { Ok(v) => Ok(v as i8), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<i8, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i8::MIN as i64, i8::MAX as i64) { Ok(v) => Ok(v as i8), Err(e) => Err(e) } }
 }
 
 impl i16 {
@@ -1384,7 +1392,8 @@ impl i16 {
     }
     pub const fn from_be_bytes(bytes: [u8; 2]) -> i16 { i16::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 2]) -> i16 { i16::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<i16, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i16::MIN as i64, i16::MAX as i64) { Ok(v) => Ok(v as i16), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<i16, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i16::MIN as i64, i16::MAX as i64) { Ok(v) => Ok(v as i16), Err(e) => Err(e) } }
 }
 
 impl i32 {
@@ -1531,7 +1540,8 @@ impl i32 {
     }
     pub const fn from_be_bytes(bytes: [u8; 4]) -> i32 { i32::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 4]) -> i32 { i32::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<i32, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i32::MIN as i64, i32::MAX as i64) { Ok(v) => Ok(v as i32), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<i32, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i32::MIN as i64, i32::MAX as i64) { Ok(v) => Ok(v as i32), Err(e) => Err(e) } }
 }
 
 impl i64 {
@@ -1681,7 +1691,8 @@ impl i64 {
     }
     pub const fn from_be_bytes(bytes: [u8; 8]) -> i64 { i64::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 8]) -> i64 { i64::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<i64, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i64::MIN as i64, i64::MAX as i64) { Ok(v) => Ok(v as i64), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<i64, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, i64::MIN as i64, i64::MAX as i64) { Ok(v) => Ok(v as i64), Err(e) => Err(e) } }
 }
 
 impl i128 {
@@ -1837,7 +1848,8 @@ impl i128 {
     }
     pub const fn from_be_bytes(bytes: [u8; 16]) -> i128 { i128::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 16]) -> i128 { i128::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<i128, ParseIntError> { parse::parse_i128(src.as_bytes(), radix) }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<i128, ParseIntError> { parse::parse_i128(src.as_bytes(), radix) }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1988,7 +2000,8 @@ impl isize {
     }
     pub const fn from_be_bytes(bytes: [u8; 8]) -> isize { isize::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 8]) -> isize { isize::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<isize, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, isize::MIN as i64, isize::MAX as i64) { Ok(v) => Ok(v as isize), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<isize, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, isize::MIN as i64, isize::MAX as i64) { Ok(v) => Ok(v as isize), Err(e) => Err(e) } }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -2136,7 +2149,8 @@ impl isize {
     }
     pub const fn from_be_bytes(bytes: [u8; 4]) -> isize { isize::from_le_bytes(bytes).swap_bytes() }
     pub const fn from_ne_bytes(bytes: [u8; 4]) -> isize { isize::from_le_bytes(bytes) }
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<isize, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, isize::MIN as i64, isize::MAX as i64) { Ok(v) => Ok(v as isize), Err(e) => Err(e) } }
+    #[relax(hot)]
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<isize, ParseIntError> { match parse::parse_signed(src.as_bytes(), radix, isize::MIN as i64, isize::MAX as i64) { Ok(v) => Ok(v as isize), Err(e) => Err(e) } }
 }
 
 impl u8 {

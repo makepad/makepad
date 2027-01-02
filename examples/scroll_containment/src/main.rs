@@ -680,7 +680,7 @@ impl MatchEvent for App {
         let notes: Vec<String> = (0..40).map(|i| format!("Note line {i}")).collect();
         self.ui.text_input(cx, ids!(notes)).set_text(cx, &notes.join("\n"));
         self.ui.text_input(cx, ids!(short_notes)).set_text(cx, "Short note");
-        self.ui.stack_navigation(cx, ids!(stack)).push_without_animation(cx, live_id!(detail_view));
+        self.ui.stack_navigation(cx, ids!(stack)).push_without_animation(cx, id!(detail_view));
         // An event's source: more lines than the code modal shows, two of them far wider than it.
         let mut source = vec![
             "{".to_string(),

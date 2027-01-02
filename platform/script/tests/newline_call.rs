@@ -119,6 +119,18 @@ fn leading_binary_operator_newline_continues_expression() {
     assert_eq!(in_fn(vm, "minus_same", "let a = 3.0 - 2.0\na"), Some(1.0));
 }
 
+/// `-x` against its operand at the start of a line is a statement of its own;
+/// `- x` continues the line above (the test before this one).
+#[test]
+fn leading_minus_against_its_operand_is_a_new_statement() {
+    let vm = &mut test_vm();
+    assert_eq!(in_fn(vm, "neg_value", "let a = 4.0\na = 3.0\n-a"), Some(-3.0));
+    assert_eq!(in_fn(vm, "neg_paren", "let a = 3.0\n-(a + 1.0)"), Some(-4.0));
+    assert_eq!(in_fn(vm, "neg_after_if", "let a = 3.0\nif a > 1.0 { a = 5.0 }\n-a"), Some(-5.0));
+    assert_eq!(in_fn(vm, "neg_in_parens", "let a = 3.0\nlet b = (a\n-1.0)\nb"), Some(2.0));
+    assert_eq!(in_fn(vm, "neg_in_args", "let id = fn(x) { x }\nid(5.0\n-1.0)"), Some(4.0));
+}
+
 #[test]
 fn trailing_operator_still_continues_across_newline() {
     let vm = &mut test_vm();

@@ -11,6 +11,8 @@ mod hv_host;
 mod install_script;
 mod installer;
 mod net_host;
+#[path = "../../dho900_img/src/ota_key.rs"]
+mod ota_key;
 pub mod ota_wire;
 mod store_patch;
 mod usb_host;
@@ -44,7 +46,7 @@ fn validate_image(bytes: &[u8]) -> Result<()> {
     let header =
         ImageHeader::parse(bytes).map_err(|_| "expected a 64-byte ARM64 Image header with ARM\\x64 magic at offset 0x38")?;
     if header.flags & 7 != 4 {
-        return Err("expected a little-endian 16 KiB Image (build the kernel with --features page-16k)".into());
+        return Err("expected a little-endian 16 KiB Image (makepad os build kernel --board apple-m4)".into());
     }
     if header.text_offset % PAGE_SIZE_16K as u64 != 0 {
         return Err("Image text_offset must be 16 KiB aligned".into());
@@ -279,14 +281,14 @@ const USAGE: &str = "usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb
        | refresh-system <dev> <store.img.lz4> (cold boot only; preserves user data and settings)
        | store-put <dev> </firmware/...|/etc/bt/paired.bin|/etc/bt/bd_addr|/etc/ota.key> <file> (writes one firmware or checked
          Bluetooth key into the running board's store, or provisions the TCP OTA key of a board that holds none)
-       | patch-store --store <store.img[.lz4]> [--jit-cache <pack>] [--put <key>=<file> | --put-str <key>=<text>]...
+       | patch-store --store <store.img[.lz4]> [--jit-cache <pack> [--slabs <slabs.bundle>]] [--ota-key <key>|random] [--put <key>=<file> | --put-str <key>=<text>]...
        | unpack-store <in.store[.lz4]> <out.store.img>
        | hv <dev> <ping|rd|wr|mem-rd|mem-wr|watch-add|watch-del|watch-clear|watch-list|trace|guest|guest-load|agx-submit|jit-exec> ...
-       | net-ping [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]>
-       | net-reboot [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]>
-       | net-hotload [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]> <Image_or_gz> [dtb]
-         Ethernet OTA uses UDP port 9000 by default (MKP_OTA_KEY or --ota-key signs Reboot/KernelKexec). On macOS, --iface selects the outgoing interface.
-       | net status|refresh-system|put-cache|put-pool|put-vm|apply [--ota-key-file <file>] <ipv4[:port]> ... (a running image's
+       | net-ping [--iface <ifname>] [--ota-key <key>] <ipv4[:port]>
+       | net-reboot [--iface <ifname>] [--ota-key <key>] <ipv4[:port]>
+       | net-hotload [--iface <ifname>] [--ota-key <key>] <ipv4[:port]> <Image_or_gz> [dtb]
+         Ethernet OTA uses UDP port 9000 by default (MKP_OTA_KEY or --ota-key, six words or 64 hex digits, signs Reboot/KernelKexec). On macOS, --iface selects the outgoing interface.
+       | net status|refresh-system|put-pool|put-vm|apply [--ota-key-file <file>] <ipv4[:port]> ... (a running image's
          authenticated TCP OTA service, port 9001: `apple-img net` prints each verb's arguments)
        | status
        | prepare --stage1 <makepad-stage1.bin> [--macho <makepad-stage1.macho>] [--volume <name>]

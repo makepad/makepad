@@ -1,6 +1,7 @@
 // Fixed runtime benchmark: identical source under rustc --release and `makepad run`.
 // Each kernel runs once untimed (Relax compiles lazily on that call), then best of 5.
 // Output per kernel: `| name ms checksum` (checksums must match between the two).
+#![cfg_attr(relax, relax(hot))]
 #[path = "../../../../../libs/math/src/deterministic.rs"]
 #[allow(dead_code)]
 mod det;

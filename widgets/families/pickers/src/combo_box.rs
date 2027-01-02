@@ -1606,7 +1606,7 @@ impl Widget for ComboBox {
             // A press on the field toggles the list once. Only a press outside
             // the field also submits a typed edit.
             let press = match event {
-                Event::MouseDown(e) => Some((e.abs, live_id!(mouse).into())),
+                Event::MouseDown(e) => Some((e.abs, id!(mouse).into())),
                 Event::TouchUpdate(e) => e.touches.iter().find(|t| t.state == TouchState::Start)
                     .map(|t| (t.abs, live_id_num!(touch, t.uid).into())),
                 _ => None,

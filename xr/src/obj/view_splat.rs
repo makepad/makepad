@@ -798,10 +798,10 @@ impl ViewSplat {
             radial: self.scene_format == Some(SplatFileFormat::Ply),
             focal_px: focal_x.max(focal_y),
             ndc_per_px: vec2(2.0 / render_w, 2.0 / render_h),
-            splat_std_dev: get(live_id!(splat_std_dev), 2.8),
-            coarse_cull_guard: get(live_id!(coarse_cull_guard), 2.0),
-            min_pixel_radius: get(live_id!(min_pixel_radius), 0.0),
-            max_pixel_radius: get(live_id!(max_pixel_radius), 512.0),
+            splat_std_dev: get(id!(splat_std_dev), 2.8),
+            coarse_cull_guard: get(id!(coarse_cull_guard), 2.0),
+            min_pixel_radius: get(id!(min_pixel_radius), 0.0),
+            max_pixel_radius: get(id!(max_pixel_radius), 512.0),
             cull_margin_ndc: self.sort_cull_margin,
             behind_margin: self.sort_behind_margin,
             viewport_px: render_w * render_h,
@@ -1178,27 +1178,27 @@ impl ViewSplat {
         ];
         let m = &node_matrix.v;
         let dv = &mut self.draw_splat.draw_vars;
-        dv.set_uniform(cx.cx, live_id!(render_size), &[render_w, render_h]);
-        dv.set_uniform(cx.cx, live_id!(focal_pixels), &focal);
+        dv.set_uniform(cx.cx, id!(render_size), &[render_w, render_h]);
+        dv.set_uniform(cx.cx, id!(focal_pixels), &focal);
         dv.set_uniform(
             cx.cx,
-            live_id!(ndc_per_pixel),
+            id!(ndc_per_pixel),
             &[2.0 / render_w.max(1.0), 2.0 / render_h.max(1.0)],
         );
-        dv.set_uniform(cx.cx, live_id!(mm_r0), &[m[0], m[4], m[8], m[12]]);
-        dv.set_uniform(cx.cx, live_id!(mm_r1), &[m[1], m[5], m[9], m[13]]);
-        dv.set_uniform(cx.cx, live_id!(mm_r2), &[m[2], m[6], m[10], m[14]]);
+        dv.set_uniform(cx.cx, id!(mm_r0), &[m[0], m[4], m[8], m[12]]);
+        dv.set_uniform(cx.cx, id!(mm_r1), &[m[1], m[5], m[9], m[13]]);
+        dv.set_uniform(cx.cx, id!(mm_r2), &[m[2], m[6], m[10], m[14]]);
         if let Some(scene) = self.gpu_scene.as_ref() {
             let l = scene.layout;
             let s = scene.scale;
-            dv.set_uniform(cx.cx, live_id!(u_layout), &[l.x, l.y, l.z, l.w]);
-            dv.set_uniform(cx.cx, live_id!(u_scale), &[s.x, s.y, s.z, s.w]);
+            dv.set_uniform(cx.cx, id!(u_layout), &[l.x, l.y, l.z, l.w]);
+            dv.set_uniform(cx.cx, id!(u_scale), &[s.x, s.y, s.z, s.w]);
             dv.set_texture(0, &scene.splat_data);
             dv.set_texture(1, &scene.chunk_bounds);
         }
         if self.auto_antialias_blur {
             let blur = if self.scene_antialias { 0.3 } else { 0.0 };
-            dv.set_uniform(cx.cx, live_id!(blur_pixels), &[blur]);
+            dv.set_uniform(cx.cx, id!(blur_pixels), &[blur]);
         }
         dv.options.depth_write = false;
     }

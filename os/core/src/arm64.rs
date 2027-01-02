@@ -10,6 +10,7 @@ use crate::abi::{CORE_PREF_ANY, CORE_PREF_LITTLE_ONLY, CORE_PREF_PREFER_BIG, SCH
 use crate::hal::HalError;
 use crate::ota::{OtaHeader, OtaStatus, PushKind, Sha256, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_FLAG_SIGNED};
 use core::fmt;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 // --- memory attributes --------------------------------------------------------------------------
 
@@ -362,14 +363,163 @@ pub const fn effective_prio(base_prio: u8, waited_ns: u64) -> u8 {
     if boost >= base_prio as u64 { 0 } else { base_prio - boost as u8 }
 }
 
-pub const fn may_steal_to_core(thief_big: bool, donor_big: bool, donor_higher_or_eq_load: usize,
-                              cand_prio: u8, cand_pref: u8) -> bool {
-    if thief_big {
-        cand_pref != CORE_PREF_LITTLE_ONLY as u8 &&
-            !(cand_pref == CORE_PREF_ANY as u8 && cand_prio >= SCHED_CLASS_BACKGROUND as u8)
+/// Whether a thread that became ready ends the slice of the one running on its core. A wait that
+/// came due (`timed`) also does so among equals: a sleeper is never a slice late for its time.
+pub const fn ready_preempts(running_prio: u8, prio: u8, timed: bool) -> bool {
+    prio < running_prio || (timed && prio == running_prio)
+}
+
+/// One voluntary yield lets a peer run once, even a lower-priority lock
+/// holder. The concession belongs to this CPU's next selection only.
+pub fn pick_ready_thread(yielded: &mut Option<u64>, ready: impl Iterator<Item = (u64, u8)>) -> Option<usize> {
+    let defer = yielded.take();
+    ready.enumerate().min_by_key(|&(_, (id, prio))| (defer == Some(id), prio)).map(|(pos, _)| pos)
+}
+
+/// A foreground worker that spilled to a little core can return to an idle
+/// performance core after a full slice. Only an explicit preference preempts.
+pub fn should_promote_to_big(cores: impl Iterator<Item = CoreSnap>, prio: u8, pref: u8, used_slice: bool) -> bool {
+    let mut big = cores.filter(|c| c.big);
+    if pref == CORE_PREF_PREFER_BIG as u8 {
+        big.any(|c| c.top_prio > prio)
     } else {
-        !(donor_big && cand_pref == CORE_PREF_PREFER_BIG as u8 && donor_higher_or_eq_load < 2)
+        used_slice && pref == CORE_PREF_ANY as u8 && prio < SCHED_CLASS_BACKGROUND as u8
+            && big.any(|c| c.index != 0 && c.runnable == 0)
     }
+}
+
+const fn prefers_big(prio: u8, pref: u8) -> bool {
+    pref == CORE_PREF_PREFER_BIG as u8 || (pref == CORE_PREF_ANY as u8 && prio < SCHED_CLASS_BACKGROUND as u8)
+}
+
+/// A fully idle nonboot CPU in the preferred cluster already has the
+/// best possible load. Break such ties with the last CPU for locality.
+pub const fn reuse_idle_cpu(index: usize, big: bool, prio: u8, pref: u8) -> bool {
+    index != 0 && big == prefers_big(prio, pref)
+}
+
+/// Protect a single foreground dispatch to a performance core. Count only
+/// equal-or-higher priority competitors for an explicit big-core preference.
+pub const fn may_steal_to_core(thief_big: bool, donor_big: bool, donor_load: usize,
+                              cand_prio: u8, cand_pref: u8) -> bool {
+    let prefers_big = prefers_big(cand_prio, cand_pref);
+    if thief_big {
+        prefers_big
+    } else {
+        !(donor_big && prefers_big && donor_load < 2)
+    }
+}
+
+/// Where a thread may be switched out at the end of a PAL call or at a safe point in the kernel.
+/// A refusal leaves the request pending for the next of these, or for the busy core's tick.
+#[derive(Clone, Copy, Debug)]
+pub struct SwitchPoint {
+    /// The core runs a thread, not its dispatcher.
+    pub thread: bool,
+    pub rt: bool,
+    /// Nested `defer_preemption` guards.
+    pub preempt_off: u32,
+    /// Sleeping mutexes the thread holds: others would wait for it to be scheduled again.
+    pub held_mutexes: u64,
+    /// The caller ran with the scheduler's interrupts unmasked.
+    pub irqs_on: bool,
+}
+
+impl SwitchPoint {
+    pub const fn may_switch(self) -> bool {
+        self.thread && !self.rt && self.preempt_off == 0 && self.held_mutexes == 0 && self.irqs_on
+    }
+}
+
+/// `SPSR.M[0]`: the handler stack pointer (`SP_ELx`) instead of the thread's `SP_EL0`.
+const SPSR_HANDLER_SP: u64 = 1;
+
+/// The PAL veneer's last instructions, `tail`, only drop back to the caller's stack and return to
+/// it. An interrupt there ends them in its own frame, which then is one of the caller's code:
+/// `(elr, spsr)`. `None` anywhere else.
+pub fn finish_pal_tail(elr: u64, spsr: u64, lr: u64, tail: core::ops::Range<u64>) -> Option<(u64, u64)> {
+    (tail.contains(&elr) && lr >> 48 == 0).then_some((lr, spsr & !SPSR_HANDLER_SP))
+}
+
+/// How far a lendable core is in the hands of Hard-RT, whatever job it is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RtPhase {
+    /// OS threads may run here.
+    OsJit = 0,
+    /// Promised to a job. OS threads are leaving and none comes.
+    Draining = 1,
+    /// The core itself found its last OS thread gone.
+    Reserved = 2,
+    Running = 3,
+    /// The job is off the core and its stack.
+    Quiesced = 4,
+    /// The core is putting its OS state back.
+    Rejoin = 5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainRefusal {
+    /// Core 0 keeps the machine's own services.
+    BootCore,
+    /// Already on its way to or from a job.
+    Busy,
+    /// A thread that may run nowhere else lives here.
+    PinnedThread,
+}
+
+/// One core's [`RtPhase`]. Changes are made under the scheduler's lock: the drain by whoever
+/// admits the job, every later step by the core itself. Reads need no lock.
+pub struct RtCore(AtomicU8);
+
+impl RtCore {
+    pub const fn new() -> Self { Self(AtomicU8::new(RtPhase::OsJit as u8)) }
+
+    pub fn phase(&self) -> RtPhase {
+        match self.0.load(Ordering::Acquire) {
+            0 => RtPhase::OsJit,
+            1 => RtPhase::Draining,
+            2 => RtPhase::Reserved,
+            3 => RtPhase::Running,
+            4 => RtPhase::Quiesced,
+            _ => RtPhase::Rejoin,
+        }
+    }
+
+    fn step(&self, from: RtPhase, to: RtPhase) -> bool {
+        self.0.compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    /// Admission. Afterwards the caller moves the queue away and interrupts the core.
+    pub fn drain(&self, core: usize, pinned_thread: bool) -> Result<(), DrainRefusal> {
+        if core == 0 { return Err(DrainRefusal::BootCore); }
+        if self.phase() != RtPhase::OsJit { return Err(DrainRefusal::Busy); }
+        if pinned_thread { return Err(DrainRefusal::PinnedThread); }
+        if self.step(RtPhase::OsJit, RtPhase::Draining) { Ok(()) } else { Err(DrainRefusal::Busy) }
+    }
+
+    /// By the drained core's dispatcher, on its own stack. `queue_empty`: nothing waits for it.
+    pub fn evacuated(&self, queue_empty: bool) -> bool {
+        queue_empty && self.step(RtPhase::Draining, RtPhase::Reserved)
+    }
+
+    /// The job is about to run.
+    pub fn start(&self) -> bool { self.step(RtPhase::Reserved, RtPhase::Running) }
+
+    /// The job left the core for good.
+    pub fn quiesce(&self) -> bool { self.step(RtPhase::Running, RtPhase::Quiesced) }
+
+    /// Runs `restore`, then takes OS threads again.
+    pub fn rejoin(&self, restore: impl FnOnce()) -> bool {
+        self.step(RtPhase::Quiesced, RtPhase::Rejoin) && {
+            restore();
+            self.step(RtPhase::Rejoin, RtPhase::OsJit)
+        }
+    }
+}
+
+impl Default for RtCore {
+    fn default() -> Self { Self::new() }
 }
 
 // --- arm64 Linux `Image` header ------------------------------------------------------------------
@@ -377,6 +527,21 @@ pub const fn may_steal_to_core(thief_big: bool, donor_big: bool, donor_higher_or
 pub const IMAGE_HEADER_LEN: usize = 64;
 pub const IMAGE_MAGIC: u32 = 0x644D_5241; // "ARM\x64"
 pub const IMAGE_MAGIC_OFFSET: usize = 0x38;
+/// Where a MakepadOS kernel names its PAL version, in a reserved word loaders ignore.
+pub const IMAGE_PAL_OFFSET: usize = 0x20;
+const IMAGE_PAL_TAG: u32 = u32::from_le_bytes(*b"MPAL");
+
+/// The header word that names PAL `version`.
+pub const fn image_pal_word(version: u32) -> u64 {
+    (IMAGE_PAL_TAG as u64) << 32 | version as u64
+}
+
+/// The PAL version a kernel image provides, `None` for one built before its header named it.
+pub fn image_pal(image: &[u8]) -> Option<u32> {
+    let word = u64::from_le_bytes(image.get(IMAGE_PAL_OFFSET..IMAGE_PAL_OFFSET + 8)?.try_into().ok()?);
+    (word >> 32 == u64::from(IMAGE_PAL_TAG)).then_some(word as u32)
+}
+
 /// Little-endian, 4 KiB pages, may be placed anywhere in RAM.
 pub const IMAGE_FLAGS_4K_ANYWHERE: u64 = 0xA;
 
@@ -430,13 +595,16 @@ pub const fn branch_to(target: i64) -> u32 {
     0x1400_0000 | ((target / 4) as u32 & 0x03FF_FFFF)
 }
 
+pub use crate::ota_phrase::{canonicalize_ota_key_text, is_valid_ota_key_text, parse_ota_key, OtaKeyText};
+
 /// Network identity and optional maintenance key supplied by the loader. Only Makepad options participate
 /// in validation, so an arbitrarily long Linux command line needs no allocation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BootNetwork {
     pub ipv4: crate::abi::NetBootCfg,
     pub mac: [u8; 6],
-    pub ota_key: Option<[u8; 32]>,
+    /// Its text: only the board that uses it derives the key.
+    pub ota_key: Option<OtaKeyText>,
     pub net_timeout_ns: u64,
 }
 
@@ -446,7 +614,7 @@ impl fmt::Debug for BootNetwork {
             .field("ipv4", &self.ipv4)
             .field("net_timeout_ns", &self.net_timeout_ns)
             .field("mac", &self.mac)
-            .field("ota_key", &self.ota_key.as_ref().map(|_| "<redacted>"))
+            .field("ota_key", &self.ota_key)
             .finish()
     }
 }
@@ -474,7 +642,7 @@ impl BootNetwork {
                 if network.ota_key.is_some() {
                     return None;
                 }
-                network.ota_key = Some(parse_ota_key(value)?);
+                network.ota_key = Some(canonicalize_ota_key_text(value)?);
             } else if let Some(value) = token.strip_prefix("net_timeout=") {
                 network.net_timeout_ns = if value.bytes().all(|b| b.is_ascii_digit()) {
                     value.parse::<u64>().unwrap_or(0).saturating_mul(1_000_000_000)
@@ -509,8 +677,8 @@ impl BootNetwork {
     }
 }
 
-/// Exactly 32 bytes encoded as hexadecimal, shared by the DTB and host CLI.
-pub fn parse_ota_key(text: &str) -> Option<[u8; 32]> {
+/// Exactly 32 bytes encoded as hexadecimal: a digest, a session or a raw key.
+pub fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     fn nibble(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -604,7 +772,7 @@ pub fn authorize_ota_header(key: Option<&[u8; 32]>, header: &OtaHeader) -> Resul
     match header.push_kind() {
         Some(PushKind::Ping) => Ok(()),
         Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => Ok(()),
-        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore | PushKind::RebootStock) => Err(OtaStatus::BadSignature),
+        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore | PushKind::StoreRead | PushKind::RebootStock) => Err(OtaStatus::BadSignature),
         _ => Err(OtaStatus::UnsupportedKind),
     }
 }
@@ -925,6 +1093,61 @@ mod tests {
     }
 
     #[test]
+    fn a_yield_defers_one_choice_without_defeating_priority_or_aging() {
+        let mut yielded = Some(2);
+        let ready = [(1, 2), (2, 0)];
+        assert_eq!(pick_ready_thread(&mut yielded, ready.into_iter()), Some(0));
+        // The peer consumed its entire slice and requeued. The UI runs now.
+        assert_eq!(pick_ready_thread(&mut yielded, ready.into_iter()), Some(1));
+        let aged = [(3, effective_prio(4, 4 * AGING_STEP_NS)), (2, 0)];
+        assert_eq!(pick_ready_thread(&mut yielded, aged.into_iter()), Some(0));
+        // A stolen thread leaves no penalty here or on another CPU.
+        yielded = Some(2);
+        assert_eq!(pick_ready_thread(&mut yielded, core::iter::empty()), None);
+        assert_eq!(pick_ready_thread(&mut yielded, ready.into_iter()), Some(1));
+        yielded = Some(2);
+        assert_eq!(pick_ready_thread(&mut yielded, [(2, 0)].into_iter()), Some(0));
+    }
+
+    #[test]
+    fn a_saturated_normal_worker_returns_to_an_idle_performance_core() {
+        let normal = crate::abi::SCHED_CLASS_NORMAL as u8;
+        let any = CORE_PREF_ANY as u8;
+        let free = CoreSnap { index: 4, big: true, runnable: 0, top_prio: u8::MAX, higher_or_eq_load: 0 };
+        let busy = CoreSnap { runnable: 1, top_prio: SCHED_CLASS_BACKGROUND as u8, ..free };
+        let little = CoreSnap { index: 2, big: false, ..free };
+        let boot = CoreSnap { index: 0, ..free };
+        assert!(!should_promote_to_big([free].into_iter(), normal, any, false));
+        assert!(!should_promote_to_big([boot, little, busy].into_iter(), normal, any, true));
+        assert!(should_promote_to_big([little, free].into_iter(), normal, any, true));
+        assert!(!should_promote_to_big([free].into_iter(), normal, CORE_PREF_LITTLE_ONLY as u8, true));
+        assert!(!should_promote_to_big([free].into_iter(), SCHED_CLASS_BACKGROUND as u8, any, true));
+        assert!(should_promote_to_big([busy].into_iter(), normal, CORE_PREF_PREFER_BIG as u8, false));
+        for prio in 0..=normal {
+            assert!(!may_steal_to_core(false, true, 1, prio, any));
+            assert!(may_steal_to_core(false, true, 2, prio, any));
+            assert!(may_steal_to_core(false, false, 1, prio, any));
+        }
+        assert!(may_steal_to_core(false, true, 1, SCHED_CLASS_BACKGROUND as u8, any));
+    }
+
+    #[test]
+    fn idle_reuse_matches_full_placement_across_classes() {
+        let idle = |index, big| CoreSnap { index, big, runnable: 0, top_prio: u8::MAX, higher_or_eq_load: 0 };
+        for prio in 0..=crate::abi::SCHED_CLASS_IDLE as u8 {
+            for pref in [CORE_PREF_ANY, CORE_PREF_PREFER_BIG, CORE_PREF_LITTLE_ONLY].map(|p| p as u8) {
+                for boot_big in [false, true] {
+                    let cores = [idle(0, boot_big), idle(1, false), idle(4, true)];
+                    let best = pick_os_core_v2(cores, prio, pref);
+                    for c in cores {
+                        assert_eq!(reuse_idle_cpu(c.index, c.big, prio, pref), best == Some(c.index));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn steal_never_pulls_ui_to_little_or_bg_to_big() {
         let bg = SCHED_CLASS_BACKGROUND as u8;
         assert!(!may_steal_to_core(true, false, 2, 0, CORE_PREF_LITTLE_ONLY as u8));
@@ -986,7 +1209,7 @@ mod tests {
         let hex = "aB".repeat(32);
         let args = std::format!("quiet\tmkp_ota_key={hex} console=ttyS0");
         let cfg = BootNetwork::from_bootargs(&args).unwrap();
-        assert_eq!(cfg.ota_key, Some([0xab; 32]));
+        assert_eq!(cfg.ota_key.map(|k| k.key()), Some([0xab; 32]));
         assert_eq!(std::format!("{}", redact_bootargs(&args)), "quiet\tmkp_ota_key=<redacted> console=ttyS0");
         assert!(std::format!("{cfg:?}").contains("<redacted>"));
         assert_eq!(BootNetwork::DEFAULT.ota_key, None);
@@ -995,6 +1218,11 @@ mod tests {
             assert!(BootNetwork::from_bootargs(&bad).is_none());
             assert_eq!(std::format!("{}", redact_bootargs(&bad)), "mkp_ota_key=<redacted>");
         }
+        let args = "quiet mkp_ota_key=abacus-ability-above-absorb-zoology-zucchini boost=on";
+        let cfg = BootNetwork::from_bootargs(args).unwrap();
+        assert_eq!(cfg.ota_key.unwrap().as_str(), "abacus-ability-above-absorb-zoology-zucchini");
+        assert!(!std::format!("{cfg:?}").contains("abacus"));
+        assert_eq!(std::format!("{}", redact_bootargs(args)), "quiet mkp_ota_key=<redacted> boost=on");
         let duplicate = std::format!("mkp_ota_key={hex}\nmkp_ota_key={hex}");
         assert!(BootNetwork::from_bootargs(&duplicate).is_none());
         assert_eq!(std::format!("{}", redact_bootargs(&duplicate)), "mkp_ota_key=<redacted>\nmkp_ota_key=<redacted>");
@@ -1005,17 +1233,17 @@ mod tests {
         // RFC 4231 cases 1 and 2. HMAC zero-pads these shorter keys to a SHA-256 block.
         let mut key = [0; 32];
         key[..20].fill(0x0b);
-        assert_eq!(hmac_sha256(&key, b"Hi There"), parse_ota_key("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7").unwrap());
+        assert_eq!(hmac_sha256(&key, b"Hi There"), parse_hex32("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7").unwrap());
         key.fill(0);
         key[..4].copy_from_slice(b"Jefe");
-        assert_eq!(hmac_sha256(&key, b"what do ya want for nothing?"), parse_ota_key("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843").unwrap());
+        assert_eq!(hmac_sha256(&key, b"what do ya want for nothing?"), parse_hex32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843").unwrap());
 
         let mut header = OtaHeader::for_payload(PushKind::ReadPstore, OTA_FLAG_EXPECT_ACK, 0x10203040, b"console");
         assert!(!verify_ota_header_hmac(&key, &header));
         header.signature.fill(0xff);
         sign_ota_header(&key, &mut header);
         // Independent HMAC over the specified little-endian wire bytes.
-        assert_eq!(header.signature[..32], parse_ota_key("d451124515658cae366f2b812422e3c077d0d06c9d3f2d9b795c2948cd6fc509").unwrap());
+        assert_eq!(header.signature[..32], parse_hex32("d451124515658cae366f2b812422e3c077d0d06c9d3f2d9b795c2948cd6fc509").unwrap());
         assert_eq!(header.signature[32..], [0; 32]);
         assert_eq!(header.header_crc32, header.compute_crc32());
         assert!(verify_ota_header_hmac(&key, &header));
@@ -1262,5 +1490,67 @@ mod tests {
         bad[0x38] = b'X';
         assert_eq!(ImageHeader::parse(&bad), Err(HalError::Corrupt));
         assert_eq!(ImageHeader::parse(&bytes[..40]), Err(HalError::InvalidArg));
+        assert_eq!(image_pal(&bytes), None, "an older image names no PAL");
+        let mut named = bytes;
+        named[IMAGE_PAL_OFFSET..IMAGE_PAL_OFFSET + 8].copy_from_slice(&image_pal_word(26).to_le_bytes());
+        assert_eq!((image_pal(&named), image_pal(&named[..36])), (Some(26), None));
+        assert_eq!(ImageHeader::parse(&named), Ok(h), "loaders read the same header");
+    }
+
+    #[test]
+    fn a_thread_is_switched_out_only_where_it_holds_nothing() {
+        let free = SwitchPoint { thread: true, rt: false, preempt_off: 0, held_mutexes: 0, irqs_on: true };
+        assert!(free.may_switch());
+        for refused in [
+            SwitchPoint { thread: false, ..free },
+            SwitchPoint { rt: true, ..free },
+            SwitchPoint { preempt_off: 1, ..free },
+            SwitchPoint { held_mutexes: 1 << 63, ..free },
+            SwitchPoint { irqs_on: false, ..free },
+        ] {
+            assert!(!refused.may_switch(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_in_the_pal_tail_returns_to_the_caller() {
+        const TAIL: core::ops::Range<u64> = 0xffff_0000_0000_1000..0xffff_0000_0000_1008;
+        const GUEST: u64 = 0x40_0000;
+        // EL1h and VHE EL2h, before the stack switch; EL1t after it. Masks and flags stay.
+        for (elr, spsr, want) in [(TAIL.start, 0x6000_0005, 0x6000_0004), (TAIL.start, 0x89, 0x88), (TAIL.start + 4, 0x4, 0x4)] {
+            assert_eq!(finish_pal_tail(elr, spsr, GUEST, TAIL), Some((GUEST, want)));
+        }
+        assert_eq!(finish_pal_tail(TAIL.start - 4, 5, GUEST, TAIL), None, "x30 is not the caller's yet");
+        assert_eq!(finish_pal_tail(TAIL.end, 5, GUEST, TAIL), None);
+        assert_eq!(finish_pal_tail(GUEST, 4, GUEST, TAIL), None);
+        assert_eq!(finish_pal_tail(TAIL.start, 5, TAIL.start, TAIL), None, "a kernel caller");
+    }
+
+    #[test]
+    fn a_due_sleeper_ends_the_slice_of_an_equal() {
+        assert!(ready_preempts(2, 1, false) && ready_preempts(2, 1, true));
+        assert!(ready_preempts(2, 2, true) && !ready_preempts(2, 2, false));
+        assert!(!ready_preempts(1, 2, true) && !ready_preempts(1, 2, false));
+    }
+
+    #[test]
+    fn a_core_is_evacuated_before_hard_rt_and_rejoins_after_it() {
+        let core = RtCore::new();
+        assert_eq!(core.drain(0, false), Err(DrainRefusal::BootCore));
+        assert_eq!(core.drain(4, true), Err(DrainRefusal::PinnedThread));
+        assert_eq!(core.phase(), RtPhase::OsJit, "a refusal changes nothing");
+        assert_eq!(core.drain(4, false), Ok(()));
+        assert_eq!(core.drain(4, false), Err(DrainRefusal::Busy));
+        // No job before the core itself reports its queue empty.
+        assert!(!core.start() && !core.evacuated(false) && !core.start());
+        assert_eq!(core.phase(), RtPhase::Draining);
+        assert!(core.evacuated(true) && !core.evacuated(true));
+        assert!(!core.quiesce() && core.start());
+        assert_eq!(core.drain(4, false), Err(DrainRefusal::Busy));
+        assert!(!core.rejoin(|| panic!("the job still runs")));
+        assert!(core.quiesce());
+        assert!(core.rejoin(|| assert_eq!(core.phase(), RtPhase::Rejoin)));
+        assert_eq!(core.phase(), RtPhase::OsJit);
+        assert_eq!(core.drain(4, false), Ok(()));
     }
 }

@@ -117,9 +117,9 @@ impl FastGi {
         let mut cx2 = Cx2d::new(cx);
         let size = dvec2(config.cascades as f64, 1.0);
         counts.draw.quad.draw_vars.refresh_after_reload(cx2.cx);
-        bind_texture(cx2.cx, &mut counts.draw.quad.draw_vars, live_id!(gi_field), &field.field);
-        counts.draw.quad.draw_vars.set_uniform(cx2.cx, live_id!(gi_atlas), &config.atlas().map(|v| v as f32));
-        counts.draw.quad.draw_vars.set_uniform(cx2.cx, live_id!(gi_count_size), &[config.probe_count() as f32, config.cascades as f32]);
+        bind_texture(cx2.cx, &mut counts.draw.quad.draw_vars, id!(gi_field), &field.field);
+        counts.draw.quad.draw_vars.set_uniform(cx2.cx, id!(gi_atlas), &config.atlas().map(|v| v as f32));
+        counts.draw.quad.draw_vars.set_uniform(cx2.cx, id!(gi_count_size), &[config.probe_count() as f32, config.cascades as f32]);
         cx2.make_child_pass(&counts.pass);
         if self.stats.batch > 0 {
             // The readback must observe this frame's last scatter, including

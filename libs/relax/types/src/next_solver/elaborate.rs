@@ -5,7 +5,7 @@ use crate::infer::fresh_args::ArgFolder;
 use crate::program::Program;
 use crate::tcx::Tcx;
 use crate::types::{Types, RegionKind, RegionId, BoundVar, BoundTy, TyKind, TyId, UniverseIndex};
-use crate::types::fold::{TypeFolder, super_fold_ty, super_fold_const};
+use crate::types::fold::{SmallMap, TypeFolder, super_fold_ty, super_fold_const};
 use crate::consts::ConstKind;
 use crate::borrowck::implied_bounds::{ImpliedBounds, instantiate};
 use crate::infer::outlives::components::{push_outlives_components, Component};
@@ -68,7 +68,7 @@ impl<F: FnMut(RegionId, u32) -> bool> TypeFolder for RegionFinder<F> {
             ConstKind::Alias(_, a) => { for &arg in tys.list(a.args) { fold::fold_arg(tys, arg, self, depth); } }
             ConstKind::Value(v) => {
                 self.fold_ty(tys, v.ty, depth);
-                if let Some(branches) = v.valtree.try_to_branch() { for &ct in branches { self.fold_const(tys, ct, depth); } }
+                if let Some(branches) = v.valtree.try_to_branch(tys) { for &ct in branches { self.fold_const(tys, ct, depth); } }
             }
             _ => {}
         }
@@ -130,7 +130,7 @@ struct ImpliedOutlives<'a> {
     parent_regions: Option<(UniverseIndex, usize)>,
     unknown: bool,
     facts: OutlivesFacts,
-    visited: HashSet<TyId>,
+    visited: SmallMap<TyId, ()>,
 }
 impl ImpliedOutlives<'_> {
     fn alias(&mut self, t: TyId) {
@@ -164,7 +164,7 @@ impl ImpliedOutlives<'_> {
 }
 impl TypeFolder for ImpliedOutlives<'_> {
     fn fold_ty(&mut self, tys: &Types, t: TyId, depth: u32) -> TyId {
-        if self.unknown || !self.visited.insert(t) { return t; }
+        if self.unknown || !self.visited.insert(t, ()) { return t; }
         match tys.kind(t) {
             TyKind::Alias(..) => { self.alias(t); return t; }
             TyKind::Ref(_, inner, r) => self.components(*inner, *r),
@@ -207,7 +207,7 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
     if !clause_args_any(tys, clause, |a| arg_has_region(tys, a, is_parent)) { return true; }
     if tys.list(tr.trait_ref.args).iter().all(|&a| !arg_has_region(tys, a, is_parent) || clause_args_any(tys, clause, |b| a == b)) { return true; }
 
-    let mut mentioned = HashSet::default();
+    let mut mentioned = SmallMap::new();
     let mut universe = UniverseIndex::ROOT;
     let mut observe = |r, _| {
         if let RegionKind::RePlaceholder { universe: u, .. } = tys.region_kind(r) { universe = universe.max(u); }
@@ -216,17 +216,17 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
     for &a in tys.list(tr.trait_ref.args) { arg_has_region(tys, a, &mut observe); }
     clause_args_any(tys, clause, |a| arg_has_region(tys, a, &mut observe));
     clause_args_any(tys, clause, |a| arg_has_region(tys, a, |r, depth| {
-        if is_parent(r, depth) { if let RegionKind::ReBound(_, var) = tys.region_kind(r) { mentioned.insert(var); } }
+        if is_parent(r, depth) { if let RegionKind::ReBound(_, var) = tys.region_kind(r) { mentioned.insert(var, ()); } }
         false
     }));
     let universe = UniverseIndex(universe.0.checked_add(1).expect("implied bounds universe overflow"));
     let mut opener = OpenRegions { universe };
-    let mut sub = ImpliedOutlives { tcx, prog, parent_regions: Some((universe, count)), unknown: false, facts: HashSet::default(), visited: HashSet::default() };
+    let mut sub = ImpliedOutlives { tcx, prog, parent_regions: Some((universe, count)), unknown: false, facts: HashSet::default(), visited: SmallMap::new() };
     for &a in tys.list(tr.trait_ref.args) {
         if let GenericArg::Type(t) = a { sub.fold_ty(tys, opener.fold_ty(tys, t, 0), 0); }
     }
     if sub.unknown { return false; }
-    let mut sup = ImpliedOutlives { tcx, prog, parent_regions: None, unknown: false, facts: HashSet::default(), visited: HashSet::default() };
+    let mut sup = ImpliedOutlives { tcx, prog, parent_regions: None, unknown: false, facts: HashSet::default(), visited: SmallMap::new() };
     clause_args_any(tys, clause, |a| {
         if let GenericArg::Type(t) = a { sup.fold_ty(tys, opener.fold_ty(tys, t, 0), 0); }
         false
@@ -234,7 +234,7 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
     close_outlives(&mut sub.facts);
     close_outlives(&mut sup.facts);
     let relevant = |r| match tys.region_kind(r) {
-        RegionKind::RePlaceholder { universe: u, var } if u == universe => mentioned.contains(&var),
+        RegionKind::RePlaceholder { universe: u, var } if u == universe => mentioned.get(var).is_some(),
         RegionKind::ReBound(..) => false,
         _ => true,
     };

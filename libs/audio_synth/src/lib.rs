@@ -33,6 +33,8 @@
 //!
 //! Nothing in the render path allocates, locks or does I/O.
 
+#![cfg_attr(relax, relax(hot))]
+
 pub mod acoustics;
 pub mod bus;
 #[cfg(feature = "instruments")]

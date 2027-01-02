@@ -5,6 +5,7 @@
 //! - [`file_name`]: what a file or folder name can't be on Windows.
 //! - [`netif`]: this machine's IPv4 interfaces and gateway candidates.
 //! - TCP connection racing with cancellation on Linux and Apple platforms.
+//! - [`reactor`]: one thread that waits for all watched sockets of the process.
 //! - [`udp`]: a UDP socket bound with address and port reuse, so several
 //!   processes on one machine can listen for the same LAN beacons.
 //! - [`process_end`]: how a process ends: its own exit work, the stdio
@@ -24,6 +25,8 @@ pub mod once;
 #[cfg(unix)]
 mod poll;
 pub mod process_end;
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", windows))]
+pub mod reactor;
 pub mod sha256;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub mod tcp;

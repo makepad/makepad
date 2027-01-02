@@ -143,7 +143,7 @@ impl RadiancePyramid {
             let target = &sets[write][k];
             let target_size = dvec2(sizes[k][0] as f64, sizes[k][1] as f64);
             level.draw.draw_vars.set_texture(0, source);
-            level.draw.draw_vars.set_uniform(cx.cx, live_id!(u_down), &[
+            level.draw.draw_vars.set_uniform(cx.cx, id!(u_down), &[
                 1.0 / source_size[0] as f32, 1.0 / source_size[1] as f32, if k == 0 { 1.0 } else { 0.0 }, 0.0,
             ]);
             level.pass.set_size(cx, target_size);

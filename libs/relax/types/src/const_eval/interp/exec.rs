@@ -1,7 +1,7 @@
 // ported from N:rustc_const_eval/src/interpret/{step.rs,call.rs,operator.rs,cast.rs,discriminant.rs,intrinsics.rs} @8d1a764
 //! Statements, rvalues and terminators.
 use super::*;
-use crate::mir::{AggregateKind, AssertKind, BinOp, CastKind, PointerCoercion, UnOp};
+use crate::mir::{AggregateKind, AssertKind, AssertTerm, BinOp, CallTerm, CastKind, DropTerm, PointerCoercion, UnOp};
 
 impl Interp<'_> {
     /// Runs the frames above `depth` to their returns. The top frame's body is held once while
@@ -14,12 +14,12 @@ impl Interp<'_> {
                 let (block, mut stmt) = { let f = self.frames.last().unwrap(); (f.block, f.stmt) };
                 let bb = &body.basic_blocks[block.0 as usize];
                 while stmt < bb.statements.len() {
-                    self.statement(&bb.statements[stmt].kind)?;
+                    self.statement(&body.arena, &bb.statements[stmt].kind)?;
                     stmt += 1;
                     self.frames.last_mut().unwrap().stmt = stmt;
                 }
                 let Some(t) = &bb.terminator else { return unsupported("unterminated block") };
-                self.terminator(&t.kind)?;
+                self.terminator(&body.arena, &t.kind)?;
                 if self.frames.len() <= depth || !Rc::ptr_eq(&self.frames.last().unwrap().body, &body) { break; }
             }
         }
@@ -35,18 +35,18 @@ impl Interp<'_> {
 
     fn goto(&mut self, b: BasicBlock) { let f = self.frames.last_mut().unwrap(); f.block = b; f.stmt = 0; }
 
-    fn statement(&mut self, s: &StatementKind) -> R<()> {
+    fn statement(&mut self, arena: &MirArena, s: &StatementKind) -> R<()> {
         match s {
             StatementKind::Assign(place, rv) => {
-                let dest = self.eval_place(place)?;
-                self.rvalue(dest, rv)?;
+                let dest = self.eval_place(arena, place)?;
+                self.rvalue(arena, dest, &arena[*rv])?;
                 // const_eval machine.rs enforce_validity: an assignment of an uninhabited type is validated (and fails)
                 // (a scalar or a pointer is inhabited: no layout to ask for)
                 let scalar = matches!(self.tcx.tys.kind(dest.ty), TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Char | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..));
                 if !scalar && self.layout(dest.ty)?.uninhabited { self.validate_assigned(dest)?; }
                 Ok(())
             }
-            StatementKind::SetDiscriminant { place, variant_index } => { let p = self.eval_place(place)?; self.write_discriminant(p, variant_index.0) }
+            StatementKind::SetDiscriminant { place, variant_index } => { let p = self.eval_place(arena, place)?; self.write_discriminant(p, variant_index.0) }
             StatementKind::StorageLive(l) => {
                 let ty = self.frames.last().unwrap().body.local_decls.ty(*l);
                 let (size, align) = self.size_align(ty)?;
@@ -60,9 +60,10 @@ impl Interp<'_> {
                 Ok(())
             }
             StatementKind::Intrinsic(i) => match i {
-                mir::NonDivergingIntrinsic::Assume(op) => { let (v, _) = self.eval_operand(op)?; if !self.bool_of(&v)? { return ub("`assume` called with `false`"); } Ok(()) }
-                mir::NonDivergingIntrinsic::CopyNonOverlapping { src, dst, count } => {
-                    let (s, st) = self.eval_operand(src)?; let (d, _) = self.eval_operand(dst)?; let (n, _) = self.eval_operand(count)?;
+                mir::NonDivergingIntrinsic::Assume(op) => { let (v, _) = self.eval_operand(arena, op)?; if !self.bool_of(&v)? { return ub("`assume` called with `false`"); } Ok(()) }
+                mir::NonDivergingIntrinsic::CopyNonOverlapping(id) => {
+                    let mir::CopyNonOverlapping { src, dst, count } = &arena[*id];
+                    let (s, st) = self.eval_operand(arena, src)?; let (d, _) = self.eval_operand(arena, dst)?; let (n, _) = self.eval_operand(arena, count)?;
                     let elem = match self.tcx.tys.kind(st) { TyKind::Ptr(_, t) => *t, _ => return unsupported("copy pointee") };
                     self.copy(self.ptr_of(&s, 0)?, self.ptr_of(&d, 0)?, elem, self.int_of(&n)? as u64, true)
                 }
@@ -86,18 +87,18 @@ impl Interp<'_> {
         self.write(dst, &v, align)
     }
 
-    fn rvalue(&mut self, dest: MPlace, rv: &Rvalue) -> R<()> {
+    fn rvalue(&mut self, arena: &MirArena, dest: MPlace, rv: &Rvalue) -> R<()> {
         let tys = &self.tcx.tys;
         let v = match rv {
             Rvalue::Use(op) | Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::MutToConstPointer | PointerCoercion::ArrayToPointer, _), op, _) => {
-                let (v, ty) = self.eval_operand(op)?;
+                let (v, ty) = self.eval_operand(arena, op)?;
                 if let Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ArrayToPointer, _), ..) = rv { let _ = ty; }
                 v
             }
-            Rvalue::CopyForDeref(p) => { let p = self.eval_place(p)?; self.read_place(p)? }
+            Rvalue::CopyForDeref(p) => { let p = self.eval_place(arena, p)?; self.read_place(p)? }
             Rvalue::Repeat(op, n) => {
-                let (v, _) = self.eval_operand(op)?;
-                let n = match n { Const::Ty(_, c) => c.try_to_target_usize(tys), Const::Val(ConstValue::Scalar(mir::Scalar::Int { bits, .. }), _) => Some(*bits as u64), _ => None };
+                let (v, _) = self.eval_operand(arena, op)?;
+                let n = match &arena[*n] { Const::Ty(_, c) => c.try_to_target_usize(tys), Const::Val(ConstValue::Scalar(mir::Scalar::Int(int)), _) => Some(int.bits() as u64), _ => None };
                 let Some(n) = n else { return unsupported("repeat count") };
                 if v.size() == 0 { Alloc::new(0, 1, Kind::Stack) } else {
                 if v.size().saturating_mul(n) > 1 << 28 { return unsupported("huge repeat"); }
@@ -106,21 +107,21 @@ impl Interp<'_> {
                 out }
             }
             Rvalue::Ref(_, kind, place) => {
-                let p = self.eval_place(place)?;
+                let p = self.eval_place(arena, place)?;
                 let shared = matches!(kind, mir::BorrowKind::Shared) && self.is_freeze(p.ty);
                 let ptr = Ptr { prov: p.ptr.prov.map(|pr| Prov { shared: pr.shared || shared, ..pr }), off: p.ptr.off };
                 // (a reference must point to a live allocation; validity of the final value checks the rest)
                 self.check_bounds(ptr, 0, 1)?;
                 self.ptr_val(ptr, p.meta)
             }
-            Rvalue::RawPtr(_, place) => { let p = self.eval_place(place)?; self.ptr_val(p.ptr, p.meta) }
-            Rvalue::Cast(kind, op, to) => { let (v, from) = self.eval_operand(op)?; self.cast(*kind, v, from, *to)? }
+            Rvalue::RawPtr(_, place) => { let p = self.eval_place(arena, place)?; self.ptr_val(p.ptr, p.meta) }
+            Rvalue::Cast(kind, op, to) => { let (v, from) = self.eval_operand(arena, op)?; self.cast(*kind, v, from, *to)? }
             Rvalue::BinaryOp(op, ab) => {
-                let (a, at) = self.eval_operand(&ab.0)?; let (b, bt) = self.eval_operand(&ab.1)?;
+                let (a, at) = self.eval_operand(arena, &ab.0)?; let (b, bt) = self.eval_operand(arena, &ab.1)?;
                 self.binop(*op, &a, at, &b, bt, dest.ty)?
             }
             Rvalue::UnaryOp(op, o) => {
-                let (v, t) = self.eval_operand(o)?;
+                let (v, t) = self.eval_operand(arena, o)?;
                 match op {
                     UnOp::Not if matches!(tys.kind(t), TyKind::Bool) => val_bytes(!self.bool_of(&v)? as u128, 1),
                     UnOp::Not => { let Some((s, _)) = self.int_ty(t) else { return unsupported("not") }; val_bytes(!self.int_of(&v)? & mask(s), s) }
@@ -135,12 +136,12 @@ impl Interp<'_> {
                 }
             }
             Rvalue::Discriminant(place) => {
-                let p = self.eval_place(place)?;
+                let p = self.eval_place(arena, place)?;
                 let d = self.read_discriminant(p)?;
                 let (size, _) = self.size_align(dest.ty)?;
                 val_bytes(d & mask(size), size)
             }
-            Rvalue::Aggregate(kind, ops) => return self.aggregate(dest, kind, ops),
+            Rvalue::Aggregate(kind, ops) => return self.aggregate(arena, dest, &arena[*kind], &arena[*ops]),
             Rvalue::ThreadLocalRef(_) => return ub("cannot access thread local static"),
         };
         self.write_val(dest, &v)
@@ -164,12 +165,12 @@ impl Interp<'_> {
         }
     }
 
-    fn aggregate(&mut self, dest: MPlace, kind: &AggregateKind, ops: &[Operand]) -> R<()> {
+    fn aggregate(&mut self, arena: &MirArena, dest: MPlace, kind: &AggregateKind, ops: &[Operand]) -> R<()> {
         match kind {
             AggregateKind::Array(e) => {
                 let (size, _) = self.size_align(*e)?;
                 for (i, op) in ops.iter().enumerate() {
-                    let (v, _) = self.eval_operand(op)?;
+                    let (v, _) = self.eval_operand(arena, op)?;
                     self.write_val(MPlace { ptr: Ptr { off: dest.ptr.off + i as u64 * size, ..dest.ptr }, meta: None, ty: *e, variant: None, packed: dest.packed }, &v)?;
                 }
                 Ok(())
@@ -179,7 +180,7 @@ impl Interp<'_> {
                 let l = self.layout(dest.ty)?;
                 let is_enum = matches!(self.tcx.tys.kind(dest.ty), TyKind::Adt(d, ..) if self.tcx.adts.get(d).is_some_and(|a| a.is_enum));
                 for (i, op) in ops.iter().enumerate() {
-                    let (v, t) = self.eval_operand(op)?;
+                    let (v, t) = self.eval_operand(arena, op)?;
                     let fi = active.map_or(i, |f| f.0 as usize);
                     let offs = if is_enum { &l.variant_fields[variant.unwrap() as usize] } else { &l.fields };
                     // (a union's fields all start at 0)
@@ -192,7 +193,7 @@ impl Interp<'_> {
                 Ok(())
             }
             AggregateKind::RawPtr(_, _) => {
-                let (p, _) = self.eval_operand(&ops[0])?; let (m, _) = self.eval_operand(&ops[1])?;
+                let (p, _) = self.eval_operand(arena, &ops[0])?; let (m, _) = self.eval_operand(arena, &ops[1])?;
                 let ptr = self.ptr_of(&p, 0)?;
                 let meta = if m.size() == 0 { None } else { Some(self.int_of(&m)? as u64) };
                 let v = self.ptr_val(ptr, meta);
@@ -293,7 +294,7 @@ impl Interp<'_> {
             CastKind::PointerWithExposedProvenance => { let x = self.int_of(&v)?; Ok(self.ptr_val(Ptr { prov: None, off: x as u64 }, None)) }
             CastKind::PointerCoercion(PointerCoercion::Unsize, _) => {
                 let (TyKind::Ref(_, a, _) | TyKind::Ptr(_, a), TyKind::Ref(_, b, _) | TyKind::Ptr(_, b)) = (tys.kind(from).clone(), tys.kind(to).clone()) else { return unsupported("unsize of a smart pointer") };
-                match (tys.kind(a), tys.kind(b)) {
+                match (tys.kind(self.normal(a)?), tys.kind(b)) {
                     (TyKind::Array(_, n), TyKind::Slice(_)) => {
                         let Some(n) = n.try_to_target_usize(tys) else { return unsupported("array length") };
                         let p = self.ptr_of(&v, 0)?;
@@ -303,8 +304,8 @@ impl Interp<'_> {
                 }
             }
             CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _) => {
-                let TyKind::FnDef(d, ..) = tys.kind(from) else { return unsupported("reify") };
-                let mut a = Alloc::new(0, 1, Kind::Function(*d)); a.mutable = false;
+                if !matches!(tys.kind(from), TyKind::FnDef(..)) { return unsupported("reify"); }
+                let mut a = Alloc::new(0, 1, Kind::Function(from)); a.mutable = false;
                 let a = self.alloc(a);
                 Ok(self.ptr_val(Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, None))
             }
@@ -448,43 +449,46 @@ impl Interp<'_> {
 
     // ---- terminators (step.rs, call.rs)
 
-    fn terminator(&mut self, t: &TerminatorKind) -> R<()> {
+    fn terminator(&mut self, arena: &MirArena, t: &TerminatorKind) -> R<()> {
         match t {
             TerminatorKind::Goto { target } => { self.goto(*target); Ok(()) }
             TerminatorKind::FalseEdge { real_target, .. } | TerminatorKind::FalseUnwind { real_target, .. } => { self.goto(*real_target); Ok(()) }
             TerminatorKind::SwitchInt { discr, targets } => {
-                let (v, t) = self.eval_operand(discr)?;
+                let targets = arena[*targets];
+                let (v, t) = self.eval_operand(arena, discr)?;
                 let x = if matches!(self.tcx.tys.kind(t), TyKind::Bool) { self.bool_of(&v)? as u128 } else { self.int_of(&v)? };
-                let to = targets.values.iter().position(|&c| c == x).map_or(targets.otherwise, |i| targets.targets[i]);
+                let to = arena[targets.values].iter().position(|&c| c == x).map_or(targets.otherwise, |i| arena[targets.targets][i]);
                 self.goto(to);
                 Ok(())
             }
             TerminatorKind::Return => self.pop_frame(),
             TerminatorKind::Unreachable => ub("entering unreachable code"),
-            TerminatorKind::Assert { cond, expected, msg, target, .. } => {
-                let (v, _) = self.eval_operand(cond)?;
+            TerminatorKind::Assert(id) => {
+                let AssertTerm { cond, expected, msg, target, .. } = &arena[*id];
+                let (v, _) = self.eval_operand(arena, cond)?;
                 if self.bool_of(&v)? == *expected { self.goto(*target); return Ok(()); }
                 // (rustc builds its std without overflow checks: an overflow assert of a Relax std fn
                 // is not one rustc's MIR has)
                 if matches!(msg, AssertKind::Overflow(..) | AssertKind::OverflowNeg(_)) && self.in_std_fn() { self.goto(*target); return Ok(()); }
-                ub(self.assert_message(msg)?)
+                ub(self.assert_message(arena, msg)?)
             }
-            TerminatorKind::Drop { place, target, .. } => {
-                let p = self.eval_place(place)?;
+            TerminatorKind::Drop(id) => {
+                let DropTerm { place, target, .. } = &arena[*id];
+                let p = self.eval_place(arena, place)?;
                 let env = crate::tcx::TypingEnv::fully_monomorphized(self.prog);
                 if self.tcx.needs_drop(self.prog, env, p.ty) { return unsupported("drop glue"); }
                 self.goto(*target);
                 Ok(())
             }
-            TerminatorKind::Call { func, args, destination, target, .. } => self.call(func, args, destination, *target),
+            TerminatorKind::Call(id) => self.call(arena, &arena[*id]),
             _ => unsupported("terminator"),
         }
     }
 
-    fn assert_message(&mut self, msg: &AssertKind) -> R<String> {
+    fn assert_message(&mut self, arena: &MirArena, msg: &AssertKind) -> R<String> {
         let tys = &self.tcx.tys;
         let show = |it: &mut Self, op: &Operand| -> R<String> {
-            let (v, t) = it.eval_operand(op)?;
+            let (v, t) = it.eval_operand(arena, op)?;
             let x = it.int_of(&v)?;
             let (s, signed) = it.int_ty(t).unwrap_or((8, false));
             let name = crate::typeck::ty_to_string(false, it.prog, it.tcx, t);
@@ -507,7 +511,7 @@ impl Interp<'_> {
             AssertKind::DivisionByZero(a) => format!("attempt to divide `{}` by zero", show(self, a)?),
             AssertKind::RemainderByZero(a) => format!("attempt to calculate the remainder of `{}` with a divisor of zero", show(self, a)?),
             AssertKind::BoundsCheck { len, index } => {
-                let (l, _) = self.eval_operand(len)?; let (i, _) = self.eval_operand(index)?;
+                let (l, _) = self.eval_operand(arena, len)?; let (i, _) = self.eval_operand(arena, index)?;
                 format!("index out of bounds: the length is {} but the index is {}", self.int_of(&l)?, self.int_of(&i)?)
             }
             AssertKind::MisalignedPointerDereference { .. } => "misaligned pointer dereference".into(),
@@ -516,18 +520,19 @@ impl Interp<'_> {
         })
     }
 
-    fn call(&mut self, func: &Operand, args: &[Operand], destination: &Place, target: Option<BasicBlock>) -> R<()> {
-        let (_, fty) = self.eval_operand(func)?;
+    fn call(&mut self, arena: &MirArena, term: &CallTerm) -> R<()> {
+        let CallTerm { func, args, destination, target, .. } = term;
+        let (_, fty) = self.eval_operand(arena, func)?;
         let TyKind::FnDef(d, fargs, _) = self.tcx.tys.kind(fty).clone() else { return unsupported("call through a pointer") };
         let fargs: Vec<TyId> = self.tcx.tys.list(fargs).to_vec();
         let mut vals = Vec::new();
         let mut tys = Vec::new();
-        for a in args { let (v, t) = self.eval_operand(a)?; vals.push(v); tys.push(t); }
-        let dest = self.eval_place(destination)?;
+        for a in &arena[*args] { let (v, t) = self.eval_operand(arena, a)?; vals.push(v); tys.push(t); }
+        let dest = self.eval_place(arena, destination)?;
         let path = self.prog.def_path(d);
         if path.contains("intrinsic_decls::") || path.starts_with("core::intrinsics::") {
             self.intrinsic(self.prog.name(d).to_string(), &fargs, &vals, &tys, dest)?;
-            match target { Some(t) => { self.goto(t); return Ok(()); } None => return ub("entering unreachable code") }
+            match target { Some(t) => { self.goto(*t); return Ok(()); } None => return ub("entering unreachable code") }
         }
         // machine.rs hook_special_const_fn: a panic ends the evaluation with its message
         let lang = &self.tcx.lang_items;
@@ -541,7 +546,7 @@ impl Interp<'_> {
         if !matches!(self.prog.def(callee).kind, DefKind::Fn | DefKind::AssocFn) { return unsupported("call of a non-fn"); }
         let body = self.body_of(callee, &cargs)?;
         if body.arg_count as usize != vals.len() || body.spread_arg.is_some() { return unsupported("call arity"); }
-        self.push_frame(body, vals, Some((dest, target)))
+        self.push_frame(body, vals, Some((dest, *target)))
     }
 
     /// core's const_panic_fmt, which rustc's hook calls for panic_fmt: `fmt.as_str()` (Relax's std's
@@ -673,6 +678,49 @@ impl Interp<'_> {
                 let (s, d) = (self.ptr_of(&vals[0], 0)?, self.ptr_of(&vals[1], 0)?);
                 let n = self.int_of(&vals[2])? as u64;
                 return self.copy(s, d, elem, n, name == "copy_nonoverlapping");
+            }
+            // intrinsics.rs write_bytes_intrinsic
+            "write_bytes" => {
+                let (size, align) = self.size_align(t0.unwrap())?;
+                let p = self.ptr_of(&vals[0], 0)?;
+                let b = self.int_of(&vals[1])? as u8;
+                let Some(len) = self.int_of(&vals[2])?.checked_mul(size as u128).and_then(|n| u64::try_from(n).ok()) else { return ub("overflow computing total size of `write_bytes`") };
+                self.check_bounds(p, len, align)?;
+                let mut v = Alloc::new(len, 1, Kind::Stack);
+                v.bytes.fill(b);
+                v.init.fill(true);
+                return self.write(p, &v, align);
+            }
+            "zeroed" => {
+                let layout = self.layout(dest.ty)?;
+                let mut v = Alloc::new(layout.size as u64, 1, Kind::Stack);
+                v.init.fill(true);
+                self.write_val(dest, &v)?;
+                if layout.uninhabited { self.validate_assigned(dest)?; }
+                return Ok(());
+            }
+            "null_mut" => val_bytes(0, ps),
+            "black_box" | "str_as_bytes" | "from_bits_f32" | "from_bits_f64" | "to_bits_f32" | "to_bits_f64" => vals[0].clone(),
+            "needs_drop" => {
+                let env = crate::tcx::TypingEnv::fully_monomorphized(self.prog);
+                val_bytes(self.tcx.needs_drop(self.prog, env, t0.unwrap()) as u128, 1)
+            }
+            "ctpop" | "ctlz" | "cttz" | "bswap" | "bitreverse" => {
+                let Some((size, _)) = self.int_ty(tys[0]) else { return unsupported("bit operation") };
+                let (x, bits) = (self.int_of(&vals[0])?, size as u32 * 8);
+                match name.as_str() {
+                    "ctpop" => val_bytes(x.count_ones() as u128, 4),
+                    "ctlz" => val_bytes((x.leading_zeros() - (128 - bits)) as u128, 4),
+                    "cttz" => val_bytes(x.trailing_zeros().min(bits) as u128, 4),
+                    "bswap" => val_bytes(x.swap_bytes() >> (128 - bits), size),
+                    _ => val_bytes(x.reverse_bits() >> (128 - bits), size),
+                }
+            }
+            "mul_hi" => {
+                let Some((size @ ..=8, signed)) = self.int_ty(tys[0]) else { return unsupported("mul_hi") };
+                let (a, b, bits) = (self.int_of(&vals[0])?, self.int_of(&vals[1])?, size as u32 * 8);
+                let wide = |x: u128| if signed { ((x << (128 - bits)) as i128 >> (128 - bits)) as u128 } else { x };
+                val_bytes((wide(a).wrapping_mul(wide(b)) >> bits) & (u128::MAX >> (128 - bits)), size)
             }
             "offset" | "ptr_add" | "ptr_add_mut" | "arith_offset" | "ptr_sub" => {
                 let elem = match self.tcx.tys.kind(tys[0]) { TyKind::Ptr(_, t) => *t, _ => return unsupported("offset pointee") };

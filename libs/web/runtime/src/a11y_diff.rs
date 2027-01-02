@@ -4,6 +4,7 @@
 
 use crate::a11y::json_escape;
 use crate::session::PageSession;
+use makepad_compact_str::CompactStr;
 use makepad_web_types::{
     AiSecurityNotice, Point, Rect, TextMeasurer, WebA11yDiff, WebA11yFilter, WebA11yNode,
     WebA11yNodeDelta, WebA11yOptionSummary, WebA11yRemoved, WebA11yRole, WebA11ySnapshot, WebA11yStates, WebA11yToggle,
@@ -21,11 +22,11 @@ fn redact_value(node: &WebA11yNode) -> &str {
     }
 }
 
-fn selected_option_summary(node: &WebA11yNode) -> Option<String> {
+fn selected_option_summary(node: &WebA11yNode) -> Option<CompactStr> {
     node.options
         .iter()
         .find(|o| o.selected)
-        .map(|o| format!("{}:{}", o.value, o.label))
+        .map(|o| format_args!("{}:{}", o.value, o.label).into())
 }
 
 fn format_rect_short(r: Rect) -> String {
@@ -128,27 +129,27 @@ pub fn compute_diff(prev: Option<&WebA11ySnapshot>, next: &WebA11ySnapshot) -> W
     let mut unchanged_count = 0usize;
 
     for (old, cur) in common {
-        let mut fields: Vec<(String, String, String)> = Vec::new();
+        let mut fields: Vec<(CompactStr, CompactStr, CompactStr)> = Vec::new();
         if old.role != cur.role {
             fields.push((
-                "role".to_string(),
-                old.role.as_str().to_string(),
-                cur.role.as_str().to_string(),
+                "role".into(),
+                old.role.as_str().into(),
+                cur.role.as_str().into(),
             ));
         }
         if old.name != cur.name {
-            fields.push(("name".to_string(), old.name.clone(), cur.name.clone()));
+            fields.push(("name".into(), old.name.clone(), cur.name.clone()));
         }
         let old_val = redact_value(old);
         let cur_val = redact_value(cur);
         if old_val != cur_val {
-            fields.push(("val".to_string(), old_val.to_string(), cur_val.to_string()));
+            fields.push(("val".into(), old_val.into(), cur_val.into()));
         }
         if old.toggle != cur.toggle {
             fields.push((
-                "toggle".to_string(),
-                old.toggle.as_str().to_string(),
-                cur.toggle.as_str().to_string(),
+                "toggle".into(),
+                old.toggle.as_str().into(),
+                cur.toggle.as_str().into(),
             ));
         }
         if old.states != cur.states {
@@ -160,18 +161,18 @@ pub fn compute_diff(prev: Option<&WebA11ySnapshot>, next: &WebA11ySnapshot) -> W
                 || old.states.contains(WebA11yStates::CLICKABLE)
                     != cur.states.contains(WebA11yStates::CLICKABLE)
             {
-                fields.push(("states".to_string(), old_s, cur_s));
+                fields.push(("states".into(), old_s.into(), cur_s.into()));
             }
         }
         if old.description != cur.description {
             fields.push((
-                "desc".to_string(),
+                "desc".into(),
                 old.description.clone(),
                 cur.description.clone(),
             ));
         }
         if old.href != cur.href {
-            fields.push(("href".to_string(), old.href.clone(), cur.href.clone()));
+            fields.push(("href".into(), old.href.clone(), cur.href.clone()));
         }
         let range_changed = match (old.range, cur.range) {
             (Some(a), Some(b)) => (a.now - b.now).abs() >= 1e-6,
@@ -180,16 +181,16 @@ pub fn compute_diff(prev: Option<&WebA11ySnapshot>, next: &WebA11ySnapshot) -> W
         };
         if range_changed {
             fields.push((
-                "range".to_string(),
-                old.range.map_or_else(String::new, |r| r.now.to_string()),
-                cur.range.map_or_else(String::new, |r| r.now.to_string()),
+                "range".into(),
+                old.range.map_or_else(CompactStr::new, |r| format_args!("{}", r.now).into()),
+                cur.range.map_or_else(CompactStr::new, |r| format_args!("{}", r.now).into()),
             ));
         }
         let old_sel = selected_option_summary(old);
         let cur_sel = selected_option_summary(cur);
         if old_sel != cur_sel {
             fields.push((
-                "selected".to_string(),
+                "selected".into(),
                 old_sel.unwrap_or_default(),
                 cur_sel.unwrap_or_default(),
             ));
@@ -210,9 +211,9 @@ pub fn compute_diff(prev: Option<&WebA11ySnapshot>, next: &WebA11ySnapshot) -> W
                 .is_some_and(|&count| count >= 2);
         if resized || (moved && !is_uniform_reflow) {
             fields.push((
-                "bounds".to_string(),
-                format_rect_short(old.bounds),
-                format_rect_short(cur.bounds),
+                "bounds".into(),
+                format_rect_short(old.bounds).into(),
+                format_rect_short(cur.bounds).into(),
             ));
         }
 

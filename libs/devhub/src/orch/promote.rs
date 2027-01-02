@@ -262,7 +262,8 @@ fn check_leg(label: String, needs: &str, rev: &str, cmd: &[&str]) -> (String, Ve
 
 fn private_check(tip: &str) -> Result<(), String> {
     let rev = format!("{PREP_BRANCH}@{tip}");
-    run_jobs(&[check_leg("private check".into(), "os=linux", &rev, &["sh", "tools/private_check/scan.sh", "tree"])], &[])
+    // The scan reads Git's index, so it still needs a checkout on either architecture.
+    run_jobs(&[check_leg("private check".into(), "os=linux,arch=any,checkout=1", &rev, &["sh", "tools/private_check/scan.sh", "tree"])], &[])
 }
 
 fn validate(set: &[(usize, String)], plan: &Plan) -> Result<(), String> {

@@ -259,3 +259,90 @@ fn draw_across_growth_and_shrink(host: bool) -> bool {
     d.assert_drawn(&back, &shot, "after the atlas shrank");
     true
 }
+
+/// How long a read may take before the test calls it stuck.
+const STUCK: Duration = Duration::from_secs(20);
+
+/// A session with the emoji font open and nothing drawn.
+fn glyph_session(hal: &std::sync::Arc<Hal>) -> Option<Device> {
+    let info = hal.open(&OpenReq { backend: backend_id::METAL, flags: open_flags::OFFSCREEN_WINDOWS, dpi_hint: 1.0, ..Default::default() });
+    if info.backend != backend_id::METAL {
+        return None;
+    }
+    let sid = info.session;
+    let mut d = Device { hal: hal.clone(), sid, store: EventStore::new(sid, 512, 1 << 24), w: CmdWriter::new(sid), seen: Seen::default(), frame: 0 };
+    d.w.open_font(1, 0, &[], FontSource::Path(EMOJI));
+    d.submit();
+    Some(d)
+}
+
+/// A window frame that only clears to `red`.
+fn clear_window(hal: &Hal, sid: u32, frame: u64, red: u8) {
+    let mut w = CmdWriter::new(sid);
+    if frame == 1 {
+        w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 32.0, 32.0], false);
+    }
+    w.frame_begin(frame, FrameMeta::default());
+    w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, load: [pass_load::CLEAR; 5], clear: [[red as f32 / 255.0, 0.0, 0.0, 1.0]; 4], viewport: [0.0, 0.0, 32.0, 32.0], dpi: 1.0, ..Default::default() });
+    w.frame_end(WIN, target::WINDOW);
+    hal.submit(&w.buf());
+}
+
+/// `f` on a thread of its own, or None when it is stuck.
+fn unless_stuck<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(STUCK).ok()
+}
+
+/// A pump that uploads finished glyphs leaves the shared command buffer open, with its place in
+/// the queue taken, for the next submit. A host's window read and a frame completion queue
+/// behind it, and must end though nobody submits again.
+#[test]
+fn window_reads_and_completions_end_behind_another_sessions_open_upload() {
+    let hal = Hal::new();
+    let Some(mut glyphs) = glyph_session(&hal) else { return eprintln!("SKIP: no Metal device") };
+    let sid = hal.open(&OpenReq { backend: backend_id::METAL, flags: open_flags::OFFSCREEN_WINDOWS, dpi_hint: 1.0, ..Default::default() }).session;
+    clear_window(&hal, sid, 1, 200);
+    let emoji = emoji_ids(2);
+
+    glyphs.request(&emoji[..1]);
+    let reader = hal.clone();
+    let shot = unless_stuck(move || reader.window_pixels(sid, None)).expect("the read waits behind the open upload").expect("window pixels");
+    assert_eq!((shot.w, shot.h, &shot.rgba[..4]), (32, 32, &[200, 0, 0, 255][..]));
+
+    glyphs.request(&emoji[1..]);
+    let completion = hal.frame_completion(sid).unwrap();
+    assert!(matches!(completion.wait(STUCK), Some(Ok(_))), "the completion waits behind the open upload");
+}
+
+/// Two hosts draw and read their windows while a third session's glyphs keep arriving.
+#[test]
+fn concurrent_window_reads_show_their_own_frames() {
+    let hal = Hal::new();
+    let Some(mut glyphs) = glyph_session(&hal) else { return eprintln!("SKIP: no Metal device") };
+    let (tx, rx) = std::sync::mpsc::channel();
+    for host in 0..2u8 {
+        let (hal, tx) = (hal.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let sid = hal.open(&OpenReq { backend: backend_id::METAL, flags: open_flags::OFFSCREEN_WINDOWS, dpi_hint: 1.0, ..Default::default() }).session;
+            for frame in 1..=100u8 {
+                let red = frame + host * 100;
+                clear_window(&hal, sid, frame as u64, red);
+                // the first read may follow its own frame's submit: the later ones meet the uploads
+                for _ in 0..3 {
+                    let shot = hal.window_pixels(sid, None).expect("window pixels");
+                    assert_eq!(shot.rgba[..4], [red, 0, 0, 255], "host {host}, frame {frame}");
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+    drop(tx);
+    for glyph in emoji_ids(60) {
+        glyphs.request(&[glyph]);
+    }
+    for _ in 0..2 {
+        rx.recv_timeout(STUCK).expect("a host's reads are stuck or failed");
+    }
+}

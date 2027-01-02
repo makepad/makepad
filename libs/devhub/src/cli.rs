@@ -19,16 +19,16 @@ const HELP: &str = "makepad devhub (or observe): the local devhub (start it with
 call $DH; a landing's CLI goes live when its rebuild finishes
   help [<command..>] | <command..> --help  that command's entry (`job result --help`); no words: all of them
   stream [--json] [--all]                 one line per event, live (--all: info lines too)
-  ls [machine]                            machines and their JITs, each with what it is up to
+  ls [machine]                            machines and their Relax apps, each with what it is up to
   hot [--json]                            hot failures / hot loads, causes and apps (24h and all time)
   inspect <machine>/<pid|app> [--read-only] <cmd...>
-                                          any inspect command on a JIT a devhub lease runs (master: every
+                                          any inspect command on a Relax app a devhub lease runs (master: every
                                           node); `call <service>.<tool> {json}` and `tools` are its AI tools.
-                                          A JIT no lease started (a person's app, the node's WM or AI hub) is
+                                          A Relax app no lease started (a person's app, the node's WM or AI hub) is
                                           refused, and --read-only reaches it with reads only (help status log
                                           grab gseq why-hung stacks session panics events tools)
   top <node>                              CPU, GPU, RAM, disk and the busiest processes of a node
-  log <node>/<pid|app> [n]                the tail of a JIT's log (its session log, or its launch log)
+  log <node>/<pid|app> [n]                the tail of a Relax app's log (its session log, or its launch log)
   reply <request-id> <status> <message>   answer an engine request (received working deployed declined note)
   inbox [--all] [--since <n>s|m|h]        what needs a look (master), newest first; --since: only entries
                                           seen in that window (by full time: a line shows its time of day only)
@@ -40,9 +40,9 @@ call $DH; a landing's CLI goes live when its rebuild finishes
                                           its drift against the master, then status, the system refresh and the apply;
                                           any other node is refused (its hub rolls itself through the self-update)
   cache [ls|clear] [--node <n>] [--app <package>] [--dir <run dir>] [--force]
-                                          the JIT cache (makepad run's compiled code): what a clear frees, or
+                                          the Relax cache (makepad run's compiled code): what a clear frees, or
                                           clear it (the next start is cold; --dir: that one cache); refused
-                                          while JITs run on it unless --force (they keep running). `ls` with
+                                          while Relax apps run on it unless --force (they keep running). `ls` with
                                           no --node adds a line per fleet machine, its dev store named
   reports [pull] [--dir <dir>]            new change reports from makepad.nl's admin inbox, kept as received in
                                           ~/.intake-quarantine/runner-reports/<id>/ (untrusted: unread until intake takes them)
@@ -228,7 +228,7 @@ fn render_machine(m: &crate::explorer::MachineRow, out: &mut String) {
         return;
     }
     let battery = m.battery.map_or(String::new(), |(level, charging)| format!("  battery {level}%{}", if charging { " charging" } else { "" }));
-    out.push_str(&format!("{}  {}  load {:.1}/{}  mem {}/{} GB free{battery}  {} JITs\n", m.name, m.os, m.load1, m.cpus, m.mem_avail_mb / 1024, m.mem_total_mb / 1024, m.jits.iter().filter(|j| j.jit).count()));
+    out.push_str(&format!("{}  {}  load {:.1}/{}  mem {}/{} GB free{battery}  {} Relax apps\n", m.name, m.os, m.load1, m.cpus, m.mem_avail_mb / 1024, m.mem_total_mb / 1024, m.jits.iter().filter(|j| j.jit).count()));
     if let Some(hub) = &m.ai_hub {
         out.push_str(&format!("  {}\n", hub.line()));
     }
@@ -410,7 +410,7 @@ pub(crate) fn leave_alone(jits: &[Whose], machine: &str, jit: &str, cmd: &[&str]
     }
     let named: Vec<&Whose> = jits.iter().filter(|j| j.pid.to_string() == jit || j.app == jit).collect();
     if named.is_empty() {
-        return Some(format!("{machine} runs no JIT `{jit}` (`devhub ls {machine}` lists them)"));
+        return Some(format!("{machine} runs no Relax app `{jit}` (`devhub ls {machine}` lists them)"));
     }
     let theirs: Vec<String> = named.iter().filter(|j| j.lease.is_empty()).map(|j| format!("{} {}", j.pid, j.app)).collect();
     if read_only || theirs.is_empty() {
@@ -468,7 +468,7 @@ pub(crate) fn unknown_thread_command(verb: &str, line: &str) -> bool {
 
 /// The inspect reply when the app has no such command. An empty or failed OS view is an error.
 pub(crate) fn native_thread_view(app: &str, verb: &str, view: Result<Vec<String>, String>) -> Vec<String> {
-    let mut out = vec![format!("({app} answers no {verb}: a native build, not a JIT; its threads as the OS sees them)")];
+    let mut out = vec![format!("({app} answers no {verb}: a native build, not a Relax app; its threads as the OS sees them)")];
     match view {
         Ok(lines) if !lines.is_empty() => out.extend(lines),
         Ok(_) => out.push(r#"{"err":"procview gave no lines"}"#.into()),
@@ -907,7 +907,7 @@ fn serve(args: &[&str]) -> i32 {
         match crate::trust::FleetTrust::load(name) {
             Ok(t) => Some(std::sync::Arc::new(t)),
             Err(e) => {
-                eprintln!("devhub: {e}: this machine's JITs only");
+                eprintln!("devhub: {e}: this machine's Relax apps only");
                 None
             }
         }
@@ -1222,6 +1222,9 @@ fn bucket(c: &Client, args: &[&str]) -> i32 {
                 println!("    {unit}{named} full output: {path}");
             }
         }
+        // the JIT legs' steps held back by the known-red list, each with its reason
+        let held = text(&v, "summary");
+        if text(&v, "bucket") == crate::bucket::JITLEGS && !held.is_empty() { println!("    {held}"); }
         // its slowest part's slowest tests, and those at its highest look
         if let Some(said) = crate::bucket::slowest_tests(&v) { println!("    slowest tests: {said}"); }
     }
@@ -1816,7 +1819,7 @@ mod tests {
         assert!(why.contains("41 makepad-source-library") && !why.contains("42"), "{why}");
         assert!(leave_alone(&jits, "boxa", "makepad-app-wm", &["click"], false).is_some(), "the node's own WM");
         let why = leave_alone(&jits, "boxa", "9", &["status"], false).expect("no such JIT");
-        assert!(why.contains("runs no JIT `9`") && why.contains("devhub ls boxa"), "{why}");
+        assert!(why.contains("runs no Relax app `9`") && why.contains("devhub ls boxa"), "{why}");
         // --read-only: reads reach a person's app, nothing else reaches any app
         for verb in ["grab", "log", "why-hung", "stacks", "tools"] {
             assert_eq!(leave_alone(&jits, "boxa", "41", &[verb], true), None, "{verb}");

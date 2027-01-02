@@ -190,11 +190,15 @@ macro_rules! shared {
             const MIN: usize = 1;
 
             fn write(&self, out: &mut Vec<u8>, dict: &mut Pack) -> Result<(), Error> {
-                if let Some(&id) = dict.$table.get(self) {
-                    index(id, out);
-                    return Ok(());
+                use std::collections::hash_map::Entry;
+                let len = dict.$table.len();
+                match dict.$table.entry(self.clone()) {
+                    Entry::Occupied(entry) => {
+                        index(*entry.get(), out);
+                        return Ok(());
+                    }
+                    Entry::Vacant(entry) => { entry.insert(next(len)?); }
                 }
-                dict.$table.insert(self.clone(), next(dict.$table.len())?);
                 out.push(0);
                 self.as_ref().write(out, dict)
             }

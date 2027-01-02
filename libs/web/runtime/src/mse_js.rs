@@ -9,12 +9,13 @@ use crate::html_media::mse_worker::{self, MirrorOp};
 use crate::html_media::{MediaSourceRecord, SourceBufferRecord, TrackOp};
 use crate::js_host::{accessor, arg, field, internal, method, own, prop, host_parts, with_host, HostClass, WebHost};
 use crate::media_codecs::{
-    decoding_info, is_valid_content_type, is_valid_rtp_content_type, probe_mime, ContainerKind, VideoConfig,
+    beyond_stereo_opus, decoding_info, is_valid_content_type, is_valid_rtp_content_type, probe_mime, ContainerKind, VideoConfig,
 };
 use crate::mse_engine::{
-    AppendMode, MediaSourceReadyState, MediaSourceState, PendingSbOp, SourceBufferState,
-    Reservation,
+    AppendInput, AppendMode, BufferFormat, CodedFrame, MediaSourceReadyState, MediaSourceState, PendingSbOp,
+    Reservation, SourceBufferState, TrackConfig,
 };
+use crate::webcodecs_media::{Chunk, Media};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_web_types::media::MediaCodecSupport;
@@ -311,7 +312,7 @@ fn mse_container(mime: &str, support: &MediaCodecSupport) -> Option<ContainerKin
 /// too, though `isTypeSupported` wants its codecs.
 fn buffer_container(mime: &str, support: &MediaCodecSupport) -> Option<ContainerKind> {
     let bare_webm = match mime.trim() {
-        t if t.eq_ignore_ascii_case("video/webm") => support.vp9.supported || support.av1.supported,
+        t if t.eq_ignore_ascii_case("video/webm") => support.vp8.supported || support.vp9.supported || support.av1.supported,
         t if t.eq_ignore_ascii_case("audio/webm") => support.opus || support.vorbis,
         _ => false,
     };
@@ -447,15 +448,61 @@ fn install_media_source(vm: &mut Vm, h: &WebHost) {
     event_handlers!(vm, proto, media_handler; "sourceopen", "sourceended", "sourceclose");
 }
 
+/// MSE accepts a byte stream type or one WebCodecs decoder configuration.
+fn buffer_format(cx: &mut JsContext, a: &[JsValue], method: &str) -> JsResult<Option<BufferFormat>> {
+    use crate::webcodecs_codecs::Kind;
+    use crate::webcodecs_js::{config, option};
+    use makepad_web_types::media::{VideoCodecConfig, VideoColorSpace};
+    let input = arg(a, 0);
+    // Keep MSE's DOMString conversion for primitive MIME values, including null.
+    if !input.is_object() {
+        let mime = required_string(cx, a, method)?;
+        if mime.is_empty() { return Err(cx.vm.type_error("MIME type cannot be empty")); }
+        let audio_only = mime.trim().get(..6).is_some_and(|p| p.eq_ignore_ascii_case("audio/"));
+        return with_host(cx, |_, h| Ok(buffer_container(&mime, &h.media_playback.codec_support)
+            .map(|container| BufferFormat::Stream { container, audio_only })));
+    }
+    let audio = option(cx, input, "audioConfig")?;
+    cx.root(audio);
+    let video = option(cx, input, "videoConfig")?;
+    let (raw, kind) = match (audio.is_undefined(), video.is_undefined()) {
+        (false, true) => (audio, Kind::AudioDec),
+        (true, false) => (video, Kind::VideoDec),
+        _ => return Err(cx.vm.type_error("Expected exactly one audioConfig or videoConfig")),
+    };
+    cx.root(raw);
+    let (cfg, _) = config(cx, raw, kind)?;
+    if !option(cx, raw, "encryptionScheme")?.is_undefined() { return Ok(None); }
+    let (vm, h) = host_parts(cx)?;
+    let support = &h.media_playback.codec_support;
+    let track = if kind.video() {
+        let (width, height) = (cfg.width as u32, cfg.height as u32);
+        let Some((codec, bit_depth)) = crate::media_codecs::chunk_video_codec(&cfg.codec, support, (width, height)) else {
+            return Ok(None);
+        };
+        TrackConfig::Video(VideoCodecConfig {
+            codec, width, height, bit_depth, orientation: Default::default(), color: VideoColorSpace::guess(width, height),
+            extra_data: std::sync::Arc::unwrap_or_clone(cfg.description), nal_length_size: 0,
+        })
+    } else {
+        if cfg.rate == 0 || cfg.channels == 0 { return Err(vm.type_error("Expected sampleRate and numberOfChannels")); }
+        if cfg.codec != "opus" || !support.opus || cfg.channels > 2 { return Ok(None); }
+        let header = &cfg.description;
+        if !header.is_empty() && (header.len() < 19 || !header.starts_with(b"OpusHead") || header[9] != cfg.channels as u8 || header[18] != 0) {
+            return Ok(None);
+        }
+        let (pre_skip, gain) = crate::mse_engine::parse_opus_head_meta(header, 0);
+        TrackConfig::opus(cfg.channels as u8, pre_skip, gain, std::sync::Arc::unwrap_or_clone(cfg.description))
+    };
+    Ok(Some(BufferFormat::Chunks(track)))
+}
+
 fn ms_add_source_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let ms_id = with_host(cx, |vm, h| ms_id_of(vm, h, t))?;
-    let mime = required_string(cx, a, "addSourceBuffer")?;
+    let format = buffer_format(cx, a, "addSourceBuffer")?;
     let (buffer, managed) = with_host(cx, |vm, h| {
-        if mime.is_empty() {
-            return Err(vm.type_error("MIME type cannot be empty"));
-        }
-        let Some(container) = buffer_container(&mime, &h.media_playback.codec_support) else {
-            return Err(h.dom_exception(vm, "NotSupportedError", &format!("Unsupported MSE MIME type: {mime}")));
+        let Some(format) = format else {
+            return Err(h.dom_exception(vm, "NotSupportedError", "Unsupported MSE format"));
         };
         let (ready, max_v, max_a, sbl_obj) = {
             let ms = &h.media_playback.media_sources[&ms_id];
@@ -473,11 +520,11 @@ fn ms_add_source_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResu
         let proto = h.proto(vm, if managed.is_some() { "ManagedSourceBuffer" } else { "SourceBuffer" });
         let sb_val = h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, sb_id, Vec::new());
         let sb_obj = sb_val.as_obj().unwrap();
-        mse_worker::mirror(h, ms_id, || MirrorOp::AddSourceBuffer { sb: sb_id, mime: mime.clone(), container, max: (max_v, max_a) });
-        let mut sb_state = SourceBufferState::new(sb_id, mime, container, max_v, max_a);
+        mse_worker::mirror(h, ms_id, || MirrorOp::AddSourceBuffer { sb: sb_id, format: format.clone(), max: (max_v, max_a) });
+        let mut sb_state = SourceBufferState::from_format(sb_id, format, max_v, max_a);
         sb_state.allocation = Some(storage);
         h.media_playback.media_sources.get_mut(&ms_id).unwrap().state.source_buffers.push(sb_state);
-        h.media_playback.source_buffers.insert(sb_id, SourceBufferRecord { ms_id, obj: sb_obj, buffered: None });
+        h.media_playback.source_buffers.insert(sb_id, SourceBufferRecord { ms_id, obj: sb_obj, buffered: None, append_promise: None });
         h.media_playback.pending_host_events.push_back((sbl_obj, "addsourcebuffer"));
         Ok((sb_val, managed))
     })?;
@@ -509,10 +556,8 @@ fn remove_source_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResu
     let (sbl_obj, active_obj) = (ms.source_buffers_obj, ms.active_source_buffers_obj);
     mse_worker::mirror(h, ms_id, || MirrorOp::RemoveSourceBuffer(sb_id));
     h.media_playback.pending_sb_ops.retain(|&op| op != (ms_id, sb_id));
+    if removed.updating { h.media_playback.finish_sb_update(sb_id, "abort"); }
     if let Some(record) = h.media_playback.source_buffers.remove(&sb_id) {
-        if removed.updating {
-            h.media_playback.pending_host_events.extend([(record.obj, "abort"), (record.obj, "updateend")]);
-        }
         h.media_playback.removed_source_buffers.insert(sb_id);
         h.media_playback.pending_track_ops.push_back(TrackOp::Remove(record.obj));
     }
@@ -647,6 +692,7 @@ fn install_source_buffer(vm: &mut Vm, h: &WebHost) {
         }));
 
     method(vm, proto, "appendBuffer", 1, sb_append_buffer);
+    method(vm, proto, "appendEncodedChunks", 1, sb_append_encoded_chunks);
     method(vm, proto, "remove", 2, sb_remove);
     method(vm, proto, "abort", 0, sb_abort);
     method(vm, proto, "changeType", 1, sb_change_type);
@@ -726,17 +772,67 @@ fn set_buffer_property(vm: &mut Vm, h: &mut WebHost, t: JsValue, property: Buffe
 fn sb_append_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
     let data = arg(a, 0);
-    let Some(obj) = data.as_obj() else {
-        return Err(vm.type_error("appendBuffer requires an ArrayBuffer or ArrayBufferView"));
-    };
-    // BufferSource excludes shared and resizable backing stores, including views of them.
-    let backing = vm.typed_array_info(obj).map(|view| view.buffer)
-        .or_else(|| vm.data_view_info(obj).map(|view| view.buffer)).unwrap_or(obj);
-    if !vm.is_array_buffer(backing) || vm.is_resizable_buffer_source(obj) {
+    if !crate::web_apis::is_buffer_source(vm, data) {
         return Err(vm.type_error("appendBuffer requires a fixed, non-shared buffer"));
     }
+    begin_append(vm, h, t, AppendSource::Buffer(data))
+}
+
+struct PreparedChunk {
+    chunk: Chunk,
+    time_ns: i64,
+    duration_ns: i64,
+}
+
+enum AppendSource { Buffer(JsValue), Chunks(Vec<PreparedChunk>, Capability) }
+
+fn sb_append_encoded_chunks(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    Capability::start(cx, |cx, cap| {
+        let input = arg(a, 0);
+        let (video, single) = with_host(cx, |vm, h| {
+            let video = sb_state_ref(vm, h, t)?.chunk_video()
+                .ok_or_else(|| h.dom_exception(vm, "InvalidStateError", "Expected an encoded chunk SourceBuffer"))?;
+            Ok((video, crate::webcodecs_js::resource_id(vm, h, input).is_some()))
+        })?;
+        let name = if video { "EncodedVideoChunk" } else { "EncodedAudioChunk" };
+        let mut chunks = Vec::new();
+        let mut collect = |cx: &mut JsContext, value| {
+            let Media::Chunk(chunk) = crate::webcodecs_media::snapshot(cx, value, name)? else { unreachable!() };
+            let Some(time_ns) = (chunk.timestamp as i64).checked_mul(1000) else {
+                return Err(cx.vm.type_error("Chunk timestamp is outside the media timeline"));
+            };
+            let duration = match chunk.duration {
+                Some(us) => (us as i64).checked_mul(1000),
+                None if !video => crate::mse_engine::opus_packet_duration_ns(&chunk.bytes),
+                None => None,
+            };
+            let Some(duration_ns) = duration.filter(|&d| d > 0 && time_ns.checked_add(d).is_some() && !chunk.bytes.is_empty()) else {
+                return Err(cx.vm.type_error("Encoded chunks require data and a valid duration"));
+            };
+            chunks.push(PreparedChunk { chunk, time_ns, duration_ns });
+            Ok(())
+        };
+        if single {
+            collect(cx, input)?;
+        } else if cx.iterable_to_list_checked(input, collect)?.is_none() {
+            return Err(cx.vm.type_error("Expected an encoded chunk or sequence of chunks"));
+        }
+        let (vm, h) = host_parts(cx)?;
+        begin_append(vm, h, t, AppendSource::Chunks(chunks, cap))?;
+        Ok(())
+    })
+}
+
+fn begin_append(vm: &mut Vm, h: &mut WebHost, t: JsValue, data: AppendSource) -> JsResult<JsValue> {
     let (ms_id, index) = sb_locate(vm, h, t)?;
-    let node = h.media_playback.media_sources[&ms_id].state.attached_media;
+    let ms = &h.media_playback.media_sources[&ms_id].state;
+    let valid = match (&data, ms.source_buffers[index].chunk_video()) {
+        (AppendSource::Buffer(_), None) => true,
+        (AppendSource::Chunks(chunks, _), Some(video)) => chunks.iter().all(|c| c.chunk.video == video),
+        _ => false,
+    };
+    if !valid { return Err(h.dom_exception(vm, "InvalidStateError", "Append does not match the SourceBuffer format")); }
+    let node = ms.attached_media;
     let player = node.and_then(|n| h.media_playback.players.get(&n));
     // A worker's source hears of its element over the bridge.
     let (current_time_ns, failed) = mse_worker::element_position(h, ms_id)
@@ -760,7 +856,7 @@ fn sb_remove(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue>
 
 /// The bytes stay in the JS buffer until validation, eviction and reservation have succeeded.
 enum BufferUpdate {
-    Append { data: JsValue, current_time_ns: i64 },
+    Append { data: AppendSource, current_time_ns: i64 },
     Remove { start: f64, end: f64 },
 }
 
@@ -784,14 +880,28 @@ fn begin_update(vm: &mut Vm, h: &mut WebHost, ms_id: u64, index: usize, update: 
     let sb_id = sb.id;
     let op = match update {
         BufferUpdate::Append { data, current_time_ns } => {
-            let bytes = vm.as_bytes_view(data).unwrap_or_default();
-            let room = sb.make_room(bytes.len(), current_time_ns);
-            let Some(reservation) = room.then(|| Reservation::acquire(bytes.len()).ok()).flatten() else {
+            let len = match &data {
+                AppendSource::Buffer(value) => vm.as_bytes_view(*value).map_or(0, <[u8]>::len),
+                AppendSource::Chunks(chunks, _) => chunks.iter().fold(0usize, |n, c| n.saturating_add(c.chunk.bytes.len())),
+            };
+            let room = sb.make_room(len, current_time_ns);
+            let Some(reservation) = room.then(|| Reservation::acquire(len).ok()).flatten() else {
                 // Eviction can release the last document reference only after publication.
                 mse_worker::publish(h, ms_id, sb_id, false);
                 return Err(h.dom_exception(vm, "QuotaExceededError", "SourceBuffer quota exceeded"));
             };
-            PendingSbOp::Append(bytes.to_vec(), reservation)
+            let input = match data {
+                AppendSource::Buffer(value) => AppendInput::Bytes(vm.as_bytes_view(value).unwrap_or_default().to_vec()),
+                AppendSource::Chunks(chunks, cap) => {
+                    h.media_playback.source_buffers.get_mut(&sb_id).unwrap().append_promise = Some(cap);
+                    AppendInput::Chunks(chunks.into_iter().map(|PreparedChunk { chunk, time_ns, duration_ns }| CodedFrame {
+                        pts_ns: time_ns, dts_ns: time_ns, duration_ns,
+                        discard_padding_ns: 0, is_keyframe: !chunk.video || chunk.key, config_gen: 0,
+                        bytes: std::sync::Arc::unwrap_or_clone(chunk.bytes),
+                    }).collect())
+                }
+            };
+            PendingSbOp::Append(input, reservation)
         }
         BufferUpdate::Remove { start, end } => PendingSbOp::Remove {
             start_ns: (start * 1e9).round() as i64,
@@ -800,8 +910,8 @@ fn begin_update(vm: &mut Vm, h: &mut WebHost, ms_id: u64, index: usize, update: 
     };
     sb.updating = true;
     sb.pending_op = Some(op);
-    let sb_obj = h.media_playback.source_buffers[&sb_id].obj;
-    h.media_playback.pending_host_events.push_back((sb_obj, "updatestart"));
+    let record = &h.media_playback.source_buffers[&sb_id];
+    if record.append_promise.is_none() { h.media_playback.pending_host_events.push_back((record.obj, "updatestart")); }
     h.media_playback.pending_sb_ops.push_back((ms_id, sb_id));
     Ok(JsValue::UNDEFINED)
 }
@@ -824,23 +934,15 @@ fn sb_abort(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> 
     sb.reset_parser_state();
     mse_worker::mirror(h, ms_id, || MirrorOp::Abort(sb_id));
     h.media_playback.pending_sb_ops.retain(|&op| op != (ms_id, sb_id));
-    if was_updating {
-        let sb_obj = h.media_playback.source_buffers[&sb_id].obj;
-        h.media_playback.pending_host_events.push_back((sb_obj, "abort"));
-        h.media_playback.pending_host_events.push_back((sb_obj, "updateend"));
-    }
+    if was_updating { h.media_playback.finish_sb_update(sb_id, "abort"); }
     Ok(JsValue::UNDEFINED)
 }
 
 fn sb_change_type(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
-    let mime = required_string(cx, a, "changeType")?;
+    let format = buffer_format(cx, a, "changeType")?;
     let (vm, h) = host_parts(cx)?;
-    if mime.is_empty() {
-        return Err(vm.type_error("MIME type cannot be empty"));
-    }
     let (ms_id, index) = sb_locate(vm, h, t)?;
-    let container = buffer_container(&mime, &h.media_playback.codec_support);
     let ms = h.media_playback.media_sources.get_mut(&ms_id).unwrap();
     if ms.state.ready_state == MediaSourceReadyState::Closed {
         return Err(h.dom_exception(vm, "InvalidStateError", "MediaSource is closed"));
@@ -848,12 +950,12 @@ fn sb_change_type(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsV
     let sb = &mut ms.state.source_buffers[index];
     let sb_id = sb.id;
     if sb.updating { return Err(h.dom_exception(vm, "InvalidStateError", "SourceBuffer is updating")); }
-    let Some(container) = container else {
-        return Err(h.dom_exception(vm, "NotSupportedError", &format!("Unsupported MSE MIME type: {mime}")));
+    let Some(format) = format else {
+        return Err(h.dom_exception(vm, "NotSupportedError", "Unsupported MSE format"));
     };
-    sb.change_type(&mime, container);
+    sb.change_type(format.clone());
     ms.reopen(&mut h.media_playback.pending_host_events);
-    mse_worker::mirror(h, ms_id, || MirrorOp::ChangeType { sb: sb_id, mime: mime.clone(), container });
+    mse_worker::mirror(h, ms_id, || MirrorOp::ChangeType { sb: sb_id, format });
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1568,14 +1670,17 @@ fn video_configuration(cx: &mut JsContext, v: JsValue, out: ObjId) -> JsResult<(
     Ok((config, framerate.as_number().unwrap_or_default(), dynamic_range, scalability.is_some()))
 }
 
-/// An `AudioConfiguration`: its content type, and whether it asks for spatial rendering.
+/// An `AudioConfiguration`: its content type, and whether it asks for what no decoder here does,
+/// spatial rendering or surround Opus.
 fn audio_configuration(cx: &mut JsContext, a: JsValue, out: ObjId) -> JsResult<(String, bool)> {
     member(cx, a, out, "bitrate", Idl::Uint64, Absent::Skip)?;
-    member(cx, a, out, "channels", Idl::Text, Absent::Skip)?;
+    let channels = member(cx, a, out, "channels", Idl::Text, Absent::Skip)?;
     let content_type = required_member(cx, a, out, "contentType", Idl::Text)?;
     member(cx, a, out, "samplerate", Idl::Uint32, Absent::Skip)?;
     let spatial = member(cx, a, out, "spatialRendering", Idl::Bool, Absent::Skip)?;
-    Ok((text_of(cx, Some(content_type))?.unwrap_or_default(), spatial.is_some_and(|s| cx.vm.truthy(s))))
+    let content_type = text_of(cx, Some(content_type))?.unwrap_or_default();
+    let surround = text_of(cx, channels)?.is_some_and(|c| beyond_stereo_opus(&content_type, &c));
+    Ok((content_type, surround || spatial.is_some_and(|s| cx.vm.truthy(s))))
 }
 
 /// A `MediaCapabilitiesKeySystemConfiguration`: whether it names an `audio` and a `video` track.
@@ -1645,7 +1750,7 @@ fn media_config(cx: &mut JsContext, cfg: JsValue, query: CodecQuery) -> JsResult
         if *scalability && !rtp { return Err(cx.vm.type_error("Only type 'webrtc' takes a scalabilityMode")); }
     }
     if let Some((content_type, _)) = &audio { check_content_type(cx, content_type, false, rtp)?; }
-    let mut unsupported_option = audio.as_ref().is_some_and(|(_, spatial)| *spatial);
+    let mut unsupported_option = audio.as_ref().is_some_and(|(_, unsupported)| *unsupported);
     if let Some((audio_track, video_track)) = keys {
         for (key, named, configured) in [("audio", audio_track, audio.is_some()), ("video", video_track, video.is_some())] {
             if named && !configured {

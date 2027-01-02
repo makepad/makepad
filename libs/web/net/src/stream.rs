@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{Headers, NetError, NetLimits, RawHttpRequest, RawHttpResponse, Url};
+use makepad_compact_str::CompactStr;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
@@ -75,12 +76,17 @@ pub struct IncomingBody {
     cancel: CancelToken,
     trailers: Option<Headers>,
     timing: Option<crate::NetTiming>,
+    buffered_len: Option<usize>,
 }
 
 impl IncomingBody {
     pub(crate) fn new(cancel: CancelToken, pull: impl FnMut() -> Result<Frame, NetError> + Send + 'static) -> Self {
-        Self { pull: Some(Box::new(pull)), cancel, trailers: None, timing: None }
+        Self { pull: Some(Box::new(pull)), cancel, trailers: None, timing: None, buffered_len: None }
     }
+
+    /// The complete body is already available in one transport window.
+    /// Live streams and truncated responses never advertise completion.
+    pub fn buffered_len(&self) -> Option<usize> { self.buffered_len }
 
     /// The transport phases through the final response head, before pulling the body.
     pub fn head_timing(&self) -> Option<crate::NetTiming> { self.timing }
@@ -322,7 +328,7 @@ pub enum Replayability {
 
 impl Replayability {
     /// Returns the next method and body. A method rewrite discards the upload.
-    pub fn for_redirect(&self, method: &str, status: u16) -> Result<(String, OutgoingBody), NetError> {
+    pub fn for_redirect(&self, method: &str, status: u16) -> Result<(CompactStr, OutgoingBody), NetError> {
         if status == 303 && method != "HEAD" || matches!(status, 301 | 302) && method == "POST" {
             return Ok(("GET".into(), OutgoingBody::default()));
         }
@@ -341,7 +347,7 @@ impl Replayability {
 pub type EarlyHints = Arc<dyn Fn(&Headers) + Send + Sync>;
 
 pub struct StreamRequest {
-    pub method: String,
+    pub method: CompactStr,
     pub url: Url,
     pub headers: Headers,
     pub body: OutgoingBody,
@@ -353,7 +359,7 @@ pub struct StreamRequest {
 }
 
 impl StreamRequest {
-    pub fn new(method: impl Into<String>, url: Url) -> Self {
+    pub fn new(method: impl Into<CompactStr>, url: Url) -> Self {
         Self {
             method: method.into(), url, headers: Vec::new(), body: OutgoingBody::default(),
             limits: NetLimits::default(), window: 16 * 1024, on_early_hints: None,
@@ -385,29 +391,29 @@ impl StreamRequest {
             Err(NetError::Truncated(partial)) => (*partial, None, true),
             Err(error) => return Err(error),
         };
-        let RawHttpResponse { status, status_text, headers, body } = response;
+        let RawHttpResponse { status, status_text, headers, mut body } = response;
         crate::http::check_headers(&headers, &limits)?;
         if body.len() > limits.max_body_bytes { return Err(NetError::ResponseTooLarge); }
         if req.method != "HEAD" && !matches!(status, 204 | 304) {
-            truncated |= crate::parse_content_length(&headers)?.is_some_and(|n| n > body.len());
+            truncated |= crate::fetch::trim_to_length(&headers, &mut body)?;
         }
+        let buffered_len = (!truncated && body.len() <= window).then_some(body.len());
         let mut offset = 0;
-        Ok(StreamResponse {
-            head: StreamHead { status, status_text, headers, peer_ip },
-            body: IncomingBody::new(cancel, move || {
-                if offset == body.len() {
-                    return if truncated { Err(NetError::PrematureEof) } else { Ok(Frame::End(Vec::new())) };
-                }
-                Ok(Frame::Data(take_window(&body, &mut offset, window)))
-            }),
-        })
+        let mut reader = IncomingBody::new(cancel, move || {
+            if offset == body.len() {
+                return if truncated { Err(NetError::PrematureEof) } else { Ok(Frame::End(Vec::new())) };
+            }
+            Ok(Frame::Data(take_window(&body, &mut offset, window)))
+        });
+        reader.buffered_len = buffered_len;
+        Ok(StreamResponse { head: StreamHead { status, status_text, headers, peer_ip }, body: reader })
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct StreamHead {
     pub status: u16,
-    pub status_text: Option<String>,
+    pub status_text: Option<CompactStr>,
     pub headers: Headers,
     pub peer_ip: Option<IpAddr>,
 }

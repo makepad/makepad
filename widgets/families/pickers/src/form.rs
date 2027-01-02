@@ -632,9 +632,9 @@ impl Widget for FormField {
 
         self.draw_bg.begin(cx, walk, self.layout);
         for (name, slot) in [
-            (live_id!(label), &mut self.label),
-            (live_id!(input), &mut self.input),
-            (live_id!(message), &mut self.message),
+            (id!(label), &mut self.label),
+            (id!(input), &mut self.input),
+            (id!(message), &mut self.message),
         ] {
             // Nothing else puts the slots in the tree, so without this a
             // host could not reach ids!(field.input) at all.
@@ -933,18 +933,18 @@ impl Widget for Form {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(submit) {
+        if method == id!(submit) {
             let sent = vm.with_cx_mut(|cx| self.submit(cx));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(sent));
         }
-        if method == live_id!(reset) {
+        if method == id!(reset) {
             vm.with_cx_mut(|cx| self.reset(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(is_valid) {
+        if method == id!(is_valid) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(self.is_valid()));
         }
-        if method == live_id!(value) {
+        if method == id!(value) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -958,7 +958,7 @@ impl Widget for Form {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(set_value) {
+        if method == id!(set_value) {
             if let Some(args_obj) = args.as_object() {
                 let path = vm.vec_value_trap(args_obj, 0);
                 let value = vm.vec_value_trap(args_obj, 1);

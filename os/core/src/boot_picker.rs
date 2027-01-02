@@ -375,6 +375,22 @@ mod tests {
     }
 
     #[test]
+    fn x86_kernel_with_xsave_boots_and_one_with_a_forbidden_0f_c7_does_not() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let base = kernel_verify::X86_64_KERNEL_LINK_BASE;
+        // xsetbv; xsave64 [rdi]; xrstor64 [rdi]; ret, then xsaves64 [rdi]; ret
+        for (text, boots) in [(&[0x0F, 0x01, 0xD1, 0x48, 0x0F, 0xAE, 0x27, 0x48, 0x0F, 0xAE, 0x2F, 0xC3][..], true),
+            (&[0x48, 0x0F, 0xC7, 0x2F, 0xC3], false)] {
+            let kernel = kernel_verify::tests::build_minimal_x86_64_elf(text, 5, base, base, 4096);
+            let sig = key.sign(&boot_message(&kernel, CONFIG));
+            let slots = [Some(Image { kernel: &kernel, config: CONFIG, signature: Some(&sig) }), None];
+            let start = BootPicker::start(Policy { arch: BootArch::X86_64, ..policy() }, slots,
+                Failures::default(), &mut None, None);
+            assert_eq!(matches!(start, Startup::Automatic(Selection::Boot { target: Target::SlotA, .. })), boots);
+        }
+    }
+
+    #[test]
     fn invalid_signatures_cannot_fall_back_to_an_unsigned_hold() {
         let kernel = kernel();
         let sig = SigningKey::from_seed(&[7; 32]).sign(&boot_message(&kernel, CONFIG));

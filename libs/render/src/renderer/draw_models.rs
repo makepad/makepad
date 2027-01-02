@@ -82,6 +82,20 @@ impl LoadedModel {
 
     fn has_moving_parts(&self) -> bool { !self.anim_parts.is_empty() || !self.driven_parts.is_empty() }
 
+    pub(super) fn sways(&self) -> bool {
+        std::iter::once(&self.material).chain(self.extra_draws.iter().map(|l| &l.4))
+            .any(|m| m.traced_required.is_none() && m.surface.as_ref().is_some_and(|s| s.definition.wind > 0.0))
+    }
+
+    /// Whether a level draws nothing outside the model's rest bounds, so that
+    /// what hides the bounds hides the model: no moving part, sway or fur,
+    /// and no stand-in, whose sheet turns with the eye.
+    fn keeps_bounds(&self) -> bool {
+        self.levels().all(|m| m.stand_in.is_none() && m.morph.is_none() && !m.has_moving_parts() && !m.sways()
+            && std::iter::once(&m.material).chain(m.extra_draws.iter().map(|l| &l.4))
+                .all(|l| l.surface.as_ref().is_none_or(|s| s.definition.fur.is_none())))
+    }
+
     fn layer_draw(&self, layer: ModelLayer) -> Option<(GeometryId, &Texture, &Texture, [f32; 2], &LayerMaterial)> {
         let primary = usize::from(self.triangles > 0);
         let draw = match layer {
@@ -227,6 +241,8 @@ pub(super) struct ModelOrder {
     by_name: Vec<usize>,
     chained: Vec<bool>,
     sways: Vec<bool>,
+    /// Whether each model may be hidden by its bounds ([`LoadedModel::keeps_bounds`]).
+    keeps: Vec<bool>,
     /// The opaque walk's moving layers (animated and driven parts), gathered
     /// in its first pass and drawn after it ([`order_moving_layers`]).
     moving: Vec<((usize, usize, f32), ModelLayer)>,
@@ -316,6 +332,9 @@ pub(super) struct PlacedBlocks {
     key: Option<(u64, u64, u64, usize)>,
     /// (world min, world max, members as (copy, model slot)).
     blocks: Vec<(Vec3f, Vec3f, Vec<(u32, u32)>)>,
+    /// Per block, the least [`drawn_depth`] of its members, 0 where one
+    /// draws outside its bounds: what hides the block hides them all.
+    depths: Vec<f32>,
     /// Copies no block holds (dynamic, a Splash material on one layer or one
     /// that moves points past the bounds, parts or a morph, model not loaded):
     /// tested one by one every frame. Ascending.
@@ -324,6 +343,8 @@ pub(super) struct PlacedBlocks {
     padded: Vec<String>,
     membership: Vec<Option<PlacedMember>>,
     resident: resident::ResidentModels,
+    /// The copies' walls, and this view's raster of them.
+    pub(super) occlusion: super::occlusion::Occlusion,
 }
 
 impl PlacedBlocks {
@@ -335,8 +356,8 @@ impl PlacedBlocks {
 
     pub(super) fn invalidate(&mut self) { self.key = None; }
 
-    /// The registry's materials with padded bounds, in order: a change of
-    /// them sorts the copies anew on the next refresh.
+    /// The registry's materials that draw each copy by itself (padded bounds,
+    /// a room grid of its own), in order: a change of them sorts the copies anew on the next refresh.
     pub(super) fn set_padded<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone) {
         if self.padded.iter().map(String::as_str).eq(names.clone()) { return; }
         self.padded.clear();
@@ -419,6 +440,8 @@ impl PlacedBlocks {
         }
         self.key = key;
         self.blocks.clear();
+        self.depths.clear();
+        self.occlusion.clear();
         self.loose.0.clear();
         self.membership.clear();
         self.membership.resize(instances.len(), None);
@@ -434,6 +457,7 @@ impl PlacedBlocks {
             models.iter().enumerate().map(|(i, (k, _))| (k.as_str(), i)).collect();
         let mut cells: std::collections::HashMap<(i32, i32), usize> = std::collections::HashMap::new();
         self.resident.reset(models.len(), instances.len());
+        let keeps: Vec<bool> = models.iter().map(|(_, m)| m.keeps_bounds()).collect();
         for (i, inst) in instances.live() {
             let fixed = index.get(inst.model.as_str()).copied().filter(|&at| {
                 let root = &models[at].1;
@@ -455,15 +479,18 @@ impl PlacedBlocks {
             let cell = ((c.x / 64.0).floor() as i32, (c.z / 64.0).floor() as i32);
             let b = *cells.entry(cell).or_insert_with(|| {
                 self.blocks.push((lo, hi, Vec::new()));
+                self.depths.push(1.0);
                 self.blocks.len() - 1
             });
             self.membership[i] = Some(PlacedMember::Block(b));
+            self.depths[b] = self.depths[b].min(if keeps[at] { drawn_depth(inst) } else { 0.0 });
             let block = &mut self.blocks[b];
             block.0 = vec3f(block.0.x.min(lo.x), block.0.y.min(lo.y), block.0.z.min(lo.z));
             block.1 = vec3f(block.1.x.max(hi.x), block.1.y.max(hi.y), block.1.z.max(hi.z));
             block.2.push((i as u32, at as u32));
         }
         self.resident.rebuild(models, instances);
+        self.occlusion.rebuild(models, instances);
     }
 }
 
@@ -505,6 +532,10 @@ fn aabbs_overlap((lo, hi): (Vec3f, Vec3f), (min, max): (Vec3f, Vec3f)) -> bool {
     lo.x <= max.x && hi.x >= min.x && lo.y <= max.y && hi.y >= min.y && lo.z <= max.z && hi.z >= min.z
 }
 
+/// The share of its true depth a copy draws at: `depth_order` moves it
+/// towards the eye (the shaders' `depth_bias`).
+fn drawn_depth(copy: &ModelInstance) -> f32 { 1.0 - copy.depth_order * 1.0e-3 }
+
 fn mat4_det3(transform: &Mat4f) -> f32 {
     let m = &transform.v;
     let x = vec3f(m[0], m[1], m[2]);
@@ -530,6 +561,14 @@ fn names_padded(padded: &[String], inst: &ModelInstance) -> bool {
 }
 
 impl ModelOrder {
+    /// The placed copies in `view` that nothing hides, in list order.
+    #[cfg(test)]
+    pub(super) fn visible(&mut self, r: &Renderer, eye: Vec3f, view: &Frustum) -> Vec<usize> {
+        self.build(&r.static_models, &r.placed_models, eye, 1.0, r.placed_models.view().key(), &|_| false,
+            Some(view), Some(&r.placed_blocks.occlusion.raster), Some(&r.placed_blocks));
+        self.order.iter().map(|entry| entry.0).collect()
+    }
+
     fn build(&mut self, models: &[(String, LoadedModel)], instances: &(impl ModelList + ?Sized), eye: Vec3f, lod_scale: f32, key: (usize, usize), chained: &dyn Fn(&str) -> bool, frustum: Option<&Frustum>, occluders: Option<&crate::stream::OcclusionRaster>, blocks: Option<&PlacedBlocks>) -> u64 {
         let instances = instances.view();
         // Model slot per instance, resolved once through a sorted index: a
@@ -586,8 +625,9 @@ impl ModelOrder {
                     // A block wholly offscreen or hidden holds only copies
                     // the per-copy tests below would drop (their boxes lie
                     // inside it): skipped without a look at them.
-                    for (lo, hi, members) in &blocks.blocks {
-                        if frustum.is_some_and(|f| !f.intersects_aabb(*lo, *hi)) || occluders.is_some_and(|r| r.occluded(*lo, *hi)) {
+                    for ((lo, hi, members), &depth) in blocks.blocks.iter().zip(&blocks.depths) {
+                        let hidden = |r: &crate::stream::OcclusionRaster| r.occluded_obb(*lo, *hi, &Mat4f::identity(), depth);
+                        if frustum.is_some_and(|f| !f.intersects_aabb(*lo, *hi)) || occluders.is_some_and(hidden) {
                             culled += members.len() as u64;
                             continue;
                         }
@@ -602,10 +642,9 @@ impl ModelOrder {
         self.chained.clear();
         self.chained.extend(models.iter().map(|(k, _)| chained(k)));
         self.sways.clear();
-        self.sways.extend(models.iter().map(|(_, root)| {
-            std::iter::once(&root.material).chain(root.extra_draws.iter().map(|l| &l.4))
-                .any(|m| m.traced_required.is_none() && m.surface.as_ref().is_some_and(|s| s.definition.wind > 0.0))
-        }));
+        self.sways.extend(models.iter().map(|(_, root)| root.sways()));
+        self.keeps.clear();
+        self.keeps.extend(models.iter().map(|(_, root)| root.keeps_bounds()));
         let chained = &self.chained;
         self.order.clear();
         for (i, (slot, (&lod, &distance))) in self.slots.iter().zip(self.lods.iter().zip(&self.distances)).enumerate() {
@@ -634,7 +673,7 @@ impl ModelOrder {
         {
             let slots = &self.slots;
             let geometric = frustum.map(|view| view.geometric());
-            let (sways, padded) = (&self.sways, &self.padded);
+            let (sways, keeps, padded) = (&self.sways, &self.keeps, &self.padded);
             self.order.retain(|&(i, lod, _)| {
                 let Some(at) = slots[i] else { return false };
                 let Some(frustum) = frustum.filter(|_| !names_padded(padded, &instances[i])) else { return true };
@@ -645,20 +684,9 @@ impl ModelOrder {
                 } else { frustum };
                 let m = vec3f(0.05, 0.05, 0.05);
                 let t = &instances[i].transform;
-                let shown = !loaded.anim_parts.is_empty() || frustum.intersects_obb(root.min - m, root.max + m, t) && !occluders.is_some_and(|r| {
-                    // Hidden behind the streamed city's occluders (the
-                    // raster its own chunks and props are tested against):
-                    // the copy's world box, tested the same way.
-                    let (mid, half) = ((root.min + root.max) * 0.5, (root.max - root.min) * 0.5 + m);
-                    let t = &t.v;
-                    let c = vec3f(t[0] * mid.x + t[4] * mid.y + t[8] * mid.z + t[12], t[1] * mid.x + t[5] * mid.y + t[9] * mid.z + t[13], t[2] * mid.x + t[6] * mid.y + t[10] * mid.z + t[14]);
-                    let e = vec3f(
-                        t[0].abs() * half.x + t[4].abs() * half.y + t[8].abs() * half.z,
-                        t[1].abs() * half.x + t[5].abs() * half.y + t[9].abs() * half.z,
-                        t[2].abs() * half.x + t[6].abs() * half.y + t[10].abs() * half.z,
-                    );
-                    r.occluded(c - e, c + e)
-                });
+                // Hidden behind this view's walls (occlusion.rs).
+                let hidden = || keeps[at] && occluders.is_some_and(|r| r.occluded_obb(root.min - m, root.max + m, t, drawn_depth(&instances[i])));
+                let shown = !loaded.anim_parts.is_empty() || frustum.intersects_obb(root.min - m, root.max + m, t) && !hidden();
                 culled += !shown as u64;
                 shown
             });
@@ -685,14 +713,13 @@ impl Renderer {
         if !self.custom_draws.is_empty() {
             let padded = &mut self.model_orders[which].padded;
             padded.clear();
-            padded.extend(self.custom_draws.iter().filter(|(_, d)| d.bounds_pad > 0.0).map(|(name, _)| name.clone()));
+            padded.extend(self.custom_draws.iter().filter(|(_, d)| d.draws_apart()).map(|(name, _)| name.clone()));
         }
         let chains = &self.model_lod_chains;
-        let occluders = self.stream.as_ref().map(|st| st.occluders());
         // Refreshed for this frame's placed list by draw_scene_inner.
         let blocks = matches!(lane, WorldModelLane::Placed).then_some(&self.placed_blocks);
         let culled = self.model_orders[which].build(&self.static_models, instances, eye, lod_scale, key,
-            &|id| chains.contains_key(id), frustum, occluders, blocks);
+            &|id| chains.contains_key(id), frustum, Some(&self.placed_blocks.occlusion.raster), blocks);
         if which == 0 {
             self.placed_blocks.resident.collect(&mut self.model_orders[which], &self.static_models,
                 instances.view(), self.gpu_baker.impostor_scale(), self.gpu_baker.caster_eye(),
@@ -1179,14 +1206,36 @@ impl Renderer {
             // A shared draw stands for copies the order already tested.
             let shared = which == 0 && phase == LayerPhase::Opaque && traced_name.is_none()
                 && self.placed_blocks.resident.batch(at, i).is_some();
-            if let Some(view) = frustum.filter(|_| phase == LayerPhase::Opaque && !shared && (cluster.is_some() || inst.has_custom())) {
+            let mut narrowed = false;
+            if let Some(view) = frustum.filter(|_| phase == LayerPhase::Opaque && (cluster.is_some() || !shared && inst.has_custom())) {
                 // Node animation has no fixed rest bounds. Splash displacement
                 // and the validated fur recipe can leave the mesh by a known amount.
                 let pad = match &draw { ModelDraw::Custom(_, m) => m.bounds_pad, _ => 0.0 };
                 let margin = Vec3f::all(0.05 + pad);
                 let (lo, hi) = cluster.unwrap_or((root.min, root.max));
-                let view = if inst.depth_order != 0.0 || sways[at] || root.stand_in.is_some() || !loaded.driven_parts.is_empty() { view.geometric() } else { *view };
-                if loaded.anim_parts.is_empty() && !view.intersects_obb(lo - margin, hi + margin, &inst.transform) {
+                let loose = sways[at] || root.stand_in.is_some() || !loaded.driven_parts.is_empty();
+                let geometric = view.geometric();
+                let raster = &self.placed_blocks.occlusion.raster;
+                let in_view = |copy: &ModelInstance| {
+                    let view = if loose || copy.depth_order != 0.0 { &geometric } else { view };
+                    view.intersects_obb(lo - margin, hi + margin, &copy.transform)
+                };
+                // A cluster is fixed geometry: what hides its box hides it.
+                let hidden = |copy: &ModelInstance| cluster.is_some()
+                    && raster.occluded_obb(lo - margin, hi + margin, &copy.transform, drawn_depth(copy));
+                let shown = if shared {
+                    // One draw for all copies: of each only the clusters seen.
+                    narrowed = true;
+                    self.placed_blocks.resident.narrow(at, i, |row| in_view(&instances[row]) && !hidden(&instances[row]))
+                } else if !loaded.anim_parts.is_empty() {
+                    true
+                } else {
+                    let seen = in_view(inst);
+                    let behind = seen && hidden(inst);
+                    stats.clusters_occluded += behind as u64;
+                    seen && !behind
+                };
+                if !shown {
                     if count_copy && !traced_inside && cluster.is_none() {
                         match lane {
                             WorldModelLane::Placed => stats.model_culled += 1,
@@ -1199,33 +1248,37 @@ impl Renderer {
             if !stock_ibl_lane {
                 if let (ModelDraw::Custom(_, d), Some(material)) = (&mut draw, effective) {
                     d.draw.set_params(cx.cx, material.params);
+                    if d.glazing.is_some() {
+                        let body = matches!(layer, ModelLayer::Body(_)) && matches!(lane, WorldModelLane::Placed);
+                        self.glass.portals.place(cx.cx, &mut d.draw.draw_vars, &inst.transform, body && d.rooms.is_some());
+                    }
                 }
             }
             // Per draw item: the morph source belongs to this model LOD, the
             // same `loaded` that picks the geometry and binds `morph_map`.
             // The weights are uniforms too: copies posed alike share an item.
-            draw.base().draw_vars.set_uniform(cx.cx,live_id!(morph_ctl),&[0.0,0.0,0.0,0.0]);
+            draw.base().draw_vars.set_uniform(cx.cx,id!(morph_ctl),&[0.0,0.0,0.0,0.0]);
             // The host's element lookup, bound by name in whatever shader (lane, variant) this item draws
             // through: a slot-index bind into a shader whose slot 6 is another map reads garbage.
             if let Some((map, ctl)) = &self.element_lookup {
                 if let Some(shader) = draw.base().draw_vars.draw_shader_id {
-                    if let Some(slot) = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(elem_map)) {
+                    if let Some(slot) = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id!(elem_map)) {
                         draw.base().draw_vars.set_texture(slot, map);
-                        draw.base().draw_vars.set_uniform(cx.cx, live_id!(elem_ctl), ctl);
+                        draw.base().draw_vars.set_uniform(cx.cx, id!(elem_ctl), ctl);
                     }
                 }
             }
-            draw.base().draw_vars.set_uniform(cx.cx, live_id!(host_clip), &self.clip_plane.unwrap_or([0.0; 4]));
+            draw.base().draw_vars.set_uniform(cx.cx, id!(host_clip), &self.clip_plane.unwrap_or([0.0; 4]));
             let host_box = self.host_box.unwrap_or([[0.0; 4]; 3]);
-            draw.base().draw_vars.set_uniform(cx.cx, live_id!(host_box0), &host_box[0]);
-            draw.base().draw_vars.set_uniform(cx.cx, live_id!(host_box1), &host_box[1]);
-            draw.base().draw_vars.set_uniform(cx.cx, live_id!(host_box2), &host_box[2]);
+            draw.base().draw_vars.set_uniform(cx.cx, id!(host_box0), &host_box[0]);
+            draw.base().draw_vars.set_uniform(cx.cx, id!(host_box1), &host_box[1]);
+            draw.base().draw_vars.set_uniform(cx.cx, id!(host_box2), &host_box[2]);
             if let Some(morph)=&loaded.morph{
                 let target=match lane{WorldModelLane::Placed=>ModelTarget::Instance(i),WorldModelLane::Attachment=>ModelTarget::Attachment(i)};
                 let weights=self.model_anim_state.morph_weights(&target,&inst.model,&morph.source);
-                draw.base().draw_vars.set_uniform(cx.cx,live_id!(morph_ctl),&[morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32]);
+                draw.base().draw_vars.set_uniform(cx.cx,id!(morph_ctl),&[morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32]);
                 draw.base().set_morph_weights(cx.cx,&weights);
-                if let Some(shader)=draw.base().draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(morph_map)){draw.base().draw_vars.set_texture(slot,&morph.texture);}}
+                if let Some(shader)=draw.base().draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==id!(morph_map)){draw.base().draw_vars.set_texture(slot,&morph.texture);}}
             }
             let group = (which == 0 && phase == LayerPhase::Opaque && traced_name.is_none())
                 .then(|| self.placed_blocks.resident.batch(at, i)).flatten();
@@ -1247,10 +1300,10 @@ impl Renderer {
             let keeps_ao = ao_tex.is_some() && lod_index == 0 && traced_name.is_none();
             if let Some(t) = ao_tex.filter(|_| lod_index == 0 && traced_name.is_none()) {
                 draw.base().draw_vars.set_texture(1, t);
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(ao_enabled), &[1.0]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(ao_enabled), &[1.0]);
                 stats.ao_bound += (count_copy && !traced_inside) as u64 * copies as u64;
             } else {
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(ao_enabled), &[0.0]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(ao_enabled), &[0.0]);
                 stats.ao_missing += (count_copy && !traced_inside) as u64 * copies as u64;
             }
             draw.base().transform = inst.transform;
@@ -1415,14 +1468,14 @@ impl Renderer {
                     }
                     _ => [0.0; 4],
                 };
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(csm_own), &own);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(csm_own), &own);
                 // Traced draws carry screen-cache sampling in their own shader.
                 let gi_cached = cached || traced_name.is_some();
                 if let Some(ctl) = screen_ctl {
-                    draw.base().draw_vars.set_uniform(cx.cx, live_id!(gi_screen_ctl), &[if gi_cached { ctl[0] } else { 0.0 }, ctl[1], ctl[2], ctl[3]]);
+                    draw.base().draw_vars.set_uniform(cx.cx, id!(gi_screen_ctl), &[if gi_cached { ctl[0] } else { 0.0 }, ctl[1], ctl[2], ctl[3]]);
                 }
                 // The reflection capture finishes only what the reflection passes read (shaders/pbr.rs).
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(ssr_pass_floor), &[ssr_floor]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(ssr_pass_floor), &[ssr_floor]);
                 if traced_name.is_none() {
                     draw.base().draw_vars.set_texture(0, texture);
                     draw.base().draw_vars.set_texture(5, detail);
@@ -1432,11 +1485,11 @@ impl Renderer {
                 // tier's reach.
                 if let Some(p) = material.surface.as_ref().and_then(|s| s.splat.as_ref()).filter(|_| splat_lane) {
                     draw.base().draw_vars.set_texture(0, &p.albedo);
-                    draw.base().draw_vars.set_uniform(cx.cx, live_id!(splat_blend), &[if tile_distance > terrain_blend_reach { 0.0 } else { 1.0 }]);
-                    draw.base().draw_vars.set_uniform(cx.cx, live_id!(splat_relief_steps), &[relief_steps]);
-                    draw.base().draw_vars.set_uniform(cx.cx, live_id!(splat_ssr_floor), &[ssr_floor]);
+                    draw.base().draw_vars.set_uniform(cx.cx, id!(splat_blend), &[if tile_distance > terrain_blend_reach { 0.0 } else { 1.0 }]);
+                    draw.base().draw_vars.set_uniform(cx.cx, id!(splat_relief_steps), &[relief_steps]);
+                    draw.base().draw_vars.set_uniform(cx.cx, id!(splat_ssr_floor), &[ssr_floor]);
                 }
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(detail_st), &[dscale[0], dscale[1]]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(detail_st), &[dscale[0], dscale[1]]);
                 // An IBL material reads its environment on the detail slot.
                 if let ModelDraw::Custom(_, m) = &mut draw { if m.captures { self.reflection_probes.captures.bind(cx.cx, &mut m.draw.draw_vars); } else if let Some(t) = m.texture.clone() { m.draw.draw_vars.set_texture(5, &t); } else if let (true, Some(t)) = (m.ibl, self.ibl_texture()) { m.draw.draw_vars.set_texture(5, t); } }
                 draw.base().prelit = if prelit { 1.0 } else { 0.0 };
@@ -1455,10 +1508,10 @@ impl Renderer {
                     base.draw_vars.options.depth_write = true;
                     base.draw_vars.options.alpha_blend = false;
                     base.lm_rect = Vec4f::default();
-                    base.draw_vars.set_uniform(cx.cx, live_id!(ao_enabled), &[0.0]);
-                    base.draw_vars.set_uniform(cx.cx, live_id!(surface_on), &[1.0]);
-                    base.draw_vars.set_uniform(cx.cx, live_id!(alpha_mode), &[0.0]);
-                    base.draw_vars.set_uniform(cx.cx, live_id!(fur), &[0.0; 4]);
+                    base.draw_vars.set_uniform(cx.cx, id!(ao_enabled), &[0.0]);
+                    base.draw_vars.set_uniform(cx.cx, id!(surface_on), &[1.0]);
+                    base.draw_vars.set_uniform(cx.cx, id!(alpha_mode), &[0.0]);
+                    base.draw_vars.set_uniform(cx.cx, id!(fur), &[0.0; 4]);
                 }
                 draw.light_lamp(cx.cx, material, inst.lamps, self.lamp_level);
                 // Transmissive layers under a stock program. In a split view
@@ -1481,10 +1534,10 @@ impl Renderer {
                 match &split {
                     Some((sharp, blurred)) if glass && phase != LayerPhase::Opaque => {
                         let vars = &mut draw.base().draw_vars;
-                        super::frame::bind_texture_named(cx.cx, vars, live_id!(ssao_map), sharp);
-                        super::frame::bind_texture_named(cx.cx, vars, live_id!(ao_map), blurred);
-                        vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[-1.0, 0.0, 0.0, 0.0]);
-                        vars.set_uniform(cx.cx, live_id!(ao_enabled), &[0.0]);
+                        super::frame::bind_texture_named(cx.cx, vars, id!(ssao_map), sharp);
+                        super::frame::bind_texture_named(cx.cx, vars, id!(ao_map), blurred);
+                        vars.set_uniform(cx.cx, id!(ssao_ctl), &[-1.0, 0.0, 0.0, 0.0]);
+                        vars.set_uniform(cx.cx, id!(ao_enabled), &[0.0]);
                         backdrop_bound = true;
                     }
                     _ if backdrop_bound => {
@@ -1514,9 +1567,9 @@ impl Renderer {
                     let d = &s.definition;
                     let flutter = if d.alpha_mode == 1 { d.wind * 0.035 } else { 0.0 };
                     // A morphing model never sways (the lanes are shared).
-                    let morph_ctl = draw.base().uniform_value(cx.cx, live_id!(morph_ctl));
+                    let morph_ctl = draw.base().uniform_value(cx.cx, id!(morph_ctl));
                     if morph_ctl[3] < 0.5 {
-                        draw.base().draw_vars.set_uniform(cx.cx, live_id!(morph_ctl), &[morph_ctl[0], morph_ctl[1], morph_ctl[2], -1.0]);
+                        draw.base().draw_vars.set_uniform(cx.cx, id!(morph_ctl), &[morph_ctl[0], morph_ctl[1], morph_ctl[2], -1.0]);
                         let (state, scroll) = (self.wind_clock.state(), self.wind_clock.scroll());
                         draw.base().set_morph_lanes(cx.cx, &[[d.wind * 0.35, inv_height, 0.0, flutter], state, scroll]);
                     }
@@ -1541,22 +1594,23 @@ impl Renderer {
                 let batch = if which == 0 && phase == LayerPhase::Opaque && traced_name.is_none() {
                     let fixed_body = body_layer.is_some() && window <= 0.0 && layer_window <= 0.0
                         && !has_lightmap_source && material.surface.as_ref().is_none_or(|s| s.definition.fur.is_none());
-                    self.placed_blocks.resident.submission(at, i, fixed_body)
+                    self.placed_blocks.resident.submission(at, i, fixed_body, narrowed)
                 } else { None };
+                stats.submitted_triangles += cx.cx.geometries[geometry_id].index_count / 3 * batch.as_ref().map_or(1, |b| b.rows());
                 stats.fur_triangles += if let Some(batch) = batch {
                     batch.draw(cx, &mut self.row_recordings, draw.base(), instances, item_opaque.filter(|_| !cut));
                     0
-                } else if body_layer.is_some() {
-                    draw.submit_as(cx, distance, &mut fur_budget, item_opaque.filter(|_| !cut))
                 } else {
-                    draw.submit(cx, distance, &mut fur_budget)
+                    // Moving layers too: only the variant without `clip` writes the reflection
+                    // surface, and without it a pixel keeps the gloss of what it covers.
+                    draw.submit(cx, distance, &mut fur_budget, item_opaque.filter(|_| !cut))
                 };
                 cx.exit_draw_label(owner);
             }
             draw.base().draw_vars.draw_shader_id = lane_shader;
             draw.base().color_adjust_ctl.w = adjust.w;
             if root.stand_in.is_some() {
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(csm_own), &[0.0; 4]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(csm_own), &[0.0; 4]);
             }
         }
         if backdrop_bound {
@@ -1572,14 +1626,14 @@ impl Renderer {
     /// Give a draw that carried the glass backdrop its own AO inputs back: no
     /// later draw, this frame or next, may hold a split view's targets.
     fn unbind_backdrop(&self, cx: &Cx, vars: &mut DrawVars, ssao: &Option<(Texture, f32)>, ao_atlas: bool) {
-        super::frame::unbind_texture_named(cx, vars, live_id!(ssao_map));
+        super::frame::unbind_texture_named(cx, vars, id!(ssao_map));
         if ao_atlas {
-            super::frame::unbind_texture_named(cx, vars, live_id!(ao_map));
+            super::frame::unbind_texture_named(cx, vars, id!(ao_map));
         }
         if let Some((texture, _)) = ssao {
-            super::frame::bind_texture_named(cx, vars, live_id!(ssao_map), texture);
+            super::frame::bind_texture_named(cx, vars, id!(ssao_map), texture);
         }
-        vars.set_uniform(cx, live_id!(ssao_ctl), &self.ssao_ctl(ssao.as_ref().map_or(0.0, |s| s.1)));
+        vars.set_uniform(cx, id!(ssao_ctl), &self.ssao_ctl(ssao.as_ref().map_or(0.0, |s| s.1)));
     }
 
     /// Everything a world-model lane binds ONCE before its instances: the
@@ -1602,10 +1656,10 @@ impl Renderer {
         // layout; resolve the lighting slots once for this list of instances.
         let [light_slot, top_slot, csm_slot, ssao_slot] = if matches!(draw, ModelDraw::Traced(..) | ModelDraw::TracedInside(..)) {
             let vars = &mut draw.base().draw_vars;
-            vars.set_uniform(cx.cx, live_id!(trace_depth_map), &[1.0, 0.0]);
+            vars.set_uniform(cx.cx, id!(trace_depth_map), &[1.0, 0.0]);
             let shader = vars.draw_shader_id.expect("ready traced surface");
             let textures = &cx.draw_shaders[shader.index].mapping.textures;
-            [live_id!(light_map), live_id!(top_map), live_id!(csm_map), live_id!(ssao_map)]
+            [id!(light_map), id!(top_map), id!(csm_map), id!(ssao_map)]
                 .map(|name| textures.iter().position(|t| t.id == name))
         } else {
             [Some(2), Some(3), Some(4), Some(7)]
@@ -1630,7 +1684,7 @@ impl Renderer {
                     let ctl = if m.texture.is_none() && self.ibl_texture().is_some() && self.pbr_materials_enabled {
                         self.ibl_lane_ctl(true)
                     } else { [0.0; 4] };
-                    m.draw.draw_vars.set_uniform(cx.cx, live_id!(ibl_ctl), &ctl);
+                    m.draw.draw_vars.set_uniform(cx.cx, id!(ibl_ctl), &ctl);
                 }
             }
         }
@@ -1642,32 +1696,32 @@ impl Renderer {
             let lm_debug = self.lm_debug;
             let vars = &mut draw.base().draw_vars;
             sun.write_uniforms(cx.cx, vars);
-            vars.set_uniform(cx.cx, live_id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
-            vars.set_uniform(cx.cx, live_id!(fog_color), &[fog.0.x, fog.0.y, fog.0.z]);
-            vars.set_uniform(cx.cx, live_id!(fog_density), &[fog.1]);
-            vars.set_uniform(cx.cx, live_id!(depth_clip), &[1.0]);
-            vars.set_uniform(cx.cx, live_id!(lm_debug), &[lm_debug]);
+            vars.set_uniform(cx.cx, id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
+            vars.set_uniform(cx.cx, id!(fog_color), &[fog.0.x, fog.0.y, fog.0.z]);
+            vars.set_uniform(cx.cx, id!(fog_density), &[fog.1]);
+            vars.set_uniform(cx.cx, id!(depth_clip), &[1.0]);
+            vars.set_uniform(cx.cx, id!(lm_debug), &[lm_debug]);
         }
         // Shading space, once for the whole lane: written before anything
         // binds, so every draw item of the frame reads the same value.
         {
             let display = self.display_transform;
             let vars = &mut draw.base().draw_vars;
-            vars.set_uniform(cx.cx, live_id!(display), &[display, 0.0, 0.0, 0.0]);
+            vars.set_uniform(cx.cx, id!(display), &[display, 0.0, 0.0, 0.0]);
         }
         // The specular lobe is the one term in this renderer that needs the
         // camera. TRUE world position, matching v_csm.xyz / v_csm_n.
         if pbr_lane {
             let vars = &mut draw.base().draw_vars;
-            vars.set_uniform(cx.cx, live_id!(eye), &[eye.x, eye.y, eye.z, 0.0]);
+            vars.set_uniform(cx.cx, id!(eye), &[eye.x, eye.y, eye.z, 0.0]);
         }
         // The follow-camera occluder fade, once for the whole lane (both
         // model shaders declare it; w = 0 switches it off).
         {
             let (push, focus, clear) = self.occluder.uniforms();
             let vars = &mut draw.base().draw_vars;
-            vars.set_uniform(cx.cx, live_id!(occ_eye), &[eye.x, eye.y, eye.z, push]);
-            vars.set_uniform(cx.cx, live_id!(occ_focus), &[focus.x, focus.y, focus.z, clear]);
+            vars.set_uniform(cx.cx, id!(occ_eye), &[eye.x, eye.y, eye.z, push]);
+            vars.set_uniform(cx.cx, id!(occ_focus), &[focus.x, focus.y, focus.z, clear]);
         }
         // Screen-space AO, once for the whole lane (both lanes pass through
         // here). Ambient-only by shader law; strength 0 = the slot is never
@@ -1679,13 +1733,13 @@ impl Renderer {
             match &ssao {
                 Some((tex, _)) => {
                     if let Some(slot) = ssao_slot { vars.set_texture(slot, tex); }
-                    vars.set_uniform(cx.cx, live_id!(ssao_ctl), &ctl);
+                    vars.set_uniform(cx.cx, id!(ssao_ctl), &ctl);
                 }
                 None => {
                     // Nor bound (by name: the slot differs between programs): no AO texture of an
                     // earlier frame, or of the scene's draw for an aux one, stays the lane's input.
-                    super::frame::unbind_texture_named(cx.cx, vars, live_id!(ssao_map));
-                    vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[0.0, 0.0, 0.0, 0.0]);
+                    super::frame::unbind_texture_named(cx.cx, vars, id!(ssao_map));
+                    vars.set_uniform(cx.cx, id!(ssao_ctl), &[0.0, 0.0, 0.0, 0.0]);
                 }
             }
         }
@@ -1706,20 +1760,20 @@ impl Renderer {
             if let Some(slot) = top_slot { draw.base().draw_vars.set_texture(slot, &top_tex); }
             draw.base().draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_top_decode),
+                id!(lm_top_decode),
                 &[top_base, top_range, 0.0, 0.0],
             );
             let lm_settled = self.gpu_baker.settled_uniform();
-            draw.base().draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &lm_settled);
+            draw.base().draw_vars.set_uniform(cx.cx, id!(lm_settled), &lm_settled);
             let (g_rect, g_world) = self.lm_ground.unwrap_or_default();
             draw.base().draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_ground_rect),
+                id!(lm_ground_rect),
                 &[g_rect.x, g_rect.y, g_rect.z, g_rect.w],
             );
             draw.base().draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_ground_world),
+                id!(lm_ground_world),
                 &[g_world.x, g_world.y, g_world.z, g_world.w],
             );
         }
@@ -1727,6 +1781,10 @@ impl Renderer {
     }
 
     pub(super) fn has_pbr_copy(&self, instances: &(impl ModelList + ?Sized), eligible: impl Fn(&ModelInstance) -> bool) -> bool {
+        // Most scenes have no attachments: their empty list asks here in every view.
+        if instances.view().len() == 0 {
+            return false;
+        }
         let shiny: std::collections::HashSet<&str> = self.static_models.iter()
             .filter(|(_, m)| m.wants_pbr).map(|(k, _)| k.as_str()).collect();
         !shiny.is_empty() && instances.view().live().any(|(_, inst)| shiny.contains(inst.model.as_str()) && eligible(inst))
@@ -1784,13 +1842,13 @@ impl Renderer {
         };
         // Bound by name: a fixed slot index lands on another map when the shader's texture list
         // changes (slot 6 is `ssao_map`: the lookup shaded the PBR lane and its rows moved parts).
-        let elem_slot = draw.skinned.draw_vars.texture_slot(cx.cx, live_id!(elem_map));
+        let elem_slot = draw.skinned.draw_vars.texture_slot(cx.cx, id!(elem_map));
         match (&self.element_lookup, elem_slot) {
             (Some((map, ctl)), Some(slot)) => {
                 draw.skinned.draw_vars.set_texture(slot, map);
-                draw.skinned.draw_vars.set_uniform(cx.cx, live_id!(elem_ctl), ctl);
+                draw.skinned.draw_vars.set_uniform(cx.cx, id!(elem_ctl), ctl);
             }
-            _ => draw.skinned.draw_vars.set_uniform(cx.cx, live_id!(elem_ctl), &[0.0, 0.0, 0.0, 0.0]),
+            _ => draw.skinned.draw_vars.set_uniform(cx.cx, id!(elem_ctl), &[0.0, 0.0, 0.0, 0.0]),
         }
         self.draw_models_inner(
             cx,
@@ -1892,7 +1950,7 @@ impl Renderer {
             draw.draw_vars.geometry_id = Some(sky.geometry.geometry_id());
             draw.draw_vars.set_texture(0, &sky.tex0);
             draw.draw_vars.set_texture(1, &sky.tex1);
-            draw.draw_vars.set_uniform(cx.cx, live_id!(lin_ctl), &lin);
+            draw.draw_vars.set_uniform(cx.cx, id!(lin_ctl), &lin);
             let shader_ready = draw.draw_vars.can_instance();
             if sky_trace_enabled() && sky.draw_trace & 2 == 0 {
                 let resident0 = match sky.tex0.get_format(cx.cx) {
@@ -1991,9 +2049,9 @@ impl Renderer {
         }
         let Some(id) = draw.draw_vars.draw_shader_id else { return };
         let maps = [
-            (live_id!(orm_map), Some(&m.orm)),
-            (live_id!(normal_map), m.surface.as_ref().map(|s| &s.normal)),
-            (live_id!(emissive_map), m.surface.as_ref().map(|s| &s.emissive)),
+            (id!(orm_map), Some(&m.orm)),
+            (id!(normal_map), m.surface.as_ref().map(|s| &s.normal)),
+            (id!(emissive_map), m.surface.as_ref().map(|s| &s.emissive)),
         ];
         for (name, texture) in maps {
             if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name).filter(|slot| *slot < draw.draw_vars.texture_slots.len()) {
@@ -2501,6 +2559,90 @@ mod moving_layer_tests {
         assert_eq!(before.iter().zip(&after).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 1);
     }
 
+    /// Copies of a model split into clusters share a draw per cluster, which
+    /// takes of each copy the clusters a test of that copy alone would draw.
+    #[test]
+    fn clustered_copies_share_draws_and_submit_no_other_cluster() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut diffuse = diffuse_draw(&mut cx);
+        let mut r = Renderer::default();
+        r.pbr_materials_enabled = false;
+        let mut source = super::super::prepared::terrain_fixture();
+        source.pbr.surface = None;
+        let uploaded = r.upload_static_preview(&mut cx, PreparedStaticPreview::prepare(source).unwrap());
+        r.install_uploaded_static("map", uploaded);
+        r.set_models((0..4).map(|i| {
+            let mut copy = ModelInstance::on_body_authored("map".into(), 1.0, Vec3f::default(), &Mat4f::identity());
+            copy.dynamic = false;
+            copy.transform = Mat4f::translation(vec3f(-512.0 + 150.0 * i as f32, 0.0, 1024.0 + 90.0 * i as f32));
+            copy
+        }).collect());
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList::new(&mut cx);
+        let mut shared = 0;
+        for (x, z) in [(0.0, 0.0), (300.0, 200.0), (500.0, 380.0), (700.0, 600.0)] {
+            // A 300 m square seen from above.
+            let mut clip = Mat4f::identity();
+            clip.v[0] = 1.0 / 150.0; clip.v[12] = -x / 150.0;
+            clip.v[5] = 0.0; clip.v[9] = 1.0 / 150.0; clip.v[13] = -z / 150.0;
+            clip.v[10] = 0.0; clip.v[6] = 0.01; clip.v[14] = 0.5;
+            let view = Frustum::from_clip_matrix(&clip);
+            r.placed_blocks.refresh(&r.static_models, &r.placed_models, r.placed_scene_signature);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            draw.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut draw);
+            let mut cx3d = Cx3d::new(&mut draw);
+            let rows = std::mem::take(&mut r.placed_models);
+            let mut stats = RenderStats::default();
+            r.draw_models_inner(
+                &mut cx3d, ModelDraw::Diffuse(&mut diffuse), LayerPhase::Opaque, Vec3f::default(), 1.0,
+                &rows, WorldModelLane::Placed, (Vec3f::default(), 0.0), &SunLight::default(), Some(&view), &mut stats,
+            );
+            let mut drawn = Vec::new();
+            let items = &cx3d.draw_lists[list.id()].draw_items;
+            // The first use of a publication has a list of its own.
+            let children = (0..items.len()).filter_map(|i| items[i].sub_list()).map(|child| &cx3d.draw_lists[child].draw_items);
+            for items in std::iter::once(items).chain(children) {
+                for item in (0..items.len()).map(|i| &items[i]) {
+                    let Some(stream) = item.retained_instances.as_ref() else { continue };
+                    let geometry = item.draw_call().unwrap().geometry_id.unwrap();
+                    let slots = stream.data().len() / stream.count();
+                    let whole = [0..stream.count() as u32];
+                    let ranges = if item.instance_ranges.is_empty() { &whole[..] } else { &item.instance_ranges[..] };
+                    let before = drawn.len();
+                    drawn.extend(ranges.iter().cloned().flatten().map(|row| (geometry, stream.data()[row as usize * slots + 14] as i32)));
+                    shared += (drawn.len() - before > 1) as usize;
+                }
+            }
+            let model = &r.static_models[0].1;
+            let layers = 1 + model.extra_draws.len();
+            assert!(layers > 1);
+            let m = Vec3f::all(0.05);
+            let mut wanted = Vec::new();
+            let mut triangles = 0;
+            for (_, copy) in rows.view().live().filter(|(_, c)| view.intersects_obb(model.min - m, model.max + m, &c.transform)) {
+                for layer in 0..layers {
+                    let (geometry, .., material) = model.layer_draw(ModelLayer::Body(layer)).unwrap();
+                    let (lo, hi) = material.cluster_bounds.unwrap();
+                    if !view.intersects_obb(lo - m, hi + m, &copy.transform) { continue; }
+                    wanted.push((geometry, copy.transform.v[12] as i32));
+                    triangles += cx3d.cx.geometries[geometry].index_count / 3;
+                }
+            }
+            r.placed_models = rows;
+            let key = |v: &(GeometryId, i32)| (format!("{:?}", v.0), v.1);
+            drawn.sort_by_key(key);
+            wanted.sort_by_key(key);
+            assert!(!wanted.is_empty());
+            assert_eq!(drawn, wanted, "from {x} {z}");
+            assert_eq!(stats.submitted_triangles, triangles);
+            list.end(&mut draw);
+            draw.end_pass(&pass);
+        }
+        assert!(shared > 0, "neighbours went out in one draw");
+    }
+
     /// Copies at one level share a draw; a copy in a level's crossfade, in the
     /// stand-in's, or whose sun shadow is changing hands draws on its own.
     #[test]
@@ -2639,6 +2781,9 @@ mod moving_layer_tests {
     fn the_same_moving_part_on_every_copy_is_one_draw_item() {
         let model = StaticModel::parse_glb(&rooms_and_door_glb(Door::Animated)).unwrap();
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Every variant is ready on a headless device.
+        use makepad_draw::makepad_platform::makepad_hal::{backend_id, HalInfo};
+        cx.hal_attach_session(HalInfo { backend: backend_id::HEADLESS, ..Default::default() });
         let mut diffuse = diffuse_draw(&mut cx);
         let mut renderer = Renderer::default();
         renderer.pbr_materials_enabled = false;
@@ -2677,6 +2822,9 @@ mod moving_layer_tests {
         };
         assert_eq!(drawn(body), (1, 4), "the room bodies: one item of four copies");
         assert_eq!(drawn(door), (1, 4), "the doors: one item of four copies");
+        let shader = |geometry| (0..items.len()).find_map(|i| items[i].draw_call().filter(|call| call.geometry_id == Some(geometry))).unwrap().draw_shader_id;
+        assert_ne!(Some(shader(body)), diffuse.draw_vars.draw_shader_id, "a solid body takes the variant that cuts no pixel");
+        assert_eq!(shader(door), shader(body), "and so does its solid moving part");
         list.end(&mut draw);
         draw.end_pass(&pass);
     }

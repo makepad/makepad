@@ -323,7 +323,7 @@ mod tests {
             let mut list = list.borrow_mut::<View>().unwrap();
             let proto = vm.eval(script! { mod.widgets.View{width: 1 height: 1} });
             for i in 0..600 {
-                let id = if i == 510 { live_id!(needle) } else { LiveId(0) };
+                let id = if i == 510 { id!(needle) } else { LiveId(0) };
                 list.children.push((id, WidgetRef::script_from_value(vm, proto)));
             }
             root

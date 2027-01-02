@@ -783,11 +783,25 @@ pub struct PrewarmStatus {
     pub cached: u32,
 }
 
+/// Clearing the compile cache, as the host last reported it.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub enum CacheClear {
+    Ready,
+    Running,
+    Done,
+    /// Done, but some of its files stay until the running apps that use them end.
+    Reclaiming,
+    /// Why the last clear stopped.
+    Failed(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, SerJson, DeJson)]
 pub struct JitStatus {
     /// Size of the compile cache; `None` while it is measured or unknown.
     pub cache_size: Option<String>,
     pub prewarm: Option<PrewarmStatus>,
+    /// `None`: this desktop cannot clear its cache, or is from before it could.
+    pub clear: Option<CacheClear>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SerJson, DeJson)]
@@ -851,6 +865,9 @@ pub struct HardwareStatus {
     pub sandbox: Option<SandboxStatus>,
     pub about: AboutStatus,
     pub power: PowerStatus,
+    /// The machine's time zone, an IANA name or a POSIX rule; `None` where the desktop does not
+    /// set it.
+    pub time_zone: Option<String>,
     pub can_check_update: bool,
     /// Crash reports waiting; `None` where the desktop keeps none.
     pub crashes: Option<Vec<String>>,
@@ -892,12 +909,16 @@ pub enum HardwareAction {
     DisconnectViewer(u32),
     Eject(String),
     Prewarm(PrewarmControl),
+    /// Drops the compiled code of every app but the running desktop.
+    ClearCache,
     LockVault,
     /// Unlocks the vault, or sets it up, with the passphrase typed into System Settings, which the
     /// desktop takes from that window's own field (it is part of the desktop); the words never
     /// travel. Asked from anywhere else, it opens System Settings on the vault.
     UnlockVault,
     RevokeOrigin(String),
+    /// An IANA name (`Europe/Amsterdam`) or a POSIX rule.
+    SetTimeZone(String),
     CheckForUpdate,
     Restart,
     ShutDown,
@@ -1017,8 +1038,10 @@ mod tests {
             HardwareAction::Watch(true),
             HardwareAction::SetDisplayMode { output: "card0-DP-1".into(), mode: "3840x2160@60".into() },
             HardwareAction::Prewarm(PrewarmControl::Pause),
+            HardwareAction::ClearCache,
             HardwareAction::RevokeOrigin("https://a \"b\".example".into()),
             HardwareAction::LockVault,
+            HardwareAction::SetTimeZone("Europe/Amsterdam".into()),
         ] {
             let json = action.to_json();
             assert_eq!(HardwareAction::from_json(&json), Some(action));
@@ -1039,7 +1062,15 @@ mod tests {
         let snapshot = status.attach(&print.attach(&settings.to_json()));
         assert_eq!(HardwareStatus::detach(&snapshot), Some(status));
         assert_eq!(PrintStatus::detach(&snapshot), Some(print));
-        assert_eq!(OsSettings::from_json(&snapshot), Some(settings));
+        assert_eq!(OsSettings::from_json(&snapshot).as_ref(), Some(&settings));
         assert_eq!(HardwareStatus::detach(&OsSettings::default().to_json()), None);
+        // a desktop from before the cache could be cleared
+        let mut jit = JitStatus { cache_size: Some("1.0 MB".into()), prewarm: None, clear: Some(CacheClear::Ready) };
+        let now = HardwareStatus { jit: Some(jit.clone()), ..Default::default() }.attach(&settings.to_json());
+        assert_eq!(HardwareStatus::detach(&now).unwrap().jit, Some(jit.clone()));
+        let clear = format!(r#","clear":{}"#, CacheClear::Ready.serialize_json());
+        assert!(now.contains(&clear), "{now}");
+        jit.clear = None;
+        assert_eq!(HardwareStatus::detach(&now.replace(&clear, "")).unwrap().jit, Some(jit));
     }
 }

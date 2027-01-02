@@ -103,7 +103,7 @@ pub enum SortCycle {
 
 /// The chooser row that puts the defaults back.
 pub fn grid_columns_reset_id() -> LiveId {
-    live_id!(grid_columns_default)
+    id!(grid_columns_default)
 }
 
 /// The arrangement: see the module docs.

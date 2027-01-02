@@ -20,7 +20,7 @@ use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::tcx::Tcx;
 use crate::lexer::T;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap, HashSet};
 
 pub const UNUSED_IMPORTS: Lint = lint::lint("unused_imports");
 pub const REDUNDANT_IMPORTS: Lint = lint::lint("redundant_imports");
@@ -32,7 +32,7 @@ pub const UNUSED_EXTERN_CRATES: Lint = lint::lint("unused_extern_crates");
 static METHOD_TRAITS: relax_session::sync::Mutex<Option<HashMap<u32, HashSet<DefId>>>> = relax_session::sync::Mutex::new(None);
 
 pub fn reset() {
-    *METHOD_TRAITS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
+    *METHOD_TRAITS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::default());
 }
 
 /// The traits each checked crate's bodies call methods of, taken once the bodies are checked.
@@ -76,7 +76,7 @@ pub fn note_scope_traits(prog: &Program, krate: u32, m: u32, item: &str) {
         stack.push(mi);
         s = prog.mods[mi as usize].lexical_parent;
     }
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::default();
     while let Some(mi) = stack.pop() {
         if !seen.insert(mi) { continue; }
         let md = &prog.mods[mi as usize];
@@ -297,22 +297,23 @@ struct Scope<'a> {
 /// The macros the body of the `macro_rules!` called `name` invokes (`other!(..)`): the
 /// invocation of a macro is a use of the names its expansion invokes in the caller's scope.
 fn body_macro_calls(prog: &Program, name: &str, out: &mut Vec<String>) {
-    use crate::macros::TNode;
-    fn walk(ns: &[TNode], out: &mut Vec<String>) {
+    use crate::macros::{Nodes, RuleSet, TNode};
+    fn walk(rules: &RuleSet, nodes: Nodes, out: &mut Vec<String>) {
         let mut prev: Option<&str> = None;
-        for n in ns {
-            match n {
+        for n in rules.body(nodes) {
+            match *n {
                 TNode::Tok(t) => {
-                    if t.kind == crate::lexer::T::Not { if let Some(p) = prev { out.push(p.to_string()); } }
-                    prev = if matches!(t.kind, crate::lexer::T::Ident | crate::lexer::T::RawIdent) { Some(&t.text) } else { None };
+                    let kind = rules.tok(t).kind;
+                    if kind == crate::lexer::T::Not { if let Some(p) = prev { out.push(p.to_string()); } }
+                    prev = if matches!(kind, crate::lexer::T::Ident | crate::lexer::T::RawIdent) { Some(rules.tok_text(t)) } else { None };
                 }
-                TNode::Rep(inner, _, _) | TNode::Group(_, _, inner) => { walk(inner, out); prev = None; }
+                TNode::Rep { nodes, .. } | TNode::Group { nodes, .. } => { walk(rules, nodes, out); prev = None; }
                 _ => prev = None,
             }
         }
     }
     for d in prog.macros.defs.get(name).into_iter().flatten() {
-        for (_, body) in &d.arms { walk(body, out); }
+        for arm in d.rules.arms() { walk(&d.rules, arm.body, out); }
     }
 }
 
@@ -464,7 +465,7 @@ pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateI
     let _quiet = crate::program::QuietLookups::begin();
     let mut pt = crate::lint_dead::PartTimes::new("lint_imports::written_cached");
     // the files the crate's scopes can be in
-    let mut files: HashSet<u32> = HashSet::new();
+    let mut files: HashSet<u32> = HashSet::default();
     for &m in &c.mods {
         if prog.mods[m as usize].lexical_parent.is_none() { files.insert(module_file(prog, m)); }
     }
@@ -473,7 +474,7 @@ pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateI
         if matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && prog.is_live_def(d) { files.insert(def.file); }
     }
     cache.retain(|f, w| files.contains(f) && w.deps.iter().all(|&v| prog.is_current_version(v)));
-    let missing: HashSet<u32> = files.iter().copied().filter(|f| !cache.contains_key(f)).collect();
+    let missing: std::collections::HashSet<u32> = files.iter().copied().filter(|f| !cache.contains_key(f)).collect();
     pt.mark("files");
     if !missing.is_empty() {
         for &f in &missing { cache.insert(f, FileWritten { deps: vec![f], ..Default::default() }); }
@@ -508,7 +509,7 @@ pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateI
 
 /// The scopes of `files` (None: every file of the crate), with the macro names written in each
 /// and the ones written by path.
-fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: Option<&HashSet<u32>>) -> Vec<ScopePart<'a>> {
+fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: Option<&std::collections::HashSet<u32>>) -> Vec<ScopePart<'a>> {
     let mut scopes: Vec<Scope> = Vec::new();
     let mut deps: Vec<[u32; 2]> = Vec::new();
     for &m in &c.mods {
@@ -563,7 +564,7 @@ fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: O
     // bindings are not resolved through the module maps, so a macro import is judged by them
     scopes.into_iter().zip(deps).map(|(sc, deps)| {
         let toks = &tokens[&sc.file];
-        let mut names: HashSet<String> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::default();
         for &(lo, hi) in &sc.ranges {
             let a = toks.idents.partition_point(|i| i.site < lo);
             for id in &toks.idents[a..] {
@@ -606,7 +607,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
         unused_extern_crates(prog, sc, &mut out);
     }
     // the macro names written anywhere in each crate
-    let mut crate_written: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut crate_written: HashMap<u32, HashSet<String>> = HashMap::default();
     for (si, sc) in scopes.iter().enumerate() {
         if sc.module == u32::MAX { continue; }
         crate_written.entry(prog.mods[sc.module as usize].krate).or_default().extend(written[si].iter().cloned());
@@ -695,7 +696,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
 /// a glob imported more than once is not judged. One pass over the scope's `use` items.
 fn scope_glob_counts<'a>(prog: &'a Program, sc: &Scope<'a>) -> HashMap<Vec<&'a str>, usize> {
     let pf = &prog.files[sc.file as usize];
-    let mut counts: HashMap<Vec<&str>, usize> = HashMap::new();
+    let mut counts: HashMap<Vec<&str>, usize> = HashMap::default();
     for &o in &sc.items {
         let oi = sc.ast.item(o);
         let ItemKind::Use(r) = oi.kind else { continue };
@@ -765,7 +766,7 @@ fn path_reach(prog: &Program, sc: &Scope<'_>, toks: &FileTokens<'_>) -> Vec<(u32
 
 fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope<'_>], written: &[Cow<'_, HashSet<String>>], by_path: Vec<(u32, String)>) -> HashMap<u32, HashSet<String>> {
     let module_of = |d: DefId| -> Option<u32> { (prog.def(d).kind == DefKind::Mod).then(|| prog.def(d).sub) };
-    let mut reached: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut reached: HashMap<u32, HashSet<String>> = HashMap::default();
     let mut pt = crate::lint_dead::PartTimes::new("lint_imports::macro_reach");
     // macro calls by path
     for (m, name) in by_path { reached.entry(m).or_default().insert(name); }
@@ -781,12 +782,12 @@ fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope
     }
     pt.mark("use paths");
     // glob imports: what a module writes (or is reached by) reaches the modules it glob-imports
-    let mut seen: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut seen: HashMap<u32, HashSet<String>> = HashMap::default();
     for (si, sc) in scopes.iter().enumerate() {
         if sc.block || sc.module == u32::MAX { continue; }
         seen.entry(sc.module).or_default().extend(written[si].iter().cloned());
     }
-    let mut flow: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut flow: HashMap<u32, HashSet<String>> = HashMap::default();
     loop {
         let mut changed = false;
         for &w in &c.mods {
@@ -989,7 +990,7 @@ impl Ctx<'_, '_> {
                 // the module and what it glob-imports in turn: its macros written here, its
                 // traits whose methods are called
                 let mut stack = vec![td.sub];
-                let mut seen: HashSet<u32> = HashSet::new();
+                let mut seen: HashSet<u32> = HashSet::default();
                 while let Some(mi) = stack.pop() {
                     if !seen.insert(mi) { continue; }
                     let m = &prog.mods[mi as usize];

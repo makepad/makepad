@@ -9,7 +9,7 @@
 use crate::audio_dec::HostAudioDecoder;
 use crate::audio_mixer::{AudioVoice, MIXER_SAMPLE_RATE};
 use crate::feeder::PlaybackDecoder;
-use crate::session::{avcc_to_annex_b, picture_frame, PictureDecoder, PictureFormat, RECYCLE_CHANNEL_CAP};
+use crate::session::{avcc_to_annex_b, forget_lost, picture_frame, PictureDecoder, PictureFormat, RECYCLE_CHANNEL_CAP};
 use makepad_video::{DecodedFrame, StreamVideoCodec, VideoFileError, VideoStreamDecoder};
 use makepad_web_types::media::{EncodedAudioPacket, MediaDecodeError, VideoFrameSurface};
 use makepad_web_types::media_store::CodedFrame;
@@ -35,6 +35,8 @@ pub struct StreamPlaybackDecoder {
     format: PictureFormat,
     /// The time and duration of each frame inside the decoder, by the 100 ns time its picture carries.
     inside: HashMap<i64, (i64, i64)>,
+    /// The times of frames the last push settled without a picture.
+    lost: Vec<i64>,
     batch: Vec<DecodedFrame>,
     recycle_tx: SyncSender<Vec<u8>>,
     recycle_rx: Receiver<Vec<u8>>,
@@ -57,8 +59,8 @@ impl StreamPlaybackDecoder {
         let generation = audio.as_ref().map_or(0, |audio| audio.voice.generation());
         let packet = EncodedAudioPacket { pts_ns: 0, duration_ns: 0, discard_padding_ns: 0, config_gen: 0, bytes: Vec::new() };
         Self {
-            open_video, video: None, nal_length_size, format, inside: HashMap::new(), batch: Vec::new(), recycle_tx,
-            recycle_rx, audio, generation, target_ns: 0, packet, pcm: Vec::new(), unqueued: None, audio_end_ns: 0,
+            open_video, video: None, nal_length_size, format, inside: HashMap::new(), lost: Vec::new(), batch: Vec::new(),
+            recycle_tx, recycle_rx, audio, generation, target_ns: 0, packet, pcm: Vec::new(), unqueued: None, audio_end_ns: 0,
             audio_flushed: false,
         }
     }
@@ -128,13 +130,22 @@ impl PlaybackDecoder for StreamPlaybackDecoder {
             n => avcc_to_annex_b(&frame.bytes, usize::from(n)),
         };
         let pts_100ns = frame.pts_ns / 100;
-        self.inside.insert(pts_100ns, (frame.pts_ns, frame.duration_ns));
+        let payload = annex_b.as_deref().unwrap_or(&frame.bytes);
+        self.lost.clear();
+        self.lost.extend(self.inside.insert(pts_100ns, (frame.pts_ns, frame.duration_ns)).map(|(pts_ns, _)| pts_ns));
         self.batch.clear();
-        if let Err(e) = video.push_packet_into(annex_b.as_deref().unwrap_or(&frame.bytes), pts_100ns, &mut self.batch) {
+        if let Err(e) = video.push_packet_into(payload, pts_100ns, &mut self.batch) {
             self.inside.remove(&pts_100ns);
             return Err(MediaDecodeError::DecodeFailed(format!("video decode: {e}")));
         }
+        if frame.is_keyframe && video.settles_earlier(payload) {
+            forget_lost(&mut self.inside, pts_100ns, &self.batch, |&(pts_ns, _)| self.lost.push(pts_ns));
+        }
         self.take_pictures(out)
+    }
+
+    fn take_lost_video(&mut self, out: &mut Vec<i64>) {
+        out.append(&mut self.lost);
     }
 
     fn collect_video(&mut self, out: &mut Vec<VideoFrameSurface>) -> Result<bool, MediaDecodeError> {
@@ -162,6 +173,7 @@ impl PlaybackDecoder for StreamPlaybackDecoder {
         self.video = None;
         self.batch.clear();
         self.inside.clear();
+        self.lost.clear();
     }
 
     fn push_audio(&mut self, frame: &CodedFrame) -> Result<bool, MediaDecodeError> {
@@ -229,7 +241,8 @@ impl PlaybackDecoder for StreamPlaybackDecoder {
 pub(crate) mod tests {
     use super::*;
     use crate::audio_mixer::{BrowserAudioMixer, VoiceHandle};
-    use crate::feeder::{coded_source, AutonomousPlayback, CodedSnapshot, CodedSource, NextStep, PlaybackStats};
+    use crate::feeder::{coded_source, AutonomousPlayback, CodedSnapshot, CodedSource, NextStep, PlaybackStats, REORDER_DEPTH};
+    use crate::session::tests::OrderingDecoder;
     use crate::sink::{SinkWakes, SurfaceControl, SurfaceSource, VideoSurface};
     use makepad_video::{CloseRequest, VideoColor};
     use makepad_web_types::media::{
@@ -331,6 +344,10 @@ pub(crate) mod tests {
 
     impl Rig {
         fn new(seconds: i64) -> Self {
+            Self::playing(media(seconds), seconds, || Box::new(LateDecoder::default()))
+        }
+
+        fn playing(media: CodedSnapshot<()>, seconds: i64, decoder: fn() -> Box<dyn PictureDecoder>) -> Self {
             let worker_wakes = Arc::new(AtomicUsize::new(0));
             let wake = {
                 let n = worker_wakes.clone();
@@ -353,12 +370,12 @@ pub(crate) mod tests {
                 let opened = opened.clone();
                 Box::new(move || {
                     opened.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(LateDecoder::default()) as Box<dyn PictureDecoder>)
+                    Ok(decoder())
                 })
             };
             let decoder = StreamPlaybackDecoder::new(open, 0, PictureFormat::default(), Some(audio));
             let player = AutonomousPlayback::new(decoder, sink, snapshots);
-            page.publish(media(seconds));
+            page.publish(media);
             Rig {
                 player, source, control, page, mixer, voice, opened, worker_wakes, seen_wakes: 0, deadline: None, underruns: 0,
                 end_ns: seconds * 1_000 * MS,
@@ -440,6 +457,27 @@ pub(crate) mod tests {
         assert!(rig.voice.voice().clock_snapshot().drained_eos, "all audio played out");
         assert!(rig.control.ended(), "drained, shown and played out");
         assert_eq!(rig.opened.load(Ordering::Relaxed), 1);
+    }
+
+    /// Every IDR after the first drops the 16 pictures that wait in the decoder. Their packets do not
+    /// count as inside any longer, or the next 8 would reach `DECODER_DEPTH` with no picture to come.
+    #[test]
+    fn a_key_frame_that_drops_a_full_picture_buffer_never_stalls() {
+        const GOP: i64 = 30;
+        let mut film = media(4);
+        let video: Vec<_> = (0..100).map(|i| CodedFrame {
+            dts_ns: i * FRAME_NS, pts_ns: i * FRAME_NS, duration_ns: FRAME_NS, discard_padding_ns: 0, is_keyframe: i % GOP == 0,
+            config_gen: 1, bytes: vec![u8::from(i > 0 && i % GOP == 0); 16],
+        }).collect();
+        film.video = FrameIndex::from_sorted(&mut video.into_iter(), &mut |_| (), 100);
+        let mut rig = Rig::playing(film, 4, || Box::new(OrderingDecoder { waiting: Vec::new(), depth: REORDER_DEPTH }));
+        rig.pace(true, 0, 0);
+        let mut shown = Vec::new();
+        rig.run(0, 4_200 * MS as u64, &mut shown);
+        let kept = (0..100).filter(|i| i % GOP < GOP - REORDER_DEPTH as i64 || *i >= 90).map(|i| i * 40);
+        assert!(shown.iter().copied().eq(kept), "{shown:?}");
+        assert!(rig.control.ended(), "{:?}", rig.player.stats());
+        assert_eq!(rig.underruns, 0);
     }
 
     #[test]

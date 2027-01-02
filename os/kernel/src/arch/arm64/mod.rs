@@ -4,12 +4,16 @@
 
 mod board;
 #[cfg_attr(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))), path = "board/rpi5/store.rs")]
+#[cfg_attr(feature = "board-rk3566", path = "board/rk3566/store.rs")]
 mod boot_store;
 // The shared PAL and loader still refer to the first 4 KiB board's service names.
 #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
 use board::rpi5::{self as rk3399_boot, console as dho900_display, console as pstore_console, peripherals as dho900_hw};
+#[cfg(feature = "board-rk3566")]
+use board::rk3566::{self as rk3399_boot, headless as dho900_display, headless as dho900_hw, headless as pstore_console};
 mod ota_patch;
 mod raw_net;
+mod run_queue;
 mod usb_platform;
 mod update;
 pub mod context;
@@ -42,6 +46,9 @@ mod dho900_hw;
 #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
 #[path = "board/rk3399/dwc3_usb.rs"]
 mod dwc3_usb;
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+#[path = "board/rk3399/dwc3_gadget.rs"]
+mod dwc3_gadget;
 pub mod entry;
 #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
 #[path = "board/rk3399/gmac_safe.rs"]
@@ -76,11 +83,14 @@ mod rk3399_sd;
 #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
 #[path = "board/rk3399/sd_idmac_mem.rs"]
 mod sd_idmac_mem;
+#[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
+#[path = "board/rk3399/vepu.rs"]
+mod vepu;
 #[cfg(feature = "board-apple")]
 mod reclaim;
 mod store_mmap;
 pub mod timer;
-#[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+#[cfg(feature = "uart8250")]
 pub mod uart8250;
 #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
 pub(crate) use board::rpi5::console as uart8250;

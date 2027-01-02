@@ -165,11 +165,11 @@ fn script(leg: &Leg, tail: &dyn Fn(&str) -> String) -> Value {
         ("name", s(format!("{}{where_}", leg.name))),
         ("state", s(step_state(&leg.state))),
         ("seconds", Value::Null),
-        ("command", s(&leg.lease)),
+        ("command", s(leg.lease.as_str())),
         ("detail", s(&detail)),
     ]);
     obj(vec![
-        ("name", s(&leg.name)),
+        ("name", s(leg.name.as_str())),
         ("verdict", s(script_verdict(&leg.state))),
         ("previous", Value::Null),
         ("seconds", Value::Null),
@@ -295,7 +295,7 @@ mod tests {
         d.verify.failures.push(Failure {
             pair: b.clone(),
             at_ms: 5_000,
-            blame: Some(Blame { repo: "work".into(), sha: "b".repeat(40), subject: "x".into(), good: a.clone(), bad: b.clone() }),
+            blame: Some(Blame { repo: "work".into(), sha: "b".repeat(40).into(), subject: "x".into(), good: a.clone(), bad: b.clone() }),
             unresolved: String::new(),
             legs: vec![leg("ci-cross", "fail", "cross.log"), leg("ci-apple", "ok", "apple.log")],
         });
@@ -345,7 +345,7 @@ mod tests {
         let mut d = Doc::default();
         let p = Pair::new(&"e".repeat(40), &"c".repeat(40));
         let shard = |id: &str, state: &str, errors: Vec<String>| CiShard { id: id.into(), state: state.into(), node: "node-c".into(), summary: "x".into(), errors, ..Default::default() };
-        d.ci.run = Some(CiRun { id: "R".into(), pair: p.clone(), started_ms: 10_000, verdict: "running".into(), shards: vec![shard("smoke:apps/calc", "fail", vec!["error[E1]: boom".into()]), shard("jit:01", "run", vec![]), shard("live:replay", crate::state::NO_VERDICT, vec![])], ..Default::default() });
+        d.ci.run = Some(CiRun { id: "R".into(), pair: p.clone(), started_ms: 10_000, verdict: "running".into(), shards: vec![shard("smoke:apps/calc", "fail", vec!["error[E1]: boom".into()]), shard("jit:01", "run", vec![]), shard("live:replay", crate::state::NO_VERDICT, vec![])].into(), ..Default::default() });
         let v = status_value(&d, 1, &|_| String::new());
         let br = get(&v, &["branches", "0"]);
         assert_eq!(get(br, &["verdict"]).as_str(), Some("red"));
@@ -368,7 +368,7 @@ mod tests {
         let mut d = Doc::default();
         let (old, red, newer) = (Pair::new(&"1".repeat(40), &"c".repeat(40)), Pair::new(&"2".repeat(40), &"c".repeat(40)), Pair::new(&"3".repeat(40), &"c".repeat(40)));
         let shard = |state: &str| CiShard { id: "smoke:windows:apps/x".into(), state: state.into(), node: "node-b".into(), summary: "x".into(), errors: vec!["E0433: failed to resolve".into()], ..Default::default() };
-        let run = |id: &str, pair: &Pair, verdict: &str, ended_ms: u64| CiRun { id: id.into(), pair: pair.clone(), started_ms: ended_ms - 1, ended_ms, verdict: verdict.into(), shards: vec![shard(if verdict == "ok" { "ok" } else { "fail" })], ..Default::default() };
+        let run = |id: &str, pair: &Pair, verdict: &str, ended_ms: u64| CiRun { id: id.into(), pair: pair.clone(), started_ms: ended_ms - 1, ended_ms, verdict: verdict.into(), shards: vec![shard(if verdict == "ok" { "ok" } else { "fail" })].into(), ..Default::default() };
         d.ci.runs.push(run("128", &old, "ok", 1_000));
         d.ci.runs.push(run("129", &red, "fail", 2_000));
         // an incomplete run after the red is no verdict either

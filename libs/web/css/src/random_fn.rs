@@ -242,7 +242,7 @@ pub(crate) fn parse_sharing(t: &[Token]) -> Option<RandomSharing> {
                 }
             }
             Token::Ident(w) if w.starts_with("--") => {
-                if auto || out.dashed.replace(w.clone()).is_some() {
+                if auto || out.dashed.replace(w.to_string()).is_some() {
                     return None;
                 }
             }
@@ -252,7 +252,7 @@ pub(crate) fn parse_sharing(t: &[Token]) -> Option<RandomSharing> {
                 } else if w.eq_ignore_ascii_case("property-index-scoped") {
                     RandomScope::PropertyIndex
                 } else if w.len() > 3 && w[..3].eq_ignore_ascii_case("ua-") {
-                    RandomScope::Ua(w.clone())
+                    RandomScope::Ua(w.to_string())
                 } else {
                     return None;
                 };
@@ -385,7 +385,7 @@ fn canonicalize_random_from(prop: &str, tokens: &mut Vec<Token>, index: &mut u32
             if n > 0 {
                 new_args.push(Token::Whitespace);
             }
-            new_args.push(Token::Ident(w));
+            new_args.push(Token::Ident(w.into()));
         }
         new_args.extend([Token::Comma, Token::Whitespace]);
         new_args.extend(args[key_len..].iter().skip_while(|t| **t == Token::Whitespace).cloned());

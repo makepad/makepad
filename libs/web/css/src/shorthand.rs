@@ -5,6 +5,7 @@ use crate::parser::Declaration;
 use crate::style::*;
 use crate::tokenizer::{block_end, Token};
 use crate::values::*;
+use makepad_compact_str::CompactStr;
 use makepad_web_types::{BorderStyle, Color};
 use std::sync::{Arc, OnceLock};
 
@@ -29,7 +30,7 @@ pub(crate) fn expand_quad<T: Clone>(values: impl IntoIterator<Item = T>) -> Opti
 }
 
 pub(crate) fn ident_tok(s: &str) -> Vec<Token> {
-    vec![Token::Ident(s.to_string())]
+    vec![Token::Ident(s.into())]
 }
 
 /// Tokenize a canonical space-separated sequence of CSS keywords.
@@ -40,7 +41,7 @@ pub(crate) fn keyword_tokens(s: &str) -> Vec<Token> {
         if i > 0 {
             out.push(Token::Whitespace);
         }
-        out.push(Token::Ident(part.to_owned()));
+        out.push(Token::Ident(part.into()));
     }
     out
 }
@@ -611,7 +612,7 @@ pub(crate) enum Prepared {
 /// A custom property declaration: its canonical tokens and, unregistered, its specified ones.
 pub(crate) struct CustomDecl {
     pub(crate) urls: Option<crate::parser::SheetUrls>,
-    pub(crate) name: String,
+    pub(crate) name: CompactStr,
     pub(crate) canonical: Arc<Vec<Token>>,
     pub(crate) specified: Option<Arc<Vec<Token>>>,
     pub(crate) spelling: Option<Arc<str>>,
@@ -619,7 +620,7 @@ pub(crate) struct CustomDecl {
 
 /// A declaration that substitutes `var()`, `env()`, `attr()` or `if()`: property name and value.
 pub(crate) struct VarDecl {
-    pub(crate) name: String,
+    pub(crate) name: CompactStr,
     pub(crate) tokens: Box<[Token]>,
 }
 

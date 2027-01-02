@@ -146,6 +146,12 @@ pub fn decode_block(head: &BlockHead, i: u32, stored: &[u8], out: &mut [u8]) -> 
 /// stored range in them (for per-block digests).
 #[cfg(any(test, feature = "alloc"))]
 pub fn encode_blocks(raw: &[u8], block_raw: u32) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<Range<usize>>), WireError> {
+    encode_blocks_with(raw, block_raw, false)
+}
+
+/// [`encode_blocks`], with `optimal` compressed by [`crate::frame::Lz4Optimal`].
+#[cfg(any(test, feature = "alloc"))]
+pub fn encode_blocks_with(raw: &[u8], block_raw: u32, optimal: bool) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<Range<usize>>), WireError> {
     use alloc::vec::Vec;
     require(block_raw > 0, "block size")?;
     let count = u32::try_from(raw.len().div_ceil(block_raw as usize)).map_err(|_| WireError::Overflow { field: "block count" })?;
@@ -153,9 +159,13 @@ pub fn encode_blocks(raw: &[u8], block_raw: u32) -> Result<(alloc::vec::Vec<u8>,
     let mut blocks: Vec<u8> = Vec::new();
     let mut ends = Vec::new();
     let mut scratch: Vec<u8> = Vec::new();
+    let mut optimal = optimal.then(crate::frame::Lz4Optimal::default);
     for chunk in raw.chunks(block_raw as usize) {
         scratch.clear();
-        crate::frame::lz4_encode(chunk, &[], &mut scratch)?;
+        match &mut optimal {
+            Some(encoder) => { encoder.encode(chunk, &[], &mut scratch)?; }
+            None => crate::frame::lz4_encode_table(chunk, &mut scratch)?,
+        }
         blocks.put(if scratch.len() < chunk.len() { &scratch } else { chunk })?;
         ends.push(blocks.len());
     }

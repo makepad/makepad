@@ -14,13 +14,14 @@ use crate::config::{ChunkGeometry, AUDIO_CHANNELS, FEATURES, FREQ_BINS};
 use crate::demix::ChunkSeparator;
 use crate::model::{
     apply_mask, as_bytes, command_buffer_ops_limit, f32_from_bytes, istft_threads, pack_features,
-    StereoBuf, CB_MAX_BYTES,
+    IstftWorker, StereoBuf, CB_MAX_BYTES,
 };
 use crate::stft::Stft;
 use crate::weights::{StemsWeights, DEFAULT_GRAPH_EXTRA_BYTES};
 use makepad_ai_common::backend::{
     BufferStorageMode, DeviceGraphSession, DeviceRuntime, GraphDevice,
 };
+use makepad_ai_common::resident::resident_zeros;
 use makepad_ai_common::{DiffusionError, Result};
 use std::path::Path;
 
@@ -44,7 +45,10 @@ pub struct VocalsModel {
     /// The averaged mask of the last chunk, `[4100, frames]`.
     mask: Vec<f32>,
     inverse_band_counts: Vec<f32>,
-    istft_threads: usize,
+    /// One per channel where the channels run side by side, else one.
+    workers: Vec<IstftWorker>,
+    /// The vocal of the last chunk.
+    vocals: StereoBuf,
 }
 
 impl VocalsModel {
@@ -93,21 +97,21 @@ impl VocalsModel {
             BufferStorageMode::Shared,
         )?;
         let frames = geometry.frames;
+        let stft = Stft::bs_roformer();
+        // One inverse transform per channel is all the CPU work there is.
+        let threads = istft_threads().min(AUDIO_CHANNELS);
         Ok(Self {
             geometry,
             weights,
             graph,
             session,
-            stft: Stft::bs_roformer(),
-            features: vec![0.0; FEATURES * frames],
-            spectrum: [
-                vec![0.0; FREQ_BINS * frames * 2],
-                vec![0.0; FREQ_BINS * frames * 2],
-            ],
-            mask: vec![0.0; FEATURES * frames],
+            features: resident_zeros(FEATURES * frames),
+            spectrum: std::array::from_fn(|_| resident_zeros(FREQ_BINS * frames * 2)),
+            mask: resident_zeros(FEATURES * frames),
             inverse_band_counts: inverse_band_counts(),
-            // One inverse transform per channel is all the CPU work there is.
-            istft_threads: istft_threads().min(AUDIO_CHANNELS),
+            workers: (0..threads).map(|_| IstftWorker::new(&stft, geometry)).collect(),
+            vocals: StereoBuf::resident(geometry.samples),
+            stft,
         })
     }
 
@@ -124,7 +128,6 @@ impl VocalsModel {
     /// whatever tensor the graph was built to return.
     fn forward(&mut self, chunk: &StereoBuf) -> Result<Vec<u8>> {
         let samples = self.geometry.samples;
-        let frames = self.geometry.frames;
         if chunk.left.len() != samples || chunk.right.len() != samples {
             return Err(DiffusionError::model(format!(
                 "vocals: chunk must be {samples} frames per channel, got {}/{}",
@@ -133,15 +136,13 @@ impl VocalsModel {
             )));
         }
         for ch in 0..AUDIO_CHANNELS {
-            let (spec, got) = self.stft.forward(chunk.channel(ch));
-            if got != frames {
-                return Err(DiffusionError::model(format!(
-                    "vocals: stft produced {got} frames, expected {frames}"
-                )));
-            }
-            self.spectrum[ch].copy_from_slice(&spec);
+            self.stft.forward_into(
+                chunk.channel(ch),
+                &mut self.workers[0].scratch,
+                &mut self.spectrum[ch],
+            );
         }
-        pack_features(&self.spectrum, &mut self.features, frames);
+        pack_features(&self.spectrum, &mut self.features, self.geometry.frames);
         let mut execution = self.session.execute(
             &self.weights.ctx,
             &[(self.graph.features, as_bytes(&self.features))],
@@ -157,8 +158,9 @@ impl VocalsModel {
     ///
     /// `chunk` must already be padded to that length — the caller owns the
     /// reference's reflect/constant padding rules (see `demix.rs`).
-    pub fn separate_chunk(&mut self, chunk: &StereoBuf) -> Result<StereoBuf> {
-        let samples = self.geometry.samples;
+    ///
+    /// The vocal is the model's own buffer, overwritten by the next chunk.
+    pub fn separate_chunk_ref(&mut self, chunk: &StereoBuf) -> Result<&StereoBuf> {
         let frames = self.geometry.frames;
         let bytes = self.forward(chunk)?;
         let band_masks = f32_from_bytes(&bytes)?;
@@ -175,28 +177,33 @@ impl VocalsModel {
         let spectrum = &self.spectrum;
         let mask = &self.mask;
         let stft = &self.stft;
-        let channel = move |ch: usize| {
-            let mut masked = vec![0.0f32; FREQ_BINS * frames * 2];
-            apply_mask(&spectrum[ch], mask, ch, &mut masked, frames);
-            zero_dc(&mut masked, frames);
-            stft.inverse(&masked, frames, samples)
+        let channel = move |ch: usize, worker: &mut IstftWorker, out: &mut [f32]| {
+            apply_mask(&spectrum[ch], mask, ch, &mut worker.masked, frames);
+            zero_dc(&mut worker.masked, frames);
+            stft.inverse_into(&worker.masked, frames, &mut worker.scratch, out);
         };
-        if self.istft_threads < AUDIO_CHANNELS {
-            return Ok(StereoBuf {
-                left: channel(0),
-                right: channel(1),
-            });
-        }
-        std::thread::scope(|scope| -> Result<StereoBuf> {
-            let right = scope.spawn(move || channel(1));
-            let left = channel(0);
+        let StereoBuf { left, right } = &mut self.vocals;
+        let (first, rest) = self.workers.split_first_mut().expect("at least one worker");
+        let Some(second) = rest.first_mut() else {
+            channel(0, first, left);
+            channel(1, first, right);
+            return Ok(&self.vocals);
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let right = scope.spawn(move || channel(1, second, right));
+            channel(0, first, left);
             // A panic in the worker must surface as an error, not as a
             // silent channel.
-            let right = right
+            right
                 .join()
-                .map_err(|_| DiffusionError::model("vocals: inverse-STFT worker panicked"))?;
-            Ok(StereoBuf { left, right })
-        })
+                .map_err(|_| DiffusionError::model("vocals: inverse-STFT worker panicked"))
+        })?;
+        Ok(&self.vocals)
+    }
+
+    /// [`separate_chunk_ref`](Self::separate_chunk_ref) as a buffer of the caller's own.
+    pub fn separate_chunk(&mut self, chunk: &StereoBuf) -> Result<StereoBuf> {
+        self.separate_chunk_ref(chunk).cloned()
     }
 }
 
@@ -209,8 +216,8 @@ impl ChunkSeparator for VocalsModel {
         NUM_TARGETS
     }
 
-    fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>> {
-        Ok(vec![self.separate_chunk(chunk)?])
+    fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]> {
+        self.separate_chunk_ref(chunk).map(std::slice::from_ref)
     }
 }
 
@@ -317,8 +324,8 @@ impl ChunkSeparator for DereverbModel {
         NUM_TARGETS
     }
 
-    fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>> {
-        Ok(vec![self.separate_chunk(chunk)?])
+    fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]> {
+        self.inner.separate_chunk_ref(chunk).map(std::slice::from_ref)
     }
 }
 

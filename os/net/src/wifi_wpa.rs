@@ -2,15 +2,20 @@
 //! (without FCS) and a cryptographic RNG. Both Tx variants contain complete MPDUs.
 //! This data path owns CCMP encryption and PN allocation. A radio transmitting its
 //! protected MPDUs must pass them through with software-provided ciphertext intact.
+//! A FullMAC radio associates and encrypts by itself and needs only [`FullMacWpa2Handshake`].
 #![forbid(unsafe_code)]
 
 use crate::crypto::constant_time_eq;
 use crate::wifi_ccmp::{self as cipher, Ptk, MAX_PN};
-use crate::wifi_mac::{self as mac, Header, KeyFrame, Mac, Network, BROADCAST, EAPOL};
+use crate::wifi_mac::{self as mac, Header, KeyFrame, Mac, Network, Rsn, BROADCAST, EAPOL};
+use alloc::{vec, vec::Vec};
+use core::fmt;
 use crate::wifi_sae::{SaeCommit, SaeConfirm, SaePeer, SAE_GROUP_P256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WifiAkm {
+    /// No authentication and no encryption.
+    Open,
     Wpa2PskSha1,
     Wpa2PskSha256,
     Wpa3Sae,
@@ -19,6 +24,7 @@ pub enum WifiAkm {
 impl WifiAkm {
     pub(crate) fn selector(self) -> u8 {
         match self {
+            Self::Open => 0,
             Self::Wpa2PskSha1 => 2,
             Self::Wpa2PskSha256 => 6,
             Self::Wpa3Sae => 8,
@@ -28,7 +34,7 @@ impl WifiAkm {
         match self {
             Self::Wpa2PskSha1 => 2,
             Self::Wpa2PskSha256 => 3,
-            Self::Wpa3Sae => 0,
+            Self::Open | Self::Wpa3Sae => 0,
         }
     }
     fn ptk(self, pmk: &[u8; 32], ap: Mac, sta: Mac, anonce: &[u8; 32], snonce: &[u8; 32]) -> Ptk {
@@ -67,6 +73,8 @@ pub enum WifiError {
     ReplayDetected,
     SaeFailed,
     NotConnected,
+    /// The caller's buffer has no room for the answer. The same frame may be given again.
+    BufferTooSmall,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -77,6 +85,11 @@ pub enum SupplicantAction {
     InstallGroupKey { key_id: u8, gtk: [u8; 16] },
     RxEthernet(Vec<u8>),
     StateChanged(SupplicantState),
+    /// Someone without the key says the connection is over. Only the access point can deny it:
+    /// the caller asks with `sa_query`.
+    Disputed,
+    /// The access point answered `sa_query`.
+    SaQueryAnswered,
 }
 
 const M1: u16 = 0x0088;
@@ -139,12 +152,6 @@ impl<'a> GroupData<'a> {
     }
 }
 
-struct Pending {
-    anonce: [u8; 32],
-    snonce: [u8; 32],
-    ptk: Ptk,
-    m1_replay: u64,
-}
 
 struct Link {
     ptk: Ptk,
@@ -157,26 +164,38 @@ struct Link {
     // A lost M4 or group acknowledgement may cause an authenticated retransmission.
     last_flags: u16,
     last_key_data: Vec<u8>,
+    /// What `verify_bip` authenticates, kept for its storage.
+    bip: Vec<u8>,
 }
 
 impl Link {
-    fn seal(&mut self, mut header: Vec<u8>, plain: &[u8]) -> Result<Vec<u8>, WifiError> {
+    /// Protects `plain`, given in parts, behind the MAC header that `frame` holds. A frame that
+    /// fails must not be sent.
+    fn seal(&mut self, frame: &mut Vec<u8>, plain: &[&[u8]]) -> Result<(), WifiError> {
         if self.tx_pn >= MAX_PN {
+            frame.clear();
             return Err(WifiError::ReplayDetected);
         }
-        header[1] |= 0x40;
-        let pn = self.tx_pn + 1;
-        let sealed = cipher::ccmp_encrypt(&self.ptk.2, 0, pn, &header, plain);
-        if sealed.is_empty() {
-            return Err(WifiError::BadFrame);
+        frame[1] |= 0x40;
+        let header = frame.len();
+        frame.extend_from_slice(&[0; cipher::CCMP_HEADER]);
+        for part in plain {
+            frame.extend_from_slice(part);
         }
+        let pn = self.tx_pn + 1;
+        let (hdr, body) = frame.split_at_mut(header);
+        let Some(mic) = cipher::ccmp_encrypt_in_place(&self.ptk.2, 0, pn, hdr, body) else {
+            frame.clear();
+            return Err(WifiError::BadFrame);
+        };
         self.tx_pn = pn;
-        header.extend_from_slice(&sealed);
-        Ok(header)
+        frame.extend_from_slice(&mic);
+        Ok(())
     }
 
-    fn open(&mut self, h: &Header, raw: &[u8]) -> Result<Vec<u8>, WifiError> {
-        let (hdr, body) = raw.split_at(h.len);
+    /// Opens a protected frame in place and returns its plaintext.
+    fn open<'a>(&mut self, h: &Header, raw: &'a mut [u8]) -> Result<&'a [u8], WifiError> {
+        let (hdr, body) = raw.split_at_mut(h.len);
         let (id, pn) = cipher::ccmp_key_pn(body).ok_or(WifiError::BadFrame)?;
         let group = h.a1[0] & 1 != 0;
         let rx = if group {
@@ -190,7 +209,7 @@ impl Link {
         if pn <= rx.pn {
             return Err(WifiError::ReplayDetected);
         }
-        let (pn, plain) = cipher::ccmp_decrypt(&rx.key, hdr, body, rx.pn).ok_or(WifiError::MicMismatch)?;
+        let (pn, plain) = cipher::ccmp_decrypt_in_place(&rx.key, hdr, body, rx.pn).ok_or(WifiError::MicMismatch)?;
         if group {
             // Key ID is outside the CCMP AAD. Aliases of one GTK share a replay floor.
             for slot in self.gtk.iter_mut().flatten() {
@@ -249,11 +268,13 @@ impl Link {
         if pn <= key.pn {
             return Err(WifiError::ReplayDetected);
         }
-        let mut input = vec![h.kind, h.flags & !0x38];
+        let input = &mut self.bip;
+        input.clear();
+        input.extend_from_slice(&[h.kind, h.flags & !0x38]);
         input.extend_from_slice(&frame[4..22]);
         input.extend_from_slice(&body[..body.len() - 8]);
         input.extend_from_slice(&[0; 8]);
-        if !constant_time_eq(&cipher::cmac(&key.key, &input)[..8], &mmie[10..]) {
+        if !constant_time_eq(&cipher::cmac(&key.key, input)[..8], &mmie[10..]) {
             return Err(WifiError::MicMismatch);
         }
         key.pn = pn;
@@ -265,6 +286,7 @@ pub struct WifiSupplicant {
     state: SupplicantState,
     sta: Mac,
     ap: Mac,
+    aid: u16,
     seq: u16,
     ssid: Vec<u8>,
     akm: WifiAkm,
@@ -274,8 +296,12 @@ pub struct WifiSupplicant {
     commit: Option<SaeCommit>,
     pmkid: Option<[u8; 16]>,
     pmk: [u8; 32],
-    pending: Option<Pending>,
+    /// The SNonce of the handshake under way. It answers every message 1, which nobody signs:
+    /// whatever a forged one claims, the genuine message 3 still finds its key.
+    snonce: Option<[u8; 32]>,
     link: Option<Link>,
+    query: Option<[u8; 2]>,
+    heard: u64,
 }
 
 impl WifiSupplicant {
@@ -284,6 +310,7 @@ impl WifiSupplicant {
             state: SupplicantState::Idle,
             sta: own_mac,
             ap: [0; 6],
+            aid: 0,
             seq: 0,
             ssid: Vec::new(),
             akm: WifiAkm::Wpa2PskSha1,
@@ -293,13 +320,72 @@ impl WifiSupplicant {
             commit: None,
             pmkid: None,
             pmk: [0; 32],
-            pending: None,
+            snonce: None,
             link: None,
+            query: None,
+            heard: 0,
         }
     }
 
     pub fn state(&self) -> SupplicantState {
         self.state
+    }
+
+    /// The association ID, from the association response on.
+    pub fn aid(&self) -> u16 {
+        self.aid
+    }
+
+    /// Whether the access point must answer `sa_query`.
+    pub fn protects_management(&self) -> bool {
+        self.network.pmf && self.link.is_some()
+    }
+
+    /// How many frames to this station alone its pairwise key opened: the proof, which a beacon
+    /// is not, that the access point is there.
+    pub fn heard(&self) -> u64 {
+        self.heard
+    }
+
+    /// Asks the access point whether it still knows this station's key.
+    pub fn sa_query(&mut self) -> Option<Vec<u8>> {
+        if !self.protects_management() {
+            return None;
+        }
+        let id = self.seq().to_le_bytes();
+        let mut frame = mac::header(0xd0, 0x40, self.ap, self.sta, self.ap, self.seq());
+        self.link.as_mut()?.seal(&mut frame, &[&[8, 0, id[0], id[1]]]).ok()?;
+        self.query = Some(id);
+        Some(frame)
+    }
+
+    /// Opens a protected frame in place and returns its plaintext.
+    fn open<'a>(&mut self, h: &Header, raw: &'a mut [u8]) -> Result<&'a [u8], WifiError> {
+        let clear = self.link.as_mut().ok_or(WifiError::NotConnected)?.open(h, raw)?;
+        self.heard += u64::from(h.a1 == self.sta);
+        Ok(clear)
+    }
+
+    /// Tells the access point that the station leaves its channel, or is back.
+    pub fn power_save(&mut self, sleeping: bool) -> Vec<u8> {
+        mac::null(self.sta, self.ap, self.seq(), sleeping)
+    }
+
+    /// Ends the connection. The frame to send first tells the access point, if it knows this
+    /// station. With management frame protection it is sealed, so it must leave before the reset.
+    pub fn disconnect(&mut self) -> Option<Vec<u8>> {
+        const LEAVING: [u8; 2] = 3u16.to_le_bytes();
+        let known = !matches!(self.state, SupplicantState::Idle | SupplicantState::Scanning);
+        let mut frame = mac::header(0xc0, 0, self.ap, self.sta, self.ap, self.seq());
+        let frame = match &mut self.link {
+            Some(link) if self.network.pmf => link.seal(&mut frame, &[&LEAVING]).ok().map(|()| frame),
+            _ => {
+                frame.extend_from_slice(&LEAVING);
+                Some(frame)
+            }
+        };
+        self.reset();
+        frame.filter(|_| known)
     }
 
     fn seq(&mut self) -> u16 {
@@ -332,7 +418,7 @@ impl WifiSupplicant {
             if self.sae.is_none() {
                 return vec![SupplicantAction::StateChanged(self.state)];
             }
-        } else {
+        } else if akm != WifiAkm::Open {
             if !(8..=63).contains(&passphrase.len()) {
                 return vec![SupplicantAction::StateChanged(self.state)];
             }
@@ -342,15 +428,15 @@ impl WifiSupplicant {
         self.akm = akm;
         self.ssid = ssid.to_vec();
         self.state = SupplicantState::Scanning;
-        vec![SupplicantAction::StateChanged(self.state), SupplicantAction::TxMgmt(mac::probe_request(self.sta, ssid, self.seq()))]
+        vec![SupplicantAction::StateChanged(self.state), SupplicantAction::TxMgmt(mac::probe_request(self.sta, ssid, false, self.seq()))]
     }
 
     fn scanning(&mut self, raw: &[u8], rng: &mut impl FnMut(&mut [u8; 32])) -> Result<Vec<SupplicantAction>, WifiError> {
         let beacon = mac::parse_beacon(raw)?;
-        if beacon.ssid != self.ssid || beacon.capabilities & 0x13 != 0x11 {
+        if beacon.ssid != self.ssid || beacon.capabilities & 3 != 1 {
             return Ok(Vec::new());
         }
-        if !beacon.rsn.supports(self.akm) {
+        if !beacon.supports(self.akm) {
             return Err(WifiError::UnsupportedAkm);
         }
         self.network = Network::from(&beacon);
@@ -400,7 +486,9 @@ impl WifiSupplicant {
             self.sae = None;
             self.commit = None;
         }
-        self.rsne = mac::association_rsne(self.akm, self.network.pmf, self.pmkid.as_ref());
+        if self.akm != WifiAkm::Open {
+            self.rsne = mac::association_rsne(self.akm, self.network.pmf, self.pmkid.as_ref());
+        }
         let seq = self.seq();
         let out = mac::association(self.sta, self.ap, seq, &self.ssid, &self.network, &self.rsne);
         self.state = SupplicantState::Associating;
@@ -408,40 +496,59 @@ impl WifiSupplicant {
     }
 
     pub fn on_rx_80211(&mut self, frame: &[u8], rng: &mut impl FnMut(&mut [u8; 32])) -> Result<Vec<SupplicantAction>, WifiError> {
+        let mut actions = Vec::new();
+        self.on_rx_80211_into(&mut frame.to_vec(), rng, &mut Vec::new(), &mut actions)?;
+        Ok(actions)
+    }
+
+    /// `on_rx_80211` in the caller's storage. `frame` is opened in place, and not to be used
+    /// afterwards. An Ethernet frame is written into `spare`, whose storage leaves with the action
+    /// in `actions`.
+    pub fn on_rx_80211_into(
+        &mut self,
+        frame: &mut [u8],
+        rng: &mut impl FnMut(&mut [u8; 32]),
+        spare: &mut Vec<u8>,
+        actions: &mut Vec<SupplicantAction>,
+    ) -> Result<(), WifiError> {
         let h = Header::parse(frame)?;
         if self.state == SupplicantState::Idle || h.a2 != self.ap || (h.a1 != self.sta && h.a1[0] & 1 == 0) {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        if h.is_data() {
-            if h.flags & 3 != 2 || !h.single_msdu() {
+        if !h.is_data() {
+            actions.append(&mut self.management(&h, frame, rng)?);
+            return Ok(());
+        }
+        if h.flags & 3 != 2 || !h.single_msdu() {
+            return Err(WifiError::BadFrame);
+        }
+        let body = if h.protected() { self.open(&h, frame)? } else { &frame[h.len..] };
+        mac::ethernet(&h, body, spare)?;
+        if self.akm == WifiAkm::Open {
+            if self.state != SupplicantState::Connected {
+                return Ok(());
+            }
+        } else if spare[12..14] == EAPOL {
+            if h.a1 != self.sta || h.a3 != self.ap {
                 return Err(WifiError::BadFrame);
             }
-            let clear;
-            let body = if h.protected() {
-                clear = self.link.as_mut().ok_or(WifiError::NotConnected)?.open(&h, frame)?;
-                &clear[..]
-            } else {
-                &frame[h.len..]
-            };
-            let eth = mac::ethernet(&h, body)?;
-            if eth[12..14] == EAPOL {
-                if h.a1 != self.sta || h.a3 != self.ap {
-                    return Err(WifiError::BadFrame);
-                }
-                return self.eapol(&eth[14..], rng);
-            }
-            if !h.protected() {
-                return Err(WifiError::BadFrame);
-            }
-            return Ok(vec![SupplicantAction::RxEthernet(eth)]);
+            actions.append(&mut self.eapol(&spare[14..], h.protected(), rng)?);
+            return Ok(());
+        } else if !h.protected() {
+            return Err(WifiError::BadFrame);
         }
+        actions.push(SupplicantAction::RxEthernet(core::mem::take(spare)));
+        Ok(())
+    }
+
+    fn management(&mut self, h: &Header, frame: &mut [u8], rng: &mut impl FnMut(&mut [u8; 32])) -> Result<Vec<SupplicantAction>, WifiError> {
         if h.a3 != self.ap || !h.unfragmented() {
             return Err(WifiError::BadFrame);
         }
-        let body = &frame[h.len..];
         if matches!(h.kind, 0xc0 | 0xa0 | 0xd0) {
-            return self.robust_mgmt(&h, frame);
+            return self.robust_mgmt(h, frame);
         }
+        let body = &frame[h.len..];
         if h.protected() {
             return Err(WifiError::BadFrame);
         }
@@ -453,29 +560,34 @@ impl WifiSupplicant {
             (SupplicantState::Authenticating, 0xb0) => self.authenticating(body),
             (SupplicantState::Associating, 0x10) => {
                 match mac::association_response(body) {
-                    Ok(wmm) => self.network.wmm &= wmm,
+                    Ok((aid, wmm)) => {
+                        self.aid = aid;
+                        self.network.wmm &= wmm;
+                    }
                     Err(rejected @ WifiError::AssocRejected(_)) => {
                         self.reset();
                         return Err(rejected);
                     }
                     Err(e) => return Err(e),
                 }
-                self.state = SupplicantState::HandshakeMsg1;
+                self.state = match self.akm {
+                    WifiAkm::Open => SupplicantState::Connected,
+                    _ => SupplicantState::HandshakeMsg1,
+                };
                 Ok(vec![SupplicantAction::StateChanged(self.state)])
             }
             _ => Ok(Vec::new()),
         }
     }
 
-    fn robust_mgmt(&mut self, h: &Header, frame: &[u8]) -> Result<Vec<SupplicantAction>, WifiError> {
-        let clear;
-        let body = if self.network.pmf && self.link.is_some() {
-            let link = self.link.as_mut().unwrap();
+    fn robust_mgmt(&mut self, h: &Header, frame: &mut [u8]) -> Result<Vec<SupplicantAction>, WifiError> {
+        let body = if self.protects_management() {
             if h.a1 == self.sta && h.protected() {
-                clear = link.open(h, frame)?;
-                &clear[..]
+                self.open(h, frame)?
             } else if h.a1[0] & 1 != 0 && !h.protected() {
-                link.verify_bip(frame, h)?
+                self.link.as_mut().unwrap().verify_bip(frame, h)?
+            } else if h.a1 == self.sta && h.kind != 0xd0 {
+                return Ok(vec![SupplicantAction::Disputed]);
             } else {
                 return Err(WifiError::BadFrame);
             }
@@ -491,9 +603,14 @@ impl WifiSupplicant {
         if h.kind == 0xd0 {
             // SA Query Request: echo its transaction ID in a protected response.
             if body.len() == 4 && body[..2] == [8, 0] && h.a1 == self.sta && h.protected() {
-                let hdr = mac::header(0xd0, 0x40, self.ap, self.sta, self.ap, self.seq());
-                let response = self.link.as_mut().unwrap().seal(hdr, &[8, 1, body[2], body[3]])?;
+                let mut response = mac::header(0xd0, 0x40, self.ap, self.sta, self.ap, self.seq());
+                self.link.as_mut().unwrap().seal(&mut response, &[&[8, 1, body[2], body[3]]])?;
                 return Ok(vec![SupplicantAction::TxMgmt(response)]);
+            }
+            let answered = h.protected() && body.len() == 4 && body[..2] == [8, 1] && self.query.is_some_and(|id| id == body[2..]);
+            if answered {
+                self.query = None;
+                return Ok(vec![SupplicantAction::SaQueryAnswered]);
             }
             return Ok(Vec::new());
         }
@@ -505,12 +622,12 @@ impl WifiSupplicant {
         let mut frame = mac::eapol_data(self.sta, self.ap, self.seq(), packet);
         if protect {
             let body = frame.split_off(24);
-            frame = self.link.as_mut().ok_or(WifiError::NotConnected)?.seal(frame, &body)?;
+            self.link.as_mut().ok_or(WifiError::NotConnected)?.seal(&mut frame, &[&body])?;
         }
         Ok(SupplicantAction::TxEapol(frame))
     }
 
-    fn eapol(&mut self, bytes: &[u8], rng: &mut impl FnMut(&mut [u8; 32])) -> Result<Vec<SupplicantAction>, WifiError> {
+    fn eapol(&mut self, bytes: &[u8], protected: bool, rng: &mut impl FnMut(&mut [u8; 32])) -> Result<Vec<SupplicantAction>, WifiError> {
         use SupplicantState::*;
         if !matches!(self.state, HandshakeMsg1 | HandshakeMsg3 | Connected) {
             return Err(WifiError::NotConnected);
@@ -519,9 +636,16 @@ impl WifiSupplicant {
         if key.info & 7 != self.akm.version() {
             return Err(WifiError::UnsupportedAkm);
         }
+        // An access point that missed message 4 has no key yet and repeats message 3 in the
+        // clear. Nothing else comes unprotected once this station has the key.
+        if let Some(link) = self.link.as_ref().filter(|_| !protected) {
+            if key.info & !7 != M3 || key.nonce != link.anonce || link.rx_pn != 0 {
+                return Err(WifiError::BadFrame);
+            }
+        }
         match key.info & !7 {
             M1 if key.key_len == 16 => self.message1(&key, rng),
-            M3 if key.key_len == 16 => self.message3(&key),
+            M3 if key.key_len == 16 => self.message3(&key, protected),
             GROUP1 if self.link.is_some() && matches!(key.key_len, 0 | 16) => self.group_message(&key),
             _ => Err(WifiError::BadFrame),
         }
@@ -534,30 +658,26 @@ impl WifiSupplicant {
         if self.link.as_ref().is_some_and(|l| key.replay <= l.replay || key.nonce == l.anonce) {
             return Err(WifiError::ReplayDetected);
         }
-        if let Some(p) = &self.pending {
-            if key.replay < p.m1_replay || (key.replay == p.m1_replay && key.nonce != p.anonce) {
-                return Err(WifiError::ReplayDetected);
-            }
+        let snonce = self.snonce.unwrap_or_else(|| {
+            let mut fresh = [0; 32];
+            rng(&mut fresh);
+            fresh
+        });
+        if snonce == [0; 32] || snonce == key.nonce {
+            return Err(WifiError::BadFrame);
         }
-        let (snonce, ptk) = if let Some(p) = self.pending.as_ref().filter(|p| p.anonce == key.nonce) {
-            (p.snonce, p.ptk)
-        } else {
-            let mut snonce = [0; 32];
-            rng(&mut snonce);
-            if snonce == [0; 32] || snonce == key.nonce {
-                return Err(WifiError::BadFrame);
-            }
-            let ptk = self.akm.ptk(&self.pmk, self.ap, self.sta, &key.nonce, &snonce);
-            (snonce, ptk)
-        };
+        let ptk = self.akm.ptk(&self.pmk, self.ap, self.sta, &key.nonce, &snonce);
         let packet = key.reply(self.akm, M2, &ptk.0, snonce, &self.rsne);
-        let tx = self.tx_eapol(&packet, self.link.is_some())?;
-        self.pending = Some(Pending { snonce, anonce: key.nonce, ptk, m1_replay: key.replay });
-        self.state = SupplicantState::HandshakeMsg3;
-        Ok(vec![tx, SupplicantAction::StateChanged(self.state)])
+        let mut actions = vec![self.tx_eapol(&packet, self.link.is_some())?];
+        self.snonce = Some(snonce);
+        if self.state != SupplicantState::HandshakeMsg3 {
+            self.state = SupplicantState::HandshakeMsg3;
+            actions.push(SupplicantAction::StateChanged(self.state));
+        }
+        Ok(actions)
     }
 
-    fn message3(&mut self, key: &KeyFrame<'_>) -> Result<Vec<SupplicantAction>, WifiError> {
+    fn message3(&mut self, key: &KeyFrame<'_>, protected: bool) -> Result<Vec<SupplicantAction>, WifiError> {
         if let Some(link) = &self.link {
             if key.replay < link.replay {
                 return Err(WifiError::ReplayDetected);
@@ -569,20 +689,14 @@ impl WifiSupplicant {
                 key.verify(self.akm, &link.ptk.0)?;
                 let packet = key.reply(self.akm, M4, &link.ptk.0, [0; 32], &[]);
                 self.link.as_mut().unwrap().replay = key.replay;
-                return Ok(vec![self.tx_eapol(&packet, false)?]);
+                return Ok(vec![self.tx_eapol(&packet, protected)?]);
             }
             if key.replay == link.replay {
                 return Err(WifiError::ReplayDetected);
             }
         }
-        let pending = self.pending.as_ref().ok_or(WifiError::BadFrame)?;
-        if key.replay <= pending.m1_replay {
-            return Err(WifiError::ReplayDetected);
-        }
-        if key.nonce != pending.anonce {
-            return Err(WifiError::BadFrame);
-        }
-        let ptk = pending.ptk;
+        let snonce = self.snonce.ok_or(WifiError::BadFrame)?;
+        let ptk = self.akm.ptk(&self.pmk, self.ap, self.sta, &key.nonce, &snonce);
         key.verify(self.akm, &ptk.0)?;
         let clear = cipher::aes128_key_unwrap(&ptk.1, key.data).ok_or(WifiError::KeyUnwrapFailed)?;
         let keys = GroupData::parse(&clear, key.rsc()?)?;
@@ -605,9 +719,10 @@ impl WifiSupplicant {
             igtk: old.map_or([None; 2], |l| l.igtk),
             last_flags: M3,
             last_key_data: key.data.to_vec(),
+            bip: Vec::new(),
         };
         link.group_keys(keys, &mut actions);
-        self.pending = None;
+        self.snonce = None;
         self.link = Some(link);
         self.state = SupplicantState::Connected;
         actions.push(SupplicantAction::StateChanged(self.state));
@@ -639,16 +754,171 @@ impl WifiSupplicant {
     }
 
     pub fn wrap_tx_ethernet(&mut self, eth_frame: &[u8]) -> Result<Vec<u8>, WifiError> {
-        if self.link.is_none() {
+        let mut mpdu = Vec::new();
+        self.wrap_tx_ethernet_into(eth_frame, &mut mpdu)?;
+        Ok(mpdu)
+    }
+
+    /// Writes the MPDU of an Ethernet frame into `mpdu`, over what it held. After an error there
+    /// is nothing in it to send.
+    pub fn wrap_tx_ethernet_into(&mut self, eth_frame: &[u8], mpdu: &mut Vec<u8>) -> Result<(), WifiError> {
+        mpdu.clear();
+        let open = self.akm == WifiAkm::Open && self.state == SupplicantState::Connected;
+        if self.link.is_none() && !open {
             return Err(WifiError::NotConnected);
         }
-        let data = mac::llc(eth_frame)?;
+        let (prefix, payload) = mac::llc(eth_frame)?;
         if eth_frame[6..12] != self.sta {
             return Err(WifiError::BadFrame);
         }
         let da = eth_frame[..6].try_into().unwrap();
-        let hdr = mac::data_header(self.sta, self.ap, da, self.seq(), self.network.wmm, true);
-        self.link.as_mut().unwrap().seal(hdr, &data)
+        let seq = self.seq();
+        mac::put_data_header(mpdu, self.sta, self.ap, da, seq, self.network.wmm, !open);
+        match &mut self.link {
+            Some(link) => link.seal(mpdu, &[prefix, payload])?,
+            None => {
+                mpdu.extend_from_slice(prefix);
+                mpdu.extend_from_slice(payload);
+            }
+        }
+        Ok(())
+    }
+}
+
+const REDACTED: &str = "<redacted>";
+
+/// What a [`FullMacWpa2Handshake`] asks of its caller. The lengths are those of the Ethernet frame
+/// at the start of the caller's buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeStep {
+    SendM2(usize),
+    /// Send message 4, then install both keys, once, and open the port.
+    Complete { m4_len: usize, ptk: [u8; 16], gtk_key_id: u8, gtk: [u8; 16] },
+    /// The access point missed message 4. Only send it again: installing the keys a second time
+    /// would start their packet numbers anew.
+    RepeatM4(usize),
+}
+
+impl fmt::Debug for HandshakeStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SendM2(len) => write!(f, "SendM2({len})"),
+            Self::Complete { m4_len, gtk_key_id, .. } => {
+                f.debug_struct("Complete").field("m4_len", m4_len).field("ptk", &REDACTED).field("gtk_key_id", gtk_key_id).field("gtk", &REDACTED).finish()
+            }
+            Self::RepeatM4(len) => write!(f, "RepeatM4({len})"),
+        }
+    }
+}
+
+/// The accepted message 3 of a [`FullMacWpa2Handshake`].
+struct Accepted {
+    kck: [u8; 16],
+    anonce: [u8; 32],
+    replay: u64,
+}
+
+/// The station's side of one WPA2-PSK 4-way handshake (CCMP, HMAC-SHA1), for a radio that
+/// associates by itself and passes EAPOL as Ethernet II frames. For a rekey of the pairwise key
+/// the caller makes another one, with a fresh SNonce.
+///
+/// It has not seen the access point's beacon, so of the RSNE in message 3 it checks only that it
+/// offers this cipher and key management, not that it is the one of the beacon.
+pub struct FullMacWpa2Handshake<'a> {
+    pmk: [u8; 32],
+    sta_mac: Mac,
+    ap_bssid: Mac,
+    snonce: [u8; 32],
+    rsn_ie: &'a [u8],
+    accepted: Option<Accepted>,
+}
+
+impl fmt::Debug for FullMacWpa2Handshake<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FullMacWpa2Handshake").field("keys", &REDACTED).field("addresses", &REDACTED).field("complete", &self.is_complete()).finish()
+    }
+}
+
+impl<'a> FullMacWpa2Handshake<'a> {
+    const AKM: WifiAkm = WifiAkm::Wpa2PskSha1;
+
+    /// `snonce` comes from a cryptographic RNG and serves one handshake. `rsn_ie` is the whole
+    /// RSNE of the association request.
+    pub const fn new(pmk: [u8; 32], sta_mac: Mac, ap_bssid: Mac, snonce: [u8; 32], rsn_ie: &'a [u8]) -> Self {
+        Self { pmk, sta_mac, ap_bssid, snonce, rsn_ie, accepted: None }
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.accepted.is_some()
+    }
+
+    /// Takes an EAPOL frame of the access point and writes the answer to the start of
+    /// `tx_eth_out`. A frame that fails changes nothing.
+    pub fn handle_eapol_eth(&mut self, rx_eth: &[u8], tx_eth_out: &mut [u8]) -> Result<HandshakeStep, WifiError> {
+        let (head, packet) = rx_eth.split_first_chunk::<14>().ok_or(WifiError::BadFrame)?;
+        if head[..6] != self.sta_mac || head[6..12] != self.ap_bssid || head[12..] != EAPOL {
+            return Err(WifiError::BadFrame);
+        }
+        let key = KeyFrame::parse(packet)?;
+        if key.info & 7 != Self::AKM.version() {
+            return Err(WifiError::UnsupportedAkm);
+        }
+        if key.key_len != 16 || key.nonce == [0; 32] || self.snonce == [0; 32] || key.nonce == self.snonce {
+            return Err(WifiError::BadFrame);
+        }
+        match key.info & !7 {
+            M1 => self.message1(&key, tx_eth_out),
+            M3 => self.message3(&key, tx_eth_out),
+            _ => Err(WifiError::BadFrame),
+        }
+    }
+
+    fn message1(&self, key: &KeyFrame<'_>, out: &mut [u8]) -> Result<HandshakeStep, WifiError> {
+        if self.is_complete() {
+            return Err(WifiError::ReplayDetected);
+        }
+        let ptk = self.ptk(key);
+        Ok(HandshakeStep::SendM2(self.answer(&key.reply(Self::AKM, M2, &ptk.0, self.snonce, self.rsn_ie), out)?))
+    }
+
+    fn message3(&mut self, key: &KeyFrame<'_>, out: &mut [u8]) -> Result<HandshakeStep, WifiError> {
+        if let Some(accepted) = &self.accepted {
+            if key.replay <= accepted.replay || key.nonce != accepted.anonce {
+                return Err(WifiError::ReplayDetected);
+            }
+            key.verify(Self::AKM, &accepted.kck)?;
+            let len = self.answer(&key.reply(Self::AKM, M4, &accepted.kck, [0; 32], &[]), out)?;
+            self.accepted = Some(Accepted { replay: key.replay, ..*accepted });
+            return Ok(HandshakeStep::RepeatM4(len));
+        }
+        // Nobody signs message 1, so nothing it said counts here, its replay counter included: the
+        // MIC over this station's SNonce proves that this message 3 is new.
+        let ptk = self.ptk(key);
+        key.verify(Self::AKM, &ptk.0)?;
+        let clear = cipher::aes128_key_unwrap(&ptk.1, key.data).ok_or(WifiError::KeyUnwrapFailed)?;
+        let keys = GroupData::parse(&clear, key.rsc()?)?;
+        let (Some(rsn), Some((gtk_key_id, gtk))) = (keys.rsn, keys.gtk) else { return Err(WifiError::BadFrame) };
+        if !Rsn::parse(rsn)?.supports(Self::AKM) {
+            return Err(WifiError::UnsupportedAkm);
+        }
+        let m4_len = self.answer(&key.reply(Self::AKM, M4, &ptk.0, [0; 32], &[]), out)?;
+        self.accepted = Some(Accepted { kck: ptk.0, anonce: key.nonce, replay: key.replay });
+        Ok(HandshakeStep::Complete { m4_len, ptk: ptk.2, gtk_key_id: gtk_key_id as u8, gtk: gtk.key })
+    }
+
+    fn ptk(&self, key: &KeyFrame<'_>) -> Ptk {
+        Self::AKM.ptk(&self.pmk, self.ap_bssid, self.sta_mac, &key.nonce, &self.snonce)
+    }
+
+    /// Writes `packet` as an Ethernet frame to the access point.
+    fn answer(&self, packet: &[u8], out: &mut [u8]) -> Result<usize, WifiError> {
+        let len = 14 + packet.len();
+        let out = out.get_mut(..len).ok_or(WifiError::BufferTooSmall)?;
+        out[..6].copy_from_slice(&self.ap_bssid);
+        out[6..12].copy_from_slice(&self.sta_mac);
+        out[12..14].copy_from_slice(&EAPOL);
+        out[14..].copy_from_slice(packet);
+        Ok(len)
     }
 }
 
@@ -656,6 +926,7 @@ impl WifiSupplicant {
 mod tests {
     use super::*;
     use crate::crypto::Aes128;
+    use alloc::format;
     use cipher::hex;
     use mac::MIC;
 
@@ -685,6 +956,10 @@ mod tests {
     }
 
     fn ap_key(akm: WifiAkm, flags: u16, replay: u64, nonce: [u8; 32], data: &[u8], kck: Option<&[u8; 16]>) -> Vec<u8> {
+        from_ap(STA, &ap_packet(akm, flags, replay, nonce, data, kck))
+    }
+
+    fn ap_packet(akm: WifiAkm, flags: u16, replay: u64, nonce: [u8; 32], data: &[u8], kck: Option<&[u8; 16]>) -> Vec<u8> {
         let mut packet = vec![0; 99];
         packet[..2].copy_from_slice(&[2, 3]);
         packet[2..4].copy_from_slice(&((95 + data.len()) as u16).to_be_bytes());
@@ -700,7 +975,7 @@ mod tests {
             let mic = akm.mic(kck, &packet);
             packet[MIC].copy_from_slice(&mic);
         }
-        from_ap(STA, &packet)
+        packet
     }
 
     fn wrap(kek: &[u8; 16], mut data: Vec<u8>) -> Vec<u8> {
@@ -781,8 +1056,51 @@ mod tests {
         (sta, pmk)
     }
 
+    #[test]
+    fn an_open_network_connects_without_keys() {
+        let mut rng = |_: &mut [u8; 32]| panic!("unexpected random sample");
+        let mut sta = WifiSupplicant::new(STA);
+        sta.connect(b"IEEE", b"", AP, WifiAkm::Open, &mut rng);
+        assert_eq!(sta.disconnect(), None);
+        sta.connect(b"IEEE", b"", AP, WifiAkm::Open, &mut rng);
+        let mut beacon = mac::header(0x80, 0, BROADCAST, AP, AP, 0);
+        beacon.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 17, 0, 0, 4, b'I', b'E', b'E', b'E', 1, 1, 0x8c]);
+        assert_eq!(sta.on_rx_80211(&beacon, &mut rng).unwrap_err(), WifiError::UnsupportedAkm);
+        beacon[34] = 1;
+        assert_eq!(tx(&sta.on_rx_80211(&beacon, &mut rng).unwrap())[0], 0xb0);
+        let assoc = sta.on_rx_80211(&mac::auth_frame(STA, AP, AP, 0, 0, 2, &[]), &mut rng).unwrap();
+        // Capabilities without Privacy, no RSNE.
+        assert_eq!((tx(&assoc)[0], tx(&assoc)[24], tx(&assoc).len()), (0, 1, 24 + 4 + 6 + 3));
+        let mut response = mac::header(0x10, 0, STA, AP, AP, 2);
+        response.extend_from_slice(&[1, 0, 0, 0, 7, 0xc0]);
+        sta.on_rx_80211(&response, &mut rng).unwrap();
+        assert_eq!((sta.state(), sta.aid()), (SupplicantState::Connected, 7));
+
+        let eth = [&SOURCE[..], &STA, &[8, 0, 0x45, 0]].concat();
+        let sent = sta.wrap_tx_ethernet(&eth).unwrap();
+        assert_eq!((sent[0], sent[1], &sent[24..]), (8, 1, &[0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 0][..]));
+        let mut data = mac::header(8, 2, STA, AP, SOURCE, 1);
+        data.extend_from_slice(&sent[24..]);
+        let eth = [&STA[..], &SOURCE, &[8, 0, 0x45, 0]].concat();
+        assert!(matches!(&sta.on_rx_80211(&data, &mut rng).unwrap()[..], [SupplicantAction::RxEthernet(f)] if *f == eth));
+        data[1] |= 0x40;
+        assert!(sta.on_rx_80211(&data, &mut rng).is_err());
+        assert_eq!(sta.power_save(true)[..2], [0x48, 0x11]);
+        let goodbye = sta.disconnect().unwrap();
+        assert_eq!((goodbye[0], &goodbye[24..], sta.state()), (0xc0, &[3, 0][..], SupplicantState::Idle));
+    }
+
+    /// A key frame as the access point sends it once both have the pairwise key.
+    fn protect(frame: &[u8], ptk: &Ptk, pn: u64) -> Vec<u8> {
+        let mut hdr = frame[..24].to_vec();
+        hdr[1] |= 0x40;
+        let sealed = cipher::ccmp_encrypt(&ptk.2, 0, pn, &hdr, &frame[24..]);
+        [hdr, sealed].concat()
+    }
+
     fn check_data(sta: &mut WifiSupplicant, ptk: &Ptk, akm: WifiAkm, m3: &[u8]) {
         let mut rng = |_: &mut [u8; 32]| panic!("unexpected random sample");
+        assert!(matches!(&sta.on_rx_80211(m3, &mut rng).unwrap()[..], [SupplicantAction::TxEapol(f)] if f[1] & 0x40 == 0));
         let mut hdr = mac::header(0x88, 0x42, STA, AP, SOURCE, 123);
         hdr.extend_from_slice(&[5, 0]);
         let payload = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 0, 1, 2];
@@ -812,26 +1130,28 @@ mod tests {
         assert_eq!(sta.on_rx_80211(&seal(&multicast, &GTK, 1, 4), &mut rng).unwrap_err(), WifiError::ReplayDetected);
         assert!(matches!(&sta.on_rx_80211(&group, &mut rng).unwrap()[..], [SupplicantAction::RxEthernet(_)]));
         // Retransmission only acknowledges M3. Neither temporal key nor its PN is reset.
-        let retry = sta.on_rx_80211(m3, &mut rng).unwrap();
-        assert!(matches!(&retry[..], [SupplicantAction::TxEapol(_)]));
+        assert_eq!(sta.on_rx_80211(m3, &mut rng).unwrap_err(), WifiError::BadFrame);
+        let retry = sta.on_rx_80211(&protect(m3, ptk, pn + 1), &mut rng).unwrap();
+        assert!(matches!(&retry[..], [SupplicantAction::TxEapol(f)] if f[1] & 0x40 != 0));
         for old in [&data, &seal(&hdr, &ptk.2, 0, pn - 1), &group] {
             assert_eq!(sta.on_rx_80211(old, &mut rng).unwrap_err(), WifiError::ReplayDetected);
         }
         let outbound = sta.wrap_tx_ethernet(&eth).unwrap();
-        assert_eq!(cipher::ccmp_key_pn(&outbound[h.len..]), Some((0, 2)));
+        assert_eq!(cipher::ccmp_key_pn(&outbound[h.len..]), Some((0, 3)));
         let mut alias = group_data(Vec::new(), GTK, false);
         alias[6] = 2;
         let same_gtk = ap_key(akm, GROUP1, 3, [0; 32], &wrap(&ptk.1, alias), Some(&ptk.0));
-        sta.on_rx_80211(&same_gtk, &mut rng).unwrap();
+        assert_eq!(sta.on_rx_80211(&same_gtk, &mut rng).unwrap_err(), WifiError::BadFrame);
+        sta.on_rx_80211(&protect(&same_gtk, ptk, pn + 2), &mut rng).unwrap();
         assert_eq!(sta.on_rx_80211(&seal(&multicast, &GTK, 2, 5), &mut rng).unwrap_err(), WifiError::ReplayDetected);
         sta.on_rx_80211(&seal(&multicast, &GTK, 2, 6), &mut rng).unwrap();
         assert_eq!(sta.on_rx_80211(&seal(&multicast, &GTK, 1, 6), &mut rng).unwrap_err(), WifiError::ReplayDetected);
         let new_gtk = wrap(&ptk.1, group_data(Vec::new(), [0xc5; 16], false));
         let rekey = ap_key(akm, GROUP1, 4, [0; 32], &new_gtk, Some(&ptk.0));
-        let actions = sta.on_rx_80211(&rekey, &mut rng).unwrap();
+        let actions = sta.on_rx_80211(&protect(&rekey, ptk, pn + 3), &mut rng).unwrap();
         assert!(actions.iter().any(|a| matches!(a, SupplicantAction::InstallGroupKey {key_id:1, gtk} if *gtk == [0xc5;16])));
-        assert!(matches!(&sta.on_rx_80211(&rekey, &mut rng).unwrap()[..], [SupplicantAction::TxEapol(_)]));
-        assert_eq!(sta.on_rx_80211(m3, &mut rng).unwrap_err(), WifiError::ReplayDetected);
+        assert!(matches!(&sta.on_rx_80211(&protect(&rekey, ptk, pn + 4), &mut rng).unwrap()[..], [SupplicantAction::TxEapol(_)]));
+        assert_eq!(sta.on_rx_80211(&protect(m3, ptk, pn + 5), &mut rng).unwrap_err(), WifiError::ReplayDetected);
         assert_eq!(sta.on_rx_80211(&seal(&multicast, &GTK, 1, 6), &mut rng).unwrap_err(), WifiError::MicMismatch);
         assert!(sta.on_rx_80211(&seal(&multicast, &[0xc5; 16], 1, 5), &mut rng).is_ok());
         sta.link.as_mut().unwrap().tx_pn = MAX_PN - 1;
@@ -864,6 +1184,9 @@ mod tests {
             }
             let retried = sta.on_rx_80211(&m1, &mut |_| panic!("M1 retry changed SNonce")).unwrap();
             assert_eq!(&tx(&retried)[32..], message.packet);
+            // Nobody signs message 1: a forged one costs an answer and changes nothing.
+            let forged = ap_key(akm, M1, u64::MAX, [0x99; 32], &[], None);
+            assert!(matches!(&sta.on_rx_80211(&forged, &mut rng).unwrap()[..], [SupplicantAction::TxEapol(_)]));
             let wrapped = wrap(&ptk.1, group_data(rsne.clone(), GTK, pmf));
             if akm == WifiAkm::Wpa2PskSha1 {
                 assert_eq!(
@@ -904,7 +1227,115 @@ mod tests {
                 deauth[36..44].copy_from_slice(&mic[..8]);
                 sta.on_rx_80211(&deauth, &mut rng).unwrap();
                 assert_eq!(sta.state(), SupplicantState::Idle);
+
+                let (mut sta, pmk) = associate(akm, &rsne);
+                let ptk = akm.ptk(&pmk, AP, STA, &ANONCE, &SNONCE);
+                sta.on_rx_80211(&m1, &mut rng).unwrap();
+                let m3 = ap_key(akm, M3, 2, ANONCE, &wrap(&ptk.1, group_data(rsne.clone(), GTK, pmf)), Some(&ptk.0));
+                sta.on_rx_80211(&m3, &mut rng).unwrap();
+                let m1 = ap_key(akm, M1, u64::MAX, [0x99; 32], &[], None);
+                assert_eq!(sta.on_rx_80211(&m1, &mut rng).unwrap_err(), WifiError::BadFrame);
+                for kind in [0xc0, 0xa0] {
+                    let mut deauth = mac::header(kind, 0, STA, AP, AP, 3);
+                    deauth.extend_from_slice(&[7, 0]);
+                    assert!(matches!(&sta.on_rx_80211(&deauth, &mut rng).unwrap()[..], [SupplicantAction::Disputed]));
+                    assert_eq!((sta.state(), sta.heard()), (SupplicantState::Connected, 0));
+                }
+                let query = sta.sa_query().unwrap();
+                let (pn, query) = cipher::ccmp_decrypt(&ptk.2, &query[..24], &query[24..], 0).unwrap();
+                assert_eq!(query[..2], [8, 0]);
+                let mut answer = mac::header(0xd0, 0, STA, AP, AP, 4);
+                answer.extend_from_slice(&[8, 1, query[2], query[3]]);
+                assert_eq!(sta.on_rx_80211(&answer, &mut rng).unwrap_err(), WifiError::BadFrame);
+                let answered = sta.on_rx_80211(&protect(&answer, &ptk, 1), &mut rng).unwrap();
+                assert!(matches!(&answered[..], [SupplicantAction::SaQueryAnswered]));
+                assert_eq!(sta.heard(), 1);
+                let goodbye = sta.disconnect().unwrap();
+                assert_eq!(goodbye[..2], [0xc0, 0x40]);
+                assert_eq!(cipher::ccmp_decrypt(&ptk.2, &goodbye[..24], &goodbye[24..], pn).unwrap().1, [3, 0]);
             }
         }
+    }
+
+    /// The handshake of the station above, as a FullMAC radio passes it on.
+    #[test]
+    fn a_fullmac_radio_gets_the_whole_handshake_as_ethernet() {
+        let akm = WifiAkm::Wpa2PskSha1;
+        // The pre-shared key of "password" and "IEEE" (IEEE 802.11i, annex H.4).
+        let pmk = hex("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
+        let rsne = mac::association_rsne(akm, false, None);
+        let ptk = akm.ptk(&pmk, AP, STA, &ANONCE, &SNONCE);
+        let eth = |packet: Vec<u8>| [&STA[..], &AP, &EAPOL, &packet].concat();
+        let wrapped = |rsne: &[u8], gtk| wrap(&ptk.1, group_data(rsne.to_vec(), gtk, false));
+        let m3 = |replay, data: &[u8]| eth(ap_packet(akm, M3, replay, ANONCE, data, Some(&ptk.0)));
+        let sent = |frame: &[u8], flags, replay, nonce, data: &[u8]| {
+            assert_eq!(frame[..14], [&AP[..], &STA, &EAPOL].concat());
+            let key = KeyFrame::parse(&frame[14..]).unwrap();
+            assert_eq!((key.info, key.replay, key.nonce, key.data), (flags | 2, replay, nonce, data));
+            key.verify(akm, &ptk.0).unwrap();
+        };
+        let mut out = [0; 256];
+        let mut station = FullMacWpa2Handshake::new(pmk, STA, AP, SNONCE, &rsne);
+
+        // A radio may pad a short frame. A repeated message 1 gets the same answer.
+        let mut m1 = eth(ap_packet(akm, M1, 1, ANONCE, &[], None));
+        m1.extend([0; 3]);
+        for _ in 0..2 {
+            assert_eq!(station.handle_eapol_eth(&m1, &mut out), Ok(HandshakeStep::SendM2(135)));
+            sent(&out[..135], M2, 1, SNONCE, &rsne);
+            assert_eq!(out[14..][MIC], hex::<16>("953139e8bc3c072a42654739ca3919be"));
+        }
+        // A forged one costs an answer and changes nothing.
+        let forged = eth(ap_packet(akm, M1, u64::MAX, [0x99; 32], &[], None));
+        assert_eq!(station.handle_eapol_eth(&forged, &mut out), Ok(HandshakeStep::SendM2(135)));
+
+        let good = wrapped(&rsne, GTK);
+        let mut bad_mic = m3(2, &good);
+        bad_mic[14 + 81] ^= 1;
+        let mut bad_wrap = good.clone();
+        bad_wrap[0] ^= 1;
+        let mut tkip = rsne.clone();
+        tkip[7] = 2;
+        let (mut other_station, mut other_ap, mut other_type) = (m3(2, &good), m3(2, &good), m3(2, &good));
+        (other_station[5], other_ap[11], other_type[13]) = (9, 9, 0);
+        for (frame, error) in [
+            (bad_mic, WifiError::MicMismatch),
+            (m3(2, &bad_wrap), WifiError::KeyUnwrapFailed),
+            (m3(2, &wrapped(&tkip, GTK)), WifiError::UnsupportedAkm),
+            (m3(2, &wrapped(&[], GTK)), WifiError::BadFrame),
+            (m3(2, &wrap(&ptk.1, [&rsne[..], &[0xdd, 0]].concat())), WifiError::BadFrame),
+            (eth(ap_packet(WifiAkm::Wpa2PskSha256, M3, 2, ANONCE, &good, Some(&ptk.0))), WifiError::UnsupportedAkm),
+            (eth(ap_packet(akm, M1, 2, [0; 32], &[], None)), WifiError::BadFrame),
+            (eth(ap_packet(akm, M2, 2, ANONCE, &[], Some(&ptk.0))), WifiError::BadFrame),
+            (other_station, WifiError::BadFrame),
+            (other_ap, WifiError::BadFrame),
+            (other_type, WifiError::BadFrame),
+        ] {
+            assert_eq!(station.handle_eapol_eth(&frame, &mut out), Err(error));
+        }
+        for len in 0..m3(2, &good).len() {
+            assert_eq!(station.handle_eapol_eth(&m3(2, &good)[..len], &mut out), Err(WifiError::BadFrame), "{len}");
+        }
+        assert_eq!(station.handle_eapol_eth(&m3(2, &good), &mut out[..112]), Err(WifiError::BufferTooSmall));
+        assert!(!station.is_complete());
+
+        let complete = HandshakeStep::Complete { m4_len: 113, ptk: ptk.2, gtk_key_id: 1, gtk: GTK };
+        assert_eq!(station.handle_eapol_eth(&m3(2, &good), &mut out), Ok(complete));
+        sent(&out[..113], M4, 2, [0; 32], &[]);
+
+        // From now on the keys are in use: a repeated message 3 is only answered, a replayed one not.
+        assert_eq!(station.handle_eapol_eth(&m3(3, &good), &mut out), Ok(HandshakeStep::RepeatM4(113)));
+        sent(&out[..113], M4, 3, [0; 32], &[]);
+        for replay in [1, 2, 3] {
+            assert_eq!(station.handle_eapol_eth(&m3(replay, &good), &mut out), Err(WifiError::ReplayDetected));
+        }
+        let mut forged = m3(9, &good);
+        forged[14 + 81] ^= 1;
+        assert_eq!(station.handle_eapol_eth(&forged, &mut out), Err(WifiError::MicMismatch));
+        assert_eq!(station.handle_eapol_eth(&m1, &mut out), Err(WifiError::ReplayDetected));
+        assert_eq!(station.handle_eapol_eth(&m3(4, &good), &mut out), Ok(HandshakeStep::RepeatM4(113)));
+
+        assert_eq!(format!("{complete:?}"), r#"Complete { m4_len: 113, ptk: "<redacted>", gtk_key_id: 1, gtk: "<redacted>" }"#);
+        assert_eq!(format!("{station:?}"), r#"FullMacWpa2Handshake { keys: "<redacted>", addresses: "<redacted>", complete: true }"#);
     }
 }

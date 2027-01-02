@@ -4,9 +4,27 @@
 use makepad_browser_view::ViewId;
 use makepad_web_renderer::wt::rtc::ActiveCaptureState;
 use makepad_widgets::*;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabId(pub u64);
+
+/// The tab's newest navigation: its number, and when it began. The loading bar shows how far a
+/// load is from this alone, so a tab looked away from and back at shows the same load further on.
+#[derive(Clone, Copy, Debug)]
+pub struct Navigation {
+    /// Goes up as each navigation begins, also while an earlier one is still loading.
+    pub generation: u64,
+    pub began: Instant,
+}
+
+impl Default for Navigation {
+    fn default() -> Self { Self { generation: 0, began: Instant::now() } }
+}
+
+impl Navigation {
+    pub fn begin(&mut self) { *self = Self { generation: self.generation + 1, began: Instant::now() }; }
+}
 
 pub struct Tab {
     pub id: TabId,
@@ -20,10 +38,11 @@ pub struct Tab {
     pub initial_url: String,
     pub title: String,
     pub url: String,
+    /// A navigation is on its way or its page has not loaded yet.
     pub loading: bool,
-    /// Monotonically increases whenever a new load begins in this tab, so the
-    /// loading bar restarts cleanly even if a prior load was still in flight.
-    pub nav_generation: u64,
+    pub navigation: Navigation,
+    /// The page's site has been busy too long to answer: Stop can end it.
+    pub unresponsive: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub favicon: Option<Texture>,
@@ -47,7 +66,8 @@ impl Tab {
             title: String::new(),
             url: url.to_string(),
             loading: true,
-            nav_generation: 1,
+            navigation: Navigation::default(),
+            unresponsive: false,
             can_go_back: false,
             can_go_forward: false,
             favicon: None,

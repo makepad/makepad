@@ -415,6 +415,8 @@ impl Drop for SocketPump {
 pub(crate) mod tests {
     use super::*;
     use crate::tls::generate_p256;
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    use crate::tls::{aes256_gcm_backend, platform::strict_suites};
 
     pub(crate) fn identity() -> TlsIdentity {
         TlsIdentity::in_memory(generate_p256().unwrap(), "", None).unwrap()
@@ -478,7 +480,11 @@ pub(crate) mod tests {
         assert!(matches!(suite, 0x1301..=0x1303 | 0xC02B | 0xC02C | 0xCCA9));
         #[cfg(any(target_os = "linux", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
         {
-            assert_eq!(suite, 0x1302);
+            #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+            let expected = strict_suites(aes256_gcm_backend().is_some())[0] as u16;
+            #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+            let expected = 0x1302;
+            assert_eq!(suite, expected);
             let mut extensions = &hello[suite_pos+5..];
             assert_eq!(usize::from(word(&hello[suite_pos+3..])), extensions.len());
             let mut selected_group = None;
@@ -493,6 +499,33 @@ pub(crate) mod tests {
             #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
             let expected = if NativeEngine::pq_group_supported() { 0x11EC } else { 0x001D };
             assert_eq!(selected_group, Some(expected), "negotiated key share");
+        }
+    }
+
+    /// The two strict peers on each kind of host: the suite its records should use, and whether
+    /// both ends hand their records to the CPU's AES when it has any.
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    #[test]
+    fn strict_peers_use_hardware_aes256_or_chacha20() {
+        use makepad_os_net::tls13::TlsCipherSuite::{Aes256GcmSha384, ChaCha20Poly1305Sha256};
+        let frame: Vec<u8> = (0..40_000_u32).map(|n| n.wrapping_mul(0x9e3779b1).to_be_bytes()[0]).collect();
+        for (hardware, suite) in [(true, Aes256GcmSha384), (false, ChaCha20Poly1305Sha256)] {
+            let id = identity();
+            let mut native = NativeEngine::strict_server(&id).unwrap();
+            native.conn.prefer_server_suites(strict_suites(hardware));
+            let mut server = TlsEngine::start(native, Some(id.cert_der), false, None).unwrap();
+            let mut client = TlsEngine::client(identity(), None).unwrap();
+            handshake(&mut client, &mut server);
+            for end in [&client, &server] {
+                assert_eq!(end.native.conn.cipher_suite(), Some(suite));
+                assert_eq!(end.native.conn.has_record_backend(), hardware && aes256_gcm_backend().is_some());
+            }
+            let mut sent = 0;
+            while sent < frame.len() { sent += server.write_plaintext(&frame[sent..]).unwrap(); }
+            deliver(&mut server, &mut client, 1460).unwrap();
+            let mut got = vec![0; frame.len()];
+            assert_eq!(client.read_plaintext(&mut got).unwrap(), frame.len());
+            assert_eq!(got, frame);
         }
     }
 

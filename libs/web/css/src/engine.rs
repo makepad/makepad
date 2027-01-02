@@ -23,6 +23,7 @@ use crate::fast_hash::FastMap;
 use crate::font_face::MetricFace;
 use crate::media_cache::MediaEvalCache;
 use crate::scratch::StyleScratch;
+use makepad_compact_str::CompactStr;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
@@ -153,7 +154,7 @@ enum RuleList {
 }
 
 impl RuleList {
-    fn add(map: &mut FastMap<String, RuleList>, key: String, index: u32) {
+    fn add(map: &mut FastMap<CompactStr, RuleList>, key: CompactStr, index: u32) {
         map.entry(key).and_modify(|list| match list {
             Self::Inline(first) => *list = Self::Many(vec![*first, index]),
             Self::Many(v) => v.push(index),
@@ -176,12 +177,12 @@ impl RuleList {
 /// Rules keyed by the most selective subject simple selector (id > class > attr > tag > root > universal).
 #[derive(Clone, Default)]
 struct ElementBuckets {
-    by_id: FastMap<String, RuleList>,
-    by_class: FastMap<String, RuleList>,
-    by_tag: FastMap<String, RuleList>,
-    by_attr_tag: FastMap<String, Vec<(String, usize)>>,
-    by_attr_any: Vec<(String, usize)>,
-    by_attr_any_map: FastMap<String, RuleList>,
+    by_id: FastMap<CompactStr, RuleList>,
+    by_class: FastMap<CompactStr, RuleList>,
+    by_tag: FastMap<CompactStr, RuleList>,
+    by_attr_tag: FastMap<CompactStr, Vec<(CompactStr, usize)>>,
+    by_attr_any: Vec<(CompactStr, usize)>,
+    by_attr_any_map: FastMap<CompactStr, RuleList>,
     root: Vec<u32>,
     universal: Vec<u32>,
 }
@@ -567,7 +568,7 @@ impl StyleEngine {
     }
 
     /// An engine with no rules at all, not even the user-agent sheet.
-    fn without_ua() -> Self {
+    pub fn without_ua() -> Self {
         Self {
             markers: Default::default(),
             curves: Default::default(),
@@ -895,7 +896,7 @@ impl StyleEngine {
                             if let [crate::Token::Ident(name) | crate::Token::Function(name), ..] =
                                 crate::parser::trim_ws(&body.value[1..]) {
                                 self.pending_mixins.push(PendingMixin {
-                                    name: name.clone(), parent: head.value.clone(), application: body.value.clone(),
+                                    name: name.to_string(), parent: head.value.clone(), application: body.value.clone(),
                                     captures: rest.to_vec(),
                                     order: self.rules.rules.len() as u32 + self.mixin_slots,
                                     source: self.sheet_sources.len() as u32 - 1, origin, media, container, layer, scope,

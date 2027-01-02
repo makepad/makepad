@@ -10,7 +10,8 @@
 //! `PartialEq` check in O(1).
 
 pub use crate::counters::CounterList;
-use crate::layout_props::{AspectRatio, BackgroundClip, GridArea, GridAutoFlow, GridLine, JustifyItems, JustifySelf, ObjectFit, ObjectPosition, TableLayout, TrackEntry, TrackSize};
+use crate::layout_props::{AspectRatio, GridArea, GridAutoFlow, GridLine, JustifyItems, JustifySelf, ObjectFit, ObjectPosition, TableLayout, TrackEntry, TrackSize};
+use crate::layer_list::{ClipLayers, LayerList, OriginLayers, PositionLayers, RepeatLayers, SizeLayers};
 use crate::style::*;
 use crate::transform::{TransformOp, TransformOrigin};
 use crate::values::{LengthOrAuto, LengthPercentage};
@@ -81,11 +82,11 @@ pub struct PaintGroup {
     /// Used pictures by layer, populated on layout's copy of the computed style.
     pub background_pictures: Vec<Option<BgPicture>>,
     /// The per-layer lists below repeat cyclically over the layers.
-    pub background_sizes: Vec<BackgroundSize>,
-    pub background_positions: Vec<BackgroundPosition>,
-    pub background_repeats: Vec<BackgroundRepeat>,
-    pub background_origins: Vec<BackgroundClip>,
-    pub background_clips: Vec<BackgroundClip>,
+    pub background_sizes: LayerList<SizeLayers>,
+    pub background_positions: LayerList<PositionLayers>,
+    pub background_repeats: LayerList<RepeatLayers>,
+    pub background_origins: LayerList<OriginLayers>,
+    pub background_clips: LayerList<ClipLayers>,
     /// Absolute lengths inherited even from undrawn borders.
     pub border_width_computed: EdgeSizes,
     /// Top, right, bottom, left.
@@ -132,11 +133,11 @@ impl Default for PaintGroup {
             background_color: Color::TRANSPARENT,
             background_images: Vec::new(),
             background_pictures: Vec::new(),
-            background_sizes: vec![BackgroundSize::Auto],
-            background_positions: vec![BackgroundPosition::default()],
-            background_repeats: vec![BackgroundRepeat::default()],
-            background_origins: vec![BackgroundClip::PaddingBox],
-            background_clips: vec![BackgroundClip::BorderBox],
+            background_sizes: LayerList::default(),
+            background_positions: LayerList::default(),
+            background_repeats: LayerList::default(),
+            background_origins: LayerList::default(),
+            background_clips: LayerList::default(),
             border_width_computed: EdgeSizes::all(3.0),
             border_style: [BorderStyle::None; 4],
             border_color: [Color::BLACK; 4],

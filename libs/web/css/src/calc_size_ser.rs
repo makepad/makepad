@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Serialization of the basis and calculation in a CSS Values 5 calc-size().
 use crate::shorthand::trim;
-use crate::tokenizer::{block_end, serialize, Token};
+use crate::tokenizer::{block_end, serialize_into, Token};
 use super::{fmt_node, is_math_function, Parser, SpecNode};
 use crate::calc_simplify::{simplify_product, simplify_sum};
 use crate::values::{comp_function, comp_ident, split_commas};
@@ -147,7 +147,7 @@ fn canonicalize_math_opts(tokens: &[Token], allow_idents: bool) -> Option<String
         while i < tokens.len() && !matches!(tokens[i], Token::Function(_)) {
             i += 1;
         }
-        out.push_str(&serialize(&tokens[start..i]));
+        serialize_into(&mut out, &tokens[start..i]);
     }
     Some(out)
 }

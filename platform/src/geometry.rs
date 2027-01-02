@@ -567,6 +567,19 @@ impl Geometry {
         cxgeom.data_generation += 1;
     }
 
+    /// Replaces a part of the indices: only that part is uploaded.
+    pub fn update_index_slice_u32(&self, cx: &mut Cx, offset: usize, data: &[u32]) {
+        if data.is_empty() { return; }
+        let cxgeom = &mut cx.geometries[self.geometry_id()];
+        let v = cxgeom.indices.as_u32_mut().expect("update_index_slice_u32 requires IndexData::U32");
+        let end = offset.checked_add(data.len()).expect("index slice overflow");
+        assert!(end <= v.len(), "update_index_slice_u32 {offset}..{end} exceeds len {}", v.len());
+        v[offset..end].copy_from_slice(data);
+        if !cxgeom.dirty_indices { cxgeom.dirty_index_ranges.push(offset * 4..end * 4); }
+        cxgeom.dirty = true;
+        cxgeom.data_generation += 1;
+    }
+
     pub fn update_indices(&self, cx: &mut Cx, indices: Vec<u32>) {
         let cxgeom = &mut cx.geometries[self.geometry_id()];
         cxgeom.indices = IndexData::U32(indices);
@@ -583,7 +596,7 @@ impl Geometry {
     /// upload is harmless and leaves the vectors intact.
     pub fn discard_cpu_buffers_if_uploaded(&self, cx: &mut Cx) -> usize {
         let cxgeom = &mut cx.geometries[self.geometry_id()];
-        if cxgeom.dirty_vertices || !cxgeom.dirty_vertex_ranges.is_empty() || cxgeom.dirty_indices {
+        if cxgeom.dirty_vertices || !cxgeom.dirty_vertex_ranges.is_empty() || cxgeom.dirty_indices || !cxgeom.dirty_index_ranges.is_empty() {
             return 0;
         }
         Self::discard_cpu_buffers_inner(cxgeom)
@@ -598,7 +611,7 @@ impl Geometry {
     /// already released.
     pub fn take_cpu_buffers_if_uploaded(&self, cx: &mut Cx) -> Option<(IndexData, VertexData)> {
         let cxgeom = &mut cx.geometries[self.geometry_id()];
-        if cxgeom.dirty_vertices || !cxgeom.dirty_vertex_ranges.is_empty() || cxgeom.dirty_indices {
+        if cxgeom.dirty_vertices || !cxgeom.dirty_vertex_ranges.is_empty() || cxgeom.dirty_indices || !cxgeom.dirty_index_ranges.is_empty() {
             return None;
         }
         if cxgeom.vertices.capacity_bytes() == 0 && cxgeom.indices.capacity_bytes() == 0 {
@@ -631,6 +644,7 @@ impl Geometry {
             .capacity_bytes()
             .saturating_add(cxgeom.indices.capacity_bytes());
         cxgeom.dirty_vertex_ranges.clear();
+        cxgeom.dirty_index_ranges.clear();
         cxgeom.vertices = VertexData::default();
         cxgeom.indices = IndexData::default();
         bytes
@@ -778,6 +792,8 @@ pub struct CxGeometry {
     /// Byte ranges changed since the resident vertex buffer was uploaded.
     pub dirty_vertex_ranges: Vec<std::ops::Range<usize>>,
     pub dirty_indices: bool,
+    /// Byte ranges changed since the resident index buffer was uploaded; `dirty_indices` covers all.
+    pub dirty_index_ranges: Vec<std::ops::Range<usize>>,
     /// Goes up whenever the vertex or index data changes.
     pub data_generation: u64,
     /// Pick ids of index runs, `[first_index, id]`, ascending by first index: a run ends where
@@ -808,6 +824,7 @@ impl Default for CxGeometry {
             dirty: false,
             dirty_vertices: false,
             dirty_vertex_ranges: Vec::new(),
+            dirty_index_ranges: Vec::new(),
             dirty_indices: false,
             data_generation: 0,
             pick_ranges: Vec::new(),
@@ -891,8 +908,8 @@ fn discarded_u16_staging_preserves_index_width() {
 fn compact_test_layout() -> DrawShaderInputs {
     use crate::draw_shader::{DrawShaderAttrFormat, DrawShaderInputPacking};
     let mut layout = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    layout.push(live_id!(pos), 2, DrawShaderAttrFormat::U16x2Norm);
-    layout.push(live_id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
+    layout.push(id!(pos), 2, DrawShaderAttrFormat::U16x2Norm);
+    layout.push(id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
     layout.finalize();
     layout
 }
@@ -959,8 +976,8 @@ fn draw_validation_rejects_legacy_or_different_same_stride_compact_layouts() {
 
     let expected = compact_test_layout();
     let mut different = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    different.push(live_id!(pos), 2, DrawShaderAttrFormat::F16x2);
-    different.push(live_id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
+    different.push(id!(pos), 2, DrawShaderAttrFormat::F16x2);
+    different.push(id!(color), 4, DrawShaderAttrFormat::U8x4Norm);
     different.finalize();
     assert_eq!(different.stride_bytes, expected.stride_bytes);
     assert_ne!(different.layout_signature(), expected.layout_signature());
@@ -976,7 +993,7 @@ fn draw_validation_rejects_legacy_or_different_same_stride_compact_layouts() {
     assert!(!geometry_layout_matches_shader(&mut legacy, &expected));
 
     let mut f32_layout = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
-    f32_layout.push(live_id!(pos), 4, DrawShaderAttrFormat::F32x4);
+    f32_layout.push(id!(pos), 4, DrawShaderAttrFormat::F32x4);
     f32_layout.finalize();
     assert!(geometry_layout_matches_shader(&mut legacy, &f32_layout));
 }

@@ -89,14 +89,41 @@ fn may_implement_deref(tcx: &Tcx, param_env: ParamEnvId, ty: TyId) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FastStep {
     self_ty: TyId,
-    autoderefs: usize,
+    autoderefs: u32,
     unsize: bool,
     from_unsafe_deref: bool,
 }
 
+/// The fast path's steps, in order: up to four in place (most receivers take one to three),
+/// a longer chain on the heap.
+struct FastSteps {
+    inline: [FastStep; 4],
+    /// how many of `inline` are steps, while `heap` is empty
+    len: u8,
+    heap: Vec<FastStep>,
+}
+
+impl FastSteps {
+    fn new() -> Self {
+        let none = FastStep { self_ty: TyId(u32::MAX), autoderefs: 0, unsize: false, from_unsafe_deref: false };
+        Self { inline: [none; 4], len: 0, heap: Vec::new() }
+    }
+    fn push(&mut self, step: FastStep) {
+        let n = self.len as usize;
+        if !self.heap.is_empty() { self.heap.push(step); }
+        else if n < self.inline.len() { self.inline[n] = step; self.len += 1; }
+        else { self.heap.reserve(2 * n); self.heap.extend_from_slice(&self.inline); self.heap.push(step); }
+    }
+}
+
+impl std::ops::Deref for FastSteps {
+    type Target = [FastStep];
+    fn deref(&self) -> &[FastStep] { if self.heap.is_empty() { &self.inline[..self.len as usize] } else { &self.heap } }
+}
+
 enum FastAutoderef {
     /// The steps, taken without canonicalizing the receiver or a second inference context.
-    Steps(Vec<FastStep>),
+    Steps(FastSteps),
     /// The recursion limit was reached (E0055).
     Overflow,
     /// The canonical `method_autoderef_steps` decides: an inference variable, alias, opaque,
@@ -147,8 +174,8 @@ fn try_fast_autoderef_steps(fcx: &Fcx<'_>, receiver: TyId) -> FastAutoderef {
     if !fcx.infcx.inner.borrow_mut().opaque_types().is_empty() { return FastAutoderef::Fallback; }
     let mut cur = fcx.infcx.deeply_resolve_ignoring_regions(receiver);
     if tys.flags(cur).intersects(disqual) { return FastAutoderef::Fallback; }
-    let mut steps = Vec::with_capacity(4);
-    let mut derefs = 0usize;
+    let mut steps = FastSteps::new();
+    let mut derefs = 0u32;
     let mut from_unsafe_deref = false;
     loop {
         steps.push(FastStep { self_ty: cur, autoderefs: derefs, unsize: false, from_unsafe_deref });
@@ -156,7 +183,7 @@ fn try_fast_autoderef_steps(fcx: &Fcx<'_>, receiver: TyId) -> FastAutoderef {
             steps.push(FastStep { self_ty: tys.intern(TyKind::Slice(*element)), autoderefs: derefs, unsize: true, from_unsafe_deref });
             break;
         }
-        if derefs > fcx.infcx.recursion_limit(fcx.prog) { return FastAutoderef::Overflow; }
+        if derefs as usize > fcx.infcx.recursion_limit(fcx.prog) { return FastAutoderef::Overflow; }
         let next = match tys.kind(cur) {
             TyKind::Ref(_, ty, _) => Some(*ty),
             TyKind::Ptr(_, ty) => { from_unsafe_deref = true; Some(*ty) }
@@ -189,7 +216,7 @@ fn try_fast_autoderef_steps(fcx: &Fcx<'_>, receiver: TyId) -> FastAutoderef {
 /// The autoderef steps a probe searches: the fast path's, or the canonical query's with the
 /// receiver's original values.
 enum ProbeSteps {
-    Fast(Vec<FastStep>),
+    Fast(FastSteps),
     Canonical(Vec<CandidateStep>, Vec<GenericArg>),
 }
 
@@ -312,10 +339,12 @@ impl Fcx<'_> {
 
     /// :2010-2275: transform the receiver, relate it, then evaluate predicates
     /// and leak-check. The caller owns the rollback boundary.
-    fn consider_probe(&self, candidate: &Candidate, receiver: TyId, steps: &[CandidateStep], original: &[GenericArg], obligations: &[Goal], probing: bool) -> Option<(TyId, Vec<GenericArg>, Vec<Goal>)> {
+    fn consider_probe(&self, candidate: &Candidate, sig: &FnSigT, receiver: TyId, steps: &[CandidateStep], original: &[GenericArg], obligations: &[Goal], probing: bool) -> Option<(TyId, Vec<GenericArg>, Vec<Goal>)> {
         let mut ocx = ObligationCtxt::new(&self.infcx, self.prog);
-        ocx.register_obligations(obligations.to_vec());
-        if !ocx.try_evaluate_obligations().is_empty() { return None; }
+        if !obligations.is_empty() {
+            for &goal in obligations { ocx.register_obligation(goal); }
+            if !ocx.try_evaluate_obligations().is_empty() { return None; }
+        }
         let (self_ty, parent_args, parent) = match &candidate.kind {
             CandidateKind::InherentImplCandidate(imp) => {
                 let args = self.infcx.fresh_args_for_item(self.prog, *imp);
@@ -348,7 +377,6 @@ impl Fcx<'_> {
                 if matches!(arg, GenericArg::Lifetime(_)) { *arg = GenericArg::Lifetime(crate::types::RegionId::ERASED); }
             }
         }
-        let sig = self.tcx.fn_sig(self.prog, candidate.item)?;
         let inherent = matches!(candidate.kind, CandidateKind::InherentImplCandidate(_));
         // the receiver parameter, and the return type an inherent candidate normalizes
         let (raw_self, ret) = if probing {
@@ -366,11 +394,8 @@ impl Fcx<'_> {
             };
             (instantiate(sig.params(&tys)[0]), inherent.then(|| instantiate(sig.ret)))
         } else {
-            let raw = self.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
-            let raw = self.tcx.instantiate_ty(self.prog, candidate.item, &full, raw);
-            let raw = self.infcx.instantiate_binder_with_infer(raw);
-            let TyKind::FnPtr(ps, ret, _, _) = self.tcx.tys.kind(raw) else { unreachable!() };
-            (self.tcx.tys.list(*ps)[0], Some(*ret))
+            let (params, ret) = self.instantiate_call_signature(candidate.item, &full, sig);
+            (params[0], Some(ret))
         };
         let xform_self_ty = ocx.normalize_ty(&self.param_env, raw_self);
         let goals = self.infcx.at(self.prog, self.param_env).sub(receiver, xform_self_ty).ok()?;
@@ -379,8 +404,8 @@ impl Fcx<'_> {
         match &candidate.kind {
             CandidateKind::InherentImplCandidate(imp) => {
                 ocx.normalize_ty(&self.param_env, ret.expect("an inherent candidate's return type"));
-                for p in self.tcx.clauses_of(self.prog, *imp) {
-                    let p = self.tcx.instantiate_predicate(self.prog, *imp, &parent_args, &p);
+                for p in self.tcx.own_clauses_of(self.prog, *imp) {
+                    let p = self.tcx.instantiate_predicate(self.prog, *imp, &parent_args, p);
                     let p = ocx.normalize_predicate(&self.param_env, &p);
                     ocx.register_obligation(Goal { param_env: self.param_env, predicate: p });
                 }
@@ -405,7 +430,9 @@ impl Fcx<'_> {
             });
             if constrained { return None; }
         }
-        Some((self.infcx.deeply_resolve_ignoring_regions(self_ty), full, ocx.engine.pending_obligations().into_iter().map(|o| o.goal).collect()))
+        // The probe only tests applicability. Confirmation needs the pending goals.
+        let goals = if probing { Vec::new() } else { ocx.engine.into_pending_obligations().map(|o| o.goal).collect() };
+        Some((self.infcx.deeply_resolve_ignoring_regions(self_ty), full, goals))
     }
 
     /// :1772-1843,2371-2406: collapse only candidates from the same trait;
@@ -415,9 +442,23 @@ impl Fcx<'_> {
     fn consider_candidates(&mut self, receiver: TyId, candidates: &[Candidate], steps: &[CandidateStep], original: &[GenericArg], obligations: &[Goal], lo: u32, stable_only: bool) -> Result<Option<Candidate>, ()> {
         let mut applicable = Vec::new();
         for candidate in candidates {
+            let Some(sig) = self.tcx.fn_sig(self.prog, candidate.item) else { continue };
+            // Subtyping preserves the outer reference and its mutability. Each
+            // autoref adjustment gets its own attempt with the same candidates.
+            let tys = &self.tcx.tys;
+            let formal = sig.params(tys)[0];
+            if let TyKind::Ref(required, ..) = tys.kind(formal) {
+                match tys.kind(receiver) {
+                    TyKind::Ref(actual, ..) if actual == required => {}
+                    TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Error => {}
+                    _ if obligations.is_empty() && !tys.flags(formal).intersects(crate::types::TypeFlags::HAS_ALIAS | crate::types::TypeFlags::HAS_ERROR)
+                        && matches!(candidate.kind, CandidateKind::InherentImplCandidate(_) | CandidateKind::TraitCandidate) => continue,
+                    _ => {}
+                }
+            }
             let ok = self.infcx.probe(|snapshot| {
                 let universe = self.infcx.universe();
-                self.consider_probe(candidate, receiver, steps, original, obligations, true).is_some() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
+                self.consider_probe(candidate, sig, receiver, steps, original, obligations, true).is_some() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
             });
             if ok { applicable.push(candidate.clone()); }
         }
@@ -476,8 +517,8 @@ impl Fcx<'_> {
         let tys = &self.tcx.tys;
         let same = match fast {
             FastAutoderef::Overflow => overflow,
-            FastAutoderef::Steps(fast) => !overflow && slow.len() == fast.len() && slow.iter().zip(fast).all(|(s, f)| !s.bad_ty && !s.self_ty_is_opaque
-                && s.autoderefs == f.autoderefs && s.unsize == f.unsize && s.from_unsafe_deref == f.from_unsafe_deref
+            FastAutoderef::Steps(fast) => !overflow && slow.len() == fast.len() && slow.iter().zip(fast.iter()).all(|(s, f)| !s.bad_ty && !s.self_ty_is_opaque
+                && s.autoderefs == f.autoderefs as usize && s.unsize == f.unsize && s.from_unsafe_deref == f.from_unsafe_deref
                 && tys.erase_regions(s.self_ty) == tys.erase_regions(f.self_ty)),
             FastAutoderef::Fallback => true,
         };
@@ -544,7 +585,7 @@ impl Fcx<'_> {
                     ProbeSteps::Fast(s) => {
                         let step = s[i];
                         if step.from_unsafe_deref { continue; }
-                        (step.self_ty, Vec::new(), step.autoderefs, step.unsize, &[], &[])
+                        (step.self_ty, Vec::new(), step.autoderefs as usize, step.unsize, &[], &[])
                     }
                     ProbeSteps::Canonical(s, original) => {
                         let step = &s[i];
@@ -603,7 +644,8 @@ impl Fcx<'_> {
         }
         if autoref != 0 { adjusted = self.tcx.tys.intern(TyKind::Ref(autoref == 2, adjusted, self.infcx.next_region_var())); }
         if const_ptr { let TyKind::Ptr(_, ty) = self.tcx.tys.kind(adjusted) else { unreachable!() }; adjusted = self.tcx.tys.intern(TyKind::Ptr(false, *ty)); }
-        let Some((self_ty, args, goals)) = self.consider_probe(&candidate, adjusted, &[], &[], &[], false) else { panic!("applicable method became inapplicable"); };
+        let sig = self.tcx.fn_sig(self.prog, candidate.item).expect("picked method");
+        let Some((self_ty, args, goals)) = self.consider_probe(&candidate, sig, adjusted, &[], &[], &[], false) else { panic!("applicable method became inapplicable"); };
         for goal in goals { self.register_goal(goal, lo); }
         let imp = match candidate.kind { CandidateKind::InherentImplCandidate(imp) => imp, _ => NO_DEF };
         Ok(Some(Pick { item: candidate.item, imp, self_ty, autoderefs, autoref, args }))
@@ -612,6 +654,18 @@ impl Fcx<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_steps_stay_inline_up_to_four_then_spill_in_order() {
+        let step = |i: u32| FastStep { self_ty: TyId(i), autoderefs: i, unsize: i % 2 == 1, from_unsafe_deref: i > 2 };
+        let mut steps = FastSteps::new();
+        assert!(steps.is_empty());
+        for n in 1..=20 {
+            steps.push(step(n - 1));
+            assert_eq!(steps.heap.capacity() == 0, n <= 4, "{n} steps");
+            assert_eq!(*steps, *(0..n).map(step).collect::<Vec<_>>());
+        }
+    }
+
     use super::*;
 
     fn source(text: &str) -> (Program, Tcx) { source_in(text, 2021) }
@@ -855,6 +909,26 @@ mod tests {
         assert!(!errors(&prog, &tcx, "not_the_trait").is_empty(), "`s.m()` is the inherent method (u8), not the trait's (u16)");
     }
 
+    #[test]
+    fn shared_trait_borrow_precedes_inherent_mutable_borrow() {
+        let (prog, tcx) = source(&format!("{CORE}\
+            pub struct S; impl S {{ pub fn read(&mut self) -> u8 {{ 1 }} }}\n\
+            pub trait Read {{ fn read(&self) -> u16; }}\n\
+            impl Read for S {{ fn read(&self) -> u16 {{ 2 }} }}\n\
+            pub fn owned(mut s: S) -> u16 {{ s.read() }}\n\
+            pub fn shared(s: &S) -> u16 {{ s.read() }}\n\
+            pub fn exclusive(s: &mut S) -> u8 {{ s.read() }}\n"));
+        let tr = named(&prog, "Read");
+        for (name, parent, derefs, borrow) in [
+            ("owned", tr, 0, 1), ("shared", tr, 1, 1), ("exclusive", impl_of(&prog, "read"), 1, 2),
+        ] {
+            let (methods, errors) = picks(&prog, &tcx, name);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let &[(_, method, d, b)] = methods.as_slice() else { panic!("{name}: {methods:?}") };
+            assert_eq!((prog.def(method).parent, d, b), (parent, derefs, borrow), "{name}");
+        }
+    }
+
     /// A receiver with no `Deref` candidate asks the solver nothing, and one with an impl still
     /// dereferences through it.
     #[test]
@@ -868,6 +942,8 @@ mod tests {
             pub fn through_the_box(b: MyBox) -> u8 {{ b.method() }}\n\
             pub fn through_a_reference(b: &MyBox) -> u8 {{ b.method() }}\n\
             pub fn no_deref(p: Plain) -> u8 {{ p.here() }}\n\
+            pub fn four_steps(p: &&&Plain) -> u8 {{ p.here() }}\n\
+            pub fn past_the_inline_steps(p: &&&&&&Plain) -> u8 {{ p.here() }}\n\
             pub fn missing(p: Plain) -> u8 {{ p.method() }}\n\
             pub fn bounded<T: Deref<Target = Inner>>(t: T) -> u8 {{ t.method() }}\n"));
         let tys = &tcx.tys;
@@ -886,7 +962,7 @@ mod tests {
         assert_eq!(overloaded_deref_ty(&infcx, &prog, &env, adt("Plain")), None);
         assert_eq!(overloaded_deref_ty(&infcx, &prog, &env, tys.f64_), None);
         assert_eq!(overloaded_deref_ty(&infcx, &prog, &env, adt("MyBox")), Some(adt("Inner")));
-        for name in ["through_the_box", "through_a_reference", "no_deref", "bounded"] {
+        for name in ["through_the_box", "through_a_reference", "no_deref", "four_steps", "past_the_inline_steps", "bounded"] {
             let e = errors(&prog, &tcx, name);
             assert!(e.is_empty(), "{name}: {e:?}");
         }
@@ -904,15 +980,18 @@ mod tests {
             pub struct S<T>(T);\n\
             impl<T: Out> S<T> {{\n\
                 pub fn f<'a>(&'a self) -> T::O {{ loop {{}} }}\n\
+                pub fn get_mut<'a>(&'a mut self) -> &'a mut T {{ &mut self.0 }}\n\
                 pub fn hr<'a>(&'a self, g: for<'x> fn(&'x u8) -> &'x u8) -> &'a T {{ &self.0 }}\n\
                 pub fn by_fn(self: for<'x> fn(&'x u8) -> &'x u8) -> u8 {{ 0 }}\n\
             }}\n\
             pub fn assoc_ret(s: &S<u8>) -> u16 {{ s.f() }}\n\
             pub fn assoc_ret_by_value(s: S<u8>) -> u16 {{ s.f() }}\n\
+            pub fn mut_receiver(s: &mut S<u8>) -> &mut u8 {{ s.get_mut() }}\n\
+            pub fn mut_autoref(mut s: S<u8>) -> u8 {{ *s.get_mut() }}\n\
             pub fn wrong_ret(s: &S<u8>) -> u8 {{ s.f() }}\n\
             pub fn higher_ranked<'s>(s: &'s S<u8>, g: for<'x> fn(&'x u8) -> &'x u8) -> &'s u8 {{ s.hr(g) }}\n\
             pub fn unbounded(s: &S<u32>) {{ s.f(); }}\n"));
-        for name in ["assoc_ret", "assoc_ret_by_value", "higher_ranked"] {
+        for name in ["assoc_ret", "assoc_ret_by_value", "higher_ranked", "mut_receiver", "mut_autoref"] {
             let e = errors(&prog, &tcx, name);
             assert!(e.is_empty(), "{name}: {e:?}");
         }

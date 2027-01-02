@@ -171,6 +171,7 @@ fn draw_wgsl_info(output: &ShaderOutput, types: &impl ShaderTypes, xr: bool, opt
     let (Some(v), Some(f)) = (ir.function_by_name("vertex_main"), ir.function_by_name("fragment_main")) else {
         return Err("draw shader has no entry points".to_string());
     };
+    lower_vertex_samples(&mut ir, v, f);
     let (wgsl, uses_f16) = emit_wgsl(&ir, &[v, f], xr, options);
     let source = WgslDrawShaderSource {
         wgsl,
@@ -185,6 +186,36 @@ fn draw_wgsl_info(output: &ShaderOutput, types: &impl ShaderTypes, xr: bool, opt
         three_group_layout: options.three_group_layout,
     };
     Ok((source, info))
+}
+
+/// Outside a fragment stage there are no derivatives: WGSL refuses `textureSample` there, where
+/// the other backends read level 0. What `vertex` samples without a level gets that one, in a
+/// copy of each function that `fragment` runs too and there still takes the level it needs.
+fn lower_vertex_samples(ir: &mut IrModule, vertex: FuncId, fragment: FuncId) {
+    let implicit = |e: &Expr| matches!(&e.kind, ExprKind::Sample(s) if matches!(s.kind, SampleKind::Implicit | SampleKind::Bias));
+    let mut lowered = ir.reachable(vertex);
+    lowered.retain(|f| ir.reachable(*f).iter().any(|g| ir.functions[*g as usize].exprs.iter().any(implicit)));
+    let shared = ir.reachable(fragment);
+    let mut moved = Vec::new();
+    for f in &mut lowered {
+        if !shared.contains(f) { continue }
+        let mut copy = ir.functions[*f as usize].clone();
+        copy.name.push_str("_level0");
+        moved.push((*f, ir.functions.len() as FuncId));
+        *f = ir.functions.len() as FuncId;
+        ir.functions.push(copy);
+    }
+    for f in lowered {
+        let func = &mut ir.functions[f as usize];
+        let level = func.expr(ExprKind::Lit(IrLit::F32(0.0)), TY_F32);
+        for e in &mut func.exprs {
+            match &mut e.kind {
+                ExprKind::Sample(s) if matches!(s.kind, SampleKind::Implicit | SampleKind::Bias) => (s.kind, s.lod) = (SampleKind::Lod, level),
+                ExprKind::Call(callee, _) => if let Some((_, to)) = moved.iter().find(|(from, _)| from == callee) { *callee = *to; },
+                _ => {}
+            }
+        }
+    }
 }
 
 fn binding_group(glob: &IrGlobal, options: &WgslEmitOptions) -> u32 {

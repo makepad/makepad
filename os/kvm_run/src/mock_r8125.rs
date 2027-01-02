@@ -1091,7 +1091,7 @@ mod tests {
 
         // A stopped chip sends nothing, takes nothing and stays silent.
         let before = (bench.msi_count(), bench.sent.borrow().len());
-        nic.stop(&&bench);
+        nic.stop(&&bench).expect("r8125 stop");
         assert!(!nic.send(&frame(3, PEER_MAC, NET_GUEST_MAC)) || bench.sent.borrow().len() == before.1, "nothing leaves a stopped chip");
         bench.deliver(&frame(4, NET_GUEST_MAC, PEER_MAC));
         let got = nic.recv(&mut out);
@@ -1345,7 +1345,7 @@ mod tests {
         bench.write16(PCI_COMMAND, PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
         (&bench).w32(reg::INTR_MASK, INTR_ENABLED);
         assert!(bench.nic.borrow().backlog.len() > 0, "frames wait in the chip as it is stopped");
-        nic.stop(&&bench);
+        nic.stop(&&bench).expect("r8125 stop");
         let (ram, before) = (bench.ram.borrow().clone(), counts(&bench));
         bench.deliver(&incoming(903));
         (&bench).w32(reg::INTR_STATUS, u32::MAX);

@@ -32,13 +32,12 @@ fn compile(f: &Func) -> Code {
 fn func(sh: u8, off: i32) -> Func {
     let mut f = Func::new("vec_index".into(), 0);
     let (ps, pd, pi) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd, pi];
-    f.rets = vec![];
+    f.set_params([ps, pd, pi]);
+    f.set_rets([]);
     f.block();
     let v = f.vreg(Cls::V128);
-    f.blocks[0].insts = vec![Inst::VLoadX(v, ps, pi, sh, off), Inst::VStoreX(pd, pi, sh, off, v)];
-    f.blocks[0].pos = vec![Default::default(); 2];
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(vec![Inst::VLoadX(v, ps, pi, sh, off), Inst::VStoreX(pd, pi, sh, off, v)], Default::default());
+    f.blocks[0].term = Term::Ret0;
     f
 }
 

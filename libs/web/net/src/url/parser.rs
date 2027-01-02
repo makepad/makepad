@@ -3,6 +3,8 @@
 
 use super::host::{parse_host, Host};
 use super::{default_port, special, Origin, Url, UrlError};
+use std::borrow::Cow;
+use std::fmt;
 
 /// The URL Standard percent-encode sets, including the form serializer.
 #[derive(Clone, Copy)]
@@ -37,17 +39,24 @@ impl Encode {
     /// Append the encoded bytes, which may come from a legacy document encoder.
     #[inline]
     pub fn append(self, result: &mut String, input: &[u8]) {
+        let _ = self.write(result, input);
+    }
+
+    /// [`Self::append`] to any text sink, in runs of bytes that need no escape.
+    pub(super) fn write(self, out: &mut impl fmt::Write, mut input: &[u8]) -> fmt::Result {
         const HEX: &[u8] = b"0123456789ABCDEF";
-        for &b in input {
+        loop {
+            let plain = input.iter().position(|&b| self.quotes(b)).unwrap_or(input.len());
+            out.write_str(std::str::from_utf8(&input[..plain]).expect("only ASCII goes unescaped"))?;
+            let Some(&b) = input.get(plain) else { return Ok(()) };
             if matches!(self, Self::Form) && b == b' ' {
-                result.push('+');
-            } else if self.quotes(b) {
-                result.push('%');
-                result.push(HEX[(b >> 4) as usize] as char);
-                result.push(HEX[(b & 15) as usize] as char);
+                out.write_char('+')?;
             } else {
-                result.push(b as char);
+                out.write_char('%')?;
+                out.write_char(HEX[(b >> 4) as usize] as char)?;
+                out.write_char(HEX[(b & 15) as usize] as char)?;
             }
+            input = &input[plain + 1..];
         }
     }
 }
@@ -58,8 +67,24 @@ pub(super) fn encode(input: &str, set: Encode) -> String {
     result
 }
 
-pub(super) fn strip_tab_newline(input: &str) -> String {
-    input.replace(['\t', '\n', '\r'], "")
+pub(super) fn strip_tab_newline(input: &str) -> Cow<'_, str> {
+    const STRIPPED: [char; 3] = ['\t', '\n', '\r'];
+    if input.contains(STRIPPED) { input.replace(STRIPPED, "").into() } else { input.into() }
+}
+
+/// How many dots `segment` spells, plain or as `%2e`; 0 when it holds anything else.
+fn dot_segment(segment: &str) -> usize {
+    let (mut rest, mut dots) = (segment.as_bytes(), 0);
+    while !rest.is_empty() {
+        let ([b'.', tail @ ..] | [b'%', b'2', b'e' | b'E', tail @ ..]) = rest else { return 0 };
+        (rest, dots) = (tail, dots + 1);
+    }
+    dots
+}
+
+/// The bytes of `input` that [`Url::path_state`] reads as the path.
+fn path_len(input: &str, state_override: bool) -> usize {
+    if state_override { input.len() } else { input.find(['?', '#']).unwrap_or(input.len()) }
 }
 
 /// The scheme and what follows its `:`.
@@ -99,8 +124,8 @@ pub(super) fn parse(input: &str, base: Option<&Url>) -> Result<Url, UrlError> {
             url.set_parsed_fragment(fragment);
             return Ok(url);
         }
-        let mut url = base.clone();
-        url.fragment = None;
+        let mut url = Url::empty(base.scheme.clone());
+        url.opaque_origin = base.opaque_origin.clone();
         if base.scheme == "file" {
             url.file_state(&input, Some(base))?;
         } else {
@@ -108,7 +133,7 @@ pub(super) fn parse(input: &str, base: Option<&Url>) -> Result<Url, UrlError> {
         }
         return Ok(url);
     };
-    let mut url = Url::empty(scheme.to_ascii_lowercase());
+    let mut url = Url::empty(scheme.chars().map(|c| c.to_ascii_lowercase()).collect());
     let base = base.filter(|b| b.scheme == url.scheme);
     if url.scheme == "file" {
         url.file_state(rest, base)?;
@@ -131,11 +156,11 @@ pub(super) fn parse(input: &str, base: Option<&Url>) -> Result<Url, UrlError> {
 }
 
 impl Url {
-    fn empty(scheme: String) -> Self {
+    fn empty(scheme: makepad_compact_str::CompactStr) -> Self {
         Self {
             scheme,
-            username: String::new(),
-            password: String::new(),
+            username: Default::default(),
+            password: Default::default(),
             host: None,
             port: None,
             path: String::new(),
@@ -182,15 +207,25 @@ impl Url {
             }
             first => {
                 self.copy_authority(base);
-                self.path.clone_from(&base.path);
-                self.query.clone_from(&base.query);
                 match first {
-                    None => {}
-                    Some('?') => self.query_state(&input[1..]),
-                    Some('#') => self.set_parsed_fragment(&input[1..]),
+                    None | Some('#') => {
+                        self.path.clone_from(&base.path);
+                        self.query.clone_from(&base.query);
+                        if first.is_some() {
+                            self.set_parsed_fragment(&input[1..]);
+                        }
+                    }
+                    Some('?') => {
+                        self.path.clone_from(&base.path);
+                        self.query_state(&input[1..]);
+                    }
                     Some(_) => {
+                        // `shorten_path` of the base, which is no `file:` URL here.
+                        let kept = &base.path[..base.path.rfind('/').unwrap_or(0)];
                         self.query = None;
-                        self.shorten_path();
+                        self.path.clear();
+                        self.path.reserve_exact(kept.len() + 1 + path_len(input, false));
+                        self.path.push_str(kept);
                         self.path_state(input, false);
                     }
                 }
@@ -203,7 +238,7 @@ impl Url {
     fn file_state(&mut self, input: &str, base: Option<&Url>) -> Result<(), UrlError> {
         let base = base.filter(|b| b.scheme == "file");
         self.scheme = "file".into();
-        self.host = Some(Host::Domain(String::new()));
+        self.host = Some(Host::Domain(Default::default()));
         let slash = |s: &str| s.starts_with(['/', '\\']);
         if slash(input) {
             let after = &input[1..];
@@ -247,7 +282,7 @@ impl Url {
     fn file_host_state(&mut self, input: &str) -> Result<(), UrlError> {
         let end = input.find(['/', '\\', '?', '#']).unwrap_or(input.len());
         let (host, rest) = input.split_at(end);
-        self.host = Some(Host::Domain(String::new()));
+        self.host = Some(Host::Domain(Default::default()));
         self.path.clear();
         self.query = None;
         if is_drive(host) {
@@ -264,7 +299,7 @@ impl Url {
     pub(super) fn set_file_host(&mut self, input: &str) -> Result<(), UrlError> {
         let mut host = parse_host(input, true)?;
         if matches!(&host, Host::Domain(s) if s == "localhost") {
-            host = Host::Domain(String::new());
+            host = Host::Domain(Default::default());
         }
         self.host = Some(host);
         Ok(())
@@ -287,8 +322,8 @@ impl Url {
                     return Err(UrlError("missing host"));
                 }
                 let (name, password) = user.split_once(':').unwrap_or((user, ""));
-                self.username = encode(name, Encode::UserInfo);
-                self.password = encode(password, Encode::UserInfo);
+                self.username = encode(name, Encode::UserInfo).into();
+                self.password = encode(password, Encode::UserInfo).into();
                 host
             }
             None => authority,
@@ -339,40 +374,33 @@ impl Url {
         self.path.truncate(self.path.rfind('/').unwrap_or(0));
     }
 
-    fn push_segment(&mut self, segment: &str) {
-        self.path.push('/');
-        self.path.push_str(segment);
-    }
-
     /// Appends the segments of `input`. With a state override (`pathname`),
     /// `?` and `#` are path characters.
     pub(super) fn path_state(&mut self, input: &str, state_override: bool) {
+        self.path.reserve_exact(1 + path_len(input, state_override));
         let mut rest = input;
         loop {
             let end = rest
                 .find(|c| self.is_separator(c) || (!state_override && (c == '?' || c == '#')))
                 .unwrap_or(rest.len());
-            let segment = encode(&rest[..end], Encode::Path);
+            let segment = &rest[..end];
             let delimiter = rest[end..].chars().next();
             let slash = delimiter.is_some_and(|c| self.is_separator(c));
-            let dots = if segment.len() <= 6 {
-                segment.to_ascii_lowercase().replace("%2e", ".")
-            } else {
-                String::new()
-            };
-            if dots == ".." {
+            let dots = dot_segment(segment);
+            if dots == 2 {
                 self.shorten_path();
                 if !slash {
-                    self.push_segment("");
+                    self.path.push('/');
                 }
-            } else if dots == "." {
+            } else if dots == 1 {
                 if !slash {
-                    self.push_segment("");
+                    self.path.push('/');
                 }
-            } else if self.scheme == "file" && self.path.is_empty() && is_drive(&segment) {
-                self.push_segment(&format!("{}:", &segment[..1]));
+            } else if self.scheme == "file" && self.path.is_empty() && is_drive(segment) {
+                self.path.extend(["/", &segment[..1], ":"]);
             } else {
-                self.push_segment(&segment);
+                self.path.push('/');
+                Encode::Path.append(&mut self.path, segment.as_bytes());
             }
             match delimiter {
                 Some(_) if slash => rest = &rest[end + 1..],

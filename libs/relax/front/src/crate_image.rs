@@ -198,15 +198,14 @@ impl Codec for crate::lexer::Tok {
         Some(Self { kind: Codec::get(r)?, lo: Codec::get(r)?, hi: Codec::get(r)? })
     }
 }
-fields!(MTok, kind, text, pos);
 // RuleInput is only a parse cache; keep the image format and semantic hashes unchanged.
 impl Codec for MacroDef {
     fn put(&self, w: &mut Vec<u8>) {
-        self.name.put(w); self.krate.put(w); self.exported.put(w); self.arms.put(w);
+        self.name.put(w); self.krate.put(w); self.exported.put(w); self.rules.put(w);
         self.builtin.put(w); self.def_file.put(w); self.def_pos.put(w); self.scope_pos.put(w); self.def_mod.put(w); self.edition.put(w);
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
-        Some(Self { name: Codec::get(r)?, krate: Codec::get(r)?, exported: Codec::get(r)?, arms: Codec::get(r)?,
+        Some(Self { name: Codec::get(r)?, krate: Codec::get(r)?, exported: Codec::get(r)?, rules: Codec::get(r)?,
             builtin: Codec::get(r)?, def_file: Codec::get(r)?, def_pos: Codec::get(r)?, scope_pos: Codec::get(r)?, def_mod: Codec::get(r)?, edition: Codec::get(r)?, input: None })
     }
 }
@@ -313,83 +312,122 @@ impl Codec for Frag {
             11 => Self::Vis,
             12 => Self::Lifetime,
             13 => Self::Meta,
+            14 => Self::Expr2021,
             _ => return None,
         })
     }
 }
-impl Codec for MNode {
+/// The rules by content: per arm its matcher and body nodes, each token with its kind, text and
+/// position. No offset into a `RuleSet`'s arrays is written, so equal rules have equal bytes.
+impl Codec for RuleSet {
     fn put(&self, w: &mut Vec<u8>) {
-        match self {
-            Self::Tok(t) => {
-                0u8.put(w);
-                t.put(w)
-            }
-            Self::Var(n, f) => {
-                1u8.put(w);
-                n.put(w);
-                f.put(w)
-            }
-            Self::Rep(v, s, o) => {
-                2u8.put(w);
-                v.put(w);
-                s.put(w);
-                o.put(w)
-            }
-            Self::Group(a, b, v) => {
-                3u8.put(w);
-                a.put(w);
-                b.put(w);
-                v.put(w)
-            }
+        self.arms().len().put(w);
+        for arm in self.arms() {
+            put_matcher(self, arm.matcher, w);
+            put_body(self, arm.body, w);
         }
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
-        Some(match u8::get(r)? {
-            0 => Self::Tok(Codec::get(r)?),
-            1 => Self::Var(Codec::get(r)?, Codec::get(r)?),
-            2 => Self::Rep(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
-            3 => Self::Group(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
-            _ => return None,
-        })
+        let n = usize::get(r)?;
+        if n > r.bytes.len() { return None; }
+        let mut b = RuleBuilder::default();
+        for _ in 0..n {
+            let matcher = get_matcher(&mut b, r)?;
+            let body = get_body(&mut b, r)?;
+            b.arm(matcher, body);
+        }
+        Some(b.finish())
     }
 }
-impl Codec for TNode {
-    fn put(&self, w: &mut Vec<u8>) {
-        match self {
-            Self::Tok(t) => {
-                0u8.put(w);
-                t.put(w)
-            }
-            Self::Var(n, pos) => {
-                1u8.put(w);
-                n.put(w);
-                pos.put(w)
-            }
-            Self::Rep(v, s, o) => {
-                2u8.put(w);
-                v.put(w);
-                s.put(w);
-                o.put(w)
-            }
-            Self::Group(a, b, v) => {
-                3u8.put(w);
-                a.put(w);
-                b.put(w);
-                v.put(w)
-            }
-            Self::Crate => 4u8.put(w),
+fn put_text(text: &str, w: &mut Vec<u8>) {
+    text.len().put(w);
+    w.extend_from_slice(text.as_bytes());
+}
+fn get_text<'a>(r: &mut Decode<'a>) -> Option<&'a str> {
+    let n = usize::get(r)?;
+    std::str::from_utf8(r.take(n)?).ok()
+}
+fn put_tok(rules: &RuleSet, t: u32, w: &mut Vec<u8>) {
+    rules.tok(t).kind.put(w);
+    put_text(rules.tok_text(t), w);
+    rules.tok(t).pos.put(w);
+}
+fn get_tok(b: &mut RuleBuilder, r: &mut Decode<'_>) -> Option<u32> {
+    let (kind, text, pos) = (Codec::get(r)?, get_text(r)?, Codec::get(r)?);
+    Some(b.tok(kind, text, pos))
+}
+fn put_sep(rules: &RuleSet, sep: Option<u32>, w: &mut Vec<u8>) {
+    sep.is_some().put(w);
+    if let Some(t) = sep { put_tok(rules, t, w); }
+}
+fn get_sep(b: &mut RuleBuilder, r: &mut Decode<'_>) -> Option<Option<u32>> {
+    Some(if bool::get(r)? { Some(get_tok(b, r)?) } else { None })
+}
+fn put_matcher(rules: &RuleSet, nodes: Nodes, w: &mut Vec<u8>) {
+    let nodes = rules.matcher(nodes);
+    nodes.len().put(w);
+    for n in nodes {
+        match *n {
+            MNode::Tok(t) => { w.push(0); put_tok(rules, t, w) }
+            MNode::Var(name, frag) => { w.push(1); put_text(rules.text(name), w); frag.put(w) }
+            MNode::Rep { nodes, sep, op } => { w.push(2); put_matcher(rules, nodes, w); put_sep(rules, sep, w); op.put(w) }
+            MNode::Group { open, close, nodes } => { w.push(3); put_tok(rules, open, w); put_tok(rules, close, w); put_matcher(rules, nodes, w) }
         }
     }
-    fn get(r: &mut Decode<'_>) -> Option<Self> {
-        Some(match u8::get(r)? {
-            0 => Self::Tok(Codec::get(r)?),
-            1 => Self::Var(Codec::get(r)?, Codec::get(r)?),
-            2 => Self::Rep(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
-            3 => Self::Group(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
-            4 => Self::Crate,
+}
+fn get_matcher(b: &mut RuleBuilder, r: &mut Decode<'_>) -> Option<Nodes> {
+    let n = usize::get(r)?;
+    if n > r.bytes.len() || r.depth >= 256 { return None; }
+    r.depth += 1;
+    let begin = b.begin_matcher();
+    for _ in 0..n {
+        let node = match u8::get(r)? {
+            0 => MNode::Tok(get_tok(b, r)?),
+            1 => MNode::Var(b.text(get_text(r)?), Codec::get(r)?),
+            2 => MNode::Rep { nodes: get_matcher(b, r)?, sep: get_sep(b, r)?, op: Codec::get(r)? },
+            3 => MNode::Group { open: get_tok(b, r)?, close: get_tok(b, r)?, nodes: get_matcher(b, r)? },
             _ => return None,
-        })
+        };
+        b.matcher_node(node);
     }
+    r.depth -= 1;
+    Some(b.end_matcher(begin))
+}
+fn put_body(rules: &RuleSet, nodes: Nodes, w: &mut Vec<u8>) {
+    let nodes = rules.body(nodes);
+    nodes.len().put(w);
+    for n in nodes {
+        match *n {
+            TNode::Tok(t) => { w.push(0); put_tok(rules, t, w) }
+            TNode::Var { name, pos, .. } => { w.push(1); put_text(rules.text(name), w); pos.put(w) }
+            TNode::Rep { nodes, sep, op } => { w.push(2); put_body(rules, nodes, w); put_sep(rules, sep, w); op.put(w) }
+            TNode::Group { open, close, nodes } => { w.push(3); put_tok(rules, open, w); put_tok(rules, close, w); put_body(rules, nodes, w) }
+            TNode::Crate => w.push(4),
+        }
+    }
+}
+fn get_body(b: &mut RuleBuilder, r: &mut Decode<'_>) -> Option<Nodes> {
+    let n = usize::get(r)?;
+    if n > r.bytes.len() || r.depth >= 256 { return None; }
+    r.depth += 1;
+    let begin = b.begin_body();
+    for _ in 0..n {
+        let node = match u8::get(r)? {
+            0 => TNode::Tok(get_tok(b, r)?),
+            1 => {
+                let name = b.text(get_text(r)?);
+                b.body_var(name, Codec::get(r)?);
+                continue;
+            }
+            2 => TNode::Rep { nodes: get_body(b, r)?, sep: get_sep(b, r)?, op: Codec::get(r)? },
+            3 => TNode::Group { open: get_tok(b, r)?, close: get_tok(b, r)?, nodes: get_body(b, r)? },
+            4 => TNode::Crate,
+            _ => return None,
+        };
+        b.body_node(node);
+    }
+    r.depth -= 1;
+    Some(b.end_body(begin))
 }
 impl Codec for CrateMods {
     fn put(&self, w: &mut Vec<u8>) {
@@ -904,16 +942,6 @@ pub struct GraphImage {
 fields!(crate::vfs::FileStat, size, mtime_ns, ctime_ns, ino);
 fields!(GraphHead, identity, crates, inputs, stamps, probes);
 
-impl GraphHead {
-    /// Metadata sufficient to certify and restore an intact collected image. The
-    /// separate demand suffix is read only when a planner asks for its selection.
-    pub fn from_record(header: &[u8]) -> Option<(Self, bool)> {
-        let n = u32::from_le_bytes(*header.first_chunk::<4>()?) as usize;
-        if n != header.len() { return None; }
-        decode(header.get(4..)?)
-    }
-}
-
 impl Codec for GraphImage {
     fn put(&self, out: &mut Vec<u8>) {
         let start = out.len();
@@ -980,5 +1008,43 @@ mod parse_option_tests {
             change(&mut changed);
             assert_ne!(base, parse_options(&changed));
         }
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    /// The stored form of a definition's rules, written out: a change here needs a new `VERSION`.
+    #[test]
+    fn rules_are_stored_by_content() {
+        fn tok(w: &mut Vec<u8>, kind: crate::lexer::T, text: &str) {
+            w.push(kind as u8);
+            w.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            w.extend_from_slice(text.as_bytes());
+            w.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        use crate::lexer::T;
+        // ($($__t:tt)*) => { n!($($__t)*) }
+        let def = forwarding_def("m", "c", "n").unwrap();
+        let name = [&[1, 3, 0, 0, 0][..], b"__t"].concat();
+        let mut want = vec![1, 0, 0, 0];
+        want.extend([1, 0, 0, 0, 2, 1, 0, 0, 0]);
+        want.extend(&name);
+        want.extend([Frag::Tt as u8, 0, b'*']);
+        want.extend([3, 0, 0, 0, 0]);
+        tok(&mut want, T::Ident, "n");
+        want.push(0);
+        tok(&mut want, T::Not, "!");
+        want.push(3);
+        tok(&mut want, T::OpenParen, "(");
+        tok(&mut want, T::CloseParen, ")");
+        want.extend([1, 0, 0, 0, 2, 1, 0, 0, 0]);
+        want.extend(&name);
+        want.extend(u32::MAX.to_le_bytes());
+        want.extend([0, b'*']);
+        assert_eq!(encode(&def.rules), want);
+        assert!(decode::<RuleSet>(&want).unwrap() == def.rules);
+        for end in 0..want.len() { assert!(decode::<RuleSet>(&want[..end]).is_none(), "cut at {end}"); }
     }
 }

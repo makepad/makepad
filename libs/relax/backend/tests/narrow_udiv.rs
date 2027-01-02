@@ -50,21 +50,20 @@ fn simplify_uses_the_dividends_known_width() {
         for (op, imm) in [(IOp::Div, true), (IOp::Rem, true), (IOp::Div, false), (IOp::Rem, false)] {
             let mut f = Func::new("narrow".into(), 0);
             let x = f.vreg(Cls::I);
-            f.params = vec![x];
-            f.rets = vec![Cls::I];
+            f.set_params([x]);
+            f.set_rets([Cls::I]);
             f.block();
             let [n, c, q, count, mask, masked] = [(); 6].map(|_| f.vreg(Cls::I));
             let shift = if imm { Inst::IBinI(IOp::Shr, U64, n, x, k) } else { Inst::IBin(IOp::Shr, U64, n, x, masked) };
             let insts = [Inst::Iconst(count, k), Inst::Iconst(mask, 63), Inst::IBin(IOp::And, U64, masked, count, mask), shift, Inst::Iconst(c, d as i64), Inst::IBin(op, U64, q, n, c)];
             for i in insts {
-                f.blocks[0].insts.push(i);
-                f.blocks[0].pos.push(0);
+                f.blocks.at_mut(0).push(i, 0);
             }
-            f.blocks[0].term = Term::Ret(vec![q]);
+            f.blocks[0].term = Term::Ret1(q);
             passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
             f.verify().unwrap();
             // the fix-up subtracts the high half from the dividend before the last shift
-            let subs = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::IBin(IOp::Sub, ..))).count();
+            let subs = f.blocks.insts(0).iter().filter(|i| matches!(i, Inst::IBin(IOp::Sub, ..))).count();
             assert_eq!(subs, fixup as usize + (op == IOp::Rem) as usize, "k {k} d {d} {op:?} imm {imm}\n{}", f.dump());
             #[cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
             {

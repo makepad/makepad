@@ -1,6 +1,7 @@
 //! Compact `#![no_std]` integer-only compiler builtins for Relax AOT bare-metal kernels.
 //!
-//! Strictly GPR/integer-only: zero floats, zero SIMD instructions, zero host runtime calls.
+//! Strictly GPR/integer-only: zero SIMD instructions, zero host runtime calls, and zero floats
+//! but for the conversions of 128-bit integers to them, which only code with floats can call.
 //! Exported with `#[no_mangle] pub unsafe extern "C"` so both lowered `SymKind::Rt` calls
 //! and kernel `extern "C"` declarations resolve directly to target code.
 
@@ -238,4 +239,19 @@ pub unsafe fn __relax_str_eq(a: *const u8, an: usize, b: *const u8, bn: usize) -
         return false;
     }
     memcmp(a, b, an) == 0
+}
+
+#[path = "../../core/wide_float.rs"]
+mod wide_float;
+
+/// `u128 as f32`, and `i128 as f32` if `signed`: the low half, then the high.
+#[no_mangle]
+pub extern "C" fn wide_f32(signed: u64, lo: u64, hi: u64) -> f32 {
+    f32::from_bits(wide_float::wide_float_bits(signed, lo, hi, 24, 127) as u32)
+}
+
+/// `wide_f32` for `f64`.
+#[no_mangle]
+pub extern "C" fn wide_f64(signed: u64, lo: u64, hi: u64) -> f64 {
+    f64::from_bits(wide_float::wide_float_bits(signed, lo, hi, 53, 1023))
 }

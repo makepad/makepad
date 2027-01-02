@@ -209,6 +209,31 @@ impl VirtualDisplay {
         }
         Ok(())
     }
+    /// The virtual display `command` asks for while `current` is up: `Virtual`, or a `Mode` of
+    /// its output row, which keeps the panels setting. `None`: the command is about something else.
+    pub fn requested(command: &DisplayCommand, current: Option<Self>) -> Option<Result<Option<Self>, String>> {
+        Some(match command {
+            DisplayCommand::Virtual(v) => v.map_or(Ok(()), |v| v.validate()).map(|()| *v),
+            DisplayCommand::Mode { name, mode } if name == VIRTUAL_OUTPUT => match (current, mode.as_deref().map(str::trim)) {
+                (None, _) => Err("no virtual display is shown".into()),
+                (Some(v), None | Some("")) => Ok(Some(v)),
+                (Some(v), Some(mode)) => Self::parse(mode, v.panels.as_str()).map(Some),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// `want` scaled into `max` (aspect kept), with a width a video encoder's 4-pixel and a height its
+/// 2-row granularity divide. A whole fraction of `want` that is nearly as large is taken instead:
+/// a drawn pixel then covers a whole number of the viewer's, and its picture stays sharp.
+pub fn fit_render_size([w, h]: [u32; 2], max: [u32; 2]) -> [u32; 2] {
+    let (w, h) = (w.max(1), h.max(1));
+    let exact = (f64::from(max[0]) / f64::from(w)).min(f64::from(max[1]) / f64::from(h)).min(1.0);
+    let whole = 1.0 / (1.0 / exact).ceil();
+    let scale = if whole >= exact * 0.9 { whole } else { exact };
+    let fit = |v: u32, align: u32| (((f64::from(v) * scale) as u32) & !(align - 1)).max(align);
+    [fit(w, 4), fit(h, 2)]
 }
 
 /// Which screen's refresh sets how often the desktop is rendered. Other screens show the
@@ -686,6 +711,22 @@ mod tests {
         assert!(DisplayArrangement::parse("A B").is_err());
         assert_eq!(DisplayArrangement::parse("").unwrap(), DisplayArrangement::default());
     }
+    #[test]
+    fn a_request_opens_resizes_or_ends_the_virtual_display() {
+        let shown = VirtualDisplay::parse("1280x720@60", "mirror").unwrap();
+        let mode = |name: &str, mode: Option<&str>| DisplayCommand::Mode { name: name.into(), mode: mode.map(Into::into) };
+        let asked = |command, current| VirtualDisplay::requested(&command, current);
+        assert_eq!(asked(DisplayCommand::Virtual(Some(shown)), None), Some(Ok(Some(shown))));
+        assert_eq!(asked(DisplayCommand::Virtual(None), Some(shown)), Some(Ok(None)));
+        assert!(asked(DisplayCommand::Virtual(Some(VirtualDisplay { width: 1, ..shown })), None).unwrap().is_err());
+        let resized = VirtualDisplay { width: 1920, height: 1080, refresh_mhz: 30_000, ..shown };
+        assert_eq!(asked(mode(VIRTUAL_OUTPUT, Some("1920x1080@30")), Some(shown)), Some(Ok(Some(resized))));
+        assert_eq!(asked(mode(VIRTUAL_OUTPUT, None), Some(shown)), Some(Ok(Some(shown))));
+        assert!(asked(mode(VIRTUAL_OUTPUT, Some("1920x1080@30")), None).unwrap().is_err());
+        assert_eq!(asked(mode("HDMI-1", Some("1920x1080@30")), Some(shown)), None);
+        assert_eq!(asked(DisplayCommand::Source(VIRTUAL_OUTPUT.into()), Some(shown)), None);
+    }
+
     #[test]
     fn a_virtual_display_parses_validates_and_names_its_mode() {
         let v = VirtualDisplay::parse("7680x2160@120", "off").unwrap();

@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use std::fmt;
 
@@ -20,8 +22,8 @@ impl OpcodeArgs {
     /// missing field or element, or one of nil, reads as nil without an
     /// error.
     pub const OPTIONAL_FIELD: Self = Self(Self::TYPE_NUMBER | 1);
-    /// RANGE's argument when its range is the source of the `for` right after
-    /// it (`for i in a..b`): only that loop ever sees the range object, so the
+    /// RANGE's and RANGE_INCLUSIVE's argument when the range is the source of the
+    /// `for` right after it (`for i in a..b`): only that loop ever sees the range object, so the
     /// loop reads its bounds and frees it at once.
     pub const RANGE_FOR_SOURCE: Self = Self(Self::TYPE_NUMBER | 1);
 
@@ -293,6 +295,10 @@ impl Opcode {
     /// A literal no inline value holds exactly (`0xffu8`, `u64::MAX`):
     /// arg = index into the body's `ScriptParser::const_scalars`.
     pub const PUSH_CONST: Self = Self(145); // stack [] -> [value]
+    /// `a ** b`: a raised to the power b.
+    pub const POW: Self = Self(146);
+    /// `a..=b`: a range whose loop also visits `b`.
+    pub const RANGE_INCLUSIVE: Self = Self(147);
 }
 
 impl fmt::Debug for OpcodeArgs {
@@ -492,6 +498,8 @@ impl Opcode {
             Self::FIELD_SLOT_READ => Some("<field_slot_rd>"),
             Self::ASSIGN_FIELD_VEC => Some(".:="),
             Self::PUSH_CONST => Some("push_const"),
+            Self::POW => Some("**"),
+            Self::RANGE_INCLUSIVE => Some("..="),
             _ => None,
         }
     }

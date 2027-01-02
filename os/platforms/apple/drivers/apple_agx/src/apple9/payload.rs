@@ -28,7 +28,7 @@ use crate::apple9::isa::{
     encode_tile_store, encode_wait, sr, Apple9Float2Op, Apple9Program,
 };
 use crate::desc::{
-    check_aligned_va, check_usc_va, CrIspZlsPixels, CrPppControl, DescError, FilterMode,
+    check_aligned_va, check_usc_va, AddressMode, BorderColor, CrIspZlsPixels, CrPppControl, DescError, FilterMode,
     IspBackgroundDesc, LinearSurfaceTarget, PixelFormat, PrimitiveTopology, RenderTargetGeometry,
     ResourceCounts, SamplerDesc, ScissorDesc, Texture2dDesc, TextureLayoutKind, TileDims,
     VdmStreamBuilder, ZlsControlDesc, ZlsFormat,
@@ -254,6 +254,8 @@ pub enum Apple9Background {
     Clear([f32; 4]),
     /// Reload the target's previous contents.
     Load,
+    /// Another surface, scaled to fit the target with its aspect kept and black bars around it.
+    Image(LinearSurfaceTarget),
 }
 
 impl From<[f32; 4]> for Apple9Background {
@@ -278,9 +280,27 @@ fn apple9_load_view(target: &LinearSurfaceTarget) -> Result<(Texture2dDesc, Samp
     Ok((texture, nearest))
 }
 
-/// Background program that samples texel `(pixel + 0.5) / size` of texture 0 and stores its
-/// packed tile words.
-fn build_apple9_bg_load_shader(target: &LinearSurfaceTarget) -> Result<Apple9Program, PayloadError> {
+/// The view of `source` that fits `target`: how to sample it, and per axis the `(bias, scale)`
+/// that takes a target pixel to its normalized coordinate. The bars sample the black border.
+fn apple9_image_view(source: &LinearSurfaceTarget, target: &LinearSurfaceTarget)
+    -> Result<(Texture2dDesc, SamplerDesc, [(f32, f32); 2]), PayloadError>
+{
+    let (texture, nearest) = apple9_load_view(source)?;
+    let (from, to) = ([source.width(), source.height()].map(|n| n as f32), [target.width(), target.height()].map(|n| n as f32));
+    if from == to { return Ok((texture, nearest, to.map(|n| (0.5, 1.0 / n)))); }
+    let scale = (to[0] / from[0]).min(to[1] / from[1]);
+    let sampler = SamplerDesc { min_filter: FilterMode::Linear, mag_filter: FilterMode::Linear,
+        wrap_s: AddressMode::ClampToBorder, wrap_t: AddressMode::ClampToBorder,
+        border_color: BorderColor::OpaqueBlack, ..SamplerDesc::default() };
+    Ok((texture, sampler, core::array::from_fn(|i| {
+        let drawn = from[i] * scale;
+        (0.5 - (to[i] - drawn) * 0.5, 1.0 / drawn)
+    })))
+}
+
+/// Background program that samples texture 0 at `(pixel + bias) * scale` and stores the packed
+/// tile words of `target`.
+fn build_apple9_bg_load_shader(target: &LinearSurfaceTarget, axes: [(f32, f32); 2]) -> Result<Apple9Program, PayloadError> {
     if target.format() == PixelFormat::R32Uint {
         // A float sample of an integer texel would not reproduce the stored bits.
         return Err(DescError::FieldOverflow { field: "apple9.bg_load.format", value: PixelFormat::R32Uint as u64 }.into());
@@ -291,9 +311,9 @@ fn build_apple9_bg_load_shader(target: &LinearSurfaceTarget) -> Result<Apple9Pro
     code.extend_from_slice(&encode_get_sr32_lo(1, sr::PIXEL_COORD_Y, 1)?);
     code.extend_from_slice(&encode_wait(0x01)?);
     // The Apple9 sampler has no pixel-coordinate mode (§4.4.4): normalize in the shader.
-    for (axis, size) in [(0u8, target.width()), (1, target.height())] {
-        code.extend_from_slice(&encode_literal32(2, 0.5f32.to_bits())?);
-        code.extend_from_slice(&encode_literal32(3, (1.0 / size as f32).to_bits())?);
+    for (axis, (bias, scale)) in (0u8..).zip(axes) {
+        code.extend_from_slice(&encode_literal32(2, bias.to_bits())?);
+        code.extend_from_slice(&encode_literal32(3, scale.to_bits())?);
         code.extend_from_slice(&encode_i2f32(axis, axis, false, false, 0)?);
         code.extend_from_slice(&encode_float2(Apple9Float2Op::Fadd, axis, axis, 2, false, false, 0)?);
         code.extend_from_slice(&encode_float2(Apple9Float2Op::Fmul, axis, axis, 3, false, false, 0)?);
@@ -328,7 +348,8 @@ fn build_apple9_bg_load_shader(target: &LinearSurfaceTarget) -> Result<Apple9Pro
     code.extend_from_slice(&encode_tile_access(0x600)?);
     code.extend_from_slice(&encode_tile_access(0x80c)?);
     for (i, &reg) in words.iter().enumerate() {
-        code.extend_from_slice(&encode_tile_store(reg, 9, false, i as u8, 0)?);
+        // Every store but the last keeps the mask alive for the next one.
+        code.extend_from_slice(&encode_tile_store(reg, 9, i + 1 < words.len(), i as u8, 0)?);
     }
     code.extend_from_slice(&encode_tile_fence(0x020c, 0)?);
     code.extend_from_slice(&encode_halt());
@@ -348,11 +369,12 @@ pub(crate) fn build_apple9_bg_eot(
 
     let (bg_prog, bg_textures, bg_samplers) = match background.into() {
         Apple9Background::Clear(rgba) => (build_apple9_bg_clear_shader(rgba, target.format())?, 0, 0),
-        Apple9Background::Load => {
-            let (texture, sampler) = apple9_load_view(target)?;
+        image @ (Apple9Background::Load | Apple9Background::Image(_)) => {
+            let source = if let Apple9Background::Image(source) = &image { source } else { target };
+            let (texture, sampler, axes) = apple9_image_view(source, target)?;
             let texture_off = arena.push_aligned(&pack_apple9_texture_2d(&texture)?, 64);
             let sampler_off = arena.push_aligned(&pack_apple9_sampler(&sampler)?, 64);
-            (build_apple9_bg_load_shader(target)?, arena.low_va(texture_off), arena.low_va(sampler_off))
+            (build_apple9_bg_load_shader(target, axes)?, arena.low_va(texture_off), arena.low_va(sampler_off))
         }
     };
     let bg_shader_off = arena.push_aligned(&bg_prog.finish_with_prefetch_pad(), 64);
@@ -734,6 +756,10 @@ mod tests {
             Err(DescError::AddressOutOfAperture(high).into()));
     }
 
+    fn half_texel(target: &LinearSurfaceTarget) -> [(f32, f32); 2] {
+        [target.width(), target.height()].map(|n| (0.5, 1.0 / n as f32))
+    }
+
     #[test]
     fn load_background_samples_a_raw_view_of_the_target() {
         let fb = LinearSurfaceTarget::new(0x20_0000_0000, 64, 32, 256, PixelFormat::B8G8R8A8Srgb).unwrap();
@@ -757,7 +783,7 @@ mod tests {
         assert_eq!(&pass.bytes[at(root(1))..at(root(1)) + sampler.len()], &sampler);
         assert_eq!(root(2), 0);
 
-        let program = build_apple9_bg_load_shader(&fb).unwrap();
+        let program = build_apple9_bg_load_shader(&fb, half_texel(&fb)).unwrap();
         let shader = (pass.bg_shader_va - exec) as usize - offset;
         assert_eq!(&pass.bytes[shader..shader + program.bytes.len()], &program.bytes);
         assert_eq!(program.publication_count, 2);
@@ -769,15 +795,15 @@ mod tests {
 
         let rgb10 = LinearSurfaceTarget::new(0x20_0000_0000, 64, 32, 256, PixelFormat::R10G10B10A2Unorm).unwrap();
         let pack = encode_pack_rgb10a2(8, 4, 5, 6, 7, 0, 0).unwrap();
-        assert!(build_apple9_bg_load_shader(&rgb10).unwrap().bytes.windows(pack.len()).any(|w| w == pack));
+        assert!(build_apple9_bg_load_shader(&rgb10, half_texel(&rgb10)).unwrap().bytes.windows(pack.len()).any(|w| w == pack));
         // Float targets reload their raw words; an integer target cannot go through a float sample.
         let float = LinearSurfaceTarget::new(0x20_0000_0000, 64, 32, 256, PixelFormat::R32Float).unwrap();
         let store_r4 = encode_tile_store(4, 9, false, 0, 0).unwrap();
-        assert!(build_apple9_bg_load_shader(&float).unwrap().bytes.windows(12).any(|w| w == store_r4));
+        assert!(build_apple9_bg_load_shader(&float, half_texel(&float)).unwrap().bytes.windows(12).any(|w| w == store_r4));
         let half = LinearSurfaceTarget::new(0x20_0000_0000, 64, 32, 512, PixelFormat::R16G16B16A16Float).unwrap();
-        let program = build_apple9_bg_load_shader(&half).unwrap();
+        let program = build_apple9_bg_load_shader(&half, half_texel(&half)).unwrap();
         for (reg, word) in [(8, 0), (10, 1)] {
-            let store = encode_tile_store(reg, 9, false, word, 0).unwrap();
+            let store = encode_tile_store(reg, 9, word == 0, word, 0).unwrap();
             assert!(program.bytes.windows(12).any(|w| w == store), "word {word}");
         }
         let hi = encode_half_conv(8, 5, false, true, false, true, 0).unwrap();
@@ -785,6 +811,27 @@ mod tests {
         assert_eq!(crate::apple9::isa::validate_apple9_stage(&program.finish_with_prefetch_pad()), Ok(()));
         let uint = LinearSurfaceTarget::new(0x20_0000_0000, 64, 32, 256, PixelFormat::R32Uint).unwrap();
         assert!(build_apple9_clear_3d_pass_at(&uint, Apple9Background::Load, low, exec, offset).is_err());
+    }
+
+    #[test]
+    fn image_background_fits_another_surface_into_the_target() {
+        let surface = |va, w, h| LinearSurfaceTarget::new(va, w, h, w * 4, PixelFormat::B8G8R8A8Unorm).unwrap();
+        let target = surface(0x20_0000_0000, 1920, 1080);
+        // The same size is the reload program over the other surface's texels.
+        let same = surface(0x21_0000_0000, 1920, 1080);
+        let (view, sampler, axes) = apple9_image_view(&same, &target).unwrap();
+        assert_eq!((view.address, sampler, axes), (same.gpu_va(), apple9_load_view(&target).unwrap().1, [(0.5, 1.0 / 1920.0), (0.5, 1.0 / 1080.0)]));
+        // 16:10 on 16:9: full height, bars left and right, each edge of the picture on 0 and 1.
+        let (_, sampler, [x, y]) = apple9_image_view(&surface(0x21_0000_0000, 3840, 2400), &target).unwrap();
+        assert_eq!((sampler.min_filter, sampler.wrap_s, sampler.wrap_t), (FilterMode::Linear, AddressMode::ClampToBorder, AddressMode::ClampToBorder));
+        let at = |(bias, scale): (f32, f32), pixel: f32| (pixel - 0.5 + bias) * scale;
+        for (axis, edge, want) in [(x, 96.0, 0.0), (x, 1824.0, 1.0), (y, 0.0, 0.0), (y, 1080.0, 1.0)] {
+            assert!((at(axis, edge) - want).abs() < 1e-5, "{axis:?} at {edge}");
+        }
+        assert!(at(x, 0.0) < 0.0 && at(x, 1920.0) > 1.0, "the bars lie outside the picture");
+        let (low, exec) = (CONTEXT_BASE + 0x1000_0000, 1 << 40);
+        let pass = build_apple9_clear_3d_pass_at(&target, Apple9Background::Image(same), low, exec, 4 << 20).unwrap();
+        assert_ne!(pass, build_apple9_clear_3d_pass_at(&target, Apple9Background::Load, low, exec, 4 << 20).unwrap());
     }
 
     #[test]
@@ -799,8 +846,9 @@ mod tests {
             (PixelFormat::B8G8R8A8Unorm, 4, 1), (PixelFormat::R16G16B16A16Float, 8, 2), (PixelFormat::R32G32B32A32Float, 16, 4)] {
             assert_eq!(apple9_tile_bytes(format), bytes);
             let program = build_apple9_bg_clear_shader(rgba, format).unwrap();
+            // Only the last store ends the life of the mask register.
             let stores = (0..8u8).filter(|&w| (0..96u8).any(|r| {
-                let store = encode_tile_store(r, 1, false, w, 0).unwrap();
+                let store = encode_tile_store(r, 1, usize::from(w) + 1 < words, w, 0).unwrap();
                 program.bytes.windows(12).any(|b| b == store)
             })).count();
             assert_eq!(stores, words, "{format:?}");

@@ -9,7 +9,7 @@
 use crate::parser::{parse_inline_style, Declaration};
 use crate::shorthand::{expand, is_css_wide, is_css_wide_tokens, trim, Builder, Longhand};
 use crate::style::*;
-use crate::tokenizer::{block_end, serialize, tokenize, Token};
+use crate::tokenizer::{block_end, serialize, serialize_into, tokenize, Token};
 use crate::values::{comp_ident, lowercase};
 use crate::cssom_serialize::sides;
 use std::borrow::Cow;
@@ -551,10 +551,10 @@ pub fn eval_supports_str(condition: &str) -> bool {
 /// Re-escape decoded names before emitting CSS that will be tokenized again.
 pub(crate) fn escaped_token(t: &Token) -> Token {
     match t {
-        Token::Ident(n) => Token::Ident(css_escape(n)),
-        Token::Function(n) => Token::Function(css_escape(n)),
-        Token::AtKeyword(n) => Token::AtKeyword(css_escape(n)),
-        Token::Hash { value, is_id } => Token::Hash { value: css_escape(value), is_id: *is_id },
+        Token::Ident(n) => Token::Ident(css_escape(n).into()),
+        Token::Function(n) => Token::Function(css_escape(n).into()),
+        Token::AtKeyword(n) => Token::AtKeyword(css_escape(n).into()),
+        Token::Hash { value, is_id } => Token::Hash { value: css_escape(value).into(), is_id: *is_id },
         t => t.clone(),
     }
 }
@@ -662,17 +662,17 @@ fn selector_list(tokens: &[Token], default_ns: bool, out: &mut String) {
                             let of = args.iter().position(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("of")));
                             match of {
                                 Some(of) => {
-                                    out.push_str(&serialize(trim(&args[..of])));
+                                    serialize_into(out, trim(&args[..of]));
                                     out.push_str(" of ");
                                     selector_list(&args[of + 1..], default_ns, out);
                                 }
-                                None => out.push_str(&serialize(args)),
+                                None => serialize_into(out, args),
                             }
                         } else {
                             for t in args {
                                 match t {
                                     Token::Ident(n) => out.push_str(&css_escape(n)),
-                                    t => out.push_str(&serialize(std::slice::from_ref(t))),
+                                    t => serialize_into(out, std::slice::from_ref(t)),
                                 }
                             }
                         }
@@ -683,7 +683,7 @@ fn selector_list(tokens: &[Token], default_ns: bool, out: &mut String) {
                 }
                 continue;
             }
-            t => out.push_str(&serialize(std::slice::from_ref(t))),
+            t => serialize_into(out, std::slice::from_ref(t)),
         }
         i += 1;
     }
@@ -713,7 +713,7 @@ fn attribute_selector(tokens: &[Token], out: &mut String) {
                 value_next = true;
             }
             Token::Delim(c) => out.push(*c),
-            t => out.push_str(&serialize(std::slice::from_ref(t))),
+            t => serialize_into(out, std::slice::from_ref(t)),
         }
     }
     out.push(']');
@@ -1017,14 +1017,14 @@ pub fn declared_longhands(style_attr: &str) -> Vec<String> {
 
 /// Listed longhands of a parsed block, preserving shorthand expansion order.
 pub fn inline_longhands(decls: &[Declaration]) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names = Vec::<String>::new();
     let mut expanded = Vec::new();
     let mut seen = [false; PropId::COUNT];
     // Walk backwards so the last declaration of each name wins without a
     // quadratic scan of the properties listed by `all`.
     for d in decls.iter().rev() {
         if d.name.starts_with("--") {
-            if !names.contains(&d.name) { names.push(d.name.clone()); }
+            if !names.iter().any(|name| d.name == *name) { names.push(d.name.to_string()); }
             continue;
         }
         let mut add = |id: PropId| {

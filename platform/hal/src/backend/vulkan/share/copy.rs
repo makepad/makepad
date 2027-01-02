@@ -267,6 +267,7 @@ impl Copier {
                 let _queue = lock(&dev.queue_lock);
                 dev.raw.queue_submit(dev.queue, &[info], self.fence).map_err(error)?;
             }
+            crate::may_wait();
             let waited = dev.raw.wait_for_fences(&[self.fence], true, 5_000_000_000).map_err(error);
             dev.raw.reset_fences(&[self.fence]).map_err(error)?;
             waited

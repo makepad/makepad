@@ -67,6 +67,7 @@ pub(super) struct Policy {
     web_gpu: wt::WebGpuPolicy,
     web_audio: wt::WebAudioPolicy,
     user_agent: String,
+    wire_profile: net::WireProfile,
     max_ws_message_bytes: usize,
 }
 
@@ -78,6 +79,7 @@ impl Policy {
             web_gpu: config.web_gpu_policy,
             web_audio: config.web_audio_policy,
             user_agent: config.effective_user_agent().to_owned(),
+            wire_profile: config.wire_profile,
             max_ws_message_bytes: config.max_ws_message_bytes.min(config.max_js_heap_bytes),
         }
     }
@@ -242,7 +244,7 @@ impl Broker {
         let jar = authority.host.services.shared_cookies.clone();
         let cookie = jar.as_ref().map(|jar| jar.lock().unwrap_or_else(|e| e.into_inner()).cookie_header_for_request(&http, &top));
         let request = WsHandshakeRequest { url, origin: Some(caller.origin.clone()), protocols, cookie,
-            user_agent: authority.policy.user_agent.clone(), random_bytes: crate::web_apis::system_random };
+            user_agent: authority.policy.user_agent.clone(), wire_profile: authority.policy.wire_profile, random_bytes: crate::web_apis::system_random };
         let mut limits = WsLimits::default();
         limits.max_message_bytes = limits.max_message_bytes.min(authority.policy.max_ws_message_bytes).min(MAX_PACKET - EVENT_HEADER - 16);
         let transport = Dial {

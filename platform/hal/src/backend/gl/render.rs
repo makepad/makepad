@@ -4,6 +4,7 @@
 //! per frame or readback, polled between jobs; results go to the mailbox the HAL drains.
 
 use super::egl::{lock_context_lifecycle, Context};
+use super::ring::{self, Ring};
 use super::surface::EglSurfaceSource;
 use super::sys::{self, GLenum, GLsync, GLuint};
 use super::{FboKey, GlKey, PipeState, TexObj};
@@ -11,6 +12,7 @@ use crate::font::FrameProgress;
 use crate::ledger::{Charge, Pool, Pools};
 use crate::session::TextureObj;
 use crate::types::*;
+use makepad_lock_free::Producer;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
@@ -72,7 +74,7 @@ pub(super) struct Caps {
     pub software: bool,
     /// frames carry their GPU time (`timer.rs`)
     pub gpu_timer: bool,
-    /// the program cache keeps binaries but has none yet (`info_flags::PIPELINE_CACHE_COLD`)
+    /// the program cache keeps binaries but has none of this app build yet (`info_flags::PIPELINE_CACHE_COLD`)
     pub program_cache_cold: bool,
     /// the EGL display, config and context of the share group (the `GlShare` event)
     #[cfg(target_os = "linux")]
@@ -108,16 +110,16 @@ pub(super) struct Done {
 #[derive(Clone)]
 pub(super) struct Mailbox {
     events: Arc<Mutex<Vec<Done>>>,
-    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub wake: crate::doorbell::Doorbell,
 }
 
 impl Mailbox {
-    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(wake: crate::doorbell::Doorbell) -> Self {
         Self { events: Arc::new(Mutex::new(Vec::new())), wake }
     }
     pub fn push(&self, token: Token, event: Event) {
         self.events.lock().unwrap_or_else(|e| e.into_inner()).push(Done { token, event, time: crate::clock_ns() });
-        (self.wake)();
+        self.wake.ring();
     }
     pub fn take(&self) -> Vec<Done> {
         std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
@@ -219,14 +221,26 @@ pub(super) enum Then {
     Frame { token: Token, target: Id, kind: u32, frame: u64, window: bool, timing: Option<(GLuint, u64)>, binds: u64, cpu_ns: u64, upload_ns: UploadStats },
     Read { token: Token, req: u32, rect: [u32; 4], read: ReadFormat, pbo: GLuint, _charge: Charge },
     Copy { token: Token, req: u32, rect: [u32; 4] },
+    Host { reply: std::sync::mpsc::SyncSender<Option<crate::backend::Pixels>>, pixels: Option<crate::backend::Pixels> },
 }
 
 pub(super) struct GlTex {
+    /// with a `ring`, its current copy
     pub name: GLuint,
     pub target: GLenum,
     pub desc: TextureObj,
     /// false for a texture the app adopted from its own GL context (the app deletes it)
     pub owned: bool,
+    /// the copies uploads take turns on ([`is_ring`])
+    pub ring: Option<Ring>,
+}
+
+impl GlTex {
+    /// The texture a draw samples: the next upload leaves it alone if there are other copies.
+    pub fn sample(&self) -> GLuint {
+        if let Some(ring) = &self.ring { ring.is_drawn.set(true); }
+        self.name
+    }
 }
 
 pub(super) struct GlBuf {
@@ -285,6 +299,8 @@ pub(super) struct Renderer {
     _fallback_charges: [Charge; 5],
     pending: VecDeque<(GLsync, Then)>,
     pub mailbox: Mailbox,
+    /// where the vectors of a frame that ran go back
+    pub frame_vecs: Producer<super::frame::FrameVecs>,
     /// its own queue's urgent lane, which the compile worker answers through
     #[cfg(target_os = "android")]
     pub queue: Queue,
@@ -309,7 +325,7 @@ pub(super) fn slot_for_insert<T>(slots: &mut Vec<Option<T>>, key: GlKey) -> &mut
 }
 
 pub(super) fn start(source: Box<dyn EglSurfaceSource>, mailbox: Mailbox, pools: Arc<Pools>,
-    tex_recycled: Arc<Mutex<Vec<GlKey>>>, buf_recycled: Arc<Mutex<Vec<GlKey>>>, prog_recycled: Arc<Mutex<Vec<GlKey>>>,
+    tex_recycled: Arc<Mutex<Vec<GlKey>>>, buf_recycled: Arc<Mutex<Vec<GlKey>>>, prog_recycled: Arc<Mutex<Vec<GlKey>>>, frame_vecs: Producer<super::frame::FrameVecs>,
 ) -> Result<(Queue, Arc<Caps>, std::thread::JoinHandle<()>), String> {
     let (tx, rx) = mpsc::channel::<Job>();
     let queue = Queue { jobs: tx, #[cfg(target_os = "android")] urgent: Arc::new(Mutex::new(Vec::new())), #[cfg(target_os = "android")] surfaces: Default::default() };
@@ -320,7 +336,7 @@ pub(super) fn start(source: Box<dyn EglSurfaceSource>, mailbox: Mailbox, pools: 
         // the frames it renders are part of what the drawing thread's performance hints time
         #[cfg(target_os = "android")]
         let _frame_helper = crate::backend::android::performance_hint::FrameHelper::register();
-        match Renderer::new(source, mailbox, pools, tex_recycled, buf_recycled, prog_recycled, #[cfg(target_os = "android")] own) {
+        match Renderer::new(source, mailbox, pools, tex_recycled, buf_recycled, prog_recycled, frame_vecs, #[cfg(target_os = "android")] own) {
             Ok(r) => {
                 let _ = ready.send(Ok(r.caps.clone()));
                 r.run(rx);
@@ -354,7 +370,7 @@ impl Renderer {
 
     fn new(source: Box<dyn EglSurfaceSource>, mailbox: Mailbox, pools: Arc<Pools>,
         tex_recycled: Arc<Mutex<Vec<GlKey>>>, buf_recycled: Arc<Mutex<Vec<GlKey>>>, prog_recycled: Arc<Mutex<Vec<GlKey>>>,
-        #[cfg(target_os = "android")] queue: Queue,
+        frame_vecs: Producer<super::frame::FrameVecs>, #[cfg(target_os = "android")] queue: Queue,
     ) -> Result<Self, String> {
         // Drop the guard before ctx on errors; Context::drop takes the same lock.
         let ctx;
@@ -455,7 +471,7 @@ impl Renderer {
             buffers: Vec::new(), buf_recycled, programs: Vec::new(), prog_recycled, linking: Vec::new(),
             fbos: HashMap::new(), read_fbo: names[0], copy_fbo: names[1], fallback, nearest,
             uniform_arena: names[2], zero_uniform: (0, 0), zero_uniform_charge: None, pools, arena_charge: None,
-            _fallback_charges: fallback_charges, pending: VecDeque::new(), mailbox,
+            _fallback_charges: fallback_charges, pending: VecDeque::new(), mailbox, frame_vecs,
             #[cfg(target_os = "android")] queue, #[cfg(target_os = "android")] presented: false,
             #[cfg(target_os = "android")] worker: super::worker::WorkerState::Unstarted, #[cfg(target_os = "android")] held: VecDeque::new(), cache, timer, exit: false })
     }
@@ -564,6 +580,7 @@ impl Renderer {
             Then::Copy { token, req, rect } => {
                 self.mailbox.push(token, Event::Readback { req, rect, status: if failed { readback::FAILED } else { readback::OK }, lease: None });
             }
+            Then::Host { reply, pixels } => { let _ = reply.try_send(pixels.filter(|_| !failed)); }
             Then::Read { token, req, rect, read, pbo, .. } => {
                 let len = rect[2] as usize * rect[3] as usize * read.texel;
                 let mut bytes = Vec::new();
@@ -593,28 +610,33 @@ impl Renderer {
 
     pub fn create_texture(&mut self, key: GlKey, desc: TextureObj, swizzled: bool) {
         let gl = &self.ctx.gl;
-        let (ifmt, _, _) = gl_format(desc.format);
         let target = texture_target(&desc);
-        let mut name = 0;
-        unsafe {
-            (gl.glGenTextures)(1, &mut name);
-            (gl.glBindTexture)(target, name);
-            if target == sys::TEXTURE_2D_ARRAY {
-                (gl.glTexStorage3D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32, desc.depth as i32);
-            } else {
-                (gl.glTexStorage2D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32);
-            }
-            if swizzled {
-                (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_R, sys::BLUE as i32);
-                (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_B, sys::RED as i32);
-            }
-            (gl.glBindTexture)(target, 0);
-            let error = (gl.glGetError)();
+        let (name, error) = texture_storage(gl, &desc, swizzled);
+        if error != sys::NO_ERROR {
+            eprintln!("[hal-gl] texture {}x{}x{} format {} mips {}: GL error {error:#x}", desc.w, desc.h, desc.depth, format::name(desc.format), desc.mips);
+        }
+        let ring = if error == sys::NO_ERROR && is_ring(&desc) { self.texture_ring(name, &desc, swizzled) } else { None };
+        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target, desc, owned: true, ring }) { self.free_texture(old, key); }
+    }
+
+    /// The ring of `name` and its further copies; None when the driver has no room for them, and
+    /// uploads then go to `name` as for any other texture.
+    fn texture_ring(&self, name: GLuint, desc: &TextureObj, swizzled: bool) -> Option<Ring> {
+        let gl = &self.ctx.gl;
+        let mut names = vec![name];
+        while names.len() < ring::COPIES {
+            let (copy, error) = texture_storage(gl, desc, swizzled);
+            names.push(copy);
             if error != sys::NO_ERROR {
-                eprintln!("[hal-gl] texture {}x{}x{} format {} mips {}: GL error {error:#x}", desc.w, desc.h, desc.depth, format::name(desc.format), desc.mips);
+                eprintln!("[hal-gl] no room for copies of texture {}x{}: GL error {error:#x}", desc.w, desc.h);
+                // SAFETY: this is the context's thread, and nothing else knows the copies' names
+                unsafe { (gl.glDeleteTextures)(names.len() as i32 - 1, names[1..].as_ptr()) }
+                return None;
             }
         }
-        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target, desc, owned: true }) { self.free_texture(old, key); }
+        let bytes = format::level_bytes(desc.format, desc.w, desc.h);
+        let charge = self.pools.charge(Pool::TextureCopies, bytes * (ring::COPIES as u64 - 1));
+        Some(Ring::new(names, bytes, charge))
     }
 
     fn free_texture(&mut self, t: GlTex, key: GlKey) {
@@ -624,7 +646,11 @@ impl Renderer {
             if used { unsafe { (gl.glDeleteFramebuffers)(1, fbo) } }
             !used
         });
-        if t.owned { unsafe { (gl.glDeleteTextures)(1, &t.name) } }
+        if t.owned {
+            let names = t.ring.as_ref().map_or_else(|| vec![t.name], Ring::names);
+            // SAFETY: this is the context's thread, and `t`, which owned the names, ends here
+            unsafe { (gl.glDeleteTextures)(names.len() as i32, names.as_ptr()) }
+        }
     }
 
     /// A 2D texture of the app's GL context (same share group) under `key`. It is sampled as the
@@ -637,7 +663,7 @@ impl Renderer {
             (gl.glTexParameteri)(sys::TEXTURE_2D, sys::TEXTURE_MAX_LEVEL, 0);
             (gl.glBindTexture)(sys::TEXTURE_2D, 0);
         }
-        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target: sys::TEXTURE_2D, desc, owned }) { self.free_texture(old, key); }
+        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target: sys::TEXTURE_2D, desc, owned, ring: None }) { self.free_texture(old, key); }
     }
 
     /// The following GL commands wait on the GPU for the app context's fence, then it is deleted.
@@ -656,7 +682,7 @@ impl Renderer {
 
     /// `data`: tightly packed rows of `rect` (HAL layout); already validated by the HAL side.
     pub fn upload(&mut self, key: GlKey, mip: u32, rect: [u32; 4], layer: u32, data: Vec<u8>, swap_rb: bool) {
-        let Some(t) = self.textures.get(key as usize).and_then(Option::as_ref) else { return };
+        let Some(t) = self.textures.get_mut(key as usize).and_then(Option::as_mut) else { return };
         let gl = &self.ctx.gl;
         let (_, fmt, ty) = gl_format(t.desc.format);
         let data = match t.desc.format {
@@ -668,6 +694,19 @@ impl Renderer {
             }).collect(),
             _ => data,
         };
+        if let Some(ring) = &mut t.ring {
+            t.name = ring.upload(rect, data, |name, rect, rows| {
+                let [x, y, w, h] = rect.map(|v| v as i32);
+                // SAFETY: this is the context's thread, `name` is a live 2D texture of the ring, and
+                // `rows` holds the tightly packed texels of `rect`, which is inside the texture
+                unsafe {
+                    (gl.glBindTexture)(sys::TEXTURE_2D, name);
+                    (gl.glTexSubImage2D)(sys::TEXTURE_2D, 0, x, y, w, h, fmt, ty, rows.as_ptr() as _);
+                    (gl.glBindTexture)(sys::TEXTURE_2D, 0);
+                }
+            });
+            return;
+        }
         let [x, y, w, h] = rect.map(|v| v as i32);
         unsafe {
             (gl.glBindTexture)(t.target, t.name);
@@ -956,8 +995,14 @@ impl Renderer {
         self.after_gpu(Then::Read { token, req, rect, read, pbo, _charge: charge });
     }
 
-    /// The host's synchronous read of a whole RGBA8/BGRA8 image as RGBA rows, top first.
-    pub fn read_now(&mut self, key: GlKey, read: ReadFormat) -> Option<crate::backend::Pixels> {
+    /// The host's read of a whole RGBA8/BGRA8 image, answered after the frames before it.
+    pub fn read_host(&mut self, key: GlKey, read: ReadFormat, reply: std::sync::mpsc::SyncSender<Option<crate::backend::Pixels>>) {
+        let pixels = self.read_now(key, read);
+        self.after_gpu(Then::Host { reply, pixels });
+    }
+
+    /// A whole RGBA8/BGRA8 image as RGBA rows, top first; waits for the GPU.
+    fn read_now(&mut self, key: GlKey, read: ReadFormat) -> Option<crate::backend::Pixels> {
         let t = self.textures.get(key as usize)?.as_ref()?;
         let (w, h) = (t.desc.w, t.desc.h);
         self.bind_read(t);
@@ -1068,6 +1113,36 @@ pub(super) fn texture_target(t: &TextureObj) -> GLenum {
     if t.is_cube() { sys::TEXTURE_CUBE_MAP }
     else if t.depth > 1 || t.usage & usage::ARRAY != 0 { sys::TEXTURE_2D_ARRAY }
     else { sys::TEXTURE_2D }
+}
+
+/// New immutable storage for `desc`, and the GL error making it raised.
+fn texture_storage(gl: &sys::Gl, desc: &TextureObj, swizzled: bool) -> (GLuint, GLenum) {
+    let (ifmt, _, _) = gl_format(desc.format);
+    let target = texture_target(desc);
+    let mut name = 0;
+    // SAFETY: called on the context's thread; `name` outlives the call that writes it
+    unsafe {
+        (gl.glGenTextures)(1, &mut name);
+        (gl.glBindTexture)(target, name);
+        if target == sys::TEXTURE_2D_ARRAY {
+            (gl.glTexStorage3D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32, desc.depth as i32);
+        } else {
+            (gl.glTexStorage2D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32);
+        }
+        if swizzled {
+            (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_R, sys::BLUE as i32);
+            (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_B, sys::RED as i32);
+        }
+        (gl.glBindTexture)(target, 0);
+        (name, (gl.glGetError)())
+    }
+}
+
+/// Whether uploads to `t` take turns on several copies ([`Ring`]): on Android, whose GPUs render
+/// in tiles long after a frame is submitted, for a plain texture that is only uploaded and sampled.
+fn is_ring(t: &TextureObj) -> bool {
+    cfg!(target_os = "android") && t.usage == (usage::SAMPLED | usage::APPEND_ONLY)
+        && t.mips == 1 && texture_target(t) == sys::TEXTURE_2D && !format::is_block(t.format)
 }
 
 /// The GL target a sampled shape needs (pipeline texture shapes: 0 2D, 1 cube, 2 array,

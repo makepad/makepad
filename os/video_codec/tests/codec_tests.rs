@@ -9,9 +9,9 @@ use makepad_os_video_codec::bitstream::{
 use makepad_os_video_codec::h264::slice::{peek_slice_pps_id, MmcoOp, SliceHeader, SliceType};
 use makepad_os_video_codec::h264::sps_pps::{Pps, Sps};
 use makepad_os_video_codec::rk3399_vpu::{
-    RgaBlitDesc, RgaDstFormat, RgaRotation, RkvdecH264Params, RkvdecH264Regs, RkvdecVp9Params,
-    RkvdecVp9Regs, VdpuH264Regs, VepuH264EncRegs, RKVDEC_MODE_H264, RKVDEC_MODE_VP9,
-    RKVDEC_REG_DECOUT_BASE, RKVDEC_REG_STRM_RLC_BASE, RKVDEC_REG_SYSCTRL,
+    RgaBgraToNv12, RkvdecH264Params, RkvdecH264Regs, RkvdecVp9Params,
+    RkvdecVp9Regs, VdpuH264Regs, RKVDEC_MODE_H264, RKVDEC_MODE_VP9,
+    RKVDEC_REG_DECOUT_BASE, RKVDEC_REG_STRM_RLC_BASE, RKVDEC_REG_SYSCTRL, VDPU_BASE, VEPU_BASE,
 };
 use makepad_os_video_codec::vp9_av1::av1::{
     encode_av1_keyframe_dc, parse_av1_obus, Av1Decoder, Av1FrameHeader, Av1SequenceHeader, ObuType,
@@ -472,43 +472,34 @@ fn rk3399_vpu_rkvdec_vdpu_rga_register_pack() {
     assert_eq!(vp9_regs.regs[RKVDEC_REG_SYSCTRL] & (3 << 20), RKVDEC_MODE_VP9);
     assert_eq!(vp9_regs.regs[RKVDEC_REG_DECOUT_BASE], 0x2100_0000);
 
-    // 3. VDPU + VEPU + RGA2 descriptor pack for 1920x1080.
+    // 3. VDPU + RGA2 descriptor pack for 1920x1080.
     let vdpu = VdpuH264Regs::build(1920, 1080, 0x1200_0000, 4096, 0x2500_0000).expect("VDPU");
     assert_eq!(vdpu.regs[63], 0x2500_0000);
-    let vepu = VepuH264EncRegs::build(1920, 1080, 26, true, 0x2600_0000, 0x2620_0000, 0x1300_0000, 65536).expect("VEPU");
-    assert_eq!(vepu.regs[5], 0x1300_0000);
+    assert_eq!((VEPU_BASE, VDPU_BASE), (0xFF65_0000, 0xFF65_0400));
 
-    let rga = RgaBlitDesc {
-        src_width: 1920,
-        src_height: 1080,
-        src_y_dma: 0x3000_0000,
-        src_uv_dma: 0x3020_0000,
-        dst_width: 1920,
-        dst_height: 1080,
-        dst_rgb_dma: 0x3100_0000,
-        dst_format: RgaDstFormat::Rgbx8888,
-        rotation: RgaRotation::Deg0,
-        bt709: true,
-        full_range: false,
+    let rga = RgaBgraToNv12 {
+        width: 1696,
+        height: 1080,
+        src_dma: 0x3000_0000,
+        src_stride_bytes: 6848,
+        dst_y_dma: 0x3100_0000,
+        dst_uv_dma: 0x3120_0000,
+        dst_stride_bytes: 1696,
     };
-    let rga_cmd = rga.pack_regs().expect("RGA 1080p");
-    assert_eq!(rga_cmd[2], 0x3000_0000);
-    assert_eq!(rga_cmd[3], 0x3020_0000);
-    assert_eq!(rga_cmd[10], 0x3100_0000);
-    assert_eq!(rga_cmd[5], (1920 - 1) | ((1080 - 1) << 16));
+    let mut expected = [0u32; 32];
+    for (word, value) in [(0, 0x80), (1, 0x11), (2, 0x3000_0000), (6, 1712), (7, 1079 << 16 | 1695), (14, 0x0003_000a),
+        (15, 0x3100_0000), (16, 0x3120_0000), (18, 424), (19, 1079 << 16 | 1695)] {
+        expected[word] = value;
+    }
+    assert_eq!(rga.pack_regs().expect("RGA 1080 rows"), expected);
 
-    // 4. Reject misaligned addresses AND >= 4 GiB non-DMA32 addresses!
-    let bad_align = RgaBlitDesc {
-        src_y_dma: 0x3000_0004,
-        ..rga
-    };
-    assert!(matches!(bad_align.pack_regs(), Err(CodecError::HardwareError(_))));
-
-    let bad_above_4g = RgaBlitDesc {
-        dst_rgb_dma: 0x1_0000_0000,
-        ..rga
-    };
-    assert!(matches!(bad_above_4g.pack_regs(), Err(CodecError::HardwareError(_))));
+    // 4. Reject misaligned addresses, strides and >= 4 GiB non-DMA32 addresses!
+    for bad in [
+        RgaBgraToNv12 { src_dma: 0x3000_0004, ..rga }, RgaBgraToNv12 { dst_y_dma: 0x1_0000_0000, ..rga }, RgaBgraToNv12 { dst_uv_dma: 0, ..rga },
+        RgaBgraToNv12 { src_stride_bytes: 6780, ..rga }, RgaBgraToNv12 { dst_stride_bytes: 1700, ..rga },
+    ] {
+        assert!(matches!(bad.pack_regs(), Err(CodecError::HardwareError(_))));
+    }
 
     let bad_rkvdec = RkvdecVp9Regs::build(&RkvdecVp9Params {
         width: 1920,

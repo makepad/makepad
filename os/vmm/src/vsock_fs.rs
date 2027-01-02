@@ -34,15 +34,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::virtio_fs::{
-    FsAttr, FsBackend, FsDirEntry, EBADF, EEXIST, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, EROFS, FS_MAX_IO, FS_ROOT_INO, RENAME_EXCHANGE, RENAME_NOREPLACE, S_IFDIR,
-    FsSetAttr, FsTime, FsTimes, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+    FsAttr, FsBackend, FsDirEntry, EBADF, EEXIST, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, EPERM, EROFS, FS_MAX_IO, FS_ROOT_INO, RENAME_EXCHANGE, RENAME_NOREPLACE, S_IFDIR,
+    FsSetAttr, FsStat, FsTime, FsTimes, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
 };
 use crate::vsock_bridge::Service;
 
+mod handles;
 pub(crate) mod lease;
 
 pub const EACCES: i32 = 13;
 pub const ENFILE: i32 = 23;
+pub const ENOSPC: i32 = 28;
 pub const MAX_INODES: usize = 65_536;
 const PATH_MAX: usize = 4096;
 const NAME_MAX: usize = 255;
@@ -70,6 +72,7 @@ fn errno(err: &io::Error) -> i32 {
         io::ErrorKind::IsADirectory => EISDIR,
         io::ErrorKind::DirectoryNotEmpty => ENOTEMPTY,
         io::ErrorKind::InvalidInput => EINVAL,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ENOSPC,
         _ => EIO,
     }
 }
@@ -101,21 +104,26 @@ impl WorkspaceJail {
     /// The host path of a workspace-relative guest path (`""` is the root). `EACCES` for an
     /// absolute path, a `..`, or a symlink whose target is outside the root (or missing).
     pub fn resolve(&self, rel: &Path) -> Result<PathBuf, i32> {
+        self.walk(rel).map(|(path, _)| path)
+    }
+
+    /// [`resolve`](Self::resolve), and what is there now (`None`: nothing; a symlink as itself).
+    /// Each component costs one host lookup, and none below the first that is missing, so an
+    /// operation walks a path once and works from what it got.
+    fn walk(&self, rel: &Path) -> Result<(PathBuf, Option<fs::Metadata>), i32> {
         if rel.as_os_str().len() > PATH_MAX {
             return Err(ENAMETOOLONG);
         }
         let mut path = self.root.clone();
-        if self.lease {
-            lease::check_root(&path, rel)?;
-        }
+        let mut meta = if self.lease { Some(lease::check_root(&path, rel)?) } else { host_meta(&path)? };
         for component in rel.components() {
             match component {
                 Component::Normal(name) if name.len() > NAME_MAX => return Err(ENAMETOOLONG),
                 Component::Normal(name) => {
                     path.push(name);
-                    if self.lease {
-                        lease::check_entry(&self.root, &path)?;
-                    } else if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    if meta.is_none() { continue; }
+                    meta = if self.lease { lease::check_entry(&self.root, &path)? } else { host_meta(&path)? };
+                    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
                         let target = fs::canonicalize(&path).map_err(|_| EACCES)?;
                         if !target.starts_with(&self.root) {
                             return Err(EACCES);
@@ -126,7 +134,23 @@ impl WorkspaceJail {
                 Component::RootDir | Component::ParentDir | Component::Prefix(_) => return Err(EACCES),
             }
         }
-        Ok(path)
+        Ok((path, meta))
+    }
+
+    /// The host path of a name the caller is about to make with a call that fails when the name
+    /// is taken, by a link too. So only its folder is looked up.
+    fn resolve_new(&self, rel: &Path) -> Result<PathBuf, i32> {
+        let (Some(dir), Some(name)) = (rel.parent(), rel.file_name()) else { return Err(EACCES) };
+        if name.len() > NAME_MAX || rel.as_os_str().len() > PATH_MAX { return Err(ENAMETOOLONG); }
+        Ok(self.resolve(dir)?.join(name))
+    }
+
+    /// What `rel` names, through a symlink inside the workspace.
+    fn stat(&self, rel: &Path) -> Result<fs::Metadata, i32> {
+        match self.walk(rel)? {
+            (path, Some(m)) if m.file_type().is_symlink() => fs::metadata(path).map_err(|e| errno(&e)),
+            (_, meta) => meta.ok_or(ENOENT),
+        }
     }
 
     fn writable(&self, rel: &Path) -> Result<(), i32> {
@@ -145,19 +169,38 @@ impl WorkspaceJail {
         write_file(&mut file, offset, data)
     }
 
-    fn remove(&self, rel: &Path, dir: Option<bool>) -> Result<(), i32> {
+    /// Removes the name and answers with what it was.
+    fn remove(&self, rel: &Path, dir: Option<bool>) -> Result<fs::Metadata, i32> {
         self.writable(rel)?;
         if rel.components().next().is_none() {
             return Err(EACCES);
         }
-        let path = self.resolve(rel)?;
-        let is_dir = fs::symlink_metadata(&path).map_err(|e| errno(&e))?.is_dir();
-        match (dir, is_dir) {
-            (Some(false), true) => Err(EISDIR),
-            (Some(true), false) => Err(ENOTDIR),
-            (_, true) => fs::remove_dir(&path).map_err(|e| errno(&e)),
-            (_, false) => fs::remove_file(&path).map_err(|e| errno(&e)),
-        }
+        let (path, meta) = self.walk(rel)?;
+        let meta = meta.ok_or(ENOENT)?;
+        match (dir, meta.is_dir()) {
+            (Some(false), true) => return Err(EISDIR),
+            (Some(true), false) => return Err(ENOTDIR),
+            (_, true) => fs::remove_dir(&path),
+            (_, false) => fs::remove_file(&path),
+        }.map_err(|e| errno(&e))?;
+        Ok(meta)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Host lookups `host_meta` made on this thread.
+    static HOST_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the host has at `path` itself, `None` when there is nothing.
+fn host_meta(path: &Path) -> Result<Option<fs::Metadata>, i32> {
+    #[cfg(test)]
+    HOST_LOOKUPS.set(HOST_LOOKUPS.get() + 1);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(errno(&e)),
     }
 }
 
@@ -183,6 +226,8 @@ enum Backing {
     #[default]
     Host,
     Open(fs::File),
+    /// Open in the guest, with the host's handle given up for now.
+    Parked,
     Socket,
     Symlink(Box<[u8]>),
 }
@@ -193,12 +238,17 @@ struct Inode {
     lookups: u64,
     opens: u64,
     backing: Backing,
+    /// When an open handle was last used, as `handles::Usage` counts.
+    used: u64,
     // Guest-only permission bits. The host must still be able to collect and
     // remove outputs even if a guest changes them to mode 000.
     mode: Option<u32>,
     // Transient host files need not support futimens. Keep only the guest's
     // overrides, so unstamped files still follow the backing filesystem.
     times: Option<Box<FsTimes<Option<FsTime>>>>,
+    /// Made or written since the host last synced it. A host may keep what is written in memory
+    /// until then, so the guest's close, which reports errors, has to sync; a reader's does not.
+    unsynced: bool,
 }
 
 impl Inode {
@@ -208,6 +258,7 @@ impl Inode {
     }
 
     fn written(&mut self) {
+        self.unsynced = true;
         if let Some(t) = &mut self.times {
             t.mtime = None;
             t.ctime = None;
@@ -242,13 +293,14 @@ pub struct WorkspaceFs {
     last_ino: u64,
     nodes: HashMap<u64, Inode>,
     inos: BTreeMap<PathBuf, u64>,
+    usage: handles::Usage,
 }
 
 impl WorkspaceFs {
     pub fn new(jail: Arc<WorkspaceJail>) -> Self {
         let root = PathBuf::new();
         let node = Inode { path: Some(root.clone()), ..Inode::default() };
-        Self { jail, last_ino: FS_ROOT_INO, nodes: HashMap::from([(FS_ROOT_INO, node)]), inos: BTreeMap::from([(root, FS_ROOT_INO)]) }
+        Self { jail, last_ino: FS_ROOT_INO, nodes: HashMap::from([(FS_ROOT_INO, node)]), inos: BTreeMap::from([(root, FS_ROOT_INO)]), usage: handles::Usage::default() }
     }
 
     fn path(&self, ino: u64) -> Result<PathBuf, i32> {
@@ -294,6 +346,7 @@ impl WorkspaceFs {
     fn detach(&mut self, rel: &Path) {
         let Some(ino) = self.inos.remove(rel) else { return };
         self.nodes.get_mut(&ino).unwrap().path = None;
+        self.pin(ino);
         self.reap(ino);
     }
 
@@ -319,8 +372,9 @@ impl WorkspaceFs {
                 node.set_mode(mode, meta.is_dir());
             }
             if let Some(file) = file {
-                node.backing = Backing::Open(file);
                 node.opens = 1;
+                node.unsynced = true;
+                self.hold(ino, file);
             }
         }
         Ok(self.attr(ino, meta))
@@ -354,22 +408,22 @@ impl FsBackend for WorkspaceFs {
             node.lookups = node.lookups.saturating_add(1);
             return self.getattr(ino);
         }
-        let meta = fs::metadata(self.jail.resolve(&rel)?).map_err(|e| errno(&e))?;
+        let meta = self.jail.stat(&rel)?;
         self.entry(&rel, &meta, None, None)
     }
 
     fn getattr(&mut self, ino: u64) -> Result<FsAttr, i32> {
         let node = self.nodes.get(&ino).ok_or(ENOENT)?;
         let meta = match &node.backing {
-            Backing::Open(file) => file.metadata(),
-            Backing::Host => fs::metadata(self.jail.resolve(&self.path(ino)?)?),
+            Backing::Open(file) => file.metadata().map_err(|e| errno(&e))?,
+            Backing::Host | Backing::Parked => self.jail.stat(&self.path(ino)?)?,
             _ => return node.guest_attr(ino).ok_or(EIO),
         };
-        Ok(self.attr(ino, &meta.map_err(|e| errno(&e))?))
+        Ok(self.attr(ino, &meta))
     }
 
     fn read(&mut self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-        if let Backing::Open(file) = &mut self.nodes.get_mut(&ino).ok_or(ENOENT)?.backing {
+        if let Some(file) = self.handle(ino)? {
             return read_file(file, offset, size);
         }
         let path = self.path(ino)?;
@@ -385,7 +439,7 @@ impl FsBackend for WorkspaceFs {
             let entry = entry.map_err(|e| errno(&e))?;
             let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
             let child = rel.join(&name);
-            if self.jail.lease && (self.jail.resolve(&child).is_err() || self.guest_ino(&child).is_some()) {
+            if self.jail.lease && (!lease::visible(&child) || lease::check_entry(&self.jail.root, &entry.path()).is_err() || self.guest_ino(&child).is_some()) {
                 continue;
             }
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
@@ -403,10 +457,9 @@ impl FsBackend for WorkspaceFs {
     }
 
     fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
-        let node = self.nodes.get_mut(&ino).ok_or(ENOENT)?;
-        if let Backing::Open(file) = &mut node.backing {
-            let count = write_file(file, offset, data)?;
-            if count != 0 { node.written(); }
+        let end = offset.checked_add(data.len() as u64).ok_or(EINVAL)?;
+        if let Some(count) = self.on_handle(ino, end, |file| write_file(file, offset, data))? {
+            if count != 0 { self.nodes.get_mut(&ino).unwrap().written(); }
             return Ok(count);
         }
         let path = self.path(ino)?;
@@ -421,8 +474,9 @@ impl FsBackend for WorkspaceFs {
         let rel = self.child(parent, name)?;
         self.jail.writable(&rel)?;
         if self.guest_ino(&rel).is_some() { return Err(EEXIST); }
-        let path = self.jail.resolve(&rel)?;
+        let path = self.jail.resolve_new(&rel)?;
         self.check_space()?;
+        if self.jail.lease { self.reserve_handle()?; }
         let file = OpenOptions::new().read(self.jail.lease).write(true).create_new(true).open(path).map_err(|e| errno(&e))?;
         self.directory_changed(parent, false);
         let meta = file.metadata().map_err(|e| errno(&e))?;
@@ -433,7 +487,7 @@ impl FsBackend for WorkspaceFs {
         let rel = self.child(parent, name)?;
         self.jail.writable(&rel)?;
         if self.guest_ino(&rel).is_some() { return Err(EEXIST); }
-        let path = self.jail.resolve(&rel)?;
+        let path = self.jail.resolve_new(&rel)?;
         self.check_space()?;
         fs::create_dir(&path).map_err(|e| errno(&e))?;
         self.directory_changed(parent, false);
@@ -445,7 +499,9 @@ impl FsBackend for WorkspaceFs {
         let rel = self.child(parent, name)?;
         let guest = self.guest_ino(&rel).is_some();
         if !guest {
-            self.jail.remove(&rel, Some(false))?;
+            self.keep_open(&rel)?;
+            let meta = self.jail.remove(&rel, Some(false))?;
+            self.usage.resized(self.freed_by_removing(&rel, Some(&meta)), 0);
         }
         self.directory_changed(parent, guest);
         self.detach(&rel);
@@ -474,25 +530,27 @@ impl FsBackend for WorkspaceFs {
         let new_rel = self.child(new_parent, new_name)?;
         self.jail.writable(&old_rel)?;
         self.jail.writable(&new_rel)?;
-        let old_path = self.jail.resolve(&old_rel)?;
-        let new_path = self.jail.resolve(&new_rel)?;
+        let (old_path, old_meta) = self.jail.walk(&old_rel)?;
+        let (new_path, new_meta) = self.jail.walk(&new_rel)?;
         let guest = self.guest_ino(&old_rel).is_some();
         let victim = self.guest_ino(&new_rel).is_some();
-        let dir = !guest && fs::symlink_metadata(&old_path).map_err(|e| errno(&e))?.is_dir();
-        if flags == RENAME_NOREPLACE && (victim || fs::symlink_metadata(&new_path).is_ok()) {
+        let dir = !guest && old_meta.ok_or(ENOENT)?.is_dir();
+        if flags == RENAME_NOREPLACE && (victim || new_meta.is_some()) {
             return Err(EEXIST);
         }
         if old_rel == new_rel {
             return Ok(());
         }
+        // A file the new name replaces.
+        self.keep_open(&new_rel)?;
+        let freed = self.freed_by_removing(&new_rel, new_meta.as_ref());
         if guest {
             if self.getattr(new_parent)?.mode & S_IFMT != S_IFDIR { return Err(ENOTDIR); }
             if !victim {
-                match fs::symlink_metadata(&new_path) {
-                    Ok(m) if m.is_dir() => return Err(EISDIR),
-                    Ok(_) => fs::remove_file(&new_path).map_err(|e| errno(&e))?,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(errno(&e)),
+                match new_meta {
+                    Some(m) if m.is_dir() => return Err(EISDIR),
+                    Some(_) => fs::remove_file(&new_path).map_err(|e| errno(&e))?,
+                    None => {}
                 }
             }
         } else {
@@ -500,6 +558,7 @@ impl FsBackend for WorkspaceFs {
             if dir && self.jail.lease && self.guest_children(&new_rel).next().is_some() { return Err(ENOTEMPTY); }
             fs::rename(&old_path, &new_path).map_err(|e| errno(&e))?;
         }
+        self.usage.resized(freed, 0);
         self.directory_changed(parent, guest);
         if parent != new_parent { self.directory_changed(new_parent, guest); }
         let mut updates = Vec::new();
@@ -521,17 +580,15 @@ impl FsBackend for WorkspaceFs {
     }
 
     fn truncate(&mut self, ino: u64, size: u64) -> Result<FsAttr, i32> {
-        let node = self.nodes.get_mut(&ino).ok_or(ENOENT)?;
-        if node.guest_only() { return Err(EINVAL); }
-        if let Backing::Open(file) = &node.backing {
-            file.set_len(size).map_err(|e| errno(&e))?;
-        } else {
-            let rel = node.path.as_deref().ok_or(ENOENT)?;
-            self.jail.writable(rel)?;
-            let file = OpenOptions::new().write(true).open(self.jail.resolve(rel)?).map_err(|e| errno(&e))?;
-            file.set_len(size).map_err(|e| errno(&e))?;
+        if self.nodes.get(&ino).ok_or(ENOENT)?.guest_only() { return Err(EINVAL); }
+        let set_len = |file: &mut fs::File| file.set_len(size).map_err(|e| errno(&e));
+        if self.on_handle(ino, size, set_len)?.is_none() {
+            let rel = self.path(ino)?;
+            self.jail.writable(&rel)?;
+            let mut file = OpenOptions::new().write(true).open(self.jail.resolve(&rel)?).map_err(|e| errno(&e))?;
+            if self.jail.lease { self.usage.grow(&mut file, size, set_len)?; } else { set_len(&mut file)?; }
         }
-        node.written();
+        self.nodes.get_mut(&ino).unwrap().written();
         self.getattr(ino)
     }
 }
@@ -624,7 +681,7 @@ impl WorkspaceBridge {
         let path = Path::new(&req.path);
         let mut next_offset = 0;
         let result: Result<Vec<u8>, i32> = match req.op {
-            ws_op::STAT => self.jail.resolve(path).and_then(|p| fs::metadata(p).map_err(|e| errno(&e))).map(|m| {
+            ws_op::STAT => self.jail.stat(path).map(|m| {
                 let kind = if m.is_dir() { 'd' } else { 'f' };
                 format!("{kind} {} {}", m.len(), mtime(&m)).into_bytes()
             }),
@@ -634,7 +691,7 @@ impl WorkspaceBridge {
             }),
             ws_op::READ_CHUNK => self.jail.read_at(path, req.offset, req.len),
             ws_op::WRITE_CHUNK => self.jail.write_at(path, req.offset, &req.data, true).map(|n| n.to_string().into_bytes()),
-            ws_op::DELETE => self.jail.remove(path, None).map(|()| Vec::new()),
+            ws_op::DELETE => self.jail.remove(path, None).map(|_| Vec::new()),
             ws_op::FLUSH_DIFF => {
                 self.flush_requested.store(true, Ordering::Release);
                 Ok(Vec::new())

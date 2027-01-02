@@ -109,48 +109,42 @@ pub(crate) fn intern_lazy_rt(u: &mut Unit, name: &str) -> Option<relax_backend::
 /// unwind go back to plain calls: opt::demote_invokes.)
 pub(crate) fn abort_unwinding_calls(f: &mut relax_backend::rir::Func, terminate: relax_backend::rir::Sym) {
     use relax_backend::rir::{Callee, Inst, Term};
-    let may_unwind = |i: &Inst| match i {
-        Inst::Call(Callee::Host(s), _, _) => *s != terminate,
-        Inst::Call(Callee::CHost(_, sig) | Callee::CIndirect(_, sig) | Callee::CFn(_, sig), _, _) => sig.unwinds,
+    let may_unwind = |f: &relax_backend::rir::Func, i: &Inst| match i {
+        _ if let Some(CallRef { callee: Callee::Host(s), .. }) = f.ops.as_call(i) => s != terminate,
+        _ if let Some(CallRef { callee: Callee::CHost(_, sig) | Callee::CIndirect(_, sig) | Callee::CFn(_, sig), .. }) = f.ops.as_call(i) => f.ops.csig(sig).unwinds,
         // asm! without may_unwind never unwinds (Relax rejects may_unwind)
-        Inst::Call(Callee::Asm(_), _, _) => false,
-        Inst::Call(..) => true,
+        _ if let Some(CallRef { callee: Callee::Asm(_), .. }) = f.ops.as_call(i) => false,
+        any_call!() => true,
         _ => false,
     };
     let mut pad: Option<u32> = None;
     let mut work: Vec<usize> = (0..f.blocks.len()).collect();
     while let Some(bi) = work.pop() {
         if matches!(f.blocks[bi].term, Term::Resume) {
-            let pos = f.blocks[bi].term_pos;
-            f.blocks[bi].insts.push(Inst::Call(Callee::Host(terminate), Vec::new(), Vec::new()));
-            f.blocks[bi].pos.push(pos);
+            let pos = f.blocks.term_pos(bi);
+            let call = f.ops.call(Callee::Host(terminate), [], []);
+            f.blocks.at_mut(bi).push(call, pos);
             f.blocks[bi].term = Term::Unreachable;
             continue;
         }
-        let len = f.blocks[bi].insts.len();
+        let len = f.blocks.insts(bi).len();
         let ends_invoke = matches!(f.blocks[bi].term, Term::Invoke(..));
         // the first plain call that may unwind (an Invoke's own call keeps its pad)
-        let Some(i) = (0..len).find(|&i| !(ends_invoke && i + 1 == len) && may_unwind(&f.blocks[bi].insts[i])) else { continue };
-        let pos = f.blocks[bi].pos[i];
+        let Some(i) = (0..len).find(|&i| !(ends_invoke && i + 1 == len) && may_unwind(f, &f.blocks.insts(bi)[i])) else { continue };
+        let pos = f.blocks.pos(bi).at(i);
         let p = *pad.get_or_insert_with(|| {
             let b = f.block();
-            f.blocks[b as usize].insts.push(Inst::Call(Callee::Host(terminate), Vec::new(), Vec::new()));
-            f.blocks[b as usize].pos.push(pos);
+            let call1 = f.ops.call(Callee::Host(terminate), [], []);
+            f.blocks.at_mut(b as usize).push(call1, pos);
             f.blocks[b as usize].term = Term::Unreachable;
-            f.blocks[b as usize].term_pos = pos;
+            f.blocks.set_term_pos(b as usize, pos);
             b
         });
         // bi: insts[..=i], then Invoke(rest, pad); rest: the remaining insts and bi's terminator
-        let rest = f.block();
-        let tail_insts = f.blocks[bi].insts.split_off(i + 1);
-        let tail_pos = f.blocks[bi].pos.split_off(i + 1);
-        let term = std::mem::replace(&mut f.blocks[bi].term, Term::Invoke(rest, p));
-        let term_pos = std::mem::replace(&mut f.blocks[bi].term_pos, pos);
-        let r = &mut f.blocks[rest as usize];
-        r.insts = tail_insts;
-        r.pos = tail_pos;
-        r.term = term;
-        r.term_pos = term_pos;
+        let rest = f.blocks.split_block(bi, i + 1) as u32;
+        f.blocks.set_count(rest as usize, -1.0);
+        f.blocks[bi].term = Term::Invoke(rest, p);
+        f.blocks.set_term_pos(bi, pos);
         work.push(rest as usize);
     }
 }
@@ -212,9 +206,9 @@ pub(super) fn const_fuel_promoted_end_addr() -> u64 {
 
 /// How many times the function (every block, the entry initialisations, its parameters) writes `v`.
 pub(crate) fn rir_writes(f: &Func, entry_inits: &[Inst], v: VReg) -> u32 {
-    let mut n = f.params.iter().filter(|p| **p == v).count() as u32;
+    let mut n = f.params.iter().filter(|p| p.vreg == v).count() as u32;
     for i in entry_inits.iter().chain(f.blocks.iter().flat_map(|b| b.insts.iter())) {
-        i.defs(&mut |d| if d == v { n += 1; });
+        i.defs(&f.ops, &mut |d| if d == v { n += 1; });
     }
     n
 }

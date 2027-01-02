@@ -439,7 +439,7 @@ pub struct TlsConn {
     /// Test hook: the group a server prefers over X25519 (makes an X25519-first client retry).
     pub(crate) prefer_group: Option<u16>,
     /// First choice when the client offers it.
-    pub(crate) prefer_suite: Option<TlsCipherSuite>,
+    pub(crate) prefer_suites: Vec<TlsCipherSuite>,
     /// Records sent under one key before a TLS 1.3 KeyUpdate.
     pub(crate) key_update_after: u64,
 }
@@ -509,7 +509,7 @@ impl TlsConn {
             pending_write12: None,
             retried: false,
             prefer_group: None,
-            prefer_suite: None,
+            prefer_suites: Vec::new(),
             key_update_after: KEY_UPDATE_AFTER,
         }
     }
@@ -567,9 +567,9 @@ impl TlsConn {
         Ok(msg)
     }
 
-    /// Prefer this TLS 1.3 suite when offered, retaining the usual fallbacks.
-    pub fn prefer_server_suite(&mut self, suite: TlsCipherSuite) {
-        self.prefer_suite = Some(suite);
+    /// Prefer these TLS 1.3 suites, the first one offered, before the usual fallbacks.
+    pub fn prefer_server_suites(&mut self, suites: &[TlsCipherSuite]) {
+        self.prefer_suites = suites.to_vec();
     }
 
     /// A server's ALPN protocols, most preferred first (RFC 7301): the first one the client also

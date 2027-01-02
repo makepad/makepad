@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::timers::AsyncScript;
 
 impl PageSession {
     /// Moves every document's module graphs on: the page's, and those of its frames that have any.
@@ -25,14 +26,14 @@ impl PageSession {
 
     /// Reserves the `missing` modules of graph `id`, each once even when several roots share a
     /// frontier. They are submitted after the walk, so immediate worker failures cannot reenter it.
-    fn reserve_modules(&mut self, doc: NodeId, id: u64, missing: Vec<(ModuleKey, Url)>, fetches: &mut Vec<ModuleFetch>) {
-        for (key, url) in missing {
+    fn reserve_modules(&mut self, doc: NodeId, id: u64, missing: Vec<(ModuleKey, Url, ModuleId)>, fetches: &mut Vec<ModuleFetch>) {
+        for (key, url, importer) in missing {
             let url_id = self.host.fresh_id();
             let Some(mods) = doc_mods!(self.host, doc) else { return };
             let Some(graph) = mods.graphs.get(&id) else { return };
             let (credentials, blocks_load) = (graph.credentials, graph.target.node().is_some());
             if mods.reserve(&key, url_id) {
-                mods.graph_by_fetch.insert(url_id, id);
+                mods.graph_by_fetch.insert(url_id, (id, importer));
                 fetches.push(ModuleFetch { id: url_id, url, credentials, blocks_load });
             }
         }
@@ -92,7 +93,11 @@ impl PageSession {
                 let Some(graph) = doc_mods!(self.host, doc).and_then(|m| m.graphs.get_mut(&id)) else { continue };
                 graph.ready_to_run = true;
                 graph.error = error;
-                if !matches!(target, GraphTarget::DeferredScript { .. } | GraphTarget::OrderedScript { .. }) { self.run_graph(id, events); }
+                match target {
+                    GraphTarget::DeferredScript { .. } | GraphTarget::OrderedScript { .. } => {}
+                    GraphTarget::Worker => self.run_graph(id, events),
+                    GraphTarget::AsyncScript { .. } | GraphTarget::DynamicImport { .. } => self.run_async_script(AsyncScript::Module(id), events),
+                }
             }
             if self.nav_id != nav { return Vec::new(); }
             self.drain_ordered(events);
@@ -138,6 +143,7 @@ impl PageSession {
         // HTML "execute the script element": a script moved out of its
         // preparation-time document neither runs nor fires `load` or `error`.
         let target = doc_mods!(self.host, doc).and_then(|m| m.graphs.get(&id)).map(|g| g.target);
+        if let Some(node) = target.and_then(GraphTarget::node) { self.host.page.render_scripts.remove(&node); }
         if target.and_then(GraphTarget::node).is_some_and(|n| self.host.owner_document(n) != doc) {
             if let Some(mods) = doc_mods!(self.host, doc) {
                 mods.graphs.remove(&id);
@@ -153,6 +159,10 @@ impl PageSession {
         // A frame document's module links and runs in the frame's realm, and so do the
         // reactions its evaluation queues right away.
         let prev = frame.map(|iframe| self.module_realm(Some(iframe)));
+        // Dynamic imports run without a script element. For an element, writes
+        // stay non-destructive through cleanup, not through later promise jobs.
+        let element = target.and_then(GraphTarget::node).is_some();
+        if element { self.host.enter_external_or_module_script(doc); }
         // Keep the graph (including its promise capability or DOM node) rooted
         // through Link, namespace creation and Evaluate, all of which may fail.
         let mods = doc_mods!(self.host, doc).expect("the graph's document");
@@ -170,11 +180,8 @@ impl PageSession {
                         let ns = js.module_namespace(root)?;
                         if let Some(mods) = doc_mods!(self.host, doc) { mods.dynamic_waiters.insert(id, (cap, ns)); }
                     }
-                    GraphTarget::AsyncScript { node, external }
-                    | GraphTarget::OrderedScript { node, external }
-                    | GraphTarget::DeferredScript { node, external } => {
-                        let deferred = matches!(target, GraphTarget::DeferredScript { .. });
-                        if let Some(mods) = doc_mods!(self.host, doc) { mods.script_waiters.insert(id, (node, deferred, external)); }
+                    script => {
+                        if let Some(mods) = doc_mods!(self.host, doc) { mods.script_waiters.insert(id, script); }
                         self.stats.scripts_executed += 1;
                     }
                 }
@@ -194,6 +201,7 @@ impl PageSession {
         if let Err(error) = result { self.fail_graph(doc, id, target, error, events); }
         else if let Some(mods) = doc_mods!(self.host, doc) { mods.graphs.remove(&id); }
         self.microtasks(events);
+        if element { self.host.leave_external_or_module_script(doc); }
         if let Some(prev) = prev { self.module_realm(prev); }
         // A failed frame module script settles nothing: its document moves on from here.
         if failed && frame.is_some() && target.node().is_some() { self.host.actions.push(HostAction::ModuleFrameProgress(doc)); }
@@ -204,6 +212,12 @@ impl PageSession {
         if let Some(mods) = doc_mods!(self.host, doc) {
             mods.dynamic_waiters.remove(&id);
             mods.script_waiters.remove(&id);
+        }
+        // Loading or linking failed. Evaluation failures instead come from the module promise.
+        if matches!(target, GraphTarget::Worker) {
+            self.host.modules.graphs.remove(&id);
+            self.config.worker_scope.as_ref().expect("worker graph").fail_startup();
+            return;
         }
         let (is_js_err, err_url) = match &error {
             LoadError::Exception(_, u) => (true, u.clone()),
@@ -267,23 +281,35 @@ impl PageSession {
         self.host.actions.retain(|a| !matches!(a, HostAction::ModuleFetch { .. } | HostAction::ModuleAdvance
             | HostAction::ModuleDeferContinue | HostAction::ModuleFrameProgress(_)));
         if mods.graphs.is_empty() && mods.dynamic_waiters.is_empty() { return; }
+        self.reject_imports(|host| {
+            let mods = &mut host.modules;
+            let mut caps = BTreeMap::new();
+            for (id, graph) in std::mem::take(&mut mods.graphs) {
+                if let GraphTarget::DynamicImport { cap } = graph.target { caps.insert(id, cap); }
+            }
+            caps.extend(mods.dynamic_waiters.drain().map(|(id, (cap, _))| (id, cap)));
+            caps.into_values().collect()
+        });
+    }
+
+    /// A canceled navigation took the module requests of `iframe`'s document along: nothing waits
+    /// for them any more, and its `import()` calls still on their way reject.
+    pub(crate) fn cancel_frame_modules(&mut self, iframe: NodeId) {
+        self.reject_imports(|host| host.frames.by_iframe.get_mut(&iframe).map(|f| f.modules.drop_loads()).unwrap_or_default());
+    }
+
+    /// Rejects the `import()` calls that `take` takes out of their module map.
+    fn reject_imports(&mut self, take: impl FnOnce(&mut WebHost) -> Vec<Capability>) {
         let Some(js) = &mut self.js else { return };
         let result = js.with_context(Some(&mut self.host), |cx| {
             let mark = cx.root_mark();
-            let caps = with_host(cx, |_, host| {
-                let mods = &mut host.modules;
-                let mut caps = BTreeMap::new();
-                for (id, graph) in std::mem::take(&mut mods.graphs) {
-                    if let GraphTarget::DynamicImport { cap } = graph.target { caps.insert(id, cap); }
-                }
-                caps.extend(mods.dynamic_waiters.drain().map(|(id, (cap, _))| (id, cap)));
-                // All capabilities remain rooted while previous rejections settle.
-                Ok(caps)
-            })?;
+            let caps = with_host(cx, |_, host| Ok(take(host)))?;
+            if caps.is_empty() { return Ok(()); }
+            // All capabilities remain rooted while previous rejections settle.
+            for cap in &caps { cap.root(cx); }
             let error = cx.vm.type_error("Module load canceled");
             if let JsException::Thrown(v) = error { cx.root(v); }
-            for cap in caps.values() { cap.root(cx); }
-            let r = caps.values().try_for_each(|cap| cap.settle(cx, Err(error)).map(|_| ()));
+            let r = caps.iter().try_for_each(|cap| cap.settle(cx, Err(error)).map(|_| ()));
             cx.root_reset(mark);
             r
         });

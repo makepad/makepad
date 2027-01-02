@@ -1,7 +1,10 @@
 //! One test per construct: what the layout puts where, and that every item
 //! carries its part.
 
-use makepad_latex_math::{layout, parse, LayoutGlyph, LayoutItem, LayoutOutput, LayoutRule, MathStyle, NO_PART};
+use makepad_latex_math::{
+    layout, parse, Delimiter, LayoutGlyph, LayoutItem, LayoutOutput, LayoutRule, MathNode, MathStyle, MatrixKind, Symbol,
+    NO_PART,
+};
 
 const FONT: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
 
@@ -338,4 +341,93 @@ fn style_switches_and_limits_are_commands_not_text() {
     let o = display(r"\textstyle \sum_{k} k");
     let ks: Vec<_> = glyphs(&o).into_iter().filter(|g| g.ch == 'k').collect();
     assert!(ks[0].x > glyph_of(&o, '\u{2211}').x + 10.0, "text style: limits beside");
+}
+
+fn ch(c: char) -> MathNode {
+    MathNode::Char(c)
+}
+
+/// The glyphs of a part and its descendants, in drawing order.
+fn text_of(o: &LayoutOutput, part: usize) -> String {
+    let inside = |p: usize| p == part || o.part_ancestors(p).contains(&part);
+    glyphs(o).into_iter().filter(|g| inside(g.part as usize)).map(|g| g.ch).collect()
+}
+
+fn center(o: &LayoutOutput, part: usize) -> (f64, f64) {
+    let b = o.part_bounds(part as u32).expect("bounds");
+    ((b.x + b.width * 0.5) as f64, (b.y + b.height * 0.5) as f64)
+}
+
+#[test]
+fn built_nodes_lay_out_as_their_source_does() {
+    let built = [
+        MathNode::Frac(
+            vec![MathNode::sup(vec![ch('x')], vec![ch('2')]), ch('-'), MathNode::sub(vec![ch('a')], vec![ch('i')])],
+            vec![MathNode::Sqrt(Some(vec![ch('3')]), vec![ch('y')])],
+        ),
+        MathNode::sub_sup(vec![MathNode::Symbol(Symbol::Sum)], vec![ch('k')], vec![MathNode::Symbol(Symbol::Infty)]),
+        MathNode::Matrix(MatrixKind::Paren, vec![vec![vec![ch('p')], vec![ch('q')]], vec![vec![ch('r')], vec![ch('s')]]]),
+        MathNode::LeftRight(Delimiter::Bracket, vec![MathNode::id("outer", vec![ch('u'), MathNode::id("inner", vec![ch('v')])])], Delimiter::Bracket),
+        MathNode::sup(vec![ch('m'), ch('n')], vec![ch('4')]),
+    ];
+    let source = r"\frac{x^2-a_i}{\sqrt[3]{y}}\sum_k^\infty\begin{pmatrix}p&q\\r&s\end{pmatrix}\left[\id{outer}{u\id{inner}{v}}\right]{mn}^4";
+    assert_eq!(built.to_vec(), parse(source));
+    let o = layout(&built, FONT, 100.0, MathStyle::Display).unwrap();
+    assert!(o.items.iter().all(|i| i.part() != NO_PART));
+    let (outer, inner) = (o.part_named("outer").unwrap(), o.part_named("inner").unwrap());
+    assert_eq!((text_of(&o, outer), text_of(&o, inner)), ("uv".into(), "v".into()));
+    assert!(o.part_ancestors(inner).contains(&outer));
+    assert_eq!(o.parts[inner].ids, ["outer", "inner"]);
+    assert_eq!(o.part_named("absent"), None);
+}
+
+#[test]
+fn a_press_finds_the_innermost_part_and_walks_out() {
+    let o = display(r"\frac{x^2-a^2}{x-a}");
+    // From the first x outward, each step a larger subexpression.
+    let x = glyph_of(&o, 'x').part as usize;
+    let (px, py) = center(&o, x);
+    assert_eq!(o.hit_test_part(px, py), Some(x));
+    let around: Vec<String> = o.part_ancestors(x).into_iter().map(|p| text_of(&o, p)).collect();
+    assert_eq!(around, ["x2", "x2-a2", "x2-a2x-a"]);
+    // Every glyph's centre finds that glyph: the numerator's x and the denominator's apart.
+    for g in glyphs(&o) {
+        let (px, py) = center(&o, g.part as usize);
+        assert_eq!(o.hit_test_part(px, py), Some(g.part as usize), "{:?}", g.ch);
+    }
+    let den = glyphs(&o).into_iter().filter(|g| g.ch == 'x').nth(1).unwrap().part as usize;
+    let around: Vec<String> = o.part_ancestors(den).into_iter().map(|p| text_of(&o, p)).collect();
+    assert_eq!(around, ["x-a", "x2-a2x-a"]);
+    // The bar is the fraction's, and so is the room beside the narrower denominator.
+    let bar = rules(&o)[0];
+    let frac = bar.part as usize;
+    assert_eq!(o.hit_test_part((bar.x + 1.0) as f64, (bar.y + bar.height * 0.5) as f64), Some(frac));
+    assert_eq!(o.hit_test_part((bar.x + 1.0) as f64, center(&o, den).1), Some(frac));
+    // Just outside still finds something, far outside nothing.
+    assert!(o.hit_test_part(-10.0, bar.y as f64).is_some());
+    assert_eq!(o.hit_test_part(-30.0, bar.y as f64), None);
+    assert!(o.part_bounds(o.parts.len() as u32).is_none() && o.part_ancestors(o.parts.len()).is_empty());
+}
+
+#[test]
+fn a_parts_bounds_hold_its_descendants() {
+    let o = display(r"\sqrt[3]{\id{n}{\text{12.5}}x}+\hat{y}\begin{matrix}a&b\\c&d\end{matrix}\mathbf{uv}");
+    for part in 0..o.parts.len() {
+        let b = o.part_bounds(part as u32).expect("every part has bounds");
+        assert_eq!(b.part as usize, part);
+        for up in o.part_ancestors(part) {
+            let u = o.part_bounds(up as u32).unwrap();
+            assert!(u.x <= b.x && u.y <= b.y, "{part} in {up}");
+            assert!(u.x + u.width >= b.x + b.width - 0.01 && u.y + u.height >= b.y + b.height - 0.01, "{part} in {up}");
+        }
+    }
+    // A number set as one node is one part, whatever digit is pressed.
+    let one = glyph_of(&o, '1');
+    let five = glyph_of(&o, '5');
+    assert_eq!(one.part, five.part);
+    assert_eq!(text_of(&o, o.part_named("n").unwrap()), "12.5");
+    // Pressing under the accent finds the letter, not the accent over it.
+    let y = glyph_of(&o, 'y').part as usize;
+    let (px, py) = center(&o, y);
+    assert_eq!(o.hit_test_part(px, py), Some(y));
 }

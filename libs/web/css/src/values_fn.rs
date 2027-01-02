@@ -66,7 +66,7 @@ pub(crate) fn eval_ident<F: Fn(&str) -> Option<String>>(
     if joined.is_empty() {
         return None;
     }
-    Some(vec![(Token::Ident(joined), any_tainted)])
+    Some(vec![(Token::Ident(joined.into()), any_tainted)])
 }
 
 /// Computes canonical tokens for a `@property`-registered custom property value
@@ -125,7 +125,7 @@ fn compute_item(ty: &SyntaxType, one: &[Token], ctx: &LengthCtx, color: ColorCtx
                 let v = if px == 0.0 { 0.0 } else { px };
                 return vec![Token::Dimension {
                     value: v,
-                    unit: "px".to_owned(),
+                    unit: "px".into(),
                     is_integer: v.fract() == 0.0,
                     has_sign: v < 0.0,
                 }];
@@ -159,7 +159,7 @@ fn compute_item(ty: &SyntaxType, one: &[Token], ctx: &LengthCtx, color: ColorCtx
                     let v = if deg == 0.0 { 0.0 } else { deg };
                     return vec![Token::Dimension {
                         value: v,
-                        unit: "deg".to_owned(),
+                        unit: "deg".into(),
                         is_integer: v.fract() == 0.0,
                         has_sign: v < 0.0,
                     }];
@@ -171,7 +171,7 @@ fn compute_item(ty: &SyntaxType, one: &[Token], ctx: &LengthCtx, color: ColorCtx
                 let v = if sec == 0.0 { 0.0 } else { sec };
                 return vec![Token::Dimension {
                     value: v,
-                    unit: "s".to_owned(),
+                    unit: "s".into(),
                     is_integer: v.fract() == 0.0,
                     has_sign: v < 0.0,
                 }];
@@ -182,7 +182,7 @@ fn compute_item(ty: &SyntaxType, one: &[Token], ctx: &LengthCtx, color: ColorCtx
                 let v = dppx.max(0.0);
                 return vec![Token::Dimension {
                     value: v,
-                    unit: "dppx".to_owned(),
+                    unit: "dppx".into(),
                     is_integer: v.fract() == 0.0,
                     has_sign: v < 0.0,
                 }];

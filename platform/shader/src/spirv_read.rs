@@ -39,6 +39,8 @@ pub struct SpirvEntry {
 pub struct SpirvReflection {
     pub version: u32,
     pub resources: Vec<SpirvResource>,
+    /// The variables of `resources` without a DescriptorSet or Binding, which reads as 0 there.
+    pub unbound: Vec<u32>,
     /// A push block retained as a single uniform buffer.
     pub push_constant: Option<(GlobalId, u32)>,
     /// Source byte ranges for a push block split into parameter globals.

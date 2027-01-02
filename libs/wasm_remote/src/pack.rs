@@ -104,7 +104,13 @@ pub fn pack_mtwb_with(spec: &BundleSpec, input: &PackInput, profile: PackProfile
     let (br_level, gz_level) = profile.levels();
     progress.phase(PackPhase::Compressing);
     let (total, mut done) = ((BROTLI_COST + 1) * archive.len() as u64, 0);
-    let mut br = brotli::CompressorWriter::new(Vec::new(), 1 << 16, br_level, 22);
+    let mut br_params = brotli::enc::BrotliEncoderParams::default();
+    br_params.quality = br_level as i32;
+    br_params.lgwin = 22;
+    // The archive is fed in 256 KiB pieces for progress; without size_hint Brotli locks its
+    // hasher and context model to the first piece and misses H6 on multi-megabyte bundles.
+    br_params.size_hint = archive.len();
+    let mut br = brotli::CompressorWriter::with_params(Vec::new(), 1 << 16, &br_params);
     // Gzip: one member whose deflate stream is the four groups, each ended by a full flush.
     let mut gz = GZIP_HEADER.to_vec();
     let mut marks = [(0u32, 0u32); 3];

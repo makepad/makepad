@@ -5,6 +5,9 @@ use crate::material_surface::{ImageBudget, ImageSize, MapPlan, SurfacePlan};
 pub use crate::material_surface::{TextureCharge, TextureSlot};
 
 mod clusters;
+pub(crate) mod occluders;
+pub(crate) mod ageing;
+pub(crate) mod recipes;
 mod resident_impostor;
 pub use resident_impostor::{ImpostorSource, PreparedImpostor, UploadedImpostor};
 mod terrain;
@@ -43,7 +46,7 @@ pub fn decode_generated_png_within(bytes: &[u8], dimension: usize, byte_limit: u
     halve_image(&mut image, level);
     if level > 0 {
         let (w, h) = (image.width, image.height);
-        let mut key = live_id!(generated_texture_reduced).str_append(what);
+        let mut key = id!(generated_texture_reduced).str_append(what);
         for size in [w0, h0, w, h] { key = key.bytes_append(&size.to_le_bytes()); }
         if first_report(key.0) {
             let factor = 1usize << level;
@@ -156,6 +159,7 @@ pub struct PreparedStaticPreview {
     pub(super) authored_collisions: std::sync::Arc<Vec<crate::asset_metadata::PreparedAssetCollision>>,
     pub(super) collider_parts: Colliders,
     pub(super) occluder_parts: std::sync::Arc<Vec<(Vec3f, Vec3f)>>,
+    pub(super) occluders: std::sync::Arc<occluders::Occluders>,
     pub(super) anim_parts: Vec<PreparedAnimPreview>,
     pub(super) driven_parts: Vec<PreparedDrivenPreview>,
     pub(super) sky: Option<PreparedSky>,
@@ -456,8 +460,10 @@ impl PreparedStaticPreview {
         let positions=std::sync::Arc::new(positions);let occluder_parts=std::sync::Arc::new(occluder_parts);
         let collider_parts=Colliders::from_mesh(positions.clone(),mesh_indices.clone(),model.min,model.max,occluder_parts.clone());
         let mut preview = Self{lods:Vec::new(),morph:None,ao,lm_source,bake_stream,sdf,emitters:Default::default(),main,extra,positions,mesh_indices,
-            authored_collisions:Default::default(),collider_parts,occluder_parts,anim_parts,driven_parts,sky,liquids:std::sync::Arc::new(std::mem::take(&mut model.liquids)),
+            authored_collisions:Default::default(),collider_parts,occluder_parts,occluders:Default::default(),anim_parts,driven_parts,sky,liquids:std::sync::Arc::new(std::mem::take(&mut model.liquids)),
             min:model.min,max:model.max,prelit:model.prelit};
+        // Before the split: a wall may run through several clusters.
+        preview.occluders = std::sync::Arc::new(occluders::find(std::iter::once(&preview.main).chain(&preview.extra), preview.min, preview.max));
         preview.lods = terrain::levels(&preview, remaining);
         clusters::split(&mut preview, remaining);
         Ok(preview)
@@ -551,6 +557,7 @@ pub struct UploadedStaticPreview {
     pub(super) authored_collisions: std::sync::Arc<Vec<crate::asset_metadata::PreparedAssetCollision>>,
     pub(super) collider_parts: Colliders,
     pub(super) occluder_parts: std::sync::Arc<Vec<(Vec3f, Vec3f)>>,
+    pub(super) occluders: std::sync::Arc<occluders::Occluders>,
     pub(super) positions: std::sync::Arc<Vec<Vec3f>>,
     pub(super) indices: std::sync::Arc<Vec<u32>>,
     pub(super) anim_parts: Vec<LoadedAnimPart>,
@@ -679,6 +686,8 @@ pub(super) struct LoadedModel {
     /// sloped roof (a stepped AABB pokes through the surface) and tripled
     /// the bake; physics and light need DIFFERENT simplifications.
     pub(super) occluder_parts: std::sync::Arc<Vec<(Vec3f, Vec3f)>>,
+    /// The walls that hide what stands behind them (occlusion.rs).
+    pub(super) occluders: std::sync::Arc<occluders::Occluders>,
     /// The light baker's view of this model — triangles + grid + chart uvs —
     /// present only when the model has its OWN AO layout (the layout is what
     /// gives every placed copy a lightmap parameterisation for free).

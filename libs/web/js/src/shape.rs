@@ -16,6 +16,9 @@ impl PropFlags {
     pub const CONFIGURABLE: u8 = 1 << 2;
     /// The slot holds an accessor pair instead of a value.
     pub const ACCESSOR: u8 = 1 << 3;
+    /// Host initializer that replaces itself with a data property on first
+    /// access. Descriptor queries must see the initialized property.
+    pub const LAZY_DATA: u8 = 1 << 4;
     pub const DEFAULT: Self = Self(Self::WRITABLE | Self::ENUMERABLE | Self::CONFIGURABLE);
     /// Writable and configurable, not enumerable: built-in methods.
     pub const HIDDEN: Self = Self(Self::WRITABLE | Self::CONFIGURABLE);
@@ -272,6 +275,10 @@ impl Shape {
     #[inline]
     pub fn find(&self, atom: Atom) -> Option<usize> {
         if self.key_bits & 1u32.wrapping_shl(atom.0) == 0 { return None; }
+        // Array-like objects often create their indexed properties in order.
+        if let Some(i) = atom.as_index() {
+            if self.props.get(i as usize).is_some_and(|p| p.atom == atom) { return Some(i as usize); }
+        }
         if self.props.len() > LINEAR_LIMIT {
             if let Some(map) = self.lookup.get() {
                 return map.get(&atom).map(|&i| i as usize);

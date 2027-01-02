@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::url::default_port;
+use makepad_compact_str::CompactStr;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -9,7 +10,7 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
-    Tuple { scheme: String, host: String, port: u16 },
+    Tuple { scheme: CompactStr, host: CompactStr, port: u16 },
     Opaque(u64),
 }
 impl Origin {
@@ -81,13 +82,13 @@ pub enum StorageNamespace {
 
 /// Scheme and registrable domain, with the exact host for IPs and suffixes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SchemefulSite(String);
+pub struct SchemefulSite(CompactStr);
 
 impl SchemefulSite {
     pub fn from_origin(origin: &Origin) -> Option<Self> {
         let Origin::Tuple { scheme, host, .. } = origin else { return None };
         let domain = default_suffixes().registrable(host).unwrap_or(host);
-        Some(Self(format!("{scheme}://{domain}")))
+        Some(Self(format_args!("{scheme}://{domain}").into()))
     }
 
     pub fn as_str(&self) -> &str { &self.0 }
@@ -96,7 +97,7 @@ impl SchemefulSite {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CookiePartition {
     namespace: StorageNamespace,
-    domain: String,
+    domain: CompactStr,
     chips: Option<SchemefulSite>,
 }
 
@@ -209,12 +210,12 @@ pub struct TlsSessionNamespace {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TlsSessionPartition {
     scope: TlsSessionNamespace,
-    host: String,
+    host: CompactStr,
     port: u16,
 }
 
 pub fn tls_session_partition(namespace: &TlsSessionNamespace, host: &str, port: u16) -> TlsSessionPartition {
-    TlsSessionPartition { scope: namespace.clone(), host: host.to_ascii_lowercase(), port }
+    TlsSessionPartition { scope: namespace.clone(), host: host.chars().map(|c| c.to_ascii_lowercase()).collect(), port }
 }
 
 impl StorageNamespace {
@@ -239,8 +240,8 @@ impl StorageNamespace {
         }
         let (scheme, site) = cookie_site(top_site)?;
         let (_, domain) = cookie_site(request_origin)?;
-        let chips = partitioned_chips.then(|| SchemefulSite(format!("{scheme}://{site}")));
-        Some(CookiePartition { namespace: self, domain: domain.to_owned(), chips })
+        let chips = partitioned_chips.then(|| SchemefulSite(format_args!("{scheme}://{site}").into()));
+        Some(CookiePartition { namespace: self, domain: domain.into(), chips })
     }
 
     pub fn http_cache_partition(self, top_site: &Origin, frame_site: &Origin, request_origin: &Origin,

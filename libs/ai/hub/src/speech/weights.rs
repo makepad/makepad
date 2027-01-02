@@ -16,6 +16,11 @@ pub const WHISPER_MODEL_ENV: &str = "MAKEPAD_VOICE_MODEL";
 /// `stt.whisper` pipe serves.
 pub const WHISPER_MODEL_ID: &str = "whisper-large-v3-turbo";
 
+pub const MOONSHINE_MODEL_ENV: &str = "MAKEPAD_MOONSHINE_MODEL";
+/// The registry id of the Moonshine model (`stt.moonshine-tiny`), and its
+/// directory under `stt/`.
+pub const MOONSHINE_MODEL_ID: &str = "moonshine-tiny";
+
 pub const KOKORO_MODEL_FILE: &str = "kokoro-v1_0.mktts";
 /// The Kokoro v1.1-zh model (100 Mandarin voices, 3 English), next to the v1.0 one.
 pub const KOKORO_ZH_MODEL_FILE: &str = "kokoro-v1_1-zh.mktts";
@@ -33,6 +38,19 @@ pub const KOKORO_VOICE_NAMES: &[&str] = &[
     "am_michael", "am_onyx", "am_puck", "am_santa", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
     "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
 ];
+
+/// Whether an id names a Kokoro voice pack, of any language and model version, installed or
+/// not: `bm_fable`, `zf_001`, or any `*.mkvoice`. To another engine such a name says nothing.
+pub fn is_kokoro_voice_id(id: &str) -> bool {
+    if id.ends_with(".mkvoice") {
+        return true;
+    }
+    let [language, gender, b'_', name @ ..] = id.as_bytes() else { return false };
+    b"abefhijpz".contains(language)
+        && b"fm".contains(gender)
+        && !name.is_empty()
+        && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
 
 fn candidates(env: &str, name: &str, sub: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -56,6 +74,15 @@ fn first_file(paths: Vec<PathBuf>) -> Option<PathBuf> {
 /// The Whisper weights, if this machine has them.
 pub fn whisper_model_path() -> Option<PathBuf> {
     first_file(candidates(WHISPER_MODEL_ENV, WHISPER_MODEL_FILE, "stt"))
+}
+
+/// The Moonshine model directory, if this machine has all its files.
+#[cfg(feature = "stt")]
+pub fn moonshine_model_dir() -> Option<PathBuf> {
+    use makepad_ai_speech::moonshine::MOONSHINE_FILES;
+    candidates(MOONSHINE_MODEL_ENV, MOONSHINE_MODEL_ID, "stt")
+        .into_iter()
+        .find(|dir| MOONSHINE_FILES.iter().all(|name| dir.join(name).is_file()))
 }
 
 /// The Kokoro weights, if this machine has them.
@@ -145,6 +172,15 @@ pub fn kokoro_voice(name: &str) -> Voice {
         Some('a') => "en-US",
         Some('b') => "en-GB",
         Some('z') => "zh-CN",
+        // Any other first letter says something only in a pack's usual name.
+        Some(other) if is_kokoro_voice_id(stem) => match other {
+            'e' => "es-ES",
+            'f' => "fr-FR",
+            'h' => "hi-IN",
+            'i' => "it-IT",
+            'j' => "ja-JP",
+            _ => "pt-BR",
+        },
         _ => "en",
     };
     let gender = match gender {
@@ -240,6 +276,22 @@ mod tests {
         assert_eq!(v.gender, VoiceGender::Male);
         let v = kokoro_voice("af_heart.mkvoice");
         assert_eq!((v.id.as_str(), v.language.as_str(), v.gender), ("af_heart", "en-US", VoiceGender::Female));
+    }
+
+    #[test]
+    fn every_kokoro_pack_is_known_by_its_name_and_no_system_voice_is() {
+        for id in KOKORO_VOICE_NAMES.iter().copied().chain([
+            "bm_fable.mkvoice", "af_maple", "bf_vale", "zf_xiaobei", "zm_009", "jf_gongitsune", "ef_dora", "ff_siwis", "hf_alpha", "if_sara", "pm_alex", "mine.mkvoice",
+        ]) {
+            assert!(is_kokoro_voice_id(id), "{id}");
+        }
+        for id in [
+            "", "af_", "af", "xf_heart", "ax_heart", "AF_heart", "af_Heart", "af-heart", "com.apple.voice.compact.en-US.Samantha", "en-us", "en-us-x-sfg-local",
+            "English_(America)", r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_ZiraM",
+        ] {
+            assert!(!is_kokoro_voice_id(id), "{id}");
+        }
+        assert_eq!(["ef_dora", "jm_kumo", "pf_dora", "eric"].map(|id| kokoro_voice(id).language), ["es-ES", "ja-JP", "pt-BR", "en"]);
     }
 
     #[test]

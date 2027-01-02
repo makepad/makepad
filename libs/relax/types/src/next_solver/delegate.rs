@@ -3,7 +3,46 @@ use super::*;
 use crate::infer::fresh_args::ArgFolder;
 use crate::program::Program;
 use crate::tcx::Tcx;
-use crate::types::{TyKind, RegionArgsId};
+use crate::types::{List, TyKind, RegionArgsId};
+
+impl crate::types::variance::GenericIndices {
+    /// Expand the compact arguments directly into declaration order. The
+    /// lifetime slots need no separate region list when they are all erased.
+    pub(crate) fn args_with_erased_regions(&self, tys: &crate::types::Types, compact: &[TyId]) -> Vec<GenericArg> {
+        assert_eq!(compact.len(), self.types_consts.len());
+        let mut args = vec![GenericArg::Lifetime(crate::types::RegionId::ERASED); compact.len() + self.lifetimes.len()];
+        self.place_types_consts(tys, compact, &mut args);
+        args
+    }
+
+    /// `args_with_erased_regions`, interned.
+    pub(crate) fn intern_args_with_erased_regions(&self, tys: &crate::types::Types, compact: &[TyId]) -> List<GenericArg> {
+        assert_eq!(compact.len(), self.types_consts.len());
+        intern_args(tys, compact.len() + self.lifetimes.len(), |args| self.place_types_consts(tys, compact, args))
+    }
+
+    fn place_types_consts(&self, tys: &crate::types::Types, compact: &[TyId], args: &mut [GenericArg]) {
+        for (&full, &ty) in self.types_consts.iter().zip(compact) {
+            args[full as usize] = match tys.kind(ty) {
+                TyKind::Const(ct) => GenericArg::Const(*ct),
+                _ => GenericArg::Type(ty),
+            };
+        }
+    }
+}
+
+/// Interns `len` arguments, erased lifetimes but for what `fill` writes. Lists of up to 16 are
+/// built on the stack.
+pub(super) fn intern_args(tys: &crate::types::Types, len: usize, fill: impl FnOnce(&mut [GenericArg])) -> List<GenericArg> {
+    const ERASED: GenericArg = GenericArg::Lifetime(crate::types::RegionId::ERASED);
+    let (mut short, mut long) = ([ERASED; 16], Vec::new());
+    let args = match short.get_mut(..len) {
+        Some(args) => args,
+        None => { long.resize(len, ERASED); &mut long[..] }
+    };
+    fill(args);
+    tys.mk_list(args)
+}
 
 impl Tcx {
     pub fn complete_args(&self, prog: &Program, def: DefId, compact: &[TyId], regions: RegionArgsId) -> Vec<GenericArg> {
@@ -11,15 +50,9 @@ impl Tcx {
         let regions = self.tys.region_args(regions);
         assert_eq!(compact.len(), indices.types_consts.len(), "generic type/const slots for {}", prog.def_path(def));
         assert_eq!(regions.len(), indices.lifetimes.len(), "generic lifetime slots for {}", prog.def_path(def));
-        let mut args = vec![GenericArg::Lifetime(crate::types::RegionId::ERASED); compact.len() + regions.len()];
+        let mut args = indices.args_with_erased_regions(&self.tys, compact);
         for (&full, &region) in indices.lifetimes.iter().zip(regions.iter()) {
             args[full as usize] = GenericArg::Lifetime(region);
-        }
-        for (&full, &ty) in indices.types_consts.iter().zip(compact) {
-            args[full as usize] = match self.tys.kind(ty) {
-                TyKind::Const(ct) => GenericArg::Const(*ct),
-                _ => GenericArg::Type(ty),
-            };
         }
         args
     }

@@ -159,6 +159,19 @@ fn offscreen_contexts_have_their_own_interface() {
 }
 
 #[test]
+fn canvas_idl_overloads_and_context_handlers() {
+    let source = "const canvas = new OffscreenCanvas(2, 2), ctx = canvas.getContext('2d'), events = [];
+        canvas.oncontextlost = canvas.oncontextrestored = e => events.push(e.type);
+        canvas.dispatchEvent(new Event('contextlost')); canvas.dispatchEvent(new Event('contextrestored'));
+        ctx.setTransform({e: 2});
+        [events.join(), ctx.isContextLost(), name(() => ctx.isContextLost.call({})),
+         ctx.setTransform.length, ctx.getTransform().e, ctx.createImageData.length,
+         ImageData.prototype.propertyIsEnumerable('constructor'), Path2D.prototype.arc.length,
+         Path2D.prototype.propertyIsEnumerable('arc'), name(() => Path2D.prototype.arc.call({}, NaN, 0, 0, 0, 0))].join('|')";
+    assert_eq!(eval(source), "contextlost,contextrestored|false|TypeError|0|2|1|false|5|true|TypeError");
+}
+
+#[test]
 fn image_data_arguments_are_checked() {
     let source = "const c = make();
         [name(() => c.getImageData(Infinity, 0, 1, 1)), name(() => c.getImageData(0, 0, 0, 1)),

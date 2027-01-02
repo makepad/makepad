@@ -774,7 +774,7 @@ fn bound_mentions(bound: &super::super::region_infer::VerifyBound, local: &impl 
         VerifyBound::IfEq { ty, bound } => mentions(*ty) || region(*bound),
         VerifyBound::IsEmpty => false,
         VerifyBound::OutlivedBy(v) => local(*v),
-        VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.iter().any(|b| bound_mentions(b, local, region, mentions)),
+        VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.any(|b| bound_mentions(b, local, region, mentions)),
     }
 }
 

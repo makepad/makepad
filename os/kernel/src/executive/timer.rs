@@ -8,14 +8,15 @@
 //! programmed one reprograms the hardware at once; an idle queue programs nothing.
 //!
 //! The one-shot hooks: x86_64 reloads the calibrated local APIC timer in one-shot mode; the
-//! arm64 virtual board writes the generic timer's absolute compare value (`CNTV_CVAL_EL0`, the
-//! guest's timer). Late expiries and clock regressions are counted per core, readable from any
-//! core ([`stats`]), and each one writes a flight record.
+//! arm64 GIC boards write the generic timer, the virtual one its absolute compare value
+//! (`CNTV_CVAL_EL0`, the guest's timer). Late expiries and clock regressions are counted per
+//! core, readable from any core ([`stats`]), and each one writes a flight record.
 
 use crate::arch::CurrentArch;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use makepad_os_core::drv::irq::RouteId;
+use makepad_os_core::drv::resources::Generation;
 use makepad_os_core::flight_format::event_tag;
 use makepad_os_core::flight_ring::FlightEvent;
 use makepad_os_core::hal::Arch;
@@ -35,17 +36,27 @@ const FLIGHT_CLOCK_REGRESSION: u16 = 2;
 /// What an expiry does. Encoded into the queue's payload word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Unmask a device line the storm governor throttled.
-    IrqUnthrottle(RouteId),
+    /// Unmask a device line the storm governor throttled, if its route still belongs to
+    /// `generation` ([`event_generation`]).
+    IrqUnthrottle { route: RouteId, generation: u64 },
     /// The boot self-test's probe.
     #[cfg(feature = "selftest")]
     Probe(u32),
 }
 
+/// The part of a device generation an event keeps: 40 bits beside the 16-bit route.
+pub const fn event_generation(generation: Generation) -> u64 {
+    generation.0 & ((1 << 40) - 1)
+}
+
 impl Event {
+    pub const fn unthrottle(route: RouteId, generation: Generation) -> Self {
+        Self::IrqUnthrottle { route, generation: event_generation(generation) }
+    }
+
     const fn encode(self) -> u64 {
         match self {
-            Self::IrqUnthrottle(route) => 1 << 56 | route.0 as u64,
+            Self::IrqUnthrottle { route, generation } => 1 << 56 | generation << 16 | route.0 as u64,
             #[cfg(feature = "selftest")]
             Self::Probe(n) => 2 << 56 | n as u64,
         }
@@ -53,7 +64,7 @@ impl Event {
 
     const fn decode(payload: u64) -> Option<Self> {
         match payload >> 56 {
-            1 => Some(Self::IrqUnthrottle(RouteId(payload as u16))),
+            1 => Some(Self::IrqUnthrottle { route: RouteId(payload as u16), generation: payload >> 16 & ((1 << 40) - 1) }),
             #[cfg(feature = "selftest")]
             2 => Some(Self::Probe(payload as u32)),
             _ => None,
@@ -134,7 +145,7 @@ pub fn expire(now_ns: u64) {
             crate::drv::record_event(FlightEvent { tsc_ns: now_ns, tag, arg0: expired.lateness_ns, arg1: expired.deadline_ns });
         }
         match Event::decode(expired.payload) {
-            Some(Event::IrqUnthrottle(route)) => crate::drv::irq::on_unthrottle(route),
+            Some(Event::IrqUnthrottle { route, generation }) => crate::drv::irq::on_unthrottle(route, generation),
             #[cfg(feature = "selftest")]
             Some(Event::Probe(n)) => PROBE_FIRED.store(u64::from(n), Ordering::Release),
             None => {}
@@ -165,6 +176,7 @@ pub fn fold(sched_deadline_ns: u64, now_ns: u64) -> u64 {
 }
 
 /// Expiries, late ones and clock regressions over every core, and the worst lateness seen.
+#[cfg(any(target_arch = "x86_64", feature = "board-virt"))]
 pub fn stats() -> TimerStats {
     let mut total = TimerStats::default();
     for core in &CORES {

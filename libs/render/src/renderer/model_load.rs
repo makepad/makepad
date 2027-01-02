@@ -84,8 +84,12 @@ impl Renderer {
     /// installed, the textures this renderer's models hold that dropped their CPU chain on an
     /// earlier device are remade from their stored forms ([`crate::texture_restore`]); finished
     /// remakes land, and frames keep coming while they run. The baked lighting went with the old
-    /// device's targets: the world bakes again, as on its first draw.
-    pub(super) fn restore_textures(&mut self, cx: &mut Cx) {
+    /// device's targets: the world bakes again, as on its first draw. Recipe textures
+    /// ([`super::prepared::recipes`]) move on here too, in passes below the scene's.
+    pub(super) fn restore_textures(&mut self, cx: &mut CxDraw) {
+        if super::prepared::recipes::draw(cx) {
+            self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let generation = cx.gpu_device_generation();
@@ -103,8 +107,6 @@ impl Renderer {
                 cx.redraw_all();
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = cx;
     }
 
     /// Load a stock prop onto the GPU under `id`, idempotent. `png` is the
@@ -299,13 +301,13 @@ impl Renderer {
         let lods=prepared.lods.into_iter().map(|(distance,model)|(distance,self.upload_static_preview_levels(cx,model))).collect();
         UploadedStaticPreview{lods,ordinary_shadow_bounds:None,morph,ao,sdf,bake_geometry,lm_source:prepared.lm_source,emitters:prepared.emitters,geometry,texture,detail,detail_scale,material,wants_pbr,
             prelit:prepared.prelit,triangles:prepared.mesh_indices.len()/3,min:prepared.min,max:prepared.max,stand_in,
-            authored_collisions:prepared.authored_collisions,collider_parts:prepared.collider_parts,occluder_parts:prepared.occluder_parts,positions:prepared.positions,indices:prepared.mesh_indices,
+            authored_collisions:prepared.authored_collisions,collider_parts:prepared.collider_parts,occluder_parts:prepared.occluder_parts,occluders:prepared.occluders,positions:prepared.positions,indices:prepared.mesh_indices,
             extra_draws,anim_parts,driven_parts,sky,liquids:prepared.liquids}
     }
     pub(super) fn uploaded_static_model(uploaded:UploadedStaticPreview)->LoadedModel {
         LoadedModel{lods:uploaded.lods.into_iter().map(|(distance,model)|(distance,Self::uploaded_static_model(model))).collect(),morph:uploaded.morph,prepared_sdf:Some(uploaded.sdf),emitters:uploaded.emitters,geometry:uploaded.geometry,texture:uploaded.texture,detail:uploaded.detail,detail_scale:uploaded.detail_scale,
             extra_draws:uploaded.extra_draws,material:uploaded.material,wants_pbr:uploaded.wants_pbr,prelit:uploaded.prelit,triangles:uploaded.triangles,
-            min:uploaded.min,max:uploaded.max,stand_in:uploaded.stand_in,authored_collisions:uploaded.authored_collisions,collider_parts:uploaded.collider_parts,occluder_parts:uploaded.occluder_parts,
+            min:uploaded.min,max:uploaded.max,stand_in:uploaded.stand_in,authored_collisions:uploaded.authored_collisions,collider_parts:uploaded.collider_parts,occluder_parts:uploaded.occluder_parts,occluders:uploaded.occluders,
             anim_parts:uploaded.anim_parts,driven_parts:uploaded.driven_parts,sky:uploaded.sky,liquids:uploaded.liquids,mesh_positions:uploaded.positions,mesh_indices:uploaded.indices,
             ordinary_shadow_bounds:uploaded.ordinary_shadow_bounds,lm_source:uploaded.lm_source,bake_geometry:uploaded.bake_geometry}
     }
@@ -914,6 +916,7 @@ impl Renderer {
                 authored_collisions: Default::default(),
                 collider_parts: super::prepared::Colliders::from_mesh(mesh_positions.clone(), mesh_indices.clone(), min, max, occluder_parts.clone()),
                 occluder_parts,
+                occluders: Default::default(),
                 anim_parts,
                 driven_parts,
                 sky,

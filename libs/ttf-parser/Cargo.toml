@@ -27,6 +27,9 @@ categories = ["parser-implementations"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/RazrFalcon/ttf-parser"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [features]
 apple-layout = []
 default = [

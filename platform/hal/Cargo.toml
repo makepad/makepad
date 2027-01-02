@@ -35,6 +35,8 @@ fxhash = { path = "../../libs/fxhash", version = "0.2.1" }
 # window_controls.rs: the hosted window state a WM and its apps exchange (every platform builds
 # it), and the WM-hosted shell's hub protocol frames (backend/linux/wm.rs)
 makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
+# the Vulkan and GL backends' short per-pass and per-draw lists
+smallvec = { version = "1.15", path = "../../libs/smallvec" }
 # media.rs: every backend's audio entry slot (the device thread never locks)
 makepad-lock-free = { path = "../../libs/lock_free", version = "0.1.0" }
 

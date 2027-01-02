@@ -8,12 +8,12 @@
 //! are charged to the origin's VRAM quota and evicted when unused.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use makepad_hal::types::{buffer_kind, format, usage, HalSamplerDesc, Id as HalId, TextureCopyParams};
 use makepad_web_types::{
-    GpuAddressMode, GpuFilterMode, GpuBufferId, GpuBufferUsage, GpuError, GpuLimits, GpuResourceBinding, GpuSamplerDesc,
+    FastMap, FastSet, GpuAddressMode, GpuFilterMode, GpuBufferId, GpuBufferUsage, GpuError, GpuLimits, GpuResourceBinding, GpuSamplerDesc,
     GpuTextureDimension, GpuTextureId, GpuTextureUsage, GpuTextureViewDimension,
 };
 
@@ -84,52 +84,82 @@ pub enum Refresh {
 /// The views of one pass. A view of a buffer the GPU may write (storage usage) is copied
 /// once per pass (per compute segment); others when their buffer's generation moved. A
 /// render pass refreshes views at once; a compute pass defers refreshes to their segment.
-pub struct PassViews<'a> {
-    pub(crate) charge: &'a ViewCharge,
-    refreshed: HashSet<HalId>,
+///
+/// A device keeps one and starts it again for each pass, so a pass reuses the tables' storage.
+pub struct PassViews {
+    pub(crate) charge: ViewCharge,
+    refreshed: FastSet<HalId>,
     images: Vec<(HalId, u64)>,
-    volumes: HashMap<(GpuTextureId, u32), HalId>,
-    sampled: HashMap<(GpuTextureId, u32, u32, [u32; 2], u16, u32), HalId>,
-    refreshed_images: HashSet<HalId>,
-    pub(crate) written_images: HashSet<HalId>,
+    volumes: FastMap<(GpuTextureId, u32), HalId>,
+    sampled: FastMap<(GpuTextureId, u32, u32, [u32; 2], u16, u32), HalId>,
+    refreshed_images: FastSet<HalId>,
+    pub(crate) written_images: FastSet<HalId>,
     /// Views bound during the pass: never evicted while it runs.
-    used: HashSet<HalId>,
+    used: FastSet<HalId>,
     /// Writable views whose copy-back the current segment queued.
-    queued: HashSet<HalId>,
+    queued: FastSet<HalId>,
     /// Buffers the current segment's dispatches write in place.
-    written: HashSet<HalId>,
+    written: FastSet<HalId>,
     pub copy_backs: Vec<CopyBack>,
-    refreshes: Option<Vec<Refresh>>,
+    /// Whether refreshes wait in `refreshes` for their segment (a compute pass).
+    deferred: bool,
+    refreshes: Vec<Refresh>,
 }
 
-impl<'a> PassViews<'a> {
-    /// Views of a render pass.
-    pub fn immediate(charge: &'a ViewCharge) -> Self {
+impl PassViews {
+    pub fn new(charge: ViewCharge) -> Self {
         Self {
             charge,
-            refreshed: HashSet::new(),
+            refreshed: FastSet::default(),
             images: Vec::new(),
-            volumes: HashMap::new(),
-            sampled: HashMap::new(),
-            refreshed_images: HashSet::new(),
-            written_images: HashSet::new(),
-            used: HashSet::new(),
-            queued: HashSet::new(),
-            written: HashSet::new(),
+            volumes: FastMap::default(),
+            sampled: FastMap::default(),
+            refreshed_images: FastSet::default(),
+            written_images: FastSet::default(),
+            used: FastSet::default(),
+            queued: FastSet::default(),
+            written: FastSet::default(),
             copy_backs: Vec::new(),
-            refreshes: None,
+            deferred: false,
+            refreshes: Vec::new(),
         }
+    }
+
+    /// Starts a render pass.
+    pub fn begin_immediate(&mut self) {
+        self.begin(false);
+    }
+
+    /// Starts a compute pass, whose refreshes run with their segment.
+    pub fn begin_deferred(&mut self) {
+        self.begin(true);
+    }
+
+    /// Forgets the last pass, also one that failed half-way. Its images are gone already
+    /// ([`release`](Self::release)).
+    fn begin(&mut self, deferred: bool) {
+        debug_assert!(self.images.is_empty(), "the last pass was not released");
+        self.clear_segment();
+        self.volumes.clear();
+        self.sampled.clear();
+        self.used.clear();
+        self.copy_backs.clear();
+        self.refreshes.clear();
+        self.deferred = deferred;
+    }
+
+    fn clear_segment(&mut self) {
+        self.refreshed.clear();
+        self.refreshed_images.clear();
+        self.written_images.clear();
+        self.queued.clear();
+        self.written.clear();
     }
 
     /// The render pass's copy-backs, split into plain copies and per-buffer merges (see
     /// [`plan_copy_backs`]).
     pub fn take_copy_backs(&mut self) -> (Vec<CopyBack>, Vec<(HalId, u64, u64, Vec<CopyBack>)>) {
         plan_copy_backs(std::mem::take(&mut self.copy_backs), &self.written)
-    }
-
-    /// Views of a compute pass, whose refreshes run with their segment.
-    pub fn deferred(charge: &'a ViewCharge) -> Self {
-        Self { refreshes: Some(Vec::new()), ..Self::immediate(charge) }
     }
 
     /// Whether a dispatch binding `kbufs` must start a new segment: it reads or writes a
@@ -164,13 +194,8 @@ impl<'a> PassViews<'a> {
     /// Ends a compute segment: its deferred refreshes and copy-backs, after which every view
     /// is refreshed again before it is read.
     pub fn end_segment(&mut self) -> (Vec<Refresh>, Vec<CopyBack>) {
-        self.refreshed.clear();
-        self.refreshed_images.clear();
-        self.written_images.clear();
-        self.queued.clear();
-        self.written.clear();
-        let refreshes = self.refreshes.as_mut().map(std::mem::take).unwrap_or_default();
-        (refreshes, std::mem::take(&mut self.copy_backs))
+        self.clear_segment();
+        (std::mem::take(&mut self.refreshes), std::mem::take(&mut self.copy_backs))
     }
 }
 
@@ -332,7 +357,7 @@ fn new_view(session: &mut HalSession, e: &mut BufferEntry, views: &PassViews, le
     if e.views.len() >= MAX_CACHED_VIEWS {
         evict_unused(session, e, views);
     }
-    let c = views.charge;
+    let c = &views.charge;
     if c.quota.reserve_vram_only(&c.origin, padded, c.limits).is_err() {
         evict_unused(session, e, views);
         c.quota.reserve_vram_only(&c.origin, padded, c.limits)?;
@@ -361,17 +386,24 @@ pub fn buffer_view(
 ) -> BindingResult<(HalId, u64)> {
     let e = buffers.get_mut(&id).ok_or_else(|| GpuError::Validation("unknown buffer in bindings".into()))?;
     let len = bound_len(e, offset, size)?;
+    let gpu_written = e.usage.contains(GpuBufferUsage::STORAGE) || e.cpu_shadow.is_none();
+    // AGX packs uniform blocks on the CPU, where it keeps no storage buffer.
+    let serves = kind != buffer_kind::UNIFORM || !session.is_agx() || !e.usage.contains(GpuBufferUsage::STORAGE);
+    let in_place = serves && binds_in_place(e, offset, len, kind);
+    // Without buffer copies a view takes its bytes from the CPU shadow, and nothing takes them back.
+    if session.is_agx() && !in_place && (writable || gpu_written || !e.shadow_valid) {
+        return Err(crate::agx::no_copies());
+    }
     if writable {
         // The shader writes the buffer: its CPU shadow is stale until read back.
         e.mark_gpu_written();
     }
-    if binds_in_place(e, offset, len, kind) {
+    if in_place {
         if writable {
             views.written.insert(e.hal_id);
         }
         return Ok((e.hal_id, len));
     }
-    let gpu_written = e.usage.contains(GpuBufferUsage::STORAGE) || e.cpu_shadow.is_none();
     let key = (offset, len, kind);
     let (view, copied_gen) = match e.views.get(&key) {
         Some(&(v, gen)) => (v, Some(gen)),
@@ -381,7 +413,7 @@ pub fn buffer_view(
     let stale = if gpu_written { views.refreshed.insert(view) } else { copied_gen != Some(e.generation) };
     if stale {
         let range = offset as usize..(offset + len) as usize;
-        match (&e.cpu_shadow, &mut views.refreshes) {
+        match (&e.cpu_shadow, views.deferred.then_some(&mut views.refreshes)) {
             (Some(sh), None) if !gpu_written && e.shadow_valid => session.update_buffer(view, 0, &sh[range]),
             (Some(sh), Some(q)) if !gpu_written && e.shadow_valid => q.push(Refresh::Upload(view, sh[range].to_vec())),
             (_, None) => session.copy_buffer(e.hal_id, view, offset, 0, len),
@@ -410,7 +442,10 @@ pub struct MergeBack {
 /// [`merge_view_writes`]): a full copy of one view would restore stale bytes over what another
 /// view, or the buffer itself, received. Returns the plain copies and, per merged buffer, its
 /// views and the range they cover.
-pub fn plan_copy_backs(backs: Vec<CopyBack>, written: &HashSet<HalId>) -> (Vec<CopyBack>, Vec<(HalId, u64, u64, Vec<CopyBack>)>) {
+pub fn plan_copy_backs<S: std::hash::BuildHasher>(
+    backs: Vec<CopyBack>,
+    written: &std::collections::HashSet<HalId, S>,
+) -> (Vec<CopyBack>, Vec<(HalId, u64, u64, Vec<CopyBack>)>) {
     let mut by_dst: Vec<(HalId, Vec<CopyBack>)> = Vec::new();
     for c in backs {
         match by_dst.iter_mut().find(|(d, _)| *d == c.dst) {
@@ -563,6 +598,10 @@ pub fn render_binds<'cmd>(
         if b.is_none() && layout.strict {
             return Err(unbound("texture", *key));
         }
+        if let (true, Some(GpuResourceBinding::Texture { texture, base_mip, .. })) = (session.is_agx(), b) {
+            let t = textures.get(texture).ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
+            crate::agx::check_sampled(&t.desc, *base_mip)?;
+        }
         if is_webgl && session.info().dialect == makepad_hal::types::dialect::SPIRV {
             if let Some(GpuResourceBinding::Texture { texture, base_mip, .. }) = b {
                 let t = textures.get(texture).ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
@@ -644,7 +683,8 @@ fn webgl_draw_binding_ranges_follow_each_set() {
     let host = HalHost::new(HalBackendMode::Auto);
     let mut session = host.open_session().unwrap();
     let charge = ViewCharge { quota: QuotaTracker::new(), origin: String::new(), limits: GpuLimits::DEFAULT };
-    let mut views = PassViews::immediate(&charge);
+    let mut views = PassViews::new(charge);
+    views.begin_immediate();
     let mut buffers = HashMap::new();
     let id = GpuTextureId(1);
     let hal_id = HalId::new(1, 1);
@@ -659,7 +699,8 @@ fn webgl_draw_binding_ranges_follow_each_set() {
             base_mip, mip_count: 2 - base_mip, base_layer: 0, layer_count: 1,
         },
     ];
-    let sets = [bindings(5, 0), bindings(9, 1)];
+    // The second level, where the GPU has one.
+    let sets = [bindings(5, 0), bindings(9, u32::from(!session.is_agx()))];
     let start = std::time::Instant::now();
     for _ in 0..128 {
         let mut pass = PassBindings::default();
@@ -741,7 +782,7 @@ pub fn kernel_buffers(layout: Option<&ComputeBindLayout>, bindings: &[GpuResourc
         .collect()
 }
 
-impl PassViews<'_> {
+impl PassViews {
     /// A HAL descriptor can select mip levels on some backends but not a
     /// range of layers or a different sRGB encoding. Reuse an exact
     /// image for such views and copy its bytes once per read segment.
@@ -779,6 +820,7 @@ impl PassViews<'_> {
         {
             return Ok(None);
         }
+        if session.is_agx() { return Err(crate::agx::no_copies()); }
         if dimension == GpuTextureViewDimension::D2 && layer_count != 1 || layer_count == 0 || mip_count == 0
             || dimension == GpuTextureViewDimension::Cube && layer_count != 6
             || !volume && base_layer.checked_add(layer_count).is_none_or(|end| end > t.desc.depth_or_array_layers)
@@ -827,8 +869,8 @@ impl PassViews<'_> {
                         src_mip: base_mip + mip, src_layer: base_layer + layer, src_origin: [0; 3],
                         dst_mip: mip, dst_layer: layer, dst_origin: [0; 3], extent: [w, h, depth],
                     };
-                    if let Some(refreshes) = &mut self.refreshes {
-                        refreshes.push(Refresh::Texture { src: t.hal_id, dst: id, params });
+                    if self.deferred {
+                        self.refreshes.push(Refresh::Texture { src: t.hal_id, dst: id, params });
                     } else {
                         session.copy_texture(t.hal_id, id, params);
                     }
@@ -843,15 +885,17 @@ impl PassViews<'_> {
             let layers = if flags & usage::VOLUME != 0 { (layers >> m).max(1) } else { layers };
             format::level_bytes(format, (w >> m).max(1), (h >> m).max(1)) * u64::from(layers)
         }).sum();
-        let c = self.charge;
+        let c = &self.charge;
         c.quota.reserve_texture(&c.origin, bytes, c.limits)?;
         let id = session.create_texture(usage::SAMPLED | usage::NO_AUTO_MIPS | flags, format, w, h, layers, levels);
         self.images.push((id, bytes));
         Ok(id)
     }
 
-    pub fn release(self, session: &mut HalSession) {
-        for (id, bytes) in self.images {
+    /// Ends the pass: its images go back to the session and the quota.
+    pub fn release(&mut self, session: &mut HalSession) {
+        self.refreshes.clear();
+        for (id, bytes) in self.images.drain(..) {
             session.destroy_texture(id);
             self.charge.quota.release_texture(&self.charge.origin, bytes);
         }
@@ -907,7 +951,9 @@ fn sampled_slices_refresh_per_segment_and_release_their_quota() {
         quota: QuotaTracker::new(), origin: String::new(),
         limits: GpuLimits { max_vram_bytes_per_origin: 80, ..GpuLimits::DEFAULT },
     };
-    let mut views = PassViews::deferred(&charge);
+    let quota = charge.quota.clone();
+    let mut views = PassViews::new(charge);
+    views.begin_deferred();
     let texture = GpuTextureId(1);
     let source = session.create_texture(usage::SAMPLED | usage::ARRAY, format::RGBA8, 8, 8, 3, 3);
     let textures = HashMap::from([(texture, TextureEntry::new(source, format::RGBA8, GpuTextureDesc {
@@ -931,9 +977,19 @@ fn sampled_slices_refresh_per_segment_and_release_their_quota() {
         }
     }
     assert!(matches!(views.sampled_image(&mut session, &textures, &binding(1), false), Err(GpuError::QuotaExceeded(_))));
-    assert_eq!(charge.quota.stats_snapshot("").total_vram_bytes, 80);
+    assert_eq!(quota.stats_snapshot("").total_vram_bytes, 80);
     views.release(&mut session);
-    assert_eq!(charge.quota.stats_snapshot("").total_vram_bytes, 0);
+    assert_eq!(quota.stats_snapshot("").total_vram_bytes, 0);
+    // The next pass starts without the last one's images, its queued refreshes or its quota.
+    views.begin_deferred();
+    let next = views.sampled_image(&mut session, &textures, &binding(2), false).unwrap().unwrap();
+    assert_ne!(next, id);
+    assert_eq!(views.end_segment().0.len(), 2);
+    views.sampled_image(&mut session, &textures, &binding(2), false).unwrap();
+    views.release(&mut session);
+    views.begin_immediate();
+    assert!(views.end_segment().0.is_empty());
+    assert_eq!(quota.stats_snapshot("").total_vram_bytes, 0);
     session.destroy_texture(source);
 }
 

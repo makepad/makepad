@@ -550,3 +550,24 @@ fn mp4_mse_reads_flac_with_a_frame_ready_stream_header() {
     assert_eq!(flac.header[21] & 0x0f, 0, "the total sample count is cleared");
     assert!(flac.header[22..].iter().all(|&b| b == 0), "so is the rest of it and the MD5");
 }
+
+#[test]
+fn mp4_mse_boxes_between_moof_and_mdat_count_in_the_sample_offsets() {
+    let init = [ftyp_dash(), mse_moov(&[(1, mse_trak(1, b"vide", 90_000, 640, 360, avc1()), 3000, 0, 0)], 60_000)].concat();
+    let between = [bx(b"free", &[0; 5]), bx(b"uuid", &[7; 24])].concat();
+    let samples: &[(u32, u32, i32, &[u8])] = &[(3000, 0x0200_0000, 0, b"KEY"), (3000, 0x0101_0000, 0, b"DELTA")];
+    let mut moof = build_fragment(1, 0, samples);
+    let mdat = moof.split_off(moof.len() - 16);
+    // The offset counts from the start of the moof, so it grows with the boxes.
+    let at = moof.windows(4).position(|w| w == b"trun").unwrap() + 12;
+    let offset = u32::from_be_bytes(moof[at..at + 4].try_into().unwrap()) + between.len() as u32;
+    moof[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+    let fragment = [moof, between, mdat].concat();
+    for step in [fragment.len(), 7] {
+        let mut parser = MseMp4Parser::new();
+        parser.push(&init).unwrap();
+        let events: Vec<_> = fragment.chunks(step).flat_map(|c| parser.push(c).unwrap()).collect();
+        let [MseParseEvent::Samples(read)] = &events[..] else { panic!("{events:?}") };
+        assert_eq!(read.iter().map(|s| &s.bytes[..]).collect::<Vec<_>>(), [&b"KEY"[..], b"DELTA"]);
+    }
+}

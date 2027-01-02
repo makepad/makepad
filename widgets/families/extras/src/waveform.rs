@@ -2090,7 +2090,7 @@ impl Widget for Waveform {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_playhead) {
+        if method == id!(set_playhead) {
             if let Some(args_obj) = args.as_object() {
                 let at = vm.vec_value_trap(args_obj, 0).as_f64();
                 if let Some(at) = at {
@@ -2099,10 +2099,10 @@ impl Widget for Waveform {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(playhead) {
+        if method == id!(playhead) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.playhead));
         }
-        if method == live_id!(duration) {
+        if method == id!(duration) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.duration));
         }
         ScriptAsyncResult::MethodNotFound

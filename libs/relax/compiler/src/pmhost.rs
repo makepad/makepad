@@ -1,13 +1,13 @@
 //! Proc-macro host: source-matched linked libraries run natively; other proc-macro crates
 //! are compiled by Relax itself, in process.
 //!
-//! The loader registers the crate graph (`register`). On the first derive call the host builds
+//! The loader registers the crate graph (`register`). Beside the program's load the host builds
 //! a separate "macro world": its own Program (std core/alloc/std, std's `proc_macro`,
 //! proc-macro crates and their dependencies), Tcx and JIT Unit. Private CodeDB replay
 //! builds just the requested producer's closure when no host already serves it. A call
 //! encodes the input tokens (pm.rs `encode`), calls `proc_macro::__relax::bridge` in the world
 //! with the macro fn's address, and decodes the output. Functions compile lazily on first call,
-//! like any Relax code; the world lives for the process (later calls reuse it).
+//! like any Relax code. The loader can retire the world once expansion finishes.
 //!
 //! Trust: the process's policy for third-party compile-time code (sandbox.rs `Policy`, chosen by
 //! the entry point):
@@ -32,11 +32,14 @@
 //! `script_confined`, sandbox/script.rs), and its output lines are held to its folders.
 //! Every call runs under the hang watchdog.
 
+use crate::cache::{Cache, Mode, pool_desktop::DesktopPool, pool_live, pool_publish::PoolPublisher, pool_runtime};
 use crate::macro_reg::{in_world, set_in_world, trace, Entry, REG, STATS};
 use crate::native_macros::Producers;
 use std::cell::Cell;
 use crate::pm::{Span, TokenStream};
 use crate::program::*;
+use relax_pool_wire::{recipe::AppKey, SourceFence, WireReader};
+use std::sync::Arc;
 
 thread_local! {
     static REPLAY: Cell<bool> = const { Cell::new(false) };
@@ -178,8 +181,18 @@ pub fn install() {
     crate::macro_reg::set_runner(&JIT_RUNNER);
 }
 
-/// Keep all expansions of one private collection on its worker. Reuse the
-/// registered runner and its sandbox policy, without replacing the registry.
+/// The sessions of the replays that parse on workers now (`ReplayScope::load`). Each is that
+/// load's own copy, so no other parse of the process carries it.
+static REPLAYS: relax_session::sync::Mutex<Vec<std::sync::Arc<crate::Session>>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// Whether a macro called with `sess` belongs to a replay: this thread's, or the load it parses for.
+fn replaying(sess: &std::sync::Arc<crate::Session>) -> bool {
+    REPLAY.with(Cell::get) || REPLAYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| std::sync::Arc::ptr_eq(s, sess))
+}
+
+/// One private collection of the sealed generation. Reuse the registered runner and its sandbox
+/// policy, without replacing the registry. What interns types stays on this thread: parallel impl
+/// heads race for the numbers, and a resumed front must repeat them.
 #[must_use]
 pub(crate) struct ReplayScope {
     producers: Producers,
@@ -198,6 +211,42 @@ impl ReplayScope {
         if self.producers.matches(&Producers::capture()) { return Ok(()); }
         Err("proc macro registration changed during replay".into())
     }
+
+    /// Until the guard drops, this thread's loads may use parse workers. Definitions and symbols are
+    /// numbered by the loader, in file order, whatever the workers finish first. The crates take the
+    /// guard's session: a macro call brings its crate's along, which tells the runner on any thread
+    /// that the call is this replay's. Not on the owner: a worker's expansion may wait for it.
+    pub(crate) fn load(&self, session: &std::sync::Arc<crate::Session>) -> ReplayLoad<'_> {
+        if crate::owner::is_owner() { return ReplayLoad { session: session.clone(), single: None, _scope: self }; }
+        let session = crate::zone_alloc::kept_with(|| {
+            let own = std::sync::Arc::new(crate::Session { options: session.options.clone(), runtime: session.runtime.clone() });
+            REPLAYS.lock().unwrap_or_else(|e| e.into_inner()).push(own.clone());
+            own
+        });
+        let single = self._single.0.map(|before| crate::preload::SINGLE.with(|s| s.replace(before)));
+        ReplayLoad { session, single, _scope: self }
+    }
+}
+
+/// See `ReplayScope::load`.
+#[must_use]
+pub(crate) struct ReplayLoad<'a> {
+    session: std::sync::Arc<crate::Session>,
+    /// None: on the owner, where nothing changes.
+    single: Option<bool>,
+    _scope: &'a ReplayScope,
+}
+
+impl ReplayLoad<'_> {
+    pub(crate) fn session(&self) -> &std::sync::Arc<crate::Session> { &self.session }
+}
+
+impl Drop for ReplayLoad<'_> {
+    fn drop(&mut self) {
+        let Some(single) = self.single else { return };
+        crate::preload::SINGLE.with(|s| s.set(single));
+        REPLAYS.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !std::sync::Arc::ptr_eq(s, &self.session));
+    }
 }
 
 impl Drop for ReplayScope {
@@ -205,12 +254,104 @@ impl Drop for ReplayScope {
 }
 
 
+/// A world has no application image. Only relocatable function records and
+/// their referenced data go through the checkout's normal generation commit.
+struct WorldPool {
+    publisher: Arc<PoolPublisher<DesktopPool>>,
+    key: AppKey,
+    source: SourceFence,
+}
+
+impl WorldPool {
+    fn open(u: &crate::jit::Unit, mode: Mode, pending: Option<crate::cache::PendingDigests>) -> Result<(Cache, Option<Self>), String> {
+        let root = crate::run::desktop_pool_root(&crate::dirs::workspace_dir(), mode == Mode::On).map_err(|e| e.to_string())?;
+        let mut cache = Cache::open_pool_from(crate::cache::OpenFrom::of(u), mode, pending)?;
+        let opts = &u.prog.session.options;
+        let mut key = pool_runtime::embedded_key("relax-proc-macro", opts);
+        let view = cache.pool_view();
+        let env = pool_live::store_env(view, pool_runtime::host_abi_flags(opts));
+        // Stores may borrow another app's code with the same environment. Seal
+        // the environment itself to the entire host graph, including private
+        // source edits that leave a crate's public interface unchanged.
+        let mut graph = Vec::new();
+        let mut names = Vec::new();
+        let mut nodes = std::collections::HashMap::new();
+        for (i, c) in u.prog.crates.iter().enumerate() {
+            let k = view.crate_keys(i as u32).ok_or("missing macro crate keys")?;
+            names.extend_from_slice(k.name.as_bytes());
+            names.push(0);
+            for h in [k.fingerprint, k.interface, k.late_view, c.node().unwrap_or_default(), c.env().map_or(0, |e| e.digest())] {
+                graph.extend_from_slice(&h.to_le_bytes());
+            }
+            if nodes.insert(k.name.to_string(), c.node()).is_some() {
+                return Err("ambiguous proc-macro ledger crate".into());
+            }
+        }
+        // A producer stage and the world that consumes it must not replace
+        // each other's store. Source edits still replace the same profile.
+        key.profile_digest = crate::cache::pool_cert::key_of(b"relax-proc-macro-profile-v1", &[&key.profile_digest.0, &names]);
+        let seal = crate::cache::pool_cert::key_of(b"relax-proc-macro-world-v1", &[&env.0, &key.target_triple_digest.0, &graph]);
+        let ledger = Self::ledger(nodes);
+        let (stores, writer) = if mode == Mode::On {
+            let publisher = crate::store::desktop_pool(&root)?;
+            let source = SourceFence { sequence: publisher.source_sequence(), seal };
+            let stores = pool_live::Stores::open(publisher.clone(), key, seal, ledger, |p, lease, files| p.detach(lease, files));
+            (stores, Some(Self { publisher, key, source }))
+        } else {
+            let pool = Arc::new(DesktopPool::open(&root, mode)?.reading(key));
+            (pool_live::Stores::open(pool, key, seal, ledger, |p, lease, files| p.detach(lease, files)), None)
+        };
+        cache.attach_stores(stores.unwrap_or_else(|e| {
+            if crate::preload::trace() { eprintln!("boot-trace: macro world pool read: {e}"); }
+            None
+        }));
+        Ok((cache, writer))
+    }
+
+    /// The fresh parse has already read its inputs. Only accept code whose
+    /// complete ledger it witnessed, without reopening paths from a store.
+    fn ledger(nodes: std::collections::HashMap<String, Option<u128>>) -> pool_live::LedgerCheck {
+        let reads = crate::sip::late_inputs();
+        let by_node = crate::sip::node_late_inputs();
+        Arc::new(move |bytes| {
+            let mut r = WireReader::new(bytes);
+            let string = |r: &mut WireReader<'_>| {
+                let n = r.u32().ok()? as usize;
+                Some(std::str::from_utf8(r.take(n).ok()?).ok()?.to_string())
+            };
+            for _ in 0..r.u32().ok()? {
+                let row = (string(&mut r)?, r.u8().ok()?, string(&mut r)?, u128::from_le_bytes(r.array().ok()?));
+                if !matches!(crate::sip::late_base(row.1), crate::sip::LATE_FILE | crate::sip::LATE_ENV | crate::sip::LATE_CONFIG_ENV)
+                    || reads.binary_search(&row).is_err() { return Some(false); }
+                if let Some(node) = nodes.get(&row.0)? {
+                    if by_node.binary_search(&(*node, row.1, row.2, row.3)).is_err() { return Some(false); }
+                }
+            }
+            Some(true)
+        })
+    }
+
+    fn publish(&self, (batch, index): (pool_live::LiveBatch, u32)) {
+        use crate::cache::pool_publish::{PublishOutcome, PublishRequest};
+        if batch.is_empty() { return; }
+        let change = pool_live::LiveChange::new(self.key, self.source.seal, index == 0, &batch);
+        let request = PublishRequest { source: self.source, overlay_gen: 0, attempts: 16, cancel: &relax_pool_wire::NeverCancel };
+        match self.publisher.publish_live(request, &change) {
+            PublishOutcome::Committed(_) => {}
+            other => if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("relax pool: proc-macro world write: {other:?}");
+            }
+        }
+    }
+}
+
 /// The full host and its producer stages can be shared by parse workers.
 /// Code compiles on the owner thread, the tables have their own locks.
 struct World {
     producers: Producers,
-    /// leaked: the world lives for the process (program threads share a unit the same way)
+    /// Owned until the last expansion releases the world.
     u: *mut crate::jit::Unit,
+    pool: Option<WorldPool>,
     bridge: u64,
     /// unit index -> crate index in the world
     crate_of: Vec<u32>,
@@ -230,24 +371,31 @@ struct World {
 impl Drop for World {
     fn drop(&mut self) {
         // the last holder is gone (free_world): park compile jobs off the unit, then drop it
+        let mut u;
         unsafe {
             if let Ok((a, _)) = &self.sandbox {
                 // (no call is inside: the window's pages go, its addresses stay taken)
                 crate::sandbox::free_arena(&*self.u, a);
             }
             crate::jit::retire_unit(self.u);
-            let mut u = Box::from_raw(self.u);
-            // what it compiled since the boot's flush (a world built again for a live edit or a
-            // run-time module): retire_unit encoded its last records, and the unit is this
-            // thread's alone now, so they are written here, off the owner (relax PR 222)
-            if let Some(spill) = u.cache.as_mut().and_then(|c| c.spill_take()) {
-                if let Err(e) = spill.write() {
-                    if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!("relax cache: the retired proc-macro world's write: {e}");
-                    }
+            u = Box::from_raw(self.u);
+        }
+        // retire_unit encoded the last records on the owner. Free the unit
+        // before publishing them on the retiring thread.
+        let Some(cache) = u.cache.as_mut() else { return };
+        if let Some(pool) = &self.pool {
+            if crate::preload::trace() {
+                eprintln!("boot-trace: retiring world cache: {} hits, {} misses, {} recorded", cache.stats.hits, cache.stats.misses, cache.stats.recorded);
+            }
+            let batch = cache.take_live();
+            drop(u);
+            pool.publish(batch);
+        } else if let Some(spill) = cache.spill_take() {
+            if let Err(e) = spill.write() {
+                if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("relax cache: the retired proc-macro world's write: {e}");
                 }
             }
-            drop(u);
         }
     }
 }
@@ -301,7 +449,7 @@ fn world_for(sess: &std::sync::Arc<crate::Session>, unit: usize) -> Option<std::
         return Some(w);
     }
     if let Some(stage) = stage_for(unit) { return Some(stage); }
-    world_inner(sess, false, REPLAY.with(Cell::get).then_some(unit))
+    world_inner(sess, false, replaying(sess).then_some(unit))
 }
 
 fn stage_for(unit: usize) -> Option<std::sync::Arc<Result<World, String>>> {
@@ -456,21 +604,37 @@ pub fn free_world() -> bool {
     true
 }
 
+/// The parser handles valid optimization hints and contracts itself (builtins::attr_macro_at).
+/// An invalid hint still reaches the host on demand for the producer's diagnostic.
+fn parser_attribute(reg: &crate::macro_reg::Reg, entry: &Entry) -> bool {
+    entry.kind == crate::macro_reg::Kind::Attr
+        && reg.units.get(entry.unit).is_some_and(|u| u.name == "relax_attr")
+        && (entry.fname == "relax" || relax_base::effects::is_effect_attr(&entry.fname)
+            || relax_base::contracts::is_contract_attr(&entry.fname))
+}
+
 /// Starts building the world on its own thread when the graph has proc macros the JIT host
 /// runs (none linked for them): it is ready, or nearly, when the first file needs it. Only for
 /// a load that parses (run.rs); a warm restore builds it on the first expansion instead.
 fn prewarm(sess: &std::sync::Arc<crate::Session>) -> Result<(), String> {
     let entries = REG.with(|r| r.borrow().as_ref().map(|reg|
-        reg.derives.iter().chain(&reg.macros).map(|(_, e)| e.clone()).collect::<Vec<_>>()
+        reg.derives.iter().chain(&reg.macros).filter(|(_, e)| !parser_attribute(reg, e))
+            .map(|(_, e)| e.clone()).collect::<Vec<_>>()
     ).unwrap_or_default());
     let mut hosted = false;
     for entry in entries { hosted |= crate::native_macros::find(&entry)?.is_none(); }
-    if hosted && world_now().is_none() {
+    if hosted && world_now().is_none() && !in_world() && !crate::macro_reg::world_builder() && !replaying(sess) {
+        let _k = crate::zone_alloc::kept();
         let sess = sess.clone();
-        { let _k = crate::zone_alloc::kept();
-        let _ = crate::run_threads::spawn_sized("run-pm-world", 64 << 20, move || { let _z = crate::zone_alloc::compiler_thread();
+        let source = crate::vfs::source();
+        let reads = crate::vfs::read_snapshot();
+        if let Err(e) = crate::run_threads::spawn_sized("run-pm-world", 64 << 20, move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let _source = source.map(crate::vfs::bind_source);
+            let _reads = reads.as_ref().map(|r| r.bind());
             let _ = world_inner(&sess, true, None);
-        });
+        }) {
+            eprintln!("relax: starting the proc-macro worker failed ({e}), building on demand");
         }
     }
     Ok(())
@@ -584,6 +748,42 @@ impl<'a> HostGraph<'a> {
             stack.extend(self.units[i].deps.iter().map(|&(d, _)| d));
         }
         Ok(need)
+    }
+
+    /// Keep the loader's numbering, including a dependency registered after its consumer.
+    /// Preload uses the same order so it can start scanning producers alongside std.
+    fn load_order(&self, need: &[bool], mut preload: Option<&mut Vec<crate::preload::PreCrate>>) -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut index = vec![usize::MAX; self.units.len()];
+        let std = preload.as_ref().map_or(0, |p| p.len());
+        loop {
+            let before = order.len();
+            for (i, u) in self.units.iter().enumerate() {
+                if !need[i] || index[i] != usize::MAX || u.deps.iter().any(|&(d, _)| need[d] && index[d] == usize::MAX) {
+                    continue;
+                }
+                index[i] = std + order.len();
+                order.push(i);
+                if let Some(pre) = preload.as_mut() {
+                    let mut image_deps: Vec<_> = (0..std).collect();
+                    let mut deps = vec![("proc_macro".to_string(), "proc_macro".to_string())];
+                    let mut dep_pairs = Vec::new();
+                    for (d, alias) in &u.deps {
+                        if need[*d] {
+                            image_deps.push(index[*d]);
+                            let pair = (alias.clone(), self.units[*d].name.clone());
+                            deps.push(pair.clone());
+                            dep_pairs.push(pair);
+                        }
+                    }
+                    let image_dep_names = pre[..std].iter().map(|c| (c.name.clone(), c.name.clone())).chain(dep_pairs).collect();
+                    pre.push(crate::preload::PreCrate { name: u.name.clone(), root: u.src_path.clone(),
+                        edition: u.edition, cfg: self.cfgs[i].clone(), deps, proc_macro: u.proc_macro, is_bin: false,
+                        harness: u.harness, image_deps, image_dep_names });
+                }
+            }
+            if order.len() == before { return order; }
+        }
     }
 
     fn register(&self, prog: &mut Program, need: &[bool], std_pre: &[crate::preload::PreCrate]) -> Result<(), String> {
@@ -769,77 +969,21 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
     // the program's (each input file's hash; a world's graph certificate stats them), else the
     // program's parses or the world's own, recorded for the next world. A world built after a
     // collected restore (a live session's first edit that expands) parsed all of std again.
-    let replay = REPLAY.with(Cell::get);
+    let replay = replaying(sess);
     let images = if replay { None } else { crate::cache::FrontImages::open_world(&sess.options) };
     prog.record_front = images.is_some();
     prog.front_sink = images.as_ref().and_then(|i| i.sink());
-    let std_pre = world_std_crates(std_dir, &host(&[]));
+    let mut std_pre = world_std_crates(std_dir, &host(&[]));
     graph.register(&mut prog, need, &std_pre).map_err(|e| (None, e))?;
     let mut crates: Vec<(String, String)> = std_pre.iter().map(|c| (c.name.clone(), c.root.clone())).collect();
-    let std_count = std_pre.len();
-    let std_dep_names: Vec<(String, String)> = std_pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
-    // The world's macro crates, dependencies first, each with its exact load identity: the std
-    // crates before it and its needed dependencies. Their crate images (host cfg + macro crate
-    // fingerprints) let a warm world restore them without parsing their sources again.
-    let mut order = Vec::new();
-    let mut ordered = vec![false; units.len()];
-    loop {
-        let before = order.len();
-        for i in 0..units.len() {
-            if !need[i] || ordered[i] || units[i].deps.iter().any(|(d, _)| need[*d] && !ordered[*d]) {
-                continue;
-            }
-            ordered[i] = true;
-            order.push(i);
-        }
-        if order.len() == before {
-            break;
-        }
-    }
-    let mut pre = std_pre;
-    let mut pre_index = vec![usize::MAX; units.len()];
-    for &i in &order {
-        let u = &units[i];
-        // the preload's extern prelude (proc_macro as every world crate gets it, and the
-        // crate's own dependencies), and the exact image dependency list (std's crates, then
-        // those dependencies) the loaded Program records
-        let mut deps = vec![("proc_macro".to_string(), "proc_macro".to_string())];
-        let mut image_dep_names = std_dep_names.clone();
-        let mut image_deps: Vec<usize> = (0..std_count).collect();
-        for (d, alias) in &u.deps {
-            if need[*d] && pre_index[*d] != usize::MAX {
-                let dep = (alias.clone(), units[*d].name.clone());
-                deps.push(dep.clone());
-                image_dep_names.push(dep);
-                image_deps.push(pre_index[*d]);
-            }
-        }
-        pre_index[i] = pre.len();
-        pre.push(crate::preload::PreCrate {
-            is_bin: false, harness: u.harness, name: u.name.clone(), root: u.src_path.clone(), edition: u.edition,
-            cfg: graph.cfgs[i].clone(), deps, proc_macro: u.proc_macro,
-            image_deps, image_dep_names,
-        });
-    }
-    // A macro crate that reaches an earlier stage's proc macros must scan and parse with proc
-    // macros enabled; the pool captures the builder's world state for its scans, so take this
-    // before the preload when any needed crate uses a boot macro.
-    let boot_macros = (0..units.len()).any(|i| need[i] && uses_boot[i]);
-    struct AllowBoot(bool);
-    impl Drop for AllowBoot {
-        fn drop(&mut self) {
-            if self.0 {
-                set_in_world(true);
-            }
-        }
-    }
-    let _boot_macros = if boot_macros {
-        set_in_world(false);
-        AllowBoot(true)
-    } else {
-        AllowBoot(false)
-    };
-    prog.preload_images_eager(pre, images.as_ref().map(|i| i as &dyn crate::crate_image::CrateImages));
+    // A stage consumer changes IN_WORLD at load time. Keep its separate preload so
+    // prescans and early parses cannot inherit another crate's expansion policy.
+    // Otherwise preload all needed macro crates alongside std in both LegacyV1 and PoolV2
+    // so warm worlds restore macro crates directly from their front images.
+    let pooled = !replay && crate::cache::PoolBackendMode::selected() == crate::cache::PoolBackendMode::PoolV2;
+    let together = !uses_boot.iter().any(|&b| b);
+    let order = graph.load_order(need, together.then_some(&mut std_pre));
+    prog.preload_images_eager(std_pre, images.as_ref().map(|i| i as &dyn crate::crate_image::CrateImages));
     drop(images);
     let (_, pm_root) = crates.pop().expect("proc_macro");
     let mut front = crate::cache::ColdFront::default();
@@ -860,43 +1004,48 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
     deps0.push((prog.syms.intern("proc_macro"), pm));
     // dependencies first
     let mut crate_of = vec![u32::MAX; units.len()];
-    let mut done = vec![false; units.len()];
-    let mut progress = true;
-    while progress {
-        progress = false;
-        for i in 0..units.len() {
-            if !need[i] || done[i] || units[i].deps.iter().any(|(d, _)| need[*d] && !done[*d]) {
-                continue;
+    for i in order {
+        let u = &units[i];
+        let mut deps = deps0.clone();
+        for (d, n) in &u.deps {
+            if crate_of[*d] != u32::MAX {
+                deps.push((prog.syms.intern(n), crate_of[*d]));
             }
-            let u = &units[i];
-            let mut deps = deps0.clone();
-            for (d, n) in &u.deps {
-                if crate_of[*d] != u32::MAX {
-                    deps.push((prog.syms.intern(n), crate_of[*d]));
+        }
+        let cs = graph.cfgs[i].clone();
+        struct AllowBoot(bool);
+        impl Drop for AllowBoot {
+            fn drop(&mut self) {
+                if self.0 {
+                    set_in_world(true);
                 }
             }
-            let cs = graph.cfgs[i].clone();
-            let k = prog.load_crate_deferred(&u.name, &u.src_path, u.edition, cs, deps).map_err(|e| (Some(i), format!("macro crate {}: {}", u.name, e)))?;
-            prog.crates[k as usize].proc_macro = u.proc_macro;
-            prog.crates[k as usize].harness = u.harness;
-            front.loaded(&prog, k);
-            crate_of[i] = k;
-            done[i] = true;
-            progress = true;
         }
+        let _allow = if uses_boot[i] {
+            set_in_world(false);
+            AllowBoot(true)
+        } else {
+            AllowBoot(false)
+        };
+        let k = prog.load_crate_deferred(&u.name, &u.src_path, u.edition, cs, deps).map_err(|e| (Some(i), format!("macro crate {}: {}", u.name, e)))?;
+        drop(_allow);
+        prog.crates[k as usize].proc_macro = u.proc_macro;
+        prog.crates[k as usize].harness = u.harness;
+        front.loaded(&prog, k);
+        crate_of[i] = k;
     }
     let imaged_macros = (deps0.len()..prog.crates.len()).filter(|&k| prog.front_ahead.get(k).is_some_and(|a| a.is_empty())).count();
     let total_macros = prog.crates.len().saturating_sub(deps0.len());
     // their records and graph go with the boot's deferred ones (cache.rs flush_front_graphs)
     front.finish(&mut prog);
     prog.front_sink = None;
-    drop(_boot_macros);
     let t_crates = t0.elapsed().as_secs_f64() * 1e3;
     let m_crates = crate::memstat::live_of(crate::memstat::Tag::PmHost) >> 20;
-    let cache_mode = crate::cache::mode_from_env(&prog.session.options)
-        .filter(|_| !replay && crate::cache::PoolBackendMode::of(&prog) == crate::cache::PoolBackendMode::LegacyV1);
-    let pending_digests = cache_mode.and_then(|_| crate::cache::PendingDigests::start(&prog));
     prog.prelude_crate = Some(core);
+    let mode = if replay || (pooled && sess.options.no_codegen) { None } else { crate::cache::mode_from_env(&sess.options) };
+    let pending = if mode.is_some() && crate::preload::jobs() > 1 {
+        crate::cache::PendingDigests::start(&prog)
+    } else { None };
     prog.resolve_imports();
     let t_res = t0.elapsed().as_secs_f64() * 1e3;
     let mut tcx = crate::tcx::Tcx::new();
@@ -911,24 +1060,23 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
             def.krate == pm && prog.syms.str(def.name) == "bridge" && def.parent != NO_DEF && prog.syms.str(prog.def(def.parent).name) == "__relax"
         })
         .ok_or((None, "std proc_macro has no __relax::bridge".to_string()))?;
-    let mut u = crate::jit::Unit::new(prog, tcx, core);
-    // an auxiliary unit: never the runtime's in place of the program's (jit.rs adopt_runtime_unit)
-    u.aux = true;
-    // The whole macro world is freed after load. Its callers still need inline/closure
-    // inputs throughout that job; per-install eviction does not reduce settled memory.
+    // The host never owns the application's runtime or process-wide tier queues.
+    let mut u = crate::jit::Unit::new_aux(prog, tcx, core);
     u.keep_compile_state = true;
-    // no O3 in the proc-macro world: tier-up state is process-wide (TIER_UNIT, the tier
-    // queue, the sampler map slot ids to ONE unit), so this unit's hot slots were queued and
-    // built against the program's unit -- other functions' code installed in its slots, or an
-    // index past its table ("AppendVec index out of bounds" in O3 builds, an O3
-    // thread waiting on the owner: `makepad check` hangs)
-    u.tier1 = None;
     let t_unit = t0.elapsed().as_secs_f64() * 1e3;
-    // its compiled code in the disk cache like the program's (keyed by the macro crates'
-    // fingerprints): a warm start compiles none of it
-    if let Some(mode) = cache_mode {
-        if let Ok(c) = crate::cache::Cache::open_with_pending(&u, mode, pending_digests) {
-            u.set_cache(c);
+    let mut pool = None;
+    if let Some(mode) = mode {
+        if pooled {
+            match WorldPool::open(&u, mode, pending) {
+                Ok((cache, writer)) => {
+                    pool = writer;
+                    u.set_cache(cache);
+                }
+                Err(e) if crate::preload::trace() => eprintln!("boot-trace: macro world pool unavailable: {e}"),
+                Err(_) => {}
+            }
+        } else if let Ok(cache) = crate::cache::Cache::open_with_pending(&u, mode, pending) {
+            u.set_cache(cache);
         }
     }
     let t_cache = t0.elapsed().as_secs_f64() * 1e3;
@@ -962,7 +1110,7 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
         s.set(x);
     });
     let confined = (0..units.len()).map(|i| need[i] && confined[i]).collect();
-    Ok(World { producers: graph.producers.clone(), u: Box::into_raw(u), bridge, crate_of, entries: Default::default(), broken: Default::default(), confined, sandbox, failed: Vec::new() })
+    Ok(World { producers: graph.producers.clone(), u: Box::into_raw(u), pool, bridge, crate_of, entries: Default::default(), broken: Default::default(), confined, sandbox, failed: Vec::new() })
 }
 
 /// Address of macro fn `fname` at the root of unit `unit`'s crate in the world.
@@ -1091,7 +1239,7 @@ fn call(sess: &std::sync::Arc<crate::Session>, entry: &Entry, attr: Option<&Toke
     if let Some(Some(e)) = w.failed.get(entry.unit) {
         return Err(format!("proc-macro host: {}", e));
     }
-    if REPLAY.with(Cell::get) && !w.producers.matches(&Producers::capture()) {
+    if replaying(sess) && !w.producers.matches(&Producers::capture()) {
         return Err("stale proc macro host during replay".into());
     }
     // Reload's lexer/parser now run off the unit, but the JIT macro world still uses
@@ -1282,13 +1430,15 @@ pub fn flush_cache() {
     let stages = BOOT_WORLDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for w in stages.into_iter().map(Some).chain([world_now()]) {
         if let Some(Ok(w)) = w.as_deref() {
-            crate::owner::call(crate::owner::Class::Program, || {
+            let batch = crate::owner::call(crate::owner::Class::Program, || {
                 let u = unsafe { &mut *w.u };
                 u.flush_cache_records();
-                if let Some(c) = u.cache.as_mut() {
-                    let _ = c.flush();
-                }
+                let c = u.cache.as_mut()?;
+                if w.pool.is_some() { return Some(c.take_live()); }
+                let _ = c.flush();
+                None
             });
+            if let (Some(pool), Some(batch)) = (&w.pool, batch) { pool.publish(batch); }
         }
     }
 }
@@ -1312,6 +1462,7 @@ pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&TL, [const { std::sync::atomic::AtomicU64::new(0) }; 6]);
     reset(&PH, [const { std::sync::atomic::AtomicU64::new(0) }; 3]);
+    reset(&REPLAYS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&WORLD, relax_session::sync::Mutex::new(None));
     reset(&BOOT_WORLDS, relax_session::sync::Mutex::new(Vec::new()));
     WATCH.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| {
@@ -1331,6 +1482,26 @@ pub(crate) fn stand_in_world() {
 
 #[cfg(test)]
 mod tests {
+    use super::{replaying, ReplayScope};
+
+    #[test]
+    fn a_replays_load_is_known_on_its_workers_alone() {
+        isolated_test!(a_replays_load_is_known_on_its_workers_alone, cores = 2);
+        let session = std::sync::Arc::new(crate::Session::default());
+        let elsewhere = |sess: &std::sync::Arc<crate::Session>| std::thread::scope(|s| s.spawn(|| replaying(sess)).join().unwrap());
+        let replay = ReplayScope::enter();
+        assert_eq!(crate::preload::jobs(), 1);
+        let load = replay.load(&session);
+        let own = load.session().clone();
+        assert!(crate::preload::jobs() > 1);
+        assert!(replaying(&session) && elsewhere(&own) && !elsewhere(&session));
+        drop(load);
+        assert_eq!(crate::preload::jobs(), 1);
+        assert!(!elsewhere(&own));
+        drop(replay);
+        assert!(!replaying(&session));
+    }
+
     #[test]
     fn host_nodes_keep_their_own_late_inputs_and_refuse_a_shared_preload_key() {
         isolated_test!(host_nodes_keep_their_own_late_inputs_and_refuse_a_shared_preload_key);
@@ -1378,6 +1549,54 @@ mod tests {
         assert_eq!(graph.needed(Some(3)).unwrap(), [true, false, false, true, false]);
         assert_eq!(graph.needed(None).unwrap(), [true, true, true, true, false]);
         assert!(graph.needed(Some(4)).is_err());
+    }
+
+    #[test]
+    fn eager_host_preload_uses_the_loaders_aliases_and_crate_order() {
+        isolated_test!(eager_host_preload_uses_the_loaders_aliases_and_crate_order);
+        let unit = |name: &str, proc_macro, deps| crate::macro_reg::UnitInfo {
+            name: name.into(), src_path: format!("{name}/lib.rs"), edition: 2021, features: Vec::new(), deps,
+            proc_macro, harness: false, registry: false, cfgs: Vec::new(), env: Vec::new(),
+        };
+        let units = [
+            unit("producer", true, vec![(2, "renamed".into()), (3, "proc_macro".into())]),
+            unit("app", false, vec![(0, "producer".into())]),
+            unit("helper", false, vec![]),
+            unit("proc_macro", false, vec![]),
+        ];
+        let sess = Default::default();
+        let graph = super::HostGraph::new(&sess, &units, super::Producers::capture()).unwrap();
+        let mut pre = super::world_std_crates("sysroot", &crate::cfg::CfgSet::machine(&sess, &[]));
+        let std = pre.len();
+        let need = [true, false, true, false];
+        assert_eq!(graph.load_order(&need, Some(&mut pre)), [2, 0]);
+        assert_eq!(graph.load_order(&need, None), [2, 0]);
+        assert_eq!(pre.len(), std + 2);
+        assert_eq!(pre[std].name, "helper");
+        let producer = &pre[std + 1];
+        assert_eq!(producer.name, "producer");
+        assert_eq!(producer.deps, [("renamed".into(), "helper".into())]);
+        assert_eq!(producer.image_deps, (0..=std).collect::<Vec<_>>());
+        assert_eq!(producer.image_dep_names.last(), producer.deps.first());
+        assert_eq!(producer.cfg.set, graph.cfgs[0].set);
+    }
+
+    #[test]
+    fn only_parser_owned_attributes_skip_world_prewarm() {
+        use crate::macro_reg::{Entry, Kind, Reg, UnitInfo};
+        let unit = |name: &str| UnitInfo {
+            name: name.into(), src_path: format!("{name}/lib.rs"), edition: 2021, features: Vec::new(), deps: Vec::new(),
+            proc_macro: true, harness: false, registry: false, cfgs: Vec::new(), env: Vec::new(),
+        };
+        let reg = Reg { units: vec![unit("relax_attr"), unit("other")], ..Default::default() };
+        let skip = |unit, kind, name: &str| super::parser_attribute(&reg, &Entry { unit, kind, fname: name.into() });
+        for name in ["relax", "no_panic", "requires"] {
+            assert!(skip(0, Kind::Attr, name));
+            assert!(!skip(1, Kind::Attr, name));
+            assert!(!skip(0, Kind::Derive, name));
+            assert!(!skip(0, Kind::Bang, name));
+        }
+        assert!(!skip(0, Kind::Attr, "custom"));
     }
 
     /// Off the owner (no running program) a world build keeps its parse workers; the single-thread
@@ -1440,6 +1659,81 @@ mod tests {
         assert!(!super::world_alive(), "the answer builds no world");
     }
 
+    fn test_world(u: Box<crate::jit::Unit>, pool: Option<super::WorldPool>) -> super::World {
+        super::World {
+            producers: super::Producers::capture(),
+            u: Box::into_raw(u), pool, bridge: 0, crate_of: vec![0], entries: Default::default(), broken: Default::default(),
+            confined: vec![false], sandbox: Err("no arena in this test".into()), failed: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pooled_world_relinks_only_the_same_producer_and_dependency_sources() {
+        isolated_test!(pooled_world_relinks_only_the_same_producer_and_dependency_sources, cores = 2);
+        use crate::cache::{Mode, PoolBackendMode, tests::{slot, unit_over}};
+        let checkout = crate::run::desktop_pool_tests::Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let producer = "#![no_std] pub fn leaf() -> u64 { 7 } pub fn other() -> u64 { helper::value() }";
+        let helper = "#![no_std] pub fn value() -> u64 { 1 }";
+        let open = |p: &str, h: &str, mode| {
+            std::fs::write(checkout.0.join("producer.rs"), p).unwrap();
+            std::fs::write(checkout.0.join("helper.rs"), h).unwrap();
+            super::set_in_world(true);
+            let (mut u, crates) = unit_over(&checkout.0, &[("helper", &[]), ("producer", &["helper"])]);
+            u.aux = true;
+            let (cache, pool) = super::WorldPool::open(&u, mode, None).unwrap();
+            super::set_in_world(false);
+            assert!(cache.pool_only());
+            assert_eq!(pool.is_some(), mode == Mode::On);
+            let leaf = slot(&u, crates["producer"], "leaf");
+            let other = slot(&u, crates["producer"], "other");
+            (u, cache, pool, leaf, other)
+        };
+        crate::sip::note_late_input("helper", crate::sip::LATE_ENV, "HOST_VALUE", Some(b"first"));
+        let (mut u, mut cache, pool, leaf, _) = open(producer, helper, Mode::On);
+        assert!(cache.lookup(&mut u, leaf).is_none());
+        // Relocation-free test bytes are linked but never executed.
+        cache.record(&u, leaf, &[0; 4], &[], &[], 1);
+        u.set_cache(cache);
+        *super::WORLD.lock().unwrap() = Some(std::sync::Arc::new(Ok(test_world(u, pool))));
+        let mut program = super::Program::new(&Default::default());
+        let held = super::world_now().unwrap();
+        crate::front::spill_precompile_files(&mut program, &checkout.0).unwrap();
+        assert!(super::world_alive(), "an expansion still owns the world");
+        drop(held);
+        crate::front::spill_precompile_files(&mut program, &checkout.0).unwrap();
+        assert!(!super::world_alive(), "the spill joined retirement and publication");
+
+        for (p, h, hit) in [(format!("{producer} ").as_str(), helper, false),
+            (producer, helper.replace('1', "2").as_str(), false), (producer, helper, true)] {
+            let (mut u, mut cache, _, leaf, _) = open(p, h, Mode::ReadOnly);
+            let linked = cache.lookup(&mut u, leaf).map(|code| code.0);
+            assert_eq!(linked.as_deref(), hit.then_some(&[0; 4][..]));
+            u.retired = true;
+        }
+
+        let (mut u, mut cache, pool, leaf, other) = open(producer, helper, Mode::On);
+        assert_eq!(cache.lookup(&mut u, leaf).unwrap().0, [0; 4]);
+        cache.record(&u, other, &[1; 4], &[], &[], 1);
+        assert_eq!(cache.stats.recorded, 1);
+        pool.as_ref().unwrap().publisher.note_source_mutation();
+        u.set_cache(cache);
+        *super::WORLD.lock().unwrap() = Some(std::sync::Arc::new(Ok(test_world(u, pool))));
+        super::flush_cache();
+        assert!(super::free_world());
+        let (mut u, mut cache, _, leaf, other) = open(producer, helper, Mode::ReadOnly);
+        assert_eq!(cache.lookup(&mut u, leaf).unwrap().0, [0; 4]);
+        assert!(cache.lookup(&mut u, other).is_none(), "a source move must abort the new generation");
+        u.retired = true;
+        drop((u, cache));
+        crate::sip::note_late_input("helper", crate::sip::LATE_ENV, "HOST_VALUE", Some(b"second"));
+        let (mut u, mut cache, _, leaf, _) = open(producer, helper, Mode::Verify);
+        assert!(cache.lookup(&mut u, leaf).is_none(), "the dependency's observed environment changed");
+        u.retired = true;
+    }
+
     /// A world that goes (free_world after a module load or a run's end) writes the records its
     /// unit still held: code a world built after the boot's flush compiled was lost, and compiled
     /// again by the next run (relax PR 222). A second open of its cache reads the record back.
@@ -1463,11 +1757,7 @@ mod tests {
         let mut cache = crate::cache::Cache::open_in(&first, crate::cache::Mode::On, dir.join("cache")).unwrap();
         cache.record_test_warnings(&[7], &["a late macro record".into()]);
         first.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
-        drop(std::sync::Arc::new(Ok::<_, String>(super::World {
-            producers: super::Producers::capture(),
-            u: Box::into_raw(first), bridge: 0, crate_of: vec![0], entries: Default::default(), broken: Default::default(),
-            confined: vec![false], sandbox: Err("no arena in this test".into()), failed: Vec::new(),
-        })));
+        drop(std::sync::Arc::new(Ok::<_, String>(test_world(first, None))));
         let second = unit();
         let cache = crate::cache::Cache::open_in(&second, crate::cache::Mode::On, dir.join("cache")).unwrap();
         let back = cache.test_warnings(&[7]);

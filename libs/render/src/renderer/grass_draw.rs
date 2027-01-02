@@ -5,11 +5,11 @@ use super::*;
 /// The paint lane's binding that carries the grass field's cover raster
 /// (shaders/splat.rs `grass_cover_at`): the PBR lane's ORM slot, which the
 /// paint lane never reads. The model shaders have no free texture slot.
-const GRASS_COVER_SLOT: LiveId = live_id!(orm_map);
+const GRASS_COVER_SLOT: LiveId = id!(orm_map);
 /// The grass lane's binding that carries the trampled-grass field
 /// (crate::trample): the PBR lane's emissive slot, which the blades never
 /// read (it held the neutral 1x1).
-const TRAMPLE_SLOT: LiveId = live_id!(emissive_map);
+const TRAMPLE_SLOT: LiveId = id!(emissive_map);
 /// A stamp presses grass where the field's cover is at least this (the
 /// blades' own cut, shaders/grass.rs `cover.x < 0.03`).
 const TRAMPLE_COVER_MIN: u8 = 8;
@@ -92,21 +92,21 @@ impl Renderer {
     pub(super) fn set_grass_carpet(&self, cx: &mut Cx, draw: &mut crate::shaders::DrawSceneSplat, focal_px: f32) {
         let vars = &mut draw.pbr.skinned.draw_vars;
         let Some(grass) = self.grass.as_ref().filter(|_| !grass_off()) else {
-            vars.set_uniform(cx, live_id!(grass_lod), &[0.0; 4]);
+            vars.set_uniform(cx, id!(grass_lod), &[0.0; 4]);
             return;
         };
         let (f, b) = (&grass.field, &grass.field.blades);
         let lod = crate::grass::GrassLod::new(b, focal_px, self.grass_pixels);
         let flowers = crate::grass::GrassLod::flowers(f, focal_px, self.grass_pixels);
-        vars.set_uniform(cx, live_id!(grass_map), &[f.origin[0], f.origin[1], 1.0 / (f.nx as f32 * f.cell), 1.0 / (f.nz as f32 * f.cell)]);
-        vars.set_uniform(cx, live_id!(grass_lush), &[b.lush[0], b.lush[1], b.lush[2], b.wind]);
-        vars.set_uniform(cx, live_id!(grass_dry), &[b.dry[0], b.dry[1], b.dry[2], 0.0]);
-        vars.set_uniform(cx, live_id!(grass_lod), &[lod.full, lod.reach, flowers.map_or(0.0, |l| l.reach), 1.0]);
-        vars.set_uniform(cx, live_id!(grass_bloom), &bloom_mean(&f.flowers));
+        vars.set_uniform(cx, id!(grass_map), &[f.origin[0], f.origin[1], 1.0 / (f.nx as f32 * f.cell), 1.0 / (f.nz as f32 * f.cell)]);
+        vars.set_uniform(cx, id!(grass_lush), &[b.lush[0], b.lush[1], b.lush[2], b.wind]);
+        vars.set_uniform(cx, id!(grass_dry), &[b.dry[0], b.dry[1], b.dry[2], 0.0]);
+        vars.set_uniform(cx, id!(grass_lod), &[lod.full, lod.reach, flowers.map_or(0.0, |l| l.reach), 1.0]);
+        vars.set_uniform(cx, id!(grass_bloom), &bloom_mean(&f.flowers));
         // the field the blades read (bound by `bind_grass_cover`), or off
-        vars.set_uniform(cx, live_id!(grass_trample), &self.trample.grass_read().map_or([0.0; 4], |(_, u)| u));
-        vars.set_uniform(cx, live_id!(wind_state), &self.wind_clock.state());
-        vars.set_uniform(cx, live_id!(wind_scroll), &self.wind_clock.scroll());
+        vars.set_uniform(cx, id!(grass_trample), &self.trample.grass_read().map_or([0.0; 4], |(_, u)| u));
+        vars.set_uniform(cx, id!(wind_state), &self.wind_clock.state());
+        vars.set_uniform(cx, id!(wind_scroll), &self.wind_clock.scroll());
     }
 
     /// The cover raster on GRASS_COVER_SLOT and, while any texel is
@@ -185,9 +185,9 @@ impl Renderer {
                 [eye.x, eye.y, eye.z, 0.0],
             ]);
             let vars = &mut draw.pbr.skinned.draw_vars;
-            vars.set_uniform(cx.cx, live_id!(wind_state), &self.wind_clock.state());
-            vars.set_uniform(cx.cx, live_id!(wind_scroll), &self.wind_clock.scroll());
-            vars.set_uniform(cx.cx, live_id!(grass_lod), &[lod.full, lod.reach, crate::grass::WIDTH_CAP, 0.0]);
+            vars.set_uniform(cx.cx, id!(wind_state), &self.wind_clock.state());
+            vars.set_uniform(cx.cx, id!(wind_scroll), &self.wind_clock.scroll());
+            vars.set_uniform(cx.cx, id!(grass_lod), &[lod.full, lod.reach, crate::grass::WIDTH_CAP, 0.0]);
             set_flower_uniforms(cx.cx, vars, &grass.field.flowers, flod.as_ref());
             vars.set_texture(0, &grass.height_tex);
             vars.set_texture(1, &grass.cover_tex);
@@ -200,13 +200,13 @@ impl Renderer {
                 vars.set_texture(5, &detail);
                 vars.set_texture(6, &neutral);
                 if let Some(id) = vars.draw_shader_id {
-                    for name in [live_id!(orm_map), live_id!(normal_map), live_id!(emissive_map)] {
+                    for name in [id!(orm_map), id!(normal_map), id!(emissive_map)] {
                         if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name).filter(|slot| *slot < vars.texture_slots.len()) {
                             vars.set_texture(slot, &neutral);
                         }
                     }
                     // The cookie atlas the lane bound (bind_model_lane) stays.
-                    if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(cookie_atlas)).filter(|slot| vars.texture_slots.get(*slot).is_some_and(Option::is_none)) {
+                    if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == id!(cookie_atlas)).filter(|slot| vars.texture_slots.get(*slot).is_some_and(Option::is_none)) {
                         vars.set_texture(slot, &neutral);
                     }
                 }
@@ -216,7 +216,7 @@ impl Renderer {
             // keeps the neutral 1x1.
             let read = self.trample.grass_read();
             let vars = &mut draw.pbr.skinned.draw_vars;
-            vars.set_uniform(cx.cx, live_id!(grass_trample), &read.map_or([0.0; 4], |(_, u)| u));
+            vars.set_uniform(cx.cx, id!(grass_trample), &read.map_or([0.0; 4], |(_, u)| u));
             if let (Some((field, _)), Some(id)) = (read, vars.draw_shader_id) {
                 if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == TRAMPLE_SLOT).filter(|slot| *slot < vars.texture_slots.len()) {
                     vars.set_texture(slot, field);
@@ -224,7 +224,7 @@ impl Renderer {
             }
             draw.pbr.skinned.transform = Mat4f::identity();
             draw.pbr.skinned.lm_rect = Vec4f::default();
-            draw.pbr.skinned.draw_vars.set_uniform(cx.cx, live_id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
+            draw.pbr.skinned.draw_vars.set_uniform(cx.cx, id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
             for (level, patches) in rings.iter().enumerate() {
                 if patches.is_empty() { continue; }
                 let geometry = &grass.levels[level];
@@ -271,10 +271,10 @@ impl Renderer {
 /// repeat the last kind.
 fn set_flower_uniforms(cx: &mut Cx, vars: &mut DrawVars, kinds: &[crate::grass::FlowerKind], lod: Option<&crate::grass::GrassLod>) {
     let Some(lod) = lod.filter(|_| !kinds.is_empty()) else {
-        vars.set_uniform(cx, live_id!(grass_flower_lod), &[1.0, 1.0, 1.0, 0.0]);
+        vars.set_uniform(cx, id!(grass_flower_lod), &[1.0, 1.0, 1.0, 0.0]);
         return;
     };
-    vars.set_uniform(cx, live_id!(grass_flower_lod), &[lod.full, lod.reach, crate::grass::HEAD_CAP, kinds.len() as f32]);
+    vars.set_uniform(cx, id!(grass_flower_lod), &[lod.full, lod.reach, crate::grass::HEAD_CAP, kinds.len() as f32]);
     let total: f32 = kinds.iter().map(|k| k.density.max(0.0)).sum::<f32>().max(1.0e-6);
     let kind = |i: usize| &kinds[i.min(kinds.len() - 1)];
     let mut cum = [1.0f32; 4];
@@ -283,10 +283,10 @@ fn set_flower_uniforms(cx: &mut Cx, vars: &mut DrawVars, kinds: &[crate::grass::
         sum += kinds[i].density.max(0.0);
         *c = if i + 1 == kinds.len() { 1.0 } else { sum / total };
     }
-    vars.set_uniform(cx, live_id!(grass_flower_cum), &cum);
-    vars.set_uniform(cx, live_id!(grass_flower_h), &[kind(0).height, kind(1).height, kind(2).height, kind(3).height]);
-    let petals = [live_id!(flower_petal0), live_id!(flower_petal1), live_id!(flower_petal2), live_id!(flower_petal3)];
-    let eyes = [live_id!(flower_eye0), live_id!(flower_eye1), live_id!(flower_eye2), live_id!(flower_eye3)];
+    vars.set_uniform(cx, id!(grass_flower_cum), &cum);
+    vars.set_uniform(cx, id!(grass_flower_h), &[kind(0).height, kind(1).height, kind(2).height, kind(3).height]);
+    let petals = [id!(flower_petal0), id!(flower_petal1), id!(flower_petal2), id!(flower_petal3)];
+    let eyes = [id!(flower_eye0), id!(flower_eye1), id!(flower_eye2), id!(flower_eye3)];
     for i in 0..4 {
         let k = kind(i);
         vars.set_uniform(cx, petals[i], &[k.color[0], k.color[1], k.color[2], k.size]);

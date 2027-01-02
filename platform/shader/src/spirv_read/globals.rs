@@ -10,8 +10,9 @@ impl<'a> Reader<'a> {
     }
 
     fn descriptor(&mut self, id: u32, sc: u32, kind: IrGlobalKind, ty: TyId, combined: bool, integer_texels: bool) -> GlobalId {
-        let set = self.decoration(id, None, DECO_DESCRIPTOR_SET).unwrap_or(0);
-        let binding = self.decoration(id, None, DECO_BINDING).unwrap_or(0);
+        let place = [DECO_DESCRIPTOR_SET, DECO_BINDING].map(|kind| self.decoration(id, None, kind));
+        if place.contains(&None) { self.reflection.unbound.push(id); }
+        let [set, binding] = place.map(|v| v.unwrap_or(0));
         let global = self.global(kind, ty, Some(binding));
         let writable = matches!(kind, IrGlobalKind::Io(IrIo::Storage(true)) | IrGlobalKind::StorageTexture(_))
             && self.decoration(id, None, DECO_NON_WRITABLE).is_none();

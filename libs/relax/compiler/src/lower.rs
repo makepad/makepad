@@ -34,6 +34,7 @@ mod emit;
 mod places;
 mod body;
 mod call;
+mod ret;
 mod drops;
 mod pat;
 mod control;
@@ -54,6 +55,7 @@ use coro::*;
 pub use glue::{location_const, takes_caller_loc, bridge_func, bridge_func_sig, forward_func, glue_func, variant_disc, variant_key, emit_decode_tag, emit_load_disc, emit_store_disc, decode_tag_const, shim_name, shim_func};
 pub use host_entries::{made_late_addr, divrem128_addr, wide_float_addrs, const_fuel_addr, cannot_unwind_addr};
 pub(crate) use glue::{variant_cast_discr};
+pub(crate) use ret::{ret_parts, ret_parts_in};
 pub(crate) use host_entries::{intern_lazy_rt, abort_unwinding_calls, rir_writes};
 
 #[cfg(test)]
@@ -83,11 +85,11 @@ pub(crate) fn demand_instance(prog: &crate::program::Program, tcx: &crate::tcx::
 
 /// Records a slot whose completed lowering calls indirectly without a call-site note.
 pub(crate) fn rt_check_notes(u: &Unit, id: u32, f: &Func) {
-    let indirect = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i, Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), ..))
+    let indirect = f.blocks.iter().flat_map(|b| b.insts).any(|i| {
+        matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::Indirect(_) | Callee::CIndirect(..), .. }))
     });
     if !indirect { return; }
-    for sym in &f.notes {
+    for sym in &f.aux().notes {
         let Some(crate::syms::SymKind::Note(name)) = u.syms.kind(sym.id) else { continue };
         if matches!(RtNote::parse(&name),
             Some(RtNote::Virtual(..) | RtNote::All { host: false, .. } | RtNote::Sig { host: false, .. })) {
@@ -96,7 +98,7 @@ pub(crate) fn rt_check_notes(u: &Unit, id: u32, f: &Func) {
     }
     let first = crate::zone_alloc::kept_with(|| u.rt_unnoted.lock().unwrap_or_else(|e| e.into_inner()).insert(id));
     if first && crate::jit::rt_trace() {
-        eprintln!("relax realtime: indirect call without a call-site note in #{} {}", id, f.name);
+        eprintln!("relax realtime: indirect call without a call-site note in #{} {}", id, f.name());
     }
 }
 
@@ -182,65 +184,199 @@ enum LocalSt {
     Slot(VReg),
 }
 
-/// These arrays have a fixed length for the lifetime of a body. Their backing buffers
-/// grow only on checkout, in the kept allocator. A spill owned by a local is cleared
-/// while the lowering still owns it.
+/// What a lowering of any body uses, recycled from one body to the next on its thread. Empty
+/// between bodies: an entry names this body's registers, types and answers.
 #[derive(Default)]
-struct LocalTables {
+struct LcxTables {
+    // One entry per local of the body.
     locals: Vec<Option<LocalSt>>,
     addr_taken: Vec<bool>,
     foreign: Vec<bool>,
     drop_flags: Vec<Option<VReg>>,
     decl_depth: Vec<Option<usize>>,
+
+    layouts: HashMap<TyId, &'static Layout>,
+    /// Repeated uses of a type need the same cleanup decision.
+    drop_types: HashMap<TyId, bool>,
+    /// Trait dispatch is fully monomorphized here; repeated calls in this body share it.
+    trait_methods: HashMap<(DefId, crate::types::TyList), crate::instance::Instance>,
+    /// cleanup pad blocks by (drop action key, next block); the Resume block under the empty key
+    pad_cache: HashMap<Vec<u64>, u32>,
+    /// drop flags of evaluated operands not yet consumed (guard_operand), ascending: on an exit
+    /// they drop before the statement's temporaries (rustc: an operand's drop is scheduled in the
+    /// scope of the expression using it, nested inside the statement's temporary scope)
+    guard_flags: Vec<u32>,
+    loops: Vec<LoopCx>,
+    /// drop scopes: locals (index) that own a value needing drop, innermost last
+    scope_locals: Vec<u32>,
+    /// Temporaries living to the end of a scope and their optional drop flags.
+    scope_temps: Vec<(VReg, TyId, Option<VReg>)>,
+    /// Per temporary, how many locals in its own scope were declared before it.
+    scope_temp_pos: Vec<usize>,
+    scope_marks: Vec<ScopeMark>,
+    /// rvalue temporaries to drop at the end of the current statement (with a drop flag
+    /// when parts may have been moved out)
+    stmt_temps: Vec<(VReg, TyId, Option<VReg>)>,
+    /// instructions run at function entry (drop flag initialisation)
+    entry_inits: Vec<Inst>,
+    /// a coroutine body's slots whose type holds a coroutine by value, in creation order: (the
+    /// slot, the address it was made with, the scope depth its storage lives to; None: a
+    /// temporary of the statement that made it). Where that storage ends, lowering emits
+    /// `Inst::StorageDead` (rustc's StorageDead), which the coroutine transform reads to leave the
+    /// slot out of the frame where nothing reaches it any more
+    sd: Vec<(u32, VReg, Option<usize>)>,
+
+    /// The capacity each growing table above has in the kept allocator (`reset`).
+    kept: [usize; 13],
 }
 
+impl LcxTables {
+    /// Empties the tables for the next body. A table this body grew has its buffer in the
+    /// allocator of the lowering's phase: a kept one of that size replaces it, of at most
+    /// MAX_KEPT entries, so one giant body leaves no giant table behind.
+    fn reset(&mut self) {
+        const MAX_KEPT: usize = 896;
+        // The arrays by local grow only on checkout, in the kept allocator.
+        const MAX_LOCALS_BYTES: usize = 256 * 1024;
+        let bytes = self.locals.capacity() * std::mem::size_of::<Option<LocalSt>>()
+            + self.addr_taken.capacity() + self.foreign.capacity()
+            + self.drop_flags.capacity() * std::mem::size_of::<Option<VReg>>()
+            + self.decl_depth.capacity() * std::mem::size_of::<Option<usize>>();
+        if bytes > MAX_LOCALS_BYTES {
+            self.locals = Vec::new();
+            self.addr_taken = Vec::new();
+            self.foreign = Vec::new();
+            self.drop_flags = Vec::new();
+            self.decl_depth = Vec::new();
+        } else {
+            self.locals.clear();
+            self.addr_taken.clear();
+            self.foreign.clear();
+            self.drop_flags.clear();
+            self.decl_depth.clear();
+        }
+        let mut capacities = self.kept.iter_mut();
+        macro_rules! recycle {
+            ($($table:ident: $new:expr;)*) => { $(
+                self.$table.clear();
+                let kept = capacities.next().expect("a capacity per table");
+                if self.$table.capacity() > *kept {
+                    self.$table = $new(self.$table.capacity().min(MAX_KEPT));
+                    *kept = self.$table.capacity();
+                }
+            )* };
+        }
+        recycle! {
+            layouts: new_map;
+            drop_types: new_map;
+            trait_methods: new_map;
+            pad_cache: new_map;
+            guard_flags: Vec::with_capacity;
+            loops: Vec::with_capacity;
+            scope_locals: Vec::with_capacity;
+            scope_temps: Vec::with_capacity;
+            scope_temp_pos: Vec::with_capacity;
+            scope_marks: Vec::with_capacity;
+            stmt_temps: Vec::with_capacity;
+            entry_inits: Vec::with_capacity;
+            sd: Vec::with_capacity;
+        }
+    }
+}
+
+fn new_map<K, V>(n: usize) -> HashMap<K, V> { HashMap::with_capacity_and_hasher(n, Default::default()) }
+
 crate::memo_local! {
-    static LCX_SCRATCH: std::cell::Cell<LocalTables>;
+    static LCX_SCRATCH: std::cell::Cell<Option<Box<LcxTables>>>;
 }
 
 /// Each active lowering owns its tables, including during recursive constant evaluation.
-struct LcxScratch(LocalTables);
+/// Some until it drops, which hands them back also when the lowering unwinds.
+struct LcxScratch(Option<Box<LcxTables>>);
 
 impl LcxScratch {
+    /// The tables of a body with `n` locals, its outermost scope open.
     fn take(n: usize) -> Self {
         crate::zone_alloc::kept_with(|| {
-            let mut s = LCX_SCRATCH.try_with(|slot| slot.take()).unwrap_or_default();
+            let mut s = LCX_SCRATCH.try_with(|slot| slot.take()).ok().flatten().unwrap_or_default();
             s.locals.resize(n, None);
             s.addr_taken.resize(n, false);
             s.foreign.resize(n, false);
             s.drop_flags.resize(n, None);
             s.decl_depth.resize(n, None);
-            Self(s)
+            s.scope_marks.push(ScopeMark::default());
+            Self(Some(s))
         })
     }
 }
 
 impl std::ops::Deref for LcxScratch {
-    type Target = LocalTables;
-    fn deref(&self) -> &LocalTables { &self.0 }
+    type Target = LcxTables;
+    #[inline]
+    fn deref(&self) -> &LcxTables { self.0.as_deref().expect("tables of an active lowering") }
 }
 
 impl std::ops::DerefMut for LcxScratch {
-    fn deref_mut(&mut self) -> &mut LocalTables { &mut self.0 }
+    #[inline]
+    fn deref_mut(&mut self) -> &mut LcxTables { self.0.as_deref_mut().expect("tables of an active lowering") }
 }
 
 impl Drop for LcxScratch {
     fn drop(&mut self) {
-        // A large body can use all the space it needs. Keep at most this much idle per thread.
-        const MAX_RETAIN_BYTES: usize = 256 * 1024;
-        let s = &mut self.0;
-        let bytes = s.locals.capacity() * std::mem::size_of::<Option<LocalSt>>()
-            + s.addr_taken.capacity() + s.foreign.capacity()
-            + s.drop_flags.capacity() * std::mem::size_of::<Option<VReg>>()
-            + s.decl_depth.capacity() * std::mem::size_of::<Option<usize>>();
-        if bytes == 0 || bytes > MAX_RETAIN_BYTES { return }
-        s.locals.clear();
-        s.addr_taken.clear();
-        s.foreign.clear();
-        s.drop_flags.clear();
-        s.decl_depth.clear();
-        let _ = LCX_SCRATCH.try_with(|slot| slot.set(std::mem::take(s)));
+        let Some(mut s) = self.0.take() else { return };
+        crate::zone_alloc::kept_with(|| s.reset());
+        let _ = LCX_SCRATCH.try_with(|slot| slot.set(Some(s)));
     }
+}
+
+/// What few bodies need, made by its first write (`Lcx::rare_mut`).
+#[derive(Default)]
+struct RareLcx {
+    d3_slots: HashMap<(u32, u32, u32), u32>,
+    closure_storage: HashMap<u32, crate::layout::ClosureStorage>,
+    /// the layouts answered so far (jit.rs frame_missing) by type, with the coroutines whose frame
+    /// each is missing; and the slots whose size came from one. A coroutine body publishes its
+    /// frame only when none of its saved slots did (finish).
+    partial_tys: HashMap<TyId, Vec<TyId>>,
+    partial_slots: HashMap<u32, Vec<TyId>>,
+    /// the coroutines whose layout so far this coroutine body's own upvars hold (always saved)
+    partial_upvars: Vec<TyId>,
+    /// a type -> whether it holds a coroutine by value
+    holds_coro_memo: HashMap<TyId, bool>,
+    /// an async fn's pattern parameter's bindings, declared right after the parameter's whole
+    /// argument rather than at their own number (typeck numbers them after every parameter):
+    /// binding local -> (the argument's local, its order among the pattern's bindings)
+    decl_after: HashMap<u32, (u32, u32)>,
+    /// environment drop flags (env, offset) of by-value captures before body ownership
+    capture_flag: HashMap<u32, (VReg, i32)>,
+    /// integer SIMD values evaluated at compile time: (slot base, offset) -> their bytes
+    simd_consts: HashMap<(u32, i32), Vec<u8>>,
+    /// or-pattern -> vreg holding the index of the alternative that matched (set by test_pat,
+    /// read by bind_pat_place: bindings come from the matching alternative)
+    or_sel: HashMap<u32, VReg>,
+    /// or-pattern alternatives fixed at compile time (a guarded arm tried one alternative
+    /// combination at a time, rustc's per-candidate guard evaluation)
+    or_force: HashMap<u32, usize>,
+    /// moves out of the scrutinee recorded while binding a guarded arm: they happen only once
+    /// the guard holds (rustc binds by reference for the guard, by value after it)
+    defer_moves: Option<Vec<PendingMove>>,
+    /// temporary drop flag -> parts moved out of that temporary (path, flag)
+    temp_moved: HashMap<u32, Vec<(Vec<(u32, u32)>, VReg)>>,
+    /// operands of `&` in extending position, mapped to the initializing let's scope
+    extend_ops: HashMap<u32, usize>,
+    /// `super let` statements (by statement index) in extending position, mapped to the scope of
+    /// the `let` that extends them (rustc region.rs `extended_super_lets`)
+    extended_super_lets: HashMap<u32, usize>,
+    /// per local: field paths moved out of it, each with a flag (1 = moved out); the local's
+    /// drop skips moved subtrees (partial moves)
+    field_moved: HashMap<u32, Vec<(Vec<(u32, u32)>, VReg)>>,
+    /// makepad inspect: probe points of this body (and whether each was placed), and the `let`
+    /// locals in scope while lowering (innermost last)
+    probe_pts: Vec<(ProbePoint, bool)>,
+    watch_fields: Vec<WatchField>,
+    probe_scope: Vec<u32>,
+    /// RELAX_SHAPE_VERIFY: the direct calls erased so far (the key at its shapes, the call's own).
+    shape_calls: Vec<(FnKey, FnKey)>,
 }
 
 /// drop_tree's leaf-by-leaf state (drop_tree_top)
@@ -271,6 +407,49 @@ struct AwaitSpan {
     dead_inst: usize,
 }
 
+/// The error of a poll function whose running code left suspended values its new lowering cannot
+/// take over: an edit that meets it asks for a restart.
+pub(crate) const ANOTHER_STATE: &str = "hold the state their code saved, and its new code saves another -- restart the app";
+
+/// The state digest of a coroutine that saves something its lowering cannot name by its place in the
+/// source and its type: no state is taken for it.
+pub(crate) const UNNAMED_STATE: [u8; 32] = [0; 32];
+
+/// Whether a value suspended in state `a` can go on in code that saves `b`.
+pub(crate) fn same_coro_state(a: &[u8; 32], b: &[u8; 32]) -> bool { a == b && *a != UNNAMED_STATE }
+
+/// A type's key in the state digest a pool records, the same in every run of the same sources: its
+/// stable hash, and the text of each closure or coroutine in it (stable::type_hash names those by
+/// their place alone, which an edit can leave as it was).
+fn state_ty_key(u: &Unit, t: TyId) -> Option<u128> {
+    fn closures(u: &Unit, t: TyId, h: &mut crate::sip::Sip128, depth: u32) -> Option<()> {
+        if depth > 64 { return None; }
+        let tys = &u.tcx.tys;
+        let all = |l: crate::types::TyList, h: &mut crate::sip::Sip128| tys.list(l).iter().try_for_each(|&a| closures(u, a, h, depth + 1));
+        match *tys.kind(t) {
+            TyKind::Closure(file, e, args) => {
+                h.u64(crate::cache::closure_text_only_fp(u, file, e)?);
+                closures(u, args.parent_args, h, depth + 1)?;
+                closures(u, args.tupled_upvars_ty, h, depth + 1)
+            }
+            TyKind::Adt(_, args, _) | TyKind::FnDef(_, args, _) | TyKind::Tuple(args) => all(args, h),
+            TyKind::Ref(_, x, _) | TyKind::Ptr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => closures(u, x, h, depth + 1),
+            TyKind::FnPtr(ps, r, ..) => { all(ps, h)?; closures(u, r, h, depth + 1) }
+            TyKind::Dyn(_, args, binds, ..) => {
+                all(args, h)?;
+                tys.list(binds).iter().try_for_each(|b| closures(u, b.1, h, depth + 1))
+            }
+            TyKind::Alias(_, a) => all(a.args, h),
+            _ => Some(()),
+        }
+    }
+    if u.tcx.tys.has_error(t) { return None; }
+    let mut h = crate::sip::Sip128::new();
+    h.u128(crate::stable::type_hash(&u.prog, &u.tcx, t));
+    closures(u, t, &mut h, 0)?;
+    Some(h.finish128())
+}
+
 /// Lowering state of a coroutine body (an async block / async fn poll function).
 struct Coro {
     /// the coroutine type
@@ -286,8 +465,6 @@ struct Coro {
     up_size: u32,
     /// each awaited future's slot and the instructions where it is live
     await_slots: Vec<AwaitSpan>,
-    /// the type of each awaited future, by its slot's address vreg (the state's shape: M5)
-    await_tys: Vec<(VReg, TyId)>,
     /// slots made by an await's poll (its result): dead at its suspension point (rustc: the
     /// poll's result is dead before the yield)
     poll_scratch: Vec<(u32, u32, usize)>,
@@ -300,6 +477,12 @@ struct Coro {
     /// suspension points: (block ending in the Pending return, block to resume at, block
     /// running the drops when the coroutine is dropped there)
     suspends: Vec<(u32, u32, u32)>,
+    /// each suspension point's `.await`, by where its operand starts in the source
+    await_at: Vec<u32>,
+    /// the drop flags (new_drop_flag)
+    flags: Vec<DropFlag>,
+    /// the expression each slot and value was made for
+    origin: Box<coro::CoroOrigin>,
     /// the shared end of the cancel paths (marks the coroutine returned, then pending_ret)
     cancel_end: Option<u32>,
     /// returns Poll::Pending (nothing else)
@@ -307,6 +490,29 @@ struct Coro {
     /// panics: polled after completion / after a panic
     after_done: u32,
     after_panic: u32,
+}
+
+/// A coroutine body's drop flag: what the source lowered when it was made, the expression that had
+/// ended last by then (CoroOrigin; a temporary's own value), and what the flag says.
+struct DropFlag {
+    v: VReg,
+    pos: u32,
+    expr: u32,
+    of: FlagOf,
+}
+
+/// What a drop flag says when it is set, by its owner; a path is the (variant, field) steps to a part.
+enum FlagOf {
+    /// the local owns a value
+    Local(u32),
+    /// this part of the local was moved out
+    LocalPart(u32, Vec<(u32, u32)>),
+    /// the temporary at this address owns a value
+    Temp(VReg, TyId),
+    /// so does an operand held while later ones are evaluated
+    Guard(VReg, TyId),
+    /// this part of the temporary with that flag was moved out
+    TempPart(VReg, Vec<(u32, u32)>),
 }
 
 /// One drop of a scope exit (exit_actions): a local by its drop flag, or a temporary (by its
@@ -381,7 +587,6 @@ pub struct Lcx<'a> {
     /// Relaxed Rust D3: the run-time disjoint-index checks of this body's clean verdict ((earlier,
     /// later) index expressions), and the slot each earlier index is kept in (by its span).
     d3: Option<std::sync::Arc<Vec<(relax_types::mir::Span, relax_types::mir::Span)>>>,
-    d3_slots: HashMap<(u32, u32, u32), u32>,
     /// lowering a const/static initializer: borrowed temporaries live in static memory
     /// (rustc's constant promotion), not on the initializer's stack
     const_init: bool,
@@ -395,15 +600,12 @@ pub struct Lcx<'a> {
     cur_fn: u32,
     /// Re-lowering a direct edge for RELAX_SHAPE_VERIFY.
     shape_shadow: Option<Box<shape::Shadow>>,
-    /// RELAX_SHAPE_VERIFY: the direct calls erased so far (the key at its shapes, the call's own).
-    shape_calls: Vec<(FnKey, FnKey)>,
     pub b: &'a Body,
-    closure_storage: HashMap<u32, crate::layout::ClosureStorage>,
     pub f: Func,
     cur: u32,
     pos: u32,
     scratch: LcxScratch,
-    loops: Vec<LoopCx>,
+    rare: Option<Box<RareLcx>>,
     /// Some(ptr) when the function returns through a hidden pointer
     sret: Option<VReg>,
     ret_ty: TyId,
@@ -413,47 +615,14 @@ pub struct Lcx<'a> {
     pub errors: Vec<String>,
     /// Body-local answers, discarded if nested constant evaluation re-collects types.
     query_epoch: u64,
-    layouts: HashMap<TyId, &'static Layout>,
-    /// the layouts answered so far (jit.rs frame_missing) by type, with the coroutines whose frame
-    /// each is missing; and the slots whose size came from one. A coroutine body publishes its
-    /// frame only when none of its saved slots did (finish).
-    partial_tys: HashMap<TyId, Vec<TyId>>,
-    partial_slots: HashMap<u32, Vec<TyId>>,
-    /// the coroutines whose layout so far this coroutine body's own upvars hold (always saved)
-    partial_upvars: Vec<TyId>,
-    /// Repeated uses of a type need the same cleanup decision.
-    drop_types: HashMap<TyId, bool>,
-    /// Trait dispatch is fully monomorphized here; repeated calls in this body share it.
-    trait_methods: HashMap<(DefId, crate::types::TyList), crate::instance::Instance>,
-    /// drop scopes: locals (index) that own a value needing drop, innermost last
-    scope_locals: Vec<u32>,
-    /// a coroutine body's slots whose type holds a coroutine by value, in creation order: (the
-    /// slot, the address it was made with, the scope depth its storage lives to; None: a
-    /// temporary of the statement that made it). Where that storage ends, lowering emits
-    /// `Inst::StorageDead` (rustc's StorageDead), which the coroutine transform reads to leave the
-    /// slot out of the frame where nothing reaches it any more
-    sd: Vec<(u32, VReg, Option<usize>)>,
-    /// a type -> whether it holds a coroutine by value
-    holds_coro_memo: HashMap<TyId, bool>,
-    /// an async fn's pattern parameter's bindings, declared right after the parameter's whole
-    /// argument rather than at their own number (typeck numbers them after every parameter):
-    /// binding local -> (the argument's local, its order among the pattern's bindings)
-    decl_after: HashMap<u32, (u32, u32)>,
     /// while an async fn's pattern parameter is bound: its argument's local, the bindings so far
     decl_follow: Option<(u32, u32)>,
-    /// instructions run at function entry (drop flag initialisation)
-    entry_inits: Vec<Inst>,
     /// fold branches on known constants (a check only); the registers a fold relied on, which must
     /// be written exactly once by the finished function (checked in lower_checked_body)
     pub(crate) fold: bool,
     pub(crate) fold_regs: std::cell::RefCell<Vec<VReg>>,
-    /// rvalue temporaries to drop at the end of the current statement (with a drop flag
-    /// when parts may have been moved out)
-    stmt_temps: Vec<(VReg, TyId, Option<VReg>)>,
     /// owner of the place a pattern currently matches (by-value bindings move out of it)
     match_root: Option<MatchRoot>,
-    /// environment drop flags (env, offset) of by-value captures before body ownership
-    capture_flag: HashMap<u32, (VReg, i32)>,
     /// the kind of the closure whose body this is (its env is borrowed unless FnOnce)
     closure_kind: Option<relax_types::upvar::ClosureKind>,
     /// the place expression the pattern being bound matches (a match or `if let` scrutinee):
@@ -464,52 +633,17 @@ pub struct Lcx<'a> {
     /// a `let` initializer (parens peeled) read whole only to match its pattern against: no move
     /// out of it but its pattern's by-value bindings (checked at the `let`)
     scrut_read: Option<ExprId>,
-    /// drop flags of evaluated operands not yet consumed (guard_operand): on an exit they drop
-    /// before the statement's temporaries (rustc: an operand's drop is scheduled in the scope of
-    /// the expression using it, nested inside the statement's temporary scope)
-    guard_flags: HashMap<VReg, ()>,
     /// while lowering an edition-2024 `if let` condition: the scope its scrutinee temporaries
     /// belong to (they drop with its bindings, in creation order)
     cond_rescope: Option<usize>,
     /// the next indirect call is a virtual call of a #[track_caller] trait method: it passes
     /// the caller location (the vtable holds the tracked fn itself)
     indirect_tracked: bool,
-    /// integer SIMD values evaluated at compile time: (slot base, offset) -> their bytes
-    pub(crate) simd_consts: HashMap<(u32, i32), Vec<u8>>,
-    /// Temporaries living to the end of a scope and their optional drop flags.
-    scope_temps: Vec<(VReg, TyId, Option<VReg>)>,
-    /// Per temporary, how many locals in its own scope were declared before it.
-    scope_temp_pos: Vec<usize>,
-    scope_marks: Vec<ScopeMark>,
-    /// or-pattern -> vreg holding the index of the alternative that matched (set by test_pat,
-    /// read by bind_pat_place: bindings come from the matching alternative)
-    or_sel: HashMap<u32, VReg>,
-    /// makepad inspect: probe points of this body (and whether each was placed), and the `let`
-    /// locals in scope while lowering (innermost last)
-    probe_pts: Vec<(ProbePoint, bool)>,
-    watch_fields: Vec<WatchField>,
-    probe_scope: Vec<u32>,
-    /// or-pattern alternatives fixed at compile time (a guarded arm tried one alternative
-    /// combination at a time, rustc's per-candidate guard evaluation)
-    or_force: HashMap<u32, usize>,
-    /// moves out of the scrutinee recorded while binding a guarded arm: they happen only once
-    /// the guard holds (rustc binds by reference for the guard, by value after it)
-    defer_moves: Option<Vec<PendingMove>>,
     /// drop_tree is below a packed struct: dropped parts go through an aligned copy
     drop_misaligned: bool,
-    /// temporary drop flag -> parts moved out of that temporary (path, flag)
-    temp_moved: HashMap<u32, Vec<(Vec<(u32, u32)>, VReg)>>,
-    /// operands of `&` in extending position, mapped to the initializing let's scope
-    extend_ops: HashMap<u32, usize>,
-    /// `super let` statements (by statement index) in extending position, mapped to the scope of
-    /// the `let` that extends them (rustc region.rs `extended_super_lets`)
-    extended_super_lets: HashMap<u32, usize>,
     /// field path (variant, field)* from `match_root`'s local to the place the pattern being
     /// bound matches; None below a dereference (nothing can be moved out there)
     pat_path: Option<Vec<(u32, u32)>>,
-    /// per local: field paths moved out of it, each with a flag (1 = moved out); the local's
-    /// drop skips moved subtrees (partial moves)
-    field_moved: HashMap<u32, Vec<(Vec<(u32, u32)>, VReg)>>,
     /// the place being lowered is written or mutably borrowed (DerefMut / IndexMut)
     want_mut: bool,
     /// the unreachable block opened after the last diverging expression
@@ -517,8 +651,6 @@ pub struct Lcx<'a> {
     /// > 0 while emitting a cleanup pad or a drop: calls there are plain calls (a panic in a
     /// destructor is not unwound into the same cleanup again)
     nounwind: u32,
-    /// cleanup pad blocks by (drop action key, next block); the Resume block under the empty key
-    pad_cache: HashMap<Vec<u64>, u32>,
     /// the unwind target of calls emitted now: None = from the drop state (cleanup_pad);
     /// Some(p) = this pad (Some(None): no cleanup) -- a drop in a sequence of drops unwinds
     /// into the drops after it, never into itself
@@ -536,6 +668,9 @@ pub struct Lcx<'a> {
     tree_cx: Option<TreeCx>,
 
 }
+
+// Made and moved once per body: what a body can do without belongs in RareLcx, what it fills in LcxTables.
+const _: () = assert!(std::mem::size_of::<Lcx>() <= 960);
 
 /// A definition's path as source names it: an impl's item is named through its self type
 /// (`ttf_parser::Face::parse`; a trait impl's `ttf_parser::<Face as Trait>::method`), not by the
@@ -685,79 +820,52 @@ impl<'a> Lcx<'a> {
         let entry = f.block();
         let n = b.locals.len();
         let ret = u.tcx.normalize_erasing_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), b.ret);
-        let mut closure_storage = HashMap::default();
-        for &ce in b.min_captures.keys() { closure_storage.insert(ce, crate::layout::ClosureStorage::for_codegen(&u.prog, &u.tcx, b, ce)); }
+        let mut rare: Option<Box<RareLcx>> = None;
+        for &ce in b.min_captures.keys() { rare.get_or_insert_default().closure_storage.insert(ce, crate::layout::ClosureStorage::for_codegen(&u.prog, &u.tcx, b, ce)); }
         // this body's version is the truth for its closures' environments, also once a live edit
         // replaced the version (their generic instances may be built only then)
-        u.lay.note_closure_storages(&u.prog, &u.tcx, b, closure_storage.iter().map(|(ce, s)| (*ce, s)));
+        u.lay.note_closure_storages(&u.prog, &u.tcx, b, rare.iter().flat_map(|r| &r.closure_storage).map(|(ce, s)| (*ce, s)));
         // the verdict's disjoint-index checks belong in verified code only (unverified code and its
         // twins run as written, SPEC-V)
         let d3 = if plain_calls || (cur_fn as usize) >= u.fns.len() { None } else { u.disjoint_checks(cur_fn) };
+        let probe_pts: Vec<_> = PROBE_POINTS.try_with(|p| p.borrow().iter().filter(|x| lowers_slot(u, x.slot, cur_fn)).map(|x| (x.clone(), false)).collect()).unwrap_or_default();
+        if !probe_pts.is_empty() { rare.get_or_insert_default().probe_pts = probe_pts; }
+        let watch_fields: Vec<_> = WATCH_FIELDS.try_with(|p| p.borrow().iter().filter(|x| lowers_slot(u, x.slot, cur_fn)).cloned().collect()).unwrap_or_default();
+        if !watch_fields.is_empty() { rare.get_or_insert_default().watch_fields = watch_fields; }
         Lcx {
             asm_target: None,
-            closure_storage,
             u,
             cur_fn,
             shape_shadow: None,
-            shape_calls: Vec::new(),
             plain_calls,
             ctfe_steps,
             in_promoted: false,
             d3,
-            d3_slots: HashMap::default(),
             b,
             f,
             cur: entry,
             pos: 0,
             scratch: LcxScratch::take(n),
-            loops: Vec::new(),
+            rare,
             sret: None,
             ret_ty: ret,
             closure_of: None,
             new_closures: Vec::new(),
             errors: Vec::new(),
             query_epoch: u.tcx.collect_epoch.load(std::sync::atomic::Ordering::Relaxed),
-            layouts: HashMap::default(),
-            partial_tys: HashMap::default(),
-            partial_slots: HashMap::default(),
-            partial_upvars: Vec::new(),
-            drop_types: HashMap::default(),
-            trait_methods: HashMap::default(),
-            scope_locals: Vec::new(),
-            sd: Vec::new(),
-            holds_coro_memo: HashMap::default(),
-            decl_after: HashMap::default(),
             decl_follow: None,
-            entry_inits: Vec::new(),
             fold: u.prog.session.options.const_fuel,
             fold_regs: std::cell::RefCell::new(Vec::new()),
             caller_loc: None,
-            stmt_temps: Vec::new(),
             match_root: None,
-            scope_temps: Vec::new(),
-            scope_temp_pos: Vec::new(),
-            scope_marks: vec![ScopeMark::default()],
-            or_sel: HashMap::default(),
-            probe_pts: PROBE_POINTS.try_with(|p| p.borrow().iter().filter(|x| lowers_slot(u, x.slot, cur_fn)).map(|x| (x.clone(), false)).collect()).unwrap_or_default(),
-            probe_scope: Vec::new(),
-            watch_fields: WATCH_FIELDS.try_with(|p| p.borrow().iter().filter(|x| lowers_slot(u, x.slot, cur_fn)).cloned().collect()).unwrap_or_default(),
-            or_force: HashMap::default(),
-            defer_moves: None,
             drop_misaligned: false,
-            temp_moved: HashMap::default(),
-            capture_flag: HashMap::default(),
             closure_kind: None,
             match_scrut: None,
             pat_through_ref: false,
             scrut_read: None,
-            guard_flags: HashMap::default(),
             cond_rescope: None,
             indirect_tracked: false,
-            simd_consts: HashMap::default(),
-            extend_ops: Default::default(),
-            extended_super_lets: Default::default(),
             pat_path: None,
-            field_moved: HashMap::default(),
             want_mut: false,
             const_init: false,
             // the crate's profile (cfg(overflow_checks): `makepad test`'s, unitgraph.rs TEST_PROFILE);
@@ -765,7 +873,6 @@ impl<'a> Lcx<'a> {
             overflow_checks: u.prog.file_crate.get(b.file as usize).and_then(|&k| u.prog.crates.get(k as usize)).is_some_and(|c| c.cfg.holds("overflow_checks")),
             dead_blk: None,
             nounwind: 0,
-            pad_cache: HashMap::default(),
             pad_fixed: None,
             building_pad: false,
             exit_drop: false,
@@ -774,6 +881,13 @@ impl<'a> Lcx<'a> {
             tree_cx: None,
         }
     }
+
+    /// The rare state of a body known to have some (a key of it was found before).
+    fn rare(&self) -> &RareLcx { self.rare.as_deref().expect("rare lowering state") }
+
+    fn rare_mut(&mut self) -> &mut RareLcx { self.rare.get_or_insert_default() }
+
+    fn push_loop(&mut self, l: LoopCx) { self.scratch.loops.push(l) }
 
     /// A field of a provided crate's type is read only when its layout is the same on both
     /// sides (provided.rs `trusted`, or a handle laid out as rustc does: Unit::provided_rustc_layout);
@@ -979,19 +1093,6 @@ impl<'a> Lcx<'a> {
         let prog = &self.u.prog;
         self.errors.push(prog.record_error(self.b.file, pos, "lower", msg));
     }
-}
-
-fn ret_fits(l: &[Leaf]) -> bool {
-    let mut ni = 0;
-    let mut nf = 0;
-    for x in l {
-        if x.cls == Cls::I {
-            ni += 1;
-        } else {
-            nf += 1;
-        }
-    }
-    ni <= 2 && nf <= 2
 }
 
 /// Indices (pattern index, field index) for tuple-like patterns with `..`.

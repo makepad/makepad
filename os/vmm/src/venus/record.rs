@@ -13,11 +13,11 @@ struct Pipeline {
 
 #[derive(Default)]
 pub(super) struct Recording {
-    pipelines: HashMap<u64, Pipeline>,
-    passes: HashMap<u64, Pass>,
-    framebuffers: HashMap<u64, Framebuffer>,
-    pools: HashMap<u64, BTreeSet<u64>>,
-    buffers: HashMap<u64, Commands>,
+    pipelines: FastMap<u64, Pipeline>,
+    passes: FastMap<u64, Pass>,
+    framebuffers: FastMap<u64, Framebuffer>,
+    pools: FastMap<u64, BTreeSet<u64>>,
+    buffers: FastMap<u64, Commands>,
     bytes: u64,
 }
 
@@ -109,7 +109,8 @@ impl Vulkan {
     }
 
     fn pipelines(&mut self, r: &mut Reader<'_>, w: &mut Writer, graphics: bool) -> Result<()> {
-        r.null()?; // no pipeline cache
+        let cache = r.u64()?;
+        if cache != 0 { self.check(cache, Kind::PipelineCache)?; }
         let n = r.count()?;
         ensure(n > 0 && n <= MAX_OBJECTS - self.objects.len())?;
         let mut jobs = Vec::new();
@@ -137,7 +138,7 @@ impl Vulkan {
         w.u64(n as u64);
         for (op, pipeline) in jobs {
             let id = r.u64()?;
-            let handle = self.create(op)?;
+            let handle = self.create_pipeline(op)?;
             self.insert(id, Kind::Pipeline, Some(handle))?;
             self.recording.pipelines.insert(id, pipeline);
             w.u64(id);
@@ -180,7 +181,7 @@ impl Vulkan {
                     67 => {
                         let handle = self.remove(id, Kind::Pipeline)?.ok_or(Fatal)?;
                         self.recording.pipelines.remove(&id);
-                        self.done(GpuOp::DestroyPipeline(handle))?;
+                        self.destroy_pipeline(handle)?;
                     }
                     81 => {
                         self.remove(id, Kind::Framebuffer)?;
@@ -207,7 +208,7 @@ impl Vulkan {
                 w.created(id);
             }
             82 | 167 => {
-                let pass = Pass::read(r, op == 167)?;
+                let pass = Pass::read(r, op == 167, &self.caps.images)?;
                 let id = r.output()?;
                 self.insert(id, Kind::RenderPass, None)?;
                 self.recording.passes.insert(id, pass);
@@ -353,7 +354,7 @@ impl Batch {
 
     fn draw_state(&mut self, draw: DrawConfig) -> Result<()> {
         let (attachments, [x, y, w, h]) = self.pass.ok_or(Fatal)?;
-        ensure(attachments == draw.attachments)?;
+        ensure(attachments.compatible(&draw.attachments))?;
         let viewport = draw.viewport.or(self.viewport).ok_or(Fatal)?;
         if self.emitted_viewport != Some(viewport) {
             self.push(RecordCmd::SetViewport(viewport), 0)?;
@@ -455,6 +456,30 @@ impl Batch {
                     self.push(cmd, 0)?;
                 }
             }
+            113 | 114 | 122 => {
+                let src = vk.get(r.u64()?, Kind::Image)?;
+                ensure(matches!(r.u32()?, 1 | 6))?; // GENERAL or TRANSFER_SRC_OPTIMAL
+                let dst = vk.get(r.u64()?, Kind::Image)?;
+                ensure(matches!(r.u32()?, 1 | 7))?; // GENERAL or TRANSFER_DST_OPTIMAL
+                let formats = [vk.image_info(src)?.format, vk.image_info(dst)?.format];
+                let n = r.count()?;
+                ensure(n != 0)?;
+                if op == 114 {
+                    // The filter follows the regions on the wire.
+                    ensure(n <= r.remaining() / BLIT_BYTES)?;
+                    let regions = (0..n).map(|_| image_region(r, formats, true)).collect::<Result<Vec<_>>>()?;
+                    let op = ImageOp::Blit(match r.u32()? {
+                        0 => FilterMode::Nearest, 1 => FilterMode::Linear, _ => return Err(Fatal),
+                    });
+                    for region in regions { self.push(ImageToImage { src, dst, op, region }, 0)?; }
+                } else {
+                    let op = if op == 113 { ImageOp::Copy } else { ImageOp::Resolve };
+                    for _ in 0..n {
+                        let region = image_region(r, formats, false)?;
+                        self.push(ImageToImage { src, dst, op, region }, 0)?;
+                    }
+                }
+            }
             117 | 118 => {
                 let id = r.u64()?;
                 let dst = vk.get(id, Kind::Buffer)?;
@@ -503,11 +528,48 @@ impl Batch {
     }
 }
 
+/// VkImageSubresourceLayers of the only level and layer of an image.
+fn subresource(r: &mut Reader<'_>, format: ImageFormat) -> Result<()> {
+    ensure(graphics::four_words(r)? == [if format.is_depth() { 2 } else { 1 }, 0, 0, 1])
+}
+
+/// VkImageBlit has a subresource, an array length and two corners for each image.
+const BLIT_BYTES: usize = 2 * (16 + 8 + 24);
+
+/// VkImageCopy and VkImageResolve have an offset for each image and one
+/// extent. VkImageBlit has two corners for each image.
+fn image_region(r: &mut Reader<'_>, formats: [ImageFormat; 2], corners: bool) -> Result<ImageRegion> {
+    let mut images = [[0; 4]; 2];
+    for (image, format) in images.iter_mut().zip(formats) {
+        subresource(r, format)?;
+        if corners {
+            r.array(2)?;
+            let [[x0, y0, z0], [x1, y1, z1]] = [[r.u32()?, r.u32()?, r.u32()?], [r.u32()?, r.u32()?, r.u32()?]];
+            ensure(matches!((z0, z1), (0, 1) | (1, 0)))?;
+            *image = [x0, y0, x1, y1];
+        } else {
+            let (x, y) = (r.u32()?, r.u32()?);
+            ensure(r.u32()? == 0)?;
+            *image = [x, y, x, y];
+        }
+    }
+    if !corners {
+        let (width, height) = (r.u32()?, r.u32()?);
+        ensure(r.u32()? == 1)?;
+        for image in &mut images {
+            image[2] = image[2].checked_add(width).ok_or(Fatal)?;
+            image[3] = image[3].checked_add(height).ok_or(Fatal)?;
+        }
+    }
+    let [src, dst] = images;
+    Ok(ImageRegion { src, dst })
+}
+
 fn image_copy(r: &mut Reader<'_>, image: ImageCreateInfo) -> Result<(u64, u32, [u32; 4])> {
     let (offset, row, rows) = (r.u64()?, r.u32()?, r.u32()?);
-    let [aspect, mip, layer, count] = graphics::four_words(r)?;
-    let expected = if image.format == ImageFormat::D32F { 2 } else { 1 };
-    ensure(offset % 4 == 0 && aspect == expected && (mip, layer, count) == (0, 0, 1))?;
+    let texel = image.format.bytes_per_texel();
+    ensure(offset % u64::from(texel) == 0)?;
+    subresource(r, image.format)?;
     let (x, y, z) = (r.u32()?, r.u32()?, r.u32()?);
     let (width, height, depth) = (r.u32()?, r.u32()?, r.u32()?);
     ensure(z == 0 && depth == 1 && (rows == 0 || rows >= height))?;
@@ -515,7 +577,7 @@ fn image_copy(r: &mut Reader<'_>, image: ImageCreateInfo) -> Result<(u64, u32, [
     ensure(height > 0 && height <= image.height.saturating_sub(y))?;
     let stride = if row == 0 { width } else { row };
     ensure(stride >= width)?;
-    Ok((offset, stride.checked_mul(4).ok_or(Fatal)?, [x, y, width, height]))
+    Ok((offset, stride.checked_mul(texel).ok_or(Fatal)?, [x, y, width, height]))
 }
 
 fn barriers(vk: &Vulkan, r: &mut Reader<'_>, v2: bool) -> Result<()> {
@@ -593,7 +655,7 @@ mod tests {
         pass.u64(1);
         pass.words(&[0, 2]);
         pass.zeros(40);
-        let attachments = Pass::read(&mut Reader::new(&pass.0), false).unwrap().attachments;
+        let attachments = Pass::read(&mut Reader::new(&pass.0), false, &vk.caps.images).unwrap().attachments;
         let draw = DrawConfig { attachments, streams: [None; 2], viewport: None, scissor: None };
         for (id, draw) in [(3, None), (4, Some(draw))] {
             vk.insert(id, Kind::Pipeline, Some(Handle(100 + id))).unwrap();
@@ -638,6 +700,44 @@ mod tests {
             BindPipeline(Handle(103)), PushConstants { offset: 4, data: c }, Dispatch([4, 5, 6]),
         ] if a.as_ref() == [1; 8] && b.as_ref() == [2; 4] && c.as_ref() == [1, 1, 1, 1, 3, 3, 3, 3]
             && *v == viewport));
+    }
+
+    #[test]
+    fn image_commands_check_the_bytes_of_every_region() {
+        let mut vk = Vulkan::soft().unwrap();
+        let info = ImageCreateInfo { width: 8, height: 8, format: ImageFormat::Rgba8, row_pitch: None,
+            usage: ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, samples: Samples::One };
+        for id in [1, 2] {
+            let image = Handle(100 + id);
+            vk.insert(id, Kind::Image, Some(image)).unwrap();
+            vk.resources.images.insert(image.0, info);
+        }
+        let decode = |op: u32, count: u32, regions: usize| {
+            let mut w = Writer::default();
+            w.u64(1);
+            w.u32(6);
+            w.u64(2);
+            w.u32(7);
+            w.u32(count);
+            w.u64(count.into());
+            for _ in 0..regions {
+                for _ in 0..2 {
+                    w.words(&[1, 0, 0, 1]);
+                    if op == 114 { w.u64(2); w.words(&[0, 0, 0, 4, 4, 1]); } else { w.words(&[0, 0, 0]); }
+                }
+                if op != 114 { w.words(&[4, 4, 1]); }
+            }
+            if op == 114 { w.u32(0); }
+            let mut batch = Batch { remaining: vk.budget, ..Default::default() };
+            batch.decode(&vk, op, &mut Reader::new(&w.0)).map(|_| batch.commands)
+        };
+        for (op, expected) in [(113, ImageOp::Copy), (122, ImageOp::Resolve), (114, ImageOp::Blit(FilterMode::Nearest))] {
+            let commands = decode(op, 3, 3).unwrap();
+            assert_eq!(commands.len(), 3);
+            assert!(commands.iter().all(|c| matches!(c, RecordCmd::ImageToImage { op, region, .. }
+                if *op == expected && *region == ImageRegion { src: [0, 0, 4, 4], dst: [0, 0, 4, 4] })), "{op}");
+            for count in [0, 4, 64] { assert!(decode(op, count, 3).is_err(), "{op} {count}"); }
+        }
     }
 
     #[test]
@@ -717,7 +817,7 @@ mod tests {
     #[test]
     fn image_copy_pitch_checks_multiplication_and_packed_rows() {
         let image = ImageCreateInfo { width: 10, height: 12, format: ImageFormat::Rgba8,
-            row_pitch: None, usage: ImageUsage::TRANSFER_SRC };
+            row_pitch: None, usage: ImageUsage::TRANSFER_SRC, samples: Samples::One };
         let read = |row, image| {
             let mut w = Writer::default();
             w.u64(16);
@@ -731,6 +831,9 @@ mod tests {
         assert_eq!(region(5), Err(Fatal));
         assert_eq!(region(1 << 30), Err(Fatal));
         assert_eq!(read(16, ImageCreateInfo { format: ImageFormat::D32F, ..image }), Err(Fatal));
+        let half = ImageCreateInfo { format: ImageFormat::Rgba16F, ..image };
+        assert_eq!(read(16, half), Ok((16, 128, [4, 5, 6, 7])));
+        assert_eq!(read(1 << 29, half), Err(Fatal));
         assert_eq!(read(16, ImageCreateInfo { width: 9, ..image }), Err(Fatal));
         assert_eq!(read(16, ImageCreateInfo { height: 11, ..image }), Err(Fatal));
     }

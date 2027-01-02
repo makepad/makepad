@@ -270,17 +270,14 @@ impl Device {
 
     /// Reads `len` bytes of `src` at `offset`.
     pub fn download(&self, src: &Buffer, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; len];
         if let Some(p) = src.mapped() {
-            unsafe { std::ptr::copy_nonoverlapping(p.add(offset as usize), out.as_mut_ptr(), len) };
-            return Ok(out);
+            return Ok(unsafe { std::slice::from_raw_parts(p.add(offset as usize), len) }.to_vec());
         }
         let staging = self.buffer(len as u64, crate::memory::BufferKind::Staging)?;
         let mut s = self.stream(0)?;
         s.begin()?;
         s.copy(src, offset, &staging, 0, len as u64);
         s.submit_wait()?;
-        unsafe { std::ptr::copy_nonoverlapping(staging.mapped().unwrap(), out.as_mut_ptr(), len) };
-        Ok(out)
+        Ok(unsafe { std::slice::from_raw_parts(staging.mapped().unwrap(), len) }.to_vec())
     }
 }

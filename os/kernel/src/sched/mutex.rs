@@ -5,7 +5,7 @@
 //! CPU reads the board without a lock and without touching a thread that may be gone.
 use super::futex::{futex_wait, futex_wake};
 use crate::arch::x86_64::percpu::{self, cpu};
-use crate::arch::x86_64::time::ticks_to_ns;
+use crate::arch::x86_64::time::{monotonic_ns, ticks_to_ns};
 use crate::arch::x86_64::X64;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -84,6 +84,13 @@ pub type KMutexGuard<'a, T, const RANK: u8> = makepad_os_core::sync::KMutexGuard
 /// The mutex wait `tid` has published, if it is blocked on one.
 pub fn wait_of(tid: u64) -> Option<MutexWait> {
     BOARD.iter().filter(|s| s.tid.load(Ordering::Acquire) == tid).find_map(|s| s.wait.observe())
+}
+
+/// When the longest wait for a mutex of `rank` still outstanding began, for a watchdog.
+pub fn oldest_wait_ns(rank: u8) -> Option<u64> {
+    let since = BOARD.iter().filter(|s| s.tid.load(Ordering::Acquire) != 0).filter_map(|s| s.wait.observe())
+        .filter(|w| w.rank == rank).map(|w| w.since_ticks).min()?;
+    Some(monotonic_ns().saturating_sub(ticks_to_ns(X64::read_timestamp_ticks().saturating_sub(since))))
 }
 
 /// Ranks as a list (`105,120`), from bit `b` = rank `base + b`.

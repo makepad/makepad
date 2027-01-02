@@ -32,6 +32,11 @@ use core::fmt;
 /// supplies a private upper for generated files such as Cargo.lock.
 pub const BUILD_LOWER: &str = "/run/devhub/base";
 pub const BUILD_ROOT: &str = "/src";
+/// Temporary files stay on the guest's private disk, which PID 1 prepares: through the lease
+/// share each would cost the host's store a commit. Only the guest names it to its commands:
+/// an image whose PID 1 does not make the folder keeps the one it has.
+pub const BUILD_TMP: &str = "/target/tmp";
+pub const BUILD_TMP_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 
 /// The host publishes only verified archives. The PTY child expands them
 /// into private Linux storage, with a separate copy for a mutable app home.
@@ -58,7 +63,6 @@ pub const BUILD_ENV: &[(&str, &str)] = &[
     ("CARGO_NET_OFFLINE", "true"), ("HOME", "/tmp"), ("PATH", "/lease/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/target/cargo-home/bin"),
     ("DEVHUB_KEEP", "/lease/keep"), ("DEVHUB_YIELD", "/lease/yield"),
     ("DEVHUB_TOLD", "/lease/told"), ("MAKEPAD_TEST_ARTIFACTS", "/lease/artifacts"),
-    ("TMPDIR", "/lease/tmp"), ("TMP", "/lease/tmp"), ("TEMP", "/lease/tmp"),
 ];
 
 /// The four bytes every frame starts with.

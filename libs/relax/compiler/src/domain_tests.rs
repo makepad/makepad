@@ -48,7 +48,7 @@ fn fixture() -> (Box<Unit>, u64, std::path::PathBuf) {
     fixture_of(FIXTURE, "fixture")
 }
 
-fn fixture_of(source: &str, entry_name: &str) -> (Box<Unit>, u64, std::path::PathBuf) {
+pub(crate) fn fixture_of(source: &str, entry_name: &str) -> (Box<Unit>, u64, std::path::PathBuf) {
     fixture_in("fixture.rs", source, entry_name)
 }
 
@@ -192,7 +192,7 @@ fn launch(u: &mut Unit, entry: u64, id: Option<DomainId>, flags: &[AtomicU64; 4]
     launch_with(u, entry, id, flags.as_ptr() as u64)
 }
 
-fn launch_with(u: &mut Unit, entry: u64, id: Option<DomainId>, arg: u64) -> (DomainId, u64, std::thread::JoinHandle<()>) {
+pub(crate) fn launch_with(u: &mut Unit, entry: u64, id: Option<DomainId>, arg: u64) -> (DomainId, u64, std::thread::JoinHandle<()>) {
     try_launch_with(u, entry, id, arg, false).unwrap()
 }
 
@@ -728,6 +728,53 @@ fn first_domain_reuses_only_published_boot_crates() {
     let (root, reused, new) = std::thread::scope(|s| s.spawn(|| graph.run(up)).join().unwrap().unwrap());
     assert_eq!((reused, new.len()), (1, 1));
     assert_eq!(shared_dependency(&f.unit, root), a);
+}
+
+/// Clear, open, close, clear, open: the app compiles every time, and the boot app's crates stay.
+#[test]
+fn retired_crates_load_and_compile_again_every_time() {
+    use crate::lower::shape::{PoolKey, ShapeKey};
+    isolated_test!(retired_crates_load_and_compile_again_every_time);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b", "app"]);
+    let up = f.address();
+    let c = &graph.graph.crates[0];
+    let boot = crate::modules::NewCrate { name: c.name.clone(), path: c.src_path.clone(), edition: c.edition,
+        cfg: f.cfg.clone(), deps: vec![], proc_macro: false };
+    // SAFETY: the fixture owns the unit until the loader returns. Only its owner mutates it.
+    let a = crate::owner::call(crate::owner::Class::Program, || unsafe {
+        crate::modules::add_crates(up as *mut Unit, &[boot], false, None).unwrap().crates[0]
+    });
+    BootCrates::new(&graph.graph, &graph.cfgs, &graph.order, &[a, u32::MAX, u32::MAX]).publish();
+    let load = || std::thread::scope(|s| s.spawn(|| graph.run(up)).join().unwrap().unwrap());
+    let (mut roots, mut nodes) = (HashSet::new(), HashSet::new());
+    for _ in 0..3 {
+        let (root, reused, new) = load();
+        assert_eq!((reused, new.len()), (1, 2), "only the boot crate is shared");
+        assert!(roots.insert(root) && nodes.insert(f.unit.prog.crates[root as usize].node()), "a revision of its own");
+        let b = f.unit.prog.crates[root as usize].deps.iter().find(|(name, _)| f.unit.prog.syms.str(*name) == "b").unwrap().1;
+        assert_eq!(shared_dependency(&f.unit, b), a);
+        let slots = [root, b].map(|k| f.unit.fn_id(crate::jit::FnKey::Inst(value_def(&f.unit, k).unwrap(), vec![])));
+        for slot in slots {
+            assert!(!f.unit.fns[slot as usize].is_compiled(), "the last launch's code");
+            // SAFETY: the fixture's unit, on its owner.
+            assert_ne!(crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::compile_slot(up as *mut Unit, slot) }), 0);
+        }
+        assert_eq!(load(), (root, 3, vec![]), "warm until the cache is cleared");
+        // What a generic function of the app leaves: its slot lends its code to every equal shape.
+        let key = PoolKey::Inst(ShapeKey { def: value_def(&f.unit, root).unwrap(), args: vec![] });
+        assert_eq!(f.unit.shape_pool.exemplar_or_register(key.clone(), slots[0]), slots[0]);
+        // SAFETY: the fixture's unit, live until the test ends.
+        unsafe { crate::run::set_running_unit(up as *mut Unit) };
+        assert_eq!((retire_loaded(), retire_loaded()), (2, 0));
+        // SAFETY: null names no unit.
+        unsafe { crate::run::set_running_unit(std::ptr::null_mut()) };
+        assert!(f.unit.shape_pool.key_of_phys.is_empty() && f.unit.shape_pool.by_shape.is_empty(), "no code to borrow");
+        assert_eq!(f.unit.shape_pool.exemplar_or_register(key, slots[1]), slots[1], "the next of its shape compiles");
+        assert!(f.unit.shape_pool.evict_phys(slots[1]));
+        assert!(slots.iter().all(|&slot| f.unit.fns[slot as usize].is_compiled()), "what runs keeps its code");
+    }
 }
 
 #[test]
@@ -1638,6 +1685,76 @@ fn a_native_thread_in_no_domain_calls_into_the_runs_app() {
     domains().retain(|d| d.info.id != domain);
     crate::run::set_app_domain(0);
     drop(u);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// An app in a unit of its own whose host function calls it back before it returns (a HAL's frame
+// completion that is answered at once).
+const CALLED_BACK_FIXTURE: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+static TAPPED: AtomicU64 = AtomicU64::new(0);
+extern "C" fn tap(n: u64) -> u64 {
+    TAPPED.fetch_add(n, Ordering::SeqCst);
+    &TAPPED as *const AtomicU64 as usize as u64
+}
+fn fixture(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    let host: extern "C" fn(u64, u64) = unsafe { std::mem::transmute(a[0].load(Ordering::SeqCst) as usize) };
+    let f: extern "C" fn(u64) -> u64 = tap;
+    host(f as usize as u64, p as u64);
+    a[1].store(TAPPED.load(Ordering::SeqCst), Ordering::SeqCst);
+}
+"#;
+
+/// A child app linked into its own unit runs on that unit's block, beside the run's app. A host
+/// function that calls the child back on the child's own thread stays in the child: in the
+/// run's app the callback read that app's bytes as its own statics and slept for good on a
+/// "mutex" among them.
+#[test]
+fn a_callback_on_a_child_units_own_thread_stays_in_the_child() {
+    isolated_test!(a_callback_on_a_child_units_own_thread_stays_in_the_child);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut u, entry, root) = fixture_of(APP_CALL_FIXTURE, "fixture");
+    const APP: DomainId = 7;
+    crate::run::set_app_domain(APP);
+    let flags = [const { AtomicU64::new(0) }; 4];
+    let (domain, base, main) = launch(&mut u, entry, Some(APP), &flags);
+    wait(|| flags[0].load(Ordering::SeqCst) != 0);
+
+    let (mut child, child_entry, _) = fixture_in("child.rs", CALLED_BACK_FIXTURE, "fixture");
+    // (as a pooled child's unit is: never the process's default, no tier-up of its own)
+    child.aux = true;
+    child.tier1 = None;
+    let own = child.syms.dom0();
+    extern "C" fn thunk(p: *mut u8) {
+        let c = unsafe { &mut *(p as *mut [u64; 3]) };
+        let tap: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(c[0] as usize) };
+        c[1] = tap(5);
+        c[2] = current();
+    }
+    extern "C" fn host(tap: u64, out: u64) {
+        let out = unsafe { &*(out as *const [AtomicU64; 4]) };
+        let mut c = [tap, 0, 0];
+        assert!(crate::jit::app_call(thunk, &mut c as *mut [u64; 3] as *mut u8));
+        out[2].store(c[1], Ordering::SeqCst);
+        out[3].store(c[2], Ordering::SeqCst);
+    }
+    let seen = [const { AtomicU64::new(0) }; 4];
+    seen[0].store(host as *const () as usize as u64, Ordering::SeqCst);
+    // SAFETY: the child's unit and `seen` outlive the call, and nothing else runs in the unit.
+    unsafe { crate::jit::call_jit_in(&mut *child, own, child_entry, seen.as_ptr() as u64) }.unwrap_or_else(|e| panic!("{}", e.message));
+    let [_, tapped, at, block] = seen.each_ref().map(|v| v.load(Ordering::SeqCst));
+
+    flags[1].store(1, Ordering::SeqCst);
+    main.join().unwrap();
+    assert_eq!(block, own, "the callback ran in block {block:#x}, not the child's {own:#x} (the run's app: {base:#x})");
+    assert!((own..own + BLOCK_SIZE as u64).contains(&at), "the callback's static is at {at:#x}, outside the child's block");
+    assert_eq!(tapped, 5, "the child reads its callback's write");
+    assert_eq!(default_base(), u.syms.dom0(), "a child's unit is never the default domain's");
+    wait(|| info(domain).is_some_and(|i| i.threads == 0 && i.base == 0));
+    domains().retain(|d| d.info.id != domain);
+    crate::run::set_app_domain(0);
+    drop((child, u));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -4207,6 +4324,337 @@ fn a_run_ends_with_native_frames_in_it_and_no_host_lock_stays_held() {
     wait(|| CALLED_IN.load(Ordering::SeqCst) == 1);
     domains().retain(|d| d.info.id != domain);
     std::mem::forget(u);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+const REPLACED_APP: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+fn fixture(p: *mut u64) {
+    let a = p as usize;
+    let flags = move || unsafe { &*(a as *const [AtomicU64; 4]) };
+    let _parked = std::thread::spawn(move || { flags()[0].fetch_add(1, Ordering::SeqCst); loop { std::thread::park(); } });
+    let _waits = std::thread::spawn(move || {
+        let (_tx, rx) = std::sync::mpsc::channel::<u32>();
+        flags()[0].fetch_add(1, Ordering::SeqCst);
+        let _ = rx.recv();
+    });
+    let _spins = std::thread::spawn(move || { flags()[0].fetch_add(1, Ordering::SeqCst); loop { flags()[1].fetch_add(1, Ordering::Relaxed); } });
+    // main returns, or stays (2)
+    while flags()[2].load(Ordering::SeqCst) != 1 { std::thread::yield_now(); }
+}
+"#;
+
+/// A host replaces its app: the old one's threads end wherever they are, once its main returned or
+/// had its time for it, and its unit and memory go. The app beside it, in a unit of its own, goes on.
+#[test]
+fn a_replaced_app_ends_and_the_next_one_goes_on() {
+    isolated_test!(a_replaced_app_ends_and_the_next_one_goes_on);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let start = |flags: &'static [AtomicU64; 4]| {
+        let (mut u, entry, root) = fixture_of(REPLACED_APP, "fixture");
+        let (domain, base, main) = launch(&mut u, entry, None, flags);
+        let unit = AppUnit::new(u);
+        hold_unit(domain, &unit);
+        wait(|| flags[0].load(Ordering::SeqCst) == 3 && flags[1].load(Ordering::SeqCst) != 0);
+        (domain, base, main, std::sync::Arc::downgrade(&unit), root)
+    };
+    static FLAGS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+    let (old, old_base, old_main, old_unit, old_root) = start(&FLAGS[0]);
+    let (new, _, new_main, new_unit, new_root) = start(&FLAGS[1]);
+    FLAGS[0][2].store(1, Ordering::SeqCst);
+    let end = end_app(old, Duration::from_secs(60), Duration::from_secs(10)).expect("it ran");
+    assert!(end.left.is_empty(), "{:?}", end.left);
+    assert_eq!((end.threads, end.called_in), (3, 0), "main had returned");
+    old_main.join().unwrap();
+    assert!(old_unit.upgrade().is_none(), "its unit went with its last thread");
+    assert!(!blocks().contains(&old_base));
+    assert!(end_app(old, Duration::ZERO, Duration::ZERO).is_none());
+    let at = FLAGS[1][1].load(Ordering::SeqCst);
+    wait(|| FLAGS[1][1].load(Ordering::SeqCst) > at);
+    // this one's main never returns
+    let end = end_app(new, Duration::from_millis(20), Duration::from_secs(10)).expect("it runs");
+    assert!(end.left.is_empty(), "{:?}", end.left);
+    assert_eq!(end.threads, 4);
+    new_main.join().unwrap();
+    assert!(new_unit.upgrade().is_none());
+    for root in std::collections::BTreeSet::from([old_root, new_root]) {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An app's end and its run's meet, while another loader maps blocks all the time: one of them ends
+/// the app, and no address is free for a new block before the end that had it is over.
+#[test]
+fn an_ending_block_is_never_another_runs() {
+    isolated_test!(an_ending_block_is_never_another_runs);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const ROUNDS: usize = 4;
+    static FLAGS: [[AtomicU64; 4]; ROUNDS] = [const { [const { AtomicU64::new(0) }; 4] }; ROUNDS];
+    static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mapper = std::thread::spawn(|| {
+        while !OVER.load(Ordering::SeqCst) {
+            let block = crate::os::mem::alloc_rw(BLOCK_SIZE);
+            assert!(!is_ending(block), "a new block has the address of a run that still ends");
+            release(block);
+        }
+    });
+    for (round, flags) in FLAGS.iter().enumerate() {
+        let (mut u, entry, root) = fixture_of(REPLACED_APP, "fixture");
+        let (id, base, main) = launch(&mut u, entry, None, flags);
+        let unit = AppUnit::new(u);
+        hold_unit(id, &unit);
+        wait(|| flags[0].load(Ordering::SeqCst) == 3 && flags[1].load(Ordering::SeqCst) != 0);
+        let (start, up) = (std::sync::Barrier::new(2), unit.up() as usize);
+        let late = |first: bool| { start.wait(); if !first { std::thread::sleep(Duration::from_micros(200)); } };
+        let (app, run) = std::thread::scope(|s| {
+            let app = s.spawn(|| { late(round % 2 == 0); end_app(id, Duration::ZERO, Duration::from_secs(10)) });
+            let run = s.spawn(|| { late(round % 2 != 0); end_run(up as *mut Unit, Duration::from_secs(10)) });
+            (app.join().unwrap(), run.join().unwrap())
+        });
+        assert!(run.left.is_empty() && app.is_none_or(|end| end.left.is_empty()));
+        main.join().unwrap();
+        assert!(!blocks().contains(&base) && still_owned(id).is_none());
+        assert!(EndingBlocks::all().all(|s| s.load(Ordering::SeqCst) == 0), "claimed once, and given back");
+        assert_eq!(crate::domain_res::give_back_run(&[base]), Default::default(), "nothing is on record under its address");
+        drop(unit);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    OVER.store(true, Ordering::SeqCst);
+    mapper.join().unwrap();
+}
+
+/// Any number of runs can end at once.
+#[test]
+fn every_ending_block_counts_however_many_end() {
+    isolated_test!(every_ending_block_counts_however_many_end);
+    const EACH: u64 = 50;
+    let bases = |t: u64| (1..=EACH).map(move |i| (t * EACH + i) << 20);
+    std::thread::scope(|s| for t in 0..4 { s.spawn(move || bases(t).for_each(|b| note_ending(b, true))); });
+    assert!((0..4).flat_map(bases).all(is_ending) && !is_ending(0) && !is_ending(1));
+    bases(0).chain(bases(2)).for_each(|b| note_ending(b, false));
+    assert!((0..4).all(|t| bases(t).all(|b| is_ending(b) == (t % 2 == 1))));
+    let tables = EndingBlocks::all().count();
+    bases(0).for_each(|b| note_ending(b, true));
+    assert!(bases(0).all(is_ending) && EndingBlocks::all().count() == tables, "a place that is free again is used again");
+    (0..4).flat_map(bases).for_each(|b| note_ending(b, false));
+    assert!(EndingBlocks::all().all(|s| s.load(Ordering::SeqCst) == 0));
+}
+
+/// Native code brings a thread of one unit into another's domain: a thread that the code there has the
+/// system start is of that domain's unit, and ends with it.
+#[cfg(unix)]
+#[test]
+fn a_thread_started_in_anothers_domain_is_of_that_domains_unit() {
+    isolated_test!(a_thread_started_in_anothers_domain_is_of_that_domains_unit);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    extern "C" fn unit_here() -> u64 { crate::jit::cur_unit() as u64 }
+    let start = |flags: &'static [AtomicU64; 4]| {
+        flags[2].store(unit_here as *const () as usize as u64, Ordering::SeqCst);
+        let (mut u, entry, root) = fixture_of(r#"
+            use std::sync::atomic::{AtomicU64, Ordering};
+            extern "C" { fn pthread_create(t: *mut u64, attr: *const u8, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8) -> i32; }
+            extern "C" fn child(p: *mut u8) -> *mut u8 {
+                let flags = unsafe { &*(p as *const [AtomicU64; 4]) };
+                let unit: extern "C" fn() -> u64 = unsafe { std::mem::transmute(flags[2].load(Ordering::SeqCst) as usize) };
+                flags[1].store(unit(), Ordering::SeqCst);
+                loop { std::thread::park(); }
+            }
+            extern "C" fn starts(p: *mut u8) { unsafe { let mut t = 0; assert_eq!(pthread_create(&mut t, std::ptr::null(), child, p), 0); } }
+            fn fixture(p: *mut u64) {
+                let f: extern "C" fn(*mut u8) = starts;
+                let flags = unsafe { &*(p as *const [AtomicU64; 4]) };
+                flags[3].store(f as usize as u64, Ordering::SeqCst);
+                loop { std::thread::park(); }
+            }
+        "#, "fixture");
+        (u.retired, u.tier1) = (true, None);
+        let up = &mut *u as *mut Unit;
+        let (id, base, main) = launch(&mut u, entry, None, flags);
+        domains().iter_mut().find(|d| d.info.id == id).unwrap().owned = Some(OwnedUnit { unit: u, lease: None });
+        wait(|| {
+            let now = state(id);
+            assert!(!matches!(now, Some(DomainState::Crashed(_))), "{now:?}");
+            flags[3].load(Ordering::SeqCst) != 0
+        });
+        (id, base, up, main, root)
+    };
+    static FLAGS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+    let (one, _, up_one, main_one, root) = start(&FLAGS[0]);
+    let (two, base_two, up_two, main_two, _) = start(&FLAGS[1]);
+    let (scope, of_one) = (foreign_scope_of(base_two), up_one as usize);
+    std::thread::spawn(move || {
+        extern "C" fn thunk(p: *mut u8) {
+            // SAFETY: the other program's `starts`, and what it takes.
+            let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(FLAGS[1][3].load(Ordering::SeqCst) as usize) };
+            f(p);
+            std::hint::black_box(p);
+        }
+        crate::jit::set_thread_unit(of_one as *mut Unit);
+        let saved = foreign_enter(scope);
+        assert!(crate::jit::app_call(thunk, FLAGS[1].as_ptr() as *mut u8));
+        foreign_leave(saved);
+        crate::jit::set_thread_unit(std::ptr::null_mut());
+    }).join().unwrap();
+    wait(|| FLAGS[1][1].load(Ordering::SeqCst) != 0);
+    assert_eq!(FLAGS[1][1].load(Ordering::SeqCst), up_two as u64);
+    for (id, threads, main) in [(two, 2, main_two), (one, 1, main_one)] {
+        let end = end_app(id, Duration::ZERO, Duration::from_secs(10)).expect("it runs");
+        assert!(end.left.is_empty(), "{:?}", end.left);
+        assert_eq!(end.threads, threads);
+        main.join().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A child's thread in a native call outlasts the run's end, and the registry starts again empty: what
+/// the thread runs on is there when its call comes back, and it ends then.
+#[test]
+fn a_thread_that_outlasts_the_runs_end_keeps_its_unit() {
+    isolated_test!(a_thread_that_outlasts_the_runs_end_keeps_its_unit);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut u, entry, root) = fixture_of(NATIVE_CROSSINGS, "fixture");
+    (u.retired, u.tier1) = (true, None);
+    let flags: &'static [AtomicU64; 4] = Box::leak(Box::default());
+    flags[2].store(native_holds_a_host_lock as *const () as usize as u64, Ordering::SeqCst);
+    let (id, base, main) = launch(&mut u, entry, None, flags);
+    let (up, session) = (&*u as *const Unit, std::sync::Arc::downgrade(&u.session));
+    {
+        // (of a run whose own unit is none, so that the child's alone is ended)
+        let mut ds = domains();
+        let d = ds.iter_mut().find(|d| d.info.id == id).unwrap();
+        (d.unit, d.owned) = (0, Some(OwnedUnit { unit: u, lease: None }));
+    }
+    wait(|| IN_NATIVE.load(Ordering::SeqCst) != 0);
+    let end = end_run(std::ptr::null_mut(), Duration::from_millis(300));
+    assert!(end.left.iter().any(|l| l.1 == "in-native"), "{:?}", end.left);
+    main.join().unwrap();
+    // SAFETY: the run has ended. What is left of it is the thread in its call.
+    unsafe {
+        keep_left();
+        reset_statics();
+    }
+    assert!(domains().is_empty() && is_ending(base) && session.upgrade().is_some());
+    // SAFETY: the Unit stays.
+    assert!(unsafe { (*up).code_ended.load(Ordering::Acquire) });
+    // (past the next look of the thread that kicks those who are left)
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(is_ending(base), "its thread is in there still");
+    NATIVE_GO.store(1, Ordering::SeqCst);
+    wait(|| HOST_LOCK.try_lock().is_ok());
+    // (its way out, which nothing tells of)
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(flags[1].load(Ordering::SeqCst), 0, "code of the ended run ran");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What the host still has under way in an app keeps its memory past the app's end, which goes on
+/// without it. A resident app that is started again takes no lease beside it along.
+#[test]
+fn a_hold_outlasts_the_end_and_a_lease_the_resident() {
+    isolated_test!(a_hold_outlasts_the_end_and_a_lease_the_resident);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    static FLAGS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+    let start = |flags: &'static [AtomicU64; 4]| {
+        let (mut u, entry, _) = fixture_of(REPLACED_APP, "fixture");
+        // (as a linked app's: the process has one unit that counts loops)
+        u.tier1 = None;
+        let (id, base, main) = launch(&mut u, entry, None, flags);
+        wait(|| flags[0].load(Ordering::SeqCst) == 3 && flags[1].load(Ordering::SeqCst) != 0);
+        (AppUnit::new(u), id, base, main)
+    };
+    let (resident, app, app_base, app_main) = start(&FLAGS[0]);
+    let (own, lease, lease_base, lease_main) = start(&FLAGS[1]);
+    hold_unit(lease, &own);
+    {
+        let mut ds = domains();
+        let d = ds.iter_mut().find(|d| d.info.id == lease).unwrap();
+        (d.unit, d.history) = (resident.up() as usize, History::Lease);
+    }
+    assert_eq!(residents(resident.up()), [app]);
+    let held = hold(app, "a call").expect("it runs");
+    let end = end_residents(resident.up(), Duration::from_millis(300));
+    app_main.join().unwrap();
+    assert_eq!((end.threads, end.left.iter().filter(|l| l.1 == "a call").count()), (4, 1), "{:?}", end.left);
+    wait(|| info(app).unwrap().threads == 2);
+    assert!(blocks().contains(&app_base) && is_ending(app_base));
+    drop(held);
+    wait(|| still_owned(app).is_none());
+    assert!(!blocks().contains(&app_base) && !is_ending(app_base));
+    assert!(hold(app, "a call").is_none(), "it has ended");
+
+    let at = FLAGS[1][1].load(Ordering::SeqCst);
+    wait(|| FLAGS[1][1].load(Ordering::SeqCst) > at);
+    assert_eq!((state(lease), cancelled(lease), is_ending(lease_base)), (Some(DomainState::Running), false, false));
+    let end = end_app(lease, Duration::ZERO, Duration::from_secs(10)).expect("it runs");
+    assert!(end.left.is_empty(), "{:?}", end.left);
+    lease_main.join().unwrap();
+    drop((resident, own));
+}
+
+/// A host hears of each panic of its app, also of those the app catches and goes on after.
+#[test]
+fn a_host_hears_of_the_panics_its_app_catches() {
+    isolated_test!(a_host_hears_of_the_panics_its_app_catches);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    static HEARD: std::sync::Mutex<Vec<(DomainId, String)>> = std::sync::Mutex::new(Vec::new());
+    static FLAGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    set_panic_observer(|id, why| HEARD.lock().unwrap().push((id, why.to_string())));
+    let (mut u, entry, root) = fixture_of("fn fixture(p: *mut u64) {
+        for n in 0..3 { let _ = std::panic::catch_unwind(move || panic!(\"turn {n}\")); }
+        unsafe { *p = 1; }
+    }", "fixture");
+    let (id, _, main) = launch(&mut u, entry, None, &FLAGS);
+    main.join().unwrap();
+    assert_eq!(FLAGS[0].load(Ordering::SeqCst), 1, "it went on");
+    let heard = HEARD.lock().unwrap();
+    assert_eq!(heard.len(), 3, "{heard:?}");
+    assert!(heard.iter().enumerate().all(|(n, (of, why))| *of == id && why.starts_with(&format!("panic: turn {n} at "))), "{heard:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+const STALE_APP: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+fn fixture(p: *mut u64) {
+    let a = p as usize;
+    let flags = move || unsafe { &*(a as *const [AtomicU64; 4]) };
+    let _spins = std::thread::spawn(move || loop { flags()[1].fetch_add(1, Ordering::Relaxed); });
+    while flags()[3].load(Ordering::SeqCst) == 0 { std::thread::yield_now(); }
+    let read = unsafe { std::ptr::read_volatile(flags()[3].load(Ordering::SeqCst) as *const u64) };
+    flags()[2].store(read + 1, Ordering::SeqCst);
+}
+"#;
+
+/// A stale access of an app in a unit of its own, with nobody to decide on it, crashes that app: its
+/// host hears why, goes on, and ends what is left of it.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn a_stale_access_of_an_app_beside_its_host_crashes_the_app_alone() {
+    isolated_test!(a_stale_access_of_an_app_beside_its_host_crashes_the_app_alone);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    extern "C" {
+        fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    }
+    const LEN: usize = 1 << 16;
+    const PRIVATE_ANON: i32 = if cfg!(target_vendor = "apple") { 0x1002 } else { 0x22 };
+    static FLAGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let (mut u, entry, root) = fixture_of(STALE_APP, "fixture");
+    let (id, _, main) = launch(&mut u, entry, None, &FLAGS);
+    let unit = AppUnit::new(u);
+    hold_unit(id, &unit);
+    wait(|| FLAGS[1].load(Ordering::SeqCst) != 0);
+    // SAFETY: a new mapping nobody can access.
+    let gone = unsafe { mmap(std::ptr::null_mut(), LEN, 0, PRIVATE_ANON, -1, 0) } as u64;
+    crate::stale::register(gone, gone + LEN as u64, "unloaded module", "gone".into(), 1, "the test unloaded it".into());
+    FLAGS[3].store(gone + 64, Ordering::SeqCst);
+    wait(|| state(id) != Some(DomainState::Running));
+    assert!(matches!(state(id), Some(DomainState::Crashed(why)) if why.contains("unloaded module `gone`") && why.contains("its app ends")), "{:?}", state(id));
+    let end = end_app(id, Duration::from_secs(10), Duration::from_secs(10)).expect("its threads are there");
+    assert!(end.left.is_empty(), "{:?}", end.left);
+    main.join().unwrap();
+    assert_eq!(FLAGS[2].load(Ordering::SeqCst), 0, "nothing after the access ran");
+    assert_eq!(crate::stale::stuck_threads(), 0);
+    drop(unit);
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -108,7 +108,7 @@ pub(super) unsafe fn prepare_commit(up: *mut Unit, transaction: u64, edit: &Edit
     let use_undo: Vec<crate::program::UseUndo> = Vec::new();
     // fns declared again: a type their unchanged signature names moved (decls_naming_removed)
     let redeclared: Vec<DefId> = Vec::new();
-    let tables = Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts: Vec::new(), saved_failed: Vec::new(), scope, full_inputs, ctfe_relevant, carry, changed_owners, imports0, journal_start, retry_sources };
+    let tables = Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts: Vec::new(), coros0: CoroKeys::of(u), saved_failed: Vec::new(), scope, full_inputs, ctfe_relevant, carry, changed_owners, imports0, before_commit: effects::ProgramAt::of(u), after_commit: effects::ProgramAt::of(u), journal_start, retry_sources };
     let before = BeforeCommit { t1, body_only, ctfe_items, legacy_owners, gone_overrides, held_defs, file_fns, fv_cx, pre_summaries };
     (tables, before)
 }
@@ -120,10 +120,10 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
     let LayoutReach { moved_fields, fresh_structs, held_values, unchecked_reach, .. } = &reached.layout;
     let BeforeCommit { body_only, ctfe_items, legacy_owners, .. } = before;
     let body_only = *body_only;
-    let Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts: consts_out, saved_failed: failed_out, scope: scope_out, full_inputs: full_inputs_out, ctfe_relevant: ctfe_out, carry, changed_owners, imports0, .. } = tables;
+    let Tables { news, news_pairs, added_defs, removed_defs, use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts: consts_out, saved_failed: failed_out, scope: scope_out, full_inputs: full_inputs_out, ctfe_relevant: ctfe_out, carry, changed_owners, imports0, before_commit, after_commit, .. } = tables;
     let (carry, imports0) = (*carry, *imports0);
     let (mut full_inputs, mut ctfe_relevant, mut scope) = (*full_inputs_out, *ctfe_out, scope_out.take());
-    let (saved_consts, saved_failed): (Vec<((DefId, Vec<TyId>), u64)>, Vec<(DefId, Vec<TyId>)>);
+    let (saved_consts, saved_failed): (Vec<SavedConst>, Vec<(DefId, Vec<TyId>)>);
     let Findings { add_errs, removed_errs, layout_restart, types_unapplied, .. } = found;
     let u = &mut *up;
     // parsing may have served requests: more startup installs may have been made since the
@@ -143,6 +143,7 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
     // (the tables are not the boot's from here on, kept or refused: PROGRAM_EDITS)
     if !versions.is_empty() { PROGRAM_EDITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
     let from = u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    *before_commit = effects::ProgramAt::of(u);
     trace_stage("gandalf_carry");
     // Force even an unread static's running type before its DefId points at the edit.
     let static_types: Vec<_> = static_type_defs.iter().map(|&d| {
@@ -322,10 +323,10 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
     {
         let (prog, sc) = (&u.prog, scope.as_deref());
         let take = |d: &DefId| (full_inputs && in_scope(prog, sc, *d)) || consts_hit.contains(d);
-        saved_consts = u.consts.iter().take(if full_inputs || !consts_hit.is_empty() { u.consts.len() } else { 0 }).filter(|((d, _), _)| take(d)).map(|(k, v)| (k.clone(), *v)).collect();
+        saved_consts = u.consts.iter().take(if full_inputs || !consts_hit.is_empty() { u.consts.len() } else { 0 }).filter(|((d, _), _)| take(d)).map(|(k, v)| (k.clone(), *v, jit::const_origin(u, k))).collect();
         saved_failed = u.const_failed.iter().take(if full_inputs || !consts_hit.is_empty() { u.const_failed.len() } else { 0 }).filter(|(d, _)| take(d)).cloned().collect();
     }
-    for (key, _) in saved_consts.iter() { u.consts.remove(key); }
+    for (key, ..) in saved_consts.iter() { u.consts.remove(key); }
     for key in saved_failed.iter() { u.const_failed.remove(key); }
     trace_sub("publish_consts");
     publish_reload(u, &news, full_inputs, scope.as_deref());
@@ -475,7 +476,7 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
     // a struct taking its new layout: a value of it behind a pointer converted to another type
     // (an address kept as a number, bytes) is not seen by its holders' types
     let fresh_defs: Vec<DefId> = fresh_structs.iter().map(|x| x.0).filter(|d| u.prog.def(*d).kind != DefKind::Enum || fresh_enums.contains(d)).collect();
-    if !fresh_defs.is_empty() && layout_restart.is_empty() {
+    if !fresh_defs.is_empty() && layout_restart.is_empty() && !u.unentered {
         if let Some((s, by, conv)) = raw_builder(u, &fresh_defs, &replaced_raw) {
             let how = if conv { "reaches its bytes as other data (a pointer cast to another type, an address, inline assembly)" } else { "writes its fields in place through a raw pointer" };
             let kind = if u.prog.def(s).kind == DefKind::Enum { "enum" } else { "struct" };
@@ -487,6 +488,7 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
     unsafe {
         u.prog.reclaim_caches();
     }
+    *after_commit = effects::ProgramAt::of(u);
     drop(fw);
     trace_sub("reclaim");
     if !saved_adts.is_empty() {

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::client::is_potentially_trustworthy;
-use crate::http::{header_items, header_name_in, single, token, values, Headers};
+use crate::http::{header_items, header_name_in, lowercase, single, token, values, Headers};
 use crate::mime::MimeType;
 use crate::{ClientProfile, NetError, NetLimits, NetTransport, Origin, RawHttpRequest};
+use makepad_compact_str::CompactStr;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -135,7 +136,7 @@ fn safelisted_hint(name: &str, value: &str) -> bool {
     }
 }
 
-fn unsafe_names(headers: &Headers, wire: crate::WireProfile) -> Vec<String> {
+fn unsafe_names(headers: &Headers, wire: crate::WireProfile) -> Vec<CompactStr> {
     // Fetch checks each header list entry before combining fields for transport.
     // The aggregate byte budget excludes separators added on the wire.
     let mut names = Vec::new();
@@ -146,11 +147,11 @@ fn unsafe_names(headers: &Headers, wire: crate::WireProfile) -> Vec<String> {
             safe_size += value.chars().count();
             if safe_size > 1024 {
                 // All fields now require preflight, including the rest of the list.
-                names = headers.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+                names = headers.iter().map(|(name, _)| lowercase(name)).collect();
                 break;
             }
         } else {
-            names.push(name.to_ascii_lowercase());
+            names.push(lowercase(name));
         }
     }
     names.sort_unstable();
@@ -174,7 +175,7 @@ struct CacheBucketKey {
 #[derive(Default)]
 struct CacheBucket {
     methods: HashMap<String, Instant>,
-    headers: HashMap<String, Instant>,
+    headers: HashMap<CompactStr, Instant>,
     /// When it was last used: its place in [`Preflights::by_use`].
     used: u64,
 }
@@ -182,7 +183,7 @@ struct CacheBucket {
 pub(crate) struct PreflightPlan {
     bucket: CacheBucketKey,
     method: String,
-    names: Vec<String>,
+    names: Vec<CompactStr>,
 }
 
 pub(crate) struct PreflightResult {
@@ -246,11 +247,11 @@ impl Preflights {
         // A credentialed grant can also serve an anonymous request. Each
         // method and header is a separate entry, possibly in either bucket.
         let mut method_ok = simple_method(&req.method);
-        let mut missing: Vec<&String> = names.iter().collect();
+        let mut missing: Vec<&CompactStr> = names.iter().collect();
         for credentialed in [true, include] {
             bucket_key.credentials = credentialed;
             let Some(bucket) = self.fresh(&bucket_key, now) else { continue };
-            method_ok |= bucket.methods.contains_key(&req.method) || (!include && bucket.methods.contains_key("*"));
+            method_ok |= bucket.methods.contains_key(req.method.as_str()) || (!include && bucket.methods.contains_key("*"));
             let any_header = !include && bucket.headers.contains_key("*");
             missing.retain(|name| !(bucket.headers.contains_key(*name) || any_header && *name != "authorization"));
         }
@@ -259,7 +260,7 @@ impl Preflights {
         }
         Some(PreflightPlan {
             bucket: bucket_key,
-            method: req.method.clone(),
+            method: req.method.to_string(),
             names,
         })
     }
@@ -273,7 +274,7 @@ impl Preflights {
                         bucket.methods.remove(m);
                     }
                     for h in &result.allowed_headers {
-                        bucket.headers.remove(&h.to_ascii_lowercase());
+                        bucket.headers.remove(&lowercase(h));
                     }
                     if bucket.methods.is_empty() && bucket.headers.is_empty() {
                         self.remove(&result.bucket);
@@ -296,7 +297,7 @@ impl Preflights {
                     bucket.methods.insert(m, expiry);
                 }
                 for h in result.allowed_headers {
-                    bucket.headers.insert(h.to_ascii_lowercase(), expiry);
+                    bucket.headers.insert(lowercase(&h), expiry);
                 }
             }
         }
@@ -453,7 +454,7 @@ mod fetch_tests {
         assert!(allowed("rAnGe", "bytes=3-"));
         assert!(!is_no_cors_safelisted_request_header("rAnGe", "bytes=3-"));
 
-        let mut fields = vec![("AcCePt".into(), "é".repeat(128)); 8];
+        let mut fields = vec![("AcCePt".into(), "é".repeat(128).into()); 8];
         fields.push(("X-Key".into(), "value".into()));
         assert_eq!(super::unsafe_names(&fields, ChromiumMacOs), ["x-key"]);
         fields.push(("rTT".into(), " 1\t".into()));

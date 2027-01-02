@@ -1,4 +1,5 @@
 use crate::{
+    bitmap::Bitmap,
     boot::{Boot, Cursor, Stream},
     dir::{self, Entry, Meta, Walker, ATTR_READ_ONLY, MAX_SECONDARIES, ROOT_INO},
     upcase::Upcase,
@@ -26,7 +27,8 @@ pub struct ExFatFs<B: BlockReader> {
     pub(crate) bitmap: Stream,
     pub(crate) table: Stream,
     pub(crate) allocations_verified: bool,
-    free: Option<u32>,
+    /// Free clusters, once counted. Every change of the bitmap keeps it current.
+    pub(crate) free: Option<u32>,
     /// Owning directory of each directory cluster that holds a seen entry set.
     pub(crate) owners: BTreeMap<u32, u64>,
     /// Current streams of those directories.
@@ -184,6 +186,21 @@ impl<B: BlockReader> ExFatFs<B> {
             }
         }
         Ok(())
+    }
+
+    /// Free clusters on the volume. The first call reads the whole bitmap.
+    pub(crate) fn free_clusters(&mut self) -> Result<u32, FsError> {
+        if let Some(free) = self.free {
+            return Ok(free);
+        }
+        let used = match &mut self.writer {
+            Some(writer) => writer.map.count_used(&mut self.cache)?,
+            None => Bitmap::new(&self.runs(self.bitmap)?, self.boot.clusters)
+                .count_used(&mut self.cache)?,
+        };
+        let free = self.boot.clusters - used;
+        self.free = Some(free);
+        Ok(free)
     }
 
     /// Records which directory holds the entry set at `at`.
@@ -471,26 +488,7 @@ impl<B: BlockReader> ReadOnlyFs<B> for ExFatFs<B> {
         Err(FsError::InvalidArg)
     }
     fn statfs(&mut self) -> Result<FsStatVfs, FsError> {
-        let free = match self.writer.as_ref().map(|w| w.map.free()).or(self.free) {
-            Some(n) => n,
-            None => {
-                let mut cursor = Cursor::new(self.bitmap);
-                let mut buf = [0; 4096];
-                let mut allocated = 0u32;
-                let mut pos = 0;
-                while pos < self.bitmap.length {
-                    let n = cursor.read(&mut self.cache, &self.boot, pos, &mut buf, true)?;
-                    pos += n as u64;
-                    if pos == self.bitmap.length && self.boot.clusters % 8 != 0 {
-                        buf[n - 1] &= (1 << (self.boot.clusters % 8)) - 1;
-                    }
-                    allocated += buf[..n].iter().map(|b| b.count_ones()).sum::<u32>();
-                }
-                let free = self.boot.clusters - allocated;
-                self.free = Some(free);
-                free
-            }
-        };
+        let free = self.free_clusters()?;
         Ok(FsStatVfs {
             block_size: self.boot.cluster_bytes,
             total_blocks: u64::from(self.boot.clusters),

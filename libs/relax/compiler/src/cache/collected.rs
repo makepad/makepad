@@ -5,7 +5,7 @@ use super::*;
 use crate::crate_image::{Codec, CrateImages, GraphRecipe};
 use crate::program::Program;
 use crate::tcx::Tcx;
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 const KIND_COLLECTED: u32 = 24;
 
@@ -1000,8 +1000,14 @@ impl CollectedInputs {
     /// (run.rs record_collected, under the caller's front read): Current when this program's
     /// image is committed, the frozen boot snapshot when the run has one, else the program
     /// captured now. The image owns its arrays: its store write needs no lock.
-    pub(crate) fn encode_record(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'static> {
+    pub(crate) fn encode_record(&self, prog: &Program, tcx: &Tcx, stop: &(dyn Fn() -> bool + Sync)) -> CollectedRecord<'static> {
         self.encoder().encode_as(prog, tcx, stop, false, |boot| boot.into_owned(stop))
+    }
+
+    /// Whether the definition tables are done before `stop` ends them.
+    #[cfg(test)]
+    pub(super) fn keys_definitions(&self, prog: &Program, tcx: &Tcx, stop: &(dyn Fn() -> bool + Sync)) -> bool {
+        Encoder::definitions(None, &self.crate_ident, prog, tcx, stop, &AtomicBool::new(false)).is_some()
     }
 
     fn encoder(&self) -> Encoder<'_> {
@@ -1030,7 +1036,7 @@ impl CollectedInputs {
     /// changed without it: the image is dropped (Err says what changed) and nothing is written.
     /// The interners (types, late names) grow under a shared reference and are not compared:
     /// each is encoded after everything that can name it.
-    pub(crate) fn capture(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> Result<CollectedRecord<'static>, String> {
+    pub(crate) fn capture(&self, prog: &Program, tcx: &Tcx, stop: &(dyn Fn() -> bool + Sync)) -> Result<CollectedRecord<'static>, String> {
         let before = Shape::of(prog, tcx);
         let record = self.encode_record(prog, tcx, stop);
         #[allow(unused_mut)]
@@ -1071,7 +1077,7 @@ impl CollectedInputs {
     /// boot snapshot short-circuits it, so the image covers every type, definition and file
     /// added since the first encode (the settle rebuild restores from it, and compares the counts).
     /// It borrows the program's arrays: commit it while the caller's front read holds them.
-    pub(crate) fn encode_now<'p>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'p> {
+    pub(crate) fn encode_now<'p>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &(dyn Fn() -> bool + Sync)) -> CollectedRecord<'p> {
         Encoder { mode: self.mode, dir: &self.dir, fps: &self.fps, iface_plain: &self.iface_plain,
             crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: None, boot_types: None, committed: false,
             mapped: self.mapped.as_ref().map(|(m, n)| (m, *n)), recipe: self.recipe.as_ref() }
@@ -1227,29 +1233,24 @@ impl Cache {
     /// request waits for the owner) the encode is dropped and Yielded comes back, so the record
     /// never holds a frame or a live edit up; the caller retries later. The image owns its arrays: the
     /// store write (commit_collected) needs no lock.
-    pub fn encode_collected(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'static> {
+    pub fn encode_collected(&self, prog: &Program, tcx: &Tcx, stop: &(dyn Fn() -> bool + Sync)) -> CollectedRecord<'static> {
         self.encoder().encode_as(prog, tcx, stop, false, |boot| boot.into_owned(stop))
     }
 }
 
 impl Encoder<'_> {
-    fn capture_boot<'p>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool, why: &mut &'static str) -> Option<CollectedBoot<'p>> {
+    fn capture_boot<'p>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &(dyn Fn() -> bool + Sync), why: &mut &'static str) -> Option<CollectedBoot<'p>> {
         // a live edit's versions (a refused or undone one's too, with their definitions) are in
         // the tables: they are no boot's (a boot captured before them still is: preserve_collected_boot)
         *why = "the program holds a live edit's file versions";
         if prog.has_edit_versions() { return None; }
+        *why = "the program has errors";
+        if !prog.errors.is_empty() { return None; }
         *why = "recipe";
         let recipe = self.recipe.or(prog.front_graph.as_ref())?;
         if recipe.crates.len() != prog.crates.len() || recipe.crates.iter().zip(&prog.crates)
             .any(|(key, c)| crate::preload::crate_key(prog.syms.str(c.name), c.root_path(), &c.cfg) != *key) { return None; }
-        *why = "Program";
         let mut parts = Parts::new();
-        crate::run::yield_section("collected Program");
-        let mut program = prog.collected_writer_with(stop)?;
-        program.share_equal_sections(stop)?;
-        let program = Arc::new(program);
-        parts.lap("Program", &program);
-        if stop() { return None; }
         *why = "Tcx";
         crate::run::yield_section("collected Tcx");
         let types = match self.boot_types.filter(|bt| bt.shape == Shape::of(prog, tcx)) {
@@ -1261,10 +1262,23 @@ impl Encoder<'_> {
             }
         };
         parts.lap("Tcx", &types);
-        if stop() { return None; }
-        *why = "definitions";
-        crate::run::yield_section("collected definitions");
-        let definitions = Arc::new(self.definitions(prog, tcx, stop)?);
+        // keying interns erased types: after the Tcx's tables, beside the Program's
+        let stopped = AtomicBool::new(false);
+        let (program, definitions) = crate::pool::scope(|scope| {
+            let (mapped, crate_ident, stopped) = (self.mapped, self.crate_ident, &stopped);
+            let definitions = scope.spawn(move || Self::definitions(mapped, crate_ident, prog, tcx, stop, stopped));
+            let program = (|| {
+                if stop() { return None; }
+                *why = "Program";
+                crate::run::yield_section("collected Program");
+                let mut program = prog.collected_writer_with(stop)?;
+                program.share_equal_sections(stop)?;
+                parts.lap("Program", &program);
+                (!stop()).then_some(program)
+            })();
+            if program.is_none() { stopped.store(true, Ordering::Relaxed); }
+            Some((Arc::new(program?), Arc::new(definitions.join().unwrap()?)))
+        })?;
         parts.lap("definitions", &definitions);
         if stop() { return None; }
         *why = "interfaces";
@@ -1288,27 +1302,34 @@ impl Encoder<'_> {
         Some(CollectedBoot { recipe: recipe.clone(), program, types, definitions, files, interfaces, check_extras, crate_facts })
     }
 
-    fn definitions(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'static>> {
+    /// The definition tables, keyed on pool workers in blocks (each with its own memos). The
+    /// workers ask `stop` themselves: the Program written beside them can be done long before.
+    fn definitions(mapped: Option<(&MappedDefinitions, usize)>, crate_ident: &[u128], prog: &Program, tcx: &Tcx,
+        stop: &(dyn Fn() -> bool + Sync), stopped: &AtomicBool) -> Option<crate::image::Writer<'static>> {
+        const BLOCK: usize = 4096;
+        let stopping = || stopped.load(Ordering::Relaxed) || stop() && { stopped.store(true, Ordering::Relaxed); true };
         // The keys the cache restored hold while the program has the definitions they were
         // restored for (Cache::def_key): taken as they are below `dk` (a partial restore's kept
         // definitions); only the definitions after them are keyed here.
-        let reuse = self.mapped.filter(|(m, n)| *n == prog.defs.len() && m.keys.len() <= prog.defs.len()).map(|(m, _)| m);
+        let reuse = mapped.filter(|(m, n)| *n == prog.defs.len() && m.keys.len() <= prog.defs.len()).map(|(m, _)| m);
         let dk = reuse.map_or(0, |m| m.defs());
-        let mut memo = FxHashMap::default();
-        let mut files = FxHashMap::default();
         let mut keys: Vec<MappedKey> = Vec::with_capacity(prog.defs.len());
         if let Some(m) = reuse { keys.extend_from_slice(&m.keys[..dk]); }
-        for i in dk..prog.defs.len() {
-            if i % 128 == 127 && stop() { return None; }
-            keys.push(MappedKey::new(def_key_in(prog, tcx, self.crate_ident, &mut memo, &mut files, DefId(i as u32))));
-        }
-        MappedDefinitions::write(&keys, prog.crates.len(), |d| prog.def(d).krate, stop)
+        let blocks = super::items::interface_pass_until((prog.defs.len() - dk).div_ceil(BLOCK), stopped, |b| {
+            let (mut memo, mut files) = (FxHashMap::default(), FxHashMap::default());
+            let from = dk + b * BLOCK;
+            (from..prog.defs.len().min(from + BLOCK)).map_while(|i| ((i - from) % 128 != 0 || !stopping())
+                .then(|| MappedKey::new(def_key_in(prog, tcx, crate_ident, &mut memo, &mut files, DefId(i as u32))))).collect::<Vec<_>>()
+        });
+        if stopping() { return None; }
+        for block in blocks { keys.extend(block); }
+        MappedDefinitions::write(&keys, prog.crates.len(), |d| prog.def(d).krate, &stopping)
     }
 
     /// `keep`: what a boot captured now becomes before the image takes it (CollectedBoot::into_owned
     /// for an image that outlives the program's locks; as it is for one committed under them).
     /// None: it stopped for `stop`.
-    fn encode_as<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool, fresh: bool,
+    fn encode_as<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &(dyn Fn() -> bool + Sync), fresh: bool,
         keep: impl FnOnce(CollectedBoot<'p>) -> Option<CollectedBoot<'b>>) -> CollectedRecord<'b> {
         match self.encode_as_checked(prog, tcx, stop, fresh, keep) {
             Ok(Some((dest, image))) => CollectedRecord::Ready(dest, image),
@@ -1324,7 +1345,7 @@ impl Encoder<'_> {
     }
 
     /// A current image needs no write. Otherwise return its destination and sections.
-    fn encode_as_checked<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool, fresh: bool,
+    fn encode_as_checked<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &(dyn Fn() -> bool + Sync), fresh: bool,
         keep: impl FnOnce(CollectedBoot<'p>) -> Option<CollectedBoot<'b>>) -> Result<Option<(CollectedDest, crate::image::Writer<'b>)>, String> {
         if self.mode == Mode::ReadOnly { return Err("readonly".into()); }
         if self.committed && !fresh { return Ok(None); }
@@ -1476,6 +1497,36 @@ fn definition_bucket(high_word: u64, count: usize) -> usize {
     (high_word >> (u64::BITS - count.trailing_zeros())) as usize
 }
 
+/// Rows a pass over the definitions takes between two asks whether to stop.
+const STOP_ROWS: usize = 4096;
+
+/// `rows` in order, for a total order in which equal rows are the same. None once `stop` says so:
+/// it is asked before every sorted run and every STOP_ROWS merged rows.
+fn sort_until<T: Ord + Copy>(mut rows: Vec<T>, stop: &dyn Fn() -> bool) -> Option<Vec<T>> {
+    const RUN: usize = 4 * STOP_ROWS;
+    for run in rows.chunks_mut(RUN) {
+        if stop() { return None; }
+        run.sort_unstable();
+    }
+    let (mut width, mut merged) = (RUN, Vec::new());
+    while width < rows.len() {
+        merged.clear();
+        merged.reserve_exact(rows.len());
+        for pair in rows.chunks(2 * width) {
+            let (mut a, mut b) = pair.split_at(width.min(pair.len()));
+            for _ in 0..pair.len() {
+                if merged.len() % STOP_ROWS == 0 && stop() { return None; }
+                let least = if b.is_empty() || a.first().is_some_and(|a| *a <= b[0]) { &mut a } else { &mut b };
+                merged.push(least[0]);
+                *least = &least[1..];
+            }
+        }
+        std::mem::swap(&mut rows, &mut merged);
+        width *= 2;
+    }
+    Some(rows)
+}
+
 /// Tables covered by the collected store checksum and input certificate. The per-crate
 /// section directory, bucket offsets, definition IDs and keys all stay in the mapped image.
 #[derive(Clone)]
@@ -1490,22 +1541,26 @@ impl MappedDefinitions {
     fn write(keys: &[MappedKey], crates: usize, krate: impl Fn(DefId) -> u32, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'static>> {
         let mut maps: Vec<Vec<(u128, u32)>> = vec![Vec::new(); crates];
         for (i, key) in keys.iter().enumerate() {
-            if i % 4096 == 4095 && stop() { return None; }
+            if i % STOP_ROWS == STOP_ROWS - 1 && stop() { return None; }
             maps[krate(DefId(i as u32)) as usize].push((key.get(), i as u32));
         }
         let mut image = crate::image::Writer::default();
         image.add(0, &[DEFS_MAGIC, DEFS_VERSION]);
         image.add_owned(1, keys);
-        for (c, mut map) in maps.into_iter().enumerate() {
-            if stop() { return None; }
-            map.sort_unstable();
+        for (c, map) in maps.into_iter().enumerate() {
+            let map = sort_until(map, stop)?;
             let unique = |i: usize| (i == 0 || map[i - 1].0 != map[i].0) && map.get(i + 1).is_none_or(|n| n.0 != map[i].0);
-            let defs: Vec<u32> = (0..map.len()).filter(|&i| unique(i)).map(|i| map[i].1).collect();
+            let mut defs: Vec<u32> = Vec::new();
+            for i in 0..map.len() {
+                if i % STOP_ROWS == 0 && stop() { return None; }
+                if unique(i) { defs.push(map[i].1); }
+            }
             let mut buckets = Vec::new();
             if defs.len() >= 256 {
                 let count = (defs.len() / 8).next_power_of_two().clamp(16, MAX_DEF_BUCKETS);
                 buckets.reserve_exact(count + 1);
                 for (i, &d) in defs.iter().enumerate() {
+                    if i % STOP_ROWS == 0 && stop() { return None; }
                     // IDs are sorted by key. Empty buckets start at the next occupied bucket.
                     let bucket = definition_bucket(keys[d as usize].hi, count);
                     buckets.resize(bucket + 1, i as u32);
@@ -2005,7 +2060,16 @@ mod tests {
             }
         }
         let keys: Vec<_> = rows.iter().map(|&(_, k)| MappedKey::new(k)).collect();
-        let bytes = mapped_image(MappedDefinitions::write(&keys, 4, |d| rows[d.0 as usize].0, &|| false).unwrap());
+        let asked = std::cell::Cell::new(0);
+        let write = |last: usize| {
+            asked.set(0);
+            MappedDefinitions::write(&keys, 4, |d| rows[d.0 as usize].0, &|| { asked.set(asked.get() + 1); asked.get() > last })
+        };
+        let bytes = mapped_image(write(usize::MAX).unwrap());
+        for last in 0..asked.get() {
+            assert!(write(last).is_none());
+            assert_eq!(asked.get(), last + 1, "it went on after it was stopped");
+        }
         let mapped = MappedDefinitions::read(bytes, keys.len(), 4, None).unwrap();
         let image = crate::image::Reader::new(bytes).unwrap();
         for (c, (ids, offsets)) in [(0, 0), (48, 0), (998, 129), (1, 0)].into_iter().enumerate() {
@@ -2038,6 +2102,41 @@ mod tests {
             assert_eq!(kept.definition(c, k), (i < cut).then_some(DefId(i as u32)));
             assert_eq!(kept.key(DefId(i as u32)), (i < cut).then_some(k));
         }
+    }
+
+    /// One crate of several sorted runs, the last one short, with keys that are not unique.
+    #[test]
+    fn a_large_crates_definitions_stop_in_every_pass() {
+        const ROWS: usize = 11 * STOP_ROWS + 500;
+        let keys: Vec<_> = (0..ROWS as u64).map(|i| {
+            let i = if i % 1000 == 999 { i / 2 } else { i };
+            MappedKey { lo: i, hi: i.wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+        }).collect();
+        let asked = std::cell::Cell::new(0);
+        let write = |last: usize| {
+            asked.set(0);
+            MappedDefinitions::write(&keys, 1, |_| 0, &|| { asked.set(asked.get() + 1); asked.get() > last })
+        };
+        let bytes = mapped_image(write(usize::MAX).unwrap());
+        // 11 while grouping, 3 for the runs, then 12 in each of two merges, deduplication and buckets
+        let asks = asked.get();
+        assert_eq!(asks, 11 + 3 + 4 * 12);
+        for last in 0..asks {
+            assert!(write(last).is_none());
+            assert_eq!(asked.get(), last + 1, "it went on after it was stopped");
+        }
+
+        let mut rows: Vec<_> = keys.iter().enumerate().map(|(i, k)| (k.get(), i as u32)).collect();
+        rows.sort();
+        let expected: Vec<_> = rows.chunk_by(|a, b| a.0 == b.0).filter(|same| same.len() == 1).map(|same| same[0].1).collect();
+        assert!(expected.len() < ROWS);
+        let image = crate::image::Reader::new(bytes).unwrap();
+        let (defs, buckets) = MappedDefinitions::crate_tables(&image, 0).unwrap();
+        assert!(defs == expected);
+        let starts: Vec<_> = (0..buckets.len()).map(|b| expected.partition_point(|&d| {
+            definition_bucket(keys[d as usize].hi, buckets.len() - 1) < b
+        }) as u32).collect();
+        assert!(buckets == starts);
     }
 
     #[test]

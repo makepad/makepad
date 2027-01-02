@@ -625,6 +625,8 @@ pub struct ScriptTokenizer {
     temp: String,
     /// Where a number's unit suffix starts in `temp` (`0.12s`), when it has one.
     unit_start: Option<usize>,
+    /// Where a unit literal is written with its exponent shifted, kept for its buffer.
+    unit_scratch: String,
     state: State,
     /// First character of the token being lexed, and one past its last
     /// when it is emitted (see `ScriptTokenPos::span`).
@@ -652,7 +654,7 @@ impl ScriptTokenizer {
         Self {
             units, pos: 0, newline_pending: false, space_pending: false, provisional: false,
             tokens: Vec::new(), docs: Vec::new(), original: String::new(), line_starts: Vec::new(),
-            unfinished: String::new(), temp: String::new(), unit_start: None, state: State::default(),
+            unfinished: String::new(), temp: String::new(), unit_start: None, unit_scratch: String::new(), state: State::default(),
             lex_start: 0, tok_end: 0,
         }
     }
@@ -763,6 +765,11 @@ impl ScriptTokenizer {
         self.tokens.get(i as usize).is_some_and(|t| t.preceded_by_space)
     }
 
+    /// Whether the token after `i` is written against it (`-x`, not `- x`).
+    pub fn token_glued_to_next(&self, i: u32) -> bool {
+        self.tokens.get(i as usize).zip(self.tokens.get(i as usize + 1)).is_some_and(|(t, next)| t.end == next.start)
+    }
+
     /// Whether token `i` was preceded by a newline (see `preceded_by_newline`).
     pub fn token_preceded_by_newline(&self, i: u32) -> bool {
         self.tokens.get(i as usize).is_some_and(|t| t.preceded_by_newline)
@@ -861,11 +868,24 @@ impl ScriptTokenizer {
     /// over a type suffix; an unknown decimal suffix becomes an identifier
     /// of its own (`2.5V` is `2.5` and `V`).
     fn emit_number(&mut self, nl: NumberLex) {
-        let suffix = match self.unit_start.take() {
-            Some(k) => self.temp.split_off(k),
-            None => String::new(),
+        let split = self.unit_start.take().unwrap_or(self.temp.len());
+        // `temp` keeps its buffer: lent out here, back before the next token.
+        let text = std::mem::take(&mut self.temp);
+        let (digits, suffix) = text.split_at(split);
+        let ident = self.emit_number_text(digits, suffix, nl);
+        self.temp = text;
+        let Some(ident) = ident else {
+            self.temp.clear();
+            return;
         };
-        let digits = std::mem::take(&mut self.temp);
+        self.temp.drain(..split + ident);
+        let end = self.tok_end;
+        self.lex_start = end - self.temp.chars().count();
+        self.emit_identifier();
+    }
+
+    /// `emit_number`'s number. Where in `suffix` an identifier starts, if one follows.
+    fn emit_number_text(&mut self, digits: &str, suffix: &str, nl: NumberLex) -> Option<usize> {
         if !nl.has_any_digit
             && !nl.has_bad_digit
             && !nl.radix_float_err
@@ -880,12 +900,12 @@ impl ScriptTokenizer {
                     buf[plen..plen + suffix.len()].copy_from_slice(suffix.as_bytes());
                     if let Ok(full_suffix) = std::str::from_utf8(&buf[..plen + suffix.len()]) {
                         if let Some(unit) = self.units.lookup(full_suffix) {
-                            let v = self.units.entry(unit).literal("0");
+                            let v = self.units.entry(unit).literal("0", &mut self.unit_scratch);
                             self.push_tok(ScriptToken::F64(v));
                             if let Some(t) = self.tokens.last_mut() {
                                 t.unit = Some(unit);
                             }
-                            return;
+                            return None;
                         }
                     }
                 }
@@ -904,27 +924,27 @@ impl ScriptTokenizer {
         };
         if let Some(kind) = invalid {
             self.push_tok(ScriptToken::InvalidNumber(kind));
-            return;
+            return None;
         }
         if suffix.is_empty() {
-            let token = Self::number_token(&digits, nl, None);
+            let token = Self::number_token(digits, nl, None);
             self.push_tok(token);
-            return;
+            return None;
         }
         if nl.radix == NumberRadix::Decimal {
-            if let Some(unit) = self.units.lookup(&suffix) {
-                let v = self.units.entry(unit).literal(&digits);
+            if let Some(unit) = self.units.lookup(suffix) {
+                let v = self.units.entry(unit).literal(digits, &mut self.unit_scratch);
                 self.push_tok(ScriptToken::F64(v));
                 if let Some(t) = self.tokens.last_mut() {
                     t.unit = Some(unit);
                 }
-                return;
+                return None;
             }
         }
-        if let Some(ty) = NumSuffix::parse(&suffix) {
-            let token = Self::number_token(&digits, nl, Some(ty));
+        if let Some(ty) = NumSuffix::parse(suffix) {
+            let token = Self::number_token(digits, nl, Some(ty));
             self.push_tok(token);
-            return;
+            return None;
         }
         let first = suffix.as_bytes()[0];
         // A type letter can only type what it fits: `4.7uF` with no `uF`
@@ -936,22 +956,19 @@ impl ScriptTokenizer {
         let type_with_digits = matches!(first, b'f' | b'h' | b'u' | b'i') && suffix.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
         if nl.radix != NumberRadix::Decimal || type_with_digits {
             self.push_tok(ScriptToken::InvalidNumber(InvalidNumberKind::InvalidSuffix));
-            return;
+            return None;
         }
         // The number, then an identifier, each with its own span: a type
         // letter keeps its number (`1ux` is `1u` and `x`), anything else is
         // the plain number (`2.5V` with no `V` registered is `2.5` and `V`,
         // as `2.5 V` would be).
-        let rest = if typed { suffix[1..].to_string() } else { suffix };
+        let (ty, rest) = suffix.split_at(usize::from(typed));
         let end = self.tok_end;
         self.tok_end = end - rest.chars().count();
-        let ty = if typed { NumSuffix::parse(&(first as char).to_string()) } else { None };
-        let token = Self::number_token(&digits, nl, ty);
+        let token = Self::number_token(digits, nl, NumSuffix::parse(ty));
         self.push_tok(token);
-        self.lex_start = self.tok_end;
         self.tok_end = end;
-        self.temp = rest;
-        self.emit_identifier();
+        Some(ty.len())
     }
 
     /// The token for checked `digits` with an optional type suffix (§ value
@@ -1405,10 +1422,10 @@ impl ScriptTokenizer {
                             "==" | "!=" | "<=" | ">=" | "&&" | "||" | "|?" | "??" |
                             "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | ":=" |
                             "<<" | ">>" | ".." | "->" | ".?" | ">:" | "<:" | "^:" | "+:" | "?=" |
-                            "++" | "-:" | "=>" |
+                            "++" | "**" | "-:" | "=>" |
                             "/*" | "//" |
                             // Triple character operators
-                            "===" | "!==" | "<<=" | ">>=" | "..."
+                            "===" | "!==" | "<<=" | ">>=" | "..." | "..="
                         )
                     }
 
@@ -1425,7 +1442,7 @@ impl ScriptTokenizer {
                             "|" |  // ||, |?, |=
                             "+" |  // +=, +:, ++
                             "-" |  // -=, ->, -:
-                            "*" |  // *=
+                            "*" |  // *=, **
                             "/" |  // /=, /*, //
                             "%" |  // %=
                             "^" |  // ^=, ^:
@@ -1437,7 +1454,7 @@ impl ScriptTokenizer {
                             "!=" | // !==
                             "<<" | // <<=
                             ">>" | // >>=
-                            ".." // ...
+                            ".." // ..., ..=
                         )
                     }
 
@@ -2037,9 +2054,59 @@ pub fn lex_into_with(source: &str, units: &UnitTable, out: &mut ScriptLexedOut) 
     }
 }
 
+#[cfg(all(test, not(all(target_arch = "wasm32", target_feature = "atomics"))))]
+#[path = "../../src/test_alloc.rs"]
+mod test_alloc;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source of a length already lexed costs no allocation: numbers of every form, registered
+    /// units, exponents past any double, and names. The tokens say what the source does.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    #[test]
+    fn a_warm_tokenizer_allocates_nothing() {
+        let mut heap = ScriptHeap::default();
+        let mut tokenizer = ScriptTokenizer::default();
+        let line = "12 0.5 1e-3 0x1f 3u32 2.5V 10px 2.5ms 18mm 1e-2147483648ms 1e9223372036854775807ms 1e-9223372036854775808ms 1e99999999999999999999ms 0b101 -128i8 1_000.5_f32 1ux 0xg 1e 99999999999999999999 #f80 a+b;\n";
+        let source = line.repeat(20);
+        tokenizer.tokenize(&source, &mut heap);
+        let tokens = tokenizer.tokens.len();
+        tokenizer.clear();
+        let allocations = test_alloc::measured(|| { tokenizer.tokenize(&source, &mut heap); });
+        assert_eq!((allocations, tokenizer.tokens.len()), (0, tokens));
+
+        use ScriptTokenTag::{F64, U32, U40};
+        let expected = [
+            ("12", U40, 12.0), ("0.5", F64, 0.5), ("1e-3", F64, 1e-3), ("0x1f", U40, 31.0), ("3u32", U32, 3.0), ("2.5", F64, 2.5),
+            ("V", ScriptTokenTag::Identifier, 0.0), ("10px", F64, 10.0), ("2.5ms", F64, 0.0025), ("18mm", F64, 0.018),
+            ("1e-2147483648ms", F64, 0.0), ("1e9223372036854775807ms", F64, f64::INFINITY), ("1e-9223372036854775808ms", F64, 0.0),
+            ("1e99999999999999999999ms", F64, f64::INFINITY),
+        ];
+        for (token, (text, kind, value)) in tokenizer.tokens.iter().zip(expected) {
+            let span = token.span();
+            assert_eq!((&source[span], token.token.kind()), (text, kind));
+            assert_eq!(token.token.number_f64().unwrap_or(0.0), value, "{text}");
+        }
+        let invalid = |kind| tokenizer.tokens.iter().filter(|t| matches!(t.token, ScriptToken::InvalidNumber(k) if k == kind)).count();
+        assert_eq!((invalid(InvalidNumberKind::EmptyDigits), invalid(InvalidNumberKind::IncompleteExponent)), (20, 20), "0xg and 1e");
+    }
+
+    #[test]
+    fn numbers_keep_the_token_buffer() {
+        let mut heap = ScriptHeap::default();
+        let mut tokenizer = ScriptTokenizer::default();
+        tokenizer.tokenize("a_name_that_sizes_the_buffer ", &mut heap);
+        let buffer = (tokenizer.temp.as_ptr(), tokenizer.temp.capacity());
+        tokenizer.tokenize("12 0.5 0x1f 3u32 1ux 2.5V 0xg 1e 7", &mut heap);
+        tokenizer.finish(&mut heap);
+        assert_eq!((tokenizer.temp.as_ptr(), tokenizer.temp.capacity()), buffer);
+        let (x, v) = (tokenizer.tokens[6], tokenizer.tokens[8]);
+        assert!(matches!(x.token, ScriptToken::Identifier(id) if id == id!(x)) && x.end - x.start == 1);
+        assert!(matches!(v.token, ScriptToken::Identifier(id) if id == id!(V)) && v.end - v.start == 1);
+        assert_eq!(tokenizer.tokens.len(), 12);
+    }
 
     #[test]
     fn unicode_identifier_does_not_underflow_its_token_position() {
@@ -2161,6 +2228,22 @@ mod tests {
                 "\"h\\\"i\"", "e", ":", "vec2", "(", "1", "..", "2", ")", "f", ":", "1.0f", "g", ":", "x", "->", "y", "}"
             ]
         );
+    }
+
+    #[test]
+    fn stars_are_a_power_a_product_or_a_comment() {
+        for (source, want) in [
+            ("a**b", &["a", "**", "b"][..]),
+            ("a ** -b*c", &["a", "**", "-", "b", "*", "c"]),
+            ("a*=2", &["a", "*=", "2"]),
+            ("/** doc ** */ a /**/ * /* **x */ b", &["a", "*", "b"]),
+            ("1..=5 1..5", &["1", "..=", "5", "1", "..", "5"]),
+            ("use mod.std.*\n", &["use", "mod", ".", "std", ".", "*"]),
+        ] {
+            let tokens = lex(source);
+            let texts: Vec<&str> = tokens.iter().map(|token| &source[token.span()]).collect();
+            assert_eq!(texts, want, "{source}");
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ impl Linker {
         Target::Import(self.imports.len() - 1)
     }
 
-    pub(super) fn runtime(&mut self, name: &str) -> Result<Location, String> {
+    pub(super) fn runtime(&mut self, name: &'static str) -> Result<Location, String> {
         // The stack pointer at entry. It points at argc, then argv.
         if name == "stack" { return Ok(self.zeroed(8, 8)); }
         let keep_stack = self.locations.contains_key(&Target::Runtime("stack"));
@@ -58,7 +58,7 @@ impl Linker {
         };
         let block = asm::assemble(arch, asm::Format::Elf, asm::Kind::Global, &[asm::Piece::Text(source)], &[], false)
             .map_err(|why| format!("{name}: {why:?}"))?;
-        let start = self.contents.text.push(&block.sections[0].bytes, align);
+        let mut fixes = Vec::with_capacity(block.fixups.len());
         for fix in block.fixups {
             let asm::Value::Sym(asm::SymRef::Name(symbol), 0) = fix.target else {
                 return Err(format!("unexpected fixup in {name}"));
@@ -78,9 +78,10 @@ impl Linker {
                 "program_start_main" => Target::Runtime("main"),
                 name => self.external(name)?,
             };
-            self.reference(Fixup { at: start + fix.at as usize, kind, target, addend: 0 });
+            fixes.push(Fixup { at: fix.at as usize, kind, target, addend: 0 });
         }
-        Ok(Location::Text(start))
+        let bytes = block.sections.into_iter().next().unwrap().bytes;
+        Ok(self.body(Target::Runtime(name), bytes, align, fixes))
     }
 }
 
@@ -266,31 +267,32 @@ mod tests {
         for arch in [ElfArch::X86_64, ElfArch::Aarch64] {
             let mut linker = Linker::new(arch, 7);
             for name in ["args", "atexit", "alloc", "zeroed", "realloc", "main"] {
-                let at = linker.contents.text.bytes.len();
-                assert!(matches!(linker.runtime(name).unwrap(), Location::Text(n) if n == at));
-                assert!(linker.contents.text.bytes.len() > at);
+                let at = linker.code.len();
+                assert!(matches!(linker.runtime(name).unwrap(), Location::Code(n) if n == at));
+                assert!(!linker.code[at].bytes.is_empty());
             }
-            assert!(linker.fixes.iter().any(|f| f.target == Target::Function(7)));
-            let before = linker.fixes.len();
+            let fixes = |l: &Linker, from: usize| l.code[from..].iter().flat_map(|b| &b.fixes).map(|f| (f.target, f.kind, f.addend)).collect::<Vec<_>>();
+            assert!(fixes(&linker, 0).iter().any(|f| f.0 == Target::Function(7)));
+            let before = linker.code.len();
             linker.runtime("start").unwrap();
-            let stack = |l: &Linker, from: usize| l.fixes[from..].iter().filter(|f| f.target == Target::Runtime("stack")).count();
+            let stack = |l: &Linker, from: usize| fixes(l, from).iter().filter(|f| f.0 == Target::Runtime("stack")).count();
             assert_eq!(stack(&linker, before), 0);
 
             // A program that reads its arguments has the entry point keep the stack pointer.
             let slot = linker.runtime("stack").unwrap();
             assert_eq!((slot, linker.contents.bss_len), (Location::Bss(0), 8));
             linker.locations.insert(Target::Runtime("stack"), slot);
-            let before = linker.fixes.len();
+            let before = linker.code.len();
             linker.runtime("start").unwrap();
             assert!(stack(&linker, before) > 0);
 
             let names: Vec<_> = linker.imports.iter().map(|i| i.name.as_str()).collect();
             assert_eq!(names, ["__cxa_atexit", "malloc", "aligned_alloc", "calloc", "memset", "realloc", "memcpy", "free", "__libc_start_main"]);
             assert!(linker.imports.iter().all(|i| !i.object && i.version.is_none()));
-            for f in &linker.fixes {
-                assert_eq!(f.addend, 0);
-                let import = matches!(f.target, Target::Import(_));
-                assert!(!import || matches!(f.kind, RelocKind::X64Branch32 | RelocKind::A64Branch26));
+            for (target, kind, addend) in fixes(&linker, 0) {
+                assert_eq!(addend, 0);
+                let import = matches!(target, Target::Import(_));
+                assert!(!import || matches!(kind, RelocKind::X64Branch32 | RelocKind::A64Branch26));
             }
         }
     }

@@ -12,6 +12,11 @@ include = ["../print_direct.rs", "../stamp_build.rs", "../self_stamp.rs", "../ba
 
 [features]
 cross-backends = []
+# The semantic checks of the optimiser (src/bv, src/verify_sem.rs). relax-compiler's
+# default features turn it on; not a default here, as the crates between the two take this one with its
+# defaults and would put the checks back into MakepadOS's resident image.
+# Additive uses only (no `not(..)`, no `cfg!`): the JIT provides this crate built with it.
+verify = ["dep:makepad-core-util"]
 
 [[test]]
 name = "wasm_backend"
@@ -23,12 +28,17 @@ required-features = ["cross-backends"]
 
 [dependencies]
 # the verify_sem counts printed as the process ends
-makepad-core-util = { path = "../../core_util", version = "0.1.0" }
+makepad-core-util = { path = "../../core_util", version = "0.1.0", optional = true }
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
 # RelaxHints (a `Func`'s hints)
 relax-base = { workspace = true }
 relax-session = { workspace = true }
 
+[dev-dependencies]
+# this crate's own tests always have the checks
+relax-backend = { path = ".", features = ["verify"] }
+
 [lints.rust]
-# `cfg(relax)`: set when makepad run (Relax) compiles the crate
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate; `cfg(relax_unwind)`: when Relax
+# compiles it into a resident image
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(relax_unwind)"] }

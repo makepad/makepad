@@ -5,6 +5,7 @@
 use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
 use crate::abi::{VA_JIT_HOST_BASE, VA_JIT_HOST_END};
 use crate::elf::{self, ParsedElf64, EM_AARCH64, EM_X86_64};
+use crate::self_update::CompatTuple;
 
 pub const MKP_JIT_ID_MAGIC: [u8; 8] = *b"MKPJID01";
 pub const MKP_JIT_ID_VERSION: u32 = 1;
@@ -46,6 +47,39 @@ pub struct MkpJitIdentity {
     pub rustc_version: &'static str,
     pub crates: &'static [MkpProvidedCrateMeta],
     pub macro_sets: &'static [MkpMacroSet],
+}
+
+/// The ELF section that carries a resident's [`CompatTuple`] ([`CompatTuple::to_section`]).
+pub const COMPAT_SECTION: &str = "mkp_jit_compat";
+const COMPAT_MAGIC: [u8; 8] = *b"MKPJCT01";
+
+impl CompatTuple {
+    pub const SECTION_SIZE: usize = COMPAT_MAGIC.len() + Self::SIZE;
+
+    /// The contents of [`COMPAT_SECTION`], for a static in the resident.
+    pub const fn to_section(&self) -> [u8; Self::SECTION_SIZE] {
+        let tuple = self.to_bytes();
+        let mut out = [0; Self::SECTION_SIZE];
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = if i < COMPAT_MAGIC.len() { COMPAT_MAGIC[i] } else { tuple[i - COMPAT_MAGIC.len()] };
+            i += 1;
+        }
+        out
+    }
+
+    /// What [`Self::to_section`] wrote.
+    pub fn from_section(data: &[u8; Self::SECTION_SIZE]) -> Option<Self> {
+        let tuple = data.strip_prefix(&COMPAT_MAGIC)?.try_into().ok().map(Self::from_bytes)?;
+        (tuple.pal_version != 0).then_some(tuple)
+    }
+
+    /// The tuple of a resident ELF, `None` for one built before it had one.
+    pub fn of_resident(elf: &[u8]) -> Result<Option<Self>, &'static str> {
+        crate::resident_pal::resident_compat(elf.len(), &mut |off, out| {
+            off.checked_add(out.len()).and_then(|end| elf.get(off..end)).map(|b| out.copy_from_slice(b)).is_some()
+        })
+    }
 }
 
 const HEADER: usize = 160;
@@ -150,7 +184,7 @@ impl<'a> Image<'a> {
         if va == 0 { return Ok(literal); }
         if !literal.is_empty() || !self.executable(va) { return Err("invalid type name descriptor".into()); }
         let pair = match self.elf.machine {
-            EM_X86_64 => self.elf.va_slice(self.bytes, va, 11).and_then(x86_literal),
+            EM_X86_64 => x86_literal(self, va),
             EM_AARCH64 => arm_literal(self, va),
             _ => None,
         };
@@ -285,7 +319,14 @@ pub fn extract_jit_identity(bytes: &[u8]) -> Result<ExtractedJitIdentity, String
 
 // Stable Rust can take the address of type_name::<T> in a const but cannot call it.
 // Recognize only constant pointer/length pairs, without running target code.
-fn x86_literal(b: &[u8]) -> Option<(u64, u64)> {
+fn x86_literal(image: &Image<'_>, va: u64) -> Option<(u64, u64)> {
+    let code = |len| image.elf.va_slice(image.bytes, va, len);
+    // Relax: mov rax, [rip + literal]; mov edx, len; ret
+    if let Some(b @ [0x48, 0x8b, 0x05, _, _, _, _, 0xba, _, _, _, _, 0xc3]) = code(13) {
+        let literal = va.checked_add(7)?.checked_add_signed(u32_at(b, 3) as i32 as i64)?;
+        return Some((u64_at(image.elf.va_slice(image.bytes, literal, 8)?, 0), u64::from(u32_at(b, 8))));
+    }
+    let b = code(11)?;
     // LLVM may materialize either register first. For short strings it optimizes
     // mov edx, len to push imm8 / pop rdx in size-optimized builds.
     let pair = match b {
@@ -319,7 +360,14 @@ fn arm_literal(image: &Image<'_>, va: u64) -> Option<(u64, u64)> {
                 if mov & 0xffe0001f != 0x52800001 || u32_at(suffix, 4) != 0xd65f03c0 { return None; }
                 return Some((addr?, u64::from((mov >> 5) & 0xffff)));
             }
-            _ if op & 0xffe0001f == 0x52800001 => len = Some(imm), // mov w1
+            // mov w1, and Relax's mov x1
+            _ if op & 0x7fe0001f == 0x52800001 => len = Some(imm),
+            // Relax: ldr x0 of a literal after the code
+            _ if op & 0xff00001f == 0x58000000 => {
+                let delta = ((op << 8) as i32 >> 13) as i64 * 4;
+                let literal = va.checked_add(4 * i as u64)?.checked_add_signed(delta)?;
+                addr = Some(u64_at(image.elf.va_slice(image.bytes, literal, 8)?, 0));
+            }
             _ if op & 0xffe0001f == 0x52800000 => addr = Some(imm), // mov w0
             _ if op & 0xffe0001f == 0x72a00000 => addr = Some(addr? | imm << 16), // movk w0
             _ if op & 0x9f00001f == 0x10000000 || op & 0x9f00001f == 0x90000000 => {
@@ -449,6 +497,15 @@ mod tests {
     }
 
     #[test]
+    fn a_resident_without_a_compatibility_section_is_an_older_one() {
+        let elf = image(EM_AARCH64);
+        assert_eq!(CompatTuple::of_resident(&elf), Ok(None));
+        let tuple = CompatTuple { pal_version: 26, handoff_version: 1, video_version: 3, hv_version: 2 };
+        let section = tuple.to_section();
+        assert_eq!((&section[..8], CompatTuple::from_bytes(section[8..].try_into().unwrap())), (&COMPAT_MAGIC[..], tuple));
+    }
+
+    #[test]
     fn jit_identity_refuses_a_provided_crate_without_entries() {
         let mut elf = image(EM_AARCH64);
         // The crate row names `rustc`; every entry belongs to `dep`.
@@ -463,6 +520,16 @@ mod tests {
             let mut elf = image(machine);
             pair(&mut elf, 624, 0, 0);
             put64(&mut elf, 672, VA_JIT_HOST_BASE + 1160);
+            // Relax: load the address from the literal after the code, which must be in the file
+            put64(&mut elf, 1176, VA_JIT_HOST_BASE + 827);
+            if machine == EM_X86_64 {
+                elf[1160..1173].copy_from_slice(&[0x48, 0x8b, 5, 9, 0, 0, 0, 0xba, 6, 0, 0, 0, 0xc3]);
+            } else {
+                for (i, op) in [0x58000080, 0xd28000c1, 0xd65f03c0].into_iter().enumerate() { put32(&mut elf, 1160 + i * 4, op); }
+            }
+            assert_eq!(extract_jit_identity(&elf).unwrap().entries[1].key, "Option");
+            elf[if machine == EM_X86_64 { 1165 } else { 1162 }] = 0x7f;
+            assert!(extract_jit_identity(&elf).is_err());
             if machine == EM_X86_64 {
                 elf[1160..1171].copy_from_slice(&[0xb8, 0x3b, 3, 0, 0x40, 0xba, 6, 0, 0, 0, 0xc3]);
                 assert_eq!(extract_jit_identity(&elf).unwrap().entries[1].key, "Option");

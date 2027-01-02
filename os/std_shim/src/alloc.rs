@@ -33,6 +33,7 @@
 //! Only the C entry points are resident: the engine below them builds for the host tests too.
 
 use crate::{fs_store, pal, pthread, set_errno, Lock, EEXIST, EINVAL, EOPNOTSUPP};
+use crate::lru::Lru;
 use crate::sync::FutexRwLock;
 #[cfg(not(test))]
 use crate::{fail, EACCES, EIO, ENOMEM, ENOSYS};
@@ -1187,24 +1188,61 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, align: usize, siz
     if !align.is_power_of_two() || align % core::mem::size_of::<usize>() != 0 {
         return EINVAL;
     }
-    if align <= GRAIN {
-        let block = malloc(size);
-        if block.is_null() {
-            return ENOMEM;
-        }
-        out.write(block);
-        return 0;
-    }
-    // Room to move the pointer up to the alignment, with a header of its own before it.
-    let Some(padded) = size.checked_add(align + GRAIN) else { return ENOMEM };
-    let block = malloc(padded) as usize;
-    if block == 0 {
+    let block = alloc_aligned(size, align, false);
+    if block.is_null() {
         return ENOMEM;
     }
-    let aligned = (block + GRAIN + align - 1) & !(align - 1);
-    ((aligned - HEADER) as *mut u64).write(((aligned - block) as u64) << 8 | TAG_SHIFTED);
-    out.write(aligned as *mut c_void);
+    out.write(block as *mut c_void);
     0
+}
+
+/// A block of `size` bytes at a multiple of `align`, a power of two, or null when memory ran out.
+unsafe fn alloc_aligned(size: usize, align: usize, zeroed: bool) -> *mut u8 {
+    let alloc = if zeroed { alloc_block_zeroed } else { alloc_block };
+    if align <= GRAIN {
+        return alloc(size);
+    }
+    // Room to move the pointer up to the alignment, with a header of its own before it.
+    let Some(padded) = size.checked_add(align).and_then(|n| n.checked_add(GRAIN)) else { return null_mut() };
+    let block = alloc(padded);
+    if block.is_null() {
+        return block;
+    }
+    let shift = (block as usize + GRAIN).next_multiple_of(align) - block as usize;
+    let aligned = block.add(shift);
+    (aligned.sub(HEADER) as *mut u64).write((shift as u64) << 8 | TAG_SHIFTED);
+    aligned
+}
+
+// The heap of an image that Relax compiles: what its std calls where rustc's calls malloc.
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn relax_alloc(size: usize, align: usize) -> *mut u8 {
+    alloc_aligned(size, align, false)
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn relax_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    alloc_aligned(size, align, true)
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn relax_dealloc(block: *mut u8, _size: usize, _align: usize) {
+    free_block(block)
+}
+
+/// Failure leaves the old block intact.
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn relax_realloc(old: *mut u8, old_size: usize, align: usize, size: usize) -> *mut u8 {
+    if align <= GRAIN {
+        return realloc_block(old, size);
+    }
+    let new = alloc_aligned(size, align, false);
+    if !new.is_null() {
+        core::ptr::copy_nonoverlapping(old, new, old_size.min(size));
+        free_block(old);
+    }
+    new
 }
 
 #[cfg(not(test))]
@@ -1300,6 +1338,12 @@ impl FileMap {
     fn holds_file_bytes(&self) -> bool {
         matches!(self.kind, FileMapKind::Copy | FileMapKind::Paged(_))
     }
+
+    /// Whether `next` starts where this ends and says the same of anonymous memory.
+    fn joins(&self, next: &Self) -> bool {
+        self.base + self.len == next.base && self.prot == next.prot
+            && self.kind == FileMapKind::AnonNonRw && next.kind == FileMapKind::AnonNonRw
+    }
 }
 
 // Sorted, disjoint ranges. VM operations may run with the caller's global allocator
@@ -1384,6 +1428,15 @@ impl RawMapList {
         } else { i }
     }
 
+    /// Joins entry `i` to the one before it when they are alike.
+    fn join(&mut self, i: usize) {
+        let [.., left, right] = self.entries().get(..=i).unwrap_or(&[]) else { return };
+        if left.joins(right) {
+            let whole = FileMap { len: left.len + right.len, ..*left };
+            self.splice(i - 1..i + 1, &[whole]);
+        }
+    }
+
     fn reserve_edit(&mut self, start: usize, end: usize, extra: usize) -> bool {
         self.reserve(usize::from(self.splits_at(start)) + usize::from(self.splits_at(end)) + extra)
     }
@@ -1393,11 +1446,21 @@ impl RawMapList {
         let end = self.split(base + len);
         let gone: usize = self.entries()[start..end].iter().filter(|m| m.holds_file_bytes()).map(|m| m.len).sum();
         let added = entry.filter(FileMap::holds_file_bytes).map_or(0, |m| m.len);
-        self.splice(start..end, entry.as_slice());
         // VM_CHANGE serializes writers. Counting bytes survives splits and partial unmaps.
         if added != gone {
             let previous = FILE_MAP_BYTES.load(Ordering::Relaxed);
             FILE_MAP_BYTES.store(previous - gone + added, Ordering::Release);
+        }
+        for m in self.entries()[start..end].iter().filter(|m| m.holds_file_bytes()) {
+            FILE_BLOCKS.count(m.base..m.base + m.len, |bytes, n| bytes - n);
+        }
+        if let Some(m) = entry.filter(FileMap::holds_file_bytes) {
+            FILE_BLOCKS.count(m.base..m.base + m.len, |bytes, n| bytes + n);
+        }
+        self.splice(start..end, entry.as_slice());
+        if entry.is_some() {
+            self.join(start + 1);
+            self.join(start);
         }
     }
 
@@ -1419,24 +1482,31 @@ impl RawMapList {
             self.len += gaps;
             let mut out = first;
             let mut cursor = base;
+            // The entry before `out`, one of this range or the last below it, grows where it can.
+            let mut put = |m: FileMap| {
+                if out != 0 && (*ptr.add(out - 1)).joins(&m) {
+                    (*ptr.add(out - 1)).len += m.len;
+                } else {
+                    ptr.add(out).write(m);
+                    out += 1;
+                }
+            };
             for i in first + gaps..last + gaps {
                 let mut m = ptr.add(i).read();
                 if prot != rw && cursor < m.base {
-                    ptr.add(out).write(FileMap { base: cursor, len: m.base - cursor, kind: FileMapKind::AnonNonRw, prot });
-                    out += 1;
+                    put(FileMap { base: cursor, len: m.base - cursor, kind: FileMapKind::AnonNonRw, prot });
                 }
                 cursor = m.base + m.len;
                 if prot != rw || m.kind != FileMapKind::AnonNonRw {
                     m.prot = prot;
-                    ptr.add(out).write(m);
-                    out += 1;
+                    put(m);
                 }
             }
             if prot != rw && cursor < end {
-                ptr.add(out).write(FileMap { base: cursor, len: end - cursor, kind: FileMapKind::AnonNonRw, prot });
-                out += 1;
+                put(FileMap { base: cursor, len: end - cursor, kind: FileMapKind::AnonNonRw, prot });
             }
             self.splice(out..last + gaps, &[]);
+            self.join(out);
         }
     }
 }
@@ -1452,14 +1522,40 @@ static VM_CHANGE: Lock<RawMapList> = Lock::new(RawMapList::new());
 /// `RawMapList::replace`, the one place such an entry comes or goes.
 static FILE_MAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-// A discard that saw zero must finish before the first copy or paged mapping can
+/// How many of those bytes lie in each 2 MiB block of addresses, folded onto a fixed table: zero
+/// for all blocks of a range means that it holds none. Kept with `FILE_MAP_BYTES`.
+static FILE_BLOCKS: FileBlocks = FileBlocks([const { AtomicUsize::new(0) }; FILE_BLOCK_COUNT]);
+const FILE_BLOCK: usize = 2 << 20;
+/// 8 GiB of addresses before two blocks share a count. Sharing one only costs a lock.
+const FILE_BLOCK_COUNT: usize = 4096;
+
+struct FileBlocks([AtomicUsize; FILE_BLOCK_COUNT]);
+
+impl FileBlocks {
+    /// Changes the count of each block of `range` by its bytes there. `VM_CHANGE` is held.
+    fn count(&self, range: Range<usize>, change: impl Fn(usize, usize) -> usize) {
+        let mut at = range.start;
+        while at < range.end {
+            let end = (at - at % FILE_BLOCK).saturating_add(FILE_BLOCK).min(range.end);
+            let bytes = &self.0[at / FILE_BLOCK % FILE_BLOCK_COUNT];
+            bytes.store(change(bytes.load(Ordering::Relaxed), end - at), Ordering::Release);
+            at = end;
+        }
+    }
+
+    /// Whether no file byte lies in `range`. False may be wrong, true never is.
+    fn none_in(&self, range: Range<usize>) -> bool {
+        if FILE_MAP_BYTES.load(Ordering::Acquire) == 0 || range.is_empty() { return true; }
+        let (first, last) = (range.start / FILE_BLOCK, (range.end - 1) / FILE_BLOCK);
+        last - first < FILE_BLOCK_COUNT
+            && (first..=last).all(|block| self.0[block % FILE_BLOCK_COUNT].load(Ordering::Acquire) == 0)
+    }
+}
+
+// A discard that saw no file bytes in its range must finish before a copy or paged mapping can
 // replace those addresses. Writers take VM_CHANGE first. Readers never take it
 // with this guard held, and can decommit independent ranges concurrently.
 static ANON_DISCARDS: FutexRwLock<()> = FutexRwLock::new(());
-
-fn installing_first_file_map() -> Option<crate::sync::FutexRwWriteGuard<'static, ()>> {
-    (FILE_MAP_BYTES.load(Ordering::Relaxed) == 0).then(|| ANON_DISCARDS.write())
-}
 
 // VM_CHANGE records which volume owns each reservation. Drop it before acquiring
 // a pager. A pager serializes faults, invalidation and writeback with changes to
@@ -1517,7 +1613,8 @@ impl View {
 }
 
 struct Frame {
-    age: u64,
+    /// Its place in `reclaim`, unless it is a private copy, which has no other.
+    slot: Option<u32>,
     // Shared pages become dirty on a write fault. A private write fault
     // instead makes the page anonymous, with no eviction or writeback.
     dirty: bool,
@@ -1533,9 +1630,9 @@ struct Pager {
     by_inode: BTreeSet<(u64, usize)>,
     frames: BTreeMap<usize, Frame>,
     dirty_shared: BTreeSet<usize>,
-    reclaim: BTreeMap<u64, usize>,
+    /// The addresses of the frames that can be evicted.
+    reclaim: Lru<usize>,
     reserved: usize,
-    age: u64,
 }
 
 fn protect(addr: usize, len: usize, prot: u32) -> Result<(), i32> {
@@ -1612,7 +1709,7 @@ impl Pager {
     }
 
     fn forget(&mut self, addr: usize) {
-        if let Some(frame) = self.frames.remove(&addr) { self.reclaim.remove(&frame.age); }
+        if let Some(slot) = self.frames.remove(&addr).and_then(|frame| frame.slot) { self.reclaim.remove(slot); }
         self.dirty_shared.remove(&addr);
     }
 
@@ -1677,7 +1774,7 @@ impl Pager {
     }
 
     fn evict(&mut self) -> Result<(), i32> {
-        let (_, &addr) = self.reclaim.first_key_value().ok_or(ENOMEM)?;
+        let (_, &addr) = self.reclaim.oldest().ok_or(ENOMEM)?;
         self.flush(addr, true)
     }
 
@@ -1742,7 +1839,6 @@ impl Pager {
         let prot = if dirty { view.prot } else { view.prot & !PAL_PROT_WRITE };
         if self.frames.contains_key(&addr) {
             protect(addr, page, prot)?;
-            self.forget(addr);
         } else {
             if view.shared || !write {
                 let limit = (view.file.map_budget() / page / 2).max(1);
@@ -1770,9 +1866,13 @@ impl Pager {
                 let _ = protect(addr, page, prot);
             }
         }
-        self.age = self.age.wrapping_add(1);
-        self.frames.insert(addr, Frame { dirty, age: self.age });
-        if view.shared || !dirty { self.reclaim.insert(self.age, addr); }
+        let slot = self.frames.get(&addr).and_then(|f| f.slot);
+        let slot = match slot {
+            Some(slot) if view.shared || !dirty => { self.reclaim.touch(slot); Some(slot) }
+            Some(slot) => { self.reclaim.remove(slot); None }
+            None => (view.shared || !dirty).then(|| self.reclaim.insert(addr)),
+        };
+        self.frames.insert(addr, Frame { dirty, slot });
         if view.shared && dirty { self.dirty_shared.insert(addr); }
         Ok(())
     }
@@ -1881,7 +1981,7 @@ fn map_paged(file: &Arc<fs_store::OpenFile>, (mount, ino): (u32, u64), hint: usi
             if maps.fixed_conflict(hint, end) { return Err(EOPNOTSUPP); }
             if !maps.reserve_edit(hint, end, 1) { return Err(ENOMEM); }
         } else if !maps.reserve(1) { return Err(ENOMEM); }
-        let _install = installing_first_file_map();
+        let _install = ANON_DISCARDS.write();
         let base = (pal().vm_map_anon)(hint as u64, len, 0, pal_flags) as usize;
         if base == 0 { return Err(if pal_flags == PAL_MAP_FIXED_NOREPLACE { EEXIST } else { ENOMEM }); }
         maps.replace(base, len, Some(FileMap { base, len, kind: FileMapKind::Paged(mount), prot }));
@@ -1939,6 +2039,11 @@ pub(crate) fn resident_pages(mount: u32) -> usize {
     pager(mount).map_or(0, |p| p.read().frames.len())
 }
 
+#[cfg(test)]
+pub(crate) fn is_resident(mount: u32, addr: usize) -> bool {
+    pager(mount).is_some_and(|p| p.read().frames.contains_key(&addr))
+}
+
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
     let base = addr as usize;
@@ -1955,6 +2060,7 @@ pub(crate) fn clear_file_maps_for_test() {
     *VM_CHANGE.lock() = RawMapList::new();
     PAGED_BYTES.store(0, Ordering::Release);
     FILE_MAP_BYTES.store(0, Ordering::Release);
+    FILE_BLOCKS.0.iter().for_each(|bytes| bytes.store(0, Ordering::Release));
 }
 
 pub(crate) fn page_size() -> usize {
@@ -2073,7 +2179,7 @@ pub(crate) unsafe fn mmap_impl(addr: *mut c_void, len: usize, prot: c_int, flags
     }
     let started = blob.is_some().then(|| (pal().monotonic_ns)());
     let copied = blob.or(staging.as_ref().map(|staging| &staging.bytes[..]));
-    let install = copied.and_then(|_| installing_first_file_map());
+    let install = copied.map(|_| ANON_DISCARDS.write());
     let base = if let Some(copied) = copied {
         // A snapshot can supply file bytes past len within the same last page.
         let len = len.max(copied.len());
@@ -2176,10 +2282,10 @@ pub(crate) fn madvise_impl(addr: *mut c_void, len: usize, advice: c_int) -> c_in
     if base % page_size() != 0 { return fail(EINVAL); }
     let discard = |start, stop| start >= stop ||
         (pal().vm_map_anon)(start as u64, stop - start, 0, PAL_MAP_FIXED | PAL_MAP_DECOMMIT) != 0;
-    // Recheck after admission in case a first file mapping just finished.
-    if FILE_MAP_BYTES.load(Ordering::Acquire) == 0 {
+    // Recheck after admission in case a file mapping there just finished.
+    if FILE_BLOCKS.none_in(base..end) {
         let _discard = ANON_DISCARDS.read();
-        if FILE_MAP_BYTES.load(Ordering::Relaxed) == 0 {
+        if FILE_BLOCKS.none_in(base..end) {
             return if discard(base, end) { 0 } else { fail(ENOMEM) };
         }
     }
@@ -2284,7 +2390,7 @@ pub unsafe extern "C" fn memfd_create(_name: *const c_char, _flags: u32) -> c_in
     fs_store::open_anonymous()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     use crate::fs_store::test_env::pthread::{current_alloc_cache, flush_current_thread_cache, inject_kicks_on_hold, lock_depth, set_tls_cache_enabled, signal_hook};
@@ -2691,6 +2797,91 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_discard_takes_the_lock_only_near_file_bytes() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        clear_file_maps_for_test();
+        let rw = (PAL_PROT_READ | PAL_PROT_WRITE) as c_int;
+        // Two whole blocks lie inside, so one far from the file's exists whatever the address.
+        let len = 4 * FILE_BLOCK;
+        // SAFETY: this test owns the mapping and replaces only its own pages.
+        let (base, file) = unsafe {
+            let base = mmap_impl(null_mut(), len, rw, MAP_ANONYMOUS, -1, 0) as usize;
+            assert_ne!(base, MAP_FAILED as usize);
+            let file = base.next_multiple_of(FILE_BLOCK);
+            let fd = fs_store::open(c"/proc/sys/kernel/random/boot_id".as_ptr(), 0, 0);
+            assert!(fd >= 0);
+            assert_eq!(mmap_impl(file as *mut _, PAGE, rw, 2 | MAP_FIXED, fd, 0) as usize, file);
+            assert_eq!(fs_store::close(fd), 0);
+            (base, file)
+        };
+        assert_eq!(FILE_MAP_BYTES.load(Ordering::Acquire), PAGE);
+        let far = file + FILE_BLOCK;
+        assert!(FILE_BLOCKS.none_in(far..far + FILE_BLOCK) && !FILE_BLOCKS.none_in(file..file + PAGE));
+        assert!(!FILE_BLOCKS.none_in(0..usize::MAX), "a range over the whole table");
+        // SAFETY: both pages are this test's.
+        unsafe {
+            (far as *mut u8).write_volatile(7);
+            ((file + PAGE) as *mut u8).write_volatile(7);
+        }
+        let byte = unsafe { (file as *const u8).read_volatile() };
+        let (done, result) = mpsc::channel();
+        let held = VM_CHANGE.lock();
+        let worker = std::thread::spawn(move || {
+            done.send(madvise_impl(far as *mut _, FILE_BLOCK, MADV_DONTNEED)).unwrap();
+        });
+        let rc = result.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(rc, Ok(0), "a discard far from every file waited for VM_CHANGE");
+        assert_eq!(unsafe { (far as *const u8).read_volatile() }, 0);
+        // Next to the file, the slower way still keeps its bytes.
+        assert_eq!(madvise_impl(file as *mut _, 2 * PAGE, MADV_DONTNEED), 0);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!((file as *const u8).read_volatile(), byte);
+            assert_eq!(((file + PAGE) as *const u8).read_volatile(), 0);
+        }
+        assert_eq!(munmap_impl(base as *mut _, len), 0);
+        assert_eq!(FILE_MAP_BYTES.load(Ordering::Acquire), 0);
+        assert!(FILE_BLOCKS.0.iter().all(|bytes| bytes.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn alternating_protections_leave_no_entries_behind() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        clear_file_maps_for_test();
+        const PAGES: usize = 16;
+        let rw = (PAL_PROT_READ | PAL_PROT_WRITE) as c_int;
+        let base = unsafe { mmap_impl(null_mut(), PAGES * PAGE, 0, MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(base, MAP_FAILED);
+        let page = |i: usize| base.wrapping_byte_add(i * PAGE);
+        let entries = || VM_CHANGE.lock().entries().iter().map(|m| ((m.base - base as usize) / PAGE, m.len / PAGE, m.prot)).collect::<Vec<_>>();
+        let whole = [(0, PAGES, 0)];
+        assert_eq!(entries(), whole);
+        for i in 0..10_000 {
+            let at = i * 5 % PAGES;
+            assert_eq!(mprotect(page(at), PAGE, rw), 0);
+            assert!(entries().len() <= 2);
+            assert_eq!(mprotect(page(at), PAGE, 0), 0);
+            assert_eq!(entries(), whole, "round {i}");
+        }
+        // One call that changes, fills and joins at once, then neighbours of another protection.
+        for i in (1..PAGES).step_by(2) { assert_eq!(mprotect(page(i), PAGE, rw), 0); }
+        assert_eq!(entries().len(), PAGES / 2);
+        assert_eq!(mprotect(page(2), 11 * PAGE, 0), 0);
+        assert_eq!(entries(), [(0, 1, 0), (2, 11, 0), (14, 1, 0)]);
+        assert_eq!(mprotect(page(4), PAGE, PAL_PROT_READ as c_int), 0);
+        assert_eq!(entries(), [(0, 1, 0), (2, 2, 0), (4, 1, PAL_PROT_READ), (5, 8, 0), (14, 1, 0)]);
+        // A mapping put into the gap joins both sides.
+        let gap = unsafe { mmap_impl(page(1), PAGE, 0, MAP_FIXED | MAP_ANONYMOUS, -1, 0) };
+        assert_eq!(gap, page(1));
+        assert_eq!(entries()[0], (0, 4, 0));
+        assert_eq!(munmap_impl(base, PAGES * PAGE), 0);
+        assert!(entries().is_empty());
+    }
+
+    #[test]
     fn mincore_rejects_bad_ranges_and_short_vectors() {
         let _serial = TEST_SERIAL.lock().unwrap();
         let mut result = [0xa5; 2];
@@ -2769,6 +2960,35 @@ mod tests {
         assert_eq!(munmap_impl(base, len), 0);
         clear_file_maps_for_test();
         assert_eq!(test_env::vm_counts()[2] - released, allocations);
+    }
+
+    #[test]
+    fn relax_heap_entries_keep_the_alignment() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        // SAFETY: each block is used within its size and freed once.
+        unsafe {
+            for align in [1, GRAIN, 64, PAGE, 4 * PAGE] {
+                let p = relax_alloc(100, align);
+                p.write_bytes(0xa5, 100);
+                let grown = relax_realloc(p, 100, align, 3 * SMALL_MAX);
+                assert_eq!(grown as usize % align, 0);
+                assert!((0..100).all(|i| *grown.add(i) == 0xa5));
+                assert!(relax_realloc(grown, 3 * SMALL_MAX, align, isize::MAX as usize - align).is_null(), "too large");
+                let p = relax_realloc(grown, 3 * SMALL_MAX, align, 10);
+                assert!(p as usize % align == 0 && (0..10).all(|i| *p.add(i) == 0xa5));
+                relax_dealloc(p, 10, align);
+                for size in [100, 2 * SMALL_MAX] {
+                    // (the block just freed is dirty)
+                    let dirty = relax_alloc(size, align);
+                    dirty.write_bytes(0xa5, size);
+                    relax_dealloc(dirty, size, align);
+                    let p = relax_alloc_zeroed(size, align);
+                    assert!(p as usize % align == 0 && (0..size).all(|i| *p.add(i) == 0));
+                    relax_dealloc(p, size, align);
+                }
+            }
+        }
+        malloc_trim(0);
     }
 
     /// The largest request a class serves.

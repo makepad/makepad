@@ -6,4 +6,9 @@ description = "Pure-Rust CSS Syntax L3, Selectors L4, cascade, and computed styl
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }
 makepad-web-types = { path = "../types" }
+
+[package.metadata.makepad.native-tests]
+"test:paint_group_allocs" = "counts heap allocations through its own global allocator, which the JIT does not call"
+"test:css_parse_allocs" = "counts heap allocations through its own global allocator, which the JIT does not call"

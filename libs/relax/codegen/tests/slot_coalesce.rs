@@ -7,8 +7,7 @@ use relax_codegen::opt;
 
 const U64: IntTy = IntTy { bits: 64, signed: false };
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(1);
+    f.blocks.at_mut(b as usize).push(i, 1);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -50,8 +49,8 @@ fn copies(f: &Func) -> usize {
 fn build(clobber: bool) -> Func {
     let mut f = Func::new("slot_coalesce".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sb, sc_, sd) = (f.slot(16, 8), f.slot(16, 8), f.slot(16, 8));
     for _ in 0..7 {
         f.block();
@@ -115,7 +114,7 @@ fn build(clobber: bool) -> Func {
     }
     push(&mut f, 5, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[5].term = Term::Jump(1);
-    f.blocks[6].term = Term::Ret(vec![acc]);
+    f.blocks[6].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -179,8 +178,8 @@ fn interfering_slots_stay_apart() {
 fn build_prefix(clobber: bool) -> Func {
     let mut f = Func::new("slot_coalesce_prefix".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sb, sc_, sd) = (f.slot(16, 8), f.slot(24, 8), f.slot(16, 8));
     for _ in 0..7 {
         f.block();
@@ -243,7 +242,7 @@ fn build_prefix(clobber: bool) -> Func {
     }
     push(&mut f, 5, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[5].term = Term::Jump(1);
-    f.blocks[6].term = Term::Ret(vec![acc]);
+    f.blocks[6].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -310,8 +309,8 @@ fn interfering_prefix_slots_stay_apart() {
 fn nocapture_build(fact: bool, again: bool) -> Func {
     let mut f = Func::new("slot_coalesce_nocapture".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sb, sc_) = (f.slot(16, 8), f.slot(16, 8));
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
@@ -322,17 +321,19 @@ fn nocapture_build(fact: bool, again: bool) -> Func {
     push(&mut f, 0, Inst::Iconst(one, 1));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pb, 0, n));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pb, 8, one));
-    push(&mut f, 0, Inst::Call(g.clone(), vec![pb], vec![]));
+    let call = f.ops.call(g.clone(), [pb], []);
+    push(&mut f, 0, call);
     push(&mut f, 0, Inst::Copy(pc, pb, 16));
     if again {
-        push(&mut f, 0, Inst::Call(g.clone(), vec![pb], vec![]));
+        let call1 = f.ops.call(g.clone(), [pb], []);
+        push(&mut f, 0, call1);
     }
     push(&mut f, 0, Inst::Load(Mem::Int(8, false), a, pc, 0));
     push(&mut f, 0, Inst::Load(Mem::Int(8, false), b, pc, 8));
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, s, a, b));
-    f.blocks[0].term = Term::Ret(vec![s]);
+    f.blocks[0].term = Term::Ret1(s);
     if fact {
-        f.nocapture.push((g, 0, false, None));
+        f.aux_mut().nocapture.push((g, 0, false, None));
     }
     f
 }
@@ -366,8 +367,8 @@ fn nocapture_call_writing_a_slot_while_its_partner_lives_keeps_them_apart() {
 fn nocapture_ext_build(ext: Extent, tail: bool) -> Func {
     let mut f = Func::new("slot_coalesce_nocapture_ext".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sb, sc_) = (f.slot(16, 8), f.slot(16, 8));
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
@@ -379,18 +380,20 @@ fn nocapture_ext_build(ext: Extent, tail: bool) -> Func {
     push(&mut f, 0, Inst::Iconst(one, 1));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pb, 0, n));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pb, 8, one));
-    push(&mut f, 0, Inst::Call(g.clone(), vec![pb], vec![]));
+    let call = f.ops.call(g.clone(), [pb], []);
+    push(&mut f, 0, call);
     push(&mut f, 0, Inst::Copy(pc, pb, 16));
-    push(&mut f, 0, Inst::Call(g.clone(), vec![pb8], vec![]));
+    let call1 = f.ops.call(g.clone(), [pb8], []);
+    push(&mut f, 0, call1);
     push(&mut f, 0, Inst::Load(Mem::Int(8, false), a, pc, 0));
     if tail {
-        f.blocks[0].term = Term::Ret(vec![a]);
+        f.blocks[0].term = Term::Ret1(a);
     } else {
         push(&mut f, 0, Inst::Load(Mem::Int(8, false), b, pc, 8));
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, s, a, b));
-        f.blocks[0].term = Term::Ret(vec![s]);
+        f.blocks[0].term = Term::Ret1(s);
     }
-    f.nocapture.push((g, 0, false, ext));
+    f.aux_mut().nocapture.push((g, 0, false, ext));
     f
 }
 
@@ -431,8 +434,8 @@ fn nocapture_call_of_unknown_access_keeps_them_apart() {
 fn extent_callee(variable: bool) -> Func {
     let mut f = Func::new("extent_callee".into(), 0);
     let (p, x) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.push(p);
-    f.params.push(x);
+    f.params.push(p.into());
+    f.params.push(x.into());
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
     let (a, q, r, w) = (v(&mut f), v(&mut f), v(&mut f), v(&mut f));
@@ -440,22 +443,23 @@ fn extent_callee(variable: bool) -> Func {
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, q, p, 8));
     push(&mut f, 0, Inst::Store(Mem::Int(4, false), q, 4, a));
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, r, p, 16));
-    push(&mut f, 0, Inst::Call(Callee::Fn(9), vec![r], vec![]));
+    let call = f.ops.call(Callee::Fn(9), [r], []);
+    push(&mut f, 0, call);
     if variable {
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, w, p, x));
         push(&mut f, 0, Inst::Store(Mem::Int(1, false), w, 0, a));
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f
 }
 
 #[test]
 fn param_extent_from_accesses_and_calls() {
-    let sub = |c: &Callee, _k: usize| matches!(c, Callee::Fn(9)).then_some((false, Some(Access { read: (-2, 6), write: (0, 0) })));
+    let sub = |c: Callee, _k: usize| matches!(c, Callee::Fn(9)).then_some((false, Some(Access { read: (-2, 6), write: (0, 0) })));
     // reads: [0, 8) and the call's [14, 22); writes: [12, 16)
     assert_eq!(opt::param_escape(&extent_callee(false), 0, &sub), Some((false, Some(Access { read: (0, 22), write: (12, 16) }))));
     assert_eq!(opt::param_escape(&extent_callee(true), 0, &sub), Some((false, None)));
-    let unknown = |c: &Callee, _k: usize| matches!(c, Callee::Fn(9)).then_some((false, None));
+    let unknown = |c: Callee, _k: usize| matches!(c, Callee::Fn(9)).then_some((false, None));
     assert_eq!(opt::param_escape(&extent_callee(false), 0, &unknown), Some((false, None)));
     // the second parameter is not used here: nothing is touched through it
     assert_eq!(opt::param_escape(&extent_callee(false), 1, &sub), Some((false, Some(Access { read: (0, 0), write: (0, 0) }))));
@@ -468,8 +472,8 @@ fn param_extent_from_accesses_and_calls() {
 fn build_flagged(moved: bool) -> Func {
     let mut f = Func::new("slot_coalesce_flag".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sa, sc_) = (f.slot(16, 8), f.slot(16, 8));
     for _ in 0..4 {
         f.block();
@@ -489,11 +493,11 @@ fn build_flagged(moved: bool) -> Func {
     f.blocks[0].term = Term::Jump(1);
     f.blocks[1].term = Term::Branch(flag, 3, 2);
     push(&mut f, 2, Inst::Load(Mem::Int(8, false), x, pa, 0));
-    f.blocks[2].term = Term::Ret(vec![x]);
+    f.blocks[2].term = Term::Ret1(x);
     push(&mut f, 3, Inst::Load(Mem::Int(8, false), y, pc, 0));
     push(&mut f, 3, Inst::Load(Mem::Int(8, false), z, pc, 8));
     push(&mut f, 3, Inst::IBin(IOp::Add, U64, s, y, z));
-    f.blocks[3].term = Term::Ret(vec![s]);
+    f.blocks[3].term = Term::Ret1(s);
     f
 }
 
@@ -533,8 +537,8 @@ fn a_read_behind_a_clear_drop_flag_keeps_the_slots_apart() {
 fn build_tagged(none: i64, retest: bool) -> Func {
     let mut f = Func::new("slot_coalesce_tag".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sh, st) = (f.slot(16, 8), f.slot(16, 8));
     for _ in 0..10 {
         f.block();
@@ -586,7 +590,7 @@ fn build_tagged(none: i64, retest: bool) -> Func {
     push(&mut f, 7, Inst::IBinI(IOp::Add, U64, i2, i, 1));
     push(&mut f, 7, Inst::Mov(i, i2));
     f.blocks[7].term = Term::Jump(1);
-    f.blocks[8].term = Term::Ret(vec![acc]);
+    f.blocks[8].term = Term::Ret1(acc);
     f
 }
 
@@ -628,8 +632,8 @@ fn a_tag_that_reaches_the_payload_keeps_the_option_and_its_copy_apart() {
 fn build_entry_move() -> Func {
     let mut f = Func::new("entry_move".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (sk, sr) = (f.slot(40, 8), f.slot(64, 8));
     for _ in 0..6 {
         f.block();
@@ -681,7 +685,7 @@ fn build_entry_move() -> Func {
             push(&mut f, blk, Inst::IBinI(IOp::Mul, U64, m, acc, 1_000_003));
             push(&mut f, blk, Inst::IBin(IOp::Add, U64, acc, m, x));
         }
-        f.blocks[blk as usize].term = Term::Ret(vec![acc]);
+        f.blocks[blk as usize].term = Term::Ret1(acc);
     }
     f.verify().unwrap();
     f
@@ -719,7 +723,7 @@ fn the_verifier_names_an_overlapping_copy() {
     push(&mut f, 0, Inst::SlotAddr(p, s));
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, q, p, 8));
     push(&mut f, 0, Inst::Copy(q, p, 40));
-    f.blocks[0].term = Term::Ret(Vec::new());
+    f.blocks[0].term = Term::Ret0;
     assert!(f.overlapping_copy().is_some(), "the verifier names the overlapping copy");
     let e = f.verify().expect_err("an overlapping Copy is no valid RIR");
     assert!(e.contains("copy between overlapping bytes of one slot"), "{e}");
@@ -733,8 +737,8 @@ const MOVE_WORDS: usize = 13;
 fn build_copy_within(memmove: Sym, len: u32, from: i64, to: i64) -> Func {
     let mut f = Func::new("copy_within".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
+    f.params.push(x.into());
+    f.push_ret(Cls::I);
     let s = f.slot(8 * MOVE_WORDS as u32, 8);
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
@@ -748,7 +752,8 @@ fn build_copy_within(memmove: Sym, len: u32, from: i64, to: i64) -> Func {
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, src, p, from));
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, dst, p, to));
     push(&mut f, 0, Inst::Iconst(n, len as i64));
-    push(&mut f, 0, Inst::Call(Callee::Host(memmove), vec![dst, src, n], Vec::new()));
+    let call = f.ops.call(Callee::Host(memmove), [dst, src, n], []);
+    push(&mut f, 0, call);
     let acc = v(&mut f);
     push(&mut f, 0, Inst::Iconst(acc, 0));
     for k in 0..MOVE_WORDS {
@@ -757,7 +762,7 @@ fn build_copy_within(memmove: Sym, len: u32, from: i64, to: i64) -> Func {
         push(&mut f, 0, Inst::IBinI(IOp::Mul, U64, m, acc, 1_000_003));
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, acc, m, w));
     }
-    f.blocks[0].term = Term::Ret(vec![acc]);
+    f.blocks[0].term = Term::Ret1(acc);
     f
 }
 
@@ -778,7 +783,7 @@ fn a_copy_within_one_slot_is_a_memmove_at_every_size_and_offset() {
     opt::set_mem_fns(Sym::new(u32::MAX - 2), Sym::new(u32::MAX - 1));
     let (_, memmove) = relax_backend::passes::mem_fns().expect("the memcpy / memmove pair");
     let o = relax_session::Options::default();
-    let calls = |f: &Func| f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| matches!(i, Inst::Call(..))).count();
+    let calls = |f: &Func| f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| matches!(i, any_call!())).count();
     for len in 1..=relax_backend::passes::INLINE_COPY_MAX as u32 {
         for delta in [1i64, 8, 16, 24] {
             for base in [0i64, 3] {
@@ -832,8 +837,8 @@ fn a_second_copy_at_another_offset_keeps_joined_slots_apart() {
 fn join_offset(second: bool) -> Func {
     let mut f = Func::new("join_offset".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params.push(x);
-    f.rets.push(Cls::I);
+    f.params.push(x.into());
+    f.push_ret(Cls::I);
     let (sb, sc) = (f.slot(24, 8), f.slot(24, 8));
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
@@ -858,7 +863,7 @@ fn join_offset(second: bool) -> Func {
         push(&mut f, 0, Inst::IBinI(IOp::Mul, U64, m, acc, 1_000_003));
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, acc, m, w));
     }
-    f.blocks[0].term = Term::Ret(vec![acc]);
+    f.blocks[0].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -869,10 +874,10 @@ fn join_offset(second: bool) -> Func {
 fn arg_copy_build(reread: bool) -> Func {
     let mut f = Func::new("slot_coalesce_arg_copy".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (se, sa) = (f.slot(16, 8), f.slot(16, 8));
-    f.slots[sa as usize].arg = true;
+    f.slots[sa as usize].set_arg(true);
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
     let (pe, pa, one, a, b, s) = (v(&mut f), v(&mut f), v(&mut f), v(&mut f), v(&mut f), v(&mut f));
@@ -882,7 +887,8 @@ fn arg_copy_build(reread: bool) -> Func {
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pe, 0, n));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), pe, 8, one));
     push(&mut f, 0, Inst::Copy(pa, pe, 16));
-    push(&mut f, 0, Inst::Call(Callee::Fn(5), vec![pa], vec![]));
+    let call = f.ops.call(Callee::Fn(5), [pa], []);
+    push(&mut f, 0, call);
     if reread {
         push(&mut f, 0, Inst::Load(Mem::Int(8, false), a, pe, 0));
         push(&mut f, 0, Inst::Load(Mem::Int(8, false), b, pe, 8));
@@ -890,7 +896,7 @@ fn arg_copy_build(reread: bool) -> Func {
     } else {
         push(&mut f, 0, Inst::Mov(s, n));
     }
-    f.blocks[0].term = Term::Ret(vec![s]);
+    f.blocks[0].term = Term::Ret1(s);
     f
 }
 
@@ -914,43 +920,46 @@ fn a_value_read_after_the_call_owning_its_copy_stays_apart() {
 fn ret_build(prefix: bool) -> Func {
     let mut f = Func::new("slot_coalesce_ret".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     f.block();
     let v = |f: &mut Func| f.vreg(Cls::I);
     let (pb, pd, a, b, s) = (v(&mut f), v(&mut f), v(&mut f), v(&mut f), v(&mut f));
-    f.sret_callees = vec![7, 8];
     if prefix {
         let (sd, sb) = (f.slot(16, 8), f.slot(8, 8));
-        f.slots[sd as usize].ret = true;
-        f.slots[sb as usize].ret = true;
+        f.slots[sd as usize].set_ret(true);
+        f.slots[sb as usize].set_ret(true);
         push(&mut f, 0, Inst::SlotAddr(pd, sd));
-        push(&mut f, 0, Inst::Call(Callee::Fn(8), vec![pd], vec![]));
+        let call = f.ops.call_with(Callee::Fn(8), CALL_SRET, &[pd], &[]);
+        push(&mut f, 0, call);
         push(&mut f, 0, Inst::SlotAddr(pb, sb));
-        push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![pb], vec![]));
+        let call1 = f.ops.call_with(Callee::Fn(7), CALL_SRET, &[pb], &[]);
+        push(&mut f, 0, call1);
         push(&mut f, 0, Inst::Copy(pd, pb, 8));
         push(&mut f, 0, Inst::Load(Mem::Int(8, false), a, pd, 0));
         push(&mut f, 0, Inst::Load(Mem::Int(8, false), b, pd, 8));
         push(&mut f, 0, Inst::IBin(IOp::Add, U64, s, a, b));
     } else {
         let (sb, sd) = (f.slot(16, 8), f.slot(16, 8));
-        f.slots[sb as usize].ret = true;
-        f.slots[sd as usize].arg = true;
+        f.slots[sb as usize].set_ret(true);
+        f.slots[sd as usize].set_arg(true);
         push(&mut f, 0, Inst::SlotAddr(pb, sb));
-        push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![pb], vec![]));
+        let call2 = f.ops.call_with(Callee::Fn(7), CALL_SRET, &[pb], &[]);
+        push(&mut f, 0, call2);
         push(&mut f, 0, Inst::SlotAddr(pd, sd));
         push(&mut f, 0, Inst::Copy(pd, pb, 16));
-        push(&mut f, 0, Inst::Call(Callee::Fn(5), vec![pd], vec![]));
+        let call3 = f.ops.call(Callee::Fn(5), [pd], []);
+        push(&mut f, 0, call3);
         push(&mut f, 0, Inst::Mov(s, n));
     }
-    f.blocks[0].term = Term::Ret(vec![s]);
+    f.blocks[0].term = Term::Ret1(s);
     f
 }
 
 /// The slot `rd` (Fn(7)) is handed as its result buffer.
 fn rd_slot(f: &Func) -> u32 {
     let insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| b.insts.iter()).collect();
-    let arg = insts.iter().find_map(|i| match i { Inst::Call(Callee::Fn(7), args, _) => Some(args[0]), _ => None }).expect("the call");
+    let arg = insts.iter().find_map(|i| match i { _ if let Some(CallRef { callee: Callee::Fn(7), args, .. }) = f.ops.as_call(i) => Some(args[0]), _ => None }).expect("the call");
     insts.iter().find_map(|i| match i { Inst::SlotAddr(d, s) if *d == arg => Some(*s), _ => None }).expect("its slot")
 }
 
@@ -962,11 +971,11 @@ fn a_result_buffer_joined_whole_stays_one_and_as_a_prefix_does_not() {
     let mut f = ret_build(false);
     assert!(opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 0, "the call's result is built in the argument copy:\n{}", f.dump());
-    assert!(f.slots[rd_slot(&f) as usize].ret, "moved on whole, the result buffer is still the call's whole result:\n{}", f.dump());
+    assert!(f.slots[rd_slot(&f) as usize].ret(), "moved on whole, the result buffer is still the call's whole result:\n{}", f.dump());
     let mut f = ret_build(true);
     assert!(opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 0, "the smaller result is built in the larger one's start:\n{}", f.dump());
-    assert!(!f.slots[rd_slot(&f) as usize].ret, "a call writing only the start of a slot does not write all of it:\n{}", f.dump());
+    assert!(!f.slots[rd_slot(&f) as usize].ret(), "a call writing only the start of a slot does not write all of it:\n{}", f.dump());
 }
 
 fn slot_addr(f: &mut Func, size: u32, align: u32) -> (u32, VReg) {
@@ -987,15 +996,15 @@ fn check_payload_loop(wrap: bool) {
     let mut f = Func::new("option_payload".into(), 0);
     for _ in 0..4 { f.block(); }
     let n = f.vreg(Cls::I);
-    f.params.push(n);
-    f.rets.push(Cls::I);
+    f.params.push(n.into());
+    f.push_ret(Cls::I);
     let (large, outer) = slot_addr(&mut f, 152, 8);
     let (small, inner) = slot_addr(&mut f, 144, 8);
     let payload = offset_addr(&mut f, outer, 8);
     let (src, dst) = if wrap { (inner, payload) } else { (payload, inner) };
     let (i, acc, cond, word) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     for off in [100, i32::MAX] {
-        f.dbg.push(DbgVar { ctx: 0, local: 0, loc: DbgLoc::Slot(small, off), k: vec![] });
+        f.aux_mut().dbg.push(DbgVar { ctx: 0, local: 0, loc: DbgLoc::Slot(small, off), k: vec![] });
     }
     let m = Mem::Int(8, false);
     let flags = Mem::Int(4, false);
@@ -1024,12 +1033,12 @@ fn check_payload_loop(wrap: bool) {
     }
     push(&mut f, 2, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[2].term = Term::Jump(1);
-    f.blocks[3].term = Term::Ret(vec![acc]);
+    f.blocks[3].term = Term::Ret1(acc);
     assert!(opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 0);
-    assert!(matches!(f.dbg[0].loc, DbgLoc::Slot(s, 108) if s == large));
-    assert!(matches!(f.dbg[1].loc, DbgLoc::Slot(u32::MAX, _)));
-    assert!(f.blocks.iter().all(|b| b.pos.len() == b.insts.len()));
+    assert!(matches!(f.aux().dbg[0].loc, DbgLoc::Slot(s, 108) if s == large));
+    assert!(matches!(f.aux().dbg[1].loc, DbgLoc::Slot(u32::MAX, _)));
+    assert!(f.blocks.iter().all(|b| b.pos().len() == b.insts.len()));
     f.verify().unwrap();
     for n in 0..=20 {
         let expected = (0..n).fold(0u64, |sum, i| (0..18).fold(sum.wrapping_add(n), |a, k| {
@@ -1055,29 +1064,28 @@ fn nonzero_offset_chain_from_sret_eliminates_all_intermediate_copies() {
     let mut f = Func::new("payload_chain".into(), 0);
     for _ in 0..3 { f.block(); }
     let again = f.vreg(Cls::I);
-    f.params.push(again);
-    f.rets.push(Cls::I);
+    f.params.push(again.into());
+    f.push_ret(Cls::I);
     let (s2, result) = slot_addr(&mut f, 152, 8);
     let payload = offset_addr(&mut f, result, 8);
     let (_, a) = slot_addr(&mut f, 144, 8);
     let (_, b) = slot_addr(&mut f, 144, 8);
     let (_, prefix) = slot_addr(&mut f, 104, 8);
     let (_, whole) = slot_addr(&mut f, 144, 8);
-    f.slots[s2 as usize].ret = true;
-    f.sret_callees.push(7);
-    f.nocapture.push((Callee::Fn(7), 0, false, Some(Access { read: (0, 0), write: (0, 152) })));
+    f.slots[s2 as usize].set_ret(true);
+    f.aux_mut().nocapture.push((Callee::Fn(7), 0, false, Some(Access { read: (0, 0), write: (0, 152) })));
     let (x, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
     f.blocks[0].term = Term::Jump(1);
-    for inst in [Inst::Call(Callee::Fn(7), vec![result], vec![]), Inst::Copy(a, payload, 144), Inst::Copy(b, a, 144),
+    for inst in [f.ops.call_with(Callee::Fn(7), CALL_SRET, &[result], &[]), Inst::Copy(a, payload, 144), Inst::Copy(b, a, 144),
         Inst::Copy(prefix, b, 104), Inst::Copy(whole, b, 144), Inst::Load(Mem::Int(8, false), x, prefix, 96),
         Inst::Load(Mem::Int(8, false), y, whole, 136), Inst::IBin(IOp::Add, U64, x, x, y)] {
         push(&mut f, 1, inst);
     }
     f.blocks[1].term = Term::Branch(again, 1, 2);
-    f.blocks[2].term = Term::Ret(vec![x]);
+    f.blocks[2].term = Term::Ret1(x);
     assert!(opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 0, "{}", f.dump());
-    assert!(f.slots[s2 as usize].ret);
+    assert!(f.slots[s2 as usize].ret());
     f.verify().unwrap();
 }
 
@@ -1089,7 +1097,7 @@ fn nonzero_offset_misaligned_smaller_slot_stays_apart() {
     let (_, small) = slot_addr(&mut f, 16, 16);
     let payload = offset_addr(&mut f, large, 8);
     push(&mut f, 0, Inst::Copy(small, payload, 16));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     assert!(!opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 1);
 }
@@ -1099,14 +1107,14 @@ fn nonzero_offset_second_copy_at_different_offset_keeps_slots_apart() {
     let mut f = Func::new("payload_overlap".into(), 0);
     for _ in 0..3 { f.block(); }
     let cond = f.vreg(Cls::I);
-    f.params.push(cond);
+    f.params.push(cond.into());
     let (_, large) = slot_addr(&mut f, 64, 8);
     let (_, small) = slot_addr(&mut f, 40, 8);
     let payload = offset_addr(&mut f, large, 8);
     f.blocks[0].term = Term::Branch(cond, 1, 2);
     push(&mut f, 1, Inst::Copy(small, payload, 40));
     push(&mut f, 2, Inst::Copy(large, small, 40));
-    for b in 1..=2 { f.blocks[b].term = Term::Ret(vec![]); }
+    for b in 1..=2 { f.blocks[b].term = Term::Ret0; }
     assert!(!opt::coalesce_slot_copies(&mut f, true));
     assert_eq!(copies(&f), 2);
 }
@@ -1117,23 +1125,23 @@ fn smaller_sret_joined_into_larger_clears_ret_and_preserves_chained_joins() {
         let mut f = Func::new("partial_sret".into(), 0);
         f.block();
         let v = f.vreg(Cls::I);
-        f.params.push(v);
-        f.rets.push(Cls::I);
+        f.params.push(v.into());
+        f.push_ret(Cls::I);
         let (large, a) = slot_addr(&mut f, 16, 8);
         let (small, b) = slot_addr(&mut f, 8, 8);
         let (_, d) = slot_addr(&mut f, 16, 8);
-        f.slots[small as usize].ret = true;
-        f.sret_callees.push(7);
-        let m = Mem::Int(8, false);
+        f.slots[small as usize].set_ret(true);
+            let m = Mem::Int(8, false);
         push(&mut f, 0, Inst::Store(m, a, 8, v));
-        push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![b], vec![]));
+        let call = f.ops.call_with(Callee::Fn(7), CALL_SRET, &[b], &[]);
+        push(&mut f, 0, call);
         push(&mut f, 0, Inst::Copy(a, b, 8));
         push(&mut f, 0, Inst::Copy(d, a, 16));
-        if second_call { push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![a], vec![])); }
+        if second_call { let call = f.ops.call_with(Callee::Fn(7), CALL_SRET, &[a], &[]); push(&mut f, 0, call); }
         push(&mut f, 0, Inst::Load(m, v, d, 8));
-        f.blocks[0].term = Term::Ret(vec![v]);
+        f.blocks[0].term = Term::Ret1(v);
         assert!(opt::coalesce_slot_copies(&mut f, true));
-        assert!(!f.slots[large as usize].ret);
+        assert!(!f.slots[large as usize].ret());
         assert_eq!(copies(&f), usize::from(second_call), "second sret call={second_call}\n{}", f.dump());
         f.verify().unwrap();
     }

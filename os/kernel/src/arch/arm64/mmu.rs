@@ -52,18 +52,24 @@ macro_rules! dcache_op {
     ($name:ident, $op:literal, $doc:literal) => {
         #[doc = $doc]
         pub fn $name(va: u64, len: usize) {
-            let line = dline();
-            let end = va as usize + len;
-            let mut a = va as usize & !(line - 1);
-            while a < end {
-                // SAFETY: cache maintenance by VA of mapped memory.
-                unsafe { asm!(concat!("dc ", $op, ", {}"), in(reg) a, options(nostack, preserves_flags)) };
-                a += line;
-            }
+            dcache_lines!($op, va, len);
             // SAFETY: a barrier.
             unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
         }
     };
+}
+
+macro_rules! dcache_lines {
+    ($op:literal, $va:expr, $len:expr) => {{
+        let line = dline();
+        let end = $va as usize + $len;
+        let mut a = $va as usize & !(line - 1);
+        while a < end {
+            // SAFETY: cache maintenance by VA of mapped memory.
+            unsafe { asm!(concat!("dc ", $op, ", {}"), in(reg) a, options(nostack, preserves_flags)) };
+            a += line;
+        }
+    }};
 }
 
 #[cfg(not(feature = "board-apple"))]
@@ -73,15 +79,42 @@ dcache_op!(dcache_clean_pou_range, "cvau", "Writes back lines to the point of un
 #[cfg(not(feature = "board-apple"))]
 dcache_op!(dcache_invalidate_range, "ivac", "Drops the lines over `[va, va + len)` (`dc ivac`), before the CPU reads what a device wrote. Partial lines at the ends are lost: buffers are line-aligned.");
 
+/// `dcache_clean_pou_range` with no barrier. The caller issues a `dsb ish` on the same core before
+/// anything relies on the lines being clean.
+pub fn dcache_clean_pou_range_no_barrier(va: u64, len: usize) {
+    dcache_lines!("cvau", va, len);
+}
+
+/// Invalidates the instruction-cache lines over the mapped `[va, va + len)` (`ic ivau`) with no
+/// barrier: the lines are clean to PoU and a `dsb ish` has run, and one more and an `isb` follow.
+pub fn icache_invalidate_range_no_barrier(va: u64, len: usize) {
+    let ctr: usize;
+    // SAFETY: reading the cache type register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << (ctr & 0xF);
+    let end = va as usize + len;
+    let mut a = va as usize & !(line - 1);
+    while a < end {
+        // SAFETY: cache maintenance by VA of mapped memory.
+        unsafe { asm!("ic ivau, {}", in(reg) a, options(nostack, preserves_flags)) };
+        a += line;
+    }
+}
+
+/// Completes earlier cache maintenance across the inner-shareable domain.
+pub fn cache_barrier() {
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// Drops what this core has already fetched.
+pub fn instruction_barrier() {
+    // SAFETY: a barrier.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+}
+
 /// Invalidates instruction caches across the inner-shareable domain after code is clean to PoU.
 pub fn icache_invalidate_all() {
     // SAFETY: cache maintenance for instruction-fetch visibility.
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };
-}
-
-/// Makes freshly written code visible to instruction fetch on every core.
-pub fn icache_sync_range(va: u64, len: usize) {
-    use makepad_os_core::hal::{Arch, VirtAddr};
-    // SAFETY: the range is mapped (the caller's contract).
-    unsafe { super::Arm64::icache_sync_range(VirtAddr(va), len) }
 }

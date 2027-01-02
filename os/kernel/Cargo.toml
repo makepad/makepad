@@ -26,6 +26,12 @@ test = true
 bench = false
 path = "src/arch/arm64/board/rpi5/host.rs"
 
+[[example]]
+name = "rk3566"
+crate-type = ["lib"]
+test = true
+bench = false
+
 [[bin]]
 name = "makepados"
 path = "src/main.rs"
@@ -53,12 +59,15 @@ makepad-os-driver-intel-nic = { path = "../drivers/net/intel_nic" }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 makepad-os-boot = { path = "../platforms/x86_64/boot", optional = true }
 makepad-os-rk3399-soc = { path = "../platforms/rk3399/drivers/rk3399_soc", optional = true }
+makepad-os-rpi5-drivers = { path = "../platforms/rpi5/drivers", optional = true }
 makepad-os-driver-rk3399-display = { path = "../platforms/rk3399/drivers/rk3399_display", optional = true }
 makepad-os-driver-dho900-input = { path = "../platforms/rk3399/drivers/dho900_input", optional = true }
 makepad-os-driver-rk3399-pcie-xdma = { path = "../platforms/rk3399/drivers/rk3399_pcie_xdma", optional = true }
 makepad-os-driver-dho900-fpga = { path = "../platforms/rk3399/drivers/dho900_fpga", optional = true }
 makepad-os-mali = { path = "../platforms/rk3399/mali", optional = true }
 makepad-os-driver-rk3399-net-usb = { path = "../platforms/rk3399/drivers/rk3399_net_usb", optional = true }
+makepad-os-driver-rk3399-vepu = { path = "../platforms/rk3399/drivers/rk3399_vepu", optional = true }
+makepad-os-dwc3-gadget = { path = "../platforms/rk3399/drivers/rk3399_dwc3_gadget", optional = true }
 # Apple Silicon bring-up (`arch/arm64/board/apple/apple_hw.rs`): DART faults, RTKit, SMC and the framebuffer.
 makepad-os-driver-apple-dart = { path = "../platforms/apple/drivers/apple_dart", optional = true }
 makepad-os-driver-apple-rtkit = { path = "../platforms/apple/drivers/apple_rtkit", optional = true }
@@ -71,19 +80,72 @@ makepad-os-driver-apple-pcie = { path = "../platforms/apple/drivers/apple_pcie",
 makepad-os-driver-apple-bcm57762 = { path = "../platforms/apple/drivers/apple_bcm57762", optional = true }
 makepad-os-driver-apple-ans-nvme = { path = "../platforms/apple/drivers/apple_ans_nvme", optional = true }
 makepad-os-driver-wireless = { path = "../drivers/net/wireless", optional = true }
+# The MicroDuck's servo bus and head IMU.
+makepad-os-driver-dxl2 = { path = "../drivers/motion/dxl2", optional = true }
+makepad-os-driver-lsm6dsv16x = { path = "../drivers/sensors/lsm6dsv16x", optional = true }
+# The RK3566's NPU: the registers that say how the loader left it.
+makepad-os-driver-rk3566-rknpu2 = { path = "../drivers/npu/rknpu2", optional = true }
+# The MicroDuck's runtime.
+makepad-os-driver-duck-ctl = { path = "../drivers/motion/duck_ctl", optional = true }
+makepad-os-driver-microduck-runtime = { path = "../drivers/motion/microduck_runtime", optional = true }
+# The MicroDuck's Wi-Fi: the key handshake and DHCP.
+makepad-os-net = { path = "../net", default-features = false, optional = true }
+makepad-os-driver-rk3566-audio = { path = "../drivers/audio/rk3566_audio", optional = true }
+makepad-os-driver-rk3566-vepu540 = { path = "../drivers/video/rk3566_vepu540", optional = true }
+makepad-os-driver-rk3566-csi = { path = "../drivers/camera/rk3566_csi", optional = true }
+makepad-os-driver-usb-dwc3-gadget = { path = "../drivers/usb/dwc3_gadget", optional = true }
 # Clean-room Apple Silicon hardware video engines (`arch/arm64/board/apple/apple_video.rs`): SCALER0, AVE, AVD.
 makepad-os-driver-apple-scaler = { path = "../platforms/apple/drivers/apple_scaler", optional = true }
 makepad-os-driver-apple-ave = { path = "../platforms/apple/drivers/apple_ave", optional = true }
 makepad-os-driver-apple-avd = { path = "../platforms/apple/drivers/apple_avd", optional = true }
+# Hardware-free logic, not called by the kernel yet: USB-C port observer, USB4 connection manager, speaker protection.
+makepad-os-driver-apple-typec = { path = "../platforms/apple/drivers/apple_typec", optional = true }
+makepad-os-driver-apple-usb4 = { path = "../platforms/apple/drivers/apple_usb4", optional = true }
+makepad-os-driver-apple-audio = { path = "../platforms/apple/drivers/apple_audio", optional = true }
+
+[dev-dependencies]
+# The card, servo, IMU, NPU, audio and video drivers, the policies, the runtime and the network code that the
+# RK3566 host tests run, with the simulated Wi-Fi chip.
+makepad-os-driver-wireless = { path = "../drivers/net/wireless", features = ["sim"] }
+makepad-os-driver-microduck-runtime = { path = "../drivers/motion/microduck_runtime" }
+makepad-os-net = { path = "../net", default-features = false }
+makepad-os-driver-dxl2 = { path = "../drivers/motion/dxl2" }
+makepad-os-driver-lsm6dsv16x = { path = "../drivers/sensors/lsm6dsv16x" }
+makepad-os-driver-rk3566-rknpu2 = { path = "../drivers/npu/rknpu2" }
+makepad-os-driver-duck-ctl = { path = "../drivers/motion/duck_ctl" }
+makepad-os-driver-rk3566-audio = { path = "../drivers/audio/rk3566_audio" }
+makepad-os-driver-rk3566-vepu540 = { path = "../drivers/video/rk3566_vepu540" }
+makepad-os-driver-rk3566-csi = { path = "../drivers/camera/rk3566_csi" }
+makepad-os-driver-usb-dwc3-gadget = { path = "../drivers/usb/dwc3_gadget" }
+
+[target.'cfg(not(target_arch = "aarch64"))'.dev-dependencies]
+# Run the on-board GMAC driver's mock descriptor and PHY tests on a host.
+makepad-os-rk3399-soc = { path = "../platforms/rk3399/drivers/rk3399_soc" }
+makepad-os-driver-rk3399-net-usb = { path = "../platforms/rk3399/drivers/rk3399_net_usb" }
 
 [features]
 default = ["board-rk3399"]
 # The shared PAL's optional RTC and preload types still name the SoC crate.
-board-rpi5 = ["dep:makepad-os-rk3399-soc"]
+board-rpi5 = ["dep:makepad-os-rk3399-soc", "dep:makepad-os-rpi5-drivers"]
 board-virt = ["board-rk3399", "dep:makepad-os-boot"]
+# The Radxa ZERO 3W: headless, with the Rockchip blocks the RK3399 driver crate already covers.
+# The MicroDuck has Wi-Fi on SDIO, a servo bus and an IMU.
+board-rk3566 = ["gic-v3", "uart8250", "dep:makepad-os-rk3399-soc", "dep:makepad-os-driver-wireless", "dep:makepad-os-driver-dxl2",
+    "dep:makepad-os-driver-lsm6dsv16x", "dep:makepad-os-driver-rk3566-rknpu2"]
+# The MicroDuck's runtime: USB Ethernet and Wi-Fi with DuckLinkV2, the microphone, and the control loop and
+# the H.264 encoder in a boot that stays, with the head camera.
+board-microduck = ["board-rk3566", "dep:makepad-os-driver-duck-ctl", "dep:makepad-os-driver-microduck-runtime",
+    "dep:makepad-os-driver-rk3566-audio", "dep:makepad-os-driver-rk3566-vepu540", "dep:makepad-os-driver-rk3566-csi", "dep:makepad-os-driver-usb-dwc3-gadget", "dep:makepad-os-net"]
+# What a board is built from, for the shared arm64 code. Boards turn these on, builds do not.
+# GICv3 system registers and redistributors (Apple's boards only compile the controller).
+gic-v3 = []
+# The console rings of `uart8250.rs`, over a DesignWare 8250 except on Apple's boards.
+uart8250 = []
 # Apple Silicon's 16 KiB translation granule (arm64 only) + SCALER0/AVE encode + Direct-AP AVD v4 decode.
 page-16k = ["board-apple"]
 board-rk3399 = [
+    "gic-v3",
+    "uart8250",
     "dep:makepad-os-rk3399-soc",
     "dep:makepad-os-driver-rk3399-display",
     "dep:makepad-os-driver-dho900-input",
@@ -91,8 +153,12 @@ board-rk3399 = [
     "dep:makepad-os-driver-dho900-fpga",
     "dep:makepad-os-mali",
     "dep:makepad-os-driver-rk3399-net-usb",
+    "dep:makepad-os-driver-rk3399-vepu",
+    "dep:makepad-os-dwc3-gadget",
 ]
 board-apple = [
+    "gic-v3",
+    "uart8250",
     "dep:makepad-os-boot",
     "dep:makepad-os-driver-apple-dart",
     "dep:makepad-os-driver-apple-rtkit",
@@ -107,6 +173,9 @@ board-apple = [
     "dep:makepad-os-driver-apple-scaler",
     "dep:makepad-os-driver-apple-ave",
     "dep:makepad-os-driver-apple-avd",
+    "dep:makepad-os-driver-apple-typec",
+    "dep:makepad-os-driver-apple-usb4",
+    "dep:makepad-os-driver-apple-audio",
 ]
 # Run the boot self-tests, then exit through the debug-exit port instead of staying up.
 selftest = []
@@ -121,7 +190,7 @@ gb202-host-rehearsal = []
 # Run the live bare-metal Apple Silicon video engine proof (`SCALER0` / `AVE` / `AVD`).
 video-selftest = ["board-apple"]
 # Run the isolated bare-metal Apple Silicon Direct-AP `AVD v4` H.264 decode proof.
-avd-selftest = ["page-16k"]
+avd-selftest = ["page-16k", "makepad-os-driver-apple-avd/avd-selftest"]
 
 [profile.dev]
 panic = "abort"
@@ -132,6 +201,10 @@ opt-level = 2
 lto = false
 debug = false
 strip = "debuginfo"
+
+# The face network's inner loops take twice as long without this.
+[profile.release.package.makepad-os-driver-face-reflex]
+opt-level = 3
 
 # `cfg(relax)`: the static effect contracts (`makepad check`)
 [lints.rust]

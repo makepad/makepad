@@ -275,7 +275,7 @@ impl<T> [T] {
         if offset < self.len() { Some(offset) } else { None }
     }
     #[track_caller]
-    pub fn swap(&mut self, a: usize, b: usize) {
+    pub const fn swap(&mut self, a: usize, b: usize) {
         super::swap(self, a, b)
     }
     pub const fn reverse(&mut self) {
@@ -590,6 +590,7 @@ impl<T> [T] {
     pub const fn rotate_right(&mut self, k: usize) {
         super::rotate_right(self, k)
     }
+    #[relax(hot)]
     pub fn fill(&mut self, value: T)
     where
         T: Clone,
@@ -598,13 +599,12 @@ impl<T> [T] {
     }
     pub fn fill_with<F: FnMut() -> T>(&mut self, f: F) {
         let mut f = f;
-        let mut i = 0;
-        while i < self.len() {
-            self[i] = f();
-            i += 1;
+        for x in self {
+            *x = f();
         }
     }
     #[track_caller]
+    #[relax(hot)]
     pub const fn copy_from_slice(&mut self, src: &[T])
     where
         T: Copy,

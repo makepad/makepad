@@ -7,7 +7,7 @@ use crate::program::{DefId, Program};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum ImplSource {
-    UserDefined { impl_def_id: DefId, args: Vec<GenericArg>, nested: Vec<Goal> },
+    UserDefined { impl_def_id: DefId, args: crate::types::List<GenericArg>, nested: Vec<Goal> },
     Builtin(BuiltinImplSource, Vec<Goal>), Param(Vec<Goal>),
 }
 impl InferCtxt<'_> {
@@ -21,7 +21,7 @@ impl Select {
     fn visit_goal(&self, goal: &InspectGoal<'_, '_>) -> Result<Option<ImplSource>, NoSolution> {
         let mut candidates = goal.candidates(); candidates.retain(|c| c.result.is_ok());
         if candidates.is_empty() { return Err(NoSolution); }
-        if candidates.len() == 1 { return Ok(to_selection(candidates.remove(0))); }
+        if candidates.len() == 1 { return Ok(to_selection(goal.infcx.tcx, candidates.remove(0))); }
         if !goal.result?.is_yes() { return Ok(None); }
         let mut i = 0;
         while i < candidates.len() {
@@ -31,7 +31,7 @@ impl Select {
             }
             if drop { candidates.swap_remove(i); } else { i += 1; if i > 1 { return Ok(None); } }
         }
-        Ok(to_selection(candidates.remove(0)))
+        Ok(to_selection(goal.infcx.tcx, candidates.remove(0)))
     }
 }
 fn candidate_should_be_dropped_in_favor_of(victim: &InspectCandidate<'_, '_>, other: &InspectCandidate<'_, '_>) -> bool {
@@ -46,11 +46,11 @@ fn candidate_should_be_dropped_in_favor_of(victim: &InspectCandidate<'_, '_>, ot
         _ => false,
     }
 }
-fn to_selection(candidate: InspectCandidate<'_, '_>) -> Option<ImplSource> {
+fn to_selection(tcx: &crate::tcx::Tcx, candidate: InspectCandidate<'_, '_>) -> Option<ImplSource> {
     if !candidate.shallow_certainty.is_yes() { return None; }
     let nested = if candidate.result.expect("positive candidate").is_yes() { Vec::new() } else { candidate.instantiate_nested_goals() };
     Some(match candidate.kind {
-        ProbeKind::TraitCandidate { source: CandidateSource::Impl(impl_def_id), .. } => ImplSource::UserDefined { impl_def_id: *impl_def_id, args: candidate.instantiate_impl_args(), nested },
+        ProbeKind::TraitCandidate { source: CandidateSource::Impl(impl_def_id), .. } => ImplSource::UserDefined { impl_def_id: *impl_def_id, args: tcx.tys.mk_list(&candidate.instantiate_impl_args()), nested },
         ProbeKind::TraitCandidate { source: CandidateSource::BuiltinImpl(source), .. } => ImplSource::Builtin(*source, nested),
         ProbeKind::TraitCandidate { source: CandidateSource::ParamEnv(_) | CandidateSource::AliasBound(_), .. } => ImplSource::Param(nested),
         _ => panic!("non-trait selection candidate"),

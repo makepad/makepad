@@ -45,7 +45,7 @@ pub(crate) struct PendingJsFetch {
     /// Body bytes held against the keepalive quota while this fetch is pending.
     keepalive_bytes: usize,
     /// A `keepalive` request outlives the document that made it.
-    keepalive: bool,
+    pub(crate) keepalive: bool,
 }
 
 /// Fetch "HTTP-network-or-cache fetch": pending keepalive bodies share this many bytes.
@@ -250,7 +250,7 @@ fn build_response(cx: &mut JsContext, v: JsValue, init: JsValue, default_mime: O
     } else if let Some(blob) = paged {
         // A paged blob is read from its file as the body is.
         if !blob.mime.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-            headers.push(("content-type".into(), blob.mime.clone()));
+            headers.push(("content-type".into(), blob.mime.as_str().into()));
         }
         (None, Some(with_host(cx, |vm, h| Ok(crate::streams_js::blob_stream(vm, h, blob)))?), true)
     } else {
@@ -393,7 +393,7 @@ fn response_redirect(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<
     let base = crate::frames_nav::realm_doc(vm, h).map_or_else(|| h.page.base.clone(), |doc| h.document_base(doc));
     let url = Url::parse_with_base(&raw,&base).map_err(|_| vm.type_error("Invalid redirect URL"))?;
     if !matches!(status,301|302|303|307|308) { return Err(vm.range_error("Invalid redirect status")); }
-    Ok(empty_response(vm,h,status,vec![("location".into(),url.to_string())]))
+    Ok(empty_response(vm,h,status,vec![("location".into(),url.to_string().into())]))
 }
 fn body_text_stream(cx: &mut JsContext, t: JsValue, request: bool) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
@@ -856,7 +856,7 @@ fn start_fetch(cx: &mut JsContext, a: &[JsValue], last_id: Option<String>) -> Js
                 url: url.clone(), capability, signal, mode, worker_id: None, upload, origin: origin.clone(),
                 head: method == "HEAD", keepalive_bytes, keepalive });
             let job = PendingFetchJob {
-                exchange: Exchange { cancel, upload: reader, last_id },
+                exchange: Exchange { cancel, keepalive, upload: reader, last_id },
                 id, url, method, headers: crate::headers_js::combined_for_wire(headers), body: body.unwrap_or_default(), stream_body, credentials, mode, origin, redirect, referrer, referrer_policy, embedder_policy, cache, integrity, preload: None,
             };
             h.actions.push(HostAction::JsFetch(job));
@@ -873,6 +873,34 @@ fn start_fetch(cx: &mut JsContext, a: &[JsValue], last_id: Option<String>) -> Js
     })
 }
 impl WebHost {
+    /// A frame in a hosted window uses that window's site, even when it is
+    /// same-origin with a frame in another window sharing the fetch pool.
+    pub(crate) fn fetch_top_level(&self, doc: NodeId) -> Option<Origin> {
+        if let Some(scope) = &self.config.worker_scope {
+            return scope.creator.as_ref().and_then(|c| c.meta.top_level.clone());
+        }
+        if doc == self.page.doc || self.config.embedded_document { return None; }
+        let top = crate::frame_proxy::top_context_of(self, self.frames.frame_of_doc(doc));
+        crate::frame_proxy::context_origin(self, top)
+    }
+
+    /// Capture the affected requests now. Script can start new requests in
+    /// the same document before the queued abort notifications run.
+    pub(crate) fn abort_frame_requests(&mut self, doc: NodeId) {
+        self.xhrs.abort_inflight_on_stop(&self.worker, Some(doc));
+        let affected = |p: &PendingJsFetch| !p.keepalive && p.capability.owner().doc == Some(doc);
+        let mut ids = Vec::new();
+        for (&id, request) in &self.pending_fetches {
+            if !affected(request) { continue; }
+            request.cancel.cancel();
+            if let Some(worker) = request.worker_id { self.worker.cancel_fetch(worker); }
+            ids.push(id);
+        }
+        if ids.is_empty() { return; }
+        self.actions.retain(|a| !matches!(a, HostAction::JsFetch(job) if self.pending_fetches.get(&job.id).is_some_and(affected)));
+        self.actions.push(HostAction::AbortFetches(ids));
+    }
+
     fn forget_js_fetch(&mut self, id: FetchId) {
         let Some(p) = self.pending_fetches.remove(&id) else { return };
         p.cancel.cancel();
@@ -895,6 +923,17 @@ impl WebHost {
 }
 
 impl PageSession {
+    /// A worker can close in the task that initiated the fetch, before host
+    /// actions have been processed. Hand the request to its pool exactly once.
+    pub(crate) fn flush_keepalive_fetches(&mut self, events: &mut Events) {
+        let jobs = self.host.actions.extract_if(.., |action| {
+            matches!(action, HostAction::JsFetch(job) if job.exchange.keepalive)
+        }).collect::<Vec<_>>();
+        for action in jobs {
+            if let HostAction::JsFetch(job) = action { self.submit_js_fetch(job, events); }
+        }
+    }
+
     pub(crate) fn cancel_js_fetches(&mut self, ids: Vec<FetchId>, message: &str) {
         let Some(js) = &mut self.js else { return };
         let result = js.with_context(Some(&mut self.host), |cx| {
@@ -941,6 +980,7 @@ impl PageSession {
                 referrer: job.referrer,
                 referrer_policy: job.referrer_policy,
                 user_activated: false,
+                top_level: self.host.fetch_top_level(doc).or_else(|| job.exchange.keepalive.then(|| self.host.page.origin.clone())),
                 embedder_policy: job.embedder_policy,
                 ..Default::default()
             };

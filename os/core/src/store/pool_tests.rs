@@ -216,10 +216,12 @@ fn no_space_during_staging_and_at_selector_bitmap_rolls_back() {
     assert_eq!(s.compare_publish_selector(KEY, None, &source, &a), Ok(PublishOutcome::Committed { generation: 1 }));
     s.put_kv(b"/cache/pack2", b"new").unwrap();
     s.put_kv(b"/cache/index2", &[2]).unwrap();
-    for i in 0..s.free_blocks() - 2 {
-        s.put_kv(&[b"/cache/fill", &[i as u8][..]].concat(), b"x").unwrap();
+    // One key short of full.
+    let mut i = 0;
+    while s.free_blocks() > s.reserve() + 1 {
+        s.put_kv(&[b"/cache/fill", &[i][..]].concat(), b"x").unwrap();
+        i += 1;
     }
-    assert_eq!(s.free_blocks(), 2);
     let old = (s.sb, snapshot(&mut s));
     s.stage_put_kv(b"/cache/pack3", b"staged").unwrap();
     assert_eq!(s.stage_put_kv(b"/cache/index3", &[3]), Err(HalError::NoSpace));
@@ -230,12 +232,26 @@ fn no_space_during_staging_and_at_selector_bitmap_rolls_back() {
     assert_eq!((s.sb, snapshot(&mut s)), old);
 
     // Enough for the selector and directory, no free block for the new bitmap.
+    let free = s.free_blocks();
+    s.stage_put_kv(KEY, &b.encode().unwrap()).unwrap();
+    s.standby = None;
+    for block in STORE_FIRST_DATA_BLOCK..STORE_MIN_BLOCKS {
+        if !s.used(block) { s.mark(block, 1, true); }
+    }
     let before = io(s.dev);
-    assert_eq!(s.compare_publish_selector(KEY, Some(&a), &source, &b), Err(PoolError::NoSpace));
-    assert_eq!(io(s.dev), (before.0 + 2, before.1));
+    assert_eq!(s.commit(), Err(HalError::NoSpace));
+    assert_eq!(io(s.dev), before);
     assert!(s.uncertain.is_none() && !s.in_transaction());
-    assert_eq!(s.free_blocks(), 2);
+    assert_eq!(s.free_blocks(), free);
     assert_eq!((s.sb, snapshot(&mut s)), old);
+
+    // Full: the selector does not get the blocks a delete needs, and the delete works.
+    s.put_kv(b"/cache/last", b"x").unwrap();
+    let full = (s.sb, snapshot(&mut s));
+    assert_eq!(s.compare_publish_selector(KEY, Some(&a), &source, &b), Err(PoolError::NoSpace));
+    assert_eq!((s.sb, snapshot(&mut s)), full);
+    s.delete_kv(b"/cache/last").unwrap();
+    let old = (s.sb, snapshot(&mut s));
     s.dev.power_on();
     let mut s = Store::mount(&mut disk, &mut ws).unwrap();
     assert_eq!((s.sb, snapshot(&mut s)), old);

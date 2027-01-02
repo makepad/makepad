@@ -80,6 +80,8 @@ macro_rules! row {
                 $(self.$field.put(w)?;)+
                 w.put_zeros($pad)
             }
+            // The caller supplies exactly LEN bytes, so all field bounds are known.
+            #[inline]
             fn get(r: &mut WireReader<'_>) -> Result<Self, WireError> {
                 let row = Self { $($field: <$ty as TableItem>::get(r)?),+ };
                 r.zeros($pad, "fast row padding")?;
@@ -133,6 +135,14 @@ row! {
     } pad 4
 }
 const _: () = assert!(FastColdRow::LEN == 256);
+
+impl FastRows<'_, FastColdRow> {
+    /// The symbol of row `i`, without decoding the row.
+    pub fn sym(&self, i: usize) -> Result<Digest32, WireError> {
+        require(i < self.len(), "fast row index")?;
+        Ok(Digest32(WireReader::new(&self.bytes[i * FastColdRow::LEN..]).array()?))
+    }
+}
 
 impl FastColdRow {
     /// Preserve all tier flags, including provisional state. Profile generations
@@ -191,6 +201,26 @@ pub struct FastLaunch<'a> {
 impl<'a> FastLaunch<'a> {
     pub fn encode(header: FastHeader, input: LaunchInput<'_>, cold: &[u8], names: &[u8], sha: &dyn Sha256,
         w: &mut impl WireWriter) -> Result<(), WireError> {
+        Self::encode_prefix(header, input, cold, names, w)?;
+        for bytes in [cold, names] {
+            for block in bytes.chunks(BLOCK_SIZE) { w.put(&sha.sha256(block).0)?; }
+        }
+        Ok(())
+    }
+
+    /// Encode the same launch section with caller-computed SHA-256s. Block
+    /// boundaries restart at the beginning of each table.
+    pub fn encode_with_hashes(header: FastHeader, input: LaunchInput<'_>, cold: &[u8], names: &[u8],
+        cold_hashes: &[Digest32], name_hashes: &[Digest32], w: &mut impl WireWriter) -> Result<(), WireError> {
+        require(cold_hashes.len() == cold.len().div_ceil(BLOCK_SIZE)
+            && name_hashes.len() == names.len().div_ceil(BLOCK_SIZE), "fast launch hash count")?;
+        Self::encode_prefix(header, input, cold, names, w)?;
+        for hash in cold_hashes.iter().chain(name_hashes) { w.put(&hash.0)?; }
+        Ok(())
+    }
+
+    fn encode_prefix(header: FastHeader, input: LaunchInput<'_>, cold: &[u8], names: &[u8],
+        w: &mut impl WireWriter) -> Result<(), WireError> {
         require(cold.len() as u64 == u64::from(header.total_syms) * FastColdRow::LEN as u64
             && header.frontier_slots <= header.total_syms, "fast symbol count")?;
         header.encode(w)?;
@@ -210,9 +240,6 @@ impl<'a> FastLaunch<'a> {
         for digest in input.pack_heads {
             require(!digest.is_zero(), "pack head")?;
             w.put(&digest.0)?;
-        }
-        for bytes in [cold, names] {
-            for block in bytes.chunks(BLOCK_SIZE) { w.put(&sha.sha256(block).0)?; }
         }
         Ok(())
     }
@@ -328,11 +355,12 @@ impl<'a> FastExterns<'a> {
 }
 
 /// Magic at the start of the FastBindings launch plan and its hydration table.
-pub const FAST_FORMAT: &[u8; 8] = b"RLXFAST4";
+pub const FAST_FORMAT: &[u8; 8] = b"RLXFAST5";
 
 /// FastBindings consists of an index, a launch plan and the cold
-/// certificates. The hydration hashes cover the first two spans with
-/// independent block boundaries. Each cold row authenticates its own proof.
+/// certificates ([`crate::proofs::ProofColumn`]). The hydration hashes cover
+/// the first two spans with independent block boundaries. Each cold row
+/// authenticates its own proof.
 pub struct BindingBlocks<'a> {
     pub index: &'a [u8],
     pub plan: &'a [u8],
@@ -543,6 +571,16 @@ mod tests {
             data_items: 1, bindings: 2, ro_len: 80, rw_len: 96, exec_len: 128 };
         let mut launch = Vec::new();
         FastLaunch::encode(header, input, &cold, &names, &sha, &mut launch).unwrap();
+        let cold_hashes: Vec<_> = cold.chunks(BLOCK_SIZE).map(sha).collect();
+        let name_hashes: Vec<_> = names.chunks(BLOCK_SIZE).map(sha).collect();
+        let encode = |rows: &[Digest32], labels: &[Digest32]| {
+            let mut out = Vec::new();
+            FastLaunch::encode_with_hashes(header, input, &cold, &names, rows, labels, &mut out)?;
+            Ok::<_, WireError>(out)
+        };
+        assert_eq!(encode(&cold_hashes, &name_hashes).unwrap(), launch);
+        assert!(encode(&cold_hashes[..1], &name_hashes).is_err());
+        assert!(encode(&cold_hashes, &name_hashes[..1]).is_err());
         let decoded = FastLaunch::decode(&launch).unwrap();
         decoded.check().unwrap();
         assert_eq!(decoded.header, header);

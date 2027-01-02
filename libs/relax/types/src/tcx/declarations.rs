@@ -41,12 +41,16 @@ const NO_NAME: Sym = Sym::MAX;
 
 /// The misses of the cells whose computation asked for a module a deferred load had not read
 /// yet. Each hit replays them, so every dependent cell retries after the load.
-#[derive(Default)]
 struct MissStore {
-    /// false in almost every run: a hit then takes no lock
-    any: AtomicBool,
+    /// false in almost every run: a hit then takes no lock. On a line of its own: every hit
+    /// reads it, beside locks that are written
+    any: crate::CachePadded<AtomicBool>,
     /// per cell: its definition's crate, and the misses
     by_cell: Mutex<crate::fxhash::HashMap<MissKey, (u32, Box<[(u32, String)]>)>>,
+}
+
+impl Default for MissStore {
+    fn default() -> Self { MissStore { any: crate::CachePadded::new(AtomicBool::new(false)), by_cell: Default::default() } }
 }
 
 impl MissStore {
@@ -60,8 +64,14 @@ impl MissStore {
         self.any.store(true, Ordering::Release);
     }
 
+    #[inline(always)]
     fn replay(&self, key: MissKey) {
-        if !self.any.load(Ordering::Acquire) { return; }
+        if self.any.load(Ordering::Acquire) { self.replay_cell(key); }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replay_cell(&self, key: MissKey) {
         if let Some((_, misses)) = self.by_cell.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             crate::program::note_misses(misses);
         }
@@ -292,7 +302,18 @@ pub(crate) struct DeclarationQueries {
 impl DeclarationQueries {
     /// The cell's value, computed outside its Once (relax_base::query::init_once); the misses of
     /// that computation are recorded for the cell and replayed into the enclosing query.
+    #[inline(always)]
     fn init<'a, T>(&self, cell: &'a OnceLock<T>, key: MissKey, krate: u32, compute: impl FnOnce() -> T, publish: impl FnOnce()) -> &'a T {
+        let Some(value) = cell.get() else { return self.init_slow(cell, key, krate, compute, publish); };
+        // Replaying nested misses makes every dependent cell retry after a module load.
+        // (a cell's misses are published before its value: who reads the value sees `any`)
+        self.misses.replay(key);
+        value
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow<'a, T>(&self, cell: &'a OnceLock<T>, key: MissKey, krate: u32, compute: impl FnOnce() -> T, publish: impl FnOnce()) -> &'a T {
         let misses = std::cell::Cell::new(Vec::new());
         let value = crate::query::init_once(cell, || {
             let enclosing = crate::program::missing_save();
@@ -304,7 +325,6 @@ impl DeclarationQueries {
             publish();
             self.misses.publish(key, krate, misses.take());
         });
-        // Replaying nested misses makes every dependent cell retry after a module load.
         self.misses.replay(key);
         value
     }
@@ -445,8 +465,8 @@ impl DeclarationQueries {
         }
     }
 
-    /// Drop the cells of the body-local definitions of `owners` (a body-only edit: their bodies
-    /// open again to new definitions under the same ids), with their errors and misses.
+    /// Drop the cells of the body-local definitions of `owners` (a body-only edit: the next
+    /// query computes them again), with their errors and misses.
     pub(super) fn clear_body_owners(&mut self, owners: &[DefId]) {
         let owners: crate::fxhash::HashSet<DefId> = owners.iter().map(|d| d.skeleton()).collect();
         if owners.is_empty() { return; }

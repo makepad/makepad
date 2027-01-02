@@ -730,7 +730,6 @@ fn id_space_debug_stubs_rndr_and_sysreg_undef_audit() {
         (3, 0, 6, 0, 0),
         (3, 0, 7, 4, 0),
         (3, 0, 10, 2, 0),
-        (3, 0, 13, 0, 1),
         (3, 0, 13, 0, 4),
         (3, 3, 13, 0, 2),
         (3, 3, 13, 0, 3),
@@ -739,6 +738,9 @@ fn id_space_debug_stubs_rndr_and_sysreg_undef_audit() {
         one(&mut v, mrs(1, key));
         assert_eq!(v.cpu.x(1), v.cpu.x(0), "round trip {key:?}");
     }
+    one(&mut v, msr((3, 0, 13, 0, 1), 0));
+    one(&mut v, mrs(1, (3, 0, 13, 0, 1)));
+    assert_eq!((v.cpu.x(0) >> 32, v.cpu.x(1)), (0xabcd_1234, 0x5678_9abc), "CONTEXTIDR_EL1 has 32 bits, the rest is RES0");
     v.cpu.set_x(0, u64::MAX);
     for (key, mask) in [((3, 3, 4, 4, 0), 0x07c0_0000), ((3, 3, 4, 4, 1), 0x0800_009f)] {
         one(&mut v, msr(key, 0));

@@ -64,7 +64,7 @@ impl<'a> MappedSyms<'a> {
         // Each range was appended from a complete str. Mapped sections are certified by the store.
         unsafe { std::str::from_utf8_unchecked(b) }
     }
-    fn get_with_hash(&self, s: &str, h: u64) -> Option<Sym> {
+    fn get_with_hash(&self, s: &[u8], h: u64) -> Option<Sym> {
         if self.table.is_empty() { return None; }
         if self.len() < COMPACT_SYM_LIMIT {
             let size = self.table.len();
@@ -75,7 +75,7 @@ impl<'a> MappedSyms<'a> {
                 if e == 0 { return None; }
                 if (e & 0xff00_0000) == tag {
                     let id = (e & 0x00ff_ffff) - 1;
-                    if self.str(id as usize) == s { return Some(id); }
+                    if same_bytes(self.str(id as usize).as_bytes(), s) { return Some(id); }
                 }
                 at += 1;
                 if at == size { at = 0; }
@@ -87,17 +87,37 @@ impl<'a> MappedSyms<'a> {
         loop {
             let e = self.table[at * 2];
             if e == 0 { return None; }
-            if self.table[at * 2 + 1] == tag && self.str(e as usize - 1) == s { return Some(e - 1); }
+            if self.table[at * 2 + 1] == tag && same_bytes(self.str(e as usize - 1).as_bytes(), s) { return Some(e - 1); }
             at = (at + 1) & (size - 1);
         }
     }
 }
 #[inline]
-fn sym_hash(s: &str) -> u64 {
+pub(crate) fn sym_hash(s: impl AsRef<[u8]>) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::fxhash::FxHasher::default();
-    h.write(s.as_bytes());
+    h.write(s.as_ref());
     h.finish()
+}
+/// `a == b` in whole words. Most names are 8 bytes or shorter, where a call to memcmp costs
+/// more than the comparison.
+#[inline]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() { return false; }
+    let w8 = |s: &[u8], i: usize| u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+    let w4 = |s: &[u8], i: usize| u32::from_ne_bytes(s[i..i + 4].try_into().unwrap());
+    // the last word may overlap the one before it
+    if n >= 8 {
+        let mut i = 0;
+        while i + 8 < n {
+            if w8(a, i) != w8(b, i) { return false; }
+            i += 8;
+        }
+        return w8(a, n - 8) == w8(b, n - 8);
+    }
+    if n >= 4 { return w4(a, 0) == w4(b, 0) && w4(a, n - 4) == w4(b, n - 4); }
+    a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 #[inline]
 fn fast_range(h: u64, size: usize) -> usize {
@@ -110,7 +130,7 @@ pub const LATE_SYM: Sym = 0x4000_0000;
 
 /// The same three sections as a collected image, grown during load.
 #[derive(Default)]
-struct FlatSyms {
+pub(crate) struct FlatSyms {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
     table: Vec<u32>,
@@ -122,7 +142,7 @@ impl FlatSyms {
     }
     fn len(&self) -> usize { self.offsets.len().saturating_sub(1) }
     fn str(&self, local: usize) -> &str { self.view().str(local) }
-    fn get_with_hash(&self, s: &str, h: u64) -> Option<Sym> { self.view().get_with_hash(s, h) }
+    pub(crate) fn get_with_hash(&self, s: &[u8], h: u64) -> Option<Sym> { self.view().get_with_hash(s, h) }
 
     fn insert_slot(table: &mut [u32], wide: bool, local: u32, h: u64) {
         let stride = if wide { 2 } else { 1 };
@@ -141,7 +161,7 @@ impl FlatSyms {
         }
     }
 
-    fn insert(&mut self, s: &str, h: u64) -> Sym {
+    pub(crate) fn insert(&mut self, s: &str, h: u64) -> Sym {
         let n = self.len();
         let wide = n + 1 >= COMPACT_SYM_LIMIT;
         let stride = if n >= COMPACT_SYM_LIMIT { 2 } else { 1 };
@@ -310,7 +330,20 @@ impl Interner {
 
     pub fn intern(&mut self, s: &str) -> Sym {
         let h = sym_hash(s);
-        if let Some(id) = self.loaded(s, h) { return id; }
+        self.loaded(s.as_bytes(), h).unwrap_or_else(|| self.insert_unloaded(s, h))
+    }
+
+    /// A byte match with a loaded symbol already proves UTF-8 validity.
+    fn intern_bytes(&mut self, bytes: &[u8]) -> Sym {
+        let h = sym_hash(bytes);
+        if let Some(id) = self.loaded(bytes, h) { return id; }
+        match std::str::from_utf8(bytes) {
+            Ok(s) => self.insert_unloaded(s, h),
+            Err(_) => self.intern("?"),
+        }
+    }
+
+    fn insert_unloaded(&mut self, s: &str, h: u64) -> Sym {
         let base = self.base();
         // Check the late table after testing exclusivity. The last reader
         // could have published this name just before dropping its clone.
@@ -323,12 +356,12 @@ impl Interner {
     }
 
     fn base(&self) -> usize { self.image.as_ref().map_or(0, MappedSyms::len) }
-    fn loaded(&self, s: &str, h: u64) -> Option<Sym> {
+    fn loaded(&self, s: &[u8], h: u64) -> Option<Sym> {
         self.image.as_ref().and_then(|m| m.get_with_hash(s, h))
             .or_else(|| self.flat.get_with_hash(s, h).map(|local| self.base() as Sym + local))
     }
     fn get_with_hash(&self, s: &str, h: u64) -> Option<Sym> {
-        self.loaded(s, h).or_else(|| self.late.get(s, h))
+        self.loaded(s.as_bytes(), h).or_else(|| self.late.get(s, h))
     }
     pub fn get(&self, s: &str) -> Option<Sym> { self.get_with_hash(s, sym_hash(s)) }
     pub fn str(&self, s: Sym) -> &str { self.try_str(s).unwrap_or("?") }
@@ -414,7 +447,10 @@ pub const NO_DEF: DefId = DefId(u32::MAX);
 /// async fn's body), keyed by its skeleton owner (bits 30..10) and its ordinal in the owner's
 /// body (bits 9..0, the body walk's pre-order: the same in every run, whatever opens the body
 /// first). Such definitions live in `Program::body_defs` (BodyDefSlab), made when the body is
-/// opened (def_collector::ensure_body_defs), never in `Program::defs`.
+/// opened (def_collector::ensure_body_defs), never in `Program::defs`. Only the version a file was
+/// loaded as is lazily parsed (an edit's version parses every body: ParseSnapshot::parse_full), so
+/// the owner and the ordinal name one definition for the program's life, whatever version the
+/// owner is in now.
 pub const BODY_DEF_BIT: u32 = 1 << 31;
 pub const BODY_DEF_OWNER_SHIFT: u32 = 10;
 pub const BODY_DEF_ORD_MASK: u32 = (1 << BODY_DEF_OWNER_SHIFT) - 1;
@@ -451,7 +487,9 @@ impl DefId {
 
 /// The definitions of one lazily parsed fn body (def_collector::ensure_body_defs), by ordinal.
 pub struct OwnerBodyDefs {
-    /// the file version the body was walked in (the owner's)
+    /// the file version the body was walked in: the one its file was loaded as, which stays when
+    /// an edit moves the owner to another (its closures live on in values and in old code). A
+    /// reader of the owner's current body asks `Program::fn_is_lazy` first, or compares this.
     pub file: u32,
     pub defs: Box<[Def]>,
     /// parallel to `defs`
@@ -478,7 +516,7 @@ type BodyDefChunk = [std::sync::OnceLock<Box<OwnerBodyDefs>>; BODY_DEF_CHUNK];
 
 /// The opened bodies' definitions by owner: a fixed directory of chunks made on first use, each
 /// a row of cells set once. A read is two acquire loads; a cell is published under `&self` and
-/// reset only under `&mut self` (a reload, a recollection), so `&OwnerBodyDefs` lives as long as
+/// reset only under `&mut self` (a recollection), so `&OwnerBodyDefs` lives as long as
 /// the `&Program` it was read through. No lock, no unsafe.
 pub struct BodyDefSlab {
     chunks: Box<[std::sync::OnceLock<Box<BodyDefChunk>>]>,
@@ -524,10 +562,13 @@ impl BodyDefSlab {
         *self.any.get_mut() = any;
     }
 
-    pub fn clear(&mut self, owner: DefId) {
+    /// Drop `owner`'s body when it was walked in file version `file` (collected anew); a replaced
+    /// version's stays.
+    pub fn clear(&mut self, owner: DefId, file: u32) {
         let i = owner.0 as usize;
         if let Some(chunk) = self.chunks.get_mut(i / BODY_DEF_CHUNK).and_then(|c| c.get_mut()) {
-            let _ = chunk[i % BODY_DEF_CHUNK].take();
+            let cell = &mut chunk[i % BODY_DEF_CHUNK];
+            if cell.get().is_some_and(|b| b.file == file) { let _ = cell.take(); }
         }
     }
 
@@ -581,6 +622,8 @@ pub enum Prim {
     F32,
     F64,
 }
+
+const INITIAL_NAMES: [&str; 7] = ["Self", "self", "super", "crate", "prelude", "core", "std"];
 
 pub const PRIMS: [(&str, Prim); 17] = [
     ("bool", Prim::Bool),
@@ -1195,8 +1238,8 @@ pub struct Program {
     /// files read and lexed by the macro prescan, consumed by load_file
     pub prelexed: HashMap<String, (Vec<u8>, Vec<crate::lexer::Tok>, Vec<crate::lexer::LazyBodyTok>)>,
     /// glob lookups after import resolution: (module, name, type ns) -> result, with the import
-    /// uses the lookup went through (`MemoUses`)
-    pub glob_cache: crate::conc::MemoMap<(u32, Sym, bool), (Option<(DefId, BindVis)>, MemoUses)>,
+    /// uses the lookup went through (`MemoUses`) and the names it missed (`MemoMisses`)
+    pub glob_cache: crate::conc::MemoMap<(u32, Sym, bool), (Option<(DefId, BindVis)>, MemoUses, MemoMisses)>,
     /// `glob_ambiguity` answers once imports are resolved: (module, name, namespace, used from, skip_direct)
     pub glob_amb_cache: crate::conc::MemoMap<(u32, Sym, bool, bool), u8>,
     /// precise lookups of a name in a glob's module (what `glob_ambiguity` compares) once imports are resolved
@@ -1209,7 +1252,7 @@ pub struct Program {
     /// the crates being checked (`makepad check`): the only ones whose paths are privacy-checked
     pub own_crates: Vec<bool>,
     pub(crate) verified_pre_defs: usize,
-    pub(crate) file_pre_defs: HashMap<u32, std::sync::Arc<crate::def_collector::FilePreDefs>>,
+    pub(crate) file_pre_defs: HashMap<u32, crate::def_collector::PreFile>,
     pub(crate) rsim_ext_cache: HashMap<u32, std::sync::Arc<rsim::ExtTable>>,
     /// rustc's glob ambiguities in the checked crates (the import replay, program/rsim.rs):
     /// (module, name, type namespace) -> 1 an error, 2 the lint `ambiguous_glob_imports`, for what a
@@ -1284,6 +1327,9 @@ pub struct Program {
     /// the preload's parse workers and the files submitted to them not yet loaded
     pool: Option<std::sync::Arc<crate::preload::Pool>>,
     pool_workers: Vec<std::thread::JoinHandle<()>>,
+    /// the symbol of each of the pool's LoadNames numbers (NO_SYM: not interned yet)
+    load_syms: Vec<Sym>,
+    foreign_walks: crate::macros::ForeignWalks,
     pending: std::collections::HashSet<(u32, String)>,
     /// preload index of the crate being loaded
     cur_ahead: u32,
@@ -1394,8 +1440,12 @@ pub struct Program {
     /// Per collected owner: the call-path names its legacy const generic lowering would look
     /// up (def_collector::collect_definitions records them; an owner restored without them is
     /// walked). Not part of the collected image.
-    pub(crate) legacy_call_names: HashMap<DefId, Vec<Sym>>,
+    pub(crate) legacy_call_names: crate::def_collector::LegacyCallNames,
     pub(crate) def_disambiguators: crate::collected::ImageMap<(DefId, DefKind, Option<Sym>), u32>,
+    /// planned definitions whose rows the tables lack yet (def_collector::flush_new_defs)
+    pub(crate) new_defs: crate::def_collector::NewDefs,
+    /// the names of the unnamed constants, opaque types and closures, by their disambiguator
+    pub(crate) anon_def_names: [Vec<Sym>; 3],
     pub(crate) child_definitions: crate::collected::ImageMap<(DefId, DefKind, Option<Sym>, u32), DefId>,
     /// The definitions of the opened lazily parsed fn bodies, by owner (body-local DefIds:
     /// BODY_DEF_BIT). Not part of the collected image: a body's are made again when it opens.
@@ -1591,6 +1641,8 @@ impl Program {
             collected_definitions: Default::default(),
             legacy_call_names: Default::default(),
             def_disambiguators: Default::default(),
+            new_defs: Default::default(),
+            anon_def_names: Default::default(),
             child_definitions: Default::default(),
             body_defs: Default::default(),
             has_lazy_files: false,
@@ -1626,6 +1678,8 @@ impl Program {
             ahead: Default::default(),
             pool: None,
             pool_workers: Vec::new(),
+            load_syms: Vec::new(),
+            foreign_walks: Default::default(),
             pending: Default::default(),
             cur_ahead: 0,
             cur_image: false,
@@ -1658,15 +1712,25 @@ impl Program {
             cur_mod_path: String::new(),
             module_load_stack: Vec::new(),
         };
-        for kw in ["Self", "self", "super", "crate", "prelude", "core", "std"] {
+        for kw in INITIAL_NAMES {
             p.syms.intern(kw);
         }
         for (name, prim) in PRIMS {
             let s = p.syms.intern(name);
+            debug_assert_eq!(s as usize, INITIAL_NAMES.len() + p.prim_defs.len());
             let d = p.add_def(Def { kind: DefKind::Prim(prim), name: s, parent: NO_DEF, file: 0, item: ItemId(0), sub: 0, is_pub: true, krate: 0, scope: 0 });
             p.prim_defs.push(d);
         }
         p
+    }
+
+    /// Primitive symbols follow the initial names in PRIMS order. Collected
+    /// images retain that numbering, including for names shadowed in a module.
+    #[inline]
+    pub fn primitive(&self, name: Sym) -> Option<(DefId, Prim)> {
+        let i = (name as usize).wrapping_sub(INITIAL_NAMES.len());
+        let &(_, prim) = PRIMS.get(i)?;
+        Some((self.prim_defs[i], prim))
     }
 
     /// Rebuild once when restoring a collected image; ordinary loading maintains these
@@ -1776,31 +1840,45 @@ impl Program {
 
     /// The definition of AST node `node` of `file`, found within `owner` (an item, or a
     /// definition inside one): a lazily parsed body's own nodes are the body's, opened here if
-    /// no one has yet. None for `owner`: a node outside every fn body (signatures, items).
+    /// no one has yet, also when an edit replaced `file` (body_defs_in). None for `owner`: a node
+    /// outside every fn body (signatures, items).
     /// A lazy fn's signature nodes (`[u8; 16]`, a const argument) are the skeleton's: they are
     /// found without opening its body (the body opens only for a node neither holds).
     #[inline]
     pub fn node_def_in_owner(&self, owner: Option<DefId>, file: u32, node: NodeId) -> Option<DefId> {
         let root = owner.map(DefId::skeleton);
-        if !self.body_defs.is_empty() {
-            if let Some(b) = root.and_then(|r| self.body_defs.get(r)) {
-                if b.file == file {
-                    if let Some(ord) = b.ord_of(node) { return Some(DefId::body_local(root.unwrap(), ord as u16)); }
-                }
-            }
+        if let Some(b) = root.and_then(|r| self.body_defs.get(r)).filter(|b| b.file == file) {
+            if let Some(ord) = b.ord_of(node) { return Some(DefId::body_local(root.unwrap(), ord as u16)); }
         }
         if let Some(&d) = self.node_id_to_def_id.get(&(file, node)) { return Some(d); }
         if !self.has_lazy_files { return None; }
         let root = root?;
-        if matches!(node, NodeId::Closure(_) | NodeId::AnonConst(_) | NodeId::InlineConst(_) | NodeId::AsyncBody(_))
-            && self.body_defs.get(root).is_none() && self.fn_is_lazy(root) {
-            if let Ok(b) = crate::def_collector::ensure_body_defs(self, root) {
-                if b.file == file {
-                    if let Some(ord) = b.ord_of(node) { return Some(DefId::body_local(root, ord as u16)); }
-                }
-            }
-        }
-        None
+        if !matches!(node, NodeId::Closure(_) | NodeId::AnonConst(_) | NodeId::InlineConst(_) | NodeId::AsyncBody(_))
+            || self.body_defs.get(root).is_some() { return None; }
+        self.body_defs_in(root, file)?.ord_of(node).map(|ord| DefId::body_local(root, ord as u16))
+    }
+
+    /// The definitions of fn `owner`'s body in file version `file`, when that version parses it
+    /// lazily, opening it if no one has yet. None: `file` holds no lazily parsed body of `owner`
+    /// (an eagerly parsed version's definitions are the program's), or the body does not parse.
+    pub fn body_defs_in(&self, owner: DefId, file: u32) -> Option<&OwnerBodyDefs> {
+        if let Some(b) = self.body_defs.get(owner) { return (b.file == file).then_some(b); }
+        self.lazy_body_item(owner, file)?;
+        crate::def_collector::ensure_body_defs(self, owner).ok()
+    }
+
+    /// Fn `owner`'s item in file version `file`, when that version parses its body lazily: the
+    /// owner's current version, or the one an edit replaced. Opens nothing.
+    pub fn lazy_body_item(&self, owner: DefId, file: u32) -> Option<ItemId> {
+        if !self.has_lazy_files || owner.is_body_local() || owner.0 > BODY_DEF_MAX_OWNER || !self.has_def(owner) { return None; }
+        let def = &self.defs[owner.0 as usize];
+        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) || self.files[file as usize].lazy.is_none() { return None; }
+        let item = if def.file == file { def.item }
+            else if self.first_version(def.file) == file { item_in_version(self, owner, file)? }
+            else { return None };
+        let ast = &self.files[file as usize].ast;
+        matches!(ast.items.get(item.0 as usize).map(|i| &i.kind), Some(ItemKind::Fn(sig, body, _))
+            if body.is_none() && ast.fn_sig(*sig).lazy_body.is_some()).then_some(item)
     }
 
     pub fn node_def_in_owner_ensure(&self, owner: DefId, file: u32, node: NodeId) -> Option<DefId> {
@@ -1813,16 +1891,12 @@ impl Program {
         self.repeat_expr_counts.contains(&d)
     }
 
-    /// Whether `d` is a fn whose body definitions are body-local (its body is lazily parsed):
-    /// read from the skeleton alone, the same whether the body was opened or not.
+    /// Whether `d` is a fn whose current body's definitions are body-local (that body is lazily
+    /// parsed): read from the skeleton alone, the same whether the body was opened or not. False
+    /// once an edit gave it an eagerly parsed one, though its replaced body's definitions stay.
     #[inline]
     pub fn fn_is_lazy(&self, d: DefId) -> bool {
-        if !self.has_lazy_files || d.is_body_local() || d.0 > BODY_DEF_MAX_OWNER || !self.has_def(d) { return false; }
-        let def = &self.defs[d.0 as usize];
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { return false; }
-        let ast = &self.files[def.file as usize].ast;
-        matches!(ast.items.get(def.item.0 as usize).map(|i| &i.kind), Some(ItemKind::Fn(sig, body, _))
-            if body.is_none() && ast.fn_sig(*sig).lazy_body.is_some())
+        self.has_lazy_files && !d.is_body_local() && self.defs.get(d.0 as usize).is_some_and(|def| self.lazy_body_item(d, def.file).is_some())
     }
 
     /// Whether fn item `(file, item)` has a body (written, or lazily parsed), without opening a
@@ -1904,15 +1978,6 @@ impl Program {
     /// parse indexed them: what gives a block its anonymous module.
     pub fn body_blocks(&self, file: u32) -> Option<&BodyBlocks> {
         self.file_blocks.get(file as usize)
-    }
-
-    pub fn prim_def(&self, p: Prim) -> DefId {
-        for i in 0..PRIMS.len() {
-            if PRIMS[i].1 == p {
-                return self.prim_defs[i];
-            }
-        }
-        NO_DEF
     }
 
     pub fn src(&self, file: u32) -> Src<'_> {
@@ -2031,12 +2096,7 @@ impl Program {
     pub fn legacy_const_call(&self, mut owner: DefId, file: u32, expr: ExprId) -> Option<&crate::def_collector::LegacyConstArgs> {
         // a lazily parsed body's calls are its own (ensure_body_defs), before its signature's
         if self.has_lazy_files {
-            let root = owner.skeleton();
-            if self.fn_is_lazy(root) {
-                if let Some(result) = crate::def_collector::ensure_body_defs(self, root).ok().and_then(|b| b.legacy.as_deref()) {
-                    if result.file == file { if let Some(call) = result.calls.get(&expr) { return Some(call); } }
-                }
-            }
+            if let Some(call) = self.body_defs_in(owner.skeleton(), file).and_then(|b| b.legacy.as_deref()?.calls.get(&expr)) { return Some(call); }
         }
         while owner != NO_DEF {
             if let Some(result) = self.legacy_const_args.get(&owner) {
@@ -2054,11 +2114,10 @@ impl Program {
     pub fn const_param_restricted(&self, mut owner: DefId, file: u32, pos: u32) -> bool {
         if self.has_lazy_files {
             let root = owner.skeleton();
-            if self.fn_is_lazy(root) {
-                if let Some(result) = crate::def_collector::ensure_body_defs(self, root).ok().and_then(|b| b.legacy.as_deref()).filter(|r| r.file == file && !r.restricted.is_empty()) {
-                    let lo = self.files[file as usize].ast.item(self.def(root).item).lo;
-                    if pos >= lo && result.restricted.contains(&(pos - lo)) { return true; }
-                }
+            if let Some(result) = self.body_defs_in(root, file).and_then(|b| b.legacy.as_deref()).filter(|r| !r.restricted.is_empty()) {
+                let Some(item) = self.lazy_body_item(root, file) else { return false };
+                let lo = self.files[file as usize].ast.item(item).lo;
+                if pos >= lo && result.restricted.contains(&(pos - lo)) { return true; }
             }
         }
         if self.errors.is_empty() { return false; }
@@ -2074,17 +2133,16 @@ impl Program {
 
     pub fn ident(&mut self, file: u32, id: Ident) -> Sym {
         let f = &self.files[file as usize];
-        let s = std::str::from_utf8(f.bytes(id.lo, id.hi)).unwrap_or("?");
-        let s = match s.strip_prefix("r#") {
-            Some(x) => x,
-            None => s,
-        };
-        // every identifier of a loaded file is interned already (load_file)
-        if let Some(x) = self.syms.get(s) {
-            return x;
+        let bytes = f.bytes(id.lo, id.hi);
+        self.syms.intern_bytes(bytes.strip_prefix(b"r#").unwrap_or(bytes))
+    }
+
+    /// The symbol of item `item`'s name `id`.
+    fn item_name(&mut self, file: u32, item: ItemId, id: Ident) -> Sym {
+        match self.file_pre_defs.get(&file).and_then(|pre| pre.name(item)) {
+            Some(name) => name,
+            None => self.ident(file, id),
         }
-        let owned = s.to_string();
-        self.syms.intern(&owned)
     }
 
     pub fn why_def(&self, def: DefId, kind: &str) -> crate::why::Cause {
@@ -2184,14 +2242,51 @@ impl Program {
         // Standalone callers may consume declarations without resolving imports later.
         let first = self.defs.len();
         let krate = self.load_crate_deferred(name, root, edition, cfg, deps)?;
+        crate::def_collector::flush_new_defs(self);
         let mut own = vec![false; self.crates.len()];
         own[krate as usize] = true;
         crate::assoc::collect_loaded(self, first, &own);
         Ok(krate)
     }
 
-    /// A batch loader finishes associated declarations once, after resolving imports.
+    /// A batch loader finishes associated declarations once, after resolving imports. A crate that
+    /// fails leaves those before it whole.
     pub fn load_crate_deferred(&mut self, name: &str, root: &str, edition: u16, cfg: CfgSet, deps: Vec<(Sym, u32)>) -> Result<u32, String> {
+        let r = self.load_crate_files(name, root, edition, cfg, deps);
+        // files no module loads (cfg'd out in ways the scan does not see)
+        let unused = std::mem::take(&mut self.pending);
+        if let Some(pool) = &self.pool { pool.cancel(self.cur_ahead, &unused.into_iter().map(|(_, p)| p).collect::<Vec<_>>()); }
+        self.prelexed.clear();
+        if self.ahead.is_empty() { self.end_preload(); }
+        // The image contract covers this boot load only. Later generated files and live
+        // module loads must not inherit the last boot crate's no-parse assertion.
+        self.cur_image = false;
+        if self.verified_pre_defs != 0 {
+            eprintln!("relax pre-defs: {name}: verified {} owners", std::mem::take(&mut self.verified_pre_defs));
+        }
+        self.file_pre_defs.clear();
+        // (a batch adds its definitions to the tables once, after its last crate)
+        if self.ahead.is_empty() || r.is_err() { crate::def_collector::flush_new_defs(self); }
+        let krate = r?;
+        std::sync::Arc::make_mut(&mut self.macros).seal_crate(name);
+        if let Some(pool) = &self.pool { pool.crate_loaded(self.cur_ahead, self.macros.clone()); }
+        Ok(krate)
+    }
+
+    /// Every preloaded crate is in: no worker thread outlives the load (a later fork).
+    fn end_preload(&mut self) {
+        if let Some(pool) = self.pool.take() { pool.finish(); }
+        self.load_syms = Vec::new();
+        self.foreign_walks = Default::default();
+        for h in std::mem::take(&mut self.pool_workers) {
+            let _ = h.join();
+        }
+        // (a plan still planning is not waited for: it indexes files, or it would be done)
+        if self.demand_plan.as_ref().and_then(|p| p.ready()).is_some_and(|p| p.counts().1 == 0) { self.demand_plan = None; }
+    }
+
+    /// load_crate_deferred's crate and its files, without the end of its load.
+    fn load_crate_files(&mut self, name: &str, root: &str, edition: u16, cfg: CfgSet, deps: Vec<(Sym, u32)>) -> Result<u32, String> {
         self.mark_collected_start();
         let _mem = crate::memstat::tag(crate::memstat::Tag::ProgramItems);
         let krate = self.crates.len() as u32;
@@ -2229,6 +2324,7 @@ impl Program {
             }], None, false, true);
         }
         let ci = self.ahead.remove(&akey).unwrap();
+        self.cur_ahead = ci;
         let _reads = self.pool.as_ref().unwrap().bind_reads();
         self.crates[krate as usize].context = self.pool.as_ref().unwrap().context(ci);
         self.crates[krate as usize].env = self.pool.as_ref().unwrap().crate_env(ci as usize);
@@ -2242,7 +2338,6 @@ impl Program {
             self.front_dep_names.push(self.pool.as_ref().map(|p| p.dep_names(ci)).unwrap_or_default());
             self.front_probes.push(Vec::new());
         }
-        self.cur_ahead = ci;
         self.cur_image = ahead.image;
         if self.pool_workers.is_empty() && !ahead.image {
             // no parse workers: the loader parses from the scan's tokens
@@ -2260,8 +2355,9 @@ impl Program {
             let externs: Vec<_> = self.crates[krate as usize].deps.iter().filter_map(|(s, ci)| {
                 self.crates.get(*ci as usize).map(|c| (self.syms.str(*s).to_string(), self.syms.str(c.name).to_string()))
             }).collect();
+            let resolved = self.pool.as_ref().and_then(|p| p.take_scope(ci, &externs));
             crate::preload::publish_macros(std::sync::Arc::make_mut(&mut self.macros), &ahead.name,
-                &ahead.defs, &ahead.aliases, &ahead.mods, &ahead.macro_use, &externs);
+                &ahead.defs, &ahead.aliases, &ahead.mods, &ahead.macro_use, &externs, resolved);
         }
         if let Some(pool) = &self.pool { pool.start_parsing(ci, self.macros.clone()); }
         let pre_derives = if !ahead.prelexed.is_empty() {
@@ -2293,35 +2389,14 @@ impl Program {
                 self.imports.push(Import { module: root_mod, global: true, segs: vec![(SegKind::Ident, inj)], bind: Some(inj), glob: false, is_pub: false, done: false, file, pos: 0, ext: true, bound: BOUND_INJECTED });
             }
         }
-        let r = r.map(|()| self.expand_pending(krate, edition));
-        // files no module loads (cfg'd out in ways the scan does not see)
-        let unused: Vec<String> = ahead.files.into_iter().filter(|p| self.pending.remove(&(ahead.idx, p.clone()))).collect();
-        if let Some(pool) = &self.pool {
-            pool.cancel(ahead.idx, &unused);
-        }
-        self.prelexed.clear();
-        drop(pre_derives);
-        if self.ahead.is_empty() {
-            // every preloaded crate is in: no worker thread outlives the load (a later fork)
-            self.pool = None;
-            for h in std::mem::take(&mut self.pool_workers) {
-                let _ = h.join();
-            }
-            // (a plan still planning is not waited for: it indexes files, or it would be done)
-            if self.demand_plan.as_ref().and_then(|p| p.ready()).is_some_and(|p| p.counts().1 == 0) { self.demand_plan = None; }
-        }
-        // The image contract covers this boot load only. Later generated files and live
-        // module loads must not inherit the last boot crate's no-parse assertion.
-        self.cur_image = false;
-        if self.verified_pre_defs != 0 {
-            eprintln!("relax pre-defs: {kname}: verified {} owners", std::mem::take(&mut self.verified_pre_defs));
-        }
-        self.file_pre_defs.clear();
         r?;
-        std::sync::Arc::make_mut(&mut self.macros).seal_crate(&kname);
-        if let Some(pool) = &self.pool { pool.crate_loaded(ci, self.macros.clone()); }
+        self.expand_pending(krate, edition);
+        drop(pre_derives);
         Ok(krate)
     }
+
+    #[cfg(test)]
+    pub(crate) fn preload_pool(&self) -> &crate::preload::Pool { self.pool.as_ref().expect("a preload") }
 
     /// Scan and lower `crates` ahead of load_crate. Each crate's parse workers start
     /// when its dependency macro environment is ready (preload.rs).
@@ -2430,6 +2505,14 @@ impl Program {
         let mut session = crate::Session { options: self.session.options.clone(), runtime: self.session.runtime.clone() };
         session.options.source_eager |= eager_fallback;
         let sess = &std::sync::Arc::new(session);
+        // A file with a glob import and a derive asks whether `derive` is a proc macro. A crate that
+        // loads later may import another name as `derive`, and a file that took the name for no
+        // rename before then is parsed again (MacroUse::asks_hold). Counted as a rename from the start, each
+        // question is recorded with its module instead, and the loader asks that one again.
+        if !self.macros.renames.contains("derive") {
+            let table = std::sync::Arc::make_mut(&mut *self.macros);
+            std::sync::Arc::make_mut(&mut table.renames).insert("derive".to_string());
+        }
         // Retire the old pool even when a failed load left crates waiting to start.
         if let Some(pool) = &self.pool { pool.stop(); }
         self.pool = None;
@@ -2458,6 +2541,7 @@ impl Program {
         if let Some(sink) = &self.front_sink { pool.set_sink(sink.clone()); }
         self.demand_plan = pool.demand_plan.clone();
         self.pool = Some(pool);
+        self.load_syms.clear();
         self.pool_workers = workers;
     }
 
@@ -2720,8 +2804,7 @@ impl Program {
                         }
                     }
                     for &(lo, hi) in &sp.idents {
-                        let s = std::str::from_utf8(sp.pf.bytes(lo, hi)).unwrap_or("?");
-                        self.syms.intern(s);
+                        self.syms.intern_bytes(sp.pf.bytes(lo, hi));
                     }
                     if self.record_front && !self.cur_image {
                         let prep = FilePrep { idents: sp.idents.clone(), blocks: sp.blocks.clone(), lines: sp.lines };
@@ -2742,6 +2825,8 @@ impl Program {
         // the bytes of the image the worker wrote for `ahead`'s parse (0: none)
         let mut ahead_image = 0usize;
         let mut pre_defs = None;
+        // (numbers of its identifiers, from the worker that made `ahead`)
+        let mut names = Vec::new();
         let mut src = None;
         let mut verify_image = None;
         let tr = crate::preload::trace();
@@ -2767,10 +2852,12 @@ impl Program {
                 "replay"
             };
             match x.parsed {
-                Some((pf, used)) if x.mod_path == self.cur_mod_path && used.replays(&self.macros, &kname, path) => {
+                Some((pf, used)) if x.mod_path == self.cur_mod_path && used.replays(&self.macros, &kname, path)
+                    && used.asks_hold(&self.macros, &kname, path, &mut self.foreign_walks) => {
                     why = "preloaded";
                     ahead_image = x.image_bytes;
                     pre_defs = result.pre_defs;
+                    names = result.names;
                     ahead = Some((pf, used, x.prep, x.derive_failures));
                 }
                 Some((mut pf, _)) => {
@@ -2888,6 +2975,7 @@ impl Program {
             used = uses.unwrap();
             prep = None;
             pre_defs = None;
+            names.clear();
             PARSE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if tr { eprintln!("boot-trace-reparse: {path} (outline macros) {missing:?}"); }
         }
@@ -2917,6 +3005,7 @@ impl Program {
             used = uses.unwrap();
             prep = None;
             pre_defs = None;
+            names.clear();
             PARSE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if tr && tl.elapsed().as_secs_f64() > 0.002 {
@@ -2947,9 +3036,18 @@ impl Program {
         if self.record_front && !self.cur_image {
             self.front_files.push((krate, self.files.len(), crate::crate_image::file_meta(path, &self.cur_mod_path, &pf, &used, &prep, false)));
         }
-        for &(lo, hi) in &prep.idents {
-            let s = std::str::from_utf8(pf.bytes(lo, hi)).unwrap_or("?");
-            self.syms.intern(s);
+        let mut idents = Vec::with_capacity(prep.idents.len());
+        for (i, &(lo, hi)) in prep.idents.iter().enumerate() {
+            let number = names.get(i).map_or(crate::preload::NO_LOAD_NAME, |&n| n);
+            let known = self.load_syms.get(number as usize).copied().unwrap_or(crate::def_collector::NO_SYM);
+            idents.push(if known != crate::def_collector::NO_SYM { known } else {
+                let sym = self.syms.intern_bytes(pf.bytes(lo, hi));
+                if number != crate::preload::NO_LOAD_NAME {
+                    if self.load_syms.len() <= number as usize { self.load_syms.resize(number as usize + 1, crate::def_collector::NO_SYM); }
+                    self.load_syms[number as usize] = sym;
+                }
+                sym
+            });
         }
         // (a parse published as its worker made it keeps the image the worker wrote; one made again
         // here is written by map_image, and the worker's stays unreferenced in the run store)
@@ -2981,7 +3079,7 @@ impl Program {
         self.files.push(pf);
         self.note_file(self.files.len() - 1);
         let file_id = self.files.len() as u32 - 1;
-        if let Some(pd) = pre_defs { self.file_pre_defs.insert(file_id, pd); } else { self.file_pre_defs.remove(&file_id); }
+        if let Some(plans) = pre_defs { self.file_pre_defs.insert(file_id, crate::def_collector::PreFile::new(plans, idents)); } else { self.file_pre_defs.remove(&file_id); }
         self.file_paths.push(path.to_string());
         self.exec_profile_file(self.file_paths.len() as u32 - 1);
         self.file_crate.push(krate);
@@ -3060,8 +3158,7 @@ impl Program {
         let parent = self.mods[parent as usize].normal;
         let krate = self.mods[parent as usize].krate;
         for &(lo, hi) in &v.idents {
-            let s = std::str::from_utf8(&v.pf.src[lo as usize..hi as usize]).unwrap_or("?").to_string();
-            self.syms.intern(&s);
+            self.syms.intern_bytes(&v.pf.src[lo as usize..hi as usize]);
         }
         let table = std::sync::Arc::make_mut(&mut self.macros);
         for d in v.macros {
@@ -3144,8 +3241,7 @@ impl Program {
                 progress = true;
                 let prep = prepare_file(&mut pf, &cfg);
                 for &(lo, hi) in &prep.idents {
-                    let s = std::str::from_utf8(pf.bytes(lo, hi)).unwrap_or("?").to_string();
-                    self.syms.intern(&s);
+                    self.syms.intern_bytes(pf.bytes(lo, hi));
                 }
                 let table = std::sync::Arc::make_mut(&mut self.macros);
                 for d in used.local {
@@ -3200,6 +3296,13 @@ impl Program {
     /// (to a fixpoint) one whose last segment such an import binds. Macros resolve at their call
     /// (macros.rs); these imports name nothing in the type / value namespaces.
     fn macro_import_binds(&self) -> crate::fxhash::HashSet<Sym> {
+        // The macro sources stay fixed while aliases propagate. Only names bound by
+        // imports belong in the result, even if a source name is already interned.
+        let registered = crate::macro_reg::registered_macro_names();
+        let sources: crate::fxhash::HashSet<Sym> = BUILTIN_MACROS.iter().copied()
+            .chain(crate::builtins::names()).filter_map(|s| self.syms.get(s))
+            .chain(registered.iter().chain(self.macros.defs.keys()).filter_map(|s| self.syms.get(s)))
+            .collect();
         let mut set: crate::fxhash::HashSet<Sym> = crate::fxhash::HashSet::default();
         // (module, name) bindings known to be macros
         let mut bound: crate::fxhash::HashSet<(u32, Sym)> = crate::fxhash::HashSet::default();
@@ -3207,11 +3310,7 @@ impl Program {
             let mut grew = false;
             for im in &self.imports {
                 let (Some(b), Some((_, last))) = (im.bind, im.segs.last()) else { continue };
-                if im.glob || bound.contains(&(im.module, b)) {
-                    continue;
-                }
-                let last_str = self.syms.str(*last);
-                if !(set.contains(last) || self.macros.defs.contains_key(last_str) || BUILTIN_MACROS.contains(&last_str) || crate::builtins::is_macro_name(last_str) || crate::macro_reg::has_macro(last_str)) {
+                if im.glob || !(set.contains(last) || sources.contains(last)) || bound.contains(&(im.module, b)) {
                     continue;
                 }
                 // a path through a module of a crate (not its root) names a macro only when that
@@ -3243,7 +3342,7 @@ impl Program {
         let mut push = |name: &str, (n, b): (usize, usize)| out.push((format!("program {} ({})", name, n), b as u64));
         let uses = |v: &MemoUses| v.as_ref().map_or(0, |u| u.len() * std::mem::size_of::<MemoUse>());
         push("scope_cache", self.scope_cache.mem_stats(|_, v| uses(&v.1)));
-        push("glob_cache", self.glob_cache.mem_stats(|_, v| uses(&v.1)));
+        push("glob_cache", self.glob_cache.mem_stats(|_, v| uses(&v.1) + v.2.as_ref().map_or(0, |n| std::mem::size_of_val(&**n) + n.iter().map(|x| std::mem::size_of_val(x) + x.1.len()).sum::<usize>())));
         push("trait_bind_cache", self.trait_bind_cache.mem_stats(|_, v| 40 + v.capacity() * std::mem::size_of::<TraitBinding>()));
         push("trait_scope", self.trait_scope.mem_stats(|_, v| 64 + v.capacity() * 5));
         out
@@ -3416,8 +3515,7 @@ impl Program {
             self.scope_cache.clear();
         }
         for &(lo, hi) in &v.idents {
-            let s = std::str::from_utf8(&v.pf.src[lo as usize..hi as usize]).unwrap_or("?").to_string();
-            self.syms.intern(&s);
+            self.syms.intern_bytes(&v.pf.src[lo as usize..hi as usize]);
         }
         let new = self.files.len() as u32;
         let krate = self.file_crate[old as usize];
@@ -3502,6 +3600,7 @@ impl Program {
     /// `fresh`: `file` is a version index commit_version just made, so no node is keyed by it
     /// yet. `visible`: the crates RPITIT synthesis covers (assoc::collect_in; None: all).
     fn collect_version_definitions(&mut self, file: u32, synthesize: bool, fresh: bool, visible: Option<&[bool]>) -> Result<(), String> {
+        crate::def_collector::flush_new_defs(self);
         if !fresh {
             self.node_id_to_def_id.retain(|(f, _), _| *f != file);
             self.def_id_to_node_id.retain(|_, (f, _)| *f != file);
@@ -3512,7 +3611,7 @@ impl Program {
             self.collected_definitions.remove(&d);
             self.legacy_call_names.remove(&d);
             self.repeat_expr_counts.remove(&d);
-            self.body_defs.clear(d);
+            self.body_defs.clear(d, file);
         }
         self.def_disambiguators.retain(|(d, _, _), _| self.defs[d.0 as usize].file != file);
         let mut owners = Vec::new();
@@ -3714,6 +3813,7 @@ impl Program {
     /// and definitions stay resident. Old defs remain addressable until the caller drops
     /// their type tables and dependency edges; they are no longer bound in any namespace.
     pub fn recollect_check_crate(&mut self, krate: u32, files: std::collections::HashMap<String, Vec<u32>>) -> Result<Vec<DefId>, String> {
+        crate::def_collector::flush_new_defs(self);
         let root = self.crates[krate as usize].root_mod;
         let root_def = self.mods[root as usize].def;
         let path = self.crates[krate as usize].root_path.clone();
@@ -3727,8 +3827,8 @@ impl Program {
         for im in &self.imports {
             if let Some(name) = im.bind {
                 let m = &mut self.mods[im.module as usize];
-                if m.types.get(&name).is_some_and(|d| self.defs[d.0 as usize].scope != im.module) { m.types.remove(&name); }
-                if m.values.get(&name).is_some_and(|d| self.defs[d.0 as usize].scope != im.module) { m.values.remove(&name); }
+                if im.bound & BOUND_TYPES != 0 { m.types.remove(&name); }
+                if im.bound & BOUND_VALUES != 0 { m.values.remove(&name); }
             }
         }
         for m in &mut self.mods {
@@ -3751,7 +3851,7 @@ impl Program {
         self.node_id_to_def_id.retain(|_, d| self.defs[d.0 as usize].krate != krate);
         self.def_id_to_node_id.retain(|d, _| self.defs[d.0 as usize].krate != krate);
         self.collected_definitions.retain(|d| self.defs[d.0 as usize].krate != krate);
-        self.legacy_call_names.retain(|d, _| self.defs[d.0 as usize].krate != krate);
+        for d in &old { self.legacy_call_names.remove(d); }
         self.repeat_expr_counts.retain(|d| self.defs[d.0 as usize].krate != krate);
         self.def_disambiguators.retain(|(d, _, _), _| self.defs[d.0 as usize].krate != krate);
         self.child_definitions.retain(|_, d| self.defs[d.0 as usize].krate != krate);
@@ -4184,24 +4284,22 @@ impl Program {
         let krate = self.mods[module as usize].krate;
         let mod_def = self.mods[module as usize].def;
         self.mod_dirs.insert(module, (dir.to_string(), mod_rs));
+        let testing = self.crates[krate as usize].cfg.set.iter().any(|x| x == "test");
         for &iid in items {
-            let (attrs_active, kind_tag) = {
+            let (active, is_test) = self.file_pre_defs.get(&file).and_then(|pre| pre.active(iid)).unwrap_or_else(|| {
                 let it = self.files[file as usize].ast.item(iid);
-                // a #[test] fn exists only in a test build (rustc's test harness removes it
-                // otherwise, before name resolution)
-                let test_off = matches!(it.kind, ItemKind::Fn(..))
-                    && !self.crates[krate as usize].cfg.set.iter().any(|x| x == "test")
-                    && crate::cfg::is_test(self.src(file), self.files[file as usize].ast.list(it.attrs));
-                (!test_off && self.active(file, self.files[file as usize].ast.list(it.attrs)), 0)
-            };
-            let _ = kind_tag;
-            if !attrs_active {
+                let attrs = self.files[file as usize].ast.list(it.attrs);
+                (self.active(file, attrs), matches!(it.kind, ItemKind::Fn(..)) && crate::cfg::is_test(self.src(file), attrs))
+            });
+            // a #[test] fn exists only in a test build (rustc's test harness removes it
+            // otherwise, before name resolution)
+            if !active || is_test && !testing {
                 continue;
             }
             self.reject_specialization(file, iid, None, false);
             let it_name = self.files[file as usize].ast.item(iid).name;
             let is_pub = !self.files[file as usize].ast.item(iid).vis().is_private();
-            let name = self.ident(file, it_name);
+            let name = self.item_name(file, iid, it_name);
             // take a cheap descriptor of the kind to avoid holding a borrow
             let kind = item_tag(&self.files[file as usize].ast.item(iid).kind);
             let mk = |kind: DefKind| Def { kind, name, parent: mod_def, file, item: iid, sub: 0, is_pub, krate, scope: module };
@@ -4603,12 +4701,14 @@ impl Program {
     }
 
     fn collect_assoc(&mut self, file: u32, si: ItemId, owner: DefId, krate: u32, module: u32) -> Result<Option<DefId>, String> {
-        if !self.active(file, self.files[file as usize].ast.list(self.files[file as usize].ast.item(si).attrs)) {
+        let active = self.file_pre_defs.get(&file).and_then(|pre| pre.active(si)).map(|(active, _)| active)
+            .unwrap_or_else(|| self.active(file, self.files[file as usize].ast.list(self.files[file as usize].ast.item(si).attrs)));
+        if !active {
             return Ok(None);
         }
         self.reject_specialization(file, si, Some(owner), false);
         let n = self.files[file as usize].ast.item(si).name;
-        let name = self.ident(file, n);
+        let name = self.item_name(file, si, n);
         let is_pub = !self.files[file as usize].ast.item(si).vis().is_private();
         let kind = match &self.files[file as usize].ast.item(si).kind {
             ItemKind::Fn(..) => DefKind::AssocFn,
@@ -4646,16 +4746,8 @@ impl Program {
             }
             let module = def.scope;
             let mut blocks = Vec::new();
-            {
-                let ast = &self.files[file as usize].ast;
-                let kind = &ast.item(ItemId(n)).kind;
-                blocks_in_item_signature(ast, kind, &mut blocks);
-                match kind {
-                    ItemKind::Fn(_, body, _) if let Some(b) = body.get() => blocks.push(b),
-                    ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => if let Some(e) = e.get() { blocks_in_expr(ast, e, &mut blocks) },
-                    _ => {}
-                }
-            }
+            let ast = &self.files[file as usize].ast;
+            item_blocks(ast, &ast.item(ItemId(n)).kind, &mut blocks);
             for b in blocks {
                 self.collect_new_block_items(file, b, module, Some(d))?;
             }
@@ -4695,18 +4787,10 @@ impl Program {
 
     /// Items declared inside a fn/const body get anonymous block modules.
     fn collect_body_items(&mut self, file: u32, iid: ItemId, module: u32, owner: Option<DefId>) -> Result<(), String> {
+        if self.file_pre_defs.get(&file).is_some_and(|pre| pre.no_block_items(iid)) { return Ok(()); }
         let mut blocks = Vec::new();
-        {
-            let ast = &self.files[file as usize].ast;
-            let kind = &ast.item(iid).kind;
-            blocks_in_item_signature(ast, kind, &mut blocks);
-            match kind {
-                ItemKind::Fn(_, body, _) if let Some(b) = body.get() => blocks.push(b),
-                // `const _: () = { impl X { .. } };` (bitflags and friends put impls there)
-                ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => if let Some(e) = e.get() { blocks_in_expr(ast, e, &mut blocks) },
-                _ => {}
-            }
-        }
+        let ast = &self.files[file as usize].ast;
+        item_blocks(ast, &ast.item(iid).kind, &mut blocks);
         for b in blocks {
             self.collect_block_items(file, b, module, owner)?;
         }
@@ -4800,6 +4884,7 @@ impl Program {
     }
 
     fn resolve_imports_in(&mut self, visible: Option<&[bool]>) {
+        crate::def_collector::flush_new_defs(self);
         self.invalidate_rsim_visible(visible);
         self.imports_done = false;
         self.glob_cache.clear(); self.glob_amb_cache.clear(); self.glob_prec_cache.clear();
@@ -4816,8 +4901,7 @@ impl Program {
         pf.bind_sources(path, &self.sources)?;
         let prep = prepare_file(&mut pf, &self.crates[krate as usize].cfg);
         for &(lo, hi) in &prep.idents {
-            let s = std::str::from_utf8(pf.bytes(lo, hi)).unwrap_or("?").to_string();
-            self.syms.intern(&s);
+            self.syms.intern_bytes(pf.bytes(lo, hi));
         }
         self.map_image(path, krate, &mut pf, false);
         self.files.push(std::sync::Arc::new(pf));
@@ -4829,6 +4913,7 @@ impl Program {
         let f = self.files.len() as u32 - 1;
         let items: Vec<ItemId> = self.files[f as usize].ast.root_items.iter().copied().collect();
         self.collect_items(f, &items, module, "", false)?;
+        crate::def_collector::flush_new_defs(self);
         Ok(f)
     }
 
@@ -4843,6 +4928,7 @@ impl Program {
 
     /// Reload already lowers legacy owners after the import transaction.
     pub fn resolve_imports_from_in(&mut self, i0: usize, visible: &[bool]) {
+        crate::def_collector::flush_new_defs(self);
         self.invalidate_rsim_visible(Some(visible));
         self.imports_done = false;
         self.resolve_imports_fixpoint(i0);
@@ -4853,6 +4939,7 @@ impl Program {
 
     /// Append-only own-crate or restored-suffix load. Existing resolved links stay valid.
     pub fn resolve_imports_added(&mut self, i0: usize, first_def: usize) {
+        crate::def_collector::flush_new_defs(self);
         self.imports_done = false;
         self.resolve_imports_fixpoint(i0);
         self.imports_done = true;
@@ -4907,7 +4994,13 @@ impl Program {
         let tr = crate::preload::trace();
         let mut run = FixRun::default();
         let outer = IMPORT_RUN.with(|r| r.replace(ImportRun { active: true, block: true, current: usize::MAX, blocked: false }));
-        RUN_TABLES.with(|t| *t.borrow_mut() = RunTables::default());
+        RUN_TABLES.with(|t| {
+            let mut run = RunTables::default();
+            if !set.is_empty() && set.len() == self.imports.len() {
+                run.modules.resize_with(self.mods.len(), || None);
+            }
+            *t.borrow_mut() = run;
+        });
         self.import_failed.clear();
         let mut forced = false;
         let mut settle = false;
@@ -4927,6 +5020,7 @@ impl Program {
                 tried += 1;
                 if step(self, i, settle) {
                     if forced { self.imports[i].bound |= BOUND_SETTLED; }
+                    RUN_TABLES.with(|t| t.borrow_mut().close(self, i));
                     ok += 1;
                 } else if import_blocked() {
                     run.waited += 1;
@@ -4981,6 +5075,7 @@ impl Program {
             }
             let Some(i) = got else { break };
             self.imports[i].bound |= BOUND_SETTLED;
+            RUN_TABLES.with(|t| t.borrow_mut().close(self, i));
             forced = true;
             run.forced += 1;
             if tr {
@@ -4989,7 +5084,7 @@ impl Program {
             settle = false;
         }
         self.import_settle = false;
-        run.waited_on = RUN_TABLES.with(|t| std::mem::take(&mut t.borrow_mut().waited_on));
+        run.waited_on = RUN_TABLES.with(|t| t.take().waited_on);
         IMPORT_RUN.with(|r| r.set(outer));
         run
     }
@@ -5010,7 +5105,7 @@ impl Program {
         // (no list without an open import binding the name; the visibility filter keeps it)
         let mut waits: Vec<u32> = RUN_TABLES.with(|t| {
             let mut t = t.borrow_mut();
-            let open = t.open.entry(m).or_insert_with(|| OpenImports::new(self, m));
+            let open = t.open(self, m);
             open.names.get(&name).map_or(Vec::new(), |v| v.iter().copied().filter(|&j| {
                 let im = &self.imports[j as usize];
                 j as usize != r.current && !im.done && im.bound & bit == 0 && (ns_type || im.bound & BOUND_SELF_ONLY == 0)
@@ -5049,8 +5144,8 @@ impl Program {
     }
 
     /// The visibility of open import `j` for `import_waits`: a private one is its module's, a `pub`
-    /// one its item's (`import_vis`, kept for the run; a `pub(in path)` resolves its path, which
-    /// waits on nothing).
+    /// one its item's (`import_vis`, kept for the run once it cannot change; a `pub(in path)`
+    /// resolves its path, which waits on nothing).
     fn open_import_vis(&self, j: u32) -> BindVis {
         let im = &self.imports[j as usize];
         if !im.is_pub {
@@ -5060,9 +5155,10 @@ impl Program {
             return v;
         }
         let r = IMPORT_RUN.with(|r| r.replace(ImportRun { block: false, ..r.get() }));
+        let seen = provisional_vis();
         let v = self.import_vis(im);
         IMPORT_RUN.with(|c| c.set(r));
-        RUN_TABLES.with(|t| t.borrow_mut().vis.insert(j, v));
+        if provisional_vis() == seen { RUN_TABLES.with(|t| t.borrow_mut().vis.insert(j, v)); }
         v
     }
 
@@ -5216,6 +5312,10 @@ impl Program {
         self.deferred_binds = binds;
         self.deferred_waits = waits.into_iter().map(|(m, w)| (m, w.into_iter().collect())).collect();
     }
+
+    /// Module `m` waits on skipped module `skipped`: a name its globs miss is noted for that one.
+    #[cfg(test)]
+    pub(crate) fn wait_for_skipped(&mut self, m: u32, skipped: u32) { self.deferred_waits.insert(m, vec![skipped]); }
 
     pub fn warm_skipped_indexes(&self) {
         for (m, (path, ..)) in &self.skipped_files {
@@ -5473,6 +5573,7 @@ impl Program {
         let items = self.files[f as usize].ast.root_items.clone();
         let collected = self.collect_items(f, &items, m, &cdir, is_mod_rs);
         self.file_pre_defs.remove(&f);
+        crate::def_collector::flush_new_defs(self);
         collected?;
         self.index_load_modules(&mut graph);
         for i in i0..self.imports.len() {
@@ -5553,7 +5654,9 @@ impl Program {
         // therefore invalidates those scopes even without an explicit glob edge.
         let prelude_changed = self.prelude_modules().iter().any(|m| invalid.contains(m));
         let scope = retain_load_memos(&mut self.scope_cache, |(m, _, _), v| !prelude_changed && !invalid.contains(m) && v.0.is_some());
-        let glob = retain_load_memos(&mut self.glob_cache, |(m, _, _), v| !invalid.contains(m) && v.0.is_some());
+        // (a name missed in `m` may be there now, and give a binding on the way another visibility)
+        let glob = retain_load_memos(&mut self.glob_cache, |(x, _, _), v| !invalid.contains(x) && v.0.is_some()
+            && v.2.as_ref().is_none_or(|n| n.iter().all(|x| x.0 != m)));
         let trait_bind = retain_load_memos(&mut self.trait_bind_cache, |m, v| !invalid.contains(m) && !v.is_empty());
         let trait_scope = retain_load_memos(&mut self.trait_scope, |m, v| !prelude_changed && !invalid.contains(m) && !v.is_empty());
         self.imports_done = true;
@@ -5960,30 +6063,45 @@ impl Program {
     /// Whether module `src` or a module its resolved globs reach (transitively) has an open
     /// import other than `except` that may bind `name`: one naming it, or a glob.
     fn open_binding_through_globs(&self, src: u32, name: Sym, except: usize) -> bool {
-        let open = |m| RUN_TABLES.with(|t| {
+        RUN_TABLES.with(|t| {
             let mut t = t.borrow_mut();
-            let imports = t.open.entry(m).or_insert_with(|| OpenImports::new(self, m));
             let pending = |&j: &u32| j as usize != except && !self.imports[j as usize].done;
-            imports.globs.iter().any(pending) || imports.names.get(&name).is_some_and(|ids| ids.iter().any(pending))
-        });
-        if self.mods[src as usize].globs().is_empty() { return open(src); }
-        let mut seen = crate::fxhash::HashSet::default();
-        let mut stack = vec![src];
-        while let Some(m) = stack.pop() {
-            if !seen.insert(m) {
-                continue;
-            }
-            if open(m) {
-                return true;
-            }
-            for &(g, _) in self.mods[m as usize].globs() {
-                let gd = self.def(g);
-                if gd.kind == DefKind::Mod {
-                    stack.push(gd.sub);
+            let open = |imports: &mut OpenImports| imports.glob_open(self)
+                || imports.names.get(&name).is_some_and(|ids| ids.iter().any(pending));
+            if self.mods[src as usize].globs().is_empty() { return open(t.open(self, src)); }
+            if t.name_bits(src, name).is_some_and(|bits| bits & OPEN_NAME == 0) { return false; }
+            // Reuse the queue as the list of marks to clear, including on an early
+            // hit. Both open imports and resolved edges can change between queries.
+            let mut walk = std::mem::take(&mut t.walk);
+            t.open(self, src).visited = true;
+            walk.push(src);
+            let mut next = 0;
+            let mut found = false;
+            while next < walk.len() {
+                let m = walk[next];
+                next += 1;
+                if open(t.open(self, m)) { found = true; break; }
+                for &(g, _) in self.mods[m as usize].globs() {
+                    let gd = self.def(g);
+                    if gd.kind != DefKind::Mod { continue; }
+                    let imports = t.open(self, gd.sub);
+                    if !imports.visited { imports.visited = true; walk.push(gd.sub); }
                 }
             }
-        }
-        false
+            // This is a single import, so the excepted import cannot add a glob. An
+            // exhausted walk has seen all the edges this root can reach for the run.
+            if !found && !t.modules.is_empty() && !t.glob_names.contains_key(&src) {
+                let root = t.open(self, src);
+                if root.walked {
+                    t.index_glob_names(self, src, &walk);
+                } else {
+                    root.walked = true;
+                }
+            }
+            for m in walk.drain(..) { t.open(self, m).visited = false; }
+            t.walk = walk;
+            found
+        })
     }
 
     /// Whether module `r` is `x` or inside it (lexically or as a child module).
@@ -6314,7 +6432,9 @@ impl Program {
     /// dependency graph), nearest first; outside that graph, the newest crate of the name (the
     /// macro table resolves a name to its newest definition).
     fn dollar_crate(&self, krate: u32, name: &str) -> Option<u32> {
-        let named = |k: u32| self.syms.str(self.crates[k as usize].name) == name;
+        // (interned: equal names are equal symbols, and a crate's name is interned)
+        let name = self.syms.get(name)?;
+        let named = |k: u32| self.crates[k as usize].name == name;
         let mut seen = vec![false; self.crates.len()];
         let mut queue = std::collections::VecDeque::from([krate]);
         seen[krate as usize] = true;
@@ -6348,11 +6468,38 @@ impl Program {
                 let segs = path_segs(self, file, p);
                 let run = import_run_active().then(|| IMPORT_RUN.with(|r| r.replace(ImportRun { block: false, ..r.get() })));
                 let target = self.resolve_mod_path(normal, p.global(), &segs, false, false);
-                if let Some(run) = run { IMPORT_RUN.with(|r| r.set(run)); }
                 let root = self.crates[self.mods[normal as usize].krate as usize].root_mod;
-                Some(target.map(|d| self.def(d)).filter(|d| d.kind == DefKind::Mod).map_or(root, |d| d.sub))
+                let target = target.map(|d| self.def(d)).filter(|d| d.kind == DefKind::Mod).map(|d| d.sub);
+                if let Some(run) = run {
+                    IMPORT_RUN.with(|r| r.set(run));
+                    if target.is_none() || self.bound_mod_path(normal, p.global(), &segs) != target {
+                        PROVISIONAL_VIS.with(|c| c.set(c.get().wrapping_add(1)));
+                    }
+                }
+                Some(target.unwrap_or(root))
             }
         }
+    }
+
+    /// The module a visibility path names by bindings already made in the modules it goes through.
+    /// Those stand for an import run; anything else an open import or glob may still change.
+    fn bound_mod_path(&self, module: u32, global: bool, segs: &[(SegKind, Sym)]) -> Option<u32> {
+        let root = self.crates[self.mods[module as usize].krate as usize].root_mod;
+        let mut m = if global { root } else { module };
+        for &(kind, name) in segs {
+            m = match kind {
+                SegKind::Crate => root,
+                SegKind::SelfValue => m,
+                SegKind::Super => self.mods[self.mods[m as usize].parent_mod? as usize].normal,
+                SegKind::SelfType => return None,
+                SegKind::Ident => {
+                    let d = self.def(*self.mods[m as usize].types.get(&name)?);
+                    if d.kind != DefKind::Mod { return None; }
+                    d.sub
+                }
+            };
+        }
+        Some(m)
     }
 
     /// Is module `m` (a body's scope) inside module `target` (or `target` itself)?
@@ -6500,6 +6647,11 @@ impl Program {
             let ns = if ns_type { Namespace::Type } else { Namespace::Value };
             return self.lookup_binding(m, name, ns).expect("module binding metadata").map(|x| x.0);
         }
+        if self.mods[m as usize].globs().is_empty() {
+            if let Some((d, _)) = self.direct_binding(m, name, ns_type, false) { return Some(d); }
+            self.import_waits(m, name, ns_type, &[]);
+            return None;
+        }
         self.lookup_in_module_vis(m, name, ns_type, &mut GlobQuery::default()).map(|x| x.0)
     }
 
@@ -6514,72 +6666,140 @@ impl Program {
         if !q.open.is_empty() {
             return self.lookup_in_module_pass(m, name, ns_type, q);
         }
+        let run = import_run_active() && q.collect.is_none() && !self.mods[m as usize].globs().is_empty();
+        if run {
+            let known = RUN_TABLES.with(|t| {
+                let t = t.borrow();
+                match t.glob_name(m, name, ns_type)? {
+                    GlobName::Absent => Some(None),
+                    GlobName::Final if !q.precise => t.root_answers.get(&(m, name, ns_type)).and_then(|v| self.memo_hit(v.0, &v.1)),
+                    _ => None,
+                }
+            });
+            if let Some(r) = known { return r; }
+        }
         // a converged answer of an earlier query: returned as it is (inserting it again would put
         // a duplicate node at the head of its chain on every repeated lookup -- MemoMap::insert
         // does not replace -- and the chains of the fixed bucket table grew without bound)
         let cacheable = self.imports_done && !q.precise && !import_run_active() && !self.mods[m as usize].globs().is_empty()
             && !self.mods[m as usize].values.contains_key(&name) && !self.mods[m as usize].types.contains_key(&name);
         if cacheable {
-            if let Some(r) = self.glob_cache.with(&(m, name, ns_type), memo_hit).flatten() {
+            if let Some(r) = self.glob_memo(m, name, ns_type) {
                 return r;
             }
         }
         // first found wins between globs, so an answer can change once more after it is
         // found; the passes are bounded by the cycle (each pass settles at least one more
         // module of it) -- the bound only guards against a non-converging glob graph
-        let (r, uses) = self.memo_lookup(|| q.resolve(|q| self.lookup_in_module_pass(m, name, ns_type, q)));
-        if cacheable && !quiet_lookups() {
+        let seen = provisional_vis();
+        let mut lookup = || self.memo_lookup(|| q.resolve(|q| self.lookup_in_module_pass(m, name, ns_type, q)));
+        // (only a program that waits for skipped modules notes misses)
+        let ((r, uses), misses) = if cacheable && !self.deferred_waits.is_empty() { keep_misses(lookup) } else { (lookup(), None) };
+        if run && !q.precise && provisional_vis() == seen {
+            RUN_TABLES.with(|t| {
+                let mut t = t.borrow_mut();
+                if matches!(t.glob_name(m, name, ns_type), Some(GlobName::Final)) { t.root_answers.insert((m, name, ns_type), (r, uses)); }
+            });
+        } else if cacheable && lookups_publish() {
             // (a final answer of the pass is there already)
-            memo_put(&self.glob_cache, (m, name, ns_type), (r, uses));
+            memo_put(&self.glob_cache, (m, name, ns_type), (r, uses, misses), |v| &v.1);
         }
         r
     }
 
-    fn lookup_in_module_pass(&self, m: u32, name: Sym, ns_type: bool, q: &mut GlobQuery) -> Option<(DefId, BindVis)> {
+    #[inline]
+    fn direct_binding(&self, m: u32, name: Sym, ns_type: bool, precise: bool) -> Option<(DefId, BindVis)> {
         let md = &self.mods[m as usize];
         let direct = if ns_type { md.types.get(&name) } else { md.values.get(&name) };
         if let Some(&d) = direct {
             if record_import_uses() && md.has_import_pub(&(name, ns_type)) && !record_import_use(|u| u.import.push((m, name, ns_type))) { self.import_used.lock().unwrap_or_else(|e| e.into_inner()).insert((m, name, ns_type)); }
-            return Some((d, if q.precise { self.precise_vis(m, name, ns_type, d) } else { self.binding_vis(m, name, ns_type, d) }));
+            return Some((d, if precise { self.precise_vis(m, name, ns_type, d) } else { self.binding_vis(m, name, ns_type, d) }));
         }
+        None
+    }
+
+    fn lookup_in_module_pass(&self, m: u32, name: Sym, ns_type: bool, q: &mut GlobQuery) -> Option<(DefId, BindVis)> {
+        let md = &self.mods[m as usize];
+        // (only a module with globs is memoized)
+        if md.globs().is_empty() {
+            let direct = self.direct_binding(m, name, ns_type, q.precise);
+            if direct.is_none() { self.import_waits(m, name, ns_type, &q.open); }
+            return direct;
+        }
+        // A memoized module has no direct binding and has left the stack in
+        // this pass. An open import can still shadow it along this route.
+        if let Some(&(r, tainted)) = q.memo.get(&m) {
+            if self.import_waits(m, name, ns_type, &q.open) { return None; }
+            if tainted { q.taints += 1; }
+            if let Some(u) = q.uses.get(&m) { self.replay_uses(u); }
+            return r;
+        }
+        if let Some(d) = self.direct_binding(m, name, ns_type, q.precise) { return Some(d); }
         if self.import_waits(m, name, ns_type, &q.open) {
             return None;
         }
-        if md.globs().is_empty() {
-            return None;
-        }
         if q.open.contains(&m) {
-            let given = q.prev.get(&m).copied().flatten();
+            let given = q.prev.get(&m).and_then(|r| r.0);
             q.hits.push((m, given));
+            meet_glob_cycle();
             return given;
         }
-        if let Some(r) = q.memo.get(&m) {
-            if q.tainted.contains(&m) { q.taints += 1; }
-            if let Some(u) = q.uses.get(&m) { replay_uses(u); }
-            return *r;
+        // a module whose globs are all resolved answers from the run's index of them
+        let run = import_run_active() && q.collect.is_none();
+        if run {
+            if let Some(r) = self.run_glob_answer(m, name, ns_type, q.precise) { return r; }
         }
         // through globs: converged answers of earlier queries (glob graphs are wide and deep)
         let cacheable = self.imports_done && !q.precise && !import_run_active();
         if cacheable {
-            if let Some(r) = self.glob_cache.with(&(m, name, ns_type), memo_hit).flatten() {
+            if let Some(r) = self.glob_memo(m, name, ns_type) {
                 return r;
             }
         }
-        let (hits, taints) = (q.hits.len(), q.taints);
+        let (hits, taints, seen, misses) = (q.hits.len(), q.taints, provisional_vis(), misses_noted());
         q.open.push(m);
         let (r, uses) = self.memo_lookup(|| self.lookup_in_module_globs(m, name, ns_type, q));
         q.open.pop();
-        q.memo.insert(m, r);
+        // (a visibility an open import may still change makes the answer provisional too; one that
+        // missed a name, or reads such an answer again, is left to a query of its own to cache: only
+        // that one keeps its misses)
+        let tainted = q.hits.len() != hits || q.taints != taints || provisional_vis() != seen || misses_noted() != misses;
+        q.memo.insert(m, (r, tainted));
         if let Some(u) = uses.as_deref().filter(|u| !u.is_empty()) { q.uses.insert(m, u.into()); }
         // an answer that read no module still being looked through (directly or through an
         // answer that did) is final: later lookups of the name through this module take it
         // instead of walking its globs again (a miss walks every module the globs reach)
-        if q.hits.len() != hits || q.taints != taints {
-            q.tainted.insert(m);
-        } else if cacheable && !quiet_lookups() {
-            memo_put(&self.glob_cache, (m, name, ns_type), (r, uses));
+        if !tainted && cacheable && lookups_publish() {
+            memo_put(&self.glob_cache, (m, name, ns_type), (r, uses, None), |v| &v.1);
+        } else if !tainted && run && !q.precise {
+            RUN_TABLES.with(|t| {
+                let mut t = t.borrow_mut();
+                if matches!(t.glob_name(m, name, ns_type), Some(GlobName::Final)) { t.glob_answers.insert((m, name, ns_type), (r, uses)); }
+            });
         }
         r
+    }
+
+    /// What this thread's import fixpoint run already knows module `m`'s globs give for `name`
+    /// (`m` itself does not bind it). A module looked through often is indexed once no glob it
+    /// reaches is open (`RunTables::index_settled`).
+    fn run_glob_answer(&self, m: u32, name: Sym, ns_type: bool, precise: bool) -> Option<Option<(DefId, BindVis)>> {
+        RUN_TABLES.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.modules.is_empty() { return None; }
+            if !t.glob_names.contains_key(&m) {
+                let open = t.open(self, m);
+                open.visits += 1;
+                if open.visits < open.index_at { return None; }
+                open.index_at = open.visits.saturating_mul(2);
+                if !t.index_settled(self, m) { return None; }
+            }
+            match t.glob_name(m, name, ns_type)? {
+                GlobName::Absent => Some(None),
+                GlobName::Final if !precise => t.glob_answers.get(&(m, name, ns_type)).and_then(|v| self.memo_hit(v.0, &v.1)),
+                _ => None,
+            }
+        })
     }
 
     /// Whether visibility `a` is wider than `b`.
@@ -6601,9 +6821,11 @@ impl Program {
         let collecting = q.collect == Some(m);
         if collecting { q.collected.clear(); }
         for &(g, gv) in md.globs() {
+            // (the item is looked up again anyway: no need to walk the rest of the cycle)
+            if met_glob_cycle() { return None; }
             let gd = self.def(g);
             let r = match gd.kind {
-                DefKind::Mod => self.lookup_in_module_vis(gd.sub, name, ns_type, q),
+                DefKind::Mod => self.lookup_in_module_pass(gd.sub, name, ns_type, q),
                 DefKind::Enum => self.lookup_in_container(g, name, ns_type).map(|d| (d, None)),
                 _ => None,
             };
@@ -6778,12 +7000,16 @@ impl Program {
         if !self.imports_done || !self.body_memos.load(std::sync::atomic::Ordering::Relaxed) || import_run_active() {
             return self.lookup_in_scope_uncached(module, name, ns_type);
         }
-        if let Some(r) = self.scope_cache.with(&(module, name, ns_type), memo_hit).flatten() {
+        if let Some(r) = self.scope_cache.with(&(module, name, ns_type), |v| self.memo_hit(v.0, &v.1)).flatten() {
             if r.is_none() { self.note_scope_miss(module, name); }
             return r;
         }
-        let (r, uses) = self.memo_lookup(|| self.lookup_in_scope_uncached(module, name, ns_type));
-        if !quiet_lookups() { memo_put(&self.scope_cache, (module, name, ns_type), (r, uses)); }
+        let misses = misses_noted();
+        let (r, uses) = self.memo_lookup(|| self.find_in_scope(module, name, ns_type));
+        // (an answer behind a miss is found again each time: `glob_cache` keeps what its globs gave)
+        if lookups_publish() && misses_noted() == misses { memo_put(&self.scope_cache, (module, name, ns_type), (r, uses), |v| &v.1); }
+        // (a hit notes this one too)
+        if r.is_none() { self.note_scope_miss(module, name); }
         r
     }
 
@@ -6809,6 +7035,46 @@ impl Program {
             memo_uses(&u.import[i..], &u.glob[g..], &u.ext[e..])
         });
         (r, Some(uses))
+    }
+
+    /// A memo hit: its answer, its import uses recorded. None: the answer holds no uses and they
+    /// are recorded now (look it up again).
+    fn memo_hit<T>(&self, answer: T, uses: &MemoUses) -> Option<T> {
+        if !record_import_uses() { return Some(answer); }
+        self.replay_uses(uses.as_deref()?);
+        Some(answer)
+    }
+
+    /// `glob_cache`'s answer for `name` in module `m` (`memo_hit`), the names its lookup missed noted.
+    #[inline]
+    fn glob_memo(&self, m: u32, name: Sym, ns_type: bool) -> Option<Option<(DefId, BindVis)>> {
+        self.glob_cache.with(&(m, name, ns_type), |(answer, uses, misses)| {
+            let answer = self.memo_hit(*answer, uses)?;
+            if let Some(misses) = misses { note_misses(misses); }
+            Some(answer)
+        }).flatten()
+    }
+
+    /// Records a memoized answer's import uses where a lookup's own would go: in this thread's
+    /// capture, without one in the program's sets (what the lookup that found the answer recorded
+    /// may have been dropped with its capture: an item `par_lookups` leaves to its caller).
+    fn replay_uses(&self, uses: &[MemoUse]) {
+        if uses.is_empty() { return; }
+        let captured = record_import_use(|u| for x in uses {
+            match *x {
+                MemoUse::Import(m, n, t) => u.import.push((m, n, t)),
+                MemoUse::Glob(m, g) => u.glob.push((m, g)),
+                MemoUse::Ext(c, n) => u.ext.push((c, n)),
+            }
+        });
+        if captured { return; }
+        for x in uses {
+            match *x {
+                MemoUse::Import(m, n, t) => { self.import_used.lock().unwrap_or_else(|e| e.into_inner()).insert((m, n, t)); }
+                MemoUse::Glob(m, g) => { self.glob_used.lock().unwrap_or_else(|e| e.into_inner()).insert((m, g)); }
+                MemoUse::Ext(c, n) => { self.extern_used.lock().unwrap_or_else(|e| e.into_inner()).insert((c, n)); }
+            }
+        }
     }
 
     /// A name a lookup did not find in module `m` may be in a module the Rust selection
@@ -6856,6 +7122,13 @@ impl Program {
     }
 
     fn lookup_in_scope_uncached(&self, module: u32, name: Sym, ns_type: bool) -> Option<DefId> {
+        let r = self.find_in_scope(module, name, ns_type);
+        if r.is_none() && !import_blocked() { self.note_scope_miss(module, name); }
+        r
+    }
+
+    /// The lexical lookup itself: that nothing has the name is the caller's to note.
+    fn find_in_scope(&self, module: u32, name: Sym, ns_type: bool) -> Option<DefId> {
         let mut m = module;
         loop {
             if let Some(d) = self.lookup_in_module(m, name, ns_type, &mut Vec::new()) {
@@ -6866,9 +7139,7 @@ impl Program {
                 None => break,
             }
         }
-        let r = self.lookup_in_scope_outside(module, name, ns_type);
-        if r.is_none() && !import_blocked() { self.note_scope_miss(module, name); }
-        r
+        self.lookup_in_scope_outside(module, name, ns_type)
     }
 
     /// The std prelude module (`prelude` of the prelude crate) and its per-edition modules
@@ -6920,11 +7191,7 @@ impl Program {
             }
         }
         if ns_type {
-            for i in 0..PRIMS.len() {
-                if self.syms.get(PRIMS[i].0) == Some(name) {
-                    return Some(self.prim_defs[i]);
-                }
-            }
+            return self.primitive(name).map(|(def, _)| def);
         }
         None
     }
@@ -7427,37 +7694,16 @@ pub enum MemoUse {
 /// a lookup while they are recorded does it again.
 pub type MemoUses = Option<Box<[MemoUse]>>;
 
-/// A memo hit: its answer, its import uses recorded for this thread's capture. None: the answer
-/// holds no uses and they are recorded now (look it up again). Without a capture the program's
-/// sets have them already: the lookup that found the answer put them there or in a body's
-/// capture, which the check merges into them.
-fn memo_hit<T: Copy>(v: &(T, MemoUses)) -> Option<T> {
-    if !record_import_uses() { return Some(v.0); }
-    replay_uses(v.1.as_deref()?);
-    Some(v.0)
-}
-
-/// A memoized answer's import uses, recorded for this thread's capture (without one the program's
-/// sets have them already: `memo_hit`).
-fn replay_uses(uses: &[MemoUse]) {
-    if uses.is_empty() { return; }
-    IMPORT_USE_SINK.with(|s| if let Some(u) = s.borrow_mut().as_mut() {
-        let _k = crate::zone_alloc::kept();
-        for x in uses {
-            match *x {
-                MemoUse::Import(m, n, t) => u.import.push((m, n, t)),
-                MemoUse::Glob(m, g) => u.glob.push((m, g)),
-                MemoUse::Ext(c, n) => u.ext.push((c, n)),
-            }
-        }
-    });
-}
+/// The (skipped module, name) pairs a memoized glob lookup missed on its way (in a visibility's
+/// path), each once, in order: every lookup that takes the answer notes them. None: it missed none,
+/// as nearly all (the list is boxed to keep their entries small).
+pub type MemoMisses = Option<Box<Vec<(u32, String)>>>;
 
 /// Puts a lookup's answer in its memo: the first answer stands (racing lookups of one name find
 /// the same), except one that holds no uses, which an answer with its uses replaces.
-fn memo_put<T: Clone>(map: &crate::conc::MemoMap<(u32, Sym, bool), (T, MemoUses)>, key: (u32, Sym, bool), v: (T, MemoUses)) {
-    let unrecorded = v.1.is_none();
-    map.put_unless(key, v, |old| unrecorded || old.1.is_some());
+fn memo_put<V: Clone>(map: &crate::conc::MemoMap<(u32, Sym, bool), V>, key: (u32, Sym, bool), v: V, uses: impl Fn(&V) -> &MemoUses) {
+    let unrecorded = uses(&v).is_none();
+    map.put_unless(key, v, |old| unrecorded || uses(old).is_some());
 }
 
 /// A lookup's import uses in their memo form: each once.
@@ -7524,11 +7770,19 @@ struct ImportRun {
 struct OpenImports {
     names: HashMap<Sym, Vec<u32>>,
     globs: Vec<u32>,
+    visited: bool,
+    walked: bool,
+    /// the lookups that went through the module's globs, and the count that tries to index them next
+    visits: u32,
+    index_at: u32,
 }
+
+/// Lookups through a module's globs before the names they reach are worth an index.
+const INDEX_VISITS: u32 = if cfg!(test) { 1 } else { 64 };
 
 impl OpenImports {
     fn new(p: &Program, m: u32) -> Self {
-        let mut open = Self::default();
+        let mut open = Self { index_at: INDEX_VISITS, ..Self::default() };
         for &j in p.imports_of_module.get(&m).map_or(&[][..], |v| &v[..]) {
             let im = &p.imports[j as usize];
             if im.done { continue; }
@@ -7537,21 +7791,170 @@ impl OpenImports {
         }
         open
     }
+
+    /// Whether a glob is still open. Done ones are dropped from the end of the list, each once.
+    fn glob_open(&mut self, p: &Program) -> bool {
+        while self.globs.last().is_some_and(|&j| p.imports[j as usize].done) { self.globs.pop(); }
+        !self.globs.is_empty()
+    }
 }
+
+const OPEN_NAME: u8 = 4;
 
 /// This thread's import fixpoint run's tables.
 #[derive(Default)]
 struct RunTables {
-    open: HashMap<u32, OpenImports>,
+    /// Full loads probe most modules repeatedly. Edits and individual import
+    /// stops only touch a small cone and must not allocate a program-wide index.
+    modules: Vec<Option<OpenImports>>,
+    sparse: HashMap<u32, OpenImports>,
+    walk: Vec<u32>,
+    /// Possible names through a repeatedly searched module's settled glob edges: its table in
+    /// `name_tables`. A module that only re-exports one other by glob shares that one's table.
+    glob_names: HashMap<u32, u32>,
+    name_tables: Vec<HashMap<Sym, u8>>,
+    /// Answers for `GlobName::Final` names: those that met no module still being looked through,
+    /// which hold on any route, and a query's converged ones, which hold for a query of that module.
+    glob_answers: HashMap<(u32, Sym, bool), (Option<(DefId, BindVis)>, MemoUses)>,
+    root_answers: HashMap<(u32, Sym, bool), (Option<(DefId, BindVis)>, MemoUses)>,
     vis: HashMap<u32, BindVis>,
     /// the open imports a lookup of the run waited on (FixRun::waited_on)
     waited_on: crate::fxhash::HashSet<u32>,
 }
 
+/// What an indexed module says of a name (`RunTables::glob_name`).
+enum GlobName {
+    /// nothing it reaches binds the name, or can in this run
+    Absent,
+    /// every binding of the name it reaches is made: a lookup's answer stands for the run
+    Final,
+    /// an import that was open when the module was indexed names it
+    Open,
+}
+
+impl RunTables {
+    /// The namespaces `name` may be bound in through indexed module `m`, and OPEN_NAME.
+    fn name_bits(&self, m: u32, name: Sym) -> Option<u8> {
+        let &table = self.glob_names.get(&m)?;
+        Some(self.name_tables[table as usize].get(&name).copied().unwrap_or(0))
+    }
+
+    /// None: module `m` is not indexed.
+    fn glob_name(&self, m: u32, name: Sym, ns_type: bool) -> Option<GlobName> {
+        let bits = self.name_bits(m, name)?;
+        Some(if bits & if ns_type { BOUND_TYPES } else { BOUND_VALUES } == 0 { GlobName::Absent }
+            else if bits & OPEN_NAME == 0 { GlobName::Final }
+            else { GlobName::Open })
+    }
+
+    /// Indexes module `m` unless a glob it reaches is still open (its edges may grow).
+    fn index_settled(&mut self, p: &Program, m: u32) -> bool {
+        let mut walk = std::mem::take(&mut self.walk);
+        self.open(p, m).visited = true;
+        walk.push(m);
+        let (mut next, mut settled) = (0, true);
+        while settled && next < walk.len() {
+            let m = walk[next];
+            next += 1;
+            settled = !self.open(p, m).glob_open(p);
+            for &(g, _) in p.mods[m as usize].globs() {
+                let gd = p.def(g);
+                if gd.kind != DefKind::Mod { continue; }
+                let imports = self.open(p, gd.sub);
+                if !imports.visited { imports.visited = true; walk.push(gd.sub); }
+            }
+        }
+        if settled { self.index_glob_names(p, m, &walk); }
+        for m in walk.drain(..) { self.open(p, m).visited = false; }
+        self.walk = walk;
+        settled
+    }
+
+    /// Import `i` is done: it makes no name wait any more (`OpenImports::glob_open` drops a glob).
+    fn close(&mut self, p: &Program, i: usize) {
+        let im = &p.imports[i];
+        let Some(bind) = im.bind.filter(|_| !im.glob) else { return };
+        let open = match self.modules.get_mut(im.module as usize) {
+            Some(slot) => slot.as_mut(),
+            None => self.sparse.get_mut(&im.module),
+        };
+        let Some(open) = open else { return };
+        if let Some(ids) = open.names.get_mut(&bind) {
+            while ids.last().is_some_and(|&j| p.imports[j as usize].done) { ids.pop(); }
+            if ids.is_empty() { open.names.remove(&bind); }
+        }
+    }
+
+    /// The module whose names are all module `m` gives: `m` binds nothing, can bind nothing in
+    /// this run, and has one glob, of a module.
+    fn only_glob(&mut self, p: &Program, m: u32) -> Option<u32> {
+        let md = &p.mods[m as usize];
+        let &[(g, _)] = md.globs() else { return None };
+        let gd = p.def(g);
+        let bare = gd.kind == DefKind::Mod && md.types.is_empty() && md.values.is_empty()
+            && !self.open(p, m).names.values().flatten().any(|&j| !p.imports[j as usize].done);
+        bare.then_some(gd.sub)
+    }
+
+    /// Only negative answers are definitive. Visibility, cycles and use recording
+    /// still go through the ordinary lookup. Singles can only bind their own name
+    /// and are included in both namespaces even while they are unresolved.
+    fn index_glob_names(&mut self, p: &Program, src: u32, walk: &[u32]) {
+        // (each wrapper on the way takes the table too; a cycle of them ends at an indexed one)
+        let (mut m, table) = (src, self.name_tables.len() as u32);
+        let shared = loop {
+            if let Some(&t) = self.glob_names.get(&m) { break t; }
+            self.glob_names.insert(m, table);
+            match self.only_glob(p, m) {
+                Some(next) => m = next,
+                None => break table,
+            }
+        };
+        if shared != table {
+            let mut m = src;
+            while self.glob_names.insert(m, shared) == Some(table) {
+                m = self.only_glob(p, m).expect("a wrapper on the way to the shared table");
+            }
+            return;
+        }
+        let mut names = HashMap::default();
+        for &m in walk {
+            let md = &p.mods[m as usize];
+            for (&name, _) in md.types.iter() { *names.entry(name).or_default() |= BOUND_TYPES; }
+            for (&name, _) in md.values.iter() { *names.entry(name).or_default() |= BOUND_VALUES; }
+            for (&name, ids) in &self.open(p, m).names {
+                if ids.iter().any(|&i| !p.imports[i as usize].done) {
+                    names.insert(name, BOUND_TYPES | BOUND_VALUES | OPEN_NAME);
+                }
+            }
+            for &(g, _) in md.globs() {
+                let gd = p.def(g);
+                if gd.kind == DefKind::Enum {
+                    for &v in &p.variants[gd.sub as usize] {
+                        *names.entry(p.def(v).name).or_default() |= BOUND_TYPES | BOUND_VALUES;
+                    }
+                }
+            }
+        }
+        self.name_tables.push(names);
+    }
+
+    fn open(&mut self, p: &Program, m: u32) -> &mut OpenImports {
+        match self.modules.get_mut(m as usize) {
+            Some(slot) => slot.get_or_insert_with(|| OpenImports::new(p, m)),
+            None => self.sparse.entry(m).or_insert_with(|| OpenImports::new(p, m)),
+        }
+    }
+}
+
 thread_local! {
     static IMPORT_RUN: std::cell::Cell<ImportRun> = const { std::cell::Cell::new(ImportRun { active: false, block: false, current: usize::MAX, blocked: false }) };
     static RUN_TABLES: std::cell::RefCell<RunTables> = std::cell::RefCell::new(RunTables::default());
+    /// Counts the `pub(in path)` visibilities read in an import run that an open import may still change.
+    static PROVISIONAL_VIS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
+
+fn provisional_vis() -> u32 { PROVISIONAL_VIS.with(|c| c.get()) }
 
 /// Whether a lookup of the import now being resolved waited on an open import.
 fn import_blocked() -> bool { IMPORT_RUN.with(|r| r.get().blocked) }
@@ -7620,7 +8023,68 @@ impl QuietLookups {
 impl Drop for QuietLookups {
     fn drop(&mut self) { QUIET_LOOKUPS.with(|q| q.set(q.get() - 1)); }
 }
-fn quiet_lookups() -> bool { QUIET_LOOKUPS.with(|q| q.get() != 0) }
+pub(crate) fn quiet_lookups() -> bool { QUIET_LOOKUPS.with(|q| q.get() != 0) }
+
+thread_local! {
+    /// Whether the item this thread looks up ahead of its turn (`look_ahead`) met a glob cycle;
+    /// None: the thread looks nothing up ahead.
+    static AHEAD_CYCLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What a module of a glob cycle binds depends on the module its first lookup entered the cycle
+/// at: that answer is cached and later lookups take it. Only lookups in source order may choose it.
+fn meet_glob_cycle() { AHEAD_CYCLE.with(|c| if c.get().is_some() { c.set(Some(true)); }) }
+
+/// Whether the item looked up ahead on this thread met a glob cycle: its answer is not taken.
+fn met_glob_cycle() -> bool { AHEAD_CYCLE.with(|c| c.get()) == Some(true) }
+
+/// Whether this thread's lookups may put their answers in the shared caches.
+fn lookups_publish() -> bool { !quiet_lookups() && !met_glob_cycle() }
+
+/// What an item's lookups noted on their thread: import uses, and names missed in skipped modules.
+#[derive(Default)]
+pub(crate) struct LookupNotes {
+    uses: ImportUses,
+    misses: Vec<(u32, String)>,
+}
+
+impl LookupNotes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uses.import.is_empty() && self.uses.glob.is_empty() && self.uses.ext.is_empty() && self.misses.is_empty()
+    }
+
+    /// Notes them on this thread, as if it had done the lookups itself.
+    pub(crate) fn note(mut self, prog: &Program) {
+        if !record_import_use(|u| u.append(std::mem::take(&mut self.uses))) { prog.add_import_uses(&self.uses); }
+        if !self.misses.is_empty() { note_misses(&self.misses); }
+    }
+}
+
+/// Runs `f`, which looks items up ahead of their turn and calls `ahead_notes` after each. This
+/// thread's own notes are set aside meanwhile and come back also when `f` unwinds. `quiet`: whether
+/// the lookups are no uses (`QuietLookups`), as they are on the thread whose items these are.
+pub(crate) fn look_ahead<R>(quiet: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(Vec<(u32, String)>, usize)>, Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AHEAD_CYCLE.with(|c| c.set(self.1));
+            if let Some(saved) = self.0.take() { missing_restore(saved); }
+        }
+    }
+    let _restore = Restore(Some(missing_save()), AHEAD_CYCLE.with(|c| c.replace(Some(false))));
+    let _quiet = quiet.then(QuietLookups::begin);
+    capture_import_uses(f).0
+}
+
+/// What the lookups since the last call noted; None when one of them met a glob cycle: the item
+/// must be looked up again at its turn, and nothing it noted counts.
+pub(crate) fn ahead_notes() -> Option<LookupNotes> {
+    let cycle = AHEAD_CYCLE.with(|c| c.replace(Some(false))) == Some(true);
+    let uses = IMPORT_USE_SINK.with(|s| s.borrow_mut().as_mut().map(std::mem::take)).unwrap_or_default();
+    let misses = take_missing();
+    (!cycle).then_some(LookupNotes { uses, misses })
+}
+
 pub fn set_record_import_uses(on: bool) {
     if !RECORD_IMPORT_USES.swap(on, std::sync::atomic::Ordering::Relaxed) && on { RECORD_STRETCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
@@ -7798,7 +8262,7 @@ impl ParseSnapshot {
             let _timing = crate::parse_work::time(1);
             old.part(&self.cfg);
         }
-        let verify = std::env::var("RELAX_PARSE_VERIFY").as_deref() == Ok("1");
+        let verify = crate::builtins::parse_verify();
         let full_src = verify.then(|| src.clone());
         let session = crate::parse_work::Session::new(self.reuse.clone());
         let mut v = self.parse_full(src)?;
@@ -7818,7 +8282,7 @@ impl ParseSnapshot {
             assert_eq!(v.pf.meta_origin, full.pf.meta_origin);
             assert_eq!(v.pf.pm_editions, full.pf.pm_editions);
             assert_eq!(v.idents, full.idents);
-            let defs = |v: &FileVersion| v.macros.iter().map(|d| format!("{:?}:{:?}:{}:{}:{:?}:{}:{:?}", d.name, d.krate, d.exported, d.builtin, d.def_file, d.def_pos, d.arms)).collect::<Vec<_>>();
+            let defs = |v: &FileVersion| v.macros.iter().map(|d| format!("{:?}:{:?}:{}:{}:{:?}:{}:{:?}", d.name, d.krate, d.exported, d.builtin, d.def_file, d.def_pos, crate::crate_image::encode(&d.rules))).collect::<Vec<_>>();
             assert_eq!(defs(&v), defs(&full));
             assert_eq!(v.blocks, full.blocks);
         }
@@ -7974,21 +8438,18 @@ fn ident_ranges(pf: &ParsedFile) -> Vec<(u32, u32)> {
     let mut seen: crate::fxhash::HashSet<&[u8]> = Default::default();
     let mut out = Vec::new();
     for t in pf.toks.iter() {
-        let (lo, hi) = match t.kind {
-            crate::lexer::T::Lifetime => (t.lo + 1, t.hi),
+        let (lo, bytes) = match t.kind {
+            crate::lexer::T::Lifetime => (t.lo + 1, pf.bytes(t.lo + 1, t.hi)),
             crate::lexer::T::Ident | crate::lexer::T::RawIdent => {
-                let b = pf.bytes(t.lo, t.hi);
-                if b.starts_with(b"r#") {
-                    (t.lo + 2, t.hi)
-                } else {
-                    (t.lo, t.hi)
+                let bytes = pf.bytes(t.lo, t.hi);
+                match bytes.strip_prefix(b"r#") {
+                    Some(name) => (t.lo + 2, name),
+                    None => (t.lo, bytes),
                 }
             }
             _ => continue,
         };
-        if seen.insert(pf.bytes(lo, hi)) {
-            out.push((lo, hi));
-        }
+        if seen.insert(bytes) { out.push((lo, t.hi)); }
     }
     out
 }
@@ -8008,6 +8469,17 @@ fn block_item_ids(ast: &Ast, items: &[ItemId], key: &mut Vec<u32>) {
     }
 }
 
+/// The blocks of an item's signature and its body, which can hold items.
+pub(crate) fn item_blocks(ast: &Ast, kind: &ItemKind, out: &mut Vec<BlockId>) {
+    blocks_in_item_signature(ast, kind, out);
+    match kind {
+        ItemKind::Fn(_, body, _) if let Some(b) = body.get() => out.push(b),
+        // `const _: () = { impl X { .. } };` (bitflags and friends put impls there)
+        ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => if let Some(e) = e.get() { blocks_in_expr(ast, e, out) },
+        _ => {}
+    }
+}
+
 /// cfg-strips every body block (like rustc before type checking: inactive `let` / expression
 /// statements are removed, active ones lose the wrapper) and indexes the blocks that hold items.
 fn body_blocks(pf: &mut ParsedFile, cfg: &CfgSet) -> BodyBlocks {
@@ -8019,15 +8491,7 @@ fn body_blocks(pf: &mut ParsedFile, cfg: &CfgSet) -> BodyBlocks {
             // a #[test] fn outside a test build is not compiled: the items and imports in its
             // body do not exist (rustc removes it before resolution)
             ItemKind::Fn(..) if !testing && crate::cfg::is_test(pf.src_view(), pf.ast.list(it.attrs)) => {}
-            ItemKind::Fn(_, body, _) if let Some(b) = body.get() => {
-                blocks_in_item_signature(&pf.ast, &it.kind, &mut roots);
-                roots.push(b)
-            }
-            ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => {
-                blocks_in_item_signature(&pf.ast, &it.kind, &mut roots);
-                if let Some(e) = e.get() { blocks_in_expr(&pf.ast, e, &mut roots) }
-            }
-            _ => blocks_in_item_signature(&pf.ast, &it.kind, &mut roots),
+            _ => item_blocks(&pf.ast, &it.kind, &mut roots),
         }
     }
     let ParsedFile { src, toks, ast, .. } = pf;
@@ -8249,9 +8713,8 @@ impl GlobQuery {
             self.memo.clear();
             self.uses.clear();
             self.hits.clear();
-            self.tainted.clear();
             let r = lookup(self);
-            let stale = self.hits.iter().any(|(x, given)| self.memo.get(x).is_some_and(|fin| fin != given));
+            let stale = self.hits.iter().any(|(x, given)| self.memo.get(x).is_some_and(|(fin, _)| fin != given));
             if !stale || pass > self.prev.len() + 1 { return r; }
             self.prev = std::mem::take(&mut self.memo);
         }
@@ -8263,19 +8726,19 @@ impl GlobQuery {
 struct GlobQuery {
     /// bindings carry their written visibility (`pub(crate)`, `pub(super)`, ..) -- privacy checks
     precise: bool,
-    memo: HashMap<u32, Option<(DefId, BindVis)>>,
+    /// The answer and whether it read a module still on the stack or missed a name, directly
+    /// or through a previous answer. Such answers cannot enter the shared cache.
+    memo: HashMap<u32, (Option<(DefId, BindVis)>, bool)>,
     /// the import uses each of `memo`'s answers went through: a second read of an answer records
     /// them too, so the uses a lookup through it keeps (`glob_cache`) are all its own, whatever
     /// the walk read before
     uses: HashMap<u32, Box<[MemoUse]>>,
     /// the previous pass's answers (what a module still being looked through answers)
-    prev: HashMap<u32, Option<(DefId, BindVis)>>,
+    prev: HashMap<u32, (Option<(DefId, BindVis)>, bool)>,
     open: Vec<u32>,
     /// (module still being looked through, the answer it gave)
     hits: Vec<(u32, Option<(DefId, BindVis)>)>,
-    /// modules of this pass whose answer read a module still being looked through (not final),
-    /// and how often such an answer was read
-    tainted: crate::fxhash::HashSet<u32>,
+    /// Reads of a memo entry that depended on an open module or missed a name.
     taints: usize,
     /// a module whose globs' answers are kept, each glob's (`collected`, of the last pass): what
     /// they give the module within its own lookup (privacy.rs `glob_ambiguity_in`)
@@ -8317,9 +8780,47 @@ thread_local! {
     static MISSING_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
+thread_local! {
+    /// The misses noted on this thread, also those MISSING had already.
+    static MISSES_NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn misses_noted() -> u64 { MISSES_NOTED.with(|n| n.get()) }
+
+thread_local! {
+    /// The misses noted since the innermost `keep_misses` of this thread began, each once.
+    static KEPT_MISSES: std::cell::RefCell<MemoMisses> = const { std::cell::RefCell::new(None) };
+    static KEEPING_MISSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` and returns the misses noted meanwhile, also those this thread had noted before.
+fn keep_misses<R>(f: impl FnOnce() -> R) -> (R, MemoMisses) {
+    /// The enclosing lookup's misses, put back on return and on unwind.
+    struct Restore(MemoMisses, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            swap_kept_misses(self.0.take());
+            KEEPING_MISSES.with(|k| k.set(self.1));
+        }
+    }
+    let mut outer = Restore(swap_kept_misses(None), KEEPING_MISSES.with(|k| k.replace(true)));
+    let r = f();
+    let kept = swap_kept_misses(None);
+    if let (true, Some(kept)) = (outer.1, &kept) { for (w, name) in &**kept { keep_miss(&mut outer.0, *w, name); } }
+    (r, kept)
+}
+
+/// (try_with: see `note_missing`)
+fn swap_kept_misses(kept: MemoMisses) -> MemoMisses { KEPT_MISSES.try_with(|k| k.replace(kept)).unwrap_or_default() }
+
+fn keep_miss(kept: &mut MemoMisses, w: u32, name: &str) {
+    if !kept.as_ref().is_some_and(|k| k.iter().any(|(x, n)| *x == w && n == name)) { kept.get_or_insert_default().push((w, name.to_owned())); }
+}
+
 fn bump_missing_gen() { let _ = MISSING_GEN.try_with(|g| g.set(g.get() + 1)); }
 
 fn push_missing(m: &mut Vec<(u32, String)>, w: u32, name: &str) {
+    MISSES_NOTED.with(|n| n.set(n.get() + 1));
+    if KEEPING_MISSES.with(|k| k.get()) { let _ = KEPT_MISSES.try_with(|k| keep_miss(&mut k.borrow_mut(), w, name)); }
     let from = MISSING_FROM.try_with(|f| f.get()).unwrap_or(0).min(m.len());
     let gen = MISSING_GEN.try_with(|g| g.get()).unwrap_or(0);
     let pushed = MISSING_SEEN.try_with(|seen| {
@@ -8421,6 +8922,58 @@ mod symbol_storage_tests {
     use std::sync::{Barrier, OnceLock};
 
     #[test]
+    fn primitive_symbols_match_their_declarations() {
+        let mut p = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        for (name, prim) in PRIMS {
+            let sym = p.syms.get(name).unwrap();
+            let (def, kind) = p.primitive(sym).unwrap();
+            assert_eq!(kind, prim);
+            assert_eq!(p.def(def).name, sym);
+            assert_eq!(p.def(def).kind, DefKind::Prim(prim));
+        }
+        let next = p.syms.intern("user_type");
+        for name in [p.syms.get("std").unwrap(), next, p.syms.intern_late("late"), Sym::MAX] {
+            assert!(p.primitive(name).is_none());
+        }
+    }
+
+    #[test]
+    fn same_bytes_sees_every_length_and_position() {
+        let text: Vec<u8> = (0..41).map(|i| i * 5 + 1).collect();
+        for n in 0..text.len() {
+            // (offset by one: the words are read unaligned)
+            let (a, mut b) = (&text[1..][..n], text[1..][..n].to_vec());
+            assert!(same_bytes(a, &b));
+            assert!(!same_bytes(a, &text[..n + 1]) && !same_bytes(&text[..n + 1], a));
+            for i in 0..n {
+                b[i] ^= 0x80;
+                assert!(!same_bytes(a, &b), "length {n}, byte {i}");
+                b[i] ^= 0x80;
+            }
+        }
+    }
+
+    /// Ids are first-use order through growth, whatever the table finds on the way: names that
+    /// share a home slot and tag, and names that share a full hash.
+    #[test]
+    fn interner_ids_match_a_plain_map() {
+        let mut names: Vec<String> = ["", "\0", "\0\0", "a", "abc", "abcd", "abcdefg", "abcdefgh", "abcdefghi",
+            "abcdefghijklmnop", "abcdefghijklmnopq", "λ", "λ界"].map(String::from).to_vec();
+        for i in 0..20_000 {
+            names.push(format!("{}{i}", ["", "n", "field_", "a_much_longer_identifier_name_"][i % 4]));
+        }
+        names.push("long".repeat(5_000));
+        let (mut syms, mut want) = (Interner::default(), std::collections::HashMap::new());
+        for name in names.iter().chain(names.iter().rev()) {
+            let next = want.len() as Sym;
+            let id = *want.entry(name.as_str()).or_insert(next);
+            assert_eq!((syms.intern(name), syms.intern_bytes(name.as_bytes()), syms.get(name)), (id, id, Some(id)));
+        }
+        assert_eq!(syms.len(), want.len());
+        for (name, id) in want { assert_eq!(syms.str(id), name); }
+    }
+
+    #[test]
     fn interner_flat_roundtrip_and_zero_copy_image() {
         // The store normally owns aligned bytes for the lifetime of a Reader.
         static IMAGES: [OnceLock<Vec<u64>>; 4] = [const { OnceLock::new() }; 4];
@@ -8455,6 +9008,7 @@ mod symbol_storage_tests {
             assert_eq!(back.len(), n);
             for (i, name) in names[..n].iter().enumerate() {
                 assert_eq!((back.get(name), back.str(i as Sym)), (Some(i as Sym), name.as_str()));
+                assert_eq!(back.intern_bytes(name.as_bytes()), i as Sym);
             }
             assert_eq!(back.get("suffix"), None);
             if n == names.len() {
@@ -8464,6 +9018,8 @@ mod symbol_storage_tests {
                 assert_eq!(back.intern("λ界"), 2);
                 assert_eq!(back.intern("suffix"), n as Sym);
                 let merged = restore(&back, 3);
+                assert_eq!(back.intern_bytes(&[0xff]), back.intern("?"));
+                assert_eq!(back.intern_bytes("界λ".as_bytes()), back.intern("界λ"));
                 for (i, name) in names.iter().map(String::as_str).chain(["suffix"]).enumerate() {
                     assert_eq!((merged.get(name), merged.str(i as Sym)), (Some(i as Sym), name));
                 }
@@ -8625,6 +9181,40 @@ mod missing_tests {
         assert_eq!(missing_since(mark), vec![(3, "Foo".to_string())]);
         assert_eq!(take_missing().len(), 2);
     }
+
+    /// Items looked up ahead on a thread that has notes of its own (a refused pool task runs on the
+    /// thread waiting for it) leave those as they were, also when they unwind.
+    #[test]
+    fn looking_ahead_leaves_the_threads_own_notes() {
+        let _ = take_missing();
+        note_missing(&[1], "Early");
+        let mark = missing_mark();
+        note_missing(&[3], "Foo");
+        let own = (0, "Own".to_string());
+        let ((), uses) = capture_import_uses(|| {
+            record_import_use(|u| u.glob.push((0, DefId(0))));
+            look_ahead(false, || {
+                assert!(missing_since(0).is_empty());
+                note_missing(&[3], "Foo");
+                record_import_use(|u| u.glob.push((7, DefId(7))));
+                let notes = ahead_notes().unwrap();
+                assert_eq!((notes.uses.glob, notes.misses), (vec![(7, DefId(7))], vec![(3, "Foo".to_string())]));
+                meet_glob_cycle();
+                assert!(!lookups_publish() && ahead_notes().is_none() && lookups_publish());
+            });
+            let panic = std::panic::catch_unwind(|| look_ahead(true, || {
+                note_missing(&[own.0], &own.1);
+                record_import_use(|u| u.glob.push((8, DefId(8))));
+                meet_glob_cycle();
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            assert!(panic.is_err() && !quiet_lookups() && lookups_publish());
+        });
+        assert_eq!(uses.glob, [(0, DefId(0))]);
+        note_missing(&[3], "Foo");
+        assert_eq!(missing_since(mark), [(3, "Foo".to_string())]);
+        assert_eq!(take_missing().len(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -8694,6 +9284,67 @@ mod deferred_load_tests {
         assert!(pf.part.get().is_none(), "required method ranges opened the lazy part");
         assert!(prog.fn_body(file, lazy_fn).unwrap().is_some());
         assert!(pf.part.get().is_some(), "demanding a skipped body opens the lazy part");
+    }
+
+    /// A file parsed ahead keeps its parse when a crate it does not import from binds another name
+    /// as `derive`, and is parsed again when its glob import reaches such a binding.
+    #[test]
+    fn a_later_rename_to_derive_ends_only_the_parses_that_see_it() {
+        // (a process of its own: any other test's load replaces the registered proc macros)
+        const CHILD: &str = "RELAX_TEST_DERIVE_RENAME";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "program::deferred_load_tests::a_later_rename_to_derive_ends_only_the_parses_that_see_it", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        use crate::macro_reg::{Entry, Kind, Reg, UnitInfo, REG};
+        use crate::macros::{CrateMods, MacroScope, MacroTable, UseItem, UseVis};
+        let unit = UnitInfo { name: "pm".into(), src_path: "pm.rs".into(), edition: 2021, features: Vec::new(), deps: Vec::new(),
+            proc_macro: true, harness: false, registry: false, cfgs: Vec::new(), env: Vec::new() };
+        let remake = Entry { unit: 0, fname: "remake".into(), kind: Kind::Attr };
+        REG.with(|r| *r.borrow_mut() = Some(Reg { units: vec![unit], macros: vec![("remake".into(), remake)], ..Default::default() }));
+
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let mut prog = Program::new(&sess);
+        prog.preload(Vec::new());
+        // `name`, with its dependency and, if `bind`, `pub use pm::remake as <bind>`.
+        let add = |table: &mut Arc<MacroTable>, name: &str, dep: &str, bind: Option<&str>| {
+            let uses = bind.map(|b| UseItem { module: name.into(), path: vec!["pm".into(), "remake".into()], bind: Some(b.into()), vis: UseVis::Pub });
+            Arc::make_mut(table).add_crate(name.into(), Arc::new(CrateMods {
+                root: name.into(), src: format!("{name}.rs"), mods: [name.to_string()].into_iter().collect(),
+                externs: [(dep.to_string(), dep.to_string())].into_iter().collect(),
+                renames: bind.map(str::to_string).into_iter().collect(),
+                uses: Arc::new([(name.to_string(), uses.into_iter().collect())].into_iter().collect()), ..Default::default()
+            }));
+        };
+        let parse = |src: &str, scope: MacroScope| {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("app", "app.rs", "app", &cfg));
+            let (pf, used) = crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "app", Some(ctx), false).unwrap();
+            (pf.ast.items.iter().any(|it| matches!(it.kind, ItemKind::Struct(..))), used.unwrap())
+        };
+        let mut before = prog.macros.clone();
+        add(&mut before, "app", "dep", None);
+        let glob = "use dep::*; #[derive(Clone)] pub struct A;";
+        let (_, used) = parse(glob, MacroScope::ahead(before.clone()));
+        let holds = |table: &Arc<MacroTable>| used.replays(table, "app", "app.rs") && used.asks_hold(table, "app", "app.rs", &mut Default::default());
+
+        let mut unrelated = before.clone();
+        add(&mut unrelated, "pm", "std", None);
+        add(&mut unrelated, "other", "pm", Some("derive"));
+        add(&mut unrelated, "dep", "pm", Some("rebuild"));
+        assert!(unrelated.renames.contains("derive") && holds(&unrelated));
+
+        let mut seen = unrelated.clone();
+        add(&mut seen, "dep", "pm", Some("derive"));
+        assert!(!holds(&seen), "`use dep::*` now reaches an attribute macro named `derive`");
+
+        // By name it replaces the item (here with the error that no host runs it). Through a glob
+        // rustc calls it ambiguous with the prelude's, and the built-in stays.
+        assert!(!parse("use dep::derive; #[derive(Clone)] pub struct A;", MacroScope::new(seen.clone())).0);
+        assert!(parse(glob, MacroScope::new(seen)).0);
     }
 
     #[test]
@@ -8830,6 +9481,9 @@ mod deferred_load_tests {
             pub mod fallback2 { pub mod shade { pub struct Lamp; } }
             pub mod shadow { pub use crate::fallback2::*; pub use crate::late::shade; }
             pub mod through { pub use crate::shadow::shade::Lamp; }
+            // `Shy` is the crate's until `late` loads, then `tight`'s own
+            pub mod shy { pub(in crate::pending_glob::tight) struct Shy; }
+            pub mod sees { pub use crate::shy::*; }
             pub fn main() {}
         "#,
         )
@@ -8842,7 +9496,7 @@ mod deferred_load_tests {
             pub trait Added {}
             pub trait Shared {}
             pub use crate::other::Next;
-            pub mod inner { pub struct Thing; pub use crate::other::After; }
+            pub mod inner { pub struct Thing; pub use crate::other::After; pub mod tight {} }
             pub mod shade { pub struct Lamp; }
             #[path = "load_nested.rs"] pub mod nested;
         "#,
@@ -8893,6 +9547,8 @@ mod deferred_load_tests {
             assert!(misses("load_test::renamed", "Hit").is_empty());
             assert!(misses("load_test::renamed", "Alias").contains(&(late, String::new())));
             assert!(misses("load_test::pending_glob", "Thing").contains(&(late, "Thing".into())));
+            let sees = |p: &Program| p.lookup_in_module(module(p, "load_test::sees"), p.syms.get("Shy").unwrap(), true, &mut Vec::new()).is_some();
+            assert!(sees(&incremental) && !sees(&eager));
             // Restored collected images have waits/import indexes, but no derived
             // reverse graph. Exercise that one-time reconstruction as well.
             if prelude {

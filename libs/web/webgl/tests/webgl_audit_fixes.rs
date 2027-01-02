@@ -899,6 +899,94 @@ fn webgl_buffers_survive_only_while_reachable() {
 }
 
 #[test]
+fn bound_and_attached_objects_keep_their_wrappers_through_a_collection() {
+    let mut h = Gl::new(true);
+    h.eval(r#"
+        const tag = (o, name) => { o.tag = name; return o; };
+        (() => {
+            const buffer = name => tag(gl.createBuffer(), name);
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer("default attrib"));
+            gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffer("default index"));
+            gl.bindVertexArray(tag(gl.createVertexArray(), "vao"));
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer("vao attrib"));
+            gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffer("vao index"));
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+            gl.bindBufferBase(gl.UNIFORM_BUFFER, 2, buffer("uniform"));
+            gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tag(gl.createTransformFeedback(), "feedback"));
+            gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, buffer("captured"));
+            gl.bindTexture(gl.TEXTURE_2D, tag(gl.createTexture(), "texture"));
+            gl.bindSampler(0, tag(gl.createSampler(), "sampler"));
+            gl.bindRenderbuffer(gl.RENDERBUFFER, tag(gl.createRenderbuffer(), "renderbuffer"));
+            gl.bindFramebuffer(gl.FRAMEBUFFER, tag(gl.createFramebuffer(), "framebuffer"));
+            gl.beginQuery(gl.ANY_SAMPLES_PASSED, tag(gl.createQuery(), "query"));
+            gl.getAttachedShaders(tag(link(), "program")).forEach(s => tag(s, "shader"));
+        })();
+    "#);
+    h.js.collect_garbage(Some(&mut h.host));
+    assert_eq!(h.eval(r#"
+        const attrib = () => gl.getVertexAttrib(1, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        const get = name => gl.getParameter(gl[name]);
+        const found = [get("VERTEX_ARRAY_BINDING"), attrib(), get("ELEMENT_ARRAY_BUFFER_BINDING"),
+            gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 2), get("TRANSFORM_FEEDBACK_BINDING"),
+            gl.getIndexedParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING, 1), get("TEXTURE_BINDING_2D"),
+            get("SAMPLER_BINDING"), get("RENDERBUFFER_BINDING"), get("FRAMEBUFFER_BINDING"),
+            gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY), get("CURRENT_PROGRAM"),
+            ...gl.getAttachedShaders(get("CURRENT_PROGRAM"))];
+        gl.bindVertexArray(null);
+        found.push(attrib(), get("ELEMENT_ARRAY_BUFFER_BINDING"));
+        found.map(o => o.tag).join(",")
+    "#), "vao,vao attrib,vao index,uniform,feedback,captured,texture,sampler,renderbuffer,framebuffer,query,program,\
+          shader,shader,default attrib,default index");
+}
+
+#[test]
+fn an_ended_object_never_names_the_one_made_after_it() {
+    let mut h = Gl::new(true);
+    assert_eq!(h.eval(r#"
+        const kinds = ["VertexArray", "Sampler", "TransformFeedback", "Shader", "Program"];
+        const make = kind => gl["create" + kind](kind === "Shader" ? gl.VERTEX_SHADER : undefined);
+        for (const kind of kinds) {
+            const old = make(kind);
+            gl["delete" + kind](old);
+            const fresh = make(kind);
+            if (kind === "VertexArray") gl.bindVertexArray(fresh);
+            if (kind === "TransformFeedback") gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, fresh);
+            errs.push(gl["is" + kind](old), gl["is" + kind](fresh));
+            gl["delete" + kind](old);
+            errs.push(gl["is" + kind](fresh), gl.getError());
+        }
+        const program = gl.createProgram();
+        const shader = gl.createShader(gl.VERTEX_SHADER);
+        gl.deleteShader(shader);
+        gl.createShader(gl.VERTEX_SHADER);
+        gl.attachShader(program, shader);
+        errs.push(gl.getError() === gl.INVALID_VALUE);
+        errs.join(",")
+    "#), format!("{}true", "false,true,true,0,".repeat(5)));
+}
+
+#[test]
+fn uniform_locations_outlive_the_ones_a_page_drops() {
+    let mut h = Gl::new(true);
+    h.backend.set_next_webgl_reflection(Ok(WebGlProgramReflection {
+        uniforms: vec![WebGlActiveUniform {
+            name: "k".into(), location: 0, var_type: GpuShaderVarType::Float, size: 1,
+            byte_offset: 0, array_stride: 0, matrix_stride: 0, block_index: -1, sampler_slot: None,
+        }],
+        default_uniform_block_bytes: 16,
+        ..Default::default()
+    }));
+    h.eval("const p = link(); const kept = gl.getUniformLocation(p, 'k'); gl.uniform1f(kept, 3);
+        for (let i = 0; i < 100; ++i) gl.getUniformLocation(p, 'k');");
+    h.js.collect_garbage(Some(&mut h.host));
+    assert_eq!(h.eval("const later = gl.getUniformLocation(p, 'k'); gl.uniform1f(later, 5);
+        const seen = gl.getUniform(p, kept); gl.uniform1f(kept, 7);
+        [seen, gl.getUniform(p, later), gl.getError()].join(',')"), "5,7,0");
+}
+
+#[test]
 fn indexed_draw_buffer_state_and_webidl_properties() {
     let mut h = Gl::new(true);
     assert_eq!(h.eval(r#"

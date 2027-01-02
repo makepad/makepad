@@ -12,10 +12,10 @@ pub fn ignore_borrow(place: &Place, tcx: &Tcx, body: &Body, state: &LocalsStateA
         }
     }
     // Only a Deref can make the borrow ignorable (O(1) flag test).
-    if !body.projs.is_indirect(place.proj) {
+    if !body.arena.projs.is_indirect(place.proj) {
         return false;
     }
-    let elems = body.projs.elems(place.proj);
+    let elems = body.arena.projs.elems(place.proj);
     for (i, elem) in elems.iter().enumerate() {
         if *elem == PlaceElem::Deref {
             let ty = elems[..i]

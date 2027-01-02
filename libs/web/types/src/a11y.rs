@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::geom::{Point, Rect, Size};
+use makepad_compact_str::CompactStr;
 use std::fmt;
 
 /// Semantic role aligned with WAI-ARIA 1.2 + HTML-AAM, mapping cleanly to `makepad_a11y::Role`.
@@ -288,8 +289,8 @@ pub struct WebA11yFilter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebA11yOptionSummary {
-    pub value: String,
-    pub label: String,
+    pub value: CompactStr,
+    pub label: CompactStr,
     pub selected: bool,
     pub disabled: bool,
 }
@@ -302,13 +303,13 @@ pub struct WebA11yNode {
     pub parent_key: Option<u64>,
     pub depth: u16,
     pub role: WebA11yRole,
-    pub tag: String,
-    pub input_type: String,
-    pub name: String,
-    pub description: String,
-    pub value: String,
-    pub placeholder: String,
-    pub href: String,
+    pub tag: CompactStr,
+    pub input_type: CompactStr,
+    pub name: CompactStr,
+    pub description: CompactStr,
+    pub value: CompactStr,
+    pub placeholder: CompactStr,
+    pub href: CompactStr,
     pub states: WebA11yStates,
     pub toggle: WebA11yToggle,
     pub live: WebA11yLive,
@@ -344,15 +345,15 @@ impl fmt::Display for AiPermissionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiPermissionPrompt {
     pub prompt_id: u64,
-    pub origin: String,
+    pub origin: CompactStr,
     pub kind: AiPermissionKind,
     pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiSecurityNotice {
-    CaptchaDetected { kind: String, container_ref: Option<WebA11yRef>, message: String },
-    PermissionPromptPending { prompt_id: u64, kind: AiPermissionKind, origin: String },
+    CaptchaDetected { kind: CompactStr, container_ref: Option<WebA11yRef>, message: String },
+    PermissionPromptPending { prompt_id: u64, kind: AiPermissionKind, origin: CompactStr },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,8 +395,8 @@ pub struct WebA11yNodeDelta {
     pub stable_key: u64,
     pub ref_id: Option<WebA11yRef>,
     pub role: WebA11yRole,
-    pub name: String,
-    pub changed_fields: Vec<(String, String, String)>,
+    pub name: CompactStr,
+    pub changed_fields: Vec<(CompactStr, CompactStr, CompactStr)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,7 +404,7 @@ pub struct WebA11yRemoved {
     pub stable_key: u64,
     pub ref_id: Option<WebA11yRef>,
     pub role: WebA11yRole,
-    pub name: String,
+    pub name: CompactStr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -483,7 +484,7 @@ pub struct AiGrantTarget {
     pub node: u32,
     pub node_gen: u32,
     pub role: WebA11yRole,
-    pub name: String,
+    pub name: CompactStr,
     /// Where a link, a submit button or the option to pick leads: an address, or the option.
     pub leads_to: String,
     /// A password field.
@@ -513,7 +514,7 @@ pub enum AiActionError {
     InvalidLocator { detail: String },
     InvalidArgument { detail: String },
     CaptchaDetected { kind: String, message: String },
-    PermissionRequiresHuman { kind: AiPermissionKind, origin: String },
+    PermissionRequiresHuman { kind: AiPermissionKind, origin: CompactStr },
     NavigationDisallowed { url: String, reason: String },
     UnsupportedEngine { detail: String },
     /// The action would reach something other than what was authorized.
@@ -641,11 +642,11 @@ pub struct AiSettleReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiNetworkEntry {
     pub id: u64,
-    pub method: String,
+    pub method: CompactStr,
     pub url: String,
-    pub resource_kind: String,
+    pub resource_kind: CompactStr,
     pub status: Option<u16>,
-    pub mime: String,
+    pub mime: CompactStr,
     pub bytes: usize,
     pub duration_ms: u64,
     pub error: Option<String>,

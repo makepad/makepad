@@ -2,6 +2,8 @@
 //! rustc_mir_transform/src/patch.rs:12,38,213,238,271.
 use crate::mir::*;
 
+/// New nodes go straight into the body's arena, which is append-only here: nothing names them before
+/// `apply`, so a patch that is dropped leaves the body's meaning as it was.
 pub(crate) struct MirPatch {
     old_blocks: usize,
     old_locals: usize,
@@ -11,9 +13,7 @@ pub(crate) struct MirPatch {
     statements: Vec<(Location, StatementKind)>,
     terms: Vec<Option<TerminatorKind>>,
     exits: Vec<(UnwindAction, BasicBlock)>,
-    /// The body's projection table, extended by the patch's places; replaces the body's on
-    /// `apply`. Every id of the body stays valid in it (the table is append-only).
-    pub projs: ProjTable,
+    call_targets: Vec<(CallId, BasicBlock)>,
 }
 impl MirPatch {
     pub fn new(body: &Body) -> Self {
@@ -30,16 +30,16 @@ impl MirPatch {
         }
         Self { old_blocks: body.basic_blocks.len(), old_locals: body.local_decls.len(),
             blocks: Vec::new(), locals: Vec::new(), statements: Vec::new(), terms: vec![None; body.basic_blocks.len()], exits,
-            projs: body.projs.clone() }
+            call_targets: Vec::new() }
     }
     pub fn temp(&mut self, ty: TyId, source_info: SourceInfo) -> Local {
         let local = Local((self.old_locals + self.locals.len()) as u32);
         self.locals.push((ty, source_info));
         local
     }
-    pub fn local_ty(&self, body: &Body, local: Local) -> TyId {
+    pub fn local_ty(&self, decls: &LocalDecls, local: Local) -> TyId {
         let i = local.0 as usize;
-        if i < self.old_locals { body.local_decls.ty_at(i) } else { self.locals[i - self.old_locals].0 }
+        if i < self.old_locals { decls.ty_at(i) } else { self.locals[i - self.old_locals].0 }
     }
     pub fn block(&mut self, source_info: SourceInfo, is_cleanup: bool, statements: Vec<Statement>, kind: TerminatorKind) -> BasicBlock {
         let bb = BasicBlock((self.old_blocks + self.blocks.len()) as u32);
@@ -65,13 +65,19 @@ impl MirPatch {
         assert!(slot.is_none(), "terminator patched twice");
         *slot = Some(kind);
     }
+    /// Makes one of the body's calls return to `target`.
+    pub fn call_target(&mut self, call: CallId, target: BasicBlock) { self.call_targets.push((call, target)); }
     /// Insertions at the same original location retain their insertion order.
     pub fn statement(&mut self, loc: Location, kind: StatementKind) { self.statements.push((loc, kind)); }
+    /// Inserts `place = value` as `statement` does.
+    pub fn assign(&mut self, arena: &mut MirArena, loc: Location, place: Place, value: Rvalue) {
+        let kind = arena.assign(place, value);
+        self.statement(loc, kind);
+    }
     pub fn apply(self, body: &mut Body) {
         assert_eq!(body.basic_blocks.len(), self.old_blocks);
         assert_eq!(body.local_decls.len(), self.old_locals);
-        assert!(self.projs.num_projections() >= body.projs.num_projections(), "patch projections must extend the body's");
-        body.projs = self.projs;
+        for (call, target) in self.call_targets { body.arena[call].target = Some(target); }
         body.basic_blocks.extend(self.blocks);
         body.local_decls.reserve(self.locals.len());
         for (ty, source_info) in self.locals {

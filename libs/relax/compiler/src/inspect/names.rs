@@ -39,6 +39,15 @@ pub fn plain_name(n: &str) -> String {
     }
 }
 
+/// [`plain_name`] of a compiled function: a glue fn is one per type, so its type stays, and a
+/// closure is named by the fn it is in (`f::{closure#1}`; `f::{closure}` where the ordinal is unknown).
+pub fn hot_name(n: &str) -> String {
+    if n.starts_with("glue") && n.ends_with('>') { return n.to_string(); }
+    let owner = n.trim_start_matches("{closure} in ");
+    let name = plain_name(owner);
+    if owner.len() == n.len() { name } else { name + "::{closure}" }
+}
+
 /// `T as Trait` (an ` as ` outside nested angle brackets): a qualified path's inside, not a list
 /// of generic arguments.
 fn top_level_as(inner: &str) -> bool {

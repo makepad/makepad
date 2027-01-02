@@ -22,7 +22,7 @@ fn check_soa(dom: &Dom, what: &str) {
         let atom = dom.soa.tag_atoms[i];
         match slot {
             Some(Node { data: NodeData::Element(e), .. }) => {
-                assert_eq!(dom.resolve_atom(atom), e.tag, "{what}: slot {i} tag atom")
+                assert_eq!(e.tag, dom.resolve_atom(atom), "{what}: slot {i} tag atom")
             }
             Some(_) => assert_eq!(atom, AtomId::NONE, "{what}: slot {i} is no element"),
             None => assert_eq!((atom, dom.soa.dirty_bits[i]), (AtomId::NONE, 0), "{what}: free slot {i}"),
@@ -181,8 +181,8 @@ fn dom_element_snapshot_captures_pre_mutation_state_past_128_nodes() {
         assert_eq!(s.classes, ["item".to_string(), format!("c{i}")], "old classes of {i}");
         let pseudo = if i % 3 == 0 { PseudoState::VISITED } else { PseudoState::default() };
         assert_eq!(s.pseudo, pseudo, "old pseudo state of {i}");
-        let attrs = [("class", Some(format!("item c{i}"))), ("id", Some(format!("e{i}"))), ("data-k", Some(format!("v{i}"))), ("data-new", None)];
-        let attrs: Vec<_> = attrs.into_iter().map(|(n, v)| (AttrNamespace::None, n.to_string(), v)).collect();
+        let attrs = [("class", Some(format!("item c{i}").into())), ("id", Some(format!("e{i}").into())), ("data-k", Some(format!("v{i}").into())), ("data-new", None)];
+        let attrs: Vec<_> = attrs.into_iter().map(|(n, v)| (AttrNamespace::None, n.into(), v)).collect();
         assert_eq!(s.attrs, attrs, "first pre-mutation attribute values of {i}");
         let now = dom.element_data(els[i]).unwrap();
         assert!(now.has_class(&format!("again{i}")) && now.pseudo.contains(PseudoState::HOVER));
@@ -192,7 +192,7 @@ fn dom_element_snapshot_captures_pre_mutation_state_past_128_nodes() {
     // After a take, the next mutation records the state of then.
     dom.set_attr(els[0], "class", "later");
     let s = dom.element_snapshot(els[0]).unwrap();
-    assert_eq!((s.id.as_deref(), s.classes.as_slice()), (Some("n0"), ["again0".to_string()].as_slice()));
+    assert_eq!((s.id.as_deref(), s.classes.as_slice()), (Some("n0"), ["again0".into()].as_slice()));
     // Detached elements record nothing; a freed element drops its snapshot.
     let loose = dom.create_element(Namespace::Html, "div");
     dom.set_attr(loose, "class", "x");

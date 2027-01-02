@@ -21,6 +21,7 @@ pub(crate) fn estimate_max_buf_len(exp: i16) -> usize {
 }
 
 /// Increments the decimal digits in `d`; returns the extra digit when all were '9'.
+#[relax(hot)]
 pub(crate) fn round_up(d: &mut [u8]) -> Option<u8> {
     let mut i = d.len();
     while i > 0 {

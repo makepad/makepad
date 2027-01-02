@@ -593,10 +593,10 @@ pub struct App {
 }
 
 const SEGS: [(LiveId, LiveId, LiveId); 4] = [
-    (live_id!(seg0), live_id!(glow0), live_id!(icon0)),
-    (live_id!(seg1), live_id!(glow1), live_id!(icon1)),
-    (live_id!(seg2), live_id!(glow2), live_id!(icon2)),
-    (live_id!(seg3), live_id!(glow3), live_id!(icon3)),
+    (id!(seg0), id!(glow0), id!(icon0)),
+    (id!(seg1), id!(glow1), id!(icon1)),
+    (id!(seg2), id!(glow2), id!(icon2)),
+    (id!(seg3), id!(glow3), id!(icon3)),
 ];
 
 fn led_id(i: usize) -> LiveId {
@@ -616,9 +616,9 @@ impl App {
     fn apply_knob(&mut self, cx: &mut Cx) {
         let knob = self.ui.relief_view(cx, ids!(knob));
         if let Some(profile) = &self.profile {
-            knob.set_bg_texture(cx, live_id!(profile), profile);
+            knob.set_bg_texture(cx, id!(profile), profile);
         }
-        knob.set_bg_uniform(cx, live_id!(value), &[self.knob_value as f32]);
+        knob.set_bg_uniform(cx, id!(value), &[self.knob_value as f32]);
         let lit_to = self.knob_value * (LED_COUNT - 1) as f64 + 0.5;
         for i in 0..LED_COUNT {
             let on = if (i as f64) < lit_to { 1.0 } else { 0.0 };
@@ -664,8 +664,8 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         for (button, dash) in [
-            (live_id!(on_button), live_id!(on_dash)),
-            (live_id!(off_button), live_id!(off_dash)),
+            (id!(on_button), id!(on_dash)),
+            (id!(off_button), id!(off_dash)),
         ] {
             if self.tapped(cx, actions, &[button]) {
                 let dash = self.ui.relief_view(cx, &[dash]);

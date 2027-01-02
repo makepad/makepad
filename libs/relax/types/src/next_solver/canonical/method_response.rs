@@ -5,7 +5,7 @@ use crate::infer::opaque_types::{OpaqueTypeStorageEntries, ProvisionalHiddenType
 
 #[derive(Clone)]
 pub struct MethodAutoderefSteps { pub param_env: ParamEnvId, pub self_ty: TyId, pub predefined_opaques_in_body: Vec<(OpaqueTypeKey, TyId)> }
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct QueryResponse { pub response: Response, pub value: TyId }
 fn fold_goal(tcx: &crate::tcx::Tcx, goal: &MethodAutoderefSteps, f: &mut dyn TypeFolder) -> MethodAutoderefSteps {
     let tys = &tcx.tys;
@@ -19,8 +19,8 @@ fn fold_goal(tcx: &crate::tcx::Tcx, goal: &MethodAutoderefSteps, f: &mut dyn Typ
     }
     MethodAutoderefSteps { param_env, self_ty, predefined_opaques_in_body }
 }
-fn fold_response(tcx: &crate::tcx::Tcx, r: &QueryResponse, f: &mut dyn TypeFolder) -> QueryResponse {
-    QueryResponse { response: crate::next_solver::fold::fold_response(tcx, &r.response, f), value: f.fold_ty(&tcx.tys, r.value, 0) }
+fn fold_response(tcx: &crate::tcx::Tcx, response: ResponseRef<'_>, value: TyId, f: &mut dyn TypeFolder) -> (ResponseData, TyId) {
+    (crate::next_solver::fold::fold_response(tcx, response, f), f.fold_ty(&tcx.tys, value, 0))
 }
 pub fn canonicalize_method_autoderef_goal(infcx: &InferCtxt<'_>, param_env: ParamEnvId, self_ty: TyId) -> (Canonical<MethodAutoderefSteps>, Vec<GenericArg>) {
     let opaques = infcx.inner.borrow_mut().opaque_types().iter_lookup_table().to_vec();
@@ -48,11 +48,12 @@ pub fn instantiate_method_autoderef_goal(infcx: &InferCtxt<'_>, goal: &Canonical
 pub fn make_query_response_ignoring_pending_obligations(infcx: &InferCtxt<'_>, values: &[GenericArg], ty: TyId, previous: OpaqueTypeStorageEntries) -> Canonical<QueryResponse> {
     let mut external_constraints = ExternalConstraintsData::default();
     for (key, hidden) in infcx.inner.borrow_mut().opaque_types().opaque_types_added_since(previous) { external_constraints.opaque_types.push((key, hidden.ty)); }
-    let response = QueryResponse { response: Response { var_values: values.to_vec(), certainty: Certainty::Yes, external_constraints }, value: ty };
-    let response = fold_response(infcx.tcx, &response, &mut DeepVariableResolver { infcx });
+    let response = ResponseRef { var_values: values, certainty: Certainty::Yes, external_constraints: &external_constraints };
+    let (response, ty) = fold_response(infcx.tcx, response, ty, &mut DeepVariableResolver::new(infcx));
     let mut f = Canonicalizer::new(infcx, CanonicalizeMode::Response { max_input_universe: UniverseIndex::ROOT });
     f.infer_query = true;
-    let value = fold_response(infcx.tcx, &response, &mut f);
+    let (response, value) = fold_response(infcx.tcx, response.view(), ty, &mut f);
+    let value = QueryResponse { response: response.intern(infcx.tcx), value };
     let (max_universe, _, var_kinds) = f.finalize();
     Canonical { value, max_universe, var_kinds }
 }
@@ -62,15 +63,14 @@ pub fn generalize_response(infcx: &InferCtxt<'_>, response: &Canonical<QueryResp
     CanonicalInstantiator { values: &values }.fold_ty(&infcx.tcx.tys, response.value.value, 0)
 }
 pub fn probe_instantiate_query_response(infcx: &InferCtxt<'_>, prog: &crate::program::Program, env: &ParamEnvId, original: &[GenericArg], response: &Canonical<QueryResponse>) -> Result<(TyId, Vec<Goal>), NoSolution> {
-    let wrapper = Canonical { value: response.value.response.clone(), max_universe: response.max_universe, var_kinds: response.var_kinds.clone() };
-    let values = response::compute_query_response_instantiation_values_in_universe(infcx, original, &wrapper, infcx.universe());
-    let response = fold_response(infcx.tcx, &response.value, &mut CanonicalInstantiator { values: &values });
+    let values = response::compute_query_response_instantiation_values_in_universe(infcx, original, response.value.response.var_values(&infcx.tcx.tys), response.max_universe, response.var_kinds, infcx.universe());
+    let (response, value) = fold_response(infcx.tcx, response.value.response.view(infcx.tcx), response.value.value, &mut CanonicalInstantiator { values: &values });
     let mut relation = crate::infer::relate::solver_relating::SolverRelating::new(infcx, prog, crate::types::variance::V::Inv, env.clone());
-    crate::infer::relate::relate_args(&mut relation, original, &response.response.var_values).map_err(|_| NoSolution)?;
+    crate::infer::relate::relate_args_for_constraints(&mut relation, original, &response.var_values).map_err(|_| NoSolution)?;
     let mut goals = relation.goals;
-    for (key, ty) in response.response.external_constraints.opaque_types {
+    for (key, ty) in response.external_constraints.opaque_types {
         let previous = infcx.inner.borrow_mut().opaque_types().register(key, ProvisionalHiddenType::new(ty));
         if let Some(previous) = previous { goals.extend(infcx.at(prog, env.clone()).eq(previous, ty).map_err(|_| NoSolution)?); }
     }
-    Ok((response.value, goals))
+    Ok((value, goals))
 }

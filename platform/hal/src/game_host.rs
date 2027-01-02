@@ -15,6 +15,8 @@ const HOLD: Duration = Duration::from_millis(100);
 pub struct Force {
     pub session: u32,
     pub constant: f32,
+    /// The constant on a flight stick's y axis, positive toward the user.
+    pub constant_y: f32,
     pub spring: f32,
     pub damper: f32,
 }
@@ -211,17 +213,20 @@ impl GameHost {
             s.stale();
             return;
         }
-        let Some(device) = input.list.devices.iter().find(|v| v.id == id) else {
+        let Some(at) = input.list.devices.iter().position(|v| v.id == id) else {
             s.stale();
             return;
         };
+        let device = &input.list.devices[at];
+        let stick = matches!(input.states.get(at), Some((_, GameState::Joystick(_))));
         if device.output != game_output::FORCE {
             s.stats.media_unsupported += 1;
             return;
         }
-        let [constant, spring, damper] = [a, b, c].map(f32::from_bits);
+        let [constant, spring, damper, constant_y] = [a, b, c, d].map(f32::from_bits);
         if !(-1.0..=1.0).contains(&constant) || !(0.0..=1.0).contains(&spring)
-            || !(0.0..=1.0).contains(&damper) || d != 0 || !data.is_empty() {
+            || !(0.0..=1.0).contains(&damper) || !(-1.0..=1.0).contains(&constant_y)
+            || !stick && d != 0 || !data.is_empty() {
             s.bad();
             return;
         }
@@ -234,8 +239,8 @@ impl GameHost {
         }
         drives.retain(|d| d.device != id);
         // A stop releases ownership so another session can take over at once.
-        if constant != 0.0 || spring != 0.0 || damper != 0.0 {
-            let target = Force { session: s.id, constant, spring, damper };
+        if constant != 0.0 || constant_y != 0.0 || spring != 0.0 || damper != 0.0 {
+            let target = Force { session: s.id, constant, constant_y, spring, damper };
             drives.push(Drive { device: id, list, until: now + HOLD, target });
         }
         self.notify();
@@ -273,8 +278,12 @@ mod tests {
     }
 
     fn send(hal: &Hal, sid: u32, op: u32, constant: f32) {
+        send_xy(hal, sid, op, constant, 0.0);
+    }
+
+    fn send_xy(hal: &Hal, sid: u32, op: u32, x: f32, y: f32) {
         let mut w = CmdWriter::new(sid);
-        w.game_out(ID, op, constant.to_bits(), 0, 0, 0, &[]);
+        w.game_out(ID, op, x.to_bits(), 0, 0, y.to_bits(), &[]);
         hal.submit(&w.buf());
     }
 
@@ -342,6 +351,35 @@ mod tests {
     }
 
     #[test]
+    fn game_host_flight_stick_has_128_buttons_and_a_second_force_axis() {
+        let hal = Hal::new();
+        let mut worker = install(&hal);
+        let sid = open(&hal);
+        send(&hal, sid, game_op::ENABLE, 0.0);
+        // The y axis belongs to a stick: a wheel's target that names it is refused.
+        worker.publish(&[wheel(game_output::FORCE, 0.0)]);
+        receive(&hal, sid);
+        send_xy(&hal, sid, game_op::FORCE, 0.5, 0.5);
+        assert_eq!(worker.force(ID), None);
+        worker.publish(&[]);
+
+        let stick = GameState::Joystick(game::JoystickState {
+            x: -0.5, y: 0.25, twist: 1.0, throttle: 0.75, hat: 3, buttons: 1 << 31, more_buttons: [1, 1 << 15, 1 << 31],
+            aux: [0.1, 0.2, 0.3, 0.4, 0.5], force_status: game::force_status::SAFETY_SWITCH,
+        });
+        worker.publish(&[(wheel(game_output::FORCE, 0.0).0, stick.clone())]);
+        assert_eq!(receive(&hal, sid).1, [stick]);
+        send_xy(&hal, sid, game_op::FORCE, 0.0, -0.5);
+        assert_eq!(worker.force(ID).unwrap().constant_y, -0.5);
+        for bad in [f32::NAN, 1.5] {
+            send_xy(&hal, sid, game_op::FORCE, 0.0, bad);
+            assert_eq!(worker.force(ID).unwrap().constant_y, -0.5);
+        }
+        send_xy(&hal, sid, game_op::FORCE, 0.0, 0.0);
+        assert_eq!(worker.force(ID), None);
+    }
+
+    #[test]
     fn game_host_releases_a_child_on_focus_loss() {
         let hal = Hal::new();
         let mut worker = install(&hal);
@@ -379,7 +417,7 @@ mod tests {
         assert_eq!(worker.force(ID), None);
         send(&hal, a, game_op::FORCE, 0.5);
         send(&hal, b, game_op::FORCE, -1.0);
-        assert_eq!(worker.force(ID), Some(Force { session: a, constant: 0.5, spring: 0.0, damper: 0.0 }));
+        assert_eq!(worker.force(ID), Some(Force { session: a, constant: 0.5, constant_y: 0.0, spring: 0.0, damper: 0.0 }));
         hal.with_world(|world| {
             let host = world.game_host.as_mut().unwrap();
             host.requests.drives[0].until = Instant::now();

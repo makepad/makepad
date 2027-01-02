@@ -33,14 +33,28 @@ fn storage(status: &HardwareStatus) -> Vec<Row> {
         rows.push(Row::new("Drives").note("No drive is reported."));
     }
     if let Some(jit) = &status.jit {
-        rows.push(Row::new("Relax JIT cache").note(jit.cache_size.clone().unwrap_or_else(|| "Measuring\u{2026}".into())));
+        rows.push(cache(jit));
     }
     rows
 }
 
+fn cache(jit: &JitStatus) -> Row {
+    let size = jit.cache_size.clone().unwrap_or_else(|| "Measuring\u{2026}".into());
+    let row = Row::new("Relax cache");
+    let row = match &jit.clear {
+        None => return row.note(size),
+        Some(CacheClear::Running) => return row.note("Clearing\u{2026}").pill("Clearing", BLUE),
+        Some(CacheClear::Ready) => row.note(size),
+        Some(CacheClear::Done) => row.note(format!("{size} \u{00b7} cleared: apps compile again when opened. The desktop keeps its own code.")),
+        Some(CacheClear::Reclaiming) => row.note(format!("{size} \u{00b7} cleared: apps compile again when opened. Files in use by the desktop and open apps go later.")),
+        Some(CacheClear::Failed(why)) => row.note(format!("{size} \u{00b7} not cleared: {why}")),
+    };
+    row.buttons(vec![("Clear Cache", Press::Send(HardwareAction::ClearCache))])
+}
+
 fn prewarm(status: &HardwareStatus) -> Vec<Row> {
     let Some(warm) = status.jit.as_ref().and_then(|j| j.prewarm.as_ref()) else {
-        return vec![Row::new("Full-O3 pre-warm").note("Only MakepadOS running under the JIT pre-warms apps.").pill("Unavailable", GRAY)];
+        return vec![Row::new("Full-O3 pre-warm").note("Only MakepadOS running under Relax pre-warms apps.").pill("Unavailable", GRAY)];
     };
     let send = |c| Press::Send(HardwareAction::Prewarm(c));
     let (badge, color, buttons) = match warm.state {

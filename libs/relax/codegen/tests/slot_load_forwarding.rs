@@ -8,8 +8,7 @@ use relax_codegen::opt;
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,8 +25,8 @@ enum Between {
 fn array_reads(between: Between) -> Func {
     let mut f = Func::new("arr".into(), 0);
     let (a, b, k, p) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.extend([a, b, k, p]);
-    f.rets = vec![Cls::I, Cls::I];
+    f.set_params([a, b, k, p]);
+    f.set_rets([Cls::I, Cls::I]);
     let b0 = f.block();
     let sl = f.slot(32, 8);
     let v: Vec<VReg> = (0..10).map(|_| f.vreg(Cls::I)).collect();
@@ -51,12 +50,12 @@ fn array_reads(between: Between) -> Func {
     push(&mut f, b0, Inst::IBin(IOp::Add, U64, ad, s2, sh));
     push(&mut f, b0, Inst::Load(Mem::Int(8, false), z, ad, 0));
     push(&mut f, b0, Inst::IBin(IOp::Add, U64, xy, x, y));
-    f.blocks[b0 as usize].term = Term::Ret(vec![xy, z]);
+    f.blocks[b0 as usize].term = Term::Ret2([xy, z]);
     f
 }
 
 fn const_offset_loads(f: &Func) -> usize {
-    f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load(_, _, base, _) if f.blocks[0].insts.iter().any(|j| matches!(j, Inst::SlotAddr(d, _) if d == base)))).count()
+    f.blocks.insts(0).iter().filter(|i| matches!(i, Inst::Load(_, _, base, _) if f.blocks.insts(0).iter().any(|j| matches!(j, Inst::SlotAddr(d, _) if d == base)))).count()
 }
 
 #[test]
@@ -68,10 +67,10 @@ fn element_loads_forward_past_the_other_elements_stores() {
     f.verify().unwrap();
     assert_eq!(const_offset_loads(&f), 0, "{}", f.dump());
     // the runtime-index read stays a load
-    assert_eq!(f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load(..))).count(), 1, "{}", f.dump());
+    assert_eq!(f.blocks.insts(0).iter().filter(|i| matches!(i, Inst::Load(..))).count(), 1, "{}", f.dump());
     // x and y are the stored a and b
-    let (a, b) = (f.params[0], f.params[1]);
-    let srcs: Vec<VReg> = f.blocks[0].insts.iter().filter_map(|i| if let Inst::Mov(_, s) = *i { Some(s) } else { None }).collect();
+    let (a, b) = (f.params[0].vreg, f.params[1].vreg);
+    let srcs: Vec<VReg> = f.blocks.insts(0).iter().filter_map(|i| if let Inst::Mov(_, s) = *i { Some(s) } else { None }).collect();
     assert_eq!(srcs, vec![a, b], "{}", f.dump());
 }
 

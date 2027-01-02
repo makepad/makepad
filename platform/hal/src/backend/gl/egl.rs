@@ -2,6 +2,7 @@
 //! the render thread: the context is made current there once (surfaceless, or on a 1x1 pbuffer
 //! where EGL has no surfaceless contexts) and stays current; a window's surface is bound only
 //! to present its finished image.
+use super::frame::Damage;
 use super::surface::{EglSurfaceSource, NativeSurface, SurfaceState, PLATFORM_ANDROID, PLATFORM_SURFACELESS};
 #[cfg(target_os = "linux")]
 use super::surface::PLATFORM_WAYLAND;
@@ -9,6 +10,7 @@ use super::sys::{self, Gl};
 #[cfg(target_os = "linux")]
 use crate::backend::linux::media::module_loader::ModuleLoader;
 use crate::Id;
+use smallvec::SmallVec;
 use std::{collections::{HashMap, VecDeque}, ffi::{c_void, CStr}, ptr};
 
 pub type Handle = *mut c_void;
@@ -179,7 +181,7 @@ struct Window {
     size: [u32; 2],
     native: NativeSurface,
     /// what changed in the frames this surface showed, newest first, `None` where we don't know
-    history: VecDeque<Option<Vec<[i32; 4]>>>,
+    history: VecDeque<Option<Damage>>,
     /// a frame reached the window's image but not this surface, so the next present blits it all
     missed: bool,
 }
@@ -499,13 +501,13 @@ impl Context {
             let mut age = 0;
             unsafe { (s.egl.query_surface)(s.display, surface, BUFFER_AGE, &mut age) };
             let older = (age as usize).checked_sub(1).filter(|n| *n <= history.len())?;
-            let mut rects = damage.to_vec();
+            let mut rects = Damage::from_slice(damage);
             for frame in history.iter().take(older) { rects.extend_from_slice(frame.as_ref()?); }
             // A buffer has to be drawn to be shown again, so an up-to-date one gets repainted in full.
             (!rects.is_empty()).then_some(rects)
         });
         // EGL's rects count rows from the bottom
-        let egl_rects = |rects: &[[i32; 4]]| rects.iter().flat_map(|[x, y, w, h]| [*x, out[1] as i32 - y - h, *w, *h]).collect::<Vec<i32>>();
+        let egl_rects = |rects: &[[i32; 4]]| rects.iter().flat_map(|[x, y, w, h]| [*x, out[1] as i32 - y - h, *w, *h]).collect::<SmallVec<[i32; 16]>>();
         let region = match (region, self.partial.set_damage_region) {
             (Some(rects), Some(set)) => {
                 let mut egl = egl_rects(&rects);
@@ -538,7 +540,7 @@ impl Context {
                 _ => (s.egl.swap)(s.display, surface),
             };
             if let Some(hook) = present_hook { hook.after(swapped != 0); }
-            history.push_front(damage.map(<[_]>::to_vec));
+            history.push_front(damage.map(Damage::from_slice));
             history.truncate(DAMAGE_HISTORY_LEN);
             if swapped == 0 {
                 let error = (self.share.egl.error)();

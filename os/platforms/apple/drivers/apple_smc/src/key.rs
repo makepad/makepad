@@ -30,6 +30,18 @@ impl SmcKey {
 pub const KEY_COUNT: SmcKey = SmcKey::new(b"#KEY");
 pub const FAN_COUNT: SmcKey = SmcKey::new(b"FNum");
 pub const BATTERY_VOLTAGE: SmcKey = SmcKey::new(b"B0AV");
+/// Battery charge in percent.
+pub const BATTERY_PERCENT: SmcKey = SmcKey::new(b"BUIC");
+pub const BATTERY_FULL: SmcKey = SmcKey::new(b"BSFC");
+pub const MINUTES_TO_EMPTY: SmcKey = SmcKey::new(b"B0TE");
+pub const MINUTES_TO_FULL: SmcKey = SmcKey::new(b"B0TF");
+/// Non-zero while external power is online.
+pub const EXTERNAL_POWER: SmcKey = SmcKey::new(b"CHIS");
+pub const ADAPTER_MILLIVOLTS: SmcKey = SmcKey::new(b"AC-n");
+pub const ADAPTER_MILLIAMPS: SmcKey = SmcKey::new(b"AC-i");
+pub const ADAPTER_MILLIWATTS: SmcKey = SmcKey::new(b"ACPW");
+/// 64-bit charge status mask.
+pub const CHARGE_STATUS: SmcKey = SmcKey::new(b"CHNC");
 pub const CHARGE_CONTROL: SmcKey = SmcKey::new(b"CH0C");
 /// System event: writing a command ("offw", "rest", ...) acts on the whole machine.
 pub const SYSTEM_EVENT: SmcKey = SmcKey::new(b"MBSE");
@@ -116,6 +128,37 @@ impl KeyInfo {
         let c = self.ty.code().to_be_bytes();
         [self.size, c[0], c[1], c[2], c[3], self.flags]
     }
+
+    /// `bytes` as a non-negative whole number, read by this key's own type and width.
+    /// `None` for a short read, the all-ones "unavailable" pattern, a negative or non-finite
+    /// value, or a type that is not a number.
+    pub fn quantity(&self, bytes: &[u8]) -> Option<u64> {
+        match SmcValue::decode(self.ty, self.available(bytes)?) {
+            SmcValue::Unsigned(v) => Some(v),
+            SmcValue::Flag(v) => Some(u64::from(v)),
+            v => u64::try_from(v.milli(self.ty)?).ok().map(|m| m / 1000),
+        }
+    }
+
+    /// `bytes` as a yes/no value of any width: set when any byte is non-zero, whatever the byte
+    /// order. `None` for a short read, all ones, or a type that is not an integer, flag or
+    /// byte string.
+    pub fn is_set(&self, bytes: &[u8]) -> Option<bool> {
+        let bytes = self.available(bytes)?;
+        match self.ty {
+            SmcType::Flt | SmcType::Sp78 | SmcType::Ioft | SmcType::Other(_) => None,
+            SmcType::Ch8 => Some(bytes.iter().any(|&b| b != 0)),
+            ty => match SmcValue::decode(ty, bytes) {
+                SmcValue::Raw(..) => None,
+                _ => Some(bytes.iter().any(|&b| b != 0)),
+            },
+        }
+    }
+
+    /// The whole value, unless the read was short or every bit is one.
+    fn available<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        (!bytes.is_empty() && bytes.len() == usize::from(self.size) && bytes.iter().any(|&b| b != 0xff)).then_some(bytes)
+    }
 }
 
 /// A decoded value. Numbers are little-endian on Apple Silicon's SMC.
@@ -154,11 +197,11 @@ impl SmcValue {
     /// `ty` says how fixed-point integers scale.
     pub fn milli(self, ty: SmcType) -> Option<i64> {
         match (self, ty) {
-            (SmcValue::Float(f), _) => Some((f * 1000.0) as i64),
+            (SmcValue::Float(f), _) => f.is_finite().then_some((f * 1000.0) as i64),
             (SmcValue::Signed(v), SmcType::Sp78) => Some(v * 1000 / 256),
             (SmcValue::Signed(v), SmcType::Ioft) => Some(((i128::from(v) * 1000) >> 16) as i64),
             (SmcValue::Signed(v), _) => Some(v * 1000),
-            (SmcValue::Unsigned(v), _) => Some(v as i64 * 1000),
+            (SmcValue::Unsigned(v), _) => i64::try_from(v).ok()?.checked_mul(1000),
             _ => None,
         }
     }

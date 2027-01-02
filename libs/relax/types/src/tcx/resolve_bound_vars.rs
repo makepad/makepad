@@ -63,9 +63,30 @@ pub struct ResolveBoundVars {
     pub(crate) generic_indices: GenericIndices,
 }
 
-static TRIVIAL: relax_session::sync::Mutex<Option<std::collections::HashMap<crate::types::variance::GenericIndices, std::sync::Arc<ResolveBoundVars>>>> = relax_session::sync::Mutex::new(None);
+type TrivialAnswers = HashMap<GenericIndices, std::sync::Arc<ResolveBoundVars>>;
 
-/// Drops the shared trivial answers (a settle rebuild: they are made again on demand).
+/// Taken once per thread and distinct index set; only the allocator runs under it. The background
+/// check runs while the program may fork, so the forking thread holds it across the fork (`lock_for_fork`).
+static TRIVIAL: relax_session::sync::Mutex<Option<TrivialAnswers>> = relax_session::sync::Mutex::new(None);
+
+crate::memo_local! {
+    /// The answers of TRIVIAL this thread has used: most items are answered here, without a lock.
+    /// An answer depends on its key alone, so one kept past `drop_trivial` is still right.
+    static TRIVIAL_SEEN: std::cell::RefCell<TrivialAnswers>;
+}
+
+/// TRIVIAL, held by the forking thread across a plain fork: parent and child each release it.
+pub struct ForkGuard { _trivial: relax_session::sync::MutexGuard<'static, Option<TrivialAnswers>> }
+
+/// Waits for the thread in TRIVIAL, if any, and keeps the others out until the guard is dropped.
+pub fn lock_for_fork() -> ForkGuard { ForkGuard { _trivial: TRIVIAL.lock().unwrap_or_else(|e| e.into_inner()) } }
+
+/// Whether TRIVIAL is free now (relax-compiler's settle_tests probes it across prepare and release).
+#[doc(hidden)]
+pub fn fork_lock_free() -> bool { TRIVIAL.try_lock().is_ok() }
+
+/// Drops the shared trivial answers (a settle rebuild: they are made again on demand). Each
+/// thread's own go when its memos are retired, or with the thread.
 pub(crate) fn drop_trivial() {
     let t = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(t);
@@ -82,8 +103,13 @@ impl ResolveBoundVars {
     /// ones are one shared value (most items; each distinct index set is stored once).
     pub(crate) fn share(self) -> std::sync::Arc<ResolveBoundVars> {
         if !self.is_trivial() { return std::sync::Arc::new(self); }
-        let mut table = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner());
-        table.get_or_insert_with(Default::default).entry(self.generic_indices.clone()).or_insert_with(|| std::sync::Arc::new(self)).clone()
+        let seen = TRIVIAL_SEEN.with(|seen| seen.borrow().get(&self.generic_indices).cloned());
+        if let Some(seen) = seen { return seen; }
+        let (key, made) = (self.generic_indices.clone(), std::sync::Arc::new(self));
+        let shared = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default).entry(key.clone()).or_insert(made).clone();
+        TRIVIAL_SEEN.with(|seen| seen.borrow_mut().insert(key, shared.clone()));
+        shared
     }
     /// The lifetime resolution these bound variables were made from (with any opaque-capture
     /// declarations they added).
@@ -602,7 +628,8 @@ pub(crate) fn resolve_bound_vars_mode(tcx: &Tcx, prog: &Program, owner: DefId, p
     let function = match ast.item(def.item).kind { ItemKind::Fn(sig, _, _) => Some(ast.fn_sig(sig)), _ => None };
     let mut late = Vec::new();
     let apits = function.map_or_else(Vec::new, |sig| super::fn_impl_trait_params(ast, sig));
-    if let Some(sig) = function {
+    // (only a lifetime the fn declares itself can be late-bound: most declare none)
+    if let Some(sig) = function.filter(|_| names.declarations.iter().any(|d| d.binder == BinderId::Item)) {
         let collector = |constrained| LifetimeCollector { tcx, prog, owner, names: &names, constrained, regions: Vec::new(), has_fully_capturing_opaque: false };
         let mut inputs = collector(true);
         for p in ast.list(sig.params) { inputs.ty(p.ty); }
@@ -668,14 +695,18 @@ pub(crate) fn resolve_bound_vars_mode(tcx: &Tcx, prog: &Program, owner: DefId, p
     let mut late_bound_vars_map = HashMap::default();
     late_bound_vars_map.insert(BinderId::Item, late.iter().map(|&id| BoundVariableKind::Region(BoundRegionKind::Named(id))).collect());
     let inherited = names.inherited.iter().map(|d| d.id).collect();
+    // Every item pushes a boundary above the root and binder during the walk.
+    let mut scopes = Vec::with_capacity(4);
+    scopes.push(Scope::Root { parent: inherited });
+    scopes.push(Scope::Binder { bound_vars, scope_type: BinderScopeType::Normal, id: BinderId::Item, apit: false });
+    if function.is_none() { scopes.push(Scope::TraitRefBoundary); }
     let mut visitor = BoundVarContext {
         tcx, prog, owner, file: def.file, module: tcx.item_module(prog, owner), capture_errors: Vec::new(),
         rbv: ResolveBoundVars { names, named_variable_map: Default::default(), late_bound_vars_map,
             opaque_captured_lifetimes: Default::default(), early_indices, generic_indices: indices },
-        scopes: vec![Scope::Root { parent: inherited }, Scope::Binder { bound_vars, scope_type: BinderScopeType::Normal, id: BinderId::Item, apit: false }],
+        scopes,
         paths: Default::default(),
     };
-    if function.is_none() { visitor.scopes.push(Scope::TraitRefBoundary); }
     visitor.visit_item(&apits, include_body);
     for captures in visitor.rbv.opaque_captured_lifetimes.values() {
         for (i, &(_, captured)) in captures.iter().enumerate() { visitor.rbv.early_indices.insert(captured, index + i as u32); }
@@ -1109,10 +1140,17 @@ impl BoundVarContext<'_> {
     /// unrecorded (inferred).
     fn visit_path(&mut self, path: &ast::Path, inferred: bool) {
         let ast = &self.prog.files[self.file as usize].ast;
+        let segs = ast.segs(path.segs);
+        // A simple name has no arguments to walk. A type name may still
+        // have hidden lifetime arguments recorded by lifetime resolution.
+        if let [seg] = segs {
+            if path.no_qself() && ast.seg_args(*seg).is_none()
+                && !self.rbv.names.uses.contains_key(&LifetimeKey::Path(path.segs.lo, 0)) { return; }
+        }
         // The resolved prefix only picks the containers whose bounds give the written arguments'
         // object lifetime defaults: a path without arguments (most body paths) resolves nothing.
         let angle_args = |s: &ast::PathSeg| matches!(ast.gargs_kind(ast.seg_args(*s)), Some(GenericArgsKind::Angle(a)) if !ast.list(a).is_empty());
-        let resolved_len = if ast.qself(path).is_some() || ast.segs(path.segs).iter().any(angle_args) { self.resolved_prefix_len(path) } else { 0 };
+        let resolved_len = if path.has_qself() || segs.iter().any(angle_args) { self.resolved_prefix_len(path) } else { 0 };
         let resolved = ast::Path { segs: path.segs.prefix(resolved_len), ..*path };
         // rustc visit_qpath, QPath::TypeRelative: the defaults such a path induces would need
         // type-dependent resolution, so inside it the default is indeterminate (E0228 in an item)
@@ -1123,7 +1161,7 @@ impl BoundVarContext<'_> {
         if let Some(qself) = ast.qself(path) {
             if let Some(trait_path) = qself.trait_path.get() { self.visit_path(&trait_path, inferred); }
         }
-        for (i, segment) in ast.segs(path.segs).iter().enumerate() {
+        for (i, segment) in segs.iter().enumerate() {
             if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*segment)) {
                 let crate::ast::ParenArgsRow { inputs, ret: output } = *ast.row(row);
                 self.scopes.push(Scope::ObjectLifetimeDefault(Some(ResolvedArg::StaticLifetime)));
@@ -1134,18 +1172,18 @@ impl BoundVarContext<'_> {
             }
             let segment_id = path.segs.lo + i as u32;
             let arguments = match ast.gargs_kind(ast.seg_args(*segment)) { Some(GenericArgsKind::Angle(arguments)) => ast.list(arguments), _ => &[] };
-            let mut lifetimes = Vec::new();
+            let mut has_lifetimes = false;
             for argument in arguments {
                 if let GenericArgKind::Lifetime(name) = argument.kind() {
                     self.named_lifetime(name);
-                    lifetimes.push(self.mapped(LifetimeKey::Named(name.lo, name.hi)));
+                    has_lifetimes = true;
                 }
             }
             let mut j = 0;
             while self.rbv.names.uses.contains_key(&LifetimeKey::Path(segment_id, j)) {
                 let key = LifetimeKey::Path(segment_id, j);
                 self.visit_lifetime(key, ast.seg_name(*segment).lo);
-                lifetimes.push(self.mapped(key));
+                has_lifetimes = true;
                 j += 1;
             }
             let prefix = ast::Path { segs: path.segs.prefix(i + 1), ..*path };
@@ -1181,7 +1219,7 @@ impl BoundVarContext<'_> {
                 };
                 let own_has_lifetimes = matches!(ast.gargs_kind(own_args), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_))));
                 // (rustc's segment arguments hold the elided lifetimes of an inferred path too)
-                let has_lifetimes = !lifetimes.is_empty() || inferred && elided
+                let has_lifetimes = has_lifetimes || inferred && elided
                     .get_or_insert_with(|| {
                         let mut segments = Vec::new();
                         super::lifetime_resolve::elided_path_lifetimes(self.tcx, self.prog, self.owner, self.file, self.module, path, &mut self.paths.borrow_mut(), &mut segments);
@@ -1264,12 +1302,12 @@ impl BoundVarContext<'_> {
         let mut parameters = Vec::new();
         if def.kind == DefKind::Trait {
             let bounds = match file.ast.as_trait(&file.ast.item(def.item).kind) { Some(t) => t.supers, None => Default::default() };
-            parameters.push(("Self".to_owned(), bounds));
+            parameters.push(("Self", bounds));
         }
         for param in file.ast.list(generics.params) {
             match param.kind {
-                GenericParamKind::Type(bounds, _) => parameters.push((file.text(param.name).to_owned(), bounds)),
-                GenericParamKind::Const(..) => parameters.push((String::new(), Default::default())),
+                GenericParamKind::Type(bounds, _) => parameters.push((file.text(param.name), bounds)),
+                GenericParamKind::Const(..) => parameters.push(("", Default::default())),
                 _ => {}
             }
         }
@@ -1377,7 +1415,7 @@ impl BoundVarContext<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn source(text: &str, edition: u16) -> (Program, Tcx) {
         let path = std::env::temp_dir().join(format!("relax-r32-lifetimes-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
@@ -1389,13 +1427,46 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         (prog, tcx)
     }
-    fn named(prog: &Program, name: &str) -> DefId {
+    /// Threads share one trivial answer per index set, also after `drop_trivial`; an answer still
+    /// held outlives the drop.
+    #[test]
+    fn trivial_answers_are_shared_across_threads() {
+        fn answer(index: u32) -> std::sync::Arc<ResolveBoundVars> {
+            let made = ResolveBoundVars {
+                names: Default::default(), named_variable_map: Default::default(),
+                late_bound_vars_map: [(BinderId::Item, Vec::new())].into_iter().collect(),
+                opaque_captured_lifetimes: Default::default(), early_indices: Default::default(),
+                generic_indices: GenericIndices { types_consts: vec![index], ..Default::default() },
+            };
+            assert!(made.is_trivial());
+            made.share()
+        }
+        // (index sets no real item has: other tests share these statics)
+        let (a, b) = (u32::MAX, u32::MAX - 1);
+        let on_threads = || {
+            let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(move || {
+                let (first, other) = (answer(a), answer(b));
+                assert!(std::sync::Arc::ptr_eq(&first, &answer(a)) && !std::sync::Arc::ptr_eq(&first, &other));
+                first
+            })).collect();
+            let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(got.iter().all(|one| std::sync::Arc::ptr_eq(one, &got[0])));
+            got[0].clone()
+        };
+        let old = on_threads();
+        drop_trivial();
+        // new threads have seen nothing: they make and share a new answer
+        let new = on_threads();
+        assert!(!std::sync::Arc::ptr_eq(&old, &new));
+        assert_eq!((&old.generic_indices, old.is_trivial()), (&new.generic_indices, true));
+    }
+    pub(crate) fn named(prog: &Program, name: &str) -> DefId {
         (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap()
     }
     /// `text` (no `#![no_std]`: it is a module) as a lazily parsed file of a `no_std` crate: its fn
     /// bodies are skipped at load (`Program::fn_is_lazy`) and open on their first reader. Also the
     /// lazily parsed file's index.
-    fn lazy_source(text: &str) -> (Program, Tcx, u32) {
+    pub(crate) fn lazy_source(text: &str) -> (Program, Tcx, u32) {
         lazy_source_in(crate::Session::default(), text)
     }
     fn lazy_source_in(session: crate::Session, text: &str) -> (Program, Tcx, u32) {
@@ -1850,6 +1921,23 @@ mod tests {
             assert_eq!(table.named_variable_map.values().filter(|arg| **arg == ResolvedArg::LateBound(0, BoundVar(0), id)).count(), 2);
         }
         assert_eq!(tcx.dcx.err_count(), 0);
+    }
+    #[test]
+    fn elision_distinguishes_repeated_lifetimes_from_multiple_inputs() {
+        let (prog, tcx) = source("#![no_std]
+            fn pair<'a>(x: (&'a u8, &'a u8)) -> &u8 { x.0 }
+            fn split<'a>(x: &'a u8, y: &'a u8) -> &u8 { x }
+            fn distinct<'a, 'b>(x: (&'a u8, &'b u8)) -> &u8 { x.0 }", 2021);
+        let table = tcx.resolve_bound_vars(&prog, named(&prog, "pair"));
+        let [BoundVariableKind::Region(BoundRegionKind::Named(id))] = &table.late_bound_vars_map[&BinderId::Item][..] else { panic!("one named lifetime"); };
+        assert_eq!(table.named_variable_map.values().filter(|arg| **arg == ResolvedArg::LateBound(0, BoundVar(0), *id)).count(), 3);
+        assert_eq!(tcx.dcx.err_count(), 0);
+        for name in ["split", "distinct"] {
+            let before = tcx.dcx.err_count();
+            tcx.resolve_bound_vars(&prog, named(&prog, name));
+            assert_eq!(tcx.dcx.err_count(), before + 1);
+        }
+        tcx.dcx.flush_delayed();
     }
     #[test]
     fn round32_lifetime_nested_capture_remapping() {

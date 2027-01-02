@@ -31,6 +31,32 @@ fn eval(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn handler_objects_and_cross_window_listener_exceptions() {
+    let mut p = page("text/html", "<!doctype html><iframe></iframe>");
+    let got = eval(&mut p, r#"
+        const out = [], port = new MessageChannel().port1;
+        const listener = {handleEvent() { out.push('listener') }};
+        port.onmessage = listener;
+        out.push(port.onmessage === listener);
+        port.addEventListener('message', listener);
+        port.dispatchEvent(new Event('message'));
+        port.onmessage = true;
+        out.push(port.onmessage === null);
+        const w = frames[0], target = new EventTarget();
+        w.addEventListener('error', e => {
+            e.preventDefault();
+            out.push(e.target === w, e.currentTarget === w, e.error instanceof w.TypeError);
+        });
+        const pair = w.Proxy.revocable({}, {});
+        pair.revoke();
+        target.addEventListener('x', pair.proxy);
+        target.dispatchEvent(new Event('x'));
+        out.join()
+    "#);
+    assert_eq!(got, "true,listener,true,true,true,true");
+}
+
+#[test]
 fn redispatch_passive_and_disabled_elements() {
     let mut p = page("text/html", "<!doctype html><body></body>");
     let got = eval(&mut p, r#"
@@ -103,6 +129,62 @@ fn user_agent_wheel_is_uncancelable_when_every_listener_is_passive() {
     let script = "let c; a.addEventListener('wheel', e => c = e.cancelable, {once: true}); \
         a.dispatchEvent(new WheelEvent('wheel', {cancelable: true})); String(c)";
     assert_eq!(eval(&mut p, script), "true", "a script's own event keeps its flag");
+}
+
+#[test]
+fn document_attributes_follow_the_current_html_root_and_body() {
+    let mut p = page("text/html", "<!doctype html><html dir=LTR><body text=red>");
+    let got = eval(&mut p, r#"
+        const log = [document.dir, document.fgColor], old = document.body;
+        const observer = new MutationObserver(() => {});
+        observer.observe(document, {attributes:true, subtree:true});
+        document.dir = 'AuTo';
+        document.fgColor = null;
+        document.linkColor = undefined;
+        document.vlinkColor = 'v';
+        document.alinkColor = 'a';
+        log.push(document.dir, document.documentElement.getAttribute('dir'), old.getAttribute('text') === '',
+            old.getAttribute('link'), old.getAttribute('vlink'), old.getAttribute('alink'));
+        document.bgColor = {toString() { document.body = document.createElement('body'); return 'new' }};
+        log.push(old.hasAttribute('bgcolor'), document.body.getAttribute('bgcolor'), document.bgColor,
+            observer.takeRecords().map(r => r.attributeName));
+        document.body = document.createElement('frameset');
+        document.bgColor = 'no';
+        log.push(document.bgColor === '', document.body.hasAttribute('bgcolor'));
+        const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'dir');
+        try { desc.set.call(old, {toString() { throw Error() }}); } catch (e) { log.push(e.name); }
+        log.join()
+    "#);
+    assert_eq!(got, "ltr,red,auto,AuTo,true,undefined,v,a,false,new,new,dir,text,link,vlink,alink,bgcolor,true,false,TypeError");
+}
+
+#[test]
+fn document_tree_accessors_respect_element_namespaces() {
+    let mut p = page("text/html", "<!doctype html><p name=x><svg name=x></svg>");
+    let got = eval(&mut p, r#"
+        const names = document.getElementsByName('x');
+        const log = [names.length, names[0].localName];
+        names[0].removeAttribute('name');
+        log.push(names.length);
+        const foreign = document.implementation.createDocument('urn:other', 'svg', null);
+        foreign.documentElement.append(document.createElement('head'), document.createElement('body'));
+        foreign.title = 'ignored';
+        foreign.dir = 'rtl';
+        log.push(foreign.rootElement, foreign.head, foreign.body, foreign.dir === '', foreign.title === '');
+        const ns = 'http://www.w3.org/2000/svg';
+        const doc = document.implementation.createDocument(ns, 'svg', null);
+        const root = doc.documentElement;
+        root.append(doc.createElementNS('urn:other', 'title'));
+        doc.title = '  first ';
+        const title = root.firstChild;
+        title.append(doc.createElementNS(ns, 'g'), ' last');
+        title.children[0].textContent = 'nested';
+        log.push(title.namespaceURI === ns, title.localName, doc.title);
+        doc.title = '';
+        log.push(title.childNodes.length);
+        log.map(String).join()
+    "#);
+    assert_eq!(got, "1,p,0,null,null,null,true,true,true,title,first last,0");
 }
 
 #[test]
@@ -207,6 +289,16 @@ fn document_character_set_reports_the_declared_encoding() {
 }
 
 #[test]
+fn document_decoding_consumes_one_bom_and_uses_utf8_for_json() {
+    let mut p = page("text/html; charset=windows-1252", "\u{feff}\u{feff}");
+    assert_eq!(eval(&mut p, "document.characterSet + ':' + document.body.textContent"), "UTF-8:\u{feff}");
+    for mime in ["application/json", "text/json", "application/example+json"] {
+        let mut p = page(&format!("{mime}; charset=windows-1251"), r#"{"text":"☃é"}"#);
+        assert_eq!(eval(&mut p, "document.characterSet + ':' + JSON.parse(document.body.textContent).text"), "UTF-8:☃é");
+    }
+}
+
+#[test]
 fn text_coder_bindings() {
     let mut p = page("text/html", "<!doctype html>");
     let got = eval(&mut p, r#"
@@ -247,4 +339,138 @@ fn xml_namespace_scopes_and_reference_spelling() {
             parse('<p>&a&b;</p>').localName].join('|')
     "#);
     assert_eq!(got, "A&AA|B<😀&unknown;&#1114112;|parsererror|parsererror");
+}
+
+#[test]
+fn global_event_handlers_live_on_their_mixin_owners() {
+    let mut p = page("text/html", "<!doctype html><body>");
+    assert_eq!(eval(&mut p, r#"
+        const node = document.createElement('span');
+        const out = [window, HTMLElement.prototype, Document.prototype, SVGElement.prototype]
+            .map(owner => Object.hasOwn(owner, 'onauxclick'));
+        out.push('onclick' in new EventTarget(), 'onclick' in document.createTextNode(''));
+        window.hits = [];
+        node.setAttribute('onwebkitanimationstart', 'hits.push(event.type)');
+        node.dispatchEvent(new Event('webkitanimationstart'));
+        node.dispatchEvent(new Event('webkitAnimationStart'));
+        node.removeAttribute('onwebkitanimationstart');
+        node.dispatchEvent(new Event('webkitAnimationStart'));
+        document.body.onpageswap = e => hits.push(e.type);
+        window.dispatchEvent(new Event('pageswap'));
+        out.push(node.onwebkitanimationstart === null, hits.join('/'));
+        out.join()
+    "#), "true,true,true,true,false,false,true,webkitAnimationStart/pageswap");
+}
+
+#[test]
+fn document_named_items_follow_tree_order_and_stay_live() {
+    let mut p = page("text/html", "<!doctype html><body><img id=group name=first><form name=group></form><iframe name=child></iframe>");
+    assert_eq!(eval(&mut p, r#"
+        const image = document.images[0], form = document.forms[0], group = document.group;
+        const names = Object.getOwnPropertyNames(document);
+        const results = [group instanceof HTMLCollection, group.length, group[0] === image, group[1] === form,
+            document.first === image, document.child === document.querySelector('iframe').contentWindow,
+            names.indexOf('group') < names.indexOf('first'), document.implementation === document.implementation,
+            document.implementation !== document.implementation.createHTMLDocument().implementation];
+        image.removeAttribute('name');
+        results.push(!('first' in document), group.length, document.group === form);
+        image.name = 'forms';
+        form.before(image);
+        results.push(document.forms[0] === form, group.length);
+        document.body.append(image);
+        results.push(group[1] === image, document.group[0] === form);
+        results.join()
+    "#), "true,2,true,true,true,true,true,true,true,true,1,true,true,2,true,true");
+}
+
+#[test]
+fn synthetic_click_guard_is_per_element_and_resets_after_dispatch() {
+    let mut p = page("text/html", "<!doctype html><body><button></button>");
+    assert_eq!(eval(&mut p, r#"
+        const a = document.body, b = a.firstChild, order = [];
+        a.onclick = e => {
+            if (e.target !== a) return;
+            order.push('a');
+            if (order.length === 1) { a.click(); b.click(); }
+        };
+        b.onclick = () => { order.push('b'); a.click(); };
+        a.click();
+        a.click();
+        order.join('')
+    "#), "aba");
+}
+
+#[test]
+fn dataset_and_legacy_collections_have_interface_specific_receivers() {
+    let mut p = page("text/html", "<!doctype html><body><applet name=old></applet><svg></svg>");
+    assert_eq!(eval(&mut p, r#"
+        const el = document.body, svg = el.lastChild;
+        const values = [document.applets instanceof HTMLCollection, document.applets === document.applets,
+            document.applets.length, el.firstChild.name === undefined, !('old' in document),
+            !('dataset' in document.createElementNS('urn:x', 'item')), svg.dataset === svg.dataset];
+        const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'dataset').get;
+        try { get.call(svg); } catch (e) { values.push(e.name); }
+        try { el.dataset['item '] = 1; } catch (e) { values.push(e.name); }
+        try { document.getElementsByName(); } catch (e) { values.push(e.name); }
+        values.push(Object.keys(el.dataset).length);
+        values.join()
+    "#), "true,true,0,true,true,true,true,TypeError,InvalidCharacterError,TypeError,0");
+}
+
+#[test]
+fn handler_compilation_uses_the_current_document_and_declared_attributes() {
+    let mut p = page("text/html", "<!doctype html><body>");
+    assert_eq!(eval(&mut p, r#"
+        const doc = document.implementation.createHTMLDocument();
+        const el = doc.createElement('span');
+        window.count = 0;
+        el.setAttribute('onclick', 'window.count++');
+        const out = [el.onclick === null];
+        el.click();
+        out.push(count);
+        document.body.append(el);
+        el.click();
+        out.push(count, el.onclick.name, el.onclick.toString() === 'function onclick(event) {\nwindow.count++\n}');
+        el.setAttribute('onreadystatechange', 'window.count++');
+        el.dispatchEvent(new Event('readystatechange'));
+        out.push(count);
+        delete HTMLElement.prototype.onclick;
+        HTMLElement.prototype.oninvented = null;
+        out.push(trustedTypes.getAttributeType('span', 'onclick'), trustedTypes.getAttributeType('span', 'oninvented') === null);
+        out.join()
+    "#), "true,0,1,onclick,true,1,TrustedScript,true");
+}
+
+#[test]
+fn only_error_events_use_the_window_error_callback_signature() {
+    let mut p = page("text/html", "<!doctype html><body>");
+    assert_eq!(eval(&mut p, r#"
+        const log = [];
+        document.body.setAttribute('onerror', 'return true');
+        log.push(window.onerror.length);
+        window.onerror = function() { log.push(arguments.length); return true; };
+        const event = new Event('error', {cancelable: true});
+        event.message = 'ordinary event';
+        log.push(window.dispatchEvent(event));
+        log.push(window.dispatchEvent(new ErrorEvent('error', {cancelable: true})));
+        log.join()
+    "#), "5,1,true,5,false");
+}
+
+#[test]
+fn exception_event_attributes_have_readonly_prototype_accessors() {
+    let mut p = page("text/html", "<!doctype html>");
+    assert_eq!(eval(&mut p, r#"
+        const token = {}, order = [];
+        const e = new ErrorEvent('error', {error:token, lineno:-1, message:'example'});
+        const r = new PromiseRejectionEvent('unhandledrejection', {
+            get promise() { order.push('promise'); return token },
+            get reason() { order.push('reason'); return e }
+        });
+        e.message = 'replaced';
+        try { Object.getOwnPropertyDescriptor(ErrorEvent.prototype, 'message').get.call(r) }
+        catch (x) { order.push(x.name) }
+        [order.join('-'), e.error === token, e.lineno, e.message, r.promise === token, r.reason === e,
+            !Object.hasOwn(r, 'promise'), !Object.hasOwn(e, 'message')].join()
+    "#), "promise-reason-TypeError,true,4294967295,example,true,true,true,true");
 }

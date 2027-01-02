@@ -333,8 +333,7 @@ mod tests {
     #[test]
     fn poll_limit_stops_init_at_the_same_write_and_survives_lowering() {
         let source = "let t=[0.0;2] fn init(){ for i in 0..1000000000 { for j in 0..1000000000 { t[0]+=1.0 } } t[1]=73.0 } fn voice(){t[0]}";
-        let tokens = parse::lex(source).unwrap();
-        let items = parse::Parser::new(&tokens).items().unwrap();
+        let items = parse::parse(source).unwrap();
         let word = AtomicU32::new(0);
         let control = lower::CompileTime { word: Some(&word), poll_limit: Some(8), ..Default::default() };
         let shader = lower::lower_with_rate(&items, source.len()+1, &|_| None, Default::default(), control).unwrap();

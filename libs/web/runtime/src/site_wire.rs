@@ -6,11 +6,12 @@ pub use codec::{BulkHeader, SITE_WIRE_MAGIC};
 /// Process envelope version, shared by all transports. WebMCP extends the
 /// nested record schema without changing envelope framing or flow control.
 /// Version 8: placements frozen in place (`FreezeTab`, `ThawTab`, `FreezeOutcome`).
-pub const SITE_WIRE_VERSION: u8 = 8;
+/// Version 9: a wheel says what the site does with it (`WheelAct`).
+pub const SITE_WIRE_VERSION: u8 = 9;
 // Envelopes and nested records share the magic and header layout: an envelope
 // read as a record must fail at its version byte, so the two never share a number.
 const _: () = assert!(!matches!(SITE_WIRE_VERSION,
-    codec::SITE_WIRE_VERSION | codec::WEBMCP_WIRE_VERSION | codec::SCENE_WIRE_VERSION));
+    codec::SITE_WIRE_VERSION | codec::WEBMCP_WIRE_VERSION | codec::SCENE_WIRE_VERSION | codec::RENDERER_INIT_WIRE_VERSION));
 
 use crate::{
     DevToolsBoxModel, DevToolsDomSnapshot, DevToolsHighlightGeometry, DevToolsMatchedStyles,
@@ -18,7 +19,7 @@ use crate::{
     NavigationInitiator, PageStats, PerfFrameSample, PerfRollingStats, PerfTrace, ResourceOp,
     RuntimeConfig, RuntimeEvent,
 };
-use makepad_web_net::{Origin, Url};
+use makepad_web_net::{Headers, Origin, Url};
 use makepad_web_types as wt;
 use std::{fmt, net::Ipv4Addr, sync::Arc};
 
@@ -276,6 +277,8 @@ pub enum SiteLoad {
 pub struct NavigationTransfer {
     pub(crate) pending: crate::session::Pending,
     pub(crate) response: Result<FetchedDocument, String>,
+    /// When the navigation began; unknown from another process.
+    pub(crate) started: Option<std::time::Instant>,
 }
 
 impl NavigationTransfer {
@@ -295,12 +298,14 @@ impl NavigationTransfer {
 #[derive(Clone, Debug)]
 pub(crate) struct FetchedDocument {
     pub bytes: Vec<u8>,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub content_type: Option<String>,
     pub mime: String,
     pub final_url: Url,
     pub status: u16,
     pub timing: Option<(makepad_web_net::NetTiming, u8, u64)>,
+    /// The body, when it still arrives. Only a page of this process can take it: it never travels.
+    pub rest: Option<crate::fetch_worker::LiveBody>,
 }
 
 impl SiteLoad {
@@ -376,6 +381,18 @@ impl WheelDispatch {
     }
 }
 
+/// What the site does with a wheel left to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelAct {
+    /// Dispatch it, and scroll by all of it unless a listener cancels it.
+    Scroll,
+    /// Dispatch it and scroll nothing. `WheelResult` returns the delta, zero when a listener
+    /// canceled it: the browser scrolls by it over the next frames.
+    Ask,
+    /// Scroll by one frame's part of a wheel an `Ask` let through. Listeners heard it whole.
+    Step,
+}
+
 #[derive(Clone, Debug)]
 pub enum SiteCommand {
     PlaceTab { tab_id: u64, site: SiteKey, history: Arc<crate::History>, documents: u64, load: SiteLoad,
@@ -413,7 +430,7 @@ pub enum SiteCommand {
     /// A list may have predicted the root movement while an earlier wheel
     /// was out. Acknowledge that movement but place the delta at the site's
     /// actual offset after the earlier wheel.
-    Wheel { tab_id: u64, nav_epoch: u64, doc_incarnation: u64, wheel_seq: u64, dispatch: WheelDispatch,
+    Wheel { tab_id: u64, nav_epoch: u64, doc_incarnation: u64, wheel_seq: u64, dispatch: WheelDispatch, act: WheelAct,
         prediction: Option<(u64, wt::Point)>, x: f32, y: f32, dx: f32, dy: f32 },
     /// Dispatch an already handled wheel. Only the compositor's subsequent
     /// scroll synchronisation may move the viewport for this event.
@@ -458,6 +475,8 @@ impl SiteCommand {
 #[derive(Clone, Debug)]
 pub enum SiteEvent {
     FrameNavigation { tab_id: u64, nav_epoch: u64, navigation: FrameNavigation },
+    /// What a wheel left over: in a child document, the part the page around it scrolls by; for
+    /// `WheelAct::Ask`, all of it or, canceled, nothing.
     WheelResult { tab_id: u64, nav_epoch: u64, wheel_seq: u64, remainder: wt::Point },
     FrameMessage { tab_id: u64, nav_epoch: u64, message: FrameMessage },
     EmbeddedFrames { tab_id: u64, nav_epoch: u64, frames: Vec<EmbeddedFrameRequest> },
@@ -479,7 +498,9 @@ pub enum SiteEvent {
     /// while frozen arrives for it.
     FreezeOutcome { tab_id: u64, document: u64, eligible: bool, approx_bytes: usize },
     QueryReply { req_id: u64, reply: SiteReply },
+    /// A turn of the page runs for this long already. `Responsive` tells of its end.
     Unresponsive { tab_id: u64, elapsed_ms: u64 },
+    Responsive { tab_id: u64 },
     Crashed { tab_id: u64, reason: String },
 }
 

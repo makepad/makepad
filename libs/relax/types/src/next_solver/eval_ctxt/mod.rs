@@ -1,7 +1,7 @@
 // ported from N:rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs @8d1a764
 use super::*;
 use crate::infer::{InferCtxt, opaque_types::{OpaqueTypeStorageEntries, ProvisionalHiddenType}};
-use crate::infer::relate::{TypeRelation, relate_args, solver_relating::SolverRelating};
+use crate::infer::relate::{TypeRelation, relate_args_for_constraints, solver_relating::SolverRelating};
 use crate::infer::region_constraints::ConstraintKind;
 use crate::types::{UniverseIndex, variance::V};
 use crate::next_solver::search_graph::{SearchGraph, SearchGraphConfig, PathKind, LowerAvailableDepth};
@@ -19,7 +19,7 @@ pub struct EvalCtxt<'a, 'tcx> {
     pub(super) delegate: &'a InferCtxt<'tcx>,
     pub(super) solver: &'a mut SolverDelegate<'tcx>,
     pub(super) search_graph: &'a mut SearchGraph,
-    pub(super) var_values: Vec<GenericArg>,
+    pub(super) var_values: &'a [GenericArg],
     pub(super) var_kinds: crate::types::List<super::canonical::PackedCanonicalVarKind>,
     pub(super) max_input_universe: UniverseIndex,
     pub(super) initial_opaque_types_storage_num_entries: OpaqueTypeStorageEntries,
@@ -45,7 +45,7 @@ impl InferCtxt<'_> {
         let mut solver = SolverDelegate::new(self.tcx, prog);
         solver.cause = self.cause; solver.limit = self.recursion_limit;
         let mut ecx = EvalCtxt { inspect: Default::default(), delegate: self, solver: &mut solver, search_graph: &mut graph,
-            var_values: Vec::new(), var_kinds: crate::types::List::EMPTY, max_input_universe: UniverseIndex::ROOT,
+            var_values: &[], var_kinds: crate::types::List::EMPTY, max_input_universe: UniverseIndex::ROOT,
             initial_opaque_types_storage_num_entries: Default::default(), current_goal_kind: CurrentGoalKind::Misc,
             nested_goals: Vec::new(), opaque_accesses: Default::default(), tainted: Ok(()) };
         let result = f(&mut ecx);
@@ -90,11 +90,16 @@ impl InferCtxt<'_> {
     }
 
     pub fn evaluate_root_goal(&self, prog: &crate::program::Program, goal: Goal, stalled_on: Option<&GoalStalledOn>) -> Result<GoalEvaluation, NoSolution> {
+        self.evaluate_pending_goal(prog, goal, stalled_on.cloned())
+    }
+
+    /// Fulfillment can pass the previous stall back unchanged on a retry.
+    pub(super) fn evaluate_pending_goal(&self, prog: &crate::program::Program, goal: Goal, stalled_on: Option<GoalStalledOn>) -> Result<GoalEvaluation, NoSolution> {
         if self.tcx.codedb.is_some() {
             return self.try_evaluate_root_goal(prog, goal).expect("solver declaration metadata").ok_or(NoSolution);
         }
-        if !fast_path::rerunning_stalled_goal_may_make_progress(self, stalled_on) {
-            return Ok(GoalEvaluation { goal, certainty: Certainty::Maybe(stalled_on.unwrap().stalled_maybe_info), has_changed: false, stalled_on: stalled_on.cloned() });
+        if !fast_path::rerunning_stalled_goal_may_make_progress(self, stalled_on.as_ref()) {
+            return Ok(GoalEvaluation { goal, certainty: Certainty::Maybe(stalled_on.as_ref().unwrap().stalled_maybe_info), has_changed: false, stalled_on });
         }
         if stalled_on.is_some() {
             if let Some(result) = fast_path::compute_goal_fast_path(self, prog, &goal) { return Ok(result); }
@@ -173,7 +178,7 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
             _ => CurrentGoalKind::Misc,
         };
         let inspect = if proof_tree.is_noop() { Default::default() } else { proof_tree.new_evaluation_step(values.clone()) };
-        let mut ecx = EvalCtxt { inspect, delegate: &infcx, solver, search_graph: graph, var_values: values,
+        let mut ecx = EvalCtxt { inspect, delegate: &infcx, solver, search_graph: graph, var_values: &values,
             var_kinds: input.canonical.var_kinds, max_input_universe: input.canonical.max_universe,
             initial_opaque_types_storage_num_entries: initial, current_goal_kind: kind,
             nested_goals: Vec::new(), opaque_accesses: Default::default(), tainted: Ok(()) };
@@ -252,9 +257,9 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
                                     "stripping changed {goal:?}, env={:?}", self.delegate.tcx.param_env_by_id(goal.param_env));
                             });
                         }
-                        break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::Yes { accessed_opaques: accesses.clone() }, 0);
+                        break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::Yes { accessed_opaques: *accesses }, 0);
                     }
-                    typing_mode::RerunDecision::EagerlyPropagateToParent => { self.opaque_accesses.update(accesses.clone())?; break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::No, 0); }
+                    typing_mode::RerunDecision::EagerlyPropagateToParent => { self.opaque_accesses.update(&self.delegate.tcx.tys, *accesses)?; break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::No, 0); }
                     typing_mode::RerunDecision::Yes => {},
                 }
             }
@@ -263,8 +268,8 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
             assert!(!accesses.might_rerun());
             (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::No, opaque_types.len())
         };
-        let has_changed = !has_only_region_constraints(&self.delegate.tcx.tys, &response);
-        let (nested, certainty) = canonical::response::instantiate_and_apply_query_response(self.delegate, self.solver.prog, &original, &response);
+        let has_changed = !has_only_region_constraints(self.delegate.tcx, response);
+        let (nested, certainty) = canonical::response::instantiate_and_apply_query_response(self.delegate, self.solver.prog, &original, response);
         let stalled_on = match certainty {
             Certainty::Maybe(maybe) if !has_changed => Some(fast_path::build_stalled_on(self.delegate, &original, maybe, GoalStalledOnOpaques::Yes { num_opaques_in_storage, previously_succeeded_in_erased })),
             _ => None,
@@ -330,7 +335,7 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
     }
     pub(super) fn eq_args(&mut self, env: &ParamEnvId, a: &[GenericArg], b: &[GenericArg]) -> Result<(), NoSolutionOrRerunNonErased> {
         let mut relate = SolverRelating::new(self.delegate, self.solver.prog, V::Inv, env.clone());
-        relate_args(&mut relate, a, b).map_err(|_| NoSolution)?;
+        relate_args_for_constraints(&mut relate, a, b).map_err(|_| NoSolution)?;
         self.add_relate_goals(relate.goals)
     }
     pub(super) fn try_evaluate_added_goals(&mut self) -> Result<Certainty, NoSolutionOrRerunNonErased> {
@@ -387,7 +392,7 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
         }
         drop(inner);
         Ok(canonical::response::canonicalize_query_response(self.delegate, self.max_input_universe,
-            &Response { certainty, var_values: self.var_values.clone(), external_constraints }))
+            ResponseRef { certainty, var_values: self.var_values, external_constraints: &external_constraints }))
     }
     pub(super) fn make_ambiguous_response_no_constraints(&self, maybe: MaybeInfo) -> Canonical<Response> {
         response_no_constraints_raw(&self.delegate.tcx.tys, self.max_input_universe,

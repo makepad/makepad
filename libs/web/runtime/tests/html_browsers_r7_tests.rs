@@ -220,7 +220,7 @@ fn a_frame_response_headers_fetch_its_links_and_refresh_it() {
     route(&mut mock, HOME, "<iframe id=f src='/child'></iframe>");
     let mut child = RawHttpResponse::new(200, b"<body>first".as_slice());
     child.headers = [("Content-Type", "text/html"), ("Link", "</icon>; rel=icon, </next>; rel=next"),
-        ("Refresh", "0; url=/second")].map(|(k, v)| (k.to_string(), v.to_string())).to_vec();
+        ("Refresh", "0; url=/second")].map(|(k, v)| (k.into(), v.into())).to_vec();
     mock.insert("GET", &Url::parse("https://home.test/child").unwrap(), child);
     route(&mut mock, "https://home.test/second", "<body>second");
     route(&mut mock, "https://home.test/icon", "");

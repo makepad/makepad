@@ -31,8 +31,8 @@ fn compile(f: &Func) -> Code {
 fn func(np: bool, na: bool, nb: NanBits) -> Func {
     let mut f = Func::new("lane_splat".into(), 0);
     let (pa, ps, pc, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, ps, pc, pd];
-    f.rets = vec![];
+    f.set_params([pa, ps, pc, pd]);
+    f.set_rets([]);
     f.block();
     let s = f.vreg(Cls::F32);
     let (x, a, c) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
@@ -52,10 +52,9 @@ fn func(np: bool, na: bool, nb: NanBits) -> Func {
         Inst::VStore(pd, 48, d3),
     ];
     for i in insts {
-        f.blocks[0].insts.push(i);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(i, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }

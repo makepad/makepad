@@ -92,6 +92,12 @@ impl<'a> Strike<'a> {
         })
     }
 
+    /// Checks if the strike holds data for a glyph, also in a format [`Strike::get`] doesn't read.
+    pub fn has_data(&self, glyph_id: GlyphId) -> bool {
+        let end = glyph_id.0.checked_add(1).and_then(|next| self.offsets.get(next));
+        self.offsets.get(glyph_id.0).zip(end).map_or(false, |(start, end)| start.to_usize() != end.to_usize())
+    }
+
     /// Returns the number of glyphs in this strike.
     #[inline]
     pub fn len(&self) -> u16 {

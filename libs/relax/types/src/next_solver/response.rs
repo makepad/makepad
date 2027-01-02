@@ -1,7 +1,7 @@
 // ported from N:rustc_type_ir/src/solve/mod.rs @8d1a764
 use super::{GenericArg, Goal};
 use crate::infer::opaque_types::OpaqueTypeKey;
-use crate::types::{TyId, RegionId};
+use crate::types::{List, RegionId, TyId, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NoSolution;
@@ -24,6 +24,7 @@ pub enum GoalSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegionConstraint { RegionOutlives(RegionId, RegionId), TypeOutlives(TyId, RegionId), Eq(RegionId, RegionId) }
 
+/// Interned in the solver cache (`SolverCache::external_constraints`), so equal ids are equal data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ExternalConstraintsData {
     pub region_constraints: Vec<(RegionConstraint, bool)>,
@@ -35,14 +36,83 @@ impl ExternalConstraintsData {
     pub fn is_empty(&self) -> bool {
         self.region_constraints.is_empty() && self.opaque_types.is_empty() && self.normalization_nested_goals.is_empty()
     }
+    pub(crate) fn has_scratch(&self) -> bool {
+        self.region_constraints.iter().any(|(c, _)| matches!(c, RegionConstraint::TypeOutlives(t, _) if t.is_scratch()))
+            || self.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
+            || self.normalization_nested_goals.iter().any(|(_, g)| g.has_scratch())
+    }
+    /// memory report: the vectors' bytes
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.region_constraints.capacity() * std::mem::size_of::<(RegionConstraint, bool)>()
+            + self.opaque_types.capacity() * std::mem::size_of::<(OpaqueTypeKey, TyId)>()
+            + self.normalization_nested_goals.capacity() * std::mem::size_of::<(GoalSource, Goal)>()
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// An interned `ExternalConstraintsData`. It lives as long as the solver cache that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ExternalConstraintsId(pub(super) u32);
+impl ExternalConstraintsId {
+    pub const EMPTY: Self = Self(0);
+    /// Every empty set is EMPTY (interning returns it), so this needs no table read.
+    #[inline(always)]
+    pub fn is_empty(self) -> bool { self.0 == 0 }
+}
+
+/// A canonical response: plain ids, so a cached one is copied out of the solver cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Response {
+    pub certainty: Certainty,
+    pub var_values: List<GenericArg>,
+    pub external_constraints: ExternalConstraintsId,
+}
+impl Response {
+    #[inline(always)]
+    pub fn var_values(self, tys: &Types) -> &[GenericArg] { tys.list(self.var_values) }
+    #[inline]
+    pub(crate) fn view(self, tcx: &crate::tcx::Tcx) -> ResponseRef<'_> {
+        ResponseRef { certainty: self.certainty, var_values: tcx.tys.list(self.var_values), external_constraints: tcx.queries.solver.external_constraints(self.external_constraints) }
+    }
+}
+
+/// A response being built or replayed: it may name inference variables, so it is not interned.
+#[derive(Debug)]
+pub struct ResponseData {
     pub certainty: Certainty,
     pub var_values: Vec<GenericArg>,
     pub external_constraints: ExternalConstraintsData,
 }
+impl ResponseData {
+    #[inline]
+    pub(crate) fn view(&self) -> ResponseRef<'_> {
+        ResponseRef { certainty: self.certainty, var_values: &self.var_values, external_constraints: &self.external_constraints }
+    }
+    /// Interns a canonicalized response.
+    pub(crate) fn intern(self, tcx: &crate::tcx::Tcx) -> Response {
+        Response { certainty: self.certainty, var_values: tcx.tys.mk_list(&self.var_values), external_constraints: tcx.queries.solver.intern_external_constraints(self.external_constraints) }
+    }
+}
+
+/// What a fold reads of either form.
+#[derive(Clone, Copy)]
+pub struct ResponseRef<'a> {
+    pub certainty: Certainty,
+    pub var_values: &'a [GenericArg],
+    pub external_constraints: &'a ExternalConstraintsData,
+}
+
+const _: () = {
+    const fn copy<T: Copy>() {}
+    copy::<Response>();
+    copy::<super::QueryResult>();
+    copy::<super::AccessedOpaques>();
+    copy::<(super::QueryResult, super::AccessedOpaques)>();
+    assert!(std::mem::size_of::<ExternalConstraintsId>() == 4);
+    assert!(std::mem::size_of::<Response>() <= 16);
+    assert!(std::mem::size_of::<super::AccessedOpaques>() <= 8);
+    assert!(std::mem::size_of::<(super::QueryResult, super::AccessedOpaques)>() <= 32);
+};
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub enum Certainty {
     Yes,
@@ -223,9 +293,9 @@ impl MaybeCause {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum SucceededInErased { Yes { accessed_opaques: super::AccessedOpaques }, No }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum GoalStalledOnOpaques {
     No,
     Yes { num_opaques_in_storage: usize, previously_succeeded_in_erased: SucceededInErased },

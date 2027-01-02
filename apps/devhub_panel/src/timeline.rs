@@ -1619,6 +1619,7 @@ impl FleetTimeline {
                             v.push(format!("GPU {g} \u{b7} {vram:.0} GB{busy}"));
                         }
                         v.push(format!("disk {:.0} of {:.0} GB free (floor {:.0})", c.disk_free_gb, c.disk_total_gb, c.disk_floor_gb));
+                        v.extend(makepad_devhub::lease::sched::runners_said(c));
                         if !c.rustc.is_empty() {
                             v.push(format!("rustc {} \u{b7} {} hub features", c.rustc, c.features.len()));
                         }

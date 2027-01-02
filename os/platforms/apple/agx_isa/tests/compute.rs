@@ -119,6 +119,15 @@ const KERNELS: &str = r#"{
             }
         }
     }
+    guarded_id: {
+        src: shader.buffer(u32)
+        dst: shader.buffer_rw(u32)
+        n: shader.uniform(u32)
+        main: fn() {
+            if self.n > 5 { self.dst[global_id().x] = 7 }
+            self.dst[global_id().x] = self.dst[global_id().x] + self.src[global_id().x]
+        }
+    }
     early_return: {
         dst: shader.buffer_rw(u32)
         main: fn() {
@@ -145,8 +154,13 @@ const KERNELS: &str = r#"{
 fn vec_add_uses_three_direct_roots() {
     let (layout, ops) = compile(KERNELS, "vec_add");
     assert_eq!(layout.buffers.len(), 3);
-    assert!(ops.iter().any(|op| matches!(op, Op::ReadId { id: ComputeId::GlobalX, .. })));
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::ReadId { id: ComputeId::GlobalX, .. })).count(), 1);
     assert!(ops.iter().any(|op| matches!(op, Op::Float { op: Apple9Float2Op::Fadd, .. })));
+    // Both inputs are in flight before the one wait which covers them.
+    let first = ops.iter().position(|op| matches!(op, Op::Load { .. })).unwrap();
+    assert!(matches!(ops[first..first + 3], [
+        Op::Load { slot: 1, has_next: true, .. }, Op::Load { slot: 1, has_next: false, .. }, Op::Wait(1),
+    ]));
     for op in ops {
         if let Op::Load { address, format, .. } | Op::Store { address, format, .. } = op {
             assert_eq!(format, DeviceFormat::new(32, 1).unwrap());
@@ -377,6 +391,14 @@ fn decoded_elementwise_results_and_tail_guard() {
     let values = [1f32, 2., 3., 4., -1., -2., -4., -8.].map(f32::to_bits);
     assert_eq!(dispatch("branch_loop", 3, &[("x", &values), ("y", &[u32::MAX; 3])], &[("n", 2)], "y"),
         [10f32.to_bits(), 15f32.to_bits(), u32::MAX]);
+}
+
+#[test]
+fn a_launch_id_read_in_a_skipped_arm_is_read_again_after_it() {
+    let src = &[10, 20, 30][..];
+    let run = |n| dispatch("guarded_id", 3, &[("src", src), ("dst", &[1, 2, 3])], &[("n", n)], "dst");
+    assert_eq!(run(0), [11, 22, 33]);
+    assert_eq!(run(6), [17, 27, 37]);
 }
 
 #[test]

@@ -31,13 +31,13 @@ fn command(repo: &Path, lanes: &[LaneRec], line: &str) -> Result<Command, String
     let name = proto::lane_name(lane);
     let mut live = lanes.iter().filter(|l| l.name == name && l.state == "live");
     let row = live.next().ok_or_else(|| format!("no active checkout for lane {name}"))?;
-    if live.next().is_some() || !Path::new(&row.path).is_absolute() || row.branch != format!("rc-{name}")
+    if live.next().is_some() || !Path::new(row.path.as_str()).is_absolute() || row.branch != format!("rc-{name}")
         || (args[0] == "land" && row.branch != args[1]) {
         return Err(format!("expected a unique active worktree and branch for {name}"));
     }
     let program = repo.join("target/host").join(format!("makepad{}", std::env::consts::EXE_SUFFIX));
     let mut cmd = makepad_remote::group::command(program);
-    cmd.arg("devhub").args(args).current_dir(&row.path).stdin(Stdio::null())
+    cmd.arg("devhub").args(args).current_dir(row.path.as_str()).stdin(Stdio::null())
         .env("DEVHUB_AGENT", agent).env_remove(makepad_devhub_conf::MASTER_ENV);
     Ok(cmd)
 }
@@ -60,7 +60,7 @@ mod tests {
 
     fn lane() -> LaneRec {
         LaneRec { name: "test-lane".into(), branch: "rc-test-lane".into(), state: "live".into(),
-            path: std::env::temp_dir().join("test lane").display().to_string(), ..Default::default() }
+            path: std::env::temp_dir().join("test lane").to_string_lossy().into(), ..Default::default() }
     }
 
     #[test]
@@ -69,7 +69,7 @@ mod tests {
         let repo = std::env::temp_dir().join("main");
         let run = |s| command(&repo, std::slice::from_ref(&row), s).unwrap();
         let cmd = run(r#"{"agent":"msh","args":["test","TEST-lane","demo","--live","--lib","--","two words"]}"#);
-        assert_eq!(cmd.get_current_dir(), Some(Path::new(&row.path)));
+        assert_eq!(cmd.get_current_dir(), Some(Path::new(row.path.as_str())));
         assert_eq!(cmd.get_program(), repo.join("target/host").join(format!("makepad{}", std::env::consts::EXE_SUFFIX)));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["devhub", "test", "TEST-lane", "demo", "--live", "--lib", "--", "two words"]);
         assert!(cmd.get_envs().any(|(k, v)| k == "DEVHUB_AGENT" && v == Some(OsStr::new("msh"))));

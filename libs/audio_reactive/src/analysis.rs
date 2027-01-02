@@ -244,16 +244,16 @@ impl Levels {
 pub fn bind_audio(cx: &Cx, dv: &mut DrawVars, a: &AudioFrame) {
     if let Some(sid) = dv.draw_shader_id {
         let sh = &cx.draw_shaders[sid.index];
-        if let Some(slot) = sh.mapping.textures.iter().position(|t| t.id == live_id!(audio_tex)) {
+        if let Some(slot) = sh.mapping.textures.iter().position(|t| t.id == id!(audio_tex)) {
             dv.set_texture(slot, &a.tex);
         }
     }
-    dv.set_uniform(cx, live_id!(audio_dim), &[a.dim.x, a.dim.y, a.dim.z, a.dim.w]);
-    dv.set_uniform(cx, live_id!(audio_meta), &[a.meta.x, a.meta.y, a.meta.z, a.meta.w]);
-    dv.set_uniform(cx, live_id!(audio_env), &[a.env.x, a.env.y, a.env.z, a.env.w]);
-    dv.set_uniform(cx, live_id!(audio_hit), &[a.hit.x, a.hit.y, a.hit.z, a.hit.w]);
-    dv.set_uniform(cx, live_id!(audio_norm), &[a.norm.x, a.norm.y, a.norm.z, a.norm.w]);
-    dv.set_uniform(cx, live_id!(audio_form), &[a.form.x, a.form.y, a.form.z, a.form.w]);
+    dv.set_uniform(cx, id!(audio_dim), &[a.dim.x, a.dim.y, a.dim.z, a.dim.w]);
+    dv.set_uniform(cx, id!(audio_meta), &[a.meta.x, a.meta.y, a.meta.z, a.meta.w]);
+    dv.set_uniform(cx, id!(audio_env), &[a.env.x, a.env.y, a.env.z, a.env.w]);
+    dv.set_uniform(cx, id!(audio_hit), &[a.hit.x, a.hit.y, a.hit.z, a.hit.w]);
+    dv.set_uniform(cx, id!(audio_norm), &[a.norm.x, a.norm.y, a.norm.z, a.norm.w]);
+    dv.set_uniform(cx, id!(audio_form), &[a.form.x, a.form.y, a.form.z, a.form.w]);
 }
 
 /// The per-frame audio picture: analyser + texture + the publish surface.

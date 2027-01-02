@@ -324,13 +324,11 @@ impl crate::BoxStyle {
 
     /// Borrow an axis at its own length, before repetition to match the opposite axis.
     pub fn bg_position_axis_iter(&self, is_y: bool) -> impl ExactSizeIterator<Item = &crate::LengthPercentage> + Clone {
-        const ZERO: &crate::LengthPercentage = &crate::LengthPercentage::Percent(0.0);
         let kept = self.ext.as_ref().and_then(|e| if is_y { e.bg_pos_y.as_ref() } else { e.bg_pos_x.as_ref() });
         let pairs = &self.paint.background_positions;
-        let len = kept.map_or(pairs.len().max(1), Vec::len);
+        let len = kept.map_or(pairs.len(), Vec::len);
         (0..len).map(move |i| match kept {
             Some(list) => &list[i],
-            None if pairs.is_empty() => ZERO,
             None if is_y => &pairs[i].y,
             None => &pairs[i].x,
         })
@@ -355,7 +353,8 @@ impl crate::BoxStyle {
                 x: xs.get(i % a).cloned().unwrap_or_else(|| zero.clone()),
                 y: ys.get(i % b).cloned().unwrap_or_else(|| zero.clone()),
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let same = xs.len() == ys.len();
         if !same || self.ext.as_ref().is_some_and(|e| e.bg_pos_x.is_some() || e.bg_pos_y.is_some()) {
             let ext = self.ext.get_or_insert_with(Default::default);

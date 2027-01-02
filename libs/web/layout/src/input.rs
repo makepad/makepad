@@ -81,7 +81,7 @@ pub enum LayoutInputNode {
         id: LayoutNodeId,
         /// The element's local name; `br` breaks the line and `body`
         /// lends its background to the canvas.
-        tag: String,
+        tag: makepad_compact_str::CompactStr,
         /// Printing and sizing detach on write with Arc::make_mut.
         style: Arc<ComputedStyle>,
         children: Vec<LayoutInputNode>,
@@ -94,6 +94,8 @@ pub enum LayoutInputNode {
     Text { id: LayoutNodeId, text: String },
 }
 
+const _: () = assert!(std::mem::size_of::<LayoutInputNode>() <= 128);
+
 impl LayoutInputNode {
     /// An element that is not replaced.
     pub fn element(
@@ -104,7 +106,7 @@ impl LayoutInputNode {
     ) -> Self {
         LayoutInputNode::Element {
             id: LayoutNodeId(id),
-            tag: tag.to_string(),
+            tag: tag.into(),
             style: Arc::new(style),
             children,
             table_span: TableSpan::ONE,

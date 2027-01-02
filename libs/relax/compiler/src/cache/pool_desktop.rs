@@ -1,26 +1,27 @@
 //! The desktop backend of the global function pool (relax_pool_wire): [`DesktopPool`] reads,
 //! stages into and publishes one private pool root (pool_io.rs layout). Every process of one trust
 //! scope opens the same root. Leases and stages are files their owners hold locked, so a collector
-//! sees which generations and staged files are in use; collection itself is not here.
+//! sees which generations and staged files are in use; collection itself is in pool_gc.rs, and a
+//! publication that leaves many superseded files starts one.
 
 use super::pool_io::{self, check_cancel, check_writable, compare_stream, parts_len, pool_error, read_selector, staged_len, PoolLayout, SelectorLock, Step};
-use super::pool_index::is_paged;
+use super::pool_index::{check_page, is_paged, parallel};
 use super::pool_delta;
 use super::pool_identity::CrateLogicalId;
-use super::pool_pack::{digest, WireSha};
-use super::pool_publish::{write_parts, StageFill, StageWriter};
+use super::pool_pack::{digest, read_root, PoolOpError, WireSha};
+use super::pool_publish::{slab_build, write_parts, StageFill, StageWriter};
 use super::pool_runtime::desktop_key_for_root;
 use super::{CacheView, Mode, PoolBackendMode};
 use crate::codedb::{AppRecipe, CrateIdentity, Error as InputError, Input};
 use relax_pool_wire::recipe::AppSeal;
-use relax_pool_wire::{page::Catalog, recipe::AppKey, checked_range, to_usize, index::{Index, Section}, Cancel, NeverCancel, PoolError, PoolFile, PoolFileKind, PoolLease, PoolPublisher, PoolReader, PoolStager, PublishOutcome,
+use relax_pool_wire::{page::{Catalog, PageEntry}, recipe::AppKey, checked_range, to_usize, index::{Index, PackEntry, Section}, Cancel, Digest32, FileId16, GenTuple, NeverCancel, PoolError, PoolFile, PoolFileKind, PoolLease, PoolPublisher, PoolReader, PoolStager, PublishOutcome,
     SelectorV2, SourceFence, StageOutcome, WireError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Where to look before opening a cache or constructing a Program. A hit locates a candidate
 /// whose recorded inputs and launch ABI still have to check.
@@ -74,32 +75,279 @@ pub struct DesktopPool {
     /// what SourceFence::sequence is checked against; note_source_mutation advances it
     source_sequence: Arc<AtomicU64>,
     /// a publish ended Unknown: this pool writes nothing more (reopening reads the selection again)
-    uncertain: AtomicBool,
+    uncertain: Arc<AtomicBool>,
     /// the `<seq>` of the next lease or stage name
     next_seq: AtomicU64,
     /// the only app its reader asks for (None: any): what pin_open opens
     app: Option<AppKey>,
+    /// the epoch in which a reader last checked an unsettled pool, what the pool selected then, and
+    /// what was whole of that
+    judged: Mutex<Option<(u64, Result<Option<SelectorV2>, PoolError>, Option<SelectorV2>)>>,
+    /// what its live stages wrote or compared. Files of several stages can make one generation
+    staged: Arc<Mutex<Staged>>,
+    collector: Arc<super::pool_gc::AutoCollect>,
 }
+
+/// The files a pool staged under one mark of a known epoch (pool_io::mark), by the folder of the stage
+/// that claims them: while it does, each is there with the bytes it was given.
+#[derive(Default)]
+struct Staged {
+    mark: Option<u64>,
+    files: HashMap<PathBuf, HashSet<PoolFile>>,
+}
+
+impl Staged {
+    fn note(&mut self, mark: Option<u64>, stage: &Path, file: PoolFile) {
+        if self.mark != mark { *self = Staged { mark, files: HashMap::new() }; }
+        if mark.is_some() { self.files.entry(stage.to_path_buf()).or_default().insert(file); }
+    }
+}
+
+/// A file a generation names, with the digests that prove it.
+enum Named {
+    /// (and the page whose bytes it shares)
+    Page(PageEntry, Option<FileId16>),
+    Pack(PackEntry),
+}
+
+impl Named {
+    /// The stored files its bytes are in.
+    fn stored(&self) -> impl Iterator<Item = PoolFile> {
+        let index = |id| PoolFile { kind: PoolFileKind::Index, id };
+        let (file, base) = match self {
+            Named::Page(p, base) => (index(p.file), base.map(index)),
+            Named::Pack(p) => (PoolFile { kind: PoolFileKind::Pack, id: p.pack_id }, None),
+        };
+        [file].into_iter().chain(base)
+    }
+}
+
+type OpenFiles = RwLock<HashMap<PoolFile, Arc<OpenFile>>>;
+
+/// The files found whole (true) or damaged so far, by their digests.
+type Seen = HashMap<(FileId16, Digest32), bool>;
 
 impl DesktopPool {
     /// The pool at `root`. Mode::On makes its folders (owner-only); read-only and verify make
     /// nothing, and a missing root is a cold store. Err(reason): the root is not this user's
-    /// private folder, or cannot be made.
+    /// private folder, or cannot be made, or what an earlier epoch left in it cannot be settled.
     pub fn open(root: &Path, mode: Mode) -> Result<DesktopPool, String> {
         let layout = PoolLayout::new(root);
         if mode == Mode::On {
-            let dirs = layout.dirs();
-            let fresh = dirs.iter().any(|d| !d.is_dir());
-            for d in &dirs {
+            for d in &layout.dirs() {
                 crate::pack::ensure_private_dir(d)?;
-            }
-            if fresh {
-                pool_io::sync_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
             }
         } else if root.exists() {
             crate::pack::ensure_private_dir(root)?;
         }
-        Ok(DesktopPool { layout, mode, source_sequence: Arc::default(), uncertain: AtomicBool::new(false), next_seq: AtomicU64::new(0), app: None })
+        let pool = DesktopPool { layout, mode, source_sequence: Arc::default(), uncertain: Arc::default(), next_seq: AtomicU64::new(0), app: None,
+            judged: Mutex::default(), staged: Arc::default(), collector: Arc::default() };
+        if mode == Mode::On { pool.settle().map_err(|e| format!("{} cannot be settled after a restart: {e}", root.display()))?; }
+        Ok(pool)
+    }
+
+    /// Whether every read of the pool returns what was written: it was checked in the epoch `now`.
+    /// The mark alone says so, and is read each time: another process may have ended the epoch since.
+    fn trusted(&self, now: u64) -> bool { pool_io::checked_in(&self.layout, now) }
+
+    /// Settles a pool whose epoch is known. Where it is not, each pin and each publication checks what
+    /// it uses (pin_whole, compare_publish), and the first of them ends the epoch before: should that
+    /// one come back, its mark vouches for nothing written meanwhile.
+    fn settle_known(&self) -> Result<(), PoolError> {
+        let done = match pool_io::epoch(self.layout.root()) {
+            Some(now) => self.trusted(now),
+            None => self.layout.epoch().try_exists().is_ok_and(|marked| !marked),
+        };
+        if done { Ok(()) } else { self.settle() }
+    }
+
+    /// What the pool selects in the epoch `now`, of a pool that is not settled what settling it would
+    /// select. The caller holds the selector lock, whose open file keeps the mount.
+    fn selected(&self, now: u64) -> Result<Option<SelectorV2>, PoolError> {
+        if self.trusted(now) { return read_selector(&self.layout); }
+        let found = read_selector(&self.layout);
+        let mut judged = self.judged.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(match &*judged {
+            Some((at, of, whole)) if *at == now && *of == found => *whole,
+            _ => judged.insert((now, found, self.newest_whole(None, &mut Seen::new()))).2,
+        })
+    }
+
+    /// No write of the pool waits on the disk, so after a power loss any file can be missing, short
+    /// or full of zeros. The first writable open of an epoch reads all that the selector names. It
+    /// selects the newest generation that is whole, or none, and drops the slabs, which no digest
+    /// covers and the pool can build again. Its mark goes last: a check cut short starts over.
+    fn settle(&self) -> Result<(), PoolError> {
+        let trusted = |now: Option<u64>| now.is_some_and(|now| self.trusted(now));
+        if trusted(pool_io::epoch(self.layout.root())) { return Ok(()); }
+        let start = std::time::Instant::now();
+        // (the order in which a writer of slabs takes the two)
+        let _slabs = slab_build::hold(self.layout.root())?;
+        let _lock = SelectorLock::exclusive(&self.layout)?;
+        // (read before the check: one that a new mount overtakes marks the epoch that ended)
+        let now = pool_io::epoch(self.layout.root());
+        if trusted(now) { return Ok(()); }
+        let found = read_selector(&self.layout);
+        let whole = self.newest_whole(None, &mut Seen::new());
+        slab_build::clear(self.layout.root())?;
+        self.reselect(&found, &whole)?;
+        *self.staged.lock().unwrap_or_else(|e| e.into_inner()) = Staged::default();
+        if now.is_none() { self.unmark()?; }
+        if let Some(now) = now {
+            let tmp = self.layout.epoch().with_extension("tmp");
+            let _ = std::fs::remove_file(&tmp);
+            crate::os::proc::create_private(&tmp).and_then(|mut f| f.write_all(&pool_io::new_mark(now))).and_then(|()| pool_io::after(Step::EpochWrite))
+                .and_then(|()| std::fs::rename(&tmp, self.layout.epoch()))
+                .map_err(|e| { let _ = std::fs::remove_file(&tmp); pool_error(e) })?;
+        }
+        if crate::run::VERBOSE.load(Ordering::Relaxed) && found != Ok(None) {
+            let what = if found == Ok(whole) { "whole" } else if whole.is_some() { "back to its last whole generation" } else { "damaged: starting empty" };
+            eprintln!("relax pool: checked after a restart in {:.1} ms, {what}", start.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(())
+    }
+
+    /// Selects `whole` where the selector was `found`. The caller holds the exclusive selector lock.
+    fn reselect(&self, found: &Result<Option<SelectorV2>, PoolError>, whole: &Option<SelectorV2>) -> Result<(), PoolError> {
+        if found.as_ref() == Ok(whole) { return Ok(()); }
+        match whole {
+            Some(selector) => self.write_selector(selector).and_then(|()| std::fs::rename(self.layout.selector_tmp(), self.layout.selector())),
+            None => std::fs::remove_file(self.layout.selector()),
+        }.map_err(pool_error)
+    }
+
+    /// What is written from here on is of no epoch that the mark could name.
+    fn unmark(&self) -> Result<(), PoolError> {
+        match std::fs::remove_file(self.layout.epoch()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(pool_error(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the pool selects in an epoch that is not known. The files are read through the handles the
+    /// lease keeps: one opened again could be another mount's.
+    fn pin_whole(&self) -> Option<DesktopLease> {
+        let open = OpenFiles::default();
+        let selector = self.newest_whole(Some(&open), &mut Seen::new())?;
+        let mut lease = self.unregistered(selector);
+        lease.open = open;
+        lease.checked = true;
+        Some(lease)
+    }
+
+    /// The newest generation of which every file is there with the bytes its digests name. The
+    /// selector before the current one counts too: the current one may be lost, or name only one.
+    /// `keep` takes the handles of the files read.
+    fn newest_whole(&self, keep: Option<&OpenFiles>, seen: &mut Seen) -> Option<SelectorV2> {
+        for path in [self.layout.selector(), self.layout.selector_old()] {
+            let Ok(Some(s)) = pool_io::read_selector_at(&path) else { continue };
+            let previous = s.previous.filter(|&t| self.is_whole(keep, t, seen));
+            if self.is_whole(keep, s.current, seen) { return SelectorV2::new(s.current, previous).ok(); }
+            if let Some(t) = previous { return SelectorV2::new(t, None).ok(); }
+        }
+        None
+    }
+
+    /// Any failure counts as damage: what cannot be read now cannot be run either.
+    fn is_whole(&self, keep: Option<&OpenFiles>, tuple: GenTuple, seen: &mut Seen) -> bool {
+        self.names(keep, tuple).is_ok_and(|files| self.are_whole(keep, tuple, files, seen))
+    }
+
+    /// Whether these `files` of the generation `tuple` are.
+    fn are_whole(&self, keep: Option<&OpenFiles>, tuple: GenTuple, mut files: Vec<Named>, seen: &mut Seen) -> bool {
+        let key = |f: &Named| match f { Named::Page(p, _) => (p.file, p.head_sha256), Named::Pack(p) => (p.pack_id, p.sha256) };
+        if files.iter().any(|f| seen.get(&key(f)) == Some(&false)) { return false; }
+        files.retain(|f| !seen.contains_key(&key(f)));
+        // the longest first: one file is one worker's
+        files.sort_by_key(|f| std::cmp::Reverse(match f { Named::Page(p, _) => p.file_len, Named::Pack(p) => p.file_len }));
+        let whole = parallel(files.len(), super::image_workers(), |i| self.check_file(keep, tuple, &files[i]).is_ok());
+        seen.extend(files.iter().map(key).zip(whole.iter().copied()));
+        whole.into_iter().all(|w| w)
+    }
+
+    fn opened(&self, keep: Option<&OpenFiles>, file: PoolFile) -> Result<Arc<OpenFile>, PoolError> {
+        match keep {
+            Some(open) => open_in(open, &self.layout, file),
+            None => OpenFile::open(&self.layout, file).map(Arc::new),
+        }
+    }
+
+    /// A lease that reads `file` through this handle.
+    fn through(&self, of: GenTuple, file: PoolFile, opened: Arc<OpenFile>) -> Result<DesktopLease, PoolError> {
+        let mut lease = self.unregistered(SelectorV2::new(of, None)?);
+        lease.open = RwLock::new([(file, opened)].into());
+        Ok(lease)
+    }
+
+    /// What the generation's root names. The root itself is read against its digest.
+    fn names(&self, keep: Option<&OpenFiles>, tuple: GenTuple) -> Result<Vec<Named>, PoolOpError> {
+        let file = PoolFile { kind: PoolFileKind::Index, id: tuple.index_id };
+        let lease = self.through(tuple, file, self.opened(keep, file)?)?;
+        let root = read_root(self, &lease, tuple, &NeverCancel)?;
+        let mut files = Vec::new();
+        if is_paged(&root) {
+            let catalog = Catalog::decode(&root, tuple, &WireSha)?;
+            for i in 0..catalog.page_count() { files.push(Named::Page(catalog.page(i)?, catalog.page_base(i)?)); }
+            for i in 0..catalog.pack_count() { files.push(Named::Pack(catalog.pack(i)?)); }
+        } else {
+            let index = Index::decode_with(&root, tuple, &WireSha, &NeverCancel)?;
+            for i in 0..index.count(Section::Packs) { files.push(Named::Pack(index.pack(i)?)); }
+        }
+        Ok(files)
+    }
+
+    fn check_file(&self, keep: Option<&OpenFiles>, of: GenTuple, named: &Named) -> Result<(), PoolOpError> {
+        match named {
+            Named::Page(page, _) => {
+                let file = PoolFile { kind: PoolFileKind::Index, id: page.file };
+                let mut opened = self.opened(keep, file)?;
+                if let Some(delta) = &opened.delta {
+                    // A page made from another is read through mappings, where a bad block is a
+                    // signal and no error.
+                    for f in [&*opened.file, &delta.base] { Self::read_through(f, None)?; }
+                    // (the image made for the check does not stay with a kept handle)
+                    let again = OpenFile { file: opened.file.clone(), len: opened.len, delta: Some(delta.again()) };
+                    opened = Arc::new(again);
+                }
+                check_page(self, &self.through(of, file, opened)?, page)
+            }
+            Named::Pack(pack) => {
+                let opened = self.opened(keep, PoolFile { kind: PoolFileKind::Pack, id: pack.pack_id })?;
+                Ok(Self::read_through(&opened.file, Some((pack.file_len, pack.sha256)))?)
+            }
+        }
+    }
+
+    /// Reads the stored bytes of `f`, which are of this length and digest.
+    fn read_through(f: &File, want: Option<(u64, Digest32)>) -> Result<(), PoolError> {
+        let len = f.metadata().map_err(pool_error)?.len();
+        if want.is_some_and(|(n, _)| n != len) { return Err(WireError::Invalid { field: "pool file length" }.into()); }
+        let mut buf = vec![0; (pool_io::CHUNK as u64).min(len) as usize];
+        let mut sha = makepad_core_util::sha256::Sha256::new();
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(buf.len() as u64) as usize;
+            pool_io::read_exact_at(f, at, &mut buf[..n]).map_err(pool_error)?;
+            if want.is_some() { sha.update(&buf[..n]); }
+            at += n as u64;
+        }
+        if want.is_some_and(|(_, digest)| sha.finalize() != digest.0) { return Err(WireError::Invalid { field: "pool file digest" }.into()); }
+        Ok(())
+    }
+
+    fn unregistered(&self, selector: SelectorV2) -> DesktopLease {
+        DesktopLease { selector, layout: self.layout.clone(), path: None, owner: None, open: RwLock::default(), checked: false }
+    }
+
+    /// `selector` whole beside the current one, for a rename under the exclusive lock.
+    fn write_selector(&self, selector: &SelectorV2) -> io::Result<()> {
+        let bytes = selector.encode().map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let tmp = self.layout.selector_tmp();
+        // only a lock holder writes it: one left is a dead publisher's
+        let _ = std::fs::remove_file(&tmp);
+        let written = crate::os::proc::create_private(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| pool_io::after(Step::SelectorWrite));
+        if written.is_err() { let _ = std::fs::remove_file(&tmp); }
+        written
     }
 
     /// Reconciliation changes write authority, while outstanding watchers
@@ -107,6 +355,9 @@ impl DesktopPool {
     pub(super) fn remount(&self) -> Result<Self, String> {
         let mut fresh = Self::open(self.layout.root(), self.mode)?;
         fresh.source_sequence = self.source_sequence.clone();
+        // (a stage of this pool may still name files for a generation of the next, under the same mark)
+        fresh.staged = self.staged.clone();
+        fresh.collector = self.collector.clone();
         Ok(fresh)
     }
 
@@ -145,17 +396,26 @@ impl DesktopPool {
     /// A generation pinned without a write, for a read-only or verify pool. The open handles are
     /// the pin: every file either advertised generation names is opened under the selector lock,
     /// which a collector holds exclusively to sweep, and an unlinked file stays readable through
-    /// its handle. Work scales with the packs the generations name.
+    /// its handle. Work scales with the packs the generations name. In a pool no writer settled in
+    /// this epoch, it pins what a settled one would select.
     fn pin_open(&self) -> Result<Option<DesktopLease>, PoolError> {
         let Some(_lock) = SelectorLock::shared_readonly(&self.layout)? else { return Ok(None) };
-        let Some(selector) = read_selector(&self.layout)? else { return Ok(None) };
-        let lease = DesktopLease { selector, layout: self.layout.clone(), path: None, owner: None, open: RwLock::default() };
+        let Some(now) = pool_io::epoch(self.layout.root()) else { return Ok(self.pin_whole()) };
+        let Some(selector) = self.selected(now)? else { return Ok(None) };
+        let lease = self.unregistered(selector);
+        self.open_files(&lease)?;
+        Ok(Some(lease))
+    }
+
+    /// Opens every file the generations of `lease` name.
+    fn open_files(&self, lease: &DesktopLease) -> Result<(), PoolError> {
+        let selector = lease.selector;
         for (tuple, current) in [(Some(selector.current), true), (selector.previous, false)] {
             let Some(tuple) = tuple else { continue };
             let file = PoolFile { kind: PoolFileKind::Index, id: tuple.index_id };
             let held = (|| {
-                let mut root = vec![0; to_usize(self.file_len(&lease, file)?, "root length")?];
-                self.read_at(&lease, file, 0, &mut root)?;
+                let mut root = vec![0; to_usize(self.file_len(lease, file)?, "root length")?];
+                self.read_at(lease, file, 0, &mut root)?;
                 if !is_paged(&root) {
                     let index = Index::decode_with(&root, tuple, &WireSha, &NeverCancel)?;
                     for i in 0..index.count(Section::Packs) {
@@ -175,6 +435,30 @@ impl DesktopPool {
             // the fallback generation is no part of this launch: its damage is its next reader's
             if current { held?; }
         }
+        Ok(())
+    }
+
+    /// A lease that a collector sees. `repaired`: only of a pool that is settled, else an error.
+    fn pin_registered(&self, repaired: bool) -> Result<Option<DesktopLease>, PoolError> {
+        let _lock = SelectorLock::shared(&self.layout)?;
+        let now = pool_io::epoch(self.layout.root());
+        if repaired && !now.is_some_and(|now| self.trusted(now)) { return Err(PoolError::Io); }
+        let lease = match now {
+            Some(now) => self.selected(now)?.map(|selector| self.unregistered(selector)),
+            None => self.pin_whole(),
+        };
+        let Some(mut lease) = lease else { return Ok(None) };
+        let dir = self.layout.leases();
+        if let Err(e) = pool_io::create_private_dir(&dir) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(pool_error(e));
+            }
+        }
+        let (path, mut file) = self.create_unique(&dir, ".lease", crate::os::proc::create_private)?;
+        lease.path = Some(path);
+        file.lock_shared().map_err(pool_error)?;
+        file.write_all(&lease.selector.encode()?).map_err(pool_error)?;
+        lease.owner = Some(file);
         Ok(Some(lease))
     }
 
@@ -209,9 +493,26 @@ impl DesktopPool {
         self.source_sequence.fetch_add(1, Ordering::Release);
     }
 
-    /// Err(ReadOnly) for a read-only or verify cache, and once a publish ended Unknown.
+    /// Err(ReadOnly) for a read-only or verify cache, and once a publish ended Unknown. It may settle
+    /// the pool, so the caller holds no lock of it.
     pub(super) fn check_writes(&self) -> Result<(), PoolError> {
         check_writable(self.mode)?;
+        self.settle_known()?;
+        self.check_certain()
+    }
+
+    /// `check_writes` again, for a caller that has taken the selector lock since. Settling would wait
+    /// for that lock: a pool whose epoch ended in between fails the write. The epoch's mark, if it is known.
+    pub(super) fn check_writes_locked(&self) -> Result<Option<u64>, PoolError> {
+        let mark = match pool_io::epoch(self.layout.root()) {
+            Some(now) => Some(pool_io::mark(&self.layout, now).ok_or(PoolError::Io)?),
+            None => None,
+        };
+        self.check_certain()?;
+        Ok(mark)
+    }
+
+    fn check_certain(&self) -> Result<(), PoolError> {
         if self.uncertain.load(Ordering::Acquire) {
             return Err(PoolError::ReadOnly);
         }
@@ -231,7 +532,7 @@ impl DesktopPool {
         }
     }
 
-    /// Stage the `len` bytes `fill` writes through a single claim and durable link. The claim may
+    /// Stage the `len` bytes `fill` writes through a single claim and link. The claim may
     /// already hold `written` spans at their offsets; their exact slices are not written again.
     fn stage_claimed(&self, f: &mut File, claim: &Path, file: PoolFile, len: u64, fill: &mut StageFill<'_>,
         written: &[(u64, &[u8])], cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
@@ -243,7 +544,6 @@ impl DesktopPool {
         fill(&mut claimed)?;
         claimed.finish()?;
         pool_io::after(Step::StageWrite).map_err(pool_error)?;
-        pool_io::order(f).and_then(|()| pool_io::after(Step::StageSync)).map_err(pool_error)?;
         check_cancel(cancel)?;
         // a link never replaces a name: the create-exclusive step
         match std::fs::hard_link(claim, target).and_then(|()| pool_io::after(Step::StageLink)) {
@@ -252,7 +552,6 @@ impl DesktopPool {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return compare_stream(target, len, fill, cancel)?.ok_or(PoolError::NotFound),
             Err(e) => return Err(pool_error(e)),
         }
-        pool_io::order_dir(&self.layout.kind_dir(file.kind)).and_then(|()| pool_io::after(Step::StageDirSync)).map_err(pool_error)?;
         Ok(StageOutcome::Written)
     }
 }
@@ -266,12 +565,15 @@ pub struct DesktopLease {
     path: Option<PathBuf>,
     /// the lease file's handle, holding its lock (None once dropped)
     owner: Option<File>,
-    open: RwLock<HashMap<PoolFile, Arc<OpenFile>>>,
+    open: OpenFiles,
+    /// `open` has every file of the generation, checked: a name is not opened again (pin_whole)
+    checked: bool,
 }
 
 /// A pool file a lease opened, and its length: a pool file never changes.
 pub(super) struct OpenFile {
-    file: File,
+    /// (shared with who keeps the file past the lease)
+    file: Arc<File>,
     len: u64,
     delta: Option<pool_delta::Delta>,
 }
@@ -281,7 +583,7 @@ impl OpenFile {
         let file = File::open(layout.file(key)).map_err(pool_error)?;
         let len = file.metadata().map_err(pool_error)?.len();
         let delta = if key.kind == PoolFileKind::Index { pool_delta::Delta::open(layout, &file, len)? } else { None };
-        Ok(Self { len: delta.as_ref().map_or(len, |d| d.len), file, delta })
+        Ok(Self { len: delta.as_ref().map_or(len, |d| d.len), file: Arc::new(file), delta })
     }
 
     pub(super) fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
@@ -293,6 +595,23 @@ impl OpenFile {
         }
         pool_io::read_exact_at(&self.file, offset, out).map_err(pool_error)
     }
+}
+
+/// `file` as `open` has it, opened if it is not there. The base of a delta goes in beside it: one
+/// handle for each file, whoever reads it.
+fn open_in(open: &OpenFiles, layout: &PoolLayout, file: PoolFile) -> Result<Arc<OpenFile>, PoolError> {
+    if let Some(f) = open.read().unwrap_or_else(|e| e.into_inner()).get(&file) {
+        return Ok(f.clone());
+    }
+    let mut opened = OpenFile::open(layout, file)?;
+    let mut open = open.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(delta) = &mut opened.delta {
+        let len = delta.base.metadata().map_err(pool_error)?.len();
+        let base = open.entry(PoolFile { kind: PoolFileKind::Index, id: delta.base_id })
+            .or_insert_with(|| Arc::new(OpenFile { file: delta.base.clone(), len, delta: None }));
+        delta.base = base.file.clone();
+    }
+    Ok(open.entry(file).or_insert_with(|| Arc::new(opened)).clone())
 }
 
 impl DesktopLease {
@@ -316,13 +635,17 @@ impl DesktopLease {
         Ok(Some(Arc::new(map)))
     }
 
+    /// The stored file, for a reader that keeps it past the lease: through the lease's handle if it has
+    /// one. The lease keeps no handle opened here.
+    pub(super) fn stored_file(&self, file: PoolFile) -> Result<Arc<File>, PoolError> {
+        if let Some(open) = self.open.read().unwrap_or_else(|e| e.into_inner()).get(&file) { return Ok(open.file.clone()); }
+        if self.checked { return Err(PoolError::NotFound); }
+        File::open(self.layout.file(file)).map(Arc::new).map_err(pool_error)
+    }
+
     fn open_file(&self, file: PoolFile) -> Result<Arc<OpenFile>, PoolError> {
-        if let Some(f) = self.open.read().unwrap_or_else(|e| e.into_inner()).get(&file) {
-            return Ok(f.clone());
-        }
-        let opened = OpenFile::open(&self.layout, file)?;
-        let mut open = self.open.write().unwrap_or_else(|e| e.into_inner());
-        Ok(open.entry(file).or_insert_with(|| Arc::new(opened)).clone())
+        if self.checked { return self.open.read().unwrap_or_else(|e| e.into_inner()).get(&file).cloned().ok_or(PoolError::NotFound); }
+        open_in(&self.open, &self.layout, file)
     }
 }
 
@@ -354,7 +677,9 @@ impl AsRef<[u8]> for crate::pack::Bytes {
     fn as_ref(&self) -> &[u8] { self }
 }
 
-impl relax_pool_wire::MappedBytes for crate::pack::Bytes {}
+impl relax_pool_wire::MappedBytes for crate::pack::Bytes {
+    fn keep_resident(&self, range: std::ops::Range<usize>) { crate::pack::Bytes::keep_resident(self, range); }
+}
 
 impl PoolReader for DesktopPool {
     type Lease = DesktopLease;
@@ -364,20 +689,13 @@ impl PoolReader for DesktopPool {
     /// nothing and pins through its open files (pin_open).
     fn pin_generation(&self) -> Result<Option<DesktopLease>, PoolError> {
         if self.mode != Mode::On { return self.pin_open(); }
-        let _lock = SelectorLock::shared(&self.layout)?;
-        let Some(selector) = read_selector(&self.layout)? else { return Ok(None) };
-        let dir = self.layout.leases();
-        if let Err(e) = pool_io::create_private_dir(&dir) {
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(pool_error(e));
-            }
-        }
-        let (path, mut file) = self.create_unique(&dir, ".lease", crate::os::proc::create_private)?;
-        let mut lease = DesktopLease { selector, layout: self.layout.clone(), path: Some(path), owner: None, open: RwLock::default() };
-        file.lock_shared().map_err(pool_error)?;
-        file.write_all(&selector.encode()?).map_err(pool_error)?;
-        lease.owner = Some(file);
-        Ok(Some(lease))
+        self.settle_known()?;
+        self.pin_registered(false)
+    }
+
+    fn pin_unrepaired(&self) -> Result<Option<DesktopLease>, PoolError> {
+        if self.mode != Mode::On { return self.pin_open(); }
+        self.pin_registered(true)
     }
 
     fn file_len(&self, lease: &DesktopLease, file: PoolFile) -> Result<u64, PoolError> {
@@ -401,10 +719,14 @@ pub struct DesktopStage {
     dir: PathBuf,
     /// the owner file's handle, holding its lock (None once dropped)
     owner: Option<File>,
+    /// its pool's
+    staged: Arc<Mutex<Staged>>,
 }
 
 impl Drop for DesktopStage {
     fn drop(&mut self) {
+        // (first: from here on a collector may take the files)
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).files.remove(&self.dir);
         let Some(_lock) = unregister_guard(&self.layout) else { return };
         drop(self.owner.take());
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -420,9 +742,9 @@ impl PoolStager for DesktopPool {
         self.check_writes()?;
         // a collector never sees the stage before its owner is locked
         let _lock = SelectorLock::shared(&self.layout)?;
-        self.check_writes()?;
+        self.check_writes_locked()?;
         let (dir, ()) = self.create_unique(&self.layout.staging(), "", pool_io::create_private_dir)?;
-        let mut stage = DesktopStage { layout: self.layout.clone(), dir, owner: None };
+        let mut stage = DesktopStage { layout: self.layout.clone(), dir, owner: None, staged: self.staged.clone() };
         let owner = crate::os::proc::create_private(&stage.dir.join(pool_io::STAGE_OWNER)).map_err(pool_error)?;
         owner.lock_shared().map_err(pool_error)?;
         stage.owner = Some(owner);
@@ -439,6 +761,8 @@ impl PoolStager for DesktopPool {
 pub struct IndexSpan<'a> {
     path: PathBuf,
     file: File,
+    /// the epoch's mark at its claim
+    mark: Option<u64>,
     written: Vec<(u64, &'a [u8])>,
 }
 
@@ -505,29 +829,30 @@ impl StageWriter for ClaimWriter<'_, '_> {
 }
 
 impl DesktopPool {
-    fn claim(&self, stage: &DesktopStage, claim: &Path, cancel: &dyn Cancel) -> Result<Option<File>, PoolError> {
+    /// The new claim, or None if the stage has it, and the epoch's mark now.
+    fn claim(&self, stage: &DesktopStage, claim: &Path, cancel: &dyn Cancel) -> Result<(Option<File>, Option<u64>), PoolError> {
         self.check_writes()?;
         check_cancel(cancel)?;
         if self.layout != stage.layout { return Err(WireError::Invalid { field: "foreign pool stage" }.into()); }
         // Even an existing stage may claim an orphan. Register before a collector
         // scans claims or after it sweeps, then write without the selector lock.
         let _lock = SelectorLock::shared(&self.layout)?;
-        self.check_writes()?;
+        let now = self.check_writes_locked()?;
         match crate::os::proc::create_private(claim) {
-            Ok(f) => Ok(Some(f)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Ok(f) => Ok((Some(f), now)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok((None, now)),
             Err(e) => Err(pool_error(e)),
         }
     }
 
     /// The binding table is ready before the cold tables or page header.
-    /// Its claim stays private until the regular stage sync and atomic link.
+    /// Its claim stays private until the regular stage's atomic link.
     pub(super) fn stage_span<'a>(&self, stage: &DesktopStage, file: PoolFile, offset: u64, bytes: &'a [u8],
         cancel: &dyn Cancel) -> Result<Option<IndexSpan<'a>>, PoolError> {
         if file.kind != PoolFileKind::Index { return Err(invalid_index_offset()); }
         let path = stage.dir.join(pool_io::file_name(file));
-        let Some(file) = self.claim(stage, &path, cancel)? else { return Ok(None) };
-        IndexSpan { path, file, written: Vec::new() }.append(offset, bytes, cancel).map(Some)
+        let (Some(file), mark) = self.claim(stage, &path, cancel)? else { return Ok(None) };
+        IndexSpan { path, file, mark, written: Vec::new() }.append(offset, bytes, cancel).map(Some)
     }
 
     pub(super) fn stage_parts(&self, stage: &mut DesktopStage, file: PoolFile, parts: &[&[u8]], cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
@@ -541,45 +866,63 @@ impl DesktopPool {
 
     /// The claim goes first (an empty file named as `file` in the stage), so a collector keeps a
     /// present file from the moment it is compared. `fill` writes into the claim, so no side holds
-    /// the file whole, and the write is flushed before its link names it in the pool. A failure or
+    /// the file whole, and all of it is written before its link names it in the pool. A failure or
     /// cancel removes the claim. A file already linked stays whole.
     pub(super) fn finish_stream(&self, stage: &DesktopStage, file: PoolFile, len: u64, fill: &mut StageFill<'_>,
         span: Option<IndexSpan<'_>>, cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
         let target = self.layout.file(file);
         let claim = stage.dir.join(pool_io::file_name(file));
-        let (mut f, written) = match span {
+        let (mut f, mark, written) = match span {
             Some(mut span) => {
                 if span.path != claim || self.layout != stage.layout { return Err(invalid_index_offset()); }
                 self.check_writes()?;
                 span.file.rewind().map_err(pool_error)?;
-                (span.file, span.written)
+                (span.file, span.mark, span.written)
             }
             None => match self.claim(stage, &claim, cancel)? {
-                Some(f) => (f, Vec::new()),
-                None => return compare_stream(&target, len, fill, cancel)?.ok_or(PoolError::NotFound),
+                (Some(f), mark) => (f, mark, Vec::new()),
+                // (the stage vouches once the claim's owner is done: that one can still fail and remove it)
+                (None, _) => return compare_stream(&target, len, fill, cancel)?.ok_or(PoolError::NotFound),
             }
         };
-        let staged = self.stage_claimed(&mut f, &claim, file, len, fill, &written, cancel);
-        if staged.is_err() {
-            drop(f);
-            let _ = std::fs::remove_file(&claim);
+        match self.stage_claimed(&mut f, &claim, file, len, fill, &written, cancel) {
+            Ok(outcome) => {
+                stage.staged.lock().unwrap_or_else(|e| e.into_inner()).note(mark, &stage.dir, file);
+                Ok(outcome)
+            }
+            Err(e) => {
+                drop(f);
+                let _ = std::fs::remove_file(&claim);
+                Err(e)
+            }
         }
-        staged
     }
 }
 
 impl PoolPublisher for DesktopPool {
     /// Under the exclusive selector lock: the compare (selector, source sequence, advance), the
-    /// candidate's root present at its length, then the next selector written and flushed beside
-    /// the current one, renamed over it and the root folder flushed. A failure before the rename
-    /// is an error with nothing selected changed; from the rename on it is Unknown, and this pool
-    /// writes nothing more. The fence's seal is proved by the candidate's index, not here.
+    /// candidate's root present at its length and read against its digest, as is every file it names but
+    /// those a live stage of this pool holds under the same mark or the selected generation has, then the next selector written beside the current
+    /// one, which is kept under another name, and renamed over it. A failure before the rename is an
+    /// error with nothing selected changed; from the rename on it is Unknown, and this pool writes
+    /// nothing more. The fence's seal is proved by the candidate's index, not here.
     fn compare_publish(&self, expected: Option<&SelectorV2>, source: &SourceFence, candidate: &SelectorV2) -> Result<PublishOutcome, PoolError> {
         self.check_writes()?;
         let _lock = SelectorLock::exclusive(&self.layout)?;
-        self.check_writes()?;
-        // a damaged selector is an error: only an explicit reset replaces it
-        let observed = read_selector(&self.layout)?;
+        let now = self.check_writes_locked()?;
+        let found = read_selector(&self.layout);
+        let mut seen = Seen::new();
+        let observed = match now {
+            // a damaged selector is an error: only an explicit reset replaces it
+            Some(_) => found?,
+            // No settling came before: select what a pin does (pin_whole), or `expected` never matches.
+            None => {
+                self.unmark()?;
+                let whole = self.newest_whole(None, &mut seen);
+                self.reselect(&found, &whole)?;
+                whole
+            }
+        };
         if observed.as_ref() == Some(candidate) || observed.as_ref() != expected || source.sequence != self.source_sequence() {
             return Ok(PublishOutcome::Unchanged { observed });
         }
@@ -588,28 +931,31 @@ impl PoolPublisher for DesktopPool {
         if std::fs::metadata(self.layout.file(root)).map_err(pool_error)?.len() != candidate.current.root_len {
             return Err(WireError::Invalid { field: "selected root length" }.into());
         }
-        let bytes = candidate.encode()?;
-        let tmp = self.layout.selector_tmp();
-        // only a lock holder writes it: one left is a dead publisher's
-        let _ = std::fs::remove_file(&tmp);
-        let written = crate::os::proc::create_private(&tmp).and_then(|mut f| {
-            f.write_all(&bytes)?;
-            pool_io::after(Step::SelectorWrite)?;
-            pool_io::order(&f)?;
-            pool_io::after(Step::SelectorSync)
-        });
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(pool_error(e));
+        let damaged = || WireError::Invalid { field: "staged generation" };
+        let mut files = self.names(None, candidate.current).map_err(|_| damaged())?;
+        if now.is_some() {
+            // Settling checked what is selected, and this pool's live stages hold what they wrote. The
+            // rest may be another pool's, of an epoch before, or swept since its stage ended.
+            let mut whole: HashSet<PoolFile> = observed.and_then(|s| self.names(None, s.current).ok()).unwrap_or_default().iter().flat_map(Named::stored).collect();
+            let staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+            if staged.mark == now { whole.extend(staged.files.values().flatten()); }
+            files.retain(|f| f.stored().any(|file| !whole.contains(&file)));
         }
-        let replaced = std::fs::rename(&tmp, self.layout.selector())
-            .and_then(|()| pool_io::after(Step::SelectorRename))
-            .and_then(|()| pool_io::order_dir(self.layout.root()))
-            .and_then(|()| pool_io::after(Step::SelectorDirSync));
+        if !self.are_whole(None, candidate.current, files, &mut seen) { return Err(damaged().into()); }
+        candidate.encode()?;
+        self.write_selector(candidate).map_err(pool_error)?;
+        // What a power loss leaves of the new selector may be nothing (newest_whole). The pool does
+        // without the old one where it cannot be kept.
+        let old = self.layout.selector_old();
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::hard_link(self.layout.selector(), &old);
+        let replaced = std::fs::rename(self.layout.selector_tmp(), self.layout.selector())
+            .and_then(|()| pool_io::after(Step::SelectorRename));
         if replaced.is_err() {
             self.uncertain.store(true, Ordering::Release);
             return Ok(PublishOutcome::Unknown);
         }
+        self.collector.after_publish(&self.layout, &self.uncertain);
         Ok(PublishOutcome::Committed { generation: candidate.current.generation })
     }
 }
@@ -617,7 +963,6 @@ impl PoolPublisher for DesktopPool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use relax_pool_wire::{Digest32, FileId16, GenTuple, NeverCancel};
     use std::cell::Cell;
 
     #[test]
@@ -647,7 +992,7 @@ pub(super) mod tests {
             script, probes: recorded.iter().map(|i| (i.clone(), bytes(i).as_deref().map(digest))).collect(),
             late: [(late.clone(), proof)].into(),
         };
-        let mut recipe = AppRecipe { root: 0, crates: vec![krate], order: FrontOrder { set: 1, identity: 2, common: 0 }, provided_host: None };
+        let mut recipe = AppRecipe { root: 0, crates: vec![krate], order: FrontOrder { set: 1, identity: 2, common: 0 }, provided_host: None, interfaces: Default::default() };
         let read = |owner: &CrateIdentity, i: &Input| { assert_eq!(owner, &id); Ok(bytes(i)) };
         assert_eq!(lookup.verify_inputs(&seal, &recipe, || 5, read), Ok(SourceFence { sequence: 5, seal: seal.source_seal }));
         for bad in [crate::cache::pool_pack::tests::seal(2), AppSeal { source_seal: Digest32::ZERO, ..seal }] {
@@ -702,9 +1047,16 @@ pub(super) mod tests {
 
     /// Stages index `n` as generation `g`'s root; its tuple.
     fn stage_root(pool: &DesktopPool, stage: &mut DesktopStage, g: u64, n: u8) -> GenTuple {
-        let root = bytes(n, 100 + n as usize);
+        let root = empty_root(g);
         assert_eq!(pool.stage_immutable(stage, index(n), &root, &NeverCancel), Ok(StageOutcome::Written));
-        GenTuple { generation: g, index_id: index(n).id, root_len: root.len() as u64, root_sha256: Digest32([n; 32]) }
+        GenTuple { generation: g, index_id: index(n).id, root_len: root.len() as u64, root_sha256: digest(&root) }
+    }
+
+    /// A root that names no file.
+    fn empty_root(g: u64) -> Vec<u8> {
+        let mut root = Vec::new();
+        relax_pool_wire::page::encode_catalog(g, &[], &[], &[], &mut root).unwrap();
+        root
     }
 
     fn fence(pool: &DesktopPool) -> SourceFence {
@@ -982,7 +1334,12 @@ pub(super) mod tests {
             assert!(!pool.layout.file(pack(6)).exists(), "{mode:?} staged");
             assert_eq!(read_selector(&pool.layout), Ok(Some(g1)), "{mode:?} published");
             assert_eq!(ro.probe_selector(), Ok(Some(g1)));
+            assert_eq!(*ro.pin_generation().unwrap().unwrap().selector(), g1);
+            let root = pool.layout.file(index(1));
+            let whole = std::fs::read(&root).unwrap();
+            std::fs::write(&root, bytes(1, whole.len())).unwrap();
             assert!(matches!(ro.pin_generation(), Err(PoolError::Wire(_))), "{mode:?} pinned a root that is no index");
+            std::fs::write(&root, whole).unwrap();
         }
         assert_eq!(names(&stage.dir).len(), 3, "a refused stage left a claim");
     }
@@ -1052,6 +1409,468 @@ pub(super) mod tests {
         assert_eq!(tree(&root.0), after, "dropping a read-only pin changed the pool");
     }
 
+    /// Publishes function `f` for app 1 as the next generation of `pool`.
+    fn publish_next(pool: &DesktopPool, ids: &crate::cache::pool_pack::FileIds, f: u32) -> SelectorV2 {
+        use crate::cache::pool_pack::{publish_merge, tests::{committed, install, prove_fixture, shared_cert, small_goals, writer, Bodies}, MergeBatch, MutationGate};
+        let gate = MutationGate::new();
+        let source = SourceFence { sequence: pool.source_sequence(), seal: crate::cache::pool_pack::tests::seal(1).source_seal };
+        let proof = || source;
+        let mut b = Bodies::default();
+        b.add(f, shared_cert(f, 1), relax_pool_wire::TierRank::O1, 4096);
+        let batch = MergeBatch { functions: b.candidates(), data: vec![], apps: vec![install(1, &[f], 1, &[])] };
+        committed(publish_merge(pool, &writer(&gate, ids, &proof), &batch, &mut prove_fixture, &small_goals()).unwrap()).0
+    }
+
+    /// The pool files of `layout`.
+    fn stored(layout: &PoolLayout) -> Vec<PathBuf> {
+        [PoolFileKind::Pack, PoolFileKind::Index].iter().flat_map(|&k| names(&layout.kind_dir(k)).into_iter().map(move |n| layout.kind_dir(k).join(n))).collect()
+    }
+
+    const LOSSES: [fn(&Path); 5] = [
+        |p| std::fs::remove_file(p).unwrap(),
+        |p| std::fs::write(p, b"").unwrap(),
+        |p| { let b = std::fs::read(p).unwrap(); std::fs::write(p, &b[..b.len() / 2]).unwrap() },
+        |p| { let b = std::fs::read(p).unwrap(); std::fs::write(p, vec![0; b.len()]).unwrap() },
+        |p| { let mut b = std::fs::read(p).unwrap(); *b.last_mut().unwrap() ^= 1; std::fs::write(p, b).unwrap() },
+    ];
+
+    /// A power loss that took any file of the newest generation: the next epoch selects the one
+    /// before it, whole, for a reader that writes nothing too, and the pool publishes on from there.
+    #[test]
+    fn pool_desktop_power_loss_falls_back_to_the_last_whole_generation() {
+        use crate::cache::pool_pack::{tests::check_closure, FileIds};
+        let mut lost = 0;
+        for at in 0.. {
+            let mut damaged = false;
+            for loss in LOSSES {
+                let root = TempRoot::new("power");
+                pool_io::set_epoch(&root.0, Some(5));
+                let ids = FileIds::seeded(77);
+                let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+                let g1 = publish_next(&pool, &ids, 0);
+                let before = stored(&pool.layout);
+                let g2 = publish_next(&pool, &ids, 1);
+                assert_eq!(g2.previous, Some(g1.current));
+                let Some(file) = stored(&pool.layout).into_iter().filter(|f| !before.contains(f)).nth(at) else { break };
+                damaged = true;
+                drop(pool);
+                loss(&file);
+                std::fs::write(PoolLayout::new(&root.0).epoch(), [0; 8]).unwrap();
+                let ro = DesktopPool::open(&root.0, Mode::ReadOnly).unwrap();
+                for _ in 0..2 { assert_eq!(check_closure(&ro).0.current, g1.current, "{}", file.display()); }
+                assert_eq!(read_selector(&ro.layout), Ok(Some(g2)), "a reader changed the pool");
+                let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+                assert_eq!(check_closure(&pool).0, SelectorV2::new(g1.current, None).unwrap(), "{}", file.display());
+                assert_eq!(check_closure(&ro).0.current, g1.current);
+                assert_eq!(publish_next(&pool, &ids, 2).previous, Some(g1.current));
+                check_closure(&pool);
+                lost += 1;
+            }
+            if !damaged { break; }
+        }
+        assert!(lost >= 3 * LOSSES.len(), "a generation is a root, a page and a pack: {lost}");
+    }
+
+    /// A lost selector gives way to the one it replaced. With nothing whole left the pool is a cold
+    /// store, never an error. An intact pool stays as it is, whatever its mark says. So it is too where
+    /// the epoch is not known, and no mark is left.
+    #[test]
+    fn pool_desktop_power_loss_of_the_selector_or_of_everything() {
+        use crate::cache::pool_pack::{tests::check_closure, FileIds};
+        for (loss, epoch) in LOSSES.into_iter().flat_map(|l| [(l, Some(5)), (l, None)]) {
+            let root = TempRoot::new("power-all");
+            pool_io::set_epoch(&root.0, epoch);
+            let ids = FileIds::seeded(78);
+            let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+            let layout = pool.layout.clone();
+            let marked = || epoch.is_some_and(|e| pool_io::checked_in(&layout, e));
+            let unmark = || { let _ = std::fs::remove_file(layout.epoch()); };
+            let g1 = publish_next(&pool, &ids, 0);
+            let g2 = publish_next(&pool, &ids, 1);
+            for mark in [&[][..], &[1; 7], &[2; 8]] {
+                std::fs::write(layout.epoch(), mark).unwrap();
+                assert_eq!(check_closure(&DesktopPool::open(&root.0, Mode::On).unwrap()).0, g2);
+                assert_eq!(marked(), epoch.is_some());
+            }
+            loss(&layout.selector());
+            unmark();
+            assert_eq!(check_closure(&DesktopPool::open(&root.0, Mode::ReadOnly).unwrap()).0, g1);
+            assert_eq!(check_closure(&DesktopPool::open(&root.0, Mode::On).unwrap()).0, g1);
+            for file in stored(&layout) { loss(&file); }
+            unmark();
+            assert!(DesktopPool::open(&root.0, Mode::Verify).unwrap().pin_generation().unwrap().is_none());
+            let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+            assert!(pool.pin_generation().unwrap().is_none());
+            assert_eq!(publish_next(&pool, &ids, 3).current.generation, 1);
+            check_closure(&pool);
+        }
+    }
+
+    /// A publisher that outlives its epoch trusts the pool no more. While the damage a new epoch finds
+    /// cannot be settled, neither it nor a new open gives out the pool; then both have what is whole.
+    #[test]
+    fn a_retained_publisher_is_settled_again_in_a_new_epoch() {
+        use crate::cache::pool_pack::FileIds;
+        let root = TempRoot::new("retained");
+        pool_io::set_epoch(&root.0, Some(1));
+        let ids = FileIds::seeded(79);
+        let writer = DesktopPool::open(&root.0, Mode::On).unwrap();
+        let g1 = publish_next(&writer, &ids, 0);
+        let before = stored(&writer.layout);
+        let g2 = publish_next(&writer, &ids, 1);
+        let kept = crate::store::desktop_pool(&root.0).unwrap();
+        let selected = || kept.pin_generation().map(|pin| *pin.unwrap().selector());
+        assert_eq!(selected(), Ok(g2));
+        let slab = root.0.join(slab_build::FOLDER).join(slab_build::launch_name(&Digest32([7; 32])));
+        std::fs::write(&slab, b"damaged").unwrap();
+        let lost = stored(&writer.layout).into_iter().find(|f| !before.contains(f)).unwrap();
+        std::fs::remove_file(lost).unwrap();
+
+        pool_io::set_epoch(&root.0, Some(2));
+        assert_eq!(writer.check_writes_locked(), Err(PoolError::Io), "a writer under the selector lock");
+        pool_io::cut_after(Some(Step::EpochWrite));
+        let (opened, pinned) = (crate::store::desktop_pool(&root.0).map(|_| ()), selected());
+        pool_io::cut_after(None);
+        assert!(opened.is_err() && pinned == Err(PoolError::Io), "{opened:?} {pinned:?}");
+        assert!(pool_io::checked_in(&writer.layout, 1) && !writer.layout.epoch().with_extension("tmp").exists());
+        let back = SelectorV2::new(g1.current, None).unwrap();
+        assert!(Arc::ptr_eq(&crate::store::desktop_pool(&root.0).unwrap(), &kept));
+        assert_eq!(selected(), Ok(back));
+        assert!(pool_io::checked_in(&writer.layout, 2) && !slab.exists());
+        assert_eq!(writer.check_writes(), Ok(()));
+
+        // With no open in between, the publisher settles the pool itself.
+        std::fs::write(&slab, b"damaged").unwrap();
+        pool_io::set_epoch(&root.0, Some(3));
+        assert_eq!(selected(), Ok(back));
+        assert!(pool_io::checked_in(&writer.layout, 3) && !slab.exists());
+
+        // In an epoch that is not known no check vouches for the next pin, of a publisher or of a
+        // reader that writes nothing, and the slabs are no launch's.
+        pool_io::set_epoch(&root.0, None);
+        let reader = DesktopPool::open(&root.0, Mode::ReadOnly).unwrap();
+        std::fs::write(&slab, b"new").unwrap();
+        let named = stored(&writer.layout).into_iter().find(|f| before.contains(f)).unwrap();
+        let bytes = std::fs::read(&named).unwrap();
+        for _ in 0..2 {
+            assert_eq!(selected(), Ok(back));
+            assert_eq!(*reader.pin_generation().unwrap().unwrap().selector(), back);
+            std::fs::write(&named, vec![0; bytes.len()]).unwrap();
+            assert!(kept.pin_generation().unwrap().is_none() && reader.pin_generation().unwrap().is_none());
+            std::fs::write(&named, &bytes).unwrap();
+        }
+        assert!(writer.pin_unrepaired().is_err_and(|e| e == PoolError::Io));
+        assert_eq!(pool_io::settled_epoch(&root.0), None);
+        assert!(Arc::ptr_eq(&crate::store::desktop_pool(&root.0).unwrap(), &kept));
+        assert!(!slab.exists() && !writer.layout.epoch().exists());
+        // A pin in one holds every file it checked.
+        let pin = writer.pin_generation().unwrap().unwrap();
+        assert!(pin.open.read().unwrap().keys().any(|&f| writer.layout.file(f) == named));
+    }
+
+    /// What was staged in an earlier epoch, or in one that is not known, is published only once all of
+    /// it is read whole.
+    #[test]
+    fn a_generation_staged_before_the_epoch_ended_is_published_only_whole() {
+        use crate::cache::pool_pack::tests::check_closure;
+        for (staged, now) in [(Some(1), Some(2)), (Some(1), None), (None, None), (None, Some(2))] {
+            for lose in [None].into_iter().chain(LOSSES.map(Some)) {
+                let (root, from) = (TempRoot::new("staged"), TempRoot::new("staged-from"));
+                pool_io::set_epoch(&root.0, staged);
+                let source = DesktopPool::open(&from.0, Mode::On).unwrap();
+                let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+                let mut stage = pool.begin_stage().unwrap();
+                let (g1, g2, next) = stage_second(&source, &pool, &mut stage);
+                let pack = next.iter().find(|f| f.extension().is_some_and(|e| e == "pack")).unwrap();
+
+                pool_io::set_epoch(&root.0, now);
+                if let Some(lose) = lose { lose(pack); }
+                let published = pool.compare_publish(Some(&g1), &fence(&pool), &g2);
+                if lose.is_none() {
+                    assert_eq!(published, Ok(PublishOutcome::Committed { generation: 2 }), "{staged:?} {now:?}");
+                    assert_eq!(check_closure(&pool).0, g2);
+                } else {
+                    assert_eq!(published, Err(PoolError::Wire(WireError::Invalid { field: "staged generation" })), "{staged:?} {now:?}");
+                    assert_eq!(check_closure(&pool).0, g1);
+                }
+            }
+        }
+    }
+
+    /// The files of generation 2 that `from` published, as `to` stages them beside generation 1.
+    fn stage_second(from: &DesktopPool, to: &DesktopPool, stage: &mut DesktopStage) -> (SelectorV2, SelectorV2, Vec<PathBuf>) {
+        let ids = crate::cache::pool_pack::FileIds::seeded(82);
+        let g1 = publish_next(from, &ids, 0);
+        let first = stored(&from.layout);
+        let g2 = publish_next(from, &ids, 1);
+        let mut put = |path: &PathBuf| {
+            let file = crate::cache::pool_gc::parse_file_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+            to.stage_immutable(stage, file, &std::fs::read(path).unwrap(), &NeverCancel).unwrap();
+            to.layout.file(file)
+        };
+        first.iter().for_each(|path| { put(path); });
+        assert_eq!(to.compare_publish(None, &fence(to), &g1), Ok(PublishOutcome::Committed { generation: 1 }));
+        (g1, g2, stored(&from.layout).iter().filter(|f| !first.contains(f)).map(&mut put).collect())
+    }
+
+    /// A stage vouches for the files it staged, and for no other pool's: what another one staged before
+    /// the epoch ended is read, whatever this one staged since.
+    #[test]
+    fn a_stage_does_not_vouch_for_the_files_of_another_pool() {
+        use crate::cache::pool_pack::tests::check_closure;
+        for lose in [None].into_iter().chain(LOSSES.map(Some)) {
+            let (root, from) = (TempRoot::new("vouch"), TempRoot::new("vouch-from"));
+            pool_io::set_epoch(&root.0, Some(1));
+            let (source, a) = (DesktopPool::open(&from.0, Mode::On).unwrap(), DesktopPool::open(&root.0, Mode::On).unwrap());
+            let mut stage = a.begin_stage().unwrap();
+            let (g1, g2, next) = stage_second(&source, &a, &mut stage);
+            pool_io::set_epoch(&root.0, Some(2));
+            if let Some(lose) = lose { lose(next.iter().find(|f| f.extension().is_some_and(|e| e == "pack")).unwrap()); }
+            let b = DesktopPool::open(&root.0, Mode::On).unwrap();
+            let mut own = b.begin_stage().unwrap();
+            b.stage_immutable(&mut own, pack(9), &bytes(9, 100), &NeverCancel).unwrap();
+            let published = b.compare_publish(Some(&g1), &fence(&b), &g2);
+            if lose.is_none() {
+                assert_eq!(published, Ok(PublishOutcome::Committed { generation: 2 }));
+            } else {
+                assert_eq!(published, Err(PoolError::Wire(WireError::Invalid { field: "staged generation" })));
+            }
+            assert_eq!(check_closure(&b).0, if lose.is_none() { g2 } else { g1 });
+        }
+    }
+
+    /// An epoch that comes back after one that was not known vouches for nothing written in between,
+    /// whoever wrote it, and no slab of before is left.
+    #[test]
+    fn an_epoch_that_comes_back_is_checked_again() {
+        use crate::cache::pool_pack::{tests::check_closure, FileIds};
+        let root = TempRoot::new("back");
+        let ids = FileIds::seeded(83);
+        let (epoch, slab) = (root.0.join("epoch"), root.0.join(slab_build::FOLDER).join(slab_build::launch_name(&Digest32([7; 32]))));
+        pool_io::set_epoch(&root.0, Some(1));
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        let g1 = publish_next(&pool, &ids, 0);
+        std::fs::write(&slab, b"before").unwrap();
+        pool_io::set_epoch(&root.0, None);
+        assert_eq!(*pool.pin_generation().unwrap().unwrap().selector(), g1);
+        assert!(!epoch.exists() && !slab.exists());
+        // (settled once: a pin after it leaves the slabs' folder alone)
+        std::fs::write(&slab, b"since").unwrap();
+        assert_eq!(*pool.pin_generation().unwrap().unwrap().selector(), g1);
+        assert!(slab.exists());
+        // A mark that is there all the same is gone before the selector changes.
+        std::fs::write(&epoch, 1u64.to_le_bytes()).unwrap();
+        let before = stored(&pool.layout);
+        publish_next(&pool, &ids, 1);
+        assert!(!epoch.exists());
+        let new = stored(&pool.layout).into_iter().find(|f| !before.contains(f)).unwrap();
+        std::fs::write(new, b"").unwrap();
+        pool_io::set_epoch(&root.0, Some(1));
+        assert_eq!(check_closure(&pool).0.current, g1.current);
+        assert!(pool_io::checked_in(&pool.layout, 1) && !slab.exists());
+    }
+
+    /// A publisher that is not used while the epoch is not known learns from the mark alone that
+    /// another one wrote the pool meanwhile.
+    #[test]
+    fn an_epoch_another_publisher_ended_is_checked_again() {
+        use crate::cache::pool_pack::{tests::check_closure, FileIds};
+        let root = TempRoot::new("ended");
+        let ids = FileIds::seeded(86);
+        pool_io::set_epoch(&root.0, Some(1));
+        let a = DesktopPool::open(&root.0, Mode::On).unwrap();
+        let g1 = publish_next(&a, &ids, 0);
+        let before = stored(&a.layout);
+        pool_io::set_epoch(&root.0, None);
+        publish_next(&DesktopPool::open(&root.0, Mode::On).unwrap(), &ids, 1);
+        std::fs::write(stored(&a.layout).into_iter().find(|f| !before.contains(f)).unwrap(), b"").unwrap();
+        pool_io::set_epoch(&root.0, Some(1));
+        assert_eq!(a.check_writes_locked(), Err(PoolError::Io), "a writer under the selector lock");
+        assert_eq!(check_closure(&a).0, SelectorV2::new(g1.current, None).unwrap());
+        assert!(pool_io::checked_in(&a.layout, 1));
+        assert_eq!(publish_next(&a, &ids, 2).previous, Some(g1.current));
+    }
+
+    /// Nor does what a publisher staged count once another one ended the epoch, also where that one
+    /// checked the pool again in the same epoch since, or the publisher is opened again.
+    #[test]
+    fn a_stage_vouches_only_under_the_mark_it_staged_in() {
+        for again in [false, true] {
+            let (root, from) = (TempRoot::new("mark"), TempRoot::new("mark-from"));
+            pool_io::set_epoch(&root.0, Some(1));
+            let (source, mut a) = (DesktopPool::open(&from.0, Mode::On).unwrap(), DesktopPool::open(&root.0, Mode::On).unwrap());
+            let mut stage = a.begin_stage().unwrap();
+            let (g1, g2, next) = stage_second(&source, &a, &mut stage);
+            let mark = pool_io::settled_epoch(&root.0).unwrap();
+            std::fs::remove_file(a.layout.epoch()).unwrap();
+            let lost = next.iter().find(|f| f.extension().is_some_and(|e| e == "pack")).unwrap();
+            let whole = std::fs::read(lost).unwrap();
+            std::fs::write(lost, vec![0; whole.len()]).unwrap();
+            DesktopPool::open(&root.0, Mode::On).unwrap();
+            assert!(pool_io::settled_epoch(&root.0).is_some_and(|now| now != mark));
+            if again { a = a.remount().unwrap(); }
+            assert_eq!(a.compare_publish(Some(&g1), &fence(&a), &g2), Err(PoolError::Wire(WireError::Invalid { field: "staged generation" })));
+            std::fs::write(lost, &whole).unwrap();
+            assert_eq!(a.compare_publish(Some(&g1), &fence(&a), &g2), Ok(PublishOutcome::Committed { generation: 2 }));
+        }
+    }
+
+    /// A file staged while a span of the same stage holds its claim is vouched for only once the span is
+    /// done: one that fails removes the claim.
+    #[test]
+    fn a_stage_vouches_only_for_claims_it_finished() {
+        let root = TempRoot::new("claims");
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        let data = bytes(3, 100);
+        let (mut other, mut stage) = (pool.begin_stage().unwrap(), pool.begin_stage().unwrap());
+        pool.stage_immutable(&mut other, index(3), &data, &NeverCancel).unwrap();
+        let vouched = |stage: &DesktopStage| pool.staged.lock().unwrap().files.get(&stage.dir).is_some_and(|files| files.contains(&index(3)));
+        let span = pool.stage_span(&stage, index(3), 0, &data[..10], &NeverCancel).unwrap().unwrap();
+        assert_eq!(pool.stage_immutable(&mut stage, index(3), &data, &NeverCancel), Ok(StageOutcome::Present));
+        assert!(vouched(&other) && !vouched(&stage));
+        assert!(span.append(5, &data[5..], &NeverCancel).is_err());
+        assert!(!vouched(&stage) && !stage.dir.join(pool_io::file_name(index(3))).exists());
+        assert_eq!(pool.stage_immutable(&mut stage, index(3), &data, &NeverCancel), Ok(StageOutcome::Present));
+        assert!(vouched(&stage));
+    }
+
+    /// The base of a delta is read through the one handle the lease has of it, and a lease that checked
+    /// its files opens no other.
+    #[test]
+    fn a_checked_lease_has_the_base_of_a_delta_and_opens_no_name() {
+        let root = TempRoot::new("base");
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        let base = bytes(1, 4096);
+        std::fs::write(pool.layout.file(index(1)), &base).unwrap();
+        let delta = [&b"RLXDIFF1"[..], &index(1).id.0, &4096u64.to_le_bytes()].concat();
+        std::fs::write(pool.layout.file(index(2)), &delta).unwrap();
+        std::fs::write(pool.layout.file(pack(4)), &base).unwrap();
+        let mut lease = pool.unregistered(SelectorV2::new(GenTuple { generation: 1, index_id: index(2).id, root_len: 1, root_sha256: Digest32([1; 32]) }, None).unwrap());
+        let opened = lease.open_file(index(2)).unwrap();
+        lease.checked = true;
+        std::fs::rename(pool.layout.file(index(1)), root.0.join("aside")).unwrap();
+        std::fs::write(pool.layout.file(index(1)), vec![0; 4096]).unwrap();
+        let kept = lease.stored_file(index(1)).unwrap();
+        assert!(Arc::ptr_eq(&kept, &opened.delta.as_ref().unwrap().base));
+        let mut got = vec![0; 4096];
+        pool_io::read_exact_at(&kept, 0, &mut got).unwrap();
+        assert!(got == base);
+        assert!(matches!(lease.stored_file(pack(4)), Err(PoolError::NotFound)));
+        assert_eq!(pool.file_len(&lease, pack(4)), Err(PoolError::NotFound));
+    }
+
+    /// A stage vouches for its files only while it lives, also for the pool opened after its own: what
+    /// a collector swept since is no part of a publication.
+    #[test]
+    fn a_stage_that_ended_vouches_for_nothing() {
+        use crate::cache::{pool_gc::{collect, GcPolicy}, pool_pack::{tests::check_closure, MutationGate}};
+        let (root, from) = (TempRoot::new("swept"), TempRoot::new("swept-from"));
+        let (source, pool) = (DesktopPool::open(&from.0, Mode::On).unwrap(), DesktopPool::open(&root.0, Mode::On).unwrap());
+        let mut stage = pool.begin_stage().unwrap();
+        let (g1, g2, next) = stage_second(&source, &pool, &mut stage);
+        let pool = pool.remount().unwrap();
+        assert!(!pool.staged.lock().unwrap().files.is_empty());
+        drop(stage);
+        assert!(pool.staged.lock().unwrap().files.is_empty());
+        collect(&pool, &MutationGate::new(), &GcPolicy { sweep: true, measure_dead: false }, &NeverCancel).unwrap();
+        assert!(next.iter().all(|f| !f.exists()));
+        // Its root and page are staged again, its pack is not.
+        let mut stage = pool.begin_stage().unwrap();
+        let put = |stage: &mut DesktopStage, path: &PathBuf| {
+            let file = crate::cache::pool_gc::parse_file_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+            pool.stage_immutable(stage, file, &std::fs::read(source.layout.file(file)).unwrap(), &NeverCancel).unwrap();
+        };
+        let (packs, rest): (Vec<_>, Vec<_>) = next.iter().partition(|f| f.extension().is_some_and(|e| e == "pack"));
+        for path in rest { put(&mut stage, path); }
+        assert_eq!(pool.compare_publish(Some(&g1), &fence(&pool), &g2), Err(PoolError::Wire(WireError::Invalid { field: "staged generation" })));
+        assert_eq!(check_closure(&pool).0, g1);
+        for path in packs { put(&mut stage, path); }
+        assert_eq!(pool.compare_publish(Some(&g1), &fence(&pool), &g2), Ok(PublishOutcome::Committed { generation: 2 }));
+        assert_eq!(check_closure(&pool).0, g2);
+    }
+
+    /// Where the epoch is not known a pin falls back past a damaged selection, and the publication that
+    /// follows starts from the same generation.
+    #[test]
+    fn a_publication_past_a_damaged_selection_starts_from_what_was_pinned() {
+        use crate::cache::pool_pack::{tests::check_closure, FileIds};
+        for (at, loss) in (0..2).flat_map(|at| LOSSES.map(|l| (at, l))) {
+            let root = TempRoot::new("reconcile");
+            pool_io::set_epoch(&root.0, None);
+            let ids = FileIds::seeded(84);
+            let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+            let g1 = publish_next(&pool, &ids, 0);
+            let before = stored(&pool.layout);
+            publish_next(&pool, &ids, 1);
+            match at {
+                0 => loss(&pool.layout.selector()),
+                _ => loss(&stored(&pool.layout).into_iter().find(|f| !before.contains(f)).unwrap()),
+            }
+            assert_eq!(pool.pin_generation().unwrap().unwrap().selector().current, g1.current);
+            assert_eq!(publish_next(&pool, &ids, 2).previous, Some(g1.current));
+            check_closure(&pool);
+        }
+    }
+
+    /// Where the epoch is not known a lease reads through the handles that were checked: other files
+    /// under the same names, as another mount would have, do not reach it.
+    #[test]
+    fn a_pin_reads_the_files_it_checked() {
+        let root = TempRoot::new("handles");
+        pool_io::set_epoch(&root.0, None);
+        let ids = crate::cache::pool_pack::FileIds::seeded(85);
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        publish_next(&pool, &ids, 0);
+        publish_next(&pool, &ids, 1);
+        let reader = DesktopPool::open(&root.0, Mode::ReadOnly).unwrap();
+        let pins = [&pool, &reader].map(|p| p.pin_generation().unwrap().unwrap());
+        let files: Vec<_> = stored(&pool.layout).into_iter().map(|p| (std::fs::read(&p).unwrap(), p)).collect();
+        for (whole, path) in &files {
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, vec![0; whole.len()]).unwrap();
+        }
+        for (whole, path) in &files {
+            let file = crate::cache::pool_gc::parse_file_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+            for pin in &pins {
+                let mut got = vec![0; whole.len()];
+                pool_io::read_exact_at(&pin.open_file(file).unwrap().file, 0, &mut got).unwrap();
+                assert!(got == *whole, "{}", path.display());
+            }
+        }
+    }
+
+    /// A file kept past its lease is the one that lease checked, neither what has its name now nor what
+    /// a lease before kept.
+    #[test]
+    fn a_file_kept_past_its_lease_is_the_one_the_lease_checked() {
+        use crate::cache::pool_publish::PoolPublisher;
+        let root = TempRoot::new("kept");
+        pool_io::set_epoch(&root.0, None);
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        publish_next(&pool, &crate::cache::pool_pack::FileIds::seeded(87), 0);
+        let path = stored(&pool.layout).into_iter().find(|f| f.extension().is_some_and(|e| e == "pack")).unwrap();
+        let file = crate::cache::pool_gc::parse_file_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let read = |f: &File| { let mut got = vec![0; whole.len()]; pool_io::read_exact_at(f, 0, &mut got).unwrap(); got };
+        let pool = PoolPublisher::new(pool);
+        let asides = [1, 2].map(|n| root.0.join(format!("aside{n}")));
+
+        let first = pool.pin_generation().unwrap().unwrap();
+        std::fs::rename(&path, &asides[0]).unwrap();
+        std::fs::write(&path, vec![0; whole.len()]).unwrap();
+        let kept = pool.pin_file(&first, file).unwrap();
+        assert!(read(&kept) == whole, "the file that has its name now");
+
+        std::fs::write(&path, &whole).unwrap();
+        let second = pool.pin_generation().unwrap().unwrap();
+        std::fs::rename(&path, &asides[1]).unwrap();
+        std::fs::write(&path, vec![0; whole.len()]).unwrap();
+        std::fs::write(&asides[0], vec![0; whole.len()]).unwrap();
+        let again = pool.pin_file(&second, file).unwrap();
+        drop((first, second));
+        assert!(read(&kept) != whole && read(&again) == whole, "what an earlier lease kept");
+    }
+
     /// Two publishers on one root race from the same expectation: one commits, the other is
     /// Unchanged and sees the winner. Moved-source, repeated, stale and rollback publishes change
     /// nothing, nor does a candidate whose root is not staged whole.
@@ -1059,7 +1878,7 @@ pub(super) mod tests {
     fn pool_desktop_lost_race_and_refused_publishes() {
         let root = TempRoot::new("race");
         let (a, b) = (DesktopPool::open(&root.0, Mode::On).unwrap(), DesktopPool::open(&root.0, Mode::On).unwrap());
-        let mut stage = a.begin_stage().unwrap();
+        let (mut stage, _staged) = (a.begin_stage().unwrap(), b.begin_stage().unwrap());
         let ca = SelectorV2::new(stage_root(&a, &mut stage, 1, 1), None).unwrap();
         let cb = SelectorV2::new(stage_root(&a, &mut stage, 1, 2), None).unwrap();
         let barrier = std::sync::Barrier::new(2);
@@ -1091,7 +1910,7 @@ pub(super) mod tests {
         assert_eq!(a.compare_publish(Some(&g2), &fence(&a), &won), Err(PoolError::Wire(WireError::Stale { current: 2, proposed: 1 })), "a rollback");
         let unstaged = g2.advance(GenTuple { generation: 3, index_id: index(5).id, root_len: 10, root_sha256: Digest32([5; 32]) }).unwrap();
         assert_eq!(a.compare_publish(Some(&g2), &fence(&a), &unstaged), Err(PoolError::NotFound));
-        let short = g2.advance(GenTuple { root_len: 99, ..stage_root(&a, &mut stage, 3, 6) }).unwrap();
+        let short = g2.advance(GenTuple { root_len: 9, ..stage_root(&a, &mut stage, 3, 6) }).unwrap();
         assert_eq!(a.compare_publish(Some(&g2), &fence(&a), &short), Err(PoolError::Wire(WireError::Invalid { field: "selected root length" })));
         assert_eq!(read_selector(&a.layout), Ok(Some(g2)));
         assert!(!a.layout.selector_tmp().exists());
@@ -1111,9 +1930,9 @@ pub(super) mod tests {
         assert_eq!(pool.compare_publish(None, &fence(&pool), &g1), Ok(PublishOutcome::Committed { generation: 1 }));
         drop(stage);
         let old = pool.pin_generation().unwrap().unwrap();
-        let mut root1 = vec![0u8; 101];
+        let mut root1 = vec![0u8; empty_root(1).len()];
         pool.read_at(&old, index(1), 0, &mut root1).unwrap();
-        assert_eq!(root1, bytes(1, 101));
+        assert_eq!(root1, empty_root(1));
         let mut stage = pool.begin_stage().unwrap();
         assert_eq!(pool.stage_immutable(&mut stage, pack(12), &p2, &NeverCancel), Ok(StageOutcome::Written));
         let g2 = g1.advance(stage_root(&pool, &mut stage, 2, 2)).unwrap();
@@ -1135,20 +1954,20 @@ pub(super) mod tests {
         assert!(names(&pool.layout.leases()).is_empty());
     }
 
-    /// Staging cut after each write, flush and link: an error, and the pool holds the file whole
+    /// Staging cut after each write and link: an error, and the pool holds the file whole
     /// or not at all; no claim stays; staging it again settles.
     #[test]
     fn pool_desktop_staging_cut_at_every_step() {
         let root = TempRoot::new("cut-stage");
         let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
         let mut stage = pool.begin_stage().unwrap();
-        for (n, step) in [(21, Step::StageWrite), (22, Step::StageSync), (23, Step::StageLink), (24, Step::StageDirSync)] {
+        for (n, step) in [(21, Step::StageWrite), (22, Step::StageLink)] {
             let data = bytes(n, 4000);
             pool_io::cut_after(Some(step));
             let r = pool.stage_immutable(&mut stage, pack(n), &data, &NeverCancel);
             pool_io::cut_after(None);
             assert_eq!(r, Err(PoolError::Io), "{step:?}");
-            let linked = matches!(step, Step::StageLink | Step::StageDirSync);
+            let linked = step == Step::StageLink;
             match std::fs::read(pool.layout.file(pack(n))) {
                 Ok(found) => assert!(linked && found == data, "{step:?} left part of a file"),
                 Err(e) => assert!(!linked && e.kind() == io::ErrorKind::NotFound, "{step:?} lost a linked file: {e}"),
@@ -1159,7 +1978,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Publication cut after each write, flush and rename. Before the rename: an error, the old
+    /// Publication cut after each write and rename. Before the rename: an error, the old
     /// selector, no temp. From it on: Unknown, a whole selector on disk (the new one here, never
     /// a mix), and no more writes from that pool; reopening reads what was selected.
     #[test]
@@ -1170,12 +1989,12 @@ pub(super) mod tests {
         let mut selected = SelectorV2::new(stage_root(&pool, &mut stage, 1, 1), None).unwrap();
         assert_eq!(pool.compare_publish(None, &fence(&pool), &selected), Ok(PublishOutcome::Committed { generation: 1 }));
         let mut next = selected.advance(stage_root(&pool, &mut stage, 2, 2)).unwrap();
-        for step in [Step::SelectorWrite, Step::SelectorSync, Step::SelectorRename, Step::SelectorDirSync] {
+        for step in [Step::SelectorWrite, Step::SelectorRename] {
             pool_io::cut_after(Some(step));
             let r = pool.compare_publish(Some(&selected), &fence(&pool), &next);
             pool_io::cut_after(None);
             assert!(!pool.layout.selector_tmp().exists(), "{step:?} left the temp");
-            if matches!(step, Step::SelectorWrite | Step::SelectorSync) {
+            if step == Step::SelectorWrite {
                 assert_eq!(r, Err(PoolError::Io), "{step:?}");
                 assert_eq!(read_selector(&pool.layout), Ok(Some(selected)), "{step:?}");
                 continue;

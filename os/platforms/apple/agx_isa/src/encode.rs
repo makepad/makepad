@@ -116,6 +116,8 @@ impl TileFormat {
         match self { Self::F16x4 => 2, Self::F32x4 => 4, _ => 1 }
     }
 
+    pub const fn is_unorm(self) -> bool { matches!(self, Self::Unorm8 | Self::Rgb10A2 | Self::R8 | Self::Rg8) }
+
     pub fn from_tag(tag: u8) -> Option<Self> { Self::ALL.into_iter().find(|f| *f as u8 == tag) }
 
     /// AGX2 `st_tile` format code; NEEDS-PROBE for every format past `Unorm8` and `Rgb10A2`.

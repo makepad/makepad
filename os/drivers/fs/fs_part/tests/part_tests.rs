@@ -15,6 +15,8 @@ struct SparseDisk {
     sector_count: u64,
     sectors: BTreeMap<u64, Vec<u8>>,
     bytes_read: u64,
+    /// Reads touching these sectors fail.
+    bad: BTreeMap<u64, FsError>,
 }
 
 impl SparseDisk {
@@ -24,6 +26,7 @@ impl SparseDisk {
             sector_count,
             sectors: BTreeMap::new(),
             bytes_read: 0,
+            bad: BTreeMap::new(),
         }
     }
 
@@ -71,6 +74,9 @@ impl BlockReader for SparseDisk {
         let end = start_lba.checked_add(n).ok_or(FsError::InvalidArg)?;
         if end > self.sector_count {
             return Err(FsError::InvalidArg);
+        }
+        if let Some((_, e)) = self.bad.range(start_lba..end).next() {
+            return Err(e.clone());
         }
         for i in 0..n {
             let dst = &mut buf[i as usize * ss..(i as usize + 1) * ss];
@@ -320,6 +326,30 @@ fn gpt_primary_and_backup_fallback_ok() {
     let probe3 = scan_disk(&mut disk).unwrap();
     assert_eq!(probe3.table_kind, PartitionTableKind::Superfloppy);
     assert!(probe3.partitions.is_empty());
+
+    // 4. An unreadable primary header or entry array uses the backup as well.
+    disk.write_lba(1, &primary_hdr);
+    disk.write_lba(total_sectors - 1, &backup_hdr);
+    for lba in [1, 2] {
+        disk.bad = BTreeMap::from([(lba, FsError::Io)]);
+        assert_eq!(scan_disk(&mut disk).unwrap(), probe);
+    }
+
+    // 5. An unreadable partition stays listed and hides no other.
+    disk.bad = BTreeMap::from([(200_000, FsError::Io), (200_002, FsError::Io)]);
+    let partial = scan_disk(&mut disk).unwrap();
+    let kinds: Vec<_> = partial.partitions.iter().map(|p| p.fs_kind).collect();
+    assert_eq!(kinds, [FsKind::Fat32, FsKind::Unknown, FsKind::Ntfs]);
+
+    // 6. With both copies unreadable there is no table to report.
+    disk.bad = BTreeMap::from([(1, FsError::Io), (total_sectors - 1, FsError::Io)]);
+    assert_eq!(scan_disk(&mut disk).unwrap_err(), FsError::Io);
+
+    // 7. A removed disk is an error wherever it is noticed.
+    for lba in [1, 2, 200_000] {
+        disk.bad = BTreeMap::from([(lba, FsError::DeviceGone)]);
+        assert_eq!(scan_disk(&mut disk).unwrap_err(), FsError::DeviceGone);
+    }
 }
 
 #[test]
@@ -365,6 +395,12 @@ fn mbr_primary_and_ebr_chain_ok() {
     assert_eq!((probe.partitions[2].index, probe.partitions[2].start_lba, probe.partitions[2].fs_kind), (5, 100_063, FsKind::ExFat));
     assert_eq!((probe.partitions[3].index, probe.partitions[3].start_lba, probe.partitions[3].fs_kind), (6, 160_063, FsKind::Ntfs));
     assert_eq!((probe.partitions[4].index, probe.partitions[4].start_lba, probe.partitions[4].fs_kind), (7, 220_063, FsKind::Fat32));
+
+    // An unreadable link ends the chain and keeps the partitions before it.
+    disk.bad = BTreeMap::from([(160_000, FsError::Io)]);
+    assert_eq!(scan_disk(&mut disk).unwrap().partitions, probe.partitions[..3]);
+    disk.bad = BTreeMap::from([(160_000, FsError::DeviceGone)]);
+    assert_eq!(scan_disk(&mut disk).unwrap_err(), FsError::DeviceGone);
 }
 
 #[test]

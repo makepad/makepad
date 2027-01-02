@@ -9,7 +9,7 @@ use crate::borrowck::universal_regions::UniversalRegions;
 use crate::infer::outlives::obligations::{TypeOutlives, TypeOutlivesDelegate};
 use crate::infer::outlives::verify;
 use crate::next_solver::type_op::{QueryRegionConstraints, ParamEnvAnd, Normalize, TypeOp, TypeOpOutput};
-use crate::next_solver::{ClauseKind, Predicate, PredicateKind};
+use crate::next_solver::Predicate;
 use crate::tcx::outlives::OutlivesPredicate;
 use crate::types::{RegionId, RegionKind, TyId, TypeFlags};
 
@@ -119,14 +119,13 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
     /// The region-inference representation of a verify bound: Relax's region solver
     /// evaluates bounds over region variables, so the "original" regions of the bound
     /// (and of its `IfEq` types) are mapped here, after placeholder replacement.
-    fn verify_bound_to_nll(&mut self, bound: verify::VerifyBound) -> VerifyBound {
+    fn verify_bound_to_nll(&mut self, bound: &verify::VerifyBound) -> VerifyBound {
         match bound {
-            verify::VerifyBound::OutlivedBy(r) => VerifyBound::OutlivedBy(self.to_region_vid(r)),
+            verify::VerifyBound::OutlivedBy(r) => VerifyBound::OutlivedBy(self.to_region_vid(*r)),
             verify::VerifyBound::IsEmpty => VerifyBound::IsEmpty,
-            verify::VerifyBound::AnyBound(bs) => VerifyBound::AnyBound(bs.into_iter().map(|b| self.verify_bound_to_nll(b)).collect()),
-            verify::VerifyBound::AllBounds(bs) => VerifyBound::AllBounds(bs.into_iter().map(|b| self.verify_bound_to_nll(b)).collect()),
-            verify::VerifyBound::IfEq(p) => {
-                let PredicateKind::Clause(ClauseKind::TypeOutlives(ty, bound)) = p.kind else { unreachable!() };
+            verify::VerifyBound::AnyBound(bs) => VerifyBound::AnyBound(self.verify_bounds_to_nll(bs)),
+            verify::VerifyBound::AllBounds(bs) => VerifyBound::AllBounds(self.verify_bounds_to_nll(bs)),
+            &verify::VerifyBound::IfEq { ty, bound } => {
                 let ty = self.replace_placeholders_with_nll(ty);
                 let ty = self.fold_to_region_vids(ty);
                 let bound = match self.infcx.tcx.tys.region_kind(bound) {
@@ -136,6 +135,12 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
                 VerifyBound::IfEq { ty, bound }
             }
         }
+    }
+
+    fn verify_bounds_to_nll(&mut self, bounds: &verify::Bounds<RegionId>) -> verify::Bounds<RegionVid> {
+        let mut out = verify::Bounds::new();
+        bounds.for_each(|b| out.push(self.verify_bound_to_nll(b)));
+        out
     }
 
     fn fold_to_region_vids(&self, ty: TyId) -> TyId {
@@ -221,7 +226,7 @@ impl TypeOutlivesDelegate for ConstraintConversion<'_, '_> {
     fn push_verify(&mut self, kind: TyId, a: RegionId, bound: verify::VerifyBound) {
         let kind = self.replace_placeholders_with_nll(kind);
         let kind = self.fold_to_region_vids(kind);
-        let bound = self.verify_bound_to_nll(bound);
+        let bound = self.verify_bound_to_nll(&bound);
         let type_test = self.verify_to_type_test(kind, a, bound);
         self.add_type_test(type_test);
     }

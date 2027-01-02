@@ -31,8 +31,13 @@ pub(super) fn edit_metadata(path: &[u8], edit: impl FnOnce(&mut Metadata) -> Res
     } else {
         Metadata::load(path)?
     };
+    let stamp = FS.lock().dir_mtimes.get(path).copied();
+    if let Some(ns) = stamp { meta.header.mtime_ns = ns; }
     edit(&mut meta)?;
-    persist_put(path, &meta.encode(&bytes)?)
+    persist_put(path, &meta.encode(&bytes)?)?;
+    let mut fs = FS.lock();
+    if fs.dir_mtimes.get(path).copied() == stamp { fs.dir_mtimes.remove(path); }
+    Ok(())
 }
 
 fn edit_fd(file: &OpenFile, edit: impl FnOnce(&mut Metadata) -> Result<(), i32>) -> Result<(), i32> {

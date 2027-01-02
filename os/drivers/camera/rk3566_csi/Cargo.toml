@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-driver-rk3566-csi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: RK3566 MIPI CSI-2 raw capture (D-PHY, CSI host, VICAP) with a GC2093 sensor"
+publish = false
+
+[lib]
+name = "rk3566_csi"
+
+# Zero dependencies, by rule: registers, delays and I2C come in through this crate's own traits.
+[dependencies]

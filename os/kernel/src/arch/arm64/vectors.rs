@@ -1,12 +1,14 @@
 //! The exception vector table (`VBAR_EL1`): 16 entries of 128 bytes, 2 KiB aligned. Every
 //! entry saves the whole interrupted context (general registers, `SP_EL0`, `ELR`, `SPSR`,
 //! `ESR`, `FAR`, FP/SIMD state) as a `TrapFrame` on the current stack and calls `arm64_trap`,
-//! which dispatches interrupts and reports synchronous faults. At VHE EL2 the EL1 names
+//! which dispatches interrupts and reports synchronous faults. A guarded kernel stack without room
+//! for the frame is left untouched: the frame goes on the core's emergency stack and the kernel
+//! stops with a report. At VHE EL2 the EL1 names
 //! for VBAR, ELR, SPSR, ESR and FAR access the host EL2 registers, including on hook return.
 
 use super::{irq, pal_arm64, uart8250};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use makepad_os_core::abi::{FaultContext, PalFaultAction, FAULT_VEC_BREAKPOINT, FAULT_VEC_KICK};
 
 #[path = "jit_trace.rs"]
@@ -44,6 +46,34 @@ pub fn install() {
     }
 }
 
+/// Bit index of `STACK_SIZE`; set in every valid guarded kernel stack VA and clear in its guard.
+const STACK_SHIFT: u32 = super::entry::STACK_SIZE.trailing_zeros();
+const _: () = assert!(super::entry::STACK_SIZE.is_power_of_two() && FRAME_SIZE < super::entry::STACK_SIZE && STACK_SHIFT < 44);
+/// Enough for the fatal report, which walks and prints on it.
+const EMERGENCY_STACK_SIZE: usize = 32 << 10;
+const _: () = assert!(EMERGENCY_STACK_SIZE != super::entry::STACK_SIZE);
+/// The top of each core's emergency stack, 0 until the core has one.
+static EMERGENCY_STACK: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
+
+/// Gives core `c` the stack it reports an overflow on. It is never freed.
+pub(super) fn prepare_emergency_stack(c: usize) {
+    if EMERGENCY_STACK[c].load(Ordering::Relaxed) != 0 { return; }
+    let mut stack = alloc::vec::Vec::<u128>::new();
+    if stack.try_reserve_exact(EMERGENCY_STACK_SIZE / 16).is_err() {
+        kprintln!("[stack] cpu{} has no emergency stack: a kernel stack overflow there goes unreported", c);
+        return;
+    }
+    let base = stack.leak().as_ptr() as u64;
+    // Emergency stacks must never lie in the guarded-stack nibble (0xffff_e...), else a nested
+    // fault while printing a report would re-enter mkp_stack_overflow.
+    debug_assert_ne!((base >> 44) & 0xf, 0xe);
+    if (base >> 44) & 0xf == 0xe {
+        kprintln!("[stack] cpu{} emergency stack {:#x} unexpectedly in guarded nibble", c, base);
+        return;
+    }
+    EMERGENCY_STACK[c].store(base + EMERGENCY_STACK_SIZE as u64, Ordering::Relaxed);
+}
+
 /// The saved context. The layout is the assembly's below.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,13 +107,13 @@ pub struct SavedFaultFrame {
     pub kind: u64,
 }
 
-pub const SAVED_FAULT_FRAME_SIZE: usize = 896;
+pub const SAVED_FAULT_FRAME_SIZE: usize = 912;
 const _: () = assert!(core::mem::size_of::<SavedFaultFrame>() == SAVED_FAULT_FRAME_SIZE);
 const _: () = assert!(
     core::mem::offset_of!(SavedFaultFrame, trap) == 0
         && core::mem::offset_of!(SavedFaultFrame, ctx) == 816
-        && core::mem::offset_of!(SavedFaultFrame, hook) == 880
-        && core::mem::offset_of!(SavedFaultFrame, kind) == 888
+        && core::mem::offset_of!(SavedFaultFrame, hook) == 888
+        && core::mem::offset_of!(SavedFaultFrame, kind) == 896
 );
 
 extern "C" {
@@ -124,7 +154,7 @@ extern "C" fn finish_fault_trampoline(saved: *mut SavedFaultFrame, action: u32) 
     }
 }
 
-/// Guarded user-memory access. Only the labelled user load or store of each routine may fault:
+/// Guarded user-memory access. Only the listed user loads or stores of each routine may fault:
 /// the vectors send such a fault to the routine's fixup, which returns a negative errno.
 pub mod uaccess {
     use core::arch::global_asm;
@@ -207,40 +237,79 @@ __mkp_uaccess_u32_nodemand_fixup_pc:
     mov w0, #{eagain}
     ret
 
-    .balign 16
-    .global __mkp_uaccess_copy_from_user
-__mkp_uaccess_copy_from_user:
-    cbz x2, 2f
-1:
-    .global __mkp_uaccess_copy_from_user_load_pc
-__mkp_uaccess_copy_from_user_load_pc:
-    ldrb w3, [x1], #1
-    strb w3, [x0], #1
-    subs x2, x2, #1
-    b.ne 1b
-2:  mov w0, #0
-    ret
-    .global __mkp_uaccess_copy_from_user_fixup_pc
-__mkp_uaccess_copy_from_user_fixup_pc:
-    mov w0, #{efault}
-    ret
+    // One user-side instruction of a copy: its exact offset goes into the routine's fault table.
+    .macro MKP_USER name, insn:vararg
+.Lmkp_user_\@:
+    \insn
+    .pushsection .rodata.\name, "a"
+    .word .Lmkp_user_\@ - \name
+    .popsection
+    .endm
+    // A kernel-side instruction: a fault in it is a kernel bug and stays fatal.
+    .macro MKP_KERNEL name, insn:vararg
+    \insn
+    .endm
 
+    // x0 = dst, x1 = src, x2 = len. `load` and `store` name the side each instruction is on,
+    // `user` the register holding the user pointer. Bytes run up to a 16-byte boundary of the
+    // user pointer, so each user access is naturally aligned and lies within one page.
+    .macro MKP_COPY name, load, store, user
+    .pushsection .rodata.\name, "a"
+    .balign 4
+    .global \name\()_pcs
+\name\()_pcs:
+    .popsection
     .balign 16
-    .global __mkp_uaccess_copy_to_user
-__mkp_uaccess_copy_to_user:
-    cbz x2, 2f
-1:  ldrb w3, [x1], #1
-    .global __mkp_uaccess_copy_to_user_store_pc
-__mkp_uaccess_copy_to_user_store_pc:
-    strb w3, [x0], #1
-    subs x2, x2, #1
-    b.ne 1b
-2:  mov w0, #0
+    .global \name
+\name:
+    neg x3, \user
+    and x3, x3, #15
+    cmp x3, x2
+    csel x3, x3, x2, lo
+    sub x2, x2, x3
+    cbz x3, 3f
+2:  \load \name, ldrb w4, [x1], #1
+    \store \name, strb w4, [x0], #1
+    subs x3, x3, #1
+    b.ne 2b
+3:  subs x2, x2, #32
+    b.lo 5f
+4:  \load \name, ldp x4, x5, [x1], #16
+    \load \name, ldp x6, x7, [x1], #16
+    \store \name, stp x4, x5, [x0], #16
+    \store \name, stp x6, x7, [x0], #16
+    subs x2, x2, #32
+    b.hs 4b
+    // x2 is the rest minus 32: its low five bits are the rest.
+5:  tbz x2, #4, 6f
+    \load \name, ldp x4, x5, [x1], #16
+    \store \name, stp x4, x5, [x0], #16
+6:  tbz x2, #3, 7f
+    \load \name, ldr x4, [x1], #8
+    \store \name, str x4, [x0], #8
+7:  tbz x2, #2, 8f
+    \load \name, ldr w4, [x1], #4
+    \store \name, str w4, [x0], #4
+8:  tbz x2, #1, 9f
+    \load \name, ldrh w4, [x1], #2
+    \store \name, strh w4, [x0], #2
+9:  tbz x2, #0, 10f
+    \load \name, ldrb w4, [x1], #1
+    \store \name, strb w4, [x0], #1
+10: mov w0, #0
     ret
-    .global __mkp_uaccess_copy_to_user_fixup_pc
-__mkp_uaccess_copy_to_user_fixup_pc:
+    .global \name\()_fixup_pc
+\name\()_fixup_pc:
     mov w0, #{efault}
     ret
+    .pushsection .rodata.\name, "a"
+    .global \name\()_pcs_end
+\name\()_pcs_end:
+    .popsection
+    .endm
+
+    MKP_COPY __mkp_uaccess_copy_from_user, MKP_USER, MKP_KERNEL, x1
+    MKP_COPY __mkp_uaccess_copy_to_user, MKP_KERNEL, MKP_USER, x0
     .popsection
 "#,
         efault = const EFAULT,
@@ -256,10 +325,12 @@ __mkp_uaccess_copy_to_user_fixup_pc:
         fn __mkp_uaccess_u32_fixup_pc();
         fn __mkp_uaccess_u32_nodemand_load_pc();
         fn __mkp_uaccess_u32_nodemand_fixup_pc();
-        fn __mkp_uaccess_copy_from_user_load_pc();
         fn __mkp_uaccess_copy_from_user_fixup_pc();
-        fn __mkp_uaccess_copy_to_user_store_pc();
         fn __mkp_uaccess_copy_to_user_fixup_pc();
+        static __mkp_uaccess_copy_from_user_pcs: u32;
+        static __mkp_uaccess_copy_from_user_pcs_end: u32;
+        static __mkp_uaccess_copy_to_user_pcs: u32;
+        static __mkp_uaccess_copy_to_user_pcs_end: u32;
     }
 
     /// Reads a 4-byte aligned user-space u32 safely.
@@ -276,7 +347,7 @@ __mkp_uaccess_copy_to_user_fixup_pc:
             return Err(EFAULT);
         }
         let mut val = 0u32;
-        // SAFETY: the routines fault only on their labelled user load, which the vectors fix up.
+        // SAFETY: the routines fault only on their listed user load, which the vectors fix up.
         let rc = unsafe {
             if allow_demand_page {
                 __mkp_uaccess_u32_demand(addr, &mut val)
@@ -300,7 +371,7 @@ __mkp_uaccess_copy_to_user_fixup_pc:
             dst.fill(0);
             return Err(EFAULT);
         }
-        // SAFETY: only the labelled user load may fault, and the vectors fix it up.
+        // SAFETY: only the listed user loads may fault, and the vectors fix them up.
         if unsafe { __mkp_uaccess_copy_from_user(dst.as_mut_ptr(), user_src as *const u8, dst.len()) } != 0 {
             dst.fill(0);
             return Err(EFAULT);
@@ -320,7 +391,7 @@ __mkp_uaccess_copy_to_user_fixup_pc:
         if !user_range_ok(user_dst, src.len()) {
             return Err(EFAULT);
         }
-        // SAFETY: only the labelled user store may fault, and the vectors fix it up.
+        // SAFETY: only the listed user stores may fault, and the vectors fix them up.
         if unsafe { __mkp_uaccess_copy_to_user(user_dst as *mut u8, src.as_ptr(), src.len()) } != 0 {
             return Err(EFAULT);
         }
@@ -367,6 +438,32 @@ __mkp_uaccess_copy_to_user_fixup_pc:
         label as usize as u64
     }
 
+    type CopyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32;
+
+    /// The exact offsets of the user loads in the copy from user memory.
+    fn from_user_pcs() -> &'static [u32] {
+        // SAFETY: the assembler emits the table between these two labels, read-only.
+        unsafe { table(&raw const __mkp_uaccess_copy_from_user_pcs, &raw const __mkp_uaccess_copy_from_user_pcs_end) }
+    }
+
+    /// The exact offsets of the user stores in the copy to user memory.
+    fn to_user_pcs() -> &'static [u32] {
+        // SAFETY: as in `from_user_pcs`.
+        unsafe { table(&raw const __mkp_uaccess_copy_to_user_pcs, &raw const __mkp_uaccess_copy_to_user_pcs_end) }
+    }
+
+    /// # Safety
+    /// `start..end` must be one immutable table of words.
+    unsafe fn table(start: *const u32, end: *const u32) -> &'static [u32] {
+        // SAFETY: the caller's.
+        unsafe { core::slice::from_raw_parts(start, end.offset_from(start) as usize) }
+    }
+
+    /// Whether `elr` is one of the user accesses `pcs` lists for `copy`.
+    fn is_user_access(copy: CopyFn, pcs: &[u32], elr: u64) -> bool {
+        elr.checked_sub(copy as usize as u64).is_some_and(|at| pcs.iter().any(|&pc| u64::from(pc) == at))
+    }
+
     /// L0..L3 translation, access-flag and permission faults (`0x08`/`0x0C`: the ARMv8.2+ L0 codes).
     fn is_page_dfsc(dfsc: u64) -> bool {
         matches!(dfsc, 0x04..=0x0F)
@@ -392,13 +489,214 @@ __mkp_uaccess_copy_to_user_fixup_pc:
             return Some(pc(__mkp_uaccess_u32_fixup_pc));
         }
         if !guest_buf_far_ok(far) { return None; }
-        if elr == pc(__mkp_uaccess_copy_from_user_load_pc) && !wnr {
+        if !wnr && is_user_access(__mkp_uaccess_copy_from_user, from_user_pcs(), elr) {
             return Some(pc(__mkp_uaccess_copy_from_user_fixup_pc));
         }
-        if elr == pc(__mkp_uaccess_copy_to_user_store_pc) && wnr {
+        if wnr && is_user_access(__mkp_uaccess_copy_to_user, to_user_pcs(), elr) {
             return Some(pc(__mkp_uaccess_copy_to_user_fixup_pc));
         }
         None
+    }
+
+    /// Runs the assembled copy routines one instruction at a time, so that a test can fault any
+    /// access of either side.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const TRANSLATION_L3: u64 = 0x07;
+        const PERMISSION_L3: u64 = 0x0F;
+        const ROUTINES: [(CopyFn, bool); 2] = [(__mkp_uaccess_copy_from_user, false), (__mkp_uaccess_copy_to_user, true)];
+
+        fn abort(dfsc: u64, write: bool) -> u64 {
+            EC_DATA_ABORT_CURR_EL << 26 | if write { ISS_WNR } else { 0 } | dfsc
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Access { pc: u64, addr: u64, len: u64, store: bool, user: bool }
+
+        /// Steps `copy(dst, src, len)`. `faults` decides each access before it happens; one that
+        /// faults goes where the vectors send it. `Err` is an access the lookup leaves fatal.
+        fn run(copy: CopyFn, to_user: bool, dst: *mut u8, src: *const u8, len: usize, mut faults: impl FnMut(&Access) -> bool) -> Result<i32, Access> {
+            let mut x = [0u64; 32];
+            (x[0], x[1], x[2]) = (dst as u64, src as u64, len as u64);
+            let mut pc = copy as usize as u64;
+            let (mut zero, mut carry) = (false, false);
+            loop {
+                // SAFETY: `pc` stays inside the routine, which ends at a `ret`.
+                let op = unsafe { (pc as *const u32).read() };
+                let (d, n, m) = ((op & 31) as usize, (op >> 5 & 31) as usize, (op >> 16 & 31) as usize);
+                let branch = |bits: u32, at: u32| pc.wrapping_add_signed((((op >> at) as i64) << (64 - bits) >> (64 - bits)) * 4);
+                let mut next = pc + 4;
+                // Post-indexed loads and stores: (register count, bytes each, load, step).
+                let mem = if op & 0x3FA0_0C00 == 0x3800_0400 {
+                    let size = 1u64 << (op >> 30);
+                    assert_eq!(u64::from(op >> 12 & 0x1FF), size, "step of {op:#x}");
+                    Some((1, size, op >> 22 & 1 == 1))
+                } else if op & 0xFF80_0000 == 0xA880_0000 {
+                    assert_eq!(op >> 15 & 0x7F, 2, "step of {op:#x}");
+                    Some((2, 8, op >> 22 & 1 == 1))
+                } else {
+                    None
+                };
+                if let Some((count, size, load)) = mem {
+                    let access = Access { pc, addr: x[n], len: count * size, store: !load, user: load != to_user };
+                    assert_eq!(n, usize::from(load), "base register at {pc:#x}");
+                    if faults(&access) {
+                        let esr = abort(TRANSLATION_L3, access.store);
+                        assert_eq!(lookup_fixup_no_demand(pc, esr, access.addr), None);
+                        pc = lookup_fixup_demand(pc, esr, access.addr).ok_or(access)?;
+                        continue;
+                    }
+                    for (i, r) in [d, (op >> 10 & 31) as usize].into_iter().take(count as usize).enumerate() {
+                        let at = (x[n] + i as u64 * size) as *mut u8;
+                        let mut bytes = x[r].to_le_bytes();
+                        // SAFETY: the test's buffers cover the whole copy.
+                        unsafe {
+                            if load {
+                                bytes = [0; 8];
+                                core::ptr::copy_nonoverlapping(at, bytes.as_mut_ptr(), size as usize);
+                                x[r] = u64::from_le_bytes(bytes);
+                            } else {
+                                core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, size as usize);
+                            }
+                        }
+                    }
+                    x[n] += access.len;
+                } else if op == 0xD65F_03C0 {
+                    return Ok(x[0] as u32 as i32);
+                } else if op & 0xFFE0_FC00 == 0xCB00_0000 {
+                    x[d] = x[n].wrapping_sub(x[m]); // sub, neg
+                } else if op & 0xFFE0_FC1F == 0xEB00_001F {
+                    (zero, carry) = (x[n] == x[m], x[n] >= x[m]); // cmp
+                } else if op & 0xFFC0_0000 == 0xF100_0000 {
+                    let imm = u64::from(op >> 10 & 0xFFF);
+                    (zero, carry) = (x[n] == imm, x[n] >= imm); // subs
+                    x[d] = x[n].wrapping_sub(imm);
+                } else if op & 0xFFFF_FC00 == 0x9240_0C00 {
+                    x[d] = x[n] & 15;
+                } else if op & 0xFFE0_FC00 == 0x9A80_3000 {
+                    x[d] = if carry { x[m] } else { x[n] }; // csel lo
+                } else if op & 0xFF00_0000 == 0xB400_0000 {
+                    if x[d] == 0 { next = branch(19, 5) }
+                } else if op & 0xFF00_0010 == 0x5400_0000 {
+                    let taken = match op & 15 { 1 => !zero, 2 => carry, 3 => !carry, c => panic!("condition {c}") };
+                    if taken { next = branch(19, 5) }
+                } else if op & 0xFF00_0000 == 0x3600_0000 {
+                    if x[d] >> (op >> 19 & 31) & 1 == 0 { next = branch(14, 5) }
+                } else if op & 0xFFE0_0000 == 0x5280_0000 {
+                    x[d] = u64::from(op >> 5 & 0xFFFF);
+                } else if op & 0xFFE0_0000 == 0x1280_0000 {
+                    x[d] = u64::from(!(op >> 5 & 0xFFFF)); // movn
+                } else {
+                    panic!("instruction {op:#010x} at {pc:#x}");
+                }
+                pc = next;
+            }
+        }
+
+        #[repr(align(16))]
+        struct Buf([u8; 160]);
+
+        fn pattern() -> Buf {
+            Buf(core::array::from_fn(|i| i as u8 ^ 0xA5))
+        }
+
+        #[test]
+        fn every_user_access_is_listed_and_no_kernel_access_is() {
+            for (copy, to_user) in ROUTINES {
+                let start = copy as usize as u64;
+                let (pcs, fixup) = if to_user {
+                    (to_user_pcs(), pc(__mkp_uaccess_copy_to_user_fixup_pc))
+                } else {
+                    (from_user_pcs(), pc(__mkp_uaccess_copy_from_user_fixup_pc))
+                };
+                assert_eq!(pcs.len(), 8);
+                // Bit 27 set and bit 25 clear: the load and store encodings.
+                let mut listed = 0;
+                for at in (start..fixup).step_by(4) {
+                    // SAFETY: the routine's own code.
+                    let op = unsafe { (at as *const u32).read() };
+                    let base = op >> 5 & 31;
+                    let user = op & 0x0A00_0000 == 0x0800_0000 && base == u32::from(!to_user);
+                    listed += usize::from(user);
+                    for far in [0x1000, VA_LOW_END - 1, VA_HHDM_BASE, VA_DMA_BASE] {
+                        for dfsc in [TRANSLATION_L3, PERMISSION_L3] {
+                            assert_eq!(lookup_fixup_demand(at, abort(dfsc, to_user), far), user.then_some(fixup), "{at:#x}");
+                        }
+                        assert_eq!(lookup_fixup_demand(at, abort(TRANSLATION_L3, !to_user), far), None, "the other direction");
+                        assert_eq!(lookup_fixup_demand(at, abort(0x21, to_user), far), None, "an alignment fault");
+                        assert_eq!(lookup_fixup_demand(at, abort(0x10, to_user), far), None, "an external abort");
+                        assert_eq!(lookup_fixup_demand(at, abort(TRANSLATION_L3, to_user) ^ 1 << 26, far), None, "a lower-level abort");
+                    }
+                    for far in [VA_LOW_END, VA_MMIO_BASE, u64::MAX] {
+                        assert_eq!(lookup_fixup_demand(at, abort(TRANSLATION_L3, to_user), far), None, "outside guest memory");
+                    }
+                    assert_eq!(lookup_fixup_demand(at + 1, abort(TRANSLATION_L3, to_user), 0x1000), None);
+                }
+                assert_eq!(listed, pcs.len());
+            }
+        }
+
+        /// Every user alignment and length, then a fault in each access the copy makes.
+        #[test]
+        fn faults_in_every_phase_are_contained() {
+            let from = pattern();
+            for (copy, to_user) in ROUTINES {
+                let mut faulted = std::collections::BTreeSet::new();
+                for (user_at, kernel_at) in (0..16).flat_map(|u| [(u, 0), (u, 5)]) {
+                    let (dst_at, src_at) = if to_user { (user_at, kernel_at) } else { (kernel_at, user_at) };
+                    for len in 0..=70 {
+                        let src = &from.0[src_at..src_at + len];
+                        let mut to = Buf([0; 160]);
+                        let user_base = if to_user { to.0[dst_at..].as_ptr() } else { src.as_ptr() } as u64;
+                        let mut accesses = std::vec::Vec::new();
+                        let done = run(copy, to_user, to.0[dst_at..].as_mut_ptr(), src.as_ptr(), len, |a| { accesses.push(*a); false });
+                        assert_eq!(done.unwrap(), 0);
+                        assert_eq!(&to.0[dst_at..dst_at + len], src);
+                        assert!(to.0[..dst_at].iter().chain(&to.0[dst_at + len..]).all(|&b| b == 0), "wrote outside the copy");
+                        for a in accesses.iter().filter(|a| a.user) {
+                            assert_eq!(a.addr % a.len, 0, "a user access is aligned, so it stays in one page: {a:?}");
+                        }
+                        for (i, a) in accesses.iter().enumerate() {
+                            let (mut to, mut seen) = (Buf([0; 160]), 0);
+                            let end = run(copy, to_user, to.0[dst_at..].as_mut_ptr(), src.as_ptr(), len, |_| { seen += 1; seen == i + 1 });
+                            if a.user {
+                                assert_eq!(end.unwrap(), EFAULT, "{a:?}");
+                                faulted.insert(a.pc);
+                            } else {
+                                assert_eq!(end.unwrap_err().pc, a.pc, "a kernel fault stays fatal");
+                            }
+                            // A prefix may be written, and nothing else. No pattern byte used is zero.
+                            let wrote = to.0[dst_at..dst_at + len].iter().take_while(|&&b| b != 0).count();
+                            assert_eq!(to.0[dst_at..dst_at + wrote], src[..wrote]);
+                            assert!(to.0[dst_at + wrote..].iter().all(|&b| b == 0));
+                            if to_user && a.user {
+                                assert_eq!(wrote as u64, a.addr - user_base, "every byte below the fault arrived");
+                            }
+                        }
+                    }
+                }
+                assert_eq!(faulted.len(), 8, "a fault reached every listed access");
+            }
+        }
+
+        #[test]
+        fn wrappers_check_the_range_and_copy() {
+            let from = pattern();
+            let mut to = [0u8; 77];
+            // SAFETY: both ranges are this test's own memory.
+            unsafe {
+                assert_eq!(try_copy_from_user(&mut to, from.0[3..].as_ptr() as usize), Ok(()));
+                assert_eq!(to[..], from.0[3..80]);
+                assert_eq!(try_copy_to_user(to.as_mut_ptr() as usize, &from.0[9..86]), Ok(()));
+                assert_eq!(to[..], from.0[9..86]);
+                assert_eq!(try_copy_from_user(&mut to, VA_LOW_END as usize - 76), Err(EFAULT));
+                assert_eq!(to, [0; 77]);
+                assert_eq!(try_copy_to_user(0, &to), Err(EFAULT));
+                assert_eq!((try_copy_from_user(&mut [], 0), try_copy_to_user(0, &[])), (Ok(()), Ok(())));
+            }
+        }
     }
 }
 
@@ -406,7 +704,32 @@ global_asm!(
     r#"
     .macro MKP_VENTRY kind
         .balign 0x80
+        // Guarded kernel stacks live in 0xffff_e000_0000_0000..0xffff_f000_0000_0000 with stride
+        // 2 * STACK_SIZE: mapped upper half has bit STACK_SHIFT == 1, unmapped guard lower half
+        // has bit STACK_SHIFT == 0. Test SP - FRAME_SIZE via reversible SP/x0 arithmetic so all
+        // 64 bits of x0 survive every trap without touching any system register (CONTEXTIDR_EL1
+        // is only 32-bit in ARMv8-A and would truncate x0[63:32]).
         sub sp, sp, #{frame}
+        add sp, sp, x0
+        sub x0, sp, x0
+        tbnz x0, #{stack_shift}, 2f
+        tbz x0, #47, 2f
+        tbz x0, #46, 2f
+        tbz x0, #45, 2f
+        tbnz x0, #44, 2f
+        // Guarded kernel stack overflow: recover full 64-bit x0 and interrupted SP, then switch
+        // to the per-core emergency stack. TPIDRRO_EL0 is a full 64-bit register.
+        sub x0, sp, x0
+        sub sp, sp, x0
+        add sp, sp, #{frame}
+        msr tpidrro_el0, x0
+        mov x0, sp
+        mov sp, x1
+        mov x1, #\kind
+        bfi x0, x1, #0, #4
+        b mkp_stack_overflow
+2:      sub x0, sp, x0
+        sub sp, sp, x0
         stp x0, x1, [sp, #0]
         mov x1, #\kind
         b mkp_vector_common
@@ -432,6 +755,24 @@ makepad_arm64_vectors:
     MKP_VENTRY 13
     MKP_VENTRY 14
     MKP_VENTRY 15
+
+mkp_stack_overflow:
+    // Fatal-only path (never returns): x0 = (interrupted SP & !15) | kind, sp = orig x1,
+    // TPIDRRO_EL0 = full 64-bit orig x0. TPIDR_EL0 is not saved in TrapFrame and safe here.
+    msr tpidr_el0, x0
+    mrs x0, tpidr_el1
+    adrp x1, {emergency}
+    add x1, x1, :lo12:{emergency}
+    ldr x1, [x1, x0, lsl #3]
+    cbnz x1, 8f
+9:  wfe
+    b 9b
+8:  mov x0, sp
+    mov sp, x1
+    sub sp, sp, #{frame}
+    mrs x1, tpidrro_el0
+    stp x1, x0, [sp, #0]
+    mrs x1, tpidr_el0
 
 mkp_vector_common:
     stp x2, x3, [sp, #16]
@@ -530,7 +871,7 @@ mkp_arm64_fault_trampoline:
     mov x19, x0
     mov x29, xzr
     add x0, x19, #816
-    ldr x1, [x19, #880]
+    ldr x1, [x19, #888]
     blr x1
     msr daifset, #3
     msr spsel, #1
@@ -581,7 +922,9 @@ mkp_arm64_fault_trampoline:
     .popsection
 "#,
     frame = const FRAME_SIZE,
+    stack_shift = const STACK_SHIFT,
     trap = sym arm64_trap,
+    emergency = sym EMERGENCY_STACK,
     finish_fault = sym finish_fault_trampoline,
 );
 
@@ -619,8 +962,10 @@ fn fault_status(iss: u64) -> &'static str {
 }
 
 /// `kind`: entry group (0 current EL with SP_EL0, 1 current EL with SP_ELx, 2 lower EL
-/// AArch64, 3 lower EL AArch32) times 4, plus 0 synchronous, 1 IRQ, 2 FIQ, 3 SError.
+/// AArch64, 3 lower EL AArch32) times 4, plus 0 synchronous, 1 IRQ, 2 FIQ, 3 SError. A frame that
+/// did not fit its stack has the stack pointer it interrupted in the bits above.
 extern "C" fn arm64_trap(frame: &mut TrapFrame, kind: u64) {
+    if kind >> 4 != 0 { fatal_frame_at("kernel stack overflow", frame, kind & 15, kind & !15); }
     match kind & 3 {
         1 => irq::handle_irq(frame),
         0 => {
@@ -638,9 +983,9 @@ extern "C" fn arm64_trap(frame: &mut TrapFrame, kind: u64) {
                 return;
             }
             match pal_arm64::demand_page(frame) {
-                pal_arm64::PageIn::Mapped => return,
+                pal_arm64::PageIn::Mapped => return super::sched_arm64::leave_fault(frame),
                 pal_arm64::PageIn::StoreFill(req) => {
-                    if super::store_mmap::fill(frame, req) { return; }
+                    if super::store_mmap::fill(frame, req) { return super::sched_arm64::leave_fault(frame); }
                 }
                 pal_arm64::PageIn::Unbacked(_) | pal_arm64::PageIn::NotMapped => {}
             }
@@ -679,12 +1024,12 @@ const CRASH_WALK_WINDOW: u64 = 1 << 20;
 /// Keeps the faulting CPU's registers and frame-pointer chain for the crash slot the fatal path
 /// writes (`crash_harvest`). Each frame record is read only after the MMU confirms it is mapped.
 #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
-fn stage_crash_detail(frame: &TrapFrame, kind: u64) {
+fn stage_crash_detail(frame: &TrapFrame, kind: u64, handler_sp: u64) {
     use makepad_os_core::crash_slot::{CrashArch, CrashDetail, CrashReason};
     let reason = if kind & 3 == 0 { CrashReason::SyncFault } else { CrashReason::IrqFault };
     let mut d = CrashDetail::new(CrashArch::Aarch64, reason, super::core_index() as u32, super::timer::monotonic_ns());
-    // Thread mode runs on SP_EL0. A handler frame sits right below the interrupted stack pointer.
-    let sp = if super::context::is_kernel_thread_mode(frame.spsr) { frame.sp_el0 } else { frame as *const TrapFrame as u64 + FRAME_SIZE as u64 };
+    // Thread mode runs on SP_EL0.
+    let sp = if super::context::is_kernel_thread_mode(frame.spsr) { frame.sp_el0 } else { handler_sp };
     (d.pc, d.sp, d.lr, d.fp) = (Some(frame.elr), Some(sp), Some(frame.x[30]), Some(frame.x[29]));
     (d.fault_addr, d.syndrome, d.flags, d.vector) = (Some(frame.far), Some(frame.esr), Some(frame.spsr), Some(kind));
     d.set_gprs(&frame.x);
@@ -724,15 +1069,21 @@ fn mapped_el1(at: u64) -> bool {
 }
 
 fn fatal_frame(what: &str, frame: &TrapFrame, kind: u64) -> ! {
+    // The frame sits right below the interrupted stack pointer.
+    fatal_frame_at(what, frame, kind, frame as *const TrapFrame as u64 + FRAME_SIZE as u64)
+}
+
+/// `handler_sp`: the interrupted `SP_EL1`.
+fn fatal_frame_at(what: &str, frame: &TrapFrame, kind: u64, handler_sp: u64) -> ! {
     let ec = frame.esr >> 26;
     let iss = frame.esr & 0x1FF_FFFF;
     #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
-    stage_crash_detail(frame, kind);
+    stage_crash_detail(frame, kind, handler_sp);
     uart8250::fatal(|w| {
         let (tid, stack) = super::sched_arm64::fault_task();
         let _ = writeln!(
             w,
-            "[FAULT] {} on core {}: {} ({}{}) ESR={:#x} FAR={:#x} ELR={:#x} SPSR={:#x} vector={} tid={}",
+            "[FAULT] {} on core {}: {} ({}{}) ESR={:#x} FAR={:#x} ELR={:#x} SPSR={:#x} vector={} tid={} SP={:#x}",
             what,
             super::core_index(),
             ec_name(ec),
@@ -743,7 +1094,8 @@ fn fatal_frame(what: &str, frame: &TrapFrame, kind: u64) -> ! {
             frame.elr,
             frame.spsr,
             kind,
-            tid
+            tid,
+            handler_sp
         );
         let _ = writeln!(w, "  x0={:#x} x1={:#x} x2={:#x} x29(fp)={:#x} x30(lr)={:#x}", frame.x[0], frame.x[1], frame.x[2], frame.x[29], frame.x[30]);
         // Only a synchronous thread exception can identify a guest frame here.

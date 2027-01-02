@@ -6,7 +6,7 @@ use crate::types::shape::{ArgPointee, PtrKind, SHAPE_DIRECT_PTR, SHAPE_DIRECT_RE
 impl<'a> Lcx<'a> {
     pub(super) fn rt_note(&mut self, name: String) {
         let sym = self.u.syms.note(name);
-        if !self.f.notes.contains(&sym) { self.f.notes.push(sym); }
+        if !self.f.aux().notes.contains(&sym) { self.f.aux_mut().notes.push(sym); }
     }
 
     /// C-family pointers use the existing C ABI classifier, including the fixed
@@ -21,7 +21,7 @@ impl<'a> Lcx<'a> {
             let mut params = Vec::new();
             for (_, ty) in args { params.push(*ty); }
             let cs = crate::cabi::c_sig(self.u, &params, call_ret, fixed, header.abi);
-            Callee::CIndirect(f, Box::new(cs))
+            Callee::CIndirect(f, self.f.ops.new_csig(cs))
         } else {
             Callee::Indirect(f)
         }
@@ -55,8 +55,8 @@ impl<'a> Lcx<'a> {
         if c && self.layout(t).size > 0 {
             if let relax_backend::rir::CArg::Agg(_) = crate::cabi::c_arg(self.u, t) {
                 let p = self.f.vreg(Cls::I);
-                self.f.params.push(p);
-                self.f.noalias.push(p);
+                self.f.params.push(p.into());
+                self.f.mark(p, NOALIAS);
                 return (SmallVRegs::single(p), true);
             }
         }
@@ -72,25 +72,9 @@ impl<'a> Lcx<'a> {
 
     /// rustc_mir_transform/src/shim.rs:539: builtin Clone for tuples and closures.
     pub fn lower_clone_shim(&mut self, t: TyId) {
-        let rl = self.layout(t);
-        let ret_regs = match &rl.leaves {
-            Some(l) if ret_fits(l) => {
-                for lf in l {
-                    self.f.rets.push(lf.cls);
-                }
-                true
-            }
-            _ => false,
-        };
-        if !ret_regs {
-            let p = self.f.vreg(Cls::I);
-            self.f.params.push(p);
-            self.f.param_ints.push((p, self.u.ptr_bytes() as u8, false));
-            self.sret = Some(p);
-            self.f.sret = Some(p);
-        }
+        self.declare_ret(t, None);
         let a = self.f.vreg(Cls::I);
-        self.f.params.push(a);
+        self.f.params.push(a.into());
         self.ret_ty = t;
         let pa = Place::Mem(a, 0);
         // rustc_mir_transform/src/shim.rs:539-553: tuple and closure Clone
@@ -256,82 +240,91 @@ impl<'a> Lcx<'a> {
         vals
     }
 
-    /// rustc_abi BackendRepr::Scalar / ScalarPair of a sized `t`: the byte offsets of its one or
-    /// two scalars (rustc_abi layout.rs univariant, "Try to make this a Scalar/ScalarPair"; a
-    /// niche-filling enum takes its untagged variant's when the other variant is a ZST). None:
-    /// Memory, or a repr left out here (a tagged enum, a union, SIMD, a coroutine), whose
-    /// pointers no ScalarPair attribute can name either (pointee_at finds none in them).
-    pub(super) fn rust_scalars(&mut self, t: TyId, depth: usize) -> Option<Vec<u32>> {
+    /// Pointer walks can stop at the containing field, without a temporary
+    /// list of the instantiated types of every field.
+    pub(super) fn abi_field_types(&self, d: DefId, vi: u32, args: crate::types::TyList) -> impl Iterator<Item = TyId> + 'a {
+        let u = self.u;
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        let args = u.tcx.tys.list(args);
+        let n = u.tcx.adts[&d].variants.get(vi as usize).map_or(0, |v| v.fields.len() as u32);
+        (0..n).map(move |fi| u.tcx.field_ty(&u.prog, env, d, vi, fi, args))
+    }
+
+    /// rustc_abi BackendRepr::Scalar / ScalarPair of a sized `t`, encoded as
+    /// ShapeAbi::pair_offset (zero for a single scalar). None for Memory or
+    /// representations without usable pointer attributes.
+    pub(super) fn rust_scalars(&mut self, t: TyId, depth: usize) -> Option<u32> {
         let l = self.layout(t);
         if depth > self.type_depth_limit() || l.size == 0 || l.uninhabited {
             return None;
         }
         let u = self.u;
-        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
-        let (fts, offs, repr_c): (Vec<TyId>, Vec<u32>, bool) = match self.kind(t) {
+        match self.kind(t) {
             TyKind::Shape(id) => {
                 let a = u.tcx.tys.shape_abi(id);
-                return (a.flags & SHAPE_RUST_SCALARS != 0).then(|| if a.pair_offset == 0 { vec![0] } else { vec![0, a.pair_offset] });
+                (a.flags & SHAPE_RUST_SCALARS != 0).then_some(a.pair_offset)
             }
-            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::FnPtr(..) => return Some(vec![0]),
-            TyKind::Ref(_, inner, _) | TyKind::Ptr(_, inner) => {
-                return Some(if self.unsized_ty(inner) { vec![0, u.ptr_bytes()] } else { vec![0] });
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::FnPtr(..) => Some(0),
+            TyKind::Ref(_, inner, _) | TyKind::Ptr(_, inner) => Some(if self.unsized_ty(inner) { u.ptr_bytes() } else { 0 }),
+            TyKind::Tuple(v) => self.scalar_fields(l, u.tcx.tys.list(v).iter().copied().zip(l.fields.iter().copied()), false, depth),
+            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => {
+                self.scalar_fields(l, u.closure_storage(t).fields.into_iter().zip(l.fields.iter().copied()), false, depth)
             }
-            TyKind::Tuple(v) => (u.tcx.tys.list(v).to_vec(), l.fields.clone(), false),
-            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => (u.closure_storage(t).fields, l.fields.clone(), false),
             TyKind::Adt(d, args, _) => {
                 let a = u.tcx.adts.get(&d)?;
                 if a.is_union() || a.is_simd() {
                     return None;
                 }
-                let args = u.tcx.tys.list(args);
-                let variant = |vi: u32| -> Vec<TyId> { (0..a.variants[vi as usize].fields.len() as u32).map(|fi| u.tcx.field_ty(&u.prog, env, d, vi, fi, args)).collect() };
-                if !a.is_enum() {
-                    (variant(0), l.fields.clone(), a.repr_c)
+                let (vi, offs) = if !a.is_enum() {
+                    (0, &l.fields)
                 } else {
-                    let zst = |me: &mut Self, vi: u32| variant(vi).into_iter().all(|f| me.layout(f).size == 0);
-                    match l.enc {
-                        crate::layout::TagEnc::Single(v) => (variant(v), l.variant_fields.get(v as usize)?.clone(), a.repr_c),
-                        // the other variants are ZSTs: the enum is its untagged variant's repr, the
-                        // niche in it (rustc_abi layout_of_enum, niche-filling)
+                    let zst = |me: &mut Self, vi: u32| me.abi_field_types(d, vi, args).all(|f| me.layout(f).size == 0);
+                    let vi = match l.enc {
+                        crate::layout::TagEnc::Single(v) => v,
+                        // The enum takes its untagged variant's repr if the others are ZSTs.
                         crate::layout::TagEnc::Niche { untagged, .. } => {
                             if !(0..a.variants.len() as u32).all(|vi| vi == untagged || zst(self, vi)) {
                                 return None;
                             }
-                            (variant(untagged), l.variant_fields.get(untagged as usize)?.clone(), a.repr_c)
+                            untagged
                         }
                         // a fieldless enum: its tag (the tagged layouts' pairs hold no pointer)
-                        crate::layout::TagEnc::Direct if l.tag.is_some_and(|(o, _)| o == 0) && (0..a.variants.len() as u32).all(|vi| zst(self, vi)) => return Some(vec![0]),
+                        crate::layout::TagEnc::Direct if l.tag.is_some_and(|(o, _)| o == 0) && (0..a.variants.len() as u32).all(|vi| zst(self, vi)) => return Some(0),
                         _ => return None,
-                    }
-                }
-            }
-            _ => return None,
-        };
-        let non_zst: Vec<(TyId, u32)> = fts.iter().zip(offs.iter()).filter(|(f, _)| self.layout(**f).size > 0).map(|(f, o)| (*f, *o)).collect();
-        match non_zst.as_slice() {
-            // one non-ZST field filling the value: its Scalar (not unpacked under repr(C)) or pair
-            [(f, o)] => {
-                let fl = self.layout(*f);
-                if *o != 0 || fl.align != l.align || fl.size != l.size {
-                    return None;
-                }
-                let s = self.rust_scalars(*f, depth + 1)?;
-                (s.len() == 2 || !repr_c).then_some(s)
-            }
-            // two Scalar fields in rustc's scalar_pair placement
-            [(fa, oa), (fb, ob)] => {
-                let ((fa, oa), (fb, ob)) = if oa <= ob { ((*fa, *oa), (*fb, *ob)) } else { ((*fb, *ob), (*fa, *oa)) };
-                if self.rust_scalars(fa, depth + 1)?.len() != 1 || self.rust_scalars(fb, depth + 1)?.len() != 1 {
-                    return None;
-                }
-                let (la, lb) = (self.layout(fa), self.layout(fb));
-                let b_off = la.size.next_multiple_of(lb.align);
-                let align = la.align.max(lb.align);
-                (oa == 0 && ob == b_off && l.align == align && l.size == (b_off + lb.size).next_multiple_of(align)).then(|| vec![0, b_off])
+                    };
+                    (vi, l.variant_fields.get(vi as usize)?)
+                };
+                self.scalar_fields(l, self.abi_field_types(d, vi, args).zip(offs.iter().copied()), a.repr_c, depth)
             }
             _ => None,
         }
+    }
+
+    fn scalar_fields(&mut self, l: &Layout, fields: impl Iterator<Item = (TyId, u32)>, repr_c: bool, depth: usize) -> Option<u32> {
+        let mut non_zst = fields.filter(|&(f, _)| self.layout(f).size > 0);
+        let a = non_zst.next()?;
+        let b = non_zst.next();
+        // Visit all field layouts even for memory aggregates (feature tracking).
+        if non_zst.count() != 0 { return None; }
+        let Some(b) = b else {
+            // One non-ZST field filling the value: its Scalar (not unpacked under repr(C)) or pair.
+            let (f, off) = a;
+            let fl = self.layout(f);
+            if off != 0 || fl.align != l.align || fl.size != l.size {
+                return None;
+            }
+            let pair = self.rust_scalars(f, depth + 1)?;
+            return (pair != 0 || !repr_c).then_some(pair);
+        };
+        // Two Scalar fields in rustc's scalar_pair placement.
+        let ((fa, oa), (fb, ob)) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+        if self.rust_scalars(fa, depth + 1)? != 0 || self.rust_scalars(fb, depth + 1)? != 0 {
+            return None;
+        }
+        let (la, lb) = (self.layout(fa), self.layout(fb));
+        let b_off = la.size.next_multiple_of(lb.align);
+        let align = la.align.max(lb.align);
+        (oa == 0 && ob == b_off && l.align == align && l.size == (b_off + lb.size).next_multiple_of(align)).then_some(b_off)
     }
 
     /// How deep rust_scalars and pointee_at follow by-value fields: the crate's recursion limit
@@ -355,7 +348,7 @@ impl<'a> Lcx<'a> {
             let size = if me.unsized_ty(inner) { 0 } else { me.layout(inner).size };
             Some(ArgPointee { kind: Some(kind), size, maybe_null: false })
         };
-        let (fts, offs): (Vec<TyId>, Vec<u32>) = match self.kind(t) {
+        match self.kind(t) {
             TyKind::Shape(id) => return u.tcx.tys.shape_abi(id).pointer_at(off)?.pointee,
             TyKind::Ptr(..) | TyKind::FnPtr(..) if off == 0 => return Some(ArgPointee { kind: None, size: 0, maybe_null: true }),
             // a pointer's metadata: rustc types a `dyn` tail's vtable `&'static [usize; N]` (frozen;
@@ -378,29 +371,34 @@ impl<'a> Lcx<'a> {
                 let unpin = self.u.is_unpin(inner);
                 return pointer(self, inner, PtrKind::Box { unpin, global });
             }
-            TyKind::Tuple(v) => (u.tcx.tys.list(v).to_vec(), self.layout(t).fields.clone()),
-            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => (u.closure_storage(t).fields, self.layout(t).fields.clone()),
+            TyKind::Tuple(v) => {
+                let offs = self.layout(t).fields.iter().copied();
+                self.pointee_in_fields(u.tcx.tys.list(v).iter().copied().zip(offs), off, depth)
+            }
+            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => {
+                let fields = u.closure_storage(t).fields;
+                let offs = self.layout(t).fields.iter().copied();
+                self.pointee_in_fields(fields.into_iter().zip(offs), off, depth)
+            }
             TyKind::Adt(d, args, _) => {
                 let a = u.tcx.adts.get(&d)?;
                 if a.is_union() {
                     return None;
                 }
                 let l = self.layout(t);
-                let args = u.tcx.tys.list(args);
-                let variant = |vi: u32| -> Vec<TyId> { (0..a.variants[vi as usize].fields.len() as u32).map(|fi| u.tcx.field_ty(&u.prog, env, d, vi, fi, args)).collect() };
-                let (fts, offs, null) = if !a.is_enum() {
-                    (variant(0), l.fields.clone(), false)
+                let (vi, offs, null) = if !a.is_enum() {
+                    (0, &l.fields, false)
                 } else {
                     match l.enc {
-                        crate::layout::TagEnc::Single(v) => (variant(v), l.variant_fields.get(v as usize)?.clone(), false),
+                        crate::layout::TagEnc::Single(v) => (v, l.variant_fields.get(v as usize)?, false),
                         // only the niche scalar itself, the other variant its null
                         crate::layout::TagEnc::Niche { untagged, start: 0, .. } if a.variants.len() == 2 && l.tag.is_some_and(|(o, _)| o == off) => {
-                            (variant(untagged), l.variant_fields.get(untagged as usize)?.clone(), true)
+                            (untagged, l.variant_fields.get(untagged as usize)?, true)
                         }
                         _ => return None,
                     }
                 };
-                let found = self.pointee_in_fields(&fts, &offs, off, depth)?;
+                let found = self.pointee_in_fields(self.abi_field_types(d, vi, args).zip(offs.iter().copied()), off, depth)?;
                 let found = ArgPointee { maybe_null: found.maybe_null || null, ..found };
                 return Some(if a.is_manually_drop() { ArgPointee { kind: None, size: 0, ..found } } else { found });
             }
@@ -411,17 +409,16 @@ impl<'a> Lcx<'a> {
                 }
                 return self.pointee_at(e, off % stride, depth + 1).filter(|_| off % stride + ptr <= stride);
             }
-            _ => return None,
-        };
-        self.pointee_in_fields(&fts, &offs, off, depth)
+            _ => None,
+        }
     }
 
     /// pointee_at's field walk: the first field holding the whole pointer at `off`.
-    pub(super) fn pointee_in_fields(&mut self, fts: &[TyId], offs: &[u32], off: u32, depth: usize) -> Option<ArgPointee> {
+    fn pointee_in_fields(&mut self, fields: impl Iterator<Item = (TyId, u32)>, off: u32, depth: usize) -> Option<ArgPointee> {
         let ptr = self.u.ptr_bytes();
-        for (f, o) in fts.iter().zip(offs) {
-            if *o <= off && off + ptr <= o + self.layout(*f).size {
-                if let Some(p) = self.pointee_at(*f, off - o, depth + 1) {
+        for (f, o) in fields {
+            if o <= off && off + ptr <= o + self.layout(f).size {
+                if let Some(p) = self.pointee_at(f, off - o, depth + 1) {
                     return Some(p);
                 }
             }
@@ -442,10 +439,10 @@ impl<'a> Lcx<'a> {
         if single && !matches!(self.kind(t), TyKind::Ref(_, inner, _) if !self.unsized_ty(inner)) {
             return Vec::new();
         }
-        let Some(offs) = self.rust_scalars(t, 0) else { return Vec::new() };
+        let Some(pair) = self.rust_scalars(t, 0) else { return Vec::new() };
         let ptr = self.u.ptr_bytes() as u8;
         let mut out = Vec::new();
-        for off in offs {
+        for off in std::iter::once(0).chain((pair != 0).then_some(pair)) {
             let Some(i) = leaves.iter().position(|lf| lf.off == off && lf.cls == Cls::I && matches!(lf.mem, Mem::Int(n, _) if n == ptr)) else { continue };
             if let Some(p) = self.pointee_at(t, off, 0) {
                 out.push((i, p));
@@ -460,11 +457,11 @@ impl<'a> Lcx<'a> {
             Some(leaves) => {
                 let regs = self.fresh_leaves(&leaves);
                 for r in &regs {
-                    self.f.params.push(*r);
+                    self.f.params.push((*r).into());
                 }
                 for (r, lf) in regs.iter().zip(leaves.iter()) {
                     if let Mem::Int(n, signed) = lf.mem {
-                        self.f.param_ints.push((*r, n, signed));
+                        self.f.set_param_int(*r, n, signed);
                     }
                 }
                 // rustc_ty_utils abi.rs arg_attrs_for_rust_scalar, for each pointer scalar of a
@@ -477,7 +474,7 @@ impl<'a> Lcx<'a> {
                 let parts = self.abi_pointers(t, leaves);
                 for (i, p) in &parts {
                     if p.noalias() {
-                        self.f.noalias.push(regs[*i]);
+                        self.f.mark(regs[*i], NOALIAS);
                     }
                 }
                 // `#[relax_api::no_alias]`: the source says no other pointer of the fn reaches
@@ -493,13 +490,13 @@ impl<'a> Lcx<'a> {
                     }
                     _ => (false, false),
                 };
-                if self.f.hints.contains(relax_base::hints::RelaxHints::NO_ALIAS)
+                if self.f.aux().hints.contains(relax_base::hints::RelaxHints::NO_ALIAS)
                     && (own || raw)
                     && !regs.is_empty()
-                    && self.f.vregs[regs[0].0 as usize] == Cls::I
-                    && !self.f.noalias.contains(&regs[0])
+                    && self.f.cls(regs[0]) == Cls::I
+                    && !self.f.has(regs[0], NOALIAS)
                 {
-                    self.f.noalias.push(regs[0]);
+                    self.f.mark(regs[0], NOALIAS);
                 }
                 // a reference or Box part is never null (rustc: its scalar's valid range; a niche's
                 // part may be), and a frozen `&T`'s or Unpin `&mut T`'s pointee is dereferenceable
@@ -508,9 +505,9 @@ impl<'a> Lcx<'a> {
                 for (i, p) in &parts {
                     if !(own && *i == 0) {
                         if !p.maybe_null && p.kind.is_some() {
-                            self.f.nonnull.push(regs[*i]);
+                            self.f.mark(regs[*i], NONNULL);
                             if p.size > 0 && matches!(p.kind, Some(PtrKind::Shared { frozen: true } | PtrKind::Mut { unpin: true })) {
-                                self.f.deref.push((regs[*i], p.size));
+                                self.f.set_deref(regs[*i], p.size);
                             }
                         }
                     }
@@ -518,11 +515,11 @@ impl<'a> Lcx<'a> {
                 // a reference's (or fat reference's data) pointer is never null (rustc `nonnull`
                 // on reference parameters): the niche tests of iterators over a slice parameter
                 // fold
-                if own && !regs.is_empty() && self.f.vregs[regs[0].0 as usize] == Cls::I {
-                    self.f.nonnull.push(regs[0]);
+                if own && !regs.is_empty() && self.f.cls(regs[0]) == Cls::I {
+                    self.f.mark(regs[0], NONNULL);
                     if regs.len() == 1 {
                         if let Some((_, p)) = parts.iter().find(|(i, _)| *i == 0) {
-                            if p.size > 0 { self.f.deref.push((regs[0], p.size)); }
+                            if p.size > 0 { self.f.set_deref(regs[0], p.size); }
                         }
                     }
                 }
@@ -530,14 +527,14 @@ impl<'a> Lcx<'a> {
             }
             None => {
                 let p = self.f.vreg(Cls::I);
-                self.f.params.push(p);
-                self.f.param_ints.push((p, self.u.ptr_bytes() as u8, false));
+                self.f.params.push(p.into());
+                self.f.set_param_int(p, self.u.ptr_bytes() as u8, false);
                 // by-pointer aggregate params point to the caller's private copy, which this
                 // function owns (Func::owned)
-                self.f.noalias.push(p);
-                self.f.owned.push(p);
+                self.f.mark(p, NOALIAS);
+                self.f.mark(p, OWNED);
                 if l.size > 0 {
-                    self.f.deref.push((p, l.size));
+                    self.f.set_deref(p, l.size);
                 }
                 (SmallVRegs::single(p), true)
             }
@@ -555,7 +552,8 @@ impl<'a> Lcx<'a> {
         let size = self.iconst(size as i64);
         let align = self.iconst(align as i64);
         let p = self.f.vreg(Cls::I);
-        self.emit(Inst::Call(Callee::Host(alloc), vec![size, align], vec![p]));
+        let call = self.f.ops.call(Callee::Host(alloc), [size, align], [p]);
+        self.emit(call);
         let good = self.f.block();
         let bad = self.f.block();
         self.term(Term::Branch(p, good, bad));
@@ -603,7 +601,8 @@ impl<'a> Lcx<'a> {
                 let fields = self.u.closure_storage(t).fields.clone();
                 fields.into_iter().any(|f| self.may_hold_pointer(f, depth + 1))
             }
-            TyKind::Array(e, _) => depth < 4 && self.may_hold_pointer(e, depth + 1),
+            // (no depth limit: the element type is part of this one, so the walk ends)
+            TyKind::Array(e, _) => self.may_hold_pointer(e, depth + 1),
             TyKind::Adt(d, args, _) if depth < 4 => {
                 if self.layout(t).size == 0 { return false; }
                 let u = self.u;
@@ -619,18 +618,28 @@ impl<'a> Lcx<'a> {
 
     /// Emits a call with Relax's ABI. Returns the result value.
     pub(super) fn emit_call(&mut self, callee: Callee, mut args: Vec<(Val, TyId)>, ret: TyId) -> Val {
-        let def = match &callee {
+        let (spread, tracked, loader) = match &callee {
             Callee::Fn(id) | Callee::CFn(id, _) => {
                 let ahead = crate::jit::lower_ahead_fn_key(*id);
-                match ahead.as_ref().unwrap_or_else(|| self.u.fns[*id as usize].key()) {
-                    FnKey::Inst(d, _) => Some(*d),
-                    FnKey::Shim(shim) => Some(shim.kind.def_id()),
-                    _ => None,
+                let u = self.u;
+                match ahead.as_ref().unwrap_or_else(|| u.fns[*id as usize].key()) {
+                    FnKey::Inst(d, generics) => {
+                        let sig = u.tcx.fn_sig(&u.prog, *d);
+                        let item = sig.or_else(|| u.tcx.ctor_sigs.get(d));
+                        (item.is_some_and(|s| s.header.abi == crate::types::Abi::RustCall),
+                            sig.is_some_and(|s| s.track_caller()), generics.is_empty())
+                    }
+                    FnKey::Shim(shim) => {
+                        let sig = u.tcx.fn_item_sig(&u.prog, shim.kind.def_id());
+                        (sig.is_some_and(|s| s.header.abi == crate::types::Abi::RustCall),
+                            matches!(callee, Callee::Fn(_)) && crate::lower::takes_caller_loc(u, *id), false)
+                    }
+                    _ => (false, false, false),
                 }
             },
-            _ => None,
+            _ => (false, false, false),
         };
-        if def.is_some_and(|d| self.u.tcx.fn_item_sig(&self.u.prog, d).is_some_and(|s| s.header.abi == crate::types::Abi::RustCall)) {
+        if spread {
             self.spread_tuple_argument(&mut args);
         }
         // SPEC-V: unverified code may break the borrow rules; the callee's `noalias` code must not
@@ -640,8 +649,8 @@ impl<'a> Lcx<'a> {
         let to_twin = !self.u.web_target && self.plain_calls && matches!(callee, Callee::Fn(_) | Callee::Indirect(_)) && self.alias_prone(&args);
         // C ABI calls: every aggregate goes by pointer to a private copy, an aggregate
         // result through a result slot; the backend does the C placement (CSig)
-        let csig = match &callee {
-            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => Some((**s).clone()),
+        let c_agg_ret = match &callee {
+            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => Some(self.f.ops.csig(*s).ret.is_some()),
             _ => None,
         };
         let rl = self.layout(ret);
@@ -651,24 +660,21 @@ impl<'a> Lcx<'a> {
             && matches!(&callee, Callee::Fn(id) if crate::sandbox::is_sandboxed_slot(self.u, *id))
             && crate::modules::boundary_result(self.u, ret);
         let arena_result = if sandbox_result { Some(self.sandbox_result_slot(rl.size, rl.align)) } else { None };
-        let mut abi_args = Vec::new();
+        let mut abi_args = SmallVRegs::default();
         let mut rets = SmallVRegs::default();
         let mut sret = None;
         // the slot the result is read from (sret: the pointer the call gets; in a coroutine
         // a vreg of its own, see below)
         let mut sret_place = None;
-        let c_agg_ret = match &csig {
-            Some(s) => Some(s.ret.is_some()),
-            None => None,
-        };
-        match &rl.leaves {
+        let parts = self.ret_parts(ret, rl, c_agg_ret);
+        match parts.as_deref() {
             _ if c_agg_ret == Some(true) => {
                 let (a, arg) = self.call_result_slot(ret);
                 abi_args.push(arg);
                 sret = Some(arg);
                 sret_place = Some(a);
             }
-            Some(l) if c_agg_ret == Some(false) || ret_fits(l) => {
+            Some(l) => {
                 for lf in l {
                     rets.push(self.f.vreg(lf.cls));
                 }
@@ -685,16 +691,20 @@ impl<'a> Lcx<'a> {
         }
         for (v, t) in args.into_iter() {
             let l = self.layout(t);
-            let c_agg = csig.is_some() && l.size > 0 && matches!(crate::cabi::c_arg(self.u, t), relax_backend::rir::CArg::Agg(_));
+            let c_agg = c_agg_ret.is_some() && l.size > 0 && matches!(crate::cabi::c_arg(self.u, t), relax_backend::rir::CArg::Agg(_));
             match l.leaves {
                 Some(_) if !c_agg => {
-                    let r = self.to_leaves(v, t);
-                    abi_args.extend_from_slice(&r);
+                    let r = self.to_leaves_with_layout(v, t, l);
+                    if abi_args.is_empty() {
+                        abi_args = r;
+                    } else {
+                        abi_args.extend(r.iter().copied());
+                    }
                 }
                 _ => {
                     // by pointer to a private copy
                     let tmp = self.new_arg_slot_for(t);
-                    self.store_val(tmp, 0, t, v);
+                    self.store_val_with_layout(tmp, 0, l, v);
                     abi_args.push(tmp);
                     if let Some(c) = self.coro.as_mut() {
                         c.call_private.insert(tmp);
@@ -711,19 +721,18 @@ impl<'a> Lcx<'a> {
             c.call_private.insert(a);
             c.call_sret.insert(a);
         }
-        if let (Some(_), Callee::Fn(id)) = (sret, &callee) {
-            if !self.f.sret_callees.contains(id) {
-                self.f.sret_callees.push(*id);
-            }
-        }
         if let Callee::Fn(id) = &callee {
             crate::boundary::note_call(self.u, self.b.def, &self.b.args, *id);
-            self.check_provided_ownership(*id);
-            self.check_loader_only(*id);
-        }
-        // a #[track_caller] callee gets the caller location (this fn's own when it tracks too)
-        if let Callee::Fn(id) = &callee {
-            if crate::lower::takes_caller_loc(self.u, *id) {
+            // Only non-generic items can be provided. Avoid cloning keys
+            // with generic arguments just to reject them in the checks.
+            if matches!(self.u.fns[self.cur_fn as usize].key(), FnKey::Inst(_, a) if a.is_empty()) {
+                self.check_provided_ownership(*id);
+            }
+            if loader {
+                self.check_loader_only(*id);
+            }
+            // a #[track_caller] callee gets the caller location (this fn's own when it tracks too)
+            if tracked {
                 let l = self.caller_location_val();
                 abi_args.push(l);
             }
@@ -737,11 +746,8 @@ impl<'a> Lcx<'a> {
             Callee::Fn(id) if to_twin => {
                 let twin = self.u.plain_twin(id);
                 if twin != id {
-                    self.f.plain_calls = true;
+                    self.f.set_plain_calls(true);
                     crate::jit::note_twin_user(self.u, self.cur_fn, twin);
-                }
-                if sret.is_some() && !self.f.sret_callees.contains(&twin) {
-                    self.f.sret_callees.push(twin);
                 }
                 Callee::Fn(twin)
             }
@@ -749,21 +755,24 @@ impl<'a> Lcx<'a> {
             Callee::Indirect(target) if to_twin => {
                 let entry = self.u.syms.intern(crate::syms::SymKind::Rt("alias_entry"), crate::syms::relax_alias_entry as *const () as usize as u64);
                 let safe = self.f.vreg(Cls::I);
-                self.emit(Inst::Call(Callee::Host(entry), vec![target], vec![safe]));
-                self.f.plain_calls = true;
+                let call = self.f.ops.call(Callee::Host(entry), [target], [safe]);
+                self.emit(call);
+                self.f.set_plain_calls(true);
                 Callee::Indirect(safe)
             }
             c => c,
         };
-        self.emit(Inst::Call(callee, abi_args, rets.to_vec()));
+        let flags = if sret.is_some() && matches!(callee, Callee::Fn(_)) { CALL_SRET } else { 0 };
+        let call = self.f.ops.call_with(callee, flags, &abi_args, &rets);
+        self.emit(call);
         if self.is_never(ret) {
             self.term(Term::Unreachable);
             self.dead();
             return self.unit();
         }
         if let Some(a) = arena_result {
-            if sret.is_none() {
-                self.store_val(a, 0, ret, Val::L(rets));
+            if let Some(parts) = &parts {
+                self.store_rets(a, parts, &rets);
             }
             // Copy while the arena frame is still entered. Return a host temporary, never a
             // borrowed arena value that could be used after __SbFrame::drop restores it.
@@ -771,10 +780,17 @@ impl<'a> Lcx<'a> {
             self.store_val(host, 0, ret, Val::M(a, 0));
             return Val::M(host, 0);
         }
-        match sret_place.or(sret) {
+        let v = match sret_place.or(sret) {
             Some(a) => Val::M(a, 0),
-            None => Val::L(rets),
-        }
+            None if rl.leaves.is_some() => Val::L(rets),
+            None => {
+                let slot = self.new_slot_for(ret);
+                self.store_rets(slot, parts.as_deref().unwrap_or_default(), &rets);
+                Val::M(slot, 0)
+            }
+        };
+        if let Some(c) = self.coro.as_mut() { c.origin.call_result(&v, ret); }
+        v
     }
 
     /// A call's result buffer: (the slot's place, the pointer the call gets). In a coroutine
@@ -805,21 +821,33 @@ impl<'a> Lcx<'a> {
     /// poll passes as an address): a closure's slot is the one its type names
     /// (Unit::instance_fn_id_for).
     pub(super) fn emit_instance_on(&mut self, instance: Instance, mut vals: Vec<(Val, TyId)>, ret: TyId, on: Option<TyId>) -> Val {
-        let args = instance.compact_args(&self.u.tcx);
+        let u = self.u;
+        let compact = || instance.compact_args(&u.tcx);
         match instance.def {
             InstanceKind::Virtual(d, index) => {
-                self.rt_note(rt_virtual_note(self.u, args[0], index as u32));
+                self.rt_note(rt_virtual_note(self.u, compact()[0], index));
                 let receiver = self.to_leaves(vals[0].0.clone(), vals[0].1);
                 assert_eq!(receiver.len(), 2, "virtual receiver metadata");
                 let ptr = self.f.vreg(Cls::I);
                 let pm = self.pmem();
-                self.emit(Inst::Load(pm, ptr, receiver[1], (index * self.pb() as usize) as i32));
+                let byte_off = i32::try_from(u64::from(index) * u64::from(self.pb())).expect("vtable byte offset");
+                self.emit(Inst::Load(pm, ptr, receiver[1], byte_off));
                 vals[0] = (Val::L(SmallVRegs::single(receiver[0])), self.u.tcx.tys.usize_);
-                self.indirect_tracked = self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.track_caller());
-                if self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.header.abi == crate::types::Abi::RustCall) { self.spread_tuple_argument(&mut vals); }
-                self.emit_call(Callee::Indirect(ptr), vals, ret)
+                let sig = self.u.tcx.fn_sig(&self.u.prog, d);
+                self.indirect_tracked = sig.is_some_and(|s| s.track_caller());
+                if sig.is_some_and(|s| s.header.abi == crate::types::Abi::RustCall) { self.spread_tuple_argument(&mut vals); }
+                // (the vtable holds the method's own body, which has its declared C ABI)
+                let callee = match sig {
+                    Some(s) if s.header.abi.is_c_like() => {
+                        let types: Vec<TyId> = vals.iter().map(|v| v.1).collect();
+                        let cs = crate::cabi::c_sig(self.u, &types, ret, None, s.header.abi);
+                        Callee::CIndirect(ptr, self.f.ops.new_csig(cs))
+                    }
+                    _ => Callee::Indirect(ptr),
+                };
+                self.emit_call(callee, vals, ret)
             }
-            InstanceKind::Intrinsic(d) => self.intrinsic(d, &args, &vals, ret).expect("intrinsic lowering"),
+            InstanceKind::Intrinsic(d) => self.intrinsic(d, &compact(), &vals, ret).expect("intrinsic lowering"),
             InstanceKind::Item(d) if self.u.prog.def(d).kind == DefKind::Closure => {
                 let (file, node) = self.u.prog.def_node(d).expect("closure definition node");
                 let coroutine = match node {
@@ -854,10 +882,10 @@ impl<'a> Lcx<'a> {
                 self.read_place(&Place::Mem(p[0], 0), ret)
             }
             InstanceKind::Item(d) => {
-                let u = self.u;
                 if let Some(result) = self.builtin_derive(d, &vals, ret) {
                     return result;
                 }
+                let args = compact();
                 if u.prog.def(d).krate == u.core_crate && u.prog.prelude_crate == Some(u.core_crate) {
                     if let Some(result) = self.core_wrapper(d, &args, &vals, ret) {
                         return result;
@@ -865,8 +893,7 @@ impl<'a> Lcx<'a> {
                 }
                 let sig = u.tcx.fn_item_sig(&u.prog, d).expect("item signature");
                 let foreign = self.u.prog.def(d).kind == DefKind::ForeignFn;
-                let mut types = Vec::new();
-                for value in &vals { types.push(value.1); }
+                let types = || vals.iter().map(|value| value.1).collect::<Vec<_>>();
                 // std::relax::main_hosted with the window host (`window-host = true`) bound to the
                 // loader: always hosted (the program's own main loop would be the host compiled
                 // from source, which a run with the host provided cannot run), so the standalone
@@ -880,15 +907,16 @@ impl<'a> Lcx<'a> {
                         return self.dummy_val(ret);
                     };
                     let fixed = if sig.header.c_variadic { Some(sig.params(&self.u.tcx.tys).len()) } else { None };
+                    let types = types();
                     rt_host_notes(u, &types, RtBoundary::Foreign, |name| self.rt_note(name));
                     let mut cs = crate::cabi::c_sig(self.u, &types, ret, fixed, sig.header.abi);
                     // core's libm declarations, the float methods' math: LLVM intrinsics in rustc
                     // (CSig::math); one the program declares is a plain C call
                     cs.math = u.prog.def(d).krate == u.core_crate && u.prog.def_path(d).starts_with("core::libm::");
-                    Callee::CHost(address, Box::new(cs))
+                    Callee::CHost(address, self.f.ops.new_csig(cs))
                 } else if sig.header.abi.is_c_like() {
-                    let cs = crate::cabi::c_sig(self.u, &types, ret, None, sig.header.abi);
-                    Callee::CFn(self.u.instance_fn_id(instance), Box::new(cs))
+                    let cs = crate::cabi::c_sig(self.u, &types(), ret, None, sig.header.abi);
+                    Callee::CFn(self.u.instance_fn_id(instance), self.f.ops.new_csig(cs))
                 } else { Callee::Fn(self.direct_fn_id(d, args)) };
                 let result = self.emit_call(callee, vals, ret);
                 if foreign && matches!(self.kind(ret), TyKind::Int(_) | TyKind::Bool | TyKind::Char) {
@@ -908,14 +936,29 @@ impl<'a> Lcx<'a> {
             InstanceKind::Shim(ShimKind::DropGlue(d, None))
                 if self.u.prog.def(d).krate == self.u.core_crate && self.u.prog.prelude_crate == Some(self.u.core_crate)
                     && self.u.tcx.lang_items.get(LangItem::DropGlue) == Some(d)
-                    && matches!(args.as_slice(), [t] if super::mono_fold::covered_by_caller(self.u, &self.b.args, *t)) => self.unit(),
+                    && matches!(compact().as_slice(), [t] if super::mono_fold::covered_by_caller(self.u, &self.b.args, *t)) => self.unit(),
             InstanceKind::Shim(ShimKind::DropGlue(d, Some(t)))
                 if self.u.prog.def(d).krate == self.u.core_crate && self.u.prog.prelude_crate == Some(self.u.core_crate)
-                    && self.u.tcx.lang_items.get(LangItem::DropGlue) == Some(d) && args.as_slice() == [t] => {
+                    && self.u.tcx.lang_items.get(LangItem::DropGlue) == Some(d) && compact().as_slice() == [t] => {
                 let id = self.direct_slice_drop(t).unwrap_or_else(|| self.u.instance_fn_id(instance));
                 self.emit_call(Callee::Fn(id), vals, ret)
             }
             InstanceKind::Shim(_) => self.emit_call(Callee::Fn(self.u.instance_fn_id(instance)), vals, ret),
+        }
+    }
+
+    fn call_param(&self, param: TyId, args: &[TyId]) -> TyId {
+        use crate::types::TypeFlags;
+        let u = self.u;
+        let flags = u.tcx.tys.flags(param);
+        if !flags.intersects(TypeFlags::HAS_PARAM | TypeFlags::HAS_BOUND_VARS | TypeFlags::HAS_FREE_REGIONS | TypeFlags::HAS_ALIAS) {
+            return param;
+        }
+        let t = u.tcx.tys.subst_erasing_regions(param, args);
+        if u.tcx.tys.has_escaping_bound_vars(t) {
+            u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), t)
+        } else {
+            self.monomorphize(t)
         }
     }
 
@@ -939,7 +982,7 @@ impl<'a> Lcx<'a> {
             let params = self.u.tcx.tys.list(params);
             let method = self.u.prog.traits[self.u.prog.def(selected.trait_def).sub as usize].iter().copied()
                 .find(|d| self.u.prog.def(*d).kind == DefKind::AssocFn).expect("call trait method");
-            let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), method, &[self.monomorphize(selected.self_ty), tuple]);
+            let instance = self.resolve_instance(method, &[self.monomorphize(selected.self_ty), tuple]);
             {
                 let once = matches!(self.u.tcx.lang_items.by_def.get(&selected.trait_def), Some(LangItem::FnOnce | LangItem::AsyncFnOnce));
                 let mutable = matches!(self.u.tcx.lang_items.by_def.get(&selected.trait_def), Some(LangItem::FnMut | LangItem::AsyncFnMut));
@@ -992,7 +1035,7 @@ impl<'a> Lcx<'a> {
                     sig @ TyKind::FnPtr(ps, ..) => {
                         let fv = self.read_place(&pl, pt);
                         let fv = self.to_leaves(fv, pt);
-                        let mut vals = Vec::new();
+                        let mut vals = Vec::with_capacity(args.len());
                         let mut guards = Vec::new();
                         for (i, a) in args.iter().enumerate() {
                             let p = self.u.tcx.tys.list(*ps).get(i).copied().unwrap_or_else(|| self.body_ty(*a));
@@ -1026,7 +1069,7 @@ impl<'a> Lcx<'a> {
                 if !matches!(self.ast().expr(strip_paren(self.ast(), f)).kind(), ExprKind::Path(_)) {
                     let _ = self.lower_expr(f);
                 }
-                let mut vals = Vec::new();
+                let mut vals = Vec::with_capacity(args.len());
                 let mut guards = Vec::new();
                 for (i, a) in args.iter().enumerate() {
                     let pt = ps.get(i).copied().unwrap_or_else(|| self.body_ty(*a));
@@ -1039,18 +1082,15 @@ impl<'a> Lcx<'a> {
                 self.build_enum(t, vi, vals)
             }
             TyKind::FnDef(d0, gargs0, _) => {
-                let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), *d0, self.u.tcx.tys.list(*gargs0));
+                let instance = self.resolve_instance_list(*d0, *gargs0);
                 let gargs = self.u.tcx.tys.list(*gargs0);
-                let sig = self.u.tcx.fn_item_sig(&self.u.prog, *d0).cloned();
-                let sig = match sig {
-                    Some(s) => s,
-                    None => return self.unit(),
-                };
-                let mut vals = Vec::new();
+                let Some(sig) = self.u.tcx.fn_item_sig(&self.u.prog, *d0) else { return self.unit() };
+                let params = sig.params(&self.u.tcx.tys);
+                let mut vals = Vec::with_capacity(args.len());
                 let mut guards = Vec::new();
                 for (i, a) in args.iter().enumerate() {
-                    let pt = if i < sig.params(&self.u.tcx.tys).len() {
-                        { let x = self.u.tcx.tys.subst_erasing_regions(sig.params(&self.u.tcx.tys)[i], gargs); let u = self.u; u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), x) }
+                    let pt = if i < params.len() {
+                        self.call_param(params[i], gargs)
                     } else {
                         self.body_ty(*a)
                     };
@@ -1066,7 +1106,7 @@ impl<'a> Lcx<'a> {
             sig @ TyKind::FnPtr(ps, ..) => {
                 let fv = self.lower_expr(f);
                 let fv = self.to_leaves(fv, ft);
-                let mut vals = Vec::new();
+                let mut vals = Vec::with_capacity(args.len());
                 let mut guards = Vec::new();
                 for (i, a) in args.iter().enumerate() {
                     let pt = self.u.tcx.tys.list(*ps).get(i).copied().unwrap_or_else(|| self.body_ty(*a));
@@ -1094,17 +1134,22 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn lower_method(&mut self, e: ExprId, recv: ExprId, args: &[ExprId], t: TyId) -> Val {
-        let m = match self.b.methods.get(&e.0) {
-            Some(&m) => self.mono_method(m),
-            None => return self.unit(),
+        let Some(&m) = self.b.methods.get(&e.0) else { return self.unit() };
+        // Most method arguments are already normalized. Reuse typeck's
+        // interned list for both the instance key and parameter substitution.
+        let tys = &self.u.tcx.tys;
+        let (derefs, list) = if tys.list(m.args).iter().all(|&t| self.monomorphize(t) == t) {
+            (m.derefs as usize, m.args)
+        } else {
+            let mono = self.mono_method(m);
+            (mono.derefs, tys.mk_list(&mono.args))
         };
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), m.def, &m.args);
+        let instance = self.resolve_instance_list(m.def, list);
+        let gargs = tys.list(list);
         let virt = matches!(instance.def, InstanceKind::Virtual(..));
-        let sig = match self.u.tcx.fn_sig(&self.u.prog, m.def).cloned() {
-            Some(s) => s,
-            None => return self.unit(),
-        };
-        let self_pt = { let x = self.u.tcx.tys.subst_erasing_regions(sig.params(&self.u.tcx.tys)[0], &m.args); let u = self.u; u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), x) };
+        let Some(sig) = self.u.tcx.fn_sig(&self.u.prog, m.def) else { return self.unit() };
+        let params = sig.params(&self.u.tcx.tys);
+        let self_pt = self.call_param(params[0], gargs);
         // receiver with derefs, then autoref
         let rt = self.body_ty(recv);
         let recv_val = if m.autoref != 0 {
@@ -1121,7 +1166,7 @@ impl<'a> Lcx<'a> {
                 Some(p) => (Place::Mem(p, 0), rt),
                 None => self.lower_place(recv),
             };
-            for k in 0..m.derefs {
+            for k in 0..derefs {
                 let (a2, b2) = self.deref_place(e.0, k, pl, pt);
                 pl = a2;
                 pt = b2;
@@ -1153,8 +1198,8 @@ impl<'a> Lcx<'a> {
             // (rustc: the receiver type Box<dyn Tr> matches `Box<Self>` at the first step)
             // (the probe also matches it at the pointer step itself, `Box<Box<dyn Tr>>` with
             // derefs = 1 when the receiver is the inner box: then the steps go to the pointer)
-            let ptr_self = virt && m.derefs == 1 && matches!(self.kind(self_pt), TyKind::Adt(..)) && rt == self_pt;
-            if m.derefs == 0 || ptr_self {
+            let ptr_self = virt && derefs == 1 && matches!(self.kind(self_pt), TyKind::Adt(..)) && rt == self_pt;
+            if derefs == 0 || ptr_self {
                 self.lower_expr(recv)
             } else {
                 // `guard.unwrap()` through Deref: the receiver is borrowed, not moved (a
@@ -1162,7 +1207,7 @@ impl<'a> Lcx<'a> {
                 // by value through Boxes only (`self: Box<Self>` found under more boxes): the
                 // value is moved out of the boxes, which are freed without it
                 let mut inner = Some(rt);
-                for _ in 0..m.derefs {
+                for _ in 0..derefs {
                     inner = inner.and_then(|t| self.box_inner(t));
                 }
                 let moves = inner.is_some_and(|t| self.needs_drop_glue(t));
@@ -1180,28 +1225,29 @@ impl<'a> Lcx<'a> {
                     None => self.lower_place(recv).0,
                 };
                 let mut cur = rt;
-                for k in 0..m.derefs {
+                for k in 0..derefs {
                     (pl, cur) = self.deref_place(e.0, k, pl, cur);
                 }
                 let v = self.read_place(&pl, cur);
-                let boxes = (0..m.derefs).map(|_| (BOX_STEP, 0));
+                let boxes = (0..derefs).map(|_| (BOX_STEP, 0));
                 if let Some((li, mut path)) = local {
                     path.extend(boxes);
                     self.moved_field(li, &path);
                 } else if let Some(((a, t, f, _, _), mut path)) = temp {
                     path.extend(boxes);
                     self.moved_temp_part(f, &path);
-                    self.stmt_temps.push((a, t, Some(f)));
+                    self.scratch.stmt_temps.push((a, t, Some(f)));
                 }
                 v
             }
         };
         let mut guards = Vec::new();
         let recv_val = self.guard_operand(args, recv_val, self_pt, &mut guards);
-        let mut vals = vec![(recv_val, self_pt)];
+        let mut vals = Vec::with_capacity(1 + args.len());
+        vals.push((recv_val, self_pt));
         for (i, a) in args.iter().enumerate() {
-            let pt = if i + 1 < sig.params(&self.u.tcx.tys).len() {
-                { let x = self.u.tcx.tys.subst_erasing_regions(sig.params(&self.u.tcx.tys)[i + 1], &m.args); let u = self.u; u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), x) }
+            let pt = if i + 1 < params.len() {
+                self.call_param(params[i + 1], gargs)
             } else {
                 self.body_ty(*a)
             };
@@ -1219,5 +1265,31 @@ impl<'a> Lcx<'a> {
         self.unguard(&guards);
         self.pos = self.method_name_pos(e);
         self.emit_instance(instance, vals, t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn repeated_methods_keep_substitutions_and_caller_locations() {
+        isolated_test!(repeated_methods_keep_substitutions_and_caller_locations);
+        let source = r#"
+trait Digit<T> { fn append(&self, x: T) -> u64; }
+impl Digit<u8> for u64 { fn append(&self, x: u8) -> u64 { *self * 10 + x as u64 } }
+impl Digit<u16> for u64 { fn append(&self, x: u16) -> u64 { *self * 100 + x as u64 } }
+#[track_caller]
+fn digits(a: u64, b: u64, c: u64) -> (u64, u32) {
+    (100 * a + 10 * b + c, std::panic::Location::caller().line())
+}
+pub fn entry(out: &mut u64) {
+    let v = 1u64.append(2u8).append(34u16).append(5u8);
+    let (a, first) = digits(6, 7, 8);
+    let (b, second) = digits(9, 0, 1);
+    *out = v * 10000000 + a * 10000 + b * 10 + (second - first) as u64;
+}
+"#;
+        crate::reload_async_tests::live_app("lower_method_args", &[("lib.rs", source)], &["entry"], |call, _| {
+            assert_eq!(call("entry"), 12345_678_901_1);
+        });
     }
 }

@@ -109,6 +109,11 @@ pub mod port {
     pub const GEN4_MSIMAP_BASE: u32 = 0x3800;
     pub const GEN4_MSIMAP_ENABLE: u32 = 1 << 31;
 
+    /// Where the message with data `vector` goes: an enable bit and the AIC vector in the low byte.
+    /// Both count over all ports.
+    pub const fn gen4_msimap_reg(vector: u8) -> u32 {
+        GEN4_MSIMAP_BASE + vector as u32 * 4
+    }
     pub const fn gen4_rid2sid_reg(slot: usize) -> u32 {
         GEN4_RID2SID_BASE + (slot as u32) * 4
     }

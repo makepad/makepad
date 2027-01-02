@@ -197,7 +197,7 @@ impl Nv12VramSurface {
 }
 
 /// Converts a packed `0x00RRGGBB` RGBX image into a 256-byte-pitched NV12 buffer
-/// using BT.709 limited-range coefficients (matching `desklink::h264_ipcm`).
+/// using integer BT.709 limited-range coefficients.
 pub fn rgbx_to_nv12(
     rgbx: &[u32],
     width: u32,
@@ -658,52 +658,14 @@ pub(crate) trait MockNvencMem {
     fn write(&mut self, va: u64, src: &[u8]) -> Result<(), u64>;
 }
 
+/// What the mock engine writes for a picture: NAL headers around fixed bytes. It is no H.264
+/// stream and holds nothing of the picture; the mock stands for the engine's method, memory and
+/// status protocol only.
 #[cfg(any(test, feature = "mock-hw"))]
-#[derive(Default)]
-struct H264Bits {
-    bytes: Vec<u8>,
-    used: u8,
-}
-
-#[cfg(any(test, feature = "mock-hw"))]
-impl H264Bits {
-    fn bit(&mut self, one: bool) {
-        if self.used == 0 {
-            self.bytes.push(0);
-        }
-        if one {
-            if let Some(last) = self.bytes.last_mut() {
-                *last |= 0x80 >> self.used;
-            }
-        }
-        self.used = (self.used + 1) & 7;
-    }
-
-    fn uint(&mut self, width: u32, value: u32) {
-        for shift in (0..width).rev() {
-            self.bit(value & (1 << shift) != 0);
-        }
-    }
-
-    fn ue(&mut self, value: u32) {
-        let width = 32 - (value + 1).leading_zeros();
-        self.uint(width - 1, 0);
-        self.uint(width, value + 1);
-    }
-
-    fn end_nal(mut self, header: u8, out: &mut Vec<u8>) {
-        self.bit(true);
-        out.extend_from_slice(&[0, 0, 0, 1, header]);
-        let mut zeros = 0u8;
-        for b in self.bytes {
-            if zeros == 2 && b <= 3 {
-                out.push(3);
-                zeros = 0;
-            }
-            out.push(b);
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-        }
-    }
+mod mock_payload {
+    pub const IDR: &[u8] = &[0, 0, 0, 1, 0x67, 0xEE, 0, 0, 0, 1, 0x68, 0xEE, 0, 0, 0, 1, 0x65, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE];
+    pub const CHANGED: &[u8] = &[0, 0, 0, 1, 0x41, 0xEE, 0xEE, 0xEE];
+    pub const UNCHANGED: &[u8] = &[0, 0, 0, 1, 0x41, 0xEE];
 }
 
 #[cfg(any(test, feature = "mock-hw"))]
@@ -723,8 +685,6 @@ pub(crate) struct MockNvenc {
     bitstream_size: u32,
     status_va: u64,
     has_ref: bool,
-    idr_pic_id: u32,
-    frame_num: u32,
     pub frames_encoded: u32,
 }
 
@@ -747,8 +707,6 @@ impl MockNvenc {
             bitstream_size: 0,
             status_va: 0,
             has_ref: false,
-            idr_pic_id: 0,
-            frame_num: 0,
             frames_encoded: 0,
         }
     }
@@ -847,12 +805,9 @@ impl MockNvenc {
             return Ok(());
         }
 
-        let w = self.width as usize;
         let h = self.height as usize;
-        let yp = self.y_pitch as usize;
-        let uvp = self.uv_pitch as usize;
-        let y_bytes = yp * h;
-        let uv_bytes = uvp * (h / 2);
+        let y_bytes = self.y_pitch as usize * h;
+        let uv_bytes = self.uv_pitch as usize * (h / 2);
 
         // Read NV12 input planes directly from GPU VRAM through the channel's 4-level GMMU.
         let mut cur_y = vec![0u8; y_bytes];
@@ -870,82 +825,13 @@ impl MockNvenc {
             mem.read(self.ref0_va + y_bytes as u64, &mut ref_uv).map_err(Fault3d::Mmu)?;
         }
 
-        let mut au = Vec::new();
-        let mb_w = w.div_ceil(16);
-        let mb_h = h.div_ceil(16);
-        if is_idr {
-            self.emit_sps_pps(mb_w, mb_h, &mut au);
-            self.frame_num = 0;
+        let au = if is_idr {
+            mock_payload::IDR
+        } else if cur_y == ref_y && cur_uv == ref_uv {
+            mock_payload::UNCHANGED
         } else {
-            self.frame_num = (self.frame_num + 1) & 15;
-        }
-
-        let mut slice = H264Bits::default();
-        slice.ue(0); // first_mb_in_slice
-        slice.ue(if is_idr { 7 } else { 5 }); // I or P slice
-        slice.ue(0); // pic_parameter_set_id
-        if is_idr {
-            slice.uint(4, 0);
-            slice.ue(self.idr_pic_id);
-            self.idr_pic_id ^= 1;
-            slice.uint(2, 0);
-        } else {
-            slice.uint(4, self.frame_num);
-            slice.uint(3, 0);
-        }
-        slice.ue(0); // slice_qp_delta
-        slice.ue(1); // disable_deblocking_filter_idc
-
-        let mut skip = 0u32;
-        for row in 0..mb_h {
-            for col in 0..mb_w {
-                let (x, y) = (col * 16, row * 16);
-                let unchanged = !is_idr && !ref_y.is_empty() && {
-                    let mw = (w - x).min(16);
-                    let y_same = (y..(y + 16).min(h)).all(|ry| {
-                        let at = ry * yp + x;
-                        cur_y[at..at + mw] == ref_y[at..at + mw]
-                    });
-                    let uv_same = y_same
-                        && ((y / 2)..((y + 16).min(h) / 2)).all(|ry| {
-                            let at = ry * uvp + x;
-                            cur_uv[at..at + mw] == ref_uv[at..at + mw]
-                        });
-                    uv_same
-                };
-                if unchanged {
-                    skip += 1;
-                    continue;
-                }
-                if !is_idr {
-                    slice.ue(skip);
-                    skip = 0;
-                }
-                slice.ue(if is_idr { 25 } else { 30 }); // I_PCM
-                let mut block = [0u8; 384];
-                for dy in 0..16 {
-                    let sy = (y + dy).min(h - 1);
-                    for dx in 0..16 {
-                        let sx = (x + dx).min(w - 1);
-                        block[dy * 16 + dx] = cur_y[sy * yp + sx];
-                    }
-                }
-                for dy in 0..8 {
-                    let sy = ((y / 2) + dy).min(h / 2 - 1);
-                    for dx in 0..8 {
-                        let sx = ((x / 2) + dx).min(w / 2 - 1);
-                        block[256 + dy * 8 + dx] = cur_uv[sy * uvp + sx * 2];
-                        block[320 + dy * 8 + dx] = cur_uv[sy * uvp + sx * 2 + 1];
-                    }
-                }
-                slice.used = 0;
-                slice.bytes.extend_from_slice(&block);
-            }
-        }
-        if skip != 0 {
-            slice.ue(skip);
-        }
-        slice.end_nal(if is_idr { 0x65 } else { 0x41 }, &mut au);
+            mock_payload::CHANGED
+        };
 
         // Update reconstructed DPB reference picture in VRAM.
         if self.ref1_va != 0 {
@@ -958,7 +844,7 @@ impl MockNvenc {
             return Ok(());
         }
 
-        mem.write(self.bitstream_va, &au).map_err(Fault3d::Mmu)?;
+        mem.write(self.bitstream_va, au).map_err(Fault3d::Mmu)?;
         write_status(
             mem,
             self.status_va,
@@ -970,62 +856,6 @@ impl MockNvenc {
         self.has_ref = true;
         self.frames_encoded += 1;
         Ok(())
-    }
-
-    fn emit_sps_pps(&self, mb_w: usize, mb_h: usize, out: &mut Vec<u8>) {
-        let mut s = H264Bits::default();
-        let profile_idc = if (self.control & NVENC_CTRL_PROFILE_MAIN) != 0 { 77 } else { 66 };
-        let constraint = if profile_idc == 66 { 0xC0 } else { 0x00 };
-        let level = ((self.control >> NVENC_CTRL_LEVEL_SHIFT) & 0xFF).max(31);
-        s.uint(8, profile_idc);
-        s.uint(8, constraint);
-        s.uint(8, level);
-        s.ue(0);
-        s.ue(0);
-        s.ue(2);
-        s.ue(1);
-        s.bit(false);
-        s.ue(mb_w as u32 - 1);
-        s.ue(mb_h as u32 - 1);
-        s.bit(true);
-        s.bit(true);
-        let crop = self.width % 16 != 0 || self.height % 16 != 0;
-        s.bit(crop);
-        if crop {
-            s.ue(0);
-            s.ue((mb_w as u32 * 16 - self.width) / 2);
-            s.ue(0);
-            s.ue((mb_h as u32 * 16 - self.height) / 2);
-        }
-        s.bit(true);
-        s.bit(false);
-        s.bit(false);
-        s.bit(true);
-        s.uint(3, 5);
-        s.bit(false);
-        s.bit(true);
-        s.uint(24, 0x010101);
-        s.uint(5, 0);
-        s.bit(true);
-        s.bit(true);
-        for f in [0, 0, 0, 0, 0, 1] {
-            s.ue(f);
-        }
-        s.end_nal(0x67, out);
-
-        let mut p = H264Bits::default();
-        p.ue(0);
-        p.ue(0);
-        p.uint(2, 0);
-        for _ in 0..3 {
-            p.ue(0);
-        }
-        p.uint(3, 0);
-        for _ in 0..3 {
-            p.ue(0);
-        }
-        p.uint(3, 4);
-        p.end_nal(0x68, out);
     }
 }
 
@@ -1136,7 +966,7 @@ mod tests {
         let (pitch, y_bytes, total) = Nv12VramSurface::layout_bytes(w, h);
         assert_eq!(pitch, 256);
         let mut nv12 = vec![0u8; total as usize];
-        // Pure white -> Y=235, U=127 (BT.709 integer coefficients matching h264_ipcm), V=128.
+        // Pure white -> Y=235, U=127 (the integer coefficients round down), V=128.
         let white = vec![0x00FF_FFFFu32; (w * h) as usize];
         rgbx_to_nv12(&white, w, h, pitch, &mut nv12).unwrap();
         assert_eq!(nv12[0], 235);
@@ -1176,13 +1006,13 @@ mod tests {
         assert_eq!(split_nal_headers(&au0), vec![0x67, 0x68, 0x65]);
         assert_eq!(r0.bytes_written, au0.len());
 
-        // Frame 1: Identical desktop -> P-frame with all P_SKIP macroblocks (tiny bitstream!).
+        // Frame 1: Identical desktop -> the engine read the reference and found no change.
         let r1 = dev.nvenc_encode_rgbx(&mut sess, &frame, false, &mut au1).unwrap();
         assert!(!r1.is_idr && r1.pic_index == 1 && r1.status == NVENC_STATUS_OK);
         assert_eq!(split_nal_headers(&au1), vec![0x41]);
-        assert!(au1.len() < 32, "static P-frame should P_SKIP all macroblocks, got {} bytes", au1.len());
+        assert_eq!(au1, mock_payload::UNCHANGED);
 
-        // Frame 2: Change top-left 16x16 macroblock -> P-frame encoding only changed MB.
+        // Frame 2: Change the top-left 16x16 pixels.
         for y in 0..16 {
             for x in 0..16 {
                 frame[y * 64 + x] = 0x00E0_5522;
@@ -1191,7 +1021,7 @@ mod tests {
         let r2 = dev.nvenc_encode_rgbx(&mut sess, &frame, false, &mut au2).unwrap();
         assert!(!r2.is_idr && r2.pic_index == 2 && r2.status == NVENC_STATUS_OK);
         assert_eq!(split_nal_headers(&au2), vec![0x41]);
-        assert!(au2.len() > au1.len() && au2.len() < au0.len());
+        assert_eq!(au2, mock_payload::CHANGED);
         assert_eq!(tx.with_hw(|hw, _| hw.stats.nvenc_frames), 3);
 
         // Clean teardown: zero VRAM leaks, zero DMA leaks, zero RM object leaks.

@@ -51,8 +51,9 @@ impl EvalCtxt<'_, '_> {
     }
     pub(super) fn assemble_and_evaluate_candidates(&mut self, env: &ParamEnvId, mut goal: GoalKind, from: AssembleCandidatesFrom) -> Result<(Vec<Candidate>, CandidateHeadUsages), NoSolutionOrRerunNonErased> {
         let mut candidates = Vec::new(); let mut failed = CandidateHeadUsages::default();
-        let self_ty = match map_err_to_rerun(self.structurally_normalize_term(env, Term::Ty(goal.self_ty(self))))? { Ok(Term::Ty(t)) => t, _ => return Ok((candidates, failed)) };
-        goal.replace_self(self, self_ty);
+        let original = goal.self_ty(self);
+        let self_ty = match map_err_to_rerun(self.structurally_normalize_term(env, Term::Ty(original)))? { Ok(Term::Ty(t)) => t, _ => return Ok((candidates, failed)) };
+        if self_ty != original { goal.replace_self(self, self_ty); }
         let predicate = Predicate::dummy(match goal { GoalKind::Trait(p) => PredicateKind::Clause(ClauseKind::Trait(p)), GoalKind::NormalizesTo(p) => PredicateKind::NormalizesTo(p) });
         let predicate = fold::fold_predicate(&self.delegate.tcx.tys, &predicate, &mut crate::infer::resolve::DeepResolverIgnoringRegions::new(self.delegate));
         let goal = match predicate.kind { PredicateKind::Clause(ClauseKind::Trait(p)) => GoalKind::Trait(p), PredicateKind::NormalizesTo(p) => GoalKind::NormalizesTo(p), _ => unreachable!() };
@@ -81,10 +82,13 @@ impl EvalCtxt<'_, '_> {
                 if let Ok(result) = map_err_to_rerun(result)? { candidates.push(Candidate { source, result, head_usages }); }
             }
         }
-        self.probe().enter_with_kind(|ecx| {
-            ecx.inspect.probe_kind(super::inspect::ProbeKind::NormalizedSelfTyAssembly);
-            ecx.assemble_alias_bound_candidates_recur(env, &goal, self_ty, true, &mut candidates)
-        })?;
+        // Only a rigid alias has bounds to probe. Keep the empty step in proof trees.
+        if !self.inspect.is_noop() || matches!(self.delegate.tcx.tys.kind(self_ty), TyKind::Alias(IsRigid::Yes, _)) {
+            self.probe().enter_with_kind(|ecx| {
+                ecx.inspect.probe_kind(super::inspect::ProbeKind::NormalizedSelfTyAssembly);
+                ecx.assemble_alias_bound_candidates_recur(env, &goal, self_ty, true, &mut candidates)
+            })?;
+        } else { self.opaque_accesses.should_bail()?; }
         let tcx = self.delegate.tcx;
         let (meta, bloom) = tcx.param_env_meta(*env);
         let has_assumptions = match &goal {
@@ -137,9 +141,9 @@ impl EvalCtxt<'_, '_> {
         match (goal, p.kind) {
             (GoalKind::Trait(goal), PredicateKind::Clause(ClauseKind::Trait(p))) => self.eq_args(env, self.delegate.tcx.tys.list(goal.trait_ref.args), self.delegate.tcx.tys.list(p.trait_ref.args)),
             (GoalKind::NormalizesTo(goal), PredicateKind::Clause(ClauseKind::Projection(p))) => {
-                self.eq_args(env, &self.alias_args(&goal.alias).1, &self.alias_args(&p.projection_term).1)?;
-                self.instantiate_normalizes_to_term(env, goal, p.term)?;
                 let (def, args) = self.alias_args(&goal.alias);
+                self.eq_args(env, &args, &self.alias_args(&p.projection_term).1)?;
+                self.instantiate_normalizes_to_term(env, goal, p.term)?;
                 self.add_item_clauses(env, def, &args, GoalSource::AliasWellFormed, true)
             }
             _ => Err(NoSolution.into()),
@@ -203,10 +207,10 @@ impl EvalCtxt<'_, '_> {
         crate::solver_work::count(crate::solver_work::IMPL_PROBES);
         let (result, head_usages) = self.probe().enter_single_candidate(CandidateSource::Impl(imp), |ecx| {
                 let args = ecx.fresh_args_for_item(imp);
-                ecx.inspect.record_impl_args(ecx.delegate, ecx.max_input_universe, args.clone());
+                if !ecx.inspect.is_noop() { ecx.inspect.record_impl_args(ecx.delegate, ecx.max_input_universe, args.clone()); }
                 let impl_ref = tcx.impl_trait_ref(ecx.solver.prog, imp, &args);
                 ecx.eq_args(env, tcx.tys.list(tr.args), tcx.tys.list(impl_ref.args))?;
-                ecx.add_item_clauses(env, imp, &args, GoalSource::UserImplWhereBound, false)?;
+                ecx.add_item_clauses(env, imp, &args, GoalSource::UserImplWhereBound, true)?;
                 // trait_goals.rs:104-120: elaborated supertrait outlives obligations.
                 for predicate in tcx.impl_super_outlives(ecx.solver.prog, imp) {
                     let predicate = tcx.instantiate_predicate(ecx.solver.prog, imp, &args, predicate);
@@ -229,13 +233,13 @@ impl EvalCtxt<'_, '_> {
     }
     pub(super) fn try_merge_candidates(&self, candidates: &[Candidate]) -> Option<(canonical::Canonical<Response>, Option<usize>)> {
         for (i, c) in candidates.iter().enumerate() {
-            if c.result.value.certainty.is_yes() && has_no_inference_or_external_constraints(&self.delegate.tcx.tys, &c.result) { return Some((c.result.clone(), Some(i))); }
+            if c.result.value.certainty.is_yes() && has_no_inference_or_external_constraints(&self.delegate.tcx.tys, &c.result) { return Some((c.result, Some(i))); }
         }
         // rustc 1.97 (solve/mod.rs try_merge_candidates): otherwise only identical responses merge.
         // Candidates that differ in their region constraints alone are ambiguous (the later
         // nightly `Or` of region constraints is not in 1.97: ambiguity-due-to-uniquification-*).
-        let one = &candidates.first()?.result;
-        if candidates[1..].iter().all(|c| c.result == *one) { return Some((one.clone(), None)); }
+        let one = candidates.first()?.result;
+        if candidates[1..].iter().all(|c| c.result == one) { return Some((one, None)); }
         None
     }
     pub(super) fn flounder(&self, candidates: &[Candidate]) -> QueryResultOrRerunNonErased {
@@ -253,7 +257,7 @@ impl EvalCtxt<'_, '_> {
                 None => (self.flounder(&candidates)?, None),
             });
         }
-        for c in &candidates { if c.source == CandidateSource::BuiltinImpl(BuiltinImplSource::Trivial) { return Ok((c.result.clone(), Some(TraitGoalProvenVia::Misc))); } }
+        for c in &candidates { if c.source == CandidateSource::BuiltinImpl(BuiltinImplSource::Trivial) { return Ok((c.result, Some(TraitGoalProvenVia::Misc))); } }
         let marker = self.delegate.tcx.trait_is_auto(self.solver.prog, tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::Sized) == Some(tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::MetaSized) == Some(tr.def_id);
         let mut alias_self = false; let mut alias = false; let mut non_global = false;
         for c in &candidates { alias_self |= c.source == CandidateSource::AliasBound(true); alias |= matches!(c.source, CandidateSource::AliasBound(_)); non_global |= c.source == CandidateSource::ParamEnv(false); }
@@ -270,7 +274,7 @@ impl EvalCtxt<'_, '_> {
             return Ok((self.flounder(&candidates)?, None));
         }
         let mut object = false; let mut seen_object = false; let mut all_global = true;
-        for c in &candidates { if !seen_object && matches!(c.source, CandidateSource::BuiltinImpl(BuiltinImplSource::Object(_))) { seen_object = true; object = has_only_region_constraints(&self.delegate.tcx.tys, &c.result); } all_global &= c.source == CandidateSource::ParamEnv(true); }
+        for c in &candidates { if !seen_object && matches!(c.source, CandidateSource::BuiltinImpl(BuiltinImplSource::Object(_))) { seen_object = true; object = has_only_region_constraints(self.delegate.tcx, &c.result); } all_global &= c.source == CandidateSource::ParamEnv(true); }
         if all_global { return Ok(match self.try_merge_candidates(&candidates) { Some((r,_)) => (r,Some(TraitGoalProvenVia::ParamEnv)), None => (self.flounder(&candidates)?,None) }); }
         candidates.retain(|c| c.source != CandidateSource::ParamEnv(true) && !(object && matches!(c.source, CandidateSource::Impl(_))));
         // trait_goals.rs:1523-1567 (merge_trait_candidates): every remaining candidate, impls

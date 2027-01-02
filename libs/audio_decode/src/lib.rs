@@ -1,8 +1,9 @@
-//! Compressed audio decoding: MPEG-1/2/2.5 Layer III (MP3), Ogg Vorbis, and
-//! FLAC, written here rather than pulled in, like the repo's own inflate, PNG,
-//! SQLite and zip readers. No dependencies, no `unsafe`.
+//! Compressed audio decoding: MPEG-1/2/2.5 Layer III (MP3), Ogg Vorbis,
+//! FLAC, and AAC-LC access units ([`aac`]), written here rather than pulled
+//! in, like the repo's own inflate, PNG, SQLite and zip readers. No
+//! dependencies, no `unsafe`.
 //!
-//! All three decoders read attacker-supplied bytes — a scraped music library, a
+//! All the decoders read attacker-supplied bytes — a scraped music library, a
 //! downloaded asset pack — so they are *total*: malformed input yields an
 //! error, never a panic, and never an allocation sized straight from an
 //! unchecked header field. Every buffer that grows with the stream is bounded
@@ -21,7 +22,11 @@
 //! Duration without decoding is [`probe_duration`] (Xing/VBRI/LAME for MP3,
 //! the last Ogg page's granule position for Vorbis, STREAMINFO for FLAC), and
 //! container metadata is [`read_tags`] (ID3v2 text frames, Vorbis comments).
+#![cfg_attr(relax, relax(hot))]
 
+#![forbid(unsafe_code)]
+
+pub mod aac;
 pub mod error;
 pub mod flac;
 pub mod mp3;

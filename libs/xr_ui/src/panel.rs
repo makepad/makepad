@@ -622,7 +622,7 @@ impl XrPanel {
         self.draw_card.cube_pos = vec3f(0.0, 0.0, 0.0);
         self.draw_card.cube_size = vec3f(card.size.x, card.size.y, 0.003);
         let shown = self.shown_width();
-        self.draw_card.draw_vars.set_uniform(cx.cx, live_id!(uv_span), &[(shown / self.width.max(1.0)) as f32, 1.0]);
+        self.draw_card.draw_vars.set_uniform(cx.cx, id!(uv_span), &[(shown / self.width.max(1.0)) as f32, 1.0]);
         self.draw_card.draw(cx);
         let draw = &mut self.draw_slider;
         draw.transform = self.draw_card.transform;

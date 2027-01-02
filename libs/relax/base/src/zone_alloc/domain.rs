@@ -4,9 +4,10 @@
 //! thread. A static of a crate with such ops fills in its blocks through `process_heap`, for the same
 //! reason. Pointers are still freed according to their owning range.
 use super::compiler::{self, Arena};
+use crate::CachePadded;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -109,7 +110,7 @@ pub enum MapRecord {
 const INLINE_TAKEN: usize = 4;
 
 struct TakenRange {
-    heap: Arc<Heap>,
+    heap: HeapLease,
     range: MapRange,
     join_left: bool,
     join_right: bool,
@@ -257,8 +258,55 @@ pub enum MapForget {
 }
 
 pub struct DomainHeap {
-    inner: Arc<Heap>,
+    /// Taken by drop, which hands the lease to the last thread inside, if any (`Arena::disown`).
+    inner: ManuallyDrop<HeapLease>,
 }
+
+/// A counted use of a heap. The registry's own reference is not one, so the last lease to go
+/// finds the heap still registered, unlinks it and frees it. Never dropped under the registry
+/// lock, which that takes.
+pub(super) struct HeapLease(Arc<Heap>);
+
+impl HeapLease {
+    fn as_ptr(&self) -> *const Heap { Arc::as_ptr(&self.0) }
+
+    /// Gives the lease up as a pointer, for `from_raw`.
+    fn into_raw(self) -> *const Heap {
+        let raw = self.as_ptr();
+        std::mem::forget(self);
+        raw
+    }
+
+    /// # Safety
+    /// `raw` is from `into_raw`, and taken back once.
+    pub(super) unsafe fn from_raw(raw: *const Heap) -> Self { Self(Arc::from_raw(raw)) }
+}
+
+impl std::ops::Deref for HeapLease {
+    type Target = Heap;
+    fn deref(&self) -> &Heap { &self.0 }
+}
+
+impl Drop for HeapLease {
+    fn drop(&mut self) {
+        // (a fork child never unlinks: every old address stays identifiable)
+        if self.leases.fetch_sub(1, Ordering::AcqRel) == 1 && !super::arenas_closed() {
+            // SAFETY: the count was 1 and never rises from 0, so this runs once per heap.
+            unsafe { unlink_finished(self) };
+        }
+    }
+}
+
+/// In `Heap::pa_state`: the domain is gone, and no call of its allocator starts any more.
+const PA_CLOSED: usize = 1 << (usize::BITS - 1);
+
+/// A call of the program's allocator, or a use of its static block. The domain's drop waits for it.
+struct PaGuard<'a>(&'a Heap);
+
+impl Drop for PaGuard<'_> {
+    fn drop(&mut self) { self.0.pa_state.fetch_sub(1, Ordering::Release); }
+}
+
 /// Backing storage kept alive by the domain and by outstanding owner leases.
 ///
 /// The first region's record is leaked, one per domain: a thread can still name the heap (its
@@ -269,7 +317,17 @@ pub struct Heap {
     /// What the regions route through once the domain is gone with threads still inside.
     ended: RegisteredAllocator,
     pa_active: AtomicBool,
-    statics: (usize, usize),
+    /// The running `PaGuard`s, and `PA_CLOSED`. Every routed allocation and free writes it.
+    pa_state: CachePadded<AtomicUsize>,
+    /// The `HeapLease`s. At 0 the heap is finished: none is taken again.
+    leases: AtomicUsize,
+    /// Set under the registry lock once the domain is gone. The heap stays registered, so its blocks
+    /// are still found, and takes no new mapping or trim.
+    retiring: AtomicBool,
+    statics_base: usize,
+    /// 0 once the domain's end has waited for the last `PaGuard`: the block's addresses are the
+    /// process's to use again.
+    statics_len: AtomicUsize,
     maps_len: AtomicUsize,
     // Slots kept for operations that have yet to restore or move their mappings.
     maps_reserved: AtomicUsize,
@@ -407,6 +465,18 @@ unsafe fn free_map_storage<T>(data: *mut T, cap: usize) {
     }
 }
 
+/// `reserve_map_storage` for a caller that must not let go of the registry lock. The system heap
+/// takes no lock of ours, so it may be called under it.
+unsafe fn grow_map_storage_locked(_registry: &Registry, heap: &Heap, min_cap: usize) -> bool {
+    let Some(cap) = min_cap.checked_next_power_of_two() else { return false };
+    let data = alloc_map_storage::<MapRange>(cap);
+    if data.is_null() { return false; }
+    let maps = &mut *heap.maps.get();
+    ptr::copy_nonoverlapping(maps.slice().as_ptr(), data, maps.len);
+    free_map_storage(std::mem::replace(&mut maps.heap, data), std::mem::replace(&mut maps.cap, cap));
+    true
+}
+
 /// The caller keeps the heap alive across the unlock. Allocate the replacement and
 /// free the discarded buffer (possibly our own, after a competing grow) outside the lock.
 fn reserve_map_storage(heap: &Heap, min_cap: usize) -> bool {
@@ -456,12 +526,53 @@ fn registered_heaps(_registry: &Registry) -> impl Iterator<Item = (*mut Heap, &H
     })
 }
 
-unsafe fn lease_heap(raw: *const Heap) -> Arc<Heap> {
+/// None for a finished heap, which its last user is about to unlink.
+///
+/// # Safety
+/// The registry lock is held and `raw` is on its list, or the caller is inside the heap.
+unsafe fn lease_heap(raw: *const Heap) -> Option<HeapLease> {
+    // (a fork child unlinks nothing, so the registry keeps even a finished heap for it)
+    let count = |n: usize| (n != 0 || super::arenas_closed()).then_some(n + 1);
+    (*raw).leases.try_update(Ordering::Acquire, Ordering::Relaxed, count).ok()?;
     Arc::increment_strong_count(raw);
-    Arc::from_raw(raw)
+    Some(HeapLease::from_raw(raw))
 }
 
 impl Heap {
+    /// Whether the last lease is gone (`lease_heap` gives no other).
+    fn finished(&self) -> bool { self.leases.load(Ordering::Acquire) == 0 && !super::arenas_closed() }
+
+    /// Starts a call of the program's allocator. None once the domain is gone: its context may be too.
+    #[inline]
+    fn enter_pa(&self) -> Option<PaGuard<'_>> {
+        let count = |n: usize| (n & PA_CLOSED == 0).then_some(n + 1);
+        self.pa_state.try_update(Ordering::Acquire, Ordering::Relaxed, count).ok().map(|_| PaGuard(self))
+    }
+
+    /// No call starts from here on, so the running ones only get fewer, whoever keeps freeing.
+    fn close_pa(&self) {
+        self.pa_state.fetch_or(PA_CLOSED, Ordering::AcqRel);
+        while self.pa_state.load(Ordering::Acquire) != PA_CLOSED {
+            std::thread::yield_now();
+        }
+    }
+
+    #[inline]
+    fn in_statics(&self, p: *mut u8) -> bool {
+        (p as usize).wrapping_sub(self.statics_base) < self.statics_len.load(Ordering::Acquire)
+    }
+
+    /// The region `p` is in, under the registry lock. The loader owns Rust blocks by range: program
+    /// mappings and the static block count as the first region's, while the heap routes through
+    /// its program allocator (`stop_routing` ends that). Also whether it is in the static block,
+    /// which a lease alone does not keep.
+    unsafe fn holder_of<const LOADER: bool>(&self, p: *mut u8) -> Option<(&Arena, bool)> {
+        if let Some(r) = self.arena.region_of(p) { return Some((r, false)); }
+        if !LOADER || program_allocator(self.arena).is_none() { return None; }
+        let from_statics = self.in_statics(p);
+        (from_statics || (*self.maps.get()).contains(p as usize)).then_some((self.arena, from_statics))
+    }
+
     /// Spend at most one reserved slot. Only join an adjacent end that was cut
     /// from this fragment; other adjacent reservations keep their distinct bases.
     unsafe fn restore_range(&self, range: MapRange, join_left: bool, join_right: bool) {
@@ -537,7 +648,9 @@ pub unsafe fn record_map(addr: usize, len: usize) -> MapRecord {
     let mut lease = None;
     let mut registry = Registry::lock();
     loop {
-        if !heap.pa_active.load(Ordering::Relaxed) { return MapRecord::NotProgramAllocator; }
+        if !heap.pa_active.load(Ordering::Relaxed) || heap.retiring.load(Ordering::Relaxed) {
+            return MapRecord::NotProgramAllocator;
+        }
         let maps = &*heap.maps.get();
         let needed = maps.len + heap.maps_reserved.load(Ordering::Acquire) + 2;
         if needed <= maps.cap {
@@ -545,7 +658,8 @@ pub unsafe fn record_map(addr: usize, len: usize) -> MapRecord {
             recompute_map_bounds(HEAD.load(Ordering::Relaxed));
             return MapRecord::Recorded;
         }
-        let leased = lease.get_or_insert_with(|| lease_heap(pa.heap));
+        if lease.is_none() { lease = lease_heap(pa.heap); }
+        let Some(leased) = &lease else { return MapRecord::NotProgramAllocator };
         drop(registry);
         if !reserve_map_storage(leased, needed) { return MapRecord::Failed; }
         registry = Registry::lock();
@@ -580,6 +694,10 @@ pub fn forget_map_discard(addr: usize, len: usize) -> bool {
 
 /// Preflight the entire registry before capturing a lease or changing a range.
 /// Without a token no rollback slots are needed, even for a multi-heap discard.
+///
+/// A discard's range is someone else's mapping by now, which no heap may unmap. So it also cuts the
+/// range from a finished heap still registered, whose drop comes after an unlink under this lock. And
+/// it takes no lease and keeps the lock as it grows: the heap could otherwise go in between.
 fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Result<bool, ()> {
     let Some(end) = addr.checked_add(len) else { return Ok(false) };
     if len == 0 || HEAP_MAPS_LIVE.load(Ordering::Acquire) == 0 { return Ok(false); }
@@ -589,7 +707,10 @@ fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Re
         let Some(registry) = Registry::for_maps() else { return Ok(false) };
         unsafe {
             let mut total_frags = 0;
+            let mut grown = true;
             let grow = registered_heaps(&registry).find_map(|(raw, heap)| {
+                // (its last user unmaps what it still has)
+                if taken.is_some() && heap.finished() { return None; }
                 let maps = &*heap.maps.get();
                 let old = maps.overlaps(range);
                 if old.is_empty() { return None; }
@@ -604,8 +725,14 @@ fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Re
                     if taken.is_some() { ends } else { ends.saturating_sub(replaced.len()) }
                 };
                 let needed = maps.len + heap.maps_reserved.load(Ordering::Acquire) + extra;
-                (needed > maps.cap).then(|| (lease_heap(raw), needed))
+                if needed <= maps.cap { return None; }
+                if taken.is_none() {
+                    grown &= grow_map_storage_locked(&registry, heap, needed);
+                    return None;
+                }
+                Some((lease_heap(raw)?, needed))
             });
+            if !grown { return Err(()); }
             if let Some((leased, needed)) = grow {
                 drop(registry);
                 if !reserve_map_storage(&leased, needed) { return Err(()); }
@@ -620,15 +747,19 @@ fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Re
                 }
             }
             let mut active_changed = false;
-            for (raw, heap) in registered_heaps(&registry) {
+            let mut changed = false;
+            'heaps: for (raw, heap) in registered_heaps(&registry) {
+                if taken.is_some() && heap.finished() { continue; }
                 let maps = &*heap.maps.get();
                 let old = maps.overlaps(range);
                 let m = old.len();
                 if m == 0 { continue; }
                 if let Some(buf) = taken.as_deref_mut() {
                     for r in &maps.slice()[old.clone()] {
+                        // (only the first can fail: it then keeps the heap for the others)
+                        let Some(lease) = lease_heap(raw) else { continue 'heaps };
                         buf.push(TakenRange {
-                            heap: lease_heap(raw),
+                            heap: lease,
                             range: MapRange { addr: r.addr.max(addr), end: r.end.min(end) },
                             join_left: !keep_old && r.addr < addr,
                             join_right: !keep_old && r.end > end,
@@ -640,10 +771,11 @@ fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Re
                     active_changed |= heap.pa_active.load(Ordering::Relaxed);
                 }
                 if taken.is_some() { heap.maps_reserved.fetch_add(m, Ordering::Relaxed); }
+                changed = true;
             }
             if let Some(buf) = taken { buf.reserved_held = true; }
             if active_changed { recompute_map_bounds(HEAD.load(Ordering::Relaxed)); }
-            return Ok(true);
+            return Ok(changed);
         }
     }
 }
@@ -658,8 +790,9 @@ pub fn forget_map_exact(addr: usize) -> Option<TakenMaps> {
             let ranges = (*heap.maps.get()).slice();
             if let Ok(i) = ranges.binary_search_by_key(&addr, |r| r.addr) {
                 let range = ranges[i];
+                let Some(lease) = lease_heap(raw) else { continue };
                 let mut taken = TakenMaps::empty(false);
-                taken.push(TakenRange { heap: lease_heap(raw), range, join_left: false, join_right: false });
+                taken.push(TakenRange { heap: lease, range, join_left: false, join_right: false });
                 heap.splice_maps(range, i..i + 1, false);
                 heap.maps_reserved.fetch_add(1, Ordering::Relaxed);
                 taken.reserved_held = true;
@@ -678,23 +811,27 @@ impl DomainHeap {
     ///
     /// # Safety
     /// With a program allocator, its entries and context must service this heap's Rust
-    /// layouts on any calling thread until drop drains its leases. The static range must be
-    /// reserved exclusively for this domain and stay mapped through that drain. With None
+    /// layouts on any calling thread until drop returns. The static range must be reserved
+    /// exclusively for this domain and stay mapped until then. With None
     /// there are no additional requirements.
     pub unsafe fn new(program: Option<ProgramAllocator>, statics: (usize, usize)) -> Option<Box<Self>> {
         let arena: &'static Arena = Box::leak(Arena::create()?);
         let heap = Box::new(Self {
-            inner: Arc::new_cyclic(|owner| Heap {
+            inner: ManuallyDrop::new(HeapLease(Arc::new_cyclic(|owner| Heap {
                 arena,
                 program: program.map(|entries| RegisteredAllocator { entries, heap: owner.as_ptr() }),
                 ended: RegisteredAllocator { entries: ENDED, heap: owner.as_ptr() },
                 pa_active: AtomicBool::new(program.is_some()),
-                statics,
+                pa_state: CachePadded::new(AtomicUsize::new(0)),
+                leases: AtomicUsize::new(1),
+                retiring: AtomicBool::new(false),
+                statics_base: statics.0,
+                statics_len: AtomicUsize::new(statics.1),
                 maps_len: AtomicUsize::new(0),
                 maps_reserved: AtomicUsize::new(0),
                 maps: UnsafeCell::new(MapSet::new()),
                 next: UnsafeCell::new(std::ptr::null_mut()),
-            }),
+            }))),
         });
         let _registry = Registry::for_create();
         if let Some(pa) = &heap.inner.program {
@@ -708,14 +845,14 @@ impl DomainHeap {
         }
         unsafe {
             *heap.inner.next.get() = HEAD.load(Ordering::Relaxed);
-            // The registry owns a strong reference; a matching free clones it under the lock.
-            HEAD.store(Arc::into_raw(heap.inner.clone()) as *mut Heap, Ordering::Release);
+            // The registry owns a strong reference, which is no lease; a matching free takes one under the lock.
+            HEAD.store(Arc::into_raw(Arc::clone(&heap.inner.0)) as *mut Heap, Ordering::Release);
         }
         Some(heap)
     }
     /// The backing storage for `heap_owns`, stable through the last owner lease.
     pub fn as_ptr(&self) -> *const Heap {
-        Arc::as_ptr(&self.inner)
+        self.inner.as_ptr()
     }
     /// Stops routing through the program's allocator: its probe found a block outside the memory
     /// this heap owns, before anything was routed. From here the heap is one without a program
@@ -737,7 +874,7 @@ impl DomainHeap {
     /// A fork child cannot drain inherited leases. Its still-registered heap keeps its PA
     /// static block mapped just as it keeps its arena regions.
     pub fn retains_statics_on_drop(&self) -> bool {
-        super::arenas_closed() && self.inner.program.is_some() && self.inner.statics.1 != 0
+        super::arenas_closed() && self.inner.program.is_some() && self.inner.statics_len.load(Ordering::Acquire) != 0
     }
     /// (bytes in use, bytes committed), over all regions.
     pub fn stats(&self) -> (usize, usize) {
@@ -789,65 +926,86 @@ impl Drop for DomainHeap {
     fn drop(&mut self) {
         // Keep the registry reference and mapping. An inherited lease may never end,
         // and every old address must remain identifiable after this handle is gone.
-        if super::arenas_closed() { return; }
-        let removed = {
-            let _registry = Registry::lock();
-            unsafe {
-                let mut head = HEAD.load(Ordering::Relaxed);
-                let mut link = &mut head as *mut *mut Heap;
-                let mut removed = None;
-                while !(*link).is_null() {
-                    if std::ptr::eq(*link, Arc::as_ptr(&self.inner)) {
-                        removed = Some(Arc::from_raw(*link));
-                        *link = *self.inner.next.get();
-                        let maps = &mut *self.inner.maps.get();
-                        maps.linked = false;
-                        let ranges = maps.slice();
-                        if self.inner.pa_active.swap(false, Ordering::AcqRel) {
-                            PA_HEAPS.fetch_sub(1, Ordering::Release);
-                            for &r in ranges { map_filter_sub(r); }
-                            recompute_map_bounds(head);
-                        }
-                        if !ranges.is_empty() {
-                            HEAP_MAPS_LIVE.fetch_sub(ranges.len(), Ordering::Release);
-                        }
-                        break;
-                    }
-                    link = (**link).next.get();
-                }
-                HEAD.store(head, Ordering::Release);
-                removed
-            }
-        };
-        drop(removed);
-        // An in-flight native free keeps the arena alive through an Arc lease. Wait outside
-        // the registry, then the last Arc drop frees the mapping and metadata together.
-        while Arc::strong_count(&self.inner) != 1 {
-            std::thread::yield_now();
+        if super::arenas_closed() {
+            // (not waited for: an inherited call may be of a thread the child does not have)
+            self.inner.pa_state.fetch_or(PA_CLOSED, Ordering::AcqRel);
+            // SAFETY: drop runs once, and nothing uses `inner` after it.
+            unsafe { ManuallyDrop::drop(&mut self.inner) };
+            return;
         }
-        // A thread still inside reads the arena on its next allocation or free. The heap then
-        // stays for it, unregistered, until the last one leaves. Its program allocator goes with
-        // the domain, so the regions stop calling it first.
         let arena = self.inner.arena;
+        // The program allocator goes with the domain, so the regions stop calling it first.
         if self.inner.program.is_some() {
-            for r in arena.regions() {
-                if !r.program.load(Ordering::Acquire).is_null() {
-                    r.program.store(std::ptr::from_ref(&self.inner.ended).cast_mut().cast(), Ordering::Release);
-                }
-            }
+            arena.end_program(std::ptr::from_ref(&self.inner.ended).cast_mut().cast());
         }
-        let inside = unsafe { arena.disown(Arc::into_raw(self.inner.clone())) };
-        if inside != 0 {
+        {
+            let _registry = Registry::lock();
+            self.inner.retiring.store(true, Ordering::Release);
+        }
+        // The program's entries and its static block go when this returns. A running call may still
+        // check a block of the static block, so that stays the heap's until the last one is done.
+        self.inner.close_pa();
+        self.inner.statics_len.store(0, Ordering::Release);
+        test_point!("before-zone-free");
+        // A thread still inside reads the arena on its next allocation or free. The heap then
+        // stays registered for it, until the last one leaves.
+        // SAFETY: drop runs once, and nothing uses `inner` after it.
+        let raw = unsafe { ManuallyDrop::take(&mut self.inner) }.into_raw();
+        let inside = unsafe { arena.disown(raw) };
+        if inside == 0 {
+            // SAFETY: no thread is inside and none enters, so the lease is still this call's.
+            drop(unsafe { HeapLease::from_raw(raw) });
+        } else {
             eprintln!("relax: an ended domain's heap stays mapped: {inside} thread(s) are still inside it, the last to leave frees it");
         }
     }
 }
 
+/// Unregisters a heap nobody uses any more. The registry's reference goes here and the caller's
+/// after it, so `Heap::drop` runs when nothing else can reach the heap.
+///
+/// # Safety
+/// The heap's last lease is gone, and this is called once for it. Not in a fork child: the registry
+/// may be held by a thread it does not have.
+unsafe fn unlink_finished(heap: &Heap) {
+    test_point!("zone-finished");
+    let mut removed = None;
+    {
+        let _registry = Registry::lock();
+        let mut head = HEAD.load(Ordering::Relaxed);
+        let mut link = &mut head as *mut *mut Heap;
+        while !(*link).is_null() {
+            if std::ptr::eq(*link, heap) {
+                removed = Some(Arc::from_raw(*link));
+                *link = *heap.next.get();
+                let maps = &mut *heap.maps.get();
+                maps.linked = false;
+                let ranges = maps.slice();
+                if heap.pa_active.swap(false, Ordering::AcqRel) {
+                    PA_HEAPS.fetch_sub(1, Ordering::Release);
+                    for &r in ranges { map_filter_sub(r); }
+                    recompute_map_bounds(head);
+                }
+                if !ranges.is_empty() {
+                    HEAP_MAPS_LIVE.fetch_sub(ranges.len(), Ordering::Release);
+                }
+                break;
+            }
+            link = (**link).next.get();
+        }
+        HEAD.store(head, Ordering::Release);
+    }
+    drop(removed);
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         if super::arenas_closed() { return; }
+        // The first region's record outlives this heap, whose entries its pointer names.
+        self.arena.program.store(ptr::null_mut(), Ordering::Release);
         // SAFETY: the last reference is gone, and with it the last thread inside.
         unsafe { self.arena.unmap() };
+        test_point!("zone-freed");
         let maps = self.maps.get_mut();
         unsafe {
             for r in maps.slice() {
@@ -904,7 +1062,7 @@ pub fn raw(heap: *const DomainHeap) -> *const () {
 #[inline]
 pub unsafe fn heap_owns(heap: *const Heap, p: *mut u8) -> bool {
     let heap = &*heap;
-    (p as usize).wrapping_sub(heap.statics.0) < heap.statics.1 || heap.arena.region_of(p).is_some()
+    heap.in_statics(p) || heap.arena.region_of(p).is_some()
         || heap_owns_mapped(heap, p)
 }
 
@@ -916,6 +1074,28 @@ unsafe fn heap_owns_mapped(heap: &Heap, p: *mut u8) -> bool {
     }
     let Some(_registry) = Registry::for_maps() else { return true };
     heap.pa_active.load(Ordering::Relaxed) && (*heap.maps.get()).contains(p as usize)
+}
+
+/// Whether `p` is a block of any domain: of its heap, or of its program's own allocator. The bounds
+/// test of a free, and the registry lock only within them. A block in the heap of an ended domain,
+/// or in a mapping it owns, counts until that memory goes, with the last thread inside. In a fork
+/// child a block whose owner cannot be told counts as a domain's.
+#[inline]
+pub fn owns(p: *const u8) -> bool {
+    let p = p.cast_mut();
+    // SAFETY: the lookup compares addresses; it never reads through `p`.
+    (in_heaps(p) || may_be_program_memory(p)) && unsafe { owns_in_bounds(p) }
+}
+
+#[cold]
+unsafe fn owns_in_bounds(p: *mut u8) -> bool {
+    if !super::arenas_closed() && HEAD.load(Ordering::Acquire).is_null() { return false; }
+    let registry = match registry_for_lookup::<true>(p) {
+        Ok(registry) => registry,
+        Err(owner) => return !matches!(owner, Owner::System),
+    };
+    let held = registered_heaps(&registry).any(|(_, heap)| !heap.finished() && heap.holder_of::<true>(p).is_some());
+    held
 }
 
 #[derive(Clone, Copy)]
@@ -957,8 +1137,20 @@ unsafe fn release(arena: &Arena, p: *mut u8) {
     );
 }
 
+/// An owner lookup's hold on the heap, and on the program's static block if the block is in it.
+struct DomainLease {
+    heap: HeapLease,
+    pa_entered: bool,
+}
+
+impl Drop for DomainLease {
+    fn drop(&mut self) {
+        if self.pa_entered { drop(PaGuard(&self.heap)); }
+    }
+}
+
 enum Owner {
-    Domain(Arc<Heap>, *const Arena),
+    Domain(DomainLease, *const Arena),
     System,
     Unknown,
     /// a fork child's system block for its program (`child_alloc`): headerless, as a domain one
@@ -976,6 +1168,9 @@ pub(super) fn hold_registry() -> impl Drop { Registry::lock() }
 /// Whether the owner lookup places `p` in the system heap (a test's look at a fork child's free).
 #[cfg(test)]
 pub(super) unsafe fn system_owned(p: *mut u8) -> bool { owner::<true>(p).is_none() }
+
+#[cfg(test)]
+pub(super) unsafe fn is_retiring(heap: *const Heap) -> bool { (*heap).retiring.load(Ordering::Acquire) }
 
 #[cfg(test)]
 pub(super) fn map_state() -> (usize, usize, usize) {
@@ -1007,34 +1202,38 @@ unsafe fn owner<const LOADER: bool>(p: *mut u8) -> Owner {
 
 #[cold]
 unsafe fn owner_in_bounds<const LOADER: bool>(p: *mut u8) -> Owner {
-    // (a fork child opened the bounds to every address, arena.rs `close_for_fork_child`: its own
-    // system blocks are found here, past the bounds every free of a parent stops at, and the
-    // rest outside the true bounds are the system's without the registry: it may be held)
-    let _registry = if super::arenas_closed() {
-        if child_system::find(p, false) { return Owner::Child; }
-        if !compiler::in_parent_heaps(p) && !(LOADER && may_be_program_memory(p)) { return Owner::System; }
-        let Some(g) = Registry::try_lock() else { return Owner::Unknown };
-        g
-    } else {
-        if HEAD.load(Ordering::Acquire).is_null() { return Owner::System; }
-        Registry::lock()
+    if !super::arenas_closed() && HEAD.load(Ordering::Acquire).is_null() { return Owner::System; }
+    let registry = match registry_for_lookup::<LOADER>(p) {
+        Ok(registry) => registry,
+        Err(owner) => return owner,
     };
-    let mut h = HEAD.load(Ordering::Relaxed);
-    while let Some(heap) = h.as_ref() {
-        // The loader owns Rust blocks by range. Program mappings join the static block here,
-        // while the heap routes through its program allocator (`stop_routing` ends that).
-        let region = heap.arena.region_of(p).or_else(|| {
-            (LOADER && program_allocator(&heap.arena).is_some()
-                && ((p as usize).wrapping_sub(heap.statics.0) < heap.statics.1 || (*heap.maps.get()).contains(p as usize)))
-                .then_some(&*heap.arena)
-        });
-        if let Some(r) = region {
-            Arc::increment_strong_count(h);
-            return Owner::Domain(Arc::from_raw(h), r);
-        }
-        h = *heap.next.get();
+    for (raw, heap) in registered_heaps(&registry) {
+        let Some((r, from_statics)) = heap.holder_of::<LOADER>(p) else { continue };
+        // (a fork child keeps the static block of a heap it dropped, `retains_statics_on_drop`)
+        let pa = if from_statics && !super::arenas_closed() {
+            let Some(guard) = heap.enter_pa() else { continue };
+            Some(guard)
+        } else {
+            None
+        };
+        let Some(lease) = lease_heap(raw) else { continue };
+        // (the lease ends the guard's count)
+        let pa_entered = pa.map(std::mem::forget).is_some();
+        return Owner::Domain(DomainLease { heap: lease, pa_entered }, r);
     }
     Owner::System
+}
+
+/// The registry, to look `p` up in it; or what is known of `p` without.
+///
+/// (a fork child opened the bounds to every address, arena.rs `close_for_fork_child`: its own
+/// system blocks are found here, past the bounds every free of a parent stops at, and the
+/// rest outside the true bounds are the system's without the registry: it may be held)
+unsafe fn registry_for_lookup<const LOADER: bool>(p: *mut u8) -> Result<Registry, Owner> {
+    if !super::arenas_closed() { return Ok(Registry::lock()); }
+    if child_system::find(p, false) { return Err(Owner::Child); }
+    if !compiler::in_parent_heaps(p) && !(LOADER && may_be_program_memory(p)) { return Err(Owner::System); }
+    Registry::try_lock().ok_or(Owner::Unknown)
 }
 /// Whether `p` may be a domain heap's (the regions' conservative bounds).
 #[inline]
@@ -1106,8 +1305,13 @@ pub(super) unsafe fn child_alloc(l: Layout, zero: bool) -> *mut u8 {
 
 /// The calling program thread is about to block in a condvar or park wait (std's wait registry):
 /// it settles its current chunks of its program heap (arena.rs `domain_wait`).
-pub fn before_wait() {
-    unsafe { compiler::domain_wait() }
+///
+/// # Safety
+/// Until `after_wait` the thread must not allocate or free in its program heap, nor leave it: the
+/// monitor, another thread's trim and the heap's diagnostics work on its current chunks meanwhile.
+/// (A trim on the thread itself is sound: it ends the announcement before it touches them.)
+pub unsafe fn before_wait() {
+    compiler::domain_wait()
 }
 
 /// The wait `before_wait` announced has ended.
@@ -1133,26 +1337,17 @@ pub fn densify_all(budget: usize) -> usize {
     lease().iter().flatten().flat_map(|h| h.arena.regions()).map(|r| r.densify(budget)).sum()
 }
 
-/// The live domain heaps, leased (at most 64; the rest wait for the next call).
-fn lease() -> [Option<Arc<Heap>>; 64] {
+/// The live domain heaps, leased (at most 64; the rest wait for the next call). Not a retiring one.
+fn lease() -> [Option<HeapLease>; 64] {
     // no allocation under the registry lock (a free taken there would wait for it): a fixed
     // lease table, the heaps past it wait for the next trim
     const MAX: usize = 64;
-    let mut heaps: [Option<Arc<Heap>>; MAX] = [const { None }; MAX];
+    let mut heaps: [Option<HeapLease>; MAX] = [const { None }; MAX];
     {
-        let _registry = Registry::lock();
-        let mut h = HEAD.load(Ordering::Relaxed);
-        let mut n = 0;
-        unsafe {
-            while let Some(heap) = h.as_ref() {
-                if n == MAX {
-                    break;
-                }
-                Arc::increment_strong_count(h);
-                heaps[n] = Some(Arc::from_raw(h));
-                n += 1;
-                h = *heap.next.get();
-            }
+        let registry = Registry::lock();
+        let live = registered_heaps(&registry).filter(|(_, heap)| !heap.retiring.load(Ordering::Relaxed));
+        for (slot, (raw, _)) in heaps.iter_mut().zip(live) {
+            *slot = unsafe { lease_heap(raw) };
         }
     }
     heaps
@@ -1244,8 +1439,12 @@ pub unsafe extern "C" fn program_owns(p: *mut u8) -> bool {
 
 /// Called after program_owns rejected a non-null result on this thread.
 pub unsafe extern "C" fn program_outside(p: *mut u8, size: usize, align: usize) -> ! {
+    // (the domain may have been ending at the fork, and its context gone)
+    if super::arenas_closed() { std::process::abort(); }
     if let Some(pa) = compiler::domain_here().and_then(program_allocator) {
-        (pa.entries.outside)(pa.entries.ctx, p, size, align)
+        if let Some(_call) = (*pa.heap).enter_pa() {
+            (pa.entries.outside)(pa.entries.ctx, p, size, align)
+        }
     }
     std::process::abort()
 }
@@ -1272,10 +1471,12 @@ pub unsafe fn run_alloc(l: Layout, zeroed: bool) -> Option<*mut u8> {
     if !relax_session::phase::in_run() { return None; }
     let arena = compiler::domain_here()?;
     if let Some(pa) = program_allocator(arena) {
-        let pa = &pa.entries;
         if super::arenas_closed() { return Some(child_alloc(l, zeroed)); }
-        let mut out = std::ptr::null_mut();
-        if (pa.alloc)(pa.ctx, l.size(), l.align(), zeroed, &mut out) { return Some(out); }
+        if let Some(_call) = (*pa.heap).enter_pa() {
+            let pa = &pa.entries;
+            let mut out = std::ptr::null_mut();
+            if (pa.alloc)(pa.ctx, l.size(), l.align(), zeroed, &mut out) { return Some(out); }
+        }
         return Some(arena_alloc(arena, l, zeroed));
     }
     let p = arena_alloc(arena, l, zeroed);
@@ -1285,10 +1486,11 @@ pub unsafe fn run_alloc(l: Layout, zeroed: bool) -> Option<*mut u8> {
 #[inline]
 unsafe fn program_free_layout(arena: &Arena, p: *mut u8, l: Layout) -> bool {
     let Some(pa) = program_allocator(arena) else { return false };
-    let pa = &pa.entries;
     if !super::arenas_closed() {
         // After code end the block stays live until whole-heap release.
-        (pa.dealloc)(pa.ctx, p, l.size(), l.align());
+        if let Some(_call) = (*pa.heap).enter_pa() {
+            (pa.entries.dealloc)(pa.entries.ctx, p, l.size(), l.align());
+        }
     }
     true
 }
@@ -1347,12 +1549,14 @@ unsafe extern "C" fn dealloc_owned(p: *mut u8, size: usize, align: usize) {
 unsafe fn resize_layout<const LOADER: bool>(a: &Arena, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
     if LOADER {
         if let Some(pa) = program_allocator(a) {
+            // Held through the copy and the free.
+            let call = if super::arenas_closed() { None } else { (*pa.heap).enter_pa() };
             let pa = &pa.entries;
             let new = Layout::from_size_align_unchecked(size, l.align());
             let mut q = std::ptr::null_mut();
             // GlobalAlloc permits the loader to resize by alloc, copy, free. It never calls the
             // program's realloc, so a run ending inside the allocator leaves nothing half moved.
-            let called = !super::arenas_closed() && (pa.alloc)(pa.ctx, size, l.align(), false, &mut q);
+            let called = call.is_some() && (pa.alloc)(pa.ctx, size, l.align(), false, &mut q);
             if !called {
                 q = if super::arenas_closed() { child_alloc(new, false) } else { a.alloc(new) };
             }
@@ -1681,11 +1885,13 @@ mod tests {
             assert_eq!(heap.stats().1, committed, "the run stays committed (warm)");
             let q = program_alloc(500_000, 8);
             assert_eq!(q, p, "the warm run serves the next large block of its order");
-            assert!(heap.stats().1 < committed, "a smaller block gives back the run's pages beyond it");
+            let kept = heap.stats().1;
+            assert!(kept < committed, "a smaller block gives back the run's pages beyond it");
             program_dealloc(q, 500_000, 8);
             // a zeroed large block out of the warm list is zero (the run holds 0xAB)
             let z = program_alloc_zeroed(600_000, 8);
             assert_eq!(z, p);
+            assert_eq!(compiler::resident(z as usize + kept, 600_000 - kept), 0, "zeroing touched the recommitted tail");
             assert!(std::slice::from_raw_parts(z, 600_000).iter().all(|b| *b == 0));
             // growing past the parked commitment commits the rest; it reads as written
             std::ptr::write_bytes(z, 7, 600_000);
@@ -1949,6 +2155,7 @@ mod tests {
             assert_eq!(pending(&heap), 0, "the owner took them");
             // the chunk, sparse now, gave its whole free pages back with them
             assert!(heap.states()[24] < 64 << 10, "free pages kept: {}", heap.states()[24]);
+            after_wait();
             let again: Vec<*mut u8> = (0..4000).map(|_| program_alloc(200, 8)).collect();
             for &p in &again {
                 std::ptr::write_bytes(p, 3, 200);
@@ -2016,6 +2223,44 @@ mod tests {
         owner.join().unwrap();
     }
 
+    /// A trim on a thread inside its announced wait takes the thread's chunks back before it works
+    /// on them: from then on the monitor leaves them alone, as those of a running owner.
+    #[test]
+    fn a_trim_inside_an_announced_wait_ends_it() {
+        symbol(b"relax_alloc");
+        let heap = unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
+        let addr = &*heap as *const DomainHeap as usize;
+        unsafe {
+            enter(&*heap);
+            let mut blocks: Vec<usize> = (0..6000).map(|_| program_alloc(200, 8) as usize).collect();
+            for &p in &blocks {
+                std::ptr::write_bytes(p as *mut u8, 7, 200);
+            }
+            let freed = blocks.split_off(3000);
+            before_wait();
+            // (what `trim_all` does for each heap; the heaps of the tests beside this one stay as they are)
+            heap.inner.arena.trim();
+            std::thread::spawn(move || {
+                enter(addr as *const DomainHeap);
+                for p in freed {
+                    program_dealloc(p as *mut u8, 200, 8);
+                }
+                enter(std::ptr::null());
+                heap_epoch_bump(addr);
+            })
+            .join()
+            .unwrap();
+            let pending = heap.states()[27];
+            assert!(pending >= 3000 * 200, "the monitor left the frees to the running owner: {pending}");
+            after_wait();
+            for p in blocks {
+                assert!(std::slice::from_raw_parts(p as *const u8, 200).iter().all(|b| *b == 7), "a live block kept its bytes");
+                program_dealloc(p as *mut u8, 200, 8);
+            }
+            enter(std::ptr::null());
+        }
+    }
+
     #[test]
     fn ended_threads_hand_their_chunks_back() {
         // A program thread that ends inside its domain heap (no leave) gives its chunks back
@@ -2047,14 +2292,28 @@ mod tests {
         assert!(committed <= 64 << 20, "ended threads kept their chunks: {} MB committed", committed >> 20);
     }
 
+    /// Whether this process runs test `name` alone. If not, runs it in a child that does: the registry
+    /// is then the test's own, and no other test's heap takes an address range it gives back.
+    fn alone(name: &str) -> bool {
+        const CHILD: &str = "RELAX_TEST_ALONE";
+        if std::env::var_os(CHILD).is_some() { return true; }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("zone_alloc::domain::tests::{name}")])
+            .env(CHILD, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
     /// A thread of the process that a run's end does not wait for (a remote connection's reader)
     /// is still inside the run's heap when that goes, and frees and allocates on through the next
     /// run. The heap's memory waits for it to leave, and nothing it still names dangles.
     #[test]
     fn a_heap_outlives_the_thread_a_restart_leaves_inside_it() {
         use std::sync::mpsc::channel;
+        if !alone("a_heap_outlives_the_thread_a_restart_leaves_inside_it") { return; }
         symbol(b"relax_alloc");
-        enum Turn { Enter(usize), Restore(usize), Stay }
+        enum Turn { Enter(usize), Restore(usize), Stay, Hold }
         let new = || unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
         let at = |heap: &DomainHeap| heap as *const DomainHeap as usize;
         let (to_host, asked) = channel::<Turn>();
@@ -2067,6 +2326,11 @@ mod tests {
                     Turn::Enter(heap) => enter(heap as *const DomainHeap),
                     Turn::Restore(saved) => restore(saved as *const ()),
                     Turn::Stay => {}
+                    // a block the thread keeps, which goes with the heap: the answer is its address
+                    Turn::Hold => {
+                        answer.send(program_alloc(300, 8) as usize).unwrap();
+                        continue;
+                    }
                 }
                 let native = Layout::from_size_align_unchecked(300, 8);
                 let n = System.alloc(native);
@@ -2081,22 +2345,426 @@ mod tests {
         let turn = |turn| { to_host.send(turn).unwrap(); answered.recv().unwrap() };
 
         let first = new();
-        let (first_memory, first_arena) = (Arc::downgrade(&first.inner), raw(&*first) as usize);
+        let (first_memory, first_arena) = (Arc::downgrade(&first.inner.0), raw(&*first) as usize);
         assert_eq!(turn(Turn::Enter(at(&first))), first_arena);
+        let held = turn(Turn::Hold) as *mut u8;
+        let counted = turn(Turn::Hold) as *mut u8;
+        assert!(owns(held));
         drop(first);
-        assert_eq!(first_memory.strong_count(), 1, "the heap stays for the thread inside it");
+        assert_eq!(first_memory.strong_count(), 2, "the heap stays, registered, for the thread inside it");
+        assert!(owns(held), "its blocks are a domain's with no other heap registered");
+        // this thread is in no heap: the free finds the retiring one by the address
+        let l = Layout::from_size_align(300, 8).unwrap();
+        let used = || unsafe { (*(first_arena as *const Arena)).requested_bytes() };
+        assert_eq!(used(), 600);
+        assert!(unsafe { dealloc_layout(held, l) }, "a block freed from outside is not the system heap's");
+        assert_eq!(used(), 300, "it went back to its arena");
+        unsafe { crate::memstat::Counting.dealloc(counted, l) };
+        assert_eq!(used(), 0, "and so does one the native allocator frees");
         let second = new();
-        let (second_memory, second_arena) = (Arc::downgrade(&second.inner), raw(&*second) as usize);
+        let (second_memory, second_arena) = (Arc::downgrade(&second.inner.0), raw(&*second) as usize);
         for _ in 0..3 { assert_eq!(turn(Turn::Stay), first_arena); }
+        assert!(owns(held), "and beside a registered one");
         assert_eq!(turn(Turn::Enter(at(&second))), second_arena);
         assert_eq!(first_memory.strong_count(), 0, "it goes with the last thread inside");
+        assert!(!owns(held), "its range is nobody's now");
         assert_eq!(turn(Turn::Restore(first_arena)), 0, "a heap that went takes no thread back in");
         // a heap nobody is inside goes with its owner
         drop(second);
         assert_eq!(second_memory.strong_count(), 0);
+        assert!(HEAD.load(Ordering::Acquire).is_null(), "the registry let both go");
         assert_eq!(turn(Turn::Restore(second_arena)), 0);
         drop(to_host);
         host.join().unwrap();
+    }
+
+    /// The same with a program allocator: what it mapped stays the heap's until the last thread
+    /// leaves. Its static block does not, and its code is not called again.
+    #[test]
+    fn a_retiring_heap_keeps_its_mappings_and_gives_up_its_statics() {
+        use crate::zone_alloc::routing_tests::{mapped_pages::{map, release, unmapped, PAGE}, MappedProbe};
+        use std::sync::mpsc::channel;
+        if !alone("a_retiring_heap_keeps_its_mappings_and_gives_up_its_statics") { return; }
+        symbol(b"relax_alloc");
+        let pa = MappedProbe::default();
+        let (statics, mapped, late) = unsafe { (map(PAGE), map(PAGE), map(PAGE)) };
+        let heap = unsafe { DomainHeap::new(Some(pa.entries()), (statics, PAGE)) }.unwrap();
+        let (memory, addr) = (Arc::downgrade(&heap.inner.0), &*heap as *const DomainHeap as usize);
+        let (go_on, turns) = channel::<()>();
+        let (answer, answered) = channel::<MapRecord>();
+        let inside = std::thread::spawn(move || unsafe {
+            enter(addr as *const DomainHeap);
+            answer.send(record_map(mapped, PAGE)).unwrap();
+            turns.recv().unwrap();
+            answer.send(record_map(late, PAGE)).unwrap();
+            turns.recv().unwrap();
+            enter(std::ptr::null());
+        });
+        let (mapped_ptr, static_ptr) = (mapped as *mut u8, statics as *mut u8);
+        assert_eq!(answered.recv().unwrap(), MapRecord::Recorded);
+        assert!(owns(mapped_ptr) && owns(static_ptr));
+
+        drop(heap);
+        assert_eq!(memory.strong_count(), 2, "the heap stays, registered, for the thread inside it");
+        assert!(owns(mapped_ptr), "its mapping is still a domain's");
+        assert!(!owns(static_ptr), "its static block's addresses are free for reuse");
+        let l = Layout::from_size_align(24, 8).unwrap();
+        assert!(unsafe { dealloc_layout(mapped_ptr, l) }, "a mapped block is not the system heap's to free");
+        assert!(!unsafe { dealloc_layout(static_ptr, l) });
+        assert_eq!(pa.frees.load(Ordering::Relaxed), 0, "the program's allocator is not called after its end");
+        go_on.send(()).unwrap();
+        assert_eq!(answered.recv().unwrap(), MapRecord::NotProgramAllocator, "a retiring heap takes no mapping");
+        assert_eq!((PA_HEAPS.load(Ordering::Acquire), map_state().2), (1, 1));
+
+        go_on.send(()).unwrap();
+        inside.join().unwrap();
+        assert_eq!(memory.strong_count(), 0, "it goes with the last thread inside");
+        assert!(HEAD.load(Ordering::Acquire).is_null());
+        assert_eq!((PA_HEAPS.load(Ordering::Acquire), map_state()), (0, (usize::MAX, 0, 0)));
+        assert!(!map_bit_set(mapped_ptr) && !owns(mapped_ptr));
+        unsafe {
+            assert!(unmapped(mapped) && !unmapped(late) && !unmapped(statics), "it unmapped what it owned, no more");
+            release(late, PAGE);
+            release(statics, PAGE);
+        }
+    }
+
+    /// A call of the program's allocator that runs when the domain ends still has its context: the
+    /// drop waits for it. The thread's later calls stay in the heap.
+    #[test]
+    fn a_domains_end_waits_for_its_allocators_running_call() {
+        use crate::zone_alloc::routing_tests::MappedProbe;
+        use std::sync::{mpsc::channel, Barrier};
+        if !alone("a_domains_end_waits_for_its_allocators_running_call") { return; }
+        // (this turns the run phase on, which a run op's allocation needs)
+        if !crate::zone_alloc::compiler_arena_enabled() { return; }
+        symbol(b"relax_alloc");
+        let l = Layout::from_size_align(24, 8).unwrap();
+        for freeing in [true, false] {
+            let pa = MappedProbe { hold: Some([Barrier::new(2), Barrier::new(2)]), ..Default::default() };
+            let [running, go_on] = pa.hold.as_ref().unwrap();
+            let heap = unsafe { DomainHeap::new(Some(pa.entries()), (0, 0)) }.unwrap();
+            let (at, addr) = (heap.as_ptr() as usize, &*heap as *const DomainHeap as usize);
+            let (ended, turn) = channel::<()>();
+            std::thread::scope(|s| {
+                let inside = s.spawn(move || unsafe {
+                    enter(addr as *const DomainHeap);
+                    let _run = relax_session::phase::run();
+                    if freeing {
+                        assert!(dealloc_layout(program_alloc(24, 8), l));
+                    } else {
+                        assert_eq!(run_alloc(l, false), Some(ptr::null_mut()), "the program refused");
+                    }
+                    turn.recv().unwrap();
+                    assert!((*(at as *const Heap)).enter_pa().is_none(), "no call starts after the end");
+                    let p = run_alloc(l, false).unwrap();
+                    let p = realloc_layout(p, l, 48).unwrap();
+                    assert!(owns(p), "the heap itself serves the thread from now on");
+                    assert!(dealloc_layout(p, Layout::from_size_align(48, 8).unwrap()));
+                    enter(ptr::null());
+                });
+                running.wait();
+                let dropper = s.spawn(move || drop(heap));
+                // SAFETY: the thread inside keeps the heap.
+                while unsafe { &*(at as *const Heap) }.pa_state.load(Ordering::Acquire) & PA_CLOSED == 0 {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let waited = !dropper.is_finished();
+                go_on.wait();
+                dropper.join().unwrap();
+                ended.send(()).unwrap();
+                inside.join().unwrap();
+                assert!(waited, "the domain ended under a running call (freeing: {freeing})");
+            });
+            assert_eq!(pa.frees.load(Ordering::Relaxed), usize::from(freeing));
+            assert!(HEAD.load(Ordering::Acquire).is_null());
+        }
+    }
+
+    /// A call running when the domain ends may return a block of the program's static block: that is
+    /// the heap's until the call is done, and the process's after it.
+    #[test]
+    fn a_running_call_still_finds_its_static_block() {
+        use crate::zone_alloc::routing_tests::mapped_pages::{map, release, PAGE};
+        use std::sync::Barrier;
+        if !alone("a_running_call_still_finds_its_static_block") { return; }
+        // (this turns the run phase on, which a run op's allocation needs)
+        if !crate::zone_alloc::compiler_arena_enabled() { return; }
+        symbol(b"relax_alloc");
+        /// Checks its block as the loader's entry does, before it returns it.
+        struct Checked { block: usize, heap: AtomicPtr<Heap>, running: Barrier, go_on: Barrier, owned: AtomicBool }
+        unsafe extern "C" fn alloc(ctx: usize, _: usize, _: usize, _: bool, out: *mut *mut u8) -> bool {
+            let c = &*(ctx as *const Checked);
+            c.running.wait();
+            c.go_on.wait();
+            c.owned.store(heap_owns(c.heap.load(Ordering::Relaxed), c.block as *mut u8), Ordering::Relaxed);
+            out.write(c.block as *mut u8);
+            true
+        }
+        let statics = unsafe { map(PAGE) };
+        let c = Checked {
+            block: statics + 64,
+            heap: AtomicPtr::new(ptr::null_mut()),
+            running: Barrier::new(2),
+            go_on: Barrier::new(2),
+            owned: AtomicBool::new(false),
+        };
+        let pa = ProgramAllocator { ctx: ptr::from_ref(&c) as usize, alloc, ..ENDED };
+        let heap = unsafe { DomainHeap::new(Some(pa), (statics, PAGE)) }.unwrap();
+        c.heap.store(heap.as_ptr().cast_mut(), Ordering::Relaxed);
+        let (at, addr) = (heap.as_ptr() as usize, &*heap as *const DomainHeap as usize);
+        std::thread::scope(|s| {
+            let inside = s.spawn(move || unsafe {
+                enter(addr as *const DomainHeap);
+                let p = { let _run = relax_session::phase::run(); run_alloc(Layout::from_size_align(24, 8).unwrap(), false) };
+                enter(ptr::null());
+                p.unwrap() as usize
+            });
+            c.running.wait();
+            let dropper = s.spawn(move || drop(heap));
+            // SAFETY: the thread inside keeps the heap.
+            while unsafe { &*(at as *const Heap) }.pa_state.load(Ordering::Acquire) & PA_CLOSED == 0 {
+                std::thread::yield_now();
+            }
+            let during = owns(c.block as *const u8);
+            c.go_on.wait();
+            assert_eq!(inside.join().unwrap(), c.block);
+            dropper.join().unwrap();
+            assert!(during && c.owned.load(Ordering::Relaxed), "the running call's block is the heap's");
+        });
+        assert!(!owns(c.block as *const u8), "the block's addresses are free for reuse");
+        assert!(HEAD.load(Ordering::Acquire).is_null());
+        unsafe { release(statics, PAGE) };
+    }
+
+    /// A fixed mapping over a range of a heap whose last lease is gone, before that heap is off the
+    /// registry: the heap's drop leaves the new mapping alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_reaches_a_finished_heap() {
+        use crate::{test_points, zone_alloc::routing_tests::{mapped_pages::{map, release, unmapped, PAGE}, MappedProbe}};
+        if !alone("a_discard_reaches_a_finished_heap") { return; }
+        symbol(b"relax_alloc");
+        test_points::begin();
+        let pa = MappedProbe::default();
+        let heap = unsafe { DomainHeap::new(Some(pa.entries()), (0, 0)) }.unwrap();
+        // One free slot: the first hole takes it, and the second needs more storage.
+        let base = unsafe { map(5 * PAGE) };
+        let others: Vec<usize> = (0..INLINE_MAPS - 2).map(|_| unsafe { map(PAGE) }).collect();
+        unsafe {
+            enter(&*heap);
+            assert_eq!(record_map(base, 5 * PAGE), MapRecord::Recorded);
+            for &o in &others { assert_eq!(record_map(o, PAGE), MapRecord::Recorded); }
+            enter(ptr::null());
+        }
+        let at = heap.as_ptr() as usize;
+        let finished = test_points::hold("zone-finished", None);
+        let dropper = std::thread::spawn(move || drop(heap));
+        finished.wait();
+        // SAFETY: the registry keeps the heap until the held thread goes on.
+        let (heap, page) = (unsafe { &*(at as *const Heap) }, |i: usize| base + i * PAGE);
+        assert!(heap.finished() && !HEAD.load(Ordering::Acquire).is_null());
+        assert!(matches!(forget_map(page(1), PAGE), MapForget::NotTracked), "a finished heap gives no lease");
+        assert!(forget_map_discard(page(1), PAGE));
+        assert_eq!(unsafe { (*heap.maps.get()).cap }, INLINE_MAPS);
+        fail_next_map_grow();
+        assert!(!forget_map_discard(page(3), PAGE), "a split without storage is reported");
+        assert!(forget_map_discard(page(3), PAGE));
+        assert!(unsafe { (*heap.maps.get()).cap } > INLINE_MAPS, "the second hole grew the storage");
+        assert!(forget_map_discard(others[0], PAGE));
+
+        finished.release();
+        dropper.join().unwrap();
+        assert!(HEAD.load(Ordering::Acquire).is_null());
+        assert_eq!((PA_HEAPS.load(Ordering::Acquire), map_state()), (0, (usize::MAX, 0, 0)));
+        unsafe {
+            for i in [0, 2, 4] { assert!(unmapped(page(i)), "page {i} was still the heap's"); }
+            assert!(others[1..].iter().all(|&o| unmapped(o)));
+            for kept in [page(1), page(3), others[0]] {
+                assert!(!unmapped(kept), "the heap unmapped a mapping that replaced its own");
+                release(kept, PAGE);
+            }
+        }
+    }
+
+    /// A pin of an ended domain's mapping outlives the last thread inside, which may hold it itself:
+    /// leaving does not wait for it, and the mapping stays the heap's until it goes.
+    fn pin_outlives_the_last_thread(pinned_inside: bool) {
+        use crate::zone_alloc::routing_tests::{mapped_pages::{map, unmapped, PAGE}, MappedProbe};
+        use std::{sync::mpsc::channel, time::Duration};
+        symbol(b"relax_alloc");
+        let pa = MappedProbe::default();
+        let mapped = unsafe { map(PAGE) };
+        let pin = move || match pin_maps(mapped, PAGE) {
+            MapForget::Removed(t) => t,
+            other => panic!("expected a mapping token, got {other:?}"),
+        };
+        let heap = unsafe { DomainHeap::new(Some(pa.entries()), (0, 0)) }.unwrap();
+        let addr = &*heap as *const DomainHeap as usize;
+        let (recorded, ready) = channel::<()>();
+        let (ended, turn) = channel::<()>();
+        let (left, outside) = channel::<Option<TakenMaps>>();
+        let inside = std::thread::spawn(move || unsafe {
+            enter(addr as *const DomainHeap);
+            assert_eq!(record_map(mapped, PAGE), MapRecord::Recorded);
+            let token = pinned_inside.then(pin);
+            recorded.send(()).unwrap();
+            turn.recv().unwrap();
+            enter(ptr::null());
+            left.send(token).unwrap();
+        });
+        ready.recv().unwrap();
+        let token = (!pinned_inside).then(pin);
+        drop(heap);
+        ended.send(()).unwrap();
+        let token = outside.recv_timeout(Duration::from_secs(10)).expect("the last thread could not leave").or(token);
+        inside.join().unwrap();
+
+        let (p, l) = (mapped as *mut u8, Layout::from_size_align(24, 8).unwrap());
+        assert!(!HEAD.load(Ordering::Acquire).is_null() && owns(p), "the pin keeps the heap registered");
+        assert!(unsafe { dealloc_layout(p, l) }, "a pinned block is not the system heap's to free");
+        assert_eq!(pa.frees.load(Ordering::Relaxed), 0);
+        assert_eq!((PA_HEAPS.load(Ordering::Acquire), map_state().2), (1, 1));
+        assert!(!unsafe { unmapped(mapped) });
+
+        drop(token.unwrap());
+        assert!(HEAD.load(Ordering::Acquire).is_null() && !owns(p));
+        assert_eq!((PA_HEAPS.load(Ordering::Acquire), map_state()), (0, (usize::MAX, 0, 0)));
+        assert!(unsafe { unmapped(mapped) });
+    }
+
+    #[test]
+    fn a_pinned_mapping_survives_the_last_thread_inside() {
+        if alone("a_pinned_mapping_survives_the_last_thread_inside") { pin_outlives_the_last_thread(false); }
+    }
+
+    #[test]
+    fn the_last_thread_leaves_with_its_own_pin() {
+        if alone("the_last_thread_leaves_with_its_own_pin") { pin_outlives_the_last_thread(true); }
+    }
+
+    /// Frees from outside take a lease each and never stop: the end waits only for those that
+    /// began before it.
+    #[test]
+    fn outside_frees_do_not_hold_up_a_domains_end() {
+        use crate::zone_alloc::routing_tests::MappedProbe;
+        use std::time::{Duration, Instant};
+        if !alone("outside_frees_do_not_hold_up_a_domains_end") { return; }
+        symbol(b"relax_alloc");
+        let pa = MappedProbe::default();
+        let heap = unsafe { DomainHeap::new(Some(pa.entries()), (0, 0)) }.unwrap();
+        // This thread stays inside, so the ended heap stays too.
+        unsafe { enter(&*heap) };
+        let held = unsafe { program_alloc(24, 8) } as usize;
+        let stop = AtomicBool::new(false);
+        let took = std::thread::scope(|s| {
+            for _ in 0..3 {
+                // (the probe only counts a free, so one block serves every round)
+                s.spawn(|| while !stop.load(Ordering::Relaxed) {
+                    let p = held as *mut u8;
+                    assert!(unsafe { dealloc_layout(p, Layout::from_size_align(24, 8).unwrap()) } && owns(p));
+                });
+            }
+            while pa.frees.load(Ordering::Relaxed) < 100 { std::thread::yield_now(); }
+            let start = Instant::now();
+            drop(heap);
+            let took = start.elapsed();
+            let frees = pa.frees.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+            let later = pa.frees.load(Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(frees, later, "the program's allocator is not called after its end");
+            took
+        });
+        assert!(took < Duration::from_secs(1), "the end took {took:?}");
+        unsafe { enter(ptr::null()) };
+        assert!(HEAD.load(Ordering::Acquire).is_null());
+    }
+
+    /// A fork child unlinks nothing, so an address of a heap it dropped is still told from the
+    /// system heap's, in the program's static block too. Its allocator is not called any more.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_child_still_knows_a_heap_it_dropped() {
+        use crate::zone_alloc::routing_tests::{mapped_pages::{map, PAGE}, MappedProbe};
+        if !alone("a_fork_child_still_knows_a_heap_it_dropped") { return; }
+        symbol(b"relax_alloc");
+        let pa = MappedProbe::default();
+        let statics = unsafe { map(PAGE) };
+        let plain = unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
+        let routed = unsafe { DomainHeap::new(Some(pa.entries()), (statics, PAGE)) }.unwrap();
+        let [p, q] = [&plain, &routed].map(|heap| unsafe {
+            enter(&**heap);
+            let p = program_alloc(24, 8);
+            enter(ptr::null());
+            p
+        });
+        // (this process is the test's own, and stays closed)
+        crate::zone_alloc::close_for_fork_child();
+        assert!(routed.retains_statics_on_drop());
+        let at = routed.as_ptr();
+        drop(plain);
+        drop(routed);
+        // SAFETY: the registry keeps the heap for good.
+        assert!(unsafe { &*at }.enter_pa().is_none(), "no call starts once the child dropped the heap");
+        for p in [p, q, statics as *mut u8] {
+            assert!(owns(p) && !unsafe { system_owned(p) });
+            assert!(unsafe { dealloc_layout(p, Layout::from_size_align(24, 8).unwrap()) });
+        }
+        assert_eq!(pa.frees.load(Ordering::Relaxed), 0);
+    }
+
+    /// A fork child does not report a stray block through the program's context, which may be gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_child_ends_on_a_stray_block_without_the_program() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "RELAX_TEST_STRAY_BLOCK";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "zone_alloc::domain::tests::a_fork_child_ends_on_a_stray_block_without_the_program"])
+                .env(CHILD, "1").output().unwrap();
+            assert_eq!(out.status.signal(), Some(6), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        unsafe extern "C" fn outside(_: usize, _: *mut u8, _: usize, _: usize) -> ! { std::process::exit(7) }
+        symbol(b"relax_alloc");
+        let heap = unsafe { DomainHeap::new(Some(ProgramAllocator { outside, ..ENDED }), (0, 0)) }.unwrap();
+        unsafe {
+            enter(&*heap);
+            crate::zone_alloc::close_for_fork_child();
+            program_outside(ptr::dangling_mut(), 24, 8)
+        }
+    }
+
+    /// The record of a heap that went names no allocator, and a fork child puts no thread back in an
+    /// ended domain's heap, as its parent does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_child_does_not_reenter_an_ended_heap() {
+        use crate::zone_alloc::routing_tests::MappedProbe;
+        if !alone("a_fork_child_does_not_reenter_an_ended_heap") { return; }
+        symbol(b"relax_alloc");
+        let pa = MappedProbe::default();
+        let new = || unsafe { DomainHeap::new(Some(pa.entries()), (0, 0)) }.unwrap();
+        let routes = |saved: *const ()| !unsafe { &*saved.cast::<Arena>() }.program.load(Ordering::Acquire).is_null();
+        let (ended, ending, live) = (new(), new(), new());
+        let [gone, left, kept] = [&ended, &ending, &live].map(|heap| raw(&**heap));
+        assert!(routes(gone) && routes(left));
+        drop(ended);
+        assert!(!routes(gone), "the record names the freed heap's entries");
+        // this thread is inside as the domain ends, so the heap stays, with its entries
+        unsafe { enter(&*ending) };
+        drop(ending);
+        assert!(routes(left));
+
+        // (this process is the test's own, and stays closed)
+        crate::zone_alloc::close_for_fork_child();
+        for (saved, expected) in [(kept, kept), (gone, ptr::null()), (kept, kept), (left, ptr::null())] {
+            unsafe { restore(saved) };
+            assert_eq!(current(), expected);
+        }
     }
 
     #[test]

@@ -755,7 +755,7 @@ impl BoxStyle {
     pub fn background_clip(&self) -> BackgroundClip {
         let paint = &*self.paint;
         let n = paint.background_images.len().max(1);
-        paint.background_clips.get((n - 1) % paint.background_clips.len().max(1)).copied().unwrap_or_default()
+        *paint.background_clips.at(n - 1)
     }
 
     pub fn has_border(&self) -> bool {

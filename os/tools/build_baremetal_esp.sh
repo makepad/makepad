@@ -102,7 +102,9 @@ else
 fi
 
 # --- build -----------------------------------------------------------------------------------------
-# Each crate builds into its own target directory, whatever CARGO_TARGET_DIR the caller has.
+# Each crate builds into its own target directory, whatever CARGO_TARGET_DIR the caller has, and with
+# the flags of its own .cargo/config.toml (`--cfg makepad_os`, its CPU), which either variable replaces.
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 if [ "$SELFTEST" = 1 ]; then
   KERNEL_TARGET="$OS/kernel/target"
   (cd "$OS/kernel" && cargo build --release --target x86_64-unknown-none --features selftest --target-dir "$KERNEL_TARGET")
@@ -113,13 +115,13 @@ fi
 (cd "$OS/platforms/x86_64/boot"     && cargo build --release --target x86_64-unknown-uefi --target-dir "$OS/platforms/x86_64/boot/target")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$OS/kvm_run/target")
 if [ "$SELFTEST" = 1 ] || [ "$DESKLINK" = 1 ] || [ "$DRIVER_PROBE" = 1 ]; then
-  (cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/jit_host/target")
+  (cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/relax_host/target")
 else
-  (cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --target-dir "$OS/jit_host/target")
+  (cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --target-dir "$OS/relax_host/target")
 fi
 KERNEL="$KERNEL_TARGET/x86_64-unknown-none/release/makepados"
 EFI="$OS/platforms/x86_64/boot/target/x86_64-unknown-uefi/release/BOOTX64.efi"
-JIT="$OS/jit_host/target/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$OS/relax_host/target/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$OS/kvm_run/target/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   # A CARGO_BUILD_TARGET in the environment puts the host build under target/<triple>/release.
@@ -161,7 +163,7 @@ elif [ "$DESKLINK" = 1 ]; then
     "$VMM" disk put "$STORE" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
   done
   "$VMM" disk put "$STORE" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
-  for module in encoder h264_ipcm wire fleet_auth server; do
+  for module in encoder wire fleet_auth server; do
     "$VMM" disk put "$STORE" "/apps/desklink_srv/src/$module.rs" "$OS/desklink/src/$module.rs"
   done
   "$VMM" disk put "$STORE" /apps/desklink_srv/src/main.rs "$OS/desklink/domain/main.rs"

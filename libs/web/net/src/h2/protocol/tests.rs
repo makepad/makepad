@@ -96,7 +96,7 @@ fn one_stream_opens_the_blockers_before_twenty_waiting_images() {
             headers: vec![("Priority".into(), dest.priority(WireProfile::SafariMacOs).into())], body: vec![],
         };
         let (reply, result) = channel();
-        client.events.send(Event::Request(Request {
+        client.session.events.send(Event::Request(Request {
             request, reply: reply.into(), limits: NetLimits::default(), deadline: None,
             cancel: None, marks: Default::default(),
         })).unwrap();

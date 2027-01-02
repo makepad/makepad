@@ -23,6 +23,9 @@
 
 #[path = "chat_measure.rs"]
 pub(crate) mod chat_measure;
+#[cfg(feature = "llm")]
+#[path = "gemma4_chat.rs"]
+pub(crate) mod gemma4_chat;
 
 use crate::backend::{CancelToken, ArtifactData, BackendCtx, ContentBackend, GenerateParams, ProgressSink};
 use crate::error::AssetAiError;
@@ -72,8 +75,9 @@ fn next_stream_snapshot(prev: &str, decoded: &str) -> Option<String> {
 
 /// Which conversation the resident KV belongs to.
 ///
-/// There is no session id on the `/generate` wire, so the identity is derived
-/// from the prompt: a ChatML transcript for one conversation always opens with
+/// Its kind and the client's `chat_session` separate it from others: a prefix
+/// is never reused across either. Older clients name no session, so the opening
+/// of the prompt tells their conversations apart: a ChatML transcript for one conversation always opens with
 /// the same system turn and the same FIRST user turn, and every later turn of
 /// that conversation repeats them verbatim. Hashing the prompt through the end
 /// of the first user turn therefore groups the turns of one conversation and
@@ -81,26 +85,69 @@ fn next_stream_snapshot(prev: &str, decoded: &str) -> Option<String> {
 ///
 /// It is a heuristic in exactly one direction: two genuinely different
 /// conversations that open identically hash the same. That can only mislabel a
-/// statistic — the reuse decision itself is still the literal text-prefix test,
-/// which is sound whatever this returns.
+/// statistic — the reuse decision itself is still the [`PromptKey`] test.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 pub(crate) struct PrefixOwner {
     kind: String,
+    /// The wire's `chat_session`; empty when the client named none.
+    session: String,
     opening: u64,
 }
 
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 impl PrefixOwner {
-    fn new(kind: &str, prompt_text: &str) -> Self {
+    fn new(kind: &str, session: &str, prompt_text: &str) -> Self {
         Self {
             kind: kind.to_string(),
+            session: session.to_string(),
             opening: fnv1a(conversation_opening(prompt_text).as_bytes()),
         }
     }
 
     fn short(&self) -> String {
         format!("{}/{:04x}", self.kind, self.opening & 0xffff)
+    }
+
+    /// Whether the two may share KV. Different kinds have different systems,
+    /// and a stale hit is the expand->chat contamination path.
+    fn shares_with(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.session == other.session
+    }
+}
+
+/// What a KV holds, exactly: its tokens, and which picture stands where. Text
+/// would not do: the same text can be cut into tokens in different ways.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "llm"), allow(dead_code))]
+pub(crate) struct PromptKey {
+    /// One [`Self::PICTURE`] for each picture, whatever its size.
+    ids: Vec<i32>,
+    /// The pictures' content keys, in order.
+    pictures: Vec<String>,
+}
+
+#[cfg_attr(not(feature = "llm"), allow(dead_code))]
+impl PromptKey {
+    /// No token has this id.
+    const PICTURE: i32 = -1;
+
+    /// Whether this continues `held` with at least one more token or picture.
+    fn extends(&self, held: &Self) -> bool {
+        // Equal ids put the pictures in the same places.
+        self.ids.len() > held.ids.len()
+            && self.ids.starts_with(&held.ids)
+            && self.pictures.starts_with(&held.pictures)
+    }
+
+    /// How many tokens and pictures the two have in common from the start.
+    fn common(&self, other: &Self) -> usize {
+        let mut pictures = self.pictures.iter().zip(&other.pictures);
+        self.ids
+            .iter()
+            .zip(&other.ids)
+            .take_while(|(a, b)| a == b && (**a != Self::PICTURE || pictures.next().is_some_and(|(a, b)| a == b)))
+            .count()
     }
 }
 
@@ -131,6 +178,10 @@ fn conversation_opening(prompt_text: &str) -> &str {
         if let Some(end) = history.find("[/INST]") {
             return &prompt_text[..opening.len() + end + "[/INST]".len()];
         }
+    }
+    #[cfg(feature = "llm")]
+    if let Some(opening) = gemma4_chat::opening(prompt_text) {
+        return opening;
     }
     const USER_OPEN: &str = "<|im_start|>user\n";
     const TURN_END: &str = "<|im_end|>";
@@ -187,7 +238,7 @@ pub(crate) enum PrefixOutcome {
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 pub(crate) struct PrefixCache {
     /// The prefilled prompt and generated reply held in the resident KV.
-    committed: String,
+    committed: PromptKey,
     /// Whose it is. `None` when the KV holds nothing usable.
     live: Option<PrefixOwner>,
     /// Conversations served since the worker started, most recent first, so a
@@ -218,32 +269,20 @@ impl PrefixCache {
     const SEEN_MAX: usize = 32;
 
     /// Classify this job against the resident prefix. A hit is "the new
-    /// prompt literally and strictly extends the committed text": the
+    /// prompt strictly extends the committed one, for the same owner": the
     /// resident KV is then the prompt's own prefix, and prefilling the
     /// non-empty delta gives the first token the logits of the prompt's own
-    /// last token. A resend of exactly the committed text is no hit: the
+    /// last token. A resend of exactly the committed prompt is no hit: the
     /// logits a decode leaves behind need not be the last token's (a
-    /// speculative round leaves a synthetic row), and a warm path would skip
-    /// the context check.
-    pub(crate) fn classify(&self, kind: &str, prompt_text: &str) -> (PrefixOutcome, PrefixOwner) {
-        let owner = PrefixOwner::new(kind, prompt_text);
-        // A different ChatML family must never extend the previous prefix even
-        // if the bytes happen to line up: the systems differ, and a stale hit
-        // is the expand->chat contamination path.
-        let same_family = self.live.as_ref().is_some_and(|live| live.kind == kind);
-        if same_family
-            && !self.committed.is_empty()
-            && prompt_text.len() > self.committed.len()
-            && prompt_text.starts_with(&self.committed)
-        {
-            return (PrefixOutcome::Hit, owner);
-        }
-        let outcome = if self.seen.contains(&owner) {
+    /// speculative round leaves a synthetic row).
+    pub(crate) fn classify(&self, owner: &PrefixOwner, prompt: &PromptKey) -> PrefixOutcome {
+        if self.live().is_some_and(|(live, held)| live.shares_with(owner) && prompt.extends(held)) {
+            PrefixOutcome::Hit
+        } else if self.seen.contains(owner) {
             PrefixOutcome::Interleaved
         } else {
             PrefixOutcome::Cold
-        };
-        (outcome, owner)
+        }
     }
 
     /// Record what the job actually cost. `tokens`/`elapsed` are the re-prefill
@@ -270,36 +309,27 @@ impl PrefixCache {
         self.seen.truncate(Self::SEEN_MAX);
     }
 
-    /// The KV now holds nothing usable (reset, or a failed prefill).
+    /// The KV is about to change, or holds nothing usable. A turn calls this
+    /// before it touches the session and commits only when it is complete, so
+    /// one that fails or is cancelled leaves nothing to continue.
     pub(crate) fn invalidate(&mut self) {
-        self.committed.clear();
+        self.committed = PromptKey::default();
         self.live = None;
     }
 
-    /// The KV now corresponds exactly to `text`, for `owner`.
-    pub(crate) fn commit(&mut self, owner: &PrefixOwner, text: String) {
-        self.committed = text;
+    /// The KV now corresponds exactly to `held`, for `owner`.
+    pub(crate) fn commit(&mut self, owner: &PrefixOwner, held: PromptKey) {
+        self.committed = held;
         self.live = Some(owner.clone());
     }
 
-    pub(crate) fn committed(&self) -> &str {
+    pub(crate) fn committed(&self) -> &PromptKey {
         &self.committed
     }
 
-    fn finish_turn(&mut self, owner: &PrefixOwner, prompt: &str, reply: &str) {
-        self.commit(owner, [prompt, reply].concat());
-    }
-
-    /// The part still to prefill after a live hit or a kept-state restore:
-    /// never empty, since a hit strictly extends the committed text. `None`
-    /// for a prompt that does not.
-    fn warm_delta<'a>(&self, prompt: &'a str) -> Option<&'a str> {
-        prompt.strip_prefix(self.committed.as_str()).filter(|delta| !delta.is_empty())
-    }
-
-    /// Whose the live KV is and the text it holds, when it holds something.
-    pub(crate) fn live(&self) -> Option<(&PrefixOwner, &str)> {
-        self.live.as_ref().filter(|_| !self.committed.is_empty()).map(|owner| (owner, self.committed.as_str()))
+    /// Whose the live KV is and what it holds, when it holds something.
+    pub(crate) fn live(&self) -> Option<(&PrefixOwner, &PromptKey)> {
+        self.live.as_ref().filter(|_| !self.committed.ids.is_empty()).map(|owner| (owner, &self.committed))
     }
 
     pub(crate) fn stats(&self) -> PrefixStats {
@@ -331,14 +361,14 @@ impl PrefixCache {
 /// made every chat turn re-prefill its whole history. Before such a job resets
 /// the session, the live state is copied out (`LlamaSession::save_state`: the
 /// attention KV rows of its tokens, the recurrent rows and the draft head's
-/// carry, into host memory), and a later job whose prompt extends a kept text
+/// carry, into host memory), and a later job whose prompt extends a kept one
 /// gets that state back (`restore_state`) and prefills only its delta.
 ///
 /// Only a conversation that comes back is kept: its job named one
 /// (`chat_session`). A job that names none (the gate, a prompt expansion) is
 /// asked once, and keeping it would only push a conversation out.
 ///
-/// Kept by prompt text, least recently used dropped beyond [`Self::SLOTS`].
+/// Kept by [`PromptKey`], least recently used dropped beyond [`Self::SLOTS`].
 /// A slot costs its state's bytes in host memory, logged as it is kept: the
 /// recurrent rows are a fixed part, the attention rows grow with the tokens.
 /// Generic over the state so the bookkeeping is tested without a model.
@@ -352,8 +382,8 @@ pub(crate) struct KeptPrefixes<S> {
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 pub(crate) struct Kept<S> {
     pub(crate) owner: PrefixOwner,
-    /// The text the state holds, as [`PrefixCache`] committed it.
-    pub(crate) text: String,
+    /// What the state holds, as [`PrefixCache`] committed it.
+    pub(crate) held: PromptKey,
     pub(crate) state: S,
     /// Host bytes the state holds.
     pub(crate) bytes: usize,
@@ -372,33 +402,29 @@ impl<S> KeptPrefixes<S> {
     /// conversation a prefill.
     pub(crate) const SLOTS: usize = 2;
 
-    /// Takes out the kept state this prompt strictly extends: the same family,
-    /// and the longest such text. As for a live hit, a resend of exactly the
-    /// kept text resumes nothing.
-    pub(crate) fn take(&mut self, kind: &str, prompt: &str) -> Option<Kept<S>> {
+    /// Takes out the kept state this prompt strictly extends: the same owner's,
+    /// and the longest such one. As for a live hit, a resend of exactly the
+    /// kept prompt resumes nothing.
+    pub(crate) fn take(&mut self, owner: &PrefixOwner, prompt: &PromptKey) -> Option<Kept<S>> {
         let at = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, kept)| {
-                kept.owner.kind == kind
-                    && !kept.text.is_empty()
-                    && prompt.len() > kept.text.len()
-                    && prompt.starts_with(&kept.text)
-            })
-            .max_by_key(|(_, kept)| kept.text.len())
+            .filter(|(_, kept)| kept.owner.shares_with(owner) && prompt.extends(&kept.held))
+            .max_by_key(|(_, kept)| kept.held.ids.len())
             .map(|(at, _)| at)?;
         self.slots.remove(at)
     }
 
     /// Keeps a state as the most recent one; returns those dropped beyond
-    /// [`Self::SLOTS`], least recently used first. A kept text the new one
+    /// [`Self::SLOTS`], least recently used first. A kept prompt the new one
     /// extends is stale (its conversation has moved on) and goes too.
     pub(crate) fn keep(&mut self, kept: Kept<S>) -> Vec<Kept<S>> {
         let mut dropped = Vec::new();
         let mut at = 0;
         while at < self.slots.len() {
-            if self.slots[at].owner.kind == kept.owner.kind && kept.text.starts_with(&self.slots[at].text) {
+            let old = &self.slots[at];
+            if old.owner.shares_with(&kept.owner) && (kept.held == old.held || kept.held.extends(&old.held)) {
                 dropped.extend(self.slots.remove(at));
             } else {
                 at += 1;
@@ -429,24 +455,16 @@ impl<S> KeptPrefixes<S> {
     }
 
     /// For a prompt that extends none of them: how far it agrees with a kept
-    /// text of its own conversation (bytes in common, the kept text's length).
-    /// A conversation whose prompt keeps differing from its kept text loses
+    /// one of its own conversation (tokens in common, the kept length).
+    /// A conversation whose prompt keeps differing from its kept one loses
     /// every resume, and this says where.
-    pub(crate) fn diverged(&self, owner: &PrefixOwner, prompt: &str) -> Option<(usize, usize)> {
+    pub(crate) fn diverged(&self, owner: &PrefixOwner, prompt: &PromptKey) -> Option<(usize, usize)> {
         self.slots
             .iter()
             .filter(|kept| kept.owner == *owner)
-            .map(|kept| (common_prefix(&kept.text, prompt), kept.text.len()))
+            .map(|kept| (kept.held.common(prompt), kept.held.ids.len()))
             .max()
     }
-}
-
-/// Bytes two texts have in common from the start, on a char boundary.
-pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
-    a.char_indices()
-        .zip(b.chars())
-        .find(|((_, x), y)| x != y)
-        .map_or(a.len().min(b.len()), |((at, _), _)| at)
 }
 
 fn parse_prefill_counts(stage: &str) -> Option<(f64, f64)> {
@@ -511,6 +529,10 @@ pub(crate) fn apply_chat_thinking_control(
 ) {
     if ChatFormat::for_model(&request.model) == ChatFormat::MistralV15 {
         request.temperature.get_or_insert(1.0);
+        return;
+    }
+    if ChatFormat::for_model(&request.model) == ChatFormat::Gemma4 {
+        // Its thinking is part of the turn format, not a line of instructions.
         return;
     }
     if !(request.domain.as_deref() == Some("chat")
@@ -770,6 +792,14 @@ pub fn clean_expansion(text: &str) -> String {
 }
 
 fn clean_expansion_for(format: ChatFormat, text: &str) -> String {
+    #[cfg(feature = "llm")]
+    if format == ChatFormat::Gemma4 {
+        // It reasons only when asked, in front of its answer. A tag anywhere
+        // else is part of what it wrote.
+        let thought = text.trim_start().strip_prefix("<think>").and_then(|text| text.split_once("</think>"));
+        let answer = thought.map_or(text, |(_, answer)| answer).trim();
+        return last_quoted_paragraph(answer).unwrap_or_else(|| strip_wrapping_quotes(answer));
+    }
     let (_, close) = format.think_tags();
     let after_think = text.rsplit(close).next().unwrap_or(text).trim();
     if text.contains(close) && !after_think.is_empty() {
@@ -925,6 +955,8 @@ fn expand_through(
             {
                 // The session refuses a token past its context before it
                 // writes it; the next job resets it. A request error.
+                AssetAiError::Params(e)
+            } else if e.starts_with(gemma4_chat::UNPAIRED) || e.starts_with(gemma4_chat::UNREADABLE_TOOLS) {
                 AssetAiError::Params(e)
             } else {
                 AssetAiError::Backend(format!("llm: {e}"))
@@ -1261,6 +1293,7 @@ fn llm_generate_streamed(
                 }],
                 match format {
                     ChatFormat::MistralV15 => format.generation_control(model_id, Some(crate::protocol::ReasoningEffort::Low)),
+                    ChatFormat::Gemma4 => format.generation_control(model_id, None),
                     ChatFormat::ChatMl => crate::protocol::think_prefill_for_expand(model_id),
                 },
             )
@@ -1401,13 +1434,26 @@ fn context_override(runtime: Option<u32>, configured: Option<&str>) -> Option<u3
         .filter(|n| *n > 0).map(|n| crate::llm_context::clamp(n, None)))
 }
 
+/// The KV precision a model of `format` loads with when `wanted` is asked for.
+pub(crate) fn kv_for(format: ChatFormat, wanted: crate::llm_context::KvPrecision) -> crate::llm_context::KvPrecision {
+    match format {
+        ChatFormat::ChatMl => wanted,
+        ChatFormat::MistralV15 | ChatFormat::Gemma4 => crate::llm_context::KvPrecision::F16,
+    }
+}
+
+/// The KV precision and lanes a model loads with: with its id, the key its
+/// memory is accounted under.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn load_key(model_id: &str) -> (crate::llm_context::KvPrecision, u32) {
+    (kv_for(ChatFormat::for_model(model_id), crate::llm_context::kv_wanted()), configured_lane_count().max(1) as u32)
+}
+
 #[cfg(feature = "llm")]
 pub(crate) fn current_fit_window(model_id: &str) -> Option<u32> {
     let explicit = explicit_context_override();
-    let load = llama_worker::LoadPlanConfig::snapshot().for_format(ChatFormat::for_model(model_id));
-    let Some(memory) = crate::gpu_yield::llm_memory_for(
-        model_id, load.kv.slug(), load.lanes,
-    ) else { return explicit };
+    let (kv, lanes) = load_key(model_id);
+    let Some(memory) = crate::gpu_yield::llm_memory_for(model_id, kv.slug(), lanes) else { return explicit };
     let gpu = crate::gpu::query_gpu();
     crate::gpu_yield::fit_context_detailed(&memory, gpu.vram_free_mb,
         crate::gpu_yield::effective_reserve_mb(gpu.unified), gpu.unified, explicit, crate::llm_context::MIN_CONTEXT)
@@ -1438,6 +1484,10 @@ pub(crate) fn drop_oldest_turn(prompt: &str) -> Option<String> {
         // Drop a complete exchange, including any tool calls and results.
         let next = history.find("</s>[INST]")? + "</s>".len();
         return Some([header, &history[next..]].concat());
+    }
+    #[cfg(feature = "llm")]
+    if prompt.starts_with("<|turn>") {
+        return gemma4_chat::drop_oldest_exchange(prompt);
     }
     const START: &str = "<|im_start|>";
     const END: &str = "<|im_end|>\n";
@@ -1828,7 +1878,7 @@ mod stall_tests {
 
 #[cfg(feature = "llm")]
 pub(crate) mod llama_worker {
-    use super::{DecodeStop, ExpandJob, ReplyBudget, TOO_LONG, finish_reply, overflow_message, plan_reply_budget};
+    use super::{DecodeStop, ExpandJob, ReplyBudget, finish_reply, overflow_message, plan_reply_budget};
     use crate::protocol::ChatFormat;
     use super::chat_measure::resident::{self, Geometry};
     use std::sync::Arc;
@@ -1848,10 +1898,10 @@ pub(crate) mod llama_worker {
             temperature: job.temperature.max(0.0),
             // The session applies NemoChonk's relative probability floor.
             top_p: match format {
-                ChatFormat::ChatMl => 0.95,
+                ChatFormat::ChatMl | ChatFormat::Gemma4 => 0.95,
                 ChatFormat::MistralV15 => 1.0,
             },
-            top_k: 0,
+            top_k: if format == ChatFormat::Gemma4 { 64 } else { 0 },
             seed: job.seed,
             presence_penalty,
             frequency_penalty,
@@ -1873,7 +1923,9 @@ pub(crate) mod llama_worker {
     impl ThinkCounter {
         fn new(format: ChatFormat, prompt: &str) -> Self {
             let tags = format.think_tags();
-            let inside = prompt.trim_end().ends_with(tags.0);
+            let prompt = prompt.trim_end();
+            let prompt = if format == ChatFormat::Gemma4 { prompt.strip_suffix("thought").unwrap_or(prompt) } else { prompt };
+            let inside = prompt.ends_with(tags.0);
             Self { tags, inside, matched: 0, start: 0, total: 0, think: 0 }
         }
 
@@ -1957,10 +2009,6 @@ pub(crate) mod llama_worker {
         }
     }
 
-    pub(crate) fn session_config(kv: crate::llm_context::KvPrecision, lanes: u32) -> LlamaSessionConfig {
-        session_config_with_prefill(kv, lanes, prefill_batch())
-    }
-
     /// Settings shared by planning, allocation, lane scheduling and accounting for one load.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct LoadPlanConfig {
@@ -1983,13 +2031,21 @@ pub(crate) mod llama_worker {
             )
         }
 
+        /// The configuration `model_id` loads with, before its file is open.
+        #[cfg_attr(not(feature = "server"), allow(dead_code))]
+        pub(crate) fn for_model(model_id: &str) -> Self {
+            Self::snapshot().for_format(ChatFormat::for_model(model_id))
+        }
+
         pub(super) fn for_format(self, format: ChatFormat) -> Self {
-            match format {
-                ChatFormat::ChatMl => self,
-                ChatFormat::MistralV15 => Self::new(
-                    crate::llm_context::KvPrecision::F16, self.lanes, self.session.prefill_batch_size,
-                ),
-            }
+            let batch = self.session.prefill_batch_size;
+            let batch = match format {
+                ChatFormat::ChatMl | ChatFormat::MistralV15 => batch,
+                // The mixture model takes a whole picture in one batch, and
+                // memory is planned from the batch size.
+                ChatFormat::Gemma4 => batch.max(PREFILL_BATCH_DEFAULT),
+            };
+            Self::new(super::kv_for(format, self.kv), self.lanes, batch)
         }
 
         pub(crate) fn for_context(self, max_context: u32) -> LlamaSessionConfig {
@@ -2060,6 +2116,22 @@ pub(crate) mod llama_worker {
         let nemo = single.for_format(ChatFormat::MistralV15);
         assert_eq!(nemo.kv, KvPrecision::F16);
         assert_eq!(nemo.session.attention_k_type, TensorType::F16);
+
+        // Planning before the load, and the load by architecture, agree.
+        llm_context::set_kv(&restore.dir, KvPrecision::Q8);
+        for (id, format, kv) in [
+            ("gemma-4-26b-a4b", ChatFormat::Gemma4, KvPrecision::F16),
+            ("nemochonk-nano-mxfp4", ChatFormat::MistralV15, KvPrecision::F16),
+            ("qwen3.8-27b", ChatFormat::ChatMl, KvPrecision::Q8),
+        ] {
+            let planned = LoadPlanConfig::for_model(id);
+            let loaded = LoadPlanConfig::snapshot().for_format(format);
+            assert_eq!(super::load_key(id), (kv, planned.lanes));
+            assert_eq!((planned.kv, loaded.kv), (kv, kv));
+            assert_eq!(format!("{:?}", planned.session), format!("{:?}", loaded.session));
+        }
+        let small = LoadPlanConfig::new(KvPrecision::Q8, 1, 64).for_format(ChatFormat::Gemma4);
+        assert_eq!(small.session.prefill_batch_size, PREFILL_BATCH_DEFAULT, "a picture fits one batch");
     }
 
     /// Say ONCE why a long conversation keeps prefilling cold.
@@ -2083,6 +2155,33 @@ pub(crate) mod llama_worker {
                  generated, and turns after the first become a delta."
             );
         });
+    }
+
+    /// Turns a job's conversation into the model's own turns, where only its
+    /// vocabulary can write them.
+    fn write_turns(format: ChatFormat, vocab: &makepad_ai_llm::LlamaVocab, job: &mut ExpandJob) -> Result<(), String> {
+        if format == ChatFormat::Gemma4 {
+            job.prompt_text = super::gemma4_chat::prompt_text(vocab, &job.prompt_text)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a job brings pictures, or its prompt has a place for one: without
+    /// its picture that would be read as text.
+    fn shows_pictures(format: ChatFormat, job: &ExpandJob) -> bool {
+        use crate::protocol::{split_chat_images, PromptPiece};
+        !job.images.is_empty()
+            || split_chat_images(format, &job.prompt_text).iter().any(|piece| matches!(piece, PromptPiece::Image(_)))
+    }
+
+    /// A reply so far, as the client reads it.
+    fn reply_text(
+        format: ChatFormat, vocab: &makepad_ai_llm::LlamaVocab, prompt: &str, ids: &[i32], done: bool,
+    ) -> Result<String, String> {
+        if format == ChatFormat::Gemma4 {
+            return super::gemma4_chat::reply_text(vocab, prompt, ids, done);
+        }
+        vocab.decode_tokens(ids).map_err(|e| format!("detokenize: {e:?}"))
     }
 
     /// One session, N conversations, jobs joining and leaving at chunk
@@ -2115,6 +2214,7 @@ pub(crate) mod llama_worker {
             /// in, which on a cold 34k-token prompt is 75 seconds after the
             /// question was asked.
             prompt_tokens: usize,
+            prompt: String,
             /// The slot this turn landed on, when the worker could tell.
             ///
             /// The scheduler picks the slot and there is no event for
@@ -2251,15 +2351,6 @@ pub(crate) mod llama_worker {
                 let Some(WorkerMsg::Expand(job, cancel, events)) = msg else {
                     break;
                 };
-                if !job.images.is_empty() {
-                    publish_room(&events, job_room(&job, &model_id, geometry, exec.session().vocab(), exec.session().max_context()));
-                    let _ = events.send(WorkerEvent::Done(Err(
-                        "pictures in chat need the single-lane worker on this node \
-                         (MAKEPAD_ASSET_AI_LLM_LANES=1)"
-                            .to_string(),
-                    )));
-                    continue;
-                }
                 arrivals.push((job, cancel, events));
             }
             // A turn is alone only if the box had nothing and this drain
@@ -2267,10 +2358,23 @@ pub(crate) mod llama_worker {
             // into slot 0 with an empty queue, which is precisely the
             // condition the executor tests for the session-native path.
             let _alone = was_idle && arrivals.len() == 1;
-            'arrival: for (job, cancel, events) in arrivals {
+            'arrival: for (mut job, cancel, events) in arrivals {
                 {
+                if let Err(err) = write_turns(format, exec.session().vocab(), &mut job) {
+                    let _ = events.send(WorkerEvent::Done(Err(err)));
+                    continue;
+                }
+                if shows_pictures(format, &job) {
+                    publish_room(&events, job_room(&job, format, &model_id, geometry, exec.session().vocab(), exec.session().max_context()));
+                    let _ = events.send(WorkerEvent::Done(Err(
+                        "pictures in chat need the single-lane worker on this node \
+                         (MAKEPAD_ASSET_AI_LLM_LANES=1)"
+                            .to_string(),
+                    )));
+                    continue;
+                }
                 let window = exec.session().max_context();
-                let mut room = job_room(&job, &model_id, geometry, exec.session().vocab(), window);
+                let mut room = job_room(&job, format, &model_id, geometry, exec.session().vocab(), window);
                 let tokenize = |text: &str| super::tokenize_run(exec.session().vocab(), text, true, true);
                 let mut tokens = match tokenize(&job.prompt_text) {
                     Ok(tokens) => tokens,
@@ -2367,6 +2471,9 @@ pub(crate) mod llama_worker {
                         streamed: String::new(),
                         budget: reply_budget,
                         prompt_tokens,
+                        // As it was asked: the client does not know which turns were dropped,
+                        // and both sides decide from the prompt whether the reply is markup.
+                        prompt: job.prompt_text.clone(),
                         lane: None,
                         phase: TurnPhase::Waiting,
                         ingested: 0,
@@ -2515,8 +2622,7 @@ pub(crate) mod llama_worker {
                         };
                         let result = stop.and_then(|reason| finish_reply(
                             lane.prompt_tokens, lane.token_ids.len(), lane.budget, exec.session().max_context(), reason,
-                        )).and_then(|()| exec.session().vocab().decode_tokens(&lane.token_ids)
-                            .map_err(|e| format!("detokenize: {e:?}")));
+                        )).and_then(|()| reply_text(format, exec.session().vocab(), &lane.prompt, &lane.token_ids, true));
                         // The final counts, once. The per-step updates stop at
                         // the last step, and a reply that ends in the same
                         // chunk its think block closed in would leave a client
@@ -2607,7 +2713,7 @@ pub(crate) mod llama_worker {
                 // Decode the WHOLE sequence: byte-level BPE can split a
                 // character across a chunk edge, so per-chunk decodes do not
                 // concatenate cleanly.
-                let Ok(decoded) = exec.session().vocab().decode_tokens(&lane.token_ids) else {
+                let Ok(decoded) = reply_text(format, exec.session().vocab(), &lane.prompt, &lane.token_ids, false) else {
                     continue;
                 };
                 let _ = lane.events.send(WorkerEvent::Serving(lane.counter.update()));
@@ -2769,7 +2875,7 @@ pub(crate) mod llama_worker {
                 .name("llm-expander".to_string())
                 .spawn(move || {
                     let _gone = gone_tx;
-                    let mut session = match LlamaSession::from_owned_model_with_progress(
+                    let session = match LlamaSession::from_owned_model_with_progress(
                         model,
                         config,
                         &mut |stage, frac| {
@@ -2798,21 +2904,31 @@ pub(crate) mod llama_worker {
                     if lanes > 1 {
                         run_lane_worker(session, config, model_id.clone(), &geometry, rx);
                     } else {
+                        let reader = crate::vision_backend::PictureReader::of(&session);
+                        let ready = super::gemma4_chat::EmptySession::of(&session).and_then(|empty| Ok((empty, reader?)));
+                        let (empty, reader) = match ready {
+                            Ok(ready) => ready,
+                            Err(err) => return eprintln!("[llm-worker] {err}"),
+                        };
+                        let mut session = LiveSession { session, empty };
                         let mut prefix = super::PrefixCache::default();
                         let mut kept = super::KeptPrefixes::default();
-                        let mut vision = ChatVision::new(mmproj, model_id.clone(), geometry);
+                        let mut vision = ChatVision::new(mmproj, model_id.clone(), geometry, reader);
                         if vision.load_at_start() {
                             if let Err(err) = vision.warm() {
                                 eprintln!("[llm-worker] vision tower at start: {err}");
                             }
                         }
-                        while let Ok(WorkerMsg::Expand(job, cancel, events)) = rx.recv() {
+                        while let Ok(WorkerMsg::Expand(mut job, cancel, events)) = rx.recv() {
+                            if let Err(err) = write_turns(format, session.vocab(), &mut job) {
+                                let _ = events.send(WorkerEvent::Done(Err(err)));
+                                continue;
+                            }
                             // A turn occupies its lane for its duration.
                             // Claimed survives the turn — the conversation's KV
                             // stays resident and its next turn comes back here.
                             crate::lane_advert::lane_entered();
-                            let tokens_before = session.token_count();
-                            let mut room = job_room(&job, &model_id, &vision.geometry, session.vocab(), session.max_context());
+                            let mut room = job_room(&job, format, &model_id, &vision.geometry, session.vocab(), session.max_context());
                             let result = run_expand(
                                 &mut session,
                                 &mut prefix,
@@ -2824,15 +2940,6 @@ pub(crate) mod llama_worker {
                                 &mut room,
                             );
                             publish_room(&events, room);
-                            // A job that failed or was cancelled after it
-                            // prefilled or decoded leaves the session past its
-                            // committed text: it no longer holds what the cache
-                            // says. One refused before it touched the session
-                            // (a prompt that can't fit, a picture it can't
-                            // take) leaves both as they were.
-                            if result.is_err() && session.token_count() != tokens_before {
-                                prefix.invalidate();
-                            }
                             crate::lane_advert::lane_left();
                             let _ = events.send(WorkerEvent::Done(result));
                         }
@@ -2990,11 +3097,12 @@ pub(crate) mod llama_worker {
     /// conversation re-prefilled after a miss does not encode them again.
     pub(super) struct ChatVision {
         mmproj: Option<PathBuf>,
+        reader: crate::vision_backend::PictureReader,
         geometry: Arc<Geometry>,
         grid_mismatch_reported: bool,
         /// The chat model, whose resident size the tower adds to.
         model_id: String,
-        tower: Option<makepad_ai_llm::VisionTower>,
+        tower: Option<crate::vision_backend::PictureTower>,
         encoded: Vec<(String, std::rc::Rc<EncodedImage>)>,
         /// The tower's device memory has been added to the model's figure.
         measured: bool,
@@ -3027,11 +3135,13 @@ pub(crate) mod llama_worker {
     }
 
     impl ChatVision {
-        pub(super) fn new(mmproj: Option<PathBuf>, model_id: String, geometry: Arc<Geometry>) -> Self {
+        pub(super) fn new(
+            mmproj: Option<PathBuf>, model_id: String, geometry: Arc<Geometry>, reader: crate::vision_backend::PictureReader,
+        ) -> Self {
             crate::control::set_vision(mmproj.is_some(), false);
             Self {
                 geometry,
-                mmproj, model_id, grid_mismatch_reported: false,
+                mmproj, reader, model_id, grid_mismatch_reported: false,
                 tower: None, encoded: Vec::new(), measured: false,
             }
         }
@@ -3040,7 +3150,7 @@ pub(crate) mod llama_worker {
             self.mmproj.as_ref().is_some_and(|path| path.is_file()) && vision_mode() == "start"
         }
 
-        pub(super) fn tower(&mut self) -> Result<&mut makepad_ai_llm::VisionTower, String> {
+        pub(super) fn tower(&mut self) -> Result<&mut crate::vision_backend::PictureTower, String> {
             if self.tower.is_none() {
                 let path = self
                     .mmproj
@@ -3051,11 +3161,8 @@ pub(crate) mod llama_worker {
                     return Err(format!("{} yet: it is being fetched for the first picture", crate::protocol::NO_PICTURES));
                 }
                 let started = std::time::Instant::now();
-                let mut tower = makepad_ai_llm::VisionTower::load(&path.to_string_lossy())
-                    .map_err(|e| format!("load vision tower: {e:?}"))?;
-                // One compiled grid at a time: on CUDA each holds its own
-                // device copy of the tower's weights.
-                tower.set_graph_cache_cap(1);
+                let mut tower = crate::vision_backend::PictureTower::load(path, Some(self.reader))?;
+                tower.keep_one_graph();
                 eprintln!(
                     "[llm-worker] vision tower resident on {} in {:.2}s ({}), pictures up to {} px",
                     tower.device_description(),
@@ -3063,7 +3170,7 @@ pub(crate) mod llama_worker {
                     path.display(),
                     self.geometry.image_px,
                 );
-                self.geometry.set(tower.config.clone());
+                self.geometry.set(tower.config());
                 self.tower = Some(tower);
                 crate::control::set_vision(true, true);
             }
@@ -3073,23 +3180,21 @@ pub(crate) mod llama_worker {
         /// Load the tower and compile its graph for a square picture of the
         /// configured size, so the first picture costs no load.
         pub(super) fn warm(&mut self) -> Result<(), String> {
-            let px = self.geometry.image_px;
             {
-                // A flat grey square, encoded through the same path a request takes.
-                let rgb = vec![128u8; px * px * 3];
+                // Flat grey, encoded through the same path a request takes.
                 let started = std::time::Instant::now();
                 let free_before = crate::residency::fresh_free_mb();
+                let px = self.geometry.image_px;
                 let tower = self.tower()?;
-                let prepared = makepad_ai_llm::preprocess_rgb8(&rgb, px, px, &tower.config)
-                    .map_err(|e| format!("preprocess: {e:?}"))?;
-                tower.encode(&prepared).map_err(|e| format!("encode: {e:?}"))?;
+                let (width, height) = tower.config().warm_size(px);
+                tower.encode(&vec![128u8; width * height * 3], width, height)?;
                 if let (Some(before), Some(after)) = (free_before, crate::residency::fresh_free_mb()) {
                     self.measured = true;
                     let base = crate::control::model_mb(&self.model_id).unwrap_or(0);
                     crate::control::set_model_mb(&self.model_id, Some(base + before.saturating_sub(after)));
                 }
                 eprintln!(
-                    "[llm-worker] vision tower warmed at {px} px in {:.2}s",
+                    "[llm-worker] vision tower warmed at {width}x{height} in {:.2}s",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -3111,17 +3216,15 @@ pub(crate) mod llama_worker {
             let started = std::time::Instant::now();
             let (rgb, width, height) = crate::vision_backend::decode_image_rgb8(&image.bytes)
                 .map_err(|e| format!("{e}"))?;
-            let (rgb, width, height) =
-                crate::vision_backend::downscale_to_fit(&rgb, width, height, self.geometry.image_px);
             // The tower's device copy is made at its first encode (the
             // compiled graph holds it): that is where its memory shows.
             let free_before = if self.measured { None } else { crate::residency::fresh_free_mb() };
+            let px = self.geometry.image_px;
             let tower = self.tower()?;
-            let prepared = makepad_ai_llm::preprocess_rgb8(&rgb, width, height, &tower.config)
-                .map_err(|e| format!("preprocess picture: {e:?}"))?;
-            let embeddings = tower
-                .encode(&prepared)
-                .map_err(|e| format!("encode picture: {e:?}"))?;
+            let (fit_w, fit_h) = tower.config().fitted_size(width, height, px);
+            let (rgb, width, height) =
+                crate::vision_backend::downscale_to_fit(&rgb, width, height, fit_w.max(fit_h));
+            let (embeddings, tokens_w, tokens_h) = tower.encode(&rgb, width, height)?;
             if let (Some(before), Some(after)) = (free_before, crate::residency::fresh_free_mb()) {
                 self.measured = true;
                 let base = crate::control::model_mb(&self.model_id).unwrap_or(0);
@@ -3129,8 +3232,8 @@ pub(crate) mod llama_worker {
             }
             let encoded = std::rc::Rc::new(EncodedImage {
                 embeddings,
-                tokens_w: prepared.tokens_w(),
-                tokens_h: prepared.tokens_h(),
+                tokens_w,
+                tokens_h,
             });
             eprintln!(
                 "[llm-worker] picture {}: {width}x{height} -> {} tokens in {:.2}s",
@@ -3172,28 +3275,72 @@ pub(crate) mod llama_worker {
     }
 
     enum MeasuredSeg<'a> {
-        Ready(PromptSeg),
+        Tokens(Vec<i32>),
+        /// A picture and its grid, when the tower's geometry is known.
         Picture(&'a crate::backend::ChatImage, (usize, usize)),
+        Encoded(&'a crate::backend::ChatImage, std::rc::Rc<EncodedImage>),
+    }
+
+    impl MeasuredSeg<'_> {
+        fn len(&self) -> usize {
+            match self {
+                Self::Tokens(tokens) => tokens.len(),
+                Self::Picture(_, (w, h)) => w * h,
+                Self::Encoded(_, image) => image.tokens_w * image.tokens_h,
+            }
+        }
+    }
+
+    fn prompt_key(segs: &[MeasuredSeg]) -> super::PromptKey {
+        let mut key = super::PromptKey::default();
+        for seg in segs {
+            match seg {
+                MeasuredSeg::Tokens(tokens) => key.ids.extend_from_slice(tokens),
+                MeasuredSeg::Picture(image, _) | MeasuredSeg::Encoded(image, _) => {
+                    key.ids.push(super::PromptKey::PICTURE);
+                    key.pictures.push(image.key.clone());
+                }
+            }
+        }
+        key
+    }
+
+    /// Drops the first `held` tokens and pictures, which the KV has.
+    fn skip_held(segs: &mut Vec<MeasuredSeg>, mut held: usize) {
+        segs.retain_mut(|seg| match seg {
+            MeasuredSeg::Tokens(tokens) => {
+                let known = held.min(tokens.len());
+                tokens.drain(..known);
+                held -= known;
+                !tokens.is_empty()
+            }
+            MeasuredSeg::Picture(..) | MeasuredSeg::Encoded(..) => {
+                let known = held > 0;
+                held -= usize::from(known);
+                !known
+            }
+        });
     }
 
     /// Keep the tokenized runs for prefill. A picture with known geometry
     /// needs only its header here, even if its marker appears several times.
     fn measure_prompt<'a>(
         vision: &mut ChatVision,
+        format: ChatFormat,
         text: &str,
         images: &'a [crate::backend::ChatImage],
         events: &mpsc::Sender<WorkerEvent>,
         mut tokenize: impl FnMut(&str, bool, bool) -> Result<Vec<i32>, String>,
     ) -> Result<Vec<MeasuredSeg<'a>>, String> {
         use crate::protocol::PromptPiece;
-        let pieces = crate::protocol::split_chat_images(text);
+        let pieces = crate::protocol::split_chat_images(format, text);
         let last = pieces.len().saturating_sub(1);
         let mut segs = Vec::with_capacity(pieces.len());
         for (index, piece) in pieces.into_iter().enumerate() {
             match piece {
                 PromptPiece::Text(text) => {
                     let tokens = tokenize(text, index == 0, index == last)?;
-                    segs.push(MeasuredSeg::Ready(PromptSeg::Tokens(tokens)));
+                    segs.push(MeasuredSeg::Tokens(tokens));
                 }
                 PromptPiece::Image(key) => {
                     let image = images.iter().find(|image| image.key == key).ok_or_else(|| {
@@ -3205,10 +3352,10 @@ pub(crate) mod llama_worker {
                     segs.push(if let Some(config) = vision.geometry.read()? {
                         let (w, h) = crate::vision_backend::image_dimensions(&image.bytes)
                             .map_err(|e| e.to_string())?;
-                        MeasuredSeg::Picture(image, vision.geometry.fitted_grid(config, w, h))
+                        MeasuredSeg::Picture(image, vision.geometry.fitted_grid(config, w, h)?)
                     } else {
                         // No header yet. Keep the original encode path and its refusal.
-                        MeasuredSeg::Ready(PromptSeg::Image(vision.encode(image, events)?))
+                        MeasuredSeg::Encoded(image, vision.encode(image, events)?)
                     });
                 }
             }
@@ -3220,6 +3367,7 @@ pub(crate) mod llama_worker {
     // tower or undeliverable picture leaves its count unknown, even on error.
     fn job_room(
         job: &ExpandJob,
+        format: ChatFormat,
         model: &str,
         geometry: &Geometry,
         vocab: &makepad_ai_llm::LlamaVocab,
@@ -3228,7 +3376,7 @@ pub(crate) mod llama_worker {
         if job.kind != "chat" {
             return None;
         }
-        let pictures = crate::protocol::split_chat_images(&job.prompt_text)
+        let pictures = crate::protocol::split_chat_images(format, &job.prompt_text)
             .into_iter()
             .filter_map(|piece| {
                 let crate::protocol::PromptPiece::Image(key) = piece else {
@@ -3268,17 +3416,15 @@ pub(crate) mod llama_worker {
         budget: u32,
         room: &mut Option<crate::protocol::ChatMeasure>,
     ) -> Result<Vec<PromptSeg>, String> {
-        let count: usize = measured.iter().map(|seg| match seg {
-            MeasuredSeg::Ready(seg) => seg.len(),
-            MeasuredSeg::Picture(_, (w, h)) => w * h,
-        }).sum();
+        let count: usize = measured.iter().map(MeasuredSeg::len).sum();
         record_count(room, occupied + count);
         check_fits(occupied + count, budget, window)?;
 
         let mut ready = Vec::with_capacity(measured.len());
         for seg in measured {
             ready.push(match seg {
-                MeasuredSeg::Ready(seg) => seg,
+                MeasuredSeg::Tokens(tokens) => PromptSeg::Tokens(tokens),
+                MeasuredSeg::Encoded(_, encoded) => PromptSeg::Image(encoded),
                 MeasuredSeg::Picture(image, grid) => {
                     let encoded = vision.encode(image, events)?;
                     if grid != (encoded.tokens_w, encoded.tokens_h) {
@@ -3307,25 +3453,89 @@ pub(crate) mod llama_worker {
         Ok(ready)
     }
 
-    fn prepare_prompt(
-        session: &LlamaSession,
-        vision: &mut ChatVision,
-        text: &str,
-        add_special: bool,
-        job: &ExpandJob,
-        events: &mpsc::Sender<WorkerEvent>,
-        available: usize,
-        room: &mut Option<crate::protocol::ChatMeasure>,
-    ) -> Result<Vec<PromptSeg>, String> {
-        let measured = measure_prompt(vision, text, &job.images, events, |text, first, last| {
-            super::tokenize_run(session.vocab(), text, add_special && first, last)
-        })?;
-        let occupied = session.max_context() - available;
-        encode_if_fits(measured, vision, events, session.max_context(), occupied, job.max_tokens, room)
+    /// What a turn needs of the session. Tests run turns on one without a model.
+    trait TurnSession {
+        type State;
+        fn vocab(&self) -> &makepad_ai_llm::LlamaVocab;
+        fn format(&self) -> ChatFormat;
+        fn max_context(&self) -> usize;
+        fn prefill_batch(&self) -> usize;
+        /// Every position the session holds; a picture takes one per soft token.
+        fn token_ids(&self) -> &[i32];
+        fn clear(&mut self) -> makepad_ai_llm::Result<()>;
+        fn save(&self) -> makepad_ai_llm::Result<Self::State>;
+        fn restore(&mut self, state: &Self::State) -> makepad_ai_llm::Result<()>;
+        /// The tokens and the host bytes a saved state holds.
+        fn state_size(state: &Self::State) -> (usize, usize);
+        fn append_tokens(&mut self, tokens: &[i32]) -> makepad_ai_llm::Result<()>;
+        fn append_picture(&mut self, image: &EncodedImage) -> makepad_ai_llm::Result<()>;
+        fn generate(
+            &mut self, max_new: usize, sampling: LlamaSamplingParams, sampler: &mut LlamaSamplerState,
+        ) -> makepad_ai_llm::Result<(Vec<i32>, LlamaStopReason)>;
+    }
+
+    struct LiveSession {
+        session: LlamaSession,
+        empty: super::gemma4_chat::EmptySession,
+    }
+
+    impl TurnSession for LiveSession {
+        type State = makepad_ai_llm::LlamaSessionState;
+
+        fn vocab(&self) -> &makepad_ai_llm::LlamaVocab {
+            self.session.vocab()
+        }
+
+        fn format(&self) -> ChatFormat {
+            ChatFormat::for_architecture(&self.session.model().architecture)
+        }
+
+        fn max_context(&self) -> usize {
+            self.session.max_context()
+        }
+
+        fn prefill_batch(&self) -> usize {
+            self.session.config().prefill_batch_size.max(1)
+        }
+
+        fn token_ids(&self) -> &[i32] {
+            self.session.token_ids()
+        }
+
+        fn clear(&mut self) -> makepad_ai_llm::Result<()> {
+            self.empty.restore(&mut self.session)
+        }
+
+        fn save(&self) -> makepad_ai_llm::Result<Self::State> {
+            self.session.save_state()
+        }
+
+        fn restore(&mut self, state: &Self::State) -> makepad_ai_llm::Result<()> {
+            self.session.restore_state(state)
+        }
+
+        fn state_size(state: &Self::State) -> (usize, usize) {
+            (state.token_count(), state.state_bytes())
+        }
+
+        fn append_tokens(&mut self, tokens: &[i32]) -> makepad_ai_llm::Result<()> {
+            self.session.append_tokens(tokens)
+        }
+
+        fn append_picture(&mut self, image: &EncodedImage) -> makepad_ai_llm::Result<()> {
+            self.session.append_image_embeddings(&image.embeddings, image.tokens_w, image.tokens_h)
+        }
+
+        fn generate(
+            &mut self, max_new: usize, sampling: LlamaSamplingParams, sampler: &mut LlamaSamplerState,
+        ) -> makepad_ai_llm::Result<(Vec<i32>, LlamaStopReason)> {
+            let generated = self.session.continue_sampled_with(max_new, sampling, sampler)?;
+            Ok((generated.token_ids, generated.stop_reason))
+        }
     }
 
     fn append_prompt(
-        session: &mut LlamaSession,
+        session: &mut impl TurnSession,
         segs: &[PromptSeg],
         cancel: &CancelToken,
         progress: &mut dyn FnMut(usize, usize),
@@ -3338,7 +3548,7 @@ pub(crate) mod llama_worker {
                     // The session's progress callback cannot return an error.
                     // Submit its normal batch size so a paused cancellation
                     // can stop before the next chunk enters the session.
-                    let batch = session.config().prefill_batch_size.max(1);
+                    let batch = session.prefill_batch();
                     progress(done, total);
                     for chunk in tokens.chunks(batch) {
                         cancel.yield_if_preempted().map_err(|e| e.to_string())?;
@@ -3350,7 +3560,7 @@ pub(crate) mod llama_worker {
                 PromptSeg::Image(image) => {
                     cancel.yield_if_preempted().map_err(|e| e.to_string())?;
                     session
-                        .append_image_embeddings(&image.embeddings, image.tokens_w, image.tokens_h)
+                        .append_picture(image)
                         .map_err(|e| format!("picture: {e:?}"))?;
                     done += image.tokens_w * image.tokens_h;
                     progress(done, total);
@@ -3366,6 +3576,9 @@ pub(crate) mod llama_worker {
     #[cfg(test)]
     mod overflow_tests {
         use super::*;
+
+        const QWEN: crate::vision_backend::PictureReader =
+            crate::vision_backend::PictureReader { gemma4: false, width: 16 };
 
         #[test]
         fn nemochonk_uses_mistral_sampling_and_think_counts_across_chunk_edges() {
@@ -3449,11 +3662,11 @@ pub(crate) mod llama_worker {
             prompt.push_str(&chat_image_marker(&images[0].key));
             grids.push(grids[0]);
             let (events, stages) = mpsc::channel();
-            let mut vision = ChatVision::new(None, String::new(), Arc::new(Geometry::new(None, px, 1)));
-            vision.geometry.set(config);
+            let mut vision = ChatVision::new(None, String::new(), Arc::new(Geometry::new(None, px, 1)), QWEN);
+            vision.geometry.set(crate::vision_backend::PictureConfig::Qwen(config));
             // One token per text run in this fixture. The real request uses its session vocab.
             let measure = |vision: &mut ChatVision| {
-                measure_prompt(vision, &prompt, &images, &events, |_, _, _| Ok(vec![1]))
+                measure_prompt(vision, ChatFormat::ChatMl, &prompt, &images, &events, |_, _, _| Ok(vec![1]))
                     .expect("measuring all markers must work without weights")
             };
             let plan = measure(&mut vision);
@@ -3525,7 +3738,7 @@ pub(crate) mod llama_worker {
 
         #[test]
         fn a_warm_chat_prefills_every_token_in_the_resident_measure() {
-            use super::super::{tokenize_run, PrefixCache, PrefixOutcome};
+            use super::super::{tokenize_run, PrefixCache, PrefixOutcome, PrefixOwner, PromptKey};
             use crate::protocol::{ChatRoomRequest, ChatRoomRow, CHAT_COMMIT_SUFFIX};
 
             let model = "warm-prefix-test";
@@ -3557,39 +3770,260 @@ pub(crate) mod llama_worker {
             let measured = super::super::chat_measure::measure(request)
                 .expect("the resident model must measure turn two");
 
+            let tokens = |text: &str| tokenize_run(&vocab, text, true, true).unwrap();
+            let key = |ids: Vec<i32>| PromptKey { ids, pictures: Vec::new() };
+            let mut held = tokens(&first);
+            held.extend(tokenize_run(&vocab, reply, false, false).unwrap());
+            let owner = PrefixOwner::new("chat", "", &first);
             let mut cache = PrefixCache::default();
-            let (_, owner) = cache.classify("chat", &first);
-            cache.finish_turn(&owner, &first, reply);
+            cache.commit(&owner, key(held.clone()));
+            let whole = tokens(&second);
             assert_eq!(
-                cache.classify("chat", &second).0,
+                cache.classify(&owner, &key(whole.clone())),
                 PrefixOutcome::Hit,
                 "an echoed reply must reuse the first turn"
             );
-            let delta = cache
-                .warm_delta(&second)
-                .expect("turn two must leave a delta after the committed reply");
-            let mut warm = tokenize_run(&vocab, &first, true, true).unwrap();
-            warm.extend(tokenize_run(&vocab, reply, false, false).unwrap());
-            warm.extend(tokenize_run(&vocab, delta, false, true).unwrap());
             assert_eq!(
-                Some(warm.len() as u64),
+                Some(whole.len() as u64),
                 measured.prompt_tokens,
                 "the warm KV must contain every token charged by the resident measure"
             );
-            assert_eq!(
-                warm,
-                tokenize_run(&vocab, &second, true, true).unwrap(),
-                "warm and cold prefills must put identical fixture tokens in the KV"
-            );
-            assert_eq!(
-                cache.committed(),
-                format!("{first}{reply}"),
-                "the committed text must end with the last generated byte"
-            );
+            let mut delta = vec![MeasuredSeg::Tokens(whole.clone())];
+            skip_held(&mut delta, held.len());
+            let [MeasuredSeg::Tokens(delta)] = &delta[..] else { panic!("one run of text is left") };
+            assert_eq!([held, delta.clone()].concat(), whole, "warm and cold prefills must put the same tokens in the KV");
             assert!(
-                delta.starts_with(CHAT_COMMIT_SUFFIX),
-                "the next prefill must supply the assistant's end-of-turn marker and newline"
+                vocab.decode_tokens(delta).unwrap().starts_with(CHAT_COMMIT_SUFFIX.trim_end()),
+                "the next prefill must supply the assistant's end-of-turn marker"
             );
+        }
+
+        /// A session that remembers what it was fed, and answers from a script.
+        struct FakeSession {
+            vocab: Arc<makepad_ai_llm::LlamaVocab>,
+            ids: Vec<i32>,
+            /// What each position stands for: a token, or a picture's embedding.
+            fed: Vec<i64>,
+            replies: std::collections::VecDeque<Vec<i32>>,
+            /// Raised once the session holds this many positions.
+            cancel_at: Option<(usize, CancelToken)>,
+            appended: usize,
+        }
+
+        impl FakeSession {
+            fn new() -> Self {
+                Self {
+                    vocab: super::super::gemma4_chat::tests::vocab(true),
+                    ids: Vec::new(), fed: Vec::new(), replies: Default::default(), cancel_at: None, appended: 0,
+                }
+            }
+
+            fn fed(&mut self, ids: &[i32], fed: impl Iterator<Item = i64>) {
+                self.ids.extend_from_slice(ids);
+                self.fed.extend(fed.take(ids.len()));
+                self.appended += ids.len();
+                if let Some((_, cancel)) = self.cancel_at.as_ref().filter(|(at, _)| self.ids.len() >= *at) {
+                    cancel.cancel();
+                }
+            }
+        }
+
+        impl TurnSession for FakeSession {
+            type State = (Vec<i32>, Vec<i64>);
+            fn vocab(&self) -> &makepad_ai_llm::LlamaVocab { &self.vocab }
+            fn format(&self) -> ChatFormat { ChatFormat::Gemma4 }
+            fn max_context(&self) -> usize { 4096 }
+            fn prefill_batch(&self) -> usize { 64 }
+            fn token_ids(&self) -> &[i32] { &self.ids }
+            fn clear(&mut self) -> makepad_ai_llm::Result<()> { self.restore(&Default::default()) }
+            fn save(&self) -> makepad_ai_llm::Result<Self::State> { Ok((self.ids.clone(), self.fed.clone())) }
+            fn restore(&mut self, state: &Self::State) -> makepad_ai_llm::Result<()> {
+                (self.ids, self.fed) = state.clone();
+                Ok(())
+            }
+            fn state_size(state: &Self::State) -> (usize, usize) { (state.0.len(), state.0.len()) }
+            fn append_tokens(&mut self, tokens: &[i32]) -> makepad_ai_llm::Result<()> {
+                self.fed(tokens, tokens.iter().map(|&id| id as i64));
+                Ok(())
+            }
+            fn append_picture(&mut self, image: &EncodedImage) -> makepad_ai_llm::Result<()> {
+                let picture = -1 - image.embeddings[0] as i64;
+                self.fed(&vec![0; image.tokens_w * image.tokens_h], std::iter::repeat(picture));
+                Ok(())
+            }
+            fn generate(
+                &mut self, _: usize, _: LlamaSamplingParams, _: &mut LlamaSamplerState,
+            ) -> makepad_ai_llm::Result<(Vec<i32>, LlamaStopReason)> {
+                let reply = self.replies.pop_front().unwrap_or_default();
+                self.append_tokens(&reply)?;
+                Ok((reply, LlamaStopReason::EndOfSequence))
+            }
+        }
+
+        /// One worker's state, with pictures 0.. already encoded on one grid.
+        struct Turns {
+            session: FakeSession,
+            prefix: super::super::PrefixCache,
+            kept: super::super::KeptPrefixes<(Vec<i32>, Vec<i64>)>,
+            vision: ChatVision,
+        }
+
+        fn picture(n: usize) -> crate::backend::ChatImage {
+            crate::backend::ChatImage { key: format!("{n:016x}"), bytes: Arc::new(Vec::new()) }
+        }
+
+        impl Turns {
+            fn new() -> Self {
+                let reader = crate::vision_backend::PictureReader { gemma4: true, width: 1 };
+                let mut vision = ChatVision::new(None, String::new(), Arc::new(Geometry::new(None, 768, 1)), reader);
+                for n in 0..3 {
+                    let encoded = EncodedImage { embeddings: vec![n as f32], tokens_w: 2, tokens_h: 2 };
+                    vision.encoded.push((picture(n).key, std::rc::Rc::new(encoded)));
+                }
+                Self { session: FakeSession::new(), prefix: Default::default(), kept: Default::default(), vision }
+            }
+
+            fn turn(&mut self, session: &str, prompt: &str, pictures: &[usize], reply: &[i32]) -> Result<String, String> {
+                let cancel = self.session.cancel_at.as_ref().map_or_else(CancelToken::new, |(_, cancel)| cancel.clone());
+                self.session.replies = [reply.to_vec()].into();
+                self.session.appended = 0;
+                let job = ExpandJob {
+                    prompt_text: prompt.into(), tail_text: String::new(), max_tokens: 64, temperature: 0.0, seed: 1,
+                    kind: "chat".into(), session: session.into(), images: pictures.iter().map(|&n| picture(n)).collect(),
+                };
+                let (events, _updates) = mpsc::channel();
+                run_expand(
+                    &mut self.session, &mut self.prefix, &mut self.kept, &mut self.vision, &job, &cancel, &events, &mut None,
+                )
+            }
+
+            /// Runs a turn and checks that the session then holds what a new
+            /// one would. Returns how many positions the turn put in.
+            fn same_as_cold(&mut self, session: &str, prompt: &str, pictures: &[usize], reply: &[i32]) -> usize {
+                let answer = self.turn(session, prompt, pictures, reply).unwrap();
+                let mut cold = Turns::new();
+                assert_eq!(cold.turn(session, prompt, pictures, reply).unwrap(), answer);
+                assert_eq!(self.session.fed, cold.session.fed, "stale KV after {prompt:?}");
+                self.session.appended
+            }
+
+            fn text(&self, text: &str) -> Vec<i32> {
+                self.session.vocab.tokenize(text, false, false).unwrap()
+            }
+        }
+
+        const SHOWN: [&str; 2] =
+            ["<|turn>user\n<|image><|image|>0000000000000000<image|>?", "<|turn>user\n<|image><|image|>0000000000000001<image|>?"];
+
+        #[test]
+        fn a_cancelled_turn_of_equal_length_leaves_nothing_to_continue() {
+            let mut turns = Turns::new();
+            let ok = turns.text("ok");
+            turns.turn("a", "<|turn>user\nfirst", &[], &ok).unwrap();
+            let a = turns.session.ids.len();
+            // B leaves as many tokens as A's cancelled turn will.
+            let abandoned = "<|turn>user\nfirstok<turn|>\nabandoned";
+            let whole = turns.session.vocab.tokenize(abandoned, true, true).unwrap().len();
+            let b = turns.session.vocab.tokenize("<|turn>user\n", true, true).unwrap().len() + ok.len();
+            turns.turn("b", &format!("<|turn>user\n{}", "z".repeat(whole - b)), &[], &ok).unwrap();
+            assert_eq!(turns.session.ids.len(), whole);
+
+            turns.session.cancel_at = Some((whole, CancelToken::new()));
+            assert_eq!(turns.turn("a", abandoned, &[], &ok).unwrap_err(), "cancelled");
+            assert_eq!(turns.session.appended, whole - a, "A continued its kept state");
+            assert_eq!(turns.session.ids.len(), whole, "the token count does not tell");
+            turns.session.cancel_at = None;
+            assert!(turns.prefix.live().is_none());
+            turns.same_as_cold("a", "<|turn>user\nfirstok<turn|>\nwanted, and longer", &[], &ok);
+
+            // The same for a live state, and for a turn that fails while it answers.
+            turns.session.cancel_at = Some((0, CancelToken::new()));
+            let next = "<|turn>user\nfirstok<turn|>\nwanted, and longerok<turn|>\n";
+            assert!(turns.turn("a", &format!("{next}no"), &[], &ok).is_err());
+            turns.session.cancel_at = None;
+            turns.same_as_cold("a", &format!("{next}yes"), &[], &ok);
+        }
+
+        #[test]
+        fn a_turn_stopped_in_its_last_tokens_is_not_kept() {
+            let mut turns = Turns::new();
+            let ok = turns.text("ok");
+            let (first, second) = ("<|turn>user\nfirst", "<|turn>user\nfirstok<turn|>\nmore");
+            let asked = turns.session.vocab.tokenize(first, true, true).unwrap().len();
+            // The stop comes while the session writes the reply that ends the turn.
+            turns.session.cancel_at = Some((asked + 1, CancelToken::new()));
+            assert_eq!(turns.turn("a", first, &[], &ok).unwrap_err(), "cancelled");
+            assert_eq!(turns.session.ids.len(), asked + ok.len(), "the reply was complete");
+            turns.session.cancel_at = None;
+            assert!(turns.prefix.live().is_none());
+            assert_eq!(turns.same_as_cold("a", second, &[], &ok), turns.session.ids.len(), "the stopped turn was continued");
+        }
+
+        #[test]
+        fn more_than_one_lane_refuses_a_picture_in_the_prompt_alone() {
+            let job = |prompt: &str, images| ExpandJob {
+                prompt_text: prompt.into(), tail_text: String::new(), max_tokens: 64, temperature: 0.0, seed: 1,
+                kind: "chat".into(), session: String::new(), images,
+            };
+            let qwen = crate::protocol::chat_image_marker(&picture(0).key);
+            assert!(shows_pictures(ChatFormat::Gemma4, &job(SHOWN[0], Vec::new())));
+            assert!(shows_pictures(ChatFormat::ChatMl, &job(&qwen, Vec::new())));
+            assert!(shows_pictures(ChatFormat::ChatMl, &job("look", vec![picture(0)])));
+            // Another model's marker is text.
+            assert!(!shows_pictures(ChatFormat::ChatMl, &job(SHOWN[0], Vec::new())));
+            assert!(!shows_pictures(ChatFormat::Gemma4, &job(&qwen, Vec::new())));
+        }
+
+        #[test]
+        fn only_the_same_tokens_and_the_same_chat_continue_a_kv() {
+            let mut turns = Turns::new();
+            let [a, b, ab] = ["a", "b", "ab"].map(|piece| turns.session.vocab.token_id(piece).unwrap());
+            let (first, second) = ("<|turn>user\ngo", "<|turn>user\ngoab<turn|>\nmore");
+            // The reply reads "ab" either way; only one is how the prompt is cut.
+            turns.turn("s", first, &[], &[a, b]).unwrap();
+            let whole = turns.same_as_cold("s", second, &[], &[]);
+            assert_eq!(whole, turns.session.ids.len(), "another cut of the same text was reused");
+            let mut turns = Turns::new();
+            turns.turn("s", first, &[], &[ab]).unwrap();
+            assert!(turns.same_as_cold("s", second, &[], &[]) < whole, "the same tokens were read again");
+
+            // Two chats that open alike never share a state, live or kept.
+            let mut turns = Turns::new();
+            turns.turn("s", first, &[], &[ab]).unwrap();
+            assert_eq!(turns.same_as_cold("t", second, &[], &[]), whole);
+            assert_eq!(turns.kept.len(), 1);
+            assert_eq!(turns.same_as_cold("u", second, &[], &[]), whole, "a kept state crossed chats");
+            assert!(turns.same_as_cold("s", second, &[], &[]) < whole, "its own chat resumes it");
+
+            // Long to short: nothing of the longer conversation stays.
+            turns.same_as_cold("s", &format!("{second}{}", "z".repeat(200)), &[], &[ab]);
+            turns.same_as_cold("s", first, &[], &[ab]);
+        }
+
+        #[test]
+        fn pictures_are_part_of_what_a_kv_holds() {
+            let mut turns = Turns::new();
+            let ok = turns.text("ok");
+            // Two pictures of one size leave the same token ids.
+            for shown in [0, 1, 0, 1] {
+                let next = |picture: usize| format!("{}ok<turn|>\nand now?", SHOWN[picture]);
+                turns.same_as_cold("s", SHOWN[shown], &[shown], &ok);
+                let appended = turns.same_as_cold("s", &next(1 - shown), &[1 - shown], &ok);
+                assert_eq!(appended, turns.session.ids.len(), "the other picture's KV was reused");
+                turns.same_as_cold("s", SHOWN[shown], &[shown], &ok);
+                let appended = turns.same_as_cold("s", &next(shown), &[shown], &ok);
+                assert!(appended < turns.session.ids.len(), "the picture's own chat stays warm");
+            }
+
+            // A warm prompt must carry its earlier pictures, and one that does
+            // not leaves the state as it was.
+            turns.turn("s", SHOWN[0], &[0], &ok).unwrap();
+            let next = format!("{}ok<turn|>\nand now?", SHOWN[0]);
+            let before = turns.session.fed.clone();
+            let refused = turns.turn("s", &next, &[], &ok).unwrap_err();
+            assert!(refused.contains("does not") && refused.contains("0000000000000000"), "{refused}");
+            assert_eq!(turns.session.fed, before);
+            assert!(turns.same_as_cold("s", &next, &[0], &ok) < turns.session.ids.len());
         }
 
         #[test]
@@ -3603,7 +4037,7 @@ pub(crate) mod llama_worker {
             let model = "room-test-qwen3.8";
             let vocab = test_vocab(model);
             let geometry = Arc::new(Geometry::new(None, 768, 1));
-            geometry.set(makepad_ai_llm::VisionConfig {
+            geometry.set(crate::vision_backend::PictureConfig::Qwen(makepad_ai_llm::VisionConfig {
                 image_size: 768,
                 patch_size: 16,
                 n_merge: 2,
@@ -3617,7 +4051,7 @@ pub(crate) mod llama_worker {
                 n_heads: 1,
                 proj_dim: 16,
                 eps: 1e-6,
-            });
+            }));
             let registration = resident::publish(model.into(), vocab.clone(), geometry.clone());
             let bytes = crate::testpattern::encode_png_rgb8(&[0; 3], 1, 1).expect("one pixel must encode");
             let b64 = makepad_network::digest::base64_encode(&bytes);
@@ -3650,16 +4084,17 @@ pub(crate) mod llama_worker {
                         entered.send(()).unwrap();
                         let exact_window: usize =
                             gate.recv().expect("the room thread must complete while generation waits");
-                        let mut vision = ChatVision::new(None, model.into(), geometry.clone());
+                        let mut vision = ChatVision::new(None, model.into(), geometry.clone(), QWEN);
                         vision.encoded.push((
                             key.clone(),
                             std::rc::Rc::new(EncodedImage { embeddings: Vec::new(), tokens_w: 1, tokens_h: 1 }),
                         ));
                         let (events, updates) = mpsc::channel();
                         for window in [exact_window, exact_window - 1] {
-                            let mut room = job_room(job, model, &geometry, &vocab, window);
+                            let mut room = job_room(job, ChatFormat::ChatMl, model, &geometry, &vocab, window);
                             let plan = measure_prompt(
                                 &mut vision,
+                                ChatFormat::ChatMl,
                                 &job.prompt_text,
                                 &job.images,
                                 &events,
@@ -3823,22 +4258,22 @@ pub(crate) mod llama_worker {
         fn the_refusal_names_the_counts_and_marks_itself() {
             assert_eq!(super::overflow_message(1000, 128, 2048), None);
             let message = super::overflow_message(85827, 128, 65536).unwrap();
-            assert!(message.starts_with(super::TOO_LONG));
+            assert!(message.starts_with(super::super::TOO_LONG));
             assert!(message.contains("85827") && message.contains("65536"), "{message}");
         }
     }
 
     /// Refuses a prompt the session cannot hold (with room to answer),
-    /// naming the counts. Called before anything touches the session.
+    /// naming the counts. Called before a turn changes the session.
     fn check_fits(prompt: usize, budget: u32, available: usize) -> Result<(), String> {
         overflow_message(prompt, super::answer_reserve(budget), available)
             .map_or(Ok(()), Err)
     }
 
-    fn run_expand(
-        session: &mut LlamaSession,
+    fn run_expand<S: TurnSession>(
+        session: &mut S,
         prefix: &mut super::PrefixCache,
-        kept: &mut super::KeptPrefixes<makepad_ai_llm::LlamaSessionState>,
+        kept: &mut super::KeptPrefixes<S::State>,
         vision: &mut ChatVision,
         job: &ExpandJob,
         cancel: &CancelToken,
@@ -3847,18 +4282,28 @@ pub(crate) mod llama_worker {
     ) -> Result<String, String> {
         use super::PrefixOutcome;
         let cancelled = || "cancelled".to_string();
+        let format = session.format();
+        // The whole prompt, whatever the KV holds: a warm turn must carry the
+        // pictures of its history too, and what is reused is decided on tokens.
+        let mut measured = measure_prompt(vision, format, &job.prompt_text, &job.images, events, |text, first, last| {
+            super::tokenize_run(session.vocab(), text, first, last)
+        })?;
+        let mut held = prompt_key(&measured);
         // Chat turns send a prompt that extends the previous prompt+reply.
         // Reuse the live KV (weights already resident) and prefill only the
         // suffix. Independent expand jobs with a different prompt reset.
-        let (mut outcome, owner) = prefix.classify(&job.kind, &job.prompt_text);
+        let owner = super::PrefixOwner::new(&job.kind, &job.session, &job.prompt_text);
+        let mut outcome = prefix.classify(&owner, &held);
         if outcome != PrefixOutcome::Hit {
-            outcome = switch_kept(session, prefix, kept, &owner, job).unwrap_or(outcome);
+            outcome = switch_kept(session, prefix, kept, &owner, &held).unwrap_or(outcome);
         }
-        let committed_len = prefix.committed().len();
+        let warm = matches!(outcome, PrefixOutcome::Hit | PrefixOutcome::Restored);
         eprintln!(
-            "[llm-worker] job start: session={} prefix={outcome:?} committed={committed_len}B \
+            "[llm-worker] job start: session={} prefix={outcome:?} committed={} of {} \
              prompt={}B max_tokens={} temp={}",
             owner.short(),
+            prefix.committed().ids.len(),
+            held.ids.len(),
             job.prompt_text.len(),
             job.max_tokens,
             job.temperature,
@@ -3868,51 +4313,29 @@ pub(crate) mod llama_worker {
         // history is re-prefilled purely because another conversation took the
         // one resident KV (waste).
         let started = std::time::Instant::now();
-        let mut prefilled = 0usize;
-        // A context-full restart is a cold prefill however we got here: the
-        // history no longer fits, so no slot count would have saved it.
-        let mut context_full = false;
-        if matches!(outcome, PrefixOutcome::Hit | PrefixOutcome::Restored) {
-            match prefix.warm_delta(&job.prompt_text) {
-                // A hit strictly extends the committed text, so this is never
-                // taken; the full prompt is prefilled cold if it were.
-                None => outcome = PrefixOutcome::Cold,
-                Some(delta) => match prepare_prompt(session, vision, delta, false, job, events, session.remaining_context(), room) {
-                    Ok(extra) => {
-                        prefilled = prompt_len(&extra);
-                        append_prompt(session, &extra, cancel, &mut |done, total| {
-                            let _ = events.send(WorkerEvent::Stage(format!("kv reuse {done}/{total} tok")));
-                        })
-                        .map_err(|e| if cancel.is_cancelled() { cancelled() } else { format!("prefill-continue: {e}") })?;
-                    }
-                    Err(e) if e.starts_with(TOO_LONG) => {
-                        // A cold prefill may still fit. Keep the resident prefix until we know.
-                        context_full = true;
-                        outcome = PrefixOutcome::Cold;
-                    }
-                    Err(e) => return Err(e),
-                },
-            }
+        let occupied = if warm { session.token_ids().len() } else { 0 };
+        if warm {
+            skip_held(&mut measured, prefix.committed().ids.len());
         }
-        if !matches!(outcome, PrefixOutcome::Hit | PrefixOutcome::Restored) {
-            let pieces = prepare_prompt(session, vision, &job.prompt_text, true, job, events, session.max_context(), room)?;
-            session.reset().map_err(|e| format!("reset: {e:?}"))?;
-            prefix.invalidate();
-            prefilled = prompt_len(&pieces);
-            let why = if context_full {
-                let _ = events.send(WorkerEvent::Stage(format!("prefill {prefilled} tok (context full)")));
-                " (context full)"
-            } else if outcome == PrefixOutcome::Interleaved {
-                " (session switch)"
-            } else {
-                ""
-            };
-            append_prompt(session, &pieces, cancel, &mut |done, total| {
-                let _ = events
-                    .send(WorkerEvent::Stage(format!("prefill {done}/{total} tok{why}")));
-            })
-            .map_err(|e| if cancel.is_cancelled() { cancelled() } else { format!("prefill: {e}") })?;
+        // A refusal here leaves the session and its committed prefix as they are.
+        let segs = encode_if_fits(measured, vision, events, session.max_context(), occupied, job.max_tokens, room)?;
+        let prefilled = prompt_len(&segs);
+        prefix.invalidate();
+        if !warm {
+            session.clear().map_err(|e| format!("reset: {e:?}"))?;
         }
+        append_prompt(session, &segs, cancel, &mut |done, total| {
+            let _ = events.send(WorkerEvent::Stage(match outcome {
+                PrefixOutcome::Hit | PrefixOutcome::Restored => format!("kv reuse {done}/{total} tok"),
+                PrefixOutcome::Interleaved => format!("prefill {done}/{total} tok (session switch)"),
+                PrefixOutcome::Cold => format!("prefill {done}/{total} tok"),
+            }));
+        })
+        .map_err(|e| match (cancel.is_cancelled(), warm) {
+            (true, _) => cancelled(),
+            (false, true) => format!("prefill-continue: {e}"),
+            (false, false) => format!("prefill: {e}"),
+        })?;
         prefix.record(outcome, &owner, prefilled, started.elapsed());
         if outcome == PrefixOutcome::Interleaved {
             eprintln!(
@@ -3938,16 +4361,15 @@ pub(crate) mod llama_worker {
         // Chunks give the job protocol its three boundaries — cancel check,
         // progress event, partial-text snapshot — every ~4 speculative
         // rounds.
-        let prompt_tokens = session.token_count();
+        let prompt_tokens = session.token_ids().len();
         let window = session.max_context();
-        let budget = plan_reply_budget(prompt_tokens, job.max_tokens, window).inspect_err(|_| prefix.invalidate())?;
+        let budget = plan_reply_budget(prompt_tokens, job.max_tokens, window)?;
         let max = budget.max_new;
         let mut stop = DecodeStop::MaxNew;
         // The SAME penalties the lane worker applies. A box whose answers
         // depend on whether it happened to be configured for lanes is a
         // difference nobody can reproduce from the outside.
         let penalties = super::sampling_penalties();
-        let format = ChatFormat::for_architecture(&session.model().architecture);
         let sampling = sampling(format, job, penalties);
         let mut counter = ThinkCounter::new(format, &job.prompt_text);
         const CHUNK: usize = 24;
@@ -3968,17 +4390,13 @@ pub(crate) mod llama_worker {
             if want == 0 {
                 break;
             }
-            let generated = session
-                .continue_sampled_with(want, sampling, &mut sampler)
-                .map_err(|e| {
-                    prefix.invalidate();
-                    format!("decode: {e:?}")
-                })?;
-            for &token in &generated.token_ids {
+            let (generated, stop_reason) =
+                session.generate(want, sampling, &mut sampler).map_err(|e| format!("decode: {e:?}"))?;
+            for &token in &generated {
                 counter.observe(session.vocab().piece(token).unwrap_or_default());
             }
             let _ = events.send(WorkerEvent::Serving(counter.update()));
-            token_ids.extend_from_slice(&generated.token_ids);
+            token_ids.extend_from_slice(&generated);
             let _ = events.send(WorkerEvent::Token(token_ids.len() as u32, max as u32));
             // The same count as a serving FACT, not only as a progress label
             // (see the lane worker's Decode update for why that matters).
@@ -3992,26 +4410,23 @@ pub(crate) mod llama_worker {
             // so per-chunk decodes do not concatenate cleanly — and only
             // publish while the previous snapshot is still a prefix; a
             // trailing incomplete character heals on the next chunk.
-            if let Ok(decoded) = session.vocab().decode_tokens(&token_ids) {
+            if let Ok(decoded) = reply_text(format, session.vocab(), &job.prompt_text, &token_ids, false) {
                 if let Some(snapshot) = super::next_stream_snapshot(&streamed, &decoded) {
                     streamed = snapshot.clone();
                     let _ = events.send(WorkerEvent::Text(snapshot));
                 }
             }
-            if generated.stop_reason != LlamaStopReason::MaxNewTokens {
+            if stop_reason != LlamaStopReason::MaxNewTokens {
                 stop = DecodeStop::StopToken;
                 break;
             }
-            if generated.token_ids.len() < want {
+            if generated.len() < want {
                 stop = DecodeStop::Exhausted;
                 break;
             }
         }
-        finish_reply(prompt_tokens, token_ids.len(), budget, window, stop).inspect_err(|_| prefix.invalidate())?;
-        let text = session
-            .vocab()
-            .decode_tokens(&token_ids)
-            .map_err(|e| format!("detokenize: {e:?}"))?;
+        finish_reply(prompt_tokens, token_ids.len(), budget, window, stop)?;
+        let text = reply_text(format, session.vocab(), &job.prompt_text, &token_ids, true)?;
         let stats = prefix.stats();
         eprintln!(
             "[llm-worker] job end: decoded={} tok first={:?} eos={:?} session_tokens={} \
@@ -4019,14 +4434,19 @@ pub(crate) mod llama_worker {
             token_ids.len(),
             token_ids.first(),
             session.vocab().eos_token_id(),
-            session.token_count(),
+            session.token_ids().len(),
             stats.hits,
             stats.restored,
             stats.cold,
             stats.interleaved,
         );
+        // A stop during the last tokens: nothing of the turn may be continued.
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         kept.set_live_returns(!job.session.is_empty());
-        prefix.finish_turn(&owner, &job.prompt_text, &text);
+        held.ids.extend_from_slice(&session.token_ids()[prompt_tokens..]);
+        prefix.commit(&owner, held);
         Ok(text)
     }
 
@@ -4034,41 +4454,40 @@ pub(crate) mod llama_worker {
     /// conversation's next turn ([`super::KeptPrefixes`]), and a kept state this
     /// job's prompt extends is restored. `Restored` when the job resumes one;
     /// `None` leaves the job to prefill from a reset as before.
-    fn switch_kept(
-        session: &mut LlamaSession,
+    fn switch_kept<S: TurnSession>(
+        session: &mut S,
         prefix: &mut super::PrefixCache,
-        kept: &mut super::KeptPrefixes<makepad_ai_llm::LlamaSessionState>,
+        kept: &mut super::KeptPrefixes<S::State>,
         owner: &super::PrefixOwner,
-        job: &ExpandJob,
+        prompt: &super::PromptKey,
     ) -> Option<super::PrefixOutcome> {
-        let found = kept.take(&job.kind, &job.prompt_text);
+        let found = kept.take(owner, prompt);
         if found.is_none() {
-            if let Some((common, len)) = kept.diverged(owner, &job.prompt_text) {
+            if let Some((common, len)) = kept.diverged(owner, prompt) {
                 eprintln!(
-                    "[llm-worker] {}: its prompt differs from its kept text at byte {common} of {len}: \
+                    "[llm-worker] {}: its prompt differs from its kept one at token {common} of {len}: \
                      prefilled again",
                     owner.short()
                 );
             }
         }
-        if let Some((_, text)) = prefix.live().filter(|(live, _)| *live == owner) {
+        if let Some((_, held)) = prefix.live().filter(|(live, _)| *live == owner) {
             eprintln!(
-                "[llm-worker] {}: its prompt differs from its live text at byte {} of {}: prefilled again",
+                "[llm-worker] {}: its prompt differs from its live one at token {} of {}: prefilled again",
                 owner.short(),
-                super::common_prefix(text, &job.prompt_text),
-                text.len()
+                held.common(prompt),
+                held.ids.len()
             );
         }
-        // A conversation that moved on from its own live text has nothing to come back to, and
+        // A conversation that moved on from its own live prompt has nothing to come back to, and
         // a job that named no conversation won't come back.
-        if let Some((live, text)) = prefix.live().filter(|(live, _)| *live != owner && kept.live_returns()) {
-            let (live, text) = (live.clone(), text.to_string());
+        if let Some((live, held)) = prefix.live().filter(|(live, _)| *live != owner && kept.live_returns()) {
+            let (live, held) = (live.clone(), held.clone());
             let started = std::time::Instant::now();
-            match session.save_state() {
+            match session.save() {
                 Ok(state) => {
-                    let bytes = state.state_bytes();
-                    let tokens = state.token_count();
-                    for gone in kept.keep(super::Kept { owner: live.clone(), text, state, bytes }) {
+                    let (tokens, bytes) = S::state_size(&state);
+                    for gone in kept.keep(super::Kept { owner: live.clone(), held, state, bytes }) {
                         eprintln!(
                             "[llm-worker] dropped the kept KV of {} ({:.1} MB)",
                             gone.owner.short(),
@@ -4091,21 +4510,21 @@ pub(crate) mod llama_worker {
         }
         let found = found?;
         let started = std::time::Instant::now();
-        match session.restore_state(&found.state) {
+        prefix.invalidate();
+        match session.restore(&found.state) {
             Ok(()) => {
                 eprintln!(
                     "[llm-worker] {} resumed its kept KV ({} tok) in {:.0} ms",
                     found.owner.short(),
-                    found.state.token_count(),
+                    S::state_size(&found.state).0,
                     started.elapsed().as_secs_f64() * 1000.0
                 );
-                prefix.commit(&found.owner, found.text);
+                prefix.commit(&found.owner, found.held);
                 Some(super::PrefixOutcome::Restored)
             }
             Err(err) => {
                 // Partly written: only a reset makes the session trustworthy again.
                 eprintln!("[llm-worker] {}'s kept KV not restored: {err:?}", found.owner.short());
-                prefix.invalidate();
                 None
             }
         }
@@ -4209,6 +4628,46 @@ mod tests {
         GenerateParams::from_request(&request).unwrap()
     }
 
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    #[test]
+    fn gemma4_rows_are_pinned_and_available() {
+        let registry = crate::registry::Registry::embedded().unwrap();
+        let cache = std::env::temp_dir().join(format!("gemma4-catalogue-{}", std::process::id()));
+        let gpu = crate::gpu::GpuInfo {
+            vram_free_mb: Some(90 * 1024),
+            vram_total_mb: Some(96 * 1024),
+            unified: true,
+            ..Default::default()
+        };
+        let catalogue = crate::catalogue::scan(&registry, &cache, &gpu, false);
+        for (id, repo, sizes) in [
+            ("gemma-4-e4b", "unsloth/gemma-4-E4B-it-GGUF", [5_126_306_944, 991_552_320]),
+            ("gemma-4-26b-a4b", "unsloth/gemma-4-26B-A4B-it-GGUF", [17_010_980_576, 1_194_828_256]),
+        ] {
+            let text = registry.find(id).unwrap();
+            let vision = registry.find(&format!("{id}-vision")).unwrap();
+            assert_eq!((text.backend.as_str(), vision.backend.as_str()), ("llm", "vision"));
+            crate::vision_backend::spec_is_servable(vision).unwrap();
+            for (role, size) in ["llm-gguf", "mmproj"].into_iter().zip(sizes) {
+                let [file, shared] = [text, vision].map(|model| model.file_by_role(role).unwrap());
+                assert_eq!((file.repo.as_str(), file.size), (repo, Some(size)));
+                assert_eq!(file.revision.as_ref().map(|r| r.len()), Some(40));
+                assert_eq!(file.sha256.as_ref().map(|h| h.len()), Some(64));
+                assert_eq!((&file.cache_as, &file.sha256), (&shared.cache_as, &shared.sha256));
+            }
+            for model in [text, vision] {
+                let refused = catalogue.elsewhere.iter().find(|(listed, _)| *listed == model.id);
+                // Only Metal runs them, and pictures need a GPU for the tower.
+                let runs_here = cfg!(target_os = "macos") && crate::backend::backend_provisioned(&model.backend);
+                assert!(model.available && refused.is_none() == runs_here, "{refused:?}");
+                if cfg!(not(target_os = "macos")) {
+                    assert!(refused.is_some_and(|(_, why)| why.contains("requires Metal")), "{refused:?}");
+                }
+                assert_eq!(catalogue.find(&model.id).is_some(), runs_here);
+            }
+        }
+    }
+
     #[test]
     fn nemochonk_admission_measurement_and_generation_share_a_template() {
         let body = r#"{"model":"nemochonk-nano-mxfp4","chat_system":"Help.","reasoning_effort":"max",
@@ -4240,6 +4699,10 @@ mod tests {
         assert_eq!(drop_oldest_turn(&next), Some(params.prompt.replace("One?", "Two?")));
         assert_eq!(drop_oldest_turn(&params.prompt), None);
         assert_eq!(clean_expansion_for(ChatFormat::MistralV15, "[THINK]count[/THINK]1"), "1");
+        #[cfg(feature = "llm")]
+        for (text, clean) in [("<think>\nhm\n</think>\n\n\"a duck\"", "a duck"), ("a </think> sign", "a </think> sign")] {
+            assert_eq!(clean_expansion_for(ChatFormat::Gemma4, text), clean);
+        }
     }
 
     #[test]
@@ -4399,7 +4862,7 @@ mod tests {
     #[test]
     fn reasoning_effort_controls_qwen4_system_prompt_and_prefill_with_backwards_compat() {
         use crate::protocol::{
-            ChatMessageJson, ChatRoomRequest, ChatRoomRow, GenerateRequestJson, ReasoningEffort,
+            ChatMessageJson, GenerateRequestJson, ReasoningEffort,
             QWEN38_LOW_EFFORT, QWEN4_HIGH_EFFORT, QWEN4_XHIGH_EFFORT,
         };
 
@@ -4443,6 +4906,7 @@ mod tests {
             // Chat room measurement renders the exact same bytes when `llm` feature is active.
             #[cfg(feature = "llm")]
             {
+                use crate::protocol::{ChatRoomRequest, ChatRoomRow};
                 let mut room = ChatRoomRequest {
                     model: base.model.clone(),
                     chat_system: base.chat_system.clone(),
@@ -4793,18 +5257,25 @@ mod tests {
         out
     }
 
+    /// A fixture's prompt, one token a byte.
+    fn key(text: &str) -> PromptKey {
+        PromptKey { ids: text.bytes().map(i32::from).collect(), pictures: Vec::new() }
+    }
+
     #[test]
     fn a_conversation_keeps_one_identity_across_its_turns() {
         let turns = chat_turns("SYS", &[("hello", "hi"), ("more", "sure"), ("again", "ok")]);
-        let first = PrefixOwner::new("chat", &turns[0]);
+        let first = PrefixOwner::new("chat", "", &turns[0]);
         for turn in &turns[1..] {
-            assert_eq!(PrefixOwner::new("chat", turn), first, "{turn:?}");
+            assert_eq!(PrefixOwner::new("chat", "", turn), first, "{turn:?}");
         }
         // A different opening user turn is a different conversation...
         let other = chat_turns("SYS", &[("goodbye", "bye")]);
-        assert_ne!(PrefixOwner::new("chat", &other[0]), first);
-        // ...and so is the same text under a different ChatML family.
-        assert_ne!(PrefixOwner::new("expand:image", &turns[0]), first);
+        assert_ne!(PrefixOwner::new("chat", "", &other[0]), first);
+        // ...and so is the same text in another chat session...
+        assert_ne!(PrefixOwner::new("chat", "s", &turns[0]), first);
+        // ...or under a different ChatML family.
+        assert_ne!(PrefixOwner::new("expand:image", "", &turns[0]), first);
     }
 
     /// Turns of ONE conversation hit; that is the case the cache was built for
@@ -4814,13 +5285,13 @@ mod tests {
         let turns = chat_turns("SYS", &[("hello", "hi"), ("more", "sure")]);
         let mut cache = PrefixCache::default();
 
-        let (outcome, owner) = cache.classify("chat", &turns[0]);
+        let owner = PrefixOwner::new("chat", "", &turns[0]);
+        let outcome = cache.classify(&owner, &key(&turns[0]));
         assert_eq!(outcome, PrefixOutcome::Cold);
         cache.record(outcome, &owner, 40, std::time::Duration::ZERO);
-        cache.finish_turn(&owner, &turns[0], "hi");
+        cache.commit(&owner, key(&format!("{}hi", turns[0])));
 
-        let (outcome, _) = cache.classify("chat", &turns[1]);
-        assert_eq!(outcome, PrefixOutcome::Hit);
+        assert_eq!(cache.classify(&owner, &key(&turns[1])), PrefixOutcome::Hit);
         assert_eq!(cache.stats().interleaved, 0);
     }
 
@@ -4829,27 +5300,24 @@ mod tests {
     /// own last token, and a warm path would skip the context check.
     #[test]
     fn only_a_strictly_longer_prompt_continues_the_held_text() {
-        use crate::protocol::CHAT_COMMIT_SUFFIX;
         let turns = chat_turns("SYS", &[("hello", "hi"), ("more", "sure")]);
-        let held = format!("{}hi", turns[0]);
+        let held = key(&format!("{}hi", turns[0]));
+        let next = key(&turns[1]);
+        let owner = PrefixOwner::new("chat", "", &turns[0]);
         let mut cache = PrefixCache::default();
-        let (outcome, owner) = cache.classify("chat", &turns[0]);
-        cache.record(outcome, &owner, 40, std::time::Duration::ZERO);
-        cache.finish_turn(&owner, &turns[0], "hi");
-
-        assert_ne!(cache.classify("chat", &held).0, PrefixOutcome::Hit, "a resend of the held text must prefill cold");
-        assert_eq!(cache.warm_delta(&held), None, "the held text must leave no delta");
-        assert_eq!(cache.warm_delta("<|im_start|>system\nother"), None, "a prompt the KV does not start must leave no delta");
-        assert_eq!(cache.classify("chat", &turns[1]).0, PrefixOutcome::Hit, "the next turn must stay warm");
-        assert!(
-            cache.warm_delta(&turns[1]).is_some_and(|delta| delta.starts_with(CHAT_COMMIT_SUFFIX)),
-            "the next turn's delta must start by closing the held reply"
-        );
+        cache.commit(&owner, held.clone());
+        assert_ne!(cache.classify(&owner, &held), PrefixOutcome::Hit, "a resend of the held prompt must prefill cold");
+        assert_eq!(cache.classify(&owner, &next), PrefixOutcome::Hit, "the next turn must stay warm");
 
         let mut kept = KeptPrefixes::default();
-        kept.keep(Kept { owner, text: held.clone(), state: (), bytes: 0 });
-        assert!(kept.take("chat", &held).is_none(), "a kept state must not resume a resend of its own text");
-        assert!(kept.take("chat", &turns[1]).is_some(), "a kept state must resume the next turn");
+        kept.keep(Kept { owner: owner.clone(), held: held.clone(), state: (), bytes: 0 });
+        assert!(kept.take(&owner, &held).is_none(), "a kept state must not resume a resend of its own prompt");
+        assert!(kept.take(&owner, &next).is_some(), "a kept state must resume the next turn");
+
+        // Where two prompts part, counting a picture by what it shows.
+        let shows = |picture: &str| PromptKey { ids: vec![1, PromptKey::PICTURE, 2], pictures: vec![picture.into()] };
+        assert_eq!((shows("a").common(&shows("a")), shows("a").common(&shows("b"))), (3, 1));
+        assert_eq!(held.common(&next), held.ids.len());
     }
 
     /// The §2 finding, as a test: two chats alternating on one worker miss on
@@ -4862,9 +5330,10 @@ mod tests {
         let mut cache = PrefixCache::default();
 
         let serve = |cache: &mut PrefixCache, prompt: &str, reply: &str| {
-            let (outcome, owner) = cache.classify("chat", prompt);
+            let owner = PrefixOwner::new("chat", "", prompt);
+            let outcome = cache.classify(&owner, &key(prompt));
             cache.record(outcome, &owner, 4000, std::time::Duration::from_millis(1300));
-            cache.finish_turn(&owner, prompt, reply);
+            cache.commit(&owner, key(&[prompt, reply].concat()));
             outcome
         };
 
@@ -4906,17 +5375,17 @@ mod tests {
     #[test]
     fn a_different_chatml_family_never_extends_the_prefix() {
         let mut cache = PrefixCache::default();
-        let owner = PrefixOwner::new("expand:image", "<|im_start|>user\nx<|im_end|>\n");
-        cache.finish_turn(&owner, "<|im_start|>user\nx<|im_end|>\n", "");
-        let (outcome, _) = cache.classify("chat", "<|im_start|>user\nx<|im_end|>\nmore");
-        assert_eq!(outcome, PrefixOutcome::Cold);
+        let owner = PrefixOwner::new("expand:image", "", "<|im_start|>user\nx<|im_end|>\n");
+        cache.commit(&owner, key("<|im_start|>user\nx<|im_end|>\n"));
+        let more = "<|im_start|>user\nx<|im_end|>\nmore";
+        assert_eq!(cache.classify(&PrefixOwner::new("chat", "", more), &key(more)), PrefixOutcome::Cold);
     }
 
     #[test]
     fn a_prompt_without_a_complete_user_turn_still_has_an_identity() {
         // Single-shot expander prompts may not carry a closed user turn.
-        let owner = PrefixOwner::new("expand:mesh", "Intent: a rusty cannon");
-        assert_eq!(owner, PrefixOwner::new("expand:mesh", "Intent: a rusty cannon"));
-        assert_ne!(owner, PrefixOwner::new("expand:mesh", "Intent: a shiny cannon"));
+        let owner = PrefixOwner::new("expand:mesh", "", "Intent: a rusty cannon");
+        assert_eq!(owner, PrefixOwner::new("expand:mesh", "", "Intent: a rusty cannon"));
+        assert_ne!(owner, PrefixOwner::new("expand:mesh", "", "Intent: a shiny cannon"));
     }
 }

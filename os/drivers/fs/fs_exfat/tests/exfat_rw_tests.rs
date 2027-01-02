@@ -535,3 +535,116 @@ fn metadata_names_and_unsupported_operations() {
     let st = fs.lookup(1, "file").unwrap();
     assert_eq!((st.mode, st.atime_sec, st.mtime_sec), (0o100444, 1_700_000_000, 1_700_000_003));
 }
+
+/// A volume of 512-byte sectors behind a device that moves whole 4 KiB blocks only, as the
+/// kernel serves a Home partition.
+struct Blocks4k(VecBlockDevice);
+
+impl BlockReader for Blocks4k {
+    fn sector_size(&self) -> u32 {
+        4096
+    }
+    fn sector_count(&self) -> u64 {
+        self.0.sector_count() / 8
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        assert_eq!(buf.len() % 4096, 0);
+        self.0.read_sectors(lba * 8, buf)
+    }
+}
+
+impl BlockWriter for Blocks4k {
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), FsError> {
+        assert_eq!(buf.len() % 4096, 0);
+        self.0.write_sectors(lba * 8, buf)
+    }
+    fn flush(&mut self) -> Result<(), FsError> {
+        self.0.flush()
+    }
+}
+
+#[test]
+fn small_sector_volumes_write_through_4k_blocks() {
+    let disk = volume(1);
+    assert_eq!(disk.0.borrow().len() % 4096, 0);
+    let open = || ExFatFs::mount_rw(BlockCache::new(Blocks4k(disk.clone()), 65536).unwrap()).unwrap();
+    let mut fs = open();
+    let dir = fs.mkdir(1, "models", 0o755).unwrap();
+    let file = fs.create(dir, "weights", 0o644).unwrap();
+    assert_eq!(fs.write_at(file, 0, &pattern(70_001, 3)), Ok(70_001));
+    assert_eq!(fs.write_at(file, 4097, &pattern(513, 9)), Ok(513));
+    fs.sync().unwrap();
+    drop(fs);
+    let mut want = pattern(70_001, 3);
+    want[4097..4097 + 513].copy_from_slice(&pattern(513, 9));
+    assert_eq!(Audit::run(&disk).0["/models/weights"], Some(want.clone()));
+    let mut fs = open();
+    let file = fs.lookup(1, "models").and_then(|d| fs.lookup(d.ino, "weights")).unwrap().ino;
+    let handle = fs.open_file(file).unwrap();
+    let mut got = vec![0; want.len()];
+    assert_eq!(fs.read_file(handle, 0, &mut got), Ok(want.len()));
+    assert!(got == want);
+}
+
+/// Records what reaches the medium: sector writes, and the flushes between them.
+struct Journal {
+    disk: VecBlockDevice,
+    log: Rc<RefCell<Vec<Option<(usize, Vec<u8>)>>>>,
+}
+
+impl BlockReader for Journal {
+    fn sector_size(&self) -> u32 {
+        512
+    }
+    fn sector_count(&self) -> u64 {
+        self.disk.sector_count()
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.disk.read_sectors(lba, buf)
+    }
+}
+
+impl BlockWriter for Journal {
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), FsError> {
+        self.log.borrow_mut().push(Some((lba as usize * 512, buf.to_vec())));
+        self.disk.write_sectors(lba, buf)
+    }
+    fn flush(&mut self) -> Result<(), FsError> {
+        self.log.borrow_mut().push(None);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_reset_at_any_write_leaves_the_old_or_the_new_entry_set() {
+    let disk = volume(1);
+    let mut fs = mount(&disk);
+    let old = pattern(CLUSTER, 1);
+    let ino = fs.create(1, "f", 0o644).unwrap();
+    fs.write_at(ino, 0, &old).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let before = disk.0.borrow().clone();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut fs = ExFatFs::mount(BlockCache::new(Journal { disk: disk.clone(), log: log.clone() }, 65536).unwrap()).unwrap();
+    let ino = fs.lookup(1, "f").unwrap().ino;
+    let new = pattern(3 * CLUSTER, 2);
+    fs.write_at(ino, CLUSTER as u64, &new).unwrap();
+    drop(fs);
+    let log = log.borrow();
+    let sector = ino as usize / 512 * 512;
+    let set = |write: &Option<(usize, Vec<u8>)>| write.as_ref().is_some_and(|w| w.0 == sector);
+    assert_eq!(log.iter().filter(|write| set(write)).count(), 1, "stream and primary change in one sector write");
+    let published = log.iter().position(set).unwrap();
+    assert!(published > 1 && log[published - 1].is_none(), "data, bitmap and FAT are flushed first");
+    let crashed = VecBlockDevice(Rc::new(RefCell::new(before)));
+    for (i, write) in log.iter().enumerate() {
+        if let Some((at, bytes)) = write {
+            crashed.0.borrow_mut()[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut fs = mount(&crashed);
+        let ino = fs.lookup(1, "f").expect("the set stays valid").ino;
+        let expected = if i < published { old.clone() } else { [&old[..], &new].concat() };
+        assert_eq!(read(&mut fs, ino), expected, "after write {i}");
+    }
+}

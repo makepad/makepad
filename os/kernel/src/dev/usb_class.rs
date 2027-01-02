@@ -23,13 +23,25 @@
 //! held keys become releases handed out on the next `service`, every waiter wakes and every
 //! later call answers -ENODEV, queued jobs fail with -ENODEV, and the device leaves the lists.
 //!
+//! A board with a device port can lend a device to it whole ([`passthrough`]): the class
+//! drivers let go of it, the slot stays, and dropping the claim binds them again. The disk the
+//! system runs from, its network adapters and whatever else is marked stay out of reach.
+//!
+//! A force feedback flight base has motors strong enough to hurt. No class driver gets it, it is
+//! never lent, and raw transfers reach it only from the resident game host (`registry::Caller`),
+//! which limits the force and stops it when its commands do ([`FlightBase`]).
+//!
 //! Cost on the controller thread per `service`: one queue check per device; per open stream
-//! one pump (at most a ring's worth of packets); per interrupt or bulk input one transfer
-//! with a 1 ms limit (the class drivers are synchronous: an idle input costs that wait and a
-//! Stop Endpoint). The thread runs `service` every `POLL_NS` while a device needs polling and
-//! on every interrupt or queued job otherwise. No float or SIMD: audio samples move as `f32`
-//! bit patterns converted with integer arithmetic (`registry::f32_bits_to_s32`).
+//! one pump (at most a ring's worth of packets); per interrupt or bulk input one look at the
+//! read that stays armed on it. An idle input costs nothing: its completion is the
+//! controller's interrupt. The thread runs `service` on every interrupt or queued job, and
+//! every `POLL_NS` only while a device needs polling: an open audio or video stream, a coasting
+//! trackpad scroll, serial output that waits, input that just moved, or a host controller that
+//! cannot keep a read armed. No float or SIMD: audio samples move as `f32` bit patterns
+//! converted with integer arithmetic (`registry::f32_bits_to_s32`).
 
+#[path = "usb_class/passthrough.rs"]
+pub mod passthrough;
 #[path = "usb_class/raw.rs"]
 pub mod raw;
 #[path = "usb_class/registry.rs"]
@@ -54,31 +66,36 @@ use makepad_os_apple_core::apple_magic::is_apple_magic_usb;
 use makepad_os_core::drv::{Clock, DmaAlloc, Mmio};
 use makepad_os_core::safe_hw::{IsochPacketMeta, IsochStreamConfig, IsochStreamId, UsbDeviceCap, UsbError};
 use makepad_os_core::store::BlockDevice;
-use makepad_os_core::usb::{walk_config, ConfigItem, DeviceDesc, EndpointDesc, InterfaceDesc, SetupPacket, SsEpCompanionDesc, UsbSpeed};
+use makepad_os_core::usb::{parse_ss_ep_companion, walk_config, ConfigItem, DeviceDesc, EndpointDesc, InterfaceDesc, SetupPacket, SsEpCompanionDesc, UsbSpeed, DESC_DEVICE, DESC_HID, DESC_HID_REPORT, DESC_SS_EP_COMPANION};
 use makepad_os_core::virtio::VirtioInputEvent;
 use makepad_os_core::xhci::client::{AttachedDevice, UsbHostClient};
+use makepad_os_core::xhci::trb::Route;
+use passthrough::{IsoStream, Link, Traffic};
 use makepad_os_core::xhci::Controller;
-use registry::{AudioStreams, DevEntry, Jobs, NetShared, Req, SerialShared, VideoShared};
+use registry::{AudioStreams, Caller, DevEntry, Jobs, NetShared, Req, SerialShared, VideoShared};
 use usb_audio::{Direction, OpenRequest, UsbAudio};
 use usb_cdc_acm::{
     bridge::{self, Bridge, Ft232r},
     LineCoding, Parity, StopBits, TtyPort, UsbCdcAcmDriver,
 };
 use usb_cdc_net::UsbCdcNetDevice;
+use usb_hid::report_desc::{parse_report_descriptor, FieldKind, MAX_DESC_BYTES};
 use usb_hid::UsbHidDriver;
 use usb_midi::packet::{MidiEncoder, MidiEvent, MidiPacket};
 use usb_midi::UsbMidiDriver;
 use usb_msc::UsbMscDevice;
 use usb_video::{StreamRequest, UsbVideo};
 
-pub use registry::{net_is_up, net_mac, net_recv, net_rx_seq, net_send, net_wait_rx};
+pub use registry::{net_is_up, net_mac, net_recv, net_rx_seq, net_send, net_wait_rx, wait_topology};
 
 /// How often the controller thread runs `service` while a device needs polling.
 pub const POLL_NS: u64 = 2_000_000;
-/// Limit of one interrupt or bulk input poll.
+/// Limit of one interrupt or bulk input poll on a host that cannot keep a read armed.
 const POLL_MS: u32 = 1;
 /// Limit of a class request made for a PAL caller (line coding, stream negotiation).
 const CONTROL_MS: u32 = 500;
+/// Turns the devices get per `service` while their calls wait on the bus.
+const PASSES: usize = 4;
 /// Room a HID poll needs in the input sink: one report's events at most.
 const HID_ROOM: usize = 64;
 
@@ -130,9 +147,17 @@ pub struct LentCap {
     desc: DeviceDesc,
     speed: UsbSpeed,
     config: Rc<[u8]>,
+    /// The host's `waited`.
+    waited: Rc<Cell<bool>>,
 }
 
 impl LentCap {
+    /// `with` for a call that waits for its answer, and takes every event that comes meanwhile
+    /// off the controller's ring.
+    fn with_wait<R>(&self, f: impl FnOnce(&mut dyn UsbDeviceCap) -> R) -> Option<R> {
+        self.waited.set(true);
+        self.with(f)
+    }
     fn with<R>(&self, f: impl FnOnce(&mut dyn UsbDeviceCap) -> R) -> Option<R> {
         let ptr = self.cell.get()?;
         // Safety: the cell holds a pointer only inside `lend`, whose exclusive borrow of the
@@ -170,34 +195,40 @@ impl UsbDeviceCap for LentCap {
         &self.config
     }
     fn control_transfer(&mut self, setup: SetupPacket, data: &mut [u8], timeout_ms: u32) -> Result<usize, UsbError> {
-        self.with(|c| c.control_transfer(setup, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.control_transfer(setup, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn bulk_in(&mut self, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbError> {
-        self.with(|c| c.bulk_in(ep, buf, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.bulk_in(ep, buf, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn bulk_out(&mut self, ep: u8, data: &[u8], timeout_ms: u32) -> Result<usize, UsbError> {
-        self.with(|c| c.bulk_out(ep, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.bulk_out(ep, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn interrupt_in(&mut self, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbError> {
-        self.with(|c| c.interrupt_in(ep, buf, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.interrupt_in(ep, buf, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn poll_interrupt_in(&mut self, ep: u8, buf: &mut [u8]) -> Result<Option<usize>, UsbError> {
         self.with(|c| c.poll_interrupt_in(ep, buf)).unwrap_or(Err(UsbError::Disconnected))
     }
+    fn poll_out(&mut self, ep: u8, data: &[u8]) -> Result<Option<usize>, UsbError> {
+        self.with(|c| c.poll_out(ep, data)).unwrap_or(Err(UsbError::Disconnected))
+    }
+    fn drop_endpoints(&mut self) -> Result<(), UsbError> {
+        self.with_wait(|c| c.drop_endpoints()).unwrap_or(Err(UsbError::Disconnected))
+    }
     fn reset_endpoint(&mut self, ep: u8) -> Result<(), UsbError> {
-        self.with(|c| c.reset_endpoint(ep)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.reset_endpoint(ep)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn set_interface(&mut self, interface: u8, alt: u8) -> Result<(), UsbError> {
-        self.with(|c| c.set_interface(interface, alt)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.set_interface(interface, alt)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn interrupt_out(&mut self, ep: u8, data: &[u8], timeout_ms: u32) -> Result<usize, UsbError> {
-        self.with(|c| c.interrupt_out(ep, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.interrupt_out(ep, data, timeout_ms)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn open_isoch_stream(&mut self, ep: u8, cfg: IsochStreamConfig) -> Result<IsochStreamId, UsbError> {
-        self.with(|c| c.open_isoch_stream(ep, cfg)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.open_isoch_stream(ep, cfg)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn close_isoch_stream(&mut self, stream: IsochStreamId) -> Result<(), UsbError> {
-        self.with(|c| c.close_isoch_stream(stream)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.close_isoch_stream(stream)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn isoch_poll_in(&mut self, stream: IsochStreamId, dst: &mut [u8]) -> Result<IsochPacketMeta, UsbError> {
         self.with(|c| c.isoch_poll_in(stream, dst)).unwrap_or(Err(UsbError::Disconnected))
@@ -206,10 +237,10 @@ impl UsbDeviceCap for LentCap {
         self.with(|c| c.isoch_submit_out(stream, src, frame_id)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn configure_endpoints(&mut self, eps: &[(EndpointDesc, Option<SsEpCompanionDesc>)]) -> Result<(), UsbError> {
-        self.with(|c| c.configure_endpoints(eps)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.configure_endpoints(eps)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn get_string_ascii(&mut self, index: u8, out: &mut [u8]) -> Result<usize, UsbError> {
-        self.with(|c| c.get_string_ascii(index, out)).unwrap_or(Err(UsbError::Disconnected))
+        self.with_wait(|c| c.get_string_ascii(index, out)).unwrap_or(Err(UsbError::Disconnected))
     }
     fn mfindex(&self) -> u16 {
         self.with(|c| c.mfindex()).unwrap_or(0)
@@ -222,6 +253,8 @@ impl UsbDeviceCap for LentCap {
 /// The class instances bound to one slot.
 struct Bound {
     id: u32,
+    slot: u8,
+    route: Route,
     cap: LentCap,
     hid: Vec<UsbHidDriver>,
     midi: Option<(UsbMidiDriver, Vec<u8>, Option<u8>, Arc<registry::MidiTx>)>,
@@ -234,6 +267,16 @@ struct Bound {
     /// Nothing claimed the device: `usb_device_xfer` reaches it; its endpoints are set up on
     /// the first non-control transfer.
     raw: Option<RawDevice>,
+    /// The device port has the device.
+    pass: Option<Lent>,
+}
+
+struct Lent {
+    link: Arc<Link>,
+    /// The configuration the class drivers had, to select again afterwards.
+    home: Rc<[u8]>,
+    traffic: Traffic,
+    iso: Vec<IsoStream>,
 }
 
 enum SerialDriver {
@@ -247,6 +290,100 @@ enum RawAccess {
     Unclaimed,
     WheelInput,
     Descriptors,
+    FlightBase(FlightBase),
+}
+
+/// The part of a force feedback base the game host may use: its HID interface, and of that the
+/// force feedback reports (USB-IF PID 1.0) alone. Vendor reports and the base's serial function
+/// stay out of reach.
+struct FlightBase {
+    interface: u8,
+    input: Option<u8>,
+    /// With its packet size.
+    output: Option<(u8, usize)>,
+    /// A bit per report ID, for the HID report types input, output and feature.
+    reports: [[u32; 8]; 3],
+}
+
+impl FlightBase {
+    /// Reads which reports are force feedback from the base itself. One that does not tell can
+    /// be read, but not driven.
+    fn probe(cap: &mut dyn UsbDeviceCap, interface: u8) -> Self {
+        let mut base = Self { interface, input: None, output: None, reports: [[0; 8]; 3] };
+        let (mut inside, mut length) = (false, 0);
+        walk_config(cap.config_desc(), |item| match item {
+            ConfigItem::Interface(i) => inside = i.number == interface && i.alt == 0,
+            ConfigItem::Other { kind: DESC_HID, body } if inside && body.len() >= 6 => {
+                let report = body[6..].chunks_exact(3).take(usize::from(body[5])).find(|e| e[0] == DESC_HID_REPORT);
+                length = report.map_or(0, |e| u16::from_le_bytes([e[1], e[2]]));
+            }
+            ConfigItem::Endpoint(ep) if inside && ep.is_interrupt_in() => {
+                base.input.get_or_insert(ep.address);
+            }
+            ConfigItem::Endpoint(ep) if inside && ep.is_interrupt_out() => {
+                base.output.get_or_insert((ep.address, usize::from(ep.max_packet_size())));
+            }
+            _ => {}
+        });
+        if (1..=MAX_DESC_BYTES).contains(&usize::from(length)) {
+            let mut desc = alloc::vec![0; usize::from(length)];
+            if cap.control_transfer(SetupPacket::hid_get_report_descriptor(interface, length), &mut desc, CONTROL_MS) == Ok(desc.len()) {
+                base.reports = pid_reports(&desc);
+            }
+        }
+        base
+    }
+
+    fn has(&self, kind: u8, id: u8) -> bool {
+        let of_kind = usize::from(kind).checked_sub(1).and_then(|k| self.reports.get(k));
+        of_kind.is_some_and(|ids| ids[usize::from(id / 32)] & 1 << (id % 32) != 0)
+    }
+
+    /// `data` is what an OUT transfer carries. A report starts with its ID, and one packet holds
+    /// one report: a second packet could pass for another.
+    fn allows(&self, req: &UsbXferReq, data: &[u8]) -> bool {
+        match (req.kind, req.setup) {
+            (USB_XFER_CONTROL, [0x80 | 0x81, 6, ..]) => true,
+            // SET_REPORT and GET_REPORT.
+            (USB_XFER_CONTROL, [0x21, 9, id, kind @ 2..=3, i, 0, ..]) => i == self.interface && self.has(kind, id) && data.first() == Some(&id),
+            (USB_XFER_CONTROL, [0xa1, 1, id, kind, i, 0, ..]) => i == self.interface && self.has(kind, id),
+            (USB_XFER_INTERRUPT, _) if req.endpoint & 0x80 != 0 => self.input == Some(req.endpoint),
+            (USB_XFER_INTERRUPT, _) => {
+                self.output.is_some_and(|(ep, packet)| ep == req.endpoint && data.len() <= packet)
+                    && data.first().is_some_and(|&id| self.has(2, id))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The report IDs of `desc` whose every field is inside a collection of the PID usage page, by
+/// report type.
+fn pid_reports(desc: &[u8]) -> [[u32; 8]; 3] {
+    const PID_PAGE: u32 = 0x0F;
+    let (mut pid, mut other) = ([[0u32; 8]; 3], [[0u32; 8]; 3]);
+    let Ok(map) = parse_report_descriptor(desc) else { return pid };
+    // Without IDs a write could not be told from any other.
+    if !map.uses_report_ids {
+        return pid;
+    }
+    for f in &map.fields {
+        let kind = match f.kind {
+            FieldKind::Input => 0,
+            FieldKind::Output => 1,
+            FieldKind::Feature => 2,
+        };
+        let mut around = map.collections.get(usize::from(f.collection_idx));
+        while around.is_some_and(|c| c.usage >> 16 != PID_PAGE) {
+            around = around.and_then(|c| c.parent).and_then(|p| map.collections.get(usize::from(p)));
+        }
+        let ids = if around.is_some() { &mut pid } else { &mut other };
+        ids[kind][usize::from(f.report_id / 32)] |= 1 << (f.report_id % 32);
+    }
+    for (ids, other) in pid.iter_mut().flatten().zip(other.iter().flatten()) {
+        *ids &= !other;
+    }
+    pid
 }
 
 #[derive(Default)]
@@ -298,11 +435,16 @@ impl WheelTrace {
 impl RawDevice {
     // Raw USB is also callable from a guest. Exempting a wheel from generic HID
     // must not open a second path to its motor through SET_REPORT or OUT.
-    fn allows(&self, req: &UsbXferReq) -> bool {
-        matches!(self.access, RawAccess::Unclaimed) || match req.kind {
-            USB_XFER_CONTROL => matches!(req.setup, [0x80 | 0x81, 6, ..]),
-            USB_XFER_INTERRUPT => matches!(self.access, RawAccess::WheelInput) && (0x81..=0x8f).contains(&req.endpoint),
-            _ => false,
+    // A flight base's motors do run, for the one caller that keeps them safe.
+    fn allows(&self, caller: Caller, req: &UsbXferReq, data: &[u8]) -> bool {
+        match &self.access {
+            RawAccess::Unclaimed => true,
+            RawAccess::FlightBase(base) => caller == Caller::GameHost && base.allows(req, data),
+            RawAccess::WheelInput | RawAccess::Descriptors => match req.kind {
+                USB_XFER_CONTROL => matches!(req.setup, [0x80 | 0x81, 6, ..]),
+                USB_XFER_INTERRUPT => matches!(self.access, RawAccess::WheelInput) && (0x81..=0x8f).contains(&req.endpoint),
+                _ => false,
+            },
         }
     }
 }
@@ -332,17 +474,28 @@ impl Bound {
         b
     }
 
-    /// The device needs `service` to run on a timer (inputs to poll, streams to pump).
+    /// The configuration `req` needs the lent capability to have, when it has another.
+    fn other_config(&self, req: &Option<Req>) -> Option<Rc<[u8]>> {
+        let wanted = match (req, &self.pass) {
+            (Some(Req::Release), Some(lent)) => lent.home.clone(),
+            (Some(Req::PassConfigure { config }), Some(_)) if !config.is_empty() => Rc::from(&config[..]),
+            _ => return None,
+        };
+        (wanted != self.cap.config).then_some(wanted)
+    }
+
+    /// The device needs `service` to run on a timer (streams to pump, inputs without an armed read).
     fn needs_polling<P: Platform>(&self) -> bool {
-        !self.hid.is_empty()
-            || self.midi.is_some()
+        self.hid.iter().any(UsbHidDriver::needs_polling)
+            || self.midi.as_ref().is_some_and(|(m, ..)| m.needs_polling())
             || self.serial.iter().any(|(drv, _)| match drv {
-                SerialDriver::Acm(_) => true,
+                SerialDriver::Acm(acm) => acm.needs_polling(),
                 SerialDriver::Ft232r(ft) => ft.needs_polling(),
             })
-            || self.net.is_some()
+            || self.net.as_ref().is_some_and(|(n, _)| n.needs_polling())
             || self.audio.as_ref().is_some_and(|(_, s)| s.any_open::<P>())
             || self.video.as_ref().is_some_and(|(v, _)| v.stream_info().is_some())
+            || self.pass.as_ref().is_some_and(|lent| lent.traffic > Traffic::Quiet)
     }
 }
 
@@ -354,12 +507,15 @@ pub struct KernelUsbHost<P: Platform> {
     bound: Vec<Option<Box<Bound>>>,
     /// Releases of keys and buttons the HID instances of unplugged devices held.
     releases: Vec<VirtioInputEvent>,
+    /// A call waited on the bus: the interrupt of an armed read that completed meanwhile is
+    /// spent, so every device gets another look.
+    waited: Rc<Cell<bool>>,
     _platform: PhantomData<fn() -> P>,
 }
 
 impl<P: Platform> KernelUsbHost<P> {
     pub fn new(controller: u8, wake: &'static AtomicU32) -> Self {
-        Self { controller, wake, bound: Vec::new(), releases: Vec::new(), _platform: PhantomData }
+        Self { controller, wake, bound: Vec::new(), releases: Vec::new(), waited: Rc::new(Cell::new(false)), _platform: PhantomData }
     }
 
     /// Devices with class instances bound.
@@ -370,6 +526,11 @@ impl<P: Platform> KernelUsbHost<P> {
     /// Releases still to hand out.
     pub fn owes_releases(&self) -> bool {
         !self.releases.is_empty()
+    }
+
+    /// How soon `service` wants its next call when it answered true.
+    pub fn poll_ns(&self) -> u64 {
+        self.bound.iter().flatten().filter_map(|b| b.pass.as_ref()).map(|lent| lent.traffic.poll_ns()).min().unwrap_or(POLL_NS)
     }
 
     /// Tears every device down (the controller stopped without telling this host).
@@ -388,15 +549,36 @@ impl<P: Platform> KernelUsbHost<P> {
             input(e);
         }
         let mut room = input_room - give;
+        // A pass without a wait on the bus has seen every read that completed.
+        let mut polling = false;
+        for _ in 0..PASSES {
+            self.waited.set(false);
+            polling = self.pass(caps, input, &mut room);
+            if !self.waited.get() {
+                break;
+            }
+        }
+        polling || self.waited.get() || !self.releases.is_empty()
+    }
+
+    /// One turn of every device. True when one needs polling.
+    fn pass(&mut self, caps: &mut dyn CapSource, input: &mut dyn FnMut(VirtioInputEvent), room: &mut usize) -> bool {
         let mut polling = false;
         for index in 0..self.bound.len() {
             let Some(mut b) = self.bound[index].take() else { continue };
             let cell = b.cap.cell.clone();
-            let config = b.cap.config.clone();
             let mut busy = false;
-            let reached = caps.with_cap(index as u8 + 1, &config, &mut |cap| {
-                busy = lend(&cell, cap, || serve::<P>(&mut b, input, &mut room));
-            });
+            let mut again = true;
+            let mut reached = true;
+            while again && reached {
+                let config = b.cap.config.clone();
+                reached = caps.with_cap(index as u8 + 1, &config, &mut |cap| lend(&cell, cap, || {
+                    again = self.run_jobs(&mut b);
+                    if !again {
+                        busy = serve::<P>(&mut b, input, room);
+                    }
+                }));
+            }
             self.bound[index] = Some(b);
             if reached {
                 polling |= busy;
@@ -405,10 +587,100 @@ impl<P: Platform> KernelUsbHost<P> {
                 self.on_device_detached(index as u8 + 1);
             }
         }
-        polling || !self.releases.is_empty()
+        polling
     }
 
-    fn bind(&mut self, dev: &AttachedDevice<'_>, b: &mut Bound, entry: &mut DevEntry) {
+    /// Runs the queued jobs of a device whose capability is lent. True when the next one needs
+    /// the capability lent again, with the configuration `b.cap` now has.
+    fn run_jobs(&mut self, b: &mut Bound) -> bool {
+        while let Some(job) = b.jobs.take::<P>() {
+            let mut req = job.req.lock::<P>().take();
+            if let Some(config) = b.other_config(&req) {
+                b.cap.config = config;
+                *job.req.lock::<P>() = req;
+                b.jobs.put_back::<P>(job);
+                return true;
+            }
+            let result = match &req {
+                Some(Req::Claim { link }) => self.claim(b, link.clone()).map_or_else(errno, |()| 0),
+                Some(Req::Release) => self.release(b).map_or_else(errno, |()| 0),
+                _ => exec_req::<P>(b, &mut req),
+            };
+            *job.req.lock::<P>() = req;
+            job.finish::<P>(result);
+        }
+        false
+    }
+
+    /// Takes the device from its class drivers and hands it to `link`'s thread.
+    fn claim(&mut self, b: &mut Bound, link: Arc<Link>) -> Result<(), UsbError> {
+        if let Some(m) = &mut b.msc {
+            // What a disk without a cache answers says nothing about the claim.
+            let _ = m.flush();
+        }
+        self.unbind(b);
+        b.pass = Some(Lent { link, home: b.cap.config.clone(), traffic: Traffic::Quiet, iso: Vec::new() });
+        let mut entry = DevEntry::new(b.id, registry::summary(b.id, self.controller, &attached(b, &b.cap.config)), self.wake, b.jobs.clone());
+        entry.summary.bound = USB_BOUND_PASSTHROUGH;
+        registry::replace::<P>(entry);
+        let mut cap = b.cap.clone();
+        cap.drop_endpoints()?;
+        // A keyboard or mouse left in the boot protocol would puzzle a host that expects the
+        // report protocol, a device's own after a reset.
+        for i in boot_hid(&b.cap.config) {
+            let _ = cap.control_transfer(SetupPacket::hid_set_protocol(i, 1), &mut [], CONTROL_MS);
+        }
+        Ok(())
+    }
+
+    /// Gives a claimed device back to the class drivers, in the configuration they had.
+    fn release(&mut self, b: &mut Bound) -> Result<(), UsbError> {
+        let Some(mut lent) = b.pass.take() else { return Err(UsbError::InvalidArg) };
+        let config = b.cap.config.clone();
+        let mut cap = b.cap.clone();
+        passthrough::close_iso(&mut cap, &mut lent.iso, |_| true);
+        let selected = cap.drop_endpoints().and_then(|()| cap.control_transfer(SetupPacket::set_configuration(config.get(5).copied().unwrap_or(1)), &mut [], CONTROL_MS));
+        let dev = attached(b, &config);
+        let mut entry = DevEntry::new(b.id, registry::summary(b.id, self.controller, &dev), self.wake, b.jobs.clone());
+        if selected.is_ok() {
+            // The xHCI driver's own keyboard and mouse path ended with the claim.
+            self.bind(&dev, b, &mut entry, true);
+        } else {
+            b.raw = Some(RawDevice::default());
+        }
+        entry.summary.bound = b.bits();
+        registry::replace::<P>(entry);
+        selected.map(drop)
+    }
+
+    /// Ends every class instance of `b`, without the bus: held keys become releases, and
+    /// whoever waits on one hears that it went.
+    fn unbind(&mut self, b: &mut Bound) {
+        for h in &mut b.hid {
+            h.release_all(&mut |e| self.releases.push(e));
+        }
+        b.hid.clear();
+        for (drv, shared) in b.serial.drain(..) {
+            match drv {
+                SerialDriver::Acm(acm) => acm.disconnect(),
+                SerialDriver::Ft232r(ft) => ft.disconnect(),
+            }
+            shared.gone();
+        }
+        if let Some((mut a, _)) = b.audio.take() {
+            a.on_disconnect();
+        }
+        if let Some((mut v, _)) = b.video.take() {
+            v.on_disconnect();
+        }
+        if let Some((_, shared)) = b.net.take() {
+            registry::net_detach::<P>(&shared);
+        }
+        (b.midi, b.msc, b.raw) = (None, None, None);
+    }
+
+    /// `takeover`: the full HID parser gets boot keyboards and mice too.
+    fn bind(&mut self, dev: &AttachedDevice<'_>, b: &mut Bound, entry: &mut DevEntry, takeover: bool) {
         let mut ifs: Vec<InterfaceDesc> = Vec::new();
         walk_config(dev.config_desc, |item| {
             if let ConfigItem::Interface(i) = item {
@@ -417,6 +689,13 @@ impl<P: Platform> KernelUsbHost<P> {
                 }
             }
         });
+        // Before every class: the base is a composite device with a serial function of its own.
+        if let Some(i) = ifs.iter().find(|i| usb_hid::moza_ab9::matches_interface(dev.desc.vendor, dev.desc.product, **i)) {
+            let base = FlightBase::probe(&mut b.cap.clone(), i.number);
+            b.raw = Some(RawDevice { access: RawAccess::FlightBase(base), ..RawDevice::default() });
+            entry.protected = registry::PROTECTED_MOTOR;
+            return;
+        }
         // The resident game host reads this interface through PalUsbCap.
         // Raw access covers the whole device, so keep composite devices on
         // the normal class path.
@@ -490,7 +769,7 @@ impl<P: Platform> KernelUsbHost<P> {
         // Fn and media reports, which only the full driver reads.
         let other = b.bits() != 0;
         let apple = is_apple_magic_usb(dev.desc.vendor, dev.desc.product);
-        if other || apple || !ifs.iter().any(InterfaceDesc::is_boot_hid) {
+        if other || apple || takeover || !ifs.iter().any(InterfaceDesc::is_boot_hid) {
             for i in ifs.iter().filter(|i| i.class == 0x03) {
                 if let Ok(h) = usb_hid::driver_probe(&mut cap, i.number, 0, CONTROL_MS) {
                     b.hid.push(h);
@@ -513,16 +792,17 @@ impl<P: Platform> UsbHostClient for KernelUsbHost<P> {
             self.on_device_detached(dev.slot);
         }
         let config: Rc<[u8]> = Rc::from(dev.config_desc);
-        let lent = LentCap { cell: Rc::new(Cell::new(None)), desc: dev.desc, speed: dev.speed, config };
+        let lent = LentCap { cell: Rc::new(Cell::new(None)), desc: dev.desc, speed: dev.speed, config, waited: self.waited.clone() };
         let id = registry::alloc_id();
         let jobs = Arc::new(Jobs::new());
-        let mut b = Bound { id, cap: lent, hid: Vec::new(), midi: None, serial: Vec::new(), msc: None, net: None, audio: None, video: None, jobs: jobs.clone(), raw: None };
+        let mut b = Bound { id, slot: dev.slot, route: dev.route, cap: lent, hid: Vec::new(), midi: None, serial: Vec::new(), msc: None, net: None, audio: None, video: None, jobs: jobs.clone(), raw: None, pass: None };
         let mut entry = DevEntry::new(id, registry::summary(id, self.controller, &dev), self.wake, jobs);
+        entry.kind = registry::kind(&dev);
         let cell = b.cap.cell.clone();
-        lend(&cell, cap, || self.bind(&dev, &mut b, &mut entry));
+        lend(&cell, cap, || self.bind(&dev, &mut b, &mut entry, false));
         let bits = b.bits();
         // A device of boot keyboards and mice only is the xHCI driver's to drive: no raw access.
-        let builtin = bits == 0 && has_boot_hid(dev.config_desc);
+        let builtin = bits == 0 && !boot_hid(dev.config_desc).is_empty();
         if builtin {
             b.raw = None;
         }
@@ -537,24 +817,9 @@ impl<P: Platform> UsbHostClient for KernelUsbHost<P> {
 
     fn on_device_detached(&mut self, slot: u8) {
         let Some(mut b) = self.bound.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::take) else { return };
-        for h in &mut b.hid {
-            h.release_all(&mut |e| self.releases.push(e));
-        }
-        for (drv, shared) in &b.serial {
-            match drv {
-                SerialDriver::Acm(acm) => acm.disconnect(),
-                SerialDriver::Ft232r(ft) => ft.disconnect(),
-            }
-            shared.gone();
-        }
-        if let Some((a, _)) = &mut b.audio {
-            a.on_disconnect();
-        }
-        if let Some((v, _)) = &mut b.video {
-            v.on_disconnect();
-        }
-        if let Some((_, shared)) = &b.net {
-            registry::net_detach::<P>(shared);
+        self.unbind(&mut b);
+        if let Some(lent) = &b.pass {
+            lent.link.unplugged::<P>();
         }
         for job in b.jobs.close::<P>() {
             job.finish::<P>(-i64::from(registry::ENODEV));
@@ -563,18 +828,29 @@ impl<P: Platform> UsbHostClient for KernelUsbHost<P> {
     }
 }
 
-fn has_boot_hid(config: &[u8]) -> bool {
-    let mut boot = false;
-    walk_config(config, |item| boot |= matches!(item, ConfigItem::Interface(i) if i.is_boot_hid()));
+/// The interfaces of `config` with a boot protocol.
+fn boot_hid(config: &[u8]) -> Vec<u8> {
+    let mut boot = Vec::new();
+    walk_config(config, |item| if let ConfigItem::Interface(i) = item {
+        if i.is_boot_hid() {
+            boot.push(i.number);
+        }
+    });
     boot
 }
 
+/// `b`'s device as the xHCI driver announced it.
+fn attached<'a>(b: &Bound, config_desc: &'a [u8]) -> AttachedDevice<'a> {
+    AttachedDevice { slot: b.slot, route: b.route, speed: b.cap.speed, desc: b.cap.desc, config_desc }
+}
+
 /// One device's turn on the controller thread, with its capability lent. True when the device
-/// needs polling.
+/// needs polling: also after input moved, since more is likely close behind, and while a HID
+/// input waits for room in the sink.
 fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), room: &mut usize) -> bool {
-    while let Some(job) = b.jobs.take::<P>() {
-        let result = run_job::<P>(b, &job);
-        job.finish::<P>(result);
+    let mut again = false;
+    if let Some(lent) = &mut b.pass {
+        lent.traffic = lent.link.serve::<P>(&mut b.cap.clone(), &mut lent.iso);
     }
     if let Some((a, streams)) = &mut b.audio {
         if streams.any_open::<P>() {
@@ -611,6 +887,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
             });
         }
         if got {
+            again = true;
             registry::bump::<P>(&registry::MIDI_SEQ);
         }
     }
@@ -620,7 +897,9 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
         match driver {
             SerialDriver::Acm(drv) => {
                 serial_moved |= drv.poll_tx(&mut cap, CONTROL_MS).is_ok_and(|n| n > 0);
-                serial_moved |= drv.poll_rx(&mut cap, POLL_MS).is_ok_and(|n| n > 0);
+                let got = drv.poll_rx(&mut cap, POLL_MS).is_ok_and(|n| n > 0);
+                serial_moved |= got;
+                again |= got;
                 if drv.descriptor().notification.is_some() {
                     let _ = drv.poll_notifications(&mut cap, POLL_MS, |state| shared.set_state(state.0));
                 }
@@ -653,6 +932,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
             shared.push_rx::<P>(frame);
         });
         if got {
+            again = true;
             registry::bump::<P>(&registry::NET_SEQ);
         }
     }
@@ -665,13 +945,17 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
                 sent += 1;
                 input(e);
             });
+            again |= sent > 0;
             *room = room.saturating_sub(sent);
             if *room < HID_ROOM {
+                again = true;
                 break;
             }
         }
+    } else {
+        again |= !b.hid.is_empty();
     }
-    b.needs_polling::<P>()
+    again || b.needs_polling::<P>()
 }
 
 /// A decoded MIDI event as the USB-MIDI packets that carry it.
@@ -697,14 +981,45 @@ fn errno(e: UsbError) -> i64 {
     })
 }
 
-/// Runs one PAL caller's job; its result (0, a count or a negative errno).
-fn run_job<P: Platform>(b: &mut Bound, job: &registry::Job) -> i64 {
-    let mut req = job.req.lock::<P>().take();
-    let result = exec_req::<P>(b, &mut req);
-    *job.req.lock::<P>() = req;
-    result
+/// The error a job's negative answer stands for.
+fn usb_error(e: i64) -> UsbError {
+    match i32::try_from(-e).unwrap_or(0) {
+        registry::EPIPE => UsbError::Stall,
+        registry::ETIMEDOUT => UsbError::Timeout,
+        registry::ENODEV => UsbError::Disconnected,
+        registry::EINVAL => UsbError::InvalidArg,
+        registry::EPERM => UsbError::PermissionDenied,
+        registry::EOVERFLOW => UsbError::Overflow,
+        _ => UsbError::Io,
+    }
 }
 
+/// Maker and product as the device names them, in ASCII; empty when it does not.
+fn read_name(cap: &mut LentCap) -> [u8; 48] {
+    let (mut name, mut n) = ([0u8; 48], 0);
+    let mut desc = [0; 18];
+    if cap.control_transfer(SetupPacket::get_descriptor(DESC_DEVICE, 0, 18), &mut desc, CONTROL_MS) != Ok(18) {
+        return name;
+    }
+    for index in [desc[14], desc[15]].into_iter().filter(|&index| index != 0) {
+        let start = if n == 0 { 0 } else { n + 1 };
+        // The last byte stays zero.
+        let Some(room) = name.get_mut(start..47).filter(|room| !room.is_empty()) else { break };
+        let mut text = [0; 47];
+        let Ok(got) = cap.get_string_ascii(index, &mut text) else { continue };
+        let got = got.min(room.len());
+        if got > 0 {
+            room[..got].copy_from_slice(&text[..got]);
+            if start > 0 {
+                name[n] = b' ';
+            }
+            n = start + got;
+        }
+    }
+    name
+}
+
+/// Runs one job; its result (0, a count or a negative errno).
 fn exec_req<P: Platform>(b: &mut Bound, req: &mut Option<Req>) -> i64 {
     let hal = |r: Result<(), makepad_os_core::hal::HalError>| r.map_or(-i64::from(registry::EIO), |()| 0);
     match req.as_mut() {
@@ -779,9 +1094,9 @@ fn exec_req<P: Platform>(b: &mut Bound, req: &mut Option<Req>) -> i64 {
             shared.stop();
             v.stop().map_or(-i64::from(registry::EIO), |()| 0)
         }
-        Some(Req::Xfer { req, buf }) => {
+        Some(Req::Xfer { caller, req, buf }) => {
             let Some(raw) = b.raw.as_mut() else { return -i64::from(registry::EBUSY) };
-            if !raw.allows(req) {
+            if !raw.allows(*caller, req, buf) {
                 return -i64::from(registry::EPERM);
             }
             let mut cap = b.cap.clone();
@@ -800,7 +1115,39 @@ fn exec_req<P: Platform>(b: &mut Bound, req: &mut Option<Req>) -> i64 {
                 Err(e) => errno(e),
             }
         }
-        None => -i64::from(registry::EINVAL),
+        Some(Req::Name) => {
+            registry::set_label::<P>(b.id, read_name(&mut b.cap.clone()));
+            0
+        }
+        Some(Req::PassControl { .. } | Req::PassConfigure { .. } | Req::PassInterface { .. } | Req::PassReset { .. }) if b.pass.is_none() => -i64::from(registry::ENODEV),
+        Some(Req::PassControl { setup, buf }) => b.cap.clone().control_transfer(*setup, buf, passthrough::REQUEST_MS).map_or_else(errno, |n| n as i64),
+        Some(Req::PassConfigure { config }) => {
+            let mut cap = b.cap.clone();
+            let Some(lent) = &mut b.pass else { return -i64::from(registry::ENODEV) };
+            lent.link.clear::<P>(|_| true);
+            passthrough::close_iso(&mut cap, &mut lent.iso, |_| true);
+            let result = cap.drop_endpoints()
+                .and_then(|()| passthrough::data_endpoints(config).chunks(16).try_for_each(|eps| cap.configure_endpoints(eps)))
+                .and_then(|()| lent.link.open_iso::<P>(&mut cap, &mut lent.iso, config, |_, setting| setting == 0));
+            result.map_or_else(errno, |()| 0)
+        }
+        Some(Req::PassInterface { interface, setting }) => {
+            let mut cap = b.cap.clone();
+            let Some(lent) = &mut b.pass else { return -i64::from(registry::ENODEV) };
+            lent.link.clear::<P>(|address| passthrough::is_endpoint_of(&b.cap.config, *interface, address));
+            passthrough::close_iso(&mut cap, &mut lent.iso, |i| i == *interface);
+            let result = cap.set_interface(*interface, *setting)
+                .and_then(|()| lent.link.open_iso::<P>(&mut cap, &mut lent.iso, &b.cap.config, |i, s| (i, s) == (*interface, *setting)));
+            result.map_or_else(errno, |()| 0)
+        }
+        Some(Req::PassReset { address }) => {
+            if let Some(lent) = &b.pass {
+                lent.link.clear::<P>(|a| a == *address);
+            }
+            b.cap.clone().reset_endpoint(*address).map_or_else(errno, |()| 0)
+        }
+        // `run_jobs` has these.
+        Some(Req::Claim { .. } | Req::Release) | None => -i64::from(registry::EINVAL),
     }
 }
 
@@ -808,17 +1155,17 @@ fn exec_req<P: Platform>(b: &mut Bound, req: &mut Option<Req>) -> i64 {
 fn wheel_raw_usb_accepts_only_descriptors_and_interrupt_input() {
     let wheel = RawDevice { access: RawAccess::WheelInput, ..RawDevice::default() };
     let control = |s: SetupPacket| UsbXferReq { kind: USB_XFER_CONTROL, setup: s.to_u64().to_le_bytes(), ..Default::default() };
-    assert!(wheel.allows(&control(SetupPacket::get_descriptor(2, 0, 9))));
-    assert!(wheel.allows(&control(SetupPacket::hid_get_report_descriptor(0, 296))));
-    assert!(!wheel.allows(&control(SetupPacket::hid_set_report(0, 2, 1, 8))));
-    assert!(!wheel.allows(&control(SetupPacket::new(0xc0, 6, 0, 0, 1))));
+    assert!(wheel.allows(Caller::GameHost, &control(SetupPacket::get_descriptor(2, 0, 9)), &[]));
+    assert!(wheel.allows(Caller::GameHost, &control(SetupPacket::hid_get_report_descriptor(0, 296)), &[]));
+    assert!(!wheel.allows(Caller::GameHost, &control(SetupPacket::hid_set_report(0, 2, 1, 8)), &[]));
+    assert!(!wheel.allows(Caller::GameHost, &control(SetupPacket::new(0xc0, 6, 0, 0, 1)), &[]));
     let mut xfer = UsbXferReq { kind: USB_XFER_INTERRUPT, endpoint: 0x81, ..Default::default() };
-    assert!(wheel.allows(&xfer));
+    assert!(wheel.allows(Caller::GameHost, &xfer, &[]));
     xfer.endpoint = 1;
-    assert!(!wheel.allows(&xfer));
-    assert!(RawDevice::default().allows(&xfer));
+    assert!(!wheel.allows(Caller::GameHost, &xfer, &[]));
+    assert!(RawDevice::default().allows(Caller::Other, &xfer, &[]));
     xfer.kind = USB_XFER_BULK;
-    assert!(!wheel.allows(&xfer));
+    assert!(!wheel.allows(Caller::GameHost, &xfer, &[]));
 }
 
 fn serial_config(driver: &mut SerialDriver, cap: &mut LentCap, cfg: &UsbSerialConfig) -> Result<(), UsbError> {
@@ -901,9 +1248,9 @@ fn raw_xfer(cap: &mut LentCap, raw: &mut RawDevice, req: &UsbXferReq, buf: &mut 
             match (req.kind, ep & 0x80 != 0) {
                 (USB_XFER_BULK, true) => cap.bulk_in(ep, buf, ms),
                 (USB_XFER_BULK, false) => cap.bulk_out(ep, buf, ms),
-                // Keep one read armed between wheel polls. The PAL reports
+                // Keep one read armed between the game host's polls. The PAL reports
                 // no sample as a timeout, distinct from a zero-length packet.
-                (_, true) if matches!(raw.access, RawAccess::WheelInput) => cap.poll_interrupt_in(ep, buf)?.ok_or(UsbError::Timeout),
+                (_, true) if matches!(raw.access, RawAccess::WheelInput | RawAccess::FlightBase(_)) => cap.poll_interrupt_in(ep, buf)?.ok_or(UsbError::Timeout),
                 (_, true) => cap.interrupt_in(ep, buf, ms),
                 (_, false) => cap.interrupt_out(ep, buf, ms),
             }

@@ -121,7 +121,7 @@ impl crate::state::WebGlContext {
     pub(crate) fn release_deleted_buffer(&mut self, candidate: Option<u64>) {
         let Some(id) = candidate else { return };
         if !self.buffers.get(&id).is_some_and(|b| b.deleted && b.gpu_id.is_some()) { return; }
-        let vao_ref = self.vaos.values().any(|v| v.element_array_buffer == Some(id)
+        let vao_ref = std::iter::once(&self.default_vao).chain(self.vaos.values()).any(|v| v.element_array_buffer == Some(id)
             || v.attribs.iter().any(|a| a.buffer == Some(id)));
         let tf_ref = std::iter::once(&self.default_tf).chain(self.transform_feedbacks.values())
             .any(|tf| tf.bindings.iter().any(|b| b.buffer == Some(id)));

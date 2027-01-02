@@ -7,16 +7,20 @@
 //! packing goal to hold a large object. The sections follow the directory back to back:
 //!
 //! ```text
-//! [0, 40)       FileHeader: MAGIC_PACK, schema 1, kind 1, flags 0, dir_off 40, dir_count 5
-//! [40, 400)     directory: five Raw rows, sections 1..=5 in this order
+//! [0, 40)       FileHeader: MAGIC_PACK, schema 2, kind 1, flags 0, dir_off 40, dir_count 6
+//! [40, 472)     directory: six Raw rows, sections 1..=6 in this order
 //! 1 FRAME_TABLE FrameDirEntry (84 B) per frame; frame_id is its index
 //! 2 DICT_POOL   DictEntry (64 B) per dictionary, ascending dict_id; then their bytes in order
 //! 3 RECORDS     RecordEntry (50 B) per record, in stream order: they tile the stream
 //! 4 RECORD_IDS  u32 per record: indexes into RECORDS, in ascending id order
 //! 5 FRAME_DATA  the frames' stored bytes, in frame order: they tile the section
+//! 6 LINES       the functions' line tables (crate::lines), or nothing
 //! ```
 //!
-//! Integrity is a chain of SHA-256 digests below the head (the first 400 bytes, which an index
+//! A function record is stored without its line table, which only LINES holds. Nothing that links
+//! code reads that section: a pack whose LINES is empty or damaged serves its records all the same.
+//!
+//! Integrity is a chain of SHA-256 digests below the head (the first 472 bytes, which an index
 //! names by digest): each directory row's digest covers its section's stored bytes, and each
 //! frame's covers its stored bytes, so a range reader checks exactly what it reads. A frame
 //! decodes exactly: its declared size, nothing left over. This crate stores and compares digests;
@@ -57,7 +61,7 @@ impl<F: Fn(&[u8]) -> Digest32> Sha256 for F {
 }
 
 /// The pack schema ([`FileHeader::schema`]).
-pub const PACK_SCHEMA: u16 = 1;
+pub const PACK_SCHEMA: u16 = 2;
 /// The pack file kind ([`FileHeader::kind`]): the only one.
 pub const PACK_KIND: u16 = 1;
 /// The header flags a pack may set: none yet.
@@ -82,10 +86,12 @@ pub enum PackSection {
     Records = 3,
     RecordIds = 4,
     FrameData = 5,
+    Lines = 6,
 }
 
 impl PackSection {
-    pub const ALL: [PackSection; 5] = [PackSection::FrameTable, PackSection::DictPool, PackSection::Records, PackSection::RecordIds, PackSection::FrameData];
+    pub const ALL: [PackSection; 6] = [PackSection::FrameTable, PackSection::DictPool, PackSection::Records, PackSection::RecordIds, PackSection::FrameData,
+        PackSection::Lines];
 
     pub fn from_u16(v: u16) -> Result<Self, WireError> {
         PackSection::ALL.into_iter().find(|s| *s as u16 == v).ok_or(WireError::UnknownTag { field: "pack section", tag: v as u64 })
@@ -98,6 +104,7 @@ impl PackSection {
             PackSection::Records => "record table digest",
             PackSection::RecordIds => "record id table digest",
             PackSection::FrameData => "frame data digest",
+            PackSection::Lines => "line section digest",
         }
     }
 }
@@ -257,20 +264,20 @@ fn entry_at<T>(bytes: &[u8], i: u64, len: usize, decode: fn(&mut WireReader<'_>)
     decode(&mut WireReader::new(item))
 }
 
-/// A pack's checked head: its header and five section rows.
+/// A pack's checked head: its header and six section rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackLayout {
     header: FileHeader,
-    rows: [SectionDirRow; 5],
+    rows: [SectionDirRow; 6],
 }
 
 impl PackLayout {
     /// The head's length: header and directory. An index names a pack by this prefix's digest.
-    pub const HEAD_LEN: usize = FileHeader::LEN + 5 * SectionDirRow::LEN;
+    pub const HEAD_LEN: usize = FileHeader::LEN + PackSection::ALL.len() * SectionDirRow::LEN;
 
     /// The layout of a `file_len`-byte pack whose first [`PackLayout::HEAD_LEN`] bytes are `head`:
     /// the header ([`FileHeader::validate`] with the pack's magic, schema and flags; its kind;
-    /// a directory of exactly the five rows right after it), then the rows: [`read_dir`], each
+    /// a directory of exactly the six rows right after it), then the rows: [`read_dir`], each
     /// the expected section, stored raw, starting where the previous one ends, the last ending
     /// the file; and the row counts agree with the section lengths. Digests are checked as the
     /// sections are read ([`PackTables::parse`]).
@@ -286,7 +293,7 @@ impl PackLayout {
         let dir = r.take(PackSection::ALL.len() * SectionDirRow::LEN)?;
         r.finish()?;
         let none = SectionDirRow { section: 0, encoding: 0, flags: 0, offset: 0, stored_len: 0, raw_len: 0, count: 0, sha256: Digest32::ZERO };
-        let mut rows = [none; 5];
+        let mut rows = [none; 6];
         let mut end = PackLayout::HEAD_LEN as u64;
         read_dir(&header, dir, SECTION_FLAGS, |i, row| {
             let slot = rows.get_mut(to_usize(i, "pack directory")?).ok_or(WireError::Invalid { field: "pack directory" })?;
@@ -335,6 +342,10 @@ impl PackLayout {
         if records > u32::MAX as u64 {
             return Err(WireError::Overflow { field: "record count" });
         }
+        let lines = self.row(PackSection::Lines);
+        if lines.count != if lines.stored_len == 0 { 0 } else { records } {
+            return Err(WireError::Invalid { field: "line table count" });
+        }
         Ok(())
     }
 
@@ -344,6 +355,17 @@ impl PackLayout {
 
     pub fn row(&self, section: PackSection) -> &SectionDirRow {
         &self.rows[section as usize - 1]
+    }
+
+    /// The pack's line tables from the stored bytes of its LINES section, which nothing before
+    /// this has checked.
+    #[cfg(any(test, feature = "alloc"))]
+    pub fn lines(&self, section: &[u8], sha: &impl Sha256) -> Result<crate::lines::PackLines, WireError> {
+        let row = self.row(PackSection::Lines);
+        if section.len() as u64 != row.stored_len || sha.sha256(section) != row.sha256 {
+            return Err(WireError::Invalid { field: PackSection::Lines.digest_field() });
+        }
+        crate::lines::PackLines::decode(section, self.row(PackSection::Records).count)
     }
 
     /// The file range of the four table sections, between the head and the frame data: one read.
@@ -732,19 +754,23 @@ impl PackDirectory {
         let t = self.tables();
         let row = match t.find(&id) {
             Some(row) => row,
-            None => {
-                let start = *self.starts.get(to_usize(loc.frame_id, "record frame")?).ok_or(WireError::OutOfBounds { field: "record frame" })?;
-                let at = checked_range(start, loc.raw_offset, self.raw_len, "record offset")?;
-                // Records lie in stream order.
-                let (mut lo, mut hi) = (0, t.record_count());
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if t.record_entry(mid)?.stream_off < at { lo = mid + 1; } else { hi = mid; }
-                }
-                t.record(lo).ok_or(WireError::Invalid { field: "record locator" })?
-            }
+            None => t.record(self.ordinal(loc)?).ok_or(WireError::Invalid { field: "record locator" })?,
         };
         self.spans(row, RecordKind::Fn, loc)
+    }
+
+    /// The place in stream order of the record `loc` names.
+    pub fn ordinal(&self, loc: &FrameLocator) -> Result<u64, WireError> {
+        let t = self.tables();
+        let start = *self.starts.get(to_usize(loc.frame_id, "record frame")?).ok_or(WireError::OutOfBounds { field: "record frame" })?;
+        let at = checked_range(start, loc.raw_offset, self.raw_len, "record offset")?;
+        // Records lie in stream order.
+        let (mut lo, mut hi) = (0, t.record_count());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if t.record_entry(mid)?.stream_off < at { lo = mid + 1; } else { hi = mid; }
+        }
+        Ok(lo)
     }
 
     /// Ordered packs supply the record ordinal. The checked directory
@@ -821,7 +847,13 @@ const LZ4_MATCH_MARGIN: usize = 12;
 /// ...and the block's last bytes, this many, are literals.
 const LZ4_LAST_LITERALS: usize = 5;
 const LZ4_MAX_OFFSET: usize = 65_535;
-const LZ4_HASH_BITS: u32 = 12;
+/// The bytes the encoder's hash and match test cover: more than the format's shortest match, for
+/// cheaper sequences and better candidates in machine code and digests.
+const LZ4_PREFIX: usize = 5;
+/// The size of the encoder's position table, and of the one for inputs up to [`LZ4_SMALL`].
+const LZ4_HASH_BITS: u32 = 14;
+const LZ4_SMALL_HASH_BITS: u32 = 12;
+const LZ4_SMALL: usize = 4 << 10;
 
 /// Decodes one LZ4 block `src` into exactly `dst`. Matches may reach back into `dict` (its bytes
 /// as if they preceded the output; empty for none). Strict, never reading or writing outside
@@ -835,21 +867,41 @@ pub fn lz4_decode(src: &[u8], dict: &[u8], dst: &mut [u8]) -> Result<(), WireErr
         let token = *src.get(ip).ok_or(WireError::Truncated { at: ip, need: 1 })?;
         ip += 1;
         let mut lit = (token >> 4) as usize;
-        if lit == 15 {
-            lit = lz4_length(src, &mut ip, lit, n - op)?;
+        if lit < 15 && token & 0x0f < 15 && src.len() - ip > 16 && n - op >= 48 {
+            // The common sequence, with room to spare: at most 14 literals and 18 match bytes.
+            // Any other one, refused ones too, starts over below.
+            let (at, len) = (op + lit, (token & 0x0f) as usize + LZ4_MIN_MATCH);
+            let off = u16::from_le_bytes([src[ip + lit], src[ip + lit + 1]]) as usize;
+            lz4_copy::<16>(dst, op, src, ip);
+            if off >= 16 && off <= at {
+                lz4_step::<16>(dst, at, off);
+                if len > 16 { lz4_step::<2>(dst, at + 16, off); }
+                (ip, op) = (ip + lit + 2, at + len);
+                continue;
+            }
         }
-        let lit_end = ip.checked_add(lit).filter(|&e| e <= src.len()).ok_or(WireError::Truncated { at: ip, need: lit })?;
-        let out_end = op.checked_add(lit).filter(|&e| e <= n).ok_or(WireError::Invalid { field: "lz4 output length" })?;
-        dst[op..out_end].copy_from_slice(&src[ip..lit_end]);
-        (ip, op) = (lit_end, out_end);
-        if ip == src.len() {
-            if token & 0x0f != 0 {
-                return Err(WireError::Invalid { field: "lz4 end of block" });
+        if lit < 15 && src.len() - ip > 16 && n - op >= 16 {
+            // A fixed-size copy: what it writes past the literals is overwritten or refused. An
+            // offset follows, as more input remains than these literals can take.
+            lz4_copy::<16>(dst, op, src, ip);
+            (ip, op) = (ip + lit, op + lit);
+        } else {
+            if lit == 15 {
+                lit = lz4_length(src, &mut ip, lit, n - op)?;
             }
-            if op != n {
-                return Err(WireError::Invalid { field: "lz4 output length" });
+            let lit_end = ip.checked_add(lit).filter(|&e| e <= src.len()).ok_or(WireError::Truncated { at: ip, need: lit })?;
+            let out_end = op.checked_add(lit).filter(|&e| e <= n).ok_or(WireError::Invalid { field: "lz4 output length" })?;
+            dst[op..out_end].copy_from_slice(&src[ip..lit_end]);
+            (ip, op) = (lit_end, out_end);
+            if ip == src.len() {
+                if token & 0x0f != 0 {
+                    return Err(WireError::Invalid { field: "lz4 end of block" });
+                }
+                if op != n {
+                    return Err(WireError::Invalid { field: "lz4 output length" });
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let off = src.get(ip..ip + 2).ok_or(WireError::Truncated { at: ip, need: 2 })?;
         let off = u16::from_le_bytes([off[0], off[1]]) as usize;
@@ -864,21 +916,62 @@ pub fn lz4_decode(src: &[u8], dict: &[u8], dst: &mut [u8]) -> Result<(), WireErr
         if n - op < LZ4_MATCH_MARGIN || len > n - LZ4_LAST_LITERALS - op {
             return Err(WireError::Invalid { field: "lz4 end of block" });
         }
-        let (start, end) = (op, op + len);
-        if off > start {
-            // the match begins in the dictionary
-            let back = off - start;
-            let from = dict.len().checked_sub(back).ok_or(WireError::Invalid { field: "lz4 offset" })?;
-            let k = back.min(len);
-            dst[op..op + k].copy_from_slice(&dict[from..from + k]);
-            op += k;
+        if off <= op {
+            lz4_repeat(dst, op, off, len);
+            op += len;
+            continue;
         }
-        // the rest from the output itself: a repeating pattern when it overlaps
-        while op < end {
-            let dist = if off <= start { op - start + off } else { off };
-            let k = dist.min(end - op);
-            dst.copy_within(op - dist..op - dist + k, op);
-            op += k;
+        // The match begins in the dictionary, and goes on at the start of the output.
+        let back = off - op;
+        let from = dict.len().checked_sub(back).ok_or(WireError::Invalid { field: "lz4 offset" })?;
+        let k = back.min(len);
+        dst[op..op + k].copy_from_slice(&dict[from..from + k]);
+        op += k;
+        if k < len {
+            lz4_repeat(dst, op, off, len - k);
+            op += len - k;
+        }
+    }
+}
+
+#[inline(always)]
+fn lz4_copy<const N: usize>(dst: &mut [u8], to: usize, src: &[u8], from: usize) {
+    dst[to..to + N].copy_from_slice(&src[from..from + N]);
+}
+
+/// Copies `N` bytes from `off >= N` back.
+#[inline(always)]
+fn lz4_step<const N: usize>(dst: &mut [u8], at: usize, off: usize) {
+    let bytes: [u8; N] = dst[at - off..at - off + N].try_into().unwrap();
+    dst[at..at + N].copy_from_slice(&bytes);
+}
+
+/// Writes the `len` bytes at `at` that repeat those `off` back (`1..=at`): a pattern when they
+/// overlap. Short matches take fixed-size steps where `dst` has room for whole ones; the bytes
+/// past the match are the next sequence's to write.
+#[inline(always)]
+fn lz4_repeat(dst: &mut [u8], at: usize, off: usize, len: usize) {
+    let room = dst.len() - at;
+    if off >= 16 && len <= 32 && room >= 32 {
+        lz4_step::<16>(dst, at, off);
+        if len > 16 { lz4_step::<16>(dst, at + 16, off); }
+    } else if off >= 8 && len <= 24 && room >= 24 {
+        lz4_step::<8>(dst, at, off);
+        lz4_step::<8>(dst, at + 8, off);
+        if len > 16 { lz4_step::<8>(dst, at + 16, off); }
+    } else if off >= len {
+        dst.copy_within(at - off..at - off + len, at);
+    } else if off == 1 {
+        let byte = dst[at - 1];
+        dst[at..at + len].fill(byte);
+    } else {
+        // Each copy doubles the pattern the next one can take.
+        let (from, end) = (at - off, at + len);
+        let mut at = at;
+        while at < end {
+            let k = (at - from).min(end - at);
+            dst.copy_within(from..from + k, at);
+            at += k;
         }
     }
 }
@@ -899,17 +992,76 @@ fn lz4_length(src: &[u8], ip: &mut usize, mut len: usize, room: usize) -> Result
 }
 
 /// Encodes `src` as one LZ4 block that [`lz4_decode`] decodes against the same `dict` (its last
-/// 65,535 bytes count): greedy matching on a 4,096-entry hash of 4-byte sequences, no allocation,
-/// deterministic. Returns the block's length.
+/// 65,535 bytes count): greedy matching on a hash of [`LZ4_PREFIX`]-byte sequences, no allocation
+/// (its table takes 64 KiB of stack), deterministic. Returns the block's length.
 pub fn lz4_encode(src: &[u8], dict: &[u8], w: &mut impl WireWriter) -> Result<u64, WireError> {
     let mut out = Counted { w, n: 0 };
-    lz4_append(src, dict, &mut out)?;
+    lz4_append::<LZ4_PREFIX>(src, dict, &mut out)?;
     Ok(out.n)
 }
 
-fn lz4_append(src: &[u8], dict: &[u8], out: &mut impl WireWriter) -> Result<(), WireError> {
-    let tail = lz4_matches(src, dict, |literals, offset, len| lz4_sequence(out, literals, Some((offset, len))))?;
+/// [`lz4_encode`] for tables of small numbers ([`crate::blocks`]), where the shortest matches
+/// pay: slower, and shorter there.
+#[cfg(any(test, feature = "alloc"))]
+pub(crate) fn lz4_encode_table(src: &[u8], w: &mut impl WireWriter) -> Result<(), WireError> {
+    lz4_append::<LZ4_MIN_MATCH>(src, &[], w)
+}
+
+fn lz4_append<const PREFIX: usize>(src: &[u8], dict: &[u8], out: &mut impl WireWriter) -> Result<(), WireError> {
+    let mut sequences = Sequences::new(src, out);
+    let tail = lz4_matches::<PREFIX>(src, dict, |from, to, offset, len| sequences.put(from, to, offset, len))?;
+    sequences.flush()?;
     lz4_sequence(out, &src[tail..], None)
+}
+
+/// The writer of a block's matched sequences. It gathers the short ones, so that each costs a
+/// few fixed-size stores and the output takes them a buffer at a time.
+struct Sequences<'a, W> {
+    src: &'a [u8],
+    w: &'a mut W,
+    buf: [u8; LZ4_GATHER],
+    n: usize,
+}
+
+const LZ4_GATHER: usize = 2 << 10;
+
+impl<'a, W: WireWriter> Sequences<'a, W> {
+    /// The most a gathered sequence stores: its token, 16 bytes of literals, its offset and one
+    /// length byte.
+    const ROOM: usize = 20;
+
+    fn new(src: &'a [u8], w: &'a mut W) -> Self {
+        Self { src, w, buf: [0; LZ4_GATHER], n: 0 }
+    }
+
+    /// The literals `src[from..to]`, then a match.
+    #[inline(always)]
+    fn put(&mut self, from: usize, to: usize, offset: usize, len: usize) -> Result<(), WireError> {
+        let (literals, more) = (to - from, len - LZ4_MIN_MATCH);
+        if self.n + Self::ROOM > LZ4_GATHER { self.flush()?; }
+        // A match starts 12 bytes before the end at the latest, so only a block's last sequences
+        // lack 16 bytes to copy.
+        if literals >= 15 || more >= 15 + 255 || self.src.len() - from < 16 {
+            self.flush()?;
+            return lz4_sequence(self.w, &self.src[from..to], Some((offset, len)));
+        }
+        let out = &mut self.buf[self.n..self.n + Self::ROOM];
+        out[0] = (literals as u8) << 4 | more.min(15) as u8;
+        lz4_copy::<16>(out, 1, self.src, from);
+        out[1 + literals..3 + literals].copy_from_slice(&(offset as u16).to_le_bytes());
+        self.n += 3 + literals;
+        if more >= 15 {
+            out[3 + literals] = (more - 15) as u8;
+            self.n += 1;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), WireError> {
+        self.w.put(&self.buf[..self.n])?;
+        self.n = 0;
+        Ok(())
+    }
 }
 
 /// Independent chunks of one LZ4 block. Offsets never cross a chunk
@@ -928,14 +1080,16 @@ impl<'a> Lz4Chunk<'a> {
     pub fn encode(source: &'a [u8]) -> Result<Self, WireError> {
         let mut first = None;
         let mut inside = Vec::with_capacity(source.len() / 2);
-        let tail = lz4_matches(source, &[], |literals, offset, len| {
+        let mut sequences = Sequences::new(source, &mut inside);
+        let tail = lz4_matches::<LZ4_PREFIX>(source, &[], |from, to, offset, len| {
             if first.is_none() {
-                first = Some((literals.len(), offset, len));
+                first = Some((to, offset, len));
                 Ok(())
             } else {
-                lz4_sequence(&mut inside, literals, Some((offset, len)))
+                sequences.put(from, to, offset, len)
             }
         })?;
+        sequences.flush()?;
         Ok(Self { source, first, inside, tail })
     }
 
@@ -1020,47 +1174,76 @@ impl Lz4Block {
     }
 }
 
-fn lz4_matches(src: &[u8], dict: &[u8], emit: impl FnMut(&[u8], usize, usize) -> Result<(), WireError>)
+/// Passes each match to `emit`, with the literals before it (`src[from..to]`), its offset and its
+/// length. Returns where the last literals start.
+fn lz4_matches<const PREFIX: usize>(src: &[u8], dict: &[u8], emit: impl FnMut(usize, usize, usize, usize) -> Result<(), WireError>)
     -> Result<usize, WireError> {
     // Independent desktop frames never need to test whether a candidate
     // or an extension crosses the dictionary boundary.
-    if dict.is_empty() { lz4_scan::<false>(src, dict, emit) } else { lz4_scan::<true>(src, dict, emit) }
+    if !dict.is_empty() {
+        lz4_scan::<PREFIX, true, LZ4_HASH_BITS, { 1 << LZ4_HASH_BITS }>(src, dict, emit)
+    } else if src.len() > LZ4_SMALL {
+        lz4_scan::<PREFIX, false, LZ4_HASH_BITS, { 1 << LZ4_HASH_BITS }>(src, dict, emit)
+    } else {
+        lz4_scan::<PREFIX, false, LZ4_SMALL_HASH_BITS, { 1 << LZ4_SMALL_HASH_BITS }>(src, dict, emit)
+    }
 }
 
-fn lz4_scan<const DICT: bool>(src: &[u8], dict: &[u8], mut emit: impl FnMut(&[u8], usize, usize) -> Result<(), WireError>)
-    -> Result<usize, WireError> {
-    let dict = if DICT { &dict[dict.len().saturating_sub(LZ4_MAX_OFFSET)..] } else { &[][..] };
+fn lz4_scan<const PREFIX: usize, const DICT: bool, const BITS: u32, const SLOTS: usize>(src: &[u8], dict: &[u8],
+    mut emit: impl FnMut(usize, usize, usize, usize) -> Result<(), WireError>) -> Result<usize, WireError> {
+    // Positions count from the dictionary's start. Only whole words from either slice are read,
+    // so a dictionary shorter than one is of no use.
+    let dict = if DICT && dict.len() >= 8 { &dict[dict.len().saturating_sub(LZ4_MAX_OFFSET)..] } else { &[][..] };
     let (dl, n) = (dict.len(), src.len());
     if dl + n >= u32::MAX as usize {
         return Err(WireError::Overflow { field: "lz4 input" });
     }
     let at = |p: usize| if p < dl { dict[p] } else { src[p - dl] };
-    // Only whole words from either slice enter the hash table.
     let word = |p: usize| {
-        let bytes = if p < dl { &dict[p..] } else { &src[p - dl..] };
-        u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        let (bytes, p) = if p < dl { (dict, p) } else { (src, p - dl) };
+        u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap())
     };
-    let hash = |seq: u32| (seq.wrapping_mul(2_654_435_761) >> (32 - LZ4_HASH_BITS)) as usize;
-    let mut table = [u32::MAX; 1 << LZ4_HASH_BITS];
-    for p in 0..dl.saturating_sub(3) {
+    let unused = 64 - 8 * PREFIX as u32;
+    let hash = |word: u64| ((word << unused).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS)) as usize;
+    // Whether the match test covers `q`, a position before `p` within reach. A probe ahead can
+    // leave a position in the table that a match then passes.
+    let hit = |p: usize, q: usize, at_p: u64| p.wrapping_sub(q).wrapping_sub(1) < LZ4_MAX_OFFSET && (at_p ^ word(q)) << unused == 0;
+    // An empty slot names position 0, a candidate like any other: its bytes are compared.
+    let mut table = [0u32; SLOTS];
+    for p in 0..dl.saturating_sub(7) {
         table[hash(word(p))] = p as u32;
     }
     let mut anchor = 0;
     if n > LZ4_MATCH_MARGIN {
         let (last_start, last_end) = (n - LZ4_MATCH_MARGIN, n - LZ4_LAST_LITERALS);
-        let mut i = 0;
+        let mut i = usize::from(dl == 0);
         while i <= last_start {
-            let p = dl + i;
-            let seq = word(p);
-            let h = hash(seq);
-            let cand = table[h] as usize;
-            table[h] = p as u32;
-            if cand == u32::MAX as usize || p - cand > LZ4_MAX_OFFSET || word(cand) != seq {
-                i += 1 + ((i - anchor) >> 6);
+            // Look up two positions before testing the first, whose test is hard to predict.
+            let here = word(dl + i);
+            let slot = &mut table[hash(here)];
+            let mut cand = *slot as usize;
+            *slot = (dl + i) as u32;
+            let step = 1 + ((i - anchor) >> 6);
+            let next = i + step;
+            if next <= last_start {
+                let there = word(dl + next);
+                let slot = &mut table[hash(there)];
+                let second = *slot as usize;
+                *slot = (dl + next) as u32;
+                if !hit(dl + i, cand, here) {
+                    if !hit(dl + next, second, there) {
+                        i = next + step;
+                        continue;
+                    }
+                    (i, cand) = (next, second);
+                }
+            } else if !hit(dl + i, cand, here) {
+                i = next;
                 continue;
             }
+            let offset = dl + i - cand;
             let (mut i0, mut c) = (i, cand);
-            let mut len = LZ4_MIN_MATCH;
+            let mut len = PREFIX;
             // Long runs in index tables and record headers are common. A
             // match starting in the dictionary can cross into src, so use
             // the byte path there and for the final partial word.
@@ -1087,10 +1270,10 @@ fn lz4_scan<const DICT: bool>(src: &[u8], dict: &[u8], mut emit: impl FnMut(&[u8
             while i0 > anchor && c > 0 && at(c - 1) == src[i0 - 1] {
                 (i0, c, len) = (i0 - 1, c - 1, len + 1);
             }
-            emit(&src[anchor..i0], p - cand, len)?;
+            emit(anchor, i0, offset, len)?;
             i = i0 + len;
             anchor = i;
-            table[hash(word(dl + i - 2))] = (dl + i - 2) as u32;
+            if i <= n - 6 { table[hash(word(dl + i - 2))] = (dl + i - 2) as u32; }
         }
     }
     Ok(anchor)
@@ -1188,11 +1371,8 @@ impl Lz4Optimal {
         lit_end.clear();
         lit_end.resize(n + 1, 0);
         if n <= LZ4_MATCH_MARGIN { return Ok(()); }
-        let mut at = 0;
-        lz4_matches(src, dict, |literals, offset, length| {
-            at += literals.len();
+        lz4_matches::<LZ4_PREFIX>(src, dict, |_, at, offset, length| {
             (len[at], off[at], lit_end[at]) = (length as u32, offset as u16, length as u32);
-            at += length;
             Ok(())
         })?;
         let bytes = if dict.is_empty() { src } else {
@@ -1345,8 +1525,8 @@ impl<W: WireWriter> WireWriter for Counted<'_, W> {
 }
 
 /// A checked, immutable schema-2 record. Keep the decoded fields paired
-/// with the exact bytes that passed validation, including the diagnostic
-/// tail, so a pack can copy them without another encode.
+/// with the exact bytes that passed validation, so a pack can copy one
+/// without a line table and no other encode.
 #[cfg(any(test, feature = "alloc"))]
 #[derive(Clone, Copy)]
 pub struct EncodedFunction<'a> {
@@ -1362,7 +1542,17 @@ impl<'a> EncodedFunction<'a> {
     }
 
     pub fn record(&self) -> &crate::record::StampedFnRecord<'a> { &self.record }
-    pub fn encoded_len(&self) -> u64 { self.bytes.len() as u64 }
+    /// The length a pack stores.
+    pub fn stored_len(&self) -> Result<u64, WireError> {
+        let lines = self.record.body.diag.lines();
+        let removed = if lines.is_empty() { 0 } else { crate::record::DiagEntry::HEAD_LEN + lines.len() };
+        Ok((self.bytes.len() - removed) as u64)
+    }
+
+    /// The identity-independent body digest, including diagnostics other than lines.
+    pub fn body_digest(&self, sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Digest32, WireError> {
+        self.record.stored_digest(self.bytes, &Digest32::ZERO, &Digest32::ZERO, sha256)
+    }
 }
 
 /// Builds a pack: dictionaries, then records in stream order with frame cuts between them.
@@ -1374,6 +1564,7 @@ pub struct PackBuilder<'d> {
     records: Vec<RecordEntry>,
     /// Where each run of frames starts in the stream, and the dictionary its frames use.
     cuts: Vec<(u64, Option<FileId16>)>,
+    lines: crate::lines::PackLinesBuilder,
     optimal: bool,
 }
 
@@ -1386,10 +1577,11 @@ impl<'d> PackBuilder<'d> {
         if frame_raw_max == 0 || frame_raw_max > MAX_FRAME_RAW_LEN {
             return Err(WireError::Invalid { field: "frame size" });
         }
-        Ok(PackBuilder { frame_raw_max, dicts: Vec::new(), stream: Vec::new(), records: Vec::new(), cuts: alloc::vec![(0, None)], optimal: false })
+        Ok(PackBuilder { frame_raw_max, dicts: Vec::new(), stream: Vec::new(), records: Vec::new(), cuts: alloc::vec![(0, None)],
+            lines: Default::default(), optimal: false })
     }
 
-    /// Compresses the frames with [`Lz4Optimal`].
+    /// Compresses the frames and line tables with [`Lz4Optimal`].
     pub fn optimal(mut self) -> Self {
         self.optimal = true;
         self
@@ -1435,23 +1627,40 @@ impl<'d> PackBuilder<'d> {
         Ok(())
     }
 
-    /// Appends `record` to the stream (checked as it is encoded).
+    /// Appends `record` to the stream (checked as it is encoded); a function's line table goes
+    /// to LINES.
     pub fn push(&mut self, record: &Record<'_>) -> Result<RecordEntry, WireError> {
-        self.append(record.id(), record.kind(), |out| record.encode(out))
+        match record {
+            Record::Fn(r) => self.append(r.object_id, RecordKind::Fn, Some(r), |out| r.without_lines().encode(out)),
+            Record::Data(_) => self.append(record.id(), record.kind(), None, |out| record.encode(out)),
+        }
     }
 
     /// Opt-in schema-2 body. A legacy record reader still rejects its header.
     pub fn push_stamped(&mut self, record: &crate::record::StampedFnRecord<'_>) -> Result<RecordEntry, WireError> {
-        self.append(record.body.object_id, RecordKind::Fn, |out| record.encode(out))
+        self.append(record.body.object_id, RecordKind::Fn, Some(&record.body), |out| record.without_lines().encode(out))
     }
 
     pub fn push_encoded(&mut self, record: &EncodedFunction<'_>) -> Result<RecordEntry, WireError> {
-        self.append(record.record.body.object_id, RecordKind::Fn, |out| out.put(record.bytes))
+        let body = &record.record.body;
+        self.append(body.object_id, RecordKind::Fn, Some(body), |out| {
+            if body.diag.lines().is_empty() { return out.put(record.bytes); }
+            let ids = [&body.object_id, &body.fn_code_key, &body.cert_digest];
+            record.record.stored_parts(record.bytes, &[], ids, |parts| {
+                parts.iter().try_for_each(|part| out.put(part))
+            })?
+        })
     }
 
-    fn append(&mut self, id: Digest32, kind: RecordKind, encode: impl FnOnce(&mut Vec<u8>) -> Result<(), WireError>) -> Result<RecordEntry, WireError> {
+    /// The function `id`, with the line table `lines`, shares the code of `record`, the last one
+    /// pushed.
+    pub fn share_lines(&mut self, record: &crate::record::FnRecord<'_>, id: Digest32, lines: &[u8]) -> Result<(), WireError> {
+        self.lines.sharer(record, &id, lines)
+    }
+
+    fn append(&mut self, id: Digest32, kind: RecordKind, body: Option<&crate::record::FnRecord<'_>>, encode: impl FnOnce(&mut Vec<u8>) -> Result<(), WireError>) -> Result<RecordEntry, WireError> {
         let at = self.stream.len();
-        if let Err(e) = encode(&mut self.stream) {
+        if let Err(e) = encode(&mut self.stream).and_then(|()| self.lines.record(body)) {
             self.stream.truncate(at);
             return Err(e);
         }
@@ -1499,6 +1708,7 @@ impl<'d> PackBuilder<'d> {
         }
         out.resize(need, 0);
         let mut frame_id = 0;
+        let mut frame_digest = Digest32::ZERO;
         let mut cursor = PackLayout::HEAD_LEN;
         let mut optimal = self.optimal.then(Lz4Optimal::default);
         for (start, stop, dict) in runs {
@@ -1511,7 +1721,7 @@ impl<'d> PackBuilder<'d> {
                 let offset = out.len();
                 match &mut optimal {
                     Some(encoder) => { encoder.encode(raw, dict_bytes, &mut out)?; }
-                    None => lz4_append(raw, dict_bytes, &mut out)?,
+                    None => lz4_append::<LZ4_PREFIX>(raw, dict_bytes, &mut out)?,
                 }
                 let (encoding, dict_id) = if out.len() - offset < raw.len() {
                     (SectionEncoding::Lz4Block, dict)
@@ -1523,6 +1733,7 @@ impl<'d> PackBuilder<'d> {
                 let stored = &out[offset..];
                 let entry = FrameDirEntry { frame_id, encoding, stored_off: offset as u64, stored_len: stored.len() as u64,
                     raw_len: raw.len() as u64, sha256: sha.sha256(stored), dict_id };
+                frame_digest = entry.sha256;
                 let mut row = crate::SliceWriter::new(&mut out[cursor..cursor + FrameDirEntry::LEN]);
                 entry.encode(&mut row)?;
                 row.finish()?;
@@ -1531,6 +1742,9 @@ impl<'d> PackBuilder<'d> {
                 at += raw.len() as u64;
             }
         }
+        let data_len = out.len() as u64 - data_off;
+        out.put(&self.lines.finish(self.optimal)?)?;
+        let lines_len = out.len() as u64 - data_off - data_len;
         let mut tables = crate::SliceWriter::new(&mut out[cursor..need]);
         let mut off = 0;
         for d in &self.dicts {
@@ -1542,17 +1756,19 @@ impl<'d> PackBuilder<'d> {
         for i in &order { tables.put_u32(*i)?; }
         tables.finish()?;
 
-        let counts = [frames, self.dicts.len() as u64, n_records as u64, n_records as u64, frames];
+        let counts = [frames, self.dicts.len() as u64, n_records as u64, n_records as u64, frames, if lines_len == 0 { 0 } else { n_records as u64 }];
+        let lens = [lens[0], lens[1], lens[2], lens[3], data_len, lines_len];
         let file_len = out.len() as u64;
         let (head, mut tail) = out.split_at_mut(PackLayout::HEAD_LEN);
         let mut header = crate::SliceWriter::new(head);
-        FileHeader { magic: MAGIC_PACK, schema: PACK_SCHEMA, kind: PACK_KIND, flags: PACK_FLAGS, file_len, dir_off: FileHeader::LEN as u64, dir_count: 5 }
+        FileHeader { magic: MAGIC_PACK, schema: PACK_SCHEMA, kind: PACK_KIND, flags: PACK_FLAGS, file_len, dir_off: FileHeader::LEN as u64, dir_count: PackSection::ALL.len() as u64 }
             .encode(&mut header)?;
         let mut at = PackLayout::HEAD_LEN as u64;
         for (i, s) in PackSection::ALL.into_iter().enumerate() {
-            let len = lens.get(i).copied().unwrap_or(tail.len() as u64);
+            let len = lens[i];
             let (bytes, rest) = tail.split_at_mut(len as usize);
-            SectionDirRow { section: s as u16, encoding: SectionEncoding::Raw as u16, flags: 0, offset: at, stored_len: len, raw_len: len, count: counts[i], sha256: sha.sha256(bytes) }
+            let sha256 = if frames == 1 && s == PackSection::FrameData { frame_digest } else { sha.sha256(bytes) };
+            SectionDirRow { section: s as u16, encoding: SectionEncoding::Raw as u16, flags: 0, offset: at, stored_len: len, raw_len: len, count: counts[i], sha256 }
                 .encode(&mut header)?;
             at += len;
             tail = rest;
@@ -1564,7 +1780,7 @@ impl<'d> PackBuilder<'d> {
 
 /// Checks a whole pack in memory, as a verifier or a collector reads one before trusting or
 /// copying it: the head and tables ([`PackLayout::parse`], [`PackTables::parse`]), the frame data
-/// digest, every frame's digest and exact decode, and every record decoding (fully) to the one
+/// and line digests, every frame's digest and exact decode, the line tables, and every record decoding (fully) to the one
 /// its entry names. Decodes the whole stream (`raw_len` bytes, reserved up front, refused
 /// rather than aborting when it cannot be).
 #[cfg(any(test, feature = "alloc"))]
@@ -1581,6 +1797,8 @@ pub fn check_pack<'f>(file: &'f [u8], sha: &impl Sha256) -> Result<(PackLayout, 
     if sha.sha256(range(data.offset, data.stored_len)?) != data.sha256 {
         return Err(WireError::Invalid { field: PackSection::FrameData.digest_field() });
     }
+    let row = layout.row(PackSection::Lines);
+    let lines = layout.lines(range(row.offset, row.stored_len)?, sha)?;
     let raw_len = to_usize(tables.raw_len(), "pack raw length")?;
     let mut stream = Vec::new();
     stream.try_reserve_exact(raw_len).map_err(|_| WireError::NoRoom { at: 0, need: raw_len })?;
@@ -1589,9 +1807,14 @@ pub fn check_pack<'f>(file: &'f [u8], sha: &impl Sha256) -> Result<(PackLayout, 
         stream.resize(at + to_usize(f.raw_len, "frame raw length")?, 0);
         tables.decode_frame(f.frame_id, range(f.stored_off, f.stored_len)?, sha, &mut stream[at..])?;
     }
-    for e in tables.records() {
+    for (i, e) in tables.records().enumerate() {
         let bytes = &stream[to_usize(e.stream_off, "record span")?..to_usize(e.stream_off + e.len, "record span")?];
-        e.check_record(&Record::decode(bytes)?)?;
+        let record = Record::decode(bytes)?;
+        e.check_record(&record)?;
+        if let Record::Fn(r) = record {
+            if !r.diag.lines().is_empty() { return Err(WireError::Invalid { field: "record line table" }); }
+            lines.function(i as u64, &e.id, r.target_arch, r.text_len)?;
+        }
     }
     Ok((layout, tables))
 }
@@ -1744,8 +1967,10 @@ pub(crate) mod tests {
                 assert_eq!(encode(src, dict), block, "deterministic");
                 if dict.is_empty() {
                     let mut generic = Vec::new();
-                    let tail = lz4_scan::<true>(src, dict, |lits, off, len| {
-                        lz4_sequence(&mut generic, lits, Some((off, len)))
+                    let scan = if src.len() > LZ4_SMALL { lz4_scan::<LZ4_PREFIX, true, LZ4_HASH_BITS, { 1 << LZ4_HASH_BITS }> }
+                        else { lz4_scan::<LZ4_PREFIX, true, LZ4_SMALL_HASH_BITS, { 1 << LZ4_SMALL_HASH_BITS }> };
+                    let tail = scan(src, dict, |from, to, off, len| {
+                        lz4_sequence(&mut generic, &src[from..to], Some((off, len)))
                     }).unwrap();
                     lz4_sequence(&mut generic, &src[tail..], None).unwrap();
                     assert_eq!(block, generic, "independent and dictionary scanners must agree");
@@ -1845,6 +2070,114 @@ pub(crate) mod tests {
             let cut = next() as usize % (m.len() + 1);
             let n = (src.len() as i64 + (next() % 9) as i64 - 4).max(0) as usize;
             let _ = decode(&m[..cut], &dict[..next() as usize % (dict.len() + 1)], n);
+        }
+    }
+
+    /// The format's rules a byte at a time, refusing in [`lz4_decode`]'s order.
+    fn reference(src: &[u8], dict: &[u8], n: usize) -> Result<Vec<u8>, WireError> {
+        let inv = |field| Err(WireError::Invalid { field });
+        let mut out = dict.to_vec();
+        let mut ip = 0;
+        loop {
+            let token = *src.get(ip).ok_or(WireError::Truncated { at: ip, need: 1 })?;
+            ip += 1;
+            let room = n - (out.len() - dict.len());
+            let mut lit = (token >> 4) as usize;
+            if lit == 15 { lit = lz4_length(src, &mut ip, lit, room)?; }
+            if lit > src.len() - ip { return Err(WireError::Truncated { at: ip, need: lit }); }
+            if lit > room { return inv("lz4 output length"); }
+            for _ in 0..lit { out.push(src[ip]); ip += 1; }
+            let room = room - lit;
+            if ip == src.len() {
+                if token & 15 != 0 { return inv("lz4 end of block"); }
+                return if room == 0 { Ok(out.split_off(dict.len())) } else { inv("lz4 output length") };
+            }
+            if src.len() - ip < 2 { return Err(WireError::Truncated { at: ip, need: 2 }); }
+            let off = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+            ip += 2;
+            if off == 0 { return inv("lz4 offset"); }
+            let mut len = (token & 15) as usize + 4;
+            if len == 19 { len = lz4_length(src, &mut ip, len, room)?; }
+            if room < 12 || len + 5 > room { return inv("lz4 end of block"); }
+            if off > out.len() { return inv("lz4 offset"); }
+            for _ in 0..len { out.push(out[out.len() - off]); }
+        }
+    }
+
+    #[test]
+    fn lz4_decoder_agrees_with_the_format_on_any_input() {
+        let mut next = rng(0x3c6e_f372_fe94_f82b);
+        let dict = noise(40, 21);
+        let (mut accepted, mut refused) = (0, 0);
+        let mut check = |block: &[u8], dict: &[u8], n: usize| {
+            let (got, want) = (decode(block, dict, n), reference(block, dict, n));
+            if want.is_ok() { accepted += 1 } else { refused += 1 }
+            assert!(got == want, "{} bytes to {n}: {:?} {:?}", block.len(), got.err(), want.err());
+        };
+        for case in 0..3_000 {
+            // Sequences no encoder of ours would choose: any offset, and lengths on both sides
+            // of every fixed-size copy and length byte.
+            let dict = if case % 3 == 0 { &dict[..] } else { &[] };
+            let (mut block, mut n) = (Vec::new(), 0);
+            for _ in 0..next() % 12 {
+                let r = next();
+                let lit = match r % 16 { 0 => 255 + (r >> 8) as usize % 32, 1..4 => 12 + (r >> 8) as usize % 8, _ => (r >> 8) as usize % 15 };
+                let lit = if n + lit + dict.len() == 0 { 1 } else { lit };
+                let reach = n + lit + dict.len();
+                let near = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33][(r >> 16) as usize % 14];
+                let off = if r >> 24 & 3 == 0 { 1 + (r >> 32) as usize % reach } else { near.min(reach) };
+                let len = match r >> 28 & 15 { 0 => 265 + (r >> 40) as usize % 20, 1 => 4 + (r >> 40) as usize % 1500, _ => 4 + (r >> 40) as usize % 36 };
+                lz4_sequence(&mut block, &noise(lit, r | 1), Some((off, len))).unwrap();
+                n += lit + len;
+            }
+            // From the shortest tail the format allows to one that leaves room for every fixed copy.
+            let tail = 5 + case % 40;
+            lz4_sequence(&mut block, &noise(tail, next() | 1), None).unwrap();
+            n += tail;
+            check(&block, dict, n);
+            for n in [n - 1, n + 1, n + 40] { check(&block, dict, n); }
+            check(&block[..next() as usize % block.len()], dict, n);
+            for _ in 0..4 {
+                let (i, r) = (next() as usize % block.len(), next());
+                let old = core::mem::replace(&mut block[i], [0, 255, r as u8][(r >> 8) as usize % 3]);
+                check(&block, dict, n);
+                block[i] = old;
+            }
+            check(&noise(next() as usize % 64, next() | 1), dict, next() as usize % 200);
+        }
+        assert!(accepted > 3_000 && refused > 10_000, "{accepted} {refused}");
+    }
+
+    #[test]
+    fn lz4_encoder_writes_the_format_at_every_length_and_period() {
+        let check = |src: &[u8], dict: &[u8]| {
+            assert!(reference(&encode(src, dict), dict, src.len()).unwrap() == src, "len {} dict {}", src.len(), dict.len());
+            let mut table = Vec::new();
+            lz4_encode_table(src, &mut table).unwrap();
+            assert!(reference(&table, &[], src.len()).unwrap() == src, "table of len {}", src.len());
+        };
+        let text = noise(LZ4_SMALL + 80, 31);
+        for n in (0..=80).chain([269, 270, 271, 273, 274, 275, 529, LZ4_SMALL - 1, LZ4_SMALL, LZ4_SMALL + 1]) {
+            for period in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 1021] {
+                let src: Vec<u8> = text[..period].iter().copied().cycle().take(n).collect();
+                check(&src, &[]);
+                for dict in [1, 7, 8, 9, 70] { check(&src, &text[..dict]); }
+            }
+        }
+        for gap in [65_534, 65_535, 65_536, 131_072] {
+            // The farthest offset there is, and past it.
+            let mut src = noise(gap, 17);
+            src.extend_from_within(..64);
+            src.extend_from_slice(b"tail!");
+            check(&src, &[]);
+        }
+        // After a long miss the two probes are far apart: a short match at the first ends before
+        // the second, which later positions must not take for one behind them.
+        for at in 200..330 {
+            let mut src = noise(600, at as u64);
+            src.copy_within(0..6, at);
+            src.copy_within(at + 4..at + 12, at + 6);
+            check(&src, &[]);
         }
     }
 
@@ -2055,12 +2388,12 @@ pub(crate) mod tests {
         let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]);
         let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
         assert_eq!(&file[..8], b"MKPPCK01");
-        assert_eq!((u16_at(8), u16_at(10)), (1, 1));
+        assert_eq!((u16_at(8), u16_at(10)), (2, 1));
         assert_eq!(&file[12..16], &[0; 4]);
-        assert_eq!((u64_at(16), u64_at(24), u64_at(32)), (file.len() as u64, 40, 5));
-        let mut end = 400;
+        assert_eq!((u64_at(16), u64_at(24), u64_at(32)), (file.len() as u64, 40, 6));
+        let mut end = 472;
         let mut frames = 0;
-        for (i, want) in [(0, 1u16), (1, 2), (2, 3), (3, 4), (4, 5)] {
+        for (i, want) in [(0, 1u16), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)] {
             let row = 40 + 72 * i;
             assert_eq!((u16_at(row), u16_at(row + 2), &file[row + 4..row + 8]), (want, 0, &[0u8; 4][..]));
             assert_eq!(u64_at(row + 8), end, "section {want} follows the previous one");
@@ -2074,14 +2407,15 @@ pub(crate) mod tests {
                 2 => assert_eq!((count, len), (2, 2 * 64 + 13 + s.dict_a.len() as u64)),
                 3 => assert_eq!((count, len), (4, 4 * 50)),
                 4 => assert_eq!((count, len), (4, 16)),
-                _ => assert_eq!(count, frames),
+                5 => assert_eq!(count, frames),
+                _ => assert_eq!((count, len), (0, 0), "no function here has a line table"),
             }
             assert_eq!(&file[row + 40..row + 72], &test_digest(&file[end as usize..(end + len) as usize]).0);
             end += len;
         }
         assert_eq!(end, file.len() as u64);
         // dictionaries ascend by id: B was added first, A sorts first
-        let pool = 400 + frames as usize * 84;
+        let pool = 472 + frames as usize * 84;
         assert_eq!(&file[pool..pool + 16], &[0xa1; 16]);
         assert_eq!(&file[pool + 64..pool + 80], &[0xb2; 16]);
     }
@@ -2106,7 +2440,7 @@ pub(crate) mod tests {
 
     /// Recomputes every section row's digest, so a test reaches the checks behind them.
     fn reseal(file: &mut [u8]) {
-        for i in 0..5 {
+        for i in 0..6 {
             let row = 40 + 72 * i;
             let off = u64::from_le_bytes(file[row + 8..row + 16].try_into().unwrap()) as usize;
             let len = u64::from_le_bytes(file[row + 16..row + 24].try_into().unwrap()) as usize;
@@ -2142,12 +2476,12 @@ pub(crate) mod tests {
         let head = |f: &dyn Fn(&mut Vec<u8>)| {
             let mut m = file.clone();
             f(&mut m);
-            PackLayout::parse(&m[..400], m.len() as u64).map(|_| ())
+            PackLayout::parse(&m[..472], m.len() as u64).map(|_| ())
         };
         let inv = |field| Err(WireError::Invalid { field });
         assert_eq!(head(&|_| {}), Ok(()));
         assert_eq!(head(&|m| m[..8].copy_from_slice(b"MKPIDX01")), Err(WireError::BadMagic { found: *b"MKPIDX01" }));
-        assert_eq!(head(&|m| m[8] = 2), Err(WireError::BadVersion { found: 2 }));
+        assert_eq!(head(&|m| m[8] = 1), Err(WireError::BadVersion { found: 1 }));
         assert_eq!(head(&|m| m[10] = 2), Err(WireError::UnknownTag { field: "pack kind", tag: 2 }));
         assert_eq!(head(&|m| m[12] = 1), Err(WireError::Reserved { field: "file flags" }));
         assert_eq!(head(&|m| m[32] = 4), inv("pack directory"));
@@ -2172,11 +2506,13 @@ pub(crate) mod tests {
         let shorter = |m: &mut Vec<u8>| {
             edit_u64(m, 40 + 72 * 4 + 16, |l| l - 1);
             edit_u64(m, 40 + 72 * 4 + 24, |l| l - 1);
+            edit_u64(m, 40 + 72 * 5 + 8, |o| o - 1);
         };
         assert_eq!(head(&shorter), inv("pack length"));
-        assert_eq!(PackLayout::parse(&file[..399], file.len() as u64).err(), Some(WireError::Truncated { at: 40, need: 360 }));
-        assert_eq!(PackLayout::parse(&file[..401], file.len() as u64).err(), Some(WireError::Trailing { at: 400, left: 1 }));
-        assert_eq!(check_pack(&file[..39], &test_digest).err(), Some(WireError::Truncated { at: 0, need: 400 }));
+        assert_eq!(head(&|m| edit_u64(m, 40 + 72 * 5 + 32, |c| c + 1)), inv("line table count"));
+        assert_eq!(PackLayout::parse(&file[..471], file.len() as u64).err(), Some(WireError::Truncated { at: 40, need: 432 }));
+        assert_eq!(PackLayout::parse(&file[..473], file.len() as u64).err(), Some(WireError::Trailing { at: 472, left: 1 }));
+        assert_eq!(check_pack(&file[..39], &test_digest).err(), Some(WireError::Truncated { at: 0, need: 472 }));
     }
 
     #[test]
@@ -2193,7 +2529,7 @@ pub(crate) mod tests {
         let second = u64::from_le_bytes(file[row_offset(&file, ft) + frame_at(1, 12)..][..8].try_into().unwrap());
         assert_eq!(patched(&file, ft, frame_at(1, 12), &(second - 1).to_le_bytes()), Err(WireError::Overlap { first: 0, second: 1 }));
         assert_eq!(patched(&file, ft, frame_at(1, 12), &(second + 1).to_le_bytes()), inv("frame gap"));
-        assert_eq!(patched(&file, ft, frame_at(0, 12), &399u64.to_le_bytes()), Err(WireError::OutOfBounds { field: "frame placement" }));
+        assert_eq!(patched(&file, ft, frame_at(0, 12), &471u64.to_le_bytes()), Err(WireError::OutOfBounds { field: "frame placement" }));
         let lz4 = tables.frames().find(|f| f.encoding == SectionEncoding::Lz4Block && f.dict_id.is_some()).unwrap().frame_id as usize;
         assert_eq!(patched(&file, ft, frame_at(lz4, 68), &[0xc3; 16]), inv("frame dictionary"));
         assert_eq!(patched(&file, ft, frame_at(lz4, 8), &0u16.to_le_bytes()), inv("raw frame length"));

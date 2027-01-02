@@ -22,6 +22,10 @@ path = "src/main.rs"
 
 # Zero external crates, by rule.
 [dependencies]
-makepad-os-core = { path = "../../core" }
+makepad-os-core = { path = "../../core", features = ["alloc"] }
 makepad-os-rk3399-soc = { path = "../../platforms/rk3399/drivers/rk3399_soc" }
 makepad-os-dho900-pkg = { path = "pkg" }
+
+# The parsers `wifi_fw` writes for.
+[dev-dependencies]
+makepad-os-driver-usb-wifi-rtl8822bu = { path = "../../drivers/usb/usb_wifi_rtl8822bu" }

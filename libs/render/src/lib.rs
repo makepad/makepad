@@ -26,6 +26,8 @@ pub mod custom_sky;
 pub mod clustered;
 pub mod cookies;
 pub mod caustics;
+pub mod cloud_dome;
+pub mod proxy_city;
 pub mod fast_gi;
 pub mod settled_gi;
 pub mod entity_lights;
@@ -55,6 +57,8 @@ pub mod skin;
 pub mod stage;
 pub mod particles;
 pub mod planar_mirror;
+pub mod portals;
+pub mod fx_budget;
 pub mod quality_tier;
 pub mod play;
 pub mod preview;
@@ -104,6 +108,7 @@ pub use shadow::*;
 pub use shadow_mesh::*;
 pub use ssao::*;
 pub use ssr::SsrSettings;
+pub use makepad_scene::CloudLayer;
 pub use still_aa::{jittered_projection, still_aa_offset, DrawStillAaBlend, StillAa, STILL_AA_SAMPLES};
 pub use taa::{taa_blue_noise_phase, taa_jitter, DrawTaaResolve, TaaMode, TaaSettings, TaaState, TaaView};
 pub use smoke::SmokeVolume;
@@ -140,12 +145,14 @@ pub fn script_mod_steps() -> impl Iterator<Item = ScriptModStep> {
         ("hardware shadow sampling", hardware_sampling),
         ("clustered", clustered::script_mod),
         ("cookies", cookies::script_mod),
+        ("cloud dome", cloud_dome::script_mod),
         ("fast_gi", fast_gi::script_mod),
         ("ssao", ssao::script_mod),
         ("cortao", cortao::script_mod),
         ("still_aa", still_aa::script_mod),
         ("taa", taa::script_mod),
         ("render_graph", makepad_render_graph::script_mod),
+        ("texture_baker", makepad_texture_baker::script_mod),
         ("smoke", smoke::script_mod),
         ("vfx", vfx::shader::script_mod),
     ];
@@ -153,9 +160,11 @@ pub fn script_mod_steps() -> impl Iterator<Item = ScriptModStep> {
         ("volume_fog", volume_fog::script_mod),
         ("caustics", caustics::script_mod),
         ("glass", renderer::glass::script_mod),
+        ("object motion", renderer::object_motion::script_mod),
         ("area emitters", renderer::emitters::script_mod),
         ("gi screen fill", fast_gi::screen_fill_script_mod),
         ("radiance pyramid", radiance_pyramid::script_mod),
+        ("proxy city", proxy_city::script_mod),
         ("ssr", ssr::script_mod),
         ("trample", trample::script_mod),
         ("local_shadows", local_shadows::script_mod),

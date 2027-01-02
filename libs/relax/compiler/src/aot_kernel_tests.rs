@@ -37,6 +37,7 @@ fn spec(arch: KernelArch, path: &Path) -> KernelBuildSpec {
         root_crate_name: "kernel".into(),
         root_path: path.to_str().unwrap().into(),
         edition: 2021,
+        features: vec![],
         extra_cfgs: vec![],
         deps: vec![],
         core_root: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/std/core/lib.rs").into()),
@@ -237,6 +238,33 @@ fn aot_arm64_minimal_kernel_emits_valid_linux_image_and_elf64() {
     s.entry_symbol = "rust_entry".into();
     let why = compile_kernel_o3(&session, &s).err().expect("flat Image entry must point to its boot header");
     assert!(why.contains("rust_entry") && why.contains("offset zero"), "{why}");
+}
+
+/// A frame no 64 KiB thread stack has room for stops the build, by name, also behind an early return
+/// and where it is too large for an immediate.
+#[test]
+fn aot_arm64_kernel_refuses_a_frame_that_fills_a_thread_stack() {
+    let build = |bytes: usize| {
+        let source = ARM64_SOURCE.replace("    value\n}", &format!("    buffered(value)\n}}\n\n#[inline(never)]\nfn buffered(value: u64) -> u64 {{\n    if value == 7 {{ return 0; }}\n    let mut buffer = [0u8; {bytes}];\n    let at = buffer.as_mut_ptr();\n    unsafe {{ core::arch::asm!(\"strb wzr, [{{}}]\", in(reg) at); }}\n    value ^ unsafe {{ at.add(value as usize % {bytes}).read_volatile() }} as u64\n}}"));
+        assert!(source.contains("fn buffered"));
+        let fixture = Fixture::new(&source);
+        let mut s = spec(KernelArch::Aarch64, &fixture.0);
+        s.format = KernelFormat::Arm64LinuxImage;
+        compile_kernel_o3(&Arc::new(crate::Session::default()), &s)
+    };
+    let frame = |bytes: usize| {
+        let (name, frame) = build(bytes).unwrap().largest_frames.swap_remove(0);
+        assert!(name.contains("buffered"), "{name}");
+        frame as usize
+    };
+    const LIMIT: usize = 48 << 10;
+    let beside = frame(40_000) - 40_000;
+    assert!((16..400).contains(&beside), "{beside} bytes beside the buffer");
+    assert_eq!(frame(LIMIT - beside), LIMIT, "the largest frame a build takes");
+    for bytes in [LIMIT + 16, (16 << 20) + beside, 40 << 20] {
+        let why = build(bytes - beside).err().expect("a frame above the limit must be refused");
+        assert!(why.contains("buffered") && why.contains(&format!("stack frame of {bytes} ")), "{why}");
+    }
 }
 
 const X64_SOURCE: &str = r##"
@@ -440,24 +468,27 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 "##;
     let fixture = Fixture::new(src);
     let mut s = spec(KernelArch::X86_64, &fixture.0);
-    s.extra_cfgs.push("feature=\"on\"".into());
+    s.features.push("on".into());
     s.deps.push(KernelDep {
         name: "makepad_os_abi".into(),
         root: os.join("abi/src/lib.rs").to_str().unwrap().into(),
         edition: 2021,
         deps: vec![],
+        features: vec![],
     });
     s.deps.push(KernelDep {
         name: "relax_pool_wire".into(),
         root: os.join("../libs/relax/pool_wire/src/lib.rs").to_str().unwrap().into(),
         edition: 2021,
         deps: vec![],
+        features: vec![],
     });
     s.deps.push(KernelDep {
         name: "makepad_os_core".into(),
         root: os.join("core/src/lib.rs").to_str().unwrap().into(),
         edition: 2021,
         deps: vec!["makepad_os_abi".into(), "relax_pool_wire".into()],
+        features: vec![],
     });
     let elf = compile_kernel_o3(&Arc::new(crate::Session::default()), &s).unwrap();
     let tick_va = elf.symbols["TICK_COUNT"];
@@ -629,6 +660,8 @@ fn aot_kernel_zero_statics_go_to_bss() {
     let base_src = r##"
 #![no_std]
 #![no_main]
+#[cfg(not(relax_standalone))]
+compile_error!("a kernel's source marks are written under this cfg");
 use core::sync::atomic::{AtomicU64, Ordering};
 core::arch::global_asm!(r#"
     .text
@@ -694,6 +727,21 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
     assert_eq!(a_bss.bytes.len(), a_base.bytes.len(), "64 KiB zero static must add 0 bytes to ELF file size");
     let big_va = a_bss.symbols["BIG_ZERO_BSS"];
     assert!(big_va >= a_bss.symbols["__bss_start"] && big_va + 65536 <= a_bss.symbols["__bss_end"]);
+
+    // The zeros after its one set word are .bss too, from the next page on.
+    let tail_src = bss_src.replace("= [const { AtomicU64::new(0) }; 8192]", "= { let mut a = [const { AtomicU64::new(0) }; 8192]; a[0] = AtomicU64::new(7); a }");
+    let f_tail = Fixture::new(&tail_src);
+    let a_tail = compile_kernel_o3(&session, &spec(KernelArch::X86_64, &f_tail.0)).unwrap();
+    let big_va = a_tail.symbols["BIG_ZERO_BSS"];
+    let (start, end) = (a_tail.symbols["__bss_start"], a_tail.symbols["__bss_end"]);
+    assert!(big_va < start && start <= big_va + 8 + 4095 && start % 4096 == 0 && big_va + 65536 <= end);
+    assert_eq!(a_tail.symbols["__data_end"], start);
+    assert_eq!(elf_read_va(&a_tail, big_va, 8), 7u64.to_le_bytes());
+    let small_va = a_tail.symbols["SMALL_DATA"];
+    assert!(small_va < big_va, "the data with the zeros is last");
+    assert_eq!(elf_read_va(&a_tail, small_va, 8), 1u64.to_le_bytes());
+    let (tail_filesz, tail_memsz) = rw_filesz_memsz(&a_tail);
+    assert!(tail_filesz <= base_filesz + 4096 && tail_memsz >= 65536, "{tail_filesz} of {tail_memsz} bytes stored");
 }
 
 #[test]
@@ -1200,44 +1248,132 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
     kernel_verify::verify_x86_64_kernel_elf(&elf.bytes).expect("compiler_builtins x86_64 kernel must pass no-SIMD verifier");
 }
 
-fn real_makepados_kernel_spec(arch: KernelArch, format: KernelFormat, features: &[&str]) -> KernelBuildSpec {
+/// The kernels we ship: their target, their features and their translation granule.
+#[derive(Clone, Copy, Debug)]
+enum Board { X86, M4, Rk3399, Rk3566, Microduck, Rpi5 }
+
+const BOARDS: [Board; 6] = [Board::X86, Board::M4, Board::Rk3399, Board::Rk3566, Board::Microduck, Board::Rpi5];
+
+impl Board {
+    fn arch(self) -> KernelArch {
+        if matches!(self, Board::X86) { KernelArch::X86_64 } else { KernelArch::Aarch64 }
+    }
+    fn page_size(self) -> u64 {
+        if matches!(self, Board::M4) { 16384 } else { 4096 }
+    }
+    fn spec(self) -> KernelBuildSpec {
+        let (features, default_features): (&[&str], _) = match self {
+            Board::X86 => (&[], true),
+            Board::M4 => (&["page-16k", "board-apple"], false),
+            Board::Rk3399 => (&["board-rk3399"], false),
+            Board::Rk3566 => (&["board-rk3566"], false),
+            Board::Microduck => (&["board-microduck"], false),
+            Board::Rpi5 => (&["board-rpi5"], false),
+        };
+        kernel_spec(self.arch(), features, default_features)
+    }
+}
+
+fn kernel_spec(arch: KernelArch, features: &[&str], default_features: bool) -> KernelBuildSpec {
     let compiler = Path::new(env!("CARGO_MANIFEST_DIR"));
-    KernelBuildSpec::from_cargo_manifest(
+    let (format, entry) = match arch {
+        KernelArch::Aarch64 => (KernelFormat::Arm64LinuxImage, "_head"),
+        KernelArch::X86_64 => (KernelFormat::Elf64, "_start"),
+    };
+    KernelBuildSpec::from_cargo_manifest_ex(
         &compiler.join("../../../os/kernel/Cargo.toml"), arch, format,
-        kernel_verify::X86_64_KERNEL_LINK_BASE, if arch == KernelArch::Aarch64 { "_head" } else { "_start" },
-        features, &compiler.join("std"),
+        kernel_verify::X86_64_KERNEL_LINK_BASE, entry, features, default_features, &compiler.join("std"),
     ).expect("resolve the real kernel manifest")
 }
 
 #[test]
-fn from_cargo_manifest_resolves_real_kernel_graph_and_rejects_external() {
-    let arm = real_makepados_kernel_spec(KernelArch::Aarch64, KernelFormat::Arm64LinuxImage, &["page-16k"]);
-    let deps: BTreeMap<_, _> = arm.deps.iter().map(|d| (d.name.as_str(), d)).collect();
-    assert_eq!(arm.root_crate_name, "makepados");
-    assert!(arm.root_path.ends_with("src/main.rs"));
-    for name in ["apple_dart", "apple_rtkit", "apple_smc", "apple_hid_display", "apple_pcie", "apple_bcm57762", "apple_ans_nvme"] {
-        assert!(deps.contains_key(name), "ARM64 graph is missing {name}");
+fn from_cargo_manifest_resolves_each_board_and_rejects_external() {
+    const RK3399: [&str; 8] = ["rk3399_display", "dho900_input", "rk3399_pcie_xdma", "dho900_fpga", "makepad_os_mali",
+        "rk3399_net_usb", "rk3399_vepu", "makepad_os_dwc3_gadget"];
+    const APPLE: [&str; 7] = ["apple_dart", "apple_rtkit", "apple_smc", "apple_hid_display", "apple_pcie", "apple_bcm57762", "apple_ans_nvme"];
+    for board in BOARDS {
+        let spec = board.spec();
+        let deps: BTreeMap<_, _> = spec.deps.iter().map(|d| (d.name.as_str(), d)).collect();
+        eprintln!("{board:?}: {} crates, root features {:?}\n  {}", deps.len() + 1, spec.features,
+            spec.deps.iter().map(|d| format!("{}{:?}", d.name, d.features)).collect::<Vec<_>>().join(" "));
+        assert_eq!(spec.root_crate_name, "makepados");
+        assert!(spec.root_path.ends_with("src/main.rs"));
+        assert!(spec.extra_cfgs.is_empty(), "{board:?}: a feature belongs to its crate");
+        let features: &[&str] = match board {
+            Board::X86 => &["board-rk3399", "default", "gic-v3", "uart8250"],
+            Board::M4 => &["board-apple", "gic-v3", "page-16k", "uart8250"],
+            Board::Rk3399 => &["board-rk3399", "gic-v3", "uart8250"],
+            Board::Rk3566 => &["board-rk3566", "gic-v3", "uart8250"],
+            Board::Microduck => &["board-microduck", "board-rk3566", "gic-v3", "uart8250"],
+            Board::Rpi5 => &["board-rpi5"],
+        };
+        assert_eq!(spec.features, features);
+        // The package's library is a crate of its own with the same features.
+        let usb = deps["makepad_os_usb_class"];
+        assert_eq!(usb.features, features);
+        assert!(usb.root.ends_with("kernel/src/lib.rs"));
+        for name in ["usb_hid", "usb_midi", "usb_cdc_acm", "usb_msc", "usb_cdc_net", "usb_audio", "usb_video"] {
+            assert!(usb.deps.iter().any(|d| d == name), "USB library is missing {name}");
+        }
+        assert_eq!(deps["makepad_os_core"].features, ["alloc", "boot-font", "phys-mmio"]);
+        assert!(deps["makepad_os_boot_font"].features.is_empty());
+        for (names, on) in [(&RK3399[..], matches!(board, Board::Rk3399)), (&APPLE, matches!(board, Board::M4)),
+            (&["makepad_os_rpi5_drivers"], matches!(board, Board::Rpi5)), (&["intel_nic"], matches!(board, Board::X86)),
+            (&["dxl2", "lsm6dsv16x"], matches!(board, Board::Rk3566 | Board::Microduck)), (&["duck_ctl", "microduck_runtime"], matches!(board, Board::Microduck))] {
+            for name in names { assert_eq!(deps.contains_key(name), on, "{board:?}: {name}"); }
+        }
+        // The shared PAL names the SoC crate on the Raspberry Pi too, and the RK3566 shares its blocks.
+        assert_eq!(deps.contains_key("makepad_os_rk3399_soc"), matches!(board, Board::Rk3399 | Board::Rk3566 | Board::Microduck | Board::Rpi5), "{board:?}");
+        if matches!(board, Board::M4) {
+            assert!(deps.keys().all(|name| !name.contains("rk3399") && !name.contains("dho900")));
+            assert!(deps["apple_pcie"].deps.iter().any(|d| d == "apple_dart"));
+            assert_eq!(deps["makepad_os_wm"].features, ["no_std"]);
+        }
     }
-    assert!(deps["apple_pcie"].deps.iter().any(|d| d == "apple_dart"));
-    let usb = deps["makepad_os_usb_class"];
-    assert!(usb.root.ends_with("kernel/src/lib.rs"));
-    for name in ["usb_hid", "usb_midi", "usb_cdc_acm", "usb_msc", "usb_cdc_net", "usb_audio", "usb_video"] {
-        assert!(usb.deps.iter().any(|d| d == name), "USB library is missing {name}");
-    }
-    assert!(!deps.contains_key("intel_nic"));
-    // makepad-os-boot (board-apple) enables fs_exfat's `mkpos-img`, and fs_common's default `mpfs`.
-    assert_eq!(arm.extra_cfgs, ["alloc", "apple-magic", "board-apple", "board-rk3399", "boot-font", "default", "mkpos-img", "mpfs", "no_std", "page-16k", "phys-mmio"].map(|f| format!("feature=\"{f}\"")));
-    let x86 = real_makepados_kernel_spec(KernelArch::X86_64, KernelFormat::Elf64, &["selftest"]);
-    assert!(x86.deps.iter().any(|d| d.name == "intel_nic"));
-    assert!(x86.deps.iter().all(|d| !d.name.starts_with("apple_")));
-    assert_eq!(x86.extra_cfgs, ["alloc", "apple-magic", "board-rk3399", "boot-font", "default", "mkpos-img", "mpfs", "phys-mmio", "selftest"].map(|f| format!("feature=\"{f}\"")));
+    let selftest = kernel_spec(KernelArch::X86_64, &["selftest"], true);
+    assert_eq!(selftest.features, ["board-rk3399", "default", "gic-v3", "selftest", "uart8250"]);
 
     for dep in [r#"external = "1""#, r#"external = { git = "offline" }"#] {
         let fixture = Fixture::new(&format!("[package]\nname = 'kernel'\n[dependencies]\n{dep}\n"));
         let err = KernelBuildSpec::from_cargo_manifest(
-            &fixture.0, x86.arch, x86.format, x86.link_base, "_start", &[], Path::new("."),
+            &fixture.0, KernelArch::X86_64, KernelFormat::Elf64, 0, "_start", &[], Path::new("."),
         ).unwrap_err();
         assert!(err.contains("external") && err.contains("local path"), "{err}");
+    }
+}
+
+#[test]
+fn from_cargo_manifest_evaluates_target_conditions() {
+    let resolve = |condition: &str, kind: &str, arch| {
+        let fixture = Fixture::new("");
+        let dir = fixture.0.parent().unwrap();
+        let manifest = dir.join("Cargo.toml");
+        let child = dir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("Cargo.toml"), "[package]\nname = 'child'\n[lib]\n").unwrap();
+        std::fs::write(&manifest, format!("[package]\nname = 'kernel'\n[target.'{condition}'.{kind}]\nchild = {{ path = 'child' }}\n")).unwrap();
+        let spec = KernelBuildSpec::from_cargo_manifest(
+            &manifest, arch, KernelFormat::Elf64, 0, "_start", &[], Path::new("."),
+        );
+        std::fs::remove_dir_all(&child).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        spec.map(|spec| spec.deps.iter().any(|d| d.name == "child"))
+    };
+    for (condition, arm, x86) in [
+        (r#"cfg(target_arch = "aarch64")"#, true, false),
+        (r#"cfg(not(target_arch = "aarch64"))"#, false, true),
+        (r#"cfg(not(not(target_arch = "aarch64")))"#, true, false),
+        ("cfg(makepad_os)", false, false),
+        ("cfg(not(makepad_os))", true, true),
+    ] {
+        assert_eq!(resolve(condition, "dependencies", KernelArch::Aarch64), Ok(arm), "{condition}");
+        assert_eq!(resolve(condition, "dependencies", KernelArch::X86_64), Ok(x86), "{condition}");
+        assert_eq!(resolve(condition, "dev-dependencies", KernelArch::Aarch64), Ok(false), "{condition}");
+        assert_eq!(resolve(condition, "dev-dependencies", KernelArch::X86_64), Ok(false), "{condition}");
+    }
+    for condition in ["cfg(unix)", "cfg(not(unix))", r#"cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))"#] {
+        let err = resolve(condition, "dependencies", KernelArch::Aarch64).unwrap_err();
+        assert!(err.contains("unsupported kernel dependency condition"), "{err}");
     }
 }
 
@@ -1283,16 +1419,15 @@ fn wrap_text_for_objdump(text: &[u8], vaddr: u64) -> Vec<u8> {
 
 #[test]
 fn relax_aot_compiles_real_x86_64_kernel() {
-    verify_real_x86_64_kernel(&[]);
+    verify_real_x86_64_kernel(Board::X86.spec());
 }
 
 #[test]
 fn relax_aot_compiles_real_x86_64_kernel_selftest() {
-    verify_real_x86_64_kernel(&["selftest"]);
+    verify_real_x86_64_kernel(kernel_spec(KernelArch::X86_64, &["selftest"], true));
 }
 
-fn verify_real_x86_64_kernel(features: &[&str]) {
-    let s = real_makepados_kernel_spec(KernelArch::X86_64, KernelFormat::Elf64, features);
+fn verify_real_x86_64_kernel(s: KernelBuildSpec) {
     let artifact = compile_and_audit_real_kernel(&s);
     let info = kernel_verify::verify_x86_64_kernel_elf(&artifact.bytes)
         .expect("Relax-compiled real x86_64 MakepadOS kernel must pass W^X and zero-SIMD verification");
@@ -1349,6 +1484,8 @@ fn verify_real_x86_64_kernel(features: &[&str]) {
                     fxsave_count += 1;
                     continue;
                 }
+                // The context switch's other half, as `kernel_verify` admits it.
+                if matches!(m, "xsave64" | "xsaveopt64" | "xrstor64" | "xgetbv" | "xsetbv") { continue; }
                 let is_vmx = matches!(m, "verr" | "verw" | "vmcall" | "vmlaunch" | "vmresume" | "vmxoff" | "vmxon" | "vmread" | "vmreadq" | "vmwrite" | "vmwriteq" | "vmptrld" | "vmptrst" | "vmclear" | "vmfunc" | "vmrun" | "vmload" | "vmsave" | "vmmcall");
                 let forbidden = m.starts_with('f')
                     || m.starts_with("emms") || m.starts_with("ldmxcsr") || m.starts_with("stmxcsr")
@@ -1383,17 +1520,27 @@ fn verify_real_x86_64_kernel(features: &[&str]) {
 }
 
 #[test]
-fn relax_aot_compiles_real_arm64_kernel() {
-    verify_real_arm64_kernel(&[], 4096);
+fn relax_aot_compiles_real_rk3399_kernel() {
+    verify_real_arm64_kernel(Board::Rk3399);
 }
 
 #[test]
-fn relax_aot_compiles_real_arm64_kernel_page_16k() {
-    verify_real_arm64_kernel(&["page-16k"], 16384);
+fn relax_aot_compiles_real_m4_kernel() {
+    verify_real_arm64_kernel(Board::M4);
 }
 
-fn verify_real_arm64_kernel(features: &[&str], page_size: u64) {
-    let s = real_makepados_kernel_spec(KernelArch::Aarch64, KernelFormat::Arm64LinuxImage, features);
+#[test]
+fn relax_aot_compiles_real_microduck_kernel() {
+    verify_real_arm64_kernel(Board::Microduck);
+}
+
+#[test]
+fn relax_aot_compiles_real_rpi5_kernel() {
+    verify_real_arm64_kernel(Board::Rpi5);
+}
+
+fn verify_real_arm64_kernel(board: Board) {
+    let (s, page_size) = (board.spec(), board.page_size());
     let artifact = compile_and_audit_real_kernel(&s);
     let info = kernel_verify::verify_arm64_kernel_image_for_page_size(&artifact.bytes, page_size)
         .expect("Relax-compiled real ARM64 MakepadOS kernel must pass Image header & 16 KiB alignment verification");
@@ -1416,7 +1563,7 @@ fn verify_real_arm64_kernel(features: &[&str], page_size: u64) {
     let text_bytes = artifact.symbols["__text_end"] - artifact.link_base;
     let hex: String = artifact.sha256.iter().map(|b| format!("{b:02x}")).collect();
     eprintln!(
-        "real ARM64 kernel AOT OK: {} O3 fns, {} asm blocks, Image={} B, image_size={} B, text={} B, sha256={hex}",
+        "real {board:?} kernel AOT OK: {} O3 fns, {} asm blocks, Image={} B, image_size={} B, text={} B, sha256={hex}",
         artifact.functions_compiled_o3,
         artifact.asm_blocks_assembled,
         artifact.bytes.len(),
@@ -1428,7 +1575,9 @@ fn verify_real_arm64_kernel(features: &[&str], page_size: u64) {
 fn compile_and_audit_real_kernel(s: &KernelBuildSpec) -> KernelArtifact {
     let arch = s.arch;
     let report = audit_kernel_crate(&Arc::new(crate::Session::default()), s);
+    let started = std::time::Instant::now();
     let artifact = compile_kernel_o3(&Arc::new(crate::Session::default()), s);
+    eprintln!("{arch:?}: compiled in {} ms", started.elapsed().as_millis());
     if let Err(e) = &artifact { eprintln!("{arch:?} compile: {e}"); }
     eprintln!("{arch:?}: parsed {}, typechecked {}, analysis MIR {}, lowered {}, emitted O3 {}, assembly {} successful / {} failed",
         report.functions_parsed, report.functions_typechecked, report.functions_built_mir, report.functions_lowered, report.functions_emitted_o3,
@@ -1446,30 +1595,26 @@ fn compile_and_audit_real_kernel(s: &KernelBuildSpec) -> KernelArtifact {
 #[test]
 fn relax_aot_parallel_matches_serial_bit_exact() {
     // Isolate the environment of each build from the other tests in this process.
-    const ARM: &str = "RELAX_TEST_AOT_OUT_ARM";
-    const X86: &str = "RELAX_TEST_AOT_OUT_X86";
-    if let Some(arm_path) = std::env::var_os(ARM) {
-        use std::io::Write;
-        for (arch, format, path) in [
-            (KernelArch::Aarch64, KernelFormat::Arm64LinuxImage, arm_path),
-            (KernelArch::X86_64, KernelFormat::Elf64, std::env::var_os(X86).unwrap()),
-        ] {
-            let spec = real_makepados_kernel_spec(arch, format, &[]);
-            let artifact = compile_kernel_o3(&Arc::new(crate::Session::default()), &spec).unwrap();
-            let mut out = std::fs::File::create(path).unwrap();
-            out.write_all(&artifact.sha256).unwrap();
-            out.write_all(&artifact.bytes).unwrap();
+    const OUT: &str = "RELAX_TEST_AOT_OUT";
+    // One board of each architecture.
+    const BUILT: [Board; 2] = [Board::Rk3399, Board::X86];
+    if let Some(dir) = std::env::var_os(OUT) {
+        for board in BUILT {
+            let artifact = compile_kernel_o3(&Arc::new(crate::Session::default()), &board.spec()).unwrap();
+            let image = [&artifact.sha256[..], &artifact.bytes].concat();
+            std::fs::write(Path::new(&dir).join(format!("{board:?}")), image).unwrap();
         }
         return;
     }
 
     let build = |serial| {
-        let files = [Fixture::new(""), Fixture::new("")];
+        let marker = Fixture::new("");
+        let dir = marker.0.parent().unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "aot_kernel_tests::relax_aot_parallel_matches_serial_bit_exact", "--nocapture"])
-            .env(ARM, &files[0].0).env(X86, &files[1].0);
+        cmd.args(["--exact", "aot_kernel_tests::relax_aot_parallel_matches_serial_bit_exact", "--nocapture"]).env(OUT, dir);
         if serial {
-            cmd.env("RELAX_AOT_THREADS", "1");
+            // (and hardly a preparation is kept: they are made again, equal)
+            cmd.env("RELAX_AOT_THREADS", "1").env("RELAX_AOT_PREP_MB", "1");
         } else if std::thread::available_parallelism().map_or(1, |n| n.get()) == 1 {
             cmd.env("RELAX_AOT_THREADS", "2");
         } else {
@@ -1477,16 +1622,19 @@ fn relax_aot_parallel_matches_serial_bit_exact() {
         }
         let result = crate::test_child::output(&mut cmd);
         assert!(result.status.success(), "serial={serial}: {}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
-        files
+        BUILT.map(|board| {
+            let path = dir.join(format!("{board:?}"));
+            let image = std::fs::read(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            image
+        })
     };
-    let serial = build(true);
-    let parallel = build(false);
-    for (i, arch) in [KernelArch::Aarch64, KernelArch::X86_64].into_iter().enumerate() {
-        let one = std::fs::read(&serial[i].0).unwrap();
-        let many = std::fs::read(&parallel[i].0).unwrap();
-        assert!(one.len() > 32 && many.len() > 32, "{arch:?}: child produced no image");
-        assert_eq!(&one[..32], &many[..32], "{arch:?}: artifact SHA-256 differs");
-        assert!(one[32..] == many[32..], "{arch:?}: kernel bytes differ");
+    let (serial, parallel) = (build(true), build(false));
+    for (board, (one, many)) in BUILT.into_iter().zip(serial.iter().zip(&parallel)) {
+        assert!(one.len() > 32 && many.len() > 32, "{board:?}: child produced no image");
+        assert_eq!(&one[..32], &many[..32], "{board:?}: artifact SHA-256 differs");
+        assert!(one[32..] == many[32..], "{board:?}: kernel bytes differ");
+        eprintln!("{board:?}: serial and parallel images match, sha256={}", one[..32].iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
 }
 

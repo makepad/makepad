@@ -20,9 +20,7 @@ const N_PASSES: usize = PASS_NAMES.len() + EXTRA_PASS_NAMES.len();
 /// RELAX_OPT diagnostic toggles beyond OptCfg's fields: `-freecap` (no size allowance for
 /// O3 free inlines: R13's 1.9 MB functions, to exercise arm64 branch relaxation),
 /// `-costmodel` (rustc MIR cost admission);
-/// `-ic` disables the InstCombine subset (nonnull, phi compares, convs, niches, sinking);
-/// `+guard` redirects live inline copies in active frames. By default an edit
-/// takes effect on reentry through the rebuilt caller's slot.
+/// `-ic` disables the InstCombine subset (nonnull, phi compares, convs, niches, sinking).
 pub fn opt_off(options: &relax_session::Options, tok: &str) -> bool {
     options.opt.iter().any(|t| t.trim() == tok)
 }

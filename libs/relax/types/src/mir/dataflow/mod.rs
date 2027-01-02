@@ -33,10 +33,11 @@ pub trait Analysis {
     fn apply_early_statement_effect(&self, _state: &mut BitSet, _stmt: &Statement, _at: Location) {}
     fn apply_primary_statement_effect(&self, _state: &mut BitSet, _stmt: &Statement, _at: Location) {}
     fn apply_early_terminator_effect(&self, _state: &mut BitSet, _term: &Terminator, _at: Location) {}
-    fn apply_primary_terminator_effect<'a>(&self, _state: &mut BitSet, term: &'a Terminator, _at: Location) -> TerminatorEdges<'a> {
-        TerminatorEdges::for_terminator(term)
+    /// `arena` holds the terminator's nodes: it is the analysed body's.
+    fn apply_primary_terminator_effect(&self, _state: &mut BitSet, arena: &MirArena, term: &Terminator, _at: Location) -> TerminatorEdges {
+        TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, _state: &mut BitSet, _block: BasicBlock, _places: CallReturnPlaces<'_>) {}
+    fn apply_call_return_effect(&self, _state: &mut BitSet, _block: BasicBlock, _places: CallReturnPlaces) {}
 
     /// rustc framework/mod.rs:207,218. Passing the switch directly replaces the generic
     /// SwitchIntData cache; the analysis may precompute its own per-block facts.
@@ -84,7 +85,7 @@ pub fn iterate_to_fixpoint<'a>(body: &'a Body, analysis: &'a dyn Analysis) -> Re
 }
 
 /// Solve another domain over the same body's control-flow graph.
-pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg<'a>, analysis: &'a dyn Analysis) -> Results<'a> {
+pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg, analysis: &'a dyn Analysis) -> Results<'a> {
     let count = body.basic_blocks.len();
     let bottom = analysis.bottom_value(body);
     let lifted = analysis.bottom_is_unreachable();
@@ -125,9 +126,9 @@ pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg<'a>, analysis:
                 // rustc direction.rs:80: only a call's return edge carries an effect backward.
                 for i in cfg.pred_offsets[b]..cfg.pred_offsets[b + 1] {
                     let edge = cfg.edges[cfg.predecessors[i]];
-                    if direction::has_edge_effect(analysis, edge) {
+                    if direction::has_edge_effect(&body.arena, analysis, edge) {
                         edge_state.clone_from(&state);
-                        direction::apply_edge_effect(analysis, &mut edge_state, edge);
+                        direction::apply_edge_effect(&body.arena, analysis, &mut edge_state, edge);
                         work.propagate(&mut results, edge.source, &edge_state);
                     } else {
                         work.propagate(&mut results, edge.source, &state);
@@ -140,7 +141,7 @@ pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg<'a>, analysis:
                 let at = Location { block, statement_index: data.statements.len() };
                 // rustc direction.rs:173. The cleanup edge leaves before the call's return
                 // effect; only a switch with edge effects copies the state, once per value.
-                match analysis.apply_primary_terminator_effect(&mut state, data.terminator.as_ref().unwrap(), at) {
+                match analysis.apply_primary_terminator_effect(&mut state, &body.arena, data.terminator.as_ref().unwrap(), at) {
                     TerminatorEdges::None => {}
                     TerminatorEdges::Single(target) => work.propagate(&mut results, target, &state),
                     TerminatorEdges::Double(target, unwind) => {
@@ -155,15 +156,16 @@ pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg<'a>, analysis:
                         }
                     }
                     TerminatorEdges::SwitchInt { targets, discr } => {
-                        if analysis.has_switch_int_edge_effect(block, targets, discr) {
-                            for (i, &target) in targets.targets.iter().enumerate() {
+                        let targets = &body.arena[targets];
+                        if analysis.has_switch_int_edge_effect(block, targets, &discr) {
+                            for (i, &target) in body.arena[targets.targets].iter().enumerate() {
                                 edge_state.clone_from(&state);
-                                analysis.apply_switch_int_edge_effect(&mut edge_state, block, targets, discr, SwitchTargetIndex::Normal(i));
+                                analysis.apply_switch_int_edge_effect(&mut edge_state, block, targets, &discr, SwitchTargetIndex::Normal(i));
                                 work.propagate(&mut results, target, &edge_state);
                             }
-                            analysis.apply_switch_int_edge_effect(&mut state, block, targets, discr, SwitchTargetIndex::Otherwise);
+                            analysis.apply_switch_int_edge_effect(&mut state, block, targets, &discr, SwitchTargetIndex::Otherwise);
                         } else {
-                            for &target in &targets.targets { work.propagate(&mut results, target, &state); }
+                            for &target in &body.arena[targets.targets] { work.propagate(&mut results, target, &state); }
                         }
                         work.propagate(&mut results, targets.otherwise, &state);
                     }

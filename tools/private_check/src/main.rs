@@ -51,3 +51,49 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    /// scan.sh over `input` with the tracked rules alone: its output.
+    fn scan(args: &[&str], input: &str) -> String {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scan.sh");
+        let mut child = Command::new(shell().unwrap())
+            .arg(script)
+            .args(args)
+            .env("MAKEPAD_PRIVATE_PATTERNS", "none")
+            .env("MAKEPAD_NODES_CONF", "none")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    }
+
+    #[test]
+    fn third_party_sources_are_not_cited_in_os_rust_files() {
+        let cited = |path: &str, line: &str| {
+            scan(&["diff"], &format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n")).contains(&format!("{path}:1: third-party-source-cite"))
+        };
+        for line in ["// as Panfrost does", "// src/asahi/lib/x.h", "// `clk-rk3399.c`", "// (iwl-fh.h)", "// v5.xml:12", "// arm_init_sptm.c", "// src/gravity/lib/x.c", "// linux/drivers/gpu/drm/x/y.c:7", "// fw/api/tx.h"] {
+            assert!(cited("os/drivers/new/src/lib.rs", line), "{line}");
+            assert!(!cited("docs/notes.md", line) && !cited("libs/os/a.rs", line) && !cited("os/README.md", line), "{line}");
+            assert!(!cited("THIRD_PARTY_NOTICES.md", line) && !cited("docs/legal/a.md", line), "{line}");
+            assert!(!scan(&["text", "a message"], line).contains("third-party-source-cite"), "{line}");
+        }
+        for line in ["// RK3399 TRM, CRU_CLKGATE_CON12", "// clk-gate.count", "let v5 = xml;", "// docs/hw-specs/rk3399-mali-t860-midgard.md", "// os/drivers/net/wireless/src/lib.rs", "// THIRD_PARTY_NOTICES.md"] {
+            assert!(!cited("os/drivers/new/src/lib.rs", line), "{line}");
+        }
+        // an allowed file is let through by its own path only
+        assert!(!cited("os/platforms/apple/drivers/apple_agx/src/desc.rs", "// panfrost"));
+        assert!(cited("os/platforms/rk3399/mali/src/desc.rs", "// panfrost"));
+        // the notices file may name a dual licence, but holds no file under a copyleft header
+        let notices = |line: &str| scan(&["diff"], &format!("+++ b/THIRD_PARTY_NOTICES.md\n@@ -0,0 +1 @@\n+{line}\n"));
+        assert_eq!(notices("Dual-licensed `GPL-2.0 OR BSD-3-Clause`; used under BSD-3-Clause."), "");
+        assert!(notices(concat!("SPDX-License", "-Identifier: GPL-2.0-only")).contains("copyleft-license"));
+    }
+}

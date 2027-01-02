@@ -746,6 +746,55 @@ mod tests {
         assert!(matches!(decode_with(Path::new(""), &png, &few_bytes), Err(ImageError::DimensionsTooLarge { .. })), "a byte limit one short refuses it");
     }
 
+    /// Extended XMP comes in segments of any order. A set is put together when it is whole, and
+    /// one that never is costs no more than reading it.
+    #[test]
+    fn extended_xmp_is_put_together_once_whole() {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(&[128; 8 * 8], 8, 8, jpeg_encoder::ColorType::Luma).unwrap();
+        let segment = |guid: u8, total: u32, offset: u32, data: &[u8]| {
+            let mut body = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+            body.extend_from_slice(&[guid; 32]);
+            body.extend_from_slice(&total.to_be_bytes());
+            body.extend_from_slice(&offset.to_be_bytes());
+            body.extend_from_slice(data);
+            [&[0xff, 0xe1][..], &(body.len() as u16 + 2).to_be_bytes(), &body].concat()
+        };
+        let read = |segments: &[Vec<u8>]| {
+            let data = [&jpeg[..2], &segments.concat(), &jpeg[2..]].concat();
+            assert_eq!(image_size_by_data(&data, Path::new("")).unwrap(), (8, 8));
+            let mut decoder = JpegDecoder::new(ZCursor::new(&data[..]));
+            decoder.decode_headers().unwrap();
+            let info = decoder.info().unwrap();
+            info.extended_xmp.zip(info.extended_xmp_guid)
+        };
+        let whole = |data: &[u8], guid: u8| Some((data.to_vec(), vec![guid; 32]));
+
+        assert_eq!(read(&[segment(1, 6, 4, b"ef"), segment(1, 6, 0, b"ab"), segment(1, 6, 2, b"cd")]), whole(b"abcdef", 1));
+        assert_eq!(read(&[segment(1, 2, 0, b"ab"), segment(2, 2, 0, b"cd")]), whole(b"cd", 2), "a later whole set replaces the first");
+        assert_eq!(read(&[segment(1, 4, 0, b"ab"), segment(1, 4, 0, b"ab")]), None, "an overlap");
+        assert_eq!(read(&[segment(1, 4, 0, b"ab"), segment(1, 4, 1, b"bcd")]), None, "more than declared");
+        assert_eq!(read(&[segment(1, 4, 0, b"ab"), segment(2, 4, 2, b"cd")]), None, "parts of two sets");
+        let again = [segment(1, 4, 0, b"ab"), segment(1, 4, 0, b"ab"), segment(1, 4, 0, b"ab"), segment(1, 4, 2, b"cd")];
+        assert_eq!(read(&again), whole(b"abcd", 1), "what overlapped is gone, and a whole set after it is read");
+
+        // Against as many APP1 segments of that length which are no XMP: rereading the set at
+        // each marker costs forty times as much and more.
+        let never_whole: Vec<_> = (0..20_000).map(|i| segment(1, u32::MAX, i, b"x")).collect();
+        let other: Vec<_> = never_whole.iter().map(|s| [&s[..4], &vec![b'?'; s.len() - 4]].concat()).collect();
+        let time = |segments: &[Vec<u8>]| {
+            let data = [&jpeg[..2], &segments.concat(), &jpeg[2..]].concat();
+            (0..3).map(|_| {
+                let start = std::time::Instant::now();
+                assert_eq!(image_size_by_data(&data, Path::new("")).unwrap(), (8, 8));
+                start.elapsed()
+            }).min().unwrap()
+        };
+        let (plain, xmp) = (time(&other), time(&never_whole));
+        assert!(xmp < plain * 8 + std::time::Duration::from_millis(20), "{xmp:?} against {plain:?}");
+        assert_eq!(read(&never_whole), None);
+    }
+
     #[test]
     fn what_is_not_a_picture_says_so() {
         assert!(matches!(decode_rgba(b"not a picture"), Err(ImageError::UnsupportedFormat)));

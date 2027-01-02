@@ -3,7 +3,7 @@
 // ported from N:rustc_middle/src/ty/sty.rs @8d1a764
 use super::*;
 use crate::types::{Types, TyKind, TypeFlags};
-use crate::types::fold::{TypeFolder, super_fold_ty, super_fold_const};
+use crate::types::fold::{SmallMap, TypeFolder, super_fold_ty, super_fold_const};
 use crate::consts::ConstKind;
 use crate::lang_items::LangItem;
 
@@ -84,7 +84,7 @@ pub(super) fn compute_goal_fast_path_with_depth(infcx: &InferCtxt<'_>, prog: &cr
         PredicateKind::Clause(ClauseKind::TypeOutlives(ty,r)) if !bound => {
             let ty = infcx.deeply_resolve_ignoring_regions(*ty);
             if normalize::has_non_rigid_aliases(tys, ty) { return None; }
-            let mut collector = CollectNonRegionInfer { vars: Vec::new(), visited: crate::fxhash::HashSet::default() };
+            let mut collector = CollectNonRegionInfer { vars: Vec::new(), visited: SmallMap::new() };
             collector.fold_ty(tys, ty, 0);
             if collector.vars.is_empty() { infcx.register_ty_outlives(ty, *r); }
             else { stalled = Some(build_stalled_on(infcx, &collector.vars, MaybeInfo::AMBIGUOUS, GoalStalledOnOpaques::No)); }
@@ -124,10 +124,11 @@ fn summary_depth(infcx: &InferCtxt<'_>, prog: &crate::program::Program, goal: &G
     if record && tcx.queries.solver.verify { infcx.verify_summary(prog, goal, d); }
     Some(d)
 }
-struct CollectNonRegionInfer { vars: Vec<GenericArg>, visited: crate::fxhash::HashSet<TyId> }
+struct CollectNonRegionInfer { vars: Vec<GenericArg>, visited: SmallMap<TyId, ()> }
 impl TypeFolder for CollectNonRegionInfer {
     fn fold_ty(&mut self, tys: &Types, t: TyId, d: u32) -> TyId {
-        if !self.visited.insert(t) { return t; }
+        if !tys.flags(t).intersects(TypeFlags::HAS_NON_REGION_INFER) { return t; }
+        if !self.visited.insert(t, ()) { return t; }
         if matches!(tys.kind(t),TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)) { self.vars.push(GenericArg::Type(t)); t }
         else { super_fold_ty(tys,t,self,d) }
     }
@@ -228,7 +229,7 @@ pub(crate) fn goal_proven_by_fast_path_readonly(infcx: &InferCtxt<'_>, prog: &cr
         PredicateKind::Clause(ClauseKind::TypeOutlives(ty, _)) if !bound => {
             let ty = infcx.deeply_resolve_ignoring_regions(*ty);
             if normalize::has_non_rigid_aliases(tys, ty) { return false; }
-            let mut collector = CollectNonRegionInfer { vars: Vec::new(), visited: crate::fxhash::HashSet::default() };
+            let mut collector = CollectNonRegionInfer { vars: Vec::new(), visited: SmallMap::new() };
             collector.fold_ty(tys, ty, 0);
             collector.vars.is_empty()
         }

@@ -266,6 +266,9 @@ impl BackdropCompositor {
     /// `idle`, in each frame that samples it. `None` until the source has a
     /// cache.
     pub fn still_backdrop(&mut self, cx: &mut Cx2d, source: &mut View, bounds: Rect, level: f64) -> Option<GaussBlurSnapshot> {
+        if !cx.supports_backdrop_blur() {
+            return None;
+        }
         let (source_pass, _) = source.texture_cache_ids()?;
         let size = cx.owning_window_or_root_pass_size();
         let dpi = cx.current_dpi_factor();

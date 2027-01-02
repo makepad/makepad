@@ -261,7 +261,7 @@ fn simulate(dir: &Path, from: u64, to: u64) -> Result<Simulation, String> {
             (caps.gpu_busy, caps.mac_gpu) = (Vec::new(), None);
             caps.outside_cores = 0.0;
             // (each box runs this build's hub: what the replay's scheduler asks of it, it does)
-            caps.features = super::FEATURES.iter().map(|f| f.to_string()).collect();
+            caps.features = super::FEATURES.iter().map(|&f| f.into()).collect();
             sched.add_node(name, "", Some(true));
             boxes.insert(name.to_string(), caps);
         }
@@ -573,7 +573,7 @@ fn simulate(dir: &Path, from: u64, to: u64) -> Result<Simulation, String> {
             result.deadline = true;
             for l in view.iter().filter(|l| l.state == State::Queued && result.asks[replay_ids[&l.id]].counted) {
                 count(&mut result.queued, category(&l.req));
-                result.stuck.push((l.id.clone(), category(&l.req), l.req.lane.clone(), l.reason.clone()));
+                result.stuck.push((l.id.clone(), category(&l.req), l.req.lane.to_string(), l.reason.clone()));
             }
             break;
         }
@@ -703,7 +703,7 @@ mod tests {
                 node: name.into(), cores, os: "linux".into(), arch: "x86_64".into(), ram_gb: 64.0,
                 ram_avail_gb: 64.0, disk_free_gb: 500.0, disk_total_gb: 1000.0, timed: true,
                 role: Some(Role::Pool), native_trees: super::super::caps::NATIVE_TREES,
-                features: super::super::FEATURES.iter().map(|f| f.to_string()).collect(), ..Default::default()
+                features: super::super::FEATURES.iter().map(|&f| f.into()).collect(), ..Default::default()
             };
             // (box-b was out of rotation when its state was taken: the replay holds none of that)
             if name == "box-b" {

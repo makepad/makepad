@@ -168,8 +168,8 @@ impl Widget for WindowMenu {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         match event {
             Event::MacosMenuCommand(item) => {
-                if *item == live_id!(quit) {
-                    // The macOS menu code now wires `live_id!(quit)` items
+                if *item == id!(quit) {
+                    // The macOS menu code now wires `id!(quit)` items
                     // to `NSApp terminate:` (see `macos_app.rs`), so this
                     // arm only fires for app-dispatched menu commands —
                     // never from the Quit menu item itself. We still can't

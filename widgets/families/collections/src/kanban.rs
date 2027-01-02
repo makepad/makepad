@@ -714,7 +714,7 @@ impl ScriptHook for KanbanBoard {
                         {
                             let spec = KanbanColumnSpec::script_from_value(vm, kv.value);
                             declared.push(spec.to_column());
-                        } else if id == live_id!(card) {
+                        } else if id == id!(card) {
                             template = Some(vm.new_object_ref(val_obj));
                         }
                     }

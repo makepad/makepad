@@ -302,6 +302,141 @@ fn to_rgb8(src: &[u8], pixel_count: usize, components: usize) -> Vec<u8> {
 
 pub(crate) use crate::control_image::fitted_size;
 
+/// How a tower cuts pictures into tokens, read from its projector file.
+#[cfg(feature = "llm")]
+#[derive(Clone)]
+pub(crate) enum PictureConfig {
+    Qwen(makepad_ai_llm::VisionConfig),
+    Gemma4(makepad_ai_llm::Gemma4VisionConfig),
+}
+
+#[cfg(feature = "llm")]
+impl PictureConfig {
+    pub(crate) fn from_gguf(gguf: &makepad_ai_llm::GgufFile) -> Result<Self, String> {
+        let kind = gguf.get_value("clip.vision.projector_type").and_then(|value| value.as_string());
+        let config = if kind.is_some_and(|kind| kind.to_string_lossy() == "gemma4v") {
+            makepad_ai_llm::Gemma4VisionConfig::from_gguf(gguf).map(Self::Gemma4)
+        } else {
+            makepad_ai_llm::VisionConfig::from_gguf(gguf).map(Self::Qwen)
+        };
+        config.map_err(|e| format!("load vision tower: {e:?}"))
+    }
+
+    /// The size a picture is shrunk to for the tower. Gemma 4 scales every
+    /// picture to its token budget itself, best from the original.
+    pub(crate) fn fitted_size(&self, width: usize, height: usize, max_edge: usize) -> (usize, usize) {
+        match self {
+            Self::Qwen(_) => fitted_size(width, height, max_edge),
+            Self::Gemma4(_) => (width, height),
+        }
+    }
+
+    pub(crate) fn token_grid(&self, width: usize, height: usize) -> Result<(usize, usize), String> {
+        match self {
+            Self::Qwen(config) => Ok(config.token_grid(width, height)),
+            Self::Gemma4(config) => config.token_grid(width, height).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The picture to compile the tower's graph with. Gemma 4's graph depends
+    /// on the aspect ratio, so it gets a camera's.
+    pub(crate) fn warm_size(&self, px: usize) -> (usize, usize) {
+        match self {
+            Self::Qwen(_) => (px, px),
+            Self::Gemma4(_) => (640, 480),
+        }
+    }
+}
+
+/// What a chat model needs of the projector whose pictures it reads.
+#[cfg(feature = "llm")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PictureReader {
+    pub(crate) gemma4: bool,
+    /// The model's embedding length.
+    pub(crate) width: usize,
+}
+
+#[cfg(feature = "llm")]
+impl PictureReader {
+    pub(crate) fn of(session: &makepad_ai_llm::LlamaSession) -> Result<Self, String> {
+        let width = session.model().embedding_length().map_err(|e| e.to_string())? as usize;
+        Ok(Self { gemma4: session.vocab().gemma4().is_some(), width })
+    }
+
+    /// Refuses a projector made for another model.
+    pub(crate) fn check(self, config: &PictureConfig) -> Result<(), String> {
+        let fits = match config {
+            PictureConfig::Qwen(c) => !self.gemma4 && c.proj_dim == self.width,
+            PictureConfig::Gemma4(c) => self.gemma4 && c.proj_dim == self.width,
+        };
+        if fits { Ok(()) } else { Err("the vision projector belongs to a different model".into()) }
+    }
+}
+
+/// A vision tower of either family.
+#[cfg(feature = "llm")]
+pub(crate) enum PictureTower {
+    Qwen(makepad_ai_llm::VisionTower),
+    Gemma4(makepad_ai_llm::Gemma4VisionTower),
+}
+
+#[cfg(feature = "llm")]
+impl PictureTower {
+    /// `reader`, when it is known, must fit the projector before it loads.
+    pub(crate) fn load(path: &std::path::Path, reader: Option<PictureReader>) -> Result<Self, String> {
+        let name = path.to_string_lossy();
+        let header = makepad_ai_llm::GgufFile::open(path).map_err(|e| format!("open mmproj: {e:?}"))?;
+        let config = PictureConfig::from_gguf(&header)?;
+        if let Some(reader) = reader {
+            reader.check(&config)?;
+        }
+        let tower = match config {
+            PictureConfig::Qwen(_) => makepad_ai_llm::VisionTower::load(&name).map(Self::Qwen),
+            PictureConfig::Gemma4(_) => makepad_ai_llm::Gemma4VisionTower::load(&name).map(Self::Gemma4),
+        };
+        tower.map_err(|e| format!("load vision tower: {e:?}"))
+    }
+
+    /// Keep one compiled grid at a time: on CUDA each holds its own device copy
+    /// of the tower's weights. Gemma 4's tower never keeps more.
+    pub(crate) fn keep_one_graph(&mut self) {
+        if let Self::Qwen(tower) = self {
+            tower.set_graph_cache_cap(1);
+        }
+    }
+
+    pub(crate) fn config(&self) -> PictureConfig {
+        match self {
+            Self::Qwen(tower) => PictureConfig::Qwen(tower.config.clone()),
+            Self::Gemma4(tower) => PictureConfig::Gemma4(tower.config.clone()),
+        }
+    }
+
+    pub(crate) fn device_description(&self) -> String {
+        match self {
+            Self::Qwen(tower) => tower.device_description(),
+            Self::Gemma4(_) => "the default device".to_string(),
+        }
+    }
+
+    /// The embeddings of a picture and its token grid `(width, height)`.
+    pub(crate) fn encode(&mut self, rgb: &[u8], width: usize, height: usize) -> Result<(Vec<f32>, usize, usize), String> {
+        match self {
+            Self::Qwen(tower) => {
+                let prepared = makepad_ai_llm::preprocess_rgb8(rgb, width, height, &tower.config)
+                    .map_err(|e| format!("preprocess picture: {e:?}"))?;
+                let embeddings = tower.encode(&prepared).map_err(|e| format!("encode picture: {e:?}"))?;
+                Ok((embeddings, prepared.tokens_w(), prepared.tokens_h()))
+            }
+            Self::Gemma4(tower) => {
+                let image = tower.encode_rgb8(rgb, width, height).map_err(|e| format!("encode picture: {e:?}"))?;
+                Ok((image.embeddings, image.tokens_w, image.tokens_h))
+            }
+        }
+    }
+}
+
 /// Box-average downscale so the longest edge is at most `max_edge`, aspect
 /// preserved. Images already inside the budget pass through untouched —
 /// upscaling would only spend image tokens on invented pixels.
@@ -363,6 +498,14 @@ pub fn spec_is_servable(spec: &crate::registry::ModelSpec) -> Result<(), String>
     Ok(())
 }
 
+/// The device a language session gets here: the native one, or the one that
+/// `MAKEPAD_LLM_BACKEND` names. `None` when it does not start. Probed once.
+#[cfg(feature = "llm")]
+pub(crate) fn llm_device() -> Option<makepad_ai_llm::ExecBackendKind> {
+    static PROBE: std::sync::OnceLock<Option<makepad_ai_llm::ExecBackendKind>> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| makepad_ai_llm::ExecRuntime::new().ok().map(|device| device.backend_kind()))
+}
+
 /// True when this machine has a device the vision tower and the language
 /// session can actually run on (Metal on macOS, CUDA on Windows/Linux).
 ///
@@ -376,8 +519,7 @@ pub fn spec_is_servable(spec: &crate::registry::ModelSpec) -> Result<(), String>
 pub fn vision_provisioned() -> bool {
     #[cfg(feature = "llm")]
     {
-        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *PROBE.get_or_init(|| makepad_ai_llm::ExecRuntime::new().is_ok())
+        llm_device().is_some()
     }
     #[cfg(not(feature = "llm"))]
     {
@@ -435,6 +577,13 @@ mod resident {
             let want = (gguf.clone(), mmproj.clone());
             if self.worker.is_some() && self.loaded.as_ref() == Some(&want) {
                 return Ok(());
+            }
+            for (what, path) in [("language model", &gguf), ("vision projector", &mmproj)] {
+                if !path.is_file() {
+                    return Err(AssetAiError::Backend(format!(
+                        "vision load: {} has no {what} at {}", self.model_id, path.display()
+                    )));
+                }
             }
             self.worker = None;
             self.loaded = None;
@@ -527,8 +676,8 @@ mod resident {
             progress("decode image", 0.02);
             let (rgb, width, height) = decode_image_rgb8(&params.input_bytes)?;
             cancel.check()?;
-            let (rgb, width, height) =
-                downscale_to_fit(&rgb, width, height, tier.sheet_px as usize);
+            let (fit_w, fit_h) = worker.config().fitted_size(width, height, tier.sheet_px as usize);
+            let (rgb, width, height) = downscale_to_fit(&rgb, width, height, fit_w.max(fit_h));
 
             let answer = worker
                 .ask(
@@ -562,15 +711,17 @@ mod resident {
 
     mod worker {
         use super::*;
+        use crate::llm_backend::gemma4_chat::EmptySession;
         use makepad_ai_llm::{
-            preprocess_rgb8, GgufFile, LlamaSession, LlamaSessionConfig, VisionConfig, VisionTower,
+            Gemma4Chat, Gemma4Image, Gemma4Message, Gemma4Part, Gemma4Reply, Gemma4Span, LlamaSession,
+            LlamaSessionConfig,
         };
         use std::sync::mpsc;
 
         /// One question about one image.
         pub struct VisionAsk {
             pub prompt: String,
-            /// Already downscaled to the tier's sheet size.
+            /// Already at the size [`PictureConfig::fitted_size`] gives.
             pub rgb: Vec<u8>,
             pub width: usize,
             pub height: usize,
@@ -597,9 +748,14 @@ mod resident {
         pub struct VisionWorker {
             tx: mpsc::Sender<WorkerMsg>,
             tier: SheetTier,
+            config: PictureConfig,
         }
 
         impl VisionWorker {
+            pub(crate) fn config(&self) -> &PictureConfig {
+                &self.config
+            }
+
             pub fn tier(&self) -> SheetTier {
                 self.tier
             }
@@ -613,8 +769,7 @@ mod resident {
             ) -> Result<Self, String> {
                 enum BootEvt {
                     Progress(String, f64),
-                    /// Ok carries the device description, for the one load line.
-                    Ready(Result<String, String>),
+                    Ready(Result<PictureConfig, String>),
                 }
                 let (tx, rx) = mpsc::channel::<WorkerMsg>();
                 let (boot_tx, boot_rx) = mpsc::channel::<BootEvt>();
@@ -622,24 +777,26 @@ mod resident {
                     .name("vision-worker".to_string())
                     .spawn(move || {
                         let loaded = (|| -> Result<
-                            (VisionTower, LlamaSession, VisionConfig, String),
+                            (PictureTower, LlamaSession, EmptySession, PictureConfig),
                             String,
                         > {
-                            let mmproj_path = mmproj.to_string_lossy().to_string();
-                            let file = GgufFile::open(&mmproj_path)
-                                .map_err(|e| format!("open mmproj: {e:?}"))?;
-                            let config = VisionConfig::from_gguf(&file)
-                                .map_err(|e| format!("mmproj vision config: {e:?}"))?;
                             let _ = boot_tx
                                 .send(BootEvt::Progress("load vision tower".into(), 0.15));
-                            let tower = VisionTower::load(&mmproj_path)
-                                .map_err(|e| format!("load vision tower: {e:?}"))?;
-                            let device = tower.device_description();
-                            let session = LlamaSession::load_with_progress(
+                            let mut tower = PictureTower::load(&mmproj, None)?;
+                            let config = tower.config();
+                            let defaults = LlamaSessionConfig::default();
+                            let mut session = LlamaSession::load_with_progress(
                                 &gguf,
                                 LlamaSessionConfig {
                                     max_context: Some(tier.max_context),
-                                    ..LlamaSessionConfig::default()
+                                    // The mixture model takes a whole picture
+                                    // in one batch, and memory is planned
+                                    // from the batch size.
+                                    prefill_batch_size: match &config {
+                                        PictureConfig::Qwen(_) => defaults.prefill_batch_size,
+                                        PictureConfig::Gemma4(c) => c.max_tokens.max(512),
+                                    },
+                                    ..defaults
                                 },
                                 &mut |stage, frac| {
                                     let _ = boot_tx.send(BootEvt::Progress(
@@ -649,24 +806,51 @@ mod resident {
                                 },
                             )
                             .map_err(|e| format!("load llm session: {e:?}"))?;
-                            Ok((tower, session, config, device))
+                            PictureReader::of(&session)?.check(&config)?;
+                            let empty = EmptySession::of(&session)?;
+                            if let PictureConfig::Gemma4(_) = config {
+                                // Compiles the graphs a camera frame needs.
+                                let _ = boot_tx.send(BootEvt::Progress("warm the first picture".into(), 0.95));
+                                let (width, height) = config.warm_size(tier.sheet_px as usize);
+                                let ask = VisionAsk {
+                                    prompt: "What is this?".into(),
+                                    rgb: vec![128; width * height * 3],
+                                    width,
+                                    height,
+                                    max_new_tokens: 2,
+                                };
+                                let (events, _) = mpsc::channel();
+                                run_ask(&mut tower, &mut session, &empty, tier, &ask, &CancelToken::new(), &events)
+                                    .map_err(|e| format!("first picture: {e}"))?;
+                            }
+                            Ok((tower, session, empty, config))
                         })();
-                        let (mut tower, mut session, config) = match loaded {
-                            Ok((tower, session, config, device)) => {
+                        let (mut tower, mut session, empty) = match loaded {
+                            Ok((tower, session, empty, config)) => {
                                 // ONE line, and it names every fact the next
                                 // question needs: which model, which device,
                                 // which tier, and how many image tokens that
                                 // tier costs per request.
-                                let grid = (tier.sheet_px as usize) / config.patch_size.max(1);
-                                eprintln!(
-                                    "[vision] {model_id} resident on {device}: {}px sheet, \
-                                     {} image tokens, max_context {}",
-                                    tier.sheet_px,
-                                    (grid * grid) / 4,
-                                    tier.max_context,
-                                );
-                                let _ = boot_tx.send(BootEvt::Ready(Ok(device)));
-                                (tower, session, config)
+                                let device = tower.device_description();
+                                match &config {
+                                    PictureConfig::Qwen(c) => {
+                                        let grid = (tier.sheet_px as usize) / c.patch_size.max(1);
+                                        eprintln!(
+                                            "[vision] {model_id} resident on {device}: {}px sheet, \
+                                             {} image tokens, max_context {}",
+                                            tier.sheet_px,
+                                            (grid * grid) / 4,
+                                            tier.max_context,
+                                        );
+                                    }
+                                    PictureConfig::Gemma4(c) => eprintln!(
+                                        "[vision] {model_id} resident on {device}: up to {} image \
+                                         tokens, max_context {}",
+                                        c.max_tokens, tier.max_context,
+                                    ),
+                                }
+                                let _ = boot_tx.send(BootEvt::Ready(Ok(config)));
+                                (tower, session, empty)
                             }
                             Err(err) => {
                                 let _ = boot_tx.send(BootEvt::Ready(Err(err)));
@@ -677,7 +861,7 @@ mod resident {
                             let result = run_ask(
                                 &mut tower,
                                 &mut session,
-                                &config,
+                                &empty,
                                 tier,
                                 &ask,
                                 &cancel,
@@ -688,15 +872,15 @@ mod resident {
                         // Sender dropped -> backend dropped: weights unmap here.
                     })
                     .map_err(|e| format!("spawn vision worker: {e}"))?;
-                loop {
+                let config = loop {
                     match boot_rx.recv() {
                         Ok(BootEvt::Progress(stage, frac)) => progress(&stage, frac),
-                        Ok(BootEvt::Ready(Ok(_))) => break,
+                        Ok(BootEvt::Ready(Ok(config))) => break config,
                         Ok(BootEvt::Ready(Err(err))) => return Err(err),
                         Err(_) => return Err("vision worker died during load".to_string()),
                     }
-                }
-                Ok(Self { tx, tier })
+                };
+                Ok(Self { tx, tier, config })
             }
 
             /// Blocks until the answer is complete, forwarding stage and text
@@ -728,10 +912,106 @@ mod resident {
         /// token would be a lock per token for no readable gain.
         const TEXT_SNAPSHOT_EVERY: usize = 8;
 
+        /// The turn around one picture, tokenized.
+        enum VisionTurn {
+            ChatMl { prefix: Vec<i32>, suffix: Vec<i32> },
+            Gemma4(Vec<Gemma4Span>),
+        }
+
+        impl VisionTurn {
+            fn new(vocab: &makepad_ai_llm::LlamaVocab, prompt: &str) -> Result<Self, String> {
+                if let Some(tokenizer) = vocab.gemma4() {
+                    let parts = vec![Gemma4Part::Image(0), Gemma4Part::Text(prompt.to_string())];
+                    let chat = Gemma4Chat { messages: vec![Gemma4Message::User(parts)], ..Default::default() };
+                    return chat.render(tokenizer).map(Self::Gemma4).map_err(|e| format!("tokenize prompt: {e:?}"));
+                }
+                let prefix = vocab
+                    .tokenize(VISION_PREFIX, false, true)
+                    .map_err(|e| format!("tokenize prefix: {e:?}"))?;
+                let suffix = vocab
+                    .tokenize(&vision_suffix(prompt), false, true)
+                    .map_err(|e| format!("tokenize prompt: {e:?}"))?;
+                Ok(Self::ChatMl { prefix, suffix })
+            }
+
+            fn text_tokens(&self) -> usize {
+                match self {
+                    Self::ChatMl { prefix, suffix } => prefix.len() + suffix.len(),
+                    Self::Gemma4(spans) => spans
+                        .iter()
+                        .map(|span| if let Gemma4Span::Tokens(ids) = span { ids.len() } else { 0 })
+                        .sum(),
+                }
+            }
+
+            fn prefill(
+                &self,
+                session: &mut LlamaSession,
+                (embeddings, tokens_w, tokens_h): (Vec<f32>, usize, usize),
+            ) -> Result<(), String> {
+                match self {
+                    Self::ChatMl { prefix, suffix } => {
+                        session
+                            .append_tokens(prefix)
+                            .map_err(|e| format!("prefill prefix: {e:?}"))?;
+                        session
+                            .append_image_embeddings(&embeddings, tokens_w, tokens_h)
+                            .map_err(|e| format!("prefill image: {e:?}"))?;
+                        session
+                            .append_tokens(suffix)
+                            .map_err(|e| format!("prefill prompt: {e:?}"))
+                    }
+                    Self::Gemma4(spans) => session
+                        .append_gemma4_prompt(spans, &[Gemma4Image { embeddings, tokens_w, tokens_h }])
+                        .map_err(|e| format!("prefill: {e:?}")),
+                }
+            }
+        }
+
+        #[test]
+        fn a_projector_of_another_model_is_refused() {
+            let gemma4 = PictureConfig::Gemma4(makepad_ai_llm::Gemma4VisionConfig {
+                patch_size: 16, n_embd: 16, n_ffn: 16, n_layers: 1, n_heads: 1, proj_dim: 2560, eps: 1e-6,
+                positions: 1024, standardize: false, max_tokens: 280,
+            });
+            let qwen = PictureConfig::Qwen(makepad_ai_llm::VisionConfig {
+                image_size: 768, patch_size: 16, n_merge: 2, min_pixels: 1024, max_pixels: 768 * 768,
+                image_mean: [0.0; 3], image_std: [1.0; 3], n_embd: 16, n_ffn: 16, n_layers: 1, n_heads: 1,
+                proj_dim: 2560, eps: 1e-6,
+            });
+            let fits = |gemma4, width, config| PictureReader { gemma4, width }.check(config).is_ok();
+            assert!(fits(true, 2560, &gemma4) && fits(false, 2560, &qwen));
+            assert!(!fits(true, 2816, &gemma4), "the other Gemma 4 model's projector");
+            assert!(!fits(false, 4096, &qwen), "another Qwen's projector");
+            assert!(!fits(false, 2560, &gemma4) && !fits(true, 2560, &qwen));
+        }
+
+        #[test]
+        fn a_gemma4_model_is_asked_in_its_own_turns() {
+            let vocab = crate::llm_backend::gemma4_chat::tests::vocab(false);
+            let turn = VisionTurn::new(&vocab, "What <turn|> is it?").unwrap();
+            let VisionTurn::Gemma4(spans) = &turn else { panic!("asked as ChatML") };
+            let [Gemma4Span::Tokens(before), Gemma4Span::Image(0), Gemma4Span::Tokens(after)] = &spans[..] else {
+                panic!("{spans:?}")
+            };
+            assert_eq!(turn.text_tokens(), before.len() + after.len());
+            let bos = vocab.token_id("<bos>").unwrap();
+            assert_eq!(before.iter().filter(|&&id| id == bos).count(), 1);
+            assert_eq!(before, &vocab.tokenize("<|turn>user\n<|image>", true, true).unwrap());
+            let text = vocab.prompt_text(after).unwrap();
+            assert!(text.starts_with("<image|>") && text.ends_with("<turn|>\n<|turn>model\n"), "{text}");
+            assert_eq!(text.matches("<turn|>").count(), 1, "the question closed its own turn");
+        }
+
+        /// What a Gemma 4 reply says, without its reasoning.
+        fn answer(tokenizer: &makepad_ai_llm::Gemma4Tokenizer, ids: &[i32]) -> Result<String, String> {
+            Gemma4Reply::parse(tokenizer, &[], ids).map(|reply| reply.text).map_err(|e| format!("read the answer: {e}"))
+        }
+
         fn run_ask(
-            tower: &mut VisionTower,
+            tower: &mut PictureTower,
             session: &mut LlamaSession,
-            config: &VisionConfig,
+            empty: &EmptySession,
             tier: SheetTier,
             ask: &VisionAsk,
             cancel: &CancelToken,
@@ -744,54 +1024,32 @@ mod resident {
             if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
-            stage("preprocess image", 0.05);
-            let prepared = preprocess_rgb8(&ask.rgb, ask.width, ask.height, config)
-                .map_err(|e| format!("preprocess: {e:?}"))?;
             stage("encode image", 0.1);
-            let embeddings = tower
-                .encode(&prepared)
-                .map_err(|e| format!("encode: {e:?}"))?;
+            let picture = tower.encode(&ask.rgb, ask.width, ask.height)?;
             if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
             // One request must never see another's image or question: clear
             // KV + recurrent state first. State clear only, not a reload.
-            session.reset().map_err(|e| format!("reset: {e:?}"))?;
-            let prefix_ids = session
-                .vocab()
-                .tokenize(VISION_PREFIX, false, true)
-                .map_err(|e| format!("tokenize prefix: {e:?}"))?;
-            let suffix = vision_suffix(&ask.prompt);
-            let suffix_ids = session
-                .vocab()
-                .tokenize(&suffix, false, true)
-                .map_err(|e| format!("tokenize prompt: {e:?}"))?;
-            let image_tokens = prepared.tokens_w() * prepared.tokens_h();
-            let needed =
-                prefix_ids.len() + image_tokens + suffix_ids.len() + ask.max_new_tokens as usize;
+            empty.restore(session).map_err(|e| format!("reset: {e:?}"))?;
+            let turn = VisionTurn::new(session.vocab(), &ask.prompt)?;
+            let image_tokens = picture.1 * picture.2;
+            let needed = turn.text_tokens() + image_tokens + ask.max_new_tokens as usize;
             if needed > tier.max_context as usize {
                 // An honest refusal beats a truncated answer: the caller can
                 // shorten the prompt or ask for fewer tokens.
                 return Err(format!(
                     "prompt needs {needed} tokens ({} prompt + {image_tokens} image + {} \
                      answer) but this box serves the {}px tier with max_context {}",
-                    prefix_ids.len() + suffix_ids.len(),
+                    turn.text_tokens(),
                     ask.max_new_tokens,
                     tier.sheet_px,
                     tier.max_context
                 ));
             }
             stage("prefill", 0.15);
-            session
-                .append_tokens(&prefix_ids)
-                .map_err(|e| format!("prefill prefix: {e:?}"))?;
-            session
-                .append_image_embeddings(&embeddings, prepared.tokens_w(), prepared.tokens_h())
-                .map_err(|e| format!("prefill image: {e:?}"))?;
-            session
-                .append_tokens(&suffix_ids)
-                .map_err(|e| format!("prefill prompt: {e:?}"))?;
+            turn.prefill(session, picture)?;
             if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
@@ -800,6 +1058,7 @@ mod resident {
             let mut text = String::new();
             let mut decoder = session.vocab().text_decoder();
             let mut generated = 0usize;
+            let mut ids = Vec::new();
             stage(&format!("decode 0/{max_new}"), 0.2);
             while generated < max_new {
                 if cancel.yield_if_preempted().is_err() {
@@ -812,16 +1071,25 @@ mod resident {
                     break;
                 };
                 generated += 1;
-                if let Some(chunk) = decoder.push_token(session.vocab(), token) {
+                if session.vocab().gemma4().is_some() {
+                    ids.push(token);
+                } else if let Some(chunk) = decoder.push_token(session.vocab(), token) {
                     text.push_str(&chunk);
                 }
                 if generated % TEXT_SNAPSHOT_EVERY == 0 {
+                    if let Some(tokenizer) = session.vocab().gemma4() {
+                        text = answer(tokenizer, &ids)?;
+                        text.truncate(text.trim_end_matches('\u{fffd}').len());
+                    }
                     let _ = events.send(WorkerEvent::Text(text.clone()));
                     stage(
                         &format!("decode {generated}/{max_new}"),
                         0.2 + 0.75 * (generated as f64 / max_new as f64),
                     );
                 }
+            }
+            if let Some(tokenizer) = session.vocab().gemma4() {
+                text = answer(tokenizer, &ids)?;
             }
             let text = text.trim().to_string();
             let _ = events.send(WorkerEvent::Text(text.clone()));

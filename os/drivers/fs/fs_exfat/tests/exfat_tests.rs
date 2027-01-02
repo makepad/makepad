@@ -410,16 +410,20 @@ fn exfat_backup_boot_and_hostile_corrupt_fuzz_regressions() {
         disk.write(12 * 512 + offset, &[value]);
         assert!(matches!(disk.mount(), Err(FsError::Corrupt)));
     }
-    for change in 0..3 {
+    for change in 0..5 {
         let mut disk = small();
         let mut set = file("bad", 7, 1, 1, true, false);
         match change {
             0 => set[0][2] ^= 1,
             1 => set[0][1] = 255,
-            _ => {
-                set[1][3] = 255;
-                sign_set(&mut set);
-            }
+            2 => set[1][3] = 255,
+            // Well formed, but its data lies outside the volume.
+            3 => put32(&mut set[1], 20, 1 << 20),
+            // A directory that does not fill its cluster.
+            _ => set[0][4] = 0x10,
+        }
+        if change >= 2 {
+            sign_set(&mut set);
         }
         set.extend(file("good", 7, 1, 1, true, false));
         for (i, s) in set.iter().enumerate() {
@@ -487,6 +491,53 @@ fn exfat_backup_boot_and_hostile_corrupt_fuzz_regressions() {
         mounted >= 64,
         "too few mutated images reached directory and file operations"
     );
+}
+
+#[test]
+fn exfat_reads_a_large_bitmap_in_windows() {
+    const CLUSTERS: u32 = 8 << 20;
+    let mut disk = Image::new(CLUSTERS, 1);
+    // The first window of 4096 bytes ends at cluster 32769.
+    let gap = 32_760..32_780;
+    disk.mark(3000, gap.start - 1);
+    disk.mark(gap.end, 100_000);
+    let system = 2 + (CLUSTERS / 8).div_ceil(512);
+    let expected = u64::from(CLUSTERS - system - (100_001 - 3000) + gap.len() as u32);
+    let reads = disk.reads.clone();
+    let first = disk.addr(gap.start);
+    let next = disk.addr(100_001);
+
+    let mut fs = disk.mount().unwrap();
+    let sectors: u64 = reads.borrow().iter().map(|(from, to)| to - from).sum();
+    assert!(sectors * 512 < u64::from(CLUSTERS / 8) / 2, "mount read {sectors} sectors");
+    assert_eq!(fs.statfs().unwrap().free_blocks, expected);
+
+    // Fill the free clusters before the marked ones, so the gap comes next.
+    let low = u64::from(3000 - 2 - system) * 512;
+    let ino = fs.create(1, "low", 0o644).unwrap();
+    fs.write_at(ino, 0, &vec![1; low as usize]).unwrap();
+    let data: Vec<u8> = (0..gap.len() * 512).map(|n| pattern(n as u64)).collect();
+    for (name, at) in [("gap", first), ("next", next)] {
+        let ino = fs.create(1, name, 0o644).unwrap();
+        fs.write_at(ino, 0, &data).unwrap();
+        assert_eq!(fs.file_extents(&format!("/{name}")).unwrap(), [(at, data.len() as u64)]);
+    }
+    let used = low / 512 + 2 * gap.len() as u64;
+    assert_eq!(fs.statfs().unwrap().free_blocks, expected - used);
+    fs.sync().unwrap();
+
+    let mut fs = fs.into_device().mount().unwrap();
+    assert_eq!(fs.statfs().unwrap().free_blocks, expected - used);
+    let ino = fs.lookup(1, "gap").unwrap().ino;
+    let handle = fs.open_file(ino).unwrap();
+    let mut out = vec![0; data.len()];
+    assert_eq!(fs.read_file(handle, 0, &mut out), Ok(data.len()));
+    assert_eq!(out, data);
+    fs.close_file(handle);
+    for name in ["low", "gap", "next"] {
+        fs.unlink(1, name).unwrap();
+    }
+    assert_eq!(fs.statfs().unwrap().free_blocks, expected);
 }
 
 #[test]

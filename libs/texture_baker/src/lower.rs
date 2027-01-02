@@ -78,14 +78,15 @@ pub(crate) struct Plan {
     pub data: Vec<f32>,
     /// x: height, y: roughness.
     pub fields: Tile,
-    /// Linear colour, and coverage in w.
+    /// Linear colour, and the alpha asked for in w.
     pub base: Tile,
     pub normal_strength: f32,
-    pub opaque: bool,
 }
 
 struct Lowering<'a> {
     program: &'a Program,
+    /// The field that goes with the colour.
+    alpha: Option<usize>,
     n: usize,
     live: Vec<bool>,
     tiles: Vec<Option<Tile>>,
@@ -103,12 +104,12 @@ enum Goal { Node(usize), Fields, Base }
 /// A pass that does not fit; the node to give a tile first.
 struct Split(usize);
 
-pub(crate) fn lower(program: &Program, n: usize) -> Result<Plan, String> {
+pub(crate) fn lower(program: &Program, n: usize, alpha: Option<usize>) -> Result<Plan, String> {
     let outputs = program.validate()?;
     if !n.is_power_of_two() || n < 4 { return Err(format!("bake: size {n}: expected a power of two from 4")); }
     let nodes = &program.nodes;
     let mut live = vec![false; nodes.len()];
-    for i in outputs.nodes() { live[i] = true; }
+    for i in outputs.nodes().chain(alpha) { live[i] = true; }
     for i in (0..nodes.len()).rev() { if live[i] { for input in nodes[i].inputs() { live[input] = true; } } }
     let mut kept = BTreeSet::new();
     for (i, node) in nodes.iter().enumerate().filter(|(i, _)| live[*i]) {
@@ -117,13 +118,13 @@ pub(crate) fn lower(program: &Program, n: usize) -> Result<Plan, String> {
     }
     // Every retry keeps one node more, so this ends.
     loop {
-        let mut l = Lowering { program, n, live: live.clone(), tiles: vec![None; nodes.len()], next: 0, data: Vec::new(), steps: Vec::new(), laid: vec![None; nodes.len()] };
+        let mut l = Lowering { program, alpha, n, live: live.clone(), tiles: vec![None; nodes.len()], next: 0, data: Vec::new(), steps: Vec::new(), laid: vec![None; nodes.len()] };
         match l.passes(&kept)? {
             Ok((fields, base)) => {
                 let height = l.data.len().div_ceil(DATA_WIDTH).next_power_of_two();
                 if height > DATA_HEIGHT_MAX { return Err(format!("bake: {} texels of recipe data do not fit a {DATA_WIDTH}x{DATA_HEIGHT_MAX} texture", l.data.len())); }
                 l.data.resize(DATA_WIDTH * height, [0.0; 4]);
-                return Ok(Plan { steps: l.steps, tiles: l.next, data: l.data.into_flattened(), fields, base, normal_strength: outputs.normal_strength, opaque: outputs.alpha.is_none() });
+                return Ok(Plan { steps: l.steps, tiles: l.next, data: l.data.into_flattened(), fields, base, normal_strength: outputs.normal_strength });
             }
             Err(Split(node)) => assert!(kept.insert(node), "a kept node is never split again"),
         }
@@ -188,7 +189,7 @@ impl Lowering<'_> {
         let roots = match goal {
             Goal::Node(i) => vec![i],
             Goal::Fields => vec![out.height, out.roughness],
-            Goal::Base => std::iter::once(out.base_color).chain(out.alpha).collect(),
+            Goal::Base => std::iter::once(out.base_color).chain(self.alpha).collect(),
         };
         let needed = self.needed(&roots);
         let mark = self.data.len();
@@ -340,7 +341,7 @@ impl Lowering<'_> {
         code.push(match goal {
             Goal::Node(i) => [[op::SELECT, 0.0, r(i), 1.0], [0.0; 4], [0.0; 4], [0.0; 4]],
             Goal::Fields => [[op::PACK, 0.0, r(out.height), r(out.roughness)], [0.0; 4], [0.0; 4], [0.0; 4]],
-            Goal::Base => [[op::LINEAR, 0.0, r(out.base_color), out.alpha.map_or(-1.0, r)], [0.0; 4], [0.0; 4], [0.0; 4]],
+            Goal::Base => [[op::LINEAR, 0.0, r(out.base_color), self.alpha.map_or(-1.0, r)], [0.0; 4], [0.0; 4], [0.0; 4]],
         });
         Ok((code.len() <= INSTRUCTIONS && sources.len() <= SOURCES).then_some((code, sources)))
     }
@@ -427,7 +428,7 @@ mod tests {
     use makepad_texture_recipe::Outputs;
 
     fn program(nodes: Vec<Node>, height: usize) -> Program {
-        let mut p = Program { size: 65, seed: 1, nodes, outputs: None };
+        let mut p = Program { size: 65, seed: 1, nodes, outputs: None, ageing: [0.0; 4] };
         p.nodes.push(Node::Color([0.5; 3]));
         p.outputs = Some(Outputs { base_color: p.nodes.len() - 1, height, roughness: height, alpha: None, normal_strength: 1.0 });
         p
@@ -437,10 +438,10 @@ mod tests {
     #[test]
     fn pointwise_chains_fuse_and_filters_take_tiles() {
         let chain = program(vec![noise(1), Node::Invert(0), Node::Levels { a: 1, lo: 0.1, hi: 0.9, gamma: 1.0 }], 2);
-        let plan = lower(&chain, 64).unwrap();
+        let plan = lower(&chain, 64, None).unwrap();
         assert_eq!(plan.steps.len(), 2, "one pass for the fields and one for the colour: {:?}", plan.steps);
         let warped = program(vec![noise(1), noise(2), Node::Warp { a: 0, by: 1, amount: 0.1 }, Node::Invert(2)], 3);
-        assert_eq!(lower(&warped, 64).unwrap().steps.len(), 4, "the warp's two inputs, then the same two");
+        assert_eq!(lower(&warped, 64, None).unwrap().steps.len(), 4, "the warp's two inputs, then the same two");
     }
 
     #[test]
@@ -450,7 +451,7 @@ mod tests {
         let mut top = 0;
         for i in 1..40 { nodes.push(Node::Blend { a: top, b: i, mode: Blend::Max, amount: 1.0, mask: None }); top = nodes.len() - 1; }
         for _ in 0..100 { nodes.push(Node::Invert(top)); top = nodes.len() - 1; }
-        let plan = lower(&program(nodes, top), 64).unwrap();
+        let plan = lower(&program(nodes, top), 64, None).unwrap();
         assert!(plan.steps.len() > 3);
         let mut written = BTreeSet::new();
         for step in &plan.steps {
@@ -463,7 +464,7 @@ mod tests {
     #[test]
     fn blur_digits_cover_the_box_once() {
         for n in [16, 256, 2048] { for radius in [0.02f32, 0.13, 1.0] {
-            let plan = lower(&program(vec![noise(1), Node::Blur { a: 0, radius }], 1), n).unwrap();
+            let plan = lower(&program(vec![noise(1), Node::Blur { a: 0, radius }], 1), n, None).unwrap();
             let digits: Vec<_> = plan.steps.iter().filter_map(|s| match s { Step::Blur { vertical: false, digit, .. } => Some(*digit), _ => None }).collect();
             let r = (radius * n as f32).round() as usize;
             let mut at = 0.0;
@@ -474,7 +475,7 @@ mod tests {
 
     #[test]
     fn a_size_that_is_no_power_of_two_is_refused() {
-        assert!(lower(&program(vec![noise(1)], 0), 48).is_err());
-        assert!(lower(&program(vec![noise(1)], 0), 2).is_err());
+        assert!(lower(&program(vec![noise(1)], 0), 48, None).is_err());
+        assert!(lower(&program(vec![noise(1)], 0), 2, None).is_err());
     }
 }

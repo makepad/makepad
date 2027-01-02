@@ -46,20 +46,25 @@ pub fn sync_channel<T>(bound: usize) -> (SyncSender<T>, Receiver<T>) {
     (SyncSender { chan: s }, Receiver { chan: r, marker: core::marker::PhantomData })
 }
 impl<T> Sender<T> {
+    #[relax(hot)]
     pub fn send(&self, t: T) -> Result<(), SendError<T>> { self.chan.send(t) }
 }
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self { Sender { chan: self.chan.clone() } }
 }
 impl<T> SyncSender<T> {
+    #[relax(hot)]
     pub fn send(&self, t: T) -> Result<(), SendError<T>> { self.chan.send(t) }
+    #[relax(hot)]
     pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> { self.chan.try_send(t) }
 }
 impl<T> Clone for SyncSender<T> {
     fn clone(&self) -> Self { SyncSender { chan: self.chan.clone() } }
 }
 impl<T> Receiver<T> {
+    #[relax(hot)]
     pub fn try_recv(&self) -> Result<T, TryRecvError> { self.chan.try_recv() }
+    #[relax(hot)]
     pub fn recv(&self) -> Result<T, RecvError> { self.chan.recv(None).map_err(|_| RecvError) }
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         self.chan.recv(Instant::now().checked_add(timeout))

@@ -48,12 +48,12 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Whether a line names `name` as one segment of a lookup macro's path.
-/// A bare `live_id!` is an id for anything (a menu row, a hotkey), so it
-/// counts only on a line that looks a widget up with it.
+/// A single `id!` (or its alias `live_id!`) is an id for anything (a menu
+/// row, a hotkey), so it counts only on a line that looks a widget up with it.
 pub fn line_names(line: &str, name: &str) -> bool {
     let widget_lookup = ["child(", "widget(", "widget_flood(", "widgets("].iter().any(|call| line.contains(call));
     for lookup in LOOKUPS {
-        if *lookup == "live_id!(" && !widget_lookup {
+        if matches!(*lookup, "id!(" | "live_id!(") && !widget_lookup {
             continue;
         }
         let mut rest = line;
@@ -141,4 +141,18 @@ pub fn references_note(file: &str, name: &str) -> Option<String> {
         shown.join(", "),
         if more > 0 { format!(" (+{} more)", more) } else { String::new() }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_names;
+
+    #[test]
+    fn a_single_id_counts_only_in_a_widget_lookup() {
+        for call in ["id!", "live_id!"] {
+            assert!(line_names(&format!("view.child({call}(save))"), "save"));
+            assert!(!line_names(&format!("MenuRow::new({call}(save), label)"), "save"));
+        }
+        assert!(line_names("ui.button(cx, ids!(bar.save))", "save"));
+    }
 }

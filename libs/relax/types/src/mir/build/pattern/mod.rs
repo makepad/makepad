@@ -9,9 +9,9 @@
 //!   alternative of an or-pattern; the primary binding is the one whose pattern id is `Local.pat`.
 //! - `Body.pat_bind_ref[p]` is a binding made by-reference through the default binding mode.
 //! - The `Pat::Ident` of a unit struct / variant / const is a path pattern (`Body.pat_res`).
-use crate::ast::{ExprId, Pat as AstPat, PatId};
-use crate::consts::{GenericArg, Value};
-use crate::mir::build::thir::{Ascription, Cx, DerefPatBorrowMode, ErrorGuaranteed, FieldPat, LocalVarId, Pat, PatKind, PatRange, PatRangeBoundary, Pinnedness, RangeEnd};
+use crate::ast::{ExprId, List, Pat as AstPat, PatId};
+use crate::consts::Value;
+use crate::mir::build::thir::{Ascription, Cx, DerefPatBorrowMode, ErrorGuaranteed, FieldPat, LocalVarId, OptPatId, Pat, PatId as ThirPatId, PatKind, PatRange, PatRangeBoundary, Pinnedness, RangeEnd};
 use crate::mir::build::{BuildResult, UnsupportedReason};
 use crate::mir::{BindingMode, ByRef, CanonicalUserTypeAnnotation, FieldIdx, Mutability, Span, Variance, VariantIdx};
 use crate::program::{DefId, DefKind};
@@ -73,49 +73,56 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Pushes an ascription for the annotation `key` names, if any.
-    fn ascribe(&self, pat: &mut Pat, annotation: Option<CanonicalUserTypeAnnotation>, variance: Variance) {
+    /// Pushes an ascription for the annotation `key` names, if any, onto the pattern just built.
+    fn ascribe(&mut self, pat: ThirPatId, annotation: Option<CanonicalUserTypeAnnotation>, variance: Variance) {
         if let Some(annotation) = annotation {
-            pat.extra.get_or_insert_default().ascriptions.push(Ascription { annotation, variance });
+            self.thir.last_pat_extra_mut(pat).ascriptions.push(Ascription { annotation, variance });
         }
     }
 
     /// pattern/mod.rs:`pat_from_hir`: the pattern of a `let`, with the user type of its explicit type
     /// annotation (`let x: T = ..`) as an ascription. `let_ty` is the annotation's syntax node and span.
-    pub fn lower_pattern_for_let(&mut self, p: PatId, let_ty: Option<(crate::ast::TyId, Span)>) -> BuildResult<Pat> {
-        let mut pat = self.lower_pattern(p)?;
+    pub fn lower_pattern_for_let(&mut self, p: PatId, let_ty: Option<(crate::ast::TyId, Span)>) -> BuildResult<ThirPatId> {
+        let pat = self.lower_pattern(p)?;
         if let Some((ty, span)) = let_ty {
             let inferred_ty = self.matched_ty(p, span)?;
             let annotation = self.annotation(UserTypeKey::Type(ty.0), span, inferred_ty);
-            self.ascribe(&mut pat, annotation, Variance::Covariant);
+            self.ascribe(pat, annotation, Variance::Covariant);
         }
         Ok(pat)
     }
 
     /// pattern/mod.rs:`lower_pattern`: the pattern and its implicit dereferences.
-    pub fn lower_pattern(&mut self, p: PatId) -> BuildResult<Pat> {
+    pub fn lower_pattern(&mut self, p: PatId) -> BuildResult<ThirPatId> {
         let span = self.pat_span(p);
         let ty = self.matched_ty(p, span)?;
         let tys = &self.root.cx.tcx.tys;
         let n = self.root.typeck.pat_derefs.get(&p.0).copied().unwrap_or(0);
-        // adjustment k: source type tys[k], peeling one reference
-        let mut peeled = vec![ty];
+        // the types of the peeled references, outermost first
+        let mut peeled = Vec::new();
+        let mut inner = ty;
         for _ in 0..n {
-            match *tys.kind(*peeled.last().unwrap()) {
-                TyKind::Ref(_, inner, _) => peeled.push(inner),
+            peeled.push(inner);
+            match *tys.kind(inner) {
+                TyKind::Ref(_, pointee, _) => inner = pointee,
                 _ => return self.pat_unresolved(span, "implicit dereference of a non-reference"),
             }
         }
-        let mut pat = self.lower_pattern_unadjusted(p, *peeled.last().unwrap())?;
-        for k in (0..n).rev() {
-            let span = pat.span;
-            pat = Pat { ty: peeled[k], span, extra: None, kind: PatKind::Deref { pin: Pinnedness::Not, subpattern: Box::new(pat) } };
+        let mut pat = self.lower_pattern_unadjusted(p, inner)?;
+        let span = self.thir[pat].span;
+        for ty in peeled.into_iter().rev() {
+            pat = self.thir.alloc_pat(Pat { ty, span, kind: PatKind::Deref { pin: Pinnedness::Not, subpattern: pat } });
         }
         Ok(pat)
     }
 
-    fn lower_patterns(&mut self, pats: &[PatId]) -> BuildResult<Box<[Pat]>> {
-        pats.iter().map(|&p| self.lower_pattern(p)).collect::<BuildResult<Vec<_>>>().map(Vec::into_boxed_slice)
+    fn lower_patterns(&mut self, pats: &[PatId]) -> BuildResult<List<ThirPatId>> {
+        let out = self.thir.open_list();
+        for &p in pats {
+            let pat = self.lower_pattern(p)?;
+            self.thir.push_elem(&out, pat);
+        }
+        Ok(self.thir.close_list(out))
     }
 
     pub(crate) fn adt_variant_fields(&self, adt: DefId, variant: u32) -> usize {
@@ -124,11 +131,11 @@ impl<'a> Cx<'a> {
 
     /// pattern/mod.rs:`lower_tuple_subpats` over `EnumerateAndAdjustIterator`: the fields a `..`
     /// leaves out are not listed.
-    fn lower_seq_subpats(&mut self, subs: &[PatId], arity: usize, span: Span) -> BuildResult<Vec<FieldPat>> {
+    fn lower_seq_subpats(&mut self, subs: &[PatId], arity: usize, span: Span) -> BuildResult<List<FieldPat>> {
         let ast = self.ast();
         let rest = subs.iter().position(|x| matches!(ast.pat(*x), AstPat::Rest));
         let n = subs.len();
-        let mut out = Vec::with_capacity(n);
+        let out = self.thir.open_list();
         for (i, &x) in subs.iter().enumerate() {
             if Some(i) == rest {
                 continue;
@@ -138,9 +145,10 @@ impl<'a> Cx<'a> {
                 _ => Some(i),
             };
             let Some(idx) = idx.filter(|idx| *idx < arity) else { return self.pat_unresolved(span, "sub-pattern count does not match the fields") };
-            out.push(FieldPat { field: FieldIdx(idx as u32), pattern: self.lower_pattern(x)? });
+            let pattern = self.lower_pattern(x)?;
+            self.thir.push_elem(&out, FieldPat { field: FieldIdx(idx as u32), pattern });
         }
-        Ok(out)
+        Ok(self.thir.close_list(out))
     }
 
     pub(crate) fn field_index(&self, adt: DefId, variant: u32, name: crate::ast::Ident) -> Option<u32> {
@@ -158,7 +166,7 @@ impl<'a> Cx<'a> {
     }
 
     /// pattern/mod.rs:`lower_variant_or_leaf`: a variant (or struct) constructor pattern of the ADT `ty`.
-    pub(crate) fn lower_variant_or_leaf(&self, key: UserTypeKey, ty: TyId, res: Option<DefId>, subpatterns: Vec<FieldPat>, span: Span) -> BuildResult<Pat> {
+    pub(crate) fn lower_variant_or_leaf(&mut self, key: UserTypeKey, ty: TyId, res: Option<DefId>, subpatterns: List<FieldPat>, span: Span) -> BuildResult<ThirPatId> {
         let (prog, tcx) = (self.root.cx.prog, self.root.cx.tcx);
         let TyKind::Adt(adt, args, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "constructor pattern of a non-ADT type") };
         let Some(a) = tcx.adts.get(&adt) else { return self.pat_unresolved(span, "constructor pattern of an unknown ADT") };
@@ -166,27 +174,27 @@ impl<'a> Cx<'a> {
             let Some(variant) = res.filter(|d| prog.def(*d).kind == DefKind::Variant) else {
                 return self.pat_unresolved(span, "enum pattern without a variant");
             };
-            PatKind::Variant { adt_def: adt, args: self.generic_args_of(args), variant_index: VariantIdx(prog.def(variant).sub), subpatterns }
+            PatKind::Variant { adt_def: adt, args, variant_index: VariantIdx(prog.def(variant).sub), subpatterns }
         } else {
             PatKind::Leaf { subpatterns }
         };
-        let mut pat = Pat { ty, span, extra: None, kind };
+        let pat = self.thir.alloc_pat(Pat { ty, span, kind });
         let annotation = self.user_args_applied_to_ty(key, span, ty);
-        self.ascribe(&mut pat, annotation, Variance::Covariant);
+        self.ascribe(pat, annotation, Variance::Covariant);
         Ok(pat)
     }
 
     /// pattern/mod.rs:`lower_path`: a path (or identifier) pattern that names a constant, unit
     /// variant or unit struct.
-    fn lower_path_pat(&self, key: u32, d: DefId, ty: TyId, span: Span) -> BuildResult<Pat> {
+    fn lower_path_pat(&mut self, key: u32, d: DefId, ty: TyId, span: Span) -> BuildResult<ThirPatId> {
         let user_key = UserTypeKey::of_node(key);
         match self.root.cx.prog.def(d).kind {
             DefKind::Const | DefKind::AssocConst => {
-                let mut pat = self.const_path_to_pat(d, key, ty, span)?;
+                let pat = self.const_path_to_pat(d, key, ty, span)?;
                 // an associated constant with an explicit user-written type (`<Foo<'a> as Tr>::C`);
                 // note the variance (see `Ascription::variance`)
                 let annotation = self.annotation(user_key, span, ty);
-                self.ascribe(&mut pat, annotation, Variance::Contravariant);
+                self.ascribe(pat, annotation, Variance::Contravariant);
                 Ok(pat)
             }
             DefKind::Variant | DefKind::Struct => {
@@ -196,7 +204,7 @@ impl<'a> Cx<'a> {
                 if !variant.is_some_and(|v| v.shape == 0) {
                     return Err(self.error(span, UnsupportedReason::TypeckTainted));
                 }
-                self.lower_variant_or_leaf(user_key, ty, Some(d), Vec::new(), span)
+                self.lower_variant_or_leaf(user_key, ty, Some(d), List::EMPTY, span)
             }
             // statics and others are errors E0532 (reported by typeck)
             _ => Err(self.error(span, UnsupportedReason::TypeckTainted)),
@@ -204,7 +212,7 @@ impl<'a> Cx<'a> {
     }
 
     /// pattern/mod.rs:`lower_pattern_range`.
-    fn lower_pattern_range(&mut self, lo: Option<ExprId>, hi: Option<ExprId>, inclusive: bool, ty: TyId, span: Span) -> BuildResult<Pat> {
+    fn lower_pattern_range(&mut self, lo: Option<ExprId>, hi: Option<ExprId>, inclusive: bool, ty: TyId, span: Span) -> BuildResult<ThirPatId> {
         let tys = &self.root.cx.tcx.tys;
         let end = if inclusive { RangeEnd::Included } else { RangeEnd::Excluded };
         if lo.is_none() && hi.is_none() {
@@ -221,20 +229,19 @@ impl<'a> Cx<'a> {
         let hi_b = endpoint(self, hi, PatRangeBoundary::PosInfinity)?;
         let end = if hi.is_none() { RangeEnd::Included } else { end };
         let cmp = lo_b.compare_with(&hi_b, ty, tys);
-        let mut kind = PatKind::Range(Arc::new(PatRange { lo: lo_b.clone(), hi: hi_b.clone(), end, ty }));
-        match (end, cmp) {
-            (RangeEnd::Excluded, Some(Ordering::Less)) => {}
-            (RangeEnd::Included, Some(Ordering::Less)) => {}
+        let kind = match (end, cmp) {
             // `x..=y` where `x == y` and both are finite
             (RangeEnd::Included, Some(Ordering::Equal)) if lo_b.is_finite() && hi_b.is_finite() => {
-                kind = PatKind::Constant { value: Value { ty, valtree: lo_b.as_finite().unwrap().clone() } };
+                PatKind::Constant { value: self.thir.alloc_pat_value(Value { ty, valtree: *lo_b.as_finite().unwrap() }) }
             }
-            // `..=x` where `x == ty::MIN`, `x..` where `x == ty::MAX`
-            (RangeEnd::Included, Some(Ordering::Equal)) if !lo_b.is_finite() || !hi_b.is_finite() => {}
+            // a non-empty range; `..=x` where `x == ty::MIN`, `x..` where `x == ty::MAX`
+            (_, Some(Ordering::Less)) | (RangeEnd::Included, Some(Ordering::Equal)) => {
+                PatKind::Range(self.thir.alloc_pat_range(Arc::new(PatRange { lo: lo_b, hi: hi_b, end, ty })))
+            }
             // an empty range is an error (E0030 / E0579), reported nowhere else in Relax yet
-            _ => kind = PatKind::Error(ErrorGuaranteed),
-        }
-        let mut pat = Pat { ty, span, extra: None, kind };
+            _ => PatKind::Error(ErrorGuaranteed),
+        };
+        let pat = self.thir.alloc_pat(Pat { ty, span, kind });
         // associated constants with explicit user-written types (`Foo::<'a>::A..=Foo::B`): their
         // ascriptions go on the range pattern
         let ast = self.ast();
@@ -242,13 +249,13 @@ impl<'a> Cx<'a> {
             let e = crate::lit::strip_paren(ast, e);
             if matches!(ast.expr(e).kind(), crate::ast::ExprKind::Path(_)) {
                 let annotation = self.annotation(UserTypeKey::Expr(e.0), span, ty);
-                self.ascribe(&mut pat, annotation, Variance::Contravariant);
+                self.ascribe(pat, annotation, Variance::Contravariant);
             }
         }
         Ok(pat)
     }
 
-    fn lower_slice_pattern(&mut self, subs: &[PatId], ty: TyId, span: Span) -> BuildResult<Pat> {
+    fn lower_slice_pattern(&mut self, subs: &[PatId], ty: TyId, span: Span) -> BuildResult<ThirPatId> {
         let tcx = self.root.cx.tcx;
         let ast = self.ast();
         let rest = subs.iter().position(|x| crate::typeck::is_rest_pat(ast, *x));
@@ -267,12 +274,12 @@ impl<'a> Cx<'a> {
         let prefix = self.lower_patterns(prefix_ids)?;
         let suffix = self.lower_patterns(suffix_ids)?;
         let slice = match slice_id {
-            None => None,
+            None => OptPatId::NONE,
             Some(s) => {
                 // `x @ ..` is a binding with its own type; a bare `..` has the subslice type
                 let has_own_ty = matches!(ast.pat(s), AstPat::Ident { .. });
                 if has_own_ty {
-                    Some(Box::new(self.lower_pattern(s)?))
+                    OptPatId::some(self.lower_pattern(s)?)
                 } else {
                     let fixed = (prefix_ids.len() + suffix_ids.len()) as u64;
                     let sub_ty = match array_len {
@@ -280,7 +287,7 @@ impl<'a> Cx<'a> {
                         None => tcx.tys.intern(TyKind::Slice(elem)),
                     };
                     let rest_span = self.pat_span(s);
-                    Some(Box::new(Pat { ty: sub_ty, span: rest_span, extra: None, kind: PatKind::Wild }))
+                    OptPatId::some(self.thir.alloc_pat(Pat { ty: sub_ty, span: rest_span, kind: PatKind::Wild }))
                 }
             }
         };
@@ -293,20 +300,19 @@ impl<'a> Cx<'a> {
                 PatKind::Array { prefix, slice, suffix }
             }
         };
-        Ok(Pat { ty, span, extra: None, kind })
+        Ok(self.thir.alloc_pat(Pat { ty, span, kind }))
     }
 
     /// pattern/mod.rs:`lower_pattern_unadjusted`: `ty` is the type after the implicit dereferences.
-    fn lower_pattern_unadjusted(&mut self, p: PatId, ty: TyId) -> BuildResult<Pat> {
+    fn lower_pattern_unadjusted(&mut self, p: PatId, ty: TyId) -> BuildResult<ThirPatId> {
         let ast = self.ast();
         let tb = self.root.typeck;
         let tcx = self.root.cx.tcx;
         let span = self.pat_span(p);
-        let node = |kind| Pat { ty, span, extra: None, kind };
-        match *ast.pat(p) {
-            AstPat::Wild | AstPat::Rest => Ok(node(PatKind::Wild)),
-            AstPat::Mac(_) => self.pat_unresolved(span, "macro in pattern position"),
-            AstPat::Paren(x) => self.lower_pattern(x),
+        let kind = match *ast.pat(p) {
+            AstPat::Wild | AstPat::Rest => PatKind::Wild,
+            AstPat::Mac(_) => return self.pat_unresolved(span, "macro in pattern position"),
+            AstPat::Paren(x) => return self.lower_pattern(x),
             AstPat::Ident { by_ref, mutbl, sub, .. } => {
                 if let Some(Res::Def(d)) = tb.pat_res.get(&p.0).copied() {
                     if matches!(self.root.cx.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Variant | DefKind::Struct) {
@@ -323,10 +329,10 @@ impl<'a> Cx<'a> {
                     BindingMode(ByRef::No, if mutbl { Mutability::Mut } else { Mutability::Not })
                 };
                 let subpattern = match sub.get() {
-                    Some(s) => Some(Box::new(self.lower_pattern(s)?)),
-                    None => None,
+                    Some(s) => OptPatId::some(self.lower_pattern(s)?),
+                    None => OptPatId::NONE,
                 };
-                Ok(node(PatKind::Binding {
+                PatKind::Binding {
                     name: local.name,
                     mode,
                     var: LocalVarId(li),
@@ -334,65 +340,64 @@ impl<'a> Cx<'a> {
                     subpattern,
                     is_primary: local.pat == p.0,
                     is_shorthand: false,
-                }))
+                }
             }
             AstPat::Lit(e) => {
                 let value = self.lit_value(e, ty, span)?;
-                self.valtree_to_pat(&value, span)
+                return self.valtree_to_pat(&value, span);
             }
-            AstPat::Range(lo, hi, inclusive) => self.lower_pattern_range(lo.get(), hi.get(), inclusive, ty, span),
+            AstPat::Range(lo, hi, inclusive) => return self.lower_pattern_range(lo.get(), hi.get(), inclusive, ty, span),
             AstPat::Path(_) => match tb.pat_res.get(&p.0).copied() {
-                Some(Res::Def(d)) => self.lower_path_pat(p.0 | PAT_KEY, d, ty, span),
-                Some(Res::Err) => Ok(node(PatKind::Error(ErrorGuaranteed))),
-                _ => self.pat_unresolved(span, "unresolved path pattern"),
+                Some(Res::Def(d)) => return self.lower_path_pat(p.0 | PAT_KEY, d, ty, span),
+                Some(Res::Err) => PatKind::Error(ErrorGuaranteed),
+                _ => return self.pat_unresolved(span, "unresolved path pattern"),
             },
             AstPat::TupleStruct(r) => {
                 let d = match tb.pat_res.get(&p.0).copied() {
                     Some(Res::Def(d)) => d,
-                    Some(Res::Err) => return Ok(node(PatKind::Error(ErrorGuaranteed))),
+                    Some(Res::Err) => return Ok(self.thir.alloc_pat(Pat { ty, span, kind: PatKind::Error(ErrorGuaranteed) })),
                     _ => return self.pat_unresolved(span, "unresolved tuple struct pattern"),
                 };
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "tuple struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
                 let arity = self.adt_variant_fields(adt, variant);
                 let subpatterns = self.lower_seq_subpats(ast.list(ast.row(r).fields), arity, span)?;
-                self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span)
+                return self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span);
             }
             AstPat::Struct(r) => {
                 let Some(Res::Def(d)) = tb.pat_res.get(&p.0).copied() else { return self.pat_unresolved(span, "unresolved struct pattern") };
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
-                let mut subpatterns = Vec::new();
+                let subpatterns = self.thir.open_list();
                 for fp in ast.list(ast.row(r).fields()) {
                     let Some(field) = self.field_index(adt, variant, fp.name) else { return self.pat_unresolved(span, "unknown field in a struct pattern") };
-                    let mut pattern = self.lower_pattern(fp.pat)?;
-                    if let PatKind::Binding { is_shorthand, .. } = &mut pattern.kind {
+                    let pattern = self.lower_pattern(fp.pat)?;
+                    if let PatKind::Binding { is_shorthand, .. } = &mut self.thir.pats[pattern.0 as usize].kind {
                         *is_shorthand = fp.is_shorthand();
                     }
-                    subpatterns.push(FieldPat { field: FieldIdx(field), pattern });
+                    self.thir.push_elem(&subpatterns, FieldPat { field: FieldIdx(field), pattern });
                 }
-                self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span)
+                let subpatterns = self.thir.close_list(subpatterns);
+                return self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span);
             }
             AstPat::Tuple(subs) => {
                 let TyKind::Tuple(l) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "tuple pattern of a non-tuple type") };
                 let arity = tcx.tys.list(l).len();
                 let subpatterns = self.lower_seq_subpats(ast.list(subs), arity, span)?;
-                Ok(node(PatKind::Leaf { subpatterns }))
+                PatKind::Leaf { subpatterns }
             }
-            AstPat::Slice(subs) => self.lower_slice_pattern(ast.list(subs), ty, span),
-            AstPat::Ref(_, x) => Ok(node(PatKind::Deref { pin: Pinnedness::Not, subpattern: Box::new(self.lower_pattern(x)?) })),
-            AstPat::Box(x) => Ok(node(PatKind::DerefPattern { subpattern: Box::new(self.lower_pattern(x)?), borrow: DerefPatBorrowMode::Box })),
-            AstPat::Or(alts) => {
-                let pats = self.lower_patterns(ast.list(alts))?;
-                Ok(node(PatKind::Or { pats }))
-            }
-        }
+            AstPat::Slice(subs) => return self.lower_slice_pattern(ast.list(subs), ty, span),
+            AstPat::Ref(_, x) => PatKind::Deref { pin: Pinnedness::Not, subpattern: self.lower_pattern(x)? },
+            AstPat::Box(x) => PatKind::DerefPattern { subpattern: self.lower_pattern(x)?, borrow: DerefPatBorrowMode::Box },
+            AstPat::Or(alts) => PatKind::Or { pats: self.lower_patterns(ast.list(alts))? },
+        };
+        Ok(self.thir.alloc_pat(Pat { ty, span, kind }))
     }
 }
 
 /// Generic arguments of a type list, for tests.
 #[allow(dead_code)]
-pub(crate) fn args_of(cx: &Cx<'_>, ty: TyId) -> Vec<GenericArg> {
+pub(crate) fn args_of(cx: &Cx<'_>, ty: TyId) -> Vec<crate::consts::GenericArg> {
     match *cx.root.cx.tcx.tys.kind(ty) {
         TyKind::Adt(_, args, _) => cx.generic_args_of(args),
         _ => Vec::new(),

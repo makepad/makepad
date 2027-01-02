@@ -18,6 +18,7 @@ mod regions;
 pub mod arg_count;
 pub(crate) mod lifetime_resolve;
 pub(crate) mod resolve_bound_vars;
+pub use resolve_bound_vars::{fork_lock_free, lock_for_fork, ForkGuard};
 
 /// Process-wide memos of the type layer, dropped by value (a settle rebuild: made again on demand).
 pub fn drop_process_memos() {
@@ -227,6 +228,8 @@ pub struct AdtT {
     pub is_enum: bool,
     pub is_union: bool,
     pub repr_c: bool,
+    /// `#[repr(transparent)]`: laid out as the default representation is
+    pub repr_transparent: bool,
     /// `#[rustc_layout_no_niche]` (Relax's mark for UnsafeCell / UnsafePinned, which rustc
     /// special-cases): its niches are hidden
     pub no_niche: bool,
@@ -647,7 +650,7 @@ pub struct Tcx {
     pub ctor_sigs: ImageMap<DefId, FnSigT>,
     pub adts: crate::collected::DenseImageMap<AdtT>,
     pub lang_items: LangItems,
-    pub(crate) variances: std::sync::OnceLock<HashMap<DefId, Vec<crate::types::variance::V>>>,
+    pub(crate) variances: std::sync::OnceLock<crate::types::variance::VarianceTable>,
     adt_destructors: crate::collected::DensePodMap<Destructor>,
     destructor_impls: ImageMap<DefId, DefId>,
     /// One mapped store for lazy const/static declarations and fed anonymous types.
@@ -778,12 +781,20 @@ const POOLED_ADDITION: usize = if cfg!(test) { 8 } else { 512 };
 /// One impl header's collection (Tcx::impl_head_captured), recorded in impl order.
 struct ImplHead {
     self_ty: TyId,
+    key: TyKey,
     /// None: inherent impl; Some(None): a trait path that did not resolve
-    trait_: Option<Option<(DefId, Vec<TyId>)>>,
+    trait_: Option<Option<(DefId, crate::types::TyList)>>,
     errors: Vec<String>,
     /// its lowering read the impl tables: recomputed in impl order after the earlier impls
     reads_impls: bool,
     trait_regions: RegionArgsId,
+}
+
+impl ImplHead {
+    fn row(&self) -> ImplRow {
+        let (trait_def, trait_args) = self.trait_.flatten().unwrap_or((NO_DEF, crate::types::TyList::EMPTY));
+        ImplRow { self_ty: self.self_ty, trait_def, trait_args, trait_regions: self.trait_regions }
+    }
 }
 
 /// One ADT's collection, computed with `&self` (Tcx::adt_parts) and recorded by Tcx::apply_adt.
@@ -795,7 +806,7 @@ pub struct AdtParts {
 /// One complete function declaration, published atomically for all signature readers.
 #[derive(Default)]
 pub(crate) struct SigParts {
-    pub(crate) variances: std::sync::OnceLock<Vec<crate::types::variance::V>>,
+    pub(crate) variances: std::sync::OnceLock<crate::types::variance::Variances>,
     sig: Option<FnSigT>,
     self_sized: bool,
     trait_bounds: Vec<(u32, DefId, Vec<TyId>)>,
@@ -906,10 +917,15 @@ impl Tcx {
 
     /// The errors collected so far (signature collection, type lowering).
     /// Moves the errors reported through `&self` into `errors` (end of a collection step).
-    fn flush_errs(&mut self) {
+    pub fn flush_errs(&mut self) {
         let v = std::mem::take(self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()));
         self.errors.extend(v);
         if !self.errors.is_empty() { self.dcx.note_reported_error(); }
+    }
+
+    /// Whether any error was met so far, flushed or not: of collection, type lowering or a query.
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty() || !self.err_sink.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || self.dcx.has_errors()
     }
 
     /// rustc's orphan rules (coherence/orphan.rs, RFC 2451) for every impl outside the std
@@ -1064,12 +1080,23 @@ impl Tcx {
     /// `check_coherence` for the impls of `crates` only (None: every crate) -- the app check,
     /// like `cargo check`, checks its own crates; their dependencies were checked as their own.
     pub fn check_coherence_of(&mut self, prog: &Program, crates: Option<&[u32]>) {
-        for (imp, pos, message) in self.orphan_errors_pooled(prog, crates) {
-            let m = prog.record_error(prog.def(imp).file, pos, "typeck", message);
-            self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).push(m);
-        }
+        self.note_orphan_errors(prog, crates);
         self.flush_errs();
         self.coherence_check_of(prog, crates);
+    }
+
+    /// `check_coherence` beside other readers of the same types. Its orphan errors, and any type
+    /// error met meanwhile, reach `errors` only through `flush_errs`, which the caller owes.
+    pub fn check_coherence_shared(&self, prog: &Program) {
+        self.note_orphan_errors(prog, None);
+        self.coherence_check(prog);
+    }
+
+    fn note_orphan_errors(&self, prog: &Program, crates: Option<&[u32]>) {
+        for (imp, pos, message) in self.orphan_errors_pooled(prog, crates) {
+            let m = prog.record_error(prog.def(imp).file, pos, "typeck", message);
+            self.err_sink.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+        }
     }
 
     /// check_coherence for a run's background check: every error goes to the diagnostics
@@ -1358,20 +1385,24 @@ impl Tcx {
             cx.state.par_impls.set(false);
             h
         });
+        let mut run = Vec::with_capacity(heads.len());
         for (ii, h) in heads.into_iter().enumerate() {
             let h = match h {
                 // a header that read the impl tables is lowered again now: with exactly the
                 // impls before it recorded, as the sequential collection saw them
-                Some(h) if h.reads_impls => match self.impl_head_captured(cx, prog, ii) {
-                    Some(h) => h,
-                    None => continue,
-                },
+                Some(h) if h.reads_impls => {
+                    self.record_impl_heads(prog, &mut run);
+                    match self.impl_head_captured(cx, prog, ii) {
+                        Some(h) => h,
+                        None => continue,
+                    }
+                }
                 Some(h) => h,
                 None => continue,
             };
-            let im = &prog.impls[ii];
-            self.record_impl_head(prog, ii, im.def, h);
+            run.push((ii, h));
         }
+        self.record_impl_heads(prog, &mut run);
         // trait args naming another impl's constant (`impl Tr<{ u64::BYTE_LEN }, 0> for X`,
         // the const coming from `impl Tr<8, 0> for u64`): with every header recorded now, those
         // left unevaluated are lowered once more (rustc evaluates them lazily, in any order)
@@ -1384,8 +1415,8 @@ impl Tcx {
             }
             if let Some(h) = self.impl_head_captured(cx, prog, ii) {
                 if let Some(Some((td, targs))) = h.trait_ {
-                    if row.trait_def == td && !targs.iter().any(|t| *t == self.tys.error) {
-                        row.trait_args = self.tys.mk_list(&targs);
+                    if row.trait_def == td && !self.tys.list(targs).iter().any(|t| *t == self.tys.error) {
+                        row.trait_args = targs;
                         row.trait_regions = h.trait_regions;
                         self.impls.set(ii, d, row);
                     }
@@ -1510,13 +1541,44 @@ impl Tcx {
         r
     }
 
+    /// Records the headers of `run`, which ascend, and empties it. Each table takes them in that
+    /// order, many at a time beside the others.
+    fn record_impl_heads(&mut self, prog: &Program, run: &mut Vec<(usize, ImplHead)>) {
+        if run.len() < POOLED_ADDITION {
+            for (ii, h) in run.drain(..) { self.record_impl_head(prog, ii, prog.impls[ii].def, h); }
+            return;
+        }
+        let errors = self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, h) in run.iter_mut() { errors.append(&mut h.errors); }
+        if !self.refused_impls.is_empty() {
+            for (ii, _) in run.iter() { self.refused_impls.remove(&prog.impls[*ii].def); }
+        }
+        // (headers lowered before these may have read either)
+        self.method_index.invalidate();
+        self.trait_dispatch.invalidate_if_populated();
+        let Self { impls, inherent, trait_impls, traits, impls_by_key, .. } = self;
+        let heads = || run.iter().map(|(ii, h)| (*ii, prog.impls[*ii].def, h));
+        let of_traits = || heads().filter_map(|(_, d, h)| Some((d, h.key, h.trait_??.0)));
+        crate::pool::scope(|scope| {
+            scope.spawn(|| for (d, key, td) in of_traits() { trait_impls.entry((key, td)).or_default().push(d); });
+            scope.spawn(|| for (d, key, _) in of_traits() { impls_by_key.entry(key).or_default().push(d); });
+            scope.spawn(|| for (d, _, td) in of_traits() {
+                let tdef = prog.def(td);
+                if tdef.kind == DefKind::Trait { traits.push_impl(tdef.sub as usize, td, d); }
+            });
+            for (ii, d, h) in heads() {
+                if h.trait_.is_none() { inherent.entry(h.key).or_default().push(d); }
+                impls.set(ii, d, h.row());
+            }
+        });
+        run.clear();
+    }
+
     /// Records impl `d`'s (slot `ii`) collected header in the impl tables, and its errors.
     fn record_impl_head(&mut self, prog: &Program, ii: usize, d: DefId, h: ImplHead) {
+        let (key, row) = (h.key, h.row());
         self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).extend(h.errors);
-        let st = h.self_ty;
-        let mut row = ImplRow { self_ty: st, trait_def: NO_DEF, trait_args: crate::types::TyList::EMPTY, trait_regions: h.trait_regions };
         self.refused_impls.remove(&d);
-        let key = ty_key(&self.tys, st);
         match h.trait_ {
             None => {
                 self.inherent.entry(key).or_default().push(d);
@@ -1524,9 +1586,7 @@ impl Tcx {
                 self.method_index.invalidate();
             }
             Some(None) => {}
-            Some(Some((td, targs))) => {
-                row.trait_def = td;
-                row.trait_args = self.tys.mk_list(&targs);
+            Some(Some((td, _))) => {
                 self.trait_impls.entry((key, td)).or_default().push(d);
                 let tdef = prog.def(td);
                 if tdef.kind == DefKind::Trait { self.traits.push_impl(tdef.sub as usize, td, d); }
@@ -2112,12 +2172,12 @@ impl Tcx {
                 let ast = &prog.files[im.file as usize].ast;
                 if let Some(last) = ast.segs(tp.segs).last() { self.prohibit_constraints(cx, prog, im.file, ast.seg_args(*last)); }
                 let explicit = self.lower_generic_args_of_item(cx, prog, im.file, im.module, &env, tp, Some(td));
-                Some((td, self.fill_trait_defaults(cx, prog, td, st, explicit, trait_regions)))
+                Some((td, self.tys.mk_list(&self.fill_trait_defaults(cx, prog, td, st, explicit, trait_regions))))
             })
         });
         let errors = cx.state.errors.replace(outer).unwrap_or_default();
         let reads_impls = cx.state.impl_read.replace(read0);
-        Some(ImplHead { self_ty: st, trait_: tr, errors, reads_impls, trait_regions })
+        Some(ImplHead { self_ty: st, key: ty_key(&self.tys, st), trait_: tr, errors, reads_impls, trait_regions })
     }
 
 
@@ -2184,10 +2244,10 @@ impl Tcx {
         env.self_ty = Some(self.tys.intern(TyKind::Adt(d, self.tys.mk_list(&self_args), env.regions.identity_args(&self.tys))));
         let ast = &prog.files[file as usize].ast;
         let it = ast.item(def.item);
-        let mut repr_c = false;
+        let (mut repr_c, mut repr_transparent) = (false, false);
         let mut repr_int = None;
         let mut repr_simd = false;
-        let (repr_align, repr_packed) = read_repr(prog, file, ast.list(it.attrs), &mut repr_c, &mut repr_int, &mut repr_simd);
+        let (repr_align, repr_packed) = read_repr(prog, file, ast.list(it.attrs), &mut repr_c, &mut repr_transparent, &mut repr_int, &mut repr_simd);
         let (valid_start, valid_end, no_niche) = read_layout_attrs(prog, file, ast.list(it.attrs));
         let param_maybe_unsized = match &it.kind {
             k @ (ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Union(_)) => maybe_unsized_params(prog, file, ast.kind_generics(k).unwrap()),
@@ -2225,7 +2285,7 @@ impl Tcx {
             valid_start, valid_end, tag_pin: None,
             param_maybe_unsized_hi: param_maybe_unsized.get(64..).unwrap_or(&[]).into(),
         };
-        let mut adt = AdtT { variants: Box::default(), cold: cold.boxed(), param_maybe_unsized_bits, n_generics, region_params: env.regions.identity_args(&self.tys), repr_align, repr_packed, flags, repr_int, is_enum: false, is_union: false, repr_c, no_niche };
+        let mut adt = AdtT { variants: Box::default(), cold: cold.boxed(), param_maybe_unsized_bits, n_generics, region_params: env.regions.identity_args(&self.tys), repr_align, repr_packed, flags, repr_int, is_enum: false, is_union: false, repr_c, repr_transparent, no_niche };
         let mut variants = Vec::new();
         match &it.kind {
             ItemKind::Struct(r) => {
@@ -2383,6 +2443,15 @@ impl Tcx {
         self.try_fn_sig(prog, d).expect("function signature metadata")
     }
 
+    /// `fn_sig(d)` when it takes no work: None when the signature is not computed yet, and
+    /// `fn_sig` would run queries, which can wait for another thread.
+    pub fn fn_sig_ready(&self, prog: &Program, d: DefId) -> Option<Option<&FnSigT>> {
+        match self.sigs.get(&d) {
+            Some(cell) => cell.get().map(|parts| parts.sig.as_ref()),
+            None => self.stored_sig_ready(prog, d),
+        }
+    }
+
     /// Diagnostics belong to the declaration and are available to every checker,
     /// including readers that arrive after another worker initialized it.
     /// A const/static item's are its declared type's (Tcx::const_ty).
@@ -2504,25 +2573,9 @@ impl Tcx {
         state.declaration_check.set(true);
         let cx = EvalCx::new(prog, self, TypingEnv::fully_monomorphized(prog), &state);
         let mut param_wf = Vec::new();
-        let params = ast.list(generics.params).iter().filter(|p| !matches!(p.kind, GenericParamKind::Lifetime(_)));
-        for (i, param) in params.enumerate() {
-            match param.kind {
-                // the default's lowering starts at this parameter, as fill_type_defaults does
-                GenericParamKind::Type(_, default) if let Some(ty) = default.get() => {
-                    state.lowering.borrow_mut().push(Lowering::Default(d, i));
-                    self.lower_ty(&cx, prog, def.file, def.scope, &env, ty);
-                    state.lowering.borrow_mut().pop();
-                }
-                GenericParamKind::Const(ty, default) => {
-                    let ty = self.lower_ty(&cx, prog, def.file, def.scope, &env, ty);
-                    if let Some(value) = default.get() { self.lower_const_arg(prog, def.file, &env, value, ty); }
-                    if self.validates(prog, def.file) {
-                        param_wf.extend(self.const_param_ty_wf(prog, d, param.name.lo, ty));
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.lower_param_defaults(&cx, d, &env, |param, ty| if self.validates(prog, def.file) {
+            param_wf.extend(self.const_param_ty_wf(prog, d, param.name.lo, ty));
+        });
         // a type alias's right-hand side is lowered where it is written (rustc type_of of the alias),
         // used or not
         if def.kind == DefKind::TypeAlias {
@@ -2545,6 +2598,43 @@ impl Tcx {
         found.extend(state.errors.take().unwrap_or_default());
         found.extend(param_wf);
         found
+    }
+
+    /// Lower each generic parameter's default where it is written, which types the anonymous
+    /// constants in it. `const_param` gets every const parameter with its type.
+    fn lower_param_defaults(&self, cx: &EvalCx<'_>, d: DefId, env: &GenEnv, mut const_param: impl FnMut(&ast::GenericParam, TyId)) {
+        let prog = cx.prog;
+        let def = prog.def(d);
+        let ast = &prog.files[def.file as usize].ast;
+        let Some(generics) = ast.kind_generics(&ast.item(def.item).kind) else { return };
+        let params = ast.list(generics.params).iter().filter(|p| !matches!(p.kind, GenericParamKind::Lifetime(_)));
+        for (i, param) in params.enumerate() {
+            match param.kind {
+                // the default's lowering starts at this parameter, as fill_type_defaults does
+                GenericParamKind::Type(_, default) if let Some(ty) = default.get() => {
+                    cx.state.lowering.borrow_mut().push(Lowering::Default(d, i));
+                    self.lower_ty(cx, prog, def.file, def.scope, env, ty);
+                    cx.state.lowering.borrow_mut().pop();
+                }
+                GenericParamKind::Const(ty, default) => {
+                    let ty = self.lower_ty(cx, prog, def.file, def.scope, env, ty);
+                    if let Some(value) = default.get() { self.lower_const_arg(prog, def.file, env, value, ty); }
+                    const_param(param, ty);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Type the anonymous constants in the defaults of `d`'s generic parameters. Any use that
+    /// leaves an argument out can name them. The item's own check reports the errors.
+    pub fn settle_param_defaults(&self, prog: &Program, d: DefId) {
+        crate::body_facts::item_text(prog, d, crate::body_facts::ItemCell::Declaration, || {
+            let state = EvalState::new();
+            state.errors.replace(Some(Vec::new()));
+            let cx = EvalCx::new(prog, self, TypingEnv::fully_monomorphized(prog), &state);
+            self.lower_param_defaults(&cx, d, &self.item_env(prog, d), |_, _| {});
+        })
     }
 
     /// rustc_hir_analysis wfcheck.rs check_param_wf without `adt_const_params` /
@@ -4577,7 +4667,7 @@ fn maybe_unsized_params(prog: &Program, file: u32, g: &ast::Generics) -> Vec<boo
     out
 }
 
-fn read_repr(prog: &Program, file: u32, attrs: &[ast::Attr], repr_c: &mut bool, repr_int: &mut Option<Prim>, repr_simd: &mut bool) -> (u32, u32) {
+fn read_repr(prog: &Program, file: u32, attrs: &[ast::Attr], repr_c: &mut bool, repr_transparent: &mut bool, repr_int: &mut Option<Prim>, repr_simd: &mut bool) -> (u32, u32) {
     let f = &prog.files[file as usize];
     let (mut align, mut packed) = (0u32, 0u32);
     for a in attrs {
@@ -4586,9 +4676,11 @@ fn read_repr(prog: &Program, file: u32, attrs: &[ast::Attr], repr_c: &mut bool, 
         }
         for i in a.toks.lo + 1..a.toks.hi {
             let t = f.tok_text(i);
-            // repr(transparent) lays out as its one field: as repr(C) does for it
-            if t == "C" || t == "transparent" {
+            if t == "C" {
                 *repr_c = true;
+            }
+            if t == "transparent" {
+                *repr_transparent = true;
             }
             if t == "simd" {
                 *repr_simd = true;

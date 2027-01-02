@@ -468,7 +468,7 @@ impl Builder<'_> {
             }
             P::BackgroundSize => {
                 let Some(l) = parse_background_sizes(v, &ctx) else { return false };
-                self.bx.paint_mut().background_sizes = l;
+                self.bx.paint_mut().background_sizes = l.into();
             }
             P::BackgroundPositionX | P::BackgroundPositionY => {
                 let is_y = id == P::BackgroundPositionY;
@@ -481,11 +481,11 @@ impl Builder<'_> {
             }
             P::BackgroundRepeat => {
                 let Some(l) = parse_background_repeats(v) else { return false };
-                self.bx.paint_mut().background_repeats = l;
+                self.bx.paint_mut().background_repeats = l.into();
             }
             P::BackgroundOrigin => {
                 let Some(l) = parse_background_boxes(v) else { return false };
-                self.bx.paint_mut().background_origins = l;
+                self.bx.paint_mut().background_origins = l.into();
             }
             P::BackgroundClip => {
                 let Some(pairs) = crate::bg_parse::layer_list(v, |c| match c {
@@ -501,7 +501,7 @@ impl Builder<'_> {
                     }
                     _ => None,
                 }) else { return false };
-                self.bx.paint_mut().background_clips = pairs.iter().map(|(c, _)| *c).collect();
+                self.bx.paint_mut().background_clips = pairs.iter().map(|(c, _)| *c).collect::<Vec<_>>().into();
                 let ext = pairs.iter().any(|(_, s)| matches!(*s, "border-area" | "text" | "border-area text"))
                     .then(|| pairs.iter().map(|(_, s)| *s).collect());
                 if ext.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.bg_clips_css.is_some()) {

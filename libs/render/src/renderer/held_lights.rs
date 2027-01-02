@@ -8,8 +8,8 @@ use crate::lightmap::LmLight;
 /// Lamps the held-model shader evaluates.
 pub(super) const HELD_LAMPS: usize = 3;
 
-const LAMP_POS: [LiveId; HELD_LAMPS] = [live_id!(lamp_pos_a), live_id!(lamp_pos_b), live_id!(lamp_pos_c)];
-const LAMP_COLOR: [LiveId; HELD_LAMPS] = [live_id!(lamp_color_a), live_id!(lamp_color_b), live_id!(lamp_color_c)];
+const LAMP_POS: [LiveId; HELD_LAMPS] = [id!(lamp_pos_a), id!(lamp_pos_b), id!(lamp_pos_c)];
+const LAMP_COLOR: [LiveId; HELD_LAMPS] = [id!(lamp_color_a), id!(lamp_color_b), id!(lamp_color_c)];
 
 /// What the holder's place and use of the held models do to their light.
 pub(super) struct HeldLight {
@@ -88,7 +88,8 @@ impl Renderer {
             draw.draw_vars.set_uniform(cx, LAMP_POS[i], pos);
             draw.draw_vars.set_uniform(cx, LAMP_COLOR[i], color);
         }
-        draw.draw_vars.set_uniform(cx, live_id!(glow), &[self.held_light.glow]);
+        draw.draw_vars.set_uniform(cx, id!(glow), &[self.held_light.glow]);
+        draw.draw_vars.set_uniform(cx, id!(lod_ctl), &self.clustered.lod_ctl);
     }
 }
 

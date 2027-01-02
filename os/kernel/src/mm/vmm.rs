@@ -5,12 +5,14 @@
 //! Heap arena locks nest above `VMM`, which nests above the frame allocator. Drop `VMM` before
 //! waiting for other cores to invalidate their translations.
 
-use super::{alloc_order, alloc_zeroed_frame, alloc_zeroed_order, free_order, phys_to_virt, PAGE_SIZE};
+use super::{alloc_order, alloc_order_for, alloc_zeroed_frame, alloc_zeroed_order, alloc_zeroed_order_for, free_order, FrameClass, phys_to_virt, PAGE_SIZE};
 use crate::arch::x86_64::idt::VEC_TLB_SHOOTDOWN;
 use crate::arch::x86_64::percpu::{self, cpu, cpu_local};
 use crate::arch::x86_64::time::monotonic_ns;
 use crate::arch::x86_64::{apic, invlpg, reload_cr3, smp, RankedKLock};
 use crate::arch::CurrentArch;
+use super::vma::touches_kernel;
+pub use super::vma::{Vma, VmaKind};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{
     BootInfo, SFI_ARENA_SIZE, SFI_ARENA_STRIDE, VA_DMA_BASE, VA_DOM_STATIC_BASE, VA_HEAP_BASE, VA_JIT_RX_BASE, VA_MMAP_BASE, VA_MMAP_END, VA_MMIO_BASE, VA_NULL_GUARD_END,
@@ -43,33 +45,6 @@ const VA_GUEST_RAM_END: u64 = VA_HEAP_BASE + (48 << 40);
 const VA_VMAS: u64 = VA_WC_END;
 const VMAS_PER_PAGE: usize = PAGE_SIZE as usize / core::mem::size_of::<Vma>();
 const _: () = assert!(PAGE_SIZE as usize % core::mem::size_of::<Vma>() == 0);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VmaKind {
-    /// A page that is touched and not there gets a zeroed frame, mapped with the VMA's `prot`.
-    AnonRw,
-    /// Code: a touched page gets a zeroed frame mapped twice, at its address as the VMA's
-    /// `prot` says (`READ | EXEC`, `READ` alone, or neither: held, see `vma_protect_wx`) and
-    /// read+write at `+ WX_ALIAS_DELTA`. With `rw_alias`, a touch of the write alias pages in
-    /// too. With `HUGE_2M` in `prot`, a 2 MiB frame is used where the range and memory allow.
-    JitCode { rw_alias: bool },
-    /// Never paged in: a touch is a fault for whoever owns the range.
-    Guard,
-    /// Was in use, is unmapped, and its addresses are never handed out again.
-    Retired,
-    /// Host RW-NX view of guest VM physical RAM; owned solely by the hypervisor (`vm_destroy`),
-    /// refused by `vma_unmap`, `vma_protect`, and `vma_decommit_range` to prevent UAF.
-    GuestRam { vm_id: u32 },
-}
-
-/// One reservation of virtual address space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Vma {
-    pub base: u64,
-    pub len: u64,
-    pub kind: VmaKind,
-    pub prot: PageFlags,
-}
 
 /// The reservations, sorted by `base`, never overlapping. Lookup is a binary search; insert
 /// and remove shift only the live tail. The backing pages stay mapped for reuse.
@@ -224,15 +199,9 @@ impl VmaTable {
         }
     }
 
-    fn overlaps_guest_ram(&self, va: u64, end: u64) -> bool {
-        let mut i = self.lower_bound(va);
-        while i < self.count && self.vmas[i].base < end {
-            if matches!(self.vmas[i].kind, VmaKind::GuestRam { .. }) {
-                return true;
-            }
-            i += 1;
-        }
-        false
+    /// See `vma::touches_kernel`.
+    fn refuse_kernel_range(&self, va: u64, end: u64) -> Result<(), HalError> {
+        if touches_kernel(&self.vmas[self.lower_bound(va)..self.count], va, end) { Err(HalError::InvalidArg) } else { Ok(()) }
     }
 }
 
@@ -386,62 +355,16 @@ pub fn unmap_wx(rx_va: u64) -> Result<(), HalError> {
     freed
 }
 
-/// A kernel stack of `size` bytes with `STACK_GUARD` unmapped bytes below it. Returns the top.
+/// A kernel stack of `size` bytes with `STACK_GUARD` reserved bytes below it, all of it there
+/// from the start. Returns the top.
 pub fn alloc_kstack(size: usize) -> Option<u64> {
-    let size = (size as u64).next_multiple_of(PAGE_SIZE);
-    let base = with_vmm(|v| {
-        let base = v.stack_cursor + STACK_GUARD;
-        v.stack_cursor = base + size;
-        base
-    });
-    let flags = PageFlags::READ.union(PageFlags::WRITE);
-    let mut off = 0;
-    while off < size {
-        let mapped = alloc_zeroed_frame().and_then(|frame| {
-            let r = with_vmm(|v| unsafe { v.pt.map_page(&mut KernelPtMem, VirtAddr(base + off), frame, flags) });
-            if r.is_err() {
-                let _ = free_order(frame, 0);
-            }
-            r.ok()
-        });
-        if mapped.is_none() {
-            unmap_and_free(base, off);
-            return None;
-        }
-        off += PAGE_SIZE;
-    }
-    Some(base + size)
+    alloc_stack(FrameClass::Kernel, size, size as u64)
 }
 
 /// Unmaps the `size`-byte stack whose top is `top` and frees its frames. The address range is
 /// never handed out again.
 pub fn free_kstack(top: u64, size: usize) {
-    let size = (size as u64).next_multiple_of(PAGE_SIZE);
-    unmap_and_free(top - size, size);
-}
-
-/// Unmaps `len` bytes of 4 KiB pages at `base`, and frees each frame only after every OsJit
-/// core has forgotten its translation. The page tables this leaves empty go too.
-fn unmap_and_free(base: u64, len: u64) {
-    const BATCH: usize = 32;
-    let mut off = 0;
-    while off < len {
-        let mut frames = [PhysAddr(0); BATCH];
-        let mut n = 0;
-        let start = off;
-        while off < len && n < BATCH {
-            if let Ok((frame, _)) = with_vmm(|v| unsafe { v.pt.unmap_page(&mut KernelPtMem, VirtAddr(base + off)) }) {
-                frames[n] = frame;
-                n += 1;
-            }
-            off += PAGE_SIZE;
-        }
-        flush_tlb_range_non_rt(base + start, off - start);
-        for frame in &frames[..n] {
-            let _ = free_order(*frame, 0);
-        }
-    }
-    prune_and_free_tables(base, base + len, false);
+    free_demand_stack(top, size)
 }
 
 /// What one round of table pruning covers: from a 2 MiB boundary, at most 25 PTs, 2 PDs and
@@ -675,7 +598,7 @@ pub fn vma_reserve(base: u64, len: u64, kind: VmaKind, prot: PageFlags) -> Resul
     if matches!(kind, VmaKind::JitCode { .. }) && !(base >= VA_JIT_RX_BASE && end <= VA_RT_CODE_RX_BASE) {
         return Err(HalError::InvalidArg);
     }
-    if kind == VmaKind::AnonRw {
+    if matches!(kind, VmaKind::AnonRw | VmaKind::KernelHeap) {
         prot.validate_wx()?;
     }
     let result = with_vmm(|v| {
@@ -913,6 +836,7 @@ pub fn vma_reserve_anon(hint: u64, len: u64, prot: PageFlags, fixed: bool, norep
         }
     }
     let result = with_vmm(|v| {
+        if fixed { v.vmas.refuse_kernel_range(hint, hint + len)?; }
         let free_at_hint = hint >= VA_MMAP_BASE && v.vmas.find_gap(hint, VA_MMAP_END, len) == Some(hint);
         let base = if fixed || free_at_hint {
             hint
@@ -963,9 +887,7 @@ pub fn vma_map_copy(hint: u64, len: u64, prot: PageFlags, fixed: bool, noreplace
         };
         let end = base.checked_add(len).filter(|&end| end <= VA_LOW_END).ok_or(HalError::InvalidArg)?;
         if !page_aligned(base) || base < VA_NULL_GUARD_END { return Err(HalError::InvalidArg); }
-        // Stacks and the kernel's demand-paged heap live in the lower half too.
-        // In particular they can contain the frames list and page-table journal in use here.
-        if base < VA_MMAP_BASE && end > VA_STACK_BASE { return Err(HalError::InvalidArg); }
+        v.vmas.refuse_kernel_range(base, end)?;
         let first = v.vmas.lower_bound(base);
         let last = v.vmas.vmas[..v.vmas.count].partition_point(|r| r.base < end);
         let overlap = &v.vmas.vmas[first..last];
@@ -1033,9 +955,7 @@ fn take_range(va: u64, len: u64, retire: bool) -> Result<(), HalError> {
         // `insert_anon` cannot merge a newly allocated neighbour across the split boundary
         // before the target range becomes `Retired`.
         let piece = with_vmm(|v| -> Result<Option<Vma>, HalError> {
-            if from == va && v.vmas.overlaps_guest_ram(va, end) {
-                return Err(HalError::InvalidArg);
-            }
+            if from == va { v.vmas.refuse_kernel_range(va, end)?; }
             v.vmas.split_range(&mut v.pt, from, end)?;
             let mut i = v.vmas.lower_bound(from);
             while i < v.vmas.count && v.vmas.vmas[i].base < end {
@@ -1098,9 +1018,7 @@ pub fn vma_decommit_range(va: u64, len: u64) -> Result<u64, HalError> {
     if !page_aligned(va) || !page_aligned(len) {
         return Err(HalError::InvalidArg);
     }
-    if with_vmm(|v| v.vmas.overlaps_guest_ram(va, end)) {
-        return Err(HalError::InvalidArg);
-    }
+    with_vmm(|v| v.vmas.refuse_kernel_range(va, end))?;
     let (mut freed, mut from) = (0, va);
     while from < end {
         let piece = with_vmm(|v| {
@@ -1130,9 +1048,7 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
         return Err(HalError::InvalidArg);
     }
     let changed = with_vmm(|v| {
-        if v.vmas.overlaps_guest_ram(va, end) {
-            return Err(HalError::InvalidArg);
-        }
+        v.vmas.refuse_kernel_range(va, end)?;
         // Reserved from end to end, anonymous throughout?
         let mut at = va;
         let mut i = v.vmas.lower_bound(va);
@@ -1322,10 +1238,16 @@ pub fn vma_reserve_arena_4g() -> Result<u64, HalError> {
     result
 }
 
-/// A demand-paged stack of `size` bytes with a `STACK_GUARD` guard reservation below it; the
-/// two pages at its top are there already (what a new thread's first frames need before it
-/// can take a fault). Returns the top. A touch of the guard is a fault for the stack's owner.
+/// A demand-paged stack of `size` bytes for a thread of the image, with a `STACK_GUARD` guard
+/// reservation below it; the two pages at its top are there already (what a new thread's first
+/// frames need before it can take a fault). Returns the top. A touch of the guard is a fault
+/// for the stack's owner.
 pub fn alloc_demand_stack(size: usize) -> Option<u64> {
+    alloc_stack(FrameClass::Image, size, 2 * PAGE_SIZE)
+}
+
+/// Reserves a stack and its guard, and brings in the `present` bytes at its top.
+fn alloc_stack(class: FrameClass, size: usize, present: u64) -> Option<u64> {
     let size = (size as u64).next_multiple_of(PAGE_SIZE);
     let rw = PageFlags::READ.union(PageFlags::WRITE);
     let base = with_vmm(|v| {
@@ -1335,13 +1257,15 @@ pub fn alloc_demand_stack(size: usize) -> Option<u64> {
             return None;
         }
         v.vmas.insert(&mut v.pt, Vma { base: guard, len: STACK_GUARD, kind: VmaKind::Guard, prot: PageFlags(0) }).ok()?;
-        v.vmas.insert(&mut v.pt, Vma { base, len: size, kind: VmaKind::AnonRw, prot: rw }).ok()?;
+        v.vmas.insert(&mut v.pt, Vma { base, len: size, kind: VmaKind::KernelStack, prot: rw }).ok()?;
         v.stack_cursor = base + size;
         Some(base)
     })?;
     let top = base + size;
-    for page in [top - PAGE_SIZE, top - 2 * PAGE_SIZE] {
-        let mapped = alloc_zeroed_frame().and_then(|frame| {
+    let mut page = top;
+    while page > base.max(top.saturating_sub(present)) {
+        page -= PAGE_SIZE;
+        let mapped = alloc_zeroed_order_for(class, 0).and_then(|frame| {
             let r = with_vmm(|v| unsafe { v.pt.map_page(&mut KernelPtMem, VirtAddr(page), frame, rw) });
             if r.is_err() {
                 let _ = free_order(frame, 0);
@@ -1482,7 +1406,7 @@ pub enum DemandFault {
     NotDemand,
     /// Inside a guard reservation.
     Guard,
-    /// A page of a reservation, and no frame left for it.
+    /// A page of a reservation, and no frame left for the one who touched it.
     OutOfMemory,
 }
 
@@ -1503,8 +1427,8 @@ struct SpareFrame {
 impl SpareFrame {
     /// Interrupts are off (a fault is handled on a stack the next one would reuse), so between
     /// two pages this answers a core that waits for a TLB shootdown.
-    fn zeroed(order: usize) -> Option<Self> {
-        let pa = alloc_order(order)?;
+    fn zeroed(class: FrameClass, order: usize) -> Option<Self> {
+        let pa = alloc_order_for(class, order)?;
         for page in 0..1u64 << order {
             // SAFETY: the direct-mapped block is exclusively ours once alloc_order released it.
             unsafe { core::ptr::write_bytes(phys_to_virt(pa.0 + page * PAGE_SIZE), 0, PAGE_SIZE as usize) };
@@ -1523,7 +1447,7 @@ enum FaultStep {
 
 /// Pages in the page at `cr2` if it belongs to a demand-paged reservation and the access
 /// that faulted (`error_code`, as the processor pushed it) is one its protection allows.
-/// Called from the page-fault handler, interrupts off.
+/// `class` is on whose behalf. Called from the page-fault handler, interrupts off.
 ///
 /// Code pages: a touch of the write alias pages in whatever the code view's protection is,
 /// and the code view comes up with that protection (so a held range that is written through
@@ -1538,7 +1462,7 @@ enum FaultStep {
 /// (zeroed: a 4 KiB clear), two or three page-table walks. No I/O, no waiting, no TLB shootdown
 /// (a not-present entry is cached by no core). The lock is never held for a clear of more than
 /// a page table.
-pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
+pub fn demand_fault(cr2: u64, error_code: u64, class: FrameClass) -> DemandFault {
     if VMM_OWNER.load(Ordering::Acquire) == percpu::core_id() + 1 {
         return DemandFault::NotDemand; // a fault inside the VMM itself: never ours to hide
     }
@@ -1563,7 +1487,7 @@ pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
         }
         match step {
             FaultStep::Done(result) => return result,
-            FaultStep::Needs(order) => spare = SpareFrame::zeroed(order),
+            FaultStep::Needs(order) => spare = SpareFrame::zeroed(class, order),
         }
         if spare.is_none() {
             if !huge {
@@ -1656,9 +1580,19 @@ impl Vmm {
 // TLB shootdown, OsJit cores only
 // ---------------------------------------------------------------------------------------------
 
-// Allow the same time as a shutdown IPI rendezvous. Bound spins even with a stalled TSC.
-const SHOOTDOWN_TIMEOUT_NS: u64 = 500_000_000;
-const SHOOTDOWN_MAX_SPINS: u32 = 10_000_000;
+/// How long the other cores have to answer. Firmware may hold one in SMM for hundreds of
+/// milliseconds; giving up is a panic, since the frames may still be mapped there.
+const SHOOTDOWN_TIMEOUT_NS: u64 = 2_000_000_000;
+/// The holder of the shootdown lock is entitled to its whole timeout, and names the core at
+/// fault if it fails: whoever waits for the lock gives up well after it.
+const SHOOTDOWN_LOCK_TIMEOUT_NS: u64 = 3 * SHOOTDOWN_TIMEOUT_NS;
+/// Only for a clock that has stopped: many times what either timeout takes.
+const SHOOTDOWN_MAX_SPINS: u32 = u32::MAX;
+/// How long a core that did not answer has to report where it is.
+const LAGGARD_REPORT_NS: u64 = 50_000_000;
+/// Cores asked by NMI where they are, and what each one answered.
+static LAGGARDS: AtomicU64 = AtomicU64::new(0);
+static LAGGARD_RIP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static SHOOTDOWN: RankedKLock<(), { rank::SHOOTDOWN }> = RankedKLock::new(());
 static SHOOTDOWN_VA: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_LEN: AtomicU64 = AtomicU64::new(0);
@@ -1676,17 +1610,57 @@ pub fn tlb_shootdown_count() -> (u64, u64) {
     (SHOOTDOWN_ROUNDS.load(Ordering::Relaxed), SHOOTDOWN_RELOADS.load(Ordering::Relaxed))
 }
 
+/// The cores that have not answered the current shootdown.
+fn shootdown_pending() -> impl Iterator<Item = u32> {
+    (0..MAX_CPUS as u32).filter(|&core| SHOOTDOWN_CPU_PENDING[core as usize].0.load(Ordering::Acquire))
+}
+
+/// In the NMI handler: was this core asked where it is? Then `rip` is the answer.
+pub fn note_laggard(rip: u64) -> bool {
+    let Some(core) = percpu::try_cpu_id() else { return false };
+    let bit = 1u64 << core;
+    if LAGGARDS.load(Ordering::Acquire) & bit == 0 {
+        return false;
+    }
+    LAGGARD_RIP[core].store(rip, Ordering::Release);
+    LAGGARDS.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+}
+
+/// Where the cores that did not answer are, by an NMI each: `cpu3 rip=0x..`.
+struct Laggards(u64);
+
+impl Laggards {
+    #[cold]
+    fn ask() -> Self {
+        let asked = shootdown_pending().fold(0u64, |mask, core| mask | 1 << core);
+        LAGGARDS.store(asked, Ordering::Release);
+        for core in (0..MAX_CPUS as u32).filter(|core| asked >> core & 1 != 0) {
+            apic::send_nmi(core);
+        }
+        let _ = poll_bounded(monotonic_ns, LAGGARD_REPORT_NS, SHOOTDOWN_MAX_SPINS,
+            || Ok((LAGGARDS.load(Ordering::Acquire) == 0).then_some(())), core::hint::spin_loop);
+        Self(asked)
+    }
+}
+
+impl core::fmt::Display for Laggards {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for core in (0..MAX_CPUS).filter(|core| self.0 >> core & 1 != 0) {
+            match LAGGARD_RIP[core].load(Ordering::Acquire) {
+                0 => write!(f, " cpu{core} no answer to an NMI")?,
+                rip => write!(f, " cpu{core} rip={rip:#x}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
 // Returning would let callers recycle frames still mapped on another CPU.
 #[cold]
 fn shootdown_failed(phase: &str, error: PollError) -> ! {
-    let mut pending = 0u64;
-    for (core, slot) in SHOOTDOWN_CPU_PENDING.iter().enumerate() {
-        if slot.0.load(Ordering::Acquire) {
-            pending |= 1 << core;
-        }
-    }
-    panic!("TLB shootdown {phase} failed ({error:?}) va={:#x} len={:#x} remaining={} pending={pending:#x}",
-        SHOOTDOWN_VA.load(Ordering::Acquire), SHOOTDOWN_LEN.load(Ordering::Acquire), SHOOTDOWN_REMAINING.load(Ordering::Acquire))
+    let laggards = Laggards::ask();
+    panic!("TLB shootdown {phase} failed ({error:?}) va={:#x} len={:#x} remaining={} pending={:#x}{laggards}",
+        SHOOTDOWN_VA.load(Ordering::Acquire), SHOOTDOWN_LEN.load(Ordering::Acquire), SHOOTDOWN_REMAINING.load(Ordering::Acquire), laggards.0)
 }
 
 #[cfg(feature = "selftest")]
@@ -1751,7 +1725,7 @@ pub fn flush_tlb_range_non_rt(va: u64, len: u64) {
         CurrentArch::restore_irqs(saved);
         return; // the other cores reload CR3 on their way out of the boot barrier
     }
-    let guard = poll_bounded(monotonic_ns, SHOOTDOWN_TIMEOUT_NS, SHOOTDOWN_MAX_SPINS,
+    let guard = poll_bounded(monotonic_ns, SHOOTDOWN_LOCK_TIMEOUT_NS, SHOOTDOWN_MAX_SPINS,
         || Ok(SHOOTDOWN.try_lock()),
         || {
             service_shootdown_if_pending();
@@ -1790,10 +1764,15 @@ pub fn flush_tlb_range_non_rt(va: u64, len: u64) {
             apic::send_ipi(core, VEC_TLB_SHOOTDOWN);
         }
     }
-    poll_bounded(monotonic_ns, SHOOTDOWN_TIMEOUT_NS, SHOOTDOWN_MAX_SPINS,
+    let answered = || poll_bounded(monotonic_ns, SHOOTDOWN_TIMEOUT_NS / 2, SHOOTDOWN_MAX_SPINS,
         || Ok((SHOOTDOWN_REMAINING.load(Ordering::Acquire) == 0).then_some(())),
         core::hint::spin_loop,
-    ).unwrap_or_else(|e| shootdown_failed("acknowledgement", e));
+    );
+    answered().or_else(|_| {
+        // An answer claims its slot once, so a second interrupt cannot count twice.
+        shootdown_pending().for_each(|core| apic::send_ipi(core, VEC_TLB_SHOOTDOWN));
+        answered()
+    }).unwrap_or_else(|e| shootdown_failed("acknowledgement", e));
     drop(guard);
     CurrentArch::restore_irqs(saved);
 }

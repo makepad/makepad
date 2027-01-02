@@ -3,6 +3,8 @@
 //! [`interp`] the threaded interpreter tier, [`native`] Relax's entry into the back end, and
 //! [`fncost`], [`warm`] and [`exec_census`] the compile profilers.
 
+#![cfg_attr(any(relax, relax_unwind), relax(hot))]
+
 // thread-locals take no pthread key each on Android (libs/thread_local)
 #[macro_use(thread_local)]
 extern crate makepad_thread_local;
@@ -19,7 +21,6 @@ pub mod loops;
 pub mod vectorize;
 pub mod native;
 pub mod opt;
-pub mod patched;
 pub mod ranges;
 pub mod version;
 pub mod web32;

@@ -201,7 +201,7 @@ fn probe(w){
             })
             .expect("body scope")
     };
-    let fnval = vm.bx.heap.scope_value(scope, live_id!(probe), vm.trap());
+    let fnval = vm.bx.heap.scope_value(scope, id!(probe), vm.trap());
     assert!(!fnval.is_nil(), "probe fn not found in scope");
     let result = vm.call(fnval, &[170.0f64.into()]);
     assert_eq!(
@@ -254,10 +254,10 @@ fn arg_var_rhs(w){
         let f = vm.bx.heap.scope_value(scope, name, vm.trap());
         vm.call(f, &[170.0f64.into()])
     };
-    let bare = call(vm, live_id!(bare));
-    let letb = call(vm, live_id!(letbound));
-    let letb_arg = call(vm, live_id!(letbound_arg));
-    let var_rhs = call(vm, live_id!(arg_var_rhs));
+    let bare = call(vm, id!(bare));
+    let letb = call(vm, id!(letbound));
+    let letb_arg = call(vm, id!(letbound_arg));
+    let var_rhs = call(vm, id!(arg_var_rhs));
     println!("bare={bare:?} letbound={letb:?} letbound_arg={letb_arg:?} arg_var_rhs={var_rhs:?}");
     assert_eq!(bare.as_bool(), Some(false), "bare: {:?}", bare);
     assert_eq!(letb.as_bool(), Some(false), "letbound: {:?}", letb);

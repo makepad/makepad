@@ -20,6 +20,8 @@ pub(crate) struct SolverCache {
     pub(super) verify: bool,
     inputs: InternTable<CanonicalQueryInput>,
     results: InternTable<(QueryResult, AccessedOpaques)>,
+    external_constraints: InternTable<ExternalConstraintsData>,
+    empty_constraints: ExternalConstraintsData,
     global_cache: Box<[CachePadded<relax_session::sync::Mutex<graph::GlobalCache>>]>,
 }
 /// hash -> arena index of an interned value: the value lives once, in its arena; a lookup
@@ -43,7 +45,7 @@ impl IdIndex {
     #[inline]
     fn get(&self, h: u64, is: impl Fn(u32) -> bool) -> Option<u32> {
         let h = (h >> 32) as u32;
-        let s = self.index.find(h, |s| (s >> 32) as u32 == h && is(s as u32 - 1))?;
+        let s = self.index.find(h, |s| (s >> 32) as u32 == h, |s| is(s as u32 - 1))?;
         Some(s as u32 - 1)
     }
     /// Caller holds the intern lock and has seen `get` fail.
@@ -68,14 +70,15 @@ struct InternShard<T> {
     ids: IdIndex,
     lock: relax_session::sync::Mutex<()>,
 }
-struct InternTable<T>(Box<[InternShard<T>]>);
+/// Padded: a shard's lock and lengths are written while other threads read its neighbours.
+struct InternTable<T>(Box<[CachePadded<InternShard<T>>]>);
 
 impl<T: Eq + std::hash::Hash> InternTable<T> {
     fn new() -> Self {
-        Self((0..INTERN_SHARDS).map(|_| InternShard {
+        Self((0..INTERN_SHARDS).map(|_| CachePadded::new(InternShard {
             items: crate::conc::AppendVec::with_capacity(SHARD_CAP),
             ids: Default::default(), lock: Default::default(),
-        }).collect())
+        })).collect())
     }
 
     fn intern(&self, value: T, is_input: bool) -> u32 {
@@ -113,7 +116,8 @@ impl<T: Eq + std::hash::Hash> InternTable<T> {
 impl Default for SolverCache {
     fn default() -> Self {
         SolverCache { proof_trees: Default::default(), adt_trait_summaries: Default::default(),
-            inputs: InternTable::new(), results: InternTable::new(),
+            inputs: InternTable::new(), results: InternTable::new(), external_constraints: InternTable::new(),
+            empty_constraints: ExternalConstraintsData::default(),
             verify: std::env::var_os("RELAX_SOLVER_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
             global_cache: (0..GLOBAL_SHARDS).map(|_| CachePadded::new(Default::default())).collect() }
     }
@@ -123,7 +127,7 @@ impl Default for SolverCache {
 pub(super) struct ProofTreeCacheEntry {
     pub result: u32, pub final_revision: std::sync::Arc<super::inspect::Probe>,
     pub required_depth: graph::RequiredDepth, pub dep_node: crate::query::DepNodeIndex,
-    pub misses: std::sync::Arc<Vec<(u32, String)>>,
+    pub misses: crate::type_queries::Misses,
 }
 impl SolverCache {
     /// memory report (RELAX_MEM_REPORT): exact bytes per solver structure
@@ -136,24 +140,41 @@ impl SolverCache {
         out.push((format!("solver inputs AppendVec ({}; CanonicalQueryInput {} B; chunks {} B)", n, size_of::<CanonicalQueryInput>(), chunks), chunks as u64));
         let (m, b) = self.inputs.index_stats();
         out.push((format!("solver input_ids map ({})", m), b as u64));
-        let res_deep = |r: &(QueryResult, AccessedOpaques)| inspect::query_result_bytes(&r.0) + match &r.1.rerun { typing_mode::RerunCondition::OpaqueInStorage(v) | typing_mode::RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(v) => v.capacity() * 4, _ => 0 };
+        // (a result is plain words too)
         let n = self.results.len();
         let chunks = self.results.chunk_bytes();
-        let deep: usize = self.results.iter().map(|r| res_deep(r)).sum();
-        out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B + vecs)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), (chunks + deep) as u64));
+        out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), chunks as u64));
         let (m, b) = self.results.index_stats();
         out.push((format!("solver result_ids map ({})", m), b as u64));
+        let n = self.external_constraints.len();
+        let chunks = self.external_constraints.chunk_bytes();
+        let deep: usize = self.external_constraints.iter().map(|c| c.heap_bytes()).sum();
+        out.push((format!("solver external constraints AppendVec ({}; entry {} B; chunks {} B + vecs)", n, size_of::<ExternalConstraintsData>(), chunks), (chunks + deep) as u64));
+        let (m, b) = self.external_constraints.index_stats();
+        out.push((format!("solver external_constraints_ids map ({})", m), b as u64));
         let (m, b) = self.proof_trees.mem_stats(|_, e| 2 * size_of::<usize>() + size_of::<inspect::Probe>() + inspect::probe_bytes(&e.final_revision));
         out.push((format!("solver proof_trees ({}; ProofTreeCacheEntry {} B + Probe tree; Probe {} B, ProbeStep {} B, CanonicalState {} B, canonical Response {} B)", m, size_of::<ProofTreeCacheEntry>(), size_of::<inspect::Probe>(), size_of::<inspect::ProbeStep>(), size_of::<inspect::CanonicalState>(), size_of::<canonical::Canonical<Response>>()), b as u64));
         let (m, b) = self.adt_trait_summaries.mem_stats(|_, (rule, misses, _)| {
             let deps = match rule { super::adt_summary::ParamRule::Deps { deps, .. } => std::mem::size_of_val(&**deps), _ => 0 };
-            deps + misses.capacity() * size_of::<(u32, String)>() + misses.iter().map(|(_, m)| m.capacity()).sum::<usize>()
+            deps + misses.as_deref().map_or(0, |m| std::mem::size_of_val(m) + m.iter().map(|(_, n)| n.capacity()).sum::<usize>())
         });
         out.push((format!("solver ADT trait summaries ({m})"), b as u64));
         let (mut ge, mut gb) = (0usize, 0usize);
         for g in self.global_cache.iter() { let g = g.lock().unwrap_or_else(|e| e.into_inner()); let (a, b) = g.mem_stats(); ge += a; gb += b; }
         out.push((format!("solver global_cache ({} results)", ge), gb as u64));
         out
+    }
+    /// `EMPTY` for no constraints; else the id after the table's (ids stay below 2^32 - 1:
+    /// a shard holds at most `SHARD_CAP` entries).
+    pub(crate) fn intern_external_constraints(&self, data: ExternalConstraintsData) -> ExternalConstraintsId {
+        if data.is_empty() { return ExternalConstraintsId::EMPTY; }
+        debug_assert!(!data.has_scratch(), "relax: scratch id in interned external constraints: {data:?}");
+        ExternalConstraintsId(self.external_constraints.intern(data, false) + 1)
+    }
+    #[inline]
+    pub(crate) fn external_constraints(&self, id: ExternalConstraintsId) -> &ExternalConstraintsData {
+        if id.is_empty() { return &self.empty_constraints; }
+        self.external_constraints.get(id.0 - 1)
     }
     pub(crate) fn len(&self) -> usize { self.inputs.len() + self.proof_trees.len() + self.adt_trait_summaries.len() }
     /// Drops the proof trees (each is read while one diagnostic or opaque type is worked out; a
@@ -169,11 +190,12 @@ impl SolverCache {
     pub(crate) fn approx_bytes(&self) -> usize {
         use std::mem::size_of;
         let inputs = self.inputs.len() * (size_of::<CanonicalQueryInput>() + 48);
-        let results = self.results.len() * (size_of::<(QueryResult, AccessedOpaques)>() + 64);
-        let index = self.inputs.index_stats().1 + self.results.index_stats().1;
+        let results = self.results.len() * size_of::<(QueryResult, AccessedOpaques)>();
+        let constraints = self.external_constraints.len() * (size_of::<ExternalConstraintsData>() + 64);
+        let index = self.inputs.index_stats().1 + self.results.index_stats().1 + self.external_constraints.index_stats().1;
         let trees = self.proof_trees.len() * (size_of::<ProofTreeCacheEntry>() + 5 * size_of::<inspect::Probe>());
         let global: usize = self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() * 96;
-        inputs + results + index + trees + global + self.adt_trait_summaries.len() * size_of::<super::adt_summary::CachedSummary>()
+        inputs + results + constraints + index + trees + global + self.adt_trait_summaries.len() * size_of::<super::adt_summary::CachedSummary>()
     }
     #[cfg(test)]
     pub(crate) fn global_shard_alignment(&self) -> usize {
@@ -185,28 +207,25 @@ impl SolverCache {
     fn global_shard(input: u32) -> usize {
         (input.wrapping_mul(SHARD_MIX) >> (u32::BITS - GLOBAL_SHARDS.ilog2())) as usize
     }
-    fn global(&self, input: u32) -> relax_session::sync::MutexGuard<'_, graph::GlobalCache> {
+    fn global(&self, input: u32, universe: Option<crate::codedb_types::CandidateUniverse>) -> relax_session::sync::MutexGuard<'_, graph::GlobalCache> {
         crate::solver_work::count(crate::solver_work::SOLVER_GLOBAL_LOCKS);
-        self.global_cache[Self::global_shard(input)].lock().unwrap_or_else(|e| e.into_inner())
+        let mut cache = self.global_cache[Self::global_shard(input)].lock().unwrap_or_else(|e| e.into_inner());
+        cache.enter(universe);
+        cache
     }
     pub(crate) fn cached_len(&self) -> usize {
         self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() + self.proof_trees.len() + self.adt_trait_summaries.len()
     }
     pub(crate) fn remove_misses(&mut self) {
         for g in self.global_cache.iter_mut() { g.get_mut().unwrap_or_else(|e| e.into_inner()).remove_misses(); }
-        self.proof_trees.retain(|_, entry| entry.misses.is_empty());
-        self.adt_trait_summaries.retain(|_, (_, misses, _)| misses.is_empty());
+        self.proof_trees.retain(|_, entry| entry.misses.is_none());
+        self.adt_trait_summaries.retain(|_, (_, misses, _)| misses.is_none());
     }
 }
-/// Whether a canonical response names a scratch id (a cached result must name none).
+/// Whether a canonical response names a scratch id (a cached result must name none; its external
+/// constraints are checked when they are interned).
 fn result_has_scratch(result: &QueryResult) -> bool {
-    use crate::types::ListElem;
-    let Ok(r) = result else { return false };
-    let c = &r.value.external_constraints;
-    r.var_kinds.is_scratch()
-        || r.value.var_values.iter().any(|a| a.is_scratch())
-        || c.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
-        || c.normalization_nested_goals.iter().any(|(_, g)| g.has_scratch())
+    result.is_ok_and(|r| r.var_kinds.is_scratch() || r.value.var_values.is_scratch())
 }
 pub struct SolverDelegate<'a> {
     pub limit: crate::tcx::RecursionLimit,
@@ -290,7 +309,7 @@ impl SolverDelegate<'_> {
 impl SolverDelegate<'_> {
     pub(super) fn evaluate_root_goal_for_proof_tree_raw_provider(&mut self, input: u32, root_depth: usize) -> ProofTreeCacheEntry {
         let cached = self.tcx.queries.solver.proof_trees.get(&(input, root_depth));
-        if let Some(cached) = cached { crate::program::note_misses(&cached.misses); self.tcx.queries.engine.read_index(cached.dep_node); return cached; }
+        if let Some(cached) = cached { if let Some(misses) = &cached.misses { crate::program::note_misses(misses); } self.tcx.queries.engine.read_index(cached.dep_node); return cached; }
         let engine = &self.tcx.queries.engine;
         let (((result, final_revision, required_depth), misses), dep_node) = engine.with_anon_task(&mut || crate::type_queries::with_misses(|| {
             let mut inspect = super::inspect::ProofTreeBuilder::new();
@@ -362,6 +381,44 @@ mod intern_tests {
     use crate::mir::build::pattern::tests::{named, program};
     use crate::tcx::TypingMode;
     use crate::types::{RegionArgsId, TyKind};
+
+    #[test]
+    fn cached_results_are_copied_and_external_constraints_interned_once() {
+        use std::mem::{needs_drop, size_of};
+        assert_eq!(size_of::<Response>(), 12, "Response size");
+        assert_eq!(size_of::<AccessedOpaques>(), 8, "AccessedOpaques size");
+        assert_eq!(size_of::<(QueryResult, AccessedOpaques)>(), 28, "cached result size");
+        assert!(!needs_drop::<(QueryResult, AccessedOpaques)>(), "a cached result needs drop");
+
+        let t = Tcx::new();
+        let cache = &t.queries.solver;
+        assert_eq!(ExternalConstraintsId::EMPTY.0, 0);
+        assert_eq!(cache.intern_external_constraints(Default::default()), ExternalConstraintsId::EMPTY);
+        assert!(cache.external_constraints(ExternalConstraintsId::EMPTY).is_empty());
+        assert_eq!(cache.external_constraints.len(), 0, "the empty set takes no entry");
+
+        let region = t.tys.intern_region(crate::types::RegionKind::ReStatic);
+        let data = |i: u32| ExternalConstraintsData {
+            region_constraints: vec![(RegionConstraint::TypeOutlives(t.tys.mk_array(t.tys.u8_, t.tys.const_usize(i as u64 / 2)), region), i % 2 == 0)],
+            ..Default::default()
+        };
+        let start = std::sync::Barrier::new(8);
+        let ids = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                start.wait();
+                (0..200).map(|i| {
+                    let id = cache.intern_external_constraints(data(i));
+                    assert!(!id.is_empty());
+                    assert_eq!(*cache.external_constraints(id), data(i));
+                    id
+                }).collect::<Vec<_>>()
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|v| *v == ids[0]), "equal data has one id on every thread");
+        assert_eq!(ids[0].iter().map(|id| id.0).collect::<std::collections::HashSet<_>>().len(), 200);
+        assert_eq!(cache.external_constraints.len(), 200);
+    }
 
     #[test]
     fn instance_solver_cache_local_index_is_unique_per_shard() {

@@ -14,6 +14,8 @@ fn imm(i: u8) -> Source { Source::Immediate(i) }
 
 // The shared MIR represents floating arithmetic in f32. Preserve the rounding
 // point of each half-precision result before that type information disappears.
+// `reuse_values` reduces each one to a pair of conversions on Apple9, or to
+// nothing where the operation cannot leave the f16 range.
 fn half_rounder(ir: &mut IrModule, lanes: u8, half: TyId, wide: TyId) -> FuncId {
     let pair = ir.vec_ty(2, IrScalar::F32);
     let mut f = IrFunction::new(format!("__agx_half{lanes}"), half);
@@ -128,7 +130,7 @@ pub(crate) fn stage(
     let mut m = ir.clone();
     prepare_half(&mut m, entry)?;
     makepad_shader::shader_ir_precise::lower_precise(&mut m, true);
-    makepad_shader::shader_ir_inline::inline_entry(&mut m, entry, 262_144)?;
+    makepad_shader::shader_ir_inline::inline_entry(&mut m, entry, crate::MAX_ENTRY_EXPRS)?;
     makepad_shader::shader_ir_compute::prune_const_ifs(&mut m, entry);
     makepad_shader::shader_ir_opt::optimize_entry(&mut m, entry,
         makepad_shader::shader_ir_opt::IrOptOptions { fast_math: !ir.precise });
@@ -165,12 +167,21 @@ pub(crate) fn stage(
             optimize_mir(&mut mir, false)?;
             prune(&mut mir)?;
             let max_regs = apple_agx::apple9::isa::APPLE9_GPR_COUNT;
-            let allocation = match Allocation::new_with_limit(&mir, max_regs) {
-                Ok(a) => a,
-                Err(_) => {
-                    optimize_mir(&mut mir, true)?;
-                    prune(&mut mir)?;
-                    Allocation::new_with_spill(&mir, max_regs, 4)?
+            // Batching reads lengthens live ranges. Keep the source order rather than spill.
+            let mut batched = mir.clone();
+            crate::schedule::batch_reads(&mut batched)?;
+            let allocation = match Allocation::new_with_limit(&batched, max_regs) {
+                Ok(a) => {
+                    mir = batched;
+                    a
+                }
+                Err(_) => match Allocation::new_with_limit(&mir, max_regs) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        optimize_mir(&mut mir, true)?;
+                        prune(&mut mir)?;
+                        Allocation::new_with_spill(&mir, max_regs, 4)?
+                    }
                 }
             };
             apple9_lower::emit_stage(&mir, &allocation, info, vertex, options, apple9_varyings)

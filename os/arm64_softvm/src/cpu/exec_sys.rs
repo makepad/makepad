@@ -308,7 +308,7 @@ pub(super) fn slow(
         (3, 0, 7, 4, 0) => rw(&mut cpu.par_el1, read, value),
         (3, 0, 10, 2, 0) => rw(&mut cpu.mair_el1, read, value),
         (3, 0, 12, 0, 0) => rw(&mut cpu.vbar_el1, read, value & !0x7ff),
-        (3, 0, 13, 0, 1) => rw(&mut cpu.contextidr_el1, read, value),
+        (3, 0, 13, 0, 1) => rw(&mut cpu.contextidr_el1, read, value & 0xffff_ffff),
         (3, 0, 13, 0, 4) => rw(&mut cpu.tpidr_el1, read, value),
         (3, 0, 14, 1, 0) => rw(&mut cpu.cntkctl_el1, read, value),
         _ => return undef(cpu, audit),

@@ -510,11 +510,11 @@ fn drop_run(ctx: &Ctx, name: &str) -> Result<String> {
     if let Some(l) =
         ctx.store.read(|d| d.lanes.iter().rev().find(|l| l.name == r.lane && l.state == "live" && l.created_ms >= r.at_ms).cloned())
     {
-        let repo = drive::safe_path(Path::new(&l.path), &recipe.repo)?;
+        let repo = drive::safe_path(Path::new(l.path.as_str()), &recipe.repo)?;
         let run_dir = dir(&ctx.home, r);
         drive::take_back(&repo, &run_dir, &recipe)?;
         drive::carry_over(&repo, &run_dir, &recipe, &run_dir.join(format!("merge-stop-{}.txt", r.round)))?;
-        let carry = drive::safe_path(Path::new(&l.path), &recipe.carry)?;
+        let carry = drive::safe_path(Path::new(l.path.as_str()), &recipe.carry)?;
         let mut backup = None;
         if carry.try_exists().map_err(io)? {
             let saved = ctx.repo.join("local/agent_state").join(&r.lane).join(r.at_ms.to_string());

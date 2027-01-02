@@ -192,8 +192,7 @@ impl Widget for Root {
         self.draw_state.begin(cx, DrawState::Component(0));
 
         while let Some(DrawState::Component(step)) = self.draw_state.get() {
-            if let Some((id, component)) = self.components.iter_mut().nth(step) {
-                let _id = *id;
+            if let Some((_, component)) = self.components.get_by_index_mut(step) {
                 let walk = component.walk(cx);
                 component.draw_walk(cx, scope, walk)?;
                 self.draw_state.set(DrawState::Component(step + 1));

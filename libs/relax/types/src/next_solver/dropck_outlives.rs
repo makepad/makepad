@@ -16,7 +16,7 @@ use crate::consts::GenericArg;
 use crate::infer::InferCtxt;
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
-use crate::fxhash::HashSet;
+use crate::types::fold::SmallMap;
 use std::sync::Arc;
 pub(crate) use super::normalize_at::{norm_bail_flags, predicate_has_aliases_or_non_region_infer};
 
@@ -107,10 +107,10 @@ fn adt_dtorck_constraint_uncached(tcx: &Tcx, prog: &Program, def: DefId, limit: 
         for field in &variant.fields { dtorck_constraint_for_ty_inner(tcx, prog, limit, 0, field.ty, &mut result); }
     }
     result.outlives.extend(destructor_constraints(tcx, prog, def, &identity));
-    let mut seen = HashSet::default();
-    result.outlives.retain(|v| seen.insert(*v));
-    let mut seen = HashSet::default();
-    result.dtorck_types.retain(|v| seen.insert(*v));
+    let mut seen = SmallMap::new();
+    result.outlives.retain(|v| seen.insert(*v, ()));
+    let mut seen = SmallMap::new();
+    result.dtorck_types.retain(|v| seen.insert(*v, ()));
     result
 }
 
@@ -174,7 +174,7 @@ pub fn compute_dropck_outlives_inner(ocx: &mut ObligationCtxt<'_, '_>, env: &Par
     let (tcx, prog) = (ocx.infcx.tcx, ocx.prog);
     let mut result = DropckOutlivesResult::default();
     let mut ty_stack = vec![(dropped_ty, 0usize)];
-    let mut ty_set = HashSet::default();
+    let mut ty_set = SmallMap::new();
     let mut constraints = DropckConstraint::default();
     while let Some((ty, depth)) = ty_stack.pop() {
         dtorck_constraint_for_ty_inner(tcx, prog, limit, depth, ty, &mut constraints);
@@ -186,7 +186,7 @@ pub fn compute_dropck_outlives_inner(ocx: &mut ObligationCtxt<'_, '_>, env: &Par
             match tcx.tys.kind(ty) {
                 TyKind::Param(_) => {}
                 TyKind::Alias(..) => result.kinds.push(GenericArg::Type(ty)),
-                _ => if ty_set.insert(ty) { ty_stack.push((ty, depth + 1)); },
+                _ => if ty_set.insert(ty, ()) { ty_stack.push((ty, depth + 1)); },
             }
         }
     }
@@ -198,7 +198,7 @@ pub fn compute_dropck_outlives_inner(ocx: &mut ObligationCtxt<'_, '_>, env: &Par
 pub fn try_dropck_outlives_pure(tcx: &Tcx, prog: &Program, dropped_ty: TyId, limit: usize) -> Option<(DropckOutlivesResult, bool)> {
     let mut result = DropckOutlivesResult::default();
     let mut ty_stack = vec![(dropped_ty, 0usize)];
-    let mut ty_set = HashSet::default();
+    let mut ty_set = SmallMap::new();
     let mut constraints = DropckConstraint::default();
     let mut saw_coroutine = false;
     while let Some((ty, depth)) = ty_stack.pop() {
@@ -211,7 +211,7 @@ pub fn try_dropck_outlives_pure(tcx: &Tcx, prog: &Program, dropped_ty: TyId, lim
             match tcx.tys.kind(ty) {
                 TyKind::Param(_) => {}
                 TyKind::Alias(..) => unreachable!("norm_bail_flags covers all aliases"),
-                _ => if ty_set.insert(ty) { ty_stack.push((ty, depth + 1)); },
+                _ => if ty_set.insert(ty, ()) { ty_stack.push((ty, depth + 1)); },
             }
         }
     }

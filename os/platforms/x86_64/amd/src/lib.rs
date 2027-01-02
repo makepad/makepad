@@ -2,7 +2,7 @@
 //! `GFX11` RDNA3, `GFX11.5` RDNA3.5, and `GFX12` RDNA4).
 //!
 //! Designed to run `#![no_std]` + `alloc` with zero external crates and `#![forbid(unsafe_code)]`
-//! so both the bare-metal x86_64 kernel and `makepad-jit` drive AMD hardware directly through
+//! so both the bare-metal x86_64 kernel and `makepad-relax` drive AMD hardware directly through
 //! [`makepad_os_core::drv::Mmio`], [`makepad_os_core::drv::Clock`], and [`GpuAlloc`].
 //!
 //! Hardware register and discovery contracts are documented in `os/docs/hw/amd/`.
@@ -60,7 +60,7 @@ pub struct GpuBuf {
 
 /// GPU DMA buffer allocator, CPU read/write seam, and optional BAR0 VRAM window access.
 ///
-/// Backed by `KernelPalTable::dma_alloc` + BAR0 WC mapping in `makepad-jit` (`hal_amd.rs`),
+/// Backed by `KernelPalTable::dma_alloc` + BAR0 WC mapping in `makepad-relax` (`hal_amd.rs`),
 /// or [`mock_hw::MockGpuAlloc`] in host tests.
 pub trait GpuAlloc {
     /// Allocate a zeroed, physically contiguous buffer of at least `size` bytes aligned to `align`.
@@ -151,6 +151,33 @@ pub fn poll(
     ).is_ok()
 }
 
+/// How long [`wait_done`] polls before it sleeps: short submissions finish within it.
+const SPIN_NS: u64 = 30_000;
+const SPIN_STEP_NS: u64 = 1_000;
+/// Sleep bounds: the kernel timer's shortest shot, and what a lost or absent interrupt can add.
+const SLEEP_MIN_NS: u64 = 50_000;
+const SLEEP_MAX_NS: u64 = 250_000;
+
+/// Waits for a fence or a vblank: polls for `SPIN_NS`, then sleeps an eighth of the time spent
+/// so far between checks. A clock an interrupt can wake ends a sleep early; `done` decides, so
+/// a spurious wake costs one check. `done` has the last word at the deadline, which a sleep
+/// can overrun.
+pub(crate) fn wait_done(clock: &impl Clock, timeout_ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let start = clock.now_ns();
+    let budget = timeout_ns.div_ceil(SPIN_STEP_NS).min(u64::from(u32::MAX)) as u32;
+    makepad_os_core::safe_hw::poll_bounded(
+        || clock.now_ns(),
+        timeout_ns,
+        budget,
+        || Ok(done().then_some(())),
+        || {
+            let spent = clock.now_ns().wrapping_sub(start);
+            let step = if spent < SPIN_NS { SPIN_STEP_NS } else { (spent / 8).clamp(SLEEP_MIN_NS, SLEEP_MAX_NS) };
+            clock.wait(step.min(timeout_ns.saturating_sub(spent)));
+        },
+    ).is_ok() || done()
+}
+
 // Drop cannot borrow the caller's clock. Use only the same finite poll budget,
 // without sleeping or depending on any timer service during teardown.
 struct Teardown;
@@ -158,4 +185,67 @@ struct Teardown;
 impl Clock for Teardown {
     fn now_ns(&self) -> u64 { 0 }
     fn wait(&self, _: u64) { core::hint::spin_loop() }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{wait_done, SLEEP_MAX_NS, SLEEP_MIN_NS, SPIN_NS, SPIN_STEP_NS};
+    use core::cell::{Cell, RefCell};
+    use makepad_os_core::drv::Clock;
+
+    /// Ends a sleep at `irq_ns` when that comes first.
+    #[derive(Default)]
+    struct IrqClock {
+        now: Cell<u64>,
+        irq_ns: Option<u64>,
+        waits: RefCell<Vec<u64>>,
+    }
+
+    impl Clock for IrqClock {
+        fn now_ns(&self) -> u64 { self.now.get() }
+        fn wait(&self, ns: u64) {
+            self.waits.borrow_mut().push(ns);
+            let (now, end) = (self.now.get(), self.now.get() + ns);
+            self.now.set(self.irq_ns.filter(|&at| at > now && at < end).unwrap_or(end));
+        }
+    }
+
+    #[test]
+    fn a_finished_fence_returns_without_waiting() {
+        let clock = IrqClock::default();
+        assert!(wait_done(&clock, 1_000_000, || true));
+        assert!(clock.waits.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_long_wait_sleeps_and_a_missing_interrupt_costs_one_bounded_sleep() {
+        let clock = IrqClock::default();
+        let done_at = 16_666_667;
+        assert!(wait_done(&clock, 50_000_000, || clock.now.get() >= done_at));
+        assert!(clock.now.get() - done_at < SLEEP_MAX_NS);
+        let waits = clock.waits.borrow();
+        let spins = (SPIN_NS / SPIN_STEP_NS) as usize;
+        assert!(waits[..spins].iter().all(|&ns| ns == SPIN_STEP_NS));
+        assert!(waits[spins..].iter().all(|ns| (SLEEP_MIN_NS..=SLEEP_MAX_NS).contains(ns)));
+        assert!(waits.len() < 150, "{} checks", waits.len());
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_sleep_at_the_completion() {
+        let clock = IrqClock { irq_ns: Some(7_654_321), ..Default::default() };
+        assert!(wait_done(&clock, 50_000_000, || clock.now.get() >= 7_654_321));
+        assert_eq!(clock.now.get(), 7_654_321);
+    }
+
+    #[test]
+    fn a_lost_completion_times_out_on_time_and_a_late_look_still_counts() {
+        let clock = IrqClock::default();
+        assert!(!wait_done(&clock, 50_000_000, || false));
+        assert_eq!(clock.now.get(), 50_000_000);
+        // It completes during the sleep that reaches the deadline.
+        let clock = IrqClock::default();
+        assert!(wait_done(&clock, 1_000_000, || clock.now.get() >= 1_000_000));
+        // A stopped clock ends on the check budget.
+        assert!(!wait_done(&super::Teardown, 1_000_000, || false));
+    }
 }

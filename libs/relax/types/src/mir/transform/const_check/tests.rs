@@ -137,7 +137,7 @@ fn escaping_mut_borrows_are_secondary_e0764_and_transient_ones_are_fine() {
     let blocks = |dead: bool| {
         let mut stmts = vec![
             stmt(StatementKind::StorageLive(Local(1))),
-            assign(local(1), Rvalue::Aggregate(Box::new(AggregateKind::Array(fx.u8())), vec![int(fx.u8(), 0)])),
+            assign(local(1), aggregate(AggregateKind::Array(fx.u8()), vec![int(fx.u8(), 0)])),
             assign(local(2), borrow(BorrowKind::Mut { kind: MutBorrowKind::Default }, local(1))),
         ];
         if dead {
@@ -213,7 +213,7 @@ fn thread_locals_pointer_casts_and_pointer_comparisons() {
     assert_eq!(c.errors.len(), 1);
     assert!(c.errors[0].message.contains("pointers cannot be cast to integers during const eval"));
     let cmp = body(fx.def("K"), K::Const, fx.tcx.tys.bool_, &[], &[p, p], vec![block(
-        vec![assign(local(1), Rvalue::Use(zst(p))), assign(local(2), Rvalue::Use(zst(p))), assign(local(0), Rvalue::BinaryOp(BinOp::Eq, Box::new((copy(1), copy(2)))))],
+        vec![assign(local(1), Rvalue::Use(zst(p))), assign(local(2), Rvalue::Use(zst(p))), assign(local(0), Rvalue::BinaryOp(BinOp::Eq, (copy(1), copy(2))))],
         TerminatorKind::Return,
     )]);
     let c = check(&fx, &cmp, &NoProvider).unwrap();

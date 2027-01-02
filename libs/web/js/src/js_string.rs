@@ -10,6 +10,7 @@ use crate::paged_arena::PagedArena;
 use crate::value::StrId;
 use crate::vm::Vm;
 use std::cell::OnceCell;
+use std::fmt::Write;
 use std::rc::Rc;
 
 pub const ROPE_MIN_BYTES: usize = 32;
@@ -224,21 +225,122 @@ fn flatten_iterative<'a>(
 
 /// A string's text held apart from the heap, so the heap can be borrowed
 /// mutably while it is read: inline up to `INLINE_STR_MAX` bytes, else a
-/// shared `Rc<str>`. Making one never allocates.
+/// shared `Rc<str>`. Making one of a string never allocates.
 #[derive(Clone)]
-pub(crate) enum StrBuf {
+pub enum StrBuf {
     Inline(u8, [u8; INLINE_STR_MAX]),
     Shared(Rc<str>),
+}
+
+const _: () = assert!(std::mem::size_of::<StrBuf>() == std::mem::size_of::<JsString>());
+
+impl StrBuf {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            StrBuf::Inline(len, bytes) => inline_str(bytes, *len),
+            StrBuf::Shared(text) => text,
+        }
+    }
+
+    /// `Number::toString(10)` of `n`, formatted on the stack: allocates only
+    /// for a text longer than `INLINE_STR_MAX`, as `-1.2345678901234567e-300`.
+    pub(crate) fn from_number(n: f64) -> Self {
+        // Zero prints without its sign.
+        let n = if n == 0.0 { 0.0 } else { n };
+        let mut text = StackText { len: 0, bytes: [0; 32] };
+        let fits = if n.is_infinite() {
+            text.write_str(if n > 0.0 { "Infinity" } else { "-Infinity" })
+        } else if n == 0.0 || n.is_nan() || (1e-6..1e21).contains(&n.abs()) {
+            write!(text, "{n}")
+        } else {
+            write!(text, "{n:e}")
+        };
+        fits.expect("a double prints in 25 bytes");
+        let text = text.as_str();
+        match text.split_once('e') {
+            // JavaScript signs a positive exponent; at most 25 bytes again.
+            Some((digits, exponent)) if n.abs() >= 1e21 => {
+                let mut signed = StackText { len: 0, bytes: [0; 32] };
+                write!(signed, "{digits}e+{exponent}").expect("a double prints in 25 bytes");
+                Self::from(signed.as_str())
+            }
+            _ => Self::from(text),
+        }
+    }
+}
+
+/// The text of a number, on the stack.
+struct StackText {
+    len: usize,
+    bytes: [u8; 32],
+}
+
+impl StackText {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("formatted UTF-8")
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Allocates only for a text longer than `INLINE_STR_MAX` bytes.
+impl From<&str> for StrBuf {
+    #[inline]
+    fn from(s: &str) -> Self {
+        let mut bytes = [0u8; INLINE_STR_MAX];
+        match bytes.get_mut(..s.len()) {
+            Some(head) => {
+                head.copy_from_slice(s.as_bytes());
+                StrBuf::Inline(s.len() as u8, bytes)
+            }
+            None => StrBuf::Shared(Rc::from(s)),
+        }
+    }
+}
+
+impl From<StrBuf> for Rc<str> {
+    #[inline]
+    fn from(s: StrBuf) -> Self {
+        match s {
+            StrBuf::Inline(..) => Rc::from(s.as_str()),
+            StrBuf::Shared(text) => text,
+        }
+    }
 }
 
 impl std::ops::Deref for StrBuf {
     type Target = str;
     #[inline]
     fn deref(&self) -> &str {
-        match self {
-            StrBuf::Inline(len, bytes) => inline_str(bytes, *len),
-            StrBuf::Shared(text) => text,
-        }
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for StrBuf {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for StrBuf {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl std::fmt::Debug for StrBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
     }
 }
 

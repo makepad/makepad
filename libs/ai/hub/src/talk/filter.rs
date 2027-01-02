@@ -168,10 +168,9 @@ fn spelling_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// The gate's reply as a verdict: its first `SEND:` or `SKIP:` line.
+/// The gate's reply as a verdict: its first `SEND:` or `SKIP:` line. The gate has no tools and
+/// asks for no reasoning, so the reply is plain text and a tag in it is part of what was said.
 pub fn verdict(reply: &str) -> Verdict {
-    // A thinking block, though the gate asks for none.
-    let reply = reply.rsplit("</think>").next().unwrap_or(reply);
     for line in reply.lines() {
         let line = line.trim();
         let head = line.get(..5).map(str::to_ascii_uppercase);

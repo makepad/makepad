@@ -21,8 +21,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 /// f(a, b) = (a bzhi b) ^ ((b bzhi a) << 1) ^ (a bzhi 37 [constant count]): register, swapped and
@@ -30,8 +29,8 @@ fn push(f: &mut Func, i: Inst) {
 fn build() -> Func {
     let mut f = Func::new("bzhi".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     f.block();
     let v: Vec<VReg> = (0..7).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, Inst::IBin(IOp::Bzhi, U64, v[0], a, b));
@@ -40,7 +39,7 @@ fn build() -> Func {
     push(&mut f, Inst::IBinI(IOp::Bzhi, U64, v[3], a, 37));
     push(&mut f, Inst::IBin(IOp::Xor, U64, v[4], v[0], v[2]));
     push(&mut f, Inst::IBin(IOp::Xor, U64, v[5], v[4], v[3]));
-    f.blocks[0].term = Term::Ret(vec![v[5]]);
+    f.blocks[0].term = Term::Ret1(v[5]);
     f.verify().unwrap();
     f
 }

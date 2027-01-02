@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use makepad_js::{JsValue, ObjId};
 use makepad_web_types::{
     CanvasSurfaceDesc, GpuBackend, GpuBufferId, GpuCompareFunction, GpuDevice, GpuError, GpuLimits,
-    GpuRenderPipelineId, GpuResourceBinding, GpuSurfaceId, GpuTextureFormat, Web3dApi,
+    GpuRenderPipelineId, GpuResourceBinding, GpuSurfaceId, GpuTextureFormat, HandleSlab, Web3dApi,
 };
 
 use crate::constants as gl;
@@ -17,7 +17,10 @@ pub(crate) use crate::resources::{
     UniformLocMeta, VertexAttribState, MAX_COLOR_ATTACHMENTS, MAX_TEXTURE_UNITS, MAX_UBO_BINDINGS,
     MAX_VERTEX_ATTRIBS, UBO_OFFSET_ALIGNMENT,
 };
-use crate::{WebGlContextEventNotice, WebGlContextId, WebGlContextOptions};
+use crate::{ResKind, WebGlContextEventNotice, WebGlContextId, WebGlContextOptions};
+
+/// An object made on a lost context: it has no state, before or after a restore.
+pub(crate) const INERT_HANDLE: u64 = HandleSlab::<()>::INERT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestoreState { AwaitingEvent, Denied, Allowed, Requested }
@@ -48,23 +51,22 @@ pub(crate) struct WebGlContext {
     pub strings: crate::WebGlStrings,
 
     pub errors: VecDeque<u32>,
-    pub next_res_id: u64,
     pub next_fence_id: u64,
 
-    pub buffers: HashMap<u64, GlBuffer>,
-    pub vaos: HashMap<u64, GlVao>,
-    pub textures: HashMap<u64, GlTexture>,
-    pub samplers: HashMap<u64, GlSampler>,
-    pub renderbuffers: HashMap<u64, GlRenderbuffer>,
-    pub framebuffers: HashMap<u64, GlFramebuffer>,
-    pub shaders: HashMap<u64, GlShader>,
-    pub programs: HashMap<u64, GlProgram>,
-    pub deleted_shaders: HashSet<u64>,
-    pub deleted_programs: HashSet<u64>,
-    pub uniform_locations: HashMap<u64, UniformLocMeta>,
-    pub syncs: HashMap<u64, GlSync>,
-    pub queries: HashMap<u64, GlQuery>,
-    pub transform_feedbacks: HashMap<u64, GlTransformFeedback>,
+    pub buffers: HandleSlab<GlBuffer>,
+    /// The vertex array bound when no object is (`current_vao` 0).
+    pub default_vao: GlVao,
+    pub vaos: HandleSlab<GlVao>,
+    pub textures: HandleSlab<GlTexture>,
+    pub samplers: HandleSlab<GlSampler>,
+    pub renderbuffers: HandleSlab<GlRenderbuffer>,
+    pub framebuffers: HandleSlab<GlFramebuffer>,
+    pub shaders: HandleSlab<GlShader>,
+    pub programs: HandleSlab<GlProgram>,
+    pub uniform_locations: HandleSlab<UniformLocMeta>,
+    pub syncs: HandleSlab<GlSync>,
+    pub queries: HandleSlab<GlQuery>,
+    pub transform_feedbacks: HandleSlab<GlTransformFeedback>,
 
     // Bindings
     pub current_vao: u64,
@@ -220,8 +222,6 @@ impl WebGlContext {
     ) -> Result<Self, GpuError> {
         let limits = device.limits();
         let (surface_id, width, height) = create_drawing_buffer(device.as_mut(), &mut options, width, height, reclaim)?;
-        let mut vaos = HashMap::new();
-        vaos.insert(0, GlVao::default());
         Ok(Self {
             id,
             is_webgl2,
@@ -245,22 +245,20 @@ impl WebGlContext {
             limits,
             strings,
             errors: VecDeque::new(),
-            next_res_id: 1,
             next_fence_id: 1,
-            buffers: HashMap::new(),
-            vaos,
-            textures: HashMap::new(),
-            samplers: HashMap::new(),
-            renderbuffers: HashMap::new(),
-            framebuffers: HashMap::new(),
-            shaders: HashMap::new(),
-            programs: HashMap::new(),
-            deleted_shaders: HashSet::new(),
-            deleted_programs: HashSet::new(),
-            uniform_locations: HashMap::new(),
-            syncs: HashMap::new(),
-            queries: HashMap::new(),
-            transform_feedbacks: HashMap::new(),
+            buffers: HandleSlab::default(),
+            default_vao: GlVao::default(),
+            vaos: HandleSlab::default(),
+            textures: HandleSlab::default(),
+            samplers: HandleSlab::default(),
+            renderbuffers: HandleSlab::default(),
+            framebuffers: HandleSlab::default(),
+            shaders: HandleSlab::default(),
+            programs: HandleSlab::default(),
+            uniform_locations: HandleSlab::default(),
+            syncs: HandleSlab::default(),
+            queries: HandleSlab::default(),
+            transform_feedbacks: HandleSlab::default(),
             current_vao: 0,
             array_buffer: None,
             uniform_buffer: None,
@@ -341,9 +339,25 @@ impl WebGlContext {
         })
     }
 
-    pub(crate) fn alloc_res_id(&mut self) -> u64 {
-        let id = self.next_res_id;
-        self.next_res_id += 1;
+    /// The handle a new object of `kind` keeps its state under. A lost context makes objects
+    /// without state.
+    pub(crate) fn reserve(&mut self, kind: ResKind) -> u64 {
+        if self.context_lost { return INERT_HANDLE; }
+        let id = match kind {
+            ResKind::Buffer => self.buffers.reserve(),
+            ResKind::Vao => self.vaos.reserve(),
+            ResKind::Texture => self.textures.reserve(),
+            ResKind::Sampler => self.samplers.reserve(),
+            ResKind::Renderbuffer => self.renderbuffers.reserve(),
+            ResKind::Framebuffer => self.framebuffers.reserve(),
+            ResKind::Shader => self.shaders.reserve(),
+            ResKind::Program => self.programs.reserve(),
+            ResKind::UniformLocation => self.uniform_locations.reserve(),
+            ResKind::Sync => self.syncs.reserve(),
+            ResKind::Query => self.queries.reserve(),
+            ResKind::TransformFeedback => self.transform_feedbacks.reserve(),
+        };
+        if id == INERT_HANDLE { self.record_error(gl::OUT_OF_MEMORY); }
         id
     }
 
@@ -438,7 +452,7 @@ impl WebGlContext {
         )?;
 
         // All device state starts afresh. Keep canvas properties, diagnostics,
-        // event progress and handle counters so old objects can never alias new ones.
+        // event progress and the handles given out so old objects can never alias new ones.
         self.enabled_extensions.retain(|name| *name == "WEBGL_lose_context");
         self.extension_objs.retain(|name, _| *name == "WEBGL_lose_context");
         *self = Self {
@@ -450,7 +464,18 @@ impl WebGlContext {
             extension_objs: std::mem::take(&mut self.extension_objs),
             restore_state: self.restore_state,
             turn_id: self.turn_id,
-            next_res_id: self.next_res_id,
+            buffers: self.buffers.successor(),
+            vaos: self.vaos.successor(),
+            textures: self.textures.successor(),
+            samplers: self.samplers.successor(),
+            renderbuffers: self.renderbuffers.successor(),
+            framebuffers: self.framebuffers.successor(),
+            shaders: self.shaders.successor(),
+            programs: self.programs.successor(),
+            uniform_locations: self.uniform_locations.successor(),
+            syncs: self.syncs.successor(),
+            queries: self.queries.successor(),
+            transform_feedbacks: self.transform_feedbacks.successor(),
             next_fence_id: self.next_fence_id,
             ..fresh
         };
@@ -458,12 +483,11 @@ impl WebGlContext {
     }
 
     pub(crate) fn current_vao(&self) -> &GlVao {
-        self.vaos.get(&self.current_vao).unwrap_or_else(|| &self.vaos[&0])
+        self.vaos.get(&self.current_vao).unwrap_or(&self.default_vao)
     }
 
     pub(crate) fn current_vao_mut(&mut self) -> &mut GlVao {
-        let id = self.current_vao;
-        self.vaos.entry(id).or_default()
+        self.vaos.get_mut(&self.current_vao).unwrap_or(&mut self.default_vao)
     }
 
     pub(crate) fn has_fbo_attachment<F>(&self, mut pred: F) -> bool

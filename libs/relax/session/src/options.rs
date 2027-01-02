@@ -182,8 +182,7 @@ impl CheckTarget {
 pub enum Ctfe { Off, Check, On }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier0Baseline { Off, Startup, Always }
-/// How much the JIT compiles ahead of the program's calls (`makepad run --ahead=<level>`,
-/// `RELAX_AHEAD`). Every level compiles what runs on its first call and tiers hot code up to
+/// How much the JIT compiles ahead of the program's calls (`RELAX_AHEAD`). Every level compiles what runs on its first call and tiers hot code up to
 /// O3; they differ in the work done for code that has not run yet (jit::AheadPolicy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AheadLevel {
@@ -260,9 +259,6 @@ pub struct Options {
     pub no_bitops: bool,
     /// `RELAX_NO_BLOCK_FREQ`; default `false`.
     pub no_block_freq: bool,
-    /// `RELAX_PGO=1`; default `false`: the counted tier (block counts from running code, then an
-    /// O3 build from them) is opt-in. Without it hot code goes to O3 on static frequencies.
-    pub pgo: bool,
     /// `RELAX_NO_BMI2`; default `false`.
     pub no_bmi2: bool,
     /// `RELAX_NO_COALESCE`; default `false`.
@@ -332,11 +328,9 @@ pub struct Options {
     pub sandbox_fuel: bool,
     /// `RELAX_SPEC`; default `true`.
     pub spec: bool,
-    /// `RELAX_O3`; default `true`. `RELAX_O3=0` turns tier-up off entirely: no count stubs and no
-    /// O3 queue, so neither the O3 builds nor the O2 builds of slow baseline code that come with it.
-    /// In bench_rt's runs its code was baseline or O1, never O2, and which functions got O1 differed
-    /// from one cold cache to the next (one kernel 1.7 ms against 27): no stand-in for O2 code in an
-    /// A/B, and a spread of its own.
+    /// `RELAX_O3`; default `true`. `RELAX_O3=0` turns O3 off entirely: no O3 queue and no O3
+    /// builds. Which functions run O1 rather than baseline code differs from one cold cache to the
+    /// next, so an A/B against it has a spread of its own.
     pub tier1: bool,
     /// `RELAX_TYCK_AHEAD`; default `true`.
     pub tyck_ahead: bool,
@@ -346,8 +340,7 @@ pub struct Options {
     /// writable+executable memory, iOS): every function runs in the threaded interpreter
     /// (codegen interp.rs), the runtime glue is the precompiled set (jit/static_glue.rs), and any
     /// write to code memory is an error. The code cache holds the interpreter's
-    /// relocatable form (codegen interp/blob.rs); O3 builds are threaded code too (the interpreter's
-    /// count stubs and loop counters queue them). Default `false`.
+    /// relocatable form (codegen interp/blob.rs); O3 builds are threaded code too. Default `false`.
     pub no_codegen: bool,
     /// A live session (hot reload, watcher): `makepad run` of a working tree, `makepad live`; never
     /// from the environment. Default `false`.
@@ -393,7 +386,7 @@ pub struct Options {
     pub inline_src: Option<u32>,
     /// `RELAX_INLINE_LEAF`; default `(40, 8)`.
     pub inline_leaf: (usize, usize),
-    /// `RELAX_OPT`; default `Vec::new()`.
+    /// `RELAX_OPT`, and the token of `RELAX_AOT_CLASS` (aot.rs); default `Vec::new()`.
     pub opt: Vec<String>,
     /// `RELAX_A64`; default `Vec::new()`.
     pub a64: Vec<String>,
@@ -429,13 +422,6 @@ pub struct Options {
     /// signaling NaN) stay ops. Compute kernels set it: their results are bit-specified (the
     /// interpreter's), and Rust leaves the payload unspecified, so Relax's tiers fold them.
     pub nan_exact: bool,
-    /// `RELAX_XCRATE_HOT_RATIO=<f32>` (ablation sweeps): the site frequency relative to its
-    /// caller's entry at which a profiled O3 build inlines a cross-crate callee past the crate
-    /// boundary's size wall (codegen `XCratePolicy::hot_freq_ratio`). None: the policy's default.
-    pub xcrate_hot_ratio: Option<f32>,
-    /// `RELAX_XCRATE_MAX_INSTS=<n>` (ablation sweeps): the largest cross-crate callee such a site
-    /// takes (codegen `XCratePolicy::max_hot_insts`). None: the policy's default.
-    pub xcrate_max_hot_insts: Option<usize>,
     /// `--cfg <name>` / `--cfg name="value"` of `makepad run|check` (what `RUSTFLAGS=--cfg` is to
     /// cargo), as `name` / `name=value` entries added to the cfg set the program is read with.
     pub cfgs: Vec<String>,
@@ -456,7 +442,6 @@ impl Default for Options {
             no_avx512: false,
             no_bitops: false,
             no_block_freq: false,
-            pgo: false,
             no_bmi2: false,
             no_coalesce: false,
             no_full_unroll: false,
@@ -525,8 +510,6 @@ impl Default for Options {
             post_mono: false,
             ra_quick_coalesce: false,
             nan_exact: false,
-            xcrate_hot_ratio: None,
-            xcrate_max_hot_insts: None,
             cfgs: Vec::new(),
             target: CheckTarget::Host.triple().to_string(),
             cpu: CpuFeatures::default(),
@@ -558,6 +541,9 @@ impl Options {
         Self::read_with(get, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_for_test(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self, String> { Self::read(&get) }
+
     fn read_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>, read_check_target: bool) -> Result<Self, String> {
         let check_target = if read_check_target {
             CheckTarget::from_env_value(get("RELAX_CHECK_TARGET").as_deref())?
@@ -573,7 +559,6 @@ impl Options {
             no_avx512: { let os = get("RELAX_NO_AVX512"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_bitops: { let os = get("RELAX_NO_BITOPS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_block_freq: { let os = get("RELAX_NO_BLOCK_FREQ"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            pgo: get("RELAX_PGO").is_some_and(|v| v == "1"),
             no_bmi2: { let os = get("RELAX_NO_BMI2"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_coalesce: { let os = get("RELAX_NO_COALESCE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_full_unroll: { let os = get("RELAX_NO_FULL_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
@@ -639,7 +624,7 @@ impl Options {
             sandbox_opt: { let os = get("RELAX_SANDBOX_OPT"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Some(false), Some("1") => Some(true), _ => None } },
             inline_src: { let os = get("RELAX_INLINE_SRC"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
             inline_leaf: { let os = get("RELAX_INLINE_LEAF"); let v = os.and_then(|v| v.into_string().ok()); parse_leaf(v.as_deref()) },
-            opt: { let os = get("RELAX_OPT"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
+            opt: { let os = get("RELAX_OPT"); let v = os.and_then(|v| v.into_string().ok()); let mut opt = split(v); if read_check_target { opt.extend(crate::aot::class_token(get("RELAX_AOT_CLASS").as_deref())?); } opt },
             a64: { let os = get("RELAX_A64"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
             borrowck: { let os = get("RELAX_BORROWCK"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("off") => Borrowck::Off, Some("moves") => Borrowck::Moves, _ => Borrowck::Full } },
             borrowck_all: { let os = get("RELAX_BORROWCK_ALL"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("nongeneric") => BorrowckAll::Nongeneric, None => BorrowckAll::Default, Some("std") => BorrowckAll::Std, _ => BorrowckAll::All } },
@@ -651,12 +636,6 @@ impl Options {
             ctfe: { let os = get("RELAX_CTFE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Ctfe::Off, Some("check") => Ctfe::Check, _ => Ctfe::On } },
             ra_quick_coalesce: false,
             nan_exact: false,
-            xcrate_hot_ratio: get("RELAX_XCRATE_HOT_RATIO")
-                .and_then(|v| v.into_string().ok())
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|r| r.is_finite() && *r >= 0.0)
-                .map(|r| if r == 0.0 { 0.0 } else { r }),
-            xcrate_max_hot_insts: { let os = get("RELAX_XCRATE_MAX_INSTS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.trim().parse().ok()) },
             cfgs: Vec::new(),
             target: String::new(),
             cpu: CpuFeatures::default(),
@@ -678,9 +657,6 @@ impl Options {
             no_avx512,
             no_bitops,
             no_block_freq,
-            // which slots are profiled is scheduling: a profiled O3 body carries its rank
-            // (TierRank::O3Pgo), so opting in or out shares the warm caches
-            pgo: _,
             no_bmi2,
             no_coalesce,
             no_full_unroll,
@@ -755,8 +731,6 @@ impl Options {
             post_mono: _,
             ra_quick_coalesce,
             nan_exact,
-            xcrate_hot_ratio,
-            xcrate_max_hot_insts,
             cfgs, target, cpu,
         } = self;
         let mut h = Sip128::new();
@@ -873,7 +847,9 @@ impl Options {
         h.str("spec_depth");
         h.u64(*spec_depth as u64);
         h.str("spec_hot_from");
-        h.u64(*spec_hot_from as u64);
+        // Retired RELAX_SPEC_HOT_FROM: keep the historical default (2) so the pool key stays stable.
+        let _ = spec_hot_from;
+        h.u64(2);
         h.str("spec_ttl_ms");
         h.u64(*spec_ttl_ms as u64);
         h.str("o3_calls");
@@ -922,14 +898,6 @@ impl Options {
             h.str("nan_exact");
             h.u8(1);
         }
-        if let Some(r) = xcrate_hot_ratio {
-            h.str("xcrate_hot_ratio");
-            h.u64(r.to_bits() as u64);
-        }
-        if let Some(m) = xcrate_max_hot_insts {
-            h.str("xcrate_max_hot_insts");
-            h.u64(*m as u64);
-        }
         h.str(target);
         let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, avx512bw, avx512dq, movbe, arm_lse, arm_dotprod } = cpu;
         for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe] { h.u8(*b as u8); }
@@ -957,10 +925,14 @@ pub fn default_parse_jobs() -> usize {
     makepad_cpu_budget::cores() as usize
 }
 
-/// Only a user-supplied override is subject to the RELAX_JOBS range.
+/// Only a user-supplied override is subject to the RELAX_JOBS range: up to 32, or the run's CPU
+/// grant where that is wider.
 pub fn parse_jobs(jobs: Option<std::ffi::OsString>) -> usize {
+    parse_jobs_within(jobs, default_parse_jobs())
+}
+fn parse_jobs_within(jobs: Option<std::ffi::OsString>, grant: usize) -> usize {
     jobs.and_then(|v| v.into_string().ok()).and_then(|v| v.parse::<usize>().ok())
-        .map_or_else(default_parse_jobs, |n| n.clamp(1, 32))
+        .map_or(grant, |n| n.clamp(1, grant.max(32)))
 }
 
 #[derive(Clone, Debug)]
@@ -998,20 +970,14 @@ pub struct RuntimeOptions {
     pub watchdog_ms: u64,
     /// `RELAX_RESTORE`; default `None`.
     pub restore: Option<String>,
-    /// `RELAX_AHEAD` (`--ahead=<level>` sets it); default `AheadLevel::Balanced`. Not part of
+    /// `RELAX_AHEAD`; default `AheadLevel::Balanced`. Not part of
     /// the code identity: every level makes the same code for a slot, so they share warm caches.
     pub ahead: AheadLevel,
-    /// `RELAX_AHEAD_O3=1` (`--ahead` sets it); default `false`. Once startup has settled, spare
-    /// cores build the code the program can reach at O3 before it is called (jit.rs run-ahead
-    /// O3). Not part of the code identity: it makes the same code a hot slot gets.
-    pub ahead_o3: bool,
-    /// `RELAX_O3_ONLY=1` (`--o3-only` sets it). Start at O3 on first calls and
-    /// live edits. Statically cold bodies may use fast emission unless they
+    /// Start a program's run at O3 on first calls and live edits: `true` for a command's session,
+    /// `false` for an embedder's until it asks. Build scripts, which end sooner on code below O3,
+    /// stay there: nothing builds it again. Statically cold bodies may use fast emission unless they
     /// request O3 explicitly. This scheduling choice leaves code identity intact.
     pub o3_only: bool,
-    /// `RELAX_AHEAD_THREADS`: how many threads run-ahead O3 uses; 0 (unset): half the cores, two
-    /// to six.
-    pub ahead_threads: usize,
 }
 
 impl Default for RuntimeOptions {
@@ -1033,9 +999,7 @@ impl Default for RuntimeOptions {
             watchdog_ms: 20_000,
             restore: None,
             ahead: AheadLevel::Balanced,
-            ahead_o3: false,
             o3_only: false,
-            ahead_threads: 0,
         }
     }
 }
@@ -1063,9 +1027,7 @@ impl RuntimeOptions {
             watchdog_ms: { let os = get("RELAX_WATCHDOG_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(20_000) },
             restore: { let os = get("RELAX_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
             ahead: { let os = get("RELAX_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
-            ahead_o3: get("RELAX_AHEAD_O3").as_deref() == Some(std::ffi::OsStr::new("1")),
-            o3_only: get("RELAX_O3_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")),
-            ahead_threads: { let os = get("RELAX_AHEAD_THREADS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
+            o3_only: true,
         }
     }
 }
@@ -1243,43 +1205,6 @@ mod tests {
     }
 
     #[test]
-    fn xcrate_options_parse_and_fingerprint() {
-        let read = |ratio: Option<&str>, max_insts: Option<&str>| Options::read_with(&|name| match name {
-            "RELAX_XCRATE_HOT_RATIO" => ratio.map(Into::into),
-            "RELAX_XCRATE_MAX_INSTS" => max_insts.map(Into::into),
-            _ => None,
-        }, false).unwrap();
-        let default = Options::default().fingerprint();
-        let unset = read(None, None);
-        assert_eq!((unset.xcrate_hot_ratio, unset.xcrate_max_hot_insts), (None, None));
-        assert_eq!(unset.fingerprint(), default);
-        for value in ["bad", "-1", "NaN", "inf"] {
-            let invalid = read(Some(value), Some(value));
-            assert_eq!((invalid.xcrate_hot_ratio, invalid.xcrate_max_hot_insts), (None, None), "{value}");
-            assert_eq!(invalid.fingerprint(), default, "{value}");
-        }
-        let ratio = read(Some(" 2.5 "), None);
-        assert_eq!(ratio.xcrate_hot_ratio, Some(2.5));
-        assert_ne!(ratio.fingerprint(), default);
-        let cap = read(None, Some(" 340 "));
-        assert_eq!(cap.xcrate_max_hot_insts, Some(340));
-        assert_ne!(cap.fingerprint(), default);
-        let zero = read(Some("-0.0"), None);
-        assert_eq!(zero.xcrate_hot_ratio.map(f32::to_bits), Some(0));
-        assert_eq!(zero.fingerprint(), read(Some("0.0"), None).fingerprint());
-    }
-
-    #[test]
-    fn pgo_is_opt_in_and_shares_the_code_identity() {
-        let read = |v: Option<&str>| Options::read(&|name| (name == "RELAX_PGO").then(|| v.map(OsString::from)).flatten()).unwrap();
-        assert!(!Options::default().pgo, "PGO is off by default");
-        assert!(!read(None).pgo && !read(Some("0")).pgo && !read(Some("yes")).pgo);
-        let on = read(Some("1"));
-        assert!(on.pgo, "RELAX_PGO=1 opts in");
-        assert_eq!(on.fingerprint(), read(None).fingerprint(), "warm caches are shared");
-    }
-
-    #[test]
     fn q2_options_hash_effective_cpu_and_target() {
         let base = Options::default();
         let fingerprint = base.fingerprint();
@@ -1318,6 +1243,7 @@ mod tests {
         assert_eq!(runtime.repeat, 3);
         assert_eq!(runtime.watchdog_ms, 123);
         assert!(!runtime.burst_arena);
+        assert!(runtime.o3_only, "a command's session starts programs at O3");
         let options = Options::read(&|name| match name {
             "RELAX_REPEAT" | "RELAX_WATCHDOG_MS" | "RELAX_BURST_ARENA" => Some("123".into()),
             _ => None,
@@ -1343,7 +1269,19 @@ mod tests {
         assert_eq!(read(Some("1")), 1);
         assert_eq!(read(Some("16")), 16);
         assert_eq!(read(Some("0")), 1);
-        assert_eq!(read(Some("99")), 32);
+        assert_eq!(read(Some("32")), 32);
+        assert_eq!(read(Some("100000")), default_parse_jobs().max(32), "a wide machine's whole grant can be asked for");
         assert_eq!(read(Some("invalid")), read(None));
+        for (jobs, grant, want) in [("100000", 64, 64), ("48", 64, 48), ("0", 64, 1), ("invalid", 64, 64), ("100000", 8, 32)] {
+            assert_eq!(parse_jobs_within(Some(jobs.into()), grant), want, "RELAX_JOBS={jobs} with a grant of {grant}");
+        }
+    }
+
+    #[test]
+    fn retired_spec_hot_from_does_not_change_fingerprint() {
+        let a = Options::read(&|name| (name == "RELAX_SPEC_HOT_FROM").then(|| "1".into())).unwrap();
+        let b = Options::read(&|name| (name == "RELAX_SPEC_HOT_FROM").then(|| "7".into())).unwrap();
+        assert_eq!(Options::default().fingerprint(), a.fingerprint());
+        assert_eq!(a.fingerprint(), b.fingerprint());
     }
 }

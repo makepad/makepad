@@ -12,6 +12,9 @@
 //!   stt.system    the OS recognizer (makepad-system-speech)    ─┘
 //! ```
 //!
+//! `stt.moonshine-tiny`, the fast English ear for wake phrases, stays off the
+//! ladder: a session gets it by asking for [`SttEngine::Moonshine`].
+//!
 //! and the mirror image for `tts.kokoro` / `tts.system`. [`SpeechReach`] is
 //! the "don't reach out" knob: `Local` never touches a socket, `Machine` uses
 //! loopback only, `Lan` uses everything. The API is identical either way.
@@ -87,6 +90,12 @@ pub enum SttEngine {
     System,
     /// Whisper only; fails when none is in reach.
     Whisper,
+    /// Moonshine in this process only: English wake phrases and commands in
+    /// milliseconds, on the CPU. Feed it speech: a voice gate must keep
+    /// silence away, which it may answer with a stray word. It has no use for
+    /// `language`, `prompt` or `silence_threshold`, and named `hubs` are an
+    /// error.
+    Moonshine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -208,6 +217,10 @@ impl SttConfig {
 pub struct TtsConfig {
     pub engine: TtsEngine,
     pub reach: SpeechReach,
+    /// Require that no text leaves this machine. Reach extends at most to a machine node
+    /// over loopback, pinned hubs are not asked, and OS voices that need a network are
+    /// neither listed nor used.
+    pub on_device_only: bool,
     /// A [`Voice::id`] from `Ready`'s voice list; `None` = the engine's
     /// default for `language` (Kokoro: `MAKEPAD_TTS_VOICE` or `bm_daniel`).
     pub voice: Option<String>,
@@ -230,6 +243,7 @@ impl Default for TtsConfig {
         Self {
             engine: TtsEngine::Auto,
             reach: SpeechReach::Lan,
+            on_device_only: false,
             voice: None,
             language: "en".to_string(),
             rate: 1.0,
@@ -243,7 +257,7 @@ impl Default for TtsConfig {
 /// Which recognizer a session ended up with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SttEngineInfo {
-    /// `stt.whisper` or `stt.system`.
+    /// `stt.whisper`, `stt.moonshine-tiny` or `stt.system`.
     pub pipe: PipeId,
     /// A human-readable engine name: `"whisper (ggml-large-v3-turbo.bin)"`,
     /// `"apple-sfspeech"`, …
@@ -688,6 +702,8 @@ mod tests {
         let sources = stt_worker::Sources {
             #[cfg(feature = "stt")]
             weights: || None,
+            #[cfg(feature = "stt")]
+            moonshine: || None,
             nodes: remote::Nodes {
                 machine_ports: &|| port.get().into_iter().collect(),
                 add_and_order_network: &|_, urls| {
@@ -721,6 +737,14 @@ mod tests {
         };
         let named = failure(SttConfig { hubs: vec![pin.into()], ..strict.clone() }, false);
         assert!(named.contains("named hubs"), "a named hub must fail before discovery: {named}");
+        for on_device_only in [false, true] {
+            let config = SttConfig { on_device_only, reach: SpeechReach::Lan, engine: SttEngine::Moonshine, ..Default::default() };
+            let absent = failure(config.clone(), false);
+            assert!(absent.to_lowercase().contains("moonshine"), "the missing engine must be named: {absent}");
+            let named = failure(SttConfig { hubs: vec![pin.into()], ..config }, false);
+            assert!(named.contains("named hubs"), "{named}");
+        }
+        assert_eq!(network_lookups.get(), 0, "Moonshine never looks beyond this process");
         let absent = failure(strict.clone(), false);
         assert!(absent.contains("Install a speech model in AI Hub"), "an empty machine needs an actionable reason: {absent}");
 

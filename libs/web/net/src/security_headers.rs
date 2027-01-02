@@ -13,6 +13,7 @@ use crate::http::values;
 use crate::origin::Origin;
 use crate::url::default_port;
 use crate::Url;
+use makepad_compact_str::CompactStr;
 
 /// A response's declared policy. A missing declaration and an empty allowlist
 /// are distinct: only the former leaves the feature's default in effect.
@@ -59,12 +60,12 @@ impl AllowedOrigin {
         match (self, target) {
             (Self::Any, _) => true,
             (Self::SelfOrigin, _) => origin.same_origin(target),
-            (Self::Scheme(scheme), Origin::Tuple { scheme: s, .. }) => scheme == s,
+            (Self::Scheme(scheme), Origin::Tuple { scheme: s, .. }) => s == scheme,
             (Self::Host { scheme, host, port }, Origin::Tuple { scheme: s, host: h, port: p }) => {
-                if scheme != s { return false; }
+                if s != scheme { return false; }
                 let host_ok = if let Some(suffix) = host.strip_prefix("*.") {
                     h.strip_suffix(suffix).is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
-                } else { host == "*" || host == h };
+                } else { host == "*" || h == host };
                 host_ok && match port {
                     None => default_port(scheme) == Some(*p),
                     Some(PortMatch::Any) => true,
@@ -81,7 +82,7 @@ impl PermissionsPolicy {
 
     /// Parse the combined structured dictionary, ignoring unknown allowlist items.
     /// Resolve `self` against the document at use time, including in an opaque sandbox.
-    pub fn from_headers(headers: &[(String, String)]) -> Self {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)]) -> Self {
         use crate::structured::{dictionary, Item, Member};
         let Some(members) = dictionary(headers, "permissions-policy") else { return Self::default() };
         let mut policy = Self::default();
@@ -144,7 +145,7 @@ impl XFrameOptions {
     /// Per HTML §7.5.3, comma-separated values across all headers are checked;
     /// `DENY` wins outright. Unrecognised values by themselves are ignored,
     /// but mixed with `SAMEORIGIN` they deny embedding.
-    pub fn from_headers(headers: &[(String, String)]) -> Self {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)]) -> Self {
         let mut same_origin = false;
         let mut invalid = false;
         for part in values(headers, "x-frame-options").flat_map(|v| v.split(',')) {
@@ -215,7 +216,7 @@ impl CspFrameAncestors {
     }
 
     /// Parses every `Content-Security-Policy` header on a response for `frame-ancestors`.
-    pub fn from_headers(headers: &[(String, String)]) -> Self {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)]) -> Self {
         let mut directives = Vec::new();
         for policy in values(headers, "content-security-policy").flat_map(|v| v.split(',')) {
             // CSP3 §2.2.1: only the first such directive in each policy applies.
@@ -397,7 +398,7 @@ pub fn check_frame_embedding(
 
 // COOP and COEP take the last field, including an unrecognised value.
 // Parameters after the policy token do not change it.
-fn isolation_policy<'a>(headers: &'a [(String, String)], url: &Url, name: &'static str) -> Option<&'a str> {
+fn isolation_policy<'a>(headers: &'a [(CompactStr, CompactStr)], url: &Url, name: &'static str) -> Option<&'a str> {
     if !is_potentially_trustworthy(url) && url.scheme() != "file" { return None; }
     let field = values(headers, name).next_back()?;
     Some(field.split(';').next()?.trim_end_matches([' ', '\t']))
@@ -416,7 +417,7 @@ pub enum CrossOriginOpenerPolicy {
 impl CrossOriginOpenerPolicy {
     /// Parses `Cross-Origin-Opener-Policy` on a document response.
     /// Non-trustworthy URLs ignore COOP per HTML §7.5.5.
-    pub fn from_headers(headers: &[(String, String)], url: &Url) -> Self {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)], url: &Url) -> Self {
         match isolation_policy(headers, url, "cross-origin-opener-policy") {
             Some("same-origin") => Self::SameOrigin,
             Some("same-origin-allow-popups") => Self::SameOriginAllowPopups,
@@ -437,7 +438,7 @@ pub enum CrossOriginEmbedderPolicy {
 
 impl CrossOriginEmbedderPolicy {
     /// Parses `Cross-Origin-Embedder-Policy` on a document response.
-    pub fn from_headers(headers: &[(String, String)], url: &Url) -> Self {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)], url: &Url) -> Self {
         match isolation_policy(headers, url, "cross-origin-embedder-policy") {
             Some("require-corp") => Self::RequireCorp,
             Some("credentialless") => Self::Credentialless,
@@ -460,7 +461,7 @@ pub enum CrossOriginResourcePolicy {
 
 impl CrossOriginResourcePolicy {
     /// Parses `Cross-Origin-Resource-Policy` from response headers (Fetch §4.9.1).
-    pub fn from_headers(headers: &[(String, String)]) -> Option<Self> {
+    pub fn from_headers(headers: &[(CompactStr, CompactStr)]) -> Option<Self> {
         match values(headers, "cross-origin-resource-policy").next_back()? {
             "same-origin" => Some(Self::SameOrigin),
             "same-site" => Some(Self::SameSite),
@@ -518,22 +519,21 @@ pub fn check_iframe_coep_adherence(
     child_origin: &Origin,
     same_site: bool,
 ) -> bool {
-    // Explicit CORP on the iframe response is enforced even when parent COEP is unsafe-none.
-    if !check_corp(child_corp, parent_coep, RequestMode::Navigate, true, parent_origin, child_origin, same_site) {
-        return false;
-    }
-    match parent_coep {
-        CrossOriginEmbedderPolicy::UnsafeNone => true,
+    // HTML checks a navigation's CORP only for an isolating embedder.
+    // A no-cors subresource still goes through Fetch's ordinary CORP check.
+    let compatible = match parent_coep {
+        CrossOriginEmbedderPolicy::UnsafeNone => return true,
         CrossOriginEmbedderPolicy::RequireCorp => child_coep.is_isolated(),
         CrossOriginEmbedderPolicy::Credentialless => child_coep.is_isolated() || parent_origin.same_origin(child_origin),
-    }
+    };
+    compatible && check_corp(child_corp, parent_coep, RequestMode::Navigate, true, parent_origin, child_origin, same_site)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn hdrs(pairs: &[(&str, &str)]) -> crate::Headers {
         pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
     }
 
@@ -680,6 +680,10 @@ mod tests {
 
         // Explicit CORP: same-origin blocks cross-origin even under COEP: unsafe-none.
         assert!(!check_corp(Some(CrossOriginResourcePolicy::SameOrigin), CrossOriginEmbedderPolicy::UnsafeNone, RequestMode::NoCors, false, &oa, &oother, false));
+        assert!(check_iframe_coep_adherence(CrossOriginEmbedderPolicy::UnsafeNone, CrossOriginEmbedderPolicy::UnsafeNone,
+            Some(CrossOriginResourcePolicy::SameOrigin), &oa, &oother, false));
+        assert!(!check_iframe_coep_adherence(CrossOriginEmbedderPolicy::RequireCorp, CrossOriginEmbedderPolicy::RequireCorp,
+            Some(CrossOriginResourcePolicy::SameOrigin), &oa, &oother, false));
         // Under COEP: require-corp, missing CORP blocks cross-origin no-cors, CORP: cross-origin allows it.
         assert!(!check_corp(None, CrossOriginEmbedderPolicy::RequireCorp, RequestMode::NoCors, false, &oa, &oother, false));
         assert!(check_corp(Some(CrossOriginResourcePolicy::CrossOrigin), CrossOriginEmbedderPolicy::RequireCorp, RequestMode::NoCors, false, &oa, &oother, false));

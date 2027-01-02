@@ -478,6 +478,7 @@ pub(crate) fn close_session(session: u32) {
 #[relax_api::relax_api(loader = "the HAL's accessibility backends wait for an action's answer: JIT code has no use for it")]
 pub fn wait_done(req: u64, timeout: Duration) -> Option<u8> {
     let (done, cv) = completions();
+    crate::may_wait();
     let deadline = Instant::now() + timeout;
     let mut done = lock(done);
     loop {

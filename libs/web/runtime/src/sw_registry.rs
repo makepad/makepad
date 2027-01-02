@@ -12,13 +12,15 @@
 //! wake. Active registrations persist in a small index and immutable per-script files.
 //! Fetch interception runs on a fetch pool thread: an atomic count skips every lock while no
 //! registration is active; else one lock queues the `FetchEvent`, and the pool thread waits for
-//! its answer (10 s deadline).
+//! its answer. A worker that answers nothing does not hold the page: its safe requests go to the
+//! network after `SW_FETCH_DEADLINE / 2`, all together, and later ones at once until it answers
+//! again (`FetchPatience`). A request whose response the worker accepted waits for its body.
 use crate::fetch_worker::{DecodedPayload, FetchJob, WorkerFetchClient};
 use crate::origin_storage::{atomic_write, quote, read_bounded, DebouncedWriter, Reader};
 use crate::structured_wire::WirePayload;
-use crate::sw_thread::{self, SwMailbox, SwSpawn, SwTask};
+use crate::sw_thread::{self, SwCaller, SwMailbox, SwReply, SwSpawn, SwTask, FETCH_EVENT_LIFETIME};
 use crate::{RuntimeConfig, WakeFn};
-use makepad_web_net::{CredentialsMode, FetchMetadata, Origin, RequestDestination, RequestMode, Url};
+use makepad_web_net::{CredentialsMode, FetchMetadata, Headers, Origin, RequestDestination, RequestMode, Url};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,7 +31,7 @@ use std::time::{Duration, Instant};
 
 /// Target resident service worker threads per profile. In-flight events may temporarily exceed it.
 pub const MAX_SW_THREADS: usize = 8;
-/// How long a fetch waits for a service worker's answer.
+/// The longest a fetch waits for a service worker's answer.
 pub const SW_FETCH_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -48,7 +50,7 @@ impl SwState {
 pub struct SwFetchInterceptRequest {
     pub url: Url,
     pub method: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
@@ -58,11 +60,47 @@ pub struct SwFetchInterceptRequest {
 
 pub enum SwFetchInterceptResult {
     /// SW called `event.respondWith(response)`.
-    Responded { status: u16, headers: Vec<(String, String)>, body: Vec<u8>, final_url: Url },
+    Responded { status: u16, headers: Headers, body: Vec<u8>, final_url: Url },
     /// SW did not call `respondWith` (or had no fetch listener) — fall back to network.
     Fallthrough,
     /// SW called `respondWith(rejectedPromise)` -> network error!
     NetworkError(String),
+}
+
+/// How long the fetches queued to one version wait for it. It is the version's, not a request's:
+/// requests queued to a stuck worker one after the other all stop waiting together.
+struct FetchPatience {
+    /// Requests the version has decided nothing about.
+    waiting: usize,
+    /// When the version last answered any request, or was asked the first of those waiting.
+    heard: Instant,
+    /// It let a request down and has answered none since: one request at a time tries it, briefly.
+    silent: bool,
+}
+
+impl FetchPatience {
+    fn new() -> Self { Self { waiting: 0, heard: Instant::now(), silent: false } }
+
+    /// Whether a request waits for the version at all, counting it if so. A silent version only
+    /// gets requests that can be sent again.
+    fn ask(&mut self, now: Instant, safe: bool) -> bool {
+        if self.silent && (self.waiting != 0 || !safe) { return false; }
+        if self.waiting == 0 { self.heard = now; }
+        self.waiting += 1;
+        true
+    }
+
+    /// When a safe request asked at `asked` stops waiting.
+    fn deadline(&self, asked: Instant, timeout: Duration) -> Instant {
+        (asked + timeout).min(self.quiet_until(timeout))
+    }
+
+    /// When a version that still answers nothing counts as silent.
+    fn quiet_until(&self, timeout: Duration) -> Instant {
+        self.heard + if self.silent { timeout / 10 } else { timeout / 2 }
+    }
+
+    fn answered(&mut self, now: Instant) { (self.heard, self.silent) = (now, false); }
 }
 
 pub trait ServiceWorkerFetchHook: Send + Sync {
@@ -160,7 +198,7 @@ pub(crate) fn intercept_job(job: &FetchJob, meta: &FetchMetadata, config: &Runti
         SwFetchInterceptResult::Fallthrough => Ok(None),
         SwFetchInterceptResult::NetworkError(e) => Err(e),
         SwFetchInterceptResult::Responded { status, headers, body, final_url } => {
-            let content_type = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
+            let content_type = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_string());
             Ok(Some(DecodedPayload::Bytes { bytes: body, headers, content_type, final_url, status, status_text: None, redirected: false, manual_redirect: false, same_origin_chain: true }))
         }
     }
@@ -169,6 +207,7 @@ pub(crate) fn intercept_job(job: &FetchJob, meta: &FetchMetadata, config: &Runti
 /// One version of a registration's worker; `thread` while it runs (not asleep).
 pub(crate) struct Ver {
     id: u64, script_url: Url, source: Arc<str>, state: SwState, thread: Option<Arc<SwMailbox>>, skip_waiting: bool, last_used: Instant,
+    patience: FetchPatience,
 }
 
 pub(crate) struct Reg {
@@ -334,16 +373,60 @@ impl RegShared {
         };
         let Some(ver) = reg.filter(|r| r.origin.same_origin(origin)).and_then(|r| r.active.as_ref()).map(|v| v.id)
             else { return SwFetchInterceptResult::Fallthrough };
+        // The worker may already have sent the request on. Only a safe one can be sent again.
+        let safe = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let asked = Instant::now();
         let Some(mailbox) = self.ensure_thread(&mut st, ver) else { return SwFetchInterceptResult::Fallthrough };
-        let (tx, rx) = channel();
-        mailbox.tasks.push(SwTask::Fetch(req, tx));
+        let Some((_, v)) = Self::find_ver(&mut st, ver) else { return SwFetchInterceptResult::Fallthrough };
+        if !v.patience.ask(asked, safe) { return SwFetchInterceptResult::Fallthrough; }
+        let mut deadline = if safe { v.patience.deadline(asked, timeout) } else { asked + timeout };
+        let (reply, rx) = channel();
+        let waiting = Arc::new(());
+        mailbox.tasks.push(SwTask::Fetch(req, SwCaller { reply, waits: Arc::downgrade(&waiting) }));
         drop(st);
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => SwFetchInterceptResult::NetworkError("The service worker did not answer in time".into()),
-            // The worker stopped without answering (evicted, terminated): the network answers.
-            Err(RecvTimeoutError::Disconnected) => SwFetchInterceptResult::Fallthrough,
+        let mut accepted = false;
+        loop {
+            let reply = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let (now, mut st) = (Instant::now(), self.lock());
+            let mut patience = Self::find_ver(&mut st, ver).map(|(_, v)| &mut v.patience);
+            let timed_out = matches!(reply, Err(RecvTimeoutError::Timeout));
+            let result = match reply {
+                Ok(SwReply::Settled(result)) => result,
+                Ok(SwReply::Accepted) => {
+                    // The worker has decided: this request no longer tells whether it is stuck.
+                    if let Some(p) = patience.filter(|_| !accepted) { p.waiting -= 1; }
+                    (accepted, deadline) = (true, now + FETCH_EVENT_LIFETIME);
+                    continue;
+                }
+                Err(_) if accepted => SwFetchInterceptResult::NetworkError("The service worker did not finish its response".into()),
+                Err(RecvTimeoutError::Timeout) if safe => {
+                    if let Some(p) = &mut patience {
+                        // It may have answered others meanwhile.
+                        deadline = p.deadline(asked, timeout);
+                        if deadline > now { continue; }
+                        p.silent |= now >= p.quiet_until(timeout);
+                    }
+                    SwFetchInterceptResult::Fallthrough
+                }
+                // The worker stopped without answering (unregistered, replaced): the network answers.
+                Err(RecvTimeoutError::Disconnected) if safe => SwFetchInterceptResult::Fallthrough,
+                Err(RecvTimeoutError::Disconnected) => SwFetchInterceptResult::NetworkError("The service worker stopped without answering".into()),
+                Err(RecvTimeoutError::Timeout) => SwFetchInterceptResult::NetworkError("The service worker did not answer in time".into()),
+            };
+            if let Some(p) = patience.filter(|_| !accepted) { p.waiting -= 1; }
+            drop(st);
+            if timed_out {
+                // Take back what the worker has not begun, so that a stuck one's queue does not grow.
+                drop(waiting);
+                mailbox.tasks.retain(SwTask::wanted);
+            }
+            return result;
         }
+    }
+
+    /// Version `ver` decided about a fetch, perhaps one nobody waits for any more.
+    pub(crate) fn fetch_answered(&self, ver: u64) {
+        if let Some((_, v)) = Self::find_ver(&mut self.lock(), ver) { v.patience.answered(Instant::now()); }
     }
 
     pub(crate) fn add_client(&self, id: [u8; 16], url: &Url, wake: Option<WakeFn>, spawner: WorkerFetchClient) -> String {
@@ -484,7 +567,7 @@ impl RegShared {
             st.regs.len() - 1
         });
         let ver = Ver { id: ver_id, script_url: script_url.clone(), source, state: SwState::Installing, thread: Some(mailbox),
-            skip_waiting: false, last_used: Instant::now() };
+            skip_waiting: false, last_used: Instant::now(), patience: FetchPatience::new() };
         if let Some(mut old) = st.regs[i].installing.replace(ver) { retire(&mut old); }
         let (reg, origin) = (st.regs[i].id, st.regs[i].origin.clone());
         Self::notify(&mut st, &job.1, ClientNote::Job { job: job.0, result: Ok(reg) });
@@ -656,7 +739,7 @@ impl RegShared {
                 if let Some(source) = source.filter(|_| scope.origin().same_origin(&script_url.origin())) {
                     st.next_id += 2;
                     let ver = Ver { id: st.next_id, script_url, source: source.into(), state: SwState::Activated, thread: None,
-                        skip_waiting: false, last_used: Instant::now() };
+                        skip_waiting: false, last_used: Instant::now(), patience: FetchPatience::new() };
                     st.regs.push(Reg { id: st.next_id - 1, origin: scope.origin(), scope, installing: None, waiting: None, active: Some(ver) });
                 }
                 if r.token(']') { break; }
@@ -715,6 +798,84 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A version nothing answers for: its thread is only a mailbox. One stuck worker costs the
+    /// requests waiting for it half a deadline in all, not each its own, and those after it nothing.
+    #[test]
+    fn a_silent_worker_gives_its_requests_to_the_network_and_gets_them_back_once_it_answers() {
+        const TIMEOUT: Duration = Duration::from_millis(600);
+        let url = Url::parse("https://a.test/").unwrap();
+        let registry = ServiceWorkerRegistry::memory();
+        let mailbox = Arc::new(SwMailbox::default());
+        registry.shared.lock().regs.push(Reg { id: 1, origin: url.origin(), scope: url.clone(), installing: None, waiting: None, active: Some(Ver {
+            id: 2, script_url: url.clone(), source: "".into(), state: SwState::Activated, thread: Some(mailbox.clone()), skip_waiting: false,
+            last_used: Instant::now(), patience: FetchPatience::new() }) });
+        let ask = |method: &str| {
+            let start = Instant::now();
+            let req = SwFetchInterceptRequest { url: url.clone(), method: method.into(), headers: Vec::new(), body: vec![], mode: RequestMode::Navigate,
+                credentials: CredentialsMode::Include, destination: RequestDestination::Document, client_id: String::new() };
+            (registry.intercept(&url.origin(), req, TIMEOUT), start.elapsed())
+        };
+        let next_caller = || loop {
+            match mailbox.tasks.pop() {
+                Some(SwTask::Fetch(_, caller)) => break caller,
+                Some(_) => panic!("expected a fetch"),
+                None => std::thread::yield_now(),
+            }
+        };
+        let network = |(result, took): (SwFetchInterceptResult, Duration)| {
+            assert!(matches!(result, SwFetchInterceptResult::Fallthrough));
+            took
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| network(ask("GET")));
+            std::thread::sleep(TIMEOUT / 4);
+            let later: Vec<_> = (0..4).map(|_| s.spawn(|| network(ask("GET")))).collect();
+            assert!(first.join().unwrap() >= TIMEOUT / 2);
+            for request in later { assert!(request.join().unwrap() < TIMEOUT / 2, "they stop waiting with the first"); }
+        });
+        // One request at a time tries the worker, briefly; one that cannot be sent twice never does.
+        assert!(network(ask("POST")) < TIMEOUT / 2);
+        for _ in 0..3 { assert!(network(ask("GET")) < TIMEOUT / 2); }
+        assert!(mailbox.tasks.is_empty(), "a request that stopped waiting leaves nothing queued");
+        // It answers, if late: requests wait for it again.
+        registry.shared.fetch_answered(2);
+        std::thread::scope(|s| {
+            let request = s.spawn(|| ask("POST").0);
+            next_caller().reply.send(SwReply::Settled(SwFetchInterceptResult::NetworkError("rejected".into()))).unwrap();
+            assert!(matches!(request.join().unwrap(), SwFetchInterceptResult::NetworkError(_)), "a rejected respondWith() stays an error");
+        });
+        // A request the worker may have sent on is never sent again, whether it is stuck or gone.
+        assert!(matches!(ask("POST").0, SwFetchInterceptResult::NetworkError(_)));
+        for (method, resent) in [("POST", false), ("GET", true)] {
+            std::thread::scope(|s| {
+                let request = s.spawn(|| ask(method).0);
+                drop(next_caller());
+                assert_eq!(matches!(request.join().unwrap(), SwFetchInterceptResult::Fallthrough), resent, "{method}");
+            });
+        }
+        // Once the worker accepted a response, the network never replaces it, however slow its body.
+        for finishes in [true, false] {
+            std::thread::scope(|s| {
+                let request = s.spawn(|| ask("GET").0);
+                let caller = next_caller();
+                caller.reply.send(SwReply::Accepted).unwrap();
+                std::thread::sleep(TIMEOUT * 5 / 4);
+                assert!(!request.is_finished());
+                if finishes {
+                    let answer = SwFetchInterceptResult::Responded { status: 200, headers: Vec::new(), body: b"slow".to_vec(), final_url: url.clone() };
+                    caller.reply.send(SwReply::Settled(answer)).unwrap();
+                }
+                drop(caller);
+                match request.join().unwrap() {
+                    SwFetchInterceptResult::Responded { body, .. } => assert!(finishes && body == b"slow"),
+                    SwFetchInterceptResult::NetworkError(_) => assert!(!finishes),
+                    SwFetchInterceptResult::Fallthrough => panic!("the network replaced an accepted response"),
+                }
+            });
+        }
+        assert_eq!(registry.shared.lock().regs[0].active.as_ref().unwrap().patience.waiting, 0);
+    }
 
     #[test]
     fn registry_loads_before_first_fetch_and_drains_unregister_on_shutdown() {

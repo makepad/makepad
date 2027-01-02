@@ -5,7 +5,7 @@
 use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
 use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "https://app.example";
@@ -14,11 +14,16 @@ const ORIGIN: &str = "https://app.example";
 struct Recording {
     mock: MockTransport,
     paths: Arc<Mutex<Vec<String>>>,
+    /// Requests of `/together` are answered once this many wait at once.
+    together: Barrier,
 }
+
+const TOGETHER: usize = 8;
 
 impl NetTransport for Recording {
     fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
         self.paths.lock().unwrap().push(req.url.path().to_string());
+        if req.url.path() == "/together" { self.together.wait(); }
         self.mock.round_trip(req, limits)
     }
 }
@@ -30,13 +35,13 @@ fn open_page(url: &str, routes: &[(&str, &str, &[(&str, &str)], &str)]) -> (Page
     let html: &[(&str, &str, &[(&str, &str)], &str)] = &[(url, "text/html", &[], "<!doctype html><body></body>")];
     for (path, mime, extra, body) in html.iter().chain(routes) {
         let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
-        response.headers = vec![("content-type".into(), mime.to_string())];
-        response.headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        response.headers = vec![("content-type".into(), (*mime).into())];
+        response.headers.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
         let url = if path.starts_with('/') { format!("{ORIGIN}{path}") } else { path.to_string() };
         mock.insert("GET", &Url::parse(&url).unwrap(), response);
     }
     let paths = Arc::new(Mutex::new(Vec::new()));
-    let transport = Recording { mock, paths: paths.clone() };
+    let transport = Recording { mock, paths: paths.clone(), together: Barrier::new(TOGETHER) };
     let mut page = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), transport);
     page.handle_command(PageCommand::Navigate { url: url.into() }, &mut FixedTextMeasurer);
     page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(5));
@@ -228,6 +233,33 @@ const WIDE_SW: &str = r#"
     self.addEventListener('activate', e => e.waitUntil(clients.claim()));
     self.addEventListener('fetch', e => { if (e.request.url.endsWith('/made')) e.respondWith(new Response('from-sw')); });
 "#;
+
+/// A worker that proxies every load asks for them all at once, and one load it never answers
+/// holds up no other.
+#[test]
+fn service_worker_proxies_loads_at_once_beside_one_it_never_answers() {
+    let loads: Vec<_> = (0..TOGETHER).map(|i| format!("/together?{i}")).collect();
+    let mut routes: Vec<(&str, &str, &[(&str, &str)], &str)> = loads.iter().map(|path| (&**path, "text/plain", &[][..], "net")).collect();
+    routes.extend([
+        ("/sw.js", "text/javascript", &[][..], r#"
+            self.addEventListener('install', () => self.skipWaiting());
+            self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+            self.addEventListener('fetch', e => e.respondWith(e.request.url.endsWith('/never') ? new Promise(() => {}) : fetch(e.request)));
+        "#),
+        ("/never", "text/plain", &[][..], "net"),
+    ]);
+    let (mut page, paths) = open_page(&format!("{ORIGIN}/"), &routes);
+    let log = run_log(&mut page, &format!(r#"
+        const sw = navigator.serviceWorker;
+        await sw.register('/sw.js');
+        if (!sw.controller) await new Promise(r => sw.addEventListener('controllerchange', r, {{ once: true }}));
+        fetch('/never').catch(() => 0);
+        const all = await Promise.all(Array.from({{ length: {TOGETHER} }}, (_, i) => fetch('/together?' + i).then(r => r.text())));
+        log.push(all.join());
+    "#));
+    assert_eq!(log, [vec!["net"; TOGETHER].join(",")]);
+    assert_eq!((hits(&paths, "/together"), hits(&paths, "/never")), (TOGETHER, 0), "each load went through the worker once");
+}
 
 #[test]
 fn service_worker_scope_security_and_fallthrough() {

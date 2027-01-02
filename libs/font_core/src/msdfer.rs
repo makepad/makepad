@@ -18,8 +18,15 @@ const COLOR_WHITE: u8 = CHANNEL_R | CHANNEL_G | CHANNEL_B;
 
 const EDGE_COLORS: [u8; 3] = [COLOR_CYAN, COLOR_MAGENTA, COLOR_YELLOW];
 
-const QUADRATIC_FLATTEN_STEPS: usize = 64;
-const CUBIC_FLATTEN_STEPS: usize = 96;
+/// How far, in pixels, a flattened curve may lie from the curve itself: under a third of the
+/// encoded distance's step at the default radius.
+const FLATTEN_TOLERANCE: f32 = 0.01;
+const MAX_QUADRATIC_STEPS: f32 = 64.0;
+const MAX_CUBIC_STEPS: f32 = 96.0;
+
+/// The nearest segment of each colour channel, then of the whole shape.
+const SELECTORS: usize = 4;
+const NEAREST: usize = 3;
 
 pub struct Msdfer {
     settings: Settings,
@@ -51,112 +58,62 @@ impl Msdfer {
         let mut shape = Shape::from_outline(outline);
         color_shape_edges(&mut shape, self.settings.corner_angle_threshold);
         let transform = outline.rasterize_transform(dpxs_per_em);
-        let segments = flatten_shape(&shape, transform, inner_size.height);
+        let edges = flatten_shape(&shape, transform, inner_size.height);
+        let encode = |distance| encode_sdf_distance(distance, self.settings.radius, self.settings.cutoff).to_bits();
 
+        // One pixel over, a distance changes by a pixel at most: what the neighbour found bounds
+        // the search, so only the edges near a pixel are looked at.
+        let mut row_reach = [f32::INFINITY; SELECTORS];
         for y in 0..output_size.height {
+            let mut reach = row_reach;
             for x in 0..output_size.width {
                 let point = Point::new(
                     x as f32 - self.settings.padding as f32 + 0.5,
                     y as f32 - self.settings.padding as f32 + 0.5,
                 );
-                let mut selector_r = ChannelSelector::default();
-                let mut selector_g = ChannelSelector::default();
-                let mut selector_b = ChannelSelector::default();
-                let mut min_distance = SignedDistance::inf();
-
-                for (segment_index, segment) in segments.iter().enumerate() {
-                    let (distance, param) = segment.signed_distance(point);
-                    if distance_is_better(distance, min_distance) {
-                        min_distance = distance;
-                    }
-                    if segment.color & CHANNEL_R != 0
-                        && distance_is_better(distance, selector_r.min_distance)
-                    {
-                        selector_r.min_distance = distance;
-                        selector_r.near_segment_index = Some(segment_index);
-                        selector_r.near_param = param;
-                    }
-                    if segment.color & CHANNEL_G != 0
-                        && distance_is_better(distance, selector_g.min_distance)
-                    {
-                        selector_g.min_distance = distance;
-                        selector_g.near_segment_index = Some(segment_index);
-                        selector_g.near_param = param;
-                    }
-                    if segment.color & CHANNEL_B != 0
-                        && distance_is_better(distance, selector_b.min_distance)
-                    {
-                        selector_b.min_distance = distance;
-                        selector_b.near_segment_index = Some(segment_index);
-                        selector_b.near_param = param;
-                    }
+                let nearest = nearest_segments(&edges, point, reach);
+                reach = nearest.map(|found| found.distance_sq.sqrt() + 1.001);
+                if x == 0 {
+                    row_reach = reach;
                 }
-
-                if !min_distance.distance.is_finite() {
+                let Some(min_distance) = nearest[NEAREST].distance() else {
                     output[Point::new(x, y)] = Bgra::new(0, 0, 0, 255);
                     continue;
-                }
-
-                if let Some(segment_index) = selector_r.near_segment_index {
-                    segments[segment_index].distance_to_pseudo_distance(
-                        &mut selector_r.min_distance,
-                        point,
-                        selector_r.near_param,
-                    );
-                }
-                if let Some(segment_index) = selector_g.near_segment_index {
-                    segments[segment_index].distance_to_pseudo_distance(
-                        &mut selector_g.min_distance,
-                        point,
-                        selector_g.near_param,
-                    );
-                }
-                if let Some(segment_index) = selector_b.near_segment_index {
-                    segments[segment_index].distance_to_pseudo_distance(
-                        &mut selector_b.min_distance,
-                        point,
-                        selector_b.near_param,
-                    );
-                }
-
-                if !selector_r.min_distance.distance.is_finite() {
-                    selector_r.min_distance = min_distance;
-                }
-                if !selector_g.min_distance.distance.is_finite() {
-                    selector_g.min_distance = min_distance;
-                }
-                if !selector_b.min_distance.distance.is_finite() {
-                    selector_b.min_distance = min_distance;
-                }
-
-                let r = encode_sdf_distance(
-                    selector_r.min_distance.distance,
-                    self.settings.radius,
-                    self.settings.cutoff,
-                )
-                .to_bits();
-                let g = encode_sdf_distance(
-                    selector_g.min_distance.distance,
-                    self.settings.radius,
-                    self.settings.cutoff,
-                )
-                .to_bits();
-                let b = encode_sdf_distance(
-                    selector_b.min_distance.distance,
-                    self.settings.radius,
-                    self.settings.cutoff,
-                )
-                .to_bits();
-                let a = encode_sdf_distance(
-                    min_distance.distance,
-                    self.settings.radius,
-                    self.settings.cutoff,
-                )
-                .to_bits();
-                output[Point::new(x, y)] = Bgra::new(b, g, r, a);
+                };
+                let channel = |index: usize| encode(nearest[index].pseudo_distance().unwrap_or(min_distance));
+                output[Point::new(x, y)] = Bgra::new(channel(2), channel(1), channel(0), encode(min_distance));
             }
         }
     }
+}
+
+/// The nearest segment of each selector, looking no further than `reach` for it.
+fn nearest_segments(edges: &[FlatEdge], point: Point<f32>, reach: [f32; SELECTORS]) -> [Nearest; SELECTORS] {
+    let mut nearest = [Nearest::NONE; SELECTORS];
+    let mut limit = reach.map(|reach| reach * reach);
+    for edge in edges {
+        // (the whole shape's limit is never above a channel's)
+        let mut edge_limit = 0.0f32;
+        for (channel, limit) in limit[..NEAREST].iter().enumerate() {
+            if edge.color & (1 << channel) != 0 {
+                edge_limit = edge_limit.max(*limit);
+            }
+        }
+        if edge.bounds.distance_sq(point) > edge_limit {
+            continue;
+        }
+        let selected = edge.color | 1 << NEAREST;
+        for segment in &edge.segments {
+            let candidate = segment.nearest(point);
+            for index in 0..SELECTORS {
+                if selected & (1 << index) != 0 && candidate.is_better(&nearest[index]) {
+                    nearest[index] = candidate;
+                    limit[index] = limit[index].min(candidate.distance_sq);
+                }
+            }
+        }
+    }
+    nearest
 }
 
 impl fmt::Debug for Msdfer {
@@ -336,69 +293,67 @@ fn is_valid_coloring(colors: &[u8], corners: &[bool]) -> bool {
     true
 }
 
-fn flatten_shape(
-    shape: &Shape,
-    transform: Transform<f32>,
-    inner_height: usize,
-) -> Vec<FlatSegment> {
-    let mut segments = Vec::new();
-    for contour in &shape.contours {
-        for edge in &contour.edges {
-            flatten_edge(*edge, transform, inner_height, &mut segments);
-        }
-    }
-    segments
+fn flatten_shape(shape: &Shape, transform: Transform<f32>, inner_height: usize) -> Vec<FlatEdge> {
+    shape
+        .contours
+        .iter()
+        .flat_map(|contour| &contour.edges)
+        .filter_map(|edge| flatten_edge(*edge, transform, inner_height))
+        .collect()
 }
 
-fn flatten_edge(
-    edge: Edge,
-    transform: Transform<f32>,
-    inner_height: usize,
-    segments: &mut Vec<FlatSegment>,
-) {
+/// The steps that keep a curve within `FLATTEN_TOLERANCE`: the error of `n` equal steps is an
+/// eighth of the second derivative over `n` squared.
+fn curve_steps(second_derivative: f32, max: f32) -> usize {
+    (second_derivative / (8.0 * FLATTEN_TOLERANCE)).sqrt().ceil().clamp(1.0, max) as usize
+}
+
+fn second_difference(p0: Point<f32>, p1: Point<f32>, p2: Point<f32>) -> f32 {
+    Vec2 { x: p0.x - 2.0 * p1.x + p2.x, y: p0.y - 2.0 * p1.y + p2.y }.length()
+}
+
+/// None for an edge without length.
+fn flatten_edge(edge: Edge, transform: Transform<f32>, inner_height: usize) -> Option<FlatEdge> {
+    let map = |p| transform_point_to_image(p, transform, inner_height);
+    let mut segments = Vec::new();
     match edge.segment {
-        EdgeSegment::Linear { p0, p1 } => {
-            push_flat_segment(
-                transform_point_to_image(p0, transform, inner_height),
-                transform_point_to_image(p1, transform, inner_height),
-                edge.color,
-                segments,
-            );
-        }
+        EdgeSegment::Linear { p0, p1 } => push_flat_segment(map(p0), map(p1), &mut segments),
         EdgeSegment::Quadratic { p0, p1, p2 } => {
-            let mut prev = transform_point_to_image(p0, transform, inner_height);
-            for step in 1..=QUADRATIC_FLATTEN_STEPS {
-                let t = step as f32 / QUADRATIC_FLATTEN_STEPS as f32;
-                let next = transform_point_to_image(
-                    quadratic_point(p0, p1, p2, t),
-                    transform,
-                    inner_height,
-                );
-                push_flat_segment(prev, next, edge.color, segments);
-                prev = next;
-            }
+            let (p0, p1, p2) = (map(p0), map(p1), map(p2));
+            let steps = curve_steps(2.0 * second_difference(p0, p1, p2), MAX_QUADRATIC_STEPS);
+            flatten_curve(p0, p2, steps, |t| quadratic_point(p0, p1, p2, t), &mut segments);
         }
         EdgeSegment::Cubic { p0, p1, p2, p3 } => {
-            let mut prev = transform_point_to_image(p0, transform, inner_height);
-            for step in 1..=CUBIC_FLATTEN_STEPS {
-                let t = step as f32 / CUBIC_FLATTEN_STEPS as f32;
-                let next = transform_point_to_image(
-                    cubic_point(p0, p1, p2, p3, t),
-                    transform,
-                    inner_height,
-                );
-                push_flat_segment(prev, next, edge.color, segments);
-                prev = next;
-            }
+            let (p0, p1, p2, p3) = (map(p0), map(p1), map(p2), map(p3));
+            let bend = second_difference(p0, p1, p2).max(second_difference(p1, p2, p3));
+            let steps = curve_steps(6.0 * bend, MAX_CUBIC_STEPS);
+            flatten_curve(p0, p3, steps, |t| cubic_point(p0, p1, p2, p3, t), &mut segments);
         }
+    }
+    segments.first_mut()?.starts_edge = true;
+    segments.last_mut()?.ends_edge = true;
+    let bounds = segments.iter().fold(Bounds::EMPTY, |bounds, segment| bounds.with(segment.p0).with(segment.p1));
+    Some(FlatEdge { color: edge.color, bounds, segments })
+}
+
+/// The curve's own end points, not computed ones: a corner's two edges meet in the same point.
+fn flatten_curve(start: Point<f32>, end: Point<f32>, steps: usize, at: impl Fn(f32) -> Point<f32>, segments: &mut Vec<FlatSegment>) {
+    let mut prev = start;
+    for step in 1..=steps {
+        let next = if step == steps { end } else { at(step as f32 / steps as f32) };
+        push_flat_segment(prev, next, segments);
+        prev = next;
     }
 }
 
-fn push_flat_segment(p0: Point<f32>, p1: Point<f32>, color: u8, segments: &mut Vec<FlatSegment>) {
+fn push_flat_segment(p0: Point<f32>, p1: Point<f32>, segments: &mut Vec<FlatSegment>) {
     if is_point_almost_equal(p0, p1) {
         return;
     }
-    segments.push(FlatSegment { p0, p1, color });
+    let along = Vec2::from_points(p0, p1);
+    let length = along.length();
+    let direction = Vec2 { x: along.x / length, y: along.y / length };
+    segments.push(FlatSegment { p0, p1, direction, length, starts_edge: false, ends_edge: false });
 }
 
 fn transform_point_to_image(
@@ -551,168 +506,109 @@ enum EdgeSegment {
     },
 }
 
+/// An axis-aligned box in image pixels.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    min: Point<f32>,
+    max: Point<f32>,
+}
+
+impl Bounds {
+    const EMPTY: Self = Self {
+        min: Point::new(f32::INFINITY, f32::INFINITY),
+        max: Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY),
+    };
+
+    fn with(self, p: Point<f32>) -> Self {
+        Self {
+            min: Point::new(self.min.x.min(p.x), self.min.y.min(p.y)),
+            max: Point::new(self.max.x.max(p.x), self.max.y.max(p.y)),
+        }
+    }
+
+    /// No point inside is nearer than this; zero within the box.
+    fn distance_sq(&self, p: Point<f32>) -> f32 {
+        let x = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
+        let y = (self.min.y - p.y).max(p.y - self.max.y).max(0.0);
+        x * x + y * y
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FlatEdge {
+    color: u8,
+    bounds: Bounds,
+    segments: Vec<FlatSegment>,
+}
+
+/// One line of a flattened edge, with what every pixel needs of it.
 #[derive(Clone, Copy, Debug)]
 struct FlatSegment {
     p0: Point<f32>,
     p1: Point<f32>,
-    color: u8,
+    /// From `p0` to `p1`, of length one.
+    direction: Vec2,
+    length: f32,
+    /// Its `p0` is the edge's start, its `p1` the edge's end: past those the edge's line goes on
+    /// in the colour channels. A joint within a curve is no such end.
+    starts_edge: bool,
+    ends_edge: bool,
 }
 
 impl FlatSegment {
-    fn signed_distance(self, point: Point<f32>) -> (SignedDistance, f32) {
-        let segment = Vec2::from_points(self.p0, self.p1);
-        let segment_len_sq = segment.dot(segment);
-        if segment_len_sq <= 0.000_000_1 {
-            return (SignedDistance::inf(), 0.0);
-        }
-
-        let aq = Vec2::from_points(self.p0, point);
-        let bq = Vec2::from_points(self.p1, point);
-        let param = aq.dot(segment) / segment_len_sq;
-        let endpoint = if param > 0.5 { bq } else { aq };
-        let endpoint_distance = endpoint.length();
-        if param > 0.0 && param < 1.0 {
-            let ortho_distance = segment.orthonormal(false).dot(aq);
-            if ortho_distance.abs() < endpoint_distance {
-                return (SignedDistance::new(ortho_distance, 0.0), param);
-            }
-        }
-        if endpoint_distance <= 0.000_000_1 {
-            return (SignedDistance::new(0.0, 0.0), param);
-        }
-        let distance = non_zero_sign(aq.cross(segment)) * endpoint_distance;
-        let endpoint_alignment = segment
-            .normalized()
-            .dot(endpoint.normalized())
-            .abs()
-            .clamp(0.0, 1.0);
-        (SignedDistance::new(distance, endpoint_alignment), param)
+    fn nearest(&self, point: Point<f32>) -> Nearest {
+        let from_start = Vec2::from_points(self.p0, point);
+        let from_end = Vec2::from_points(self.p1, point);
+        let (start_sq, end_sq) = (from_start.dot(from_start), from_end.dot(from_end));
+        let along = from_start.dot(self.direction);
+        let side = from_start.cross(self.direction);
+        // Past an end the distance is to the end point itself, so the two segments that share it
+        // find exactly the same distance and `overshoot` decides between them. Beside the segment
+        // rounding must not take the distance above an end's: at a sharp corner the segment on the
+        // other side would win, and its line has the point on the wrong side.
+        let (distance_sq, overshoot, on_line) = if along <= 0.0 {
+            (start_sq, -along, self.starts_edge)
+        } else if along >= self.length {
+            (end_sq, from_end.dot(self.direction).abs(), self.ends_edge)
+        } else {
+            ((side * side).min(start_sq).min(end_sq), 0.0, true)
+        };
+        Nearest { distance_sq, overshoot, side, on_line }
     }
 }
 
+/// A point's nearest place on a segment.
 #[derive(Clone, Copy, Debug)]
-struct SignedDistance {
-    distance: f32,
-    dot: f32,
+struct Nearest {
+    distance_sq: f32,
+    /// How far along its line the point lies past the segment's end; zero beside the segment.
+    overshoot: f32,
+    /// The signed distance to the segment's line.
+    side: f32,
+    /// A colour channel measures to the segment's line here, not to its end point.
+    on_line: bool,
 }
 
-impl SignedDistance {
-    fn new(distance: f32, dot: f32) -> Self {
-        Self { distance, dot }
+impl Nearest {
+    const NONE: Self = Self { distance_sq: f32::INFINITY, overshoot: 0.0, side: 0.0, on_line: false };
+
+    /// Nearer, or as near and more beside its segment.
+    fn is_better(&self, current: &Self) -> bool {
+        self.distance_sq < current.distance_sq
+            || (self.distance_sq == current.distance_sq && self.overshoot < current.overshoot)
     }
 
-    fn inf() -> Self {
-        Self {
-            distance: f32::INFINITY,
-            dot: 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ChannelSelector {
-    min_distance: SignedDistance,
-    near_segment_index: Option<usize>,
-    near_param: f32,
-}
-
-impl Default for ChannelSelector {
-    fn default() -> Self {
-        Self {
-            min_distance: SignedDistance::inf(),
-            near_segment_index: None,
-            near_param: 0.0,
-        }
-    }
-}
-
-fn distance_is_better(candidate: SignedDistance, current: SignedDistance) -> bool {
-    if !candidate.distance.is_finite() {
-        return false;
-    }
-    if !current.distance.is_finite() {
-        return true;
-    }
-    let candidate_abs = candidate.distance.abs();
-    let current_abs = current.distance.abs();
-    if candidate_abs < current_abs {
-        true
-    } else if candidate_abs > current_abs {
-        false
-    } else {
-        candidate.dot < current.dot
-    }
-}
-
-fn non_zero_sign(value: f32) -> f32 {
-    if value < 0.0 {
-        -1.0
-    } else {
-        1.0
-    }
-}
-
-fn pseudo_distance_from_cross(point_vec: Vec2, segment_vec: Vec2) -> f32 {
-    let segment_len = segment_vec.length();
-    if segment_len <= 0.000_000_1 {
-        f32::INFINITY
-    } else {
-        point_vec.cross(segment_vec).abs() / segment_len
-    }
-}
-
-fn signed_pseudo_distance(point_vec: Vec2, segment_vec: Vec2) -> f32 {
-    non_zero_sign(point_vec.cross(segment_vec)) * pseudo_distance_from_cross(point_vec, segment_vec)
-}
-
-impl FlatSegment {
-    fn signed_pseudo_distance_at_start(self, point: Point<f32>) -> f32 {
-        let aq = Vec2::from_points(self.p0, point);
-        let segment = Vec2::from_points(self.p0, self.p1);
-        signed_pseudo_distance(aq, segment)
+    /// The signed distance; None when there is no segment.
+    fn distance(&self) -> Option<f32> {
+        self.distance_sq.is_finite().then(|| {
+            let distance = self.distance_sq.sqrt();
+            if self.side < 0.0 { -distance } else { distance }
+        })
     }
 
-    fn signed_pseudo_distance_at_end(self, point: Point<f32>) -> f32 {
-        let bq = Vec2::from_points(self.p1, point);
-        let segment = Vec2::from_points(self.p0, self.p1);
-        signed_pseudo_distance(bq, segment)
-    }
-}
-
-impl FlatSegment {
-    fn distance_to_pseudo_distance(
-        self,
-        distance: &mut SignedDistance,
-        point: Point<f32>,
-        param: f32,
-    ) {
-        let segment = Vec2::from_points(self.p0, self.p1);
-        let segment_len_sq = segment.dot(segment);
-        if segment_len_sq <= 0.000_000_1 {
-            return;
-        }
-
-        if param < 0.0 {
-            let aq = Vec2::from_points(self.p0, point);
-            let ts = aq.dot(segment) / segment_len_sq;
-            if ts < 0.0 {
-                let pseudo_distance = self.signed_pseudo_distance_at_start(point);
-                if pseudo_distance.abs() <= distance.distance.abs() {
-                    distance.distance = pseudo_distance;
-                    distance.dot = 0.0;
-                }
-            }
-        } else if param > 1.0 {
-            let bq = Vec2::from_points(self.p1, point);
-            let ts = bq.dot(segment) / segment_len_sq;
-            if ts > 0.0 {
-                let pseudo_distance = self.signed_pseudo_distance_at_end(point);
-                if pseudo_distance.abs() <= distance.distance.abs() {
-                    distance.distance = pseudo_distance;
-                    distance.dot = 0.0;
-                }
-            }
-        }
+    /// The distance a colour channel stores: past an edge's end, to the line that goes on there.
+    fn pseudo_distance(&self) -> Option<f32> {
+        if self.on_line { Some(self.side) } else { self.distance() }
     }
 }
 
@@ -747,25 +643,6 @@ impl Vec2 {
         }
     }
 
-    fn orthonormal(self, polarity: bool) -> Self {
-        let length = self.length();
-        if length <= 0.000_000_1 {
-            return Self::default();
-        }
-        let inv_length = length.recip();
-        if polarity {
-            Self {
-                x: -self.y * inv_length,
-                y: self.x * inv_length,
-            }
-        } else {
-            Self {
-                x: self.y * inv_length,
-                y: -self.x * inv_length,
-            }
-        }
-    }
-
     fn dot(self, other: Self) -> f32 {
         self.x * other.x + self.y * other.y
     }
@@ -776,5 +653,63 @@ impl Vec2 {
 
     fn length(self) -> f32 {
         self.dot(self).sqrt()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{font::{Font, FontId}, font_face::FontFace, raster, HostBuf};
+
+    /// Every pixel against the curves themselves, cut far finer than the renderer cuts them: the
+    /// plain distance to a step, the colour channels on the right side of the edge. (`C` at 64 has
+    /// a pixel straight beside a sharp corner.)
+    #[test]
+    fn fields_match_the_exact_distance() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets/resources/IBMPlexSans-Text.ttf");
+        let face = FontFace::from_data_and_index(HostBuf::from_file_mmap_or_read(path).unwrap(), 0).unwrap();
+        let font = Font::new(FontId::from(1), face, 0.0, 0.0);
+        let settings = raster::Settings::default();
+        let mut msdfer = Msdfer::new(settings.msdfer);
+        for (ch, px) in [('g', 32.0), ('M', 32.0), ('&', 40.0), ('C', 64.0)] {
+            let glyph = font.face().with_ttf_parser_face(|face| face.glyph_index(ch)).unwrap().0;
+            let outline = font.glyph_outline_rc(glyph).unwrap();
+            let plan = raster::plan_outline_msdf(&font, glyph, px, &settings).unwrap();
+            let field = raster::render_msdf(&mut msdfer, &outline, plan.dpxs_per_em, plan.key.size);
+            let inner = plan.key.size - Size::from(2 * plan.padding);
+            let transform = outline.rasterize_transform(plan.dpxs_per_em);
+            let mut lines = Vec::new();
+            for edge in Shape::from_outline(&outline).contours.iter().flat_map(|contour| &contour.edges) {
+                let at = |t| transform_point_to_image(match edge.segment {
+                    EdgeSegment::Linear { p0, p1 } => quadratic_point(p0, (p0 + Size::new(p1.x, p1.y)) / 2.0, p1, t),
+                    EdgeSegment::Quadratic { p0, p1, p2 } => quadratic_point(p0, p1, p2, t),
+                    EdgeSegment::Cubic { p0, p1, p2, p3 } => cubic_point(p0, p1, p2, p3, t),
+                }, transform, inner.height);
+                let cuts = if matches!(edge.segment, EdgeSegment::Linear { .. }) { 1 } else { 32 };
+                lines.extend((0..cuts).map(|i| (at(i as f32 / cuts as f32), at((i + 1) as f32 / cuts as f32))));
+            }
+            for y in 0..plan.key.size.height {
+                for x in 0..plan.key.size.width {
+                    let pad = plan.padding as f32;
+                    let point = Point::new(x as f32 - pad + 0.5, y as f32 - pad + 0.5);
+                    let (mut distance, mut inside) = (f32::INFINITY, false);
+                    for &(a, b) in &lines {
+                        let (line, from) = (Vec2::from_points(a, b), Vec2::from_points(a, point));
+                        let t = (from.dot(line) / line.dot(line).max(1e-12)).clamp(0.0, 1.0);
+                        distance = distance.min(Vec2 { x: from.x - t * line.x, y: from.y - t * line.y }.length());
+                        inside ^= (a.y > point.y) != (b.y > point.y) && point.x < a.x + (point.y - a.y) / line.y * line.x;
+                    }
+                    let signed = if inside { -distance } else { distance };
+                    let expected = encode_sdf_distance(signed, settings.msdfer.radius, settings.msdfer.cutoff).to_bits();
+                    let pixel = field[Point::new(x, y)];
+                    assert!(pixel.a().abs_diff(expected) <= 1, "{ch} at {x},{y}: {} for {expected}", pixel.a());
+
+                    let mut channels = [pixel.r(), pixel.g(), pixel.b()];
+                    channels.sort_unstable();
+                    let edge = encode_sdf_distance(0.0, settings.msdfer.radius, settings.msdfer.cutoff).to_bits();
+                    assert!(distance < 0.05 || (channels[1] > edge) == inside, "{ch} at {x},{y}: {channels:?}, {signed} px");
+                }
+            }
+        }
     }
 }

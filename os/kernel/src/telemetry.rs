@@ -4,6 +4,53 @@
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::PalThreadStat;
 
+/// Cumulative, sampled independently. Only the local dispatcher writes.
+/// Keep adjacent cores' hot counters on separate cache lines.
+#[repr(align(128))]
+pub struct DispatchActivity {
+    ready: [AtomicU64; 4],
+    idle_empty: AtomicU64,
+    idle_ran: AtomicU64,
+}
+
+impl DispatchActivity {
+    pub const fn new() -> Self {
+        Self { ready: [const { AtomicU64::new(0) }; 4], idle_empty: AtomicU64::new(0), idle_ran: AtomicU64::new(0) }
+    }
+
+    /// Enqueue to dispatch, including new, preempted and yielding threads.
+    pub fn dispatched(&self, ready_ns: u64) {
+        let bin = match ready_ns {
+            0..200_000 => 0,
+            200_000..1_000_000 => 1,
+            1_000_000..4_000_000 => 2,
+            _ => 3,
+        };
+        add(&self.ready[bin], 1);
+    }
+
+    /// First normal scheduling decision after an idle wait. A latched event
+    /// can return immediately, and a wake can create work on a different CPU.
+    pub fn idle_return(&self, ran: bool) {
+        add(if ran { &self.idle_ran } else { &self.idle_empty }, 1);
+    }
+
+    pub fn idle_empty(&self) -> u64 { self.idle_empty.load(Ordering::Relaxed) }
+
+    pub fn report(cores: &[Self], out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        let (mut empty, mut ran, mut ready) = (0u64, 0u64, [0u64; 4]);
+        for cpu in cores {
+            empty = empty.wrapping_add(cpu.idle_empty.load(Ordering::Relaxed));
+            ran = ran.wrapping_add(cpu.idle_ran.load(Ordering::Relaxed));
+            for (sum, count) in ready.iter_mut().zip(&cpu.ready) {
+                *sum = sum.wrapping_add(count.load(Ordering::Relaxed));
+            }
+        }
+        let [fast, short, slow, late] = ready;
+        writeln!(out, "idle_empty={empty} idle_ran={ran} ready_lt200us={fast} ready_200us_1ms={short} ready_1ms_4ms={slow} ready_ge4ms={late}")
+    }
+}
+
 /// One core's busy and idle time. Only the core itself writes, so a sequence count is enough
 /// to give a reader on another core one consistent set of values.
 pub struct CoreAccount {
@@ -217,6 +264,23 @@ pub fn list_threads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_delay_and_idle_returns_accumulate_across_cores() {
+        let cores = [DispatchActivity::new(), DispatchActivity::new()];
+        for (i, ns) in [0, 199_999, 200_000, 999_999, 1_000_000, 3_999_999, 4_000_000, u64::MAX].into_iter().enumerate() {
+            cores[i % 2].dispatched(ns);
+        }
+        cores[0].idle_return(false);
+        cores[0].idle_return(false);
+        cores[1].idle_return(true);
+        assert_eq!([cores[0].idle_empty(), cores[1].idle_empty()], [2, 0]);
+        for _ in 0..2 {
+            let mut out = String::new();
+            DispatchActivity::report(&cores, &mut out).unwrap();
+            assert_eq!(out, "idle_empty=2 idle_ran=1 ready_lt200us=2 ready_200us_1ms=2 ready_1ms_4ms=2 ready_ge4ms=2\n");
+        }
+    }
 
     #[test]
     fn a_core_books_each_interval_once() {

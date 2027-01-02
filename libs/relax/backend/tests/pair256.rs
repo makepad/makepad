@@ -31,7 +31,7 @@ fn caps() -> Option<relax_backend::pair256::Caps> {
 /// the pass fuses `f` (on any host: a CPU with AVX2 and FMA assumed)
 fn fires(f: &Func) -> bool {
     let mut g = f.clone();
-    relax_backend::pair256::pair256(&mut g, relax_backend::pair256::Caps { avx2: true, fma: true, ints: false }) && g.vregs.contains(&Cls::V256)
+    relax_backend::pair256::pair256(&mut g, relax_backend::pair256::Caps { avx2: true, fma: true, ints: false }) && g.vregs.iter().any(|i| i.cls() == Cls::V256)
 }
 
 #[test]
@@ -75,15 +75,14 @@ impl Rng {
 }
 
 fn push(f: &mut Func, b: usize, i: Inst) {
-    f.blocks[b].insts.push(i);
-    f.blocks[b].pos.push(0);
+    f.blocks.at_mut(b).push(i, 0);
 }
 
 /// fn(a, b, d): d[0..32] = op(a[0..32], b[0..32]) as two 16-byte halves
 fn binop(op: VX) -> Func {
     let mut f = Func::new("pair_op".into(), 0);
     let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd];
+    f.set_params([pa, pb, pd]);
     f.block();
     let v: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::V128)).collect();
     push(&mut f, 0, Inst::VLoad(v[0], pa, 0));
@@ -94,7 +93,7 @@ fn binop(op: VX) -> Func {
     push(&mut f, 0, Inst::VX(op, v[5], v[1], v[3]));
     push(&mut f, 0, Inst::VStore(pd, 0, v[4]));
     push(&mut f, 0, Inst::VStore(pd, 16, v[5]));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -136,7 +135,7 @@ fn ops_match_halves() {
 fn indexed() -> Func {
     let mut f = Func::new("pair_indexed".into(), 0);
     let (pa, pb, pd, i) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd, i];
+    f.set_params([pa, pb, pd, i]);
     f.block();
     let v: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::V128)).collect();
     let mul = VX::FMul(VW::S, NanBits::Host);
@@ -148,7 +147,7 @@ fn indexed() -> Func {
     push(&mut f, 0, Inst::VX(mul, v[5], v[1], v[3]));
     push(&mut f, 0, Inst::VStoreX(pd, i, 2, 0, v[4]));
     push(&mut f, 0, Inst::VStoreX(pd, i, 2, 16, v[5]));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -183,7 +182,7 @@ fn indexed_matches_halves() {
 fn kernel(fma: bool) -> Func {
     let mut f = Func::new("pair_kernel".into(), 0);
     let (st, inp, acc, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![st, inp, acc, n];
+    f.set_params([st, inp, acc, n]);
     for _ in 0..4 {
         f.block();
     }
@@ -258,7 +257,7 @@ fn kernel(fma: bool) -> Func {
     let x = f.vreg(Cls::F32);
     push(&mut f, 3, Inst::VExtract(x, h[0][1], 1));
     push(&mut f, 3, Inst::Store(Mem::F32, st, 192, x));
-    f.blocks[3].term = Term::Ret(vec![]);
+    f.blocks[3].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -318,7 +317,7 @@ fn int_forms() -> Vec<(String, Func, bool)> {
     for by_cmp in [true, false] {
         let mut f = Func::new("pair_sel".into(), 0);
         let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![pa, pb, pd];
+        f.set_params([pa, pb, pd]);
         f.block();
         let r: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::V128)).collect();
         push(&mut f, 0, Inst::VLoad(r[0], pa, 0));
@@ -336,7 +335,7 @@ fn int_forms() -> Vec<(String, Func, bool)> {
         push(&mut f, 0, Inst::VSel(r[7], r[5], r[1], r[3]));
         push(&mut f, 0, Inst::VStore(pd, 0, r[6]));
         push(&mut f, 0, Inst::VStore(pd, 16, r[7]));
-        f.blocks[0].term = Term::Ret(vec![]);
+        f.blocks[0].term = Term::Ret0;
         v.push((format!("VSel by_cmp={by_cmp}"), f, false));
     }
     // a splat pair (the halves of one broadcast, seeded) added to loaded halves, and a VAny of
@@ -344,7 +343,7 @@ fn int_forms() -> Vec<(String, Func, bool)> {
     {
         let mut f = Func::new("pair_splat".into(), 0);
         let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![pa, pb, pd];
+        f.set_params([pa, pb, pd]);
         f.block();
         let s = f.vreg(Cls::I);
         let r: Vec<VReg> = (0..7).map(|_| f.vreg(Cls::V128)).collect();
@@ -361,8 +360,8 @@ fn int_forms() -> Vec<(String, Func, bool)> {
         push(&mut f, 0, Inst::VX(VX::Or, r[6], r[4], r[5]));
         push(&mut f, 0, Inst::VAny(any, r[6]));
         push(&mut f, 0, Inst::Store(Mem::Int(4, true), pd, 32, any));
-        f.blocks[0].term = Term::Ret(vec![]);
-        f.halves = vec![(r[0], r[1]), (r[4], r[5])];
+        f.blocks[0].term = Term::Ret0;
+        f.aux_mut().halves = vec![(r[0], r[1]), (r[4], r[5])];
         v.push(("VSplat + VAny".into(), f, false));
     }
     v
@@ -381,7 +380,7 @@ fn int_forms_match_halves() {
     for (name, f, float) in forms {
         f.verify().unwrap();
         let mut g = f.clone();
-        assert!(relax_backend::pair256::pair256(&mut g, relax_backend::pair256::Caps { avx2: true, fma: true, ints: true }) && g.vregs.contains(&Cls::V256), "{name}: not fused");
+        assert!(relax_backend::pair256::pair256(&mut g, relax_backend::pair256::Caps { avx2: true, fma: true, ints: true }) && g.vregs.iter().any(|i| i.cls() == Cls::V256), "{name}: not fused");
         let (c1, c2) = (compile(&off, &g), compile(&off, &f));
         let (e1, e2): (Entry3, Entry3) = unsafe { (std::mem::transmute(c1.ptr()), std::mem::transmute(c2.ptr())) };
         for k in 0..400 {

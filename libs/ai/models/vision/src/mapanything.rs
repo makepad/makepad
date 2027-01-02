@@ -68,6 +68,12 @@ const UNSHUFFLE: usize = MAPANYTHING_PATCH * MAPANYTHING_PATCH;
 /// Peak live device bytes over the forward's stages, each tensor at the size
 /// the backend allocates (`alloc`); weights are excluded (resident before a forward).
 pub fn forward_activation_bytes(views: usize, alloc: impl Fn(usize) -> usize) -> u64 {
+    // Metal builds the SwiGLU from its activated gate and a copy of the value half; CUDA has
+    // one kernel for it.
+    activation_bytes(views, if cfg!(target_os = "macos") { 2 } else { 0 }, alloc)
+}
+
+fn activation_bytes(views: usize, swiglu_halves: usize, alloc: impl Fn(usize) -> usize) -> u64 {
     // Every activation in the forward is f32.
     let t = |rows, cols| alloc(rows * cols * 4);
     // Encoder token rows across all views.
@@ -81,7 +87,7 @@ pub fn forward_activation_bytes(views: usize, alloc: impl Fn(usize) -> usize) ->
     // Block's swiglu statement retains the inputs and intermediate tensors.
     let block_mlp = |rows, parts| {
         5 * t(rows, HIDDEN) + t(rows, 3 * HIDDEN) + parts
-            + t(rows, 2 * SWIGLU) + t(rows, SWIGLU)
+            + t(rows, 2 * SWIGLU) + (1 + swiglu_halves) * t(rows, SWIGLU)
     };
     // Encoder block at the swiglu statement.
     let encoder = block_mlp(v, parts);
@@ -98,6 +104,35 @@ pub fn forward_activation_bytes(views: usize, alloc: impl Fn(usize) -> usize) ->
         + 4 * t(crate::mapanything_heads::OUTPUT_INNER, PIXELS)
         + 2 * t(crate::mapanything_heads::OUTPUT_CHANNELS, PIXELS);
     encoder.max(odd_block).max(even_block).max(features).max(dense) as u64
+}
+
+/// Refuses a stage's output when a value in it is NaN or infinite.
+fn check_finite(stage: &str, values: &[f32]) -> Result<()> {
+    if values.iter().all(|value| value.is_finite()) {
+        return Ok(());
+    }
+    Err(DiffusionError::model(format!("MapAnything: {stage} gave non-finite values")))
+}
+
+/// The metric scale of a scale logit. The logit is checked too: `exp` turns `-inf` into 0.
+fn metric_scale(logit: f32) -> Result<f32> {
+    let scale = logit.exp();
+    check_finite("the scale head", &[logit, scale])?;
+    Ok(scale.max(1e-8))
+}
+
+/// `floor + exp(logit)` per pixel, refused where a finite logit overflows.
+fn exp_adaptor(stage: &str, floor: f32, logits: &[f32]) -> Result<Vec<f32>> {
+    let values: Vec<f32> = logits.iter().map(|logit| floor + logit.exp()).collect();
+    check_finite(stage, &values)?;
+    Ok(values)
+}
+
+/// `values` in metres; two finite factors can still overflow.
+fn to_metric(stage: &str, values: &[f32], scale: f32) -> Result<Vec<f32>> {
+    let values: Vec<f32> = values.iter().map(|value| value * scale).collect();
+    check_finite(stage, &values)?;
+    Ok(values)
 }
 
 /// Explicit compute mode, chosen at load: it decides which weight copies exist
@@ -292,6 +327,31 @@ impl Linear {
         gpu_linear_f32_resident(x, &self.weight, self.bias.as_ref()).map_err(model_error)
     }
 
+    /// `forward` for activations past f16's range, which Metal's matmul stages them in: there
+    /// a power of two, exact in f32, brings them inside it and is undone on the product.
+    fn forward_wide(&self, x: &GpuTensor) -> Result<GpuTensor> {
+        if !cfg!(target_os = "macos") {
+            return self.forward(x);
+        }
+        let mut values = download(x)?;
+        let factor = makepad_ai_common::gpu::f16_staging_factor(&values);
+        if factor == 1.0 {
+            return self.forward(x);
+        }
+        values.iter_mut().for_each(|value| *value /= factor);
+        let scaled = upload(&values, x.rows(), x.cols())?;
+        let product = gpu_linear_f32_resident(&scaled, &self.weight, None).map_err(model_error)?;
+        let mut out = download(&product)?;
+        let bias = self.bias.as_ref().map(download).transpose()?;
+        for row in out.chunks_exact_mut(product.cols()) {
+            row.iter_mut().for_each(|value| *value *= factor);
+            if let Some(bias) = &bias {
+                row.iter_mut().zip(bias).for_each(|(value, bias)| *value += bias);
+            }
+        }
+        upload(&out, product.rows(), product.cols())
+    }
+
     /// As a 1x1 convolution over a planar map.
     pub(crate) fn forward_planar(&self, x: &Planar) -> Result<Planar> {
         Ok(Planar {
@@ -480,7 +540,7 @@ impl DenseEncoder {
                     height: sum.height,
                 };
             }
-            let tokens = self.out.forward(&transpose(&x.tensor)?)?;
+            let tokens = self.out.forward_wide(&transpose(&x.tensor)?)?;
             let tokens_normed = layer_norm(&tokens, &self.norm, HIDDEN)?;
             if tap.on() {
                 encoded.push(tokens);
@@ -1009,7 +1069,11 @@ impl MapAnything {
                 }
             }
         }
-        let scale_token = download(&rows(&normed[2], view_rows, 1)?)?;
+        // An earlier non-finite token spreads to all of them in a block over every view; the
+        // last block stays within each view, so its whole output is checked.
+        let mut scale_token = download(&normed[2])?;
+        check_finite("the multi-view transformer", &scale_token)?;
+        scale_token.drain(..view_rows * HIDDEN);
         drop(normed);
 
         // 4. Heads, one view at a time.
@@ -1021,7 +1085,9 @@ impl MapAnything {
             if tap.on() {
                 decoded.push(copy(&out.tensor)?);
             }
-            dense.push(download(&out.tensor)?);
+            let channels = download(&out.tensor)?;
+            check_finite("the dense head", &channels)?;
+            dense.push(channels);
         }
         tap.stacked("module.dpt_regressor_head.decoded_channels", &decoded.iter().collect::<Vec<_>>())?;
         tap.stacked("module.dense_head.decoded_channels", &decoded.iter().collect::<Vec<_>>())?;
@@ -1031,6 +1097,8 @@ impl MapAnything {
         let mut pose_taps: [Vec<f32>; 3] = Default::default();
         for view in 0..count {
             let (offset, quat) = self.pose.forward(&features[2][view])?;
+            check_finite("the pose head", &offset)?;
+            check_finite("the pose head", &quat)?;
             let norm = quat.iter().map(|value| value * value).sum::<f32>().sqrt().max(1e-8);
             let unit = quat.map(|value| value / norm);
             if tap.on() {
@@ -1050,7 +1118,7 @@ impl MapAnything {
         let hidden = host_relu(self.scale.mlp[0].forward(&projected));
         let hidden = host_relu(self.scale.mlp[1].forward(&hidden));
         let logit = self.scale.out.forward(&hidden)[0];
-        let metric_scale = logit.exp().max(1e-8);
+        let metric_scale = metric_scale(logit)?;
         tap.put("module.scale_head.proj", projected);
         tap.put("module.scale_head.output_proj", vec![logit]);
         tap.put("module.scale_head.decoded_channels", vec![logit]);
@@ -1062,14 +1130,13 @@ impl MapAnything {
         for (view, channels) in dense.into_iter().enumerate() {
             let plane = |index: usize| &channels[index * PIXELS..(index + 1) * PIXELS];
             let mut rays = Vec::with_capacity(3 * PIXELS);
-            let mut depth = Vec::with_capacity(PIXELS);
             for pixel in 0..PIXELS {
                 let ray = [plane(0)[pixel], plane(1)[pixel], plane(2)[pixel]];
                 let norm = (ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]).sqrt().max(1e-8);
                 rays.extend(ray.map(|value| value / norm));
-                depth.push(plane(3)[pixel].exp().max(0.0));
             }
-            let confidence: Vec<f32> = plane(4).iter().map(|value| 1.0 + value.exp()).collect();
+            let depth = exp_adaptor("the depth adaptor", 0.0, plane(3))?;
+            let confidence = exp_adaptor("the confidence adaptor", 1.0, plane(4))?;
             let mask_logits = plane(5).to_vec();
             if tap.on() {
                 for channel in 0..3 {
@@ -1081,13 +1148,15 @@ impl MapAnything {
                 adaptor_taps[3].extend(mask_logits.iter().map(|value| 1.0 / (1.0 + (-value).exp())));
             }
             let (quat, offset) = poses[view];
+            let trans = offset.map(|value| value * metric_scale);
+            check_finite("the metric translation", &trans)?;
             outputs.push(MapAnythingViewOutput {
                 rays,
-                depth_along_ray: depth.iter().map(|value| value * metric_scale).collect(),
+                depth_along_ray: to_metric("the metric depth", &depth, metric_scale)?,
                 confidence,
                 mask_logits,
                 quat,
-                trans: offset.map(|value| value * metric_scale),
+                trans,
             });
         }
         if tap.on() {
@@ -1152,8 +1221,8 @@ mod tests {
         let mut previous_exact = 0;
         let mut previous_rounded = 0;
         for views in 1..=40 {
-            let exact = forward_activation_bytes(views, |bytes| bytes);
-            let rounded = forward_activation_bytes(views, cuda_alloc);
+            let exact = activation_bytes(views, 0, |bytes| bytes);
+            let rounded = activation_bytes(views, 0, cuda_alloc);
             assert!(exact >= previous_exact, "exact estimate decreased at {views} views");
             assert!(rounded >= previous_rounded, "rounded estimate decreased at {views} views");
             assert!(rounded >= exact, "rounded estimate below exact at {views} views");
@@ -1161,8 +1230,40 @@ mod tests {
             previous_rounded = rounded;
         }
         // Measured-and-modelled points; these move if the forward's live set changes.
-        assert_eq!(forward_activation_bytes(12, cuda_alloc) / (1 << 20), 3216);
-        assert_eq!(forward_activation_bytes(32, cuda_alloc) / (1 << 20), 8464);
+        assert_eq!(activation_bytes(12, 0, cuda_alloc) / (1 << 20), 3216);
+        assert_eq!(activation_bytes(32, 0, cuda_alloc) / (1 << 20), 8464);
+        // Metal's two extra SwiGLU halves are alive in the block that peaks.
+        for views in [6, 32] {
+            let halves = (2 * (views * VIEW_TOKENS + 1) * SWIGLU * 4) as u64;
+            let (cuda, metal) = (activation_bytes(views, 0, |bytes| bytes), activation_bytes(views, 2, |bytes| bytes));
+            assert!(metal > cuda && metal <= cuda + halves, "{views} views: {metal} after {cuda}");
+            let here = if cfg!(target_os = "macos") { metal } else { cuda };
+            assert_eq!(forward_activation_bytes(views, |bytes| bytes), here);
+        }
+    }
+
+    #[test]
+    fn mapanything_refuses_a_non_finite_stage() {
+        assert!(check_finite("a stage", &[0.0, -1.0e30]).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = check_finite("the dense head", &[0.0, bad, 1.0]).unwrap_err().to_string();
+            assert!(error.contains("the dense head gave non-finite"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mapanything_refuses_logits_whose_transform_hides_or_makes_an_infinity() {
+        assert_eq!(metric_scale(0.0).unwrap(), 1.0);
+        assert_eq!(metric_scale(-90.0).unwrap(), 1e-8);
+        for bad in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, 90.0] {
+            assert!(metric_scale(bad).is_err(), "scale logit {bad}");
+        }
+        for floor in [0.0, 1.0] {
+            assert_eq!(exp_adaptor("a", floor, &[0.0, -200.0]).unwrap(), [floor + 1.0, floor]);
+            assert!(exp_adaptor("a", floor, &[0.0, 90.0]).is_err(), "floor {floor}");
+        }
+        assert_eq!(to_metric("a", &[1.5], 2.0).unwrap(), [3.0]);
+        assert!(to_metric("a", &[1.0, 1e30], 1e30).is_err());
     }
 
     #[test]
@@ -1198,5 +1299,34 @@ mod tests {
                 assert!((got - want).abs() < 1e-6, "{r:?}");
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mapanything_wide_linear_holds_activations_past_f16() {
+        makepad_ai_common::backend::metal::run_model_worker("wide-linear-test", || {
+            let (rows, inputs, outputs) = (40usize, 96usize, 24usize);
+            let fill = |n: usize, peak: f32| -> Vec<f32> {
+                (0..n).map(|i| (((i * 7919) % 2003) as f32 / 1001.0 - 1.0) * peak).collect()
+            };
+            let (w, b) = (fill(outputs * inputs, 0.5), fill(outputs, 3.0));
+            let linear = Linear {
+                weight: upload(&w, outputs, inputs).unwrap(),
+                bias: Some(upload(&b, 1, outputs).unwrap()),
+            };
+            for peak in [2.0f32, 2.2e5] {
+                let x = fill(rows * inputs, peak);
+                let out = download(&linear.forward_wide(&upload(&x, rows, inputs).unwrap()).unwrap()).unwrap();
+                for (i, &got) in out.iter().enumerate() {
+                    let (row, column) = (i / outputs, i % outputs);
+                    let want = (0..inputs)
+                        .map(|k| f64::from(x[row * inputs + k]) * f64::from(w[column * inputs + k]))
+                        .sum::<f64>() + f64::from(b[column]);
+                    // Both operands are staged in f16.
+                    let tolerance = f64::from(peak) * inputs as f64 * 0.5 / 2048.0;
+                    assert!((f64::from(got) - want).abs() < tolerance, "peak {peak}, {row},{column}: {got} vs {want}");
+                }
+            }
+        });
     }
 }

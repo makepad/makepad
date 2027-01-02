@@ -99,7 +99,10 @@ pub(super) static PATCHED: relax_session::sync::Mutex<Patched> = relax_session::
 /// were queued at the install, first in the borrow checker's queue (`RANK_EDIT`).
 pub(super) unsafe fn unverified_patch(up: *mut Unit, group: u32) -> Vec<u32> {
     let u = &*up;
-    (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].patch_gen() == group && u.fns[id as usize].is_unverified(Ordering::Relaxed)).collect()
+    let mut ids: Vec<u32> = u.patch_log.iter().filter(|&&(id, of)| of == group && u.fns[id as usize].patch_gen() == group && u.fns[id as usize].is_unverified(Ordering::Relaxed)).map(|&(id, _)| id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// What an installed patch changed: the names of the items whose bodies it changed, and what it

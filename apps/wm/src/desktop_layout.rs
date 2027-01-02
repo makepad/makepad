@@ -92,6 +92,40 @@ impl DesktopWindows {
             })
             .collect()
     }
+    /// The windows sized by hand that fill all of `area` where they show: fitted into it, or
+    /// where the pointer holds the `loose` one.
+    pub fn filling(&self, area: LRect, loose: Option<ClientId>) -> impl Iterator<Item = ClientId> + '_ {
+        self.windows.iter()
+            .filter(move |w| w.snap.is_none() && fills(if loose == Some(w.client) { w.rect } else { fit(w.rect, area) }, area))
+            .map(|w| w.client)
+    }
+}
+/// How near a dragged edge comes to the area's edge before it lands on it: a pointer stopped by
+/// the screen's edge has grabbed the window a few points inside its own.
+const EDGE_PULL: f64 = 8.0;
+
+/// A window dragged to `r` lands flush on the `area` edges it nearly touches. `edges` are the ones
+/// a resize moves (-1 the left or top, 1 the right or bottom, 0 neither); None moves the window.
+pub fn pull_to_edges(mut r: LRect, area: LRect, edges: Option<(i8, i8)>) -> LRect {
+    let axis = |at: f64, len: f64, lo: f64, size: f64, edge: Option<i8>| {
+        let (end, hi) = (at + len, lo + size);
+        let near = |a: f64, b: f64| (a - b).abs() < EDGE_PULL;
+        match edge {
+            None if near(at, lo) => (lo, len),
+            None if near(end, hi) => (hi - len, len),
+            Some(-1) if near(at, lo) => (lo, end - lo),
+            Some(1) if near(end, hi) => (at, hi - at),
+            _ => (at, len),
+        }
+    };
+    (r.x, r.w) = axis(r.x, r.w, area.x, area.w, edges.map(|e| e.0));
+    (r.y, r.h) = axis(r.y, r.h, area.y, area.h, edges.map(|e| e.1));
+    r
+}
+/// `r` fills all of `area`.
+pub fn fills(r: LRect, area: LRect) -> bool {
+    const EPS: f64 = 0.5;
+    r.x <= area.x + EPS && r.y <= area.y + EPS && r.x + r.w >= area.x + area.w - EPS && r.y + r.h >= area.y + area.h - EPS
 }
 /// Keep every title bar reachable after an output/pane resize.
 pub fn fit(mut r: LRect, area: LRect) -> LRect {
@@ -165,6 +199,46 @@ mod tests {
         d.get_mut(1).unwrap().maximized = false;
         d.raise(1);
         assert_eq!(d.rects(&[1, 2], area).last(), Some(&(1, original)));
+    }
+    /// A window goes to the screen's true edges: maximised, dragged or sized there, the frame
+    /// itself is flush, with nothing kept free for its shadow, a bar or a hidden dock.
+    #[test]
+    fn windows_reach_all_four_screen_edges() {
+        let screen = LRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut d = DesktopWindows { enabled: true, ..Default::default() };
+        d.ensure(1, screen);
+        d.get_mut(1).unwrap().maximized = true;
+        assert_eq!(d.rects(&[1], screen)[0].1, screen);
+        d.get_mut(1).unwrap().maximized = false;
+        assert!(d.request_size(1, 1920.0, 1080.0, screen));
+        assert_eq!(d.rects(&[1], screen)[0].1, screen);
+
+        // each edge resized until the pointer stops a few points before the screen's
+        let mut r = LRect::new(300.0, 200.0, 900.0, 600.0);
+        r = pull_to_edges(LRect::new(4.0, r.y, r.x + r.w - 4.0, r.h), screen, Some((-1, 0)));
+        r = pull_to_edges(LRect::new(r.x, -3.0, r.w, r.y + r.h + 3.0), screen, Some((0, -1)));
+        r = pull_to_edges(LRect::new(r.x, r.y, 1916.0, 1074.0), screen, Some((1, 1)));
+        assert_eq!(r, screen);
+        assert_eq!(fit(r, screen), screen);
+        assert!(fills(r, screen) && !fills(LRect::new(0.0, 0.0, 1919.0, 1080.0), screen));
+
+        // dragged up past the top it still shows flush, so it still fills the screen; held over
+        // the seam to another screen it shows where the pointer has it
+        d.get_mut(1).unwrap().rect.y = -12.0;
+        assert_eq!(d.rects(&[1], screen)[0].1, screen);
+        assert!(d.filling(screen, None).eq([1]));
+        assert!(d.filling(screen, Some(1)).next().is_none());
+        d.get_mut(1).unwrap().rect.y = 12.0;
+        assert!(d.filling(screen, None).next().is_none());
+
+        // moved into a corner, the size stays; away from the edges it follows the pointer
+        let moved = |x, y| pull_to_edges(LRect::new(x, y, 900.0, 600.0), screen, None);
+        assert_eq!(moved(1023.0, 476.0), LRect::new(1020.0, 480.0, 900.0, 600.0));
+        assert_eq!(moved(-5.0, 6.0), LRect::new(0.0, 0.0, 900.0, 600.0));
+        assert_eq!(moved(-40.0, 100.0), LRect::new(-40.0, 100.0, 900.0, 600.0));
+        // a resize leaves the edges it does not move alone
+        let near = LRect::new(5.0, 5.0, 900.0, 600.0);
+        assert_eq!(pull_to_edges(near, screen, Some((1, 0))), near);
     }
     #[test]
     fn shrinking_the_workarea_keeps_windows_reachable() {

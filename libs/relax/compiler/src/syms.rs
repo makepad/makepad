@@ -234,6 +234,27 @@ impl DataIndex {
         self.by_start.push((start, idx));
     }
 
+    /// Indexes the objects from `first` on as `insert_start` of each in turn does: the latest at a
+    /// start has it and shadows the others. It moves the entries behind the lowest new start once.
+    fn insert_starts(&mut self, first: usize) {
+        let new = &self.objs[first..];
+        let Some(low) = new.iter().map(|o| o.start).min() else { return };
+        self.max_end = new.iter().fold(self.max_end, |end, o| end.max(o.start.saturating_add(o.len)));
+        let from = self.by_start.partition_point(|e| e.0 < low);
+        self.by_start.extend(new.iter().zip(first as u32..).map(|(o, i)| (o.start, i)));
+        let tail = &mut self.by_start[from..];
+        if tail.is_sorted_by(|a, b| a.0 < b.0) { return; }
+        // The stable sort merges the runs already in order.
+        tail.sort();
+        let mut kept = from;
+        for i in from + 1..self.by_start.len() {
+            let (last, next) = (self.by_start[kept], self.by_start[i]);
+            if last.0 == next.0 { self.objs[last.1 as usize].shadowed = true; } else { kept += 1; }
+            self.by_start[kept] = next;
+        }
+        self.by_start.truncate(kept + 1);
+    }
+
     fn get_start(&self, start: u64) -> Option<u32> {
         let i = self.by_start.binary_search_by_key(&start, |e| e.0).ok()?;
         Some(self.by_start[i].1)
@@ -677,10 +698,7 @@ impl Syms {
         let syms: Vec<Sym> = objs.iter().enumerate().map(|(i, o)| self.intern(SymKind::Data(first + i as u32), o.0)).collect();
         let relocs = relocs(&syms);
         debug_assert_eq!(relocs.len(), objs.len());
-        d.by_start.reserve(objs.len());
         let mut rt_vtables = Vec::new();
-        let mut prev_start = d.by_start.last().map(|e| e.0);
-        let mut needs_sort = false;
         for ((i, (start, len, align, name)), r) in objs.into_iter().enumerate().zip(relocs) {
             let kind = DataKind::Relocs(r);
             let vtable = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME));
@@ -689,31 +707,8 @@ impl Syms {
                 rt_vtables.push((start, n.to_owned()));
             }
             d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, is_vtable: vtable.is_some(), shadowed: false, name, mutable: false, ptrs: None, opaque: false });
-            d.max_end = d.max_end.max(start.saturating_add(len));
-            if prev_start.is_some_and(|p| p >= start) {
-                needs_sort = true;
-            }
-            prev_start = Some(start);
-            d.by_start.push((start, first + i as u32));
         }
-        if needs_sort {
-            // Stable sort preserves insertion order for duplicate start addresses so the latest
-            // entry wins and earlier duplicates are marked shadowed, matching `insert_start`.
-            d.by_start.sort_by_key(|e| e.0);
-            let mut write = 0usize;
-            for read in 0..d.by_start.len() {
-                let cur = d.by_start[read];
-                if write > 0 && d.by_start[write - 1].0 == cur.0 {
-                    let prev_idx = d.by_start[write - 1].1 as usize;
-                    d.objs[prev_idx].shadowed = true;
-                    d.by_start[write - 1].1 = cur.1;
-                } else {
-                    d.by_start[write] = cur;
-                    write += 1;
-                }
-            }
-            d.by_start.truncate(write);
-        }
+        d.insert_starts(first as usize);
         if !rt_vtables.is_empty() { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
         // a placed object that is no vtable and points at one (a constant holding a `&dyn`): the
         // trait object exists, though no code made it this run (made_cell)
@@ -772,6 +767,12 @@ impl Syms {
     pub fn data_at(&self, start: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         d.get_start(start).map(|i| Sym::new(d.objs[i as usize].sym))
+    }
+
+    /// Drops the entries of `data` (start, len, align, name) whose start has an object already.
+    pub fn retain_missing_data(&self, data: &mut Vec<(u64, u64, u64, Option<String>)>) {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        data.retain(|r| d.get_start(r.0).is_none());
     }
 
     /// Sets what a registered object holds (its bytes are written after `Unit::data`).
@@ -972,9 +973,22 @@ pub fn relax_alias_entry(addr: u64) -> u64 {
     let up = UNIT_PTR.load(Ordering::Acquire);
     if up.is_null() { return addr; }
     let u = unsafe { &*up };
-    let Some(id) = u.thunk_slot(addr) else { return addr };
-    let twin = u.plain_twin(id);
-    if twin == id { addr } else { u.slots.callable(twin) }
+    // (slab code takes a function's address without its thunk)
+    let Some(id) = u.thunk_slot(addr).or_else(|| crate::jit::slab_load::named_by(u, addr)) else { return addr };
+    if let Some(twin) = u.plain_twin_of(id) { return u.slots.callable(twin); }
+    // (a slot of a pool may still have no identity, which its twin is made by)
+    if u.published_slot_key(id).is_none() {
+        // SAFETY: the running code holds its unit.
+        if let Err(e) = unsafe { Unit::name_bound_slot(up, id) } {
+            eprintln!("relax: a function pointer to slot #{id} keeps its aliasing: {e}");
+            return addr;
+        }
+    }
+    // The owner writes a slot's entry: only the published key is read here. Glue, shims and twins
+    // have no twin, so a call through one of them never waits for the owner.
+    use crate::jit::FnKey;
+    if !matches!(u.published_slot_key(id), Some(FnKey::Inst(..) | FnKey::Closure(..))) { return addr; }
+    u.slots.callable(crate::owner::call(crate::owner::Class::Program, || u.plain_twin(id)))
 }
 }
 
@@ -1134,7 +1148,7 @@ pub(crate) fn static_initial_thunks(u: &Unit, d: DefId, initial: Option<u64>, vt
 /// thunks): one set over many statics' walks, so a graph they share is walked once.
 pub(crate) fn static_initial_thunks_seen(u: &Unit, d: DefId, initial: Option<u64>, vtables: bool, slots: &mut Vec<u32>, seen: &mut crate::fxhash::HashSet<u32>) {
     let mut todo = initializer_root(u, d, initial).into_iter().collect();
-    visit_initializer(u, &mut todo, vtables, slots, seen, &mut || true);
+    visit_initializer(u, &mut todo, vtables, slots, seen, None, &mut || true);
 }
 
 pub(crate) fn initializer_root(u: &Unit, d: DefId, initial: Option<u64>) -> Option<Sym> {
@@ -1146,12 +1160,14 @@ pub(crate) fn initializer_root(u: &Unit, d: DefId, initial: Option<u64>) -> Opti
 /// A relocation can start anywhere in an initializer graph. Follow the
 /// original image through immutable objects, writable blocks and statics.
 pub(crate) fn initial_thunks_seen(u: &Unit, mut todo: Vec<Sym>, vtables: bool, slots: &mut Vec<u32>, seen: &mut crate::fxhash::HashSet<u32>) {
-    visit_initializer(u, &mut todo, vtables, slots, seen, &mut || true);
+    visit_initializer(u, &mut todo, vtables, slots, seen, None, &mut || true);
 }
 
 /// Walk captured images outside publish. Only stable symbol IDs cross turns.
+/// The tables that lead from a static to its initializer are the owner's alone: a worker passes
+/// `statics` and leaves there each one it reaches, marked as seen but not followed.
 pub(crate) fn visit_initializer(u: &Unit, todo: &mut Vec<Sym>, vtables: bool, slots: &mut Vec<u32>,
-    seen: &mut crate::fxhash::HashSet<u32>, take: &mut dyn FnMut() -> bool) -> bool {
+    seen: &mut crate::fxhash::HashSet<u32>, mut statics: Option<&mut Vec<Sym>>, take: &mut dyn FnMut() -> bool) -> bool {
     while let Some(&sym) = todo.last() {
         if !take() { return false; }
         todo.pop();
@@ -1173,6 +1189,7 @@ pub(crate) fn visit_initializer(u: &Unit, todo: &mut Vec<Sym>, vtables: bool, sl
                 }
             }
             SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d) => {
+                if let Some(statics) = &mut statics { statics.push(sym); continue; }
                 let initial = u.snapshot_static_initial(d).and_then(|a| u.syms.data_at(a))
                     .or_else(|| u.statics.get(&d).and_then(|&a| u.static_sym_at(a)));
                 if let Some(root) = initial.filter(|r| r.id != sym.id) {
@@ -1565,6 +1582,45 @@ mod tests {
             assert_eq!(obj_pointer_words(&u, u.syms.obj_of(sym).unwrap()), None, "{name} object");
             assert!(matches!(read_obj(&u, sym, 1), relax_backend::passes::RoRead::No), "{name} read");
         }
+    }
+
+    #[test]
+    fn a_batch_between_registered_objects_indexes_as_one_insertion_each() {
+        isolated_test!(a_batch_between_registered_objects_indexes_as_one_insertion_each);
+        let obj = |start, len, sym| DataObj { start, len, align: 8, kind: DataKind::Bytes, sym, name: None, is_vtable: false,
+            shadowed: false, mutable: false, ptrs: None, opaque: false };
+        // Vtables first, then batches between, onto, before and behind them, with repeats of their own.
+        let vtables: Vec<(u64, u64)> = (0..64).map(|i| (0x20000 + i * 0x100, 24)).collect();
+        let between = (0..200).map(|i| (0x20000 + i * 7 % 200 * 0x40, 8 + i % 5)).collect();
+        let batches: [Vec<(u64, u64)>; 7] = [vtables.clone(), between, vec![], vec![(0x1f000, 8)], vec![(0x90000, 0), (0x90000, 0x4000), (0x91000, 8)],
+            vec![(0x20100, 8), (0x20100, 16), (0x1f000, 8), (0x20100, 32)], vec![(0xa0000, 8), (0xa0100, 8)]];
+        let (mut one, mut all) = (DataIndex::default(), DataIndex::default());
+        for batch in batches {
+            let first = all.objs.len();
+            for &(start, len) in &batch {
+                let idx = one.objs.len() as u32;
+                one.objs.push(obj(start, len, idx));
+                one.insert_start(start, len, idx);
+                all.objs.push(obj(start, len, idx));
+            }
+            all.insert_starts(first);
+            assert!(all.by_start.is_sorted_by(|a, b| a.0 < b.0));
+            assert_eq!((&all.by_start, all.max_end), (&one.by_start, one.max_end));
+            assert!(all.objs.iter().zip(&one.objs).all(|(a, b)| a.shadowed == b.shadowed));
+        }
+        assert!(all.objs.iter().any(|o| o.shadowed));
+
+        let mut u = Unit::new_code_only(&std::sync::Arc::new(crate::Session::default()), false);
+        u.retired = true;
+        let before = u.syms.data.lock().unwrap().by_start.len();
+        let row = |&(start, len): &(u64, u64)| (start, len, 8, None);
+        u.syms.add_data_batch(vtables.iter().map(row).collect(), |_, _| Vec::new());
+        let mut data: Vec<_> = [(0x1f000, 8), vtables[3], (0x20308, 8), vtables[9]].iter().map(row).collect();
+        u.syms.retain_missing_data(&mut data);
+        assert_eq!(data.iter().map(|r| r.0).collect::<Vec<_>>(), [0x1f000, 0x20308]);
+        let syms = u.syms.add_data_batch(data, |_, _| Vec::new());
+        assert_eq!([0x1f000, 0x20308].map(|at| u.syms.data_at(at).unwrap()), syms[..]);
+        assert_eq!(u.syms.data.lock().unwrap().by_start.len(), before + vtables.len() + 2);
     }
 
     #[test]
@@ -1996,7 +2052,6 @@ pub fn describe(u: &Unit, s: Sym) -> String {
             }
         }
         Some(SymKind::Thunk(id)) => format!("thunk:{}", stable_fn_name(u, id)),
-        Some(SymKind::TierRec(id)) if s.off == crate::jit::PATCH_FLAG_OFF => format!("patch-flag:{}", stable_fn_name(u, id)),
         Some(SymKind::TierRec(id)) => format!("loop-counter:{}", stable_fn_name(u, id)),
         Some(SymKind::Provided(n)) => format!("provided:{}", n),
         Some(SymKind::SbThunk(id)) => format!("sandbox-thunk:{}", stable_fn_name(u, id)),

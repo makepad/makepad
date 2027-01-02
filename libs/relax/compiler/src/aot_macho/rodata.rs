@@ -147,7 +147,7 @@ mod tests {
             literal(4, b"bar"), literal(5, b"ar"), literal(6, b"oobar")];
         objects[4].align = 2;
         objects[5].kind = Kind::Constant;
-        let mut code = [Code { target: Target::Function(0), bytes: vec![0; 24],
+        let mut code = [Code { target: Target::Function(0), bytes: vec![0; 24], align: 4,
             fixes: (1..=6).map(|id| super::super::Fixup {
                 at: (id as usize - 1) * 4, kind: relax_backend::rir::RelocKind::A64AddLo12,
                 target: Target::Data(id), addend: 1,

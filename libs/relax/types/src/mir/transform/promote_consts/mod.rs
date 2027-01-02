@@ -112,8 +112,8 @@ impl Visitor for Collector<'_> {
         };
     }
 
-    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(projs, rvalue, location);
+    fn visit_rvalue(&mut self, arena: &MirArena, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(arena, rvalue, location);
 
         if let Rvalue::Ref(..) = *rvalue {
             self.candidates.push(Candidate { location });
@@ -124,7 +124,7 @@ impl Visitor for Collector<'_> {
 fn collect_temps_and_candidates(ccx: &ConstCx<'_>) -> (Vec<TempState>, Vec<Candidate>) {
     let mut collector = Collector { temps: vec![TempState::Undefined; ccx.body.local_decls.len()], candidates: vec![], ccx };
     for bb in super::simplify::reverse_postorder(ccx.body) {
-        collector.visit_basic_block_data(&ccx.body.projs, bb, &ccx.body.basic_blocks[bb.0 as usize]);
+        collector.visit_basic_block_data(&ccx.body.arena, bb, &ccx.body.basic_blocks[bb.0 as usize]);
     }
     (collector.temps, collector.candidates)
 }

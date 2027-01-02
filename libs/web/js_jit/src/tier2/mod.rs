@@ -41,7 +41,7 @@ pub(crate) fn compile(code: &FunctionBytecode, layout: Layout, flow: Flow, spec:
     passes::addr_modes(&mut f);
     f.verify().ok()?;
     // Block counts travel with the blocks through rotation and relayout.
-    let freq: Vec<f32> = f.blocks.iter().map(|bb| if bb.count < 0.0 { 1.0 } else { bb.count }).collect();
+    let freq: Vec<f32> = f.blocks.iter().map(|bb| if bb.count() < 0.0 { 1.0 } else { bb.count() }).collect();
     let emitted = target::compile_freq(opts, &f, &target::Env::standalone(true), Some(&freq)).ok()?;
     let (bytes, frame_bytes) = finish_code(emitted)?;
     Some(crate::cache::Image { layout: Arc::new(layout), bytes, frame_bytes, spec: Some(spec) })

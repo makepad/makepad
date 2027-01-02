@@ -15,7 +15,7 @@ pub(crate) struct Card {
     app: bool,
     rca: u16,
     four_bit: bool,
-    log: Vec<u8>,
+    pub(super) log: Vec<u8>,
     fifo: VecDeque<u32>,
     pending_read: VecDeque<u32>,
     write: Option<(u64, usize, Vec<u8>)>,
@@ -168,6 +168,9 @@ impl Card {
                 self.fail_write_at = None;
                 st |= INT_DCRC;
             }
+            (_, 24 | 25) if regs.get(B + CTRL) & CTRL_USE_IDMAC != 0 => {
+                st |= test_dma::device_write(self, regs, lba(arg));
+            }
             (_, 24) | (_, 25) => self.write = Some((lba(arg), regs.get(B + BYTCNT) as usize, Vec::new())),
             _ => st = INT_RTO,
         }
@@ -309,11 +312,12 @@ struct TimedCard {
     card: MockMmio<Card>,
     timing: Timing,
     ready_at: core::cell::Cell<u64>,
+    pauses: core::cell::Cell<u32>,
 }
 
 impl TimedCard {
     fn new(timing: Timing) -> Self {
-        Self { card: stock_card(), timing, ready_at: core::cell::Cell::new(0) }
+        Self { card: stock_card(), timing, ready_at: core::cell::Cell::new(0), pauses: core::cell::Cell::new(0) }
     }
 }
 
@@ -342,6 +346,10 @@ impl MmioSpace for TimedCard {
             }
             _ => {}
         }
+    }
+    fn pause_us(&self, us: u64) {
+        self.pauses.set(self.pauses.get() + 1);
+        self.delay_us(us);
     }
     fn delay_us(&self, us: u64) { self.card.delay_us(if us == 1 { 100_000 } else { us }); }
     fn now_us(&self) -> u64 { self.card.now_us() }
@@ -374,6 +382,8 @@ fn write_busy_waits_past_one_second() {
     let start = m.now_us();
     host.write_sectors(123, &[9; SECTOR]).unwrap();
     assert!(m.now_us() >= start + 2_000_000);
+    // Ever longer pauses, not a look each microsecond.
+    assert!((2_000..2_100).contains(&m.pauses.get()), "{}", m.pauses.get());
     assert!(host.last_error.is_none());
     assert_eq!(m.card.dev.borrow().sector(123), [9; SECTOR]);
 }
@@ -787,7 +797,7 @@ fn write_fault_demotes_hs_but_keeps_dma() {
     m.dev.borrow_mut().fail_write_at = Some(42);
     host.write_sectors(42, &[0xA6; SECTOR]).unwrap();
     let diag = host.stats().last_fault.unwrap();
-    assert_eq!((diag.cmd, diag.lba, diag.dma, diag.card_hz), (24, 42, false, SD_HS_HZ));
+    assert_eq!((diag.cmd, diag.lba, diag.dma, diag.card_hz), (24, 42, true, SD_HS_HZ));
     assert_eq!((host.stats().dma_retired, host.stats().hs_demoted), (0, 1));
     assert!(host.dma_attached());
     assert_eq!(host.card_hz(), SD_DS_HZ);

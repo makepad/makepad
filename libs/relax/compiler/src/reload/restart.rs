@@ -87,9 +87,9 @@ pub(super) const LANDING: std::time::Duration = std::time::Duration::from_secs(1
 
 /// Whether a frame still in old code asks for a restart. After an ordinary body edit it may run
 /// to its end: the watcher only names it, as a loop that never returns never runs the edit.
-/// A layout change or a guarded live update promises more.
-pub(crate) fn needs_landing_check(u: &Unit, gen: u32) -> bool {
-    gen != 0 && (gen <= LAYOUT_GROUP.load(Ordering::Relaxed) || jit::live_inline_guards(&u.session.options))
+/// A layout change promises more.
+pub(crate) fn needs_landing_check(gen: u32) -> bool {
+    gen != 0 && gen <= LAYOUT_GROUP.load(Ordering::Relaxed)
 }
 
 /// The landing check of patch group `gen`: the fn with a frame on a program thread in code made
@@ -134,20 +134,14 @@ pub(crate) fn running_old_code(u: &Unit, gen: u32) -> Result<Option<String>, Str
         let made = if start == f.code { Some(f.patch_gen()) } else { h.prev.iter().find(|p| p.0 == start).map(|p| p.3).or_else(|| h.retired.iter().find(|r| r.0 == start).map(|r| r.3)) };
         made.is_none_or(|m| m < gen).then(|| f.name().to_string())
     };
-    for c in caps {
-        for (k, &a) in c.frames.iter().enumerate() {
-            // pc, then return addresses (the call is the byte before)
-            if let Some(name) = old(if k == 0 { a } else { a.wrapping_sub(1) }) {
-                return Ok(Some(name));
-            }
-        }
-        if layout && c.stop.is_some() && c.sp != 0 {
-            if let Some(name) = return_address_above(c.sp, &old) {
-                return Ok(Some(name));
-            }
-        }
-    }
-    Ok(None)
+    Ok(caps.iter().find_map(|c| old_frame(c, layout, &old)))
+}
+
+/// What `old` says of the first place it knows that `c` runs or returns to, a frameless leaf's
+/// caller included. After a `layout` change, also of the stack past a walk that ended short.
+fn old_frame(c: &crate::inspect::Captured, layout: bool, old: &dyn Fn(u64) -> Option<String>) -> Option<String> {
+    crate::invalid::code_addresses(c).into_iter().find_map(|(_, a)| old(a))
+        .or_else(|| if layout && c.stop.is_some() && c.sp != 0 { return_address_above(c.sp, old) } else { None })
 }
 
 /// What `old` says of the first word of the stack above `sp` it knows as a return address. A
@@ -269,9 +263,9 @@ pub fn recover_hot_failure(kind: makepad_remote::hot::Outcome, lines: &[String],
 /// the call parks for the person (jit.rs ice_at_call): the app is never restarted by itself.
 /// False: a live test session (recover_compile_ice), or no live edit ran in this process.
 pub(crate) fn update_failed_at_call(message: &str) -> bool {
-    if crate::harness::live::enabled() || !crate::hot_failure::edit_ran() && unit_suspect().is_none() { return false; }
+    if crate::harness::live::enabled() || !crate::hot_failure::edit_ran() && unit_suspect(jit::current_unit()).is_none() { return false; }
     crate::hot_failure::failed(makepad_remote::hot::Outcome::Panic, &[message.to_string()], None);
-    mark_unit_suspect(message);
+    mark_unit_suspect(jit::current_unit(), message);
     offer_restart(message);
     true
 }
@@ -283,7 +277,7 @@ pub(crate) fn update_failed_at_call(message: &str) -> bool {
 /// process, or a recovery runs already) or asking for the restart failed.
 pub(crate) fn recover_compile_ice(message: &str, on_main: bool) -> bool {
     if !crate::hot_failure::edit_ran() || !crate::hot_failure::failed(makepad_remote::hot::Outcome::Panic, &[message.to_string()], None) { return false; }
-    mark_unit_suspect(message);
+    mark_unit_suspect(jit::current_unit(), message);
     note_restart_pending(message);
     if on_main { return true; }
     match restart_in_place(message.to_string()) {
@@ -646,4 +640,39 @@ pub(super) unsafe fn reset_statics() {
     reset(&RESTART_PENDING, std::sync::Mutex::new(Vec::new()));
     reset(&LOADED_HEADS, std::sync::Mutex::new(None));
     reset(&RELAUNCH_ASKED, std::sync::atomic::AtomicBool::new(false));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::old_frame;
+    use crate::inspect::{threads, Captured};
+
+    /// A leaf with no frame record was called by old code: its walk (its own pc, then the caller's
+    /// caller) leaves that code out, and a body edit reads no more of the stack.
+    #[test]
+    fn a_frameless_leaf_does_not_hide_its_old_caller() {
+        let t = threads::list().into_iter().next().expect("this thread at least");
+        let old = |a: u64| (0x5000..0x5100).contains(&a).then(|| "caller".to_string());
+        let mut c = Captured { t, frames: vec![0x100, 0x200], lr: 0, sp: 0, err: None, stop: None, stop_at: 0 };
+        assert_eq!(old_frame(&c, false, &old), None);
+        // (a call that ends the caller returns to the byte after it)
+        c.lr = 0x5100;
+        assert_eq!(old_frame(&c, false, &old).as_deref(), Some("caller"), "arm64: the link register");
+        c.err = Some("gone");
+        assert_eq!(old_frame(&c, false, &old), None, "a failed capture's registers say nothing");
+        c.err = None;
+        #[cfg(target_arch = "x86_64")]
+        {
+            // push rbp; mov rbp, rsp
+            let code = [0x55u8, 0x48, 0x89, 0xe5];
+            let stack = [0x5100u64, 0x300, 0x5100];
+            c.lr = 0;
+            c.sp = stack.as_ptr() as u64;
+            assert_eq!(old_frame(&c, false, &old).as_deref(), Some("caller"), "x86-64: the word at sp");
+            c.sp += 8;
+            assert_eq!(old_frame(&c, false, &old), None, "the word above it is a local");
+            c.frames[0] = code.as_ptr() as u64 + 1;
+            assert_eq!(old_frame(&c, false, &old).as_deref(), Some("caller"), "but not right after push rbp");
+        }
+    }
 }

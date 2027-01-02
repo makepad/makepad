@@ -51,6 +51,7 @@ pub(crate) type FrameKey = (Option<String>, Option<String>);
 pub(crate) struct FrameState {
     pub iframe: NodeId,
     pub doc: NodeId,
+    pub raf_serial: u64,
     pub js: Option<FrameJsRealm>,
     /// Persistent `LocationProxy` membrane for this browsing context (kept across navigations).
     pub location_proxy: Option<ObjId>,
@@ -95,6 +96,11 @@ pub(crate) struct FrameState {
     /// The load whose `load` event waits for child frames.
     pub(crate) waits_for_frames: Option<u64>,
     pub parser: Option<HtmlParser>,
+    /// A new parser from document.open() keeps its Document and network load.
+    pub(crate) open_serial: u64,
+    /// An iframe opened from its own element load handler must not fire it again.
+    pub(crate) firing_element_load: bool,
+    pub(crate) suppress_element_load: bool,
     /// The browsing context name (`window.name`), kept across navigations of the frame.
     pub name: String,
     /// What the next document is made of, where its URL alone does not tell.
@@ -113,7 +119,7 @@ pub(crate) struct FrameState {
     /// `<script async>` being fetched; each runs as soon as it arrives.
     pub async_scripts: HashMap<u64, (NodeId, Url)>,
     /// Arrived deferred script sources `(text, final URL)` or the load error, by script id.
-    pub script_sources: HashMap<u64, Result<(String, String), String>>,
+    pub script_sources: HashMap<u64, Result<crate::scripts::ExternalScript, String>>,
     /// Deferred scripts are being run (re-entrancy guard).
     pub pending_defer_drain: bool,
     /// `DOMContentLoaded` has fired for the current document.
@@ -154,6 +160,8 @@ impl FrameState {
 
     /// Forgets every script load of the frame's current document.
     pub(crate) fn reset_scripts(&mut self) {
+        self.firing_element_load = false;
+        self.suppress_element_load = false;
         self.blocking_script = None;
         self.defer_scripts.clear();
         self.async_scripts.clear();
@@ -285,6 +293,8 @@ pub(crate) struct FrameTask {
 }
 
 impl FrameTask {
+    pub(crate) fn same_dom(self, h: &WebHost) -> bool { self.dom_id == h.page.dom.dom_id() }
+
     pub(crate) fn root(h: &WebHost) -> Self {
         Self { frame: None, doc: None, dom_id: h.page.dom.dom_id(), frame_gen: 0, doc_gen: 0,
             realm_incarnation: RealmId::ROOT_INCARNATION }
@@ -517,7 +527,7 @@ impl WebHost {
     pub(crate) fn frame_task_live(&self, task: FrameTask) -> bool {
         let Some(frame) = task.frame else { return task == FrameTask::root(self) };
         let Some(st) = self.frames.by_iframe.get(&frame) else { return false };
-        st.active && Some(st.doc) == task.doc && self.page.dom.dom_id() == task.dom_id
+        st.active && Some(st.doc) == task.doc && task.same_dom(self)
             && self.page.dom.handle(frame).is_some_and(|n| n.gen == task.frame_gen)
             && self.page.dom.handle(st.doc).is_some_and(|n| n.gen == task.doc_gen)
             && st.js.and_then(|js| self.frames.isolated_realms.get(&js.realm_id))
@@ -528,7 +538,7 @@ impl WebHost {
     /// Whether a navigation to another document waits for the turn of `iframe` to end.
     pub(crate) fn leaves_document(&self, iframe: NodeId) -> bool {
         let Some(frame) = self.frames.by_iframe.get(&iframe) else { return false };
-        !self.frames.joint.traversing(iframe) && self.actions.iter().any(|a| matches!(a, HostAction::FrameNavigateUrl(f, url)
+        !self.frames.joint.traversing(iframe) && self.actions.iter().any(|a| matches!(a, HostAction::FrameNavigateUrl { iframe: f, url, .. }
             if *f == iframe && url.scheme() != "javascript" && !frame.fragment_changes.iter().any(|(_, new)| new == url)))
     }
 
@@ -715,12 +725,14 @@ pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
     method(vm, h.bootstrap_root_proto("HTMLEmbedElement"), "getSVGDocument", 0, |cx, t, _| get_svg_document(cx, t, "embed"));
     reflected_attrs!(vm, proto, get_string, set_iframe_attr;
         "srcdoc" => "srcdoc", "frameBorder" => "frameborder",
-        "width" => "width", "height" => "height", "allow" => "allow",
-        "referrerPolicy" => "referrerpolicy", "loading" => "loading");
+        "width" => "width", "height" => "height", "allow" => "allow");
     method(vm, vm.global, "open", 0, crate::frames_nav::window_open);
     method(vm, vm.global, "close", 0, crate::frames_nav::window_close);
     h.frames.root_global = Some(vm.global);
-    crate::frames_nav::window_features::install_bars(vm, h, vm.global, true);
+    if h.config.worker_scope.is_none() {
+        crate::frames_nav::window_features::install_bar_interface(vm, h);
+        crate::frames_nav::window_features::install_bars(vm, h, vm.global, true);
+    }
     Ok(())
 }
 
@@ -732,6 +744,7 @@ pub(crate) fn snapshot_intrinsics(cx: &mut JsContext<'_>) -> JsResult<()> {
     let (vm, h) = host_parts(cx)?;
     hide_interface_objects(vm);
     if h.config.worker_scope.is_some() {
+        crate::worker_scope::finish(vm, h);
         crate::window_attributes::install(vm, h, vm.global);
         return Ok(());
     }
@@ -745,6 +758,7 @@ pub(crate) fn snapshot_intrinsics(cx: &mut JsContext<'_>) -> JsResult<()> {
     crate::frame_proxy::snapshot_pristine_webidl(vm, h);
     // After the snapshot, which clones the values into other realms.
     crate::window_attributes::install(vm, h, vm.global);
+    crate::platform_subsystems::late::seal(vm, h);
     Ok(())
 }
 
@@ -808,11 +822,41 @@ fn frame_key(e: &ElementData) -> FrameKey {
 /// `document.open()` in `iframe`: the document there now is no initial `about:blank` any more,
 /// and what was to take its place, asked for or on its way, is not coming.
 pub(crate) fn frame_opened(h: &mut WebHost, iframe: NodeId) {
-    let asked = |a: &HostAction| matches!(a, HostAction::FrameNavigate(f) | HostAction::FrameNavigateUrl(f, _) if *f == iframe);
+    let asked = |a: &HostAction| matches!(a, HostAction::FrameNavigate(f) | HostAction::FrameReload(f) | HostAction::FrameNavigateUrl { iframe: f, .. } if *f == iframe);
     let dropped = h.actions.iter().any(asked);
-    h.actions.retain(|a| !asked(a));
     let key = h.page.dom.element_data(iframe).filter(|_| dropped).map(frame_key);
+    if let Some(frame) = h.frames.by_iframe.get(&iframe) {
+        // Stop loading only for an ongoing navigation. Opening an idle
+        // document does not abort unrelated requests from that document.
+        let mut navigating = frame.pending_doc_url.is_some() || crate::frames_nav::leaving_document(h, iframe)
+            || h.actions.iter().any(|a| match a {
+                HostAction::FrameReload(id) => *id == iframe,
+                HostAction::FrameNavigate(id) if *id == iframe => key.as_ref().is_some_and(|(srcdoc, src)| {
+                    srcdoc.is_some() || src.as_deref().is_some_and(|s| !s.is_empty() && s != "about:blank" && !s.starts_with("javascript:"))
+                }),
+                _ => false,
+            });
+        let mut links = std::mem::take(&mut h.page.pending_link_clicks);
+        links.retain(|&node| {
+            let dom = &h.page.dom;
+            if !h.is_in_active_doc(node) || dom.get_attr(node, "download").is_some()
+                || h.resolve_target(node, dom.get_attr(node, "target")) != crate::frame_input::NavTarget::Frame(iframe) { return true; }
+            let Some(href) = dom.get_attr(node, "href") else { return true };
+            let Ok(url) = Url::parse_with_base(href, &h.document_base(h.owner_document(node))) else { return true };
+            if url.scheme() == "javascript" || url.fragment().is_some() && url.eq_excluding_fragment(&frame.url) { return true; }
+            navigating = true;
+            false
+        });
+        h.page.pending_link_clicks = links;
+        if navigating { h.abort_frame_requests(frame.doc); }
+    }
+    h.actions.retain(|a| !asked(a));
     if let Some(frame) = h.frames.by_iframe.get_mut(&iframe) {
+        frame.open_serial = frame.open_serial.wrapping_add(1);
+        frame.suppress_element_load = frame.firing_element_load;
+        frame.waits_for_frames = None;
+        frame.blocking_script = None;
+        frame.pending_defer_drain = false;
         frame.parser = None;
         frame.window_reusable = false;
         frame.initial_document = false;
@@ -835,9 +879,11 @@ fn content_frame(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<Opti
 
 fn get_content_window(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<JsValue> {
     let Some(n) = content_frame(cx, t, tag)? else { return Ok(JsValue::NULL) };
-    if ensure_frame_window(cx, n)?.is_none() {
-        return Ok(JsValue::NULL);
-    }
+    content_window(cx, n)
+}
+
+pub(crate) fn content_window(cx: &mut JsContext, n: NodeId) -> JsResult<JsValue> {
+    if ensure_frame_window(cx, n)?.is_none() { return Ok(JsValue::NULL); }
     let (vm, h) = host_parts(cx)?;
     let caller = crate::frame_proxy::caller_context(vm, h);
     Ok(crate::frame_proxy::window_ref_for(vm, h, Some(n), caller)
@@ -956,7 +1002,7 @@ fn frame_aware_raf(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue]) -> JsResul
     let target = with_host(cx, |vm, h| {
         if !vm.is_callable(cb) { return Err(vm.type_error("Expected a frame callback")); }
         let (frame, window) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
-        let id = h.frame_callback_id(vm)?;
+        let id = h.frame_callback_id(vm, frame)?;
         let Some(iframe) = frame else {
             h.raf_queue.push_back((id, cb.as_obj().unwrap(), None));
             return Ok((id, None));
@@ -1007,7 +1053,8 @@ pub(crate) fn raf_trampoline(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) 
         };
         let Some(callback) = cb.as_obj() else { return Ok(JsValue::UNDEFINED) };
         let receiver = with_host(cx, |vm, h| Ok(callback_window(vm, h, Some(iframe), callback)))?;
-        cx.call(cb, JsValue::from_obj(receiver), &[ts])
+        crate::events_extra::call_and_report(cx, cb, JsValue::from_obj(receiver), &[ts])?;
+        Ok(JsValue::UNDEFINED)
     })
 }
 
@@ -1026,7 +1073,7 @@ fn rebind_frame_window(vm: &mut Vm, h: &mut WebHost, iframe: NodeId, doc: NodeId
             if *owner == (iframe, old) { owner.1 = doc; }
         }
     }
-    let time_origin = h.clock.coarsened_now();
+    let time_origin = h.frames.by_iframe[&iframe].timing.navigation_start_ms;
     h.sub.wiz.perf.restart_window(js.realm_id, time_origin);
     bind_document(vm, h, iframe, doc, window, js.parent_window);
     crate::cookie_store_js::note_document(h, js.realm_id, iframe);
@@ -1085,6 +1132,8 @@ pub(crate) fn install_frame_window(cx: &mut JsContext<'_>, iframe: NodeId, doc: 
         Ok(kept.is_some())
     })?;
     if kept { return Ok(()); }
+    // The frame's realm copies the page's whole one.
+    crate::platform_subsystems::late::install(cx)?;
     let frame_origin = with_host(cx, |_, h| Ok(h.document_origin(doc)))?;
     let realm_id = crate::frame_proxy::ensure_isolated_realm(cx, &frame_origin, iframe)?;
     with_host(cx, |vm, h| {
@@ -1166,10 +1215,13 @@ pub(crate) fn install_frame_window(cx: &mut JsContext<'_>, iframe: NodeId, doc: 
 /// What inserting an `<iframe>` does before the inserting script goes on: its window exists,
 /// and one that stays on the initial document (no `src`, or `about:blank`) has fired `load`.
 pub(crate) fn ensure_frame(cx: &mut JsContext<'_>, iframe: NodeId) -> JsResult<Option<NodeId>> {
-    let fresh = with_host(cx, |_, h| Ok(h.frames.by_iframe.get(&iframe).is_none_or(|f| !f.active || f.loaded_key.is_none())))?;
     let Some(doc) = ensure_frame_window(cx, iframe)? else { return Ok(None) };
-    if !fresh { return Ok(Some(doc)); }
     let announce = with_host(cx, |_, h| {
+        // Looking up window[i] between a src mutation and navigation must
+        // never announce the old document as a fresh initial about:blank.
+        if !h.frames.by_iframe.get(&iframe).is_some_and(|f| f.window_reusable && f.loaded_key.is_none()) {
+            return Ok(false);
+        }
         let dom = &h.page.dom;
         if !dom.element_data(iframe).is_some_and(|e| e.is_html("iframe")) || dom.get_attr(iframe, "srcdoc").is_some() { return Ok(false); }
         let src = dom.get_attr(iframe, "src").map(|s| s.trim().to_owned());
@@ -1179,13 +1231,25 @@ pub(crate) fn ensure_frame(cx: &mut JsContext<'_>, iframe: NodeId) -> JsResult<O
         let Some(frame) = h.frames.by_iframe.get_mut(&iframe) else { return Ok(false) };
         frame.loaded_key = Some((None, src));
         frame.window_reusable = false;
+        frame.firing_element_load = true;
         if let Some(url) = url {
             frame.url = url.clone();
             h.documents.urls.insert(frame.doc, url);
         }
         Ok(true)
     })?;
-    if announce { crate::platform_js::fire_at(cx, iframe, "Event", "load", false, false)?; }
+    if announce {
+        // The synchronous initial load has the same reentrancy rules as a
+        // navigation. A document opened by its listener must not refire it.
+        let result = crate::platform_js::fire_at(cx, iframe, "Event", "load", false, false);
+        with_host(cx, |_, h| {
+            if let Some(frame) = h.frames.by_iframe.get_mut(&iframe).filter(|f| f.doc == doc) {
+                frame.firing_element_load = false;
+            }
+            Ok(())
+        })?;
+        result?;
+    }
     Ok(Some(doc))
 }
 
@@ -1279,7 +1343,7 @@ pub(crate) fn load_hinted(h: &mut WebHost, node: NodeId) {
         if !matches!(url.scheme(), "http" | "https") { return; }
         h.settle_meta_policies(doc);
         if !h.csp_allows_request(doc, &crate::csp::Request::new(&url, crate::csp::Destination::Prefetch), None) {
-            h.page.pending_script_errors.push_back(node);
+            h.page.dom_tasks.push_back(crate::events_extra::DomTask::ScriptError(node));
             return;
         }
         // A passive load with no destination is attributed to the top document.
@@ -1336,6 +1400,8 @@ fn discard_frame(h: &mut WebHost, iframe: NodeId) {
     if let Some(frame) = h.frames.by_iframe.get_mut(&iframe) {
         h.webmcp.clear_document(frame.doc);
         frame.active = false;
+        h.documents.xml_steps.remove(&frame.doc);
+        h.documents.stopped_parsers.entry(frame.doc).or_insert(crate::documents::ParserStop::Detached);
         h.events.detached_frame_docs.insert(frame.doc);
         frame.load_id = frame.load_id.wrapping_add(1);
         frame.parser = None;
@@ -1385,6 +1451,13 @@ pub(crate) fn attr_changed(h: &mut WebHost, node: NodeId, key: &str) {
     if embedder && !is_document_embed(e) { return disconnected_subtree(h, node); }
     if let Some(frame) = h.frames.by_iframe.get_mut(&node) {
         frame.loaded_key = None;
+        // A load listener can start another inline navigation. Give already
+        // queued tasks (including messages from the old document) a turn.
+        if frame.firing_element_load && frame.js.is_some() {
+            let target = FrameTask::of(h, Some(node));
+            h.timers.posted.navigate(target);
+            return;
+        }
     }
     h.actions.push(HostAction::FrameNavigate(node));
 }
@@ -1401,6 +1474,17 @@ pub(crate) fn discover_iframes(h: &mut WebHost, doc: NodeId) {
 }
 
 impl PageSession {
+    pub(crate) fn fire_frame_element_load(&mut self, iframe: NodeId, events: &mut Events) {
+        let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe).filter(|f| f.active) else { return };
+        if frame.firing_element_load || frame.suppress_element_load { return; }
+        let doc = frame.doc;
+        frame.firing_element_load = true;
+        self.fire_node(iframe, "load", "Event", false, false, EventInit::default(), events);
+        if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe).filter(|f| f.doc == doc) {
+            frame.firing_element_load = false;
+        }
+    }
+
     pub(crate) fn release_frame_load(&mut self, iframe: NodeId) {
         if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) {
             if frame.counting_load {
@@ -1439,7 +1523,10 @@ impl PageSession {
             self.host.settle_meta_policies(parent);
             self.host.upgrade_insecure(parent, &mut job.url);
         }
-        if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) { frame.pending_doc_url = Some(job.url.clone()); }
+        if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) {
+            frame.pending_doc_url = Some(job.url.clone());
+            frame.next.started_ms = Some(self.host.clock.coarsened_now());
+        }
         self.devtools_net_asked(fetch_id.0, ResourceKind::FrameDoc { iframe_id, load_id }, &job.url);
         if !popup && !self.host.csp_allows_frame(iframe, &job.url, None) { job.url = crate::csp::refused_url(); }
         let may_embed = !popup && self.config.frame_responses.is_some();
@@ -1501,7 +1588,7 @@ impl PageSession {
             if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe).filter(|f| !f.counting_load) {
                 frame.loaded_key = Some(key);
                 frame.window_reusable = false;
-                self.fire_node(iframe, "load", "Event", false, false, EventInit::default(), events);
+                self.fire_frame_element_load(iframe, events);
                 return;
             }
         }
@@ -1556,11 +1643,9 @@ impl PageSession {
         let Ok(mut url) = Url::parse_with_base(&src, &parent_base) else { return };
         crate::charset::encode_url_query(&mut url, &src, self.host.document_charset(parent_doc));
         if url.scheme() == "javascript" {
-            // It runs in the document there, so only for one that may reach into it.
-            let parent = self.host.frames.frame_of_doc(parent_doc);
-            let allowed = crate::frame_proxy::contexts_same_origin_domain(&self.host, parent, Some(iframe));
-            if !(allowed && self.navigate_frame_javascript(iframe, load_id, url, events)) && initial_insertion {
-                self.fire_node(iframe, "load", "Event", false, false, EventInit::default(), events);
+            if !self.navigate_frame_javascript(iframe, load_id, parent_doc, url, events) && initial_insertion
+                && self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.active && f.load_id == load_id) {
+                self.fire_frame_element_load(iframe, events);
             }
             return;
         }
@@ -1578,6 +1663,7 @@ impl PageSession {
         if self.discard_closing_popup(iframe, events) { return; }
         let Some(frame) = self.host.frames.by_iframe.get(&iframe) else { return };
         if frame.fragment_changes.front().is_some_and(|(_, new)| new == &url) {
+            self.host.frames.by_iframe.get_mut(&iframe).unwrap().nav_source = None;
             return self.announce_fragment_change(iframe, events);
         }
         // A traversal on its way to another document wins over what script asks for meanwhile.

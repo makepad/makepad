@@ -49,7 +49,7 @@ fn share_disjoint_slots(f: &Func, min: u32, addressed: &[bool], colors: Option<V
     let mut to = colors.unwrap_or_else(|| (0..ns as u32).collect());
     let mut sites = vec![Vec::new(); ns];
     for (b, block) in f.blocks.iter().enumerate() {
-        for i in &block.insts {
+        for i in block.insts {
             if let Inst::SlotAddr(_, s) = i {
                 let root = to[*s as usize] as usize;
                 if f.slots[root].size >= min { sites[root].push(b as u32); }
@@ -81,7 +81,7 @@ fn share_disjoint_slots(f: &Func, min: u32, addressed: &[bool], colors: Option<V
                     if marks[b] == root { continue; }
                     marks[b] = root;
                     if reverse { stack.extend_from_slice(&preds[b]); }
-                    else { stack.extend(f.blocks[b].term.succs()); }
+                    else { stack.extend(f.blocks[b].term.succs(&f.ops)); }
                 }
             }
         }
@@ -93,7 +93,7 @@ fn share_disjoint_slots(f: &Func, min: u32, addressed: &[bool], colors: Option<V
 fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync::OnceLock<String>) -> Option<Vec<u32>> {
     let ns = f.slots.len();
     let nb = f.blocks.len();
-    let (der, esc, arg_ok) = slot_sets(f)?;
+    let (der, esc, arg_ok, kept) = slot_sets(f)?;
     // candidate slots: big, not escaping; the largest COLOR_MAX of them (colouring is
     // candidates x colours x block words: a big inlined function has thousands of slots)
     const COLOR_MAX: usize = 1024;
@@ -124,14 +124,14 @@ fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync
     let mut exact_slot = vec![u32::MAX; f.vregs.len()];
     let mut sret_uses = vec![0u32; ns];
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in b.insts {
             if let Inst::SlotAddr(d, sl) = i {
                 if exact[d.0 as usize] {
                     exact_slot[d.0 as usize] = *sl;
                 }
             }
-            if let Inst::Call(Callee::Fn(id), args, _) = i {
-                if f.sret_callees.contains(id) {
+            if let Some(c @ CallRef { callee: Callee::Fn(_), args, .. }) = f.ops.as_call(i) {
+                if c.sret() {
                     if let Some(a) = args.first() {
                         for &sl in &der[a.0 as usize] {
                             sret_uses[sl as usize] += 1;
@@ -206,16 +206,16 @@ fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync
                         each(*x, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
                     }
                 }
-                Inst::Call(c, args, _) => {
-                    let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
+                _ if let Some(call @ CallRef { callee: c, args, .. }) = f.ops.as_call(i) => {
+                    let sret = matches!(c, Callee::Fn(_)) && call.sret();
                     if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                        each(*v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
+                        each(v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
                     }
                     for (j, a) in args.iter().enumerate() {
                         each(*a, &mut |k| {
                             let s = cand[k];
                             let only = der[a.0 as usize].len() == 1;
-                            let kind = if sret && j == 0 && only && f.slots[s].ret && sret_uses[s] == 1 && exact_slot[a.0 as usize] as usize == s && !args[1..].iter().any(|x| der[x.0 as usize].contains(&(s as u32))) {
+                            let kind = if sret && j == 0 && only && f.slots[s].ret() && sret_uses[s] == 1 && exact_slot[a.0 as usize] as usize == s && !args[1..].iter().any(|x| der[x.0 as usize].contains(&(s as u32))) {
                                 KILL
                             } else if arg_ok[s] && only {
                                 CONSUME
@@ -226,39 +226,41 @@ fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync
                         });
                     }
                 }
-                _ => for_uses(i, |v| each(v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext))),
+                _ => for_uses(&f.ops, i, |v| each(v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext))),
             }
         }
-        term_uses(&b.term, &mut tu);
+        term_uses(&f.ops, &b.term, &mut tu);
         let p = 2 * b.insts.len() as u32;
         for v in &tu {
             each(*v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
         }
     }
-    let live = if let Some(positions) = f.baseline.then(|| slot_linear_positions(f)).flatten() {
+    let (live, through) = if let Some(positions) = f.baseline().then(|| slot_linear_positions(f)).flatten() {
         // No back edges or joins: the access pass above already gives each slot's
         // lifetime. Combine the blocks' intervals in execution order, without CFG
         // fixed points or a second vreg-liveness analysis for born slots.
-        acc.iter().map(|accesses| {
+        let live = acc.iter().zip(&cand).map(|(accesses, &s)| {
             let mut lo = u32::MAX;
             let mut hi = 0;
             for &(b, a, z) in accesses {
                 lo = lo.min(positions[b as usize] + a);
                 hi = hi.max(positions[b as usize] + z);
             }
-            if lo == u32::MAX { Vec::new() } else { vec![(0, lo, hi)] }
-        }).collect()
+            if lo == u32::MAX { Vec::new() } else { vec![(0, lo, if kept[s] { u32::MAX } else { hi })] }
+        }).collect();
+        (live, vec![0; nc * nb.div_ceil(64)])
     } else {
-        slot_live_intervals(f, &cand, &der, &acc, &ent, &ext)
+        slot_live_intervals(f, &cand, &der, &acc, &ent, &ext, &kept)
     };
     // RELAX_COLOR_TRACE=<name substring>: each slot of the matching fns, escaping or not
     if let Some(w) = relax_session::phase::env_once(trace, "RELAX_COLOR_TRACE") {
-        if f.name.contains(w) {
+        if f.name().contains(w) {
             for s in 0..ns {
                 if f.slots[s].size >= min && addressed[s] {
                     let k = ci[s];
                     let iv: &[(u32, u32, u32)] = if k != usize::MAX { &live[k] } else { &[] };
-                    eprintln!("color {}: slot {} size {} escapes {} candidate {} live {:?}", f.name, s, f.slots[s].size, esc[s], k != usize::MAX, iv);
+                    let whole: Vec<usize> = (0..nb).filter(|b| k != usize::MAX && through[k * nb.div_ceil(64) + b / 64] >> (b % 64) & 1 != 0).collect();
+                    eprintln!("color {}: slot {} size {} escapes {} candidate {} live {:?} through {:?}", f.name(), s, f.slots[s].size, esc[s], k != usize::MAX, iv, whole);
                 }
             }
         }
@@ -266,25 +268,38 @@ fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync
     // greedy colouring, biggest first; a colour's storage is its first (largest) member's. A
     // candidate takes the first colour none of whose members' intervals meets one of its own:
     // per block, the intervals placed there with their colours (merging each colour's interval
-    // list per placement and walking it per test was quadratic in a big function)
+    // list per placement and walking it per test was quadratic in a big function). The blocks a
+    // slot is live all through meet every interval there: one bit each, and per colour those of its
+    // members (`thru`) and the blocks any member is live in at all (`touch`).
+    let bw = nb.div_ceil(64);
     let mut order: Vec<usize> = (0..nc).collect();
     order.sort_by(|&x, &y| f.slots[cand[y]].size.cmp(&f.slots[cand[x]].size).then(x.cmp(&y)));
     let mut occ: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nb];
     let mut reps: Vec<usize> = Vec::new();
+    let mut thru: Vec<u64> = Vec::new();
+    let mut touch: Vec<u64> = Vec::new();
+    let mut mine = vec![0u64; bw];
     let mut hit: Vec<u32> = Vec::new();
     let mut to: Vec<u32> = (0..ns as u32).collect();
     let mut shared = false;
     for (n, k) in order.into_iter().enumerate() {
         let s = cand[k];
         let stamp = n as u32 + 1;
+        let whole = &through[k * bw..(k + 1) * bw];
+        mine.copy_from_slice(whole);
         for &(b, lo, hi) in &live[k] {
+            mine[b as usize / 64] |= 1 << (b % 64);
             for &(c, x, y) in &occ[b as usize] {
                 if !(y < lo || hi < x) {
                     hit[c as usize] = stamp;
                 }
             }
         }
-        let c = match (0..reps.len()).find(|&c| hit[c] != stamp) {
+        let meets = |c: usize| {
+            let at = c * bw..(c + 1) * bw;
+            whole.iter().zip(&touch[at.clone()]).any(|(x, y)| x & y != 0) || mine.iter().zip(&thru[at]).any(|(x, y)| x & y != 0)
+        };
+        let c = match (0..reps.len()).find(|&c| hit[c] != stamp && !meets(c)) {
             Some(c) => {
                 to[s] = reps[c] as u32;
                 shared = true;
@@ -293,9 +308,15 @@ fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync
             None => {
                 reps.push(s);
                 hit.push(0);
+                thru.resize(reps.len() * bw, 0);
+                touch.resize(reps.len() * bw, 0);
                 reps.len() - 1
             }
         };
+        for j in 0..bw {
+            thru[c * bw + j] |= whole[j];
+            touch[c * bw + j] |= mine[j];
+        }
         for &(b, lo, hi) in &live[k] {
             occ[b as usize].push((c as u32, lo, hi));
         }
@@ -317,23 +338,28 @@ pub fn slot_linear_positions(f: &Func) -> Option<Vec<u32>> {
         }
         positions[b] = pos;
         seen += 1;
-        pos += 2 * f.blocks[b].insts.len() as u32 + 2;
+        pos += 2 * f.blocks.insts(b).len() as u32 + 2;
         match f.blocks[b].term {
             Term::Jump(next) => b = next as usize,
-            Term::Ret(_) | Term::Unreachable | Term::Resume => return (seen == f.blocks.len()).then_some(positions),
+            any_ret!() | Term::Unreachable | Term::Resume => return (seen == f.blocks.len()).then_some(positions),
             Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..) | Term::Invoke(..) => return None,
         }
     }
 }
 
-pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Vec<(u32, u32, u32)>], ent: &[Vec<Option<bool>>], ext: &[Vec<bool>]) -> Vec<Vec<(u32, u32, u32)>> {
+/// Where each candidate is live: its intervals in the blocks it is live in part of, and as a bit
+/// per block (`nb.div_ceil(64)` words per candidate) the blocks it is live all through. A slot
+/// live across a big function, as each one a call may keep the address of, has one interval at
+/// most per block that accesses it.
+pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Vec<(u32, u32, u32)>], ent: &[Vec<Option<bool>>], ext: &[Vec<bool>], kept: &[bool]) -> (Vec<Vec<(u32, u32, u32)>>, Vec<u64>) {
     let nb = f.blocks.len();
     let nc = cand.len();
     // Live intervals per candidate, (block, first, last position) in block order: where the
     // slot may hold a value (W: forward from its accesses, ended by an argument copy's
     // consuming call -- the callee owns the copy, the caller never reads it) that may still be
     // read (R: backward from its reads, ended by a whole write -- a copy over all of it, or the
-    // call it is the result buffer of). Within a block from its entry when live there, else
+    // call it is the result buffer of; from everywhere when a call may keep its address: whatever
+    // runs later may read it through that copy). Within a block from its entry when live there, else
     // from its first access, to its end when live there, else to its last access.
     // All candidates at once, one bit each (per-candidate walks over the CFG were most of the
     // analysis' cost at cold start: a slot live across a big function walked all of it).
@@ -365,6 +391,14 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     let mut w_out = w_gen.clone();
     let mut r_in = r_gen.clone();
     let mut r_out = vec![0u64; nb * w];
+    let mut keep = vec![0u64; w];
+    for (k, _) in cand.iter().enumerate().filter(|x| kept[*x.1]) {
+        keep[k / 64] |= 1 << (k % 64);
+    }
+    for (o, x) in r_in.iter_mut().zip(&mut r_out).enumerate() {
+        *x.0 |= keep[o % w];
+        *x.1 |= keep[o % w];
+    }
     let order = block_rpo(f);
     // without a loop (every edge goes later in the order) one sweep per direction is the fixed
     // point; with one, sweeps run until nothing changes
@@ -372,7 +406,7 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     // predecessors: block b's are preds[preds_at[b]..preds_at[b + 1]]
     let mut preds_at = vec![0u32; nb + 1];
     for b in &f.blocks {
-        for s in b.term.succs() {
+        for s in b.term.succs(&f.ops) {
             preds_at[s as usize + 1] += 1;
         }
     }
@@ -382,7 +416,7 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     let mut preds = vec![0u32; preds_at[nb] as usize];
     let mut fill = preds_at.clone();
     for (bi, b) in f.blocks.iter().enumerate() {
-        for s in b.term.succs() {
+        for s in b.term.succs(&f.ops) {
             preds[fill[s as usize] as usize] = bi as u32;
             fill[s as usize] += 1;
         }
@@ -415,7 +449,7 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
         for &b in order.iter().rev() {
             let b = b as usize;
             let at = b * w;
-            for s in f.blocks[b].term.succs() {
+            for s in f.blocks[b].term.succs(&f.ops) {
                 for j in 0..w {
                     // (r_out only grows: successors' sets only do)
                     let x = r_out[at + j] | r_in[s as usize * w + j];
@@ -425,7 +459,8 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
             }
             for j in 0..w {
                 let o = at + j;
-                let y = r_gen[o] | (r_out[o] & (!has[o] | r_pass[o]));
+                // (r_in only grows: it starts full for a kept slot)
+                let y = r_in[o] | r_gen[o] | (r_out[o] & (!has[o] | r_pass[o]));
                 changed |= y != r_in[o];
                 r_in[o] = y;
             }
@@ -434,10 +469,12 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     }
     // intervals, in block order: within a block from its entry when live there, else from the
     // first access, to its end when live there, else to the last access
+    let bw = nb.div_ceil(64);
     let mut live: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); nc];
+    let mut through = vec![0u64; nc * bw];
     let mut ai = vec![0usize; nc];
     for b in 0..nb {
-        let end = 2 * f.blocks[b].insts.len() as u32 + 1;
+        let end = 2 * f.blocks.insts(b).len() as u32 + 1;
         for j in 0..w {
             let o = b * w + j;
             let lin = w_in[o] & r_in[o];
@@ -448,12 +485,17 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
                 m &= m - 1;
                 let k = j * 64 + t as usize;
                 let (li, lo) = (lin >> t & 1 != 0, lout >> t & 1 != 0);
+                let (mut x, mut y) = (0, end);
                 if has[o] >> t & 1 != 0 {
-                    let (_, x, y) = acc[k][ai[k]];
+                    let a = acc[k][ai[k]];
                     ai[k] += 1;
-                    live[k].push((b as u32, if li { 0 } else { x }, if lo { end } else { y }));
+                    if !li { x = a.1; }
+                    if !lo { y = a.2; }
+                }
+                if x == 0 && y == end {
+                    through[k * bw + b / 64] |= 1 << (b % 64);
                 } else {
-                    live[k].push((b as u32, 0, end));
+                    live[k].push((b as u32, x, y));
                 }
             }
         }
@@ -467,10 +509,11 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     // what the reachability above cannot (it makes every slot a loop body touches live around
     // the whole loop). Passes move, sink and duplicate SlotAddrs (and inlined bodies come
     // optimised), so this holds only for `Slot::born` slots of a baseline body.
-    if f.baseline && cand.iter().any(|&s| f.slots[s].born) {
-        born_liveness_in(f, cand, der, &mut live, &order, loops);
+    let born: Vec<bool> = f.slots.iter().zip(kept).map(|(s, &kept)| s.born() && !kept).collect();
+    if f.baseline() && cand.iter().any(|&s| born[s]) {
+        born_liveness(f, cand, der, &born, &mut live, &mut through, &order, loops);
     }
-    live
+    (live, through)
 }
 
 /// Per vreg: defined once, by a SlotAddr (the slot's own address, offset 0).
@@ -479,11 +522,11 @@ pub fn slot_addr_vregs(f: &Func) -> Vec<bool> {
     let mut ndef = vec![0u32; nv];
     let mut sa = vec![false; nv];
     for p in &f.params {
-        ndef[p.0 as usize] += 1;
+        ndef[p.vreg.0 as usize] += 1;
     }
     for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
+        for i in b.insts {
+            for_defs(&f.ops, i, |d| ndef[d.0 as usize] += 1);
             if let Inst::SlotAddr(d, _) = i {
                 sa[d.0 as usize] = true;
             }
@@ -502,16 +545,16 @@ pub fn slot_addr_positions(f: &Func, at: &[i64]) -> Vec<i64> {
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
-        ndef[p.0 as usize] += 1;
+        ndef[p.vreg.0 as usize] += 1;
     }
     for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
+        for i in b.insts {
+            for_defs(&f.ops, i, |d| ndef[d.0 as usize] += 1);
         }
     }
     let mut pos = vec![i64::MIN; nv];
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in b.insts {
             if let Inst::SlotAddr(d, s) = i {
                 if ndef[d.0 as usize] == 1 {
                     if let Some(&a) = at.get(*s as usize) {
@@ -525,7 +568,7 @@ pub fn slot_addr_positions(f: &Func, at: &[i64]) -> Vec<i64> {
     while grew {
         grew = false;
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 let (d, s, k) = match i {
                     Inst::Mov(d, s) => (*d, *s, 0),
                     Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, s, k) => (*d, *s, *k),
@@ -561,11 +604,11 @@ pub fn copy_overlap(pos: &[i64], dst: VReg, src: VReg, n: u32) -> i64 {
 /// verify-mode build error).
 pub fn overlapping_copy_at(f: &Func, pos: &[i64]) -> Option<String> {
     for (bi, b) in f.blocks.iter().enumerate() {
-        for i in &b.insts {
+        for i in b.insts {
             if let Inst::Copy(d, s, n) = i {
                 let delta = copy_overlap(pos, *d, *s, *n);
                 if delta != 0 {
-                    return Some(format!("{}: b{} copy between overlapping frame bytes (dst - src = {} of {} bytes): {:?}", f.name, bi, delta, n, i));
+                    return Some(format!("{}: b{} copy between overlapping frame bytes (dst - src = {} of {} bytes): {:?}", f.name(), bi, delta, n, i));
                 }
             }
         }
@@ -612,13 +655,13 @@ pub fn reachable_rpo(f: &Func) -> (Vec<u32>, Vec<bool>) {
     let mut stack: Vec<(u32, crate::rir::Succs)> = Vec::new();
     if nb > 0 {
         seen[0] = true;
-        stack.push((0, f.blocks[0].term.succs()));
+        stack.push((0, f.blocks[0].term.succs(&f.ops)));
     }
     while let Some((b, it)) = stack.last_mut() {
         match it.next() {
             Some(s) if !seen[s as usize] => {
                 seen[s as usize] = true;
-                stack.push((s, f.blocks[s as usize].term.succs()));
+                stack.push((s, f.blocks[s as usize].term.succs(&f.ops)));
             }
             Some(_) => {}
             None => {
@@ -638,27 +681,21 @@ fn has_back_edge(f: &Func, order: &[u32]) -> bool {
     for (k, &b) in order.iter().enumerate() {
         at[b as usize] = k as u32;
     }
-    f.blocks.iter().enumerate().any(|(b, blk)| blk.term.succs().any(|s| at[s as usize] <= at[b]))
+    f.blocks.iter().enumerate().any(|(b, blk)| blk.term.succs(&f.ops).any(|s| at[s as usize] <= at[b]))
 }
 
-/// `slot_colors` for the `Slot::born` candidates of a baseline body: their intervals narrowed
+/// `slot_colors` for the candidates in `born_slots` of a baseline body: their intervals narrowed
 /// to where a value derived from their address is live (backward liveness of those values;
 /// within a block from the entry when one is live in, else from its first reference, to the
 /// end when one is live out, else to its last reference).
-pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<(u32, u32, u32)>]) {
-    let order = block_rpo(f);
-    let loops = has_back_edge(f, &order);
-    born_liveness_in(f, cand, der, live, &order, loops)
-}
-
-/// `born_liveness` with the block order and whether `f` has a loop.
-fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<(u32, u32, u32)>], order: &[u32], loops: bool) {
+/// `order`: the blocks (`block_rpo`); `loops`: whether `f` has a loop.
+fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], born_slots: &[bool], live: &mut [Vec<(u32, u32, u32)>], through: &mut [u64], order: &[u32], loops: bool) {
     let nb = f.blocks.len();
     let ns = f.slots.len();
     let nc = cand.len();
     let mut ci = vec![usize::MAX; ns];
     for (k, &s) in cand.iter().enumerate() {
-        if f.slots[s].born {
+        if born_slots[s] {
             ci[s] = k;
         }
     }
@@ -700,8 +737,8 @@ fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<
         for (ii, i) in b.insts.iter().enumerate() {
             // positions as slot_colors' (a reference takes both of its instruction's)
             let p = 2 * ii as u32;
-            for_uses(i, |v| read(v, p, &mut refs, &defined_in));
-            for_defs(i, |v| {
+            for_uses(&f.ops, i, |v| read(v, p, &mut refs, &defined_in));
+            for_defs(&f.ops, i, |v| {
                 let x = idx[v.0 as usize];
                 if x != u32::MAX {
                     defined_in[x as usize] = bi as u32;
@@ -709,7 +746,7 @@ fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<
                 }
             });
         }
-        term_uses(&b.term, &mut tu);
+        term_uses(&f.ops, &b.term, &mut tu);
         for v in &tu {
             read(*v, 2 * b.insts.len() as u32, &mut refs, &defined_in);
         }
@@ -749,7 +786,7 @@ fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<
             for &bi in order.iter().rev() {
                 let bi = bi as usize;
                 let at = bi * w;
-                for s in f.blocks[bi].term.succs() {
+                for s in f.blocks[bi].term.succs(&f.ops) {
                     for j in 0..w {
                         let o = lout[at + j] | lin[s as usize * w + j];
                         changed |= o != lout[at + j];
@@ -818,24 +855,32 @@ fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<
         }
     }
     // narrowed: the intersection of both (each covers every position the slot is live at)
+    let bw = nb.div_ceil(64);
     for (k, &s) in cand.iter().enumerate() {
-        if !f.slots[s].born {
+        if !born_slots[s] {
             continue;
         }
-        let (a, b) = (&live[k], &born[k]);
-        let mut out = Vec::with_capacity(a.len());
-        let mut j = 0;
-        for &(blk, x, y) in a.iter() {
-            while j < b.len() && b[j].0 < blk {
-                j += 1;
-            }
-            if j < b.len() && b[j].0 == blk {
-                let (lo, hi) = (x.max(b[j].1), y.min(b[j].2));
-                if lo <= hi {
-                    out.push((blk, lo, hi));
-                }
+        let whole = &mut through[k * bw..(k + 1) * bw];
+        let mut out = Vec::new();
+        let mut part = live[k].iter().peekable();
+        let mut still = vec![0u64; bw];
+        for &(blk, x, y) in &born[k] {
+            let (j, bit) = (blk as usize / 64, 1u64 << (blk % 64));
+            while part.next_if(|p| p.0 < blk).is_some() {}
+            let (lo, hi) = if whole[j] & bit != 0 {
+                (x, y)
+            } else if let Some(p) = part.next_if(|p| p.0 == blk) {
+                (x.max(p.1), y.min(p.2))
+            } else {
+                continue;
+            };
+            if lo == 0 && hi == 2 * f.blocks.insts(blk as usize).len() as u32 + 1 {
+                still[j] |= bit;
+            } else if lo <= hi {
+                out.push((blk, lo, hi));
             }
         }
+        whole.copy_from_slice(&still);
         live[k] = out;
     }
 }
@@ -883,9 +928,9 @@ fn layout(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_ov
         return (Vec::new(), off, Vec::new());
     }
     let used = crate::rir::used_slots(f);
-    // Small baseline frames do not repay the address/lifetime analysis. Keep
-    // colouring sizeable frames: recursive parsers rely on their stack savings.
-    let share = share && (!f.baseline || ns >= 8 && f.slots.iter().map(|s| s.size as u64).sum::<u64>() >= BASELINE_SLOT_SHARE_MIN_BYTES);
+    // Small baseline frames do not repay the address/lifetime analysis. Colour every sizeable
+    // one, however few its slots: recursive parsers and kernel stacks rely on the savings.
+    let share = share && (!f.baseline() || baseline_worth_sharing(f, &used));
     let thresholds = SlotThresholds { slot: SLOT_SHARE_MIN, total: min_share_bytes };
     let to = if share { slot_colors_used(f, thresholds, &used) } else { None };
     let mut at = vec![off; ns];
@@ -893,19 +938,19 @@ fn layout(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_ov
     let Some(to) = to else {
         for (s, slot) in f.slots.iter().enumerate() {
             if used[s] {
-                (at[s], over[s]) = place_storage(&mut off, slot.size, slot.align.max(min_align(slot.size)), pad_over);
+                (at[s], over[s]) = place_storage(&mut off, slot.size, slot.align().max(min_align(slot.size)), pad_over);
             }
         }
         return (at, off, over);
     };
     // a shared storage's size and alignment: its members' largest
     let mut size: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
-    let mut align: Vec<u32> = f.slots.iter().map(|s| s.align.max(1)).collect();
+    let mut align: Vec<u32> = f.slots.iter().map(|s| s.align().max(1)).collect();
     for s in 0..ns {
         let r = to[s] as usize;
         if r != s && used[s] {
             size[r] = size[r].max(f.slots[s].size);
-            align[r] = align[r].max(f.slots[s].align.max(1));
+            align[r] = align[r].max(f.slots[s].align().max(1));
         }
     }
     for s in 0..ns {
@@ -923,19 +968,34 @@ fn layout(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_ov
     (at, off, over)
 }
 
+/// Whether a baseline frame is worth `slot_colors_used`: two addressed slots or more, and either
+/// a large one or a large sum.
+fn baseline_worth_sharing(f: &Func, used: &[bool]) -> bool {
+    let (mut n, mut largest, mut total) = (0, 0, 0u64);
+    for (s, _) in f.slots.iter().zip(used).filter(|x| *x.1) {
+        n += 1;
+        largest = largest.max(s.size);
+        total += u64::from(s.size);
+    }
+    n >= 2 && (largest >= BASELINE_SLOT_SHARE_LARGE || total >= BASELINE_SLOT_SHARE_MIN_BYTES)
+}
+
 /// slots from this size up share storage when their lifetimes cannot overlap (slot_layout)
 pub const SLOT_SHARE_MIN: u32 = 8;
 
 /// functions whose slots of that size take less than this keep them apart (slot_colors)
 pub const SLOT_SHARE_MIN_BYTES: u64 = 256;
 const BASELINE_SLOT_SHARE_MIN_BYTES: u64 = 4096;
+const BASELINE_SLOT_SHARE_LARGE: u32 = 512;
 
 /// color_slots' address analysis: the SET of slots (up to SLOT_SET_MAX) each value may point
 /// into -- through moves, address arithmetic, selects and calls (a call's results may point
 /// into any slot its arguments point into: `slice::get(&a, &b) -> &T`); a value that may point
 /// into several slots keeps all of them live where it is used, instead of making them escape.
-/// esc[s]: an address into s is stored to memory, returned, a parameter, or in a set too big.
-pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
+/// Returns the sets, then per slot: `esc`, an address into it is stored to memory, returned, or in a
+/// set too big; whether it is an argument copy its one call consumes; and `kept`, a call may keep
+/// an address into it: every later read of memory may be one of the slot.
+pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>, Vec<bool>)> {
     const SLOT_SET_MAX: usize = 4;
     let ns = f.slots.len();
     let nv = f.vregs.len();
@@ -952,14 +1012,14 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
         rounds += 1;
         let mut stale = false;
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 src.clear();
                 match i {
                     Inst::SlotAddr(_, s) => src.push(*s),
                     Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VMaskLoad(..) | Inst::AtomicLoad(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::VConst(..) => continue,
                     // a call's results do not point into its own memory (a result buffer, an
                     // argument copy: see below; a copy that turns out not to be one escapes)
-                    Inst::Call(c, args, rets) => {
+                    _ if let Some(call @ CallRef { callee: c, args, rets, .. }) = f.ops.as_call(i) => {
                         if rets.is_empty() {
                             continue;
                         }
@@ -967,11 +1027,11 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                             read_in[v.0 as usize] = rounds;
                             src.extend(der[v.0 as usize].iter().copied());
                         }
-                        let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
+                        let sret = matches!(c, Callee::Fn(_)) && call.sret();
                         for (k, a) in args.iter().enumerate() {
                             read_in[a.0 as usize] = rounds;
                             let d = &der[a.0 as usize];
-                            if (sret && k == 0) || matches!(d.as_slice(), [x] if f.slots[*x as usize].arg) {
+                            if (sret && k == 0) || matches!(d.as_slice(), [x] if f.slots[*x as usize].arg()) {
                                 continue;
                             }
                             for &x in d {
@@ -983,11 +1043,11 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                     }
                     _ => {
                         let mut has_def = false;
-                        for_defs(i, |_| has_def = true);
+                        for_defs(&f.ops, i, |_| has_def = true);
                         if !has_def {
                             continue;
                         }
-                        for_uses(i, |v| {
+                        for_uses(&f.ops, i, |v| {
                             read_in[v.0 as usize] = rounds;
                             for &d in &der[v.0 as usize] {
                                 if !src.contains(&d) {
@@ -1000,7 +1060,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                 if src.is_empty() {
                     continue;
                 }
-                for_defs(i, |d| {
+                for_defs(&f.ops, i, |d| {
                     let cur = &mut der[d.0 as usize];
                     for &s in &src {
                         if cur.contains(&s) {
@@ -1035,22 +1095,16 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
             esc[s as usize] = true;
         }
     };
-    // one walk: addresses stored or returned escape; constants and definition counts (below);
-    // the calls; and what disqualifies an argument copy
-    let mut konst = vec![false; nv];
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
+    // one walk: addresses stored or returned escape; the calls; and what disqualifies an
+    // argument copy
     // A discarded member could be read through the mixed pointer after the call.
-    let mut arg_ok: Vec<bool> = f.slots.iter().zip(&esc).map(|(s, &escaped)| s.arg && !escaped).collect();
+    let mut arg_ok: Vec<bool> = f.slots.iter().zip(&esc).map(|(s, &escaped)| s.arg() && !escaped).collect();
     let any_arg = arg_ok.iter().any(|x| *x);
     let mut calls: Vec<&Inst> = Vec::new();
     for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
+        for i in b.insts {
             match i {
-                Inst::Store(_, _, _, v) | Inst::StoreX(_, _, _, _, _, v) | Inst::AtomicStore(_, _, _, v) | Inst::AtomicRmw(_, _, _, _, _, v) => mark(*v, &mut esc),
+                Inst::Store(_, _, _, v) | Inst::StoreX(_, _, _, _, _, v) | Inst::VStore(_, _, v) | Inst::VStoreX(_, _, _, _, v) | Inst::AtomicStore(_, _, _, v) | Inst::AtomicRmw(_, _, _, _, _, v) => mark(*v, &mut esc),
                 Inst::AtomicCas(_, _, _, _, _, e, n) => {
                     mark(*e, &mut esc);
                     mark(*n, &mut esc);
@@ -1060,8 +1114,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                     mark(*v, &mut esc);
                     mark(*m, &mut esc);
                 }
-                Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::FnAddr(d, _) => konst[d.0 as usize] = true,
-                Inst::Call(..) => calls.push(i),
+                any_call!() => calls.push(i),
                 _ => {}
             }
             if any_arg {
@@ -1072,27 +1125,26 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                 }
             }
         }
-        if let Term::Ret(vs) = &b.term {
+        if let Some(vs) = f.ops.as_ret(&b.term) {
             for v in vs {
                 mark(*v, &mut esc);
             }
         }
     }
-    // a slot address handed to a call together with another argument that may point to memory:
-    // the callee may store the address there (an iterator adapter built into its result buffer
-    // keeps `&hist`: `hist.iter().enumerate().take(n)` not inlined), and later reads of that
-    // memory are loads, invisible to `der` -- the slot escapes. Only constants are known not to
-    // point anywhere. (deflate's radix_sort_symbols: `offsets` was coloured onto `hist`, dead by
-    // `der` after the adapter call while the loop still read it through the adapter.)
-    // The call's own memory does not escape through it: a result buffer (the first argument of
-    // a call returning in memory: `sret_callees`) and a by-value argument copy (`Slot::arg`) --
-    // the callee writes the result / owns the copy and keeps no pointer to either past the call
-    // (rustc: indirect arguments and the indirect return place are `noalias captures(address)`:
-    // no access through a kept pointer after the return). A result buffer is still memory the
-    // callee may store the other arguments' addresses into (the result can hold them); a copy
-    // is not, when nothing reads it (the callee owns it). A copy counts as one only while it is
-    // what lowering made: handed to one call, as one argument, never read, nor mixed with other
-    // slots' addresses (passes such as destination forwarding may give it other uses).
+    // a slot address handed to a call: the callee may store it, in memory another argument points
+    // to (an iterator adapter built into its result buffer keeps `&hist`:
+    // `hist.iter().enumerate().take(n)` not inlined), in the slot itself or in a static or
+    // thread-local, and later reads of that memory are loads, invisible to `der` -- the slot is
+    // `kept`, unless the callee is known to keep no copy (`keeps_no_copy`). (deflate's
+    // radix_sort_symbols: `offsets` was coloured onto `hist`, dead by `der` after the adapter call
+    // while the loop still read it through the adapter.)
+    // The call's own memory is not kept: a result buffer (the first argument of a call returning
+    // in memory: `CALL_SRET`) and a by-value argument copy (`Slot::arg`) -- the callee writes the
+    // result / owns the copy and keeps no pointer to either past the call (rustc: indirect
+    // arguments and the indirect return place are `noalias captures(address)`: no access through
+    // a kept pointer after the return). A copy counts as one only while it is what lowering made:
+    // handed to one call, as one argument, never read, nor mixed with other slots' addresses
+    // (passes such as destination forwarding may give it other uses).
     if any_arg {
         let mut handed = vec![0u32; ns];
         let one = |v: VReg| -> Option<usize> {
@@ -1102,7 +1154,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
             }
         };
         for i in &calls {
-            let Inst::Call(c, args, _) = i else { continue };
+            let Some(CallRef { callee: c, args, .. }) = f.ops.as_call(i) else { continue };
             if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
                 for &d in &der[v.0 as usize] {
                     arg_ok[d as usize] = false;
@@ -1124,29 +1176,237 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                 arg_ok[d] = false;
             }
             // the derivation above left its call results out
-            if f.slots[d].arg && !arg_ok[d] {
+            if f.slots[d].arg() && !arg_ok[d] {
                 esc[d] = true;
             }
         }
     }
+    let mut kept = vec![false; ns];
     for i in &calls {
-        let Inst::Call(c, args, _) = i else { continue };
-        if !args.iter().any(|a| !der[a.0 as usize].is_empty()) {
-            continue;
-        }
-        let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
-        let copy = |a: VReg| matches!(der[a.0 as usize].as_slice(), [d] if arg_ok[*d as usize]);
-        // arguments that may point to memory the callee can store an address into
-        let pointerish = |a: VReg| !(konst[a.0 as usize] && ndef[a.0 as usize] == 1) && !copy(a);
-        let n = args.iter().filter(|a| pointerish(**a)).count();
+        let Some(call @ CallRef { callee: c, args, .. }) = f.ops.as_call(i) else { continue };
+        let sret = matches!(c, Callee::Fn(_)) && call.sret();
         for (k, a) in args.iter().enumerate() {
-            if (sret && k == 0) || copy(*a) {
+            let into = &der[a.0 as usize];
+            if into.is_empty() || (sret && k == 0) || matches!(into.as_slice(), [d] if arg_ok[*d as usize]) || crate::passes::keeps_no_copy(f, call, k) {
                 continue;
             }
-            if n > pointerish(*a) as usize {
-                mark(*a, &mut esc);
+            for &s in into {
+                kept[s as usize] = true;
             }
         }
     }
-    Some((der, esc, arg_ok))
+    Some((der, esc, arg_ok, kept))
+}
+
+/// Whether block b's return may branch to another's epilogue: that is one more taken branch, for
+/// returns that run on less than a fifth of the calls. Without frequencies none is known to.
+pub(crate) fn cold_return(freq: Option<&[f32]>, b: usize) -> bool {
+    freq.is_some_and(|fr| fr[b] < fr[0] * 0.2)
+}
+
+#[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+    #[cfg(target_arch = "aarch64")]
+    use crate::arm64::{compile_freq, Env};
+    #[cfg(target_arch = "x86_64")]
+    use crate::x64::{compile_freq, Env};
+    use std::cell::{Cell, RefCell};
+
+    const HELD: usize = 10;
+
+    thread_local! {
+        /// the body under test: its code's start and length, and its unwind trailer
+        static BODY: RefCell<Option<(u64, u64, UnwindInfo)>> = const { RefCell::new(None) };
+        static WALKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The probe, called by the body under test (through `probe_entry`) with its frame pointer, the
+    /// return address and its stack pointer: what an unwinder finds there.
+    extern "C" fn walk(fp: u64, ret: u64, sp: u64, arg: u64) -> u64 {
+        BODY.with_borrow(|b| {
+            let (code, len, info) = b.as_ref().unwrap();
+            assert!((code + 1..code + len).contains(&ret), "the return address is the body's");
+            assert_eq!(sp % 16, 0, "sp is aligned at a call");
+            assert_eq!(info.fp_from_sp((ret - code) as u32, sp), fp, "the frame is as big as its trailer has it");
+            // SAFETY: fp is a live frame record with the saved registers below it.
+            let word = |at: u64| unsafe { *(at as *const u64) };
+            assert!(word(fp) > fp && !(*code..code + len).contains(&word(fp + 8)), "the record is the caller's");
+            // the caller kept 1000, 1001.. in its callee-saved registers
+            let mut held: Vec<u64> = (1..=info.saved.len() as u64).filter(|k| info.saved[*k as usize - 1] & 0x100 == 0).map(|k| word(fp - 8 * k)).collect();
+            assert!(held.iter().all(|v| (1000..1000 + HELD as u64).contains(v)), "{held:?}");
+            let n = held.len();
+            held.sort_unstable();
+            held.dedup();
+            assert_eq!(held.len(), n, "each register in its own cell");
+        });
+        WALKS.set(WALKS.get() + 1);
+        arg * 3 + 1
+    }
+
+    /// `walk(fp, return address, sp, argument)` in the place of the called function
+    fn probe_entry() -> crate::exec::Code {
+        let to = (walk as extern "C" fn(u64, u64, u64, u64) -> u64 as usize as u64).to_le_bytes();
+        #[cfg(target_arch = "aarch64")]
+        // mov x3, x0; mov x0, x29; mov x1, x30; mov x2, sp; ldr x16, 8; br x16
+        let mut code: Vec<u8> = [0xAA00_03E3u32, 0xAA1D_03E0, 0xAA1E_03E1, 0x9100_03E2, 0x5800_0050, 0xD61F_0200].iter().flat_map(|w| w.to_le_bytes()).collect();
+        #[cfg(target_arch = "x86_64")]
+        // mov rcx, rdi; mov rdi, rbp; mov rsi, [rsp]; lea rdx, [rsp + 8]; jmp [rip]
+        let mut code = vec![0x48, 0x89, 0xf9, 0x48, 0x89, 0xef, 0x48, 0x8b, 0x34, 0x24, 0x48, 0x8d, 0x54, 0x24, 0x08, 0xff, 0x25, 0, 0, 0, 0];
+        code.extend(to);
+        crate::exec::Code::new(&code).unwrap()
+    }
+
+    fn put(f: &mut Func, insts: Vec<Inst>, term: Term) {
+        let b = f.block() as usize;
+        f.blocks.at_mut(b).set_insts(insts, 0);
+        f.blocks[b].term = term;
+    }
+
+    /// `body(p[HELD], p[HELD + 1], probe)` with p[0..HELD] in registers over the call: their
+    /// weighted sum + the result
+    fn holder() -> Func {
+        let mut f = Func::new("holder".into(), 0);
+        let [p, body, probe, n, m, r, sum] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let held: [VReg; HELD] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.set_params([p, body, probe]);
+        f.push_ret(Cls::I);
+        let word = Mem::Int(8, false);
+        let mut insts: Vec<Inst> = held.iter().chain([&n, &m]).enumerate().map(|(k, v)| Inst::Load(word, *v, p, 8 * k as i32)).collect();
+        insts.push(f.ops.call(Callee::Indirect(body), [n, m, probe], [r]));
+        insts.push(Inst::Mov(sum, r));
+        for v in held {
+            insts.extend([Inst::IBinI(IOp::Mul, U64, sum, sum, 3), Inst::IBin(IOp::Add, U64, sum, sum, v)]);
+        }
+        put(&mut f, insts, Term::Ret1(sum));
+        f.verify().unwrap();
+        f
+    }
+
+    /// Runs `f(n, m, probe)` under each option: `want`'s results, `walks` calls of the probe.
+    fn check(f: &Func, want: impl Fn(u64, u64) -> (u64, usize)) {
+        f.verify().unwrap();
+        let entry = probe_entry();
+        for opt in ["", "-lateframe", "-frameless", "-oneexit", "-trapfree", "-singlepass", "-shortjmp"] {
+            let mut options = relax_session::Options::default();
+            options.opt.extend(["+checkra".into(), opt.into()]);
+            // (every return after the first is a cold one)
+            let build = |f: &Func| {
+                let freq: Vec<f32> = (0..f.blocks.len()).map(|b| if b == 0 { 1.0 } else { 0.0 }).collect();
+                compile_freq(&options, f, &Env::standalone(true), Some(&freq)).unwrap().code
+            };
+            let (outer, inner) = (build(&holder()), build(f));
+            let (outer, body) = (crate::exec::Code::new(&outer).unwrap(), crate::exec::Code::new(&inner).unwrap());
+            BODY.set(Some((body.ptr() as u64, inner.len() as u64, split_unwind_info(&inner).host.unwrap())));
+            // SAFETY: the code has this signature (integer registers only) and stays mapped.
+            let run: extern "C" fn(*const u64, u64, u64) -> u64 = unsafe { std::mem::transmute(outer.ptr()) };
+            for n in 0..9 {
+                for m in [0, 7, 1 << 33] {
+                    let mut p: [u64; HELD + 2] = std::array::from_fn(|k| 1000 + k as u64);
+                    (p[HELD], p[HELD + 1]) = (n, m);
+                    let (r, walks) = want(n, m);
+                    WALKS.set(0);
+                    let sum = p[..HELD].iter().fold(r, |s, v| s.wrapping_mul(3).wrapping_add(*v));
+                    assert_eq!(run(p.as_ptr(), body.ptr() as u64, entry.ptr() as u64), sum, "{}({n}, {m}) {opt:?}", f.name());
+                    assert_eq!(WALKS.get(), walks);
+                }
+            }
+        }
+    }
+
+    /// Frames made late, frames of saved registers only, frames with slots and returns that share
+    /// an epilogue all look the same to an unwinder at each call, and give the caller back its
+    /// registers.
+    #[test]
+    fn every_frame_shape_unwinds_and_restores_its_callers_registers() {
+        let probe = |n: u64| n * 3 + 1;
+        let call = |p, a, r| crate::rir::OpPool::default().call(Callee::Indirect(p), [a], [r]);
+        let add = |d, a, b| Inst::IBin(IOp::Add, U64, d, a, b);
+        let func = |name: &str| {
+            let mut f = Func::new(name.into(), 0);
+            let [n, m, p] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.set_params([n, m, p]);
+            f.push_ret(Cls::I);
+            (f, n, m, p)
+        };
+
+        // the early exit first, two calls behind it (with and without a slot, a float over them)
+        for extra in ["late", "late_slot", "late_float"] {
+            let (mut f, n, m, p) = func(extra);
+            let [a, r, s, t, u, v] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let mut code = vec![call(p, a, r), add(t, r, m), call(p, t, s), add(u, s, n), add(u, u, a)];
+            match extra {
+                "late_slot" => {
+                    let slot = f.slot(24, 8);
+                    let at = f.vreg(Cls::I);
+                    code.splice(0..0, [Inst::SlotAddr(at, slot), Inst::Store(Mem::Int(8, false), at, 8, n)]);
+                    code.extend([Inst::Load(Mem::Int(8, false), v, at, 8), add(u, u, v)]);
+                }
+                "late_float" => {
+                    let x = f.vreg(Cls::F64);
+                    code.insert(0, Inst::Conv(Conv::IntToF(U64, true), x, n));
+                    code.extend([Inst::Conv(Conv::FToInt(true, U64), v, x), add(u, u, v)]);
+                }
+                _ => code.push(add(u, u, n)),
+            }
+            let cmp = f.ops.new_cmp(Cmp::K(Cond::Lt, false, n, 2));
+            put(&mut f, vec![Inst::IBinI(IOp::Add, U64, a, n, 5)], Term::BranchCmp(cmp, 1, 2));
+            put(&mut f, vec![add(v, a, m)], Term::Ret1(v));
+            put(&mut f, code, Term::Ret1(u));
+            check(&f, |n, m| if n < 2 { (n + 5 + m, 0) } else { (probe(probe(n + 5) + m) + 3 * n + 5, 2) });
+        }
+
+        // bare code's value reaches the loop behind the frame as another one, by a copy in a block of
+        // its own that is no code
+        for float in [false, true] {
+            let (mut f, n, m, p) = func(if float { "copied_float" } else { "copied" });
+            let cls = if float { Cls::F64 } else { Cls::I };
+            let [x, y, y2] = std::array::from_fn(|_| f.vreg(cls));
+            let [i, i2, r, out, early] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let made = if float { Inst::Conv(Conv::IntToF(U64, true), x, n) } else { Inst::IBinI(IOp::Mul, U64, x, n, 5) };
+            let cmp = f.ops.new_cmp(Cmp::K(Cond::Lt, false, n, 2));
+            put(&mut f, vec![made, Inst::Iconst(i, 0)], Term::BranchCmp(cmp, 1, 2));
+            put(&mut f, vec![Inst::Mov(early, m)], Term::Ret1(early));
+            put(&mut f, vec![Inst::Mov(y, x)], Term::Jump(3));
+            let mut code = vec![call(p, i, r)];
+            if float {
+                let z = f.vreg(Cls::F64);
+                code.extend([Inst::Conv(Conv::IntToF(U64, true), z, r), Inst::FBin(FOp::Add, true, y2, y, z)]);
+            } else {
+                code.push(add(y2, y, r));
+            }
+            code.extend([Inst::Mov(y, y2), Inst::IBinI(IOp::Add, U64, i2, i, 1), Inst::Mov(i, i2)]);
+            let cmp = f.ops.new_cmp(Cmp::R(Cond::Lt, false, i, n));
+            put(&mut f, code, Term::BranchCmp(cmp, 3, 4));
+            put(&mut f, vec![if float { Inst::Conv(Conv::FToInt(true, U64), out, y) } else { Inst::Mov(out, y) }], Term::Ret1(out));
+            check(&f, |n, m| if n < 2 { (m, 0) } else { (if float { n } else { 5 * n } + (0..n).map(probe).sum::<u64>(), n as usize) });
+        }
+
+        // a call, then one way out per n, with an odd and an even count of saved registers
+        for live in 2..7usize {
+            let (mut f, n, m, p) = func("exits");
+            let keep: Vec<VReg> = (0..live).map(|_| f.vreg(Cls::I)).collect();
+            let r = f.vreg(Cls::I);
+            let mut code: Vec<Inst> = keep.iter().enumerate().map(|(k, v)| Inst::IBinI(IOp::Mul, U64, *v, m, k as i64 + 2)).collect();
+            code.push(call(p, n, r));
+            put(&mut f, code, Term::Jump(1));
+            for k in 0..4u32 {
+                let cmp = f.ops.new_cmp(Cmp::K(Cond::Eq, false, n, k as i64));
+                put(&mut f, vec![], Term::BranchCmp(cmp, 2 * k + 2, if k == 3 { 9 } else { 2 * k + 3 }));
+                let s = f.vreg(Cls::I);
+                let mut code = vec![Inst::IBinI(IOp::Add, U64, s, r, k as i64)];
+                code.extend(keep.iter().map(|v| Inst::IBin(if k % 2 == 0 { IOp::Add } else { IOp::Xor }, U64, s, s, *v)));
+                put(&mut f, code, Term::Ret1(s));
+            }
+            put(&mut f, vec![], Term::Ret1(r));
+            check(&f, |n, m| {
+                let keep = (0..live as u64).map(|k| m * (k + 2));
+                (match n {
+                    0 | 2 => keep.fold(probe(n) + n, |s, v| s + v),
+                    1 | 3 => keep.fold(probe(n) + n, |s, v| s ^ v),
+                    _ => probe(n),
+                }, 1)
+            });
+        }
+    }
 }

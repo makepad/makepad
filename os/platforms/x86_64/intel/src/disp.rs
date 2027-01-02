@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::regs::disp;
-use crate::{poll, IntelError};
+use crate::{wait_done, IntelError};
 
 /// Live state read from an active UEFI-initialized Intel Display Pipe (A..D) and Primary Plane 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,7 @@ impl IntelDisplay {
         let prev_frame = self.frame_count(mmio);
         self.submit_flip(mmio, new_ggtt_offset)?;
 
-        let latched = poll(clock, 50_000_000, 5_000, || {
+        let latched = wait_done(clock, 50_000_000, || {
             matches!(self.poll_flip_done(mmio), Ok(Some(_)))
         });
         if !latched {
@@ -171,7 +171,7 @@ impl IntelDisplay {
         }
 
         if wait_vsync {
-            let vsync_ok = poll(clock, 50_000_000, 10_000, || {
+            let vsync_ok = wait_done(clock, 50_000_000, || {
                 self.frame_count(mmio) != prev_frame
             });
             if !vsync_ok {

@@ -355,6 +355,7 @@ pub fn format_shortest_opt(
 /// The shortest mode implementation for Grisu with Dragon fallback.
 ///
 /// This should be used for most cases.
+#[relax(hot)]
 pub fn format_shortest(
     d: &Decoded,
     buf: &mut [u8],
@@ -648,6 +649,7 @@ pub fn format_exact_opt(
 /// The exact and fixed mode implementation for Grisu with Dragon fallback.
 ///
 /// This should be used for most cases.
+#[relax(hot)]
 pub fn format_exact(
     d: &Decoded,
     buf: &mut [u8],

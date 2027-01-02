@@ -805,6 +805,7 @@ fn pieces(src: &str) -> Vec<Piece<'_>> {
     let b = src.as_bytes();
     let mut out: Vec<Piece> = Vec::new();
     let mut text_start = 0;
+    let mut scratch = String::new();
     let mut i = 0;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < b.len() {
@@ -932,7 +933,7 @@ fn pieces(src: &str) -> Vec<Piece<'_>> {
             let value = if suffix.is_empty() {
                 Some(v)
             } else {
-                units.lookup(suffix).map(|ix| units.entry(ix).literal(&src[i..digits_end]))
+                units.lookup(suffix).map(|ix| units.entry(ix).literal(&src[i..digits_end], &mut scratch))
             };
             if let Some(v) = value {
                 if text_start < i {

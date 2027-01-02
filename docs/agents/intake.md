@@ -35,5 +35,5 @@ Pipeline internals live in `apps/commercial/intake/README.md` when checked out.
 
 ## Relax scope
 
-- Relax is our developer JIT, `RELAX_WASM_EXPORT` Wasm emitter, MakepadOS kernel compiler, and experimental size-optimized AOT / self-hosting Rust compiler on its supported backends (`libs/relax/CONTRIBUTING.md`).
-- External PRs touching AOT binary/library emission still require maintainer design alignment and full security review under the intake rules above.
+- Relax is our AOT-first Rust compiler and shared per-function AOT cache (`makepad precompile`, `makepad run --ahead`, `RELAX_WASM_EXPORT` Wasm emitter, MakepadOS kernel/app compiler, and native binary emission on its supported backends), with live hot-patching / JIT alongside AOT (`libs/relax/CONTRIBUTING.md`).
+- External PRs touching Relax still require maintainer design alignment and full security review under the intake rules above.

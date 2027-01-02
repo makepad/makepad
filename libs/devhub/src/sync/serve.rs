@@ -496,9 +496,9 @@ impl Sync {
             let jit_built = || {
                 if jit {
                     match crate::lease::loaders::publish(&self.conf.checkout, &target, None) {
-                        Ok(Some(k)) => self.event(Sev::Info, format!("sync: kept the JIT binary {k} for this box's tree leases"), String::new()),
+                        Ok(Some(k)) => self.event(Sev::Info, format!("sync: kept the Relax binary {k} for this box's tree leases"), String::new()),
                         Ok(None) => {}
-                        Err(e) => self.event(Sev::Info, format!("sync: the deployment's JIT is not kept: {e}"), String::new()),
+                        Err(e) => self.event(Sev::Info, format!("sync: the deployment's Relax build is not kept: {e}"), String::new()),
                     }
                 }
                 *BUILDING_JIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -544,7 +544,7 @@ impl Sync {
             said.retain(|(pid, app)| stale.iter().any(|j| j.pid == *pid && j.app == *app));
             for j in stale.iter().filter(|j| restart != "apps" || super::launch::ledger(j.pid).is_none()) {
                 if said.insert((j.pid, j.app.clone())) {
-                    self.jit_event(Sev::Warn, &j.app, j.pid, format!("sync: {}#{} runs a makepad binary the build replaced: restart it to run the new JIT", j.app, j.pid), String::new());
+                    self.jit_event(Sev::Warn, &j.app, j.pid, format!("sync: {}#{} runs a makepad binary the build replaced: restart it to run the new Relax Compiler", j.app, j.pid), String::new());
                 }
             }
         }
@@ -682,7 +682,7 @@ impl Sync {
                 }
                 if makepad_remote::relay::proc_start(f.jit.pid).is_none() {
                     if f.settling.is_some() || f.restarting.is_some() {
-                        shown(&f.jit, Outcome::NotApplied("the app closed while taking the change (a JIT error: see its log); open it again from the dock".into()));
+                        shown(&f.jit, Outcome::NotApplied("the app closed while taking the change (a Relax error: see its log); open it again from the dock".into()));
                     }
                     continue;
                 }
@@ -728,12 +728,12 @@ impl Sync {
             match takes_the_latest(&j.app, lease, headless, || jits::own_inputs_changed(j.pid), || crate::lease::exec::unsaved_in(j.pid)) {
                 Ok(()) => {
                     let (sev, what) = match jits::relaunch(j.pid) {
-                        Ok(how) => (Sev::Info, format!("restarted onto the latest JIT binary with its state (a dev box runs the latest); it answered {how}")),
-                        Err(e) => (Sev::Warn, format!("runs an older JIT binary; asking it to restart onto the latest failed: {e}")),
+                        Ok(how) => (Sev::Info, format!("restarted onto the latest Relax binary with its state (a dev box runs the latest); it answered {how}")),
+                        Err(e) => (Sev::Warn, format!("runs an older Relax binary; asking it to restart onto the latest failed: {e}")),
                     };
                     self.jit_event(sev, &j.app, j.pid, format!("sync: {}#{} {what}", j.app, j.pid), String::new());
                 }
-                Err(Some(why)) => self.jit_event(Sev::Info, &j.app, j.pid, format!("sync: {}#{} runs an older JIT binary, not restarted: {why}", j.app, j.pid), String::new()),
+                Err(Some(why)) => self.jit_event(Sev::Info, &j.app, j.pid, format!("sync: {}#{} runs an older Relax binary, not restarted: {why}", j.app, j.pid), String::new()),
                 Err(None) => {}
             }
         }
@@ -2043,7 +2043,7 @@ mod tests {
         use crate::lease::exec::AppLease;
         let takes = |app: &str, lease, headless, own: Option<bool>, unsaved: bool| super::takes_the_latest(app, lease, headless, || own, || unsaved);
         assert_eq!(takes("makepad-app-terminal", AppLease::Nobody, false, Some(true), false), Ok(()), "a person's terminal");
-        assert_eq!(takes("makepad-app-aichat", AppLease::Left, false, None, false), Ok(()), "a JIT that cannot say restarts too");
+        assert_eq!(takes("makepad-app-aichat", AppLease::Left, false, None, false), Ok(()), "a Relax Compiler that cannot say restarts too");
         assert_eq!(takes("makepad-app-fab", AppLease::Nobody, false, Some(true), true), Err(Some("it has unsaved work")), "never over unsaved work");
         assert_eq!(takes("makepad-app-fab", AppLease::Nobody, false, Some(false), true), Err(None), "its own code did not change");
         assert_eq!(takes("makepad-app-fab", AppLease::Live { on_wm: true }, false, Some(true), false), Err(None), "its lease decides");

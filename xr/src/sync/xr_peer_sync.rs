@@ -454,7 +454,7 @@ impl Widget for XrPeerSync {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_enabled) {
+        if method == id!(set_enabled) {
             let mut enabled = self.enabled;
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -464,14 +464,14 @@ impl Widget for XrPeerSync {
             let enabled = vm.with_cx_mut(|cx| self.set_enabled(cx, enabled));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(enabled));
         }
-        if method == live_id!(toggle_enabled) || method == live_id!(toggle_test) {
+        if method == id!(toggle_enabled) || method == id!(toggle_test) {
             let enabled = vm.with_cx_mut(|cx| self.set_enabled(cx, !self.enabled));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(enabled));
         }
-        if method == live_id!(enabled) {
+        if method == id!(enabled) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(self.enabled));
         }
-        if method == live_id!(set_auto_alignment_enabled) || method == live_id!(set_auto_align) {
+        if method == id!(set_auto_alignment_enabled) || method == id!(set_auto_align) {
             let mut enabled = self.auto_alignment_enabled;
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -481,7 +481,7 @@ impl Widget for XrPeerSync {
             let enabled = vm.with_cx_mut(|cx| self.set_auto_alignment_enabled(cx, enabled));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(enabled));
         }
-        if method == live_id!(auto_alignment_enabled) || method == live_id!(auto_align) {
+        if method == id!(auto_alignment_enabled) || method == id!(auto_align) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(self.auto_alignment_enabled));
         }
         self.node.script_call(vm, method, args)

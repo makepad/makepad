@@ -11,8 +11,9 @@
 //! 40  vs_first_tag u8, vs_work_regs u8, vs_uniform_regs u8, vs_ubo_count u8
 //! 44  fs_first_tag u8, fs_work_regs u8, fs_uniform_regs u8, fs_ubo_count u8
 //! 48  fs_flags u8 (bit0=discard, bit1=fragcoord), 0 u8, varyings u16
-//! 52  geometry_fields u16, instance_fields u16, reserved [u8; 8]
+//! 52  geometry_fields u16, instance_fields u16, packed_attributes u16, reserved [u8; 6]
 //! 64  geometry fields (16 B each), instance fields (16 B each),
+//!     packed attributes (4 B each: word u16, stream u8, format u8),
 //!     varyings (8 B each: slot u16, lanes u8, interp u8, byte_offset u32),
 //!     uniforms (24 B each: name u64, offset u32, words u32, block u16, 0 u16, src_offset u32),
 //!     textures (20 B each: name u64, slot u32, size_offset u32 or !0, filter u8, wrap u8, 0 u16),
@@ -32,12 +33,12 @@ use makepad_shader::uniform_packing::UniformPacking;
 
 use crate::isa::{decode_stream, reg, BundleTag, VaryInterp};
 use crate::lower::{compile_draw, has_vertex_pos, CompiledMidgardDraw};
-use crate::pack::PackedStage;
+use crate::pack::{PackedAttribute, PackedFormat, PackedStage};
 
 pub const MKPMAL_MAGIC: [u8; 8] = *b"MKPMAL1\0";
 pub const MKPMAL_VERSION: u16 = 1;
-/// Shader cache ABI. Version 5 corrects f16 source modifier encoding and varying formats.
-pub const COMPILER_ABI_VERSION: u32 = 5;
+/// Shader cache ABI. Version 24 accounts for load traffic when trading registers for fewer bundles.
+pub const COMPILER_ABI_VERSION: u32 = 24;
 pub const MKPMAL_ARCH_T860: u16 = 0x0860;
 pub const MKPMAL_HEADER_LEN: usize = 64;
 pub const MKPMAL_MAX_CODE_BYTES: usize = 1 << 20;
@@ -45,6 +46,7 @@ pub const MKPMAL_MAX_FIELDS: usize = 128;
 pub const MKPMAL_MAX_UNIFORMS: usize = 256;
 pub const MKPMAL_MAX_TEXTURES: usize = 64;
 pub const MKPMAL_MAX_VARYINGS: usize = 64;
+pub const MKPMAL_MAX_PACKED_ATTRIBUTES: usize = 64;
 /// Reserved prefix at `cbuf0[0..32]` holding `[vp_scale.xyzw, vp_offset.xyzw]` (`r23` & `r22`)
 /// for Midgard's vertex-stage NDC -> window-space transform.
 pub const VIEWPORT_PREFIX_BYTES: u32 = 32;
@@ -132,6 +134,7 @@ pub struct BankCopy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaliTexture {
     pub name: LiveId,
+    /// Image ordinal in the draw call, shared by every sampler of the same image.
     pub slot: u32,
     /// Optional byte offset in `cbuf0` receiving `[width as f32, height as f32]`.
     pub size_offset: Option<u32>,
@@ -148,6 +151,8 @@ pub struct MaliDrawBinary {
     pub instance_words: u16,
     pub geometry: Vec<MaliField>,
     pub instance: Vec<MaliField>,
+    /// Attributes following the `f32` vec4s of both records, in order.
+    pub packed_attributes: Vec<PackedAttribute>,
     pub varyings: Vec<MaliVarying>,
     pub cbuf0_bytes: u32,
     pub uniforms: Vec<MaliUniform>,
@@ -291,7 +296,7 @@ impl MaliDrawBinary {
             };
             textures.push(MaliTexture {
                 name: name(t.io)?,
-                slot: k as u32,
+                slot: output.io.iter().take(t.io).filter(|io| matches!(io.kind, ShaderIoKind::Texture(_))).count() as u32,
                 size_offset,
                 filter,
                 wrap,
@@ -347,6 +352,7 @@ impl MaliDrawBinary {
             instance_words: words_u16(info.instance_words)?,
             geometry: to_fields(&info.geometry)?,
             instance: to_fields(&info.instance)?,
+            packed_attributes: draw.packed_attributes.clone(),
             varyings,
             cbuf0_bytes: info.cbuf0_bytes + VIEWPORT_PREFIX_BYTES,
             uniforms,
@@ -394,6 +400,7 @@ impl MaliDrawBinary {
             || self.uniforms.len() > MKPMAL_MAX_UNIFORMS
             || self.textures.len() > MKPMAL_MAX_TEXTURES
             || self.varyings.len() > MKPMAL_MAX_VARYINGS
+            || self.packed_attributes.len() > MKPMAL_MAX_PACKED_ATTRIBUTES
         {
             return Err("MKPMAL1 table exceeds container limits".into());
         }
@@ -405,6 +412,16 @@ impl MaliDrawBinary {
                 if f.words == 0 || u32::from(f.offset) + u32::from(f.words) > u32::from(total) {
                     return Err("MKPMAL1 field outside its record".into());
                 }
+            }
+        }
+        for a in &self.packed_attributes {
+            let total = match a.stream {
+                0 => self.geometry_words,
+                1 => self.instance_words,
+                _ => return Err("MKPMAL1 packed attribute of an unknown record".into()),
+            };
+            if a.word >= total {
+                return Err("MKPMAL1 packed attribute outside its record".into());
             }
         }
         for v in &self.varyings {
@@ -512,6 +529,10 @@ impl MaliDrawBinary {
             b.extend_from_slice(&f.words.to_le_bytes());
             b.extend_from_slice(&[0; 4]);
         }
+        for a in &self.packed_attributes {
+            b.extend_from_slice(&a.word.to_le_bytes());
+            b.extend_from_slice(&[a.stream, a.format as u8]);
+        }
         for v in &self.varyings {
             b.extend_from_slice(&v.slot.to_le_bytes());
             b.push(v.lanes);
@@ -564,6 +585,7 @@ impl MaliDrawBinary {
         b[50..52].copy_from_slice(&(self.varyings.len() as u16).to_le_bytes());
         b[52..54].copy_from_slice(&(self.geometry.len() as u16).to_le_bytes());
         b[54..56].copy_from_slice(&(self.instance.len() as u16).to_le_bytes());
+        b[56..58].copy_from_slice(&(self.packed_attributes.len() as u16).to_le_bytes());
         let crc = crc32_ieee(&b[16..]);
         b[12..16].copy_from_slice(&crc.to_le_bytes());
         Ok(b)
@@ -590,7 +612,7 @@ impl MaliDrawBinary {
         if crc != crc32_ieee(&bytes[16..]) {
             return Err("MKPMAL1 CRC-32 mismatch".into());
         }
-        if bytes[56..64].iter().any(|&x| x != 0) || bytes[49] != 0 {
+        if bytes[58..64].iter().any(|&x| x != 0) || bytes[49] != 0 {
             return Err("nonzero reserved MKPMAL1 header bytes".into());
         }
 
@@ -609,6 +631,7 @@ impl MaliDrawBinary {
         let varying_count = u16::from_le_bytes([bytes[50], bytes[51]]) as usize;
         let geom_count = u16::from_le_bytes([bytes[52], bytes[53]]) as usize;
         let inst_count = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
+        let packed_count = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
 
         if vs_len > MKPMAL_MAX_CODE_BYTES
             || fs_len > MKPMAL_MAX_CODE_BYTES
@@ -617,6 +640,7 @@ impl MaliDrawBinary {
             || varying_count > MKPMAL_MAX_VARYINGS
             || geom_count > MKPMAL_MAX_FIELDS
             || inst_count > MKPMAL_MAX_FIELDS
+            || packed_count > MKPMAL_MAX_PACKED_ATTRIBUTES
         {
             return Err("MKPMAL1 table count exceeds limits".into());
         }
@@ -647,6 +671,17 @@ impl MaliDrawBinary {
 
         let geometry = read_fields(geom_count, &mut at)?;
         let instance = read_fields(inst_count, &mut at)?;
+
+        let mut packed_attributes = Vec::with_capacity(packed_count);
+        for _ in 0..packed_count {
+            let s = take(&mut at, 4)?;
+            let format = match s[3] {
+                0 => PackedFormat::Rg16F,
+                1 => PackedFormat::Rgba8Unorm,
+                _ => return Err("unknown MKPMAL1 packed attribute format".into()),
+            };
+            packed_attributes.push(PackedAttribute { stream: s[2], word: u16::from_le_bytes([s[0], s[1]]), format });
+        }
 
         let mut varyings = Vec::with_capacity(varying_count);
         for _ in 0..varying_count {
@@ -743,6 +778,7 @@ impl MaliDrawBinary {
             instance_words,
             geometry,
             instance,
+            packed_attributes,
             varyings,
             cbuf0_bytes,
             uniforms,

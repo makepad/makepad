@@ -4,8 +4,8 @@
 //! Served: `INIT`, `DESTROY`, `LOOKUP`, `FORGET`, `BATCH_FORGET`, `GETATTR`, `SETATTR` (size
 //! and lease permissions), `OPEN`, `READ`, `WRITE`, `RELEASE`, `FLUSH`, `FSYNC`, `OPENDIR`, `READDIR`,
 //! `RELEASEDIR`, `FSYNCDIR`, `STATFS`, `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`,
-//! `COPY_FILE_RANGE`, `SYMLINK`, `READLINK` and socket `MKNOD`. Anything else is
-//! answered with `ENOSYS`. Names are checked here before a backend sees them (no `/`, no NUL,
+//! `COPY_FILE_RANGE`, `SYMLINK`, `READLINK`, `LINK` (a lease refuses it) and socket `MKNOD`.
+//! Anything else is answered with `ENOSYS`. Names are checked here before a backend sees them (no `/`, no NUL,
 //! not `.` or `..`, at most 255 bytes); reads and writes are capped at [`FS_MAX_IO`].
 
 use crate::guest_mem::GuestMemory;
@@ -20,6 +20,7 @@ pub const FS_ROOT_INO: u64 = 1;
 pub const FS_MAX_IO: u32 = 128 * 1024;
 const NAME_MAX: usize = 255;
 
+pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
 pub const EBADF: i32 = 9;
@@ -57,6 +58,7 @@ mod op {
     pub const UNLINK: u32 = 10;
     pub const RMDIR: u32 = 11;
     pub const RENAME: u32 = 12;
+    pub const LINK: u32 = 13;
     pub const OPEN: u32 = 14;
     pub const READ: u32 = 15;
     pub const WRITE: u32 = 16;
@@ -128,6 +130,15 @@ pub struct FsAttr {
     pub times: FsTimes,
 }
 
+/// What `statfs` says of the whole file system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsStat {
+    pub bytes: u64,
+    pub free: u64,
+    pub files: u64,
+    pub files_free: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsDirEntry {
     pub ino: u64,
@@ -152,10 +163,17 @@ pub trait FsBackend: Send {
     fn read_only(&self) -> bool {
         false
     }
-    /// Validity of positive directory entries and attributes. An ENOENT reply
-    /// carries no validity period, so a later lookup reaches the backend.
-    fn cache_valid_s(&self) -> u64 {
+    /// Seconds the guest may use the directory entry and attributes of `ino` without asking
+    /// again. An ENOENT reply carries no validity period, so a later lookup reaches the backend.
+    fn cache_valid_s(&self, _ino: u64) -> u64 {
         1
+    }
+    /// A backend that cannot ask its host says: full when read-only, else roomy. Never an empty
+    /// file system, which programs take for a full disk.
+    fn stat_fs(&mut self) -> FsStat {
+        let bytes = 64 << 30;
+        let files = 1 << 20;
+        if self.read_only() { FsStat { bytes, free: 0, files, files_free: 0 } } else { FsStat { bytes, free: bytes, files, files_free: files } }
     }
     /// Host-appended, guest-read-only files bypass the guest page cache.
     fn host_stream(&self, _ino: u64) -> bool {
@@ -184,6 +202,10 @@ pub trait FsBackend: Send {
     }
     fn symlink(&mut self, _parent: u64, _name: &[u8], _target: &[u8]) -> Result<FsAttr, i32> {
         Err(EROFS)
+    }
+    /// Another name for the file `ino`. `EPERM`: this file system has no hard links.
+    fn link(&mut self, _ino: u64, _parent: u64, _name: &[u8]) -> Result<FsAttr, i32> {
+        Err(EPERM)
     }
     fn readlink(&mut self, _ino: u64) -> Result<Vec<u8>, i32> {
         Err(EINVAL)
@@ -404,10 +426,10 @@ impl VirtioFsDevice {
             op::RELEASE if body.len() != 24 => Err(EINVAL),
             op::RELEASE => b.release(node).map(|_| Vec::new()),
             op::FLUSH | op::FSYNC => b.flush(node).map(|_| Vec::new()),
-            op::LOOKUP => name_at(body, 0).and_then(|name| b.lookup(node, name)).map(|a| entry_out(&a, b.cache_valid_s())),
+            op::LOOKUP => name_at(body, 0).and_then(|name| b.lookup(node, name)).map(|a| entry_out(&a, b.cache_valid_s(a.ino))),
             op::READLINK if !body.is_empty() => Err(EINVAL),
             op::READLINK => b.readlink(node),
-            op::MKNOD | op::SYMLINK if b.read_only() => Err(EROFS),
+            op::MKNOD | op::SYMLINK | op::LINK if b.read_only() => Err(EROFS),
             // fuse_mknod_in has mode, rdev, umask and padding. INIT does
             // not request FUSE_DONT_MASK, so mode already includes the umask.
             op::MKNOD => name_at(body, 16).and_then(|name| {
@@ -415,18 +437,20 @@ impl VirtioFsDevice {
                 if mode & S_IFMT != S_IFSOCK { return Err(EOPNOTSUPP); }
                 if u32_at(body, 4) != 0 { return Err(EINVAL); }
                 b.socket(node, name, mode)
-            }).map(|a| entry_out(&a, b.cache_valid_s())),
+            }).map(|a| entry_out(&a, b.cache_valid_s(a.ino))),
+            // `fuse_link_in`: the file's node, then the name it gets in `node`.
+            op::LINK => name_at(body, 8).and_then(|name| b.link(u64_at(body, 0), node, name)).map(|a| entry_out(&a, b.cache_valid_s(a.ino))),
             op::SYMLINK => {
                 let mut fields = body.splitn(2, |&c| c == 0);
                 check_name(fields.next().unwrap_or_default()).and_then(|name| {
                     let target = fields.next().and_then(|s| s.strip_suffix(&[0])).ok_or(EINVAL)?;
                     b.symlink(node, name, target)
-                }).map(|a| entry_out(&a, b.cache_valid_s()))
+                }).map(|a| entry_out(&a, b.cache_valid_s(a.ino)))
             }
-            op::GETATTR => b.getattr(node).map(|a| attr_out(&a, b.cache_valid_s())),
+            op::GETATTR => b.getattr(node).map(|a| attr_out(&a, b.cache_valid_s(a.ino))),
             op::SETATTR if b.read_only() || b.host_stream(node) => Err(EROFS),
             op::SETATTR => setattr_in(node, body).and_then(|change| b.setattr(node, change))
-                .map(|a| attr_out(&a, b.cache_valid_s())),
+                .map(|a| attr_out(&a, b.cache_valid_s(a.ino))),
             // Linux O_ACCMODE and O_TRUNC. Even a read-only open can ask to truncate.
             op::OPEN if u32_at(body, 0) & (3 | 0o1000) != 0 && (b.read_only() || b.host_stream(node)) => Err(EROFS),
             op::OPEN => b.getattr(node).and_then(|a| {
@@ -471,18 +495,22 @@ impl VirtioFsDevice {
                 out
             }),
             op::STATFS => {
+                let s = b.stat_fs();
                 let mut out = vec![0u8; 80];
+                for (i, n) in [s.bytes / 4096, s.free / 4096, s.free / 4096, s.files, s.files_free].into_iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&n.to_le_bytes()); // blocks, bfree, bavail, files, ffree
+                }
                 out[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
                 out[44..48].copy_from_slice(&(NAME_MAX as u32).to_le_bytes());
                 out[48..52].copy_from_slice(&4096u32.to_le_bytes()); // frsize
                 Ok(out)
             }
             op::CREATE => name_at(body, 16).and_then(|name| b.create(node, name, u32_at(body, 4))).map(|a| {
-                let mut out = entry_out(&a, b.cache_valid_s());
+                let mut out = entry_out(&a, b.cache_valid_s(a.ino));
                 out.extend_from_slice(&open_out(a.ino, false));
                 out
             }),
-            op::MKDIR => name_at(body, 8).and_then(|name| b.mkdir(node, name, u32_at(body, 0))).map(|a| entry_out(&a, b.cache_valid_s())),
+            op::MKDIR => name_at(body, 8).and_then(|name| b.mkdir(node, name, u32_at(body, 0))).map(|a| entry_out(&a, b.cache_valid_s(a.ino))),
             op::UNLINK => name_at(body, 0).and_then(|name| b.unlink(node, name)).map(|_| Vec::new()),
             op::RMDIR => name_at(body, 0).and_then(|name| b.rmdir(node, name)).map(|_| Vec::new()),
             op::RENAME | op::RENAME2 => rename(b.as_mut(), node, body, opcode),
@@ -785,6 +813,64 @@ mod tests {
         assert_eq!(source.handle(op::SETATTR, 2, &set), Some(Err(EROFS)));
         dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn statfs_tells_what_the_lease_and_its_host_have_left() {
+        let (root, mount, mut dev, tmp) = lease_device("statfs");
+        // blocks, bfree, bavail, files, ffree of 4096 bytes each
+        let stat = |dev: &mut VirtioFsDevice| {
+            let out = dev.handle(op::STATFS, FS_ROOT_INO, &[]).unwrap().unwrap();
+            assert_eq!((out.len(), u32_at(&out, 40), u32_at(&out, 44), u32_at(&out, 48)), (80, 4096, 255, 4096));
+            [0, 8, 16, 24, 32].map(|at| u64_at(&out, at))
+        };
+        let [blocks, free, avail, files, ffree] = stat(&mut dev);
+        assert_eq!((blocks, free, avail), ((64 << 30) / 4096, blocks, free));
+        assert!(0 < ffree && ffree < files);
+        let file = create_file(&mut dev, tmp, b"a\0", 0o600);
+        write_file(&mut dev, file, &[1; 8192]);
+        let after = stat(&mut dev);
+        assert_eq!((after[0], after[1], after[4]), (blocks, free - 2, ffree - 1));
+        mount.report_host_space(|| Some((5 * 4096, 9 * 4096)));
+        assert_eq!(stat(&mut dev)[..3], [9, 5, 5]);
+        mount.report_host_space(|| None);
+        assert_eq!(stat(&mut dev)[1], free - 2);
+        mount.release();
+        let [blocks, free, ..] = stat(&mut dev);
+        assert!(blocks != 0 && free == 0, "a lease that ended has no room");
+        // A read-only source shows its size, never an empty file system.
+        let [blocks, free, avail, files, ffree] = stat(&mut VirtioFsDevice::new(FS_TAG, Box::new(OneFile)));
+        assert!(blocks != 0 && files != 0);
+        assert_eq!((free, avail, ffree), (0, 0, 0));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn link_stays_in_the_lease_and_makes_nothing_on_the_host() {
+        let (root, mount, mut dev, tmp) = lease_device("link");
+        std::fs::write(root.join("log"), b"private").unwrap();
+        std::fs::write(root.join("yield"), b"stop").unwrap();
+        let file = create_file(&mut dev, tmp, b"a\0", 0o600);
+        let host = u64_at(&dev.handle(op::LOOKUP, FS_ROOT_INO, b"yield\0").unwrap().unwrap(), 0);
+        let mut link = |ino: u64, parent: u64, name: &[u8]| dev.handle(op::LINK, parent, &[&ino.to_le_bytes(), name].concat()).unwrap();
+        for name in [b"../log\0".as_slice(), b"/log\0", b"..\0", b".\0", b"d/b\0", b"\0", b"b", b""] {
+            assert_eq!(link(file, tmp, name), Err(EINVAL), "{name:?}");
+        }
+        assert_eq!(link(file, FS_ROOT_INO, b"told\0"), Err(EROFS), "a name outside the scratch folders");
+        assert_eq!(link(host, tmp, b"b\0"), Err(EROFS), "a file of the host");
+        assert_eq!(link(u64::MAX, tmp, b"b\0"), Err(ENOENT));
+        assert_eq!(link(file, tmp, b"b\0"), Err(EPERM));
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 1);
+        assert_eq!(std::fs::read(root.join("log")).unwrap(), b"private");
+        let mut source = VirtioFsDevice::new(FS_TAG, Box::new(OneFile));
+        assert_eq!(source.handle(op::LINK, FS_ROOT_INO, b"\x02\0\0\0\0\0\0\0b\0"), Some(Err(EROFS)));
+        // The guest may keep what only it changes, and asks every time for what the host appends to.
+        let valid = |dev: &mut VirtioFsDevice, ino| u64_at(&dev.handle(op::GETATTR, ino, &[]).unwrap().unwrap(), 0);
+        assert_eq!((valid(&mut dev, file), valid(&mut dev, tmp), valid(&mut dev, host), valid(&mut dev, FS_ROOT_INO)), (1, 1, 0, 0));
+        dev.handle(op::UNLINK, tmp, b"a\0").unwrap().unwrap();
+        assert_eq!(valid(&mut dev, file), 0);
+        mount.release();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

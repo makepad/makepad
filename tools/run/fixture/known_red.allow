@@ -1,0 +1,5 @@
+# Gate steps (land_gate.sh) whose red is known and waits on named work: said in every run (GATEKNOWN), failing none.
+# One line per step: <the name its GATESTEP says> <its STEP name> <reason>. A step here that passes is said too, so
+# its line can go. A red nobody has explained does not belong here: the ledger names its landings (bucket.rs jitlegs).
+warm_after_app_edit warm_app_edit prime and graph read the v1 collected image: ported with the pool v3 wiring
+warm_after_hal warm_hal a HAL body edit still drops the stored builds: the pool v3 wiring keeps them

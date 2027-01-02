@@ -21,7 +21,8 @@ that a worker thread calls a fn never built before. In a process an edit ran in,
 Then, in the restarted run (a terminal program: it never presents a frame):
   - error, panic, late-watcher: the next edit;
   - program-panic: a thread of the program's panics ("panic-now");
-  - jit-error: that build fails again with no edit in the run (RELAX_TEST_REPLACEMENT_BUILD_ERROR);
+  - jit-error: the build of the edited fn, which no earlier run cached, fails with no edit in the run
+    (RELAX_TEST_REPLACEMENT_BUILD_ERROR), in the precompile before the run too;
     the worker calls the fn again every tick, so calls meet the error after the run reported it too.
 In every case the fixture waits for the offer and takes it (`session relaunch`). Each passes when:
   - the app's state came back ("out restored <tick>" at or past the tick before the edit) and, but
@@ -75,7 +76,7 @@ def case(name, hooks, after, extra={}):
     env = dict(os.environ, RELAX_LIVE_READY=ready, RELAX_HOME=home, MAKEPAD_HOME=os.path.join(tmp, "makepad"),
                RELAX_CACHE_DIR=os.path.join(home, "cache"), RELAX_TARGET_DIR=os.path.join(home, "target"),
                RELAX_LIVE_TRACE="1", RELAX_EXPECTED_CRASH="hot_fail.py parks a failed live update and takes its restart",
-               **{hook: "hot_fail_target" for hook in hooks}, **extra)
+               **{hook: "tick::value" if hook == AGAIN else "hot_fail_target" for hook in hooks}, **extra)
     p = subprocess.Popen(JIT + ["run", "--ahead=minimal", "relax-hot-fail"], cwd=pkg, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     out, err = [], []
     def pump(f, acc):

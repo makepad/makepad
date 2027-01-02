@@ -99,14 +99,17 @@ fn inline_svg_restyle_reuses_handle_and_disconnect_emits_remove_svg() {
 
     // Restyle #icon multiple times: must reuse the exact same SvgHandle without leaking new IDs.
     h.put_svgs.clear();
-    h.eval("document.getElementById('icon').className = 'green';");
+    assert_eq!(h.eval("var icon = document.getElementById('icon'), nameValue = icon.className;
+        [nameValue instanceof SVGAnimatedString, Reflect.set(icon, 'className', 'other'),
+         icon.className === nameValue, nameValue.baseVal].join()"), "true,false,true,red");
+    h.eval("nameValue.baseVal = 'green';");
     h.tick(16);
     assert_eq!(h.put_svgs.len(), 1, "only the restyled inline SVG should update");
     assert_eq!(h.put_svgs[0].0, icon_handle, "restyle must reuse stable SvgHandle");
     assert!(h.put_svgs[0].1.contains("rgb(0, 128, 0)"), "updated fill forwarded: {}", h.put_svgs[0].1);
 
     h.put_svgs.clear();
-    h.eval("document.getElementById('icon').className = 'red';");
+    h.eval("document.getElementById('icon').className.baseVal = 'red';");
     h.tick(16);
     assert_eq!(h.put_svgs.len(), 1);
     assert_eq!(h.put_svgs[0].0, icon_handle, "second restyle still reuses the same SvgHandle");

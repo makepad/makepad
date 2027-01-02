@@ -89,6 +89,8 @@ impl Compiler<'_> {
             if let CompileMode::DirectEval(site) = self.mode {
                 self.chain.seed_eval(site).map_err(|_| self.upvalue_error())?;
             }
+        } else if let CompileMode::DynamicFunction(_, count) = self.mode {
+            self.chain.seed_object_scopes(count).map_err(|_| self.upvalue_error())?;
         } else if is_module {
             if let CompileMode::Module(_, bindings) = self.mode { self.chain.seed_module(bindings).map_err(|_| self.upvalue_error())?; }
         }

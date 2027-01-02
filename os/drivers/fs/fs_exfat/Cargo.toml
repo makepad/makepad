@@ -21,3 +21,16 @@ makepad-os-fs-common = { path = "../fs_common" }
 makepad-os-core = { path = "../../../core", features = ["alloc"] }
 makepad-os-fs-mpfs = { path = "../fs_mpfs" }
 makepad-os-fs-fat = { path = "../fs_fat" }
+makepad-os-fs-part = { path = "../fs_part" }
+makepad-git = { path = "../../../../libs/git" }
+makepad-sqlite = { path = "../../../../libs/sqlite_query" }
+
+# The resident image's mounts, `/home` among them, on the mock PAL: built here because the image
+# itself always links its own C library. Without a `self-tests` feature here, the shim's own suite
+# stays out of it.
+[[test]]
+name = "fs_bridge"
+path = "../../../relax_host/src/fs_bridge.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(feature, values("selftest", "self-tests"))'] }

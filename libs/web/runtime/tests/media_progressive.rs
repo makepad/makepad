@@ -40,7 +40,7 @@ impl NetTransport for RangeServer {
         response.headers = vec![
             ("Content-Type".into(), "video/mp4".into()),
             ("Accept-Ranges".into(), "bytes".into()),
-            ("Content-Range".into(), format!("bytes {}-{}/{}", start + usize::from(matches!(self.reply, Reply::Mislabeled)), end - 1, self.file.len())),
+            ("Content-Range".into(), format!("bytes {}-{}/{}", start + usize::from(matches!(self.reply, Reply::Mislabeled)), end - 1, self.file.len()).into()),
         ];
         Ok(response)
     }

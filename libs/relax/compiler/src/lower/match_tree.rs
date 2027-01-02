@@ -19,16 +19,28 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum PKey {
     Mem(u32, i32),
-    Regs(Vec<u32>),
+    Regs(SmallVRegs),
+}
+
+const _: () = assert!(std::mem::size_of::<PKey>() <= 24);
+
+impl std::hash::Hash for PKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match self {
+            PKey::Mem(b, o) => (b, o).hash(h),
+            PKey::Regs(r) => r.as_slice().hash(h),
+        }
+    }
 }
 
 fn pkey(p: &Place) -> PKey {
     match p {
         Place::Mem(b, o) => PKey::Mem(b.0, *o),
-        Place::Regs(r) => PKey::Regs(r.iter().map(|v| v.0).collect()),
+        Place::Regs(r) => PKey::Regs(r.clone()),
     }
 }
 
@@ -239,7 +251,7 @@ impl<'a> Lcx<'a> {
         if l.len() != 1 {
             return None;
         }
-        let k = match self.f.blocks[self.cur as usize].insts.last() {
+        let k = match self.f.blocks.insts(self.cur as usize).last() {
             Some(Inst::Iconst(d, k)) if *d == l[0] => *k,
             _ => return None,
         };
@@ -685,4 +697,24 @@ enum Cl {
     Atom(Place, TyId, Atom),
     /// an or-pattern whose alternatives need rows of their own
     Alts(Place, TyId, Vec<PatId>),
+}
+
+#[test]
+fn match_tree_place_keys_compare_by_registers() {
+    assert!(std::mem::size_of::<PKey>() <= 24);
+    let regs = [VReg(7), VReg(9), VReg(1), VReg(4), VReg(0)];
+    let mut seen: HashMap<PKey, usize> = HashMap::default();
+    for n in 0..=regs.len() {
+        assert_eq!(seen.insert(pkey(&Place::Regs(SmallVRegs::from_vec(regs[..n].to_vec()))), n), None);
+    }
+    assert_eq!(seen.insert(pkey(&Place::Mem(VReg(7), 9)), 6), None);
+    assert_eq!(seen.insert(pkey(&Place::Mem(VReg(7), 8)), 7), None);
+    // built another way (spilled, then shortened), the same registers are the same key
+    for n in 0..=regs.len() {
+        let mut r: SmallVRegs = regs.iter().copied().collect();
+        r.truncate(n);
+        assert_eq!(seen.get(&pkey(&Place::Regs(r))), Some(&n));
+    }
+    assert_eq!(seen.get(&PKey::Mem(7, 9)), Some(&6));
+    assert_eq!(seen.get(&PKey::Regs(SmallVRegs::pair(VReg(9), VReg(7)))), None);
 }

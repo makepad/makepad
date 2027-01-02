@@ -3,6 +3,8 @@ use makepad_shader::spirv::*;
 use soft::{MockIsaBackend, SoftCmd, SoftContext};
 use GpuError::*;
 
+mod pixels;
+
 type Exec = VkExec<SoftContext>;
 
 fn executor(cap: u64) -> Exec {
@@ -142,7 +144,7 @@ fn image_footprints_and_render_pass_state_are_checked() {
     let mem = e.allocate_memory(1536, 256, Placement::HostVisible).unwrap();
     let info = ImageCreateInfo {
         width: 5, height: 3, format: ImageFormat::Rgba8, row_pitch: None,
-        usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+        usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC, samples: Samples::One,
     };
     for (width, height, row_pitch) in [(0, 3, None), (5, 0, None), (u32::MAX, 1, None),
         (u32::MAX / 4, 1, None), (5, 3, Some(16))] {
@@ -196,10 +198,10 @@ fn pitch_linear_clears_and_copies_preserve_padding_and_subrectangles() {
     let mem = e.allocate_memory(1024, 256, Placement::HostVisible).unwrap();
     let color = e.create_image(ImageCreateInfo {
         width: 5, height: 3, format: ImageFormat::Bgra8, row_pitch: Some(32),
-        usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST,
+        usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, samples: Samples::One,
     }).unwrap();
     let depth = e.create_image(ImageCreateInfo {
-        width: 5, height: 3, format: ImageFormat::D32F, row_pitch: Some(24), usage: ImageUsage::DEPTH_ATTACHMENT,
+        width: 5, height: 3, format: ImageFormat::D32F, row_pitch: Some(24), usage: ImageUsage::DEPTH_ATTACHMENT, samples: Samples::One,
     }).unwrap();
     e.bind_image_memory(color, mem, 256).unwrap();
     e.bind_image_memory(depth, mem, 512).unwrap();
@@ -491,7 +493,8 @@ fn draw_and_draw_indexed_snapshot_streams_state_and_packed_bank_zero() {
             VertexAttr { location: 0, step: VertexStep::Vertex, word_offset: 0, words: 4 },
             VertexAttr { location: 1, step: VertexStep::Instance, word_offset: 0, words: 4 },
         ] },
-        cull: Cull::Back, front_ccw: true, depth_test: false, depth_write: false, blend: true,
+        cull: Cull::Back, front_ccw: true, depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend: Blend::Over,
+        samples: Samples::One, alpha_to_coverage: false,
     };
     let mut bad = desc.clone();
     bad.fragment_entry = "absent".into();
@@ -505,7 +508,7 @@ fn draw_and_draw_indexed_snapshot_streams_state_and_packed_bank_zero() {
     let mem = e.allocate_memory(2048, 256, Placement::HostVisible).unwrap();
     let id = e.memory_info(mem).unwrap().id;
     let image = e.create_image(ImageCreateInfo {
-        width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: None, usage: ImageUsage::COLOR_ATTACHMENT,
+        width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: None, usage: ImageUsage::COLOR_ATTACHMENT, samples: Samples::One,
     }).unwrap();
     e.bind_image_memory(image, mem, 0).unwrap();
     let geometry = buffer(&mut e, mem, 1024, 144, BufferUsage::VERTEX);
@@ -548,9 +551,10 @@ fn draw_and_draw_indexed_snapshot_streams_state_and_packed_bank_zero() {
     assert_eq!(e.submit(&[cmd], None), Ok(SubmitOutcome::Submitted(1)));
 
     let state = DrawState {
-        viewport, scissor, cull: Cull::Back, front_ccw: true, depth_test: false, depth_write: false, blend: true,
+        viewport, scissor, cull: Cull::Back, front_ccw: true, depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend: Blend::Over,
+        samples: Samples::One, alpha_to_coverage: false,
     };
-    let color = Target { mem: id, offset: 0, width: 4, height: 4, row_pitch: 256, format: ImageFormat::Rgba8 };
+    let color = Target { mem: id, offset: 0, width: 4, height: 4, row_pitch: 256, format: ImageFormat::Rgba8, samples: Samples::One };
     let vertex = vec![
         VertexBind { mem: id, offset: 1040, len: 128, stride: 16 },
         VertexBind { mem: id, offset: 1184, len: 128, stride: 16 },
@@ -558,7 +562,7 @@ fn draw_and_draw_indexed_snapshot_streams_state_and_packed_bank_zero() {
     let first = [&[0xab; 16][..], &push[..4], &push[16..]].concat();
     let second = [&[0xcd; 16][..], &push[..4], &[42; 16][..]].concat();
     assert_eq!(e.context().commands(), &[
-        SoftCmd::BeginPass { color, depth: None, clear },
+        SoftCmd::BeginPass { color, depth: None, clear, resolve: None },
         SoftCmd::Draw { prog: DrawProgId(1), state, params: first, vertex: vertex.clone(), textures: vec![], index: None,
             count: 3, instances: 2, first: 2, base_vertex: 0, first_instance: 3 },
         SoftCmd::Draw { prog: DrawProgId(1), state: DrawState { scissor: [1, 1, 2, 2], ..state },
@@ -706,13 +710,14 @@ fn sampled_draw(split: bool) {
         vertex_entry: "main".into(), fragment_entry: "main".into(),
         layout: e.create_pipeline_layout(&[textures, textures], None).unwrap(),
         vertex_layout: DrawVertexLayout::default(), cull: Cull::None, front_ccw: true,
-        depth_test: false, depth_write: false, blend: false,
+        depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend: Blend::Replace,
+        samples: Samples::One, alpha_to_coverage: false,
     };
     let wrong = e.create_pipeline_layout(&[textures, buffers], None).unwrap();
     assert_eq!(e.create_graphics_pipeline(GraphicsPipelineDesc { layout: wrong, ..desc.clone() }), Err(Unsupported));
     let pipeline = e.create_graphics_pipeline(desc).unwrap();
     let info = ImageCreateInfo {
-        width: 2, height: 2, format: ImageFormat::Rgba8, row_pitch: Some(16), usage: ImageUsage::SAMPLED,
+        width: 2, height: 2, format: ImageFormat::Rgba8, row_pitch: Some(16), usage: ImageUsage::SAMPLED, samples: Samples::One,
     };
     let color = e.create_image(ImageCreateInfo { usage: ImageUsage::COLOR_ATTACHMENT, ..info }).unwrap();
     let a = e.create_image(info).unwrap();
@@ -827,8 +832,9 @@ fn combined_descriptors_reject_unbound_stale_and_wrong_kind_resources() {
     assert_eq!(e.bind_image_memory(sampler, mem, 0), Err(InvalidHandle));
     assert_eq!(e.destroy_buffer(sampler), Err(InvalidHandle));
     let info = ImageCreateInfo {
-        width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: Some(16), usage: ImageUsage::SAMPLED,
+        width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: Some(16), usage: ImageUsage::SAMPLED, samples: Samples::One,
     };
+    assert_eq!(e.create_image(ImageCreateInfo { format: ImageFormat::D32F, usage: ImageUsage::COLOR_ATTACHMENT, ..info }), Err(Unsupported));
     assert_eq!(e.create_image(ImageCreateInfo { format: ImageFormat::D32F, ..info }), Err(Unsupported));
     let image = e.create_image(info).unwrap();
     let copy = e.create_image(ImageCreateInfo { usage: ImageUsage::TRANSFER_SRC, ..info }).unwrap();

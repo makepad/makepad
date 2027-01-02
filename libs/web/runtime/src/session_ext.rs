@@ -24,9 +24,10 @@ pub(crate) struct AudioSignals {
     playing: bool,
 }
 
-/// The IANA zone of a POSIX `TZ` rule (`CET-1CEST,M3.5.0,M10.5.0/3`), which names none: the
-/// best-known zone with its abbreviations and offset. Anything else is taken for a zone's name.
-fn iana_zone(spec: &str) -> String {
+/// The IANA zone of a time zone as `TZ` or MakepadOS's time zone file gives it; `None` for a blank
+/// one. A name stands for itself. A POSIX rule (`CET-1CEST,M3.5.0,M10.5.0/3`) names no zone: it
+/// gives the best-known one with its abbreviations and offset.
+fn iana_zone(spec: &str) -> Option<String> {
     const ZONES: [(&str, &str); 23] = [
         ("UTC0", "UTC"), ("GMT0", "UTC"), ("GMT0BST", "Europe/London"), ("WET0WEST", "Europe/Lisbon"),
         ("CET-1CEST", "Europe/Paris"), ("EET-2EEST", "Europe/Athens"), ("MSK-3", "Europe/Moscow"),
@@ -37,23 +38,51 @@ fn iana_zone(spec: &str) -> String {
         ("MST7", "America/Phoenix"), ("PST8PDT", "America/Los_Angeles"), ("AKST9AKDT", "America/Anchorage"),
         ("HST10", "Pacific/Honolulu"),
     ];
+    let spec = spec.trim();
+    let spec = spec.strip_prefix(':').unwrap_or(spec);
+    if spec.is_empty() { return None; }
     let names = spec.split_once(',').map_or(spec, |(names, _)| names);
-    ZONES.iter().find(|(rule, _)| *rule == names).map_or(spec, |(_, zone)| zone).to_owned()
+    Some(ZONES.iter().find(|(rule, _)| *rule == names).map_or(spec, |(_, zone)| zone).to_owned())
 }
 
 #[cfg(test)]
 mod zone_tests {
+    use makepad_os_abi::time_zone::{PosixTz, ZONES};
+
+    fn text(js: &mut makepad_js::JsRuntime, script: &str) -> String {
+        let value = js.eval(script, "zone.js").unwrap_or_else(|e| panic!("{}", js.describe_exception(&e)));
+        js.to_rust_string(value).unwrap()
+    }
+
     #[test]
-    fn a_posix_rule_names_a_zone_that_scripts_know() {
+    fn a_name_or_a_posix_rule_gives_a_zone_that_scripts_know() {
         let mut js = makepad_js::JsRuntime::new();
         for (spec, zone) in [
             ("CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Paris"), ("IST-5:30", "Asia/Kolkata"), ("UTC0", "UTC"),
-            ("EST5EDT,M3.2.0,M11.1.0", "America/New_York"), ("Europe/Amsterdam", "Europe/Amsterdam"),
+            ("EST5EDT,M3.2.0,M11.1.0", "America/New_York"), ("Europe/Amsterdam\n", "Europe/Amsterdam"),
+            (":Asia/Tokyo", "Asia/Tokyo"), ("UTC", "UTC"),
         ] {
-            assert_eq!(super::iana_zone(spec), zone);
+            assert_eq!(super::iana_zone(spec).as_deref(), Some(zone));
             assert!(js.set_timezone_iana(zone), "{zone}");
+            assert_eq!(text(&mut js, "Intl.DateTimeFormat().resolvedOptions().timeZone"), zone);
         }
         assert!(!js.set_timezone_iana("CET-1CEST,M3.5.0,M10.5.0/3"), "a rule itself would leave the page on UTC");
+        assert_eq!(super::iana_zone(" \n"), None);
+    }
+
+    /// MakepadOS's clock and its pages keep two tables of the same zones.
+    #[test]
+    fn pages_and_the_system_clock_agree_on_every_zone() {
+        let mut js = makepad_js::JsRuntime::new();
+        let days: Vec<i64> = (0..12).map(|month| 1_814_400_000 + month * 30 * 86_400).collect(); // from July 2027
+        let script = format!("[{}].map(s => -60 * new Date(s * 1000).getTimezoneOffset()).join()",
+            days.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        for name in ZONES.iter().flat_map(|(_, names)| names.split(' ')) {
+            assert!(js.set_timezone_iana(name), "{name}");
+            let tz = PosixTz::from_spec(name.as_bytes()).unwrap();
+            let system = days.iter().map(|&at| tz.offset_at(at).0.to_string()).collect::<Vec<_>>().join(",");
+            assert_eq!(text(&mut js, &script), system, "{name}");
+        }
     }
 }
 
@@ -69,9 +98,7 @@ impl PageSession {
     pub fn set_diag_enabled(enabled: bool) { makepad_web_net::diag::set_diag_enabled(enabled); }
 
     pub fn detect_host_timezone() -> Option<String> {
-        if let Some(tz) = std::env::var("TZ").ok().map(|s| s.trim_start_matches(':').to_owned()).filter(|s| !s.is_empty()) {
-            return Some(iana_zone(&tz));
-        }
+        if let Some(zone) = std::env::var("TZ").ok().and_then(|tz| iana_zone(&tz)) { return Some(zone); }
         let zone = |p: std::path::PathBuf| {
             let path = p.to_str()?;
             ["zoneinfo.default/", "zoneinfo/"].into_iter().find_map(|prefix| {
@@ -80,9 +107,8 @@ impl PageSession {
         };
         std::fs::read_link("/etc/localtime").ok().and_then(zone)
             .or_else(|| std::fs::canonicalize("/etc/localtime").ok().and_then(zone))
-            // MakepadOS has no zone database: its local time follows a POSIX rule in this file.
-            .or_else(|| std::fs::read_to_string("/cache/etc/tz").ok()
-                .map(|rule| iana_zone(rule.trim())).filter(|zone| !zone.is_empty()))
+            // MakepadOS has no zone database: its local time follows the name or rule in this file.
+            .or_else(|| std::fs::read_to_string("/cache/etc/tz").ok().and_then(|spec| iana_zone(&spec)))
     }
 
     pub fn set_timezone(&mut self, tz: Option<String>) {

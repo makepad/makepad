@@ -1,6 +1,8 @@
+#![cfg_attr(relax, relax(hot))]
+
 use {
     crate::{
-        makepad_math::{dvec2, Vec2d},
+        makepad_math::{dvec2, Rect, Vec2d},
         makepad_platform::{
             Area, Cx, CxDrawPassParent, CxDrawPassRect, DrawEvent, DrawListId, DrawPass,
             DrawPassId, WindowId,
@@ -137,7 +139,6 @@ impl<'a> CxDraw<'a> {
                 cx.redraw_all();
             }
         });
-        #[cfg(target_arch = "wasm32")]
         cx.event_hooks.push(Fonts::handle_event);
         #[cfg(target_arch = "wasm32")]
         cx.register_async_load_probe("glyph", |cx| {
@@ -317,6 +318,12 @@ impl<'a> CxDraw<'a> {
             )
             .map(|v| v.size)
             .unwrap_or(dvec2(0.0, 0.0))
+    }
+
+    /// The part of the drawing's coordinates the pass being drawn shows. A pass that paints one
+    /// region of a larger layout (a hosted window on a desktop) starts at that region.
+    pub fn current_pass_bounds(&self) -> Rect {
+        Rect { pos: self.cx.passes[self.current_pass_id()].view_shift, size: self.current_pass_size() }
     }
 
     /// Returns the owning window's inner size in layout points. Texture and

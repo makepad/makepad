@@ -1265,7 +1265,7 @@ mod tests {
         let pair = Pin::at(&"a".repeat(40)).with("commercial", &"c".repeat(40));
         let tips = pair.clone().with("repo-b", &"d".repeat(40)).key();
         let line = |node: &str, os: &str, apply: &str| {
-            let caps = crate::lease::Caps { os: os.into(), apply: apply.into(), tree: pair.key(), deploy: "b".repeat(40), ..Default::default() };
+            let caps = crate::lease::Caps { os: os.into(), apply: apply.into(), tree: pair.key().into(), deploy: "b".repeat(40).into(), ..Default::default() };
             format!(r#"{{"node":"{node}","caps":{}}}"#, caps.to_json())
         };
         let status = [

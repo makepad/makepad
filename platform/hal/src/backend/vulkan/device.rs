@@ -993,6 +993,7 @@ impl Worker {
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             debug_assert!(thread.thread().id() != std::thread::current().id(), "a Vulkan worker cannot stop itself");
+            crate::may_wait();
             if thread.join().is_err() { eprintln!("[hal-vulkan] a driver worker panicked"); }
         }
     }
@@ -1189,6 +1190,7 @@ impl Compilers {
         self.shared.work.notify_all();
         for t in std::mem::take(&mut *lock(&self.threads)) {
             debug_assert!(t.thread().id() != std::thread::current().id(), "a Vulkan compile thread cannot stop the pool");
+            crate::may_wait();
             if t.join().is_err() { eprintln!("[hal-vulkan] a compile thread panicked"); }
         }
     }

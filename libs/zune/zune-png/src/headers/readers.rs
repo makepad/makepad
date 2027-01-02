@@ -4,17 +4,50 @@
  * This software is free software; You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
+use alloc::vec::Vec;
 use alloc::{format, vec};
 
 use makepad_zune_core::bytestream::ZByteReaderTrait;
 use makepad_zune_core::log::{trace, warn};
-use makepad_zune_inflate::DeflateDecoder;
+use makepad_zune_inflate::{DeflateDecoder, DeflateOptions};
 
 use crate::apng::{ActlChunk, BlendOp, DisposeOp, FrameInfo, SingleFrame};
 use crate::decoder::{ItxtChunk, PLTEEntry, PngChunk, TextChunk, TimeInfo, ZtxtChunk};
 use crate::enums::{FilterMethod, InterlaceMethod, PngChunkType, PngColor};
 use crate::error::PngDecodeErrors;
 use crate::PngDecoder;
+
+/// What a picture's compressed metadata (its iCCP and zTXt chunks together) may inflate to. Far
+/// above real colour profiles and texts, far below what a small file can be made to expand to.
+pub(crate) const METADATA_INFLATE_LIMIT: usize = 16 << 20;
+
+/// Inflates one metadata chunk and takes what it expanded to off `left`, the picture's remaining
+/// allowance. `None` for a bad stream and for one past the allowance, which ends it: no later
+/// chunk is inflated. The picture decodes without what is left out.
+fn inflate_metadata(data: &[u8], left: &mut usize) -> Option<Vec<u8>> {
+    if *left == 0 {
+        return None;
+    }
+    let options = DeflateOptions::default()
+        .set_limit(*left)
+        .set_size_hint(data.len().saturating_mul(4).min(*left));
+    match DeflateDecoder::new_with_options(data, options).decode_zlib() {
+        Ok(mut out) if out.len() <= *left => {
+            *left -= out.len();
+            // a picture may hold very many small texts
+            out.shrink_to_fit();
+            Some(out)
+        }
+        Ok(_) => {
+            *left = 0;
+            None
+        }
+        Err(error) => {
+            *left = left.saturating_sub(error.data.len());
+            None
+        }
+    }
+}
 
 impl<T: ZByteReaderTrait> PngDecoder<T> {
     pub(crate) fn parse_ihdr(&mut self, chunk: PngChunk) -> Result<(), PngDecodeErrors> {
@@ -341,7 +374,7 @@ impl<T: ZByteReaderTrait> PngDecoder<T> {
             let data = self.stream.peek_at(0, remainder).unwrap();
 
             // decode to vec
-            if let Ok(icc_uncompressed) = DeflateDecoder::new(data).decode_zlib() {
+            if let Some(icc_uncompressed) = inflate_metadata(data, &mut self.metadata_left) {
                 self.png_info.icc_profile = Some(icc_uncompressed);
             } else {
                 warn!("Could not decode ICC profile, error with zlib stream");
@@ -447,7 +480,7 @@ impl<T: ZByteReaderTrait> PngDecoder<T> {
             let data = self.stream.peek_at(0, remainder).unwrap();
 
             // decode to vec
-            if let Ok(ztxt) = DeflateDecoder::new(data).decode_zlib() {
+            if let Some(ztxt) = inflate_metadata(data, &mut self.metadata_left) {
                 let chunk = ZtxtChunk {
                     keyword,
                     text: ztxt

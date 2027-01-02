@@ -762,7 +762,7 @@ impl TraceLab {
             let recipe = cx.with_vm(|vm| {
                 let mut recipe = TracedSurfaceRecipe::default();
                 let color = script_eval!(vm, { mod.widgets.lab_hit_color }).as_object().unwrap();
-                recipe.set_hook(vm, live_id!(traced_base), color).unwrap();
+                recipe.set_hook(vm, id!(traced_base), color).unwrap();
                 recipe
             });
             (None, recipe)
@@ -771,7 +771,7 @@ impl TraceLab {
             let mut expensive = cheap.clone();
             cx.with_vm(|vm| {
                 let hit = script_eval!(vm, { mod.widgets.lab_expensive_hit }).as_object().unwrap();
-                expensive.set_hook(vm, live_id!(traced_hit), hit).unwrap();
+                expensive.set_hook(vm, id!(traced_hit), hit).unwrap();
             });
             r.install_traced_outside_preview("costly".into(), expensive);
         }
@@ -885,7 +885,7 @@ impl TraceLab {
                     self.held.set(false);
                     let mut invalid = self.recipe.clone();
                     let mut bindings = invalid.textures.to_vec();
-                    bindings.push((live_id!(missing_lab_input), self.surface.clone()));
+                    bindings.push((id!(missing_lab_input), self.surface.clone()));
                     invalid.textures = bindings.into();
                     Self::install_subject(r, self.outside_name, invalid, true);
                 }
@@ -1145,7 +1145,7 @@ impl TraceLab {
             let state = program.map(|name| lab.renderer.traced_surface_state(name));
             let (view, reason) = if let Some(TracedSurfaceState::Failed(reason)) = &state {
                 if self.captures.is_some() && c.view == SurfaceView::Failed {
-                    assert!(reason.contains(&live_id!(missing_lab_input).to_string()), "unexpected terminal reason: {reason}");
+                    assert!(reason.contains(&id!(missing_lab_input).to_string()), "unexpected terminal reason: {reason}");
                 }
                 (SurfaceView::Failed, reason.as_str())
             } else { (c.view, "") };

@@ -153,6 +153,9 @@ pub struct SurfaceLayer {
     pub pattern: Option<SurfacePattern>,
     pub derived: Option<SurfaceDerivation>,
     pub mips: Vec<RgbaImage>,
+    /// The private chunks of the PNG `image` was read from, whole. A layer exported
+    /// as it is keeps them; nothing here reads them.
+    pub chunks: Vec<u8>,
 }
 impl SurfaceLayer {
     /// A `width` x `height` layer of the channel's neutral value (what `surface_layer`
@@ -171,6 +174,7 @@ impl SurfaceLayer {
             pattern: None,
             derived: None,
             mips: Vec::new(),
+            chunks: Vec::new(),
         }
     }
     pub fn memory_bytes(&self) -> usize {
@@ -179,6 +183,7 @@ impl SurfaceLayer {
             .saturating_add(self.mask.as_ref().map_or(0, Vec::len))
             .saturating_add(self.mips.iter().map(RgbaImage::memory_bytes).sum::<usize>())
             .saturating_add(self.id.len())
+            .saturating_add(self.chunks.len())
             .saturating_add(self.derived.as_ref().and_then(|d| d.source_layer.as_ref()).map_or(0, String::len))
             .saturating_add(256)
     }

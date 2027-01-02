@@ -17,7 +17,7 @@ pub(super) fn target(pid: usize, tid: usize, signal: usize) -> Result<(u64, i32)
     Ok((tid as u64, signal as i32))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
 

@@ -848,6 +848,9 @@ pub fn build(
     let dst_bin = app_dir.join(binary_name.clone());
 
     cp(&src_bin, &dst_bin, false)?;
+    if profile != "debug" {
+        strip_shipped(&dst_bin, &src_bin, false)?;
+    }
 
     Ok(IosBuildResult {
         build_dir,
@@ -885,6 +888,7 @@ pub fn run_on_sim(
         &result.build_dir,
         apple_target,
         &result.font_manifest,
+        args,
     )?;
     let app_dir = result.app_dir.into_os_string().into_string().unwrap();
 
@@ -1101,6 +1105,7 @@ pub fn copy_resources(
     build_dir: &Path,
     apple_target: AppleTarget,
     font_manifest: &FontAssetManifest,
+    args: &[String],
 ) -> Result<(), String> {
     remove_existing_fonts(&app_dir.join("makepad"))?;
     let mut font_package = FontPackage::new(font_manifest);
@@ -1120,7 +1125,7 @@ pub fn copy_resources(
         &mut font_package,
     )?;
 
-    let deps = get_crate_dep_dirs(build_crate, &build_dir, apple_target.toolchain());
+    let deps = get_crate_dep_dirs(build_crate, &build_dir, apple_target.toolchain(), args);
     for (name, dep_dir) in deps.iter() {
         add_apple_resources_dir(
             app_dir,
@@ -1301,6 +1306,7 @@ pub fn run_on_device(
         &result.build_dir,
         apple_target,
         &result.font_manifest,
+        args,
     )?;
 
     let cert = parsed

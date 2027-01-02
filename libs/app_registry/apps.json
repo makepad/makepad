@@ -135,6 +135,11 @@
     "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": ["standalone"], "mobile": true
   },
   {
+    "id": "maths", "label": "Maths", "package": "makepad-maths",
+    "dir": "apps/apps/maths", "bin": "makepad-maths", "manifest": null, "args": [],
+    "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": ["ai"], "mobile": false
+  },
+  {
     "id": "score", "label": "Score", "package": "makepad-app-score",
     "dir": "apps/apps/score", "bin": "makepad-app-score", "manifest": null, "args": [],
     "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": [], "mobile": false

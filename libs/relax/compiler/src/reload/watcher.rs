@@ -1,6 +1,7 @@
 //! The watch loop: settling saves and applying them.
 
 use super::*;
+use crate::codedb::probe::FileRole;
 
 pub(crate) fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
     // a file of a mounted store changes only by an edit (its file in the edits folder: a device's
@@ -90,6 +91,21 @@ impl Look {
             self.edits().map(|l| l.entries().filter_map(|(rel, s)| Some((*virt.rels.get(rel)?, s))).collect()).unwrap_or_default()
         });
         Some(edits.get(&k).copied().unwrap_or((std::time::UNIX_EPOCH, 0)))
+    }
+
+    /// Every watched file's stamp, in their order. The disk files' stats, thousands on each pass
+    /// over a checkout, are spread over the pool.
+    pub(super) fn stamps(&self, virt: &Virtual, files: &[(String, u32, Option<(std::time::SystemTime, u64)>)]) -> Vec<Option<(std::time::SystemTime, u64)>> {
+        let disk = |k: usize| !virt.is.get(k).copied().unwrap_or(false);
+        let mut stamps = vec![None; files.len()];
+        for (k, f) in files.iter().enumerate() {
+            if !disk(k) { stamps[k] = self.stamp(virt, k, &f.0); }
+        }
+        let on_disk: Vec<_> = (0..files.len()).filter(|&k| disk(k)).collect();
+        let runs: Vec<_> = on_disk.chunks(256).collect();
+        let stats = crate::lint::par_each(&runs, |run| run.iter().map(|&k| stamp(&files[k].0)).collect::<Vec<_>>());
+        for (&k, s) in on_disk.iter().zip(stats.into_iter().flatten()) { stamps[k] = s; }
+        stamps
     }
 }
 
@@ -239,11 +255,12 @@ pub(super) struct Settled {
 /// mounted store's files ends at its ledger, however long the writer takes between two of them
 /// ([`awaits_ledger`]). `changed` takes every file that moved meanwhile, and `files` the sources
 /// new in a changed source folder.
+/// The window is `quiet`: [`LIVE_QUIET`], or [`BODY_QUIET`] for a save that may be one body's.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_save(files: &mut Vec<(String, u32, Option<(std::time::SystemTime, u64)>)>, virt: &Virtual, changed: &mut Vec<usize>, events: &mut Option<LiveWatch>,
-    inputs: &mut Inputs, repositories: &mut git::Repositories, settled_git: &git::Snapshot, wait: &mut SettleWait) -> Settled {
+    inputs: &mut Inputs, repositories: &mut git::Repositories, settled_git: &git::Snapshot, wait: &mut SettleWait, quiet: std::time::Duration) -> Settled {
     let look = Look::new();
-    let mut last: Vec<_> = files.iter().enumerate().map(|(k, f)| look.stamp(virt, k, &f.0)).collect();
+    let mut last: Vec<_> = look.stamps(virt, files);
     let mut git_state = repositories.snapshot();
     let mut still_since = Instant::now();
     let (mut any_moved, mut scanned) = (false, 0);
@@ -258,10 +275,10 @@ pub(super) fn settle_save(files: &mut Vec<(String, u32, Option<(std::time::Syste
             // ledger's, goes on at that rename (a third of overlay edits waited out the whole
             // window, 11-03). Every file is looked at below, so an event is only a wakeup; a
             // disk save waits out the window without a look per event (a checkout's files).
-            let left = LIVE_QUIET.saturating_sub(still_since.elapsed());
+            let left = quiet.saturating_sub(still_since.elapsed());
             // (past the window, a save that waits for its ledger looks again a window at a time)
             let left = if left.is_zero() && awaits_ledger(changed.iter().map(|&k| files[k].0.as_str())) { LIVE_QUIET } else { left };
-            let overlay = cfg!(unix) && changed.iter().all(|&k| crate::vfs::in_store(&files[k].0));
+            let overlay = cfg!(unix) && !changed.is_empty() && changed.iter().all(|&k| crate::vfs::in_store(&files[k].0));
             let rewatch = match events.as_mut().filter(|_| overlay) {
                 Some(w) => {
                     waited = true;
@@ -289,7 +306,7 @@ pub(super) fn settle_save(files: &mut Vec<(String, u32, Option<(std::time::Syste
             *events = LiveWatch::new(files.iter().map(|f| f.0.as_str()));
         }
         let look = Look::new();
-        let now: Vec<_> = files.iter().enumerate().map(|(k, f)| look.stamp(virt, k, &f.0)).collect();
+        let now: Vec<_> = look.stamps(virt, files);
         scanned += files.len();
         for (k, f) in files.iter().enumerate() {
             if now[k] != f.2 { changed.push(k); }
@@ -308,7 +325,7 @@ pub(super) fn settle_save(files: &mut Vec<(String, u32, Option<(std::time::Syste
             still_since = Instant::now();
         } else if committed {
             break;
-        } else if still_since.elapsed() >= LIVE_QUIET {
+        } else if still_since.elapsed() >= quiet {
             if !awaits_ledger(changed.iter().map(|&k| files[k].0.as_str())) { break; }
             // still, and its ledger not in: its writer is between two of its files. A busy box
             // spaced one ship's two files 300 ms apart; the window took the first alone, and a
@@ -415,6 +432,32 @@ impl Ledger {
 /// Stillness, not an overall deadline: a busy checkout can take as long as it needs. Also the
 /// stat poll of a watch without native file events.
 pub(super) const LIVE_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The quiet window of a save of one loaded source file whose text differs from the running one
+/// inside a single fn body: a file still being written lacks its end, so it differs past every
+/// body, and a checkout's other files make edits of their own. Such an edit takes the rest of
+/// [`LIVE_QUIET`] only when it does not apply (the file it needs may follow).
+pub(super) const BODY_QUIET: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A save that empties its file and then writes it is two changes, the first of which wakes the
+/// watch: the first look waits this long, so that both are in it.
+const BODY_WRITTEN: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The one loaded Rust file on disk among `changed`, beside folders whose entries it moved.
+pub(super) fn single_source(files: &[WatchFile], changed: &[usize]) -> Option<usize> {
+    let mut sources = changed.iter().copied().filter(|&k| !crate::vfs::is_dir(&files[k].0));
+    let k = sources.next().filter(|_| sources.next().is_none())?;
+    (files[k].1 != u32::MAX && files[k].0.ends_with(".rs") && !crate::vfs::in_store(&files[k].0)).then_some(k)
+}
+
+/// Whether `new` differs from the running text `old` inside one fn's body alone.
+pub(super) fn within_one_body(old: &crate::parser::ParsedFile, new: &[u8]) -> bool {
+    let was = &old.src[..old.src_len as usize];
+    let lead = was.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = was[lead..].iter().rev().zip(new[lead..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (lo, hi) = (lead, was.len() - tail);
+    old.ast.items.iter().any(|item| fn_body_span(old, &item.kind).is_some_and(|(a, b)| (a as usize) < lo && hi < b as usize && b <= old.src_len))
+}
 
 /// A save's wait for the tree to settle (its quiet window, and the rounds an `again` adds): said
 /// once it is a second long, naming what moved then, and again when it ends. It has no end of
@@ -750,6 +793,11 @@ pub(super) unsafe fn build_watch_files(
     finish_watch_files(loaded, inputs, std_dir)
 }
 
+/// `--verbose`: a save of the program's sources is patched from here on.
+pub(crate) fn note_watching(files: usize) {
+    eprintln!("relax live: watching {files} source files; session log {}", live_log_path());
+}
+
 pub(super) unsafe fn watch(up: *mut Unit, inputs: Inputs) {
     watch_inner(up, inputs, None, None)
 }
@@ -820,7 +868,8 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
     // a save's wait for the tree that an `again` re-queued: the next round goes on with it
     let mut settle_wait: Option<SettleWait> = None;
     let mut again_wait = false;
-    if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("relax live: watching {} source files; session log {}", files.len(), live_log_path()); }
+    // (a precompiled run said so once it held its sources: PoolWatch)
+    if pool.is_none() && crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) { note_watching(files.len()); }
     // the readiness signal for tools and tests, whatever the log verbosity: RELAX_LIVE_READY=<file>
     // gets the watched file count once the watcher runs (edits saved from now on are seen)
     if let Some(ready) = ready_file { let _ = std::fs::write(ready, format!("{}\n", files.len())); }
@@ -937,7 +986,8 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             Some(w) if quiet => {
                 let next = again.then_some(std::time::Duration::ZERO)
                     .into_iter().chain(landing.iter().map(|l| l.0.saturating_duration_since(Instant::now())))
-                    .chain(startup_scan.then_some(STARTUP_SCAN_LOOK)).min();
+                    // (a restored front is watched for the save that asked for it)
+                    .chain(startup_scan.then_some(if pool.is_some() { std::time::Duration::ZERO } else { STARTUP_SCAN_LOOK })).min();
                 w.wait(next.map(|t| t.max(std::time::Duration::from_millis(5))));
             }
             _ => std::thread::sleep(std::time::Duration::from_millis(5)),
@@ -1154,7 +1204,9 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             cost.round(scanned, why);
         }
         let look = Look::new();
-        let mut changed: Vec<usize> = ids.into_iter().filter(|&k| look.stamp(&virt, k, &files[k].0) != files[k].2).collect();
+        let mut changed: Vec<usize> = if ids.len() == files.len() {
+            look.stamps(&virt, &files).into_iter().enumerate().filter(|(k, now)| *now != files[*k].2).map(|(k, _)| k).collect()
+        } else { ids.into_iter().filter(|&k| look.stamp(&virt, k, &files[k].0) != files[k].2).collect() };
         // the files the program read that the save changed and are no compiled input: told with
         // the save's patch, or alone once no patch is in the way (`resources_alone`). Only a
         // round that saw the ledger move can find one: a ship and the program's writes move it.
@@ -1219,7 +1271,22 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
                 hot.push(k);
             }
         }
-        let settled = settle_save(&mut files, &virt, &mut changed, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait);
+        // (a landing or a sync moves files together, and a live test session answers a whole save)
+        let mut quick = !quiet_retry && !synced && dock.is_none() && stalled.is_empty() && !crate::harness::live::enabled() && single_source(&files, &changed).is_some();
+        if quick { std::thread::sleep(BODY_WRITTEN); }
+        let mut settled = settle_save(&mut files, &virt, &mut changed, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait, if quick { BODY_QUIET } else { LIVE_QUIET });
+        if quick {
+            quick = single_source(&files, &changed).is_some_and(|k| crate::vfs::read(&files[k].0).is_ok_and(|text| {
+                crate::owner::call(crate::owner::Class::Program, || (&*up).prog.files.get(files[k].1 as usize).is_some_and(|pf| within_one_body(pf, &text)))
+            }));
+            if !quick {
+                let first = settled;
+                settled = settle_save(&mut files, &virt, &mut changed, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait, LIVE_QUIET);
+                settled.moved |= first.moved;
+                settled.waited |= first.waited;
+                settled.scanned += first.scanned;
+            }
+        }
         scanned += settled.scanned;
         if settled.moved { quiet_retry = false; }
         settled_git = settled.git;
@@ -1254,8 +1321,13 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
                     return false;
                 }
                 let Some(w) = pool.get(path.as_str()) else { return true };
-                if w.source { return true; }
-                if !w.current() { build_change = Some(path.clone()); }
+                match w.role {
+                    FileRole::Source | FileRole::Include => return true,
+                    // (offered below as any input of the process, the rest of the save patches)
+                    FileRole::Script if !w.current() => return true,
+                    FileRole::Build if !w.current() => build_change = Some(path.clone()),
+                    FileRole::Script | FileRole::Build => {}
+                }
                 files[k].2 = settled_stamps[k];
                 false
             });
@@ -1286,7 +1358,8 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             }
         }
         // included files are no sources of their own: their includers take the edit (below)
-        let included = included_files(&std_dir);
+        let mut included = included_files(&std_dir);
+        if let Some(pool) = &pool { included.extend(pool.values().filter(|w| w.role == FileRole::Include).map(|w| w.path.clone())); }
         if synced {
             // A devhub sync of landed work: one whole tree, so no part of it is a half-done
             // checkout. What makepad itself is built from (provided crates, std, the Cargo graph,
@@ -1412,9 +1485,14 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             // A previous miss may have attached a completely different crate.
             // Recover this file's running revision before pairing the new text.
             // A file no crate compiles stays an unloaded source of the batch.
-            let missing: Vec<_> = changed.iter().copied().filter(|&k| {
-                let f = &files[k];
-                f.1 == u32::MAX && pool.get(f.0.as_str()).is_some_and(|w| w.source)
+            // So must the files that read a saved include, as their text names it.
+            let role = |k: usize| pool.get(files[k].0.as_str()).map(|w| w.role);
+            let saved: Vec<_> = changed.iter().filter(|&&k| role(k) == Some(FileRole::Include))
+                .filter_map(|&k| files[k].0.rsplit('/').next()).collect();
+            let missing: Vec<_> = (0..files.len()).filter(|&k| {
+                files[k].1 == u32::MAX && role(k) == Some(FileRole::Source) && (changed.binary_search(&k).is_ok()
+                    || !saved.is_empty() && crate::vfs::read(&files[k].0).is_ok_and(|text| names_include(&text)
+                        && saved.iter().any(|name| text.windows(name.len()).any(|w| w == name.as_bytes()))))
             }).collect();
             if !missing.is_empty() {
                 let ready = missing.into_iter().try_for_each(|k| {
@@ -1575,7 +1653,7 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
         // A writer may have resumed while we read. Keep these texts pending and
         // collect its next batch before compiling or requesting a recovery.
         let look = Look::new();
-        let now: Vec<_> = files.iter().enumerate().map(|(k, f)| look.stamp(&virt, k, &f.0)).collect();
+        let now: Vec<_> = look.stamps(&virt, &files);
         let next_git = repositories.snapshot();
         if let Some(what) = moved_file(&files, &now, &settled_stamps).or_else(|| next_git.moved_from(&settled_git).map(|p| format!("{} moved", p.display()))) {
             wait.moved(&what, || wait_name(&changed, &files));
@@ -1584,9 +1662,22 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             again_wait = true;
             continue;
         }
-        drop(wait);
         trace_input(watch_ms, (read_started - seen).as_secs_f64() * 1000., ms(read_started), scanned);
         let mut o = apply_update(up, edits);
+        // One body's edit that does not apply may need a file still on its way: its verdict is
+        // the settled tree's.
+        if quick && o.rung != Rung::Patch && o.failure.is_none() {
+            let mut more = Vec::new();
+            let rest = settle_save(&mut files, &virt, &mut more, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait, LIVE_QUIET);
+            if rest.waited { watch_events::kick(); }
+            if rest.moved || rest.stamps != settled_stamps || rest.git != settled_git {
+                settle_wait = Some(wait);
+                again = true;
+                again_wait = true;
+                continue;
+            }
+        }
+        drop(wait);
         #[cfg(test)]
         if let Some(sent) = watch_events::SAVED.get() {
             let _ = sent.send((o.rung, o.lines.clone()));
@@ -1620,7 +1711,7 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             // recovers now, the edit's own errors wait for the tree's next change. A tree that
             // moved while this compiled has that move's events queued: their round retries it.
             let look = Look::new();
-            let unchanged = files.iter().enumerate().map(|(k, f)| look.stamp(&virt, k, &f.0)).eq(settled_stamps.iter().copied()) && repositories.snapshot() == settled_git;
+            let unchanged = look.stamps(&virt, &files) == settled_stamps && repositories.snapshot() == settled_git;
             if unchanged {
                 if let Some(failure) = failure {
                     drop(_reloading);
@@ -1639,7 +1730,7 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
         }
         let restarts = if o.rung == Rung::Patch {
             let (loaded, restarts) = crate::owner::call(crate::owner::Class::Program, || {
-                ((*up).prog.current_source_files(|p| own_source(p, &std_dir)), needs_landing_check(&*up, o.group))
+                ((*up).prog.current_source_files(|p| own_source(p, &std_dir)), needs_landing_check(o.group))
             });
             for &k in &which {
                 if loaded.contains_key(&files[k].0) {

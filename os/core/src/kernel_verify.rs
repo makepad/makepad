@@ -1,13 +1,14 @@
 //! Static pre-flight verifier for MakepadOS bare-metal kernel images (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero allocations, zero external dependencies).
 //!
-//! Used both on the host / `jit_host` right after Relax AOT compilation and inside the kernel
+//! Used both on the host / `relax_host` right after Relax AOT compilation and inside the kernel
 //! itself before staging or `kexec`ing a newly compiled image:
 //! - x86_64 ELF64 (`ET_EXEC`, `EM_X86_64`): validates strict W^X, link base, page alignment,
 //!   non-overlapping segments, `<= 16 MiB`, entry inside executable text, and walks EVERY
 //!   executable `PT_LOAD` with a compact 64-bit instruction-length decoder to reject all
-//!   SSE/AVX/VEX/EVEX/x87/MMX/XSAVE instructions at true instruction boundaries while allowing
-//!   `fxsave`/`fxrstor`/`clflush`/`*fence`.
+//!   SSE/AVX/VEX/EVEX/x87/MMX instructions at true instruction boundaries while allowing the
+//!   state save/restore family (`fxsave`/`fxrstor`, `xsave*`/`xrstor`, `xgetbv`/`xsetbv`) and
+//!   `clflush`/`*fence`.
 //! - ARM64 Linux `Image`: validates the 64-byte header, `ARM\x64` magic, 16 KiB-aligned
 //!   `image_size <= 16 MiB`, and entry `b`/`bl` branch target inside the image.
 #![forbid(unsafe_code)]
@@ -90,9 +91,14 @@ fn le64(b: &[u8], off: usize) -> Option<u64> {
 ///    - ALLOWS `fxsave`/`fxsave64` (`0F AE /0`), `fxrstor`/`fxrstor64` (`0F AE /1`),
 ///      `clflush`/`clflushopt` (`0F AE /7`), `clwb` (`66 0F AE /6`), and `lfence`/`mfence`/`sfence`
 ///      (`0F AE /5,/6,/7` with `mod == 3`).
+///    - ALLOWS `xsave`/`xrstor`/`xsaveopt` (`0F AE /4,/5,/6`) and `xsavec` (`0F C7 /4`) on memory,
+///      each with or without REX.W, and `xgetbv`/`xsetbv` (`0F 01 D0`/`D1`); all without
+///      `66`/`F2`/`F3`/`LOCK`, which select another instruction or raise `#UD`.
+///    - ALLOWS of the other `0F C7` forms only `cmpxchg8b`/`cmpxchg16b` (`/1`), `vmptrld`/`vmclear`/
+///      `vmxon` (none/`66`/`F3` `/6`) on memory, and `rdrand`/`rdseed` (`/6`,`/7` with `mod == 3`).
 ///    - REJECTS all SSE/SSE2/SSE3/SSSE3/SSE4/MMX (`0F 10..17`, `0F 28..2F`, `0F 50..7F`, `0F 0E`,
-///      `0F C2`, `0F C4..C6`, `0F D0..FF`, `0F 38 ..`, `0F 3A ..`), `ldmxcsr`/`stmxcsr`/`xsave*`,
-///      `xgetbv`/`xsetbv`, ALL VEX (`C4`/`C5`), ALL EVEX (`62`), ALL x87 (`D8..DF`, `9B`).
+///      `0F C2`, `0F C4..C6`, `0F D0..FF`, `0F 38 ..`, `0F 3A ..`), `ldmxcsr`/`stmxcsr`,
+///      `xsaves`/`xrstors`, ALL VEX (`C4`/`C5`), ALL EVEX (`62`), ALL x87 (`D8..DF`, `9B`).
 pub fn verify_x86_64_kernel_elf(elf: &[u8]) -> Result<VerifiedKernelInfo, KernelVerifyError> {
     if elf.len() < ELF_EHDR_LEN {
         return Err(KernelVerifyError::TooSmall);
@@ -338,7 +344,7 @@ fn consume_imm(text: &[u8], pos: &mut usize, n: usize) -> Option<()> {
 }
 
 /// Decodes every instruction in an x86_64 64-bit executable segment linearly, rejecting any
-/// SIMD/VEX/EVEX/MMX/x87/XSAVE instruction strictly at true instruction boundaries.
+/// SIMD/VEX/EVEX/MMX/x87 instruction strictly at true instruction boundaries.
 pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelVerifyError> {
     let mut pos = 0usize;
     while pos < text.len() {
@@ -348,6 +354,7 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
         let mut pfx_67 = false;
         let mut pfx_f2 = false;
         let mut pfx_f3 = false;
+        let mut pfx_lock = false;
         let mut pfx_count = 0usize;
 
         while pos < text.len() {
@@ -356,7 +363,8 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
                 0x67 => pfx_67 = true,
                 0xF2 => pfx_f2 = true,
                 0xF3 => pfx_f3 = true,
-                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0xF0 => {}
+                0xF0 => pfx_lock = true,
+                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {}
                 _ => break,
             }
             pos += 1;
@@ -378,6 +386,7 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
         pos += 1;
 
         let imm_z = if pfx_66 && !rex_w { 2usize } else { 4usize };
+        let no_pfx = !pfx_66 && !pfx_f2 && !pfx_f3 && !pfx_lock;
         let imm_v = if rex_w { 8usize } else if pfx_66 { 2usize } else { 4usize };
 
         match op {
@@ -430,14 +439,17 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
                         }
                     }
 
-                    // Grp15 (0F AE /r): strict allowlist for fxsave/fxrstor/clflush/clwb/*fence/rdwr*base.
+                    // Grp15 (0F AE /r): strict allowlist for fxsave/fxrstor/xsave/xrstor/xsaveopt/
+                    // clflush/clwb/*fence/rdwr*base.
                     0xAE => {
                         let (m, reg, _rm) = decode_modrm(text, &mut pos)
                             .ok_or(KernelVerifyError::InvalidElfHeader)?;
                         let allowed = if m != 3 {
-                            // mem forms: fxsave (/0), fxrstor (/1), clflush/clflushopt (/7), clwb (66 /6)
+                            // mem forms: fxsave (/0), fxrstor (/1), xsave (/4), xrstor (/5), xsaveopt (/6),
+                            // clflush/clflushopt (/7), clwb (66 /6)
                             let no_rep = !pfx_f2 && !pfx_f3;
                             (no_rep && !pfx_66 && (reg == 0 || reg == 1))
+                                || (no_pfx && matches!(reg, 4..=6))
                                 || (no_rep && reg == 7)
                                 || (no_rep && pfx_66 && reg == 6)
                         } else {
@@ -450,11 +462,35 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
                         }
                     }
 
-                    // Grp7 (0F 01 /r): allow sgdt/sidt/lgdt/lidt/invlpg/swapgs/rdtscp; reject xgetbv/xsetbv.
+                    // Grp7 (0F 01 /r): allow sgdt/sidt/lgdt/lidt/invlpg/swapgs/rdtscp, and xgetbv (D0) /
+                    // xsetbv (D1) without a 66/F2/F3/LOCK prefix.
                     0x01 => {
                         let (m, reg, rm) = decode_modrm(text, &mut pos)
                             .ok_or(KernelVerifyError::InvalidElfHeader)?;
-                        if m == 3 && reg == 2 && (rm == 0 || rm == 1) {
+                        if m == 3 && reg == 2 && (rm == 0 || rm == 1) && !no_pfx {
+                            return Err(KernelVerifyError::ForbiddenX86SimdInsn { va, opcode: opcode4(text, start) });
+                        }
+                    }
+
+                    // Grp9 (0F C7 /r): strict allowlist.
+                    0xC7 => {
+                        let (m, reg, _rm) = decode_modrm(text, &mut pos)
+                            .ok_or(KernelVerifyError::InvalidElfHeader)?;
+                        let allowed = if m != 3 {
+                            match reg {
+                                // cmpxchg8b/cmpxchg16b, usually with LOCK
+                                1 => !pfx_66 && !pfx_f2 && !pfx_f3,
+                                // xsavec
+                                4 => no_pfx,
+                                // vmptrld (no prefix), vmclear (66), vmxon (F3)
+                                6 => !pfx_f2 && !pfx_lock && !(pfx_66 && pfx_f3),
+                                _ => false,
+                            }
+                        } else {
+                            // rdrand (/6), rdseed (/7); 66 selects the 16-bit destination
+                            matches!(reg, 6 | 7) && !pfx_f2 && !pfx_f3 && !pfx_lock
+                        };
+                        if !allowed {
                             return Err(KernelVerifyError::ForbiddenX86SimdInsn { va, opcode: opcode4(text, start) });
                         }
                     }
@@ -492,8 +528,7 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
                     | 0xAF
                     | 0xB0..=0xB9
                     | 0xBB..=0xC1
-                    | 0xC3
-                    | 0xC7 => {
+                    | 0xC3 => {
                         decode_modrm(text, &mut pos).ok_or(KernelVerifyError::InvalidElfHeader)?;
                     }
 
@@ -625,12 +660,12 @@ pub fn scan_x86_64_text_no_simd(text: &[u8], base_va: u64) -> Result<(), KernelV
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
 
-    fn build_minimal_x86_64_elf(text: &[u8], flags: u32, vaddr: u64, entry: u64, align: u64) -> Vec<u8> {
+    pub(crate) fn build_minimal_x86_64_elf(text: &[u8], flags: u32, vaddr: u64, entry: u64, align: u64) -> Vec<u8> {
         let bias = 4096usize;
         let mut elf = vec![0u8; bias + text.len().max(1)];
         elf[0..4].copy_from_slice(b"\x7fELF");
@@ -721,17 +756,106 @@ mod tests {
             Err(KernelVerifyError::ForbiddenX86SimdInsn { va, .. }) if va == base + 2
         ));
 
-        // Reject ldmxcsr [rdi] (0F AE 17) and xsave [rdi] (0F AE 27)
+        // Reject ldmxcsr [rdi] (0F AE 17)
         let ldmxcsr = [0x0F, 0xAE, 0x17, 0xC3];
         assert!(matches!(
             verify_x86_64_kernel_elf(&build_minimal_x86_64_elf(&ldmxcsr, 5, base, base, 4096)),
             Err(KernelVerifyError::ForbiddenX86SimdInsn { .. })
         ));
-        let xsave = [0x0F, 0xAE, 0x27, 0xC3];
-        assert!(matches!(
-            verify_x86_64_kernel_elf(&build_minimal_x86_64_elf(&xsave, 5, base, base, 4096)),
-            Err(KernelVerifyError::ForbiddenX86SimdInsn { .. })
-        ));
+    }
+
+    /// Scans `insn` after a `nop` and before `ud2; ret`.
+    fn scan_one(insn: &[u8]) -> Result<(), KernelVerifyError> {
+        let mut text = vec![0x90];
+        text.extend_from_slice(insn);
+        text.extend_from_slice(&[0x0F, 0x0B, 0xC3]);
+        scan_x86_64_text_no_simd(&text, X86_64_KERNEL_LINK_BASE)
+    }
+
+    fn assert_accepted(insn: &[u8]) {
+        assert_eq!(scan_one(insn), Ok(()), "{insn:02X?}");
+    }
+
+    fn assert_forbidden(insn: &[u8]) {
+        let va = X86_64_KERNEL_LINK_BASE + 1;
+        assert!(matches!(scan_one(insn), Err(KernelVerifyError::ForbiddenX86SimdInsn { va: at, .. }) if at == va),
+            "{insn:02X?}: {:?}", scan_one(insn));
+    }
+
+    #[test]
+    fn kernel_verify_x86_64_accepts_xsave_family_on_memory_without_prefixes() {
+        // xsave, xrstor, xsaveopt, xsavec
+        for (op, reg) in [(0xAE, 4u8), (0xAE, 5), (0xAE, 6), (0xC7, 4)] {
+            // [rdi], [rsp], [rip+disp32], [rdi+disp8], [rdi+disp32]
+            for (rm, tail) in [(0x07u8, &[][..]), (0x04, &[0x24]), (0x05, &[0x0F; 4]), (0x47, &[0x0F]), (0x87, &[0x0F; 4])] {
+                let mut insn = vec![0x0F, op, rm | reg << 3];
+                insn.extend_from_slice(tail);
+                assert_accepted(&insn);
+                // REX.W (the *64 form), REX.B (r8..r15 base), both
+                for rex in [0x48, 0x41, 0x49] {
+                    let mut wide = vec![rex];
+                    wide.extend_from_slice(&insn);
+                    assert_accepted(&wide);
+                }
+                for pfx in [0xF2, 0xF3, 0xF0] {
+                    let mut bad = vec![pfx, 0x48];
+                    bad.extend_from_slice(&insn);
+                    assert_forbidden(&bad);
+                }
+            }
+        }
+        // 66 turns xsaveopt into clwb; the others have no 66 form.
+        assert_accepted(&[0x66, 0x0F, 0xAE, 0x37]);
+        for insn in [[0x66, 0x0F, 0xAE, 0x27], [0x66, 0x0F, 0xAE, 0x2F], [0x66, 0x0F, 0xC7, 0x27]] {
+            assert_forbidden(&insn);
+        }
+        // Register forms: 0F AE /4 and 0F C7 /4 have none, 0F AE /5 and /6 are fences.
+        assert_forbidden(&[0x0F, 0xAE, 0xE7]);
+        assert_forbidden(&[0x0F, 0xC7, 0xE7]);
+        assert_forbidden(&[0x48, 0x0F, 0xC7, 0xE7]);
+        // A truncated operand is malformed.
+        assert_eq!(scan_x86_64_text_no_simd(&[0x0F, 0xC7, 0xA7, 0, 0], 0), Err(KernelVerifyError::InvalidElfHeader));
+    }
+
+    #[test]
+    fn kernel_verify_x86_64_accepts_xgetbv_xsetbv_without_prefixes() {
+        for modrm in [0xD0, 0xD1] {
+            assert_accepted(&[0x0F, 0x01, modrm]);
+            assert_accepted(&[0x48, 0x0F, 0x01, modrm]);
+            for pfx in [0x66, 0xF2, 0xF3, 0xF0] {
+                assert_forbidden(&[pfx, 0x0F, 0x01, modrm]);
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_verify_x86_64_0f_c7_is_an_exact_allowlist() {
+        // Every ModRM under every mandatory prefix, with and without REX.W.
+        for modrm in 0..=0xFFu8 {
+            let (mem, reg) = (modrm < 0xC0, (modrm >> 3) & 7);
+            for pfx in [None, Some(0x66), Some(0xF3), Some(0xF2), Some(0xF0)] {
+                for rex in [None, Some(0x48)] {
+                    let mut insn: Vec<u8> = pfx.into_iter().chain(rex).chain([0x0F, 0xC7, modrm]).collect();
+                    let (m, rm) = (modrm >> 6, modrm & 7);
+                    if mem && rm == 4 {
+                        insn.push(0x24);
+                    }
+                    let disp = match m { 1 => 1, 2 => 4, 0 if rm == 5 => 4, _ => 0 };
+                    insn.resize(insn.len() + disp, 0x0F);
+                    let valid = match (mem, reg, pfx) {
+                        (true, 1, None | Some(0xF0)) => true, // cmpxchg8b/16b, lock cmpxchg8b/16b
+                        (true, 4, None) => true, // xsavec
+                        (true, 6, None | Some(0x66 | 0xF3)) => true, // vmptrld, vmclear, vmxon
+                        (false, 6 | 7, None | Some(0x66)) => true, // rdrand, rdseed
+                        _ => false,
+                    };
+                    if valid { assert_accepted(&insn) } else { assert_forbidden(&insn) }
+                }
+            }
+        }
+        // Two prefixes never combine into an accepted form.
+        assert_forbidden(&[0x66, 0xF3, 0x0F, 0xC7, 0x37]);
+        assert_forbidden(&[0xF0, 0x66, 0x0F, 0xC7, 0x37]);
     }
 
     #[test]

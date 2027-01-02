@@ -83,10 +83,12 @@ pub enum Pool {
     /// the room in the memory blocks retained buffers take ranges of (Vulkan) that no buffer
     /// holds: the blocks' bytes beyond the handles' own
     BufferBlocks,
+    /// the further copies of textures that take uploads while frames in flight sample them (GL)
+    TextureCopies,
 }
 
 impl Pool {
-    pub const ALL: [Pool; 13] = [
+    pub const ALL: [Pool; 14] = [
         Pool::UploadArena,
         Pool::Staging,
         Pool::Leases,
@@ -100,6 +102,7 @@ impl Pool {
         Pool::WordTextures,
         Pool::KeptPipelines,
         Pool::BufferBlocks,
+        Pool::TextureCopies,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -116,6 +119,7 @@ impl Pool {
             Pool::WordTextures => "instance word textures",
             Pool::KeptPipelines => "kept pipelines",
             Pool::BufferBlocks => "buffer block room",
+            Pool::TextureCopies => "texture copies",
         }
     }
 }

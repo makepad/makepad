@@ -268,6 +268,17 @@ impl<M: Mmio, A: DmaAlloc, C: Clock> UsbDeviceCap for SlotCap<'_, M, A, C> {
         self.ctl.poll_interrupt_in(self.slot, ep, buf).map_err(fault_to_usb_error)
     }
 
+    fn poll_out(&mut self, ep: u8, data: &[u8]) -> Result<Option<usize>, UsbError> {
+        self.ctl.poll_out(self.slot, ep, data).map_err(fault_to_usb_error)
+    }
+
+    fn drop_endpoints(&mut self) -> Result<(), UsbError> {
+        let mut noop = NoopClient;
+        let mut forward = |e| (self.input)(e);
+        let mut env = Env { dma: self.dma, clock: self.clock, input: &mut forward, host: &mut noop };
+        self.ctl.drop_endpoints(&mut env, self.slot).map_err(fault_to_usb_error)
+    }
+
     fn interrupt_out(&mut self, ep: u8, data: &[u8], timeout_ms: u32) -> Result<usize, UsbError> {
         if ep & 0x80 != 0 {
             return Err(UsbError::InvalidArg);
@@ -361,6 +372,6 @@ impl<M: Mmio, A: DmaAlloc, C: Clock> UsbDeviceCap for SlotCap<'_, M, A, C> {
     }
 
     fn is_connected(&self) -> bool {
-        self.ctl.is_running() && self.ctl.is_slot_connected(self.slot)
+        self.ctl.running && self.ctl.is_slot_connected(self.slot)
     }
 }

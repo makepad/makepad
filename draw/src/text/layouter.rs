@@ -6,6 +6,7 @@ use {
         geom::{Point, Rect, Size},
         line_break::{find_first_line_break, find_line_breaks, FollowingContext, PrecedingContext},
         loader::{self, FontDefinition, FontFamilyDefinition, Loader},
+        lru::LruList,
         num::Zero,
         rasterizer::{self, RasterizedGlyph, Rasterizer},
         selection::{Cursor, CursorPosition, Selection},
@@ -48,116 +49,6 @@ struct CachedLayout {
     generation: u64,
 }
 
-/// The recency order of the layout cache: a doubly linked list over a slab, oldest
-/// first. Moving an entry to the back is a relink, so a cache hit never allocates.
-/// Recency is per generation, not per hit: an entry moves to the back on its first
-/// use in a generation only, so within older generations the order is first use.
-#[derive(Debug, Default)]
-struct LruList {
-    nodes: Vec<LruNode>,
-    free: Vec<u32>,
-    oldest: u32,
-    newest: u32,
-    len: usize,
-}
-
-#[derive(Debug)]
-struct LruNode {
-    prev: u32,
-    next: u32,
-    key: Option<OwnedLayoutParams>,
-}
-
-const LRU_NONE: u32 = u32::MAX;
-
-impl LruList {
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn clear(&mut self) {
-        self.nodes.clear();
-        self.free.clear();
-        self.len = 0;
-    }
-
-    fn front(&self) -> Option<&OwnedLayoutParams> {
-        if self.len == 0 {
-            return None;
-        }
-        self.nodes[self.oldest as usize].key.as_ref()
-    }
-
-    fn push_back(&mut self, key: OwnedLayoutParams) -> u32 {
-        let node = LruNode { prev: LRU_NONE, next: LRU_NONE, key: Some(key) };
-        let slot = match self.free.pop() {
-            Some(slot) => {
-                self.nodes[slot as usize] = node;
-                slot
-            }
-            None => {
-                self.nodes.push(node);
-                (self.nodes.len() - 1) as u32
-            }
-        };
-        self.link_back(slot);
-        self.len += 1;
-        slot
-    }
-
-    fn link_back(&mut self, slot: u32) {
-        let last = if self.len == 0 { LRU_NONE } else { self.newest };
-        self.nodes[slot as usize].prev = last;
-        self.nodes[slot as usize].next = LRU_NONE;
-        if last == LRU_NONE {
-            self.oldest = slot;
-        } else {
-            self.nodes[last as usize].next = slot;
-        }
-        self.newest = slot;
-    }
-
-    fn unlink(&mut self, slot: u32) {
-        let (prev, next) = (self.nodes[slot as usize].prev, self.nodes[slot as usize].next);
-        if prev == LRU_NONE {
-            self.oldest = next;
-        } else {
-            self.nodes[prev as usize].next = next;
-        }
-        if next == LRU_NONE {
-            self.newest = prev;
-        } else {
-            self.nodes[next as usize].prev = prev;
-        }
-    }
-
-    /// Make `slot` the newest.
-    fn touch(&mut self, slot: u32) {
-        if self.len > 1 && self.newest != slot {
-            self.unlink(slot);
-            self.link_back(slot);
-        }
-    }
-
-    fn remove(&mut self, slot: u32) {
-        self.unlink(slot);
-        self.nodes[slot as usize].key = None;
-        self.free.push(slot);
-        self.len -= 1;
-    }
-
-    fn pop_front(&mut self) -> Option<OwnedLayoutParams> {
-        if self.len == 0 {
-            return None;
-        }
-        let slot = self.oldest;
-        let key = self.nodes[slot as usize].key.take();
-        self.remove(slot);
-        key
-    }
-}
-
 #[derive(Debug)]
 pub struct Layouter {
     pub(crate) loader: Loader,
@@ -170,7 +61,9 @@ pub struct Layouter {
     /// [`Self::advance_cache_generation`].
     cache_generation: u64,
     cached_results: FxHashMap<OwnedLayoutParams, CachedLayout>,
-    cache_lru_order: LruList,
+    /// Recency is per generation, not per hit: an entry moves to the back on its first
+    /// use in a generation only, so within older generations the order is first use.
+    cache_lru_order: LruList<OwnedLayoutParams>,
     /// While recording ([`Self::record_glyphs`]): every glyph a layout
     /// returned, by font.
     recorded_glyphs: Option<FxHashMap<FontId, RecordedFont>>,

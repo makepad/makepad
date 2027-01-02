@@ -12,6 +12,7 @@
 //! Moved from os/apple/metal.rs (see each module); the tables, ledger and command validation
 //! are `backend::exec`'s.
 
+mod compiles;
 mod device;
 mod frame;
 mod layers;
@@ -26,7 +27,7 @@ pub(crate) use timing::end_run;
 use super::super::exec::{self, Gpu, OsCmd, PipeStatus};
 use super::shell::Shared;
 use super::media::Media;
-use super::super::{Backend, Pixels};
+use super::super::{Backend, WindowRead};
 use crate::buffers::{CmdView, PipelineBlob};
 use crate::cmds::PipelineLayout;
 use crate::ledger::{Kind, LedgerEntry};
@@ -40,7 +41,7 @@ use makepad_apple_sys::*;
 use resources::*;
 use crate::FastMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How long a transient render target may sit unbound before its GPU storage goes.
 const TRANSIENT_IDLE_NS: u64 = 3_000_000_000;
@@ -130,6 +131,8 @@ pub struct Metal {
     retain: bool,
     /// the drawable the window frame being encoded renders into
     frame_drawable: Option<frame::FrameDrawable>,
+    /// the one taken for the batch about to come; what the batch leaves goes back to its layer
+    drawable_ahead: Arc<Mutex<Option<frame::DrawableAhead>>>,
     native_windows: layers::Windows,
     native_sync: bool,
     /// the size the ledger last saw of each real window's drawables
@@ -194,7 +197,7 @@ impl Metal {
     /// `None` when there is no Metal device, or when real windows are wanted and the host never
     /// ran the main loop. `sessions` makes a GPU result's session look, `notify` every pump (the
     /// shell's events).
-    pub fn new(flags: u32, sessions: crate::backend::SessionNotify, notify: Arc<dyn Fn() + Send + Sync>) -> Option<Metal> {
+    pub fn new(flags: u32, sessions: crate::doorbell::SessionBells, notify: crate::doorbell::Doorbell) -> Option<Metal> {
         let dev = Device::new(Mailbox::new(sessions))?;
         let shell = if flags & open_flags::OFFSCREEN_WINDOWS == 0 {
             let shell = Shared::global();
@@ -290,6 +293,7 @@ impl Metal {
             shell,
             retain: flags & open_flags::RETAIN_WINDOWS != 0,
             frame_drawable: None,
+            drawable_ahead: Default::default(),
             native_windows: layers::Windows::default(),
             native_sync: false,
             layer_sizes: FastMap::default(),
@@ -563,10 +567,11 @@ unsafe impl Send for Metal {}
 impl Backend for Metal {
     /// Answered once the command buffers made so far ran (an IOSurface reader on another queue
     /// or device reads after it).
-    fn frame_completion(&mut self, _session: u32, notify: std::sync::Arc<dyn Fn() + Send + Sync>) -> Result<crate::completion::Completion, String> {
-        let (completion, reply) = crate::completion::CompletionReply::new(notify);
+    fn frame_completion(&mut self, _session: u32, reply: crate::completion::CompletionReply) {
+        let _pool = Pool::new();
+        // the newest buffer may be one a pump left open: nobody else has to submit it
+        self.end_batch();
         self.dev.when_completed(reply);
-        Ok(completion)
     }
     fn info(&self) -> HalInfo {
         self.info
@@ -583,6 +588,7 @@ impl Backend for Metal {
     fn submit(&mut self, world: &mut World, sid: u32, view: &CmdView) {
         let _pool = Pool::new();
         exec::submit(self, world, sid, view);
+        drop(crate::lock(&self.drawable_ahead).take());
         self.account_host_layers(world);
         self.end_session_batch(world, sid);
     }
@@ -624,6 +630,11 @@ impl Backend for Metal {
         exec::step_timers(world, sid);
     }
 
+    fn deliver(&mut self, world: &mut World) {
+        let _pool = Pool::new();
+        self.drain(world);
+    }
+
     fn next_due(&self, world: &World, sid: u32) -> Option<u64> {
         // timers, and the next look at transient targets while some hold storage
         let timer = exec::next_timer(world, sid).into_iter().chain(self.media.next_due(sid, world.now())).min();
@@ -661,7 +672,7 @@ impl Backend for Metal {
             for id in ids { self.drop_overlay(id); }
         }
         self.end_session_batch(world, HOST);
-        self.media.session_closed(sid);
+        world.entry_changes.extend(self.media.session_closed(sid));
         for (_, t) in self.tex.take_session(sid) {
             self.dev.retire(Box::new(t));
         }
@@ -689,11 +700,11 @@ impl Backend for Metal {
         exec::free_session(world, sid);
     }
 
-    fn window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
+        let _pool = Pool::new();
         let id = window.or_else(|| world.session(sid)?.windows.keys_of(sid).into_iter().next())?;
         let (sid, id) = self.window_key(sid, id);
-        let win = self.retained_window(sid, id)?;
-        self.read_window(win)
+        self.read_window(world, sid, id)
     }
 }
 
@@ -1025,6 +1036,12 @@ impl Gpu for Metal {
         let prof_source = crate::gpu_prof::keep_sources().then(|| state.source.clone());
         self.pipe.insert(s.id, id.index, pipeline::Pipe { gen: id.gen, state, desc: blob.desc, storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(), bindings: blob.bindings.as_slice().into(), announced: ready, stats, source: prof_source });
         if ready { PipeStatus::Ready } else { PipeStatus::Pending }
+    }
+
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        if let Some(pipe) = self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen) {
+            self.dev.compiles.hurry(Arc::as_ptr(&pipe.state) as usize);
+        }
     }
 
     /// Only a live graphics pipeline has Metal render states to wait for. Other ids can

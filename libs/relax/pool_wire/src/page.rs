@@ -120,7 +120,7 @@ pub fn encode_catalog_with_bases(generation: u64, rows: &[u8], pages: &[u8], ref
         require(bytes.len() % width == 0, "catalog rows")?;
         checked_range(n, bytes.len() as u64, u64::MAX, "catalog size")
     })?;
-    let mut offset = head(CATALOG, generation, used().count() as u64, stored, PoolFeatureFlags::NONE, w)?;
+    let mut offset = head(CATALOG, generation, used().count() as u64, stored, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, w)?;
     for &(section, bytes, width) in used() {
         let len = bytes.len() as u64;
         // (the selector's digest covers the whole file)
@@ -133,7 +133,7 @@ pub fn encode_catalog_with_bases(generation: u64, rows: &[u8], pages: &[u8], ref
 }
 
 /// The header and the fields before the directory; where the sections start.
-fn head(kind: u16, generation: u64, dir_count: u64, stored: u64, required: PoolFeatureFlags, w: &mut impl WireWriter) -> Result<u64, WireError> {
+fn head(kind: u16, generation: u64, dir_count: u64, stored: u64, required: PoolFeatureFlags, offered: PoolFeatureFlags, w: &mut impl WireWriter) -> Result<u64, WireError> {
     require(generation > 0, "generation")?;
     let dir = checked_mul(dir_count, SectionDirRow::LEN as u64, "index directory")?;
     let start = checked_range(DIR_OFF, dir, u64::MAX, "index directory")?;
@@ -141,7 +141,7 @@ fn head(kind: u16, generation: u64, dir_count: u64, stored: u64, required: PoolF
     FileHeader { magic: MAGIC_INDEX, schema: PAGED_SCHEMA, kind, flags: 0, file_len, dir_off: DIR_OFF, dir_count }.encode(w)?;
     w.put_u64(generation)?;
     w.put_u64(required.0)?;
-    w.put_u64(PoolFeatureFlags::NONE.0)?;
+    w.put_u64(offered.0)?;
     Ok(start)
 }
 
@@ -154,7 +154,7 @@ fn parse_head(bytes: &[u8], kind: u16, len: u64) -> Result<(FileHeader, u64, Poo
     let required = PoolFeatureFlags(r.u64()?);
     // A changed physical layout must be required. Older pages may offer unknown optional bits.
     let supported = if kind == APP_PAGE && required.contains(PoolFeatureFlags::FAST_LINK) {
-        PoolFeatureFlags(PoolFeatureFlags::FAST_LINK.0 | (required.0 & PoolFeatureFlags::PROJECTED.0))
+        PoolFeatureFlags(PoolFeatureFlags::FAST_LINK.0 | PoolFeatureFlags::SETTLED.0 | (required.0 & PoolFeatureFlags::PROJECTED.0))
     } else { PoolFeatureFlags::SUPPORTED };
     let features = PoolFeatureFlags::negotiate(required, PoolFeatureFlags(r.u64()?), supported)?;
     Ok((h, generation, features))
@@ -322,6 +322,7 @@ pub struct PageLayout<'a> {
     offsets: [u64; SECTIONS],
     count: usize,
     features: PoolFeatureFlags,
+    offered: PoolFeatureFlags,
     end: u64,
 }
 
@@ -353,10 +354,13 @@ pub fn page_layout<'a>(sections: &'a [StoredSection<'a>]) -> Result<PageLayout<'
         prev = order;
         end = checked_range(*off, s.bytes.len() as u64, u64::MAX, "index size")?;
     }
-    Ok(PageLayout { ordered, offsets, count: sections.len(), features, end })
+    Ok(PageLayout { ordered, offsets, count: sections.len(), features, offered: PoolFeatureFlags::NONE, end })
 }
 
 impl<'a> PageLayout<'a> {
+    /// States features that a reader may ignore.
+    pub fn offering(self, offered: PoolFeatureFlags) -> Self { Self { offered, ..self } }
+
     pub fn file_len(&self) -> u64 { self.end }
     pub fn head_len(&self) -> usize { DIR_OFF as usize + self.count * SectionDirRow::LEN }
 
@@ -367,7 +371,7 @@ impl<'a> PageLayout<'a> {
     /// The digest is SHA-256 of exactly the supplied stored bytes, padding excluded.
     pub fn encode_head(&self, generation: u64, mut digest: impl FnMut(&StoredSection<'_>) -> Digest32,
         w: &mut impl WireWriter) -> Result<(), WireError> {
-        head(APP_PAGE, generation, self.count as u64, self.end - self.head_len() as u64, self.features, w)?;
+        head(APP_PAGE, generation, self.count as u64, self.end - self.head_len() as u64, self.features, self.offered, w)?;
         for (offset, s) in self.sections() {
             SectionDirRow { section: s.section as u16, encoding: s.encoding as u16, flags: 0, offset, stored_len: s.bytes.len() as u64,
                 raw_len: s.raw_len, count: s.raw_len / s.section.width() as u64, sha256: digest(s) }.encode(w)?;
@@ -479,21 +483,29 @@ impl PageTables {
         require(stored.len() as u64 == row.stored_len && sha.sha256(stored) == row.sha256, "section sha256")
     }
 
+    /// The stored sections of `file`, each with its room in `decoded`, by section. They share
+    /// nothing, so a caller with threads can load them at once.
+    pub fn stored<'p>(&self, file: &'p [u8], decoded: &'p mut [u8]) -> Result<[Option<StoredPart<'p>>; SECTIONS], WireError> {
+        let mut parts = [const { None }; SECTIONS];
+        let mut rest = decoded;
+        for (part, row) in parts.iter_mut().zip(&self.dir) {
+            let Some(row) = row else { continue };
+            let need = if Self::compressed(row) { to_usize(row.raw_len, "page size")? } else { 0 };
+            let (out, after) = rest.split_at_mut_checked(need).ok_or(WireError::NoRoom { at: 0, need })?;
+            *part = Some(StoredPart { row: *row, stored: span(file, row.offset, row.stored_len)?, out });
+            rest = after;
+        }
+        require(rest.is_empty(), "decoded page length")?;
+        Ok(parts)
+    }
+
     /// Checks every section's bytes and decodes the compressed ones into `decoded`.
     pub fn load(&self, file: &[u8], decoded: &mut [u8], sha: &dyn Sha256, cancel: &dyn Cancel) -> Result<(), WireError> {
-        let mut rest = decoded;
-        for row in self.dir.iter().flatten() {
+        for part in self.stored(file, decoded)?.into_iter().flatten() {
             crate::index::check_cancel(cancel)?;
-            let stored = span(file, row.offset, row.stored_len)?;
-            Self::verify_section(row, stored, sha)?;
-            if Self::compressed(row) {
-                let len = to_usize(row.raw_len, "page size")?;
-                let (out, after) = rest.split_at_mut_checked(len).ok_or(WireError::NoRoom { at: 0, need: len })?;
-                frame::lz4_decode(stored, &[], out)?;
-                rest = after;
-            }
+            part.load(sha)?;
         }
-        require(rest.is_empty(), "decoded page length")
+        Ok(())
     }
 
     /// The app's index over the page's file and the buffer `load` filled.
@@ -535,6 +547,24 @@ impl PageTables {
             };
         }
         Ok(Index::over(sections, self.features))
+    }
+}
+
+/// One stored section of a page file, and the room it is decoded to if it is compressed.
+pub struct StoredPart<'p> {
+    row: SectionDirRow,
+    stored: &'p [u8],
+    out: &'p mut [u8],
+}
+
+impl StoredPart<'_> {
+    pub fn stored_len(&self) -> usize { self.stored.len() }
+
+    /// Checks the stored bytes, then decodes them.
+    pub fn load(self, sha: &dyn Sha256) -> Result<(), WireError> {
+        PageTables::verify_section(&self.row, self.stored, sha)?;
+        if PageTables::compressed(&self.row) { frame::lz4_decode(self.stored, &[], self.out)?; }
+        Ok(())
     }
 }
 
@@ -631,7 +661,7 @@ pub fn encode_blocks(kind: BlockFile, generation: u64, blocks: &[StoredBlock<'_>
         prev = tag;
         size = checked_range(size, b.bytes.len() as u64, u64::MAX, "block file length")?;
     }
-    let mut offset = head(kind as u16, generation, blocks.len() as u64, size, PoolFeatureFlags::NONE, w)?;
+    let mut offset = head(kind as u16, generation, blocks.len() as u64, size, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, w)?;
     for b in blocks {
         let stored_len = b.bytes.len() as u64;
         let count = block_count(b.table, b.encoding, b.raw_len, stored_len)?;
@@ -889,6 +919,15 @@ mod tests {
         assert_eq!(tables.row(Section::FastLaunch).unwrap().offset, FAST_ALIGN);
         assert_eq!(tables.row(Section::FastBindings).unwrap().offset, FAST_ALIGN * 2);
         assert!(PageTables::open_head(head, &PageEntry { kind: PageKind::Store, ..entry }, &sha).is_err());
+        // An offered feature changes nothing else of the page, and a reader ignores one it does not know.
+        let unknown = PoolFeatureFlags(1 << 40);
+        for (offered, seen) in [(PoolFeatureFlags::SETTLED, PoolFeatureFlags::SETTLED), (unknown, PoolFeatureFlags::NONE)] {
+            let mut stated = Vec::new();
+            page_layout(&input).unwrap().offering(offered).encode_head(7, |s| sha(s.bytes), &mut stated).unwrap();
+            assert_eq!((&stated[..56], &stated[64..]), (&head[..56], &head[64..]));
+            let tables = PageTables::open_head(&stated, &PageEntry { head_sha256: sha(&stated), ..entry }, &sha).unwrap();
+            assert_eq!(tables.features(), PoolFeatureFlags(PoolFeatureFlags::FAST_LINK.0 | seen.0));
+        }
         // Even a writer with the ability to sign a malformed directory cannot
         // mix layouts, misalign an offset, or change a raw launch encoding.
         for at in [48, DIR_OFF as usize + 2, DIR_OFF as usize + 8] {

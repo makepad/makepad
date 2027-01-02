@@ -171,7 +171,7 @@ pub fn prebuild(conf: &SyncConf, jobs: Option<u32>, jit_built: &dyn Fn()) -> Bui
                     };
                 }
                 jit.env("CARGO_TERM_PROGRESS_WHEN", "never");
-                let built = step(jit, "the JIT (makepad-run)", &log, &mut b.compiled);
+                let built = step(jit, "Relax (makepad-run)", &log, &mut b.compiled);
                 jit_built();
                 built?;
             }

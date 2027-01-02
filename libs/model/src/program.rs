@@ -587,7 +587,8 @@ fn build_program_inner(ops: &[ProgramOp], limits: Limits, fetch: &mut dyn FnMut(
                     Ch::Emissive => { factors.emissive = [1.0; 3]; factors.emissive_strength = factors.emissive_strength.max(1.0); }
                     Ch::Normal | Ch::Occlusion => {}
                 }
-                let layer = crate::SurfaceLayer::new(layer.clone(), pixels);
+                let mut layer = crate::SurfaceLayer::new(layer.clone(), pixels);
+                layer.chunks = crate::texture::private_chunks(&bytes);
                 run.pending.push((index, Operation::Surface(S::Material { material: *material, value: factors })));
                 run.pending.push((index, Operation::Surface(S::Layer { material: *material, channel: *channel, layer })));
                 record_texture_time(image_start.elapsed());

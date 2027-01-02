@@ -205,8 +205,8 @@ mod tests {
                 shape: GradientShape::Linear { angle_deg: 180.0 }, repeating: false, stops: vec![red.clone(), red.clone()],
             })];
             if let Some(w) = size {
-                bs.paint_mut().background_sizes[0] = BackgroundSize::Explicit(LengthOrAuto::px(w), LengthOrAuto::px(8.0));
-                bs.paint_mut().background_repeats[0] = BackgroundRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat };
+                bs.paint_mut().background_sizes = vec![BackgroundSize::Explicit(LengthOrAuto::px(w), LengthOrAuto::px(8.0))].into();
+                bs.paint_mut().background_repeats = vec![BackgroundRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat }].into();
             }
             bs.ext.get_or_insert_with(Default::default).set_extra(PropId::BackgroundImage, Some(css.into()));
             let rect = Rect::new(0.0, 0.0, 8.0, 8.0);

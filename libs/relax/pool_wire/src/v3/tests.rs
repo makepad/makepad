@@ -67,7 +67,7 @@ fn code(rng: &mut Rng, arch: TargetArch, fns: usize, descs: usize, data: usize, 
         Reloc { off: 4, field: call, role: RelocRole::Call, target: Some(Ref::Fn(rng.pick(fns))), addend: 0 },
     ];
     if rng.chance(4) { relocs.push(Reloc { off: 0, field: RelocField::Note, role: RelocRole::TlsSlow, target: None, addend: -1 }); }
-    let tier = Tier::ALL[rng.below(6)];
+    let tier = Tier::ALL[rng.below(Tier::ALL.len())];
     let verdict = Verdict { tier, mode: LoweringMode::Normal, verified: true, provisional: rng.chance(9), counting: rng.chance(3), capped: rng.chance(5),
         profile_gen: if tier == Tier::O3Pgo { 1 + rng.next() % 9 } else { 0 } };
     Code { verdict, stamp: rng.pick(stamps), align: unit.max(1 << rng.below(7)), frame_size: 16 * rng.pick(20), entry: if rng.chance(8) { 4 } else { 0 }, text_len,
@@ -89,7 +89,7 @@ fn lines(rng: &mut Rng, arch: TargetArch, text_len: u32, strings: usize) -> Line
 
 fn sample_edges(rng: &mut Rng, fns: usize, nodes: usize, data: usize) -> Vec<Edge> {
     (0..rng.below(9)).map(|_| {
-        let kind = [1, 3, 9, 9, 10, Edge::PATCH_OFFSET, Edge::ADDRESS_TAKEN, 24][rng.below(8)];
+        let kind = [1, 3, 9, 9, 10, Edge::ADDRESS_TAKEN, 24][rng.below(7)];
         let subject = match rng.below(6) {
             0 => Subject::Node(rng.pick(nodes)),
             1 => Subject::Data(rng.pick(data)),
@@ -97,7 +97,6 @@ fn sample_edges(rng: &mut Rng, fns: usize, nodes: usize, data: usize) -> Vec<Edg
             _ => Subject::Fn(rng.pick(fns)),
         };
         let fact = match kind {
-            Edge::PATCH_OFFSET => EdgeFact::Offset(-8 * rng.next().rem_euclid(9) as i64),
             Edge::ADDRESS_TAKEN => EdgeFact::AddressTaken(rng.chance(2)),
             _ => EdgeFact::None,
         };
@@ -281,6 +280,38 @@ fn archives_round_trip_and_have_one_encoding() {
 }
 
 #[test]
+fn names_and_identities_a_startup_reads_come_first() {
+    let mut startups = 0;
+    for seed in 0..20 {
+        let m = sample(seed, 60, TargetArch::Aarch64);
+        let bytes = m.encode(&quick, GREEDY).unwrap();
+        let archive = open(&bytes).unwrap();
+        let a = archive.model().unwrap();
+        let (mut names, mut nodes) = (alloc::vec![false; a.strings.len()], alloc::vec![false; a.nodes.len()]);
+        for app in &a.apps {
+            for &f in &app.startup {
+                startups += 1;
+                names[a.functions[f as usize].name as usize] = true;
+                nodes[a.functions[f as usize].node as usize] = true;
+            }
+            for r in app.boot.iter().flat_map(|b| &b.refs) {
+                let node = match *r { Ref::Desc(i) => a.descs[i as usize].node, Ref::Data(i) => a.data[i as usize].node, _ => None };
+                if let Some(n) = node { nodes[n as usize] = true; }
+            }
+        }
+        for n in (0..nodes.len()).rev().filter(|&n| nodes[n]).collect::<Vec<_>>() {
+            let mut below = a.nodes[n].children.clone();
+            while let Some(c) = below.pop() {
+                nodes[c as usize] = true;
+                below.extend(&a.nodes[c as usize].children);
+            }
+        }
+        for first in [names, nodes] { assert!(first.is_sorted_by(|a, b| a >= b), "seed {seed}"); }
+    }
+    assert!(startups > 0);
+}
+
+#[test]
 fn every_part_of_a_function_survives() {
     let m = sample(11, 60, TargetArch::Aarch64);
     let bytes = m.encode(&quick, GREEDY).unwrap();
@@ -297,14 +328,37 @@ fn every_part_of_a_function_survives() {
             let edges = a.edges(&row, &mut cur).unwrap();
             let b = a.body(&row.place, &mut cur).unwrap();
             let part = c.part.as_ref().map(|p| (p.offset, &p.unwind[..]));
-            tiers |= 1 << verdict.tier as u8 | u32::from(edges.iter().any(|e| e.fact == EdgeFact::AddressTaken(true))) << 8
-                | u32::from(edges.iter().any(|e| matches!(e.fact, EdgeFact::Offset(o) if o < 0))) << 9;
+            tiers |= 1 << verdict.tier as u8 | u32::from(edges.iter().any(|e| e.fact == EdgeFact::AddressTaken(true))) << 8;
             name && (verdict, align, frame_size, entry) == (c.verdict, c.align, c.frame_size, c.entry)
                 && (b.text_len, b.code, b.unwind, b.part, b.relocs.len()) == (c.text_len, &c.code[..], &c.unwind[..], part, c.relocs.len())
         });
         assert!(found);
     }
-    assert_eq!(tiers, 0b11_0011_1111, "every tier, both edge facts");
+    assert_eq!(tiers, 1 << 8 | ((1 << Tier::ALL.len()) - 1), "every tier, and an address edge's fact");
+}
+
+/// A function's own slot, which a recursive call or a pointer to it goes through, is not its own code.
+#[test]
+fn a_functions_own_slot_and_own_code_stay_apart() {
+    let mut m = shared();
+    let Body::Code(c) = &mut m.functions[1].body else { unreachable!() };
+    c.code[..8].fill(0);
+    let word = |target| Reloc { off: 0, field: RelocField::Note, role: RelocRole::Sym, target: Some(target), addend: 0 };
+    c.relocs = vec![word(Ref::Fn(1)), word(Ref::Own)];
+    let edge = |subject| Edge { kind: Edge::ADDRESS_TAKEN, subject, context: None, fact: EdgeFact::AddressTaken(true) };
+    m.functions[1].edges = vec![edge(Subject::Fn(1)), edge(Subject::Own)];
+    let bytes = m.encode(&quick, GREEDY).unwrap();
+    let a = open(&bytes).unwrap();
+    a.check().unwrap();
+    let mut cur = Cursor::default();
+    let own = head(&a, &m, 1);
+    let row = a.row(own, &mut cur).unwrap();
+    let mut targets = a.body(&row.place, &mut cur).unwrap().relocs.iter().map(|r| r.target.unwrap()).collect::<Vec<_>>();
+    targets.sort_unstable();
+    assert_eq!(targets, [Ref::Fn(own), Ref::Own]);
+    let mut subjects = a.edges(&row, &mut cur).unwrap().iter().map(|e| e.subject).collect::<Vec<_>>();
+    subjects.sort_unstable();
+    assert_eq!(subjects, [Subject::Fn(own), Subject::Own]);
 }
 
 /// Two functions with one body, inlined code in both, and a second body of the first symbol.
@@ -343,6 +397,11 @@ fn a_pc_in_an_inlined_callee_of_a_shared_body_names_each_sharers_own_source() {
     let beta = head(&a, &m, 1);
     assert_ne!(alpha, beta);
     assert_eq!(a.row(alpha, &mut cur).unwrap().place, a.row(beta, &mut cur).unwrap().place, "one stored body");
+    assert_ne!(a.row(alpha, &mut cur).unwrap().line_off, a.row(beta, &mut cur).unwrap().line_off);
+    // The other body of `alpha` has the same table: it is stored once.
+    let variants = a.find_fn(&m.functions[0].key).unwrap().map(|row| a.row(row, &mut cur).unwrap()).collect::<Vec<_>>();
+    assert_eq!(variants.len(), 2);
+    assert!(variants[0].place != variants[1].place && variants[0].line_len != 0 && variants[0].line_off == variants[1].line_off);
     let frame = |function: &str, file: &str, line, column| SourceFrame { function: function.into(), file: file.into(), line, column };
     for (row, name, file, line) in [(alpha, "alpha", "a.rs", 11), (beta, "beta", "b.rs", 22)] {
         for pc in [8, 12, 19] {
@@ -374,6 +433,93 @@ fn an_apps_slots_pick_its_variant() {
     let mut both = m.clone();
     both.apps[0].slots.push(2);
     assert!(both.encode(&quick, GREEDY).is_err());
+}
+
+#[test]
+fn cursors_allocate_blocks_only_on_decode_and_reuse_private_blocks() {
+    use alloc::sync::Arc;
+    struct Saved(Arc<Block>);
+    impl Blocks for Saved {
+        fn get(&self, section: Section, block: u64) -> Option<Arc<Block>> {
+            assert_eq!((section, block), (Section::Apps, 1));
+            Some(self.0.clone())
+        }
+        fn put(&self, _: Section, _: u64, _: &Arc<Block>) { panic!("a cache hit decoded again"); }
+    }
+
+    let bytes = shared().encode(&quick, STORE).unwrap();
+    let a = open(&bytes).unwrap();
+    let mut cur = Cursor::default();
+    assert!(Section::ALL.iter().all(|&s| cur.held(s).is_none()));
+    let first = a.app(0, &mut cur).unwrap();
+    let block = Arc::as_ptr(cur.held(Section::Apps).unwrap());
+    let second = a.app(1, &mut cur).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(Arc::as_ptr(cur.held(Section::Apps).unwrap()), block);
+
+    let saved = cur.held(Section::Apps).unwrap().clone();
+    let mut other = Cursor::sharing(Arc::new(Saved(saved.clone())));
+    assert!(Section::ALL.iter().all(|&s| other.held(s).is_none()));
+    assert_eq!(a.app(1, &mut other).unwrap(), second);
+    assert!(Arc::ptr_eq(other.held(Section::Apps).unwrap(), &saved));
+    assert_eq!(a.app(0, &mut cur).unwrap(), first);
+    assert!(!Arc::ptr_eq(cur.held(Section::Apps).unwrap(), &saved));
+    assert_eq!(a.app(1, &mut other).unwrap(), second);
+}
+
+#[test]
+fn image_blocks_go_straight_to_the_placed_object() {
+    let mut m = sample_archive();
+    let data = &mut m.data[0];
+    data.init.extend((0..2 * BLOCK + 37).map(|i| (i % 251) as u8));
+    data.init.resize(data.init.len().next_multiple_of(data.align as usize), 0xee);
+    data.size = data.init.len() as u64;
+    let bytes = m.encode(&quick, STORE).unwrap();
+    let a = open(&bytes).unwrap();
+    let data = &m.data[0];
+    let row = a.find_data(&data.key).unwrap().unwrap();
+    let mut cur = Cursor::default();
+    let at = a.data_item(row, &mut cur).unwrap().image.unwrap();
+    let block = BLOCK as usize;
+    for (offset, len) in [(0, 0), (1, 13), (0, block), (block - 2, 5), (0, data.init.len())] {
+        let mut dst = vec![0xa5; len + 2];
+        a.copy_image(at + offset as u64, &mut dst[1..=len], &mut cur).unwrap();
+        assert_eq!(&dst[1..=len], &data.init[offset..offset + len]);
+        assert_eq!((dst[0], dst[len + 1]), (0xa5, 0xa5));
+        assert_eq!(cur.span_capacity(), 0);
+    }
+    let end = a.header().row(Section::DataImage).count;
+    let mut short = [0xa5; 2];
+    a.copy_image(end, &mut [], &mut cur).unwrap();
+    assert_eq!(a.copy_image(end - 1, &mut short, &mut cur), Err(WireError::OutOfBounds { field: "stream span" }));
+    assert_eq!(a.copy_image(u64::MAX, &mut short, &mut cur), Err(WireError::Overflow { field: "stream span" }));
+    assert_eq!(short, [0xa5; 2]);
+
+    // The last full block is outside the first stored hash span.
+    let mut bad = bytes.clone();
+    let last = a.header().range(Section::DataImage).end as usize - 1;
+    bad[last] ^= 1;
+    let damaged = open(&bad).unwrap();
+    let mut dst = vec![0; end as usize];
+    assert_eq!(damaged.copy_image(0, &mut dst, &mut Cursor::default()), Err(WireError::CorruptBlock));
+}
+
+#[test]
+fn a_failed_decode_clears_the_previous_cursor_block() {
+    let mut bytes = shared().encode(&quick, STORE).unwrap();
+    let a = open(&bytes).unwrap();
+    let at = a.header().range(Section::Apps).start as usize;
+    let first_len = WireReader::new(&bytes[at..]).u64().unwrap() as usize;
+    let second = at + a.app_count() as usize * 8 + first_len;
+    // The second block's item claims more than the block holds.
+    bytes[second + 4] = 0xff;
+    let bytes = reseal(&bytes).unwrap();
+    let a = open(&bytes).unwrap();
+    let mut cur = Cursor::default();
+    let first = a.app(0, &mut cur).unwrap();
+    assert_eq!(a.app(1, &mut cur), Err(WireError::OutOfBounds { field: "item span" }));
+    assert!(cur.held(Section::Apps).is_none());
+    assert_eq!(a.app(0, &mut cur).unwrap(), first);
 }
 
 #[test]
@@ -468,6 +614,42 @@ fn every_truncation_and_every_flipped_byte_is_refused() {
     assert_eq!(Archive::open(&other[..], Some(&root), SoftSha).err(), Some(WireError::CorruptBlock));
 }
 
+fn receive(bytes: &[u8], piece: usize, trusted: Option<Digest32>, sha: &impl crate::frame::Sha256) -> Result<Received, WireError> {
+    let mut intake = Intake::new(trusted);
+    for part in bytes.chunks(piece) { intake.feed(part, sha)?; }
+    intake.finish(sha)
+}
+
+#[test]
+fn an_archive_is_checked_while_it_arrives() {
+    let m = sample(61, 900, TargetArch::Aarch64);
+    let bytes = m.encode(&quick, GREEDY).unwrap();
+    let a = open(&bytes).unwrap();
+    assert!(a.header().block_count().unwrap() > 3);
+    let mut stamps = (0..a.header().count(Section::Stamps)).map(|i| a.stamp(i).unwrap());
+    for piece in [1, 31, 4096, 32 << 10, 100_000, bytes.len()] {
+        let got = receive(&bytes, piece, Some(a.header().root), &quick).unwrap();
+        assert_eq!((got.header, &got.apps), (*a.header(), &a.model().unwrap().apps));
+        if piece == 1 { assert!(got.stamps.into_iter().eq(&mut stamps)); }
+    }
+    assert_eq!(receive(&bytes, 777, Some(Digest32([1; 32])), &quick), Err(WireError::CorruptBlock), "another root");
+    let nothing = empty().encode(&quick, GREEDY).unwrap();
+    assert!(receive(&nothing, 7, None, &quick).unwrap().apps.is_empty());
+
+    // Real hashes, every byte.
+    let bytes = sample(41, 14, TargetArch::Aarch64).encode(&SoftSha, GREEDY).unwrap();
+    for len in 0..bytes.len() { assert!(receive(&bytes[..len], 1000, None, &SoftSha).is_err(), "{len} bytes"); }
+    let mut bad = bytes.clone();
+    bad.push(0);
+    assert!(receive(&bad, 1000, None, &SoftSha).is_err());
+    bad.pop();
+    for at in 0..bytes.len() {
+        bad[at] ^= 1 << (at % 8);
+        assert!(receive(&bad, 1000, None, &SoftSha).is_err(), "byte {at}");
+        bad[at] = bytes[at];
+    }
+}
+
 /// Recomputes the hashes of a damaged file, as far as its directory still places them.
 fn reseal(bytes: &[u8]) -> Option<Vec<u8>> {
     let header = Header::decode(bytes).ok()?;
@@ -477,7 +659,12 @@ fn reseal(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Reads everything an archive offers, whether or not its parts agree.
 fn exercise(bytes: &[u8]) {
-    let Ok(a) = open(bytes) else { return };
+    let received = receive(bytes, 1 << 20, None, &quick);
+    let Ok(a) = open(bytes) else { return assert!(received.is_err()) };
+    if let Ok(got) = received {
+        let mut cur = Cursor::default();
+        for (i, app) in got.apps.iter().enumerate() { assert_eq!(a.app(i as u32, &mut cur).as_ref(), Ok(app)); }
+    }
     let mut cur = Cursor::default();
     // Decoding is bounded by the file: nothing below may allocate for a count it only claims.
     for i in 0..a.header().count(Section::Fns).min(64) {
@@ -554,7 +741,7 @@ fn the_writer_refuses_content_no_reader_accepts() {
     refused("another target's field", &|m| body(m).relocs.push(Reloc { field: RelocField::X64Rel32, ..word }));
     refused("a stamp that is not there", &|m| body(m).stamp = 1);
     refused("an alias of itself", &|m| (m.functions[1].body, m.functions[1].lines) = (Body::Alias(1), Lines::default()));
-    refused("a fact on a plain edge", &|m| m.functions[0].edges.push(edge(9, EdgeFact::Offset(1))));
+    refused("a fact on a plain edge", &|m| m.functions[0].edges.push(edge(9, EdgeFact::AddressTaken(true))));
     refused("an address edge without its flag", &|m| m.functions[0].edges.push(edge(Edge::ADDRESS_TAKEN, EdgeFact::None)));
     refused("edge kind zero", &|m| m.functions[0].edges.push(edge(0, EdgeFact::None)));
     refused("a node after its parent", &|m| m.nodes[0].children.push(1));

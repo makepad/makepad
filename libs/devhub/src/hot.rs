@@ -76,7 +76,7 @@ pub fn collect(node: &str, publish: &dyn Fn(crate::proto::Record)) {
         if path.extension().is_none_or(|x| x != "json") { continue; }
         let result = (|| -> Result<(), String> {
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut r = Record::parse(&text).ok_or("invalid JIT outbox record")?;
+            let mut r = Record::parse(&text).ok_or("invalid Relax outbox record")?;
             r.node = node.into();
             ingest(r.clone())?;
             publish(crate::proto::from_hot(&r));

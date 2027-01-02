@@ -7,6 +7,9 @@ description = "Makepad splash example"
 license = "MIT OR Apache-2.0"
 metadata.makepad-auto-version = "BkQvnL-yt07_4n3oopSxq7yCP_w="
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [dependencies]
 makepad-script = { path = "../", version = "1.0.0"}
 

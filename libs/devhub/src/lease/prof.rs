@@ -13,7 +13,7 @@ pub const USAGE: &str = "prof [--hour|--day] [--agent] [--lane L] [--kind K]";
 fn n(v: &Value, key: &str) -> u64 { v.get(key).and_then(Value::as_u64).unwrap_or(0) }
 fn s<'a>(v: &'a Value, key: &str) -> &'a str { v.get(key).and_then(Value::as_str).unwrap_or("") }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Span {
     pub phase: String,
     pub blocker: String,
@@ -29,7 +29,7 @@ pub struct Span {
 
 /// Cargo's build inside a run, not an exclusive phase: the cold build of a native test
 /// must not become that test's measure (835 s before the test, 11-15).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Build {
     pub ms: u64,
     pub pkg: Option<String>,
@@ -48,7 +48,7 @@ impl Build {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Phases(pub Vec<Span>);
 
 impl Phases {
@@ -108,9 +108,9 @@ impl Phases {
             if phase.is_empty() { return None; }
             let on = v.get("on").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|p| {
                 let p = p.as_arr()?;
-                Some((p.first()?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string()))
+                Some((p.first()?.as_str()?.to_string(), blocker_key(p.get(1)?.as_str()?).to_string()))
             }).collect();
-            Some(Span { phase: phase.into(), blocker: s(v, "blocker").into(), boxes: v.get("boxes").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect(), on, start: n(v, "start_ms"), end: n(v, "end_ms"), build: Build::parse(v) })
+            Some(Span { phase: phase.into(), blocker: blocker_key(s(v, "blocker")).into(), boxes: v.get("boxes").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect(), on, start: n(v, "start_ms"), end: n(v, "end_ms"), build: Build::parse(v) })
         }).collect())
     }
 
@@ -168,6 +168,11 @@ impl Phases {
     }
 }
 
+/// A stored blocker's key as it is named now, so an older hub's rows rank with today's.
+fn blocker_key(key: &str) -> &str {
+    if key == super::sched::OLD_JIT_WAIT { super::sched::JIT_WAIT } else { key }
+}
+
 /// Normalize the scheduler's reasons, not the rendered lease tag or its eventual node.
 pub fn blocker(reason: &str) -> String {
     let r = reason.split_once(": ").filter(|(prefix, _)| !prefix.contains(' ') && !matches!(*prefix, "budget" | "self-update" | "class")).map_or(reason, |(_, r)| r);
@@ -184,6 +189,7 @@ pub fn blocker(reason: &str) -> String {
     for key in ["self-update", "behind a catch-up", "hold for timed", "hold for whole", "behind timed", "behind whole", "held for timed", "held for whole", "held for interactive", "node off", "dev off", "node down", "node busy", super::sched::JIT_WAIT, "lane cap", "class", "disk floor"] {
         if r.starts_with(key) { return key.into(); }
     }
+    if r.starts_with(super::sched::OLD_JIT_WAIT) { return super::sched::JIT_WAIT.into(); }
     if r.starts_with("scrubbing") { return "teardown".into(); }
     if r.contains("catches up first") { return "box catches up".into(); }
     if r.contains("estimated finish") { return "class".into(); }
@@ -432,7 +438,7 @@ fn jit_first(home: &Path, since: u64, lane: Option<&str>) -> Result<String, Stri
     read(&home.join("waits.jsonl"), |v| {
         if s(&v, "kind") == "live" && ours(&v) { lanes.entry(s(&v, "lane").into()).or_default().saves += 1; }
     })?;
-    let mut out = "jit first (lane: native builds the gate let run, by why; refused ones; saves patched live; OVER = 2+ refused or --native, more than live, not counting JIT crates and baselines):\n".to_string();
+    let mut out = "Relax first (lane: native builds the gate let run, by why; refused ones; saves patched live; OVER = 2+ refused or --native, more than live, not counting Relax crates and baselines):\n".to_string();
     let count = |l: &LaneNative, k: &str| l.verdicts.get(k).copied().unwrap_or(0);
     // what the lane chose: --native or a refused try (misses, measured routing and no-JIT platforms are devhub's call)
     let chose = |l: &LaneNative| (count(l, "reason") + count(l, "refused")).saturating_sub(l.not_over.values().sum());
@@ -442,7 +448,7 @@ fn jit_first(home: &Path, since: u64, lane: Option<&str>) -> Result<String, Stri
         let ran = l.verdicts.values().sum::<usize>() - count(l, "refused");
         let pkgs = if l.pkgs.is_empty() { String::new() } else { format!("; {}", l.pkgs.iter().cloned().collect::<Vec<_>>().join(",")) };
         let not_over = l.not_over.iter().map(|(why, n)| format!("; {why} {n}")).collect::<String>();
-        out += &format!("  {name}: native {ran} (--native {}, measured {}, no JIT platform {}, JIT miss {}{pkgs}), refused {}{not_over}; live saves {}{}\n",
+        out += &format!("  {name}: native {ran} (--native {}, measured {}, no Relax platform {}, Relax miss {}{pkgs}), refused {}{not_over}; live saves {}{}\n",
             count(l, "reason"), count(l, "measured"), count(l, "platform"), count(l, "miss"), count(l, "refused"), l.saves, if chose(l) >= 2 && chose(l) > l.saves { "; OVER" } else { "" });
         for r in &l.reasons { out += &format!("    {r}\n"); }
     }
@@ -618,9 +624,9 @@ mod tests {
             spared("jit", "reason", "jit crate"), spared("jit", "reason", "jit crate"), spared("jit", "refused", "jit crate"), spared("jit", "reason", "baseline"), native("jit", "reason", "one of its own")].concat().replace("\"ms\":2000,\"lane\":\"old\"", "\"ms\":10,\"lane\":\"old\"")).unwrap();
         std::fs::write(home.join("waits.jsonl"), "{\"kind\":\"live\",\"lane\":\"b\",\"start_ms\":1500,\"end_ms\":2500}\n{\"kind\":\"job\",\"lane\":\"a\",\"start_ms\":1500,\"end_ms\":2500}\n").unwrap();
         let out = super::jit_first(&home, 1000, None).unwrap();
-        assert!(out.contains("  a: native 1 (--native 1, measured 0, no JIT platform 0, JIT miss 0; app), refused 2; live saves 0; OVER\n    --native \"perf\" (app)\n"), "{out}");
-        assert!(out.contains("  b: native 2 (--native 0, measured 0, no JIT platform 1, JIT miss 1; app), refused 0; live saves 1\n"), "{out}");
-        assert!(out.contains("  jit: native 4 (--native 4, measured 0, no JIT platform 0, JIT miss 0; app), refused 1; baseline 1; jit crate 3; live saves 0\n    --native \"one of its own\" (app)\n"), "the JIT's own work is no OVER, and only the rest is listed: {out}");
+        assert!(out.contains("  a: native 1 (--native 1, measured 0, no Relax platform 0, Relax miss 0; app), refused 2; live saves 0; OVER\n    --native \"perf\" (app)\n"), "{out}");
+        assert!(out.contains("  b: native 2 (--native 0, measured 0, no Relax platform 1, Relax miss 1; app), refused 0; live saves 1\n"), "{out}");
+        assert!(out.contains("  jit: native 4 (--native 4, measured 0, no Relax platform 0, Relax miss 0; app), refused 1; baseline 1; jit crate 3; live saves 0\n    --native \"one of its own\" (app)\n"), "Relax's own work is no OVER, and only the rest is listed: {out}");
         assert!(!out.contains("old"), "{out}");
         std::fs::remove_dir_all(&home).unwrap();
     }

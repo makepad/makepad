@@ -839,8 +839,8 @@ impl SsaoPass {
             let draw_depth = &mut self.draw_depth[m];
             let dv = &mut draw_depth.draw_super.draw_vars;
             dv.set_texture(0, if m == 0 { depth_src } else { &tex_depth[m - 1] });
-            dv.set_uniform(cx.cx, live_id!(u_step), &[if m == 0 { 0.0 } else { 1.0 }]);
-            dv.set_uniform(cx.cx, live_id!(u_proj), &proj);
+            dv.set_uniform(cx.cx, id!(u_step), &[if m == 0 { 0.0 } else { 1.0 }]);
+            dv.set_uniform(cx.cx, id!(u_proj), &proj);
             let level_size = size * 0.5f64.powi(m as i32);
             run_stage(cx, &mut self.stages, m, level_size, &tex_depth[m], &mut |cx, r| {
                 draw_depth.draw_abs(cx, r)
@@ -856,32 +856,32 @@ impl SsaoPass {
             }
             dv.set_uniform(
                 cx.cx,
-                live_id!(u_texel),
+                id!(u_texel),
                 &[1.0 / px.x, 1.0 / px.y, px.x, px.y],
             );
             let ortho = matches!(input, SsaoInput::View(SsaoProjection { ortho: true, .. }));
             dv.set_uniform(
                 cx.cx,
-                live_id!(u_ao),
+                id!(u_ao),
                 &[params.radius, params.bias, if ortho { 0.0 } else { params.bias_slope }, params.seed],
             );
-            dv.set_uniform(cx.cx, live_id!(u_range), &[params.range]);
+            dv.set_uniform(cx.cx, id!(u_range), &[params.range]);
             match input {
                 SsaoInput::View(view) => {
-                    dv.set_uniform(cx.cx, live_id!(u_proj), &proj);
-                    dv.set_uniform(cx.cx, live_id!(u_mode), &[0.0, 0.0, 0.0, 0.0]);
+                    dv.set_uniform(cx.cx, id!(u_proj), &proj);
+                    dv.set_uniform(cx.cx, id!(u_mode), &[0.0, 0.0, 0.0, 0.0]);
                     // the eye at the origin; an orthographic view's rays all down its axis
-                    dv.set_uniform(cx.cx, live_id!(u_eye), &[0.0, 0.0, 0.0, if view.ortho { 0.0 } else { 1.0 }]);
-                    dv.set_uniform(cx.cx, live_id!(u_axis), &[0.0, 0.0, 1.0, 0.0]);
+                    dv.set_uniform(cx.cx, id!(u_eye), &[0.0, 0.0, 0.0, if view.ortho { 0.0 } else { 1.0 }]);
+                    dv.set_uniform(cx.cx, id!(u_axis), &[0.0, 0.0, 1.0, 0.0]);
                 }
                 SsaoInput::General(general) => {
                     let terms = general.terms();
-                    dv.set_uniform(cx.cx, live_id!(u_mode), &[1.0, 0.0, 0.0, 0.0]);
-                    dv.set_uniform(cx.cx, live_id!(u_clip_from_world), &general.clip_from_world);
-                    dv.set_uniform(cx.cx, live_id!(u_world_from_clip), &general.world_from_clip);
-                    dv.set_uniform(cx.cx, live_id!(u_eye), &terms.eye);
-                    dv.set_uniform(cx.cx, live_id!(u_axis), &terms.axis);
-                    dv.set_uniform(cx.cx, live_id!(u_ref), &terms.reference);
+                    dv.set_uniform(cx.cx, id!(u_mode), &[1.0, 0.0, 0.0, 0.0]);
+                    dv.set_uniform(cx.cx, id!(u_clip_from_world), &general.clip_from_world);
+                    dv.set_uniform(cx.cx, id!(u_world_from_clip), &general.world_from_clip);
+                    dv.set_uniform(cx.cx, id!(u_eye), &terms.eye);
+                    dv.set_uniform(cx.cx, id!(u_axis), &terms.axis);
+                    dv.set_uniform(cx.cx, id!(u_ref), &terms.reference);
                 }
             }
             run_stage(cx, &mut self.stages, LEVELS, size, &tex_a, &mut |cx, r| {
@@ -900,12 +900,12 @@ impl SsaoPass {
             let draw_blur = if i == 0 { self.draw_blur.as_mut().unwrap() } else { self.draw_blur_v.as_mut().unwrap() };
             let dv = &mut draw_blur.draw_super.draw_vars;
             dv.set_texture(0, src);
-            dv.set_uniform(cx.cx, live_id!(u_dir), &[dir[0], dir[1], 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_dir), &[dir[0], dir[1], 0.0, 0.0]);
             // The distance channel is a world length in either mode: a fifth
             // of the radius is the step the blur must not average across (a
             // fixed few centimetres would blur a plate's millimetre parts
             // across their own edges).
-            dv.set_uniform(cx.cx, live_id!(u_sigma), &[0.0, 0.2 * params.radius, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, id!(u_sigma), &[0.0, 0.2 * params.radius, 0.0, 0.0]);
             run_stage(cx, &mut self.stages, LEVELS + 1 + i, size, dst, &mut |cx, r| {
                 draw_blur.draw_abs(cx, r)
             });

@@ -453,6 +453,28 @@ fn video_texture_samples_like_a_level_zero_2d_read_all_three_arches() {
     }
 }
 
+#[test]
+fn a_reused_uniform_bank_is_packed_like_a_new_one() {
+    let (_, bin) = compile_splash_draw(RICH_DRAW_SHADER, IntelArch::Xe2);
+    let copies = bin.bank_copies();
+    let data: Vec<u8> = (1..=255).cycle().take(4096).collect();
+    let blocks = [&data[..]; makepad_os_intel_isa::binary::block::COUNT];
+    let sizes = vec![[7.0, 3.0]; bin.textures.len()];
+    let mut fresh = Vec::new();
+    bin.pack_bank_into(&copies, &blocks, &sizes, &mut fresh).unwrap();
+    assert_eq!(fresh.len(), bin.cbuf0_bytes as usize);
+    let at = bin.textures[0].size_offset.unwrap() as usize;
+    assert_eq!(fresh[at..at + 8], [7f32.to_le_bytes(), 3f32.to_le_bytes()].concat());
+    // What an earlier, longer bank left behind neither shows nor costs a new allocation.
+    let mut kept = vec![0xee; fresh.len() + 64];
+    let storage = kept.as_ptr();
+    bin.pack_bank_into(&copies, &blocks, &sizes, &mut kept).unwrap();
+    assert_eq!((kept.as_ptr(), &kept), (storage, &fresh));
+    let empty = [&[][..]; makepad_os_intel_isa::binary::block::COUNT];
+    bin.pack_bank_into(&[], &empty, &[[0.0; 2]], &mut kept).unwrap();
+    assert!(kept.iter().all(|&b| b == 0));
+}
+
 /// Build a real ShaderIR compute kernel (`vec_add_slm`) exercising `GlobalId`, `LocalId`,
 /// read-only & read-write `Storage` buffers, `Uniform` param, `Workgroup` SLM, and `WorkgroupBarrier`.
 fn build_vec_add_slm_compute_ir() -> (IrModule, FuncId) {

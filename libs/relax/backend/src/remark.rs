@@ -267,7 +267,7 @@ pub fn on() -> bool {
 
 /// The position remarks name loop `head` by: its first instruction's, else its terminator's.
 pub fn head_pos(f: &Func, head: usize) -> u64 {
-    f.blocks.get(head).map_or(0, |b| b.pos.first().copied().unwrap_or(b.term_pos))
+    f.blocks.get(head).map_or(0, |b| b.pos().first().unwrap_or(b.term_pos()))
 }
 
 /// LICM's decision about one load (or loop).
@@ -381,8 +381,8 @@ pub fn note_spills(f: &Func, a: &Alloc) {
     let nb = f.blocks.len().min(a.block_start.len());
     let mut calls: Vec<u32> = Vec::new();
     for bi in 0..nb {
-        for (ii, i) in f.blocks[bi].insts.iter().enumerate() {
-            if matches!(i, Inst::Call(..)) {
+        for (ii, i) in f.blocks.insts(bi).iter().enumerate() {
+            if matches!(i, any_call!()) {
                 calls.push(a.block_start[bi] + 2 * ii as u32 + 1);
             }
         }
@@ -395,9 +395,9 @@ pub fn note_spills(f: &Func, a: &Alloc) {
         }
         let bi = k - 1;
         let ii = (p.saturating_sub(a.block_start[bi] + 1) / 2) as usize;
-        f.blocks[bi].pos.get(ii).copied().unwrap_or(f.blocks[bi].term_pos)
+        f.blocks.pos(bi).get(ii).unwrap_or(f.blocks.term_pos(bi))
     };
-    let is_flt = |v: usize| !matches!(f.vregs.get(v), Some(Cls::I) | None);
+    let is_flt = |v: usize| !matches!(f.vregs.get(v).map(|i| i.cls()), Some(Cls::I) | None);
     let mut v = Vec::new();
     for (k, l) in a.loc.iter().enumerate() {
         if !matches!(l, Loc::Stack(_)) || k >= a.start.len() || k >= a.end.len() {

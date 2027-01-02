@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use makepad_web_net::{
     MockTransport, NetError, NetLimits, NetTiming, NetTransport, RawHttpRequest, RawHttpResponse,
-    Url, CHROMIUM_USER_AGENT, SAFARI_USER_AGENT,
+    Url, BROWSER_USER_AGENT, SAFARI_USER_AGENT,
 };
 use makepad_web_runtime::{AiSettleOptions, AiWaitCondition, PageSession, RuntimeConfig, RuntimeEvent, WireProfile};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size, WebInputEvent};
@@ -153,10 +153,13 @@ fn async_form_submit_after_keydown_preserves_sec_fetch_user() {
 #[test]
 fn safari_profile_navigator_hides_chromium_only_apis() {
     // A stock user agent of the other profile follows the wire profile.
-    for config in [RuntimeConfig::safari_macos(),
-        RuntimeConfig { wire_profile: WireProfile::SafariMacOs, ..Default::default() },
-        RuntimeConfig { wire_profile: WireProfile::ChromiumMacOs, user_agent: SAFARI_USER_AGENT.into(), ..Default::default() },
-        RuntimeConfig::chromium_macos()] {
+    let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+    let chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    for (config, expected) in [(RuntimeConfig::safari_macos(), safari),
+        (RuntimeConfig { wire_profile: WireProfile::SafariMacOs, ..Default::default() }, safari),
+        (RuntimeConfig { wire_profile: WireProfile::SafariMacOs, ..RuntimeConfig::makepad() }, safari),
+        (RuntimeConfig { wire_profile: WireProfile::ChromiumMacOs, user_agent: SAFARI_USER_AGENT.into(), ..Default::default() }, BROWSER_USER_AGENT),
+        (RuntimeConfig::chromium_macos(), chrome)] {
         let chromium = config.wire_profile == WireProfile::ChromiumMacOs;
         let mut mock = MockTransport::default();
         let html = b"<script>var retained = performance.timing, duringParse = retained.domInteractive;
@@ -169,7 +172,6 @@ fn safari_profile_navigator_hides_chromium_only_apis() {
         let (mut tab, mock) = tab(config, mock);
         tab.handle_command(PageCommand::Navigate { url: HOME.into() }, &mut FixedTextMeasurer);
         idle(&mut tab);
-        let expected = if chromium { CHROMIUM_USER_AGENT } else { SAFARI_USER_AGENT };
         assert_eq!(header(&mock.requests()[0], "user-agent"), Some(expected));
         assert_eq!(eval(&mut tab, "navigator.userAgent"), expected);
         let identity = if chromium {

@@ -470,7 +470,7 @@ impl TlsConn {
     pub(super) fn server_on_client_hello(&mut self, msg: &[u8]) -> Result<(), TlsError> {
         let hello = TlsConn::parse_client_hello(&msg[4..])?;
         if hello.versions.contains(&0x0304) {
-            let suite = self.prefer_suite.into_iter()
+            let suite = self.prefer_suites.iter().copied()
                 .chain([TlsCipherSuite::Aes128GcmSha256, TlsCipherSuite::Aes256GcmSha384, TlsCipherSuite::ChaCha20Poly1305Sha256])
                 .find(|&s| hello.suites.contains(&(s as u16)));
             if let Some(suite) = suite {

@@ -10,7 +10,7 @@ pub use adapters::{
     Chain, Cloned, Copied, Cycle, Enumerate, Filter, FilterMap, FlatMap, Flatten, Fuse, Inspect, Map, MapWhile,
     Peekable, Rev, Scan, Skip, SkipWhile, StepBy, Take, TakeWhile, Zip,
 };
-pub use range::Step;
+pub use range::{Step, TrustedStep};
 pub use sources::{
     chain, empty, from_fn, once, once_with, repeat, repeat_n, repeat_with, successors, zip, Empty, FromFn, Once,
     OnceWith, Repeat, RepeatN, RepeatWith, Successors,
@@ -30,6 +30,7 @@ pub trait Iterator {
         (0, None)
     }
 
+    #[relax(hot)]
     fn count(self) -> usize
     where
         Self: Sized,
@@ -85,6 +86,7 @@ pub trait Iterator {
         Chain::new(self, other.into_iter())
     }
 
+    #[inline(always)]
     fn zip<U: IntoIterator>(self, other: U) -> Zip<Self, U::IntoIter>
     where
         Self: Sized,
@@ -93,6 +95,7 @@ pub trait Iterator {
     }
 
     #[rustc_diagnostic_item = "IteratorMap"]
+    #[inline(always)]
     fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F>
     where
         Self: Sized,
@@ -167,6 +170,7 @@ pub trait Iterator {
         Skip::new(self, n)
     }
 
+    #[inline(always)]
     fn take(self, n: usize) -> Take<Self>
     where
         Self: Sized,

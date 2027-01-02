@@ -1,0 +1,9 @@
+[driver]
+name = "usb_wifi_rtl8822bu"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_wifi_rtl8822bu_probe"
+stage = "both"
+allow_unsafe = false
+usb_class = ["ff:ff:ff"]
+caps = ["usb", "network"]

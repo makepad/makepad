@@ -5,7 +5,7 @@ use crate::crate_image::{Codec, Decode};
 use crate::collected::ImageMap;
 
 /// The version word of a Tcx image (section 0); an image of another version is not read.
-const TCX_IMAGE_VERSION: u32 = 10;
+const TCX_IMAGE_VERSION: u32 = 11;
 
 crate::collected_id!(FnSigFlags);
 crate::collected_fields!(FnSigCold, region_contract, generic_indices, target_features);
@@ -16,7 +16,7 @@ crate::collected_fields!(VariantT, def, name, discr, fields, shape);
 crate::collected_fields!(AdtCold, region_contract, generic_indices, valid_start, valid_end,
     tag_pin, param_maybe_unsized_hi);
 crate::collected_fields!(AdtT, variants, cold, param_maybe_unsized_bits, n_generics,
-    region_params, repr_align, repr_packed, flags, repr_int, is_enum, is_union, repr_c, no_niche);
+    region_params, repr_align, repr_packed, flags, repr_int, is_enum, is_union, repr_c, repr_transparent, no_niche);
 crate::collected_fields!(TagPin, bytes, signed, tags);
 crate::collected_id!(AdtFlags);
 crate::collected_fields!(Destructor, did);
@@ -497,7 +497,7 @@ mod tests {
     /// A Tcx image of another version is neither restored nor adopted; one of this version holds
     /// the compact ADTs and signatures (interned parameter lists, cold parts) as collected.
     #[test]
-    fn tcx_collected_version_10_rejects_v9_and_roundtrips_compact_adt_and_sig() {
+    fn tcx_collected_rejects_the_version_before_and_roundtrips_compact_adt_and_sig() {
         use crate::tcx::compact_tests::{collect_fixture, named};
         let (prog, mut tcx) = collect_fixture(r#"#![no_std]
             #[lang = "sized"] pub trait Sized {}
@@ -505,6 +505,7 @@ mod tests {
             pub fn plain(x: u32, y: S) -> u32 { x }
             pub fn generic<'a, T>(x: &'a T, n: u32) -> &'a T { x }
             #[rustc_layout_scalar_valid_range_start(1)]
+            #[repr(transparent)]
             pub struct NZ(u32);
             pub enum E { A(u8), B }
         "#);
@@ -514,13 +515,12 @@ mod tests {
         let bytes: &'static [u8] = Box::leak(tcx.collected_image().unwrap().into_boxed_slice());
         let version_at = crate::image::Reader::new(bytes).unwrap().bytes(0, 0).unwrap().as_ptr() as usize - bytes.as_ptr() as usize;
         assert_eq!(bytes[version_at..version_at + 4], TCX_IMAGE_VERSION.to_le_bytes(), "the image starts with its version");
-        assert_eq!(TCX_IMAGE_VERSION, 10);
         let mut old = bytes.to_vec();
-        old[version_at..version_at + 4].copy_from_slice(&9u32.to_le_bytes());
+        old[version_at..version_at + 4].copy_from_slice(&(TCX_IMAGE_VERSION - 1).to_le_bytes());
         let old: &'static [u8] = Box::leak(old.into_boxed_slice());
-        assert!(Tcx::restore_collected(old, prog.files.len(), prog.crates.len(), prog.ptr_bytes).is_none(), "a version 9 image is not restored");
+        assert!(Tcx::restore_collected(old, prog.files.len(), prog.crates.len(), prog.ptr_bytes).is_none(), "an older image is not restored");
         let mut retired: Vec<Box<dyn Send>> = Vec::new();
-        assert!(tcx.adopt_collected(old, &mut retired, |_, _| {}).is_none(), "a version 9 image is not adopted");
+        assert!(tcx.adopt_collected(old, &mut retired, |_, _| {}).is_none(), "an older image is not adopted");
 
         let restored = Tcx::restore_collected(bytes, prog.files.len(), prog.crates.len(), prog.ptr_bytes).expect("this version restores");
         tcx.verify_collected(&prog, &prog, &restored);
@@ -533,6 +533,8 @@ mod tests {
         assert!(restored.fn_item_sig(&prog, plain).unwrap().cold.is_none() && restored.fn_item_sig(&prog, generic).unwrap().cold.is_some(), "cold parts as collected");
         let adt = |t: &Tcx, n: &str| t.adts.get(&named(&prog, n)).cloned().unwrap();
         assert_eq!(adt(&restored, "NZ").valid_start(), Some(1), "the valid range round-trips");
+        let repr = |n: &str| { let a = adt(&restored, n); (a.repr_c, a.repr_transparent) };
+        assert_eq!((repr("NZ"), repr("S")), ((false, true), (false, false)), "transparent is a repr of its own");
         assert!(adt(&restored, "S").cold.is_none(), "a plain struct stays without a cold part");
         assert_eq!(adt(&restored, "E").variants.iter().map(|v| v.fields.len()).collect::<Vec<_>>(), [1, 0], "E's variants");
         let types: &'static [u8] = Box::leak(tcx.collected_image().unwrap().into_boxed_slice());

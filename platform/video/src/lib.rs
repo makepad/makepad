@@ -54,6 +54,8 @@
 pub mod annex_b;
 mod audio_stream_decoder;
 mod audio_stream_encoder;
+#[cfg(any(test, not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos"))))]
+mod soft_audio_stream_decoder;
 pub mod color;
 pub mod hevc_config;
 pub mod mp4_first_frame;
@@ -74,7 +76,7 @@ pub use audio_stream_encoder::AacStreamEncoder;
 pub use color::{VideoColor, VideoColorUniforms, VideoMatrix, VideoPrimaries, VideoRange, VideoTransfer};
 pub use stream_decoder::{DecodedFrame, DecodedPicture, PicturePlane, VideoStreamDecoder};
 pub use stream_encoder::{EncodeTimings, EncodedPacket, EncoderCaps, QpGrid, StreamTile, StreamTuning, StreamVideoCodec, VideoStreamEncoder, VideoStreamEncoderOptions};
-pub use surface::{completion_notified, CompletionSource, GpuCompletion, SurfaceFormat, SurfaceHandle, SurfaceKind, SyncFile};
+pub use surface::{CompletionSource, GpuCompletion, SourceAnswer, SurfaceFormat, SurfaceHandle, SurfaceKind, SyncFile};
 
 use std::fmt;
 

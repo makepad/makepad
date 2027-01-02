@@ -1,6 +1,6 @@
 //! Torch-parity STFT / iSTFT for the BS-RoFormer stem separator.
 //!
-//! Dependency-free (`std` only). Everything here reproduces `torch.stft` /
+//! Plain CPU code. Everything here reproduces `torch.stft` /
 //! `torch.istft` bit-for-bit-ish (f64 internals, so the residual difference is
 //! torch's own f32 rounding, not ours) for the parameter set the model uses:
 //!
@@ -15,8 +15,9 @@
 //! complex spectrum (the real-FFT trick): a 2048-point real transform costs one
 //! 1024-point complex FFT plus a linear post-twiddle pass. All twiddle factors
 //! and the bit-reversal permutation are precomputed in [`Stft::new`]; the
-//! per-call scratch buffers are allocated once and reused across every frame.
+//! working buffers live in a [`StftScratch`] the caller keeps between calls.
 
+use makepad_ai_common::resident::resident_zeros;
 use std::f64::consts::PI;
 
 pub const N_FFT: usize = 2048;
@@ -24,7 +25,7 @@ pub const HOP: usize = 441;
 pub const WIN: usize = 2048;
 pub const BINS: usize = N_FFT / 2 + 1; // 1025
 
-/// Envelope values below this are treated as "no coverage" in [`Stft::inverse`]
+/// Envelope values below this are treated as "no coverage" in [`Stft::inverse_into`]
 /// (torch warns and divides anyway, producing inf/NaN; we emit silence).
 const ENVELOPE_EPS: f64 = 1e-11;
 
@@ -108,6 +109,17 @@ pub struct Stft {
     stage_tw_inv: Vec<Vec<f64>>,
     /// Real-FFT post/pre twiddles, interleaved: `exp(-2*pi*i*k/n_fft)`, `k < m`.
     rtw: Vec<f64>,
+}
+
+/// Working buffers of [`Stft::forward_into`] and [`Stft::inverse_into`]: several megabytes for an
+/// 11-second chunk, kept between calls so that only the first one allocates them.
+pub struct StftScratch {
+    padded: Vec<f32>,
+    acc: Vec<f64>,
+    env: Vec<f64>,
+    time: Vec<f64>,
+    buf: Vec<f64>,
+    spec: Vec<f64>,
 }
 
 impl Stft {
@@ -207,34 +219,47 @@ impl Stft {
         1 + samples / self.hop
     }
 
-    /// Forward STFT of one real channel.
+    /// Scratch for transforms of `samples` samples, its pages already in memory.
+    pub fn scratch(&self, samples: usize) -> StftScratch {
+        StftScratch {
+            padded: resident_zeros(samples + 2 * (self.n_fft / 2)),
+            acc: resident_zeros(self.span(self.frame_count(samples))),
+            env: resident_zeros(self.span(self.frame_count(samples))),
+            time: vec![0.0; self.n_fft],
+            buf: vec![0.0; self.m * 2],
+            spec: vec![0.0; self.bins * 2],
+        }
+    }
+
+    /// Samples `frames` overlapping frames cover.
+    fn span(&self, frames: usize) -> usize {
+        (frames - 1) * self.hop + self.n_fft
+    }
+
+    /// Forward STFT of one real channel into `out`.
     ///
     /// Output layout: interleaved complex at `(bin * frames + frame) * 2 + c`,
     /// `c = 0` real / `c = 1` imaginary — i.e. exactly
     /// `torch.view_as_real(torch.stft(x, ...))` for a `(bins, frames)` spectrum.
-    /// Output length is `bins * frames * 2`.
-    pub fn forward(&self, signal: &[f32]) -> (Vec<f32>, usize) {
+    /// `out` holds `bins * frames * 2` values, `frames` of [`frame_count`](Self::frame_count).
+    pub fn forward_into(&self, signal: &[f32], scratch: &mut StftScratch, out: &mut [f32]) {
         let samples = signal.len();
         let frames = self.frame_count(samples);
         let pad = self.n_fft / 2;
-        let mut out = vec![0.0f32; self.bins * frames * 2];
+        assert_eq!(out.len(), self.bins * frames * 2, "Stft::forward_into: output length");
 
         if samples == 0 {
             // torch errors here; an all-zero spectrum is the sane degenerate answer.
-            return (out, frames);
+            out.fill(0.0);
+            return;
         }
 
         // center=true: reflect-pad by n_fft/2 on both ends, once.
-        let padded_len = samples + 2 * pad;
-        let mut padded = vec![0.0f32; padded_len];
+        let StftScratch { padded, time, buf, spec, .. } = scratch;
+        padded.resize(samples + 2 * pad, 0.0);
         for (i, p) in padded.iter_mut().enumerate() {
             *p = signal[reflect_index(i as isize - pad as isize, samples)];
         }
-
-        // Scratch, allocated once and reused by every frame.
-        let mut time = vec![0.0f64; self.n_fft];
-        let mut buf = vec![0.0f64; self.m * 2];
-        let mut spec = vec![0.0f64; self.bins * 2];
 
         for t in 0..frames {
             let off = t * self.hop;
@@ -242,46 +267,43 @@ impl Stft {
             for ((dst, s), w) in time.iter_mut().zip(src.iter()).zip(self.window.iter()) {
                 *dst = *s as f64 * *w;
             }
-            self.rfft(&time, &mut buf, &mut spec);
+            self.rfft(time, buf, spec);
             for b in 0..self.bins {
                 let o = (b * frames + t) * 2;
                 out[o] = spec[b * 2] as f32;
                 out[o + 1] = spec[b * 2 + 1] as f32;
             }
         }
-        (out, frames)
     }
 
-    /// Inverse STFT (`torch.istft(..., length)`).
+    /// Inverse STFT (`torch.istft(..., length)`), `length` being `out`'s.
     ///
-    /// `spec` uses the same layout [`Stft::forward`] returns. Each frame is
+    /// `spec` uses the same layout [`Stft::forward_into`] writes. Each frame is
     /// inverse-transformed, multiplied by the window and overlap-added; the
     /// overlap-add of `window^2` is accumulated separately and divided out; then
     /// the leading `n_fft/2` samples are dropped and exactly `length` samples
-    /// are returned (zero-filled if the frames do not reach that far).
-    pub fn inverse(&self, spec: &[f32], frames: usize, length: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; length];
-        if frames == 0 || length == 0 {
-            return out;
+    /// are written (zero-filled if the frames do not reach that far).
+    pub fn inverse_into(&self, spec: &[f32], frames: usize, scratch: &mut StftScratch, out: &mut [f32]) {
+        if frames == 0 {
+            out.fill(0.0);
+            return;
         }
         assert_eq!(
             spec.len(),
             self.bins * frames * 2,
-            "Stft::inverse: spec length {} does not match bins {} * frames {} * 2",
+            "Stft::inverse_into: spec length {} does not match bins {} * frames {} * 2",
             spec.len(),
             self.bins,
             frames
         );
 
         let pad = self.n_fft / 2;
-        let span = (frames - 1) * self.hop + self.n_fft;
-        let mut acc = vec![0.0f64; span];
-        let mut env = vec![0.0f64; span];
-
-        // Scratch, allocated once and reused by every frame.
-        let mut half = vec![0.0f64; self.bins * 2];
-        let mut buf = vec![0.0f64; self.m * 2];
-        let mut time = vec![0.0f64; self.n_fft];
+        let span = self.span(frames);
+        let StftScratch { acc, env, time, buf, spec: half, .. } = scratch;
+        for sums in [&mut *acc, &mut *env] {
+            sums.resize(span, 0.0);
+            sums.fill(0.0);
+        }
 
         for t in 0..frames {
             for b in 0..self.bins {
@@ -289,7 +311,7 @@ impl Stft {
                 half[b * 2] = spec[o] as f64;
                 half[b * 2 + 1] = spec[o + 1] as f64;
             }
-            self.irfft(&half, &mut buf, &mut time);
+            self.irfft(half, buf, time);
 
             let off = t * self.hop;
             let a = &mut acc[off..off + self.n_fft];
@@ -302,13 +324,14 @@ impl Stft {
             }
         }
 
-        let avail = span.saturating_sub(pad).min(length);
-        for i in 0..avail {
+        let avail = span.saturating_sub(pad).min(out.len());
+        let (covered, rest) = out.split_at_mut(avail);
+        for (i, sample) in covered.iter_mut().enumerate() {
             let p = i + pad;
             let e = env[p];
-            out[i] = if e.abs() > ENVELOPE_EPS { (acc[p] / e) as f32 } else { 0.0 };
+            *sample = if e.abs() > ENVELOPE_EPS { (acc[p] / e) as f32 } else { 0.0 };
         }
-        out
+        rest.fill(0.0);
     }
 
     // ---- real FFT core -----------------------------------------------------
@@ -480,9 +503,21 @@ mod tests {
     fn roundtrip() {
         let stft = Stft::bs_roformer();
         let signal = synth_signal(5000);
-        let (spec, frames) = stft.forward(&signal);
-        let back = stft.inverse(&spec, frames, signal.len());
-        assert_eq!(back.len(), signal.len());
+        let frames = stft.frame_count(signal.len());
+        let mut scratch = stft.scratch(signal.len());
+        // Whatever a buffer held before must not show in what a call writes.
+        let mut spec = vec![f32::NAN; stft.bins() * frames * 2];
+        let mut back = vec![f32::NAN; signal.len()];
+        for stale in [0.0, 7.0] {
+            for sums in [&mut scratch.acc, &mut scratch.env, &mut scratch.time, &mut scratch.buf, &mut scratch.spec] {
+                sums.fill(stale);
+            }
+            scratch.padded.fill(stale as f32);
+            stft.forward_into(&signal, &mut scratch, &mut spec);
+            let before = std::mem::replace(&mut back, vec![f32::NAN; signal.len()]);
+            stft.inverse_into(&spec, frames, &mut scratch, &mut back);
+            assert!(stale == 0.0 || before == back, "stale scratch changed the result");
+        }
 
         // Skip the first/last n_fft samples: torch has the same edge behaviour
         // where the window-square envelope is only partially accumulated.

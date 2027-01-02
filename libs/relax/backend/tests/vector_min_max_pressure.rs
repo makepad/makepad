@@ -28,7 +28,7 @@ const ROUNDS: u64 = 3;
 fn build(width: VW) -> Func {
     let mut f = Func::new("min_max".into(), 0);
     let (input, output, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![input, output, n];
+    f.set_params([input, output, n]);
     let (entry, head, body, exit) = (f.block() as usize, f.block() as usize, f.block() as usize, f.block() as usize);
     let mut insts = Vec::new();
     let held: Vec<VReg> = (0..LIVE).map(|k| {
@@ -40,8 +40,7 @@ fn build(width: VW) -> Func {
     insts.push(Inst::VLoad(acc, input, 16 * LIVE as i32));
     insts.push(Inst::Iconst(i, 0));
     let set = |f: &mut Func, b: usize, insts: Vec<Inst>, term: Term| {
-        f.blocks[b].pos = vec![0; insts.len()];
-        f.blocks[b].insts = insts;
+        f.blocks.at_mut(b).set_insts(insts, 0);
         f.blocks[b].term = term;
     };
     set(&mut f, entry, insts, Term::Jump(head as u32));
@@ -65,7 +64,7 @@ fn build(width: VW) -> Func {
     for (k, &v) in held.iter().enumerate() {
         insts.push(Inst::VStore(output, 16 * (k as i32 + 1), v));
     }
-    set(&mut f, exit, insts, Term::Ret(Vec::new()));
+    set(&mut f, exit, insts, Term::Ret0);
     f.verify().unwrap();
     f
 }
@@ -141,7 +140,7 @@ fn min_max_leave_the_low_registers_to_values() {
         }
         let f = build(VW::D);
         let al = regalloc::allocate(&o, &f, &relax_backend::arm64::reg_config());
-        let spilled = (0..f.vregs.len()).filter(|&v| f.vregs[v] == Cls::V128 && matches!(al.loc[v], Loc::Stack(_))).count();
+        let spilled = (0..f.vregs.len()).filter(|&v| f.vregs[v].cls() == Cls::V128 && matches!(al.loc[v], Loc::Stack(_))).count();
         assert_eq!(spilled > 0, spills, "off {off}: {spilled} vectors spilled");
     }
 }

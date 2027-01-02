@@ -37,13 +37,13 @@ echo "GATE mac: the test targets only a Mac can fail that the landings reach, on
 # tip named none, and its run stopped before any unit (11-17).
 B=${MAKEPAD_LOADER:-}
 if [ -z "$B" ] || [ ! -x "$B" ]; then
-  echo "mac gate: this box holds no JIT of this tree (\$MAKEPAD_LOADER '$B'): it builds one"
+  echo "mac gate: this box holds no Relax build of this tree (\$MAKEPAD_LOADER '$B'): it builds one"
   out=$(bash "$here/loader_build.sh" 2>&1) || { echo "$out"; echo "GATESTEP fail jit"; echo "NODEGATE-FAIL: jit $who"; exit 1; }
   echo "$out" | grep -v '^LOADER-OK'
   B=${CARGO_TARGET_DIR:-$PWD/target}/host/makepad
-  [ -x "$B" ] || { echo "mac gate: no JIT at $B after its build"; echo "GATESTEP fail jit"; echo "NODEGATE-FAIL: jit $who"; exit 1; }
+  [ -x "$B" ] || { echo "mac gate: no Relax build at $B after its build"; echo "GATESTEP fail jit"; echo "NODEGATE-FAIL: jit $who"; exit 1; }
 fi
-echo "mac gate: the JIT $B"
+echo "mac gate: the Relax build $B"
 GATE_MACOS=1 python3 -I "$here/affected.py" --runs "$QBASE" "$QCBASE" > "$log/affected" 2> "$log/affected.err" || {
   tail -5 "$log/affected.err"; echo "GATESTEP fail affected"; echo "NODEGATE-FAIL: affected $who"; exit 1
 }
@@ -82,7 +82,7 @@ run_unit() {
       hung="$stop_why, $((SECONDS - t0)) s into the unit"; stopped_by_hand=1; break
     fi
     park=$(grep -m1 -E '^relax: (panic parked on thread |compile error parked on thread |stale access parked as P[0-9]|.* -- parked as P[0-9]+ \(the app holds still)' "$out")
-    if [ -n "$park" ]; then hung="its JIT parked: $park"; break; fi
+    if [ -n "$park" ]; then hung="its Relax Compiler parked: $park"; break; fi
     n=$(results "$out")
     if [ "$n" != "$seen" ] || ! running "$out" || [ "$(cpu "$pid")" -ge 5 ]; then seen=$n quiet_from=$SECONDS; continue; fi
     if [ $((SECONDS - quiet_from)) -ge "$HUNG_QUIET" ]; then hung="no new test result for $HUNG_QUIET s, its processes idle"; break; fi

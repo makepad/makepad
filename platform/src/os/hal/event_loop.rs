@@ -220,6 +220,7 @@ impl Cx {
         self.gpu_info.mixed_output_passes = info.backend != makepad_hal::backend_id::VULKAN
             || info.flags & info_flags::MIXED_OUTPUT_PASSES != 0;
         self.gpu_info.prefer_sdf_text = info.flags & info_flags::PREFER_SDF_TEXT != 0;
+        self.gpu_info.backdrop_blur = info.backend != makepad_hal::backend_id::MALI;
         self.gpu_info.volume = Some(crate::texture::VolumeCaps {
             max_dimension: info.max_volume_dimension,
             r8_unorm: info.volume_formats & (1 << makepad_hal::format::R8) != 0,
@@ -286,6 +287,7 @@ impl Cx {
         while present {
             let Some(wait) = self.hal_frames_wait_ns() else { break };
             if !self.hal_pump_events(wait, PumpWait::Gpu) { return false; }
+            if self.hal_frames_room() { break; }
         }
         if present && !self.hal_beat() { self.hal_submit_batch(); return false; }
         let alive = self.hal_handle_platform_ops();
@@ -507,6 +509,9 @@ impl Cx {
         if crate::remote::requested() {
             windows |= open_flags::NO_FOCUS;
         }
+        if !Self::log_says_ends() {
+            windows |= open_flags::QUIET_CLOSE;
+        }
         if crate::launched_hidden_until_first_present() {
             windows |= open_flags::HIDDEN_UNTIL_PRESENT;
         }
@@ -545,7 +550,7 @@ impl Cx {
         #[cfg(target_os = "android")]
         let mut performance_hint = if hosted { None } else { makepad_hal::android::PerformanceHint::for_this_thread(period) };
         'turns: loop {
-            self.hal_frames_room();
+            self.hal_retire_completed_frames();
             // A signal raised with no wake to carry it (before the session opened: its wake
             // reached no pump) is serviced now; `set_*_signal` wakes only on the flag's rising
             // edge, so left pending it silenced every later wake (a hosted child then slept
@@ -624,7 +629,9 @@ impl Cx {
             // what other threads asked for: signals, actions, the control channel
             self.hal_service_pending_wake(signal_pending);
             if !self.hal_handle_platform_ops() {
-                crate::log!("hal: the app quit");
+                if Self::log_says_ends() {
+                    crate::log!("hal: the app quit");
+                }
                 self.call_event_handler(&Event::Shutdown);
                 self.hal_submit_batch();
                 break 'turns;
@@ -1068,12 +1075,9 @@ impl Cx {
         self.hal.info.map_or(2, |info| info.frames_in_flight())
     }
 
-    /// Retires the beats whose frames the GPU completed (and, past `FRAME_STALL`, a stalled
-    /// oldest one) and says whether another beat may start: fewer than `hal_frames_in_flight` of
-    /// them on the GPU. Every path that beats asks first (the loop's display or clock beat, a
-    /// host's Tick, a hosted XR frame, an externally driven turn), so a producer is held in its
-    /// pump, not in a submit.
-    pub(super) fn hal_frames_room(&mut self) -> bool {
+    /// Retires the beats whose frames the GPU completed and says whether another beat may start:
+    /// fewer than `hal_frames_in_flight` of them on the GPU.
+    fn hal_retire_completed_frames(&mut self) -> bool {
         if self.hal.device_lost {
             self.hal.in_flight.clear();
             return true;
@@ -1084,6 +1088,18 @@ impl Cx {
         while in_flight.front().is_some_and(|&(s, _)| completed >= s) {
             in_flight.pop_front();
         }
+        in_flight.len() < depth
+    }
+
+    /// `hal_retire_completed_frames`, which past `FRAME_STALL` retires a stalled oldest beat too.
+    /// Every path that beats asks first (the loop's display or clock beat, a host's Tick, a hosted
+    /// XR frame, an externally driven turn), so a producer is held in its pump, not in a submit.
+    /// Asked after a pump: until one ran, a `FrameDone` that came while this thread was busy is
+    /// still queued, and its frame looks stalled.
+    pub(super) fn hal_frames_room(&mut self) -> bool {
+        if self.hal_retire_completed_frames() { return true; }
+        let depth = self.hal_frames_in_flight();
+        let in_flight = &mut self.hal.in_flight;
         while in_flight.len() >= depth && in_flight.front().is_some_and(|&(_, at)| at.elapsed() >= FRAME_STALL) {
             let (serial, _) = in_flight.pop_front().unwrap();
             crate::warning!("hal: frame serial {serial} did not complete within {:?}; retiring stalled in-flight slot", FRAME_STALL);
@@ -1091,10 +1107,10 @@ impl Cx {
         in_flight.len() < depth
     }
 
-    /// With no room for another beat (`hal_frames_room`): how long the pump may wait for the
-    /// oldest frame's `FrameDone` before `FRAME_STALL` retires it.
+    /// With no room for another beat: how long the pump may wait for the oldest frame's
+    /// `FrameDone` before `hal_frames_room` retires it (0: it only takes what is queued).
     fn hal_frames_wait_ns(&mut self) -> Option<u64> {
-        if self.hal_frames_room() { return None; }
+        if self.hal_retire_completed_frames() { return None; }
         let at = self.hal.in_flight.front().map_or_else(std::time::Instant::now, |&(_, at)| at);
         Some((at + FRAME_STALL).saturating_duration_since(std::time::Instant::now()).as_nanos() as u64)
     }
@@ -1339,10 +1355,25 @@ impl Cx {
                                 pending_glyphs, pending_pipelines);
                         }
                     }
+                    // A new drawing uses the glyphs that answer, so it is made once they all have
+                    // (one budget per beat), not on every beat until then.
+                    if first_frame && !self.hal.externally_driven && pending_glyphs != 0 {
+                        let end = *deadline.get_or_insert_with(|| std::time::Instant::now() + GLYPH_WAIT);
+                        let _phase = crate::thread::ui_phase(crate::thread::UiPhase::GlyphWait);
+                        if !self.hal_wait_for_glyphs(end, |cx, ns| cx.hal_pump_events(ns, PumpWait::Nested)) {
+                            return false;
+                        }
+                        if self.hal.glyph_wait.pending.is_empty() {
+                            self.frame_drawn_again();
+                            self.redraw_all();
+                            continue;
+                        }
+                        // (timed out: drawn again on the next beat, as below)
+                    }
                     // Only pipelines are missing: the drawing is whole, so it waits here for them
                     // (one budget per beat) and is not drawn again on every beat until they
                     // answer. An embedder pumps its session's events itself: it keeps the beat's
-                    // return. Glyphs still pending are consumed by a new drawing, as before.
+                    // return.
                     if first_frame && !self.hal.externally_driven && pending_glyphs == 0 {
                         let end = *pipeline_hold.get_or_insert_with(|| std::time::Instant::now() + FIRST_FRAME_PIPELINE_WAIT);
                         let hold = {
@@ -1607,6 +1638,30 @@ mod tests {
         cx.hal_service_pending_wake(false);
         assert_eq!(signals.get(), 1);
         assert_eq!(cx.hal_immediate_timeout(false), None, "servicing the wake allows sleeping again");
+    }
+
+    #[test]
+    fn a_busy_ui_thread_takes_queued_completions_before_it_calls_a_frame_stalled() {
+        use super::{Cx, FRAME_STALL};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let depth = cx.hal_frames_in_flight() as u64;
+        let drawn = std::time::Instant::now();
+        let long_ago = drawn.checked_sub(FRAME_STALL * 2).unwrap();
+        let first = cx.frame_completed_serial() + 1;
+        cx.hal.in_flight.extend((first..first + depth).map(|serial| (serial, long_ago)));
+        assert_eq!(cx.hal_frames_wait_ns(), Some(0), "the pump looks at its queue without a wait");
+        assert_eq!(cx.hal.in_flight.len() as u64, depth, "nothing is stalled before that look");
+        // The pump brought no completion.
+        assert!(cx.hal_frames_room());
+        assert_eq!(cx.hal.in_flight.front().map(|f| f.0), Some(first + 1), "only the oldest makes room");
+        // The pump brought them all.
+        cx.hal.in_flight.push_front((first, long_ago));
+        cx.textures.1.serials.completed.store(first + depth - 1, std::sync::atomic::Ordering::Release);
+        assert!(cx.hal_frames_room());
+        assert!(cx.hal.in_flight.is_empty());
+        cx.hal.in_flight.extend((first + depth..first + 2 * depth).map(|serial| (serial, drawn)));
+        assert!(cx.hal_frames_wait_ns().is_some_and(|ns| ns <= FRAME_STALL.as_nanos() as u64));
+        assert!(!cx.hal_frames_room(), "a fresh frame holds its slot");
     }
 
     /// A paste over the base room: announced (`PayloadSize`), the store grows at once and the

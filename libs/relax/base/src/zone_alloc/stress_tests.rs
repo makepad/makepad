@@ -517,3 +517,608 @@ fn subchunk_multithreaded_alloc_free_trim_stress() {
     drop(_g);
     assert_back_to(live0, chunks0);
 }
+
+/// Free slots one thread leaves listed serve every other thread, whichever stripe they are on,
+/// before the arena commits anything: the stripes add no memory.
+#[test]
+fn listed_units_of_every_stripe_are_taken_before_fresh_pages() {
+    let _s = serial();
+    compiler_trim();
+    let (live0, chunks0) = (live_bytes(), compiler_stats().2);
+    const UNITS: usize = 48;
+    let per_sub = compiler::SUB_CHUNK / 64;
+    // every other slot of UNITS sub-chunks free, all of them listed when the thread ends
+    let mut kept = std::thread::spawn(move || {
+        let _g = compiler_thread();
+        let blocks: Vec<Block> = (0..UNITS * per_sub).map(|i| unsafe { Block::make(64, 8, (i % 200 + 1) as u8) }).collect();
+        let (kept, freed): (Vec<_>, Vec<_>) = blocks.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        for (_, b) in freed {
+            unsafe { b.free() };
+        }
+        kept.into_iter().map(|(_, b)| b).collect::<Vec<_>>()
+    }).join().unwrap();
+    let unit = |b: &Block| b.p & !(compiler::SUB_CHUNK - 1);
+    let units: std::collections::BTreeSet<usize> = kept.iter().map(unit).collect();
+    assert_eq!(units.len(), UNITS);
+    let committed = compiler_stats().0;
+    // the threads fill the free slots exactly: a stripe left out would show as fresh sub-chunks
+    let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let takers: Vec<_> = (0..8u8).map(|k| {
+        let start = start.clone();
+        std::thread::spawn(move || {
+            let _g = compiler_thread();
+            start.wait();
+            (0..UNITS / 8 * per_sub / 2).map(|_| unsafe { Block::make(64, 8, k + 201) }).collect::<Vec<_>>()
+        })
+    }).collect();
+    for t in takers {
+        let taken = t.join().unwrap();
+        assert!(taken.iter().all(|b| units.contains(&unit(b))), "a fresh sub-chunk was taken beside {UNITS} half-empty ones");
+        kept.extend(taken);
+    }
+    assert!(compiler_stats().0 <= committed, "fresh pages beside {UNITS} half-empty sub-chunks");
+    let mut spans: Vec<usize> = kept.iter().map(|b| b.p).collect();
+    spans.sort();
+    assert!(spans.windows(2).all(|w| w[0] + 64 <= w[1]), "a slot was handed out twice");
+    for b in kept {
+        unsafe { b.free() };
+    }
+    assert_back_to(live0, chunks0);
+}
+
+/// Reallocates a block, checking that what it held moved with it.
+unsafe fn resized(b: Block, size: usize) -> Block {
+    b.check();
+    let q = RelaxAlloc.realloc(b.p as *mut u8, Layout::from_size_align(b.size, b.align).unwrap(), size);
+    assert!(!q.is_null() && q as usize % b.align == 0);
+    assert!(all_eq(q, b.size.min(size), b.tag), "{} -> {size} bytes lost their contents", b.size);
+    std::ptr::write_bytes(q, b.tag, size);
+    Block { p: q as usize, size, ..b }
+}
+
+/// A job reallocates another thread's blocks while that thread's job still carves in their units (the
+/// old blocks go on the remote lists), and again once that job has handed the units back.
+#[test]
+fn a_job_reallocates_foreign_blocks_before_and_after_their_handoff() {
+    let _s = serial();
+    burst_trim();
+    let before = burst_stats();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<Block>>();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(move |s| {
+        s.spawn(move || {
+            let _g = compiler_thread();
+            let _job = job("owner", true);
+            let make = |tag| unsafe { Block { p: put(64, 8, tag).0 as usize, size: 64, align: 8, tag } };
+            let blocks: Vec<Block> = copy_out(|| Vec::with_capacity(200));
+            let blocks = (1..=200).fold(blocks, |mut v, tag| { v.push(make(tag)); v });
+            copy_out(|| tx.send(blocks).unwrap());
+            resumed.recv().unwrap();
+            // the freed slots are the owner's again: the same unit serves the next blocks
+            let again: Vec<Block> = (1..=200).map(make).collect();
+            for b in again { unsafe { b.free() } }
+        });
+        let _g = compiler_thread();
+        let _job = job("receiver", true);
+        let mut blocks = rx.recv().unwrap();
+        let attached = |b: &Block| burst::sub_probe(b.p as *const u8).attached;
+        // grown into this job's own units, or out of the arena
+        let resize = |blocks: Vec<Block>| for (i, b) in blocks.into_iter().enumerate() {
+            unsafe {
+                let b = if i % 2 == 0 { resized(b, 200) } else { copy_out(|| resized(b, 200)) };
+                assert_eq!(burst_owns(b.p as *const u8), i % 2 == 0);
+                b.free();
+            }
+        };
+        let late = blocks.split_off(100);
+        assert!(blocks.iter().chain(&late).all(attached), "the owner's job still holds the units");
+        resize(blocks);
+        assert!(late.iter().all(attached));
+        resume.send(()).unwrap();
+        // the owner's end of the channel goes with its thread's closure, after its job
+        assert!(rx.recv().is_err());
+        assert!(!late.iter().any(attached), "the owner's job handed the units back");
+        resize(late);
+    });
+    burst_trim();
+    assert_eq!(burst_stats(), before);
+}
+
+/// Jobs on many threads allocate, grow, shrink and free in the burst arena, free and reallocate each
+/// other's blocks while the owner allocates and after its job ended, and unwind, beside a thread
+/// that trims and one that reads the arena's states.
+#[test]
+fn burst_jobs_share_frees_reallocs_and_unwinds_beside_trims() {
+    /// Ends the helper threads, also when a worker failed: the scope waits for them.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _s = serial();
+    burst_trim();
+    let before = burst_stats();
+    let (txs, rxs): (Vec<_>, Vec<_>) = (0..6).map(|_| std::sync::mpsc::channel::<Vec<Block>>()).unzip();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&done);
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                burst_trim();
+                std::thread::yield_now();
+            }
+        });
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let st = arena_states().1;
+                assert_eq!((st[24], st[27]), (0, 0), "the lists of other threads' units were read");
+                std::thread::yield_now();
+            }
+        });
+        let workers: Vec<_> = rxs.into_iter().enumerate().map(|(k, rx)| {
+            let txs = txs.clone();
+            s.spawn(move || {
+                let _g = compiler_thread();
+                let mut rng = Rng(0x51_7cc1_b727_220a ^ (k as u64 + 1) * 0x9e37_79b9);
+                for n in 0..60 {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _job = job("stress", true);
+                        let mut live: Vec<Block> = copy_out(|| Vec::with_capacity(600));
+                        for _ in 0..1500 {
+                            match rng.below(100) {
+                                0..=49 if live.len() < 500 => unsafe {
+                                    let (size, align, tag) = (rng.size(), [8, 16, 64][rng.below(3)], rng.below(250) as u8 + 1);
+                                    let (p, _) = put(size, align, tag);
+                                    assert!(burst_owns(p) && p as usize % align == 0);
+                                    live.push(Block { p: p as usize, size, align, tag });
+                                },
+                                50..=69 if !live.is_empty() => unsafe {
+                                    let i = rng.below(live.len());
+                                    let b = live[i];
+                                    let size = if rng.below(2) == 0 { b.size * 2 } else { b.size / 2 + 1 };
+                                    live[i] = resized(b, size);
+                                    assert!(burst_owns(live[i].p as *const u8));
+                                },
+                                _ if !live.is_empty() => unsafe { live.swap_remove(rng.below(live.len())).free() },
+                                _ => {}
+                            }
+                        }
+                        // half of what is left goes to another thread, now or once this job ended
+                        let rest = live.split_off(live.len() / 2);
+                        copy_out(|| txs[(k + 1 + n % 5) % 6].send(rest).unwrap());
+                        for b in live { unsafe { b.free() } }
+                        // the receiver resizes some first: in its own job, or out of the arena
+                        for (i, b) in rx.try_iter().flatten().enumerate() {
+                            unsafe {
+                                match i % 4 {
+                                    0 => resized(b, b.size + b.size / 2 + 1).free(),
+                                    1 => {
+                                        let b = copy_out(|| resized(b, b.size / 2 + 1));
+                                        assert!(!burst_owns(b.p as *const u8));
+                                        b.free();
+                                    }
+                                    _ => b.free(),
+                                }
+                            }
+                        }
+                        if n % 7 == 0 { copy_out(|| std::panic::resume_unwind(Box::new(()))); }
+                    }));
+                    assert_eq!(run.is_err(), n % 7 == 0);
+                    assert!(!burst::active());
+                }
+                rx
+            })
+        }).collect();
+        let rxs: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        // their owners' jobs have ended, and with them their units' owners
+        for b in rxs.iter().flat_map(|rx| rx.try_iter()).flatten() { unsafe { resized(b, b.size * 2).free() } }
+    });
+    burst_trim();
+    assert_eq!(burst_stats(), before);
+}
+
+// ---- program heaps whose small classes live in sub-chunks (MakepadOS's, `Arena::domain_subs`)
+
+mod domain_subs {
+    use super::*;
+    use compiler::{domain_alloc, domain_free, domain_wait, domain_wait_done, enter_domain, Arena, SUB_CHUNK, SUB_GRANULE};
+    #[cfg(unix)]
+    use compiler::CHUNK;
+    use std::sync::{atomic::AtomicBool, Arc, Barrier};
+
+    fn heap(subs: bool) -> Box<Arena> {
+        compiler::bind_program_tls();
+        compiler::SUBS_FOR_NEW_HEAPS.with(|s| s.set(subs));
+        let a = Arena::create();
+        compiler::SUBS_FOR_NEW_HEAPS.with(|s| s.set(false));
+        a.unwrap()
+    }
+    fn layout(size: usize, align: usize) -> Layout {
+        Layout::from_size_align(size, align).unwrap()
+    }
+    unsafe extern "C" fn no_heap(_: usize, _: usize) -> *mut u8 {
+        std::process::abort()
+    }
+    unsafe extern "C" fn not_ours(_: *mut u8, _: usize, _: usize) {
+        std::process::abort()
+    }
+    /// The program allocator's entries, on a thread inside the heap.
+    unsafe fn get(size: usize, align: usize, tag: u8) -> Block {
+        let p = domain_alloc(layout(size, align), no_heap);
+        assert!(!p.is_null() && p as usize % align == 0);
+        std::ptr::write_bytes(p, tag, size);
+        Block { p: p as usize, size, align, tag }
+    }
+    unsafe fn put_back(b: Block) {
+        b.check();
+        domain_free(b.p as *mut u8, layout(b.size, b.align), not_ours);
+    }
+    /// The free of a thread that is not inside the heap.
+    unsafe fn put_back_outside(a: &Arena, b: Block) {
+        b.check();
+        a.region_of(b.p as *mut u8).unwrap().dealloc(b.p as *mut u8, layout(b.size, b.align));
+    }
+    /// This thread inside `a`, until the guard drops (also when a test fails).
+    struct Inside;
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            unsafe { enter_domain(std::ptr::null()) };
+        }
+    }
+    fn inside(a: &Arena) -> Inside {
+        unsafe { enter_domain(a) };
+        Inside
+    }
+    /// Pages the current and detached units hold: resident bytes of every row of `states`.
+    fn resident(a: &Arena) -> usize {
+        let c = a.states();
+        c[3] + c[7] + c[11] + c[15]
+    }
+
+    /// The fast paths' own read of the thread's record names the record on every thread.
+    #[test]
+    fn the_fast_thread_local_read_agrees_on_every_thread() {
+        compiler::bind_program_tls();
+        let all = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8).map(|_| {
+            let all = all.clone();
+            std::thread::spawn(move || {
+                all.wait();
+                assert!(compiler::program_tls_agrees());
+                let a = heap(true);
+                let _in = inside(&a);
+                assert!(compiler::program_tls_agrees());
+                assert!(std::ptr::eq(compiler::domain_here().unwrap(), &*a));
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert!(compiler::program_tls_agrees());
+    }
+
+    /// 64 threads with a block in each of 20 small classes commit 128 KB per thread and class, not
+    /// 2 MB. All of it goes back once they are freed, half of them by another thread.
+    #[test]
+    fn many_threads_commit_a_sixteenth() {
+        const THREADS: usize = 64;
+        const SIZES: [usize; 20] = [16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 1024, 2048, 4096];
+        let run = |subs: bool| {
+            let a = heap(subs);
+            let (up, down) = (Barrier::new(THREADS + 1), Barrier::new(THREADS + 1));
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<Block>>();
+            let held = std::thread::scope(|s| {
+                for k in 0..THREADS {
+                    let (a, up, down, tx) = (&*a, &up, &down, tx.clone());
+                    s.spawn(move || unsafe {
+                        let _in = inside(a);
+                        let mut mine: Vec<Block> = SIZES.iter().map(|&n| get(n, 8, k as u8 + 1)).collect();
+                        up.wait();
+                        down.wait();
+                        tx.send(mine.split_off(SIZES.len() / 2)).unwrap();
+                        for b in mine { put_back(b); }
+                    });
+                }
+                up.wait();
+                let (held, requested) = ((a.committed(), resident(&a)), a.requested_bytes());
+                // (the threads go on before the assert: a failed one would leave the scope waiting for them)
+                down.wait();
+                assert_eq!(requested, THREADS * SIZES.iter().sum::<usize>());
+                for b in rx.iter().take(THREADS).flatten() { unsafe { put_back_outside(&a, b) } }
+                held
+            });
+            assert_eq!(a.requested_bytes(), 0);
+            a.trim();
+            assert_eq!((a.stats(), a.census()), ((0, 0, 0), [0; 11]), "the heap holds nothing once its blocks are freed");
+            held
+        };
+        let (whole, cut) = (run(false), run(true));
+        eprintln!("{THREADS} threads x {} classes (committed, resident): 2 MB chunks {whole:?}, 128 KB sub-chunks {cut:?}", SIZES.len());
+        assert_eq!(cut.0, THREADS * SIZES.len() * SUB_CHUNK);
+        assert!(cut.1 <= whole.1, "sub-chunks touch no more pages: {cut:?} {whole:?}");
+        #[cfg(unix)]
+        assert_eq!(whole.0, CHUNK / SUB_CHUNK * cut.0);
+    }
+
+    /// Threads that carved 96 KB of each class in a burst, kept one block of each and then wait give
+    /// the rest of the pages back at the monitor's passes. (A 2 MB chunk carved under 256 KB keeps
+    /// them for as long as its thread has it.)
+    #[test]
+    fn waiting_threads_give_a_burst_back() {
+        const THREADS: usize = 16;
+        const SIZES: [usize; 10] = [16, 48, 96, 128, 224, 320, 512, 1024, 2048, 4096];
+        const CARVED: usize = 96 << 10;
+        let run = |subs: bool| {
+            let a = heap(subs);
+            let (up, down) = (Barrier::new(THREADS + 1), Barrier::new(THREADS + 1));
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| unsafe {
+                        let _in = inside(&a);
+                        let mut kept = Vec::new();
+                        for n in SIZES {
+                            let mut burst: Vec<Block> = (0..CARVED / n).map(|_| get(n, 8, 7)).collect();
+                            kept.push(burst.swap_remove(0));
+                            for b in burst { put_back(b); }
+                        }
+                        domain_wait();
+                        up.wait();
+                        down.wait();
+                        domain_wait_done();
+                        for b in kept { put_back(b); }
+                    });
+                }
+                up.wait();
+                let before = resident(&a);
+                for _ in 0..3 { a.densify(0); }
+                let after = resident(&a);
+                down.wait();
+                (before, after)
+            })
+        };
+        let (whole, cut) = (run(false), run(true));
+        eprintln!("{THREADS} threads x {} classes after a burst (resident, after 3 passes): 2 MB chunks {whole:?}, 128 KB sub-chunks {cut:?}", SIZES.len());
+        assert!(cut.1 <= THREADS * SIZES.len() * (16 << 10), "a waiting thread keeps the granule of its live block: {cut:?}");
+        assert!(cut.1 * 4 <= whole.1, "{cut:?} {whole:?}");
+    }
+
+    /// A heap that ends with live blocks, some in the current sub-chunks of threads that ended,
+    /// gives its addresses back with its sub-chunk headers.
+    #[test]
+    fn a_heap_dropped_with_live_blocks_unmaps_everything() {
+        let gone = |_: usize| {
+            let a = heap(true);
+            std::thread::scope(|s| {
+                let owners: Vec<_> = (0..4).map(|_| s.spawn(|| unsafe {
+                    enter_domain(&*a);
+                    for i in 0..2000 { get(16 + i % 4000, 8, 1); }
+                    // (no leave: the thread's destructors hand its sub-chunks back)
+                })).collect();
+                for t in owners { t.join().unwrap(); }
+            });
+            assert!(a.committed() > 0 && a.states()[0] == 0, "no ended thread keeps a current sub-chunk");
+            let at = [a.range().0, a.sub_table()];
+            assert!(at.iter().all(|&p| p != 0));
+            drop(a);
+            at.iter().all(|&p| unsafe { mapped_pages::unmapped(p) })
+        };
+        // (a test beside this one may map a freed address before the look: again then)
+        assert!((0..5).any(gone), "a dropped heap stays mapped");
+    }
+
+    /// Threads allocate, resize and free random blocks, their own and each other's, announce waits
+    /// and end, beside one that trims, settles and reads the heap: every block keeps its bytes, and
+    /// nothing is left at the end.
+    #[test]
+    fn threads_share_frees_beside_trims_and_waits() {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let a = heap(true);
+        let done = AtomicBool::new(false);
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..6).map(|_| std::sync::mpsc::channel::<Vec<Block>>()).unzip();
+        std::thread::scope(|s| {
+            let _stop = Stop(&done);
+            s.spawn(|| while !done.load(Ordering::Relaxed) {
+                a.densify(4);
+                a.trim();
+                a.states();
+                std::thread::yield_now();
+            });
+            let workers: Vec<_> = rxs.into_iter().enumerate().map(|(k, rx)| {
+                let (a, txs) = (&*a, txs.clone());
+                s.spawn(move || unsafe {
+                    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (k as u64 + 1) * 0x51_7cc1_b727);
+                    for round in 0..30 {
+                        let _in = inside(a);
+                        let mut live: Vec<Block> = Vec::new();
+                        for _ in 0..1500 {
+                            match rng.below(100) {
+                                0..=54 if live.len() < 500 => {
+                                    live.push(get(rng.size(), [8, 16, 64][rng.below(3)], rng.below(250) as u8 + 1));
+                                }
+                                55..=64 if !live.is_empty() => {
+                                    let i = rng.below(live.len());
+                                    let b = &mut live[i];
+                                    b.check();
+                                    let size = b.size + rng.below(64);
+                                    if a.region_of(b.p as *mut u8).unwrap().resize_in_place(b.p as *mut u8, layout(b.size, b.align), size) {
+                                        std::ptr::write_bytes(b.p as *mut u8, b.tag, size);
+                                        b.size = size;
+                                    }
+                                }
+                                _ if !live.is_empty() => put_back(live.swap_remove(rng.below(live.len()))),
+                                _ => {}
+                            }
+                        }
+                        txs[(k + 1 + round % 5) % 6].send(live.split_off(live.len() / 2)).unwrap();
+                        domain_wait();
+                        std::thread::yield_now();
+                        domain_wait_done();
+                        for b in live { put_back(b); }
+                        for (i, b) in rx.try_iter().flatten().enumerate() {
+                            if i % 2 == 0 { put_back(b) } else { put_back_outside(a, b) }
+                        }
+                    }
+                    rx
+                })
+            }).collect();
+            let rxs: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            for b in rxs.iter().flat_map(|rx| rx.try_iter()).flatten() { unsafe { put_back_outside(&a, b) } }
+        });
+        a.trim();
+        assert_eq!((a.stats(), a.census()), ((0, 0, 0), [0; 11]));
+    }
+
+    /// What other threads free into a waiting owner's current sub-chunk is settled by the monitor,
+    /// and one that sat through an epoch gives its empty granules back; the owner goes on in it.
+    #[test]
+    fn the_monitor_settles_a_waiting_owners_sub_chunk() {
+        let a = heap(true);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Block>>();
+        std::thread::scope(|s| {
+            // (dropped here by a failed assert: that ends the thread's wait, and the scope's)
+            let (a, go) = (&*a, go);
+            s.spawn(move || unsafe {
+                let _in = inside(a);
+                // 224-byte slots, all in one sub-chunk; the first stays
+                let mut blocks: Vec<Block> = (0..500).map(|_| get(200, 8, 5)).collect();
+                let rest = blocks.split_off(1);
+                a.densify(0);
+                domain_wait();
+                tx.send(rest).unwrap();
+                let _ = wait.recv();
+                domain_wait_done();
+                blocks.extend((0..500).map(|_| get(200, 8, 6)));
+                for b in blocks { put_back(b); }
+            });
+            let blocks = rx.recv().unwrap();
+            let full = resident(a);
+            for b in blocks { unsafe { put_back_outside(a, b) } }
+            assert_eq!(a.states()[27], 499 * 224, "the frees wait on the owner's remote list");
+            a.densify(0);
+            let c = a.states();
+            assert_eq!((c[0], c[2], c[24], c[27]), (1, 224, 0, 0), "settled: one live slot, no empty granule kept");
+            assert!(resident(a) + (64 << 10) <= full, "the empty granules went back: {full} -> {}", resident(a));
+            go.send(()).unwrap();
+        });
+        assert_eq!(a.requested_bytes(), 0);
+    }
+
+    /// A waiting owner's sub-chunk that is half live, so not sparse, gives its empty granules back
+    /// once it sat through a whole epoch unchanged, not at the monitor's first pass.
+    #[test]
+    fn an_idle_epoch_takes_the_empty_granules_of_a_half_live_sub_chunk() {
+        const LIVE: usize = SUB_CHUNK / 2;
+        let a = heap(true);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            // (dropped here by a failed assert, as above)
+            let (a, go) = (&*a, go);
+            s.spawn(move || unsafe {
+                let _in = inside(a);
+                // one sub-chunk full of 1 KB slots; its upper half is freed
+                let mut blocks: Vec<Block> = (0..SUB_CHUNK / 1024).map(|_| get(1024, 8, 5)).collect();
+                for b in blocks.split_off(LIVE / 1024) { put_back(b); }
+                domain_wait();
+                tx.send(()).unwrap();
+                let _ = wait.recv();
+                domain_wait_done();
+                blocks.extend((0..LIVE / 1024).map(|_| get(1024, 8, 6)));
+                for b in blocks { put_back(b); }
+            });
+            rx.recv().unwrap();
+            for pass in 0..2 {
+                let c = a.states();
+                assert_eq!((c[0], c[2], c[3], c[24]), (1, LIVE, SUB_CHUNK, SUB_CHUNK - LIVE), "kept until an epoch passed (pass {pass})");
+                a.densify(0);
+            }
+            let c = a.states();
+            assert_eq!((c[0], c[2], c[3], c[24]), (1, LIVE, LIVE, 0), "an idle epoch gives the empty half back");
+            go.send(()).unwrap();
+        });
+        assert_eq!(a.requested_bytes(), 0);
+    }
+
+    /// A running owner gives a sparse current sub-chunk's empty granules back once per epoch, and a
+    /// detached one gives them back as it is freed, with no trim.
+    #[test]
+    fn sparse_sub_chunks_give_their_granules_back() {
+        let a = heap(true);
+        let _in = inside(&a);
+        unsafe {
+            // ten sub-chunks of 1 KB slots: nine full and left behind, the tenth this thread's
+            let blocks: Vec<Block> = (0..1280).map(|i| get(1024, 8, (i % 250) as u8 + 1)).collect();
+            a.densify(0);
+            let full = resident(&a);
+            let (keep, free): (Vec<_>, Vec<_>) = blocks.into_iter().enumerate().partition(|(i, _)| i % 128 == 0);
+            for (_, b) in free { put_back(b); }
+            let (left, c) = (resident(&a), a.states());
+            assert!(left * 4 <= full, "a survivor keeps a granule or two of its sub-chunk: {full} -> {left}");
+            // (the sum hides an untrimmed tenth. Its trim came with 16 blocks live, in two granules)
+            assert_eq!(c[0], 1);
+            assert!(c[3] <= 2 * SUB_GRANULE, "the running owner's sub-chunk gave its empty granules back: {} resident", c[3]);
+            for (_, b) in keep { put_back(b); }
+        }
+        assert_eq!(a.requested_bytes(), 0);
+    }
+
+    /// A small block of a heap whose region is full comes from a new region.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_region_grows_for_a_small_block() {
+        let a = heap(true);
+        let (base, size) = a.range();
+        let large = layout(size / 64, 8);
+        let _in = inside(&a);
+        unsafe {
+            // (never touched: no memory is used)
+            let run: Vec<*mut u8> = (0..64).map(|_| domain_alloc(large, no_heap)).collect();
+            assert!(run.iter().all(|&p| (p as usize).wrapping_sub(base) < size));
+            let b = get(100, 8, 3);
+            assert!(b.p.wrapping_sub(base) >= size && a.regions().count() == 2);
+            put_back(b);
+            for p in run { domain_free(p, large, not_ours); }
+        }
+        assert_eq!(a.regions().map(|r| r.requested_bytes()).sum::<usize>(), 0);
+    }
+
+    /// RELAX_HEAP_CHECK sees the blocks of sub-chunks (the check is read once per process: a child).
+    #[test]
+    fn the_heap_check_covers_sub_chunks() {
+        const MODE: &str = "RELAX_SUB_HEAP_CHECK_CHILD";
+        if let Ok(mode) = std::env::var(MODE) {
+            assert!(compiler::heap_check_on());
+            let a = heap(true);
+            let _in = inside(&a);
+            unsafe {
+                let blocks: Vec<Block> = (0..3000).map(|i| get(1 + i % 4096, 8, 9)).collect();
+                let b = blocks[7];
+                for b in blocks { put_back(b); }
+                assert_eq!(a.requested_bytes(), 0);
+                println!("sub heap check: clean");
+                if mode == "double" {
+                    let _stay = get(b.size, 8, 1);
+                    let twice = get(b.size, 8, 1);
+                    put_back(twice);
+                    domain_free(twice.p as *mut u8, layout(twice.size, 8), not_ours);
+                }
+            }
+            return;
+        }
+        for mode in ["clean", "double"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "zone_alloc::routing_tests::domain_subs::the_heap_check_covers_sub_chunks", "--nocapture", "--test-threads=1"])
+                .env("RELAX_HEAP_CHECK", "1")
+                .env(MODE, mode)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(text.contains("sub heap check: clean"), "{mode}: {text}");
+            assert_eq!(out.status.success(), mode == "clean", "{mode}: {text}");
+            assert_eq!(text.contains("free of a block that is not live"), mode == "double", "{mode}: {text}");
+        }
+    }
+}

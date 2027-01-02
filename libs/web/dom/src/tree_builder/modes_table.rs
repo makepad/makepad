@@ -633,7 +633,7 @@ impl HtmlParser {
     /// point other than the synthetic `<html>` root of a foreign-context
     /// fragment parse (WHATWG HTML §13.2.6.5).
     fn can_break_out_of_foreign(&self, d: &Dom) -> bool {
-        let foreign_context = self.context.and_then(|c| d.element_data(c)).is_some_and(|e| e.ns != Html);
+        if !self.fixed_namespace { return true; }
         for (idx, &n) in self.open.iter().enumerate().rev() {
             let Some(e) = d.element_data(n) else {
                 continue;
@@ -642,7 +642,7 @@ impl HtmlParser {
                 return true;
             }
             if e.ns == Html {
-                return !(foreign_context && idx == 0);
+                return idx != 0;
             }
         }
         false
@@ -658,7 +658,7 @@ impl HtmlParser {
             }
             Token::Comment(c) => self.insert_comment(d, &c),
             Token::Doctype(_) | Token::Eof => {}
-            Token::StartTag(tag) => {
+            Token::StartTag(mut tag) => {
                 if is_foreign_breakout(&tag) && self.can_break_out_of_foreign(d) {
                     self.leave_foreign_content(d);
                     return self.html_step(d, self.mode, Token::StartTag(tag));
@@ -669,6 +669,7 @@ impl HtmlParser {
                     .map_or(Html, |e| e.ns);
                 let el = self.insert_element(d, &tag, ns);
                 let is_svg_script = ns == Svg && tag.name == "script";
+                self.tkz.recycle(&mut tag);
                 if is_svg_script {
                     d.set_script_flags(el, true, self.context.is_some());
                 }

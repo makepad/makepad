@@ -539,17 +539,17 @@ pub enum PopupMenuPlace {
 }
 
 impl PopupMenuPlace {
-    /// The room under and over the anchor in a pass of `pass`.
-    fn rooms(anchor: Rect, pass: Vec2d) -> (f64, f64) {
-        let below = pass.y - MENU_MARGIN - (anchor.pos.y + anchor.size.y);
-        let above = anchor.pos.y - MENU_MARGIN;
+    /// The room under and over the anchor in a pass that shows `pass`.
+    fn rooms(anchor: Rect, pass: Rect) -> (f64, f64) {
+        let below = pass.pos.y + pass.size.y - MENU_MARGIN - (anchor.pos.y + anchor.size.y);
+        let above = anchor.pos.y - pass.pos.y - MENU_MARGIN;
         (below, above)
     }
 
-    /// The tallest the menu may be in a pass of `pass`.
-    fn room(self, pass: Vec2d) -> f64 {
+    /// The tallest the menu may be in a pass that shows `pass`.
+    fn room(self, pass: Rect) -> f64 {
         match self {
-            PopupMenuPlace::OnItem => pass.y - MENU_MARGIN * 2.0,
+            PopupMenuPlace::OnItem => pass.size.y - MENU_MARGIN * 2.0,
             PopupMenuPlace::Below { anchor } => {
                 let (below, above) = Self::rooms(anchor, pass);
                 below.max(above)
@@ -561,7 +561,7 @@ impl PopupMenuPlace {
     /// Where a menu of `height` wants its top, given `want`, the top its
     /// owner asked for: a menu hung below whose rows do not fit there goes
     /// over the control instead when there is more room above.
-    fn top(self, want: f64, height: f64, pass: Vec2d) -> f64 {
+    fn top(self, want: f64, height: f64, pass: Rect) -> f64 {
         match self {
             PopupMenuPlace::OnItem => want,
             PopupMenuPlace::Below { anchor } => {
@@ -768,8 +768,8 @@ impl PopupMenu {
         self.semantic_token = cx.a11y.on.then(|| cx.a11y.begin_node(self.uid.0, list));
         self.draw_list.begin_popup_overlay(cx);
 
-        let size = cx.current_pass_size();
-        cx.begin_root_turtle(size, Layout::flow_down());
+        let pass = cx.current_pass_bounds();
+        cx.begin_root_turtle(pass.size, Layout::flow_down());
 
         self.draw_bg.begin(cx, self.walk, self.layout);
         self.count = 0;
@@ -781,7 +781,7 @@ impl PopupMenu {
         self.place = place;
         self.trigger = trigger;
         self.reveal_rect = None;
-        let mut room = place.room(size);
+        let mut room = place.room(pass);
         if self.max_height > 0.0 {
             room = room.min(self.max_height);
         }
@@ -919,12 +919,12 @@ impl PopupMenu {
         // more room above (its room was the larger of the two, so it fits
         // there), and the span is pulled back inside the pass on both axes.
         let menu = self.draw_bg.area().rect(cx);
-        let pass = cx.current_pass_size();
+        let pass = cx.current_pass_bounds();
         let want = menu.pos + self.trigger.pos + shift;
         let top = self.place.top(want.y, menu.size.y, pass);
         let placed = dvec2(
-            span_inboard(want.x, menu.size.x, MENU_MARGIN, pass.x - MENU_MARGIN * 2.0),
-            span_inboard(top, menu.size.y, MENU_MARGIN, pass.y - MENU_MARGIN * 2.0),
+            span_inboard(want.x, menu.size.x, pass.pos.x + MENU_MARGIN, pass.size.x - MENU_MARGIN * 2.0),
+            span_inboard(top, menu.size.y, pass.pos.y + MENU_MARGIN, pass.size.y - MENU_MARGIN * 2.0),
         );
         let shift = shift + (placed - want);
 
@@ -1046,7 +1046,7 @@ impl PopupMenu {
     }
 
     fn select_item_state(&mut self, cx: &mut Cx, which_id: PopupMenuItemId) {
-        for (id, item) in &mut *self.menu_items {
+        for (id, item) in &mut self.menu_items {
             let Some(mut item) = item.borrow_mut::<PopupMenuItem>() else {
                 continue;
             };

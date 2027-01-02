@@ -373,6 +373,70 @@ fn kept_lanes() -> Vec<String> {
 #[cfg(not(feature = "checkout"))]
 fn kept_lanes() -> Vec<String> { Vec::new() }
 
+/// `leases.live` as written last, and the live set it was written from.
+#[derive(Default)]
+struct SavedLive {
+    text: String,
+    /// None: the live set moved on since, or was not looked at
+    stamp: Option<super::sched::LiveStamp>,
+}
+
+impl SavedLive {
+    /// `s`'s live set, when its text may differ from the file's.
+    fn changed(&self, s: &Sched) -> Option<SavedLive> {
+        if self.stamp.as_ref().is_some_and(|t| s.unchanged_since(t)) { return None; }
+        Some(SavedLive { text: s.live_text(), stamp: Some(s.live_stamp()) })
+    }
+
+    /// Takes `next` once the file holds its text.
+    fn write(&mut self, home: &Path, next: SavedLive) -> Result<(), String> {
+        if self.text != next.text { crate::state::durable_write(&home.join("leases.live"), next.text.as_bytes())?; }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// What the scheduler reads of the workflow state, taken anew only when a commit replaced the
+/// document it was read from.
+#[cfg(feature = "checkout")]
+#[derive(Default)]
+struct Pumped {
+    doc: std::sync::Weak<crate::state::Doc>,
+    /// each active session's lease, its last touch, and its box when it is visible
+    used: Vec<(String, u64, Option<String>)>,
+}
+
+#[cfg(feature = "checkout")]
+impl Pumped {
+    /// Hands `s` the sessions, lanes and held branches of `store` (none without one).
+    fn refresh(&mut self, store: Option<&crate::state::Store>, s: &mut Sched) {
+        let mut read = |d: &crate::state::Doc| {
+            (s.interactive_lanes, s.first_lanes) = priority_lanes(d);
+            let active = || d.lives.iter().filter(|x| x.active() && !x.lease.is_empty());
+            s.live_session_ids = active().map(|x| (x.lease.to_string(), x.id.to_string())).collect();
+            s.live_jobs = s.live_session_ids.keys().cloned().collect();
+            // the branches the merge bot holds: a held series keeps its bench box unlent
+            s.held_branches = d.held.iter().map(|(b, _)| b.clone()).collect();
+            s.live_used.clear();
+            self.used = active().map(|x| (x.lease.to_string(), x.touched_ms, x.visible.then(|| x.node.to_string()))).collect();
+        };
+        match store {
+            Some(store) => { store.read_new(&mut self.doc, read); }
+            None => { self.doc = Default::default(); read(&Default::default()); }
+        }
+        // when the live subsystem last saw each session used (its touch, and a visible one's box's
+        // input): a use counts as a call does, so a session kept alive is never parked for RAM
+        // (WORKBOARD's walk, 11-26)
+        for (lease, touched, visible) in &self.used {
+            let used = (*touched).max(visible.as_deref().and_then(|node| s.user_input_ms(node)).unwrap_or(0));
+            match s.live_used.get_mut(lease) {
+                Some(at) => *at = used,
+                None => { s.live_used.insert(lease.clone(), used); }
+            }
+        }
+    }
+}
+
 /// The lanes the scheduler ranks as interactive (live lanes that waited) and first (live lanes the
 /// user put first), each with its active live test sessions' own lease lanes (`live-<id>`): a test
 /// session leases under a lane of its own ([`super::sched::Req::for_lane`]), and read by name alone
@@ -381,15 +445,15 @@ fn kept_lanes() -> Vec<String> { Vec::new() }
 fn priority_lanes(d: &crate::state::Doc) -> (HashSet<String>, HashSet<String>) {
     fn with_live_tests(mut lanes: HashSet<String>, lives: &[crate::state::Live]) -> HashSet<String> {
         // Match against the original lane names before adding the sessions' lease lanes.
-        let tests: Vec<_> = lives.iter().filter(|x| x.active() && x.test && lanes.contains(&x.lane))
+        let tests: Vec<_> = lives.iter().filter(|x| x.active() && x.test && lanes.contains(x.lane.as_str()))
             .map(|x| format!("live-{}", x.id)).collect();
         lanes.extend(tests);
         lanes
     }
 
     let live = d.lanes.iter().filter(|l| l.state == "live");
-    let waited = live.clone().filter(|l| l.waited).map(|l| l.name.clone()).collect();
-    let first = live.filter(|l| l.first).map(|l| l.name.clone()).collect();
+    let waited = live.clone().filter(|l| l.waited).map(|l| l.name.to_string()).collect();
+    let first = live.filter(|l| l.first).map(|l| l.name.to_string()).collect();
     (with_live_tests(waited, &d.lives), with_live_tests(first, &d.lives))
 }
 
@@ -560,7 +624,10 @@ pub struct LeaseMaster {
     /// for its grant wakes on it instead of polling
     changes: (Mutex<u64>, std::sync::Condvar),
     /// the last text written to `leases.live` ([`Self::persist`])
-    saved: Mutex<String>,
+    saved: Mutex<SavedLive>,
+    /// what [`Self::pump`] read of the workflow state last
+    #[cfg(feature = "checkout")]
+    pumped: Mutex<Pumped>,
     /// (node, call) of the beat and caps calls in flight: a hub that stops answering holds only
     /// its own call (a node out of memory on 2026-11-02 held one loop over all nodes, and every
     /// node ended its leases after 60 s without a beat)
@@ -724,7 +791,7 @@ fn bind_lane(home: &Path, req: &Req) -> Result<(), String> {
     let path = home.join("lanes.conf");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<(String, String)> = text.lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.trim().to_string()))).collect();
-    match lines.iter_mut().find(|(lane, _)| *lane == req.lane) {
+    match lines.iter_mut().find(|(lane, _)| req.lane == *lane) {
         Some((_, bound)) if bound == dir => return Ok(()),
         Some((_, bound)) if Path::new(bound.as_str()).exists() => {
             return Err(format!(
@@ -733,7 +800,7 @@ fn bind_lane(home: &Path, req: &Req) -> Result<(), String> {
             ));
         }
         Some((_, bound)) => *bound = dir.clone(),
-        None => lines.push((req.lane.clone(), dir.clone())),
+        None => lines.push((req.lane.to_string(), dir.clone())),
     }
     let out: String = lines.iter().map(|(l, d)| format!("{l} {d}\n")).collect();
     let tmp = home.join("lanes.conf.new");
@@ -1202,7 +1269,7 @@ fn queue_stats(home: &Path, index: &Mutex<super::history::TimeIndex>, leases: &[
         if let Some(granted) = l.granted_ms.filter(|g| *g >= since && *g <= now && l.asked_ms <= *g) {
             let chain = if super::sched::runs_place(&l.req) || super::sched::owed_ci(l) { None } else {
                 l.phases.0.iter().find(|s| s.phase == "queued").map(|s| s.start)
-                    .filter(|q| l.asked_ms < *q && *q <= granted).map(|q| (l.req.lane.clone(), l.asked_ms, q))
+                    .filter(|q| l.asked_ms < *q && *q <= granted).map(|q| (l.req.lane.to_string(), l.asked_ms, q))
             };
             let wait = if super::sched::owed_ci(l) { granted - l.asked_ms } else { l.waited_ms(granted) };
             waits.insert(l.id.clone(), (l.cost_class, wait, chain));
@@ -1297,7 +1364,8 @@ impl LeaseMaster {
         // (its answer is the cleanup's receipt, or that it still runs)
         let mut ends_later = Vec::new();
         let mut restored_ids = Vec::new();
-        for line in std::fs::read_to_string(home.join("leases.live")).unwrap_or_default().lines() {
+        let restored_text = std::fs::read_to_string(home.join("leases.live")).unwrap_or_default();
+        for line in restored_text.lines() {
             if let Some(id) = sched.restore(line, now) {
                 restored_ids.push(id);
             }
@@ -1309,7 +1377,7 @@ impl LeaseMaster {
             if sched.get(&id).is_some_and(|l| l.req.master && matches!(l.state, State::Granted | State::Starting)) { restored_own.push(id.clone()); }
             if let Some((node, req)) = sched.cleaning_req(&id) {
                 if let Some(dst) = &req.keep_dir { sched.keep_pending.insert(id.clone(), dst.clone()); }
-                ends_later.push(DeferredEnd { node, lane: req.lane, keep_dir: req.keep_dir.map(PathBuf::from), end_line: format!("lease-end {id} released"), id });
+                ends_later.push(DeferredEnd { node, lane: req.lane.into(), keep_dir: req.keep_dir.map(PathBuf::from), end_line: format!("lease-end {id} released"), id });
             }
         }
         // ended leases whose ledger and costs lines the previous master did not write: written now
@@ -1368,7 +1436,9 @@ impl LeaseMaster {
             cleanups: Mutex::new(HashMap::new()),
             cleaned: std::sync::Condvar::new(),
             changes: (Mutex::new(0), std::sync::Condvar::new()),
-            saved: Mutex::new(String::new()),
+            saved: Mutex::new(SavedLive { text: restored_text, stamp: None }),
+            #[cfg(feature = "checkout")]
+            pumped: Mutex::default(),
             calling: Mutex::new(Default::default()),
             ends_later: Mutex::new(ends_later),
             weighing: Mutex::default(),
@@ -1655,12 +1725,8 @@ impl LeaseMaster {
         // Acquire the writer before taking the scheduler snapshot: a waiting writer can
         // never overwrite a newer snapshot with one captured earlier.
         let mut saved = self.saved.lock().unwrap();
-        let lines = self.sched.lock().unwrap().live_lines();
-        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        if *saved == text { return Ok(()); }
-        crate::state::durable_write(&self.home.join("leases.live"), text.as_bytes())?;
-        *saved = text;
-        Ok(())
+        let Some(next) = saved.changed(&self.sched.lock().unwrap()) else { return Ok(()) };
+        saved.write(&self.home, next)
     }
 
     /// See [`Sched::timed_series`].
@@ -1736,7 +1802,7 @@ impl LeaseMaster {
         let jits = match self.ask1(node, "lease-jits", &format!("lease-jits {id}")) {
             Ok(v) => v,
             Err(e) => {
-                self.event(Sev::Warn, format!("{id} on {node}: could not read JITs for stop capture: {e}"));
+                self.event(Sev::Warn, format!("{id} on {node}: could not read Relax apps for stop capture: {e}"));
                 return;
             }
         };
@@ -1769,9 +1835,7 @@ impl LeaseMaster {
                 return Err((true, e));
             }
             let ended_node = s.stop_by(id, &desc, self.now()).unwrap_or(node);
-            let text: String = s.live_lines().iter().map(|l| format!("{l}\n")).collect();
-            crate::state::durable_write(&self.home.join("leases.live"), text.as_bytes()).map_err(|e| (true, e))?;
-            *saved = text;
+            if let Some(next) = saved.changed(&s) { saved.write(&self.home, next).map_err(|e| (true, e))?; }
             Ok(ended_node)
         })();
         let node = commit.map_err(|(log_err, e)| {
@@ -1921,23 +1985,11 @@ impl LeaseMaster {
         self.refresh_costs();
         let now = self.now();
         #[cfg(feature = "checkout")]
-        let (interactive_lanes, live_session_ids, live_used, first_lanes, held_branches) = crate::orch::ctx().map(|ctx| ctx.store.read(|d| {
-            let (interactive_lanes, first_lanes) = priority_lanes(d);
-            let live_session_ids: HashMap<_, _> = d.lives.iter().filter(|x| x.active() && !x.lease.is_empty()).map(|x| (x.lease.clone(), x.id.clone())).collect();
-            // when the live subsystem last saw each session used (its touch; a visible one's box's
-            // input is added under the scheduler's lock): a use counts as a call does, so a session
-            // kept alive is never parked for RAM (WORKBOARD's walk, 11-26)
-            let live_used: Vec<_> = d.lives.iter().filter(|x| x.active() && !x.lease.is_empty()).map(|x| (x.lease.clone(), x.touched_ms, x.visible.then(|| x.node.clone()))).collect();
-            // the branches the merge bot holds: a held series keeps its bench box unlent
-            let held_branches = d.held.iter().map(|(b, _)| b.clone()).collect();
-            (interactive_lanes, live_session_ids, live_used, first_lanes, held_branches)
-        })).unwrap_or_default();
+        let mut pumped = self.pumped.lock().unwrap();
         let acts = {
             let mut s = self.sched.lock().unwrap();
             #[cfg(feature = "checkout")]
-            { s.interactive_lanes = interactive_lanes; s.live_jobs = live_session_ids.keys().cloned().collect(); s.live_session_ids = live_session_ids; s.first_lanes = first_lanes; s.held_branches = held_branches; }
-            #[cfg(feature = "checkout")]
-            { s.live_used = live_used.into_iter().map(|(lease, touched, visible)| { let input = visible.and_then(|node| s.user_input_ms(&node)).unwrap_or(0); (lease, touched.max(input)) }).collect(); }
+            pumped.refresh(crate::orch::ctx().as_ref().map(|ctx| &*ctx.store), &mut s);
             *SERIES_KEEP.lock().unwrap_or_else(|e| e.into_inner()) = s.series_lanes(now);
             self.note_sleep(&mut s);
             for id in s.holders_gone(&|pid| crate::procinfo::alive(pid)) {
@@ -1945,6 +1997,8 @@ impl LeaseMaster {
             }
             s.tick(now)
         };
+        #[cfg(feature = "checkout")]
+        drop(pumped);
         if let Err(e) = self.persist() {
             self.sched.lock().unwrap().retry_actions(acts);
             self.event(Sev::Err, e);
@@ -2102,14 +2156,14 @@ impl LeaseMaster {
             Ok(v) => v.get("pids").and_then(|p| p.as_arr()).map(|a| a.iter().filter_map(super::num).map(|n| n as u64).collect()).unwrap_or_default(),
             // an older hub without the verb, or the lease gone meanwhile
             Err(e) => {
-                self.event(Sev::Info, format!("{id} on {node} stalled: no JIT capture ({e})"));
-                detail.push(format!("no JIT capture ({e})"));
+                self.event(Sev::Info, format!("{id} on {node} stalled: no Relax capture ({e})"));
+                detail.push(format!("no Relax capture ({e})"));
                 return (note, detail, false);
             }
         };
         if pids.is_empty() {
-            self.event(Sev::Info, format!("{id} on {node} stalled ({why}): no JIT runs under it, nothing to capture"));
-            detail.push("no JIT runs under it".into());
+            self.event(Sev::Info, format!("{id} on {node} stalled ({why}): no Relax app runs under it, nothing to capture"));
+            detail.push("no Relax app runs under it".into());
             return (note, detail, false);
         }
         let ask = format!("{{\"cmd\":\"capture\",\"why\":{}}}", makepad_remote::json_str(&format!("devhub: {why}")));
@@ -2122,27 +2176,27 @@ impl LeaseMaster {
             let stacks = self.keep_stacks(id, node, pid, why, answer.as_ref().map_or("none", |(_, path)| path.as_str()));
             match answer {
                 Ok((cause, path)) => {
-                    self.event(Sev::Err, format!("{id} on {node} stalled ({why}): JIT {pid}: {cause} ({node}:{path}{stacks})"));
-                    note.push(format!("JIT {pid}'s capture {node}:{path}"));
+                    self.event(Sev::Err, format!("{id} on {node} stalled ({why}): Relax app {pid}: {cause} ({node}:{path}{stacks})"));
+                    note.push(format!("Relax app {pid}'s capture {node}:{path}"));
                     let flight = path.strip_suffix(".txt").map_or(String::new(), |p| format!(", flight {node}:{p}.mkpf"));
-                    detail.push(format!("JIT {pid}: {cause} (capture {node}:{path}{flight})"));
+                    detail.push(format!("Relax app {pid}: {cause} (capture {node}:{path}{flight})"));
                     if (cause.starts_with("compile error: ") || cause.starts_with("parked panic: ")) && self.sched.lock().unwrap().end_parked(id, &cause, self.now()) {
                         return (note, detail, true);
                     }
                 }
                 Err(e) if e.contains("unknown command") => {
-                    detail.push(format!("JIT {pid}: older JIT without capture"));
-                    self.event(Sev::Info, format!("{id} on {node} stalled: JIT {pid} has no capture yet (an older JIT build{stacks})"));
+                    detail.push(format!("Relax app {pid}: older Relax build without capture"));
+                    self.event(Sev::Info, format!("{id} on {node} stalled: Relax app {pid} has no capture yet (an older Relax build{stacks})"));
                 }
                 // its hub just answered for the lease (its JITs above): a timeout is the JIT's
                 // own silence, though the ask says "link lost" (read as the LAN's, 11-17)
                 Err(e) if e.contains("timed out") => {
-                    detail.push(format!("JIT {pid}: did not answer capture ({e})"));
-                    self.event(Sev::Warn, format!("{id} on {node} stalled: JIT {pid} did not answer its capture ({e}); {node}'s hub answered for the lease, so the JIT, not the network{stacks}"));
+                    detail.push(format!("Relax app {pid}: did not answer capture ({e})"));
+                    self.event(Sev::Warn, format!("{id} on {node} stalled: Relax app {pid} did not answer its capture ({e}); {node}'s hub answered for the lease, so Relax, not the network{stacks}"));
                 }
                 Err(e) => {
-                    detail.push(format!("JIT {pid}: capture failed ({e})"));
-                    self.event(Sev::Warn, format!("{id} on {node} stalled: JIT {pid}'s capture failed: {e}{stacks}"));
+                    detail.push(format!("Relax app {pid}: capture failed ({e})"));
+                    self.event(Sev::Warn, format!("{id} on {node} stalled: Relax app {pid}'s capture failed: {e}{stacks}"));
                 }
             }
         }
@@ -2162,21 +2216,21 @@ impl LeaseMaster {
     fn record_memory_on(&self, id: &str, node: &str, why: &str) -> String {
         let pids: Vec<u64> = match self.ask1(node, "lease-jits", &format!("lease-jits {id}")) {
             Ok(v) => v.get("pids").and_then(|p| p.as_arr()).map(|a| a.iter().filter_map(super::num).map(|n| n as u64).collect()).unwrap_or_default(),
-            Err(e) => return format!("its memory was not recorded: its JITs were not read ({e})"),
+            Err(e) => return format!("its memory was not recorded: its Relax apps were not read ({e})"),
         };
         if pids.is_empty() {
-            return "its memory was not recorded: no JIT runs under it".to_string();
+            return "its memory was not recorded: no Relax app runs under it".to_string();
         }
         let mut text = String::new();
         for pid in pids {
             for (what, cmd) in [("its memory over time (mem timeline)", r#"{"cmd":"mem timeline"}"#), ("where its memory is (memory)", r#"{"cmd":"memory"}"#)] {
                 let got = (self.ask)(&format!("{node}:{pid}"), "cmd", cmd).map(|lines| lines.join("\n")).unwrap_or_else(|e| format!("(it did not come: {e})"));
-                text.push_str(&format!("== JIT {pid} on {node}: {what}, when it {why}\n{got}\n"));
+                text.push_str(&format!("== Relax app {pid} on {node}: {what}, when it {why}\n{got}\n"));
             }
         }
         let path = self.home.join("lease-logs").join(format!("{id}.memory.log"));
         match std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, text)) {
-            Ok(()) => format!("its JITs' memory over time and where it is, recorded while it lives: {}", path.display()),
+            Ok(()) => format!("its Relax apps' memory over time and where it is, recorded while it lives: {}", path.display()),
             Err(e) => format!("its memory was not recorded: {e}"),
         }
     }
@@ -2186,8 +2240,10 @@ impl LeaseMaster {
     /// on its box and only its newest 40 do, and a CI lease hung for 43 min kept only its test
     /// output (L487376, 11-06). Its note for the stall's line: where they are, or why not.
     fn keep_stacks(&self, id: &str, node: &str, pid: u64, why: &str, capture: &str) -> String {
-        let head = format!("== JIT {pid} on {node}: every thread's stack");
-        if std::fs::read_to_string(self.lease_log(id)).is_ok_and(|t| t.contains(&head)) {
+        let head = format!("== Relax app {pid} on {node}: every thread's stack");
+        // (an older hub's log heads them "JIT")
+        let old = format!("== JIT {pid} on {node}: every thread's stack");
+        if std::fs::read_to_string(self.lease_log(id)).is_ok_and(|t| t.contains(&head) || t.contains(&old)) {
             return String::new();
         }
         let ask = |cmd: &str| (self.ask)(&format!("{node}:{pid}"), "cmd", cmd);
@@ -2203,7 +2259,7 @@ impl LeaseMaster {
                 text.push_str(&format!("{}\n", lines.join("\n")));
                 for (what, cmd) in [("where it waits (why-hung)", r#"{"cmd":"why-hung"}"#), ("its threads", r#"{"cmd":"threads"}"#), ("its tier log (why-tier stuck)", r#"{"cmd":"why-tier stuck","n":"20"}"#)] {
                     let got = ask(cmd).map(|lines| lines.join("\n")).unwrap_or_else(|e| format!("(it did not come: {e})"));
-                    text.push_str(&format!("== JIT {pid} on {node}: {what}\n{got}\n"));
+                    text.push_str(&format!("== Relax app {pid} on {node}: {what}\n{got}\n"));
                 }
             }
             Err(e) => text.push_str(&format!("(its stacks did not come: {e})\n")),
@@ -2511,7 +2567,7 @@ impl LeaseMaster {
             // the box its JIT was to come from went (down until its hub reports in), or evicted it
             // (a new look there): placed again
             Err((Some(from), e)) => {
-                self.sched.lock().unwrap().tree_busy(id, &format!("its JIT's copy from {from} failed ({e})"));
+                self.sched.lock().unwrap().tree_busy(id, &format!("its Relax copy from {from} failed ({e})"));
                 if unreachable(&e) { self.sched.lock().unwrap().set_down(&from); } else { self.refresh_node(&from); }
                 self.save_live();
                 self.pump();
@@ -2539,7 +2595,7 @@ impl LeaseMaster {
                     self.event(Sev::Info, format!("{id}: its launch runs at once with the {free:.0} cores free on {node} of its {full:.0} ({in_use:.0} in use beside it, floors of the background tests there included)"));
                 }
                 let secs = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
-                let copy = copied.as_ref().map_or(String::new(), |c| format!(", JIT {} copied from {} ({:.1} MB in {})", c.id, c.from, c.bytes as f64 / 1e6, secs(c.ms)));
+                let copy = copied.as_ref().map_or(String::new(), |c| format!(", Relax build {} copied from {} ({:.1} MB in {})", c.id, c.from, c.bytes as f64 / 1e6, secs(c.ms)));
                 self.event(Sev::Info, format!("lease_latency: {} of {} on {node}: {}setup {} (ship {}{copy})", l.tag(), l.req.lane, wait.map_or(String::new(), |w| format!("release->grant {}, ", secs(w))), secs(setup), secs(ship)));
             }
             // the box's hub is not there (restarting for its update): placed again, not failed
@@ -2563,6 +2619,8 @@ impl LeaseMaster {
                 self.sched.lock().unwrap().tree_busy(id, &e);
                 self.refresh_node(node);
             }
+            // no room there this moment (its free RAM, its VM pool)
+            Err(e) if e.contains(&format!("lease-start {id}: {}", super::runner::BUSY)) => self.sched.lock().unwrap().start_busy(id, &e),
             // any other refusal: the lease never ran there, so it is placed again on another box
             // and ends denied naming the refusals once none is left; ended `failed`, a lock a
             // killed hub left in one box's tree read as a red check of the crates (11-13)
@@ -2580,7 +2638,7 @@ impl LeaseMaster {
     fn copy_jit(&self, l: &Lease, node: &str) -> Result<Option<JitCopy>, (String, String)> {
         let Some(from) = self.sched.lock().unwrap().jit_source(node, l).cloned() else { return Ok(None) };
         let id = l.req.loader.clone().unwrap_or_default();
-        let turn = self.copying.lock().unwrap().entry((node.to_string(), id.clone())).or_default().clone();
+        let turn = self.copying.lock().unwrap().entry((node.to_string(), id.to_string())).or_default().clone();
         let _turn = turn.lock().unwrap();
         let t = std::time::Instant::now();
         let mut off = 0u64;
@@ -2588,11 +2646,11 @@ impl LeaseMaster {
             let chunk = self.ask1(&from, "jit-read", &format!("jit-read {id} {off}")).map_err(|e| (from.clone(), e))?;
             let n = |k: &str| chunk.get(k).and_then(super::num).map_or(0, |n| n as u64);
             let (end, size) = (n("off"), n("size"));
-            if end <= off { return Err((from.clone(), format!("{from} jit-read: JIT {id} ends at {off} of its {size} bytes"))); }
+            if end <= off { return Err((from.clone(), format!("{from} jit-read: Relax build {id} ends at {off} of its {size} bytes"))); }
             let data = chunk.get("data").and_then(|d| d.as_str()).unwrap_or("");
             let put = self.ask1(node, "jit-put", &format!("jit-put {id} {off} {size} {data}")).map_err(|e| (node.to_string(), e))?;
             if put.get("held").is_some() { return Ok(None); }
-            if put.get("kept").is_some() { return Ok(Some(JitCopy { id, from, bytes: size, ms: t.elapsed().as_millis() as u64 })); }
+            if put.get("kept").is_some() { return Ok(Some(JitCopy { id: id.into(), from, bytes: size, ms: t.elapsed().as_millis() as u64 })); }
             off = end;
         }
     }
@@ -2778,7 +2836,7 @@ impl LeaseMaster {
                 } else {
                     self.sched.lock().unwrap().cleanup_failed(node, id);
                     deferred = Some(DeferredEnd {
-                        node: node.into(), id: id.into(), lane: l.req.lane.clone(), end_line,
+                        node: node.into(), id: id.into(), lane: l.req.lane.to_string(), end_line,
                         keep_dir: match &keep_guard.outcome { Some(KeepOutcome::Deferred { dst, .. }) => Some(dst.into()), _ => None },
                     });
                 }
@@ -2867,7 +2925,7 @@ impl LeaseMaster {
             if noise_box.is_some() { l.noise = noise_box; }
             l.phases.push("report", report_start, reported);
             l.reported_ms = Some(reported);
-            if l.req.class.is_empty() { l.req.class = run_class; }
+            if l.req.class.is_empty() { l.req.class = run_class.into(); }
             // (a hub build's measure is its hub's, from its restart answer: [`Self::ledger_hub_build`])
             if !cost_recorded && !l.req.hub_build() { self.ended_cost(&l, how, "", None); }
             let path = self.home.join("leases.jsonl");
@@ -3321,7 +3379,7 @@ impl LeaseMaster {
         // [`DETACHED_MS`] was said detached a second after each restart (11-13).
         let (now, agents) = (self.now(), self.view().into_iter().filter_map(|l| l.req.agent).collect::<Vec<_>>());
         let mut seen = self.agents_seen.lock().unwrap();
-        for agent in agents { seen.entry(agent).or_insert(now); }
+        for agent in agents { seen.entry(agent.into()).or_insert(now); }
         drop(seen);
         let m = self.clone();
         let _ = std::thread::Builder::new().name("devhub-lease-sched".into()).spawn(move || loop {
@@ -3565,7 +3623,7 @@ impl LeaseMaster {
             if probe {
                 let jit = super::sched::dur(jit).replace(' ', "");
                 let cargo = super::sched::dur(cargo).replace(' ', "");
-                return (true, format!("the JIT (a probe: every {ROUTE_PROBE_EVERY}th run of a cargo-routed class runs on the JIT to keep its measure current; cargo {cargo}, JIT {jit})"));
+                return (true, format!("Relax (a probe: every {ROUTE_PROBE_EVERY}th run of a cargo-routed class runs on Relax to keep its measure current; cargo {cargo}, Relax {jit})"));
             }
         }
         route
@@ -3620,11 +3678,7 @@ impl LeaseMaster {
     fn durable_state_line(&self, id: &str) -> Result<Option<String>, String> {
         let mut saved = self.saved.lock().unwrap();
         let s = self.sched.lock().unwrap();
-        let text: String = s.live_lines().iter().map(|l| format!("{l}\n")).collect();
-        if *saved != text {
-            crate::state::durable_write(&self.home.join("leases.live"), text.as_bytes())?;
-            *saved = text;
-        }
+        if let Some(next) = saved.changed(&s) { saved.write(&self.home, next)?; }
         Ok(s.get(id).map(|l| l.state_line(self.now(), &l.node.as_deref().map(|n| s.addr(n)).unwrap_or_default())))
     }
 
@@ -3639,7 +3693,7 @@ impl LeaseMaster {
                     let compilers = self.sched.lock().unwrap().jit_compilers();
                     match super::loaders::commit_ids(Path::new(repo_dir), &pin.makepad, &compilers) {
                         Ok(ids) => req.hint = ids,
-                        Err(e) => self.event(Sev::Info, format!("lane {}: JIT placement hint: {e}", req.lane)),
+                        Err(e) => self.event(Sev::Info, format!("lane {}: Relax placement hint: {e}", req.lane)),
                     }
                 }
             }
@@ -3648,7 +3702,7 @@ impl LeaseMaster {
                     let compilers = self.sched.lock().unwrap().jit_compilers();
                     match super::loaders::commit_ids(Path::new(repo_dir), &pin.makepad, &compilers) {
                         Ok(ids) => req.tree_jit = ids,
-                        Err(e) => self.event(Sev::Info, format!("lane {}: tree JIT keys: {e}", req.lane)),
+                        Err(e) => self.event(Sev::Info, format!("lane {}: tree Relax keys: {e}", req.lane)),
                     }
                 }
             }
@@ -3797,7 +3851,7 @@ impl LeaseMaster {
                 }
             }) {
                 Ok(req) => {
-                    if let Some(agent) = &req.agent { self.agents_seen.lock().unwrap().insert(agent.clone(), now); }
+                    if let Some(agent) = &req.agent { self.agents_seen.lock().unwrap().insert(agent.to_string(), now); }
                     let (req, moved) = beside(req);
                     for l in moved { self.event(Sev::Info, format!("lease ask (lane {}): {l}", req.lane)); }
                     let req = self.with_hint(req);
@@ -3807,7 +3861,7 @@ impl LeaseMaster {
                         let res = s.request_durable(req, self.now(), |lines| {
                             let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
                             crate::state::durable_write(&self.home.join("leases.live"), text.as_bytes())?;
-                            *saved = text;
+                            *saved = SavedLive { text, stamp: None };
                             Ok(())
                         });
                         res.map(|id| {
@@ -3934,7 +3988,7 @@ impl LeaseMaster {
             "jit" => match line.split_whitespace().collect::<Vec<_>>().as_slice() {
                 ["misses", ..] => match crate::jit_misses::serve(&self.home, line, now, &|action, value| {
                     let id = value.get("id").and_then(makepad_strict_json::Value::as_str).unwrap_or("");
-                    let line = if action == "closed" { format!("JIT miss {id} closed; the next devhub test tries the JIT again") } else if action == "retried" { format!("JIT miss {id} retried: the JIT changed since it last failed there; the next devhub test runs the JIT") } else { crate::jit_misses::notice(value) };
+                    let line = if action == "closed" { format!("Relax miss {id} closed; the next devhub test tries Relax again") } else if action == "retried" { format!("Relax miss {id} retried: Relax changed since it last failed there; the next devhub test runs Relax") } else { crate::jit_misses::notice(value) };
                     (self.publish)(hub_record(&self.machine, "", 0, "jit_miss", if matches!(action, "closed" | "retried") { Sev::Info } else { Sev::Warn }, line, value.to_json()));
                 }) {
                     Ok(v) => out.push(v),
@@ -4381,7 +4435,7 @@ mod tests {
         m.refresh(&[("box-a".to_string(), "192.0.2.89:8797".to_string()), ("box-b".to_string(), "192.0.2.90:8797".to_string())]);
         let ask = |lane: &str, agent: Option<&str>| {
             let mut r = Req::new(lane, Kind::Test);
-            (r.est_min, r.agent, r.node) = (Some(2.0), agent.map(str::to_string), Some(if agent.is_some() { "box-a" } else { "box-b" }.to_string()));
+            (r.est_min, r.agent, r.node) = (Some(2.0), agent.map(Into::into), Some(if agent.is_some() { "box-a" } else { "box-b" }.to_string()));
             serve(&m, "lease", &r.to_json())
         };
         assert!(ask("waits", Some("AGENT-W")).contains("\"state\":\"granted\""));
@@ -4421,7 +4475,7 @@ mod tests {
             let mut req = Req::new(lane, kind);
             req.src = super::super::Src::Overlay;
             req.rev = Some(format!("work@{}", "a".repeat(40)));
-            req.agent = Some(agent.to_string());
+            req.agent = Some(agent.into());
             req.node = Some(node.to_string());
             req.cores = Some(1.0);
             req.ram_gb = Some(1.0);
@@ -4429,7 +4483,7 @@ mod tests {
             req.live = lane == "live-a";
             // its client holds it, alive (this test): the agent waits on it
             if agent == "AGENT-C" { req.holder = Some(std::process::id()); }
-            if agent == "AGENT-H" { req.master = true; req.class = super::super::sched::HUB_BUILD.to_string(); }
+            if agent == "AGENT-H" { req.master = true; req.class = super::super::sched::HUB_BUILD.into(); }
             let answer = serve(&m, "lease", &req.to_json());
             assert!(answer.contains("\"state\":\"granted\""), "{lane}: {answer}");
         }
@@ -4708,6 +4762,8 @@ mod tests {
         cpu: Mutex<Option<f64>>,
         /// this box refuses a gui lease's start: its display went
         no_gui: Mutex<String>,
+        /// this box has no room for a start this moment
+        full: Mutex<String>,
         /// an apply runs there: its caps say so (`seen`), and a timed start is refused
         apply: std::sync::atomic::AtomicBool,
         apply_seen: std::sync::atomic::AtomicBool,
@@ -4785,7 +4841,7 @@ mod tests {
                 let end = (off + (256 << 10)).min(bytes.len());
                 return Ok(vec![format!("{{\"data\":\"{}\",\"eof\":{}}}", makepad_network::digest::base64_encode(&bytes[off..end]), end == bytes.len())]);
             }
-            let caps = super::super::Caps { features: super::super::FEATURES.iter().map(|f| f.to_string()).collect(), node: node.into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true, display: Some("wm:makepad-wm-0".into()), ..Default::default() };
+            let caps = super::super::Caps { features: super::super::FEATURES.iter().map(|&f| f.into()).collect(), node: node.into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true, display: Some("wm:makepad-wm-0".into()), ..Default::default() };
             Ok(vec![match service {
                 "caps" => {
                     let applying = self.apply.load(Ordering::SeqCst);
@@ -4807,6 +4863,7 @@ mod tests {
                 }
                 "policy" => "{\"dev\":\"on\"}".into(),
                 "lease-start" if *self.no_gui.lock().unwrap() == node => "{\"err\":\"lease-start L1: gui=1: caps has no live WM display\"}".to_string(),
+                "lease-start" if *self.full.lock().unwrap() == node => format!("{{\"err\":\"lease-start L1: {}less than 984 MiB available\"}}", super::super::runner::BUSY),
                 "lease-start" if self.apply.load(Ordering::SeqCst) && line.contains("\"kind\":\"timed\"") => {
                     format!("{{\"err\":\"the deployment of {node} moves and builds: {}\"}}", super::super::TIMED_AFTER)
                 }
@@ -5625,6 +5682,8 @@ mod tests {
             let (restarted, _, _, _) = master(&dir);
             assert_eq!(restarted.lease_of_holder(pid, Some(&real4.join("restored"))).as_deref(), Some("L999"));
         }
+        // (each end's thread runs its last pump after `cleaned_up`, which can write into `dir`)
+        while Arc::strong_count(&m) > 1 { std::thread::yield_now(); }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5809,6 +5868,45 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A persist renders the live set only when a part of it was written or a line's time ran
+    /// out, and the file then always holds what a full render says.
+    #[test]
+    fn an_unchanged_live_set_is_not_rendered_again() {
+        let dir = std::env::temp_dir().join(format!("devhub-lease-unchanged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (m, ..) = master(&dir);
+        let ids: Vec<String> = (0..40).map(|i| m.sched.lock().unwrap().request(Req::new(&format!("lane-{i}"), Kind::Build), 1_000)).collect();
+        m.persist().unwrap();
+        let file = || std::fs::read_to_string(dir.join("leases.live")).unwrap();
+        let full = || m.sched.lock().unwrap().live_text();
+        assert_eq!(file(), full());
+        m.sched.lock().unwrap().beat(&ids[3], 2_000);
+        let ((), used) = crate::heap::tests::measured(|| m.persist().unwrap());
+        assert_eq!(used.allocs, 0, "a beat is no change of the live set");
+        assert_eq!(file(), full());
+        m.sched.lock().unwrap().bump(&ids[3]).unwrap();
+        m.persist().unwrap();
+        assert_eq!(file(), full(), "a bump is one");
+        m.sched.lock().unwrap().release(&ids[4], "released", 3_000);
+        m.persist().unwrap();
+        assert_eq!(file(), full(), "and so is an end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lines no lease is restored from leave the file at the first persist, an empty live set's too.
+    #[test]
+    fn a_restart_that_restores_nothing_empties_the_file() {
+        let dir = std::env::temp_dir().join(format!("devhub-lease-stale-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("leases.live"), "no lease\n").unwrap();
+        let (m, ..) = master(&dir);
+        m.persist().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("leases.live")).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn routing_cost_excludes_the_dev_jit_build() {
         let dir = std::env::temp_dir().join(format!("devhub-lease-run-cost-{}", std::process::id()));
@@ -5854,7 +5952,7 @@ mod tests {
             (v.get("jit").and_then(|v| v.as_bool()).expect("stats route names its choice"), v.get("why").and_then(|v| v.as_str()).expect("stats route explains its choice").to_string())
         };
         let (jit, why) = ask("test:recent:lib", false);
-        assert!(jit && why.contains("JIT 40s") && why.contains("cargo 2m16s"), "the last five runs of each side restore the JIT and name both medians: {why}");
+        assert!(jit && why.contains("Relax 40s") && why.contains("cargo 2m16s"), "the last five runs of each side restore Relax and name both medians: {why}");
         for asked in 1..=2 * ROUTE_PROBE_EVERY {
             for class in ["test:probe:lib", "test another lib"] {
                 for _ in 0..=ROUTE_PROBE_EVERY {
@@ -5864,19 +5962,19 @@ mod tests {
                 let (jit, why) = ask(class, false);
                 let probe = asked % ROUTE_PROBE_EVERY == 0;
                 assert_eq!(jit, probe, "only every fifth ask probes; gate checks and other classes never advance its count: {class}, ask {asked}: {why}");
-                assert_eq!(why.contains("a probe: every 5th run"), probe, "a probe explains why it uses the JIT: {class}, ask {asked}: {why}");
-                assert!(why.contains("cargo 1m40s") && why.contains("JIT 3m20s"), "both normal and probe routes name both medians: {why}");
+                assert_eq!(why.contains("a probe: every 5th run"), probe, "a probe explains why it uses Relax: {class}, ask {asked}: {why}");
+                assert!(why.contains("cargo 1m40s") && why.contains("Relax 3m20s"), "both normal and probe routes name both medians: {why}");
             }
         }
-        assert!(ask("test:own:lib", false).0, "a 20% cargo gain leaves an ordinary class on the JIT");
+        assert!(ask("test:own:lib", false).0, "a 20% cargo gain leaves an ordinary class on Relax");
         assert!(!ask("test:own:lib", true).0, "the master's route honors the own-crate default");
         for _ in 0..=ROUTE_PROBE_EVERY {
             let (jit, why) = ask("test:own-unmeasured:lib", true);
             assert!(!jit && why.contains("no cargo measurement yet"), "an own crate with no cargo measure keeps measuring cargo, without probes: {why}");
             let (jit, why) = ask("test:no-measure:lib", true);
-            assert!(jit && why.contains("no JIT measurement yet"), "an own crate with no JIT measure still measures the JIT first: {why}");
+            assert!(jit && why.contains("no Relax measurement yet"), "an own crate with no Relax measure still measures Relax first: {why}");
         }
-        assert!(!dir.join("native.jsonl").exists(), "asking for a route, including a JIT probe, writes no native verdict");
+        assert!(!dir.join("native.jsonl").exists(), "asking for a route, including a Relax probe, writes no native verdict");
         // A restart in the middle of a run keeps its route (11-25): the master restarted between a
         // lane's route ask and its gate check, and the new one, its runs not yet read back from
         // costs.jsonl, judged the cargo route the old one had granted from no measure and refused
@@ -5885,7 +5983,7 @@ mod tests {
         let rec = |class: &str, ms: u64| format!("{{\"class\":\"{class}\",\"kind\":\"test\",\"node\":\"a\",\"wall_ms\":{ms},\"run_ms\":{ms},\"how\":\"released\"}}\n");
         std::fs::write(dir.join("costs.jsonl"), (0..5).flat_map(|_| [rec("test:restarted:lib", 160_000), rec("native:test:restarted:lib", 61_000)]).collect::<String>()).unwrap();
         let (jit, granted) = ask("test:restarted:lib", false);
-        assert!(!jit && granted.contains("cargo 1m01s") && granted.contains("JIT 2m40s"), "a route asked before any pump judges the runs on disk: {granted}");
+        assert!(!jit && granted.contains("cargo 1m01s") && granted.contains("Relax 2m40s"), "a route asked before any pump judges the runs on disk: {granted}");
         let (restarted, ..) = master(&dir);
         assert_eq!(restarted.test_route("test", "test:restarted:lib", false), (false, granted), "the restarted master's gate check, before its first pump, judges the runs the route it checks was granted by");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5973,7 +6071,7 @@ mod tests {
         let (built_on, granted_on) = (hub("box-a"), hub("box-b"));
         // the lane's JIT, built on box-a: a script past two copy chunks
         let id = "0123456789abcdef01234567";
-        let mut text = "#!/bin/sh\necho \"the lane's JIT: $*\"\nexit 0\n".to_string();
+        let mut text = "#!/bin/sh\necho \"the lane's Relax: $*\"\nexit 0\n".to_string();
         text.push_str(&"#".repeat(super::super::jitstore::COPY_CHUNK * 2));
         std::fs::write(dir.join("jit"), text).unwrap();
         Store::new(&built_on.conf().work).keep(id, &dir.join("jit")).unwrap();
@@ -5985,7 +6083,7 @@ mod tests {
             Ok(match service {
                 // box-a is a bench box: it keeps its quiet window for timed work
                 "caps" => vec![super::super::Caps {
-                    features: super::super::FEATURES.iter().map(|f| f.to_string()).collect(), node: node.into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true,
+                    features: super::super::FEATURES.iter().map(|&f| f.into()).collect(), node: node.into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true,
                     role: Some(if node == "box-a" { super::super::Role::Bench } else { super::super::Role::Pool }),
                     jit_store: Some(Arc::new(Snapshot { compiler: "rustc-1".into(), ..Store::new(&x.conf().work).snapshot() })),
                     ..Default::default()
@@ -6019,7 +6117,7 @@ mod tests {
             if exit.is_some() { break; }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!((String::from_utf8_lossy(&out).trim(), exit), ("the lane's JIT: ran on box-b", Some(0.0)));
+        assert_eq!((String::from_utf8_lossy(&out).trim(), exit), ("the lane's Relax: ran on box-b", Some(0.0)));
         let costs = std::fs::read_to_string(dir.join("home/costs.jsonl")).unwrap();
         assert!(costs.contains("{\"class\":\"jit-copy\",\"kind\":\"\",\"node\":\"box-b\",\"from\":\"box-a\""), "{costs}");
         assert!(serve(&m, "release", &lease).contains(&lease));
@@ -6053,7 +6151,7 @@ mod tests {
         clock.store(late, Ordering::SeqCst);
         m.sched.lock().unwrap().beat("L1", late);
         m.refresh(&hosts);
-        assert!(m.owner_word("L1").unwrap().contains("compile error: fixture"), "a lane can edit its parked JIT");
+        assert!(m.owner_word("L1").unwrap().contains("compile error: fixture"), "a lane can edit its parked Relax");
         assert_eq!(m.sched.lock().unwrap().get("L1").unwrap().state, State::Granted);
         assert!(!saved().contains("\"wm_wait\""), "failed note writes must leave delivery outstanding");
         drop(m);
@@ -6072,7 +6170,7 @@ mod tests {
         let (m2, node2, _) = restart();
         assert_eq!(count_captures(&node2), 1);
         let word = m2.owner_word("L1").unwrap();
-        for expected in ["node-a's WM update waits on you", "JIT 42: blocked: main waits", "capture node-a:/c/a.txt",
+        for expected in ["node-a's WM update waits on you", "Relax app 42: blocked: main waits", "capture node-a:/c/a.txt",
             "flight node-a:/c/a.mkpf", "it waits in", "stacks and processes: `devhub job result L1`",
             "end your lease with `devhub release L1`; that frees node-a"] {
             assert!(word.contains(expected), "{word}");
@@ -6128,10 +6226,10 @@ mod tests {
         *node.jits.lock().unwrap() = vec![42];
         let state = |id: &str| m.sched.lock().unwrap().get(id).map(|l| (match &l.state { State::Ended(how) => format!("ended {how}"), x => x.as_str().to_string() }, l.reason.clone())).unwrap();
         m.capture("L1", "node-a", "L1 running 9m against its measured 3m46s");
-        assert_eq!(state("L1").0, "granted", "a JIT that only waits may go on");
+        assert_eq!(state("L1").0, "granted", "a Relax Compiler that only waits may go on");
         *node.capture_cause.lock().unwrap() = "compile error: a.rs:1:2: E0308: mismatched types".into();
         m.capture("L1", "node-a", "L1 running 9m against its measured 3m46s");
-        assert_eq!(state("L1"), ("ended hung".to_string(), "its JIT parked (compile error: a.rs:1:2: E0308: mismatched types): no one edits or resumes a leg devhub runs".to_string()));
+        assert_eq!(state("L1"), ("ended hung".to_string(), "its Relax Compiler parked (compile error: a.rs:1:2: E0308: mismatched types): no one edits or resumes a leg devhub runs".to_string()));
         serve(&m, "lease", &Req::new("lane", Kind::Test).to_json());
         assert_eq!(state("L2").0, "granted", "{:?}", state("L2"));
         m.capture("L2", "node-a", "L2 running 9m against its measured 3m46s");
@@ -6177,23 +6275,27 @@ mod tests {
         m.capture("L1", "node-a", "L1 running 20m against its kind's 5m");
         m.capture("L1", "node-a", "the same stall said again after a master restart");
         let log = std::fs::read_to_string(dir.join("lease-logs/L1.log")).unwrap();
-        assert_eq!(log.matches("== JIT 42 on node-a: every thread's stack").count(), 1, "{log}");
+        assert_eq!(log.matches("== Relax app 42 on node-a: every thread's stack").count(), 1, "{log}");
         assert!(log.contains("its capture node-a:/c/a.txt") && log.contains("futex_wait"), "{log}");
         assert_eq!(node.calls.lock().unwrap().iter().filter(|(n, s, l)| n == "node-a:42" && s == "cmd" && l.contains("\"stacks\"")).count(), 1);
         for (head, cmd) in [("where it waits (why-hung)", "\"why-hung\""), ("its threads", "\"threads\""), ("its tier log (why-tier stuck)", "\"why-tier stuck\"")] {
-            assert_eq!(log.matches(&format!("== JIT 42 on node-a: {head}\n")).count(), 1, "{head} kept once: {log}");
+            assert_eq!(log.matches(&format!("== Relax app 42 on node-a: {head}\n")).count(), 1, "{head} kept once: {log}");
             assert_eq!(node.calls.lock().unwrap().iter().filter(|(n, s, l)| n == "node-a:42" && s == "cmd" && l.contains(cmd)).count(), 1, "{cmd} asked once");
         }
-        assert!(recs.lock().unwrap().iter().any(|r| r.sev == Sev::Err && r.line.contains("JIT 42: blocked: main waits (node-a:/c/a.txt; every thread's stack: devhub job result L1)")));
-        let (_, native) = log.split_once("== JIT 43 on node-a: every thread's stack").expect("native process heading");
+        assert!(recs.lock().unwrap().iter().any(|r| r.sev == Sev::Err && r.line.contains("Relax app 42: blocked: main waits (node-a:/c/a.txt; every thread's stack: devhub job result L1)")));
+        let (_, native) = log.split_once("== Relax app 43 on node-a: every thread's stack").expect("native process heading");
         assert!(native.contains("its threads as the OS sees them)\npid 43\n  1x worker S futex_wait\n"), "{native}");
         {
             let calls = node.calls.lock().unwrap();
             assert_eq!(calls.iter().filter(|(n, s, l)| n == "node-a" && s == "procview" && l == "procview 43").count(), 1);
             let cmds: Vec<_> = calls.iter().filter(|(n, s, _)| n == "node-a:43" && s == "cmd")
                 .map(|(_, _, l)| makepad_strict_json::parse(l.as_bytes()).unwrap().get("cmd").unwrap().as_str().unwrap().to_string()).collect();
-            assert_eq!(cmds, ["capture", "stacks", "capture"], "the native process gets no follow-up JIT commands");
+            assert_eq!(cmds, ["capture", "stacks", "capture"], "the native process gets no follow-up Relax commands");
         }
+        // stacks an older hub kept are not taken again
+        std::fs::write(dir.join("lease-logs/L9.log"), "== JIT 42 on node-a: every thread's stack when it stalled (x); its capture node-a:/c/a.txt\n").unwrap();
+        assert_eq!(m.keep_stacks("L9", "node-a", 42, "stalled", "/c/a.txt"), "");
+        assert_eq!(node.calls.lock().unwrap().iter().filter(|(n, s, l)| n == "node-a:42" && s == "cmd" && l.contains("\"stacks\"")).count(), 1);
         *node.jits.lock().unwrap() = vec![42];
         // a live session far past its class's peak: its JITs' memory over time and where it is,
         // kept beside its lease's log while it lives, the warning naming it (W18087, 11-24)
@@ -6202,10 +6304,10 @@ mod tests {
         let kept = dir.join("lease-logs/L1.memory.log");
         let rec = std::fs::read_to_string(&kept).unwrap();
         for (head, cmd) in [("its memory over time (mem timeline)", r#"{"cmd":"mem timeline"}"#), ("where its memory is (memory)", r#"{"cmd":"memory"}"#)] {
-            assert!(rec.contains(&format!("== JIT 42 on node-a: {head}, when it {why}\n{{\"id\":\"G1\",\"ok\":true}}\n")), "{rec}");
+            assert!(rec.contains(&format!("== Relax app 42 on node-a: {head}, when it {why}\n{{\"id\":\"G1\",\"ok\":true}}\n")), "{rec}");
             assert_eq!(node.calls.lock().unwrap().iter().filter(|(n, s, l)| n == "node-a:42" && s == "cmd" && l == cmd).count(), 1, "{cmd} asked once");
         }
-        let said = format!("L1 build@node-a of gapx: {why}; its JITs' memory over time and where it is, recorded while it lives: {}", kept.display());
+        let said = format!("L1 build@node-a of gapx: {why}; its Relax apps' memory over time and where it is, recorded while it lives: {}", kept.display());
         assert!(recs.lock().unwrap().iter().any(|r| r.sev == Sev::Warn && r.line == said), "the warning names it: {said}");
         *node.end_answer.lock().unwrap() = Some("{\"ended\":\"L1\",\"killed\":[],\"freed_mb\":0,\"recovered\":null,\"leak\":[],\"tail\":\"run 1: still running\\nrunning for over a minute: a::hung\\n\"}".into());
         assert!(serve(&m, "cancel", "L1 by=test").contains("\"kept_tail\":true"));
@@ -6234,7 +6336,7 @@ mod tests {
             assert_eq!(whys(), before + 1, "only the call past its measure is looked at");
             let kept = std::fs::read_to_string(dir.join(format!("lease-logs/{}.log", ids[0]))).unwrap();
             let on = m.sched.lock().unwrap().get(&ids[0]).and_then(|l| l.node.clone()).unwrap();
-            assert!(kept.contains(&format!("== {on}: its processes and last lines when it stalled ({} test@{on} of live-w1 released while its live call ran 1m00s against its class's measured 1m00s)", ids[0])) && kept.contains(&format!("== JIT 42 on {on}: where it waits (why-hung)\n")), "{kept}");
+            assert!(kept.contains(&format!("== {on}: its processes and last lines when it stalled ({} test@{on} of live-w1 released while its live call ran 1m00s against its class's measured 1m00s)", ids[0])) && kept.contains(&format!("== Relax app 42 on {on}: where it waits (why-hung)\n")), "{kept}");
             for id in &ids { assert!(matches!(m.sched.lock().unwrap().get(id).map(|l| l.state.clone()), Some(State::Ended(_))), "{id} ended"); }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -6341,13 +6443,13 @@ mod tests {
             lanes: vec![
                 LaneRec { name: "alpha".into(), state: "live".into(), waited: true, ..Default::default() },
                 LaneRec { name: "beta".into(), state: "live".into(), ..Default::default() },
-            ],
+            ].into(),
             lives: vec![
                 session("W7", "alpha", "running", true),
                 session("W8", "beta", "running", true),
                 session("W9", "alpha", "running", false),
                 session("W10", "alpha", "ended", true),
-            ],
+            ].into(),
             ..Default::default()
         };
         let expected = HashSet::from([String::from("alpha"), String::from("live-W7")]);
@@ -6396,7 +6498,7 @@ mod tests {
         (gate.cores, gate.priority) = (Some(8.0), super::super::Priority::Interactive);
         let answer = serve(&m, "lease", &gate.to_json());
         assert!(answer.contains("\"state\":\"granted\""), "{answer}");
-        let caps = super::super::Caps { features: super::super::FEATURES.iter().map(|f| f.to_string()).collect(), node: "node-a".into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true, cpu_pct: Some(100.0), busy_leases: vec![("L1".into(), 9.8)], ..Default::default() };
+        let caps = super::super::Caps { features: super::super::FEATURES.iter().map(|&f| f.into()).collect(), node: "node-a".into(), arch: "x86_64".into(), os: "linux".into(), cores: 16, ram_gb: 64.0, ram_avail_gb: 50.0, disk_free_gb: 300.0, disk_total_gb: 1000.0, disk_floor_gb: 25.0, timed: true, cpu_pct: Some(100.0), busy_leases: vec![("L1".into(), 9.8)], ..Default::default() };
         for t in [2_000, 3_000] { m.sched.lock().unwrap().set_caps("node-a", caps.clone(), t); }
         let grants = || node.calls.lock().unwrap().iter().filter(|c| c.1 == "lease-weight" && c.2.contains(" grant")).map(|c| c.2.clone()).collect::<Vec<_>>();
         m.pump();
@@ -6997,6 +7099,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A box without room for a start this moment stays the lease's box: it starts there after the
+    /// next look, where any other refusal bars the box for that lease.
+    #[test]
+    fn a_start_a_full_box_refuses_waits_for_its_next_caps() {
+        let dir = std::env::temp_dir().join(format!("devhub-lease-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (m, node, _clock, _recs) = master(&dir);
+        let hosts = vec![("a".to_string(), "192.0.2.1".to_string())];
+        m.refresh(&hosts);
+        *node.full.lock().unwrap() = "a".into();
+        serve(&m, "lease", &Req::new("g", Kind::Test).to_json());
+        m.pump();
+        let waits = serve(&m, "beat", "L1");
+        assert!(waits.contains("\"state\":\"queued\"") && waits.contains("984 MiB"), "{waits}");
+        node.full.lock().unwrap().clear();
+        m.refresh(&hosts);
+        m.pump();
+        assert!(serve(&m, "beat", "L1").contains("\"state\":\"granted\""), "{}", serve(&m, "beat", "L1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The master's look at a box is seconds old, and an apply started since. The box refuses the
     /// timed start: the lease is not failed, it waits on a new look, and starts when the build is over.
     #[test]
@@ -7148,7 +7272,7 @@ mod tests {
         let lease = makepad_strict_json::parse(lease.as_bytes()).unwrap();
         let id = lease.get("id").unwrap().as_str().unwrap();
         assert_eq!(serve(&m, "linspect", &format!("{id} pool-a native stacks")),
-            "(native answers no stacks: a native build, not a JIT; its threads as the OS sees them)\npid 43\n  1x worker S futex_wait");
+            "(native answers no stacks: a native build, not a Relax app; its threads as the OS sees them)\npid 43\n  1x worker S futex_wait");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

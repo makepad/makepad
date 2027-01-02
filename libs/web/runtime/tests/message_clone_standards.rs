@@ -40,7 +40,7 @@ fn message_channel_and_port_idl_receivers() {
          !Object.hasOwn(channel,'port1'), channel.port1 !== channel.port2,
          Object.prototype.toString.call(channel), Object.prototype.toString.call(channel.port2),
          bad(() => port.call({})), bad(() => channel.port1.postMessage()),
-         bad(() => on.set.call(target, () => {})), target.onmessage === null,
+         bad(() => on.set.call(target, () => {})), !("onmessage" in target) && channel.port1.onmessage === null,
          bad(() => on.get.call(target)), bad(() => get(MessagePort.prototype,'onmessageerror').call(target)),
          bad(() => MessagePort.prototype.postMessage.call(target, 1))].join()
     "#), "true,true,true,true,[object MessageChannel],[object MessagePort],true,true,true,true,true,true,true");
@@ -66,6 +66,48 @@ fn message_event_ports_are_a_frozen_snapshot_of_branded_ports() {
         [e.ports[0] === ch.port1, e.source === ch.port2, Object.isFrozen(e.ports),
          Object.isFrozen(new MessageEvent('message').ports), log.join('-')].join()
     "#), "true,true,true,true,id-origin-ports-source-closed-TypeError");
+}
+
+#[test]
+fn message_event_attributes_are_readonly_and_legacy_init_respects_dispatch() {
+    let mut page = page("");
+    assert_eq!(eval(&mut page, r#"
+        const event = document.createEvent('MessageEvent'), proto = MessageEvent.prototype;
+        const bad = f => { try { f(); return false } catch (e) { return e instanceof TypeError } };
+        const attrs = ['data','origin','lastEventId','source','ports'].every(key => {
+            const d = Object.getOwnPropertyDescriptor(proto, key);
+            return d.enumerable && d.configurable && !d.set && !Object.hasOwn(event, key) &&
+                bad(() => d.get.call(new Event('x')));
+        });
+        const port = new MessageChannel().port1, data = {n: 7}, target = new EventTarget();
+        event.initMessageEvent('first', true, true, data, 'origin', 8, window, [port]);
+        const ports = event.ports;
+        let coerced = false;
+        target.addEventListener('first', e => {
+            e.initMessageEvent({toString(){ coerced = true; return 'ignored' }});
+            e.preventDefault();
+        });
+        const sent = target.dispatchEvent(event);
+        const before = !sent && coerced && event.type === 'first' && event.data === data && event.origin === 'origin' &&
+            event.lastEventId === '8' && event.source === window && ports === event.ports && ports[0] === port;
+        event.initMessageEvent('next');
+        [attrs, before, event.type, event.data === null, event.source === null, event.origin === '',
+         event.lastEventId === '', event.target === null, !event.defaultPrevented, Object.isFrozen(event.ports),
+         event.ports.length, ports.length, proto.initMessageEvent.length, bad(() => event.initMessageEvent()),
+         bad(() => proto.initMessageEvent.call(new Event('x'), 'x')),
+         bad(() => new MessageEvent('x', {source: new EventTarget()}))].join()
+    "#), "true,true,next,true,true,true,true,true,true,true,0,1,1,true,true,true");
+}
+
+#[test]
+fn legacy_message_ports_keep_the_event_realm() {
+    let mut page = page("<iframe></iframe>");
+    assert_eq!(eval(&mut page, r#"
+        const child = frames[0], e = new child.MessageEvent('message');
+        MessageEvent.prototype.initMessageEvent.call(e, 'next', false, false, 5, '\uD800', '\uD800', child);
+        [e.ports instanceof child.Array, e.source === child, e.data, e.origin === '\uFFFD',
+         e.lastEventId.charCodeAt(0) === 0xD800].join()
+    "#), "true,true,5,true,true");
 }
 
 #[test]
@@ -127,6 +169,41 @@ fn port_and_clone_preserve_internal_slots_and_shared_references() {
     "#), "true,true,1,0");
     page.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
     assert_eq!(eval(&mut page, "got"), "true,true,true,true,1,true,true");
+}
+
+#[test]
+fn clone_uses_receiver_realm_and_preserves_platform_slots() {
+    let mut page = page("<iframe></iframe><input type=file>");
+    assert_eq!(eval(&mut page, r#"
+        const child = frames[0], files = document.querySelector('input').files;
+        const obj = child.structuredClone.call(window, new child.Date(123));
+        [obj instanceof Date, obj.getTime(), !Object.hasOwn(structuredClone(new Error()), "message"),
+         Object.hasOwn(structuredClone(new Error("")), "message"),
+         ...[undefined, {transfer:[]}].map(options => {
+            const c = structuredClone([files,files], options);
+            return c[0] instanceof FileList && c[0] !== files && c[0] === c[1] && c[0].length === 0;
+         })].join()
+    "#), "true,123,true,true,true,true");
+}
+
+#[test]
+fn clone_checks_views_before_transfer_and_preserves_auto_length() {
+    let mut page = page("");
+    assert_eq!(eval(&mut page, r#"
+        [false, true].every(move => {
+            const buf = new ArrayBuffer(16, {maxByteLength:32});
+            const fixed = new Int32Array(buf, 0, 3), tracking = new Int32Array(buf, 4), view = new DataView(buf, 1);
+            const options = move ? {transfer:[buf]} : undefined;
+            buf.resize(8);
+            try { structuredClone(fixed, options); return false } catch (e) {
+                if (e.name !== 'DataCloneError' || buf.byteLength !== 8) return false;
+            }
+            buf.resize(16);
+            const [f, t, d] = structuredClone([fixed, tracking, view], options);
+            f.buffer.resize(32);
+            return f.length === 3 && t.length === 7 && d.byteLength === 31 && buf.byteLength === (move ? 0 : 16);
+        })
+    "#), "true");
 }
 
 #[test]

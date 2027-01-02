@@ -20,7 +20,8 @@
 //!
 //! Security: every Classic link is asked to authenticate and encrypt as soon as it is up, and
 //! HID input is taken only from encrypted links (Classic interrupt channel and LE
-//! notifications alike), so a device in range cannot type without having been paired. New
+//! notifications alike), no Classic channel opens before, and a link that fails to
+//! authenticate or encrypt is closed, so a device in range cannot type without having been paired. New
 //! pairings are refused unless [`BtController::allow_pairing`] opened them or the user picked
 //! the device ([`BtController::pair_hid`], [`BtController::pair_le`]); legacy PIN pairing is
 //! refused.
@@ -590,12 +591,24 @@ impl<T: HciTransport> BtController<T> {
     pub fn connect_a2dp(&mut self, addr: BdAddr) -> Result<(), BtError> {
         self.a2dp.reset();
         if let Some(link) = self.links.iter().find(|l| l.addr == addr) {
-            let handle = link.handle;
+            let (handle, encrypted) = (link.handle, link.encrypted);
             self.a2dp_handle = Some(handle);
-            self.l2cap.connect(handle, PSM_AVDTP);
+            if encrypted {
+                self.l2cap.connect(handle, PSM_AVDTP);
+            }
             return self.flush_acl();
         }
         self.create_connection(addr, Purpose::A2dp)
+    }
+
+    /// Releases every key and button held, before the controller is given up.
+    pub fn release_input(&mut self, on_input: &mut impl FnMut(VirtioInputEvent)) {
+        for (_, hid) in &mut self.hid {
+            hid.release_all(on_input);
+        }
+        for l in &mut self.le {
+            l.hogp.hid_mut().release_all(on_input);
+        }
     }
 
     /// [`Self::poll_at`] for callers without a clock: each poll stands for 8 ms.
@@ -642,6 +655,7 @@ impl<T: HciTransport> BtController<T> {
         for ev in l2 {
             self.on_l2cap(ev, on_input)?;
         }
+        let mut broken = Vec::new();
         for (handle, hid) in &mut self.hid {
             hid.release_motion_at(now_ms, on_input);
             hid.tick_momentum(dt, on_input);
@@ -654,9 +668,14 @@ impl<T: HciTransport> BtController<T> {
                     && self.l2cap.channels().iter().any(|c| c.open_for(*handle, PSM_HID_INTERRUPT))
                 {
                     hid.finish_control(cid);
-                    self.l2cap.send(cid, enable).map_err(BtError::L2cap)?;
+                    if self.l2cap.send(cid, enable).is_err() {
+                        broken.push(*handle);
+                    }
                 }
             }
+        }
+        for handle in broken {
+            self.drop_link(handle, ERR_REMOTE_USER_TERMINATED)?;
         }
         for l in &mut self.le {
             l.hogp.hid_mut().tick_momentum(dt, on_input);
@@ -715,6 +734,12 @@ impl<T: HciTransport> BtController<T> {
         }
         self.flush_acl()?;
         Ok(consumed)
+    }
+
+    /// Closes one link: what its peer does wrong ends no other one. The rest follows its
+    /// Disconnection Complete.
+    fn drop_link(&mut self, handle: u16, reason: u8) -> Result<(), BtError> {
+        self.send_command(HCI_DISCONNECT, &[handle as u8, (handle >> 8) as u8, reason])
     }
 
     fn is_le(&self, handle: u16) -> bool {
@@ -790,12 +815,10 @@ impl<T: HciTransport> BtController<T> {
                 self.reconnect.connected(addr);
                 self.links.retain(|l| l.handle != handle);
                 self.links.push(Link { handle, addr, encrypted: false });
+                self.l2cap.set_secure(handle, false);
                 self.send_command(HCI_AUTHENTICATION_REQUESTED, &handle.to_le_bytes())?;
                 match ours {
-                    Some(Purpose::A2dp) => {
-                        self.a2dp_handle = Some(handle);
-                        self.l2cap.connect(handle, PSM_AVDTP);
-                    }
+                    Some(Purpose::A2dp) => self.a2dp_handle = Some(handle),
                     Some(Purpose::Hid) => self.host_hid.push(handle),
                     None => {}
                 }
@@ -840,8 +863,16 @@ impl<T: HciTransport> BtController<T> {
                     self.pairing_target = None;
                     self.ui.push_back(BtUiEvent::PairingFailed { addr, status });
                 }
+                if self.links.iter().any(|l| l.handle == handle) {
+                    self.drop_link(handle, ERR_AUTHENTICATION_FAILURE)?;
+                }
             }
-            HciEvent::EncryptionChange { status, handle, enabled } => self.on_encryption(handle, status == 0 && enabled),
+            HciEvent::EncryptionChange { status, handle, enabled } => {
+                self.on_encryption(handle, status == 0 && enabled);
+                if status != 0 && self.links.iter().any(|l| l.handle == handle) {
+                    self.drop_link(handle, ERR_AUTHENTICATION_FAILURE)?;
+                }
+            }
             HciEvent::EncryptionKeyRefresh { status: 0, handle } => self.on_encryption(handle, true),
             HciEvent::NumCompletedPackets { pairs } => {
                 for (handle, n) in completed_pairs(pairs) {
@@ -939,8 +970,13 @@ impl<T: HciTransport> BtController<T> {
         if let Some(l) = self.links.iter_mut().find(|l| l.handle == handle) {
             self.authenticating.retain(|&h| h != handle);
             l.encrypted = on;
+            self.l2cap.set_secure(handle, on);
             if on {
                 self.start_hid_setup(handle);
+                let audio_known = self.l2cap.channels().iter().any(|c| c.handle == handle && c.psm == PSM_AVDTP);
+                if self.a2dp_handle == Some(handle) && !audio_known {
+                    self.l2cap.connect(handle, PSM_AVDTP);
+                }
             }
         }
     }
@@ -1000,7 +1036,9 @@ impl<T: HciTransport> BtController<T> {
         }
         let now = self.now_ms;
         if let Some(protocol) = self.hid_for(handle).begin_control(cid, now) {
-            self.l2cap.send(cid, &protocol).map_err(BtError::L2cap)?;
+            if self.l2cap.send(cid, &protocol).is_err() {
+                return self.drop_link(handle, ERR_REMOTE_USER_TERMINATED);
+            }
         }
         Ok(())
     }
@@ -1036,10 +1074,12 @@ impl<T: HciTransport> BtController<T> {
     fn on_l2cap(&mut self, ev: L2capEvent, on_input: &mut impl FnMut(VirtioInputEvent)) -> Result<(), BtError> {
         match ev {
             L2capEvent::FixedData { handle, cid, payload } => self.on_fixed(handle, cid, &payload, on_input)?,
-            L2capEvent::Opened { psm: PSM_SDP, local_cid, .. } => {
+            L2capEvent::Opened { handle, psm: PSM_SDP, local_cid } => {
                 if let Some(q) = self.sdp.iter().find(|q| q.cid == local_cid) {
                     let req = sdp::did_request(q.tid);
-                    self.l2cap.send(local_cid, &req).map_err(BtError::L2cap)?;
+                    if self.l2cap.send(local_cid, &req).is_err() {
+                        return self.drop_link(handle, ERR_REMOTE_USER_TERMINATED);
+                    }
                 } else {
                     self.l2cap.disconnect(local_cid);
                 }

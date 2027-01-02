@@ -390,7 +390,7 @@ impl PrintJob {
             ..Default::default()
         };
         let walk = Walk { abs_pos: Some(pos), width: Size::Fixed(width), height: Size::fit(), ..Walk::default() };
-        md.draw_events(cx, walk, &cache.slice.text, cache.events.iter().cloned(), &mut host);
+        md.draw_events(cx, walk, &cache.slice.text, cache.events.iter().map(|(event, range)| (event, range.clone())), &mut host);
         if let Some(links) = links {
             // Where the flow ended up, if it moved after its glyphs were placed.
             let shift = md.text_flow.drawn_shift(cx);

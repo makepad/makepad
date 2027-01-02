@@ -100,7 +100,7 @@ impl Vulkan {
         let rank = super::Compilers::rank(super::compile_rank::KERNEL);
         self.compute.insert(s.id, id.index, Pipe { gen: id.gen, state: state.clone(), announced: false, rank: rank.clone() });
         let dev = self.dev.clone(); let notify = self.mailbox.notify.clone(); let sid = s.id;
-        self.compiler.push(rank, move || { let _ = state.set(Program::new(dev, layout, &code)); notify(sid, false); });
+        self.compiler.push(rank, move || { let _ = state.set(Program::new(dev, layout, &code)); notify.ring(sid, false); });
         PipeStatus::Pending
     }
     pub(super) fn announce_compute(&mut self, world: &mut World) {

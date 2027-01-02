@@ -17,7 +17,7 @@ name = "makepad_os_nv"
 path = "src/lib.rs"
 
 [dependencies]
-makepad-os-core = { path = "../../../core" }
+makepad-os-core = { path = "../../../core", features = ["alloc"] }
 makepad-os-gpu-exec = { path = "../../../gpu_exec" }
 makepad-os-nv-sass = { path = "../nv_sass" }
 makepad-shader = { path = "../../../../platform/shader" }

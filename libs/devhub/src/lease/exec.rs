@@ -466,7 +466,7 @@ fn a_native_runs_build_is_measured_and_warms_the_next_build() {
     assert!(start("cargo test --release -p a").is_some_and(|n| n.warm), "the prewarm warms the next test's build");
     assert!(start("cargo test --release -p a -p b").is_some_and(|n| !n.warm), "a run with a package not yet built is cold");
     assert!(start("cargo check -p a").is_none(), "a check builds no code");
-    assert!(start("cargo run --profile host -p makepad-run --bin makepad -- test -p a").is_none(), "a JIT run is no native build");
+    assert!(start("cargo run --profile host -p makepad-run --bin makepad -- test -p a").is_none(), "a Relax run is no native build");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -640,7 +640,7 @@ struct Found {
 /// The run log's line for a tree whose inputs hold other bytes than their blobs.
 #[cfg(feature = "checkout")]
 fn converted_note(key: &super::loaders::TreeKey) -> Option<String> {
-    key.converted.as_ref().map(|(n, first)| format!("devhub: {n} of this tree's JIT inputs hold other bytes than their blobs ({first}{}: a checkout converted them): only a JIT built from these bytes runs here", if *n > 1 { ", .." } else { "" }))
+    key.converted.as_ref().map(|(n, first)| format!("devhub: {n} of this tree's Relax inputs hold other bytes than their blobs ({first}{}: a checkout converted them): only a Relax Compiler built from these bytes runs here", if *n > 1 { ", .." } else { "" }))
 }
 
 /// The largest interpreter script word, its file, and a small replacement that keeps -c mode.
@@ -1319,9 +1319,9 @@ impl SeriesHolds {
         let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, file));
         let lanes: BTreeSet<&str> = timed.iter().map(|(_, l)| l.as_str()).collect();
         Some(match (took.is_empty(), let_go) {
-            (false, 0) => format!("holds the JIT build(s) {} of timed series {} for {} h past its last use: the JIT keeps their stores", took.join(", "), lanes.into_iter().collect::<Vec<_>>().join(", "), SERIES_KEEP_MS / 3_600_000),
-            (true, n) => format!("lets go of {n} timed series JIT build(s) past their time"),
-            (false, n) => format!("holds the JIT build(s) {} of timed series {}, and lets go of {n} past their time", took.join(", "), lanes.into_iter().collect::<Vec<_>>().join(", ")),
+            (false, 0) => format!("holds the Relax build(s) {} of timed series {} for {} h past its last use: Relax keeps their stores", took.join(", "), lanes.into_iter().collect::<Vec<_>>().join(", "), SERIES_KEEP_MS / 3_600_000),
+            (true, n) => format!("lets go of {n} timed series Relax build(s) past their time"),
+            (false, n) => format!("holds the Relax build(s) {} of timed series {}, and lets go of {n} past their time", took.join(", "), lanes.into_iter().collect::<Vec<_>>().join(", ")),
         })
     }
 }
@@ -1568,7 +1568,7 @@ fn failed_tests(runs: &[Arc<Run>]) -> Option<String> {
 /// and peaks are the hang's, no measure of its class ([`super::master`] skips it): a unit stopped
 /// after 78 min made its tests shard's wall the hang's (11-07).
 fn hung_line(log: &str) -> Option<&str> {
-    log.lines().find(|l| l.starts_with("HUNG: "))
+    log.lines().find(|l| crate::testlog::watch_stopped(l))
 }
 
 /// The tests of a libtest log that said they have run for over a minute, with no result since.
@@ -2641,7 +2641,7 @@ fn merge_scope_cpu(mut split: crate::top::CpuSplit, scopes: &BTreeMap<String, f6
                 None => format!(" (left by ended lease {id})"),
             });
         } else {
-            what.push_str(" (left by an ended JIT build)");
+            what.push_str(" (left by an ended Relax build)");
         }
         true
     });
@@ -2690,7 +2690,7 @@ impl Exec {
         // what a hub that stopped left in the trash
         super::disk::empty_trash_soon(&x.conf().work);
         // what a copy to its store left when the last one ended (the master copies it again)
-        start_step("its JIT store's copies", || super::jitstore::Store::new(&x.conf().work).clear_copies());
+        start_step("its Relax store's copies", || super::jitstore::Store::new(&x.conf().work).clear_copies());
         // the overlay lanes running here keep their store refs (their ships read the tables)
         #[cfg(feature = "checkout")]
         {
@@ -2927,7 +2927,7 @@ impl Exec {
     fn measure(&self, apply: &str) -> super::Caps {
         let mut c = caps::measure(&self.machine, &self.conf(), apply);
         self.note_temps(&mut c);
-        c.tree = self.tree_key();
+        c.tree = self.tree_key().into();
         if crate::embed::has_hardware_source() {
             if c.vm_pool.is_some() {
                 // A guest has no process group. Its dirty pages already count
@@ -2941,7 +2941,7 @@ impl Exec {
             return c;
         }
         c.ram_resident_gb = self.resident_gb();
-        c.deploy = self.deploy_key();
+        c.deploy = self.deploy_key().into();
         if let Some((pct, wait)) = self.looked_cpu() {
             (c.cpu_pct, c.cpu_wait) = (Some(pct), Some(wait));
         }
@@ -4035,7 +4035,7 @@ impl Exec {
         if let Some(why) = &l.memory_end { return err(why); }
         let asked = (id.to_string(), request_id.clone());
         if !request_id.is_empty() && self.looking.lock().unwrap().contains(&asked) {
-            return "{\"pending\":\"its JIT is looked up: the run starts after\"}".into();
+            return "{\"pending\":\"its Relax Compiler is looked up: the run starts after\"}".into();
         }
         #[cfg(feature = "checkout")]
         if let Some(r) = &mut l.resolution {
@@ -4056,7 +4056,7 @@ impl Exec {
             else if let Some((k, v)) = w.split_once('=') { run_env.push((k.to_string(), v.to_string())); }
         }
         if l.run_lane != RunLane::Process {
-            if l.loader.is_some() { return err("lease-run: this runner cannot load a process JIT"); }
+            if l.loader.is_some() { return err("lease-run: this runner cannot load a process Relax build"); }
             if l.transfer.is_some() && l.pin.is_some() && !l.shipped { return err("ship-done must seal the lease source before a run"); }
             if let Some(reason) = runner(l.run_lane).and_then(|b| b.pending(id)) {
                 return format!("{{\"pending\":{}}}", json_str(reason));
@@ -4081,7 +4081,7 @@ impl Exec {
             env.retain(|(k, _)| !matches!(k.as_str(), "DEVHUB_SOURCE_ID" | "DEVHUB_TOLD"));
             env.push(("DEVHUB_TOLD".into(), l.tmp.join(crate::lease::TOLD_FILE).to_string_lossy().into_owned()));
             env.push(("DEVHUB_SOURCE_ID".into(), l.source.clone()));
-            let spec = RunSpec { lease: id.into(), run: n, argv, env, cwd: rel.to_path_buf(), log, lane: l.run_lane, unattended };
+            let spec = RunSpec { lease: id.into(), run: n, argv, env, cwd: rel.to_path_buf(), log, lane: l.run_lane, owner: l.lane.clone(), unattended };
             return match self.start_embedded(l, spec, &request_id, detachable) {
                 Ok(pid) => format!("{{\"run\":{pid},\"n\":{n}}}"),
                 Err(e) => err(format!("lease-run {id}: {e}")),
@@ -4098,7 +4098,7 @@ impl Exec {
             #[cfg(feature = "checkout")]
             {
                 if !l.shipped { return err("overlay: ship-done must define the source set before a run"); }
-                let Some(args) = super::loaders::cargo_run_args(&argv).map(|a| a.to_vec()) else { return err("overlay: run requires the JIT cargo invocation") };
+                let Some(args) = super::loaders::cargo_run_args(&argv).map(|a| a.to_vec()) else { return err("overlay: run requires the Relax cargo invocation") };
                 if run_env.iter().map(|(k, _)| k).chain(&unset).any(|k| ["VFS", "WORKSPACE", "EDITS", "HOME"].iter().any(|v| crate::run_names::is(k, v)) || k == "CARGO_TARGET_DIR") { return err("overlay: source environment belongs to the lease"); }
                 let (work, lane, lease, pin, requested, identity) = (self.conf().work, overlay_lane(l.kind, &l.lane, l.pin.as_deref().unwrap_or("")), l.id.clone(), l.pin.clone(), l.loader.clone(), l.identity.clone());
                 let Some(edits) = l.edits() else { return err("overlay: the lease has no edits folder") };
@@ -4118,7 +4118,7 @@ impl Exec {
                 // never on a request thread or under the lease table. Its build can outlive l.
                 let worker = std::thread::Builder::new().name("devhub-overlay".into()).spawn(move || {
                     let resolved = (|| -> Result<_, String> {
-                        let active = || if identity.cancelled.load(Ordering::Acquire) { Err(format!("overlay: lease {lease} ended while resolving its JIT")) } else { Ok(()) };
+                        let active = || if identity.cancelled.load(Ordering::Acquire) { Err(format!("overlay: lease {lease} ended while resolving its Relax Compiler")) } else { Ok(()) };
                         let cache = disk::dev_cache_hold(&work, &active)?;
                         let pin = pin.as_deref().and_then(super::Pin::parse).ok_or("overlay: missing pin")?;
                         let notices = std::cell::RefCell::new(Vec::new());
@@ -4146,7 +4146,7 @@ impl Exec {
                         if identity.release_jits.load(Ordering::Acquire) {
                             let _starting = this.starting.enter(&lease);
                             if !this.leases.lock().unwrap().contains_key(&lease) {
-                                if let Err(e) = super::jitstore::Store::new(&work).release(&lease) { this.emit("lease", Sev::Warn, format!("JIT store release {lease}: {e}")); }
+                                if let Err(e) = super::jitstore::Store::new(&work).release(&lease) { this.emit("lease", Sev::Warn, format!("Relax store release {lease}: {e}")); }
                             }
                         }
                         return;
@@ -4178,7 +4178,7 @@ impl Exec {
             if let Some(pin) = l.pin.as_deref().and_then(super::Pin::parse) {
                 if crate::sync::serve::building_jit(&pin) {
                     let kept = self.loader_targets(&l.target).iter().any(|t| super::loaders::find(&l.work, t).is_some());
-                    if !kept { return "{\"pending\":\"this box's sync builds the JIT of these commits: the run waits for it, not a second build\"}".into(); }
+                    if !kept { return "{\"pending\":\"this box's sync builds the Relax Compiler of these commits: the run waits for it, not a second build\"}".into(); }
                 }
             }
         }
@@ -4208,7 +4208,7 @@ impl Exec {
         let Some(l) = leases.get_mut(id).filter(same) else {
             #[cfg(feature = "checkout")]
             if found.is_ok() && identity.release_jits.load(Ordering::Acquire) { self.let_go(&look); }
-            return err(format!("no lease {id} on {}: it ended as its run's JIT was looked up", self.machine));
+            return err(format!("no lease {id} on {}: it ended as its run's Relax build was looked up", self.machine));
         };
         if self.restarting.load(Ordering::Acquire) { return err(format!("restarting: {}'s hub restarts for its self-update; try again", self.machine)); }
         let found = match found {
@@ -4220,7 +4220,7 @@ impl Exec {
         // (an overlay's is the pin's: find_overlay refuses the lane's own, 11-15)
         #[cfg(feature = "checkout")]
         if offline && found.loader.is_none() && super::loaders::cargo_run_args(&cmd.argv).is_some() {
-            return err(format!("lease-run {id}: an offline run builds no JIT: {} holds none of this tree's yet, and its build would run outside the sandbox", self.machine));
+            return err(format!("lease-run {id}: an offline run builds no Relax Compiler: {} holds none of this tree's yet, and its build would run outside the sandbox", self.machine));
         }
         // no binary of its tree on the box: cargo's build of its JIT is a step of its own first,
         // for a script that calls the bare `makepad` its run gets too ([`job_makepad`]): else that
@@ -4245,9 +4245,9 @@ impl Exec {
     #[cfg(feature = "checkout")]
     fn let_go(&self, look: &LoaderLook) {
         for t in self.loader_targets(&look.target) {
-            if let Err(e) = super::loaders::release(&t, &look.id) { self.emit("lease", Sev::Warn, format!("JIT binary release {}: {e}", look.id)); }
+            if let Err(e) = super::loaders::release(&t, &look.id) { self.emit("lease", Sev::Warn, format!("Relax binary release {}: {e}", look.id)); }
         }
-        if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&look.id) { self.emit("lease", Sev::Warn, format!("JIT store release {}: {e}", look.id)); }
+        if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&look.id) { self.emit("lease", Sev::Warn, format!("Relax store release {}: {e}", look.id)); }
     }
 
     /// Where a work-tree lease's JIT binary comes from, in the order a run looks: the
@@ -4537,7 +4537,7 @@ impl Exec {
         // (a script that calls the bare `makepad`, or a gate's testrun: the build of what that runs)
         let gate = gate_testrun(&cmd.argv);
         let build = super::loaders::cargo_build_argv(&cmd.argv).or_else(|| (super::native::calls_makepad(&cmd.argv) || gate).then(|| super::loaders::cargo_build_argv(&["makepad".to_string()])).flatten());
-        let Some(mut build) = build else { return err(format!("lease-run {id}: not the JIT's cargo run")) };
+        let Some(mut build) = build else { return err(format!("lease-run {id}: not Relax's cargo run")) };
         // a gate holds the JIT it runs on to 0 warnings (land_gate.sh step_jit, as loader_build.sh
         // its own build): each warning on one line that names its file, for the bucket's blame
         if gate {
@@ -4581,7 +4581,7 @@ impl Exec {
             let Some(l) = leases.get_mut(&lease).filter(|l| Arc::ptr_eq(&l.identity, &identity)) else { return };
             l.phases.close("jit", crate::proto::wall_ms());
             let started = match built {
-                Err(e) => Err(format!("lease-run {lease}: its JIT's build: {e}")),
+                Err(e) => Err(format!("lease-run {lease}: its Relax build: {e}")),
                 Ok((status, log)) if !status.success() => Ok(this.failed_build_run(l, &log, os::exit_code(status), &request_id)),
                 Ok((_, log)) => {
                     let mut notices: Vec<String> = found.note.iter().cloned().chain(std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string)).collect();
@@ -4605,7 +4605,7 @@ impl Exec {
         });
         if let Err(e) = worker {
             l.phases.close("jit", crate::proto::wall_ms());
-            if let Some(r) = l.resolution.as_mut() { r.answer = Some(err(format!("lease-run {id}: its JIT's build: worker thread: {e}"))); }
+            if let Some(r) = l.resolution.as_mut() { r.answer = Some(err(format!("lease-run {id}: its Relax build: worker thread: {e}"))); }
             self.save(l);
         }
         l.resolution.as_ref().map_or_else(|| err("lease-run: no resolution"), |r| r.answer())
@@ -4679,7 +4679,7 @@ impl Exec {
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let pid_file = tmp.join("cargo.pid");
         let joined = join_recorded_build(&pid_file, lease, active, &|pid| {
-            self.emit("lease", Sev::Info, format!("dev JIT {id}: joining the build pid {pid} an earlier hub started"));
+            self.emit("lease", Sev::Info, format!("dev Relax build {id}: joining the build pid {pid} an earlier hub started"));
             // (its kept entry is the joiner's now, as its record says, [`Self::stop_unowned_builds`])
             for (owner, _) in self.store_builds.lock().unwrap().iter_mut().filter(|(_, r)| !r.ours && r.pid == pid) { *owner = lease.to_string(); }
         });
@@ -4691,7 +4691,7 @@ impl Exec {
         let full = os::lease_argv(argv, unit.as_deref(), Kind::Build.nice(), &conf.cpus_shared, weight, None, None);
         let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let mut cmd = std::process::Command::new(&full[0]);
-        cmd.args(&full[1..]).current_dir(build.get_current_dir().ok_or("dev JIT build has no cwd")?)
+        cmd.args(&full[1..]).current_dir(build.get_current_dir().ok_or("dev Relax build has no cwd")?)
             .stdin(std::process::Stdio::null()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out)
             .env_clear().envs(base_env(Kind::Build, std::env::vars())).env("TMPDIR", &tmp).env("TMP", &tmp).env("TEMP", &tmp);
         Self::toolchain_env(&mut cmd);
@@ -4701,7 +4701,7 @@ impl Exec {
         cmd.env(caps::AUTO_INSTALL.0, caps::AUTO_INSTALL.1);
         if let Some(unit) = &unit { os::reset_failed_units(&format!("{unit}.scope")); }
         active()?;
-        let (child, hold) = process().spawn(&mut cmd, Some(&tmp.join("cargo.exit"))).map_err(|e| format!("dev JIT build: {e}"))?;
+        let (child, hold) = process().spawn(&mut cmd, Some(&tmp.join("cargo.exit"))).map_err(|e| format!("dev Relax build: {e}"))?;
         let pid = child.id();
         let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n: 0, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.clone(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: tmp.join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         let mut process = WorkerRun { child, run, pid_file: Some(pid_file.clone()) };
@@ -4718,7 +4718,7 @@ impl Exec {
                 Err(e) => break Err(e),
             }
             if let Err(e) = active() {
-                self.emit("lease", Sev::Info, format!("dev JIT {id}: {e}; stopping store build pid {pid}"));
+                self.emit("lease", Sev::Info, format!("dev Relax build {id}: {e}; stopping store build pid {pid}"));
                 break Err(e); // WorkerRun stops and reaps only this store-owned process group.
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -4783,7 +4783,7 @@ impl Exec {
             } else {
                 format!("{build} is still alive: {left:?}")
             };
-            self.emit("lease", Sev::Warn, format!("dev JIT {id}: {outcome}"));
+            self.emit("lease", Sev::Warn, format!("dev Relax build {id}: {outcome}"));
         }
     }
 
@@ -5721,16 +5721,16 @@ impl Exec {
         if leak.is_empty() { l.identity.release_jits.store(true, Ordering::Release); }
         if leak.is_empty() {
             for t in self.loader_targets(&l.target) {
-                if let Err(e) = super::loaders::release(&t, &l.id) { self.emit("lease", Sev::Warn, format!("JIT binary release {}: {e}", l.id)); }
+                if let Err(e) = super::loaders::release(&t, &l.id) { self.emit("lease", Sev::Warn, format!("Relax binary release {}: {e}", l.id)); }
             }
         }
         if process && leak.is_empty() && (l.src == Src::Overlay || l.tmp.join("overlay-selftest.json").is_file() || l.work == self.conf().work.join("native").join(l.tree_lane())) {
             #[cfg(feature = "checkout")]
             l.identity.release_jits.store(true, Ordering::Release);
-            if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("JIT store release {}: {e}", l.id)); }
+            if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("Relax store release {}: {e}", l.id)); }
         } else if process && leak.is_empty() && l.src == Src::Tree {
             // the store JITs a tree lease held: its --jit, or the box's dev JIT it took (start_run)
-            if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("JIT store release {}: {e}", l.id)); }
+            if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("Relax store release {}: {e}", l.id)); }
         }
         #[cfg(feature = "checkout")]
         if l.tmp.join("overlay-selftest.json").is_file() && leak.is_empty() {
@@ -6153,7 +6153,7 @@ impl Exec {
         };
         match placed {
             Ok(Some(dir)) => format!("{{\"have\":true,\"path\":{}}}", json_str(&dir.to_string_lossy())),
-            Ok(None) => "{\"have\":false}".into(),
+            Ok(None) => super::ship::not_held(word == "input-have" && lane != RunLane::Vm),
             Err(e) => err(e),
         }
     }
@@ -6401,7 +6401,7 @@ impl Exec {
                 let bin = named;
                 let Some(bin) = bin else {
                     let _ = store.release(hold);
-                    return Err(format!("JIT {key} is in neither this box's store nor a tree's target"));
+                    return Err(format!("Relax build {key} is in neither this box's store nor a tree's target"));
                 };
                 store.keep(key, &bin)?;
                 Ok(format!("{{\"kept\":{},\"from\":{}}}", json_str(key), json_str(&bin.display().to_string())))
@@ -6767,8 +6767,8 @@ fn memory_loop(w: Weak<Exec>) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let Some(x) = w.upgrade() else { return };
-        let (total, avail) = if let Some(hw) = crate::embed::hardware() {
-            (hw.ram_gb, hw.ram_avail_gb)
+        let (total, avail) = if let Some(m) = crate::embed::memory() {
+            (m.ram_gb, m.ram_avail_gb)
         } else if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
             caps::parse_meminfo(&text)
         } else { continue };
@@ -7120,7 +7120,7 @@ pub fn inspect_release(pid: u32, breaks: &[String], probes: &[String], paused: b
         return cmds;
     }
     let Some(app) = makepad_remote::discovery::by_pid(pid) else {
-        return if os::proc_start(pid).is_some() { vec![format!("pid {pid}: no JIT (failed)")] } else { Vec::new() };
+        return if os::proc_start(pid).is_some() { vec![format!("pid {pid}: no Relax Compiler (failed)")] } else { Vec::new() };
     };
     let client = makepad_remote::link::Client::new(makepad_remote::link::Target::of(&app), "devhub");
     client.set_timeout(Some(Duration::from_secs(3)));
@@ -7569,7 +7569,7 @@ fn lease_why(x: &Exec, id: &str) -> String {
     }
     let jits = jits_among(&pids);
     if !jits.is_empty() {
-        got.push_str(&format!("its JITs (`devhub inspect {}/<pid> why-hung`): {}\n", x.machine, jits.iter().map(|(p, app)| format!("{p} {app}")).collect::<Vec<_>>().join(", ")));
+        got.push_str(&format!("its Relax apps (`devhub inspect {}/<pid> why-hung`): {}\n", x.machine, jits.iter().map(|(p, app)| format!("{p} {app}")).collect::<Vec<_>>().join(", ")));
     }
     // a unit its watch still watches, ended: what waits on it waits on nothing (a hung unit's processes live)
     for (sid, _) in os::watched_sessions(&pids).into_iter().filter(|(_, live)| live.is_empty()) {
@@ -8248,6 +8248,7 @@ mod tests {
                 if spec.lease == "L4" {
                     assert_eq!(spec.repo_rel(), "apps/apps");
                     assert_eq!(spec.source_id().len(), 16);
+                    assert_eq!(spec.owner, "topic", "no command picks its lane");
                     let told = spec.env.iter().filter(|(k, _)| k == "DEVHUB_TOLD").map(|(_, v)| PathBuf::from(v)).collect::<Vec<_>>();
                     assert_eq!(told, [spec.log.parent().unwrap().join(crate::lease::TOLD_FILE)]);
                     assert!(spec.env.contains(&("MODE".into(), "demo".into())));
@@ -8409,7 +8410,7 @@ mod tests {
         let grant = x.handle("lease-start", &format!(r#"{{"id":"L4","lane":"topic","kind":"test","src":"overlay","live":true,"needs":{{"lane":"domain","git-pin":"{rev}"}}}}"#));
         assert!(grant[0].contains("\"ok\":1"), "{grant:?}");
         assert!(x.handle("git-have", &format!("L4 other {tip}"))[0].contains("unrequested"));
-        let argv = b64(b"env\0-u\0MAKEPAD_MUTE\0MODE=demo\0DEVHUB_SOURCE_ID=fake\0DEVHUB_TOLD=fake\0cargo\0run\0--profile\0host\0-p\0makepad-run\0--bin\0makepad\0--\0check\0sample");
+        let argv = b64(b"env\0-u\0MAKEPAD_MUTE\0MODE=demo\0MAKEPAD_TEST_LANE=another\0DEVHUB_SOURCE_ID=fake\0DEVHUB_TOLD=fake\0cargo\0run\0--profile\0host\0-p\0makepad-run\0--bin\0makepad\0--\0check\0sample");
         let run = format!("L4 apps/apps {argv}");
         assert!(x.handle("lease-run", &run)[0].contains("ship-done"));
         let objects = BTreeMap::from([
@@ -8803,11 +8804,11 @@ mod tests {
         let first = launch_link(&tmp, &jit, "app").expect("a link");
         assert!(first.parent().is_some_and(|p| p.ends_with("+launch")) && first.file_name().is_some_and(|n| n == "app"), "{}", first.display());
         let made = changed();
-        assert_eq!(made.2, 2, "one link of the JIT");
+        assert_eq!(made.2, 2, "one link of Relax");
         // (Linux keeps the change time to a clock tick)
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(launch_link(&tmp, &jit, "app").as_deref(), Some(first.as_path()));
-        assert_eq!(changed(), made, "the second run made no link of the JIT and removed none");
+        assert_eq!(changed(), made, "the second run made no link of Relax and removed none");
         let tool = launch_link(&tmp, &jit, "tool").expect("a link");
         assert!(tool != first && changed().2 == 3, "another program, another link");
         std::fs::remove_file(&jit).unwrap();
@@ -8961,7 +8962,7 @@ mod tests {
         x.handle("lease-start", r#"{"id":"I1","lane":"corpus","kind":"test","rev":null}"#);
         let started = x.handle("lease-start", r#"{"id":"I2","lane":"other","kind":"test","rev":null}"#);
         let tmp2 = PathBuf::from(field(&started[0], "tmp").and_then(|t| t.as_str().map(str::to_string)).expect(&started[0]));
-        assert_eq!(x.handle("input-have", &format!("I1 {hash}")), vec!["{\"have\":false}".to_string()]);
+        assert_eq!(x.handle("input-have", &format!("I1 {hash}")), vec!["{\"have\":false,\"bundles\":true}".to_string()]);
         // a chunk at a time; the last one places it
         let half = bytes.len() / 2;
         let put = |id: &str, off: usize, chunk: &[u8]| x.handle("input-put", &format!("{id} {hash} {off} {} {}", bytes.len(), makepad_network::digest::base64_encode(chunk)));
@@ -9009,6 +9010,20 @@ mod tests {
         while (home.exists() || left() > 0) && gone.elapsed() < std::time::Duration::from_secs(10) { std::thread::sleep(std::time::Duration::from_millis(10)); }
         assert!(!home.exists(), "the app home goes with its lease");
         assert_eq!(left(), 0, "and the inputs' bytes with theirs");
+        // a tree bundle's files are the input's own; a damaged one places nothing
+        x.handle("lease-start", r#"{"id":"I4","lane":"bundle","kind":"test","rev":null}"#);
+        let bundle = makepad_tree_bundle::pack(&src.join("ui"), Vec::new()).unwrap();
+        for (bytes, whole) in [(&bundle[..], true), (&bundle[..bundle.len() - 1], false)] {
+            let file = base.join("sent");
+            std::fs::write(&file, bytes).unwrap();
+            let hash = super::super::ship::input_hash(&file).unwrap();
+            let put = x.handle("input-put", &format!("I4 {hash} 0 {} {}", bytes.len(), makepad_network::digest::base64_encode(bytes)));
+            assert_eq!(field(&put[0], "path").is_some(), whole, "{put:?}");
+            let placed = x.conf().work.join("inputs").join(&hash);
+            assert_eq!(std::fs::read_to_string(placed.join("nested/case.rs")).ok().as_deref(), whole.then_some("fn main() {}\n"));
+            assert_eq!(placed.exists(), whole);
+        }
+        x.handle("lease-end", "I4 released");
         // bytes that are not their hash: refused, nothing placed
         x.handle("lease-start", r#"{"id":"I3","lane":"bad","kind":"test","rev":null}"#);
         let other = "0".repeat(64);
@@ -9038,10 +9053,10 @@ mod tests {
         let (tx, beat) = mpsc::channel();
         let y = Arc::clone(&*x);
         let beats = std::thread::spawn(move || tx.send(y.handle("lease-beat", "K-look").remove(0)).unwrap());
-        let b = beat.recv_timeout(START_WAIT).expect("its beat answers while its run's JIT is looked up");
+        let b = beat.recv_timeout(START_WAIT).expect("its beat answers while its run's Relax build is looked up");
         assert!(!b.contains("\"err\""), "{b}");
         let again = x.handle("lease-run", &line);
-        assert!(again[0].contains("\"pending\":\"its JIT is looked up"), "the same run asked again waits for its look: {again:?}");
+        assert!(again[0].contains("\"pending\":\"its Relax Compiler is looked up"), "the same run asked again waits for its look: {again:?}");
         release.send(()).unwrap();
         // (the look then runs for real: on a loaded box its listings took past any fixed wait, and
         // the run answers once they are done, 11-26)
@@ -9154,7 +9169,7 @@ mod tests {
         assert!(client.contains(&format!("exec '{}' run makepad-remote -- \"$@\"", bin.join("makepad").display())), "unattended: {client}");
         job_makepad(&bin, Some(&jit), &base, false).unwrap();
         let remote = |args: &[&str]| String::from_utf8(std::process::Command::new("/bin/sh").arg(bin.join("makepad-remote")).args(args).output().unwrap().stdout).unwrap();
-        assert_eq!(remote(&["app", "4242", "ui", "q=x y"]), "run makepad-remote -- app 4242 ui q=x y\n", "attended: on the JIT itself");
+        assert_eq!(remote(&["app", "4242", "ui", "q=x y"]), "run makepad-remote -- app 4242 ui q=x y\n", "attended: on Relax itself");
         assert_eq!(std::fs::metadata(bin.join("makepad-remote")).unwrap().permissions().mode() & 0o777, 0o755);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -10016,7 +10031,7 @@ mod tests {
             _ => None,
         }, &live, &here);
         assert_eq!(store.leases[0], ("L1".into(), 6.0), "a live store build's detached child's ticks join its lease even when another run has a scope figure");
-        assert_eq!(store.outside, vec![("leftover (left by an ended JIT build)".into(), 102, 0.8), ("other".into(), 103, 0.6)], "an ended JIT build has no lease id to parse");
+        assert_eq!(store.outside, vec![("leftover (left by an ended Relax build)".into(), 102, 0.8), ("other".into(), 103, 0.6)], "an ended Relax build has no lease id to parse");
     }
 
     /// A store build's CPU is the lease's whose overlay started it in the box's CPU split, never
@@ -10106,7 +10121,7 @@ mod tests {
             vec![run.pid]
         });
         assert!(gone_record.is_file(), "a survivor's record must be kept for the next sweep");
-        let warning = events.lock().unwrap().iter().find(|s| s.contains("dev JIT gone:")).cloned().expect("the survivor warning");
+        let warning = events.lock().unwrap().iter().find(|s| s.contains("dev Relax build gone:")).cloned().expect("the survivor warning");
         assert!(warning.contains("still alive") && !warning.contains("stopped"), "{warning}");
         let end = x.handle("lease-end", "S3 released");
         assert!(field(&end[0], "ended").is_some_and(|v| v.as_str() == Some("S3")) && field(&end[0], "unknown").is_none(), "lease-end S3: {end:?}");

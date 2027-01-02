@@ -154,19 +154,19 @@ fn quic_handshake_streams_flow_control_and_packet_loss_recovery() -> io::Result<
 fn fields(method: &str, path: &str) -> Headers {
     [(":method", method), (":scheme", "https"), (":authority", "localhost"), (":path", path)]
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| ((*k).into(), (*v).into()))
         .collect()
 }
 #[test]
 fn h3_qpack_static_table_and_end_to_end_udp_loopback_request_response() -> io::Result<()> {
     for &(k, v) in &h3::qpack::STATIC_TABLE {
-        let f = vec![(k.to_owned(), v.to_owned())];
+        let f = vec![(k.into(), v.into())];
         assert_eq!(h3::qpack::decode(&h3::qpack::encode(&f).unwrap(), &NetLimits::default()).unwrap(), f);
     }
     let literal = hex("0000510b2f696e6465782e68746d6c");
     assert_eq!(
         h3::qpack::decode(&literal, &NetLimits::default()).unwrap(),
-        vec![(":path".to_owned(), "/index.html".to_owned())]
+        vec![(":path".into(), "/index.html".into())]
     );
     assert!(h3::qpack::decode(&[0, 0, 0x80], &NetLimits::default()).is_err());
     let (cc, sc) = identity();
@@ -424,7 +424,7 @@ fn h3_server(body: &'static [u8]) -> io::Result<(u16, std::sync::Arc<std::sync::
                 while let Some(e) = sh.next_event() {
                     if let H3Event::Finished(id) = e {
                         let alt = format!("h3=\":{port}\"; ma=60");
-                        let fields = vec![("content-length".into(), body.len().to_string()), ("alt-svc".into(), alt)];
+                        let fields = vec![("content-length".into(), body.len().to_string().into()), ("alt-svc".into(), alt.into())];
                         sh.respond(s, id, 200, &fields, false)?;
                         sh.data(s, id, body, true)?;
                     }
@@ -443,7 +443,7 @@ fn alt_svc_upgrade_uses_h3_then_falls_back_when_udp_is_silent() -> io::Result<()
     let silent = UdpSocket::bind("127.0.0.1:0")?;
     let tcp = |alt: String| {
         let mut r = RawHttpResponse::new(200, b"over tcp".to_vec());
-        r.headers = vec![("alt-svc".into(), alt)];
+        r.headers = vec![("alt-svc".into(), alt.into())];
         r
     };
     let get = |url: &str| RawHttpRequest { method: "GET".into(), url: Url::parse(url).unwrap(), headers: vec![], body: vec![] };
@@ -686,11 +686,11 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
                     match e {
                         H3Event::Headers { id, fields } => {
                             let path = &fields.iter().find(|(k, _)| k == ":path").unwrap().1;
-                            let case = cases.iter().position(|v| v.1 == path).unwrap();
+                            let case = cases.iter().position(|v| path == v.1).unwrap();
                             let (method, _, body, _, _) = cases[case];
                             assert!(fields.contains(&(":method".into(), method.into())));
                             if method == "POST" {
-                                assert!(fields.contains(&("content-length".into(), body.len().to_string())));
+                                assert!(fields.contains(&("content-length".into(), body.len().to_string().into())));
                             }
                             if case == 0 {
                                 assert!(fields.contains(&("origin".into(), "https://localhost".into())));
@@ -711,7 +711,7 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
                         let (_, _, expected, status, response) = cases[case];
                         assert_eq!(body, expected);
                         let response = if case == 2 { body.as_slice() } else { response };
-                        let fields = vec![("content-length".into(), response.len().to_string())];
+                        let fields = vec![("content-length".into(), response.len().to_string().into())];
                         h3.respond(c, id, status, &fields, response.is_empty())?;
                         if !response.is_empty() { h3.data(c, id, response, true)?; }
                     }
@@ -734,7 +734,7 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
     };
     let mut mock = MockTransport::default();
     let mut advertised = RawHttpResponse::new(200, vec![]);
-    advertised.headers.push(("alt-svc".into(), format!("h3=\":{}\"", addr.port())));
+    advertised.headers.push(("alt-svc".into(), format!("h3=\":{}\"", addr.port()).into()));
     mock.insert("GET", &first.url, advertised);
     let dials = std::sync::Arc::new(AtomicUsize::new(0));
     let count = dials.clone();
@@ -845,7 +845,7 @@ fn h3_status_content_length_matrix_204_205_304_1xx_and_data_rejection() -> io::R
                 if event != H3Event::Finished(id) { continue; }
                 let mut fields: Headers = length.map(|v| ("content-length".into(), v.into())).into_iter().collect();
                 if error.is_some() {
-                    fields.insert(0, (":status".into(), status.to_string()));
+                    fields.insert(0, (":status".into(), status.to_string().into()));
                     let block = h3::qpack::encode(&fields).map_err(io::Error::other)?;
                     let mut raw = encode(HEADERS, &block)?;
                     if let Some(bytes) = data { raw.extend(encode(DATA, bytes)?); }

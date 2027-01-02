@@ -51,8 +51,8 @@ pub mod filter;
 use crate::chat_wire::ChatRole;
 use crate::client::LocalService;
 use crate::job::{process_origin, GenJob, GenOutput, HubRouter, JobPoll, Want};
-use crate::local_llm::{read_calls, system_text, tool_call_markup, wire_turn, MarkupSplitter, ToolSpec};
-use crate::protocol::{ChatMessageJson, GenerateRequestJson, TranscriptJson};
+use crate::local_llm::{check_call_name, escape_markup, read_calls, system_text, tool_call_markup, wire_turn, MarkupSplitter, ToolSpec};
+use crate::protocol::{ChatFormat, ChatMessageJson, GenerateRequestJson, TranscriptJson};
 use crate::registry::Domain;
 use crate::{resample, wav};
 use makepad_micro_serde::DeJson;
@@ -183,6 +183,7 @@ impl TalkContext {
                     })).collect(),
                     Some(_) => return Err("a call's arguments are an object".into()),
                 };
+                for name in std::iter::once(&name).chain(args.iter().map(|(k, _)| k)) { check_call_name(name)?; }
                 calls.push((name, args));
             }
             let error = match m.get("error") {
@@ -271,28 +272,45 @@ impl TalkContext {
         self.messages.last().is_some_and(|m| matches!(m.role, ChatRole::User | ChatRole::Tool))
     }
 
-    /// The earlier turns as the trained template writes them: calls back in their markup, a
-    /// failed tool's text marked as an error.
-    fn chat_messages(&self) -> Vec<ChatMessageJson> {
+    /// Whether the reply to this conversation is markup: it can call tools, or has calls in its
+    /// history. A talk turn never asks for reasoning.
+    fn has_tools(&self) -> bool {
+        !self.tools.is_empty() || self.system.as_deref().is_some_and(crate::local_llm::declares_tools)
+            || self.messages.iter().any(|m| m.role == ChatRole::Tool || !m.calls.is_empty())
+    }
+
+    /// The earlier turns as the model's trained template writes them: calls back in their markup, a
+    /// failed tool's text marked as an error. A result is a `tool` row for every model, so its text
+    /// cannot end it, whichever model the hub picks; the node writes it the model's way. Only Gemma 4's markup escapes the tags a text quotes;
+    /// the others get every text as it is, which is what their KV holds.
+    fn chat_messages(&self, format: ChatFormat) -> Vec<ChatMessageJson> {
+        let said = |text: &str| if format == ChatFormat::Gemma4 { escape_markup(text).into_owned() } else { text.to_string() };
         self.messages.iter().map(|m| {
             let text = match m.role {
-                ChatRole::Assistant if !m.calls.is_empty() => {
-                    let calls = m.calls.iter().map(|(name, args)| tool_call_markup(name, args)).collect::<Vec<_>>().join("\n");
-                    if m.text.trim().is_empty() { calls } else { format!("{}\n{calls}", m.text.trim_end()) }
+                ChatRole::Assistant if m.calls.is_empty() => said(&m.text),
+                ChatRole::Assistant => {
+                    let calls = m.calls.iter().map(|(name, args)| {
+                        tool_call_markup(format, name, args).unwrap_or_else(|why| format!("[unreadable tool call: {why}]"))
+                    }).collect::<Vec<_>>().join("\n");
+                    if m.text.trim().is_empty() { calls } else { format!("{}\n{calls}", said(m.text.trim_end())) }
                 }
                 ChatRole::Tool if m.error => format!("ERROR: {}", m.text),
                 _ => m.text.clone(),
             };
-            let (role, text) = wire_turn(m.role, &text);
+            let (role, text) = match m.role {
+                ChatRole::Tool => (m.role.slug(), text),
+                role => wire_turn(format, role, &text),
+            };
             ChatMessageJson { role: role.into(), text, images: (!m.images.is_empty()).then(|| m.images.clone()) }
         }).collect()
     }
 }
 
 /// A chat turn's messages: the earlier turns, then its input (the transcript, when there is one),
-/// with the turn's own context before the input's text and its picture with it.
-pub fn turn_messages(transcript: &str, context: Option<&TalkContext>) -> Vec<ChatMessageJson> {
-    let mut messages = context.map(TalkContext::chat_messages).unwrap_or_default();
+/// with the turn's own context before the input's text and its picture with it. `format` is the
+/// chat model's.
+pub fn turn_messages(format: ChatFormat, transcript: &str, context: Option<&TalkContext>) -> Vec<ChatMessageJson> {
+    let mut messages = context.map(|c| c.chat_messages(format)).unwrap_or_default();
     if !transcript.is_empty() {
         messages.push(ChatMessageJson { role: "user".into(), text: transcript.into(), images: None });
     }
@@ -323,11 +341,18 @@ fn list<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], String> {
     }
 }
 
-/// A reply's visible text and its calls. A call that can't be read, or one the reply ends inside,
-/// fails the turn.
-fn split_reply(reply: &str) -> Result<(String, Vec<(String, Vec<(String, String)>)>), Failed> {
+/// The tools whose calls count without their markers, which only Gemma 4 leaves out. Without a
+/// `model` asked for, the hub picks one, and it can be that.
+fn bare_call_tools<'a>(model: Option<&str>, context: Option<&'a TalkContext>) -> &'a [ToolSpec] {
+    let can_be = model.is_none_or(|model| ChatFormat::for_model(model) == ChatFormat::Gemma4);
+    context.filter(|_| can_be).map_or(&[], |c| &c.tools)
+}
+
+/// A reply's visible text and its calls (only a `framed` one has any; `tools` are the
+/// [`bare_call_tools`]). A call that can't be read, or one the reply ends inside, fails the turn.
+fn split_reply(reply: &str, framed: bool, tools: &[ToolSpec]) -> Result<(String, Vec<(String, Vec<(String, String)>)>), Failed> {
     let bad = |detail: String| Failed { detail, ..Failed::new("bad-tool-call", "the chat model wrote a call that can't be read") };
-    let mut splitter = MarkupSplitter::default();
+    let mut splitter = MarkupSplitter::for_turn_with_tools(framed, tools.iter().map(|tool| tool.name.as_str()));
     let mut visible = splitter.push(reply);
     let cut = splitter.unfinished_call();
     let (tail, bodies) = splitter.finish();
@@ -430,7 +455,7 @@ impl TalkStages for HubStages {
             std::env::var(crate::providers::claude_api::CLAUDE_MODEL_ENV).ok()
         } else { None };
         let system = context.and_then(|c| c.system.as_deref()).unwrap_or("Give a brief answer suitable for speaking aloud.");
-        let messages = turn_messages(transcript, context);
+        let messages = turn_messages(ChatFormat::for_model(&model), transcript, context);
         self.job(turn, Domain::Text, GenerateRequestJson {
             model, claude_model, domain: Some("chat".into()), thinking: Some(false),
             chat_system: Some(system_text(system, context.map_or(&[][..], |c| &c.tools))),
@@ -849,7 +874,8 @@ impl TalkTurn {
         // A frame with a picture: the answer says whether the model took it.
         let pictured = context.as_ref().is_some_and(|c| c.picture.is_some());
         // The reply's thinking and calls never reach `say` or speech.
-        let mut splitter = MarkupSplitter::default();
+        let mut framed = false;
+        let mut splitter = MarkupSplitter::for_turn(framed);
         let mut sentences = Sentences { clause: speak && context.as_ref().is_some_and(|c| c.first_clause), ..Default::default() };
         let mut speech = VecDeque::<Sentence>::new();
         let mut pieces = 0;
@@ -883,6 +909,9 @@ impl TalkTurn {
                 if !answered && matches!(poll, TalkPoll::Delta(_) | TalkPoll::Done(_)) {
                     answered = true;
                     if let Some(c) = &context {
+                        // Only now is it known what the model was given.
+                        framed = c.has_tools();
+                        splitter = MarkupSplitter::for_turn_with_tools(framed, bare_call_tools(model, Some(c)).iter().map(|tool| tool.name.as_str()));
                         let pictures = if pictured { format!(" {}", u8::from(c.picture.is_some())) } else { String::new() };
                         self.text("context", &format!("{} {} {}{pictures}", self.number, c.messages.len(), c.tools.len())).map_err(Failed::at(Stage::Send))?;
                     }
@@ -890,7 +919,7 @@ impl TalkTurn {
                 match poll {
                     TalkPoll::Delta(text) => sentences.push(&splitter.push(&text)),
                     TalkPoll::Done(text) => {
-                        let (visible, calls) = split_reply(&text)?;
+                        let (visible, calls) = split_reply(&text, framed, bare_call_tools(model, context.as_ref()))?;
                         // A reply of calls alone has nothing to say.
                         if calls.is_empty() || !visible.trim().is_empty() || !sentences.text.trim().is_empty() {
                             sentences.finish(&visible)?;
@@ -1170,5 +1199,75 @@ impl Talk {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each turn hears "hi" and gets the next reply, in pieces.
+    struct Replies(VecDeque<&'static str>);
+
+    impl TalkStages for Replies {
+        fn transcribe(&mut self, _: &Arc<TalkTurn>, _: &[i16], _: u32) -> Result<String, String> { Ok("hi".into()) }
+        fn reply(&mut self, _: &Arc<TalkTurn>, _: &str, _: Option<&str>, _: Option<&TalkContext>) -> Result<TalkJob<String>, String> {
+            let reply = self.0.pop_front().unwrap();
+            let mut pieces = reply.as_bytes().chunks(9).map(|piece| std::str::from_utf8(piece).unwrap());
+            Ok(Box::new(move || Ok(pieces.next().map_or_else(|| TalkPoll::Done(reply.into()), |piece| TalkPoll::Delta(piece.into())))))
+        }
+        fn speak(&mut self, _: &Arc<TalkTurn>, _: &str) -> Result<TalkJob<Vec<u8>>, String> { unreachable!("a text turn") }
+    }
+
+    /// What a text turn sends its caller for `reply`.
+    fn sent(frame: &str, reply: &'static str) -> Vec<String> {
+        sent_by(None, frame, reply)
+    }
+
+    fn sent_by(model: Option<&str>, frame: &str, reply: &'static str) -> Vec<String> {
+        let (sender, out) = mpsc::channel();
+        let turn = Arc::new(TalkTurn {
+            number: 1, rate: 24_000, unpaced: false, model: Ok(model.map(String::from)), out: Arc::new(Mutex::new(Output { sender, after_cancel: None })),
+            wake: Condvar::new(), state: Mutex::new(TurnState { context: Some(TalkContext::parse(frame).unwrap()), ..Default::default() }),
+        });
+        if let Err(failed) = turn.run(&mut Replies([reply].into())) { return vec![failed.reason()]; }
+        out.try_iter().filter_map(|m| match m { WebSocketOut::Text(t) => Some(t), _ => None })
+            .filter(|t| t.starts_with("say ") || t.starts_with("call ")).collect()
+    }
+
+    #[test]
+    fn a_reply_without_tools_only_quotes_a_call() {
+        let quoted = "Write <tool_call><function=f></tool_call> or </think> here.";
+        assert_eq!(sent(r#"{"speech":false}"#, quoted), [format!("say {quoted}")]);
+        let earlier = r#"{"speech":false,"messages":[{"role":"user","text":"a"},{"role":"assistant","text":"b"}]}"#;
+        assert_eq!(sent(earlier, quoted), [format!("say {quoted}")]);
+        // Instructions that only mention the tag declare no tools.
+        let explain = r#"{"speech":false,"system":"Explain the literal <tool_call> syntax"}"#;
+        let call = "<tool_call><function=f></tool_call>";
+        assert_eq!(sent(explain, call), [format!("say {call}")]);
+        // With tools, or a call in the history, the same markup is a call.
+        for frame in [
+            r#"{"speech":false,"tools":[{"name":"f"}]}"#,
+            r#"{"speech":false,"messages":[{"role":"assistant","calls":[{"name":"f"}]},{"role":"tool","text":"1"}]}"#,
+        ] {
+            assert_eq!(sent(frame, "<tool_call><function=f></tool_call>"), [r#"call 1 {"name":"f","arguments":{}}"#]);
+        }
+    }
+
+    #[test]
+    fn only_gemma4_can_leave_out_a_calls_markers() {
+        let frame = r#"{"speech":false,"tools":[{"name":"add"}]}"#;
+        let bare = "call:add{a:1,b:2}";
+        for model in [None, Some("gemma-4-e4b-vision")] {
+            assert_eq!(sent_by(model, frame, bare), [r#"call 1 {"name":"add","arguments":{"a":"1","b":"2"}}"#]);
+        }
+        assert_eq!(sent_by(Some("qwen3.8-27b"), frame, bare), [format!("say {bare}")]);
+    }
+
+    #[test]
+    fn a_verdict_keeps_the_tags_it_was_told() {
+        assert!(matches!(filter::verdict("SEND: say </think> aloud"), filter::Verdict::Send(text) if text == "say </think> aloud"));
+        assert!(matches!(filter::verdict("SKIP: <tool_call> is chatter"), filter::Verdict::Skip(text) if text == "<tool_call> is chatter"));
+        assert!(matches!(filter::verdict("say </think> aloud"), filter::Verdict::Unread));
     }
 }

@@ -259,15 +259,15 @@ fn inlined_fn_versions_probes_and_pins() {
 
     // ---- cache verify: caller's copy of leaf is one an edit of leaf rebuilds; with that edge
     // gone (leaf no longer names caller a host: the bug class it looks for) it is the one
-    // untracked copy, named, unguarded (no live session) and among the recorded inputs
+    // untracked copy, named and among the recorded inputs
     crate::owner::call(crate::owner::Class::Program, || {
         let c = codever::check_copies(&mut u, &[caller], 8);
         assert!(c.copies >= 1 && c.untracked == 0, "caller's copy of leaf is tracked: {} copies, {} untracked", c.copies, c.untracked);
         let kept = u.take_copies(leaf);
         let c = codever::check_copies(&mut u, &[caller], 8);
-        for host in kept { crate::jit::insert_inlined_into(&mut u, leaf, host); }
-        assert_eq!((c.untracked, c.unguarded), (1, 1), "the copy whose edge is gone: {:?}", c.rows.iter().map(|r| r.0).collect::<Vec<_>>());
-        assert!(c.rows.iter().any(|r| r.0 == caller && r.1.contains(&leaf_d) && !r.2 && r.3), "named as leaf's copy in caller, recorded");
+        for host in kept { crate::jit::note_inlined_copy(&mut u, leaf, host); }
+        assert_eq!(c.untracked, 1, "the copy whose edge is gone: {:?}", c.rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        assert!(c.rows.iter().any(|r| r.0 == caller && r.1.contains(&leaf_d) && r.2), "named as leaf's copy in caller, recorded");
     });
 
     // ---- count leaf: leaf's own code is instrumented; its inliners are rebuilt at their own tier
@@ -397,127 +397,23 @@ fn inlined_fn_versions_probes_and_pins() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// `if !plain(a) { two stores; an empty patchable call }` inside an inlined callee, after a call
-/// (a wait point, so the callee's copies keep their guards): the callee's O3 body holds the empty
-/// call's guarded copy, its jumps threaded, so the `if`'s body ends in the copy's guard and the
-/// guard's fast side is the `if`'s join (an emulator's lane bus read)
-const SPLIT_SOURCE: &str = r#"
-pub struct Bus { pub tick: u32, pub seen: u32 }
-pub struct Lane<'a> { pub bus: &'a mut Bus, pub tick: u32, pub slow: u32 }
-#[inline]
-pub fn note(_a: u32) {}
-#[inline]
-pub fn plain(a: u32) -> bool { a >= 64 }
-#[inline(never)]
-pub fn probe(a: u32) -> u32 { a }
-#[inline]
-pub fn lane_read(l: &mut Lane, a: u32) -> u32 {
-    let a = probe(a);
-    if !plain(a) {
-        l.slow = a | 1;
-        l.bus.tick = l.tick;
-        note(a);
-    }
-    l.bus.seen = l.bus.seen.wrapping_mul(31).wrapping_add(l.bus.tick);
-    a
-}
-pub fn caller(out: &mut u32) {
-    let mut bus = Bus { tick: 0, seen: 0 };
-    let mut i = 0u32;
-    let mut s = 0u32;
-    while i < 100 {
-        let mut l = Lane { bus: &mut bus, tick: i, slow: 0 };
-        s = s.wrapping_add(lane_read(&mut l, i));
-        s = s.wrapping_add(l.slow);
-        i += 1;
-    }
-    *out = s.wrapping_add(bus.seen);
-}
-"#;
-
 #[test]
-fn a_split_keeps_a_branch_whose_body_ends_in_an_empty_guarded_copy() {
-    isolated_test!(a_split_keeps_a_branch_whose_body_ends_in_an_empty_guarded_copy);
-    // A live session's O3 build of `caller` splits (relax_codegen::patched). The fast half must
-    // keep `lane_read`'s `if` and both stores of its body: the split read the `if` as a guard test
-    // (its body's block ends in `note`'s guard, with the same fast side) and the fast half went
-    // straight to the join, so `slow` stayed 0 and the bus kept its old stamp (rustc: 1980309814;
-    // with the stores lost: 4950, which this returned before the fix). An emulator's register
-    // accesses lost their stamps (11-19).
+fn a_frame_in_a_replaced_install_keeps_its_inline_context() {
+    isolated_test!(a_frame_in_a_replaced_install_keeps_its_inline_context);
+    // An old frame keeps its install's source and inline context, and the code it entered, when
+    // the slot moves to another patch generation; the next call runs the rebuilt caller.
     crate::borrowck::lazy::disable_gandalf();
     if std::env::var_os("RELAX_STD").is_none() {
         std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
     }
-    let dir = std::env::temp_dir().join(format!("relax-split-branch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("input.rs");
-    std::fs::write(&path, SPLIT_SOURCE).unwrap();
-    let mut session = crate::Session::default();
-    session.options.live = true;
-    session.options.opt.push("+guard".into());
-    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "split_branch", false).unwrap();
-    let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
-        let id = DefId(i as u32);
-        (d.krate == krate && prog.name(id) == n).then_some(id)
-    }).unwrap();
-    let defs = ["note", "plain", "probe", "lane_read", "caller"].map(|n| def(&prog, n));
-    let mut tcx = Tcx::new();
-    tcx.collect(&prog);
-    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
-    let mut u = Unit::new(prog, tcx, core);
-    let up = &mut *u as *mut Unit;
-    unsafe { UNIT = up };
-    assert!(u.tier1.is_some(), "the fixture needs O3");
-    let ids = crate::owner::call(crate::owner::Class::Program, || {
-        let ids = defs.map(|d| u.fn_id(FnKey::Inst(d, Vec::new())));
-        for &id in &ids {
-            let c = unsafe { compile_fn(up, id) }.unwrap();
-            u.install(id, &c.0, &c.2, c.1, 0).unwrap();
-        }
-        ids
-    });
-    let caller = ids[4];
-    assert_eq!(unsafe { run(up, caller) }, 1980309814, "the O1 build");
-    // `lane_read` hot first: its O3 body is the one `caller`'s build takes in, guards threaded
-    assert!(unsafe { compile_tier1(up, ids[3]) }, "O3 build of lane_read");
-    assert!(unsafe { compile_tier1(up, caller) }, "O3 build of caller");
-    crate::owner::call(crate::owner::Class::Program, || {
-        let f = &u.fns[caller as usize];
-        let mut pat = None;
-        f.meta().pc_map.each(|o, p| {
-            if o < f.code_len && relax_backend::rir::pos_patched(p) {
-                pat = Some(f.code + u64::from(o));
-                return false;
-            }
-            true
-        });
-        let pc = pat.unwrap_or_else(|| panic!("caller's O3 code has a patched path: {}", f.meta().rir.as_ref().map(|r| r.dump()).unwrap_or_default()));
-        assert!(codever::describe_pc(&u, &mut codever::Resolver::new(), pc).unwrap().patched);
-        assert!(codever::in_patched_path(&u, caller, f.code, pc));
-    });
-    assert_eq!(unsafe { run(up, caller) }, 1980309814, "the split O3 build's fast half keeps the branch and both stores");
-    unsafe { UNIT = std::ptr::null_mut() };
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_frame_in_a_patched_path_is_named() {
-    isolated_test!(a_frame_in_a_patched_path_is_named);
-    // Both machine functions belong to one install. An old frame keeps that install's
-    // source and inline context when the slot moves to another patch generation.
-    crate::borrowck::lazy::disable_gandalf();
-    if std::env::var_os("RELAX_STD").is_none() {
-        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
-    }
-    let dir = std::env::temp_dir().join(format!("relax-patched-path-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relax-replaced-install-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("input.rs");
     std::fs::write(&path, SOURCE).unwrap();
     let mut session = crate::Session::default();
     session.options.live = true;
-    session.options.opt = vec!["+guard".into(), "+outline".into()];
     std::env::remove_var("RELAX_OUTLINE_WHOLE");
-    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "patched_path", false).unwrap();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "replaced_install", false).unwrap();
     let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = DefId(i as u32);
         (d.krate == krate && prog.name(id) == n).then_some(id)
@@ -545,44 +441,33 @@ fn a_frame_in_a_patched_path_is_named() {
         assert!(crate::invalid::group_of(&u, caller, 0, &[]).is_some());
     });
     assert!(unsafe { compile_tier1(up, caller) }, "O3 build of caller");
-    let ver = |u: &Unit| unsafe { (*tier_rec(&u.slots, caller).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
     let code = u.fns[caller as usize].code;
-    let part = joined_install(&u, caller, 2, origin::FRESH);
     let (pc, location) = crate::owner::call(crate::owner::Class::Program, || {
         let mut pc = None;
         let lines = codever::target_lines(&u, &[(leaf, None)]);
         u.fns[caller as usize].meta().pc_map.each(|o, p| {
             let at = code + u64::from(o);
-            if (part..code + u64::from(u.fns[caller as usize].code_len)).contains(&at)
+            if o < u.fns[caller as usize].code_len
                 && relax_backend::rir::pos_ctx(p) != 0 && lines.iter().any(|l| l.holds(&u, p)) {
                 pc = Some((at, u.pos_str(relax_backend::rir::pos_file(p), p as u32)));
                 return false;
             }
             true
         });
-        pc.expect("an inlined instruction of leaf in P")
+        pc.expect("an instruction of leaf's copy in caller")
     });
     let check = |u: &Unit, state: &str| {
         let mut r = codever::Resolver::new();
         let d = codever::describe_pc(u, &mut r, pc).unwrap();
         assert_eq!((d.slot, d.start, d.state), (caller, code, state));
         let (name, at, module, json) = codever::frame_fields(u, &d);
-        assert_eq!(name, "patched_path::leaf");
+        assert_eq!(name, "replaced_install::leaf");
         assert_eq!(at, location, "the saved instruction's file, line and column");
-        assert!(module.contains("patched path of patched_path::caller") && module.contains("inlined at"), "{module}");
-        assert!(json.contains("\"patched_path\"") && json.contains("\"inlined_into\":\"patched_path::caller\"")
-            && json.contains("\"inline_stack\":[{\"fn\":\"patched_path::leaf\""), "{json}");
-        assert!(d.patched && codever::in_patched_path(u, caller, code, pc));
-        assert!(codever::describe_pc(u, &mut r, part).unwrap().patched, "P's entry before its first source line");
-        assert!(codever::in_patched_path(u, caller, code, part));
-        let fast = codever::describe_pc(u, &mut r, code).unwrap();
-        assert!(!fast.patched && !codever::frame_fields(u, &fast).2.contains("patched path"));
-        assert!(!codever::in_patched_path(u, caller, code, code + u64::from(d.len)), "past this install");
+        assert!(module.contains("inlined at"), "{module}");
+        assert!(json.contains("\"inlined_into\":\"replaced_install::caller\"")
+            && json.contains("\"inline_stack\":[{\"fn\":\"replaced_install::leaf\""), "{json}");
     };
-    crate::owner::call(crate::owner::Class::Program, || {
-        check(&u, "installed");
-        assert_eq!(ver(&u), 0);
-    });
+    crate::owner::call(crate::owner::Class::Program, || check(&u, "installed"));
     let run_saved = || {
         let mut result = 0u32;
         unsafe { call_jit(up, code, &mut result as *mut u32 as u64) }.map_err(|p| p.message).unwrap();
@@ -593,9 +478,8 @@ fn a_frame_in_a_patched_path_is_named() {
         file, path: path.to_string_lossy().into_owned(), src: SOURCE.replace("z ^ 7", "(z ^ 7) + 1").replacen("*out = s;", "*out = s + 2;", 1).into_bytes(),
     }]) };
     assert_eq!(change.rung, crate::reload::Rung::Patch, "{:?}", change.lines);
-    assert_ne!(ver(&u), 0, "the changed leaf moves the copy version the saved host reads");
-    assert_eq!(run_saved(), 10084, "the original entry runs the changed leaf through P");
-    assert_eq!(unsafe { run(up, caller) }, 10086, "the replacement also adds two");
+    assert_eq!(run_saved(), 9984, "the original code keeps its copy of leaf");
+    assert_eq!(unsafe { run(up, caller) }, 10086, "the replacement runs the changed leaf and adds two");
     crate::owner::call(crate::owner::Class::Program, || {
         check(&u, "replaced");
         u.restore_before(caller, change.group);
@@ -603,21 +487,6 @@ fn a_frame_in_a_patched_path_is_named() {
     });
     unsafe { UNIT = std::ptr::null_mut() };
     std::fs::remove_dir_all(&dir).ok();
-}
-
-fn joined_install(u: &Unit, slot: u32, version: u32, origin: u8) -> u64 {
-    let f = &u.fns[slot as usize];
-    let start = f.code;
-    let t = u.code.read().unwrap();
-    assert_eq!(t.version_of(start).map(|(v, n, _)| (v, n)), Some((version, version)), "one version per install");
-    assert_eq!(t.kind_of(start), CodeKind::new(tier::O3, origin), "O3 install origin");
-    let part = t.function_base(start, start + u64::from(f.code_len) - 1);
-    assert!(part > start, "P has its own function base");
-    assert_eq!(t.function_base(start, part - 1), start, "last byte of the host");
-    assert_eq!(t.function_base(start, part), part, "first byte of P");
-    assert_eq!(t.entry_at(part), Some((start, f.code_len, slot)), "P belongs to the host slot");
-    assert_eq!(unwind_starts(&t, start, start + u64::from(f.code_len)), [start, part], "both unwind trailers");
-    part
 }
 
 #[test]
@@ -722,7 +591,7 @@ pub fn panicking(out: &mut [u32; 2]) {
 }
 "#;
     let Some((phase, path)) = joined_body_phases("joined_bodies_unwind_once_and_show_the_parts_locals",
-        PROGRAM, "outlined_leaf,outlined_host", &["cold", "warm", "image"]) else { return };
+        PROGRAM, "outlined_leaf,outlined_host", &["cold", "warm", "image", "corrupt"]) else { return };
     crate::borrowck::lazy::disable_gandalf();
     let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "joined_body", false).unwrap();
     let def = |name| (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.def(d).krate == krate && prog.name(d) == name).unwrap();
@@ -734,21 +603,39 @@ pub fn panicking(out: &mut [u32; 2]) {
     let (ids, plain, [normal, panicking]) = crate::owner::call(crate::owner::Class::Program, || {
         let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
         cache.mode = crate::cache::Mode::On;
-        if phase == "image" {
+        if matches!(phase.as_str(), "image" | "corrupt") {
             cache.load_manifest(krate);
             assert!(cache.has_startup_image(), "the cold run wrote a startup image");
         }
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         let ids = [leaf, host].map(|d| u.fn_id(FnKey::Inst(d, vec![])));
         let plain = u.fn_id(FnKey::Inst(normal, vec![]));
+        if phase == "cold" {
+            // prelink checks the part of an O3 entry before it places it
+            unsafe { compile_o3_always(up, ids[1]) }.expect("the host's first install is O3");
+        }
         (ids, plain, [normal, panicking].map(|d| u.entry(u.fn_id(FnKey::Inst(d, vec![])))))
     });
     if phase == "image" {
         assert!(unsafe { prelink_startup(up) } >= ids.len(), "startup image placed before the first call");
+    } else if phase == "corrupt" {
+        unsafe { prelink_startup(up) };
+        assert!(!u.fns[ids[1] as usize].is_compiled(), "prelink left the malformed host uninstalled");
+        assert!(u.cache.as_ref().unwrap().stats.prelink_failed > 0, "prelink rejected the malformed image slot");
     }
     let mut out = [0u32; 2];
     unsafe { call_jit(up, normal, out.as_mut_ptr() as u64) }.map_err(|p| p.message).unwrap();
     assert_eq!(out, [5, 11], "{phase}: return and normal drops");
+    if phase == "corrupt" {
+        let tables = u.code.read().unwrap();
+        let bodies = tables.bodies_of(ids[1]);
+        assert_eq!(bodies.len(), 1, "the corrupt entry never installed");
+        assert_eq!(bodies[0].2.origin, origin::FRESH, "a malformed part compiles fresh on demand");
+        assert!(u.cache.as_ref().unwrap().stats.link_fail > 0, "the recorded entry failed to link");
+        drop(tables);
+        std::mem::forget(u);
+        return;
+    }
     // Releasing a watched panic can instrument its leaf for the next restart. Inspect the
     // installs that will run, and identify that same leaf by its body start at the park.
     let starts = crate::owner::call(crate::owner::Class::Program, || ids.map(|id| u.fns[id as usize].code));
@@ -785,8 +672,17 @@ pub fn panicking(out: &mut [u32; 2]) {
             u.cache = Some(cache);
         });
     }
+    if phase == "image" {
+        // The final process tries prelink and demand-link on this same host.
+        crate::owner::call(crate::owner::Class::Program, || {
+            let mut cache = u.cache.take().unwrap();
+            cache.corrupt_recorded_part(&u, ids[1]);
+            cache.mode = crate::cache::Mode::ReadOnly;
+            u.cache = Some(cache);
+        });
+    }
     crate::inspect::start("joined_body");
-    let (ran, seen) = watch_part(up, starts[0], "outlined_leaf", ["seen", "n"], || {}, || {
+    let (ran, seen) = watch_part(up, starts[0], "outlined_leaf", ["seen", "n"], || {
         unsafe { call_jit(up, panicking, out.as_mut_ptr() as u64) }
     });
     assert_eq!(seen.len(), 1, "{phase}: one park: {seen:?}");
@@ -800,7 +696,7 @@ pub fn panicking(out: &mut [u32; 2]) {
     std::mem::forget(u);
 }
 
-fn watch_part<T>(up: *mut Unit, start: u64, host: &str, locals: [&str; 2], mut on_wait: impl FnMut() + Send, run: impl FnOnce() -> T)
+fn watch_part<T>(up: *mut Unit, start: u64, host: &str, locals: [&str; 2], run: impl FnOnce() -> T)
     -> (T, Vec<(u64, String, Result<[u32; 2], String>)>) {
     fn parked_locals(u: &Unit, start: u64, regs: &[u64], host: &str, locals: [&str; 2]) -> Result<[u32; 2], String> {
         use crate::inspect::vars;
@@ -828,7 +724,6 @@ fn watch_part<T>(up: *mut Unit, start: u64, host: &str, locals: [&str; 2], mut o
             use crate::inspect::events;
             let mut seen = Vec::new();
             loop {
-                on_wait();
                 for (id, _, _, message, _) in events::parked_now() {
                     if seen.iter().any(|(k, _, _)| *k == id) { continue; }
                     let values = events::parked_regs(Some(id)).ok_or("missing parked registers".to_string()).and_then(|(_, regs)| {
@@ -845,144 +740,4 @@ fn watch_part<T>(up: *mut Unit, start: u64, host: &str, locals: [&str; 2], mut o
         drop(done);
         (ran, watcher.join().unwrap())
     })
-}
-
-#[test]
-fn a_live_exit_unwinds_and_shows_the_hosts_locals_in_the_part() {
-    const PROGRAM: &str = r#"
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
-static ADDRESS: AtomicUsize = AtomicUsize::new(0);
-struct D<F: Fn()>(F);
-impl<F: Fn()> Drop for D<F> { fn drop(&mut self) { (self.0)(); } }
-#[inline]
-fn leaf(n: u32) -> u32 { n + 1 }
-#[inline(never)]
-fn escape(shared: *mut u32, gate: &AtomicU32) {
-    ADDRESS.store(shared as usize, SeqCst);
-    if gate.load(SeqCst) == 4 { return; }
-    gate.store(1, SeqCst);
-    while gate.load(SeqCst) == 1 { std::thread::yield_now(); }
-}
-#[inline(never)]
-pub fn host(state: &[AtomicU32; 4]) {
-    let mut shared = 7u32;
-    let _before = D(|| { state[1].fetch_add(1, SeqCst); });
-    escape(&raw mut shared, &state[0]);
-    let seen = leaf(shared);
-    shared = seen + 1;
-    let _after = D(|| {
-        state[3].store(shared * 100 + seen, SeqCst);
-        state[2].fetch_add(1, SeqCst);
-    });
-    let alias = ADDRESS.load(SeqCst) as *const u32;
-    if unsafe { *alias } == 11 && shared == 11 && state[0].load(SeqCst) != 4 { panic!("patched host panics") }
-}
-pub fn drive(addr: usize) {
-    let result = std::thread::spawn(move || host(unsafe { &*(addr as *const [AtomicU32; 4]) })).join();
-    let state = unsafe { &*(addr as *const [AtomicU32; 4]) };
-    if result.is_err() { state[0].store(3, SeqCst); }
-}
-"#;
-    let Some((phase, path)) = joined_body_phases("a_live_exit_unwinds_and_shows_the_hosts_locals_in_the_part",
-        PROGRAM, "", &["cold", "warm", "image", "corrupt"]) else { return };
-    crate::borrowck::lazy::disable_gandalf();
-    let mut session = crate::Session::default();
-    session.options.live = true;
-    session.options.opt = vec!["+guard".into(), "+outline".into()];
-    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "live_part", false).unwrap();
-    let [leaf, host, driver] = ["leaf", "host", "drive"].map(|name|
-        (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.def(d).krate == krate && prog.name(d) == name).unwrap());
-    let file = prog.def(leaf).file;
-    let mut tcx = Tcx::new();
-    tcx.collect(&prog);
-    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
-    let mut u = Unit::new(prog, tcx, core);
-    let up = &mut *u as *mut Unit;
-    unsafe { UNIT = up };
-    let (leaf, host, drive) = crate::owner::call(crate::owner::Class::Program, || {
-        let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
-        if phase == "cold" { cache.mode = crate::cache::Mode::On; }
-        if matches!(phase.as_str(), "image" | "corrupt") {
-            cache.load_manifest(krate);
-            assert!(cache.has_startup_image(), "the zero-version host has a startup image");
-        }
-        u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
-        let [leaf, host, driver] = [leaf, host, driver].map(|d| u.fn_id(FnKey::Inst(d, vec![])));
-        if phase == "cold" {
-            let (body, map, relocs) = unsafe { compile_fn(up, leaf) }.unwrap();
-            u.install(leaf, &body, &relocs, map, 0).unwrap();
-            unsafe { compile_o3_always(up, host) }.expect("the producer builds the host's first O3 install");
-        }
-        (leaf, host, u.entry(driver))
-    });
-    if phase == "image" {
-        assert!(unsafe { prelink_startup(up) } > 0, "the image placed code before the first call");
-    } else if phase == "corrupt" {
-        unsafe { prelink_startup(up) };
-        assert!(!u.fns[host as usize].is_compiled(), "prelink left the malformed host uninstalled");
-        assert!(u.cache.as_ref().unwrap().stats.prelink_failed > 0, "prelink rejected the malformed image slot");
-    }
-    // The same call links the disk entry, or compiles the host on a miss.
-    let normal = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
-    normal[0].store(4, Ordering::Release);
-    let call = |at| unsafe { call_jit(up, at, normal.as_ptr() as u64) }.map_err(|p| p.message).unwrap();
-    call(u.entry(host));
-    assert_eq!(normal[3].load(Ordering::Acquire), 908, "{phase}: the unpatched call returns shared=9 and seen=8");
-    if phase == "corrupt" {
-        let t = u.code.read().unwrap();
-        let bodies = t.bodies_of(host);
-        assert_eq!(bodies.len(), 1, "the corrupt entry never installed");
-        assert_eq!(bodies[0].2.origin, origin::FRESH, "a malformed part compiles fresh on demand");
-        assert!(u.cache.as_ref().unwrap().stats.link_fail > 0, "the recorded entry failed to link");
-        unsafe { UNIT = std::ptr::null_mut() };
-        return;
-    }
-    let start = u.fns[host as usize].code;
-    crate::owner::call(crate::owner::Class::Program, || {
-        let origin = match phase.as_str() { "cold" => origin::FRESH, "warm" => origin::CACHE, "image" => origin::IMAGE, _ => unreachable!() };
-        joined_install(&u, host, 1, origin);
-        assert_eq!(copy_ver(&u, host).unwrap().1, 0, "{phase}: exits start at the recorded copy version");
-        assert!(u.copy_hosts_of(leaf).contains(&host), "{phase}: P's leaf flag guards the host");
-        if phase == "cold" {
-            u.flush_cache_records();
-            let mut cache = u.cache.take().unwrap();
-            assert!(cache.record_manifest(&u, krate, &[host], 1, &|| false), "snapshot the real O3 install before the edit");
-            cache.flush().unwrap();
-            cache.mode = crate::cache::Mode::ReadOnly;
-            u.cache = Some(cache);
-        } else if phase == "image" {
-            // The final process tries prelink and demand-link on this same host.
-            let mut cache = u.cache.take().unwrap();
-            cache.corrupt_recorded_part(&u, host);
-            u.cache = Some(cache);
-        }
-    });
-    let state = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
-    let mut change = None;
-    let addr = up as usize;
-    crate::inspect::start("live_part");
-    let (ran, seen) = watch_part(up, start, "live_part::host", ["shared", "seen"], || {
-        if state[0].load(Ordering::Acquire) == 1 {
-            let outcome = unsafe { crate::reload::apply(addr as *mut Unit, vec![crate::reload::Edit {
-                file, path: path.to_string_lossy().into_owned(), src: PROGRAM.replace("{ n + 1 }", "{ n + 3 }").into_bytes(),
-            }]) };
-            change = Some((outcome.rung, outcome.lines));
-            state[0].store(2, Ordering::Release);
-        }
-    }, || unsafe { call_jit(up, drive, state.as_ptr() as u64) });
-    let (rung, lines) = change.expect("the fast half escaped its slot before the edit");
-    assert_eq!(rung, crate::reload::Rung::Patch, "{lines:?}");
-    assert_eq!(seen.len(), 1, "one panic park: {seen:?}");
-    assert!(seen[0].1.contains("patched host panics"), "{seen:?}");
-    assert_eq!(seen[0].2, Ok([11, 10]), "the shared slot and the patched leaf's result at the park");
-    ran.map_err(|p| p.message).unwrap();
-    assert_eq!(state[0].load(Ordering::Acquire), 3, "the JIT thread unwound to its join");
-    assert_eq!(state[1].load(Ordering::Acquire), 1, "the guard created before the exit dropped once");
-    assert_eq!(state[2].load(Ordering::Acquire), 1, "the guard created in P dropped once");
-    assert_eq!(state[3].load(Ordering::Acquire), 1110, "the cleanup read both locals from their live homes");
-    assert!(u.fns[leaf as usize].is_patched(Ordering::Acquire), "{phase}: the edit set P's leaf flag");
-    assert_ne!(copy_ver(&u, host).unwrap().1, 0, "{phase}: patching the leaf moved the host's copy version");
-    call(start);
-    assert_eq!(normal[3].load(Ordering::Acquire), 1110, "{phase}: the saved exit returns the slow leaf's values");
-    unsafe { UNIT = std::ptr::null_mut() };
 }

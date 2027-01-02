@@ -103,18 +103,26 @@ impl<B: DmaMem> PayloadCache<B> for NonCached {
     fn invalidate(&self, _: &B, _: usize, _: usize) {}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsrClear {
     Read,
     WriteOne,
 }
 
-/// [PROVISIONAL] Board-verified offsets for one extra queue using the shared upper words.
+/// Offsets of one extra queue's base registers. They use the shared upper words.
 #[derive(Clone, Copy)]
 pub struct QueueBases {
     pub rbqp: u32,
     pub tbqp: u32,
 }
+
+/// AMD UG1087, receive_q1_ptr and transmit_q1_ptr.
+const Q1: QueueBases = QueueBases { rbqp: 0x480, tbqp: 0x440 };
+/// AMD UG1087, designcfg_debug1: ISR clears on read instead of on write.
+const DCFG1_READ_CLEAR: u32 = 1 << 23;
+/// The fastest clock the largest MDIO divider brings down to the 2.5 MHz of IEEE 802.3.
+/// The RP1 datasheet does not name the MAC's management clock; clk_sys runs at 200 MHz.
+const MAX_PCLK_HZ: u32 = 224 * 2_500_000;
 
 pub struct Config {
     pub mac: [u8; 6],
@@ -129,6 +137,16 @@ pub struct Config {
 impl Config {
     pub fn new(mac: [u8; 6], pclk_hz: u32, isr_clear: IsrClear) -> Self {
         Self { mac, pclk_hz, isr_clear, secondary: [None; 7], set_rgmii: true }
+    }
+
+    /// What the capability registers of `gem` tell. `start` refuses a second extra queue: its
+    /// registers are undocumented.
+    pub fn detect(mac: [u8; 6], gem: &impl Mmio) -> Self {
+        let caps = capabilities(gem);
+        let clear = if caps[0] & DCFG1_READ_CLEAR != 0 { IsrClear::Read } else { IsrClear::WriteOne };
+        let mut config = Self::new(mac, MAX_PCLK_HZ, clear);
+        config.secondary[0] = (caps[5] & 2 != 0).then_some(Q1);
+        config
     }
 
     fn validate(&self, dcfg6: u32) -> Result<(), HalError> {
@@ -405,22 +423,22 @@ impl<M: Mmio, B: DmaMem, C: PayloadCache<B>> NetDevice for Gem<M, B, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mock::{Buffer, Pool, Regs, Timer};
     use core::cell::{Cell, RefCell};
     use std::vec::Vec;
 
-    struct Mock {
-        regs: Regs,
-        phy: [Cell<u16>; 32],
+    pub(crate) struct Mock {
+        pub regs: Regs,
+        pub phy: [Cell<u16>; 32],
         address: u8,
         stuck_after_man: Cell<bool>,
         latched_low: Cell<bool>,
     }
 
     impl Mock {
-        fn new(address: u8) -> Self {
+        pub fn new(address: u8) -> Self {
             let m = Self {
                 regs: Regs::default(), phy: Default::default(), address,
                 stuck_after_man: Cell::new(false), latched_low: Cell::new(true),
@@ -482,6 +500,26 @@ mod tests {
 
     fn config() -> Config {
         Config::new([2, 1, 2, 3, 4, 5], 240_000_000, IsrClear::WriteOne)
+    }
+
+    #[test]
+    fn configuration_follows_the_capability_registers() {
+        let m = Mock::new(1);
+        let clock = Timer::default();
+        let start = |m| Gem::start(m, &mut Pool::new(0), &clock, Config::detect([2, 1, 2, 3, 4, 5], m), NonCached);
+        let nic = start(&m).ok().unwrap();
+        assert_eq!(nic.clear, IsrClear::WriteOne);
+        assert_eq!(m.r32(NCFGR) >> 18 & 7, 7);
+        m.regs.set(DCFG1, DCFG1_READ_CLEAR);
+        m.regs.set(DCFG1 + 20, (1 << 23) | 3);
+        let nic = start(&m).ok().unwrap();
+        assert_eq!(nic.clear, IsrClear::Read);
+        // The unused queue is parked on the descriptor behind both rings.
+        assert_eq!((m.r32(0x440), m.r32(0x480)), (PARK as u32, PARK as u32));
+        for dcfg6 in [0, (1 << 23) | 7, u32::MAX] {
+            m.regs.set(DCFG1 + 20, dcfg6);
+            assert!(matches!(start(&m), Err(HalError::Unsupported)));
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ mod drv;
 mod entropy;
 #[cfg(target_arch = "x86_64")]
 mod dev;
-#[cfg(any(target_arch = "x86_64", feature = "board-virt"))]
+#[cfg(any(target_arch = "x86_64", all(feature = "board-rk3399", not(feature = "board-apple"))))]
 mod executive;
 #[cfg(target_arch = "x86_64")]
 mod kexec;
@@ -59,7 +59,7 @@ mod x64 {
     use crate::arch::x86_64::percpu::{self, cpu};
     use crate::arch::x86_64::smp;
     use crate::arch::x86_64::watchdog::subsystem;
-    use crate::arch::x86_64::{apic, cli, flight, gdt, idt, init_cpu_state, rdmsr, read_cr0, time, CR0_WP, EFER_NXE, MSR_EFER, MSR_PAT};
+    use crate::arch::x86_64::{apic, cli, cpu_power, flight, gdt, idt, init_cpu_state, rdmsr, read_cr0, time, CR0_WP, EFER_NXE, MSR_EFER, MSR_PAT};
     use crate::dev::serial::{self, RawWriter};
     use crate::dev::{self, console, gop};
     use crate::mm::heap::KernelHeap;
@@ -318,6 +318,7 @@ mod x64 {
             log.append(&line.buf[..line.len]);
         }
 
+        cpu_power::init_bsp();
         sched::init_bsp();
         smp::bring_up(bi);
         apic::timer_enable_oneshot(sched::futex::next_deadline_ns());
@@ -426,7 +427,6 @@ mod x64 {
         }
         match store::mount() {
             Ok(()) => {
-                store::import_ram_seed(bi);
                 store::harvest_crashes();
                 let _ = store::with(|s| {
                     kprintln!(
@@ -447,7 +447,8 @@ mod x64 {
         flight::note(flight::Event::Milestone, 1, store::store_seq(), 0);
         #[cfg(feature = "selftest")]
         inject_crash_if_asked();
-        // Before anything that could hang: is this the trial boot of a staged kernel?
+        // Before anything that could hang: is this the trial boot of a staged kernel, or one that
+        // goes on into another? The one that stays also commits what waits in the store.
         crate::self_update::on_boot(bi);
         if let Some(tid) = net_safe::start() {
             kprintln!("[net-safe] thread {} answers on UDP port {}", tid, makepad_os_core::abi::NET_SAFE_UDP_PORT);
@@ -457,6 +458,10 @@ mod x64 {
             }
         }
         kprintln!("[boot] epoch {} up {} ms after entry", bi.boot_epoch, time::monotonic_ns() / 1_000_000);
+        let mhz = cpu_power::core_mhz(0, time::monotonic_ns());
+        if mhz != 0 {
+            kprintln!("[cpu-power] core 0 ran at {} MHz", mhz);
+        }
         #[cfg(feature = "selftest")]
         {
             let passed = crate::selftest::run(bi) && sched::selftest::run();
@@ -482,6 +487,7 @@ mod x64 {
             // A self-test kernel the loader also handed an image runs it after its tests; the
             // image ends the run through `kernel_exit`.
             if bi.initrd_len != 0 && crate::pal::start_jit_host(bi).is_some() {
+                crate::self_update::mark_chainload_booted();
                 loop {
                     kexec::serve_ota(None);
                 }
@@ -492,7 +498,7 @@ mod x64 {
         {
             // The image runs on its own threads; this one stays the kernel's line to the
             // outside (and the only one a kexec is done from).
-            crate::pal::start_jit_host(bi);
+            if crate::pal::start_jit_host(bi).is_some() { crate::self_update::mark_chainload_booted(); }
             loop {
                 kexec::serve_ota(None);
             }

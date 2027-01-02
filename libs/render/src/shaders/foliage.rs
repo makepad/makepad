@@ -80,7 +80,7 @@ script_mod! {
         // The normal map over the uvs' screen-space frame (cards carry no
         // tangents); Z is rebuilt (BC5 normal maps store only XY).
         leaf_relief: fn(n: vec3, dp1: vec3, dp2: vec3, du1: vec2, du2: vec2) -> vec3 {
-            let xy = (self.normal_map.sample_grad_repeat(self.v_uv, du1, du2).xy * 2.0 - vec2(1.0, 1.0)) * self.normal_scale
+            let xy = (self.normal_map.sample_grad_repeat(self.v_uv, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y).xy * 2.0 - vec2(1.0, 1.0)) * self.normal_scale
             let det = du1.x * du2.y - du1.y * du2.x
             if abs(det) < 0.00000001 { return n }
             let side = sign(det)
@@ -153,7 +153,7 @@ script_mod! {
             var lit = self.foliage_lit(albedo, n, broad, v, l, wp, ao, ao_pack, vis, through)
             // Few leaves glow: the rest skip the read.
             if dot(self.emissive, self.emissive) > 0.0 {
-                lit += self.to_scene(self.emissive_map.sample_grad_repeat(self.v_uv, du1, du2).xyz) * self.emissive
+                lit += self.to_scene(self.emissive_map.sample_grad_repeat(self.v_uv, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y).xyz) * self.emissive
             }
             return self.csm_debug_view(vec4(self.scene_fogged(self.to_display(lit), self.v_fog, wp, self.fog_density), self.cut_alpha(cut)), wp, n)
         }

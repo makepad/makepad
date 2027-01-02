@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
 use std::collections::HashMap;
 
 use crate::node::{AttrNamespace, ElementData, Node, NodeData, NodeId, PseudoState};
@@ -27,14 +28,14 @@ use crate::tree::Dom;
 pub struct ElementSnapshot {
     pub node: NodeId,
     /// The `id` attribute (no namespace) before the first mutation.
-    pub id: Option<String>,
+    pub id: Option<CompactStr>,
     /// The classes before the first mutation.
-    pub classes: Vec<String>,
+    pub classes: Vec<CompactStr>,
     /// The pseudo-class state before the first mutation.
     pub pseudo: PseudoState,
     /// Each mutated attribute in order of its first mutation, with its value
     /// before that: `Some(old)` when it was present, `None` when it was added.
-    pub attrs: Vec<(AttrNamespace, String, Option<String>)>,
+    pub attrs: Vec<(AttrNamespace, CompactStr, Option<CompactStr>)>,
     /// True when the form control state (checkedness, value, ...) changed
     /// ([`Dom::form_state_mut`]): it is not recorded, so the element counts as
     /// changed in every way a selector can read.
@@ -50,7 +51,7 @@ impl ElementSnapshot {
     fn capture(node: NodeId, data: &ElementData) -> Self {
         Self {
             node,
-            id: data.id().map(str::to_string),
+            id: data.id().map(CompactStr::from),
             classes: data.classes.clone(),
             pseudo: data.pseudo,
             attrs: Vec::new(),
@@ -111,7 +112,7 @@ impl ElementSnapshotStore {
     pub(crate) fn note_attr(&mut self, node: NodeId, data: &ElementData, ns: AttrNamespace, name: &str) {
         let snap = self.entry(node, data);
         if snap.old_attr(ns, name).is_none() {
-            snap.attrs.push((ns, name.to_string(), data.attr_ns(ns, name).map(str::to_string)));
+            snap.attrs.push((ns, name.into(), data.attr_ns(ns, name).map(CompactStr::from)));
         }
     }
 

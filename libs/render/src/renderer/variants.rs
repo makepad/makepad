@@ -657,7 +657,12 @@ pub(super) fn in_occluder_fade(eye: Vec3f, focus: Vec3f, center: Vec3f, radius: 
     let ol = of.length().max(0.001);
     let t = ((center - eye).dot(of) / ol).clamp(0.0, ol);
     let closest = eye + of * (t / ol);
-    (center - closest).length() - radius < (1.05 + 0.22 * ol).max(1.2) + 0.1
+    (center - closest).length() - radius < occluder_fade_reach(eye, focus)
+}
+
+/// How far from the eye-to-focus segment the fade can cut a pixel.
+pub(super) fn occluder_fade_reach(eye: Vec3f, focus: Vec3f) -> f32 {
+    (1.05 + 0.22 * (focus - eye).length().max(0.001)).max(1.2) + 0.1
 }
 
 /// A world-space bounding sphere of the local box `min..max` under
@@ -788,7 +793,7 @@ pub(crate) mod tests {
             }).as_object().unwrap();
             let mut textured = sphere.clone();
             let sample = vm.object_method(hooks, id!(traced_base)).as_object().unwrap();
-            textured.set_hook(vm, live_id!(traced_base), sample).unwrap();
+            textured.set_hook(vm, id!(traced_base), sample).unwrap();
             let lane = ModelLane::Pbr;
             let base_id = lane.shader(vm, Some(base)).expect("traced base shader");
             for (clip, reflections) in [(false, false), (false, true), (true, true)] {
@@ -806,7 +811,7 @@ pub(crate) mod tests {
                 assert!(same_layout(vm.cx(), base_id, id), "{features:?}: traced binding layout changed");
                 let textures = &vm.cx().draw_shaders[id.index].mapping.textures;
                 let names: Vec<_> = textures.iter().map(|t| t.id).collect();
-                for map in [live_id!(normal_map), live_id!(cookie_atlas), live_id!(orm_map), live_id!(emissive_map)] {
+                for map in [id!(normal_map), id!(cookie_atlas), id!(orm_map), id!(emissive_map)] {
                     assert!(!names.contains(&map), "{features:?}: mesh texture {map} declared in traced layout");
                 }
                 assert!(names.len() <= makepad_draw::DRAW_CALL_TEXTURE_SLOTS);
@@ -834,7 +839,7 @@ pub(crate) mod tests {
                 }
                 let bound: std::collections::HashSet<_> = names.iter().map(|id| format!("tex_{id}")).collect();
                 assert!(read.iter().all(|name| bound.contains(*name)), "{label}: fragment sampler without a binding");
-                let vertex_only = names.contains(&live_id!(morph_map)) && !read.contains("tex_morph_map");
+                let vertex_only = names.contains(&id!(morph_map)) && !read.contains("tex_morph_map");
                 let fragment_slots = names.len() - usize::from(vertex_only);
                 assert!(fragment_slots <= 16, "{label}: {fragment_slots} fragment slots, {names:?}");
                 assert!(read.len() <= 16, "{label}: {} fragment texture units: {read:?}", read.len());
@@ -969,13 +974,13 @@ pub(crate) mod tests {
                 assert!(call.options.cull_mode == expected_cull && call.options.depth_write && !call.options.alpha_blend,
                     "{label}: Outside uses the recipe's culling and draws opaque with depth writes");
                 let bindings = &draw.draw_shaders[call.draw_shader_id.index].mapping.textures;
-                for (name, expected) in [(live_id!(ssao_map), &texture), (live_id!(trace_palette), &palette)] {
+                for (name, expected) in [(id!(ssao_map), &texture), (id!(trace_palette), &palette)] {
                     let slot = bindings.iter().position(|t| t.id == name).unwrap();
                     assert_eq!(call.texture_slots[slot].as_ref().map(Texture::texture_id), Some(expected.texture_id()),
                         "the traced draw lost its {name} binding");
                 }
                 if let Some((_, depth, _)) = renderer.gpu_baker.csm_binding().filter(|(frame, _, _)| frame.on) {
-                    let slot = bindings.iter().position(|t| t.id == live_id!(csm_map)).expect("Outside must receive cascade shadows");
+                    let slot = bindings.iter().position(|t| t.id == id!(csm_map)).expect("Outside must receive cascade shadows");
                     assert_eq!(call.texture_slots[slot].as_ref().map(Texture::texture_id), Some(depth.texture_id()),
                         "{label}: the prewarmed Outside shader must bind the fitted cascade depth");
                 }
@@ -993,7 +998,7 @@ pub(crate) mod tests {
                                   Failed(web_reason.into())].into_iter().enumerate() {
             if frame == 1 {
                 let mut recipe = TracedSurfaceRecipe::default();
-                recipe.textures = vec![(live_id!(trace_palette), palette.clone())].into();
+                recipe.textures = vec![(id!(trace_palette), palette.clone())].into();
                 renderer.install_traced_surface("surface".into(), recipe);
                 renderer.prewarm_traced_surfaces(&mut cx, pass.draw_pass_id());
                 let program = renderer.traced_programs.get_mut("surface").unwrap();
@@ -1095,7 +1100,7 @@ pub(crate) mod tests {
             shader.expect("outside prewarm must request a real compiled shader")
         };
         let mut recipe = TracedSurfaceRecipe::default();
-        recipe.textures = vec![(live_id!(trace_palette), palette.clone())].into();
+        recipe.textures = vec![(id!(trace_palette), palette.clone())].into();
         let bindings = std::rc::Rc::downgrade(&recipe.textures);
         renderer.gpu_baker.set_mode(crate::gpu_lightmap::GpuLightmapMode::OnChange);
         renderer.install_traced_surface_for_passes("surface".into(), recipe.clone(), TracedSurfacePasses::OUTSIDE);
@@ -1157,8 +1162,8 @@ pub(crate) mod tests {
         let coarse = Texture::new_with_format(&mut cx, TextureFormat::Unknown);
         let volume_recipe = |material: &Texture| {
             let mut recipe = TracedSurfaceRecipe::volume(0.125, 32);
-            recipe.textures = [(live_id!(trace_volume), material.clone()), (live_id!(trace_coarse), coarse.clone()),
-                (live_id!(trace_palette), palette.clone())].into();
+            recipe.textures = [(id!(trace_volume), material.clone()), (id!(trace_coarse), coarse.clone()),
+                (id!(trace_palette), palette.clone())].into();
             recipe
         };
         renderer.install_traced_surface_for_passes("surface".into(), volume_recipe(&texture), with_sun);
@@ -1226,7 +1231,7 @@ pub(crate) mod tests {
         assert_eq!(sun_available(&mut renderer, &cx), Some(sun_id), "the admitted caster owns the real tile shader");
         let outside = renderer.traced_caster_scene(&cx, scene_id);
         let outside = renderer.traced_programs.get_mut("surface").unwrap().outside(outside).unwrap();
-        for (name, tex) in [(live_id!(trace_volume), &volume), (live_id!(trace_coarse), &coarse)] {
+        for (name, tex) in [(id!(trace_volume), &volume), (id!(trace_coarse), &coarse)] {
             let slot = cx.draw_shaders[exterior.index].mapping.textures.iter().position(|t| t.id == name).unwrap();
             assert_eq!(outside.skinned.draw_vars.texture_slots[slot].as_ref().unwrap().texture_id(), tex.texture_id(),
                 "Outside must use the replacement {name} binding");
@@ -1354,7 +1359,7 @@ pub(crate) mod tests {
                     let item = &items[index];
                     let Some(call) = item.draw_call() else { continue };
                     let inputs = &draw.draw_shaders[call.draw_shader_id.index].mapping.instances;
-                    let Some(flip) = inputs.find(live_id!(flip_a)) else { continue };
+                    let Some(flip) = inputs.find(id!(flip_a)) else { continue };
                     let Some(values) = item.instances.as_ref() else { continue };
                     for instance in values.chunks_exact(inputs.total_slots) {
                         flipped |= instance[flip.offset] == 1.0;
@@ -1363,12 +1368,12 @@ pub(crate) mod tests {
                             assert_eq!(instance[flip.offset], 0.0, "a flipped pass received a traced layer");
                             assert!(call.options.scissor.is_some(), "traced depth must stay in its tile");
                             let bindings = &draw.draw_shaders[call.draw_shader_id.index].mapping.textures;
-                            for (name, tex) in [(live_id!(trace_volume), &volume), (live_id!(trace_coarse), &coarse)] {
+                            for (name, tex) in [(id!(trace_volume), &volume), (id!(trace_coarse), &coarse)] {
                                 let slot = bindings.iter().position(|t| t.id == name).unwrap();
                                 assert_eq!(call.texture_slots[slot].as_ref().unwrap().texture_id(), tex.texture_id(), "Sun {name}");
                             }
                             assert_eq!(call.geometry_id, Some(proxy), "the other group's shadow lies past the camera");
-                            let transform = inputs.find(live_id!(transform)).unwrap().offset;
+                            let transform = inputs.find(id!(transform)).unwrap().offset;
                             assert_eq!(&instance[transform + 12..transform + 15], &attachment.transform.v[12..15]);
                             proxy_drawn = true;
                         }
@@ -1433,10 +1438,10 @@ pub(crate) mod tests {
         assert_eq!(renderer.traced_surface_state("surface"), Failed("missing traced texture binding trace_volume".into()),
             "without a native session the missing binding keeps its own diagnostic");
         let mut duplicate = TracedSurfaceRecipe::volume(0.125, 32);
-        let volume_slot = live_id!(trace_volume);
+        let volume_slot = id!(trace_volume);
         let binding = (volume_slot, Texture::new_with_format(&mut cx, TextureFormat::Unknown));
-        duplicate.textures = [binding.clone(), binding, (live_id!(trace_coarse), coarse.clone()),
-            (live_id!(trace_palette), palette.clone())].into();
+        duplicate.textures = [binding.clone(), binding, (id!(trace_coarse), coarse.clone()),
+            (id!(trace_palette), palette.clone())].into();
         renderer.install_traced_surface_for_passes("surface".into(), duplicate, with_sun);
         renderer.prewarm_traced_surfaces(&mut cx, scene_id);
         assert_eq!(renderer.traced_surface_state("surface"), Failed(format!("duplicate traced texture binding {volume_slot}")),
@@ -1504,7 +1509,7 @@ pub(crate) mod tests {
         recipe.host_vm = Some(std::rc::Rc::new(move |cx, build| {
             !held.get() && cx.try_with_vm(|vm| build(vm)).is_some()
         }));
-        let missing = live_id!(missing_surface_texture);
+        let missing = id!(missing_surface_texture);
         recipe.textures = vec![(missing, texture)].into();
         renderer.install_traced_surface("surface".into(), recipe);
         renderer.prewarm_traced_surfaces(&mut cx, pass.draw_pass_id());
@@ -1517,7 +1522,7 @@ pub(crate) mod tests {
         let required = TracedSurfacePasses { inside: true, ..TracedSurfacePasses::OUTSIDE };
 
         let mut volume = TracedSurfaceRecipe::volume(0.1, 32);
-        volume.textures = [live_id!(trace_volume), live_id!(trace_coarse), live_id!(trace_palette)]
+        volume.textures = [id!(trace_volume), id!(trace_coarse), id!(trace_palette)]
             .map(|id| (id, Texture::new_with_format(&mut cx, TextureFormat::Unknown))).into();
         pass.set_size(&mut cx, dvec2(200.0, 100.0));
         let scene = renderer.traced_caster_scene(&cx, pass.draw_pass_id()).with_features(renderer.traced_outside_features());
@@ -1549,7 +1554,7 @@ pub(crate) mod tests {
             let inside = &program.inside(scene).unwrap().skinned.draw_vars;
             assert_eq!(inside.options.cull_mode, inside_default, "Inside shader default");
             let mut inv = [0.0; 2];
-            inside.get_uniform(&mut cx, live_id!(trace_inv_viewport), &mut inv);
+            inside.get_uniform(&mut cx, id!(trace_inv_viewport), &mut inv);
             assert_eq!(inv, [1.0/200.0, 1.0/100.0], "Inside receives the active viewport");
             let inside = inside.draw_shader_id.unwrap();
             assert_ne!(outside, inside);
@@ -1587,7 +1592,7 @@ pub(crate) mod tests {
                     let data = item.instances.as_ref().unwrap().as_slice();
                     assert_eq!(data.len(), call.total_instance_slots * if is_inside { 1 } else { 2 });
                     if is_inside {
-                        let at = draw.draw_shaders[inside.index].mapping.instances.find(live_id!(transform)).unwrap().offset;
+                        let at = draw.draw_shaders[inside.index].mapping.instances.find(id!(transform)).unwrap().offset;
                         assert_eq!(&data[at..at+16], &copies[1].transform.v, "Inside retains the second copy's original slot");
                     }
                 }
@@ -1666,12 +1671,12 @@ pub(crate) mod tests {
         let mut material = cx.with_vm(|vm| DrawScenePbr::script_new_with_default(vm));
         let vars = &mut material.skinned.draw_vars;
         vars.ensure_compiled(&mut cx);
-        let slot = cx.draw_shaders[vars.draw_shader_id.unwrap().index].mapping.textures.iter().position(|t| t.id == live_id!(csm_map)).unwrap();
+        let slot = cx.draw_shaders[vars.draw_shader_id.unwrap().index].mapping.textures.iter().position(|t| t.id == id!(csm_map)).unwrap();
         let fallback = Texture::new(&mut cx);
-        vars.set_uniform(&cx, live_id!(csm_p), &[1.0, 0.001, 0.0, 0.0]);
+        vars.set_uniform(&cx, id!(csm_p), &[1.0, 0.001, 0.0, 0.0]);
         Renderer::write_csm_uniforms(&mut cx, vars, &None, &fallback, slot, false);
         let mut mode = [f32::NAN];
-        vars.get_uniform(&mut cx, live_id!(csm_p), &mut mode);
+        vars.get_uniform(&mut cx, id!(csm_p), &mut mode);
         assert_eq!(mode[0], 0.0);
         renderer.gpu_baker.set_mode(OnChange);
         assert!(renderer.lane_features().settled);
@@ -1988,7 +1993,7 @@ pub(crate) mod tests {
             let vars = &mut material.skinned.draw_vars;
             renderer.bind_sun_cascades(draw.cx, vars);
             let mut x = [f32::NAN];
-            vars.get_uniform(draw.cx, live_id!(csm_p), &mut x);
+            vars.get_uniform(draw.cx, id!(csm_p), &mut x);
             assert_eq!(x[0], expected, "{mode:?}, sun y={sun_y}");
         }
         renderer.gpu_baker.set_mode(OnChange);

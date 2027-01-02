@@ -82,7 +82,7 @@ pub(crate) fn invoke(cx: &mut JsContext, f: Option<ObjId>, this: JsValue, args: 
         Some(f) => cx.call(JsValue::from_obj(f), this, args),
         None => Ok(JsValue::UNDEFINED),
     };
-    let p = Capability::from_result(cx, result)?;
+    let p = Capability::from_stream_result(cx, result)?;
     Ok(cx.root(p))
 }
 
@@ -220,7 +220,7 @@ pub(crate) fn create(cx: &mut JsContext, class: HostClass, algorithm: Algorithm,
         Some((start, transformer)) => cx.call(start, transformer, &[ctrl])?,
         None => JsValue::UNDEFINED,
     };
-    started.settle(cx, Ok(result))?;
+    started.settle_stream(cx, Ok(result))?;
     Ok(obj)
 }
 
@@ -313,7 +313,7 @@ fn set_backpressure(cx: &mut JsContext, id: u64, backpressure: bool) -> JsResult
     })?;
     if let Some(cap) = previous {
         cap.root(cx);
-        cap.settle(cx, Ok(JsValue::UNDEFINED))?;
+        cap.settle_stream(cx, Ok(JsValue::UNDEFINED))?;
     }
     Ok(())
 }
@@ -381,7 +381,7 @@ fn source_pull(cx: &mut JsContext, ctrl: JsValue, _: &[JsValue]) -> JsResult<JsV
                 h.transforms.get_mut(&id).unwrap().codec_write = Some((input, next, cap));
                 Ok(())
             })?,
-            result => { cap.settle(cx, result.map(|_| JsValue::UNDEFINED))?; }
+            result => { cap.settle_stream(cx, result.map(|_| JsValue::UNDEFINED))?; }
         }
     }
     Ok(promise)
@@ -398,7 +398,7 @@ pub(crate) fn interrupt_write(cx: &mut JsContext, ctrl: JsValue, ws: u64, reason
     if let Some((id, write)) = pending {
         if let Some((_, _, cap)) = write {
             cap.root(cx);
-            cap.settle(cx, Err(JsException::Thrown(reason)))?;
+            cap.settle_stream(cx, Err(JsException::Thrown(reason)))?;
         }
         unblock_write(cx, id)?;
     }
@@ -424,13 +424,14 @@ fn sink_write(cx: &mut JsContext, ctrl: JsValue, a: &[JsValue]) -> JsResult<JsVa
 /// `TransformStreamDefaultControllerPerformTransform`.
 fn perform(cx: &mut JsContext, ctrl: JsValue, chunk: JsValue) -> JsResult<JsValue> {
     let result = run_algorithm(cx, ctrl, Some(chunk));
-    let p = Capability::from_result(cx, result)?;
+    let p = Capability::from_stream_result(cx, result)?;
     let fail = bound(cx, |cx, _, a| {
         let id = controller_id(cx, arg(a, 0))?;
-        // A write interrupted by abort rejects with the abort reason. The
-        // sink's abort algorithm still owns cancellation of the readable.
+        // The sink's pending abort owns cancellation of the readable. A
+        // terminate() with queued output still leaves the readable open to
+        // transform failures until the last chunk drains.
         let ws = ends(cx, id)?.ws;
-        if writable::erroring_reason(cx, ws)?.is_none() {
+        if !writable::abort_pending(cx, ws)? {
             stream_error(cx, id, arg(a, 1))?;
         }
         Err(JsException::Thrown(arg(a, 1)))
@@ -543,13 +544,13 @@ fn sink_abort(cx: &mut JsContext, ctrl: JsValue, a: &[JsValue]) -> JsResult<JsVa
                 Some(e) => Err(JsException::Thrown(e)),
                 None => { readable::error_stream(cx, ends.rs, arg(a, 1))?; Ok(JsValue::UNDEFINED) }
             };
-            cap.settle(cx, outcome)?;
+            cap.settle_stream(cx, outcome)?;
             Ok(JsValue::UNDEFINED)
         }, |cx, _, a| {
             let (id, cap) = finish_cap(cx, arg(a, 0))?;
             let rs = ends(cx, id)?.rs;
             readable::error_stream(cx, rs, arg(a, 2))?;
-            cap.settle(cx, Err(JsException::Thrown(arg(a, 2))))?;
+            cap.settle_stream(cx, Err(JsException::Thrown(arg(a, 2))))?;
             Ok(JsValue::UNDEFINED)
         }, &[ctrl, arg(a, 0)])?;
     }
@@ -561,7 +562,7 @@ fn sink_close(cx: &mut JsContext, ctrl: JsValue, _: &[JsValue]) -> JsResult<JsVa
     let (cap, new) = begin_finish(cx, id)?;
     if new {
         let result = run_algorithm(cx, ctrl, None);
-        let p = Capability::from_result(cx, result)?;
+        let p = Capability::from_stream_result(cx, result)?;
         cx.root(p);
         clear_algorithms(cx, id)?;
         react(cx, p, |cx, _, a| {
@@ -574,13 +575,13 @@ fn sink_close(cx: &mut JsContext, ctrl: JsValue, _: &[JsValue]) -> JsResult<JsVa
                     Ok(JsValue::UNDEFINED)
                 }
             };
-            cap.settle(cx, outcome)?;
+            cap.settle_stream(cx, outcome)?;
             Ok(JsValue::UNDEFINED)
         }, |cx, _, a| {
             let (id, cap) = finish_cap(cx, arg(a, 0))?;
             let rs = ends(cx, id)?.rs;
             readable::error_stream(cx, rs, arg(a, 1))?;
-            cap.settle(cx, Err(JsException::Thrown(arg(a, 1))))?;
+            cap.settle_stream(cx, Err(JsException::Thrown(arg(a, 1))))?;
             Ok(JsValue::UNDEFINED)
         }, &[ctrl])?;
     }
@@ -604,14 +605,14 @@ fn source_cancel(cx: &mut JsContext, ctrl: JsValue, a: &[JsValue]) -> JsResult<J
                     Ok(JsValue::UNDEFINED)
                 }
             };
-            cap.settle(cx, outcome)?;
+            cap.settle_stream(cx, outcome)?;
             Ok(JsValue::UNDEFINED)
         }, |cx, _, a| {
             let (id, cap) = finish_cap(cx, arg(a, 0))?;
             let ws = ends(cx, id)?.ws;
             writable::error_if_needed(cx, ws, arg(a, 2))?;
             unblock_write(cx, id)?;
-            cap.settle(cx, Err(JsException::Thrown(arg(a, 2))))?;
+            cap.settle_stream(cx, Err(JsException::Thrown(arg(a, 2))))?;
             Ok(JsValue::UNDEFINED)
         }, &[ctrl, arg(a, 0)])?;
     }
@@ -719,8 +720,7 @@ impl TextDecoder {
     fn decode_chunk(&mut self, vm: &mut Vm, chunk: Option<JsValue>, last: bool) -> JsResult<String> {
         let mut bytes = std::mem::take(&mut self.pending);
         if let Some(v) = chunk {
-            let Some(input) = vm.as_bytes_view(v) else { return Err(vm.type_error("Expected a BufferSource")); };
-            bytes.extend_from_slice(input);
+            vm.append_fixed_buffer_source(v, &mut bytes)?;
         }
         vm.check_string_len(match self.charset {
             Charset::Utf8 => crate::web_apis::utf8_lossy_len(&bytes),

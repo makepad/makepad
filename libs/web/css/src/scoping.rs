@@ -669,7 +669,7 @@ impl StyleEngine {
                 changed = false;
                 for (&n, &toks) in &declared_raw {
                     if !anim_taint.iter().any(|x| x == n)
-                        && toks.iter().any(|t| matches!(t, Token::Ident(id) if anim_taint.iter().any(|x| x == id)))
+                        && toks.iter().any(|t| matches!(t, Token::Ident(id) if anim_taint.iter().any(|x| id == x)))
                     {
                         anim_taint.push(n.to_owned());
                         changed = true;
@@ -1238,7 +1238,7 @@ impl StyleEngine {
 /// The content language `el` sets on a style that inherits `inherited` (HTML §3.2.6.2): its
 /// own, else the document's when it inherits none; `None` when it keeps the inherited one.
 fn content_language<'e, E: SelectorElement>(el: &'e E, inherited: Option<&str>) -> Option<&'e str> {
-    let own = el.lang().or_else(|| el.attr("xml:lang")).or_else(|| el.attr("lang"));
+    let own = el.lang();
     own.or_else(|| inherited.is_none().then(|| el.document_language()).flatten()).filter(|l| inherited != Some(*l))
 }
 

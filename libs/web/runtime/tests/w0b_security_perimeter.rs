@@ -539,7 +539,10 @@ fn workers_and_windows_go_by_the_document_that_opens_them() {
     tab.page.set_hosted_popups(true);
     let worker = |url: &str| format!("const w = new Worker('{url}'); return new Promise(done => {{ w.onmessage = e => done(e.data); w.onerror = () => done('error'); }})");
     assert_eq!(tab.run(&worker("w.js")), "https://home.test");
-    assert_eq!(ask_frame(&mut tab, "", &worker("https://home.test/w.js")), "SecurityError");
+    let asked = || network.0.requests().iter().filter(|r| r.url.to_string() == "https://home.test/w.js").count();
+    let before = asked();
+    assert_eq!(ask_frame(&mut tab, "", &worker("https://home.test/w.js")), "error");
+    assert_eq!(asked(), before, "the refused script is never asked for");
     assert_eq!(ask_frame(&mut tab, "", &worker("w.js")), "https://ask.test");
 
     // The inner frame has no sandbox of its own: that of the frame around it holds.

@@ -152,6 +152,36 @@ fn flags_and_shifts_cover_all_structural_positions() {
 }
 
 #[test]
+fn closure_parent_substitution_shifts_only_escaping_regions() {
+    let tys = Types::new();
+    let param = tys.intern(TyKind::Param(0));
+    let infer = tys.intern(TyKind::Infer(0));
+    let sig = |t| tys.intern(TyKind::FnPtr(tys.mk_list(&[reference(&tys, 0, 0), t]), infer, FnHeader::RUST, 1));
+    let closure = |t| tys.intern(TyKind::Closure(0, 0, ClosureArgs {
+        parent_args: tys.intern(TyKind::Tuple(tys.mk_list(&[sig(t); 12]))),
+        closure_kind_ty: tys.prim(crate::program::Prim::I8),
+        closure_sig_as_fn_ptr_ty: tys.intern(TyKind::FnPtr(tys.mk_list(&[]), tys.unit, FnHeader::RUST, 0)),
+        tupled_upvars_ty: tys.unit,
+    }));
+    let input = closure(param);
+    let flags = tys.flags(input);
+    assert!(flags.contains(TypeFlags::HAS_NON_REGION_INFER));
+    assert!(flags.intersects(TypeFlags::HAS_PARAM));
+    assert!(!flags.intersects(TypeFlags::HAS_RE_PARAM));
+    assert!(!tys.has_escaping_bound_vars(input));
+    let result = tys.subst(input, &[reference(&tys, 0, 1)]);
+    assert_eq!(result, closure(reference(&tys, 1, 1)));
+    assert!(!tys.flags(result).intersects(TypeFlags::HAS_PARAM));
+    assert_eq!(tys.outer_exclusive_binder(result), 1);
+    struct Identity;
+    impl fold::TypeFolder for Identity {}
+    assert_eq!(crate::test_alloc::measured(|| {
+        assert_eq!(tys.fold_with(result, &mut Identity), result);
+        assert_eq!(tys.shift_in(input, 1), input);
+    }), 0);
+}
+
+#[test]
 fn shifting_protects_nested_binders_and_dyn_object_region_is_outside() {
     let tys = Types::new();
     let own = bound(&tys, 0, 0);

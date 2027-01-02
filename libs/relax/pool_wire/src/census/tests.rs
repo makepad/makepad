@@ -220,7 +220,7 @@ impl Fixture {
         let launch = LaunchHead { seal: seal(), sealed_inputs: d(0x5e), root_crate: d(12), ro_len: 0, rw_len: 0,
             exec_len: u64::from(m.code_len + m.unwind_len), mapped_o1: 1, mapped_o3_baseline: 2, mapped_o3_pgo: 0, startup_slot_count: 0 };
         let input = ImageInput { generation: 7, launch, roots: &[0, 1], ctors: &[], callbacks: &[], feature_stamps: &[(TargetArch::Aarch64, stamp)],
-            packs: &rows, pack_heads: &[d(0xb1), d(0xb2)], profile_gens: &[], startup: &startup, slots: &slots, descriptors: &[], desc_pool: &[],
+            packs: &rows, pack_heads: &[d(0xb1), d(0xb2)], profile_gens: &[], cert_scopes: &[], startup: &startup, slots: &slots, descriptors: &[], desc_pool: &[],
             data: FastDataImage { align: 8, ..FastDataImage::default() }, import_count: 0, plan: &plan, dict: &[], proofs: &[7; 64], names: b"names" };
         let page = encode_image(&input, &SoftSha).unwrap();
 
@@ -338,7 +338,7 @@ fn twins_across_apps_name_what_keeps_their_records_apart() {
     // `f`'s payload in both apps under another certificate and tail; `g` one record both select.
     let fns = vec![body(1, 1), body(2, 2), FnSum { exact: 9, shape: 9, ..body(3, 3) }];
     let app = |label: &str, picks: [(u32, u128); 2]| AppPool { app: App { label: label.into(), ..App::default() },
-        selected: picks.iter().map(|&(fn_index, sym)| Selected { fn_index, sym, startup: false }).collect() };
+        selected: picks.iter().map(|&(fn_index, sym)| Selected { fn_index, sym, family: sym, cert: sym, startup: false }).collect() };
     let pool = Pool { root_len: 0, meta: 0, packs: BTreeMap::new(), names: vec!["a::f".into()], fns,
         apps: vec![app("a", [(0, 10), (2, 11)]), app("b", [(1, 10), (2, 11)])] };
     let md = render(&pool, &Detail::default());

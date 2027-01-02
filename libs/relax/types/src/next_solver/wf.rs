@@ -3,7 +3,7 @@ use super::*;
 use crate::infer::InferCtxt;
 use crate::program::Program;
 use crate::types::{Types, TyKind, RegionKind, AliasTyKind};
-use crate::types::fold::{TypeFolder, super_fold_ty, super_fold_const};
+use crate::types::fold::{SmallMap, TypeFolder, super_fold_ty, super_fold_const};
 use crate::consts::{ConstKind, AliasConstKind};
 
 pub fn unnormalized_obligations(infcx: &InferCtxt<'_>, prog: &Program, env: &ParamEnvId, term: Term) -> Result<Option<Vec<Goal>>, NoSolution> {
@@ -13,12 +13,12 @@ pub fn unnormalized_obligations(infcx: &InferCtxt<'_>, prog: &Program, env: &Par
         Term::Const(c) if matches!(infcx.tcx.tys.const_kind(c), ConstKind::Infer(_)) => return Ok(None),
         _ => {}
     }
-    let mut wf = WfPredicates { infcx, prog, env, out: Vec::new(), visited_tys: crate::fxhash::HashSet::default(), failed: false };
+    let mut wf = WfPredicates { infcx, prog, env, out: Vec::new(), visited_tys: SmallMap::new(), failed: false };
     match term { Term::Ty(t) => { wf.fold_ty(&infcx.tcx.tys, t, 0); } Term::Const(c) => { wf.fold_const(&infcx.tcx.tys, c, 0); } }
     if wf.failed { Err(NoSolution) } else { Ok(Some(wf.out)) }
 }
 struct WfPredicates<'a, 'tcx> {
-    infcx: &'a InferCtxt<'tcx>, prog: &'a Program, env: &'a ParamEnvId, out: Vec<Goal>, visited_tys: crate::fxhash::HashSet<TyId>, failed: bool,
+    infcx: &'a InferCtxt<'tcx>, prog: &'a Program, env: &'a ParamEnvId, out: Vec<Goal>, visited_tys: SmallMap<TyId, ()>, failed: bool,
 }
 impl WfPredicates<'_, '_> {
     fn push(&mut self, kind: PredicateKind) { self.out.push(Goal { param_env: self.env.clone(), predicate: Predicate::dummy(kind) }); }
@@ -69,7 +69,7 @@ impl WfPredicates<'_, '_> {
 }
 impl TypeFolder for WfPredicates<'_, '_> {
     fn fold_ty(&mut self, tys: &Types, t: TyId, depth: u32) -> TyId {
-        if !self.visited_tys.insert(t) { return t; }
+        if !self.visited_tys.insert(t, ()) { return t; }
         let tcx = self.infcx.tcx;
         match tys.kind(t) {
             TyKind::Slice(e) => self.require_sized(*e),

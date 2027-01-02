@@ -6,12 +6,11 @@ const U64: Mem = Mem::Int(8, false);
 fn body(name: &str, params: usize, build: impl FnOnce(&mut Func, &[relax_backend::rir::VReg]) -> Vec<Inst>) -> std::sync::Arc<Func> {
     let mut f = Func::new(name.into(), 0);
     let p: Vec<_> = (0..params).map(|_| f.vreg(Cls::I)).collect();
-    f.params = p.clone();
+    f.set_params(&p);
     let b = f.block() as usize;
     let insts = build(&mut f, &p);
-    f.blocks[b].pos = vec![0; insts.len()];
-    f.blocks[b].insts = insts;
-    f.blocks[b].term = Term::Ret(vec![]);
+    f.blocks.at_mut(b).set_insts(insts, 0);
+    f.blocks[b].term = Term::Ret0;
     std::sync::Arc::new(f)
 }
 
@@ -44,22 +43,22 @@ fn a_field_address_returned_through_a_helper_is_not_a_capture() {
     let through = |name: &str, then: u32| body(name, 1, |f, p| {
         let slot = f.slot(8, 8);
         let (out, field) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        vec![Inst::SlotAddr(out, slot), Inst::Call(Callee::Fn(PARTS), vec![out, p[0]], vec![]), Inst::Load(U64, field, out, 0), Inst::Call(Callee::Fn(then), vec![field], vec![])]
+        vec![Inst::SlotAddr(out, slot), f.ops.call(Callee::Fn(PARTS), [out, p[0]], []), Inst::Load(U64, field, out, 0), f.ops.call(Callee::Fn(then), [field], [])]
     });
     let bodies: FlatBodies = [(GROW, through("grow", USE)), (PARTS, parts), (USE, reads), (KEEP, keeps), (LEAKS, through("leaks", KEEP))].into_iter().collect();
     let lowered = |c: u32| relax_codegen::opt::param_escape(&bodies[&c], 0, &|c2, k2| match c2 {
-        Callee::Fn(x) => relax_codegen::opt::param_escape(&bodies[x], k2, &|_, _| None),
+        Callee::Fn(x) => relax_codegen::opt::param_escape(&bodies[&x], k2, &|_, _| None),
         _ => None,
     });
     assert!(lowered(GROW).is_none(), "the lowered body reads as a capture: the helper stores the field's address");
     let options = crate::options::Options::default();
     let (facts, reads) = flat_nocapture(&options, None, [0; 4], &bodies, &[(GROW, 0), (LEAKS, 0)]);
-    assert_eq!(facts, vec![(Callee::Fn(GROW), 0, false, None)], "grow keeps no copy and returns none; leaks stays unanswered");
+    assert!(matches!(facts[..], [(Callee::Fn(GROW), 0, false, None)]), "grow keeps no copy and returns none; leaks stays unanswered");
     assert!([GROW, PARTS, USE, KEEP, LEAKS].iter().all(|c| reads.contains(c)), "every body read is a dependency: {reads:?}");
     // the same bodies again: an earlier answer, with the same dependencies
     let before = FLAT_STATS[2].load(Ordering::Relaxed);
     let (again, again_reads) = flat_nocapture(&options, None, [0; 4], &bodies, &[(GROW, 0), (LEAKS, 0)]);
-    assert_eq!((&again, &again_reads), (&facts, &reads));
+    assert_eq!((format!("{again:?}"), &again_reads), (format!("{facts:?}"), &reads));
     assert_eq!(FLAT_STATS[2].load(Ordering::Relaxed) - before, 2, "both answers were kept");
     // a changed body under one of them: asked again, and the capture shows
     let mut changed = bodies.clone();
@@ -76,7 +75,7 @@ fn the_questions_are_the_open_integer_parameters_up_to_the_cap() {
     let mut bodies = FlatBodies::new();
     for c in 0..8u32 {
         bodies.insert(c, body("c", 6, |f, p| {
-            f.vregs[p[5].0 as usize] = Cls::F64;
+            f.vregs[p[5].0 as usize] = Cls::F64.into();
             vec![]
         }));
     }

@@ -15,7 +15,8 @@ pub mod frametrace;
 pub use spaces::{trace_frames as spaces_trace, UNDERLAY_SECS};
 use phone::{DrawPhoneApp, DrawWindowSurface, PhoneFrame};
 use crate::mobile_surface::PhoneSurface;
-use crate::window_frame::{DrawWindowShadow, WindowEdge, WindowFrame};
+use crate::device_shaders::{shadow_reach, SHADOW_REACH};
+use crate::window_frame::{DrawWindowInside, DrawWindowShadow, WindowEdge, WindowFrame};
 use crate::stereo::{DesktopView, DrawStereoLens, DrawStereoWindow, Optics, StereoParams, StereoView};
 use std::collections::{HashMap, HashSet};
 
@@ -29,8 +30,8 @@ use crate::module_view::MpModuleView;
 use crate::wayland_view::MpWaylandView;
 use crate::run_view::{MpRunView, MpRunViewAction};
 use crate::domain_view::MpDomainView;
-use crate::tile::TileHost;
-use crate::desktop::{DesktopStyle, DrawDesktopChrome, StyleTween};
+use crate::tile::{draw_parts, TileHost};
+use crate::desktop::{DesktopStyle, DrawDesktopChrome, DrawMacCaption, MacCaption, StyleTween};
 use crate::shell::ui::ShellDraw;
 
 #[allow(unused_imports)]
@@ -52,11 +53,9 @@ pub const TILE_GAP: f64 = GAPS_IN * 2.0;
 pub const BORDER_SIZE: f64 = 2.0;
 /// Two raised edges and two points of face around the client.
 const CLASSIC_FRAME: f64 = 4.0;
-/// The blur the shell's glass (the dock, the menu bar and the surfaces that
-/// share their snapshot) takes from `WmState::dock_backdrop`.
+/// The blur the shell's glass (the dock and the surfaces that share its
+/// snapshot) takes from `WmState::dock_backdrop`.
 const SHELL_GLASS_LEVEL: f64 = 4.5;
-/// The macOS menu bar's least height (`shell::bar::bar_placement`).
-const MENU_BAR_HEIGHT: f64 = 28.0;
 
 /// The eight resize edges of a window rect, as `(rect, x, y)`.
 fn resize_edges(r: Rect) -> [(Rect, i8, i8); 8] {
@@ -275,10 +274,10 @@ impl WindowShadow {
         })
     }
 
-    /// The key light has the larger footprint. Leave four sigmas on every
+    /// The key light has the larger footprint. Leave `reach` sigmas (`shadow_reach`) on every
     /// side of its shifted box, both for drawing and for backdrop reuse.
-    fn bounds(&self, r: Rect) -> Rect {
-        let pad = (4.0 * self.key.sigma as f64).ceil();
+    fn bounds(&self, r: Rect, reach: f64) -> Rect {
+        let pad = (reach * self.key.sigma as f64).ceil();
         let shift = self.key.y as f64;
         Rect { pos: r.pos - dvec2(pad, pad - shift), size: r.size + dvec2(2.0 * pad, 2.0 * pad) }
     }
@@ -310,6 +309,31 @@ fn shadow_strips(window: Rect, bounds: Rect) -> [Rect; 4] {
         rect(outer.x, start.y, start.x - outer.x, middle),
         rect(stop.x, start.y, end.x - stop.x, middle),
     ]
+}
+
+/// A square raised frame `width` points (2 or more) thick just inside `r`: two bevelled rings a
+/// point thick around its `face`, the bottom and right edges owning their corners. Strips along
+/// the edges that never overlap: nothing is drawn over the window inside.
+fn raised_frame(r: Rect, width: f64, face: Vec4f, bevel: f32) -> [(Rect, Vec4f); 12] {
+    use crate::shell::{rgb, ui::rect};
+    let edge = |c: Vec4f| Vec4f { w: face.w, ..lerp_color(face, c, bevel as f64) };
+    let rings = [
+        (0.0, 1.0, edge(rgb(212, 208, 200)), edge(rgb(64, 64, 64))),
+        (1.0, 1.0, edge(rgb(255, 255, 255)), edge(rgb(128, 128, 128))),
+        (2.0, width - 2.0, face, face),
+    ];
+    let mut strips = [(Rect::default(), face); 12];
+    for (strips, (inset, w, light, shade)) in strips.chunks_exact_mut(4).zip(rings) {
+        let (x, y) = (r.pos.x + inset, r.pos.y + inset);
+        let (sx, sy) = (r.size.x - 2.0 * inset, r.size.y - 2.0 * inset);
+        strips.copy_from_slice(&[
+            (rect(x, y, sx - w, w), light),
+            (rect(x, y + w, w, sy - 2.0 * w), light),
+            (rect(x, y + sy - w, sx, w), shade),
+            (rect(x + sx - w, y, w, sy - w), shade),
+        ]);
+    }
+    strips
 }
 
 /// The starting wash's alpha while the arriving content fades in over it.
@@ -448,30 +472,57 @@ fn lrect_contains(outer: LRect, inner: LRect) -> bool {
 /// Is `me` fully covered by the union of `over` (the windows drawn above it)? A window
 /// partly visible is not: it keeps getting frames.
 fn covered_by_union(me: LRect, over: &[LRect]) -> bool {
-    const EPS: f64 = 0.5;
-    // What is still visible of `me`, as rects; each window above cuts them.
-    let mut visible = vec![me];
+    visible_parts(WmDesk::lrect_to_rect(me), over.iter().map(|r| WmDesk::lrect_to_rect(*r)), 0.5).is_empty()
+}
+
+/// What still shows of `me` under the rects `over`, as disjoint rects: each of `over` cuts the
+/// parts it meets into the strips above, below, left and right of it. Strips no thicker than `eps`
+/// are left out. Past `PARTS_MAX` parts the rect around them stands for them all: more than what
+/// shows, never less.
+pub(crate) fn visible_parts(me: Rect, over: impl IntoIterator<Item = Rect>, eps: f64) -> Vec<Rect> {
+    const PARTS_MAX: usize = 32;
+    let span = |x0: f64, y0: f64, x1: f64, y1: f64| Rect { pos: dvec2(x0, y0), size: dvec2(x1 - x0, y1 - y0) };
+    let mut parts = vec![me];
     for o in over {
-        let mut next = Vec::with_capacity(visible.len() + 3);
-        for r in visible {
-            let (x0, y0) = (o.x.max(r.x), o.y.max(r.y));
-            let (x1, y1) = ((o.x + o.w).min(r.x + r.w), (o.y + o.h).min(r.y + r.h));
-            if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 {
+        let (o0, o1) = (o.pos, o.pos + o.size);
+        let mut next = Vec::with_capacity(parts.len() + 3);
+        for r in parts {
+            let (r0, r1) = (r.pos, r.pos + r.size);
+            let (x0, y0, x1, y1) = (o0.x.max(r0.x), o0.y.max(r0.y), o1.x.min(r1.x), o1.y.min(r1.y));
+            if x1 <= x0 || y1 <= y0 {
                 next.push(r);
                 continue;
             }
-            // the parts of r outside o: above, below, left, right
-            if y0 - r.y > EPS { next.push(LRect::new(r.x, r.y, r.w, y0 - r.y)); }
-            if r.y + r.h - y1 > EPS { next.push(LRect::new(r.x, y1, r.w, r.y + r.h - y1)); }
-            if x0 - r.x > EPS { next.push(LRect::new(r.x, y0, x0 - r.x, y1 - y0)); }
-            if r.x + r.w - x1 > EPS { next.push(LRect::new(x1, y0, r.x + r.w - x1, y1 - y0)); }
+            if y0 - r0.y > eps { next.push(span(r0.x, r0.y, r1.x, y0)); }
+            if r1.y - y1 > eps { next.push(span(r0.x, y1, r1.x, r1.y)); }
+            if x0 - r0.x > eps { next.push(span(r0.x, y0, x0, y1)); }
+            if r1.x - x1 > eps { next.push(span(x1, y0, r1.x, y1)); }
         }
-        visible = next;
-        if visible.is_empty() {
-            return true;
+        if next.len() > PARTS_MAX {
+            let around = next.iter().fold((dvec2(f64::MAX, f64::MAX), dvec2(f64::MIN, f64::MIN)), |(lo, hi), r| {
+                let end = r.pos + r.size;
+                (dvec2(lo.x.min(r.pos.x), lo.y.min(r.pos.y)), dvec2(hi.x.max(end.x), hi.y.max(end.y)))
+            });
+            next = vec![span(around.0.x, around.0.y, around.1.x, around.1.y)];
         }
+        parts = next;
+        if parts.is_empty() { break; }
     }
-    visible.is_empty()
+    parts
+}
+
+/// The whole device pixels inside `r`, if there are any.
+pub(crate) fn whole_pixels(r: Rect, dpi: f64) -> Option<Rect> {
+    let inward = |lo: f64, hi: f64| (((lo * dpi) - 0.01).ceil() / dpi, ((hi * dpi) + 0.01).floor() / dpi);
+    let ((x0, x1), (y0, y1)) = (inward(r.pos.x, r.pos.x + r.size.x), inward(r.pos.y, r.pos.y + r.size.y));
+    (x1 > x0 && y1 > y0).then(|| Rect { pos: dvec2(x0, y0), size: dvec2(x1 - x0, y1 - y0) })
+}
+
+/// The apps known to fill every pixel of all their windows. A client does not tell the desk that
+/// its window is see-through, and some are (the terminal, the AI hub's flyout): what lies under any
+/// other app is drawn.
+fn fills_its_window(app: &str) -> bool {
+    matches!(app, "browser" | "settings" | "dso")
 }
 
 fn compose_zorder(closing: &[ClientId], rest: &[ClientId], previews: &[ClientId]) -> Vec<ClientId> {
@@ -853,6 +904,8 @@ script_mod! {
             let p = self.pos * self.rect_size
             let bs = self.border_size
             let d = min(min(p.x, p.y), min(self.rect_size.x - p.x, self.rect_size.y - p.y))
+            // Inside the ring: nearly all of the tile.
+            if d >= bs + 0.5 { return vec4(0.0) }
             let cov = clamp((bs - d) * /**edge sharpness 1..8 step 0.5*/ 3.0 + 0.5, 0.0, 1.0)
             // Hyprland's gradient axis: degrees clockwise in screen space,
             // 0 = left→right, 90 = top→bottom (45 runs down-right).
@@ -936,12 +989,14 @@ script_mod! {
         tab_fg_inactive: mod.wm_theme.foreground
         tab_strip_color: mod.wm_theme.darker_background
         chrome +: {}
+        mac_caption +: {}
         draw_vr +: {}
         draw_vr_lens +: {}
         draw_vr_marker +: {}
         phone_ui +: {}
         draw_phone +: {}
         window_surface +: {}
+        window_inside +: {}
         shell_draw +: {
             text.text_style: theme.font_regular
             text_bold.text_style: theme.font_bold
@@ -1206,12 +1261,18 @@ pub struct WmDesk {
     #[find] #[live] phone_ui: PhoneSurface,
     #[live] draw_phone: DrawPhoneApp,
     #[live] window_surface: DrawWindowSurface,
+    #[live] window_inside: DrawWindowInside,
     #[rust] phone_frames: HashMap<ClientId, PhoneFrame>,
     /// The simulated phone's finger: the client a primary mouse press in
     /// the open app went to as a touch, until the button lifts.
     #[rust] phone_finger: Option<phone::PhoneFinger>,
     #[rust] desktop_frames: HashMap<ClientId, WindowFrame>,
     #[rust] pub wallpaper: WidgetRef,
+    /// The layer that shows `wallpaper` where the desk says (`uncover_wallpaper`).
+    #[rust] pub wallpaper_layer: WidgetRef,
+    /// While this frame's windows are drawn, those that hide all that lies under their rect here,
+    /// back to front: what is under them is not drawn (`find_covers`).
+    #[rust] covers: Vec<(ClientId, Rect)>,
     #[rust] compositor: Option<BackdropCompositor>,
     #[rust] composing: bool,
     #[rust] terminal_clients: HashSet<ClientId>,
@@ -1232,7 +1293,10 @@ pub struct WmDesk {
     #[live] terminal_glass: GaussRoundedView,
     #[live] terminal_surface: GaussRoundedView,
     #[live] chrome: DrawDesktopChrome,
+    #[live] mac_caption: DrawMacCaption,
     #[rust] maximized: HashSet<ClientId>,
+    /// Floating windows sized over their whole screen (`desktop_layout::fills`).
+    #[rust] filling: HashSet<ClientId>,
     #[live] draw_shadow: DrawWindowShadow,
     #[live] shell_draw: ShellDraw,
     #[rust] style: StyleTween,
@@ -1339,6 +1403,11 @@ pub struct WmDesk {
     wayland_clients: HashSet<ClientId>,
     #[rust]
     domain_clients: HashSet<ClientId>,
+    /// The shell's glass shows the wallpaper's held blur whatever window lies under it. On
+    /// MakepadOS a blur of the live desktop, two full-screen passes and their pyramids, costs more
+    /// than the rest of a frame.
+    #[rust(cfg!(makepad_os))]
+    held_glass: bool,
     #[rust]
     anims: HashMap<ClientId, TileAnim>,
     /// The last frame's draw order, back to front (closing tiles, then the
@@ -1445,13 +1514,13 @@ impl WmDesk {
             return Some(item.clone());
         }
         let template_id = if self.module_clients.contains(&client) {
-            live_id!(ModuleTile)
+            id!(ModuleTile)
         } else if self.domain_clients.contains(&client) {
-            live_id!(DomainTile)
+            id!(DomainTile)
         } else if self.wayland_clients.contains(&client) {
-            live_id!(WaylandTile)
+            id!(WaylandTile)
         } else {
-            live_id!(Tile)
+            id!(Tile)
         };
         let template_ref = self.templates.get(&template_id)?;
         let template_value: ScriptValue = template_ref.as_object().into();
@@ -1774,9 +1843,9 @@ impl WmDesk {
             scrubbing = state.history.holds_resize(crate::host::now());
         }
         let (has_frame, arrival, serial) = self.tile_presence(client);
-        let startup_glass = self.startup_glass(has_frame, arrival);
+        let startup_glass = self.startup_glass(client, has_frame, arrival);
         // Rounded windows reuse their capture until the client or its chrome changes.
-        let shadow = WindowShadow::for_tile(&self.style, spanned, self.maximized.contains(&client), focus);
+        let shadow = WindowShadow::for_tile(&self.style, spanned, self.square(&client), focus);
         // A domain that draws its own caption presents a finished window: the desk shows its
         // surface as the window, shadowed and cut at its edge, with no capture to fill first.
         let direct = shadow.filter(|_| !vr && own_chrome && has_frame && arrival >= 1.0 && !startup_glass && !grouped
@@ -1795,7 +1864,7 @@ impl WmDesk {
             .and_then(|serial| self.capture_signature(cx, client, draw_rect, settled_child.size, focus, fade, serial, backdrop.as_ref().map(|_| inner)));
         if let (Some(shadow), Some(frame)) = (shadow, sig.and_then(|sig| self.reuse_capture(cx, client, sig, draw_rect.pos))) {
             if !frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(frame.pass_id()); }
-            self.draw_rounded_window(cx, &frame, draw_rect, shadow, fade, backdrop);
+            self.draw_rounded_window(cx, client, &frame, draw_rect, shadow, fade, backdrop);
             self.desktop_frames.insert(client, frame);
             self.ft_tile(client, frametrace::Src::Reuse, draw_rect, draw_rect, None);
             return;
@@ -1840,7 +1909,7 @@ impl WmDesk {
         // equivalent for cargo-launched children.)
         let glass = if focus > 0.5 { 0.88 } else { 0.84 };
         let wash = wash_alpha(glass, if has_frame { arrival } else { 0.0 });
-        if wash > 0.004 && !startup_glass {
+        if wash > 0.004 && !startup_glass && !flat {
             self.draw_panel.alpha = wash * fade as f32;
             self.draw_panel.draw_abs(cx, inner);
         }
@@ -1885,10 +1954,14 @@ impl WmDesk {
         let _ = (closing, unscaled_rect);
         let live_resize = scope.data.get_mut::<WmState>().is_some_and(|s| s.live_resize);
         let edge = direct.map(|shadow| {
-            self.draw_window_shadow(cx, draw_rect, shadow, fade);
+            self.draw_window_shadow(cx, client, draw_rect, shadow, fade);
             self.window_edge(shadow, fade)
         });
+        let parts = if capture.is_none() { self.shown_parts(client, child_rect) } else { None };
         if let Some(item) = self.item(cx, client) {
+            if let Some(mut view) = item.borrow_mut::<MpDomainView>() {
+                view.set_solid(self.window_apps.get(&client).is_some_and(|app| fills_its_window(app)));
+            }
             with_tile_host(&item, |view| {
                 // Minimize only changes the compositor quad. Reconfiguring the
                 // app to the taskbar target would destroy its responsive layout.
@@ -1900,6 +1973,7 @@ impl WmDesk {
                 view.set_close_crop(None);
                 view.set_fade(fade as f32);
                 view.set_window_edge(edge);
+                view.set_visible_parts(parts);
             });
             item.draw_walk_all(cx, scope, Walk::abs_rect(child_rect));
         }
@@ -1926,7 +2000,7 @@ impl WmDesk {
                 None => { self.capture_sigs.remove(&client); }
             }
             if let Some(shadow) = shadow {
-                self.draw_rounded_window(cx, &frame, draw_rect, shadow, fade, backdrop);
+                self.draw_rounded_window(cx, client, &frame, draw_rect, shadow, fade, backdrop);
             }
             self.desktop_frames.insert(client, frame);
         } else if self.composing {
@@ -2133,9 +2207,10 @@ impl WmDesk {
             .unwrap_or((false, 1.0, None))
     }
     /// A macOS window is frosted glass over the stack below it until its app
-    /// has presented and faded in.
-    fn startup_glass(&self, has_frame: bool, arrival: f32) -> bool {
-        self.style.target == DesktopStyle::Macos && (!has_frame || arrival < 1.0)
+    /// has presented and faded in. A domain's launch card is opaque: no glass
+    /// would show under it.
+    fn startup_glass(&self, client: ClientId, has_frame: bool, arrival: f32) -> bool {
+        self.style.target == DesktopStyle::Macos && !self.domain_clients.contains(&client) && (!has_frame || arrival < 1.0)
     }
     /// Where a tile's pixels can land this frame, shadow included: what glass
     /// above it may sample. `None` once it is minimized away.
@@ -2146,38 +2221,38 @@ impl WmDesk {
         }
         let r = Self::lrect_to_rect(anim.cur);
         let spanned = self.spanned_tiles.contains(&client);
-        let shadow = WindowShadow::for_tile(&self.style, spanned, self.maximized.contains(&client), anim.focus);
-        Some(shadow.map_or(r, |shadow| shadow.bounds(r)))
+        let shadow = WindowShadow::for_tile(&self.style, spanned, self.square(&client), anim.focus);
+        Some(shadow.map_or(r, |shadow| shadow.bounds(r, SHADOW_REACH)))
     }
     /// Where the shell's glass reads `WmState::dock_backdrop`, blur support
-    /// included: the menu bar along the top and the dock. The snapshot is the
-    /// dock's, so while the dock is hidden no glass gets one.
+    /// included: the dock, while it shows.
     fn shell_glass_footprints(&self, state: &WmState, size: Vec2d) -> Vec<Rect> {
         if !crate::desktop::dock_shown(state) {
             return Vec::new();
         }
-        let bar = Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.x, self.desk_rect.pos.y.max(MENU_BAR_HEIGHT)) };
-        vec![
-            glass_footprint(bar, SHELL_GLASS_LEVEL),
-            glass_footprint(crate::desktop::dock_bounds(state, size), SHELL_GLASS_LEVEL),
-        ]
+        vec![glass_footprint(crate::desktop::dock_bounds(state, size), SHELL_GLASS_LEVEL)]
+    }
+    /// The window covers its screen, so it has square corners and no shadow.
+    fn square(&self, client: &ClientId) -> bool {
+        self.maximized.contains(client) || self.filling.contains(client)
     }
     /// A window drawn this frame is still frosted glass (`startup_glass`).
     fn any_startup_glass(&self) -> bool {
         self.zorder.iter().any(|client| {
             let (has_frame, arrival, _) = self.tile_presence(*client);
-            self.tile_bounds(*client).is_some() && self.startup_glass(has_frame, arrival)
+            self.tile_bounds(*client).is_some() && self.startup_glass(*client, has_frame, arrival)
         })
     }
     /// Whether the frame composites the desk through a backdrop scene: glass
     /// shows (`glass`) and reads more than the wallpaper — another layer or a
     /// window on startup glass (`busy`), a terminal sampling the stack, or a
-    /// window inside a glass footprint. Otherwise the wallpaper's held blur
-    /// is the shell's backdrop.
+    /// window inside a glass footprint. Otherwise, and always with `held_glass`
+    /// for a window that only reaches a footprint, the wallpaper's held blur is
+    /// the shell's backdrop.
     fn composes(&self, glass: bool, busy: bool, footprints: &[Rect]) -> bool {
         glass && (busy || self.zorder.iter().any(|client| {
             let Some(bounds) = self.tile_bounds(*client) else { return false };
-            self.terminal_clients.contains(client) || footprints.iter().any(|footprint| footprint.intersects(bounds))
+            self.terminal_clients.contains(client) || !self.held_glass && footprints.iter().any(|footprint| footprint.intersects(bounds))
         }))
     }
     /// `MAKEPAD_WM_TRACE_BLUR=1`: the backdrop's stacks and passes, on change.
@@ -2216,7 +2291,8 @@ impl WmDesk {
         (dpi.to_bits(), capture_dpi.to_bits(), (focus * 1000.0) as i32, (fade * 1000.0) as i32).hash(&mut h);
         (self.titles.get(&client), self.window_apps.get(&client), self.chrome_hover.filter(|(c, _)| *c == client), self.chrome_pressed.filter(|(c, _)| *c == client)).hash(&mut h);
         (std::mem::discriminant(&self.style.target), self.style.dark, self.spanned_tiles.contains(&client), self.draws_own_chrome(client)).hash(&mut h);
-        (serial, glass.is_some()).hash(&mut h);
+        // The saved resize edges move with the window, except the one the screen's top takes away.
+        (serial, glass.is_some(), self.at_screen_top(rect)).hash(&mut h);
         Some(h.finish())
     }
     fn reuse_capture(&mut self, cx: &mut Cx2d, client: ClientId, sig: u64, pos: Vec2d) -> Option<WindowFrame> {
@@ -2233,6 +2309,45 @@ impl WmDesk {
         }
         self.title_hits.extend(saved.hits.iter().map(|(r, hit)| (client, r.translate(delta), *hit)));
         self.desktop_frames.remove(&client)
+    }
+    /// The windows of this frame that hide what is under them, back to front, and where: at rest or
+    /// in motion, but solid and at full size. Of a rounded window, shown direct or from its
+    /// capture, it is the part inside its corners and rim. None while glass or a style change shows the
+    /// desk in other ways.
+    fn find_covers(&self, dropdown: Option<ClientId>, dpi: f64) -> Vec<(ClientId, Rect)> {
+        if self.composing || self.style.active() { return Vec::new(); }
+        self.zorder.iter().filter_map(|client| {
+            let anim = self.anims.get(client)?;
+            let spanned = self.spanned_tiles.contains(client);
+            let grouped = self.group_tabs.contains_key(client);
+            if self.minimized.contains(client) || dropdown == Some(*client) || self.terminal_clients.contains(client)
+                || anim.close_t.is_some() || anim.popin() != (1.0, 1.0) { return None; }
+            let edge = WindowShadow::for_tile(&self.style, spanned, self.square(client), anim.focus).map(|s| self.window_edge(s, 1.0));
+            if !with_tile_host(self.items.get(client)?, |view| view.opaque())? { return None; }
+            let mut r = self.settled_child_rect(anim.cur, *client, spanned, grouped, dpi);
+            if let Some(edge) = edge { r = edge.inside(r, dpi)?; }
+            // The desk clips its windows.
+            let desk = self.desk_rect;
+            let (lo, hi) = (r.pos, r.pos + r.size);
+            let pos = dvec2(lo.x.max(desk.pos.x), lo.y.max(desk.pos.y));
+            let end = dvec2(hi.x.min(desk.pos.x + desk.size.x), hi.y.min(desk.pos.y + desk.size.y));
+            Some((*client, whole_pixels(Rect { pos, size: end - pos }, dpi)?))
+        }).collect()
+    }
+    /// What shows of `r`, a part of `client`'s window, under the windows above it; None for all.
+    fn shown_parts(&self, client: ClientId, r: Rect) -> Option<Vec<Rect>> {
+        if self.covers.is_empty() { return None; }
+        let at = self.zorder.iter().position(|c| *c == client)?;
+        let above = &self.zorder[at + 1..];
+        let parts = visible_parts(r, self.covers.iter().filter(|(c, _)| above.contains(c)).map(|(_, o)| *o), 0.0);
+        (parts != [r]).then_some(parts)
+    }
+    /// Tells the wallpaper which parts of it the windows leave uncovered.
+    fn uncover_wallpaper(&self, cx: &Cx) {
+        if self.covers.is_empty() { return; }
+        if let Some(mut layer) = self.wallpaper_layer.borrow_mut::<crate::scene::WallpaperLayer>() {
+            layer.set_parts(visible_parts(self.wallpaper.area().rect(cx), self.covers.iter().map(|(_, o)| *o), 0.0));
+        }
     }
     /// Tell each client whether any of its window shows: minimized and
     /// settled, on a space that is not shown, or fully covered by a window
@@ -2429,25 +2544,28 @@ impl WmDesk {
     }
 
     /// Reused and freshly captured windows have the same stacking order.
-    fn draw_rounded_window(&mut self, cx: &mut Cx2d, frame: &WindowFrame, r: Rect, shadow: WindowShadow, fade: f64, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
-        self.draw_window_shadow(cx, r, shadow, fade);
+    fn draw_rounded_window(&mut self, cx: &mut Cx2d, client: ClientId, frame: &WindowFrame, r: Rect, shadow: WindowShadow, fade: f64, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
+        self.draw_window_shadow(cx, client, r, shadow, fade);
         let edge = self.window_edge(shadow, fade);
-        self.draw_window_surface(cx, frame, r, edge, backdrop);
+        let parts = self.shown_parts(client, r);
+        self.draw_window_surface(cx, frame, r, edge, backdrop, parts);
     }
 
-    /// The shadow under the window at `r`; the compositor learns what it covers.
-    fn draw_window_shadow(&mut self, cx: &mut Cx2d, r: Rect, shadow: WindowShadow, fade: f64) {
-        let bounds = shadow.bounds(r);
+    /// The shadow under `client`'s window at `r`, where the windows above it let it show; the
+    /// compositor learns what it covers.
+    fn draw_window_shadow(&mut self, cx: &mut Cx2d, client: ClientId, r: Rect, shadow: WindowShadow, fade: f64) {
+        let bounds = shadow.bounds(r, shadow_reach(cx));
+        let strips = shadow_strips(r, bounds).map(|strip| (strip, self.shown_parts(client, strip)));
         let draw = &mut self.draw_shadow;
         let (key, ambient) = (shadow.key, shadow.ambient);
         draw.key = vec4(key.sigma, key.y, key.alpha, 0.0);
         draw.ambient = vec4(ambient.sigma, ambient.y, ambient.alpha, 0.0);
         draw.shape = vec4(shadow.radius, shadow.outline, fade as f32, 0.0);
-        for strip in shadow_strips(r, bounds) {
+        for (strip, parts) in strips {
             if strip.size.x == 0.0 { break; }
             let origin = r.pos - strip.pos;
             draw.window_box = vec4(origin.x as f32, origin.y as f32, r.size.x as f32, r.size.y as f32);
-            draw.draw_abs(cx, strip);
+            draw_parts(cx, parts.as_deref(), |cx| draw.draw_abs(cx, strip));
         }
         if self.composing { self.compositor.as_mut().unwrap().content(bounds); }
     }
@@ -2485,10 +2603,17 @@ impl WmDesk {
         self.add_resize_hits(client, r);
     }
 
+    /// A window at the top of a macOS screen has nowhere to grow there, and its tabs and
+    /// buttons take a pointer pushed against the edge.
+    fn at_screen_top(&self, r: Rect) -> bool {
+        self.style.target == DesktopStyle::Macos && self.shown_areas.iter().any(|(_, a)| (r.pos.y - a.y).abs() < 0.5)
+    }
     fn add_resize_hits(&mut self, client: ClientId, r: Rect) {
-        if matches!(self.style.target, DesktopStyle::Windows | DesktopStyle::Windows2000)
+        if self.style.target.floating()
             && (self.maximized.contains(&client) || self.spanned_tiles.contains(&client)) { return; }
+        let at_top = self.at_screen_top(r);
         for (edge, x, y) in resize_edges(r) {
+            if y < 0 && at_top { continue; }
             self.title_hits.push((client, edge, ChromeHit::Resize(x, y)));
         }
     }
@@ -2546,14 +2671,21 @@ impl WmDesk {
         use crate::shell::{rgb, alpha};
         if weight <= 0.001 { return; }
         let t=&self.style;
-        let opacity = ((1.0-t.weights[0])*fade) as f32;
+        let opacity = ((1.0-t.weights[0])*fade) as f32 * weight;
+        let color=alpha(if t.dark && t.target.supports_dark() {rgb(40,40,42)}else{rgb(212,208,200)},opacity);
+        let radius=t.value([0.0,10.0,8.0,0.0]) as f32;
+        let width=t.value([2.0,2.0,2.0,CLASSIC_FRAME]);
+        if radius == 0.0 {
+            for (strip, color) in raised_frame(r, width, color, weight) { self.shell_draw.solid(cx, strip, color); }
+            return;
+        }
+        // Between two styles its corners are round.
         self.chrome.pressed=0.0;
         self.chrome.top_only=0.0;self.chrome.title_gradient=0.0;
-        self.chrome.radius=t.value([0.0,10.0,8.0,0.0]) as f32;
+        self.chrome.radius=radius;
         self.chrome.bevel=weight;
-        self.chrome.color=alpha(if t.dark && t.target.supports_dark() {rgb(40,40,42)}else{rgb(212,208,200)},opacity);
-        self.chrome.frame_width=t.value([2.0,2.0,2.0,CLASSIC_FRAME]) as f32;
-        self.chrome.color.w *= weight;
+        self.chrome.color=color;
+        self.chrome.frame_width=width as f32;
         self.chrome.draw_abs(cx,r);
         self.chrome.frame_width=0.0;
     }
@@ -2640,20 +2772,18 @@ impl WmDesk {
             let color = lerp_color(if t.dark {rgb(85,85,88)}else{rgb(181,181,181)}, color, if group_hover {1.0}else{mac_focus});
             self.chrome.color=lerp_color(alpha(rgb(212,208,200),opacity*classic),alpha(color,opacity),mac);
             let face=if mac>0.99 {rect(button.pos.x+2.0,button.pos.y+(button.size.y-14.0)*0.5,14.0,14.0)}else{button};
-            use crate::desktop::MacCaption;
-            self.chrome.caption = if mac>0.99 && group_hover {match hit {
-                ChromeHit::Close => MacCaption::Close,
-                ChromeHit::Minimize => MacCaption::Minimize,
-                _ => MacCaption::Maximize,
-            }} else {MacCaption::None};
-            self.chrome.caption_ink = alpha(match hit {
-                ChromeHit::Close => rgb(153,35,30),
-                ChromeHit::Minimize => rgb(153,112,0),
-                _ => rgb(0,108,25),
-            },opacity);
             if mac>0.99 && pressed {self.chrome.color = lerp_color(self.chrome.color,alpha(rgb(0,0,0),opacity),0.12);}
             self.chrome.draw_abs(cx,face);
-            self.chrome.caption = MacCaption::None;
+            if mac>0.99 && group_hover {
+                let (caption, ink) = match hit {
+                    ChromeHit::Close => (MacCaption::Close, rgb(153,35,30)),
+                    ChromeHit::Minimize => (MacCaption::Minimize, rgb(153,112,0)),
+                    _ => (MacCaption::Maximize, rgb(0,108,25)),
+                };
+                self.mac_caption.caption = caption;
+                self.mac_caption.ink = alpha(ink,opacity);
+                self.mac_caption.draw_abs(cx,face);
+            }
             if mac<0.99 { self.shell_draw.icon_centered(cx,ico,button,11.0,alpha(if t.dark && t.target.supports_dark() {rgb(255,255,255)}else{rgb(20,20,20)},opacity*(1.0-mac) as f32)); }
             self.title_hits.push((client,button,hit));
         }
@@ -2685,6 +2815,7 @@ impl Widget for WmDesk {
         cx.begin_turtle(walk, self.layout);
         let mut rect = cx.turtle().rect();
         self.desk_rect = rect;
+        self.covers.clear();
 
         // A run view can be created by a client message before its first
         // layout. Keep its launch identity current in both desktop and phone
@@ -2782,9 +2913,15 @@ impl Widget for WmDesk {
         self.spanned_tiles.extend(state.dropdown_client);
         // Include hidden spaces too: their slide captures use the same window frames.
         self.maximized.clear();
-        for s in &state.screens.screens {
+        self.filling.clear();
+        // The window the pointer holds shows unfitted over several screens (below).
+        let loose = match state.dragging.as_slice() { [client] if shown.len() > 1 => Some(*client), _ => None };
+        for (i, s) in state.screens.screens.iter().enumerate() {
             if s.layout.desktop.enabled {
                 self.maximized.extend(s.layout.desktop.windows.iter().filter(|w| w.maximized).map(|w| w.client));
+                if let Some((_, area)) = shown.iter().find(|(k, _)| *k == i && self.style.target == DesktopStyle::Macos) {
+                    self.filling.extend(s.layout.desktop.filling(*area, loose));
+                }
             }
             self.spanned_tiles.extend(s.layout.spaces.items().iter().filter_map(|sp| sp.fullscreen_client()));
         }
@@ -2972,8 +3109,8 @@ impl Widget for WmDesk {
         );
         let acrylic = self.style.weights[2] > 0.001 && scope.data.get_mut::<WmState>()
             .is_some_and(|s| !s.accessibility.reduce_transparency && crate::desktop::dock_shown(s));
-        // The Control Center hangs over the windows: its blur takes them all.
-        let control_center = self.style.weights[1] > 0.001 && scope.data.get_mut::<WmState>()
+        // The Control Center hangs over the windows: its blur takes them all (not with held glass).
+        let control_center = !self.held_glass && self.style.weights[1] > 0.001 && scope.data.get_mut::<WmState>()
             .is_some_and(|s| s.control_center_open && !s.accessibility.reduce_transparency);
         // VR mode: the source screen's windows go to the VR pass instead.
         let vr_plan = scope.data.get_mut::<WmState>().and_then(|state| {
@@ -2993,7 +3130,8 @@ impl Widget for WmDesk {
                 || crate::spaces::app::strip_layout(state).is_some();
             (busy || spaces, self.shell_glass_footprints(state, size))
         });
-        self.composing = self.composes(glass, busy, &footprints);
+        let backdrop_blur = cx.supports_backdrop_blur();
+        self.composing = backdrop_blur && self.composes(glass, busy, &footprints);
         if self.composing {
             let compositor = self.compositor.get_or_insert_with(|| backdrop::BackdropCompositor::new(cx));
             compositor.begin(cx);
@@ -3013,6 +3151,11 @@ impl Widget for WmDesk {
             }
             log!("wm: vr view closed");
         }
+        if vr_plan.is_none() {
+            let dropdown = scope.data.get_mut::<WmState>().and_then(|state| state.dropdown_client);
+            self.covers = self.find_covers(dropdown, cx.current_dpi_factor().max(1.0));
+        }
+        self.uncover_wallpaper(cx);
         let in_vr = |c: &ClientId| vr_plan.as_ref().is_some_and(|p| p.clients.contains(c));
         for client in closing {
             if in_vr(&client) {
@@ -3040,6 +3183,7 @@ impl Widget for WmDesk {
                 self.draw_tile(cx, scope, *client, &borders);
             }
         }
+        self.covers.clear();
         self.draw_fullscreen_caption(cx);
         let mobile = self.style.target.mobile();
         self.update_visibility(cx, mobile);
@@ -3064,7 +3208,7 @@ impl Widget for WmDesk {
             let (snapshot, stacks, passes) = self.compositor.as_mut().unwrap().finish(cx, self.desk_rect, dock);
             self.trace_blur(stacks, passes);
             if let Some(state) = scope.data.get_mut::<WmState>() { state.dock_backdrop = snapshot; }
-        } else if self.style.weights[1] > 0.001 {
+        } else if backdrop_blur && self.style.weights[1] > 0.001 {
             // Only the wallpaper lies under the shell's glass: its held blur
             // is the backdrop, and the frame blurs nothing.
             let compositor = self.compositor.get_or_insert_with(|| BackdropCompositor::new(cx));
@@ -3075,8 +3219,11 @@ impl Widget for WmDesk {
                 .and_then(|mut wallpaper| compositor.still_backdrop(cx, &mut wallpaper, bounds, SHELL_GLASS_LEVEL));
             self.trace_blur(0, 0);
             if let Some(state) = scope.data.get_mut::<WmState>() { state.dock_backdrop = snapshot; }
-        } else if let Some(compositor) = self.compositor.as_mut() {
-            compositor.idle();
+        } else {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.idle();
+            }
+            if let Some(state) = scope.data.get_mut::<WmState>() { state.dock_backdrop = None; }
         }
 
         if let Some(lens) = vr_lens {
@@ -3111,6 +3258,7 @@ impl Widget for WmDesk {
         cx.end_turtle_with_area(&mut self.area);
         // The background draws before the desk updates its focus rect.
         if backdrop_dirty {
+            self.wallpaper.redraw(cx);
             cx.redraw_area(self.area);
         }
         DrawStep::done()
@@ -3449,6 +3597,83 @@ mod tests {
         }
     }
 
+    /// A macOS window over the whole screen, maximised or sized there, is square and unshadowed,
+    /// and one at the screen's top leaves the pointer pushed against the edge to its app.
+    #[test]
+    fn a_macos_window_at_the_screen_edge_shows_and_takes_every_pixel() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        let screen = LRect::new(0.0, 0.0, 1920.0, 1080.0);
+        desk.shown_areas = vec![(0, screen)];
+        let shadow = |desk: &WmDesk| WindowShadow::for_tile(&desk.style, false, desk.square(&1), 1.0).is_some();
+        let resizes = |desk: &mut WmDesk, r: LRect| {
+            desk.title_hits.clear();
+            desk.add_resize_hits(1, WmDesk::lrect_to_rect(r));
+            desk.title_hits.iter().map(|(_, _, hit)| *hit).collect::<Vec<_>>()
+        };
+        assert!(shadow(&desk));
+        assert_eq!(resizes(&mut desk, LRect::new(40.0, 40.0, 800.0, 600.0)).len(), 8);
+        let at_top = resizes(&mut desk, LRect::new(40.0, 0.0, 800.0, 600.0));
+        assert!(at_top.len() == 5 && at_top.iter().all(|hit| !matches!(hit, ChromeHit::Resize(_, -1))));
+        desk.filling.insert(1);
+        assert!(!shadow(&desk));
+        assert_eq!(resizes(&mut desk, screen).len(), 5, "it can still be made smaller");
+        desk.filling.clear();
+        desk.maximized.insert(1);
+        assert!(!shadow(&desk));
+        assert!(resizes(&mut desk, screen).is_empty());
+        assert_eq!(desk.settled_child_rect(screen, 1, false, false, 1.0), WmDesk::lrect_to_rect(screen));
+    }
+
+    /// A square frame is strips on its edges alone: each point of the ring drawn once, in the
+    /// colour of its bevel, and none of the window inside.
+    #[test]
+    fn a_square_frame_draws_its_edges_once_and_nothing_inside() {
+        use crate::shell::{rgb, ui::rect};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let (w, h, width) = (40, 30, CLASSIC_FRAME as i32);
+        let face = rgb(212, 208, 200);
+        let strips = raised_frame(rect(10.0, 20.0, w as f64, h as f64), CLASSIC_FRAME, face, 1.0);
+        for (x, y) in (-1..=w).flat_map(|x| (-1..=h).map(move |y| (x, y))) {
+            let p = dvec2(10.5 + x as f64, 20.5 + y as f64);
+            let drawn: Vec<_> = strips.iter().filter(|(r, _)| r.contains(p)).map(|(_, c)| *c).collect();
+            let (near, far) = (x.min(y), (w - 1 - x).min(h - 1 - y));
+            let want = match (near.min(far), near < far) {
+                (inset, _) if inset < 0 || inset >= width => vec![],
+                (0, true) => vec![rgb(212, 208, 200)],
+                (0, false) => vec![rgb(64, 64, 64)],
+                (1, true) => vec![rgb(255, 255, 255)],
+                (1, false) => vec![rgb(128, 128, 128)],
+                _ => vec![face],
+            };
+            let bytes = |colors: &[Vec4f]| colors.iter().map(|c| [c.x, c.y, c.z, c.w].map(|v| (v * 255.0).round())).collect::<Vec<_>>();
+            assert_eq!(bytes(&drawn), bytes(&want), "at {x},{y}");
+        }
+
+        // The desk draws them, and no quad over the window.
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::shell::script_mod(vm);
+            WmDesk::script_new(vm)
+        });
+        desk.style.select(DesktopStyle::Windows2000);
+        desk.style.step(1.0);
+        let root = DrawPass::new(&mut cx);
+        root.set_size(&mut cx, dvec2(1280.0, 800.0));
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&root, Some(1.0));
+        let mut cx = Cx2d::new(&mut draw);
+        list.begin_always(&mut cx);
+        desk.draw_window_frame(&mut cx, rect(10.0, 20.0, 400.0, 300.0), 1.0, 1.0);
+        assert_eq!(desk.chrome.draw_vars.area, Area::Empty);
+        list.end(&mut cx);
+        drop(cx);
+        draw.end_pass(&root);
+    }
+
     #[test]
     fn focus_lifts_both_shadow_layers_only_on_rounded_windows() {
         let mut style = StyleTween::default();
@@ -3482,7 +3707,7 @@ mod tests {
                     assert_eq!(high.rim, if dark { 0.20 } else { 0.45 });
                 }
                 let r = rect(50.0, 60.0, 300.0, 200.0);
-                let bounds = high.bounds(r);
+                let bounds = high.bounds(r, SHADOW_REACH);
                 assert!(bounds.pos.x <= r.pos.x - 78.0);
                 assert!(bounds.pos.y + bounds.size.y >= r.pos.y + r.size.y + 98.0);
                 let strips = shadow_strips(r, bounds);
@@ -3887,6 +4112,15 @@ mod tests {
             assert_eq!(cx.keyboard.next_key_focus(), item.area());
             desk.desktop_frames.insert(id, frame);
         }
+        // At the screen's top the window loses its upper resize edge, away from it it has it
+        // again: neither place takes the hits saved in the other.
+        desk.shown_areas = vec![(0, LRect::new(0.0, 0.0, size.x, size.y))];
+        let top = window.translate(dvec2(0.0, -20.0));
+        let at_top = key(&desk, &cx, top).unwrap();
+        assert_ne!(at_top, sig);
+        assert_eq!(key(&desk, &cx, top.translate(dvec2(300.0, 0.0))), Some(at_top));
+        assert_eq!(key(&desk, &cx, window), Some(sig));
+        desk.shown_areas.clear();
         let glass = terminal.then_some(moved);
         assert_ne!(desk.capture_signature(&cx, id, moved, child.size, 1.0, 1.0, 8, glass), Some(sig));
         assert_ne!(desk.capture_signature(&cx, id, moved, moved.size, 1.0, 1.0, 7, glass), Some(sig));
@@ -3975,9 +4209,8 @@ mod tests {
     fn the_desk_composites_only_while_something_reaches_the_glass() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut desk = cx.with_vm(WmDesk::script_new);
-        let bar = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1920.0, MENU_BAR_HEIGHT) };
         let dock = Rect { pos: dvec2(660.0, 1000.0), size: dvec2(600.0, 70.0) };
-        let footprints = [glass_footprint(bar, SHELL_GLASS_LEVEL), glass_footprint(dock, SHELL_GLASS_LEVEL)];
+        let footprints = [glass_footprint(dock, SHELL_GLASS_LEVEL)];
         let place = |desk: &mut WmDesk, client: ClientId, x: f64, y: f64| {
             desk.anims.insert(client, TileAnim::settled(LRect::new(x, y, 500.0, 400.0), false));
         };
@@ -3987,17 +4220,21 @@ mod tests {
         }
         assert!(!desk.composes(true, false, &footprints));
         // Dragged down until only its shadow reaches the footprint.
-        let shadow = WindowShadow::for_tile(&desk.style, false, false, 0.0).unwrap().bounds(Rect::default());
-        let edge = footprints[1].pos.y - 400.0 - (shadow.size.y + shadow.pos.y);
+        let shadow = WindowShadow::for_tile(&desk.style, false, false, 0.0).unwrap().bounds(Rect::default(), SHADOW_REACH);
+        let edge = footprints[0].pos.y - 400.0 - (shadow.size.y + shadow.pos.y);
         place(&mut desk, 2, 700.0, edge - 1.0);
         assert!(!desk.composes(true, false, &footprints));
         place(&mut desk, 2, 700.0, edge + 1.0);
         assert!(desk.composes(true, false, &footprints));
+        // On a mobile GPU the shell's glass keeps the wallpaper's blur under it.
+        desk.held_glass = true;
+        assert!(!desk.composes(true, false, &footprints));
+        desk.held_glass = false;
         place(&mut desk, 2, 700.0, 200.0);
         assert!(!desk.composes(true, false, &footprints));
-        // Under the menu bar's glass too.
-        place(&mut desk, 1, 40.0, 150.0);
-        assert!(desk.composes(true, false, &footprints));
+        // No bar along the top: a window flush there costs no backdrop.
+        place(&mut desk, 1, 0.0, 0.0);
+        assert!(!desk.composes(true, false, &footprints));
         place(&mut desk, 1, 40.0, 200.0);
         // A minimized-away window reaches nothing; one still flying does.
         place(&mut desk, 2, 700.0, 1010.0);
@@ -4084,6 +4321,253 @@ mod tests {
         let short = LRect::new(300.0, 80.0, 300.0, 300.0); // ends at y 380, me ends at 400
         assert!(!covered_by_union(me, &[left, short]), "a 20 pt strip at the bottom still shows");
         assert!(!covered_by_union(me, &[LRect::new(600.0, 600.0, 100.0, 100.0)]), "not overlapping");
+    }
+
+    #[test]
+    fn what_shows_of_a_window_is_what_the_ones_above_leave() {
+        use crate::shell::ui::rect;
+        let area = |parts: &[Rect]| parts.iter().map(|r| r.size.x * r.size.y).sum::<f64>();
+        let me = rect(100.0, 100.0, 400.0, 300.0);
+        let shows = |over: &[Rect]| visible_parts(me, over.iter().copied(), 0.0);
+        assert_eq!(shows(&[]), [me]);
+        assert_eq!(shows(&[rect(500.0, 0.0, 50.0, 900.0)]), [me], "side by side");
+        assert_eq!(shows(&[rect(0.0, 0.0, 300.0, 900.0)]), [rect(300.0, 100.0, 200.0, 300.0)]);
+        assert_eq!(shows(&[me]), []);
+        let hole = shows(&[rect(200.0, 200.0, 100.0, 50.0)]);
+        assert_eq!(hole, [rect(100.0, 100.0, 400.0, 100.0), rect(100.0, 250.0, 400.0, 150.0), rect(100.0, 200.0, 100.0, 50.0), rect(300.0, 200.0, 200.0, 50.0)]);
+        assert_eq!(area(&hole), 400.0 * 300.0 - 100.0 * 50.0);
+
+        // Pixel by pixel: the parts are disjoint, and are just what no rect above covers.
+        let mut seed = 7u64;
+        let mut next = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+        for _ in 0..200 {
+            let over: Vec<Rect> = (0..next(5)).map(|_| rect(next(40) as f64, next(40) as f64, (1 + next(30)) as f64, (1 + next(30)) as f64)).collect();
+            let parts = visible_parts(rect(5.0, 5.0, 40.0, 40.0), over.iter().copied(), 0.0);
+            for y in 0..50 {
+                for x in 0..50 {
+                    let p = dvec2(x as f64 + 0.5, y as f64 + 0.5);
+                    let shown = (5..45).contains(&x) && (5..45).contains(&y) && !over.iter().any(|o| o.contains(p));
+                    assert_eq!(parts.iter().filter(|r| r.contains(p)).count(), shown as usize, "{x},{y} under {over:?}");
+                }
+            }
+        }
+        // A crowd of small windows: few parts, and all that shows is in them.
+        let crowd: Vec<Rect> = (0..50).map(|i| rect(110.0 + 7.0 * i as f64, 110.0 + 5.0 * i as f64, 4.0, 3.0)).collect();
+        let parts = shows(&crowd);
+        assert!(parts.len() <= 32);
+        assert!(area(&parts) >= area(&[me]) - area(&crowd) && area(&parts) <= area(&[me]));
+
+        assert_eq!(whole_pixels(rect(10.0, 10.0, 5.0, 5.0), 1.5).unwrap(), rect(10.0, 10.0, 22.0 / 1.5 - 10.0, 22.0 / 1.5 - 10.0));
+        assert_eq!(whole_pixels(rect(10.2, 10.0, 0.7, 5.0), 1.0), None);
+    }
+
+    /// Three big windows on each other (Browser, System Settings, the DSO): the wallpaper and each
+    /// window are drawn only where they show, and every pixel still has the same quad on top. A
+    /// window that may be see-through hides nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stacked_windows_shade_each_pixel_once() {
+        use crate::shell::ui::rect;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_widgets::widget_async::with_isolate;
+        let size = dvec2(1920.0, 1080.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut desk, layer, show) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            assert!(crate::eval_theme(vm, "wm_theme", makepad_shell_kit::theme::BUNDLED_TOKYO_NIGHT_SPLASH));
+            crate::device_shaders::script_mod(vm);
+            crate::window_frame::script_mod(vm);
+            crate::run_view::script_mod(vm);
+            crate::domain_view::script_mod(vm);
+            crate::module_view::script_mod(vm);
+            crate::shell::script_mod(vm);
+            crate::desktop::script_mod(vm);
+            crate::mobile_surface::script_mod(vm);
+            phone::script_mod(vm);
+            crate::stereo::script_mod(vm);
+            super::script_mod(vm);
+            crate::scene::script_mod(vm);
+            let layer = vm.eval(script! {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                WallpaperLayer{ wallpaper := WmWallpaperView{width: Fill height: Fill SolidView{width: Fill height: Fill}} }
+            });
+            let show = vm.eval(script! { use mod.widgets.* WallpaperShow{} });
+            (WmDesk::script_new_with_default(vm), WidgetRef::script_from_value(vm, layer), WidgetRef::script_from_value(vm, show))
+        });
+        show.borrow_mut::<crate::scene::WallpaperShow>().unwrap().layer = layer.clone();
+        desk.wallpaper = layer.child(id!(wallpaper));
+        desk.wallpaper_layer = layer.clone();
+        desk.desk_rect = Rect { pos: Vec2d::default(), size };
+        desk.style.select(DesktopStyle::Windows2000);
+        desk.style.step(1.0);
+        for (client, app) in [(1, "browser"), (2, "settings"), (3, "dso")] {
+            let item = if app == "settings" {
+                let vm_id = cx.alloc_splash_vm();
+                let root = with_isolate(&mut cx, vm_id, |cx| cx.with_vm(|vm| {
+                    let ui = vm.eval(script! { use mod.prelude.widgets.* View{} });
+                    WidgetRef::script_from_value(vm, ui)
+                }));
+                let mut view = cx.with_vm(MpModuleView::script_new_with_default);
+                view.set_root(&mut cx, client, vm_id, root);
+                desk.module_clients.insert(client);
+                WidgetRef::new_with_inner(Box::new(view))
+            } else {
+                let mut view = cx.with_vm(MpDomainView::script_new_with_default);
+                let alias = LentId { index: 900 + client as u32, gen: 1 };
+                view.child_window(&mut cx, &ChildWindowEvent {
+                    child: client as u32, window: LentId { index: 3, gen: 1 }, texture: alias, width: 1492, height: 892, dpi: 1.0, title: String::new(),
+                });
+                view.child_frame(&mut cx, alias);
+                view.first_frame_ago(60.0);
+                desk.domain_clients.insert(client);
+                WidgetRef::new_with_inner(Box::new(view))
+            };
+            desk.items.insert(client, item);
+            desk.window_apps.insert(client, app.into());
+            desk.zorder.push(client);
+        }
+        let place = |desk: &mut WmDesk, spots: [(f64, f64); 3]| {
+            for (client, (x, y)) in (1..).zip(spots) {
+                desk.anims.insert(client, TileAnim::settled(LRect::new(x, y, 1500.0, 900.0), client == 3));
+            }
+        };
+        let white = vec4(1.0, 1.0, 1.0, 1.0);
+        let borders = BorderTheme { active: white, active_end: white, angle: 0.0, inactive: white };
+        let root = DrawPass::new(&mut cx);
+        root.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        // A quad the window's pass draws: its shader, its rect and what its clip leaves of it.
+        type Quad = (usize, Rect, Rect);
+        // One frame as `draw_walk` orders it; its quads in paint order, and the draw calls they are.
+        let mut frame = |cx: &mut Cx, desk: &mut WmDesk, cut: bool| -> (Vec<Quad>, usize) {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            draw.begin_pass(&root, Some(1.0));
+            {
+                let mut cx = Cx2d::new(&mut draw);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                layer.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+                if cut { desk.covers = desk.find_covers(None, 1.0); }
+                desk.uncover_wallpaper(&cx);
+                for client in desk.zorder.clone() { desk.draw_tile(&mut cx, &mut Scope::empty(), client, &borders); }
+                desk.covers.clear();
+                show.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+            }
+            draw.end_pass(&root);
+            drop(draw);
+            fn collect(cx: &Cx, list: DrawListId, out: &mut Vec<Quad>, calls: &mut usize) {
+                let items = &cx.draw_lists[list].draw_items;
+                for i in 0..items.len() {
+                    if let Some(sub) = items[i].sub_list() { collect(cx, sub, out, calls); }
+                    let (Some(call), Some(data)) = (items[i].draw_call(), items[i].instances.as_ref()) else { continue };
+                    let map = &cx.draw_shaders[call.draw_shader_id.index].mapping;
+                    let (Some(pos), Some(ext), Some(clip)) = (map.rect_pos, map.rect_size, map.draw_clip) else { continue };
+                    let hidden = map.dyn_instances.inputs.iter().find(|input| input.id == id!(hidden)).map(|input| input.offset);
+                    *calls += 1;
+                    for q in data.chunks_exact(map.instances.total_slots) {
+                        if hidden.is_some_and(|at| q[at] > 0.5) { continue; }
+                        let at = |i: usize| dvec2(q[i] as f64, q[i + 1] as f64);
+                        let r = Rect { pos: at(pos), size: at(ext) };
+                        let (lo, hi) = (at(clip), at(clip + 2));
+                        let lo = dvec2(r.pos.x.max(lo.x), r.pos.y.max(lo.y));
+                        let hi = dvec2((r.pos.x + r.size.x).min(hi.x), (r.pos.y + r.size.y).min(hi.y));
+                        out.push((call.draw_shader_id.index, r, Rect { pos: lo, size: dvec2((hi.x - lo.x).max(0.0), (hi.y - lo.y).max(0.0)) }));
+                    }
+                }
+            }
+            let (mut quads, mut calls) = (Vec::new(), 0);
+            collect(cx, list.id(), &mut quads, &mut calls);
+            (quads, calls)
+        };
+        // The wallpaper and the windows' contents, in screens; the chrome is thin.
+        let shaded = |quads: &[Quad]| quads.iter().filter(|(_, r, _)| r.size.x > 1000.0 && r.size.y > 500.0)
+            .map(|(_, _, seen)| seen.size.x * seen.size.y).sum::<f64>() / (size.x * size.y);
+        let stacked = [(60.0, 40.0), (100.0, 80.0), (140.0, 120.0)];
+        place(&mut desk, stacked);
+        // The first frame draws the in-process app, which hides nothing before.
+        frame(&mut cx, &mut desk, true);
+        for spots in [stacked, [(60.0, 40.0), (100.0, 80.0), (-300.5, 500.0)], [(0.0, 0.0), (900.0, 300.0), (400.0, 90.0)]] {
+            place(&mut desk, spots);
+            let (whole, whole_calls) = frame(&mut cx, &mut desk, false);
+            let (cut, cut_calls) = frame(&mut cx, &mut desk, true);
+            assert_eq!(whole_calls, cut_calls, "the parts of a quad are one draw call");
+            assert!(shaded(&whole) > 2.2, "{}", shaded(&whole));
+            assert!((0.95..=1.05).contains(&shaded(&cut)), "{spots:?}: {}", shaded(&cut));
+            for y in (0..1080).step_by(3) {
+                for x in (0..1920).step_by(3) {
+                    let p = dvec2(x as f64 + 0.5, y as f64 + 0.5);
+                    let top = |quads: &[Quad]| quads.iter().rev().find(|(_, _, seen)| seen.contains(p)).map(|(shader, r, _)| (*shader, *r));
+                    assert_eq!(top(&cut), top(&whole), "{spots:?} at {x},{y}");
+                }
+            }
+        }
+
+        // All over each other: the lower two draw nothing, and take the pointer where they were.
+        place(&mut desk, [stacked[2]; 3]);
+        let (cut, _) = frame(&mut cx, &mut desk, true);
+        assert!(shaded(&cut) <= 1.05);
+        let content = desk.items[&3].area().rect(&cx);
+        assert_eq!([1, 3].map(|c| desk.items[&c].area().clipped_rect(&cx)), [content; 2]);
+
+        // What may let the windows under it show hides nothing.
+        let hides = |desk: &WmDesk| desk.find_covers(None, 1.0).iter().map(|(c, _)| *c).collect::<Vec<_>>();
+        assert_eq!(hides(&desk), [1, 2, 3]);
+        assert_eq!(desk.find_covers(Some(3), 1.0).len(), 2, "a tray dropdown");
+        desk.anims.get_mut(&3).unwrap().open_t = 0.5;
+        desk.anims.get_mut(&2).unwrap().close_t = Some(0.1);
+        assert_eq!(hides(&desk), [1], "windows that fade");
+        place(&mut desk, stacked);
+        desk.window_apps.insert(3, "terminal".into());
+        frame(&mut cx, &mut desk, true);
+        assert_eq!(hides(&desk), [1, 2], "an app that may be see-through");
+        desk.minimized.insert(2);
+        assert_eq!(hides(&desk), [1]);
+        desk.composing = true;
+        assert_eq!(hides(&desk), [], "glass samples what is under it");
+        desk.composing = false;
+        // A rounded window hides what is well inside its corners, shown direct or from its capture;
+        // its shadow and what shows of it are cut too.
+        desk.minimized.clear();
+        desk.window_apps.insert(3, "dso".into());
+        desk.style.select(DesktopStyle::Macos);
+        assert_eq!(hides(&desk), [], "while the style changes");
+        for style in [DesktopStyle::Macos, DesktopStyle::Windows] {
+            desk.style.select(style);
+            desk.style.step(1.0);
+            place(&mut desk, stacked);
+            // The first frame draws the in-process app into its capture.
+            frame(&mut cx, &mut desk, true);
+            let covers = desk.find_covers(None, 1.0);
+            assert_eq!(covers.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [1, 2, 3], "{style:?}");
+            if style == DesktopStyle::Macos { assert_eq!(covers[0].1, rect(66.0, 46.0, 1488.0, 888.0)); }
+            let (whole, whole_calls) = frame(&mut cx, &mut desk, false);
+            let (cut, cut_calls) = frame(&mut cx, &mut desk, true);
+            assert_eq!(whole_calls, cut_calls, "{style:?}");
+            assert!(shaded(&whole) > 2.2, "{style:?}: {}", shaded(&whole));
+            assert!((0.95..=1.1).contains(&shaded(&cut)), "{style:?}: {}", shaded(&cut));
+            // No shadow is drawn under a window above it: only its own reaches in past its edge.
+            let top_window = covers[2].1;
+            let within = Rect { pos: top_window.pos + dvec2(12.0, 12.0), size: top_window.size - dvec2(24.0, 24.0) };
+            let shadow = desk.draw_shadow.draw_vars.draw_shader_id.unwrap().index;
+            let under = |quads: &[Quad]| quads.iter().filter(|(shader, _, seen)| *shader == shadow && seen.size.x > 0.0 && seen.size.y > 0.0 && seen.intersects(within)).count();
+            assert!(under(&whole) > 0 && under(&cut) == 0, "{style:?}: {}", under(&cut));
+            // The rounded edge's shading runs along the edges only.
+            let edged = [desk.window_surface.draw_vars.draw_shader_id.unwrap().index,
+                desk.items[&3].borrow::<MpDomainView>().unwrap().edge_shader()];
+            let frames = cut.iter().filter(|(shader, ..)| edged.contains(shader)).map(|(_, _, seen)| seen.size.x * seen.size.y).sum::<f64>();
+            assert!(frames > 0.0 && frames < 0.06 * size.x * size.y, "{style:?}: {frames}");
+            for y in (0..1080).step_by(3) {
+                for x in (0..1920).step_by(3) {
+                    let p = dvec2(x as f64 + 0.5, y as f64 + 0.5);
+                    let top = |quads: &[Quad]| quads.iter().rev().find(|(_, _, seen)| seen.contains(p)).map(|(shader, r, _)| (*shader, *r));
+                    assert_eq!(top(&cut), top(&whole), "{style:?} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4349,7 +4833,7 @@ impl WmDesk {
                 if let Some(frame) = self.desktop_frames.remove(client) {
                     let scaled = desktop.map_rect(*r);
                     let edge = WindowEdge { radius: *radius * (scaled.size.x / r.size.x.max(1.0)) as f32, ..WindowEdge::default() };
-                    self.draw_window_surface(cx, &frame, scaled, edge, None);
+                    self.draw_window_surface(cx, &frame, scaled, edge, None, None);
                     self.desktop_frames.insert(*client, frame);
                 }
             }

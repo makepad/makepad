@@ -1470,7 +1470,7 @@ impl GradientEditor {
         }
         if let Some(GradientMark::Color(_)) = self.selected {
             self.sync_fields(cx);
-            if let Some(mut picker) = self.field(live_id!(picker)).borrow_mut::<ColorPicker>() {
+            if let Some(mut picker) = self.field(id!(picker)).borrow_mut::<ColorPicker>() {
                 picker.open_panel(cx);
             }
         }
@@ -1482,7 +1482,7 @@ impl GradientEditor {
 
     /// The amount label and field, which hide together.
     fn amount_group(&self) -> WidgetRef {
-        self.fields.child(live_id!(amount_group))
+        self.fields.child(id!(amount_group))
     }
 
     /// Remove the selected mark, and select its neighbour of the same kind.
@@ -1545,9 +1545,9 @@ impl GradientEditor {
             != Some((kind, self.max_intensity, self.with_intensity));
         self.synced = Some(state);
 
-        let picker = self.field(live_id!(picker));
+        let picker = self.field(id!(picker));
         let group = self.amount_group();
-        let amount_field = group.child(live_id!(amount));
+        let amount_field = group.child(id!(amount));
         if kind_changed {
             let is_color = kind == Some(MarkKind::Color);
             if !is_color {
@@ -1571,7 +1571,7 @@ impl GradientEditor {
             };
             let show_amount = kind == Some(MarkKind::Alpha)
                 || (kind == Some(MarkKind::Color) && self.with_intensity);
-            group.child(live_id!(amount_label)).set_text(cx, label);
+            group.child(id!(amount_label)).set_text(cx, label);
             group.set_visible(cx, show_amount);
             if let Some(mut f) = amount_field.borrow_mut::<ValueInput>() {
                 f.min = min;
@@ -1587,7 +1587,7 @@ impl GradientEditor {
             }
         }
         if kind.is_some() {
-            if let Some(mut f) = self.field(live_id!(position)).borrow_mut::<ValueInput>() {
+            if let Some(mut f) = self.field(id!(position)).borrow_mut::<ValueInput>() {
                 f.set_value(cx, t * 100.0);
             }
             if let Some(mut f) = amount_field.borrow_mut::<ValueInput>() {
@@ -1599,9 +1599,9 @@ impl GradientEditor {
 
     /// Fold what the field row reported back into the ramp.
     fn take_field_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        let picker_uid = self.field(live_id!(picker)).widget_uid();
-        let position_uid = self.field(live_id!(position)).widget_uid();
-        let amount_uid = self.amount_group().child(live_id!(amount)).widget_uid();
+        let picker_uid = self.field(id!(picker)).widget_uid();
+        let position_uid = self.field(id!(position)).widget_uid();
+        let amount_uid = self.amount_group().child(id!(amount)).widget_uid();
         let mut changed = false;
         let mut ended = false;
         for action in actions {
@@ -1946,7 +1946,7 @@ impl WidgetNode for GradientEditor {
     /// reaches the amount field.
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if self.show_fields && !self.fields.is_empty() {
-            visit(live_id!(fields), self.fields.clone());
+            visit(id!(fields), self.fields.clone());
         }
     }
 
@@ -2012,7 +2012,7 @@ impl Widget for GradientEditor {
         });
         self.draw_strip(cx, rect);
         if self.show_fields && !self.fields.is_empty() {
-            cx.widget_tree_insert_child(self.uid, live_id!(fields), self.fields.clone());
+            cx.widget_tree_insert_child(self.uid, id!(fields), self.fields.clone());
             let fields_walk = Walk {
                 width: Size::Fixed(inner),
                 height: Size::fit(),

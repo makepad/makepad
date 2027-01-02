@@ -1,0 +1,14 @@
+[package]
+name = "makepad-os-driver-apple-usb4"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS USB4 connection manager: control packets, router discovery, tunnels and bandwidth"
+publish = false
+
+[lib]
+name = "apple_usb4"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver.
+[dependencies]

@@ -56,6 +56,11 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
+    pub(crate) fn client_rect(&self, tree: &PaintableTree) -> Rect {
+        let map = mul4(&geometry::to_viewport(tree, self.svg), &from_affine(self.place.to_array()));
+        geometry::bounds(&map, self.rect)
+    }
+
     /// The bounds of the box in the coordinates of the paint node.
     pub(crate) fn area(&self) -> Option<Rect> {
         map_rect(&self.place, self.rect)
@@ -156,10 +161,7 @@ pub(crate) fn outer_svg(dom: &Dom, n: NodeId) -> Option<NodeId> {
 
 /// `getBoundingClientRect()` of an element or a text node inside an `<svg>`.
 pub(crate) fn client_rect(h: &mut WebHost, n: NodeId) -> Option<Rect> {
-    let placed = placed(h, n)?;
-    let tree = h.holder_tree(n)?;
-    let map = mul4(&geometry::to_viewport(tree, placed.svg), &from_affine(placed.place.to_array()));
-    Some(geometry::bounds(&map, placed.rect))
+    Some(placed(h, n)?.client_rect(h.holder_tree(n)?))
 }
 
 /// The boxes of units `start..end` of a text node inside an `<svg>`, in its document's
@@ -178,14 +180,63 @@ pub(crate) fn text_rects(h: &mut WebHost, n: NodeId, start: usize, end: usize) -
 pub(crate) fn placed(h: &mut WebHost, n: NodeId) -> Option<Placed> {
     let element = if h.page.dom.element_data(n).is_some() { n } else { h.page.dom.parent(n)? };
     let outer = outer_svg(&h.page.dom, element)?;
+    read(h, outer, |r| r.placed(n, element, outer, false))
+}
+
+/// SVG clips affect the intersection rectangle, leaving the target's
+/// bounding client rectangle and the size reported to ResizeObserver intact.
+pub(crate) fn intersection(h: &mut WebHost, n: NodeId) -> Option<(Placed, Vec<Rect>)> {
+    let outer = outer_svg(&h.page.dom, n)?;
     read(h, outer, |r| {
-        let svg = r.tree.index_of(layout_id(outer))?;
-        let (rect, space) = match r.text_root(element) {
-            Some(text) => (r.text_bounds(text, n)?, text),
-            None => (r.bounds(n)?, n),
-        };
-        Some(Placed { rect, svg, place: r.place(space, outer)? })
+        let placed = r.placed(n, n, outer, true)?;
+        let mut clips = Vec::new();
+        let mut node = n;
+        while node != outer {
+            if let Some(clip) = r.clip_reference(node) {
+                let rect = r.clip_bounds(node, clip).unwrap_or_default();
+                let space = r.text_root(node).unwrap_or(node);
+                let local = Placed { svg: placed.svg, rect, place: r.place(space, outer)? };
+                clips.push(local.client_rect(r.tree));
+            }
+            node = r.dom.parent(node)?;
+        }
+        Some((placed, clips))
     })
+}
+
+/// ResizeObserver uses the SVG user-space box and the layout pass's actual
+/// text metrics. An SVG viewport inside foreignObject has its own CSS box.
+pub(crate) fn resize_box(h: &mut WebHost, n: NodeId, measurer: &mut dyn TextMeasurer) -> Option<Rect> {
+    let outer = outer_svg(&h.page.dom, n)?;
+    read_with(h, outer, Some(measurer), |r| {
+        let parent = r.dom.parent(n)?;
+        if r.tag(n) == "svg" && r.tag(parent) == "foreignObject" {
+            r.place(parent, outer)?;
+            let parent = r.bounds(parent)?;
+            return Some(Rect::new(0., 0., r.length(n, "width", parent.width).unwrap_or(parent.width),
+                r.length(n, "height", parent.height).unwrap_or(parent.height)));
+        }
+        Some(r.placed(n, n, outer, false)?.rect)
+    })
+}
+
+/// Local ink of an inline SVG, whose descendants share a single CSS paint node.
+/// Measure visible shapes separately so gaps in a group stay transparent.
+pub(crate) fn ink(h: &WebHost, svg: NodeId, measurer: &mut dyn TextMeasurer) -> Vec<Rect> {
+    let (Some(styles), Some(tree)) = (h.holder_styles(svg), h.holder_tree(svg)) else { return Vec::new() };
+    let mut outlines = Outlines::default();
+    let mut r = Reader { dom: &h.page.dom, url: h.active_doc_url(), styles, tree, measurer,
+        outlines: &mut outlines, uses: Vec::new(), depth: 0, box_units: false };
+    let Some(place) = r.content_space(svg) else { return Vec::new() };
+    let mut ink = Ink { boxes: Vec::new(), sources: &h.page.svg_sources, filters: HashMap::new() };
+    r.within(svg, |r, child| r.ink(child, &mut ink));
+    ink.boxes.into_iter().filter_map(|b| map_rect(&place, b)).collect()
+}
+
+struct Ink<'a> {
+    boxes: Vec<Rect>,
+    sources: &'a HashMap<NodeId, String>,
+    filters: HashMap<NodeId, Option<makepad_svg::SvgDocument>>,
 }
 
 /// The element a pointer at `pt`, in its document's viewport, is over when the box there is
@@ -286,14 +337,22 @@ pub(crate) fn cursor(h: &WebHost, n: NodeId) -> CursorKind {
 
 /// Runs `f` on the last layout of the document of `svg`.
 fn read<R>(h: &mut WebHost, svg: NodeId, f: impl FnOnce(&mut Reader<'_>) -> Option<R>) -> Option<R> {
+    read_with(h, svg, None, f)
+}
+
+fn read_with<R>(h: &mut WebHost, svg: NodeId, layout: Option<&mut dyn TextMeasurer>, f: impl FnOnce(&mut Reader<'_>) -> Option<R>) -> Option<R> {
     let mut outlines = std::mem::take(&mut h.paint_cache.svg_outlines);
     if outlines.svg != Some(svg) {
         outlines = Outlines { svg: Some(svg), shapes: HashMap::new() };
     }
-    let out = h.with_measurer(|h, measurer| {
+    let run = |h: &WebHost, measurer: &mut dyn TextMeasurer| {
         let (styles, tree) = (h.holder_styles(svg)?, h.holder_tree(svg)?);
         f(&mut Reader { dom: &h.page.dom, url: h.active_doc_url(), styles, tree, measurer, outlines: &mut outlines, uses: Vec::new(), depth: 0, box_units: false })
-    });
+    };
+    let out = match layout {
+        Some(measurer) => run(h, measurer),
+        None => h.with_measurer(run),
+    };
     h.paint_cache.svg_outlines = outlines;
     out
 }
@@ -584,7 +643,15 @@ impl<'a> Reader<'a> {
 
     fn resolve(&self, n: NodeId, length: &str, basis: f32) -> Option<f32> {
         let root = self.style(n).map_or(16.0, |s| s.inherited.root_font_size);
-        let length = parse_len(length)?;
+        let Some(length) = parse_len(length) else {
+            let tokens = makepad_web_css::tokenize(length.trim());
+            let [makepad_web_css::Token::Dimension { value, unit, .. }] = tokens.as_slice() else { return None };
+            let ctx = makepad_web_css::LengthCtx {
+                font_size: self.font_size(n), root_font_size: root, viewport_width: self.tree.viewport.width,
+                viewport_height: self.tree.viewport.height, line_height: None,
+            };
+            return makepad_web_css::values::unit_to_px(*value, unit, &ctx);
+        };
         // Only font units need the font, which is a walk up the tree.
         let font_size = if length.as_abs_px().is_some() { 0.0 } else { self.font_size(n) };
         Some(length.resolve_ctx(LenContext { basis, font_size, root_font_size: root }))
@@ -728,6 +795,15 @@ impl<'a> Reader<'a> {
         Some(then(&m, &self.content_space(outer)?))
     }
 
+    fn placed(&mut self, n: NodeId, element: NodeId, outer: NodeId, stroked: bool) -> Option<Placed> {
+        let svg = self.tree.index_of(layout_id(outer))?;
+        let (rect, space) = match self.text_root(element) {
+            Some(text) => (self.text_bounds(text, n)?, text),
+            None => (self.extent(n, stroked)?, n),
+        };
+        Some(Placed { rect, svg, place: self.place(space, outer)? })
+    }
+
     /// What `n` draws besides itself: the elements in a container, the target of a `<use>`.
     fn contents(&self, n: NodeId) -> Vec<NodeId> {
         if self.tag(n) == "use" {
@@ -766,6 +842,62 @@ impl<'a> Reader<'a> {
         self.text_value(n, PropId::StrokeWidth).and_then(|v| self.resolve(n, v, 0.0)).unwrap_or(1.0)
     }
 
+    fn ink(&mut self, n: NodeId, ink: &mut Ink<'_>) {
+        let Some(style) = self.style(n) else { return };
+        if style.box_style.fx.opacity == 0. { return; }
+        let first = ink.boxes.len();
+        match self.tag(n) {
+            tag if is_container(tag) || tag == "use" => self.within(n, |r, child| r.ink(child, ink)),
+            "text" => {
+                for run in self.text_runs(n, &self.text_flow(n)) {
+                    if !self.visible(run.owner) { continue; }
+                    let Some(mut rect) = map_rect(&run.place, run.rect) else { continue };
+                    if run.owner != n {
+                        let Some(span) = self.style(run.owner) else { continue };
+                        if span.box_style.fx.opacity == 0. { continue; }
+                        rect = makepad_web_paint::filtered_bounds(rect, &span.box_style.fx.filter);
+                    }
+                    ink.boxes.push(rect);
+                }
+            }
+            tag if self.visible(n) && (!is_shape(tag) || self.paints(n, PropId::Fill) || self.paints(n, PropId::Stroke)) => {
+                if let Some(b) = self.extent(n, true) { ink.boxes.push(b); }
+            }
+            _ => return,
+        }
+        if first == ink.boxes.len() { return; }
+        let bs = &style.box_style;
+        // A reference filter can move or generate pixels anywhere in its
+        // region. Resolve local definitions once, only when referenced.
+        let filter = bs.ext.as_deref().and_then(|e| e.filter_css.as_deref()).or_else(|| self.attr(n, "filter"));
+        if let Some((Some(id), _)) = filter.and_then(|css| url_target(css, self.url)) {
+            let outer = self.dom.get_element_by_id(self.dom.subtree_root(n), &id)
+                .and_then(|f| outer_svg(self.dom, f));
+            if let Some(svg) = outer {
+                let doc = ink.filters.entry(svg).or_insert_with(|| {
+                    makepad_svg::parse_svg_with(ink.sources.get(&svg)?, &makepad_svg::SvgParseOptions::web()).ok()
+                });
+                if let Some(def) = doc.as_ref().and_then(|d| d.defs.filter_defs.get(&id)) {
+                    let view = self.viewport(n);
+                    let bbox = self.bounds(n).unwrap_or_default();
+                    ink.boxes.truncate(first);
+                    ink.boxes.push(makepad_web_paint::software::svg_filter_region(def, bbox, (view.width, view.height)));
+                }
+            }
+        }
+        let clip = self.clip_reference(n).map(|id| self.clip_bounds(n, id).unwrap_or_default());
+        let local = self.local(n);
+        for b in &mut ink.boxes[first..] {
+            if b.width <= 0. || b.height <= 0. { continue; }
+            if !bs.fx.filter.is_empty() { *b = makepad_web_paint::filtered_bounds(*b, &bs.fx.filter); }
+            if let Some(c) = clip {
+                let (x, y) = (b.x.max(c.x), b.y.max(c.y));
+                *b = Rect::new(x, y, (b.right().min(c.right()) - x).max(0.), (b.bottom().min(c.bottom()) - y).max(0.));
+            }
+            *b = map_rect(&local, *b).unwrap_or_default();
+        }
+    }
+
     /// [`Self::bounds`], or with `stroked` the stroke bounding box.
     fn extent(&mut self, n: NodeId, stroked: bool) -> Option<Rect> {
         match self.tag(n) {
@@ -776,7 +908,7 @@ impl<'a> Reader<'a> {
                 let r = Rect::new(side("x", view.width), side("y", view.height), side("width", view.width), side("height", view.height));
                 return (r.width > 0.0 && r.height > 0.0).then_some(r);
             }
-            tag if is_container(tag) || tag == "use" => {}
+            tag if is_container(tag) || matches!(tag, "use" | "clipPath") => {}
             _ => {
                 let b = self.outline(n)?.bounds;
                 let half = if stroked && self.paints(n, PropId::Stroke) { self.stroke_width(n) * 0.5 } else { 0.0 };
@@ -914,12 +1046,35 @@ impl<'a> Reader<'a> {
         Rect::new(at("x", view.width), at("y", view.height), size.width, size.height).contains(p)
     }
 
+    fn clip_text(&self, n: NodeId) -> &'a str {
+        let Some(style) = self.style(n) else { return "" };
+        let bs = &style.box_style;
+        let set = bs.ext.as_ref().and_then(|e| e.extra(PropId::ClipPath));
+        set.or_else(|| self.attr(n, "clip-path").filter(|_| bs.fx.clip_path == ClipPath::None)).unwrap_or("").trim()
+    }
+
+    fn clip_reference(&self, n: NodeId) -> Option<NodeId> {
+        clip_path_element(self.dom, n, &parse_url_ref(self.clip_text(n))?)
+    }
+
+    fn clip_bounds(&mut self, n: NodeId, clip: NodeId) -> Option<Rect> {
+        let box_units = self.attr(clip, "clipPathUnits") == Some("objectBoundingBox");
+        let outer = std::mem::replace(&mut self.box_units, box_units);
+        let bounds = self.bounds(clip);
+        self.box_units = outer;
+        let mut rect = bounds?;
+        if box_units {
+            let b = self.bounds(n)?;
+            rect = Rect::new(b.x + rect.x * b.width, b.y + rect.y * b.height, rect.width * b.width, rect.height * b.height);
+        }
+        map_rect(&self.transform(clip), rect)
+    }
+
     /// Whether the `clip-path` of `n`, if any, shows `p`, a point of its user space.
     fn clip_contains(&mut self, n: NodeId, p: Point) -> bool {
         let Some(style) = self.style(n) else { return true };
-        let set = style.box_style.ext.as_ref().and_then(|e| e.extra(PropId::ClipPath));
         let shape = &style.box_style.fx.clip_path;
-        let text = set.or_else(|| self.attr(n, "clip-path").filter(|_| *shape == ClipPath::None)).unwrap_or("").trim();
+        let text = self.clip_text(n);
         if let Some(id) = parse_url_ref(text) {
             let Some(clip) = clip_path_element(self.dom, n, &id) else { return true };
             let boxed = self.bounds(n);

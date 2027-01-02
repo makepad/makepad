@@ -1,5 +1,5 @@
 //! Both RK3399 heads at once, as the Rigol DHO924S uses them: head 0 is VOPL driving the
-//! 1024x600 MIPI-DSI LCD (always on, PWM0 backlight), head 1 is VOPB driving DW-HDMI (hot
+//! 1024x600 MIPI-DSI LCD (PWM0 backlight), head 1 is VOPB driving DW-HDMI (hot
 //! plugged). The two VOPs are separate blocks with separate shadow registers and pixel clocks,
 //! so each head flips on its own frame start and nothing done to head 1 touches VOPL.
 //!
@@ -8,31 +8,37 @@
 //! parsed by `makepad_os_core::edid`, and kept while the sink stays plugged, also when none of
 //! its modes can be driven; [`hdmi_modes`] lists the modes VOPB, the frame buffer and the
 //! board's TMDS PHY settings can drive, and [`pick_hdmi_mode`] chooses one (1920x1080@60 when
-//! offered); the board sets VOPB's pixel clock (`set_dclk(0, hz)`); VOPB, the frame composer and
-//! the TMDS PHY are programmed and committed, and VOPB's next frame start proves the mode; the
-//! head joins the [`DisplayLayout`]. [`Rk3399DualDisplay::set_hdmi_mode`] changes the mode of a
-//! plugged sink and goes back to the mode it had when the new one fails. On unplug VOPB goes to
-//! standby, the head leaves the layout and its frame buffer goes back to the caller. Head 0 is
-//! never touched by any of it.
+//! offered); the board sets VOPB's pixel clock (`set_dclk(0, hz)`); VOPB is programmed and
+//! committed, its next frame start proves the clock and timing, then the frame composer is set
+//! and the TMDS PHY locks to that clock; the head joins the [`DisplayLayout`]. An EDID that does
+//! not read (a plug still settling) is tried again on every poll.
+//! [`Rk3399DualDisplay::set_hdmi_mode`] changes the mode of a plugged sink and goes back to the mode it had when the new one fails. On unplug VOPB goes to
+//! standby, the head leaves the layout and its frame buffer goes back to the caller. None of it
+//! touches head 0.
 //!
 //! Userspace and the kernel exchange reports and mode requests via the shared
 //! [`HdmiMailbox`] after the PAL's last framebuffer row. The message slots each have
 //! one writer. Neither side shares a heap allocation or holds a lock across the boundary.
 //!
 //! What head 1 is for is the user's [`HdmiOutputMode`] (persisted by the system, chosen in the
-//! scope's settings): off (VOPB and the TMDS PHY powered down, a plugged sink ignored), the
+//! scope's settings): off (VOPB and the TMDS transmitter powered down, a plugged sink ignored), the
 //! scope re-rendered natively on the HDMI sink (the heads mirrored: both at the desktop origin,
 //! each at its own resolution), or the MakepadOS desktop extended onto it (the HDMI head right
 //! of the LCD, for the window manager). Switching between the two driven modes reprograms
 //! nothing; only the layout changes.
+//!
+//! Head 0 may be switched off while head 1 shows a picture ([`PanelPower`]): its backlight goes
+//! dark and VOPL stops reading memory, its timing running on. Without a picture on a plugged
+//! monitor it is always lit, whatever the setting says ([`Rk3399DualDisplay::sync_panel`]).
 //!
 //! Brightness: head 0 by the backlight PWM; head 1 by DDC/CI VCP 0x10 over the head's
 //! `DdcBus`. The DW-HDMI DDC master cannot carry DDC/CI messages (see `hdmi`), so on this SoC
 //! head 1 answers `Ddc(BusIo)` until a board routes the HDMI DDC lines to a general I2C bus.
 #![forbid(unsafe_code)]
 
-use crate::board::{DisplayBoard, Timing, BACKLIGHT_PERIOD_NS};
+use crate::board::{DisplayBoard, Timing};
 use crate::hdmi::{timing_from_mode, tmds_phy_for, Hdmi, HdmiError, TmdsPhyConfig};
+use crate::mipi_dsi::set_backlight;
 use crate::vop::{Framebuffer, Output, Vop, VopError};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -66,6 +72,8 @@ pub const HPD_POLL_NS: u64 = 250_000_000;
 pub const LCD_WIDTH_MM: u16 = 154;
 pub const LCD_HEIGHT_MM: u16 = 86;
 pub const LCD_NAME: &str = "DHO LCD";
+/// The panel's backlight, in permille, until [`Rk3399DualDisplay::set_brightness`] sets another.
+pub const LCD_BACKLIGHT_PERMILLE: u32 = 900;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultiHeadError {
@@ -90,7 +98,7 @@ impl core::fmt::Display for MultiHeadError {
             Self::NotLive => f.write_str("the head is not driven"),
             Self::Vop(VopError::NoVsync) => f.write_str("VOPB showed no frame start on the new timing"),
             Self::Vop(e) => write!(f, "VOPB: {e:?}"),
-            Self::Hdmi(HdmiError::PhyNoLock) => f.write_str("the HDMI TMDS PHY did not lock"),
+            Self::Hdmi(HdmiError::PhyNoLock(_)) => f.write_str("the HDMI TMDS PHY did not lock"),
             Self::Hdmi(e) => write!(f, "HDMI: {e:?}"),
             Self::Ddc(e) => write!(f, "DDC/CI: {e:?}"),
             Self::NoMode => f.write_str("no mode of the monitor fits VOPB (1920 wide, 297 MHz, 8 MiB) and the board's TMDS PHY settings"),
@@ -107,7 +115,8 @@ pub enum HotplugEvent {
     /// The HDMI head went away; its frame buffer is the caller's again.
     Detached { fb: Framebuffer },
     /// A sink is there but cannot be driven; VOPB stays in standby. `fb` (if one was
-    /// allocated) is the caller's again. Not repeated until the sink is replugged.
+    /// allocated) is the caller's again. Not repeated until the sink is replugged; one whose EDID
+    /// did not read is still tried on every poll, silently.
     Failed { error: MultiHeadError, fb: Option<Framebuffer> },
 }
 
@@ -116,7 +125,7 @@ pub enum HotplugEvent {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdmiOutputMode {
-    /// VOPB in standby, the TMDS PHY powered down; a plugged sink is not driven.
+    /// VOPB in standby, the TMDS transmitter powered down; a plugged sink is not driven.
     Off = 0,
     /// The scope view rendered natively at the sink's mode (1920x1080@60 when offered),
     /// mirrored with the LCD.
@@ -162,6 +171,31 @@ impl HdmiOutputMode {
             Self::Scope1080p => ArrangeMode::Mirrored,
             Self::Off | Self::MakepadOsDesktop => ArrangeMode::Extended,
         }
+    }
+}
+
+/// The user's setting for the built-in panel. `Off` holds only while a plugged monitor shows a
+/// picture ([`Rk3399DualDisplay::panel_wanted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelPower {
+    #[default]
+    On,
+    Off,
+}
+
+impl PanelPower {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// The setting for a persisted word; surrounding whitespace is ignored.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        let s = s.trim();
+        [Self::On, Self::Off].into_iter().find(|p| p.as_str() == s)
     }
 }
 
@@ -216,6 +250,9 @@ pub struct HdmiReport {
     pub connected: bool,
     /// VOPB scans out to it.
     pub live: bool,
+    /// The built-in panel's setting, and whether it is dark now.
+    pub panel: PanelPower,
+    pub panel_dark: bool,
     pub fingerprint: u64,
     pub monitor: String,
     /// The sink's preferred mode, drivable or not.
@@ -233,11 +270,14 @@ pub struct HdmiReport {
 }
 
 /// What userspace asks of head 1: `Hello` opens the exchange (it changes nothing), `Mode` sets a
-/// mode (width, height, nominal Hz; `None`: automatic).
+/// mode (width, height, nominal Hz; `None`: automatic), `Output` what head 1 is for and `Panel`
+/// the built-in panel's setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdmiAsk {
     Hello,
     Mode(Option<(u32, u32, Option<u32>)>),
+    Output(HdmiOutputMode),
+    Panel(PanelPower),
 }
 
 /// Requests are uniquely identified by a per-process nonce and a request counter.
@@ -307,7 +347,8 @@ impl HdmiReport {
         out.extend_from_slice(&REPORT_MAGIC);
         put_u64(&mut out, self.generation);
         out.push(self.output_mode.to_u8());
-        out.push(self.connected as u8 | (self.live as u8) << 1);
+        // A kernel without the panel's bits leaves them 0: on and lit.
+        out.push(self.connected as u8 | (self.live as u8) << 1 | (self.panel_dark as u8) << 2 | u8::from(self.panel == PanelPower::Off) << 3);
         put_u64(&mut out, self.fingerprint);
         put_str(&mut out, &self.monitor);
         put_mode(&mut out, self.native);
@@ -342,7 +383,7 @@ impl HdmiReport {
         }
         let status = f.str()?;
         let answer = HdmiAnswer { nonce: f.u64()?, id: f.u32()?, ok: f.u8()? != 0, text: f.str()? };
-        f.0.is_empty().then_some(Self { generation, output_mode, connected: flags & 1 != 0, live: flags & 2 != 0, fingerprint, monitor, native, active, edid_modes, modes, status, answer })
+        f.0.is_empty().then_some(Self { generation, output_mode, connected: flags & 1 != 0, live: flags & 2 != 0, panel: if flags & 8 != 0 { PanelPower::Off } else { PanelPower::On }, panel_dark: flags & 4 != 0, fingerprint, monitor, native, active, edid_modes, modes, status, answer })
     }
 }
 
@@ -352,6 +393,8 @@ impl HdmiRequest {
             HdmiAsk::Hello => (0, (0, 0, None)),
             HdmiAsk::Mode(None) => (1, (0, 0, None)),
             HdmiAsk::Mode(Some(m)) => (2, m),
+            HdmiAsk::Output(mode) => (3, (u32::from(mode.to_u8()), 0, None)),
+            HdmiAsk::Panel(power) => (4, (u32::from(power == PanelPower::Off), 0, None)),
         };
         let mut out = [0; 29];
         out[..4].copy_from_slice(&REQUEST_MAGIC);
@@ -374,6 +417,8 @@ impl HdmiRequest {
             0 => HdmiAsk::Hello,
             1 => HdmiAsk::Mode(None),
             2 if w != 0 && h != 0 => HdmiAsk::Mode(Some((w, h, (hz != 0).then_some(hz)))),
+            3 => HdmiAsk::Output(HdmiOutputMode::from_u8(u8::try_from(w).ok()?)?),
+            4 if w <= 1 => HdmiAsk::Panel(if w == 1 { PanelPower::Off } else { PanelPower::On }),
             _ => return None,
         };
         f.0.is_empty().then_some(Self { nonce, id, ask })
@@ -396,7 +441,7 @@ impl HdmiRequestGate {
     /// A Hello establishes the nonce for subsequent mode commands.
     pub fn take(&mut self, request: Option<&HdmiRequest>) -> Option<HdmiRequest> {
         let r = *request?;
-        if matches!(r.ask, HdmiAsk::Mode(_)) && self.last.is_none_or(|(nonce, _)| nonce != r.nonce) {
+        if r.ask != HdmiAsk::Hello && self.last.is_none_or(|(nonce, _)| nonce != r.nonce) {
             return None;
         }
         if self.last.replace((r.nonce, r.id)) == Some((r.nonce, r.id)) {
@@ -407,7 +452,7 @@ impl HdmiRequestGate {
                 self.answer = HdmiAnswer { nonce: r.nonce, id: r.id, ok: true, text: String::new() };
                 None
             }
-            HdmiAsk::Mode(_) => Some(r),
+            HdmiAsk::Mode(_) | HdmiAsk::Output(_) | HdmiAsk::Panel(_) => Some(r),
         }
     }
 
@@ -509,6 +554,8 @@ impl HdmiMailbox {
         HdmiRequest::decode(&bytes[..n])
     }
 
+    pub fn request_pending(&self) -> bool { self.request.occupied() }
+
     pub fn publish(&self, report: &HdmiReport) -> bool {
         self.report.send(&report.encode())
     }
@@ -529,13 +576,9 @@ impl HdmiMailbox {
         let bus = self.bus.load(Ordering::Relaxed);
         let width = self.width.load(Ordering::Relaxed);
         let height = self.height.load(Ordering::Relaxed);
-        if bus == 0 || bus % 4096 != 0 || !(1..=HDMI_MAX_HACTIVE).contains(&width) || height == 0
-            || u64::from(width) * u64::from(height) * 4 > HDMI_FB_MAX_BYTES
-        {
-            self.release(ticket, false);
-            return None;
-        }
-        Some(HdmiFrame { fb: Framebuffer::packed(bus, width, height), ticket })
+        let fb = hdmi_framebuffer(bus, width, height).filter(|_| bus != 0 && bus % 4096 == 0);
+        if fb.is_none() { self.release(ticket, false); }
+        Some(HdmiFrame { fb: fb?, ticket })
     }
 
     /// Call only after GPU writes have retired. A lost GPU holds its slot indefinitely.
@@ -553,6 +596,14 @@ impl Default for HdmiMailbox {
     fn default() -> Self { Self::new() }
 }
 
+/// Head 1's buffer at `bus` for a mode of `width` x `height`: how the kernel scans it out and
+/// userspace renders it. `None` if it does not fit [`HDMI_FB_MAX_BYTES`] or VOPB's line buffer.
+pub fn hdmi_framebuffer(bus: u32, width: u32, height: u32) -> Option<Framebuffer> {
+    if !(1..=HDMI_MAX_HACTIVE).contains(&width) || height == 0 { return None; }
+    let fb = Framebuffer::gpu_aligned(bus, width, height);
+    (u64::from(fb.stride_bytes) * u64::from(height) <= HDMI_FB_MAX_BYTES).then_some(fb)
+}
+
 /// A DMA32 back buffer held by the render worker until the GPU fence retires.
 #[must_use]
 pub struct HdmiFrame {
@@ -560,24 +611,38 @@ pub struct HdmiFrame {
     ticket: u64,
 }
 
+/// Head 1's buffers: one scans out, one waits for the frame start that latches it, one is the
+/// renderer's. With two, a frame begun before the last one latched finds no buffer.
+pub const HDMI_BUFFERS: usize = 3;
+
 /// Kernel-side ownership. Only the renderer's ticket and completion flag cross back
 /// through the mailbox. Scanout addresses always come from the board's allocations.
 #[derive(Default)]
 pub struct HdmiSwapchain {
     ticket: u64,
     offered: Option<Framebuffer>,
+    /// Finished while the flip before it was still pending.
+    ready: Option<Framebuffer>,
     pending: Option<Framebuffer>,
     saw_fs: bool,
+    flips: u64,
+    /// Where the search for the next buffer starts: at the one offered, and past it once the
+    /// renderer returned it.
+    next: usize,
 }
 
 impl HdmiSwapchain {
-    /// Offer only the member of the pair that is neither scanning nor pending.
-    pub fn offer<M: Mmio>(&mut self, display: &Rk3399DualDisplay<M>, page: &HdmiMailbox, buses: [u32; 2]) {
-        if self.offered.is_some() || self.pending.is_some() { return; }
+    /// Offer a buffer that is not scanning, pending or ready; 0 in `buses` is a missing one.
+    /// They take turns: the encoder may still read the one the renderer just gave back unshown.
+    pub fn offer<M: Mmio>(&mut self, display: &Rk3399DualDisplay<M>, page: &HdmiMailbox, buses: [u32; HDMI_BUFFERS]) {
+        if self.offered.is_some() || self.ready.is_some() { return; }
         let Some(active) = display.hdmi_framebuffer() else { return };
-        let Some(front) = buses.iter().position(|&bus| bus == active.bus) else { return };
-        let bus = buses[1 - front];
-        if bus == active.bus || bus == 0 { return; }
+        if !buses.contains(&active.bus) { return; }
+        let pending = self.pending.map(|fb| fb.bus);
+        let free = |bus| bus != 0 && bus != active.bus && Some(bus) != pending;
+        let Some(i) = (0..HDMI_BUFFERS).map(|n| (self.next + n) % HDMI_BUFFERS).find(|&i| free(buses[i])) else { return };
+        let bus = buses[i];
+        self.next = i;
         self.ticket = self.ticket.wrapping_add(1).max(1);
         self.offered = Some(Framebuffer { bus, ..active });
         page.bus.store(bus, Ordering::Relaxed);
@@ -586,46 +651,70 @@ impl HdmiSwapchain {
         page.offer.store(self.ticket, Ordering::Release);
     }
 
-    /// Revoke an unused offer before reconfiguration. While a frame is being rendered
-    /// or awaiting a frame-start latch, neither buffer is available for a mode change.
-    pub fn quiescent<M: Mmio>(&mut self, display: &mut Rk3399DualDisplay<M>, page: &HdmiMailbox) -> bool {
-        if let Some(fb) = self.pending {
-            if !display.hdmi.connected() {
-                // A sink may disappear without another FS. Keep both allocations
-                // pinned and withhold further offers until a new mode is live.
-                display.detach_hdmi();
-                display.next_poll_ns = 0;
-                self.pending = None;
-                return true;
-            }
-            if !display.vopb.take_flip(&mut self.saw_fs) { return false; }
+    /// Moves finished frames towards the screen: takes a latched flip, takes the renderer's
+    /// buffer back once it returned it, and flips to a finished one when no flip is pending.
+    pub fn service<M: Mmio>(&mut self, display: &mut Rk3399DualDisplay<M>, page: &HdmiMailbox) {
+        if let Some(fb) = self.pending.filter(|_| display.vopb.take_flip(&mut self.saw_fs)) {
             self.pending = None;
-            if let Some((_, current)) = display.scanout.as_mut() { *current = fb; }
+            if let Some((_, current)) = display.scanout.as_mut() {
+                *current = fb;
+                display.hdmi_shown = true;
+            }
         }
-        let Some(fb) = self.offered else { return true };
-        page.offer.store(0, Ordering::SeqCst);
-        let claimed = page.claimed.load(Ordering::SeqCst) == self.ticket;
-        if claimed && page.returned.load(Ordering::Acquire) != self.ticket { return false; }
-        self.offered = None;
-        if claimed && page.present.load(Ordering::Relaxed) != 0 && display.hdmi.connected() {
+        if let Some(fb) = self.offered.filter(|_| page.returned.load(Ordering::Acquire) == self.ticket) {
+            self.offered = None;
+            self.next = (self.next + 1) % HDMI_BUFFERS;
+            page.offer.store(0, Ordering::SeqCst);
+            if page.present.load(Ordering::Relaxed) != 0 { self.ready = Some(fb); }
+        }
+        if self.pending.is_none() && display.hdmi.connected() {
+            let Some(fb) = self.ready.take() else { return };
             display.vopb.clear_frame_events();
             if display.flip(HEAD_HDMI, fb.bus).is_ok() {
                 self.saw_fs = false;
                 self.pending = Some(fb);
-                return false;
+                self.flips += 1;
             }
         }
+    }
+
+    /// Drain before reconfiguration, revoking an unused offer. While a frame is being rendered
+    /// or awaiting a frame-start latch, no buffer is available for a mode change.
+    pub fn quiescent<M: Mmio>(&mut self, display: &mut Rk3399DualDisplay<M>, page: &HdmiMailbox) -> bool {
+        self.service(display, page);
+        if !display.hdmi.connected() {
+            self.ready = None;
+            if self.pending.take().is_some() {
+                // A sink may disappear without another FS. Keep every allocation
+                // pinned and withhold further offers until a new mode is live.
+                display.detach_hdmi();
+                display.next_poll_ns = 0;
+            }
+        }
+        if self.pending() { return false; }
+        if self.offered.is_none() { return true; }
+        page.offer.store(0, Ordering::SeqCst);
+        // Claimed: `service` takes it back once the renderer returned it.
+        if page.claimed.load(Ordering::SeqCst) == self.ticket { return false; }
+        self.offered = None;
         true
     }
 
-    pub fn pending(&self) -> bool { self.pending.is_some() }
+    /// A finished frame is not on screen yet: come back at the next frame start.
+    pub fn pending(&self) -> bool { self.pending.is_some() || self.ready.is_some() }
+
+    /// Flips committed since the start.
+    pub fn flips(&self) -> u64 { self.flips }
 }
 
-/// Where userspace's side of the exchange takes mode requests from and hands reports and
-/// answers to.
+/// Where userspace's side of the exchange takes requests from and hands reports and answers to.
 pub trait HdmiSink {
     /// The next mode request to send: ticket and mode (`None`: automatic).
     fn next_request(&self) -> Option<(u32, Option<(u32, u32, Option<u32>)>)>;
+    /// The next request of any kind to send, with its ticket.
+    fn next_ask(&self) -> Option<(u32, HdmiAsk)> {
+        self.next_request().map(|(ticket, mode)| (ticket, HdmiAsk::Mode(mode)))
+    }
     fn publish(&self, report: HdmiReport);
     fn answer(&self, ticket: u32, result: Result<(), String>);
 }
@@ -635,7 +724,7 @@ pub const HDMI_ANSWER_NS: u64 = 5_000_000_000;
 
 /// Userspace's side of the exchange with the kernel's HDMI worker. Its nonce (random per
 /// process) comes back in every report once the kernel took its `Hello`, so a report of a
-/// previous boot or process is never taken; one mode request is in flight at a time.
+/// previous boot or process is never taken; one request is in flight at a time.
 pub struct HdmiExchange {
     nonce: u64,
     hello_sent: bool,
@@ -678,7 +767,7 @@ impl HdmiExchange {
             let deadline = self.hello_deadline.get_or_insert_with(|| now.saturating_add(HDMI_ANSWER_NS));
             if now >= *deadline {
                 self.hello_deadline = None;
-                if let Some((ticket, _)) = sink.next_request() {
+                if let Some((ticket, _)) = sink.next_ask() {
                     sink.answer(ticket, Err("HDMI display service did not start".into()));
                 }
             }
@@ -691,9 +780,9 @@ impl HdmiExchange {
         if self.in_flight.is_some() {
             return changed;
         }
-        let Some((ticket, mode)) = sink.next_request() else { return changed };
+        let Some((ticket, ask)) = sink.next_ask() else { return changed };
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let request = HdmiRequest { nonce: self.nonce, id: self.next_id, ask: HdmiAsk::Mode(mode) };
+        let request = HdmiRequest { nonce: self.nonce, id: self.next_id, ask };
         if mailbox.request.send(&request.encode()) {
             self.in_flight = Some((ticket, self.next_id, now.saturating_add(HDMI_ANSWER_NS)));
             changed = true;
@@ -709,11 +798,13 @@ impl HdmiExchange {
         }
         self.joined = true;
         self.hello_deadline = None;
-        if let Some((ticket, _, _)) = self.in_flight.filter(|&(_, id, _)| id == report.answer.id) {
-            self.in_flight = None;
-            sink.answer(ticket, if report.answer.ok { Ok(()) } else { Err(report.answer.text.clone()) });
-        }
+        let answer = report.answer.clone();
+        // The state first, so who asked never sees the answer beside the state before it.
         sink.publish(report);
+        if let Some((ticket, _, _)) = self.in_flight.filter(|&(_, id, _)| id == answer.id) {
+            self.in_flight = None;
+            sink.answer(ticket, if answer.ok { Ok(()) } else { Err(answer.text) });
+        }
     }
 }
 
@@ -786,13 +877,19 @@ pub struct Rk3399DualDisplay<M: Mmio> {
     hdmi_generation: u64,
     hdmi_failed: bool,
     hdmi_mode: HdmiOutputMode,
+    /// The monitor has shown a frame since the head went live: until then it is black.
+    hdmi_shown: bool,
     lcd_live: bool,
+    panel: PanelPower,
+    /// What [`Self::sync_panel`] last did to the panel.
+    panel_dark: bool,
+    lcd_permille: u32,
     next_poll_ns: u64,
 }
 
 impl<M: Mmio> Rk3399DualDisplay<M> {
     pub fn new(vopl: Vop<M>, vopb: Vop<M>, hdmi: Hdmi<M>, phy: &'static [(u64, TmdsPhyConfig)]) -> Self {
-        Self { vopl, vopb, hdmi, layout: DisplayLayout::empty(), phy, scanout: None, hdmi_edid: None, hdmi_error: None, hdmi_request: None, hdmi_generation: 0, hdmi_failed: false, hdmi_mode: HdmiOutputMode::MakepadOsDesktop, lcd_live: false, next_poll_ns: 0 }
+        Self { vopl, vopb, hdmi, layout: DisplayLayout::empty(), phy, scanout: None, hdmi_edid: None, hdmi_error: None, hdmi_request: None, hdmi_generation: 0, hdmi_failed: false, hdmi_mode: HdmiOutputMode::MakepadOsDesktop, hdmi_shown: false, lcd_live: false, panel: PanelPower::On, panel_dark: false, lcd_permille: LCD_BACKLIGHT_PERMILLE, next_poll_ns: 0 }
     }
 
     /// The plugged sink's EDID (also when none of its modes can be driven).
@@ -847,6 +944,8 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
             output_mode: self.hdmi_mode,
             connected: edid.is_some(),
             live: self.scanout.is_some(),
+            panel: self.panel,
+            panel_dark: self.panel_dark,
             fingerprint: edid.map_or(0, |e| e.edid_fingerprint),
             monitor: edid.map_or("", |e| e.display_name()).to_string(),
             native: edid.map(|e| summary(&e.preferred_mode)).filter(|m| m.width != 0),
@@ -859,17 +958,28 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
     }
 
     /// Applies a request [`HdmiRequestGate::take`] gave; the answer says what head 1 shows now.
+    /// After an output switched on the next [`Self::poll_hotplug`] is due at once.
     pub fn apply_hdmi_request(&mut self, board: &mut impl DisplayBoard, clock: &impl Clock, req: &HdmiRequest, fb_for: impl FnOnce(&DisplayMode) -> Option<Framebuffer>) -> HdmiAnswer {
-        let HdmiAsk::Mode(ask) = req.ask else {
-            return HdmiAnswer { nonce: req.nonce, id: req.id, ok: true, text: String::new() };
-        };
-        let (ok, text) = match self.set_hdmi_mode(board, clock, ask, fb_for) {
-            Ok(m) => (true, mode_text(&m)),
-            Err(e) => match self.hdmi_active_mode() {
-                Some(m) => (false, format!("{e}; still {}", mode_text(&m))),
-                None => (false, e.to_string()),
+        let (ok, text) = match req.ask {
+            HdmiAsk::Hello => (true, String::new()),
+            HdmiAsk::Mode(ask) => match self.set_hdmi_mode(board, clock, ask, fb_for) {
+                Ok(m) => (true, mode_text(&m)),
+                Err(e) => match self.hdmi_active_mode() {
+                    Some(m) => (false, format!("{e}; still {}", mode_text(&m))),
+                    None => (false, e.to_string()),
+                },
             },
+            // The board keeps head 1's buffers.
+            HdmiAsk::Output(mode) => {
+                let _ = self.set_hdmi_output_mode(mode);
+                (true, mode.as_str().into())
+            }
+            HdmiAsk::Panel(power) => {
+                self.set_panel_power(power);
+                (true, power.as_str().into())
+            }
         };
+        self.sync_panel(board);
         HdmiAnswer { nonce: req.nonce, id: req.id, ok, text }
     }
 
@@ -878,8 +988,8 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
     }
 
     /// Switches what head 1 is for. To `Off`: a live head leaves the layout, VOPB goes to
-    /// standby and the TMDS PHY powers down; its frame buffer is returned. From `Off`: the next
-    /// `poll_hotplug` attaches a plugged sink (no edge needed). Between the two driven modes:
+    /// standby and the TMDS transmitter powers down; its frame buffer is returned. From `Off`:
+    /// the next `poll_hotplug` attaches a plugged sink (no edge needed). Between the two driven modes:
     /// only the layout's arrangement changes. Head 0 is never touched.
     pub fn set_hdmi_output_mode(&mut self, mode: HdmiOutputMode) -> Option<Framebuffer> {
         let was = core::mem::replace(&mut self.hdmi_mode, mode);
@@ -896,15 +1006,60 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
             return None;
         }
         self.hdmi_failed = false;
-        let fb = self.detach_hdmi();
-        self.hdmi.phy_power_down();
-        fb
+        self.detach_hdmi()
+    }
+
+    pub fn panel_power(&self) -> PanelPower {
+        self.panel
+    }
+
+    pub fn panel_dark(&self) -> bool {
+        self.panel_dark
+    }
+
+    /// The user's setting for the built-in panel; [`Self::sync_panel`] acts on it.
+    pub fn set_panel_power(&mut self, power: PanelPower) {
+        if core::mem::replace(&mut self.panel, power) != power {
+            self.hdmi_generation += 1;
+        }
+    }
+
+    /// Whether the built-in panel must be lit. Only a monitor that is plugged in now and has shown
+    /// a frame lets the setting switch it off, so there is always a screen to see. The plug's
+    /// level is read here: a head that cannot be detached yet does not keep the panel dark.
+    pub fn panel_wanted(&self) -> bool {
+        self.panel == PanelPower::On || !self.hdmi_live() || !self.hdmi_shown || !self.hdmi.connected()
+    }
+
+    /// Lights or darkens the panel as [`Self::panel_wanted`] says; whether that changed anything.
+    /// Call it on every turn, before anything that can wait. Dark: the backlight is off and WIN0
+    /// reads no memory. VOPL's timing runs on, so the DSI link keeps its sync, a flip on its way
+    /// still latches, and the way back needs no panel bring-up.
+    pub fn sync_panel(&mut self, board: &mut impl DisplayBoard) -> bool {
+        let dark = self.lcd_live && !self.panel_wanted();
+        if dark == self.panel_dark { return false; }
+        self.panel_dark = dark;
+        self.hdmi_generation += 1;
+        if dark {
+            set_backlight(board, 0);
+            self.vopl.enable_window(false);
+        } else {
+            self.vopl.enable_window(true);
+            set_backlight(board, self.lcd_permille);
+        }
+        true
+    }
+
+    /// VOPB to standby, the TMDS transmitter off (the HPD comparator stays on).
+    fn stop_hdmi(&self) {
+        self.hdmi.phy_idle();
+        self.vopb.standby(true);
     }
 
     /// VOPB to standby, head 1 out of the layout and the sink forgotten; its frame buffer if it
     /// was live.
     fn detach_hdmi(&mut self) -> Option<Framebuffer> {
-        self.vopb.standby(true);
+        self.stop_hdmi();
         self.hdmi_edid = None;
         self.hdmi_error = None;
         self.hdmi_generation += 1;
@@ -937,6 +1092,12 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
         self.scanout.is_some()
     }
 
+    /// Head 1 is live, its sink still there and no hot-plug change waits: [`Self::poll_hotplug`]
+    /// has nothing to do, so frames need not be drained for it.
+    pub fn hdmi_settled(&self) -> bool {
+        self.hdmi_live() && self.hdmi.connected() && !self.hdmi.hotplug_pending()
+    }
+
     /// Call from the HDMI interrupt and at least every [`HPD_POLL_NS`]: takes a pending HPD
     /// change (or polls the level when the poll is due) and attaches or detaches head 1.
     /// `alloc_fb` is asked for a frame buffer of the chosen mode's size, only when one is needed.
@@ -951,7 +1112,7 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
             return None;
         }
         match (self.hdmi.connected(), self.scanout.is_some()) {
-            (true, false) if edge.is_some() || !self.hdmi_failed => Some(self.attach_hdmi(board, clock, alloc_fb)),
+            (true, false) if edge.is_some() || !self.hdmi_failed || self.edid_unread() => self.attach_hdmi(board, clock, alloc_fb),
             (false, true) => self.detach_hdmi().map(|fb| HotplugEvent::Detached { fb }),
             (false, false) => {
                 if self.hdmi_edid.is_some() || self.hdmi_error.is_some() {
@@ -964,6 +1125,20 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
         }
     }
 
+    /// How long [`Self::poll_hotplug`] has nothing to do while the HPD interrupt is delivered:
+    /// `None` until it fires. A sink that is there but neither shown nor given up is tried again.
+    pub fn hotplug_wait_ns(&self) -> Option<u64> {
+        if self.hdmi.hotplug_pending() { return Some(0); }
+        let settled = self.hdmi_mode == HdmiOutputMode::Off
+            || if self.hdmi.connected() { self.scanout.is_some() || self.hdmi_failed && !self.edid_unread() } else { self.scanout.is_none() };
+        (!settled).then_some(HPD_POLL_NS)
+    }
+
+    /// A sink is there and the last try to read its EDID failed.
+    fn edid_unread(&self) -> bool {
+        self.hdmi_error.is_some() && self.hdmi_edid.is_none()
+    }
+
     /// The mode for a freshly read sink: the one last set on request for it, if it can still be
     /// driven, else [`pick_hdmi_mode`].
     fn wanted_mode(&self, edid: &ParsedEdid) -> Option<DisplayMode> {
@@ -974,29 +1149,32 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
         asked.and_then(|(_, (w, h, hz))| match_display_mode(modes, w, h, hz)).or_else(|| pick_hdmi_mode(edid, self.phy))
     }
 
-    fn attach_hdmi(&mut self, board: &mut impl DisplayBoard, clock: &impl Clock, alloc_fb: impl FnOnce(&DisplayMode) -> Option<Framebuffer>) -> HotplugEvent {
+    fn attach_hdmi(&mut self, board: &mut impl DisplayBoard, clock: &impl Clock, alloc_fb: impl FnOnce(&DisplayMode) -> Option<Framebuffer>) -> Option<HotplugEvent> {
+        let read = self.hdmi.read_edid(clock);
+        // Still no EDID: nothing changed since it was reported.
+        if read.is_err() && self.edid_unread() { return None; }
         self.hdmi_generation += 1;
-        let edid = match self.hdmi.read_edid(clock) {
+        let edid = match read {
             Ok(edid) => edid,
             Err(e) => {
                 self.hdmi_edid = None;
-                return self.attach_failed(MultiHeadError::Hdmi(e), None);
+                return Some(self.attach_failed(MultiHeadError::Hdmi(e), None));
             }
         };
         let mode = self.wanted_mode(&edid);
         self.hdmi_edid = Some(edid);
-        let Some(mode) = mode else { return self.attach_failed(MultiHeadError::NoMode, None) };
-        let Some(fb) = alloc_fb(&mode) else { return self.attach_failed(MultiHeadError::NoFramebuffer, None) };
+        let Some(mode) = mode else { return Some(self.attach_failed(MultiHeadError::NoMode, None)) };
+        let Some(fb) = alloc_fb(&mode) else { return Some(self.attach_failed(MultiHeadError::NoFramebuffer, None)) };
         if let Err(e) = self.program_hdmi(board, clock, &mode, &fb) {
-            return self.attach_failed(e, Some(fb));
+            return Some(self.attach_failed(e, Some(fb)));
         }
         self.layout.apply_hotplug(HEAD_HDMI, u32::from(VOPB_ID), ConnectorKind::Hdmi, self.hdmi_edid.as_ref());
         self.go_live(mode, fb);
-        HotplugEvent::Attached { mode, fb }
+        Some(HotplugEvent::Attached { mode, fb })
     }
 
     fn attach_failed(&mut self, error: MultiHeadError, fb: Option<Framebuffer>) -> HotplugEvent {
-        self.vopb.standby(true);
+        self.stop_hdmi();
         self.hdmi_failed = true;
         self.hdmi_error = Some(error);
         HotplugEvent::Failed { error, fb }
@@ -1004,14 +1182,29 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
 
     fn go_live(&mut self, mode: DisplayMode, fb: Framebuffer) {
         self.layout.set_head_mode(HEAD_HDMI, mode, None);
+        // A mode change keeps the picture for all but a frame or two; a new head is black.
+        self.hdmi_shown &= self.scanout.is_some();
         self.scanout = Some((mode, fb));
         self.hdmi_failed = false;
         self.hdmi_error = None;
     }
 
     /// VOPB, its pixel clock and the TMDS PHY on `mode`, scanning `fb`, confirmed
-    /// by VOPB frame starts. VOPL is not touched.
+    /// by VOPB frame starts and the PHY's lock. VOPL is not touched.
     fn program_hdmi(&mut self, board: &mut impl DisplayBoard, clock: &impl Clock, mode: &DisplayMode, fb: &Framebuffer) -> Result<(), MultiHeadError> {
+        // No picture while the pixel clock changes.
+        self.hdmi.phy_idle();
+        let set = self.program_hdmi_mode(board, clock, mode, fb);
+        if set.is_err() {
+            // Powering the PHY down and up can toggle HPD: that edge is not a replug.
+            self.hdmi.phy_idle();
+            clock.wait(1_000_000);
+            self.hdmi.take_hotplug();
+        }
+        set
+    }
+
+    fn program_hdmi_mode(&mut self, board: &mut impl DisplayBoard, clock: &impl Clock, mode: &DisplayMode, fb: &Framebuffer) -> Result<(), MultiHeadError> {
         let phy = tmds_phy_for(self.phy, mode.pixel_hz).ok_or(MultiHeadError::NoMode)?;
         let hz = board.set_dclk(VOPB_ID, mode.pixel_hz);
         if u128::from(hz.abs_diff(mode.pixel_hz)) * 1_000_000 > u128::from(mode.pixel_hz) * u128::from(HDMI_DCLK_TOLERANCE_PPM) {
@@ -1020,8 +1213,8 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
         let t = timing_from_mode(mode);
         self.vopb.set_mode(&t, Output::Hdmi);
         self.vopb.set_window(fb).map_err(MultiHeadError::Vop)?;
-        self.hdmi.set_mode(clock, &t, &phy).map_err(MultiHeadError::Hdmi)?;
-        self.vopb.commit_mode(clock, HDMI_FRAME_START_NS).map_err(MultiHeadError::Vop)
+        self.vopb.commit_mode(clock, HDMI_FRAME_START_NS).map_err(MultiHeadError::Vop)?;
+        self.hdmi.set_mode(clock, &t, &phy).map_err(MultiHeadError::Hdmi)
     }
 
     /// Head 1 of a plugged sink to `request` (width, height, nominal Hz; `None`: automatic, as on
@@ -1066,7 +1259,7 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
             }
             self.layout.apply_hotplug(HEAD_HDMI, u32::from(VOPB_ID), ConnectorKind::Hdmi, None);
         }
-        self.vopb.standby(true);
+        self.stop_hdmi();
         self.scanout = None;
         self.hdmi_failed = true;
         self.hdmi_error = Some(error);
@@ -1089,7 +1282,8 @@ impl<M: Mmio> Rk3399DualDisplay<M> {
         let pct = pct.min(100);
         let set = match head {
             HEAD_LCD if self.lcd_live => {
-                board.set_pwm(BACKLIGHT_PERIOD_NS, BACKLIGHT_PERIOD_NS / 100 * u32::from(pct));
+                self.lcd_permille = u32::from(pct) * 10;
+                if !self.panel_dark { set_backlight(board, self.lcd_permille); }
                 pct
             }
             HEAD_HDMI if self.hdmi_live() => {
@@ -1123,7 +1317,7 @@ mod tests {
     use makepad_os_core::edid::parse_edid_blocks;
 
     /// Made-up PHY settings: the model locks on any.
-    const CFG: TmdsPhyConfig = TmdsPhyConfig { cpce_ctrl: 0x51, gmp_ctrl: 3, curr_ctrl: 0x38, txterm: 4, cksymtx_ctrl: 0x802b, vlev_ctrl: 0x28d };
+    const CFG: TmdsPhyConfig = TmdsPhyConfig { cpce_ctrl: 1, gmp_ctrl: 2, curr_ctrl: 3, txterm: 4, cksymtx_ctrl: 5, vlev_ctrl: 6 };
     static PHY: [(u64, TmdsPhyConfig); 1] = [(165_000_000, CFG)];
 
     #[derive(Default)]
@@ -1229,6 +1423,7 @@ mod tests {
         hpd(&hdmi, false, true);
         assert_eq!(d.poll_hotplug(&mut board, &clock, &mut alloc), Some(HotplugEvent::Detached { fb: hdmi_fb }));
         assert_eq!(vopb.get(reg::SYS_CTRL) & bits::STANDBY, bits::STANDBY);
+        assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_IDLE, "transmitter off, ready to see the next sink");
         assert!(d.hdmi_edid().is_none() && d.hdmi_active_mode().is_none(), "the unplugged sink forgotten");
         assert_eq!(vopl.get(reg::SYS_CTRL) & bits::STANDBY, 0);
         assert!(vopl.writes().is_empty(), "VOPL untouched by the unplug");
@@ -1266,7 +1461,7 @@ mod tests {
 
         // Off: VOPB and the PHY down; a plugged sink is ignored.
         assert_eq!(d.set_hdmi_output_mode(HdmiOutputMode::Off), None, "nothing was live");
-        assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_SELDATAENPOL | hbits::CONF0_PDDQ, "PHY powered down");
+        assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_IDLE, "transmitter off, a sink still seen");
         assert_eq!(vopb.get(reg::SYS_CTRL) & bits::STANDBY, bits::STANDBY);
         hpd(&hdmi, true, true);
         assert_eq!(d.poll_hotplug(&mut board, &clock, &mut alloc), None, "off: not driven");
@@ -1295,7 +1490,7 @@ mod tests {
         // Off again: the head leaves, its buffer comes back, VOPB and the PHY go down.
         assert_eq!(d.set_hdmi_output_mode(HdmiOutputMode::Off), Some(hdmi_fb));
         assert_eq!(vopb.get(reg::SYS_CTRL) & bits::STANDBY, bits::STANDBY);
-        assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_SELDATAENPOL | hbits::CONF0_PDDQ);
+        assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_IDLE);
         assert_eq!((hdmi_rect(&d), d.layout.virtual_bounds()), (None, lcd));
         assert_eq!(d.flip(HEAD_HDMI, 0x2000_0000), Err(MultiHeadError::NotLive));
         assert!(vopl.writes().is_empty(), "VOPL untouched by every switch");
@@ -1335,7 +1530,9 @@ mod tests {
         clock.now.set(HPD_POLL_NS);
         assert_eq!(d.poll_hotplug(&mut board, &clock, |_| None), None, "not retried by the level poll");
         hpd(&hdmi, true, true);
+        assert_eq!(d.hotplug_wait_ns(), Some(0), "the change is there to take");
         assert!(matches!(d.poll_hotplug(&mut board, &clock, |_| None), Some(HotplugEvent::Failed { .. })), "an edge retries");
+        assert_eq!(d.hotplug_wait_ns(), None, "given up until the sink changes");
         assert!(board.dclk.is_empty());
         let generation = d.hdmi_generation();
         hpd(&hdmi, false, true);
@@ -1349,6 +1546,62 @@ mod tests {
         let fb = Framebuffer::packed(0x2000_0000, 1920, 1080);
         assert_eq!(d.poll_hotplug(&mut board, &clock, |_| Some(fb)), Some(HotplugEvent::Failed { error: MultiHeadError::Vop(VopError::NoVsync), fb: Some(fb) }));
         assert_eq!((d.vopb.m.get(reg::SYS_CTRL) & bits::STANDBY, d.hdmi_live()), (bits::STANDBY, false));
+    }
+
+    #[test]
+    fn an_edid_that_does_not_read_at_plug_time_is_tried_again_and_reported_once() {
+        // The sink pulls HPD up before its DDC answers.
+        let (hdmi, _) = sim(edid_1080p(), true);
+        let ready = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let answers = ready.clone();
+        hdmi.on_read(move |_, off| (off == hreg::IH_I2CM_STAT0 * 4 && !answers.get()).then_some(hbits::I2CM_ERROR));
+        let mut d = Rk3399DualDisplay::new(Vop::new(RegSim::new()), Vop::new(vop_running()), Hdmi::new(hdmi.clone()), &PHY);
+        let (mut board, clock) = (Board::default(), FakeClock::default());
+        let fb_for = |m: &DisplayMode| hdmi_framebuffer(0x2000_0000, m.hactive, m.vactive);
+        d.start_hotplug();
+        let nack = MultiHeadError::Hdmi(HdmiError::DdcNack { offset: 0 });
+        assert_eq!(d.poll_hotplug(&mut board, &clock, fb_for), Some(HotplugEvent::Failed { error: nack, fb: None }));
+        let generation = d.hdmi_generation();
+        for _ in 0..3 {
+            clock.now.set(clock.now.get() + HPD_POLL_NS);
+            assert_eq!(d.poll_hotplug(&mut board, &clock, fb_for), None);
+        }
+        assert_eq!((d.hdmi_generation(), d.hdmi_error()), (generation, Some(nack)), "one report");
+        assert_eq!(d.hotplug_wait_ns(), Some(HPD_POLL_NS), "no interrupt says that the DDC answers now");
+        ready.set(true);
+        clock.now.set(clock.now.get() + HPD_POLL_NS);
+        assert!(matches!(d.poll_hotplug(&mut board, &clock, fb_for), Some(HotplugEvent::Attached { .. })));
+        assert_eq!((d.hdmi_error(), hdmi.get(hreg::PHY_CONF0 * 4)), (None, 0x2e));
+        assert_eq!(d.hotplug_wait_ns(), None, "shown: only an unplug matters");
+        hpd(&hdmi, false, true);
+        assert_eq!(d.hotplug_wait_ns(), Some(0));
+        // Muted, the change keeps and the line is low; unmuted, it raises it again.
+        d.hdmi.mute_irqs(true);
+        assert!(d.hdmi.hotplug_pending());
+        assert_eq!(hdmi.get(hreg::IH_MUTE * 4), hbits::IH_MUTE_ALL);
+        d.hdmi.mute_irqs(false);
+        assert_eq!(hdmi.get(hreg::IH_MUTE * 4), 0);
+    }
+
+    #[test]
+    fn a_failed_mode_set_is_not_retried_for_the_hpd_edge_it_causes() {
+        let (hdmi, _) = sim(edid_1080p(), true);
+        let mut d = Rk3399DualDisplay::new(Vop::new(RegSim::new()), Vop::new(RegSim::new()), Hdmi::new(hdmi.clone()), &PHY);
+        let (mut board, clock) = (Board::default(), FakeClock::default());
+        d.start_hotplug();
+        assert!(matches!(d.poll_hotplug(&mut board, &clock, |m| {
+            hdmi.set(hreg::IH_PHY_STAT0 * 4, hbits::IH_PHY_HPD);
+            hdmi_framebuffer(0x2000_0000, m.hactive, m.vactive)
+        }), Some(HotplugEvent::Failed { error: MultiHeadError::Vop(VopError::NoVsync), .. })));
+        clock.now.set(clock.now.get() + HPD_POLL_NS);
+        assert_eq!(d.poll_hotplug(&mut board, &clock, |_| None), None);
+    }
+
+    #[test]
+    fn hdmi_buffers_have_rows_the_gpu_can_write() {
+        assert_eq!(hdmi_framebuffer(4096, 1366, 768).map(|f| (f.width, f.stride_bytes)), Some((1366, 5504)));
+        assert_eq!(hdmi_framebuffer(4096, 1920, 1080), Some(Framebuffer::packed(4096, 1920, 1080)));
+        assert_eq!([(0, 1080), (1920, 0), (1921, 1080), (1920, 1200), (1920, u32::MAX)].map(|(w, h)| hdmi_framebuffer(4096, w, h)), [None; 5]);
     }
 
     #[test]
@@ -1447,17 +1700,28 @@ mod tests {
         assert_eq!((r.active, r.native, r.modes.as_slice()), (Some(modes[1]), Some(modes[1]), &modes[..]), "1080p120 is within VOPB, past the PHY table; 4K60 is not listed");
         let bytes = r.encode();
         assert_eq!(HdmiReport::decode(&bytes), Some(r.clone()), "lossless");
+        for (panel, panel_dark) in [(PanelPower::Off, true), (PanelPower::Off, false), (PanelPower::On, false)] {
+            let r = HdmiReport { panel, panel_dark, ..r.clone() };
+            assert_eq!(HdmiReport::decode(&r.encode()), Some(r));
+        }
         assert_eq!(HdmiReport::decode(&bytes[..bytes.len() - 1]), None, "truncated");
         assert_eq!(HdmiReport::decode(&[bytes.as_slice(), &[0u8]].concat()), None, "trailing bytes");
         assert_eq!(HdmiReport::decode(&HdmiRequest { nonce: 1, id: 1, ask: HdmiAsk::Hello }.encode()), None, "not a report");
 
-        for ask in [HdmiAsk::Hello, HdmiAsk::Mode(None), HdmiAsk::Mode(Some((1280, 720, None))), HdmiAsk::Mode(Some((1920, 1080, Some(50))))] {
+        for ask in [HdmiAsk::Hello, HdmiAsk::Mode(None), HdmiAsk::Mode(Some((1280, 720, None))), HdmiAsk::Mode(Some((1920, 1080, Some(50)))),
+            HdmiAsk::Output(HdmiOutputMode::Off), HdmiAsk::Output(HdmiOutputMode::Scope1080p), HdmiAsk::Output(HdmiOutputMode::MakepadOsDesktop),
+            HdmiAsk::Panel(PanelPower::On), HdmiAsk::Panel(PanelPower::Off)] {
             let q = HdmiRequest { nonce: u64::MAX - 1, id: 77, ask };
             assert_eq!(HdmiRequest::decode(&q.encode()), Some(q));
         }
         let mut bad = HdmiRequest { nonce: 1, id: 1, ask: HdmiAsk::Mode(Some((1280, 720, None))) }.encode();
         bad[17..21].fill(0);
         assert_eq!(HdmiRequest::decode(&bad), None, "a mode without a width");
+        for (kind, value) in [(3, 3), (3, 256), (4, 2), (5, 0)] {
+            bad[16] = kind;
+            bad[17..21].copy_from_slice(&u32::to_le_bytes(value));
+            assert_eq!(HdmiRequest::decode(&bad), None, "kind {kind} value {value}");
+        }
 
         // The first value read is a previous boot's: its mode is not applied, its Hello answered.
         let (stale, hello) = (HdmiRequest { nonce: 5, id: 2, ask: HdmiAsk::Mode(None) }, HdmiRequest { nonce: 6, id: 0, ask: HdmiAsk::Hello });
@@ -1564,47 +1828,280 @@ mod tests {
         assert_eq!(offline.deadline_ns(), None);
     }
 
+    /// The kernel's turn, as the board's worker takes it.
+    struct Kernel {
+        d: Rk3399DualDisplay<RegSim>,
+        board: Board,
+        clock: FakeClock,
+        gate: HdmiRequestGate,
+        swap: HdmiSwapchain,
+        id: u32,
+    }
+
+    impl Kernel {
+        /// A lit LCD and a monitor's cable, not plugged in yet.
+        fn new() -> (Self, RegSim, RegSim, RegSim) {
+            let (vopl, vopb, (hdmi, _)) = (RegSim::new(), vop_running(), sim(edid_1080p(), false));
+            let mut d = Rk3399DualDisplay::new(Vop::new(vopl.clone()), Vop::new(vopb.clone()), Hdmi::new(hdmi.clone()), &PHY);
+            d.start_lcd(&Framebuffer::packed(0x1000_0000, 1024, 600)).unwrap();
+            d.start_hotplug();
+            let mut gate = HdmiRequestGate::default();
+            gate.take(Some(&HdmiRequest { nonce: 7, id: 0, ask: HdmiAsk::Hello }));
+            (Self { d, board: Board::default(), clock: FakeClock::default(), gate, swap: HdmiSwapchain::default(), id: 0 }, vopl, vopb, hdmi)
+        }
+
+        fn turn(&mut self, page: &HdmiMailbox) -> Option<HotplugEvent> {
+            self.clock.now.set(self.clock.now.get() + HPD_POLL_NS);
+            self.d.sync_panel(&mut self.board);
+            if !self.swap.quiescent(&mut self.d, page) { return None; }
+            let fb_for = |m: &DisplayMode| Some(Framebuffer::packed(BUSES[0], m.hactive, m.vactive));
+            let event = self.d.poll_hotplug(&mut self.board, &self.clock, fb_for);
+            if let Some(r) = self.gate.take(page.take_request().as_ref()) {
+                let answer = self.d.apply_hdmi_request(&mut self.board, &self.clock, &r, fb_for);
+                self.gate.answered(answer);
+            }
+            self.d.sync_panel(&mut self.board);
+            self.swap.offer(&self.d, page, BUSES);
+            event
+        }
+
+        /// Sends `ask` through the mailbox and takes the turn that answers it.
+        fn ask(&mut self, page: &HdmiMailbox, ask: HdmiAsk) {
+            self.id += 1;
+            assert!(page.request.send(&HdmiRequest { nonce: 7, id: self.id, ask }.encode()));
+            self.turn(page);
+            assert_eq!((self.gate.answer().id, self.gate.answer().ok), (self.id, true), "{ask:?}");
+        }
+
+        /// The renderer draws a frame, and the monitor shows it.
+        fn show(&mut self, page: &HdmiMailbox) {
+            page.finish(page.acquire().expect("a buffer to draw in"), true);
+            // Flipped, then two frame starts: the second one is surely the new frame's.
+            for _ in 0..3 { self.turn(page); }
+        }
+    }
+
+    /// Off, the scope and the desktop, each from each, by a request of the running system.
     #[test]
-    fn vopb_keeps_both_buffers_owned_until_fragment_and_address_latch() {
+    fn the_output_mode_changes_live_through_the_mailbox() {
+        use HdmiOutputMode::{MakepadOsDesktop, Off, Scope1080p};
+        let (mut k, _, vopb, hdmi) = Kernel::new();
+        let page = HdmiMailbox::new();
+        hpd(&hdmi, true, true);
+        assert!(matches!(k.turn(&page), Some(HotplugEvent::Attached { .. })));
+        for mode in [Scope1080p, MakepadOsDesktop, Off, Scope1080p, Off, MakepadOsDesktop, Scope1080p] {
+            let was_live = k.d.hdmi_live();
+            vopb.clear_log();
+            k.ask(&page, HdmiAsk::Output(mode));
+            let report = k.d.hdmi_report(k.gate.answer());
+            assert_eq!((report.output_mode, report.answer.text.as_str()), (mode, mode.as_str()));
+            if mode == Off {
+                assert!(!report.live && !report.connected && page.acquire().is_none(), "nothing left to draw");
+                assert_eq!(vopb.get(reg::SYS_CTRL) & bits::STANDBY, bits::STANDBY);
+                assert_eq!(hdmi.get(hreg::PHY_CONF0 * 4), hbits::CONF0_IDLE, "transmitter off");
+                assert_eq!(k.turn(&page), None, "off stays off");
+                continue;
+            }
+            if was_live {
+                assert!(vopb.writes().iter().all(|w| w.0 != reg::SYS_CTRL), "{mode:?}: the picture stays up");
+            } else {
+                assert!(matches!(k.turn(&page), Some(HotplugEvent::Attached { .. })), "{mode:?}: on without a replug");
+            }
+            assert!(k.d.hdmi_live());
+            assert_eq!(k.d.layout.arrange, mode.arrange());
+            k.show(&page);
+        }
+    }
+
+    /// The setting switches the panel off only beside a monitor that shows a picture; without one
+    /// it is lit whatever the setting says.
+    #[test]
+    fn the_panel_is_always_lit_without_a_monitor_that_shows_a_picture() {
+        let (mut k, vopl, _, hdmi) = Kernel::new();
+        let page = HdmiMailbox::new();
+        let lit = Some((25_000, 22_500));
+        let window = |vopl: &RegSim| vopl.get(reg::WIN0_CTRL0) & bits::WIN_EN != 0;
+        let is_dark = |k: &Kernel| {
+            let r = k.d.hdmi_report(k.gate.answer());
+            assert_eq!((window(&vopl), k.board.pwm.is_some_and(|p| p.1 == 0)), (!r.panel_dark, r.panel_dark), "one state");
+            assert_eq!(vopl.get(reg::SYS_CTRL), bits::MIPI_OUT_EN, "the panel's timing never stops");
+            r.panel_dark
+        };
+
+        // Off with nothing plugged in: remembered, not obeyed.
+        k.ask(&page, HdmiAsk::Panel(PanelPower::Off));
+        assert!(!is_dark(&k) && k.d.panel_power() == PanelPower::Off);
+        // A monitor that has shown nothing yet does not count.
+        hpd(&hdmi, true, true);
+        k.turn(&page);
+        k.turn(&page);
+        assert!(k.d.hdmi_live() && !is_dark(&k), "head 1 is black");
+        k.show(&page);
+        assert!(is_dark(&k));
+
+        // Unplugged: lit in the turn that sees it, though the renderer still holds a buffer.
+        let held = page.acquire().unwrap();
+        hpd(&hdmi, false, true);
+        k.turn(&page);
+        assert!(k.d.hdmi_live() && !is_dark(&k), "lit before the head could be detached");
+        assert_eq!(k.board.pwm, lit);
+        page.finish(held, true);
+        k.turn(&page);
+        assert!(!k.d.hdmi_live() && !is_dark(&k));
+
+        // Plugged in again: the setting holds again, once the monitor shows something.
+        hpd(&hdmi, true, true);
+        k.turn(&page);
+        k.turn(&page);
+        assert!(!is_dark(&k));
+        k.show(&page);
+        assert!(is_dark(&k));
+
+        // The output switched off lights it, and the next output darkens it.
+        k.ask(&page, HdmiAsk::Output(HdmiOutputMode::Off));
+        assert!(!is_dark(&k) && k.board.pwm == lit);
+        k.ask(&page, HdmiAsk::Output(HdmiOutputMode::Scope1080p));
+        k.turn(&page);
+        k.show(&page);
+        assert!(is_dark(&k));
+
+        // The brightness waits for the panel; the setting lights it at once.
+        assert_eq!(k.d.set_brightness(&mut k.board, &k.clock, HEAD_LCD, 40), Ok(40));
+        assert!(is_dark(&k));
+        k.ask(&page, HdmiAsk::Panel(PanelPower::On));
+        assert!(!is_dark(&k));
+        assert_eq!(k.board.pwm, Some((25_000, 10_000)));
+
+        // A mode change that fails altogether leaves no monitor.
+        k.ask(&page, HdmiAsk::Panel(PanelPower::Off));
+        assert!(is_dark(&k));
+        k.d.attach_failed(MultiHeadError::NoMode, None);
+        k.d.scanout = None;
+        k.turn(&page);
+        assert!(!is_dark(&k));
+        assert_eq!([PanelPower::from_str("off\n"), PanelPower::from_str("on"), PanelPower::from_str("dim")], [Some(PanelPower::Off), Some(PanelPower::On), None]);
+    }
+
+    const BUSES: [u32; HDMI_BUFFERS] = [0x2000_0000, 0x2100_0000, 0x2200_0000];
+
+    /// Head 1 live at 1080p60 on `BUSES[0]`, with its HDMI and VOPB registers.
+    fn live_head() -> (Rk3399DualDisplay<RegSim>, RegSim, RegSim) {
         let (hdmi, _) = sim_rom(edid_with_cta().to_vec(), true);
         let vopb = vop_running();
         let mut d = Rk3399DualDisplay::new(Vop::new(RegSim::new()), Vop::new(vopb.clone()), Hdmi::new(hdmi.clone()), &PHY);
-        let buses = [0x2000_0000, 0x2100_0000];
-        let fb_for = |m: &DisplayMode| Some(Framebuffer::packed(buses[0], m.hactive, m.vactive));
+        let fb_for = |m: &DisplayMode| Some(Framebuffer::packed(BUSES[0], m.hactive, m.vactive));
         assert!(matches!(d.poll_hotplug(&mut Board::default(), &FakeClock::default(), fb_for), Some(HotplugEvent::Attached { .. })));
+        (d, hdmi, vopb)
+    }
+
+    /// What VOPB reports from now on; 0: no frame start since the last commit.
+    fn frame_event(vopb: &RegSim, event: u32) {
+        vopb.on_read(move |_, off| (off == reg::INTR_RAW_STATUS0).then_some(event));
+    }
+
+    #[test]
+    fn the_next_hdmi_buffer_is_offered_before_the_last_flip_latched() {
+        let (mut d, hdmi, vopb) = live_head();
+        assert!(d.hdmi_settled());
+        frame_event(&vopb, 0);
         let mut swap = HdmiSwapchain::default();
         let page = HdmiMailbox::new();
-        swap.offer(&d, &page, buses);
-        let back = page.acquire().unwrap();
-        assert_eq!(back.fb, Framebuffer::packed(buses[1], 1920, 1080));
+        swap.offer(&d, &page, BUSES);
+        let first = page.acquire().unwrap();
+        assert_eq!(first.fb, Framebuffer::packed(BUSES[1], 1920, 1080));
+        page.finish(first, true);
+        swap.service(&mut d, &page);
+        swap.offer(&d, &page, BUSES);
+        assert_eq!((vopb.get(reg::WIN0_YRGB_MST), swap.pending()), (BUSES[1], true));
+        let second = page.acquire().expect("a frame begun right after the flip gets a buffer");
+        assert_eq!(second.fb.bus, BUSES[2], "not the one scanning nor the one pending");
+        swap.service(&mut d, &page);
+        swap.offer(&d, &page, BUSES);
+        assert!(page.acquire().is_none(), "one offer at a time");
+
+        // The second frame is done before the first latched: it waits, and nothing is free.
+        page.finish(second, true);
+        swap.service(&mut d, &page);
+        swap.offer(&d, &page, BUSES);
+        assert_eq!((vopb.get(reg::WIN0_YRGB_MST), swap.flips()), (BUSES[1], 1));
         assert!(page.acquire().is_none());
-        assert!(!swap.quiescent(&mut d, &page));
-        assert_eq!(vopb.get(reg::WIN0_YRGB_MST), buses[0]);
-        page.finish(back, true);
-        assert!(!swap.quiescent(&mut d, &page));
-        assert_eq!(vopb.get(reg::WIN0_YRGB_MST), buses[1]);
-        assert_eq!(d.hdmi_framebuffer().unwrap().bus, buses[0]);
-        swap.offer(&d, &page, buses);
-        assert!(page.acquire().is_none());
-        vopb.on_read(|_, off| (off == reg::INTR_RAW_STATUS0).then_some(bits::INTR_FS_NEW));
-        assert!(swap.quiescent(&mut d, &page));
-        assert_eq!(d.hdmi_framebuffer().unwrap().bus, buses[1]);
-        swap.offer(&d, &page, buses);
-        let next = page.acquire().unwrap();
-        assert_eq!(next.fb.bus, buses[0]);
-        page.finish(next, false);
-        assert!(swap.quiescent(&mut d, &page));
-        assert_eq!(vopb.get(reg::WIN0_YRGB_MST), buses[1]);
-        swap.offer(&d, &page, buses);
+
+        // One frame start: the first frame scans, the second is committed, the old front is free.
+        frame_event(&vopb, bits::INTR_FS_NEW);
+        swap.service(&mut d, &page);
+        swap.offer(&d, &page, BUSES);
+        assert_eq!((d.hdmi_framebuffer().unwrap().bus, vopb.get(reg::WIN0_YRGB_MST), swap.flips()), (BUSES[1], BUSES[2], 2));
+        let third = page.acquire().unwrap();
+        assert_eq!(third.fb.bus, BUSES[0]);
+        page.finish(third, false);
+        swap.service(&mut d, &page);
+        assert_eq!((d.hdmi_framebuffer().unwrap().bus, swap.pending(), swap.flips()), (BUSES[2], false, 2), "a failed frame is not shown");
+
+        // The third allocation failed: two buffers wait for the latch.
+        let two = [BUSES[1], BUSES[2], 0];
+        swap.offer(&d, &page, two);
+        page.finish(page.acquire().unwrap(), true);
+        frame_event(&vopb, 0);
+        swap.service(&mut d, &page);
+        swap.offer(&d, &page, two);
+        assert!(swap.pending() && page.acquire().is_none());
+
+        hpd(&hdmi, true, true);
+        assert!(!d.hdmi_settled(), "a hot-plug edge wants the buffers drained");
+    }
+
+    /// The encoder reads one free buffer for as long as it likes: the renderer gives that one
+    /// back unshown and gets the other.
+    #[test]
+    fn a_buffer_the_encoder_reads_does_not_keep_the_other_from_the_renderer() {
+        let (mut d, _hdmi, vopb) = live_head();
+        let mut swap = HdmiSwapchain::default();
+        let page = HdmiMailbox::new();
+        // The monitor shows the last buffer: the first two are free, and the first is pinned.
+        let buses = [BUSES[1], BUSES[2], BUSES[0]];
+        frame_event(&vopb, 0);
+        let mut offered = || {
+            swap.offer(&d, &page, buses);
+            let frame = page.acquire().unwrap();
+            let bus = frame.fb.bus;
+            page.finish(frame, bus != buses[0]);
+            swap.service(&mut d, &page);
+            bus
+        };
+        assert_eq!([offered(), offered()], [buses[0], buses[1]]);
+        assert_eq!((swap.flips(), vopb.get(reg::WIN0_YRGB_MST)), (1, buses[1]));
+    }
+
+    #[test]
+    fn hdmi_drains_before_a_mode_change_and_on_unplug() {
+        let (mut d, hdmi, vopb) = live_head();
+        let mut swap = HdmiSwapchain::default();
+        let page = HdmiMailbox::new();
+        swap.offer(&d, &page, BUSES);
         assert!(swap.quiescent(&mut d, &page), "can revoke an unclaimed offer");
         assert!(page.acquire().is_none());
-        swap.offer(&d, &page, buses);
+
+        swap.offer(&d, &page, BUSES);
+        let frame = page.acquire().unwrap();
+        assert!(!swap.quiescent(&mut d, &page), "the renderer holds it");
+        assert_eq!(vopb.get(reg::WIN0_YRGB_MST), BUSES[0]);
+        frame_event(&vopb, 0);
+        page.finish(frame, true);
+        assert!(!swap.quiescent(&mut d, &page), "the flip has not latched");
+        assert_eq!(d.hdmi_framebuffer().unwrap().bus, BUSES[0]);
+        frame_event(&vopb, bits::INTR_FS_NEW);
+        assert!(swap.quiescent(&mut d, &page));
+        assert_eq!(d.hdmi_framebuffer().unwrap().bus, BUSES[1]);
+
+        frame_event(&vopb, 0);
+        swap.offer(&d, &page, BUSES);
         page.finish(page.acquire().unwrap(), true);
         assert!(!swap.quiescent(&mut d, &page));
         hpd(&hdmi, false, false);
-        assert!(swap.quiescent(&mut d, &page));
+        assert!(!d.hdmi_settled());
+        assert!(swap.quiescent(&mut d, &page), "no frame start comes any more");
         assert!(!swap.pending() && !d.hdmi_live());
-        swap.offer(&d, &page, buses);
+        swap.offer(&d, &page, BUSES);
         assert!(page.acquire().is_none());
     }
 

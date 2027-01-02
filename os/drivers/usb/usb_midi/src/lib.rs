@@ -12,6 +12,8 @@ use packet::{MidiDecoder, MidiEvent, MidiPacket};
 
 struct InputPipe {
     address: u8,
+    /// No read stays armed: each poll is a timed read of its own.
+    timed: bool,
     buf: Vec<u8>,
     cables: Vec<MidiDecoder>,
 }
@@ -34,6 +36,7 @@ pub fn driver_probe(cap: &mut dyn UsbDeviceCap, number: u8, alt: u8) -> Result<U
         .filter(|e| e.ep.is_in())
         .map(|e| InputPipe {
             address: e.ep.address,
+            timed: true,
             buf: vec![0; usize::from(e.ep.max_packet_size())],
             cables: e.jacks.iter().map(|_| MidiDecoder::default()).collect(),
         })
@@ -45,6 +48,13 @@ impl UsbMidiDriver {
     pub fn descriptor(&self) -> &MidiStreaming {
         &self.desc
     }
+    /// The driver needs `poll` on a timer: an input's reads are timed ones. Otherwise a read
+    /// stays armed on each, and `poll` has nothing to do until one completes.
+    pub fn needs_polling(&self) -> bool {
+        self.inputs.iter().any(|p| p.timed)
+    }
+    /// The next packet's events, if one came. `timeout_ms` is for a host that cannot keep a
+    /// read armed.
     pub fn poll(
         &mut self,
         cap: &mut dyn UsbDeviceCap,
@@ -56,7 +66,14 @@ impl UsbMidiDriver {
             return Err(UsbError::Disconnected);
         }
         let pipe = self.inputs.iter_mut().find(|p| p.address == ep).ok_or(UsbError::InvalidArg)?;
-        let n = cap.bulk_in(ep, &mut pipe.buf, timeout_ms)?;
+        let polled = cap.poll_interrupt_in(ep, &mut pipe.buf);
+        pipe.timed = matches!(polled, Err(UsbError::PermissionDenied | UsbError::InvalidArg));
+        let n = if pipe.timed {
+            cap.bulk_in(ep, &mut pipe.buf, timeout_ms)?
+        } else {
+            let Some(n) = polled? else { return Ok(()) };
+            n
+        };
         let data = pipe.buf.get(..n).ok_or(UsbError::Overflow)?;
         for p in data.chunks_exact(4) {
             let cable = p[0] >> 4;

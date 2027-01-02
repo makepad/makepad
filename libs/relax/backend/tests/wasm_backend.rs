@@ -94,22 +94,28 @@ impl B {
         let mut f = Func::new("t".into(), 0);
         for c in params {
             let v = f.vreg(*c);
-            f.params.push(v);
+            f.params.push(v.into());
         }
-        f.rets = rets.to_vec();
+        f.set_rets(rets.to_vec());
         let b0 = f.block();
         B { f, cur: b0 }
     }
     fn p(&self, k: usize) -> VReg {
-        self.f.params[k]
+        self.f.params[k].vreg
+    }
+    fn params(&self) -> Vec<VReg> {
+        self.f.param_vregs().collect()
+    }
+    fn call(&mut self, callee: Callee, args: impl AsRef<[VReg]>, rets: impl AsRef<[VReg]>) {
+        let call = self.f.ops.call(callee, args, rets);
+        self.i(call);
     }
     fn v(&mut self, c: Cls) -> VReg {
         self.f.vreg(c)
     }
     fn i(&mut self, x: Inst) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        b.insts.push(x);
-        b.pos.push(0);
+        let mut b = self.f.blocks.at_mut(self.cur as usize);
+        b.push(x, 0);
     }
     fn blk(&mut self) -> u32 {
         self.f.block()
@@ -152,7 +158,7 @@ fn static_tls_uses_linked_storage_and_symbol_offsets() {
     f.i(Inst::Store(Mem::Int(8, false), base, 8, value));
     let read = f.v(Cls::I);
     f.i(Inst::Load(Mem::Int(8, false), read, field, 0));
-    f.term(Term::Ret(vec![initial, read]));
+    f.term(Term::Ret2([initial, read]));
     let fs = [f.done()];
     for memory64 in [false, true] {
         for remat in [false, true] {
@@ -165,11 +171,11 @@ fn static_tls_uses_linked_storage_and_symbol_offsets() {
 #[test]
 fn mismatched_call_signatures_remain_errors() {
     let mut callee = B::new(&[Cls::I], &[Cls::I]);
-    callee.f.name = "integer_identity".into();
-    callee.term(Term::Ret(vec![callee.p(0)]));
+    callee.f.name = Some("integer_identity".into());
+    callee.term(Term::Ret1(callee.p(0)));
     let mut caller = B::new(&[], &[]);
-    caller.i(Inst::Call(Callee::Fn(0), vec![], vec![]));
-    caller.term(Term::Ret(vec![]));
+    caller.call(Callee::Fn(0), [], []);
+    caller.term(Term::Ret0);
     let functions = [callee.done(), caller.done()];
     for memory64 in [false, true] {
         let mut module = Module::new(Options { memory64, ..opts() });
@@ -219,7 +225,7 @@ fn integer_ops_and_narrow_types() {
         let mut f = B::new(&[Cls::I, Cls::I], &[Cls::I]);
         let (x, y) = (f.p(0), f.p(1));
         let r = f.bin(op, it, x, y);
-        f.term(Term::Ret(vec![r]));
+        f.term(Term::Ret1(r));
         let got = run(&[f.done()], 0, &[a, b]).unwrap();
         assert_eq!(got, vec![want], "{:?} {:?} {} {}", op, it, a, b);
     }
@@ -229,7 +235,7 @@ fn integer_ops_and_narrow_types() {
         let x = f.p(0);
         let d = f.v(Cls::I);
         f.i(Inst::IBit(op, d, x));
-        f.term(Term::Ret(vec![d]));
+        f.term(Term::Ret1(d));
         assert_eq!(run(&[f.done()], 0, &[a]).unwrap(), vec![want], "{:?}", op);
     }
 }
@@ -242,7 +248,7 @@ fn floats() {
         let (x, y) = (f.p(0), f.p(1));
         let d = f.v(Cls::F64);
         f.i(Inst::FBin(op, true, d, x, y));
-        f.term(Term::Ret(vec![d]));
+        f.term(Term::Ret1(d));
         let got = f64::from_bits(run(&[f.done()], 0, &[bits(a), bits(b)]).unwrap()[0]);
         assert!(got == want || (got.is_nan() && want.is_nan()), "{:?}({}, {}) = {} want {}", op, a, b, got, want);
     };
@@ -257,7 +263,7 @@ fn floats() {
         let a = f.p(0);
         let d = f.v(Cls::F64);
         f.i(Inst::FUnary(FUn::RoundAway, true, d, a));
-        f.term(Term::Ret(vec![d]));
+        f.term(Term::Ret1(d));
         assert_eq!(f64::from_bits(run(&[f.done()], 0, &[bits(x)]).unwrap()[0]), want, "round {}", x);
     }
     // saturating float -> int, int -> float, f32 consts
@@ -266,7 +272,7 @@ fn floats() {
         let a = f.p(0);
         let d = f.v(Cls::I);
         f.i(Inst::Conv(Conv::FToInt(true, to), d, a));
-        f.term(Term::Ret(vec![d]));
+        f.term(Term::Ret1(d));
         assert_eq!(run(&[f.done()], 0, &[bits(x)]).unwrap(), vec![want], "{} as {:?}", x, to);
     }
     let mut f = B::new(&[Cls::I], &[Cls::F32]);
@@ -277,14 +283,14 @@ fn floats() {
     f.i(Inst::Fconst(k, 0.5f32.to_bits() as u64, false));
     let s = f.v(Cls::F32);
     f.i(Inst::FBin(FOp::Add, false, s, d, k));
-    f.term(Term::Ret(vec![s]));
+    f.term(Term::Ret1(s));
     assert_eq!(f32::from_bits(run(&[f.done()], 0, &[u64::MAX]).unwrap()[0] as u32), u64::MAX as f32 + 0.5);
     // fma (f64: one rounding)
     let mut f = B::new(&[Cls::F64, Cls::F64, Cls::F64], &[Cls::F64]);
     let (a, b2, c) = (f.p(0), f.p(1), f.p(2));
     let d = f.v(Cls::F64);
     f.i(Inst::FMulAdd(false, true, true, d, a, b2, c));
-    f.term(Term::Ret(vec![d]));
+    f.term(Term::Ret1(d));
     let fm = f.done();
     let (a, b2) = (1.0 + f64::EPSILON, 1.0 - f64::EPSILON);
     let c = a * b2;
@@ -311,7 +317,7 @@ fn fma_one_nan_operand() {
             let (a, b2, c) = (f.p(0), f.p(1), f.p(2));
             let d = f.v(cls);
             f.i(Inst::FMulAdd(np, na, w, d, a, b2, c));
-            f.term(Term::Ret(vec![d]));
+            f.term(Term::Ret1(d));
             let fm = f.done();
             for &q in &nans {
                 for pos in 0..3 {
@@ -356,7 +362,8 @@ fn narrow_long_load_chains() {
     let low = f.v(Cls::I);
     f.i(Inst::Load(Mem::Int(4, false), low, p, 8));
     results.push(low);
-    f.term(Term::Ret(results));
+    let ret = f.f.ops.ret(results);
+    f.term(ret);
     let value = 0x1234_5678_89ab_cdef;
     assert_eq!(run2(&[f.done()], 0, &[value]).unwrap(), vec![value, 0xffff_ffff_89ab_cdef, 0x89ab_cdef]);
 }
@@ -396,7 +403,7 @@ fn narrow_mixed_width_loop_phi() {
     f.i(Inst::IBinI(IOp::Sub, U32, n, n, 1));
     f.term(Term::Jump(head));
     f.at(exit);
-    f.term(Term::Ret(vec![x]));
+    f.term(Term::Ret1(x));
     let fs = [f.done()];
     let value = 0x1234_5678_8000_0000;
     let negative = i32::MIN as i64 as u64;
@@ -436,7 +443,7 @@ fn loops_and_branches() {
     f.i(Inst::IBinI(IOp::Add, I64, i, i, 1));
     f.term(Term::Jump(head));
     f.at(exit);
-    f.term(Term::Ret(vec![s]));
+    f.term(Term::Ret1(s));
     let fu = f.done();
     let want: u64 = (0..100u64).filter(|x| x % 3 == 0).sum();
     assert_eq!(run(&[fu], 0, &[100]).unwrap(), vec![want]);
@@ -461,7 +468,7 @@ fn irreducible() {
     f.i(Inst::IBinI(IOp::Add, I64, x, x, 2));
     f.term(Term::Jump(b1));
     f.at(b3);
-    f.term(Term::Ret(vec![x]));
+    f.term(Term::Ret1(x));
     let fu = f.done();
     let reference = |p: u64, mut x: i64| -> i64 {
         let mut at = if p != 0 { 1 } else { 2 };
@@ -491,14 +498,15 @@ fn switch_table() {
     let arms: Vec<u32> = (0..5).map(|_| f.blk()).collect();
     let join = f.blk();
     let r = f.v(Cls::I);
-    f.term(Term::Switch(x, std::sync::Arc::new(SwitchTable::new(10, vec![arms[0], arms[1], arms[2], arms[1]], arms[3]))));
+    let table = f.f.ops.new_switch(SwitchTable::new(10, vec![arms[0], arms[1], arms[2], arms[1]], arms[3]));
+    f.term(Term::Switch(x, table));
     for (k, a) in arms.iter().enumerate() {
         f.at(*a);
         f.i(Inst::Iconst(r, 100 + k as i64));
-        f.term(if k == 4 { Term::Ret(vec![r]) } else { Term::Jump(join) });
+        f.term(if k == 4 { Term::Ret1(r) } else { Term::Jump(join) });
     }
     f.at(join);
-    f.term(Term::Ret(vec![r]));
+    f.term(Term::Ret1(r));
     let fu = f.done();
     for (x, want) in [(10u64, 100u64), (11, 101), (12, 102), (13, 101), (14, 103), (9, 103), (u64::MAX, 103), (1 << 40, 103)] {
         assert_eq!(run(&[fu.clone()], 0, &[x]).unwrap(), vec![want], "x = {}", x);
@@ -533,7 +541,7 @@ fn memory_and_slots() {
     let hv = f.v(Cls::I);
     f.i(Inst::Load(Mem::Int(1, false), hv, h, 0));
     let g = f.bin(IOp::Add, I64, e, hv);
-    f.term(Term::Ret(vec![g]));
+    f.term(Term::Ret1(g));
     let fu = f.done();
     // x = 0x1_0000_00F5: [p] = x, p[9] = 0xF5, q = copy of p, a = (i8)0xF5 = -11, b = p[8..10] = 0xF500, c = q[16..20]? (p + 3*4 + 4 = p + 16) = low 32 of x
     let xv: u64 = 0x1_0000_00F5;
@@ -560,7 +568,7 @@ fn atomic_rmw_address_just_set() {
     let r = f.v(Cls::I);
     f.i(Inst::Load(Mem::Int(8, false), r, p, 8));
     let sum = f.bin(IOp::Add, I64, r, old);
-    f.term(Term::Ret(vec![sum]));
+    f.term(Term::Ret1(sum));
     // [p+8] = 5, old = 5, new = 6: 11
     assert_eq!(run2(&[f.done()], 0, &[5]).unwrap(), vec![11]);
 }
@@ -577,18 +585,18 @@ fn calls() {
     f.i(Inst::ICmpI(Cond::Lt, true, c, n, 2));
     f.term(Term::Branch(c, base, rec));
     f.at(base);
-    f.term(Term::Ret(vec![n]));
+    f.term(Term::Ret1(n));
     f.at(rec);
     let a = f.v(Cls::I);
     f.i(Inst::IBinI(IOp::Sub, I64, a, n, 1));
     let r1 = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Fn(0), vec![a], vec![r1]));
+    f.call(Callee::Fn(0), [a], [r1]);
     let b = f.v(Cls::I);
     f.i(Inst::IBinI(IOp::Sub, I64, b, n, 2));
     let r2 = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Fn(0), vec![b], vec![r2]));
+    f.call(Callee::Fn(0), [b], [r2]);
     let s = f.bin(IOp::Add, I64, r1, r2);
-    f.term(Term::Ret(vec![s]));
+    f.term(Term::Ret1(s));
     let fib = f.done();
     // f1(x) -> (x + 1, x * 2)
     let mut f = B::new(&[Cls::I], &[Cls::I, Cls::I]);
@@ -597,27 +605,27 @@ fn calls() {
     f.i(Inst::IBinI(IOp::Add, I64, a, x, 1));
     let b = f.v(Cls::I);
     f.i(Inst::IBinI(IOp::Mul, I64, b, x, 2));
-    f.term(Term::Ret(vec![a, b]));
+    f.term(Term::Ret2([a, b]));
     let pair = f.done();
     // f2(x) = let (a, b) = f1(x); fnptr(f0)(a) + host add7(b)
     let mut f = B::new(&[Cls::I], &[Cls::I]);
     let x = f.p(0);
     let (a, b) = (f.v(Cls::I), f.v(Cls::I));
-    f.i(Inst::Call(Callee::Fn(1), vec![x], vec![a, b]));
+    f.call(Callee::Fn(1), [x], [a, b]);
     let fp = f.v(Cls::I);
     f.i(Inst::FnAddr(fp, 0));
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Indirect(fp), vec![a], vec![r]));
+    f.call(Callee::Indirect(fp), [a], [r]);
     let h = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Host(Sym::new(1)), vec![b], vec![h]));
+    f.call(Callee::Host(Sym::new(1)), [b], [h]);
     let s = f.bin(IOp::Add, I64, r, h);
-    f.term(Term::Ret(vec![s]));
+    f.term(Term::Ret1(s));
     let main = f.done();
     // f3(): calls slot 99 (untraced)
     let mut f = B::new(&[], &[Cls::I]);
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Fn(99), vec![], vec![r]));
-    f.term(Term::Ret(vec![r]));
+    f.call(Callee::Fn(99), [], [r]);
+    f.term(Term::Ret1(r));
     let un = f.done();
     let fs = [fib, pair, main, un];
     let fibr = |n: u64| -> u64 {
@@ -647,12 +655,14 @@ fn c_indirect_growable_compute_table() {
     };
     // A non-exported C function whose address escapes into data.
     let mut entry = B::new(&[Cls::I; 6], &[]);
-    entry.f.cabi = Some(Box::new(sig.clone()));
-    entry.i(Inst::Call(Callee::CHost(Sym::new(1), Box::new(sig.clone())), entry.f.params.clone(), vec![]));
-    entry.term(Term::Ret(vec![]));
+    entry.f.aux_mut().cabi = Some(Box::new(sig.clone()));
+    let id = entry.f.ops.new_csig(sig.clone());
+    entry.call(Callee::CHost(Sym::new(1), id), entry.params(), []);
+    entry.term(Term::Ret0);
     let mut caller = B::new(&[Cls::I; 7], &[]);
-    caller.i(Inst::Call(Callee::CIndirect(caller.p(0), Box::new(sig)), caller.f.params[1..].to_vec(), vec![]));
-    caller.term(Term::Ret(vec![]));
+    let id = caller.f.ops.new_csig(sig);
+    caller.call(Callee::CIndirect(caller.p(0), id), &caller.params()[1..], []);
+    caller.term(Term::Ret0);
     let (entry, caller) = (entry.done(), caller.done());
     let mut m = Module::new(opts());
     m.add_func(0, &entry);
@@ -691,21 +701,22 @@ fn c_indirect_mixed_widths_and_signed_result() {
         ret: None, n_fixed: u32::MAX, ret_narrow: Some(I32), unwinds: false, math: false,
     };
     let mut entry = B::new(&[Cls::I; 2], &[Cls::I]);
-    entry.f.cabi = Some(Box::new(sig.clone()));
+    entry.f.aux_mut().cabi = Some(Box::new(sig.clone()));
     let p = entry.iconst(128);
     entry.i(Inst::Store(Mem::Int(8, false), p, 0, entry.p(0)));
     entry.i(Inst::Store(Mem::Int(8, false), p, 8, entry.p(1)));
-    entry.term(Term::Ret(vec![entry.p(0)]));
+    entry.term(Term::Ret1(entry.p(0)));
     let mut caller = B::new(&[Cls::I; 2], &[Cls::I; 3]);
     let fp = caller.v(Cls::I);
     caller.i(Inst::FnAddr(fp, 0));
     let r = caller.v(Cls::I);
-    caller.i(Inst::Call(Callee::CIndirect(fp, Box::new(sig)), caller.f.params.clone(), vec![r]));
+    let id = caller.f.ops.new_csig(sig);
+    caller.call(Callee::CIndirect(fp, id), caller.params(), [r]);
     let p = caller.iconst(128);
     let (a, b) = (caller.v(Cls::I), caller.v(Cls::I));
     caller.i(Inst::Load(Mem::Int(8, false), a, p, 0));
     caller.i(Inst::Load(Mem::Int(8, false), b, p, 8));
-    caller.term(Term::Ret(vec![r, a, b]));
+    caller.term(Term::Ret3([r, a, b]));
     let fs = [entry.done(), caller.done()];
     let wide = 0x1234_5678_89ab_cdef;
     for memory64 in [false, true] {
@@ -722,19 +733,19 @@ fn c_indirect_mixed_widths_and_signed_result() {
 #[test]
 fn rust_fn_pointer_and_escaping_vtable_keep_rir_widths() {
     let mut method = B::new(&[Cls::I], &[Cls::I]);
-    method.f.nonnull.push(method.p(0));
+    method.f.mark(method.p(0), NONNULL);
     let field = method.v(Cls::I);
     method.i(Inst::Load(Mem::Int(8, false), field, method.p(0), 0));
-    method.term(Term::Ret(vec![field]));
+    method.term(Term::Ret1(field));
     let mut identity = B::new(&[Cls::I], &[Cls::I]);
-    identity.term(Term::Ret(vec![identity.p(0)]));
+    identity.term(Term::Ret1(identity.p(0)));
     let mut caller = B::new(&[Cls::I, Cls::I], &[Cls::I]);
     let (slot, fp, value, result) = (caller.v(Cls::I), caller.v(Cls::I), caller.v(Cls::I), caller.v(Cls::I));
     caller.i(Inst::Load(Mem::Int(4, false), slot, caller.p(1), 12));
-    caller.i(Inst::Call(Callee::Indirect(slot), vec![caller.p(0)], vec![value]));
+    caller.call(Callee::Indirect(slot), [caller.p(0)], [value]);
     caller.i(Inst::FnAddr(fp, 1));
-    caller.i(Inst::Call(Callee::Indirect(fp), vec![value], vec![result]));
-    caller.term(Term::Ret(vec![result]));
+    caller.call(Callee::Indirect(fp), [value], [result]);
+    caller.term(Term::Ret1(result));
     let fs = [method.done(), identity.done(), caller.done()];
     let mut m = Module::new(opts());
     for (id, f) in fs.iter().enumerate() {
@@ -772,7 +783,7 @@ fn unwinding() {
     f.at(bad);
     f.term(Term::Resume);
     f.at(ok);
-    f.term(Term::Ret(vec![x]));
+    f.term(Term::Ret1(x));
     let thrower = f.done();
     // f1(p, x): with a slot; invoke f0(x): normal -> ret r; unwind -> store 77 at [p], resume
     let mut f = B::new(&[Cls::I, Cls::I], &[Cls::I]);
@@ -782,12 +793,12 @@ fn unwinding() {
     f.i(Inst::SlotAddr(sa, s));
     f.i(Inst::Store(Mem::Int(8, false), sa, 0, x));
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Fn(0), vec![x], vec![r]));
+    f.call(Callee::Fn(0), [x], [r]);
     let normal = f.blk();
     let pad = f.blk();
     f.term(Term::Invoke(normal, pad));
     f.at(normal);
-    f.term(Term::Ret(vec![r]));
+    f.term(Term::Ret1(r));
     f.at(pad);
     let k = f.iconst(77);
     f.i(Inst::Store(Mem::Int(8, false), p, 0, k));
@@ -798,8 +809,8 @@ fn unwinding() {
     let p = f.p(0);
     let z = f.iconst(0);
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Fn(1), vec![p, z], vec![r]));
-    f.term(Term::Ret(vec![]));
+    f.call(Callee::Fn(1), [p, z], [r]);
+    f.term(Term::Ret0);
     let inner = f.done();
     // f3(p) catches the panic from f2(p).
     let mut f = B::new(&[Cls::I], &[Cls::I]);
@@ -808,8 +819,8 @@ fn unwinding() {
     f.i(Inst::FnAddr(fp, 2));
     let caught = f.iconst(1);
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Host(Sym::new(3)), vec![fp, p, caught], vec![r]));
-    f.term(Term::Ret(vec![r]));
+    f.call(Callee::Host(Sym::new(3)), [fp, p, caught], [r]);
+    f.term(Term::Ret1(r));
     let catcher = f.done();
     let fs = [thrower, middle, inner, catcher];
     for m64 in [false, true] {
@@ -839,7 +850,7 @@ fn vectors() {
     f.i(Inst::VStore(p, 16, w));
     let e = f.v(Cls::I);
     f.i(Inst::VExtract(e, w, 2));
-    f.term(Term::Ret(vec![e]));
+    f.term(Term::Ret1(e));
     let fu = f.done();
     let (b, _) = build(&[fu], opts());
     let mut i = inst(&b);
@@ -868,12 +879,12 @@ impl Rng {
 fn eval(f: &Func, args: &[u64], fuel: &mut u32) -> Option<u64> {
     let mut r = vec![0u64; f.vregs.len()];
     for (p, a) in f.params.iter().zip(args) {
-        r[p.0 as usize] = *a;
+        r[p.vreg.0 as usize] = *a;
     }
     let mut b = 0u32;
     loop {
         *fuel = fuel.checked_sub(1)?;
-        for i in &f.blocks[b as usize].insts {
+        for i in f.blocks.insts(b as usize) {
             match i {
                 Inst::Iconst(d, k) => r[d.0 as usize] = *k as u64,
                 Inst::Mov(d, a) => r[d.0 as usize] = r[a.0 as usize],
@@ -887,7 +898,7 @@ fn eval(f: &Func, args: &[u64], fuel: &mut u32) -> Option<u64> {
         match &f.blocks[b as usize].term {
             Term::Jump(t) => b = *t,
             Term::Branch(c, t, e) => b = if r[c.0 as usize] != 0 { *t } else { *e },
-            Term::Ret(v) => return Some(r[v[0].0 as usize]),
+            _ if let Some(v) = f.ops.as_ret(&f.blocks[b as usize].term) => return Some(r[v[0].0 as usize]),
             _ => unreachable!(),
         }
     }
@@ -947,7 +958,7 @@ fn random_func(rng: &mut Rng) -> Func {
     let np = 1 + rng.below(3) as usize;
     let mut f = B::new(&vec![Cls::I; np], &[Cls::I]);
     let nv = 4 + rng.below(6) as usize;
-    let mut vs: Vec<VReg> = f.f.params.clone();
+    let mut vs: Vec<VReg> = f.params();
     while vs.len() < nv {
         let v = f.iconst(rng.below(100) as i64 - 20);
         vs.push(v);
@@ -997,7 +1008,7 @@ fn random_func(rng: &mut Rng) -> Func {
         let pick = |rng: &mut Rng| vs[rng.below(vs.len() as u64) as usize];
         let last = k as u32 + 1 == nb;
         let t = match rng.below(if last { 1 } else { 4 }) {
-            0 => Term::Ret(vec![pick(rng)]),
+            0 => Term::Ret1(pick(rng)),
             1 => Term::Jump(blocks[rng.below(nb as u64) as usize]),
             _ => {
                 let c = pick(rng);
@@ -1048,7 +1059,7 @@ fn size_basics() {
         let mut f = B::new(&[Cls::I, Cls::I], &[Cls::I]);
         let (x, y) = (f.p(0), f.p(1));
         let r = f.bin(IOp::Add, I64, x, y);
-        f.term(Term::Ret(vec![r]));
+        f.term(Term::Ret1(r));
         f.done()
     };
     let fs: Vec<Func> = (0..10).map(|_| mk()).collect();
@@ -1090,8 +1101,8 @@ fn web_builtin(builtin: Builtin, arity: usize, assertion: &str) {
         for shared in [false, true] {
             let mut f = B::new(&vec![Cls::I; arity], &[Cls::I]);
             let result = f.v(Cls::I);
-            f.i(Inst::Call(Callee::Host(Sym::new(0)), f.f.params.clone(), vec![result]));
-            f.term(Term::Ret(vec![result]));
+            f.call(Callee::Host(Sym::new(0)), f.params(), [result]);
+            f.term(Term::Ret1(result));
             let mut m = Module::new(Options { memory64, shared_max_pages: shared.then_some(16), ..opts() });
             let f = f.done();
             m.add_func(0, &f);
@@ -1124,17 +1135,19 @@ fn web_c_boundary_numbers_and_bigints() {
             ret: None, n_fixed: u32::MAX, ret_narrow: Some(U32), unwinds: false, math: false,
         };
         let mut f = B::new(&[Cls::I, Cls::I, Cls::I, Cls::I, Cls::F64], &[Cls::I]);
-        f.f.cabi = Some(Box::new(signature.clone()));
+        f.f.aux_mut().cabi = Some(Box::new(signature.clone()));
         let result = f.v(Cls::I);
-        f.i(Inst::Call(Callee::CHost(Sym::new(1), Box::new(signature.clone())), f.f.params.clone(), vec![result]));
-        f.term(Term::Ret(vec![result]));
+        let id = f.f.ops.new_csig(signature.clone());
+        f.call(Callee::CHost(Sym::new(1), id), f.params(), [result]);
+        f.term(Term::Ret1(result));
         let mut indirect = B::new(&[Cls::I, Cls::I, Cls::I, Cls::I, Cls::F64], &[Cls::I]);
-        indirect.f.cabi = Some(Box::new(signature.clone()));
+        indirect.f.aux_mut().cabi = Some(Box::new(signature.clone()));
         let pointer = indirect.v(Cls::I);
         indirect.i(Inst::FnAddr(pointer, 0));
         let result = indirect.v(Cls::I);
-        indirect.i(Inst::Call(Callee::CIndirect(pointer, Box::new(signature)), indirect.f.params.clone(), vec![result]));
-        indirect.term(Term::Ret(vec![result]));
+        let id = indirect.f.ops.new_csig(signature);
+        indirect.call(Callee::CIndirect(pointer, id), indirect.params(), [result]);
+        indirect.term(Term::Ret1(result));
         let fs = [f.done(), indirect.done()];
         let (bytes, _) = build(&fs, Options { memory64, ..opts() });
         let script = format!(r#"
@@ -1171,9 +1184,10 @@ fn web_c_boundary_aggregate_indirect() {
         let signature = CSig { conv: CConv::Host, args: vec![CArg::Agg(aggregate.clone())], ret: Some(aggregate),
             n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
         let mut f = B::new(&[Cls::I, Cls::I], &[]);
-        f.f.cabi = Some(Box::new(signature.clone()));
-        f.i(Inst::Call(Callee::CHost(Sym::new(1), Box::new(signature)), f.f.params.clone(), vec![]));
-        f.term(Term::Ret(vec![]));
+        f.f.aux_mut().cabi = Some(Box::new(signature.clone()));
+        let id = f.f.ops.new_csig(signature);
+        f.call(Callee::CHost(Sym::new(1), id), f.params(), []);
+        f.term(Term::Ret0);
         let (bytes, _) = build(&[f.done()], Options { memory64, ..opts() });
         let script = format!(r#"
             const assert=require('node:assert/strict');
@@ -1270,7 +1284,7 @@ fn threaded_module_copies_its_data_once() {
     for memory64 in [false, true] {
         let mut f = B::new(&[], &[Cls::I]);
         let k = f.iconst(5);
-        f.term(Term::Ret(vec![k]));
+        f.term(Term::Ret1(k));
         let f = f.done();
         let mut m = Module::new(threaded(memory64));
         m.add_func(0, &f);
@@ -1355,17 +1369,17 @@ fn threaded_tls_is_relative_to_the_thread_block() {
     let x = f.p(0);
     let new = f.bin(IOp::Add, I64, old, x);
     f.i(Inst::Store(Mem::Int(8, false), p, 0, new));
-    f.term(Term::Ret(vec![new]));
+    f.term(Term::Ret1(new));
     let mut g = B::new(&[], &[Cls::I]);
     let q = g.v(Cls::I);
     g.i(Inst::TlsAddr(q, Sym::new(1)));
-    g.term(Term::Ret(vec![q]));
+    g.term(Term::Ret1(q));
     let mut h = B::new(&[], &[Cls::I]);
     let r = h.v(Cls::I);
     h.i(Inst::TlsStatic(r, Sym { id: 0, off: 3 }));
     let byte = h.v(Cls::I);
     h.i(Inst::Load(Mem::Int(1, false), byte, r, 0));
-    h.term(Term::Ret(vec![byte]));
+    h.term(Term::Ret1(byte));
     let fs = [f.done(), g.done(), h.done()];
     for memory64 in [false, true] {
         for fold_offsets in [false, true] {
@@ -1434,7 +1448,7 @@ fn atomic_fns(n: u8, sg: bool) -> Vec<Func> {
         f.i(Inst::SlotAddr(p, s));
         let init = if n < 8 {
             let v = f.v(Cls::I);
-            f.i(Inst::Conv(Conv::IntToInt(IntTy { bits: 8 * n, signed: sg }), v, f.f.params[0]));
+            f.i(Inst::Conv(Conv::IntToInt(IntTy { bits: 8 * n, signed: sg }), v, f.f.params[0].vreg));
             v
         } else {
             f.p(0)
@@ -1445,7 +1459,7 @@ fn atomic_fns(n: u8, sg: bool) -> Vec<Func> {
         f.i(Inst::AtomicRmw(*op, m, AtomOrd::SeqCst, old, p, src));
         let new = f.v(Cls::I);
         f.i(Inst::AtomicLoad(m, AtomOrd::Acquire, new, p));
-        f.term(Term::Ret(vec![old, new]));
+        f.term(Term::Ret2([old, new]));
         f.done()
     }).collect();
     let mut f = B::new(&[Cls::I, Cls::I, Cls::I], &[Cls::I, Cls::I]);
@@ -1459,7 +1473,7 @@ fn atomic_fns(n: u8, sg: bool) -> Vec<Func> {
     f.i(Inst::AtomicCas(m, AtomOrd::SeqCst, AtomOrd::Relaxed, old, p, exp, new));
     let after = f.v(Cls::I);
     f.i(Inst::AtomicLoad(m, AtomOrd::SeqCst, after, p));
-    f.term(Term::Ret(vec![old, after]));
+    f.term(Term::Ret2([old, after]));
     fs.push(f.done());
     fs
 }
@@ -1552,7 +1566,7 @@ fn threaded_volatile_and_fences() {
     f.i(Inst::AtomicStore(Mem::F64, AtomOrd::Volatile, p, d));
     let e = f.v(Cls::F64);
     f.i(Inst::AtomicLoad(Mem::F64, AtomOrd::Volatile, e, p));
-    f.term(Term::Ret(vec![y, e]));
+    f.term(Term::Ret2([y, e]));
     let fs = [f.done()];
     for memory64 in [false, true] {
         let b = build_bare(&fs, threaded(memory64), &L, None);
@@ -1565,7 +1579,7 @@ fn threaded_volatile_and_fences() {
     for (single, fence) in [(false, true), (true, false)] {
         let mut f = B::new(&[], &[]);
         f.i(Inst::Fence(AtomOrd::SeqCst, single));
-        f.term(Term::Ret(vec![]));
+        f.term(Term::Ret0);
         let fs = [f.done()];
         for shared in [false, true] {
             let o = if shared { threaded(false) } else { opts() };
@@ -1588,8 +1602,8 @@ fn threaded_wait64_builtin() {
     }
     let mut f = B::new(&[Cls::I, Cls::I, Cls::I], &[Cls::I]);
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Host(Sym::new(0)), f.f.params.clone(), vec![r]));
-    f.term(Term::Ret(vec![r]));
+    f.call(Callee::Host(Sym::new(0)), f.params(), [r]);
+    f.term(Term::Ret1(r));
     let fs = [f.done()];
     for memory64 in [false, true] {
         let b = build_bare(&fs, threaded(memory64), &W, None);

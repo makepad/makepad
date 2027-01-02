@@ -202,6 +202,10 @@ impl Drop for TransactionLease {
     }
 }
 
+/// The filesystem of a profile, that of its older layout, and the profile's budget.
+pub type StorageRoots = (Arc<dyn StorageFs>, Option<Arc<dyn StorageFs>>, ProfileConfig);
+type OpenStorage = dyn Fn() -> std::io::Result<StorageRoots> + Send + Sync;
+
 /// Shared by every handle to a profile, including the infallible provider constructor.
 pub struct IdbProfileOwner {
     pub limits: IdbLimits,
@@ -210,6 +214,8 @@ pub struct IdbProfileOwner {
     inherited: Mutex<crate::broker::PinnedOrigins>,
     shards: RwLock<Shards>,
     storage: Mutex<Option<ProfileStorage>>,
+    /// Opens `storage` on the first access, and again after a failure.
+    open: Option<Box<OpenStorage>>,
     profile: Result<Option<Profile>, IdbError>,
     subscribers: Arc<Subscribers>,
     next_subscriber: AtomicU64,
@@ -299,7 +305,7 @@ impl Default for IdbEngine {
 impl IdbEngine {
     fn create(profile: Result<Option<Profile>, IdbError>, limits: IdbLimits) -> Self {
         Self(Arc::new(IdbProfileOwner {
-            limits, profile, remote: None, inherited: Mutex::default(), storage: Mutex::default(), shards: RwLock::default(), subscribers: Arc::default(), next_subscriber: AtomicU64::new(1),
+            limits, profile, remote: None, inherited: Mutex::default(), storage: Mutex::default(), open: None, shards: RwLock::default(), subscribers: Arc::default(), next_subscriber: AtomicU64::new(1),
             workers: OnceLock::new(),
         }))
     }
@@ -358,10 +364,22 @@ impl IdbEngine {
         Ok(engine)
     }
 
+    /// [`Self::with_filesystem`] on what `open` returns, called when a page first uses a database.
+    pub fn deferred(open: impl Fn() -> std::io::Result<StorageRoots> + Send + Sync + 'static, limits: IdbLimits) -> Self {
+        let mut engine = Self::create(Ok(None), limits);
+        Arc::get_mut(&mut engine.0).unwrap().open = Some(Box::new(open));
+        engine
+    }
+
     fn profile_storage(&self) -> Result<ProfileStorage, IdbError> {
         let profile = self.profile.as_ref().map_err(|&error| error)?;
         let mut storage = self.storage.lock().unwrap();
         if let Some(ready) = storage.as_ref() { return Ok(ready.clone()) }
+        if let Some(open) = &self.open {
+            let (fs, legacy, config) = open()?;
+            let paged = PagedProfile::open_with_config(fs, config)?;
+            return Ok(storage.insert(ProfileStorage { paged, legacy }).clone());
+        }
         let (fs, legacy): (Arc<dyn StorageFs>, Option<Arc<dyn StorageFs>>) = match profile {
             Some(profile) => {
                 let root = profile.acquire_store_dir();
@@ -895,6 +913,22 @@ mod tests {
         }));
         let Ok(OpenResult::Upgrade { tx, .. }) = engine.poll_open(upgrade) else { panic!("second upgrade") };
         assert_eq!(tx.meta_snapshot.stores[&IdbName::from("s")].key_generator, 2);
+    }
+
+    #[test]
+    fn deferred_storage_opens_at_the_first_use_and_again_after_a_failure() {
+        let site = Origin::Tuple { scheme: "https".into(), host: "db.example".into(), port: 443 };
+        let opened = Arc::new(AtomicU64::new(0));
+        let count = opened.clone();
+        let engine = IdbEngine::deferred(move || {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+            Ok((Arc::new(FaultInjectingFs::new()) as Arc<dyn StorageFs>, None, ProfileConfig::default()))
+        }, IdbLimits::default());
+        assert_eq!(opened.load(Ordering::Relaxed), 0);
+        assert!(engine.store(&site).is_err());
+        engine.store(&site).unwrap();
+        engine.store(&site).unwrap();
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
     }
 
     #[test]

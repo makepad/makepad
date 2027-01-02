@@ -84,6 +84,12 @@ pub mod eng {
     pub const RING_CTL: u32 = 0x03C;
     /// Active head pointer upper 32 bits.
     pub const RING_ACTHD_UDW: u32 = 0x05C;
+    /// Reset handshake (masked): the engine is asked to stop at a point where it can be reset.
+    /// HARDWARE VERIFY: offset and bits on Xe2.
+    pub const RING_RESET_CTL: u32 = 0x0D0;
+    /// `RING_RESET_CTL`: reset requested, and the engine's answer.
+    pub const RESET_REQUEST: u32 = 1 << 0;
+    pub const RESET_READY: u32 = 1 << 1;
     /// Active head pointer lower 32 bits.
     pub const RING_ACTHD: u32 = 0x074;
     /// Hardware Status Page (`HWSP`) 4 KiB-aligned GGTT address.
@@ -116,6 +122,15 @@ pub mod eng {
     pub const GFX_RUN_LIST_ENABLE_MASKED: u32 = (1 << 31) | (1 << 15);
     /// `RING_EXECLIST_CONTROL` load trigger bit.
     pub const EL_CTRL_LOAD: u32 = 1 << 0;
+}
+
+/// Graphics engine reset. A domain's bit is written 1 and reads 0 once the reset is done.
+pub mod reset {
+    /// HARDWARE VERIFY: offset and domain bits on Xe2.
+    pub const GDRST: u32 = 0x0000_941C;
+    /// The render engine and the compute engine, which is reset with it.
+    pub const RENDER: u32 = 1 << 1;
+    pub const BLITTER: u32 = 1 << 2;
 }
 
 /// GuC (Graphics microController) status, scratch, and H2G interrupt doorbell registers.

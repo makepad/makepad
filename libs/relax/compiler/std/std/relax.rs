@@ -713,6 +713,13 @@ impl core::fmt::Debug for Stream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Module(u64);
 
+/// A panic of a module's code marks the module's own std, not this one, and can unwind through
+/// host frames that hold a lock: from the first load on, locks ask the runtime (sys::rt).
+fn foreign_unwinds() {
+    #[cfg(not(any(relax_web, relax_standalone)))]
+    crate::sys::rt::foreign_unwinds();
+}
+
 impl Module {
     /// Calls typed exports under a shared instruction/allocation account. Each export
     /// entry loads the remaining balance, and normal exits, panics, faults and watchdog
@@ -758,6 +765,7 @@ impl Module {
             d.push_str(x);
             d.push('\n');
         }
+        foreign_unwinds();
         let h = unsafe { __relax_module_load(name.as_ptr(), name.len(), path.as_ptr(), path.len(), d.as_ptr(), d.len()) };
         if h == 0 {
             Err(last_error())
@@ -774,6 +782,7 @@ impl Module {
             d.push_str(x);
             d.push('\n');
         }
+        foreign_unwinds();
         let h = unsafe { __relax_module_load_src(name.as_ptr(), name.len(), path.as_ptr(), path.len(), src.as_ptr(), src.len(), d.as_ptr(), d.len()) };
         if h == 0 {
             Err(last_error())
@@ -793,6 +802,7 @@ impl Module {
             d.push_str(x);
             d.push('\n');
         }
+        foreign_unwinds();
         let h = unsafe { __relax_module_load_stream(name.as_ptr(), name.len(), path.as_ptr(), path.len(), text_so_far.as_ptr(), text_so_far.len(), d.as_ptr(), d.len()) };
         if h == 0 { Err(last_error()) } else { Ok(Module(h)) }
     }

@@ -4,7 +4,7 @@ mod gpu;
 use crate::{input, output, platform, validate_image, Result};
 use makepad_os_core::{
     abi::ota::{lz4_frame, APPLE_COLD_RESCUE, APPLE_STAGE2_READY, APPLE_STAGE2_VHE, APPLE_STORE_UNPACKED_MAX, APPLE_STORE_UPLOAD_MAX},
-    arm64::{parse_ota_key, ImageHeader},
+    arm64::{is_valid_ota_key_text, ImageHeader},
     kernel_verify::KEXEC_MAX_BYTES,
     lz4_boot,
     ota::{store_key, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_ACK_LEN, OTA_ACK_MAGIC, OTA_FLAG_EXPECT_ACK, STORE_PUT_MAX_BYTES},
@@ -487,7 +487,7 @@ fn prepare_store(path: &Path, kind: PushKind) -> Result<Vec<u8>> {
 
 /// The `StorePut` wire payload: a little-endian u32 key length, the key, then the value.
 /// Stage-2 takes `/firmware/` keys, the Bluetooth pairing database and controller address
-/// the pairing codec accepts, and an `/etc/ota.key` of 64 hex digits (which it keeps only on a
+/// the pairing codec accepts, and an `/etc/ota.key` of six words or 64 hex digits (which it keeps only on a
 /// board holding no other key), over USB-C. Anything else is refused here first.
 fn store_put_payload(key: &str, data: &[u8]) -> Result<Vec<u8>> {
     let bluetooth = wireless::bt::pairing::check_restored_key(key.as_bytes(), data);
@@ -495,8 +495,8 @@ fn store_put_payload(key: &str, data: &[u8]) -> Result<Vec<u8>> {
         return Err(format!("{key}: {why}"));
     }
     let ota_key = key == "/etc/ota.key";
-    if ota_key && std::str::from_utf8(data).ok().and_then(|t| parse_ota_key(t.trim())).is_none() {
-        return Err(format!("{key}: an OTA key is 64 hex digits"));
+    if ota_key && std::str::from_utf8(data).ok().is_none_or(|t| !is_valid_ota_key_text(t)) {
+        return Err(format!("{key}: an OTA key is six words or 64 hex digits"));
     }
     if store_key(key.as_bytes()).is_none() || (bluetooth.is_none() && !ota_key && !key.starts_with("/firmware/")) {
         return Err(format!("{key}: USB-C store-put takes /firmware/ keys, /etc/bt/paired.bin, /etc/bt/bd_addr and /etc/ota.key only"));
@@ -674,8 +674,8 @@ mod tests {
     fn store_upload_rejects_bare_archives_foreign_pools_and_corrupt_packs() {
         use crate::store_patch::tests::{make_lz4_container, pool_archive, Temp};
         use makepad_os_core::{
-            jit_manifest::{PoolKey, PoolTarget}, mkpos_img::seed_pool_cache_store,
-            pool_wire::{record::ABI_A64_LSE, FileId16, PoolFile, PoolFileKind},
+            jit_cache_pack::{archive_key, Install}, jit_manifest::PoolTarget, mkpos_img::seed_pool_cache_store,
+            pool_wire::record::ABI_A64_LSE,
             store::{workspace_len, Store, STORE_BLOCK_SIZE},
         };
         use std::fs;
@@ -687,7 +687,7 @@ mod tests {
             fs::write(&path, &archive).unwrap();
             assert!(prepare_store(&path, PushKind::GuestBlob).is_err());
             let mut raw = vec![0; 32 * STORE_BLOCK_SIZE];
-            seed_pool_cache_store(&mut raw, archive.as_slice(), target).unwrap();
+            let selector = seed_pool_cache_store(&mut raw, archive.as_slice(), Install::new(target)).unwrap();
             fs::write(&path, &raw).unwrap();
             if target != lse {
                 assert!(prepare_store(&path, PushKind::FlashStore).is_err());
@@ -695,13 +695,13 @@ mod tests {
             }
             assert_eq!(prepare_store(&path, PushKind::GuestBlob).unwrap(), raw);
             let mut ws = vec![0; workspace_len(32)];
-            let key = PoolKey::of(PoolFile { kind: PoolFileKind::Pack, id: FileId16([11; 16]) });
-            let pack = Store::mount(raw.as_slice(), &mut ws).unwrap().stat_kv(key.as_bytes()).unwrap().unwrap();
-            raw[pack.start_block as usize * STORE_BLOCK_SIZE + pack.byte_len as usize - 1] ^= 1;
-            // A valid outer checksum must not hide an invalid inner pack.
+            let key = archive_key(&selector.current);
+            let file = Store::mount(raw.as_slice(), &mut ws).unwrap().stat_kv(key.as_bytes()).unwrap().unwrap();
+            raw[file.start_block as usize * STORE_BLOCK_SIZE + file.byte_len as usize - 1] ^= 1;
+            // A valid outer checksum must not hide a damaged archive.
             let packed = make_lz4_container(&raw);
             fs::write(&path, &packed).unwrap();
-            assert!(prepare_store(&path, PushKind::RefreshSystem).unwrap_err().contains("invalid Apple WM pool"));
+            assert!(prepare_store(&path, PushKind::RefreshSystem).unwrap_err().contains("invalid Apple WM archive"));
             assert_eq!(fs::read(&path).unwrap(), packed);
         }
     }
@@ -991,7 +991,7 @@ mod tests {
         let peer = PairedDevice::new([1, 2, 3, 4, 5, 6], BondTransport::BrEdr { link_key: [7; 16], key_type: 4 });
         let bonds = encode_paired_db(&[peer]);
         let key = format!("{}\n", "a1".repeat(32));
-        let accepted: [(&str, &[u8]); 3] = [("/etc/bt/paired.bin", &bonds), ("/etc/bt/bd_addr", &[8; 6]), ("/etc/ota.key", key.as_bytes())];
+        let accepted: [(&str, &[u8]); 4] = [("/etc/ota.key", b"abacus ability above absorb zoology zucchini\n"), ("/etc/bt/paired.bin", &bonds), ("/etc/bt/bd_addr", &[8; 6]), ("/etc/ota.key", key.as_bytes())];
         for (key, value) in accepted {
             let payload = store_put_payload(key, value).unwrap();
             assert_eq!(makepad_os_core::ota::split_store_put(&payload), Some((key, value)));

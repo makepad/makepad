@@ -168,6 +168,11 @@ pub fn probe_capabilities() -> MediaCodecSupport {
     MediaCodecSupport {
         h264: cap(StreamVideoCodec::H264),
         hevc: cap(StreamVideoCodec::Hevc),
+        vp8: if makepad_video::vp8_available() {
+            CodecCapability { supported: true, hardware: false, max_width: 4096, max_height: 2160, ten_bit: false }
+        } else {
+            CodecCapability::default()
+        },
         vp9: cap(StreamVideoCodec::Vp9),
         av1: cap(StreamVideoCodec::Av1),
         aac: AudioStreamDecoder::decodes_aac(),

@@ -85,6 +85,25 @@ fn layout_reuse_tracks_mutations_and_global_invalidations() {
 }
 
 #[test]
+fn link_text_takes_the_link_colour_or_the_authors() {
+    use makepad_web_types::Color;
+    let link = "<a href='data:text/plain,hello'>save notes</a>";
+    for (css, color) in [
+        ("body{background:white}", Color::rgb(0, 0, 0xee)),
+        (":root{color-scheme:dark}", Color::rgb(0x9e, 0x9e, 0xff)),
+        ("a{color:#c81e00}", Color::rgb(0xc8, 0x1e, 0)),
+        ("body{color:white} a{color:inherit}", Color::WHITE),
+    ] {
+        let mut p = page(&format!("<!doctype html><style>{css}</style><h1>Converted panels</h1>{link}"));
+        p.host.flush_layout(&mut FixedTextMeasurer);
+        let tree = p.paint_tree();
+        let list = makepad_web_paint::build_display_list(tree, tree.viewport);
+        let text: String = list.text_runs().filter(|run| run.color == color).map(|run| run.text.to_string()).collect();
+        assert!(text.contains("save") && text.contains("notes"), "{css}: link text in {color:?} is {text:?}");
+    }
+}
+
+#[test]
 fn root_client_reads_coalesce_resize_and_pending_content_layout() {
     use crate::page::frame_view::tests::{load, run};
     let mut p = load("<!doctype html><style>body{margin:0} main{width:50vw}</style><main id=panel></main>");

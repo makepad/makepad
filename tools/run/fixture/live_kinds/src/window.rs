@@ -77,7 +77,7 @@ impl App {
         }
         let (kernel, buffer) = self.gpu.as_ref().unwrap();
         let mut params = kernel.params();
-        params.set_u32(live_id!(iters), iters)?;
+        params.set_u32(id!(iters), iters)?;
         let mut pass = ComputePass::new("restart gpu", None);
         pass.dispatch(kernel, [1, 1, 1], &params, &[buffer.clone()], &[])?;
         pass.submit(cx);

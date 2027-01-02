@@ -451,7 +451,7 @@ impl TagField {
         // `self` has to be over before the miss below can write to `self`.
         let template: Option<ScriptValue> = self
             .templates
-            .get(&live_id!(chip))
+            .get(&id!(chip))
             .map(|template| template.as_object().into());
         let Some(value) = template else {
             if !self.warned {
@@ -608,7 +608,7 @@ impl Widget for TagField {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(add) {
+        if method == id!(add) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
                 if !value.is_err() {
@@ -621,7 +621,7 @@ impl Widget for TagField {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(clear) {
+        if method == id!(clear) {
             vm.with_cx_mut(|cx| self.clear_all(cx));
             return ScriptAsyncResult::Return(NIL);
         }
@@ -675,7 +675,7 @@ impl Widget for TagField {
         }
         // Drawn here rather than by a container, so that a host can reach
         // ids!(field.input) at all.
-        cx.widget_tree_insert_child(self.uid, live_id!(input), self.input.clone());
+        cx.widget_tree_insert_child(self.uid, id!(input), self.input.clone());
         let input_walk = self.input.walk(cx.cx.cx);
         let _ = self.input.draw_walk(cx, scope, input_walk);
         self.draw_bg.end(cx);
@@ -692,7 +692,7 @@ impl Widget for TagField {
                 },
             );
             if shows_clear {
-                cx.widget_tree_insert_child(self.uid, live_id!(clear), self.clear.clone());
+                cx.widget_tree_insert_child(self.uid, id!(clear), self.clear.clone());
                 let clear_walk = self.clear.walk(cx.cx.cx);
                 let _ = self.clear.draw_walk(cx, scope, clear_walk);
             }

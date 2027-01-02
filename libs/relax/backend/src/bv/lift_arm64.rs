@@ -1789,8 +1789,7 @@ mod tests {
     }
 
     /// `addp d0, v1.2d; fmov x0, d0`: both lanes of v1 added into x0 and d0, v0's upper half
-    /// zeroed; on AArch64 the assembler agrees on the encoding (the processor's own answer is
-    /// `superopt::tests`' Gate 2 run of a vector sum ending in it)
+    /// zeroed; on AArch64 the assembler agrees on the encoding
     #[test]
     fn scalar_addp_adds_the_two_lanes() {
         let words = [0x5EF1_B820, 0x9E66_0000, RET];

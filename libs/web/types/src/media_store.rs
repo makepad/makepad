@@ -50,6 +50,7 @@ struct FrameNode<C> {
     count: usize,
     bytes: usize,
     last_dts: i64,
+    last_config: u32,
     first_key: Option<usize>,
     last_key: Option<usize>,
     min_pts: i64,
@@ -63,7 +64,7 @@ impl<C> FrameIndex<C> {
     pub fn leaf(frame: CodedFrame, charge: C) -> Self {
         let key = frame.is_keyframe.then_some(0);
         Self(Some(Arc::new(FrameNode {
-            height: 1, count: 1, bytes: frame.bytes.len(), last_dts: frame.dts_ns,
+            height: 1, count: 1, bytes: frame.bytes.len(), last_dts: frame.dts_ns, last_config: frame.config_gen,
             first_key: key, last_key: key, min_pts: frame.pts_ns, max_pts: frame.pts_ns,
             end: frame.end_pts_ns(), contiguous: true, contents: Contents::Leaf(frame, charge),
         })))
@@ -110,7 +111,7 @@ impl<C> FrameIndex<C> {
         let Some(r) = &right.0 else { return left };
         Self(Some(Arc::new(FrameNode {
             height: 1 + l.height.max(r.height), count: l.count + r.count, bytes: l.bytes + r.bytes,
-            last_dts: r.last_dts,
+            last_dts: r.last_dts, last_config: r.last_config,
             first_key: l.first_key.or_else(|| r.first_key.map(|i| l.count + i)),
             last_key: r.last_key.map(|i| l.count + i).or(l.last_key),
             min_pts: l.min_pts.min(r.min_pts), max_pts: l.max_pts.max(r.max_pts), end: l.end.max(r.end),
@@ -204,11 +205,27 @@ impl<C> FrameIndex<C> {
         }
     }
 
-    pub fn lower_bound(&self, dts: i64) -> usize {
+    fn lower_bound_by(&self, before: &impl Fn(&FrameNode<C>) -> bool) -> usize {
         let Some(n) = &self.0 else { return 0 };
-        if n.last_dts < dts { return n.count; }
+        if before(n) { return n.count; }
         let Contents::Branch(l, r) = &n.contents else { return 0 };
-        if l.0.as_ref().unwrap().last_dts < dts { l.len() + r.lower_bound(dts) } else { l.lower_bound(dts) }
+        if before(l.0.as_ref().unwrap()) { l.len() + r.lower_bound_by(before) } else { l.lower_bound_by(before) }
+    }
+
+    /// The first frame at or after `dts` on a single decode timeline.
+    pub fn lower_bound(&self, dts: i64) -> usize {
+        self.lower_bound_by(&|n| n.last_dts < dts)
+    }
+
+    /// Insertion point after presentation overlaps have been removed. Different
+    /// decoder configurations can have different reorder delays: their DTS
+    /// ranges overlap even when their presentation ranges are disjoint.
+    pub fn splice_rank(&self, frame: &CodedFrame) -> usize {
+        self.lower_bound_by(&|n| if n.last_config == frame.config_gen {
+            n.last_dts < frame.dts_ns
+        } else {
+            n.max_pts < frame.pts_ns
+        })
     }
 
     pub fn first_overlap(&self, start: i64, end: i64, by_start: bool) -> Option<usize> {

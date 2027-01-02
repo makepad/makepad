@@ -11,7 +11,7 @@ use crate::custom_elements_js::{mutated, set_attr as ce_attr};
 use crate::dom_bindings::reserve;
 use crate::fetch_js::Capability;
 use crate::fetch_worker::DecodedPayload;
-use crate::html_controls::{get_bool, get_string, reflected_attrs, set_presence, set_string};
+use crate::html_controls::{get_bool, get_string, reflected_attrs, set_presence, set_string, set_unsigned};
 use crate::js_host::{accessor, arg, field, method, node_receiver, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost};
 use crate::session::{console, Events, PageSession};
 use crate::tree_build::{layout_id, ImageState, Pictures};
@@ -43,6 +43,8 @@ pub(crate) struct MediaState {
     pub link_waiters: HashMap<usize, Vec<NodeId>>,
     /// Stylesheet cache key -> `<link rel="stylesheet">` nodes waiting for `load` / `error`.
     pub sheet_waiters: HashMap<String, Vec<NodeId>>,
+    /// The response attached to each loaded link, shared until a CSSOM edit.
+    pub linked_sheets: HashMap<NodeId, Arc<crate::page::ExternalSheet>>,
     /// `<style>` node -> pending `@import` cache keys before firing `load`, and whether
     /// one of its imports already failed.
     pub style_waiters: HashMap<NodeId, (HashSet<String>, bool)>,
@@ -110,6 +112,7 @@ impl MediaState {
         self.link_waiters.retain(|_, v| !v.is_empty());
         for nodes in self.sheet_waiters.values_mut() { nodes.retain(|n| !freed.contains(n)); }
         self.sheet_waiters.retain(|_, v| !v.is_empty());
+        self.linked_sheets.retain(|n, _| !freed.contains(n));
         self.style_waiters.retain(|n, _| !freed.contains(n));
         self.style_notified.retain(|n, _| !freed.contains(n));
         self.responsive_images.retain(|n| !freed.contains(n));
@@ -197,13 +200,11 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     let img = h.bootstrap_root_proto("HTMLImageElement");
     accessor(vm, img, "naturalWidth", Some(|cx, t, _| img_metric(cx, t, "naturalWidth")), None);
     accessor(vm, img, "naturalHeight", Some(|cx, t, _| img_metric(cx, t, "naturalHeight")), None);
-    accessor(vm, img, "width", Some(|cx, t, _| img_metric(cx, t, "width")), Some(|cx, t, a| set_img_dim(cx, t, "width", arg(a, 0))));
-    accessor(vm, img, "height", Some(|cx, t, _| img_metric(cx, t, "height")), Some(|cx, t, a| set_img_dim(cx, t, "height", arg(a, 0))));
+    accessor(vm, img, "width", Some(|cx, t, _| img_metric(cx, t, "width")), Some(|cx, t, a| set_unsigned(cx, t, "width", arg(a, 0), 0)));
+    accessor(vm, img, "height", Some(|cx, t, _| img_metric(cx, t, "height")), Some(|cx, t, a| set_unsigned(cx, t, "height", arg(a, 0), 0)));
     accessor(vm, img, "complete", Some(|cx, t, _| img_metric(cx, t, "complete")), None);
     accessor(vm, img, "currentSrc", Some(|cx, t, _| img_metric(cx, t, "currentSrc")), None);
-    reflected_attrs!(vm, img, get_string, set_string;
-        "alt" => "alt", "crossOrigin" => "crossorigin", "decoding" => "decoding",
-        "loading" => "loading", "referrerPolicy" => "referrerpolicy", "srcset" => "srcset", "sizes" => "sizes");
+    reflected_attrs!(vm, img, get_string, set_string; "alt" => "alt", "srcset" => "srcset", "sizes" => "sizes");
     method(vm, img, "decode", 0, img_decode);
     for proto in [img, h.bootstrap_root_proto("HTMLObjectElement")] {
         reflected_attrs!(vm, proto, get_string, set_string; "useMap" => "usemap");
@@ -457,20 +458,6 @@ fn svg_natural_size(h: &WebHost, n: NodeId, natural: crate::svg_embed_props::Svg
     )
 }
 
-/// HTML's rules for parsing non-negative integers: leading whitespace and a sign are
-/// read, what follows the digits is ignored, and only zero may be negative.
-fn non_negative_integer(value: &str) -> Option<u32> {
-    let value = value.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c'));
-    let (negative, digits) = match value.as_bytes().first() {
-        Some(b'-') => (true, &value[1..]),
-        Some(b'+') => (false, &value[1..]),
-        _ => (false, value),
-    };
-    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
-    let parsed = digits[..end].parse::<u32>().ok()?;
-    (!negative || parsed == 0).then_some(parsed)
-}
-
 pub(crate) fn img_metric(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
     let natural = img_state(h, n).and_then(|(_, st)| match st {
@@ -499,7 +486,7 @@ pub(crate) fn img_metric(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<
                     return Ok(JsValue::number(f64::from(v).round()));
                 }
             }
-            if let Some(v) = h.page.dom.get_attr(n, key).and_then(non_negative_integer) {
+            if let Some(v) = h.page.dom.get_attr(n, key).and_then(crate::html_controls::parse_unsigned) {
                 return Ok(JsValue::number(f64::from(v)));
             }
             let v = natural.map_or(0.0, |s| if key == "width" { s.width } else { s.height });
@@ -507,16 +494,6 @@ pub(crate) fn img_metric(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<
         }
         _ => Ok(JsValue::UNDEFINED),
     }
-}
-
-fn set_img_dim(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue) -> JsResult<JsValue> {
-    let n_val = cx.to_uint32(v)?;
-    with_dom_node(cx, t, |_, h, n| {
-        ce_attr(h, n, attr, Some(&n_val.to_string()));
-        crate::elem_bindings::changed(h, n, attr);
-        Ok(JsValue::UNDEFINED)
-    })?;
-    mutated(cx, JsValue::UNDEFINED)
 }
 
 fn img_decode(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -939,4 +916,4 @@ pub(crate) fn close_dialog(cx: &mut JsContext, n: NodeId, rv: Option<String>) ->
 fn _keep_js_exception(_: JsException) {}
 
 #[path = "media_sheets.rs"] mod media_sheets;
-pub(crate) use media_sheets::{register_link_preload_image, register_link_stylesheet, register_style_element};
+pub(crate) use media_sheets::{register_link_preload_image, register_link_stylesheet, register_style_element, sheet_media_matches};

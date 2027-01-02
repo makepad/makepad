@@ -10,6 +10,10 @@ publish = false
 name = "apple_avd"
 path = "src/lib.rs"
 
+[features]
+# The synthetic B-picture probe clips of the kernel's `avd-selftest`.
+avd-selftest = []
+
 # Zero external crates, by rule: the same sources are shipped to the device as a source driver
 # (see driver.toml) and compiled there against MakepadOS's core only.
 [dependencies]

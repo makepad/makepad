@@ -12,6 +12,7 @@ use crate::js_host::WebHost;
 use crate::session::{console, page_event, Events, Intent, PageSession};
 use crate::tree_build::{list_box::is_list_box, control_value, is_range, range_params, layout_id, dom_node, input_type, is_text_control, options, selected_option};
 use crate::RuntimeEvent;
+use crate::site_wire::WheelAct;
 use crate::form_entries::{self, form_entries, submission_charset, EntryList};
 use crate::page::PendingFormSubmit;
 use crate::form_build::{replace_selection, select_text, show_control, text_selection};
@@ -22,14 +23,15 @@ use makepad_js::{error::JsResult, JsContext};
 use makepad_web_css::FastSet;
 use makepad_web_dom::{Dom, ElementData, Namespace, NodeId, PseudoState};
 use makepad_web_net::Url;
-use makepad_web_types::{input::WHEEL_TRANSACTION_MS, CursorKind, PageEvent, Point, WebInputEvent};
-use crate::frame_input::NavTarget;
+use makepad_web_types::{input::WHEEL_TRANSACTION_MS, CursorKind, PageCommand, PageEvent, Point, TextMeasurer, WebInputEvent};
+use crate::frame_input::{DeepHit, NavTarget};
 use crate::tree_build::carousel;
 use std::collections::HashSet;
 #[path = "interaction_hit.rs"]
 mod interaction_hit;
 #[path = "interaction_keys.rs"]
 mod keys;
+pub(crate) use keys::access_key;
 #[path = "carousel_active.rs"]
 pub(crate) mod carousel_active;
 #[path = "resizer.rs"]
@@ -43,6 +45,9 @@ pub(crate) struct WheelTransaction {
     pub(crate) target: NodeId,
     pub(crate) at: Point,
     pub(crate) observed: bool,
+    /// What the wheels the site was asked about started over: their steps scroll it, whatever
+    /// they bring under the pointer.
+    hit: Option<DeepHit>,
     /// Direct runtime input expires on the page clock. A continuation
     /// classified by the UI has already passed the time check.
     last_ms: Option<f64>,
@@ -456,16 +461,42 @@ fn button_mask(button: u8) -> u16 {
 
 impl PageSession {
     pub(crate) fn handle_input(&mut self, input: WebInputEvent, events: &mut Events) {
-        self.dispatch_input(input, events, true);
+        self.dispatch_input(input, events, Some(WheelAct::Scroll));
+    }
+
+    /// A wheel the browser left to the page.
+    pub(crate) fn handle_wheel(&mut self, act: WheelAct, dispatch: crate::site_wire::WheelDispatch, at: Point, delta: Point,
+        measurer: &mut dyn TextMeasurer) -> Vec<RuntimeEvent> {
+        let input = WebInputEvent::Wheel { x: at.x, y: at.y, dx: delta.x, dy: delta.y };
+        if act == WheelAct::Scroll {
+            return dispatch.deliver(self, |s| s.handle_command(PageCommand::Input(input), measurer));
+        }
+        self.host.clock.refresh_anim();
+        let mut events = Vec::new();
+        if act == WheelAct::Ask {
+            dispatch.deliver(self, |s| s.dispatch_input(input, &mut events, Some(act)));
+        } else {
+            self.host.input.wheel_remainder = Point::ZERO;
+            let held = self.host.input.wheel_transaction.as_ref().filter(|w| w.at == at)
+                .and_then(|w| w.hit).filter(|h| self.host.has_box(h.node));
+            let hit = held.or_else(|| self.deep_hit_test(at));
+            self.host.event_dispatch_depth += 1;
+            let document = self.document;
+            self.scroll_by_wheel(hit.as_ref(), at, delta, &mut events);
+            if self.document == document { self.host.event_dispatch_depth -= 1; }
+        }
+        self.settle(measurer, &mut events);
+        self.devtools_end_turn();
+        events
     }
 
     /// Deliver the same trusted wheel to the same transaction target, without
     /// the default action the compositor has already performed.
     pub(crate) fn observe_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, events: &mut Events) {
-        self.dispatch_input(WebInputEvent::Wheel { x, y, dx, dy }, events, false);
+        self.dispatch_input(WebInputEvent::Wheel { x, y, dx, dy }, events, None);
     }
 
-    fn dispatch_input(&mut self, input: WebInputEvent, events: &mut Events, scroll_wheel: bool) {
+    fn dispatch_input(&mut self, input: WebInputEvent, events: &mut Events, wheel: Option<WheelAct>) {
         let document = self.document;
         self.host.input.user_activation = matches!(input, WebInputEvent::MouseDown { .. } | WebInputEvent::MouseUp { .. })
             || matches!(&input, WebInputEvent::KeyDown { key, ctrl: false, meta: false, .. } if key != "Escape")
@@ -568,7 +599,7 @@ impl PageSession {
                 let point = Point::new(x,y);
                 let hit = self.deep_hit_test(point);
                 let found = hit.as_ref().map(|h| h.node);
-                let node = self.wheel_target(found, point, !scroll_wheel).unwrap_or(self.host.page.doc);
+                let node = self.wheel_target(found, point, wheel.is_none()).unwrap_or(self.host.page.doc);
                 let client = match &hit {
                     Some(h) if h.node == node => h.frame_point,
                     _ => self.node_frame(node).map_or(point, |frame| self.frame_viewport_point(frame, point)),
@@ -580,21 +611,17 @@ impl PageSession {
                     let init = EventInit {numbers:&[("deltaX",dx as f64),("deltaY",dy as f64),("deltaZ",0.0),("deltaMode",0.0),
                         ("clientX",client.x as f64),("clientY",client.y as f64)],
                         pseudo:hit.as_ref().filter(|h| h.node == node).and_then(|h| h.pseudo),..Default::default()};
-                    self.fire_node(node,"wheel","WheelEvent",true,scroll_wheel,init,events)
+                    self.fire_node(node,"wheel","WheelEvent",true,wheel.is_some(),init,events)
                 } else { true };
                 // document.open() replaces the page without changing its history entry.
-                if scroll_wheel && allowed && self.document == document && self.host.document_incarnation() == incarnation {
+                let scrolls = allowed && self.document == document && self.host.document_incarnation() == incarnation;
+                if scrolls && wheel == Some(WheelAct::Ask) {
+                    self.host.input.wheel_remainder = Point::new(dx, dy);
+                    if let Some(w) = &mut self.host.input.wheel_transaction { w.hit = w.hit.or(hit); }
+                } else if scrolls && wheel == Some(WheelAct::Scroll) {
                     let hit = if self.host.dirty.layout_pending() || self.host.dirty.style { self.deep_hit_test(point) } else { hit };
-                    let moved = self.wheel(hit.as_ref(), point, Point::new(dx, dy), events);
+                    self.scroll_by_wheel(hit.as_ref(), point, Point::new(dx, dy), events);
                     if self.document != document { return; }
-                    if moved {
-                        if self.host.input.scroll_gesture_active {
-                            self.host.input.hover_deferred = true;
-                        } else if let Some(p) = self.host.input.last_pointer {
-                            self.pointer(p,events);
-                            if self.document != document { return; }
-                        }
-                    }
                 }
             }
             WebInputEvent::KeyDown {..} | WebInputEvent::KeyUp {..} | WebInputEvent::TextInput {..} => self.key_input(&input, events),
@@ -614,14 +641,25 @@ impl PageSession {
         }
     }
 
+    /// Scrolls the containers around `hit` and brings hover up to date with them.
+    fn scroll_by_wheel(&mut self, hit: Option<&DeepHit>, point: Point, delta: Point, events: &mut Events) {
+        let document = self.document;
+        if !self.wheel(hit, point, delta, events) || self.document != document { return; }
+        if self.host.input.scroll_gesture_active {
+            self.host.input.hover_deferred = true;
+        } else if let Some(p) = self.host.input.last_pointer {
+            self.pointer(p, events);
+        }
+    }
+
     /// The element a wheel event at `at`, over `found`, goes to: its transaction's while that
     /// is still shown, else `found`, which a new one starts with.
     fn wheel_target(&mut self, found: Option<NodeId>, at: Point, observed: bool) -> Option<NodeId> {
         let now = self.host.clock.now();
-        let target = self.host.input.wheel_transaction.take()
+        let (target, hit) = self.host.input.wheel_transaction.take()
             .filter(|w| w.at == at && w.last_ms.is_none_or(|last| now - last <= WHEEL_TRANSACTION_MS) && self.host.has_box(w.target))
-            .map(|w| w.target).or(found)?;
-        self.host.input.wheel_transaction = Some(WheelTransaction { target, at, observed, last_ms: Some(now) });
+            .map(|w| (w.target, w.hit)).or(found.map(|found| (found, None)))?;
+        self.host.input.wheel_transaction = Some(WheelTransaction { target, at, observed, hit, last_ms: Some(now) });
         Some(target)
     }
 
@@ -675,9 +713,8 @@ impl PageSession {
         // that one only surrounds the editing host pressed in.
         let host = node.and_then(|n| crate::editable::editing_host(&self.host, n)).map(|e| e.0);
         let focusable = node.and_then(|n| chain(dom, n).into_iter().find(|&n| dom.element_data(n).is_some_and(|e| {
-            is_link(e) || is_labelable(e) || e.is_html("label")
+            Some(n) == host || is_link(e) || is_labelable(e) || e.is_html("label")
                 || e.attr("tabindex").is_some_and(|v| v.trim().parse::<i32>().is_ok())
-                    && !host.is_some_and(|h| h != n && dom.contains(n, h))
         })));
         let focus = focusable.and_then(|n| {
             let data = dom.element_data(n)?;
@@ -748,12 +785,12 @@ impl PageSession {
             let noreferrer = data.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer")));
             match self.link_target(node) {
                 // Aimed at another frame, it runs there, and a string result replaces that document.
-                Some(url) if url.scheme() == "javascript" => match self.resolve_target(node, target.as_deref()) {
+                Some(url) if url.scheme() == "javascript" => match self.host.resolve_target(node, target.as_deref()) {
                     NavTarget::Frame(iframe) if self.node_frame(node) != Some(iframe) => {
                         let source = self.node_frame(node);
                         if crate::frame_proxy::contexts_same_origin_domain(&self.host, source, Some(iframe)) && self.ensure_frame_for_navigation(iframe) {
                             let load_id = self.host.frames.by_iframe[&iframe].load_id;
-                            self.navigate_frame_javascript(iframe, load_id, url, events);
+                            self.navigate_frame_javascript(iframe, load_id, self.host.owner_document(node), url, events);
                         }
                     }
                     _ => self.run_javascript_url(node, &url, events),
@@ -766,7 +803,7 @@ impl PageSession {
                     self.navigate(url, false, events);
                 }
                 Some(url) => {
-                    let to = self.resolve_target(node, target.as_deref());
+                    let to = self.host.resolve_target(node, target.as_deref());
                     if to != NavTarget::NewTab || !self.open_link_window(node, target.as_deref(), &url, events) {
                         self.follow(to, url, noreferrer, events);
                     }
@@ -885,21 +922,20 @@ impl PageSession {
         let charset = submission_charset(&self.host, form);
         let mut job = if post {
             let (body, content_type) = form_entries::form_body(&entries, &enctype, charset, self.config.random_bytes);
-            NavFetchJob { method: "POST".into(), headers: vec![("Content-Type".into(), content_type)], body,
+            NavFetchJob { method: "POST".into(), headers: vec![("Content-Type".into(), content_type.into())], body,
                 ..self.host.doc_nav(doc, action) }
         } else {
-            let target = Url::parse(&action.without_fragment())
-                .and_then(|bare| Url::parse_with_base(&format!("?{}", form_entries::urlencoded(&entries, charset)), &bare));
-            match target {
-                Ok(url) => self.host.doc_nav(doc, url),
-                Err(err) => return console(events, format!("the form's address is not usable: {err}")),
-            }
+            // HTML "mutate action URL" replaces the query, even on an opaque
+            // path such as a data: action, and leaves its fragment intact.
+            let mut url = action;
+            url.set_search(&format!("?{}", form_entries::urlencoded(&entries, charset)));
+            self.host.doc_nav(doc, url)
         };
         job.user_activated = user_activated;
         self.host.settle_meta_policies(doc);
         self.host.upgrade_insecure(doc, &mut job.url);
         if !self.host.csp_allows_url(doc, "form-action", &job.url) { return self.report_violations(events); }
-        match self.resolve_target(form, target.as_deref()) {
+        match self.host.resolve_target(form, target.as_deref()) {
             NavTarget::Top => self.navigate_with(job, events),
             NavTarget::Frame(iframe) => {
                 self.host.record_frame_navigation(iframe, &job.url, doc);

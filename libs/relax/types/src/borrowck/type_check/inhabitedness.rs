@@ -1,59 +1,62 @@
 // ported from N:rustc_middle/src/ty/inhabitedness/mod.rs @8d1a764
 // ported from N:rustc_middle/src/ty/inhabitedness/inhabited_predicate.rs @8d1a764
 use crate::borrowck::infer_ctxt::BorrowckInferCtxt;
-use crate::consts::Const;
 use crate::types::{TyId, TyKind, AliasTyKind};
 
-// Only apply_ignore_module is required by borrowck. NotInModule evaluates to
-// false there; opaque revelation is None (inhabited_predicate.rs:74-80).
-pub(crate) enum InhabitedPredicate {
-    False, True, ConstIsZero(Const), GenericType(TyId),
-    And(Vec<InhabitedPredicate>), Or(Vec<InhabitedPredicate>),
+/// rustc's `inhabited_predicate(ty).apply_ignore_module(..)`, the only form borrowck asks for,
+/// answered while walking the type: the predicate is never built as a tree, and the walk ends at
+/// the member that decides. Privacy is ignored and opaque types are not revealed
+/// (inhabited_predicate.rs:74-80).
+pub(crate) fn inhabited_ignore_module(cx: &BorrowckInferCtxt<'_>, ty: TyId) -> bool {
+    inhabited(cx, ty, &mut Vec::new(), &mut Vec::new())
 }
-impl InhabitedPredicate {
-    pub(crate) fn apply_ignore_module(self, cx: &BorrowckInferCtxt<'_>, stack: &mut Vec<TyId>) -> bool {
-        match self {
-            Self::False => false, Self::True => true,
-            Self::ConstIsZero(c) => c.try_to_target_usize(&cx.tcx.tys).is_none_or(|n| n == 0),
-            Self::And(ps) => { for p in ps { if !p.apply_ignore_module(cx, stack) { return false; } } true }
-            Self::Or(ps) => { for p in ps { if p.apply_ignore_module(cx, stack) { return true; } } false }
-            Self::GenericType(t) => {
-                let env = crate::tcx::TypingEnv { limit: cx.infcx.recursion_limit, mode: cx.typing_mode.get(), param_env: cx.param_env_id() };
-                let normalized = cx.tcx.try_normalize_erasing_regions(cx.prog, env, t).unwrap_or(t);
-                let pred = inhabited_predicate(cx, normalized, &mut Vec::new());
-                if matches!(pred, Self::GenericType(_)) || stack.contains(&t) { return true; }
-                stack.push(t); let result = pred.apply_ignore_module(cx, stack); stack.pop(); result
-            }
-        }
-    }
-}
-pub(crate) fn inhabited_predicate(cx: &BorrowckInferCtxt<'_>, ty: TyId, stack: &mut Vec<TyId>) -> InhabitedPredicate {
-    use InhabitedPredicate as P;
-    if stack.contains(&ty) { return P::True; } // Invalid recursive storage is diagnosed by representability.
+
+/// `storage`: the ADTs `ty` is a field of. `generics`: the generic types being evaluated.
+fn inhabited(cx: &BorrowckInferCtxt<'_>, ty: TyId, storage: &mut Vec<TyId>, generics: &mut Vec<TyId>) -> bool {
+    if storage.contains(&ty) { return true; } // Invalid recursive storage is diagnosed by representability.
     let tys = &cx.tcx.tys;
     match tys.kind(ty) {
-        TyKind::Never => P::False,
-        TyKind::Param(_) => P::GenericType(ty),
-        TyKind::Alias(_, a) => if matches!(a.kind, AliasTyKind::Opaque { .. }) { P::True } else { P::GenericType(ty) },
+        TyKind::Never => false,
+        _ if is_generic(cx, ty) => generic_inhabited(cx, ty, generics),
         TyKind::Adt(def, args, rs) => {
             let adt = &cx.tcx.adts[def];
-            if adt.is_union() || (adt.is_variant_list_non_exhaustive() && cx.prog.def(*def).krate != cx.prog.def(cx.root_def_id).krate) { return P::True; }
+            if adt.is_union() || (adt.is_variant_list_non_exhaustive() && cx.prog.def(*def).krate != cx.prog.def(cx.root_def_id).krate) { return true; }
+            if adt.variants.iter().any(|v| v.fields.is_empty()) { return true; }
             let args = cx.tcx.complete_args(cx.prog, *def, tys.list(*args), *rs);
-            stack.push(ty);
-            let mut variants = Vec::new();
-            for variant in &adt.variants {
-                let mut fields = Vec::new();
-                for field in &variant.fields { fields.push(inhabited_predicate(cx, cx.tcx.instantiate_ty(cx.prog, *def, &args, field.ty), stack)); }
-                variants.push(P::And(fields));
-            }
-            stack.pop(); P::Or(variants)
+            storage.push(ty);
+            let result = adt.variants.iter().any(|v| v.fields.iter().all(|f| inhabited(cx, cx.tcx.instantiate_ty(cx.prog, *def, &args, f.ty), storage, generics)));
+            storage.pop();
+            result
         }
-        TyKind::Tuple(ts) => { let mut ps = Vec::new(); for &t in tys.list(*ts) { ps.push(inhabited_predicate(cx, t, stack)); } P::And(ps) }
-        TyKind::Array(t, n) => match n.try_to_target_usize(tys) {
-            Some(0) => P::True,
-            Some(_) => inhabited_predicate(cx, *t, stack),
-            None => P::Or(vec![inhabited_predicate(cx, *t, stack), P::ConstIsZero(*n)]),
-        },
-        _ => P::True,
+        TyKind::Tuple(ts) => tys.list(*ts).iter().all(|&t| inhabited(cx, t, storage, generics)),
+        // (an array of unknown length may be empty)
+        TyKind::Array(t, n) => n.try_to_target_usize(tys).is_none_or(|n| n == 0) || inhabited(cx, *t, storage, generics),
+        _ => true,
     }
+}
+
+/// rustc's `InhabitedPredicate::GenericType`: a type whose answer waits for its normalization.
+fn is_generic(cx: &BorrowckInferCtxt<'_>, ty: TyId) -> bool {
+    match cx.tcx.tys.kind(ty) {
+        TyKind::Param(_) => true,
+        TyKind::Alias(_, a) => !matches!(a.kind, AliasTyKind::Opaque { .. }),
+        _ => false,
+    }
+}
+
+fn generic_inhabited(cx: &BorrowckInferCtxt<'_>, ty: TyId, generics: &mut Vec<TyId>) -> bool {
+    if generics.contains(&ty) { return true; }
+    let env = crate::tcx::TypingEnv { limit: cx.infcx.recursion_limit, mode: cx.typing_mode.get(), param_env: cx.param_env_id() };
+    let normalized = cx.tcx.try_normalize_erasing_regions(cx.prog, env, ty).unwrap_or(ty);
+    // still generic, itself or as the element of a nonempty array: nothing says it is uninhabited
+    let mut element = normalized;
+    while let TyKind::Array(t, n) = cx.tcx.tys.kind(element) {
+        if n.try_to_target_usize(&cx.tcx.tys).is_none_or(|n| n == 0) { return true; }
+        element = *t;
+    }
+    if is_generic(cx, element) { return true; }
+    generics.push(ty);
+    let result = inhabited(cx, element, &mut Vec::new(), generics);
+    generics.pop();
+    result
 }

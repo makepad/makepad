@@ -298,22 +298,43 @@ pub fn read_dir(header: &FileHeader, dir: &[u8], known_flags: u32, mut each: imp
     r.finish()
 }
 
-/// An object's optimisation tier, in rank order. Legacy tier bytes are not in this order; their
-/// readers map them explicitly (a legacy final O3 is `O3Baseline`, never `O3Pgo`).
+/// An object's optimisation tier, in rank order. Its stored byte ([`TierRank::to_u8`]) is not in
+/// this order. Legacy tier bytes are mapped by their readers (a legacy final O3 is `O3Baseline`,
+/// never `O3Pgo`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
 pub enum TierRank {
     /// Startup/baseline code: unoptimised, built before the first present.
-    InternalBase = 0,
-    O1 = 1,
-    O2 = 2,
+    InternalBase,
+    O1,
+    O2,
     /// Verified O3 built without a measured profile.
-    O3Baseline = 3,
+    O3Baseline,
+    /// Baseline O3 of a function whose time matters: it copies callees outside its loops too.
+    O3Full,
     /// O3 built from a measured profile.
-    O3Pgo = 4,
+    O3Pgo,
 }
 
 impl TierRank {
+    pub const ALL: [TierRank; 6] = [TierRank::InternalBase, TierRank::O1, TierRank::O2, TierRank::O3Baseline, TierRank::O3Full, TierRank::O3Pgo];
+
+    /// The stored byte of a tier never changes: `O3Full` came after `O3Pgo` had taken 4.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            TierRank::InternalBase => 0,
+            TierRank::O1 => 1,
+            TierRank::O2 => 2,
+            TierRank::O3Baseline => 3,
+            TierRank::O3Pgo => 4,
+            TierRank::O3Full => 5,
+        }
+    }
+
+    /// O3 without a profile, whatever it copies.
+    pub fn is_baseline_o3(self) -> bool {
+        matches!(self, TierRank::O3Baseline | TierRank::O3Full)
+    }
+
     pub fn from_u8(v: u8) -> Result<Self, WireError> {
         match v {
             0 => Ok(TierRank::InternalBase),
@@ -321,6 +342,7 @@ impl TierRank {
             2 => Ok(TierRank::O2),
             3 => Ok(TierRank::O3Baseline),
             4 => Ok(TierRank::O3Pgo),
+            5 => Ok(TierRank::O3Full),
             tag => Err(WireError::UnknownTag { field: "tier", tag: tag as u64 }),
         }
     }
@@ -389,7 +411,7 @@ impl TierVerdict {
                 flags |= bit;
             }
         }
-        w.put_u8(self.rank as u8)?;
+        w.put_u8(self.rank.to_u8())?;
         w.put_u8(self.mode as u8)?;
         w.put_u8(flags)?;
         w.put_u64(self.profile_gen)

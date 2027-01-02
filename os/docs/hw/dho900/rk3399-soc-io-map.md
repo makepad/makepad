@@ -1,8 +1,8 @@
 ---
 doc_id: dho900.rk3399-soc-io-map
 platform: dho900
-last_verified: 2026-12-20
-revision: 3
+last_verified: 2026-12-29
+revision: 7
 confidence: COMMUNITY-RE
 upstream_baseline: "MakepadOS b15883ea72, DHO924S board drivers"
 applies_to: "Rigol DHO924S with RK3399 and XC7Z015"
@@ -126,11 +126,67 @@ HDMI at 0xff940000 uses byte registers at four-byte spacing. Read HPD and EDID t
 
 [DT-VERIFIED] The HDMI DDC pins GPIO4_C0/C1 are shared with I2C3 (0xff130000). In GRF_GPIO4C_IOMUX (GRF +0xe028) function 3 routes them to the DW-HDMI DDC master and function 1 to I2C3; GPIO4_C2's PWM0 field at bits 5:4 must be preserved. The DDC master carries only register-style transfers (E-DDC/EDID), so DDC/CI is refused on it; DDC/CI would need the pins on I2C3. I2C5 (0xff140000) is on GPIO3_B2/B3, not on these pins.
 
-[UNKNOWN] The board's TMDS PHY settings. The PHY is I2C slave 0x69 behind the core's PHY I2C master: write the register to PHY_I2CM_ADDRESS, start operation 0x01 (read) and wait for done or error in IH_I2CMPHY_STAT0; the 16-bit value is PHY_I2CM_DATAI_1 (high byte) and PHY_I2CM_DATAI_0 (low byte). Until registers 0x05, 0x06, 0x09, 0x0e, 0x10, 0x13, 0x15 and 0x19 are read back from a running board at 74.25 and 148.5 MHz, the board table stays empty: a sink is detected and its EDID logged, and VOPB, VPLL and the PHY are left alone. The kernel logs the power, clock and routing state with those registers when HDMI detection starts. [HDMI bring-up](../../../kernel/src/arch/arm64/board/rk3399/dho900_display.rs)
+### HDMI transmitter bring-up
+
+Sources: RK3399 TRM part 1 (CRU, GRF), part 2 chapter 5 (HDMI) and part 3 chapter 3 (VOP); NXP application note AN4671, the public description of the driver-level registers of the same Synopsys PHY family. First measured on a DHO924S on 2026-12-24 with a monitor attached: HPD, EDID, VPLL at 148.5 MHz, VOPB frame starts and the PHY's I2C all work; the PHY's PLL did not lock with SVSRET at 0.
+
+[COMMUNITY-RE] Hot-plug detection. HPD is a pad of the TMDS PHY, not a GPIO, so it has no IOMUX. PHY_STAT0 bit 1 follows it only while the comparator is on (PHY_CONF0 bit 2, ENHPDRXSENSE). TRM 5.6.2 makes writing that bit the first step, before HPD is read. MC_PHYRSTZ is active high on this PHY generation and comes out of reset set, so the PHY is held in reset and its I2C slave does not answer. Idle state, at start, after an unplug and after a failed mode set: MC_PHYRSTZ = 0, PHY_CONF0 = 0x06 (ENHPDRXSENSE and SELDATAENPOL; PDDQ and TXPWRON clear). [VERIFIED-HW] A plugged monitor raises HPD and all four RX_SENSE bits (PHY_STAT0 = 0xf2) and answers DDC in this state.
+
+[COMMUNITY-RE] Mode set, TRM 5.6.5. The PHY's PLL multiplies the pixel clock, so VOPB runs on the new timing first. Then, in order:
+
+1. MC_PHYRSTZ = 1, PHY_CONF0 = 0x16 (idle plus PDDQ, SVSRET 0).
+2. Frame composer, video packetizer (VP_PR_CD = 0x40, VP_CONF = 0x46) and sampler (TX_INVID0 = 1, RGB 4:4:4 8-bit).
+3. PHY_CONF0 = 0x36 (SVSRET 1), and after 1 ms MC_PHYRSTZ = 0 and PHY_CONF0 = 0x26. The PHY's registers answer only out of reset and out of PDDQ.
+4. PHY registers through the PHY I2C master, slave 0x69: address, data high, data low, operation 0x10, then wait for done or error in IH_I2CMPHY_STAT0. Operation 0x01 reads a register back.
+5. Clear MC_LOCKONCLOCK, PHY_CONF0 = 0x2e (TXPWRON), then wait for PHY_STAT0 bit 0 (PLL lock), at most 20 ms. The i.MX 6 data sheet (HDMI module timing) gives the same PHY family 133 µs at 340 MHz to 3.35 ms at 13.5 MHz from TX_PWRON to TX_READY.
+6. MC_CLKDIS = 0x78 (pixel and TMDS clocks on), MC_SWRSTZ = 0xfd, and FC_VSYNCINWIDTH written again: the frame composer takes its settings over with a write after the TMDS clock is on.
+
+[PROVISIONAL] SVSRET. PHY_CONF0 bit 5 is the PHY's SVSRET signal, reset value 0. TRM 5.6.5 step 1 calls it SVSRET_MODEZ and sets it to 0, with PDDQ 1 and TX_PWRON 0, to power the PHY down. The Z suffix marks an active-low signal, as in fc_invidconf's DVI_modez, so 0 is taken as the retention mode and 1 as normal operation. The TRM never states when to set it to 1; raising it before reset ends, so that the PHY resets in normal operation, is this document's choice. The first live attempt left it 0 throughout: the PHY's registers and HPD worked and the PLL did not lock.
+
+PHY_TST0 (0x3001) bit 5, TESTCLR, resets to 0, and neither TRM step B nor D writes it. The TESTCLR pulse the TRM asks for elsewhere belongs to the MIPI D-PHY. PHY_TST0 is left alone.
+
+MC_LOCKONCLOCK (0x4006) bits: 6 pixel clock, 5 TMDS clock, 4 pixel repetition clock, 3 I2S, 2 SPDIF, 0 CEC. Each is set when the clock is seen and stays set until 1 is written to it, so a value read without clearing first says nothing about the present. The 0x4d of the first live attempt is pixel, I2S, SPDIF and CEC; it already read 0x4d before VOPB was programmed. The TMDS clock comes from the PHY's PLL, so bit 5 stays 0 until that runs.
+
+FC_INVIDCONF bit 3 is 0, DVI mode: RGB pixels without data islands. HDMI mode would owe the sink an AVI InfoFrame.
+
+[COMMUNITY-RE] TMDS PHY PLL settings: TRM table 5-6, rows with 8-bit colour and no pixel repetition. The table prints each register bit by bit. CPCE_CTRL (0x06) is prep_div [14:13], tmdsmhl_cntrl [12:11], opmode [10:9], fbdiv2_cntrl [8:6], fbdiv1_cntrl [5:4], ref_cntrl [3:2] and n_cntrl [1:0]. CURRCTRL (0x10) is prop_cntrl [5:3] and int_cntrl [2:0]. GMPCTRL (0x15) is gmp_cntrl [1:0]. The HDMI 1.4 rows fall in four bands:
+
+| Pixel clock rows | fbdiv2 / fbdiv1 / n | CPCE_CTRL | prop / int | CURRCTRL | GMPCTRL |
+|---|---|---|---|---|---|
+| 25.175–44.9 MHz | 2 / 3 / 3 | 0x00b3 | 3 / 0 | 0x0018 | 0 |
+| 49.5–90 MHz | 1 / 3 / 2 | 0x0072 | 5 / 0 | 0x0028 | 1 |
+| 94.5–182.75 MHz | 1 / 1 / 1 | 0x0051 | 7 / 0 | 0x0038 | 2 |
+| 185.625–340 MHz | 1 / 0 / 0 | 0x0040 | 7 / 0 | 0x0038 | 3 |
+
+74.25 MHz is in the second band, 148.5 MHz in the third and 297 MHz in the fourth. [PROVISIONAL] A clock between two bands takes the upper band. A clock under 25 MHz, the TMDS minimum, is refused, as it needs pixel repetition.
+
+[PROVISIONAL] TMDS PHY driver settings. The RK3399 TRM does not describe these registers. The fields and formulas are AN4671's, the 0.5 V swing is the middle of its 0.4–0.6 V range, and the board is taken to have 50 ohm lines. The values are calculated, not measured on this board.
+
+- TXTERM (0x19) bits 2:0, n: source termination R = 50 / (1 − n / 8) ohm for n = 0–6; 7 is open.
+- VLEVCTRL (0x0e): data level [9:5], clock level [4:0]. The level follows the line's low voltage V_LO. AN4671 table 8 pairs 2.800 V with level 19 and 2.675 V with level 10.
+- CKSYMTXCTRL (0x09): override 15, tx_symon 3, tx_traon 2, tx_trbon 1, ck_symon 0. No pre-emphasis is 0x8009.
+- Without pre-emphasis V_LO = 3.3 − V_swing − V_swing × 50 / (2 R), and V_HI = V_LO + V_swing.
+
+| Pixel clock | Source termination | V_HI / V_LO | TXTERM | VLEVCTRL | CKSYMTXCTRL |
+|---|---|---|---|---|---|
+| up to 165 MHz | open | 3.300 / 2.800 V | 7 | 19 × 33 = 0x0273 | 0x8009 |
+| above 165 MHz | 100 ohm | 3.175 / 2.675 V | 4 | 10 × 33 = 0x014a | 0x8009 |
+
+Up to 165 MHz HDMI asks for a high level at the 3.3 V supply and a low level of 2.7–2.9 V, hence the open termination. CKCALCTRL (0x05) and PLLPHBYCTRL (0x13) are described in neither source: they keep their reset values (both read 0x0000 on a DHO924S) and are only logged. If a sink shows no picture although the PHY locks, these driver settings are the first suspect.
+
+[PROVISIONAL] VOPB output mode. DSP_CTRL0 [3:0] = 0 packs 24-bit RGB into bits 23:0 of the 30-bit output bus; 15 gives each colour ten bits in a lane of its own (TRM part 3, figure 3-15). VOPB feeds HDMI up to 10 bits a colour, so the transmitter's lanes are taken to be the ten-bit ones, and HDMI uses 15. Swapped or banded colours on a stable picture would point here. The window format 0 is ARGB8888, the byte order the GPU writes.
+
+[COMMUNITY-RE] CRU_SOFTRST_CON16 bit 4 resets the HDMI controller and bit 5 the HDCP block. Both must read 0 before any HDMI register access.
+
+When the PLL does not lock, the kernel logs three `[hdmi] no lock` lines: the controller's PHY and clock state taken while the PHY was still powered, PHY registers 0x00–0x1f, and the pixel clock's path (VPLL, CLKSEL_CON49, CLKGATE_CON10, GRF_SOC_CON20, VOPB).
+
+The kernel logs `[hdmi]` lines when detection starts and at each attach, failure, mode request and unplug: HPD, PHY lock, the reset and power bits, the VPLL rate reached and the PHY registers read back. [HDMI bring-up](../../../kernel/src/arch/arm64/board/rk3399/dho900_display.rs)
 
 Mali-T860 MP4 at 0xff9a0000 reports product 0x0860. Reset, wait for reset-complete, power L2 then tiler/shaders selected by PRESENT masks, and wait for READY before enabling work.
 
 DWC3 at 0xfe800000 is OTG, 0xfe900000 hosts the front USB-A port. Read GSNPSID, reset core and PHY interfaces, configure UTMI+ 16-bit and PIPE, then GCTL port capability [13:12] = 1. Discover xHCI capability length, halt/reset it, wait for CNR clear and power ports. Acknowledge only observed change bits in PORTSC.
+
+The device tree of a DHO924S asks for these settings on both controllers: GUSB2PHYCFG bit 30 clear (the USB 2 PHY gives the core no free-running clock), GUSB3PIPECTL bit 18 clear (no delayed PIPE power change), GUCTL1 bits 16 and 17 set (no park mode at high and SuperSpeed) and GUCTL1 bit 28 set (no line-state check between transmitted packets). [VERIFIED-HW] With a high-speed device on the front port, commands and a port reset complete with these settings and also with bit 30 set. The controller answers a command within 1 to 3 us of its doorbell, so a driver's first look at the event ring often meets the event half written: read the TRB's control word before the rest.
 
 ## Register and field index
 
@@ -655,6 +711,8 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | INTR_FS | 0x1 |
 | INTR_LINE_FLAG | 0x8 |
 | INTR_BUS_ERROR | 0x20 |
+| OUT_MODE_P888 | 0x0 |
+| OUT_MODE_RGB_AAA | 0xf |
 | POL_HSYNC_POS | 0x1 |
 | POL_VSYNC_POS | 0x2 |
 
@@ -758,6 +816,7 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | REVISION_ID | 0x1 |
 | PRODUCT_ID0 | 0x2 |
 | PRODUCT_ID1 | 0x3 |
+| CONFIG2_ID | 0x6 |
 | IH_PHY_STAT0 | 0x104 |
 | IH_I2CM_STAT0 | 0x105 |
 | IH_I2CMPHY_STAT0 | 0x108 |
@@ -807,6 +866,7 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | MC_SWRSTZ | 0x4002 |
 | MC_FLOWCTRL | 0x4004 |
 | MC_PHYRSTZ | 0x4005 |
+| MC_LOCKONCLOCK | 0x4006 |
 | MC_HEACPHY_RST | 0x4007 |
 | I2CM_SLAVE | 0x7e00 |
 | I2CM_ADDRESS | 0x7e01 |
@@ -828,9 +888,13 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | CONF0_TXPWRON | 0x8 |
 | CONF0_ENHPDRXSENSE | 0x4 |
 | CONF0_PDDQ | 0x10 |
+| CONF0_SVSRET | 0x20 |
 | CONF0_SELDATAENPOL | 0x2 |
-| PHY_TST0_TESTCLR | 0x20 |
+| CONF0_IDLE | 0x6 |
+| PHY_RESET | 0x1 |
 | CLKDIS_VIDEO_ONLY | 0x78 |
+| CLOCK_PIXEL | 0x40 |
+| CLOCK_TMDS | 0x20 |
 | DDC_ADDR | 0x50 |
 | DDC_SEGMENT_ADDR | 0x30 |
 | PHY_I2C_ADDR | 0x69 |
@@ -936,6 +1000,7 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | CFG_FES | 0x4000 |
 | CFG_PS | 0x8000 |
 | FILTER_PR | 0x1 |
+| FILTER_PM (pass all multicast) | 0x10 |
 | MII_BUSY | 0x1 |
 | MII_WRITE | 0x2 |
 | ADDR_AE | 0x80000000 |
@@ -999,6 +1064,7 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | GSBUSCFG0 | 0xc100 |
 | GCTL | 0xc110 |
 | GSTS | 0xc118 |
+| GUCTL1 | 0xc11c |
 | GSNPSID | 0xc120 |
 | GUSB2PHYCFG | 0xc200 |
 | GUSB3PIPECTL | 0xc2c0 |
@@ -1013,9 +1079,14 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | GUSB2_ENBLSLPM | 0x100 |
 | GUSB2_USBTRDTIM_MASK | 0x3c00 |
 | GUSB2_USBTRDTIM_16 | 0x1400 |
+| GUSB2_U2_FREECLK_EXISTS | 0x40000000 |
 | GUSB2_PHYSOFTRST | 0x80000000 |
 | GUSB3_SUSPHY | 0x20000 |
+| GUSB3_DELAYP1P2P3 | 0x40000 |
 | GUSB3_PHYSOFTRST | 0x80000000 |
+| GUCTL1_PARKMODE_DISABLE_HS | 0x10000 |
+| GUCTL1_PARKMODE_DISABLE_SS | 0x20000 |
+| GUCTL1_TX_IPGAP_LINECHECK_DIS | 0x10000000 |
 | SNPSID_USB3 | 0x5533 |
 | CAPLENGTH | 0x0 |
 | HCSPARAMS1 | 0x4 |
@@ -1126,3 +1197,7 @@ The TSADC conversion below pairs a decimal sensor code with degrees Celsius. Int
 - 2026-12-06 · r1 · Distilled host, thermal, DMA, storage and display contracts from the clean-room drivers.
 - 2026-12-07 · r2 · Fixed the swapped VOPB/VOPL bases; added HDMI power domain PD_HDCP, its clock gates and VOPB resets, the DDC pin sharing with I2C3, and the TMDS PHY read-back.
 - 2026-12-20 · r3 · Added Stage-A hardware entropy specification for ARM SMCCC TRNG (DEN0098) and RK3399 Crypto v1 TRNG (`crypto0`/`crypto1` bases, CRU clock gates/resets, TRNG registers, and health-check contract).
+- 2026-12-24 · r4 · Added the GMAC frame filter's pass-all-multicast bit (FILTER_PM), which mDNS reception needs.
+- 2026-12-24 · r5 · Replaced the unknown TMDS PHY settings with their derivation from the TRM and AN4671; added HPD detection, the mode-set order, VOPB's HDMI output mode and the HDMI resets.
+- 2026-12-24 · r6 · Set SVSRET while the PHY is powered; corrected the MC_LOCKONCLOCK bits; added the first live HDMI readings and the PHY's power-up time.
+- 2026-12-29 · r7 · Added the DWC3 settings the device tree asks for (GUSB2PHYCFG bit 30, GUSB3PIPECTL bit 18, GUCTL1), from the first device on the front port.

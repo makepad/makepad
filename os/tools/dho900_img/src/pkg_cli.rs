@@ -9,17 +9,16 @@
 //!
 //! A release never carries a scope's OTA maintenance key: `pack` refuses a recovery image whose
 //! device tree has one, and an Ethernet install personalises the recovery for one scope with the
-//! key (required) and, optionally, the address MakepadOS answers at.
+//! key and the address MakepadOS answers at, both optional: a scope without a key makes its own.
 //!
 //! `boot-select` switches an installed scope's next boot between MakepadOS and the stock
 //! firmware without reinstalling: over ADB while the stock firmware runs, or, from a running
 //! MakepadOS back to stock, as a signed OTA `reboot-stock`.
 
 use crate::flags::{adb_addr, Flags};
-use crate::{adb_tcp, bootimg, image, install, lz4_pack, recovery, store_img, usb_make, Result};
+use crate::{adb_tcp, bootimg, image, install, ota_key::{self, Provisioned}, recovery, store_img, usb_make, wifi_fw, Result};
 use dho900_pkg::ed25519::SigningKey;
 use crate::store_img::CacheSeed;
-use dho900_pkg::jit_cache::JitCache;
 use makepad_os_core::jit_manifest::ReleaseQualification;
 use dho900_pkg::pkg::{self, names, Compression, Input, Release, VerifiedFile};
 use dho900_pkg::{entries, hex, hex_key32, load_key32};
@@ -30,6 +29,10 @@ use std::time::Duration;
 
 pub const PUBKEY_ENV: &str = "MAKEPAD_DHO900_PUBKEY";
 pub const OTA_KEY_ENV: &str = "MAKEPAD_OTA_KEY";
+/// What a provisioning command says when it was given no key.
+pub const UNSET_NOTE: &str = "no --ota-key set: the scope will generate its own 6-word key on first boot (view/rotate in System -> Remote)";
+/// The variables that hold the operator's OTA key, the first set one counting.
+pub const OTA_KEY_ENVS: [&str; 2] = [OTA_KEY_ENV, "MKP_OTA_KEY"];
 
 fn read(path: &str) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
@@ -93,24 +96,13 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn qualifications(f: &Flags<'_>) -> Result<Vec<ReleaseQualification>> {
     let Some(path) = f.get("--qualification") else { return Ok(Vec::new()) };
-    let bytes = read(path)?;
-    if bytes.is_empty() || bytes.len() % ReleaseQualification::LEN != 0 {
-        return Err(format!("{path}: expected whole MKPREL02 records"));
-    }
-    bytes.chunks_exact(ReleaseQualification::LEN)
-        .map(|r| ReleaseQualification::decode(r).map_err(|e| format!("{path}: {e}"))).collect()
+    entries::qualifications(&read(path)?).map_err(|e| format!("{path}: {e}"))
 }
 
 #[cfg(unix)]
 fn random_seed() -> Result<[u8; 32]> {
-    use std::io::Read;
     let mut seed = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut seed))
-        .map_err(|e| format!("keygen needs the system random source /dev/urandom: {e}"))?;
-    if seed == [0; 32] {
-        return Err("the system random source returned zeros".into());
-    }
+    ota_key::system_random(&mut seed).map_err(|e| format!("keygen: {e}"))?;
     Ok(seed)
 }
 
@@ -159,13 +151,21 @@ fn public_key(f: &Flags<'_>) -> Result<Option<[u8; 32]>> {
     }
 }
 
-/// `--ota-key`, else `MAKEPAD_OTA_KEY`: 64 hex digits. The value never appears in errors.
-fn ota_key(f: &Flags<'_>) -> Result<Option<String>> {
-    let key = f.get("--ota-key").map(str::to_owned).or_else(|| std::env::var(OTA_KEY_ENV).ok());
-    match key {
-        Some(k) if makepad_os_core::arm64::parse_ota_key(&k).is_none() => Err("the OTA key must be exactly 64 hexadecimal digits".into()),
-        k => Ok(k),
-    }
+/// The key a scope is set up with: `--ota-key` (`random` makes one), else the environment's.
+pub fn given_key(f: &Flags<'_>) -> Result<Option<Provisioned>> {
+    let given = f.get("--ota-key").map(Into::into).or_else(|| ota_key::from_env(OTA_KEY_ENVS));
+    given.map(|given| Provisioned::take(&given)).transpose()
+}
+
+/// The canonical text of `key`, on its way to a scope: new words are shown, unless this is a
+/// `dry` run. Without a key, says what the scope does then.
+pub fn provisioning_key(key: Option<Provisioned>, dry: bool, out: &mut impl Write) -> Result<Option<String>> {
+    let Some(key) = key else {
+        say(out, format_args!("{UNSET_NOTE}"))?;
+        return Ok(None);
+    };
+    if !dry { key.announce(out)?; }
+    Ok(Some(key.text.as_str().to_owned()))
 }
 
 fn created_unix() -> u64 {
@@ -202,7 +202,7 @@ pub fn pack(args: &[String], out: &mut impl Write) -> Result<()> {
             "--commercial-pack", "--notes", "--min-recovery", "--hotload-doc", "--jit-cache", "--warm-store", "--qualification",
             "--web-client",
         ],
-        &["--pool-v2", "--strict"],
+        &["--pool", "--strict"],
     )?;
     let out_path = PathBuf::from(f.require("--out")?);
     let key = load_secret(f.require("--sign-key")?)?;
@@ -249,40 +249,35 @@ pub fn pack(args: &[String], out: &mut impl Write) -> Result<()> {
         inputs.push(entry(names::WEB_CLIENTS, clients, Compression::None));
     }
     let strict = f.get("--strict").is_some();
-    let v2 = strict || f.get("--pool-v2").is_some();
-    if f.get("--qualification").is_some() && (!v2 || f.get("--warm-store").is_none()) {
-        return Err("--qualification requires --warm-store --pool-v2".into());
-    }
-    let pool = if let Some(path) = f.get("--warm-store") {
+    let pooled = strict || f.get("--pool").is_some();
+    let receipts = qualifications(&f)?;
+    let seed = if let Some(path) = f.get("--warm-store") {
         if f.get("--jit-cache").is_some() { return Err("use only one of --warm-store and --jit-cache".into()); }
-        if v2 {
-            Some(store_img::export_pool(Path::new(path), &qualifications(&f)?, Some(&inputs))?)
+        let store = Path::new(path);
+        Some(if pooled {
+            CacheSeed::Pool(store_img::export_pool(store, &receipts, Some(&inputs)).map_err(|e| format!("--warm-store {path}: {e}"))?)
         } else {
-            let cache = store_img::release_cache(Path::new(path), &inputs).map_err(|e| format!("--warm-store {path}: {e}"))?;
-            say(out, format_args!("Warm JIT cache {path}: {} /cache keys, {} bytes", cache.len(), cache.value_bytes()))?;
-            inputs.push(entry(names::JIT_CACHE, lz4_pack::compress_mkplz4_verified(cache.table())?, Compression::Lz4));
-            None
-        }
+            CacheSeed::CodeDb(store_img::export_codedb(store, Some(&inputs)).map_err(|e| format!("--warm-store {path}: {e}"))?)
+        })
     } else if let Some(path) = f.get("--jit-cache") {
-        let data = read(path)?;
-        if v2 || data.starts_with(&dho900_pkg::jit_cache::V2_MAGIC) {
-            Some(entries::PoolArchive::open(data, strict).map_err(|e| format!("--jit-cache {path}: {e}"))?)
-        } else {
-            let cache = JitCache::unpack(&data).map_err(|e| format!("--jit-cache {path}: {e}"))?;
-            CacheSeed::check_table(&cache).map_err(|e| format!("--jit-cache {path}: {e}"))?;
-            say(out, format_args!("Warm JIT cache {path}: {} /cache keys, {} bytes", cache.len(), cache.value_bytes()))?;
-            inputs.push(entry(names::JIT_CACHE, data, Compression::Lz4));
-            None
-        }
-    } else if v2 {
-        return Err("pool release requires --jit-cache or --warm-store".into());
+        Some(CacheSeed::decode(read(path)?, &receipts, strict).map_err(|e| format!("--jit-cache {path}: {e}"))?)
     } else { None };
-    if let Some(pool) = pool {
-        let data = |name| inputs.iter().find(|i| i.name == name).map(|i| i.data.as_slice());
-        store_img::check_pool_inputs(&pool, data(names::JIT_ELF).ok_or("missing JIT")?, data(names::STD_BUNDLE).ok_or("missing std")?,
-            data(names::GIT_PACK).ok_or("missing git pack")?, data(names::COMMERCIAL_PACK))?;
-        say(out, format_args!("Verified {}", pool.summary()))?;
-        inputs.push(entry(names::JIT_CACHE, pool.into_bytes(), Compression::None));
+    match seed {
+        Some(CacheSeed::Pool(pool)) => {
+            let data = |name| inputs.iter().find(|i| i.name == name).map(|i| i.data.as_slice());
+            pool.check_inputs(data(names::JIT_ELF).ok_or("missing JIT")?, data(names::STD_BUNDLE).ok_or("missing std")?,
+                data(names::GIT_PACK).ok_or("missing git pack")?, data(names::COMMERCIAL_PACK))?;
+            say(out, format_args!("Verified {}", pool.summary()))?;
+            inputs.push(entry(names::JIT_CACHE, pool.into_bytes(), Compression::None));
+            if let Some(path) = f.get("--qualification") { inputs.push(entry(names::QUALIFICATION, read(path)?, Compression::None)); }
+        }
+        _ if pooled => return Err("--pool and --strict require an MKPPOOL3 archive from --jit-cache or --warm-store".into()),
+        _ if !receipts.is_empty() => return Err("--qualification requires an MKPPOOL3 archive".into()),
+        Some(CacheSeed::CodeDb(db)) => {
+            say(out, format_args!("Warm JIT cache: {} /cache keys, {} bytes", db.len(), db.value_bytes()))?;
+            inputs.push(entry(names::JIT_CACHE, db.bytes().to_vec(), Compression::None));
+        }
+        None => {}
     }
     let bytes = pkg::pack(&release, &inputs, &key)?;
     publish(&out_path, &bytes)?;
@@ -314,21 +309,12 @@ fn print_manifest(out: &mut impl Write, m: &pkg::Manifest) -> Result<()> {
     Ok(())
 }
 
-fn verified_pool(v: &VerifiedFile, strict: bool) -> Result<Option<entries::PoolArchive>> {
-    if !v.manifest().entry(names::JIT_CACHE).is_some_and(|e| e.compression == Compression::None) {
-        return if strict { Err("strict release requires MKPJCP02".into()) } else { Ok(None) };
-    }
-    let inputs = checked_usb_inputs(v, 0, None, strict)?;
-    let Some(CacheSeed::Pool(pool)) = inputs.jit_cache else { return Err("expected a raw MKPJCP02 cache".into()) };
-    Ok(Some(pool))
-}
-
 pub fn verify_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
     let (path, rest) = args.split_first().ok_or("verify-pkg <file.mkp-dho900> --pubkey HEX|PATH [--extract DIR]")?;
     let f = Flags::parse(rest, &["--pubkey", "--extract"], &["--strict"])?;
     let public = public_key(&f)?.ok_or(format!("verify-pkg needs --pubkey HEX|PATH (or {PUBKEY_ENV})"))?;
     let v = pkg::verify_file(Path::new(path), &public)?;
-    if let Some(pool) = verified_pool(&v, f.get("--strict").is_some())? {
+    if let Some(pool) = entries::verified_pool(&v, f.get("--strict").is_some())? {
         say(out, format_args!("Verified {}", pool.summary()))?;
     }
     print_manifest(out, v.manifest())?;
@@ -353,7 +339,7 @@ pub fn inspect_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
     match public_key(&f)? {
         Some(public) => {
             let v = pkg::verify_file(Path::new(path), &public)?;
-            if let Some(pool) = verified_pool(&v, false)? {
+            if let Some(pool) = entries::verified_pool(&v, false)? {
                 say(out, format_args!("Verified {}", pool.summary()))?;
             }
             print_manifest(out, v.manifest())?;
@@ -375,21 +361,19 @@ pub fn inspect_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
 }
 
 /// `export-jit-cache --store IMAGE --out FILE`: the warm JIT cache of a store image (an internal
-/// `makepad_store.img` or a `usb-make` stick image) as a `jit-cache.pack` for `pack --jit-cache`.
+/// `makepad_store.img` or a `usb-make` stick image) for `pack --jit-cache`.
 pub fn export_jit_cache(args: &[String], out: &mut impl Write) -> Result<()> {
-    let f = Flags::parse(args, &["--store", "--out", "--qualification"], &["--pool-v2"])?;
+    let f = Flags::parse(args, &["--store", "--out", "--qualification"], &["--pool"])?;
     let (store, out_path) = (f.require("--store")?, PathBuf::from(f.require("--out")?));
-    if f.get("--pool-v2").is_some() {
+    if f.get("--pool").is_some() {
         let pool = store_img::export_pool(Path::new(store), &qualifications(&f)?, None)?;
         publish(&out_path, pool.bytes())?;
         return say(out, format_args!("Wrote {} from {store}: {}", out_path.display(), pool.summary()));
     }
-    if f.get("--qualification").is_some() { return Err("--qualification requires --pool-v2".into()); }
-    let table = store_img::export_warm_cache(Path::new(store))?;
-    let cache = JitCache::decode(table)?;
-    let packed = lz4_pack::compress_mkplz4_verified(cache.table())?;
-    publish(&out_path, &packed)?;
-    say(out, format_args!("Wrote {} ({} bytes): {} /cache keys, {} bytes from {store}", out_path.display(), packed.len(), cache.len(), cache.value_bytes()))
+    if f.get("--qualification").is_some() { return Err("--qualification requires --pool".into()); }
+    let db = store_img::export_codedb(Path::new(store), None)?;
+    publish(&out_path, db.bytes())?;
+    say(out, format_args!("Wrote {}: {} /cache keys, {} bytes from {store}", out_path.display(), db.len(), db.value_bytes()))
 }
 
 /// `export-cohort --store IMAGE [--out DIR]`: the startup cohorts a reference boot recorded, into
@@ -432,12 +416,13 @@ fn checked_usb_inputs(v: &VerifiedFile, store_mib: u64, ota_key: Option<String>,
     let std_bundle = need(v, names::STD_BUNDLE, why)?;
     let git_pack = need(v, names::GIT_PACK, why)?;
     let commercial_pack = optional(v, names::COMMERCIAL_PACK)?;
-    let jit_cache = v.read_entry(names::JIT_CACHE)?.map(|bytes| CacheSeed::decode(bytes, strict))
+    let receipts = entries::verified_receipts(v)?;
+    let jit_cache = v.read_entry(names::JIT_CACHE)?.map(|bytes| CacheSeed::decode(bytes, &receipts, strict))
         .transpose().map_err(|e| format!("{}: {e}", names::JIT_CACHE))?;
     if let Some(CacheSeed::Pool(pool)) = &jit_cache {
-        store_img::check_pool_inputs(pool, &jit_elf, &std_bundle, &git_pack, commercial_pack.as_deref())?;
-    } else if strict || v.manifest().entry(names::JIT_CACHE).is_some_and(|e| e.compression == Compression::None) {
-        return Err("expected a raw MKPJCP02 cache".into());
+        pool.check_inputs(&jit_elf, &std_bundle, &git_pack, commercial_pack.as_deref())?;
+    } else if strict {
+        return Err("strict release requires an MKPPOOL3 archive".into());
     }
     Ok(usb_make::UsbInputs {
         store_mib, jit_elf, std_bundle, git_pack, commercial_pack,
@@ -445,20 +430,23 @@ fn checked_usb_inputs(v: &VerifiedFile, store_mib: u64, ota_key: Option<String>,
         ota_key,
         compress_jit: true,
         jit_cache,
+        slabs: None,
         web_clients: optional(v, names::WEB_CLIENTS)?,
+        wifi_fw: None,
     })
 }
 
 /// A store's inputs, `store_mib` MiB or (`None`) 2048 MiB or what the package needs, whichever
 /// is larger. A stick and an Ethernet install's internal store are filled alike, `ota_key` included.
-fn sized_store_inputs(v: &VerifiedFile, store_mib: Option<u64>, ota_key: Option<String>, strict: bool) -> Result<usb_make::UsbInputs> {
+fn sized_store_inputs(v: &VerifiedFile, store_mib: Option<u64>, ota_key: Option<String>, strict: bool, wifi_fw: Option<wifi_fw::WifiFirmware>) -> Result<usb_make::UsbInputs> {
     let mut inputs = checked_usb_inputs(v, 0, ota_key, strict)?;
+    inputs.wifi_fw = wifi_fw;
     inputs.store_mib = store_mib.unwrap_or_else(|| inputs.min_store_mib().max(2048));
     Ok(inputs)
 }
 
 /// The recovery image an Ethernet install flashes: the package's, personalised for this scope
-/// with its OTA key (required) and, when given, the address MakepadOS answers at.
+/// with its OTA key and the address MakepadOS answers at, where given.
 pub fn network_recovery(v: &VerifiedFile, network: recovery::NetworkOptions<'_>) -> Result<Vec<u8>> {
     let img = need(v, names::RECOVERY, "it cannot install over Ethernet")?;
     let img = recovery::rekey(&img, network)?;
@@ -501,7 +489,7 @@ pub enum BootSelectPlan {
 }
 
 /// `boot-select`'s flags to a plan, refusing what cannot run before any network I/O.
-/// `ota_key` is `MAKEPAD_OTA_KEY`: the live OTA path needs it.
+/// `ota_key` is the environment's: the live OTA path needs it.
 pub fn plan_boot_select(args: &[String], ota_key: Option<&str>) -> Result<BootSelectPlan> {
     let f = Flags::parse(args, &["--ip", "--port", "--target", "--from"], &["--dry-run"])?;
     let ip = f.require("--ip")?;
@@ -517,9 +505,9 @@ pub fn plan_boot_select(args: &[String], ota_key: Option<&str>) -> Result<BootSe
                 return Err("--port is the stock firmware's ADB port: it does not apply with --from makepados".into());
             }
             ip.parse::<std::net::Ipv4Addr>().map_err(|_| format!("invalid IPv4 address {ip:?}"))?;
-            if !dry_run && !ota_key.is_some_and(|k| makepad_os_core::arm64::parse_ota_key(k).is_some()) {
+            if !dry_run && !ota_key.is_some_and(makepad_os_core::ota_phrase::is_valid_ota_key_text) {
                 return Err(format!(
-                    "switching a running MakepadOS to stock is a signed OTA request: set {OTA_KEY_ENV} to this scope's 64 hex digit key"
+                    "switching a running MakepadOS to stock is a signed OTA request: set {OTA_KEY_ENV} to this scope's key, {}", ota_key::EXPECTED
                 ));
             }
             Ok(BootSelectPlan::Ota { ip: ip.to_string(), dry_run })
@@ -530,7 +518,7 @@ pub fn plan_boot_select(args: &[String], ota_key: Option<&str>) -> Result<BootSe
 
 /// `dho900-img boot-select`: switch an installed scope between MakepadOS and the stock firmware.
 pub fn boot_select(args: &[String], out: &mut impl Write) -> Result<()> {
-    match plan_boot_select(args, std::env::var(OTA_KEY_ENV).ok().as_deref())? {
+    match plan_boot_select(args, ota_key::from_env(OTA_KEY_ENVS).as_deref().and_then(|k| k.to_str()))? {
         BootSelectPlan::Adb { addr, target, dry_run } => {
             let mut adb = adb_tcp::AdbClient::connect(addr, Duration::from_secs(60)).map_err(|e| e.to_string())?;
             let s = install::run_boot_select(&mut adb, target, dry_run).map_err(|e| e.to_string())?;
@@ -571,9 +559,9 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
         args,
         &[
             "--pkg", "--pubkey", "--manifest-sha256", "--usb-out", "--size-mib", "--ip", "--port", "--backup-dir", "--ota-key",
-            "--max-strikes", "--internal-store-mib", "--net-ip", "--net-gw", "--net-mac",
+            "--max-strikes", "--internal-store-mib", "--net-ip", "--net-gw", "--net-mac", "--wifi-fw-dir",
         ],
-        &["--dry-run", "--strict"],
+        &["--dry-run", "--strict", "--fetch-wifi-fw"],
     )?;
     let strict = f.get("--strict").is_some();
     let dry = f.get("--dry-run").is_some();
@@ -591,16 +579,16 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
             }
             Err(ip)
         }
-        _ => return Err("choose exactly one target: --usb-out IMAGE or --ip IP --backup-dir DIR --ota-key HEX".into()),
+        _ => return Err("choose exactly one target: --usb-out IMAGE or --ip IP --backup-dir DIR".into()),
     };
     // Everything that can be refused offline is refused before the package is even read.
-    let ota_key = ota_key(&f)?;
+    let ota_key = given_key(&f)?;
     let public = public_key(&f)?.ok_or(format!("install-pkg needs --pubkey HEX|PATH (or {PUBKEY_ENV})"))?;
     let reviewed = match f.get("--manifest-sha256") {
         Some(h) => Some(hex_key32(h).ok_or("--manifest-sha256 must be 64 hex digits")?),
         None => None,
     };
-    let net = recovery::NetworkOptions { ip: f.get("--net-ip"), gw: f.get("--net-gw"), mac: f.get("--net-mac"), ota_key: ota_key.as_deref() };
+    let net = recovery::NetworkOptions { ip: f.get("--net-ip"), gw: f.get("--net-gw"), mac: f.get("--net-mac"), ota_key: None };
     // The internal store: `auto` sizes it as a stick's store, else 0 (none) or a fixed size.
     let internal_store = match f.get("--internal-store-mib") {
         Some("auto") => None,
@@ -610,12 +598,11 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
         Err(ip) => Some((adb_addr(ip, f.get("--port"))?, PathBuf::from(f.require("--backup-dir")?), f.max_strikes()?, internal_store)),
         Ok(_) => None,
     };
+    let wifi_fw = wifi_fw::Source::from_flags(&f)?;
+    if wifi_fw.is_some() && matches!(network, Some((_, _, _, Some(0)))) {
+        return Err("the Wi-Fi firmware goes into a store: add --internal-store-mib auto, or put it on an installed scope with ota put-wifi-fw".into());
+    }
     if network.is_some() {
-        if ota_key.is_none() {
-            return Err(format!(
-                "an Ethernet install needs this scope's OTA key: --ota-key or {OTA_KEY_ENV} (64 hex digits, one per scope, kept private)"
-            ));
-        }
         recovery::check_network(&net).map_err(|e| format!("--net-ip/--net-gw/--net-mac: {e}"))?;
     }
     // The stick store: --size-mib, else 2048 MiB or what a large warm JIT cache needs.
@@ -639,20 +626,25 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
         hex(&public),
         hex(&v.manifest_sha256())
     ))?;
+    if let Ok(dest) = target {
+        if std::fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file()) {
+            return Err(format!(
+                "{dest} is not a regular file: write the image to a file, then copy it to the stick with a disk-imaging tool"
+            ));
+        }
+    }
+    let wifi_fw = wifi_fw.map(|source| source.load(out)).transpose()?;
+    let ota_key = provisioning_key(ota_key, dry, out)?;
+    let net = recovery::NetworkOptions { ota_key: ota_key.as_deref(), ..net };
     match (target, network) {
         (Ok(dest), _) => {
-            if std::fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file()) {
-                return Err(format!(
-                    "{dest} is not a regular file: write the image to a file, then copy it to the stick with a disk-imaging tool"
-                ));
-            }
-            let inputs = sized_store_inputs(&v, store_mib, ota_key, strict)?;
+            let inputs = sized_store_inputs(&v, store_mib, ota_key, strict, wifi_fw)?;
             let store_mib = inputs.store_mib;
             let key_note = if inputs.ota_key.is_some() { "set (the image is written 0600)" } else { "not set" };
             if dry {
                 inputs.disk_len()?;
                 return say(out, format_args!(
-                    "Dry run: would write a USB image to {dest} ({store_mib} MiB store) with makepad-jit.elf {} B, std-bundle {} B, makepad.pack {} B{}{}{}{}, OTA key {key_note}. Nothing written.",
+                    "Dry run: would write a USB image to {dest} ({store_mib} MiB store) with makepad-jit.elf {} B, std-bundle {} B, makepad.pack {} B{}{}{}{}{}, OTA key {key_note}. Nothing written.",
                     inputs.jit_elf.len(),
                     inputs.std_bundle.len(),
                     inputs.git_pack.len(),
@@ -660,6 +652,7 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
                     inputs.kernel.as_ref().map_or(String::new(), |k| format!(", stage2-kernel.img {} B", k.len())),
                     inputs.jit_cache.as_ref().map_or(String::new(), |c| format!(", warm JIT cache ({})", c.summary())),
                     inputs.web_clients.as_ref().map_or(String::new(), |w| format!(", web clients {} B", w.len())),
+                    inputs.wifi_fw.as_ref().map_or(String::new(), |w| format!(", Wi-Fi firmware {} B", w.len())),
                 ));
             }
             if let Some(CacheSeed::Pool(pool)) = &inputs.jit_cache {
@@ -672,17 +665,23 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
             let recovery_img = network_recovery(&v, net)?;
             let (internal_store_mib, internal_store_seed) = match internal_store {
                 Some(0) => {
-                    if let Some(pool) = verified_pool(&v, strict)? {
+                    if let Some(pool) = entries::verified_pool(&v, strict)? {
                         say(out, format_args!("Recovery only. {} will not be seeded.", pool.summary()))?;
                     }
+                    say(out, format_args!("{}", if ota_key.is_some() {
+                        "A MakepadOS store already on the scope keeps its own /etc/ota.key, which counts before this key."
+                    } else {
+                        "The scope generates its key once it has a store: --internal-store-mib auto, or a stick."
+                    }))?;
                     (0, None)
                 }
                 want => {
-                    let inputs = sized_store_inputs(&v, want.map(u64::from), ota_key.clone(), strict)?;
+                    let inputs = sized_store_inputs(&v, want.map(u64::from), ota_key.clone(), strict, wifi_fw)?;
                     let mib = u32::try_from(inputs.store_mib).map_err(|_| format!("an internal store of {} MiB is too large", inputs.store_mib))?;
                     let seed = install::InternalStoreSeed::new(inputs).map_err(|e| format!("--internal-store-mib {mib}: {e}"))?;
                     say(out, format_args!(
-                        "Internal store {mib} MiB laid out with the OTA key ({} bytes to upload): {}",
+                        "Internal store {mib} MiB laid out{} ({} bytes to upload): {}",
+                        if ota_key.is_some() { " with the OTA key" } else { "" },
                         seed.upload_bytes(),
                         seed.manifest().trim_end().replace("\r\n", "; ")
                     ))?;
@@ -842,8 +841,9 @@ mod tests {
             (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--internal-store-mib", "auto"], "--ip installs only"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--internal-store-mib", "auto", "--dry-run", "--ota-key", key], "no stage1-recovery.img"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--ota-key", "abc"], "64 hexadecimal"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--ota-key", "abacus ability above"], "six words"),
             (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--size-mib", "64"], "at least 512"),
-            (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--dry-run"], "needs this scope's OTA key"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--dry-run"], "no stage1-recovery.img"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--dry-run", "--ota-key", key], "no stage1-recovery.img"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--ota-key", key, "--net-gw", "192.0.2.1"], "--net-ip"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--ota-key", key, "--net-ip", "192.0.2.20"], "A.B.C.D/PREFIX"),
@@ -852,17 +852,40 @@ mod tests {
             (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--manifest-sha256", other_sha], "not the release that was reviewed"),
             (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", &dir], "not a regular file"),
             (vec!["--pkg", pkg, "--usb-out", usb, "--bogus"], "unknown option"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--wifi-fw-dir", &dir, "--fetch-wifi-fw"], "not both"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--wifi-fw-dir", &dir], "rtw8822b_fw.bin"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--fetch-wifi-fw"], "goes into a store"),
         ];
         for (list, want) in refused {
             let err = run(install_pkg, &list).err().unwrap_or_else(|| panic!("{list:?} accepted"));
             assert!(err.contains(want), "{list:?}: {err}");
         }
+        // The Wi-Fi adapter's files, from a folder: checked before anything is written.
+        let wifi = fx.path("wifi");
+        let made = args(&["fetch", "--out-dir", &wifi, "--fw-file", &fx.write("fw", &wifi_fw::tests::test_fw(false)), "--table-file", &fx.write("table.c", wifi_fw::tests::TABLES.as_bytes()), "--chip-file", &fx.write("chip.c", wifi_fw::tests::chip_source().as_bytes())]);
+        wifi_fw::run(&made, &mut std::io::sink()).unwrap();
+        let list = ["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--dry-run", "--wifi-fw-dir", &wifi];
+        let with_wifi = run(install_pkg, &list).unwrap();
+        assert!(with_wifi.contains("rtw8822b_phy.bin: ") && with_wifi.contains(", Wi-Fi firmware "), "{with_wifi}");
+        assert!(!said.contains("Wi-Fi"), "only when asked for");
+        // Without a key the scope makes its own; `random` shows one, and only when it is used.
+        assert!(said.contains(UNSET_NOTE), "{said}");
+        #[cfg(unix)]
+        {
+            let list = ["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--ota-key", "random", "--dry-run"];
+            let said = run(install_pkg, &list).unwrap();
+            assert!(said.contains("OTA key set") && !said.contains("New OTA key") && !said.contains(UNSET_NOTE), "{said}");
+            let mut said = Vec::new();
+            let list = args(&list[6..8]);
+            let made = provisioning_key(given_key(&Flags::parse(&list, &["--ota-key"], &[]).unwrap()).unwrap(), false, &mut said).unwrap().unwrap();
+            assert_eq!(String::from_utf8(said).unwrap().matches(&made).count(), 1);
+        }
         // An Ethernet install's internal store is sized and filled as a stick's, OTA key included.
-        let auto = sized_store_inputs(&v, None, Some(key.to_string()), false).unwrap();
+        let auto = sized_store_inputs(&v, None, Some(key.to_string()), false, None).unwrap();
         assert_eq!((auto.store_mib, auto.ota_key.as_deref()), (2048, Some(key)));
         let seed = install::InternalStoreSeed::new(auto).unwrap();
         assert!(seed.manifest().contains("store_mib=2048") && !seed.manifest().contains(key), "{}", seed.manifest());
-        assert_eq!(sized_store_inputs(&v, Some(1024), None, false).unwrap().store_mib, 1024);
+        assert_eq!(sized_store_inputs(&v, Some(1024), None, false, None).unwrap().store_mib, 1024);
         // The verified package makes a real (small) stick through usb_make; with a key it is 0600.
         usb_make::build(Path::new(usb), usb_inputs(&v, 16, Some(key.to_string())).unwrap()).unwrap();
         assert_eq!(std::fs::metadata(usb).unwrap().len(), 54 << 20);
@@ -895,6 +918,7 @@ mod tests {
             BootSelectPlan::Ota { ip: "192.0.2.10".into(), dry_run: true },
             "a dry run only pings, which needs no key"
         );
+        assert!(plan(&["--ip", "192.0.2.10", "--target", "stock", "--from", "makepados"], Some("Abacus ability above absorb zoology zucchini")).is_ok());
         let refused = [
             (vec!["--target", "stock"], None, "--ip is required"),
             (vec!["--ip", "192.0.2.10"], None, "makepados or stock"),
@@ -985,7 +1009,8 @@ mod tests {
         let img = network_recovery(&v, net).unwrap();
         assert!(recovery::has_ota_key(&img).unwrap() && recovery::is_makepados(&img));
         assert_eq!(bootimg::unpack(&img).unwrap().kernel, bootimg::unpack(&release).unwrap().kernel);
-        assert!(network_recovery(&v, recovery::NetworkOptions::default()).unwrap_err().contains("OTA key"));
+        let unkeyed = network_recovery(&v, recovery::NetworkOptions { ota_key: None, ..net }).unwrap();
+        assert!(!recovery::has_ota_key(&unkeyed).unwrap() && recovery::is_makepados(&unkeyed), "the scope makes its own key");
     }
 
     #[test]
@@ -1018,16 +1043,16 @@ mod tests {
 
     #[test]
     fn a_warm_jit_cache_rides_pack_verify_and_install_pkg_onto_the_stick_and_exports_back() {
-        use dho900_pkg::jit_cache::TableWriter;
+        use dho900_pkg::jit_cache::CodeDb;
         let fx = Fixture::new("jit-cache");
         let (_, public) = fx.package();
-        let mut table = TableWriter::default();
         let (seal, other) = ("ab".repeat(32), "cd".repeat(32));
-        table.push(&format!("/cache/codedb/{seal}/{seal}.meta"), &[8; 30_000]).unwrap();
-        table.push(&format!("/cache/codedb/{seal}/{other}.meta"), &[9; 5000]).unwrap();
-        table.push(&format!("/cache/codedb/{seal}/root"), &[7; 192]).unwrap();
-        let table = table.finish().unwrap();
-        let cache = fx.write("jit-cache.pack", &lz4_pack::compress_mkplz4_verified(&table).unwrap());
+        let bundle = CodeDb::encode(&[
+            (format!("/cache/codedb/{seal}/{seal}.meta"), vec![8; 30_000]),
+            (format!("/cache/codedb/{seal}/{other}.meta"), vec![9; 5000]),
+            (format!("/cache/codedb/{seal}/root"), vec![7; 192]),
+        ]).unwrap();
+        let cache = fx.write("jit-cache.pack", &bundle);
         let pkg = fx.path("warm.mkp-dho900");
         let pack_with = |cache: &str| {
             run(pack, &[
@@ -1035,13 +1060,9 @@ mod tests {
                 "--std-bundle", &fx.path("std.bundle"), "--git-pack", &fx.path("git.pack"), "--jit-cache", cache,
             ])
         };
-        assert!(pack_with(&fx.write("raw.table", &table)).unwrap_err().contains("--jit-cache"), "a bare table is not a container");
-        for retired in ["/cache/jit_boot_manifest.bin", "/cache/jit_code_snap.bin", "/cache/relax/app-1.rcs"] {
-            let mut old = TableWriter::default();
-            old.push(retired, &[9; 100]).unwrap();
-            let old = fx.write("old.pack", &lz4_pack::compress_mkplz4_verified(&old.finish().unwrap()).unwrap());
-            assert!(pack_with(&old).unwrap_err().contains("not a JIT cache key"), "{retired}");
-        }
+        let retired = store_img::encode_std_bundle(&[("jit_code_snap.bin".into(), vec![9; 100])]).unwrap();
+        assert!(pack_with(&fx.write("old.pack", &retired)).unwrap_err().contains("not a CodeDB file"));
+        assert!(pack_with(&fx.write("v2.pack", b"MKPJCP02")).unwrap_err().contains("--jit-cache"));
         let said = pack_with(&cache).unwrap();
         assert!(said.contains("3 /cache keys, 35192 bytes") && said.contains("4 entries"), "{said}");
         assert!(run(verify_pkg, &[&pkg, "--pubkey", &public]).unwrap().contains(names::JIT_CACHE));
@@ -1051,7 +1072,7 @@ mod tests {
         run(install_pkg, &["--pkg", &pkg, "--pubkey", &public, "--usb-out", &usb, "--size-mib", "512"]).unwrap();
         let exported = fx.path("exported.pack");
         assert!(run(export_jit_cache, &["--store", &usb, "--out", &exported]).unwrap().contains("3 /cache keys, 35192 bytes"));
-        assert_eq!(JitCache::unpack(&std::fs::read(&exported).unwrap()).unwrap().table(), table, "the stick's /cache is the packed cache");
+        assert_eq!(std::fs::read(&exported).unwrap(), bundle, "the stick's /cache is the packed cache");
         let repacked = fx.path("from-reference.mkp-dho900");
         let from_store = |jit: &str, git: &str, extra: &[&str]| {
             let key = fx.path("release.key");
@@ -1073,7 +1094,7 @@ mod tests {
         assert!(from_store(&jit, &git, &[]).unwrap().contains("3 /cache keys, 35192 bytes"));
         let checked = pkg::verify_file(Path::new(&repacked), &load_key32(&public, "public").unwrap()).unwrap();
         let bytes = checked.read_entry(names::JIT_CACHE).unwrap().unwrap();
-        assert_eq!(JitCache::unpack(&bytes).unwrap().table(), table);
+        assert_eq!(bytes, bundle);
         let empty = fx.path("empty-stick.img");
         usb_make::build(Path::new(&empty), usb_inputs(&pkg::verify_file(Path::new(&fx.path("release.mkp-dho900")),
             &load_key32(&public, "public").unwrap()).unwrap(), 16, None).unwrap()).unwrap();

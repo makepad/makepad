@@ -172,7 +172,7 @@ pub(super) fn named_const(prog: &Program, tcx: &Tcx, env: TypingEnv, d: DefId, n
     let c = prog.lookup_in_scope(prog.def(d).scope, prog.syms.get(name)?, false)?;
     if prog.def(c).kind != crate::program::DefKind::Const { return None; }
     let ty = tcx.const_ty(prog, c)?;
-    let leaf = tcx.const_eval_resolve(prog, env, c, &[]).ok()?.try_to_leaf()?;
+    let leaf = tcx.const_eval_resolve(prog, env, c, &[]).ok()?.try_to_leaf(&tcx.tys)?;
     Some((leaf.to_bits(leaf.size()), ty))
 }
 
@@ -231,7 +231,7 @@ pub(super) fn cmp_holds(test: Test, yes: bool) -> Test { if yes { test } else { 
 pub(super) fn operand_ty(body: &Body, tcx: &Tcx, op: &Operand) -> Option<TyId> {
     match op {
         Operand::Copy(p) | Operand::Move(p) => Some(p.ty(body, tcx)?.ty),
-        Operand::Constant(c) => Some(c.const_.ty(&tcx.tys)),
+        Operand::Constant(c) => Some(body.arena[*c].const_.ty(&tcx.tys)),
         Operand::RuntimeChecks(_) => None,
     }
 }
@@ -322,7 +322,7 @@ impl Proof<'_> {
     fn behind(&mut self, p: Place) -> Option<V> {
         let body = self.body;
         let mut x = V(p.local.0);
-        for elem in &p.elems(&body.projs)[1..] {
+        for elem in &p.elems(&body.arena.projs)[1..] {
             let PlaceElem::Field(i, _) = elem else { return None };
             x = self.field(x, i.0);
         }
@@ -334,7 +334,7 @@ impl Proof<'_> {
         let mut x = V(p.local.0);
         let Some(mut ty) = pointee(self.tcx, self.body.local_decls.ty(p.local)) else { return self.forget(s, x) };
         let mut variant = 0;
-        for elem in &p.elems(&self.body.projs)[1..] {
+        for elem in &p.elems(&self.body.arena.projs)[1..] {
             // a value no longer equals its copies
             s.kill(x);
             match *elem {
@@ -371,7 +371,7 @@ impl Proof<'_> {
     fn place(&mut self, s: &mut Flow, p: Place) -> Option<V> {
         let mut x = V(p.local.0);
         if self.exposed.contains(&x) { return None; }
-        let elems = p.elems(&self.body.projs);
+        let elems = p.elems(&self.body.arena.projs);
         let mut variant = 0;
         for (index, elem) in elems.iter().enumerate() {
             match elem {
@@ -423,7 +423,7 @@ impl Proof<'_> {
         let mut ty = self.body.local_decls.ty(p.local);
         let mut fields = Vec::new();
         let root = self.unique.roots.contains(&p.local);
-        for (index, elem) in p.elems(&self.body.projs).iter().enumerate() {
+        for (index, elem) in p.elems(&self.body.arena.projs).iter().enumerate() {
             match *elem {
                 PlaceElem::Deref if index == 0 && root => ty = pointee(self.tcx, ty)?,
                 // only a union's fields share their bytes
@@ -454,21 +454,22 @@ impl Proof<'_> {
                 Some(Lin::var(self.place(s, *p)?))
             }
             Operand::Constant(c) => {
+                let c = &self.body.arena[*c];
                 let bits = match &c.const_ {
-                    mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int { bits, .. }), _) => *bits,
+                    mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int(int)), _) => int.bits(),
                     mir::Const::Ty(_, c) => {
                         if let crate::consts::ConstKind::Param(p) = self.tcx.tys.const_kind(*c) {
                             return Some(Lin::var(self.constants.get(&p.index)?.0));
                         }
-                        let leaf = c.try_to_value(&self.tcx.tys)?.valtree.try_to_leaf()?;
+                        let leaf = c.try_to_value(&self.tcx.tys)?.valtree.try_to_leaf(&self.tcx.tys)?;
                         leaf.to_bits(leaf.size())
                     }
                     // An inline const is typed with its enclosing body. Its value
                     // is unavailable to this proof before borrow checking.
                     mir::Const::Unevaluated { def, args, promoted: None, .. }
                         if matches!(self.prog.def(*def).kind, crate::program::DefKind::Const | crate::program::DefKind::AssocConst) => {
-                        let tree = self.tcx.const_eval_resolve(self.prog, self.env, *def, args).ok()?;
-                        let leaf = tree.try_to_leaf()?;
+                        let tree = self.tcx.const_eval_resolve(self.prog, self.env, *def, self.tcx.tys.list(*args)).ok()?;
+                        let leaf = tree.try_to_leaf(&self.tcx.tys)?;
                         leaf.to_bits(leaf.size())
                     }
                     _ => return None,
@@ -552,8 +553,9 @@ impl Proof<'_> {
     }
 
     fn statement(&mut self, s: &mut Flow, stmt: &StatementKind) {
+        let body = self.body;
         let (p, rv) = match stmt {
-            StatementKind::Assign(p, rv) => (*p, rv),
+            StatementKind::Assign(p, rv) => (*p, &body.arena[*rv]),
             StatementKind::StorageLive(x) | StatementKind::StorageDead(x) => return self.forget(s, V(x.0)),
             StatementKind::SetDiscriminant { place, .. } => return self.forget(s, V(place.local.0)),
             _ => return,
@@ -609,10 +611,10 @@ impl Proof<'_> {
                 if let Some(x) = self.place(s, *p) { s.put(tmp, Lin::var(x)); }
             }
             // A union's initialized field need not be the field later read.
-            Rvalue::Aggregate(kind, _) if matches!(**kind, mir::AggregateKind::Adt(d, ..)
+            Rvalue::Aggregate(kind, _) if matches!(body.arena[*kind], mir::AggregateKind::Adt(d, ..)
                 if self.tcx.adts.get(&d).is_none_or(|adt| adt.is_union)) => {}
             Rvalue::Aggregate(kind, ops) => {
-                let variant = match **kind {
+                let variant = match body.arena[*kind] {
                     mir::AggregateKind::Tuple => Some(0),
                     mir::AggregateKind::Adt(d, vi, ..) => {
                         if let Some(adt) = self.tcx.adts.get(&d) {
@@ -626,7 +628,7 @@ impl Proof<'_> {
                     }
                     _ => None,
                 };
-                for (i, op) in ops.iter().enumerate().take_while(|_| variant.is_some()) {
+                for (i, op) in body.arena[*ops].iter().enumerate().take_while(|_| variant.is_some()) {
                     if let Some(l) = self.read(s, op) {
                         let f = self.field(tmp, field_key(variant.unwrap_or(0), i as u32));
                         s.put(f, l);
@@ -864,7 +866,7 @@ impl Proof<'_> {
                     match self.tcx.tys.const_kind(c) {
                         crate::consts::ConstKind::Param(p) => self.constants.get(&p.index).map(|&(v, ty)| (Lin::var(v), ty)),
                         crate::consts::ConstKind::Value(v) => {
-                            let leaf = v.valtree.try_to_leaf()?;
+                            let leaf = v.valtree.try_to_leaf(&self.tcx.tys)?;
                             Some((self.scalar(v.ty, leaf.to_bits(leaf.size()))?, v.ty))
                         }
                         _ => None,
@@ -950,22 +952,28 @@ impl Proof<'_> {
     pub(super) fn transfer(&mut self, i: usize, mut s: Flow, params: &[Lin], out: &mut BodyContractSummary) -> Vec<(usize, Flow)> {
         self.block = i;
         self.next = 0;
-        let block = &self.body.basic_blocks[i];
+        let body = self.body;
+        let block = &body.basic_blocks[i];
         for (at, stmt) in block.statements.iter().enumerate() {
             self.release(&mut s, at, None);
             self.statement(&mut s, &stmt.kind);
         }
         let Some(term) = &block.terminator else { return vec![] };
-        if !matches!(term.kind, Term::Call { .. } | Term::TailCall { .. }) { self.release(&mut s, block.statements.len(), None); }
+        if !matches!(term.kind, Term::Call(_) | Term::TailCall(_)) { self.release(&mut s, block.statements.len(), None); }
         let pos = term.source_info.span.lo;
         match &term.kind {
-            Term::Assert { msg, cond, expected, .. } => {
+            Term::Assert(id) => {
+                let mir::AssertTerm { msg, cond, expected, .. } = &body.arena[*id];
                 if self.safe(&mut s, msg, cond, *expected) == Some(true) { out.discharged_asserts.push((self.index, i as u32)); }
                 else if let Some(fact) = self.passed(&mut s, msg, cond, *expected) { s.assume(fact); }
             }
-            Term::Call { func, args, destination, .. } => self.call(&mut s, func, args, Some(*destination), pos, out),
-            Term::TailCall { func, args, .. } => {
-                self.call(&mut s, func, args, None, pos, out);
+            Term::Call(id) => {
+                let mir::CallTerm { func, args, destination, .. } = &body.arena[*id];
+                self.call(&mut s, func, &body.arena[*args], Some(*destination), pos, out);
+            }
+            Term::TailCall(id) => {
+                let mir::TailCallTerm { func, args, .. } = &body.arena[*id];
+                self.call(&mut s, func, &body.arena[*args], None, pos, out);
                 if self.own.iter().any(|(_, _, c)| c.kind == ContractKind::Ensures) { out.unavailable(self.index); }
             }
             Term::Return if !self.own.is_empty() => {
@@ -976,10 +984,11 @@ impl Proof<'_> {
                 }
             }
             Term::SwitchInt { discr, targets } => {
+                let targets = body.arena[*targets];
                 let mut edges = Vec::new();
                 let mut rest = s.clone();
                 let boolean = operand_ty(self.body, self.tcx, discr) == Some(self.tcx.tys.bool_);
-                for (&bits, target) in targets.values.iter().zip(&targets.targets) {
+                for (&bits, target) in body.arena[targets.values].iter().zip(&body.arena[targets.targets]) {
                     let mut edge = s.clone();
                     let test = if boolean { self.condition(&mut s, discr, bits != 0) } else {
                         self.read(&mut s, discr).zip(operand_ty(self.body, self.tcx, discr).and_then(|ty| self.scalar(ty, bits)))
@@ -992,10 +1001,10 @@ impl Proof<'_> {
                 return edges;
             }
             Term::FalseEdge { real_target, .. } => return vec![(real_target.0 as usize, s)],
-            Term::Yield { resume_arg, .. } => self.forget(&mut s, V(resume_arg.local.0)),
+            Term::Yield(id) => self.forget(&mut s, V(body.arena[*id].resume_arg.local.0)),
             _ => {}
         }
-        simplify::successors(&term.kind).into_iter().filter(|b| !self.body.basic_blocks[b.0 as usize].is_cleanup)
+        simplify::successors(&body.arena, &term.kind).filter(|b| !self.body.basic_blocks[b.0 as usize].is_cleanup)
             .map(|b| (b.0 as usize, s.clone())).collect()
     }
 }
@@ -1070,13 +1079,16 @@ pub(crate) fn prove(prog: &Program, tcx: &Tcx, checked: &crate::typeck::Body, bo
     let mut exposed = HashSet::default();
     for (i, b) in body.basic_blocks.iter().enumerate() {
         for st in &b.statements {
-            if let StatementKind::Assign(_, Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) | Rvalue::RawPtr(mir::RawPtrKind::Mut | mir::RawPtrKind::Const, p)) = &st.kind {
-                if !matches!(p.elems(&body.projs).first(), Some(PlaceElem::Deref)) { exposed.insert(V(p.local.0)); }
+            let StatementKind::Assign(_, rv) = st.kind else { continue };
+            if let Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) | Rvalue::RawPtr(mir::RawPtrKind::Mut | mir::RawPtrKind::Const, p) = &body.arena[rv] {
+                if !matches!(p.elems(&body.arena.projs).first(), Some(PlaceElem::Deref)) { exposed.insert(V(p.local.0)); }
             }
         }
-        match b.terminator.as_ref().map(|t| &t.kind) {
-            Some(Term::Assert { .. }) => assertions = true,
-            Some(Term::Call { func, .. } | Term::TailCall { func, .. }) => {
+        let Some(term) = &b.terminator else { continue };
+        match term.kind {
+            Term::Assert(_) => assertions = true,
+            Term::Call(_) | Term::TailCall(_) => {
+                let Some((func, _)) = term.callee(&body.arena) else { continue };
                 let Some(t) = operand_ty(body, tcx, func) else { continue };
                 if let TyKind::FnDef(mut d, args, _) = *tcx.tys.kind(t) {
                     assertions |= std_specs::may_discharge(prog, tcx, d);
@@ -1138,7 +1150,7 @@ pub(crate) fn prove(prog: &Program, tcx: &Tcx, checked: &crate::typeck::Body, bo
             let x = Local(i as u32);
             if p.unique_struct(body.local_decls.ty(x)).is_some() {
                 let replaced = body.basic_blocks.iter().any(|b| b.statements.iter().any(|st| matches!(&st.kind, StatementKind::Assign(dst, _) if *dst == Place::local(x)))
-                    || matches!(b.terminator.as_ref().map(|t| &t.kind), Some(Term::Call { destination, .. }) if *destination == Place::local(x)));
+                    || matches!(b.terminator.as_ref().map(|t| &t.kind), Some(Term::Call(id)) if body.arena[*id].destination == Place::local(x)));
                 if replaced || !p.unique.roots.contains(&x) { p.lost.insert(V(x.0)); }
                 params.push(Lin::var(V(x.0)));
                 continue;
@@ -1177,7 +1189,7 @@ pub(crate) fn prove(prog: &Program, tcx: &Tcx, checked: &crate::typeck::Body, bo
     let mut head = vec![false; order.len()];
     for (r, bb) in order.iter().enumerate().rev() {
         reentry[r] = reentry[r + 1];
-        for b in body.basic_blocks[bb.0 as usize].terminator.as_ref().map_or(vec![], |t| simplify::successors(&t.kind)) {
+        for b in body.basic_blocks[bb.0 as usize].terminator.as_ref().into_iter().flat_map(|t| simplify::successors(&body.arena, &t.kind)) {
             let to = rank[b.0 as usize];
             if to <= r { head[to] = true; reentry[r] = reentry[r].min(to); }
         }

@@ -503,7 +503,7 @@ impl Widget for Rating {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_value) {
+        if method == id!(set_value) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0).as_f64();
                 if let Some(value) = value {
@@ -512,11 +512,11 @@ impl Widget for Rating {
             }
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(clear) {
+        if method == id!(clear) {
             vm.with_cx_mut(|cx| self.clear(cx));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(value) {
+        if method == id!(value) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(self.value));
         }
         ScriptAsyncResult::MethodNotFound

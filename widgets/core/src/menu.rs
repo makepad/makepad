@@ -1768,11 +1768,11 @@ mod tests {
     fn rows() -> Vec<MenuRow> {
         vec![
             MenuRow::section("File"),
-            MenuRow::new(live_id!(open), "Open").key("Ctrl+O"),
-            MenuRow::new(live_id!(save), "Save").key("Ctrl+S"),
+            MenuRow::new(id!(open), "Open").key("Ctrl+O"),
+            MenuRow::new(id!(save), "Save").key("Ctrl+S"),
             MenuRow::separator(),
-            MenuRow::new(live_id!(shut), "Close").enabled(false),
-            MenuRow::new(live_id!(wipe), "Delete").danger(true),
+            MenuRow::new(id!(shut), "Close").enabled(false),
+            MenuRow::new(id!(wipe), "Delete").danger(true),
         ]
     }
 
@@ -1781,7 +1781,7 @@ mod tests {
         let n = list.len();
         Level {
             stamp: 0,
-            owner: live_id!(owner),
+            owner: id!(owner),
             rect: Rect { pos: dvec2(0.0, 0.0), size: measure_rows(&list) },
             rows: list,
             hi: None,
@@ -1838,10 +1838,10 @@ mod tests {
         menu.window.size = dvec2(800.0, 600.0);
         menu.level_stamp = u8::MAX - 1; // The replacement root also exercises wraparound.
         let mut tree = Tree::default();
-        let a = live_id!(a);
-        let b = live_id!(b);
-        let rows_a = vec![MenuRow::new(live_id!(open), "Open"), MenuRow::new(live_id!(delete), "Delete")];
-        let rows_b = vec![MenuRow::new(live_id!(rename), "Rename"), MenuRow::new(live_id!(remove), "Remove")];
+        let a = id!(a);
+        let b = id!(b);
+        let rows_a = vec![MenuRow::new(id!(open), "Open"), MenuRow::new(id!(delete), "Delete")];
+        let rows_b = vec![MenuRow::new(id!(rename), "Rename"), MenuRow::new(id!(remove), "Remove")];
         menu.open_root(&mut cx, a, rows_a, Rect::default(), MenuPlace::At);
         publish(&mut cx, &menu, &mut tree);
         let delete = tree.node(tree.root).unwrap().children[1];
@@ -1858,12 +1858,12 @@ mod tests {
         assert_eq!(menu.levels[0].hi, Some(1), "SELECT leaves the menu open with that leaf highlighted");
         assert_eq!(act(&mut cx, &mut menu, remove, Actions::EXPAND), (ActionResult::Unsupported, vec![]),
             "expanding a leaf is refused without a pick");
-        assert_eq!(act(&mut cx, &mut menu, remove, Actions::PRESS), (ActionResult::Handled, vec![(b, live_id!(remove))]),
+        assert_eq!(act(&mut cx, &mut menu, remove, Actions::PRESS), (ActionResult::Handled, vec![(b, id!(remove))]),
             "the replacement's own press picks its row for its owner");
 
         let mut groups = vec![
-            MenuRow::new(live_id!(x), "X").submenu(vec![MenuRow::new(live_id!(one), "One")]),
-            MenuRow::new(live_id!(y), "Y").submenu(vec![MenuRow::new(live_id!(two), "Two")]),
+            MenuRow::new(id!(x), "X").submenu(vec![MenuRow::new(id!(one), "One")]),
+            MenuRow::new(id!(y), "Y").submenu(vec![MenuRow::new(id!(two), "Two")]),
         ];
         menu.open_root(&mut cx, a, groups.clone(), Rect::default(), MenuPlace::At);
         publish(&mut cx, &menu, &mut tree);
@@ -1896,7 +1896,7 @@ mod tests {
         let full = measure_rows(&list);
         let mut l = Level {
             stamp: 0,
-            owner: live_id!(owner),
+            owner: id!(owner),
             rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(full.x, 200.0) },
             rows: list,
             hi: None,
@@ -1956,8 +1956,8 @@ mod tests {
     #[test]
     fn replacing_the_rows_refreshes_the_open_flyout() {
         crate::on_test_cx(|| {
-        let switches = |on: bool| vec![MenuRow::new(live_id!(a), "A").checked(on), MenuRow::new(live_id!(b), "B")];
-        let root = |on: bool| vec![MenuRow::new(live_id!(group), "Group").submenu(switches(on)), MenuRow::new(live_id!(other), "Other")];
+        let switches = |on: bool| vec![MenuRow::new(id!(a), "A").checked(on), MenuRow::new(id!(b), "B")];
+        let root = |on: bool| vec![MenuRow::new(id!(group), "Group").submenu(switches(on)), MenuRow::new(id!(other), "Other")];
         let mut root_level = level();
         root_level.rows = root(false);
         let mut flyout = level();
@@ -1968,7 +1968,7 @@ mod tests {
         refresh_flyouts(&mut levels);
         assert_eq!(levels[1].rows[0].mark, MenuMark::Check, "the flyout shows the new mark");
         // A submenu that changed length is not forced onto the open flyout.
-        levels[0].rows[0].submenu.push(MenuRow::new(live_id!(c), "C"));
+        levels[0].rows[0].submenu.push(MenuRow::new(id!(c), "C"));
         levels[0].rows[0].submenu[0].mark = MenuMark::None;
         refresh_flyouts(&mut levels);
         assert_eq!(levels[1].rows.len(), 2);
@@ -2002,15 +2002,15 @@ mod tests {
         crate::on_test_cx(|| {
         let mut open = OpenMenu::default();
         assert_eq!(open.owner(), None);
-        assert_eq!(open.set(Some(live_id!(a))), vec![MenuChange::Opened(live_id!(a))]);
-        assert!(open.is_open(live_id!(a)));
-        assert_eq!(open.set(Some(live_id!(a))), vec![], "nothing changed, nothing said");
+        assert_eq!(open.set(Some(id!(a))), vec![MenuChange::Opened(id!(a))]);
+        assert!(open.is_open(id!(a)));
+        assert_eq!(open.set(Some(id!(a))), vec![], "nothing changed, nothing said");
         assert_eq!(
-            open.set(Some(live_id!(b))),
-            vec![MenuChange::Closed(live_id!(a)), MenuChange::Opened(live_id!(b))],
+            open.set(Some(id!(b))),
+            vec![MenuChange::Closed(id!(a)), MenuChange::Opened(id!(b))],
             "close before open"
         );
-        assert_eq!(open.set(None), vec![MenuChange::Closed(live_id!(b))]);
+        assert_eq!(open.set(None), vec![MenuChange::Closed(id!(b))]);
         });
     }
 
@@ -2139,13 +2139,13 @@ mod pointer_tests {
     }
 
     fn rows() -> Vec<MenuRow> {
-        vec![MenuRow::new(live_id!(open), "Open"), MenuRow::new(live_id!(save), "Save")]
+        vec![MenuRow::new(id!(open), "Open"), MenuRow::new(id!(save), "Save")]
     }
 
     fn open_menu(cx: &mut Cx, root: &WidgetRef, anchor: Rect) {
         let layer = root.widget(cx, ids!(menus));
         let mut inner = layer.borrow_mut::<MenuLayer>().expect("a menu layer");
-        inner.open_root(cx, live_id!(owner), rows(), anchor, MenuPlace::Below);
+        inner.open_root(cx, id!(owner), rows(), anchor, MenuPlace::Below);
     }
 
     /// The middle of row `row` of the open menu, on screen.
@@ -2198,7 +2198,7 @@ mod pointer_tests {
             target.draw(&mut cx, &root);
             let grab = root.widget(&cx, ids!(grab));
             let anchor = grab.area().rect(&cx);
-            let owner = live_id!(owner);
+            let owner = id!(owner);
             let open = MenuAction::OpenSet { owner, rows: rows(), anchor, place: MenuPlace::Below };
             root.handle_event(&mut cx, &Event::Actions(vec![Box::new(open)]), &mut Scope::empty());
             assert!(cx.sweep_lock_area().is_some(), "opening the set takes the grab");
@@ -2206,7 +2206,7 @@ mod pointer_tests {
             let row = row_point(&cx, &root, 1);
             let actions = click(&mut cx, &root, row);
             assert!(menu_actions(&actions).any(|action| matches!(action,
-                MenuAction::Picked { owner: picked_owner, id } if *picked_owner == owner && *id == live_id!(save)
+                MenuAction::Picked { owner: picked_owner, id } if *picked_owner == owner && *id == id!(save)
             )), "the set reports the chosen row");
             assert!(is_open(&cx, &root), "picking a row leaves the set open");
             assert!(cx.sweep_lock_area().is_some(), "the open set keeps the grab");

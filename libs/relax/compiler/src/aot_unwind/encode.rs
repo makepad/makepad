@@ -3,12 +3,12 @@
 use super::format::{id_width, BLOCK, MAGIC, VERSION};
 use super::{Action, Arch, CallSite, FrameKind, UnwindError, UnwindTable};
 use relax_backend::rir;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use UnwindError::*;
 
 /// Link-time input. Saved registers and staged calls use rir::UnwindInfo's
 /// numbering and order. The linker can add catch and ABI boundaries to sites.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Function {
     pub fn_start_off: u32,
     pub fn_len: u32,
@@ -20,6 +20,12 @@ pub struct Function {
 }
 
 impl Function {
+    /// Puts the call sites and the staged calls in table order.
+    pub(crate) fn sort_rows(&mut self) {
+        self.sites.sort_unstable_by_key(|s| s.call_off);
+        self.staged.sort_unstable();
+    }
+
     /// Ordinary native emitters only. Naked assembly needs its own frame rules.
     /// A zero-sized body can still push a frame record, so check the prologue.
     /// Joined bodies retain no separate host text length. As in the JIT, the
@@ -40,10 +46,16 @@ impl Function {
             } else {
                 &[0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91] // stp fp,lr,[sp,#-16]!; mov fp,sp
             };
-            // (arm64 makes a frame late, on the way into the blocks that call: arm64/late.rs)
-            let frameless = if x64 { !code.starts_with(prologue) } else { !code.chunks_exact(4).any(|w| w == &prologue[..4]) };
-            if frameless && (info.sp_off != 0 || !info.saved.is_empty() || !info.pads.is_empty() || !info.staged.is_empty()) {
-                return Err(Trailer);
+            // (a frame may be made late, on the way into the blocks that call: arm64/late.rs, x64/late.rs)
+            let frameless = if x64 { !code.windows(4).any(|w| w == prologue) } else { !code.chunks_exact(4).any(|w| w == &prologue[..4]) };
+            if frameless {
+                // (malformed, all of them: the emitters give a body without a frame an empty trailer)
+                // bl or blr: a call needs a frame, whether or not it has a pad
+                let calls = !x64 && code.chunks_exact(4).any(|w| {
+                    let op = u32::from_le_bytes(w.try_into().unwrap());
+                    op & 0xfc00_0000 == 0x9400_0000 || op & 0xffff_fc1f == 0xd63f_0000
+                });
+                if calls || info.sp_off != 0 || !info.saved.is_empty() || !info.pads.is_empty() || !info.staged.is_empty() { return Err(Trailer); }
             }
             let kind = if off != 0 {
                 FrameKind::OutlinedCold { frameless }
@@ -85,15 +97,15 @@ fn leb(out: &mut Vec<u8>, mut x: u64) {
     out.push(x as u8);
 }
 
+/// Writes `items`' restarts, then their rows. `end`: where the item before the first one ends.
 fn index<T>(
-    out: &mut Vec<u8>, items: &[T], range: impl Fn(&T) -> (u32, u32),
+    out: &mut Vec<u8>, items: &[T], mut end: u32, range: impl Fn(&T) -> (u32, u32),
     mut write: impl FnMut(&mut Vec<u8>, &T, bool) -> Result<(), UnwindError>,
 ) -> Result<(), UnwindError> {
     let mut restart = out.len();
     let extra = (items.len().saturating_sub(1) / BLOCK).checked_mul(8).ok_or(Overflow)?;
     let base = restart.checked_add(extra).ok_or(Overflow)?;
     out.resize(base, 0);
-    let mut end = 0u32;
     for (i, item) in items.iter().enumerate() {
         let (start, len) = range(item);
         let reset = i % BLOCK == 0;
@@ -113,7 +125,7 @@ fn index<T>(
 fn write_sites(out: &mut Vec<u8>, sites: &[CallSite]) -> Result<(), UnwindError> {
     leb(out, narrow(sites.len())? as u64);
     let mut prev = 0;
-    index(out, sites, |s| (s.call_off, s.call_len), |out, s, reset| {
+    index(out, sites, 0, |s| (s.call_off, s.call_len), |out, s, reset| {
         if reset { prev = 0; }
         let (tag, pad) = match s.action {
             Action::Cleanup(p) => (0, Some(p)),
@@ -131,17 +143,35 @@ fn write_sites(out: &mut Vec<u8>, sites: &[CallSite]) -> Result<(), UnwindError>
     })
 }
 
-/// Intern by ordered spill list. A mask alone loses slot order, for instance
-/// when the emitter appends a domain register after allocation.
+/// `f` of each run of `per` items, in order, each run on a worker of its own.
+fn runs<T: Sync, R: Send>(items: &[T], per: usize, f: impl Fn(usize, &[T]) -> R + Sync) -> Vec<R> {
+    if items.len() <= per { return vec![f(0, items)]; }
+    let f = &f;
+    crate::pool::scope(|scope| {
+        let jobs: Vec<_> = items.chunks(per).enumerate().map(|(k, run)| scope.spawn(move || f(k * per, run))).collect();
+        jobs.into_iter().map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
 pub fn encode(arch: Arch, mut functions: Vec<Function>) -> Result<Vec<u8>, UnwindError> {
     functions.sort_unstable_by_key(|f| f.fn_start_off);
-    for f in &mut functions {
-        f.sites.sort_unstable_by_key(|s| s.call_off);
-        f.staged.sort_unstable();
-    }
+    for f in &mut functions { f.sort_rows(); }
+    let placed: Vec<_> = functions.iter().map(|f| (f.fn_start_off, f)).collect();
+    encode_placed(arch, &placed, 1)
+}
+
+/// The table of functions in the order of their places, each with its place (its own
+/// `fn_start_off` is not read) and its rows sorted (`Function::sort_rows`). Its bytes do not
+/// depend on `workers`.
+///
+/// Intern by ordered spill list. A mask alone loses slot order, for instance
+/// when the emitter appends a domain register after allocation.
+pub(crate) fn encode_placed(arch: Arch, functions: &[(u32, &Function)], workers: usize) -> Result<Vec<u8>, UnwindError> {
+    // (a run starts at a restart, so that only its offset depends on the runs before it)
+    let per = functions.len().div_ceil(workers.max(1)).next_multiple_of(BLOCK).max(BLOCK);
     let mut ids = BTreeMap::new();
-    for f in &functions {
-        ids.insert((f.kind, f.saved.as_slice()), 0u32);
+    for shapes in runs(functions, per, |_, run| run.iter().map(|(_, f)| (f.kind, f.saved.as_slice())).collect::<BTreeSet<_>>()) {
+        ids.extend(shapes.into_iter().map(|shape| (shape, 0u32)));
     }
     let mut out = MAGIC.to_vec();
     out.extend([VERSION, arch as u8]);
@@ -170,30 +200,57 @@ pub fn encode(arch: Arch, mut functions: Vec<Function>) -> Result<Vec<u8>, Unwin
     }
     out.extend(shapes);
     let width = id_width(ids.len());
-    let mut lsda = Vec::new();
-    index(&mut out, &functions, |f| (f.fn_start_off, f.fn_len), |out, f, _| {
-        if f.fp_offset % 16 != 0 { return Err(Shape); }
-        leb(out, f.fn_len as u64);
-        let id = ids[&(f.kind, f.saved.as_slice())];
-        out.extend_from_slice(&id.to_le_bytes()[..width]);
-        let flags = u32::from(!f.sites.is_empty()) | (u32::from(!f.staged.is_empty()) << 1);
-        leb(out, ((f.fp_offset >> 2) | flags) as u64);
-        if !f.staged.is_empty() {
-            leb(out, narrow(f.staged.len())? as u64);
-            for &(ret, size) in &f.staged {
-                out.extend(ret.to_le_bytes());
-                out.extend(size.to_le_bytes());
+    let rows = |first: usize, run: &[(u32, &Function)]| {
+        let end = match first.checked_sub(1).map(|i| functions[i]) {
+            Some((at, f)) => at.checked_add(f.fn_len).ok_or(Overflow)?,
+            None => 0,
+        };
+        let mut out = Vec::with_capacity(run.len() * 16);
+        let mut lsda = Vec::new();
+        index(&mut out, run, end, |&(at, f)| (at, f.fn_len), |out, &(_, f), _| {
+            if f.fp_offset % 16 != 0 { return Err(Shape); }
+            leb(out, f.fn_len as u64);
+            let id = ids[&(f.kind, f.saved.as_slice())];
+            out.extend_from_slice(&id.to_le_bytes()[..width]);
+            let flags = u32::from(!f.sites.is_empty()) | (u32::from(!f.staged.is_empty()) << 1);
+            leb(out, ((f.fp_offset >> 2) | flags) as u64);
+            if !f.staged.is_empty() {
+                leb(out, narrow(f.staged.len())? as u64);
+                for &(ret, size) in &f.staged {
+                    out.extend(ret.to_le_bytes());
+                    out.extend(size.to_le_bytes());
+                }
             }
+            if !f.sites.is_empty() {
+                lsda.clear();
+                write_sites(&mut lsda, &f.sites)?;
+                leb(out, narrow(lsda.len())? as u64);
+                out.extend_from_slice(&lsda);
+            }
+            Ok(())
+        })?;
+        Ok((end, run.len().saturating_sub(1) / BLOCK * 8, out))
+    };
+    let parts = runs(functions, per, rows).into_iter().collect::<Result<Vec<_>, UnwindError>>()?;
+    out.reserve_exact(parts.iter().map(|p| p.2.len() + 8).sum());
+    // Every restart of the table, then every row: a run's first block has its restart from here.
+    let mut at = 0;
+    for (k, (end, restarts, bytes)) in parts.iter().enumerate() {
+        if k > 0 {
+            out.extend(end.to_le_bytes());
+            out.extend(narrow(at)?.to_le_bytes());
         }
-        if !f.sites.is_empty() {
-            lsda.clear();
-            write_sites(&mut lsda, &f.sites)?;
-            leb(out, narrow(lsda.len())? as u64);
-            out.extend_from_slice(&lsda);
+        for r in bytes[..*restarts].as_chunks::<8>().0 {
+            let pos = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+            out.extend_from_slice(&r[..4]);
+            out.extend(narrow(at + pos as usize)?.to_le_bytes());
         }
-        Ok(())
-    })?;
+        at += bytes.len() - restarts;
+    }
+    for (_, restarts, bytes) in &parts { out.extend_from_slice(&bytes[*restarts..]); }
+    drop(parts);
     // One source of truth for the producer's and the loader's invariants.
-    UnwindTable::parse(&out)?;
+    let table = UnwindTable::shaped(&out)?;
+    for checked in runs(functions, per, |first, run| table.check(first / BLOCK..(first + run.len()).div_ceil(BLOCK))) { checked?; }
     Ok(out)
 }

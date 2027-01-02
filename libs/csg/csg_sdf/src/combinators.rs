@@ -87,7 +87,7 @@ impl<A: Sdf3, B: Sdf3> Sdf3 for SdfSmoothDifference<A, B> {
         if self.k <= 0.0 {
             return d1.max(d2);
         }
-        let h = (0.5 - 0.5 * (d2 + d1) / self.k).clamp(0.0, 1.0);
+        let h = (0.5 + 0.5 * (d2 - d1) / self.k).clamp(0.0, 1.0);
         d1 + (d2 - d1) * h + self.k * h * (1.0 - h)
     }
 }
@@ -165,5 +165,30 @@ impl Sdf3 for SdfBlobChain {
             }
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SdfSphere;
+
+    /// Smooth combinations are the sharp ones away from the blend, on either side of the surface.
+    #[test]
+    fn a_smooth_combination_differs_from_the_sharp_one_near_the_blend_only() {
+        let ball = |x: f64| SdfSphere::new(Vec3d::new(x, 0.0, 0.0), 1.0);
+        let k = 0.2;
+        for i in -40..=40 {
+            let p = Vec3d::new(f64::from(i) * 0.1, 0.35, 0.0);
+            let (a, b) = (ball(0.0).distance(p), ball(1.2).distance(p));
+            for (smooth, sharp, gap) in [
+                (SdfSmoothUnion::new(ball(0.0), ball(1.2), k).distance(p), a.min(b), a - b),
+                (SdfSmoothDifference::new(ball(0.0), ball(1.2), k).distance(p), a.max(-b), a + b),
+                (SdfSmoothIntersection::new(ball(0.0), ball(1.2), k).distance(p), a.max(b), a - b),
+            ] {
+                let most = if gap.abs() < k { k * 0.25 } else { 0.0 };
+                assert!((smooth - sharp).abs() <= most + 1e-12, "{smooth} for {sharp} at {p:?}");
+            }
+        }
     }
 }

@@ -97,24 +97,26 @@ pub(crate) fn create_dynamic_function(
     is_generator: bool,
     default_proto: ObjId,
 ) -> JsResult<JsValue> {
-    let mut parts = Vec::new();
-    if let Some(hook) = cx.vm.compile_strings_hook {
-        if args.is_empty() {
-            let empty = JsValue::from_str_id(cx.vm.empty_str);
-            let id = hook(cx, empty, "Function", false)?.expect("Function hook returns StrId");
-            parts.push(cx.vm.heap.str_rc(id));
-        }
-        for &arg in args {
-            cx.vm.tick()?;
-            let id = hook(cx, arg, "Function", false)?.expect("Function hook returns StrId");
-            parts.push(cx.vm.heap.str_rc(id));
-        }
-    } else {
-        for &arg in args { cx.vm.tick()?; parts.push(cx.to_string(arg)?); }
+    let mut parts = Vec::with_capacity(args.len());
+    let mut trusted = !args.is_empty();
+    for &arg in args {
+        cx.vm.tick()?;
+        let source = match cx.vm.compile_strings_hook {
+            Some(hook) => hook(cx, crate::vm::StringCompilation::FunctionArgument(arg))?,
+            None => None,
+        };
+        parts.push(match source {
+            Some(id) => cx.vm.heap.str_rc(id),
+            None => { trusted = false; cx.to_string(arg)? }
+        });
     }
-    let body = parts.pop().unwrap_or_else(|| std::rc::Rc::from(""));
-    let params = parts.join(",");
-    let value = compile_function_parts(cx, "<Function>", &params, &body, is_async, is_generator)?;
+    let (body, parameters) = parts.split_last().map_or(("", &parts[..]), |(body, params)| (&**body, params));
+    let params = parameters.join(",");
+    if let Some(hook) = cx.vm.compile_strings_hook {
+        let source = crate::parser::function_source(&params, body, is_async, is_generator, None);
+        hook(cx, crate::vm::StringCompilation::Function { trusted, source: &source })?;
+    }
+    let value = compile_function_parts(cx, "<Function>", None, &params, body, is_async, is_generator, &[])?;
     cx.root(value);
     if !cx.vm.native_new_target.is_undefined() {
         let proto = cx.prototype_for_new(cx.vm.native_new_target, default_proto)?;
@@ -132,26 +134,40 @@ impl JsContext<'_> {
     /// latter the calling script's base URL, and a handler the document's).
     pub fn compile_function_body(&mut self, params: &str, body: &str) -> JsResult<JsValue> {
         self.vm.tick()?;
-        compile_function_parts(self, "<HostFunction>", params, body, false, false)
+        compile_function_parts(self, "<HostFunction>", None, params, body, false, false, &[])
+    }
+
+    /// Like `compile_function_body`, with a host-supplied function name and signature.
+    /// The name is metadata, never parsed as part of the function body.
+    pub fn compile_named_function_body(&mut self, name: &str, params: &str, body: &str) -> JsResult<JsValue> {
+        self.compile_scoped_function_body(name, params, body, &[])
+    }
+
+    /// Host-defined object environment records, innermost first, outside the
+    /// function's own bindings. The function body keeps its own strictness.
+    pub fn compile_scoped_function_body(&mut self, name: &str, params: &str, body: &str, scopes: &[ObjId]) -> JsResult<JsValue> {
+        self.vm.tick()?;
+        compile_function_parts(self, "<HostFunction>", Some(name), params, body, false, false, scopes)
     }
 }
 
 fn compile_function_parts(
-    cx: &mut JsContext<'_>, source_name: &str, params: &str, body: &str, is_async: bool, is_generator: bool,
+    cx: &mut JsContext<'_>, source_name: &str, host_name: Option<&str>, params: &str, body: &str, is_async: bool, is_generator: bool, scopes: &[ObjId],
 ) -> JsResult<JsValue> {
     let vm = &mut *cx.vm;
-    vm.check_alloc(params.len().saturating_add(body.len()))?;
+    vm.check_alloc(params.len().saturating_add(body.len()).saturating_add(host_name.map_or(0, str::len)))?;
     let active_module = vm.frames.last().and_then(|f| vm.heap.func(f.func).module_id());
     let filename = vm.heap.alloc_str(source_name);
     let compiled = vm.parse_and_compile(
-        |atoms| crate::parser::parse_function_flags(params, body, atoms, is_async, is_generator),
+        |atoms| crate::parser::parse_function_flags(params, body, atoms, is_async, is_generator, host_name),
         |(ast, root), atoms, heap| crate::compiler::compile(
-            &ast, root, atoms, heap, filename, crate::compiler::CompileMode::DynamicFunction(active_module),
+            &ast, root, atoms, heap, filename, crate::compiler::CompileMode::DynamicFunction(active_module, scopes.len()),
         ),
     );
     vm.charge_atoms();
     let func = compiled.map_err(|e| vm.throw_error(crate::error::ErrorKind::SyntaxError, &e.message))?;
-    Ok(cx.closure_object(func, Vec::new(), None))
+    let captures = scopes.iter().map(|&obj| vm.heap.alloc_upvalue(crate::gc::Upvalue::Closed(JsValue::from_obj(obj)))).collect();
+    Ok(cx.closure_object(func, captures, None))
 }
 
 fn call(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

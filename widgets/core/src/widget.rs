@@ -32,6 +32,7 @@ thread_local! {
 struct StackDescent(DescentState);
 
 impl StackDescent {
+    #[cfg_attr(relax, relax(hot))]
     fn enter(resuming: impl FnOnce() -> bool) -> Option<Self> {
         let marker = 0u8;
         let here = std::hint::black_box(&marker) as *const u8 as usize;
@@ -869,7 +870,7 @@ impl ComponentRegistry for WidgetRegistry {
     }
 
     fn component_type(&self) -> LiveId {
-        live_id!(Widget)
+        id!(Widget)
     }
 
     fn get_component_info(&self, name: LiveId) -> Option<ComponentInfo> {
@@ -1075,6 +1076,7 @@ impl OptionWidgetRefExt for Option<WidgetRef> {
 }
 
 impl WidgetRef {
+    #[cfg_attr(relax, relax(hot))]
     fn descend(&self, op: &'static str, drawing: Option<u64>) -> Option<StackDescent> {
         let guard = StackDescent::enter(|| drawing.is_some_and(|id| {
             self.0.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|w| w.pending_draw == Some(id)))
@@ -1233,7 +1235,7 @@ impl WidgetRef {
         // `ui.some_label.set_visible(false)` raised "method not found" — the
         // one call a responsive layout leans on hardest, silently refused on
         // every leaf widget.
-        if method == live_id!(set_visible) {
+        if method == id!(set_visible) {
             let Some(args_obj) = args.as_object() else {
                 return ScriptAsyncResult::Return(NIL);
             };
@@ -1254,7 +1256,7 @@ impl WidgetRef {
             vm.with_cx_mut(|cx| self.set_visible(cx, visible));
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(visible) {
+        if method == id!(visible) {
             return ScriptAsyncResult::Return(self.visible().into());
         }
         ScriptAsyncResult::MethodNotFound
@@ -1565,6 +1567,13 @@ impl WidgetRef {
         WidgetRef::empty()
     }
 
+    /// Tells the tree this widget's children as they are now, unless it is being borrowed.
+    pub(crate) fn refresh_tree(&self, cx: &Cx) {
+        if let Ok(Some(inner)) = self.0.try_borrow().as_deref() {
+            cx.widget_tree().refresh_from_borrowed(inner.widget.widget_uid(), |visit| inner.widget.children(visit));
+        }
+    }
+
     pub fn widget(&self, cx: &Cx, path: &[LiveId]) -> WidgetRef {
         let tree = cx.widget_tree();
         if let Ok(inner) = self.0.try_borrow() {
@@ -1643,6 +1652,7 @@ impl WidgetRef {
         results
     }
 
+    #[cfg_attr(relax, relax(hot))]
     pub fn draw_walk(&self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let Some(_descent) = self.descend("draw_walk", Some(cx.redraw_id())) else { return DrawStep::done() };
         let _phase = makepad_draw::makepad_platform::thread::ui_phase(
@@ -1811,6 +1821,7 @@ impl WidgetRef {
         DrawStep::done()
     }
 
+    #[cfg_attr(relax, relax(hot))]
     pub fn walk(&self, cx: &mut Cx) -> Walk {
         let Some(_descent) = self.descend("walk", None) else { return Walk::default() };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
@@ -1839,6 +1850,7 @@ impl WidgetRef {
         }
     }
 
+    #[cfg_attr(relax, relax(hot))]
     pub fn visible(&self) -> bool {
         if let Some(inner) = self.0.borrow().as_ref() {
             return inner.widget.visible();
@@ -1887,9 +1899,13 @@ impl WidgetRef {
         }
     }
 
+    /// Reaches the widget only when its state differs, so a widget with a `set_disabled` of its own
+    /// needs a [`Widget::disabled`] that answers it.
     pub fn set_disabled(&self, cx: &mut Cx, disabled: bool) {
         if let Some(inner) = self.0.borrow_mut().as_mut() {
-            return inner.widget.set_disabled(cx, disabled);
+            if inner.widget.disabled(cx) != disabled {
+                inner.widget.set_disabled(cx, disabled);
+            }
         }
     }
 
@@ -2568,6 +2584,7 @@ impl<T: Clone> Default for DrawStateWrap<T> {
     }
 }
 
+#[cfg_attr(relax, relax(hot))]
 impl<T: Clone> DrawStateWrap<T> {
     pub fn begin(&mut self, cx: &mut CxDraw, init: T) -> bool {
         if self.redraw_id != cx.redraw_id() {
@@ -2655,7 +2672,7 @@ pub fn finish_widget_register(
     ScriptValue::script_proto(vm);
     vm.heap_mut().define_type_property(
         value.into(),
-        live_id!(a11y),
+        id!(a11y),
         ScriptValue::script_type_id_static(),
     );
     vm.heap_mut().freeze_component(value.into());
@@ -2785,7 +2802,7 @@ mod tests {
 
     fn first_child_chain(root: &WidgetRef) -> Vec<WidgetRef> {
         let mut chain = Vec::new();
-        let mut node = root.child(live_id!(branch));
+        let mut node = root.child(id!(branch));
         while !node.is_empty() {
             let next = node.child(LiveId(0));
             chain.push(node);
@@ -2802,7 +2819,7 @@ mod tests {
             let mut list = DrawList2d::new(&mut cx);
             with_widget_stack_budget(48 * 1024, || {
                 let root = nested_views(&mut cx, 200);
-                let sibling = root.child(live_id!(sibling));
+                let sibling = root.child(id!(sibling));
                 let scan = ScanEvent::default();
                 root.handle_event(&mut cx, &Event::Scan(scan.clone()), &mut Scope::empty());
                 draw_nested_views(&mut cx, &root, &pass, &mut list);
@@ -2819,7 +2836,7 @@ mod tests {
             let root = nested_views(&mut cx, 64);
             let chain = first_child_chain(&root);
             assert_eq!(chain.len(), 64, "the normal apply built every view");
-            let sibling = root.child(live_id!(sibling));
+            let sibling = root.child(id!(sibling));
             WIDGET_STACK_REFUSALS.with_borrow_mut(BTreeMap::clear);
             with_widget_stack_budget(12 * 1024, || {
                 root.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());

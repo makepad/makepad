@@ -868,6 +868,7 @@ mod tests {
             ("local".into(), "AI hub · 91 · Qwen3.5 4B".into(), None),
             ("hub:claude-cli".into(), "AI hub · 91 · Claude Code".into(), None),
             ("hub:claude-cli:claude-fable-5-2".into(), "AI hub · 91 · Claude Code · Fable 5.2".into(), None),
+            ("hub:claude-cli:claude-opus-5-6".into(), "AI hub · 91 · Claude Code · Opus 5.6".into(), None),
             ("hub:claude-cli:claude-opus-5-5".into(), "AI hub · 91 · Claude Code · Opus 5.5".into(), None),
             ("hub:claude-cli:claude-sonnet-5-5".into(), "AI hub · 91 · Claude Code · Sonnet 5.5".into(), None),
             ("hub:qwen3.8-27b".into(), "AI hub · 73 · Qwen3.8 27B".into(), None),
@@ -881,8 +882,8 @@ mod tests {
         assert_eq!((qwen.hub_model.as_deref(), qwen.claude_model), (Some("qwen3.8-27b"), None));
         // Local AI only: the hub's Claude is a cloud model, on every Claude model.
         let locked = offer_rows(&offers, None, false, true);
-        assert!(locked[1..5].iter().all(|row| row.unavailable.as_deref() == Some("local AI only")), "{locked:?}");
-        assert_eq!(locked[5].unavailable, None);
+        assert!(locked[1..6].iter().all(|row| row.unavailable.as_deref() == Some("local AI only")), "{locked:?}");
+        assert_eq!(locked[6].unavailable, None);
         // A hub with only its Claude: the election has nothing local to pick.
         let only = offer_rows(&offers[..1], None, false, false);
         assert_eq!(only[0].unavailable.as_deref(), Some("no local model on the hubs"));

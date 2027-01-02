@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Where a panic site's address is defined: (block, instruction, site).
+type SiteDef = (usize, usize, u32);
+
+fn site_addr(i: &Inst, reg: VReg, site: impl Fn(relax_backend::rir::Sym) -> Option<u32>) -> Option<u32> {
+    match *i {
+        Inst::Addr(r, s) if r == reg => site(s),
+        _ => None,
+    }
+}
+
+/// The definition right in front of the panic call, where lowering emits it: the last
+/// instruction of the current block.
+fn site_in_front(blocks: &relax_backend::rir::InstSlab, cur: usize, reg: VReg, site: impl Fn(relax_backend::rir::Sym) -> Option<u32>) -> Option<SiteDef> {
+    let (last, rest) = blocks.insts(cur).split_last()?;
+    Some((cur, rest.len(), site_addr(last, reg, site)?))
+}
+
+/// The first definition in the body, wherever it is.
+fn site_anywhere(blocks: &relax_backend::rir::InstSlab, reg: VReg, site: impl Fn(relax_backend::rir::Sym) -> Option<u32>) -> Option<SiteDef> {
+    blocks.iter().enumerate().find_map(|(b, x)| x.insts.iter().enumerate().find_map(|(k, i)| Some((b, k, site_addr(i, reg, &site)?))))
+}
+
 impl<'a> Lcx<'a> {
     /// The overflow checks code that inherits them has (rustc's `#[rustc_inherit_overflow_checks]`,
     /// `intrinsics::overflow_checks`): in a std crate the program's, which std is compiled for
@@ -28,28 +50,48 @@ impl<'a> Lcx<'a> {
         Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new())))
     }
 
-    pub(super) fn emit(&mut self, i: Inst) {
+    /// The panic site whose index `reg` holds: where its address is defined (block, instruction),
+    /// then its file, line, column and message.
+    fn panic_site(&self, reg: VReg) -> ((usize, usize), u32, usize, usize, String) {
+        let site = |s: relax_backend::rir::Sym| match self.u.syms.kind(s.id) {
+            Some(crate::syms::SymKind::Site(n)) => Some(n),
+            _ => None,
+        };
+        let front = site_in_front(&self.f.blocks, self.cur as usize, reg, site);
+        if front.is_some() && relax_backend::rir::verify_passes_on() {
+            assert_eq!(front, site_anywhere(&self.f.blocks, reg, site), "relax: a panic site defined twice in {}", self.f.name());
+        }
+        let (b, k, id) = front.or_else(|| site_anywhere(&self.f.blocks, reg, site)).expect("a panic site must be a compile-time site");
+        let (file, pos, msg) = {
+            let sites = self.u.sites.lock().unwrap_or_else(|e| e.into_inner());
+            let site = &sites[id as usize];
+            (site.file, site.pos, site.msg.clone())
+        };
+        let (line, col) = self.u.prog.files[file as usize].location(pos);
+        ((b, k), file, line, col, msg)
+    }
+
+    /// A runtime call's symbol, arguments and results.
+    fn host_call(&self, i: &Inst) -> Option<(Sym, Vec<VReg>, Vec<VReg>)> {
+        match self.f.ops.as_call(i)? {
+            CallRef { callee: Callee::Host(s), args, rets, .. } => Some((s, args.to_vec(), rets.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn lower_host_call(&mut self, i: Inst) -> Inst {
         // Web runtime helpers are program code, before capture and native tracing.
         // Keeping this at RIR construction also covers compiler-generated checks.
-        let i = if self.u.web_target {
-            match i {
-                Inst::Call(Callee::Host(s), mut args, rets) => {
+        if self.u.web_target {
+            match self.host_call(&i) {
+                Some((s, mut args, rets)) => {
                     let name = match self.u.syms.kind(s.id) { Some(crate::syms::SymKind::Rt(n)) => n, _ => "" };
                     match name {
-                        "str_eq" | "divrem128" | "wide_f32" | "wide_f64" => Inst::Call(self.web_helper("web_runtime", name), args, rets),
-                        "fmod" | "fmodf" => Inst::Call(self.web_helper("libm", name), args, rets),
+                        "str_eq" | "divrem128" | "wide_f32" | "wide_f64" => self.f.ops.call(self.web_helper("web_runtime", name), args, rets),
+                        "fmod" | "fmodf" => self.f.ops.call(self.web_helper("libm", name), args, rets),
                         "panic_site" | "panic_bounds" => {
                             let site_reg = args.pop().expect("panic site argument");
-                            let site_id = self.f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| match i {
-                                Inst::Addr(r, s) if *r == site_reg => match self.u.syms.kind(s.id) { Some(crate::syms::SymKind::Site(n)) => Some(n), _ => None },
-                                _ => None,
-                            }).expect("web panic site must be a compile-time site");
-                            let (file, pos, msg) = {
-                                let sites = self.u.sites.lock().unwrap_or_else(|e| e.into_inner());
-                                let site = &sites[site_id as usize];
-                                (site.file, site.pos, site.msg.clone())
-                            };
-                            let (line, col) = self.u.prog.files[file as usize].location(pos);
+                            let (_, file, line, col, msg) = self.panic_site(site_reg);
                             if name == "panic_site" {
                                 let sym = self.u.lit_sym(msg.as_bytes());
                                 args.push(self.sym_val(sym));
@@ -62,51 +104,31 @@ impl<'a> Lcx<'a> {
                             args.push(self.iconst(file.len() as i64));
                             args.push(self.iconst(line as i64));
                             args.push(self.iconst(col as i64));
-                            Inst::Call(self.web_helper("web_runtime", name), args, rets)
+                            self.f.ops.call(self.web_helper("web_runtime", name), args, rets)
                         }
-                        _ => Inst::Call(Callee::Host(s), args, rets),
+                        _ => i,
                     }
                 }
-                i => i,
+                None => i,
             }
         } else if self.u.aot_target {
-            match i {
-                Inst::Call(Callee::Host(s), mut args, rets) => {
+            match self.host_call(&i) {
+                Some((s, mut args, rets)) => {
                     let name = match self.u.syms.kind(s.id) { Some(crate::syms::SymKind::Rt(n)) => n, _ => "" };
                     match name {
                         "divrem128" | "str_eq" => {
                             let helper = if name == "divrem128" { "__relax_divrem128" } else { "__relax_str_eq" };
                             if let Some(def) = self.u.aot_builtins_fn(helper) {
-                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                                self.f.ops.call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
                             } else {
-                                Inst::Call(Callee::Host(s), args, rets)
+                                i
                             }
                         }
                         "panic_site" | "panic_bounds" => {
                             let site_reg = args.pop().expect("panic site argument");
-                            let mut site_id = None;
-                            for blk in &mut self.f.blocks {
-                                for inst in &mut blk.insts {
-                                    if let Inst::Addr(r, sym) = *inst {
-                                        if r == site_reg {
-                                            if let Some(crate::syms::SymKind::Site(n)) = self.u.syms.kind(sym.id) {
-                                                site_id = Some(n);
-                                                // Neutralize SymKind::Site so zero host panic-site symbols survive into RIR.
-                                                *inst = Inst::Iconst(r, 0);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if site_id.is_some() { break; }
-                            }
-                            let site_id = site_id.expect("AOT panic site must be a compile-time site");
-                            let (file, pos, msg) = {
-                                let sites = self.u.sites.lock().unwrap_or_else(|e| e.into_inner());
-                                let site = &sites[site_id as usize];
-                                (site.file, site.pos, site.msg.clone())
-                            };
-                            let (line, col) = self.u.prog.files[file as usize].location(pos);
+                            let ((b, k), file, line, col, msg) = self.panic_site(site_reg);
+                            // Neutralize SymKind::Site so zero host panic-site symbols survive into RIR.
+                            self.f.blocks.at_mut(b).set(k, Inst::Iconst(site_reg, 0));
                             let file_path = self.u.prog.file_paths[file as usize].clone();
                             let loc_sym = crate::lower::glue::location_const(self.u, &file_path, line as u32, col as u32);
                             let loc_reg = self.sym_val(loc_sym);
@@ -116,41 +138,55 @@ impl<'a> Lcx<'a> {
                                 args.push(self.iconst(msg.len() as i64));
                                 args.push(loc_reg);
                                 let def = self.u.core_path(&["panicking", "panic_str"]).expect("core::panicking::panic_str");
-                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                                self.f.ops.call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
                             } else {
                                 args.push(loc_reg);
                                 let def = self.u.core_path(&["panicking", "panic_bounds"]).expect("core::panicking::panic_bounds");
-                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                                self.f.ops.call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
                             }
                         }
-                        _ => Inst::Call(Callee::Host(s), args, rets),
+                        _ => i,
                     }
                 }
-                i => i,
+                None => i,
             }
+        } else { i }
+    }
+
+    #[inline(always)]
+    pub(super) fn emit(&mut self, i: Inst) {
+        if i.is_call() {
+            self.emit_call_inst(i);
+        } else {
+            self.push_inst(i);
+        }
+    }
+
+    #[inline(always)]
+    fn push_inst(&mut self, i: Inst) {
+        self.f.used_features |= i.ir_features(&self.f.ops);
+        self.f.blocks.at_mut(self.cur as usize).push(i, ((self.b.file as u64) << 32) | self.pos as u64);
+    }
+
+    fn emit_call_inst(&mut self, i: Inst) {
+        let i = if matches!(i, Inst::CallExt(_)) && (self.u.web_target || self.u.aot_target) {
+            self.lower_host_call(i)
         } else { i };
-        // a call that may unwind while something needs dropping: an Invoke whose unwind edge
-        // runs the drops (rustc MIR: the call terminator's `unwind: Cleanup(bb)`)
-        let pad = match &i {
-            Inst::Call(c, _, _) if self.nounwind == 0 && self.dead_blk != Some(self.cur) && self.may_unwind(c) => match self.pad_fixed {
-                Some(p) => p,
-                None if self.cleanup_needed() => Some(self.cleanup_pad()),
-                None => None,
-            },
-            _ => None,
-        };
-        let b = &mut self.f.blocks[self.cur as usize];
-        self.f.used_features |= i.ir_features();
-        b.insts.push(i);
-        b.pos.push(((self.b.file as u64) << 32) | self.pos as u64);
-        if let Some(pad) = pad {
+        // A call with a cleanup edge terminates its block with Invoke.
+        let pad = if self.nounwind == 0 && self.dead_blk != Some(self.cur)
+            && self.f.ops.as_call(&i).is_some_and(|call| self.may_unwind(&call.callee)) {
+            self.unwind_target()
+        } else { None };
+        self.push_inst(i);
+        // A pad that only resumes is what a plain call does.
+        if let Some(pad) = pad.filter(|p| self.scratch.pad_cache.get(&[][..]) != Some(p)) {
             let next = self.f.block();
             self.term(Term::Invoke(next, pad));
             self.switch(next);
         }
     }
 
-    /// Calls that can start or pass on unwinding: Relax code and the panic entries.
+    /// Calls that can start or pass on unwinding: Relax code, C-unwind calls and the panic entries.
     pub(super) fn may_unwind(&self, c: &Callee) -> bool {
         match c {
             // every Relax callee may unwind here: whether one was compiled (and found nounwind)
@@ -158,7 +194,7 @@ impl<'a> Lcx<'a> {
             // invokes of the build's inline candidates found nounwind (opt::demote_invokes)
             Callee::Part(_) | Callee::Fn(_) => true,
             Callee::Indirect(_) => true,
-            Callee::CFn(_, s) | Callee::CIndirect(_, s) => s.unwinds,
+            Callee::CFn(_, s) | Callee::CIndirect(_, s) | Callee::CHost(_, s) => self.f.ops.csig(*s).unwinds,
             Callee::Host(a) => *a == self.u.rs.panic_site || *a == self.u.rs.panic_bounds || *a == self.u.rs.panic_impl,
             _ => false,
         }
@@ -169,7 +205,16 @@ impl<'a> Lcx<'a> {
         if !self.unwind_on() {
             return false;
         }
-        !self.stmt_temps.is_empty() || !self.scope_locals.is_empty() || !self.scope_temps.is_empty()
+        !self.scratch.stmt_temps.is_empty() || !self.scratch.scope_locals.is_empty() || !self.scratch.scope_temps.is_empty()
+    }
+
+    /// Where a call emitted now unwinds to: the pad set for it, else this frame's cleanup.
+    pub(super) fn unwind_target(&mut self) -> Option<u32> {
+        match self.pad_fixed {
+            Some(pad) => pad,
+            None if self.cleanup_needed() => Some(self.cleanup_pad()),
+            None => None,
+        }
     }
 
     /// The cleanup pad for the current drop state: the drops an early return would run
@@ -197,15 +242,15 @@ impl<'a> Lcx<'a> {
             h.write_u32(x.0 .0);
             h.write_u32(x.1 .0);
             h.write_u32(x.2.map_or(u32::MAX, |f| f.0));
-            if let Some(es) = x.2.and_then(|f| self.temp_moved.get(&f.0)) {
+            if let Some(es) = x.2.and_then(|f| self.rare.as_ref().and_then(|r| r.temp_moved.get(&f.0))) {
                 h.write_usize(es.len());
             }
         };
-        for i in 0..self.scope_marks.len() {
+        for i in 0..self.scratch.scope_marks.len() {
             h.write_usize(0x5c09e);
-            h.write_usize(self.scope_marks[i].stmt);
-            h.write_usize(self.scope_marks[i].tail.unwrap_or(usize::MAX));
-            for &li in &self.scope_locals[self.scope_local_range(i)] {
+            h.write_usize(self.scratch.scope_marks[i].stmt);
+            h.write_usize(self.scratch.scope_marks[i].tail.unwrap_or(usize::MAX));
+            for &li in &self.scratch.scope_locals[self.scope_local_range(i)] {
                 h.write_u32(li);
                 h.write_u32(self.scratch.drop_flags[li as usize].map_or(u32::MAX, |f| f.0));
                 match &self.scratch.locals[li as usize] {
@@ -218,20 +263,20 @@ impl<'a> Lcx<'a> {
                     }
                     None => h.write_u32(u32::MAX - 1),
                 }
-                if let Some(es) = self.field_moved.get(&li) {
+                if let Some(es) = self.rare.as_ref().and_then(|r| r.field_moved.get(&li)) {
                     h.write_usize(es.len());
                 }
             }
             let range = self.scope_temp_range(i);
-            for x in &self.scope_temps[range.clone()] {
+            for x in &self.scratch.scope_temps[range.clone()] {
                 temp(&mut h, x);
             }
-            for &p in &self.scope_temp_pos[range] {
+            for &p in &self.scratch.scope_temp_pos[range] {
                 h.write_usize(p);
             }
         }
         h.write_usize(0x7e3b);
-        for x in &self.stmt_temps {
+        for x in &self.scratch.stmt_temps {
             temp(&mut h, x);
         }
         h.finish()
@@ -244,27 +289,29 @@ impl<'a> Lcx<'a> {
         let was_building = std::mem::replace(&mut self.building_pad, true);
         self.dead_blk = None;
         self.nounwind += 1;
-        let mut next = match self.pad_cache.get(&Vec::new()) {
+        let mut next = match self.scratch.pad_cache.get(&Vec::new()) {
             Some(&b) => b,
             None => {
                 let b = self.f.block();
                 self.switch(b);
                 self.term(Term::Resume);
-                self.pad_cache.insert(Vec::new(), b);
+                self.scratch.pad_cache.insert(Vec::new(), b);
                 b
             }
         };
+        let mut key = Vec::new();
         for a in acts.iter().rev() {
-            let mut key = self.drop_act_key(a);
+            key.clear();
+            self.drop_act_key(a, &mut key);
             key.push(0x7000_0000_0000_0000 | next as u64);
-            next = match self.pad_cache.get(&key) {
+            next = match self.scratch.pad_cache.get(&key) {
                 Some(&b) => b,
                 None => {
                     let b = self.f.block();
                     self.switch(b);
                     self.emit_drop_act(a);
                     self.goto(next);
-                    self.pad_cache.insert(key, b);
+                    self.scratch.pad_cache.insert(std::mem::take(&mut key), b);
                     b
                 }
             };
@@ -280,7 +327,8 @@ impl<'a> Lcx<'a> {
 
     /// Runs the drops `seq` on the current path. A drop that panics unwinds into the drops
     /// after it and then the cleanup of everything still live (rustc drop elaboration: a
-    /// drop's unwind edge goes to the next drop), never into itself.
+    /// drop's unwind edge goes to the next drop), never into itself. Only a drop that can
+    /// unwind gets a pad.
     pub(super) fn emit_drop_seq(&mut self, seq: Vec<DropAct>) {
         if self.dead_blk == Some(self.cur) || seq.is_empty() {
             return;
@@ -291,23 +339,28 @@ impl<'a> Lcx<'a> {
             }
             return;
         }
-        let outer: Vec<DropAct> = self.exit_actions(0, 0).into_iter().filter(|a| !seq.contains(a)).collect();
+        let mut outer: Option<Vec<DropAct>> = None;
         let saved = self.pad_fixed.take();
         for k in 0..seq.len() {
-            let mut rest: Vec<DropAct> = seq[k + 1..].to_vec();
-            rest.extend(outer.iter().cloned());
-            let pad = if rest.is_empty() { None } else { Some(self.pad_for(&rest)) };
+            let mut pad = None;
+            if self.drop_act_may_unwind(&seq[k]) {
+                if outer.is_none() { outer = Some(self.exit_actions(0, 0).into_iter().filter(|a| !seq.contains(a)).collect()); }
+                let mut rest: Vec<DropAct> = seq[k + 1..].to_vec();
+                rest.extend(outer.iter().flatten().cloned());
+                if !rest.is_empty() { pad = Some(self.pad_for(&rest)); }
+            }
             self.pad_fixed = Some(pad);
             self.emit_drop_act(&seq[k]);
         }
         self.pad_fixed = saved;
     }
 
+    #[inline]
     pub(super) fn term(&mut self, t: Term) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        self.f.used_features |= t.ir_features();
+        let mut b = self.f.blocks.at_mut(self.cur as usize);
+        self.f.used_features |= t.ir_features(&self.f.ops);
         b.term = t;
-        b.term_pos = ((self.b.file as u64) << 32) | self.pos as u64;
+        b.set_term_pos(((self.b.file as u64) << 32) | self.pos as u64);
     }
 
     pub(super) fn goto(&mut self, target: u32) {
@@ -325,6 +378,7 @@ impl<'a> Lcx<'a> {
         self.dead_blk = Some(b);
     }
 
+    #[inline]
     pub(super) fn iconst(&mut self, v: i64) -> VReg {
         let d = self.f.vreg(Cls::I);
         self.emit(Inst::Iconst(d, v));
@@ -349,6 +403,7 @@ impl<'a> Lcx<'a> {
     }
 
     /// A symbol's value (an address, a site index) in a vreg (syms.rs).
+    #[inline]
     pub(super) fn sym_val(&mut self, s: relax_backend::rir::Sym) -> VReg {
         let d = self.f.vreg(Cls::I);
         self.emit(Inst::Addr(d, s));
@@ -381,34 +436,40 @@ impl<'a> Lcx<'a> {
         let epoch = self.u.tcx.collect_epoch.load(std::sync::atomic::Ordering::Relaxed);
         if epoch != self.query_epoch {
             self.query_epoch = epoch;
-            self.layouts.clear();
-            self.drop_types.clear();
-            self.trait_methods.clear();
+            self.scratch.layouts.clear();
+            self.scratch.drop_types.clear();
+            self.scratch.trait_methods.clear();
         }
     }
 
+    #[inline]
     pub(super) fn layout(&mut self, t: TyId) -> &'static Layout {
         self.refresh_queries();
+        if let Some(&l) = self.scratch.layouts.get(&t) {
+            return l;
+        }
+        self.compute_layout(t)
+    }
+
+    fn compute_layout(&mut self, t: TyId) -> &'static Layout {
         let u = self.u;
-        let (l, too_big) = match self.layouts.get(&t) {
-            Some(&l) => (l, false),
-            None => {
-                let erased = u.tcx.tys.erase_regions(t);
-                let (l, served) = u.layout_of_served(erased);
-                // A wide parameter or return uses the two-word ABI even in a pure copy.
-                if l.size == 16 && self.is_wide(t) || matches!(*u.tcx.tys.kind(t),
-                    TyKind::Shape(id) if u.tcx.tys.shape_flags(id) & crate::types::shape::SHAPE_INT128 != 0) {
-                    self.f.used_features |= IrFeature::Int128.bit();
-                }
-                if served.is_empty() { self.partial_tys.remove(&t); } else { self.partial_tys.insert(t, served); }
-                self.check_explicit_discriminants(t);
-                let too_big = u.lay.is_too_big(erased);
-                if !too_big { self.layouts.insert(t, l); }
-                (l, too_big)
-            }
-        };
-        if too_big {
-            let t = u.tcx.tys.erase_regions(t);
+        let erased = u.tcx.tys.erase_regions(t);
+        let (l, served) = u.layout_of_served(erased);
+        // A wide parameter or return uses the two-word ABI even in a pure copy.
+        if l.size == 16 && self.is_wide(t) || matches!(*u.tcx.tys.kind(t),
+            TyKind::Shape(id) if u.tcx.tys.shape_flags(id) & crate::types::shape::SHAPE_INT128 != 0) {
+            self.f.used_features |= IrFeature::Int128.bit();
+        }
+        if !served.is_empty() {
+            self.rare_mut().partial_tys.insert(t, served);
+        } else if let Some(r) = &mut self.rare {
+            r.partial_tys.remove(&t);
+        }
+        self.check_explicit_discriminants(t);
+        if !u.lay.is_too_big(erased) {
+            self.scratch.layouts.insert(t, l);
+        } else {
+            let t = erased;
             let ts = crate::typeck::ty_to_string(false, &self.u.prog, &self.u.tcx, t);
             // (rustc: a layout of at least obj_size_bound bytes is a SizeOverflow error)
             if u.size_overflows(t) {
@@ -422,7 +483,14 @@ impl<'a> Lcx<'a> {
 
     // rustc_codegen_ssa/src/mir/mod.rs: FunctionCx::monomorphize. Identity
     // bodies stay shared with typeck/borrowck; codegen normalizes only reads.
+    #[inline]
     pub(super) fn monomorphize(&self, t: TyId) -> TyId {
+        use crate::types::TypeFlags;
+        let tys = &self.u.tcx.tys;
+        let flags = tys.flags(t);
+        if !flags.intersects(TypeFlags::HAS_ALIAS) {
+            return if flags.intersects(TypeFlags::HAS_FREE_REGIONS) { tys.erase_regions(t) } else { t };
+        }
         self.u.tcx.normalize_erasing_regions(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), t)
     }
 
@@ -431,18 +499,28 @@ impl<'a> Lcx<'a> {
         self.u.tcx.tys.list(l).iter().map(|&t| self.monomorphize(t)).collect()
     }
 
+    pub(super) fn mono_args(&self, args: crate::types::TyList) -> crate::types::TyList {
+        let tys = &self.u.tcx.tys;
+        if tys.list(args).iter().all(|&t| self.monomorphize(t) == t) { args }
+        else { tys.mk_list(&self.mono_list(args)) }
+    }
+
     pub(super) fn mono_method(&self, m: crate::typeck::MethodRes) -> MonoMethod {
         MonoMethod { def: m.def, derefs: m.derefs as usize, autoref: m.autoref, args: self.mono_list(m.args) }
     }
 
+    #[inline]
     pub(super) fn body_ty(&self, e: ExprId) -> TyId { self.monomorphize(self.b.ty(e)) }
 
+    #[inline]
     pub(super) fn body_pty(&self, p: PatId) -> TyId { self.monomorphize(self.b.pty(p)) }
 
+    #[inline]
     pub(super) fn kind(&self, t: TyId) -> TyKind {
         self.kind_ref(t).clone()
     }
 
+    #[inline]
     pub(super) fn kind_ref(&self, t: TyId) -> &'a TyKind {
         self.u.tcx.tys.kind(self.monomorphize(t))
     }
@@ -450,25 +528,29 @@ impl<'a> Lcx<'a> {
     pub(super) fn needs_drop_glue(&mut self, t: TyId) -> bool {
         // These kinds own no values. Avoid even the
         // shared needs_drop query (and the local map) for scalar and pointer operands.
-        if matches!(self.u.tcx.tys.kind(t), TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Str | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..)) {
+        if t == self.u.tcx.tys.unit || matches!(self.u.tcx.tys.kind(t), TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Str | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..)) {
             return false;
         }
         self.refresh_queries();
-        if let Some(&drop) = self.drop_types.get(&t) {
+        if let Some(&drop) = self.scratch.drop_types.get(&t) {
             return drop;
         }
         let drop = self.u.needs_drop_glue(t);
-        self.drop_types.insert(t, drop);
+        self.scratch.drop_types.insert(t, drop);
         drop
     }
 
     pub(super) fn resolve_instance(&mut self, d: DefId, args: &[TyId]) -> crate::instance::Instance {
+        self.resolve_instance_list(d, self.u.tcx.tys.mk_list(args))
+    }
+
+    pub(super) fn resolve_instance_list(&mut self, d: DefId, args: crate::types::TyList) -> crate::instance::Instance {
         self.refresh_queries();
-        let key = (d, self.u.tcx.tys.mk_list(args));
-        if let Some(found) = self.trait_methods.get(&key) { return found.clone(); }
+        let key = (d, args);
+        if let Some(found) = self.scratch.trait_methods.get(&key) { return *found; }
         let found = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog,
-            crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, args);
-        self.trait_methods.insert(key, found.clone());
+            crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, self.u.tcx.tys.list(args));
+        self.scratch.trait_methods.insert(key, found);
         found
     }
 
@@ -501,29 +583,90 @@ impl<'a> Lcx<'a> {
         matches!(u.lay.unsized_tail(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t), Some((_, tl)) if matches!(u.tcx.tys.kind(tl), TyKind::Dyn(..)))
     }
 
-    /// Alignment of the sized fields of an unsized type (1 for a bare `dyn`).
-    pub(super) fn sized_prefix_align(&mut self, t: TyId) -> u32 {
-        match self.kind(t) {
-            TyKind::Dyn(..) | TyKind::Str | TyKind::Slice(_) => 1,
-            TyKind::Adt(d, args, _) => {
-                let adt = match self.u.tcx.adts.get(&d) {
-                    Some(a) => a,
-                    None => return 1,
-                };
-                let nf = match adt.variants.first() {
-                    Some(v) => v.fields.len(),
-                    None => return 1,
-                };
-                let mut a = 1;
-                for i in 0..nf {
-                    let ft = self.u.tcx.field_ty(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, 0, i as u32, self.u.tcx.tys.list(args));
-                    let fa = if i + 1 == nf && self.unsized_ty(ft) { self.sized_prefix_align(ft) } else { self.layout(ft).align };
-                    a = a.max(fa);
-                }
+    /// What a struct with a `dyn` tail has before the tail: the end and the alignment of its sized
+    /// fields (they may be reordered, the tail stays last), its `repr(packed(n))` (0: none) and the
+    /// tail field's type. None for a bare `dyn`.
+    fn dyn_prefix(&mut self, t: TyId) -> Option<(u32, u32, u32, TyId)> {
+        let TyKind::Adt(d, args, _) = self.kind(t) else { return None };
+        let adt = self.u.tcx.adts.get(&d)?;
+        let last = adt.variants.first()?.fields.len().checked_sub(1)?;
+        let (mut end, mut align) = (0, adt.repr_align.max(1));
+        let l = self.layout(t);
+        let field_ty = |s: &Self, j: usize| s.u.tcx.field_ty(&s.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&s.u.prog), d, 0, j as u32, s.u.tcx.tys.list(args));
+        for j in 0..last {
+            let ft = field_ty(self, j);
+            let f = self.layout(ft);
+            end = end.max(l.fields.get(j).copied().unwrap_or(0) + f.size);
+            align = align.max(f.align);
+        }
+        Some((end, align, adt.repr_packed, field_ty(self, last)))
+    }
+
+    /// The run-time alignment of a value of type `t`, a `dyn` or a struct whose tail is one, at any
+    /// depth, with the vtable `vt` (rustc size_and_align_of_dst).
+    pub(super) fn dyn_align(&mut self, t: TyId, vt: VReg) -> VReg {
+        match self.dyn_prefix(t) {
+            None => {
+                let (pm, a) = (self.pmem(), self.f.vreg(Cls::I));
+                self.emit(Inst::Load(pm, a, vt, (VT_ALIGN * self.pb()) as i32));
                 a
             }
-            _ => self.layout(t).align,
+            Some((_, align, packed, tail)) => {
+                let a = self.dyn_align(tail, vt);
+                self.align_with_prefix(a, align, packed)
+            }
         }
+    }
+
+    /// A struct's alignment from its tail's `a` and its sized fields'. `packed(n)` caps every
+    /// field's alignment, the dynamic one too.
+    fn align_with_prefix(&mut self, a: VReg, align: u32, packed: u32) -> VReg {
+        let a = self.cap_align(a, packed);
+        let align = if packed > 0 { align.min(packed) } else { align };
+        if align <= 1 { return a; }
+        let k = self.iconst(align as i64);
+        let less = self.f.vreg(Cls::I);
+        self.emit(Inst::ICmp(Cond::Lt, false, less, a, k));
+        let r = self.f.vreg(Cls::I);
+        self.emit(Inst::Sel(r, less, k, a));
+        r
+    }
+
+    /// The alignment `a` as a field of a `repr(packed(packed))` struct has it (0: not packed).
+    pub(super) fn cap_align(&mut self, a: VReg, packed: u32) -> VReg {
+        if packed == 0 { return a; }
+        let n = self.iconst(packed as i64);
+        let less = self.f.vreg(Cls::I);
+        self.emit(Inst::ICmp(Cond::Lt, false, less, a, n));
+        let r = self.f.vreg(Cls::I);
+        self.emit(Inst::Sel(r, less, a, n));
+        r
+    }
+
+    /// `x` rounded up to the alignment `a`.
+    pub(super) fn align_up(&mut self, x: VReg, a: VReg) -> VReg {
+        let zero = self.iconst(0);
+        let mask = self.ibin(IOp::Sub, false, zero, a);
+        let less = self.f.vreg(Cls::I);
+        self.emit(Inst::IBinI(IOp::Sub, U64, less, a, 1));
+        let sum = self.ibin(IOp::Add, false, x, less);
+        self.ibin(IOp::And, false, sum, mask)
+    }
+
+    /// The run-time size and alignment of a value of type `t` as in [`Self::dyn_align`].
+    pub(super) fn dyn_size_align(&mut self, t: TyId, vt: VReg) -> (VReg, VReg) {
+        let Some((end, align, packed, tail)) = self.dyn_prefix(t) else {
+            let (pm, s) = (self.pmem(), self.f.vreg(Cls::I));
+            self.emit(Inst::Load(pm, s, vt, (VT_SIZE * self.pb()) as i32));
+            return (s, self.dyn_align(t, vt));
+        };
+        let (size, tail_align) = self.dyn_size_align(tail, vt);
+        let at = self.cap_align(tail_align, packed);
+        let end = self.iconst(end as i64);
+        let off = self.align_up(end, at);
+        let end = self.ibin(IOp::Add, false, off, size);
+        let a = self.align_with_prefix(tail_align, align, packed);
+        (self.align_up(end, a), a)
     }
 
     pub(super) fn unsized_ty(&mut self, t: TyId) -> bool {
@@ -604,16 +747,19 @@ impl<'a> Lcx<'a> {
     pub(super) fn new_slot_flagged_at(&mut self, t: TyId, arg: bool, ret: bool) -> (VReg, u32) {
         let l = self.layout(t);
         let s = self.f.slot(l.size, l.align);
-        if let Some(d) = self.partial_tys.get(&t) {
-            self.partial_slots.insert(s, d.clone());
+        if let Some(r) = &mut self.rare {
+            if let Some(d) = r.partial_tys.get(&t) {
+                r.partial_slots.insert(s, d.clone());
+            }
         }
         let sl = &mut self.f.slots[s as usize];
-        sl.born = self.coro.is_none();
-        sl.arg = arg;
-        sl.ret = ret;
+        sl.set_born(self.coro.is_none());
+        sl.set_arg(arg);
+        sl.set_ret(ret);
         let d = self.f.vreg(Cls::I);
         self.emit(Inst::SlotAddr(d, s));
         self.track_storage(s, d, t);
+        if let Some(c) = self.coro.as_mut() { c.origin.slot_ty(s, t); }
         (d, s)
     }
 
@@ -625,18 +771,18 @@ impl<'a> Lcx<'a> {
         }
         // a layout so far is a coroutine's (or a type holding one): its slot must be tracked, or
         // the frame would save it where its storage has ended (E0733 where rustc accepts)
-        let partial = self.partial_slots.contains_key(&s);
+        let partial = self.rare.as_ref().is_some_and(|r| r.partial_slots.contains_key(&s));
         let holds = self.holds_coro(t, 0);
         debug_assert!(!partial || holds, "a slot of a layout so far whose type holds no coroutine");
         if partial || holds {
-            self.sd.push((s, a, None));
+            self.scratch.sd.push((s, a, None));
         }
     }
 
     /// Does a value of type `t` hold a coroutine by value (in a field, an element or a capture,
     /// at any depth, not behind a pointer)? A type the walk does not see into answers yes.
     pub(super) fn holds_coro(&mut self, t: TyId, depth: u32) -> bool {
-        if let Some(&x) = self.holds_coro_memo.get(&t) {
+        if let Some(&x) = self.rare.as_ref().and_then(|r| r.holds_coro_memo.get(&t)) {
             return x;
         }
         if depth > 24 {
@@ -663,7 +809,7 @@ impl<'a> Lcx<'a> {
             TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..) | TyKind::Foreign(_) | TyKind::Dyn(..) => false,
             _ => true,
         };
-        self.holds_coro_memo.insert(t, r);
+        self.rare_mut().holds_coro_memo.insert(t, r);
         r
     }
 
@@ -671,7 +817,7 @@ impl<'a> Lcx<'a> {
     /// local's, a temporary a local takes over whole: `whole` its size), unless it has a depth.
     pub(super) fn storage_lives_to(&mut self, a: VReg, depth: usize, whole: Option<u32>) {
         let slots = &self.f.slots;
-        if let Some(e) = self.sd.iter_mut().rev().find(|e| e.1 == a) {
+        if let Some(e) = self.scratch.sd.iter_mut().rev().find(|e| e.1 == a) {
             if e.2.is_none() && whole.map_or(true, |n| slots[e.0 as usize].size == n) {
                 e.2 = Some(depth);
             }
@@ -681,11 +827,11 @@ impl<'a> Lcx<'a> {
     /// The storage of the tracked slots made since `from` (`sd`'s length then) whose depth
     /// `ends` names ends here, after the drops (none in a cleanup pad, which only unwinds).
     pub(super) fn end_storage(&mut self, from: usize, ends: impl Fn(Option<usize>) -> bool) {
-        if self.coro.is_none() || self.building_pad || self.dead_blk == Some(self.cur) || from >= self.sd.len() {
+        if self.coro.is_none() || self.building_pad || self.dead_blk == Some(self.cur) || from >= self.scratch.sd.len() {
             return;
         }
-        for j in (from..self.sd.len()).rev() {
-            let (s, _, life) = self.sd[j];
+        for j in (from..self.scratch.sd.len()).rev() {
+            let (s, _, life) = self.scratch.sd[j];
             if ends(life) {
                 self.emit(Inst::StorageDead(s));
             }
@@ -697,7 +843,7 @@ impl<'a> Lcx<'a> {
     /// of their statements' temporaries too. A scope's normal end leaves its temporaries to
     /// their statement's end (a pre-2024 block tail's live to the enclosing statement's).
     pub(super) fn end_scope_storage(&mut self, from: usize, exit: bool) {
-        let lo = self.scope_marks.get(from).map_or(self.sd.len(), |m| m.sd);
+        let lo = self.scratch.scope_marks.get(from).map_or(self.scratch.sd.len(), |m| m.sd);
         self.end_storage(lo, |life| life.map_or(exit, |l| l >= from));
     }
 
@@ -717,40 +863,79 @@ impl<'a> Lcx<'a> {
             return true;
         }
         let u = self.u;
-        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
-        let (fts, offs): (Vec<TyId>, Vec<u32>) = match self.kind(t) {
+        let offs = l.fields.iter().copied();
+        match self.kind(t) {
             TyKind::Shape(id) => return u.tcx.tys.shape_abi(id).pointer_at(off).is_some_and(|p| p.nonnull),
             TyKind::Ref(..) | TyKind::FnPtr(..) => return off == 0,
-            TyKind::Tuple(v) => (u.tcx.tys.list(v).to_vec(), l.fields.clone()),
-            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => (u.closure_storage(t).fields, l.fields.clone()),
+            TyKind::Tuple(v) => self.nonnull_in_fields(u.tcx.tys.list(v).iter().copied().zip(offs), off, depth),
+            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => {
+                self.nonnull_in_fields(u.closure_storage(t).fields.into_iter().zip(offs), off, depth)
+            }
             TyKind::Adt(d, args, _) => {
                 let Some(a) = u.tcx.adts.get(&d) else { return false };
                 if a.is_union() {
                     return false;
                 }
                 let (vi, offs) = if !a.is_enum() {
-                    (0, l.fields.clone())
+                    (0, &l.fields)
                 } else {
                     let crate::layout::TagEnc::Single(v) = l.enc else { return false };
                     let Some(offs) = l.variant_fields.get(v as usize) else { return false };
-                    (v, offs.clone())
+                    (v, offs)
                 };
-                let args = u.tcx.tys.list(args);
-                let n = a.variants.get(vi as usize).map_or(0, |v| v.fields.len() as u32);
-                ((0..n).map(|fi| u.tcx.field_ty(&u.prog, env, d, vi, fi, args)).collect(), offs)
+                self.nonnull_in_fields(self.abi_field_types(d, vi, args).zip(offs.iter().copied()), off, depth)
             }
             TyKind::Array(e, _) => {
                 let stride = self.layout(e).size;
                 return stride != 0 && off < l.size && self.nonnull_at(e, off % stride, depth + 1);
             }
-            _ => return false,
-        };
+            _ => false,
+        }
+    }
+
+    fn nonnull_in_fields(&mut self, fields: impl Iterator<Item = (TyId, u32)>, off: u32, depth: usize) -> bool {
+        let ptr = self.pb();
         // fields do not overlap here: the one holding the whole word decides
-        for (f, o) in fts.iter().zip(offs) {
-            if o <= off && off + ptr <= o + self.layout(*f).size {
-                return self.nonnull_at(*f, off - o, depth + 1);
+        for (f, o) in fields {
+            if o <= off && off + ptr <= o + self.layout(f).size {
+                return self.nonnull_at(f, off - o, depth + 1);
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{site_anywhere, site_in_front};
+    use relax_backend::rir::{Cls, Func, Inst, Sym, Term, VReg};
+
+    #[test]
+    fn panic_sites_are_found_in_front_of_their_calls() {
+        const SITES: u32 = 1500;
+        // odd symbols are other data, even ones the sites
+        let site = |s: Sym| (s.id % 2 == 0).then_some(s.id / 2);
+        let mut f = Func::new("sites".into(), 0);
+        f.block();
+        let mut regs = Vec::new();
+        for n in 0..SITES {
+            // as a check lowers: the panic block is made after the one lowering goes on in
+            let (ok, bad) = (f.block(), f.block());
+            let (other, reg) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            f.blocks.at_mut(bad as usize).set_insts(vec![Inst::Addr(other, Sym::new(2 * n + 1)), Inst::Addr(reg, Sym::new(2 * n))], 0);
+            f.blocks[bad as usize].term = Term::Unreachable;
+            assert_eq!(site_in_front(&f.blocks, bad as usize, reg, site), Some((bad as usize, 1, n)));
+            assert_eq!(site_in_front(&f.blocks, bad as usize, other, site), None);
+            assert_eq!(site_in_front(&f.blocks, ok as usize, reg, site), None, "an empty block");
+            regs.push((bad as usize, reg, other));
+        }
+        // the walk finds the same definitions, in the same order; only it finds one left behind
+        for (n, &(bad, reg, other)) in regs.iter().enumerate().step_by(50) {
+            assert_eq!(site_anywhere(&f.blocks, reg, site), Some((bad, 1, n as u32)));
+            assert_eq!(site_anywhere(&f.blocks, other, site), None);
+            f.blocks.at_mut(bad).push(Inst::Iconst(VReg(0), 0), 0);
+            assert_eq!(site_in_front(&f.blocks, bad, reg, site), None);
+            assert_eq!(site_anywhere(&f.blocks, reg, site), Some((bad, 1, n as u32)));
+        }
     }
 }

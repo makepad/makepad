@@ -21,6 +21,7 @@ relax_api::option_layouts! {
     [f32; 16],
     f32,
     function::NativeId,
+    function::ScriptFnRef,
     i128,
     i16,
     i32,

@@ -1,13 +1,9 @@
 // M46, a loop over an Option result: the spinner's inner loop takes values from `next` until it
-// returns None. O3 inlines `next` into it; the loop's exit leaves for its patched path once a patch
-// moved its copy version. There the Option is returned in memory: the copy's slow call writes the
-// result buffer and the loop reads it back from there, while the fast half keeps it in registers. A
-// live edit of `next` reaches the running loop: its slow call's result is what the loop adds up.
-// The loop runs in bursts (`burst`, called again and again: each call enters its newest code, so it
-// reaches O3 while the spinner runs); the session settles before its second run
-// (RELAX_LIVE_SETTLE) and the edit's report names `next`'s copies (expect.txt). Each run
-// stops the spinner the previous run started, prints what it computed after the run began, then
-// starts a new one.
+// returns None, and O3 inlines `next` into it. The loop runs in bursts (`burst`, called again and
+// again: each call enters its newest code). A live edit of `next` rebuilds `burst`, and the
+// spinner's next burst adds up the new values. The session settles before its second run
+// (RELAX_LIVE_SETTLE). Each run stops the spinner the previous run started, prints what it
+// computed after the run began, then starts a new one.
 //   v0: next(i) = Some(i + 10) for i < N;  v1: Some(i + 20)
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -25,6 +21,7 @@ fn next(i: u64, n: u64) -> Option<u64> {
     }
 }
 
+#[inline(never)]
 fn burst() -> u64 {
     let mut last = 0;
     for _ in 0..1000 {
@@ -34,7 +31,6 @@ fn burst() -> u64 {
             v += x;
             i += 1;
         }
-        LAST.store(v, Ordering::Relaxed);
         last = v;
     }
     last
@@ -43,6 +39,7 @@ fn burst() -> u64 {
 fn spin(hold: bool) -> u64 {
     loop {
         let v = burst();
+        LAST.store(v, Ordering::Relaxed);
         if !hold || STOP.load(Ordering::Relaxed) {
             return v;
         }
@@ -53,7 +50,7 @@ fn spin(hold: bool) -> u64 {
 fn run() {
     let mut spinner = SPINNER.lock().unwrap();
     if let Some(h) = spinner.take() {
-        // twice: an iteration in flight at the patch stores its value at most once
+        // twice: a burst in flight at the patch stores its value at most once
         for _ in 0..2 {
             LAST.store(0, Ordering::SeqCst);
             while LAST.load(Ordering::SeqCst) == 0 {

@@ -8,6 +8,7 @@ mod reach;
 mod publish;
 mod invalidate;
 mod verify;
+mod effects;
 mod stage;
 mod refuse;
 mod install;
@@ -17,6 +18,11 @@ use reach::*;
 use publish::*;
 use invalidate::*;
 use verify::*;
+pub(super) use effects::EffectsSession;
+#[cfg(test)]
+pub(crate) use effects::effect_bodies_made;
+#[cfg(test)]
+pub(crate) use refuse::refuse_over;
 use stage::*;
 use refuse::*;
 use install::*;
@@ -107,10 +113,10 @@ pub(super) struct Rebuild {
     slots: Vec<u32>,
     /// slots of changed defs never compiled
     fresh: Vec<u32>,
-    /// the slots whose patch flags the install sets
+    /// the slots whose replaced bodies the install retires as inline candidates
     flagged: Vec<u32>,
     inlining_callers: Vec<u32>,
-    facts: crate::fxhash::HashMap<u32, Vec<u32>>,
+    facts: FactReaders,
 }
 
 /// What the commit changes in the program's tables: a refusal or a rollback puts it back.
@@ -126,7 +132,9 @@ pub(super) struct Tables {
     saved_adts: Vec<(DefId, crate::tcx::AdtT)>,
     saved_variants: Vec<(DefId, Vec<DefId>)>,
     saved_traits: Vec<(usize, Vec<DefId>)>,
-    saved_consts: Vec<((DefId, Vec<TyId>), u64)>,
+    saved_consts: Vec<SavedConst>,
+    /// the coroutines lowered before the edit
+    coros0: CoroKeys,
     saved_failed: Vec<(DefId, Vec<TyId>)>,
     scope: Option<Vec<bool>>,
     full_inputs: bool,
@@ -135,6 +143,9 @@ pub(super) struct Tables {
     /// the owners whose text the edit changes
     changed_owners: Vec<DefId>,
     imports0: usize,
+    /// the program as the commit found it, its wait for the front over, and as it left it
+    before_commit: effects::ProgramAt,
+    after_commit: effects::ProgramAt,
     /// the slot count when the patch opened
     journal_start: usize,
     /// (file, path, text) of an incomplete edit that may retry with fewer items
@@ -180,7 +191,6 @@ pub(super) struct Findings {
 pub(super) struct Staged {
     staged: Vec<(u32, Code)>,
     pre: Vec<(u32, Result<Code, String>)>,
-    pending_ahead: Vec<u32>,
     pre_n: usize,
     /// the copy records the builds start over: a refusal puts them back
     copies_before: Vec<(u32, Vec<u32>)>,
@@ -196,6 +206,8 @@ pub(super) struct Staged {
     /// slots that take their own code back
     homes: Vec<u32>,
     rebuilt_hosts: Vec<u32>,
+    /// what the rebuilt poll functions' lowerings had recorded: a refusal puts it back
+    coro_before: Vec<CoroBefore>,
     /// SPCS: (alias, the exemplar whose code it runs) of the rebuilt aliases: their frames run
     /// that exemplar's code (pause_for_layout), the install detaches them first (commit_patch),
     /// and a refusal leaves them aliases (rollback_refused)
@@ -203,6 +215,31 @@ pub(super) struct Staged {
     /// SPCS: the rebuilt exemplars taken out of the shape pool: no new alias takes their old code
     /// (a later instance of their key becomes its exemplar)
     evicted_exemplars: Vec<u32>,
+    fronts: jit::PatchFronts,
+}
+
+/// The coroutines this program has lowered: what an edit adds to them goes when it is refused.
+pub(super) struct CoroKeys {
+    slots: crate::fxhash::HashSet<u32>,
+    lowered: crate::fxhash::HashSet<u32>,
+    frames: crate::fxhash::HashSet<TyId>,
+    shapes: crate::fxhash::HashSet<TyId>,
+    /// what each slot ran: code that came since may have been built with a new coroutine's frame
+    code: Vec<u64>,
+}
+
+impl CoroKeys {
+    fn of(u: &Unit) -> CoroKeys {
+        CoroKeys { slots: u.tcx.coro_slot_ty.keys(), lowered: u.coro_rir.keys(), frames: u.tcx.coro_frames.keys(), shapes: u.tcx.coro_shapes.keys(), code: u.fns.iter().map(|f| f.code).collect() }
+    }
+}
+
+/// A coroutine's poll function built again in place: its lowering, and the state its suspended
+/// values are in.
+pub(super) struct CoroBefore {
+    slot: u32,
+    rir: Option<relax_backend::rir::Func>,
+    state: Option<(TyId, [u8; 32])>,
 }
 
 /// The pause a layout-changing patch installs under (`pause_for_layout`).
@@ -271,19 +308,23 @@ pub unsafe fn apply_update(up: *mut Unit, edits: Vec<Edit>) -> Outcome {
     out
 }
 
+/// [`apply_update`] for a unit nothing has entered yet, which a restart is about to launch: no
+/// value or frame of the code before the edit exists, so a type takes its new layout wherever its
+/// users are known, and naming them may take as long as it does.
+pub unsafe fn apply_staged(up: *mut Unit, edits: Vec<Edit>) -> Outcome {
+    let staged = |on| crate::owner::call(crate::owner::Class::Program, || (*up).unentered = on);
+    staged(true);
+    let out = apply_update(up, edits);
+    staged(false);
+    out
+}
+
 /// Final module text must pass in full: no partial parse or type-check fallback.
 pub(crate) unsafe fn apply_full(up: *mut Unit, edits: Vec<Edit>) -> Outcome {
     apply_mode(up, edits, &[], 0, true)
 }
 
 pub(super) unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u8, module: bool) -> Outcome {
-    let out = transact(up, edits, sources, partial, module);
-    // O3-only: the patch's slots run their O3 builds before the edit is said applied
-    if out.rung == Rung::Patch && jit::o3_only() { jit::upgrade_patch(up, out.group); }
-    out
-}
-
-unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u8, module: bool) -> Outcome {
     // one transaction at a time (its back ends run off the unit)
     static PATCHING: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
     if !(&*up).hydrate.is_ready() {
@@ -295,6 +336,7 @@ unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u
     let transaction = TraceTransaction::begin(edits.len());
     let _p = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let _reloading = jit::Reloading::begin();
+    naming_starts();
     let t0 = Instant::now();
     let changes: Vec<_> = edits.iter().map(|e| (e.path.as_str(), Some(e.src.as_slice()))).collect();
     if let Err(error) = crate::native_macros::reload(&changes, (&(*up).prog.session).runtime.profile) {
@@ -312,7 +354,7 @@ unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u
     let base = include_base(&late);
     // an earlier transaction panicked: the program's tables may be half-way through it, and no
     // edit applies to them again -- the restart that recovery offers applies this one
-    if let Some(why) = unit_suspect() {
+    if let Some(why) = unit_suspect(up) {
         return Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("not applied to a program an earlier edit left half-made ({why}): a process restart applies it")], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
     }
     // a lean code window (Unit::code_lean) takes code only for slots that have none: the edit
@@ -426,7 +468,7 @@ unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u
         Err(p) => {
             // the message and where the compiler panicked: the report names the spot
             let msg = crate::lifeline::panic_line(&*p);
-            mark_unit_suspect(&format!("internal compiler error applying an edit: {msg}"));
+            mark_unit_suspect(up, &format!("internal compiler error applying an edit: {msg}"));
             Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("internal compiler error applying the edit: {} -- Relax bug, report it; the app runs on with its code, and a restart applies the edit", msg)], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }
         }
     };
@@ -439,6 +481,7 @@ unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u
     }
     crate::owner::call(crate::owner::Class::Program, || {
         (*up).reload_rir = None;
+        crate::zone_alloc::kept_with(|| (&mut (*up).built_digests).clear());
         crate::gate::patch_closed(up);
         jit::close_patch();
         // (a panic's transaction left the tables half-made: its crates stay edited)
@@ -532,8 +575,8 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     apply_candidate(up, &edits, pre, t0, partial, retries, module, base, None)
 }
 
-unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<crate::program::FileVersion, String>>>, t0: Instant,
-    partial: u8, retries: usize, module: bool, base: &IncludeBase, missing: Option<&mut Vec<u32>>) -> Outcome {
+pub(super) unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<crate::program::FileVersion, String>>>, t0: Instant,
+    partial: u8, retries: usize, module: bool, base: &IncludeBase, mut missing: Option<&mut Vec<u32>>) -> Outcome {
     let transaction = TRANSACTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let u = &mut *up;
     u.fold_linked_copies();
@@ -548,7 +591,7 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
     // 1-2: parse and classify every file; nothing changes yet
     // a whole save holds back its restart-only items alone (hold_back): its texts stay at hand. A
     // live test session takes its restart at once, the whole edit with it: nothing waits there
-    let hold = partial == 0 && !module && retries > 0 && !crate::harness::live::enabled() && u.hydrate.pool_bridge().is_none();
+    let hold = partial == 0 && !module && retries > 0 && !crate::harness::live::enabled();
     // a hold_back round: where each file's held running texts start
     let held_from: Vec<(u32, crate::parser::LineOrigins)> = if partial == HOLD_ROUND { std::mem::take(&mut *HELD_FROM.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
     let mut edit = classify_edit(u, edits, pre, &held_from, partial, module, base, &mut out);
@@ -604,10 +647,21 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
                 .map(|(i, _)| DefId(i as u32)));
         }
         let layout = edit.changes.iter().any(|c| matches!(c, Change::Layout(_)));
+        // (its host launches the app again with the edit, which checks all of it: nothing is built here)
+        let unread = edit.changes.iter().find_map(|c| match *c {
+            Change::Layout(d) if fresh_layout_struct(u, d, &edit.versions) => unread_threads(u, d),
+            _ => None,
+        });
+        if let Some(why) = unread {
+            out.rung = Rung::Restart;
+            out.lines.push(why);
+            out.ms[0] = ms(t0);
+            return out;
+        }
         match pool_bind_affected(u, &olds, &defs, names, impls, layout) {
             Ok(PoolBindings::Bound(roots)) => structural = roots,
             Ok(PoolBindings::NeedSlots(slots)) => {
-                if let Some(missing) = missing {
+                if let Some(missing) = missing.as_deref_mut() {
                     *missing = slots;
                     return out;
                 }
@@ -620,7 +674,7 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
     if !edit.restart.is_empty() {
         let mut why = None;
         if hold {
-            match hold_back(up, edits, &edit.restart, t0, retries, base) {
+            match hold_back(up, edits, &edit.restart, t0, retries, base, missing) {
                 Ok(r) => return r,
                 Err(w) => why = w,
             }
@@ -748,11 +802,15 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
     let pure_body = out.test_changes.is_some() && tables.saved_adts.is_empty()
         && added_impls.is_empty() && removed.gone_impls.is_empty();
     expand_aliases(up, &mut rebuild, &retarget, &reached, pure_body);
+    trace_sub("aliases");
     let freeze: Vec<_> = rebuild.slots.iter().chain(&rebuild.fresh).copied()
         .chain(retarget.iter().map(|&(s, _)| s)).collect();
     if let Some(line) = jit::realtime_frozen(u, &freeze) { found.errs.push(line); }
-    let checked_bodies = typecheck_candidate(u, &const_defs, &reached.body_defs, &tables, &before, &mut found);
+    let effects_before = effects::session(u, &tables).filter(|_| pure_body && consts_hit.is_empty() && tables.added_defs.is_empty()
+        && effects::others_stand(u, &reached.body_defs, &tables.news));
+    let (checked_bodies, effects_search) = typecheck_candidate(u, &const_defs, &reached.body_defs, &tables, &before, effects_before.as_deref(), &mut found);
     check_sandbox_and_modules(up, &olds, module, &checked_bodies, &tables.added_defs, &mut found);
+    trace_sub("sandbox");
     trace_stage("typecheck");
     borrow_gate(up, &const_defs, &reached, &tables, &before, &checked_bodies, &mut found, &mut out);
     let t2 = Instant::now();
@@ -770,10 +828,10 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
     }
     // a rebound poll fn's slot runs the new body too
     rebuild.flagged.extend(staged.rebind.iter().map(|&(o, _)| o));
-    // The code holding a copy of a version this patch rebinds (its body inline: an O3 host's fast
-    // half reads no patch flag, and code built above, before the pairing, may have taken it in
-    // again) is built again now, calling the version, which is never inlined again (patched: its
-    // forwarder runs the new one): rebound_hosts.
+    // The code holding a copy of a version this patch rebinds (its body inline: code
+    // built above, before the pairing, may have taken it in again) is built again now, calling
+    // the version, which is never inlined again (patched: its forwarder runs the new one):
+    // rebound_hosts.
     if found.errs.is_empty() && !staged.rebind.is_empty() {
         rebuild_rebound_hosts(up, &mut rebuild, &mut staged, &mut found);
         if let Some(line) = jit::realtime_frozen(&*up, &staged.rebuilt_hosts) { found.errs.push(line); }
@@ -804,14 +862,16 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
     }
     if !found.errs.is_empty() {
         rollback_refused(up, &consts_hit, &added_impls, &reached.visible_crates, rekeyed, &mut tables, &rebuild, &mut staged, &pause, &mut out);
-        return report_refusal(up, edits, out, kept, tables.retry_sources, &pause.breaking, pause.frame_restart, miss_mark, hold, t0, retries, module, base, found.errs, found.as_restart);
+        return report_refusal(up, edits, out, kept, tables.retry_sources, &pause.breaking, pause.frame_restart, miss_mark, hold, t0, retries, module, base, found.errs, found.as_restart, missing);
     }
     // 6: install, one patch group
+    relax_base::test_point!("patch-built");
     let field_counts = (reached.layout.field_named, reached.layout.field_deps);
     commit_patch(up, &olds, &const_defs, consts_hit, &reached, &added_impls, field_counts, kept, rekeyed, cache_ahead0, transaction, tables, before.fv_cx, &rebuild, staged, pause, t3, &mut out);
     if let Some(mut fence) = publication {
         if out.rung == Rung::Patch { publish_pool_source(&*up, &mut fence); }
     }
+    if out.rung == Rung::Patch { effects::keep(&*up, effects_search); }
     out
 }
 

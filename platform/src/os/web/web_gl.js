@@ -1963,9 +1963,9 @@ export class WasmWebGL extends WasmWebBrowser {
     }, 0);
   }
 
-  // WColorTarget codes: 1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F.
+  // WColorTarget codes: 1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F, 6=RG16F.
   add_blend_error(format) {
-    if (format >= 1 && format <= 4 && !this.float_target_renderable(format)) {
+    if (format >= 1 && format !== 5 && !this.float_target_renderable(format)) {
       return format <= 2
         ? "blend_op: @Add on a 32-bit float target requires EXT_color_buffer_float"
         : "blend_op: @Add on a half-float target requires EXT_color_buffer_float or EXT_color_buffer_half_float";
@@ -1976,15 +1976,15 @@ export class WasmWebGL extends WasmWebBrowser {
     return null;
   }
 
-  // Whether a float WColorTarget (1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F) is
+  // Whether a float WColorTarget (1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F, 6=RG16F) is
   // colour-renderable: every one with EXT_color_buffer_float; the half-float
-  // ones (RGBA16F, R16F) also with EXT_color_buffer_half_float alone (older
+  // ones (RGBA16F, R16F, RG16F) also with EXT_color_buffer_half_float alone (older
   // Safari / iOS WebGL2).
   float_target_renderable(format) {
     if (this.ext_color_buffer_float) {
       return true;
     }
-    return (format === 3 || format === 4) && !!this.ext_color_buffer_half_float;
+    return (format === 3 || format === 4 || format === 6) && !!this.ext_color_buffer_half_float;
   }
 
   make_webgl_sampler(address, compare, min_filter, mag_filter, anisotropy) {
@@ -2733,6 +2733,38 @@ export class WasmWebGL extends WasmWebBrowser {
     buffer.byte_length = checked.byte_length;
     buffer.length = checked.element_count;
     buffer.source_kind = compact ? "bytes" : "f32";
+  }
+
+  // Only the changed bytes go up while the buffer holds these vertices, otherwise all of them do.
+  FromWasmUpdateArrayBuffer(args) {
+    const buffer = this.array_buffers[args.buffer_id];
+    const compact = args.byte_data.len !== 0;
+    const byte_length = compact ? args.byte_data.len : args.data.len * 4;
+    const { start, end } = args;
+    if (!buffer?.valid || buffer.byte_length !== byte_length || !(start < end && end <= byte_length)) {
+      return this.FromWasmAllocArrayBuffer(args);
+    }
+    const slice = { ptr: (compact ? args.byte_data.ptr : args.data.ptr) + start, len: end - start };
+    const checked = this.make_validated_wasm_view(slice, 1, true, "changed vertex data", Uint8Array);
+    if (!checked.ok) return this.FromWasmAllocArrayBuffer(args);
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer.gl_buf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, start, checked.array);
+  }
+
+  // The same for u32 indices.
+  FromWasmUpdateIndexBuffer({ buffer_id, start, end, data }) {
+    const buffer = this.index_buffers[buffer_id];
+    const whole = () => this.FromWasmAllocIndexBuffer({ buffer_id, data, byte_data: { ptr: 0, len: 0 }, index_width: 4 });
+    if (!buffer?.valid || buffer.index_width !== 4 || buffer.byte_length !== data.len * 4 || !(start < end && end <= buffer.byte_length)) return whole();
+    const checked = this.make_validated_wasm_view({ ptr: data.ptr + start, len: end - start }, 1, true, "changed index data", Uint8Array);
+    // The largest index is checked against the vertices, so one beyond it takes the whole check.
+    if (!checked.ok || start % 4 || end % 4 || new Uint32Array(checked.array.buffer, data.ptr + start, (end - start) / 4).some(index => index > buffer.max_index)) return whole();
+    const gl = this.gl;
+    this.bind_webgl_vao(null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffer.gl_buf);
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, start, checked.array);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
   }
 
   preflight_webgl_vao(vao, shader) {
@@ -3742,20 +3774,7 @@ export class WasmWebGL extends WasmWebBrowser {
     const admission = this.admit_texture_upload(image, MAKEPAD_WEBGL_BGRA_IMAGE_UPLOAD);
     if (!admission) return;
     const texture = this.textures[args.texture_id];
-    const right = makepad_safe_sum(args.x, args.width);
-    const bottom = makepad_safe_sum(args.y, args.height);
-    const rect_fits =
-      args.width > 0 &&
-      args.height > 0 &&
-      right !== null &&
-      right <= args.image_width &&
-      bottom !== null &&
-      bottom <= args.image_height;
-    if (
-      !texture ||
-      !rect_fits ||
-      !this.can_update_texture_in_place(texture, args.image_width, args.image_height, "bgra8")
-    ) {
+    if (!this.can_update_texture_rect(texture, args, "bgra8")) {
       return this.FromWasmAllocTextureImage2D_BGRAu8_32(image);
     }
     const source = this.make_texture_source_view(admission, Uint32Array);
@@ -3790,6 +3809,67 @@ export class WasmWebGL extends WasmWebBrowser {
         "gl-upload",
         `WebGL texture upload failed: ${error && error.message ? error.message : String(error)}`,
       );
+    }
+  }
+
+  // Whether `args`' rect is a nonempty part of the image that the texture holds.
+  can_update_texture_rect(texture, args, upload_format) {
+    const right = makepad_safe_sum(args.x, args.width);
+    const bottom = makepad_safe_sum(args.y, args.height);
+    return (
+      !!texture &&
+      args.width > 0 &&
+      args.height > 0 &&
+      right !== null &&
+      right <= args.image_width &&
+      bottom !== null &&
+      bottom <= args.image_height &&
+      this.can_update_texture_in_place(texture, args.image_width, args.image_height, upload_format)
+    );
+  }
+
+  // As FromWasmUpdateTextureRect_BGRAu8_32, for `channels` 32-bit floats a texel, which go up
+  // from where they are.
+  FromWasmUpdateTextureRect_f32(args) {
+    const image = {
+      texture_id: args.texture_id,
+      width: args.image_width,
+      height: args.image_height,
+      data: args.data,
+    };
+    const gl = this.gl;
+    const wide = args.channels === 4;
+    const texture = this.textures[args.texture_id];
+    if (!this.can_update_texture_rect(texture, args, wide ? "rgba32f" : "r32f")) {
+      return wide ? this.FromWasmAllocTextureImage2D_RGBAf32(image) : this.FromWasmAllocTextureImage2D_Rf32(image);
+    }
+    const admission = this.admit_texture_upload(image, this.float_image_upload(args.channels));
+    if (!admission) return;
+    const source = this.make_texture_source_view(admission, Float32Array);
+    if (!source) return;
+    try {
+      this.bind_texture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, args.image_width);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        args.x,
+        args.y,
+        args.width,
+        args.height,
+        wide ? gl.RGBA : gl.RED,
+        gl.FLOAT,
+        source,
+        (args.y * args.image_width + args.x) * args.channels,
+      );
+    } catch (error) {
+      this.reject_texture_upload(
+        image,
+        "gl-upload",
+        `WebGL texture upload failed: ${error && error.message ? error.message : String(error)}`,
+      );
+    } finally {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
     }
   }
 
@@ -3851,15 +3931,19 @@ export class WasmWebGL extends WasmWebBrowser {
     this.upload_float_texture(args, "rgba32f", 4, this.gl.RGBA32F, this.gl.RGBA);
   }
 
-  // An image of `channels` 32-bit floats a texel.
-  upload_float_texture(args, upload_format, channels, internal_format, format) {
-    const admission = this.admit_texture_upload(args, {
+  float_image_upload(channels) {
+    return {
       faces: 1,
       bytes_per_texel: channels * 4,
       elements_per_texel: channels,
       element_size: 4,
       nearest: true,
-    });
+    };
+  }
+
+  // An image of `channels` 32-bit floats a texel.
+  upload_float_texture(args, upload_format, channels, internal_format, format) {
+    const admission = this.admit_texture_upload(args, this.float_image_upload(channels));
     if (!admission) return;
     const source = this.make_texture_source_view(admission, Float32Array);
     if (!source) return;
@@ -4109,10 +4193,10 @@ export class WasmWebGL extends WasmWebBrowser {
       }
     }
     const has_r32f_target = args.color_targets.some(
-      (target) => target && target.format >= 1 && target.format <= 4,
+      (target) => target && target.format >= 1 && target.format !== 5,
     );
     const unrenderable_float_target = args.color_targets.find(
-      (target) => target && target.format >= 1 && target.format <= 4
+      (target) => target && target.format >= 1 && target.format !== 5
         && !this.float_target_renderable(target.format),
     );
     if (unrenderable_float_target) {
@@ -4209,20 +4293,20 @@ export class WasmWebGL extends WasmWebBrowser {
         gl_tex._format = tgt.format;
         gl_tex._depth = false;
         this.set_texture_storage_info(gl.TEXTURE_2D, gl_tex, (tgt.format !== 1 && tgt.format !== 2) || this.float_linear);
-        if (tgt.format >= 1 && tgt.format <= 5) {
+        if (tgt.format >= 1 && tgt.format <= 6) {
           // Data targets: 1 R32F (RenderRf32), 2 RGBA32F, 3 RGBA16F,
-          // 4 R16F (RenderRf16), 5 R8 (RenderRu8). Float targets are
+          // 4 R16F (RenderRf16), 5 R8 (RenderRu8), 6 RG16F (RenderRGf16). Float targets are
           // color-renderable only with EXT_color_buffer_float; 32-bit float
           // filtering is a separate extension, so those stay NEAREST, while
-          // R16F and R8 filter natively in WebGL2.
+          // R16F, R8 and RG16F filter natively in WebGL2.
           const filter = tgt.format >= 4 ? gl.LINEAR : gl.NEAREST;
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          const internal = [0, gl.R32F, gl.RGBA32F, gl.RGBA16F, gl.R16F, gl.R8][tgt.format];
-          const upload = tgt.format === 1 || tgt.format >= 4 ? gl.RED : gl.RGBA;
-          const type = tgt.format === 5 ? gl.UNSIGNED_BYTE : (tgt.format === 3 || tgt.format === 4 ? gl.HALF_FLOAT : gl.FLOAT);
+          const internal = [0, gl.R32F, gl.RGBA32F, gl.RGBA16F, gl.R16F, gl.R8, gl.RG16F][tgt.format];
+          const upload = tgt.format === 6 ? gl.RG : (tgt.format === 1 || tgt.format >= 4 ? gl.RED : gl.RGBA);
+          const type = tgt.format === 5 ? gl.UNSIGNED_BYTE : (tgt.format === 3 || tgt.format === 4 || tgt.format === 6 ? gl.HALF_FLOAT : gl.FLOAT);
           gl.texImage2D(
             gl.TEXTURE_2D,
             0,
@@ -4693,6 +4777,8 @@ export class WasmWebGL extends WasmWebBrowser {
       video_id_lo: args.video_id_lo,
       video_id_hi: args.video_id_hi,
       playing: false,
+      // The app wants it playing: a stop while this holds came from the browser.
+      wanted: false,
       texture_initialized: false,
       disposed: false,
       object_url: object_url,
@@ -4725,6 +4811,7 @@ export class WasmWebGL extends WasmWebBrowser {
         return;
       }
       player.playing = false;
+      player.wanted = false;
       this.to_wasm.ToWasmVideoPlaybackCompleted({
         video_id_lo: args.video_id_lo,
         video_id_hi: args.video_id_hi,
@@ -4733,15 +4820,35 @@ export class WasmWebGL extends WasmWebBrowser {
     };
 
     player.handlers.play = () => {
-      if (player.disposed) {
+      // Paused again before this was delivered.
+      if (player.disposed || video.paused) {
         return;
       }
+      player.wanted = true;
       player.playing = true;
       this.ensure_video_animation_frame();
     };
 
     player.handlers.pause = () => {
       player.playing = false;
+      // Paused by the browser: a media key, an unplugged headset, a phone call. A `pause`
+      // also comes just before `ended`, which reports itself.
+      if (!video.ended) this.report_video_paused(player);
+    };
+
+    player.handlers.error = () => {
+      if (player.disposed) {
+        return;
+      }
+      player.playing = false;
+      player.wanted = false;
+      const error = video.error;
+      this.to_wasm.ToWasmVideoDecodingError({
+        video_id_lo: args.video_id_lo,
+        video_id_hi: args.video_id_hi,
+        error: `media error ${error ? error.code : 0}: ${(error && error.message) || "the source could not be played"}`,
+      });
+      this.do_wasm_pump();
     };
     for (const [name, handler] of Object.entries(player.handlers)) {
       video.addEventListener(name, handler);
@@ -4750,12 +4857,30 @@ export class WasmWebGL extends WasmWebBrowser {
     video.src = source_url;
 
     if (args.autoplay) {
-      video.play().catch(e => {
-        if (!player.disposed) {
-          console.warn("Video autoplay failed:", e);
-        }
-      });
+      this.play_video(player);
     }
+  }
+
+  play_video(player) {
+    player.wanted = true;
+    player.video.play().catch(e => {
+      // A pause or a new source ends a play() still pending; a source that cannot play
+      // reports itself through `error`.
+      if (player.disposed || !player.wanted || e.name === "AbortError") return;
+      console.warn("Video play failed:", e);
+      // The browser wants a gesture first: the app hears that the player stands still.
+      if (e.name === "NotAllowedError") this.report_video_paused(player);
+    });
+  }
+
+  report_video_paused(player) {
+    if (player.disposed || !player.wanted) return;
+    player.wanted = false;
+    this.to_wasm.ToWasmVideoPlaybackPaused({
+      video_id_lo: player.video_id_lo,
+      video_id_hi: player.video_id_hi,
+    });
+    this.do_wasm_pump();
   }
 
   dispose_video_player(player) {
@@ -4784,11 +4909,7 @@ export class WasmWebGL extends WasmWebBrowser {
     let key = args.video_id_lo + "_" + args.video_id_hi;
     let player = this.video_players[key];
     if (player) {
-      player.video.play().catch(e => {
-        if (!player.disposed) {
-          console.warn("Video play failed:", e);
-        }
-      });
+      this.play_video(player);
     }
   }
 
@@ -4796,6 +4917,9 @@ export class WasmWebGL extends WasmWebBrowser {
     let key = args.video_id_lo + "_" + args.video_id_hi;
     let player = this.video_players[key];
     if (player) {
+      // At once, ahead of the element's own `pause`: no position follows the app's pause.
+      player.wanted = false;
+      player.playing = false;
       player.video.pause();
     }
   }
@@ -4804,11 +4928,7 @@ export class WasmWebGL extends WasmWebBrowser {
     let key = args.video_id_lo + "_" + args.video_id_hi;
     let player = this.video_players[key];
     if (player) {
-      player.video.play().catch(e => {
-        if (!player.disposed) {
-          console.warn("Video resume failed:", e);
-        }
-      });
+      this.play_video(player);
     }
   }
 
@@ -4865,7 +4985,8 @@ export class WasmWebGL extends WasmWebBrowser {
     });
   }
 
-  // The app hears where a player's frame came from (its texture holds that frame now).
+  // The app hears where a player's frame came from (its texture holds that frame now), or how
+  // far a source without a picture has played.
   send_video_texture_updated(player) {
     const ms = Math.round(player.video.currentTime * 1000);
     this.to_wasm.ToWasmVideoTextureUpdated({
@@ -4873,6 +4994,7 @@ export class WasmWebGL extends WasmWebBrowser {
       video_id_hi: player.video_id_hi,
       current_position_lo: ms & 0xFFFFFFFF,
       current_position_hi: Math.floor(ms / 0x100000000),
+      audio_only: !!player.audio_only,
     });
   }
 
@@ -5684,12 +5806,15 @@ const MAKEPAD_WEBGL_COMMANDS = [
   "FromWasmWriteInstanceRegion",
   "FromWasmFlushInstanceUploads",
   "FromWasmAllocArrayBuffer",
+  "FromWasmUpdateArrayBuffer",
+  "FromWasmUpdateIndexBuffer",
   "FromWasmAllocVao",
   "FromWasmFreeWebGLResources",
   "FromWasmUploadUniformStream",
   "FromWasmDrawCall",
   "FromWasmAllocTextureImage2D_BGRAu8_32",
   "FromWasmUpdateTextureRect_BGRAu8_32",
+  "FromWasmUpdateTextureRect_f32",
   "FromWasmAllocTextureImage2D_Ru8",
   "FromWasmAllocTextureImage2D_Rf32",
   "FromWasmAllocTextureImage2D_RGBAf32",

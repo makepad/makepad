@@ -1,6 +1,7 @@
 //! Prepare a physical, disjoint destination while the current kernel still works. Only
 //! after every fallible memory operation succeeds may the caller acknowledge the handoff.
-use super::{gmac_safe::Gmac, irq, mm_heap, mmu, psci, pstore_console, timer};
+use super::{dho900_display, dho900_hw::{KernelClock, KernelMmio}, gmac_safe::Gmac, irq, mm_heap, mmu, psci, pstore_console, timer};
+use makepad_os_rk3399_soc::tsadc_pwm_wdt::Watchdog;
 use core::arch::{asm, global_asm};
 use makepad_os_core::{
     arm64::{kexec_image_size, kexec_slot, PteFlags, TIMER_PPI_INTID},
@@ -113,6 +114,20 @@ impl Trampoline {
     }
 }
 
+fn free_slot(size: u64, slots: &[DtbMemRegion], occupied: [DtbMemRegion; 4]) -> Option<u64> {
+    let mut all = [DtbMemRegion { base: 0, size: 0 }; 4 + dho900_display::SCANOUT_REGIONS];
+    all[..4].copy_from_slice(&occupied);
+    all[4..].copy_from_slice(&dho900_display::scanout_for_handoff());
+    kexec_slot(size, slots, &all)
+}
+
+/// Whether an image that takes `size` bytes in memory has a destination, before it is read back.
+pub fn has_destination(size: u64, slots: &[DtbMemRegion], dtb: DtbMemRegion) -> bool {
+    let cur = DtbMemRegion { base: mmu::kernel_pa(), size: mmu::kernel_image_len() };
+    let none = DtbMemRegion { base: 0, size: 0 };
+    free_slot(size, slots, [cur, dtb, none, none]).is_some()
+}
+
 pub struct Prepared<'a> {
     trampoline: &'a Trampoline,
     image: &'a [u8],
@@ -122,47 +137,81 @@ pub struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    /// The large staging allocation is one contiguous buddy block in the direct map.
+    /// The large staging allocation is one contiguous buddy block in the direct map. The image
+    /// never lands on what the VOPs scan (`dho900_display::scanout_for_handoff`).
     pub fn new(trampoline: &'a Trampoline, image: &'a [u8], slots: &[DtbMemRegion], dtb: DtbMemRegion) -> Option<Self> {
         let size = kexec_image_size(image)?;
         let src_pa = (image.as_ptr() as u64).checked_sub(makepad_os_core::abi::VA_HHDM_BASE)?;
         let src = DtbMemRegion { base: src_pa, size: image.len() as u64 };
         let cur = DtbMemRegion { base: mmu::kernel_pa(), size: mmu::kernel_image_len() };
         let page = DtbMemRegion { base: trampoline.0, size: 4096 };
-        let base = kexec_slot(size, slots, &[src, cur, dtb, page])?;
+        let base = free_slot(size, slots, [src, cur, dtb, page])?;
         Some(Self { trampoline, image, src_pa, dst: DtbMemRegion { base, size }, dtb })
     }
+}
+
+/// How long the GPU's owner gets to leave it idle for a moment.
+const GPU_IDLE_NS: u64 = 1_000_000_000;
+
+/// Whether a handoff will be able to stop the GPU: its domain powered, clocked and out of bus
+/// idle, a Mali-T860 answering, and its job slots seen empty. Asks nothing of the GPU's owner,
+/// which goes on drawing. Call before a trial is armed or an attempt spent: `quiesce` runs when
+/// neither can be taken back.
+pub fn gpu_can_quiesce() -> bool {
+    if !super::dho900_hw::init_gpu_power_only() {
+        kprintln!("[kexec] the GPU's power domain does not come up");
+        return false;
+    }
+    let gpu = KernelMmio::new(makepad_os_mali::GPU_BASE);
+    let clock = super::dho900_hw::SleepClock;
+    let idle = makepad_os_mali::poll(&clock, GPU_IDLE_NS, 1_000_000, || makepad_os_mali::jm::slots_idle(&gpu));
+    if !idle { kprintln!("[kexec] the GPU was not idle once in {} ms", GPU_IDLE_NS / 1_000_000); }
+    idle
 }
 
 /// No other CPU can be programming the hardware. Never take PMU_LOCK or
 /// a driver mutex here, as its owner may already be offline. Stopping the
 /// job slots ends the GPU's DMA; its bus stays up (see the PMU module).
+///
+/// True only on evidence: the domain is off, its bus idle or the whole GPU held in reset, or
+/// the job manager confirms the stop. Stopped clocks alone are none: a job waits behind them.
 fn stop_gpu() -> bool {
     use makepad_os_rk3399_soc::{
-        cru_grf::{CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, PMU_BASE},
+        cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, PMU_BASE},
         mmio::MmioSpace,
         pmu::{bus_idle, IDLE_GPU, PD_GPU, PMU_PWRDN_CON, PMU_PWRDN_ST},
     };
-    use super::dho900_hw::{KernelClock, KernelMmio};
+    const RESETS: u16 = 0x000f;
     let io = super::rk3399_boot::soc_mmio();
     let power = io.read32(PMU_BASE + PMU_PWRDN_ST);
     let request = io.read32(PMU_BASE + PMU_PWRDN_CON);
     if power == u32::MAX || request == u32::MAX || (request ^ power) & PD_GPU != 0 { return false; }
-    if power & PD_GPU != 0 { return true; }
+    if power & PD_GPU != 0 || bus_idle(&io) & IDLE_GPU != 0 { return true; }
     let reset = CRU_BASE + CRU_SOFTRST_CON0 + 10 * 4;
-    let gates = CRU_BASE + CRU_CLKGATE_CON0;
-    // Do not touch the GPU register file through a gated or idled bus.
-    if bus_idle(&io) & IDLE_GPU == 0 && io.read32(reset) & 15 == 0
-        && io.read32(gates + 13 * 4) & 7 == 0 && io.read32(gates + 30 * 4) & 0x0f00 == 0 {
-        let gpu = KernelMmio::new(makepad_os_mali::GPU_BASE);
-        return makepad_os_mali::jm::quiesce(&gpu, &KernelClock).is_ok();
+    if io.read32(reset) & u32::from(RESETS) != 0 {
+        // Its registers do not answer half in reset. All of it in reset does no DMA.
+        io.write32(reset, hiword(RESETS, RESETS));
+        timer::delay_us(10);
+        return io.read32(reset) & u32::from(RESETS) == u32::from(RESETS);
     }
-    true
+    let gates = CRU_BASE + CRU_CLKGATE_CON0;
+    io.write32(gates + 13 * 4, hiword(0x0007, 0));
+    io.write32(gates + 30 * 4, hiword(0x0f00, 0));
+    timer::delay_us(10);
+    makepad_os_mali::jm::quiesce(&KernelMmio::new(makepad_os_mali::GPU_BASE), &KernelClock).is_ok()
 }
+
+/// How often a handoff looks whether the store is free: between two transfers of its readers.
+const STORE_POLL_US: u64 = 50;
 
 /// All callers finish storage flushes, OTA replies and boot-control writes
 /// while the workers still run. Once parked, every teardown is lock-free.
 fn quiesce(nic: &mut Gmac) -> bool {
+    // The store is taken while its holder can still finish: one parked inside a transfer never
+    // lets go. Taken for good, so no reader starts another.
+    let wdt = Watchdog::new(super::rk3399_boot::soc_mmio());
+    let store = wdt.wait_for_store(|| super::rk3399_sd::take_store_for_handoff().then_some(()),
+        pstore_console::faulted, || super::dho900_hw::sleep_us(STORE_POLL_US)).is_ok();
     // SAFETY: terminal handoff on core 0, with no return to the scheduler.
     unsafe { asm!("msr daifset, #0xf", "isb", options(nostack)) };
     timer::stop();
@@ -171,13 +220,26 @@ fn quiesce(nic: &mut Gmac) -> bool {
 
     // Try every master even if one fails. A stranded transfer requires a
     // full reset, never a jump into memory which may still be bus-owned.
-    // The VOPs keep scanning out: a reading master cannot corrupt the next kernel.
-    let mut quiet = super::rk3399_sd::drain_store_for_handoff();
-    quiet &= stop_gpu();
-    quiet &= nic.drain_and_stop();
-    quiet &= super::sd_idmac_mem::quiesce_for_handoff();
-    quiet &= super::dwc3_usb::quiesce();
-    quiet &= super::dho900_hw::quiesce_pcie_for_handoff();
+    // The VOPs keep scanning out: a reading master cannot corrupt the next kernel, and
+    // `Prepared::new` kept the image off what they read.
+    let mut quiet = true;
+    for (name, stopped) in [
+        ("store", store),
+        ("gpu", stop_gpu()),
+        ("network", nic.drain_and_stop()),
+        ("sd", super::sd_idmac_mem::quiesce_for_handoff()),
+        ("usb host", super::dwc3_usb::quiesce()),
+        ("encoder", super::vepu::quiesce()),
+        ("usb device", super::dwc3_gadget::quiesce()),
+        ("pcie", super::dho900_hw::quiesce_pcie_for_handoff()),
+    ] {
+        if stopped { continue; }
+        quiet = false;
+        // SAFETY: the other cores are parked and this one's interrupts are masked.
+        unsafe { pstore_console::note_unquiet(name) };
+    }
+    // Last, so that nothing a device raised while it stopped is left for the next kernel.
+    if let Some(gic) = irq::gic() { gic.quiet_for_handoff(); }
     // SAFETY: complete device writes before cache maintenance and RAM reuse.
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
     quiet && !pstore_console::faulted()
@@ -186,7 +248,7 @@ fn quiesce(nic: &mut Gmac) -> bool {
 pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
     if !quiesce(nic) { psci::system_reset(); }
     // SAFETY: interrupts are masked (`daifset #0xf`), `park_secondaries()` confirmed all other
-    // cores offline, and `dwc3_usb::quiesce()` halted USB DMA; this core is the sole writer.
+    // cores offline, and the `dwc3_usb` and `dwc3_gadget` quiesces halted USB DMA; this core is the sole writer.
     unsafe { pstore_console::handoff_after_quiesce() };
     mmu::dcache_clean_invalidate_range(plan.image.as_ptr() as u64, plan.image.len());
     mmu::dcache_clean_invalidate_range(mmu::phys_to_virt(plan.dst.base), plan.dst.size as usize);

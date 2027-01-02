@@ -15,7 +15,9 @@
 //! (`LOG_LINES`) and its label is rewritten only when it changed.
 
 use crate::app_view::EVENT_BUDGET;
-use crate::pc_dualboot::{self, DualAction, DualPlan, Level, PcHost, Preflight};
+use crate::pc_cli::parse_gb;
+use crate::pc_dualboot::{self, DualAction, DualPlan, InstallOptions, Level, PcHost, Preflight};
+use crate::pc_partitions::{PartKind, PartRequest};
 use crate::rigol_worker::{
     boot_preview, PkgSummary, Release, RigolBoot, RigolCmd, RigolEvent, RigolJob, RigolWorker, Scope, SendError, UsbDest, DEFAULT_ADB_PORT,
     MAX_STRIKES,
@@ -33,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 const LOG_LINES: usize = 300;
 /// Tags the package picker, so its answer is not taken for another dialog's.
-const PICK_PACKAGE: LiveId = live_id!(pick_rigol_package);
+const PICK_PACKAGE: LiveId = id!(pick_rigol_package);
 
 /// The folder dialog that is open: its answer carries no id of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,7 @@ fn done_line(job: RigolJob, dry_run: bool, ok: bool) -> String {
         RigolJob::Backup => "Backup",
         RigolJob::Restore => "Restore",
         RigolJob::PushOverlay => "Push",
+        RigolJob::PutWifiFw => "Wi-Fi firmware",
         RigolJob::BootSelect | RigolJob::PcSwitch => "Switch",
         _ => "Check",
     };
@@ -84,6 +87,7 @@ pub enum RigolAction {
     Install,
     Restore,
     Ping,
+    PutWifiFw,
     PushOverlay,
     BootSelect,
 }
@@ -134,15 +138,12 @@ impl RigolForm {
     fn ota_key(&self) -> Result<Option<String>, String> {
         match self.ota_key.as_str() {
             "" => Ok(None),
-            k if makepad_os_core::arm64::parse_ota_key(k).is_some() => Ok(Some(k.to_string())),
-            _ => Err("The OTA key is 64 hexadecimal digits.".into()),
+            // The canonical text of a phrase, however its words were typed.
+            k => match makepad_os_core::ota_phrase::canonicalize_ota_key_text(k) {
+                Some(key) => Ok(Some(key.as_str().to_string())),
+                None => Err("The security phrase is the scope's six words. A key of 64 hexadecimal digits works too.".into()),
+            },
         }
-    }
-
-    /// An Ethernet install personalises the scope's loader with its own OTA key: a release
-    /// never carries one.
-    fn install_key(&self) -> Result<String, String> {
-        self.ota_key()?.ok_or_else(|| "The Ethernet install needs this scope's OTA key (64 hex digits): it goes into the installed loader and signs later pushes.".into())
     }
 
     /// `A.B.C.D/prefix`, checked again in full by `dho900-img`.
@@ -191,7 +192,7 @@ pub fn ai_prompt(ip: &str) -> String {
         "You are helping me customise makepad-dso, the oscilloscope app MakepadOS runs on my Rigol DHO800/DHO900, live over Ethernet.
 
 How it runs
-- MakepadOS boots the scope from its own store and compiles makepad-dso on the device with the Relax JIT. The source is the git pack in the store (/src); a file stored at /overlay/src/<repository path> replaces that file.
+- MakepadOS boots the scope from its own store and compiles makepad-dso on the device with the Relax Compiler. The source is the git pack in the store (/src); a file stored at /overlay/src/<repository path> replaces that file.
 - The app's source is apps/commercial/dso in my Makepad checkout. The scope is at {ip}. The OTA key is in the environment variable MAKEPAD_OTA_KEY: never print it, write it to a file or put it in a commit.
 - The installed MakepadOS keeps the stock Rigol firmware: after {MAX_STRIKES} failed boots the scope starts the stock firmware again.
 
@@ -199,7 +200,7 @@ The loop for each change
 1. Make one small change in my checkout and check it on the desktop: makepad check -p makepad-dso
 2. Push the changed file as an overlay (plain UTF-8 source, never --lz4): dho900-img ota put {ip} /overlay/src/<repository path> <file>
 3. Warm-reboot the scope so makepad-dso recompiles with it (about 4 s): dho900-img ota reboot {ip}
-   (ota start-jit only starts the JIT host when it is not running, as in Safe Mode; it refuses while makepad-dso runs.)
+   (ota start-jit only starts the Relax host when it is not running, as in Safe Mode; it refuses while makepad-dso runs.)
 4. Read the scope's console: dho900-img ota console {ip} — fix and push again if it failed.
 5. To undo a file, push its shipped version to the same key. apps/commercial/dso is its own git repository: take the file from the commit the release was built from in that checkout (git -C apps/commercial show <commit>:dso/<path> > file), then step 2. To drop every overlay, write the release's stick image again.
 
@@ -254,6 +255,8 @@ pub struct RigolView {
     pub(crate) x86_to_stick: bool,
     pub(crate) x86_img_out: String,
     pub(crate) rigol_to_stick: bool,
+    /// A new store gets the RTL8822BU adapter's files, downloaded when it is made.
+    pub(crate) rigol_wifi_fw: bool,
     /// The removable USB drives shared by the x86-64, Pi 5 and Rigol cards, the one chosen and
     /// whether erasing it was confirmed (asked again for every write).
     pub(crate) usb: Option<UsbScan>,
@@ -264,6 +267,12 @@ pub struct RigolView {
     pub(crate) preflight: Option<Preflight>,
     pub(crate) sim_host: PcHost,
     pub(crate) boot_next_install: bool,
+    /// Partitions of MakepadOS's own, with their sizes in GiB as typed; no home without a size.
+    pub(crate) pc_partitions: bool,
+    pub(crate) pc_store_gb: String,
+    pub(crate) pc_home_gb: String,
+    pub(crate) pc_shared_home: bool,
+    pub(crate) pc_adopt: bool,
     pub(crate) dual_status: String,
     dual_pending: Option<DualPlan>,
 }
@@ -369,7 +378,7 @@ impl RigolView {
                     true => (PathBuf::new(), Some(self.confirmed_drive()?)),
                     false => (RigolForm::required(&form.usb_out, "Choose where the USB image goes.")?, None),
                 };
-                RigolCmd::UsbMake { release, out, ota_key: form.ota_key()?, stick, dry_run }
+                RigolCmd::UsbMake { release, out, ota_key: form.ota_key()?, stick, wifi_fw: self.rigol_wifi_fw, dry_run }
             }
             RigolAction::Backup => RigolCmd::Backup {
                 scope: form.scope()?,
@@ -380,7 +389,7 @@ impl RigolView {
                 let release = verified(PkgSummary::can_install_ethernet, "This package cannot install over Ethernet: it needs stage1-recovery.img, makepad-jit.elf, std-bundle and makepad.pack.")?;
                 let scope = form.scope()?;
                 let backup_dir = RigolForm::required(&form.backup_dir, "The stock backup folder is required: the install backs up first.")?;
-                RigolCmd::Install { release, scope, backup_dir, ota_key: form.install_key()?, net_ip: form.net_ip()?, dry_run }
+                RigolCmd::Install { release, scope, backup_dir, ota_key: form.ota_key()?, net_ip: form.net_ip()?, wifi_fw: self.rigol_wifi_fw, dry_run }
             }
             RigolAction::Restore => RigolCmd::Restore {
                 scope: form.scope()?,
@@ -388,11 +397,18 @@ impl RigolView {
                 dry_run,
             },
             RigolAction::Ping => RigolCmd::Ping { scope: form.scope()?, ota_key: form.ota_key()?, dry_run },
+            RigolAction::PutWifiFw => {
+                let (scope, ota_key) = (form.scope()?, form.ota_key()?);
+                if ota_key.is_none() && !dry_run {
+                    return Err("Installing the Wi-Fi firmware needs the scope's security phrase.".into());
+                }
+                RigolCmd::PutWifiFw { scope, ota_key, dry_run }
+            }
             RigolAction::PushOverlay => {
                 let scope = form.scope()?;
                 let ota_key = form.ota_key()?;
                 if ota_key.is_none() && !dry_run {
-                    return Err("Pushing needs the scope's OTA key.".into());
+                    return Err("Pushing needs the scope's security phrase.".into());
                 }
                 let file = RigolForm::required(&form.overlay_file, "Choose the changed file to push.")?;
                 RigolCmd::PushOverlay { scope, ota_key, file, store_key: overlay_key(&form.overlay_path)?, dry_run }
@@ -409,7 +425,7 @@ impl RigolView {
         let from_makepados = self.boot_target == RigolBoot::Stock && self.boot_from_makepados;
         let ota_key = if from_makepados { form.ota_key()? } else { None };
         if from_makepados && ota_key.is_none() && !self.dry_run {
-            return Err("A running MakepadOS switches to stock on a signed OTA request: enter this scope's OTA key.".into());
+            return Err("A running MakepadOS switches to stock on a signed request: enter this scope's security phrase.".into());
         }
         Ok(RigolCmd::BootSelect { scope, target: self.boot_target, from_makepados, ota_key, dry_run: self.dry_run })
     }
@@ -594,13 +610,33 @@ impl RigolView {
         }
     }
 
+    /// What the form asks an install for; sizes that are no numbers are refused.
+    fn install_options(&self) -> Result<InstallOptions, String> {
+        let partitions = if self.pc_partitions {
+            let home = self.pc_home_gb.as_str();
+            Some(PartRequest {
+                store_gb: parse_gb("Store", &self.pc_store_gb)?,
+                home_gb: if home.is_empty() { None } else { Some(parse_gb("AI models", home)?) },
+                shared_home: self.pc_shared_home && !home.is_empty(),
+                adopt: self.pc_adopt && self.has_makepados_partitions(),
+            })
+        } else {
+            None
+        };
+        Ok(InstallOptions { partitions, boot_next: self.boot_next_install, ..InstallOptions::default() })
+    }
+
+    fn has_makepados_partitions(&self) -> bool {
+        self.preflight.as_ref().and_then(|p| p.disk.as_ref().ok()).is_some_and(|d| d.of_kind(PartKind::Store).chain(d.of_kind(PartKind::Home)).next().is_some())
+    }
+
     /// An install (from the staged payload) or uninstall plan for the PC as checked.
     pub fn dual_plan(&self, action: DualAction) -> Result<DualPlan, String> {
         let pre = self.preflight.as_ref().ok_or("Run the preflight check first.")?;
         let report = pc_dualboot::report_path();
         match action {
-            DualAction::Install => DualPlan::install(pre, self.staged.as_ref().ok_or("Check the payload first.")?, self.boot_next_install, &report),
-            DualAction::Uninstall => DualPlan::uninstall(pre, &report),
+            DualAction::Install => DualPlan::install(pre, self.staged.as_ref().ok_or("Check the payload first.")?, self.install_options()?, &report),
+            DualAction::Uninstall => DualPlan::uninstall(pre, false, &report),
         }
     }
 
@@ -634,7 +670,7 @@ impl RigolView {
     /// The preflight's findings, one per line, worst last.
     pub fn dual_checks(&self) -> String {
         let Some(pre) = &self.preflight else { return "Run the preflight check: it reads this PC and changes nothing.".into() };
-        let need = self.staged.as_ref().map(StagedPayload::esp_bytes);
+        let need = self.staged.as_ref().map(|s| pc_dualboot::esp_need(s, self.pc_partitions));
         pre.checks(need)
             .iter()
             .map(|c| {
@@ -1011,6 +1047,9 @@ impl RigolView {
             self.boot_target = RigolBoot::from_index(i);
             boot_changed = true;
         }
+        if let Some(on) = ui.check_box(cx, ids!(rigol_wifi_fw)).changed(actions) {
+            self.rigol_wifi_fw = on;
+        }
         if let Some(on) = ui.check_box(cx, ids!(rigol_boot_from_makepados)).changed(actions) {
             self.boot_from_makepados = on;
             boot_changed = true;
@@ -1054,6 +1093,7 @@ impl RigolView {
             (ids!(rigol_restore), RigolAction::Restore),
             (ids!(rigol_ping), RigolAction::Ping),
             (ids!(rigol_push), RigolAction::PushOverlay),
+            (ids!(rigol_wifi_install), RigolAction::PutWifiFw),
             (ids!(rigol_boot_run), RigolAction::BootSelect),
         ];
         for (path, action) in buttons {
@@ -1146,6 +1186,21 @@ impl RigolView {
         if let Some(on) = ui.check_box(cx, ids!(x86_boot_next)).changed(actions) {
             self.boot_next_install = on;
         }
+        if let Some(on) = ui.check_box(cx, ids!(x86_partitions)).changed(actions) {
+            self.pc_partitions = on;
+        }
+        if let Some(on) = ui.check_box(cx, ids!(x86_shared_home)).changed(actions) {
+            self.pc_shared_home = on;
+        }
+        if let Some(on) = ui.check_box(cx, ids!(x86_adopt)).changed(actions) {
+            self.pc_adopt = on;
+        }
+        if let Some(text) = ui.text_input(cx, ids!(x86_store_gb)).changed(actions) {
+            self.pc_store_gb = text.trim().to_string();
+        }
+        if let Some(text) = ui.text_input(cx, ids!(x86_home_gb)).changed(actions) {
+            self.pc_home_gb = text.trim().to_string();
+        }
         for (path, action) in [(ids!(x86_dual_install), DualAction::Install), (ids!(x86_dual_uninstall), DualAction::Uninstall)] {
             if ui.button(cx, path).clicked(actions) {
                 self.request_dual(action);
@@ -1181,6 +1236,8 @@ impl RigolView {
             (ids!(rigol_key_row), rigol),
             (ids!(rigol_backup_row), rigol),
             (ids!(rigol_boot_row), rigol),
+            (ids!(rigol_wifi_row), self.kind() == UsbKind::RigolDho),
+            (ids!(rigol_wifi_now), rigol),
             (ids!(rigol_actions), rigol),
             (ids!(rigol_detail), rigol),
             (ids!(dev_detail), self.details),
@@ -1188,6 +1245,8 @@ impl RigolView {
         for (path, on) in rows {
             ui.widget(cx, path).set_visible(cx, on);
         }
+        ui.check_box(cx, ids!(rigol_wifi_fw)).set_active(cx, self.rigol_wifi_fw, Animate::No);
+        ui.widget(cx, ids!(rigol_wifi_fw)).set_disabled(cx, self.is_busy());
         self.render_files(cx, ui);
         if usb || pi {
             self.render_usb(cx, ui);
@@ -1314,7 +1373,7 @@ impl RigolView {
     fn render_x86(&self, cx: &mut Cx, ui: &WidgetRef) {
         let idle = !self.is_busy();
         let pre = self.preflight.as_ref();
-        let need = self.staged.as_ref().map(StagedPayload::esp_bytes);
+        let need = self.staged.as_ref().map(|s| pc_dualboot::esp_need(s, self.pc_partitions));
         let installed = pre.is_some_and(|p| !p.installed().is_empty());
         // One amber pill: what stops or may stop MakepadOS from starting here.
         let warn = pre.and_then(|p| match (p.uefi, p.secure_boot, p.blocking(need)) {
@@ -1340,6 +1399,12 @@ impl RigolView {
         ui.button(cx, ids!(pc_recheck)).set_enabled(cx, idle);
         ui.widget(cx, ids!(x86_boot_next)).set_visible(cx, pre.is_some());
         ui.check_box(cx, ids!(x86_boot_next)).set_active(cx, self.boot_next_install, Animate::No);
+        ui.widget(cx, ids!(x86_part_row)).set_visible(cx, pre.is_some());
+        ui.check_box(cx, ids!(x86_partitions)).set_active(cx, self.pc_partitions, Animate::No);
+        ui.widget(cx, ids!(x86_size_row)).set_visible(cx, pre.is_some() && self.pc_partitions);
+        ui.check_box(cx, ids!(x86_shared_home)).set_active(cx, self.pc_shared_home, Animate::No);
+        ui.widget(cx, ids!(x86_adopt_row)).set_visible(cx, self.pc_partitions && self.has_makepados_partitions());
+        ui.check_box(cx, ids!(x86_adopt)).set_active(cx, self.pc_adopt, Animate::No);
         let install_ok = idle && self.staged.is_some() && self.dual_plan(DualAction::Install).is_ok();
         ui.button(cx, ids!(x86_dual_install)).set_text(cx, if installed { "Reinstall" } else { "Install MakepadOS" });
         ui.button(cx, ids!(x86_dual_install)).set_enabled(cx, install_ok);
@@ -1386,6 +1451,7 @@ impl RigolView {
             (ids!(rigol_restore), idle),
             (ids!(rigol_ping), idle),
             (ids!(rigol_push), idle),
+            (ids!(rigol_wifi_install), idle),
             (ids!(rigol_boot_run), idle),
         ];
         for (path, enabled) in buttons {
@@ -1495,6 +1561,7 @@ mod tests {
             (RigolAction::Restore, RigolJob::Restore),
             (RigolAction::Ping, RigolJob::Ping),
             (RigolAction::PushOverlay, RigolJob::PushOverlay),
+            (RigolAction::PutWifiFw, RigolJob::PutWifiFw),
         ] {
             v.request(action, &f);
             assert_eq!(v.busy, Some(job), "{action:?} starts");
@@ -1516,7 +1583,7 @@ mod tests {
         assert!(v.status.contains("Dry run finished") && !v.usb_confirmed, "{}", v.status);
         assert!(v.log.iter().any(|l| l.contains("read it back and compare SHA-256") && l.contains(crate::usb_stick::SIM_DEVICE)), "the plan names the stick");
         assert!(v.log.iter().any(|l| l.contains("max_strikes=3")), "the install plan shows its rollback");
-        assert!(v.log.iter().any(|l| l.contains("recovery, JIT, std and source packs") && l.contains("for the internal store")), "the install checks the whole store");
+        assert!(v.log.iter().any(|l| l.contains("recovery, Relax, std and source packs") && l.contains("for the internal store")), "the install checks the whole store");
         assert!(v.log.iter().any(|l| l.contains("/data/makepad_store.img over ADB: no USB stick needed")), "the install uploads the store");
         assert!(v.log.iter().any(|l| l.contains("Remove the MakepadOS internal store")), "Restore removes the store");
         assert!(v.log.iter().any(|l| l.contains("/overlay/src/apps/commercial/dso/src/app.rs")));
@@ -1525,7 +1592,7 @@ mod tests {
 
         let prompt = v.copy_prompt(&f);
         assert!(v.status.starts_with("Copied the AI agent prompt"));
-        for needle in ["192.0.2.10", "/overlay/src/", "dho900-img ota put", "ota reboot", "only starts the JIT host", "git -C apps/commercial show", "MAKEPAD_OTA_KEY", "Never write FPGA", "makepad change-report"] {
+        for needle in ["192.0.2.10", "/overlay/src/", "dho900-img ota put", "ota reboot", "only starts the Relax host", "git -C apps/commercial show", "MAKEPAD_OTA_KEY", "Never write FPGA", "makepad change-report"] {
             assert!(prompt.contains(needle), "the prompt explains {needle}");
         }
         assert!(ai_prompt("").contains("<scope IP>"));
@@ -1557,7 +1624,7 @@ mod tests {
         v.boot_from_makepados = true;
         v.set_dry_run(false);
         v.request(RigolAction::BootSelect, &f);
-        assert!(v.status.contains("signed OTA request") && !v.is_busy(), "{}", v.status);
+        assert!(v.status.contains("security phrase") && !v.is_busy(), "{}", v.status);
         v.update_boot_preview(&RigolForm { ota_key: OTA_KEY.into(), ..f.clone() });
         assert!(v.boot_preview.starts_with("MAKEPAD_OTA_KEY=<OTA key> dho900-img boot-select --ip 192.0.2.10 --target stock --from makepados\n"), "{}", v.boot_preview);
         assert!(!v.boot_preview.contains(OTA_KEY), "the key never shows");
@@ -1654,11 +1721,22 @@ mod tests {
         v.boot_next_install = true;
         v.request_preflight();
         finish(&mut v);
-        assert!(v.dual_preview().contains("efibootmgr") && v.dual_preview().contains("--bootnext"), "{}", v.dual_preview());
+        assert!(v.dual_preview().contains("efibootmgr") && v.dual_preview().contains("\nstart_once 0"), "{}", v.dual_preview());
         v.request_dual(DualAction::Install);
         finish(&mut v);
         let pc = v.preflight.as_ref().and_then(|p| p.boot.as_ref().ok()).expect("the simulated Linux PC");
         assert_eq!((pc.order.join(","), pc.next.as_deref()), ("0001,0000,0002".to_string(), Some("0002")), "added last, started once");
+        // Partitions of its own: planned from the typed sizes, refused while they are no numbers.
+        v.pc_partitions = true;
+        assert!(v.dual_plan(DualAction::Install).unwrap_err().contains("whole number of GiB"));
+        (v.pc_store_gb, v.pc_home_gb) = ("64".into(), "1024".into());
+        let plan = v.dual_plan(DualAction::Install).unwrap();
+        assert_eq!(plan.partitions.as_ref().unwrap().0.create.len(), 2);
+        // Partitions already there are taken only when the form says so.
+        plan.apply(v.preflight.as_mut().unwrap());
+        assert!(v.dual_plan(DualAction::Install).unwrap_err().contains("already"));
+        v.pc_adopt = true;
+        assert!(v.dual_plan(DualAction::Install).unwrap().partitions.unwrap().0.create.is_empty());
         // Switching Dry Run off forgets the simulated PC and stick.
         v.set_dry_run(false);
         assert!(v.preflight.is_none() && v.usb.is_none() && v.selected_drive().is_none());
@@ -1678,7 +1756,8 @@ mod tests {
             (RigolAction::Backup, RigolForm { backup_dir: String::new(), ..f.clone() }, "backup folder"),
             (RigolAction::Ping, RigolForm { ip: "192.0.2".into(), ..f.clone() }, "IPv4"),
             (RigolAction::Ping, RigolForm { port: "x".into(), ..f.clone() }, "port"),
-            (RigolAction::Ping, RigolForm { ota_key: "12".into(), ..f.clone() }, "64 hexadecimal"),
+            (RigolAction::Ping, RigolForm { ota_key: "12".into(), ..f.clone() }, "six words"),
+            (RigolAction::Ping, RigolForm { ota_key: "abacus ability above absorb zoology".into(), ..f.clone() }, "six words"),
             (RigolAction::UsbMake, RigolForm { usb_out: String::new(), ..f.clone() }, "USB image"),
             (RigolAction::UsbMake, RigolForm { pkg_path: "other.mkp-dho900".into(), ..f.clone() }, "Verify the package first"),
             (RigolAction::PushOverlay, RigolForm { overlay_path: "../etc/passwd".into(), overlay_file: "x".into(), ..f.clone() }, "relative"),
@@ -1691,7 +1770,14 @@ mod tests {
         }
         v.set_dry_run(false);
         v.request(RigolAction::PushOverlay, &RigolForm { overlay_file: "x".into(), ota_key: String::new(), ..f.clone() });
-        assert_eq!(v.status, "Pushing needs the scope's OTA key.");
+        assert_eq!(v.status, "Pushing needs the scope's security phrase.");
+        v.request(RigolAction::PutWifiFw, &RigolForm { ota_key: String::new(), ..f.clone() });
+        assert_eq!(v.status, "Installing the Wi-Fi firmware needs the scope's security phrase.");
+        for on in [false, true] {
+            v.rigol_wifi_fw = on;
+            let planned = v.plan(RigolAction::UsbMake, &f).unwrap();
+            assert!(matches!(planned, RigolCmd::UsbMake { wifi_fw, .. } if wifi_fw == on), "downloaded only when ticked");
+        }
         assert_eq!(overlay_key("./apps/a/src/lib.rs").unwrap(), "/overlay/src/apps/a/src/lib.rs");
         for bad in ["", "/abs.rs", "a//b.rs", "a/./b.rs", "a b.rs"] {
             assert!(overlay_key(bad).is_err(), "{bad:?}");
@@ -1700,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn installs_need_the_key_writes_need_the_verified_inputs_and_a_dead_worker_never_leaves_it_busy() {
+    fn installs_take_a_phrase_or_none_writes_need_the_verified_inputs_and_a_dead_worker_never_leaves_it_busy() {
         let (pkg, public) = test_package("bound", true);
         let mut v = view(true);
         let f = form(&pkg, &public);
@@ -1708,7 +1794,7 @@ mod tests {
         finish(&mut v);
         assert!(v.verified.is_some(), "{}", v.verify_error);
         let refused = [
-            (RigolForm { ota_key: String::new(), ..f.clone() }, "needs this scope's OTA key"),
+            (RigolForm { ota_key: "one two three".into(), ..f.clone() }, "six words"),
             (RigolForm { net_ip: "192.0.2.20".into(), ..f.clone() }, "IP/prefix"),
             (RigolForm { net_ip: "192.0.2.20/31".into(), ..f.clone() }, "IP/prefix"),
             (RigolForm { pubkey: format!("{public} "), ..f.clone() }, "Verify the package first"),
@@ -1721,9 +1807,16 @@ mod tests {
             Ok(RigolCmd::Install { release, ota_key, net_ip, .. }) => {
                 let s = v.verified.as_ref().unwrap();
                 assert_eq!((release.signer.as_str(), release.manifest_sha256.as_str()), (public.as_str(), s.manifest_sha256.as_str()), "bound to the card");
-                assert_eq!((ota_key.as_str(), net_ip.as_deref()), (OTA_KEY, Some("192.0.2.20/24")));
+                assert_eq!((ota_key.as_deref(), net_ip.as_deref()), (Some(OTA_KEY), Some("192.0.2.20/24")));
             }
             other => panic!("{other:?}"),
+        }
+        // Six words in any spelling, or none: the scope then makes its own at its first start.
+        for (typed, want) in [("Abacus ability  above_absorb zoology ZUCCHINI", Some("abacus-ability-above-absorb-zoology-zucchini")), ("", None)] {
+            match v.plan(RigolAction::Install, &RigolForm { ota_key: typed.into(), ..f.clone() }) {
+                Ok(RigolCmd::Install { ota_key, .. }) => assert_eq!(ota_key.as_deref(), want),
+                other => panic!("{other:?}"),
+            }
         }
         // Typing another package or key drops the card: nothing is written from a stale one.
         v.inputs_changed();

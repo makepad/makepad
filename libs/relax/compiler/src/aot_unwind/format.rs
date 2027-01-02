@@ -14,6 +14,8 @@
 //! (gap, length with two low action bits, ZigZag pad delta unless nounwind).
 //! Pad deltas reset at each restart. All variable integers are canonical ULEB128.
 
+use core::ops::Range;
+
 pub(super) const MAGIC: &[u8] = b"MKPUNW01";
 pub(super) const VERSION: u8 = 1;
 pub(super) const BLOCK: usize = 16;
@@ -26,7 +28,7 @@ pub enum Arch {
     Arm64SysV = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrameKind {
     StandardFp,
     FramelessLeaf,
@@ -35,13 +37,13 @@ pub enum FrameKind {
 }
 
 impl FrameKind {
-    pub(super) fn frameless(self) -> bool {
+    pub(crate) fn frameless(self) -> bool {
         matches!(self, Self::FramelessLeaf | Self::OutlinedCold { frameless: true })
     }
 }
 
 /// Landing offsets are relative to the owning function, including for cold parts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Cleanup(u32),
     Catch(u32),
@@ -49,7 +51,7 @@ pub enum Action {
     Nounwind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallSite {
     pub call_off: u32,
     pub call_len: u32,
@@ -86,7 +88,7 @@ pub enum UnwindError {
 
 use UnwindError::*;
 
-type Result<T> = std::result::Result<T, UnwindError>;
+type Result<T> = core::result::Result<T, UnwindError>;
 
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (a, b) = input.split_at_checked(n).ok_or(Truncated)?;
@@ -136,24 +138,23 @@ fn pairs<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [[u8; 8]]> {
     Ok(take(input, count.checked_mul(8).ok_or(Overflow)?)?.as_chunks::<8>().0)
 }
 
-/// With no PC, verify every restart against a sequential pass. Lookup then
-/// follows just one restart and never needs to scan the whole function's sites.
+/// With no PC, verify every restart of `blocks` against a sequential pass from its first
+/// one, and the restart after it. Lookup then follows just one restart and never needs to
+/// scan the whole function's sites.
 fn scan<'a, T>(
-    mut data: &'a [u8], count: usize, pc: Option<u32>,
+    mut data: &'a [u8], count: usize, pc: Option<u32>, blocks: Range<usize>,
     mut read: impl FnMut(&mut &'a [u8], u32, bool) -> Result<(u32, T)>,
 ) -> Result<Option<T>> {
     let restarts = pairs(&mut data, count.saturating_sub(1) / BLOCK)?;
     let len = data.len();
     let mut end = 0;
     let mut first = 0;
-    if let Some(pc) = pc {
-        let block = restarts.partition_point(|r| word(r) <= pc);
-        if block > 0 {
-            let r = &restarts[block - 1];
-            end = word(r);
-            take(&mut data, word(&r[4..]) as usize)?;
-            first = block * BLOCK;
-        }
+    let block = pc.map_or(blocks.start, |pc| restarts.partition_point(|r| word(r) <= pc));
+    if block > 0 {
+        let r = restarts.get(block - 1).ok_or(Index)?;
+        end = word(r);
+        take(&mut data, word(&r[4..]) as usize)?;
+        first = block * BLOCK;
     }
     for i in first..count {
         let restart = i % BLOCK == 0;
@@ -161,6 +162,7 @@ fn scan<'a, T>(
             if pc.is_some() && i != first { break; }
             let r = &restarts[i / BLOCK - 1];
             if word(r) != end || word(&r[4..]) as usize != len - data.len() { return Err(Index); }
+            if pc.is_none() && i / BLOCK == blocks.end { return Ok(None); }
         }
         let start = end.checked_add(leb(&mut data)?).ok_or(Overflow)?;
         if pc.is_some_and(|p| p < start) { break; }
@@ -177,7 +179,7 @@ fn sites(mut bytes: &[u8], arch: Arch, len: u32, pc: Option<u32>) -> Result<Opti
     let count = leb(&mut bytes)?;
     if count == 0 { return Err(CallSiteError); }
     let mut pad = 0i64;
-    scan(bytes, count as usize, pc, |data, call_off, restart| {
+    scan(bytes, count as usize, pc, 0..usize::MAX, |data, call_off, restart| {
         if restart { pad = 0; }
         let tag = packed(data)?;
         let call_len = u32::try_from(tag >> 2).map_err(|_| Overflow)?;
@@ -210,7 +212,27 @@ pub struct UnwindTable<'a> {
 }
 
 impl<'a> UnwindTable<'a> {
-    pub fn parse(mut bytes: &'a [u8]) -> Result<Self> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let table = Self::shaped(bytes)?;
+        table.check(0..table.count.div_ceil(BLOCK))?;
+        Ok(table)
+    }
+
+    /// The table with its shapes checked and its functions not yet (`check`).
+    pub fn shaped(bytes: &'a [u8]) -> Result<Self> {
+        let table = Self::linked(bytes)?;
+        for id in 0..table.shape_ends.len() { table.shape(id)?; }
+        Ok(table)
+    }
+
+    /// Checks the functions of `blocks` (`BLOCK` functions each), a range that is empty only for
+    /// a table of none. A table is valid when all its blocks are checked, in any split: each
+    /// range ends where the next one's restart says that it starts.
+    pub fn check(&self, blocks: Range<usize>) -> Result<()> { self.find(None, blocks).map(|_| ()) }
+
+    /// The table of the running image, which its linker has already parsed in full: reads the
+    /// header alone, so that a panic does not scan every function.
+    pub fn linked(mut bytes: &'a [u8]) -> Result<Self> {
         if take(&mut bytes, MAGIC.len())? != MAGIC || byte(&mut bytes)? != VERSION {
             return Err(Header);
         }
@@ -225,17 +247,14 @@ impl<'a> UnwindTable<'a> {
         if n > count { return Err(Shape); }
         let shape_ends = take(&mut bytes, n.checked_mul(4).ok_or(Overflow)?)?.as_chunks::<4>().0;
         let shapes = take(&mut bytes, shape_ends.last().map_or(0, |v| word(v) as usize))?;
-        let table = Self { arch, shape_ends, shapes, count, functions: bytes };
-        for id in 0..n { table.shape(id)?; }
-        table.find(None)?;
-        Ok(table)
+        Ok(Self { arch, shape_ends, shapes, count, functions: bytes })
     }
 
     pub fn arch(&self) -> Arch { self.arch }
 
     /// The caller subtracts one from a return address, never from a fault PC.
     pub fn lookup(&self, rel_pc: u32) -> Option<FrameUnwindInfo<'a>> {
-        self.find(Some(rel_pc)).ok().flatten()
+        self.find(Some(rel_pc), 0..0).ok().flatten()
     }
 
     fn shape(&self, id: usize) -> Result<(FrameKind, &'a [u8], u16, u16)> {
@@ -259,9 +278,9 @@ impl<'a> UnwindTable<'a> {
         Ok((kind, saved, (mask & 1023) as u16, (mask >> 10) as u16))
     }
 
-    fn find(&self, pc: Option<u32>) -> Result<Option<FrameUnwindInfo<'a>>> {
+    fn find(&self, pc: Option<u32>, blocks: Range<usize>) -> Result<Option<FrameUnwindInfo<'a>>> {
         let width = id_width(self.shape_ends.len());
-        scan(self.functions, self.count, pc, |data, start, _| {
+        scan(self.functions, self.count, pc, blocks, |data, start, _| {
             let len = leb(data)?;
             if self.arch != Arch::X64SysV && (start | len) & 3 != 0 { return Err(Range); }
             let id = match width {

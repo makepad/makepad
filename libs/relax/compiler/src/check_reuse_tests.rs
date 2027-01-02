@@ -403,6 +403,63 @@ fn a_changed_pub_item_checks_the_crates_above() {
         |d| std::fs::write(d.join("lib.rs"), LIB.replace("-> u32 { 1 }", "-> u64 { 1 }")).unwrap(), &[], 0);
 }
 
+/// After a passing check, an edit upstream reports the errors it causes: a changed signature at the
+/// unedited use downstream, a private body's at the body, with the crate above it left unchecked.
+#[test]
+fn an_edit_that_breaks_a_passing_check_reports_its_error() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let bin = "fn main() { let x: u32 = pkg::f(); drop(x) }\n";
+    let lib = "pub fn f() -> u32 { inner() }\nfn inner() -> u32 { 1 }\n";
+    for (name, broken, at, hits) in [
+        ("breaksig", "pub fn f() -> u64 { 1 }\nfn inner() -> u32 { 1 }\n", "bin.rs:1:", 0),
+        ("breakbody", "pub fn f() -> u32 { inner() }\nfn inner() -> u32 { \"one\" }\n", "lib.rs:2:", 1),
+    ] {
+        let dir = package(name, &[("lib.rs", lib), ("bin.rs", bin)]);
+        let first = check_in_child(&dir, true, &[]);
+        assert_eq!((first.hits, first.code), (0, 0), "{first:?}");
+        std::fs::write(dir.join("lib.rs"), broken).unwrap();
+        let (reused, _) = reused_and_verified(&dir, &[], name);
+        assert!(reused.code != 0 && reused.diags.iter().any(|d| d.contains(at) && d.contains("E0308")), "{name}: {reused:?}");
+        assert_eq!(reused.hits, hits, "{name}: {reused:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Damaged store files (emptied, cut short, bits flipped throughout) hold no verdicts: the check
+/// runs whole, prints what it printed, and leaves a store the next check reuses.
+#[test]
+fn a_damaged_store_is_checked_past() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if e.is_dir() { files(&e, out) } else { out.push(e) }
+        }
+    }
+    let dir = package("damaged", &[("lib.rs", LIB), ("bin.rs", BIN)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.hits, first.code), (0, 0), "{first:?}");
+    let damages: [(&str, fn(&mut Vec<u8>)); 3] = [
+        ("emptied", |b| b.clear()),
+        ("cut short", |b| b.truncate(b.len() / 2)),
+        ("flipped", |b| b.iter_mut().step_by(61).for_each(|b| *b ^= 0x10)),
+    ];
+    for (what, damage) in damages {
+        let mut stored = Vec::new();
+        files(&dir.join("store"), &mut stored);
+        assert!(stored.iter().any(|f| f.metadata().unwrap().len() > 0), "{what}: nothing stored");
+        for f in &stored {
+            let mut bytes = std::fs::read(f).unwrap();
+            damage(&mut bytes);
+            std::fs::write(f, bytes).unwrap();
+        }
+        let run = check_in_child(&dir, true, &[]);
+        assert_eq!((&run.diags, run.code, run.hits), (&first.diags, first.code, 0), "{what}: {run:?}");
+        let again = check_in_child(&dir, true, &[]);
+        assert!(again.full && again.diags == first.diags, "{what}, stored again: {again:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A changed signature no crate above names, a method added to an impl, a doc line: only the
 /// library is checked again.
 #[test]
@@ -772,10 +829,10 @@ fn a_store_serves_another_owner_and_job_count() {
     let dir = package("runner", &[("lib.rs", LIB), ("bin.rs", BIN)]);
     let first = check_in_child(&dir, true, &[("RELAX_JOBS", "1"), ("RELAX_RUN_OWNER", "L1")]);
     assert_eq!(first.hits, 0, "{first:?}");
-    let other = [("RELAX_JOBS", "3"), ("RELAX_RUN_OWNER", "L2"), ("RELAX_CHECK_GROUP", "4242")];
+    let other = [("RELAX_JOBS", "3"), ("RELAX_RUN_OWNER", "L2"), ("RELAX_CHECK_GROUP", "4242"), ("RELAX_CHECK_REMARKS", "1")];
     let (reused, _) = reused_and_verified(&dir, &other, "another owner and job count");
     assert!(reused.full && reused.hits == 2, "a store one owner and job count filled serves another: {reused:?}");
-    let unknown = check_in_child(&dir, true, &[other[0], other[1], other[2], ("RELAX_CHECK_KEY_PROBE", "1")]);
+    let unknown = check_in_child(&dir, true, &[other[0], other[1], other[2], other[3], ("RELAX_CHECK_KEY_PROBE", "1")]);
     assert_eq!(unknown.hits, 0, "a RELAX_* variable the keys do not know checks again: {unknown:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

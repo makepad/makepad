@@ -28,10 +28,10 @@ use crate::mmu::{AmdVmSpace, ExternalChunk, VmFlags, MAX_VMIDS, PAGE_SIZE};
 use crate::pci::{fallback_profile, lookup_profile, AmdGpuFamily, AmdGpuProfile};
 use crate::pm4::{GfxRing, Pm4Buf, DEFAULT_GFX_RING_DWORDS};
 use crate::regs::{
-    cp, mec, pm4_reg, HDP_MEM_COHERENCY_FLUSH_CNTL_DW, RCC_CONFIG_MEMSIZE_BYTES, RegBases,
+    cp, mec, pm4_reg, sdma0, HDP_MEM_COHERENCY_FLUSH_CNTL_DW, RCC_CONFIG_MEMSIZE_BYTES, RegBases,
 };
 use crate::sdma::{Copy2d, SdmaRing, DEFAULT_SDMA_RING_DWORDS};
-use crate::{AmdError, GpuAlloc, GpuBuf};
+use crate::{poll, AmdError, GpuAlloc, GpuBuf};
 
 /// Size of the reusable per-frame SPI descriptor table arena (`V#`/`T#`/`S#` records).
 const DESC_RING_BYTES: usize = 64 * 1024;
@@ -190,13 +190,77 @@ impl<M: Mmio, D: Mmio, A: GpuAlloc> AmdDevice<M, D, A> {
         };
         dev.gart.program_context(&dev.mmio, &dev.bases);
         dev.flush_gart(clock)?;
-        dev.rings_enabled = true;
-        dev.sdma.enable(&dev.mmio, &dev.bases);
-        dev.gfx.enable(&dev.mmio, &dev.bases, dev.gart.vmid);
-        dev.probe_sdma_fence(clock)?;
-        dev.probe_gfx_fence(clock)?;
+        dev.start_rings(clock)?;
         dev.dcn = DcnDisplay::probe_active(&dev.mmio, &dev.bases);
         Ok(dev)
+    }
+
+    fn start_rings(&mut self, clock: &impl Clock) -> Result<(), AmdError> {
+        self.rings_enabled = true;
+        self.sdma.enable(&self.mmio, &self.bases);
+        self.gfx.enable(&self.mmio, &self.bases, self.gart.vmid);
+        self.probe_sdma_fence(clock)?;
+        self.probe_gfx_fence(clock)?;
+        Ok(())
+    }
+
+    /// `err` means an engine stopped answering: only [`Self::reset_engines`] brings it back.
+    pub fn is_hung(&self, err: &AmdError) -> bool {
+        matches!(err, AmdError::Timeout(_)) || !self.gfx.is_idle(&self.alloc)
+    }
+
+    /// Resets the graphics, compute and copy engines and starts them again on the rings and page
+    /// tables they had. Submissions they had not finished are gone and count as retired. Scanout
+    /// goes on. On error no engine runs, every buffer stays allocated, and a later call may
+    /// succeed.
+    pub fn reset_engines(&mut self, clock: &impl Clock) -> Result<(), AmdError> {
+        let gc = self.bases.gc_seg0;
+        let me_cntl = RegBases::reg(gc, cp::CP_ME_CNTL_DW);
+        let soft_reset = RegBases::reg(gc, cp::GRBM_SOFT_RESET_DW);
+        let sdma_cntl = RegBases::reg(self.bases.sdma0_seg0, sdma0::F32_CNTL_DW);
+        let mut stopped = self.sdma.disable(&self.mmio, &self.bases);
+        stopped &= self.gfx.disable(&self.mmio, &self.bases);
+        if let MecState::Ready(engine) = &self.mec {
+            stopped &= engine.high.disable(&self.mmio, &self.bases);
+            stopped &= engine.low.disable(&self.mmio, &self.bases);
+        }
+        self.mmio.w32(me_cntl, cp::ME_HALT_ALL);
+        self.mmio.w32(sdma_cntl, sdma0::F32_HALT);
+        for bits in [cp::SOFT_RESET_GFX, 0] {
+            self.mmio.w32(soft_reset, bits);
+            // The read posts the write.
+            stopped &= self.mmio.r32(soft_reset) == bits;
+            clock.wait(50_000);
+        }
+        let status = RegBases::reg(gc, cp::GRBM_STATUS_DW);
+        stopped &= poll(clock, 10_000_000, 10_000, || self.mmio.r32(status) & cp::GUI_ACTIVE == 0);
+        if !stopped {
+            // The rings may still be read, so nothing in them changes.
+            return Err(AmdError::Timeout("GRBM soft reset"));
+        }
+
+        self.sdma.rewind(&mut self.alloc);
+        self.gfx.rewind(&mut self.alloc);
+        for vm in self.domain_vms.iter().filter(|vm| !vm.retiring).chain([&self.gart]) {
+            vm.program_context(&self.mmio, &self.bases);
+            vm.flush_tlb(&self.mmio, clock, &self.bases)?;
+        }
+        self.mmio.w32(me_cntl, 0);
+        self.mmio.w32(sdma_cntl, 0);
+        self.start_rings(clock)?;
+        self.restart_mec(clock);
+        self.flush_gart(clock)
+    }
+
+    /// Queues that were up come up again with their fence numbers. Queues that failed get a new
+    /// chance with the next submission.
+    fn restart_mec(&mut self, clock: &impl Clock) {
+        let MecState::Ready(mut engine) = core::mem::replace(&mut self.mec, MecState::Off) else { return };
+        engine.rewind(&mut self.alloc);
+        self.mec = match self.start_mec(clock, &mut engine.high, &mut engine.low) {
+            Ok(()) => MecState::Ready(engine),
+            Err(_) => self.retire_mec(clock, engine.high, engine.low),
+        };
     }
 
     /// Flush HDP write-combining buffers before submitting GPU work.
@@ -237,6 +301,9 @@ impl<M: Mmio, D: Mmio, A: GpuAlloc> AmdDevice<M, D, A> {
             if !self.gfx.is_idle(&self.alloc) {
                 return Err(AmdError::Timeout("CP GFX fence"));
             }
+            // A copy in flight finishes soon. One that does not hangs the engine.
+            let last = self.sdma.next_fence.wrapping_sub(1);
+            self.sdma.wait_fence(clock, &self.alloc, last, 100_000_000)?;
             if !self.sdma.is_idle(&self.alloc) {
                 return Err(AmdError::Timeout("SDMA fence"));
             }
@@ -448,6 +515,20 @@ impl<M: Mmio, D: Mmio, A: GpuAlloc> AmdDevice<M, D, A> {
             return Err(e);
         }
 
+        match self.start_mec(clock, &mut high, &mut low) {
+            Ok(()) => {
+                self.mec = MecState::Ready(MecEngine { high, low, realtime_seq: 0 });
+                Ok(())
+            }
+            Err(e) => {
+                self.mec = self.retire_mec(clock, high, low);
+                Err(e)
+            }
+        }
+    }
+
+    fn start_mec(&mut self, clock: &impl Clock, high: &mut MecQueue, low: &mut MecQueue) -> Result<(), AmdError> {
+        let first = self.profile.default_mec_doorbell_dw;
         // RB0's doorbell range must end below the first MEC doorbell.
         let gc = self.bases.gc_seg0;
         if self.gfx.doorbell_dw < first {
@@ -461,34 +542,23 @@ impl<M: Mmio, D: Mmio, A: GpuAlloc> AmdDevice<M, D, A> {
 
         let mut probe = Pm4Buf::with_capacity(2);
         probe.nop(1);
-        let mut result = Ok(());
-        for queue in [&mut high, &mut low] {
+        for queue in [high, low] {
             if !queue.enable(&self.mmio, &self.bases, self.gart.vmid) {
-                result = Err(AmdError::Timeout("MEC HQD activation"));
-                break;
+                return Err(AmdError::Timeout("MEC HQD activation"));
             }
-            result = queue.submit(&self.doorbell, &mut self.alloc, probe.as_slice())
-                .and_then(|seq| queue.wait_fence(clock, &self.alloc, seq, 50_000_000));
-            if result.is_err() {
-                break;
-            }
+            let seq = queue.submit(&self.doorbell, &mut self.alloc, probe.as_slice())?;
+            queue.wait_fence(clock, &self.alloc, seq, 50_000_000)?;
         }
-        match result {
-            Ok(()) => {
-                self.mec = MecState::Ready(MecEngine { high, low, realtime_seq: 0 });
-                Ok(())
-            }
-            Err(e) => {
-                let stopped = high.disable(&self.mmio, &self.bases) & low.disable(&self.mmio, &self.bases);
-                if stopped {
-                    self.mec = MecState::Failed;
-                    let _ = self.release_gart_buffers(clock, [high.ring, high.wb, low.ring, low.wb]);
-                } else {
-                    self.mec = MecState::Wedged;
-                }
-                Err(e)
-            }
+        Ok(())
+    }
+
+    /// Stops queues that did not come up and releases their buffers, if they did stop.
+    fn retire_mec(&mut self, clock: &impl Clock, high: MecQueue, low: MecQueue) -> MecState {
+        if !(high.disable(&self.mmio, &self.bases) & low.disable(&self.mmio, &self.bases)) {
+            return MecState::Wedged;
         }
+        let _ = self.release_gart_buffers(clock, [high.ring, high.wb, low.ring, low.wb]);
+        MecState::Failed
     }
 
     /// The MEC queues, once [`Self::init_mec`] succeeded.

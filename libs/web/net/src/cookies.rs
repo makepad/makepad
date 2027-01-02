@@ -948,7 +948,7 @@ mod tests {
     fn no_store(fields: &[&str]) -> crate::RawHttpResponse {
         let mut reply = crate::RawHttpResponse::new(200, vec![]);
         reply.headers.push(("Cache-Control".into(), "no-store".into()));
-        reply.headers.extend(fields.iter().map(|field| ("Set-Cookie".into(), field.to_string())));
+        reply.headers.extend(fields.iter().map(|field| ("Set-Cookie".into(), field.to_string().into())));
         reply
     }
 

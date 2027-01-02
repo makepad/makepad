@@ -539,7 +539,7 @@ fn dispatch_inner(req: &mut FsCallReq) -> Result<(), FsError> {
     }
 }
 
-/// Single `call_jit` entry point invoked by `jit_host::fs_bridge` with a `*mut FsCallReq`.
+/// Single `call_jit` entry point invoked by `relax_host::fs_bridge` with a `*mut FsCallReq`.
 pub fn fs_dispatch(req_ptr: u64) -> u64 {
     if req_ptr == 0 {
         return 1;

@@ -98,6 +98,7 @@ pub(crate) struct NativeTab {
     /// The site and local point that heard the last physical wheel. A
     /// compositor-only movement leaves no receiver to continue a transaction.
     pub(super) wheel_site: Option<(wt::SurfaceId, wt::Point)>,
+    pub(super) wheels: super::wheel_glide::TabWheels,
     pub(super) embedded: std::collections::HashMap<wt::SurfaceId, super::embedded_sites::ChildSite>,
     pub(super) session_storage: Arc<makepad_web_runtime::OriginStorage>,
     /// The site thread the page runs on, and the page's id there (new for every placement).
@@ -114,7 +115,7 @@ pub(crate) struct NativeTab {
     /// A `LoadingChanged(true)` arrived since the last chrome snapshot.
     pub(crate) loading_event_seen: bool,
     pub(crate) stats: PageStats,
-    pub(crate) nav_generation: u64,
+    pub(crate) navigation: crate::tabs::Navigation,
     pub(crate) history_visit_pending: bool,
     pub(crate) hovered_url: Option<Rc<str>>,
     pub(crate) cursor: wt::CursorKind,
@@ -183,11 +184,11 @@ pub(crate) struct NativeTab {
 impl NativeTab {
     pub(crate) fn new() -> Self {
         NativeTab {
-            frame_responses: None, storage_grant: None, focused_surface: None, hovered_surface: None, wheel_site: None,
+            frame_responses: None, storage_grant: None, focused_surface: None, hovered_surface: None, wheel_site: None, wheels: Default::default(),
             embedded: Default::default(), session_storage: Arc::default(),
             site_key: SiteKey(String::new()), wire_id: 0, intended_url: String::new(),
             history: Default::default(), documents: 0, navigation_command_seq: 0, traversal_target: None, chrome: ChromeState::default(), optimistic: None, loading_event_seen: false,
-            stats: PageStats::default(), nav_generation: 0, history_visit_pending: false,
+            stats: PageStats::default(), navigation: Default::default(), history_visit_pending: false,
             hovered_url: None, cursor: wt::CursorKind::Default, resources: WebResourceStore::new(), video_sources: Default::default(),
             latest_frame: None, display_list: None, frame_revision: 0, perf: TabPerf::default(), upload_us: 0,
             unresponsive_ms: None, crashed: None,
@@ -265,6 +266,7 @@ impl NativeTab {
     /// Forgets the page that was placed: a new one starts on another thread (or after a crash).
     pub(crate) fn reset_document(&mut self) {
         self.wheel_site = None;
+        self.wheels = Default::default();
         self.video_sources.clear();
         self.chrome = ChromeState::default();
         self.navigation_command_seq = 0;

@@ -42,10 +42,16 @@ pub(crate) fn mime_blocks(destination: RequestDestination, headers: &Headers) ->
     if destination == RequestDestination::Style {
         return has_nosniff(headers) && mime().is_none_or(|m| m.essence() != "text/css");
     }
-    destination.is_script_like() && match mime() {
+    destination.is_script_like() && blocks_script_mime(mime().as_ref(), has_nosniff(headers))
+}
+
+/// Fetch's MIME and nosniff checks for a script-like destination. Module
+/// scripts additionally require a supported type even without nosniff.
+pub fn blocks_script_mime(mime: Option<&MimeType>, nosniff: bool) -> bool {
+    match mime {
         Some(m) if m.is_javascript() => false,
         Some(m) if matches!(m.type_.as_str(), "audio" | "image" | "video") || m.essence() == "text/csv" => true,
-        _ => has_nosniff(headers),
+        _ => nosniff,
     }
 }
 
@@ -235,7 +241,7 @@ mod tests {
     use super::*;
 
     fn headers(fields: &[(&str, &str)]) -> Headers {
-        fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        fields.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
     }
 
     #[test]

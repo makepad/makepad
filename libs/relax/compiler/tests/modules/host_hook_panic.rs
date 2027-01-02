@@ -20,7 +20,10 @@ fn panic_after_host_catch_and_hook() {
     let value: fn() -> u64 = module.get("value").unwrap();
     let fail: fn() = module.get("fail").unwrap();
     assert_eq!(std::relax::guard(1000, || value()).unwrap(), 49);
-    assert!(std::relax::guard(1000, || fail()).is_err());
+    // The module's panic is the process's first, in a std of its own: it poisons a host lock too.
+    let lock = std::sync::Mutex::new(());
+    assert!(std::relax::guard(1000, || { let _held = lock.lock().unwrap(); fail() }).is_err());
+    assert!(lock.is_poisoned());
     assert_eq!(std::relax::guard(1000, || value()).unwrap(), 49);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     // The host retains its independent hook/TLS and can still catch its own panic.
